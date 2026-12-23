@@ -1,10 +1,10 @@
 # bloodmagic
 
-Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + Multi-Camera Found-Footage & Entity Compositing + Microfiche Dossier Optics + Voice/Tape/Binaural DSP + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
+Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + 2D Raymarched SDF Lighting & Volumetric Penumbra + Verlet Catenary Switchboard Physics + Multi-Camera Found-Footage & Entity Compositing + Microfiche Dossier Optics + Voice/Tape/Binaural DSP + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
 
-## Workspace Packages (`50` Members)
+## Workspace Packages (`55` Members)
 
-### 29 Core Libraries
+### 31 Core Libraries
 
 | Package | Role | Dependencies |
 | --- | --- | --- |
@@ -37,10 +37,12 @@ Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + CoreT
 | `bm_entity/` | Zero-alloc **multi-sensor photographic/sprite entity actor & `.bment` atlas library** + **`scripts/bake_entity.py`** prep tool (`EntityActor`, `SensorProfile` Bodycam/CCTV/Thermal/NightShot-IR gating, `step_blink_stalker`, `project_entity_screen`, `pose_atlas_tile`, composable `MSL_ENTITY_LIB`: `bm_ent_composite_visible_anim`, `bm_ent_composite_thermal`, `bm_ent_composite_ir_eyeshine`) | Pure Blood (+ Python `scripts/bake_entity.py`) |
 | `bm_vfx/` | Persistent zero-realloc **16,384-particle Apple Silicon Metal GPU VFX & atmospheric shader engine** (`ParticleSystem` 4-mode `AshGodRays`/`FrostStorm`/`VoronoiShatter`/`ElectroSwarm` curl-noise advection + volumetric scatter + anamorphic streaks, composable `MSL_VFX_LIB`: `bmx_curl_noise_2d`/`3d`, `bmx_voronoi_fracture`, `bmx_volumetric_godrays`, `bmx_glass_raindrop_trail`, `bmx_electro_arc`, `bmx_aces_filmic`) | `metal`, `bm_core` |
 | `bm_lidar/` | Persistent zero-realloc **65,536-point real-time 3D volumetric LIDAR & acoustic echo mapper** on Apple Silicon Metal compute (`LidarRenderer`, `LidarRig`, `SweepMode` `HorizontalFan`/`VerticalSlice`/`RadialPing`/`SpiralBurst`, `LidarPalette`, `ScenePreset`, `query_anomaly_alert`, `query_center_ray`, `project_point_3d`, composable `MSL_LIDAR_LIB` + `bm_lidar.metal`) | `metal`, `bm_core`, `bm_gpu` |
+| `bm_lighting/` | Persistent zero-realloc **2D raymarched SDF shadow-casting lightmap, soft penumbra & volumetric dust-beam engine** on Apple Silicon Metal compute (`ShadowRenderer`, `LightRig`, `OccluderDesc` up to `64` occluders, `LightDesc` up to `16` lights — flashlight/beacon/fluorescent/anomaly, composable `MSL_LIGHTING_LIB` + `bm_lighting.metal`) | `metal`, `bm_core` |
+| `bm_patchbay/` | Persistent zero-realloc **Verlet catenary patch-cord physics (`16` cables × `16` nodes, `32` TRS jacks), modular signal routing graph & Apple Silicon Metal GPU cable/TRS jack renderer** (`PatchBay`, `PatchRenderer`, `JackDesc`, `CableState`, `CableStyle`, `HitTarget`, composable `MSL_PATCHBAY_LIB` + `src/bm_patchbay.metal`) | `metal`, `bm_core`, `bm_gpu` |
 
-### 21 Flagship Examples
+### 24 Flagship Examples
 
-#### Frontier Typography, 3D PBR Controls, Metal VFX, Volumetric LIDAR & SCP Containment (`8` Apps)
+#### Frontier Typography, 3D PBR Controls, Metal VFX, Volumetric LIDAR, 2D SDF Lighting, Switchboard Physics & SCP Containment (`11` Apps)
 
 | Example | Role | Packages Used |
 | --- | --- | --- |
@@ -52,6 +54,9 @@ Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + CoreT
 | `examples/microfiche1974/` | **`MICROFICHE 1974 // PLATE 000 ARCHIVAL READER`** — Full-bleed `1280×760` (`2560×1520` Retina 2x) 36-second 4-act interactive **1974 archival microfiche & UV dossier inspection console** composing `bm_dossier`, `bm_type`, `bm_controls`, `bm_drone`, and `bm_voice_fx` (backlit optical carriage, negative inversion, 365 nm UV redaction breach loupe, cotton-rag dossier panel, automatic procedural 960×540 plate fallback when `plates/` is absent, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_drone`, `bm_dossier`, `bm_voice_fx`, `ui` |
 | `examples/specimen119/` | **`SPECIMEN 119 // MULTI-SENSOR BLINK-STALKER CONTAINMENT`** — Full-bleed `1280×760` (`2560×1520` Retina 2x) 36-second 4-act interactive **multi-sensor corridor containment console** composing `bm_entity`, `bm_footage`, `bm_type`, `bm_controls`, `bm_drone`, and `bm_voice_fx` (`Flashlight`/`NightShot IR`/`FLIR Thermal`/`CCTV` sensor switching, `-38.5 °C` blink-stalker kinematics, automatic procedural corridor & `.bment` entity fallback when `assets/` is absent, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_footage`, `bm_drone`, `bm_entity`, `bm_voice_fx`, `ui` |
 | `examples/glass_garden/` | **`GLASS GARDEN // BIO-CRYSTALLINE OBSERVATORY`** — Full-bleed `1280×720` (`2560×1440` Retina 2x) 36-second 4-act interactive **conservatory VFX & entity resonance console** composing `bm_vfx`, `bm_entity`, `bm_type`, `bm_controls`, `bm_drone`, and `bm_voice_fx` (`16,384`-particle Metal VFX, `380–1920 Hz` acoustic damper tuning, FLIR/freeze/shatter containment controls, automatic procedural conservatory & `.bment` specimen fallback when `plates/`/`entities/` are absent, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_drone`, `bm_vfx`, `bm_entity`, `bm_voice_fx`, `ui` |
+| `examples/shadow_lab/` | **`SHADOW LAB // 2D SDF LIGHTING & PENUMBRA STUDIO`** — Full-bleed `1280×720` 16-second 4-act interactive **2D raymarched SDF shadow-casting & volumetric dust-beam console** on `bm_lighting.ShadowRenderer` (flashlight, failing fluorescent ballast, rotating crimson breach beacon & blackout anomaly regimes, 3D PBR lighting desk, JFA SDF header badge, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_drone`, `bm_lighting`, `ui` |
+| `examples/patch_bay/` | **`PATCH BAY // MODULAR SWITCHBOARD & VERLET CORD STUDIO`** — Full-bleed `1280×720` 16-second interactive **modular analog switchboard & Verlet catenary patch-cord console** on `bm_patchbay.PatchBay` / `PatchRenderer` (drag/snap 1/4" brass TRS cords with live cable physics & drop-shadows, 3D PBR keycaps & polycarbonate overload guard, JFA SDF header badge, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_drone`, `bm_patchbay`, `ui` |
+| `examples/invisible_wing/` | **`SECTOR-09 // THE INVISIBLE WING`** — Full-bleed `1280×720` 36-second 4-act interactive **3D volumetric LIDAR analog-horror episode** composing `bm_lidar`, `bm_type`, `bm_controls`, `bm_drone`, and `bm_voice_fx` (`PillarHall` 905 nm point-cloud sweep from `0.00 LUX` first sweep through acoustic contact, `09-E` breach & `1.4m` overdrive, polycarbonate guard & tactile scanner deck, 48 kHz stereo horror soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_drone`, `bm_voice_fx`, `bm_lidar`, `ui` |
 
 #### Studio, Fluid Physics & Spatial Desktop (`6` Apps)
 
@@ -101,12 +106,12 @@ let rc = field.step_and_shade(uniforms, 8u64, mut stats)?
 ## Quick Start
 
 ```sh
-# Check, lint all 49 own packages, and run the entire native test suite
+# Check, lint all 54 own packages, and run the entire native test suite
 blood check
-blood lint bm_core bm_gpu bm_looks bm_glass bm_canvas bm_export bm_audio bm_scene bm_physics bm_wm bm_tactile bm_episode bm_sound bm_scene3d bm_camcorder bm_bathysphere bm_terminal bm_stripchart bm_tilering bm_type bm_controls bm_footage bm_drone bm_dossier bm_voice_fx bm_entity bm_vfx bm_lidar prism_studio avatar_studio hyperfluid_console aetherium_os photonic_fluid_os nexus_desktop signal09 orbital12 frequency04 stairwell087 mainframe079 siteecho meridian_vault type_foundry tactile_deck vfx_stage blindspot lidar_scan microfiche1974 specimen119 glass_garden
+blood lint bm_core bm_gpu bm_looks bm_glass bm_canvas bm_export bm_audio bm_scene bm_physics bm_wm bm_tactile bm_episode bm_sound bm_scene3d bm_camcorder bm_bathysphere bm_terminal bm_stripchart bm_tilering bm_type bm_controls bm_footage bm_drone bm_dossier bm_voice_fx bm_entity bm_vfx bm_lidar bm_lighting bm_patchbay prism_studio avatar_studio hyperfluid_console aetherium_os photonic_fluid_os nexus_desktop signal09 orbital12 frequency04 stairwell087 mainframe079 siteecho meridian_vault type_foundry tactile_deck vfx_stage blindspot lidar_scan microfiche1974 specimen119 glass_garden shadow_lab patch_bay invisible_wing
 BLOOD_NO_VERDICT_CACHE=1 blood test --show-output
 
-# Build all 21 flagship apps
+# Build all 24 flagship apps
 blood build prism_studio.main -o bloodmagic-prism
 blood build avatar_studio.main -o bloodmagic-avatar
 blood build hyperfluid_console.main -o bloodmagic-hyperfluid
@@ -128,6 +133,9 @@ blood build lidar_scan.main -o bloodmagic-lidar-scan
 blood build microfiche1974.main -o bloodmagic-microfiche1974
 blood build specimen119.main -o bloodmagic-specimen119
 blood build glass_garden.main -o bloodmagic-glass-garden
+blood build shadow_lab.main -o bloodmagic-shadow-lab
+blood build patch_bay.main -o bloodmagic-patch-bay
+blood build invisible_wing.main -o bloodmagic-invisible-wing
 
 # Interactive launch (set NEXUS_REPO_DIR to monitor any git repo in nexus_desktop; defaults to ".")
 ./bloodmagic-type-foundry
@@ -197,7 +205,9 @@ NEXUS_REPO_DIR=. ./bloodmagic-nexus
 
 ## Verified Apple Silicon Receipts (Apple M2 Max)
 
-- **Workspace checks**: `blood check` PASS, `blood lint` **0 findings** across all **49** checked packages (`28` pure/Blood/CoreText/Metal libraries + `21` examples; `metal` FFI crate tested natively), **`192 / 192`** native tests PASS (`0` failed, `0` skipped, `0` refused).
+- **Workspace checks**: `blood check` PASS, `blood lint` **0 findings** across all **54** checked packages (`30` pure/Blood/CoreText/Metal libraries + `24` examples; `metal` FFI crate tested natively), **`214 / 214`** native tests PASS (`0` failed, `0` skipped, `0` refused).
+- **`bm_lighting`, `bm_patchbay` & 3 flagship showcases/episodes (`examples/shadow_lab`, `examples/patch_bay`, `examples/invisible_wing`)**:
+  - Native test suite proves persistent 2D raymarched SDF shadow-casting lightmap & volumetric dust-beam Metal compute dispatch (`bm_lighting`, `examples/shadow_lab`), Verlet catenary patch-cord physics (`16` cables × `16` nodes, `32` TRS jacks), signal routing & GPU switchboard renderer (`bm_patchbay`, `examples/patch_bay`), and `examples/invisible_wing` 36-second 4-act 3D volumetric LIDAR horror console with `0` lint findings and `0` steady-state heap allocs.
 - **`bm_lidar` & 4 flagship showcases (`examples/lidar_scan`, `examples/microfiche1974`, `examples/specimen119`, `examples/glass_garden`)**:
   - Native test suite proves persistent 65,536-point Metal GPU LIDAR ring-buffer sweeps, anomaly alerts, center-ray queries & zero-alloc console dispatch (`bm_lidar`, `examples/lidar_scan`), plus all 3 archival/containment flagship consoles (`examples/microfiche1974`, `examples/specimen119`, `examples/glass_garden`) running clean deterministic procedural fallbacks on a fresh clone with `0` lint findings and `0` steady-state heap allocs.
 - **`bm_dossier`, `bm_voice_fx`, `bm_entity` (+ `scripts/bake_entity.py`), `bm_vfx` & flagship showcases (`examples/vfx_stage`, `examples/blindspot`)**:

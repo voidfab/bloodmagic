@@ -1,0 +1,192 @@
+namespace bm_patchbay
+
+pub const SURFACE_UNIFORM_FLOATS: u64 = 16u64
+pub const JACKS_GPU_FLOATS: u64 = MAX_JACKS * 8u64
+pub const CABLES_GPU_FLOATS: u64 = MAX_CABLES * 12u64
+pub const NODES_GPU_FLOATS: u64 = TOTAL_NODES * 4u64
+
+/// Reusable zero-steady-state-allocation Apple Silicon Metal compute renderer for `PatchBay`.
+/// Allocates all Metal buffers & host staging buffers once at `create()`, never per frame.
+pub struct PatchRenderer {
+    dev: metal.Device
+    queue: metal.Queue
+    lib: metal.Library
+    cache: metal.PipelineCache
+    pipe: metal.Pipeline
+    uniform_buf: metal.Buffer
+    jacks_buf: metal.Buffer
+    cables_buf: metal.Buffer
+    nodes_buf: metal.Buffer
+    output_buf: metal.Buffer
+    uniform_host: buf<f32>
+    jacks_host: buf<f32>
+    cables_host: buf<f32>
+    nodes_host: buf<f32>
+    staging: std.bytes.Bytes
+    pub width: u64
+    pub height: u64
+    pub byte_size: u64
+    pub info: bm_gpu.HardwareInfo
+    pub last_gpu_us: u64
+}
+
+pub fn PatchRenderer.create(width: u64, height: u64) -> PatchRenderer needs { metal.MetalSys } fails { metal.Error } {
+    if width == 0u64 || height == 0u64 || width > 8192u64 || height > 8192u64 {
+        fail metal.Error { message: "invalid PatchRenderer dimensions" }
+    }
+
+    let pixel_count = width * height
+    let byte_size = pixel_count * 4u64
+
+    let dev = metal.Device.system_default()?
+    errdefer dev.close()
+    let device_name = dev.name()
+    let unified_memory = dev.has_unified_memory()
+    let working_set_mb = dev.recommended_working_set() / (1024u64 * 1024u64)
+
+    let queue = dev.new_queue()?
+    errdefer queue.close()
+    let lib = dev.new_library(MSL_PATCHBAY_LIB)?
+    errdefer lib.close()
+    let cache = lib.new_pipeline_cache()?
+    errdefer cache.close()
+    let pipe = cache.get("bmpb_render_patchbay")?
+    errdefer pipe.close()
+    let max_threads_per_tg = pipe.max_threads()
+
+    let uniform_buf = dev.new_buffer(SURFACE_UNIFORM_FLOATS * 4u64)?
+    errdefer uniform_buf.close()
+    let jacks_buf = dev.new_buffer(JACKS_GPU_FLOATS * 4u64)?
+    errdefer jacks_buf.close()
+    let cables_buf = dev.new_buffer(CABLES_GPU_FLOATS * 4u64)?
+    errdefer cables_buf.close()
+    let nodes_buf = dev.new_buffer(NODES_GPU_FLOATS * 4u64)?
+    errdefer nodes_buf.close()
+    let output_buf = dev.new_buffer(byte_size)?
+    errdefer output_buf.close()
+
+    PatchRenderer {
+        dev,
+        queue,
+        lib,
+        cache,
+        pipe,
+        uniform_buf,
+        jacks_buf,
+        cables_buf,
+        nodes_buf,
+        output_buf,
+        uniform_host: std.buf.filled<f32>(SURFACE_UNIFORM_FLOATS, 0.0),
+        jacks_host: std.buf.filled<f32>(JACKS_GPU_FLOATS, 0.0),
+        cables_host: std.buf.filled<f32>(CABLES_GPU_FLOATS, 0.0),
+        nodes_host: std.buf.filled<f32>(NODES_GPU_FLOATS, 0.0),
+        staging: std.bytes.Bytes.zeroed(byte_size),
+        width,
+        height,
+        byte_size,
+        info: bm_gpu.HardwareInfo {
+            device_name,
+            unified_memory,
+            working_set_mb,
+            max_threads_per_tg,
+        },
+        last_gpu_us: 0u64,
+    }
+}
+
+pub fn PatchRenderer.close(move r: PatchRenderer) needs { metal.MetalSys } {
+    r.output_buf.close()
+    r.nodes_buf.close()
+    r.cables_buf.close()
+    r.jacks_buf.close()
+    r.uniform_buf.close()
+    r.pipe.close()
+    r.cache.close()
+    r.lib.close()
+    r.queue.close()
+    r.dev.close()
+}
+
+pub fn PatchRenderer.staging_view(r: PatchRenderer) -> [u8] {
+    r.staging.view_of()
+}
+
+/// Dispatches one Metal compute frame of the standalone `PatchBay` surface with 0 steady-state heap allocs.
+pub fn PatchRenderer.render(
+    mut r: PatchRenderer,
+    bay: PatchBay,
+    light_x: f32,
+    light_y: f32,
+    light_z: f32,
+    warmth: f32,
+    mut stats: bm_core.FrameStats,
+) -> bm_gpu.DispatchReceipt needs { metal.MetalSys } fails { metal.Error } {
+    r.uniform_host[0u64] = r.width.to_f32()
+    r.uniform_host[1u64] = r.height.to_f32()
+    r.uniform_host[2u64] = bay.time_s
+    r.uniform_host[3u64] = light_x
+    r.uniform_host[4u64] = light_y
+    r.uniform_host[5u64] = light_z
+    r.uniform_host[6u64] = warmth
+    r.uniform_host[7u64] = bay.jack_count.to_f32()
+    r.uniform_host[8u64] = MAX_CABLES.to_f32()
+    r.uniform_host[9u64] = bay.overload_level
+    r.uniform_host[10u64] = bay.seismic_energy
+    r.uniform_host[11u64] = bay.hovered_jack.to_f32()
+
+    let u_sl: [f32] = std.buf.slice<f32>(r.uniform_host, 0u64, SURFACE_UNIFORM_FLOATS)
+    let j_sl: [f32] = std.buf.slice_mut<f32>(mut r.jacks_host, 0u64, JACKS_GPU_FLOATS)
+    let c_sl: [f32] = std.buf.slice_mut<f32>(mut r.cables_host, 0u64, CABLES_GPU_FLOATS)
+    let n_sl: [f32] = std.buf.slice_mut<f32>(mut r.nodes_host, 0u64, NODES_GPU_FLOATS)
+
+    pack_jacks_gpu(bay, mut j_sl)
+    pack_cables_gpu(bay, mut c_sl)
+    pack_nodes_gpu(bay, mut n_sl)
+
+    r.uniform_buf.write_f32(0u64, u_sl)?
+    r.jacks_buf.write_f32(0u64, j_sl)?
+    r.cables_buf.write_f32(0u64, c_sl)?
+    r.nodes_buf.write_f32(0u64, n_sl)?
+
+    let tx = if r.width < 16u64 { r.width } else { 16u64 }
+    let ty = if r.height < 16u64 { r.height } else { 16u64 }
+
+    let t0 = std.perf.now_ns()
+    let cb = r.queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    enc.set_buffer(0u64, r.uniform_buf, 0u64)?
+    enc.set_buffer(1u64, r.jacks_buf, 0u64)?
+    enc.set_buffer(2u64, r.cables_buf, 0u64)?
+    enc.set_buffer(3u64, r.nodes_buf, 0u64)?
+    enc.set_buffer(4u64, r.output_buf, 0u64)?
+    enc.set_pipeline(r.pipe)?
+    enc.dispatch_threads(r.width, r.height, 1u64, tx, ty, 1u64)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    let t1 = std.perf.now_ns()
+
+    let dst: [u8] = r.staging.slice_mut(0u64, r.byte_size)
+    r.output_buf.read(0u64, mut dst)?
+
+    let gpu_ns = cb.gpu_time_ns()
+    let wall_ns = if t1 > t0 { t1 - t0 } else { 1000u64 }
+    let used_gpu_clock = gpu_ns > 0u64
+    let gpu_us = if used_gpu_clock {
+        let u = gpu_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    } else {
+        let u = wall_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    }
+    let wall_us = {
+        let u = wall_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    }
+
+    r.last_gpu_us = gpu_us
+    stats.record_dispatch(gpu_us, wall_us)
+    bm_gpu.DispatchReceipt { gpu_us, wall_us, gpu_ns, wall_ns, used_gpu_clock }
+}
