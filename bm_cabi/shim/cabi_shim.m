@@ -15,11 +15,16 @@
 #define BMC_MAX_DIM 8192u
 
 /* Buffer slot conventions shared with src/cabi.blood:
- * Charts:    0=uniform(640), 1=data(20480), 2=badge(245760)
- * NodeGraph: 0=uniform(144), 1=nodes(3072), 2=ports(8192), 3=edges(6144)
- * Optics:    0=uniform(256), 1=sizes(16)
- * Dock:      0=uniform(128), 1=leaves(768), 2=tabs(1024), 3=splits(512), 4=tab_text(1024), 5=sdf_atlas(196608)
- * Timeline:  0=uniform(512), 1=tracks(512), 2=clips(2048), 3=kfs(4096), 4=spans(5120), 5=text(4096), 6=sdf_atlas(196608), 8=curve_lut(4096)
+ * Charts:         0=uniform(640), 1=data(20480), 2=badge(245760)
+ * NodeGraph:      0=uniform(144), 1=nodes(3072), 2=ports(8192), 3=edges(6144)
+ * Optics:         0=uniform(256), 1=sizes(16)
+ * Dock:           0=uniform(128), 1=leaves(768), 2=tabs(1024), 3=splits(512), 4=tab_text(1024), 5=sdf_atlas(196608)
+ * Timeline:       0=uniform(512), 1=tracks(512), 2=clips(2048), 3=kfs(4096), 4=spans(5120), 5=text(4096), 6=sdf_atlas(196608), 8=curve_lut(4096)
+ * DevTools:       0=uniform(384), 1=audit(1024), 2=stops(768), 3=frames(1920), 4=spans(7168), 5=text(8192), 6=sdf_atlas(196608)
+ * CanvasPro:      0=uniform(256), 1=nodes(3072)
+ * Markdown:       0=uniform(256), 1=blocks(3072)
+ * Tree:           0=uniform(256), 1=rows(2048)
+ * EffectsSummary: 0=uniform(256), 1=services(512)
  */
 
 typedef struct BmcSurface {
@@ -44,6 +49,8 @@ typedef struct BmcSurface {
     uint8_t dirty;
     uint32_t last_gpu_us;
     uint32_t stride_bytes;
+    uint32_t iosurface_bytes_per_row;
+    uint8_t skip_readback;
     uint32_t num_bufs;
     uint32_t iosurface_id;
     uint32_t buf_sizes[BMC_MAX_BUFS];
@@ -128,6 +135,7 @@ static void bmc_release_surface_targets(BmcSurface *s) {
     }
     s->iosurface_id = 0u;
     s->stride_bytes = 0u;
+    s->iosurface_bytes_per_row = 0u;
 }
 
 static int32_t bmc_alloc_surface_targets(BmcSurface *s, uint32_t width, uint32_t height) {
@@ -193,6 +201,7 @@ static int32_t bmc_alloc_surface_targets(BmcSurface *s, uint32_t width, uint32_t
     s->width = width;
     s->height = height;
     s->stride_bytes = stride;
+    s->iosurface_bytes_per_row = (surf != NULL) ? (uint32_t)io_bpr : stride;
     return BM_OK;
 }
 
@@ -262,6 +271,28 @@ static int32_t bmc_alloc_widget_bufs(BmcSurface *s, uint32_t kind) {
         if (bmc_alloc_buf(s, 6, 196608u) != BM_OK) return BM_ERR_GPU;
         if (bmc_alloc_buf(s, 8, 4096u) != BM_OK) return BM_ERR_GPU;
         return BM_OK;
+    case BM_WIDGET_DEVTOOLS:
+        if (bmc_alloc_buf(s, 0, 384u) != BM_OK) return BM_ERR_GPU;
+        if (bmc_alloc_buf(s, 1, 1024u) != BM_OK) return BM_ERR_GPU;
+        if (bmc_alloc_buf(s, 2, 768u) != BM_OK) return BM_ERR_GPU;
+        if (bmc_alloc_buf(s, 3, 1920u) != BM_OK) return BM_ERR_GPU;
+        if (bmc_alloc_buf(s, 4, 7168u) != BM_OK) return BM_ERR_GPU;
+        if (bmc_alloc_buf(s, 5, 8192u) != BM_OK) return BM_ERR_GPU;
+        if (bmc_alloc_buf(s, 6, 196608u) != BM_OK) return BM_ERR_GPU;
+        return BM_OK;
+    case BM_WIDGET_CANVAS_PRO:
+    case BM_WIDGET_MARKDOWN:
+        if (bmc_alloc_buf(s, 0, 256u) != BM_OK) return BM_ERR_GPU;
+        if (bmc_alloc_buf(s, 1, 3072u) != BM_OK) return BM_ERR_GPU;
+        return BM_OK;
+    case BM_WIDGET_TREE:
+        if (bmc_alloc_buf(s, 0, 256u) != BM_OK) return BM_ERR_GPU;
+        if (bmc_alloc_buf(s, 1, 2048u) != BM_OK) return BM_ERR_GPU;
+        return BM_OK;
+    case BM_WIDGET_EFFECTS_SUMMARY:
+        if (bmc_alloc_buf(s, 0, 256u) != BM_OK) return BM_ERR_GPU;
+        if (bmc_alloc_buf(s, 1, 512u) != BM_OK) return BM_ERR_GPU;
+        return BM_OK;
     default:
         return BM_ERR_INVALID_ARG;
     }
@@ -313,6 +344,15 @@ int32_t bmc_compile_widget_pipeline(
             id<MTLFunction> f0 = [lib newFunctionWithName:@"tl_jfa_seed"];
             id<MTLFunction> f1 = [lib newFunctionWithName:@"tl_jfa_step"];
             id<MTLFunction> f2 = [lib newFunctionWithName:@"tl_jfa_pack"];
+            if (f0 && f1 && f2) {
+                s->pipe_jfa_seed = [s->dev newComputePipelineStateWithFunction:f0 error:nil];
+                s->pipe_jfa_step = [s->dev newComputePipelineStateWithFunction:f1 error:nil];
+                s->pipe_jfa_pack = [s->dev newComputePipelineStateWithFunction:f2 error:nil];
+            }
+        } else if (s->widget_kind == BM_WIDGET_DEVTOOLS) {
+            id<MTLFunction> f0 = [lib newFunctionWithName:@"dt_jfa_seed"];
+            id<MTLFunction> f1 = [lib newFunctionWithName:@"dt_jfa_step"];
+            id<MTLFunction> f2 = [lib newFunctionWithName:@"dt_jfa_pack"];
             if (f0 && f1 && f2) {
                 s->pipe_jfa_seed = [s->dev newComputePipelineStateWithFunction:f0 error:nil];
                 s->pipe_jfa_step = [s->dev newComputePipelineStateWithFunction:f1 error:nil];
@@ -372,7 +412,7 @@ int32_t bmc_bake_jfa_atlas(uint64_t slot, const uint8_t *alpha_ptr, size_t alpha
     const uint32_t W = 512u;
     const uint32_t H = 384u;
     const uint32_t N = W * H;
-    const uint32_t is_tl = (s->widget_kind == BM_WIDGET_TIMELINE) ? 1u : 0u;
+    const uint32_t is_tl = (s->widget_kind == BM_WIDGET_TIMELINE || s->widget_kind == BM_WIDGET_DEVTOOLS) ? 1u : 0u;
     const uint32_t sdf_idx = is_tl ? 6u : 5u;
     id<MTLBuffer> sdf_buf = s->bufs[sdf_idx];
     if (!sdf_buf) return BM_ERR_GPU;
@@ -498,6 +538,7 @@ uint64_t bmc_surface_create(uint32_t widget_kind, uint32_t width, uint32_t heigh
         s->paused = 0u;
         s->dirty = 1u;
         s->last_gpu_us = 0u;
+        s->skip_readback = 0u;
         s->dev = dev;
         s->queue = queue;
 
@@ -513,9 +554,7 @@ uint64_t bmc_surface_create(uint32_t widget_kind, uint32_t width, uint32_t heigh
             bmc_free_slot(s);
             return 0u;
         }
-        if (widget_kind == BM_WIDGET_DOCK || widget_kind == BM_WIDGET_TIMELINE) {
-            (void)bm_cabi_blood_bake_atlas((uint64_t)slot_idx, widget_kind);
-        }
+        (void)bm_cabi_blood_bake_atlas((uint64_t)slot_idx, widget_kind);
     }
     return ((uint64_t)s->generation << 32u) | (uint64_t)(slot_idx + 1u);
 }
@@ -587,6 +626,27 @@ int32_t bmc_surface_set_theme(uint64_t handle, uint32_t theme_id) {
     return BM_OK;
 }
 
+int32_t bmc_surface_set_skip_readback(uint64_t handle, uint32_t skip) {
+    BmcSurface *s = bmc_resolve(handle, NULL);
+    if (!s) return BM_ERR_INVALID_HANDLE;
+    s->skip_readback = skip ? 1u : 0u;
+    return BM_OK;
+}
+
+int32_t bmc_surface_iosurface_info(uint64_t handle, BmIOSurfaceInfo *out_info) {
+    if (!out_info) return BM_ERR_NULL_OUT;
+    BmcSurface *s = bmc_resolve(handle, NULL);
+    if (!s) return BM_ERR_INVALID_HANDLE;
+    out_info->iosurface_id = s->iosurface_id;
+    out_info->iosurface_bytes_per_row = s->iosurface_bytes_per_row;
+    out_info->mtl_texture_ptr = (__bridge const void *)s->mtl_texture;
+    out_info->width = s->width;
+    out_info->height = s->height;
+    out_info->skip_readback = s->skip_readback;
+    memset(out_info->reserved, 0, sizeof(out_info->reserved));
+    return BM_OK;
+}
+
 static int32_t bmc_dispatch_widget(BmcSurface *s, uint32_t *out_gpu_us) {
     @autoreleasepool {
         uint64_t t0 = bmc_now_ns();
@@ -634,6 +694,24 @@ static int32_t bmc_dispatch_widget(BmcSurface *s, uint32_t *out_gpu_us) {
             [enc setBuffer:s->bufs[6] offset:0 atIndex:6];
             [enc setBuffer:s->output_buf offset:0 atIndex:7];
             [enc setBuffer:s->bufs[8] offset:0 atIndex:8];
+            break;
+        case BM_WIDGET_DEVTOOLS:
+            [enc setBuffer:s->bufs[0] offset:0 atIndex:0];
+            [enc setBuffer:s->bufs[1] offset:0 atIndex:1];
+            [enc setBuffer:s->bufs[2] offset:0 atIndex:2];
+            [enc setBuffer:s->bufs[3] offset:0 atIndex:3];
+            [enc setBuffer:s->bufs[4] offset:0 atIndex:4];
+            [enc setBuffer:s->bufs[5] offset:0 atIndex:5];
+            [enc setBuffer:s->bufs[6] offset:0 atIndex:6];
+            [enc setBuffer:s->output_buf offset:0 atIndex:7];
+            break;
+        case BM_WIDGET_CANVAS_PRO:
+        case BM_WIDGET_MARKDOWN:
+        case BM_WIDGET_TREE:
+        case BM_WIDGET_EFFECTS_SUMMARY:
+            [enc setBuffer:s->bufs[0] offset:0 atIndex:0];
+            [enc setBuffer:s->bufs[1] offset:0 atIndex:1];
+            [enc setBuffer:s->output_buf offset:0 atIndex:2];
             break;
         default:
             [enc endEncoding];
@@ -729,10 +807,15 @@ int32_t bmc_surface_step_and_render(uint64_t handle, float dt_ms, BmFrameView *o
     uint64_t allocs_after = bm_cabi_blood_heap_allocs();
     uint64_t allocs_delta = (allocs_after >= allocs_before) ? (allocs_after - allocs_before) : 0u;
 
-    out_frame->pixels_bgra = (const uint8_t *)[s->output_buf contents];
+    if (s->skip_readback != 0u) {
+        out_frame->pixels_bgra = NULL;
+        out_frame->stride_bytes = s->iosurface_bytes_per_row;
+    } else {
+        out_frame->pixels_bgra = (const uint8_t *)[s->output_buf contents];
+        out_frame->stride_bytes = s->stride_bytes;
+    }
     out_frame->width = s->width;
     out_frame->height = s->height;
-    out_frame->stride_bytes = s->stride_bytes;
     out_frame->mtl_texture_ptr = (__bridge const void *)s->mtl_texture;
     out_frame->iosurface_id = s->iosurface_id;
     out_frame->dirty = was_dirty;

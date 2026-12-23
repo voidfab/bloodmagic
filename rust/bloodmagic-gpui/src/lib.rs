@@ -7,7 +7,8 @@ pub mod gpui_element;
 
 pub use host::{FrameTelemetry, HeadlessHost, HostViewport, SurfaceHost};
 pub use surface::{
-    abi_version, BloodSurface, BmError, FrameSnapshot, Modifiers, PointerKind, ThemeId, WidgetKind,
+    abi_version, BloodSurface, BmError, FrameSnapshot, IOSurfaceFrame, IOSurfaceInfo, Modifiers,
+    PointerKind, ThemeId, WidgetKind,
 };
 
 #[cfg(feature = "gpui")]
@@ -70,7 +71,48 @@ mod tests {
     }
 
     #[test]
-    fn all_five_widgets_raii_create_render_destroy() {
+    fn ffi_iosurface_info_layout_parity() {
+        assert_eq!(size_of::<sys::BmIOSurfaceInfo>(), 32);
+        assert_eq!(align_of::<sys::BmIOSurfaceInfo>(), 8);
+        assert_eq!(offset_of!(sys::BmIOSurfaceInfo, iosurface_id), 0);
+        assert_eq!(offset_of!(sys::BmIOSurfaceInfo, iosurface_bytes_per_row), 4);
+        assert_eq!(offset_of!(sys::BmIOSurfaceInfo, mtl_texture_ptr), 8);
+        assert_eq!(offset_of!(sys::BmIOSurfaceInfo, width), 16);
+        assert_eq!(offset_of!(sys::BmIOSurfaceInfo, height), 20);
+        assert_eq!(offset_of!(sys::BmIOSurfaceInfo, skip_readback), 24);
+    }
+
+    #[test]
+    fn iosurface_zero_copy_info_and_skip_readback() {
+        for kind in WidgetKind::ALL {
+            let mut surface = BloodSurface::new(kind, 320, 180, 1.0).expect("create");
+            let info0 = surface.iosurface_info().expect("iosurface_info");
+            assert_ne!(info0.iosurface_id, 0);
+            assert!(info0.iosurface_bytes_per_row >= 320 * 4);
+            assert!(!info0.mtl_texture_ptr.is_null());
+            assert!(!info0.skip_readback);
+
+            let io_frame = surface.render_iosurface_only(16.67).expect("iosurface only");
+            assert_eq!(io_frame.iosurface_id, info0.iosurface_id);
+            assert_eq!(io_frame.iosurface_bytes_per_row, info0.iosurface_bytes_per_row);
+            assert_eq!(io_frame.mtl_texture_ptr, info0.mtl_texture_ptr);
+            assert!(io_frame.gpu_us > 0);
+            assert!(!surface.skip_cpu_readback());
+
+            surface.set_skip_cpu_readback(true).expect("enable skip_readback");
+            assert!(surface.iosurface_info().expect("info").skip_readback);
+            let snap = surface.step_and_render(16.67).expect("skip render");
+            assert!(snap.skip_readback());
+            assert!(snap.pixels_bgra().is_empty());
+            assert_ne!(snap.iosurface_id(), 0);
+            assert!(!snap.mtl_texture_ptr().is_null());
+            assert_eq!(snap.heap_allocs(), 0);
+        }
+    }
+
+    #[test]
+    fn all_ten_widgets_raii_create_render_destroy() {
+        assert_eq!(WidgetKind::ALL.len(), 10);
         for kind in WidgetKind::ALL {
             let mut surface = BloodSurface::new(kind, 320, 180, 2.0)
                 .unwrap_or_else(|e| panic!("failed to create {}: {e}", kind.name()));
@@ -96,9 +138,10 @@ mod tests {
                 snap.stride_bytes(),
             );
             assert!(
-                var > 1.0,
-                "{} rendered blank frame (luma variance={var})",
-                kind.name()
+                var.sqrt() > 2.0,
+                "{} rendered blank frame (luma stddev={})",
+                kind.name(),
+                var.sqrt()
             );
         }
     }

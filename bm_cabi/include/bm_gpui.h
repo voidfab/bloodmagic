@@ -9,14 +9,19 @@
 extern "C" {
 #endif
 
-#define BM_ABI_VERSION 1u
+#define BM_ABI_VERSION 2u
 
-#define BM_WIDGET_CHARTS    0u
-#define BM_WIDGET_NODEGRAPH 1u
-#define BM_WIDGET_OPTICS    2u
-#define BM_WIDGET_DOCK      3u
-#define BM_WIDGET_TIMELINE  4u
-#define BM_WIDGET_COUNT     5u
+#define BM_WIDGET_CHARTS          0u
+#define BM_WIDGET_NODEGRAPH       1u
+#define BM_WIDGET_OPTICS          2u
+#define BM_WIDGET_DOCK            3u
+#define BM_WIDGET_TIMELINE        4u
+#define BM_WIDGET_DEVTOOLS        5u
+#define BM_WIDGET_CANVAS_PRO      6u
+#define BM_WIDGET_MARKDOWN        7u
+#define BM_WIDGET_TREE            8u
+#define BM_WIDGET_EFFECTS_SUMMARY 9u
+#define BM_WIDGET_COUNT           10u
 
 #define BM_POINTER_MOVE 0u
 #define BM_POINTER_DOWN 1u
@@ -46,6 +51,16 @@ typedef struct BmFrameView {
     uint64_t heap_allocs;
 } BmFrameView;
 
+typedef struct BmIOSurfaceInfo {
+    uint32_t iosurface_id;
+    uint32_t iosurface_bytes_per_row;
+    const void *mtl_texture_ptr;
+    uint32_t width;
+    uint32_t height;
+    uint8_t skip_readback;
+    uint8_t reserved[7];
+} BmIOSurfaceInfo;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(BmFrameView) == 56, "BmFrameView size must be 56 bytes");
 _Static_assert(offsetof(BmFrameView, pixels_bgra) == 0, "pixels_bgra offset");
@@ -57,6 +72,14 @@ _Static_assert(offsetof(BmFrameView, iosurface_id) == 32, "iosurface_id offset")
 _Static_assert(offsetof(BmFrameView, dirty) == 36, "dirty offset");
 _Static_assert(offsetof(BmFrameView, gpu_us) == 40, "gpu_us offset");
 _Static_assert(offsetof(BmFrameView, heap_allocs) == 48, "heap_allocs offset");
+
+_Static_assert(sizeof(BmIOSurfaceInfo) == 32, "BmIOSurfaceInfo size must be 32 bytes");
+_Static_assert(offsetof(BmIOSurfaceInfo, iosurface_id) == 0, "iosurface_id offset");
+_Static_assert(offsetof(BmIOSurfaceInfo, iosurface_bytes_per_row) == 4, "iosurface_bytes_per_row offset");
+_Static_assert(offsetof(BmIOSurfaceInfo, mtl_texture_ptr) == 8, "mtl_texture_ptr offset");
+_Static_assert(offsetof(BmIOSurfaceInfo, width) == 16, "width offset");
+_Static_assert(offsetof(BmIOSurfaceInfo, height) == 20, "height offset");
+_Static_assert(offsetof(BmIOSurfaceInfo, skip_readback) == 24, "skip_readback offset");
 #endif
 
 uint32_t bm_abi_version(void);
@@ -66,6 +89,8 @@ int32_t  bm_surface_pointer(uint64_t handle, uint32_t kind, float x, float y, ui
 int32_t  bm_surface_scroll(uint64_t handle, float dx, float dy);
 int32_t  bm_surface_key(uint64_t handle, uint32_t keycode, uint32_t mods);
 int32_t  bm_surface_set_theme(uint64_t handle, uint32_t theme_id);
+int32_t  bm_surface_set_skip_readback(uint64_t handle, uint32_t skip);
+int32_t  bm_surface_iosurface_info(uint64_t handle, BmIOSurfaceInfo *out_info);
 int32_t  bm_surface_step_and_render(uint64_t handle, float dt_ms, BmFrameView *out_frame);
 int32_t  bm_surface_destroy(uint64_t handle);
 

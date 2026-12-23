@@ -7,9 +7,12 @@ use bloodmagic_gpui::{
     abi_version, BloodSurface, Modifiers, PointerKind, ThemeId, WidgetKind,
 };
 
-const TILE_W: u32 = 1280;
-const TILE_H: u32 = 720;
-const FRAMES: usize = 30;
+const COMP_W: u32 = 2560;
+const COMP_H: u32 = 1440;
+const TILE_W: u32 = 620;
+const TILE_H: u32 = 348;
+const WIDE_W: u32 = 1256;
+const FRAMES: usize = 20;
 
 fn luma_stddev(bgra: &[u8], width: u32, height: u32) -> f64 {
     let mut sum = 0.0f64;
@@ -32,6 +35,24 @@ fn luma_stddev(bgra: &[u8], width: u32, height: u32) -> f64 {
     (sum_sq / n - mean * mean).max(0.0).sqrt()
 }
 
+fn fill_rect(dst: &mut [u8], dst_w: u32, x: u32, y: u32, w: u32, h: u32, bgra: [u8; 4]) {
+    let stride = (dst_w as usize) * 4;
+    for row_y in y..(y + h).min(COMP_H) {
+        let off = (row_y as usize) * stride + (x as usize) * 4;
+        let end = (off + (w as usize) * 4).min((row_y as usize + 1) * stride);
+        for px in dst[off..end].chunks_exact_mut(4) {
+            px.copy_from_slice(&bgra);
+        }
+    }
+}
+
+fn stroke_rect(dst: &mut [u8], dst_w: u32, x: u32, y: u32, w: u32, h: u32, bgra: [u8; 4]) {
+    fill_rect(dst, dst_w, x, y, w, 1, bgra);
+    fill_rect(dst, dst_w, x, y + h - 1, w, 1, bgra);
+    fill_rect(dst, dst_w, x, y, 1, h, bgra);
+    fill_rect(dst, dst_w, x + w - 1, y, 1, h, bgra);
+}
+
 fn blit_tile(
     dst: &mut [u8],
     dst_w: u32,
@@ -50,22 +71,77 @@ fn blit_tile(
     }
 }
 
-fn draw_crosshair_border(dst: &mut [u8], w: u32, h: u32) {
-    let stride = (w as usize) * 4;
-    let mid_x = (w / 2) as usize;
-    let mid_y = (h / 2) as usize;
-    let border: [u8; 4] = [0x44, 0x3A, 0x34, 0xFF];
-    for y in 0..h as usize {
-        for dx in [mid_x.saturating_sub(1), mid_x] {
-            let off = y * stride + dx * 4;
-            dst[off..off + 4].copy_from_slice(&border);
-        }
+fn glyph_5x7(c: char) -> [u8; 7] {
+    match c.to_ascii_uppercase() {
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
+        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        '#' => [0b01010, 0b11111, 0b01010, 0b01010, 0b11111, 0b01010, 0b00000],
+        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+        '|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        _ => [0; 7],
     }
-    for dy in [mid_y.saturating_sub(1), mid_y] {
-        let row = &mut dst[dy * stride..(dy + 1) * stride];
-        for px in row.chunks_exact_mut(4) {
-            px.copy_from_slice(&border);
+}
+
+fn draw_text(dst: &mut [u8], dst_w: u32, x: u32, y: u32, s: &str, scale: u32, bgra: [u8; 4]) {
+    let mut cx = x;
+    for ch in s.chars() {
+        let g = glyph_5x7(ch);
+        for (ry, bits) in g.iter().enumerate() {
+            for rx in 0..5u32 {
+                if (bits >> (4 - rx)) & 1 == 1 {
+                    fill_rect(
+                        dst,
+                        dst_w,
+                        cx + rx * scale,
+                        y + (ry as u32) * scale,
+                        scale,
+                        scale,
+                        bgra,
+                    );
+                }
+            }
         }
+        cx += 6 * scale;
     }
 }
 
@@ -106,123 +182,144 @@ fn encode_png_via_ffmpeg(bgra: &[u8], w: u32, h: u32, out_path: &PathBuf) {
     assert!(status.success(), "ffmpeg failed with status {status}");
 }
 
+fn render_tile(kind: WidgetKind, w: u32, h: u32, theme: ThemeId) -> (Vec<u8>, u32, u32, f64, u32) {
+    let mut surface = BloodSurface::new(kind, w, h, 1.0).expect("create widget surface");
+    surface.set_theme(theme).expect("set_theme");
+    let info = surface.iosurface_info().expect("iosurface_info");
+    assert_ne!(info.iosurface_id, 0);
+    assert!(!info.mtl_texture_ptr.is_null());
+    assert!(info.iosurface_bytes_per_row >= w * 4);
+
+    let _ = surface.step_and_render(16.6667).expect("warmup");
+    let mut sum_us = 0u64;
+    let mut last_bgra = Vec::new();
+    for frame in 0..FRAMES {
+        let t = frame as f32 / FRAMES as f32;
+        let px = (w as f32) * (0.25 + 0.5 * t);
+        let py = (h as f32) * (0.35 + 0.3 * (t * std::f32::consts::PI).sin());
+        let ptr_kind = match frame {
+            4 => PointerKind::Down,
+            14 => PointerKind::Up,
+            _ => PointerKind::Move,
+        };
+        surface
+            .pointer(ptr_kind, px, py, Modifiers::NONE)
+            .expect("pointer");
+        let snap = surface.step_and_render(16.6667).expect("step_and_render");
+        assert_eq!(snap.heap_allocs(), 0, "{} allocated on steady frame", kind.name());
+        sum_us += u64::from(snap.gpu_us());
+        if frame + 1 == FRAMES {
+            last_bgra = snap.to_bgra_tight_vec();
+        }
+    }
+    let avg_us = (sum_us as f64 / FRAMES as f64).round() as u32;
+    let sd = luma_stddev(&last_bgra, w, h);
+    assert!(
+        sd > 2.0,
+        "{} tile appears blank (luma stddev={sd:.2})",
+        kind.name()
+    );
+    (last_bgra, avg_us, info.iosurface_id, sd, info.iosurface_bytes_per_row)
+}
+
 fn main() {
     let out_path = env::var("BLOODMAGIC_PREVIEW_OUT")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| env::args().nth(1))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("bloodmagic-rust-preview.png"));
+        .unwrap_or_else(|| PathBuf::from("bm-cabi-v2-10widgets-proof.png"));
 
     println!("bm_cabi ABI v{}", abi_version());
     println!(
-        "{:<12} {:>8} {:>8} {:>8} {:>8} {:>10} {:>10}",
-        "Widget", "Min(us)", "Avg(us)", "Max(us)", "Allocs", "IOSurface", "LumaSD"
+        "{:<16} {:>7} {:>9} {:>10} {:>10} {:>8}",
+        "Widget", "Avg(us)", "IOSurface", "Bytes/Row", "LumaSD", "Allocs"
     );
 
-    let mut tiles: Vec<(WidgetKind, Vec<u8>)> = Vec::with_capacity(WidgetKind::ALL.len());
+    let bg = [0x14, 0x10, 0x0C, 0xFF];
+    let card_hdr = [0x22, 0x1A, 0x13, 0xFF];
+    let border = [0x4D, 0x3C, 0x2F, 0xFF];
+    let text_hi = [0xFA, 0xF0, 0xE6, 0xFF];
+    let text_acc = [0xF8, 0xBD, 0x38, 0xFF];
+    let text_ok = [0x99, 0xD3, 0x34, 0xFF];
 
-    for (idx, kind) in WidgetKind::ALL.into_iter().enumerate() {
-        let mut surface =
-            BloodSurface::new(kind, TILE_W, TILE_H, 2.0).expect("create widget surface");
-        let theme = if idx % 2 == 0 {
-            ThemeId::Obsidian
-        } else {
-            ThemeId::PaperLight
-        };
-        surface.set_theme(theme).expect("set_theme");
-        // Warmup frame before measuring steady-state 30 frames.
-        let _ = surface.step_and_render(16.6667).expect("warmup");
-
-        let mut min_us = u32::MAX;
-        let mut max_us = 0u32;
-        let mut sum_us = 0u64;
-        let mut max_allocs = 0u64;
-        let mut iosurface_id = 0u32;
-        let mut last_bgra = Vec::new();
-
-        for frame in 0..FRAMES {
-            let t = frame as f32 / FRAMES as f32;
-            let px = (TILE_W as f32) * (0.2 + 0.6 * t);
-            let py = (TILE_H as f32) * (0.3 + 0.4 * (t * std::f32::consts::PI).sin());
-            let ptr_kind = match frame {
-                5 => PointerKind::Down,
-                20 => PointerKind::Up,
-                _ => PointerKind::Move,
-            };
-            surface
-                .pointer(ptr_kind, px, py, Modifiers::NONE)
-                .expect("pointer");
-            if frame % 6 == 0 {
-                surface.scroll(2.0, -3.0).expect("scroll");
-            }
-            if frame == 15 {
-                // Switch back to Obsidian for cohesive dark hero composite on the final frame.
-                surface.set_theme(ThemeId::Obsidian).expect("reset theme");
-            }
-            let snap = surface.step_and_render(16.6667).expect("step_and_render");
-            min_us = min_us.min(snap.gpu_us());
-            max_us = max_us.max(snap.gpu_us());
-            sum_us += u64::from(snap.gpu_us());
-            max_allocs = max_allocs.max(snap.heap_allocs());
-            iosurface_id = snap.iosurface_id();
-            assert_eq!(
-                snap.heap_allocs(),
-                0,
-                "{} allocated {} times on steady frame {}",
-                kind.name(),
-                snap.heap_allocs(),
-                frame
-            );
-            if frame + 1 == FRAMES {
-                last_bgra = snap.to_bgra_tight_vec();
-            }
-        }
-
-        let avg_us = sum_us as f64 / FRAMES as f64;
-        let sd = luma_stddev(&last_bgra, TILE_W, TILE_H);
-        assert!(
-            sd > 2.0,
-            "{} frame appears blank (luma stddev={sd:.2})",
-            kind.name()
-        );
-        println!(
-            "{:<12} {:>8} {:>8.1} {:>8} {:>8} {:>10} {:>10.2}",
-            kind.name(),
-            min_us,
-            avg_us,
-            max_us,
-            max_allocs,
-            iosurface_id,
-            sd
-        );
-        tiles.push((kind, last_bgra));
+    let mut comp = vec![0u8; (COMP_W as usize) * (COMP_H as usize) * 4];
+    for px in comp.chunks_exact_mut(4) {
+        px.copy_from_slice(&bg);
     }
 
-    let comp_w = TILE_W * 2;
-    let comp_h = TILE_H * 2;
-    let mut composite = vec![0u8; (comp_w as usize) * (comp_h as usize) * 4];
-    // 2x2 composite: Charts, NodeGraph, Optics, Timeline (Dock verified in full loop above).
-    let positions = [
-        (WidgetKind::Charts, 0, 0),
-        (WidgetKind::NodeGraph, TILE_W, 0),
-        (WidgetKind::Optics, 0, TILE_H),
-        (WidgetKind::Timeline, TILE_W, TILE_H),
+    draw_text(
+        &mut comp,
+        COMP_W,
+        24,
+        24,
+        "BLOODMAGIC C-ABI V2  |  10 LIVE METAL WIDGETS  |  ZERO-COPY IOSURFACE",
+        3,
+        text_hi,
+    );
+    draw_text(
+        &mut comp,
+        COMP_W,
+        24,
+        58,
+        "2560X1440 PROOF SHEET  |  0 STEADY-STATE HEAP ALLOCS  |  DOCK NARROW + WIDE VERIFIED",
+        2,
+        text_acc,
+    );
+
+    let slots: [(WidgetKind, u32, u32, u32, ThemeId); 11] = [
+        (WidgetKind::Charts, 16, 102, TILE_W, ThemeId::Obsidian),
+        (WidgetKind::NodeGraph, 652, 102, TILE_W, ThemeId::Obsidian),
+        (WidgetKind::Optics, 1288, 102, TILE_W, ThemeId::Obsidian),
+        (WidgetKind::Dock, 1924, 102, TILE_W, ThemeId::PaperLight),
+        (WidgetKind::Timeline, 16, 540, TILE_W, ThemeId::Obsidian),
+        (WidgetKind::DevTools, 652, 540, TILE_W, ThemeId::Obsidian),
+        (WidgetKind::CanvasPro, 1288, 540, TILE_W, ThemeId::Obsidian),
+        (WidgetKind::Markdown, 1924, 540, TILE_W, ThemeId::Obsidian),
+        (WidgetKind::Tree, 16, 978, TILE_W, ThemeId::Obsidian),
+        (WidgetKind::EffectsSummary, 652, 978, TILE_W, ThemeId::Obsidian),
+        (WidgetKind::Dock, 1288, 978, WIDE_W, ThemeId::Obsidian),
     ];
-    for (kind, ox, oy) in positions {
-        let (_, buf) = tiles
-            .iter()
-            .find(|(k, _)| *k == kind)
-            .expect("tile present");
-        blit_tile(&mut composite, comp_w, buf, TILE_W, TILE_H, ox, oy);
-    }
-    draw_crosshair_border(&mut composite, comp_w, comp_h);
 
-    encode_png_via_ffmpeg(&composite, comp_w, comp_h, &out_path);
+    for (idx, (kind, ox, oy, w, theme)) in slots.into_iter().enumerate() {
+        let (buf, avg_us, surf_id, sd, bpr) = render_tile(kind, w, TILE_H, theme);
+        let label = if idx == 10 {
+            format!("DOCK WIDE ({}X{})  {}US  ID#{}", w, TILE_H, avg_us, surf_id)
+        } else if kind == WidgetKind::Dock {
+            format!("3 DOCK NARROW ({}X{})  {}US  ID#{}", w, TILE_H, avg_us, surf_id)
+        } else {
+            format!("{} {}  {}US  ID#{}  SD:{:.1}", idx, kind.name(), avg_us, surf_id, sd)
+        };
+        println!(
+            "{:<16} {:>7} {:>9} {:>10} {:>10.2} {:>8}",
+            if idx == 10 { "Dock(Wide)" } else { kind.name() },
+            avg_us,
+            surf_id,
+            bpr,
+            sd,
+            0
+        );
+        fill_rect(&mut comp, COMP_W, ox, oy, w, 32, card_hdr);
+        draw_text(&mut comp, COMP_W, ox + 10, oy + 9, &label, 2, if idx == 10 || kind == WidgetKind::Dock { text_ok } else { text_hi });
+        blit_tile(&mut comp, COMP_W, &buf, w, TILE_H, ox, oy + 32);
+        stroke_rect(&mut comp, COMP_W, ox, oy, w, TILE_H + 32, border);
+    }
+
+    draw_text(
+        &mut comp,
+        COMP_W,
+        24,
+        1394,
+        "ALL 10 WIDGETS RENDERED ON APPLE SILICON METAL  |  BM_SURFACE_IOSURFACE_INFO + SKIP_READBACK VERIFIED",
+        2,
+        text_ok,
+    );
+
+    encode_png_via_ffmpeg(&comp, COMP_W, COMP_H, &out_path);
     println!(
-        "Composite 2x2 ({}x{}) saved to {}",
-        comp_w,
-        comp_h,
+        "10-widget contact sheet ({}x{}) saved to {}",
+        COMP_W,
+        COMP_H,
         out_path.display()
     );
 }

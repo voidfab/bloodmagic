@@ -29,15 +29,25 @@ pub enum WidgetKind {
     Optics = sys::BM_WIDGET_OPTICS,
     Dock = sys::BM_WIDGET_DOCK,
     Timeline = sys::BM_WIDGET_TIMELINE,
+    DevTools = sys::BM_WIDGET_DEVTOOLS,
+    CanvasPro = sys::BM_WIDGET_CANVAS_PRO,
+    Markdown = sys::BM_WIDGET_MARKDOWN,
+    Tree = sys::BM_WIDGET_TREE,
+    EffectsSummary = sys::BM_WIDGET_EFFECTS_SUMMARY,
 }
 
 impl WidgetKind {
-    pub const ALL: [WidgetKind; 5] = [
+    pub const ALL: [WidgetKind; 10] = [
         WidgetKind::Charts,
         WidgetKind::NodeGraph,
         WidgetKind::Optics,
         WidgetKind::Dock,
         WidgetKind::Timeline,
+        WidgetKind::DevTools,
+        WidgetKind::CanvasPro,
+        WidgetKind::Markdown,
+        WidgetKind::Tree,
+        WidgetKind::EffectsSummary,
     ];
 
     pub const fn as_raw(self) -> u32 {
@@ -51,6 +61,11 @@ impl WidgetKind {
             sys::BM_WIDGET_OPTICS => Some(Self::Optics),
             sys::BM_WIDGET_DOCK => Some(Self::Dock),
             sys::BM_WIDGET_TIMELINE => Some(Self::Timeline),
+            sys::BM_WIDGET_DEVTOOLS => Some(Self::DevTools),
+            sys::BM_WIDGET_CANVAS_PRO => Some(Self::CanvasPro),
+            sys::BM_WIDGET_MARKDOWN => Some(Self::Markdown),
+            sys::BM_WIDGET_TREE => Some(Self::Tree),
+            sys::BM_WIDGET_EFFECTS_SUMMARY => Some(Self::EffectsSummary),
             _ => None,
         }
     }
@@ -62,6 +77,11 @@ impl WidgetKind {
             Self::Optics => "Optics",
             Self::Dock => "Dock",
             Self::Timeline => "Timeline",
+            Self::DevTools => "DevTools",
+            Self::CanvasPro => "CanvasPro",
+            Self::Markdown => "Markdown",
+            Self::Tree => "Tree",
+            Self::EffectsSummary => "EffectsSummary",
         }
     }
 }
@@ -195,6 +215,28 @@ impl fmt::Display for BmError {
 
 impl std::error::Error for BmError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IOSurfaceInfo {
+    pub iosurface_id: u32,
+    pub iosurface_bytes_per_row: u32,
+    pub mtl_texture_ptr: *const c_void,
+    pub width: u32,
+    pub height: u32,
+    pub skip_readback: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IOSurfaceFrame {
+    pub iosurface_id: u32,
+    pub iosurface_bytes_per_row: u32,
+    pub mtl_texture_ptr: *const c_void,
+    pub width: u32,
+    pub height: u32,
+    pub dirty: bool,
+    pub gpu_us: u32,
+    pub heap_allocs: u64,
+}
+
 #[derive(Debug)]
 pub struct FrameSnapshot<'a> {
     pixels_bgra: &'a [u8],
@@ -204,6 +246,7 @@ pub struct FrameSnapshot<'a> {
     iosurface_id: u32,
     mtl_texture_ptr: *const c_void,
     dirty: bool,
+    skip_readback: bool,
     gpu_us: u32,
     heap_allocs: u64,
     _owner: PhantomData<&'a mut BloodSurface>,
@@ -212,6 +255,10 @@ pub struct FrameSnapshot<'a> {
 impl<'a> FrameSnapshot<'a> {
     pub fn pixels_bgra(&self) -> &'a [u8] {
         self.pixels_bgra
+    }
+
+    pub const fn skip_readback(&self) -> bool {
+        self.skip_readback
     }
 
     pub const fn width(&self) -> u32 {
@@ -304,6 +351,7 @@ pub struct BloodSurface {
     height: u32,
     scale: f32,
     theme: ThemeId,
+    skip_readback: bool,
 }
 
 // Safe because all FFI mutations to the global C slot table are serialized via FFI_GUARD,
@@ -332,6 +380,7 @@ impl BloodSurface {
             height,
             scale,
             theme: ThemeId::Obsidian,
+            skip_readback: false,
         })
     }
 
@@ -426,6 +475,81 @@ impl BloodSurface {
         }
     }
 
+    pub const fn skip_cpu_readback(&self) -> bool {
+        self.skip_readback
+    }
+
+    pub fn set_skip_cpu_readback(&mut self, skip: bool) -> Result<(), BmError> {
+        let _g = lock_ffi();
+        let rc = unsafe { sys::bm_surface_set_skip_readback(self.handle, u32::from(skip)) };
+        if rc == sys::BM_OK {
+            self.skip_readback = skip;
+            Ok(())
+        } else {
+            Err(BmError::from_code(rc))
+        }
+    }
+
+    pub fn iosurface_info(&self) -> Result<IOSurfaceInfo, BmError> {
+        let mut info = sys::BmIOSurfaceInfo::default();
+        let _g = lock_ffi();
+        let rc = unsafe { sys::bm_surface_iosurface_info(self.handle, &mut info) };
+        if rc != sys::BM_OK {
+            return Err(BmError::from_code(rc));
+        }
+        Ok(IOSurfaceInfo {
+            iosurface_id: info.iosurface_id,
+            iosurface_bytes_per_row: info.iosurface_bytes_per_row,
+            mtl_texture_ptr: info.mtl_texture_ptr,
+            width: info.width,
+            height: info.height,
+            skip_readback: info.skip_readback != 0,
+        })
+    }
+
+    pub fn render_iosurface_only(&mut self, dt_ms: f32) -> Result<IOSurfaceFrame, BmError> {
+        if !dt_ms.is_finite() || dt_ms < 0.0 {
+            return Err(BmError::InvalidArg);
+        }
+        let prev = self.skip_readback;
+        if !prev {
+            self.set_skip_cpu_readback(true)?;
+        }
+        let res = (|| {
+            let mut frame = sys::BmFrameView::default();
+            let mut info = sys::BmIOSurfaceInfo::default();
+            let _g = lock_ffi();
+            let rc = unsafe { sys::bm_surface_step_and_render(self.handle, dt_ms, &mut frame) };
+            if rc != sys::BM_OK {
+                return Err(BmError::from_code(rc));
+            }
+            let irc = unsafe { sys::bm_surface_iosurface_info(self.handle, &mut info) };
+            if irc != sys::BM_OK {
+                return Err(BmError::from_code(irc));
+            }
+            if info.iosurface_id == 0
+                || info.mtl_texture_ptr.is_null()
+                || info.iosurface_bytes_per_row < info.width.checked_mul(4).ok_or(BmError::Gpu)?
+            {
+                return Err(BmError::Gpu);
+            }
+            Ok(IOSurfaceFrame {
+                iosurface_id: info.iosurface_id,
+                iosurface_bytes_per_row: info.iosurface_bytes_per_row,
+                mtl_texture_ptr: info.mtl_texture_ptr,
+                width: info.width,
+                height: info.height,
+                dirty: frame.dirty != 0,
+                gpu_us: frame.gpu_us,
+                heap_allocs: frame.heap_allocs,
+            })
+        })();
+        if !prev {
+            let _ = self.set_skip_cpu_readback(false);
+        }
+        res
+    }
+
     pub fn step_and_render(&mut self, dt_ms: f32) -> Result<FrameSnapshot<'_>, BmError> {
         if !dt_ms.is_finite() || dt_ms < 0.0 {
             return Err(BmError::InvalidArg);
@@ -443,20 +567,22 @@ impl BloodSurface {
             .width
             .checked_mul(4)
             .ok_or(BmError::Gpu)?;
-        if frame.pixels_bgra.is_null()
-            || frame.width == 0
-            || frame.height == 0
-            || frame.stride_bytes < min_stride
-        {
+        if frame.width == 0 || frame.height == 0 || frame.stride_bytes < min_stride {
             return Err(BmError::Gpu);
         }
-        let total_bytes = (frame.stride_bytes as usize)
-            .checked_mul(frame.height as usize)
-            .ok_or(BmError::Gpu)?;
-
-        // SAFETY: pixels_bgra points into this surface's owned Metal output buffer,
-        // which stays alive and unmutated while FrameSnapshot borrows &mut self.
-        let pixels_bgra = unsafe { core::slice::from_raw_parts(frame.pixels_bgra, total_bytes) };
+        let pixels_bgra: &[u8] = if self.skip_readback {
+            &[]
+        } else {
+            if frame.pixels_bgra.is_null() {
+                return Err(BmError::Gpu);
+            }
+            let total_bytes = (frame.stride_bytes as usize)
+                .checked_mul(frame.height as usize)
+                .ok_or(BmError::Gpu)?;
+            // SAFETY: pixels_bgra points into this surface's owned Metal output buffer,
+            // which stays alive and unmutated while FrameSnapshot borrows &mut self.
+            unsafe { core::slice::from_raw_parts(frame.pixels_bgra, total_bytes) }
+        };
         Ok(FrameSnapshot {
             pixels_bgra,
             width: frame.width,
@@ -465,6 +591,7 @@ impl BloodSurface {
             iosurface_id: frame.iosurface_id,
             mtl_texture_ptr: frame.mtl_texture_ptr,
             dirty: frame.dirty != 0,
+            skip_readback: self.skip_readback,
             gpu_us: frame.gpu_us,
             heap_allocs: frame.heap_allocs,
             _owner: PhantomData,
