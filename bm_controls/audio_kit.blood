@@ -1,0 +1,413 @@
+namespace bm_controls
+
+pub const FOLEY_SAMPLE_RATE: u64 = 48_000u64
+pub const FOLEY_CHANNELS: u64 = 2u64
+pub const FOLEY_BITS: u64 = 16u64
+pub const FOLEY_WAV_HEADER_BYTES: u64 = 44u64
+
+priv const INV_FOLEY_SR: f32 = 1.0 / 48000.0
+priv const ROOM_DELAY_L: u64 = 528u64  // ~11.0 ms tight studio desk reflection L
+priv const ROOM_DELAY_R: u64 = 684u64  // ~14.25 ms tight studio desk reflection R
+
+@derive(Copy, Eq, Show)
+pub enum FoleyKind {
+    KeycapThock
+    KeycapRelease
+    FlipGuardOpen
+    FlipGuardClose
+    EncoderDetent
+    BreakerClackOn
+    BreakerClackOff
+}
+
+@derive(Copy)
+pub struct FoleyEvent {
+    pub time_s: f32
+    pub kind: FoleyKind
+    pub pan: f32
+    pub gain: f32
+    pub pitch: f32
+}
+
+@derive(Copy)
+pub struct FaderGlideSpan {
+    pub start_s: f32
+    pub end_s: f32
+    pub pan: f32
+    pub speed: f32
+}
+
+@derive(Copy)
+pub struct FoleyStats {
+    pub total_frames: u64
+    pub wav_bytes: u64
+    pub peak_l: f32
+    pub peak_r: f32
+    pub rms_l: f32
+    pub rms_r: f32
+    pub stereo_diff_rms: f32
+}
+
+pub struct FoleyWavBundle {
+    pub wav: std.bytes.Bytes
+    pub stats: FoleyStats
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fast_exp_neg(x: f32) -> f32 {
+    if x <= 0.0 { return 1.0 }
+    if x > 14.0 { return 0.0 }
+    let t = x * 0.25
+    let d = 1.0 + t + 0.5 * t * t + 0.16666667 * t * t * t + 0.04166667 * t * t * t * t
+    let r = 1.0 / d
+    let r2 = r * r
+    r2 * r2
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fast_tanh(x: f32) -> f32 {
+    let c = clampf(x, -3.2, 3.2)
+    let c2 = c * c
+    c * (27.0 + c2) / (27.0 + 9.0 * c2)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sqrtf_dsp(x: f32) -> f32 {
+    if !(x > 0.0) { return 0.0 }
+    let g = if x > 1.0 { x * 0.5 } else { 0.5 + x * 0.5 }
+    g = 0.5 * (g + x / g)
+    g = 0.5 * (g + x / g)
+    g = 0.5 * (g + x / g)
+    g = 0.5 * (g + x / g)
+    g = 0.5 * (g + x / g)
+    g
+}
+
+@derive(Copy)
+pub struct FoleyRng {
+    pub state: u32
+}
+
+pub fn FoleyRng.new(seed: u32) -> FoleyRng {
+    FoleyRng { state: if seed == 0u32 { 0x51A7_1C09u32 } else { seed } }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FoleyRng.next_f32(mut r: FoleyRng) -> f32 {
+    let x = r.state
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    r.state = x
+    (x & 0x00FF_FFFFu32).to_f32() * (1.0 / 8388608.0) - 1.0
+}
+
+@derive(Copy)
+pub struct FoleyBandpass {
+    b0: f32
+    b2: f32
+    a1: f32
+    a2: f32
+    x1: f32
+    x2: f32
+    y1: f32
+    y2: f32
+}
+
+pub fn FoleyBandpass.new(freq_hz: f32, q: f32) -> FoleyBandpass {
+    let bp = FoleyBandpass { b0: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0 }
+    bp.tune(freq_hz, q)
+    bp
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FoleyBandpass.tune(mut bp: FoleyBandpass, freq_hz: f32, q: f32) {
+    let f = clampf(freq_hz, 60.0, 16000.0)
+    let qq = clampf(q, 0.5, 22.0)
+    let w0 = TAU_F32 * f * INV_FOLEY_SR
+    let cw = std.f32.cos(w0)
+    let sw = std.f32.sin(w0)
+    let alpha = sw / (2.0 * qq)
+    let inv_a0 = 1.0 / (1.0 + alpha)
+    bp.b0 = alpha * inv_a0
+    bp.b2 = -alpha * inv_a0
+    bp.a1 = (-2.0 * cw) * inv_a0
+    bp.a2 = (1.0 - alpha) * inv_a0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FoleyBandpass.tick(mut bp: FoleyBandpass, x: f32) -> f32 {
+    let y = bp.b0 * x + bp.b2 * bp.x2 - bp.a1 * bp.y1 - bp.a2 * bp.y2
+    bp.x2 = bp.x1
+    bp.x1 = x
+    bp.y2 = bp.y1
+    bp.y1 = y
+    y
+}
+
+/// Tactile Cherry/Alps PBT keycap bottom-out thock + tactile leaf snap + helical spring ping.
+@budget(max_heap_allocs: 0)
+pub fn synth_keycap_thock(dt: f32, pitch_scale: f32, noise: f32) -> f32 {
+    if dt < 0.0 || dt > 0.14 { return 0.0 }
+    let p = clampf(pitch_scale, 0.65, 1.45)
+    let atk = clamp01(dt * 2800.0)
+    // Cavity bottom-out thock with downward pitch sweep
+    let f_thock = (138.0 + 112.0 * fast_exp_neg(dt * 120.0)) * p
+    let thock = std.f32.sin(TAU_F32 * f_thock * dt) * fast_exp_neg(dt * 34.0) * 0.68
+    // PBT stem impact knock
+    let body = std.f32.sin(TAU_F32 * 520.0 * p * dt) * fast_exp_neg(dt * 78.0) * 0.42
+    // Crisp tactile brass leaf click
+    let leaf = (std.f32.sin(TAU_F32 * 2380.0 * p * dt) * 0.34 + std.f32.sin(TAU_F32 * 4120.0 * p * dt) * 0.22) * fast_exp_neg(dt * 165.0)
+    // Subtle steel coil spring ping
+    let ping = std.f32.sin(TAU_F32 * 3340.0 * p * dt) * fast_exp_neg(dt * 26.0) * 0.085
+    let transient = noise * fast_exp_neg(dt * 240.0) * 0.56
+    (thock + body + leaf + ping + transient) * atk
+}
+
+/// Lighter top-housing upstroke clack when a mechanical keycap rebounds.
+@budget(max_heap_allocs: 0)
+pub fn synth_keycap_release(dt: f32, pitch_scale: f32, noise: f32) -> f32 {
+    if dt < 0.0 || dt > 0.075 { return 0.0 }
+    let p = clampf(pitch_scale, 0.65, 1.45)
+    let atk = clamp01(dt * 3200.0)
+    let housing = std.f32.sin(TAU_F32 * 760.0 * p * dt) * fast_exp_neg(dt * 92.0) * 0.36
+    let click = std.f32.sin(TAU_F32 * 2960.0 * p * dt) * fast_exp_neg(dt * 190.0) * 0.28
+    let burst = noise * fast_exp_neg(dt * 280.0) * 0.34
+    (housing + click + burst) * atk * 0.68
+}
+
+/// Sharp molded polycarbonate flip-guard snap + steel hinge pin tick.
+@budget(max_heap_allocs: 0)
+pub fn synth_flip_guard_snap(dt: f32, opening: bool, noise: f32) -> f32 {
+    if dt < 0.0 || dt > 0.16 { return 0.0 }
+    let atk = clamp01(dt * 3600.0)
+    let f1: f32 = if opening { 1640.0 } else { 1180.0 }
+    let f2: f32 = if opening { 3780.0 } else { 2940.0 }
+    let shell = std.f32.sin(TAU_F32 * f1 * dt) * fast_exp_neg(dt * 52.0) * 0.46
+    let edge = std.f32.sin(TAU_F32 * f2 * dt) * fast_exp_neg(dt * 95.0) * 0.38
+    // Second micro-bounce 11ms after latch impact
+    let dt2 = dt - 0.011
+    let bounce: f32 = if dt2 > 0.0 {
+        (std.f32.sin(TAU_F32 * (f1 * 1.14) * dt2) * 0.24 + noise * 0.22) * fast_exp_neg(dt2 * 130.0)
+    } else {
+        0.0
+    }
+    let latch_thud = std.f32.sin(TAU_F32 * (if opening { 310.0 } else { 220.0 }) * dt) * fast_exp_neg(dt * 48.0) * 0.44
+    let crack = noise * fast_exp_neg(dt * 210.0) * 0.62
+    (shell + edge + bounce + latch_thud + crack) * atk
+}
+
+/// Machined aluminum rotary encoder steel ball-detent micro-click.
+@budget(max_heap_allocs: 0)
+pub fn synth_encoder_detent(dt: f32, pitch_scale: f32, noise: f32) -> f32 {
+    if dt < 0.0 || dt > 0.045 { return 0.0 }
+    let p = clampf(pitch_scale, 0.75, 1.35)
+    let atk = clamp01(dt * 5000.0)
+    let ball = std.f32.sin(TAU_F32 * 1340.0 * p * dt) * fast_exp_neg(dt * 140.0) * 0.45
+    let tick = std.f32.sin(TAU_F32 * 3240.0 * p * dt) * fast_exp_neg(dt * 230.0) * 0.42
+    let sheen = std.f32.sin(TAU_F32 * 5620.0 * p * dt) * fast_exp_neg(dt * 310.0) * 0.18
+    let imp = noise * fast_exp_neg(dt * 380.0) * 0.48
+    (ball + tick + sheen + imp) * atk * 0.76
+}
+
+/// Heavy machined chrome aviation toggle breaker over-center metallic clack.
+@budget(max_heap_allocs: 0)
+pub fn synth_breaker_clack(dt: f32, turning_on: bool, noise: f32) -> f32 {
+    if dt < 0.0 || dt > 0.18 { return 0.0 }
+    let atk = clamp01(dt * 3400.0)
+    let f_base: f32 = if turning_on { 172.0 } else { 142.0 }
+    let f_brass: f32 = if turning_on { 890.0 } else { 740.0 }
+    let chassis = std.f32.sin(TAU_F32 * (f_base + 75.0 * fast_exp_neg(dt * 90.0)) * dt) * fast_exp_neg(dt * 28.0) * 0.72
+    let brass = std.f32.sin(TAU_F32 * f_brass * dt) * fast_exp_neg(dt * 54.0) * 0.54
+    let snap = std.f32.sin(TAU_F32 * 2260.0 * dt) * fast_exp_neg(dt * 115.0) * 0.44
+    let ring = std.f32.sin(TAU_F32 * 4680.0 * dt) * fast_exp_neg(dt * 42.0) * 0.18
+    let crack = noise * fast_exp_neg(dt * 185.0) * 0.65
+    (chassis + brass + snap + ring + crack) * atk
+}
+
+/// Subtle velvet dust-brush & anodized rail glide sample for precision linear faders.
+@budget(max_heap_allocs: 0)
+pub fn synth_fader_glide(speed: f32, filtered_noise: f32) -> f32 {
+    let s = clampf(absf(speed), 0.0, 2.5)
+    filtered_noise * s * 0.13
+}
+
+/// Evaluates a single FoleyEvent at timestamp `t_s` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn eval_foley_event(ev: FoleyEvent, t_s: f32, noise: f32) -> f32 {
+    let dt = t_s - ev.time_s
+    if dt < 0.0 || dt > 0.20 { return 0.0 }
+    let raw = match ev.kind {
+        FoleyKind.KeycapThock => synth_keycap_thock(dt, ev.pitch, noise)
+        FoleyKind.KeycapRelease => synth_keycap_release(dt, ev.pitch, noise)
+        FoleyKind.FlipGuardOpen => synth_flip_guard_snap(dt, true, noise)
+        FoleyKind.FlipGuardClose => synth_flip_guard_snap(dt, false, noise)
+        FoleyKind.EncoderDetent => synth_encoder_detent(dt, ev.pitch, noise)
+        FoleyKind.BreakerClackOn => synth_breaker_clack(dt, true, noise)
+        FoleyKind.BreakerClackOff => synth_breaker_clack(dt, false, noise)
+    }
+    raw * ev.gain
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_u16_le(mut dst: [u8], off: u64, v: u16) {
+    dst[off] = (v & 0xFFu16).to_u8()
+    dst[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_u32_le(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = (v & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_i16_le(mut dst: [u8], off: u64, v: i32) {
+    let clamped = if v < -32767 { -32767 } else if v > 32767 { 32767 } else { v }
+    write_u16_le(mut dst, off, (clamped & 0xFFFF).to_u16())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_foley_wav_header(mut dst: [u8], data_bytes: u64) {
+    let total_bytes = FOLEY_WAV_HEADER_BYTES + data_bytes
+    dst[0u64] = 82u8; dst[1u64] = 73u8; dst[2u64] = 70u8; dst[3u64] = 70u8
+    write_u32_le(mut dst, 4u64, (total_bytes - 8u64).to_u32())
+    dst[8u64] = 87u8; dst[9u64] = 65u8; dst[10u64] = 86u8; dst[11u64] = 69u8
+    dst[12u64] = 102u8; dst[13u64] = 109u8; dst[14u64] = 116u8; dst[15u64] = 32u8
+    write_u32_le(mut dst, 16u64, 16u32)
+    write_u16_le(mut dst, 20u64, 1u16)
+    write_u16_le(mut dst, 22u64, FOLEY_CHANNELS.to_u16())
+    write_u32_le(mut dst, 24u64, FOLEY_SAMPLE_RATE.to_u32())
+    write_u32_le(mut dst, 28u64, (FOLEY_SAMPLE_RATE * FOLEY_CHANNELS * 2u64).to_u32())
+    write_u16_le(mut dst, 32u64, (FOLEY_CHANNELS * 2u64).to_u16())
+    write_u16_le(mut dst, 34u64, FOLEY_BITS.to_u16())
+    dst[36u64] = 100u8; dst[37u64] = 97u8; dst[38u64] = 116u8; dst[39u64] = 97u8
+    write_u32_le(mut dst, 40u64, data_bytes.to_u32())
+}
+
+/// Renders a complete 48 kHz 16-bit Stereo WAV soundtrack from scheduled mechanical foley events
+/// and brushed-fader glide spans, with stereo panning and subtle studio-bench early reflections.
+pub fn render_foley_wav(
+    duration_sec: u64,
+    events: Vec<FoleyEvent>,
+    glides: Vec<FaderGlideSpan>,
+) -> FoleyWavBundle {
+    let dur = if duration_sec == 0u64 { 1u64 } else { duration_sec }
+    let total_frames = dur * FOLEY_SAMPLE_RATE
+    let data_bytes = total_frames * FOLEY_CHANNELS * 2u64
+    let wav_bytes = FOLEY_WAV_HEADER_BYTES + data_bytes
+
+    let wav = std.bytes.Bytes.zeroed(wav_bytes)
+    let dl_l: buf<f32> = std.buf.filled<f32>(ROOM_DELAY_L, 0.0)
+    let dl_r: buf<f32> = std.buf.filled<f32>(ROOM_DELAY_R, 0.0)
+
+    let rng_l = FoleyRng.new(0x424D_0019u32)
+    let rng_r = FoleyRng.new(0xC0DE_4800u32)
+    let bp_glide_l = FoleyBandpass.new(1850.0, 1.2)
+    let bp_glide_r = FoleyBandpass.new(2020.0, 1.2)
+    let bp_air = FoleyBandpass.new(620.0, 0.8)
+
+    let n_ev = events.len()
+    let n_gl = glides.len()
+
+    let peak_l: f32 = 0.0
+    let peak_r: f32 = 0.0
+    let sq_l: f64 = 0.0
+    let sq_r: f64 = 0.0
+    let diff_sq: f64 = 0.0
+    let idx_l: u64 = 0u64
+    let idx_r: u64 = 0u64
+
+    {
+        let out: [u8] = wav.slice_mut(0u64, wav_bytes)
+        write_foley_wav_header(mut out, data_bytes)
+
+        for i in 0u64..total_frames {
+            let t = i.to_f32() * INV_FOLEY_SR
+            let n_l = rng_l.next_f32()
+            let n_r = rng_r.next_f32()
+            let n_m = 0.5 * (n_l + n_r)
+
+            // Ultra-quiet analog studio room presence (-56 dB warm bench tone)
+            let room_hum = (std.f32.sin(TAU_F32 * 60.0 * t) * 0.0014 + std.f32.sin(TAU_F32 * 120.0 * t) * 0.0007)
+                + bp_air.tick(n_m) * 0.0018
+
+            let dry_l: f32 = room_hum
+            let dry_r: f32 = room_hum
+
+            for k in 0u64..n_ev {
+                let ev = events[k]
+                let dt = t - ev.time_s
+                if dt >= 0.0 && dt <= 0.20 {
+                    let s = eval_foley_event(ev, t, n_m)
+                    let pan = clampf(ev.pan, -1.0, 1.0)
+                    let gl = 0.7071 * (1.0 - pan * 0.58)
+                    let gr = 0.7071 * (1.0 + pan * 0.58)
+                    dry_l += s * gl
+                    dry_r += s * gr
+                }
+            }
+
+            let fl_l = bp_glide_l.tick(n_l)
+            let fl_r = bp_glide_r.tick(n_r)
+            for g in 0u64..n_gl {
+                let sp = glides[g]
+                if t >= sp.start_s && t <= sp.end_s {
+                    let env_in = clamp01((t - sp.start_s) * 28.0)
+                    let env_out = clamp01((sp.end_s - t) * 28.0)
+                    let env = env_in * env_out
+                    let pan = clampf(sp.pan, -1.0, 1.0)
+                    let gl = 0.7071 * (1.0 - pan * 0.55)
+                    let gr = 0.7071 * (1.0 + pan * 0.55)
+                    dry_l += synth_fader_glide(sp.speed * env, fl_l) * gl
+                    dry_r += synth_fader_glide(sp.speed * env, fl_r) * gr
+                }
+            }
+
+            // Tight studio bench acoustic early reflection crossfeed
+            let tap_l = dl_l[idx_l]
+            let tap_r = dl_r[idx_r]
+            dl_l[idx_l] = dry_l * 0.24 + tap_r * 0.14
+            dl_r[idx_r] = dry_r * 0.24 + tap_l * 0.14
+            idx_l += 1u64
+            if idx_l >= ROOM_DELAY_L { idx_l = 0u64 }
+            idx_r += 1u64
+            if idx_r >= ROOM_DELAY_R { idx_r = 0u64 }
+
+            let fade_in = clamp01(t * 24.0)
+            let fade_out = clamp01((dur.to_f32() - t) * 18.0)
+            let master_env = fade_in * fade_out
+            let mix_l = fast_tanh((dry_l + tap_l * 0.36 + tap_r * 0.18) * 1.18) * 0.90 * master_env
+            let mix_r = fast_tanh((dry_r + tap_r * 0.36 + tap_l * 0.18) * 1.18) * 0.90 * master_env
+
+            let al = absf(mix_l)
+            let ar = absf(mix_r)
+            if al > peak_l { peak_l = al }
+            if ar > peak_r { peak_r = ar }
+            sq_l += (mix_l * mix_l).to_f64()
+            sq_r += (mix_r * mix_r).to_f64()
+            let df = (mix_l - mix_r).to_f64()
+            diff_sq += df * df
+
+            let off = FOLEY_WAV_HEADER_BYTES + i * 4u64
+            write_i16_le(mut out, off, (mix_l * 32767.0).to_i32())
+            write_i16_le(mut out, off + 2u64, (mix_r * 32767.0).to_i32())
+        }
+    }
+
+    let inv_n = 1.0 / total_frames.to_f64()
+    FoleyWavBundle {
+        wav,
+        stats: FoleyStats {
+            total_frames,
+            wav_bytes,
+            peak_l,
+            peak_r,
+            rms_l: sqrtf_dsp((sq_l * inv_n).to_f32()),
+            rms_r: sqrtf_dsp((sq_r * inv_n).to_f32()),
+            stereo_diff_rms: sqrtf_dsp((diff_sq * inv_n).to_f32()),
+        },
+    }
+}

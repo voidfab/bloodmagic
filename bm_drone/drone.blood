@@ -1,0 +1,554 @@
+namespace bm_drone
+
+pub const SAMPLE_RATE: u32 = 48_000u32
+pub const CHANNELS: u16 = 2u16
+pub const BITS_PER_SAMPLE: u16 = 16u16
+pub const WAV_HEADER_BYTES: u64 = 44u64
+
+pub const VIEW_BODYCAM: i32 = 0
+pub const VIEW_CCTV: i32 = 1
+pub const VIEW_THERMAL: i32 = 2
+pub const VIEW_BROADCAST: i32 = 3
+
+priv const TAU_F32: f32 = 6.28318530
+
+@derive(Copy)
+pub struct StereoSample {
+    pub l: f32
+    pub r: f32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn StereoSample.zero() -> StereoSample {
+    StereoSample { l: 0.0, r: 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn finite_or(v: f32, fallback: f32) -> f32 {
+    if !(v == v) || v > 1e18 || v < -1e18 { fallback } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn clampf(v: f32, lo: f32, hi: f32) -> f32 {
+    let x = finite_or(v, lo)
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn clamp01(v: f32) -> f32 {
+    clampf(v, 0.0, 1.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fractf(v: f32) -> f32 {
+    let x = finite_or(v, 0.0)
+    let i = x.to_i64()
+    let f = x - i.to_f32()
+    if f < 0.0 { f + 1.0 } else { f }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wrap_tau(a: f32) -> f32 {
+    let r = finite_or(a, 0.0)
+    while r >= TAU_F32 { r -= TAU_F32 }
+    while r < 0.0 { r += TAU_F32 }
+    r
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fast_exp_neg(x: f32) -> f32 {
+    if x <= 0.0 { return 1.0 }
+    if x > 18.0 { return 0.0 }
+    let t = x * 0.25
+    let d = 1.0 + t + 0.5 * t * t + 0.16666667 * t * t * t + 0.04166667 * t * t * t * t
+    let r = 1.0 / d
+    let r2 = r * r
+    r2 * r2
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fast_tanh(x: f32) -> f32 {
+    let c = clampf(x, -3.0, 3.0)
+    let c2 = c * c
+    clampf(c * (27.0 + c2) / (27.0 + 9.0 * c2), -1.0, 1.0)
+}
+
+/// Stateless deterministic wrapping hash noise in `[-1.0, 1.0]` for zero-alloc per-sample foley.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn noise_hash(seed: u32) -> f32 {
+    let x = seed ^ 0x9E37_79B9u32
+    x = x ^ (x >> 16u32)
+    x = x * 0x7FEB_352Du32
+    x = x ^ (x >> 15u32)
+    x = x * 0x846C_A68Bu32
+    x = x ^ (x >> 16u32)
+    (x & 0x00FF_FFFFu32).to_f32() * (1.0 / 8388608.0) - 1.0
+}
+
+/// Smooth band-limited time noise via cubic interpolation of deterministic hash lattice.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn smooth_noise(t_s: f32, rate_hz: f32, salt: u32) -> f32 {
+    let pos = clampf(t_s, 0.0, 1e6) * rate_hz
+    let idx = pos.to_u64()
+    let f = pos - idx.to_f32()
+    let u = f * f * (3.0 - 2.0 * f)
+    let a = noise_hash((idx.to_u32()) * 1664525u32 + salt)
+    let b = noise_hash(((idx + 1u64).to_u32()) * 1664525u32 + salt)
+    a + (b - a) * u
+}
+
+/// Compact 64-byte zero-alloc stateful dark-ambient drone synthesis rig (multi-oscillator phases,
+/// resonant 2-pole SVF low-pass states, 2-stage stereo comb/allpass diffusion, and slow LFOs).
+@derive(Copy)
+pub struct DroneRig {
+    pub ph_d1_l: f32
+    pub ph_d1_r: f32
+    pub ph_ds1_l: f32
+    pub ph_ds1_r: f32
+    pub ph_a1_l: f32
+    pub ph_a1_r: f32
+    pub lfo_sweep: f32
+    pub lfo_bunker: f32
+    pub lp_l: f32
+    pub bp_l: f32
+    pub lp_r: f32
+    pub bp_r: f32
+    pub comb_l0: f32
+    pub comb_l1: f32
+    pub comb_r0: f32
+    pub comb_r1: f32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DroneRig.new() -> DroneRig {
+    DroneRig {
+        ph_d1_l: 0.0,
+        ph_d1_r: 0.37,
+        ph_ds1_l: 1.12,
+        ph_ds1_r: 2.05,
+        ph_a1_l: 0.61,
+        ph_a1_r: 1.84,
+        lfo_sweep: 0.0,
+        lfo_bunker: 0.9,
+        lp_l: 0.0,
+        bp_l: 0.0,
+        lp_r: 0.0,
+        bp_r: 0.0,
+        comb_l0: 0.0,
+        comb_l1: 0.0,
+        comb_r0: 0.0,
+        comb_r1: 0.0,
+    }
+}
+
+/// Deep detuned minor-second beating sub-drones (36.7 Hz D1 + 38.9 Hz D#1 + 55.0 Hz A1)
+/// with binaural stereo offset, breathing resonant low-pass sweep, and concrete-bunker diffusion.
+@budget(max_heap_allocs: 0)
+pub fn sample_sub_drone(mut rig: DroneRig, t_s: f32, dread_01: f32, dt: f32) -> StereoSample {
+    let step = clampf(dt, 0.000001, 0.01)
+    let dread = clamp01(dread_01)
+    let t = clampf(t_s, 0.0, 1e6)
+
+    // Slow compound pitch drift keeps long concrete-bunker drones non-repeating
+    let drift = 1.0 + 0.0045 * std.f32.sin(t * 0.19) + 0.0025 * std.f32.cos(t * 0.31)
+    let binaural = 0.28 + 0.34 * dread
+
+    rig.ph_d1_l = wrap_tau(rig.ph_d1_l + TAU_F32 * (36.7 * drift) * step)
+    rig.ph_d1_r = wrap_tau(rig.ph_d1_r + TAU_F32 * ((36.7 + binaural) * drift) * step)
+    rig.ph_ds1_l = wrap_tau(rig.ph_ds1_l + TAU_F32 * ((38.9 - binaural * 0.5) * drift) * step)
+    rig.ph_ds1_r = wrap_tau(rig.ph_ds1_r + TAU_F32 * (38.9 * drift) * step)
+    rig.ph_a1_l = wrap_tau(rig.ph_a1_l + TAU_F32 * (55.0 * drift) * step)
+    rig.ph_a1_r = wrap_tau(rig.ph_a1_r + TAU_F32 * ((55.0 - binaural * 0.4) * drift) * step)
+
+    rig.lfo_sweep = wrap_tau(rig.lfo_sweep + TAU_F32 * (0.075 + 0.085 * dread) * step)
+    rig.lfo_bunker = wrap_tau(rig.lfo_bunker + TAU_F32 * 0.13 * step)
+
+    // Rich sub oscillator sum (fundamental + warm 2nd/3rd overtones for resonant LPF bite)
+    let raw_l = 0.52 * std.f32.sin(rig.ph_d1_l)
+        + 0.16 * std.f32.sin(rig.ph_d1_l * 2.0)
+        + (0.34 + 0.24 * dread) * std.f32.sin(rig.ph_ds1_l)
+        + 0.12 * std.f32.sin(rig.ph_ds1_l * 3.0)
+        + (0.28 + 0.14 * dread) * std.f32.sin(rig.ph_a1_l)
+        + 0.09 * std.f32.sin(rig.ph_a1_l * 2.0)
+
+    let raw_r = 0.52 * std.f32.sin(rig.ph_d1_r)
+        + 0.16 * std.f32.sin(rig.ph_d1_r * 2.0)
+        + (0.34 + 0.24 * dread) * std.f32.sin(rig.ph_ds1_r)
+        + 0.12 * std.f32.sin(rig.ph_ds1_r * 3.0)
+        + (0.28 + 0.14 * dread) * std.f32.sin(rig.ph_a1_r)
+        + 0.09 * std.f32.sin(rig.ph_a1_r * 2.0)
+
+    // Breathing 2-pole Chamberlin SVF resonant low-pass filter
+    let sweep = 0.5 + 0.5 * std.f32.sin(rig.lfo_sweep)
+    let cutoff_hz = clampf(72.0 + sweep * (65.0 + 175.0 * dread) + 38.0 * dread, 45.0, 520.0)
+    let f = clampf(2.0 * std.f32.sin(3.14159265 * cutoff_hz * step), 0.002, 0.35)
+    let q_damp = clampf(0.92 - 0.52 * dread, 0.28, 1.0)
+
+    let hp_l = raw_l - rig.lp_l - q_damp * rig.bp_l
+    rig.bp_l = clampf(rig.bp_l + f * hp_l, -4.0, 4.0)
+    rig.lp_l = clampf(rig.lp_l + f * rig.bp_l, -4.0, 4.0)
+
+    let hp_r = raw_r - rig.lp_r - q_damp * rig.bp_r
+    rig.bp_r = clampf(rig.bp_r + f * hp_r, -4.0, 4.0)
+    rig.lp_r = clampf(rig.lp_r + f * rig.bp_r, -4.0, 4.0)
+
+    // 2-stage cross-coupled stereo allpass/comb concrete-bunker diffusion
+    let fb = 0.26 + 0.24 * dread
+    let diff_l = rig.lp_l + rig.comb_r1 * fb
+    let diff_r = rig.lp_r + rig.comb_l1 * fb
+    let next_l0 = clampf(rig.comb_l0 + (diff_l - rig.comb_l0) * 0.14, -2.5, 2.5)
+    let next_l1 = clampf(rig.comb_l1 + (next_l0 - rig.comb_l1) * 0.09, -2.5, 2.5)
+    let next_r0 = clampf(rig.comb_r0 + (diff_r - rig.comb_r0) * 0.12, -2.5, 2.5)
+    let next_r1 = clampf(rig.comb_r1 + (next_r0 - rig.comb_r1) * 0.08, -2.5, 2.5)
+    rig.comb_l0 = next_l0
+    rig.comb_l1 = next_l1
+    rig.comb_r0 = next_r0
+    rig.comb_r1 = next_r1
+
+    let gain = 0.42 + 0.34 * dread + 0.06 * std.f32.sin(rig.lfo_bunker)
+    StereoSample {
+        l: fast_tanh((diff_l + next_l1 * 0.35) * gain),
+        r: fast_tanh((diff_r + next_r1 * 0.35) * gain),
+    }
+}
+
+/// Haunting inharmonic bowed-steel / waterphone partials (196 Hz, 311 Hz, 547 Hz, 883 Hz)
+/// with slow tape wow/flutter pitch bend and glassy stereo spread.
+@budget(max_heap_allocs: 0)
+pub fn sample_bowed_metal(t_s: f32, tension_01: f32) -> StereoSample {
+    let ten = clamp01(tension_01)
+    let t = clampf(t_s, 0.0, 1e6)
+
+    // Smooth analytic wow + flutter phase bend
+    let wow_l = 0.024 * std.f32.sin(t * 0.62) + (0.005 + 0.012 * ten) * std.f32.sin(t * 5.7)
+    let wow_r = 0.024 * std.f32.sin(t * 0.62 + 0.48) + (0.005 + 0.012 * ten) * std.f32.cos(t * 5.3)
+
+    let bow_swell = 0.35 + 0.65 * (0.5 + 0.5 * std.f32.sin(t * 0.41 - 0.7))
+    let upper_swell = 0.25 + 0.75 * (0.5 + 0.5 * std.f32.cos(t * 0.57 + 0.9))
+
+    let p1_l = std.f32.sin(TAU_F32 * 196.0 * t + wow_l * 14.0)
+    let p2_l = std.f32.sin(TAU_F32 * 311.0 * t + wow_l * 21.0 + 0.6)
+    let p3_l = std.f32.sin(TAU_F32 * 547.0 * t + wow_l * 34.0 + 1.3)
+    let p4_l = std.f32.sin(TAU_F32 * 883.0 * t + wow_l * 52.0 + 2.1)
+
+    let p1_r = std.f32.sin(TAU_F32 * 196.6 * t + wow_r * 14.0 + 0.4)
+    let p2_r = std.f32.sin(TAU_F32 * 310.3 * t + wow_r * 21.0 + 1.2)
+    let p3_r = std.f32.sin(TAU_F32 * 548.1 * t + wow_r * 34.0 + 2.0)
+    let p4_r = std.f32.sin(TAU_F32 * 881.7 * t + wow_r * 52.0 + 0.8)
+
+    let rosin = smooth_noise(t, 2600.0, 0x51A9u32) * (0.04 + 0.09 * ten) * bow_swell
+    let sum_l = (0.44 * p1_l + 0.30 * p2_l) * bow_swell + (0.18 * p3_l + 0.12 * p4_l) * upper_swell * (0.45 + 0.55 * ten) + rosin
+    let sum_r = (0.44 * p1_r + 0.30 * p2_r) * bow_swell + (0.18 * p3_r + 0.12 * p4_r) * upper_swell * (0.45 + 0.55 * ten) - rosin * 0.85
+
+    let amp = 0.14 + 0.38 * ten
+    StereoSample {
+        l: fast_tanh(sum_l * amp),
+        r: fast_tanh(sum_r * amp),
+    }
+}
+
+/// Tape-stretched, slowly drifting minor-ninth ghostly vowel-formant choir pad.
+@budget(max_heap_allocs: 0)
+pub fn sample_phantom_choir(t_s: f32, intensity_01: f32) -> StereoSample {
+    let inten = clamp01(intensity_01)
+    let t = clampf(t_s, 0.0, 1e6)
+
+    let drift = 0.018 * std.f32.sin(t * 0.27) + 0.008 * std.f32.cos(t * 0.61)
+    let vowel = 0.5 + 0.5 * std.f32.sin(t * 0.33 + 0.4)
+    let breath = 0.55 + 0.45 * std.f32.sin(t * 0.21)
+
+    // Minor-ninth ghostly chord: D2 (73.42), F2 (87.31), A2 (110.0), Eb3 (155.56)
+    let v1_l = std.f32.sin(TAU_F32 * 73.42 * t + drift * 6.0)
+        + (0.42 + 0.28 * vowel) * std.f32.sin(TAU_F32 * 220.26 * t + drift * 18.0)
+    let v2_l = std.f32.sin(TAU_F32 * 87.31 * t + drift * 7.5 + 0.7)
+        + (0.38 + 0.32 * (1.0 - vowel)) * std.f32.sin(TAU_F32 * 349.24 * t + drift * 24.0)
+    let v3_l = std.f32.sin(TAU_F32 * 110.0 * t + drift * 9.0 + 1.4)
+        + 0.30 * std.f32.sin(TAU_F32 * 440.0 * t + drift * 31.0)
+    let v4_l = std.f32.sin(TAU_F32 * 155.56 * t + drift * 12.0 + 2.1)
+        + 0.26 * std.f32.sin(TAU_F32 * 622.25 * t + drift * 40.0)
+
+    let v1_r = std.f32.sin(TAU_F32 * 73.78 * t + drift * 6.0 + 0.5)
+        + (0.42 + 0.28 * (1.0 - vowel)) * std.f32.sin(TAU_F32 * 221.10 * t + drift * 18.0)
+    let v2_r = std.f32.sin(TAU_F32 * 86.95 * t + drift * 7.5 + 1.3)
+        + (0.38 + 0.32 * vowel) * std.f32.sin(TAU_F32 * 347.80 * t + drift * 24.0)
+    let v3_r = std.f32.sin(TAU_F32 * 110.42 * t + drift * 9.0 + 2.2)
+        + 0.30 * std.f32.sin(TAU_F32 * 441.68 * t + drift * 31.0)
+    let v4_r = std.f32.sin(TAU_F32 * 155.10 * t + drift * 12.0 + 0.4)
+        + 0.26 * std.f32.sin(TAU_F32 * 620.40 * t + drift * 40.0)
+
+    let air_l = smooth_noise(t, 1250.0, 0x7731u32) * 0.08 * breath
+    let air_r = smooth_noise(t, 1310.0, 0x8842u32) * 0.08 * breath
+
+    let mix_l = (0.32 * v1_l + 0.26 * v2_l + 0.22 * v3_l + (0.14 + 0.16 * inten) * v4_l) * breath + air_l
+    let mix_r = (0.32 * v1_r + 0.26 * v2_r + 0.22 * v3_r + (0.14 + 0.16 * inten) * v4_r) * breath + air_r
+
+    let amp = 0.10 + 0.34 * inten
+    StereoSample {
+        l: fast_tanh(mix_l * amp),
+        r: fast_tanh(mix_r * amp),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warning_chime_note(local_t: f32, onset: f32, freq: f32) -> f32 {
+    if local_t < onset { return 0.0 }
+    let dt = local_t - onset
+    if dt > 1.35 { return 0.0 }
+    let attack = clamp01(dt * 90.0)
+    let env = attack * fast_exp_neg(dt * 3.1)
+    let tone = std.f32.sin(TAU_F32 * freq * dt)
+        + 0.26 * std.f32.sin(TAU_F32 * freq * 2.004 * dt) * fast_exp_neg(dt * 2.2)
+    tone * env
+}
+
+/// Viewpoint-locked 48 kHz stereo ambient foley bed:
+///   0 Bodycam       : close-mic breathing + lub-dub chest heartbeat synced to `bpm` + radio static
+///   1 Cctv          : cold 60 Hz/120 Hz fluorescent ballast hum + corridor air + PTZ servo whir
+///   2 Thermal       : sterile 120 Hz Stirling cryocooler throb + sub-zero crystalline ring
+///   3 BroadcastTape : warm Betacam tape hiss + 3-note public-warning chime + soft 15.7 kHz whine
+@budget(max_heap_allocs: 0)
+pub fn sample_perspective_bed(view_code: i32, t_s: f32, bpm: f32, dread_01: f32) -> StereoSample {
+    let t = clampf(t_s, 0.0, 1e6)
+    let dread = clamp01(dread_01)
+    let hr = clampf(bpm, 45.0, 200.0)
+
+    if view_code == VIEW_BODYCAM {
+        // Lub-dub chest heartbeat synced to live BPM
+        let beat_hz = hr / 60.0
+        let beat_t = fractf(t * beat_hz) / beat_hz
+        let lub = fast_exp_neg(beat_t * 22.0) * std.f32.sin(TAU_F32 * 52.0 * beat_t)
+        let dub_t = beat_t - 0.17
+        let dub = if dub_t > 0.0 {
+            0.72 * fast_exp_neg(dub_t * 28.0) * std.f32.sin(TAU_F32 * 64.0 * dub_t)
+        } else {
+            0.0
+        }
+        let heart = (lub + dub) * (0.36 + 0.34 * dread)
+
+        // Close-mic claustrophobic breathing modulated by arousal
+        let breath_hz = 0.26 + 0.42 * dread
+        let breath_cyc = fractf(t * breath_hz)
+        let inhale = if breath_cyc < 0.42 {
+            std.f32.sin(3.14159265 * (breath_cyc / 0.42))
+        } else {
+            0.0
+        }
+        let exhale = if breath_cyc >= 0.48 && breath_cyc < 0.92 {
+            0.85 * std.f32.sin(3.14159265 * ((breath_cyc - 0.48) / 0.44))
+        } else {
+            0.0
+        }
+        let breath_env = (inhale + exhale) * (0.14 + 0.18 * dread)
+        let breath_l = smooth_noise(t, 1600.0, 0x1011u32) * breath_env
+        let breath_r = smooth_noise(t, 1680.0, 0x2022u32) * breath_env
+
+        // Distant chest-radio static squelch (biased right shoulder)
+        let radio_gate = 0.25 + 0.75 * clamp01(std.f32.sin(t * 1.9 + std.f32.cos(t * 0.7)))
+        let radio_n = smooth_noise(t, 4200.0, 0x3033u32) * (0.04 + 0.08 * dread) * radio_gate
+
+        return StereoSample {
+            l: fast_tanh(heart * 1.05 + breath_l + radio_n * 0.45),
+            r: fast_tanh(heart * 0.95 + breath_r + radio_n * 1.15),
+        }
+    }
+
+    if view_code == VIEW_CCTV {
+        // Cold 60 Hz / 120 Hz fluorescent ballast hum + odd buzz harmonics
+        let buzz_l = 0.34 * std.f32.sin(TAU_F32 * 60.0 * t)
+            + 0.26 * std.f32.sin(TAU_F32 * 120.0 * t + 0.3)
+            + 0.10 * std.f32.sin(TAU_F32 * 180.0 * t + 0.8)
+            + 0.06 * std.f32.sin(TAU_F32 * 300.0 * t)
+        let buzz_r = 0.32 * std.f32.sin(TAU_F32 * 60.0 * t + 0.22)
+            + 0.28 * std.f32.sin(TAU_F32 * 120.0 * t + 0.65)
+            + 0.11 * std.f32.sin(TAU_F32 * 180.0 * t + 1.1)
+            + 0.05 * std.f32.sin(TAU_F32 * 300.0 * t + 0.4)
+
+        // Cavernous concrete corridor air floor
+        let air_l = smooth_noise(t, 920.0, 0x4044u32) * (0.08 + 0.07 * dread)
+        let air_r = smooth_noise(t, 960.0, 0x5055u32) * (0.08 + 0.07 * dread)
+
+        // Subtle periodic PTZ dome pan servo motor hum
+        let pan_vel = std.f32.cos(t * 0.28)
+        let servo_env = (if pan_vel < 0.0 { -pan_vel } else { pan_vel }) * 0.14
+        let servo_l = std.f32.sin(TAU_F32 * 214.0 * t) * servo_env * (0.85 + 0.15 * pan_vel)
+        let servo_r = std.f32.sin(TAU_F32 * 217.0 * t + 0.7) * servo_env * (0.85 - 0.15 * pan_vel)
+
+        return StereoSample {
+            l: fast_tanh(buzz_l * 0.46 + air_l + servo_l),
+            r: fast_tanh(buzz_r * 0.46 + air_r + servo_r),
+        }
+    }
+
+    if view_code == VIEW_THERMAL {
+        // Sterile 120 Hz Stirling cryocooler mechanical throb (pulsed compressor cadence)
+        let stroke = 0.62 + 0.38 * std.f32.sin(TAU_F32 * 3.2 * t)
+        let cryo_l = (0.48 * std.f32.sin(TAU_F32 * 120.0 * t)
+            + 0.22 * std.f32.sin(TAU_F32 * 240.0 * t + 0.4)
+            + 0.10 * std.f32.sin(TAU_F32 * 360.0 * t)) * stroke
+        let cryo_r = (0.48 * std.f32.sin(TAU_F32 * 120.3 * t + 0.55)
+            + 0.22 * std.f32.sin(TAU_F32 * 240.6 * t + 0.9)
+            + 0.10 * std.f32.sin(TAU_F32 * 360.0 * t + 0.2)) * stroke
+
+        // Eerie sub-zero crystalline ring escalating with dread
+        let shimmer = 0.55 + 0.45 * std.f32.sin(t * 1.45)
+        let ring_amp = (0.09 + 0.26 * dread) * shimmer
+        let ring_l = (0.65 * std.f32.sin(TAU_F32 * 1840.0 * t) + 0.35 * std.f32.sin(TAU_F32 * 2793.0 * t)) * ring_amp
+        let ring_r = (0.65 * std.f32.sin(TAU_F32 * 1843.5 * t + 0.9) + 0.35 * std.f32.sin(TAU_F32 * 2788.0 * t + 0.4)) * ring_amp
+
+        let hiss_l = smooth_noise(t, 3400.0, 0x6066u32) * 0.045
+        let hiss_r = smooth_noise(t, 3520.0, 0x7077u32) * 0.045
+
+        return StereoSample {
+            l: fast_tanh(cryo_l * 0.52 + ring_l + hiss_l),
+            r: fast_tanh(cryo_r * 0.52 + ring_r + hiss_r),
+        }
+    }
+
+    // VIEW_BROADCAST (3): Betacam tape hiss + 3-note public-warning chime + soft 15.7 kHz line whine
+    let hiss_l = smooth_noise(t, 5200.0, 0x8088u32) * (0.09 + 0.08 * dread)
+    let hiss_r = smooth_noise(t, 5350.0, 0x9099u32) * (0.09 + 0.08 * dread)
+
+    let cycle_t = fractf(t / 4.5) * 4.5
+    let c1 = warning_chime_note(cycle_t, 0.20, 440.0)
+    let c2 = warning_chime_note(cycle_t, 0.85, 523.25)
+    let c3 = warning_chime_note(cycle_t, 1.50, 466.16)
+    let chime_l = (c1 * 0.95 + c2 * 0.78 + c3 * 0.92) * (0.28 + 0.16 * dread)
+    let chime_r = (c1 * 0.80 + c2 * 0.98 + c3 * 0.84) * (0.28 + 0.16 * dread)
+
+    // Soft NTSC 15.734 kHz horizontal line-whine (gentle level to stay comfortable)
+    let whine = 0.018 * std.f32.sin(TAU_F32 * 15734.0 * t)
+    let hum = 0.07 * std.f32.sin(TAU_F32 * 59.94 * t)
+
+    StereoSample {
+        l: fast_tanh(hiss_l + chime_l + whine + hum),
+        r: fast_tanh(hiss_r + chime_r - whine * 0.85 + hum),
+    }
+}
+
+/// Crisp tactile VHS/Betacam switch-cut static snap & mechanical relay click.
+@budget(max_heap_allocs: 0)
+pub fn sample_cut_burst(cut_glitch: f32, t_s: f32) -> StereoSample {
+    let g = clamp01(cut_glitch)
+    if g <= 0.001 {
+        return StereoSample.zero()
+    }
+    let t = clampf(t_s, 0.0, 1e6)
+
+    let snap_env = clamp01((g - 0.55) / 0.45)
+    let click = snap_env * (
+        0.55 * std.f32.sin(TAU_F32 * 940.0 * t)
+        + 0.35 * std.f32.sin(TAU_F32 * 2620.0 * t)
+        + 0.28 * std.f32.sin(TAU_F32 * 145.0 * t)
+    )
+
+    let snow_l = smooth_noise(t, 11800.0, 0xA1B2u32) * (0.62 * g)
+    let snow_r = smooth_noise(t, 12100.0, 0xC3D4u32) * (0.62 * g)
+
+    StereoSample {
+        l: fast_tanh(click + snow_l),
+        r: fast_tanh(click * 0.92 + snow_r),
+    }
+}
+
+/// Full zero-alloc dark-ambient stereo mix combining sub-drone, bowed metal, phantom choir,
+/// viewpoint-locked foley bed, and switch-cut static burst.
+@budget(max_heap_allocs: 0)
+pub fn sample_drone_mix(
+    mut rig: DroneRig,
+    view_code: i32,
+    t_s: f32,
+    dt: f32,
+    bpm: f32,
+    dread_01: f32,
+    cut_glitch: f32,
+) -> StereoSample {
+    let sub = sample_sub_drone(mut rig, t_s, dread_01, dt)
+    let metal = sample_bowed_metal(t_s, dread_01)
+    let choir = sample_phantom_choir(t_s, dread_01)
+    let bed = sample_perspective_bed(view_code, t_s, bpm, dread_01)
+    let burst = sample_cut_burst(cut_glitch, t_s)
+
+    let duck = 1.0 - 0.55 * clamp01(cut_glitch)
+    let l = (sub.l * 0.52 + metal.l * 0.26 + choir.l * 0.24 + bed.l * 0.44) * duck + burst.l * 0.72
+    let r = (sub.r * 0.52 + metal.r * 0.26 + choir.r * 0.24 + bed.r * 0.44) * duck + burst.r * 0.72
+    StereoSample {
+        l: fast_tanh(l),
+        r: fast_tanh(r),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_u16_le(mut dst: [u8], off: u64, v: u16) {
+    dst[off] = (v & 0xFFu16).to_u8()
+    dst[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_u32_le(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = (v & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+/// Reusable zero-dependency 16-bit stereo RIFF/WAVE header encoder (44 bytes).
+/// Safely returns without writing if `buf.len() < 44`.
+@budget(max_heap_allocs: 0)
+pub fn write_wav_header(mut buf: [u8], num_frames: u64, sample_rate: u32) {
+    if buf.len() < WAV_HEADER_BYTES {
+        return
+    }
+    let sr = if sample_rate == 0u32 { SAMPLE_RATE } else { sample_rate }
+    let channels_u64: u64 = 2u64
+    let bytes_per_sample: u64 = 2u64
+    let block_align: u16 = 4u16
+    let byte_rate: u32 = sr * 4u32
+    let data_bytes_u64 = num_frames * channels_u64 * bytes_per_sample
+    let data_bytes: u32 = if data_bytes_u64 > 0xFFFF_FFD0u64 { 0xFFFF_FFD0u32 } else { data_bytes_u64.to_u32() }
+    let riff_size: u32 = 36u32 + data_bytes
+
+    // "RIFF"
+    buf[0u64] = 82u8
+    buf[1u64] = 73u8
+    buf[2u64] = 70u8
+    buf[3u64] = 70u8
+    write_u32_le(mut buf, 4u64, riff_size)
+    // "WAVE"
+    buf[8u64] = 87u8
+    buf[9u64] = 65u8
+    buf[10u64] = 86u8
+    buf[11u64] = 69u8
+    // "fmt "
+    buf[12u64] = 102u8
+    buf[13u64] = 109u8
+    buf[14u64] = 116u8
+    buf[15u64] = 32u8
+    write_u32_le(mut buf, 16u64, 16u32)
+    write_u16_le(mut buf, 20u64, 1u16)
+    write_u16_le(mut buf, 22u64, CHANNELS)
+    write_u32_le(mut buf, 24u64, sr)
+    write_u32_le(mut buf, 28u64, byte_rate)
+    write_u16_le(mut buf, 32u64, block_align)
+    write_u16_le(mut buf, 34u64, BITS_PER_SAMPLE)
+    // "data"
+    buf[36u64] = 100u8
+    buf[37u64] = 97u8
+    buf[38u64] = 116u8
+    buf[39u64] = 97u8
+    write_u32_le(mut buf, 40u64, data_bytes)
+}
+
+/// Writes one quantized 16-bit signed stereo PCM frame into `buf` after the 44-byte WAV header.
+@budget(max_heap_allocs: 0)
+pub fn write_pcm16_stereo(mut buf: [u8], frame_idx: u64, sample: StereoSample) {
+    let off = WAV_HEADER_BYTES + frame_idx * 4u64
+    if off + 4u64 > buf.len() {
+        return
+    }
+    let il = (clampf(sample.l, -1.0, 1.0) * 32767.0).to_i32()
+    let ir = (clampf(sample.r, -1.0, 1.0) * 32767.0).to_i32()
+    write_u16_le(mut buf, off, (il & 0xFFFF).to_u16())
+    write_u16_le(mut buf, off + 2u64, (ir & 0xFFFF).to_u16())
+}

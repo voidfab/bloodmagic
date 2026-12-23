@@ -1,0 +1,1115 @@
+namespace bm_type
+
+/// Reusable Apple Silicon Metal Shading Language (MSL) library for:
+/// 1. Exact subpixel Jump-Flood Algorithm (JFA) GPU SDF computation (`RGBA16F`: sdf, nx, ny, cov).
+/// 2. Live Kinetic SDF VFX (`NONE`, `ACOUSTIC_RIPPLE`, `LIQUID_MELT`, `CHROMATIC_SHOCKWAVE`).
+/// 3. Six physically-inspired real-time GPU typography materials (`MAT_EMBOSSED_BRASS`,
+///    `MAT_LIQUID_GLASS`, `MAT_NEON_TUBE`, `MAT_LETTERPRESS_INK`, `MAT_PHOSPHOR_CRT`,
+///    `MAT_CORRODED_STENCIL`), plus single-material & 6-plate architectural gallery kernels.
+pub const MSL_TYPE_LIB: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+// ============================================================================
+// SECTION 1: EXACT SUBPIXEL JUMP-FLOOD GPU SDF (JFA) PIPELINE
+// ============================================================================
+
+struct JfaParams {
+    uint width;
+    uint height;
+    uint step;
+    float max_dist;
+};
+
+static inline float bmt_alpha_at(device const uchar *alpha_in, int x, int y, int w, int h) {
+    int cx = clamp(x, 0, w - 1);
+    int cy = clamp(y, 0, h - 1);
+    return float(alpha_in[cy * w + cx]) * (1.0f / 255.0f);
+}
+
+kernel void bmt_jfa_seed(
+    constant JfaParams &p [[buffer(0)]],
+    device const uchar *alpha_in [[buffer(1)]],
+    device float2 *jfa_dst [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    int w = int(p.width);
+    int h = int(p.height);
+    int x = int(gid.x);
+    int y = int(gid.y);
+    uint idx = gid.y * p.width + gid.x;
+
+    float a = bmt_alpha_at(alpha_in, x, y, w, h);
+    bool inside = (a >= 0.5f);
+
+    float tl = bmt_alpha_at(alpha_in, x - 1, y - 1, w, h);
+    float tc = bmt_alpha_at(alpha_in, x,     y - 1, w, h);
+    float tr = bmt_alpha_at(alpha_in, x + 1, y - 1, w, h);
+    float ml = bmt_alpha_at(alpha_in, x - 1, y,     w, h);
+    float mr = bmt_alpha_at(alpha_in, x + 1, y,     w, h);
+    float bl = bmt_alpha_at(alpha_in, x - 1, y + 1, w, h);
+    float bc = bmt_alpha_at(alpha_in, x,     y + 1, w, h);
+    float br = bmt_alpha_at(alpha_in, x + 1, y + 1, w, h);
+
+    bool crosses =
+        ((tl >= 0.5f) != inside) || ((tc >= 0.5f) != inside) || ((tr >= 0.5f) != inside) ||
+        ((ml >= 0.5f) != inside) || ((mr >= 0.5f) != inside) ||
+        ((bl >= 0.5f) != inside) || ((bc >= 0.5f) != inside) || ((br >= 0.5f) != inside) ||
+        (a > 0.04f && a < 0.96f);
+
+    if (!crosses) {
+        jfa_dst[idx] = float2(-1e5f, -1e5f);
+        return;
+    }
+
+    // Subpixel 0.5-isosurface placement via 3x3 Sobel coverage gradient
+    float gx = (-tl + tr - 2.0f * ml + 2.0f * mr - bl + br) * 0.125f;
+    float gy = (-tl - 2.0f * tc - tr + bl + 2.0f * bc + br) * 0.125f;
+    float glen = length(float2(gx, gy));
+    float2 pos = float2(float(x), float(y));
+    if (glen > 1e-4f) {
+        float2 n_in = float2(gx, gy) / glen;
+        float delta = clamp((0.5f - a) / max(glen, 0.35f), -0.55f, 0.55f);
+        pos += n_in * delta;
+    }
+    jfa_dst[idx] = pos;
+}
+
+kernel void bmt_jfa_step(
+    constant JfaParams &p [[buffer(0)]],
+    device const float2 *jfa_src [[buffer(1)]],
+    device float2 *jfa_dst [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    int w = int(p.width);
+    int h = int(p.height);
+    int x = int(gid.x);
+    int y = int(gid.y);
+    int st = int(p.step);
+    float2 me = float2(float(x), float(y));
+
+    float2 best = float2(-1e5f, -1e5f);
+    float best_d2 = 1e20f;
+
+    for (int dy = -1; dy <= 1; dy++) {
+        int ny = y + dy * st;
+        if (ny < 0 || ny >= h) continue;
+        int row = ny * w;
+        for (int dx = -1; dx <= 1; dx++) {
+            int nx = x + dx * st;
+            if (nx < 0 || nx >= w) continue;
+            float2 cand = jfa_src[row + nx];
+            if (cand.x > -1e4f) {
+                float2 diff = me - cand;
+                float d2 = dot(diff, diff);
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    best = cand;
+                }
+            }
+        }
+    }
+    jfa_dst[gid.y * p.width + gid.x] = best;
+}
+
+kernel void bmt_jfa_finalize_dist(
+    constant JfaParams &p [[buffer(0)]],
+    device const uchar *alpha_in [[buffer(1)]],
+    device const float2 *jfa_src [[buffer(2)]],
+    device float *raw_sdf [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    uint idx = gid.y * p.width + gid.x;
+    float a = float(alpha_in[idx]) * (1.0f / 255.0f);
+    float2 nearest = jfa_src[idx];
+    float dist = p.max_dist;
+    if (nearest.x > -1e4f) {
+        dist = min(length(float2(float(gid.x), float(gid.y)) - nearest), p.max_dist);
+    }
+    float sgn = (a >= 0.5f) ? -1.0f : 1.0f;
+    // Ultra-smooth subpixel exactness right across the 0.5 contour
+    float edge_d = 0.5f - a;
+    float w_blend = smoothstep(0.35f, 1.35f, dist);
+    float signed_d = mix(edge_d, sgn * dist, w_blend);
+    raw_sdf[idx] = clamp(signed_d, -p.max_dist, p.max_dist);
+}
+
+static inline float bmt_raw_at(device const float *raw_sdf, int x, int y, int w, int h) {
+    return raw_sdf[clamp(y, 0, h - 1) * w + clamp(x, 0, w - 1)];
+}
+
+kernel void bmt_jfa_pack_sdf(
+    constant JfaParams &p [[buffer(0)]],
+    device const uchar *alpha_in [[buffer(1)]],
+    device const float *raw_sdf [[buffer(2)]],
+    device half4 *sdf_out [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    int w = int(p.width);
+    int h = int(p.height);
+    int x = int(gid.x);
+    int y = int(gid.y);
+    uint idx = gid.y * p.width + gid.x;
+
+    float d = raw_sdf[idx];
+    float cov = float(alpha_in[idx]) * (1.0f / 255.0f);
+
+    // 3x3 Scharr gradient on subpixel SDF -> mirror-smooth outward normals (nx, ny)
+    float tl = bmt_raw_at(raw_sdf, x - 1, y - 1, w, h);
+    float tc = bmt_raw_at(raw_sdf, x,     y - 1, w, h);
+    float tr = bmt_raw_at(raw_sdf, x + 1, y - 1, w, h);
+    float ml = bmt_raw_at(raw_sdf, x - 1, y,     w, h);
+    float mr = bmt_raw_at(raw_sdf, x + 1, y,     w, h);
+    float bl = bmt_raw_at(raw_sdf, x - 1, y + 1, w, h);
+    float bc = bmt_raw_at(raw_sdf, x,     y + 1, w, h);
+    float br = bmt_raw_at(raw_sdf, x + 1, y + 1, w, h);
+
+    float gx = (-3.0f * tl + 3.0f * tr - 10.0f * ml + 10.0f * mr - 3.0f * bl + 3.0f * br) * (1.0f / 32.0f);
+    float gy = (-3.0f * tl - 10.0f * tc - 3.0f * tr + 3.0f * bl + 10.0f * bc + 3.0f * br) * (1.0f / 32.0f);
+    float gl = length(float2(gx, gy));
+    float2 n = (gl > 1e-4f) ? (float2(gx, gy) / gl) : float2(0.0f, -1.0f);
+
+    sdf_out[idx] = half4(half(d), half(n.x), half(n.y), half(cov));
+}
+
+// ============================================================================
+// SECTION 2: SHARED NOISE, TONE MAPPING, OPTICAL BACKDROP & 6 TEXT MATERIALS
+// ============================================================================
+
+struct TypeUniforms {
+    float width;
+    float height;
+    float time_s;
+    float scale_factor;   // 1.0 at 1280x760, 2.0 at 2560x1520 Retina 2x
+    float material_id;    // 0..5 (or -1 for gallery 6-plate mode)
+    float vfx_mode;       // 0=none, 1=acoustic ripple, 2=liquid melt, 3=chromatic shockwave
+    float vfx_intensity;  // 0..1
+    float light_x;        // normalized 0..1
+    float light_y;        // normalized 0..1
+    float accent_hue;     // material accent shift
+    float ignition;       // 0..1 neon power / flicker envelope
+    float morph_mix;      // 0..1 cross-material morph (Letterpress -> Corroded Stencil)
+    float morph_mat_b;    // secondary material id when morph_mix > 0
+    float hovered_plate;  // -1 or 0..5 in gallery mode
+    float audio_rms;      // 0..1 audio reactivity
+    float active_tab;     // 0=gallery, 1..6=material
+    float header_h;       // logical header height (36.0)
+    float footer_h;       // logical footer height (38.0)
+    float active_font;    // 0..5
+    float pad0;
+};
+
+static inline float bmt_hash21(float2 p) {
+    float3 p3 = fract(float3(p.xyx) * 0.1031f);
+    p3 += dot(p3, p3.yzx + 33.33f);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+static inline float bmt_vnoise(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    float2 u = f * f * (3.0f - 2.0f * f);
+    float a = bmt_hash21(i);
+    float b = bmt_hash21(i + float2(1.0f, 0.0f));
+    float c = bmt_hash21(i + float2(0.0f, 1.0f));
+    float d = bmt_hash21(i + float2(1.0f, 1.0f));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+static inline float bmt_fbm(float2 p) {
+    float v = 0.0f;
+    float a = 0.5f;
+    float2x2 rot = float2x2(0.8f, 0.6f, -0.6f, 0.8f);
+    for (int i = 0; i < 4; i++) {
+        v += a * bmt_vnoise(p);
+        p = rot * p * 2.03f + float2(17.1f, 31.7f);
+        a *= 0.5f;
+    }
+    return v;
+}
+
+static inline float3 bmt_aces(float3 x) {
+    const float a = 2.51f;
+    const float b = 0.03f;
+    const float c = 2.43f;
+    const float d = 0.59f;
+    const float e = 0.14f;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0f, 1.0f);
+}
+
+static inline uchar4 bmt_pack_bgra(float3 linear_rgb) {
+    float3 mapped = bmt_aces(max(linear_rgb, float3(0.0f)));
+    float3 srgb = pow(mapped, float3(1.0f / 2.2f));
+    uchar r = uchar(clamp(srgb.r * 255.0f + 0.5f, 0.0f, 255.0f));
+    uchar g = uchar(clamp(srgb.g * 255.0f + 0.5f, 0.0f, 255.0f));
+    uchar b = uchar(clamp(srgb.b * 255.0f + 0.5f, 0.0f, 255.0f));
+    return uchar4(b, g, r, 255);
+}
+
+static inline float4 bmt_sample_sdf(device const half4 *sdf_in, float2 px, int w, int h) {
+    float2 p = clamp(px, float2(0.0f), float2(float(w - 1), float(h - 1)));
+    int x0 = int(floor(p.x));
+    int y0 = int(floor(p.y));
+    int x1 = min(x0 + 1, w - 1);
+    int y1 = min(y0 + 1, h - 1);
+    float2 f = p - float2(float(x0), float(y0));
+    float4 c00 = float4(sdf_in[y0 * w + x0]);
+    float4 c10 = float4(sdf_in[y0 * w + x1]);
+    float4 c01 = float4(sdf_in[y1 * w + x0]);
+    float4 c11 = float4(sdf_in[y1 * w + x1]);
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+// Smooth studio HDRI environment map for ultra-crisp metallic & crystal glass reflections
+static inline float3 bmt_studio_env(float3 r, float3 key_dir, float warm_tint) {
+    float3 dir = normalize(r);
+    // Dark obsidian cyclorama floor + warm charcoal studio walls
+    float3 base = mix(float3(0.03f, 0.035f, 0.045f), float3(0.11f, 0.12f, 0.145f), smoothstep(-0.35f, 0.55f, dir.y));
+    // Overhead architectural strip softbox #1 (sweeping key)
+    float soft1 = pow(max(dot(dir, normalize(key_dir)), 0.0f), 14.0f);
+    float soft1_core = pow(max(dot(dir, normalize(key_dir)), 0.0f), 96.0f);
+    // Cool-silver architectural rim strip #2
+    float3 rim_dir = normalize(float3(-key_dir.x * 0.9f, -key_dir.y * 0.4f + 0.45f, 0.72f));
+    float soft2 = pow(max(dot(dir, rim_dir), 0.0f), 18.0f);
+    float soft2_core = pow(max(dot(dir, rim_dir), 0.0f), 110.0f);
+    // Horizontal horizon studio light band (classic luxury watch/typography reflection!)
+    float band = exp(-pow((dir.y - 0.18f) * 6.5f, 2.0f)) * smoothstep(-0.6f, 0.7f, dir.z);
+    float band2 = exp(-pow((dir.y + 0.32f) * 9.0f, 2.0f)) * 0.45f;
+
+    float3 warm_col = mix(float3(1.0f, 0.96f, 0.90f), float3(1.0f, 0.88f, 0.64f), warm_tint);
+    float3 cool_col = float3(0.72f, 0.86f, 1.0f);
+    return base
+        + warm_col * (soft1 * 1.65f + soft1_core * 3.8f + band * 0.75f)
+        + cool_col * (soft2 * 1.15f + soft2_core * 2.4f + band2 * 0.45f);
+}
+
+// Live animated optical studio backdrop for MAT_LIQUID_GLASS:
+// Deep obsidian optical chamber with crisp architectural grid + sleek, saturated jewel-toned
+// chromatic light ribbons (controlled luminance so solid crystal letters pop with razor contrast!)
+static inline float3 bmt_optical_backdrop(float2 uv, float t, float2 light_uv) {
+    float2 p = uv - 0.5f;
+    // Deep optical obsidian glass chamber
+    float3 col = float3(0.005f, 0.008f, 0.015f);
+
+    // Crisp architectural optical calibration grid (visibly bends & splits RGB inside glass letters!)
+    float2 g = abs(fract(uv * float2(24.0f, 15.0f) + float2(t * 0.045f, 0.0f)) - 0.5f);
+    float grid = max(smoothstep(0.468f, 0.496f, g.x), smoothstep(0.468f, 0.496f, g.y));
+    col += float3(0.045f, 0.078f, 0.135f) * grid * 0.90f;
+
+    // Fine diagonal optical reticle hairlines
+    float diag = abs(fract((uv.x * 12.0f + uv.y * 8.0f) - t * 0.10f) - 0.5f);
+    col += float3(0.028f, 0.052f, 0.088f) * smoothstep(0.484f, 0.498f, diag);
+
+    // Three sleek, well-separated jewel-toned optical light ribbons (deep sapphire-cyan, magenta-violet, amber-gold)
+    float wave1 = uv.y - (0.34f + 0.15f * sin(uv.x * 5.4f - t * 1.10f) + 0.04f * cos(uv.x * 11.0f + t * 0.7f));
+    float rib1 = exp(-abs(wave1) * 20.0f);
+    float rib1_core = exp(-abs(wave1) * 72.0f);
+
+    float wave2 = uv.y - (0.64f + 0.14f * cos(uv.x * 4.6f + t * 0.85f + 1.2f));
+    float rib2 = exp(-abs(wave2) * 18.0f);
+    float rib2_core = exp(-abs(wave2) * 68.0f);
+
+    float wave3 = (uv.x - light_uv.x) * 0.82f - (uv.y - light_uv.y) * 0.58f + 0.06f * sin(uv.y * 9.0f - t * 1.3f);
+    float rib3 = exp(-abs(wave3) * 15.0f);
+    float rib3_core = exp(-abs(wave3) * 58.0f);
+
+    // Saturated studio light tubes — rich color without white-blob blowout!
+    col += float3(0.02f, 0.46f, 0.92f) * rib1 * 0.62f + float3(0.28f, 0.82f, 1.0f) * rib1_core * 0.72f;
+    col += float3(0.86f, 0.08f, 0.48f) * rib2 * 0.54f + float3(1.0f, 0.48f, 0.78f) * rib2_core * 0.62f;
+    col += float3(0.92f, 0.52f, 0.10f) * rib3 * 0.46f + float3(1.0f, 0.84f, 0.48f) * rib3_core * 0.54f;
+
+    // Subtle localized bokeh halo near cursor light
+    float d_spot = length((uv - light_uv) * float2(1.5f, 1.0f));
+    col += float3(0.14f, 0.34f, 0.62f) * exp(-d_spot * 4.6f) * 0.24f;
+
+    // Corner vignette keeps lower-left museum plaque razor legible
+    float vig = 1.0f - dot(p, p) * 0.88f;
+    float bottom_guard = mix(0.55f, 1.0f, smoothstep(0.98f, 0.80f, uv.y));
+    return col * clamp(vig, 0.24f, 1.0f) * bottom_guard;
+}
+
+// Kinetic SDF VFX preprocessor: returns warped (sdf, nx, ny, shockwave_chroma)
+static inline float4 bmt_apply_vfx(
+    float sdf,
+    float2 grad,
+    float2 plate_uv,
+    float scale,
+    float vfx_mode,
+    float intensity,
+    float t,
+    float audio_rms
+) {
+    if (intensity <= 0.001f || vfx_mode < 0.5f) {
+        return float4(sdf, grad.x, grad.y, 0.0f);
+    }
+    int mode = int(vfx_mode + 0.5f);
+    float s = sdf;
+    float2 g = grad;
+    float chroma = 0.0f;
+
+    if (mode == 1) {
+        // ACOUSTIC_RIPPLE: traveling standing-wave acoustic modulation along strokes
+        float phase = plate_uv.x * 24.0f - t * 6.5f + sin(plate_uv.y * 10.0f + t * 2.2f) * 1.4f;
+        float amp = (1.6f + audio_rms * 2.4f) * scale * intensity;
+        float w = sin(phase) * amp;
+        float dw = cos(phase) * 0.28f * intensity;
+        s += w;
+        g = normalize(g + float2(dw, dw * 0.35f));
+        chroma = abs(sin(phase)) * 0.35f * intensity;
+    } else if (mode == 2) {
+        // LIQUID_MELT: viscous liquid-mercury melt & surface-tension re-solidify
+        float cycle = 0.5f + 0.5f * sin(t * 1.85f - plate_uv.x * 3.2f);
+        float drip = sin(plate_uv.x * 38.0f + sin(plate_uv.y * 14.0f - t * 3.0f) * 2.0f);
+        float melt = (drip * 2.8f + (cycle - 0.45f) * 4.2f * smoothstep(0.25f, 0.85f, plate_uv.y)) * scale * intensity;
+        s += melt;
+        float2 warp = float2(cos(plate_uv.x * 38.0f) * 0.32f, 0.22f * cycle) * intensity;
+        g = normalize(g + warp);
+        chroma = cycle * 0.45f * intensity;
+    } else if (mode == 3) {
+        // CHROMATIC_SHOCKWAVE: expanding radial optical shockwave ring
+        float2 d = (plate_uv - 0.5f) * float2(1.65f, 1.0f);
+        float r = length(d);
+        float wave_r = fract(t * 0.42f) * 1.15f;
+        float ring = exp(-pow((r - wave_r) * 14.0f, 2.0f));
+        float ripple = sin((r - wave_r) * 48.0f) * ring;
+        s += ripple * 3.2f * scale * intensity;
+        float2 radial = (r > 1e-4f) ? (d / r) : float2(1.0f, 0.0f);
+        g = normalize(g + radial * ripple * 0.55f * intensity);
+        chroma = ring * 1.25f * intensity;
+    }
+    return float4(s, g.x, g.y, chroma);
+}
+
+// ============================================================================
+// MATERIAL 0: MAT_EMBOSSED_BRASS — CNC-Engraved 3D Beveled Gold/Brass
+// ============================================================================
+static inline float3 bmt_mat_brass(
+    device const half4 *sdf_in,
+    int w, int h,
+    float2 px,
+    float2 plate_uv,
+    float sdf,
+    float2 grad,
+    float cov,
+    float scale,
+    float t,
+    float2 light_uv,
+    float chroma_boost
+) {
+    float3 light_pos = float3((light_uv.x - 0.5f) * 1.9f, (light_uv.y - 0.5f) * 1.5f, 0.85f);
+    float3 frag_pos = float3((plate_uv.x - 0.5f) * 1.6f, (plate_uv.y - 0.5f) * 1.0f, 0.0f);
+    float3 L = normalize(light_pos - frag_pos);
+    float3 V = float3(0.0f, 0.0f, 1.0f);
+
+    // Deep dark anodized obsidian-slate machined architectural plate (high luxury contrast!)
+    float mill = sin(px.y * (1.75f / scale) + bmt_vnoise(px * (0.03f / scale)) * 0.45f) * 0.5f + 0.5f;
+    float fine_grain = bmt_vnoise(px * float2(0.09f, 1.2f) / scale);
+    float2 pv = plate_uv - 0.5f;
+    float bg_vig = clamp(1.0f - dot(pv, pv) * 0.75f, 0.25f, 1.0f);
+    float3 bg = (float3(0.006f, 0.007f, 0.009f) + float3(0.0028f, 0.0031f, 0.0038f) * mill + float3(0.0016f) * fine_grain) * bg_vig;
+
+    // Focused warm studio spotlight pool on the dark obsidian plate
+    float spot = exp(-dot((plate_uv - light_uv) * float2(1.35f, 1.0f), (plate_uv - light_uv) * float2(1.35f, 1.0f)) * 2.6f);
+    bg += float3(0.024f, 0.019f, 0.010f) * spot;
+
+    // True directional 3D cast drop-shadow using offset SDF lookup along -L.xy
+    float2 sh_off = float2(-L.x, -L.y) * (9.5f * scale);
+    float sdf_sh = float(bmt_sample_sdf(sdf_in, px + sh_off, w, h).x);
+    float cast_shadow = smoothstep(-1.5f * scale, 7.5f * scale, sdf_sh);
+    // Tight contact AO crease around base of raised brass letter
+    float contact_ao = smoothstep(0.0f, 5.5f * scale, sdf);
+    bg *= (0.18f + 0.82f * cast_shadow) * (0.34f + 0.66f * contact_ao);
+
+    // Subtle warm golden bounce light spilling from brass bevel onto obsidian plate
+    float bounce = exp(-max(sdf, 0.0f) / (10.5f * scale)) * (0.32f + 0.68f * spot);
+    bg += float3(0.16f, 0.105f, 0.026f) * bounce * 0.28f;
+
+    // 3D Sculpted CNC Bevel Profile inside the letter (sdf < 0)
+    float bevel_w = 10.0f * scale;
+    float depth = clamp(-sdf / bevel_w, 0.0f, 1.0f);
+    // Crisp chamfer + crowned sculptural arch profile: strong slope on edge, smooth crown inside
+    float chamfer_slope = mix(2.25f, 0.16f, smoothstep(0.0f, 0.72f, depth));
+    float inner_ridge = exp(-pow((depth - 0.82f) * 4.5f, 2.0f)) * 0.18f;
+    float slope = chamfer_slope + inner_ridge;
+
+    // Silky anisotropic brushed brass grain (aligned horizontally + gently along stroke tangent)
+    float brush_h = bmt_vnoise(px * float2(0.032f, 1.35f) / scale);
+    float brush_m = bmt_vnoise(px * float2(0.08f, 0.55f) / scale);
+    float brush = mix(brush_h, brush_m, 0.35f) - 0.5f;
+
+    float3 N = normalize(float3(
+        grad.x * slope + brush * 0.035f,
+        grad.y * slope + brush * 0.065f,
+        1.0f
+    ));
+    float3 H = normalize(L + V);
+    float3 R = reflect(-V, N);
+
+    // Rich 18k CNC-machined brass/gold optical response (Cook-Torrance inspired)
+    float3 F0_brass = float3(0.98f, 0.74f, 0.28f);
+    float NdotV = max(dot(N, V), 0.001f);
+    float NdotL = max(dot(N, L), 0.0f);
+    float NdotH = max(dot(N, H), 0.0f);
+
+    float3 F = F0_brass + (float3(1.0f, 0.96f, 0.82f) - F0_brass) * pow(1.0f - NdotV, 4.0f);
+    float3 env = bmt_studio_env(R, L, 0.88f);
+
+    // Dual crisp studio specular lobes (tight metallic glint + broad brushed satin sheen)
+    float spec_tight = pow(NdotH, 120.0f) * 3.1f;
+    float spec_broad = pow(NdotH, 20.0f) * 1.05f;
+
+    // Cool counter-rim light catching opposite chamfer edges
+    float3 L_rim = normalize(float3(-L.x, -L.y + 0.35f, 0.65f));
+    float3 H_rim = normalize(L_rim + V);
+    float spec_rim = pow(max(dot(N, H_rim), 0.0f), 46.0f) * 0.95f;
+
+    // Gentle bronze groove AO so both giant serifs AND smaller subtitle letters stay luminous gold
+    float groove_ao = smoothstep(0.0f, 0.22f, depth);
+    float3 metal_col = F * (env * 1.35f + float3(1.0f, 0.91f, 0.68f) * (spec_tight + spec_broad) * (0.28f + 0.72f * NdotL))
+                     + float3(0.92f, 0.84f, 0.64f) * spec_rim * (0.45f + 0.55f * (1.0f - depth))
+                     + float3(0.36f, 0.22f, 0.05f) * (0.25f + 0.75f * NdotL) * 0.48f;
+    metal_col *= (0.74f + 0.26f * groove_ao);
+    metal_col *= (0.94f + 0.12f * brush);
+
+    // Razor-sharp machined bevel highlight right along top-lit edge
+    float edge_glint = exp(-pow((depth - 0.12f) * 10.5f, 2.0f)) * max(dot(grad, L.xy), 0.0f);
+    metal_col += float3(1.0f, 0.94f, 0.74f) * edge_glint * 1.25f;
+
+    if (chroma_boost > 0.01f) {
+        metal_col += float3(0.4f, 0.22f, 0.08f) * chroma_boost;
+    }
+
+    // Subpixel antialiased edge coverage directly from warped SDF
+    float aa = 1.0f - smoothstep(-0.65f, 0.65f, sdf);
+    float alpha = mix(aa, cov, (abs(sdf) < 1.2f && chroma_boost < 0.02f) ? 0.55f : 0.0f);
+    return mix(bg, metal_col, clamp(alpha, 0.0f, 1.0f));
+}
+
+// ============================================================================
+// MATERIAL 1: MAT_LIQUID_GLASS — Optical Crown Crystal Refractive Type (IOR 1.65)
+// ============================================================================
+static inline float3 bmt_mat_glass(
+    device const half4 *sdf_in,
+    int w, int h,
+    float2 px,
+    float2 plate_uv,
+    float sdf,
+    float2 grad,
+    float cov,
+    float scale,
+    float t,
+    float2 light_uv,
+    float chroma_boost
+) {
+    // Live optical studio backdrop BEHIND the solid crystal letterforms
+    float3 bg = bmt_optical_backdrop(plate_uv, t, light_uv);
+
+    // Refracted caustic shadow + focused prism caustic projected onto backdrop behind the letters!
+    float2 sh_off = float2(-(light_uv.x - 0.5f) * 14.0f, -(light_uv.y - 0.5f) * 10.0f - 5.0f) * scale;
+    float sdf_sh = float(bmt_sample_sdf(sdf_in, px + sh_off, w, h).x);
+    float glass_shadow = smoothstep(-2.0f * scale, 10.0f * scale, sdf_sh);
+    float caustic_ring = exp(-pow((sdf_sh + 3.0f * scale) / (3.8f * scale), 2.0f));
+    bg *= (0.48f + 0.52f * glass_shadow);
+    bg += float3(0.45f, 0.78f, 1.05f) * caustic_ring * 0.42f;
+    bg += float3(1.0f, 0.42f, 0.72f) * exp(-pow((sdf_sh + 1.2f * scale) / (2.2f * scale), 2.0f)) * 0.25f;
+
+    // Thick convex crystal dome normal from SDF (carved solid glass!)
+    float dome_w = 18.0f * scale;
+    float d_in = clamp(-sdf / dome_w, 0.0f, 1.0f);
+    // Steep optical lens edge curving smoothly into a thick polished crystal face
+    float lens_slope = mix(2.85f, 0.22f, pow(d_in, 0.55f));
+    float3 N = normalize(float3(grad.x * lens_slope, grad.y * lens_slope, 1.0f));
+    float3 V = float3(0.0f, 0.0f, 1.0f);
+
+    // Physical RGB Snell refraction (IOR_R = 1.58, IOR_G = 1.65, IOR_B = 1.74 -> vivid prismatic dispersion!)
+    float3 refr_r = refract(-V, N, 1.0f / 1.58f);
+    float3 refr_g = refract(-V, N, 1.0f / 1.65f);
+    float3 refr_b = refract(-V, N, 1.0f / 1.74f);
+
+    float thickness = (0.095f + 0.065f * sqrt(d_in)) * (1.0f + chroma_boost * 0.85f);
+    float2 uv_r = plate_uv + refr_r.xy * thickness;
+    float2 uv_g = plate_uv + refr_g.xy * thickness;
+    float2 uv_b = plate_uv + refr_b.xy * thickness;
+
+    // Sample live animated backdrop separately for R, G, B channels -> unmistakable optical RGB dispersion!
+    float3 bg_r = bmt_optical_backdrop(uv_r, t, light_uv);
+    float3 bg_g = bmt_optical_backdrop(uv_g, t, light_uv);
+    float3 bg_b = bmt_optical_backdrop(uv_b, t, light_uv);
+    float3 refracted = float3(bg_r.r, bg_g.g, bg_b.b) * 1.68f;
+
+    // Internal dark optical TIR depth band along crystal wall -> carves unmistakable 3D solid glass edge!
+    float inner_wall = exp(-pow((d_in - 0.18f) * 6.5f, 2.0f));
+    float dark_tir = 1.0f - 0.52f * inner_wall * smoothstep(0.0f, 0.8f, dot(grad, -float2(light_uv.x - 0.5f, light_uv.y - 0.5f)));
+    refracted *= dark_tir;
+
+    // Vivid prismatic spectral caustic dispersion around the carved glass bevel
+    float edge_band = exp(-d_in * 4.2f);
+    float prism_phase = dot(grad, float2(0.82f, 0.57f)) * 3.6f + t * 0.75f;
+    float3 prism_tint = 0.5f + 0.5f * cos(prism_phase + float3(0.0f, 2.094f, 4.188f));
+    refracted += prism_tint * edge_band * (0.42f + chroma_boost * 0.75f);
+
+    // Crown glass crystal tint (crisp icy aquamarine clarity inside thick core)
+    float3 tint = mix(float3(0.95f, 0.99f, 1.0f), float3(0.76f, 0.92f, 1.0f), d_in * 0.52f);
+    refracted *= tint;
+
+    // Schlick Fresnel reflection (F0 for IOR 1.65 = 0.06)
+    float NdotV = max(dot(N, V), 0.001f);
+    float fresnel = 0.06f + 0.94f * pow(1.0f - NdotV, 3.1f);
+
+    float3 L = normalize(float3((light_uv.x - 0.5f) * 1.8f, (light_uv.y - 0.5f) * 1.4f, 0.85f));
+    float3 R = reflect(-V, N);
+    float3 env = bmt_studio_env(R, L, 0.12f);
+
+    // Razor-sharp diamond specular glints
+    float3 H1 = normalize(L + V);
+    float3 H2 = normalize(normalize(float3(-L.x, -L.y + 0.4f, 0.7f)) + V);
+    float spec1 = pow(max(dot(N, H1), 0.0f), 190.0f) * 4.8f;
+    float spec2 = pow(max(dot(N, H2), 0.0f), 130.0f) * 2.4f;
+
+    // Crisp luminous crystal rim highlight outlining every serif/curve
+    float rim = pow(1.0f - NdotV, 2.2f) * (0.72f + 0.68f * max(dot(grad, L.xy), 0.0f));
+    float3 glass_col = mix(refracted, env * 1.25f, clamp(fresnel * 0.78f, 0.0f, 0.88f))
+                     + float3(1.0f, 0.99f, 1.0f) * (spec1 + spec2)
+                     + mix(float3(0.72f, 0.94f, 1.0f), prism_tint, 0.52f) * rim * 1.05f;
+
+    float aa = 1.0f - smoothstep(-0.65f, 0.65f, sdf);
+    float alpha = mix(aa, cov, (abs(sdf) < 1.2f && chroma_boost < 0.02f) ? 0.5f : 0.0f);
+    return mix(bg, glass_col, clamp(alpha, 0.0f, 1.0f));
+}
+
+// ============================================================================
+// MATERIAL 2: MAT_NEON_TUBE — Blown-Glass Gas-Discharge Tube + Bounce Light
+// ============================================================================
+static inline float3 bmt_mat_neon(
+    device const half4 *sdf_in,
+    int w, int h,
+    float2 px,
+    float2 plate_uv,
+    float sdf,
+    float2 grad,
+    float cov,
+    float scale,
+    float t,
+    float2 light_uv,
+    float ignition,
+    float audio_rms
+) {
+    // Realistic 60Hz gas-discharge micro-shimmer + starter ignition curve
+    float ac60 = 1.0f + 0.025f * sin(t * 376.99f) + 0.015f * sin(t * 188.5f + plate_uv.x * 6.0f);
+    float power = clamp(ignition, 0.08f, 1.25f) * ac60 * (1.0f + audio_rms * 0.14f);
+
+    // Deep moody brushed slate / architectural dark plaster wall behind the blown-glass tubes
+    float wall_n1 = bmt_fbm(px * (0.022f / scale));
+    float wall_n2 = bmt_vnoise(px * (0.16f / scale));
+    float wall_tex = 0.68f + 0.26f * wall_n1 + 0.06f * wall_n2;
+    float2 pv = plate_uv - 0.5f;
+    float wall_vig = clamp(1.0f - dot(pv, pv) * 0.85f, 0.22f, 1.0f);
+    float3 wall_albedo = float3(0.0055f, 0.0062f, 0.0085f) * wall_tex * wall_vig;
+
+    // Subtle soft mounting standoff shadow right beneath the floating glass tubes (no harsh Voronoi seam!)
+    float sdf_sh = float(bmt_sample_sdf(sdf_in, px + float2(-3.0f, -5.0f) * scale, w, h).x);
+    float tube_shadow = smoothstep(-2.0f * scale, 10.0f * scale, sdf_sh);
+
+    // Authentic saturated Neon Gas palette: blazing incandescent core -> electric amber-orange -> deep vermilion-red
+    float3 neon_hot  = float3(1.0f, 0.95f, 0.80f);
+    float3 neon_mid  = float3(1.0f, 0.24f, 0.03f);
+    float3 neon_deep = float3(0.88f, 0.035f, 0.045f);
+    float3 cyan_rim  = float3(0.02f, 0.34f, 0.68f);
+
+    // Smooth physical inverse-square + exponential bounce light illuminating the dark slate texture!
+    float d_pos = max(sdf, 0.0f) / scale;
+    float halo_tight = exp(-d_pos * 0.28f);
+    float halo_mid   = 1.0f / (1.0f + d_pos * d_pos * 0.0055f + d_pos * 0.06f);
+    float halo_wide  = 1.0f / (1.0f + d_pos * d_pos * 0.00055f);
+
+    float3 wall_lit = wall_albedo * (0.65f + 0.35f * tube_shadow)
+                    + (neon_mid * halo_tight * 0.82f + neon_deep * halo_mid * 0.42f + neon_deep * halo_wide * 0.14f)
+                      * (0.62f + 0.65f * wall_n1) * power * (0.72f + 0.28f * tube_shadow);
+    // Subtle cool studio rim contrast on dark architectural wall
+    float spot = exp(-dot(plate_uv - light_uv, plate_uv - light_uv) * 3.4f);
+    wall_lit += cyan_rim * (0.025f * spot + 0.008f * halo_wide) * wall_tex;
+
+    // Blown-glass cylindrical tube interior (sdf < 0)
+    float tube_r = 9.0f * scale;
+    float d_in = clamp(-sdf / tube_r, 0.0f, 1.0f);
+    float cyl_slope = mix(2.6f, 0.04f, sqrt(d_in));
+    float3 N = normalize(float3(grad.x * cyl_slope, grad.y * cyl_slope, 1.0f));
+    float3 L = normalize(float3((light_uv.x - 0.5f) * 1.5f, -0.65f, 0.85f));
+    float3 H = normalize(L + float3(0.0f, 0.0f, 1.0f));
+
+    // Incandescent white-gold plasma filament along medial axis inside saturated vermilion-amber glass mantle!
+    float core = smoothstep(0.28f, 0.82f, d_in);
+    float glass_wall = smoothstep(0.0f, 0.22f, d_in);
+    float3 tube_glow = mix(neon_deep * 1.15f, neon_mid * 2.15f, glass_wall);
+    tube_glow = mix(tube_glow, neon_hot * 4.4f, core) * power;
+
+    // Crisp blown-glass cylindrical reflection & tinted glass rim thickness
+    float glass_spec = pow(max(dot(N, H), 0.0f), 110.0f) * 2.2f;
+    float glass_rim = pow(1.0f - max(N.z, 0.0f), 2.4f);
+    float3 glass_off = float3(0.09f, 0.08f, 0.10f) + float3(0.45f, 0.50f, 0.56f) * glass_spec;
+    float3 tube_col = mix(glass_off, tube_glow, clamp(power, 0.0f, 1.0f))
+                    + float3(1.0f, 0.94f, 0.85f) * glass_spec * 0.72f
+                    + neon_mid * glass_rim * 0.42f * power;
+
+    float aa = 1.0f - smoothstep(-0.65f, 0.65f, sdf);
+    float alpha = mix(aa, cov, (abs(sdf) < 1.2f) ? 0.5f : 0.0f);
+    float3 col = mix(wall_lit, tube_col, clamp(alpha, 0.0f, 1.0f));
+
+    // Tight optical glass-edge bloom (keeps small subtitle strokes razor-readable!)
+    col += neon_mid * exp(-abs(sdf) / (3.2f * scale)) * 0.16f * power;
+    return col;
+}
+
+// ============================================================================
+// MATERIAL 3: MAT_LETTERPRESS_INK — Tactile Debossed Cotton Broadsheet
+// ============================================================================
+static inline float3 bmt_mat_letterpress(
+    float2 px,
+    float2 plate_uv,
+    float sdf,
+    float2 grad,
+    float cov,
+    float scale,
+    float2 light_uv
+) {
+    // Rich museum cotton rag paper substrate (#f2ebdc -> #e5dbc7)
+    float fiber1 = bmt_fbm(px * (0.085f / scale));
+    float fiber2 = bmt_vnoise(px * float2(0.55f, 0.18f) / scale);
+    float fiber3 = bmt_vnoise(px * float2(0.18f, 0.55f) / scale);
+    float cotton = (fiber1 * 0.55f + fiber2 * 0.25f + fiber3 * 0.20f) - 0.5f;
+
+    // Raking warm architectural daylight across the heavy cotton sheet
+    float2 L2 = normalize(float2(light_uv.x - 0.5f - 0.35f, light_uv.y - 0.5f - 0.45f));
+    float2 paper_grad = float2(
+        bmt_vnoise((px + float2(1.5f, 0.0f)) * (0.18f / scale)) - bmt_vnoise((px - float2(1.5f, 0.0f)) * (0.18f / scale)),
+        bmt_vnoise((px + float2(0.0f, 1.5f)) * (0.18f / scale)) - bmt_vnoise((px - float2(0.0f, 1.5f)) * (0.18f / scale))
+    );
+    float raking = dot(paper_grad, L2) * 0.26f;
+
+    float2 p = plate_uv - 0.5f;
+    float vig = 1.0f - dot(p, p) * 0.22f;
+    float3 paper = float3(0.84f, 0.78f, 0.67f) * vig + float3(0.065f, 0.058f, 0.048f) * (cotton + raking);
+
+    // Subtle blind-embossed paper shoulder ridge right outside the pressed impression (sdf > 0)
+    float shoulder = exp(-pow((sdf - 1.4f * scale) / (1.8f * scale), 2.0f));
+    float shoulder_lit = dot(grad, L2);
+    paper += float3(0.08f, 0.075f, 0.065f) * shoulder * clamp(shoulder_lit, -1.0f, 1.0f);
+
+    // Debossed impression cavity (sdf < 0): paper sinks DOWN, so bevel normal tilts INWARD (-grad)!
+    float deboss_w = 5.5f * scale;
+    float depth = clamp(-sdf / deboss_w, 0.0f, 1.0f);
+    float cavity_wall = exp(-depth * 3.8f);
+    float wall_lit = dot(-grad, L2);
+
+    // Deep Heidelberg lampblack obsidian ink with micro ink-squeeze dark halo right at sdf ≈ 0
+    float ink_bleed = bmt_vnoise(px * (0.65f / scale));
+    float ink_squeeze = exp(-depth * 6.0f); // slightly denser ink bead pushed to outer rim
+    float3 ink_base = float3(0.022f, 0.019f, 0.018f);
+    // Subtle cotton tooth peeking through micro-highs of pressed ink
+    float tooth = smoothstep(0.68f, 0.95f, fiber1 + 0.25f * ink_bleed) * 0.035f;
+    float3 ink = ink_base + float3(0.065f, 0.055f, 0.048f) * tooth;
+    ink *= (1.0f - 0.35f * ink_squeeze);
+
+    // Top-left recessed deboss shadow & bottom-right crisp sunlit paper edge highlight inside cavity!
+    float deboss_shadow = smoothstep(0.0f, 0.85f, max(-wall_lit, 0.0f)) * cavity_wall;
+    float deboss_hi     = smoothstep(0.15f, 0.95f, max(wall_lit, 0.0f)) * cavity_wall;
+    ink *= (1.0f - 0.55f * deboss_shadow);
+    ink += float3(0.24f, 0.21f, 0.17f) * deboss_hi * 0.55f;
+
+    // Slight organic ink spread micro-bleed at the contour edge
+    float sdf_ink = sdf + (ink_bleed - 0.5f) * 0.42f * scale;
+    float aa = 1.0f - smoothstep(-0.65f, 0.65f, sdf_ink);
+    float alpha = mix(aa, cov, (abs(sdf) < 1.2f) ? 0.35f : 0.0f);
+    return mix(paper, ink, clamp(alpha, 0.0f, 1.0f));
+}
+
+// ============================================================================
+// MATERIAL 4: MAT_PHOSPHOR_CRT — Broadcast Sub-Pixel RGB Aperture-Grille CRT
+// ============================================================================
+static inline float3 bmt_mat_crt(
+    device const half4 *sdf_in,
+    int w, int h,
+    float2 px,
+    float2 plate_uv,
+    float sdf,
+    float cov,
+    float scale,
+    float t,
+    float2 light_uv
+) {
+    // Deep broadcast PVM dark-tinted glass screen
+    float2 p = plate_uv - 0.5f;
+    float curv_vig = clamp(1.0f - dot(p, p) * 0.95f, 0.22f, 1.0f);
+    float3 bg = float3(0.006f, 0.014f, 0.009f) * curv_vig;
+
+    // Subtle glass faceplate studio reflection
+    float glass_refl = exp(-dot((plate_uv - light_uv) * float2(1.4f, 1.0f), (plate_uv - light_uv) * float2(1.4f, 1.0f)) * 4.5f);
+    bg += float3(0.025f, 0.042f, 0.036f) * glass_refl;
+
+    // Fine RGB aperture-grille subpixel phosphor triads + crisp broadcast scanlines
+    float sub_x = px.x / max(scale * 0.85f, 0.85f);
+    int triad = int(floor(sub_x)) % 3;
+    float3 mask = (triad == 0) ? float3(1.25f, 0.42f, 0.35f)
+                : (triad == 1) ? float3(0.42f, 1.38f, 0.48f)
+                               : float3(0.35f, 0.52f, 1.25f);
+    float scan = 0.72f + 0.28f * sin(px.y * (3.14159265f / max(scale * 1.15f, 1.0f)));
+    // Rolling subtle vertical sync beam wave
+    float vsync = 1.0f + 0.14f * exp(-pow((fract(plate_uv.y - t * 0.16f) - 0.5f) * 8.0f, 2.0f));
+
+    // Faint unlit phosphor matrix grid across screen
+    bg *= (0.82f + 0.18f * scan);
+    bg += float3(0.004f, 0.011f, 0.006f) * mask * scan;
+
+    // Analog chroma-ghosting echo sampled shifted right by +4.5px
+    float sdf_ghost = float(bmt_sample_sdf(sdf_in, px - float2(4.5f * scale, 0.0f), w, h).x);
+    float ghost_cov = 1.0f - smoothstep(-0.8f * scale, 1.8f * scale, sdf_ghost);
+    float3 ghost_col = float3(0.04f, 0.32f, 0.24f) * ghost_cov * 0.45f;
+
+    // Wide CRT faceplate glass halation bloom
+    float d_pos = max(sdf, 0.0f) / scale;
+    float halation = exp(-d_pos * 0.085f) * 0.62f + exp(-d_pos * 0.024f) * 0.24f;
+    float3 p31_green = float3(0.14f, 1.0f, 0.46f);
+    float3 p31_hot   = float3(0.82f, 1.0f, 0.90f);
+
+    float core = clamp(-sdf / (5.5f * scale), 0.0f, 1.0f);
+    float3 beam = mix(p31_green * 1.55f, p31_hot * 2.55f, smoothstep(0.15f, 0.85f, core));
+    // Strong phosphor beam blooms slightly across adjacent triads, preserving crisp RGB shimmer
+    float3 phosphor = beam * mix(mask, float3(1.0f), 0.38f * core) * scan * vsync;
+
+    float aa = 1.0f - smoothstep(-0.65f, 0.65f, sdf);
+    float alpha = mix(aa, cov, (abs(sdf) < 1.2f) ? 0.5f : 0.0f);
+
+    float3 col = bg + ghost_col + p31_green * halation * 0.68f * vsync;
+    col = mix(col, phosphor, clamp(alpha, 0.0f, 1.0f));
+    return col * curv_vig;
+}
+
+// ============================================================================
+// MATERIAL 5: MAT_CORRODED_STENCIL — Weathered Brutalist Concrete Stencil
+// ============================================================================
+static inline float3 bmt_mat_stencil(
+    float2 px,
+    float2 plate_uv,
+    float sdf,
+    float2 grad,
+    float scale,
+    float2 light_uv
+) {
+    // Brutalist raw pitted damp concrete / cast-iron architectural wall
+    float n_macro = bmt_fbm(px * (0.012f / scale));
+    float n_med   = bmt_fbm(px * (0.055f / scale));
+    float n_pit   = bmt_vnoise(px * (0.28f / scale));
+    float pits    = smoothstep(0.76f, 0.94f, n_pit);
+
+    // Concrete surface normal from heightfield finite differences
+    float h0 = bmt_fbm(px * (0.048f / scale)) - pits * 0.35f;
+    float hx = bmt_fbm((px + float2(2.0f, 0.0f)) * (0.048f / scale)) - h0;
+    float hy = bmt_fbm((px + float2(0.0f, 2.0f)) * (0.048f / scale)) - h0;
+    float3 N_conc = normalize(float3(-hx * 3.8f, -hy * 3.8f, 1.0f));
+
+    // Dramatic raking directional side-light
+    float3 L = normalize(float3((light_uv.x - 0.5f) * 2.2f - 0.45f, (light_uv.y - 0.5f) * 1.4f - 0.35f, 0.55f));
+    float diff_c = max(dot(N_conc, L), 0.0f);
+
+    // Damp mineral concrete streaks
+    float damp = smoothstep(0.35f, 0.78f, bmt_fbm(float2(px.x * 0.025f, px.y * 0.006f) / scale));
+    float3 conc_base = mix(float3(0.075f, 0.080f, 0.084f), float3(0.145f, 0.148f, 0.144f), n_macro);
+    conc_base *= mix(1.0f, 0.68f, damp * 0.65f);
+    conc_base *= (1.0f - 0.48f * pits);
+    float3 conc = conc_base * (0.45f + 0.95f * diff_c);
+
+    // Organic paint chipping & edge erosion along the stencil boundary
+    float wear_noise = bmt_fbm(px * (0.095f / scale) + float2(4.2f, 9.7f));
+    float chip_speck = bmt_vnoise(px * (0.22f / scale) + float2(13.1f, 2.7f));
+    float sdf_eroded = sdf + (wear_noise - 0.46f) * 3.8f * scale;
+
+    // Micro paint flakes chipped away inside the letters revealing raw pitted concrete!
+    float internal_chip = smoothstep(0.74f, 0.84f, wear_noise * 0.72f + chip_speck * 0.45f);
+    float paint_mask = (1.0f - smoothstep(-0.7f * scale, 0.7f * scale, sdf_eroded)) * (1.0f - internal_chip * 0.78f);
+
+    // Matte industrial stencil bone-ivory enamel with oxidized burnt-sienna rust along worn edges
+    float edge_rust = smoothstep(-5.5f * scale, 0.5f * scale, sdf_eroded) * smoothstep(0.36f, 0.74f, wear_noise);
+    float3 enamel_col = mix(float3(0.68f, 0.64f, 0.54f), float3(0.78f, 0.73f, 0.61f), n_med);
+    float3 rust_col   = float3(0.42f, 0.14f, 0.045f) * (0.75f + 0.5f * n_pit);
+    float3 paint_albedo = mix(enamel_col, rust_col, clamp(edge_rust * 0.92f, 0.0f, 0.92f));
+
+    // Paint conforms to pitted concrete + raised dried paint thickness ridge catching raking light!
+    float ridge = exp(-pow(abs(sdf_eroded) / (1.5f * scale), 2.0f));
+    float3 N_paint = normalize(N_conc + float3(grad.x, grad.y, 0.0f) * ridge * 1.45f);
+    float diff_p = max(dot(N_paint, L), 0.0f);
+    float3 paint = paint_albedo * (0.38f + 0.95f * diff_p);
+
+    // Razor-thin micro-shadow cast by the thick enamel edge onto the concrete
+    float edge_shadow = exp(-pow((sdf_eroded - 1.3f * scale) / (1.5f * scale), 2.0f)) * max(dot(grad, -L.xy), 0.0f);
+    conc *= (1.0f - 0.52f * edge_shadow);
+
+    // Subtle vignette
+    float2 p = plate_uv - 0.5f;
+    float vig = clamp(1.0f - dot(p, p) * 0.35f, 0.45f, 1.0f);
+    return mix(conc, paint, clamp(paint_mask, 0.0f, 1.0f)) * vig;
+}
+
+static inline float3 bmt_eval_material(
+    int mat_id,
+    device const half4 *sdf_in,
+    int w, int h,
+    float2 px,
+    float2 plate_uv,
+    float sdf,
+    float2 grad,
+    float cov,
+    float scale,
+    float t,
+    float2 light_uv,
+    float ignition,
+    float audio_rms,
+    float chroma_boost
+) {
+    if (mat_id == 0) {
+        return bmt_mat_brass(sdf_in, w, h, px, plate_uv, sdf, grad, cov, scale, t, light_uv, chroma_boost);
+    } else if (mat_id == 1) {
+        return bmt_mat_glass(sdf_in, w, h, px, plate_uv, sdf, grad, cov, scale, t, light_uv, chroma_boost);
+    } else if (mat_id == 2) {
+        return bmt_mat_neon(sdf_in, w, h, px, plate_uv, sdf, grad, cov, scale, t, light_uv, ignition, audio_rms);
+    } else if (mat_id == 3) {
+        return bmt_mat_letterpress(px, plate_uv, sdf, grad, cov, scale, light_uv);
+    } else if (mat_id == 4) {
+        return bmt_mat_crt(sdf_in, w, h, px, plate_uv, sdf, cov, scale, t, light_uv);
+    } else {
+        return bmt_mat_stencil(px, plate_uv, sdf, grad, scale, light_uv);
+    }
+}
+
+// ============================================================================
+// SECTION 3: KERNELS — STANDALONE MATERIAL RENDER & ARCHITECTURAL TYPE FOUNDRY
+// ============================================================================
+
+kernel void bmt_shade_material(
+    constant TypeUniforms &u [[buffer(0)]],
+    device const half4 *sdf_in [[buffer(1)]],
+    device uchar4 *out_bgra [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int w = int(u.width);
+    int h = int(u.height);
+    if (int(gid.x) >= w || int(gid.y) >= h) return;
+    uint idx = gid.y * uint(w) + gid.x;
+
+    float2 px = float2(float(gid.x), float(gid.y));
+    float2 uv = px / float2(u.width, u.height);
+    float4 s = float4(sdf_in[idx]);
+
+    float4 vfx = bmt_apply_vfx(s.x, s.yz, uv, u.scale_factor, u.vfx_mode, u.vfx_intensity, u.time_s, u.audio_rms);
+    int mat_a = clamp(int(u.material_id + 0.5f), 0, 5);
+    float2 light_uv = float2(u.light_x, u.light_y);
+
+    float3 col = bmt_eval_material(
+        mat_a, sdf_in, w, h, px, uv,
+        vfx.x, vfx.yz, s.w, u.scale_factor, u.time_s,
+        light_uv, u.ignition, u.audio_rms, vfx.w
+    );
+
+    if (u.morph_mix > 0.001f) {
+        int mat_b = clamp(int(u.morph_mat_b + 0.5f), 0, 5);
+        float3 col_b = bmt_eval_material(
+            mat_b, sdf_in, w, h, px, uv,
+            vfx.x, vfx.yz, s.w, u.scale_factor, u.time_s,
+            light_uv, u.ignition, u.audio_rms, vfx.w
+        );
+        // Sculptural diagonal wipe + organic melt seam during cross-material morph
+        float seam_n = bmt_fbm(px * (0.025f / u.scale_factor));
+        float sweep = smoothstep(u.morph_mix * 1.35f - 0.35f, u.morph_mix * 1.35f - 0.02f, uv.x * 0.72f + uv.y * 0.28f + (seam_n - 0.5f) * 0.14f);
+        col = mix(col_b, col, sweep);
+    }
+
+    out_bgra[idx] = bmt_pack_bgra(col);
+}
+
+// Architectural Museum Stage Kernel:
+// Renders crisp engraved header/footer rails (ZERO pill buttons!) plus either:
+//  - Gallery Mode (material_id < 0): 3x2 Museum Wall of all 6 GPU text materials simultaneously
+//  - Macro Hero Mode (material_id >= 0): Full-bleed giant Retina specimen with hairline architectural frame
+kernel void bmt_render_foundry_stage(
+    constant TypeUniforms &u [[buffer(0)]],
+    device const half4 *sdf_in [[buffer(1)]],
+    device uchar4 *out_bgra [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int w = int(u.width);
+    int h = int(u.height);
+    if (int(gid.x) >= w || int(gid.y) >= h) return;
+    uint idx = gid.y * uint(w) + gid.x;
+
+    float sc = u.scale_factor;
+    float2 px = float2(float(gid.x), float(gid.y));
+    float2 lp = px / sc; // logical 1280x760 coordinates
+    float lw = u.width / sc;
+    float lh = u.height / sc;
+
+    float hdr_h = u.header_h; // 36.0
+    float ftr_h = u.footer_h; // 38.0
+    float stage_top = hdr_h;
+    float stage_bot = lh - ftr_h;
+
+    // 1. Engraved Architectural Header & Machined Bottom Index Rail (ZERO PILLS!)
+    if (lp.y < stage_top || lp.y >= stage_bot) {
+        float brushed = bmt_vnoise(px * float2(0.03f, 1.2f) / sc) * 0.012f;
+        float3 bar = float3(0.018f, 0.020f, 0.024f) + float3(brushed);
+
+        // Crisp hairline architectural rules
+        if (abs(lp.y - (stage_top - 0.75f)) < 0.75f || abs(lp.y - (stage_bot + 0.75f)) < 0.75f) {
+            bar = float3(0.22f, 0.20f, 0.16f);
+        }
+
+        // Bottom machined index tabs: 9 equal architectural cells across 1280pt (no pills!)
+        if (lp.y >= stage_bot) {
+            float margin_x = 18.0f;
+            float usable_w = lw - 2.0f * margin_x;
+            if (lp.x >= margin_x && lp.x <= lw - margin_x) {
+                float rel_x = (lp.x - margin_x) / usable_w;
+                float tab_f = rel_x * 9.0f;
+                int tab_idx = clamp(int(floor(tab_f)), 0, 8);
+                float cell_x = fract(tab_f);
+                // Hairline vertical divider between architectural index cells
+                if (tab_idx > 0 && cell_x * (usable_w / 9.0f) < 1.0f && lp.y > stage_bot + 8.0f && lp.y < lh - 8.0f) {
+                    bar = float3(0.11f, 0.115f, 0.125f);
+                }
+                // Crisp engraved gold underline bar beneath the active view tab (0..6)
+                int active = int(u.active_tab + 0.5f);
+                if (tab_idx == active) {
+                    bar += float3(0.028f, 0.024f, 0.016f);
+                    if (lp.y >= lh - 3.5f && lp.y <= lh - 1.0f) {
+                        bar = float3(0.95f, 0.76f, 0.34f);
+                    }
+                }
+                // Subtle indicator bar on VFX tab (tab 8) when VFX is active
+                if (tab_idx == 8 && u.vfx_mode > 0.5f && lp.y >= lh - 3.5f && lp.y <= lh - 1.0f) {
+                    bar = float3(0.32f, 0.85f, 1.0f);
+                }
+            }
+        }
+        out_bgra[idx] = bmt_pack_bgra(bar);
+        return;
+    }
+
+    // 2. Museum Wall Gallery Mode (6 plates: 3 columns x 2 rows)
+    if (u.material_id < -0.5f) {
+        float pad_x = 18.0f;
+        float pad_y = 12.0f;
+        float gap_x = 12.0f;
+        float gap_y = 12.0f;
+        float wall_w = lw - 2.0f * pad_x;
+        float wall_h = (stage_bot - stage_top) - 2.0f * pad_y;
+        float cell_w = (wall_w - 2.0f * gap_x) / 3.0f;
+        float cell_h = (wall_h - gap_y) / 2.0f;
+
+        float gx = lp.x - pad_x;
+        float gy = lp.y - (stage_top + pad_y);
+
+        // Dark museum gallery mat surround
+        float3 wall_col = float3(0.011f, 0.012f, 0.015f);
+
+        int col_i = int(floor(gx / (cell_w + gap_x)));
+        int row_i = int(floor(gy / (cell_h + gap_y)));
+        float local_x = gx - float(col_i) * (cell_w + gap_x);
+        float local_y = gy - float(row_i) * (cell_h + gap_y);
+
+        if (col_i >= 0 && col_i < 3 && row_i >= 0 && row_i < 2 &&
+            local_x >= 0.0f && local_x <= cell_w &&
+            local_y >= 0.0f && local_y <= cell_h)
+        {
+            int plate_id = row_i * 3 + col_i;
+            bool hovered = (int(u.hovered_plate + 0.5f) == plate_id);
+
+            // Crisp 1.2pt machined museum frame border around each plate
+            bool is_border = (local_x < 1.25f || local_x > cell_w - 1.25f || local_y < 1.25f || local_y > cell_h - 1.25f);
+            if (is_border) {
+                float3 border_c = hovered ? float3(0.95f, 0.78f, 0.38f) : float3(0.16f, 0.165f, 0.18f);
+                out_bgra[idx] = bmt_pack_bgra(border_c);
+                return;
+            }
+
+            float2 plate_uv = float2(local_x / cell_w, local_y / cell_h);
+            float4 s = float4(sdf_in[idx]);
+            // Subtle phase-shifted sweeping light per plate for gallery richness
+            float2 plate_light = float2(
+                clamp(u.light_x + 0.08f * sin(u.time_s * 0.7f + float(plate_id) * 1.1f), 0.1f, 0.9f),
+                clamp(u.light_y + 0.06f * cos(u.time_s * 0.55f + float(plate_id) * 0.9f), 0.12f, 0.88f)
+            );
+            float4 vfx = bmt_apply_vfx(s.x, s.yz, plate_uv, sc, u.vfx_mode, u.vfx_intensity, u.time_s, u.audio_rms);
+            float3 mat_col = bmt_eval_material(
+                plate_id, sdf_in, w, h, px, plate_uv,
+                vfx.x, vfx.yz, s.w, sc, u.time_s,
+                plate_light, u.ignition, u.audio_rms, vfx.w
+            );
+
+            // Subtle museum gallery hover spotlight lift
+            if (hovered) {
+                mat_col *= 1.07f;
+            }
+            // Subtle engraved inner hairline corner ticks
+            float edge_d = min(min(local_x, cell_w - local_x), min(local_y, cell_h - local_y));
+            if (edge_d < 3.0f && edge_d >= 1.25f) {
+                mat_col *= 0.88f;
+            }
+            out_bgra[idx] = bmt_pack_bgra(mat_col);
+            return;
+        }
+
+        out_bgra[idx] = bmt_pack_bgra(wall_col);
+        return;
+    }
+
+    // 3. Single-Material Macro Hero Stage
+    float pad_x = 18.0f;
+    float pad_y = 12.0f;
+    float frame_x0 = pad_x;
+    float frame_x1 = lw - pad_x;
+    float frame_y0 = stage_top + pad_y;
+    float frame_y1 = stage_bot - pad_y;
+
+    if (lp.x < frame_x0 || lp.x > frame_x1 || lp.y < frame_y0 || lp.y > frame_y1) {
+        out_bgra[idx] = bmt_pack_bgra(float3(0.011f, 0.012f, 0.015f));
+        return;
+    }
+    if (lp.x < frame_x0 + 1.25f || lp.x > frame_x1 - 1.25f || lp.y < frame_y0 + 1.25f || lp.y > frame_y1 - 1.25f) {
+        out_bgra[idx] = bmt_pack_bgra(float3(0.20f, 0.19f, 0.16f));
+        return;
+    }
+
+    float2 stage_uv = float2(
+        (lp.x - frame_x0) / (frame_x1 - frame_x0),
+        (lp.y - frame_y0) / (frame_y1 - frame_y0)
+    );
+    float4 s = float4(sdf_in[idx]);
+    float4 vfx = bmt_apply_vfx(s.x, s.yz, stage_uv, sc, u.vfx_mode, u.vfx_intensity, u.time_s, u.audio_rms);
+    int mat_a = clamp(int(u.material_id + 0.5f), 0, 5);
+    float2 light_uv = float2(u.light_x, u.light_y);
+
+    float3 col = bmt_eval_material(
+        mat_a, sdf_in, w, h, px, stage_uv,
+        vfx.x, vfx.yz, s.w, sc, u.time_s,
+        light_uv, u.ignition, u.audio_rms, vfx.w
+    );
+
+    if (u.morph_mix > 0.001f) {
+        int mat_b = clamp(int(u.morph_mat_b + 0.5f), 0, 5);
+        float3 col_b = bmt_eval_material(
+            mat_b, sdf_in, w, h, px, stage_uv,
+            vfx.x, vfx.yz, s.w, sc, u.time_s,
+            light_uv, u.ignition, u.audio_rms, vfx.w
+        );
+        float seam_n = bmt_fbm(px * (0.022f / sc));
+        float sweep = smoothstep(u.morph_mix * 1.38f - 0.36f, u.morph_mix * 1.38f - 0.02f, stage_uv.x * 0.72f + stage_uv.y * 0.28f + (seam_n - 0.5f) * 0.16f);
+        // Subtle glowing gold/ember transition edge right on the morph boundary
+        float seam_glow = exp(-pow((sweep - 0.5f) * 6.5f, 2.0f)) * sin(u.morph_mix * 3.14159265f);
+        col = mix(col_b, col, sweep) + float3(0.45f, 0.28f, 0.10f) * seam_glow * 0.45f;
+    }
+
+    out_bgra[idx] = bmt_pack_bgra(col);
+}
+"""
