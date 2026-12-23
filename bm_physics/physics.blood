@@ -1,0 +1,399 @@
+namespace bm_physics
+
+pub const STATE_CHANNELS: u64 = 4u64
+pub const STATE_BYTES_PER_CELL: u64 = 16u64
+pub const IMPULSE_FLOATS: u64 = 8u64
+priv const ZERO_CHUNK_BYTES: u64 = 4096u64
+
+pub struct HardwareInfo {
+    pub device_name: str
+    pub unified_memory: bool
+    pub working_set_mb: u64
+    pub max_threads_per_tg: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct StepReceipt {
+    pub gpu_us: u64
+    pub wall_us: u64
+    pub gpu_ns: u64
+    pub wall_ns: u64
+    pub substeps: u64
+    pub total_steps: u64
+    pub used_gpu_clock: bool
+}
+
+@derive(Copy)
+pub struct Impulse {
+    pub x: f32
+    pub y: f32
+    pub dx: f32
+    pub dy: f32
+    pub radius: f32
+    pub strength: f32
+    pub param: f32
+    pub active: f32
+}
+
+pub fn Impulse.none() -> Impulse {
+    Impulse {
+        x: 0.5,
+        y: 0.5,
+        dx: 0.0,
+        dy: 0.0,
+        radius: 0.1,
+        strength: 0.0,
+        param: 0.0,
+        active: 0.0,
+    }
+}
+
+pub fn Impulse.burst(x: f32, y: f32, dx: f32, dy: f32, radius: f32, strength: f32, param: f32) -> Impulse {
+    Impulse {
+        x,
+        y,
+        dx,
+        dy,
+        radius,
+        strength,
+        param,
+        active: 1.0,
+    }
+}
+
+/// Persistent multi-pass ping-pong Apple Silicon Metal GPU PDE field engine.
+///
+/// Owns two persistent RGBA32F simulation buffers (`state_a`, `state_b`), a persistent BGRA8
+/// display buffer (`output_buf`), a persistent `uniform_buf`, a persistent `impulse_buf`,
+/// ONE reusable CPU staging slice (`staging`, zero per-frame heap allocs), and two compiled
+/// MSL compute pipelines (`step_pipe` and `shade_pipe`).
+///
+/// Buffer binding contract:
+/// - `step_fn` (`sim_w x sim_h`):
+///   - `buffer(0)`: uniforms (`uniform_floats` floats)
+///   - `buffer(1)`: `state_in` (`device const float4*`)
+///   - `buffer(2)`: `state_out` (`device float4*`)
+///   - `buffer(3)`: `impulse` (`constant float4*`, 2 float4s: `(x,y,dx,dy)` and `(radius,strength,param,active)`)
+///   - `buffer(4)`: `meta` (`constant uint4&`: `(sim_w, sim_h, step_index, substep_index)`)
+/// - `shade_fn` (`out_w x out_h`):
+///   - `buffer(0)`: uniforms (`uniform_floats` floats)
+///   - `buffer(1)`: `state_cur` (`device const float4*`)
+///   - `buffer(2)`: `out_px` (`device uchar4*`, BGRA8)
+///   - `buffer(3)`: `meta` (`constant uint4&`: `(out_w, out_h, sim_w, sim_h)`)
+pub struct PingPongField {
+    dev: metal.Device
+    queue: metal.Queue
+    lib: metal.Library
+    cache: metal.PipelineCache
+    step_pipe: metal.Pipeline
+    shade_pipe: metal.Pipeline
+    state_a: metal.Buffer
+    state_b: metal.Buffer
+    output_buf: metal.Buffer
+    uniform_buf: metal.Buffer
+    impulse_buf: metal.Buffer
+    staging: std.bytes.Bytes
+    zero_chunk: std.bytes.Bytes
+    pending_impulse: Impulse
+    active_b: bool
+    pub sim_w: u64
+    pub sim_h: u64
+    pub sim_cells: u64
+    pub state_byte_size: u64
+    pub out_w: u64
+    pub out_h: u64
+    pub out_pixels: u64
+    pub out_byte_size: u64
+    pub uniform_floats: u64
+    pub step_count: u64
+    pub info: HardwareInfo
+}
+
+priv fn zero_gpu_buffer(buf: metal.Buffer, byte_size: u64, zero_slice: [u8]) needs { metal.MetalSys } fails { metal.Error } {
+    let off = 0u64
+    let chunk = zero_slice.len
+    while off < byte_size {
+        let rem = byte_size - off
+        let n = if rem < chunk { rem } else { chunk }
+        buf.write(off, zero_slice[0u64..n])?
+        off += n
+    }
+}
+
+pub fn PingPongField.create(
+    msl_source: str,
+    step_fn: str,
+    shade_fn: str,
+    sim_w: u64,
+    sim_h: u64,
+    out_w: u64,
+    out_h: u64,
+    uniform_floats: u64,
+) -> PingPongField needs { metal.MetalSys } fails { metal.Error } {
+    if sim_w == 0u64 || sim_h == 0u64 || sim_w > 4096u64 || sim_h > 4096u64 {
+        fail metal.Error { message: "invalid ping-pong simulation dimensions" }
+    }
+    if out_w == 0u64 || out_h == 0u64 || out_w > 16384u64 || out_h > 16384u64 {
+        fail metal.Error { message: "invalid ping-pong output dimensions" }
+    }
+    if uniform_floats == 0u64 || uniform_floats > 4096u64 {
+        fail metal.Error { message: "invalid uniform float count" }
+    }
+
+    let sim_cells = sim_w * sim_h
+    let state_byte_size = sim_cells * STATE_BYTES_PER_CELL
+    let out_pixels = out_w * out_h
+    let out_byte_size = out_pixels * 4u64
+    let raw_uniform_bytes = uniform_floats * 4u64
+    let uniform_bytes = if raw_uniform_bytes < 64u64 { 64u64 } else { raw_uniform_bytes }
+    let impulse_bytes = 64u64
+
+    let dev = metal.Device.system_default()?
+    errdefer dev.close()
+    let device_name = dev.name()
+    let unified_memory = dev.has_unified_memory()
+    let working_set_mb = dev.recommended_working_set() / (1024u64 * 1024u64)
+
+    let queue = dev.new_queue()?
+    errdefer queue.close()
+    let lib = dev.new_library(msl_source)?
+    errdefer lib.close()
+    let cache = lib.new_pipeline_cache()?
+    errdefer cache.close()
+    let step_pipe = cache.get(step_fn)?
+    errdefer step_pipe.close()
+    let shade_pipe = cache.get(shade_fn)?
+    errdefer shade_pipe.close()
+
+    let max_step = step_pipe.max_threads()
+    let max_shade = shade_pipe.max_threads()
+    let max_threads_per_tg = if max_step < max_shade { max_step } else { max_shade }
+
+    let state_a = dev.new_buffer(state_byte_size)?
+    errdefer state_a.close()
+    let state_b = dev.new_buffer(state_byte_size)?
+    errdefer state_b.close()
+    let output_buf = dev.new_buffer(out_byte_size)?
+    errdefer output_buf.close()
+    let uniform_buf = dev.new_buffer(uniform_bytes)?
+    errdefer uniform_buf.close()
+    let impulse_buf = dev.new_buffer(impulse_bytes)?
+    errdefer impulse_buf.close()
+
+    let staging = std.bytes.Bytes.zeroed(out_byte_size)
+    let zero_chunk = std.bytes.Bytes.zeroed(ZERO_CHUNK_BYTES)
+
+    zero_gpu_buffer(state_a, state_byte_size, zero_chunk.view_of())?
+    zero_gpu_buffer(state_b, state_byte_size, zero_chunk.view_of())?
+    let zero_imp: [f32; 8] = [0.0; 8]
+    impulse_buf.write_f32(0u64, zero_imp)?
+
+    PingPongField {
+        dev,
+        queue,
+        lib,
+        cache,
+        step_pipe,
+        shade_pipe,
+        state_a,
+        state_b,
+        output_buf,
+        uniform_buf,
+        impulse_buf,
+        staging,
+        zero_chunk,
+        pending_impulse: Impulse.none(),
+        active_b: false,
+        sim_w,
+        sim_h,
+        sim_cells,
+        state_byte_size,
+        out_w,
+        out_h,
+        out_pixels,
+        out_byte_size,
+        uniform_floats,
+        step_count: 0u64,
+        info: HardwareInfo {
+            device_name,
+            unified_memory,
+            working_set_mb,
+            max_threads_per_tg,
+        },
+    }
+}
+
+pub fn PingPongField.close(move f: PingPongField) needs { metal.MetalSys } {
+    f.impulse_buf.close()
+    f.uniform_buf.close()
+    f.output_buf.close()
+    f.state_b.close()
+    f.state_a.close()
+    f.shade_pipe.close()
+    f.step_pipe.close()
+    f.cache.close()
+    f.lib.close()
+    f.queue.close()
+    f.dev.close()
+}
+
+pub fn PingPongField.staging_view(f: PingPongField) -> [u8] {
+    f.staging.view_of()
+}
+
+/// Clears both GPU ping-pong state buffers to zero and resets `step_count` to `0`
+/// without reallocating any GPU or CPU buffers.
+pub fn PingPongField.reset_field(mut f: PingPongField) needs { metal.MetalSys } fails { metal.Error } {
+    zero_gpu_buffer(f.state_a, f.state_byte_size, f.zero_chunk.view_of())?
+    zero_gpu_buffer(f.state_b, f.state_byte_size, f.zero_chunk.view_of())?
+    let zero_imp: [f32; 8] = [0.0; 8]
+    f.impulse_buf.write_f32(0u64, zero_imp)?
+    f.pending_impulse = Impulse.none()
+    f.active_b = false
+    f.step_count = 0u64
+}
+
+/// Queues a localized GPU physics impulse (`x, y` normalized in `[0, 1]`) consumed on the
+/// next `step_and_shade` dispatch (zero heap allocations).
+@budget(max_heap_allocs: 0)
+pub fn PingPongField.inject_impulse(
+    mut f: PingPongField,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    radius: f32,
+    strength: f32,
+    param: f32,
+) {
+    f.pending_impulse = Impulse.burst(x, y, dx, dy, radius, strength, param)
+}
+
+/// Reads a slice of `f32` values from the currently active GPU state buffer (`4` floats per cell).
+pub fn PingPongField.read_state_f32(
+    f: PingPongField,
+    elem_offset: u64,
+    mut dst: [f32],
+) needs { metal.MetalSys } fails { metal.Error } {
+    if f.active_b {
+        f.state_b.read_f32(elem_offset, mut dst)?
+    } else {
+        f.state_a.read_f32(elem_offset, mut dst)?
+    }
+}
+
+/// Runs `substeps` ping-pong GPU physics iterations (`state_in -> state_out` with buffer swap
+/// and `BarrierScope.Buffers`) followed by the full-resolution `shade_fn` pass inside a SINGLE
+/// Metal command buffer + compute encoder, copies into the reusable staging buffer with ZERO
+/// per-frame heap allocations, and records GPU timing into `stats`.
+pub fn PingPongField.step_and_shade(
+    mut f: PingPongField,
+    uniforms: [f32],
+    substeps: u64,
+    mut stats: bm_core.FrameStats,
+) -> StepReceipt needs { metal.MetalSys } fails { metal.Error } {
+    if uniforms.len() > f.uniform_floats {
+        fail metal.Error { message: "uniform slice exceeds configured uniform_floats" }
+    }
+    if substeps > 64u64 {
+        fail metal.Error { message: "substeps exceeds safety limit of 64 per frame" }
+    }
+
+    f.uniform_buf.write_f32(0u64, uniforms)?
+
+    let imp = f.pending_impulse
+    let imp_words: [f32; 8] = [
+        imp.x,
+        imp.y,
+        imp.dx,
+        imp.dy,
+        imp.radius,
+        imp.strength,
+        imp.param,
+        imp.active,
+    ]
+    f.impulse_buf.write_f32(0u64, imp_words)?
+    f.pending_impulse = Impulse.none()
+
+    let sim_tx = if f.sim_w < 16u64 { f.sim_w } else { 16u64 }
+    let sim_ty = if f.sim_h < 16u64 { f.sim_h } else { 16u64 }
+    let out_tx = if f.out_w < 16u64 { f.out_w } else { 16u64 }
+    let out_ty = if f.out_h < 16u64 { f.out_h } else { 16u64 }
+    let sim_w_u32 = f.sim_w.to_u32()
+    let sim_h_u32 = f.sim_h.to_u32()
+    let out_w_u32 = f.out_w.to_u32()
+    let out_h_u32 = f.out_h.to_u32()
+
+    let t0 = std.perf.now_ns()
+    let cb = f.queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+
+    if substeps > 0u64 {
+        enc.set_pipeline(f.step_pipe)?
+        for s in 0u64..substeps {
+            if f.active_b {
+                enc.set_buffers(
+                    0u64,
+                    [f.uniform_buf.at(0u64), f.state_b.at(0u64), f.state_a.at(0u64), f.impulse_buf.at(0u64)],
+                )?
+            } else {
+                enc.set_buffers(
+                    0u64,
+                    [f.uniform_buf.at(0u64), f.state_a.at(0u64), f.state_b.at(0u64), f.impulse_buf.at(0u64)],
+                )?
+            }
+            let meta: [u32; 4] = [sim_w_u32, sim_h_u32, f.step_count.to_u32(), s.to_u32()]
+            enc.set_u32s(4u64, meta)?
+            enc.dispatch_threads(f.sim_w, f.sim_h, 1u64, sim_tx, sim_ty, 1u64)?
+            enc.memory_barrier(metal.BarrierScope.Buffers)?
+            f.active_b = !f.active_b
+            f.step_count += 1u64
+        }
+    }
+
+    enc.set_pipeline(f.shade_pipe)?
+    if f.active_b {
+        enc.set_buffers(0u64, [f.uniform_buf.at(0u64), f.state_b.at(0u64), f.output_buf.at(0u64)])?
+    } else {
+        enc.set_buffers(0u64, [f.uniform_buf.at(0u64), f.state_a.at(0u64), f.output_buf.at(0u64)])?
+    }
+    let shade_meta: [u32; 4] = [out_w_u32, out_h_u32, sim_w_u32, sim_h_u32]
+    enc.set_u32s(3u64, shade_meta)?
+    enc.dispatch_threads(f.out_w, f.out_h, 1u64, out_tx, out_ty, 1u64)?
+    enc.end()?
+
+    cb.commit()?
+    cb.wait()?
+    let t1 = std.perf.now_ns()
+
+    let gpu_ns = cb.gpu_time_ns()
+    let wall_ns = if t1 > t0 { t1 - t0 } else { 1000u64 }
+    let used_gpu_clock = gpu_ns > 0u64
+    let gpu_us = if used_gpu_clock {
+        let u = gpu_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    } else {
+        let u = wall_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    }
+    let wall_us = {
+        let u = wall_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    }
+
+    let dst: [u8] = f.staging.slice_mut(0u64, f.out_byte_size)
+    f.output_buf.read(0u64, mut dst)?
+    stats.record_dispatch(gpu_us, wall_us)
+
+    StepReceipt {
+        gpu_us,
+        wall_us,
+        gpu_ns,
+        wall_ns,
+        substeps,
+        total_steps: f.step_count,
+        used_gpu_clock,
+    }
+}

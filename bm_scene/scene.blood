@@ -1,0 +1,231 @@
+namespace bm_scene
+
+priv const PI_F32: f32 = 3.14159265
+priv const TAU_F32: f32 = 6.28318530
+priv const DEG_TO_RAD: f32 = 0.0174532925
+
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+@derive(Copy)
+pub struct OrbitCamera {
+    pub yaw: f32
+    pub pitch: f32
+    pub distance: f32
+    pub fov_deg: f32
+    pub target_y: f32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn clampf(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wrap_angle(rad: f32) -> f32 {
+    let a = rad
+    while a > PI_F32 { a -= TAU_F32 }
+    while a < -PI_F32 { a += TAU_F32 }
+    a
+}
+
+@budget(max_heap_allocs: 0)
+pub fn OrbitCamera.new(yaw: f32, pitch: f32, distance: f32, fov_deg: f32, target_y: f32) -> OrbitCamera {
+    OrbitCamera {
+        yaw: wrap_angle(yaw),
+        pitch: clampf(pitch, -1.25, 1.25),
+        distance: clampf(distance, 1.2, 24.0),
+        fov_deg: clampf(fov_deg, 18.0, 95.0),
+        target_y: clampf(target_y, -4.0, 4.0),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn OrbitCamera.standard() -> OrbitCamera {
+    OrbitCamera.new(0.28, 0.16, 3.65, 42.0, -0.02)
+}
+
+/// Smooth zero-alloc orbital camera step with gentle vertical pitch breathing.
+@budget(max_heap_allocs: 0)
+pub fn OrbitCamera.step(
+    cam: OrbitCamera,
+    dt_s: f32,
+    yaw_speed: f32,
+    pitch_wobble: f32,
+    time_s: f32,
+) -> OrbitCamera {
+    let next_yaw = wrap_angle(cam.yaw + dt_s * yaw_speed)
+    let next_pitch = clampf(cam.pitch + std.f32.sin(time_s * 0.48) * pitch_wobble * dt_s, -1.15, 1.15)
+    OrbitCamera {
+        yaw: next_yaw,
+        pitch: next_pitch,
+        distance: cam.distance,
+        fov_deg: cam.fov_deg,
+        target_y: cam.target_y,
+    }
+}
+
+/// Computes world-space eye position on the orbital sphere around `(0, target_y, 0)`.
+@budget(max_heap_allocs: 0)
+pub fn OrbitCamera.eye_position(cam: OrbitCamera) -> Vec3 {
+    let cp = std.f32.cos(cam.pitch)
+    let sp = std.f32.sin(cam.pitch)
+    let sy = std.f32.sin(cam.yaw)
+    let cy = std.f32.cos(cam.yaw)
+    Vec3 {
+        x: cam.distance * cp * sy,
+        y: cam.target_y + cam.distance * sp,
+        z: cam.distance * cp * cy,
+    }
+}
+
+/// Computes pinhole projection focal length (`1 / tan(fov/2)`) matching `bm_orbit_ray` in MSL.
+@budget(max_heap_allocs: 0)
+pub fn OrbitCamera.focal_length(cam: OrbitCamera) -> f32 {
+    let half_rad = clampf(cam.fov_deg, 18.0, 95.0) * 0.5 * DEG_TO_RAD
+    let s = std.f32.sin(half_rad)
+    let c = std.f32.cos(half_rad)
+    if s < 0.01 { 2.5 } else { c / s }
+}
+
+/// Reusable Apple Silicon Metal Shading Language (MSL) 3D Raymarch & Optics Prelude.
+/// Compose alongside `bm_looks.MSL_LOOKS_LIB`:
+/// `let msl = "${bm_looks.MSL_LOOKS_LIB}\n${bm_scene.MSL_SCENE_LIB}\n${MY_SCENE_MSL}"`
+pub const MSL_SCENE_LIB: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+static inline float2 rot2(float2 p, float a) {
+    float c = cos(a);
+    float s = sin(a);
+    return float2(p.x * c - p.y * s, p.x * s + p.y * c);
+}
+
+static inline float sd_sphere(float3 p, float r) {
+    return length(p) - r;
+}
+
+static inline float sd_box(float3 p, float3 b) {
+    float3 q = abs(p) - b;
+    return length(max(q, 0.0f)) + min(max(q.x, max(q.y, q.z)), 0.0f);
+}
+
+static inline float sd_torus(float3 p, float2 t) {
+    float2 q = float2(length(p.xz) - t.x, p.y);
+    return length(q) - t.y;
+}
+
+static inline float sd_octahedron(float3 p, float s) {
+    p = abs(p);
+    float m = p.x + p.y + p.z - s;
+    float3 q;
+    if (3.0f * p.x < m) q = p.xyz;
+    else if (3.0f * p.y < m) q = p.yzx;
+    else if (3.0f * p.z < m) q = p.zxy;
+    else return m * 0.57735027f;
+    float k = clamp(0.5f * (q.z - q.y + s), 0.0f, s);
+    return length(float3(q.x, q.y - s + k, q.z - k));
+}
+
+static inline float smin_poly(float a, float b, float k) {
+    float h = clamp(0.5f + 0.5f * (b - a) / max(k, 1e-5f), 0.0f, 1.0f);
+    return mix(b, a, h) - k * h * (1.0f - h);
+}
+
+static inline float smax_poly(float a, float b, float k) {
+    return -smin_poly(-a, -b, k);
+}
+
+static inline float3 fresnel_schlick(float cos_theta, float3 f0) {
+    float m = clamp(1.0f - clamp(cos_theta, 0.0f, 1.0f), 0.0f, 1.0f);
+    float m2 = m * m;
+    return f0 + (1.0f - f0) * (m2 * m2 * m);
+}
+
+// Physically-inspired thin-film optical interference (Airy / soap-film / titanium-oxide)
+// cos_theta: view-normal cosine in [0, 1]; thickness_nm: film thickness in nanometers (e.g. 220..760 nm).
+static inline float3 thin_film_iridescence(float cos_theta, float thickness_nm) {
+    float ct = clamp(cos_theta, 0.0f, 1.0f);
+    const float n_film = 1.42f;
+    float sin2_t = (1.0f - ct * ct) / (n_film * n_film);
+    float cos_t = sqrt(max(0.0f, 1.0f - sin2_t));
+    float opd = 2.0f * n_film * max(thickness_nm, 40.0f) * cos_t;
+
+    // Spectral reference wavelengths (R=640 nm, G=540 nm, B=455 nm)
+    const float3 lambda = float3(640.0f, 540.0f, 455.0f);
+    float3 phase = (6.2831853f * opd) / lambda + 3.1415926f;
+    float3 spec = 0.5f + 0.5f * cos(phase);
+
+    // Subtle coherence damping for thicker films & grazing boost
+    float coh = exp(-max(thickness_nm - 180.0f, 0.0f) * 0.00042f);
+    float3 vivid = mix(float3(0.55f), spec, 0.62f + 0.38f * coh);
+    return clamp(vivid * vivid * 1.38f, 0.04f, 1.45f);
+}
+
+// Luminous out-of-focus studio bokeh & atmospheric depth backdrop
+static inline float3 studio_bokeh_field(
+    float2 uv,
+    float time_s,
+    float3 accent_a,
+    float3 accent_b,
+    float intensity
+) {
+    float y_grad = clamp(uv.y * 0.48f + 0.52f, 0.0f, 1.0f);
+    float3 col = mix(float3(0.005f, 0.007f, 0.013f), float3(0.014f, 0.018f, 0.032f), y_grad);
+
+    float d_core = length(uv - float2(0.0f, 0.08f));
+    col += accent_a * exp(-d_core * d_core * 1.45f) * (0.26f * intensity);
+    col += accent_b * exp(-length(uv - float2(-0.62f, 0.24f)) * 1.85f) * (0.16f * intensity);
+
+    const float2 pos[6] = {
+        float2(-1.26f,  0.54f),
+        float2( 1.24f,  0.48f),
+        float2(-0.96f,  0.12f),
+        float2( 1.04f,  0.14f),
+        float2(-0.56f,  0.74f),
+        float2( 0.66f,  0.68f)
+    };
+    const float rad[6] = { 0.22f, 0.18f, 0.15f, 0.20f, 0.14f, 0.17f };
+    for (int i = 0; i < 6; ++i) {
+        float fi = float(i);
+        float2 drift = float2(
+            0.045f * sin(time_s * 0.42f + fi * 1.7f),
+            0.030f * cos(time_s * 0.34f + fi * 2.1f)
+        );
+        float dist = length(uv - (pos[i] + drift));
+        float r = rad[i];
+        float disc = smoothstep(r, r * 0.56f, dist);
+        float rim = smoothstep(r, r * 0.80f, dist) * smoothstep(r * 0.52f, r * 0.86f, dist);
+        float3 tint = ((i & 1) == 0) ? accent_a : accent_b;
+        col += tint * (disc * 0.038f + rim * 0.046f) * intensity;
+    }
+    return col;
+}
+
+// Orbital camera ray builder matching bm_scene.OrbitCamera
+static inline void bm_orbit_ray(
+    float2 uv,
+    float yaw,
+    float pitch,
+    float distance,
+    float target_y,
+    float fov_deg,
+    thread float3& ro,
+    thread float3& rd
+) {
+    float cp = cos(pitch);
+    float sp = sin(pitch);
+    ro = float3(distance * cp * sin(yaw), target_y + distance * sp, distance * cp * cos(yaw));
+    float3 target = float3(0.0f, target_y, 0.0f);
+    float3 fwd = normalize(target - ro);
+    float3 right = normalize(cross(fwd, float3(0.0f, 1.0f, 0.0f)));
+    float3 up = cross(right, fwd);
+    float half_rad = clamp(fov_deg, 18.0f, 95.0f) * 0.5f * 0.0174532925f;
+    float focal = 1.0f / max(tan(half_rad), 0.05f);
+    rd = normalize(fwd * focal + right * uv.x + up * uv.y);
+}
+"""

@@ -1,0 +1,217 @@
+namespace bm_gpu
+
+pub struct HardwareInfo {
+    pub device_name: str
+    pub unified_memory: bool
+    pub working_set_mb: u64
+    pub max_threads_per_tg: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct DispatchReceipt {
+    pub gpu_us: u64
+    pub wall_us: u64
+    pub gpu_ns: u64
+    pub wall_ns: u64
+    pub used_gpu_clock: bool
+}
+
+/// Persistent zero-realloc Apple Silicon Metal 2D compute surface.
+/// Allocates Metal buffers and a single reusable CPU staging buffer once at `create()`,
+/// never per frame, and releases every Metal handle in strict reverse order on `close()`.
+pub struct ComputeSurface {
+    dev: metal.Device
+    queue: metal.Queue
+    lib: metal.Library
+    cache: metal.PipelineCache
+    pipe: metal.Pipeline
+    output_buf: metal.Buffer
+    uniform_buf: metal.Buffer
+    staging: std.bytes.Bytes
+    pub width: u64
+    pub height: u64
+    pub pixel_count: u64
+    pub byte_size: u64
+    pub uniform_floats: u64
+    pub info: HardwareInfo
+}
+
+pub fn ComputeSurface.create(
+    msl_source: str,
+    kernel_name: str,
+    width: u64,
+    height: u64,
+    uniform_floats: u64,
+) -> ComputeSurface needs { metal.MetalSys } fails { metal.Error } {
+    if width == 0u64 || height == 0u64 || width > 16384u64 || height > 16384u64 {
+        fail metal.Error { message: "invalid compute surface dimensions" }
+    }
+    if uniform_floats == 0u64 || uniform_floats > 4096u64 {
+        fail metal.Error { message: "invalid uniform float count" }
+    }
+
+    let pixel_count = width * height
+    let byte_size = pixel_count * 4u64
+    let raw_uniform_bytes = uniform_floats * 4u64
+    let uniform_bytes = if raw_uniform_bytes < 64u64 { 64u64 } else { raw_uniform_bytes }
+
+    let dev = metal.Device.system_default()?
+    errdefer dev.close()
+    let device_name = dev.name()
+    let unified_memory = dev.has_unified_memory()
+    let working_set_mb = dev.recommended_working_set() / (1024u64 * 1024u64)
+
+    let queue = dev.new_queue()?
+    errdefer queue.close()
+    let lib = dev.new_library(msl_source)?
+    errdefer lib.close()
+    let cache = lib.new_pipeline_cache()?
+    errdefer cache.close()
+    let pipe = cache.get(kernel_name)?
+    errdefer pipe.close()
+    let max_threads_per_tg = pipe.max_threads()
+
+    let output_buf = dev.new_buffer(byte_size)?
+    errdefer output_buf.close()
+    let uniform_buf = dev.new_buffer(uniform_bytes)?
+    errdefer uniform_buf.close()
+
+    let staging = std.bytes.Bytes.zeroed(byte_size)
+
+    ComputeSurface {
+        dev,
+        queue,
+        lib,
+        cache,
+        pipe,
+        output_buf,
+        uniform_buf,
+        staging,
+        width,
+        height,
+        pixel_count,
+        byte_size,
+        uniform_floats,
+        info: HardwareInfo {
+            device_name,
+            unified_memory,
+            working_set_mb,
+            max_threads_per_tg,
+        },
+    }
+}
+
+pub fn ComputeSurface.close(move s: ComputeSurface) needs { metal.MetalSys } {
+    s.uniform_buf.close()
+    s.output_buf.close()
+    s.pipe.close()
+    s.cache.close()
+    s.lib.close()
+    s.queue.close()
+    s.dev.close()
+}
+
+pub fn ComputeSurface.staging_view(s: ComputeSurface) -> [u8] {
+    s.staging.view_of()
+}
+
+priv fn dispatch_core(
+    queue: metal.Queue,
+    pipe: metal.Pipeline,
+    uniform_buf: metal.Buffer,
+    output_buf: metal.Buffer,
+    width: u64,
+    height: u64,
+    byte_size: u64,
+    uniform_floats: u64,
+    uniforms: [f32],
+    mut out_slice: [u8],
+) -> DispatchReceipt needs { metal.MetalSys } fails { metal.Error } {
+    if out_slice.len != byte_size {
+        fail metal.Error { message: "output slice length does not match surface byte_size" }
+    }
+    if uniforms.len() > uniform_floats {
+        fail metal.Error { message: "uniform slice exceeds configured uniform_floats" }
+    }
+
+    uniform_buf.write_f32(0u64, uniforms)?
+
+    let tx = if width < 16u64 { width } else { 16u64 }
+    let ty = if height < 16u64 { height } else { 16u64 }
+
+    let t0 = std.perf.now_ns()
+    let cb = queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    enc.set_buffers(0u64, [uniform_buf.at(0u64), output_buf.at(0u64)])?
+    enc.set_pipeline(pipe)?
+    enc.dispatch_threads(width, height, 1u64, tx, ty, 1u64)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    let t1 = std.perf.now_ns()
+
+    let gpu_ns = cb.gpu_time_ns()
+    let wall_ns = if t1 > t0 { t1 - t0 } else { 1000u64 }
+    let used_gpu_clock = gpu_ns > 0u64
+    let gpu_us = if used_gpu_clock {
+        let u = gpu_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    } else {
+        let u = wall_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    }
+    let wall_us = {
+        let u = wall_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    }
+
+    output_buf.read(0u64, mut out_slice)?
+    DispatchReceipt { gpu_us, wall_us, gpu_ns, wall_ns, used_gpu_clock }
+}
+
+/// Dispatches a 2D compute frame (`16x16` threadgroups) into caller-provided `out_slice`
+/// with zero per-frame heap allocations.
+pub fn ComputeSurface.dispatch_frame(
+    s: ComputeSurface,
+    uniforms: [f32],
+    mut out_slice: [u8],
+) -> DispatchReceipt needs { metal.MetalSys } fails { metal.Error } {
+    dispatch_core(
+        s.queue,
+        s.pipe,
+        s.uniform_buf,
+        s.output_buf,
+        s.width,
+        s.height,
+        s.byte_size,
+        s.uniform_floats,
+        uniforms,
+        mut out_slice,
+    )?
+}
+
+/// Dispatches a 2D compute frame into the surface's single reusable CPU staging buffer
+/// with zero per-frame heap allocations, and updates `FrameStats`.
+pub fn ComputeSurface.dispatch_staged(
+    mut s: ComputeSurface,
+    uniforms: [f32],
+    mut stats: bm_core.FrameStats,
+) -> DispatchReceipt needs { metal.MetalSys } fails { metal.Error } {
+    let dst: [u8] = s.staging.slice_mut(0u64, s.byte_size)
+    let rc = dispatch_core(
+        s.queue,
+        s.pipe,
+        s.uniform_buf,
+        s.output_buf,
+        s.width,
+        s.height,
+        s.byte_size,
+        s.uniform_floats,
+        uniforms,
+        mut dst,
+    )?
+    stats.record_dispatch(rc.gpu_us, rc.wall_us)
+    rc
+}

@@ -1,0 +1,498 @@
+namespace bm_sound
+
+pub const SAMPLE_RATE: u64 = 48_000u64
+pub const CHANNELS: u64 = 2u64
+pub const BITS_PER_SAMPLE: u64 = 16u64
+pub const DURATION_SEC: u64 = 24u64
+pub const TOTAL_FRAMES: u64 = SAMPLE_RATE * DURATION_SEC
+pub const FRAME_RATE_FPS: u64 = 60u64
+pub const SAMPLES_PER_VIDEO_FRAME: u64 = SAMPLE_RATE / FRAME_RATE_FPS
+pub const VIDEO_FRAME_COUNT: u64 = DURATION_SEC * FRAME_RATE_FPS
+pub const WAV_HEADER_BYTES: u64 = 44u64
+pub const WAV_DATA_BYTES: u64 = TOTAL_FRAMES * CHANNELS * 2u64
+pub const WAV_TOTAL_BYTES: u64 = WAV_HEADER_BYTES + WAV_DATA_BYTES
+
+priv const TAU_F32: f32 = 6.28318530
+priv const SR_F32: f32 = 48000.0
+priv const INV_SR: f32 = 1.0 / 48000.0
+priv const ECHO_LEN: u64 = 15360u64 // 320 ms tape echo @ 48 kHz
+
+@budget(max_heap_allocs: 0)
+priv fn clampf(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn absf(v: f32) -> f32 {
+    if v < 0.0 { -v } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sqrtf(x: f32) -> f32 {
+    if !(x > 0.0) { return 0.0 }
+    let g = if x > 1.0 { x * 0.5 } else { 0.5 + x * 0.5 }
+    g = 0.5 * (g + x / g)
+    g = 0.5 * (g + x / g)
+    g = 0.5 * (g + x / g)
+    g = 0.5 * (g + x / g)
+    g = 0.5 * (g + x / g)
+    g
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fast_exp_neg(x: f32) -> f32 {
+    if x <= 0.0 { return 1.0 }
+    if x > 14.0 { return 0.0 }
+    let t = x * 0.25
+    let d = 1.0 + t + 0.5 * t * t + 0.16666667 * t * t * t + 0.04166667 * t * t * t * t
+    let r = 1.0 / d
+    let r2 = r * r
+    r2 * r2
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fast_tanh(x: f32) -> f32 {
+    let c = clampf(x, -3.2, 3.2)
+    let c2 = c * c
+    c * (27.0 + c2) / (27.0 + 9.0 * c2)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let span = e1 - e0
+    if !(span > 0.0) { return if x >= e1 { 1.0 } else { 0.0 } }
+    let t = clampf((x - e0) / span, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Deterministic zero-alloc xorshift32 PRNG returning `[-1.0, 1.0]`.
+@derive(Copy)
+priv struct Rng {
+    state: u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Rng.next_f32(mut r: Rng) -> f32 {
+    let x = r.state
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    r.state = x
+    let u = (x & 0x00FF_FFFFu32).to_f32() * (1.0 / 8388608.0) - 1.0
+    u
+}
+
+/// Cookbook 2nd-order constant-peak bandpass biquad resonator (inspired by `gpui-music`'s vowel formant filter).
+@derive(Copy)
+priv struct Bandpass {
+    b0: f32
+    b2: f32
+    a1: f32
+    a2: f32
+    x1: f32
+    x2: f32
+    y1: f32
+    y2: f32
+}
+
+priv fn Bandpass.new(freq_hz: f32, q: f32) -> Bandpass {
+    let bp = Bandpass { b0: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0 }
+    bp.tune(freq_hz, q)
+    bp
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Bandpass.tune(mut bp: Bandpass, freq_hz: f32, q: f32) {
+    let f = clampf(freq_hz, 40.0, 14000.0)
+    let qq = clampf(q, 0.5, 24.0)
+    let w0 = TAU_F32 * f * INV_SR
+    let cw = std.f32.cos(w0)
+    let sw = std.f32.sin(w0)
+    let alpha = sw / (2.0 * qq)
+    let inv_a0 = 1.0 / (1.0 + alpha)
+    bp.b0 = alpha * inv_a0
+    bp.b2 = -alpha * inv_a0
+    bp.a1 = (-2.0 * cw) * inv_a0
+    bp.a2 = (1.0 - alpha) * inv_a0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Bandpass.tick(mut bp: Bandpass, x: f32) -> f32 {
+    let y = bp.b0 * x + bp.b2 * bp.x2 - bp.a1 * bp.y1 - bp.a2 * bp.y2
+    bp.x2 = bp.x1
+    bp.x1 = x
+    bp.y2 = bp.y1
+    bp.y1 = y
+    y
+}
+
+/// Per-video-frame (60 Hz) stereo RMS & peak envelope computed directly from the 48 kHz PCM track,
+/// ensuring analog VU needles and CRT phosphor sync react 1:1 to the exact sound the user hears.
+@derive(Copy)
+pub struct EnvelopeSample {
+    pub rms_l: f32
+    pub rms_r: f32
+    pub peak_l: f32
+    pub peak_r: f32
+}
+
+pub struct EnvelopeTable {
+    pub frames: Vec<EnvelopeSample>
+}
+
+pub fn EnvelopeTable.sample_at(tbl: EnvelopeTable, t_sec: f32) -> EnvelopeSample {
+    let n = tbl.frames.len()
+    if n == 0u64 {
+        return EnvelopeSample { rms_l: 0.0, rms_r: 0.0, peak_l: 0.0, peak_r: 0.0 }
+    }
+    let idx_f = clampf(t_sec, 0.0, 23.999) * FRAME_RATE_FPS.to_f32()
+    let idx = idx_f.to_u64()
+    let safe_idx = if idx >= n { n - 1u64 } else { idx }
+    tbl.frames[safe_idx]
+}
+
+@derive(Copy)
+pub struct SoundtrackStats {
+    pub total_frames: u64
+    pub wav_bytes: u64
+    pub act1_peak: f32
+    pub act2_peak: f32
+    pub act3_peak: f32
+    pub act4_silence_rms: f32
+    pub stereo_diff_rms: f32
+}
+
+pub struct SoundtrackBundle {
+    pub wav: std.bytes.Bytes
+    pub envelope: EnvelopeTable
+    pub stats: SoundtrackStats
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_u16_le(mut dst: [u8], off: u64, v: u16) {
+    dst[off] = (v & 0xFFu16).to_u8()
+    dst[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_u32_le(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = (v & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_i16_le(mut dst: [u8], off: u64, v: i32) {
+    let clamped = if v < -32767 { -32767 } else if v > 32767 { 32767 } else { v }
+    let u = (clamped & 0xFFFF).to_u16()
+    write_u16_le(mut dst, off, u)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_wav_header(mut dst: [u8]) {
+    // "RIFF"
+    dst[0u64] = 82u8; dst[1u64] = 73u8; dst[2u64] = 70u8; dst[3u64] = 70u8
+    write_u32_le(mut dst, 4u64, (WAV_TOTAL_BYTES - 8u64).to_u32())
+    // "WAVE"
+    dst[8u64] = 87u8; dst[9u64] = 65u8; dst[10u64] = 86u8; dst[11u64] = 69u8
+    // "fmt "
+    dst[12u64] = 102u8; dst[13u64] = 109u8; dst[14u64] = 116u8; dst[15u64] = 32u8
+    write_u32_le(mut dst, 16u64, 16u32)
+    write_u16_le(mut dst, 20u64, 1u16) // PCM
+    write_u16_le(mut dst, 22u64, CHANNELS.to_u16())
+    write_u32_le(mut dst, 24u64, SAMPLE_RATE.to_u32())
+    write_u32_le(mut dst, 28u64, (SAMPLE_RATE * CHANNELS * 2u64).to_u32())
+    write_u16_le(mut dst, 32u64, (CHANNELS * 2u16.to_u64()).to_u16())
+    write_u16_le(mut dst, 34u64, BITS_PER_SAMPLE.to_u16())
+    // "data"
+    dst[36u64] = 100u8; dst[37u64] = 97u8; dst[38u64] = 116u8; dst[39u64] = 97u8
+    write_u32_le(mut dst, 40u64, WAV_DATA_BYTES.to_u32())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chime_note(t: f32, onset: f32, freq: f32) -> f32 {
+    if t < onset { return 0.0 }
+    let dt = t - onset
+    if dt > 2.2 { return 0.0 }
+    let attack = clampf(dt * 140.0, 0.0, 1.0)
+    let env = attack * fast_exp_neg(dt * 2.55)
+    let p1 = std.f32.sin(TAU_F32 * freq * dt)
+    let p2 = 0.34 * std.f32.sin(TAU_F32 * freq * 2.008 * dt) * fast_exp_neg(dt * 2.0)
+    let p3 = 0.16 * std.f32.sin(TAU_F32 * freq * 3.019 * dt) * fast_exp_neg(dt * 3.8)
+    (p1 + p2 + p3) * env
+}
+
+@budget(max_heap_allocs: 0)
+priv fn relay_click(t: f32, onset: f32, noise: f32) -> f32 {
+    if t < onset { return 0.0 }
+    let dt = t - onset
+    if dt > 0.045 { return 0.0 }
+    let env = fast_exp_neg(dt * 125.0)
+    let body = std.f32.sin(TAU_F32 * 920.0 * dt) * 0.55 + std.f32.sin(TAU_F32 * 2480.0 * dt) * 0.35 + noise * 0.45
+    body * env
+}
+
+/// Synthesizes the complete 24-second, 48 kHz 16-bit Stereo analog horror soundtrack AND
+/// its exact 60 Hz frame-locked stereo RMS/peak envelope table in pure deterministic Blood DSP.
+pub fn synthesize_soundtrack() -> SoundtrackBundle {
+    let wav = std.bytes.Bytes.zeroed(WAV_TOTAL_BYTES)
+    let frames: Vec<EnvelopeSample> = Vec.with_capacity<EnvelopeSample>(VIDEO_FRAME_COUNT)
+    let echo_l: buf<f32> = std.buf.filled<f32>(ECHO_LEN, 0.0)
+    let echo_r: buf<f32> = std.buf.filled<f32>(ECHO_LEN, 0.0)
+
+    let rng_l = Rng { state: 0x1983_1104u32 }
+    let rng_r = Rng { state: 0x0941_0214u32 }
+
+    // 3 parallel vowel formant resonators (F1/F2/F3) for ghostly synthetic operator voiceprints
+    let fm1 = Bandpass.new(420.0, 5.5)
+    let fm2 = Bandpass.new(1120.0, 7.5)
+    let fm3 = Bandpass.new(2580.0, 9.5)
+    // Shortwave radio bandpass static filter
+    let radio_l = Bandpass.new(1520.0, 2.8)
+    let radio_r = Bandpass.new(1680.0, 2.8)
+
+    let ph_sub_l: f32 = 0.0
+    let ph_sub_r: f32 = 0.0
+    let ph_glot: f32 = 0.0
+    let ph_choir1: f32 = 0.0
+    let ph_choir2: f32 = 0.0
+    let ph_choir3: f32 = 0.0
+    let ph_choir4: f32 = 0.0
+    let ph_flyback: f32 = 0.0
+
+    let echo_idx: u64 = 0u64
+    let act1_peak: f32 = 0.0
+    let act2_peak: f32 = 0.0
+    let act3_peak: f32 = 0.0
+    let act4_sil_sq: f64 = 0.0
+    let act4_sil_n: u64 = 0u64
+    let stereo_diff_sq: f64 = 0.0
+
+    {
+        let out: [u8] = wav.slice_mut(0u64, WAV_TOTAL_BYTES)
+        write_wav_header(mut out)
+
+        for vf in 0u64..VIDEO_FRAME_COUNT {
+            let vf_t = vf.to_f32() / FRAME_RATE_FPS.to_f32()
+
+            // Retune vocal formant resonators once per video frame (60 Hz) for smooth eerie vowel glides
+            let v_glide = 0.5 + 0.5 * std.f32.sin(vf_t * 1.45 + 0.3 * std.f32.cos(vf_t * 3.1))
+            let f1_hz = 320.0 + 340.0 * v_glide
+            let f2_hz = 740.0 + 1060.0 * (0.5 + 0.5 * std.f32.cos(vf_t * 1.92 - 0.6))
+            let f3_hz = 2420.0 + 460.0 * (0.5 + 0.5 * std.f32.sin(vf_t * 2.35))
+            fm1.tune(f1_hz, 5.8)
+            fm2.tune(f2_hz, 8.2)
+            fm3.tune(f3_hz, 10.0)
+
+            let rad_hz = 1280.0 + 720.0 * (0.5 + 0.5 * std.f32.sin(vf_t * 1.15))
+            radio_l.tune(rad_hz, 3.0)
+            radio_r.tune(rad_hz * 1.07, 3.0)
+
+            let sum_sq_l: f32 = 0.0
+            let sum_sq_r: f32 = 0.0
+            let pk_l: f32 = 0.0
+            let pk_r: f32 = 0.0
+            let base_sample = vf * SAMPLES_PER_VIDEO_FRAME
+
+            for k in 0u64..SAMPLES_PER_VIDEO_FRAME {
+                let s_idx = base_sample + k
+                let t = s_idx.to_f32() * INV_SR
+                let nl = rng_l.next_f32()
+                let nr = rng_r.next_f32()
+
+                // Tape wow & flutter (escalates sharply in Act III)
+                let act3_mask = smoothstep(11.3, 12.1, t) * (1.0 - smoothstep(18.4, 18.65, t))
+                let act2_mask = smoothstep(5.4, 6.4, t) * (1.0 - smoothstep(11.4, 12.0, t))
+                let power_on = 1.0 - smoothstep(23.18, 23.26, t)
+                let pre_snap = 1.0 - smoothstep(18.5, 19.2, t)
+
+                let flutter = 1.0 + (0.002 + 0.022 * act3_mask) * std.f32.sin(TAU_F32 * 5.8 * t + 0.5 * std.f32.sin(TAU_F32 * 1.1 * t))
+
+                // 1. Warm 60 Hz mains transformer hum + capstan purr + oxide tape hiss (Acts I..III)
+                let hum_base = 0.042 * std.f32.sin(TAU_F32 * 60.0 * t)
+                             + 0.018 * std.f32.sin(TAU_F32 * 120.0 * t + 0.4)
+                             + 0.009 * std.f32.sin(TAU_F32 * 180.0 * t)
+                             + 0.012 * std.f32.sin(TAU_F32 * 31.5 * t)
+                let hum = hum_base * pre_snap * (1.0 + 0.9 * act3_mask)
+                let hiss_gain = (0.020 + 0.014 * act2_mask + 0.040 * act3_mask) * pre_snap
+                let l_sig = hum + nl * hiss_gain
+                let r_sig = hum * 0.96 + nr * hiss_gain
+
+                // 2. Act I (0..5.5s): relay click at 0.8s + eerie 4-tone numbers-station shortwave chime with tape echo
+                let click1 = relay_click(t, 0.80, nl) * 0.42
+                let chime = (chime_note(t, 1.20, 329.63)
+                           + chime_note(t, 1.95, 392.00)
+                           + chime_note(t, 2.70, 277.18)
+                           + chime_note(t, 3.45, 246.94)) * 0.24
+                let echo_tap_l = echo_l[echo_idx]
+                let echo_tap_r = echo_r[echo_idx]
+                echo_l[echo_idx] = chime * 0.65 + echo_tap_r * 0.42
+                echo_r[echo_idx] = chime * 0.55 + echo_tap_l * 0.40
+                echo_idx += 1u64
+                if echo_idx >= ECHO_LEN { echo_idx = 0u64 }
+
+                l_sig += click1 + chime * 0.82 + echo_tap_l * 0.52
+                r_sig += click1 * 0.85 + chime * 0.72 + echo_tap_r * 0.56
+
+                // 3. Act II (5.5..11.5s) & Act III: 38 Hz (L) + 41.2 Hz (R) binaural sub-bass dread drone
+                let sub_env = smoothstep(5.5, 8.2, t) * pre_snap * (0.48 + 0.52 * act3_mask)
+                ph_sub_l += TAU_F32 * 38.0 * flutter * INV_SR
+                ph_sub_r += TAU_F32 * 41.2 * flutter * INV_SR
+                if ph_sub_l > TAU_F32 { ph_sub_l -= TAU_F32 }
+                if ph_sub_r > TAU_F32 { ph_sub_r -= TAU_F32 }
+                l_sig += std.f32.sin(ph_sub_l) * 0.30 * sub_env
+                r_sig += std.f32.sin(ph_sub_r) * 0.30 * sub_env
+
+                // 4. Shortwave bandpass radio static swells + heterodyne carrier whistle
+                let rad_env = (0.34 * act2_mask + 0.52 * act3_mask) * (0.55 + 0.45 * std.f32.sin(TAU_F32 * 0.42 * t))
+                let sw_l = radio_l.tick(nl) * rad_env * 0.70
+                let sw_r = radio_r.tick(nr) * rad_env * 0.70
+                let het = std.f32.sin(TAU_F32 * (1180.0 + 18.0 * std.f32.sin(t * 2.1)) * t) * 0.045 * act2_mask
+                l_sig += sw_l + het * 0.8
+                r_sig += sw_r + het * 1.1
+
+                // 5. Ghostly 3-formant synthetic operator voice whispers (Act II emergence -> Act III pulses!)
+                let voice_gate = (smoothstep(6.6, 7.6, t) * (1.0 - smoothstep(18.3, 18.6, t)))
+                    * clampf(0.45 + 0.55 * std.f32.sin(TAU_F32 * 0.85 * t + 0.7 * std.f32.sin(t * 2.4)), 0.0, 1.0)
+                let f0 = (104.0 + 12.0 * std.f32.sin(t * 1.1)) * flutter
+                ph_glot += TAU_F32 * f0 * INV_SR
+                if ph_glot > TAU_F32 { ph_glot -= TAU_F32 }
+                // Soft glottal pulse + whispered breath excitation
+                let glot = (std.f32.sin(ph_glot) + 0.48 * std.f32.sin(ph_glot * 2.0) + 0.22 * std.f32.sin(ph_glot * 3.0)) * 0.35
+                let excite = glot * (0.35 + 0.65 * act3_mask) + (nl + nr) * 0.45
+                let v_out = fm1.tick(excite) * 1.25 + fm2.tick(excite) * 0.85 + fm3.tick(excite) * 0.52
+                let v_gain = voice_gate * (0.28 + 0.55 * act3_mask)
+                let v_pan = 0.5 + 0.35 * std.f32.sin(t * 0.72)
+                l_sig += v_out * v_gain * (1.2 - v_pan * 0.6)
+                r_sig += v_out * v_gain * (0.6 + v_pan * 0.6)
+
+                // 6. Act III (11.5..18.5s): bulkhead unlatch groan + dissonant minor-second choir cluster + Geiger/tracking glitches
+                let unlatch = if t >= 11.5 && t < 12.6 {
+                    let dt = t - 11.5
+                    fast_exp_neg(dt * 2.4) * (0.45 * std.f32.sin(TAU_F32 * (74.0 - 18.0 * dt) * dt) + 0.25 * nl)
+                } else { 0.0 }
+                ph_choir1 += TAU_F32 * 110.0 * flutter * INV_SR
+                ph_choir2 += TAU_F32 * 116.54 * flutter * INV_SR // minor 2nd dread cluster
+                ph_choir3 += TAU_F32 * 220.0 * flutter * INV_SR
+                ph_choir4 += TAU_F32 * 233.08 * flutter * INV_SR
+                if ph_choir1 > TAU_F32 { ph_choir1 -= TAU_F32 }
+                if ph_choir2 > TAU_F32 { ph_choir2 -= TAU_F32 }
+                if ph_choir3 > TAU_F32 { ph_choir3 -= TAU_F32 }
+                if ph_choir4 > TAU_F32 { ph_choir4 -= TAU_F32 }
+                let choir_l = (std.f32.sin(ph_choir1) * 0.38 + std.f32.sin(ph_choir3) * 0.24 + std.f32.sin(ph_choir4) * 0.16) * act3_mask
+                let choir_r = (std.f32.sin(ph_choir2) * 0.38 + std.f32.sin(ph_choir4) * 0.24 + std.f32.sin(ph_choir1) * 0.16) * act3_mask
+
+                // Erratic Geiger / relay ticks & tracking static bursts in Act III
+                let tick_trig = if act3_mask > 0.1 && absf(nl) > 0.9965 { nl * 0.65 * act3_mask } else { 0.0 }
+                let tick_trig_r = if act3_mask > 0.1 && absf(nr) > 0.9965 { nr * 0.65 * act3_mask } else { 0.0 }
+                let burst_gate = smoothstep(0.72, 0.95, std.f32.sin(t * 7.8) * std.f32.cos(t * 3.1)) * act3_mask
+                let groan55 = std.f32.sin(TAU_F32 * 55.0 * t) * 0.22 * act3_mask
+
+                l_sig += unlatch + choir_l * 0.42 + tick_trig + nl * burst_gate * 0.45 + groan55
+                r_sig += unlatch * 0.9 + choir_r * 0.42 + tick_trig_r + nr * burst_gate * 0.45 + groan55 * 0.95
+
+                // 7. Act IV (18.5..24.0s): sharp head-switch static snap -> chilling silence + 2.2Hz reel click + faint 9.8kHz flyback -> iron breaker CLUNK at 23.2s!
+                if t >= 18.5 {
+                    let snap_env = smoothstep(18.5, 18.54, t) * (1.0 - smoothstep(18.95, 19.28, t))
+                    let snap_l = nl * snap_env * 0.82
+                    let snap_r = nr * snap_env * 0.82
+
+                    // Lonely hollow mechanical reel click-clack at 2.2 Hz during the eerie silence (19.3..23.15s)
+                    let reel_click = if t >= 19.35 && t < 23.15 {
+                        let phase_f = (t - 19.35) * 2.2
+                        let cyc = phase_f - phase_f.to_i64().to_f32()
+                        let dt_c = cyc / 2.2
+                        if dt_c < 0.028 {
+                            fast_exp_neg(dt_c * 165.0)
+                                * (0.60 * std.f32.sin(TAU_F32 * 680.0 * dt_c)
+                                 + 0.35 * std.f32.sin(TAU_F32 * 1420.0 * dt_c)
+                                 + 0.20 * nl) * 0.22
+                        } else { 0.0 }
+                    } else { 0.0 }
+
+                    // Subtle high-frequency CRT flyback whine (~9.8 kHz, -42 dB, haunting not painful)
+                    ph_flyback += TAU_F32 * 9800.0 * INV_SR
+                    if ph_flyback > TAU_F32 { ph_flyback -= TAU_F32 }
+                    let fly_env = smoothstep(19.25, 19.6, t) * power_on
+                    let flyback = std.f32.sin(ph_flyback) * 0.0085 * fly_env
+
+                    // Heavy iron main breaker CLUNK at 23.2s into complete dead silence!
+                    let clunk = if t >= 23.20 && t < 23.48 {
+                        let dt_b = t - 23.20
+                        fast_exp_neg(dt_b * 24.0) * (0.72 * std.f32.sin(TAU_F32 * 85.0 * dt_b) + 0.32 * std.f32.sin(TAU_F32 * 410.0 * dt_b) * fast_exp_neg(dt_b * 55.0) + 0.35 * nl * fast_exp_neg(dt_b * 80.0)) * 0.78
+                    } else { 0.0 }
+
+                    // Complete silence after 23.48s
+                    let silence_gate = if t >= 23.48 { 0.0 } else { 1.0 }
+                    l_sig = (l_sig * snap_env + snap_l + reel_click * 0.75 + flyback + clunk) * silence_gate
+                    r_sig = (r_sig * snap_env + snap_r + reel_click * 1.10 + flyback + clunk * 0.94) * silence_gate
+                }
+
+                // Soft analog tape saturation
+                let out_l = fast_tanh(l_sig * 1.15) * 0.92
+                let out_r = fast_tanh(r_sig * 1.15) * 0.92
+
+                let al = absf(out_l)
+                let ar = absf(out_r)
+                sum_sq_l += out_l * out_l
+                sum_sq_r += out_r * out_r
+                if al > pk_l { pk_l = al }
+                if ar > pk_r { pk_r = ar }
+
+                let p_max = if al > ar { al } else { ar }
+                if t < 5.5 {
+                    if p_max > act1_peak { act1_peak = p_max }
+                } else if t < 11.5 {
+                    if p_max > act2_peak { act2_peak = p_max }
+                } else if t < 18.5 {
+                    if p_max > act3_peak { act3_peak = p_max }
+                } else if t >= 19.4 && t < 23.1 {
+                    act4_sil_sq += (out_l * out_l + out_r * out_r).to_f64() * 0.5
+                    act4_sil_n += 1u64
+                }
+                let diff = (out_l - out_r).to_f64()
+                stereo_diff_sq += diff * diff
+
+                let off = WAV_HEADER_BYTES + s_idx * 4u64
+                write_i16_le(mut out, off, (out_l * 32767.0).to_i32())
+                write_i16_le(mut out, off + 2u64, (out_r * 32767.0).to_i32())
+            }
+
+            let inv_n = 1.0 / SAMPLES_PER_VIDEO_FRAME.to_f32()
+            frames.push(EnvelopeSample {
+                rms_l: sqrtf(sum_sq_l * inv_n),
+                rms_r: sqrtf(sum_sq_r * inv_n),
+                peak_l: pk_l,
+                peak_r: pk_r,
+            })
+        }
+    }
+
+    let act4_rms = if act4_sil_n > 0u64 {
+        sqrtf((act4_sil_sq / act4_sil_n.to_f64()).to_f32())
+    } else { 0.0 }
+    let stereo_rms = sqrtf((stereo_diff_sq / TOTAL_FRAMES.to_f64()).to_f32())
+
+    SoundtrackBundle {
+        wav,
+        envelope: EnvelopeTable { frames },
+        stats: SoundtrackStats {
+            total_frames: TOTAL_FRAMES,
+            wav_bytes: WAV_TOTAL_BYTES,
+            act1_peak,
+            act2_peak,
+            act3_peak,
+            act4_silence_rms: act4_rms,
+            stereo_diff_rms: stereo_rms,
+        },
+    }
+}
+
+/// Writes a synthesized WAV buffer to disk atomically via `std.sys.Fs.write`.
+pub fn write_wav_file(path: str, move wav: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = wav.len()
+    let data: Vec<u8> = std.bytes.Bytes.into_vec(move wav)
+    std.sys.Fs.write(path, data)?
+    n
+}

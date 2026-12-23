@@ -1,0 +1,1546 @@
+namespace signal09
+
+pub const CONSOLE_W: u64 = 1280u64
+pub const CONSOLE_H: u64 = 760u64
+pub const CONSOLE_PIXELS: u64 = CONSOLE_W * CONSOLE_H
+pub const CONSOLE_BGRA_BYTES: u64 = CONSOLE_PIXELS * 4u64
+
+pub const PVM_W: u64 = 780u64
+pub const PVM_H: u64 = 540u64
+pub const PVM_PIXELS: u64 = PVM_W * PVM_H
+pub const PVM_HDR_BYTES: u64 = PVM_PIXELS * 8u64 // RGBA16F (4 * half = 8 bytes)
+
+pub const UNIFORM_FLOATS: u64 = 48u64
+pub const UNIFORM_BYTES: u64 = UNIFORM_FLOATS * 4u64
+
+@derive(Copy, Eq, Show)
+pub struct ConsoleReceipt {
+    pub pass1_us: u64
+    pub pass2_us: u64
+    pub total_us: u64
+    pub wall_us: u64
+}
+
+/// Persistent zero-realloc two-pass Apple Silicon Metal renderer:
+/// - Pass 1 (`render_pvm_scene`): 780x540 3D subterranean Station 09 raymarch + ping-pong RGBA16F phosphor persistence.
+/// - Pass 2 (`render_hardware_console`): 1280x760 machined 1983 console chassis, curved Trinitron CRT + VHS head-switch tear,
+///   dynamic CRT-to-bezel bounce lighting, spinning 10.5" NAB reels, backlit parchment VU meters, knurled dials, and Bakelite toggles.
+pub struct Signal09Renderer {
+    dev: metal.Device
+    queue: metal.Queue
+    lib: metal.Library
+    cache: metal.PipelineCache
+    pass1_pipe: metal.Pipeline
+    pass2_pipe: metal.Pipeline
+    persist_a: metal.Buffer
+    persist_b: metal.Buffer
+    output_buf: metal.Buffer
+    uniform_buf: metal.Buffer
+    staging: std.bytes.Bytes
+    uniform_host: buf<f32>
+    ping: bool
+    pub info: bm_gpu.HardwareInfo
+    pub last_pass1_us: u64
+    pub last_pass2_us: u64
+}
+
+priv const MSL_SIGNAL09: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct SignalUniforms {
+    float console_w;
+    float console_h;
+    float pvm_w;
+    float pvm_h;
+    float time_s;
+    float act_index;
+    float test_bars_mix;
+    float cam_z;
+    float cam_y;
+    float cam_pitch;
+    float cam_roll;
+    float bulkhead_open;
+    float cad_ghost;
+    float lamp_swing;
+    float lamp_voltage;
+    float tracking_err;
+    float chroma_bleed;
+    float static_burst;
+    float anomaly_intensity;
+    float burnin_glow;
+    float crt_collapse;
+    float rms_l;
+    float rms_r;
+    float vu_angle_l;
+    float vu_angle_r;
+    float peak_led_l;
+    float peak_led_r;
+    float supply_angle;
+    float takeup_angle;
+    float supply_pack_r;
+    float takeup_pack_r;
+    float dial_tracking;
+    float dial_azimuth;
+    float dial_bias;
+    float dial_gain;
+    float tog_monitor;
+    float tog_degauss;
+    float tog_override;
+    float degauss_timer;
+    float lamp_power;
+    float lamp_lock;
+    float lamp_carrier;
+    float transport_code;
+    float choice_code;
+    float choice_offered;
+    float persist_reset;
+    float pad0;
+    float pad1;
+};
+
+static inline float h21(float2 p) {
+    p = fract(p * float2(123.34f, 456.21f));
+    p += dot(p, p + 45.32f);
+    return fract(p.x * p.y);
+}
+
+static inline float vnoise(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    f = f * f * (3.0f - 2.0f * f);
+    float a = h21(i);
+    float b = h21(i + float2(1.0f, 0.0f));
+    float c = h21(i + float2(0.0f, 1.0f));
+    float d = h21(i + float2(1.0f, 1.0f));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+static inline float fbm3(float2 p) {
+    float s = 0.0f;
+    float a = 0.5f;
+    for (int i = 0; i < 3; i++) {
+        s += a * vnoise(p);
+        p = p * 2.07f + float2(17.3f, 9.2f);
+        a *= 0.5f;
+    }
+    return s;
+}
+
+static inline float2 rot2(float2 p, float a) {
+    float c = cos(a);
+    float s = sin(a);
+    return float2(p.x * c - p.y * s, p.x * s + p.y * c);
+}
+
+static inline float sd_box(float3 p, float3 b) {
+    float3 q = abs(p) - b;
+    return length(max(q, 0.0f)) + min(max(q.x, max(q.y, q.z)), 0.0f);
+}
+
+static inline float sd_box2(float2 p, float2 b) {
+    float2 q = abs(p) - b;
+    return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f);
+}
+
+static inline float sd_rbox2(float2 p, float2 b, float r) {
+    float2 q = abs(p) - b + r;
+    return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - r;
+}
+
+static inline float sd_seg2(float2 p, float2 a, float2 b) {
+    float2 pa = p - a;
+    float2 ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6f), 0.0f, 1.0f);
+    return length(pa - ba * h);
+}
+
+static inline float sd_torus(float3 p, float2 t) {
+    float2 q = float2(length(p.xy) - t.x, p.z);
+    return length(q) - t.y;
+}
+
+// ============================================================================
+// PASS 1: 3D SUBTERRANEAN STATION 09 CONCRETE RELAY CORRIDOR + BULKHEAD + MONOLITH
+// ============================================================================
+
+struct MapHit {
+    float d;
+    int mat; // 0=concrete, 1=floor, 2=steel_frame, 3=bulkhead_door, 4=lamp_fixture, 5=monolith, 6=iris_glow
+};
+
+static inline MapHit hit_min(MapHit a, MapHit b) {
+    return (a.d < b.d) ? a : b;
+}
+
+static inline MapHit map_station09(float3 p, constant SignalUniforms& u) {
+    // 1. Arched reinforced concrete subterranean tunnel (z < 11.4m) with exact 3D SDF vault ribs (zero ringing!)
+    float arch_y = 1.92f - 0.145f * p.x * p.x;
+    float wall_x = 2.42f - abs(p.x);
+    float ceil_d = arch_y - p.y;
+    float floor_d = p.y + 1.62f;
+
+    float tunnel_shell = min(wall_x, ceil_d);
+    // Exact 3D repeated concrete transverse vault rib beam every 2.45m along Z
+    float z_cell = fract(p.z / 2.45f + 0.5f) * 2.45f - 1.225f;
+    float rib_z = abs(z_cell) - 0.16f;
+    float rib_inner = min(2.18f - abs(p.x), (1.70f - 0.145f * p.x * p.x) - p.y);
+    float rib_d = max(rib_z, rib_inner);
+    float tunnel_wall = (p.z < 10.6f) ? min(tunnel_shell, rib_d) : tunnel_shell;
+
+    // Steel cable conduits along upper-left & upper-right concrete haunches
+    float cond_l = length(float2(p.x + 1.98f, p.y - 1.06f)) - 0.068f;
+    float cond_r = length(float2(p.x - 1.98f, p.y - 1.06f)) - 0.068f;
+    float cond = min(cond_l, cond_r);
+
+    // Beyond z=11.35m opens into the wide pitch-black abyssal cavern behind the bulkhead
+    float cavern_box = min(6.2f - abs(p.x), 4.6f - abs(p.y));
+    float shell_d = (p.z < 11.35f) ? tunnel_wall : cavern_box;
+
+    MapHit res = { shell_d, 0 };
+    res = hit_min(res, MapHit { floor_d, 1 });
+    if (p.z < 11.1f) {
+        res = hit_min(res, MapHit { cond, 2 });
+    }
+
+    // 2. Heavy steel bulkhead partition wall at z = 11.2m with central blast doorway (|x|<1.28, y in [-1.62, 1.24])
+    float3 bp = p - float3(0.0f, 0.0f, 11.2f);
+    float wall_slab = sd_box(bp, float3(2.8f, 2.2f, 0.24f));
+    float doorway = sd_box(bp - float3(0.0f, -0.18f, 0.0f), float3(1.24f, 1.44f, 0.55f));
+    float partition = max(wall_slab, -doorway);
+    // Heavy protruding steel frame bezel around the doorway
+    float frame_outer = sd_box(bp - float3(0.0f, -0.18f, -0.12f), float3(1.44f, 1.60f, 0.18f));
+    float frame_inner = sd_box(bp - float3(0.0f, -0.18f, -0.12f), float3(1.24f, 1.44f, 0.40f));
+    float door_frame = max(frame_outer, -frame_inner);
+    res = hit_min(res, MapHit { min(partition, door_frame), 2 });
+
+    // 3. Heavy bolted steel bulkhead blast door leaf (slides open into the right pocket in Act III!)
+    float slide_x = u.bulkhead_open * 2.38f;
+    float3 dp = p - float3(slide_x, -0.18f, 11.08f);
+    float door_leaf = sd_box(dp, float3(1.26f, 1.46f, 0.14f));
+    // Stiffening steel ribs on door face
+    float h_rib = sd_box(float3(dp.x, abs(dp.y) - 0.72f, dp.z + 0.14f), float3(1.16f, 0.07f, 0.045f));
+    float v_rib = sd_box(float3(abs(dp.x) - 0.68f, dp.y, dp.z + 0.14f), float3(0.07f, 1.32f, 0.045f));
+    // Central locking wheel (torus + cross spokes)
+    float3 wp = dp - float3(0.0f, 0.06f, -0.19f);
+    float wheel_ring = sd_torus(wp, float2(0.32f, 0.036f));
+    float wheel_hub = length(wp) - 0.085f;
+    float spoke_h = sd_box(wp, float3(0.30f, 0.022f, 0.022f));
+    float spoke_v = sd_box(wp, float3(0.022f, 0.30f, 0.022f));
+    float door_all = min(min(door_leaf, min(h_rib, v_rib)), min(min(wheel_ring, wheel_hub), min(spoke_h, spoke_v)));
+    res = hit_min(res, MapHit { door_all, 3 });
+
+    // 4. Swaying overhead caged sodium-vapor fixture at z = 6.2m
+    float3 pivot = float3(0.0f, 1.84f, 6.2f);
+    float3 lp = p - pivot;
+    float2 rxy = rot2(lp.xy, u.lamp_swing);
+    float3 lrot = float3(rxy.x, rxy.y, lp.z);
+    float rod = sd_box(lrot - float3(0.0f, -0.34f, 0.0f), float3(0.018f, 0.34f, 0.018f));
+    float hood = sd_box(lrot - float3(0.0f, -0.68f, 0.0f), float3(0.24f, 0.06f, 0.16f));
+    float bulb = length(lrot - float3(0.0f, -0.77f, 0.0f)) - 0.085f;
+    res = hit_min(res, MapHit { min(rod, hood), 2 });
+    res = hit_min(res, MapHit { bulb, 4 });
+
+    // 5. Act III Abyssal Acoustic Receiver / Rotating Optical Aperture Monolith behind the open bulkhead!
+    if (u.bulkhead_open > 0.04f && p.z > 10.8f) {
+        float3 mp = p - float3(0.0f, -0.06f, 14.35f);
+        // Tall imposing monolithic obsidian acoustic pylon
+        float pylon = sd_box(mp - float3(0.0f, 0.0f, 0.65f), float3(0.54f, 1.72f, 0.34f));
+        // Twin flanking vertical dark antenna baffles
+        float fin_l = sd_box(mp - float3(-0.92f, 0.0f, 0.35f), float3(0.07f, 1.48f, 0.22f));
+        float fin_r = sd_box(mp - float3(0.92f, 0.0f, 0.35f), float3(0.07f, 1.48f, 0.22f));
+
+        // 3 counter-rotating segmented metallic shutter aperture rings catching crimson-amber rim light!
+        float3 r1p = mp - float3(0.0f, 0.08f, 0.18f);
+        r1p.xy = rot2(r1p.xy, u.time_s * 0.55f);
+        float a1 = atan2(r1p.y, r1p.x);
+        float sl1 = smoothstep(-0.15f, 0.15f, sin(a1 * 6.0f));
+        float ring1 = sd_torus(r1p, float2(0.96f, 0.068f + 0.036f * sl1));
+
+        float3 r2p = mp - float3(0.0f, 0.08f, -0.04f);
+        r2p.xy = rot2(r2p.xy, -u.time_s * 0.92f);
+        float a2 = atan2(r2p.y, r2p.x);
+        float sl2 = smoothstep(-0.15f, 0.15f, sin(a2 * 8.0f));
+        float ring2 = sd_torus(r2p, float2(0.64f, 0.056f + 0.028f * sl2));
+
+        float3 r3p = mp - float3(0.0f, 0.08f, -0.18f);
+        r3p.xy = rot2(r3p.xy, u.time_s * 1.45f);
+        float a3 = atan2(r3p.y, r3p.x);
+        float sl3 = smoothstep(-0.15f, 0.15f, sin(a3 * 12.0f));
+        float ring3 = sd_torus(r3p, float2(0.38f, 0.040f + 0.018f * sl3));
+
+        // Central watching acoustic-optical aperture lens (pulses with 48kHz voiceprint RMS!)
+        float3 eyep = mp - float3(0.0f, 0.08f, -0.22f);
+        float eye_r = 0.21f + 0.04f * u.rms_l;
+        float eye_iris = sd_torus(eyep, float2(eye_r, 0.032f));
+        float eye_core = length(eyep - float3(0.0f, 0.0f, 0.05f)) - (0.11f + 0.025f * u.rms_r);
+
+        float mono_metal = min(min(pylon, min(fin_l, fin_r)), min(ring1, min(ring2, ring3)));
+        res = hit_min(res, MapHit { mono_metal, 5 });
+        res = hit_min(res, MapHit { min(eye_iris, eye_core), 6 });
+    }
+
+    return res;
+}
+
+static inline float3 calc_normal(float3 p, constant SignalUniforms& u) {
+    const float e = 0.008f;
+    float3 n = float3(
+        map_station09(p + float3(e, 0.0f, 0.0f), u).d - map_station09(p - float3(e, 0.0f, 0.0f), u).d,
+        map_station09(p + float3(0.0f, e, 0.0f), u).d - map_station09(p - float3(0.0f, e, 0.0f), u).d,
+        map_station09(p + float3(0.0f, 0.0f, e), u).d - map_station09(p - float3(0.0f, 0.0f, e), u).d
+    );
+    return normalize(n + 1e-6f);
+}
+
+static inline float3 eval_test_bars(float2 uv, float t) {
+    // Authentic 1983 broadcast calibration bars (warm aged amber-NTSC phosphor palette)
+    float3 col = float3(0.02f);
+    if (uv.y < 0.72f) {
+        int bar = clamp(int(uv.x * 7.0f), 0, 6);
+        if (bar == 0) col = float3(0.68f, 0.65f, 0.56f);
+        else if (bar == 1) col = float3(0.76f, 0.62f, 0.16f);
+        else if (bar == 2) col = float3(0.18f, 0.56f, 0.54f);
+        else if (bar == 3) col = float3(0.20f, 0.52f, 0.22f);
+        else if (bar == 4) col = float3(0.50f, 0.22f, 0.44f);
+        else if (bar == 5) col = float3(0.66f, 0.18f, 0.14f);
+        else col = float3(0.16f, 0.22f, 0.54f);
+    } else if (uv.y < 0.80f) {
+        int bar = clamp(int(uv.x * 7.0f), 0, 6);
+        col = ((bar & 1) == 0) ? float3(0.10f, 0.12f, 0.16f) : float3(0.56f, 0.48f, 0.32f);
+    } else {
+        float ramp = smoothstep(0.05f, 0.95f, uv.x);
+        col = float3(ramp * 0.68f, ramp * 0.62f, ramp * 0.50f);
+    }
+    // Crisp broadcast calibration circle & reticle
+    float2 p = (uv - 0.5f) * float2(1.44f, 1.0f);
+    float ring = abs(length(p) - 0.34f);
+    float cross = min(abs(p.x), abs(p.y));
+    float ret = max(1.0f - smoothstep(0.002f, 0.006f, ring), (1.0f - smoothstep(0.0015f, 0.004f, cross)) * step(length(p), 0.36f));
+    col = mix(col, float3(0.95f, 0.86f, 0.64f), ret * 0.72f);
+    // Subtle dark header/footer bars
+    if (uv.y < 0.08f || uv.y > 0.92f) col *= 0.25f;
+    (void)t;
+    return col;
+}
+
+static inline float3 eval_cad_wireframe(float2 uv, float t, float rms) {
+    // Razor-thin emerald/amber CAD wireframe drafting projection ghosting 80m behind solid granite!
+    float2 p = (uv - float2(0.5f, 0.49f)) * float2(1.44f, 1.0f);
+    // Confine architectural ghost cleanly to the bulkhead doorway footprint
+    float in_door = (1.0f - smoothstep(0.24f, 0.29f, abs(p.x))) * (1.0f - smoothstep(0.25f, 0.30f, abs(p.y + 0.01f)));
+    if (in_door < 0.01f) return float3(0.0f);
+
+    float r = max(max(abs(p.x) * 1.05f, abs(p.y + 0.01f) * 1.0f), 0.002f);
+    float depth = 0.16f / r;
+    float rib_d = abs(fract(depth * 1.25f - t * 0.48f) - 0.5f) / max(depth * 1.25f, 1.0f);
+    float rib_line = (1.0f - smoothstep(0.0025f, 0.0075f, rib_d)) * smoothstep(0.018f, 0.06f, r);
+
+    // Thin perspective corner vanishing rays into the impossible 80m granite shaft
+    float diag1 = abs(abs(p.x) * 1.05f - abs(p.y + 0.01f) * 1.0f);
+    float ray_line = (1.0f - smoothstep(0.0018f, 0.0055f, diag1)) * smoothstep(0.015f, 0.05f, r);
+
+    // Thin CAD centerline ticks
+    float axis = min(abs(p.x), abs(p.y + 0.01f));
+    float axis_line = (1.0f - smoothstep(0.0012f, 0.0038f, axis)) * 0.45f;
+
+    // Fine acoustic sonar rings pulsing from deep inside the granite (+80M)
+    float rad = length(p - float2(0.0f, -0.01f));
+    float wave = 1.0f - smoothstep(0.0022f, 0.0068f, abs(fract(rad * 6.5f - t * 1.25f) - 0.5f) / 6.5f);
+    float wave_mask = smoothstep(0.01f, 0.05f, rad) * (1.0f - smoothstep(0.18f, 0.25f, rad));
+
+    float wire = max(max(rib_line, ray_line * 0.78f), max(axis_line, wave * wave_mask * (0.55f + 0.7f * rms)));
+    return (float3(0.18f, 0.88f, 0.48f) * wire * 0.68f + float3(0.95f, 0.58f, 0.16f) * wave * wave_mask * 0.42f) * in_door;
+}
+
+kernel void render_pvm_scene(
+    constant SignalUniforms& u [[buffer(0)]],
+    device const half4* prev_buf [[buffer(1)]],
+    device half4* next_buf [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint pw = uint(u.pvm_w);
+    uint ph = uint(u.pvm_h);
+    if (gid.x >= pw || gid.y >= ph) return;
+
+    uint idx = gid.y * pw + gid.x;
+    float2 uv = (float2(gid) + 0.5f) / float2(u.pvm_w, u.pvm_h);
+    float2 ndc = (uv - 0.5f) * float2(u.pvm_w / u.pvm_h, -1.0f) * 2.0f;
+
+    float3 col = float3(0.0f);
+
+    if (u.tog_monitor < 0.5f) {
+        // Monitor toggle flipped OFF: dark powered-down phosphor tube
+        col = float3(0.008f, 0.011f, 0.010f);
+    } else if (u.act_index >= 2.5f && u.static_burst < 0.05f && u.burnin_glow > 0.01f) {
+        // ACT IV: Chilling dark curved Trinitron tube with ghostly arched bulkhead & iris phosphor burn-in!
+        float2 bp = (uv - float2(0.5f, 0.49f)) * float2(1.44f, 1.0f);
+        float arch_frame = abs(max(abs(bp.x) * 1.25f, abs(bp.y + 0.02f) * 0.92f) - 0.26f);
+        float door_edge = exp(-arch_frame * arch_frame / 0.00055f) * 0.22f;
+        float r_eye = length(bp - float2(0.0f, -0.01f));
+        float iris_outer = exp(-pow((r_eye - 0.165f) / 0.014f, 2.0f)) * 0.24f;
+        float iris_inner = exp(-pow((r_eye - 0.088f) / 0.011f, 2.0f)) * 0.30f;
+        float iris_core = exp(-pow(r_eye / 0.036f, 2.0f)) * 0.26f;
+        float pulse = 0.72f + 0.28f * sin(u.time_s * 1.7f);
+        float scan_ghost = 0.82f + 0.18f * sin(uv.y * 190.0f);
+        float burn = (door_edge + iris_outer + iris_inner + iris_core) * u.burnin_glow * pulse * scan_ghost;
+        float fine_grain = (h21(float2(gid) + floor(u.time_s * 24.0f)) - 0.5f) * 0.014f;
+        col = float3(0.006f, 0.007f, 0.006f) + float3(0.84f, 0.42f, 0.12f) * burn + fine_grain;
+    } else {
+        // Real 3D perspective raymarch of Station 09 subterranean tunnel
+        float3 ro = float3(0.0f, u.cam_y, u.cam_z);
+        float3 rd = normalize(float3(ndc.x * 0.76f, ndc.y * 0.76f + u.cam_pitch, 1.38f));
+        rd.xy = rot2(rd.xy, u.cam_roll);
+
+        // Lamp world position (swaying sodium fixture at z = 6.2m)
+        float3 lamp_pos = float3(sin(u.lamp_swing) * 0.77f, 1.84f - cos(u.lamp_swing) * 0.77f, 6.2f);
+        float3 lamp_col = mix(
+            float3(1.15f, 0.66f, 0.22f),
+            float3(1.25f, 0.26f, 0.14f),
+            smoothstep(1.2f, 2.2f, u.act_index) * 0.58f
+        ) * (0.24f + 0.96f * u.lamp_voltage);
+
+        // Secondary far corridor safety lamp at z = 10.2m
+        float3 far_lamp = float3(0.0f, 1.32f, 10.15f);
+        float3 far_col = mix(float3(0.75f, 0.42f, 0.14f), float3(1.10f, 0.18f, 0.10f), u.anomaly_intensity)
+                       * (0.18f + 0.72f * u.lamp_voltage);
+
+        float t_hit = 0.0f;
+        int mat = -1;
+        float vol_glow = 0.0f;
+        float abyss_glow = 0.0f;
+
+        for (int step_i = 0; step_i < 68; step_i++) {
+            float3 p = ro + rd * t_hit;
+            MapHit h = map_station09(p, u);
+
+            // Accumulate volumetric dust cone under swaying sodium lamp
+            float3 d_l = p - lamp_pos;
+            float dist_l = length(d_l);
+            float cone = smoothstep(0.15f, 0.85f, -d_l.y / max(dist_l, 0.01f));
+            vol_glow += (0.016f * cone / (0.28f + dist_l * dist_l * 0.85f)) * min(h.d, 0.45f);
+
+            // Accumulate eerie crimson-amber abyssal haze inside open Act III bulkhead
+            if (u.anomaly_intensity > 0.02f && p.z > 11.2f) {
+                float d_eye = length(p - float3(0.0f, 0.02f, 15.8f));
+                abyss_glow += (0.042f / (0.35f + d_eye * d_eye * 0.45f)) * min(h.d, 0.5f) * u.anomaly_intensity;
+            }
+
+            if (h.d < 0.010f) {
+                mat = h.mat;
+                break;
+            }
+            t_hit += clamp(h.d * 0.65f, 0.016f, 0.85f);
+            if (t_hit > 24.0f) break;
+        }
+
+        if (mat >= 0) {
+            float3 p = ro + rd * t_hit;
+            float3 n = calc_normal(p, u);
+            float3 v = -rd;
+
+            // Material base albedo + procedural concrete/steel micro-weathering
+            float3 albedo = float3(0.18f, 0.18f, 0.17f);
+            float rough = 0.78f;
+            float metallic = 0.0f;
+            float3 emissive = float3(0.0f);
+
+            if (mat == 0) {
+                // Damp poured concrete tunnel vault with form-tie seams & mineral streaks
+                float g = fbm3(float2(p.z * 1.4f, p.y * 2.2f + p.x * 1.1f));
+                float seam = smoothstep(0.04f, 0.01f, abs(fract(p.z * 0.82f) - 0.5f));
+                float damp = smoothstep(-0.3f, -1.55f, p.y);
+                albedo = mix(float3(0.24f, 0.23f, 0.20f), float3(0.11f, 0.12f, 0.11f), g * 0.65f + damp * 0.45f);
+                albedo *= (1.0f - 0.35f * seam);
+                rough = mix(0.86f, 0.36f, damp);
+            } else if (mat == 1) {
+                // Wet subterranean concrete floor with dark mirror puddles
+                float pud = smoothstep(0.46f, 0.62f, fbm3(p.xz * 0.65f + float2(2.1f, 0.8f)));
+                float grit = vnoise(p.xz * 6.5f);
+                albedo = mix(float3(0.16f, 0.16f, 0.15f) * (0.85f + 0.3f * grit), float3(0.05f, 0.06f, 0.06f), pud);
+                rough = mix(0.68f, 0.09f, pud);
+                metallic = pud * 0.25f;
+            } else if (mat == 2) {
+                // Dark painted structural steel conduits & bulkhead frame
+                float wear = fbm3(p.xy * 3.5f + p.z);
+                albedo = mix(float3(0.12f, 0.13f, 0.14f), float3(0.22f, 0.19f, 0.16f), wear * 0.45f);
+                rough = 0.44f;
+                metallic = 0.72f;
+            } else if (mat == 3) {
+                // Heavy bolted steel bulkhead door with industrial yellow-black hazard chevron stripe
+                float slide_x = u.bulkhead_open * 2.38f;
+                float2 dxy = p.xy - float2(slide_x, -0.18f);
+                float wear = fbm3(dxy * 4.2f);
+                albedo = mix(float3(0.18f, 0.20f, 0.21f), float3(0.11f, 0.12f, 0.12f), wear * 0.6f);
+                rough = 0.42f;
+                metallic = 0.68f;
+                // Diagonal yellow-black hazard stripe near bottom of bulkhead door
+                if (dxy.y < -1.04f && dxy.y > -1.36f && abs(dxy.x) < 1.16f) {
+                    float chev = step(0.5f, fract((dxy.x + dxy.y) * 3.8f));
+                    albedo = mix(float3(0.05f, 0.05f, 0.05f), float3(0.76f, 0.56f, 0.10f), chev);
+                    rough = 0.55f;
+                    metallic = 0.15f;
+                }
+                // Faint stenciled "09" painted plate plaque above locking wheel
+                if (dxy.y > 0.56f && dxy.y < 0.84f && abs(dxy.x) < 0.42f) {
+                    albedo = mix(albedo, float3(0.36f, 0.34f, 0.28f), 0.35f);
+                }
+            } else if (mat == 4) {
+                // Overhead sodium-vapor bulb emissive core
+                albedo = float3(1.0f, 0.85f, 0.55f);
+                emissive = lamp_col * 3.8f;
+                rough = 0.15f;
+            } else if (mat == 5) {
+                // Act III Obsidian Acoustic Monolith & counter-rotating metallic shutter rings with eerie crimson-amber rim catch
+                albedo = float3(0.11f, 0.10f, 0.11f);
+                rough = 0.20f;
+                metallic = 0.90f;
+                float rim_f = pow(1.0f - max(dot(n, v), 0.0f), 2.4f);
+                emissive = float3(1.15f, 0.26f, 0.08f) * rim_f * 0.95f * u.anomaly_intensity;
+            } else if (mat == 6) {
+                // Watching optical aperture iris lens pulsing with live 48kHz audio!
+                float pulse = 0.82f + 0.72f * max(u.rms_l, u.rms_r);
+                albedo = float3(0.2f, 0.05f, 0.02f);
+                emissive = float3(2.25f, 0.48f, 0.12f) * pulse * (0.55f + 0.95f * u.anomaly_intensity);
+                rough = 0.10f;
+            }
+
+            // Direct lighting from swaying overhead sodium lamp + far safety lamp + Act III monolith backlight
+            float3 l1 = lamp_pos - p;
+            float d1 = length(l1);
+            float3 l1dir = l1 / max(d1, 0.001f);
+            float ndl1 = max(dot(n, l1dir), 0.0f);
+            float att1 = 1.0f / (1.0f + d1 * d1 * 0.24f);
+            float3 h1 = normalize(l1dir + v);
+            float spec1 = pow(max(dot(n, h1), 0.0f), mix(8.0f, 72.0f, 1.0f - rough)) * (1.15f - rough);
+
+            float3 l2 = far_lamp - p;
+            float d2 = length(l2);
+            float3 l2dir = l2 / max(d2, 0.001f);
+            float ndl2 = max(dot(n, l2dir), 0.0f);
+            float att2 = 1.0f / (1.0f + d2 * d2 * 0.28f);
+            float3 h2 = normalize(l2dir + v);
+            float spec2 = pow(max(dot(n, h2), 0.0f), mix(8.0f, 64.0f, 1.0f - rough)) * (1.0f - rough);
+
+            float3 l3 = float3(0.0f, 0.04f, 15.6f) - p;
+            float d3 = length(l3);
+            float3 l3dir = l3 / max(d3, 0.001f);
+            float ndl3 = max(dot(n, l3dir), 0.0f);
+            float att3 = (1.0f / (1.0f + d3 * d3 * 0.16f)) * u.anomaly_intensity;
+            float3 mono_col = float3(1.35f, 0.24f, 0.09f) * (0.65f + 0.75f * u.rms_l);
+
+            // Simple 2-tap ambient occlusion along surface normal
+            float ao = clamp(0.45f + 0.55f * (map_station09(p + n * 0.18f, u).d / 0.18f), 0.22f, 1.0f);
+            float3 amb = float3(0.022f, 0.024f, 0.026f) * (0.35f + 0.65f * u.lamp_voltage) * ao;
+
+            float3 diff = albedo * (1.0f - metallic * 0.65f);
+            float3 f0 = mix(float3(0.04f), albedo, metallic);
+            col = amb * albedo
+                + (diff * ndl1 + f0 * spec1 * 1.45f) * lamp_col * att1 * 2.15f
+                + (diff * ndl2 + f0 * spec2 * 1.25f) * far_col * att2 * 1.35f
+                + (diff * ndl3 + f0 * pow(max(dot(n, normalize(l3dir + v)), 0.0f), 32.0f)) * mono_col * att3 * 2.25f
+                + emissive;
+
+            // Wet puddle mirror boost reflecting the swaying overhead sodium fixture
+            if (mat == 1 && rough < 0.22f) {
+                float3 refl = reflect(rd, n);
+                float align_l = pow(max(dot(refl, l1dir), 0.0f), 42.0f);
+                float align_m = pow(max(dot(refl, l3dir), 0.0f), 18.0f) * u.anomaly_intensity;
+                col += lamp_col * align_l * 1.65f * att1 + mono_col * align_m * 1.45f;
+            }
+
+            // Atmospheric subterranean fog (deep cold damp slate in tunnel, ink-black void behind open bulkhead!)
+            float fog = 1.0f - exp(-t_hit * t_hit * 0.0062f);
+            float3 fog_col = (p.z > 11.4f)
+                ? float3(0.008f, 0.003f, 0.003f)
+                : mix(float3(0.016f, 0.018f, 0.018f), float3(0.032f, 0.008f, 0.006f), u.anomaly_intensity * 0.75f);
+            col = mix(col, fog_col, clamp(fog, 0.0f, 0.92f));
+        }
+
+        // Add volumetric sodium dust cone & subtle Act III abyssal eye halo
+        col += lamp_col * vol_glow * 0.82f;
+        col += float3(1.15f, 0.22f, 0.08f) * abyss_glow * 0.34f;
+
+        // Act II Wireframe CAD architectural ghosting flickering over the sealed bulkhead!
+        if (u.cad_ghost > 0.02f) {
+            col += eval_cad_wireframe(uv, u.time_s, max(u.rms_l, u.rms_r)) * u.cad_ghost;
+        }
+
+        // Act I broadcast color-bar calibration transition (0.0..1.48s)
+        if (u.test_bars_mix > 0.005f) {
+            float roll_y = fract(uv.y + (1.0f - u.test_bars_mix) * 0.35f);
+            float3 bars = eval_test_bars(float2(uv.x, roll_y), u.time_s);
+            col = mix(col, bars, u.test_bars_mix);
+        }
+
+        // Violent analog static snow burst (Act IV head-switch snap & Act III dropouts)
+        if (u.static_burst > 0.02f) {
+            float sn = h21(float2(floor(uv.x * 260.0f), floor(uv.y * 180.0f)) + floor(u.time_s * 60.0f) * 19.7f);
+            float band = smoothstep(0.15f, 0.85f, vnoise(float2(uv.y * 14.0f, u.time_s * 28.0f)));
+            float3 snow_col = float3(sn * (0.65f + 0.55f * band)) * float3(1.0f, 0.92f, 0.82f);
+            col = mix(col, snow_col, clamp(u.static_burst * (0.72f + 0.45f * band), 0.0f, 0.98f));
+        }
+
+        // Diegetic in-tube PVM viewfinder corners & live REC dot (baked before CRT curvature!)
+        float2 px = uv * float2(u.pvm_w, u.pvm_h);
+        float m = 24.0f;
+        float arm = 18.0f;
+        float tl = (px.x >= m && px.x <= m + arm && abs(px.y - m) < 1.2f) || (px.y >= m && px.y <= m + arm && abs(px.x - m) < 1.2f);
+        float tr = (px.x <= u.pvm_w - m && px.x >= u.pvm_w - m - arm && abs(px.y - m) < 1.2f) || (px.y >= m && px.y <= m + arm && abs(px.x - (u.pvm_w - m)) < 1.2f);
+        float bl = (px.x >= m && px.x <= m + arm && abs(px.y - (u.pvm_h - m)) < 1.2f) || (px.y <= u.pvm_h - m && px.y >= u.pvm_h - m - arm && abs(px.x - m) < 1.2f);
+        float br = (px.x <= u.pvm_w - m && px.x >= u.pvm_w - m - arm && abs(px.y - (u.pvm_h - m)) < 1.2f) || (px.y <= u.pvm_h - m && px.y >= u.pvm_h - m - arm && abs(px.x - (u.pvm_w - m)) < 1.2f);
+        if (tl || tr || bl || br) {
+            col = mix(col, float3(0.95f, 0.72f, 0.34f), 0.55f);
+        }
+
+        // Pulsing ruby-red REC tally dot cleanly inside top-left viewfinder bracket of PVM tube
+        float rec_d = length(px - float2(52.0f, 44.0f));
+        float rec_blink = 0.5f + 0.5f * sin(u.time_s * 5.2f);
+        if (rec_d < 11.0f && u.crt_collapse < 0.05f) {
+            float core = 1.0f - smoothstep(4.2f, 5.5f, rec_d);
+            float halo = exp(-rec_d * rec_d / 28.0f) * 0.45f;
+            col += float3(1.45f, 0.12f, 0.08f) * (core + halo) * (0.45f + 0.55f * rec_blink);
+        }
+
+        // Diegetic live carrier waveform trace in bottom-right corner of PVM tube
+        if (px.x > 576.0f && px.x < 744.0f && px.y > 466.0f && px.y < 514.0f && u.crt_collapse < 0.05f) {
+            float sx = (px.x - 576.0f) / 168.0f;
+            float sy = (px.y - 490.0f) / 22.0f;
+            float w = sin(sx * 24.0f + u.time_s * 16.0f) * (0.14f + 0.72f * u.rms_l)
+                    + 0.35f * cos(sx * 51.0f - u.time_s * 27.0f) * u.rms_r;
+            float tr_line = 1.0f - smoothstep(0.06f, 0.16f, abs(sy - w));
+            float base_line = 1.0f - smoothstep(0.03f, 0.08f, abs(sy));
+            float3 tr_col = (u.act_index >= 1.5f) ? float3(1.15f, 0.28f, 0.14f) : float3(0.95f, 0.68f, 0.24f);
+            col += tr_col * (tr_line * 0.85f + base_line * 0.14f);
+        }
+    }
+
+    // Real temporal phosphor persistence ping-pong blend (warm tube decay trail!)
+    float3 prev = (u.persist_reset > 0.5f) ? col : float3(prev_buf[idx].rgb);
+    float decay = (u.act_index >= 2.5f) ? 0.58f : (0.28f + 0.18f * u.chroma_bleed);
+    float3 out_hdr = max(col, prev * decay) * 0.78f + col * 0.22f;
+    if (u.crt_collapse > 0.01f) {
+        // Final CRT power-off beam collapse: vertical squeeze to white line -> central dot -> dark!
+        float c = u.crt_collapse;
+        float v_band = max(0.006f, (1.0f - clamp(c * 1.45f, 0.0f, 1.0f)) * 0.5f);
+        float h_band = max(0.012f, (1.0f - clamp((c - 0.52f) * 2.1f, 0.0f, 1.0f)) * 0.5f);
+        float in_y = 1.0f - smoothstep(v_band * 0.7f, v_band, abs(uv.y - 0.5f));
+        float in_x = 1.0f - smoothstep(h_band * 0.7f, h_band, abs(uv.x - 0.5f));
+        float flash = exp(-pow(abs(uv.y - 0.5f) / max(v_band * 0.55f, 0.004f), 2.0f)) * in_x * (1.0f - smoothstep(0.78f, 0.99f, c));
+        out_hdr = out_hdr * in_y * in_x + float3(1.45f, 1.28f, 1.05f) * flash * 1.35f;
+    }
+
+    next_buf[idx] = half4(half3(out_hdr), half(1.0f));
+}
+
+// ============================================================================
+// PASS 2: FULL 1983 MACHINED LABORATORY CONSOLE HARDWARE CHASSIS + CURVED CRT
+// ============================================================================
+
+static inline float3 aces_film(float3 x) {
+    float a = 2.51f;
+    float b = 0.03f;
+    float c = 2.43f;
+    float d = 0.59f;
+    float e = 0.14f;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0f, 1.0f);
+}
+
+static inline float3 sample_pvm_hdr(device const half4* pvm_buf, float2 uv, uint pw, uint ph) {
+    float2 cl = clamp(uv, float2(0.001f), float2(0.999f));
+    float2 fp = cl * float2(float(pw - 1u), float(ph - 1u));
+    uint2 p0 = uint2(fp);
+    uint2 p1 = min(p0 + uint2(1u, 1u), uint2(pw - 1u, ph - 1u));
+    float2 f = fract(fp);
+    float3 c00 = float3(pvm_buf[p0.y * pw + p0.x].rgb);
+    float3 c10 = float3(pvm_buf[p0.y * pw + p1.x].rgb);
+    float3 c01 = float3(pvm_buf[p1.y * pw + p0.x].rgb);
+    float3 c11 = float3(pvm_buf[p1.y * pw + p1.x].rgb);
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+static inline float3 draw_screw(float3 bg, float2 px, float2 c, float r, float slot_ang) {
+    float2 d = px - c;
+    float dist = length(d);
+    if (dist > r + 4.0f) return bg;
+    // Soft cast shadow down-right
+    float sh = 1.0f - smoothstep(r * 0.7f, r + 3.0f, length(d - float2(1.4f, 1.8f)));
+    bg *= (1.0f - 0.55f * sh);
+    if (dist > r) return bg;
+    // Dark recessed rim
+    float rim = smoothstep(r - 1.4f, r, dist);
+    float2 n = d / max(r, 1.0f);
+    float lit = clamp(0.48f - 0.36f * n.x - 0.42f * n.y, 0.14f, 0.95f);
+    float3 metal = float3(0.32f, 0.33f, 0.31f) * lit + float3(0.09f) * pow(max(0.0f, -n.x * 0.6f - n.y * 0.8f), 3.0f);
+    float2 sr = rot2(d, slot_ang);
+    float slot = (abs(sr.y) < 1.15f && abs(sr.x) < r * 0.78f) ? 1.0f : 0.0f;
+    metal = mix(metal, float3(0.03f, 0.03f, 0.03f), slot);
+    return mix(metal, float3(0.04f, 0.04f, 0.04f), rim * 0.8f);
+}
+
+static inline float3 draw_jewel_lamp(float3 bg, float2 px, float2 c, float r, float3 lit_col, float level) {
+    float2 d = px - c;
+    float dist = length(d);
+    if (dist > r * 4.5f) return bg;
+    // Tungsten glow spill onto surrounding anodized aluminum chassis
+    bg += lit_col * exp(-dist * dist / (r * r * 5.2f)) * level * 0.42f;
+    if (dist > r + 3.0f) return bg;
+    // Machined chrome mounting bezel ring
+    if (dist > r) {
+        float2 n = d / max(dist, 1.0f);
+        float b_lit = clamp(0.45f - 0.35f * n.x - 0.40f * n.y, 0.12f, 0.92f);
+        float edge = 1.0f - smoothstep(r + 1.8f, r + 3.0f, dist);
+        return mix(bg, float3(0.36f, 0.37f, 0.35f) * b_lit, edge);
+    }
+    float2 n = d / max(r, 1.0f);
+    float dome = sqrt(max(0.0f, 1.0f - dot(n, n)));
+    float3 dark_glass = lit_col * 0.12f + float3(0.03f);
+    float3 bright_glass = lit_col * (0.55f + 0.95f * dome) + float3(0.35f) * pow(dome, 4.0f);
+    float3 col = mix(dark_glass, bright_glass, clamp(level, 0.0f, 1.0f));
+    // Upper-left crisp glass specular glint
+    float glint = exp(-pow(length(n - float2(-0.32f, -0.35f)) / 0.24f, 2.0f));
+    col += float3(0.75f) * glint * (0.25f + 0.55f * level);
+    return col;
+}
+
+static inline float3 draw_nab_reel(float3 bg, float2 px, float2 c, float outer_r, float angle, float pack_r_norm, float voltage) {
+    float2 d = px - c;
+    float r = length(d);
+    if (r > outer_r + 10.0f) return bg;
+
+    // Soft recessed drop shadow onto dark reel bay well
+    float sh = 1.0f - smoothstep(outer_r - 2.0f, outer_r + 9.0f, length(d - float2(4.0f, 6.0f)));
+    bg *= (1.0f - 0.62f * sh);
+    if (r > outer_r) return bg;
+
+    float rn = r / outer_r;
+    float2 dr = rot2(d, angle);
+    float ang = atan2(dr.y, dr.x);
+
+    // 3 authentic kidney-shaped NAB radial flange cutouts!
+    float sector = fract((ang + 3.14159265f) / 2.0943951f) - 0.5f; // 3 spokes (120 deg)
+    float spoke_ang = abs(sector) * 2.0943951f;
+    bool in_cutout = (rn > 0.38f && rn < 0.84f && spoke_ang < 0.66f);
+
+    // Brown iron-oxide wound magnetic tape pack visible inside cutouts
+    float3 tape_col = float3(0.028f, 0.030f, 0.028f); // dark recessed backplate when empty
+    if (rn < pack_r_norm) {
+        float rings = 0.88f + 0.12f * sin(r * 1.9f);
+        float top_lit = clamp(0.72f - 0.28f * (d.y / outer_r), 0.35f, 1.05f);
+        tape_col = float3(0.19f, 0.105f, 0.068f) * rings * top_lit * (0.45f + 0.55f * voltage);
+        // Subtle glossy sheen across magnetic oxide edge
+        if (abs(rn - pack_r_norm) < 0.025f) tape_col *= 1.35f;
+    }
+
+    if (in_cutout) {
+        // Beveled cutout inner rim shadow
+        float rim_a = smoothstep(0.58f, 0.66f, spoke_ang);
+        float rim_r = max(smoothstep(0.42f, 0.38f, rn), smoothstep(0.80f, 0.84f, rn));
+        return tape_col * (1.0f - 0.45f * max(rim_a, rim_r));
+    }
+
+    // Brushed machined anodized aluminum 10.5" NAB reel flange with conical anisotropic sheen
+    float aniso = 0.5f + 0.5f * cos((atan2(d.y, d.x) + 0.85f) * 2.0f);
+    float fine_lathe = 0.94f + 0.06f * sin(r * 2.4f);
+    float top_grad = clamp(0.68f - 0.24f * (d.y / outer_r) - 0.18f * (d.x / outer_r), 0.32f, 1.05f);
+    float3 alum = (float3(0.38f, 0.39f, 0.37f) + float3(0.18f, 0.17f, 0.15f) * aniso) * fine_lathe * top_grad * (0.42f + 0.58f * voltage);
+
+    // Outer chamfered flange rim highlight & dark edge
+    if (rn > 0.94f) alum *= mix(1.22f, 0.42f, smoothstep(0.94f, 1.0f, rn));
+    // Inner recessed dark steel NAB hub ring (rn < 0.31)
+    if (rn < 0.31f) {
+        float hub_lit = clamp(0.55f - 0.30f * (d.y / (outer_r * 0.31f)), 0.22f, 0.95f);
+        alum = float3(0.12f, 0.13f, 0.125f) * hub_lit;
+        // 3 NAB locking prongs
+        if (rn > 0.16f && rn < 0.26f && spoke_ang < 0.14f) {
+            alum = float3(0.03f, 0.03f, 0.03f);
+        }
+        // Central machined chrome spindle cap
+        if (rn < 0.13f) {
+            alum = float3(0.48f, 0.49f, 0.46f) * (0.65f + 0.35f * aniso);
+        }
+    }
+    return alum;
+}
+
+static inline float3 draw_vu_meter(
+    float3 bg,
+    float2 px,
+    float2 origin,
+    float2 sz,
+    float needle_ang,
+    float peak_led,
+    float voltage
+) {
+    float2 p = px - origin;
+    if (p.x < -6.0f || p.y < -6.0f || p.x > sz.x + 6.0f || p.y > sz.y + 6.0f) return bg;
+
+    float2 ctr = sz * 0.5f;
+    float d_frame = sd_rbox2(p - ctr, ctr, 7.0f);
+    if (d_frame > 3.0f) return bg;
+
+    // Outer cast-Bakelite beveled meter bezel
+    float d_inner = sd_rbox2(p - ctr, ctr - float2(8.0f, 8.0f), 4.0f);
+    if (d_inner > 0.0f) {
+        float bevel = clamp(0.24f - 0.12f * ((p.y - ctr.y) / ctr.y) - 0.08f * ((p.x - ctr.x) / ctr.x), 0.06f, 0.36f);
+        float3 bez = float3(bevel * 0.85f, bevel * 0.86f, bevel * 0.82f);
+        if (d_inner < 2.2f) bez *= 0.45f;
+        return mix(bez, bg, smoothstep(0.0f, 1.5f, d_frame));
+    }
+
+    // Inside warm backlit aged-parchment VU face!
+    float2 u = p / sz;
+    // Twin overhead incandescent warm tungsten bulbs lighting the parchment face from top corners
+    float bulb_l = exp(-dot(u - float2(0.22f, 0.14f), u - float2(0.22f, 0.14f)) * 4.2f);
+    float bulb_r = exp(-dot(u - float2(0.78f, 0.14f), u - float2(0.78f, 0.14f)) * 4.2f);
+    float tung = (0.38f + 0.72f * (bulb_l + bulb_r)) * (0.20f + 0.85f * voltage);
+
+    float3 parchment = float3(0.95f, 0.81f, 0.53f) * tung;
+    // Recessed bezel inner shadow around meter edges
+    float edge_ao = smoothstep(0.0f, 12.0f, -d_inner);
+    parchment *= (0.48f + 0.52f * edge_ao);
+    // Subtle aged paper fiber grain
+    parchment *= (0.97f + 0.03f * vnoise(p * 0.45f));
+
+    // Calibrated VU scale arc & graduation ticks pivoted below bottom center
+    float2 pivot = float2(sz.x * 0.5f, sz.y + 18.0f);
+    float2 q = p - pivot;
+    float rq = length(q);
+    float aq = atan2(q.x, -q.y); // 0 = straight up, -0.74 = left (-20dB), +0.74 = right (+3dB)
+    float arc_r = sz.y * 0.86f;
+
+    if (aq >= -0.76f && aq <= 0.76f) {
+        bool red_zone = (aq >= 0.28f); // 0 dB to +3 dB crimson redline zone!
+        float3 ink = red_zone ? float3(0.74f, 0.09f, 0.07f) : float3(0.11f, 0.10f, 0.09f);
+        float arc_w = red_zone ? 2.4f : 1.35f;
+        float on_arc = 1.0f - smoothstep(arc_w * 0.5f, arc_w * 0.5f + 1.0f, abs(rq - arc_r));
+        parchment = mix(parchment, ink, on_arc * 0.92f);
+
+        // Secondary thin lower reference arc
+        float sub_arc = 1.0f - smoothstep(0.4f, 1.2f, abs(rq - (arc_r - 10.0f)));
+        parchment = mix(parchment, float3(0.18f, 0.16f, 0.13f), sub_arc * 0.55f);
+
+        // Radial dB tick marks (11 major + minor ticks)
+        float t_norm = (aq + 0.74f) / 1.48f;
+        float tick_f = abs(fract(t_norm * 10.0f + 0.5f) - 0.5f) * 1.48f / 10.0f * rq;
+        if (rq >= arc_r - 1.0f && rq <= arc_r + 9.0f) {
+            float on_tick = 1.0f - smoothstep(0.55f, 1.35f, tick_f);
+            parchment = mix(parchment, ink, on_tick * 0.90f);
+        }
+    }
+
+    // Physical black ballistic needle + realistic offset cast shadow on parchment!
+    float2 n_dir = float2(sin(needle_ang), -cos(needle_ang));
+    float2 tip = pivot + n_dir * (arc_r + 3.5f);
+    float2 base_pt = pivot + n_dir * 26.0f;
+
+    float d_sh = sd_seg2(p - float2(3.2f, 3.0f), base_pt, tip);
+    parchment *= (1.0f - 0.36f * (1.0f - smoothstep(0.6f, 2.8f, d_sh)));
+
+    float d_ndl = sd_seg2(p, base_pt, tip);
+    float ndl_w = mix(1.45f, 0.72f, clamp((rq - 28.0f) / arc_r, 0.0f, 1.0f));
+    float on_ndl = 1.0f - smoothstep(ndl_w, ndl_w + 0.85f, d_ndl);
+    float3 ndl_col = (needle_ang > 0.28f) ? float3(0.32f, 0.04f, 0.03f) : float3(0.06f, 0.06f, 0.06f);
+    parchment = mix(parchment, ndl_col, on_ndl);
+
+    // Matte-black semicircular pivot cover cap at bottom center of meter window
+    float cap_d = length(p - float2(sz.x * 0.5f, sz.y - 2.0f));
+    if (cap_d < 22.0f) {
+        float cap_m = 1.0f - smoothstep(20.5f, 22.0f, cap_d);
+        parchment = mix(parchment, float3(0.06f, 0.06f, 0.06f), cap_m);
+    }
+
+    // Glowing ruby-red +3dB PEAK jewel LED in upper-right corner of meter face
+    parchment = draw_jewel_lamp(parchment, p, float2(sz.x - 20.0f, 20.0f), 4.8f, float3(1.45f, 0.14f, 0.08f), peak_led);
+
+    // Diagonal curved meter glass specular reflection
+    float glare = exp(-pow((u.x * 0.65f + u.y - 0.42f) / 0.11f, 2.0f)) * 0.10f;
+    parchment += float3(0.95f, 0.90f, 0.82f) * glare;
+    return parchment;
+}
+
+static inline float3 draw_rotary_dial(float3 bg, float2 px, float2 c, float r, float angle_rad, float norm_val, float voltage) {
+    float2 d = px - c;
+    float dist = length(d);
+    if (dist > r + 18.0f) return bg;
+
+    // Engraved 270-degree radial graduation tick arc around the aluminum knob
+    if (dist >= r + 4.5f && dist <= r + 13.5f) {
+        float a = atan2(d.x, -d.y); // 0 = straight up, -2.356 .. +2.356
+        if (a >= -2.42f && a <= 2.42f) {
+            float u = (a + 2.3561945f) / 4.712389f;
+            float tf = abs(fract(u * 12.0f + 0.5f) - 0.5f) * (4.712389f / 12.0f) * dist;
+            float major = (abs(fract(u * 4.0f + 0.5f) - 0.5f) < 0.08f) ? 1.0f : 0.0f;
+            float t_len = mix(r + 9.2f, r + 12.2f, major);
+            if (dist <= t_len) {
+                float on_t = 1.0f - smoothstep(0.55f, 1.35f, tf);
+                float3 t_col = (u <= norm_val + 0.02f)
+                    ? float3(0.95f, 0.64f, 0.22f) * (0.45f + 0.55f * voltage)
+                    : float3(0.36f, 0.37f, 0.35f);
+                bg = mix(bg, t_col, on_t * 0.88f);
+            }
+        }
+    }
+
+    // Soft cast shadow down-right beneath cylindrical machined aluminum knob
+    float sh_d = length(d - float2(4.5f, 6.5f));
+    float sh = 1.0f - smoothstep(r * 0.72f, r + 9.5f, sh_d);
+    bg *= (1.0f - 0.64f * sh);
+    if (dist > r + 0.8f) return bg;
+
+    float aa = 1.0f - smoothstep(r - 0.8f, r + 0.8f, dist);
+    float ang = atan2(d.y, d.x);
+    float2 n = d / max(r, 1.0f);
+
+    float3 knob = float3(0.0f);
+    if (dist > r * 0.76f) {
+        // 36-flute machined knurled outer aluminum skirt catching overhead directional light!
+        float flute = 0.5f + 0.5f * cos((ang - angle_rad) * 36.0f);
+        float dir_lit = clamp(0.52f - 0.34f * n.x - 0.42f * n.y, 0.12f, 0.98f);
+        float3 base_k = float3(0.24f, 0.25f, 0.24f) + float3(0.20f, 0.20f, 0.19f) * flute;
+        knob = base_k * dir_lit * (0.48f + 0.52f * voltage);
+    } else if (dist > r * 0.70f) {
+        // Recessed chamfer groove ring
+        knob = float3(0.05f, 0.055f, 0.052f);
+    } else {
+        // Conical brushed anodized aluminum top cap with authentic metallic radial sheen
+        float aniso = 0.5f + 0.5f * cos((ang + 0.92f) * 2.0f);
+        float cap_lit = clamp(0.62f - 0.24f * n.x - 0.30f * n.y, 0.24f, 1.05f);
+        float lathe = 0.95f + 0.05f * sin(dist * 2.6f);
+        knob = (float3(0.32f, 0.33f, 0.31f) + float3(0.22f, 0.21f, 0.19f) * aniso) * cap_lit * lathe * (0.48f + 0.52f * voltage);
+    }
+
+    // High-contrast engraved cream/amber enamel indicator slot pointing at exact angle_rad
+    float2 p_dir = float2(sin(angle_rad), -cos(angle_rad));
+    float d_ptr = sd_seg2(d, p_dir * (r * 0.24f), p_dir * (r * 0.68f));
+    float on_ptr = 1.0f - smoothstep(1.35f, 2.25f, d_ptr);
+    float3 ptr_col = float3(0.98f, 0.80f, 0.42f) * (0.50f + 0.55f * voltage);
+    knob = mix(knob, ptr_col, on_ptr);
+
+    return mix(bg, knob, aa);
+}
+
+static inline float3 draw_bakelite_toggle(
+    float3 bg,
+    float2 px,
+    float2 c,
+    bool is_on,
+    bool guarded,
+    float3 led_col,
+    float voltage
+) {
+    float2 d = px - c;
+    if (abs(d.x) > 38.0f || abs(d.y) > 54.0f) return bg;
+
+    // Recessed dark steel switch mounting plate
+    float d_plate = sd_rbox2(d, float2(26.0f, 36.0f), 4.0f);
+    if (d_plate < 1.0f) {
+        float p_edge = 1.0f - smoothstep(-1.0f, 1.0f, d_plate);
+        float3 plate = float3(0.068f, 0.072f, 0.070f) * (0.92f - 0.12f * (d.y / 36.0f));
+        if (d_plate > -2.0f) plate *= 0.55f;
+        bg = mix(bg, plate, p_edge);
+    }
+
+    // Indicator jewel lamp directly above switch plate
+    bg = draw_jewel_lamp(bg, px, c + float2(0.0f, -42.0f), 5.0f, led_col, (is_on ? 1.0f : 0.04f) * (0.25f + 0.75f * voltage));
+
+    // Guarded steel safety rails flanking the toggle (DEGAUSS / OVERRIDE)
+    if (guarded) {
+        float rail_l = sd_rbox2(d - float2(-19.0f, 0.0f), float2(3.2f, 27.0f), 1.5f);
+        float rail_r = sd_rbox2(d - float2(19.0f, 0.0f), float2(3.2f, 27.0f), 1.5f);
+        float rail = min(rail_l, rail_r);
+        if (rail < 1.0f) {
+            float rm = 1.0f - smoothstep(-0.6f, 1.0f, rail);
+            float3 rcol = float3(0.30f, 0.24f, 0.18f) * (0.75f - 0.25f * (d.y / 27.0f));
+            bg = mix(bg, rcol, rm);
+        }
+    }
+
+    // Machined hexagonal chrome mounting nut & threaded bushing
+    float2 q = abs(d);
+    float hex_d = max(q.x * 0.866025f + q.y * 0.5f, q.y) - 12.0f;
+    if (hex_d < 1.2f) {
+        float hm = 1.0f - smoothstep(-0.6f, 1.2f, hex_d);
+        float h_lit = clamp(0.55f - 0.28f * (d.x / 12.0f) - 0.32f * (d.y / 12.0f), 0.18f, 0.96f);
+        bg = mix(bg, float3(0.46f, 0.47f, 0.44f) * h_lit, hm);
+    }
+    if (length(d) < 7.2f) {
+        bg = mix(bg, float3(0.05f, 0.05f, 0.05f), 1.0f - smoothstep(6.2f, 7.2f, length(d)));
+    }
+
+    // 3D Tapered Chrome/Bakelite Bat Handle tilted UP (ON) or DOWN (OFF) with cast shadow!
+    float tip_y = is_on ? -22.0f : 22.0f;
+    float2 base_p = float2(0.0f, 0.0f);
+    float2 tip_p = float2(0.0f, tip_y);
+
+    float d_bsh = sd_seg2(d - float2(4.0f, 5.0f), base_p, tip_p);
+    bg *= (1.0f - 0.52f * (1.0f - smoothstep(3.0f, 9.5f, d_bsh)));
+
+    float d_bat = sd_seg2(d, base_p, tip_p);
+    float frac_len = clamp(abs(d.y) / 22.0f, 0.0f, 1.0f);
+    float bat_r = mix(4.2f, 6.8f, frac_len);
+    if (d_bat < bat_r + 1.0f) {
+        float bm = 1.0f - smoothstep(bat_r - 0.8f, bat_r + 0.8f, d_bat);
+        float cyl = clamp(1.0f - abs(d.x) / max(bat_r, 1.0f), 0.0f, 1.0f);
+        float spec = pow(cyl, 3.0f);
+        float3 bat_col = is_on
+            ? float3(0.52f, 0.46f, 0.38f) * (0.45f + 0.55f * cyl) + float3(0.32f) * spec
+            : float3(0.28f, 0.29f, 0.28f) * (0.40f + 0.55f * cyl) + float3(0.18f) * spec;
+        bg = mix(bg, bat_col, bm);
+    }
+    return bg;
+}
+
+static inline float3 draw_mech_key(float3 bg, float2 px, float2 origin, float2 sz, bool active, float3 accent, float voltage) {
+    float2 p = px - origin;
+    if (p.x < -3.0f || p.y < -3.0f || p.x > sz.x + 3.0f || p.y > sz.y + 3.0f) return bg;
+    float2 ctr = sz * 0.5f;
+    // Recessed dark key well
+    float d_well = sd_rbox2(p - ctr, ctr + float2(2.0f, 2.0f), 3.0f);
+    if (d_well < 0.0f) bg = float3(0.024f, 0.026f, 0.025f);
+
+    float d_cap = sd_rbox2(p - ctr, ctr - float2(1.0f, 1.0f), 2.5f);
+    if (d_cap < 0.8f) {
+        float m = 1.0f - smoothstep(-0.6f, 0.8f, d_cap);
+        float y_grad = clamp(1.0f - (p.y / sz.y), 0.0f, 1.0f);
+        float3 cap = active
+            ? mix(accent * 0.26f, accent * 0.48f, y_grad) * (0.35f + 0.72f * voltage)
+            : mix(float3(0.095f, 0.100f, 0.096f), float3(0.155f, 0.162f, 0.154f), y_grad);
+        // Machined chamfered bevel top highlight & bottom shadow
+        if (p.y < 3.0f) cap *= 1.28f;
+        if (p.y > sz.y - 3.5f) cap *= 0.56f;
+        // Backlit hairline border when active
+        if (active && d_cap > -2.2f) cap = mix(cap, accent * (0.55f + 0.55f * voltage), 0.78f);
+        // Embedded 3px glowing status LED strip at top-left of keycap
+        if (p.x > 6.0f && p.x < 20.0f && p.y > 4.0f && p.y < 6.5f) {
+            cap = active ? accent * (0.85f + 0.45f * voltage) : float3(0.16f, 0.16f, 0.15f);
+        }
+        bg = mix(bg, cap, m);
+    }
+    return bg;
+}
+
+kernel void render_hardware_console(
+    constant SignalUniforms& u [[buffer(0)]],
+    device const half4* pvm_hdr [[buffer(1)]],
+    device uchar4* out_bgra [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint cw = uint(u.console_w);
+    uint ch = uint(u.console_h);
+    if (gid.x >= cw || gid.y >= ch) return;
+
+    float2 px = float2(gid) + 0.5f;
+    float2 dims = float2(u.console_w, u.console_h);
+    float2 uv = px / dims;
+
+    // 1. Brushed gunmetal & warm-anodized 1983 laboratory rack chassis
+    float brush = 0.965f + 0.035f * sin(px.y * 1.65f + vnoise(float2(px.x * 0.04f, px.y * 0.55f)) * 4.0f);
+    float grain = (h21(px * 0.75f) - 0.5f) * 0.014f;
+    float bunker_lit = clamp(0.86f - 0.26f * uv.y - 0.16f * uv.x, 0.42f, 1.05f) * (0.48f + 0.52f * u.lamp_voltage);
+    float3 col = float3(0.125f, 0.130f, 0.124f) * brush * bunker_lit + grain;
+
+    // Subtle darker charcoal rack-module faceplates + recessed horizontal/vertical seam grooves
+    if (px.y < 38.0f) {
+        col *= 0.84f;
+    }
+    // Recessed machined panel seam lines
+    float seam_h0 = abs(px.y - 38.0f);
+    float seam_v0 = (px.y > 38.0f) ? abs(px.x - 808.0f) : 99.0f;
+    float seam_r1 = (px.x > 808.0f) ? abs(px.y - 285.0f) : 99.0f;
+    float seam_r2 = (px.x > 808.0f) ? abs(px.y - 443.0f) : 99.0f;
+    float seam_r3 = (px.x > 808.0f) ? abs(px.y - 603.0f) : 99.0f;
+    float seam_l1 = (px.x < 808.0f) ? abs(px.y - 593.0f) : 99.0f;
+    float seam_d = min(min(seam_h0, seam_v0), min(min(seam_r1, seam_r2), min(seam_r3, seam_l1)));
+    if (seam_d < 2.2f) {
+        col *= mix(0.24f, 1.0f, smoothstep(0.6f, 2.2f, seam_d));
+    } else if (seam_d < 3.4f) {
+        col *= 1.14f; // anodized bevel catchlight
+    }
+
+    // 2. Top Header Recessed VFD Frequency Window (x: 760..1026, y: 6..32) + 3 Tungsten Status Lamps
+    float d_vfd = sd_rbox2(px - float2(893.0f, 19.0f), float2(133.0f, 13.0f), 3.0f);
+    if (d_vfd < 1.5f) {
+        float m = 1.0f - smoothstep(-0.5f, 1.2f, d_vfd);
+        float grid = 0.88f + 0.12f * sin(px.x * 3.14f) * sin(px.y * 3.14f);
+        float3 vfd_bg = float3(0.022f, 0.026f, 0.020f) * grid;
+        if (d_vfd > -2.0f) vfd_bg *= 0.45f;
+        col = mix(col, vfd_bg, m);
+    }
+    col = draw_jewel_lamp(col, px, float2(1056.0f, 19.0f), 5.5f, float3(1.15f, 0.72f, 0.24f), u.lamp_power);
+    col = draw_jewel_lamp(col, px, float2(1134.0f, 19.0f), 5.5f, float3(1.20f, 0.62f, 0.16f), u.lamp_lock);
+    col = draw_jewel_lamp(col, px, float2(1214.0f, 19.0f), 5.5f, float3(1.45f, 0.16f, 0.10f), u.lamp_carrier);
+
+    // 3. Recessed Curved Sony PVM-14M2U Broadcast Monitor (outer: 20..800 x 48..588, screen: 38..782 x 66..570)
+    float2 pvm_ctr = float2(410.0f, 318.0f);
+    float d_pvm_outer = sd_rbox2(px - pvm_ctr, float2(390.0f, 270.0f), 10.0f);
+    float d_pvm_screen = sd_rbox2(px - pvm_ctr, float2(372.0f, 252.0f), 18.0f);
+
+    // Dynamic CRT-to-bezel bounce glow! Samples the CRT's live act mood & edge radiance
+    float3 bounce_tint = mix(
+        float3(0.95f, 0.56f, 0.18f),
+        float3(1.10f, 0.18f, 0.09f),
+        u.anomaly_intensity
+    );
+    float bounce_str = (u.tog_monitor > 0.5f)
+        ? ((u.act_index >= 2.5f) ? (0.14f * u.burnin_glow + 0.55f * u.static_burst) : (0.34f + 0.36f * u.rms_l)) * (1.0f - u.crt_collapse)
+        : 0.0f;
+    if (d_pvm_screen > 0.0f && d_pvm_outer < 36.0f) {
+        float spill = exp(-d_pvm_screen / 24.0f) * bounce_str;
+        col += bounce_tint * spill * 0.32f;
+    }
+
+    if (d_pvm_outer < 2.0f) {
+        if (d_pvm_screen > 0.0f) {
+            // Heavy cast-iron stepped PVM-14M2U recessed bezel catching CRT bounce light!
+            float om = 1.0f - smoothstep(0.0f, 2.0f, d_pvm_outer);
+            float step_slope = clamp(d_pvm_screen / 18.0f, 0.0f, 1.0f);
+            float2 n_bez = normalize(px - pvm_ctr + 1e-4f);
+            float dir_sh = clamp(0.20f - 0.08f * n_bez.x - 0.10f * n_bez.y, 0.05f, 0.30f);
+            float3 bez = float3(dir_sh * 0.92f, dir_sh * 0.94f, dir_sh * 0.90f) * (0.45f + 0.55f * step_slope);
+            // Inner CRT bounce illumination washing across the sloped cast-iron bezel!
+            float inner_wash = exp(-d_pvm_screen / 11.0f) * bounce_str;
+            bez += bounce_tint * inner_wash * 0.58f;
+            if (d_pvm_screen < 3.0f) bez *= 0.42f;
+            col = mix(col, bez, om);
+        } else {
+            // INSIDE THE CURVED TRINITRON CRT GLASS APERTURE!
+            float2 s_uv = (px - float2(38.0f, 66.0f)) / float2(744.0f, 504.0f);
+            // Physical Trinitron barrel glass curvature
+            float2 cc = s_uv - 0.5f;
+            float r2 = dot(cc, cc);
+            float2 c_uv = cc * (1.0f + 0.095f * r2) + 0.5f;
+
+            // Interactive DEGAUSS magnetic pincushion & chromatic wobble!
+            float deg_split = 0.0f;
+            if (u.degauss_timer > 0.01f) {
+                float decay = u.degauss_timer / 1.85f;
+                float wave = sin(length(cc) * 28.0f - u.time_s * 34.0f) * decay * decay;
+                c_uv += normalize(cc + 1e-4f) * wave * 0.032f;
+                deg_split = decay * 0.016f;
+            }
+
+            // Genuine VHS bottom-8-scanline head-switching tear!
+            float track_total = clamp(u.tracking_err + abs(u.dial_tracking) * 0.65f, 0.0f, 1.0f);
+            float head_switch = smoothstep(0.968f, 0.986f, c_uv.y);
+            float hs_shift = head_switch * (0.045f + 0.065f * track_total) * (0.5f + 0.5f * sin(c_uv.y * 220.0f + u.time_s * 42.0f));
+            c_uv.x += hs_shift;
+
+            // Audio-coupled horizontal VHS sync wobble & tracking tear bands
+            float tear_band = exp(-pow((c_uv.y - fract(u.time_s * 0.38f + u.dial_tracking * 0.5f)) / 0.032f, 2.0f));
+            float h_wobble = (sin(c_uv.y * 95.0f + u.time_s * 36.0f) * 0.0022f + tear_band * 0.016f * track_total)
+                           * (0.35f + 1.45f * max(u.rms_l, track_total));
+            c_uv.x += h_wobble;
+
+            uint pw = uint(u.pvm_w);
+            uint ph = uint(u.pvm_h);
+            // YIQ horizontal chroma smear & azimuth convergence split
+            float ca = (0.0014f + 0.0065f * u.chroma_bleed + abs(u.dial_azimuth) * 0.0045f + deg_split);
+            float3 crt_hdr;
+            crt_hdr.r = sample_pvm_hdr(pvm_hdr, c_uv + float2(ca, 0.0f), pw, ph).r;
+            crt_hdr.g = sample_pvm_hdr(pvm_hdr, c_uv, pw, ph).g;
+            crt_hdr.b = sample_pvm_hdr(pvm_hdr, c_uv - float2(ca, 0.0f), pw, ph).b;
+
+            // Magnetic oxide dropout streaks (crisp white/black horizontal VHS dashes)
+            float row_id = floor(c_uv.y * 252.0f);
+            float drop_seed = h21(float2(row_id, floor(u.time_s * 30.0f)));
+            if (drop_seed > (0.996f - 0.022f * track_total) && u.act_index < 2.5f) {
+                float seg_x = h21(float2(row_id * 3.7f, floor(u.time_s * 30.0f) + 11.0f));
+                if (abs(c_uv.x - seg_x) < 0.09f) {
+                    crt_hdr = mix(crt_hdr, float3(1.25f, 1.18f, 1.05f), 0.72f);
+                }
+            }
+            // Head-switching white edge glint
+            if (head_switch > 0.15f && head_switch < 0.55f) {
+                crt_hdr += float3(0.28f, 0.24f, 0.18f) * h21(float2(px.x, floor(u.time_s * 60.0f)));
+            }
+
+            // Trinitron RGB vertical aperture grille + horizontal scanlines
+            float scan = 0.84f + 0.16f * cos(s_uv.y * 504.0f * 3.14159265f);
+            int triad = int(gid.x) % 3;
+            float3 mask_rgb = (triad == 0) ? float3(1.06f, 0.94f, 0.94f)
+                            : (triad == 1) ? float3(0.94f, 1.06f, 0.94f)
+                            : float3(0.94f, 0.94f, 1.06f);
+            crt_hdr *= scan * mask_rgb * (0.85f + 0.30f * u.dial_bias);
+
+            // Curved CRT edge vignette & glossy upper-left bunker tube reflection
+            float vig = clamp(1.0f - dot(cc * float2(1.18f, 1.12f), cc * float2(1.18f, 1.12f)) * 0.72f, 0.24f, 1.0f);
+            float3 crt_col = aces_film(crt_hdr * 1.18f) * vig;
+            float glass_glint = exp(-pow(length(s_uv - float2(0.18f, 0.14f)) / 0.34f, 2.0f)) * 0.075f * (0.35f + 0.65f * u.lamp_voltage);
+            crt_col += float3(0.88f, 0.84f, 0.76f) * glass_glint;
+
+            // Smooth anti-aliased edge into dark bezel shadow
+            float inner_aa = smoothstep(0.0f, 3.0f, -d_pvm_screen);
+            col = mix(float3(0.02f, 0.02f, 0.02f), crt_col, inner_aa);
+        }
+    }
+
+    // 4. Bottom-Left Recessed Thermal / Amber-Phosphor Field-Log Terminal (x: 20..800, y: 598..744)
+    float d_log = sd_rbox2(px - float2(410.0f, 651.0f), float2(382.0f, 47.0f), 4.0f);
+    if (d_log < 2.0f) {
+        float lm = 1.0f - smoothstep(0.0f, 1.5f, d_log);
+        float log_scan = 0.94f + 0.06f * sin(px.y * 3.14159f);
+        float3 log_bg = float3(0.032f, 0.038f, 0.028f) * log_scan;
+        if (d_log > -2.5f) log_bg *= 0.42f;
+        // Subtle warm amber phosphor glow inside log screen
+        log_bg += float3(0.030f, 0.018f, 0.006f) * (0.25f + 0.75f * u.lamp_voltage);
+        col = mix(col, log_bg, lm);
+    }
+
+    // Physical recessed mechanical story-choice & transport push-keys (ZERO PILLS!)
+    float3 amber_key = float3(0.95f, 0.58f, 0.16f);
+    float3 red_key = float3(0.96f, 0.24f, 0.16f);
+    bool c1_active = (u.choice_code > 0.5f && u.choice_code < 1.5f) || (u.choice_offered > 0.5f && u.choice_code < 0.5f);
+    bool c2_active = (u.choice_code > 1.5f) || (u.choice_offered > 0.5f && u.choice_code < 0.5f);
+    col = draw_mech_key(col, px, float2(34.0f, 706.0f), float2(236.0f, 28.0f), c1_active, amber_key, u.lamp_voltage);
+    col = draw_mech_key(col, px, float2(280.0f, 706.0f), float2(236.0f, 28.0f), c2_active, red_key, u.lamp_voltage);
+
+    int tr_code = int(u.transport_code + 0.5f);
+    col = draw_mech_key(col, px, float2(540.0f, 706.0f), float2(56.0f, 28.0f), tr_code == 3, amber_key, u.lamp_voltage);
+    col = draw_mech_key(col, px, float2(602.0f, 706.0f), float2(56.0f, 28.0f), tr_code == 0, amber_key, u.lamp_voltage);
+    col = draw_mech_key(col, px, float2(664.0f, 706.0f), float2(56.0f, 28.0f), tr_code == 1, amber_key, u.lamp_voltage);
+    col = draw_mech_key(col, px, float2(726.0f, 706.0f), float2(56.0f, 28.0f), tr_code == 2, red_key, u.lamp_voltage);
+
+    // 5. Right Module A: Recessed 10.5" Dual NAB Magnetic Tape Reel Deck (x: 816..1260, y: 48..280)
+    float d_reel_bay = sd_rbox2(px - float2(1038.0f, 164.0f), float2(212.0f, 108.0f), 6.0f);
+    if (d_reel_bay < 2.0f) {
+        float rm = 1.0f - smoothstep(0.0f, 2.0f, d_reel_bay);
+        float3 well = float3(0.036f, 0.039f, 0.038f) * (0.85f + 0.15f * sin(px.y * 1.4f));
+        if (d_reel_bay > -3.5f) well *= 0.46f;
+
+        // Taut 1/4" dark iron-oxide magnetic tape ribbon routed around stainless rollers & head block
+        float2 p_s_tan = float2(936.0f - u.supply_pack_r * 80.0f, 152.0f);
+        float2 p_r_l = float2(852.0f, 232.0f);
+        float2 p_hd_l = float2(990.0f, 240.0f);
+        float2 p_hd_r = float2(1086.0f, 240.0f);
+        float2 p_cap = float2(1118.0f, 236.0f);
+        float2 p_r_r = float2(1224.0f, 232.0f);
+        float2 p_t_tan = float2(1140.0f + u.takeup_pack_r * 80.0f, 152.0f);
+        float d_tape = min(
+            min(sd_seg2(px, p_s_tan, p_r_l), sd_seg2(px, p_r_l, p_hd_l)),
+            min(min(sd_seg2(px, p_hd_l, p_hd_r), sd_seg2(px, p_hd_r, p_cap)),
+                min(sd_seg2(px, p_cap, p_r_r), sd_seg2(px, p_r_r, p_t_tan)))
+        );
+        if (d_tape < 2.4f) {
+            well = mix(well, float3(0.24f, 0.12f, 0.07f), 1.0f - smoothstep(1.1f, 2.4f, d_tape));
+        }
+
+        // Brushed stainless magnetic Erase/Rec/Play Head Block (x: 992..1084, y: 222..256)
+        float d_hd = sd_rbox2(px - float2(1038.0f, 239.0f), float2(46.0f, 17.0f), 3.0f);
+        if (d_hd < 1.0f) {
+            float hm = 1.0f - smoothstep(-0.6f, 1.0f, d_hd);
+            float h_sheen = 0.34f + 0.18f * sin((px.x - 992.0f) * 0.14f);
+            float3 hd_col = float3(h_sheen, h_sheen * 1.01f, h_sheen * 0.96f) * (0.55f + 0.45f * u.lamp_voltage);
+            // 3 vertical head pole gaps
+            float gap = min(abs(px.x - 1014.0f), min(abs(px.x - 1038.0f), abs(px.x - 1062.0f)));
+            if (gap < 1.6f && px.y > 230.0f) hd_col *= 0.22f;
+            well = mix(well, hd_col, hm);
+        }
+
+        // Stainless guide rollers & black rubber pinch roller
+        float rl = length(px - p_r_l);
+        float rr = length(px - p_r_r);
+        float rp = length(px - p_cap);
+        if (rl < 10.0f) well = mix(well, float3(0.42f, 0.43f, 0.40f) * (0.6f + 0.4f * (1.0f - rl / 10.0f)), 1.0f - smoothstep(8.8f, 10.0f, rl));
+        if (rr < 10.0f) well = mix(well, float3(0.42f, 0.43f, 0.40f) * (0.6f + 0.4f * (1.0f - rr / 10.0f)), 1.0f - smoothstep(8.8f, 10.0f, rr));
+        if (rp < 13.0f) well = mix(well, (rp < 5.0f) ? float3(0.45f) : float3(0.08f, 0.08f, 0.085f), 1.0f - smoothstep(11.8f, 13.0f, rp));
+
+        // Recessed mechanical tape odometer counter window at top-center (x: 1004..1072, y: 66..88)
+        float d_odo = sd_rbox2(px - float2(1038.0f, 77.0f), float2(34.0f, 11.0f), 2.0f);
+        if (d_odo < 1.0f) {
+            well = mix(well, float3(0.015f, 0.017f, 0.015f), 1.0f - smoothstep(-0.5f, 1.0f, d_odo));
+        }
+
+        // Twin spinning 10.5" 3-spoke machined aluminum NAB reels!
+        well = draw_nab_reel(well, px, float2(936.0f, 152.0f), 80.0f, u.supply_angle, u.supply_pack_r, u.lamp_voltage);
+        well = draw_nab_reel(well, px, float2(1140.0f, 152.0f), 80.0f, u.takeup_angle, u.takeup_pack_r, u.lamp_voltage);
+
+        col = mix(col, well, rm);
+    }
+
+    // 6. Right Module B: Twin Backlit Warm-Parchment Analog VU Meters (x: 828..1032 & 1044..1248, y: 300..428)
+    col = draw_vu_meter(col, px, float2(828.0f, 300.0f), float2(204.0f, 128.0f), u.vu_angle_l, u.peak_led_l, u.lamp_voltage);
+    col = draw_vu_meter(col, px, float2(1044.0f, 300.0f), float2(204.0f, 128.0f), u.vu_angle_r, u.peak_led_r, u.lamp_voltage);
+
+    // 7. Right Module C: 4 Machined Knurled Aluminum Rotary Dials (y_center = 514)
+    float n0 = clamp((u.dial_tracking + 1.0f) * 0.5f, 0.0f, 1.0f);
+    float n1 = clamp((u.dial_azimuth + 1.0f) * 0.5f, 0.0f, 1.0f);
+    float n2 = clamp(u.dial_bias, 0.0f, 1.0f);
+    float n3 = clamp((u.dial_gain - 0.2f) / 1.8f, 0.0f, 1.0f);
+    col = draw_rotary_dial(col, px, float2(874.0f, 514.0f), 32.0f, -2.3561945f + n0 * 4.712389f, n0, u.lamp_voltage);
+    col = draw_rotary_dial(col, px, float2(982.0f, 514.0f), 32.0f, -2.3561945f + n1 * 4.712389f, n1, u.lamp_voltage);
+    col = draw_rotary_dial(col, px, float2(1090.0f, 514.0f), 32.0f, -2.3561945f + n2 * 4.712389f, n2, u.lamp_voltage);
+    col = draw_rotary_dial(col, px, float2(1198.0f, 514.0f), 32.0f, -2.3561945f + n3 * 4.712389f, n3, u.lamp_voltage);
+
+    // 8. Right Module D: 3 Guarded Bakelite Flip-Toggles & Riveted Brass Spec Plate
+    col = draw_bakelite_toggle(col, px, float2(876.0f, 678.0f), u.tog_monitor > 0.5f, false, float3(1.15f, 0.72f, 0.22f), u.lamp_voltage);
+    col = draw_bakelite_toggle(col, px, float2(974.0f, 678.0f), u.tog_degauss > 0.5f, true, float3(0.28f, 0.96f, 0.58f), u.lamp_voltage);
+    col = draw_bakelite_toggle(col, px, float2(1072.0f, 678.0f), u.tog_override > 0.5f, true, float3(1.42f, 0.18f, 0.10f), u.lamp_voltage);
+
+    // Riveted anodized brass/bronze serial specification plate (x: 1134..1250, y: 622..732)
+    float d_spec = sd_rbox2(px - float2(1192.0f, 677.0f), float2(58.0f, 55.0f), 3.0f);
+    if (d_spec < 1.5f) {
+        float sm = 1.0f - smoothstep(-0.5f, 1.2f, d_spec);
+        float3 spec_bg = float3(0.088f, 0.082f, 0.068f) * (0.94f + 0.06f * sin(px.y * 2.2f));
+        if (d_spec > -2.0f) spec_bg = float3(0.28f, 0.24f, 0.17f);
+        col = mix(col, spec_bg, sm);
+    }
+
+    // 9. Machined slotted rack-mount screws across chassis corners & spec plate
+    col = draw_screw(col, px, float2(18.0f, 19.0f), 5.5f, 0.42f);
+    col = draw_screw(col, px, float2(1262.0f, 19.0f), 5.5f, -0.65f);
+    col = draw_screw(col, px, float2(826.0f, 58.0f), 4.2f, 0.85f);
+    col = draw_screw(col, px, float2(1250.0f, 58.0f), 4.2f, -0.25f);
+    col = draw_screw(col, px, float2(826.0f, 456.0f), 4.2f, 0.18f);
+    col = draw_screw(col, px, float2(1250.0f, 456.0f), 4.2f, 1.12f);
+    col = draw_screw(col, px, float2(826.0f, 616.0f), 4.2f, -0.44f);
+    col = draw_screw(col, px, float2(1142.0f, 630.0f), 2.8f, 0.30f);
+    col = draw_screw(col, px, float2(1242.0f, 630.0f), 2.8f, -0.50f);
+    col = draw_screw(col, px, float2(1142.0f, 724.0f), 2.8f, 0.90f);
+    col = draw_screw(col, px, float2(1242.0f, 724.0f), 2.8f, -0.15f);
+
+    // Subtle overall filmic power-outage fade at 23.25s..24.0s
+    float room_dim = (u.time_s >= 23.25f) ? clamp(1.0f - (u.time_s - 23.25f) * 1.15f, 0.12f, 1.0f) : 1.0f;
+    col = clamp(col * room_dim, 0.0f, 1.0f);
+
+    // Gamma encode linear -> sRGB BGRA8
+    float3 srgb = pow(col, float3(1.0f / 2.2f));
+    uint out_idx = gid.y * cw + gid.x;
+    out_bgra[out_idx] = uchar4(
+        uchar(clamp(srgb.b * 255.0f + 0.5f, 0.0f, 255.0f)),
+        uchar(clamp(srgb.g * 255.0f + 0.5f, 0.0f, 255.0f)),
+        uchar(clamp(srgb.r * 255.0f + 0.5f, 0.0f, 255.0f)),
+        uchar(255u)
+    );
+}
+"""
+
+pub fn Signal09Renderer.create() -> Signal09Renderer needs { metal.MetalSys } fails { metal.Error } {
+    let dev = metal.Device.system_default()?
+    errdefer dev.close()
+    let device_name = dev.name()
+    let unified_memory = dev.has_unified_memory()
+    let working_set_mb = dev.recommended_working_set() / (1024u64 * 1024u64)
+
+    let queue = dev.new_queue()?
+    errdefer queue.close()
+    let lib = dev.new_library(MSL_SIGNAL09)?
+    errdefer lib.close()
+    let cache = lib.new_pipeline_cache()?
+    errdefer cache.close()
+    let pass1_pipe = cache.get("render_pvm_scene")?
+    errdefer pass1_pipe.close()
+    let pass2_pipe = cache.get("render_hardware_console")?
+    errdefer pass2_pipe.close()
+    let max_threads_per_tg = pass2_pipe.max_threads()
+
+    let persist_a = dev.new_buffer(PVM_HDR_BYTES)?
+    errdefer persist_a.close()
+    let persist_b = dev.new_buffer(PVM_HDR_BYTES)?
+    errdefer persist_b.close()
+    let output_buf = dev.new_buffer(CONSOLE_BGRA_BYTES)?
+    errdefer output_buf.close()
+    let uniform_buf = dev.new_buffer(UNIFORM_BYTES)?
+    errdefer uniform_buf.close()
+
+    Signal09Renderer {
+        dev,
+        queue,
+        lib,
+        cache,
+        pass1_pipe,
+        pass2_pipe,
+        persist_a,
+        persist_b,
+        output_buf,
+        uniform_buf,
+        staging: std.bytes.Bytes.zeroed(CONSOLE_BGRA_BYTES),
+        uniform_host: std.buf.filled<f32>(UNIFORM_FLOATS, 0.0),
+        ping: false,
+        info: bm_gpu.HardwareInfo {
+            device_name,
+            unified_memory,
+            working_set_mb,
+            max_threads_per_tg,
+        },
+        last_pass1_us: 0u64,
+        last_pass2_us: 0u64,
+    }
+}
+
+pub fn Signal09Renderer.close(move r: Signal09Renderer) needs { metal.MetalSys } {
+    r.uniform_buf.close()
+    r.output_buf.close()
+    r.persist_b.close()
+    r.persist_a.close()
+    r.pass2_pipe.close()
+    r.pass1_pipe.close()
+    r.cache.close()
+    r.lib.close()
+    r.queue.close()
+    r.dev.close()
+}
+
+pub fn Signal09Renderer.staging_view(r: Signal09Renderer) -> [u8] {
+    r.staging.view_of()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn transport_to_f32(t: bm_tactile.TransportMode) -> f32 {
+    match t {
+        bm_tactile.TransportMode.Playing => 0.0
+        bm_tactile.TransportMode.Paused => 1.0
+        bm_tactile.TransportMode.Stopped => 2.0
+        bm_tactile.TransportMode.Rewinding => 3.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn branch_to_f32(b: bm_episode.BranchChoice) -> f32 {
+    match b {
+        bm_episode.BranchChoice.None => 0.0
+        bm_episode.BranchChoice.BoostCarrier => 1.0
+        bm_episode.BranchChoice.CutBreaker => 2.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pack_uniforms(
+    dir: bm_episode.DirectorFrame,
+    hw: bm_tactile.ConsoleHardware,
+    env: bm_sound.EnvelopeSample,
+    branch: bm_episode.BranchChoice,
+    persist_reset: bool,
+    mut u: [f32],
+) {
+    u[0u64] = CONSOLE_W.to_f32()
+    u[1u64] = CONSOLE_H.to_f32()
+    u[2u64] = PVM_W.to_f32()
+    u[3u64] = PVM_H.to_f32()
+    u[4u64] = dir.t_sec
+    u[5u64] = dir.act_index.to_f32()
+    u[6u64] = dir.test_bars_mix
+    u[7u64] = dir.cam_z
+    u[8u64] = dir.cam_y
+    u[9u64] = dir.cam_pitch
+    u[10u64] = dir.cam_roll
+    u[11u64] = dir.bulkhead_open
+    u[12u64] = dir.cad_ghost
+    u[13u64] = dir.lamp_swing
+    u[14u64] = dir.lamp_voltage
+    u[15u64] = dir.tracking_err
+    u[16u64] = dir.chroma_bleed
+    u[17u64] = dir.static_burst
+    u[18u64] = dir.anomaly_intensity
+    u[19u64] = dir.burnin_glow
+    u[20u64] = dir.crt_collapse
+    u[21u64] = env.rms_l
+    u[22u64] = env.rms_r
+    u[23u64] = hw.vu_left.needle_angle_rad()
+    u[24u64] = hw.vu_right.needle_angle_rad()
+    u[25u64] = hw.vu_left.peak_led
+    u[26u64] = hw.vu_right.peak_led
+    u[27u64] = hw.reels.supply_angle
+    u[28u64] = hw.reels.takeup_angle
+    u[29u64] = hw.reels.supply_pack_r
+    u[30u64] = hw.reels.takeup_pack_r
+    u[31u64] = hw.tracking.value
+    u[32u64] = hw.azimuth.value
+    u[33u64] = hw.bias.value
+    u[34u64] = hw.gain.value
+    u[35u64] = if hw.tog_monitor.on { 1.0 } else { 0.0 }
+    u[36u64] = if hw.tog_degauss.on { 1.0 } else { 0.0 }
+    u[37u64] = if hw.tog_override.on { 1.0 } else { 0.0 }
+    u[38u64] = hw.degauss_timer
+    u[39u64] = hw.reels.lamp_power
+    u[40u64] = hw.reels.lamp_lock
+    u[41u64] = hw.reels.lamp_carrier
+    u[42u64] = transport_to_f32(hw.reels.transport)
+    u[43u64] = branch_to_f32(branch)
+    u[44u64] = if dir.choice_offered { 1.0 } else { 0.0 }
+    u[45u64] = if persist_reset { 1.0 } else { 0.0 }
+    u[46u64] = 0.0
+    u[47u64] = 0.0
+}
+
+/// Dispatches Pass 1 (780x540 3D PVM raymarch + RGBA16F ping-pong phosphor persistence) and
+/// Pass 2 (1280x760 machined 1983 console hardware chassis + curved Trinitron CRT) with 0 heap allocs.
+pub fn Signal09Renderer.dispatch(
+    mut r: Signal09Renderer,
+    dir: bm_episode.DirectorFrame,
+    hw: bm_tactile.ConsoleHardware,
+    env: bm_sound.EnvelopeSample,
+    branch: bm_episode.BranchChoice,
+    persist_reset: bool,
+    mut stats: bm_core.FrameStats,
+) -> ConsoleReceipt needs { metal.MetalSys } fails { metal.Error } {
+    let u_slice: [f32] = std.buf.slice_mut<f32>(mut r.uniform_host, 0u64, UNIFORM_FLOATS)
+    pack_uniforms(dir, hw, env, branch, persist_reset, mut u_slice)
+    r.uniform_buf.write_f32(0u64, u_slice)?
+
+    let t0 = std.perf.now_ns()
+
+    // Pass 1: 780x540 PVM 3D raymarch + phosphor persistence ping-pong
+    let cb1 = r.queue.new_command_buffer()?
+    defer cb1.close()
+    {
+        let enc1 = cb1.compute_encoder()?
+        defer enc1.close()
+        if r.ping {
+            enc1.set_buffers(0u64, [r.uniform_buf.at(0u64), r.persist_b.at(0u64), r.persist_a.at(0u64)])?
+        } else {
+            enc1.set_buffers(0u64, [r.uniform_buf.at(0u64), r.persist_a.at(0u64), r.persist_b.at(0u64)])?
+        }
+        enc1.set_pipeline(r.pass1_pipe)?
+        enc1.dispatch_threads(PVM_W, PVM_H, 1u64, 16u64, 16u64, 1u64)?
+        enc1.end()?
+    }
+    cb1.commit()?
+
+    // Pass 2: 1280x760 machined 1983 console chassis + curved CRT + VHS head-switch tear -> BGRA8
+    let cb2 = r.queue.new_command_buffer()?
+    defer cb2.close()
+    {
+        let enc2 = cb2.compute_encoder()?
+        defer enc2.close()
+        if r.ping {
+            enc2.set_buffers(0u64, [r.uniform_buf.at(0u64), r.persist_a.at(0u64), r.output_buf.at(0u64)])?
+        } else {
+            enc2.set_buffers(0u64, [r.uniform_buf.at(0u64), r.persist_b.at(0u64), r.output_buf.at(0u64)])?
+        }
+        enc2.set_pipeline(r.pass2_pipe)?
+        enc2.dispatch_threads(CONSOLE_W, CONSOLE_H, 1u64, 16u64, 16u64, 1u64)?
+        enc2.end()?
+    }
+    cb2.commit()?
+    cb2.wait()?
+
+    r.ping = !r.ping
+
+    let t1 = std.perf.now_ns()
+    let wall_ns = if t1 > t0 { t1 - t0 } else { 1000u64 }
+    let wall_us = if wall_ns / 1000u64 == 0u64 { 1u64 } else { wall_ns / 1000u64 }
+
+    let p1_ns = cb1.gpu_time_ns()
+    let p2_ns = cb2.gpu_time_ns()
+    let pass1_us = if p1_ns > 0u64 {
+        let u = p1_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    } else {
+        wall_us / 2u64
+    }
+    let pass2_us = if p2_ns > 0u64 {
+        let u = p2_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    } else {
+        wall_us - pass1_us
+    }
+    let total_us = pass1_us + pass2_us
+
+    let dst: [u8] = r.staging.slice_mut(0u64, CONSOLE_BGRA_BYTES)
+    r.output_buf.read(0u64, mut dst)?
+    r.last_pass1_us = pass1_us
+    r.last_pass2_us = pass2_us
+    stats.record_dispatch(total_us, wall_us)
+    ConsoleReceipt { pass1_us, pass2_us, total_us, wall_us }
+}

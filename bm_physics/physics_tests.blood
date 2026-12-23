@@ -1,0 +1,186 @@
+namespace bm_physics
+
+// Pure stateful diffusion + drift PDE shader with CONSTANT uniforms (no time uniform at all!)
+// Proves frame 1 != frame 20 != frame 60 strictly from persistent GPU ping-pong state.
+const TEST_DIFFUSION_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct TestUniforms {
+    float diffuse_rate;
+    float decay;
+    float pad0;
+    float pad1;
+};
+
+struct TestImpulse {
+    float4 xy_dxy;
+    float4 rad_str_param_act;
+};
+
+kernel void test_step(
+    constant TestUniforms& u [[buffer(0)]],
+    device const float4* state_in [[buffer(1)]],
+    device float4* state_out [[buffer(2)]],
+    constant TestImpulse& imp [[buffer(3)]],
+    constant uint4& meta [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = meta.x;
+    uint h = meta.y;
+    if (gid.x >= w || gid.y >= h) return;
+
+    uint idx = gid.y * w + gid.x;
+    float2 uv = (float2(float(gid.x), float(gid.y)) + 0.5f) / float2(float(w), float(h));
+
+    // Seed localized gaussian hotspot on step 0 only
+    if (meta.z == 0u) {
+        float d = length(uv - float2(0.32f, 0.50f));
+        float v = exp(-d * d * 180.0f);
+        state_out[idx] = float4(v, 0.0f, 0.0f, 1.0f);
+        return;
+    }
+
+    uint xm = (gid.x > 0u) ? (gid.x - 1u) : 0u;
+    uint xp = (gid.x + 1u < w) ? (gid.x + 1u) : (w - 1u);
+    uint ym = (gid.y > 0u) ? (gid.y - 1u) : 0u;
+    uint yp = (gid.y + 1u < h) ? (gid.y + 1u) : (h - 1u);
+
+    float4 c = state_in[idx];
+    float4 l = state_in[gid.y * w + xm];
+    float4 r = state_in[gid.y * w + xp];
+    float4 d = state_in[ym * w + gid.x];
+    float4 up = state_in[yp * w + gid.x];
+    float4 lap = (l + r + d + up - 4.0f * c);
+
+    // Advect gently rightward from state_in[xm] + diffuse
+    float4 next_v = mix(c, l, 0.14f) + lap * u.diffuse_rate;
+    next_v.x = clamp(next_v.x * u.decay, 0.0f, 4.0f);
+    next_v.y = clamp(next_v.y + next_v.x * 0.04f, 0.0f, 4.0f);
+
+    if (meta.w == 0u && imp.rad_str_param_act.w > 0.5f) {
+        float di = length(uv - imp.xy_dxy.xy);
+        float rad = max(imp.rad_str_param_act.x, 0.01f);
+        float g = exp(-(di * di) / (rad * rad)) * imp.rad_str_param_act.y;
+        next_v.x = clamp(next_v.x + g, 0.0f, 4.0f);
+    }
+
+    state_out[idx] = float4(next_v.x, next_v.y, float(meta.z + 1u) * 0.001f, 1.0f);
+}
+
+kernel void test_shade(
+    constant TestUniforms& u [[buffer(0)]],
+    device const float4* state_cur [[buffer(1)]],
+    device uchar4* out_px [[buffer(2)]],
+    constant uint4& meta [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    (void)u;
+    uint ow = meta.x;
+    uint oh = meta.y;
+    uint sw = meta.z;
+    uint sh = meta.w;
+    if (gid.x >= ow || gid.y >= oh) return;
+
+    uint sx = min((gid.x * sw) / max(ow, 1u), sw - 1u);
+    uint sy = min((gid.y * sh) / max(oh, 1u), sh - 1u);
+    float4 st = state_cur[sy * sw + sx];
+    uchar r = (uchar)clamp(st.x * 255.0f, 0.0f, 255.0f);
+    uchar g = (uchar)clamp(st.y * 255.0f, 0.0f, 255.0f);
+    uchar b = (uchar)clamp(st.z * 255.0f, 0.0f, 255.0f);
+    out_px[gid.y * ow + gid.x] = uchar4(b, g, r, 255u);
+}
+"""
+
+@overflow(wrap)
+priv fn checksum_bytes(px: [u8]) -> u64 {
+    let acc: u64 = 1469598103934665603u64
+    let step: u64 = 17u64
+    let i: u64 = 0u64
+    while i < px.len {
+        acc = (acc ^ px[i].to_u64()) * 1099511628211u64
+        i += step
+    }
+    acc
+}
+
+test "PingPongField evolves statefully across frame 1, 20, 60 with constant uniforms, zero steady-state allocs, and clean reset" {
+    provide { metal.MetalSys } {
+        let field = PingPongField.create(
+            TEST_DIFFUSION_MSL,
+            "test_step",
+            "test_shade",
+            160u64,
+            96u64,
+            320u64,
+            192u64,
+            4u64,
+        )?
+        defer field.close()
+
+        assert field.info.device_name.len > 0u64
+        assert field.sim_cells == 15_360u64
+        assert field.state_byte_size == 245_760u64
+        assert field.out_byte_size == 245_760u64
+
+        let stats = bm_core.FrameStats.new()
+        // Constant uniforms: zero time input; all change must come from GPU ping-pong state!
+        let u: [f32; 4] = [0.16, 0.996, 0.0, 0.0]
+
+        // Frame 1 (2 substeps)
+        let r1 = field.step_and_shade(u, 2u64, mut stats)?
+        assert r1.substeps == 2u64
+        assert r1.total_steps == 2u64
+        assert r1.gpu_us > 0u64
+        let hash_f1 = checksum_bytes(field.staging_view())
+
+        // Measure zero heap allocations across frames 2..60 (59 steady-state dispatches)
+        let hash_f20: u64 = 0u64
+        let allocs_before = std.perf.heap_allocs()
+        for f in 2u64..61u64 {
+            let rc = field.step_and_shade(u, 2u64, mut stats)?
+            assert rc.gpu_us > 0u64
+            if f == 20u64 {
+                hash_f20 = checksum_bytes(field.staging_view())
+            }
+        }
+        let allocs_after = std.perf.heap_allocs()
+        let hash_f60 = checksum_bytes(field.staging_view())
+
+        assert allocs_after == allocs_before
+        assert field.step_count == 120u64
+        assert hash_f1 != hash_f20
+        assert hash_f20 != hash_f60
+        assert hash_f1 != hash_f60
+
+        // Inject impulse and verify state changes cleanly
+        field.inject_impulse(0.75, 0.50, 0.0, 0.0, 0.08, 1.8, 0.0)
+        let _ = field.step_and_shade(u, 2u64, mut stats)?
+        let sample: [f32; 4] = [0.0; 4]
+        let probe_cell = 48u64 * 160u64 + 120u64
+        field.read_state_f32(probe_cell * 4u64, mut sample)?
+        assert sample[0u64] > 0.5
+
+        // Reset field and confirm deterministic replay matches Frame 1 exactly!
+        field.reset_field()?
+        assert field.step_count == 0u64
+        let _ = field.step_and_shade(u, 2u64, mut stats)?
+        let hash_after_reset = checksum_bytes(field.staging_view())
+        assert hash_after_reset == hash_f1
+        ()
+    }
+}
+
+test "PingPongField validates invalid dimensions and substep ceiling" {
+    provide { metal.MetalSys } {
+        let bad = try {
+            let f = PingPongField.create(TEST_DIFFUSION_MSL, "test_step", "test_shade", 0u64, 64u64, 64u64, 64u64, 4u64)?
+            f.close()
+            false
+        } catch {
+            metal.Error { .. } => true
+        }
+        assert bad
+        ()
+    }
+}
