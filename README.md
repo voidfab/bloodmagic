@@ -1,10 +1,10 @@
 # bloodmagic
 
-Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + Multi-Camera Found-Footage & Entity Compositing + Microfiche Dossier Optics + Voice/Tape/Binaural DSP + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
+Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + Multi-Camera Found-Footage & Entity Compositing + Microfiche Dossier Optics + Voice/Tape/Binaural DSP + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
 
-## Workspace Packages (`45` Members)
+## Workspace Packages (`50` Members)
 
-### 28 Core Libraries
+### 29 Core Libraries
 
 | Package | Role | Dependencies |
 | --- | --- | --- |
@@ -36,10 +36,11 @@ Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + CoreT
 | `bm_voice_fx/` | Zero-alloc **48 kHz stereo speech-formant, PA intercom, analog tape, binaural ITD/ILD & shortwave Morse DSP library** (`PhonemeVoice`, `sample_whisper_phrase`, `PaIntercom`, `TapeProcessor` wow/flutter/hiss/saturation, `BinauralPanner` azimuth/elevation ITD+head-shadowing, `MorseKeyer` / `encode_morse_timings` / `sample_shortwave_morse`) | Pure Blood |
 | `bm_entity/` | Zero-alloc **multi-sensor photographic/sprite entity actor & `.bment` atlas library** + **`scripts/bake_entity.py`** prep tool (`EntityActor`, `SensorProfile` Bodycam/CCTV/Thermal/NightShot-IR gating, `step_blink_stalker`, `project_entity_screen`, `pose_atlas_tile`, composable `MSL_ENTITY_LIB`: `bm_ent_composite_visible_anim`, `bm_ent_composite_thermal`, `bm_ent_composite_ir_eyeshine`) | Pure Blood (+ Python `scripts/bake_entity.py`) |
 | `bm_vfx/` | Persistent zero-realloc **16,384-particle Apple Silicon Metal GPU VFX & atmospheric shader engine** (`ParticleSystem` 4-mode `AshGodRays`/`FrostStorm`/`VoronoiShatter`/`ElectroSwarm` curl-noise advection + volumetric scatter + anamorphic streaks, composable `MSL_VFX_LIB`: `bmx_curl_noise_2d`/`3d`, `bmx_voronoi_fracture`, `bmx_volumetric_godrays`, `bmx_glass_raindrop_trail`, `bmx_electro_arc`, `bmx_aces_filmic`) | `metal`, `bm_core` |
+| `bm_lidar/` | Persistent zero-realloc **65,536-point real-time 3D volumetric LIDAR & acoustic echo mapper** on Apple Silicon Metal compute (`LidarRenderer`, `LidarRig`, `SweepMode` `HorizontalFan`/`VerticalSlice`/`RadialPing`/`SpiralBurst`, `LidarPalette`, `ScenePreset`, `query_anomaly_alert`, `query_center_ray`, `project_point_3d`, composable `MSL_LIDAR_LIB` + `bm_lidar.metal`) | `metal`, `bm_core`, `bm_gpu` |
 
-### 17 Flagship Examples
+### 21 Flagship Examples
 
-#### Frontier Typography, 3D PBR Controls, Metal VFX & Found-Footage (`4` Apps)
+#### Frontier Typography, 3D PBR Controls, Metal VFX, Volumetric LIDAR & SCP Containment (`8` Apps)
 
 | Example | Role | Packages Used |
 | --- | --- | --- |
@@ -47,6 +48,10 @@ Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + CoreT
 | `examples/tactile_deck/` | **`TACTILE DECK // 3D PBR HARDWARE STUDIO`** — Full-bleed `1280×760` interactive **3D PBR sculpted mechanical & optical control studio** (`SculptedKeycap` bank, `OpticalFlipGuard` safety-interlock arming bay, `CncEncoder` 24-LED detented dials, `PrecisionFader` channels, `ToggleBreaker` switches, dynamic `StudioLight` specular tracking, 16 s choreographed demo, 48 kHz stereo mechanical foley WAV, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_controls`, `ui` |
 | `examples/vfx_stage/` | **`VFX STAGE // 16,384-PARTICLE METAL VFX SHOWCASE`** — Full-bleed `1280×760` real-time **GPU particle & atmospheric VFX stage** on `bm_vfx.ParticleSystem` (`AshGodRays`, `FrostStorm`, `VoronoiShatter`, `ElectroSwarm`, interactive cursor vortex/shatter/arc emitters, 16 s 4-act choreographed reel, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_vfx`, `ui` |
 | `examples/blindspot/` | **`BLIND SPOT // MULTI-CAMERA FOUND-FOOTAGE CONSOLE`** — Full-bleed `1280×760` 40-second 5-act interactive **found-footage surveillance & broadcast console** composing `bm_type`, `bm_controls`, `bm_footage`, and `bm_drone` (4 camera viewpoints + 2×2 quad-view matrix, live JFA SDF title cards, 3D PBR mechanical deck controls, automatic procedural 960×540 BGRA8 plate fallback when external `plates/` are absent, 48 kHz stereo dark-ambient soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_footage`, `bm_drone`, `ui` |
+| `examples/lidar_scan/` | **`LIDAR SCAN // 65,536-POINT VOLUMETRIC ECHO CONSOLE`** — Full-bleed `1280×720` 16-second interactive **905 nm 3D point-cloud LIDAR & acoustic echo console** on `bm_lidar.LidarRenderer` (`HorizontalFan`/`VerticalSlice`/`RadialPing`/`SpiralBurst` sweep modes, 3D PBR tactile bezel keycaps, palette encoder & pulse safety guard, JFA SDF header badge, 48 kHz stereo drone & ping soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_drone`, `bm_lidar`, `ui` |
+| `examples/microfiche1974/` | **`MICROFICHE 1974 // PLATE 000 ARCHIVAL READER`** — Full-bleed `1280×760` (`2560×1520` Retina 2x) 36-second 4-act interactive **1974 archival microfiche & UV dossier inspection console** composing `bm_dossier`, `bm_type`, `bm_controls`, `bm_drone`, and `bm_voice_fx` (backlit optical carriage, negative inversion, 365 nm UV redaction breach loupe, cotton-rag dossier panel, automatic procedural 960×540 plate fallback when `plates/` is absent, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_drone`, `bm_dossier`, `bm_voice_fx`, `ui` |
+| `examples/specimen119/` | **`SPECIMEN 119 // MULTI-SENSOR BLINK-STALKER CONTAINMENT`** — Full-bleed `1280×760` (`2560×1520` Retina 2x) 36-second 4-act interactive **multi-sensor corridor containment console** composing `bm_entity`, `bm_footage`, `bm_type`, `bm_controls`, `bm_drone`, and `bm_voice_fx` (`Flashlight`/`NightShot IR`/`FLIR Thermal`/`CCTV` sensor switching, `-38.5 °C` blink-stalker kinematics, automatic procedural corridor & `.bment` entity fallback when `assets/` is absent, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_footage`, `bm_drone`, `bm_entity`, `bm_voice_fx`, `ui` |
+| `examples/glass_garden/` | **`GLASS GARDEN // BIO-CRYSTALLINE OBSERVATORY`** — Full-bleed `1280×720` (`2560×1440` Retina 2x) 36-second 4-act interactive **conservatory VFX & entity resonance console** composing `bm_vfx`, `bm_entity`, `bm_type`, `bm_controls`, `bm_drone`, and `bm_voice_fx` (`16,384`-particle Metal VFX, `380–1920 Hz` acoustic damper tuning, FLIR/freeze/shatter containment controls, automatic procedural conservatory & `.bment` specimen fallback when `plates/`/`entities/` are absent, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_drone`, `bm_vfx`, `bm_entity`, `bm_voice_fx`, `ui` |
 
 #### Studio, Fluid Physics & Spatial Desktop (`6` Apps)
 
@@ -96,12 +101,12 @@ let rc = field.step_and_shade(uniforms, 8u64, mut stats)?
 ## Quick Start
 
 ```sh
-# Check, lint all 44 own packages, and run the entire native test suite
+# Check, lint all 49 own packages, and run the entire native test suite
 blood check
-blood lint bm_core bm_gpu bm_looks bm_glass bm_canvas bm_export bm_audio bm_scene bm_physics bm_wm bm_tactile bm_episode bm_sound bm_scene3d bm_camcorder bm_bathysphere bm_terminal bm_stripchart bm_tilering bm_type bm_controls bm_footage bm_drone bm_dossier bm_voice_fx bm_entity bm_vfx prism_studio avatar_studio hyperfluid_console aetherium_os photonic_fluid_os nexus_desktop signal09 orbital12 frequency04 stairwell087 mainframe079 siteecho meridian_vault type_foundry tactile_deck vfx_stage blindspot
+blood lint bm_core bm_gpu bm_looks bm_glass bm_canvas bm_export bm_audio bm_scene bm_physics bm_wm bm_tactile bm_episode bm_sound bm_scene3d bm_camcorder bm_bathysphere bm_terminal bm_stripchart bm_tilering bm_type bm_controls bm_footage bm_drone bm_dossier bm_voice_fx bm_entity bm_vfx bm_lidar prism_studio avatar_studio hyperfluid_console aetherium_os photonic_fluid_os nexus_desktop signal09 orbital12 frequency04 stairwell087 mainframe079 siteecho meridian_vault type_foundry tactile_deck vfx_stage blindspot lidar_scan microfiche1974 specimen119 glass_garden
 BLOOD_NO_VERDICT_CACHE=1 blood test --show-output
 
-# Build all 17 flagship apps
+# Build all 21 flagship apps
 blood build prism_studio.main -o bloodmagic-prism
 blood build avatar_studio.main -o bloodmagic-avatar
 blood build hyperfluid_console.main -o bloodmagic-hyperfluid
@@ -119,6 +124,10 @@ blood build type_foundry.main -o bloodmagic-type-foundry
 blood build tactile_deck.main -o bloodmagic-tactile-deck
 blood build vfx_stage.main -o bloodmagic-vfx-stage
 blood build blindspot.main -o bloodmagic-blindspot
+blood build lidar_scan.main -o bloodmagic-lidar-scan
+blood build microfiche1974.main -o bloodmagic-microfiche1974
+blood build specimen119.main -o bloodmagic-specimen119
+blood build glass_garden.main -o bloodmagic-glass-garden
 
 # Interactive launch (set NEXUS_REPO_DIR to monitor any git repo in nexus_desktop; defaults to ".")
 ./bloodmagic-type-foundry
@@ -188,7 +197,9 @@ NEXUS_REPO_DIR=. ./bloodmagic-nexus
 
 ## Verified Apple Silicon Receipts (Apple M2 Max)
 
-- **Workspace checks**: `blood check` PASS, `blood lint` **0 findings** across all **44** checked packages (`27` pure/Blood/CoreText/Metal libraries + `17` examples; `metal` FFI crate tested natively), **`170 / 170`** native tests PASS (`0` failed, `0` skipped, `0` refused).
+- **Workspace checks**: `blood check` PASS, `blood lint` **0 findings** across all **49** checked packages (`28` pure/Blood/CoreText/Metal libraries + `21` examples; `metal` FFI crate tested natively), **`192 / 192`** native tests PASS (`0` failed, `0` skipped, `0` refused).
+- **`bm_lidar` & 4 flagship showcases (`examples/lidar_scan`, `examples/microfiche1974`, `examples/specimen119`, `examples/glass_garden`)**:
+  - Native test suite proves persistent 65,536-point Metal GPU LIDAR ring-buffer sweeps, anomaly alerts, center-ray queries & zero-alloc console dispatch (`bm_lidar`, `examples/lidar_scan`), plus all 3 archival/containment flagship consoles (`examples/microfiche1974`, `examples/specimen119`, `examples/glass_garden`) running clean deterministic procedural fallbacks on a fresh clone with `0` lint findings and `0` steady-state heap allocs.
 - **`bm_dossier`, `bm_voice_fx`, `bm_entity` (+ `scripts/bake_entity.py`), `bm_vfx` & flagship showcases (`examples/vfx_stage`, `examples/blindspot`)**:
   - Native test suite proves zero-alloc `MicroficheCarriage` / `InspectionLoupe` / `RedactionMask` UV fluorescence & `MSL_DOSSIER_LIB`; 48 kHz stereo `PhonemeVoice` / `PaIntercom` / `TapeProcessor` / `BinauralPanner` / `MorseKeyer` DSP; multi-sensor `EntityActor` blink-stalker kinematics, screen projection & `MSL_ENTITY_LIB`; 16,384-particle Metal GPU `ParticleSystem` across all 4 VFX modes (`AshGodRays`, `FrostStorm`, `VoronoiShatter`, `ElectroSwarm`) with `0` steady-state heap allocs; and `examples/blindspot` 40 s 5-act director, JFA SDF title cards, 4-camera + quad-view GPU pipeline with automatic procedural plate fallback, and 48 kHz dark-ambient soundtrack.
 - **`examples/type_foundry` (`1280×760` CoreText + 11-pass Jump-Flood GPU SDF + 6-material studio on `bm_type`) — 120-frame 60 Hz soak (`--soak-frames 120`)**:
