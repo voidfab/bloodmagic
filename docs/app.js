@@ -407,6 +407,23 @@ pub fn triangulate_path(rings: [[Vec2]], opts: TriOptions) -> VecMesh {
     // Flatten cubic Beziers -> bleeding_earcut Delaunay-refined mesh
     triangulate_rings(rings, opts)
 }`
+  },
+  {
+    cmdId: 6,
+    name: "DevTools Inspector",
+    primitive: "bm_devtools",
+    wasmSize: "13.5 KB",
+    wasmBytes: "13,806 B",
+    gpuMs: "1.76 ms",
+    wgslLines: "Box Model + FocusTree + Audit",
+    href: "./web_devtools_studio/",
+    tagline: "In-app Cmd+Shift+I UI inspector with box-model overlay, FocusTree tab-order graph, modal focus trap, WCAG AA audit & 120-frame GPU budget waterfall.",
+    guarantees: "caps: [] · 0 WASM imports · Pure Blood WASM",
+    code: `// bm_devtools — pure-Blood inspector core (caps: [])
+pub fn run_audit(tree: InspectTree, focus: FocusTree) -> AuditReport {
+    // Overlap errors, clip overflow, WCAG AA contrast & unlabeled focus checks
+    audit_layout_and_a11y(tree, focus)
+}`
   }
 ];
 

@@ -1,0 +1,699 @@
+namespace bm_devtools
+
+/// Single-pass Apple Silicon Metal Shading Language (MSL) compute renderer for
+/// `bm_devtools`: renders a pro-app UI stage plus a toggleable Cmd+Shift+I
+/// DevTools Inspector overlay with color-coded box-model margin/border/padding/
+/// content overlays, numbered FocusTree tab-order jump graph, automated layout
+/// and WCAG audit diagnostics with one-click fix preview, and a 120-frame
+/// stacked GPU budget waterfall histogram with 16.67 ms (60 fps) budget line.
+pub const MSL_DEVTOOLS_SHADER: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+#define DT_ATLAS_W 512u
+#define DT_ATLAS_H 384u
+#define DT_CELL_W 32u
+#define DT_CELL_H 64u
+#define DT_ATLAS_COLS 16u
+#define DT_MAX_SPANS 224u
+#define DT_MAX_AUDIT 32u
+#define DT_MAX_STOPS 24u
+#define DT_HIST_CAP 120u
+#define DT_TILE_CAP 32u
+
+struct DtJfaParams {
+    uint width;
+    uint height;
+    uint step;
+    float max_dist;
+};
+
+static inline float dt_alpha_at(device const uchar *alpha_in, int x, int y, int w, int h) {
+    int cx = clamp(x, 0, w - 1);
+    int cy = clamp(y, 0, h - 1);
+    return float(alpha_in[uint(cy) * uint(w) + uint(cx)]) / 255.0f;
+}
+
+kernel void dt_jfa_seed(
+    device const uchar *alpha_in [[buffer(0)]],
+    device short4 *jfa_out [[buffer(1)]],
+    constant DtJfaParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    int w = int(p.width);
+    int h = int(p.height);
+    int x = int(gid.x);
+    int y = int(gid.y);
+    uint idx = gid.y * p.width + gid.x;
+
+    float c = dt_alpha_at(alpha_in, x, y, w, h);
+    bool inside = (c >= 0.5f);
+    bool near_edge = false;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            float n = dt_alpha_at(alpha_in, x + dx, y + dy, w, h);
+            if ((n >= 0.5f) != inside) near_edge = true;
+        }
+    }
+    short sx = short(x);
+    short sy = short(y);
+    short inf = short(-30000);
+    short2 out_seed = (!inside && near_edge) ? short2(sx, sy) : short2(inf, inf);
+    short2 in_seed  = (inside && near_edge)  ? short2(sx, sy) : short2(inf, inf);
+    jfa_out[idx] = short4(out_seed.x, out_seed.y, in_seed.x, in_seed.y);
+}
+
+kernel void dt_jfa_step(
+    device const short4 *jfa_in [[buffer(0)]],
+    device short4 *jfa_out [[buffer(1)]],
+    constant DtJfaParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    int w = int(p.width);
+    int h = int(p.height);
+    int x = int(gid.x);
+    int y = int(gid.y);
+    int step = int(p.step);
+    uint idx = gid.y * p.width + gid.x;
+
+    short4 best = jfa_in[idx];
+    float best_d0 = 1e20f;
+    float best_d1 = 1e20f;
+    if (best.x > -20000) {
+        float2 d = float2(float(best.x - x), float(best.y - y));
+        best_d0 = dot(d, d);
+    }
+    if (best.z > -20000) {
+        float2 d = float2(float(best.z - x), float(best.w - y));
+        best_d1 = dot(d, d);
+    }
+    for (int dy = -1; dy <= 1; ++dy) {
+        int ny = y + dy * step;
+        if (ny < 0 || ny >= h) continue;
+        for (int dx = -1; dx <= 1; ++dx) {
+            int nx = x + dx * step;
+            if (nx < 0 || nx >= w) continue;
+            short4 cand = jfa_in[uint(ny) * p.width + uint(nx)];
+            if (cand.x > -20000) {
+                float2 d = float2(float(cand.x - x), float(cand.y - y));
+                float dd = dot(d, d);
+                if (dd < best_d0) { best_d0 = dd; best.xy = cand.xy; }
+            }
+            if (cand.z > -20000) {
+                float2 d = float2(float(cand.z - x), float(cand.w - y));
+                float dd = dot(d, d);
+                if (dd < best_d1) { best_d1 = dd; best.zw = cand.zw; }
+            }
+        }
+    }
+    jfa_out[idx] = best;
+}
+
+kernel void dt_jfa_pack(
+    device const uchar *alpha_in [[buffer(0)]],
+    device const short4 *jfa_in [[buffer(1)]],
+    device uchar *sdf_out [[buffer(2)]],
+    constant DtJfaParams &p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    int x = int(gid.x);
+    int y = int(gid.y);
+    uint idx = gid.y * p.width + gid.x;
+
+    float a = float(alpha_in[idx]) / 255.0f;
+    bool inside = (a >= 0.5f);
+    short4 s = jfa_in[idx];
+    float dist = p.max_dist;
+    if (inside) {
+        if (s.x > -20000) {
+            float2 d = float2(float(s.x - x), float(s.y - y));
+            dist = length(d) - (a - 0.5f);
+        }
+        float enc = clamp(0.5f + dist / (2.0f * p.max_dist), 0.0f, 1.0f);
+        sdf_out[idx] = uchar(clamp(int(enc * 255.0f + 0.5f), 0, 255));
+    } else {
+        if (s.z > -20000) {
+            float2 d = float2(float(s.z - x), float(s.w - y));
+            dist = length(d) - (0.5f - a);
+        }
+        float enc = clamp(0.5f - dist / (2.0f * p.max_dist), 0.0f, 1.0f);
+        sdf_out[idx] = uchar(clamp(int(enc * 255.0f + 0.5f), 0, 255));
+    }
+}
+
+struct DevToolsUniforms {
+    uint px_w;
+    uint px_h;
+    float scale;
+    float time_s;
+
+    uint theme_id;
+    uint overlay_open;
+    uint mode;
+    uint fix_preview;
+
+    uint modal_open;
+    uint trap_active;
+    uint audit_count;
+    uint stop_count;
+
+    uint hist_count;
+    uint span_count;
+    uint selected_id;
+    uint hovered_id;
+
+    float4 margin_rect;
+    float4 border_rect;
+    float4 padding_rect;
+    float4 content_rect;
+    float4 trap_rect;
+
+    float4 canvas_bg;
+    float4 surface_bg;
+    float4 elevated_bg;
+    float4 border_subtle;
+    float4 border_strong;
+    float4 accent;
+    float4 danger;
+    float4 warning;
+    float4 success;
+    float4 low_contrast_fg;
+
+    float pointer_x;
+    float pointer_y;
+    float export_x;
+    float badge_w;
+};
+
+struct AuditBoxGpu {
+    float4 rect;
+    uint kind;
+    uint severity;
+    uint metric_x100;
+    uint pad;
+};
+
+struct TabStopGpu {
+    float4 rect;
+    uint order;
+    uint focus_id;
+    uint flags;
+    uint pad;
+};
+
+struct FrameSampleGpu {
+    uint layout_us;
+    uint paint_us;
+    uint gpu_us;
+    uint total_us;
+};
+
+struct SpanGpu {
+    float x;
+    float y;
+    float cw;
+    float ch;
+    uint start;
+    uint len;
+    uint rgba;
+    uint flags;
+};
+
+static inline float sd_box(float2 p, float4 r, float rad) {
+    float2 c = r.xy + r.zw * 0.5f;
+    float2 b = max(r.zw * 0.5f - float2(rad), float2(0.0f));
+    float2 q = abs(p - c) - b;
+    return length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - rad;
+}
+
+static inline float sd_seg(float2 p, float2 a, float2 b) {
+    float2 pa = p - a;
+    float2 ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-4f), 0.0f, 1.0f);
+    return length(pa - ba * h);
+}
+
+static inline float4 unpack_rgba(uint v) {
+    return float4(
+        float(v & 255u) / 255.0f,
+        float((v >> 8u) & 255u) / 255.0f,
+        float((v >> 16u) & 255u) / 255.0f,
+        float((v >> 24u) & 255u) / 255.0f
+    );
+}
+
+static inline float3 over_rgb(float3 dst, float3 src, float a) {
+    return mix(dst, src, clamp(a, 0.0f, 1.0f));
+}
+
+static inline float3 draw_panel(float3 col, float2 p, float4 r, float rad, float4 fill, float4 bord, float bord_w, float aa) {
+    float d = sd_box(p, r, rad);
+    if (d < aa + bord_w + 1.0f) {
+        float m = smoothstep(aa, -aa, d);
+        col = over_rgb(col, fill.rgb, fill.a * m);
+        float bm = smoothstep(aa, -aa, abs(d) - bord_w * 0.5f);
+        col = over_rgb(col, bord.rgb, bord.a * bm);
+    }
+    return col;
+}
+
+static inline float3 draw_dashed_rect(float3 col, float2 p, float4 r, float3 rgb, float a, float dash, float aa) {
+    float d = sd_box(p, r, 0.0f);
+    if (abs(d) <= 1.5f + aa) {
+        float perim = (abs(p.y - r.y) < 2.0f || abs(p.y - (r.y + r.w)) < 2.0f) ? p.x : p.y;
+        if (fmod(abs(perim), dash * 2.0f) < dash) {
+            float m = smoothstep(aa + 0.65f, -aa, abs(d) - 0.5f);
+            col = over_rgb(col, rgb, a * m);
+        }
+    }
+    return col;
+}
+
+static inline float3 draw_arrow(float3 col, float2 p, float2 a, float2 b, float3 rgb, float alpha, float aa) {
+    float2 dir = b - a;
+    float len = length(dir);
+    if (len < 2.0f) return col;
+    float2 nd = dir / len;
+    float2 a2 = a + nd * 10.0f;
+    float2 b2 = b - nd * 12.0f;
+    float d = sd_seg(p, a2, b2) - 1.15f;
+    float2 perp = float2(-nd.y, nd.x);
+    float2 tip = b2;
+    float d_l = sd_seg(p, tip, tip - nd * 7.5f + perp * 4.5f) - 1.1f;
+    float d_r = sd_seg(p, tip, tip - nd * 7.5f - perp * 4.5f) - 1.1f;
+    float dm = min(d, min(d_l, d_r));
+    if (dm < aa + 1.0f) {
+        float m = smoothstep(aa, -aa, dm);
+        col = over_rgb(col, rgb, alpha * m);
+    }
+    return col;
+}
+
+static inline float sample_sdf_bilinear(device const uchar *atlas, float u, float v) {
+    float fx = clamp(u, 0.0f, float(DT_ATLAS_W - 1u));
+    float fy = clamp(v, 0.0f, float(DT_ATLAS_H - 1u));
+    uint x0 = uint(floor(fx));
+    uint y0 = uint(floor(fy));
+    uint x1 = min(x0 + 1u, DT_ATLAS_W - 1u);
+    uint y1 = min(y0 + 1u, DT_ATLAS_H - 1u);
+    float tx = fx - float(x0);
+    float ty = fy - float(y0);
+    float s00 = float(atlas[y0 * DT_ATLAS_W + x0]) / 255.0f;
+    float s10 = float(atlas[y0 * DT_ATLAS_W + x1]) / 255.0f;
+    float s01 = float(atlas[y1 * DT_ATLAS_W + x0]) / 255.0f;
+    float s11 = float(atlas[y1 * DT_ATLAS_W + x1]) / 255.0f;
+    return mix(mix(s00, s10, tx), mix(s01, s11, tx), ty);
+}
+
+static inline float3 composite_text(
+    float3 col,
+    float2 p,
+    float aa,
+    uint tcnt,
+    threadgroup uint *tile_spans,
+    device const SpanGpu *spans,
+    device const uchar *text_buf,
+    device const uchar *atlas
+) {
+    for (uint i = 0u; i < tcnt; ++i) {
+        SpanGpu sp = spans[tile_spans[i]];
+        float h = sp.ch * 1.18f;
+        if (p.y < sp.y - 2.0f || p.y > sp.y + h + 2.0f) continue;
+        float w = float(sp.len) * sp.cw;
+        if (p.x < sp.x - 1.0f || p.x > sp.x + w + 1.0f) continue;
+        float fx = (p.x - sp.x) / sp.cw;
+        int ci = int(floor(fx));
+        if (ci < 0 || uint(ci) >= sp.len) continue;
+        uchar ch = text_buf[sp.start + uint(ci)];
+        if (ch <= 32u || ch >= 127u) continue;
+        float lx = fract(fx);
+        float ly = clamp((p.y - sp.y) / h, 0.0f, 1.0f);
+        uint gi = uint(ch) - 32u;
+        uint gx = gi % DT_ATLAS_COLS;
+        uint gy = gi / DT_ATLAS_COLS;
+        float u = float(gx * DT_CELL_W) + 5.0f + lx * 22.0f;
+        float v = float(gy * DT_CELL_H) + 12.0f + ly * 40.0f;
+        float sd = sample_sdf_bilinear(atlas, u, v);
+        bool bold = (sp.flags & 8u) != 0u;
+        float thresh = bold ? 0.455f : 0.495f;
+        float edge = clamp(aa * 0.14f + 0.055f, 0.035f, 0.14f);
+        float cov = smoothstep(thresh - edge, thresh + edge, sd);
+        if (cov > 0.005f) {
+            float4 tc = unpack_rgba(sp.rgba);
+            col = over_rgb(col, tc.rgb, tc.a * cov);
+        }
+    }
+    return col;
+}
+
+kernel void dt_render(
+    constant DevToolsUniforms &u [[buffer(0)]],
+    device const AuditBoxGpu *audit_boxes [[buffer(1)]],
+    device const TabStopGpu *tab_stops [[buffer(2)]],
+    device const FrameSampleGpu *frames [[buffer(3)]],
+    device const SpanGpu *spans [[buffer(4)]],
+    device const uchar *text_buf [[buffer(5)]],
+    device const uchar *sdf_atlas [[buffer(6)]],
+    device uchar4 *out_bgra [[buffer(7)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    // Cooperative 16x16 tile span culling
+    threadgroup uint tile_spans[DT_TILE_CAP];
+    threadgroup uint tile_cnt;
+    uint lidx = tid.y * 16u + tid.x;
+    if (lidx == 0u) tile_cnt = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float tx0 = float(tgid.x * 16u) / u.scale;
+    float ty0 = float(tgid.y * 16u) / u.scale;
+    float tx1 = tx0 + 16.0f / u.scale;
+    float ty1 = ty0 + 16.0f / u.scale;
+
+    uint nsp = min(u.span_count, DT_MAX_SPANS);
+    for (uint s = lidx; s < nsp; s += 256u) {
+        SpanGpu sp = spans[s];
+        float sx1 = sp.x + float(sp.len) * sp.cw;
+        float sy1 = sp.y + sp.ch * 1.25f;
+        if (sx1 >= tx0 - 2.0f && sp.x <= tx1 + 2.0f && sy1 >= ty0 - 2.0f && sp.y <= ty1 + 2.0f) {
+            uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint *)&tile_cnt, 1u, memory_order_relaxed);
+            if (slot < DT_TILE_CAP) tile_spans[slot] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (gid.x >= u.px_w || gid.y >= u.px_h) return;
+    uint tcnt = min(tile_cnt, DT_TILE_CAP);
+    float2 p = float2(float(gid.x) + 0.5f, float(gid.y) + 0.5f) / u.scale;
+    float aa = 0.85f / u.scale;
+
+    // ------------------------------------------------------------------------
+    // LAYER 0: Sample Pro-App Background & Chrome
+    // ------------------------------------------------------------------------
+    float3 col = u.canvas_bg.rgb;
+    float gx = fmod(p.x, 32.0f);
+    float gy = fmod(p.y, 32.0f);
+    if (gx < 1.0f || gy < 1.0f) {
+        col = over_rgb(col, u.border_subtle.rgb, u.theme_id == 1u ? 0.25f : 0.14f);
+    }
+
+    // Subtle ambient glow
+    float2 gc = float2(520.0f, 220.0f);
+    float gdist = length(p - gc) / 480.0f;
+    col += u.accent.rgb * exp(-gdist * gdist * 2.2f) * (u.theme_id == 1u ? 0.03f : 0.06f);
+
+    // Top Toolbar
+    col = draw_panel(col, p, float4(0.0f, 0.0f, 1280.0f, 48.0f), 0.0f, u.surface_bg, u.border_subtle, 1.0f, aa);
+    // Nav pills
+    col = draw_panel(col, p, float4(230.0f, 9.0f, 102.0f, 30.0f), 7.0f, u.elevated_bg, u.border_strong, 1.0f, aa);
+    col = draw_panel(col, p, float4(340.0f, 9.0f, 92.0f, 30.0f), 7.0f, u.elevated_bg, u.border_subtle, 1.0f, aa);
+    col = draw_panel(col, p, float4(440.0f, 9.0f, 82.0f, 30.0f), 7.0f, u.elevated_bg, u.border_subtle, 1.0f, aa);
+    // Inspector toggle button
+    float4 insp_fill = u.overlay_open ? u.accent : u.elevated_bg;
+    col = draw_panel(col, p, float4(618.0f, 9.0f, 146.0f, 30.0f), 7.0f, insp_fill, u.accent, 1.0f, aa);
+    // Theme toggle button
+    col = draw_panel(col, p, float4(774.0f, 9.0f, 104.0f, 30.0f), 7.0f, u.elevated_bg, u.border_subtle, 1.0f, aa);
+
+    // Sidebar Nav
+    col = draw_panel(col, p, float4(0.0f, 48.0f, 210.0f, 672.0f), 0.0f, u.surface_bg, u.border_subtle, 1.0f, aa);
+    for (uint si = 0u; si < 4u; ++si) {
+        float sy = 96.0f + float(si) * 44.0f;
+        bool active_sb = (u.mode == si) && (u.overlay_open != 0u);
+        float4 sb_fill = active_sb ? float4(u.accent.rgb, 0.18f) : u.elevated_bg;
+        float4 sb_bord = active_sb ? u.accent : u.border_subtle;
+        col = draw_panel(col, p, float4(14.0f, sy, 182.0f, 34.0f), 7.0f, sb_fill, sb_bord, 1.0f, aa);
+    }
+
+    // Hero Card
+    col = draw_panel(col, p, float4(236.0f, 74.0f, 636.0f, 212.0f), 12.0f, u.surface_bg, u.border_strong, 1.0f, aa);
+    // Accent banner strip inside hero card
+    col = draw_panel(col, p, float4(258.0f, 168.0f, 592.0f, 2.0f), 1.0f, float4(u.accent.rgb, 0.35f), float4(0.0f), 0.0f, aa);
+    // Clip Host box
+    float4 clip_host = float4(258.0f, 198.0f, 210.0f, 56.0f);
+    col = draw_panel(col, p, clip_host, 8.0f, u.elevated_bg, u.border_strong, 1.0f, aa);
+    // Overflowing Badge (clipped visibly with dashed overflow tail when not fixed!)
+    float4 badge_r = float4(270.0f, 212.0f, u.badge_w, 28.0f);
+    float4 badge_fill = (u.fix_preview != 0u) ? float4(u.success.rgb, 0.24f) : float4(u.warning.rgb, 0.24f);
+    float4 badge_bord = (u.fix_preview != 0u) ? u.success : u.warning;
+    col = draw_panel(col, p, badge_r, 6.0f, badge_fill, badge_bord, 1.2f, aa);
+    // Mini status chips beside clip host
+    col = draw_panel(col, p, float4(560.0f, 198.0f, 140.0f, 56.0f), 8.0f, u.elevated_bg, u.border_subtle, 1.0f, aa);
+    col = draw_panel(col, p, float4(712.0f, 198.0f, 138.0f, 56.0f), 8.0f, u.elevated_bg, u.border_subtle, 1.0f, aa);
+
+    // Action Card
+    col = draw_panel(col, p, float4(236.0f, 310.0f, 636.0f, 184.0f), 12.0f, u.surface_bg, u.border_strong, 1.0f, aa);
+    // Btn.Save
+    col = draw_panel(col, p, float4(260.0f, 368.0f, 134.0f, 40.0f), 8.0f, u.accent, float4(1.0f, 1.0f, 1.0f, 0.25f), 1.0f, aa);
+    // Btn.Export (overlaps Btn.Save when fix_preview == 0!)
+    float4 exp_r = float4(u.export_x, 368.0f, 136.0f, 40.0f);
+    col = draw_panel(col, p, exp_r, 8.0f, float4(u.elevated_bg.rgb, 0.90f), u.border_strong, 1.2f, aa);
+    // Unlabeled icon button
+    float4 icon_r = float4(572.0f, 368.0f, 48.0f, 40.0f);
+    col = draw_panel(col, p, icon_r, 8.0f, u.elevated_bg, u.border_strong, 1.0f, aa);
+    float2 ic = icon_r.xy + icon_r.zw * 0.5f;
+    float d_ic = abs(length(p - ic) - 6.5f) - 1.4f;
+    col = over_rgb(col, u.accent.rgb, smoothstep(aa, -aa, d_ic));
+    // Gain Slider
+    float4 sld_r = float4(260.0f, 434.0f, 360.0f, 28.0f);
+    col = draw_panel(col, p, sld_r, 6.0f, u.elevated_bg, u.border_subtle, 1.0f, aa);
+    col = draw_panel(col, p, float4(272.0f, 445.0f, 336.0f, 6.0f), 3.0f, float4(u.border_strong.rgb, 0.5f), float4(0.0f), 0.0f, aa);
+    col = draw_panel(col, p, float4(272.0f, 445.0f, 210.0f, 6.0f), 3.0f, u.accent, float4(0.0f), 0.0f, aa);
+    float d_knob = length(p - float2(482.0f, 448.0f)) - 8.0f;
+    col = over_rgb(col, float3(1.0f), smoothstep(aa, -aa, d_knob));
+
+    // Bottom Canvas Telemetry Strip
+    col = draw_panel(col, p, float4(236.0f, 520.0f, 636.0f, 174.0f), 12.0f, u.surface_bg, u.border_subtle, 1.0f, aa);
+    // Mini frame sparkline inside the bottom app strip
+    if (p.x >= 256.0f && p.x <= 852.0f && p.y >= 578.0f && p.y <= 674.0f && u.hist_count > 0u) {
+        float bx = (p.x - 256.0f) / 596.0f;
+        uint bi = min(uint(bx * float(u.hist_count)), u.hist_count - 1u);
+        uint tot = frames[bi].total_us;
+        float norm = clamp(float(tot) / 22000.0f, 0.02f, 1.0f);
+        float bar_top = 674.0f - norm * 92.0f;
+        float bud_y = 674.0f - (16670.0f / 22000.0f) * 92.0f;
+        if (p.y >= bar_top && fmod(p.x - 256.0f, 4.96f) < 3.4f) {
+            float3 bcol = (tot > 16670u) ? u.danger.rgb : ((tot > 10000u) ? u.warning.rgb : u.success.rgb);
+            col = over_rgb(col, bcol, 0.65f);
+        }
+        if (abs(p.y - bud_y) < 0.9f && fmod(p.x, 8.0f) < 4.5f) {
+            col = over_rgb(col, u.danger.rgb, 0.7f);
+        }
+    }
+
+    // Optional Modal Focus-Trap Dialog
+    if (u.modal_open != 0u) {
+        if (p.x < 896.0f && p.y > 48.0f) {
+            col = over_rgb(col, float3(0.02f, 0.03f, 0.06f), 0.56f);
+        }
+        float4 mr = u.trap_rect;
+        col = draw_panel(col, p, mr, 14.0f, u.elevated_bg, u.accent, 1.6f, aa);
+        col = draw_panel(col, p, float4(476.0f, 382.0f, 84.0f, 34.0f), 8.0f, u.surface_bg, u.border_strong, 1.0f, aa);
+        col = draw_panel(col, p, float4(572.0f, 382.0f, 92.0f, 34.0f), 8.0f, u.accent, float4(1.0f, 1.0f, 1.0f, 0.2f), 1.0f, aa);
+        col = draw_panel(col, p, float4(676.0f, 382.0f, 64.0f, 34.0f), 8.0f, u.surface_bg, u.border_strong, 1.0f, aa);
+    }
+
+    // ------------------------------------------------------------------------
+    // LAYER 1: Active DevTools Overlay (Cmd+Shift+I)
+    // ------------------------------------------------------------------------
+    if (u.overlay_open != 0u) {
+        // MODE 0: Box-Model Inspector Overlay on Stage
+        if (u.mode == 0u && p.x < 896.0f && p.y >= 48.0f) {
+            float4 mr = u.margin_rect;
+            float4 br = u.border_rect;
+            float4 pr = u.padding_rect;
+            float4 cr = u.content_rect;
+
+            if (sd_box(p, mr, 0.0f) <= 0.0f && sd_box(p, br, 0.0f) > 0.0f) {
+                col = over_rgb(col, float3(0.96f, 0.62f, 0.04f), 0.36f);
+            }
+            if (sd_box(p, br, 0.0f) <= 0.0f && sd_box(p, pr, 0.0f) > 0.0f) {
+                col = over_rgb(col, float3(0.92f, 0.70f, 0.03f), 0.55f);
+            }
+            if (sd_box(p, pr, 0.0f) <= 0.0f && sd_box(p, cr, 0.0f) > 0.0f) {
+                col = over_rgb(col, float3(0.06f, 0.73f, 0.51f), 0.36f);
+            }
+            if (sd_box(p, cr, 0.0f) <= 0.0f) {
+                col = over_rgb(col, float3(0.22f, 0.74f, 0.97f), 0.40f);
+            }
+            col = draw_dashed_rect(col, p, mr, float3(0.96f, 0.62f, 0.04f), 0.85f, 4.0f, aa);
+            col = draw_dashed_rect(col, p, br, float3(0.22f, 0.74f, 0.97f), 0.95f, 1000.0f, aa);
+            col = draw_dashed_rect(col, p, cr, float3(0.22f, 0.74f, 0.97f), 0.70f, 3.0f, aa);
+
+            // Crosshair alignment ruler guides across viewport
+            if (abs(p.x - br.x) < 0.7f || abs(p.x - (br.x + br.z)) < 0.7f ||
+                abs(p.y - br.y) < 0.7f || abs(p.y - (br.y + br.w)) < 0.7f) {
+                if (fmod(p.x + p.y, 10.0f) < 5.0f) {
+                    col = over_rgb(col, u.accent.rgb, 0.45f);
+                }
+            }
+            // Dimension tooltip pill above inspected node
+            float4 dim_pill = float4(br.x - 4.0f, max(54.0f, br.y - 26.0f), 198.0f, 21.0f);
+            col = draw_panel(col, p, dim_pill, 6.0f, float4(0.05f, 0.08f, 0.14f, 0.94f), u.accent, 1.1f, aa);
+        }
+
+        // MODE 1: FocusTree Tab-Order Visualizer Overlay
+        if (u.mode == 1u && p.x < 896.0f && p.y >= 48.0f) {
+            if (u.trap_active != 0u) {
+                col = draw_dashed_rect(col, p, float4(u.trap_rect.x - 6.0f, u.trap_rect.y - 6.0f, u.trap_rect.z + 12.0f, u.trap_rect.w + 12.0f), u.danger.rgb, 0.95f, 8.0f, aa);
+            }
+            uint sc = min(u.stop_count, DT_MAX_STOPS);
+            for (uint i = 0u; i + 1u < sc; ++i) {
+                float4 a_r = tab_stops[i].rect;
+                float4 b_r = tab_stops[i + 1u].rect;
+                float2 ca = a_r.xy + a_r.zw * 0.5f;
+                float2 cb = b_r.xy + b_r.zw * 0.5f;
+                float3 lcol = (u.trap_active != 0u) ? u.danger.rgb : u.accent.rgb;
+                col = draw_arrow(col, p, ca, cb, lcol, 0.85f, aa);
+            }
+            for (uint i = 0u; i < sc; ++i) {
+                TabStopGpu st = tab_stops[i];
+                bool is_foc = (st.flags & 1u) != 0u;
+                float3 rcol = is_foc ? u.success.rgb : ((u.trap_active != 0u) ? u.danger.rgb : u.accent.rgb);
+                col = draw_dashed_rect(col, p, st.rect, rcol, is_foc ? 1.0f : 0.72f, is_foc ? 1000.0f : 5.0f, aa);
+                float2 bc = float2(st.rect.x + 2.0f, st.rect.y + 2.0f);
+                float db = length(p - bc) - 10.5f;
+                if (db < aa + 1.5f) {
+                    col = over_rgb(col, rcol, smoothstep(aa, -aa, db));
+                    col = over_rgb(col, float3(1.0f), smoothstep(aa, -aa, abs(db) - 0.8f));
+                }
+            }
+        }
+
+        // MODE 2: Automated Layout & WCAG Audit Highlights on Stage
+        if (u.mode == 2u && p.x < 896.0f && p.y >= 48.0f) {
+            uint ac = min(u.audit_count, DT_MAX_AUDIT);
+            for (uint i = 0u; i < ac; ++i) {
+                AuditBoxGpu ab = audit_boxes[i];
+                float3 hcol = (ab.severity >= 3u) ? u.danger.rgb : u.warning.rgb;
+                if (sd_box(p, ab.rect, 0.0f) <= 0.0f) {
+                    // Diagonal hazard stripes on overlap errors
+                    if (ab.kind == 0u && fmod(p.x + p.y, 10.0f) < 4.5f) {
+                        col = over_rgb(col, hcol, 0.45f);
+                    } else {
+                        col = over_rgb(col, hcol, 0.16f);
+                    }
+                }
+                col = draw_dashed_rect(col, p, ab.rect, hcol, 0.95f, (ab.kind == 0u) ? 4.0f : 6.0f, aa);
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // RIGHT-SIDE DEVTOOLS INSPECTOR DOCK (x = 896..1280)
+        // --------------------------------------------------------------------
+        float4 dock = float4(896.0f, 48.0f, 384.0f, 672.0f);
+        float4 dock_bg = (u.theme_id == 1u) ? float4(0.96f, 0.97f, 0.98f, 0.98f) : float4(0.06f, 0.08f, 0.12f, 0.97f);
+        col = draw_panel(col, p, dock, 0.0f, dock_bg, u.border_strong, 1.2f, aa);
+
+        // 4 Mode Tabs across dock top (y = 48..92)
+        for (uint ti = 0u; ti < 4u; ++ti) {
+            float4 tr = float4(896.0f + float(ti) * 96.0f, 48.0f, 96.0f, 44.0f);
+            bool active_tab = (u.mode == ti);
+            float4 tfill = active_tab ? float4(u.accent.rgb, 0.16f) : float4(0.0f);
+            col = draw_panel(col, p, tr, 0.0f, tfill, u.border_subtle, 0.8f, aa);
+            if (active_tab) {
+                col = draw_panel(col, p, float4(tr.x + 8.0f, 89.0f, 80.0f, 3.0f), 1.5f, u.accent, float4(0.0f), 0.0f, aa);
+            }
+        }
+
+        if (u.mode == 0u) {
+            // Nested visual Box-Model diagram inside dock
+            float4 bm_m = float4(928.0f, 134.0f, 320.0f, 196.0f);
+            float4 bm_b = float4(958.0f, 160.0f, 260.0f, 144.0f);
+            float4 bm_p = float4(982.0f, 180.0f, 212.0f, 104.0f);
+            float4 bm_c = float4(1012.0f, 204.0f, 152.0f, 56.0f);
+            col = draw_panel(col, p, bm_m, 4.0f, float4(0.96f, 0.62f, 0.04f, 0.24f), float4(0.96f, 0.62f, 0.04f, 0.85f), 1.0f, aa);
+            col = draw_panel(col, p, bm_b, 4.0f, float4(0.92f, 0.70f, 0.03f, 0.28f), float4(0.92f, 0.70f, 0.03f, 0.90f), 1.0f, aa);
+            col = draw_panel(col, p, bm_p, 4.0f, float4(0.06f, 0.73f, 0.51f, 0.26f), float4(0.06f, 0.73f, 0.51f, 0.90f), 1.0f, aa);
+            col = draw_panel(col, p, bm_c, 4.0f, float4(0.22f, 0.74f, 0.97f, 0.34f), float4(0.22f, 0.74f, 0.97f, 0.95f), 1.2f, aa);
+            // Properties card
+            col = draw_panel(col, p, float4(916.0f, 356.0f, 344.0f, 224.0f), 10.0f, u.elevated_bg, u.border_subtle, 1.0f, aa);
+            // Legend strip
+            col = draw_panel(col, p, float4(916.0f, 600.0f, 344.0f, 58.0f), 10.0f, u.elevated_bg, u.border_subtle, 1.0f, aa);
+        } else if (u.mode == 1u) {
+            // FocusTree Summary & Trap Banner
+            float4 trap_card = float4(916.0f, 114.0f, 344.0f, 76.0f);
+            float4 tb_bord = (u.trap_active != 0u) ? u.danger : u.accent;
+            col = draw_panel(col, p, trap_card, 10.0f, u.elevated_bg, tb_bord, 1.2f, aa);
+            // Stop list rows
+            uint rows = min(u.stop_count, 8u);
+            for (uint ri = 0u; ri < rows; ++ri) {
+                float ry = 212.0f + float(ri) * 48.0f;
+                bool is_foc = (tab_stops[ri].flags & 1u) != 0u;
+                col = draw_panel(col, p, float4(916.0f, ry, 344.0f, 40.0f), 8.0f, is_foc ? float4(u.success.rgb, 0.16f) : u.elevated_bg, is_foc ? u.success : u.border_subtle, 1.0f, aa);
+            }
+        } else if (u.mode == 2u) {
+            // Audit Score Summary Card
+            bool all_ok = (u.audit_count == 0u);
+            float4 sum_bord = all_ok ? u.success : u.danger;
+            col = draw_panel(col, p, float4(916.0f, 114.0f, 344.0f, 82.0f), 10.0f, u.elevated_bg, sum_bord, 1.4f, aa);
+            // Diagnostic issue rows
+            uint rows = min(u.audit_count, 5u);
+            for (uint ri = 0u; ri < rows; ++ri) {
+                AuditBoxGpu ab = audit_boxes[ri];
+                float ry = 214.0f + float(ri) * 68.0f;
+                float4 ibord = (ab.severity >= 3u) ? u.danger : u.warning;
+                col = draw_panel(col, p, float4(916.0f, ry, 344.0f, 58.0f), 8.0f, u.elevated_bg, ibord, 1.0f, aa);
+                col = draw_panel(col, p, float4(924.0f, ry + 10.0f, 6.0f, 38.0f), 3.0f, ibord, float4(0.0f), 0.0f, aa);
+            }
+            if (all_ok) {
+                col = draw_panel(col, p, float4(916.0f, 224.0f, 344.0f, 110.0f), 10.0f, float4(u.success.rgb, 0.12f), u.success, 1.2f, aa);
+            }
+            // One-Click Fix Preview Button
+            float4 fix_btn = float4(914.0f, 594.0f, 348.0f, 44.0f);
+            float4 fix_fill = (u.fix_preview != 0u) ? u.success : u.accent;
+            col = draw_panel(col, p, fix_btn, 9.0f, fix_fill, float4(1.0f, 1.0f, 1.0f, 0.25f), 1.0f, aa);
+        } else {
+            // MODE 3: 120-Frame Stacked GPU Budget Waterfall Histogram
+            col = draw_panel(col, p, float4(916.0f, 114.0f, 344.0f, 92.0f), 10.0f, u.elevated_bg, u.border_subtle, 1.0f, aa);
+            float4 chart = float4(916.0f, 226.0f, 344.0f, 260.0f);
+            col = draw_panel(col, p, chart, 10.0f, u.elevated_bg, u.border_strong, 1.0f, aa);
+
+            if (p.x >= 926.0f && p.x <= 1250.0f && p.y >= 246.0f && p.y <= 474.0f && u.hist_count > 0u) {
+                float plot_h = 228.0f;
+                float plot_bot = 474.0f;
+                float max_us = 22000.0f;
+                float budget_y = plot_bot - (16670.0f / max_us) * plot_h;
+                float fx = (p.x - 926.0f) / 324.0f;
+                uint bi = min(uint(fx * float(u.hist_count)), u.hist_count - 1u);
+                FrameSampleGpu fs = frames[bi];
+                if (fmod(p.x - 926.0f, 2.7f) < 1.95f) {
+                    float h_lay = (float(fs.layout_us) / max_us) * plot_h;
+                    float h_pnt = (float(fs.paint_us) / max_us) * plot_h;
+                    float h_gpu = (float(fs.gpu_us) / max_us) * plot_h;
+                    float y0 = plot_bot;
+                    float y1 = y0 - h_lay;
+                    float y2 = y1 - h_pnt;
+                    float y3 = y2 - h_gpu;
+                    if (p.y <= y0 && p.y > y1) {
+                        col = over_rgb(col, float3(0.22f, 0.74f, 0.97f), 0.92f);
+                    } else if (p.y <= y1 && p.y > y2) {
+                        col = over_rgb(col, float3(0.66f, 0.33f, 0.97f), 0.92f);
+                    } else if (p.y <= y2 && p.y > y3) {
+                        float3 gcol = (fs.total_us > 16670u) ? u.danger.rgb : u.success.rgb;
+                        col = over_rgb(col, gcol, 0.95f);
+                    }
+                }
+                if (abs(p.y - budget_y) < 1.1f && fmod(p.x, 8.0f) < 4.5f) {
+                    col = over_rgb(col, u.danger.rgb, 0.95f);
+                }
+            }
+            // Pass Legend & Zero-Alloc card
+            col = draw_panel(col, p, float4(916.0f, 504.0f, 344.0f, 152.0f), 10.0f, u.elevated_bg, u.border_subtle, 1.0f, aa);
+        }
+    }
+
+    // Composite SDF typography across entire frame
+    col = composite_text(col, p, aa, tcnt, tile_spans, spans, text_buf, sdf_atlas);
+
+    float3 srgb = clamp(col, 0.0f, 1.0f);
+    uchar r8 = uchar(clamp(int(srgb.r * 255.0f + 0.5f), 0, 255));
+    uchar g8 = uchar(clamp(int(srgb.g * 255.0f + 0.5f), 0, 255));
+    uchar b8 = uchar(clamp(int(srgb.b * 255.0f + 0.5f), 0, 255));
+    out_bgra[gid.y * u.px_w + gid.x] = uchar4(b8, g8, r8, 255u);
+}
+"""

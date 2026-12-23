@@ -1,0 +1,1093 @@
+namespace blood_workbench
+
+/// Single-pass unified Apple Silicon Metal GPU compute shader for Blood Workbench.
+/// Renders the entire 1280x720 (2560x1440 Retina 2x) pro developer workstation
+/// directly from live BloodMagic core buffers with zero steady-state allocations.
+pub const MSL_WORKBENCH_SHADER: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+#define WB_ATLAS_W 512u
+#define WB_ATLAS_H 384u
+#define WB_CELL_W 32u
+#define WB_CELL_H 64u
+#define WB_ATLAS_COLS 16u
+
+#define WB_ED_ROWS 22u
+#define WB_ED_COLS 76u
+#define WB_CHART_N 128u
+#define WB_SPARK_ROWS 12u
+#define WB_SPARK_N 16u
+#define WB_MAX_ICONS 32u
+#define WB_MAX_SEGS 512u
+#define WB_MAX_SPANS 512u
+#define WB_MAX_TEXT 8192u
+#define WB_TX 16u
+#define WB_TY 16u
+#define WB_TILE_W 80.0f
+#define WB_TILE_H 45.0f
+#define WB_TILE_STRIDE 17u
+
+// ============================================================================
+// SECTION 1: STARTUP JUMP-FLOOD SDF ATLAS BAKER (512 x 384)
+// ============================================================================
+
+struct WbJfaParams {
+    uint width;
+    uint height;
+    uint step;
+    float max_dist;
+};
+
+static inline float wb_alpha_at(device const uchar *alpha_in, int x, int y, int w, int h) {
+    int cx = clamp(x, 0, w - 1);
+    int cy = clamp(y, 0, h - 1);
+    return float(alpha_in[uint(cy) * uint(w) + uint(cx)]) * (1.0f / 255.0f);
+}
+
+kernel void wb_jfa_seed(
+    constant WbJfaParams &p [[buffer(0)]],
+    device const uchar *alpha_in [[buffer(1)]],
+    device float2 *jfa_dst [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    int x = int(gid.x);
+    int y = int(gid.y);
+    int w = int(p.width);
+    int h = int(p.height);
+    float a = wb_alpha_at(alpha_in, x, y, w, h);
+    bool inside = a >= 0.5f;
+    bool is_edge = false;
+    for (int dy = -1; dy <= 1 && !is_edge; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            bool n_in = wb_alpha_at(alpha_in, x + dx, y + dy, w, h) >= 0.5f;
+            if (n_in != inside) {
+                is_edge = true;
+                break;
+            }
+        }
+    }
+    uint idx = gid.y * p.width + gid.x;
+    jfa_dst[idx] = is_edge ? float2(float(x), float(y)) : float2(-1.0f, -1.0f);
+}
+
+kernel void wb_jfa_step(
+    constant WbJfaParams &p [[buffer(0)]],
+    device const float2 *jfa_src [[buffer(1)]],
+    device float2 *jfa_dst [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    int x = int(gid.x);
+    int y = int(gid.y);
+    int w = int(p.width);
+    int h = int(p.height);
+    int s = int(p.step);
+    float2 cur = float2(float(x), float(y));
+    float2 best = float2(-1.0f, -1.0f);
+    float best_d2 = 1e30f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            int nx = x + dx * s;
+            int ny = y + dy * s;
+            if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+            float2 seed = jfa_src[uint(ny) * p.width + uint(nx)];
+            if (seed.x >= 0.0f) {
+                float2 d = seed - cur;
+                float d2 = dot(d, d);
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    best = seed;
+                }
+            }
+        }
+    }
+    jfa_dst[gid.y * p.width + gid.x] = best;
+}
+
+kernel void wb_jfa_pack(
+    constant WbJfaParams &p [[buffer(0)]],
+    device const uchar *alpha_in [[buffer(1)]],
+    device const float2 *jfa_src [[buffer(2)]],
+    device uchar *sdf_out [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    uint idx = gid.y * p.width + gid.x;
+    float a = float(alpha_in[idx]) * (1.0f / 255.0f);
+    float2 seed = jfa_src[idx];
+    float dist = p.max_dist;
+    if (seed.x >= 0.0f) {
+        dist = min(length(seed - float2(float(gid.x), float(gid.y))), p.max_dist);
+    }
+    float signed_d = (a >= 0.5f) ? dist : -dist;
+    float norm = clamp(0.5f + 0.5f * (signed_d / max(p.max_dist, 1.0f)), 0.0f, 1.0f);
+    sdf_out[idx] = uchar(norm * 255.0f + 0.5f);
+}
+
+// ============================================================================
+// SECTION 2: PRIMITIVES, SDF SAMPLING & VECTOR HELPERS
+// ============================================================================
+
+static inline float sd_rounded_box(float2 p, float2 center, float2 half_size, float r) {
+    float2 d = abs(p - center) - (half_size - float2(r));
+    return length(max(d, 0.0f)) + min(max(d.x, d.y), 0.0f) - r;
+}
+
+static inline float sd_rrect(float2 p, float4 rect, float r) {
+    float2 hs = rect.zw * 0.5f;
+    float rr = min(r, min(hs.x, hs.y));
+    return sd_rounded_box(p, rect.xy + hs, hs, rr);
+}
+
+static inline float sd_seg(float2 p, float2 a, float2 b) {
+    float2 pa = p - a;
+    float2 ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6f), 0.0f, 1.0f);
+    return length(pa - ba * h);
+}
+
+static inline float3 over_col(float3 dst, float3 src, float a) {
+    return mix(dst, src, clamp(a, 0.0f, 1.0f));
+}
+
+static inline float3 hsv_to_rgb(float h, float s, float v) {
+    float hh = fmod(h, 360.0f);
+    if (hh < 0.0f) hh += 360.0f;
+    float c = v * s;
+    float x = c * (1.0f - fabs(fmod(hh / 60.0f, 2.0f) - 1.0f));
+    float m = v - c;
+    float3 rgb = float3(0.0f);
+    if (hh < 60.0f) rgb = float3(c, x, 0.0f);
+    else if (hh < 120.0f) rgb = float3(x, c, 0.0f);
+    else if (hh < 180.0f) rgb = float3(0.0f, c, x);
+    else if (hh < 240.0f) rgb = float3(0.0f, x, c);
+    else if (hh < 300.0f) rgb = float3(x, 0.0f, c);
+    else rgb = float3(c, 0.0f, x);
+    return rgb + float3(m);
+}
+
+static inline float sample_sdf_bilinear(device const uchar *atlas, float u, float v) {
+    float x = clamp(u, 0.0f, float(WB_ATLAS_W - 2u));
+    float y = clamp(v, 0.0f, float(WB_ATLAS_H - 2u));
+    uint ix = uint(x);
+    uint iy = uint(y);
+    float fx = x - float(ix);
+    float fy = y - float(iy);
+    uint row0 = iy * WB_ATLAS_W + ix;
+    uint row1 = row0 + WB_ATLAS_W;
+    float a = float(atlas[row0]);
+    float b = float(atlas[row0 + 1u]);
+    float c = float(atlas[row1]);
+    float d = float(atlas[row1 + 1u]);
+    return mix(mix(a, b, fx), mix(c, d, fx), fy) * (1.0f / 255.0f);
+}
+
+static inline float sample_glyph_cov(
+    device const uchar *atlas,
+    uchar ch,
+    float lx,
+    float ly,
+    float cw,
+    float ch_h,
+    float aa_px,
+    bool bold
+) {
+    if (ch <= 32u || ch >= 127u) return 0.0f;
+    if (lx < 0.0f || lx >= cw || ly < 0.0f || ly >= ch_h) return 0.0f;
+    uint gi = uint(ch - 32u);
+    uint col = gi % WB_ATLAS_COLS;
+    uint row = gi / WB_ATLAS_COLS;
+    float u = float(col * WB_CELL_W) + (lx / cw) * float(WB_CELL_W);
+    float v = float(row * WB_CELL_H) + (ly / ch_h) * float(WB_CELL_H);
+    float sd = sample_sdf_bilinear(atlas, u, v);
+    float edge = bold ? 0.455f : 0.495f;
+    float w = clamp(0.058f / max(aa_px, 0.5f), 0.022f, 0.095f);
+    return smoothstep(edge - w, edge + w, sd);
+}
+
+// WbSpan packed as 8 uints (32 bytes):
+// [0] x (float bits)
+// [1] y (float bits)
+// [2] char_w (float bits)
+// [3] char_h (float bits)
+// [4] start_off
+// [5] len
+// [6] color rgba8 (r<<24 | g<<16 | b<<8 | a)
+// [7] flags (layer in bits 0..7, bold in bit 8)
+static inline float3 draw_spans_tile(
+    float3 col,
+    float2 p,
+    float scale,
+    device const uint *spans,
+    device const uint *tiles,
+    device const uchar *text_bytes,
+    device const uchar *atlas
+) {
+    uint tx = min(uint(max(p.x, 0.0f) / WB_TILE_W), WB_TX - 1u);
+    uint ty = min(uint(max(p.y, 0.0f) / WB_TILE_H), WB_TY - 1u);
+    uint boff = (ty * WB_TX + tx) * WB_TILE_STRIDE;
+    uint cnt = min(tiles[boff], WB_TILE_STRIDE - 1u);
+    for (uint bi = 0u; bi < cnt; ++bi) {
+        uint base = tiles[boff + 1u + bi] * 8u;
+        float sy = as_type<float>(spans[base + 1u]);
+        float ch_h = as_type<float>(spans[base + 3u]);
+        if (p.y < sy || p.y >= sy + ch_h) continue;
+        float sx = as_type<float>(spans[base + 0u]);
+        float cw = as_type<float>(spans[base + 2u]);
+        uint slen = spans[base + 5u];
+        if (slen == 0u) continue;
+        float total_w = float(slen) * cw;
+        if (p.x < sx || p.x >= sx + total_w) continue;
+        float dx = p.x - sx;
+        uint ci = uint(dx / cw);
+        if (ci >= slen) continue;
+        uint off = spans[base + 4u] + ci;
+        if (off >= WB_MAX_TEXT) continue;
+        uchar ch = text_bytes[off];
+        if (ch <= 32u || ch >= 127u) continue;
+        uint flags = spans[base + 7u];
+        bool bold = (flags & 256u) != 0u;
+        float cov = sample_glyph_cov(atlas, ch, dx - float(ci) * cw, p.y - sy, cw, ch_h, scale, bold);
+        if (cov > 0.002f) {
+            uint packed = spans[base + 6u];
+            float3 tc = float3(
+                float((packed >> 24u) & 255u),
+                float((packed >> 16u) & 255u),
+                float((packed >> 8u) & 255u)
+            ) * (1.0f / 255.0f);
+            float ta = float(packed & 255u) * (1.0f / 255.0f);
+            col = over_col(col, tc, cov * ta);
+        }
+    }
+    return col;
+}
+
+static inline float3 draw_spans_range(
+    float3 col,
+    float2 p,
+    float scale,
+    device const uint *spans,
+    uint i_start,
+    uint i_end,
+    device const uchar *text_bytes,
+    device const uchar *atlas
+) {
+    for (uint i = i_start; i < i_end; ++i) {
+        uint base = i * 8u;
+        uint slen = spans[base + 5u];
+        if (slen == 0u) continue;
+        float sy = as_type<float>(spans[base + 1u]);
+        float ch_h = as_type<float>(spans[base + 3u]);
+        if (p.y < sy || p.y >= sy + ch_h) continue;
+        float sx = as_type<float>(spans[base + 0u]);
+        float cw = as_type<float>(spans[base + 2u]);
+        float total_w = float(slen) * cw;
+        if (p.x < sx || p.x >= sx + total_w) continue;
+        float dx = p.x - sx;
+        uint ci = uint(dx / cw);
+        if (ci >= slen) continue;
+        uint off = spans[base + 4u] + ci;
+        if (off >= WB_MAX_TEXT) continue;
+        uchar ch = text_bytes[off];
+        if (ch <= 32u || ch >= 127u) continue;
+        uint flags = spans[base + 7u];
+        bool bold = (flags & 256u) != 0u;
+        float cov = sample_glyph_cov(atlas, ch, dx - float(ci) * cw, p.y - sy, cw, ch_h, scale, bold);
+        if (cov > 0.002f) {
+            uint packed = spans[base + 6u];
+            float3 tc = float3(
+                float((packed >> 24u) & 255u),
+                float((packed >> 16u) & 255u),
+                float((packed >> 8u) & 255u)
+            ) * (1.0f / 255.0f);
+            float ta = float(packed & 255u) * (1.0f / 255.0f);
+            col = over_col(col, tc, cov * ta);
+        }
+    }
+    return col;
+}
+
+static inline float3 draw_icons_layer(
+    float3 col,
+    float2 p,
+    float aa,
+    uint target_layer,
+    device const float *icon_boxes,
+    device const float *segs
+) {
+    for (uint i = 0u; i < WB_MAX_ICONS; ++i) {
+        uint ib = i * 8u;
+        float w = icon_boxes[ib + 2u];
+        if (w <= 0.0f) break;
+        uint layer = uint(icon_boxes[ib + 7u] + 0.5f);
+        if (layer != target_layer) continue;
+        float x = icon_boxes[ib + 0u];
+        float y = icon_boxes[ib + 1u];
+        float h = icon_boxes[ib + 3u];
+        if (p.x < x - 2.0f || p.x > x + w + 2.0f || p.y < y - 2.0f || p.y > y + h + 2.0f) continue;
+        uint start = uint(icon_boxes[ib + 4u] + 0.5f);
+        uint count = uint(icon_boxes[ib + 5u] + 0.5f);
+        float hw = icon_boxes[ib + 6u];
+        float best_d = 1e9f;
+        float3 sc = float3(1.0f);
+        float sa = 0.0f;
+        for (uint k = 0u; k < count; ++k) {
+            uint si = (start + k) * 8u;
+            if (start + k >= WB_MAX_SEGS) break;
+            float2 a = float2(segs[si + 0u], segs[si + 1u]);
+            float2 b = float2(segs[si + 2u], segs[si + 3u]);
+            float d = sd_seg(p, a, b);
+            if (d < best_d) {
+                best_d = d;
+                sc = float3(segs[si + 4u], segs[si + 5u], segs[si + 6u]);
+                sa = segs[si + 7u];
+            }
+        }
+        float cov = smoothstep(hw + aa, hw - aa, best_d);
+        if (cov > 0.002f) {
+            col = over_col(col, sc, cov * sa);
+        }
+    }
+    return col;
+}
+
+static inline float3 token_color(uchar tk, bool is_paper, float3 accent) {
+    if (is_paper) {
+        switch (tk) {
+            case 1u: return float3(0.55f, 0.16f, 0.62f); // Keyword
+            case 2u: return float3(0.06f, 0.42f, 0.58f); // TypeName
+            case 3u: return float3(0.10f, 0.48f, 0.24f); // StringLit
+            case 4u: return float3(0.72f, 0.34f, 0.04f); // NumberLit
+            case 5u: return float3(0.47f, 0.50f, 0.55f); // Comment
+            case 6u: return float3(0.32f, 0.36f, 0.42f); // Operator
+            case 7u: return float3(0.78f, 0.14f, 0.16f); // Error
+            case 8u: return float3(0.72f, 0.45f, 0.02f); // Warn
+            case 9u: return accent * 0.78f;              // Info
+            default: return float3(0.13f, 0.15f, 0.19f); // Plain
+        }
+    }
+    switch (tk) {
+        case 1u: return float3(0.78f, 0.56f, 1.00f); // Keyword
+        case 2u: return float3(0.45f, 0.84f, 0.98f); // TypeName
+        case 3u: return float3(0.52f, 0.86f, 0.58f); // StringLit
+        case 4u: return float3(0.98f, 0.72f, 0.42f); // NumberLit
+        case 5u: return float3(0.44f, 0.49f, 0.57f); // Comment
+        case 6u: return float3(0.68f, 0.74f, 0.82f); // Operator
+        case 7u: return float3(0.98f, 0.38f, 0.38f); // Error
+        case 8u: return float3(0.95f, 0.73f, 0.28f); // Warn
+        case 9u: return mix(accent, float3(1.0f), 0.18f);
+        default: return float3(0.86f, 0.89f, 0.94f); // Plain
+    }
+}
+
+static inline float3 status_color(uchar st, bool is_paper) {
+    if (st == 0u) return is_paper ? float3(0.10f, 0.55f, 0.28f) : float3(0.25f, 0.78f, 0.45f);
+    if (st == 1u) return is_paper ? float3(0.72f, 0.46f, 0.04f) : float3(0.92f, 0.70f, 0.24f);
+    if (st == 2u) return is_paper ? float3(0.78f, 0.18f, 0.18f) : float3(0.98f, 0.36f, 0.36f);
+    return is_paper ? float3(0.45f, 0.48f, 0.54f) : float3(0.50f, 0.55f, 0.63f);
+}
+
+static inline float4 get_rect(device const float *rects, uint idx) {
+    uint b = idx * 4u;
+    return float4(rects[b], rects[b + 1u], rects[b + 2u], rects[b + 3u]);
+}
+
+// ============================================================================
+// SECTION 3: MAIN UNIFIED WORKBENCH COMPUTE KERNEL
+// ============================================================================
+
+kernel void wb_render(
+    constant float *u [[buffer(0)]],
+    device const float *rects [[buffer(1)]],
+    device const float *charts [[buffer(2)]],
+    device const float *sparklines [[buffer(3)]],
+    device const uchar *row_status [[buffer(4)]],
+    device const float *row_cpu [[buffer(5)]],
+    device const uchar *ed_chars [[buffer(6)]],
+    device const uchar *ed_tokens [[buffer(7)]],
+    device const float *minimap [[buffer(8)]],
+    device const float *swatches [[buffer(9)]],
+    device const float *segs [[buffer(10)]],
+    device const float *icon_boxes [[buffer(11)]],
+    device const uint *spans [[buffer(12)]],
+    device const uchar *text_bytes [[buffer(13)]],
+    device const uchar *atlas [[buffer(14)]],
+    device uchar4 *output [[buffer(15)]],
+    device const uint *band_idx [[buffer(16)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint res_x = uint(u[0] + 0.5f);
+    uint res_y = uint(u[1] + 0.5f);
+    if (gid.x >= res_x || gid.y >= res_y) return;
+
+    float scale = u[4];
+    float2 p = (float2(float(gid.x) + 0.5f, float(gid.y) + 0.5f)) / scale;
+    float aa = 0.72f / max(scale, 1.0f);
+    float time_s = u[5];
+    float theme_id = u[7];
+    bool is_paper = u[63] > 0.5f;
+    float3 accent = float3(u[8], u[9], u[10]);
+    float3 bg = float3(u[12], u[13], u[14]);
+    float3 panel_bg = float3(u[15], u[16], u[17]);
+    float3 elev_bg = float3(u[18], u[19], u[20]);
+    float3 border = float3(u[21], u[22], u[23]);
+    float3 muted = float3(u[27], u[28], u[29]);
+
+    float3 col = bg;
+    // Subtle atmospheric radial glow in dark themes
+    if (!is_paper) {
+        float2 uv = p / float2(1280.0f, 720.0f);
+        float glow = exp(-length(uv - float2(0.18f, 0.12f)) * 2.4f) * 0.045f;
+        float glow2 = exp(-length(uv - float2(0.84f, 0.85f)) * 2.8f) * 0.032f;
+        col += accent * glow + float3(0.35f, 0.48f, 0.95f) * glow2;
+    } else {
+        // Subtle editorial paper warmth gradient
+        col += float3(0.012f, 0.008f, -0.006f) * (1.0f - p.y / 720.0f);
+    }
+
+    // ---------- TOP CHROME BAR (0..40) ----------
+    if (p.y < 40.0f) {
+        float3 bar_col = is_paper ? mix(panel_bg, bg, 0.25f) : mix(bg, panel_bg, 0.72f);
+        col = bar_col;
+        // Brand pill glow
+        float d_brand = sd_rrect(p, float4(14.0f, 8.0f, 24.0f, 24.0f), 6.0f);
+        if (d_brand < 1.5f) {
+            float3 g0 = mix(accent, float3(0.82f, 0.36f, 0.96f), clamp((p.x - 14.0f) / 24.0f, 0.0f, 1.0f));
+            col = over_col(col, g0, smoothstep(aa, -aa, d_brand));
+        }
+        // Theme switcher segmented control (x=470..836)
+        float d_seg_bg = sd_rrect(p, float4(468.0f, 8.0f, 368.0f, 24.0f), 6.0f);
+        col = over_col(col, is_paper ? float3(0.90f, 0.89f, 0.86f) : float3(0.06f, 0.07f, 0.09f), smoothstep(aa, -aa, d_seg_bg));
+        col = over_col(col, border, smoothstep(aa, -aa, fabs(d_seg_bg) - 0.5f));
+        float sel_t = clamp(theme_id, 0.0f, 2.0f);
+        float4 active_pill = float4(471.0f + sel_t * 121.0f, 10.5f, 118.0f, 19.0f);
+        float d_tp = sd_rrect(p, active_pill, 4.5f);
+        float3 pill_fill = is_paper ? float3(1.0f, 1.0f, 0.99f) : mix(elev_bg, accent, 0.16f);
+        col = over_col(col, pill_fill, smoothstep(aa, -aa, d_tp));
+        col = over_col(col, mix(border, accent, 0.45f), smoothstep(aa, -aa, fabs(d_tp) - 0.5f) * 0.9f);
+        // Active theme dot
+        float d_tdot = length(p - float2(active_pill.x + 11.0f, 20.0f)) - 2.6f;
+        col = over_col(col, accent, smoothstep(aa, -aa, d_tdot));
+
+        // Plugin pills (x=852..1056)
+        bool p_tl = u[54] > 0.5f;
+        bool p_pr = u[55] > 0.5f;
+        bool p_pa = u[56] > 0.5f;
+        float px0[3] = {852.0f, 922.0f, 990.0f};
+        float pw0[3] = {64.0f, 62.0f, 60.0f};
+        bool pon[3] = {p_tl, p_pr, p_pa};
+        for (int k = 0; k < 3; ++k) {
+            float4 pr = float4(px0[k], 9.0f, pw0[k], 22.0f);
+            float dp = sd_rrect(p, pr, 5.0f);
+            if (dp < 2.0f) {
+                float3 pf = pon[k]
+                    ? mix(panel_bg, float3(0.22f, 0.72f, 0.44f), is_paper ? 0.14f : 0.16f)
+                    : mix(panel_bg, float3(0.88f, 0.34f, 0.32f), is_paper ? 0.14f : 0.14f);
+                col = over_col(col, pf, smoothstep(aa, -aa, dp));
+                float3 pb = pon[k] ? float3(0.22f, 0.72f, 0.44f) : float3(0.88f, 0.34f, 0.32f);
+                col = over_col(col, pb, smoothstep(aa, -aa, fabs(dp) - 0.5f) * 0.55f);
+                float dd = length(p - float2(pr.x + 9.0f, 20.0f)) - 2.3f;
+                col = over_col(col, pb, smoothstep(aa, -aa, dd));
+            }
+        }
+
+        // Cmd+K trigger button (x=1066..1182)
+        float4 cmd_r = float4(1066.0f, 8.0f, 114.0f, 24.0f);
+        float dcmd = sd_rrect(p, cmd_r, 6.0f);
+        bool pal_on = u[43] > 0.5f;
+        col = over_col(col, pal_on ? mix(elev_bg, accent, 0.22f) : elev_bg, smoothstep(aa, -aa, dcmd));
+        col = over_col(col, pal_on ? accent : border, smoothstep(aa, -aa, fabs(dcmd) - 0.5f));
+
+        // GPU timing badge (x=1190..1266)
+        float4 gpur = float4(1190.0f, 8.0f, 76.0f, 24.0f);
+        float dg = sd_rrect(p, gpur, 6.0f);
+        float3 green = is_paper ? float3(0.10f, 0.55f, 0.28f) : float3(0.25f, 0.80f, 0.46f);
+        col = over_col(col, mix(elev_bg, green, 0.12f), smoothstep(aa, -aa, dg));
+        col = over_col(col, mix(border, green, 0.45f), smoothstep(aa, -aa, fabs(dg) - 0.5f));
+
+        // Bottom hairline
+        if (p.y >= 39.0f) col = border;
+    }
+
+    // ---------- STATUS BAR (694..720) ----------
+    if (p.y >= 694.0f) {
+        col = is_paper ? mix(panel_bg, bg, 0.3f) : mix(bg, panel_bg, 0.68f);
+        if (p.y < 695.0f) col = border;
+        // Accent left status badge
+        float4 br = float4(10.0f, 699.0f, 72.0f, 16.0f);
+        float db = sd_rrect(p, br, 3.5f);
+        col = over_col(col, mix(accent, elev_bg, is_paper ? 0.18f : 0.72f), smoothstep(aa, -aa, db));
+        // Live dot
+        float dlive = length(p - float2(1198.0f, 707.0f)) - 2.6f;
+        float pulse = 0.75f + 0.25f * sin(time_s * 5.0f);
+        float3 gcol = is_paper ? float3(0.10f, 0.56f, 0.28f) : float3(0.26f, 0.84f, 0.48f);
+        col = over_col(col, gcol, smoothstep(aa, -aa, dlive) * pulse);
+    }
+
+    // ---------- 4 LIVE BM_DOCK PANES ----------
+    float active_pane = u[62];
+    bool themelab_on = u[54] > 0.5f;
+    bool profiler_on = u[55] > 0.5f;
+
+    for (uint pi = 0u; pi < 4u; ++pi) {
+        float4 r = get_rect(rects, pi);
+        if (r.z < 20.0f || r.w < 20.0f) continue;
+        if (p.x < r.x - 2.0f || p.x > r.x + r.z + 2.0f || p.y < r.y - 2.0f || p.y > r.y + r.w + 2.0f) continue;
+        float d_box = sd_rrect(p, r, 7.0f);
+        if (d_box > 1.5f) continue;
+
+        float cov_box = smoothstep(aa, -aa, d_box);
+        col = over_col(col, panel_bg, cov_box);
+
+        // Clip interior
+        if (p.x >= r.x && p.x <= r.x + r.z && p.y >= r.y && p.y <= r.y + r.w) {
+            float tab_h = 28.0f;
+            bool in_tab = p.y < r.y + tab_h;
+            if (in_tab) {
+                float3 tab_bg = is_paper ? mix(bg, panel_bg, 0.3f) : mix(bg, panel_bg, 0.55f);
+                col = tab_bg;
+                // Active tab card
+                float tw = (pi == 0u) ? 132.0f : (pi == 1u ? 142.0f : (pi == 2u ? 156.0f : 138.0f));
+                if (p.x < r.x + tw) {
+                    col = panel_bg;
+                    if (p.y < r.y + 2.2f) col = accent;
+                    if (p.x > r.x + tw - 1.0f) col = border;
+                }
+                // Secondary tab separator for Pane 0 (and ThemeLab tab on Pane 3 if enabled)
+                if (pi == 0u) {
+                    float tw2 = 122.0f;
+                    if (p.x >= r.x + tw && p.x < r.x + tw + tw2) {
+                        if (p.x > r.x + tw + tw2 - 1.0f) col = border;
+                    }
+                    // Modified dirty dot on active tab
+                    float dd = length(p - float2(r.x + tw - 14.0f, r.y + 14.5f)) - 2.6f;
+                    col = over_col(col, accent, smoothstep(aa, -aa, dd));
+                } else if (pi == 3u && themelab_on) {
+                    float tw2 = 108.0f;
+                    if (p.x >= r.x + tw && p.x < r.x + tw + tw2) {
+                        float3 tlc = mix(panel_bg, float3(0.16f, 0.63f, 0.60f), is_paper ? 0.14f : 0.16f);
+                        col = tlc;
+                        if (p.y < r.y + 2.0f) col = float3(0.16f, 0.63f, 0.60f);
+                        if (p.x > r.x + tw + tw2 - 1.0f) col = border;
+                    }
+                }
+                if (p.y >= r.y + tab_h - 1.0f) col = border;
+            }
+
+            // -------- PANE 0: BM_RICHTEXT CODE EDITOR --------
+            if (pi == 0u && !in_tab) {
+                float ed_y0 = r.y + tab_h + 6.0f;
+                float row_h = 15.6f;
+                float gut_w = 40.0f;
+                float4 mm_r = get_rect(rects, 15u);
+                float ed_x0 = r.x + gut_w + 8.0f;
+                float cw = 6.95f;
+                float ch_h = 12.6f;
+
+                // Gutter background
+                if (p.x < r.x + gut_w) {
+                    col = is_paper ? mix(bg, panel_bg, 0.4f) : mix(bg, panel_bg, 0.6f);
+                    if (p.x >= r.x + gut_w - 1.0f) col = border;
+                }
+
+                // Active caret row highlight
+                float caret_x = u[30];
+                float caret_y = u[31];
+                float cur_row_y = ed_y0 + caret_y * row_h;
+                if (p.y >= cur_row_y && p.y < cur_row_y + row_h && p.x >= r.x + gut_w && p.x < mm_r.x - 4.0f) {
+                    col = over_col(col, accent, is_paper ? 0.065f : 0.085f);
+                }
+
+                // Subtle selection band on row 6
+                float sel_y = ed_y0 + 8.0f * row_h;
+                if (p.y >= sel_y && p.y < sel_y + row_h && p.x >= ed_x0 + 4.0f * cw && p.x < ed_x0 + 36.0f * cw) {
+                    col = over_col(col, accent, is_paper ? 0.14f : 0.22f);
+                }
+
+                // O(1) syntax-highlighted cell lookup
+                if (p.x >= ed_x0 && p.x < mm_r.x - 8.0f && p.y >= ed_y0) {
+                    float ry = (p.y - ed_y0) / row_h;
+                    float rx = (p.x - ed_x0) / cw;
+                    int ri = int(floor(ry));
+                    int ci = int(floor(rx));
+                    int vis_lines = int(u[61] + 0.5f);
+                    if (ri >= 0 && ri < vis_lines && ri < int(WB_ED_ROWS) && ci >= 0 && ci < int(WB_ED_COLS)) {
+                        uint idx = uint(ri) * WB_ED_COLS + uint(ci);
+                        uchar ch = ed_chars[idx];
+                        if (ch > 32u && ch < 127u) {
+                            float ly = (ry - float(ri)) * row_h - 1.2f;
+                            float lx = (rx - float(ci)) * cw;
+                            uchar tk = ed_tokens[idx];
+                            float cov = sample_glyph_cov(atlas, ch, lx, ly, cw, ch_h, scale, tk == 1u);
+                            if (cov > 0.002f) {
+                                col = over_col(col, token_color(tk, is_paper, accent), cov);
+                            }
+                        }
+                    }
+                }
+
+                // Spring-animated blinking caret with subtle glow
+                float cx_px = ed_x0 + caret_x * cw;
+                float cy_px = cur_row_y + 1.0f;
+                float blink = u[39];
+                if (p.x >= cx_px - 3.0f && p.x <= cx_px + 5.0f && p.y >= cy_px - 1.0f && p.y <= cy_px + row_h - 1.0f) {
+                    float d_c = sd_rrect(p, float4(cx_px - 0.8f, cy_px, 2.0f, row_h - 2.0f), 1.0f);
+                    col = over_col(col, accent, exp(-max(d_c, 0.0f) * 0.9f) * 0.35f * blink);
+                    col = over_col(col, accent, smoothstep(aa, -aa, d_c) * blink);
+                }
+
+                // Right-edge minimap
+                if (p.x >= mm_r.x && p.x < mm_r.x + mm_r.z && p.y >= mm_r.y && p.y < mm_r.y + mm_r.w) {
+                    col = is_paper ? mix(bg, panel_bg, 0.35f) : mix(bg, panel_bg, 0.48f);
+                    if (p.x < mm_r.x + 1.0f) col = border;
+                    // Minimap viewport thumb
+                    float d_vp = sd_rrect(p, float4(mm_r.x + 2.0f, mm_r.y + 4.0f, mm_r.z - 4.0f, 92.0f), 3.0f);
+                    col = over_col(col, accent, smoothstep(aa, -aa, d_vp) * (is_paper ? 0.08f : 0.12f));
+                    col = over_col(col, accent, smoothstep(aa, -aa, fabs(d_vp) - 0.45f) * 0.28f);
+                    float my = p.y - (mm_r.y + 8.0f);
+                    int mrow = int(floor(my / 5.0f));
+                    if (mrow >= 0 && mrow < 64 && my >= 0.0f) {
+                        float mf = my - float(mrow) * 5.0f;
+                        if (mf < 2.4f) {
+                            float dens = minimap[uint(mrow)];
+                            float bar_w = clamp(dens, 0.0f, 1.0f) * (mm_r.z - 12.0f);
+                            float mx = p.x - (mm_r.x + 6.0f);
+                            if (mx >= 0.0f && mx < bar_w) {
+                                float3 mc = (mrow % 7 == 2) ? accent : (mrow % 9 == 5 ? float3(0.52f, 0.86f, 0.58f) : muted);
+                                col = over_col(col, mc, is_paper ? 0.55f : 0.46f);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // -------- PANE 1: BM_CHARTS LIVE TELEMETRY --------
+            if (pi == 1u && !in_tab) {
+                float4 c1 = get_rect(rects, 12u); // GPU frame time plot
+                float4 c2 = get_rect(rects, 13u); // Throughput plot
+
+                // Chart 1 card background
+                float d_c1 = sd_rrect(p, c1, 5.0f);
+                if (d_c1 < 1.5f) {
+                    float3 chart_bg = is_paper ? float3(0.99f, 0.99f, 0.97f) : float3(0.055f, 0.066f, 0.085f);
+                    col = over_col(col, chart_bg, smoothstep(aa, -aa, d_c1));
+                    col = over_col(col, border, smoothstep(aa, -aa, fabs(d_c1) - 0.5f) * 0.7f);
+                    // Horizontal gridlines
+                    if (p.x >= c1.x + 6.0f && p.x <= c1.x + c1.z - 6.0f && p.y >= c1.y + 6.0f && p.y <= c1.y + c1.w - 6.0f) {
+                        for (int gi = 0; gi <= 4; ++gi) {
+                            float gy = c1.y + 8.0f + float(gi) * (c1.w - 16.0f) * 0.25f;
+                            if (fabs(p.y - gy) < 0.55f) {
+                                col = over_col(col, border, gi == 1 ? 0.55f : 0.35f);
+                            }
+                        }
+                        // Target 4.0ms budget dashed line (at 80% height => 20% from top)
+                        float by = c1.y + 8.0f + (c1.w - 16.0f) * 0.20f;
+                        if (fabs(p.y - by) < 0.75f && fmod(p.x, 8.0f) < 4.5f) {
+                            col = over_col(col, float3(0.95f, 0.65f, 0.22f), 0.72f);
+                        }
+                        // Sample curve
+                        float u_x = clamp((p.x - (c1.x + 6.0f)) / max(c1.z - 12.0f, 1.0f), 0.0f, 1.0f);
+                        float fidx = u_x * float(WB_CHART_N - 1u);
+                        uint i0 = min(uint(fidx), WB_CHART_N - 1u);
+                        uint i1 = min(i0 + 1u, WB_CHART_N - 1u);
+                        float fr = fidx - float(i0);
+                        float v = mix(charts[i0], charts[i1], fr);
+                        float cy_val = (c1.y + c1.w - 8.0f) - clamp(v, 0.0f, 1.0f) * (c1.w - 16.0f);
+                        // Area gradient fill
+                        if (p.y >= cy_val && p.y <= c1.y + c1.w - 6.0f) {
+                            float hnorm = clamp((p.y - cy_val) / max((c1.y + c1.w - 6.0f) - cy_val, 1.0f), 0.0f, 1.0f);
+                            float fa = mix(is_paper ? 0.28f : 0.36f, 0.03f, hnorm);
+                            col = over_col(col, accent, fa);
+                        }
+                        // Curve stroke with derivative scaling
+                        float v_prev = charts[i0 > 0u ? i0 - 1u : 0u];
+                        float slope = fabs(charts[i1] - v_prev) * (c1.w - 16.0f) / max((c1.z - 12.0f) / float(WB_CHART_N), 1.0f);
+                        float dist_c = fabs(p.y - cy_val) / sqrt(1.0f + slope * slope * 0.25f);
+                        float scov = smoothstep(1.65f + aa, 0.75f - aa, dist_c);
+                        col = over_col(col, mix(accent, float3(1.0f), is_paper ? 0.0f : 0.22f), scov);
+                        // Live head glowing dot
+                        float end_x = c1.x + c1.z - 8.0f;
+                        float end_y = (c1.y + c1.w - 8.0f) - clamp(charts[WB_CHART_N - 1u], 0.0f, 1.0f) * (c1.w - 16.0f);
+                        float dhead = length(p - float2(end_x, end_y));
+                        col = over_col(col, accent, exp(-dhead * 0.35f) * 0.55f);
+                        col = over_col(col, mix(accent, float3(1.0f), 0.65f), smoothstep(3.4f + aa, 2.4f - aa, dhead));
+                    }
+                }
+
+                // Chart 2 card background (Throughput sparkline)
+                float d_c2 = sd_rrect(p, c2, 5.0f);
+                if (d_c2 < 1.5f) {
+                    float3 chart_bg = is_paper ? float3(0.99f, 0.99f, 0.97f) : float3(0.055f, 0.066f, 0.085f);
+                    float3 c2_col = is_paper ? float3(0.08f, 0.55f, 0.45f) : float3(0.24f, 0.84f, 0.68f);
+                    col = over_col(col, chart_bg, smoothstep(aa, -aa, d_c2));
+                    col = over_col(col, border, smoothstep(aa, -aa, fabs(d_c2) - 0.5f) * 0.7f);
+                    if (p.x >= c2.x + 6.0f && p.x <= c2.x + c2.z - 6.0f && p.y >= c2.y + 6.0f && p.y <= c2.y + c2.w - 6.0f) {
+                        for (int gi = 1; gi <= 2; ++gi) {
+                            float gy = c2.y + 6.0f + float(gi) * (c2.w - 12.0f) * 0.33f;
+                            if (fabs(p.y - gy) < 0.5f) col = over_col(col, border, 0.32f);
+                        }
+                        float u_x = clamp((p.x - (c2.x + 6.0f)) / max(c2.z - 12.0f, 1.0f), 0.0f, 1.0f);
+                        float fidx = u_x * float(WB_CHART_N - 1u);
+                        uint i0 = min(uint(fidx), WB_CHART_N - 1u);
+                        uint i1 = min(i0 + 1u, WB_CHART_N - 1u);
+                        float v = mix(charts[WB_CHART_N + i0], charts[WB_CHART_N + i1], fidx - float(i0));
+                        float cy_val = (c2.y + c2.w - 8.0f) - clamp(v, 0.0f, 1.0f) * (c2.w - 16.0f);
+                        if (p.y >= cy_val) {
+                            float hnorm = clamp((p.y - cy_val) / max((c2.y + c2.w - 6.0f) - cy_val, 1.0f), 0.0f, 1.0f);
+                            col = over_col(col, c2_col, mix(0.28f, 0.03f, hnorm));
+                        }
+                        float dist_c = fabs(p.y - cy_val);
+                        col = over_col(col, c2_col, smoothstep(1.6f + aa, 0.65f - aa, dist_c));
+                    }
+                }
+
+                // Frame budget bar (visible when ProfilerPlugin is enabled)
+                if (profiler_on) {
+                    float4 fb = float4(c2.x, c2.y + c2.w + 25.0f, c2.z, 12.0f);
+                    float dfb = sd_rrect(p, fb, 4.0f);
+                    if (dfb < 1.5f) {
+                        col = over_col(col, is_paper ? float3(0.89f, 0.88f, 0.85f) : float3(0.08f, 0.095f, 0.12f), smoothstep(aa, -aa, dfb));
+                        float cpu_w = clamp(u[57], 0.02f, 0.7f) * fb.z;
+                        float gpu_w = clamp(u[58], 0.02f, 0.7f) * fb.z;
+                        if (p.x >= fb.x && p.x < fb.x + cpu_w && p.y >= fb.y && p.y <= fb.y + fb.w) {
+                            col = over_col(col, float3(0.32f, 0.64f, 0.98f), smoothstep(aa, -aa, dfb));
+                        } else if (p.x >= fb.x + cpu_w && p.x < fb.x + cpu_w + gpu_w && p.y >= fb.y && p.y <= fb.y + fb.w) {
+                            col = over_col(col, float3(0.26f, 0.82f, 0.50f), smoothstep(aa, -aa, dfb));
+                        }
+                        col = over_col(col, border, smoothstep(aa, -aa, fabs(dfb) - 0.5f) * 0.65f);
+                    }
+                }
+            }
+
+            // -------- PANE 2: BM_TABLE 100,000-ROW VIRTUAL GRID --------
+            if (pi == 2u && !in_tab) {
+                float hdr_y = r.y + tab_h;
+                float hdr_h = 24.0f;
+                float row_h = 20.5f;
+                // Header strip
+                if (p.y >= hdr_y && p.y < hdr_y + hdr_h) {
+                    col = is_paper ? mix(bg, panel_bg, 0.2f) : mix(bg, panel_bg, 0.45f);
+                    if (p.y >= hdr_y + hdr_h - 1.0f) col = border;
+                }
+                // Virtual rows
+                float rows_y0 = hdr_y + hdr_h;
+                int sel_row = int(u[59] + 0.5f);
+                int vis_n = int(u[60] + 0.5f);
+                if (p.y >= rows_y0 && p.y < r.y + r.w - 22.0f) {
+                    int ri = int((p.y - rows_y0) / row_h);
+                    if (ri >= 0 && ri < vis_n && ri < int(WB_SPARK_ROWS)) {
+                        float ry0 = rows_y0 + float(ri) * row_h;
+                        if (ri == sel_row) {
+                            col = over_col(col, accent, is_paper ? 0.14f : 0.18f);
+                            if (p.x < r.x + 3.0f) col = accent;
+                        } else if ((ri & 1) == 1) {
+                            col = over_col(col, is_paper ? float3(0.0f) : float3(1.0f), 0.022f);
+                        }
+                        if (p.y >= ry0 + row_h - 0.8f) {
+                            col = over_col(col, border, 0.42f);
+                        }
+
+                        // Status badge pill (x = r.x + 216, w = 52)
+                        uchar st = row_status[uint(ri)];
+                        float3 sc = status_color(st, is_paper);
+                        float4 br = float4(r.x + 212.0f, ry0 + 3.5f, 52.0f, 13.5f);
+                        float db = sd_rrect(p, br, 6.5f);
+                        if (db < 1.0f) {
+                            col = over_col(col, sc, smoothstep(aa, -aa, db) * (is_paper ? 0.16f : 0.20f));
+                            col = over_col(col, sc, smoothstep(aa, -aa, fabs(db) - 0.45f) * 0.65f);
+                            float ddot = length(p - float2(br.x + 8.0f, ry0 + 10.2f)) - 2.1f;
+                            col = over_col(col, sc, smoothstep(aa, -aa, ddot));
+                        }
+
+                        // CPU bar (x = r.x + 286, w = 64)
+                        float cpu = clamp(row_cpu[uint(ri)] * 0.01f, 0.0f, 1.0f);
+                        float4 cr = float4(r.x + 284.0f, ry0 + 7.5f, 64.0f, 5.5f);
+                        float dc = sd_rrect(p, cr, 2.5f);
+                        if (dc < 1.0f) {
+                            col = over_col(col, is_paper ? float3(0.86f, 0.85f, 0.82f) : float3(0.10f, 0.12f, 0.15f), smoothstep(aa, -aa, dc));
+                            if (p.x < cr.x + cr.z * cpu) {
+                                float3 ccol = cpu > 0.8f ? float3(0.95f, 0.36f, 0.34f) : (cpu > 0.55f ? float3(0.94f, 0.70f, 0.22f) : accent);
+                                col = over_col(col, ccol, smoothstep(aa, -aa, dc));
+                            }
+                        }
+
+                        // Inline 16-sample sparkline (x = r.x + 564, w = 128)
+                        float4 sr = float4(r.x + 558.0f, ry0 + 3.0f, r.z - 574.0f, row_h - 6.0f);
+                        if (sr.z > 24.0f && p.x >= sr.x && p.x <= sr.x + sr.z && p.y >= sr.y && p.y <= sr.y + sr.w) {
+                            float u_s = clamp((p.x - sr.x) / max(sr.z, 1.0f), 0.0f, 1.0f);
+                            float fsi = u_s * float(WB_SPARK_N - 1u);
+                            uint s0 = min(uint(fsi), WB_SPARK_N - 1u);
+                            uint s1 = min(s0 + 1u, WB_SPARK_N - 1u);
+                            float sv = mix(sparklines[uint(ri) * WB_SPARK_N + s0], sparklines[uint(ri) * WB_SPARK_N + s1], fsi - float(s0));
+                            float sy_val = (sr.y + sr.w - 1.0f) - clamp(sv, 0.0f, 1.0f) * (sr.w - 2.0f);
+                            if (p.y >= sy_val) {
+                                col = over_col(col, sc, 0.16f);
+                            }
+                            col = over_col(col, sc, smoothstep(1.35f + aa, 0.45f - aa, fabs(p.y - sy_val)));
+                        }
+                    }
+                }
+                // Table footer bar
+                if (p.y >= r.y + r.w - 22.0f) {
+                    col = is_paper ? mix(bg, panel_bg, 0.3f) : mix(bg, panel_bg, 0.55f);
+                    if (p.y < r.y + r.w - 21.0f) col = border;
+                }
+            }
+
+            // -------- PANE 3: BM_FORMS LIVE INSPECTOR --------
+            if (pi == 3u && !in_tab) {
+                float4 sv_r = get_rect(rects, 9u);
+                float4 hu_r = get_rect(rects, 10u);
+                float4 al_r = get_rect(rects, 11u);
+                float cp_h = u[32];
+                float cp_s = u[33];
+                float cp_v = u[34];
+                float cp_a = u[35];
+
+                // SV gradient plane
+                float d_sv = sd_rrect(p, sv_r, 5.0f);
+                if (d_sv < 1.5f) {
+                    float sx = clamp((p.x - sv_r.x) / max(sv_r.z, 1.0f), 0.0f, 1.0f);
+                    float sy = clamp(1.0f - (p.y - sv_r.y) / max(sv_r.w, 1.0f), 0.0f, 1.0f);
+                    col = over_col(col, hsv_to_rgb(cp_h, sx, sy), smoothstep(aa, -aa, d_sv));
+                    col = over_col(col, border, smoothstep(aa, -aa, fabs(d_sv) - 0.5f) * 0.85f);
+                    // Crosshair thumb
+                    float2 th = float2(sv_r.x + cp_s * sv_r.z, sv_r.y + (1.0f - cp_v) * sv_r.w);
+                    float dth = length(p - th);
+                    col = over_col(col, float3(1.0f), smoothstep(1.2f + aa, 0.5f - aa, fabs(dth - 5.5f)));
+                    col = over_col(col, float3(0.08f), smoothstep(0.9f + aa, 0.3f - aa, fabs(dth - 7.1f)));
+                }
+
+                // Hue spectrum slider
+                float d_hu = sd_rrect(p, hu_r, 4.0f);
+                if (d_hu < 1.5f) {
+                    float hx = clamp((p.x - hu_r.x) / max(hu_r.z, 1.0f), 0.0f, 1.0f);
+                    col = over_col(col, hsv_to_rgb(hx * 360.0f, 0.90f, 0.98f), smoothstep(aa, -aa, d_hu));
+                    col = over_col(col, border, smoothstep(aa, -aa, fabs(d_hu) - 0.5f) * 0.65f);
+                    float htx = hu_r.x + (cp_h / 360.0f) * hu_r.z;
+                    float dht = sd_rrect(p, float4(htx - 3.0f, hu_r.y - 2.0f, 6.0f, hu_r.w + 4.0f), 2.5f);
+                    col = over_col(col, float3(1.0f), smoothstep(aa, -aa, dht));
+                    col = over_col(col, float3(0.12f), smoothstep(aa, -aa, fabs(dht) - 0.6f) * 0.7f);
+                }
+
+                // Alpha checkerboard slider
+                float d_al = sd_rrect(p, al_r, 4.0f);
+                if (d_al < 1.5f) {
+                    float ax = clamp((p.x - al_r.x) / max(al_r.z, 1.0f), 0.0f, 1.0f);
+                    float chk = fmod(floor(p.x / 5.0f) + floor(p.y / 5.0f), 2.0f);
+                    float3 cbg = mix(float3(0.28f), float3(0.45f), chk);
+                    float3 ac = over_col(cbg, accent, ax);
+                    col = over_col(col, ac, smoothstep(aa, -aa, d_al));
+                    col = over_col(col, border, smoothstep(aa, -aa, fabs(d_al) - 0.5f) * 0.65f);
+                    float atx = al_r.x + cp_a * al_r.z;
+                    float dat = sd_rrect(p, float4(atx - 3.0f, al_r.y - 2.0f, 6.0f, al_r.w + 4.0f), 2.5f);
+                    col = over_col(col, float3(1.0f), smoothstep(aa, -aa, dat));
+                    col = over_col(col, float3(0.12f), smoothstep(aa, -aa, fabs(dat) - 0.6f) * 0.7f);
+                }
+
+                // 8 Quick Color Swatches (2 rows x 4 cols right of SV plane)
+                float sw_x0 = sv_r.x + sv_r.z + 14.0f;
+                float sw_y0 = sv_r.y + 30.0f;
+                for (uint si = 0u; si < 8u; ++si) {
+                    uint sx_i = si % 4u;
+                    uint sy_i = si / 4u;
+                    float4 swr = float4(sw_x0 + float(sx_i) * 28.0f, sw_y0 + float(sy_i) * 26.0f, 22.0f, 20.0f);
+                    float dsw = sd_rrect(p, swr, 4.0f);
+                    if (dsw < 1.5f) {
+                        float3 swc = float3(swatches[si * 4u], swatches[si * 4u + 1u], swatches[si * 4u + 2u]);
+                        col = over_col(col, swc, smoothstep(aa, -aa, dsw));
+                        col = over_col(col, border, smoothstep(aa, -aa, fabs(dsw) - 0.5f) * 0.5f);
+                    }
+                }
+
+                // Live Accent Preview Chip
+                float4 prc = float4(sw_x0, sv_r.y, 106.0f, 22.0f);
+                float dprc = sd_rrect(p, prc, 4.5f);
+                col = over_col(col, accent, smoothstep(aa, -aa, dprc));
+                col = over_col(col, float3(1.0f), smoothstep(aa, -aa, fabs(dprc) - 0.5f) * 0.25f);
+
+                // 3 Numeric Scrubbers (BLUR, IOR, DECAY)
+                float sc_y0 = al_r.y + al_r.w + 18.0f;
+                float sc_w = r.z - 28.0f;
+                for (uint k = 0u; k < 3u; ++k) {
+                    float4 sr = float4(r.x + 14.0f, sc_y0 + float(k) * 26.0f, sc_w, 20.0f);
+                    float dsr = sd_rrect(p, sr, 4.5f);
+                    if (dsr < 1.5f) {
+                        float norm = clamp(u[36u + k], 0.0f, 1.0f);
+                        float3 sbg = is_paper ? float3(0.92f, 0.91f, 0.88f) : float3(0.07f, 0.082f, 0.105f);
+                        col = over_col(col, sbg, smoothstep(aa, -aa, dsr));
+                        if (p.x >= sr.x && p.x <= sr.x + sr.z * norm) {
+                            col = over_col(col, accent, smoothstep(aa, -aa, dsr) * (is_paper ? 0.26f : 0.30f));
+                        }
+                        if (fabs(p.x - (sr.x + sr.z * norm)) < 1.1f && p.y >= sr.y + 3.0f && p.y <= sr.y + sr.w - 3.0f) {
+                            col = over_col(col, accent, 0.95f);
+                        }
+                        col = over_col(col, border, smoothstep(aa, -aa, fabs(dsr) - 0.5f) * 0.72f);
+                    }
+                }
+
+                // 3 Animated Checkboxes / Toggles (row below scrubbers)
+                float tg_y = sc_y0 + 82.0f;
+                float tg_w = (r.z - 40.0f) / 3.0f;
+                for (uint k = 0u; k < 3u; ++k) {
+                    float4 tr = float4(r.x + 14.0f + float(k) * (tg_w + 6.0f), tg_y, tg_w, 22.0f);
+                    float dtr = sd_rrect(p, tr, 5.0f);
+                    if (dtr < 1.5f) {
+                        float val = u[40u + k];
+                        float3 tbg = is_paper ? float3(0.94f, 0.93f, 0.90f) : float3(0.075f, 0.088f, 0.112f);
+                        col = over_col(col, tbg, smoothstep(aa, -aa, dtr));
+                        col = over_col(col, val > 0.5f ? mix(border, accent, 0.55f) : border, smoothstep(aa, -aa, fabs(dtr) - 0.5f));
+                        // Toggle pill switch
+                        float4 sw = float4(tr.x + 6.0f, tr.y + 5.0f, 22.0f, 12.0f);
+                        float dsw = sd_rrect(p, sw, 6.0f);
+                        col = over_col(col, val > 0.5f ? accent : muted, smoothstep(aa, -aa, dsw) * (val > 0.5f ? 0.95f : 0.35f));
+                        float knob_x = sw.x + 6.0f + val * 10.0f;
+                        float dk = length(p - float2(knob_x, sw.y + 6.0f)) - 4.2f;
+                        col = over_col(col, float3(1.0f), smoothstep(aa, -aa, dk));
+                    }
+                }
+            }
+        }
+
+        // Pane border (with subtle focus highlight on active pane)
+        bool is_active = (float(pi) == floor(active_pane + 0.5f));
+        float3 bcol = is_active ? mix(border, accent, 0.58f) : border;
+        col = over_col(col, bcol, smoothstep(aa, -aa, fabs(d_box) - 0.55f));
+    }
+
+    // ---------- BM_DOCK SPLIT DIVIDERS WITH GRIP PILLS ----------
+    for (uint di = 4u; di < 7u; ++di) {
+        float4 dr = get_rect(rects, di);
+        if (dr.z <= 0.0f || dr.w <= 0.0f) continue;
+        if (p.x >= dr.x && p.x <= dr.x + dr.z && p.y >= dr.y && p.y <= dr.y + dr.w) {
+            bool horiz = dr.z > dr.w;
+            float2 c = dr.xy + dr.zw * 0.5f;
+            float4 pill = horiz ? float4(c.x - 16.0f, c.y - 1.5f, 32.0f, 3.0f) : float4(c.x - 1.5f, c.y - 16.0f, 3.0f, 32.0f);
+            float dp = sd_rrect(p, pill, 1.5f);
+            col = over_col(col, muted, smoothstep(aa, -aa, dp) * 0.55f);
+        }
+    }
+
+    // Layer 0 text & icons (chrome, panes, charts, table, forms, status bar)
+    col = draw_spans_tile(col, p, scale, spans, band_idx, text_bytes, atlas);
+    if (p.y < 82.0f || (p.y > 380.0f && p.y < 432.0f) || p.y > 692.0f) {
+        col = draw_icons_layer(col, p, aa, 0u, icon_boxes, segs);
+    }
+
+    // ---------- FLOATING BM_OVERLAY RIGHT-CLICK CONTEXT MENU (LAYER 1) ----------
+    if (u[46] > 0.5f) {
+        float4 mr = float4(u[47], u[48], u[49], u[50]);
+        float dm = sd_rrect(p, mr, 9.0f);
+        // Multi-layer soft ambient shadow
+        if (dm > 0.0f && dm < 28.0f) {
+            float sh = exp(-dm * 0.14f) * (is_paper ? 0.22f : 0.55f);
+            col = mix(col, float3(0.0f), sh);
+        }
+        if (dm < 1.5f) {
+            float3 mbg = is_paper ? float3(0.99f, 0.99f, 0.97f) : float3(0.105f, 0.122f, 0.155f);
+            col = over_col(col, mbg, smoothstep(aa, -aa, dm) * 0.96f);
+            // Highlighted hover row
+            int hrow = int(u[51] + 0.5f);
+            if (hrow >= 0) {
+                float hy = mr.y + 8.0f + float(hrow) * 26.0f;
+                float4 hr = float4(mr.x + 6.0f, hy, mr.z - 12.0f, 23.0f);
+                float dh = sd_rrect(p, hr, 5.0f);
+                col = over_col(col, accent, smoothstep(aa, -aa, dh) * (is_paper ? 0.16f : 0.26f));
+            }
+            // Menu divider after row 3
+            float div_y = mr.y + 8.0f + 4.0f * 26.0f - 2.0f;
+            if (fabs(p.y - div_y) < 0.5f && p.x >= mr.x + 12.0f && p.x <= mr.x + mr.z - 12.0f) {
+                col = over_col(col, border, 0.85f);
+            }
+            // Border + top rim sheen
+            col = draw_spans_range(col, p, scale, spans, 440u, 456u, text_bytes, atlas);
+            col = draw_icons_layer(col, p, aa, 1u, icon_boxes, segs);
+            col = over_col(col, mix(border, float3(1.0f), is_paper ? 0.0f : 0.12f), smoothstep(aa, -aa, fabs(dm) - 0.6f));
+        }
+    }
+
+    // ---------- FLOATING CMD+K FUZZY COMMAND PALETTE (LAYER 2) ----------
+    if (u[43] > 0.5f) {
+        // Subtle scrim across workspace
+        float scrim_a = (u[46] > 0.5f) ? (is_paper ? 0.12f : 0.20f) : (is_paper ? 0.18f : 0.34f);
+        col = mix(col, is_paper ? float3(0.18f, 0.18f, 0.20f) : float3(0.01f, 0.015f, 0.025f), scrim_a);
+        float4 pr = get_rect(rects, 7u);
+        float dp = sd_rrect(p, pr, 12.0f);
+        // Elevated shadow
+        if (dp > 0.0f && dp < 42.0f) {
+            float sh = exp(-dp * 0.09f) * (is_paper ? 0.28f : 0.68f);
+            col = mix(col, float3(0.0f), sh);
+        }
+        if (dp < 1.5f) {
+            float3 pbg = is_paper ? float3(0.995f, 0.995f, 0.98f) : float3(0.095f, 0.112f, 0.145f);
+            col = over_col(col, pbg, smoothstep(aa, -aa, dp) * 0.98f);
+            // Input divider line
+            if (fabs(p.y - (pr.y + 46.0f)) < 0.6f) {
+                col = over_col(col, border, 0.9f);
+            }
+            // Query blinking caret
+            float p_cx = pr.x + 44.0f + u[11] * 7.6f + 2.0f;
+            if (p.x >= p_cx && p.x <= p_cx + 1.8f && p.y >= pr.y + 15.0f && p.y <= pr.y + 32.0f) {
+                col = over_col(col, accent, u[39]);
+            }
+            // Selected match highlight
+            int psel = int(u[44] + 0.5f);
+            int pcnt = int(u[45] + 0.5f);
+            for (int k = 0; k < pcnt && k < 6; ++k) {
+                float4 rr = float4(pr.x + 8.0f, pr.y + 54.0f + float(k) * 34.0f, pr.z - 16.0f, 30.0f);
+                if (k == psel) {
+                    float drr = sd_rrect(p, rr, 6.0f);
+                    col = over_col(col, accent, smoothstep(aa, -aa, drr) * (is_paper ? 0.15f : 0.22f));
+                    col = over_col(col, accent, smoothstep(aa, -aa, fabs(drr) - 0.5f) * 0.55f);
+                }
+                // Shortcut pill on right
+                float4 kbd = float4(rr.x + rr.z - 64.0f, rr.y + 6.0f, 54.0f, 18.0f);
+                float dkbd = sd_rrect(p, kbd, 4.0f);
+                col = over_col(col, is_paper ? float3(0.91f, 0.90f, 0.87f) : float3(0.06f, 0.072f, 0.095f), smoothstep(aa, -aa, dkbd));
+                col = over_col(col, border, smoothstep(aa, -aa, fabs(dkbd) - 0.45f) * 0.7f);
+            }
+            // Footer bar
+            if (p.y >= pr.y + pr.w - 28.0f) {
+                col = over_col(col, is_paper ? float3(0.95f, 0.94f, 0.91f) : float3(0.065f, 0.078f, 0.102f), 0.9f);
+                if (fabs(p.y - (pr.y + pr.w - 28.0f)) < 0.6f) col = border;
+            }
+            // Glowing top accent edge + crisp rim
+            float3 rim = mix(border, accent, 0.48f);
+            col = draw_spans_range(col, p, scale, spans, 456u, 488u, text_bytes, atlas);
+            col = draw_icons_layer(col, p, aa, 2u, icon_boxes, segs);
+            col = over_col(col, rim, smoothstep(aa, -aa, fabs(dp) - 0.75f));
+        }
+    }
+
+    // ---------- FLOATING TOAST NOTIFICATION (LAYER 3) ----------
+    if (u[52] > 0.02f) {
+        float ta = clamp(u[52], 0.0f, 1.0f);
+        float4 tr = get_rect(rects, 8u);
+        float dt = sd_rrect(p, tr, 9.0f);
+        if (dt > 0.0f && dt < 22.0f) {
+            col = mix(col, float3(0.0f), exp(-dt * 0.16f) * 0.42f * ta);
+        }
+        if (dt < 1.5f) {
+            float3 tbg = is_paper ? float3(0.99f, 0.99f, 0.97f) : float3(0.11f, 0.13f, 0.165f);
+            col = over_col(col, tbg, smoothstep(aa, -aa, dt) * 0.97f * ta);
+            // Left accent stripe
+            if (p.x < tr.x + 4.0f) {
+                col = over_col(col, accent, smoothstep(aa, -aa, dt) * ta);
+            }
+            col = draw_spans_range(col, p, scale, spans, 496u, 504u, text_bytes, atlas);
+            col = draw_icons_layer(col, p, aa, 3u, icon_boxes, segs);
+            col = over_col(col, mix(border, accent, 0.55f), smoothstep(aa, -aa, fabs(dt) - 0.6f) * ta);
+        }
+    }
+
+    // Write BGRA8 output pixel
+    col = clamp(col, 0.0f, 1.0f);
+    uchar r8 = uchar(col.r * 255.0f + 0.5f);
+    uchar g8 = uchar(col.g * 255.0f + 0.5f);
+    uchar b8 = uchar(col.b * 255.0f + 0.5f);
+    output[gid.y * res_x + gid.x] = uchar4(b8, g8, r8, 255u);
+}
+"""

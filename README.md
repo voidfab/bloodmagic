@@ -1,12 +1,12 @@
 # bloodmagic
 
-**Live Browser Playground (13 Zero-Import Blood WASM + WebGPU Apps): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
+**Live Browser Playground (14 Zero-Import Blood WASM + WebGPU Apps): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
 
-Modular, zero-realloc **Blood `0.0.19` Core UI/UX Primitive Suite (Wave A–B: `bm_dock`, `bm_forms`, `bm_overlay`, `bm_timeline`, `bm_app`, `bm_vector`) + Cross-Platform Zero-CoreText Typography (`bm_font` / `bm_type` `PureBlood` mode) + Single-Source WGSL Shader Pipeline (`bm_optics`/`bnaga`) + Live 13-App Blood WASM & WebGPU Playground (`docs/`) + Apple Silicon Metal GPU Compute + 3D Split-Flap Mechanical Boards + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + 2D Raymarched SDF Lighting + Verlet Switchboard Physics + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
+Modular, zero-realloc **Blood `0.0.19` Core UI/UX Primitive Suite (Waves A–E: `bm_dock`, `bm_forms`, `bm_overlay`, `bm_timeline`, `bm_app`, `bm_vector`, `bm_wgsl`, `bm_devtools`, `bm_cabi` + `rust/bloodmagic-gpui`) + Cross-Platform Zero-CoreText Typography (`bm_font` / `bm_type` `PureBlood` mode) + Single-Source WGSL Shader Pipeline (`bm_optics`/`bm_wgsl`/`bnaga`) + Live 14-App Blood WASM & WebGPU Playground (`docs/`) + Apple Silicon Metal GPU Compute + 3D Split-Flap Mechanical Boards + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + 2D Raymarched SDF Lighting + Verlet Switchboard Physics + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
 
 ## Live Blood WASM + WebGPU Browser Playground (`docs/`)
 
-Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/bloodmagic/) (or run `python3 -m http.server 8080 --directory docs` locally — zero build step, zero external CDNs, zero JS host imports) to interact with the live Blood `0.0.19` WASM workbench (`playground_core.wasm`, `22.1 KB`) and **13** standalone freestanding Blood WASM + WebGPU WGSL showcases:
+Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/bloodmagic/) (or run `python3 -m http.server 8080 --directory docs` locally — zero build step, zero external CDNs, zero JS host imports) to interact with the live Blood `0.0.19` WASM workbench (`playground_core.wasm`, `22.1 KB`) and **14** standalone freestanding Blood WASM + WebGPU WGSL showcases:
 
 | App | Path | Primitive | WASM Core (0 Imports) | Highlights |
 | --- | --- | --- | --- | --- |
@@ -23,12 +23,13 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | **Overlay Studio** | `docs/web_overlay_studio/` | `bm_overlay` | `17.2 KB` | Cascading context menus, collision-aware popovers, focus-trapped modals & drawers, and hover-delay rich tooltips |
 | **Timeline Studio** | `docs/web_timeline_studio/` | `bm_timeline` | `20.9 KB` | Multi-track keyframe sequencer, playhead scrubbing, cubic Bezier easing curve editor & clip timeline |
 | **Vector Studio** | `docs/web_vector_studio/` | `bm_vector` | `12.2 KB` | Pure-Blood 2D vector paths, MIT `bleeding-earcut` triangulation with holes, stroke joins/caps, gradients & 33-icon UI library |
+| **DevTools Inspector** | `docs/web_devtools_studio/` | `bm_devtools` | `13.5 KB` | `Cmd+Shift+I` UI inspector, box-model overlay, `FocusTree` tab-order graph, WCAG AA audit & 120-frame GPU budget waterfall |
 
-## Workspace Packages (`86` Members) + Live Web Playground (`docs/`)
+## Workspace Packages (`91` Members) + `rust/bloodmagic-gpui` + Live Web Playground (`docs/`)
 
-### 48 Core MIT Libraries
+### 51 Core MIT Libraries
 
-#### Core UI/UX Primitives, Plugin Architecture, Zero-CoreText Fonts & Single-Source WGSL (`16` Packages)
+#### Core UI/UX Primitives, Plugin Architecture, Zero-CoreText Fonts, Single-Source WGSL & GPUI C-ABI (`19` Packages + Rust Crate)
 
 | Package | Role | Dependencies |
 | --- | --- | --- |
@@ -48,6 +49,10 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | `bm_timeline/` | Pure-Blood **multi-track keyframe, playhead scrubbing, cubic Bezier easing curve & clip sequencer** + single-pass Metal GPU compute renderer | `metal`, `bm_core`, `bm_type`, `bm_theme`, `bm_plugin`, `bm_layout` |
 | `bm_app/` | **Unified declarative application shell & extensible plugin runtime** composing `bm_theme`, `bm_plugin`, `bm_layout`, `bm_dock` & `bm_forms` (zero Metal/ObjC imports in `src/`) | `bm_theme`, `bm_plugin`, `bm_layout`, `bm_dock`, `bm_forms` |
 | `bm_vector/` | Pure-Blood **2D vector paths, polygon triangulation with holes** (vendored MIT `bleeding-earcut` v0.1.0, `LICENSE.bleeding_earcut`), stroke expansion, linear/radial gradients, 33-icon UI library + Metal tiled compute triangle renderer | `math`, `metal` |
+| `bm_wgsl/` | **4-shader single-source WGSL core primitive pipeline** (`surface_card`, `chart_primitives`, `node_wire`, `table_cell`) compiled via pure-Blood `bnaga` to Metal `.metallib`, Vulkan SPIR-V (`0x07230203`), DX12 HLSL & WebGPU WGSL | `metal`, `bm_core`, `bm_gpu`, `bnaga` |
+| `bm_devtools/` | Pure-Blood **`Cmd+Shift+I` UI inspector core** (`caps: []`): box-model overlay, `FocusTree` tab-order visualizer & modal focus trap, WCAG AA/overlap/clip audit & 120-frame GPU waterfall profiler + Metal overlay renderer | `metal`, `bm_core`, `bm_type`, `bm_theme`, `bm_plugin`, `bm_layout` |
+| `bm_cabi/` | Stable MIT **C-ABI host bridge** (`libbm_cabi.dylib`, `include/bm_gpui.h`) exporting 9 symbols with shared `pixels_bgra` and zero-copy `IOSurfaceRef`-backed `MTLTexture` for external hosts | `metal`, `bm_core`, `bm_gpu`, `bm_theme`, `bm_layout`, `bm_plugin`, `bm_type`, `bm_charts`, `bm_nodegraph`, `bm_optics`, `bm_dock`, `bm_timeline` |
+| `rust/bloodmagic-gpui/` | Standalone MIT **safe Rust + optional GPUI `Render` crate** (`BloodSurface`, `SurfaceHost`/`HeadlessHost`, `BloodMagicView`) wrapping `libbm_cabi.dylib` | Rust (`gpui` optional) |
 
 #### GPU Compute, Typography, Tactile Controls, Optics, VFX, LIDAR, Physics & Anthology Libraries (`32` Packages)
 
@@ -86,9 +91,9 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | `bm_patchbay/` | Persistent zero-realloc **Verlet catenary patch-cord physics (`16` cables × `16` nodes, `32` TRS jacks), modular signal routing graph & Apple Silicon Metal GPU cable/TRS jack renderer** (`PatchBay`, `PatchRenderer`, `JackDesc`, `CableState`, `CableStyle`, `HitTarget`, composable `MSL_PATCHBAY_LIB` + `src/bm_patchbay.metal`) | `metal`, `bm_core`, `bm_gpu` |
 | `bm_splitflap/` | Persistent zero-realloc **3D gravity-hinged Solari split-flap mechanical departure board (`6×24` = `144` drums, 48-char wheel), 14-segment Futaba VFD phosphor grid & stacked-cathode IN-18 Nixie tube bank** on Apple Silicon Metal compute (`SplitFlapBoard`, `SplitFlapRenderer`, `FlapColor`, `VfdStrip`, `NixieBank`, composable `MSL_SPLITFLAP_LIB`) | `metal`, `bm_core`, `bm_gpu`, `bm_type` |
 
-### 38 Flagship Examples
+### 40 Flagship Examples
 
-#### Core UI/UX Primitives, Cross-Platform Typography & Data-Viz Showcases (`11` Apps)
+#### Core UI/UX Primitives, Cross-Platform Typography & Data-Viz Showcases (`13` Apps)
 
 | Example | Role | Packages Used |
 | --- | --- | --- |
@@ -103,6 +108,8 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | `examples/overlay_studio/` | **`OVERLAY STUDIO // MENUS, POPOVERS, MODALS & TOOLTIPS`** — Interactive Metal GPU overlay studio on `bm_overlay` (cascading context menus, collision-aware popovers, focus-trapped modals/drawers, rich tooltips) | `metal`, `bm_core`, `bm_export`, `bm_type`, `bm_theme`, `bm_plugin`, `bm_layout`, `bm_overlay`, `ui` |
 | `examples/timeline_studio/` | **`TIMELINE STUDIO // MULTI-TRACK KEYFRAME & CURVE SEQUENCER`** — Interactive Metal GPU animation timeline studio on `bm_timeline` (keyframes, playhead scrubbing, cubic Bezier easing curves, clips) | `metal`, `bm_core`, `bm_export`, `bm_type`, `bm_theme`, `bm_plugin`, `bm_layout`, `bm_timeline`, `ui` |
 | `examples/vector_studio/` | **`VECTOR STUDIO // PURE-BLOOD 2D PATHS & EARCUT TRIANGULATION`** — Interactive Metal GPU tiled compute vector studio on `bm_vector` (paths, MIT `bleeding-earcut` holes, strokes, gradients, 33-icon library) | `metal`, `bm_core`, `bm_export`, `bm_vector`, `ui` |
+| `examples/devtools_studio/` | **`DEVTOOLS STUDIO // CMD+SHIFT+I INSPECTOR & PROFILER`** — Interactive Metal GPU UI inspector showcasing `bm_devtools` (box-model overlay, `FocusTree` tab-order graph, modal focus trap, WCAG AA audit & 120-frame waterfall) | `metal`, `bm_core`, `bm_export`, `bm_type`, `bm_theme`, `bm_plugin`, `bm_layout`, `bm_devtools`, `ui` |
+| `examples/blood_workbench/` | **`BLOOD WORKBENCH // UNIFIED PRO DEVELOPER WORKSTATION`** — Dogfoods `bm_app`, `bm_dock`, `bm_richtext`, `bm_charts`, `bm_table` (100K rows), `bm_forms`, `bm_overlay`, `bm_vector` & live hot-swappable plugin toggle | `metal`, `bm_core`, `bm_export`, `bm_type`, `bm_theme`, `bm_plugin`, `bm_layout`, `bm_dock`, `bm_richtext`, `bm_charts`, `bm_table`, `bm_forms`, `bm_overlay`, `bm_app`, `bm_vector`, `ui` |
 
 #### Frontier Split-Flap Boards, Typography, 3D PBR Controls, Metal VFX, Volumetric LIDAR, 2D SDF Lighting, Switchboard Physics & SCP Containment (`14` Apps)
 

@@ -1,0 +1,394 @@
+namespace blood_workbench
+
+priv const DEFAULT_WAV_NAME: str = "blood_workbench_audio.wav"
+
+priv struct CliConfig {
+    pub screenshot_path: str
+    pub export_mp4_path: str
+    pub wav_path: str
+    pub has_wav: bool
+    pub preset: ShowcasePreset
+    pub frames: u64
+    pub has_frames: bool
+    pub soak_frames: u64
+    pub scale: u64
+}
+
+@derive(Copy)
+priv enum Msg {
+    Nop
+    Quit
+}
+
+priv struct AppState {
+    pub wb: WorkbenchState
+    pub stats: bm_core.FrameStats
+    pub pacer: bm_core.FramePacer
+    pub last_gpu_us: u64
+    pub stage_tex: ui.ImageId
+    pub has_ext: bool
+}
+
+priv fn fmt_ms_2dp(us: u64) -> str {
+    let whole = us / 1000u64
+    let frac = (us % 1000u64) / 10u64
+    if frac < 10u64 { "${whole}.0${frac}ms" } else { "${whole}.${frac}ms" }
+}
+
+priv fn parse_preset(raw: str) -> ShowcasePreset {
+    if raw == "palette" || raw == "palette-menu" || raw == "menu" {
+        ShowcasePreset.PaletteMenu
+    } else if raw == "paper" || raw == "paperlight" || raw == "paper-light" {
+        ShowcasePreset.PaperLight
+    } else if raw == "plugin" || raw == "plugin-toggle" || raw == "toggle" {
+        ShowcasePreset.PluginToggle
+    } else {
+        ShowcasePreset.Ide
+    }
+}
+
+priv fn parse_cli() -> CliConfig needs { std.sys.Env } {
+    let cfg = CliConfig {
+        screenshot_path: "",
+        export_mp4_path: "",
+        wav_path: "",
+        has_wav: false,
+        preset: ShowcasePreset.Ide,
+        frames: FILM_FRAMES,
+        has_frames: false,
+        soak_frames: 0u64,
+        scale: 2u64,
+    }
+    let args = std.os.args()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--screenshot" && i + 1u64 < args.len() {
+            cfg.screenshot_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--export-mp4" && i + 1u64 < args.len() {
+            cfg.export_mp4_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--wav" && i + 1u64 < args.len() {
+            cfg.wav_path = args[i + 1u64].clone()
+            cfg.has_wav = true
+            i += 2u64
+        } else if arg == "--preset" && i + 1u64 < args.len() {
+            cfg.preset = parse_preset(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--frames" && i + 1u64 < args.len() {
+            cfg.frames = try { std.num.parse_u64(args[i + 1u64].clone())? } catch {
+                std.Malformed { .. } => FILM_FRAMES
+                std.Overflow { .. } => FILM_FRAMES
+            }
+            cfg.has_frames = true
+            i += 2u64
+        } else if arg == "--soak" && i + 1u64 < args.len() {
+            cfg.soak_frames = try { std.num.parse_u64(args[i + 1u64].clone())? } catch {
+                std.Malformed { .. } => 120u64
+                std.Overflow { .. } => 120u64
+            }
+            i += 2u64
+        } else if arg == "--scale" && i + 1u64 < args.len() {
+            cfg.scale = try { std.num.parse_u64(args[i + 1u64].clone())? } catch {
+                std.Malformed { .. } => 2u64
+                std.Overflow { .. } => 2u64
+            }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    cfg
+}
+
+priv fn read_ps_field(field: str) -> str needs { std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    let cmd = std.sys.Command {
+        program: "/bin/ps",
+        args: ["-o", field.clone(), "-p", "${pid}"],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    out.stdout.trim()
+}
+
+priv fn read_self_rss_kb() -> u64 needs { std.sys.Process } {
+    let raw = read_ps_field("rss=")
+    try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+}
+
+priv fn save_bgra_png(path: str, width: u64, height: u64, bgra: [u8]) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.Command {
+        program: "ffmpeg",
+        args: [
+            "-v", "error", "-y",
+            "-f", "rawvideo", "-pix_fmt", "bgra",
+            "-s", "${width}x${height}", "-i", "-",
+            "-frames:v", "1", "-pix_fmt", "rgba",
+            path.clone(),
+        ],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+    }
+    let child = std.sys.spawn_stdin(cmd)?
+    let wrote = try {
+        child.write_all(bgra)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        child.abort()
+        return false
+    }
+    let out = child.close()?
+    match out.status {
+        std.sys.Exit.Code { code } => code == 0u8
+        _ => false
+    }
+}
+
+impl ui.App<Msg> for AppState {
+    fn draw(s: AppState, mut v: ui.View<Msg>) {
+        v.stack("root", ui.Box {
+            w: .Fixed { pt: CANVAS_W_F },
+            h: .Fixed { pt: CANVAS_H_F },
+        }) { mut v =>
+            v.image("wb_metal", ui.Size { w: CANVAS_W_F, h: CANVAS_H_F }, s.stage_tex)
+        }
+    }
+
+    fn on(mut s: AppState, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        match msg {
+            Msg.Nop => { let _ = s.last_gpu_us }
+            Msg.Quit => cmds.quit()
+        }
+    }
+}
+
+priv fn run_soak_cli(cfg: CliConfig) -> u8 needs { metal.MetalSys, bm_type.CoreTextSys, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { metal.Error } {
+    let sc = if cfg.scale == 0u64 { 2.0 } else { cfg.scale.to_f32() }
+    let ren = WorkbenchRenderer.create(CANVAS_W, CANVAS_H, sc)?
+    defer ren.close()
+
+    let pacer = bm_core.FramePacer.standard()
+    let wb = WorkbenchState.new()
+    apply_preset(mut wb, .Ide)
+    let warm_stats = bm_core.FrameStats.new()
+    let _ = ren.dispatch(wb, mut warm_stats)?
+
+    let stats_run = bm_core.FrameStats.new()
+    let rss_start_kb = read_self_rss_kb()
+    let allocs_before = std.perf.heap_allocs()
+    let t_start = std.perf.now_ns()
+    let last_gpu_us: u64 = 850u64
+
+    for f in 0u64..cfg.soak_frames {
+        let f0 = pacer.begin_frame()
+        if f == 30u64 {
+            wb.open_context_menu(196.0, 148.0)
+        } else if f == 60u64 {
+            wb.open_palette_query("th")
+        } else if f == 90u64 {
+            wb.close_palette()
+            wb.close_context_menu()
+            wb.set_theme(.PaperEditorial)
+        }
+        wb.step_zero_alloc(1.0 / 60.0, last_gpu_us)
+        let rc = ren.dispatch(wb, mut stats_run)?
+        last_gpu_us = rc.gpu_us
+        let _ = pacer.pace_since(f0)
+    }
+
+    let t_end = std.perf.now_ns()
+    let allocs_after = std.perf.heap_allocs()
+    let rss_end_kb = read_self_rss_kb()
+    let wall_ms = if t_end > t_start { (t_end - t_start) / 1_000_000u64 } else { 0u64 }
+    let allocs_delta = if allocs_after >= allocs_before { allocs_after - allocs_before } else { 0u64 }
+    let rss_delta_kb = rss_end_kb.to_i64() - rss_start_kb.to_i64()
+
+    let avg_gpu = if stats_run.frame_count > 0u64 { stats_run.sum_gpu_us / stats_run.frame_count } else { 0u64 }
+    std.sys.Stdio.eprintln(
+        "soak(${cfg.soak_frames} frames): device=${ren.device_name} res=${ren.width}x${ren.height} wall=${wall_ms}ms gpu_avg=${fmt_ms_2dp(avg_gpu)} gpu_max=${fmt_ms_2dp(stats_run.max_gpu_us)} allocs=${allocs_delta} rss_start=${rss_start_kb}KB rss_end=${rss_end_kb}KB rss_delta=${rss_delta_kb}KB"
+    )
+    0u8
+}
+
+priv fn run_screenshot_cli(cfg: CliConfig) -> u8 needs { metal.MetalSys, bm_type.CoreTextSys, std.sys.Process, std.sys.Stdio } fails { metal.Error, std.sys.IoError } {
+    let sc = if cfg.scale == 0u64 { 2.0 } else { cfg.scale.to_f32() }
+    let ren = WorkbenchRenderer.create(CANVAS_W, CANVAS_H, sc)?
+    defer ren.close()
+
+    let wb = WorkbenchState.new()
+    apply_preset(mut wb, cfg.preset)
+    let stats = bm_core.FrameStats.new()
+    let _ = ren.dispatch(wb, mut stats)?
+    let rc1 = ren.dispatch(wb, mut stats)?
+    let ok = save_bgra_png(cfg.screenshot_path, ren.width, ren.height, ren.staging_view())?
+    if !ok {
+        std.sys.Stdio.eprintln("screenshot failed: ${cfg.screenshot_path}")
+        return 3u8
+    }
+    std.sys.Stdio.eprintln(
+        "screenshot(${cfg.screenshot_path}): device=${ren.device_name} res=${ren.width}x${ren.height} gpu=${fmt_ms_2dp(rc1.gpu_us)} spans=${rc1.span_count} icons=${rc1.icon_count}"
+    )
+    0u8
+}
+
+priv fn run_export_mp4_cli(cfg: CliConfig, wav_path: str) -> u8 needs { metal.MetalSys, bm_type.CoreTextSys, std.sys.Process, std.sys.Stdio } fails { metal.Error, std.sys.IoError } {
+    let sc = if cfg.scale == 0u64 { 2.0 } else { cfg.scale.to_f32() }
+    let ren = WorkbenchRenderer.create(CANVAS_W, CANVAS_H, sc)?
+    defer ren.close()
+
+    let total_frames = if cfg.has_frames { cfg.frames } else { FILM_FRAMES }
+    let mp4_cfg = bm_export.Mp4Config.h264(cfg.export_mp4_path, ren.width, ren.height, 60u64)
+    let pipe = bm_export.Mp4Pipe.open_with_audio(mp4_cfg, wav_path)?
+    let wb = WorkbenchState.new()
+    let stats = bm_core.FrameStats.new()
+    let last_gpu_us: u64 = 850u64
+    let sum_gpu: u64 = 0u64
+
+    for f in 0u64..total_frames {
+        let t_s = f.to_f32() * (1.0 / 60.0)
+        apply_choreography(mut wb, t_s)
+        wb.step_zero_alloc(1.0 / 60.0, last_gpu_us)
+        let rc = try { ren.dispatch(wb, mut stats)? } catch {
+            metal.Error { message } => {
+                pipe.abort()
+                std.sys.Stdio.eprintln("mp4 render error: ${message}")
+                return 4u8
+            }
+        }
+        last_gpu_us = rc.gpu_us
+        sum_gpu += rc.gpu_us
+        let ok = try { pipe.write_bgra_frame(ren.staging_view())? } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !ok {
+            pipe.abort()
+            std.sys.Stdio.eprintln("mp4 pipe write failed at frame ${f}")
+            return 4u8
+        }
+    }
+    let _ = pipe.finish()?
+    let avg_gpu = if total_frames > 0u64 { sum_gpu / total_frames } else { 0u64 }
+    std.sys.Stdio.eprintln(
+        "mp4(${cfg.export_mp4_path}): res=${ren.width}x${ren.height} frames=${total_frames} avg_gpu=${fmt_ms_2dp(avg_gpu)}"
+    )
+    0u8
+}
+
+priv fn dispatch_and_upload(mut ren: WorkbenchRenderer, mut sh: ui.Window, mut app: AppState) -> bool needs { metal.MetalSys, ui.WindowHost } fails { metal.Error } {
+    let rc = ren.dispatch(app.wb, mut app.stats)?
+    app.last_gpu_us = rc.gpu_us
+    if app.has_ext {
+        let _ = sh.upload_external(
+            ui.ExternalSlot { raw: 1u32 },
+            ren.staging_view(),
+            ren.width,
+            ren.height,
+            ui.PixelOrder.Bgra8,
+        )
+    }
+    true
+}
+
+priv fn run_workbench() -> u8 needs { metal.MetalSys, bm_type.CoreTextSys, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { metal.Error, std.sys.IoError } {
+    let cfg = parse_cli()
+    if cfg.soak_frames > 0u64 {
+        return run_soak_cli(cfg)?
+    }
+    if cfg.screenshot_path.len() > 0u64 {
+        return run_screenshot_cli(cfg)?
+    }
+    if cfg.export_mp4_path.len() > 0u64 {
+        let wav_path = if cfg.has_wav { cfg.wav_path } else { DEFAULT_WAV_NAME }
+        let sb = synthesize_workbench_wav()
+        let wav_vec: Vec<u8> = std.bytes.Bytes.into_vec(move sb.wav)
+        std.sys.Fs.write(wav_path, wav_vec)?
+        return run_export_mp4_cli(cfg, wav_path)?
+    }
+
+    let ren = WorkbenchRenderer.create(CANVAS_W, CANVAS_H, 2.0)?
+    defer ren.close()
+
+    let sh = ui.Window.open(CANVAS_W_F, CANVAS_H_F, "Blood Workbench // Full-Stack Studio", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard)
+    if !sh.is_open() { return 2u8 }
+    let has_ext = sh.has_cap(ui.CAP_EXTERNAL_TEX)
+    let w = ui.Scene.open<Msg>(128u64, CANVAS_W_F, CANVAS_H_F)
+    let text = ui.OutlineText { advance: 11.4 }
+    let app = AppState {
+        wb: WorkbenchState.new(),
+        stats: bm_core.FrameStats.new(),
+        pacer: bm_core.FramePacer.standard(),
+        last_gpu_us: 850u64,
+        stage_tex: if has_ext { ui.ImageId.external(ui.ExternalSlot { raw: 1u32 }) } else { ui.ImageId.none() },
+        has_ext,
+    }
+    let _ = dispatch_and_upload(mut ren, mut sh, mut app)?
+    let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    w.input(mut app, ui.Input.Tick { now_ns: 1_200_000_000u64 })
+    let init_kind = w.step(app, mut sh, text)
+    if !(init_kind is ui.engine.FrameKind.Idle) {
+        let _ = sh.present(mut w, init_kind, true)
+    }
+
+    let open = true
+    while open {
+        let frame_t0 = app.pacer.begin_frame()
+        let n_ev = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+            sh.poll_window(4u64, mut into, mut w, text)
+        }
+        for i in 0u64..n_ev {
+            let ev = ev_buf.get(i)
+            if ev.kind == ui.engine.EV_QUIT { open = false; break }
+            if ev.kind == ui.engine.EV_KEY && (ev.a == 27 || ev.a == 113) { open = false; break }
+        }
+        if !open || w.quit { break }
+        let next_t = (app.wb.t_sec + 1.0 / 60.0) % FILM_SECONDS
+        apply_choreography(mut app.wb, next_t)
+        app.wb.step_zero_alloc(1.0 / 60.0, app.last_gpu_us)
+        let _ = dispatch_and_upload(mut ren, mut sh, mut app)?
+        w.invalidate()
+        let kind = w.step(app, mut sh, text)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut w, kind, true)
+        }
+        let _ = app.pacer.pace_since(frame_t0)
+    }
+    sh.close()
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    provide { metal.MetalSys } {
+        provide { bm_type.CoreTextSys } {
+            provide { ui.WindowHost } {
+                try {
+                    run_workbench()?
+                } catch {
+                    metal.Error { message } => {
+                        std.sys.Stdio.eprintln("metal error: ${message}")
+                        1u8
+                    }
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("io error")
+                        1u8
+                    }
+                }
+            }
+        }
+    }
+}
