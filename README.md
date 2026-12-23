@@ -2,9 +2,9 @@
 
 Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + Tactile Hardware Console + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
 
-## Workspace Packages (`21` Members)
+## Workspace Packages (`24` Members)
 
-### 14 Core Libraries
+### 16 Core Libraries
 
 | Package | Role | Dependencies |
 | --- | --- | --- |
@@ -22,8 +22,10 @@ Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + State
 | `bm_tactile/` | Zero-alloc physical hardware control kinematics (`ConsoleHardware`, `RotaryDial`, ballistic analog VU meters, 10.5" NAB reel-to-reel tape pack radius conservation, Bakelite toggle & degauss state machines, physical hit-testing) | Pure Blood |
 | `bm_episode/` | Zero-alloc interactive story-beat director (`eval_director`, 4-act 24 s timeline `Calibration`/`Carrier`/`Breach`/`TapeEnd`, branching choices `BoostCarrier`/`CutBreaker`, diegetic CRT broadcast captions, progressively typed thermal field logs) | Pure Blood |
 | `bm_sound/` | Deterministic 48 kHz stereo 16-bit PCM procedural analog-horror soundtrack synthesizer (`synthesize_soundtrack`, RIFF/WAVE writer `write_wav_file`, frame-locked 60 Hz `EnvelopeTable` for exact audio-visual VU & shader coupling) | Pure Blood (`std.sys.Fs`) |
+| `bm_scene3d/` | Zero-alloc 3D linear algebra, camera & flight-instrument math (`Vec3`, `Vec4`, `Quat`, `Mat4`, `PerspectiveCamera`, `project_point`, `project_segment`, `FdaiGimbal` 3-axis quaternion flight director attitude indicator) | Pure Blood |
+| `bm_camcorder/` | Zero-alloc handheld camcorder kinematics, optics & NightShot shader library (`CamcorderRig` gait/breathing/startle/flashlight springs, `AutoIris` exposure & highlight bloom, `FocusRing` AF hunting & CoC, `CassetteDeck` + `format_timecode_hhmmssff`, composable `MSL_CAMCORDER_LIB`: `bm_cam_barrel_uv`, `bm_cam_nightshot`, `bm_cam_flashlight_cone`, `bm_cam_vhs_glitch`, `bm_cam_osd_frame`) | Pure Blood |
 
-### 7 Flagship Examples
+### 8 Flagship Examples
 
 | Example | Role | Packages Used |
 | --- | --- | --- |
@@ -34,6 +36,7 @@ Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + State
 | `examples/photonic_fluid_os/` | Zero-chrome full-bleed `1280×760` (`972k px`) interactive **stateful multi-pass GPU PDE physics OS** on `bm_physics.PingPongField` (`480×285` RGBA32F ping-pong state: Photonic Vortex Navier-Stokes, Cymatic Wave PDE, Bioluminescent Gray-Scott Reaction), floating Liquid Glass HUD, `bm_canvas` sonic spectrum/oscilloscope, 60 Hz soak & `1280×760@60fps` MP4 export | `metal`, `bm_core`, `bm_physics`, `bm_looks`, `bm_glass`, `bm_canvas`, `bm_export`, `bm_audio`, `bm_scene`, `ui` |
 | `examples/nexus_desktop/` | Full-bleed `1280×760` two-pass Apple Silicon Metal **optical Liquid Glass spatial desktop compositor** (`bm_wm` spring windows, curved refractive glass bezels with tunable IOR/blur, 3 backdrops, 5 GPU looks, live host/git/process telemetry via `NEXUS_REPO_DIR` or `"."`, slash command palette, 60 Hz soak & MP4 export) | `metal`, `bm_core`, `bm_gpu`, `bm_looks`, `bm_glass`, `bm_canvas`, `bm_export`, `bm_audio`, `bm_wm`, `ui` |
 | `examples/signal09/` | Full-bleed `1280×760` two-pass Apple Silicon Metal **1983 subterranean analog-horror interactive hardware console** (`STATION 09 // THE DEAD CARRIER`: `780×540` raymarched tunnel with RGBA16F ping-pong phosphor persistence, curved Trinitron CRT + VHS head-switch tear, dynamic bezel bounce lighting, spinning 10.5" NAB reels, backlit VU meters, knurled dials, Bakelite toggles, branching 4-act narrative, 48 kHz stereo WAV + AAC-muxed 60 fps MP4 export) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_tactile`, `bm_episode`, `bm_sound`, `ui` |
+| `examples/orbital12/` | Full-bleed `1280×760` two-pass Apple Silicon Metal **orbital cupola & FDAI flight-deck simulator** (`ORBITAL 12`: `bm_scene3d` 3D perspective projection + 3-axis `FdaiGimbal`, four-act terminator/occultation/breach/recovery director, 48 kHz stereo aerospace soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4 export) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_scene3d`, `ui` |
 
 ## Composing Stateful GPU Physics, Optics & Looks
 
@@ -60,12 +63,12 @@ let rc = field.step_and_shade(uniforms, 8u64, mut stats)?
 ## Quick Start
 
 ```sh
-# Check, lint all 20 own packages, and run the entire native test suite
+# Check, lint all 23 own packages, and run the entire native test suite
 blood check
-blood lint bm_core bm_gpu bm_looks bm_glass bm_canvas bm_export bm_audio bm_scene bm_physics bm_wm bm_tactile bm_episode bm_sound prism_studio avatar_studio hyperfluid_console aetherium_os photonic_fluid_os nexus_desktop signal09
+blood lint bm_core bm_gpu bm_looks bm_glass bm_canvas bm_export bm_audio bm_scene bm_physics bm_wm bm_tactile bm_episode bm_sound bm_scene3d bm_camcorder prism_studio avatar_studio hyperfluid_console aetherium_os photonic_fluid_os nexus_desktop signal09 orbital12
 BLOOD_NO_VERDICT_CACHE=1 blood test --show-output
 
-# Build all 7 flagship apps
+# Build all 8 flagship apps
 blood build prism_studio.main -o bloodmagic-prism
 blood build avatar_studio.main -o bloodmagic-avatar
 blood build hyperfluid_console.main -o bloodmagic-hyperfluid
@@ -73,6 +76,7 @@ blood build aetherium_os.main -o bloodmagic-aetherium
 blood build photonic_fluid_os.main -o bloodmagic-fluid
 blood build nexus_desktop.main -o bloodmagic-nexus
 blood build signal09.main -o bloodmagic-signal09
+blood build orbital12.main -o bloodmagic-orbital12
 
 # Interactive launch (set NEXUS_REPO_DIR to monitor any git repo in nexus_desktop; defaults to ".")
 ./bloodmagic-prism
@@ -105,7 +109,7 @@ NEXUS_REPO_DIR=. ./bloodmagic-nexus
 
 ## Verified Apple Silicon Receipts (Apple M2 Max)
 
-- **Workspace checks**: `blood check` PASS, `blood lint` **0 findings** across all **20** checked packages (`13` pure/Blood libraries + `7` examples; `metal` FFI crate tested natively), **`74 / 74`** native tests PASS (`0` failed, `0` skipped).
+- **Workspace checks**: `blood check` PASS, `blood lint` **0 findings** across all **23** checked packages (`15` pure/Blood libraries + `8` examples; `metal` FFI crate tested natively), **`87 / 87`** native tests PASS (`0` failed, `0` skipped).
 - **`examples/signal09` (`780×540` RGBA16F phosphor-persistence raymarch + `1280×760` two-pass machined 1983 console)**:
   - Act II headless Retina 2x capture (`--time 8.4`): **`1.10 ms`** Pass-1 GPU + **`0.38 ms`** Pass-2 GPU (**`1.48 ms`** total GPU, `>670 FPS` headroom)
   - 48 kHz stereo 16-bit PCM WAV (`24 s`, `4.6 MB`) + frame-locked 60 Hz `EnvelopeTable` (`1,440` frames), verified `0` steady-state heap allocs across 12 consecutive two-pass GPU frames.
