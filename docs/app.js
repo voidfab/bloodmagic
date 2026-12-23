@@ -441,6 +441,23 @@ pub fn step_compositor(mut s: AetheriaState, dt: f32) {
     let vals = s.timeline.eval_all(s.playhead);
     s.optics.apply_dag(s.graph.solve(vals));
 }`
+  },
+  {
+    cmdId: 8,
+    name: "Effects Studio",
+    primitive: "bm_effects + bm_parallel + bm_verify",
+    wasmSize: "8.9 KB",
+    wasmBytes: "9,124 B",
+    gpuMs: "3.22 ms",
+    wgslLines: "Services + Linear Guards + SIMD + Verify",
+    href: "./web_effects_studio/",
+    tagline: "Interactive showcase of Blood 0.0.19 UI services/layers, linear guard lifecycles, @derive(std.SoA) SIMD f32x4 benchmarks & formal verify proofs.",
+    guarantees: "caps: [] · 0 WASM imports · 19 exports",
+    code: `// bm_effects — scoped UI services + linear guards
+provide { ThemeService.Paper, ThemeService.WithReducedMotion(true) } {
+    let g = FocusTrapGuard.enter_svc(901u32);
+    FocusTrapGuard.release_svc(move g);
+}`
   }
 ];
 

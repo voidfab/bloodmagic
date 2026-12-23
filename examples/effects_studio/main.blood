@@ -1,0 +1,414 @@
+namespace effects_studio
+
+pub const CANVAS_W: u64 = 1280u64
+pub const CANVAS_H: u64 = 720u64
+pub const CANVAS_W_F: f32 = 1280.0
+pub const CANVAS_H_F: f32 = 720.0
+
+priv struct CliConfig {
+    pub screenshot_path: str
+    pub preset: StudioPreset
+    pub soak_frames: u64
+    pub scale: u64
+}
+
+@derive(Copy)
+priv enum Msg {
+    Nop
+    Quit
+}
+
+priv struct AppState {
+    pub st: StudioState
+    pub stage_tex: ui.ImageId
+    pub has_ext: bool
+    pub dirty: bool
+    pub stats: bm_core.FrameStats
+    pub pacer: bm_core.FramePacer
+}
+
+impl ui.App<Msg> for AppState {
+    fn draw(s: AppState, mut v: ui.View<Msg>) {
+        v.stack("root", ui.Box {
+            w: .Fixed { pt: CANVAS_W_F },
+            h: .Fixed { pt: CANVAS_H_F },
+        }) { mut v =>
+            v.image("es_metal", ui.Size { w: CANVAS_W_F, h: CANVAS_H_F }, s.stage_tex)
+        }
+    }
+
+    fn on(mut s: AppState, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        match msg {
+            .Nop => { let _ = s.dirty }
+            .Quit => cmds.quit()
+        }
+    }
+}
+
+priv fn parse_u64_clamped(s: str, lo: u64, hi: u64) -> Option<u64> {
+    let b = std.bytes.of_str(s.trim())
+    let v = b.view_of()
+    if v.len == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..v.len {
+        let ch = v[i]
+        if ch < 48u8 || ch > 57u8 { return .None }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+        if acc > hi { return .Some(hi) }
+    }
+    if acc < lo { .Some(lo) } else { .Some(acc) }
+}
+
+priv fn parse_preset_arg(raw: str) -> StudioPreset {
+    let s = raw.trim()
+    if s == "paper-middleware" || s == "paper" { .PaperMiddleware }
+    else if s == "linear-guards" || s == "guards" { .LinearGuards }
+    else if s == "verify-simd" || s == "verify" || s == "simd" { .VerifySimd }
+    else { .Obsidian }
+}
+
+// Note: std.os.args() in Blood 0.0.19 starts at index 0 (excludes argv[0]).
+priv fn parse_cli() -> CliConfig needs { std.sys.Env } {
+    let args = std.os.args()
+    let screenshot_path = ""
+    let preset = StudioPreset.Obsidian
+    let soak_frames: u64 = 0u64
+    let scale: u64 = 2u64
+
+    let n = args.len()
+    let i: u64 = 0u64
+    while i < n {
+        let a = args[i]
+        if a == "--screenshot" && i + 1u64 < n {
+            screenshot_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--preset" && i + 1u64 < n {
+            preset = parse_preset_arg(args[i + 1u64])
+            i += 2u64
+        } else if a == "--soak-frames" && i + 1u64 < n {
+            if parse_u64_clamped(args[i + 1u64], 1u64, 10000u64) is .Some(sf) {
+                soak_frames = sf
+            }
+            i += 2u64
+        } else if a == "--scale" && i + 1u64 < n {
+            if parse_u64_clamped(args[i + 1u64], 1u64, 2u64) is .Some(sc) {
+                scale = sc
+            }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    CliConfig { screenshot_path, preset, soak_frames, scale }
+}
+
+priv fn fmt_ms_2dp(us: u64) -> str {
+    let w = us / 1000u64
+    let f = (us % 1000u64) / 10u64
+    let p = if f < 10u64 { "0" } else { "" }
+    "${w}.${p}${f} ms"
+}
+
+priv fn save_bgra_png(path: str, width: u64, height: u64, bgra: [u8]) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.Command {
+        program: "ffmpeg",
+        args: [
+            "-v", "error",
+            "-y",
+            "-f", "rawvideo",
+            "-pix_fmt", "bgra",
+            "-s", "${width}x${height}",
+            "-i", "-",
+            "-frames:v", "1",
+            "-pix_fmt", "rgba",
+            path.clone(),
+        ],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+    }
+    let child = std.sys.spawn_stdin(cmd)?
+    let wrote = try {
+        child.write_all(bgra)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        child.abort()
+        return false
+    }
+    let out = child.close()?
+    match out.status {
+        std.sys.Exit.Code { code } => code == 0u8
+        _ => false
+    }
+}
+
+priv fn run_soak_cli(cfg: CliConfig) -> u8 needs { metal.MetalSys, bm_type.CoreTextSys, std.sys.Stdio, std.tasks.Tasks } fails { metal.Error } {
+    let ren = StudioRenderer.create(CANVAS_W, CANVAS_H, cfg.scale.to_f32())?
+    defer ren.close()
+
+    let st = StudioState.new(cfg.preset)
+    let stats_warm = bm_core.FrameStats.new()
+    ren.pack_scene(st)
+    for _ in 0u64..8u64 {
+        let _ = ren.dispatch(mut stats_warm)?
+    }
+
+    let stats_run = bm_core.FrameStats.new()
+    let t0 = std.perf.now_ns()
+    let allocs_before = std.perf.heap_allocs()
+    for _ in 0u64..cfg.soak_frames {
+        let _ = ren.dispatch(mut stats_run)?
+    }
+    let allocs_after = std.perf.heap_allocs()
+    let t1 = std.perf.now_ns()
+
+    let wall_ms = if t1 > t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+    let allocs_delta = if allocs_after >= allocs_before { allocs_after - allocs_before } else { 0u64 }
+    let b = st.bench
+    std.sys.Stdio.eprintln(
+        "soak: device=${ren.device_name} frames=${cfg.soak_frames} res=${ren.width}x${ren.height} wall_ms=${wall_ms} mean_gpu=${fmt_ms_2dp(stats_run.mean_gpu_us())} max_gpu=${fmt_ms_2dp(stats_run.max_gpu_us)} heap_allocs=${allocs_delta} hit_us=${b.hit_scalar_us}/${b.hit_simd_us} luma_us=${b.luma_scalar_us}/${b.luma_simd_us} filter_us=${b.filter_serial_us}/${b.filter_par_us} verify_states=${st.verify_snap.dock_explore_states}"
+    )
+    0u8
+}
+
+priv fn handle_click(px: f32, py: f32, mut st: StudioState) -> bool needs { std.tasks.Tasks } {
+    if py >= 10.0 && py <= 38.0 {
+        if px >= 730.0 && px <= 826.0 { apply_studio_preset(mut st, .Obsidian); return true }
+        if px >= 834.0 && px <= 932.0 { apply_studio_preset(mut st, .PaperMiddleware); return true }
+        if px >= 940.0 && px <= 1032.0 { apply_studio_preset(mut st, .LinearGuards); return true }
+        if px >= 1040.0 && px <= 1154.0 { apply_studio_preset(mut st, .VerifySimd); return true }
+    }
+    if px >= 30.0 && px <= 200.0 && py >= 128.0 && py <= 158.0 { st.chosen_theme = .ObsidianDark; eval_effects(mut st); return true }
+    if px >= 210.0 && px <= 380.0 && py >= 128.0 && py <= 158.0 { st.chosen_theme = .PaperLight; eval_effects(mut st); return true }
+    if px >= 30.0 && px <= 200.0 && py >= 166.0 && py <= 196.0 { st.chosen_theme = .SwissMinimal; eval_effects(mut st); return true }
+    if px >= 210.0 && px <= 380.0 && py >= 166.0 && py <= 196.0 { st.chosen_theme = .HighContrast; eval_effects(mut st); return true }
+    if px >= 30.0 && px <= 380.0 {
+        if py >= 230.0 && py <= 258.0 { st.with_reduced_motion = !st.with_reduced_motion; eval_effects(mut st); return true }
+        if py >= 265.0 && py <= 293.0 { st.with_min_contrast_700 = !st.with_min_contrast_700; eval_effects(mut st); return true }
+        if py >= 300.0 && py <= 328.0 { st.with_audited = !st.with_audited; eval_effects(mut st); return true }
+    }
+    if px >= 412.0 && px <= 1264.0 && py >= 62.0 && py <= 376.0 {
+        st.guard_phase = match st.guard_phase {
+            .Committed => .Trapped
+            .Trapped => .ErrorRollback
+            .ErrorRollback => .Committed
+        }
+        eval_effects(mut st)
+        return true
+    }
+    if px >= 412.0 && px <= 838.0 && py >= 390.0 && py <= 678.0 {
+        st.bench = run_parallel_benchmarks()
+        return true
+    }
+    false
+}
+
+priv fn handle_host_event(ev: ui.engine.HostEvent, mut app: AppState) -> bool needs { std.tasks.Tasks } {
+    if ev.kind == ui.engine.EV_QUIT { return false }
+    if ev.kind == ui.engine.EV_DOWN {
+        let px = ev.a.to_f32() / 16.0
+        let py = ev.b.to_f32() / 16.0
+        if handle_click(px, py, mut app.st) {
+            app.dirty = true
+        }
+        return true
+    }
+    if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
+        let code: i32 = if ev.kind == ui.engine.EV_TEXT { ev.b } else { ev.a }
+        if code == ui.engine.HOST_KEY_ESCAPE || code == 113 || code == 81 { return false }
+        if code == 49 { app.st.chosen_theme = .ObsidianDark; eval_effects(mut app.st); app.dirty = true; return true }
+        if code == 50 { app.st.chosen_theme = .PaperLight; eval_effects(mut app.st); app.dirty = true; return true }
+        if code == 51 { app.st.chosen_theme = .SwissMinimal; eval_effects(mut app.st); app.dirty = true; return true }
+        if code == 52 { app.st.chosen_theme = .HighContrast; eval_effects(mut app.st); app.dirty = true; return true }
+        if code == 109 || code == 77 { app.st.with_reduced_motion = !app.st.with_reduced_motion; eval_effects(mut app.st); app.dirty = true; return true }
+        if code == 99 || code == 67 { app.st.with_min_contrast_700 = !app.st.with_min_contrast_700; eval_effects(mut app.st); app.dirty = true; return true }
+        if code == 97 || code == 65 { app.st.with_audited = !app.st.with_audited; eval_effects(mut app.st); app.dirty = true; return true }
+        if code == 103 || code == 71 {
+            app.st.guard_phase = match app.st.guard_phase {
+                .Committed => .Trapped
+                .Trapped => .ErrorRollback
+                .ErrorRollback => .Committed
+            }
+            eval_effects(mut app.st)
+            app.dirty = true
+            return true
+        }
+        if code == 114 || code == 82 {
+            app.st.bench = run_parallel_benchmarks()
+            app.dirty = true
+            return true
+        }
+    }
+    true
+}
+
+priv fn run_studio() -> u8 needs { metal.MetalSys, bm_type.CoreTextSys, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { metal.Error, std.sys.IoError } {
+    let cfg = parse_cli()
+    if cfg.soak_frames > 0u64 {
+        return run_soak_cli(cfg)?
+    }
+
+    let ren = StudioRenderer.create(CANVAS_W, CANVAS_H, cfg.scale.to_f32())?
+    defer ren.close()
+
+    let st = StudioState.new(cfg.preset)
+    let stats = bm_core.FrameStats.new()
+
+    if cfg.screenshot_path.len() > 0u64 {
+        ren.pack_scene(st)
+        let warm_us: u64 = 0u64
+        for _ in 0u64..4u64 {
+            warm_us = ren.dispatch(mut stats)?
+        }
+        st.last_gpu_us = warm_us
+        ren.pack_scene(st)
+        let gpu_us2 = ren.dispatch(mut stats)?
+        let ok = save_bgra_png(cfg.screenshot_path, ren.width, ren.height, ren.staging_view())?
+        std.sys.Stdio.eprintln(
+            "screenshot(${cfg.screenshot_path}): ok=${ok} res=${ren.width}x${ren.height} preset=${preset_to_u32(cfg.preset)} gpu=${fmt_ms_2dp(gpu_us2)} contrast=${st.effective_contrast_x100} reduced=${st.reduced_motion} fallback=${st.fallback_triggered} hit_us=${st.bench.hit_scalar_us}/${st.bench.hit_simd_us} luma_us=${st.bench.luma_scalar_us}/${st.bench.luma_simd_us} filter_us=${st.bench.filter_serial_us}/${st.bench.filter_par_us} verify_ok=${st.verify_snap.dock_explore_ok && st.verify_snap.mutant_orphan_caught && st.verify_snap.mutant_ratio_caught}"
+        )
+        return if ok { 0u8 } else { 3u8 }
+    }
+
+    let sh = ui.Window.open(
+        CANVAS_W_F,
+        CANVAS_H_F,
+        "BloodEffects Studio",
+        ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Standard,
+    )
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+
+    let has_ext = sh.has_cap(ui.CAP_EXTERNAL_TEX)
+    let app = AppState {
+        st,
+        stage_tex: if has_ext { ui.ImageId.external(ui.ExternalSlot { raw: 1u32 }) } else { ui.ImageId.none() },
+        has_ext,
+        dirty: true,
+        stats,
+        pacer: bm_core.FramePacer.standard(),
+    }
+
+    let w = ui.Scene.open<Msg>(128u64, CANVAS_W_F, CANVAS_H_F)
+    let text = ui.OutlineText { advance: 11.4 }
+    let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
+        32u64,
+        ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
+    )
+
+    let open = true
+    while open {
+        let f0 = app.pacer.begin_frame()
+        let n_ev = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+            sh.poll_window(4u64, mut into, mut w, text)
+        }
+        for i in 0u64..n_ev {
+            if !handle_host_event(ev_buf.get(i), mut app) {
+                open = false
+                break
+            }
+        }
+        if !open || w.quit { break }
+
+        if app.dirty {
+            ren.pack_scene(app.st)
+            let gpu_us = ren.dispatch(mut app.stats)?
+            app.st.last_gpu_us = gpu_us
+            if app.has_ext {
+                let _ = sh.upload_external(
+                    ui.ExternalSlot { raw: 1u32 },
+                    ren.staging_view(),
+                    ren.width,
+                    ren.height,
+                    ui.PixelOrder.Bgra8,
+                )
+            }
+            app.dirty = false
+            w.invalidate()
+            let kind = w.step(app, mut sh, text)
+            if !(kind is ui.engine.FrameKind.Idle) {
+                let _ = sh.present(mut w, kind, true)
+            }
+        }
+        let _ = app.pacer.pace_since(f0)
+    }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    provide { metal.MetalSys } {
+        provide { bm_type.CoreTextSys } {
+            provide { ui.WindowHost } {
+                provide { std.tasks.PoolTasks } {
+                    try {
+                        run_studio()?
+                    } catch {
+                        metal.Error { message } => {
+                            std.sys.Stdio.eprintln("metal error: ${message}")
+                            1u8
+                        }
+                        std.sys.IoError { .. } => {
+                            std.sys.Stdio.eprintln("io error")
+                            4u8
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "bm_effects theme middleware triggers HighContrast fallback and reduced motion" {
+    let st = provide { std.tasks.PoolTasks } {
+        StudioState.new(.PaperMiddleware)
+    }
+    assert st.chosen_theme == .PaperLight
+    assert st.with_reduced_motion
+    assert st.with_min_contrast_700
+    assert st.effective_contrast_x100 >= 700u32
+    assert st.reduced_motion
+    assert st.motion_scale_x100 == 0u32
+}
+
+test "bm_effects linear guard rollback triggers errdefer and records telemetry" {
+    let st = provide { std.tasks.PoolTasks } {
+        StudioState.new(.LinearGuards)
+    }
+    assert st.tx_rolled_back
+    assert st.tx_final == st.tx_snapshot
+    assert st.tx_err_candidate > st.tx_err_limit
+    assert st.telemetry_count > 0u64
+    assert st.assertive_count >= 1u64
+    assert st.frame_depth_after == 0u32
+}
+
+test "bm_parallel SIMD hit-test, sRGB luma, and 100k filter achieve exact parity" {
+    let b = provide { std.tasks.PoolTasks } {
+        run_parallel_benchmarks()
+    }
+    assert b.hit_parity
+    assert b.hit_count > 0u64
+    assert b.luma_parity
+    assert b.filter_parity
+    assert b.filter_matched > 0u64
+}
+
+test "bm_verify model exploration proves dock invariants and catches injected mutants" {
+    let (v, dt) = run_live_verify()
+    assert v.dock_explore_ok
+    assert v.dock_explore_states > 1u64
+    assert v.dock_conform_ok
+    assert v.theme_wcag_ok
+    assert v.layout_split_ok
+    assert v.vector_earcut_ok
+    assert v.mutant_orphan_caught
+    assert v.mutant_ratio_caught
+    assert dt.leaf_count() == dt.split_count() + 1u32
+}
