@@ -1,0 +1,497 @@
+namespace meridian_vault
+
+pub const SAMPLE_RATE: u64 = 48_000u64
+pub const CHANNELS: u64 = 2u64
+pub const BITS_PER_SAMPLE: u64 = 16u64
+pub const DURATION_SEC: u64 = 36u64
+pub const TOTAL_AUDIO_FRAMES: u64 = SAMPLE_RATE * DURATION_SEC
+pub const VIDEO_FPS: u64 = 60u64
+pub const SAMPLES_PER_VIDEO_FRAME: u64 = SAMPLE_RATE / VIDEO_FPS
+pub const VIDEO_FRAME_COUNT: u64 = DURATION_SEC * VIDEO_FPS
+pub const WAV_HEADER_BYTES: u64 = 44u64
+pub const WAV_DATA_BYTES: u64 = TOTAL_AUDIO_FRAMES * CHANNELS * 2u64
+pub const WAV_TOTAL_BYTES: u64 = WAV_HEADER_BYTES + WAV_DATA_BYTES
+
+priv const TAU_F32: f32 = 6.28318530
+priv const INV_SR: f32 = 1.0 / 48000.0
+priv const VAULT_ECHO_LEN: u64 = 12000u64 // 250 ms subterranean concrete vault reverb tap
+
+pub const FSK_VAULT_STREAM: str = "MERIDIAN VAULT KVK-88 :: 142.850 MHZ :: FIVE INSTRUMENTS ONE CADENCE :: VANCE KOVACS"
+
+@budget(max_heap_allocs: 0)
+priv fn snd_absf(v: f32) -> f32 {
+    if v < 0.0 { -v } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fast_exp_neg(x: f32) -> f32 {
+    if x <= 0.0 { return 1.0 }
+    if x > 14.0 { return 0.0 }
+    let t = x * 0.25
+    let d = 1.0 + t + 0.5 * t * t + 0.16666667 * t * t * t + 0.04166667 * t * t * t * t
+    let r = 1.0 / d
+    let r2 = r * r
+    r2 * r2
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fast_tanh(x: f32) -> f32 {
+    let c = clampf(x, -3.2, 3.2)
+    let c2 = c * c
+    c * (27.0 + c2) / (27.0 + 9.0 * c2)
+}
+
+@derive(Copy)
+priv struct Rng {
+    state: u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Rng.next_f32(mut r: Rng) -> f32 {
+    let x = r.state
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    r.state = x
+    (x & 0x00FF_FFFFu32).to_f32() * (1.0 / 8388608.0) - 1.0
+}
+
+@derive(Copy)
+priv struct Bandpass {
+    b0: f32
+    b2: f32
+    a1: f32
+    a2: f32
+    x1: f32
+    x2: f32
+    y1: f32
+    y2: f32
+}
+
+priv fn Bandpass.new(freq_hz: f32, q: f32) -> Bandpass {
+    let bp = Bandpass { b0: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0 }
+    bp.tune(freq_hz, q)
+    bp
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Bandpass.tune(mut bp: Bandpass, freq_hz: f32, q: f32) {
+    let f = clampf(freq_hz, 40.0, 14000.0)
+    let qq = clampf(q, 0.5, 24.0)
+    let w0 = TAU_F32 * f * INV_SR
+    let cw = std.f32.cos(w0)
+    let sw = std.f32.sin(w0)
+    let alpha = sw / (2.0 * qq)
+    let inv_a0 = 1.0 / (1.0 + alpha)
+    bp.b0 = alpha * inv_a0
+    bp.b2 = -alpha * inv_a0
+    bp.a1 = (-2.0 * cw) * inv_a0
+    bp.a2 = (1.0 - alpha) * inv_a0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Bandpass.tick(mut bp: Bandpass, x: f32) -> f32 {
+    let y = bp.b0 * x + bp.b2 * bp.x2 - bp.a1 * bp.y1 - bp.a2 * bp.y2
+    bp.x2 = bp.x1
+    bp.x1 = x
+    bp.y2 = bp.y1
+    bp.y1 = y
+    y
+}
+
+@derive(Copy)
+pub struct EnvelopeSample {
+    pub rms_l: f32
+    pub rms_r: f32
+    pub peak_l: f32
+    pub peak_r: f32
+}
+
+pub struct EnvelopeTable {
+    pub frames: Vec<EnvelopeSample>
+}
+
+pub fn EnvelopeTable.sample_at(tbl: EnvelopeTable, t_sec: f32) -> EnvelopeSample {
+    let n = tbl.frames.len()
+    if n == 0u64 {
+        return EnvelopeSample { rms_l: 0.0, rms_r: 0.0, peak_l: 0.0, peak_r: 0.0 }
+    }
+    let idx = (clampf(t_sec, 0.0, 35.999) * VIDEO_FPS.to_f32()).to_u64()
+    let safe_idx = if idx >= n { n - 1u64 } else { idx }
+    tbl.frames[safe_idx]
+}
+
+@derive(Copy)
+pub struct SoundtrackStats {
+    pub total_frames: u64
+    pub wav_bytes: u64
+    pub act1_peak: f32
+    pub act2_peak: f32
+    pub act3_peak: f32
+    pub act4_peak: f32
+    pub act5_final_rms: f32
+    pub stereo_diff_rms: f32
+}
+
+pub struct SoundtrackBundle {
+    pub wav: std.bytes.Bytes
+    pub envelope: EnvelopeTable
+    pub stats: SoundtrackStats
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_u16_le(mut dst: [u8], off: u64, v: u16) {
+    dst[off] = (v & 0xFFu16).to_u8()
+    dst[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_u32_le(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = (v & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_i16_le(mut dst: [u8], off: u64, v: i32) {
+    let clamped = if v < -32767 { -32767 } else if v > 32767 { 32767 } else { v }
+    write_u16_le(mut dst, off, (clamped & 0xFFFF).to_u16())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_wav_header(mut dst: [u8]) {
+    dst[0u64] = 82u8; dst[1u64] = 73u8; dst[2u64] = 70u8; dst[3u64] = 70u8
+    write_u32_le(mut dst, 4u64, (WAV_TOTAL_BYTES - 8u64).to_u32())
+    dst[8u64] = 87u8; dst[9u64] = 65u8; dst[10u64] = 86u8; dst[11u64] = 69u8
+    dst[12u64] = 102u8; dst[13u64] = 109u8; dst[14u64] = 116u8; dst[15u64] = 32u8
+    write_u32_le(mut dst, 16u64, 16u32)
+    write_u16_le(mut dst, 20u64, 1u16)
+    write_u16_le(mut dst, 22u64, CHANNELS.to_u16())
+    write_u32_le(mut dst, 24u64, SAMPLE_RATE.to_u32())
+    write_u32_le(mut dst, 28u64, (SAMPLE_RATE * CHANNELS * 2u64).to_u32())
+    write_u16_le(mut dst, 32u64, (CHANNELS * 2u64).to_u16())
+    write_u16_le(mut dst, 34u64, BITS_PER_SAMPLE.to_u16())
+    dst[36u64] = 100u8; dst[37u64] = 97u8; dst[38u64] = 116u8; dst[39u64] = 97u8
+    write_u32_le(mut dst, 40u64, WAV_DATA_BYTES.to_u32())
+}
+
+/// Crisp CRT relay snap + falling flyback transformer whine on monitor power-off.
+@budget(max_heap_allocs: 0)
+priv fn crt_shutoff_transient(t: f32, cut_t: f32, noise: f32) -> f32 {
+    if t < cut_t { return 0.0 }
+    let dt = t - cut_t
+    if dt > 0.65 { return 0.0 }
+    let click = (std.f32.sin(TAU_F32 * 160.0 * dt) * 0.55 + std.f32.sin(TAU_F32 * 1450.0 * dt) * 0.35 + noise * 0.50) * fast_exp_neg(dt * 95.0)
+    let sweep_hz = 10800.0 * fast_exp_neg(dt * 5.8) + 260.0
+    let whine = std.f32.sin(TAU_F32 * sweep_hz * dt) * fast_exp_neg(dt * 6.5) * 0.30
+    (click + whine) * clamp01(dt * 800.0)
+}
+
+/// Heavy industrial vault master breaker clunk at 35.4s.
+@budget(max_heap_allocs: 0)
+priv fn master_breaker_clunk(t: f32, cut_t: f32, noise: f32) -> f32 {
+    if t < cut_t { return 0.0 }
+    let dt = t - cut_t
+    if dt > 0.22 { return 0.0 }
+    let thud = std.f32.sin(TAU_F32 * 96.0 * dt) * fast_exp_neg(dt * 28.0) * 0.85
+    let latch = std.f32.sin(TAU_F32 * 640.0 * dt) * fast_exp_neg(dt * 64.0) * 0.48
+    let snap = (std.f32.sin(TAU_F32 * 1980.0 * dt) * 0.25 + noise * 0.58) * fast_exp_neg(dt * 115.0)
+    (thud + latch + snap) * clamp01(dt * 600.0)
+}
+
+/// Synthesizes the 36.0s 48 kHz 16-bit Spatial Stereo Meridian Vault soundtrack using
+/// `bm_tilering.spatial_audio_pan` LIVE per frame for all 5 rotating 3D monitor feeds,
+/// `bm_terminal.fsk_sample` for Tile 3's 300-baud Bell-103 FSK stream, Act III resonant
+/// convergence choir + 3-formant cadence, Act IV haunting minor-ninth analog synth swell,
+/// and Act V staggered 3D-panned CRT shutoff clicks + final master breaker clunk!
+pub fn synthesize_soundtrack() -> SoundtrackBundle {
+    let wav = std.bytes.Bytes.zeroed(WAV_TOTAL_BYTES)
+    let frames: Vec<EnvelopeSample> = Vec.with_capacity<EnvelopeSample>(VIDEO_FRAME_COUNT)
+    let echo_l: buf<f32> = std.buf.filled<f32>(VAULT_ECHO_LEN, 0.0)
+    let echo_r: buf<f32> = std.buf.filled<f32>(VAULT_ECHO_LEN, 0.0)
+
+    let hw = VaultHardware.new()
+    let rng_l = Rng { state: 0x1988_0101u32 }
+    let rng_r = Rng { state: 0x1428_5000u32 }
+
+    let step_bp = Bandpass.new(310.0, 2.2)
+    let fm1 = Bandpass.new(430.0, 5.2)
+    let fm2 = Bandpass.new(1180.0, 7.0)
+    let fm3 = Bandpass.new(2520.0, 8.8)
+
+    let act1_peak: f32 = 0.0
+    let act2_peak: f32 = 0.0
+    let act3_peak: f32 = 0.0
+    let act4_peak: f32 = 0.0
+    let act5_final_sq: f64 = 0.0
+    let act5_final_n: u64 = 0u64
+    let stereo_diff_sq: f64 = 0.0
+    let echo_idx: u64 = 0u64
+
+    // Per-frame spatial stereo pan table computed live from bm_tilering.spatial_audio_pan
+    let pan_l: [f32; 5] = [0.707; 5]
+    let pan_r: [f32; 5] = [0.707; 5]
+    let pan_atten: [f32; 5] = [1.0; 5]
+
+    {
+        let out: [u8] = wav.slice_mut(0u64, WAV_TOTAL_BYTES)
+        write_wav_header(mut out)
+
+        for vf in 0u64..VIDEO_FRAME_COUNT {
+            let t_vf = vf.to_f32() / VIDEO_FPS.to_f32()
+            let dir = eval_director(t_vf)
+            hw.step(1.0 / 60.0, dir)
+
+            // Compute live 3D spatial stereo panning for every monitor tile!
+            for i in 0u64..5u64 {
+                let sp = bm_tilering.spatial_audio_pan(hw.ring, i)
+                // In panoramic arc alignment (Act III-V), smoothly blend to the 5-monitor arc L->R stereo spread
+                let arc_pan = (i.to_f32() - 2.0) * 0.44 // -0.88 .. +0.88
+                let arc_ang = (arc_pan + 1.0) * 0.25 * 3.14159265
+                let arc_l = std.f32.cos(arc_ang)
+                let arc_r = std.f32.sin(arc_ang)
+                let a = dir.arc_align
+                pan_l[i] = sp.left * (1.0 - a) + arc_l * a
+                pan_r[i] = sp.right * (1.0 - a) + arc_r * a
+                pan_atten[i] = sp.depth_atten * (1.0 - a) + 0.92 * a
+            }
+
+            // Modulate Act III 3-formant voice cadence bandpasses
+            if t_vf >= ACT2_END && t_vf < ACT3_END {
+                let c1 = std.f32.sin(t_vf * 1.9)
+                let c2 = std.f32.cos(t_vf * 1.35)
+                fm1.tune(420.0 + 150.0 * c1, 5.4)
+                fm2.tune(1210.0 + 310.0 * c2, 7.2)
+                fm3.tune(2540.0 + 260.0 * c1, 8.8)
+            }
+
+            let sum_sq_l: f32 = 0.0
+            let sum_sq_r: f32 = 0.0
+            let pk_l: f32 = 0.0
+            let pk_r: f32 = 0.0
+
+            for k in 0u64..SAMPLES_PER_VIDEO_FRAME {
+                let s_idx = vf * SAMPLES_PER_VIDEO_FRAME + k
+                let t = s_idx.to_f32() * INV_SR
+                let nl = rng_l.next_f32()
+                let nr = rng_r.next_f32()
+
+                // Global tempo-lock factor for Act III convergence
+                let lock_w = smoothstep(16.0, 17.5, t) * (1.0 - smoothstep(23.8, 25.0, t))
+                let motif_env = (1.0 - smoothstep(24.2, 26.0, t)) * dir.master_power
+
+                // --- TILE 0 (FREQ 04): 1.42 kHz underwater bathysphere sonar pings ---
+                let sonar_period = if lock_w > 0.2 { 1.0 } else { 1.85 }
+                let sp_dt = t % sonar_period
+                let sonar_ping = std.f32.sin(TAU_F32 * 1420.0 * t) * fast_exp_neg(sp_dt * 6.8) * clamp01(sp_dt * 420.0)
+                let sonar_echo = std.f32.sin(TAU_F32 * 1416.0 * t) * fast_exp_neg((sp_dt - 0.34) * 5.2) * (if sp_dt >= 0.34 { 0.38 } else { 0.0 })
+                let sig0 = (sonar_ping * 0.34 + sonar_echo * 0.22) * dir.tile_power[0u64] * motif_env
+
+                // --- TILE 1 (SIG 09): 60 Hz warm tape hum + 4-tone numbers-station chimes ---
+                let hum60 = (0.65 * std.f32.sin(TAU_F32 * 60.0 * t) + 0.35 * std.f32.sin(TAU_F32 * 120.0 * t)) * 0.14
+                let chime_period = if lock_w > 0.2 { 0.50 } else { 0.62 }
+                let note_idx = ((t / chime_period).to_u64()) % 4u64
+                let note_dt = t % chime_period
+                let chime_hz: f32 = if note_idx == 0u64 { 659.25 }
+                    else if note_idx == 1u64 { 587.33 }
+                    else if note_idx == 2u64 { 493.88 }
+                    else { 440.00 }
+                let chime_gate = if ((t / (chime_period * 4.0)).to_u64() % 2u64) == 0u64 || lock_w > 0.2 { 1.0 } else { 0.25 }
+                let chime = (std.f32.sin(TAU_F32 * chime_hz * t) + 0.18 * std.f32.sin(TAU_F32 * chime_hz * 2.0 * t))
+                    * fast_exp_neg(note_dt * 5.5) * clamp01(note_dt * 280.0) * 0.24 * chime_gate
+                let focus1_boost = 1.0 + 0.55 * hw.ring.tiles[1u64].focus_t
+                let sig1 = (hum60 + chime) * focus1_boost * dir.tile_power[1u64] * motif_env
+
+                // --- TILE 2 (FILE 087-B): Distant concrete stairwell footsteps ---
+                let step_period = if lock_w > 0.2 { 0.50 } else { 0.78 }
+                let st_dt = t % step_period
+                let heel_exc = (std.f32.sin(TAU_F32 * 135.0 * st_dt) * 0.6 + nl * 0.85) * fast_exp_neg(st_dt * 52.0) * clamp01(st_dt * 700.0)
+                let sig2 = step_bp.tick(heel_exc) * 0.55 * dir.tile_power[2u64] * motif_env
+
+                // --- TILE 3 (FILE 079-M): Real 300-baud Bell-103 FSK modem pulses (bm_terminal.fsk_sample!) ---
+                let fsk_burst = if ((t * 0.85).to_u64() % 2u64) == 0u64 || hw.ring.tiles[3u64].focus_t > 0.25 || lock_w > 0.2 { 1.0 } else { 0.22 }
+                let fsk_raw = bm_terminal.fsk_sample(FSK_VAULT_STREAM, t % 8.0, bm_terminal.FskChannel.Originate)
+                let focus3_boost = 1.0 + 0.65 * hw.ring.tiles[3u64].focus_t
+                let sig3 = fsk_raw * 0.17 * fsk_burst * focus3_boost * dir.tile_power[3u64] * motif_env
+
+                // --- TILE 4 (ORB 12): 2.525 kHz / 2.475 kHz Quindar orbital telemetry tones ---
+                let q_period = if lock_w > 0.2 { 1.0 } else { 2.40 }
+                let q_dt = t % q_period
+                let q_in = if q_dt < 0.22 {
+                    std.f32.sin(TAU_F32 * 2525.0 * t) * clamp01(q_dt * 120.0) * clamp01((0.22 - q_dt) * 120.0)
+                } else if q_dt >= 0.90 && q_dt < 1.12 {
+                    std.f32.sin(TAU_F32 * 2475.0 * t) * clamp01((q_dt - 0.90) * 120.0) * clamp01((1.12 - q_dt) * 120.0)
+                } else {
+                    0.0
+                }
+                let sig4 = q_in * 0.20 * dir.tile_power[4u64] * motif_env
+
+                // Mix all 5 live spatialized monitor channels via bm_tilering.spatial_audio_pan!
+                let sp_l = sig0 * pan_l[0u64] * pan_atten[0u64]
+                    + sig1 * pan_l[1u64] * pan_atten[1u64]
+                    + sig2 * pan_l[2u64] * pan_atten[2u64]
+                    + sig3 * pan_l[3u64] * pan_atten[3u64]
+                    + sig4 * pan_l[4u64] * pan_atten[4u64]
+                let sp_r = sig0 * pan_r[0u64] * pan_atten[0u64]
+                    + sig1 * pan_r[1u64] * pan_atten[1u64]
+                    + sig2 * pan_r[2u64] * pan_atten[2u64]
+                    + sig3 * pan_r[3u64] * pan_atten[3u64]
+                    + sig4 * pan_r[4u64] * pan_atten[4u64]
+
+                // --- ACT III (16-24s): Resonant Sub-Bass + Harmonic Choir + 3-Formant Voice Cadence ---
+                let act3_env = smoothstep(16.0, 17.6, t) * (1.0 - smoothstep(23.6, 24.8, t))
+                let sub_bass = act3_env * (
+                    0.30 * std.f32.sin(TAU_F32 * 48.0 * t + 0.35 * std.f32.sin(t * 2.0))
+                    + 0.20 * std.f32.sin(TAU_F32 * 72.0 * t)
+                    + 0.14 * std.f32.sin(TAU_F32 * 144.0 * t)
+                )
+                let choir3_l = act3_env * (
+                    0.13 * std.f32.sin(TAU_F32 * 146.83 * t)
+                    + 0.11 * std.f32.sin(TAU_F32 * 220.40 * t)
+                    + 0.09 * std.f32.sin(TAU_F32 * 294.20 * t)
+                    + 0.07 * std.f32.sin(TAU_F32 * 349.60 * t)
+                )
+                let choir3_r = act3_env * (
+                    0.13 * std.f32.sin(TAU_F32 * 147.20 * t + 0.4)
+                    + 0.11 * std.f32.sin(TAU_F32 * 219.60 * t + 0.7)
+                    + 0.09 * std.f32.sin(TAU_F32 * 293.10 * t + 1.1)
+                    + 0.07 * std.f32.sin(TAU_F32 * 348.80 * t + 0.5)
+                )
+                let voice_exc = act3_env * (
+                    std.f32.sin(TAU_F32 * (110.0 + 18.0 * std.f32.sin(t * 2.8)) * t)
+                    + 0.35 * nl
+                ) * (0.55 + 0.45 * std.f32.sin(t * 2.0))
+                let formant3 = (fm1.tick(voice_exc) * 0.50 + fm2.tick(voice_exc) * 0.34 + fm3.tick(voice_exc) * 0.24) * 0.52
+
+                // --- ACT IV (24-31s): Haunting Eerie Minor-Ninth Analog Synth/Choir Swell w/ Tape Flutter ---
+                let act4_env = smoothstep(23.8, 25.4, t) * (1.0 - smoothstep(30.4, 31.3, t))
+                let flutter = 1.0 + 0.0038 * std.f32.sin(TAU_F32 * 0.42 * t) + 0.0018 * std.f32.sin(TAU_F32 * 5.6 * t)
+                let swell = 0.76 + 0.24 * std.f32.sin(TAU_F32 * 0.16 * (t - 24.0))
+                // D minor 9th voicing: D2 (73.42), A2 (110.0), F3 (174.61), C4 (261.63), E4 (329.63)
+                let pad_l = act4_env * swell * (
+                    0.22 * std.f32.sin(TAU_F32 * 73.42 * flutter * t)
+                    + 0.16 * std.f32.sin(TAU_F32 * 110.00 * flutter * t + 0.3)
+                    + 0.13 * std.f32.sin(TAU_F32 * 174.61 * flutter * t + 0.8)
+                    + 0.10 * std.f32.sin(TAU_F32 * 261.63 * (flutter + 0.0012) * t + 1.2)
+                    + 0.08 * std.f32.sin(TAU_F32 * 329.63 * (flutter - 0.0011) * t + 1.9)
+                    + 0.04 * std.f32.sin(TAU_F32 * 440.00 * flutter * t)
+                )
+                let pad_r = act4_env * swell * (
+                    0.22 * std.f32.sin(TAU_F32 * 73.58 * flutter * t + 0.5)
+                    + 0.16 * std.f32.sin(TAU_F32 * 109.75 * flutter * t + 1.1)
+                    + 0.13 * std.f32.sin(TAU_F32 * 175.02 * flutter * t + 1.6)
+                    + 0.10 * std.f32.sin(TAU_F32 * 261.10 * (flutter - 0.0012) * t + 0.4)
+                    + 0.08 * std.f32.sin(TAU_F32 * 330.25 * (flutter + 0.0013) * t + 0.9)
+                    + 0.04 * std.f32.sin(TAU_F32 * 439.20 * flutter * t + 1.3)
+                )
+
+                // --- ACT V (31-36s): 5 Staggered 3D-Panned CRT Shutoffs -> Nixie Hum -> Master Breaker ---
+                let off_l: f32 = 0.0
+                let off_r: f32 = 0.0
+                if t >= 31.0 {
+                    for ti in 0u64..5u64 {
+                        let c_t = tile_cut_time(ti)
+                        let tr = crt_shutoff_transient(t, c_t, if (ti & 1u64) == 0u64 { nl } else { nr })
+                        off_l += tr * pan_l[ti] * 0.72
+                        off_r += tr * pan_r[ti] * 0.72
+                    }
+                }
+                // Warm subtle 120Hz IN-14 Nixie tube inverter hum persisting until 35.4s master breaker cut!
+                let nixie_env = if t < MASTER_BREAKER_S { 1.0 } else { 0.0 }
+                let nixie_hum = nixie_env * (
+                    0.022 * std.f32.sin(TAU_F32 * 120.0 * t)
+                    + 0.011 * std.f32.sin(TAU_F32 * 240.0 * t + 0.4)
+                ) * (if t >= ACT4_END { 1.35 } else { 0.65 })
+                let breaker = master_breaker_clunk(t, MASTER_BREAKER_S, nl) * 0.85
+
+                // Subtle concrete vault air bed while vault power is up
+                let vault_bed_l = (0.026 * std.f32.sin(TAU_F32 * 54.0 * t) + 0.008 * nl) * dir.vault_lights
+                let vault_bed_r = (0.026 * std.f32.sin(TAU_F32 * 54.4 * t + 0.7) + 0.008 * nr) * dir.vault_lights
+
+                // Concrete chamber stereo cross-feedback reverb
+                let el_prev = echo_l.get(echo_idx)
+                let er_prev = echo_r.get(echo_idx)
+
+                let dry_l = sp_l + sub_bass + choir3_l + formant3 * 1.08 + pad_l + off_l + nixie_hum + breaker * 1.04 + vault_bed_l
+                let dry_r = sp_r + sub_bass + choir3_r + formant3 * 0.90 + pad_r + off_r + nixie_hum + breaker * 0.96 + vault_bed_r
+
+                let wet_gate = 1.0 - smoothstep(35.48, 35.68, t)
+                let send_l = (sp_l * 0.34 + choir3_l * 0.30 + pad_l * 0.36 + off_l * 0.42 + breaker * 0.30) + er_prev * 0.28
+                let send_r = (sp_r * 0.34 + choir3_r * 0.30 + pad_r * 0.36 + off_r * 0.42 + breaker * 0.30) + el_prev * 0.28
+                echo_l.set(echo_idx, send_l * wet_gate)
+                echo_r.set(echo_idx, send_r * wet_gate)
+                echo_idx += 1u64
+                if echo_idx >= VAULT_ECHO_LEN { echo_idx = 0u64 }
+
+                let out_l = fast_tanh((dry_l + el_prev * 0.36) * 0.90)
+                let out_r = fast_tanh((dry_r + er_prev * 0.36) * 0.90)
+
+                sum_sq_l += out_l * out_l
+                sum_sq_r += out_r * out_r
+                let al = snd_absf(out_l)
+                let ar = snd_absf(out_r)
+                if al > pk_l { pk_l = al }
+                if ar > pk_r { pk_r = ar }
+
+                let p_max = if al > ar { al } else { ar }
+                if t < ACT1_END {
+                    if p_max > act1_peak { act1_peak = p_max }
+                } else if t < ACT2_END {
+                    if p_max > act2_peak { act2_peak = p_max }
+                } else if t < ACT3_END {
+                    if p_max > act3_peak { act3_peak = p_max }
+                } else if t < ACT4_END {
+                    if p_max > act4_peak { act4_peak = p_max }
+                } else if t >= 35.70 {
+                    act5_final_sq += (out_l * out_l + out_r * out_r).to_f64() * 0.5
+                    act5_final_n += 1u64
+                }
+
+                let diff = (out_l - out_r).to_f64()
+                stereo_diff_sq += diff * diff
+
+                let off = WAV_HEADER_BYTES + s_idx * 4u64
+                write_i16_le(mut out, off, (out_l * 32767.0).to_i32())
+                write_i16_le(mut out, off + 2u64, (out_r * 32767.0).to_i32())
+            }
+
+            let inv_n = 1.0 / SAMPLES_PER_VIDEO_FRAME.to_f32()
+            frames.push(EnvelopeSample {
+                rms_l: sqrtf_approx(sum_sq_l * inv_n),
+                rms_r: sqrtf_approx(sum_sq_r * inv_n),
+                peak_l: pk_l,
+                peak_r: pk_r,
+            })
+        }
+    }
+
+    let act5_final_rms = if act5_final_n > 0u64 {
+        sqrtf_approx((act5_final_sq / act5_final_n.to_f64()).to_f32())
+    } else {
+        0.0
+    }
+    let stereo_diff_rms = sqrtf_approx((stereo_diff_sq / TOTAL_AUDIO_FRAMES.to_f64()).to_f32())
+
+    SoundtrackBundle {
+        wav,
+        envelope: EnvelopeTable { frames },
+        stats: SoundtrackStats {
+            total_frames: TOTAL_AUDIO_FRAMES,
+            wav_bytes: WAV_TOTAL_BYTES,
+            act1_peak,
+            act2_peak,
+            act3_peak,
+            act4_peak,
+            act5_final_rms,
+            stereo_diff_rms,
+        },
+    }
+}
+
+pub fn write_wav_file(path: str, move wav: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = wav.len()
+    let data: Vec<u8> = std.bytes.Bytes.into_vec(move wav)
+    std.sys.Fs.write(path, data)?
+    n
+}

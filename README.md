@@ -2,9 +2,9 @@
 
 Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + Tactile Hardware Console + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
 
-## Workspace Packages (`27` Members)
+## Workspace Packages (`33` Members)
 
-### 17 Core Libraries
+### 20 Core Libraries
 
 | Package | Role | Dependencies |
 | --- | --- | --- |
@@ -25,8 +25,13 @@ Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + State
 | `bm_scene3d/` | Zero-alloc 3D linear algebra, camera & flight-instrument math (`Vec3`, `Vec4`, `Quat`, `Mat4`, `PerspectiveCamera`, `project_point`, `project_segment`, `FdaiGimbal` 3-axis quaternion flight director attitude indicator) | Pure Blood |
 | `bm_camcorder/` | Zero-alloc handheld camcorder kinematics, optics & NightShot shader library (`CamcorderRig` gait/breathing/startle/flashlight springs, `AutoIris` exposure & highlight bloom, `FocusRing` AF hunting & CoC, `CassetteDeck` + `format_timecode_hhmmssff`, composable `MSL_CAMCORDER_LIB`: `bm_cam_barrel_uv`, `bm_cam_nightshot`, `bm_cam_flashlight_cone`, `bm_cam_vhs_glitch`, `bm_cam_osd_frame`) | Pure Blood |
 | `bm_bathysphere/` | Zero-alloc deep-sea marine instrumentation & P7 sonar kinematics (`BathysphereHardware`, `BrassDial`, damped `MarineGauge`, ballast/floodlight toggle state machines, pointer hit-testing) | Pure Blood |
+| `bm_terminal/` | Zero-alloc 64×24 character-cell CRT terminal, DEC front-panel & acoustic modem library (`TerminalGrid`, `FrontPanel` sense switches & bus LEDs, `PhosphorPalette`, Bell-103 `FskModulator` + teletype/flyback/core-hum DSP, composable `MSL_TERMINAL_LIB`: `bm_term_glyph`, `bm_term_glyph_halo`, `bm_term_barrel_uv`, `bm_term_eval_pixel`, `bm_term_draw_led_row`) | Pure Blood |
+| `bm_stripchart/` | Zero-alloc 4-channel galvanometer strip-chart recorder & glowing Nixie tube bank (`StripChart`, damped `PenArm`, 256-sample packed rings `pack_traces_f32`, `NixieBank` multi-digit cathode glow decay, composable `MSL_STRIPCHART_LIB`: `bm_strip_paper_bg`, `bm_strip_eval_trace`, `bm_nixie_glyph_sdf`, `bm_nixie_digit`) | Pure Blood |
+| `bm_tilering/` | Zero-alloc curved 3D CRT monitor carousel, analytical raycast & spatial stereo panning (`TileRing`, `RingTile`, `TilePose`, `raycast_ring_hit`, `spatial_audio_pan`, `ring_default_camera`, composable `MSL_TILERING_LIB`: `bm_ring_intersect_panel`, `bm_ring_bezel_frame`) | `bm_scene3d` |
 
-### 10 Flagship Examples
+### 13 Flagship Examples
+
+#### Studio, Fluid Physics & Spatial Desktop (`6` Apps)
 
 | Example | Role | Packages Used |
 | --- | --- | --- |
@@ -36,10 +41,18 @@ Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + State
 | `examples/aetherium_os/` | Zero-chrome full-bleed `1280×760` volumetric 4-regime orbital spatial OS (`Singularity`, `Synapse`, `Horizon`, `Quantum`) with diegetic optical reticle & Liquid Glass HUD | `metal`, `bm_core`, `bm_gpu`, `bm_looks`, `bm_glass`, `ui` |
 | `examples/photonic_fluid_os/` | Zero-chrome full-bleed `1280×760` (`972k px`) interactive **stateful multi-pass GPU PDE physics OS** on `bm_physics.PingPongField` (`480×285` RGBA32F ping-pong state: Photonic Vortex Navier-Stokes, Cymatic Wave PDE, Bioluminescent Gray-Scott Reaction), floating Liquid Glass HUD, `bm_canvas` sonic spectrum/oscilloscope, 60 Hz soak & `1280×760@60fps` MP4 export | `metal`, `bm_core`, `bm_physics`, `bm_looks`, `bm_glass`, `bm_canvas`, `bm_export`, `bm_audio`, `bm_scene`, `ui` |
 | `examples/nexus_desktop/` | Full-bleed `1280×760` two-pass Apple Silicon Metal **optical Liquid Glass spatial desktop compositor** (`bm_wm` spring windows, curved refractive glass bezels with tunable IOR/blur, 3 backdrops, 5 GPU looks, live host/git/process telemetry via `NEXUS_REPO_DIR` or `"."`, slash command palette, 60 Hz soak & MP4 export) | `metal`, `bm_core`, `bm_gpu`, `bm_looks`, `bm_glass`, `bm_canvas`, `bm_export`, `bm_audio`, `bm_wm`, `ui` |
-| `examples/signal09/` | Full-bleed `1280×760` two-pass Apple Silicon Metal **1983 subterranean analog-horror interactive hardware console** (`STATION 09 // THE DEAD CARRIER`: `780×540` raymarched tunnel with RGBA16F ping-pong phosphor persistence, curved Trinitron CRT + VHS head-switch tear, dynamic bezel bounce lighting, spinning 10.5" NAB reels, backlit VU meters, knurled dials, Bakelite toggles, branching 4-act narrative, 48 kHz stereo WAV + AAC-muxed 60 fps MP4 export) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_tactile`, `bm_episode`, `bm_sound`, `ui` |
-| `examples/orbital12/` | Full-bleed `1280×760` two-pass Apple Silicon Metal **orbital cupola & FDAI flight-deck simulator** (`ORBITAL 12`: `bm_scene3d` 3D perspective projection + 3-axis `FdaiGimbal`, four-act terminator/occultation/breach/recovery director, 48 kHz stereo aerospace soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4 export) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_scene3d`, `ui` |
-| `examples/frequency04/` | Full-bleed `1280×760` two-pass Apple Silicon Metal **1979 Mariana Trench bathysphere & P7 sonar console** (`FREQUENCY 04 // TRIESTE-IV`: `760×540` abyssal porthole + `280×280` RGBA16F ping-pong P7 sonar persistence, `bm_bathysphere` brass dials & pressure gauges, 4-act branching descent director, 48 kHz stereo sonar soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4 export) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_bathysphere`, `ui` |
-| `examples/stairwell087/` | Full-bleed `1280×760` two-pass Apple Silicon Metal **1985 Hi8 NightShot camcorder & field-deck episode** (`CONTAINMENT FILE 087-B // THE ENDLESS STAIRWELL`: `780×540` RGBA16F ping-pong 3D brutalist concrete stairwell raymarch composing `bm_camcorder.MSL_CAMCORDER_LIB`, `CamcorderRig`/`AutoIris`/`FocusRing`/`CassetteDeck`, transparent Hi8 mini-cassette window with toothed hubs & magnetic ribbon, analog focus distance scale & exposure bar, `bm_canvas` 142.850 MHz lapel-radio oscilloscope, 4 knurled dials, 3 guarded toggles, riveted `KVK-85-IR` brass plate, 48 kHz stereo horror soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4 export) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_scene3d`, `bm_camcorder`, `ui` |
+
+#### The Meridian Archive Anthology (`7` Interactive Hardware Console Episodes)
+
+| Example | Archive File & Console | Packages Used |
+| --- | --- | --- |
+| `examples/signal09/` | **`STATION 09 // THE DEAD CARRIER`** — 1983 subterranean analog-horror interactive hardware console (`780×540` RGBA16F ping-pong phosphor-persistence tunnel raymarch, curved Trinitron CRT + VHS head-switch tear, spinning 10.5" NAB reels, backlit VU meters, knurled dials, Bakelite toggles, branching 4-act narrative, 48 kHz stereo WAV + AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_tactile`, `bm_episode`, `bm_sound`, `ui` |
+| `examples/orbital12/` | **`ORBITAL 12 // CUPOLA FLIGHT DECK`** — Two-pass orbital cupola & 3-axis `FdaiGimbal` attitude flight-deck simulator (`bm_scene3d` 3D perspective projection, 4-act terminator/occultation/breach/recovery director, 48 kHz stereo aerospace soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_scene3d`, `ui` |
+| `examples/frequency04/` | **`FREQUENCY 04 // TRIESTE-IV`** — 1979 Mariana Trench bathysphere & P7 sonar console (`760×540` abyssal porthole + `280×280` RGBA16F ping-pong P7 sonar persistence, `bm_bathysphere` brass dials & damped pressure gauges, 4-act branching descent director, 48 kHz stereo sonar soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_bathysphere`, `ui` |
+| `examples/stairwell087/` | **`CONTAINMENT FILE 087-B // THE ENDLESS STAIRWELL`** — 1985 Hi8 NightShot camcorder & field-deck episode (`780×540` RGBA16F ping-pong 3D brutalist concrete stairwell raymarch composing `bm_camcorder.MSL_CAMCORDER_LIB`, `CamcorderRig`/`AutoIris`/`FocusRing`/`CassetteDeck`, transparent Hi8 mini-cassette window, `bm_canvas` 142.850 MHz lapel-radio oscilloscope, 48 kHz stereo horror soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_scene3d`, `bm_camcorder`, `ui` |
+| `examples/mainframe079/` | **`CONTAINMENT FILE 079-M // THE FARADAY MAINFRAME`** — 1978 DEC PDP-11/70 × Faraday Vault B-04 mainframe console (`780×500` RGBA16F ping-pong P39 long-persistence phosphor CRT composing `bm_terminal.MSL_TERMINAL_LIB`, 64×24 `TerminalGrid` with memory corruption & deflection collapse, `FrontPanel` toggle register & bus LEDs, Bell-103 FSK modem + teletype/flyback/core-hum 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_terminal`, `ui` |
+| `examples/siteecho/` | **`CONTAINMENT FILE 312-R // RADAR SITE ECHO`** — 1984 Cold-War Arctic OTH ionospheric backscatter bunker console (`780×380` RGBA16F periscope & sky-mirror radar viewport + live 4-channel `bm_stripchart.StripChart` paper recorder & glowing `NixieBank` digital readouts, 4-act threshold/blast-shutter director, 48 kHz stereo Arctic OTH soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_stripchart`, `ui` |
+| `examples/meridian_vault/` | **`THE MERIDIAN VAULT // CONVERGENCE`** — Anthology finale composing **6** domain libraries (`bm_tilering`, `bm_scene3d`, `bm_camcorder`, `bm_tactile`, `bm_terminal`, `bm_stripchart`) into a `1280×540` RGBA16F curved 5-monitor 3D CRT vault ring (`hover` to lift, `click` or `1–5` to fly forward) with live stripchart telemetry, terminal ticker, spatial stereo panning, riveted `MERIDIAN-MASTER · KVK-88` deck, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4 | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_scene3d`, `bm_camcorder`, `bm_tactile`, `bm_terminal`, `bm_stripchart`, `bm_tilering`, `ui` |
 
 ## Composing Stateful GPU Physics, Optics & Looks
 
@@ -66,12 +79,12 @@ let rc = field.step_and_shade(uniforms, 8u64, mut stats)?
 ## Quick Start
 
 ```sh
-# Check, lint all 26 own packages, and run the entire native test suite
+# Check, lint all 32 own packages, and run the entire native test suite
 blood check
-blood lint bm_core bm_gpu bm_looks bm_glass bm_canvas bm_export bm_audio bm_scene bm_physics bm_wm bm_tactile bm_episode bm_sound bm_scene3d bm_camcorder bm_bathysphere prism_studio avatar_studio hyperfluid_console aetherium_os photonic_fluid_os nexus_desktop signal09 orbital12 frequency04 stairwell087
+blood lint bm_core bm_gpu bm_looks bm_glass bm_canvas bm_export bm_audio bm_scene bm_physics bm_wm bm_tactile bm_episode bm_sound bm_scene3d bm_camcorder bm_bathysphere bm_terminal bm_stripchart bm_tilering prism_studio avatar_studio hyperfluid_console aetherium_os photonic_fluid_os nexus_desktop signal09 orbital12 frequency04 stairwell087 mainframe079 siteecho meridian_vault
 BLOOD_NO_VERDICT_CACHE=1 blood test --show-output
 
-# Build all 10 flagship apps
+# Build all 13 flagship apps
 blood build prism_studio.main -o bloodmagic-prism
 blood build avatar_studio.main -o bloodmagic-avatar
 blood build hyperfluid_console.main -o bloodmagic-hyperfluid
@@ -82,6 +95,9 @@ blood build signal09.main -o bloodmagic-signal09
 blood build orbital12.main -o bloodmagic-orbital12
 blood build frequency04.main -o bloodmagic-frequency04
 blood build stairwell087.main -o bloodmagic-stairwell087
+blood build mainframe079.main -o bloodmagic-mainframe079
+blood build siteecho.main -o bloodmagic-siteecho
+blood build meridian_vault.main -o bloodmagic-meridian-vault
 
 # Interactive launch (set NEXUS_REPO_DIR to monitor any git repo in nexus_desktop; defaults to ".")
 ./bloodmagic-prism
@@ -91,34 +107,53 @@ blood build stairwell087.main -o bloodmagic-stairwell087
 ./bloodmagic-fluid
 NEXUS_REPO_DIR=. ./bloodmagic-nexus
 ./bloodmagic-signal09
+./bloodmagic-mainframe079
+./bloodmagic-siteecho
+./bloodmagic-meridian-vault
 
 # Headless 120-frame 60 Hz soak telemetry (real OS sleep + RSS + GPU timing)
 ./bloodmagic-fluid --sim vortex --look hdr --soak-frames 120
 ./bloodmagic-nexus --soak-frames 120
 ./bloodmagic-signal09 --soak-frames 120
 ./bloodmagic-stairwell087 --soak-frames 120
+./bloodmagic-mainframe079 --soak-frames 120
+./bloodmagic-siteecho --soak-frames 120
+./bloodmagic-meridian-vault --soak-frames 120
 
-# Zero-PNG-disk 60 fps H.264 MP4 stream via bm_export.Mp4Pipe (with 48 kHz AAC audio in signal09/stairwell087)
+# Zero-PNG-disk 60 fps H.264 MP4 stream via bm_export.Mp4Pipe (with 48 kHz AAC audio in Meridian Archive episodes)
 ./bloodmagic-fluid --sim vortex --look hdr --export-mp4 bloodmagic-fluid.mp4 --frames 120
 ./bloodmagic-nexus --export-mp4 bloodmagic-nexus.mp4 --frames 180
 ./bloodmagic-signal09 --export-mp4 bloodmagic-signal09.mp4 --frames 1440
 ./bloodmagic-stairwell087 --export-mp4 file-087b-stairwell.mp4 --frames 1440
+./bloodmagic-mainframe079 --export-mp4 file-079m-mainframe.mp4 --frames 1440
+./bloodmagic-siteecho --export-mp4 file-312r-siteecho.mp4 --frames 1440
+./bloodmagic-meridian-vault --export-mp4 meridian-vault.mp4 --frames 1440
 
 # Headless Retina 2x PNG captures
 ./bloodmagic-fluid --sim vortex --look hdr --frames 60 --screenshot bloodmagic-fluid-vortex.png
 ./bloodmagic-nexus --layout spatial --backdrop grid --screenshot bloodmagic-nexus-spatial.png
 ./bloodmagic-signal09 --time 8.4 --screenshot signal09-act2-carrier.png
 ./bloodmagic-stairwell087 --time 14.8 --screenshot stairwell087-act3.png
+./bloodmagic-mainframe079 --time 11.2 --screenshot mainframe079-act2.png
+./bloodmagic-siteecho --time 14.5 --screenshot siteecho-act3.png
+./bloodmagic-meridian-vault --time 12.0 --screenshot meridian-vault-convergence.png
 
 # Wrap any built binary into a double-clickable, ad-hoc signed macOS .app bundle
 ./scripts/package_app.sh ./bloodmagic-signal09 Signal09.app dev.voidfab.bloodmagic.signal09 "Signal 09"
 ./scripts/package_app.sh ./bloodmagic-stairwell087 Stairwell087.app dev.voidfab.bloodmagic.stairwell087 "Stairwell 087"
+./scripts/package_app.sh ./bloodmagic-mainframe079 Mainframe079.app dev.voidfab.bloodmagic.mainframe079 "Mainframe 079"
+./scripts/package_app.sh ./bloodmagic-siteecho SiteEcho.app dev.voidfab.bloodmagic.siteecho "Site Echo"
+./scripts/package_app.sh ./bloodmagic-meridian-vault MeridianVault.app dev.voidfab.bloodmagic.meridianvault "Meridian Vault"
 ./scripts/package_app.sh ./bloodmagic-nexus NexusDesktop.app dev.voidfab.bloodmagic.nexus "Nexus Desktop"
 ```
 
 ## Verified Apple Silicon Receipts (Apple M2 Max)
 
-- **Workspace checks**: `blood check` PASS, `blood lint` **0 findings** across all **26** checked packages (`16` pure/Blood libraries + `10` examples; `metal` FFI crate tested natively), **`98 / 98`** native tests PASS (`0` failed, `0` skipped).
+- **Workspace checks**: `blood check` PASS, `blood lint` **0 findings** across all **32** checked packages (`19` pure/Blood libraries + `13` examples; `metal` FFI crate tested natively), **`125 / 125`** native tests PASS (`0` failed, `0` skipped, `0` refused).
+- **`examples/meridian_vault` (`1280×540` RGBA16F 5-CRT 3D vault ring + `1280×760` two-pass master console composing 6 domain libraries)**:
+  - Native test suite proves 5-monitor curved CRT ring raycasting, spatial stereo panning, act shifts across all 4 acts, 48 kHz stereo soundtrack WAV synthesis, and **`0`** steady-state heap allocs across consecutive two-pass Metal GPU frames.
+- **`examples/mainframe079` (`780×500` RGBA16F ping-pong P39 phosphor CRT + `1280×760` 1978 PDP-11/70 console)** & **`examples/siteecho` (`780×380` RGBA16F Arctic OTH periscope + live 4-channel `bm_stripchart` & `NixieBank`)**:
+  - Native test suite proves live P39 phosphor persistence, Bell-103 FSK modem / Arctic OTH 48 kHz stereo WAV synthesis, live 4-channel stripchart & Nixie cathode glow, 4-act director transitions, and **`0`** steady-state heap allocs across consecutive two-pass Metal GPU frames.
 - **`examples/stairwell087` (`780×540` RGBA16F ping-pong 3D stairwell + NightShot IR + `1280×760` two-pass 1985 Hi8 field-deck chassis)**:
   - 120-frame 60 Hz soak (`--soak-frames 120`): `wall_ms=2303`, OS CPU **`~2.6%`**, **`1.61 ms`** Pass-1 mean + **`0.60 ms`** Pass-2 mean (**`2.22 ms`** total GPU mean), **`0`** steady-state heap allocs, RSS `27,568 KB` -> `27,696 KB` (`+128 KB` flat)
   - 24-second `1280×760@60fps` H.264 + `48 kHz` stereo AAC MP4 export (`1,440` frames, `107 MB`): `1.74 ms` Pass-1 mean + `0.63 ms` Pass-2 mean (`25.87 s` wall), ad-hoc signed `Stairwell087.app` (`codesign --verify --deep --strict` PASS).

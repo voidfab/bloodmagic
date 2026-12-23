@@ -1,0 +1,753 @@
+namespace bm_stripchart
+
+pub const CHANNEL_COUNT: u64 = 4u64
+pub const RING_LEN: u64 = 256u64
+pub const PACKED_LEN: u64 = 1024u64
+pub const NIXIE_MAX_DIGITS: u64 = 8u64
+
+pub const NIXIE_BLANK: i32 = -1
+pub const NIXIE_DOT: i32 = 10
+pub const NIXIE_MINUS: i32 = 11
+
+priv const TAU_F32: f32 = 6.28318530
+
+@budget(max_heap_allocs: 0)
+priv fn finite_or(v: f32, fallback: f32) -> f32 {
+    if !(v == v) || v > 1e18 || v < -1e18 { fallback } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn clampf(v: f32, lo: f32, hi: f32) -> f32 {
+    let x = finite_or(v, lo)
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn clamp01(v: f32) -> f32 {
+    clampf(v, 0.0, 1.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn absf(v: f32) -> f32 {
+    if v < 0.0 { -v } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn expf_neg(x: f32) -> f32 {
+    let a = clampf(x, 0.0, 40.0)
+    if a <= 0.0 { return 1.0 }
+    let u = a * 0.0625
+    let t = 1.0 - u + (u * u) * 0.5 - (u * u * u) * 0.16666667 + (u * u * u * u) * 0.04166667
+    let p = if t < 0.0 { 0.0 } else { t }
+    let p2 = p * p
+    let p4 = p2 * p2
+    let p8 = p4 * p4
+    p8 * p8
+}
+
+/// Mechanical galvanometer ink pen arm with spring-damper inertia and capillary ink flow.
+@derive(Copy)
+pub struct PenArm {
+    pub value: f32
+    pub velocity: f32
+    pub stiffness: f32
+    pub damping: f32
+    pub ink_saturation: f32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn PenArm.new(stiffness: f32, damping: f32) -> PenArm {
+    PenArm {
+        value: 0.0,
+        velocity: 0.0,
+        stiffness: clampf(stiffness, 20.0, 4000.0),
+        damping: clampf(damping, 2.0, 200.0),
+        ink_saturation: 1.0,
+    }
+}
+
+/// Default seismic/polygraph galvanometer tuning (slight mechanical overshoot on sharp spikes).
+@budget(max_heap_allocs: 0)
+pub fn PenArm.default_galvanometer() -> PenArm {
+    PenArm.new(440.0, 31.5)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn PenArm.step(mut pen: PenArm, target: f32, dt_s: f32) -> f32 {
+    let dt = clampf(dt_s, 0.0005, 0.05)
+    let tgt = clampf(target, -1.15, 1.15)
+    let k = clampf(pen.stiffness, 20.0, 4000.0)
+    let c = clampf(pen.damping, 2.0, 200.0)
+    let sub_dt = dt * 0.25
+
+    let pos = clampf(pen.value, -1.35, 1.35)
+    let vel = clampf(pen.velocity, -60.0, 60.0)
+
+    for _ in 0u64..4u64 {
+        let accel = k * (tgt - pos) - c * vel
+        vel = clampf(vel + accel * sub_dt, -60.0, 60.0)
+        pos += vel * sub_dt
+        if pos < -1.35 {
+            pos = -1.35
+            if vel < 0.0 { vel = -vel * 0.18 }
+        } else if pos > 1.35 {
+            pos = 1.35
+            if vel > 0.0 { vel = -vel * 0.18 }
+        }
+    }
+
+    // Fast pen slews slightly thin capillary ink; slow reversals/dwells pool darker ink
+    let slew = clamp01(absf(vel) * 0.085)
+    let desired_sat = clampf(1.0 - slew * 0.26, 0.62, 1.0)
+    let sat_alpha = 1.0 - expf_neg(10.0 * dt)
+    let cur_sat = clampf(pen.ink_saturation, 0.4, 1.0)
+
+    pen.value = pos
+    pen.velocity = vel
+    pen.ink_saturation = clampf(cur_sat + (desired_sat - cur_sat) * sat_alpha, 0.4, 1.0)
+    pos
+}
+
+/// 4-channel fixed-size rolling strip-chart recorder (256 samples/channel, zero heap allocations).
+pub struct StripChart {
+    pub samples: [f32; 1024]
+    pub pens: [PenArm; 4]
+    pub head: u64
+    pub total_samples: u64
+    pub paper_offset: f32
+    pub paper_speed: f32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn StripChart.new(paper_speed: f32) -> StripChart {
+    let g = PenArm.default_galvanometer()
+    StripChart {
+        samples: [0.0; 1024],
+        pens: [g, g, g, g],
+        head: 0u64,
+        total_samples: 0u64,
+        paper_offset: 0.0,
+        paper_speed: clampf(paper_speed, 0.0, 20.0),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn StripChart.set_pen_tuning(mut chart: StripChart, ch: u64, stiffness: f32, damping: f32) {
+    if ch >= CHANNEL_COUNT { return }
+    chart.pens[ch].stiffness = clampf(stiffness, 20.0, 4000.0)
+    chart.pens[ch].damping = clampf(damping, 2.0, 200.0)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn StripChart.push_sample(
+    mut chart: StripChart,
+    ch0: f32,
+    ch1: f32,
+    ch2: f32,
+    ch3: f32,
+    dt_s: f32,
+) {
+    let dt = clampf(dt_s, 0.0005, 0.05)
+    chart.paper_offset = finite_or(chart.paper_offset, 0.0) + clampf(chart.paper_speed, 0.0, 20.0) * dt
+
+    let v0 = chart.pens[0u64].step(ch0, dt)
+    let v1 = chart.pens[1u64].step(ch1, dt)
+    let v2 = chart.pens[2u64].step(ch2, dt)
+    let v3 = chart.pens[3u64].step(ch3, dt)
+
+    let slot = chart.head % RING_LEN
+    chart.samples[0u64 * RING_LEN + slot] = v0
+    chart.samples[1u64 * RING_LEN + slot] = v1
+    chart.samples[2u64 * RING_LEN + slot] = v2
+    chart.samples[3u64 * RING_LEN + slot] = v3
+
+    chart.head = (slot + 1u64) % RING_LEN
+    chart.total_samples += 1u64
+}
+
+/// Reads chronological sample `chronological_idx` in `0..255` (`0` = oldest, `255` = newest at pen tip).
+@budget(max_heap_allocs: 0)
+pub fn StripChart.sample_at(chart: StripChart, ch: u64, chronological_idx: u64) -> f32 {
+    if ch >= CHANNEL_COUNT || chronological_idx >= RING_LEN { return 0.0 }
+    let ring_idx = (chart.head + chronological_idx) % RING_LEN
+    chart.samples[ch * RING_LEN + ring_idx]
+}
+
+@budget(max_heap_allocs: 0)
+pub fn StripChart.latest(chart: StripChart, ch: u64) -> f32 {
+    chart.sample_at(ch, RING_LEN - 1u64)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn StripChart.pen(chart: StripChart, ch: u64) -> PenArm {
+    if ch >= CHANNEL_COUNT { return PenArm.default_galvanometer() }
+    chart.pens[ch]
+}
+
+/// Packs all `4 x 256` chronological samples into `out` for zero-alloc GPU upload.
+/// Returns the number of floats written (`1024` when `out.len() >= 1024`).
+@budget(max_heap_allocs: 0)
+pub fn StripChart.pack_traces_f32(chart: StripChart, mut out: [f32]) -> u64 {
+    let cap = out.len()
+    if cap == 0u64 { return 0u64 }
+    let written: u64 = 0u64
+    let head = chart.head % RING_LEN
+    for ch in 0u64..CHANNEL_COUNT {
+        let base = ch * RING_LEN
+        for i in 0u64..RING_LEN {
+            if written >= cap { return written }
+            let ring_idx = (head + i) % RING_LEN
+            out[written] = chart.samples[base + ring_idx]
+            written += 1u64
+        }
+    }
+    written
+}
+
+/// Free-function alias for packing `4 x 256` chronological trace samples into `out`.
+@budget(max_heap_allocs: 0)
+pub fn pack_traces_f32(chart: StripChart, mut out: [f32]) -> u64 {
+    chart.pack_traces_f32(mut out)
+}
+
+/// Up to 8 glowing neon-cathode Nixie tubes (`0..9`, `.` = 10, `-` = 11, blank = -1).
+@derive(Copy)
+pub struct NixieBank {
+    pub digits: [i8; 8]
+    pub glow: [f32; 8]
+    pub count: u32
+    pub warmup: f32
+    pub time_s: f32
+    pub voltage: f32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn NixieBank.new(count: u64) -> NixieBank {
+    let n = if count < 1u64 { 1u32 } else if count > NIXIE_MAX_DIGITS { 8u32 } else { count.to_u32() }
+    NixieBank {
+        digits: [-1i8; 8],
+        glow: [0.0; 8],
+        count: n,
+        warmup: 0.0,
+        time_s: 0.0,
+        voltage: 1.0,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn NixieBank.clear(mut bank: NixieBank) {
+    for i in 0u64..NIXIE_MAX_DIGITS {
+        bank.digits[i] = -1i8
+    }
+}
+
+/// Formats a signed integer right-aligned across `bank.count` Nixie tubes.
+@budget(max_heap_allocs: 0)
+pub fn NixieBank.set_int(mut bank: NixieBank, value: i64, zero_pad: bool) {
+    bank.clear()
+    let c64 = bank.count.to_u64()
+    let n = if c64 < 1u64 { 1u64 } else if c64 > NIXIE_MAX_DIGITS { NIXIE_MAX_DIGITS } else { c64 }
+    let neg = value < 0i64
+    let mag: u64 = if neg {
+        if value == -9223372036854775807i64 - 1i64 { 9223372036854775807u64 } else { (-value).to_u64() }
+    } else {
+        value.to_u64()
+    }
+
+    let min_slot: u64 = if neg && n > 1u64 { 1u64 } else { 0u64 }
+    let pos: u64 = n
+    let rem = mag
+    let placed = false
+
+    while pos > min_slot {
+        pos -= 1u64
+        if !placed || rem > 0u64 {
+            bank.digits[pos] = (rem % 10u64).to_i8()
+            rem = rem / 10u64
+            placed = true
+        } else if zero_pad {
+            bank.digits[pos] = 0i8
+        } else {
+            break
+        }
+    }
+
+    if neg && n > 1u64 {
+        if zero_pad {
+            bank.digits[0u64] = 11i8
+        } else {
+            let sign_idx: u64 = 0u64
+            for i in 0u64..n {
+                if bank.digits[i] != -1i8 {
+                    sign_idx = if i > 0u64 { i - 1u64 } else { 0u64 }
+                    break
+                }
+            }
+            bank.digits[sign_idx] = 11i8
+        }
+    }
+}
+
+/// Formats a fixed-point signed float with `decimals` fractional digits (including `.` tube).
+@budget(max_heap_allocs: 0)
+pub fn NixieBank.set_fixed(mut bank: NixieBank, value: f32, decimals: u64) {
+    bank.clear()
+    let c64 = bank.count.to_u64()
+    let n = if c64 < 1u64 { 1u64 } else if c64 > NIXIE_MAX_DIGITS { NIXIE_MAX_DIGITS } else { c64 }
+    let safe_v = finite_or(value, 0.0)
+    let max_dec = if n > 2u64 { n - 2u64 } else { 0u64 }
+    let dec = if decimals > max_dec { max_dec } else { decimals }
+
+    if dec == 0u64 {
+        let rounded = if safe_v < 0.0 { (safe_v - 0.5).to_i64() } else { (safe_v + 0.5).to_i64() }
+        bank.set_int(rounded, false)
+        return
+    }
+
+    let scale: f32 = 1.0
+    for _ in 0u64..dec {
+        scale = scale * 10.0
+    }
+    let neg = safe_v < 0.0
+    let mag_f = absf(safe_v) * scale + 0.5
+    let scaled: u64 = clampf(mag_f, 0.0, 99999999.0).to_u64()
+
+    let idx: u64 = n
+    let rem = scaled
+    for _ in 0u64..dec {
+        if idx == 0u64 { break }
+        idx -= 1u64
+        bank.digits[idx] = (rem % 10u64).to_i8()
+        rem = rem / 10u64
+    }
+
+    if idx > 0u64 {
+        idx -= 1u64
+        bank.digits[idx] = 10i8
+    }
+
+    let min_int_slot: u64 = if neg && idx > 1u64 { 1u64 } else { 0u64 }
+    let wrote_int = false
+    while idx > min_int_slot {
+        idx -= 1u64
+        if !wrote_int || rem > 0u64 {
+            bank.digits[idx] = (rem % 10u64).to_i8()
+            rem = rem / 10u64
+            wrote_int = true
+        } else {
+            break
+        }
+    }
+
+    if neg {
+        for i in 0u64..n {
+            if bank.digits[i] != -1i8 {
+                if i > 0u64 {
+                    bank.digits[i - 1u64] = 11i8
+                }
+                break
+            }
+        }
+    }
+}
+
+/// Steps Nixie cathode warm-up envelope and 120Hz AC neon flicker per tube (zero heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn NixieBank.step(mut bank: NixieBank, dt_s: f32, power_on: bool) {
+    let dt = clampf(dt_s, 0.0, 0.1)
+    bank.time_s = finite_or(bank.time_s, 0.0) + dt
+
+    let rail = if power_on { clamp01(bank.voltage) } else { 0.0 }
+    let warm_rate = if rail > bank.warmup { 3.2 } else { 6.5 }
+    let warm_alpha = 1.0 - expf_neg(warm_rate * dt)
+    bank.warmup = clamp01(bank.warmup + (rail - bank.warmup) * warm_alpha)
+
+    let active_cnt = bank.count.to_u64()
+    let glow_alpha = 1.0 - expf_neg(18.0 * dt)
+    for i in 0u64..NIXIE_MAX_DIGITS {
+        let active = i < active_cnt && bank.digits[i] != -1i8
+        let phase = bank.time_s * TAU_F32 * 60.0 + i.to_f32() * 0.91
+        let hum = 0.94 + 0.045 * std.f32.sin(phase) + 0.025 * std.f32.sin(bank.time_s * 17.3 + i.to_f32() * 2.7)
+        let strike_jit = if bank.warmup < 0.35 && bank.warmup > 0.04 {
+            0.78 + 0.22 * std.f32.sin(bank.time_s * 95.0 + i.to_f32() * 4.1)
+        } else {
+            1.0
+        }
+        let target_glow = if active { clampf(bank.warmup * hum * strike_jit, 0.0, 1.15) } else { 0.0 }
+        let cur = clampf(bank.glow[i], 0.0, 1.15)
+        bank.glow[i] = clampf(cur + (target_glow - cur) * glow_alpha, 0.0, 1.15)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn NixieBank.digit_at(bank: NixieBank, idx: u64) -> i32 {
+    if idx >= NIXIE_MAX_DIGITS { return NIXIE_BLANK }
+    bank.digits[idx].to_i32()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn NixieBank.glow_at(bank: NixieBank, idx: u64) -> f32 {
+    if idx >= NIXIE_MAX_DIGITS { return 0.0 }
+    bank.glow[idx]
+}
+
+@budget(max_heap_allocs: 0)
+pub fn NixieBank.pack_gpu(bank: NixieBank, mut out_digits: [f32], mut out_glow: [f32]) -> u64 {
+    let c64 = bank.count.to_u64()
+    let n = if c64 > NIXIE_MAX_DIGITS { NIXIE_MAX_DIGITS } else { c64 }
+    let written: u64 = 0u64
+    for i in 0u64..n {
+        if i >= out_digits.len() || i >= out_glow.len() { break }
+        out_digits[i] = bank.digits[i].to_i32().to_f32()
+        out_glow[i] = bank.glow[i]
+        written += 1u64
+    }
+    written
+}
+
+priv fn nixie_char(code: i32) -> str {
+    if code == 0 { "0" }
+    else if code == 1 { "1" }
+    else if code == 2 { "2" }
+    else if code == 3 { "3" }
+    else if code == 4 { "4" }
+    else if code == 5 { "5" }
+    else if code == 6 { "6" }
+    else if code == 7 { "7" }
+    else if code == 8 { "8" }
+    else if code == 9 { "9" }
+    else if code == NIXIE_DOT { "." }
+    else if code == NIXIE_MINUS { "-" }
+    else { " " }
+}
+
+/// Formats active Nixie tubes into an ASCII string for telemetry or tests.
+pub fn NixieBank.format_ascii(bank: NixieBank) -> str {
+    let c64 = bank.count.to_u64()
+    let n = if c64 > NIXIE_MAX_DIGITS { NIXIE_MAX_DIGITS } else { c64 }
+    let out = ""
+    for i in 0u64..n {
+        out = "${out}${nixie_char(bank.digits[i].to_i32())}"
+    }
+    out
+}
+
+/// Composable Apple Silicon Metal Shading Language (MSL) prelude for 4-channel mechanical
+/// ink-on-paper strip-chart recorders and IN-14 Nixie tube cathode digit displays.
+pub const MSL_STRIPCHART_LIB: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+static inline float bm_strip_hash12(float2 p) {
+    float3 p3 = fract(float3(p.x, p.y, p.x) * 0.1031f);
+    p3 += dot(p3, p3.yzx + 33.33f);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+static inline float bm_strip_seg_dist(float2 p, float2 a, float2 b) {
+    float2 pa = p - a;
+    float2 ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-8f), 0.0f, 1.0f);
+    return length(pa - ba * h);
+}
+
+static inline float bm_strip_sd_box(float2 p, float2 b) {
+    float2 d = abs(p) - b;
+    return length(max(d, float2(0.0f))) + min(max(d.x, d.y), 0.0f);
+}
+
+// Warm cream/sepia millimeter-ruled thermal/graph strip-chart paper with subtle paper grain,
+// top & bottom tractor-feed punch sprocket holes, and curved brass roller edge shadows.
+static inline float3 bm_strip_paper_bg(float2 uv, float paper_scroll) {
+    float2 p = clamp(uv, float2(0.0f), float2(1.0f));
+    float sx = p.x + paper_scroll;
+
+    // Warm archival cream stock with subtle vertical thermal ageing gradient and fiber grain
+    float grain1 = bm_strip_hash12(floor(float2(sx * 420.0f, p.y * 260.0f)));
+    float grain2 = bm_strip_hash12(floor(float2(sx * 140.0f, p.y * 95.0f)) + float2(17.3f, 9.1f));
+    float fiber = (grain1 - 0.5f) * 0.032f + (grain2 - 0.5f) * 0.022f;
+
+    float3 paper = mix(float3(0.945f, 0.912f, 0.835f), float3(0.912f, 0.868f, 0.778f), abs(p.y - 0.5f) * 1.15f);
+    paper += float3(fiber * 0.95f, fiber * 0.88f, fiber * 0.72f);
+
+    // Millimeter ruling inside the printable strip (between tractor sprocket bands)
+    float printable = smoothstep(0.075f, 0.092f, p.y) * smoothstep(0.075f, 0.092f, 1.0f - p.y);
+    float gx_mm = abs(fract(sx * 40.0f) - 0.5f);
+    float gy_mm = abs(fract(p.y * 40.0f) - 0.5f);
+    float minor_line = max(smoothstep(0.455f, 0.495f, gx_mm), smoothstep(0.455f, 0.495f, gy_mm));
+
+    float gx_cm = abs(fract(sx * 8.0f) - 0.5f);
+    float gy_cm = abs(fract(p.y * 8.0f) - 0.5f);
+    float major_line = max(smoothstep(0.470f, 0.498f, gx_cm), smoothstep(0.470f, 0.498f, gy_cm));
+
+    // Faint channel zero-baseline dividers at 0.25, 0.50, 0.75
+    float lane_y = abs(fract(p.y * 4.0f) - 0.5f);
+    float lane_rule = smoothstep(0.482f, 0.499f, lane_y);
+
+    float3 sepia_minor = float3(0.76f, 0.57f, 0.44f);
+    float3 sepia_major = float3(0.62f, 0.36f, 0.26f);
+    paper = mix(paper, sepia_minor, minor_line * printable * 0.24f);
+    paper = mix(paper, sepia_major, major_line * printable * 0.42f);
+    paper = mix(paper, sepia_major * 0.82f, lane_rule * printable * 0.32f);
+
+    // Subtle tractor-margin perforation tear lines
+    float perf_y = min(abs(p.y - 0.084f), abs(p.y - 0.916f));
+    float perf_dash = step(0.42f, fract(sx * 24.0f));
+    float perf_mask = smoothstep(0.0045f, 0.0012f, perf_y) * perf_dash;
+    paper = mix(paper, float3(0.54f, 0.44f, 0.34f), perf_mask * 0.45f);
+
+    // Punched sprocket holes along top and bottom tractor margins
+    float cell_x = fract(sx * 10.0f) - 0.5f;
+    float2 hole_top = float2(cell_x * 0.10f, p.y - 0.958f);
+    float2 hole_bot = float2(cell_x * 0.10f, p.y - 0.042f);
+    float d_hole = min(length(hole_top), length(hole_bot));
+    float hole_inner = smoothstep(0.020f, 0.0155f, d_hole);
+    float hole_rim = smoothstep(0.024f, 0.0195f, d_hole) * (1.0f - hole_inner);
+    paper = mix(paper, float3(0.74f, 0.67f, 0.56f), hole_rim * 0.55f);
+    paper = mix(paper, float3(0.07f, 0.06f, 0.055f), hole_inner);
+
+    // Brass feed roller platen shadows on left & right edges + warm metallic edge reflection
+    float left_sh = smoothstep(0.075f, 0.0f, p.x);
+    float right_sh = smoothstep(0.925f, 1.0f, p.x);
+    float edge_sh = max(left_sh, right_sh);
+    paper *= (1.0f - 0.52f * edge_sh * edge_sh);
+    float brass_glint = smoothstep(0.018f, 0.0f, p.x) + smoothstep(0.982f, 1.0f, p.x);
+    paper = mix(paper, float3(0.62f, 0.47f, 0.24f), clamp(brass_glint, 0.0f, 1.0f) * 0.35f);
+
+    return clamp(paper, 0.0f, 1.0f);
+}
+
+// Crisp antialiased ink-on-paper trace with spike ink-bleed pooling + metallic brass pen arm & tip.
+// `samples_buf` holds `4 * 256` chronological samples (`ch * 256 + idx`, idx 255 = live right edge).
+// Returns float4(rgb, alpha) ready for `mix(paper_rgb, trace.rgb, trace.a)`.
+static inline float4 bm_strip_eval_trace(
+    float2 uv,
+    device const float* samples_buf,
+    int ch,
+    float paper_scroll,
+    float pen_y
+) {
+    int c = clamp(ch, 0, 3);
+    int base = c * 256;
+
+    // Map each channel into its horizontal strip lane inside printable bounds [0.10, 0.90]
+    float lane_center = 0.20f + float(c) * 0.20f;
+    float lane_amp = 0.078f;
+
+    // Trace spans x in [0.04, 0.92]; brass galvanometer arm sits on right margin [0.92, 1.00]
+    float trace_x0 = 0.04f;
+    float trace_x1 = 0.92f;
+    float span_x = trace_x1 - trace_x0;
+    float u_norm = (uv.x - trace_x0) / span_x;
+
+    float min_d = 1e6f;
+    float peak_slope = 0.0f;
+
+    if (uv.x >= trace_x0 - 0.012f && uv.x <= trace_x1 + 0.012f) {
+        float f_idx = clamp(u_norm, 0.0f, 1.0f) * 255.0f;
+        int center_i = clamp(int(floor(f_idx)), 0, 255);
+        int i0 = max(center_i - 2, 0);
+        int i1 = min(center_i + 2, 254);
+
+        for (int i = i0; i <= i1; ++i) {
+            float sa = clamp(samples_buf[base + i], -1.35f, 1.35f);
+            float sb = clamp(samples_buf[base + i + 1], -1.35f, 1.35f);
+            float2 pa = float2(trace_x0 + (float(i) / 255.0f) * span_x, lane_center + sa * lane_amp);
+            float2 pb = float2(trace_x0 + (float(i + 1) / 255.0f) * span_x, lane_center + sb * lane_amp);
+            float d = bm_strip_seg_dist(uv, pa, pb);
+            if (d < min_d) {
+                min_d = d;
+                peak_slope = abs(sb - sa);
+            }
+        }
+    }
+
+    // Channel archival fountain-pen inks
+    float3 ink_col = float3(0.08f, 0.11f, 0.22f);
+    if (c == 1) {
+        ink_col = float3(0.64f, 0.11f, 0.09f);
+    } else if (c == 2) {
+        ink_col = float3(0.07f, 0.30f, 0.34f);
+    } else if (c == 3) {
+        ink_col = float3(0.28f, 0.16f, 0.09f);
+    }
+
+    // Authentic capillary ink bleed/pooling at sharp peaks & violent reversals
+    float bleed_noise = bm_strip_hash12(floor(float2((uv.x + paper_scroll) * 320.0f, uv.y * 320.0f)));
+    float spike_pool = clamp(peak_slope * 2.4f, 0.0f, 1.0f);
+    float stroke_w = 0.0024f + spike_pool * 0.0014f;
+    float core_ink = smoothstep(stroke_w + 0.0016f, stroke_w * 0.45f, min_d);
+    float bleed_halo = smoothstep(stroke_w * 3.1f + bleed_noise * 0.0018f, stroke_w * 0.7f, min_d) * (0.20f + 0.36f * spike_pool);
+    float ink_alpha = clamp(max(core_ink * 0.94f, bleed_halo), 0.0f, 0.96f);
+    float3 out_rgb = mix(ink_col * 1.28f, ink_col * 0.78f, core_ink);
+    float out_a = ink_alpha;
+
+    // Metallic brass galvanometer pen arm & nib tracking the live right-edge sample
+    float clamped_pen = clamp(pen_y, -1.35f, 1.35f);
+    float2 nib = float2(trace_x1, lane_center + clamped_pen * lane_amp);
+    float2 pivot = float2(1.015f, lane_center);
+
+    // Drop shadow cast on paper beneath pen arm
+    float d_sh = bm_strip_seg_dist(uv, nib + float2(0.003f, -0.006f), pivot + float2(0.003f, -0.006f));
+    float arm_sh = smoothstep(0.0095f, 0.0025f, d_sh) * 0.32f;
+    if (arm_sh > out_a) {
+        out_rgb = float3(0.14f, 0.11f, 0.08f);
+        out_a = arm_sh;
+    }
+
+    // Brass arm shaft with brushed highlight + dark ink nib tip
+    float d_arm = bm_strip_seg_dist(uv, nib, pivot);
+    float arm_mask = smoothstep(0.0068f, 0.0032f, d_arm);
+    float arm_hi = smoothstep(0.0036f, 0.0005f, abs(uv.y - mix(nib.y, pivot.y, clamp((uv.x - nib.x) / max(pivot.x - nib.x, 1e-4f), 0.0f, 1.0f)) - 0.0012f));
+    float3 brass_col = mix(float3(0.54f, 0.39f, 0.16f), float3(0.95f, 0.80f, 0.44f), arm_hi * 0.85f);
+
+    float d_nib = length(uv - nib);
+    float nib_tip = smoothstep(0.0085f, 0.0045f, d_nib);
+    float3 nib_col = mix(ink_col * 0.55f, float3(0.88f, 0.72f, 0.38f), smoothstep(0.0025f, 0.0065f, d_nib));
+
+    float pen_a = max(arm_mask, nib_tip);
+    if (pen_a > 0.001f) {
+        float3 pen_rgb = mix(brass_col, nib_col, nib_tip);
+        out_rgb = mix(out_rgb, pen_rgb, pen_a);
+        out_a = max(out_a, pen_a);
+    }
+
+    return float4(clamp(out_rgb, 0.0f, 1.0f), clamp(out_a, 0.0f, 1.0f));
+}
+
+// Smooth cathode wire SDF for IN-14 Nixie digit glyphs (0..9, 10='.', 11='-') in centered p in [-1, 1]
+static inline float bm_nixie_glyph_sdf(float2 p, int digit) {
+    float2 q = float2(p.x * 1.18f, p.y);
+    float d = 1e4f;
+    float w = 0.44f;
+    float h = 0.68f;
+
+    if (digit == 0) {
+        float2 e = float2(q.x / 0.44f, q.y / 0.66f);
+        d = abs(length(e) - 1.0f) * 0.50f;
+    } else if (digit == 1) {
+        d = bm_strip_seg_dist(q, float2(0.02f, -h), float2(0.02f, h));
+        d = min(d, bm_strip_seg_dist(q, float2(-0.18f, 0.42f), float2(0.02f, h)));
+        d = min(d, bm_strip_seg_dist(q, float2(-0.22f, -h), float2(0.24f, -h)));
+    } else if (digit == 2) {
+        d = bm_strip_seg_dist(q, float2(-w, 0.42f), float2(-0.12f, h));
+        d = min(d, bm_strip_seg_dist(q, float2(-0.12f, h), float2(0.22f, h)));
+        d = min(d, bm_strip_seg_dist(q, float2(0.22f, h), float2(w, 0.38f)));
+        d = min(d, bm_strip_seg_dist(q, float2(w, 0.38f), float2(-w, -h)));
+        d = min(d, bm_strip_seg_dist(q, float2(-w, -h), float2(w, -h)));
+    } else if (digit == 3) {
+        d = bm_strip_seg_dist(q, float2(-0.36f, h), float2(0.36f, h));
+        d = min(d, bm_strip_seg_dist(q, float2(0.36f, h), float2(-0.04f, 0.06f)));
+        d = min(d, bm_strip_seg_dist(q, float2(-0.04f, 0.06f), float2(w, -0.14f)));
+        d = min(d, bm_strip_seg_dist(q, float2(w, -0.14f), float2(0.22f, -h)));
+        d = min(d, bm_strip_seg_dist(q, float2(0.22f, -h), float2(-0.38f, -h)));
+    } else if (digit == 4) {
+        d = bm_strip_seg_dist(q, float2(0.22f, -h), float2(0.22f, h));
+        d = min(d, bm_strip_seg_dist(q, float2(0.22f, h), float2(-w, -0.14f)));
+        d = min(d, bm_strip_seg_dist(q, float2(-w, -0.14f), float2(w, -0.14f)));
+    } else if (digit == 5) {
+        d = bm_strip_seg_dist(q, float2(0.36f, h), float2(-0.36f, h));
+        d = min(d, bm_strip_seg_dist(q, float2(-0.36f, h), float2(-0.36f, 0.08f)));
+        d = min(d, bm_strip_seg_dist(q, float2(-0.36f, 0.08f), float2(0.24f, 0.08f)));
+        d = min(d, bm_strip_seg_dist(q, float2(0.24f, 0.08f), float2(w, -0.26f)));
+        d = min(d, bm_strip_seg_dist(q, float2(w, -0.26f), float2(0.16f, -h)));
+        d = min(d, bm_strip_seg_dist(q, float2(0.16f, -h), float2(-0.38f, -h)));
+    } else if (digit == 6) {
+        d = bm_strip_seg_dist(q, float2(0.24f, h), float2(-0.34f, 0.14f));
+        d = min(d, bm_strip_seg_dist(q, float2(-0.34f, 0.14f), float2(-w, -0.34f)));
+        d = min(d, bm_strip_seg_dist(q, float2(-w, -0.34f), float2(-0.14f, -h)));
+        d = min(d, bm_strip_seg_dist(q, float2(-0.14f, -h), float2(0.24f, -h)));
+        d = min(d, bm_strip_seg_dist(q, float2(0.24f, -h), float2(w, -0.26f)));
+        d = min(d, bm_strip_seg_dist(q, float2(w, -0.26f), float2(0.14f, 0.06f)));
+        d = min(d, bm_strip_seg_dist(q, float2(0.14f, 0.06f), float2(-0.34f, 0.06f)));
+    } else if (digit == 7) {
+        d = bm_strip_seg_dist(q, float2(-w, h), float2(w, h));
+        d = min(d, bm_strip_seg_dist(q, float2(w, h), float2(-0.12f, -h)));
+    } else if (digit == 8) {
+        float2 top_c = float2(q.x / 0.36f, (q.y - 0.34f) / 0.33f);
+        float2 bot_c = float2(q.x / 0.42f, (q.y + 0.34f) / 0.35f);
+        float d_top = abs(length(top_c) - 1.0f) * 0.34f;
+        float d_bot = abs(length(bot_c) - 1.0f) * 0.38f;
+        d = min(d_top, d_bot);
+    } else if (digit == 9) {
+        d = bm_strip_seg_dist(q, float2(-0.22f, -h), float2(0.36f, -0.10f));
+        d = min(d, bm_strip_seg_dist(q, float2(0.36f, -0.10f), float2(w, 0.34f)));
+        d = min(d, bm_strip_seg_dist(q, float2(w, 0.34f), float2(0.14f, h)));
+        d = min(d, bm_strip_seg_dist(q, float2(0.14f, h), float2(-0.22f, h)));
+        d = min(d, bm_strip_seg_dist(q, float2(-0.22f, h), float2(-w, 0.28f)));
+        d = min(d, bm_strip_seg_dist(q, float2(-w, 0.28f), float2(-0.12f, -0.04f)));
+        d = min(d, bm_strip_seg_dist(q, float2(-0.12f, -0.04f), float2(0.36f, -0.04f)));
+    } else if (digit == 10) {
+        d = length(q - float2(0.0f, -0.58f)) - 0.055f;
+    } else if (digit == 11) {
+        d = bm_strip_seg_dist(q, float2(-0.34f, 0.0f), float2(0.34f, 0.0f));
+    }
+    return d;
+}
+
+// Layered glowing orange-amber IN-14 Nixie tube cathode wire digit inside a darkened glass
+// envelope with hexagonal honeycomb anode mesh, unlit ghost wires, and warm neon halo.
+static inline float3 bm_nixie_digit(float2 uv, int digit, float glow, float time_s) {
+    float2 p = uv * 2.0f - 1.0f;
+
+    // Rounded cylindrical glass envelope mask
+    float tube_sdf = bm_strip_sd_box(p, float2(0.74f, 0.86f)) - 0.14f;
+    float inside = smoothstep(0.025f, -0.015f, tube_sdf);
+
+    // Dark smoked-glass interior base
+    float3 col = float3(0.022f, 0.014f, 0.012f);
+    float radial_v = clamp(1.0f - dot(p * float2(0.75f, 0.55f), p * float2(0.75f, 0.55f)), 0.0f, 1.0f);
+    col += float3(0.032f, 0.018f, 0.010f) * radial_v;
+
+    // Hexagonal honeycomb anode mesh behind cathode stack
+    float2 hex_p = p * float2(13.0f, 16.0f);
+    float2 hex_r = float2(1.0f, 1.7320508f);
+    float2 hex_h = hex_r * 0.5f;
+    float2 a = fmod(hex_p, hex_r) - hex_h;
+    float2 b = fmod(hex_p - hex_h, hex_r) - hex_h;
+    float2 gv = (dot(a, a) < dot(b, b)) ? a : b;
+    float hex_edge = max(abs(gv.x), dot(abs(gv), normalize(hex_r)));
+    float mesh_wire = smoothstep(0.42f, 0.49f, hex_edge) * inside;
+    col = mix(col, float3(0.065f, 0.048f, 0.042f), mesh_wire * 0.55f);
+
+    // Subtle unlit stacked inactive cathode wire ghosts
+    float ghost_d = min(bm_nixie_glyph_sdf(p + float2(0.02f, 0.01f), 8), bm_nixie_glyph_sdf(p - float2(0.02f, 0.02f), 0));
+    float ghost_wire = smoothstep(0.055f, 0.020f, ghost_d) * inside;
+    col += float3(0.055f, 0.034f, 0.024f) * ghost_wire * 0.42f;
+
+    // Active glowing neon-amber cathode wire + plasma discharge halo
+    float g = clamp(glow, 0.0f, 1.4f);
+    float flicker = 0.96f + 0.04f * sin(time_s * 376.99f + p.y * 2.1f);
+    float intensity = g * flicker * inside;
+
+    if (digit >= 0 && digit <= 11 && intensity > 0.001f) {
+        float d = bm_nixie_glyph_sdf(p, digit);
+        float wire_core = smoothstep(0.052f, 0.014f, d);
+        float inner_plasma = exp(-max(d, 0.0f) * 14.5f);
+        float outer_halo = exp(-max(d, 0.0f) * 3.8f);
+
+        float3 core_rgb = float3(1.00f, 0.92f, 0.62f);
+        float3 neon_rgb = float3(1.00f, 0.40f, 0.07f);
+        float3 bloom_rgb = float3(0.86f, 0.20f, 0.03f);
+
+        col += bloom_rgb * outer_halo * 0.55f * intensity;
+        col += neon_rgb * inner_plasma * 0.95f * intensity;
+        col += core_rgb * wire_core * 1.15f * intensity;
+
+        // Warm neon bounce onto honeycomb anode mesh
+        col += neon_rgb * mesh_wire * outer_halo * 0.34f * intensity;
+    }
+
+    // Cylindrical glass reflection streaks & ceramic base shadow
+    float spec_l = smoothstep(0.09f, 0.0f, abs(p.x + 0.62f)) * smoothstep(0.86f, 0.15f, abs(p.y)) * inside;
+    float spec_r = smoothstep(0.06f, 0.0f, abs(p.x - 0.66f)) * smoothstep(0.82f, 0.25f, abs(p.y)) * inside;
+    col += float3(0.28f, 0.24f, 0.22f) * (spec_l * 0.35f + spec_r * 0.18f);
+
+    // Outer glass rim outline & chassis dark exterior
+    float rim = smoothstep(0.045f, 0.0f, abs(tube_sdf));
+    col += float3(0.16f, 0.13f, 0.11f) * rim * 0.65f;
+    col *= mix(0.18f, 1.0f, inside);
+
+    return clamp(col, 0.0f, 1.0f);
+}
+"""

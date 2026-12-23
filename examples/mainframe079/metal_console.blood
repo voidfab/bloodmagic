@@ -1,0 +1,1178 @@
+namespace mainframe079
+
+pub const CONSOLE_W: u64 = 1280u64
+pub const CONSOLE_H: u64 = 760u64
+pub const CONSOLE_PIXELS: u64 = CONSOLE_W * CONSOLE_H
+pub const CONSOLE_BGRA_BYTES: u64 = CONSOLE_PIXELS * 4u64
+
+pub const CRT_W: u64 = 780u64
+pub const CRT_H: u64 = 500u64
+pub const CRT_PIXELS: u64 = CRT_W * CRT_H
+pub const CRT_HDR_BYTES: u64 = CRT_PIXELS * 8u64 // RGBA16F ping-pong persistence buffers
+
+pub const CELL_BYTES: u64 = bm_terminal.TERM_CELLS * 4u64 // 1536 * 4 = 6144 bytes
+pub const UNIFORM_FLOATS: u64 = 64u64
+pub const UNIFORM_BYTES: u64 = UNIFORM_FLOATS * 4u64
+
+@derive(Copy, Eq, Show)
+pub struct ConsoleReceipt {
+    pub pass1_us: u64
+    pub pass2_us: u64
+    pub total_us: u64
+    pub wall_us: u64
+}
+
+pub struct MainframeRenderer {
+    dev: metal.Device
+    queue: metal.Queue
+    lib: metal.Library
+    cache: metal.PipelineCache
+    pass1_pipe: metal.Pipeline
+    pass2_pipe: metal.Pipeline
+    cells_buf: metal.Buffer
+    persist_a: metal.Buffer
+    persist_b: metal.Buffer
+    output_buf: metal.Buffer
+    uniform_buf: metal.Buffer
+    staging: std.bytes.Bytes
+    cells_host_u32: buf<u32>
+    cells_host_bytes: std.bytes.Bytes
+    uniform_host: buf<f32>
+    ping: bool
+    pub info: bm_gpu.HardwareInfo
+    pub last_pass1_us: u64
+    pub last_pass2_us: u64
+}
+
+// Appended directly after `bm_terminal.MSL_TERMINAL_LIB` (which provides `<metal_stdlib>`,
+// `BM_TERM_FONT_8X8`, `bm_term_eval_pixel`, `bm_term_draw_pdp_panel`, etc.).
+priv const MSL_MAINFRAME079: str = """
+struct ConsoleUniforms {
+    float console_w;
+    float console_h;
+    float crt_w;
+    float crt_h;
+    float time_s;
+    float act_index;
+    float power_level;
+    float bus_load;
+    float carrier_level;
+    float parity_alarm;
+    float crimson_shift;
+    float crt_collapse;
+    float crt_star;
+    float afterglow_burn;
+    float breaker_cut;
+    float degauss_amt;
+    float crt_focus;
+    float persist_decay;
+    float baud_norm;
+    float speaker_vol;
+    float cursor_row;
+    float cursor_col;
+    float cursor_vis;
+    float palette_id;
+    float addr_bus;
+    float data_bus;
+    float sense_switches;
+    float status_flags;
+    float meter_5v;
+    float meter_temp;
+    float dial_a0;
+    float dial_a1;
+    float dial_a2;
+    float dial_a3;
+    float tog_faraday;
+    float tog_bus_lock;
+    float tog_degauss;
+    float faraday_lamp;
+    float carrier_lamp;
+    float parity_lamp;
+    float choice_code;
+    float choice_offered;
+    float transport_code;
+    float fsk_phase_t;
+    float rms_l;
+    float rms_r;
+    float persist_reset;
+    float core_word_a;
+    float core_word_b;
+    float core_word_c;
+    float core_word_d;
+    float pad0;
+    float pad1;
+    float pad2;
+    float pad3;
+    float pad4;
+    float pad5;
+    float pad6;
+    float pad7;
+    float pad8;
+    float pad9;
+    float pad10;
+    float pad11;
+    float pad12;
+};
+
+static inline float mf_h21(float2 p) {
+    p = fract(p * float2(127.34f, 311.71f));
+    p += dot(p, p + 34.53f);
+    return fract(p.x * p.y);
+}
+
+static inline float mf_sd_box(float2 p, float2 b) {
+    float2 q = abs(p) - b;
+    return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f);
+}
+
+static inline float mf_sd_rbox(float2 p, float2 b, float r) {
+    float2 q = abs(p) - b + r;
+    return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - r;
+}
+
+static inline float mf_sd_seg(float2 p, float2 a, float2 b) {
+    float2 pa = p - a;
+    float2 ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6f), 0.0f, 1.0f);
+    return length(pa - ba * h);
+}
+
+// ============================================================================
+// PASS 1: 780x500 RGBA16F PING-PONG P39 LONG-PERSISTENCE PHOSPHOR CRT KERNEL
+// Driven LIVE by `bm_terminal.TerminalGrid` (`1536` packed u32 cells) + `bm_term_eval_pixel`
+// ============================================================================
+
+kernel void render_crt_phosphor(
+    constant ConsoleUniforms& u          [[buffer(0)]],
+    device const uint* cells             [[buffer(1)]],
+    device const half4* prev_crt         [[buffer(2)]],
+    device half4* next_crt               [[buffer(3)]],
+    uint2 gid                            [[thread_position_in_grid]]
+) {
+    uint W = uint(u.crt_w);
+    uint H = uint(u.crt_h);
+    if (gid.x >= W || gid.y >= H) { return; }
+
+    uint idx = gid.y * W + gid.x;
+    float2 uv = (float2(gid) + 0.5f) / float2(float(W), float(H));
+
+    // CRT degauss magnetic wobble & chromatic fringe when [G] is struck or Act III starts
+    float2 sample_uv = uv;
+    float deg = clamp(u.degauss_amt, 0.0f, 1.0f);
+    if (deg > 0.005f) {
+        float2 c = uv - 0.5f;
+        float r = length(c);
+        float ring = sin(r * 26.0f - u.time_s * 24.0f) * exp(-abs(r - (1.0f - deg) * 0.72f) * 6.0f);
+        sample_uv += float2(cos(c.y * 12.0f + u.time_s * 18.0f), sin(c.x * 12.0f - u.time_s * 18.0f)) * (0.018f * deg) + normalize(c + 1e-5f) * ring * 0.014f * deg;
+    }
+
+    // Subtle Act III high-voltage horizontal sync jitter on parity spikes
+    if (u.act_index > 1.5f && u.act_index < 2.5f) {
+        float row_hash = mf_h21(float2(floor(uv.y * 48.0f), floor(u.time_s * 20.0f)));
+        if (row_hash > 0.94f) {
+            sample_uv.x += (row_hash - 0.94f) * 0.14f * u.parity_alarm;
+        }
+    }
+
+    // Act IV CRT horizontal deflection collapse into bright phosphor beam -> central star
+    float collapse = clamp(u.crt_collapse, 0.0f, 1.0f);
+    float2 beam_uv = sample_uv;
+    if (u.act_index > 2.5f && collapse > 0.01f && u.afterglow_burn < 0.05f) {
+        float squeeze_y = mix(1.0f, 36.0f, collapse * collapse);
+        float squeeze_x = mix(1.0f, 4.5f, smoothstep(0.45f, 1.0f, collapse));
+        beam_uv = float2((sample_uv.x - 0.5f) * squeeze_x + 0.5f, (sample_uv.y - 0.5f) * squeeze_y + 0.5f);
+    }
+
+    // Evaluate crisp 64x24 phosphor terminal text directly from bm_terminal.MSL_TERMINAL_LIB!
+    // Apply a 5.5% inner tube margin so all 64x24 cells sit cleanly inside the curved glass bezel.
+    float2 crt_uv = (beam_uv - 0.5f) * 1.055f + 0.5f;
+    float focus_sharp = clamp(u.crt_focus, 0.2f, 1.0f);
+    float scan_str = mix(0.46f, 0.24f, focus_sharp);
+    float bloom_str = mix(0.88f, 0.52f, focus_sharp) + u.crimson_shift * 0.30f;
+
+    float3 fresh = bm_term_eval_pixel(
+        cells,
+        crt_uv,
+        uint(u.palette_id),
+        uint(u.cursor_row),
+        uint(u.cursor_col),
+        uint(u.cursor_vis),
+        u.time_s,
+        0.052f,
+        scan_str,
+        bloom_str
+    );
+
+    // Subtle degauss RGB triad misconvergence fringe
+    if (deg > 0.02f) {
+        float3 fr = bm_term_eval_pixel(cells, crt_uv + float2(0.004f * deg, 0.0f), uint(u.palette_id), uint(u.cursor_row), uint(u.cursor_col), 0u, u.time_s, 0.052f, scan_str, bloom_str);
+        float3 fb = bm_term_eval_pixel(cells, crt_uv - float2(0.004f * deg, 0.0f), uint(u.palette_id), uint(u.cursor_row), uint(u.cursor_col), 0u, u.time_s, 0.052f, scan_str, bloom_str);
+        fresh = float3(mix(fresh.r, fr.r * 1.15f, deg * 0.7f), fresh.g, mix(fresh.b, fb.b * 1.25f, deg * 0.7f));
+    }
+
+    // Act III redline phosphor overheat tint on high-energy zones while keeping glyphs razor-sharp
+    if (u.crimson_shift > 0.01f) {
+        float luma = dot(fresh, float3(0.21f, 0.72f, 0.07f));
+        float3 hot_amber = float3(1.05f, 0.36f, 0.16f) * (luma * 1.25f);
+        fresh = mix(fresh, max(fresh, hot_amber), u.crimson_shift * 0.24f);
+    }
+
+    // Subtle rolling horizontal CRT raster beam bar
+    float beam_y = fract(u.time_s * 0.55f);
+    float beam_glow = exp(-pow((uv.y - beam_y) * 9.0f, 2.0f)) * 0.07f * u.power_level;
+    fresh += float3(0.08f, 0.32f, 0.14f) * beam_glow;
+
+    // Act IV power cut: collapse line + blazing phosphor star + haunting non-volatile green afterimage!
+    if (u.act_index > 2.5f) {
+        float2 c = uv - 0.5f;
+        // Brief blazing horizontal line collapsing into central phosphor star (18.5..19.7s)
+        float h_line = exp(-abs(c.y) * 95.0f) * exp(-abs(c.x) * mix(1.4f, 18.0f, collapse)) * (1.0f - smoothstep(0.75f, 1.0f, collapse));
+        float star = exp(-length(c * float2(1.1f, 1.4f)) * 22.0f) * u.crt_star * 2.4f
+                   + exp(-length(c) * 6.5f) * u.crt_star * 0.48f;
+        float3 collapse_col = float3(0.74f, 1.05f, 0.80f) * (h_line * 1.5f + star);
+
+        // Haunting long-persistence green afterimage burned into the dark curved glass (19.15..24.0s)
+        float2 after_uv = (sample_uv - 0.5f) * 1.055f + 0.5f;
+        float3 after_raw = bm_term_eval_pixel(
+            cells,
+            after_uv,
+            0u,
+            0u,
+            0u,
+            0u,
+            u.time_s,
+            0.052f,
+            0.34f,
+            0.82f
+        );
+        // Subtle ghostly rectangular Threshold echo burned into center phosphor
+        float2 cuv = bm_term_barrel_uv(after_uv, 0.052f);
+        float door_box = abs(mf_sd_box(cuv - float2(0.5f, 0.48f), float2(0.22f, 0.34f)));
+        float door_ghost = exp(-door_box * 65.0f) * 0.14f * u.afterglow_burn;
+        float3 burn_col = after_raw * (0.28f + 0.86f * u.afterglow_burn) + float3(0.10f, 0.44f, 0.18f) * door_ghost;
+        // Deep unpowered dark phosphor tube glass base
+        float3 dark_tube = float3(0.006f, 0.014f, 0.009f);
+        fresh = max(dark_tube, burn_col) + collapse_col;
+    }
+
+    // True RGBA16F Ping-Pong P39 Long-Persistence Phosphor Accumulation!
+    // P39 green decays with a characteristic emerald-jade trailing tail.
+    float3 prev = float3(prev_crt[idx].rgb);
+    float decay = clamp(u.persist_decay, 0.45f, 0.94f);
+    if (u.act_index > 2.5f) { decay = 0.88f; }
+    float3 trail = prev * float3(decay * 0.72f, decay * 0.94f, decay * 0.78f);
+    float3 out_col = (u.persist_reset > 0.5f) ? fresh : max(fresh, trail * 0.92f + fresh * 0.22f);
+
+    // Gentle phosphor soft-clip in linear HDR
+    out_col = clamp(out_col, float3(0.0f), float3(2.2f));
+    next_crt[idx] = half4(half3(out_col), half(1.0f));
+}
+
+// ============================================================================
+// PASS 2: 1280x760 PHYSICAL 1978 DEC PDP-11/70 × FARADAY MAINFRAME CONSOLE
+// ============================================================================
+
+static inline float3 draw_screw(float2 p, float2 center, float r, float3 bg) {
+    float2 q = p - center;
+    float d = length(q);
+    if (d > r + 2.0f) { return bg; }
+    float shadow = smoothstep(r + 1.8f, r - 0.5f, length(q - float2(0.8f, 1.0f)));
+    float3 col = mix(bg, bg * 0.32f, shadow * 0.7f);
+    if (d < r) {
+        float bevel = 0.55f + 0.45f * clamp((-q.x * 0.6f - q.y * 0.8f) / max(r, 1.0f), -1.0f, 1.0f);
+        float3 metal = float3(0.24f, 0.26f, 0.28f) * bevel;
+        float slot = min(abs(q.x + q.y * 0.35f), abs(q.y - q.x * 0.35f));
+        float cross_cut = (slot < r * 0.16f && d < r * 0.72f) ? 1.0f : 0.0f;
+        col = mix(metal, float3(0.05f, 0.06f, 0.07f), cross_cut);
+    }
+    return col;
+}
+
+static inline float3 draw_jewel_lamp(float2 p, float2 center, float r, float3 lit_col, float intensity, float3 bg) {
+    float2 q = p - center;
+    float d = length(q);
+    if (d > r * 3.6f) { return bg; }
+    float3 col = bg;
+    float ring = smoothstep(r + 2.5f, r + 0.6f, d);
+    float3 bezel = float3(0.18f, 0.20f, 0.22f) * (0.65f + 0.35f * clamp(-q.y / max(r, 1.0f), -1.0f, 1.0f));
+    col = mix(col, bezel, ring);
+    if (d < r) {
+        float dome = sqrt(max(0.0f, 1.0f - (d * d) / (r * r)));
+        float3 unlit = lit_col * 0.10f + float3(0.03f, 0.03f, 0.035f);
+        float3 lit = lit_col * (0.55f + 0.65f * dome) + float3(1.0f, 0.96f, 0.88f) * pow(dome, 4.0f) * 0.65f;
+        float spec = pow(max(0.0f, 1.0f - length(q - float2(-r * 0.30f, -r * 0.32f)) / (r * 0.45f)), 3.0f);
+        col = mix(unlit, lit, clamp(intensity, 0.0f, 1.0f)) + float3(0.45f) * spec * 0.45f;
+    }
+    // Additive jewel bloom onto surrounding brushed panel
+    float glow = exp(-(d * d) / max(r * r * 3.2f, 1.0f)) * clamp(intensity, 0.0f, 1.0f);
+    col += lit_col * glow * 0.42f;
+    return col;
+}
+
+static inline float3 draw_knurled_dial(float2 p, float2 center, float r, float angle_rad, float power_v, float3 bg) {
+    float2 q = p - center;
+    float d = length(q);
+    if (d > r + 18.0f) { return bg; }
+    float3 col = bg;
+
+    // 11 radial white silkscreen calibration ticks around the dial skirt (-135..+135 deg)
+    float ang = atan2(q.x, -q.y); // 0 = top (12 o'clock)
+    if (d > r + 3.0f && d < r + 11.0f && abs(ang) <= 2.42f) {
+        float tick_u = (ang + 2.3561945f) / 4.7123890f * 10.0f;
+        float dist_tick = abs(fract(tick_u + 0.5f) - 0.5f);
+        float t_mask = smoothstep(0.14f, 0.03f, dist_tick);
+        col = mix(col, float3(0.68f, 0.72f, 0.66f) * (0.45f + 0.55f * power_v), t_mask * 0.75f);
+    }
+
+    // Cast shadow onto rack panel
+    float sh = smoothstep(r + 6.0f, r - 2.0f, length(q - float2(2.5f, 4.0f)));
+    col = mix(col, col * 0.28f, sh * 0.75f);
+
+    if (d <= r) {
+        // Knurled outer aluminum grip teeth
+        float theta = atan2(q.y, q.x);
+        float knurl = 0.5f + 0.5f * sin(theta * 36.0f);
+        float lighting = 0.58f + 0.42f * clamp((-q.x * 0.55f - q.y * 0.85f) / max(r, 1.0f), -1.0f, 1.0f);
+        float3 skirt = float3(0.22f, 0.24f, 0.26f) * (0.82f + 0.26f * knurl) * lighting;
+
+        // Inner machined anodized dark cap with concentric lathe rings
+        float cap_r = r * 0.74f;
+        if (d < cap_r) {
+            float lathe = 0.94f + 0.06f * sin(d * 2.8f);
+            float bevel = smoothstep(cap_r, cap_r - 2.4f, d);
+            float3 cap_col = float3(0.11f, 0.12f, 0.14f) * lathe * (0.72f + 0.38f * lighting);
+            col = mix(skirt * 1.18f, cap_col, bevel);
+
+            // Crisp machined cream-white index pointer line
+            float2 dir = float2(sin(angle_rad), -cos(angle_rad));
+            float ptr_d = mf_sd_seg(q, dir * (cap_r * 0.25f), dir * (cap_r * 0.92f));
+            float ptr = smoothstep(1.8f, 0.6f, ptr_d);
+            col = mix(col, float3(0.95f, 0.90f, 0.76f) * (0.50f + 0.50f * power_v), ptr);
+        } else {
+            col = skirt;
+        }
+    }
+    return col;
+}
+
+static inline float3 draw_guarded_toggle(float2 p, float2 center, bool is_on, float3 led_col, float power_v, float3 bg) {
+    float2 q = p - center;
+    if (abs(q.x) > 26.0f || abs(q.y) > 34.0f) { return bg; }
+    float3 col = bg;
+
+    // Steel U-guard rails on left & right of toggle switch
+    float guard_l = mf_sd_rbox(q - float2(-15.0f, 0.0f), float2(2.6f, 20.0f), 1.0f);
+    float guard_r = mf_sd_rbox(q - float2(15.0f, 0.0f), float2(2.6f, 20.0f), 1.0f);
+    float guard_d = min(guard_l, guard_r);
+    if (guard_d < 1.5f) {
+        float shade = 0.72f + 0.28f * clamp(-q.y / 20.0f, -1.0f, 1.0f);
+        col = mix(col, float3(0.46f, 0.49f, 0.52f) * shade, smoothstep(1.2f, 0.0f, guard_d));
+    }
+
+    // Hex mounting nut & recessed switch well
+    float d_nut = length(q);
+    if (d_nut < 11.5f) {
+        float3 nut = float3(0.32f, 0.34f, 0.36f) * (0.70f + 0.30f * clamp(-q.y / 11.0f, -1.0f, 1.0f));
+        col = mix(col, nut, smoothstep(11.5f, 9.8f, d_nut));
+    }
+    if (d_nut < 7.2f) {
+        col = float3(0.04f, 0.045f, 0.05f);
+    }
+
+    // Chromed bat lever pointing UP (ON) or DOWN (OFF)
+    float tip_y = is_on ? -15.0f : 15.0f;
+    float shaft_d = mf_sd_seg(q, float2(0.0f, 0.0f), float2(0.0f, tip_y));
+    if (shaft_d < 4.5f) {
+        float spec = clamp(1.0f - abs(q.x + 1.1f) / 3.2f, 0.0f, 1.0f);
+        float3 chrome = mix(float3(0.30f, 0.33f, 0.36f), float3(0.88f, 0.90f, 0.92f), spec * spec);
+        col = mix(col, chrome, smoothstep(4.2f, 2.8f, shaft_d));
+    }
+    // Rounded tip cap
+    float tip_d = length(q - float2(0.0f, tip_y));
+    if (tip_d < 5.0f) {
+        float dome = sqrt(max(0.0f, 1.0f - (tip_d * tip_d) / 25.0f));
+        col = mix(col, float3(0.76f, 0.80f, 0.84f) * (0.55f + 0.50f * dome), smoothstep(5.0f, 3.6f, tip_d));
+    }
+
+    // Tiny indicator LED directly below guard
+    col = draw_jewel_lamp(p, center + float2(0.0f, 24.0f), 3.6f, led_col, is_on ? power_v : 0.0f, col);
+    return col;
+}
+
+static inline float3 draw_analog_meter(
+    float2 p,
+    float2 box_center,
+    float2 box_half,
+    float norm_val,
+    float red_start,
+    float green_lo,
+    float green_hi,
+    float volt_illum,
+    float3 bg
+) {
+    float2 q = p - box_center;
+    float d_frame = mf_sd_rbox(q, box_half, 4.0f);
+    if (d_frame > 3.0f) { return bg; }
+
+    // Outer recessed charcoal bezel
+    float3 col = bg;
+    if (d_frame <= 1.0f) {
+        float bev = 0.72f + 0.28f * clamp((-q.y) / max(box_half.y, 1.0f), -1.0f, 1.0f);
+        col = float3(0.08f, 0.09f, 0.10f) * bev;
+    }
+
+    // Recessed warm-ivory meter face window
+    float2 face_half = box_half - float2(6.0f, 6.0f);
+    float d_face = mf_sd_rbox(q, face_half, 2.5f);
+    if (d_face <= 0.0f) {
+        float warm = 0.28f + 0.72f * clamp(volt_illum, 0.0f, 1.0f);
+        float2 uv_f = (q + face_half) / (face_half * 2.0f);
+        // Subtle warm incandescent top lamp falloff inside meter housing
+        float top_lamp = 0.78f + 0.30f * exp(-length(uv_f - float2(0.5f, 0.14f)) * 2.2f);
+        float3 face = float3(0.84f, 0.80f, 0.70f) * warm * top_lamp;
+
+        // Needle pivot near bottom center of meter window
+        float2 pivot = float2(0.0f, face_half.y - 6.0f);
+        float2 pq = q - pivot;
+        float r = length(pq);
+        float ang = atan2(pq.x, -pq.y); // -0.92..+0.92 rad
+
+        float arc_r = face_half.y * 1.38f;
+        if (abs(ang) <= 0.94f) {
+            float u_scale = (ang + 0.90f) / 1.80f;
+            // Colored zone arc strip
+            if (abs(r - (arc_r - 5.0f)) < 2.2f && u_scale >= 0.0f && u_scale <= 1.0f) {
+                if (u_scale >= red_start) {
+                    face = mix(face, float3(0.82f, 0.16f, 0.12f) * warm, 0.90f);
+                } else if (u_scale >= green_lo && u_scale <= green_hi) {
+                    face = mix(face, float3(0.14f, 0.56f, 0.24f) * warm, 0.85f);
+                }
+            }
+            // Main dark ink calibration arc & 11 major ticks
+            if (abs(r - arc_r) < 0.85f && u_scale >= 0.0f && u_scale <= 1.0f) {
+                face *= 0.25f;
+            }
+            if (r >= arc_r - 2.0f && r <= arc_r + 7.5f && u_scale >= -0.01f && u_scale <= 1.01f) {
+                float tick_f = abs(fract(u_scale * 10.0f + 0.5f) - 0.5f);
+                float major = (abs(fract(u_scale * 5.0f + 0.5f) - 0.5f) < 0.12f) ? 1.0f : 0.0f;
+                float h_lim = major > 0.5f ? (arc_r + 7.0f) : (arc_r + 4.0f);
+                if (r <= h_lim && tick_f < 0.11f) {
+                    face *= 0.20f;
+                }
+            }
+        }
+
+        // Physical crimson-tipped moving-coil needle + drop shadow
+        float n_ang = mix(-0.90f, 0.90f, clamp(norm_val, 0.0f, 1.0f));
+        float2 n_dir = float2(sin(n_ang), -cos(n_ang));
+        float n_len = arc_r + 4.0f;
+        float nd_sh = mf_sd_seg(pq - float2(2.0f, 2.5f), float2(0.0f), n_dir * n_len);
+        face = mix(face, face * 0.45f, smoothstep(2.2f, 0.4f, nd_sh) * 0.55f);
+        float nd = mf_sd_seg(pq, float2(0.0f), n_dir * n_len);
+        float3 needle_col = (r > arc_r * 0.72f) ? float3(0.84f, 0.15f, 0.12f) : float3(0.10f, 0.11f, 0.12f);
+        face = mix(face, needle_col * (0.45f + 0.55f * warm), smoothstep(1.35f, 0.45f, nd));
+
+        // Black bakelite pivot cap
+        float cap_d = length(pq);
+        face = mix(face, float3(0.07f, 0.08f, 0.09f), smoothstep(11.0f, 9.2f, cap_d));
+        face = mix(face, float3(0.28f, 0.30f, 0.32f), smoothstep(4.2f, 2.6f, cap_d));
+
+        // Curved glass cover reflection streak
+        float glass_streak = smoothstep(0.08f, 0.0f, abs((uv_f.x * 0.65f + uv_f.y) - 0.55f)) * 0.07f;
+        col = face + float3(glass_streak);
+    }
+    return col;
+}
+
+kernel void render_faraday_console(
+    constant ConsoleUniforms& u          [[buffer(0)]],
+    device const half4* crt_hdr          [[buffer(1)]],
+    device uchar4* out_bgra              [[buffer(2)]],
+    uint2 gid                            [[thread_position_in_grid]]
+) {
+    uint W = uint(u.console_w);
+    uint H = uint(u.console_h);
+    if (gid.x >= W || gid.y >= H) { return; }
+
+    float2 p = float2(gid) + 0.5f;
+    float pwr = clamp(u.power_level, 0.0f, 1.0f);
+    // Keep physical rack steel legible even in Act IV power-cut (moody emergency Faraday vault twilight)
+    float ambient = 0.46f + 0.54f * pwr;
+
+    // 1. Matte 1978 DEC Charcoal-Steel Cabinet Texture (fine micro-grain + horizontal brushed sheen)
+    float grain = (mf_h21(floor(p * 0.75f)) - 0.5f) * 0.016f;
+    float brush = 0.97f + 0.03f * sin(p.y * 0.85f);
+    float3 col = float3(0.092f, 0.098f, 0.106f) * brush * ambient + grain;
+
+    // Subtle vertical rack-rail gutters at x=0..16 and x=1264..1280 with oval mounting slots
+    if (p.x < 16.0f || p.x > 1264.0f) {
+        col = float3(0.055f, 0.060f, 0.068f) * ambient;
+        float sy = fract(p.y / 64.0f) * 64.0f - 32.0f;
+        float sx = (p.x < 16.0f) ? (p.x - 8.0f) : (p.x - 1272.0f);
+        if (mf_sd_rbox(float2(sx, sy), float2(3.0f, 6.5f), 2.5f) < 0.0f) {
+            col = float3(0.016f, 0.018f, 0.022f);
+        }
+    }
+
+    // 2. Top Riveted Header Strip (y = 0..42)
+    if (p.y < 42.0f) {
+        float hdr_grad = 0.86f + 0.14f * (1.0f - p.y / 42.0f);
+        col = float3(0.115f, 0.122f, 0.132f) * hdr_grad * ambient + grain * 0.5f;
+        // DEC crimson hairline accent stripe along bottom of header
+        if (p.y >= 39.0f && p.y < 41.5f) {
+            col = float3(0.56f, 0.12f, 0.13f) * ambient;
+        }
+        // Recessed LED clock & act bay (x = 716..1016, y = 7..35)
+        float d_clk = mf_sd_rbox(p - float2(866.0f, 21.0f), float2(150.0f, 13.5f), 2.5f);
+        if (d_clk < 1.2f) {
+            col = (d_clk < -1.0f) ? float3(0.018f, 0.032f, 0.022f) : float3(0.22f, 0.24f, 0.26f) * ambient;
+        }
+        // 3 Header status jewel lamps (FARADAY green, CARR amber, PARITY crimson)
+        col = draw_jewel_lamp(p, float2(1042.0f, 21.0f), 5.2f, float3(0.20f, 0.96f, 0.44f), u.faraday_lamp, col);
+        col = draw_jewel_lamp(p, float2(1124.0f, 21.0f), 5.2f, float3(1.00f, 0.68f, 0.14f), u.carrier_lamp, col);
+        col = draw_jewel_lamp(p, float2(1194.0f, 21.0f), 5.2f, float3(1.00f, 0.20f, 0.16f), u.parity_lamp, col);
+    }
+
+    // 3. LEFT-TOP: Deep Recessed Curved P39 CRT Monitor Hood (x = 22..806, y = 50..502)
+    float2 crt_hood_c = float2(414.0f, 276.0f);
+    float2 crt_hood_h = float2(392.0f, 226.0f);
+    float d_hood = mf_sd_rbox(p - crt_hood_c, crt_hood_h, 6.0f);
+    if (d_hood < 3.0f) {
+        float2 vp_c = float2(414.0f, 268.0f);
+        float2 vp_h = float2(380.0f, 208.0f);
+        float d_vp = mf_sd_rbox(p - vp_c, vp_h, 8.0f);
+
+        // Phosphor bounce light cast onto the matte charcoal-steel CRT hood walls!
+        float3 bounce_tint = mix(float3(0.14f, 0.72f, 0.28f), float3(0.95f, 0.26f, 0.14f), u.crimson_shift);
+        float bounce_str = (u.act_index > 2.5f) ? (0.08f + 0.14f * u.afterglow_burn + 0.35f * u.crt_star) : (0.20f + 0.18f * u.crimson_shift);
+        float hood_dist = max(d_vp, 0.0f);
+        float bounce = exp(-hood_dist * 0.075f) * bounce_str;
+
+        float bev_shade = 0.65f + 0.35f * clamp((p.y - crt_hood_c.y) / crt_hood_h.y, -1.0f, 1.0f);
+        col = float3(0.058f, 0.063f, 0.070f) * bev_shade * ambient + bounce_tint * bounce;
+        if (d_hood > -2.5f) {
+            col += float3(0.09f, 0.10f, 0.11f) * ambient;
+        }
+
+        // Inner recessed CRT glass sampling Pass 1 780x500 RGBA16F P39 buffer!
+        if (d_vp <= 0.0f) {
+            float2 suv = (p - (vp_c - vp_h)) / (vp_h * 2.0f);
+            float2 tc = clamp(suv, float2(0.0f), float2(1.0f)) * float2(u.crt_w - 1.0f, u.crt_h - 1.0f);
+            uint ix = min(uint(tc.x), uint(u.crt_w) - 1u);
+            uint iy = min(uint(tc.y), uint(u.crt_h) - 1u);
+            uint ix1 = min(ix + 1u, uint(u.crt_w) - 1u);
+            uint iy1 = min(iy + 1u, uint(u.crt_h) - 1u);
+            float2 tf = fract(tc);
+            uint cw = uint(u.crt_w);
+            float3 c00 = float3(crt_hdr[iy * cw + ix].rgb);
+            float3 c10 = float3(crt_hdr[iy * cw + ix1].rgb);
+            float3 c01 = float3(crt_hdr[iy1 * cw + ix].rgb);
+            float3 c11 = float3(crt_hdr[iy1 * cw + ix1].rgb);
+            float3 crt_col = mix(mix(c00, c10, tf.x), mix(c01, c11, tf.x), tf.y);
+
+            // Inner glass bezel shadow rim & subtle curved overhead vault-lamp specular reflection
+            float inner_edge = smoothstep(0.0f, 9.0f, -d_vp);
+            float spec_arc = pow(max(0.0f, 1.0f - length((suv - float2(0.24f, 0.18f)) * float2(1.1f, 2.2f))), 4.0f) * 0.055f * ambient;
+            col = crt_col * (0.35f + 0.65f * inner_edge) + float3(0.70f, 0.84f, 0.76f) * spec_arc;
+        }
+    }
+
+    // 4. LEFT-BOTTOM: Authentic 1978 DEC PDP-11/70 Front-Panel Register Console (x = 22..806, y = 512..744)
+    float2 pdp_box_c = float2(414.0f, 628.0f);
+    float2 pdp_box_h = float2(392.0f, 116.0f);
+    float d_pdp_box = mf_sd_rbox(p - pdp_box_c, pdp_box_h, 4.0f);
+    if (d_pdp_box < 2.0f) {
+        // DEC PDP-11/70 classic matte-black & brushed-aluminum faceplate with crimson top trim
+        col = float3(0.072f, 0.076f, 0.084f) * brush * ambient + grain * 0.4f;
+        if (p.y >= 512.0f && p.y < 541.0f) {
+            col = float3(0.11f, 0.115f, 0.125f) * ambient;
+        }
+        if (p.y >= 539.0f && p.y < 542.0f) {
+            col = float3(0.68f, 0.14f, 0.16f) * ambient;
+        }
+        if (d_pdp_box > -2.0f) {
+            col = float3(0.24f, 0.26f, 0.29f) * ambient;
+        }
+
+        // Core `bm_terminal.bm_term_draw_pdp_panel` region: x = 38..790 (w=752), y = 544..726 (h=182)
+        if (p.x >= 38.0f && p.x <= 790.0f && p.y >= 544.0f && p.y <= 726.0f) {
+            float2 panel_uv = float2((p.x - 38.0f) / 752.0f, (p.y - 544.0f) / 182.0f);
+            float3 pdp_rgb = bm_term_draw_pdp_panel(
+                panel_uv,
+                uint(u.addr_bus),
+                uint(u.data_bus),
+                uint(u.sense_switches),
+                uint(u.status_flags),
+                u.time_s
+            );
+            // Dim panel chassis slightly on Act IV power cut while keeping any glowing residual jewel visible
+            float luma = max(pdp_rgb.r, max(pdp_rgb.g, pdp_rgb.b));
+            float is_lamp = smoothstep(0.28f, 0.48f, luma);
+            col = pdp_rgb * mix(ambient, 1.0f, is_lamp);
+        }
+
+        // 4 Corner chassis screws on PDP-11/70 faceplate
+        col = draw_screw(p, float2(30.0f, 524.0f), 4.2f, col);
+        col = draw_screw(p, float2(798.0f, 524.0f), 4.2f, col);
+        col = draw_screw(p, float2(30.0f, 735.0f), 4.2f, col);
+        col = draw_screw(p, float2(798.0f, 735.0f), 4.2f, col);
+    }
+
+    // 5. RIGHT BAY MODULE 1 (Top-Right): Acoustic-Coupler Cradle & Live FSK Carrier Scope (x = 824..1258, y = 50..244)
+    float2 m1_c = float2(1041.0f, 147.0f);
+    float2 m1_h = float2(217.0f, 97.0f);
+    float d_m1 = mf_sd_rbox(p - m1_c, m1_h, 4.0f);
+    if (d_m1 < 2.0f) {
+        col = float3(0.080f, 0.086f, 0.094f) * brush * ambient + grain * 0.5f;
+        if (d_m1 > -2.0f) { col = float3(0.22f, 0.24f, 0.27f) * ambient; }
+
+        // Left half: Molded 1978 Bell-103 Bakelite Acoustic-Coupler Cradle (x = 838..1032, y = 76..184)
+        float2 coup_c = float2(935.0f, 130.0f);
+        float2 coup_h = float2(94.0f, 52.0f);
+        float d_coup = mf_sd_rbox(p - coup_c, coup_h, 8.0f);
+        if (d_coup < 4.0f) {
+            float sh = smoothstep(4.0f, -1.0f, mf_sd_rbox(p - (coup_c + float2(2.0f, 3.0f)), coup_h, 8.0f));
+            col = mix(col, col * 0.30f, sh * 0.65f);
+            if (d_coup <= 0.0f) {
+                float bev = 0.74f + 0.26f * clamp(-(p.y - coup_c.y) / coup_h.y, -1.0f, 1.0f);
+                // Warm charcoal-slate molded bakelite cradle
+                col = float3(0.145f, 0.150f, 0.156f) * bev * ambient;
+                // Recessed rubber cradle trough connecting both cups
+                if (mf_sd_rbox(p - float2(935.0f, 132.0f), float2(68.0f, 12.0f), 6.0f) < 0.0f) {
+                    col *= 0.45f;
+                }
+            }
+        }
+
+        // Twin Rubber Telephone Handset Muff Cups (left cup cx=887, right cup cx=983, cy=132, r=33)
+        for (int cup_i = 0; cup_i < 2; ++cup_i) {
+            float2 cc = float2(cup_i == 0 ? 887.0f : 983.0f, 132.0f);
+            float2 cq = p - cc;
+            float cd = length(cq);
+            if (cd < 35.0f) {
+                float rim_lit = 0.65f + 0.35f * clamp((-cq.x * 0.5f - cq.y * 0.8f) / 33.0f, -1.0f, 1.0f);
+                // Concentric molded rubber bellows rings
+                float rib = 0.85f + 0.15f * sin(cd * 1.45f);
+                if (cd < 33.0f && cd >= 18.0f) {
+                    col = float3(0.052f, 0.055f, 0.060f) * rim_lit * rib * (0.65f + 0.35f * ambient);
+                } else if (cd < 18.0f) {
+                    // Deep dark acoustic foam mic/earpiece transducer well with fine perforation grid
+                    float perf = (sin(cq.x * 1.55f) * sin(cq.y * 1.55f) > 0.35f) ? 0.55f : 1.0f;
+                    col = float3(0.022f, 0.024f, 0.028f) * perf;
+                    // Subtle inner brass transducer ring
+                    if (abs(cd - 17.5f) < 1.2f) {
+                        col = float3(0.24f, 0.22f, 0.16f) * ambient;
+                    }
+                }
+            }
+        }
+
+        // Blazing Amber CARR 300B Jewel Lamp between the acoustic coupler cups!
+        col = draw_jewel_lamp(p, float2(935.0f, 92.0f), 6.0f, float3(1.00f, 0.66f, 0.12f), u.carrier_lamp, col);
+
+        // Unplugged Coiled Telephone Cord & Loose Modular Plug resting DISCONNECTED below the coupler (y = 184..236)!
+        // Empty modular RJ11 jack socket on right (x = 1002..1024, y = 200..222)
+        float d_jack = mf_sd_rbox(p - float2(1013.0f, 211.0f), float2(10.0f, 10.0f), 1.5f);
+        if (d_jack < 1.0f) {
+            col = (d_jack < -2.2f) ? float3(0.015f, 0.017f, 0.020f) : float3(0.20f, 0.21f, 0.23f) * ambient;
+            // 4 tiny dark gold pins inside the EMPTY jack
+            if (abs(p.y - 211.0f) < 4.5f && abs(p.x - 1013.0f) < 5.5f) {
+                if (fract((p.x - 1008.0f) / 2.6f) < 0.35f) {
+                    col = float3(0.46f, 0.36f, 0.14f) * ambient;
+                }
+            }
+        }
+        // Coiled black cord snaking from x=868,y=182 down and right to disconnected plug at x=964,y=213 (clearly 35px short of jack!)
+        if (p.x >= 852.0f && p.x <= 990.0f && p.y >= 182.0f && p.y <= 236.0f) {
+            float t_cord = clamp((p.x - 868.0f) / 92.0f, 0.0f, 1.0f);
+            float spine_y = 194.0f + 19.0f * smoothstep(0.0f, 1.0f, t_cord) + 4.0f * sin(t_cord * 3.14159f);
+            float coil_y = spine_y + 7.5f * sin(t_cord * 26.0f);
+            float d_cord = abs(p.y - coil_y);
+            float d_cord_sh = abs((p.y - 2.4f) - coil_y);
+            if (p.x >= 864.0f && p.x <= 960.0f && d_cord_sh < 3.4f) {
+                col = mix(col, col * 0.28f, smoothstep(3.4f, 1.4f, d_cord_sh) * 0.75f);
+            }
+            if (p.x >= 864.0f && p.x <= 960.0f && d_cord < 3.2f) {
+                float hi = clamp(1.0f - abs(p.y - (coil_y - 0.8f)) / 2.2f, 0.0f, 1.0f);
+                col = mix(col, float3(0.032f, 0.035f, 0.040f) + float3(0.18f, 0.19f, 0.21f) * hi * hi * ambient, smoothstep(3.2f, 1.6f, d_cord));
+            }
+            // Disconnected translucent RJ11 plug tip with visible brass contacts at x=960..978, y=207..219
+            float d_plug = mf_sd_rbox(p - float2(969.0f, 213.0f), float2(9.0f, 5.5f), 1.0f);
+            if (d_plug < 0.8f) {
+                col = float3(0.48f, 0.52f, 0.50f) * (0.55f + 0.45f * ambient);
+                if (p.x > 973.5f && abs(p.y - 213.0f) < 3.6f) {
+                    col = float3(0.86f, 0.68f, 0.24f) * ambient; // exposed brass tips!
+                }
+            }
+        }
+
+        // Right half: Recessed Mini P39 Green FSK Carrier Oscilloscope (x = 1044..1246, y = 76..212)
+        float2 sc_c = float2(1145.0f, 144.0f);
+        float2 sc_h = float2(101.0f, 68.0f);
+        float d_sc = mf_sd_rbox(p - sc_c, sc_h, 4.0f);
+        if (d_sc < 1.5f) {
+            if (d_sc > -2.5f) {
+                col = float3(0.18f, 0.20f, 0.22f) * ambient;
+            } else {
+                float2 suv = (p - (sc_c - sc_h)) / (sc_h * 2.0f);
+                float3 sc_col = float3(0.008f, 0.026f, 0.014f);
+                // Etched graticule grid (8x6)
+                float gx = abs(fract(suv.x * 8.0f + 0.5f) - 0.5f);
+                float gy = abs(fract(suv.y * 6.0f + 0.5f) - 0.5f);
+                float grid = max(smoothstep(0.045f, 0.01f, gx), smoothstep(0.045f, 0.01f, gy));
+                float center_axis = max(smoothstep(0.015f, 0.003f, abs(suv.x - 0.5f)), smoothstep(0.015f, 0.003f, abs(suv.y - 0.5f)));
+                sc_col += float3(0.04f, 0.16f, 0.07f) * (grid * 0.45f + center_axis * 0.75f);
+
+                // Live Bell-103 300-baud FSK waveform across scope!
+                float wave_y = 0.5f;
+                float3 trace_col = float3(0.24f, 1.00f, 0.46f);
+                if (u.act_index < 0.5f) {
+                    // Act I: Flat thermal noise floor (LINE UNPLUGGED)
+                    float n0 = (mf_h21(float2(floor(suv.x * 160.0f), floor(u.time_s * 30.0f))) - 0.5f) * 0.028f;
+                    wave_y = 0.5f + n0;
+                    trace_col = float3(0.18f, 0.74f, 0.34f);
+                } else if (u.act_index < 1.5f) {
+                    // Act II: Live Bell-103 300-baud FSK modulation (switching between Space/Mark frequencies!)
+                    float bit_slot = floor(suv.x * 6.0f + u.fsk_phase_t * 12.0f);
+                    float bit_mark = step(0.45f, mf_h21(float2(bit_slot, 142.85f)));
+                    float freq_cyc = mix(10.7f, 12.7f, bit_mark) * (0.90f + 0.20f * u.baud_norm);
+                    float phase = suv.x * freq_cyc * 6.2831853f - u.time_s * 34.0f;
+                    wave_y = 0.5f + 0.34f * sin(phase) * (0.72f + 0.28f * u.carrier_lamp);
+                    trace_col = mix(float3(0.26f, 1.00f, 0.48f), float3(1.00f, 0.74f, 0.22f), 0.35f);
+                } else if (u.act_index < 2.5f) {
+                    // Act III: Overdriven anomalous 142.850 MHz harmonic tear!
+                    float p_a = suv.x * 22.0f * 6.2831853f - u.time_s * 48.0f;
+                    float p_b = suv.x * 7.5f * 6.2831853f + u.time_s * 19.0f;
+                    float clip_w = clamp((sin(p_a) * 0.65f + sin(p_b) * 0.55f) * 1.35f, -0.92f, 0.92f);
+                    wave_y = 0.5f + 0.38f * clip_w;
+                    trace_col = mix(float3(1.00f, 0.68f, 0.18f), float3(1.00f, 0.24f, 0.18f), u.crimson_shift);
+                } else {
+                    // Act IV: Dead power line with tiny phantom pulse
+                    float ghost = sin(suv.x * 14.0f - u.time_s * 4.0f) * 0.015f * u.afterglow_burn;
+                    wave_y = 0.5f + ghost;
+                    trace_col = float3(0.14f, 0.58f, 0.26f) * (0.25f + 0.75f * u.afterglow_burn);
+                }
+
+                float dy = abs(suv.y - wave_y);
+                float core_beam = exp(-dy * 90.0f);
+                float halo_beam = exp(-dy * 20.0f) * 0.42f;
+                sc_col += trace_col * (core_beam + halo_beam);
+                // Vignette inside mini scope
+                float vig = 1.0f - dot(suv - 0.5f, suv - 0.5f) * 0.75f;
+                col = sc_col * vig;
+            }
+        }
+        col = draw_screw(p, float2(832.0f, 58.0f), 3.6f, col);
+        col = draw_screw(p, float2(1250.0f, 58.0f), 3.6f, col);
+        col = draw_screw(p, float2(832.0f, 236.0f), 3.6f, col);
+        col = draw_screw(p, float2(1250.0f, 236.0f), 3.6f, col);
+    }
+
+    // 6. RIGHT BAY MODULE 2 (Mid-Right): Magnetic Core Telemetry & Dual Analog Meters (x = 824..1258, y = 254..432)
+    float2 m2_c = float2(1041.0f, 343.0f);
+    float2 m2_h = float2(217.0f, 89.0f);
+    float d_m2 = mf_sd_rbox(p - m2_c, m2_h, 4.0f);
+    if (d_m2 < 2.0f) {
+        col = float3(0.080f, 0.086f, 0.094f) * brush * ambient + grain * 0.5f;
+        if (d_m2 > -2.0f) { col = float3(0.22f, 0.24f, 0.27f) * ambient; }
+
+        // Top dark recessed Ferrite Core-Memory Telemetry Strip (x = 838..1244, y = 262..306)
+        float d_core = mf_sd_rbox(p - float2(1041.0f, 284.0f), float2(203.0f, 22.0f), 2.5f);
+        if (d_core < 1.2f) {
+            col = (d_core < -1.0f) ? float3(0.016f, 0.028f, 0.020f) : float3(0.20f, 0.22f, 0.24f) * ambient;
+            // 16-segment live magnetic ferrite core bus-load bar along bottom of strip (x=848..1234, y=292..300)
+            if (p.x >= 848.0f && p.x <= 1234.0f && p.y >= 293.0f && p.y <= 300.0f) {
+                float u_seg = (p.x - 848.0f) / 386.0f * 24.0f;
+                float slot_f = fract(u_seg);
+                float seg_idx = floor(u_seg) / 24.0f;
+                if (slot_f > 0.14f && slot_f < 0.86f) {
+                    float active_frac = clamp(u.bus_load * pwr, 0.0f, 1.0f);
+                    bool lit = seg_idx < active_frac;
+                    float3 seg_col = (seg_idx > 0.78f) ? float3(1.00f, 0.22f, 0.18f) : ((seg_idx > 0.55f) ? float3(1.00f, 0.70f, 0.16f) : float3(0.22f, 0.96f, 0.44f));
+                    col = lit ? seg_col : (seg_col * 0.09f);
+                }
+            }
+        }
+
+        // Dual Analog Moving-Coil Needle Meters: +5V LOGIC (left) & CORE TEMP (right)
+        float v5_norm = clamp(u.meter_5v / 6.0f, 0.0f, 1.0f);
+        col = draw_analog_meter(p, float2(936.0f, 368.0f), float2(98.0f, 54.0f), v5_norm, 0.92f, 0.75f, 0.89f, pwr, col);
+        float temp_norm = clamp((u.meter_temp - 20.0f) / 70.0f, 0.0f, 1.0f);
+        col = draw_analog_meter(p, float2(1146.0f, 368.0f), float2(98.0f, 54.0f), temp_norm, 0.72f, 0.12f, 0.45f, pwr, col);
+    }
+
+    // 7. RIGHT BAY MODULE 3 (Bottom-Right): Dials, Guarded Toggles, Brass Plate, Keys (x = 824..1258, y = 442..744)
+    float2 m3_c = float2(1041.0f, 593.0f);
+    float2 m3_h = float2(217.0f, 151.0f);
+    float d_m3 = mf_sd_rbox(p - m3_c, m3_h, 4.0f);
+    if (d_m3 < 2.0f) {
+        col = float3(0.080f, 0.086f, 0.094f) * brush * ambient + grain * 0.5f;
+        if (d_m3 > -2.0f) { col = float3(0.22f, 0.24f, 0.27f) * ambient; }
+
+        // Subtle horizontal divider hairlines between control rows
+        if (abs(p.y - 549.0f) < 0.9f && p.x > 836.0f && p.x < 1246.0f) { col += float3(0.09f) * ambient; }
+        if (abs(p.y - 639.0f) < 0.9f && p.x > 836.0f && p.x < 1246.0f) { col += float3(0.09f) * ambient; }
+
+        // 4 Machined Knurled Aluminum Rack Dials (centers x = 878, 986, 1094, 1202; y = 498; r = 23)
+        col = draw_knurled_dial(p, float2(878.0f, 498.0f), 22.0f, u.dial_a0, pwr, col);
+        col = draw_knurled_dial(p, float2(986.0f, 498.0f), 22.0f, u.dial_a1, pwr, col);
+        col = draw_knurled_dial(p, float2(1094.0f, 498.0f), 22.0f, u.dial_a2, pwr, col);
+        col = draw_knurled_dial(p, float2(1202.0f, 498.0f), 22.0f, u.dial_a3, pwr, col);
+
+        // 3 Guarded Rack Toggles (FARADAY, BUS LOCK, DEGAUSS [G])
+        col = draw_guarded_toggle(p, float2(880.0f, 598.0f), u.tog_faraday > 0.5f, float3(0.22f, 0.96f, 0.44f), pwr, col);
+        col = draw_guarded_toggle(p, float2(976.0f, 598.0f), u.tog_bus_lock > 0.5f, float3(1.00f, 0.70f, 0.16f), pwr, col);
+        col = draw_guarded_toggle(p, float2(1072.0f, 598.0f), u.tog_degauss > 0.5f || u.degauss_amt > 0.05f, float3(0.28f, 0.90f, 1.00f), max(pwr, u.degauss_amt), col);
+
+        // Riveted Brass Serial Plate (`KVK-78-PDP`, x = 1130..1246, y = 564..626)
+        float2 pl_c = float2(1188.0f, 595.0f);
+        float2 pl_h = float2(58.0f, 30.0f);
+        float d_pl = mf_sd_rbox(p - pl_c, pl_h, 2.0f);
+        if (d_pl < 1.0f) {
+            float brass_brush = 0.92f + 0.08f * sin(p.x * 0.45f + p.y * 0.12f);
+            float bev = 0.80f + 0.20f * clamp(-(p.y - pl_c.y) / pl_h.y, -1.0f, 1.0f);
+            col = float3(0.64f, 0.50f, 0.24f) * brass_brush * bev * ambient;
+            if (d_pl > -2.0f) { col *= 0.55f; }
+            // 4 corner brass rivets
+            col = draw_screw(p, float2(1137.0f, 572.0f), 2.8f, col);
+            col = draw_screw(p, float2(1239.0f, 572.0f), 2.8f, col);
+            col = draw_screw(p, float2(1137.0f, 618.0f), 2.8f, col);
+            col = draw_screw(p, float2(1239.0f, 618.0f), 2.8f, col);
+        }
+
+        // Physical Illuminated Rectangular DEC Pushbutton Keys (ZERO pill buttons!)
+        // Key [1]: GRANT BUS ACCESS (x = 838..1036, y = 648..686)
+        {
+            float2 kc = float2(937.0f, 667.0f);
+            float2 kh = float2(99.0f, 19.0f);
+            float dk = mf_sd_rbox(p - kc, kh, 2.0f);
+            if (dk < 1.5f) {
+                bool sel = abs(u.choice_code - 1.0f) < 0.2f;
+                float lit = (sel ? 1.0f : (u.choice_offered > 0.5f ? 0.55f : 0.12f)) * pwr;
+                float bev = 0.72f + 0.28f * clamp(-(p.y - kc.y) / kh.y, -1.0f, 1.0f);
+                float3 base = mix(float3(0.14f, 0.13f, 0.11f) * ambient, float3(0.58f, 0.36f, 0.08f), lit);
+                col = (dk > -2.5f) ? float3(0.04f, 0.04f, 0.05f) : (base * bev);
+                if (dk < -2.5f && dk > -4.2f && lit > 0.25f) { col += float3(0.45f, 0.28f, 0.06f) * lit; }
+            }
+        }
+        // Key [2]: PULL MAIN BREAKER (x = 1044..1242, y = 648..686)
+        {
+            float2 kc = float2(1143.0f, 667.0f);
+            float2 kh = float2(99.0f, 19.0f);
+            float dk = mf_sd_rbox(p - kc, kh, 2.0f);
+            if (dk < 1.5f) {
+                bool sel = abs(u.choice_code - 2.0f) < 0.2f || u.act_index > 2.5f;
+                float lit = sel ? (0.40f + 0.60f * pwr) : ((u.choice_offered > 0.5f ? 0.58f : 0.15f) * pwr);
+                float bev = 0.72f + 0.28f * clamp(-(p.y - kc.y) / kh.y, -1.0f, 1.0f);
+                float3 base = mix(float3(0.15f, 0.10f, 0.10f) * ambient, float3(0.62f, 0.12f, 0.12f), lit);
+                col = (dk > -2.5f) ? float3(0.04f, 0.04f, 0.05f) : (base * bev);
+                if (dk < -2.5f && dk > -4.2f && lit > 0.25f) { col += float3(0.50f, 0.10f, 0.10f) * lit; }
+            }
+        }
+
+        // 4 Mechanical Rectangular Transport Keys: REW / PLAY / HOLD / STOP (y = 696..728)
+        for (int ti = 0; ti < 4; ++ti) {
+            float tx = 870.0f + float(ti) * 72.0f;
+            float2 tc = float2(tx, 712.0f);
+            float2 th = float2(32.0f, 16.0f);
+            float dt = mf_sd_rbox(p - tc, th, 2.0f);
+            if (dt < 1.2f) {
+                // transport_code: 0=Playing(slot1), 1=Paused(slot2), 2=Stopped(slot3), 3=Rewinding(slot0)
+                bool active = (ti == 0 && abs(u.transport_code - 3.0f) < 0.2f)
+                    || (ti == 1 && abs(u.transport_code - 0.0f) < 0.2f)
+                    || (ti == 2 && abs(u.transport_code - 1.0f) < 0.2f)
+                    || (ti == 3 && abs(u.transport_code - 2.0f) < 0.2f);
+                float bev = 0.76f + 0.24f * clamp(-(p.y - tc.y) / th.y, -1.0f, 1.0f);
+                float3 base = active ? float3(0.16f, 0.30f, 0.20f) : float3(0.12f, 0.13f, 0.14f);
+                col = (dt > -2.0f) ? float3(0.03f, 0.035f, 0.04f) : (base * bev * ambient);
+                if (active && dt < -2.0f && p.y < 701.5f) {
+                    col = float3(0.24f, 0.94f, 0.46f) * pwr;
+                }
+            }
+        }
+    }
+
+    // Subtle global vignette & ACES-like gentle highlight rolloff
+    float2 uv_all = p / float2(u.console_w, u.console_h);
+    float vig = 1.0f - dot(uv_all - 0.5f, uv_all - 0.5f) * 0.26f;
+    col = clamp(col * vig, float3(0.0f), float3(1.0f));
+
+    // Gamma encode linear -> sRGB
+    float3 srgb = pow(col, float3(1.0f / 2.15f));
+    uchar r8 = (uchar)clamp(srgb.r * 255.0f + 0.5f, 0.0f, 255.0f);
+    uchar g8 = (uchar)clamp(srgb.g * 255.0f + 0.5f, 0.0f, 255.0f);
+    uchar b8 = (uchar)clamp(srgb.b * 255.0f + 0.5f, 0.0f, 255.0f);
+    out_bgra[gid.y * W + gid.x] = uchar4(b8, g8, r8, (uchar)255);
+}
+"""
+
+pub fn MainframeRenderer.create() -> MainframeRenderer needs { metal.MetalSys } fails { metal.Error } {
+    let dev = metal.Device.system_default()?
+    errdefer dev.close()
+    let device_name = dev.name()
+    let unified_memory = dev.has_unified_memory()
+    let working_set_mb = dev.recommended_working_set() / (1024u64 * 1024u64)
+
+    let queue = dev.new_queue()?
+    errdefer queue.close()
+
+    // Compose our MSL directly on top of bm_terminal.MSL_TERMINAL_LIB!
+    let full_msl = "${bm_terminal.MSL_TERMINAL_LIB}\n${MSL_MAINFRAME079}"
+    let lib = dev.new_library(full_msl)?
+    errdefer lib.close()
+    let cache = lib.new_pipeline_cache()?
+    errdefer cache.close()
+    let pass1_pipe = cache.get("render_crt_phosphor")?
+    errdefer pass1_pipe.close()
+    let pass2_pipe = cache.get("render_faraday_console")?
+    errdefer pass2_pipe.close()
+    let max_threads_per_tg = pass2_pipe.max_threads()
+
+    let cells_buf = dev.new_buffer(CELL_BYTES)?
+    errdefer cells_buf.close()
+    let persist_a = dev.new_buffer(CRT_HDR_BYTES)?
+    errdefer persist_a.close()
+    let persist_b = dev.new_buffer(CRT_HDR_BYTES)?
+    errdefer persist_b.close()
+    let output_buf = dev.new_buffer(CONSOLE_BGRA_BYTES)?
+    errdefer output_buf.close()
+    let uniform_buf = dev.new_buffer(UNIFORM_BYTES)?
+    errdefer uniform_buf.close()
+
+    MainframeRenderer {
+        dev,
+        queue,
+        lib,
+        cache,
+        pass1_pipe,
+        pass2_pipe,
+        cells_buf,
+        persist_a,
+        persist_b,
+        output_buf,
+        uniform_buf,
+        staging: std.bytes.Bytes.zeroed(CONSOLE_BGRA_BYTES),
+        cells_host_u32: std.buf.filled<u32>(bm_terminal.TERM_CELLS, 32u32),
+        cells_host_bytes: std.bytes.Bytes.zeroed(CELL_BYTES),
+        uniform_host: std.buf.filled<f32>(UNIFORM_FLOATS, 0.0),
+        ping: false,
+        info: bm_gpu.HardwareInfo {
+            device_name,
+            unified_memory,
+            working_set_mb,
+            max_threads_per_tg,
+        },
+        last_pass1_us: 0u64,
+        last_pass2_us: 0u64,
+    }
+}
+
+pub fn MainframeRenderer.close(move r: MainframeRenderer) needs { metal.MetalSys } {
+    r.uniform_buf.close()
+    r.output_buf.close()
+    r.persist_b.close()
+    r.persist_a.close()
+    r.cells_buf.close()
+    r.pass2_pipe.close()
+    r.pass1_pipe.close()
+    r.cache.close()
+    r.lib.close()
+    r.queue.close()
+    r.dev.close()
+}
+
+pub fn MainframeRenderer.staging_view(r: MainframeRenderer) -> [u8] {
+    r.staging.view_of()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn transport_code_f32(t: TransportMode) -> f32 {
+    match t {
+        TransportMode.Playing => 0.0
+        TransportMode.Paused => 1.0
+        TransportMode.Stopped => 2.0
+        TransportMode.Rewinding => 3.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn choice_code_f32(b: BranchChoice) -> f32 {
+    match b {
+        BranchChoice.None => 0.0
+        BranchChoice.GrantBusAccess => 1.0
+        BranchChoice.PullMainBreaker => 2.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_u32_cells_le(src: [u32], mut dst: [u8]) {
+    let n = src.len()
+    for i in 0u64..n {
+        let v = src[i]
+        let off = i * 4u64
+        dst[off] = (v & 0xFFu32).to_u8()
+        dst[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+        dst[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+        dst[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pack_console_uniforms(
+    dir: DirectorFrame,
+    hw: MainframeHardware,
+    grid: bm_terminal.TerminalGrid,
+    env: EnvelopeSample,
+    branch: BranchChoice,
+    persist_reset: bool,
+    mut u: [f32],
+) {
+    let deg = if hw.degauss_pulse > dir.degauss_auto { hw.degauss_pulse } else { dir.degauss_auto }
+    u[0u64] = CONSOLE_W.to_f32()
+    u[1u64] = CONSOLE_H.to_f32()
+    u[2u64] = CRT_W.to_f32()
+    u[3u64] = CRT_H.to_f32()
+    u[4u64] = dir.t_sec
+    u[5u64] = dir.act_index.to_f32()
+    u[6u64] = dir.power_level
+    u[7u64] = dir.bus_load
+    u[8u64] = dir.carrier_level
+    u[9u64] = dir.parity_alarm
+    u[10u64] = dir.crimson_shift
+    u[11u64] = dir.crt_collapse
+    u[12u64] = dir.crt_star
+    u[13u64] = dir.afterglow_burn
+    u[14u64] = dir.breaker_cut
+    u[15u64] = deg
+    u[16u64] = hw.dial_crt_focus.value
+    u[17u64] = hw.dial_persist.value
+    u[18u64] = hw.dial_baud_trim.norm()
+    u[19u64] = hw.dial_speaker.value
+    u[20u64] = grid.cursor_row.to_f32()
+    u[21u64] = grid.cursor_col.to_f32()
+    u[22u64] = if grid.cursor_visible { 1.0 } else { 0.0 }
+    u[23u64] = bm_terminal.phosphor_code(grid.palette).to_f32()
+    u[24u64] = hw.panel.addr_bus.to_f32()
+    u[25u64] = hw.panel.data_bus.to_f32()
+    u[26u64] = hw.panel.sense_switches.to_f32()
+    u[27u64] = hw.panel.status_flags.to_f32()
+    u[28u64] = hw.meter_5v
+    u[29u64] = hw.meter_temp
+    u[30u64] = hw.dial_baud_trim.angle_rad()
+    u[31u64] = hw.dial_crt_focus.angle_rad()
+    u[32u64] = hw.dial_persist.angle_rad()
+    u[33u64] = hw.dial_speaker.angle_rad()
+    u[34u64] = if hw.tog_faraday.on { 1.0 } else { 0.0 }
+    u[35u64] = if hw.tog_bus_lock.on { 1.0 } else { 0.0 }
+    u[36u64] = if hw.tog_degauss.on { 1.0 } else { 0.0 }
+    u[37u64] = hw.faraday_lamp
+    u[38u64] = hw.carrier_lamp
+    u[39u64] = hw.parity_lamp
+    u[40u64] = choice_code_f32(branch)
+    u[41u64] = if dir.choice_offered { 1.0 } else { 0.0 }
+    u[42u64] = transport_code_f32(hw.transport)
+    u[43u64] = dir.fsk_phase_t
+    u[44u64] = env.rms_l
+    u[45u64] = env.rms_r
+    u[46u64] = if persist_reset { 1.0 } else { 0.0 }
+    u[47u64] = dir.core_word_a.to_f32()
+    u[48u64] = dir.core_word_b.to_f32()
+    u[49u64] = dir.core_word_c.to_f32()
+    u[50u64] = dir.core_word_d.to_f32()
+    for i in 51u64..UNIFORM_FLOATS {
+        u[i] = 0.0
+    }
+}
+
+pub fn MainframeRenderer.dispatch(
+    mut r: MainframeRenderer,
+    dir: DirectorFrame,
+    hw: MainframeHardware,
+    grid: bm_terminal.TerminalGrid,
+    env: EnvelopeSample,
+    branch: BranchChoice,
+    persist_reset: bool,
+    mut stats: bm_core.FrameStats,
+) -> ConsoleReceipt needs { metal.MetalSys } fails { metal.Error } {
+    // 1. Pack live 1,536-cell u32 buffer from bm_terminal.TerminalGrid -> persistent Metal GPU buffer (0 allocs!)
+    {
+        let u32_slice: [u32] = std.buf.slice_mut<u32>(mut r.cells_host_u32, 0u64, bm_terminal.TERM_CELLS)
+        let _ = grid.pack_u32_cells(mut u32_slice)
+        let byte_slice: [u8] = r.cells_host_bytes.slice_mut(0u64, CELL_BYTES)
+        encode_u32_cells_le(u32_slice, mut byte_slice)
+    }
+    r.cells_buf.write(0u64, r.cells_host_bytes.view_of())?
+
+    // 2. Pack & upload uniforms (0 allocs!)
+    {
+        let u_slice: [f32] = std.buf.slice_mut<f32>(mut r.uniform_host, 0u64, UNIFORM_FLOATS)
+        pack_console_uniforms(dir, hw, grid, env, branch, persist_reset, mut u_slice)
+        r.uniform_buf.write_f32(0u64, u_slice)?
+    }
+
+    let t0 = std.perf.now_ns()
+
+    // Pass 1: 780x500 RGBA16F Ping-Pong P39 Phosphor CRT Terminal
+    let cb1 = r.queue.new_command_buffer()?
+    defer cb1.close()
+    {
+        let enc1 = cb1.compute_encoder()?
+        defer enc1.close()
+        if r.ping {
+            enc1.set_buffers(0u64, [r.uniform_buf.at(0u64), r.cells_buf.at(0u64), r.persist_b.at(0u64), r.persist_a.at(0u64)])?
+        } else {
+            enc1.set_buffers(0u64, [r.uniform_buf.at(0u64), r.cells_buf.at(0u64), r.persist_a.at(0u64), r.persist_b.at(0u64)])?
+        }
+        enc1.set_pipeline(r.pass1_pipe)?
+        enc1.dispatch_threads(CRT_W, CRT_H, 1u64, 16u64, 16u64, 1u64)?
+        enc1.end()?
+    }
+    cb1.commit()?
+
+    // Pass 2: 1280x760 Physical 1978 DEC PDP-11/70 × Faraday Mainframe Console
+    let cb2 = r.queue.new_command_buffer()?
+    defer cb2.close()
+    {
+        let enc2 = cb2.compute_encoder()?
+        defer enc2.close()
+        if r.ping {
+            enc2.set_buffers(0u64, [r.uniform_buf.at(0u64), r.persist_a.at(0u64), r.output_buf.at(0u64)])?
+        } else {
+            enc2.set_buffers(0u64, [r.uniform_buf.at(0u64), r.persist_b.at(0u64), r.output_buf.at(0u64)])?
+        }
+        enc2.set_pipeline(r.pass2_pipe)?
+        enc2.dispatch_threads(CONSOLE_W, CONSOLE_H, 1u64, 16u64, 16u64, 1u64)?
+        enc2.end()?
+    }
+    cb2.commit()?
+    cb2.wait()?
+
+    r.ping = !r.ping
+
+    let t1 = std.perf.now_ns()
+    let wall_ns = if t1 > t0 { t1 - t0 } else { 1000u64 }
+    let wall_us = if wall_ns / 1000u64 == 0u64 { 1u64 } else { wall_ns / 1000u64 }
+
+    let p1_ns = cb1.gpu_time_ns()
+    let p2_ns = cb2.gpu_time_ns()
+    let pass1_us = if p1_ns > 0u64 {
+        let u = p1_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    } else {
+        wall_us / 2u64
+    }
+    let pass2_us = if p2_ns > 0u64 {
+        let u = p2_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    } else {
+        wall_us - pass1_us
+    }
+    let total_us = pass1_us + pass2_us
+
+    let dst: [u8] = r.staging.slice_mut(0u64, CONSOLE_BGRA_BYTES)
+    r.output_buf.read(0u64, mut dst)?
+    r.last_pass1_us = pass1_us
+    r.last_pass2_us = pass2_us
+    stats.record_dispatch(total_us, wall_us)
+    ConsoleReceipt { pass1_us, pass2_us, total_us, wall_us }
+}
