@@ -1,0 +1,621 @@
+namespace bm_agent_canvas
+
+@derive(Copy, Eq, Show)
+pub enum SpanKind {
+    Agent
+    ToolCall
+    ModelGen
+    Barrier
+    Subagent
+}
+
+@derive(Copy, Eq, Show)
+pub enum SpanStatus {
+    Queued
+    Running
+    Done
+    Failed
+    Cancelled
+}
+
+@derive(Copy, Eq, Show)
+pub enum AgentError {
+    InvalidSpan { id: u32 }
+    CycleDetected { node: u32 }
+    GraphFailure
+    SignalFailure
+    CapacityExceeded
+}
+
+@derive(Eq, Show)
+pub struct AgentSpan {
+    pub id: u32
+    pub node: graph.NodeId
+    pub name: str
+    pub kind: SpanKind
+    pub status: SpanStatus
+    pub lane: u32
+    pub prompt_tok: u64
+    pub completion_tok: u64
+    pub cost_microusd: u64
+    pub start_ms: u64
+    pub end_ms: u64
+    pub parent: Option<u32>
+}
+
+pub fn AgentSpan.duration_ms(s: AgentSpan) -> u64 {
+    if s.end_ms >= s.start_ms { s.end_ms - s.start_ms } else { 0u64 }
+}
+
+pub fn AgentSpan.total_tokens(s: AgentSpan) -> u64 {
+    s.prompt_tok.wrapping_add(s.completion_tok)
+}
+
+@derive(Eq, Show)
+pub struct CriticalPath {
+    pub total_ms: u64
+    pub spans: Vec<u32>
+}
+
+@derive(Copy, Eq, Show)
+pub struct SpanNodeLayout {
+    pub span_id: u32
+    pub col: u32
+    pub row: u32
+    pub rect: bm_layout.Rect
+    pub color: bm_theme.Rgba
+    pub on_critical_path: bool
+}
+
+pub struct DagLayout {
+    pub nodes: Vec<SpanNodeLayout>
+    pub bounds: bm_layout.Rect
+    pub max_depth: u32
+    pub max_lane: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct GanttBar {
+    pub span_id: u32
+    pub lane: u32
+    pub start_ms: u64
+    pub end_ms: u64
+    pub rect: bm_layout.Rect
+    pub color: bm_theme.Rgba
+    pub on_critical_path: bool
+}
+
+pub struct GanttLayout {
+    pub bars: Vec<GanttBar>
+    pub bounds: bm_layout.Rect
+    pub origin_ms: u64
+    pub window_ms: u64
+    pub zoom: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct TelemetrySnapshot {
+    pub total_prompt_tok: i64
+    pub total_completion_tok: i64
+    pub total_tokens: i64
+    pub total_cost_microusd: i64
+    pub active_running: i64
+    pub critical_path_ms: i64
+    pub work_index: i64
+}
+
+pub struct AgentCanvas {
+    pub dag: graph.DiGraph<u32, u64>
+    pub spans: Vec<AgentSpan>
+    pub matcher: fuzzy.Matcher
+    pub signals: bm_signals.ReactiveGraph
+    pub sig_prompt_tok: bm_signals.SignalId
+    pub sig_completion_tok: bm_signals.SignalId
+    pub sig_cost_microusd: bm_signals.SignalId
+    pub sig_running_count: bm_signals.SignalId
+    pub sig_critical_ms: bm_signals.SignalId
+    pub der_total_tokens: bm_signals.DerivedId
+    pub der_work_index: bm_signals.DerivedId
+    pub theme: bm_theme.ThemeTokens
+}
+
+priv fn map_graph_err(e: graph.Error) -> AgentError {
+    match e {
+        graph.Error.Cycle { node } => AgentError.CycleDetected { node: node.raw }
+        graph.Error.InvalidNode { node, .. } => AgentError.InvalidSpan { id: node.raw }
+        graph.Error.CapacityExceeded => AgentError.CapacityExceeded
+        _ => AgentError.GraphFailure
+    }
+}
+
+priv fn map_sig_err(_e: bm_signals.SignalError) -> AgentError {
+    AgentError.SignalFailure
+}
+
+pub fn status_color(theme: bm_theme.ThemeTokens, status: SpanStatus) -> bm_theme.Rgba {
+    match status {
+        SpanStatus.Queued => theme.text_muted
+        SpanStatus.Running => theme.info
+        SpanStatus.Done => theme.success
+        SpanStatus.Failed => theme.danger
+        SpanStatus.Cancelled => theme.warning
+    }
+}
+
+pub fn kind_accent(theme: bm_theme.ThemeTokens, kind: SpanKind) -> bm_theme.Rgba {
+    match kind {
+        SpanKind.Agent => theme.accent
+        SpanKind.ToolCall => theme.info
+        SpanKind.ModelGen => theme.accent_hover
+        SpanKind.Barrier => theme.border_strong
+        SpanKind.Subagent => theme.success
+    }
+}
+
+pub fn AgentCanvas.new(theme: bm_theme.ThemeTokens) -> AgentCanvas fails { AgentError } {
+    AgentCanvas.with_capacity(64u64, 128u64, theme)?
+}
+
+pub fn AgentCanvas.with_capacity(
+    span_cap: u64,
+    edge_cap: u64,
+    theme: bm_theme.ThemeTokens,
+) -> AgentCanvas fails { AgentError } {
+    let signals = bm_signals.ReactiveGraph.with_capacity(32u64, 64u64, 16u64, 64u64)
+    let sig_prompt = try { signals.create_signal(0)? } catch { e => fail map_sig_err(e) }
+    let sig_comp = try { signals.create_signal(0)? } catch { e => fail map_sig_err(e) }
+    let sig_cost = try { signals.create_signal(0)? } catch { e => fail map_sig_err(e) }
+    let sig_running = try { signals.create_signal(0)? } catch { e => fail map_sig_err(e) }
+    let sig_crit = try { signals.create_signal(0)? } catch { e => fail map_sig_err(e) }
+    let der_total = try { signals.create_derived_sum(sig_prompt.raw, sig_comp.raw)? } catch { e => fail map_sig_err(e) }
+    let der_work = try { signals.create_derived_sum3(der_total.raw, sig_cost.raw, sig_crit.raw)? } catch { e => fail map_sig_err(e) }
+    AgentCanvas {
+        dag: graph.DiGraph.with_capacity<u32, u64>(span_cap, edge_cap),
+        spans: Vec.with_capacity<AgentSpan>(span_cap),
+        matcher: fuzzy.Matcher.new(fuzzy.CaseMode.Smart),
+        signals,
+        sig_prompt_tok: sig_prompt,
+        sig_completion_tok: sig_comp,
+        sig_cost_microusd: sig_cost,
+        sig_running_count: sig_running,
+        sig_critical_ms: sig_crit,
+        der_total_tokens: der_total,
+        der_work_index: der_work,
+        theme: bm_theme.ThemeTokens.copy_tokens(theme),
+    }
+}
+
+pub fn AgentCanvas.span_count(c: AgentCanvas) -> u64 {
+    c.spans.len()
+}
+
+pub fn AgentCanvas.edge_count(c: AgentCanvas) -> u64 {
+    c.dag.edge_count()
+}
+
+pub fn AgentCanvas.add_span(
+    mut c: AgentCanvas,
+    name: str,
+    kind: SpanKind,
+    status: SpanStatus,
+    lane: u32,
+    prompt_tok: u64,
+    completion_tok: u64,
+    cost_microusd: u64,
+    start_ms: u64,
+    end_ms: u64,
+    parent: Option<u32>,
+) -> u32 fails { AgentError } {
+    let raw_id = c.spans.len()
+    if raw_id >= 4_294_967_295u64 {
+        fail AgentError.CapacityExceeded
+    }
+    let id = raw_id.to_u32()
+    let norm_end = if end_ms < start_ms { start_ms } else { end_ms }
+    let node = try { c.dag.add_node(id)? } catch { e => fail map_graph_err(e) }
+    c.spans.push(AgentSpan {
+        id,
+        node,
+        name: name.clone(),
+        kind,
+        status,
+        lane,
+        prompt_tok,
+        completion_tok,
+        cost_microusd,
+        start_ms,
+        end_ms: norm_end,
+        parent,
+    })
+    match parent {
+        .Some(pid) => {
+            if pid.to_u64() >= raw_id {
+                fail AgentError.InvalidSpan { id: pid }
+            }
+            let pnode = c.spans[pid.to_u64()].node
+            let weight = norm_end - start_ms
+            let _ = try { c.dag.add_edge(pnode, node, weight)? } catch { e => fail map_graph_err(e) }
+        }
+        .None => {}
+    }
+    id
+}
+
+pub fn AgentCanvas.add_dep(
+    mut c: AgentCanvas,
+    from_id: u32,
+    to_id: u32,
+) -> graph.EdgeId fails { AgentError } {
+    let n = c.spans.len()
+    if from_id.to_u64() >= n {
+        fail AgentError.InvalidSpan { id: from_id }
+    }
+    if to_id.to_u64() >= n {
+        fail AgentError.InvalidSpan { id: to_id }
+    }
+    let from_node = c.spans[from_id.to_u64()].node
+    let to_node = c.spans[to_id.to_u64()].node
+    let weight = c.spans[to_id.to_u64()].duration_ms()
+    try { c.dag.add_edge(from_node, to_node, weight)? } catch { e => fail map_graph_err(e) }
+}
+
+pub fn AgentCanvas.set_status(
+    mut c: AgentCanvas,
+    span_id: u32,
+    status: SpanStatus,
+) fails { AgentError } {
+    let idx = span_id.to_u64()
+    if idx >= c.spans.len() {
+        fail AgentError.InvalidSpan { id: span_id }
+    }
+    let s = c.spans[idx]
+    c.spans[idx] = AgentSpan {
+        id: s.id,
+        node: s.node,
+        name: s.name,
+        kind: s.kind,
+        status,
+        lane: s.lane,
+        prompt_tok: s.prompt_tok,
+        completion_tok: s.completion_tok,
+        cost_microusd: s.cost_microusd,
+        start_ms: s.start_ms,
+        end_ms: s.end_ms,
+        parent: s.parent,
+    }
+}
+
+pub fn AgentCanvas.update_metrics(
+    mut c: AgentCanvas,
+    span_id: u32,
+    prompt_tok: u64,
+    completion_tok: u64,
+    cost_microusd: u64,
+    end_ms: u64,
+) fails { AgentError } {
+    let idx = span_id.to_u64()
+    if idx >= c.spans.len() {
+        fail AgentError.InvalidSpan { id: span_id }
+    }
+    let s = c.spans[idx]
+    let norm_end = if end_ms < s.start_ms { s.start_ms } else { end_ms }
+    c.spans[idx] = AgentSpan {
+        id: s.id,
+        node: s.node,
+        name: s.name,
+        kind: s.kind,
+        status: s.status,
+        lane: s.lane,
+        prompt_tok,
+        completion_tok,
+        cost_microusd,
+        start_ms: s.start_ms,
+        end_ms: norm_end,
+        parent: s.parent,
+    }
+}
+
+pub fn AgentCanvas.is_acyclic(c: AgentCanvas) -> bool {
+    c.dag.is_acyclic()
+}
+
+pub fn AgentCanvas.has_cycle(c: AgentCanvas) -> bool {
+    c.dag.is_cyclic()
+}
+
+pub fn AgentCanvas.has_dependency_path(
+    c: AgentCanvas,
+    from_id: u32,
+    to_id: u32,
+) -> bool fails { AgentError } {
+    let n = c.spans.len()
+    if from_id.to_u64() >= n {
+        fail AgentError.InvalidSpan { id: from_id }
+    }
+    if to_id.to_u64() >= n {
+        fail AgentError.InvalidSpan { id: to_id }
+    }
+    try {
+        c.dag.has_path(c.spans[from_id.to_u64()].node, c.spans[to_id.to_u64()].node)?
+    } catch {
+        e => fail map_graph_err(e)
+    }
+}
+
+pub fn AgentCanvas.scc_groups(c: AgentCanvas) -> graph.Components {
+    c.dag.tarjan_scc()
+}
+
+pub fn AgentCanvas.shortest_path_ms(
+    c: AgentCanvas,
+    from_id: u32,
+    to_id: u32,
+) -> Option<graph.PathU64> fails { AgentError } {
+    let n = c.spans.len()
+    if from_id.to_u64() >= n {
+        fail AgentError.InvalidSpan { id: from_id }
+    }
+    if to_id.to_u64() >= n {
+        fail AgentError.InvalidSpan { id: to_id }
+    }
+    try {
+        c.dag.dijkstra_u64_to(c.spans[from_id.to_u64()].node, c.spans[to_id.to_u64()].node)?
+    } catch {
+        e => fail map_graph_err(e)
+    }
+}
+
+pub fn AgentCanvas.toposort_spans(c: AgentCanvas) -> Vec<u32> fails { AgentError } {
+    let order = try { c.dag.toposort()? } catch { e => fail map_graph_err(e) }
+    let out: Vec<u32> = Vec.with_capacity<u32>(order.len())
+    for i in 0u64..order.len() {
+        out.push(order[i].raw)
+    }
+    out
+}
+
+pub fn AgentCanvas.topo_depths(c: AgentCanvas) -> Vec<u32> fails { AgentError } {
+    let n = c.spans.len()
+    let depths: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    if n == 0u64 {
+        return depths
+    }
+    let order = try { c.dag.toposort()? } catch { e => fail map_graph_err(e) }
+    for i in 0u64..order.len() {
+        let u_node = order[i]
+        let u = u_node.raw.to_u64()
+        let next_d = depths[u] + 1u32
+        let nbrs = try { c.dag.neighbors(u_node)? } catch { e => fail map_graph_err(e) }
+        for j in 0u64..nbrs.len() {
+            let v = nbrs[j].raw.to_u64()
+            if next_d > depths[v] {
+                depths[v] = next_d
+            }
+        }
+    }
+    depths
+}
+
+pub fn AgentCanvas.critical_path(c: AgentCanvas) -> CriticalPath fails { AgentError } {
+    let n = c.spans.len()
+    if n == 0u64 {
+        return CriticalPath { total_ms: 0u64, spans: Vec.new<u32>() }
+    }
+    let order = try { c.dag.toposort()? } catch { e => fail map_graph_err(e) }
+    let dist: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let pred: Vec<u32> = Vec.filled<u32>(n, 0xFFFFFFFFu32)
+    for i in 0u64..n {
+        dist[i] = c.spans[i].duration_ms()
+    }
+    let best_node: u64 = 0u64
+    let best_ms: u64 = dist[0u64]
+    for i in 0u64..order.len() {
+        let u_node = order[i]
+        let u = u_node.raw.to_u64()
+        let du = dist[u]
+        if du > best_ms {
+            best_ms = du
+            best_node = u
+        }
+        let nbrs = try { c.dag.neighbors(u_node)? } catch { e => fail map_graph_err(e) }
+        for j in 0u64..nbrs.len() {
+            let v = nbrs[j].raw.to_u64()
+            let cand = du.wrapping_add(c.spans[v].duration_ms())
+            if cand > dist[v] {
+                dist[v] = cand
+                pred[v] = u.to_u32()
+            }
+        }
+    }
+    let path: Vec<u32> = Vec.with_capacity<u32>(8u64)
+    let cur: u32 = best_node.to_u32()
+    let steps: u64 = 0u64
+    while cur != 0xFFFFFFFFu32 && steps <= n {
+        path.push(cur)
+        cur = pred[cur.to_u64()]
+        steps += 1u64
+    }
+    path.reverse()
+    CriticalPath { total_ms: best_ms, spans: path }
+}
+
+priv fn mark_critical_flags(n: u64, crit: CriticalPath) -> Vec<u8> {
+    let flags: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    for i in 0u64..crit.spans.len() {
+        let sid = crit.spans[i].to_u64()
+        if sid < n {
+            flags[sid] = 1u8
+        }
+    }
+    flags
+}
+
+pub fn AgentCanvas.project_dag(
+    c: AgentCanvas,
+    bounds: bm_layout.Rect,
+    node_w: f32,
+    node_h: f32,
+    col_gap: f32,
+    row_gap: f32,
+) -> DagLayout fails { AgentError } {
+    let n = c.spans.len()
+    let inner = bounds.inset(bm_layout.Insets.all(c.theme.space_sm))
+    let nodes: Vec<SpanNodeLayout> = Vec.with_capacity<SpanNodeLayout>(n)
+    if n == 0u64 {
+        return DagLayout { nodes, bounds: inner, max_depth: 0u32, max_lane: 0u32 }
+    }
+    let depths = c.topo_depths()?
+    let crit = c.critical_path()?
+    let on_crit = mark_critical_flags(n, crit)
+    let max_depth: u32 = 0u32
+    let max_lane: u32 = 0u32
+    let nw = bm_layout.maxf(0.0, node_w)
+    let nh = bm_layout.maxf(0.0, node_h)
+    let cg = bm_layout.maxf(0.0, col_gap)
+    let rg = bm_layout.maxf(0.0, row_gap)
+    for i in 0u64..n {
+        let s = c.spans[i]
+        let col = depths[i]
+        let row = s.lane
+        if col > max_depth { max_depth = col }
+        if row > max_lane { max_lane = row }
+        let x = inner.x + col.to_f32() * (nw + cg)
+        let y = inner.y + row.to_f32() * (nh + rg)
+        let rect = bm_layout.Rect.new(x, y, nw, nh)
+        let is_crit = on_crit[i] != 0u8
+        let col_rgba = if is_crit { c.theme.accent } else { status_color(c.theme, s.status) }
+        nodes.push(SpanNodeLayout {
+            span_id: s.id,
+            col,
+            row,
+            rect,
+            color: col_rgba,
+            on_critical_path: is_crit,
+        })
+    }
+    DagLayout { nodes, bounds: inner, max_depth, max_lane }
+}
+
+pub fn AgentCanvas.project_gantt(
+    c: AgentCanvas,
+    bounds: bm_layout.Rect,
+    lane_h: f32,
+    lane_gap: f32,
+    origin_ms: u64,
+    window_ms: u64,
+    zoom: f32,
+) -> GanttLayout fails { AgentError } {
+    let n = c.spans.len()
+    let z = bm_layout.clampf(zoom, 0.1, 64.0)
+    let win = if window_ms == 0u64 { 1u64 } else { window_ms }
+    let bars: Vec<GanttBar> = Vec.with_capacity<GanttBar>(n)
+    if n == 0u64 {
+        return GanttLayout { bars, bounds, origin_ms, window_ms: win, zoom: z }
+    }
+    let crit = c.critical_path()?
+    let on_crit = mark_critical_flags(n, crit)
+    let lh = bm_layout.maxf(0.0, lane_h)
+    let lg = bm_layout.maxf(0.0, lane_gap)
+    let track_w = bm_layout.maxf(0.0, bounds.w) * z
+    let px_per_ms = track_w / win.to_f32()
+    for i in 0u64..n {
+        let s = c.spans[i]
+        let s_end = if s.end_ms >= s.start_ms { s.end_ms } else { s.start_ms }
+        let start_rel: f32 = if s.start_ms >= origin_ms {
+            (s.start_ms - origin_ms).to_f32()
+        } else {
+            0.0 - (origin_ms - s.start_ms).to_f32()
+        }
+        let end_rel: f32 = if s_end >= origin_ms {
+            (s_end - origin_ms).to_f32()
+        } else {
+            0.0 - (origin_ms - s_end).to_f32()
+        }
+        let x0 = bounds.x + start_rel * px_per_ms
+        let x1 = bounds.x + end_rel * px_per_ms
+        let w = bm_layout.maxf(0.0, x1 - x0)
+        let y = bounds.y + s.lane.to_f32() * (lh + lg)
+        let rect = bm_layout.Rect.new(x0, y, w, lh)
+        let is_crit = on_crit[i] != 0u8
+        let col_rgba = if is_crit { c.theme.accent } else { status_color(c.theme, s.status) }
+        bars.push(GanttBar {
+            span_id: s.id,
+            lane: s.lane,
+            start_ms: s.start_ms,
+            end_ms: s_end,
+            rect,
+            color: col_rgba,
+            on_critical_path: is_crit,
+        })
+    }
+    GanttLayout { bars, bounds, origin_ms, window_ms: win, zoom: z }
+}
+
+pub fn AgentCanvas.sync_telemetry(mut c: AgentCanvas) -> TelemetrySnapshot fails { AgentError } {
+    let prompt_sum: i64 = 0
+    let comp_sum: i64 = 0
+    let cost_sum: i64 = 0
+    let running: i64 = 0
+    for i in 0u64..c.spans.len() {
+        let s = c.spans[i]
+        prompt_sum = prompt_sum.wrapping_add(s.prompt_tok.to_i64())
+        comp_sum = comp_sum.wrapping_add(s.completion_tok.to_i64())
+        cost_sum = cost_sum.wrapping_add(s.cost_microusd.to_i64())
+        if s.status == SpanStatus.Running {
+            running += 1
+        }
+    }
+    let crit_ms: i64 = if c.dag.is_acyclic() {
+        c.critical_path()?.total_ms.to_i64()
+    } else {
+        0
+    }
+    let tx = try { c.signals.begin_batch()? } catch { e => fail map_sig_err(e) }
+    let _ = c.signals.set_signal(c.sig_prompt_tok, prompt_sum)
+    let _ = c.signals.set_signal(c.sig_completion_tok, comp_sum)
+    let _ = c.signals.set_signal(c.sig_cost_microusd, cost_sum)
+    let _ = c.signals.set_signal(c.sig_running_count, running)
+    let _ = c.signals.set_signal(c.sig_critical_ms, crit_ms)
+    let _ = try { c.signals.commit_batch(move tx)? } catch { e => fail map_sig_err(e) }
+    c.telemetry()
+}
+
+pub fn AgentCanvas.telemetry(c: AgentCanvas) -> TelemetrySnapshot {
+    TelemetrySnapshot {
+        total_prompt_tok: c.signals.get_signal(c.sig_prompt_tok),
+        total_completion_tok: c.signals.get_signal(c.sig_completion_tok),
+        total_tokens: c.signals.get_derived(c.der_total_tokens),
+        total_cost_microusd: c.signals.get_signal(c.sig_cost_microusd),
+        active_running: c.signals.get_signal(c.sig_running_count),
+        critical_path_ms: c.signals.get_signal(c.sig_critical_ms),
+        work_index: c.signals.get_derived(c.der_work_index),
+    }
+}
+
+pub fn AgentCanvas.filter_spans(
+    mut c: AgentCanvas,
+    query: str,
+    limit: u64,
+) -> Vec<fuzzy.Ranked> {
+    let names: Vec<str> = Vec.with_capacity<str>(c.spans.len())
+    for i in 0u64..c.spans.len() {
+        names.push(c.spans[i].name.clone())
+    }
+    c.matcher.rank_lines(query, names.view_of(), limit, fuzzy.QueryMode.Fuzzy)
+}
+
+pub fn AgentCanvas.filter_span_ids(
+    mut c: AgentCanvas,
+    query: str,
+    limit: u64,
+) -> Vec<u32> {
+    let ranked = c.filter_spans(query, limit)
+    let out: Vec<u32> = Vec.with_capacity<u32>(ranked.len())
+    for i in 0u64..ranked.len() {
+        let idx = ranked[i].index
+        if idx < c.spans.len() {
+            out.push(c.spans[idx].id)
+        }
+    }
+    out
+}
