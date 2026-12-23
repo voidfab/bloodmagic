@@ -2,9 +2,9 @@
 
 Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + Tactile Hardware Console + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
 
-## Workspace Packages (`24` Members)
+## Workspace Packages (`27` Members)
 
-### 16 Core Libraries
+### 17 Core Libraries
 
 | Package | Role | Dependencies |
 | --- | --- | --- |
@@ -24,8 +24,9 @@ Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + State
 | `bm_sound/` | Deterministic 48 kHz stereo 16-bit PCM procedural analog-horror soundtrack synthesizer (`synthesize_soundtrack`, RIFF/WAVE writer `write_wav_file`, frame-locked 60 Hz `EnvelopeTable` for exact audio-visual VU & shader coupling) | Pure Blood (`std.sys.Fs`) |
 | `bm_scene3d/` | Zero-alloc 3D linear algebra, camera & flight-instrument math (`Vec3`, `Vec4`, `Quat`, `Mat4`, `PerspectiveCamera`, `project_point`, `project_segment`, `FdaiGimbal` 3-axis quaternion flight director attitude indicator) | Pure Blood |
 | `bm_camcorder/` | Zero-alloc handheld camcorder kinematics, optics & NightShot shader library (`CamcorderRig` gait/breathing/startle/flashlight springs, `AutoIris` exposure & highlight bloom, `FocusRing` AF hunting & CoC, `CassetteDeck` + `format_timecode_hhmmssff`, composable `MSL_CAMCORDER_LIB`: `bm_cam_barrel_uv`, `bm_cam_nightshot`, `bm_cam_flashlight_cone`, `bm_cam_vhs_glitch`, `bm_cam_osd_frame`) | Pure Blood |
+| `bm_bathysphere/` | Zero-alloc deep-sea marine instrumentation & P7 sonar kinematics (`BathysphereHardware`, `BrassDial`, damped `MarineGauge`, ballast/floodlight toggle state machines, pointer hit-testing) | Pure Blood |
 
-### 8 Flagship Examples
+### 10 Flagship Examples
 
 | Example | Role | Packages Used |
 | --- | --- | --- |
@@ -37,6 +38,8 @@ Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + State
 | `examples/nexus_desktop/` | Full-bleed `1280×760` two-pass Apple Silicon Metal **optical Liquid Glass spatial desktop compositor** (`bm_wm` spring windows, curved refractive glass bezels with tunable IOR/blur, 3 backdrops, 5 GPU looks, live host/git/process telemetry via `NEXUS_REPO_DIR` or `"."`, slash command palette, 60 Hz soak & MP4 export) | `metal`, `bm_core`, `bm_gpu`, `bm_looks`, `bm_glass`, `bm_canvas`, `bm_export`, `bm_audio`, `bm_wm`, `ui` |
 | `examples/signal09/` | Full-bleed `1280×760` two-pass Apple Silicon Metal **1983 subterranean analog-horror interactive hardware console** (`STATION 09 // THE DEAD CARRIER`: `780×540` raymarched tunnel with RGBA16F ping-pong phosphor persistence, curved Trinitron CRT + VHS head-switch tear, dynamic bezel bounce lighting, spinning 10.5" NAB reels, backlit VU meters, knurled dials, Bakelite toggles, branching 4-act narrative, 48 kHz stereo WAV + AAC-muxed 60 fps MP4 export) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_tactile`, `bm_episode`, `bm_sound`, `ui` |
 | `examples/orbital12/` | Full-bleed `1280×760` two-pass Apple Silicon Metal **orbital cupola & FDAI flight-deck simulator** (`ORBITAL 12`: `bm_scene3d` 3D perspective projection + 3-axis `FdaiGimbal`, four-act terminator/occultation/breach/recovery director, 48 kHz stereo aerospace soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4 export) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_scene3d`, `ui` |
+| `examples/frequency04/` | Full-bleed `1280×760` two-pass Apple Silicon Metal **1979 Mariana Trench bathysphere & P7 sonar console** (`FREQUENCY 04 // TRIESTE-IV`: `760×540` abyssal porthole + `280×280` RGBA16F ping-pong P7 sonar persistence, `bm_bathysphere` brass dials & pressure gauges, 4-act branching descent director, 48 kHz stereo sonar soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4 export) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_bathysphere`, `ui` |
+| `examples/stairwell087/` | Full-bleed `1280×760` two-pass Apple Silicon Metal **1985 Hi8 NightShot camcorder & field-deck episode** (`CONTAINMENT FILE 087-B // THE ENDLESS STAIRWELL`: `780×540` RGBA16F ping-pong 3D brutalist concrete stairwell raymarch composing `bm_camcorder.MSL_CAMCORDER_LIB`, `CamcorderRig`/`AutoIris`/`FocusRing`/`CassetteDeck`, transparent Hi8 mini-cassette window with toothed hubs & magnetic ribbon, analog focus distance scale & exposure bar, `bm_canvas` 142.850 MHz lapel-radio oscilloscope, 4 knurled dials, 3 guarded toggles, riveted `KVK-85-IR` brass plate, 48 kHz stereo horror soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4 export) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_scene3d`, `bm_camcorder`, `ui` |
 
 ## Composing Stateful GPU Physics, Optics & Looks
 
@@ -63,12 +66,12 @@ let rc = field.step_and_shade(uniforms, 8u64, mut stats)?
 ## Quick Start
 
 ```sh
-# Check, lint all 23 own packages, and run the entire native test suite
+# Check, lint all 26 own packages, and run the entire native test suite
 blood check
-blood lint bm_core bm_gpu bm_looks bm_glass bm_canvas bm_export bm_audio bm_scene bm_physics bm_wm bm_tactile bm_episode bm_sound bm_scene3d bm_camcorder prism_studio avatar_studio hyperfluid_console aetherium_os photonic_fluid_os nexus_desktop signal09 orbital12
+blood lint bm_core bm_gpu bm_looks bm_glass bm_canvas bm_export bm_audio bm_scene bm_physics bm_wm bm_tactile bm_episode bm_sound bm_scene3d bm_camcorder bm_bathysphere prism_studio avatar_studio hyperfluid_console aetherium_os photonic_fluid_os nexus_desktop signal09 orbital12 frequency04 stairwell087
 BLOOD_NO_VERDICT_CACHE=1 blood test --show-output
 
-# Build all 8 flagship apps
+# Build all 10 flagship apps
 blood build prism_studio.main -o bloodmagic-prism
 blood build avatar_studio.main -o bloodmagic-avatar
 blood build hyperfluid_console.main -o bloodmagic-hyperfluid
@@ -77,6 +80,8 @@ blood build photonic_fluid_os.main -o bloodmagic-fluid
 blood build nexus_desktop.main -o bloodmagic-nexus
 blood build signal09.main -o bloodmagic-signal09
 blood build orbital12.main -o bloodmagic-orbital12
+blood build frequency04.main -o bloodmagic-frequency04
+blood build stairwell087.main -o bloodmagic-stairwell087
 
 # Interactive launch (set NEXUS_REPO_DIR to monitor any git repo in nexus_desktop; defaults to ".")
 ./bloodmagic-prism
@@ -91,25 +96,32 @@ NEXUS_REPO_DIR=. ./bloodmagic-nexus
 ./bloodmagic-fluid --sim vortex --look hdr --soak-frames 120
 ./bloodmagic-nexus --soak-frames 120
 ./bloodmagic-signal09 --soak-frames 120
+./bloodmagic-stairwell087 --soak-frames 120
 
-# Zero-PNG-disk 60 fps H.264 MP4 stream via bm_export.Mp4Pipe (with 48 kHz AAC audio in signal09)
+# Zero-PNG-disk 60 fps H.264 MP4 stream via bm_export.Mp4Pipe (with 48 kHz AAC audio in signal09/stairwell087)
 ./bloodmagic-fluid --sim vortex --look hdr --export-mp4 bloodmagic-fluid.mp4 --frames 120
 ./bloodmagic-nexus --export-mp4 bloodmagic-nexus.mp4 --frames 180
 ./bloodmagic-signal09 --export-mp4 bloodmagic-signal09.mp4 --frames 1440
+./bloodmagic-stairwell087 --export-mp4 file-087b-stairwell.mp4 --frames 1440
 
 # Headless Retina 2x PNG captures
 ./bloodmagic-fluid --sim vortex --look hdr --frames 60 --screenshot bloodmagic-fluid-vortex.png
 ./bloodmagic-nexus --layout spatial --backdrop grid --screenshot bloodmagic-nexus-spatial.png
 ./bloodmagic-signal09 --time 8.4 --screenshot signal09-act2-carrier.png
+./bloodmagic-stairwell087 --time 14.8 --screenshot stairwell087-act3.png
 
 # Wrap any built binary into a double-clickable, ad-hoc signed macOS .app bundle
 ./scripts/package_app.sh ./bloodmagic-signal09 Signal09.app dev.voidfab.bloodmagic.signal09 "Signal 09"
+./scripts/package_app.sh ./bloodmagic-stairwell087 Stairwell087.app dev.voidfab.bloodmagic.stairwell087 "Stairwell 087"
 ./scripts/package_app.sh ./bloodmagic-nexus NexusDesktop.app dev.voidfab.bloodmagic.nexus "Nexus Desktop"
 ```
 
 ## Verified Apple Silicon Receipts (Apple M2 Max)
 
-- **Workspace checks**: `blood check` PASS, `blood lint` **0 findings** across all **23** checked packages (`15` pure/Blood libraries + `8` examples; `metal` FFI crate tested natively), **`87 / 87`** native tests PASS (`0` failed, `0` skipped).
+- **Workspace checks**: `blood check` PASS, `blood lint` **0 findings** across all **26** checked packages (`16` pure/Blood libraries + `10` examples; `metal` FFI crate tested natively), **`98 / 98`** native tests PASS (`0` failed, `0` skipped).
+- **`examples/stairwell087` (`780×540` RGBA16F ping-pong 3D stairwell + NightShot IR + `1280×760` two-pass 1985 Hi8 field-deck chassis)**:
+  - 120-frame 60 Hz soak (`--soak-frames 120`): `wall_ms=2303`, OS CPU **`~2.6%`**, **`1.61 ms`** Pass-1 mean + **`0.60 ms`** Pass-2 mean (**`2.22 ms`** total GPU mean), **`0`** steady-state heap allocs, RSS `27,568 KB` -> `27,696 KB` (`+128 KB` flat)
+  - 24-second `1280×760@60fps` H.264 + `48 kHz` stereo AAC MP4 export (`1,440` frames, `107 MB`): `1.74 ms` Pass-1 mean + `0.63 ms` Pass-2 mean (`25.87 s` wall), ad-hoc signed `Stairwell087.app` (`codesign --verify --deep --strict` PASS).
 - **`examples/signal09` (`780×540` RGBA16F phosphor-persistence raymarch + `1280×760` two-pass machined 1983 console)**:
   - Act II headless Retina 2x capture (`--time 8.4`): **`1.10 ms`** Pass-1 GPU + **`0.38 ms`** Pass-2 GPU (**`1.48 ms`** total GPU, `>670 FPS` headroom)
   - 48 kHz stereo 16-bit PCM WAV (`24 s`, `4.6 MB`) + frame-locked 60 Hz `EnvelopeTable` (`1,440` frames), verified `0` steady-state heap allocs across 12 consecutive two-pass GPU frames.

@@ -1,0 +1,1491 @@
+namespace stairwell087
+
+pub const DECK_W: u64 = 1280u64
+pub const DECK_H: u64 = 760u64
+pub const DECK_PIXELS: u64 = DECK_W * DECK_H
+pub const DECK_BGRA_BYTES: u64 = DECK_PIXELS * 4u64
+
+pub const VF_W: u64 = 780u64
+pub const VF_H: u64 = 540u64
+pub const VF_PIXELS: u64 = VF_W * VF_H
+pub const VF_HDR_BYTES: u64 = VF_PIXELS * 8u64 // RGBA16F ping-pong phosphor/afterimage
+
+pub const UNIFORM_FLOATS: u64 = 64u64
+pub const UNIFORM_BYTES: u64 = UNIFORM_FLOATS * 4u64
+
+@derive(Copy, Eq, Show)
+pub struct CamReceipt {
+    pub pass1_us: u64
+    pub pass2_us: u64
+    pub total_us: u64
+    pub wall_us: u64
+}
+
+pub struct StairwellRenderer {
+    dev: metal.Device
+    queue: metal.Queue
+    lib: metal.Library
+    cache: metal.PipelineCache
+    pass1_pipe: metal.Pipeline
+    pass2_pipe: metal.Pipeline
+    persist_a: metal.Buffer
+    persist_b: metal.Buffer
+    output_buf: metal.Buffer
+    uniform_buf: metal.Buffer
+    staging: std.bytes.Bytes
+    uniform_host: buf<f32>
+    ping: bool
+    pub info: bm_gpu.HardwareInfo
+    pub last_pass1_us: u64
+    pub last_pass2_us: u64
+}
+
+priv const MSL_STAIRWELL087: str = """
+struct CamUniforms {
+    float deck_w;
+    float deck_h;
+    float vf_w;
+    float vf_h;
+    float time_s;
+    float act_index;
+    float landing_num;
+    float descent_steps;
+    float torch_power;
+    float nightshot_mix;
+    float exposure_gain;
+    float highlight_bloom;
+    float ir_power;
+    float focus_dist_m;
+    float blur_coc;
+    float silhouette_presence;
+    float threshold_presence;
+    float iris_spin;
+    float tracking_err;
+    float dropout_burst;
+    float cam_drop_mix;
+    float floor_roll_rad;
+    float snow_mix;
+    float tape_end_cut;
+    float battery_pct;
+    float lapel_rx_level;
+    float rms_l;
+    float rms_r;
+    // Camera 3x3 world basis + gait offset from bm_camcorder.CamcorderRig & bm_scene3d.Quat
+    float cr_x; float cr_y; float cr_z;
+    float cu_x; float cu_y; float cu_z;
+    float cf_x; float cf_y; float cf_z;
+    float bob_y;
+    float sway_x;
+    // Flashlight wrist-lagged aim vector from bm_camcorder.CamcorderRig
+    float fl_x; float fl_y; float fl_z;
+    // Cassette reel angles & pack fill
+    float supply_rad;
+    float takeup_rad;
+    float tape_frac;
+    // 4 Knurled dial angles
+    float dial_a0;
+    float dial_a1;
+    float dial_a2;
+    float dial_a3;
+    // 3 Guarded flip toggles
+    float tog_nightshot;
+    float tog_torch;
+    float tog_lapel_rx;
+    // Status lamps & keys
+    float rec_lamp;
+    float ir_lamp;
+    float rx_lamp;
+    float transport_code;
+    float choice_code;
+    float choice_offered;
+    float persist_reset;
+    float ir_gain_dial;
+    float track_dial;
+    float pad0;
+    float pad1;
+    float pad2;
+};
+
+static inline float h21(float2 p) {
+    p = fract(p * float2(127.34f, 311.71f));
+    p += dot(p, p + 34.53f);
+    return fract(p.x * p.y);
+}
+
+static inline float vnoise(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    float2 u = f * f * (3.0f - 2.0f * f);
+    float a = h21(i);
+    float b = h21(i + float2(1.0f, 0.0f));
+    float c = h21(i + float2(0.0f, 1.0f));
+    float d = h21(i + float2(1.0f, 1.0f));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+static inline float fbm_concrete(float2 p) {
+    float v = 0.0f;
+    float a = 0.50f;
+    for (int i = 0; i < 4; i++) {
+        v += a * vnoise(p);
+        p = p * 2.07f + float2(13.4f, 7.9f);
+        a *= 0.50f;
+    }
+    return v;
+}
+
+static inline float2 rot2(float2 p, float a) {
+    float c = cos(a), s = sin(a);
+    return float2(c * p.x - s * p.y, s * p.x + c * p.y);
+}
+
+static inline float sd_box3(float3 p, float3 b) {
+    float3 q = abs(p) - b;
+    return length(max(q, 0.0f)) + min(max(q.x, max(q.y, q.z)), 0.0f);
+}
+
+static inline float sd_rbox2(float2 p, float2 b, float r) {
+    float2 q = abs(p) - b + float2(r);
+    return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - r;
+}
+
+static inline float sd_seg2(float2 p, float2 a, float2 b) {
+    float2 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6f), 0.0f, 1.0f);
+    return length(pa - ba * h);
+}
+
+static inline float sd_capsule3(float3 p, float3 a, float3 b, float r) {
+    float3 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6f), 0.0f, 1.0f);
+    return length(pa - ba * h) - r;
+}
+
+// Procedural industrial 7-segment stencil digit (0..9) in local box [-0.5, 0.5] x [-0.8, 0.8]
+static inline float stencil_digit(float2 p, int digit) {
+    // Segments: a=top, b=upper-right, c=lower-right, d=bot, e=lower-left, f=upper-left, g=mid
+    const int mask[10] = { 0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F };
+    int m = mask[clamp(digit, 0, 9)];
+    float w = 0.28f;
+    float h = 0.42f;
+    float th = 0.082f;
+    float d = 1e5f;
+    if (m & 0x01) d = min(d, sd_seg2(p, float2(-w, h), float2(w, h)));
+    if (m & 0x02) d = min(d, sd_seg2(p, float2(w, h), float2(w, 0.03f)));
+    if (m & 0x04) d = min(d, sd_seg2(p, float2(w, -0.03f), float2(w, -h)));
+    if (m & 0x08) d = min(d, sd_seg2(p, float2(-w, -h), float2(w, -h)));
+    if (m & 0x10) d = min(d, sd_seg2(p, float2(-w, -0.03f), float2(-w, -h)));
+    if (m & 0x20) d = min(d, sd_seg2(p, float2(-w, h), float2(-w, 0.03f)));
+    if (m & 0x40) d = min(d, sd_seg2(p, float2(-w, 0.0f), float2(w, 0.0f)));
+    return smoothstep(th + 0.025f, th - 0.015f, d);
+}
+
+// 3-digit concrete landing stencil ("014", "042", "001") + industrial rectangular stencil border
+static inline float landing_stencil_mask(float2 uv, int num) {
+    int d0 = (num / 100) % 10;
+    int d1 = (num / 10) % 10;
+    int d2 = num % 10;
+    float dig = 0.0f;
+    dig = max(dig, stencil_digit(uv - float2(-0.84f, 0.0f), d0));
+    dig = max(dig, stencil_digit(uv - float2(0.00f, 0.0f), d1));
+    dig = max(dig, stencil_digit(uv - float2(0.84f, 0.0f), d2));
+    // Industrial stencil frame + top bar
+    float frame_d = abs(sd_rbox2(uv, float2(1.42f, 0.68f), 0.04f));
+    float frame = smoothstep(0.055f, 0.020f, frame_d);
+    float bar = smoothstep(0.045f, 0.015f, sd_seg2(uv, float2(-1.32f, 0.56f), float2(1.32f, 0.56f)));
+    return clamp(max(dig, max(frame * 0.85f, bar * 0.70f)), 0.0f, 1.0f);
+}
+
+struct StairHit {
+    float d;
+    int mat; // 1=concrete, 2=steel rail, 3=step nosing, 4=silhouette, 5=threshold black, 6=iris glow
+};
+
+static inline StairHit min_hit(StairHit a, StairHit b) {
+    return (a.d < b.d) ? a : b;
+}
+
+// Exact Lipschitz-1 signed distance to a descending flight of concrete steps (3-step neighborhood box union).
+// Zero raymarch overstepping artifacts; razor-sharp concrete risers, treads, and safety nosings!
+static inline float sd_exact_flight(float3 p, float x_min, float x_max, float z_start, float z_end, float y_top, float step_len, float step_h, float dir_z) {
+    float z_rel = (dir_z > 0.0f) ? (p.z - z_start) : (z_end - p.z);
+    float max_steps = floor((z_end - z_start) / step_len);
+    float c_idx = clamp(floor(z_rel / step_len), 0.0f, max_steps);
+    float d_best = 1e5f;
+    float cx = 0.5f * (x_min + x_max);
+    float hx = 0.5f * (x_max - x_min);
+    for (int k = -1; k <= 1; k++) {
+        float si = clamp(c_idx + (float)k, 0.0f, max_steps);
+        float z0 = (dir_z > 0.0f) ? (z_start + si * step_len) : (z_end - (si + 1.0f) * step_len);
+        float zc = z0 + 0.5f * step_len;
+        float top_y = y_top - si * step_h;
+        float bot_y = top_y - 1.20f;
+        float yc = 0.5f * (top_y + bot_y);
+        float hy = 0.5f * (top_y - bot_y);
+        float d_b = sd_box3(p - float3(cx, yc, zc), float3(hx, hy, 0.5f * step_len + 0.002f));
+        d_best = min(d_best, d_b);
+    }
+    return d_best;
+}
+
+static inline float sd_exact_nosing(float3 p, float x_min, float x_max, float z_start, float z_end, float y_top, float step_len, float step_h, float dir_z) {
+    float z_rel = (dir_z > 0.0f) ? (p.z - z_start) : (z_end - p.z);
+    float max_steps = floor((z_end - z_start) / step_len);
+    float si = clamp(floor(z_rel / step_len), 0.0f, max_steps);
+    float cx = 0.5f * (x_min + x_max);
+    float hx = 0.5f * (x_max - x_min) - 0.06f;
+    float z_lip = (dir_z > 0.0f) ? (z_start + (si + 1.0f) * step_len - 0.035f) : (z_end - (si + 1.0f) * step_len + 0.035f);
+    float top_y = y_top - si * step_h;
+    return sd_box3(p - float3(cx, top_y - 0.012f, z_lip), float3(hx, 0.016f, 0.036f));
+}
+
+// Act I & Act III: Brutalist Concrete Switchback Stairwell Landing + Descending Flight + Open Shaft
+static inline StairHit map_stairwell_flight(float3 p, constant CamUniforms& u) {
+    StairHit res = { 1e5f, 1 };
+
+    // Outer concrete stairwell shaft walls (x = -2.35 left, x = +2.45 right, z = +7.40 back landing wall)
+    float d_wall_l = p.x + 2.35f;
+    float d_wall_r = 2.45f - p.x;
+    float d_wall_b = 7.40f - p.z;
+    // Sloped concrete underside of upper flight overhead
+    float ceil_y = (p.z < 4.5f) ? (2.55f - 0.34f * p.z) : 1.02f;
+    float d_ceil = ceil_y - p.y;
+    float d_shell = min(min(d_wall_l, d_wall_r), min(d_wall_b, d_ceil));
+    res = min_hit(res, StairHit{ d_shell, 1 });
+
+    // Left-side descending concrete steps (x in [-2.35, 0.30], z in [-0.40, 4.44])
+    float step_len = 0.44f;
+    float step_h = 0.24f;
+    float landing_y = -0.35f - 11.0f * step_h; // -2.99m at landing slab
+    float d_steps = sd_exact_flight(p, -2.35f, 0.30f, -0.40f, 4.44f, -0.35f, step_len, step_h, 1.0f);
+    res = min_hit(res, StairHit{ d_steps, 1 });
+
+    // Safety nosing strip on front lip of every concrete step
+    float d_nose = sd_exact_nosing(p, -2.35f, 0.30f, -0.40f, 4.44f, -0.35f, step_len, step_h, 1.0f);
+    res = min_hit(res, StairHit{ d_nose, 3 });
+
+    // Flat concrete landing slab at bottom of flight (z in [4.42, 7.50], x in [-2.40, 2.50])
+    float d_land = sd_box3(p - float3(0.05f, landing_y - 0.25f, 5.96f), float3(2.45f, 0.25f, 1.54f));
+    res = min_hit(res, StairHit{ d_land, 1 });
+
+    // Lower switchback flight visible plunging down in the right-hand open stairwell shaft (x in [0.46, 2.45])
+    float d_low = sd_exact_flight(p, 0.46f, 2.45f, -0.40f, 4.44f, landing_y - 0.18f, step_len, step_h, -1.0f);
+    res = min_hit(res, StairHit{ d_low, 1 });
+
+    // Concrete center curb stringer separating left flight from right drop-off shaft
+    float z_curb = clamp(p.z, -0.40f, 4.55f);
+    float curb_y = -0.35f - ((z_curb + 0.40f) / 4.95f) * (11.0f * step_h);
+    float d_curb = sd_box3(p - float3(0.34f, curb_y - 0.10f, z_curb), float3(0.09f, 0.24f, 0.28f));
+    res = min_hit(res, StairHit{ d_curb, 1 });
+
+    // Galvanized steel pipe handrails (inner drop-off rail at x=0.34 + outer wall rail at x=-2.18)
+    float3 r0_a = float3(0.34f, 0.56f, -0.40f);
+    float3 r0_b = float3(0.34f, landing_y + 0.96f, 4.65f);
+    float d_rail_in = sd_capsule3(p, r0_a, r0_b, 0.036f);
+    float d_rail_mid = sd_capsule3(p, r0_a - float3(0.0f, 0.38f, 0.0f), r0_b - float3(0.0f, 0.38f, 0.0f), 0.022f);
+    float3 r1_a = float3(-2.18f, 0.56f, -0.40f);
+    float3 r1_b = float3(-2.18f, landing_y + 0.96f, 4.65f);
+    float d_rail_out = sd_capsule3(p, r1_a, r1_b, 0.034f);
+    // Landing safety rail along back edge of open shaft
+    float d_rail_land = sd_capsule3(p, float3(0.34f, landing_y + 0.96f, 4.65f), float3(2.35f, landing_y + 0.96f, 4.65f), 0.036f);
+    float d_rails = min(min(d_rail_in, d_rail_mid), min(d_rail_out, d_rail_land));
+
+    // Vertical steel handrail stanchions along x=0.34 every 1.15m
+    float z_post = clamp(floor((p.z + 0.2f) / 1.15f + 0.5f) * 1.15f - 0.2f, 0.0f, 4.65f);
+    float post_top_y = mix(0.56f, landing_y + 0.96f, clamp((z_post + 0.40f) / 5.05f, 0.0f, 1.0f));
+    float d_post = sd_capsule3(p, float3(0.34f, post_top_y - 0.95f, z_post), float3(0.34f, post_top_y, z_post), 0.026f);
+    res = min_hit(res, StairHit{ min(d_rails, d_post), 2 });
+
+    // Act III: Impossible dark rectangular Meridian threshold + rotating concentric optical iris on back wall (z=7.38)!
+    if (u.threshold_presence > 0.02f) {
+        float3 tp = p - float3(0.62f, landing_y + 1.18f, 7.36f);
+        // Sharp recessed black doorway frame (1.16m wide x 2.24m tall)
+        float d_door = sd_box3(tp, float3(0.58f, 1.12f, 0.08f));
+        res = min_hit(res, StairHit{ d_door, 5 });
+        // Rotating concentric optical iris rings floating slightly forward inside threshold
+        float2 ip = tp.xy;
+        float ir = length(ip);
+        float d_iris_plane = max(abs(tp.z + 0.09f) - 0.022f, ir - 0.48f);
+        if (ir < 0.50f && abs(tp.x) < 0.54f && abs(tp.y) < 1.02f) {
+            res = min_hit(res, StairHit{ d_iris_plane, 6 });
+        }
+    }
+
+    return res;
+}
+
+// Act II: Deep Vertical Concrete Stairwell Abyssal Shaft looking down at pale motionless silhouette
+static inline StairHit map_stairwell_shaft(float3 p, constant CamUniforms& u) {
+    StairHit res = { 1e5f, 1 };
+
+    // Outer concrete shaft walls (4.4m x 4.4m vertical shaft)
+    float d_wx = 2.25f - abs(p.x);
+    float d_wz = 2.25f - abs(p.z);
+    res = min_hit(res, StairHit{ min(d_wx, d_wz), 1 });
+
+    // Repeating switchback concrete landings & stairs every 2.8m vertically down the shaft!
+    float period = 2.8f;
+    float tier = floor(p.y / period);
+    float py = p.y - (tier + 0.5f) * period;
+
+    // Concrete peripheral walkway ring around open central abyss (central hole [-1.05, 1.05]^2)
+    float ring_xy = max(abs(p.x) - 2.25f, abs(p.z) - 2.25f);
+    float hole_xy = 1.02f - max(abs(p.x), abs(p.z));
+    float d_slab = max(max(ring_xy, hole_xy), abs(py + 1.10f) - 0.14f);
+    res = min_hit(res, StairHit{ d_slab, 1 });
+
+    // Inner perimeter concrete balustrade lip + galvanized steel safety rails around the drop-off opening
+    float rail_ring = abs(max(abs(p.x), abs(p.z)) - 1.04f) - 0.032f;
+    float d_rail_top = max(rail_ring, abs(py + 0.22f) - 0.032f);
+    float d_rail_mid = max(rail_ring, abs(py + 0.58f) - 0.022f);
+    res = min_hit(res, StairHit{ min(d_rail_top, d_rail_mid), 2 });
+
+    // Corner steel stanchion pipes
+    float2 q_c = abs(p.xz) - float2(1.04f, 1.04f);
+    float d_st = max(length(q_c) - 0.035f, abs(py + 0.66f) - 0.46f);
+    res = min_hit(res, StairHit{ d_st, 2 });
+
+    // Stepped ramps connecting tiers along left/right walls
+    float s_y = py + 0.35f + p.z * 0.26f;
+    float d_ramp = max(abs(p.x + 1.62f) - 0.58f, abs(s_y) - 0.14f);
+    d_ramp = max(d_ramp, abs(p.z) - 1.55f);
+    res = min_hit(res, StairHit{ d_ramp, 1 });
+
+    // Act II: Pale motionless human silhouette standing on lower landing (y = -5.75, x = 0.02, z = 1.24) staring straight up!
+    if (u.silhouette_presence > 0.02f) {
+        float3 sp = p - float3(0.02f, -5.75f, 1.24f);
+        float d_head = length(sp - float3(0.0f, 0.86f, 0.0f)) - 0.19f;
+        float d_neck = sd_capsule3(sp, float3(0.0f, 0.60f, 0.0f), float3(0.0f, 0.72f, 0.0f), 0.085f);
+        float d_torso = sd_capsule3(sp, float3(0.0f, 0.00f, 0.0f), float3(0.0f, 0.58f, 0.0f), 0.24f);
+        float d_sh_l = sd_capsule3(sp, float3(-0.26f, 0.50f, 0.0f), float3(-0.32f, -0.10f, 0.0f), 0.095f);
+        float d_sh_r = sd_capsule3(sp, float3(0.26f, 0.50f, 0.0f), float3(0.32f, -0.10f, 0.0f), 0.095f);
+        float d_leg_l = sd_capsule3(sp, float3(-0.11f, -0.04f, 0.0f), float3(-0.12f, -0.82f, 0.0f), 0.105f);
+        float d_leg_r = sd_capsule3(sp, float3(0.11f, -0.04f, 0.0f), float3(0.12f, -0.82f, 0.0f), 0.105f);
+        float d_fig = min(min(min(d_head, d_neck), d_torso), min(min(d_sh_l, d_sh_r), min(d_leg_l, d_leg_r)));
+        res = min_hit(res, StairHit{ d_fig, 4 });
+    }
+
+    return res;
+}
+
+// Act IV: Dropped sideways on Landing 001 concrete floor — impossible stairs descending DOWN in BOTH directions!
+static inline StairHit map_stairwell_dropped(float3 p, constant CamUniforms& u) {
+    StairHit res = { 1e5f, 1 };
+
+    // Concrete corridor walls + landing slab camera rests on (y = -0.26)
+    float d_wall_l = p.x + 2.25f;
+    float d_wall_r = 2.25f - p.x;
+    float d_ceil = 2.65f - p.y;
+    float d_floor = sd_box3(p - float3(0.0f, -0.46f, 0.35f), float3(2.30f, 0.20f, 1.25f));
+    res = min_hit(res, StairHit{ min(min(d_wall_l, d_wall_r), min(d_ceil, d_floor)), 1 });
+
+    // Left flight (x in [-2.25, -0.34]): exact concrete steps descending DOWN forward
+    float d_left_down = sd_exact_flight(p, -2.25f, -0.34f, 1.45f, 6.20f, -0.26f, 0.42f, 0.24f, 1.0f);
+    float d_left_nose = sd_exact_nosing(p, -2.25f, -0.34f, 1.45f, 6.20f, -0.26f, 0.42f, 0.24f, 1.0f);
+    res = min_hit(res, StairHit{ d_left_down, 1 });
+    res = min_hit(res, StairHit{ d_left_nose, 3 });
+
+    // Right flight (x in [+0.34, +2.25]): ALSO descending DOWNWARD in the other corridor (impossible twin downward stairs!)
+    float d_right_down = sd_exact_flight(p, 0.34f, 2.25f, 1.45f, 6.20f, -0.26f, 0.42f, 0.24f, 1.0f);
+    float d_right_nose = sd_exact_nosing(p, 0.34f, 2.25f, 1.45f, 6.20f, -0.26f, 0.42f, 0.24f, 1.0f);
+    res = min_hit(res, StairHit{ d_right_down, 1 });
+    res = min_hit(res, StairHit{ d_right_nose, 3 });
+
+    // Central concrete divider pillar with stenciled "001" between the two downward-plunging flights
+    float d_pillar = sd_box3(p - float3(0.0f, 0.48f, 3.10f), float3(0.32f, 1.68f, 0.32f));
+    res = min_hit(res, StairHit{ d_pillar, 1 });
+
+    // Steel pipe handrails diving downward on both left and right sides
+    float d_rl = sd_capsule3(p, float3(-0.36f, 0.42f, 1.50f), float3(-0.36f, -1.95f, 5.75f), 0.032f);
+    float d_rr = sd_capsule3(p, float3(0.36f, 0.42f, 1.50f), float3(0.36f, -1.95f, 5.75f), 0.032f);
+    float d_rl_out = sd_capsule3(p, float3(-2.12f, 0.42f, 1.50f), float3(-2.12f, -1.95f, 5.75f), 0.030f);
+    float d_rr_out = sd_capsule3(p, float3(2.12f, 0.42f, 1.50f), float3(2.12f, -1.95f, 5.75f), 0.030f);
+    res = min_hit(res, StairHit{ min(min(d_rl, d_rr), min(d_rl_out, d_rr_out)), 2 });
+
+    return res;
+}
+
+static inline StairHit map_scene(float3 p, constant CamUniforms& u) {
+    if (u.act_index >= 2.8f) {
+        return map_stairwell_dropped(p, u);
+    } else if (u.act_index >= 0.8f && u.act_index < 1.8f) {
+        return map_stairwell_shaft(p, u);
+    } else {
+        return map_stairwell_flight(p, u);
+    }
+}
+
+static inline float3 calc_normal(float3 p, constant CamUniforms& u) {
+    float2 e = float2(0.0045f, 0.0f);
+    float d = map_scene(p, u).d;
+    return normalize(float3(
+        map_scene(p + e.xyy, u).d - d,
+        map_scene(p + e.yxy, u).d - d,
+        map_scene(p + e.yyx, u).d - d
+    ));
+}
+
+// Pass 1: 780x540 Hi8 Viewfinder 3D Architectural Stairwell + bm_camcorder NightShot/Flashlight/VHS/OSD
+kernel void render_viewfinder(
+    constant CamUniforms& u [[buffer(0)]],
+    device const half4* persist_prev [[buffer(1)]],
+    device half4* persist_next [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint W = (uint)u.vf_w;
+    uint H = (uint)u.vf_h;
+    if (gid.x >= W || gid.y >= H) return;
+
+    float2 uv_raw = (float2(gid) + 0.5f) / float2(u.vf_w, u.vf_h) * 2.0f - 1.0f;
+    uv_raw.y = -uv_raw.y; // +Y up for bm_camcorder MSL helpers
+
+    // Apply Hi8 tracking glitch + wide-angle barrel distortion from bm_camcorder.MSL_CAMCORDER_LIB!
+    float eff_track = clamp(u.tracking_err + u.track_dial * 0.42f + u.dropout_burst * 0.55f, 0.0f, 1.0f);
+    float2 uv_gl = bm_cam_vhs_glitch(uv_raw, u.time_s, eff_track);
+    float2 uv_b = bm_cam_barrel_uv(uv_gl, 0.14f);
+
+    float aspect = u.vf_w / u.vf_h;
+    float2 p_scr = float2(uv_b.x * aspect, uv_b.y);
+
+    // Camera basis from bm_camcorder.CamcorderRig + bm_scene3d.Quat
+    float3 cam_r = normalize(float3(u.cr_x, u.cr_y, u.cr_z));
+    float3 cam_u = normalize(float3(u.cu_x, u.cu_y, u.cu_z));
+    float3 cam_f = normalize(float3(u.cf_x, u.cf_y, u.cf_z));
+    float3 flash_dir = normalize(float3(u.fl_x, u.fl_y, u.fl_z));
+
+    // Act-specific camera position in the architectural concrete stairwell
+    float3 ro = float3(0.0f);
+    if (u.act_index < 0.8f) {
+        // Act I: Steady descent down concrete switchback flight framing crisp steps, steel rail, open shaft & "014" wall
+        float z_walk = 0.05f + fmod(u.descent_steps * 0.16f, 1.45f);
+        float y_walk = 1.42f - z_walk * 0.50f;
+        ro = float3(-0.74f + u.sway_x * 1.1f, y_walk + u.bob_y * 1.3f, z_walk);
+    } else if (u.act_index < 1.8f) {
+        // Act II: Leaning over steel handrail looking straight down the deep stairwell shaft
+        ro = float3(-0.22f + u.sway_x * 1.1f, 0.92f + u.bob_y * 1.0f, -0.52f);
+        // Pitch view steeply downward into the abyssal shaft toward lower landing silhouette
+        float3 shaft_f = normalize(float3(0.06f + u.cr_y * 0.12f, -0.86f, 0.50f));
+        float3 shaft_r = normalize(cross(float3(0.0f, 0.0f, 1.0f), shaft_f));
+        float3 shaft_u = normalize(cross(shaft_f, shaft_r));
+        cam_f = normalize(shaft_f + cam_r * (u.sway_x * 0.6f));
+        cam_r = shaft_r;
+        cam_u = shaft_u;
+        flash_dir = normalize(cam_f + float3(0.02f, -0.02f, 0.0f));
+    } else if (u.act_index < 2.8f) {
+        // Act III: Standing on Landing 014 framing BOTH "014" concrete stencil AND impossible dark threshold + iris!
+        float sprint_z = 3.55f + smoothstep(11.5f, 14.0f, u.time_s) * 0.92f;
+        ro = float3(-0.18f + u.sway_x * 1.6f, -1.62f + u.bob_y * 1.8f, sprint_z);
+    } else {
+        // Act IV: Dropped sideways onto concrete landing floor (38 deg tilt!) showing twin downward stairs
+        ro = float3(-0.04f, 0.28f, 0.25f);
+    }
+
+    float3 rd = normalize(cam_f * 1.28f + cam_r * p_scr.x + cam_u * p_scr.y);
+
+    // Raymarch concrete stairwell architecture (max 76 steps, crisp normal + shadow)
+    float t_hit = 0.0f;
+    int hit_mat = 0;
+    float max_d = 20.0f;
+    for (int i = 0; i < 76; i++) {
+        float3 pos = ro + rd * t_hit;
+        StairHit h = map_scene(pos, u);
+        if (h.d < 0.0045f) {
+            hit_mat = h.mat;
+            break;
+        }
+        t_hit += max(h.d * 0.88f, 0.012f);
+        if (t_hit > max_d) break;
+    }
+
+    float3 hdr = float3(0.003f, 0.004f, 0.005f);
+    if (hit_mat > 0) {
+        float3 pos = ro + rd * t_hit;
+        float3 n = calc_normal(pos, u);
+
+        // Brutalist poured-concrete albedo with formwork seams, damp seepage & tie-holes
+        float2 wall_uv = (abs(n.z) > 0.6f) ? pos.xy : ((abs(n.x) > 0.6f) ? pos.zy : pos.xz);
+        float c_grain = fbm_concrete(wall_uv * 2.4f);
+        float seam_h = smoothstep(0.025f, 0.006f, abs(fract(wall_uv.y * 0.65f) - 0.5f));
+        float seam_v = smoothstep(0.025f, 0.006f, abs(fract(wall_uv.x * 0.55f) - 0.5f));
+        float damp = smoothstep(0.45f, 0.78f, fbm_concrete(wall_uv * float2(1.1f, 0.32f) + float2(3.1f, 0.0f)));
+        float3 concrete_col = mix(float3(0.28f, 0.27f, 0.25f), float3(0.16f, 0.16f, 0.15f), c_grain * 0.65f + damp * 0.35f);
+        concrete_col *= (1.0f - 0.28f * max(seam_h, seam_v));
+
+        // Painted industrial landing stencil on back concrete wall (Act I: 014, Act III: 014, Act II: 042, Act IV: 001)
+        float stencil = 0.0f;
+        if (hit_mat == 1) {
+            if (u.act_index < 0.8f && abs(pos.z - 7.40f) < 0.08f) {
+                float2 suv = (pos.xy - float2(-0.78f, -1.42f)) * float2(1.45f, 1.45f);
+                if (abs(suv.x) < 1.65f && abs(suv.y) < 0.88f) {
+                    stencil = landing_stencil_mask(suv, 14);
+                }
+            } else if (u.act_index >= 0.8f && u.act_index < 1.8f && abs(pos.z - 2.25f) < 0.08f) {
+                float2 suv = (pos.xy - float2(0.0f, -2.05f)) * float2(1.18f, 1.18f);
+                if (abs(suv.x) < 1.65f && abs(suv.y) < 0.88f) {
+                    stencil = landing_stencil_mask(suv, 42);
+                }
+            } else if (u.act_index >= 1.8f && u.act_index < 2.8f && abs(pos.z - 7.40f) < 0.08f) {
+                float2 suv = (pos.xy - float2(-0.92f, -1.52f)) * float2(1.95f, 1.95f);
+                if (abs(suv.x) < 1.65f && abs(suv.y) < 0.88f) {
+                    stencil = landing_stencil_mask(suv, 14);
+                }
+            } else if (u.act_index >= 2.8f && abs(pos.z - 2.78f) < 0.08f && abs(pos.x) < 0.33f) {
+                float2 suv = (pos.xy - float2(0.0f, 0.35f)) * float2(5.0f, 5.0f);
+                if (abs(suv.x) < 1.65f && abs(suv.y) < 0.88f) {
+                    stencil = landing_stencil_mask(suv, 1);
+                }
+            }
+        }
+        if (stencil > 0.01f) {
+            float wear = 0.72f + 0.28f * c_grain;
+            float3 paint_col = (u.act_index < 0.8f || u.act_index >= 2.8f)
+                ? float3(0.86f, 0.68f, 0.22f)
+                : float3(0.88f, 0.94f, 0.86f);
+            concrete_col = mix(concrete_col, paint_col * wear, stencil * 0.88f);
+        }
+
+        // Material albedo & roughness selection
+        float3 albedo = concrete_col;
+        float spec_pow = mix(10.0f, 38.0f, damp);
+        float spec_str = mix(0.08f, 0.32f, damp);
+        if (hit_mat == 2) {
+            // Galvanized steel pipe handrail
+            albedo = float3(0.56f, 0.59f, 0.62f);
+            spec_pow = 48.0f;
+            spec_str = 0.68f;
+        } else if (hit_mat == 3) {
+            // Weathered amber-black stair tread safety nosing
+            albedo = float3(0.58f, 0.44f, 0.16f) * (0.75f + 0.25f * c_grain);
+            spec_pow = 18.0f;
+            spec_str = 0.18f;
+        } else if (hit_mat == 4) {
+            // Pale motionless figure on lower landing staring up (high near-IR skin/coat reflectance!)
+            albedo = float3(0.82f, 0.86f, 0.84f);
+            spec_pow = 14.0f;
+            spec_str = 0.22f;
+        } else if (hit_mat == 5) {
+            // Matte void-black Meridian threshold cutout
+            albedo = float3(0.004f, 0.006f, 0.005f);
+            spec_str = 0.0f;
+        }
+
+        // Ambient occlusion proxy from nearby SDF sample
+        float ao = clamp(map_scene(pos + n * 0.16f, u).d / 0.16f, 0.18f, 1.0f);
+
+        // Flashlight beam from bm_camcorder.bm_cam_flashlight_cone() + near-IR illuminator cone!
+        float3 l_vec = normalize(ro - pos);
+        float ndl = max(dot(n, l_vec), 0.0f);
+        float3 h_vec = normalize(l_vec - rd);
+        float spec = pow(max(dot(n, h_vec), 0.0f), spec_pow) * spec_str;
+
+        float3 torch_rgb = float3(0.0f);
+        if (u.torch_power > 0.01f && u.tog_torch > 0.5f) {
+            float cone_rad = (u.act_index >= 2.8f) ? 0.62f : 0.46f;
+            float beam_boost = (u.act_index >= 2.8f) ? 2.65f : 2.25f;
+            float3 beam = bm_cam_flashlight_cone(rd, flash_dir, t_hit * 0.65f, cone_rad, float3(1.26f, 0.98f, 0.68f));
+            torch_rgb = beam * beam_boost * u.torch_power * (0.34f + 0.92f * ndl);
+        }
+
+        // NightShot near-IR camera-mounted LED illuminator
+        float3 ir_rgb = float3(0.0f);
+        if (u.nightshot_mix > 0.01f) {
+            float ir_atten = 1.0f / (1.0f + 0.14f * t_hit + 0.020f * t_hit * t_hit);
+            float ir_beam = bm_cam_flashlight_cone(rd, cam_f, t_hit * 0.62f, 0.58f, float3(0.95f, 1.0f, 0.92f)).g;
+            ir_rgb = float3(0.95f, 1.0f, 0.92f) * (ir_atten * 0.72f + ir_beam * 0.75f) * u.nightshot_mix * u.ir_gain_dial * (0.35f + 0.85f * ndl);
+        }
+
+        // Faint cold concrete shaft ambient bounce from upper stairwell
+        float3 amb = float3(0.030f, 0.034f, 0.042f) * (0.5f + 0.5f * n.y);
+        if (u.nightshot_mix > 0.01f) {
+            amb += float3(0.032f, 0.044f, 0.036f) * u.nightshot_mix;
+        }
+
+        if (hit_mat == 5) {
+            // Absolute pitch-black impossible Meridian threshold doorway with razor-crisp rim!
+            hdr = float3(0.0005f, 0.0012f, 0.0008f);
+        } else {
+            hdr = albedo * (amb + torch_rgb + ir_rgb) * ao + (torch_rgb + ir_rgb) * spec;
+        }
+
+        // Damp concrete landing puddle reflection sheen
+        if (hit_mat == 1 && n.y > 0.85f && damp > 0.55f) {
+            float puddle = smoothstep(0.55f, 0.76f, damp);
+            hdr += (torch_rgb + ir_rgb) * puddle * 0.34f * pow(max(1.0f - abs(dot(n, rd)), 0.0f), 2.0f);
+        }
+
+        // Act II pale silhouette eerie eye-shine glint in NightShot IR!
+        if (hit_mat == 4) {
+            float3 head_c = float3(0.02f, -4.89f, 1.24f);
+            float3 hp = pos - head_c;
+            float eye_l = exp(-length(hp.xz - float2(-0.06f, -0.14f)) * 36.0f);
+            float eye_r = exp(-length(hp.xz - float2(0.06f, -0.14f)) * 36.0f);
+            float face_glow = smoothstep(0.28f, 0.04f, length(hp)) * 0.65f;
+            float coat_glow = smoothstep(0.55f, 0.0f, length(pos.xz - float2(0.02f, 1.24f))) * 0.32f;
+            hdr += float3(0.92f, 1.0f, 0.94f) * (face_glow + coat_glow + (eye_l + eye_r) * 2.20f) * u.silhouette_presence;
+        }
+
+        // Act III: Meridian Archive rotating concentric optical iris glowing inside the dark threshold!
+        if (hit_mat == 6) {
+            float2 ip = pos.xy - float2(0.62f, -2.99f + 1.18f);
+            float r = length(ip);
+            float ang = atan2(ip.y, ip.x);
+            float r1 = smoothstep(0.020f, 0.005f, abs(r - 0.43f));
+            float r2 = smoothstep(0.018f, 0.005f, abs(r - 0.32f));
+            float r3 = smoothstep(0.016f, 0.004f, abs(r - 0.21f));
+            float r4 = smoothstep(0.014f, 0.004f, abs(r - 0.115f));
+            float notch1 = step(0.18f, sin(ang * 8.0f + u.iris_spin * 1.4f));
+            float notch2 = step(0.12f, sin(ang * 12.0f - u.iris_spin * 2.1f));
+            float spoke = smoothstep(0.028f, 0.008f, abs(sin(ang * 6.0f + u.iris_spin * 0.8f))) * smoothstep(0.13f, 0.43f, r) * smoothstep(0.46f, 0.42f, r);
+            float pupil = smoothstep(0.100f, 0.060f, r);
+            float iris_lum = (r1 * (0.55f + 0.45f * notch1) + r2 * (0.50f + 0.50f * notch2) + r3 * 0.94f + r4 * 0.88f + spoke * 0.45f);
+            float3 iris_col = mix(float3(0.45f, 1.18f, 0.74f), float3(1.18f, 1.35f, 1.22f), r3 + r4);
+            hdr = mix(float3(0.0005f, 0.0012f, 0.0008f), iris_col * (1.05f + 0.25f * sin(u.time_s * 6.0f)), clamp(iris_lum, 0.0f, 1.0f));
+            hdr *= (1.0f - pupil * 0.98f);
+        }
+    }
+
+    // Distance atmospheric concrete-shaft fog (skip fog on pitch-black Meridian threshold so doorway stays razor stark!)
+    if (hit_mat != 5 && hit_mat != 6) {
+        float fog = 1.0f - exp(-t_hit * (u.act_index >= 0.8f && u.act_index < 1.8f ? 0.088f : 0.105f));
+        float3 fog_col = mix(float3(0.008f, 0.009f, 0.011f), float3(0.016f, 0.038f, 0.025f), u.nightshot_mix);
+        hdr = mix(hdr, fog_col, clamp(fog, 0.0f, 0.90f));
+    }
+
+    // Delicate circular floating dust motes catching the flashlight / IR cone (zero blocky noise!)
+    float2 dust_grid = p_scr * 9.5f + float2(u.time_s * 0.16f, -u.time_s * 0.24f);
+    float2 d_cell = floor(dust_grid);
+    float2 d_f = fract(dust_grid);
+    float2 d_pos = float2(h21(d_cell), h21(d_cell + 19.7f)) * 0.68f + 0.16f;
+    float mote_r = mix(0.022f, 0.055f, h21(d_cell + 43.1f));
+    float mote_vis = step(0.68f, h21(d_cell + 71.3f));
+    float mote = smoothstep(mote_r, mote_r * 0.2f, length(d_f - d_pos)) * mote_vis;
+    float beam_dust = max(u.torch_power * u.tog_torch, u.nightshot_mix * 0.30f) * exp(-dot(p_scr, p_scr) * 1.45f);
+    hdr += float3(1.0f, 0.88f, 0.64f) * mote * beam_dust * 0.72f;
+
+    // Apply AutoIris exposure gain & emerald-white highlight blowout flare from bm_camcorder.AutoIris!
+    hdr *= clamp(u.exposure_gain * 0.86f, 0.35f, 3.8f);
+    hdr += float3(0.45f, 0.85f, 0.62f) * u.highlight_bloom * 0.78f;
+
+    // Apply bm_camcorder.bm_cam_nightshot() when NightShot IR is engaged!
+    float3 color = hdr / (1.0f + hdr * 0.78f);
+    if (u.nightshot_mix > 0.01f) {
+        float grain = 0.09f + 0.12f * u.tracking_err + 0.06f * u.highlight_bloom;
+        float3 ns = bm_cam_nightshot(hdr, uv_b, u.time_s, grain, u.ir_power * u.ir_gain_dial);
+        color = mix(color, ns, u.nightshot_mix);
+    } else {
+        // Warm 1985 Hi8 CCD slight grain & barrel vignette in torch mode
+        float r2 = dot(uv_b, uv_b);
+        float vig = clamp(1.0f - 0.30f * r2 - 0.08f * r2 * r2, 0.22f, 1.0f);
+        float n_ccd = bm_cam_hash12(floor((uv_b * 0.5f + 0.5f) * float2(480.0f, 270.0f)) + floor(u.time_s * 30.0f) * 19.0f);
+        color = color * vig + (n_ccd - 0.5f) * 0.025f;
+    }
+
+    // Apply FocusRing blur_coc subtle optical softness & Hi8 chroma phase shift / head-switch snow!
+    color = bm_cam_vhs_chroma_shift(clamp(color, 0.0f, 1.0f), uv_gl, u.time_s, eff_track);
+
+    // Ping-pong RGBA16F phosphor/Vidicon afterimage persistence (plus FocusRing CoC smear)
+    uint idx = gid.y * W + gid.x;
+    float3 prev = float3(persist_prev[idx].rgb);
+    float persist_k = (u.persist_reset > 0.5f) ? 0.0f : clamp(0.18f + 0.22f * u.nightshot_mix + 0.28f * u.blur_coc, 0.0f, 0.62f);
+    float3 final_rgb = mix(color, max(color, prev * 0.94f), persist_k);
+
+    // Act IV Hi8 magnetic tape snow static takeover & tape-end blackout
+    if (u.snow_mix > 0.01f) {
+        float tq = floor(u.time_s * 60.0f);
+        float sn = bm_cam_hash12(floor(float2(gid) * 0.5f) + float2(tq * 17.0f, tq * 29.0f));
+        float bar = smoothstep(0.14f, 0.0f, abs(fract(uv_raw.y * 0.4f + u.time_s * 0.55f) - 0.5f));
+        float3 snow_c = float3(sn * 0.55f + bar * 0.18f) * float3(0.86f, 0.94f, 0.90f);
+        final_rgb = mix(final_rgb, snow_c, clamp(u.snow_mix * 0.82f, 0.0f, 0.85f));
+    }
+    if (u.tape_end_cut > 0.01f) {
+        final_rgb *= (1.0f - u.tape_end_cut * 0.94f);
+    }
+
+    // Viewfinder OSD brackets, center crosshair & blinking REC tally from bm_camcorder.bm_cam_osd_frame()!
+    if (u.tape_end_cut < 0.85f) {
+        float4 osd = bm_cam_osd_frame(uv_raw, u.rec_lamp, u.nightshot_mix);
+        final_rgb = mix(final_rgb, osd.rgb, osd.a);
+
+        // Flickering low-battery outline icon in upper-right when battery < 15% (Act IV!)
+        if (u.battery_pct < 15.0f) {
+            float blink = step(0.45f, fract(u.time_s * 2.6f));
+            float2 bp = uv_raw - float2(0.76f, 0.74f);
+            float d_bat = abs(sd_rbox2(bp, float2(0.048f, 0.026f), 0.004f));
+            float d_nub = sd_rbox2(bp - float2(0.056f, 0.0f), float2(0.008f, 0.012f), 0.002f);
+            float bat_m = max(smoothstep(0.007f, 0.002f, d_bat), smoothstep(0.004f, 0.0f, d_nub));
+            final_rgb = mix(final_rgb, float3(1.0f, 0.24f, 0.16f), bat_m * blink * 0.92f);
+        }
+    }
+
+    persist_next[idx] = half4(half3(clamp(final_rgb, 0.0f, 1.5f)), half(1.0f));
+}
+
+// =================================================================================================
+// Pass 2: 1280x760 Physical 1985 Hi8 Field-Monitor & Camcorder Deck Chassis (ZERO pill buttons!)
+// =================================================================================================
+
+static inline float3 draw_screw(float3 base, float2 p, float2 c, float r, float volt) {
+    float2 q = p - c;
+    float d = length(q);
+    if (d > r + 2.0f) return base;
+    float rim = smoothstep(r + 1.0f, r - 0.5f, d);
+    float shade = clamp(0.55f - (q.y / r) * 0.35f - (q.x / r) * 0.22f, 0.18f, 0.98f);
+    float3 head = float3(0.28f, 0.30f, 0.32f) * shade * volt;
+    float2 sq = rot2(q, 0.62f);
+    float slot = smoothstep(1.1f, 0.3f, abs(sq.y)) * step(abs(sq.x), r * 0.72f);
+    head = mix(head, float3(0.05f, 0.05f, 0.06f), slot * 0.88f);
+    return mix(base, head, rim);
+}
+
+static inline float3 draw_brass_rivet(float3 base, float2 p, float2 c, float r, float volt) {
+    float2 q = p - c;
+    float d = length(q);
+    if (d > r + 1.5f) return base;
+    float rim = smoothstep(r + 0.8f, r - 0.4f, d);
+    float shade = clamp(0.65f - (q.y / r) * 0.38f - (q.x / r) * 0.25f, 0.25f, 1.15f);
+    float3 brass = float3(0.76f, 0.60f, 0.30f) * shade * max(volt, 0.32f);
+    return mix(base, brass, rim);
+}
+
+static inline float3 draw_jewel_lamp(float3 base, float2 p, float2 c, float r, float3 col_on, float intensity, float volt) {
+    float2 q = p - c;
+    float d = length(q);
+    if (d > r + 7.0f) return base;
+    float3 col = base;
+    if (intensity > 0.10f) {
+        col += col_on * exp(-max(d - r, 0.0f) * 0.42f) * intensity * 0.36f;
+    }
+    if (d < r + 1.8f) {
+        col = mix(col, float3(0.18f, 0.19f, 0.21f) * volt, smoothstep(r + 1.8f, r + 0.4f, d));
+    }
+    if (d < r) {
+        float hl = exp(-length(q - float2(-r * 0.32f, -r * 0.35f)) * 0.65f);
+        float3 off_c = col_on * 0.14f + float3(0.05f);
+        float3 on_c = col_on * (0.58f + 0.65f * hl) + float3(0.32f) * hl;
+        col = mix(col, mix(off_c, on_c, clamp(intensity, 0.0f, 1.0f)), smoothstep(r, r - 0.8f, d));
+    }
+    return col;
+}
+
+static inline float3 draw_panel_box(float3 base, float2 p, float2 center, float2 half_sz, float r, float volt, float3 tint) {
+    float2 q = p - center;
+    float d = sd_rbox2(q, half_sz, r);
+    if (d > 3.5f) return base;
+    float3 col = base;
+    float bevel = smoothstep(2.2f, 0.0f, d);
+    col = mix(col, float3(0.030f, 0.033f, 0.036f), bevel);
+    if (d < 0.0f) {
+        float brush = vnoise(float2(p.x * 0.08f, p.y * 0.62f)) * 0.015f;
+        float top_hl = smoothstep(-half_sz.y + 4.0f, -half_sz.y + 0.5f, q.y) * 0.055f;
+        float3 face = (float3(0.102f, 0.108f, 0.114f) + tint + brush + top_hl) * max(volt, 0.22f);
+        col = mix(col, face, smoothstep(0.4f, -1.0f, d));
+    }
+    return col;
+}
+
+// Module A: Transparent Hi8 Mini-Cassette Window with two turning white toothed tape hubs & magnetic tape ribbon!
+static inline float3 draw_hi8_cassette_window(float3 base, float2 p, constant CamUniforms& u, float volt) {
+    float2 win_c = float2(1040.0f, 148.0f);
+    float2 win_h = float2(204.0f, 68.0f);
+    float2 q = p - win_c;
+    float d_win = sd_rbox2(q, win_h, 4.0f);
+    if (d_win > 3.5f) return base;
+
+    float3 col = mix(base, float3(0.022f, 0.024f, 0.028f), smoothstep(2.6f, 0.4f, d_win));
+    if (d_win >= 0.0f) return col;
+
+    // Dark recessed smoked-acrylic cassette transport bay interior
+    float3 bay = float3(0.036f, 0.040f, 0.046f) * max(volt, 0.30f);
+
+    // Authentic 1985 Hi8 P6-120 cassette shell centered inside bay
+    float2 shell_h = float2(182.0f, 56.0f);
+    float d_sh = sd_rbox2(q, shell_h, 3.0f);
+    if (d_sh < 0.5f) {
+        float grain = vnoise(p * 0.45f) * 0.014f;
+        float3 shell_c = (float3(0.125f, 0.130f, 0.138f) + grain) * max(volt, 0.32f);
+        // Subtle molded side grip ridges on left/right edges of cassette shell
+        if (abs(q.x) > 158.0f && abs(q.y) < 38.0f) {
+            float ridge = 0.5f + 0.5f * sin(q.y * 1.4f);
+            shell_c *= (0.82f + 0.24f * ridge);
+        }
+        // Aged cream/olive paper cassette label strip along top of shell (q.y in [-50, -32])
+        float d_lbl = sd_rbox2(q - float2(0.0f, -41.0f), float2(142.0f, 9.0f), 1.5f);
+        if (d_lbl < 0.5f) {
+            float3 lbl = float3(0.76f, 0.74f, 0.64f) * max(volt, 0.34f);
+            // Red Hi8 stripe on left of label
+            if (q.x < -94.0f) lbl = float3(0.74f, 0.18f, 0.14f) * max(volt, 0.34f);
+            shell_c = mix(shell_c, lbl, smoothstep(0.5f, -0.5f, d_lbl));
+        }
+
+        // Clear central inspection cutout window showing both tape packs, hubs & tape path (q.y in [-24, 34])
+        float d_cut = sd_rbox2(q - float2(0.0f, 6.0f), float2(148.0f, 30.0f), 4.0f);
+        if (d_cut < 1.2f) {
+            float3 well = float3(0.025f, 0.028f, 0.032f) * max(volt, 0.30f);
+
+            // Supply reel (left, x = -78) & Take-up reel (right, x = +78)
+            float2 c_sup = float2(-78.0f, 2.0f);
+            float2 c_tak = float2(78.0f, 2.0f);
+            float r_hub = 15.5f;
+            float r_pack_sup = mix(36.0f, 22.0f, clamp(u.tape_frac, 0.0f, 1.0f));
+            float r_pack_tak = mix(22.0f, 36.0f, clamp(u.tape_frac, 0.0f, 1.0f));
+
+            // Glossy dark brown-black magnetic tape packs wound around hubs
+            float d_ps = length(q - c_sup);
+            if (d_ps < r_pack_sup && d_ps > r_hub - 1.0f) {
+                float wind = 0.88f + 0.12f * sin(d_ps * 4.2f);
+                float hl = exp(-pow((q.y - c_sup.y + 8.0f) * 0.08f, 2.0f)) * 0.14f;
+                well = (float3(0.11f, 0.082f, 0.068f) * wind + float3(0.16f, 0.12f, 0.10f) * hl) * max(volt, 0.35f);
+            }
+            float d_pt = length(q - c_tak);
+            if (d_pt < r_pack_tak && d_pt > r_hub - 1.0f) {
+                float wind = 0.88f + 0.12f * sin(d_pt * 4.2f);
+                float hl = exp(-pow((q.y - c_tak.y + 8.0f) * 0.08f, 2.0f)) * 0.14f;
+                well = (float3(0.11f, 0.082f, 0.068f) * wind + float3(0.16f, 0.12f, 0.10f) * hl) * max(volt, 0.35f);
+            }
+
+            // Visible glossy magnetic tape ribbon routed across bottom stainless guide rollers!
+            float2 g_l = float2(-128.0f, 26.0f);
+            float2 g_r = float2(128.0f, 26.0f);
+            float2 tan_l = c_sup + float2(-r_pack_sup * 0.86f, r_pack_sup * 0.50f);
+            float2 tan_r = c_tak + float2(r_pack_tak * 0.86f, r_pack_tak * 0.50f);
+            float d_rib = min(sd_seg2(q, tan_l, g_l), min(sd_seg2(q, g_l, g_r), sd_seg2(q, g_r, tan_r)));
+            if (d_rib < 2.8f) {
+                float sheen = 0.72f + 0.28f * sin(q.x * 0.08f + u.time_s * 6.0f);
+                float3 ribbon_c = float3(0.28f, 0.19f, 0.14f) * sheen * max(volt, 0.40f);
+                well = mix(well, ribbon_c, smoothstep(2.6f, 1.2f, d_rib));
+            }
+            // Stainless steel tape-guide rollers
+            float d_gl = length(q - g_l);
+            float d_gr = length(q - g_r);
+            if (d_gl < 6.0f) well = mix(well, float3(0.68f, 0.72f, 0.76f) * max(volt, 0.35f), smoothstep(6.0f, 4.8f, d_gl));
+            if (d_gr < 6.0f) well = mix(well, float3(0.68f, 0.72f, 0.76f) * max(volt, 0.35f), smoothstep(6.0f, 4.8f, d_gr));
+
+            // Two turning white toothed Hi8 tape hubs (6 crisp radial teeth each!)
+            for (int h_i = 0; h_i < 2; h_i++) {
+                float2 hc = (h_i == 0) ? c_sup : c_tak;
+                float h_ang = (h_i == 0) ? u.supply_rad : u.takeup_rad;
+                float2 hq = q - hc;
+                float hd = length(hq);
+                if (hd < r_hub + 1.2f) {
+                    float ha = atan2(hq.y, hq.x) - h_ang;
+                    // Outer white flanged nylon rim
+                    float3 hub_c = float3(0.86f, 0.86f, 0.82f) * (0.82f - 0.14f * (hq.y / r_hub)) * max(volt, 0.38f);
+                    // Inner dark spindle hole with 6 protruding white gear teeth
+                    float tooth = smoothstep(0.32f, 0.12f, abs(sin(ha * 3.0f)));
+                    float r_bore = mix(9.6f, 5.4f, tooth);
+                    if (hd < r_bore) {
+                        hub_c = float3(0.05f, 0.055f, 0.062f);
+                    }
+                    // Tiny metallic drive pin at exact center
+                    if (hd < 2.6f) {
+                        hub_c = float3(0.45f, 0.48f, 0.52f) * max(volt, 0.35f);
+                    }
+                    well = mix(well, hub_c, smoothstep(r_hub + 0.8f, r_hub - 0.5f, hd));
+                }
+            }
+
+            // Center tape-guide calibration window ticks between reels
+            if (abs(q.x) < 28.0f && abs(q.y - 2.0f) < 12.0f) {
+                float tick = smoothstep(0.9f, 0.2f, abs(fract((q.x + 28.0f) / 7.0f) - 0.5f) * 7.0f);
+                well = mix(well, float3(0.55f, 0.58f, 0.52f) * max(volt, 0.32f), tick * 0.45f);
+            }
+
+            shell_c = mix(shell_c, well, smoothstep(1.0f, -0.4f, d_cut));
+        }
+        bay = mix(bay, shell_c, smoothstep(0.5f, -0.5f, d_sh));
+    }
+
+    // Diagonal transparent smoked-acrylic cover glare reflection across cassette door
+    float glare = smoothstep(26.0f, 0.0f, abs((q.x * 0.52f + q.y) - 24.0f)) * 0.09f;
+    float glare2 = smoothstep(12.0f, 0.0f, abs((q.x * 0.52f + q.y) + 58.0f)) * 0.05f;
+    bay += float3(0.75f, 0.84f, 0.80f) * (glare + glare2) * max(volt, 0.30f);
+    // Subtle phosphor bounce from NightShot mode onto acrylic window
+    bay += float3(0.02f, 0.08f, 0.045f) * u.nightshot_mix * (1.0f - u.tape_end_cut);
+
+    return mix(col, bay, smoothstep(0.4f, -0.8f, d_win));
+}
+
+// Module B: Analog Focus Distance Scale (0.5m - 2m - 5m - inf) & Auto-Iris Exposure Needle Bar
+static inline float3 draw_focus_and_iris_meters(float3 base, float2 p, constant CamUniforms& u, float volt) {
+    float3 col = base;
+
+    // 1. Focus Distance Scale Window (center 1040, 297, half 206 x 17)
+    float2 qf = p - float2(1040.0f, 297.0f);
+    float df = sd_rbox2(qf, float2(206.0f, 17.0f), 2.5f);
+    if (df < 2.0f) {
+        col = mix(col, float3(0.03f, 0.032f, 0.036f), smoothstep(2.0f, 0.2f, df));
+        if (df < -0.5f) {
+            // Warm vintage backlit cream-amber analog focus scale
+            float lamp = 0.78f + 0.22f * exp(-pow(qf.x / 170.0f, 2.0f));
+            float3 face = float3(0.84f, 0.79f, 0.64f) * lamp * max(volt, 0.28f);
+            if (u.nightshot_mix > 0.1f) {
+                face = mix(face, float3(0.54f, 0.86f, 0.64f) * lamp * max(volt, 0.28f), u.nightshot_mix * 0.45f);
+            }
+            // Baseline rail & graduation ticks along lower half
+            float rail = smoothstep(1.2f, 0.3f, abs(qf.y - 6.0f));
+            face = mix(face, float3(0.12f, 0.13f, 0.12f), rail * 0.80f);
+            float u_x = clamp((qf.x + 190.0f) / 380.0f, 0.0f, 1.0f);
+            float tick_d = abs(fract(u_x * 20.0f + 0.5f) - 0.5f) * 19.0f;
+            float major = step(0.95f, abs(cos(u_x * 3.1415926f * 4.0f)));
+            float tick_h = mix(5.0f, 9.5f, major);
+            if (qf.y > 6.0f - tick_h && qf.y < 7.0f && abs(qf.x) < 192.0f) {
+                face = mix(face, float3(0.14f, 0.14f, 0.12f), smoothstep(1.1f, 0.3f, tick_d) * 0.85f);
+            }
+            // Logarithmic focus distance mapping: 0.5m -> 0.0, 1.8m -> 0.38, 5m -> 0.72, 12m+ -> 0.96
+            float f_norm = clamp(log2(clamp(u.focus_dist_m, 0.5f, 16.0f) / 0.5f) / 5.0f, 0.02f, 0.98f);
+            float nx = -190.0f + f_norm * 380.0f;
+            float d_nd = sd_seg2(qf, float2(nx, -14.0f), float2(nx, 14.0f));
+            float d_sh = sd_seg2(qf - float2(2.0f, 1.0f), float2(nx, -14.0f), float2(nx, 14.0f));
+            face = mix(face, face * 0.45f, smoothstep(2.4f, 0.8f, d_sh) * 0.65f);
+            face = mix(face, float3(0.94f, 0.18f, 0.12f), smoothstep(2.1f, 0.7f, d_nd));
+            col = mix(col, face, smoothstep(0.4f, -0.6f, df));
+        }
+    }
+
+    // 2. Auto-Iris Exposure Needle Bar (center 1040, 353, half 206 x 14)
+    float2 qi = p - float2(1040.0f, 353.0f);
+    float di = sd_rbox2(qi, float2(206.0f, 14.0f), 2.5f);
+    if (di < 2.0f) {
+        col = mix(col, float3(0.028f, 0.030f, 0.034f), smoothstep(2.0f, 0.2f, di));
+        if (di < -0.5f) {
+            float3 bg = float3(0.042f, 0.048f, 0.044f) * max(volt, 0.30f);
+            float u_x = clamp((qi.x + 194.0f) / 388.0f, 0.0f, 1.0f);
+            float iris_norm = clamp((u.exposure_gain - 0.20f) / 4.80f + u.highlight_bloom * 0.28f, 0.04f, 0.98f);
+            // Segmented backlit bar graph behind moving needle
+            float seg_gap = step(0.18f, fract(u_x * 28.0f));
+            if (abs(qi.y) < 7.0f && abs(qi.x) < 194.0f && u_x <= iris_norm) {
+                float3 bar_c = (u_x > 0.78f) ? float3(0.98f, 0.26f, 0.18f) : ((u_x > 0.52f) ? float3(0.95f, 0.72f, 0.20f) : float3(0.28f, 0.92f, 0.56f));
+                bg = mix(bg, bar_c * (0.68f + 0.32f * max(volt, 0.35f)), seg_gap * 0.86f);
+            }
+            // Crisp white/red moving galvanometer exposure needle
+            float ix = -194.0f + iris_norm * 388.0f;
+            float d_in = sd_seg2(qi, float2(ix, -12.0f), float2(ix, 12.0f));
+            bg = mix(bg, float3(0.98f, 0.96f, 0.90f), smoothstep(2.0f, 0.6f, d_in));
+            col = mix(col, bg, smoothstep(0.4f, -0.6f, di));
+        }
+    }
+
+    // 3. Recessed 142.850 MHz Lapel Radio Oscilloscope Glass Well (center 1040, 405, half 206 x 21)
+    float2 qs = p - float2(1040.0f, 405.0f);
+    float ds = sd_rbox2(qs, float2(206.0f, 21.0f), 2.5f);
+    if (ds < 2.0f) {
+        col = mix(col, float3(0.025f, 0.028f, 0.030f), smoothstep(2.0f, 0.2f, ds));
+        if (ds < -0.5f) {
+            float3 sbg = float3(0.022f, 0.042f, 0.032f) * max(volt, 0.32f);
+            float gr_x = smoothstep(0.8f, 0.2f, abs(fract(qs.x / 34.0f + 0.5f) - 0.5f) * 34.0f);
+            float gr_y = smoothstep(0.8f, 0.2f, abs(qs.y));
+            sbg += float3(0.05f, 0.14f, 0.09f) * max(gr_x * 0.45f, gr_y * 0.65f);
+            col = mix(col, sbg, smoothstep(0.4f, -0.6f, ds));
+        }
+    }
+
+    return col;
+}
+
+static inline float3 draw_knurled_dial(float3 base, float2 p, float2 c, float angle_rad, float volt) {
+    float2 q = p - c;
+    float d = length(q);
+    float r_ticks = 39.0f;
+    float r_skirt = 27.0f;
+    float r_cap = 20.0f;
+    if (d > r_ticks + 3.0f) return base;
+
+    float3 col = base;
+    if (d > r_skirt + 4.0f && d < r_ticks) {
+        float a = atan2(q.x, -q.y);
+        if (abs(a) <= 2.40f) {
+            float step_a = 2.3561945f / 5.0f;
+            float dt = abs(fract(a / step_a + 0.5f) - 0.5f) * step_a * d;
+            if (dt < 0.95f) {
+                col = mix(col, float3(0.76f, 0.78f, 0.74f) * max(volt, 0.30f), 0.85f);
+            }
+        }
+    }
+    float sh = smoothstep(r_skirt + 5.0f, r_skirt - 1.0f, length(q - float2(2.5f, 4.5f)));
+    col = mix(col, col * 0.40f, sh * 0.72f);
+
+    if (d < r_skirt) {
+        float a = atan2(q.y, q.x) - angle_rad;
+        float knurl = 0.5f + 0.5f * cos(a * 32.0f);
+        float light = clamp(0.62f - (q.y / r_skirt) * 0.34f - (q.x / r_skirt) * 0.16f, 0.22f, 1.05f);
+        float3 skirt = float3(0.24f, 0.25f, 0.26f) * (0.72f + 0.34f * knurl) * light * max(volt, 0.28f);
+        col = mix(col, skirt, smoothstep(r_skirt, r_skirt - 1.0f, d));
+    }
+    if (d < r_cap) {
+        float light = clamp(0.56f - (q.y / r_cap) * 0.24f, 0.24f, 0.95f);
+        float3 cap = float3(0.10f, 0.105f, 0.112f) * light * max(volt, 0.28f);
+        float bevel = smoothstep(r_cap - 2.6f, r_cap - 0.4f, d);
+        cap += float3(0.14f, 0.15f, 0.16f) * bevel * max(volt, 0.28f);
+        float2 rq = rot2(q, -angle_rad);
+        float ptr = sd_seg2(rq, float2(0.0f, -3.5f), float2(0.0f, -r_cap + 2.5f));
+        cap = mix(cap, float3(0.96f, 0.94f, 0.86f) * max(volt, 0.35f), smoothstep(1.9f, 0.8f, ptr));
+        col = mix(col, cap, smoothstep(r_cap, r_cap - 1.0f, d));
+    }
+    return col;
+}
+
+static inline float3 draw_guarded_toggle(float3 base, float2 p, float2 c, bool is_on, float volt, float3 stripe_col) {
+    float2 q = p - c;
+    float2 guard_half = float2(26.0f, 37.0f);
+    float d_out = sd_rbox2(q, guard_half, 3.5f);
+    if (d_out > 4.0f) return base;
+
+    float3 col = base;
+    float d_in = sd_rbox2(q, float2(18.0f, 29.0f), 2.0f);
+    if (d_out < 1.0f && d_in > -0.5f) {
+        float stripe = step(0.5f, fract((q.x + q.y) * 0.085f));
+        float3 hazard = mix(float3(0.10f, 0.105f, 0.11f), stripe_col, stripe) * max(volt, 0.28f);
+        col = mix(col, hazard, smoothstep(1.0f, -0.4f, d_out));
+    }
+    if (d_in < 0.5f) {
+        float3 well = float3(0.042f, 0.046f, 0.052f) * max(volt, 0.28f);
+        float d_nut = length(q) - 10.0f;
+        if (d_nut < 1.0f) {
+            float sh = 0.65f - 0.25f * (q.y / 11.0f);
+            well = mix(well, float3(0.34f, 0.35f, 0.37f) * sh * max(volt, 0.28f), smoothstep(1.0f, -0.4f, d_nut));
+        }
+        float tip_y = is_on ? -21.0f : 21.0f;
+        float d_bat = sd_seg2(q, float2(0.0f, 0.0f), float2(0.0f, tip_y));
+        float bat_r = mix(3.8f, 6.2f, clamp(abs(q.y) / 21.0f, 0.0f, 1.0f));
+        float d_sh = sd_seg2(q - float2(3.0f, 3.0f), float2(0.0f, 0.0f), float2(0.0f, tip_y));
+        well = mix(well, well * 0.25f, smoothstep(bat_r + 3.0f, bat_r - 1.0f, d_sh) * 0.7f);
+        if (d_bat < bat_r + 1.0f) {
+            float spec = exp(-pow((q.x + 1.4f) / 2.2f, 2.0f));
+            float3 metal_c = (float3(0.38f, 0.40f, 0.43f) + float3(0.45f, 0.47f, 0.50f) * spec) * max(volt, 0.30f);
+            well = mix(well, metal_c, smoothstep(bat_r + 0.8f, bat_r - 0.6f, d_bat));
+        }
+        col = mix(col, well, smoothstep(0.5f, -0.5f, d_in));
+    }
+    return col;
+}
+
+static inline float3 draw_deck_key(float3 base, float2 p, float2 center, float2 half_sz, float3 accent, float lit, float volt) {
+    float2 q = p - center;
+    float d = sd_rbox2(q, half_sz, 2.5f);
+    if (d > 4.0f) return base;
+    float3 col = mix(base, float3(0.032f, 0.035f, 0.038f), smoothstep(2.4f, 0.2f, d));
+    float d_cap = sd_rbox2(q, half_sz - float2(2.5f, 2.5f), 1.5f);
+    if (d_cap < 0.8f) {
+        float grad = clamp(0.95f - (q.y / (half_sz.y * 2.2f)) * 0.35f, 0.55f, 1.1f);
+        float3 base_cap = float3(0.145f, 0.152f, 0.158f) * grad * max(volt, 0.26f);
+        float3 lit_cap = mix(base_cap, accent * (0.46f + 0.28f * grad), clamp(lit, 0.0f, 1.0f));
+        float edge = smoothstep(-half_sz.y + 6.0f, -half_sz.y + 2.5f, q.y);
+        lit_cap += (float3(0.18f, 0.20f, 0.20f) + accent * lit * 0.25f) * edge * max(volt, 0.28f);
+        if (q.x < -half_sz.x + 8.0f) {
+            lit_cap = mix(lit_cap, accent * (0.35f + 0.75f * lit), 0.88f);
+        }
+        col = mix(col, lit_cap, smoothstep(0.8f, -0.6f, d_cap));
+    }
+    return col;
+}
+
+kernel void render_camcorder_deck(
+    constant CamUniforms& u [[buffer(0)]],
+    device const half4* vf_hdr [[buffer(1)]],
+    device uchar4* out_bgra [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint W = (uint)u.deck_w;
+    uint H = (uint)u.deck_h;
+    if (gid.x >= W || gid.y >= H) return;
+
+    float2 p = float2(gid) + 0.5f;
+    float volt = (u.tape_end_cut > 0.85f) ? 0.26f : clamp(0.45f + 0.55f * (1.0f - u.snow_mix * 0.35f), 0.35f, 1.0f);
+
+    // 1. Matte 1985 Sony-era charcoal-gunmetal anodized aluminum field-deck chassis
+    float grain = vnoise(float2(p.x * 0.06f, p.y * 0.58f)) * 0.016f;
+    float3 col = (float3(0.072f, 0.076f, 0.080f) + grain) * volt;
+    col += float3(0.014f, 0.045f, 0.026f) * u.nightshot_mix * (1.0f - u.tape_end_cut);
+
+    // 2. Top Telemetry Header Bar (y: 0..42)
+    if (p.y < 42.0f) {
+        float hgrad = 1.0f - (p.y / 42.0f) * 0.22f;
+        col = (float3(0.098f, 0.104f, 0.110f) + grain) * hgrad * volt;
+        if (p.y > 40.2f) col = float3(0.028f, 0.030f, 0.034f);
+        // Recessed LCD telemetry bar (x: 618..1014, y: 6..36)
+        float d_lcd = sd_rbox2(p - float2(816.0f, 21.0f), float2(198.0f, 15.0f), 2.5f);
+        if (d_lcd < 1.5f) {
+            float3 lbg = mix(float3(0.032f, 0.038f, 0.030f), float3(0.022f, 0.048f, 0.032f), u.nightshot_mix);
+            float glow = exp(-abs(p.y - 21.0f) * 0.12f) * (1.0f - u.tape_end_cut);
+            lbg += mix(float3(0.11f, 0.08f, 0.02f), float3(0.04f, 0.14f, 0.07f), u.nightshot_mix) * glow * 0.52f;
+            col = mix(col, lbg, smoothstep(1.2f, -0.6f, d_lcd));
+        }
+        col = draw_jewel_lamp(col, p, float2(1042.0f, 21.0f), 5.2f, float3(1.0f, 0.18f, 0.14f), u.rec_lamp, volt);
+        col = draw_jewel_lamp(col, p, float2(1116.0f, 21.0f), 5.2f, float3(0.26f, 0.96f, 0.52f), u.ir_lamp, volt);
+        col = draw_jewel_lamp(col, p, float2(1194.0f, 21.0f), 5.2f, float3(0.96f, 0.70f, 0.18f), u.rx_lamp, volt);
+        col = draw_screw(col, p, float2(12.0f, 21.0f), 4.4f, volt);
+        col = draw_screw(col, p, float2(1268.0f, 21.0f), 4.4f, volt);
+    }
+
+    // 3. Left Main Recessed Rubber-Hooded Hi8 Viewfinder Bezel (x: 16..804, y: 50..576)
+    float2 vf_q = p - float2(410.0f, 313.0f);
+    float d_hood = sd_rbox2(vf_q, float2(394.0f, 263.0f), 8.0f);
+    if (d_hood < 3.0f) {
+        // Matte textured ribbed rubber camcorder viewfinder hood
+        float rib = 0.5f + 0.5f * sin(max(abs(vf_q.x) - 384.0f, abs(vf_q.y) - 253.0f) * 2.2f);
+        float3 rubber = (float3(0.058f, 0.060f, 0.064f) + 0.015f * rib) * max(volt, 0.30f);
+        // Subtle phosphor bounce onto inner rubber hood
+        rubber += mix(float3(0.03f, 0.022f, 0.012f), float3(0.015f, 0.055f, 0.032f), u.nightshot_mix) * (1.0f - u.tape_end_cut);
+        col = mix(col, rubber, smoothstep(2.5f, -0.5f, d_hood));
+    }
+    if (p.x >= 24.0f && p.x < 796.0f && p.y >= 58.0f && p.y < 568.0f) {
+        float2 vuv = float2((p.x - 24.0f) / 772.0f, (p.y - 58.0f) / 510.0f);
+        uint vx = clamp((uint)(vuv.x * u.vf_w), 0u, (uint)u.vf_w - 1u);
+        uint vy = clamp((uint)(vuv.y * u.vf_h), 0u, (uint)u.vf_h - 1u);
+        float3 rgb = float3(vf_hdr[vy * (uint)u.vf_w + vx].rgb);
+        // Subtle Hi8 CRT viewfinder scanline micro-texture
+        float scan = 0.94f + 0.06f * sin(p.y * 3.1415926f);
+        col = clamp(rgb * scan, 0.0f, 1.0f);
+        // Deep rubber hood inner edge shadow
+        float ex = min(p.x - 24.0f, 796.0f - p.x);
+        float ey = min(p.y - 58.0f, 568.0f - p.y);
+        float rim = smoothstep(0.0f, 8.0f, min(ex, ey));
+        col *= (0.42f + 0.58f * rim);
+    }
+
+    // 4. Bottom-Left Aged Cream/Olive Meridian Field-Log Printout + Mechanical Keys (x: 16..804, y: 584..748)
+    col = draw_panel_box(col, p, float2(410.0f, 666.0f), float2(394.0f, 82.0f), 5.0f, volt, float3(-0.008f, -0.006f, -0.006f));
+    float d_paper = sd_rbox2(p - float2(410.0f, 641.0f), float2(386.0f, 51.0f), 2.0f);
+    if (d_paper < 1.5f) {
+        // Aged cream/olive dot-matrix field-log paper card with subtle horizontal ledger rules & tractor holes!
+        float p_grain = vnoise(p * 0.65f) * 0.032f;
+        float3 paper = (float3(0.84f, 0.82f, 0.72f) - p_grain) * clamp(volt * 0.96f, 0.36f, 0.96f);
+        // Subtle olive green-bar ledger bands
+        float band = step(0.5f, fract((p.y - 590.0f) / 34.0f));
+        paper = mix(paper, paper * float3(0.93f, 0.96f, 0.89f), band * 0.65f);
+        // Faint paper rule lines
+        float rule = smoothstep(0.9f, 0.2f, abs(fract((p.y - 612.0f) / 17.0f) - 0.5f) * 17.0f);
+        paper = mix(paper, paper * 0.88f, rule * 0.45f);
+        // Left & right tractor-feed pin perforations
+        float hy = fract((p.y - 596.0f) / 16.0f) * 16.0f - 8.0f;
+        float hl = length(float2(p.x - 32.0f, hy));
+        float hr = length(float2(p.x - 788.0f, hy));
+        if (hl < 3.0f || hr < 3.0f) {
+            paper = float3(0.08f, 0.085f, 0.09f);
+        }
+        // Subtle edge vignette inside recessed paper slot
+        float px_e = min(p.x - 24.0f, 796.0f - p.x);
+        float py_e = min(p.y - 590.0f, 692.0f - p.y);
+        paper *= (0.72f + 0.28f * smoothstep(0.0f, 7.0f, min(px_e, py_e)));
+        col = mix(col, paper, smoothstep(1.0f, -0.5f, d_paper));
+    }
+    // Mechanical deck choice & transport keys (ZERO pill buttons!)
+    float k1_lit = (u.choice_code > 0.5f && u.choice_code < 1.5f) ? 0.92f : (u.choice_offered > 0.5f ? (0.35f + 0.25f * sin(u.time_s * 6.0f)) : 0.08f);
+    float k2_lit = (u.choice_code > 1.5f) ? 0.92f : (u.choice_offered > 0.5f ? (0.35f + 0.25f * sin(u.time_s * 6.0f + 1.5f)) : 0.08f);
+    col = draw_deck_key(col, p, float2(146.0f, 720.0f), float2(122.0f, 20.0f), float3(0.28f, 0.88f, 0.52f), k1_lit, volt);
+    col = draw_deck_key(col, p, float2(400.0f, 720.0f), float2(122.0f, 20.0f), float3(0.95f, 0.58f, 0.16f), k2_lit, volt);
+    col = draw_deck_key(col, p, float2(566.0f, 720.0f), float2(30.0f, 20.0f), float3(0.88f, 0.62f, 0.20f), u.transport_code > 2.5f ? 0.85f : 0.06f, volt);
+    col = draw_deck_key(col, p, float2(634.0f, 720.0f), float2(30.0f, 20.0f), float3(0.28f, 0.92f, 0.54f), u.transport_code < 0.5f ? 0.85f : 0.06f, volt);
+    col = draw_deck_key(col, p, float2(702.0f, 720.0f), float2(30.0f, 20.0f), float3(0.88f, 0.62f, 0.20f), (u.transport_code > 0.5f && u.transport_code < 1.5f) ? 0.85f : 0.06f, volt);
+    col = draw_deck_key(col, p, float2(770.0f, 720.0f), float2(30.0f, 20.0f), float3(0.92f, 0.24f, 0.18f), (u.transport_code > 1.5f && u.transport_code < 2.5f) ? 0.85f : 0.06f, volt);
+
+    // 5. Right Module A: Transparent Hi8 Mini-Cassette Window (x: 816..1264, y: 50..248)
+    col = draw_panel_box(col, p, float2(1040.0f, 149.0f), float2(224.0f, 99.0f), 5.0f, volt, float3(0.004f, 0.006f, 0.005f));
+    col = draw_hi8_cassette_window(col, p, u, volt);
+
+    // 6. Right Module B: Analog Focus Scale, Auto-Iris Needle Bar & Lapel Scope (x: 816..1264, y: 256..436)
+    col = draw_panel_box(col, p, float2(1040.0f, 346.0f), float2(224.0f, 90.0f), 5.0f, volt, float3(-0.004f, -0.002f, -0.004f));
+    col = draw_focus_and_iris_meters(col, p, u, volt);
+    float af_lock = (u.blur_coc < 0.14f) ? 0.92f : 0.25f;
+    col = draw_jewel_lamp(col, p, float2(1240.0f, 267.0f), 3.8f, (u.blur_coc < 0.14f) ? float3(0.28f, 0.96f, 0.54f) : float3(0.98f, 0.66f, 0.16f), af_lock, volt);
+
+    // 7. Right Module C: 4 Machined Knurled Camera/Deck Dials (x: 816..1264, y: 444..586)
+    col = draw_panel_box(col, p, float2(1040.0f, 515.0f), float2(224.0f, 71.0f), 5.0f, volt, float3(0.0f));
+    col = draw_knurled_dial(col, p, float2(876.0f, 500.0f), u.dial_a0, volt);
+    col = draw_knurled_dial(col, p, float2(986.0f, 500.0f), u.dial_a1, volt);
+    col = draw_knurled_dial(col, p, float2(1096.0f, 500.0f), u.dial_a2, volt);
+    col = draw_knurled_dial(col, p, float2(1206.0f, 500.0f), u.dial_a3, volt);
+
+    // 8. Right Module D: 3 Guarded Flip-Toggles + Riveted KVK-85-IR Brass Serial Plate (x: 816..1264, y: 594..748)
+    col = draw_panel_box(col, p, float2(1040.0f, 671.0f), float2(224.0f, 77.0f), 5.0f, volt, float3(-0.006f, -0.005f, -0.004f));
+    col = draw_jewel_lamp(col, p, float2(874.0f, 614.0f), 4.0f, float3(0.28f, 0.96f, 0.52f), u.tog_nightshot * (1.0f - u.tape_end_cut), volt);
+    col = draw_jewel_lamp(col, p, float2(972.0f, 614.0f), 4.0f, float3(0.98f, 0.78f, 0.28f), u.tog_torch * (1.0f - u.tape_end_cut), volt);
+    col = draw_jewel_lamp(col, p, float2(1070.0f, 614.0f), 4.0f, float3(0.96f, 0.52f, 0.18f), u.tog_lapel_rx * (1.0f - u.tape_end_cut), volt);
+    col = draw_guarded_toggle(col, p, float2(874.0f, 668.0f), u.tog_nightshot > 0.5f, volt, float3(0.16f, 0.64f, 0.34f));
+    col = draw_guarded_toggle(col, p, float2(972.0f, 668.0f), u.tog_torch > 0.5f, volt, float3(0.76f, 0.56f, 0.14f));
+    col = draw_guarded_toggle(col, p, float2(1070.0f, 668.0f), u.tog_lapel_rx > 0.5f, volt, float3(0.72f, 0.18f, 0.12f));
+
+    // Riveted Antique Brass Serial Plate "KVK-85-IR" (x: 1126..1252, y: 608..736)
+    float d_br = sd_rbox2(p - float2(1189.0f, 672.0f), float2(63.0f, 64.0f), 3.0f);
+    if (d_br < 1.5f) {
+        float b_grain = vnoise(float2(p.x * 0.07f, p.y * 0.80f)) * 0.08f;
+        float b_grad = 0.86f + 0.18f * (1.0f - (p.y - 608.0f) / 128.0f) - 0.10f * abs((p.x - 1189.0f) / 63.0f);
+        float3 brass = (float3(0.72f, 0.56f, 0.26f) * b_grad + b_grain) * max(volt, 0.36f);
+        // Dark etched inner border line
+        float edge = abs(d_br + 4.5f);
+        brass = mix(brass, float3(0.14f, 0.11f, 0.06f), smoothstep(1.2f, 0.3f, edge) * 0.85f);
+        col = mix(col, brass, smoothstep(1.0f, -0.5f, d_br));
+        col = draw_brass_rivet(col, p, float2(1134.0f, 616.0f), 3.0f, volt);
+        col = draw_brass_rivet(col, p, float2(1244.0f, 616.0f), 3.0f, volt);
+        col = draw_brass_rivet(col, p, float2(1134.0f, 728.0f), 3.0f, volt);
+        col = draw_brass_rivet(col, p, float2(1244.0f, 728.0f), 3.0f, volt);
+    }
+
+    // Corner chassis screws
+    col = draw_screw(col, p, float2(825.0f, 59.0f), 3.5f, volt);
+    col = draw_screw(col, p, float2(1255.0f, 59.0f), 3.5f, volt);
+    col = draw_screw(col, p, float2(825.0f, 265.0f), 3.5f, volt);
+    col = draw_screw(col, p, float2(1255.0f, 265.0f), 3.5f, volt);
+    col = draw_screw(col, p, float2(825.0f, 453.0f), 3.5f, volt);
+    col = draw_screw(col, p, float2(1255.0f, 453.0f), 3.5f, volt);
+    col = draw_screw(col, p, float2(825.0f, 603.0f), 3.5f, volt);
+    col = draw_screw(col, p, float2(1255.0f, 603.0f), 3.5f, volt);
+
+    // Subtle global vignette & sRGB gamma encode -> BGRA8
+    float2 vn = (p / float2(u.deck_w, u.deck_h)) * 2.0f - 1.0f;
+    float vig = clamp(1.0f - dot(vn, vn) * 0.13f, 0.74f, 1.0f);
+    col = pow(clamp(col * vig, 0.0f, 1.0f), float3(1.0f / 2.2f));
+    uchar r = (uchar)clamp(col.r * 255.0f + 0.5f, 0.0f, 255.0f);
+    uchar g = (uchar)clamp(col.g * 255.0f + 0.5f, 0.0f, 255.0f);
+    uchar b = (uchar)clamp(col.b * 255.0f + 0.5f, 0.0f, 255.0f);
+    out_bgra[gid.y * W + gid.x] = uchar4(b, g, r, (uchar)255);
+}
+"""
+
+pub fn StairwellRenderer.create() -> StairwellRenderer needs { metal.MetalSys } fails { metal.Error } {
+    let dev = metal.Device.system_default()?
+    errdefer dev.close()
+    let device_name = dev.name()
+    let unified_memory = dev.has_unified_memory()
+    let working_set_mb = dev.recommended_working_set() / (1024u64 * 1024u64)
+
+    let queue = dev.new_queue()?
+    errdefer queue.close()
+    let msl = "${bm_camcorder.MSL_CAMCORDER_LIB}\n${MSL_STAIRWELL087}"
+    let lib = dev.new_library(msl)?
+    errdefer lib.close()
+    let cache = lib.new_pipeline_cache()?
+    errdefer cache.close()
+    let pass1_pipe = cache.get("render_viewfinder")?
+    errdefer pass1_pipe.close()
+    let pass2_pipe = cache.get("render_camcorder_deck")?
+    errdefer pass2_pipe.close()
+    let max_threads_per_tg = pass2_pipe.max_threads()
+
+    let persist_a = dev.new_buffer(VF_HDR_BYTES)?
+    errdefer persist_a.close()
+    let persist_b = dev.new_buffer(VF_HDR_BYTES)?
+    errdefer persist_b.close()
+    let output_buf = dev.new_buffer(DECK_BGRA_BYTES)?
+    errdefer output_buf.close()
+    let uniform_buf = dev.new_buffer(UNIFORM_BYTES)?
+    errdefer uniform_buf.close()
+
+    StairwellRenderer {
+        dev,
+        queue,
+        lib,
+        cache,
+        pass1_pipe,
+        pass2_pipe,
+        persist_a,
+        persist_b,
+        output_buf,
+        uniform_buf,
+        staging: std.bytes.Bytes.zeroed(DECK_BGRA_BYTES),
+        uniform_host: std.buf.filled<f32>(UNIFORM_FLOATS, 0.0),
+        ping: false,
+        info: bm_gpu.HardwareInfo {
+            device_name,
+            unified_memory,
+            working_set_mb,
+            max_threads_per_tg,
+        },
+        last_pass1_us: 0u64,
+        last_pass2_us: 0u64,
+    }
+}
+
+pub fn StairwellRenderer.close(move r: StairwellRenderer) needs { metal.MetalSys } {
+    r.uniform_buf.close()
+    r.output_buf.close()
+    r.persist_b.close()
+    r.persist_a.close()
+    r.pass2_pipe.close()
+    r.pass1_pipe.close()
+    r.cache.close()
+    r.lib.close()
+    r.queue.close()
+    r.dev.close()
+}
+
+pub fn StairwellRenderer.staging_view(r: StairwellRenderer) -> [u8] {
+    r.staging.view_of()
+}
+
+priv fn transport_code_f32(t: TransportMode) -> f32 {
+    match t {
+        TransportMode.Playing => 0.0
+        TransportMode.Paused => 1.0
+        TransportMode.Stopped => 2.0
+        TransportMode.Rewinding => 3.0
+    }
+}
+
+priv fn choice_code_f32(b: BranchChoice) -> f32 {
+    match b {
+        BranchChoice.None => 0.0
+        BranchChoice.DescendFurther => 1.0
+        BranchChoice.TurnBackUpstairs => 2.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pack_cam_uniforms(
+    dir: DirectorFrame,
+    hw: CamcorderDeckHardware,
+    env: EnvelopeSample,
+    branch: BranchChoice,
+    persist_reset: bool,
+    mut u: [f32],
+) {
+    let cr = hw.cam_quat.rotate_vec3(bm_scene3d.Vec3.unit_x()).normalize()
+    let cu = hw.cam_quat.rotate_vec3(bm_scene3d.Vec3.unit_y()).normalize()
+    let cf = hw.cam_quat.rotate_vec3(bm_scene3d.Vec3.unit_z()).normalize()
+    let eff_ns = if hw.tog_nightshot.overridden {
+        if hw.tog_nightshot.on { 1.0 } else { 0.0 }
+    } else {
+        dir.nightshot_mix
+    }
+
+    u[0u64] = DECK_W.to_f32()
+    u[1u64] = DECK_H.to_f32()
+    u[2u64] = VF_W.to_f32()
+    u[3u64] = VF_H.to_f32()
+    u[4u64] = dir.t_sec
+    u[5u64] = dir.act_index.to_f32()
+    u[6u64] = dir.landing_num.to_f32()
+    u[7u64] = dir.descent_steps
+    u[8u64] = dir.torch_power
+    u[9u64] = eff_ns
+    u[10u64] = hw.iris.exposure_gain
+    u[11u64] = hw.iris.highlight_bloom
+    u[12u64] = hw.iris.ir_illuminator_power
+    u[13u64] = hw.focus.focus_dist_m
+    u[14u64] = hw.focus.blur_coc
+    u[15u64] = dir.silhouette_presence
+    u[16u64] = dir.threshold_presence
+    u[17u64] = dir.iris_spin
+    u[18u64] = dir.tracking_err
+    u[19u64] = hw.deck.dropout_burst
+    u[20u64] = dir.cam_drop_mix
+    u[21u64] = dir.floor_roll_rad
+    u[22u64] = dir.snow_mix
+    u[23u64] = dir.tape_end_cut
+    u[24u64] = hw.deck.battery_pct
+    u[25u64] = dir.lapel_rx_level
+    u[26u64] = env.rms_l
+    u[27u64] = env.rms_r
+
+    u[28u64] = cr.x; u[29u64] = cr.y; u[30u64] = cr.z
+    u[31u64] = cu.x; u[32u64] = cu.y; u[33u64] = cu.z
+    u[34u64] = cf.x; u[35u64] = cf.y; u[36u64] = cf.z
+    u[37u64] = hw.rig.bob_y
+    u[38u64] = hw.rig.sway_x
+
+    u[39u64] = hw.flash_dir.x; u[40u64] = hw.flash_dir.y; u[41u64] = hw.flash_dir.z
+
+    u[42u64] = hw.supply_reel_rad
+    u[43u64] = hw.takeup_reel_rad
+    u[44u64] = clamp01(hw.deck.tape_pos_s / hw.deck.tape_len_s)
+
+    u[45u64] = hw.dial_focus.angle_rad()
+    u[46u64] = hw.dial_ir_gain.angle_rad()
+    u[47u64] = hw.dial_tracking.angle_rad()
+    u[48u64] = hw.dial_mic_gain.angle_rad()
+
+    u[49u64] = if hw.tog_nightshot.on { 1.0 } else { 0.0 }
+    u[50u64] = if hw.tog_torch.on { 1.0 } else { 0.0 }
+    u[51u64] = if hw.tog_lapel_rx.on { 1.0 } else { 0.0 }
+
+    u[52u64] = hw.rec_lamp
+    u[53u64] = hw.ir_lamp
+    u[54u64] = hw.rx_lamp
+    u[55u64] = transport_code_f32(hw.transport)
+    u[56u64] = choice_code_f32(branch)
+    u[57u64] = if dir.choice_offered { 1.0 } else { 0.0 }
+    u[58u64] = if persist_reset { 1.0 } else { 0.0 }
+    u[59u64] = hw.dial_ir_gain.value
+    u[60u64] = hw.dial_tracking.value
+    u[61u64] = 0.0; u[62u64] = 0.0; u[63u64] = 0.0
+}
+
+pub fn StairwellRenderer.dispatch(
+    mut r: StairwellRenderer,
+    dir: DirectorFrame,
+    hw: CamcorderDeckHardware,
+    env: EnvelopeSample,
+    branch: BranchChoice,
+    persist_reset: bool,
+    mut stats: bm_core.FrameStats,
+) -> CamReceipt needs { metal.MetalSys } fails { metal.Error } {
+    let u_slice: [f32] = std.buf.slice_mut<f32>(mut r.uniform_host, 0u64, UNIFORM_FLOATS)
+    pack_cam_uniforms(dir, hw, env, branch, persist_reset, mut u_slice)
+    r.uniform_buf.write_f32(0u64, u_slice)?
+
+    let t0 = std.perf.now_ns()
+
+    // Pass 1: 780x540 3D Architectural Stairwell + NightShot IR + Ping-Pong Phosphor Persistence
+    let cb1 = r.queue.new_command_buffer()?
+    defer cb1.close()
+    {
+        let enc1 = cb1.compute_encoder()?
+        defer enc1.close()
+        if r.ping {
+            enc1.set_buffers(0u64, [r.uniform_buf.at(0u64), r.persist_b.at(0u64), r.persist_a.at(0u64)])?
+        } else {
+            enc1.set_buffers(0u64, [r.uniform_buf.at(0u64), r.persist_a.at(0u64), r.persist_b.at(0u64)])?
+        }
+        enc1.set_pipeline(r.pass1_pipe)?
+        enc1.dispatch_threads(VF_W, VF_H, 1u64, 16u64, 16u64, 1u64)?
+        enc1.end()?
+    }
+    cb1.commit()?
+
+    // Pass 2: 1280x760 Physical 1985 Hi8 Field-Monitor & Camcorder Deck Chassis
+    let cb2 = r.queue.new_command_buffer()?
+    defer cb2.close()
+    {
+        let enc2 = cb2.compute_encoder()?
+        defer enc2.close()
+        if r.ping {
+            enc2.set_buffers(0u64, [r.uniform_buf.at(0u64), r.persist_a.at(0u64), r.output_buf.at(0u64)])?
+        } else {
+            enc2.set_buffers(0u64, [r.uniform_buf.at(0u64), r.persist_b.at(0u64), r.output_buf.at(0u64)])?
+        }
+        enc2.set_pipeline(r.pass2_pipe)?
+        enc2.dispatch_threads(DECK_W, DECK_H, 1u64, 16u64, 16u64, 1u64)?
+        enc2.end()?
+    }
+    cb2.commit()?
+    cb2.wait()?
+
+    r.ping = !r.ping
+
+    let t1 = std.perf.now_ns()
+    let wall_ns = if t1 > t0 { t1 - t0 } else { 1000u64 }
+    let wall_us = if wall_ns / 1000u64 == 0u64 { 1u64 } else { wall_ns / 1000u64 }
+
+    let p1_ns = cb1.gpu_time_ns()
+    let p2_ns = cb2.gpu_time_ns()
+    let pass1_us = if p1_ns > 0u64 {
+        let u_p1 = p1_ns / 1000u64
+        if u_p1 == 0u64 { 1u64 } else { u_p1 }
+    } else {
+        wall_us / 2u64
+    }
+    let pass2_us = if p2_ns > 0u64 {
+        let u_p2 = p2_ns / 1000u64
+        if u_p2 == 0u64 { 1u64 } else { u_p2 }
+    } else {
+        wall_us - pass1_us
+    }
+    let total_us = pass1_us + pass2_us
+
+    let dst: [u8] = r.staging.slice_mut(0u64, DECK_BGRA_BYTES)
+    r.output_buf.read(0u64, mut dst)?
+    r.last_pass1_us = pass1_us
+    r.last_pass2_us = pass2_us
+    stats.record_dispatch(total_us, wall_us)
+    CamReceipt { pass1_us, pass2_us, total_us, wall_us }
+}
