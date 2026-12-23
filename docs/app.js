@@ -458,6 +458,66 @@ provide { ThemeService.Paper, ThemeService.WithReducedMotion(true) } {
     let g = FocusTrapGuard.enter_svc(901u32);
     FocusTrapGuard.release_svc(move g);
 }`
+  },
+  {
+    cmdId: 9,
+    name: "Canvas Pro",
+    primitive: "bm_canvas_pro",
+    wasmSize: "19.1 KB",
+    wasmBytes: "19,540 B",
+    gpuMs: "0.006 ms",
+    wgslLines: "Infinite LOD + SIMD Culling + Snap",
+    href: "./web_canvas_pro/",
+    tagline: "Infinite pan/zoom 2D canvas engine with exact zoom-to-cursor, @derive(std.SoA) SIMD f32x4 frustum culling (16K in 6.2 us), snap guides & 8-handle resize.",
+    guarantees: "caps: [] · 0 WASM imports · 31 exports",
+    code: `// bm_canvas_pro — exact zoom-to-cursor + SoA SIMD culling
+cam.zoom_to_cursor(sx, sy, wheel_delta);
+let vis = cull_visible_simd(arena, cam.world_viewport(), mut mask);`
+  },
+  {
+    cmdId: 10,
+    name: "Markdown Studio",
+    primitive: "bm_markdown",
+    wasmSize: "17.7 KB",
+    wasmBytes: "18,150 B",
+    gpuMs: "0.001 ms",
+    wgslLines: "Streaming O(tail) + Virtual Viewport",
+    href: "./web_markdown_studio/",
+    tagline: "Incremental streaming CommonMark/GFM parser & virtualized rich-doc engine (854 ns/chunk, 32.5 ns viewport slice) verified against full parse.",
+    guarantees: "caps: [] · 0 WASM imports · 24 exports",
+    code: `// bm_markdown — O(tail) streaming append
+doc.append_chunk(chunk);
+let slice = doc.visible_block_range(scroll_y, view_h);`
+  },
+  {
+    cmdId: 11,
+    name: "Tree Explorer 100K",
+    primitive: "bm_tree",
+    wasmSize: "14.9 KB",
+    wasmBytes: "15,242 B",
+    gpuMs: "0.003 ms",
+    wgslLines: "100K Outliner + Fuzzy Filter + Cycles",
+    href: "./web_tree_studio/",
+    tagline: "100,000-node virtualized outliner & file explorer with ancestor-preserving fuzzy filter, multi-select, drop reorder & model-checked cycle prevention.",
+    guarantees: "caps: [] · 0 WASM imports · 2.71 ns slice",
+    code: `// bm_tree — cycle-safe drag reorder & O(1) virtual slice
+tree.move_node(src, dst, DropPos.Inside)?;
+let rows = tree.visible_slice(scroll_y, view_h, 24.0);`
+  },
+  {
+    cmdId: 12,
+    name: "Toast & Sheet Studio",
+    primitive: "bm_toast_sheet",
+    wasmSize: "15.5 KB",
+    wasmBytes: "15,848 B",
+    gpuMs: "0.005 ms",
+    wgslLines: "Spring Toasts + CancelToken + Sheets",
+    href: "./web_toast_studio/",
+    tagline: "Physics-stacked swipe-to-dismiss toasts, CancelToken task progress queues, 4-edge snap-detent drawers/sheets & linear dismissal guards.",
+    guarantees: "0 WASM imports · 33 exports · 6.48 ns snap",
+    code: `// bm_toast_sheet — linear ToastGuard + CancelToken queue
+let g = stack.push_progress(job_id, token);
+stack.dismiss(move g);`
   }
 ];
 
