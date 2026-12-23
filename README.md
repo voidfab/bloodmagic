@@ -2,7 +2,7 @@
 
 **Live Browser Playground (15 Zero-Import Blood WASM + WebGPU Apps): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
 
-Modular, zero-realloc **Blood `0.0.19` Core UI/UX Primitive Suite (Waves A–E: `bm_dock`, `bm_forms`, `bm_overlay`, `bm_timeline`, `bm_app`, `bm_vector`, `bm_wgsl`, `bm_devtools`, `bm_cabi` + `rust/bloodmagic-gpui` + `examples/gpui_host_demo`) + Cross-Platform Zero-CoreText Typography (`bm_font` / `bm_type` `PureBlood` mode) + Single-Source WGSL Shader Pipeline (`bm_optics`/`bm_wgsl`/`bnaga`) + Live 15-App Blood WASM & WebGPU Playground (`docs/`) + Apple Silicon Metal GPU Compute + 3D Split-Flap Mechanical Boards + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + 2D Raymarched SDF Lighting + Verlet Switchboard Physics + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
+Modular, zero-realloc **Blood `0.0.19` Core UI/UX Primitive Suite (Waves A–F: `bm_dock`, `bm_forms`, `bm_overlay`, `bm_timeline`, `bm_app`, `bm_vector`, `bm_wgsl`, `bm_devtools`, `bm_cabi`, `bm_effects`, `bm_verify`, `bm_parallel` + `rust/bloodmagic-gpui` + `examples/gpui_host_demo`) + Cross-Platform Zero-CoreText Typography (`bm_font` / `bm_type` `PureBlood` mode) + Single-Source WGSL Shader Pipeline (`bm_optics`/`bm_wgsl`/`bnaga`) + Live 15-App Blood WASM & WebGPU Playground (`docs/`) + Apple Silicon Metal GPU Compute + 3D Split-Flap Mechanical Boards + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + 2D Raymarched SDF Lighting + Verlet Switchboard Physics + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
 
 ## Live Blood WASM + WebGPU Browser Playground (`docs/`)
 
@@ -26,11 +26,11 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | **DevTools Inspector** | `docs/web_devtools_studio/` | `bm_devtools` | `13.5 KB` | `Cmd+Shift+I` UI inspector, box-model overlay, `FocusTree` tab-order graph, WCAG AA audit & 120-frame GPU budget waterfall |
 | **Aetheria Optics Compositor** | `docs/web_signature_showcase/` | `bm_optics` + `bm_nodegraph` + `bm_timeline` | `11.2 KB` | Flagship multi-primitive compositor: Snell RGB liquid glass, 6-node Bezier DAG, 4-track keyframe sequencer, 4 live plugins & 3 themes (`signature.wgsl`) |
 
-## Workspace Packages (`92` Members) + `rust/bloodmagic-gpui` + `examples/gpui_host_demo` + Live Web Playground (`docs/`)
+## Workspace Packages (`95` Members) + `rust/bloodmagic-gpui` + `examples/gpui_host_demo` + Live Web Playground (`docs/`)
 
-### 51 Core MIT Libraries
+### 54 Core MIT Libraries
 
-#### Core UI/UX Primitives, Plugin Architecture, Zero-CoreText Fonts, Single-Source WGSL & GPUI C-ABI (`19` Packages + Rust Crate)
+#### Core UI/UX Primitives, Plugin Architecture, Zero-CoreText Fonts, Single-Source WGSL, GPUI C-ABI & Blood-Native Wave F (`22` Packages + Rust Crate)
 
 | Package | Role | Dependencies |
 | --- | --- | --- |
@@ -54,6 +54,9 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | `bm_devtools/` | Pure-Blood **`Cmd+Shift+I` UI inspector core** (`caps: []`): box-model overlay, `FocusTree` tab-order visualizer & modal focus trap, WCAG AA/overlap/clip audit & 120-frame GPU waterfall profiler + Metal overlay renderer | `metal`, `bm_core`, `bm_type`, `bm_theme`, `bm_plugin`, `bm_layout` |
 | `bm_cabi/` | Stable MIT **C-ABI host bridge** (`libbm_cabi.dylib`, `include/bm_gpui.h`) exporting 9 symbols with shared `pixels_bgra` and zero-copy `IOSurfaceRef`-backed `MTLTexture` for external hosts | `metal`, `bm_core`, `bm_gpu`, `bm_theme`, `bm_layout`, `bm_plugin`, `bm_type`, `bm_charts`, `bm_nodegraph`, `bm_optics`, `bm_dock`, `bm_timeline` |
 | `rust/bloodmagic-gpui/` | Standalone MIT **safe Rust + optional GPUI `Render` crate** (`BloodSurface`, `SurfaceHost`/`HeadlessHost`, `BloodMagicView`) wrapping `libbm_cabi.dylib` | Rust (`gpui` optional) |
+| `bm_effects/` | Pure-Blood (`caps: []`) **UI `service` + composable `layer`/middleware/`bundle` context**, true **`linear struct` compile-time safety guards** (`FocusTrapGuard`, `UndoTxGuard`, `FrameScopeGuard`), `requires`/`ensures` contracts & scoped `std.mem.Arena` scratch helpers (`2.09 ns` linear guard) | `bm_theme`, `bm_plugin` |
+| `bm_verify/` | **Formal verification, property fuzzing & `blood bench` gate** (`pkg/verify`): `verify.property` across `bm_theme`/`bm_layout`/`bm_vector`/`bm_dock`, exhaustive `bm_dock` `Model` + `sp.conform` proofs & `verify.breaks` mutation checks | `bm_theme`, `bm_layout`, `bm_dock`, `bm_vector`, `verify` |
+| `bm_parallel/` | **`@derive(std.SoA)` columnar UI arenas, portable `std.simd` (`f32x4`) batch hit-test (`2.60×`) & sRGB luma (`4.24×`), structured concurrency** (`scope`/`fork`/`par_for_chunks_mut`/`par_map_dynamic`/`with_timeout`/`race`, **`6.58×`** 100K-row filter) & `PoolTasks` / `Tasks.Deterministic` + `SimClock` replay parity | `bm_theme`, `bm_layout` |
 
 #### GPU Compute, Typography, Tactile Controls, Optics, VFX, LIDAR, Physics & Anthology Libraries (`32` Packages)
 

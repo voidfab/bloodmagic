@@ -1,0 +1,341 @@
+namespace bm_parallel
+
+pub const TELEMETRY_ROWS: u64 = 100_000u64
+pub const DEFAULT_CHUNK_LEN: u64 = 4_096u64
+
+@derive(Copy, Eq, Show)
+pub struct FilterQuery {
+    pub min_severity: u32
+    pub max_latency_ms: f32
+    pub min_value: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct FilterStats {
+    pub matched: u64
+    pub checksum: u64
+    pub max_latency_scaled: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct PaneSpec {
+    pub width: f32
+    pub height: f32
+    pub split_ratio: f32
+    pub min_a: f32
+    pub min_b: f32
+    pub divider: f32
+    pub horizontal: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct PaneLayoutResult {
+    pub pane_a: bm_layout.Rect
+    pub pane_b: bm_layout.Rect
+    pub header_h: f32
+    pub checksum: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct PipelineReport {
+    pub filter: FilterStats
+    pub pane_count: u64
+    pub pane_checksum: u64
+    pub hit_count: u64
+    pub luma_checksum: u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn xorshift32(state: u32) -> u32 {
+    let x = state
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    x
+}
+
+pub fn generate_telemetry(n: u64, seed: u32) -> TelemetryRowSoA {
+    let arena = TelemetryRowSoA.with_capacity(n)
+    let rng = if seed == 0u32 { 0x9E3779B9u32 } else { seed }
+    for i in 0u64..n {
+        rng = xorshift32(rng)
+        let severity = rng % 5u32
+        rng = xorshift32(rng)
+        let value = ((rng & 0xFFFFu32).to_f32()) * (1.0 / 256.0)
+        rng = xorshift32(rng)
+        let latency_ms = ((rng % 5000u32).to_f32()) * 0.1
+        let node_id = (i % 1024u64).to_u32()
+        let flags = rng & 0xFFu32
+        arena.push(TelemetryRow {
+            timestamp_ms: i * 10u64,
+            value,
+            latency_ms,
+            severity,
+            node_id,
+            flags,
+        })
+    }
+    arena
+}
+
+pub fn build_pane_specs(count: u64) -> Vec<PaneSpec> {
+    let specs: Vec<PaneSpec> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let f = (i % 7u64).to_f32()
+        specs.push(PaneSpec {
+            width: 800.0 + f * 64.0,
+            height: 600.0 + f * 32.0,
+            split_ratio: 0.25 + (i % 5u64).to_f32() * 0.1,
+            min_a: 120.0,
+            min_b: 180.0,
+            divider: 4.0,
+            horizontal: (i % 2u64) == 0u64,
+        })
+    }
+    specs
+}
+
+@inline(always)
+priv fn match_row(severity: u32, latency: f32, value: f32, q: FilterQuery) -> bool {
+    severity >= q.min_severity && latency <= q.max_latency_ms && value >= q.min_value
+}
+
+pub fn serial_filter_telemetry(
+    rows: TelemetryRowSoA,
+    query: FilterQuery,
+    mut out_mask: [u8]
+) -> FilterStats {
+    let n = rows.len()
+    let matched: u64 = 0u64
+    let checksum: u64 = 0u64
+    let max_lat: u64 = 0u64
+    for i in 0u64..n {
+        let sev = rows.raw.severity[i]
+        let lat = rows.raw.latency_ms[i]
+        let val = rows.raw.value[i]
+        if match_row(sev, lat, val, query) {
+            out_mask[i] = 1u8
+            matched = matched + 1u64
+            checksum = checksum + rows.raw.node_id[i].to_u64() + sev.to_u64()
+            let scaled = (lat * 100.0).to_u64()
+            if scaled > max_lat { max_lat = scaled }
+        } else {
+            out_mask[i] = 0u8
+        }
+    }
+    FilterStats { matched, checksum, max_latency_scaled: max_lat }
+}
+
+pub fn parallel_filter_chunks(
+    rows: TelemetryRowSoA,
+    query: FilterQuery,
+    chunk_len: u64,
+    mut out_mask: [u8]
+) -> FilterStats needs { std.tasks.Tasks } {
+    let n = rows.len()
+    let eff_chunk = if chunk_len == 0u64 { DEFAULT_CHUNK_LEN } else { chunk_len }
+    let num_chunks = if n == 0u64 { 0u64 } else { (n + eff_chunk - 1u64) / eff_chunk }
+    if num_chunks == 0u64 {
+        return FilterStats { matched: 0u64, checksum: 0u64, max_latency_scaled: 0u64 }
+    }
+
+    let sev_slice: [u32] = rows.raw.severity
+    let lat_slice: [f32] = rows.raw.latency_ms
+    let val_slice: [f32] = rows.raw.value
+    let nid_slice: [u32] = rows.raw.node_id
+
+    let acc_matched = std.sync.Atomic.new<u64>(0u64)
+    let acc_checksum = std.sync.Atomic.new<u64>(0u64)
+    let acc_max_lat = std.sync.Atomic.new<u64>(0u64)
+
+    std.tasks.par_for_chunks_mut(mut out_mask, eff_chunk) { ci, mut dst =>
+        let start = ci * eff_chunk
+        let len = dst.len()
+        let m: u64 = 0u64
+        let c: u64 = 0u64
+        let ml: u64 = 0u64
+        for j in 0u64..len {
+            let idx = start + j
+            let sev = sev_slice[idx]
+            let lat = lat_slice[idx]
+            let val = val_slice[idx]
+            if match_row(sev, lat, val, query) {
+                dst[j] = 1u8
+                m = m + 1u64
+                c = c + nid_slice[idx].to_u64() + sev.to_u64()
+                let scaled = (lat * 100.0).to_u64()
+                if scaled > ml { ml = scaled }
+            } else {
+                dst[j] = 0u8
+            }
+        }
+        if m != 0u64 {
+            let _ = acc_matched.fetch_add(m, std.sync.Ordering.Relaxed)
+            let _ = acc_checksum.fetch_add(c, std.sync.Ordering.Relaxed)
+            let cur = acc_max_lat.load(std.sync.Ordering.Relaxed)
+            while ml > cur {
+                let (observed, ok) = acc_max_lat.compare_exchange(
+                    cur, ml, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed
+                )
+                if ok { break }
+                cur = observed
+            }
+        }
+    }
+
+    FilterStats {
+        matched: std.sync.Atomic.into_inner(move acc_matched),
+        checksum: std.sync.Atomic.into_inner(move acc_checksum),
+        max_latency_scaled: std.sync.Atomic.into_inner(move acc_max_lat),
+    }
+}
+
+priv fn solve_single_pane(spec: PaneSpec) -> PaneLayoutResult {
+    let bounds = bm_layout.Rect.new(0.0, 0.0, spec.width, spec.height)
+    let split = if spec.horizontal {
+        bm_layout.SplitPane.horizontal(spec.split_ratio, spec.min_a, spec.min_b, spec.divider)
+    } else {
+        bm_layout.SplitPane.vertical(spec.split_ratio, spec.min_a, spec.min_b, spec.divider)
+    }
+    let res = split.solve(bounds)
+
+    let tree = bm_layout.LayoutTree.new(8u64)
+    let root = tree.add_node(bm_layout.NO_NODE, bm_layout.NodeStyle.col(4.0, bm_layout.Insets.all(8.0)))
+    let hdr_st = bm_layout.NodeStyle.fixed(spec.width - 16.0, 32.0, 1u32)
+    let hdr = tree.add_node(root, hdr_st)
+    let body_st = bm_layout.NodeStyle.defaults()
+    body_st.flex_grow = 1.0
+    body_st.tag = 2u32
+    let _body = tree.add_node(root, body_st)
+    tree.solve(spec.width, spec.height)
+    let hdr_rect = tree.rect(hdr)
+
+    let checksum = (res.pane_a.w * 10.0).to_u64() + (res.pane_b.w * 10.0).to_u64() + (hdr_rect.h * 10.0).to_u64()
+    PaneLayoutResult {
+        pane_a: res.pane_a,
+        pane_b: res.pane_b,
+        header_h: hdr_rect.h,
+        checksum,
+    }
+}
+
+pub fn parallel_pane_layouts(specs: [PaneSpec], chunk_len: u64) -> Vec<PaneLayoutResult> needs { std.tasks.Tasks } {
+    let eff = if chunk_len == 0u64 { 4u64 } else { chunk_len }
+    std.tasks.par_map_dynamic(specs, eff) { spec =>
+        solve_single_pane(spec)
+    }
+}
+
+priv fn compute_luma_checksum(rgba: RgbaColumnsSoA) -> u64 {
+    let n = rgba.len()
+    let out = Vec.with_capacity<f32>(n)
+    for _ in 0u64..n { out.push(0.0) }
+    simd_luma_batch(rgba.raw.r, rgba.raw.g, rgba.raw.b, mut out)
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        acc = acc + (out[i] * 10000.0).to_u64()
+    }
+    acc
+}
+
+pub fn run_concurrent_ui_pipeline(
+    rows: TelemetryRowSoA,
+    query: FilterQuery,
+    specs: [PaneSpec],
+    rects: UiRectSoA,
+    rgba: RgbaColumnsSoA,
+    pointer_x: f32,
+    pointer_y: f32
+) -> PipelineReport needs { std.tasks.Tasks } {
+    let n = rows.len()
+    let mask = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n { mask.push(0u8) }
+
+    scope {
+        let t_layout = fork {
+            parallel_pane_layouts(specs, 4u64)
+        }
+        let t_hit = fork {
+            simd_hit_test_count(rects.raw.x, rects.raw.y, rects.raw.w, rects.raw.h, pointer_x, pointer_y)
+        }
+        let t_luma = fork {
+            compute_luma_checksum(rgba)
+        }
+        let filter_stats = parallel_filter_chunks(rows, query, DEFAULT_CHUNK_LEN, mut mask)
+        let layouts = std.tasks.Task.join_ok(move t_layout)
+        let hit_count = std.tasks.Task.join_ok(move t_hit)
+        let luma_checksum = std.tasks.Task.join_ok(move t_luma)
+
+        let pane_checksum: u64 = 0u64
+        for i in 0u64..layouts.len() {
+            pane_checksum = pane_checksum + layouts[i].checksum
+        }
+        PipelineReport {
+            filter: filter_stats,
+            pane_count: layouts.len(),
+            pane_checksum,
+            hit_count,
+            luma_checksum,
+        }
+    }
+}
+
+pub fn run_pipeline_with_timeout(
+    budget: std.time.Duration,
+    delay: std.time.Duration,
+    rows: TelemetryRowSoA,
+    query: FilterQuery,
+    specs: [PaneSpec],
+    rects: UiRectSoA,
+    rgba: RgbaColumnsSoA,
+    pointer_x: f32,
+    pointer_y: f32
+) -> PipelineReport needs { std.tasks.Tasks } fails { std.tasks.Timeout } {
+    with_timeout(budget) {
+        let was_cancelled = false
+        if delay > std.time.millis(0) {
+            try {
+                std.tasks.sleep(delay)?
+            } catch {
+                std.tasks.Cancelled {} => {
+                    was_cancelled = true
+                }
+            }
+        }
+        if was_cancelled {
+            PipelineReport {
+                filter: FilterStats { matched: 0u64, checksum: 0u64, max_latency_scaled: 0u64 },
+                pane_count: 0u64,
+                pane_checksum: 0u64,
+                hit_count: 0u64,
+                luma_checksum: 0u64,
+            }
+        } else {
+            run_concurrent_ui_pipeline(rows, query, specs, rects, rgba, pointer_x, pointer_y)
+        }
+    }
+}
+
+pub fn race_layout_pass(
+    specs: [PaneSpec],
+    fast_delay: std.time.Duration,
+    slow_delay: std.time.Duration
+) -> u64 needs { std.tasks.Tasks } {
+    race {
+        try {
+            std.tasks.sleep(fast_delay)?
+            let res = solve_single_pane(specs[0u64])
+            1u64 + res.checksum
+        } catch {
+            std.tasks.Cancelled {} => 0u64
+        }
+        try {
+            std.tasks.sleep(slow_delay)?
+            let res = solve_single_pane(specs[0u64])
+            2u64 + res.checksum
+        } catch {
+            std.tasks.Cancelled {} => 0u64
+        }
+    }
+}
