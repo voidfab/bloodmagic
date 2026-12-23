@@ -1,0 +1,257 @@
+namespace bm_voice_fx
+
+priv const TAPE_RING_LEN: u64 = 1024u64
+priv const TAPE_RING_MASK: u64 = 1023u64
+priv const WOW_RATE_HZ: f32 = 0.45
+priv const FLUTTER_RATE_HZ: f32 = 6.8
+priv const FLUTTER2_RATE_HZ: f32 = 11.3
+
+@derive(Copy)
+pub struct TapeConfig {
+    pub wow_depth: f32
+    pub flutter_depth: f32
+    pub dropout_rate: f32
+    pub azimuth_loss: f32
+    pub drive: f32
+    pub hiss_level: f32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TapeConfig.clean_reel() -> TapeConfig {
+    TapeConfig {
+        wow_depth: 0.18,
+        flutter_depth: 0.14,
+        dropout_rate: 0.05,
+        azimuth_loss: 0.18,
+        drive: 1.25,
+        hiss_level: 0.04,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TapeConfig.surveillance_cassette() -> TapeConfig {
+    TapeConfig {
+        wow_depth: 0.55,
+        flutter_depth: 0.48,
+        dropout_rate: 0.42,
+        azimuth_loss: 0.58,
+        drive: 1.75,
+        hiss_level: 0.14,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TapeConfig.decayed_archive() -> TapeConfig {
+    TapeConfig {
+        wow_depth: 0.88,
+        flutter_depth: 0.78,
+        dropout_rate: 0.80,
+        azimuth_loss: 0.85,
+        drive: 2.35,
+        hiss_level: 0.24,
+    }
+}
+
+pub struct TapeProcessor {
+    pub buf_l: [f32; 1024]
+    pub buf_r: [f32; 1024]
+    pub write_idx: u64
+    pub wow_ph: f32
+    pub flutter_ph: f32
+    pub flutter2_ph: f32
+    pub dropout_env: f32
+    pub dropout_target: f32
+    pub dropout_hold: u32
+    pub az_lp_l1: f32
+    pub az_lp_l2: f32
+    pub az_lp_r1: f32
+    pub az_lp_r2: f32
+    pub bump_l: f32
+    pub bump_r: f32
+    pub hyst_l: f32
+    pub hyst_r: f32
+    pub dc_x_l: f32
+    pub dc_y_l: f32
+    pub dc_x_r: f32
+    pub dc_y_r: f32
+    pub pk_l0: f32
+    pub pk_l1: f32
+    pub pk_l2: f32
+    pub pk_r0: f32
+    pub pk_r1: f32
+    pub pk_r2: f32
+    pub rng_state: u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TapeProcessor.new_with_seed(seed: u32) -> TapeProcessor {
+    let s = if seed == 0u32 { 0xA5A5_1F3Du32 } else { seed }
+    TapeProcessor {
+        buf_l: [0.0; 1024],
+        buf_r: [0.0; 1024],
+        write_idx: 0u64,
+        wow_ph: 0.0,
+        flutter_ph: 0.4,
+        flutter2_ph: 1.7,
+        dropout_env: 1.0,
+        dropout_target: 1.0,
+        dropout_hold: 0u32,
+        az_lp_l1: 0.0,
+        az_lp_l2: 0.0,
+        az_lp_r1: 0.0,
+        az_lp_r2: 0.0,
+        bump_l: 0.0,
+        bump_r: 0.0,
+        hyst_l: 0.0,
+        hyst_r: 0.0,
+        dc_x_l: 0.0,
+        dc_y_l: 0.0,
+        dc_x_r: 0.0,
+        dc_y_r: 0.0,
+        pk_l0: 0.0,
+        pk_l1: 0.0,
+        pk_l2: 0.0,
+        pk_r0: 0.0,
+        pk_r1: 0.0,
+        pk_r2: 0.0,
+        rng_state: s,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TapeProcessor.new() -> TapeProcessor {
+    TapeProcessor.new_with_seed(0xA5A5_1F3Du32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_tape_frac(buf: [f32; 1024], w: u64, delay_smp: f32) -> f32 {
+    let d = clampf(delay_smp, 1.0, 1020.0)
+    let d0 = d.to_u64()
+    let frac = d - d0.to_f32()
+    let idx0 = (w + TAPE_RING_LEN - d0) & TAPE_RING_MASK
+    let idx1 = (w + TAPE_RING_LEN - d0 - 1u64) & TAPE_RING_MASK
+    let s0 = buf[idx0]
+    let s1 = buf[idx1]
+    s0 + (s1 - s0) * frac
+}
+
+/// Physical magnetic tape degradation chain:
+/// - Dual-rate wow (0.45 Hz) + flutter (6.8 Hz) variable-delay pitch modulation
+/// - Intermittent oxide-shedding amplitude + HF dropouts
+/// - Azimuth misalignment low-pass roll-off & stereo phase skew
+/// - Soft hysteresis/tanh magnetic saturation + transformer low-end warmth
+/// - Pink-weighted stereo analog tape hiss
+@budget(max_heap_allocs: 0)
+pub fn process_tape(
+    mut tape: TapeProcessor,
+    input: StereoSample,
+    cfg: TapeConfig,
+) -> StereoSample {
+    let in_l = clampf(input.l, -4.0, 4.0)
+    let in_r = clampf(input.r, -4.0, 4.0)
+    let wow = clamp01(cfg.wow_depth)
+    let flutter = clamp01(cfg.flutter_depth)
+    let drop_rate = clamp01(cfg.dropout_rate)
+    let az_loss = clamp01(cfg.azimuth_loss)
+    let drive = clampf(cfg.drive, 0.5, 4.0)
+    let hiss = clamp01(cfg.hiss_level)
+
+    // Write input into fixed zero-alloc stereo delay ring
+    let w = tape.write_idx & TAPE_RING_MASK
+    tape.buf_l[w] = in_l
+    tape.buf_r[w] = in_r
+
+    // Advance wow (0.45 Hz) and dual-component flutter (6.8 Hz + 11.3 Hz) LFOs
+    tape.wow_ph = wrap_tau(tape.wow_ph + TAU_F32 * WOW_RATE_HZ * INV_SAMPLE_RATE)
+    tape.flutter_ph = wrap_tau(tape.flutter_ph + TAU_F32 * FLUTTER_RATE_HZ * INV_SAMPLE_RATE)
+    tape.flutter2_ph = wrap_tau(tape.flutter2_ph + TAU_F32 * FLUTTER2_RATE_HZ * INV_SAMPLE_RATE)
+
+    let mod_wow = wow * 220.0 * std.f32.sin(tape.wow_ph)
+    let mod_flut = flutter * 14.0 * (0.72 * std.f32.sin(tape.flutter_ph) + 0.28 * std.f32.sin(tape.flutter2_ph))
+    let az_skew = az_loss * 2.2
+    let delay_l = clampf(512.0 + mod_wow + mod_flut, 4.0, 1018.0)
+    let delay_r = clampf(512.0 + mod_wow + mod_flut + az_skew, 4.0, 1018.0)
+
+    let dl = read_tape_frac(tape.buf_l, w, delay_l)
+    let dr = read_tape_frac(tape.buf_r, w, delay_r)
+    tape.write_idx = (w + 1u64) & TAPE_RING_MASK
+
+    // Intermittent oxide-shedding amplitude dropouts
+    let rnd_drop = next_rng_f32(mut tape.rng_state)
+    if tape.dropout_hold > 0u32 {
+        tape.dropout_hold -= 1u32
+        if tape.dropout_hold == 0u32 {
+            tape.dropout_target = 1.0
+        }
+    } else if drop_rate > 0.001 {
+        let trig_thresh = 1.0 - drop_rate * 0.00045
+        if absf(rnd_drop) > trig_thresh {
+            let sev = clamp01(0.35 + 0.55 * absf(next_rng_f32(mut tape.rng_state)))
+            tape.dropout_target = clampf(1.0 - sev * (0.45 + 0.55 * drop_rate), 0.12, 0.92)
+            tape.dropout_hold = 720u32 + ((absf(rnd_drop) * 2800.0).to_u32())
+        }
+    }
+    let drop_slew: f32 = if tape.dropout_target < tape.dropout_env { 0.008 } else { 0.003 }
+    tape.dropout_env = tape.dropout_env + (tape.dropout_target - tape.dropout_env) * drop_slew
+
+    let dropped_l = dl * tape.dropout_env
+    let dropped_r = dr * tape.dropout_env
+
+    // Azimuth misalignment 2-stage HF roll-off (perceptually logarithmic 18 kHz -> 1.7 kHz)
+    let drop_dark = (1.0 - tape.dropout_env) * 0.55
+    let eff_loss = clamp01(az_loss + drop_dark)
+    let az_fc = clampf(18000.0 * fast_exp_neg(2.35 * eff_loss), 1400.0, 18000.0)
+    let az_alpha = one_pole_alpha(az_fc, SAMPLE_RATE_F32)
+
+    tape.az_lp_l1 = tape.az_lp_l1 + az_alpha * (dropped_l - tape.az_lp_l1)
+    tape.az_lp_l2 = tape.az_lp_l2 + az_alpha * (tape.az_lp_l1 - tape.az_lp_l2)
+    tape.az_lp_r1 = tape.az_lp_r1 + az_alpha * (dropped_r - tape.az_lp_r1)
+    tape.az_lp_r2 = tape.az_lp_r2 + az_alpha * (tape.az_lp_r1 - tape.az_lp_r2)
+
+    // Transformer head-bump warmth (~115 Hz gentle low boost)
+    let bump_alpha = one_pole_alpha(115.0, SAMPLE_RATE_F32)
+    tape.bump_l = tape.bump_l + bump_alpha * (tape.az_lp_l2 - tape.bump_l)
+    tape.bump_r = tape.bump_r + bump_alpha * (tape.az_lp_r2 - tape.bump_r)
+    let warm_l = tape.az_lp_l2 + tape.bump_l * 0.16
+    let warm_r = tape.az_lp_r2 + tape.bump_r * 0.16
+
+    // Magnetic hysteresis + asymmetric tanh saturation
+    let mag_l = fast_tanh(drive * (warm_l + 0.08 * warm_l * warm_l + 0.07 * tape.hyst_l))
+    let mag_r = fast_tanh(drive * (warm_r + 0.08 * warm_r * warm_r + 0.07 * tape.hyst_r))
+    tape.hyst_l = tape.hyst_l + 0.18 * (mag_l - tape.hyst_l)
+    tape.hyst_r = tape.hyst_r + 0.18 * (mag_r - tape.hyst_r)
+
+    // DC blocker after asymmetric saturation
+    let clean_l = mag_l - tape.dc_x_l + 0.996 * tape.dc_y_l
+    tape.dc_x_l = mag_l
+    tape.dc_y_l = clean_l
+    let clean_r = mag_r - tape.dc_x_r + 0.996 * tape.dc_y_r
+    tape.dc_x_r = mag_r
+    tape.dc_y_r = clean_r
+
+    // Stereo pink-weighted magnetic tape hiss (3-pole Kellet filter)
+    let wl = next_rng_f32(mut tape.rng_state)
+    let wr = next_rng_f32(mut tape.rng_state)
+    tape.pk_l0 = 0.99765 * tape.pk_l0 + wl * 0.0990460
+    tape.pk_l1 = 0.96300 * tape.pk_l1 + wl * 0.2965164
+    tape.pk_l2 = 0.57000 * tape.pk_l2 + wl * 1.0526913
+    let pink_l = (tape.pk_l0 + tape.pk_l1 + tape.pk_l2 + wl * 0.1848) * 0.12
+
+    tape.pk_r0 = 0.99765 * tape.pk_r0 + wr * 0.0990460
+    tape.pk_r1 = 0.96300 * tape.pk_r1 + wr * 0.2965164
+    tape.pk_r2 = 0.57000 * tape.pk_r2 + wr * 1.0526913
+    let pink_r = (tape.pk_r0 + tape.pk_r1 + tape.pk_r2 + wr * 0.1848) * 0.12
+
+    let out_l = clampf(clean_l + pink_l * hiss, -1.0, 1.0)
+    let out_r = clampf(clean_r + pink_r * hiss, -1.0, 1.0)
+    StereoSample { l: out_l, r: out_r }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TapeProcessor.process(
+    mut tape: TapeProcessor,
+    input: StereoSample,
+    cfg: TapeConfig,
+) -> StereoSample {
+    process_tape(mut tape, input, cfg)
+}

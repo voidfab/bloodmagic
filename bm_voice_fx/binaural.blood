@@ -1,0 +1,173 @@
+namespace bm_voice_fx
+
+priv const BINAURAL_RING_LEN: u64 = 64u64
+priv const BINAURAL_RING_MASK: u64 = 63u64
+priv const HEAD_RADIUS_M: f32 = 0.0875
+priv const SPEED_OF_SOUND_MPS: f32 = 343.0
+
+/// Computes the Woodworth-Schlosberg Interaural Time Difference (ITD) in samples at 48 kHz.
+/// Sign convention: negative for sources to the LEFT (`azimuth_rad < 0`, so right ear is delayed),
+/// positive for sources to the RIGHT (`azimuth_rad > 0`, so left ear is delayed).
+/// Maximum magnitude is ~31.5 samples (~0.66 ms at 48 kHz) at `±PI/2`.
+@budget(max_heap_allocs: 0)
+pub fn binaural_itd_samples(azimuth_rad: f32, elevation_rad: f32) -> f32 {
+    let az = finite_or(azimuth_rad, 0.0)
+    let el = clampf(elevation_rad, -HALF_PI_F32, HALF_PI_F32)
+    let lat_sin = clampf(std.f32.sin(az) * std.f32.cos(el), -1.0, 1.0)
+    let sign = if lat_sin < 0.0 { -1.0 } else { 1.0 }
+    let a_sin = absf(lat_sin)
+    let theta = fast_asin(a_sin)
+    let itd_s = (HEAD_RADIUS_M / SPEED_OF_SOUND_MPS) * (theta + a_sin)
+    sign * itd_s * SAMPLE_RATE_F32
+}
+
+pub struct BinauralPanner {
+    pub ring: [f32; 64]
+    pub write_idx: u64
+    pub head_lp_l: f32
+    pub head_lp_r: f32
+    pub rear_notch_l: Biquad
+    pub rear_notch_r: Biquad
+    pub rear_lp_l: f32
+    pub rear_lp_r: f32
+    pub last_notch_hz: f32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn BinauralPanner.new() -> BinauralPanner {
+    let nl = Biquad.identity()
+    let nr = Biquad.identity()
+    Biquad.set_notch(mut nl, 6800.0, 3.2, SAMPLE_RATE_F32)
+    Biquad.set_notch(mut nr, 6800.0, 3.2, SAMPLE_RATE_F32)
+    BinauralPanner {
+        ring: [0.0; 64],
+        write_idx: 0u64,
+        head_lp_l: 0.0,
+        head_lp_r: 0.0,
+        rear_notch_l: nl,
+        rear_notch_r: nr,
+        rear_lp_l: 0.0,
+        rear_lp_r: 0.0,
+        last_notch_hz: 6800.0,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn BinauralPanner.reset(mut p: BinauralPanner) {
+    for i in 0u64..BINAURAL_RING_LEN {
+        p.ring[i] = 0.0
+    }
+    p.write_idx = 0u64
+    p.head_lp_l = 0.0
+    p.head_lp_r = 0.0
+    Biquad.reset(mut p.rear_notch_l)
+    Biquad.reset(mut p.rear_notch_r)
+    p.rear_lp_l = 0.0
+    p.rear_lp_r = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_delay_frac(ring: [f32; 64], w: u64, delay_smp: f32) -> f32 {
+    let d = clampf(delay_smp, 0.0, 60.0)
+    let d0 = d.to_u64()
+    let frac = d - d0.to_f32()
+    let idx0 = (w + BINAURAL_RING_LEN - d0) & BINAURAL_RING_MASK
+    let idx1 = (w + BINAURAL_RING_LEN - d0 - 1u64) & BINAURAL_RING_MASK
+    let s0 = ring[idx0]
+    let s1 = ring[idx1]
+    s0 + (s1 - s0) * frac
+}
+
+/// Spatializes a mono source in true 3D headphone stereo using:
+/// - Woodworth-Schlosberg ITD circular delay ring (up to ~0.66 ms / ~31.5 samples at 48 kHz)
+/// - Distance-aware ILD attenuation
+/// - 1-pole head-shadow low-pass filter on the far ear
+/// - Pinna rear-hemisphere notch + subtle air darkening when behind the listener's head (`|azimuth| > PI/2`)
+@budget(max_heap_allocs: 0)
+pub fn process_binaural(
+    mut panner: BinauralPanner,
+    mono_in: f32,
+    azimuth_rad: f32,
+    distance_m: f32,
+    elevation_rad: f32,
+) -> StereoSample {
+    let x = clampf(mono_in, -4.0, 4.0)
+    let az = finite_or(azimuth_rad, 0.0)
+    let el = clampf(elevation_rad, -HALF_PI_F32, HALF_PI_F32)
+    let dist = clampf(distance_m, 0.15, 50.0)
+
+    let w = panner.write_idx & BINAURAL_RING_MASK
+    panner.ring[w] = x
+
+    // Exact signed ITD: negative = source on LEFT (delay R), positive = source on RIGHT (delay L)
+    let signed_itd = binaural_itd_samples(az, el)
+    let delay_l = if signed_itd > 0.0 { signed_itd } else { 0.0 }
+    let delay_r = if signed_itd < 0.0 { -signed_itd } else { 0.0 }
+
+    let tap_l = read_delay_frac(panner.ring, w, delay_l)
+    let tap_r = read_delay_frac(panner.ring, w, delay_r)
+    panner.write_idx = (w + 1u64) & BINAURAL_RING_MASK
+
+    // Lateralization and near-field proximity boost
+    let cos_el = std.f32.cos(el)
+    let lat_signed = clampf(std.f32.sin(az) * cos_el, -1.0, 1.0)
+    let lat = absf(lat_signed)
+    let proximity = clamp01((1.2 - dist) / 1.05)
+
+    // Interaural Level Difference (ILD): near ear stronger, far ear shadowed
+    let far_atten = 1.0 - (0.56 + 0.16 * proximity) * lat
+    let near_boost = 1.0 + 0.12 * lat
+    let gain_l = if lat_signed <= 0.0 { near_boost } else { far_atten }
+    let gain_r = if lat_signed >= 0.0 { near_boost } else { far_atten }
+
+    // 1-pole head-shadow low-pass filter on the far ear (smoothly blended across 0/PI for exact symmetry)
+    let shadow_fc = 18000.0 - 16650.0 * lat * lat
+    let lat_pos = clamp01(lat_signed)
+    let lat_neg = clamp01(-lat_signed)
+    let fc_l = if lat_pos > 0.0 { shadow_fc } else { 18000.0 }
+    let fc_r = if lat_neg > 0.0 { shadow_fc } else { 18000.0 }
+    let alpha_l = one_pole_alpha(fc_l, SAMPLE_RATE_F32)
+    let alpha_r = one_pole_alpha(fc_r, SAMPLE_RATE_F32)
+
+    panner.head_lp_l = panner.head_lp_l + alpha_l * (tap_l - panner.head_lp_l)
+    panner.head_lp_r = panner.head_lp_r + alpha_r * (tap_r - panner.head_lp_r)
+
+    let sh_l = tap_l + lat_pos * (panner.head_lp_l - tap_l)
+    let sh_r = tap_r + lat_neg * (panner.head_lp_r - tap_r)
+
+    // Rear-hemisphere pinna notch (~6.8 kHz shifted slightly by elevation) + subtle rear dulling
+    let rear = clamp01(-std.f32.cos(az)) * cos_el
+    let target_notch = clampf(6800.0 + 1100.0 * std.f32.sin(el), 5200.0, 8600.0)
+    if absf(target_notch - panner.last_notch_hz) > 120.0 {
+        Biquad.set_notch(mut panner.rear_notch_l, target_notch, 3.2, SAMPLE_RATE_F32)
+        Biquad.set_notch(mut panner.rear_notch_r, target_notch, 3.2, SAMPLE_RATE_F32)
+        panner.last_notch_hz = target_notch
+    }
+
+    let n_l = Biquad.process(mut panner.rear_notch_l, sh_l)
+    let n_r = Biquad.process(mut panner.rear_notch_r, sh_r)
+    let rear_alpha = one_pole_alpha(4600.0, SAMPLE_RATE_F32)
+    panner.rear_lp_l = panner.rear_lp_l + rear_alpha * (n_l - panner.rear_lp_l)
+    panner.rear_lp_r = panner.rear_lp_r + rear_alpha * (n_r - panner.rear_lp_r)
+
+    let rear_mix = rear * 0.72
+    let pinna_l = sh_l * (1.0 - rear_mix) + (n_l * 0.70 + panner.rear_lp_l * 0.30) * rear_mix
+    let pinna_r = sh_r * (1.0 - rear_mix) + (n_r * 0.70 + panner.rear_lp_r * 0.30) * rear_mix
+
+    // Smooth inverse-distance attenuation
+    let dist_gain = 1.0 / (0.62 + 0.38 * dist)
+    let out_l = clampf(pinna_l * gain_l * dist_gain, -1.0, 1.0)
+    let out_r = clampf(pinna_r * gain_r * dist_gain, -1.0, 1.0)
+    StereoSample { l: out_l, r: out_r }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn BinauralPanner.process(
+    mut panner: BinauralPanner,
+    mono_in: f32,
+    azimuth_rad: f32,
+    distance_m: f32,
+    elevation_rad: f32,
+) -> StereoSample {
+    process_binaural(mut panner, mono_in, azimuth_rad, distance_m, elevation_rad)
+}

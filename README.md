@@ -1,10 +1,10 @@
 # bloodmagic
 
-Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + Multi-Camera Found-Footage Optics + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
+Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + Multi-Camera Found-Footage & Entity Compositing + Microfiche Dossier Optics + Voice/Tape/Binaural DSP + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
 
-## Workspace Packages (`39` Members)
+## Workspace Packages (`45` Members)
 
-### 24 Core Libraries
+### 28 Core Libraries
 
 | Package | Role | Dependencies |
 | --- | --- | --- |
@@ -32,15 +32,21 @@ Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + CoreT
 | `bm_controls/` | Zero-alloc **3D PBR sculpted mechanical & optical hardware control library** (`SculptedKeycap`, `OpticalFlipGuard` two-step 0–115° safety interlock, `CncEncoder` 24-LED collar & detents, `PrecisionFader`, `ToggleBreaker`, `StudioLight`, 48 kHz procedural mechanical foley synth `FoleyWavBundle`, composable `MSL_CONTROLS_LIB`: `bm_shade_keycap`, `bm_shade_cnc_encoder`, `bm_shade_precision_fader`, `bm_shade_toggle_breaker`, `bm_shade_optical_flip_guard`) | Pure Blood |
 | `bm_footage/` | Zero-alloc **4-camera found-footage, CCTV, FLIR thermal & Betacam optics engine** (`FootageSwitcher`, `Viewpoint`: Bodycam / CCTV / Thermal / Broadcast + quad-view split, `BodycamMotion`, `CctvTrackBox`, `quantize_cctv_time`, `thermal_norm`, composable `MSL_FOOTAGE_LIB`: `bm_ftg_fisheye_uv`, `bm_ftg_bodycam_grade`, `bm_ftg_cctv_grade`, `bm_ftg_thermal_ironbow`, `bm_ftg_thermal_grade`, `bm_ftg_betacam_grade`, `bm_ftg_apply_cut_static`) | Pure Blood |
 | `bm_drone/` | Zero-alloc **48 kHz stereo 16-bit PCM dark-ambient horror soundscape engine** (`DroneRig`, `sample_sub_drone`, `sample_bowed_metal`, `sample_phantom_choir`, 4-viewpoint `sample_perspective_bed`, `sample_cut_burst`, `sample_drone_mix`, `write_wav_header`, `write_pcm16_stereo`) | Pure Blood |
+| `bm_dossier/` | Zero-alloc **1974 archival microfiche, cotton-paper dossier & UV inspection optics library** (`MicroficheCarriage` critically damped pan/zoom/focus & tungsten lamp warmth, `InspectionLoupe` UV reveal beam, `RedactionMask` 8-bar fluorescence decay, composable `MSL_DOSSIER_LIB`: `bm_dos_microfiche_optics`, `bm_dos_cotton_paper`, `bm_dos_redaction_bar`, `bm_dos_optical_loupe`, `bm_dos_loupe_refract_uv`, `bm_dos_rubber_stamp`) | Pure Blood |
+| `bm_voice_fx/` | Zero-alloc **48 kHz stereo speech-formant, PA intercom, analog tape, binaural ITD/ILD & shortwave Morse DSP library** (`PhonemeVoice`, `sample_whisper_phrase`, `PaIntercom`, `TapeProcessor` wow/flutter/hiss/saturation, `BinauralPanner` azimuth/elevation ITD+head-shadowing, `MorseKeyer` / `encode_morse_timings` / `sample_shortwave_morse`) | Pure Blood |
+| `bm_entity/` | Zero-alloc **multi-sensor photographic/sprite entity actor & `.bment` atlas library** + **`scripts/bake_entity.py`** prep tool (`EntityActor`, `SensorProfile` Bodycam/CCTV/Thermal/NightShot-IR gating, `step_blink_stalker`, `project_entity_screen`, `pose_atlas_tile`, composable `MSL_ENTITY_LIB`: `bm_ent_composite_visible_anim`, `bm_ent_composite_thermal`, `bm_ent_composite_ir_eyeshine`) | Pure Blood (+ Python `scripts/bake_entity.py`) |
+| `bm_vfx/` | Persistent zero-realloc **16,384-particle Apple Silicon Metal GPU VFX & atmospheric shader engine** (`ParticleSystem` 4-mode `AshGodRays`/`FrostStorm`/`VoronoiShatter`/`ElectroSwarm` curl-noise advection + volumetric scatter + anamorphic streaks, composable `MSL_VFX_LIB`: `bmx_curl_noise_2d`/`3d`, `bmx_voronoi_fracture`, `bmx_volumetric_godrays`, `bmx_glass_raindrop_trail`, `bmx_electro_arc`, `bmx_aces_filmic`) | `metal`, `bm_core` |
 
-### 15 Flagship Examples
+### 17 Flagship Examples
 
-#### Frontier Typography & 3D PBR Tactile Controls (`2` Apps)
+#### Frontier Typography, 3D PBR Controls, Metal VFX & Found-Footage (`4` Apps)
 
 | Example | Role | Packages Used |
 | --- | --- | --- |
 | `examples/type_foundry/` | **`TYPE FOUNDRY // SDF MATERIAL STUDIO`** — Full-bleed `1280×760` (`2560×1520` Retina 2x) real-time **CoreText + 11-pass Jump-Flood GPU SDF** 6-material typography studio (`Embossed Brass`, `Liquid Glass`, `Neon Tube`, `Letterpress Ink`, `Phosphor CRT`, `Corroded Stencil` + 6-plate architectural gallery, 4 live kinetic SDF VFX, 6 CoreText families, 18 s choreographed tour, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `ui` |
 | `examples/tactile_deck/` | **`TACTILE DECK // 3D PBR HARDWARE STUDIO`** — Full-bleed `1280×760` interactive **3D PBR sculpted mechanical & optical control studio** (`SculptedKeycap` bank, `OpticalFlipGuard` safety-interlock arming bay, `CncEncoder` 24-LED detented dials, `PrecisionFader` channels, `ToggleBreaker` switches, dynamic `StudioLight` specular tracking, 16 s choreographed demo, 48 kHz stereo mechanical foley WAV, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_controls`, `ui` |
+| `examples/vfx_stage/` | **`VFX STAGE // 16,384-PARTICLE METAL VFX SHOWCASE`** — Full-bleed `1280×760` real-time **GPU particle & atmospheric VFX stage** on `bm_vfx.ParticleSystem` (`AshGodRays`, `FrostStorm`, `VoronoiShatter`, `ElectroSwarm`, interactive cursor vortex/shatter/arc emitters, 16 s 4-act choreographed reel, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_vfx`, `ui` |
+| `examples/blindspot/` | **`BLIND SPOT // MULTI-CAMERA FOUND-FOOTAGE CONSOLE`** — Full-bleed `1280×760` 40-second 5-act interactive **found-footage surveillance & broadcast console** composing `bm_type`, `bm_controls`, `bm_footage`, and `bm_drone` (4 camera viewpoints + 2×2 quad-view matrix, live JFA SDF title cards, 3D PBR mechanical deck controls, automatic procedural 960×540 BGRA8 plate fallback when external `plates/` are absent, 48 kHz stereo dark-ambient soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_footage`, `bm_drone`, `ui` |
 
 #### Studio, Fluid Physics & Spatial Desktop (`6` Apps)
 
@@ -90,12 +96,12 @@ let rc = field.step_and_shade(uniforms, 8u64, mut stats)?
 ## Quick Start
 
 ```sh
-# Check, lint all 38 own packages, and run the entire native test suite
+# Check, lint all 44 own packages, and run the entire native test suite
 blood check
-blood lint bm_core bm_gpu bm_looks bm_glass bm_canvas bm_export bm_audio bm_scene bm_physics bm_wm bm_tactile bm_episode bm_sound bm_scene3d bm_camcorder bm_bathysphere bm_terminal bm_stripchart bm_tilering bm_type bm_controls bm_footage bm_drone prism_studio avatar_studio hyperfluid_console aetherium_os photonic_fluid_os nexus_desktop signal09 orbital12 frequency04 stairwell087 mainframe079 siteecho meridian_vault type_foundry tactile_deck
+blood lint bm_core bm_gpu bm_looks bm_glass bm_canvas bm_export bm_audio bm_scene bm_physics bm_wm bm_tactile bm_episode bm_sound bm_scene3d bm_camcorder bm_bathysphere bm_terminal bm_stripchart bm_tilering bm_type bm_controls bm_footage bm_drone bm_dossier bm_voice_fx bm_entity bm_vfx prism_studio avatar_studio hyperfluid_console aetherium_os photonic_fluid_os nexus_desktop signal09 orbital12 frequency04 stairwell087 mainframe079 siteecho meridian_vault type_foundry tactile_deck vfx_stage blindspot
 BLOOD_NO_VERDICT_CACHE=1 blood test --show-output
 
-# Build all 15 flagship apps
+# Build all 17 flagship apps
 blood build prism_studio.main -o bloodmagic-prism
 blood build avatar_studio.main -o bloodmagic-avatar
 blood build hyperfluid_console.main -o bloodmagic-hyperfluid
@@ -111,10 +117,14 @@ blood build siteecho.main -o bloodmagic-siteecho
 blood build meridian_vault.main -o bloodmagic-meridian-vault
 blood build type_foundry.main -o bloodmagic-type-foundry
 blood build tactile_deck.main -o bloodmagic-tactile-deck
+blood build vfx_stage.main -o bloodmagic-vfx-stage
+blood build blindspot.main -o bloodmagic-blindspot
 
 # Interactive launch (set NEXUS_REPO_DIR to monitor any git repo in nexus_desktop; defaults to ".")
 ./bloodmagic-type-foundry
 ./bloodmagic-tactile-deck
+./bloodmagic-vfx-stage
+./bloodmagic-blindspot
 ./bloodmagic-prism
 ./bloodmagic-avatar
 ./bloodmagic-hyperfluid
@@ -129,6 +139,8 @@ NEXUS_REPO_DIR=. ./bloodmagic-nexus
 # Headless 120-frame 60 Hz soak telemetry (real OS sleep + RSS + GPU timing)
 ./bloodmagic-type-foundry --soak-frames 120
 ./bloodmagic-tactile-deck --soak-frames 120
+./bloodmagic-vfx-stage --soak-frames 120
+./bloodmagic-blindspot --soak-frames 120
 ./bloodmagic-fluid --sim vortex --look hdr --soak-frames 120
 ./bloodmagic-nexus --soak-frames 120
 ./bloodmagic-signal09 --soak-frames 120
@@ -140,6 +152,8 @@ NEXUS_REPO_DIR=. ./bloodmagic-nexus
 # Zero-PNG-disk 60 fps H.264 MP4 stream via bm_export.Mp4Pipe (with 48 kHz AAC audio where scored)
 ./bloodmagic-type-foundry --export-mp4 bloodmagic-type-foundry.mp4 --frames 1080
 ./bloodmagic-tactile-deck --export-mp4 bloodmagic-tactile-deck.mp4 --frames 960
+./bloodmagic-vfx-stage --export-mp4 bloodmagic-vfx-stage.mp4 --frames 960
+./bloodmagic-blindspot --export-mp4 bloodmagic-blindspot.mp4 --frames 2400
 ./bloodmagic-fluid --sim vortex --look hdr --export-mp4 bloodmagic-fluid.mp4 --frames 120
 ./bloodmagic-nexus --export-mp4 bloodmagic-nexus.mp4 --frames 180
 ./bloodmagic-signal09 --export-mp4 bloodmagic-signal09.mp4 --frames 1440
@@ -151,6 +165,8 @@ NEXUS_REPO_DIR=. ./bloodmagic-nexus
 # Headless Retina 2x PNG captures
 ./bloodmagic-type-foundry --mode gallery --time 1.5 --screenshot type-foundry-gallery.png
 ./bloodmagic-tactile-deck --preset active --screenshot tactile-deck-active.png
+./bloodmagic-vfx-stage --mode shatter --screenshot vfx-stage-shatter.png
+./bloodmagic-blindspot --time 20.0 --screenshot blindspot-act3.png
 ./bloodmagic-fluid --sim vortex --look hdr --frames 60 --screenshot bloodmagic-fluid-vortex.png
 ./bloodmagic-nexus --layout spatial --backdrop grid --screenshot bloodmagic-nexus-spatial.png
 ./bloodmagic-signal09 --time 8.4 --screenshot signal09-act2-carrier.png
@@ -172,7 +188,9 @@ NEXUS_REPO_DIR=. ./bloodmagic-nexus
 
 ## Verified Apple Silicon Receipts (Apple M2 Max)
 
-- **Workspace checks**: `blood check` PASS, `blood lint` **0 findings** across all **38** checked packages (`23` pure/Blood/CoreText libraries + `15` examples; `metal` FFI crate tested natively), **`145 / 145`** native tests PASS (`0` failed, `0` skipped, `0` refused).
+- **Workspace checks**: `blood check` PASS, `blood lint` **0 findings** across all **44** checked packages (`27` pure/Blood/CoreText/Metal libraries + `17` examples; `metal` FFI crate tested natively), **`170 / 170`** native tests PASS (`0` failed, `0` skipped, `0` refused).
+- **`bm_dossier`, `bm_voice_fx`, `bm_entity` (+ `scripts/bake_entity.py`), `bm_vfx` & flagship showcases (`examples/vfx_stage`, `examples/blindspot`)**:
+  - Native test suite proves zero-alloc `MicroficheCarriage` / `InspectionLoupe` / `RedactionMask` UV fluorescence & `MSL_DOSSIER_LIB`; 48 kHz stereo `PhonemeVoice` / `PaIntercom` / `TapeProcessor` / `BinauralPanner` / `MorseKeyer` DSP; multi-sensor `EntityActor` blink-stalker kinematics, screen projection & `MSL_ENTITY_LIB`; 16,384-particle Metal GPU `ParticleSystem` across all 4 VFX modes (`AshGodRays`, `FrostStorm`, `VoronoiShatter`, `ElectroSwarm`) with `0` steady-state heap allocs; and `examples/blindspot` 40 s 5-act director, JFA SDF title cards, 4-camera + quad-view GPU pipeline with automatic procedural plate fallback, and 48 kHz dark-ambient soundtrack.
 - **`examples/type_foundry` (`1280×760` CoreText + 11-pass Jump-Flood GPU SDF + 6-material studio on `bm_type`) — 120-frame 60 Hz soak (`--soak-frames 120`)**:
   - `wall_ms=2498`, OS CPU **`~1.6%`**, 11-pass GPU JFA SDF bake **`1.14 ms`**, real-time material shade **`0.62 ms`** mean (`1.22 ms` max, `>1,600 FPS` shade headroom), **`0`** steady-state heap allocs, RSS `31,888 KB` -> `31,984 KB` (`+96 KB` flat).
 - **`examples/tactile_deck` (`1280×760` 3D PBR mechanical/optical hardware control deck on `bm_controls`) — 120-frame 60 Hz soak (`--soak-frames 120`)**:

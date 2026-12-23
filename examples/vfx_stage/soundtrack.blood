@@ -1,0 +1,307 @@
+namespace vfx_stage
+
+pub const AUDIO_SAMPLE_RATE: u64 = 48_000u64
+pub const AUDIO_CHANNELS: u64 = 2u64
+pub const AUDIO_BITS: u64 = 16u64
+pub const FILM_DURATION_SEC: u64 = 16u64
+pub const FILM_DURATION_F32: f32 = 16.0
+pub const FILM_FPS: u64 = 60u64
+pub const FILM_TOTAL_FRAMES: u64 = FILM_DURATION_SEC * FILM_FPS
+pub const AUDIO_TOTAL_FRAMES: u64 = FILM_DURATION_SEC * AUDIO_SAMPLE_RATE
+pub const WAV_DATA_BYTES: u64 = AUDIO_TOTAL_FRAMES * AUDIO_CHANNELS * 2u64
+pub const WAV_TOTAL_BYTES: u64 = 44u64 + WAV_DATA_BYTES
+
+priv const TAU_F32: f32 = 6.28318530718
+priv const INV_SR: f32 = 1.0 / 48000.0
+
+@derive(Copy)
+pub struct SoundtrackStats {
+    pub total_frames: u64
+    pub peak_l: f32
+    pub peak_r: f32
+    pub stereo_diff_rms: f32
+}
+
+pub struct SoundtrackBundle {
+    pub wav: std.bytes.Bytes
+    pub stats: SoundtrackStats
+}
+
+@derive(Copy)
+priv struct Rng {
+    state: u32
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn Rng.next_f32(mut r: Rng) -> f32 {
+    let x = r.state
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    r.state = x
+    let u = (x >> 8u32).to_f32() * (1.0 / 16777216.0)
+    u * 2.0 - 1.0
+}
+
+@derive(Copy)
+priv struct Bandpass {
+    ic1eq: f32
+    ic2eq: f32
+    g: f32
+    k: f32
+    a1: f32
+    a2: f32
+    a3: f32
+}
+
+priv fn Bandpass.new(freq_hz: f32, q: f32) -> Bandpass {
+    let g = std.f32.tan(3.14159265 * freq_hz * INV_SR)
+    let k = 1.0 / q
+    let a1 = 1.0 / (1.0 + g * (g + k))
+    let a2 = g * a1
+    let a3 = g * a2
+    Bandpass { ic1eq: 0.0, ic2eq: 0.0, g, k, a1, a2, a3 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Bandpass.set_freq(mut bp: Bandpass, freq_hz: f32, q: f32) {
+    let f = if freq_hz < 40.0 { 40.0 } else if freq_hz > 14000.0 { 14000.0 } else { freq_hz }
+    bp.g = std.f32.tan(3.14159265 * f * INV_SR)
+    bp.k = 1.0 / q
+    bp.a1 = 1.0 / (1.0 + bp.g * (bp.g + bp.k))
+    bp.a2 = bp.g * bp.a1
+    bp.a3 = bp.g * bp.a2
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Bandpass.process(mut bp: Bandpass, v0: f32) -> f32 {
+    let v3 = v0 - bp.ic2eq
+    let v1 = bp.a1 * bp.ic1eq + bp.a2 * v3
+    let v2 = bp.ic2eq + bp.a2 * bp.ic1eq + bp.a3 * v3
+    bp.ic1eq = 2.0 * v1 - bp.ic1eq
+    bp.ic2eq = 2.0 * v2 - bp.ic2eq
+    v1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clampf(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = clampf((x - e0) / (e1 - e0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn act_window(t: f32, start_s: f32, end_s: f32) -> f32 {
+    let fade_in = smoothstep(start_s - 0.18, start_s + 0.32, t)
+    let fade_out = 1.0 - smoothstep(end_s - 0.32, end_s + 0.18, t)
+    fade_in * fade_out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_u16_le(mut dst: [u8], off: u64, v: u16) {
+    dst[off] = (v & 0xFFu16).to_u8()
+    dst[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_u32_le(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = (v & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_i16_le(mut dst: [u8], off: u64, sample: f32) {
+    let s = clampf(sample, -0.995, 0.995)
+    let v = (s * 32767.0).to_i32()
+    let clamped = if v < -32767 { -32767 } else if v > 32767 { 32767 } else { v }
+    write_u16_le(mut dst, off, (clamped & 0xFFFF).to_u16())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_wav_header(mut dst: [u8]) {
+    dst[0u64] = 82u8; dst[1u64] = 73u8; dst[2u64] = 70u8; dst[3u64] = 70u8
+    write_u32_le(mut dst, 4u64, (WAV_TOTAL_BYTES - 8u64).to_u32())
+    dst[8u64] = 87u8; dst[9u64] = 65u8; dst[10u64] = 86u8; dst[11u64] = 69u8
+    dst[12u64] = 102u8; dst[13u64] = 109u8; dst[14u64] = 116u8; dst[15u64] = 32u8
+    write_u32_le(mut dst, 16u64, 16u32)
+    write_u16_le(mut dst, 20u64, 1u16)
+    write_u16_le(mut dst, 22u64, AUDIO_CHANNELS.to_u16())
+    write_u32_le(mut dst, 24u64, AUDIO_SAMPLE_RATE.to_u32())
+    write_u32_le(mut dst, 28u64, (AUDIO_SAMPLE_RATE * AUDIO_CHANNELS * 2u64).to_u32())
+    write_u16_le(mut dst, 32u64, (AUDIO_CHANNELS * 2u64).to_u16())
+    write_u16_le(mut dst, 34u64, AUDIO_BITS.to_u16())
+    dst[36u64] = 100u8; dst[37u64] = 97u8; dst[38u64] = 116u8; dst[39u64] = 97u8
+    write_u32_le(mut dst, 40u64, WAV_DATA_BYTES.to_u32())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn glass_chime(t: f32, onset: f32, freq: f32) -> f32 {
+    if t < onset { return 0.0 }
+    let dt = t - onset
+    if dt > 2.6 { return 0.0 }
+    let atk = clampf(dt * 260.0, 0.0, 1.0)
+    let env = atk * std.f32.exp(-dt * 2.15)
+    let p1 = std.f32.sin(TAU_F32 * freq * dt)
+    let p2 = 0.42 * std.f32.sin(TAU_F32 * freq * 2.756 * dt) * std.f32.exp(-dt * 2.8)
+    let p3 = 0.24 * std.f32.sin(TAU_F32 * freq * 4.183 * dt) * std.f32.exp(-dt * 4.4)
+    (p1 + p2 + p3) * env
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arc_zap(t: f32, onset: f32, noise: f32) -> f32 {
+    if t < onset { return 0.0 }
+    let dt = t - onset
+    if dt > 0.14 { return 0.0 }
+    let env = std.f32.exp(-dt * 28.0)
+    let buzz = std.f32.sin(TAU_F32 * 240.0 * dt) * 0.45 + std.f32.sin(TAU_F32 * 1860.0 * dt) * 0.35
+    (buzz + noise * 0.95) * env
+}
+
+/// Synthesizes the 16-second 48 kHz 16-bit Stereo atmospheric VFX soundscape synced 1:1 to all 4 acts:
+/// Act I (0-4s): warm skylight wind + ash ember crackle
+/// Act II (4-8s): sub-zero arctic wind sweep + crystalline ice chimes
+/// Act III (8-12s): Voronoi glass shatter chimes + resonant prismatic drone
+/// Act IV (12-16s): high-voltage electrostatic hum + stereo plasma arc zaps
+pub fn synthesize_vfx_soundtrack() -> SoundtrackBundle {
+    let wav = std.bytes.Bytes.zeroed(WAV_TOTAL_BYTES)
+    let dst: [u8] = wav.slice_mut(0u64, WAV_TOTAL_BYTES)
+    write_wav_header(mut dst)
+
+    let rng_l = Rng { state: 0x51A7_9C23u32 }
+    let rng_r = Rng { state: 0x8F42_D109u32 }
+
+    let wind_l = Bandpass.new(260.0, 2.2)
+    let wind_r = Bandpass.new(310.0, 2.2)
+    let frost_l = Bandpass.new(1180.0, 4.8)
+    let frost_r = Bandpass.new(1340.0, 4.8)
+    let crackle_l = Bandpass.new(3400.0, 1.8)
+    let crackle_r = Bandpass.new(3900.0, 1.8)
+    let arc_l = Bandpass.new(2400.0, 2.6)
+    let arc_r = Bandpass.new(2850.0, 2.6)
+
+    let ph_sub: f32 = 0.0
+    let ph_pad1: f32 = 0.0
+    let ph_pad2: f32 = 0.0
+    let ph_hum60: f32 = 0.0
+    let ph_hum120: f32 = 0.0
+    let crack_env_l: f32 = 0.0
+    let crack_env_r: f32 = 0.0
+
+    let peak_l: f32 = 0.0
+    let peak_r: f32 = 0.0
+    let diff_sq_sum: f64 = 0.0
+
+    for i in 0u64..AUDIO_TOTAL_FRAMES {
+        let t = i.to_f32() * INV_SR
+        let nl = rng_l.next_f32()
+        let nr = rng_r.next_f32()
+
+        // Smoothly sweep resonant filters every 64 samples (zero alloc, ultra-fast)
+        if (i & 63u64) == 0u64 {
+            let w_mod = 210.0 + 140.0 * std.f32.sin(t * 0.72)
+            wind_l.set_freq(w_mod, 2.4)
+            wind_r.set_freq(w_mod * 1.18 + 30.0 * std.f32.cos(t * 0.54), 2.4)
+
+            let f_mod = 920.0 + 680.0 * (0.5 + 0.5 * std.f32.sin(t * 1.15))
+            frost_l.set_freq(f_mod, 5.2)
+            frost_r.set_freq(f_mod * 1.14, 5.2)
+        }
+
+        // Act envelopes (0-4s, 4-8s, 8-12s, 12-16s)
+        let w1 = act_window(t, 0.0, 4.0)
+        let w2 = act_window(t, 4.0, 8.0)
+        let w3 = act_window(t, 8.0, 12.0)
+        let w4 = act_window(t, 12.0, 16.0)
+
+        // Base oscillators
+        ph_sub += TAU_F32 * 55.0 * INV_SR
+        if ph_sub > TAU_F32 { ph_sub -= TAU_F32 }
+        ph_pad1 += TAU_F32 * 110.0 * INV_SR
+        if ph_pad1 > TAU_F32 { ph_pad1 -= TAU_F32 }
+        ph_pad2 += TAU_F32 * 164.81 * INV_SR
+        if ph_pad2 > TAU_F32 { ph_pad2 -= TAU_F32 }
+        ph_hum60 += TAU_F32 * 60.0 * INV_SR
+        if ph_hum60 > TAU_F32 { ph_hum60 -= TAU_F32 }
+        ph_hum120 += TAU_F32 * 120.0 * INV_SR
+        if ph_hum120 > TAU_F32 { ph_hum120 -= TAU_F32 }
+
+        let sub = std.f32.sin(ph_sub)
+        let pad_warm = std.f32.sin(ph_pad1) * 0.55 + std.f32.sin(ph_pad2) * 0.45
+
+        // Act I: Warm skylight thermal wind + crisp volcanic ember crackle pops
+        if nl > 0.9962 { crack_env_l = 0.85 }
+        if nr > 0.9960 { crack_env_r = 0.85 }
+        crack_env_l *= 0.992
+        crack_env_r *= 0.992
+        let act1_l = (wind_l.process(nl) * 0.62 + sub * 0.16 + pad_warm * 0.11 + crackle_l.process(nl) * crack_env_l * 1.45) * w1
+        let act1_r = (wind_r.process(nr) * 0.62 + sub * 0.16 + pad_warm * 0.11 + crackle_r.process(nr) * crack_env_r * 1.45) * w1
+
+        // Act II: Sub-zero howling arctic wind + shimmering crystalline ice chimes
+        let ice_chime_l = glass_chime(t, 4.35, 1760.0) * 0.22 + glass_chime(t, 5.80, 2349.3) * 0.20 + glass_chime(t, 7.05, 2637.0) * 0.18
+        let ice_chime_r = glass_chime(t, 4.95, 2093.0) * 0.22 + glass_chime(t, 6.40, 2793.8) * 0.20 + glass_chime(t, 7.35, 3136.0) * 0.18
+        let act2_l = (frost_l.process(nl) * 0.72 + wind_l.process(nl) * 0.35 + sub * 0.14 + ice_chime_l) * w2
+        let act2_r = (frost_r.process(nr) * 0.72 + wind_r.process(nr) * 0.35 + sub * 0.14 + ice_chime_r) * w2
+
+        // Act III: Voronoi glass shatter chimes + shimmering stereo harmonic glass chords
+        let shat_l = glass_chime(t, 8.05, 1046.5) * 0.36
+            + glass_chime(t, 8.18, 1568.0) * 0.28
+            + glass_chime(t, 8.55, 2093.0) * 0.26
+            + glass_chime(t, 9.40, 1318.5) * 0.28
+            + glass_chime(t, 10.65, 1975.5) * 0.26
+            + glass_chime(t, 11.20, 2489.0) * 0.22
+        let shat_r = glass_chime(t, 8.08, 1174.7) * 0.34
+            + glass_chime(t, 8.26, 1760.0) * 0.28
+            + glass_chime(t, 8.85, 2349.3) * 0.26
+            + glass_chime(t, 9.75, 1480.0) * 0.28
+            + glass_chime(t, 10.90, 2217.5) * 0.26
+            + glass_chime(t, 11.45, 2960.0) * 0.22
+        let spatial_drone = sub * 0.24 + std.f32.sin(ph_pad1 * 1.5 + 0.4 * std.f32.sin(t * 2.2)) * 0.16
+        let act3_l = (spatial_drone + shat_l + frost_l.process(nl) * 0.18) * w3
+        let act3_r = (spatial_drone * 0.96 + shat_r + frost_r.process(nr) * 0.18) * w3
+
+        // Act IV: High-voltage electrostatic hum + stereo plasma arc snaps
+        let hum = std.f32.sin(ph_hum60) * 0.22 + std.f32.sin(ph_hum120) * 0.16 + std.f32.sin(ph_hum120 * 2.0) * 0.08
+        let z_l = arc_zap(t, 12.18, nl) * 0.45 + arc_zap(t, 12.92, nl) * 0.42 + arc_zap(t, 13.68, nl) * 0.48 + arc_zap(t, 14.55, nl) * 0.44 + arc_zap(t, 15.22, nl) * 0.40
+        let z_r = arc_zap(t, 12.48, nr) * 0.45 + arc_zap(t, 13.24, nr) * 0.46 + arc_zap(t, 14.08, nr) * 0.44 + arc_zap(t, 14.88, nr) * 0.48 + arc_zap(t, 15.48, nr) * 0.36
+        let corona_l = arc_l.process(nl) * (0.28 + 0.18 * std.f32.sin(t * 17.0))
+        let corona_r = arc_r.process(nr) * (0.28 + 0.18 * std.f32.cos(t * 19.0))
+        let act4_l = (hum + z_l + corona_l) * w4
+        let act4_r = (hum + z_r + corona_r) * w4
+
+        // Master fade-in/out & soft hyperbolic saturation
+        let master = smoothstep(0.0, 0.22, t) * (1.0 - smoothstep(15.65, 16.0, t))
+        let raw_l = (act1_l + act2_l + act3_l + act4_l) * master * 0.88
+        let raw_r = (act1_r + act2_r + act3_r + act4_r) * master * 0.88
+        let out_l = raw_l / (1.0 + raw_l.abs() * 0.35)
+        let out_r = raw_r / (1.0 + raw_r.abs() * 0.35)
+
+        let al = out_l.abs()
+        let ar = out_r.abs()
+        if al > peak_l { peak_l = al }
+        if ar > peak_r { peak_r = ar }
+        let d = (out_l - out_r).to_f64()
+        diff_sq_sum += d * d
+
+        let off = 44u64 + i * 4u64
+        write_i16_le(mut dst, off, out_l)
+        write_i16_le(mut dst, off + 2u64, out_r)
+    }
+
+    let rms = std.f64.sqrt(diff_sq_sum / AUDIO_TOTAL_FRAMES.to_f64()).to_f32()
+    SoundtrackBundle {
+        wav,
+        stats: SoundtrackStats {
+            total_frames: AUDIO_TOTAL_FRAMES,
+            peak_l,
+            peak_r,
+            stereo_diff_rms: rms,
+        },
+    }
+}
