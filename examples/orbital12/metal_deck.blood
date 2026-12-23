@@ -1,0 +1,1400 @@
+namespace orbital12
+
+pub const DECK_W: u64 = 1280u64
+pub const DECK_H: u64 = 760u64
+pub const DECK_PIXELS: u64 = DECK_W * DECK_H
+pub const DECK_BGRA_BYTES: u64 = DECK_PIXELS * 4u64
+
+pub const CUPOLA_W: u64 = 780u64
+pub const CUPOLA_H: u64 = 520u64
+pub const CUPOLA_PIXELS: u64 = CUPOLA_W * CUPOLA_H
+pub const CUPOLA_HDR_BYTES: u64 = CUPOLA_PIXELS * 8u64 // RGBA16F
+
+pub const UNIFORM_FLOATS: u64 = 64u64
+pub const UNIFORM_BYTES: u64 = UNIFORM_FLOATS * 4u64
+
+@derive(Copy, Eq, Show)
+pub struct DeckReceipt {
+    pub pass1_us: u64
+    pub pass2_us: u64
+    pub total_us: u64
+    pub wall_us: u64
+}
+
+pub struct Orbital12Renderer {
+    dev: metal.Device
+    queue: metal.Queue
+    lib: metal.Library
+    cache: metal.PipelineCache
+    pass1_pipe: metal.Pipeline
+    pass2_pipe: metal.Pipeline
+    persist_a: metal.Buffer
+    persist_b: metal.Buffer
+    output_buf: metal.Buffer
+    uniform_buf: metal.Buffer
+    staging: std.bytes.Bytes
+    uniform_host: buf<f32>
+    ping: bool
+    pub info: bm_gpu.HardwareInfo
+    pub last_pass1_us: u64
+    pub last_pass2_us: u64
+}
+
+priv const MSL_ORBITAL12: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct DeckUniforms {
+    float deck_w;
+    float deck_h;
+    float cupola_w;
+    float cupola_h;
+    float time_s;
+    float act_index;
+    float cabin_volt;
+    float red_alert;
+    float amber_caution;
+    float monolith_presence;
+    float monolith_slide;
+    float aperture_close;
+    float aperture_pulse;
+    float knock_shake;
+    float static_burst;
+    float battery_backup;
+    float reflection_ghost;
+    float breaker_cut;
+    float rcs_plume;
+    float rms_l;
+    float rms_r;
+    // Live 3x3 FDAI 8-Ball orientation basis from bm_scene3d.FdaiGimbal
+    float bx_x; float bx_y; float bx_z;
+    float by_x; float by_y; float by_z;
+    float bz_x; float bz_y; float bz_z;
+    // FDAI vernier error needles & rates
+    float err_pitch;
+    float err_yaw;
+    float err_roll;
+    float roll_rad;
+    float rate_pitch;
+    float rate_yaw;
+    float o2_norm;
+    float rcs_prop;
+    // 6 Split-Legend Annunciator intensities
+    float ann_attitude;
+    float ann_proximity;
+    float ann_comm_loss;
+    float ann_ext_hatch;
+    float ann_o2_low;
+    float ann_recorder;
+    // 4 Knurled dial angles (radians)
+    float dial_a0;
+    float dial_a1;
+    float dial_a2;
+    float dial_a3;
+    // 3 Guarded flip toggles
+    float tog_rcs_auto;
+    float tog_beacon;
+    float tog_hatch_lock;
+    // Header status lamps & keys
+    float bus_a_lamp;
+    float gyro_lamp;
+    float warn_lamp;
+    float transport_code;
+    float choice_code;
+    float choice_offered;
+    float persist_reset;
+    float pad0;
+    float pad1;
+    float pad2;
+    float pad3;
+    float pad4;
+    float pad5;
+    float pad6;
+};
+
+static inline float h21(float2 p) {
+    p = fract(p * float2(127.34f, 311.71f));
+    p += dot(p, p + 34.53f);
+    return fract(p.x * p.y);
+}
+
+static inline float vnoise(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    f = f * f * (3.0f - 2.0f * f);
+    return mix(
+        mix(h21(i), h21(i + float2(1.0f, 0.0f)), f.x),
+        mix(h21(i + float2(0.0f, 1.0f)), h21(i + float2(1.0f, 1.0f)), f.x),
+        f.y
+    );
+}
+
+static inline float fbm3(float2 p) {
+    float s = 0.0f;
+    float a = 0.5f;
+    for (int i = 0; i < 3; i++) {
+        s += a * vnoise(p);
+        p = p * 2.04f + float2(11.7f, 6.3f);
+        a *= 0.5f;
+    }
+    return s;
+}
+
+static inline float2 rot2(float2 p, float a) {
+    float c = cos(a);
+    float s = sin(a);
+    return float2(p.x * c - p.y * s, p.x * s + p.y * c);
+}
+
+static inline float sd_box2(float2 p, float2 b) {
+    float2 q = abs(p) - b;
+    return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f);
+}
+
+static inline float sd_rbox2(float2 p, float2 b, float r) {
+    float2 q = abs(p) - b + r;
+    return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - r;
+}
+
+static inline float sd_oct2(float2 p, float2 b, float ch) {
+    float2 q = abs(p);
+    float bx = max(q.x - b.x, q.y - b.y);
+    float diag = (q.x - (b.x - ch) + q.y - (b.y - ch)) * 0.70710678f - ch * 0.70710678f;
+    return max(bx, diag);
+}
+
+static inline float sd_seg2(float2 p, float2 a, float2 b) {
+    float2 pa = p - a;
+    float2 ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6f), 0.0f, 1.0f);
+    return length(pa - ba * h);
+}
+
+static inline float sd_box3(float3 p, float3 b) {
+    float3 q = abs(p) - b;
+    return length(max(q, 0.0f)) + min(max(q.x, max(q.y, q.z)), 0.0f);
+}
+
+static inline float3 fdai_to_local(float3 v, constant DeckUniforms& u) {
+    return float3(
+        v.x * u.bx_x + v.y * u.bx_y + v.z * u.bx_z,
+        v.x * u.by_x + v.y * u.by_y + v.z * u.by_z,
+        v.x * u.bz_x + v.y * u.bz_y + v.z * u.bz_z
+    );
+}
+
+static inline float3 fdai_to_world(float3 v, constant DeckUniforms& u) {
+    return float3(
+        v.x * u.bx_x + v.y * u.by_x + v.z * u.bz_x,
+        v.x * u.bx_y + v.y * u.by_y + v.z * u.bz_y,
+        v.x * u.bx_z + v.y * u.by_z + v.z * u.bz_z
+    );
+}
+
+// ============================================================================
+// PASS 1: 780x520 OCTAGONAL CUPOLA 3D ORBITAL EXTERIOR (EARTH + TRUSS + MONOLITH + APERTURE)
+// ============================================================================
+
+struct ExtHit {
+    float d;
+    int mat; // 0=truss_al, 1=solar_cell, 2=gold_mli, 3=monolith_black, 4=monolith_slit, 5=aperture_hull, 6=aperture_iris
+};
+
+static inline ExtHit ext_min(ExtHit a, ExtHit b) {
+    return (a.d < b.d) ? a : b;
+}
+
+static inline ExtHit map_orbital_exterior(float3 p, constant DeckUniforms& u) {
+    ExtHit res = { 1e5f, 0 };
+
+    // 1. Sunlit 3D Orbital Station Truss & Photovoltaic Solar Wing (visible in Act I & II, rotates away in Act III)
+    float truss_vis = 1.0f - smoothstep(11.6f, 13.8f, u.time_s);
+    if (truss_vis > 0.01f && u.act_index < 2.5f) {
+        // Truss anchored in lower-right foreground extending out into orbit
+        float drift = u.time_s * 0.045f;
+        float3 tp = p - float3(1.55f - drift * 0.35f, -0.78f, 3.85f);
+        tp.xz = rot2(tp.xz, -0.42f);
+        tp.xy = rot2(tp.xy, 0.16f);
+
+        // 4 longitudinal truss chords along X
+        float cx = abs(tp.x) - 3.6f;
+        float cy = abs(tp.y) - 0.22f;
+        float cz = abs(tp.z) - 0.22f;
+        float chord_y = abs(abs(tp.y) - 0.22f) - 0.024f;
+        float chord_z = abs(abs(tp.z) - 0.22f) - 0.024f;
+        float chords = max(cx, max(chord_y, chord_z));
+
+        // Repeated transverse bays every 0.48m along X (strictly bounded by truss length cx!)
+        float bx = fract(tp.x / 0.48f + 0.5f) * 0.48f - 0.24f;
+        float ring = max(abs(bx) - 0.020f, max(abs(tp.y) - 0.23f, abs(tp.z) - 0.23f));
+        float ring_cut = max(abs(tp.y) - 0.18f, abs(tp.z) - 0.18f);
+        float bay_frame = max(cx, max(ring, -ring_cut));
+
+        // Diagonal cross strut inside bay
+        float2 diag_p = rot2(float2(bx, tp.y), 0.78f);
+        float diag = max(cx, max(abs(diag_p.x) - 0.015f, max(abs(tp.z) - 0.22f, -(abs(tp.z) - 0.17f))));
+        // End bulkhead cap on left & right tips of truss
+        float end_cap = max(abs(abs(tp.x) - 3.60f) - 0.028f, max(abs(tp.y) - 0.23f, abs(tp.z) - 0.23f));
+        float truss_d = min(min(chords, bay_frame), min(diag, end_cap));
+        res = ext_min(res, ExtHit { truss_d, 0 });
+
+        // Gold Kapton MLI docking node & thermal bulkhead at truss hub + comms antenna mast
+        float mli_node = sd_box3(tp - float3(-0.35f, 0.0f, 0.0f), float3(0.32f, 0.29f, 0.29f));
+        float mli_ring = sd_box3(tp - float3(-0.35f, 0.0f, 0.0f), float3(0.35f, 0.24f, 0.24f));
+        res = ext_min(res, ExtHit { min(mli_node, mli_ring), 2 });
+        float ant_mast = sd_box3(tp - float3(-0.35f, 0.48f, 0.0f), float3(0.016f, 0.22f, 0.016f));
+        float ant_dish = max(abs(tp.z - 0.02f) - 0.018f, length(tp.xy - float2(-0.35f, 0.72f)) - 0.12f);
+        res = ext_min(res, ExtHit { min(ant_mast, ant_dish), 0 });
+
+        // Articulated Photovoltaic Solar Wing extending upwards from truss hub
+        float3 sp = tp - float3(0.75f, 0.96f, 0.05f);
+        sp.yz = rot2(sp.yz, -0.35f + 0.08f * sin(u.time_s * 0.35f));
+        float wing_mast = sd_box3(sp, float3(0.032f, 0.92f, 0.028f));
+        float wing_panel = sd_box3(sp - float3(0.0f, 0.08f, 0.0f), float3(1.18f, 0.62f, 0.014f));
+        float wing_split = abs(sp.x) - 0.055f;
+        float panels = max(wing_panel, -wing_split);
+        res = ext_min(res, ExtHit { wing_mast, 0 });
+        res = ext_min(res, ExtHit { panels, 1 });
+    }
+
+    // 2. Act II Colossal Matte-Black Uncatalogued Occultation Monolith (drifting silently at ~42m behind truss)
+    if (u.monolith_presence > 0.02f && u.aperture_close < 0.72f) {
+        float mx = mix(-4.8f, -0.35f, u.monolith_slide);
+        float mz = mix(11.5f, 6.2f, u.monolith_slide);
+        float3 mp = p - float3(mx, 0.42f, mz);
+        mp.xz = rot2(mp.xz, 0.24f);
+        mp.xy = rot2(mp.xy, -0.06f);
+        // Razor-sharp colossal geometric slab + recessed tier bevel
+        float slab = sd_box3(mp, float3(2.35f, 1.55f, 0.72f));
+        float notch = sd_box3(mp - float3(0.95f, -0.15f, -0.68f), float3(0.65f, 0.24f, 0.14f));
+        float body = max(slab, -notch);
+        res = ext_min(res, ExtHit { body, 3 });
+
+        // Faint cold sodium-amber geometric navigation slits recessed along its leading face
+        float slit_a = sd_box3(mp - float3(0.95f, -0.15f, -0.62f), float3(0.54f, 0.026f, 0.06f));
+        float slit_b = sd_box3(mp - float3(-1.15f, 0.62f, -0.71f), float3(0.022f, 0.42f, 0.04f));
+        float slit_c = sd_box3(mp - float3(1.65f, 0.85f, -0.71f), float3(0.32f, 0.018f, 0.04f));
+        res = ext_min(res, ExtHit { min(slit_a, min(slit_b, slit_c)), 4 });
+    }
+
+    // 3. Act III Impossibly Close Exterior Geometric Bulkhead & Recessed Mechanical Aperture hovering centimeters outside cupola!
+    if (u.aperture_close > 0.02f) {
+        float az = mix(6.8f, 2.02f, u.aperture_close);
+        float3 ap = p - float3(0.0f, 0.02f, az);
+        ap.xy = rot2(ap.xy, 0.06f * sin(u.time_s * 0.8f));
+        // Heavy stepped armor bulkhead wall with deep central circular shaft
+        float wall = sd_box3(ap - float3(0.0f, 0.0f, 0.58f), float3(3.6f, 2.6f, 0.52f));
+        float bore = length(ap.xy) - 0.66f;
+        float wall_holed = max(wall, -bore);
+        // Sculpted deep recessed octagonal armor panels around the bore
+        float2 grid_p = fract(ap.xy * 1.15f + 0.5f) - 0.5f;
+        float groove = max(abs(ap.z - 0.05f) - 0.06f, min(abs(grid_p.x), abs(grid_p.y)) - 0.022f);
+        wall_holed = max(wall_holed, -groove);
+
+        // Stepped concentric docking/capture collar rings
+        float c1 = max(abs(ap.z + 0.02f) - 0.18f, max(length(ap.xy) - 1.02f, -(length(ap.xy) - 0.64f)));
+        float c2 = max(abs(ap.z - 0.14f) - 0.12f, max(length(ap.xy) - 0.68f, -(length(ap.xy) - 0.46f)));
+        // 6 heavy radial hydraulic locking clamps encroaching around the collar
+        float ang = atan2(ap.y, ap.x);
+        float sec = 1.0471975f; // 60 deg
+        float a_loc = abs(fract((ang + sec * 0.5f) / sec) - 0.5f) * sec;
+        float r_xy = length(ap.xy);
+        float clamp_arm = max(abs(ap.z + 0.12f) - 0.10f, max(r_xy - 1.55f, max(-(r_xy - 0.54f), a_loc * r_xy - 0.085f)));
+        // Deep shadowed inner shutter leaves inside the bore (z = +0.42)
+        float shutter_back = max(abs(ap.z - 0.52f) - 0.08f, r_xy - 0.72f);
+        float slit_cut = sd_box3(ap - float3(0.0f, 0.0f, 0.52f), float3(0.055f + 0.025f * u.aperture_pulse, 0.34f, 0.14f));
+        float shutter = max(shutter_back, -slit_cut);
+
+        float hull = min(min(wall_holed, min(c1, c2)), min(clamp_arm, shutter));
+        res = ext_min(res, ExtHit { hull, 5 });
+
+        // Razor-thin recessed cold optical sensor lens deep behind the mechanical shutter slit
+        float iris_slit = sd_box3(ap - float3(0.0f, 0.0f, 0.62f), float3(0.026f, 0.28f, 0.025f));
+        float iris_ring = max(abs(ap.z - 0.34f) - 0.015f, abs(r_xy - 0.47f) - 0.012f);
+        res = ext_min(res, ExtHit { min(iris_slit, iris_ring), 6 });
+    }
+
+    return res;
+}
+
+static inline float3 calc_ext_normal(float3 p, constant DeckUniforms& u) {
+    float e = 0.004f;
+    float3 n = float3(
+        map_orbital_exterior(p + float3(e, 0.0f, 0.0f), u).d - map_orbital_exterior(p - float3(e, 0.0f, 0.0f), u).d,
+        map_orbital_exterior(p + float3(0.0f, e, 0.0f), u).d - map_orbital_exterior(p - float3(0.0f, e, 0.0f), u).d,
+        map_orbital_exterior(p + float3(0.0f, 0.0f, e), u).d - map_orbital_exterior(p - float3(0.0f, 0.0f, e), u).d
+    );
+    return normalize(n + float3(1e-6f));
+}
+
+static inline float3 render_starfield_and_earth(float3 rd_world, float3 sun_dir, constant DeckUniforms& u) {
+    // Deep orbital vacuum + pinpoint spectral starfield
+    float3 col = float3(0.004f, 0.006f, 0.011f);
+    float2 sky_uv = float2(atan2(rd_world.x, rd_world.z) * 28.0f, asin(clamp(rd_world.y, -1.0f, 1.0f)) * 28.0f);
+    float2 cell = floor(sky_uv);
+    float2 f = fract(sky_uv) - 0.5f;
+    float h = h21(cell);
+    if (h > 0.905f) {
+        float2 jit = (float2(h21(cell + 7.1f), h21(cell + 19.4f)) - 0.5f) * 0.62f;
+        float d = length(f - jit);
+        float star = smoothstep(0.11f, 0.012f, d) * pow((h - 0.905f) / 0.095f, 1.4f);
+        float3 tint = mix(float3(0.80f, 0.88f, 1.0f), float3(1.0f, 0.92f, 0.76f), h21(cell + 3.3f));
+        col += tint * star * 1.45f;
+    }
+    // Second finer star layer
+    float2 sky2 = sky_uv * 2.15f + float2(41.2f, 13.8f);
+    float2 c2 = floor(sky2);
+    float2 f2 = fract(sky2) - 0.5f;
+    float h2 = h21(c2);
+    if (h2 > 0.935f) {
+        float d2 = length(f2);
+        col += float3(0.84f, 0.90f, 1.0f) * smoothstep(0.12f, 0.02f, d2) * 0.65f;
+    }
+
+    // Analytic Earth sphere positioned below/ahead of the station (altitude ~394 km)
+    float3 earth_c = float3(-0.6f, -5.25f, 6.2f);
+    float earth_r = 4.65f;
+    float3 oc = -earth_c;
+    float b = dot(oc, rd_world);
+    float c = dot(oc, oc) - earth_r * earth_r;
+    float disc = b * b - c;
+
+    // Closest ray distance to Earth center for Rayleigh atmospheric limb halo
+    float t_closest = max(-b, 0.0f);
+    float3 p_closest = rd_world * t_closest - earth_c;
+    float dist_center = length(p_closest);
+    float atmo_h = dist_center - earth_r;
+
+    if (disc > 0.0f) {
+        float t_hit = -b - sqrt(disc);
+        if (t_hit > 0.0f) {
+            float3 hp = rd_world * t_hit;
+            float3 n = normalize(hp - earth_c);
+            float ndl = dot(n, sun_dir);
+            float day = smoothstep(-0.14f, 0.24f, ndl);
+            float twilight = exp(-pow((ndl + 0.02f) * 7.5f, 2.0f));
+
+            // Procedural continents & swirling orbital cloud bands
+            float2 lonlat = float2(atan2(n.x, n.z) * 3.8f + u.time_s * 0.015f, n.y * 5.2f);
+            float cloud_n = fbm3(lonlat * 2.4f + float2(fbm3(lonlat * 1.3f) * 1.4f, 0.0f));
+            float clouds = smoothstep(0.42f, 0.74f, cloud_n);
+            float land_n = fbm3(lonlat * 1.25f + float2(4.2f, 1.9f));
+            float land = smoothstep(0.56f, 0.64f, land_n);
+
+            float3 ocean_col = float3(0.03f, 0.14f, 0.32f);
+            float3 land_col = float3(0.24f, 0.22f, 0.16f);
+            float3 surf = mix(ocean_col, land_col, land);
+            surf = mix(surf, float3(0.86f, 0.90f, 0.96f), clouds * 0.85f);
+
+            float3 day_lit = surf * (0.18f + 1.05f * max(ndl, 0.0f));
+            // Subtle warm gold-amber terminator edge along sunset boundary
+            float3 term_glow = float3(1.15f, 0.56f, 0.20f) * twilight * (0.42f + 0.55f * clouds);
+            // Night side subtle dark ocean + faint city specks
+            float3 night_col = float3(0.006f, 0.012f, 0.024f);
+            float city = smoothstep(0.88f, 0.95f, vnoise(lonlat * 26.0f)) * land * (1.0f - clouds) * (1.0f - day);
+            night_col += float3(0.95f, 0.68f, 0.30f) * city * 0.28f;
+
+            // Limb Rayleigh scattering blue-gold fresnel across Earth curvature
+            float fres = pow(1.0f - max(dot(n, -rd_world), 0.0f), 3.4f);
+            float3 limb_col = mix(float3(0.18f, 0.56f, 1.15f), float3(1.10f, 0.68f, 0.28f), twilight * 0.72f);
+
+            col = mix(night_col, day_lit, day) + term_glow * 0.52f + limb_col * fres * (0.28f + 0.85f * smoothstep(-0.22f, 0.18f, ndl));
+        }
+    } else if (atmo_h > 0.0f && atmo_h < 0.75f && t_closest > 0.0f) {
+        // Outer luminous Rayleigh atmospheric crescent above Earth's horizon
+        float3 n_limb = normalize(p_closest);
+        float ndl = dot(n_limb, sun_dir);
+        float sun_arc = smoothstep(-0.26f, 0.28f, ndl);
+        float twilight = exp(-pow((ndl + 0.02f) * 6.5f, 2.0f));
+        float halo = exp(-atmo_h * 9.5f);
+        float3 atmo_col = mix(float3(0.16f, 0.54f, 1.18f), float3(1.18f, 0.70f, 0.26f), twilight * 0.65f);
+        col += atmo_col * halo * (0.14f + 1.15f * sun_arc);
+    }
+
+    return col;
+}
+
+kernel void render_cupola_scene(
+    constant DeckUniforms& u [[buffer(0)]],
+    device const half4* prev_hdr [[buffer(1)]],
+    device half4* next_hdr [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint W = (uint)u.cupola_w;
+    uint H = (uint)u.cupola_h;
+    if (gid.x >= W || gid.y >= H) return;
+
+    float2 uv = (float2(gid) + 0.5f) / float2(u.cupola_w, u.cupola_h);
+    float2 p = uv * 2.0f - 1.0f;
+    float aspect = u.cupola_w / u.cupola_h;
+    float2 pa = float2(p.x * aspect, -p.y);
+
+    // Subtle knock jolt in Act III
+    float2 jolt = float2(
+        sin(u.time_s * 68.0f),
+        cos(u.time_s * 54.0f)
+    ) * (u.knock_shake * 0.026f);
+    pa += jolt;
+
+    // Octagonal spacecraft cupola viewport aperture & titanium window mullions
+    float oct_d = sd_oct2(pa, float2(aspect * 0.875f, 0.875f), 0.34f);
+    bool in_glass = oct_d < 0.0f;
+
+    float3 col = float3(0.0f);
+
+    if (in_glass) {
+        if (u.breaker_cut > 0.5f) {
+            col = float3(0.003f, 0.003f, 0.004f);
+        } else if (u.battery_backup > 0.85f) {
+            // Act IV: dark quartz cupola glass, deep void, faint exterior stars + chilling subtle glass reflection
+            col = float3(0.005f, 0.007f, 0.011f);
+            // Very dim distant stars outside the dead station
+            float2 suv = pa * 26.0f + float2(7.3f, 2.1f);
+            float sh = h21(floor(suv));
+            if (sh > 0.955f) {
+                float sd = length(fract(suv) - 0.5f);
+                col += float3(0.55f, 0.65f, 0.82f) * smoothstep(0.11f, 0.02f, sd) * 0.42f;
+            }
+            // Subtle, eerie, soft-focus internal glass reflection: faint cold cylindrical helmet/visor silhouette & warm cabin edge bounce
+            float2 gp = pa - float2(0.02f, -0.02f);
+            float helmet = exp(-dot(gp * float2(2.3f, 1.85f), gp * float2(2.3f, 1.85f)) * 1.45f);
+            float visor_glint = exp(-pow((gp.x - 0.04f) * 5.2f, 2.0f) - pow((gp.y - 0.08f) * 9.5f, 2.0f));
+            float torso = exp(-pow(gp.x * 1.55f, 2.0f) - pow((gp.y + 0.62f) * 2.1f, 2.0f));
+            // Subtle glass reflection sheen across diagonal of quartz pane
+            float diag_glass = exp(-pow((pa.x * 0.65f - pa.y - 0.35f) * 3.2f, 2.0f));
+            float3 cold_refl = float3(0.09f, 0.14f, 0.20f) * (helmet * 0.48f + torso * 0.32f)
+                + float3(0.28f, 0.38f, 0.48f) * visor_glint * 0.42f
+                + float3(0.16f, 0.20f, 0.26f) * diag_glass * 0.14f;
+            col += cold_refl * u.reflection_ghost;
+            // Subtle dim amber emergency cabin bounce along octagonal chamfer
+            float edge = smoothstep(-0.24f, -0.005f, oct_d);
+            col += float3(0.30f, 0.14f, 0.03f) * edge * 0.38f;
+            // Subtle dark vignette around central burnout text readability zone
+            float txt_band = exp(-pow((pa.y + 0.02f) * 4.5f, 2.0f)) * 0.25f;
+            col *= (1.0f - txt_band * 0.5f);
+        } else {
+            // Camera ray inside cupola looking outward along +Z
+            float3 ro = float3(0.0f, 0.0f, 0.0f);
+            float3 rd_cam = normalize(float3(pa.x * 0.72f, pa.y * 0.72f, 1.0f));
+            // Rotate background starfield & Earth by live bm_scene3d FDAI orientation!
+            float3 rd_world = normalize(fdai_to_world(rd_cam, u));
+            float3 sun_dir = normalize(float3(0.68f, 0.34f, 0.65f));
+
+            col = render_starfield_and_earth(rd_world, sun_dir, u);
+
+            // Raymarch 3D hard-surface exterior (truss, solar wing, Act II monolith, Act III bulkhead/aperture)
+            float t_ray = 0.25f;
+            int hit_mat = -1;
+            float3 hit_p = float3(0.0f);
+            for (int step = 0; step < 56; step++) {
+                float3 q = ro + rd_cam * t_ray;
+                ExtHit h = map_orbital_exterior(q, u);
+                if (h.d < 0.004f) {
+                    hit_mat = h.mat;
+                    hit_p = q;
+                    break;
+                }
+                t_ray += max(h.d * 0.85f, 0.018f);
+                if (t_ray > 16.0f) break;
+            }
+
+            if (hit_mat >= 0) {
+                float3 n = calc_ext_normal(hit_p, u);
+                float3 l_sun = normalize(float3(0.72f, 0.44f, -0.54f));
+                float ndl = max(dot(n, l_sun), 0.0f);
+                float3 half_v = normalize(l_sun - rd_cam);
+                float spec = pow(max(dot(n, half_v), 0.0f), 28.0f);
+                float rim = pow(1.0f - max(dot(n, -rd_cam), 0.0f), 3.0f);
+                float earth_fill = max(dot(n, normalize(float3(-0.2f, -0.9f, 0.2f))), 0.0f);
+                float3 earth_col = float3(0.14f, 0.32f, 0.56f) * (1.0f - u.aperture_close * 0.85f);
+
+                if (hit_mat == 0) {
+                    // Anodized aerospace truss aluminum
+                    float3 base = float3(0.56f, 0.60f, 0.64f);
+                    col = base * (0.06f + 0.96f * ndl) + earth_col * earth_fill * 0.22f + float3(0.95f, 0.92f, 0.86f) * spec * 0.55f;
+                } else if (hit_mat == 1) {
+                    // Photovoltaic solar wing cells with crisp grid lines
+                    float2 gcell = abs(fract(hit_p.xy * 11.0f) - 0.5f);
+                    float grid = smoothstep(0.44f, 0.48f, max(gcell.x, gcell.y));
+                    float3 cell_base = mix(float3(0.05f, 0.11f, 0.22f), float3(0.68f, 0.62f, 0.42f), grid * 0.72f);
+                    col = cell_base * (0.08f + 0.92f * ndl) + float3(0.58f, 0.76f, 1.0f) * spec * 0.85f + earth_col * earth_fill * 0.20f;
+                } else if (hit_mat == 2) {
+                    // Gold Kapton MLI foil node
+                    float crinkle = vnoise(hit_p.xy * 24.0f + hit_p.z * 18.0f);
+                    float3 gold = float3(0.84f, 0.60f, 0.16f) * (0.78f + 0.35f * crinkle);
+                    col = gold * (0.08f + 0.95f * ndl) + float3(1.0f, 0.86f, 0.48f) * spec * 0.95f;
+                } else if (hit_mat == 3) {
+                    // Act II colossal matte-black occultation monolith (erases stars behind it!)
+                    float panel_seams = smoothstep(0.47f, 0.50f, max(abs(fract(hit_p.x * 1.4f) - 0.5f), abs(fract(hit_p.y * 1.4f) - 0.5f)));
+                    float3 matte = float3(0.007f, 0.008f, 0.011f) + float3(0.012f, 0.014f, 0.018f) * panel_seams;
+                    col = matte + earth_col * rim * 0.16f + float3(0.42f, 0.34f, 0.24f) * rim * ndl * 0.18f;
+                } else if (hit_mat == 4) {
+                    // Faint cold sodium-amber navigation slits on the monolith
+                    float flicker = 0.78f + 0.22f * sin(u.time_s * 5.2f + hit_p.x * 4.0f);
+                    col = float3(1.05f, 0.66f, 0.22f) * flicker * 0.95f;
+                } else if (hit_mat == 5) {
+                    // Act III impossibly close dark sculpted titanium armor bulkhead hovering centimeters outside cupola
+                    float micro = vnoise(hit_p.xy * 18.0f + hit_p.z * 9.0f) * 0.010f;
+                    float depth_ao = clamp(1.15f - max(hit_p.z - 2.02f, 0.0f) * 1.45f, 0.10f, 1.0f);
+                    float3 dark_hull = (float3(0.018f, 0.022f, 0.028f) + micro) * depth_ao;
+                    // High-contrast chiaroscuro raking crimson cabin strobe + cold grazing metallic rim!
+                    float3 l_cabin = normalize(float3(0.15f, 0.32f, -1.0f));
+                    float ndc = max(dot(n, l_cabin), 0.0f);
+                    float3 h_cab = normalize(l_cabin - rd_cam);
+                    float cab_spec = pow(max(dot(n, h_cab), 0.0f), 34.0f);
+                    float3 red_strobe = float3(0.95f, 0.13f, 0.07f) * (0.18f + 0.78f * u.red_alert);
+                    float3 cold_rim = float3(0.24f, 0.42f, 0.62f) * rim * depth_ao * 0.45f;
+                    col = dark_hull + dark_hull * red_strobe * (0.35f + 2.8f * ndc) + red_strobe * cab_spec * 0.42f * depth_ao + cold_rim;
+                } else {
+                    // Razor-thin cold optical aperture slit & faint inner ring deep inside the shadowed bore
+                    float pulse = 0.60f + 0.40f * u.aperture_pulse;
+                    col = mix(float3(0.38f, 0.78f, 1.05f), float3(1.15f, 0.30f, 0.16f), u.knock_shake * 0.55f) * pulse * 1.35f;
+                }
+            }
+
+            // Cold-gas nitrogen RCS thruster plume cone from lower-left corner when firing
+            if (u.rcs_plume > 0.04f) {
+                float2 rp = pa - float2(-1.12f, -0.58f);
+                rp = rot2(rp, -0.52f);
+                if (rp.x > 0.0f) {
+                    float cone_w = 0.04f + rp.x * 0.34f;
+                    float jet = exp(-pow(rp.y / cone_w, 2.0f) * 2.8f) * exp(-rp.x * 2.2f);
+                    float puff = 0.65f + 0.35f * vnoise(float2(rp.x * 14.0f - u.time_s * 24.0f, rp.y * 18.0f));
+                    col += float3(0.76f, 0.88f, 1.0f) * jet * puff * u.rcs_plume * 0.58f;
+                }
+            }
+
+            // Subtle curved cupola quartz glass reflection of cabin Master Warning / Caution lights
+            float glass_edge = smoothstep(-0.24f, -0.01f, oct_d);
+            float3 refl = float3(0.75f, 0.10f, 0.06f) * u.red_alert * 0.16f
+                + float3(0.86f, 0.50f, 0.12f) * u.amber_caution * 0.08f;
+            float diag_sheen = exp(-pow((pa.x * 0.7f - pa.y - 0.55f) * 3.8f, 2.0f)) * 0.040f * u.cabin_volt;
+            col += refl * (0.14f + 0.92f * glass_edge) + float3(0.82f, 0.88f, 0.96f) * diag_sheen;
+
+            // Subtle radial cupola glass mullion strut crossbars in corners (authentic Mir/ISS cupola ribs!)
+            float2 abs_p = abs(pa);
+            float corner_rib = abs((abs_p.x - 0.82f) - (abs_p.y - 0.42f));
+            if (abs_p.x > 0.86f && abs_p.y > 0.44f && corner_rib < 0.045f) {
+                float rib_shade = 0.55f + 0.45f * smoothstep(0.045f, 0.0f, corner_rib);
+                col = float3(0.07f, 0.075f, 0.085f) * rib_shade * max(u.cabin_volt, 0.25f)
+                    + float3(0.45f, 0.08f, 0.05f) * u.red_alert * 0.35f;
+            }
+        }
+
+        // Cosmic-ray / radiation static interference burst (Act III knocks & Act IV 18.5..19.3s)
+        if (u.static_burst > 0.02f) {
+            float band = vnoise(float2(u.time_s * 42.0f, floor(uv.y * 140.0f)));
+            float snow = h21(float2(gid) + floor(u.time_s * 60.0f) * 19.7f);
+            float tear = smoothstep(0.52f, 0.88f, band);
+            float3 stat_col = mix(float3(0.75f, 0.82f, 0.90f), float3(1.0f, 0.58f, 0.20f), u.act_index >= 2.5f ? 0.6f : 0.25f);
+            col = mix(col, stat_col * (0.35f + 0.85f * snow), u.static_burst * (0.28f + 0.68f * tear));
+        }
+
+        // Subtle CRT/camera recording corner brackets & micro-scanline texture (clean, high-contrast 1987 optics)
+        float scan = 0.965f + 0.035f * sin(float(gid.y) * 3.14159f);
+        col *= scan;
+    } else {
+        // Heavy machined titanium octagonal cupola window surround + inner chamfer + pressure-seal bolts
+        float bevel = smoothstep(0.0f, 0.045f, oct_d);
+        float inner_lip = smoothstep(0.042f, 0.004f, oct_d);
+        float grain = vnoise(float2(gid.x * 0.08f, gid.y * 0.45f)) * 0.045f;
+        float3 ti = float3(0.115f, 0.125f, 0.140f) + grain;
+        // Directional cabin lighting + crimson/amber alert spill on cupola frame bevels
+        float top_light = clamp(0.65f + pa.y * 0.28f, 0.35f, 1.15f);
+        col = ti * top_light * mix(0.62f, 1.0f, bevel) * max(u.cabin_volt, 0.18f);
+        col += float3(0.28f, 0.32f, 0.38f) * inner_lip * 0.45f * max(u.cabin_volt, 0.20f);
+        col += float3(0.55f, 0.08f, 0.05f) * u.red_alert * (0.32f + 0.55f * inner_lip);
+        col += float3(0.45f, 0.26f, 0.07f) * u.amber_caution * (0.18f + 0.30f * inner_lip);
+
+        // 8 countersunk pressure-seal bolts around the octagonal bezel perimeter
+        float2 bp = abs(pa);
+        float2 bolt_a = float2(aspect * 0.92f, 0.44f);
+        float2 bolt_b = float2(0.58f, 0.92f);
+        float db = min(length(bp - bolt_a), length(bp - bolt_b));
+        if (db < 0.032f) {
+            float b_rim = smoothstep(0.032f, 0.022f, db);
+            float b_slot = smoothstep(0.006f, 0.002f, abs((bp.x - bp.y) * 0.12f));
+            col = mix(col, float3(0.24f, 0.26f, 0.29f) * max(u.cabin_volt, 0.25f) * (1.0f - 0.5f * b_slot), b_rim);
+        }
+    }
+
+    uint idx = gid.y * W + gid.x;
+    float3 prev = float3(prev_hdr[idx].rgb);
+    float persist = (u.persist_reset > 0.5f || u.breaker_cut > 0.5f) ? 0.0f : 0.18f;
+    float3 blended = mix(col, prev, persist);
+    next_hdr[idx] = half4(half3(blended), half(1.0f));
+}
+
+// ============================================================================
+// PASS 2: 1280x760 1987 APOLLO/MIR FLIGHT-DECK HARDWARE CHASSIS & 3D FDAI 8-BALL
+// ============================================================================
+
+static inline float3 draw_screw(float3 base, float2 p, float2 c, float r, float volt) {
+    float2 q = p - c;
+    float d = length(q);
+    if (d > r + 2.0f) return base;
+    float3 col = base;
+    // Recessed counterbore shadow
+    float rim = smoothstep(r + 1.8f, r - 0.4f, d);
+    col = mix(col, col * 0.42f, rim);
+    if (d < r) {
+        float grad = clamp(0.55f - (q.y / r) * 0.35f - (q.x / r) * 0.18f, 0.25f, 1.0f);
+        float3 head = float3(0.26f, 0.28f, 0.31f) * grad * volt;
+        // Angled screwdriver slot
+        float2 sr = rot2(q, 0.52f);
+        float slot = smoothstep(1.35f, 0.45f, abs(sr.y)) * smoothstep(r * 0.85f, r * 0.65f, abs(sr.x));
+        head = mix(head, float3(0.04f, 0.045f, 0.055f), slot);
+        col = mix(col, head, smoothstep(r, r - 0.8f, d));
+    }
+    return col;
+}
+
+static inline float3 draw_panel_box(float3 base, float2 p, float2 center, float2 half_sz, float r, float volt, float3 tint) {
+    float d = sd_rbox2(p - center, half_sz, r);
+    if (d > 3.0f) return base;
+    float grain = vnoise(float2(p.x * 0.07f, p.y * 0.65f)) * 0.020f;
+    float3 panel = (float3(0.118f, 0.128f, 0.142f) + tint + grain) * volt;
+    // Top/left machined chamfer highlight & bottom/right drop shadow
+    float2 n = normalize(p - center + float2(1e-4f));
+    float bevel = smoothstep(0.0f, -3.5f, d) * (1.0f - smoothstep(-3.5f, -7.0f, d));
+    float hi = clamp(-n.y * 0.6f - n.x * 0.3f, 0.0f, 1.0f);
+    float sh = clamp(n.y * 0.6f + n.x * 0.3f, 0.0f, 1.0f);
+    panel += float3(0.070f, 0.078f, 0.090f) * bevel * hi * volt;
+    panel -= float3(0.055f, 0.060f, 0.070f) * bevel * sh * volt;
+
+    // Dark recessed seam around module
+    float seam = smoothstep(2.4f, 0.0f, d);
+    float3 out = mix(base, float3(0.020f, 0.024f, 0.030f), seam * 0.92f);
+    out = mix(out, panel, smoothstep(0.6f, -0.6f, d));
+    return out;
+}
+
+static inline float3 draw_jewel_lamp(float3 base, float2 p, float2 c, float r, float3 lit_col, float intensity, float volt) {
+    float2 q = p - c;
+    float d = length(q);
+    if (d > r + 14.0f) return base;
+    float3 col = base;
+    // Soft bloom halo onto surrounding titanium bezel
+    float halo = exp(-d * 0.22f) * intensity * 0.34f;
+    col += lit_col * halo;
+    // Chrome/titanium retainer ring
+    if (d < r + 2.6f) {
+        float ring = smoothstep(r + 2.6f, r + 1.4f, d);
+        float ring_sh = 0.55f - 0.35f * (q.y / (r + 2.0f));
+        col = mix(col, float3(0.24f, 0.26f, 0.29f) * ring_sh * volt, ring);
+    }
+    if (d < r) {
+        float core = exp(-dot(q, q) / (r * r * 0.55f));
+        float3 off_col = lit_col * 0.14f * volt + float3(0.04f, 0.045f, 0.05f);
+        float3 on_col = lit_col * (0.45f + 0.95f * core);
+        float3 glass = mix(off_col, on_col, intensity);
+        // Specular jewel glint
+        float gl = smoothstep(r * 0.42f, 0.0f, length(q - float2(-r * 0.30f, -r * 0.30f)));
+        glass += float3(0.85f, 0.90f, 0.95f) * gl * (0.28f + 0.35f * intensity);
+        col = mix(col, glass, smoothstep(r, r - 0.9f, d));
+    }
+    return col;
+}
+
+/// Real 3D GPU-Raytraced Apollo/Soyuz FDAI "8-Ball" Attitude Indicator with vernier needles!
+static inline float3 draw_fdai_8ball(float3 base, float2 p, float2 c, float volt, constant DeckUniforms& u) {
+    float2 q = p - c;
+    float d = length(q);
+    float r_bezel = 95.0f;
+    float r_ring = 91.0f;
+    float r_ball = 75.0f;
+    if (d > r_bezel + 4.0f) return base;
+
+    float3 col = base;
+    // Outer heavy chamfered circular bezel
+    if (d < r_bezel + 2.5f) {
+        float rim_sh = 0.42f - 0.24f * (q.y / r_bezel) - 0.12f * (q.x / r_bezel);
+        float3 bcol = float3(0.14f, 0.155f, 0.175f) * rim_sh * max(volt, 0.24f);
+        col = mix(col, bcol, smoothstep(r_bezel + 2.2f, r_bezel, d));
+    }
+
+    // Recessed roll degree scale ring (r = 76..91)
+    if (d < r_ring && d >= r_ball) {
+        col = float3(0.042f, 0.048f, 0.056f) * max(volt, 0.25f);
+        float ang = atan2(q.x, -q.y); // 0 at top (12 o'clock)
+        float deg_step = 3.14159265f / 18.0f; // 10 deg ticks
+        float maj_step = 3.14159265f / 6.0f;  // 30 deg major ticks
+        float t10 = abs(fract(ang / deg_step + 0.5f) - 0.5f) * deg_step * d;
+        float t30 = abs(fract(ang / maj_step + 0.5f) - 0.5f) * maj_step * d;
+        if (t30 < 1.15f && d > r_ball + 2.0f && d < r_ring - 2.0f) {
+            col = float3(0.84f, 0.82f, 0.76f) * max(volt, 0.30f);
+        } else if (t10 < 0.85f && d > r_ball + 5.0f && d < r_ring - 3.0f) {
+            col = float3(0.56f, 0.58f, 0.60f) * max(volt, 0.30f);
+        }
+        // Moving orange roll pointer chevron rotating with live gimbal roll_rad
+        float2 rp = rot2(q, -u.roll_rad);
+        if (rp.y < -r_ball - 1.0f && rp.y > -r_ring + 1.0f) {
+            float w_tri = (-rp.y - (r_ball + 1.0f)) * 0.48f;
+            if (abs(rp.x) < w_tri) {
+                col = float3(0.98f, 0.44f, 0.14f) * max(volt, 0.35f);
+            }
+        }
+    }
+
+    // Fixed top white/orange index triangle at 12 o'clock on the outer ring
+    if (q.y < -r_ball + 3.0f && q.y > -r_ball - 9.0f) {
+        float w = (-q.y - (r_ball - 3.0f)) * 0.58f;
+        if (abs(q.x) < w) {
+            col = float3(0.96f, 0.72f, 0.24f) * max(volt, 0.35f);
+        }
+    }
+
+    // 3D Ray-Sphere FDAI 8-Ball rendering (r < 75)
+    if (d < r_ball) {
+        float2 sn = float2(q.x / r_ball, -q.y / r_ball);
+        float z2 = max(1.0f - dot(sn, sn), 0.0f);
+        float3 n_view = normalize(float3(sn.x, sn.y, sqrt(z2)));
+
+        // Transform surface point into ball-local coordinates via live bm_scene3d.FdaiGimbal matrix!
+        float3 b = normalize(fdai_to_local(n_view, u));
+        float lat = asin(clamp(b.y, -1.0f, 1.0f));       // pitch latitude (-pi/2 .. +pi/2)
+        float lon = atan2(b.x, b.z);                     // yaw longitude (-pi .. +pi)
+
+        // Authentic Apollo/Soyuz two-tone hemisphere painting: matte light sky vs deep charcoal nadir
+        float hemi = smoothstep(-0.018f, 0.018f, b.y);
+        float3 sky_paint = float3(0.76f, 0.78f, 0.76f);
+        float3 gnd_paint = float3(0.11f, 0.125f, 0.145f);
+        float3 paint = mix(gnd_paint, sky_paint, hemi);
+
+        // Red gimbal-lock warning zones near +/- 90 deg yaw/pitch poles
+        float pole_zone = smoothstep(1.18f, 1.24f, abs(lat));
+        paint = mix(paint, float3(0.74f, 0.15f, 0.12f), pole_zone * 0.90f);
+
+        // Crisp equatorial horizon band (0 deg pitch line)
+        float eq_line = smoothstep(0.026f, 0.010f, abs(lat));
+        paint = mix(paint, float3(0.95f, 0.64f, 0.22f), eq_line);
+
+        // Latitude pitch ladder rings every 15 deg (pi/12) & meridian lines every 30 deg (pi/6)
+        float lat_step = 3.14159265f / 12.0f;
+        float lon_step = 3.14159265f / 6.0f;
+        float d_lat = abs(fract(lat / lat_step + 0.5f) - 0.5f) * lat_step;
+        float d_lon = abs(fract(lon / lon_step + 0.5f) - 0.5f) * lon_step * max(cos(lat), 0.18f);
+
+        float3 ink_col = mix(float3(0.86f, 0.86f, 0.82f), float3(0.10f, 0.11f, 0.12f), hemi);
+        float lat_line = smoothstep(0.014f, 0.004f, d_lat) * (1.0f - pole_zone);
+        float lon_line = smoothstep(0.016f, 0.005f, d_lon) * (1.0f - pole_zone);
+        // Short pitch ticks along 0/90/180/270 meridians
+        float mer_cardinal = smoothstep(0.045f, 0.018f, abs(fract(lon / 1.5707963f + 0.5f) - 0.5f) * 1.5707963f);
+        paint = mix(paint, ink_col, clamp(lat_line * (0.45f + 0.50f * mer_cardinal) + lon_line * 0.72f, 0.0f, 0.92f));
+
+        // 3D studio aerospace bezel lighting (internal warm instrument flood + subtle crimson alert bounce)
+        float3 l_dir = normalize(float3(-0.32f, 0.58f, 0.75f));
+        float ndl = max(dot(n_view, l_dir), 0.0f);
+        float limb_ao = smoothstep(0.0f, 0.42f, n_view.z);
+        float3 lit = paint * (0.26f + 0.82f * ndl) * (0.42f + 0.58f * limb_ao) * max(volt, 0.22f);
+        lit += float3(0.45f, 0.06f, 0.04f) * u.red_alert * (0.20f + 0.25f * (1.0f - n_view.z));
+
+        // Curved protective glass dome specular reflection
+        float dome_spec = pow(max(dot(n_view, normalize(float3(-0.42f, 0.52f, 0.74f))), 0.0f), 26.0f);
+        lit += float3(0.85f, 0.90f, 0.96f) * dome_spec * 0.24f * max(volt, 0.25f);
+
+        // Live floating orange pitch & yaw error vernier needles sweeping across the 8-ball face!
+        float yaw_x = clamp(u.err_yaw, -1.0f, 1.0f) * 44.0f;
+        float pitch_y = clamp(u.err_pitch, -1.0f, 1.0f) * 44.0f;
+        float d_yaw_needle = sd_seg2(q, float2(yaw_x, -50.0f), float2(yaw_x, 50.0f));
+        float d_pit_needle = sd_seg2(q, float2(-50.0f, pitch_y), float2(50.0f, pitch_y));
+        float3 needle_col = float3(0.98f, 0.42f, 0.12f) * max(volt, 0.36f);
+        lit = mix(lit, needle_col, smoothstep(1.6f, 0.6f, d_yaw_needle) * 0.90f);
+        lit = mix(lit, needle_col, smoothstep(1.6f, 0.6f, d_pit_needle) * 0.90f);
+
+        // Fixed central spacecraft delta-wing reference reticle
+        float w_l = sd_seg2(q, float2(-24.0f, 0.0f), float2(-7.0f, 0.0f));
+        float w_r = sd_seg2(q, float2(7.0f, 0.0f), float2(24.0f, 0.0f));
+        float w_c = abs(length(q) - 4.5f);
+        float w_t = sd_seg2(q, float2(0.0f, -4.5f), float2(0.0f, -11.0f));
+        float ret = min(min(w_l, w_r), min(w_c, w_t));
+        lit = mix(lit, float3(0.05f, 0.05f, 0.05f), smoothstep(2.9f, 1.8f, ret) * 0.85f);
+        lit = mix(lit, float3(0.98f, 0.78f, 0.24f) * max(volt, 0.35f), smoothstep(1.45f, 0.55f, ret));
+
+        col = mix(col, lit, smoothstep(r_ball, r_ball - 1.2f, d));
+    }
+
+    return col;
+}
+
+static inline float3 draw_vert_bar(float3 base, float2 p, float2 center, float2 half_sz, float fill01, bool bipolar, float3 fill_col, float volt) {
+    float2 q = p - center;
+    float d = sd_rbox2(q, half_sz, 2.0f);
+    if (d > 2.0f) return base;
+    float3 col = mix(base, float3(0.04f, 0.045f, 0.052f), smoothstep(1.2f, -0.6f, d));
+    if (d < -1.0f) {
+        float ny = clamp((half_sz.y - q.y) / (2.0f * half_sz.y), 0.0f, 1.0f); // 0 bottom .. 1 top
+        bool lit = false;
+        if (bipolar) {
+            float mid = 0.5f;
+            float v = clamp(0.5f + fill01 * 0.48f, 0.02f, 0.98f);
+            lit = (ny >= min(mid, v) && ny <= max(mid, v));
+        } else {
+            lit = ny <= clamp(fill01, 0.0f, 1.0f);
+        }
+        // Horizontal scale graduation ticks
+        float tick = smoothstep(0.18f, 0.04f, abs(fract(ny * 8.0f) - 0.5f));
+        float3 bar = lit ? fill_col * max(volt, 0.30f) : float3(0.08f, 0.09f, 0.11f) * max(volt, 0.25f);
+        bar = mix(bar, float3(0.03f, 0.035f, 0.04f), tick * 0.35f);
+        col = bar;
+    }
+    return col;
+}
+
+static inline float3 draw_annunciator_tile(float3 base, float2 p, float2 center, float2 half_sz, float3 lit_col, float intensity, float volt) {
+    float2 q = p - center;
+    float d = sd_rbox2(q, half_sz, 3.0f);
+    if (d > 7.0f) return base;
+    float3 col = base;
+    // Soft bezel bloom when tile is lit
+    if (intensity > 0.15f) {
+        col += lit_col * exp(-max(d, 0.0f) * 0.42f) * intensity * 0.24f;
+    }
+    // Dark molded bezel housing
+    float housing = smoothstep(2.4f, 0.4f, d);
+    col = mix(col, float3(0.045f, 0.050f, 0.058f), housing);
+    // Translucent acrylic lens face
+    float d_face = sd_rbox2(q, half_sz - float2(3.5f, 3.5f), 2.0f);
+    if (d_face < 0.8f) {
+        // Incandescent dual-bulb hot-spot in upper & lower split halves
+        float d_top = length((q - float2(0.0f, -half_sz.y * 0.42f)) / float2(half_sz.x * 0.85f, half_sz.y * 0.45f));
+        float d_bot = length((q - float2(0.0f, half_sz.y * 0.42f)) / float2(half_sz.x * 0.85f, half_sz.y * 0.45f));
+        float bulb = clamp(0.65f * exp(-d_top * d_top * 0.85f) + 0.55f * exp(-d_bot * d_bot * 0.85f), 0.18f, 1.0f);
+
+        float3 unlit = float3(0.095f, 0.102f, 0.112f) * max(volt, 0.22f) + lit_col * 0.05f;
+        float3 lit_face = lit_col * (0.42f + 0.72f * bulb);
+        float3 face = mix(unlit, lit_face, clamp(intensity, 0.0f, 1.0f));
+
+        // Authentic split-legend horizontal divider groove across middle of tile
+        float groove = smoothstep(1.3f, 0.3f, abs(q.y));
+        face = mix(face, float3(0.03f, 0.032f, 0.038f), groove * 0.88f);
+        // Subtle glossy acrylic top chamfer highlight
+        float gloss = smoothstep(-half_sz.y + 8.0f, -half_sz.y + 3.5f, q.y) * 0.14f;
+        face += float3(0.85f, 0.90f, 0.95f) * gloss * max(volt, 0.25f);
+
+        col = mix(col, face, smoothstep(0.8f, -0.5f, d_face));
+    }
+    return col;
+}
+
+static inline float3 draw_knurled_dial(float3 base, float2 p, float2 c, float angle_rad, float volt) {
+    float2 q = p - c;
+    float d = length(q);
+    float r_ticks = 40.0f;
+    float r_skirt = 28.0f;
+    float r_cap = 21.0f;
+    if (d > r_ticks + 3.0f) return base;
+
+    float3 col = base;
+    // Radial scale ticks (-135 deg to +135 deg)
+    if (d > r_skirt + 4.0f && d < r_ticks) {
+        float a = atan2(q.x, -q.y);
+        if (abs(a) <= 2.40f) {
+            float step_a = 2.3561945f / 5.0f;
+            float dt = abs(fract(a / step_a + 0.5f) - 0.5f) * step_a * d;
+            if (dt < 0.95f) {
+                col = mix(col, float3(0.76f, 0.78f, 0.80f) * max(volt, 0.28f), 0.85f);
+            }
+        }
+    }
+    // Cast drop shadow below knob
+    float sh = smoothstep(r_skirt + 5.0f, r_skirt - 1.0f, length(q - float2(2.5f, 4.5f)));
+    col = mix(col, col * 0.42f, sh * 0.72f);
+
+    // Knurled anodized aluminum skirt
+    if (d < r_skirt) {
+        float a = atan2(q.y, q.x) - angle_rad;
+        float knurl = 0.5f + 0.5f * cos(a * 32.0f);
+        float light = clamp(0.62f - (q.y / r_skirt) * 0.34f - (q.x / r_skirt) * 0.16f, 0.22f, 1.05f);
+        float3 skirt = float3(0.24f, 0.26f, 0.29f) * (0.72f + 0.34f * knurl) * light * max(volt, 0.25f);
+        col = mix(col, skirt, smoothstep(r_skirt, r_skirt - 1.0f, d));
+    }
+    // Chamfered dark cap + engraved white index bar
+    if (d < r_cap) {
+        float light = clamp(0.56f - (q.y / r_cap) * 0.24f, 0.24f, 0.95f);
+        float3 cap = float3(0.11f, 0.12f, 0.135f) * light * max(volt, 0.25f);
+        float bevel = smoothstep(r_cap - 2.6f, r_cap - 0.4f, d);
+        cap += float3(0.14f, 0.16f, 0.18f) * bevel * max(volt, 0.25f);
+
+        float2 rq = rot2(q, -angle_rad);
+        float ptr = sd_seg2(rq, float2(0.0f, -3.5f), float2(0.0f, -r_cap + 2.5f));
+        cap = mix(cap, float3(0.96f, 0.94f, 0.88f) * max(volt, 0.32f), smoothstep(1.9f, 0.8f, ptr));
+        col = mix(col, cap, smoothstep(r_cap, r_cap - 1.0f, d));
+    }
+    return col;
+}
+
+/// Guarded red-and-black hazard-striped aerospace flip-toggle switch
+static inline float3 draw_guarded_toggle(float3 base, float2 p, float2 c, bool is_on, float volt, float red_alert) {
+    float2 q = p - c;
+    float2 guard_half = float2(26.0f, 38.0f);
+    float d_out = sd_rbox2(q, guard_half, 4.0f);
+    if (d_out > 4.0f) return base;
+
+    float3 col = base;
+    // Outer red-and-black diagonal hazard-striped safety guard collar
+    float d_in = sd_rbox2(q, float2(18.0f, 30.0f), 2.5f);
+    if (d_out < 1.0f && d_in > -0.5f) {
+        float stripe = step(0.5f, fract((q.x + q.y) * 0.085f));
+        float3 hazard = mix(float3(0.10f, 0.10f, 0.11f), float3(0.72f, 0.14f, 0.10f), stripe) * max(volt, 0.26f);
+        hazard += float3(0.20f, 0.03f, 0.02f) * red_alert * stripe;
+        col = mix(col, hazard, smoothstep(1.0f, -0.4f, d_out));
+    }
+
+    // Recessed dark toggle well
+    if (d_in < 0.5f) {
+        float3 well = float3(0.045f, 0.050f, 0.060f) * max(volt, 0.25f);
+        // Hex nut bushing at center
+        float d_nut = length(q) - 10.5f;
+        if (d_nut < 1.0f) {
+            float sh = 0.65f - 0.25f * (q.y / 11.0f);
+            well = mix(well, float3(0.32f, 0.34f, 0.37f) * sh * max(volt, 0.26f), smoothstep(1.0f, -0.4f, d_nut));
+        }
+        // Metallic brushed cylindrical bat lever (angled UP if ON, DOWN if OFF)
+        float tip_y = is_on ? -22.0f : 22.0f;
+        float d_bat = sd_seg2(q, float2(0.0f, 0.0f), float2(0.0f, tip_y));
+        float bat_r = mix(3.8f, 6.4f, clamp(abs(q.y) / 22.0f, 0.0f, 1.0f));
+        // Shadow under bat
+        float d_sh = sd_seg2(q - float2(3.0f, 3.0f), float2(0.0f, 0.0f), float2(0.0f, tip_y));
+        well = mix(well, well * 0.25f, smoothstep(bat_r + 3.0f, bat_r - 1.0f, d_sh) * 0.7f);
+        if (d_bat < bat_r + 1.0f) {
+            float spec = exp(-pow((q.x + 1.4f) / 2.2f, 2.0f));
+            float3 metal_c = (float3(0.36f, 0.39f, 0.43f) + float3(0.45f, 0.48f, 0.52f) * spec) * max(volt, 0.28f);
+            well = mix(well, metal_c, smoothstep(bat_r + 0.8f, bat_r - 0.6f, d_bat));
+        }
+        col = mix(col, well, smoothstep(0.5f, -0.5f, d_in));
+    }
+
+    return col;
+}
+
+static inline float3 draw_aero_key(float3 base, float2 p, float2 center, float2 half_sz, float3 accent, float lit, float volt) {
+    float2 q = p - center;
+    float d = sd_rbox2(q, half_sz, 3.0f);
+    if (d > 4.0f) return base;
+    float3 col = base;
+    // Recessed bezel cavity
+    col = mix(col, float3(0.035f, 0.040f, 0.046f), smoothstep(2.4f, 0.2f, d));
+    float d_cap = sd_rbox2(q, half_sz - float2(2.5f, 2.5f), 2.0f);
+    if (d_cap < 0.8f) {
+        float grad = clamp(0.95f - (q.y / (half_sz.y * 2.2f)) * 0.35f, 0.55f, 1.1f);
+        float3 base_cap = float3(0.145f, 0.156f, 0.170f) * grad * max(volt, 0.24f);
+        float3 lit_cap = mix(base_cap, accent * (0.48f + 0.28f * grad), clamp(lit, 0.0f, 1.0f));
+        // Machined top-edge bevel highlight
+        float edge = smoothstep(-half_sz.y + 6.0f, -half_sz.y + 2.5f, q.y);
+        lit_cap += (float3(0.18f, 0.20f, 0.22f) + accent * lit * 0.25f) * edge * max(volt, 0.25f);
+        // Subtle colored status bar strip on left edge of keycap
+        if (q.x < -half_sz.x + 8.5f) {
+            lit_cap = mix(lit_cap, accent * (0.35f + 0.75f * lit), 0.85f);
+        }
+        col = mix(col, lit_cap, smoothstep(0.8f, -0.6f, d_cap));
+    }
+    return col;
+}
+
+kernel void render_flight_deck(
+    constant DeckUniforms& u [[buffer(0)]],
+    device const half4* cupola_hdr [[buffer(1)]],
+    device uchar4* out_bgra [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint W = (uint)u.deck_w;
+    uint H = (uint)u.deck_h;
+    if (gid.x >= W || gid.y >= H) return;
+
+    float2 p = float2(gid) + 0.5f;
+    float volt = clamp(0.28f + 0.72f * u.cabin_volt, 0.08f, 1.0f);
+    if (u.breaker_cut > 0.5f) volt = 0.06f;
+
+    // 1. Anodized dark slate-titanium 1987 flight-deck backplane
+    float grain = vnoise(float2(p.x * 0.06f, p.y * 0.55f)) * 0.018f;
+    float3 col = (float3(0.078f, 0.086f, 0.098f) + grain) * volt;
+    // Ambient cabin alert light wash across titanium deck
+    col += float3(0.09f, 0.012f, 0.008f) * u.red_alert * (1.0f - u.breaker_cut);
+    col += float3(0.05f, 0.026f, 0.006f) * u.amber_caution * (1.0f - u.breaker_cut);
+
+    // 2. Top Telemetry Header Bar (y: 0..42)
+    if (p.y < 42.0f) {
+        float hgrad = 1.0f - (p.y / 42.0f) * 0.24f;
+        col = (float3(0.105f, 0.115f, 0.130f) + grain) * hgrad * volt;
+        if (p.y > 40.2f) col = float3(0.032f, 0.036f, 0.044f);
+        // Recessed dark-glass Amber VFD orbital telemetry window (x: 656..1016, y: 6..36)
+        float d_vfd = sd_rbox2(p - float2(836.0f, 21.0f), float2(180.0f, 15.0f), 3.0f);
+        if (d_vfd < 1.5f) {
+            float3 vfd_bg = float3(0.038f, 0.028f, 0.018f);
+            float glow = exp(-abs(p.y - 21.0f) * 0.12f) * (1.0f - u.breaker_cut);
+            vfd_bg += (u.act_index >= 1.8f && u.act_index < 2.8f ? float3(0.16f, 0.03f, 0.02f) : float3(0.14f, 0.075f, 0.015f)) * glow * 0.55f;
+            col = mix(col, vfd_bg, smoothstep(1.2f, -0.6f, d_vfd));
+        }
+        col = draw_jewel_lamp(col, p, float2(1052.0f, 21.0f), 5.5f, float3(0.95f, 0.72f, 0.22f), u.bus_a_lamp, volt);
+        col = draw_jewel_lamp(col, p, float2(1128.0f, 21.0f), 5.5f, float3(0.32f, 0.88f, 0.54f), u.gyro_lamp, volt);
+        col = draw_jewel_lamp(col, p, float2(1204.0f, 21.0f), 5.5f, float3(1.0f, 0.20f, 0.14f), u.warn_lamp, volt);
+        col = draw_screw(col, p, float2(12.0f, 21.0f), 4.5f, volt);
+        col = draw_screw(col, p, float2(1268.0f, 21.0f), 4.5f, volt);
+    }
+
+    // 3. Left Main Octagonal Cupola Viewport Frame (x: 16..804, y: 50..576)
+    col = draw_panel_box(col, p, float2(410.0f, 313.0f), float2(394.0f, 263.0f), 6.0f, volt, float3(0.0f));
+    if (p.x >= 24.0f && p.x < 796.0f && p.y >= 58.0f && p.y < 568.0f) {
+        float2 cuv = float2((p.x - 24.0f) / 772.0f, (p.y - 58.0f) / 510.0f);
+        uint cx = clamp((uint)(cuv.x * u.cupola_w), 0u, (uint)u.cupola_w - 1u);
+        uint cy = clamp((uint)(cuv.y * u.cupola_h), 0u, (uint)u.cupola_h - 1u);
+        float3 hdr = float3(cupola_hdr[cy * (uint)u.cupola_w + cx].rgb);
+        // Filmic ACES-like tone curve for crisp hard-surface aerospace dynamic range
+        hdr = (hdr * (2.51f * hdr + 0.03f)) / (hdr * (2.43f * hdr + 0.59f) + 0.14f);
+        col = clamp(hdr, 0.0f, 1.0f);
+        // Inner dark recess shadow along cupola bezel rim
+        float edge_x = min(p.x - 24.0f, 796.0f - p.x);
+        float edge_y = min(p.y - 58.0f, 568.0f - p.y);
+        float rim = smoothstep(0.0f, 6.0f, min(edge_x, edge_y));
+        col *= (0.45f + 0.55f * rim);
+    }
+
+    // 4. Bottom-Left Flight Recorder Data-Log & Physical Branching Keys (x: 16..804, y: 584..748)
+    col = draw_panel_box(col, p, float2(410.0f, 666.0f), float2(394.0f, 82.0f), 5.0f, volt, float3(-0.01f, -0.01f, -0.01f));
+    // Recessed amber-phosphor flight log display (x: 24..796, y: 590..692)
+    float d_log = sd_rbox2(p - float2(410.0f, 641.0f), float2(386.0f, 51.0f), 3.0f);
+    if (d_log < 1.5f) {
+        float3 lbg = float3(0.036f, 0.030f, 0.022f);
+        float lscan = 0.94f + 0.06f * sin(p.y * 3.14159f);
+        lbg *= lscan;
+        lbg += float3(0.09f, 0.048f, 0.012f) * (1.0f - u.breaker_cut) * 0.45f;
+        if (u.act_index >= 1.8f && u.act_index < 2.8f) {
+            lbg += float3(0.08f, 0.014f, 0.010f) * u.red_alert;
+        }
+        col = mix(col, lbg, smoothstep(1.2f, -0.5f, d_log));
+    }
+    // Physical aerospace branching keys & recorder transport keys
+    float k1_lit = (u.choice_code > 0.5f && u.choice_code < 1.5f) ? 0.92f : (u.choice_offered > 0.5f ? (0.35f + 0.25f * sin(u.time_s * 6.0f)) : 0.08f);
+    float k2_lit = (u.choice_code > 1.5f) ? 0.92f : (u.choice_offered > 0.5f ? (0.35f + 0.25f * sin(u.time_s * 6.0f + 1.5f)) : 0.08f);
+    col = draw_aero_key(col, p, float2(146.0f, 720.0f), float2(122.0f, 20.0f), float3(0.95f, 0.58f, 0.16f), k1_lit, volt);
+    col = draw_aero_key(col, p, float2(400.0f, 720.0f), float2(122.0f, 20.0f), float3(0.92f, 0.28f, 0.18f), k2_lit, volt);
+
+    col = draw_aero_key(col, p, float2(566.0f, 720.0f), float2(30.0f, 20.0f), float3(0.88f, 0.62f, 0.20f), u.transport_code > 2.5f ? 0.85f : 0.06f, volt);
+    col = draw_aero_key(col, p, float2(634.0f, 720.0f), float2(30.0f, 20.0f), float3(0.95f, 0.68f, 0.20f), u.transport_code < 0.5f ? 0.85f : 0.06f, volt);
+    col = draw_aero_key(col, p, float2(702.0f, 720.0f), float2(30.0f, 20.0f), float3(0.88f, 0.62f, 0.20f), (u.transport_code > 0.5f && u.transport_code < 1.5f) ? 0.85f : 0.06f, volt);
+    col = draw_aero_key(col, p, float2(770.0f, 720.0f), float2(30.0f, 20.0f), float3(0.90f, 0.26f, 0.18f), (u.transport_code > 1.5f && u.transport_code < 2.5f) ? 0.85f : 0.06f, volt);
+
+    // 5. Right Module A: 3D Apollo/Soyuz FDAI "8-Ball" Attitude Indicator (x: 816..1264, y: 50..294)
+    col = draw_panel_box(col, p, float2(1040.0f, 172.0f), float2(224.0f, 122.0f), 5.0f, volt, float3(0.005f, 0.008f, 0.012f));
+    col = draw_fdai_8ball(col, p, float2(1040.0f, 166.0f), volt, u);
+    // Left flanking vertical bars: PITCH RATE (bipolar) + RCS PROP
+    col = draw_vert_bar(col, p, float2(856.0f, 168.0f), float2(10.0f, 54.0f), clamp(u.rate_pitch * 0.25f, -1.0f, 1.0f), true, float3(0.96f, 0.62f, 0.18f), volt);
+    col = draw_vert_bar(col, p, float2(896.0f, 168.0f), float2(10.0f, 54.0f), u.rcs_prop, false, float3(0.32f, 0.78f, 0.92f), volt);
+    // Right flanking vertical bars: YAW RATE (bipolar) + O2 PSI
+    col = draw_vert_bar(col, p, float2(1184.0f, 168.0f), float2(10.0f, 54.0f), clamp(u.rate_yaw * 0.25f, -1.0f, 1.0f), true, float3(0.96f, 0.62f, 0.18f), volt);
+    float3 o2_col = (u.o2_norm < 0.45f) ? float3(0.98f, 0.24f, 0.16f) : float3(0.34f, 0.86f, 0.56f);
+    col = draw_vert_bar(col, p, float2(1224.0f, 168.0f), float2(10.0f, 54.0f), u.o2_norm, false, o2_col, volt);
+    // Recessed digital pitch/yaw/roll readout strip (x: 834..1246, y: 264..286)
+    float d_att = sd_rbox2(p - float2(1040.0f, 275.0f), float2(206.0f, 11.0f), 2.5f);
+    if (d_att < 1.0f) {
+        col = mix(col, float3(0.032f, 0.026f, 0.018f), smoothstep(1.0f, -0.5f, d_att));
+    }
+
+    // 6. Right Module B: 2x3 Split-Legend Master Caution & Warning Annunciator Matrix (x: 816..1264, y: 302..442)
+    col = draw_panel_box(col, p, float2(1040.0f, 372.0f), float2(224.0f, 70.0f), 5.0f, volt, float3(-0.008f, -0.006f, -0.004f));
+    float3 amber_tile = float3(1.0f, 0.64f, 0.14f);
+    float3 red_tile = float3(1.0f, 0.19f, 0.13f);
+    float3 rec_tile = float3(0.96f, 0.72f, 0.24f);
+    col = draw_annunciator_tile(col, p, float2(896.0f, 351.0f), float2(66.0f, 23.0f), amber_tile, u.ann_attitude, volt);
+    col = draw_annunciator_tile(col, p, float2(1040.0f, 351.0f), float2(66.0f, 23.0f), amber_tile, u.ann_proximity, volt);
+    col = draw_annunciator_tile(col, p, float2(1184.0f, 351.0f), float2(66.0f, 23.0f), amber_tile, u.ann_comm_loss, volt);
+    col = draw_annunciator_tile(col, p, float2(896.0f, 407.0f), float2(66.0f, 23.0f), red_tile, u.ann_ext_hatch, volt);
+    col = draw_annunciator_tile(col, p, float2(1040.0f, 407.0f), float2(66.0f, 23.0f), red_tile, u.ann_o2_low, volt);
+    col = draw_annunciator_tile(col, p, float2(1184.0f, 407.0f), float2(66.0f, 23.0f), rec_tile, u.ann_recorder, volt);
+
+    // 7. Right Module C: 4 Knurled Aerospace Flight Dials (x: 816..1264, y: 450..590)
+    col = draw_panel_box(col, p, float2(1040.0f, 520.0f), float2(224.0f, 70.0f), 5.0f, volt, float3(0.0f));
+    col = draw_knurled_dial(col, p, float2(876.0f, 504.0f), u.dial_a0, volt);
+    col = draw_knurled_dial(col, p, float2(986.0f, 504.0f), u.dial_a1, volt);
+    col = draw_knurled_dial(col, p, float2(1096.0f, 504.0f), u.dial_a2, volt);
+    col = draw_knurled_dial(col, p, float2(1206.0f, 504.0f), u.dial_a3, volt);
+
+    // 8. Right Module D: 3 Guarded Red-Striped Flip-Toggles + Riveted Serial Spec Plate (x: 816..1264, y: 598..748)
+    col = draw_panel_box(col, p, float2(1040.0f, 673.0f), float2(224.0f, 75.0f), 5.0f, volt, float3(-0.006f, -0.005f, -0.004f));
+    col = draw_jewel_lamp(col, p, float2(874.0f, 616.0f), 4.0f, float3(0.35f, 0.90f, 0.54f), u.tog_rcs_auto * (1.0f - u.breaker_cut), volt);
+    col = draw_jewel_lamp(col, p, float2(972.0f, 616.0f), 4.0f, float3(0.98f, 0.68f, 0.18f), u.tog_beacon * (1.0f - u.breaker_cut), volt);
+    col = draw_jewel_lamp(col, p, float2(1070.0f, 616.0f), 4.0f, float3(1.0f, 0.24f, 0.16f), u.tog_hatch_lock * (1.0f - u.breaker_cut), volt);
+    col = draw_guarded_toggle(col, p, float2(874.0f, 668.0f), u.tog_rcs_auto > 0.5f, volt, u.red_alert);
+    col = draw_guarded_toggle(col, p, float2(972.0f, 668.0f), u.tog_beacon > 0.5f, volt, u.red_alert);
+    col = draw_guarded_toggle(col, p, float2(1070.0f, 668.0f), u.tog_hatch_lock > 0.5f, volt, u.red_alert);
+
+    // Riveted Aerospace Serial Spec Plate (x: 1126..1252, y: 612..736)
+    float d_sp = sd_rbox2(p - float2(1189.0f, 674.0f), float2(63.0f, 62.0f), 3.0f);
+    if (d_sp < 1.5f) {
+        float3 sp = float3(0.062f, 0.068f, 0.076f) * max(volt, 0.24f);
+        float border = smoothstep(-0.5f, -2.5f, d_sp);
+        sp = mix(float3(0.46f, 0.42f, 0.32f) * max(volt, 0.25f), sp, border);
+        col = mix(col, sp, smoothstep(1.0f, -0.5f, d_sp));
+        col = draw_screw(col, p, float2(1134.0f, 620.0f), 2.8f, volt);
+        col = draw_screw(col, p, float2(1244.0f, 620.0f), 2.8f, volt);
+        col = draw_screw(col, p, float2(1134.0f, 728.0f), 2.8f, volt);
+        col = draw_screw(col, p, float2(1244.0f, 728.0f), 2.8f, volt);
+    }
+
+    // Corner slotted titanium fasteners on right-stack modules
+    col = draw_screw(col, p, float2(825.0f, 59.0f), 3.6f, volt);
+    col = draw_screw(col, p, float2(1255.0f, 59.0f), 3.6f, volt);
+    col = draw_screw(col, p, float2(825.0f, 311.0f), 3.6f, volt);
+    col = draw_screw(col, p, float2(1255.0f, 311.0f), 3.6f, volt);
+    col = draw_screw(col, p, float2(825.0f, 459.0f), 3.6f, volt);
+    col = draw_screw(col, p, float2(1255.0f, 459.0f), 3.6f, volt);
+    col = draw_screw(col, p, float2(825.0f, 607.0f), 3.6f, volt);
+    col = draw_screw(col, p, float2(1255.0f, 607.0f), 3.6f, volt);
+
+    // Subtle global vignette & clamp to BGRA8
+    float2 vn = (p / float2(u.deck_w, u.deck_h)) * 2.0f - 1.0f;
+    float vig = clamp(1.0f - dot(vn, vn) * 0.14f, 0.72f, 1.0f);
+    col = clamp(col * vig, 0.0f, 1.0f);
+
+    // Gamma encode linear -> sRGB-approx
+    float3 srgb = pow(col, float3(1.0f / 2.15f));
+    uchar r8 = (uchar)clamp(srgb.r * 255.0f + 0.5f, 0.0f, 255.0f);
+    uchar g8 = (uchar)clamp(srgb.g * 255.0f + 0.5f, 0.0f, 255.0f);
+    uchar b8 = (uchar)clamp(srgb.b * 255.0f + 0.5f, 0.0f, 255.0f);
+    out_bgra[gid.y * W + gid.x] = uchar4(b8, g8, r8, (uchar)255);
+}
+"""
+
+pub fn Orbital12Renderer.create() -> Orbital12Renderer needs { metal.MetalSys } fails { metal.Error } {
+    let dev = metal.Device.system_default()?
+    errdefer dev.close()
+    let device_name = dev.name()
+    let unified_memory = dev.has_unified_memory()
+    let working_set_mb = dev.recommended_working_set() / (1024u64 * 1024u64)
+
+    let queue = dev.new_queue()?
+    errdefer queue.close()
+    let lib = dev.new_library(MSL_ORBITAL12)?
+    errdefer lib.close()
+    let cache = lib.new_pipeline_cache()?
+    errdefer cache.close()
+    let pass1_pipe = cache.get("render_cupola_scene")?
+    errdefer pass1_pipe.close()
+    let pass2_pipe = cache.get("render_flight_deck")?
+    errdefer pass2_pipe.close()
+    let max_threads_per_tg = pass2_pipe.max_threads()
+
+    let persist_a = dev.new_buffer(CUPOLA_HDR_BYTES)?
+    errdefer persist_a.close()
+    let persist_b = dev.new_buffer(CUPOLA_HDR_BYTES)?
+    errdefer persist_b.close()
+    let output_buf = dev.new_buffer(DECK_BGRA_BYTES)?
+    errdefer output_buf.close()
+    let uniform_buf = dev.new_buffer(UNIFORM_BYTES)?
+    errdefer uniform_buf.close()
+
+    Orbital12Renderer {
+        dev,
+        queue,
+        lib,
+        cache,
+        pass1_pipe,
+        pass2_pipe,
+        persist_a,
+        persist_b,
+        output_buf,
+        uniform_buf,
+        staging: std.bytes.Bytes.zeroed(DECK_BGRA_BYTES),
+        uniform_host: std.buf.filled<f32>(UNIFORM_FLOATS, 0.0),
+        ping: false,
+        info: bm_gpu.HardwareInfo {
+            device_name,
+            unified_memory,
+            working_set_mb,
+            max_threads_per_tg,
+        },
+        last_pass1_us: 0u64,
+        last_pass2_us: 0u64,
+    }
+}
+
+pub fn Orbital12Renderer.close(move r: Orbital12Renderer) needs { metal.MetalSys } {
+    r.uniform_buf.close()
+    r.output_buf.close()
+    r.persist_b.close()
+    r.persist_a.close()
+    r.pass2_pipe.close()
+    r.pass1_pipe.close()
+    r.cache.close()
+    r.lib.close()
+    r.queue.close()
+    r.dev.close()
+}
+
+pub fn Orbital12Renderer.staging_view(r: Orbital12Renderer) -> [u8] {
+    r.staging.view_of()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn transport_code_f32(t: TransportMode) -> f32 {
+    match t {
+        TransportMode.Playing => 0.0
+        TransportMode.Paused => 1.0
+        TransportMode.Stopped => 2.0
+        TransportMode.Rewinding => 3.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn choice_code_f32(b: BranchChoice) -> f32 {
+    match b {
+        BranchChoice.None => 0.0
+        BranchChoice.FireRetroRcs => 1.0
+        BranchChoice.SealInnerHatch => 2.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pack_deck_uniforms(
+    dir: DirectorFrame,
+    hw: FlightDeckHardware,
+    env: EnvelopeSample,
+    branch: BranchChoice,
+    persist_reset: bool,
+    mut u: [f32],
+) {
+    let bx = hw.fdai.basis_right()
+    let by = hw.fdai.basis_up()
+    let bz = hw.fdai.basis_forward()
+
+    u[0u64] = DECK_W.to_f32()
+    u[1u64] = DECK_H.to_f32()
+    u[2u64] = CUPOLA_W.to_f32()
+    u[3u64] = CUPOLA_H.to_f32()
+    u[4u64] = dir.t_sec
+    u[5u64] = dir.act_index.to_f32()
+    u[6u64] = dir.cabin_volt
+    u[7u64] = dir.red_alert
+    u[8u64] = dir.amber_caution
+    u[9u64] = dir.monolith_presence
+    u[10u64] = dir.monolith_slide
+    u[11u64] = dir.aperture_close
+    u[12u64] = dir.aperture_pulse
+    u[13u64] = dir.knock_shake
+    u[14u64] = dir.static_burst
+    u[15u64] = dir.battery_backup
+    u[16u64] = dir.reflection_ghost
+    u[17u64] = dir.breaker_cut
+    u[18u64] = dir.rcs_plume
+    u[19u64] = env.rms_l
+    u[20u64] = env.rms_r
+
+    u[21u64] = bx.x; u[22u64] = bx.y; u[23u64] = bx.z
+    u[24u64] = by.x; u[25u64] = by.y; u[26u64] = by.z
+    u[27u64] = bz.x; u[28u64] = bz.y; u[29u64] = bz.z
+
+    u[30u64] = hw.fdai.err_pitch
+    u[31u64] = hw.fdai.err_yaw
+    u[32u64] = hw.fdai.err_roll
+    u[33u64] = hw.fdai.roll_rad
+    u[34u64] = hw.fdai.rate_pitch
+    u[35u64] = hw.fdai.rate_yaw
+    u[36u64] = clamp01(hw.o2_psi / 14.7)
+    u[37u64] = hw.rcs_prop
+
+    u[38u64] = dir.ann_attitude
+    u[39u64] = dir.ann_proximity
+    u[40u64] = dir.ann_comm_loss
+    u[41u64] = dir.ann_ext_hatch
+    u[42u64] = dir.ann_o2_low
+    u[43u64] = dir.ann_recorder
+
+    u[44u64] = hw.dial_rcs_gain.angle_rad()
+    u[45u64] = hw.dial_antenna_az.angle_rad()
+    u[46u64] = hw.dial_squelch.angle_rad()
+    u[47u64] = hw.dial_cabin_mic.angle_rad()
+
+    u[48u64] = if hw.tog_rcs_auto.on { 1.0 } else { 0.0 }
+    u[49u64] = if hw.tog_beacon.on { 1.0 } else { 0.0 }
+    u[50u64] = if hw.tog_hatch_lock.on { 1.0 } else { 0.0 }
+
+    u[51u64] = hw.bus_a_lamp
+    u[52u64] = hw.gyro_lamp
+    u[53u64] = hw.warn_lamp
+    u[54u64] = transport_code_f32(hw.transport)
+    u[55u64] = choice_code_f32(branch)
+    u[56u64] = if dir.choice_offered { 1.0 } else { 0.0 }
+    u[57u64] = if persist_reset { 1.0 } else { 0.0 }
+    u[58u64] = 0.0; u[59u64] = 0.0; u[60u64] = 0.0; u[61u64] = 0.0; u[62u64] = 0.0; u[63u64] = 0.0
+}
+
+pub fn Orbital12Renderer.dispatch(
+    mut r: Orbital12Renderer,
+    dir: DirectorFrame,
+    hw: FlightDeckHardware,
+    env: EnvelopeSample,
+    branch: BranchChoice,
+    persist_reset: bool,
+    mut stats: bm_core.FrameStats,
+) -> DeckReceipt needs { metal.MetalSys } fails { metal.Error } {
+    let u_slice: [f32] = std.buf.slice_mut<f32>(mut r.uniform_host, 0u64, UNIFORM_FLOATS)
+    pack_deck_uniforms(dir, hw, env, branch, persist_reset, mut u_slice)
+    r.uniform_buf.write_f32(0u64, u_slice)?
+
+    let t0 = std.perf.now_ns()
+
+    // Pass 1: 780x520 Cupola 3D orbital exterior + temporal persistence
+    let cb1 = r.queue.new_command_buffer()?
+    defer cb1.close()
+    {
+        let enc1 = cb1.compute_encoder()?
+        defer enc1.close()
+        if r.ping {
+            enc1.set_buffers(0u64, [r.uniform_buf.at(0u64), r.persist_b.at(0u64), r.persist_a.at(0u64)])?
+        } else {
+            enc1.set_buffers(0u64, [r.uniform_buf.at(0u64), r.persist_a.at(0u64), r.persist_b.at(0u64)])?
+        }
+        enc1.set_pipeline(r.pass1_pipe)?
+        enc1.dispatch_threads(CUPOLA_W, CUPOLA_H, 1u64, 16u64, 16u64, 1u64)?
+        enc1.end()?
+    }
+    cb1.commit()?
+
+    // Pass 2: 1280x760 1987 Flight Deck Chassis + 3D FDAI 8-Ball + Annunciators + Dials + Toggles
+    let cb2 = r.queue.new_command_buffer()?
+    defer cb2.close()
+    {
+        let enc2 = cb2.compute_encoder()?
+        defer enc2.close()
+        if r.ping {
+            enc2.set_buffers(0u64, [r.uniform_buf.at(0u64), r.persist_a.at(0u64), r.output_buf.at(0u64)])?
+        } else {
+            enc2.set_buffers(0u64, [r.uniform_buf.at(0u64), r.persist_b.at(0u64), r.output_buf.at(0u64)])?
+        }
+        enc2.set_pipeline(r.pass2_pipe)?
+        enc2.dispatch_threads(DECK_W, DECK_H, 1u64, 16u64, 16u64, 1u64)?
+        enc2.end()?
+    }
+    cb2.commit()?
+    cb2.wait()?
+
+    r.ping = !r.ping
+
+    let t1 = std.perf.now_ns()
+    let wall_ns = if t1 > t0 { t1 - t0 } else { 1000u64 }
+    let wall_us = if wall_ns / 1000u64 == 0u64 { 1u64 } else { wall_ns / 1000u64 }
+
+    let p1_ns = cb1.gpu_time_ns()
+    let p2_ns = cb2.gpu_time_ns()
+    let pass1_us = if p1_ns > 0u64 {
+        let u = p1_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    } else {
+        wall_us / 2u64
+    }
+    let pass2_us = if p2_ns > 0u64 {
+        let u = p2_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    } else {
+        wall_us - pass1_us
+    }
+    let total_us = pass1_us + pass2_us
+
+    let dst: [u8] = r.staging.slice_mut(0u64, DECK_BGRA_BYTES)
+    r.output_buf.read(0u64, mut dst)?
+    r.last_pass1_us = pass1_us
+    r.last_pass2_us = pass2_us
+    stats.record_dispatch(total_us, wall_us)
+    DeckReceipt { pass1_us, pass2_us, total_us, wall_us }
+}
