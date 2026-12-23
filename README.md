@@ -2,7 +2,7 @@
 
 **Live Browser Playground (16 Zero-Import Blood WASM + WebGPU Apps): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
 
-Modular, zero-realloc **Blood `0.0.19` Core UI/UX Primitive Suite (Waves A–F: `bm_dock`, `bm_forms`, `bm_overlay`, `bm_timeline`, `bm_app`, `bm_vector`, `bm_wgsl`, `bm_devtools`, `bm_cabi`, `bm_effects`, `bm_verify`, `bm_parallel` + `rust/bloodmagic-gpui` + `examples/gpui_host_demo`) + Cross-Platform Zero-CoreText Typography (`bm_font` / `bm_type` `PureBlood` mode) + Single-Source WGSL Shader Pipeline (`bm_optics`/`bm_wgsl`/`bnaga`) + Live 16-App Blood WASM & WebGPU Playground (`docs/`) + Apple Silicon Metal GPU Compute + 3D Split-Flap Mechanical Boards + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + 2D Raymarched SDF Lighting + Verlet Switchboard Physics + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
+Modular, zero-realloc **Blood `0.0.19` Core UI/UX Primitive Suite (Waves A–G: `bm_dock`, `bm_forms`, `bm_overlay`, `bm_timeline`, `bm_app`, `bm_vector`, `bm_wgsl`, `bm_devtools`, `bm_cabi`, `bm_effects`, `bm_verify`, `bm_parallel`, `bm_signals`, `bm_anim`, `bm_a11y` + `rust/bloodmagic-gpui` + `examples/gpui_host_demo`) + Cross-Platform Zero-CoreText Typography (`bm_font` / `bm_type` `PureBlood` mode) + Single-Source WGSL Shader Pipeline (`bm_optics`/`bm_wgsl`/`bnaga`) + Live 16-App Blood WASM & WebGPU Playground (`docs/`) + Apple Silicon Metal GPU Compute + 3D Split-Flap Mechanical Boards + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + 2D Raymarched SDF Lighting + Verlet Switchboard Physics + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
 
 ## Live Blood WASM + WebGPU Browser Playground (`docs/`)
 
@@ -27,11 +27,11 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | **Aetheria Optics Compositor** | `docs/web_signature_showcase/` | `bm_optics` + `bm_nodegraph` + `bm_timeline` | `11.2 KB` | Flagship multi-primitive compositor: Snell RGB liquid glass, 6-node Bezier DAG, 4-track keyframe sequencer, 4 live plugins & 3 themes (`signature.wgsl`) |
 | **Effects Studio** | `docs/web_effects_studio/` | `bm_effects` + `bm_parallel` + `bm_verify` | `8.9 KB` | Live `provide` layer stack & middleware toggles, `linear` guard lifecycle simulator, SoA+SIMD `f32x4` bars & formal proof cards |
 
-## Workspace Packages (`96` Members) + `rust/bloodmagic-gpui` + `examples/gpui_host_demo` + Live Web Playground (`docs/`)
+## Workspace Packages (`99` Members) + `rust/bloodmagic-gpui` + `examples/gpui_host_demo` + Live Web Playground (`docs/`)
 
-### 54 Core MIT Libraries
+### 57 Core MIT Libraries
 
-#### Core UI/UX Primitives, Plugin Architecture, Zero-CoreText Fonts, Single-Source WGSL, GPUI C-ABI & Blood-Native Wave F (`22` Packages + Rust Crate)
+#### Core UI/UX Primitives, Plugin Architecture, Zero-CoreText Fonts, Single-Source WGSL, GPUI C-ABI & Blood-Native Waves F–G (`25` Packages + Rust Crate)
 
 | Package | Role | Dependencies |
 | --- | --- | --- |
@@ -58,6 +58,9 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | `bm_effects/` | Pure-Blood (`caps: []`) **UI `service` + composable `layer`/middleware/`bundle` context**, true **`linear struct` compile-time safety guards** (`FocusTrapGuard`, `UndoTxGuard`, `FrameScopeGuard`), `requires`/`ensures` contracts & scoped `std.mem.Arena` scratch helpers (`2.09 ns` linear guard) | `bm_theme`, `bm_plugin` |
 | `bm_verify/` | **Formal verification, property fuzzing & `blood bench` gate** (`pkg/verify`): `verify.property` across `bm_theme`/`bm_layout`/`bm_vector`/`bm_dock`, exhaustive `bm_dock` `Model` + `sp.conform` proofs & `verify.breaks` mutation checks | `bm_theme`, `bm_layout`, `bm_dock`, `bm_vector`, `verify` |
 | `bm_parallel/` | **`@derive(std.SoA)` columnar UI arenas, portable `std.simd` (`f32x4`) batch hit-test (`2.60×`) & sRGB luma (`4.24×`), structured concurrency** (`scope`/`fork`/`par_for_chunks_mut`/`par_map_dynamic`/`with_timeout`/`race`, **`6.58×`** 100K-row filter) & `PoolTasks` / `Tasks.Deterministic` + `SimClock` replay parity | `bm_theme`, `bm_layout` |
+| `bm_signals/` | Pure-Blood (`caps: []`) **glitch-free depth-bucketed reactive DAG** (`SignalId`, `DerivedId`, `90.94 ns` diamond flush, `@budget(max_heap_allocs: 0)` propagation), **`linear` `SubscriptionGuard`/`BatchTxGuard`**, `requires`/`ensures` contracts & `pkg/verify` proofs | `verify` |
+| `bm_anim/` | **Interruptible critically-damped springs, FLIP rect morphs & scroll momentum/rubberband** in `@derive(Copy, std.SoA)`, portable `std.simd` `f32x4` (**`5.45×`** speedup at 16K springs), `bm_effects` `WithReducedMotion` snap & `SimClock` replay tests | `bm_theme`, `bm_layout`, `bm_effects` |
+| `bm_a11y/` | Pure-Blood (`caps: []`) **ARIA semantic accessibility tree** (28 roles, roving tabindex, modal trap, WCAG contrast audit, `1.1 µs` 256-node hit-test), **`bm_effects` `FocusService`/`AnnouncerService` + `linear` `LiveRegionGuard`**, C11 `include/bm_a11y.h` header & `verify.property` proofs | `bm_theme`, `bm_layout`, `bm_plugin`, `bm_effects`, `verify` |
 
 #### GPU Compute, Typography, Tactile Controls, Optics, VFX, LIDAR, Physics & Anthology Libraries (`32` Packages)
 

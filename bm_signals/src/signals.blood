@@ -1,0 +1,1044 @@
+namespace bm_signals
+
+pub const DEFAULT_NODE_CAP: u64 = 1280u64
+pub const DEFAULT_EDGE_CAP: u64 = 4096u64
+pub const DEFAULT_OBSERVER_CAP: u64 = 256u64
+pub const DEFAULT_UNDO_CAP: u64 = 512u64
+pub const MAX_NODE_DEPTH: u32 = 1280u32
+pub const MAX_BATCH_DEPTH: u32 = 32u32
+pub const NO_NODE: u32 = 0xFFFFFFFFu32
+pub const NO_EDGE: u32 = 0xFFFFFFFFu32
+pub const NO_OBSERVER: u32 = 0xFFFFFFFFu32
+
+@derive(Copy, Eq, Show)
+pub enum SignalError {
+    GraphFull
+    EdgeCapacityFull
+    ObserverCapacityFull
+    InvalidSignal { id: u32 }
+    InvalidDerived { id: u32 }
+    InvalidNode { id: u32 }
+    InvalidObserver { id: u32 }
+    SelfDependency { id: u32 }
+    CycleDetected { parent_depth: u32, child_depth: u32 }
+    DepthOverflow { depth: u32, max: u32 }
+    BatchDepthOverflow { depth: u32, max: u32 }
+    BatchDepthMismatch { expected: u32, actual: u32 }
+    BatchUndoFull
+}
+
+@derive(Copy, Eq, Show)
+pub struct SignalId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct DerivedId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ObserverId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    Empty
+    Signal
+    Derived
+}
+
+@derive(Copy, Eq, Show)
+pub enum DerivedOp {
+    Identity
+    Neg
+    Add
+    Sub
+    Mul
+    Clamp
+    Affine
+    Min
+    Max
+    AbsDiff
+    Sum3
+    Custom
+}
+
+pub linear struct SubscriptionGuard {
+    pub observer_id: ObserverId
+    pub target_node: u32
+    pub slot: u32
+}
+
+pub linear struct BatchTxGuard {
+    pub expected_depth: u32
+    pub undo_base: u32
+    pub start_dirty: u32
+}
+
+pub struct ReactiveGraph {
+    kind: buf<NodeKind>
+    depth: buf<u32>
+    value: buf<i64>
+    committed_value: buf<i64>
+    op: buf<DerivedOp>
+    in0: buf<u32>
+    in1: buf<u32>
+    in2: buf<u32>
+    p0: buf<i64>
+    p1: buf<i64>
+    dirty: buf<u8>
+    queued: buf<u8>
+    eval_count: buf<u64>
+    last_eval_gen: buf<u64>
+    last_flush_evals: buf<u32>
+    version: buf<u64>
+    out_head: buf<u32>
+    obs_head: buf<u32>
+    bucket_next: buf<u32>
+
+    edge_to: buf<u32>
+    edge_next: buf<u32>
+
+    bucket_head: buf<u32>
+
+    obs_active: buf<u8>
+    obs_node: buf<u32>
+    obs_next: buf<u32>
+    obs_notify_count: buf<u32>
+    obs_last_value: buf<i64>
+    obs_free_next: buf<u32>
+    obs_free_head: u32
+    obs_used: u32
+    obs_live: u32
+
+    undo_node: buf<u32>
+    undo_prev_val: buf<i64>
+    undo_prev_dirty: buf<u8>
+    undo_len: u32
+    undo_cap: u32
+
+    pub node_cap: u32
+    pub edge_cap: u32
+    pub obs_cap: u32
+    pub depth_cap: u32
+    pub node_count: u32
+    pub edge_count: u32
+    pub batch_depth: u32
+    pub dirty_count: u32
+    pub min_dirty_depth: u32
+    pub max_dirty_depth: u32
+    pub flush_gen: u64
+    pub total_evals: u64
+    pub max_evals_last_flush: u32
+    pub last_flush_derived_evals: u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn node_in_bounds(idx: u32, count: u32) -> bool {
+    idx < count
+}
+
+@budget(max_heap_allocs: 0)
+pub fn next_topo_depth(parent_depth: u32, max_depth: u32) -> u32
+    requires max_depth > 0u32 && parent_depth < max_depth
+    ensures { r => r == parent_depth + 1u32 && r > parent_depth && r <= max_depth }
+{
+    parent_depth + 1u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn check_acyclic_depth(parent_depth: u32, child_depth: u32) -> bool
+    ensures { r => !r || child_depth > parent_depth }
+{
+    child_depth > parent_depth
+}
+
+@budget(max_heap_allocs: 0)
+pub fn enter_batch_depth(depth: u32, max_depth: u32) -> u32
+    requires max_depth > 0u32 && depth < max_depth
+    ensures { r => r == depth + 1u32 && r <= max_depth }
+{
+    depth + 1u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn exit_batch_depth(depth: u32) -> u32
+    requires depth > 0u32
+    ensures { r => r == depth - 1u32 }
+{
+    depth - 1u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64
+    requires lo <= hi
+    ensures { r => r >= lo && r <= hi }
+{
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn eval_op(op: DerivedOp, a: i64, b: i64, c: i64, p0: i64, p1: i64) -> i64 {
+    match op {
+        DerivedOp.Identity => a
+        DerivedOp.Neg => 0i64.wrapping_sub(a)
+        DerivedOp.Add => a.wrapping_add(b)
+        DerivedOp.Sub => a.wrapping_sub(b)
+        DerivedOp.Mul => a.wrapping_mul(b)
+        DerivedOp.Clamp => {
+            let lo = if p0 <= p1 { p0 } else { p1 }
+            let hi = if p0 <= p1 { p1 } else { p0 }
+            clamp_i64(a, lo, hi)
+        }
+        DerivedOp.Affine => a.wrapping_mul(p0).wrapping_add(p1)
+        DerivedOp.Min => if a < b { a } else { b }
+        DerivedOp.Max => if a > b { a } else { b }
+        DerivedOp.AbsDiff => {
+            if a >= b { a.wrapping_sub(b) } else { b.wrapping_sub(a) }
+        }
+        DerivedOp.Sum3 => a.wrapping_add(b).wrapping_add(c)
+        DerivedOp.Custom => a
+    }
+}
+
+pub fn ReactiveGraph.with_capacity(
+    node_cap: u64,
+    edge_cap: u64,
+    obs_cap: u64,
+    undo_cap: u64,
+) -> ReactiveGraph {
+    let nc = if node_cap < 16u64 { 16u64 } else { node_cap }
+    let ec = if edge_cap < 16u64 { 16u64 } else { edge_cap }
+    let oc = if obs_cap < 8u64 { 8u64 } else { obs_cap }
+    let uc = if undo_cap < 16u64 { 16u64 } else { undo_cap }
+    let dc = nc
+    ReactiveGraph {
+        kind: std.buf.filled<NodeKind>(nc, NodeKind.Empty),
+        depth: std.buf.filled<u32>(nc, 0u32),
+        value: std.buf.filled<i64>(nc, 0),
+        committed_value: std.buf.filled<i64>(nc, 0),
+        op: std.buf.filled<DerivedOp>(nc, DerivedOp.Identity),
+        in0: std.buf.filled<u32>(nc, NO_NODE),
+        in1: std.buf.filled<u32>(nc, NO_NODE),
+        in2: std.buf.filled<u32>(nc, NO_NODE),
+        p0: std.buf.filled<i64>(nc, 0),
+        p1: std.buf.filled<i64>(nc, 0),
+        dirty: std.buf.filled<u8>(nc, 0u8),
+        queued: std.buf.filled<u8>(nc, 0u8),
+        eval_count: std.buf.filled<u64>(nc, 0u64),
+        last_eval_gen: std.buf.filled<u64>(nc, 0u64),
+        last_flush_evals: std.buf.filled<u32>(nc, 0u32),
+        version: std.buf.filled<u64>(nc, 0u64),
+        out_head: std.buf.filled<u32>(nc, NO_EDGE),
+        obs_head: std.buf.filled<u32>(nc, NO_OBSERVER),
+        bucket_next: std.buf.filled<u32>(nc, NO_NODE),
+        edge_to: std.buf.filled<u32>(ec, NO_NODE),
+        edge_next: std.buf.filled<u32>(ec, NO_EDGE),
+        bucket_head: std.buf.filled<u32>(dc, NO_NODE),
+        obs_active: std.buf.filled<u8>(oc, 0u8),
+        obs_node: std.buf.filled<u32>(oc, NO_NODE),
+        obs_next: std.buf.filled<u32>(oc, NO_OBSERVER),
+        obs_notify_count: std.buf.filled<u32>(oc, 0u32),
+        obs_last_value: std.buf.filled<i64>(oc, 0),
+        obs_free_next: std.buf.filled<u32>(oc, NO_OBSERVER),
+        obs_free_head: NO_OBSERVER,
+        obs_used: 0u32,
+        obs_live: 0u32,
+        undo_node: std.buf.filled<u32>(uc, NO_NODE),
+        undo_prev_val: std.buf.filled<i64>(uc, 0),
+        undo_prev_dirty: std.buf.filled<u8>(uc, 0u8),
+        undo_len: 0u32,
+        undo_cap: uc.to_u32(),
+        node_cap: nc.to_u32(),
+        edge_cap: ec.to_u32(),
+        obs_cap: oc.to_u32(),
+        depth_cap: dc.to_u32(),
+        node_count: 0u32,
+        edge_count: 0u32,
+        batch_depth: 0u32,
+        dirty_count: 0u32,
+        min_dirty_depth: dc.to_u32(),
+        max_dirty_depth: 0u32,
+        flush_gen: 0u64,
+        total_evals: 0u64,
+        max_evals_last_flush: 0u32,
+        last_flush_derived_evals: 0u32,
+    }
+}
+
+pub fn ReactiveGraph.new() -> ReactiveGraph {
+    ReactiveGraph.with_capacity(
+        DEFAULT_NODE_CAP,
+        DEFAULT_EDGE_CAP,
+        DEFAULT_OBSERVER_CAP,
+        DEFAULT_UNDO_CAP,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn enqueue_node(mut g: ReactiveGraph, node: u32) {
+    let idx = node.to_u64()
+    if g.queued[idx] != 0u8 {
+        return
+    }
+    let d = g.depth[idx]
+    let di = d.to_u64()
+    g.bucket_next[idx] = g.bucket_head[di]
+    g.bucket_head[di] = node
+    g.queued[idx] = 1u8
+    if d < g.min_dirty_depth {
+        g.min_dirty_depth = d
+    }
+    if d > g.max_dirty_depth {
+        g.max_dirty_depth = d
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mark_dirty_and_enqueue(mut g: ReactiveGraph, node: u32) {
+    let idx = node.to_u64()
+    if g.dirty[idx] == 0u8 {
+        g.dirty[idx] = 1u8
+        g.dirty_count += 1u32
+    }
+    enqueue_node(mut g, node)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn notify_observers(mut g: ReactiveGraph, node: u32, val: i64) {
+    let oi = g.obs_head[node.to_u64()]
+    while oi != NO_OBSERVER {
+        let o = oi.to_u64()
+        if g.obs_active[o] != 0u8 {
+            g.obs_notify_count[o] += 1u32
+            g.obs_last_value[o] = val
+        }
+        oi = g.obs_next[o]
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn enqueue_dependents(mut g: ReactiveGraph, node: u32) {
+    let ei = g.out_head[node.to_u64()]
+    while ei != NO_EDGE {
+        let e = ei.to_u64()
+        let to = g.edge_to[e]
+        mark_dirty_and_enqueue(mut g, to)
+        ei = g.edge_next[e]
+    }
+}
+
+priv fn add_edge(mut g: ReactiveGraph, from: u32, to: u32) fails { SignalError } {
+    if g.edge_count >= g.edge_cap {
+        fail SignalError.EdgeCapacityFull
+    }
+    let e = g.edge_count
+    g.edge_count += 1u32
+    let eu = e.to_u64()
+    let fu = from.to_u64()
+    g.edge_to[eu] = to
+    g.edge_next[eu] = g.out_head[fu]
+    g.out_head[fu] = e
+}
+
+priv fn edge_exists(g: ReactiveGraph, from: u32, to: u32) -> bool {
+    let ei = g.out_head[from.to_u64()]
+    while ei != NO_EDGE {
+        let e = ei.to_u64()
+        if g.edge_to[e] == to {
+            return true
+        }
+        ei = g.edge_next[e]
+    }
+    false
+}
+
+priv fn add_unique_edge(mut g: ReactiveGraph, from: u32, to: u32) fails { SignalError } {
+    if from == NO_NODE {
+        return
+    }
+    if !edge_exists(g, from, to) {
+        add_edge(mut g, from, to)?
+    }
+}
+
+priv fn validate_parent(g: ReactiveGraph, parent: u32) fails { SignalError } {
+    if !node_in_bounds(parent, g.node_count) || g.kind[parent.to_u64()] == NodeKind.Empty {
+        fail SignalError.InvalidNode { id: parent }
+    }
+}
+
+priv fn eval_node_value(g: ReactiveGraph, idx: u64) -> i64 {
+    let a = if g.in0[idx] != NO_NODE { g.value[g.in0[idx].to_u64()] } else { 0 }
+    let b = if g.in1[idx] != NO_NODE { g.value[g.in1[idx].to_u64()] } else { 0 }
+    let c = if g.in2[idx] != NO_NODE { g.value[g.in2[idx].to_u64()] } else { 0 }
+    eval_op(g.op[idx], a, b, c, g.p0[idx], g.p1[idx])
+}
+
+pub fn ReactiveGraph.create_signal(mut g: ReactiveGraph, initial: i64) -> SignalId
+    fails { SignalError }
+{
+    if g.node_count >= g.node_cap {
+        fail SignalError.GraphFull
+    }
+    let id = g.node_count
+    g.node_count += 1u32
+    let idx = id.to_u64()
+    g.kind[idx] = NodeKind.Signal
+    g.depth[idx] = 0u32
+    g.value[idx] = initial
+    g.committed_value[idx] = initial
+    g.op[idx] = DerivedOp.Identity
+    g.in0[idx] = NO_NODE
+    g.in1[idx] = NO_NODE
+    g.in2[idx] = NO_NODE
+    g.p0[idx] = 0
+    g.p1[idx] = 0
+    g.dirty[idx] = 0u8
+    g.queued[idx] = 0u8
+    g.eval_count[idx] = 0u64
+    g.last_eval_gen[idx] = 0u64
+    g.last_flush_evals[idx] = 0u32
+    g.version[idx] = 1u64
+    g.out_head[idx] = NO_EDGE
+    g.obs_head[idx] = NO_OBSERVER
+    g.bucket_next[idx] = NO_NODE
+    SignalId { raw: id }
+}
+
+priv fn count_new_edges(g: ReactiveGraph, i0: u32, i1: u32, i2: u32) -> u32 {
+    let n: u32 = 0u32
+    if i0 != NO_NODE { n += 1u32 }
+    if i1 != NO_NODE && i1 != i0 { n += 1u32 }
+    if i2 != NO_NODE && i2 != i0 && i2 != i1 { n += 1u32 }
+    n
+}
+
+pub fn ReactiveGraph.create_derived(
+    mut g: ReactiveGraph,
+    op: DerivedOp,
+    in0: u32,
+    in1: u32,
+    in2: u32,
+    p0: i64,
+    p1: i64,
+) -> DerivedId
+    fails { SignalError }
+{
+    if g.node_count >= g.node_cap {
+        fail SignalError.GraphFull
+    }
+    if in0 == NO_NODE {
+        fail SignalError.InvalidNode { id: in0 }
+    }
+    validate_parent(g, in0)?
+    let max_parent_d = g.depth[in0.to_u64()]
+    if in1 != NO_NODE {
+        validate_parent(g, in1)?
+        let d1 = g.depth[in1.to_u64()]
+        if d1 > max_parent_d { max_parent_d = d1 }
+    }
+    if in2 != NO_NODE {
+        validate_parent(g, in2)?
+        let d2 = g.depth[in2.to_u64()]
+        if d2 > max_parent_d { max_parent_d = d2 }
+    }
+    let need_edges = count_new_edges(g, in0, in1, in2)
+    if g.edge_count + need_edges > g.edge_cap {
+        fail SignalError.EdgeCapacityFull
+    }
+    if max_parent_d + 1u32 >= g.depth_cap {
+        fail SignalError.DepthOverflow { depth: max_parent_d + 1u32, max: g.depth_cap - 1u32 }
+    }
+    let child_depth = next_topo_depth(max_parent_d, g.depth_cap - 1u32)
+
+    let id = g.node_count
+    g.node_count += 1u32
+    let idx = id.to_u64()
+    g.kind[idx] = NodeKind.Derived
+    g.depth[idx] = child_depth
+    g.op[idx] = op
+    g.in0[idx] = in0
+    g.in1[idx] = in1
+    g.in2[idx] = in2
+    g.p0[idx] = p0
+    g.p1[idx] = p1
+    let init_val = eval_node_value(g, idx)
+    g.value[idx] = init_val
+    g.committed_value[idx] = init_val
+    g.dirty[idx] = 0u8
+    g.queued[idx] = 0u8
+    g.eval_count[idx] = 1u64
+    g.last_eval_gen[idx] = 0u64
+    g.last_flush_evals[idx] = 0u32
+    g.version[idx] = 1u64
+    g.out_head[idx] = NO_EDGE
+    g.obs_head[idx] = NO_OBSERVER
+    g.bucket_next[idx] = NO_NODE
+    g.total_evals += 1u64
+
+    add_unique_edge(mut g, in0, id)?
+    if in1 != NO_NODE && in1 != in0 {
+        add_unique_edge(mut g, in1, id)?
+    }
+    if in2 != NO_NODE && in2 != in0 && in2 != in1 {
+        add_unique_edge(mut g, in2, id)?
+    }
+
+    let parent_dirty = g.dirty[in0.to_u64()] != 0u8
+        || (in1 != NO_NODE && g.dirty[in1.to_u64()] != 0u8)
+        || (in2 != NO_NODE && g.dirty[in2.to_u64()] != 0u8)
+    if parent_dirty {
+        mark_dirty_and_enqueue(mut g, id)
+    }
+
+    DerivedId { raw: id }
+}
+
+pub fn ReactiveGraph.create_derived_identity(mut g: ReactiveGraph, a: u32) -> DerivedId
+    fails { SignalError }
+{
+    g.create_derived(DerivedOp.Identity, a, NO_NODE, NO_NODE, 0, 0)?
+}
+
+pub fn ReactiveGraph.create_derived_neg(mut g: ReactiveGraph, a: u32) -> DerivedId
+    fails { SignalError }
+{
+    g.create_derived(DerivedOp.Neg, a, NO_NODE, NO_NODE, 0, 0)?
+}
+
+pub fn ReactiveGraph.create_derived_sum(mut g: ReactiveGraph, a: u32, b: u32) -> DerivedId
+    fails { SignalError }
+{
+    g.create_derived(DerivedOp.Add, a, b, NO_NODE, 0, 0)?
+}
+
+pub fn ReactiveGraph.create_derived_diff(mut g: ReactiveGraph, a: u32, b: u32) -> DerivedId
+    fails { SignalError }
+{
+    g.create_derived(DerivedOp.Sub, a, b, NO_NODE, 0, 0)?
+}
+
+pub fn ReactiveGraph.create_derived_mul(mut g: ReactiveGraph, a: u32, b: u32) -> DerivedId
+    fails { SignalError }
+{
+    g.create_derived(DerivedOp.Mul, a, b, NO_NODE, 0, 0)?
+}
+
+pub fn ReactiveGraph.create_derived_clamp(mut g: ReactiveGraph, a: u32, lo: i64, hi: i64) -> DerivedId
+    fails { SignalError }
+{
+    g.create_derived(DerivedOp.Clamp, a, NO_NODE, NO_NODE, lo, hi)?
+}
+
+pub fn ReactiveGraph.create_derived_affine(mut g: ReactiveGraph, a: u32, scale: i64, offset: i64) -> DerivedId
+    fails { SignalError }
+{
+    g.create_derived(DerivedOp.Affine, a, NO_NODE, NO_NODE, scale, offset)?
+}
+
+pub fn ReactiveGraph.create_derived_min(mut g: ReactiveGraph, a: u32, b: u32) -> DerivedId
+    fails { SignalError }
+{
+    g.create_derived(DerivedOp.Min, a, b, NO_NODE, 0, 0)?
+}
+
+pub fn ReactiveGraph.create_derived_max(mut g: ReactiveGraph, a: u32, b: u32) -> DerivedId
+    fails { SignalError }
+{
+    g.create_derived(DerivedOp.Max, a, b, NO_NODE, 0, 0)?
+}
+
+pub fn ReactiveGraph.create_derived_abs_diff(mut g: ReactiveGraph, a: u32, b: u32) -> DerivedId
+    fails { SignalError }
+{
+    g.create_derived(DerivedOp.AbsDiff, a, b, NO_NODE, 0, 0)?
+}
+
+pub fn ReactiveGraph.create_derived_sum3(mut g: ReactiveGraph, a: u32, b: u32, c: u32) -> DerivedId
+    fails { SignalError }
+{
+    g.create_derived(DerivedOp.Sum3, a, b, c, 0, 0)?
+}
+
+pub fn ReactiveGraph.create_derived_custom(mut g: ReactiveGraph, a: u32, initial: i64) -> DerivedId
+    fails { SignalError }
+{
+    let id = g.create_derived(DerivedOp.Custom, a, NO_NODE, NO_NODE, 0, 0)?
+    let idx = id.raw.to_u64()
+    g.value[idx] = initial
+    g.committed_value[idx] = initial
+    id
+}
+
+pub fn ReactiveGraph.update_derived(mut g: ReactiveGraph, id: DerivedId, next_value: i64) -> bool
+    fails { SignalError }
+{
+    let raw = id.raw
+    if !node_in_bounds(raw, g.node_count) || g.kind[raw.to_u64()] != NodeKind.Derived {
+        fail SignalError.InvalidDerived { id: raw }
+    }
+    let idx = raw.to_u64()
+    if g.value[idx] == next_value {
+        return false
+    }
+    g.value[idx] = next_value
+    g.committed_value[idx] = next_value
+    g.version[idx] += 1u64
+    g.eval_count[idx] += 1u64
+    g.total_evals += 1u64
+    notify_observers(mut g, raw, next_value)
+    enqueue_dependents(mut g, raw)
+    true
+}
+
+pub fn ReactiveGraph.update_derived_with(
+    mut g: ReactiveGraph,
+    id: DerivedId,
+    f: fn(i64, i64, i64) -> i64,
+) -> bool
+    fails { SignalError }
+{
+    let raw = id.raw
+    if !node_in_bounds(raw, g.node_count) || g.kind[raw.to_u64()] != NodeKind.Derived {
+        fail SignalError.InvalidDerived { id: raw }
+    }
+    let idx = raw.to_u64()
+    let a = if g.in0[idx] != NO_NODE { g.value[g.in0[idx].to_u64()] } else { 0 }
+    let b = if g.in1[idx] != NO_NODE { g.value[g.in1[idx].to_u64()] } else { 0 }
+    let c = if g.in2[idx] != NO_NODE { g.value[g.in2[idx].to_u64()] } else { 0 }
+    let next_value = f(a, b, c)
+    g.update_derived(id, next_value)?
+}
+
+priv fn validate_rewire_parent(g: ReactiveGraph, child: u32, child_depth: u32, parent: u32)
+    fails { SignalError }
+{
+    if parent == child {
+        fail SignalError.SelfDependency { id: child }
+    }
+    validate_parent(g, parent)?
+    let pd = g.depth[parent.to_u64()]
+    if !check_acyclic_depth(pd, child_depth) {
+        fail SignalError.CycleDetected { parent_depth: pd, child_depth }
+    }
+}
+
+pub fn ReactiveGraph.rewire_derived(
+    mut g: ReactiveGraph,
+    id: DerivedId,
+    op: DerivedOp,
+    in0: u32,
+    in1: u32,
+    in2: u32,
+    p0: i64,
+    p1: i64,
+) fails { SignalError } {
+    let raw = id.raw
+    if !node_in_bounds(raw, g.node_count) || g.kind[raw.to_u64()] != NodeKind.Derived {
+        fail SignalError.InvalidDerived { id: raw }
+    }
+    let idx = raw.to_u64()
+    let cd = g.depth[idx]
+    if in0 == NO_NODE {
+        fail SignalError.InvalidNode { id: in0 }
+    }
+    validate_rewire_parent(g, raw, cd, in0)?
+    if in1 != NO_NODE {
+        validate_rewire_parent(g, raw, cd, in1)?
+    }
+    if in2 != NO_NODE {
+        validate_rewire_parent(g, raw, cd, in2)?
+    }
+    let add_n: u32 = 0u32
+    if !edge_exists(g, in0, raw) { add_n += 1u32 }
+    if in1 != NO_NODE && in1 != in0 && !edge_exists(g, in1, raw) { add_n += 1u32 }
+    if in2 != NO_NODE && in2 != in0 && in2 != in1 && !edge_exists(g, in2, raw) { add_n += 1u32 }
+    if g.edge_count + add_n > g.edge_cap {
+        fail SignalError.EdgeCapacityFull
+    }
+
+    g.op[idx] = op
+    g.in0[idx] = in0
+    g.in1[idx] = in1
+    g.in2[idx] = in2
+    g.p0[idx] = p0
+    g.p1[idx] = p1
+    add_unique_edge(mut g, in0, raw)?
+    if in1 != NO_NODE && in1 != in0 {
+        add_unique_edge(mut g, in1, raw)?
+    }
+    if in2 != NO_NODE && in2 != in0 && in2 != in1 {
+        add_unique_edge(mut g, in2, raw)?
+    }
+    mark_dirty_and_enqueue(mut g, raw)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ReactiveGraph.set_signal(mut g: ReactiveGraph, id: SignalId, next_val: i64) -> bool {
+    let raw = id.raw
+    if raw >= g.node_count {
+        return false
+    }
+    let idx = raw.to_u64()
+    if g.kind[idx] != NodeKind.Signal {
+        return false
+    }
+    let prev = g.value[idx]
+    if prev == next_val {
+        return true
+    }
+    if g.batch_depth > 0u32 && g.undo_len < g.undo_cap {
+        let ui = g.undo_len.to_u64()
+        g.undo_node[ui] = raw
+        g.undo_prev_val[ui] = prev
+        g.undo_prev_dirty[ui] = g.dirty[idx]
+        g.undo_len += 1u32
+    }
+    g.value[idx] = next_val
+    if next_val == g.committed_value[idx] {
+        if g.dirty[idx] != 0u8 {
+            g.dirty[idx] = 0u8
+            if g.dirty_count > 0u32 {
+                g.dirty_count -= 1u32
+            }
+        }
+        return true
+    }
+    mark_dirty_and_enqueue(mut g, raw)
+    true
+}
+
+pub fn ReactiveGraph.set_signal_checked(mut g: ReactiveGraph, id: SignalId, next_val: i64)
+    fails { SignalError }
+{
+    let raw = id.raw
+    if !node_in_bounds(raw, g.node_count) || g.kind[raw.to_u64()] != NodeKind.Signal {
+        fail SignalError.InvalidSignal { id: raw }
+    }
+    if g.batch_depth > 0u32 && g.value[raw.to_u64()] != next_val && g.undo_len >= g.undo_cap {
+        fail SignalError.BatchUndoFull
+    }
+    let _ = g.set_signal(id, next_val)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ReactiveGraph.flush(mut g: ReactiveGraph) -> u32 {
+    if g.dirty_count == 0u32 && g.min_dirty_depth > g.max_dirty_depth {
+        g.last_flush_derived_evals = 0u32
+        g.max_evals_last_flush = 0u32
+        return 0u32
+    }
+    g.flush_gen += 1u64
+    let gen = g.flush_gen
+    let derived_evals: u32 = 0u32
+    let max_evals: u32 = 0u32
+
+    let d = g.min_dirty_depth
+    while d <= g.max_dirty_depth && d < g.depth_cap {
+        let di = d.to_u64()
+        let head = g.bucket_head[di]
+        g.bucket_head[di] = NO_NODE
+        while head != NO_NODE {
+            let idx = head.to_u64()
+            let next = g.bucket_next[idx]
+            g.bucket_next[idx] = NO_NODE
+            g.queued[idx] = 0u8
+            let was_dirty = g.dirty[idx] != 0u8
+            if was_dirty {
+                g.dirty[idx] = 0u8
+                if g.dirty_count > 0u32 {
+                    g.dirty_count -= 1u32
+                }
+                let k = g.kind[idx]
+                if k == NodeKind.Signal {
+                    let cur = g.value[idx]
+                    if cur != g.committed_value[idx] {
+                        g.committed_value[idx] = cur
+                        g.version[idx] += 1u64
+                        notify_observers(mut g, head, cur)
+                        enqueue_dependents(mut g, head)
+                    }
+                } else if k == NodeKind.Derived {
+                    if g.last_eval_gen[idx] != gen {
+                        g.last_eval_gen[idx] = gen
+                        g.last_flush_evals[idx] = 1u32
+                    } else {
+                        g.last_flush_evals[idx] += 1u32
+                    }
+                    let le = g.last_flush_evals[idx]
+                    if le > max_evals {
+                        max_evals = le
+                    }
+                    g.eval_count[idx] += 1u64
+                    g.total_evals += 1u64
+                    derived_evals += 1u32
+                    if g.op[idx] != DerivedOp.Custom {
+                        let next_val = eval_node_value(g, idx)
+                        if next_val != g.value[idx] {
+                            g.value[idx] = next_val
+                            g.committed_value[idx] = next_val
+                            g.version[idx] += 1u64
+                            notify_observers(mut g, head, next_val)
+                            enqueue_dependents(mut g, head)
+                        }
+                    }
+                }
+            }
+            head = next
+        }
+        d += 1u32
+    }
+
+    g.dirty_count = 0u32
+    g.min_dirty_depth = g.depth_cap
+    g.max_dirty_depth = 0u32
+    g.last_flush_derived_evals = derived_evals
+    g.max_evals_last_flush = max_evals
+    derived_evals
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ReactiveGraph.get_value(g: ReactiveGraph, node_id: u32) -> i64 {
+    if node_id >= g.node_count {
+        return 0
+    }
+    g.value[node_id.to_u64()]
+}
+
+pub fn ReactiveGraph.get_value_checked(g: ReactiveGraph, node_id: u32) -> i64
+    fails { SignalError }
+{
+    if !node_in_bounds(node_id, g.node_count) || g.kind[node_id.to_u64()] == NodeKind.Empty {
+        fail SignalError.InvalidNode { id: node_id }
+    }
+    g.value[node_id.to_u64()]
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ReactiveGraph.get_signal(g: ReactiveGraph, id: SignalId) -> i64 {
+    g.get_value(id.raw)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ReactiveGraph.get_derived(g: ReactiveGraph, id: DerivedId) -> i64 {
+    g.get_value(id.raw)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ReactiveGraph.get_depth(g: ReactiveGraph, node_id: u32) -> u32 {
+    if node_id >= g.node_count {
+        return 0u32
+    }
+    g.depth[node_id.to_u64()]
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ReactiveGraph.peek_dirty_count(g: ReactiveGraph) -> u32 {
+    g.dirty_count
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ReactiveGraph.peek_eval_count(g: ReactiveGraph, node_id: u32) -> u64 {
+    if node_id >= g.node_count {
+        return 0u64
+    }
+    g.eval_count[node_id.to_u64()]
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ReactiveGraph.peek_last_flush_evals(g: ReactiveGraph, node_id: u32) -> u32 {
+    if node_id >= g.node_count {
+        return 0u32
+    }
+    if g.last_eval_gen[node_id.to_u64()] != g.flush_gen {
+        return 0u32
+    }
+    g.last_flush_evals[node_id.to_u64()]
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ReactiveGraph.peek_max_evals_last_flush(g: ReactiveGraph) -> u32 {
+    g.max_evals_last_flush
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ReactiveGraph.peek_total_evals(g: ReactiveGraph) -> u64 {
+    g.total_evals
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ReactiveGraph.peek_batch_depth(g: ReactiveGraph) -> u32 {
+    g.batch_depth
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ReactiveGraph.peek_observer_count(g: ReactiveGraph) -> u32 {
+    g.obs_live
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ReactiveGraph.peek_observer_notifications(g: ReactiveGraph, id: ObserverId) -> u32 {
+    if id.raw >= g.obs_used {
+        return 0u32
+    }
+    g.obs_notify_count[id.raw.to_u64()]
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ReactiveGraph.peek_observer_last_value(g: ReactiveGraph, id: ObserverId) -> i64 {
+    if id.raw >= g.obs_used {
+        return 0
+    }
+    g.obs_last_value[id.raw.to_u64()]
+}
+
+pub fn ReactiveGraph.subscribe(mut g: ReactiveGraph, target_node: u32) -> SubscriptionGuard
+    fails { SignalError }
+{
+    if !node_in_bounds(target_node, g.node_count) || g.kind[target_node.to_u64()] == NodeKind.Empty {
+        fail SignalError.InvalidNode { id: target_node }
+    }
+    let slot: u32 = NO_OBSERVER
+    if g.obs_free_head != NO_OBSERVER {
+        slot = g.obs_free_head
+        g.obs_free_head = g.obs_free_next[slot.to_u64()]
+        g.obs_free_next[slot.to_u64()] = NO_OBSERVER
+    } else if g.obs_used < g.obs_cap {
+        slot = g.obs_used
+        g.obs_used += 1u32
+    } else {
+        fail SignalError.ObserverCapacityFull
+    }
+    let su = slot.to_u64()
+    let nu = target_node.to_u64()
+    g.obs_active[su] = 1u8
+    g.obs_node[su] = target_node
+    g.obs_next[su] = g.obs_head[nu]
+    g.obs_head[nu] = slot
+    g.obs_notify_count[su] = 0u32
+    g.obs_last_value[su] = g.value[nu]
+    g.obs_live += 1u32
+    SubscriptionGuard {
+        observer_id: ObserverId { raw: slot },
+        target_node,
+        slot,
+    }
+}
+
+pub fn ReactiveGraph.unsubscribe(mut g: ReactiveGraph, move guard: SubscriptionGuard) -> u32 {
+    let SubscriptionGuard { target_node, slot, .. } = move guard
+    let su = slot.to_u64()
+    let count = g.obs_notify_count[su]
+    if g.obs_active[su] != 0u8 {
+        g.obs_active[su] = 0u8
+        let nu = target_node.to_u64()
+        let prev: u32 = NO_OBSERVER
+        let cur = g.obs_head[nu]
+        while cur != NO_OBSERVER {
+            let cu = cur.to_u64()
+            let next = g.obs_next[cu]
+            if cur == slot {
+                if prev == NO_OBSERVER {
+                    g.obs_head[nu] = next
+                } else {
+                    g.obs_next[prev.to_u64()] = next
+                }
+                g.obs_next[su] = NO_OBSERVER
+                break
+            }
+            prev = cur
+            cur = next
+        }
+        g.obs_node[su] = NO_NODE
+        g.obs_free_next[su] = g.obs_free_head
+        g.obs_free_head = slot
+        if g.obs_live > 0u32 {
+            g.obs_live -= 1u32
+        }
+    }
+    count
+}
+
+pub fn ReactiveGraph.begin_batch(mut g: ReactiveGraph) -> BatchTxGuard
+    fails { SignalError }
+{
+    if g.batch_depth >= MAX_BATCH_DEPTH {
+        fail SignalError.BatchDepthOverflow { depth: g.batch_depth, max: MAX_BATCH_DEPTH }
+    }
+    let next_depth = enter_batch_depth(g.batch_depth, MAX_BATCH_DEPTH)
+    g.batch_depth = next_depth
+    BatchTxGuard {
+        expected_depth: next_depth,
+        undo_base: g.undo_len,
+        start_dirty: g.dirty_count,
+    }
+}
+
+pub fn ReactiveGraph.commit_batch(mut g: ReactiveGraph, move guard: BatchTxGuard) -> u32
+    fails { SignalError }
+{
+    let BatchTxGuard { expected_depth, undo_base, .. } = move guard
+    if g.batch_depth != expected_depth || g.batch_depth == 0u32 {
+        fail SignalError.BatchDepthMismatch { expected: expected_depth, actual: g.batch_depth }
+    }
+    let _ = undo_base
+    g.batch_depth = exit_batch_depth(g.batch_depth)
+    if g.batch_depth == 0u32 {
+        g.undo_len = 0u32
+        return g.flush()
+    }
+    0u32
+}
+
+pub fn ReactiveGraph.rollback_batch(mut g: ReactiveGraph, move guard: BatchTxGuard) -> u32
+    fails { SignalError }
+{
+    let BatchTxGuard { expected_depth, undo_base, .. } = move guard
+    if g.batch_depth != expected_depth || g.batch_depth == 0u32 {
+        fail SignalError.BatchDepthMismatch { expected: expected_depth, actual: g.batch_depth }
+    }
+    let restored: u32 = 0u32
+    while g.undo_len > undo_base {
+        g.undo_len -= 1u32
+        let ui = g.undo_len.to_u64()
+        let node = g.undo_node[ui]
+        let prev_val = g.undo_prev_val[ui]
+        let prev_dirty = g.undo_prev_dirty[ui]
+        let nu = node.to_u64()
+        g.value[nu] = prev_val
+        if prev_val == g.committed_value[nu] && prev_dirty == 0u8 {
+            if g.dirty[nu] != 0u8 {
+                g.dirty[nu] = 0u8
+                if g.dirty_count > 0u32 {
+                    g.dirty_count -= 1u32
+                }
+            }
+        }
+        restored += 1u32
+    }
+    g.batch_depth = exit_batch_depth(g.batch_depth)
+    restored
+}
+
+pub fn ReactiveGraph.is_topologically_monotone(g: ReactiveGraph) -> bool {
+    for u in 0u32..g.node_count {
+        let uu = u.to_u64()
+        let du = g.depth[uu]
+        if g.kind[uu] == NodeKind.Signal && du != 0u32 {
+            return false
+        }
+        let ei = g.out_head[uu]
+        while ei != NO_EDGE {
+            let e = ei.to_u64()
+            let v = g.edge_to[e]
+            if v >= g.node_count || g.depth[v.to_u64()] <= du {
+                return false
+            }
+            ei = g.edge_next[e]
+        }
+    }
+    true
+}
