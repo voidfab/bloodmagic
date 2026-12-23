@@ -518,6 +518,21 @@ let rows = tree.visible_slice(scroll_y, view_h, 24.0);`
     code: `// bm_toast_sheet — linear ToastGuard + CancelToken queue
 let g = stack.push_progress(job_id, token);
 stack.dismiss(move g);`
+  },
+  {
+    cmdId: 13,
+    name: "Prism Canvas",
+    primitive: "10-Library Spatial Workspace",
+    wasmSize: "8.3 KB",
+    wasmBytes: "8,499 B",
+    gpuMs: "0.42 ms",
+    wgslLines: "Canvas + MD + Tree + DAG + DevTools",
+    href: "./web_prism_canvas/",
+    tagline: "Flagship next-gen spatial workspace uniting 10 core BloodMagic libraries live (0.42 ms M2 Max GPU, 0 allocs, 4 themes, Cmd+Shift+I DevTools).",
+    guarantees: "caps: [] · 0 WASM imports · 0.42 ms native GPU",
+    code: `// prism_canvas — 10-library flagship spatial workspace
+let sum = signals.flush(); // 5 + 7 = 12 (0 glitch)
+let vis = tree.visible_slice(scroll_y, view_h, 24.0);`
   }
 ];
 

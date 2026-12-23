@@ -1,12 +1,12 @@
 # bloodmagic
 
-**Live Browser Playground (20 Zero-Import Blood WASM + WebGPU Apps): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
+**Live Browser Playground (21 Zero-Import Blood WASM + WebGPU Apps + Interactive [Storybook](https://voidfab.github.io/bloodmagic/storybook/)): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
 
-Modular, zero-realloc **Blood `0.0.19` Core UI/UX Primitive Suite (Waves A–I: `bm_dock`, `bm_forms`, `bm_overlay`, `bm_timeline`, `bm_app`, `bm_vector`, `bm_wgsl`, `bm_wgsl_suite`, `bm_devtools`, `bm_cabi` v2, `bm_effects`, `bm_verify`, `bm_parallel`, `bm_signals`, `bm_anim`, `bm_a11y`, `bm_text_shaper`, `bm_canvas_pro`, `bm_markdown`, `bm_tree`, `bm_toast_sheet` + `rust/bloodmagic-gpui` v2 + `examples/gpui_host_demo`) + Cross-Platform Zero-CoreText Typography (`bm_font` / `bm_type` `PureBlood` mode) + Single-Source WGSL Shader Pipeline (`bm_optics`/`bm_wgsl`/`bnaga`) + Live 20-App Blood WASM & WebGPU Playground (`docs/`) + Apple Silicon Metal GPU Compute + 3D Split-Flap Mechanical Boards + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + 2D Raymarched SDF Lighting + Verlet Switchboard Physics + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
+Modular, zero-realloc **Blood `0.0.19` Core UI/UX Primitive Suite (Waves A–J: `bm_dock`, `bm_forms`, `bm_overlay`, `bm_timeline`, `bm_app`, `bm_vector`, `bm_wgsl`, `bm_wgsl_suite`, `bm_devtools`, `bm_cabi` v2, `bm_effects`, `bm_verify`, `bm_parallel`, `bm_signals`, `bm_anim`, `bm_a11y`, `bm_text_shaper`, `bm_canvas_pro`, `bm_markdown`, `bm_tree`, `bm_toast_sheet`, `bm_storybook` + `rust/bloodmagic-gpui` v2 + `examples/gpui_host_demo`) + Cross-Platform Zero-CoreText Typography (`bm_font` / `bm_type` `PureBlood` mode) + Single-Source WGSL Shader Pipeline (`bm_optics`/`bm_wgsl`/`bm_wgsl_suite`/`bnaga`) + Live 21-App Blood WASM & WebGPU Playground + 31-Primitive Storybook (`docs/`) + Apple Silicon Metal GPU Compute + 3D Split-Flap Mechanical Boards + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + 2D Raymarched SDF Lighting + Verlet Switchboard Physics + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
 
 ## Live Blood WASM + WebGPU Browser Playground (`docs/`)
 
-Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/bloodmagic/) (or run `python3 -m http.server 8080 --directory docs` locally — zero build step, zero external CDNs, zero JS host imports) to interact with the live Blood `0.0.19` WASM workbench (`playground_core.wasm`, `22.1 KB`) and **20** standalone freestanding Blood WASM + WebGPU WGSL showcases:
+Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/bloodmagic/) (or run `python3 -m http.server 8080 --directory docs` locally — zero build step, zero external CDNs, zero JS host imports) to interact with the live Blood `0.0.19` WASM workbench (`playground_core.wasm`, `22.1 KB`), the [**31-primitive Storybook**](https://voidfab.github.io/bloodmagic/storybook/) (`docs/storybook/`), and **21** standalone freestanding Blood WASM + WebGPU WGSL showcases:
 
 | App | Path | Primitive | WASM Core (0 Imports) | Highlights |
 | --- | --- | --- | --- | --- |
@@ -30,12 +30,13 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | **Markdown Studio** | `docs/web_markdown_studio/` | `bm_markdown` | `17.7 KB` | Incremental streaming `O(tail)` CommonMark/GFM parser & virtualized viewport (`854 ns/chunk`, `32.5 ns` slice) |
 | **Tree Explorer 100K** | `docs/web_tree_studio/` | `bm_tree` | `14.9 KB` | 100K-node virtualized outliner with ancestor-preserving fuzzy filter, multi-select & cycle-safe drop reorder (`2.71 ns` slice) |
 | **Toast & Sheet Studio** | `docs/web_toast_studio/` | `bm_toast_sheet` | `15.5 KB` | Physics-stacked swipe-to-dismiss toasts, `CancelToken` progress queue, 4-edge snap-detent drawers/sheets & `linear` guards |
+| **Prism Canvas** | `docs/web_prism_canvas/` | 10 core libraries | `8.3 KB` | Flagship spatial workspace: `bm_canvas_pro`, `bm_markdown`, `bm_tree`, `bm_toast_sheet`, `bm_signals`, `bm_anim`, `bm_a11y`, `bm_effects`, `bm_devtools`, `bm_charts` |
 
-## Workspace Packages (`105` Members) + `rust/bloodmagic-gpui` + `examples/gpui_host_demo` + Live Web Playground (`docs/`)
+## Workspace Packages (`107` Members) + `rust/bloodmagic-gpui` + `examples/gpui_host_demo` + Live Web Playground (`docs/`)
 
-### 63 Core MIT Libraries
+### 64 Core MIT Libraries
 
-#### Core UI/UX Primitives, Plugin Architecture, Zero-CoreText Fonts, Single-Source WGSL, GPUI C-ABI v2 & Blood-Native Waves F–I (`31` Packages + Rust Crate)
+#### Core UI/UX Primitives, Plugin Architecture, Zero-CoreText Fonts, Single-Source WGSL, GPUI C-ABI v2 & Blood-Native Waves F–J (`32` Packages + Rust Crate)
 
 | Package | Role | Dependencies |
 | --- | --- | --- |
@@ -71,6 +72,7 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | `bm_toast_sheet/` | **Physics-stacked swipe-to-dismiss toast manager, `CancelToken` task progress queue & 4-edge snap-detent drawers/sheets** (`6.48 ns` snap, `bm_anim` springs, `WithReducedMotion`, `linear` `ToastGuard`/`SheetOpenGuard` & `SimClock` tests) | `bm_theme`, `bm_layout`, `bm_plugin`, `bm_effects`, `bm_anim` |
 | `bm_wgsl_suite/` | **5-shader single-source WGSL core primitive suite** (`dock_pane`, `form_control`, `overlay_surface`, `timeline_track`, `devtools_overlay`) compiled in-process via pure-Blood `bnaga` (`36.6 µs`) -> Metal `.metallib` (`41–301 µs`), Vulkan SPIR-V, DX12 HLSL & WebGPU WGSL | `metal`, `bm_core`, `bm_gpu`, `bnaga` |
 | `bm_text_shaper/` | Pure-Blood (`caps: []`) **zero-CoreText UTF-8 grapheme cluster segmenter, UAX #14 line breaker, kerning/ligatures & dynamic LRU shelf glyph atlas** (`15.07 ns` hit, 4 `verify.property` fuzz proofs) over `bm_font` | `bm_font`, `bm_theme`, `bm_layout`, `verify` |
+| `bm_storybook/` | Pure-Blood (`caps: []`) **31-primitive story registry, live `provide` theme/middleware audit & RGBA visual diff gate** (FNV-1a hash, max channel delta, `verify.property` proofs) + static zero-CDN `docs/storybook/` | `bm_theme`, `bm_layout`, `bm_plugin`, `bm_effects`, `verify` |
 
 #### GPU Compute, Typography, Tactile Controls, Optics, VFX, LIDAR, Physics & Anthology Libraries (`32` Packages)
 
@@ -109,9 +111,9 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | `bm_patchbay/` | Persistent zero-realloc **Verlet catenary patch-cord physics (`16` cables × `16` nodes, `32` TRS jacks), modular signal routing graph & Apple Silicon Metal GPU cable/TRS jack renderer** (`PatchBay`, `PatchRenderer`, `JackDesc`, `CableState`, `CableStyle`, `HitTarget`, composable `MSL_PATCHBAY_LIB` + `src/bm_patchbay.metal`) | `metal`, `bm_core`, `bm_gpu` |
 | `bm_splitflap/` | Persistent zero-realloc **3D gravity-hinged Solari split-flap mechanical departure board (`6×24` = `144` drums, 48-char wheel), 14-segment Futaba VFD phosphor grid & stacked-cathode IN-18 Nixie tube bank** on Apple Silicon Metal compute (`SplitFlapBoard`, `SplitFlapRenderer`, `FlapColor`, `VfdStrip`, `NixieBank`, composable `MSL_SPLITFLAP_LIB`) | `metal`, `bm_core`, `bm_gpu`, `bm_type` |
 
-### 42 Flagship Examples (+ Rust `examples/gpui_host_demo`)
+### 43 Flagship Examples (+ Rust `examples/gpui_host_demo`)
 
-#### Core UI/UX Primitives, Cross-Platform Typography & Data-Viz Showcases (`16` Apps)
+#### Core UI/UX Primitives, Cross-Platform Typography & Data-Viz Showcases (`17` Apps)
 
 | Example | Role | Packages Used |
 | --- | --- | --- |
@@ -131,6 +133,7 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | `examples/signature_showcase/` | **`AETHERIA // OPTICS & SIGNAL COMPOSITOR`** — Flagship multi-primitive studio uniting Snell RGB `bm_optics` liquid glass, 6-node `bm_nodegraph` DAG, 4-track `bm_timeline` Cubic Bezier sequencer, `bm_charts`, `bm_vector`, 4 live `bm_plugin` modules & 3 themes (`Obsidian Prism`, `Paper Optics`, `Nord Glass`) | `metal`, `bm_core`, `bm_export`, `bm_type`, `bm_theme`, `bm_plugin`, `bm_layout`, `bm_dock`, `bm_nodegraph`, `bm_timeline`, `bm_optics`, `bm_vector`, `bm_charts`, `bm_overlay`, `bm_app`, `ui` |
 | `examples/gpui_host_demo/` | **`GPUI HOST DEMO // LIVE BLOODMAGIC IN GPUI 0.2`** — Standalone MIT Rust/GPUI `Application` hosting all 5 `bm_cabi` Metal IOSurface widgets (`Charts`, `NodeGraph`, `Optics`, `Dock`, `Timeline`) with native flex chrome, theme-token sync & `--headless-proof` | `rust/bloodmagic-gpui`, `bm_cabi`, `gpui` |
 | `examples/effects_studio/` | **`EFFECTS STUDIO // BLOOD-NATIVE SERVICES, GUARDS, SIMD & VERIFY`** — Interactive Metal studio showcasing `bm_effects` (`provide` layer stack, middleware, `linear` guards), `bm_parallel` (`@derive(std.SoA)`, `std.simd` `f32x4`, `PoolTasks`) & `bm_verify` (`.Proved` / `sp.conform` / `verify.breaks`) | `metal`, `bm_core`, `bm_type`, `bm_theme`, `bm_plugin`, `bm_layout`, `bm_dock`, `bm_vector`, `bm_effects`, `bm_parallel`, `bm_verify` |
+| `examples/prism_canvas/` | **`PRISM CANVAS // 10-LIBRARY FLAGSHIP SPATIAL WORKSPACE`** — Live Apple Silicon Metal workspace (`0.42 ms` avg GPU, `0` allocs, 4 themes) uniting `bm_canvas_pro`, `bm_markdown`, `bm_tree`, `bm_toast_sheet`, `bm_signals`, `bm_anim`, `bm_a11y`, `bm_effects`, `bm_devtools` & `bm_charts` | `metal`, `bm_core`, `bm_type`, `bm_font`, `bm_theme`, `bm_plugin`, `bm_layout`, `bm_effects`, `bm_signals`, `bm_anim`, `bm_a11y`, `bm_canvas_pro`, `bm_markdown`, `bm_tree`, `bm_toast_sheet`, `bm_verify` |
 
 #### Frontier Split-Flap Boards, Typography, 3D PBR Controls, Metal VFX, Volumetric LIDAR, 2D SDF Lighting, Switchboard Physics & SCP Containment (`14` Apps)
 
