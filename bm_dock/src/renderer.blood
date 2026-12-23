@@ -1,0 +1,525 @@
+namespace bm_dock
+
+pub const ATLAS_W: u64 = 512u64
+pub const ATLAS_H: u64 = 384u64
+pub const ATLAS_CELL_W: u64 = 32u64
+pub const ATLAS_CELL_H: u64 = 64u64
+pub const ATLAS_COLS: u64 = 16u64
+pub const ATLAS_BYTES: u64 = 196_608u64
+
+pub const GPU_MAX_LEAVES: u64 = 16u64
+pub const GPU_MAX_TABS: u64 = 32u64
+pub const GPU_MAX_SPLITS: u64 = 16u64
+
+pub const UNIFORM_BYTES: u64 = 128u64
+pub const LEAF_GPU_BYTES: u64 = 48u64
+pub const LEAVES_BUF_BYTES: u64 = 768u64
+pub const TAB_GPU_BYTES: u64 = 32u64
+pub const TABS_BUF_BYTES: u64 = 1024u64
+pub const SPLIT_GPU_BYTES: u64 = 32u64
+pub const SPLITS_BUF_BYTES: u64 = 512u64
+pub const TAB_TEXT_BYTES: u64 = 1024u64
+
+@derive(Copy, Eq, Show)
+pub struct RenderReceipt {
+    pub gpu_us: u64
+    pub wall_us: u64
+    pub leaf_count: u32
+    pub tab_count: u32
+}
+
+@derive(Copy)
+pub struct RenderConfig {
+    pub time_s: f32
+    pub demo_mode: bool
+    pub preset_saved: bool
+    pub last_gpu_ms: f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn put_u32_le(mut dst: [u8], byte_off: u64, v: u32) {
+    dst[byte_off] = (v & 255u32).to_u8()
+    dst[byte_off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    dst[byte_off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    dst[byte_off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn put_f32_le(mut dst: [u8], byte_off: u64, v: f32) {
+    put_u32_le(mut dst, byte_off, v.to_bits())
+}
+
+priv fn make_anchor_str(ch: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    b.push_str("|Hg ")
+    b.push_byte(ch)
+    b.push_str(" gH|")
+    try { b.to_str()? } catch {
+        std.Malformed { .. } => "|Hg ? gH|"
+    }
+}
+
+priv fn bake_coretext_menlo_alpha() -> std.bytes.Bytes needs { bm_type.CoreTextSys } fails { metal.Error } {
+    let atlas = std.bytes.Bytes.zeroed(ATLAS_BYTES)
+    let strip_w: u64 = 320u64
+    let strip_h: u64 = 80u64
+    let strip = std.bytes.Bytes.zeroed(strip_w * strip_h)
+
+    for ch_u in 33u64..127u64 {
+        let sample = make_anchor_str(ch_u.to_u8())
+        let strip_sl: [u8] = strip.slice_mut(0u64, strip_w * strip_h)
+        let _ = bm_type.rasterize_text_rect(
+            "Menlo-Regular",
+            sample,
+            42.0,
+            0.0,
+            strip_w.to_u32(),
+            strip_h.to_u32(),
+            0,
+            0,
+            strip_w.to_u32(),
+            strip_h.to_u32(),
+            bm_type.ALIGN_CENTER,
+            true,
+            mut strip_sl,
+        )?
+
+        let gi = ch_u - 32u64
+        let gx = gi % ATLAS_COLS
+        let gy = gi / ATLAS_COLS
+        let dst_x0 = gx * ATLAS_CELL_W
+        let dst_y0 = gy * ATLAS_CELL_H
+        let src_x0: u64 = (strip_w - ATLAS_CELL_W) / 2u64
+        let src_y0: u64 = (strip_h - ATLAS_CELL_H) / 2u64
+
+        let sv = strip.view_of()
+        let dst_sl: [u8] = atlas.slice_mut(0u64, ATLAS_BYTES)
+        for row in 0u64..ATLAS_CELL_H {
+            let sy_off = (src_y0 + row) * strip_w + src_x0
+            let dy_off = (dst_y0 + row) * ATLAS_W + dst_x0
+            for col in 0u64..ATLAS_CELL_W {
+                dst_sl[dy_off + col] = sv[sy_off + col]
+            }
+        }
+    }
+    atlas
+}
+
+priv fn write_jfa_params(buf_params: metal.Buffer, width: u32, height: u32, step: u32, max_dist: f32) needs { metal.MetalSys } fails { metal.Error } {
+    let raw = std.bytes.Bytes.with_capacity(16u64)
+    raw.push_u32_le(width)
+    raw.push_u32_le(height)
+    raw.push_u32_le(step)
+    raw.push_u32_le(max_dist.to_bits())
+    buf_params.write(0u64, raw.view_of())?
+}
+
+priv fn bake_atlas_sdf_gpu(
+    dev: metal.Device,
+    queue: metal.Queue,
+    cache: metal.PipelineCache,
+    alpha_host: std.bytes.Bytes,
+    sdf_out_buf: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let p_seed = cache.get("dk_jfa_seed")?
+    defer p_seed.close()
+    let p_step = cache.get("dk_jfa_step")?
+    defer p_step.close()
+    let p_pack = cache.get("dk_jfa_pack")?
+    defer p_pack.close()
+
+    let alpha_buf = dev.new_buffer(ATLAS_BYTES)?
+    defer alpha_buf.close()
+    alpha_buf.write(0u64, alpha_host.view_of())?
+
+    let jfa_bytes = ATLAS_BYTES * 8u64
+    let jfa_a = dev.new_buffer(jfa_bytes)?
+    defer jfa_a.close()
+    let jfa_b = dev.new_buffer(jfa_bytes)?
+    defer jfa_b.close()
+
+    let params_buf = dev.new_buffer(64u64)?
+    defer params_buf.close()
+
+    write_jfa_params(params_buf, ATLAS_W.to_u32(), ATLAS_H.to_u32(), 1u32, 6.0)?
+    let cb0 = queue.new_command_buffer()?
+    defer cb0.close()
+    let e0 = cb0.compute_encoder()?
+    defer e0.close()
+    e0.set_pipeline(p_seed)?
+    e0.set_buffer(0u64, params_buf, 0u64)?
+    e0.set_buffer(1u64, alpha_buf, 0u64)?
+    e0.set_buffer(2u64, jfa_a, 0u64)?
+    e0.dispatch_threads(ATLAS_W, ATLAS_H, 1u64, 16u64, 16u64, 1u64)?
+    e0.end()?
+    cb0.commit()?
+    cb0.wait()?
+
+    let ping_a = true
+    let steps: [u32; 4] = [8u32, 4u32, 2u32, 1u32]
+    for si in 0u64..4u64 {
+        write_jfa_params(params_buf, ATLAS_W.to_u32(), ATLAS_H.to_u32(), steps[si], 6.0)?
+        let cbs = queue.new_command_buffer()?
+        defer cbs.close()
+        let es = cbs.compute_encoder()?
+        defer es.close()
+        es.set_pipeline(p_step)?
+        es.set_buffer(0u64, params_buf, 0u64)?
+        if ping_a {
+            es.set_buffer(1u64, jfa_a, 0u64)?
+            es.set_buffer(2u64, jfa_b, 0u64)?
+        } else {
+            es.set_buffer(1u64, jfa_b, 0u64)?
+            es.set_buffer(2u64, jfa_a, 0u64)?
+        }
+        es.dispatch_threads(ATLAS_W, ATLAS_H, 1u64, 16u64, 16u64, 1u64)?
+        es.end()?
+        cbs.commit()?
+        cbs.wait()?
+        ping_a = !ping_a
+    }
+
+    write_jfa_params(params_buf, ATLAS_W.to_u32(), ATLAS_H.to_u32(), 1u32, 6.0)?
+    let cbp = queue.new_command_buffer()?
+    defer cbp.close()
+    let ep = cbp.compute_encoder()?
+    defer ep.close()
+    ep.set_pipeline(p_pack)?
+    ep.set_buffer(0u64, params_buf, 0u64)?
+    ep.set_buffer(1u64, alpha_buf, 0u64)?
+    if ping_a {
+        ep.set_buffer(2u64, jfa_a, 0u64)?
+    } else {
+        ep.set_buffer(2u64, jfa_b, 0u64)?
+    }
+    ep.set_buffer(3u64, sdf_out_buf, 0u64)?
+    ep.dispatch_threads(ATLAS_W, ATLAS_H, 1u64, 16u64, 16u64, 1u64)?
+    ep.end()?
+    cbp.commit()?
+    cbp.wait()?
+}
+
+/// Persistent, zero-steady-state-allocation Apple Silicon Metal GPU Compute
+/// Renderer for `bm_dock`.
+pub struct DockRenderer {
+    dev: metal.Device
+    queue: metal.Queue
+    lib: metal.Library
+    cache: metal.PipelineCache
+    pipe_render: metal.Pipeline
+    uniform_buf: metal.Buffer
+    leaves_buf: metal.Buffer
+    tabs_buf: metal.Buffer
+    splits_buf: metal.Buffer
+    tab_text_buf: metal.Buffer
+    sdf_atlas_buf: metal.Buffer
+    output_buf: metal.Buffer
+    uniform_bytes: std.bytes.Bytes
+    leaves_bytes: std.bytes.Bytes
+    tabs_bytes: std.bytes.Bytes
+    splits_bytes: std.bytes.Bytes
+    tab_text_bytes: std.bytes.Bytes
+    staging_bgra: std.bytes.Bytes
+    pub width: u64
+    pub height: u64
+    pub logical_w: f32
+    pub logical_h: f32
+    pub scale_factor: f32
+    pub device_name: str
+}
+
+pub fn DockRenderer.create(logical_w: u64, logical_h: u64, scale_factor: f32) -> DockRenderer needs { metal.MetalSys, bm_type.CoreTextSys } fails { metal.Error } {
+    let dev = metal.Device.system_default()?
+    let dev_name = dev.name()
+    let queue = dev.new_queue()?
+    let lib = dev.new_library(MSL_DOCK_SHADER)?
+    let cache = lib.new_pipeline_cache()?
+    let pipe_render = cache.get("dock_render")?
+
+    let px_w = (logical_w.to_f32() * scale_factor + 0.5).to_u64()
+    let px_h = (logical_h.to_f32() * scale_factor + 0.5).to_u64()
+    let out_bytes = px_w * px_h * 4u64
+
+    let uniform_buf = dev.new_buffer(UNIFORM_BYTES)?
+    let leaves_buf = dev.new_buffer(LEAVES_BUF_BYTES)?
+    let tabs_buf = dev.new_buffer(TABS_BUF_BYTES)?
+    let splits_buf = dev.new_buffer(SPLITS_BUF_BYTES)?
+    let tab_text_buf = dev.new_buffer(TAB_TEXT_BYTES)?
+    let sdf_atlas_buf = dev.new_buffer(ATLAS_BYTES)?
+    let output_buf = dev.new_buffer(out_bytes)?
+
+    let alpha_host = bake_coretext_menlo_alpha()?
+    bake_atlas_sdf_gpu(dev, queue, cache, alpha_host, sdf_atlas_buf)?
+
+    DockRenderer {
+        dev,
+        queue,
+        lib,
+        cache,
+        pipe_render,
+        uniform_buf,
+        leaves_buf,
+        tabs_buf,
+        splits_buf,
+        tab_text_buf,
+        sdf_atlas_buf,
+        output_buf,
+        uniform_bytes: std.bytes.Bytes.zeroed(UNIFORM_BYTES),
+        leaves_bytes: std.bytes.Bytes.zeroed(LEAVES_BUF_BYTES),
+        tabs_bytes: std.bytes.Bytes.zeroed(TABS_BUF_BYTES),
+        splits_bytes: std.bytes.Bytes.zeroed(SPLITS_BUF_BYTES),
+        tab_text_bytes: std.bytes.Bytes.zeroed(TAB_TEXT_BYTES),
+        staging_bgra: std.bytes.Bytes.zeroed(out_bytes),
+        width: px_w,
+        height: px_h,
+        logical_w: logical_w.to_f32(),
+        logical_h: logical_h.to_f32(),
+        scale_factor,
+        device_name: dev_name,
+    }
+}
+
+pub fn DockRenderer.staging_view(me: DockRenderer) -> [u8] {
+    me.staging_bgra.view_of()
+}
+
+pub fn DockRenderer.close(move me: DockRenderer) needs { metal.MetalSys } {
+    me.output_buf.close()
+    me.sdf_atlas_buf.close()
+    me.tab_text_buf.close()
+    me.splits_buf.close()
+    me.tabs_buf.close()
+    me.leaves_buf.close()
+    me.uniform_buf.close()
+    me.pipe_render.close()
+    me.cache.close()
+    me.lib.close()
+    me.queue.close()
+    me.dev.close()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pack_scene_buffers(
+    mut me: DockRenderer,
+    tree: DockTree,
+    cfg: RenderConfig,
+) -> (u32, u32) {
+    let leaves_sl: [u8] = me.leaves_bytes.slice_mut(0u64, LEAVES_BUF_BYTES)
+    let tabs_sl: [u8] = me.tabs_bytes.slice_mut(0u64, TABS_BUF_BYTES)
+    let splits_sl: [u8] = me.splits_bytes.slice_mut(0u64, SPLITS_BUF_BYTES)
+    let text_sl: [u8] = me.tab_text_bytes.slice_mut(0u64, TAB_TEXT_BYTES)
+
+    let leaf_out: u64 = 0u64
+    let tab_out: u64 = 0u64
+    let split_out: u64 = 0u64
+    let active_leaf_slot: u32 = 0u32
+    let hovered_split_slot: u32 = 255u32
+    let resizing_split_slot: u32 = 255u32
+
+    for ni in 0u64..MAX_NODES {
+        let n = tree.nodes.get(ni)
+        if n.kind == .Leaf && n.rect.w > 1.0 && n.rect.h > 1.0 && leaf_out < GPU_MAX_LEAVES {
+            let tab_start = tab_out.to_u32()
+            let tw = tree.leaf_tab_width(ni.to_i32())
+            let active_tid = n.active_tab_id()
+            let active_kind = tree.get_tab(active_tid).kind.to_u32()
+
+            let local_cnt: u32 = 0u32
+            for ti in 0u64..n.tab_count.to_u64() {
+                if tab_out >= GPU_MAX_TABS { break }
+                let tid = n.tab_ids[ti].to_u32()
+                let tinfo = tree.get_tab(tid)
+                let tbase = tab_out * TAB_GPU_BYTES
+                let tx = n.rect.x + 4.0 + ti.to_f32() * tw
+                let ty = n.rect.y + 1.0
+                let th = TAB_BAR_H - 1.0
+                let tflags: u32 = 0u32
+                if ti.to_u8() == n.active_tab { tflags = tflags | 1u32 }
+                if tinfo.pinned { tflags = tflags | 2u32 }
+                if tinfo.modified { tflags = tflags | 4u32 }
+                if tid == tree.hovered_tab_id { tflags = tflags | 8u32 }
+                if tree.drag.active && tid == tree.drag.tab_id { tflags = tflags | 16u32 }
+
+                let toff = (tab_out * MAX_TITLE_BYTES).to_u32()
+                let tlen = tinfo.title_len.to_u64()
+                for ci in 0u64..MAX_TITLE_BYTES {
+                    text_sl[toff.to_u64() + ci] = if ci < tlen { tinfo.title_bytes[ci] } else { 0u8 }
+                }
+
+                put_f32_le(mut tabs_sl, tbase + 0u64, tx)
+                put_f32_le(mut tabs_sl, tbase + 4u64, ty)
+                put_f32_le(mut tabs_sl, tbase + 8u64, tw)
+                put_f32_le(mut tabs_sl, tbase + 12u64, th)
+                put_u32_le(mut tabs_sl, tbase + 16u64, tflags)
+                put_u32_le(mut tabs_sl, tbase + 20u64, tinfo.kind.to_u32())
+                put_u32_le(mut tabs_sl, tbase + 24u64, toff)
+                put_u32_le(mut tabs_sl, tbase + 28u64, tlen.to_u32())
+
+                tab_out += 1u64
+                local_cnt += 1u32
+            }
+
+            let lflags: u32 = 0u32
+            if ni.to_i32() == tree.active_leaf {
+                lflags = lflags | 1u32
+                active_leaf_slot = leaf_out.to_u32()
+            }
+            if ni.to_i32() == tree.zoomed_leaf { lflags = lflags | 2u32 }
+            if tree.drag.active && ni.to_i32() == tree.drag.target_leaf { lflags = lflags | 4u32 }
+
+            let lbase = leaf_out * LEAF_GPU_BYTES
+            put_f32_le(mut leaves_sl, lbase + 0u64, n.rect.x)
+            put_f32_le(mut leaves_sl, lbase + 4u64, n.rect.y)
+            put_f32_le(mut leaves_sl, lbase + 8u64, n.rect.w)
+            put_f32_le(mut leaves_sl, lbase + 12u64, n.rect.h)
+            put_u32_le(mut leaves_sl, lbase + 16u64, ni.to_u32())
+            put_u32_le(mut leaves_sl, lbase + 20u64, tab_start)
+            put_u32_le(mut leaves_sl, lbase + 24u64, local_cnt)
+            put_u32_le(mut leaves_sl, lbase + 28u64, n.active_tab.to_u32())
+            put_u32_le(mut leaves_sl, lbase + 32u64, active_kind)
+            put_u32_le(mut leaves_sl, lbase + 36u64, lflags)
+            put_f32_le(mut leaves_sl, lbase + 40u64, tw)
+            put_u32_le(mut leaves_sl, lbase + 44u64, 0u32)
+
+            leaf_out += 1u64
+        } else if n.kind == .Split && split_out < GPU_MAX_SPLITS {
+            let dr = tree.div_rects.get(ni)
+            if dr.w > 0.5 && dr.h > 0.5 {
+                let sflags: u32 = 0u32
+                if tree.resize.hovered_split == ni.to_i32() {
+                    sflags = sflags | 1u32
+                    hovered_split_slot = split_out.to_u32()
+                }
+                if tree.resize.active && tree.resize.split_node == ni.to_i32() {
+                    sflags = sflags | 2u32
+                    resizing_split_slot = split_out.to_u32()
+                }
+                let sbase = split_out * SPLIT_GPU_BYTES
+                put_f32_le(mut splits_sl, sbase + 0u64, dr.x)
+                put_f32_le(mut splits_sl, sbase + 4u64, dr.y)
+                put_f32_le(mut splits_sl, sbase + 8u64, dr.w)
+                put_f32_le(mut splits_sl, sbase + 12u64, dr.h)
+                put_u32_le(mut splits_sl, sbase + 16u64, n.axis.to_u32())
+                put_u32_le(mut splits_sl, sbase + 20u64, sflags)
+                put_f32_le(mut splits_sl, sbase + 24u64, n.ratio)
+                put_u32_le(mut splits_sl, sbase + 28u64, 0u32)
+                split_out += 1u64
+            }
+        }
+    }
+
+    let drag_tab_flags: u32 = 0u32
+    let drag_title_len: u32 = 0u32
+    let target_r = Rect.zero()
+    if tree.drag.active {
+        let dt = tree.get_tab(tree.drag.tab_id)
+        if dt.pinned { drag_tab_flags = drag_tab_flags | 2u32 }
+        if dt.modified { drag_tab_flags = drag_tab_flags | 4u32 }
+        drag_title_len = dt.title_len.to_u32()
+        let base_off = GPU_MAX_TABS * MAX_TITLE_BYTES
+        for ci in 0u64..MAX_TITLE_BYTES {
+            text_sl[base_off + ci] = if ci < dt.title_len.to_u64() { dt.title_bytes[ci] } else { 0u8 }
+        }
+        if tree.drag.target_leaf >= 0 && tree.drag.target_leaf.to_u64() < MAX_NODES {
+            target_r = tree.nodes.get(tree.drag.target_leaf.to_u64()).rect
+        }
+    }
+
+    let uni_sl: [u8] = me.uniform_bytes.slice_mut(0u64, UNIFORM_BYTES)
+    put_f32_le(mut uni_sl, 0u64, me.width.to_f32())
+    put_f32_le(mut uni_sl, 4u64, me.height.to_f32())
+    put_f32_le(mut uni_sl, 8u64, me.scale_factor)
+    put_f32_le(mut uni_sl, 12u64, cfg.time_s)
+
+    put_u32_le(mut uni_sl, 16u64, tree.theme.to_u32())
+    put_u32_le(mut uni_sl, 20u64, leaf_out.to_u32())
+    put_u32_le(mut uni_sl, 24u64, split_out.to_u32())
+    put_u32_le(mut uni_sl, 28u64, tab_out.to_u32())
+
+    put_u32_le(mut uni_sl, 32u64, if tree.zoomed_leaf >= 0 { 1u32 } else { 0u32 })
+    put_u32_le(mut uni_sl, 36u64, if tree.drag.active { 1u32 } else { 0u32 })
+    put_u32_le(mut uni_sl, 40u64, tree.drag.drop_zone.to_u32())
+    put_f32_le(mut uni_sl, 44u64, tree.drag.preview_alpha)
+
+    put_f32_le(mut uni_sl, 48u64, tree.drag.pointer_x)
+    put_f32_le(mut uni_sl, 52u64, tree.drag.pointer_y)
+    put_u32_le(mut uni_sl, 56u64, drag_tab_flags)
+    put_u32_le(mut uni_sl, 60u64, drag_title_len)
+
+    put_f32_le(mut uni_sl, 64u64, tree.drag.preview_rect.x)
+    put_f32_le(mut uni_sl, 68u64, tree.drag.preview_rect.y)
+    put_f32_le(mut uni_sl, 72u64, tree.drag.preview_rect.w)
+    put_f32_le(mut uni_sl, 76u64, tree.drag.preview_rect.h)
+
+    put_f32_le(mut uni_sl, 80u64, target_r.x)
+    put_f32_le(mut uni_sl, 84u64, target_r.y)
+    put_f32_le(mut uni_sl, 88u64, target_r.w)
+    put_f32_le(mut uni_sl, 92u64, target_r.h)
+
+    put_u32_le(mut uni_sl, 96u64, active_leaf_slot)
+    put_u32_le(mut uni_sl, 100u64, hovered_split_slot)
+    put_u32_le(mut uni_sl, 104u64, resizing_split_slot)
+    put_u32_le(mut uni_sl, 108u64, if cfg.demo_mode { 1u32 } else { 0u32 })
+
+    put_f32_le(mut uni_sl, 112u64, cfg.last_gpu_ms)
+    put_u32_le(mut uni_sl, 116u64, tree.total_tab_count())
+    put_u32_le(mut uni_sl, 120u64, if cfg.preset_saved { 1u32 } else { 0u32 })
+    put_u32_le(mut uni_sl, 124u64, 0u32)
+
+    (leaf_out.to_u32(), tab_out.to_u32())
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DockRenderer.dispatch(
+    mut me: DockRenderer,
+    tree: DockTree,
+    cfg: RenderConfig,
+    mut stats: bm_core.FrameStats,
+) -> RenderReceipt needs { metal.MetalSys } fails { metal.Error } {
+    let t0 = std.perf.now_ns()
+    let (n_leaves, n_tabs) = pack_scene_buffers(mut me, tree, cfg)
+
+    me.uniform_buf.write(0u64, me.uniform_bytes.view_of())?
+    me.leaves_buf.write(0u64, me.leaves_bytes.view_of())?
+    me.tabs_buf.write(0u64, me.tabs_bytes.view_of())?
+    me.splits_buf.write(0u64, me.splits_bytes.view_of())?
+    me.tab_text_buf.write(0u64, me.tab_text_bytes.view_of())?
+
+    let cb = me.queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    enc.set_pipeline(me.pipe_render)?
+    enc.set_buffer(0u64, me.uniform_buf, 0u64)?
+    enc.set_buffer(1u64, me.leaves_buf, 0u64)?
+    enc.set_buffer(2u64, me.tabs_buf, 0u64)?
+    enc.set_buffer(3u64, me.splits_buf, 0u64)?
+    enc.set_buffer(4u64, me.tab_text_buf, 0u64)?
+    enc.set_buffer(5u64, me.sdf_atlas_buf, 0u64)?
+    enc.set_buffer(6u64, me.output_buf, 0u64)?
+    enc.dispatch_threads(me.width, me.height, 1u64, 16u64, 16u64, 1u64)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+
+    let gpu_ns = cb.gpu_time_ns()
+    let out_sl: [u8] = me.staging_bgra.slice_mut(0u64, me.width * me.height * 4u64)
+    me.output_buf.read(0u64, mut out_sl)?
+
+    let t1 = std.perf.now_ns()
+    let wall_us = if t1 > t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+    let gpu_us = if gpu_ns > 0u64 {
+        let u = gpu_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    } else {
+        wall_us
+    }
+    stats.record_dispatch(gpu_us, wall_us)
+
+    RenderReceipt {
+        gpu_us,
+        wall_us,
+        leaf_count: n_leaves,
+        tab_count: n_tabs,
+    }
+}

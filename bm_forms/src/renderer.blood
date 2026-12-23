@@ -1,0 +1,929 @@
+namespace bm_forms
+
+pub const ATLAS_W: u64 = 512u64
+pub const ATLAS_H: u64 = 384u64
+pub const ATLAS_CELL_W: u64 = 32u64
+pub const ATLAS_CELL_H: u64 = 64u64
+pub const ATLAS_COLS: u64 = 16u64
+pub const ATLAS_BYTES: u64 = 196608u64
+
+pub const UNIFORM_BYTES: u64 = 416u64
+pub const INPUTS_BUF_BYTES: u64 = 128u64
+pub const SCRUBS_BUF_BYTES: u64 = 128u64
+pub const TAGS_BUF_BYTES: u64 = 96u64
+pub const SPANS_BUF_BYTES: u64 = 3072u64
+pub const TEXT_BUF_BYTES: u64 = 4096u64
+pub const MAX_SPANS: u64 = 96u64
+pub const MAX_TAGS_GPU: u64 = 6u64
+
+@derive(Copy, Eq, Show)
+pub struct RenderReceipt {
+    pub gpu_us: u64
+    pub wall_us: u64
+    pub span_count: u32
+}
+
+@derive(Copy)
+pub struct RenderConfig {
+    pub time_s: f32
+    pub last_gpu_us: u64
+    pub demo_mode: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn put_u32_le(mut dst: [u8], byte_off: u64, v: u32) {
+    dst[byte_off] = (v & 255u32).to_u8()
+    dst[byte_off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    dst[byte_off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    dst[byte_off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn put_i32_le(mut dst: [u8], byte_off: u64, v: i32) {
+    put_u32_le(mut dst, byte_off, v.to_u32())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn put_f32_le(mut dst: [u8], byte_off: u64, v: f32) {
+    put_u32_le(mut dst, byte_off, v.to_bits())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn put_rgba_f4(mut dst: [u8], byte_off: u64, c: bm_theme.Rgba) {
+    put_f32_le(mut dst, byte_off, c.r)
+    put_f32_le(mut dst, byte_off + 4u64, c.g)
+    put_f32_le(mut dst, byte_off + 8u64, c.b)
+    put_f32_le(mut dst, byte_off + 12u64, c.a)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pack_rgba_u32(c: bm_theme.Rgba) -> u32 {
+    let r = clampf(c.r * 255.0 + 0.5, 0.0, 255.0).to_u32()
+    let g = clampf(c.g * 255.0 + 0.5, 0.0, 255.0).to_u32()
+    let b = clampf(c.b * 255.0 + 0.5, 0.0, 255.0).to_u32()
+    let a = clampf(c.a * 255.0 + 0.5, 0.0, 255.0).to_u32()
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | a
+}
+
+// Zero-alloc ASCII span writer into pre-allocated staging slices
+@derive(Copy)
+priv struct SpanCursor {
+    pub span_cnt: u64
+    pub text_pos: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn append_str(s: str, mut text: [u8], pos: u64) -> u64 {
+    let p = pos
+    let n = s.len()
+    for i in 0u64..n {
+        if p >= TEXT_BUF_BYTES { break }
+        text[p] = s.byte(i)
+        p += 1u64
+    }
+    p
+}
+
+@budget(max_heap_allocs: 0)
+priv fn append_byte(ch: u8, mut text: [u8], pos: u64) -> u64 {
+    if pos < TEXT_BUF_BYTES {
+        text[pos] = ch
+        pos + 1u64
+    } else {
+        pos
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn append_field_text(ft: FieldText, max_chars: u64, mask_pw: bool, mut text: [u8], pos: u64) -> u64 {
+    let p = pos
+    let n = if ft.len.to_u64() > max_chars { max_chars } else { ft.len.to_u64() }
+    for i in 0u64..n {
+        if p >= TEXT_BUF_BYTES { break }
+        text[p] = if mask_pw { 42u8 } else { ft.bytes[i] }
+        p += 1u64
+    }
+    p
+}
+
+@budget(max_heap_allocs: 0)
+priv fn append_u64(v_in: u64, mut text: [u8], pos: u64) -> u64 {
+    let p = pos
+    if v_in == 0u64 { return append_byte(48u8, mut text, p) }
+    let digits: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let v = v_in
+    while v > 0u64 && n < 20u64 {
+        digits[n] = (48u64 + (v % 10u64)).to_u8()
+        v /= 10u64
+        n += 1u64
+    }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        p = append_byte(digits[i], mut text, p)
+    }
+    p
+}
+
+@budget(max_heap_allocs: 0)
+priv fn append_f32_fixed(val: f32, decimals: u32, signed_plus: bool, mut text: [u8], pos: u64) -> u64 {
+    let p = pos
+    let v = val
+    if v < -0.0005 {
+        p = append_byte(45u8, mut text, p)
+        v = 0.0 - v
+    } else if signed_plus && v > 0.0005 {
+        p = append_byte(43u8, mut text, p)
+    }
+    if decimals == 0u32 {
+        let whole = (v + 0.5).to_u64()
+        return append_u64(whole, mut text, p)
+    } else if decimals == 1u32 {
+        let scaled = (v * 10.0 + 0.5).to_u64()
+        p = append_u64(scaled / 10u64, mut text, p)
+        p = append_byte(46u8, mut text, p)
+        p = append_byte((48u64 + (scaled % 10u64)).to_u8(), mut text, p)
+        return p
+    } else {
+        let scaled = (v * 100.0 + 0.5).to_u64()
+        p = append_u64(scaled / 100u64, mut text, p)
+        p = append_byte(46u8, mut text, p)
+        let frac = scaled % 100u64
+        p = append_byte((48u64 + (frac / 10u64)).to_u8(), mut text, p)
+        p = append_byte((48u64 + (frac % 10u64)).to_u8(), mut text, p)
+        return p
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emit_span(
+    mut cur: SpanCursor,
+    mut spans: [u8],
+    x: f32,
+    y: f32,
+    char_w: f32,
+    char_h: f32,
+    start_off: u64,
+    end_off: u64,
+    color: bm_theme.Rgba,
+    layer: u32,
+    bold: bool,
+) {
+    if cur.span_cnt >= MAX_SPANS { return }
+    let len = if end_off > start_off { end_off - start_off } else { 0u64 }
+    let bo = cur.span_cnt * 32u64
+    put_f32_le(mut spans, bo, x)
+    put_f32_le(mut spans, bo + 4u64, y)
+    put_f32_le(mut spans, bo + 8u64, char_w)
+    put_f32_le(mut spans, bo + 12u64, char_h)
+    put_u32_le(mut spans, bo + 16u64, start_off.to_u32())
+    put_u32_le(mut spans, bo + 20u64, len.to_u32())
+    put_u32_le(mut spans, bo + 24u64, pack_rgba_u32(color))
+    let lf: u32 = (layer & 1u32) | (if bold { 2u32 } else { 0u32 })
+    put_u32_le(mut spans, bo + 28u64, lf)
+    cur.span_cnt += 1u64
+    cur.text_pos = end_off
+}
+
+@budget(max_heap_allocs: 0)
+priv fn push_str_span(
+    mut cur: SpanCursor,
+    mut spans: [u8],
+    mut text: [u8],
+    x: f32,
+    y: f32,
+    char_w: f32,
+    char_h: f32,
+    s: str,
+    color: bm_theme.Rgba,
+    layer: u32,
+    bold: bool,
+) {
+    let start = cur.text_pos
+    let end = append_str(s, mut text, start)
+    emit_span(mut cur, mut spans, x, y, char_w, char_h, start, end, color, layer, bold)
+}
+
+// ============================================================================
+// Startup CoreText Menlo SDF Atlas Baker (512 x 384)
+// ============================================================================
+
+priv fn make_anchor_str(ch: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    b.push_str("|Hg ")
+    b.push_byte(ch)
+    b.push_str(" gH|")
+    try { b.to_str()? } catch {
+        std.Malformed { .. } => "|Hg ? gH|"
+    }
+}
+
+priv fn bake_coretext_menlo_alpha() -> std.bytes.Bytes needs { bm_type.CoreTextSys } fails { metal.Error } {
+    let atlas = std.bytes.Bytes.zeroed(ATLAS_BYTES)
+    let strip_w: u64 = 320u64
+    let strip_h: u64 = 80u64
+    let strip = std.bytes.Bytes.zeroed(strip_w * strip_h)
+
+    for ch_u in 33u64..127u64 {
+        let sample = make_anchor_str(ch_u.to_u8())
+        let strip_sl: [u8] = strip.slice_mut(0u64, strip_w * strip_h)
+        let _ = bm_type.rasterize_text_rect(
+            "Menlo-Regular",
+            sample,
+            42.0,
+            0.0,
+            strip_w.to_u32(),
+            strip_h.to_u32(),
+            0,
+            0,
+            strip_w.to_u32(),
+            strip_h.to_u32(),
+            bm_type.ALIGN_CENTER,
+            true,
+            mut strip_sl,
+        )?
+
+        let gi = ch_u - 32u64
+        let gx = gi % ATLAS_COLS
+        let gy = gi / ATLAS_COLS
+        let dst_x0 = gx * ATLAS_CELL_W
+        let dst_y0 = gy * ATLAS_CELL_H
+        let src_x0: u64 = (strip_w - ATLAS_CELL_W) / 2u64
+        let src_y0: u64 = (strip_h - ATLAS_CELL_H) / 2u64
+
+        let sv = strip.view_of()
+        let dst_sl: [u8] = atlas.slice_mut(0u64, ATLAS_BYTES)
+        for row in 0u64..ATLAS_CELL_H {
+            let sy_off = (src_y0 + row) * strip_w + src_x0
+            let dy_off = (dst_y0 + row) * ATLAS_W + dst_x0
+            for col in 0u64..ATLAS_CELL_W {
+                dst_sl[dy_off + col] = sv[sy_off + col]
+            }
+        }
+    }
+    atlas
+}
+
+priv fn write_jfa_params(buf_params: metal.Buffer, width: u32, height: u32, step: u32, max_dist: f32) needs { metal.MetalSys } fails { metal.Error } {
+    let raw = std.bytes.Bytes.with_capacity(16u64)
+    raw.push_u32_le(width)
+    raw.push_u32_le(height)
+    raw.push_u32_le(step)
+    raw.push_u32_le(max_dist.to_bits())
+    buf_params.write(0u64, raw.view_of())?
+}
+
+priv fn bake_atlas_sdf_gpu(
+    dev: metal.Device,
+    queue: metal.Queue,
+    cache: metal.PipelineCache,
+    alpha_host: std.bytes.Bytes,
+    sdf_out_buf: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let p_seed = cache.get("fm_jfa_seed")?
+    defer p_seed.close()
+    let p_step = cache.get("fm_jfa_step")?
+    defer p_step.close()
+    let p_pack = cache.get("fm_jfa_pack")?
+    defer p_pack.close()
+
+    let alpha_buf = dev.new_buffer(ATLAS_BYTES)?
+    defer alpha_buf.close()
+    alpha_buf.write(0u64, alpha_host.view_of())?
+
+    let jfa_bytes = ATLAS_BYTES * 8u64
+    let jfa_a = dev.new_buffer(jfa_bytes)?
+    defer jfa_a.close()
+    let jfa_b = dev.new_buffer(jfa_bytes)?
+    defer jfa_b.close()
+
+    let params_buf = dev.new_buffer(64u64)?
+    defer params_buf.close()
+
+    // Seed pass (buffer(0)=alpha, buffer(1)=jfa_out, buffer(2)=params)
+    write_jfa_params(params_buf, ATLAS_W.to_u32(), ATLAS_H.to_u32(), 1u32, 6.0)?
+    let cb0 = queue.new_command_buffer()?
+    defer cb0.close()
+    let e0 = cb0.compute_encoder()?
+    defer e0.close()
+    e0.set_pipeline(p_seed)?
+    e0.set_buffer(0u64, alpha_buf, 0u64)?
+    e0.set_buffer(1u64, jfa_a, 0u64)?
+    e0.set_buffer(2u64, params_buf, 0u64)?
+    e0.dispatch_threads(ATLAS_W, ATLAS_H, 1u64, 16u64, 16u64, 1u64)?
+    e0.end()?
+    cb0.commit()?
+    cb0.wait()?
+
+    // 4 JFA ping-pong steps: 8, 4, 2, 1
+    let ping_a = true
+    let steps: [u32; 4] = [8u32, 4u32, 2u32, 1u32]
+    for si in 0u64..4u64 {
+        write_jfa_params(params_buf, ATLAS_W.to_u32(), ATLAS_H.to_u32(), steps[si], 6.0)?
+        let cbs = queue.new_command_buffer()?
+        defer cbs.close()
+        let es = cbs.compute_encoder()?
+        defer es.close()
+        es.set_pipeline(p_step)?
+        if ping_a {
+            es.set_buffer(0u64, jfa_a, 0u64)?
+            es.set_buffer(1u64, jfa_b, 0u64)?
+        } else {
+            es.set_buffer(0u64, jfa_b, 0u64)?
+            es.set_buffer(1u64, jfa_a, 0u64)?
+        }
+        es.set_buffer(2u64, params_buf, 0u64)?
+        es.dispatch_threads(ATLAS_W, ATLAS_H, 1u64, 16u64, 16u64, 1u64)?
+        es.end()?
+        cbs.commit()?
+        cbs.wait()?
+        ping_a = !ping_a
+    }
+
+    // Pack pass (buffer(0)=alpha, buffer(1)=jfa_in, buffer(2)=sdf_out, buffer(3)=params)
+    write_jfa_params(params_buf, ATLAS_W.to_u32(), ATLAS_H.to_u32(), 1u32, 6.0)?
+    let cbp = queue.new_command_buffer()?
+    defer cbp.close()
+    let ep = cbp.compute_encoder()?
+    defer ep.close()
+    ep.set_pipeline(p_pack)?
+    ep.set_buffer(0u64, alpha_buf, 0u64)?
+    if ping_a {
+        ep.set_buffer(1u64, jfa_a, 0u64)?
+    } else {
+        ep.set_buffer(1u64, jfa_b, 0u64)?
+    }
+    ep.set_buffer(2u64, sdf_out_buf, 0u64)?
+    ep.set_buffer(3u64, params_buf, 0u64)?
+    ep.dispatch_threads(ATLAS_W, ATLAS_H, 1u64, 16u64, 16u64, 1u64)?
+    ep.end()?
+    cbp.commit()?
+    cbp.wait()?
+}
+
+// ============================================================================
+// Persistent Zero-Steady-State-Alloc Metal Compute Renderer (`FormRenderer`)
+// ============================================================================
+
+pub struct FormRenderer {
+    dev: metal.Device
+    queue: metal.Queue
+    lib: metal.Library
+    cache: metal.PipelineCache
+    pipe_render: metal.Pipeline
+    uniform_buf: metal.Buffer
+    inputs_buf: metal.Buffer
+    scrubs_buf: metal.Buffer
+    tags_buf: metal.Buffer
+    spans_buf: metal.Buffer
+    text_buf: metal.Buffer
+    sdf_atlas_buf: metal.Buffer
+    output_buf: metal.Buffer
+    // Persistent host staging buffers (0 steady-state heap allocs!)
+    uniform_bytes: std.bytes.Bytes
+    inputs_bytes: std.bytes.Bytes
+    scrubs_bytes: std.bytes.Bytes
+    tags_bytes: std.bytes.Bytes
+    spans_bytes: std.bytes.Bytes
+    text_bytes: std.bytes.Bytes
+    staging_bgra: std.bytes.Bytes
+    pub width: u64
+    pub height: u64
+    pub scale_factor: f32
+    pub device_name: str
+}
+
+pub fn FormRenderer.create(logical_w: u64, logical_h: u64, scale_factor: f32) -> FormRenderer needs { metal.MetalSys, bm_type.CoreTextSys } fails { metal.Error } {
+    let dev = metal.Device.system_default()?
+    let dev_name = dev.name()
+    let queue = dev.new_queue()?
+    let lib = dev.new_library(MSL_FORMS_SHADER)?
+    let cache = lib.new_pipeline_cache()?
+    let pipe_render = cache.get("forms_render")?
+
+    let px_w = (logical_w.to_f32() * scale_factor + 0.5).to_u64()
+    let px_h = (logical_h.to_f32() * scale_factor + 0.5).to_u64()
+    let out_bytes = px_w * px_h * 4u64
+
+    let uniform_buf = dev.new_buffer(UNIFORM_BYTES)?
+    let inputs_buf = dev.new_buffer(INPUTS_BUF_BYTES)?
+    let scrubs_buf = dev.new_buffer(SCRUBS_BUF_BYTES)?
+    let tags_buf = dev.new_buffer(TAGS_BUF_BYTES)?
+    let spans_buf = dev.new_buffer(SPANS_BUF_BYTES)?
+    let text_buf = dev.new_buffer(TEXT_BUF_BYTES)?
+    let sdf_atlas_buf = dev.new_buffer(ATLAS_BYTES)?
+    let output_buf = dev.new_buffer(out_bytes)?
+
+    let alpha_host = bake_coretext_menlo_alpha()?
+    bake_atlas_sdf_gpu(dev, queue, cache, alpha_host, sdf_atlas_buf)?
+
+    FormRenderer {
+        dev,
+        queue,
+        lib,
+        cache,
+        pipe_render,
+        uniform_buf,
+        inputs_buf,
+        scrubs_buf,
+        tags_buf,
+        spans_buf,
+        text_buf,
+        sdf_atlas_buf,
+        output_buf,
+        uniform_bytes: std.bytes.Bytes.zeroed(UNIFORM_BYTES),
+        inputs_bytes: std.bytes.Bytes.zeroed(INPUTS_BUF_BYTES),
+        scrubs_bytes: std.bytes.Bytes.zeroed(SCRUBS_BUF_BYTES),
+        tags_bytes: std.bytes.Bytes.zeroed(TAGS_BUF_BYTES),
+        spans_bytes: std.bytes.Bytes.zeroed(SPANS_BUF_BYTES),
+        text_bytes: std.bytes.Bytes.zeroed(TEXT_BUF_BYTES),
+        staging_bgra: std.bytes.Bytes.zeroed(out_bytes),
+        width: px_w,
+        height: px_h,
+        scale_factor,
+        device_name: dev_name,
+    }
+}
+
+pub fn FormRenderer.staging_view(me: FormRenderer) -> [u8] {
+    me.staging_bgra.view_of()
+}
+
+pub fn FormRenderer.close(move me: FormRenderer) needs { metal.MetalSys } {
+    me.output_buf.close()
+    me.sdf_atlas_buf.close()
+    me.text_buf.close()
+    me.spans_buf.close()
+    me.tags_buf.close()
+    me.scrubs_buf.close()
+    me.inputs_buf.close()
+    me.uniform_buf.close()
+    me.pipe_render.close()
+    me.cache.close()
+    me.lib.close()
+    me.queue.close()
+    me.dev.close()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pack_frame_buffers(
+    fs: FormState,
+    cfg: RenderConfig,
+    px_w: u64,
+    px_h: u64,
+    scale: f32,
+    mut uni: [u8],
+    mut inp_sl: [u8],
+    mut scr_sl: [u8],
+    mut tag_sl: [u8],
+    mut sp_sl: [u8],
+    mut tx_sl: [u8],
+) -> u32 {
+    let tok = fs.tokens()
+    let cp_rgba = fs.color.to_rgba()
+    let cp_ok = fs.color.to_oklch()
+    let cp_hex = fs.color.to_hex_u32()
+    let wcag = fs.wcag_contrast()
+    let grade = wcag_grade_for_ratio(wcag)
+    let inv_cnt = fs.invalid_count()
+    let dir_cnt = fs.dirty_count()
+
+    let cur = SpanCursor { span_cnt: 0u64, text_pos: 0u64 }
+
+    // 1. Pack Top Chrome Bar Spans
+    push_str_span(mut cur, mut sp_sl, mut tx_sl, 52.0, 14.0, 8.8, 19.0, "FORM STUDIO // BM_FORMS GPU", tok.text_primary, 0u32, true)
+
+    // Health badge text
+    let h_start = cur.text_pos
+    let h_end = if inv_cnt == 0u32 {
+        append_str("ALL VALID", mut tx_sl, h_start)
+    } else {
+        let p = append_u64(inv_cnt.to_u64(), mut tx_sl, h_start)
+        append_str(if inv_cnt == 1u32 { " ERROR" } else { " ERRORS" }, mut tx_sl, p)
+    }
+    emit_span(mut cur, mut sp_sl, 369.0, 16.0, 7.6, 16.0, h_start, h_end, if inv_cnt == 0u32 { tok.success } else { tok.danger }, 0u32, true)
+
+    // Dirty counter pill text
+    let d_start = cur.text_pos
+    let dp = append_u64(dir_cnt.to_u64(), mut tx_sl, d_start)
+    let d_end = append_str(" DIRTY", mut tx_sl, dp)
+    emit_span(mut cur, mut sp_sl, 498.0, 16.0, 7.6, 16.0, d_start, d_end, if dir_cnt > 0u32 { tok.warning } else { tok.text_muted }, 0u32, true)
+
+    // Top-right action pills
+    let th_start = cur.text_pos
+    let thp = append_str("[T] ", mut tx_sl, th_start)
+    let th_end = append_str(fs.theme.label(), mut tx_sl, thp)
+    emit_span(mut cur, mut sp_sl, 876.0, 16.0, 7.6, 16.0, th_start, th_end, tok.accent, 0u32, true)
+    push_str_span(mut cur, mut sp_sl, mut tx_sl, 1049.0, 16.0, 7.4, 16.0, "[V] CHECK", tok.text_secondary, 0u32, true)
+    push_str_span(mut cur, mut sp_sl, mut tx_sl, 1164.0, 16.0, 7.4, 16.0, "[R] RESET", tok.text_secondary, 0u32, true)
+
+    // 2. Card Section Headers
+    push_str_span(mut cur, mut sp_sl, mut tx_sl, 44.0, 72.0, 7.8, 16.0, "IDENTITY & VALIDATED INPUTS", tok.text_secondary, 0u32, true)
+    push_str_span(mut cur, mut sp_sl, mut tx_sl, 44.0, 356.0, 7.8, 16.0, "OPTICS & DSP NUMERIC SCRUBBERS  (DRAG / SHIFT 0.1X)", tok.text_secondary, 0u32, true)
+    push_str_span(mut cur, mut sp_sl, mut tx_sl, 44.0, 510.0, 7.8, 16.0, "SHADER PASSES // SEARCHABLE MULTI-TAG COMBOBOX", tok.text_secondary, 0u32, true)
+    push_str_span(mut cur, mut sp_sl, mut tx_sl, 672.0, 72.0, 7.8, 16.0, "PERCEPTUAL COLOR PICKER // OKLCH + HSV + WCAG", tok.text_secondary, 0u32, true)
+    push_str_span(mut cur, mut sp_sl, mut tx_sl, 672.0, 458.0, 7.8, 16.0, "PIPELINE CHECKGROUP", tok.text_secondary, 0u32, true)
+    push_str_span(mut cur, mut sp_sl, mut tx_sl, 974.0, 458.0, 7.8, 16.0, "TONEMAP RADIOGROUP", tok.text_secondary, 0u32, true)
+
+    // 3. Pack 4 Validated TextInputs (GPU structs + labels + values + badges + helper text)
+    for i in 0u64..NUM_TEXT_INPUTS {
+        let inp = fs.inputs[i]
+        let bo = i * 32u64
+        let sb = inp.selection_bounds()
+        put_u32_le(mut inp_sl, bo, inp.validation.to_u32())
+        put_u32_le(mut inp_sl, bo + 4u64, if inp.focused { 1u32 } else { 0u32 })
+        put_u32_le(mut inp_sl, bo + 8u64, inp.cursor)
+        put_u32_le(mut inp_sl, bo + 12u64, sb.0)
+        put_u32_le(mut inp_sl, bo + 16u64, sb.1)
+        put_f32_le(mut inp_sl, bo + 20u64, inp.focus_anim)
+        put_f32_le(mut inp_sl, bo + 24u64, inp.error_anim)
+        put_u32_le(mut inp_sl, bo + 28u64, inp.buf.len)
+
+        let col_f = (i % 2u64).to_f32()
+        let row_f = (i / 2u64).to_f32()
+        let ix = 44.0 + col_f * 292.0
+        let iy = 122.0 + row_f * 102.0
+
+        // Field Label
+        let ls = cur.text_pos
+        let le = append_field_text(inp.label, 22u64, false, mut tx_sl, ls)
+        emit_span(mut cur, mut sp_sl, ix, iy - 21.0, 7.4, 15.0, ls, le, tok.text_secondary, 0u32, true)
+
+        // Semantic Status Badge Text
+        let btxt = match inp.validation {
+            .Valid => "VALID"
+            .Warning => "WARN"
+            .Invalid => "ERROR"
+        }
+        let bcol = match inp.validation {
+            .Valid => tok.success
+            .Warning => tok.warning
+            .Invalid => tok.danger
+        }
+        push_str_span(mut cur, mut sp_sl, mut tx_sl, ix + 229.0, iy - 20.0, 7.0, 14.0, btxt, bcol, 0u32, true)
+
+        // Field Value or Placeholder
+        let vs = cur.text_pos
+        let ve = if inp.buf.len > 0u32 {
+            append_field_text(inp.buf, 27u64, inp.is_password, mut tx_sl, vs)
+        } else {
+            append_field_text(inp.placeholder, 27u64, false, mut tx_sl, vs)
+        }
+        let vcol = if inp.buf.len > 0u32 { tok.text_primary } else { tok.text_muted }
+        emit_span(mut cur, mut sp_sl, ix + 12.0, iy + 9.0, 8.2, 18.0, vs, ve, vcol, 0u32, false)
+
+        // Inline Validation Helper / Error Message
+        let mcol = match inp.validation {
+            .Valid => tok.text_muted
+            .Warning => tok.warning
+            .Invalid => tok.danger
+        }
+        push_str_span(mut cur, mut sp_sl, mut tx_sl, ix + 2.0, iy + 42.0, 6.8, 14.0, inp.error_code.message(), mcol, 0u32, inp.validation == .Invalid)
+    }
+
+    // 4. Pack 4 NumericScrubbers
+    for s in 0u64..NUM_SCRUBBERS {
+        let sc = fs.scrubbers[s]
+        let bo = s * 32u64
+        put_f32_le(mut scr_sl, bo, sc.normalized())
+        put_f32_le(mut scr_sl, bo + 4u64, sc.scrub_anim)
+        put_u32_le(mut scr_sl, bo + 8u64, if sc.dragging { 1u32 } else { 0u32 })
+        put_u32_le(mut scr_sl, bo + 12u64, if sc.fine_mode { 1u32 } else { 0u32 })
+        put_u32_le(mut scr_sl, bo + 16u64, if sc.focused { 1u32 } else { 0u32 })
+        put_u32_le(mut scr_sl, bo + 20u64, if sc.dirty { 1u32 } else { 0u32 })
+        put_u32_le(mut scr_sl, bo + 24u64, 0u32)
+        put_u32_le(mut scr_sl, bo + 28u64, 0u32)
+
+        let col_f = (s % 2u64).to_f32()
+        let row_f = (s / 2u64).to_f32()
+        let sx = 44.0 + col_f * 292.0
+        let sy = 388.0 + row_f * 44.0
+
+        // Scrubber Label on left
+        let ls = cur.text_pos
+        let le = append_field_text(sc.label, 10u64, false, mut tx_sl, ls)
+        emit_span(mut cur, mut sp_sl, sx + 22.0, sy + 8.0, 7.6, 16.0, ls, le, tok.text_secondary, 0u32, true)
+
+        // Optional FINE 0.1X indicator
+        if sc.fine_mode {
+            push_str_span(mut cur, mut sp_sl, mut tx_sl, sx + 88.0, sy + 9.0, 6.8, 14.0, "FINE 0.1X", tok.accent, 0u32, true)
+        }
+
+        // Formatted value + unit suffix on right
+        let vs = cur.text_pos
+        let vp = append_f32_fixed(sc.value, sc.decimals, sc.signed_plus, mut tx_sl, vs)
+        let suf = sc.unit.suffix()
+        if suf.len() > 0u64 {
+            vp = append_byte(32u8, mut tx_sl, vp)
+            vp = append_str(suf, mut tx_sl, vp)
+        }
+        let vlen = (vp - vs).to_f32()
+        let vx = sx + 254.0 - vlen * 8.2
+        emit_span(mut cur, mut sp_sl, vx, sy + 8.0, 8.2, 17.0, vs, vp, tok.text_primary, 0u32, true)
+    }
+
+    // 5. Pack Color Picker Inspector Readouts (WCAG + HEX + HSV + OKLCH)
+    // WCAG ratio & grade inside WCAG box (x: 1110..1236, y: 104..160)
+    let ws = cur.text_pos
+    let wp = append_f32_fixed(wcag, 2u32, false, mut tx_sl, ws)
+    wp = append_str(":1", mut tx_sl, wp)
+    let wcol = match grade {
+        .AAA | .AA => tok.success
+        .AALarge => tok.warning
+        .Fail => tok.danger
+    }
+    emit_span(mut cur, mut sp_sl, 1122.0, 111.0, 8.4, 18.0, ws, wp, wcol, 0u32, true)
+
+    let gs = cur.text_pos
+    let gp = append_str("WCAG ", mut tx_sl, gs)
+    gp = append_str(grade.label(), mut tx_sl, gp)
+    emit_span(mut cur, mut sp_sl, 1122.0, 134.0, 7.6, 15.0, gs, gp, wcol, 0u32, true)
+
+    // HEX readout (y: 170)
+    let hs = cur.text_pos
+    let hp = append_str("HEX  ", mut tx_sl, hs)
+    let hex_ft = hex_u32_to_field_text(cp_hex)
+    hp = append_field_text(hex_ft, 7u64, false, mut tx_sl, hp)
+    hp = append_str("  A ", mut tx_sl, hp)
+    hp = append_u64((fs.color.alpha * 100.0 + 0.5).to_u64(), mut tx_sl, hp)
+    hp = append_byte(37u8, mut tx_sl, hp)
+    emit_span(mut cur, mut sp_sl, 1018.0, 170.0, 7.8, 16.0, hs, hp, tok.text_primary, 0u32, true)
+
+    // HSV readout (y: 192)
+    let hvs = cur.text_pos
+    let hvp = append_str("HSV  ", mut tx_sl, hvs)
+    hvp = append_u64((fs.color.hue + 0.5).to_u64(), mut tx_sl, hvp)
+    hvp = append_str("d ", mut tx_sl, hvp)
+    hvp = append_u64((fs.color.sat * 100.0 + 0.5).to_u64(), mut tx_sl, hvp)
+    hvp = append_str("% ", mut tx_sl, hvp)
+    hvp = append_u64((fs.color.val * 100.0 + 0.5).to_u64(), mut tx_sl, hvp)
+    hvp = append_byte(37u8, mut tx_sl, hvp)
+    emit_span(mut cur, mut sp_sl, 1018.0, 192.0, 7.6, 15.0, hvs, hvp, tok.text_secondary, 0u32, false)
+
+    // OKLCH readout (y: 213)
+    let oks = cur.text_pos
+    let okp = append_str("LCH ", mut tx_sl, oks)
+    okp = append_f32_fixed(cp_ok.l, 2u32, false, mut tx_sl, okp)
+    okp = append_byte(32u8, mut tx_sl, okp)
+    okp = append_f32_fixed(cp_ok.c, 2u32, false, mut tx_sl, okp)
+    okp = append_byte(32u8, mut tx_sl, okp)
+    okp = append_u64((cp_ok.h + 0.5).to_u64(), mut tx_sl, okp)
+    okp = append_byte(100u8, mut tx_sl, okp)
+    emit_span(mut cur, mut sp_sl, 1018.0, 213.0, 7.6, 15.0, oks, okp, tok.accent, 0u32, false)
+
+    // OKLCH bar micro-labels (y: 380)
+    push_str_span(mut cur, mut sp_sl, mut tx_sl, 672.0, 380.0, 7.0, 14.0, "OKLCH LIGHTNESS (L)", tok.text_muted, 0u32, true)
+    push_str_span(mut cur, mut sp_sl, mut tx_sl, 968.0, 380.0, 7.0, 14.0, "OKLCH CHROMA (C)", tok.text_muted, 0u32, true)
+
+    // 6. Pack CheckGroup & RadioGroup Labels
+    for c in 0u64..NUM_CHECKS {
+        let cy = 507.0 + c.to_f32() * 44.0
+        push_str_span(mut cur, mut sp_sl, mut tx_sl, 708.0, cy, 8.0, 17.0, check_item_label(c), tok.text_primary, 0u32, false)
+        let st_lbl = match fs.checks.states[c] {
+            .Checked => "ON"
+            .Indeterminate => "MIX"
+            .Unchecked => "OFF"
+        }
+        let st_col = if fs.checks.states[c] == .Unchecked { tok.text_muted } else { tok.accent }
+        push_str_span(mut cur, mut sp_sl, mut tx_sl, 898.0, cy + 1.0, 7.2, 15.0, st_lbl, st_col, 0u32, true)
+    }
+
+    for r in 0u64..NUM_RADIOS {
+        let ry = 501.0 + r.to_f32() * 33.0
+        let rcol = if r.to_u32() == fs.radios.selected { tok.text_primary } else { tok.text_secondary }
+        push_str_span(mut cur, mut sp_sl, mut tx_sl, 1006.0, ry, 8.0, 17.0, radio_item_label(r), rcol, 0u32, r.to_u32() == fs.radios.selected)
+    }
+
+    // 7. Pack Combobox Selected Tag Chips + Search Input
+    let tag_cnt: u64 = 0u64
+    let tag_x: f32 = 44.0
+    let tag_y: f32 = 540.0
+    for opt in 0u32..12u32 {
+        if fs.combo.is_selected(opt) && tag_cnt < MAX_TAGS_GPU {
+            let lbl = combo_option_label(opt)
+            let tw = lbl.len().to_f32() * 7.6 + 34.0
+            if tag_x + tw > 612.0 { break }
+            let toff = tag_cnt * 16u64
+            put_f32_le(mut tag_sl, toff, tag_x)
+            put_f32_le(mut tag_sl, toff + 4u64, tag_y)
+            put_f32_le(mut tag_sl, toff + 8u64, tw)
+            put_f32_le(mut tag_sl, toff + 12u64, 24.0)
+            push_str_span(mut cur, mut sp_sl, mut tx_sl, tag_x + 10.0, tag_y + 4.5, 7.4, 15.0, lbl, tok.text_primary, 0u32, true)
+            tag_x += tw + 8.0
+            tag_cnt += 1u64
+        }
+    }
+
+    // Combobox search input text
+    let cqs = cur.text_pos
+    let cqe = if fs.combo.query.len > 0u32 {
+        append_field_text(fs.combo.query, 34u64, false, mut tx_sl, cqs)
+    } else {
+        append_str("Search shader passes... (type to filter)", mut tx_sl, cqs)
+    }
+    let cq_col = if fs.combo.query.len > 0u32 { tok.text_primary } else { tok.text_muted }
+    emit_span(mut cur, mut sp_sl, 80.0, 603.0, 8.0, 17.0, cqs, cqe, cq_col, 0u32, false)
+
+    // 8. Pack Bottom Action & Telemetry Bar Spans
+    let st_s = cur.text_pos
+    let st_p = if inv_cnt == 0u32 {
+        append_str("READY TO APPLY  |  ", mut tx_sl, st_s)
+    } else {
+        append_str("BLOCKED: FIX ", mut tx_sl, st_s)
+    }
+    if inv_cnt > 0u32 {
+        st_p = append_u64(inv_cnt.to_u64(), mut tx_sl, st_p)
+        st_p = append_str(" INVALID FIELD  |  ", mut tx_sl, st_p)
+    }
+    st_p = append_u64(fs.combo.selected_count().to_u64(), mut tx_sl, st_p)
+    st_p = append_str(" PASSES  |  SUBMITS ", mut tx_sl, st_p)
+    st_p = append_u64(fs.submitted_count.to_u64(), mut tx_sl, st_p)
+    emit_span(mut cur, mut sp_sl, 26.0, 684.0, 7.6, 16.0, st_s, st_p, if inv_cnt == 0u32 { tok.text_secondary } else { tok.danger }, 0u32, true)
+
+    // Bottom buttons
+    push_str_span(mut cur, mut sp_sl, mut tx_sl, 706.0, 683.0, 7.8, 17.0, "RESET ALL", tok.text_primary, 0u32, true)
+    let sub_lbl = if fs.submit_flash > 0.1 { "SAVED OK!" } else { "APPLY & SUBMIT" }
+    push_str_span(mut cur, mut sp_sl, mut tx_sl, 842.0, 683.0, 7.8, 17.0, sub_lbl, tok.text_inverse, 0u32, true)
+
+    // Right GPU telemetry readout
+    let g_s = cur.text_pos
+    let g_p = append_str("M3 GPU ", mut tx_sl, g_s)
+    let gpu_ms = (if cfg.last_gpu_us > 0u64 { cfg.last_gpu_us } else { 320u64 }).to_f32() * 0.001
+    g_p = append_f32_fixed(gpu_ms, 2u32, false, mut tx_sl, g_p)
+    g_p = append_str("ms | 0 ALLOCS | BM_FORMS", mut tx_sl, g_p)
+    emit_span(mut cur, mut sp_sl, 1004.0, 684.0, 7.4, 15.0, g_s, g_p, tok.text_muted, 0u32, false)
+
+    // 9. Pack Layer 1 Floating Combobox Dropdown Popover Spans (when open!)
+    let vis_cnt: u32 = if fs.combo.filtered_count > COMBO_MAX_VIS { COMBO_MAX_VIS } else { fs.combo.filtered_count }
+    let vis_sel_mask: u32 = 0u32
+    if fs.combo.open_anim > 0.02 {
+        let pop_y = lerpf(382.0, 368.0, fs.combo.open_anim)
+        let ph_s = cur.text_pos
+        let ph_p = append_str("FUZZY FILTER: ", mut tx_sl, ph_s)
+        ph_p = append_u64(fs.combo.filtered_count.to_u64(), mut tx_sl, ph_p)
+        ph_p = append_str(" / 12 MATCHES  (UP/DOWN + ENTER)", mut tx_sl, ph_p)
+        emit_span(mut cur, mut sp_sl, 60.0, pop_y + 7.0, 7.2, 14.0, ph_s, ph_p, tok.accent, 1u32, true)
+
+        for r in 0u32..vis_cnt {
+            let opt_idx = fs.combo.filtered_indices[r.to_u64()]
+            if fs.combo.is_selected(opt_idx) {
+                vis_sel_mask = vis_sel_mask | (1u32 << r)
+            }
+            let ry = pop_y + 39.0 + r.to_f32() * 30.0
+            let is_hi = r == fs.combo.highlighted
+            push_str_span(mut cur, mut sp_sl, mut tx_sl, 88.0, ry, 8.2, 17.0, combo_option_label(opt_idx), if is_hi { tok.text_primary } else { tok.text_secondary }, 1u32, is_hi)
+            push_str_span(mut cur, mut sp_sl, mut tx_sl, 514.0, ry + 1.0, 7.2, 14.0, combo_option_category(opt_idx), tok.text_muted, 1u32, true)
+        }
+    }
+
+    // 10. Pack FormUniforms (416 bytes, matching MSL FormUniforms byte-for-byte)
+    let blink_phase = fs.caret_clock - (fs.caret_clock.to_i32().to_f32())
+    let caret_alpha: f32 = if blink_phase < 0.55 { 1.0 } else { 0.15 }
+
+    put_u32_le(mut uni, 0u64, px_w.to_u32())
+    put_u32_le(mut uni, 4u64, px_h.to_u32())
+    put_f32_le(mut uni, 8u64, scale)
+    put_f32_le(mut uni, 12u64, cfg.time_s)
+
+    put_u32_le(mut uni, 16u64, fs.theme.to_u32())
+    put_u32_le(mut uni, 20u64, inv_cnt)
+    put_u32_le(mut uni, 24u64, dir_cnt)
+    put_u32_le(mut uni, 28u64, fs.focus_slot)
+
+    put_i32_le(mut uni, 32u64, fs.hover_slot)
+    put_u32_le(mut uni, 36u64, cur.span_cnt.to_u32())
+    put_u32_le(mut uni, 40u64, tag_cnt.to_u32())
+    put_f32_le(mut uni, 44u64, caret_alpha)
+
+    put_f32_le(mut uni, 48u64, fs.submit_flash)
+    put_f32_le(mut uni, 52u64, fs.error_flash)
+    put_f32_le(mut uni, 56u64, fs.combo.open_anim)
+    put_u32_le(mut uni, 60u64, if fs.combo.focused { 1u32 } else { 0u32 })
+
+    put_u32_le(mut uni, 64u64, fs.combo.highlighted)
+    put_u32_le(mut uni, 68u64, fs.combo.filtered_count)
+    put_u32_le(mut uni, 72u64, vis_sel_mask)
+    put_u32_le(mut uni, 76u64, vis_cnt)
+
+    put_f32_le(mut uni, 80u64, fs.color.hue)
+    put_f32_le(mut uni, 84u64, fs.color.sat)
+    put_f32_le(mut uni, 88u64, fs.color.val)
+    put_f32_le(mut uni, 92u64, fs.color.alpha)
+
+    put_f32_le(mut uni, 96u64, cp_rgba.r)
+    put_f32_le(mut uni, 100u64, cp_rgba.g)
+    put_f32_le(mut uni, 104u64, cp_rgba.b)
+    put_f32_le(mut uni, 108u64, cp_ok.l)
+
+    put_f32_le(mut uni, 112u64, cp_ok.c)
+    put_f32_le(mut uni, 116u64, cp_ok.h)
+    put_f32_le(mut uni, 120u64, wcag)
+    put_u32_le(mut uni, 124u64, grade.to_u32())
+
+    put_i32_le(mut uni, 128u64, fs.color.active_swatch)
+    put_u32_le(mut uni, 132u64, fs.color.dragging_part)
+    put_u32_le(mut uni, 136u64, fs.radios.selected)
+    put_f32_le(mut uni, 140u64, fs.radios.anim_pos)
+
+    put_u32_le(mut uni, 144u64, fs.checks.states[0u64].to_u32())
+    put_u32_le(mut uni, 148u64, fs.checks.states[1u64].to_u32())
+    put_u32_le(mut uni, 152u64, fs.checks.states[2u64].to_u32())
+    put_u32_le(mut uni, 156u64, 0u32)
+
+    put_f32_le(mut uni, 160u64, fs.checks.springs[0u64])
+    put_f32_le(mut uni, 164u64, fs.checks.springs[1u64])
+    put_f32_le(mut uni, 168u64, fs.checks.springs[2u64])
+    put_f32_le(mut uni, 172u64, 0.0)
+
+    for sw in 0u64..NUM_SWATCHES {
+        put_u32_le(mut uni, 176u64 + sw * 4u64, fs.color.swatches[sw])
+    }
+
+    put_rgba_f4(mut uni, 208u64, tok.bg_canvas)
+    put_rgba_f4(mut uni, 224u64, tok.bg_surface)
+    put_rgba_f4(mut uni, 240u64, tok.bg_elevated)
+    put_rgba_f4(mut uni, 256u64, tok.text_primary)
+    put_rgba_f4(mut uni, 272u64, tok.text_secondary)
+    put_rgba_f4(mut uni, 288u64, tok.text_muted)
+    put_rgba_f4(mut uni, 304u64, tok.border_subtle)
+    put_rgba_f4(mut uni, 320u64, tok.border_strong)
+    put_rgba_f4(mut uni, 336u64, tok.focus_ring)
+    put_rgba_f4(mut uni, 352u64, tok.accent)
+    put_rgba_f4(mut uni, 368u64, tok.success)
+    put_rgba_f4(mut uni, 384u64, tok.warning)
+    put_rgba_f4(mut uni, 400u64, tok.danger)
+
+    cur.span_cnt.to_u32()
+}
+
+pub fn FormRenderer.dispatch(
+    mut me: FormRenderer,
+    fs: FormState,
+    cfg: RenderConfig,
+    mut stats: bm_core.FrameStats,
+) -> RenderReceipt needs { metal.MetalSys } fails { metal.Error } {
+    let t0 = std.perf.now_ns()
+
+    let uni_sl: [u8] = me.uniform_bytes.slice_mut(0u64, UNIFORM_BYTES)
+    let inp_sl: [u8] = me.inputs_bytes.slice_mut(0u64, INPUTS_BUF_BYTES)
+    let scr_sl: [u8] = me.scrubs_bytes.slice_mut(0u64, SCRUBS_BUF_BYTES)
+    let tag_sl: [u8] = me.tags_bytes.slice_mut(0u64, TAGS_BUF_BYTES)
+    let sp_sl: [u8] = me.spans_bytes.slice_mut(0u64, SPANS_BUF_BYTES)
+    let tx_sl: [u8] = me.text_bytes.slice_mut(0u64, TEXT_BUF_BYTES)
+
+    let span_count = pack_frame_buffers(
+        fs,
+        cfg,
+        me.width,
+        me.height,
+        me.scale_factor,
+        mut uni_sl,
+        mut inp_sl,
+        mut scr_sl,
+        mut tag_sl,
+        mut sp_sl,
+        mut tx_sl,
+    )
+
+    me.uniform_buf.write(0u64, me.uniform_bytes.view_of())?
+    me.inputs_buf.write(0u64, me.inputs_bytes.view_of())?
+    me.scrubs_buf.write(0u64, me.scrubs_bytes.view_of())?
+    me.tags_buf.write(0u64, me.tags_bytes.view_of())?
+    me.spans_buf.write(0u64, me.spans_bytes.view_of())?
+    me.text_buf.write(0u64, me.text_bytes.view_of())?
+
+    let cb = me.queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    enc.set_pipeline(me.pipe_render)?
+    enc.set_buffer(0u64, me.uniform_buf, 0u64)?
+    enc.set_buffer(1u64, me.inputs_buf, 0u64)?
+    enc.set_buffer(2u64, me.scrubs_buf, 0u64)?
+    enc.set_buffer(3u64, me.tags_buf, 0u64)?
+    enc.set_buffer(4u64, me.spans_buf, 0u64)?
+    enc.set_buffer(5u64, me.text_buf, 0u64)?
+    enc.set_buffer(6u64, me.sdf_atlas_buf, 0u64)?
+    enc.set_buffer(7u64, me.output_buf, 0u64)?
+    enc.dispatch_threads(me.width, me.height, 1u64, 16u64, 16u64, 1u64)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+
+    let gpu_ns = cb.gpu_time_ns()
+    let out_sl: [u8] = me.staging_bgra.slice_mut(0u64, me.width * me.height * 4u64)
+    me.output_buf.read(0u64, mut out_sl)?
+
+    let t1 = std.perf.now_ns()
+    let wall_us = if t1 > t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+    let gpu_us = if gpu_ns > 0u64 {
+        let u = gpu_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    } else {
+        wall_us
+    }
+    stats.record_dispatch(gpu_us, wall_us)
+
+    RenderReceipt { gpu_us, wall_us, span_count }
+}

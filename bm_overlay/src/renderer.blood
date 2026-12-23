@@ -1,0 +1,833 @@
+namespace bm_overlay
+
+pub const ATLAS_W: u64 = 512u64
+pub const ATLAS_H: u64 = 384u64
+pub const ATLAS_CELL_W: u64 = 32u64
+pub const ATLAS_CELL_H: u64 = 64u64
+pub const ATLAS_COLS: u64 = 16u64
+pub const ATLAS_BYTES: u64 = 196608u64
+
+pub const UNIFORM_BYTES: u64 = 512u64
+pub const MENU_ROWS_BUF_BYTES: u64 = 768u64   // 24 * 32B
+pub const SPANS_BUF_BYTES: u64 = 6144u64      // 192 * 32B
+pub const TEXT_BUF_BYTES: u64 = 6144u64
+pub const MAX_SPANS: u64 = 192u64
+pub const MAX_GPU_MENU_ROWS: u64 = 24u64
+
+@derive(Copy, Eq, Show)
+pub struct RenderReceipt {
+    pub gpu_us: u64
+    pub wall_us: u64
+    pub span_count: u32
+}
+
+@derive(Copy)
+pub struct RenderConfig {
+    pub time_s: f32
+    pub last_gpu_us: u64
+    pub demo_mode: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn put_u32_le(mut dst: [u8], byte_off: u64, v: u32) {
+    dst[byte_off] = (v & 255u32).to_u8()
+    dst[byte_off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    dst[byte_off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    dst[byte_off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn put_i32_le(mut dst: [u8], byte_off: u64, v: i32) {
+    put_u32_le(mut dst, byte_off, v.to_u32())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn put_f32_le(mut dst: [u8], byte_off: u64, v: f32) {
+    put_u32_le(mut dst, byte_off, v.to_bits())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn put_rgba_f4(mut dst: [u8], byte_off: u64, c: bm_theme.Rgba) {
+    put_f32_le(mut dst, byte_off, c.r)
+    put_f32_le(mut dst, byte_off + 4u64, c.g)
+    put_f32_le(mut dst, byte_off + 8u64, c.b)
+    put_f32_le(mut dst, byte_off + 12u64, c.a)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn put_rect_f4(mut dst: [u8], byte_off: u64, r: bm_plugin.Rect) {
+    put_f32_le(mut dst, byte_off, r.x)
+    put_f32_le(mut dst, byte_off + 4u64, r.y)
+    put_f32_le(mut dst, byte_off + 8u64, r.w)
+    put_f32_le(mut dst, byte_off + 12u64, r.h)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pack_rgba_u32(c: bm_theme.Rgba) -> u32 {
+    let r = clampf(c.r * 255.0 + 0.5, 0.0, 255.0).to_u32()
+    let g = clampf(c.g * 255.0 + 0.5, 0.0, 255.0).to_u32()
+    let b = clampf(c.b * 255.0 + 0.5, 0.0, 255.0).to_u32()
+    let a = clampf(c.a * 255.0 + 0.5, 0.0, 255.0).to_u32()
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | a
+}
+
+@derive(Copy)
+priv struct SpanCursor {
+    pub span_cnt: u64
+    pub text_pos: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn append_str(s: str, mut text: [u8], pos: u64) -> u64 {
+    let p = pos
+    let n = s.len()
+    for i in 0u64..n {
+        if p >= TEXT_BUF_BYTES { break }
+        text[p] = s.byte(i)
+        p += 1u64
+    }
+    p
+}
+
+@budget(max_heap_allocs: 0)
+priv fn append_byte(ch: u8, mut text: [u8], pos: u64) -> u64 {
+    if pos < TEXT_BUF_BYTES {
+        text[pos] = ch
+        pos + 1u64
+    } else {
+        pos
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn append_u64(v_in: u64, mut text: [u8], pos: u64) -> u64 {
+    let p = pos
+    if v_in == 0u64 { return append_byte(48u8, mut text, p) }
+    let digits: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let v = v_in
+    while v > 0u64 && n < 20u64 {
+        digits[n] = (48u64 + (v % 10u64)).to_u8()
+        v /= 10u64
+        n += 1u64
+    }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        p = append_byte(digits[i], mut text, p)
+    }
+    p
+}
+
+@budget(max_heap_allocs: 0)
+priv fn append_ms_2dp(us: u64, mut text: [u8], pos: u64) -> u64 {
+    let whole = us / 1000u64
+    let frac = (us % 1000u64) / 10u64
+    let p = append_u64(whole, mut text, pos)
+    p = append_byte(46u8, mut text, p)
+    p = append_byte((48u64 + frac / 10u64).to_u8(), mut text, p)
+    p = append_byte((48u64 + frac % 10u64).to_u8(), mut text, p)
+    append_str(" ms", mut text, p)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emit_span(
+    mut cur: SpanCursor,
+    mut spans: [u8],
+    x: f32,
+    y: f32,
+    char_w: f32,
+    char_h: f32,
+    start_off: u64,
+    end_off: u64,
+    color: bm_theme.Rgba,
+    layer: u32,
+    bold: bool,
+) {
+    if cur.span_cnt >= MAX_SPANS { return }
+    let len = if end_off > start_off { end_off - start_off } else { 0u64 }
+    let bo = cur.span_cnt * 32u64
+    put_f32_le(mut spans, bo, x)
+    put_f32_le(mut spans, bo + 4u64, y)
+    put_f32_le(mut spans, bo + 8u64, char_w)
+    put_f32_le(mut spans, bo + 12u64, char_h)
+    put_u32_le(mut spans, bo + 16u64, start_off.to_u32())
+    put_u32_le(mut spans, bo + 20u64, len.to_u32())
+    put_u32_le(mut spans, bo + 24u64, pack_rgba_u32(color))
+    let lf: u32 = (layer & 7u32) | (if bold { 8u32 } else { 0u32 })
+    put_u32_le(mut spans, bo + 28u64, lf)
+    cur.span_cnt += 1u64
+    cur.text_pos = end_off
+}
+
+@budget(max_heap_allocs: 0)
+priv fn push_str_span(
+    mut cur: SpanCursor,
+    mut spans: [u8],
+    mut text: [u8],
+    x: f32,
+    y: f32,
+    char_w: f32,
+    char_h: f32,
+    s: str,
+    color: bm_theme.Rgba,
+    layer: u32,
+    bold: bool,
+) {
+    let start = cur.text_pos
+    let end = append_str(s, mut text, start)
+    emit_span(mut cur, mut spans, x, y, char_w, char_h, start, end, color, layer, bold)
+}
+
+// ============================================================================
+// Startup CoreText Menlo SDF Atlas Baker (512 x 384)
+// ============================================================================
+
+priv fn make_anchor_str(ch: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    b.push_str("|Hg ")
+    b.push_byte(ch)
+    b.push_str(" gH|")
+    try { b.to_str()? } catch {
+        std.Malformed { .. } => "|Hg ? gH|"
+    }
+}
+
+priv fn bake_coretext_menlo_alpha() -> std.bytes.Bytes needs { bm_type.CoreTextSys } fails { metal.Error } {
+    let atlas = std.bytes.Bytes.zeroed(ATLAS_BYTES)
+    let strip_w: u64 = 320u64
+    let strip_h: u64 = 80u64
+    let strip = std.bytes.Bytes.zeroed(strip_w * strip_h)
+
+    for ch_u in 33u64..127u64 {
+        let sample = make_anchor_str(ch_u.to_u8())
+        let strip_sl: [u8] = strip.slice_mut(0u64, strip_w * strip_h)
+        let _ = bm_type.rasterize_text_rect(
+            "Menlo-Regular",
+            sample,
+            42.0,
+            0.0,
+            strip_w.to_u32(),
+            strip_h.to_u32(),
+            0,
+            0,
+            strip_w.to_u32(),
+            strip_h.to_u32(),
+            bm_type.ALIGN_CENTER,
+            true,
+            mut strip_sl,
+        )?
+
+        let gi = ch_u - 32u64
+        let gx = gi % ATLAS_COLS
+        let gy = gi / ATLAS_COLS
+        let dst_x0 = gx * ATLAS_CELL_W
+        let dst_y0 = gy * ATLAS_CELL_H
+        let src_x0: u64 = (strip_w - ATLAS_CELL_W) / 2u64
+        let src_y0: u64 = (strip_h - ATLAS_CELL_H) / 2u64
+
+        let sv = strip.view_of()
+        let dst_sl: [u8] = atlas.slice_mut(0u64, ATLAS_BYTES)
+        for row in 0u64..ATLAS_CELL_H {
+            let sy_off = (src_y0 + row) * strip_w + src_x0
+            let dy_off = (dst_y0 + row) * ATLAS_W + dst_x0
+            for col in 0u64..ATLAS_CELL_W {
+                dst_sl[dy_off + col] = sv[sy_off + col]
+            }
+        }
+    }
+    atlas
+}
+
+priv fn bake_jfa_sdf_atlas(
+    dev: metal.Device,
+    queue: metal.Queue,
+    mut cache: metal.PipelineCache,
+) -> metal.Buffer needs { metal.MetalSys, bm_type.CoreTextSys } fails { metal.Error } {
+    let alpha_bytes = bake_coretext_menlo_alpha()?
+    let alpha_buf = dev.new_buffer(ATLAS_BYTES)?
+    defer alpha_buf.close()
+    alpha_buf.write(0u64, alpha_bytes.view_of())?
+
+    let jfa_bytes = ATLAS_W * ATLAS_H * 8u64
+    let jfa_a = dev.new_buffer(jfa_bytes)?
+    defer jfa_a.close()
+    let jfa_b = dev.new_buffer(jfa_bytes)?
+    defer jfa_b.close()
+    let sdf_buf = dev.new_buffer(ATLAS_BYTES)?
+
+    let pipe_seed = cache.get("ov_jfa_seed")?
+    let pipe_step = cache.get("ov_jfa_step")?
+    let pipe_pack = cache.get("ov_jfa_pack")?
+
+    let pbuf = dev.new_buffer(16u64)?
+    defer pbuf.close()
+    let pbytes = std.bytes.Bytes.zeroed(16u64)
+
+    // Seed
+    {
+        let psl: [u8] = pbytes.slice_mut(0u64, 16u64)
+        put_u32_le(mut psl, 0u64, ATLAS_W.to_u32())
+        put_u32_le(mut psl, 4u64, ATLAS_H.to_u32())
+        put_u32_le(mut psl, 8u64, 1u32)
+        put_f32_le(mut psl, 12u64, 10.0)
+        pbuf.write(0u64, pbytes.view_of())?
+        let cb = queue.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        enc.set_pipeline(pipe_seed)?
+        enc.set_buffer(0u64, alpha_buf, 0u64)?
+        enc.set_buffer(1u64, jfa_a, 0u64)?
+        enc.set_buffer(2u64, pbuf, 0u64)?
+        enc.dispatch_threads(ATLAS_W, ATLAS_H, 1u64, 16u64, 16u64, 1u64)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+    }
+
+    // JFA steps: 16, 8, 4, 2, 1
+    let steps: [u32; 5] = [16u32, 8u32, 4u32, 2u32, 1u32]
+    let ping_a = true
+    for si in 0u64..5u64 {
+        let psl: [u8] = pbytes.slice_mut(0u64, 16u64)
+        put_u32_le(mut psl, 0u64, ATLAS_W.to_u32())
+        put_u32_le(mut psl, 4u64, ATLAS_H.to_u32())
+        put_u32_le(mut psl, 8u64, steps[si])
+        put_f32_le(mut psl, 12u64, 10.0)
+        pbuf.write(0u64, pbytes.view_of())?
+        let cb = queue.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        enc.set_pipeline(pipe_step)?
+        if ping_a {
+            enc.set_buffer(0u64, jfa_a, 0u64)?
+            enc.set_buffer(1u64, jfa_b, 0u64)?
+        } else {
+            enc.set_buffer(0u64, jfa_b, 0u64)?
+            enc.set_buffer(1u64, jfa_a, 0u64)?
+        }
+        enc.set_buffer(2u64, pbuf, 0u64)?
+        enc.dispatch_threads(ATLAS_W, ATLAS_H, 1u64, 16u64, 16u64, 1u64)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        ping_a = !ping_a
+    }
+
+    // Pack SDF
+    {
+        let cb = queue.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        enc.set_pipeline(pipe_pack)?
+        enc.set_buffer(0u64, alpha_buf, 0u64)?
+        if ping_a {
+            enc.set_buffer(1u64, jfa_a, 0u64)?
+        } else {
+            enc.set_buffer(1u64, jfa_b, 0u64)?
+        }
+        enc.set_buffer(2u64, sdf_buf, 0u64)?
+        enc.set_buffer(3u64, pbuf, 0u64)?
+        enc.dispatch_threads(ATLAS_W, ATLAS_H, 1u64, 16u64, 16u64, 1u64)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+    }
+
+    sdf_buf
+}
+
+// ============================================================================
+// Zero-Alloc Frame Buffer Packer
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn focus_label(id: u32) -> str {
+    if id == FOCUS_TOOLBAR_MENU { "Toolbar.Menu" }
+    else if id == FOCUS_TOOLBAR_DRAWER { "Toolbar.Drawer" }
+    else if id == FOCUS_TOOLBAR_MODAL { "Toolbar.Modal" }
+    else if id == FOCUS_TOOLBAR_THEME { "Toolbar.Theme" }
+    else if id == FOCUS_CANVAS_CARD_A { "Canvas.HeroCard" }
+    else if id == FOCUS_CANVAS_CARD_B { "Canvas.ZStackCard" }
+    else if id == FOCUS_EDGE_PIN { "Canvas.EdgePin" }
+    else if id == FOCUS_DRAWER_TAB_STYLE { "Drawer.StyleTab" }
+    else if id == FOCUS_DRAWER_TAB_LAYOUT { "Drawer.LayoutTab" }
+    else if id == FOCUS_DRAWER_TOGGLE_BLUR { "Drawer.FrostedBlur" }
+    else if id == FOCUS_DRAWER_TOGGLE_SNAP { "Drawer.SnapGrid" }
+    else if id == FOCUS_DRAWER_CLOSE { "Drawer.CloseBtn" }
+    else if id == FOCUS_MODAL_CANCEL { "Modal.CancelBtn" }
+    else if id == FOCUS_MODAL_SECONDARY { "Modal.KeepCopyBtn" }
+    else if id == FOCUS_MODAL_CONFIRM { "Modal.DeleteBtn" }
+    else { "None" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pack_frame_buffers(
+    st: OverlayStack,
+    cfg: RenderConfig,
+    px_w: u64,
+    px_h: u64,
+    scale_factor: f32,
+    mut uni: [u8],
+    mut mrows: [u8],
+    mut spans: [u8],
+    mut text: [u8],
+) -> u32 {
+    let pal = palette_for(st.theme)
+    let white = bm_theme.Rgba.rgba(0.98, 0.99, 1.0, 1.0)
+    let tt_text = bm_theme.Rgba.rgba(0.95, 0.97, 1.0, 1.0)
+    let tt_muted = bm_theme.Rgba.rgba(0.73, 0.80, 0.90, 1.0)
+    let cur = SpanCursor { span_cnt: 0u64, text_pos: 0u64 }
+
+    // --- LAYER 0 TEXT: Top Chrome Bar ---
+    push_str_span(mut cur, mut spans, mut text, 44.0, 15.0, 9.0, 18.0, "OVERLAY STUDIO", pal.text_primary, 0u32, true)
+    push_str_span(mut cur, mut spans, mut text, 184.0, 17.0, 7.6, 15.0, "// BM_OVERLAY GPU", pal.accent, 0u32, false)
+
+    push_str_span(mut cur, mut spans, mut text, 558.0, 16.0, 7.6, 15.0, "Menu [M]", pal.text_primary, 0u32, true)
+    push_str_span(mut cur, mut spans, mut text, 682.0, 16.0, 7.6, 15.0, "Drawer [D]", pal.text_primary, 0u32, true)
+    push_str_span(mut cur, mut spans, mut text, 810.0, 16.0, 7.6, 15.0, "Confirm [C]", if st.modal.open && st.modal.kind == .DestructiveConfirm { pal.danger } else { pal.text_primary }, 0u32, true)
+    push_str_span(mut cur, mut spans, mut text, 946.0, 16.0, 7.2, 15.0, st.theme.label(), pal.accent, 0u32, true)
+    push_str_span(mut cur, mut spans, mut text, 1110.0, 16.0, 7.6, 15.0, "Info Sheet [S]", pal.text_secondary, 0u32, false)
+
+    // --- LAYER 0 TEXT: Canvas Artboard Cards ---
+    push_str_span(mut cur, mut spans, mut text, 74.0, 76.0, 8.6, 17.0, "DESIGN CANVAS & FLOATING LAYER STAGE", pal.text_primary, 0u32, true)
+    push_str_span(mut cur, mut spans, mut text, 74.0, 95.0, 7.2, 14.0, "Right-click anywhere for cascading menus  |  Hover edge pins for collision flip  |  Tab tests FocusTree", pal.text_muted, 0u32, false)
+
+    // Card A
+    push_str_span(mut cur, mut spans, mut text, 90.0, 128.0, 8.2, 16.0, "COMPONENT // HERO SURFACE", pal.text_primary, 0u32, true)
+    push_str_span(mut cur, mut spans, mut text, 372.0, 130.0, 7.0, 14.0, "NODE #01", pal.accent, 0u32, true)
+    push_str_span(mut cur, mut spans, mut text, 108.0, 186.0, 10.0, 20.0, "Adaptive Glass Elevation", white, 0u32, true)
+    push_str_span(mut cur, mut spans, mut text, 108.0, 214.0, 7.4, 15.0, "Single-pass Metal SDF + zero-alloc Z-stack", bm_theme.Rgba.rgba(0.92, 0.96, 1.0, 0.92), 0u32, false)
+    push_str_span(mut cur, mut spans, mut text, 108.0, 240.0, 7.0, 14.0, "Display P3  |  Retina 2x  |  120 Hz Ready", bm_theme.Rgba.rgba(0.86, 0.94, 1.0, 0.85), 0u32, false)
+
+    push_str_span(mut cur, mut spans, mut text, 100.0, 326.0, 6.8, 13.0, "Accent", pal.text_secondary, 0u32, false)
+    push_str_span(mut cur, mut spans, mut text, 188.0, 326.0, 6.8, 13.0, "Success", pal.text_secondary, 0u32, false)
+    push_str_span(mut cur, mut spans, mut text, 276.0, 326.0, 6.8, 13.0, "Violet", pal.text_secondary, 0u32, false)
+    push_str_span(mut cur, mut spans, mut text, 364.0, 326.0, 6.8, 13.0, "Danger", pal.text_secondary, 0u32, false)
+
+    // Card B (Z-Stack Inspector)
+    push_str_span(mut cur, mut spans, mut text, 512.0, 128.0, 8.2, 16.0, "UNIFIED OVERLAY Z-STACK", pal.text_primary, 0u32, true)
+    push_str_span(mut cur, mut spans, mut text, 540.0, 177.0, 7.4, 15.0, "Z=40  Modal Dialog + Focus Trap", if st.modal.open { pal.accent } else { pal.text_secondary }, 0u32, st.modal.open)
+    push_str_span(mut cur, mut spans, mut text, 540.0, 221.0, 7.4, 15.0, "Z=30  Cascading Menu (3 Levels)", if st.menu.open { pal.accent } else { pal.text_secondary }, 0u32, st.menu.open)
+    push_str_span(mut cur, mut spans, mut text, 540.0, 265.0, 7.4, 15.0, "Z=20  Spring Slide-Over Drawer", if st.drawer.open { pal.accent } else { pal.text_secondary }, 0u32, st.drawer.open)
+    push_str_span(mut cur, mut spans, mut text, 540.0, 309.0, 7.4, 15.0, "Z=10  Rich Tooltip (350ms/100ms)", if st.tooltip.visible { pal.accent } else { pal.text_secondary }, 0u32, st.tooltip.visible)
+
+    // Card C (Placement Telemetry & FocusTree Scope)
+    push_str_span(mut cur, mut spans, mut text, 94.0, 412.0, 8.2, 16.0, "COLLISION PLACEMENT & BM_PLUGIN.FOCUSTREE TELEMETRY", pal.text_primary, 0u32, true)
+    push_str_span(mut cur, mut spans, mut text, 112.0, 462.0, 7.6, 15.0, "PLACE_FLOATING ENGINE", pal.accent, 0u32, true)
+    push_str_span(mut cur, mut spans, mut text, 112.0, 488.0, 7.2, 14.0, "Auto Flip: Bottom<->Top & Right<->Left", pal.text_secondary, 0u32, false)
+    push_str_span(mut cur, mut spans, mut text, 112.0, 512.0, 7.2, 14.0, "Viewport Margin Clamp: 12px safe zone", pal.text_secondary, 0u32, false)
+    {
+        let st_p = cur.text_pos
+        let ep = append_str("Resolved: ", mut text, st_p)
+        ep = append_str(st.tooltip.placement.resolved_side.label(), mut text, ep)
+        ep = append_str(if st.tooltip.placement.flipped { " (FLIPPED)" } else { " (DIRECT)" }, mut text, ep)
+        emit_span(mut cur, mut spans, 112.0, 542.0, 7.4, 15.0, st_p, ep, if st.tooltip.placement.flipped { pal.success } else { pal.text_primary }, 0u32, true)
+    }
+    {
+        let st_p = cur.text_pos
+        let ep = append_str("Menu Depth: ", mut text, st_p)
+        ep = append_u64(st.menu.depth.to_u64(), mut text, ep)
+        ep = append_str(" / 3  |  Invoked: ", mut text, ep)
+        ep = append_u64(st.menu.invoked_count.to_u64(), mut text, ep)
+        emit_span(mut cur, mut spans, 112.0, 572.0, 7.2, 14.0, st_p, ep, pal.text_muted, 0u32, false)
+    }
+    push_str_span(mut cur, mut spans, mut text, 112.0, 598.0, 7.0, 14.0, "Keys: [M] Menu [D] Drawer [C] Modal [T] Theme", pal.text_muted, 0u32, false)
+
+    // FocusTree Telemetry Box
+    push_str_span(mut cur, mut spans, mut text, 492.0, 462.0, 7.6, 15.0, "BM_PLUGIN.FOCUSTREE TRAP", pal.focus_ring, 0u32, true)
+    {
+        let st_p = cur.text_pos
+        let ep = append_str("Focused: ", mut text, st_p)
+        ep = append_str(focus_label(st.focus.focused_id), mut text, ep)
+        emit_span(mut cur, mut spans, 492.0, 490.0, 7.4, 15.0, st_p, ep, pal.text_primary, 0u32, true)
+    }
+    {
+        let st_p = cur.text_pos
+        let ep = append_str("Trap Depth: ", mut text, st_p)
+        ep = append_u64(st.focus.trap_depth.to_u64(), mut text, ep)
+        ep = append_str(if st.focus.trap_depth > 0u32 { " (MODAL TRAPPED)" } else { " (UNTRAPPED)" }, mut text, ep)
+        emit_span(mut cur, mut spans, 492.0, 518.0, 7.2, 14.0, st_p, ep, if st.focus.trap_depth > 0u32 { pal.warning } else { pal.text_secondary }, 0u32, true)
+    }
+    {
+        let st_p = cur.text_pos
+        let ep = append_str("Modals OK: ", mut text, st_p)
+        ep = append_u64(st.modal.confirmed_count.to_u64(), mut text, ep)
+        ep = append_str("  Cancelled: ", mut text, ep)
+        ep = append_u64(st.modal.cancelled_count.to_u64(), mut text, ep)
+        emit_span(mut cur, mut spans, 492.0, 548.0, 7.2, 14.0, st_p, ep, pal.text_secondary, 0u32, false)
+    }
+    push_str_span(mut cur, mut spans, mut text, 492.0, 580.0, 7.0, 14.0, "Tab cycles inside active trap; Esc restores", pal.text_muted, 0u32, false)
+
+    // Right Edge Anchor Pins
+    push_str_span(mut cur, mut spans, mut text, 1184.0, 221.0, 7.2, 15.0, "EDGE PIN", pal.accent, 0u32, true)
+    push_str_span(mut cur, mut spans, mut text, 1148.0, 637.0, 7.2, 15.0, "CLAMP ANCHOR", pal.text_secondary, 0u32, true)
+
+    // Bottom Status Bar Telemetry
+    {
+        let st_p = cur.text_pos
+        let ep = append_str("BM_OVERLAY  |  Theme: ", mut text, st_p)
+        ep = append_str(st.theme.label(), mut text, ep)
+        ep = append_str("  |  Focus: ", mut text, ep)
+        ep = append_str(focus_label(st.focus.focused_id), mut text, ep)
+        ep = append_str("  |  Trap: ", mut text, ep)
+        ep = append_u64(st.focus.trap_depth.to_u64(), mut text, ep)
+        emit_span(mut cur, mut spans, 18.0, 699.0, 7.0, 14.0, st_p, ep, pal.text_secondary, 0u32, false)
+    }
+    {
+        let st_p = cur.text_pos
+        let ep = append_str("M3 GPU: ", mut text, st_p)
+        ep = append_ms_2dp(cfg.last_gpu_us, mut text, ep)
+        ep = append_str("  |  Allocs: 0", mut text, ep)
+        emit_span(mut cur, mut spans, 1020.0, 699.0, 7.0, 14.0, st_p, ep, pal.success, 0u32, true)
+    }
+
+    // --- LAYER 2 TEXT: Slide-Over Inspector Drawer ---
+    if st.drawer.slide_anim > 0.05 {
+        let db = st.drawer.bounds
+        push_str_span(mut cur, mut spans, mut text, db.x + 20.0, db.y + 21.0, 8.6, 17.0, "INSPECTOR DRAWER", pal.text_primary, 2u32, true)
+        push_str_span(mut cur, mut spans, mut text, db.x + 271.0, db.y + 23.0, 7.2, 14.0, "Close", pal.text_secondary, 2u32, true)
+
+        push_str_span(mut cur, mut spans, mut text, db.x + 42.0, db.y + 67.0, 7.2, 14.0, "Style", if st.drawer.active_tab == 0u32 { pal.accent } else { pal.text_secondary }, 2u32, st.drawer.active_tab == 0u32)
+        push_str_span(mut cur, mut spans, mut text, db.x + 138.0, db.y + 67.0, 7.2, 14.0, "Layout", if st.drawer.active_tab == 1u32 { pal.accent } else { pal.text_secondary }, 2u32, st.drawer.active_tab == 1u32)
+        push_str_span(mut cur, mut spans, mut text, db.x + 238.0, db.y + 67.0, 7.2, 14.0, "Tokens", if st.drawer.active_tab == 2u32 { pal.accent } else { pal.text_secondary }, 2u32, st.drawer.active_tab == 2u32)
+
+        push_str_span(mut cur, mut spans, mut text, db.x + 20.0, db.y + 102.0, 6.8, 13.0, "FLOATING LAYER BEHAVIORS", pal.text_muted, 2u32, true)
+        push_str_span(mut cur, mut spans, mut text, db.x + 34.0, db.y + 136.0, 7.4, 15.0, "Frosted Backdrop Blur", pal.text_primary, 2u32, false)
+        push_str_span(mut cur, mut spans, mut text, db.x + 34.0, db.y + 186.0, 7.4, 15.0, "Collision Edge Flip", pal.text_primary, 2u32, false)
+        push_str_span(mut cur, mut spans, mut text, db.x + 34.0, db.y + 236.0, 7.4, 15.0, "Click-Outside Dismiss", pal.text_primary, 2u32, false)
+        push_str_span(mut cur, mut spans, mut text, db.x + 34.0, db.y + 286.0, 7.4, 15.0, "Keyboard Focus Ring", pal.text_primary, 2u32, false)
+
+        push_str_span(mut cur, mut spans, mut text, db.x + 34.0, db.y + 360.0, 7.4, 15.0, "SPRING PHYSICS TELEMETRY", pal.accent, 2u32, true)
+        push_str_span(mut cur, mut spans, mut text, db.x + 34.0, db.y + 384.0, 7.0, 14.0, "Stiffness: 280 N/m  Damping: 25", pal.text_secondary, 2u32, false)
+        push_str_span(mut cur, mut spans, mut text, db.x + 34.0, db.y + 406.0, 7.0, 14.0, "Focus Scope: FOCUS_DRAWER_SCOPE", pal.text_muted, 2u32, false)
+    }
+
+    // --- LAYER 1 TEXT: Hover-Delay Rich Tooltip ---
+    if st.tooltip.opacity_anim > 0.05 {
+        let tr = st.tooltip.placement.rect
+        let tc = tooltip_content_for(st.tooltip.target_id)
+        push_str_span(mut cur, mut spans, mut text, tr.x + 12.0, tr.y + 11.0, 7.6, 15.0, tc.title, tt_text, 1u32, true)
+        push_str_span(mut cur, mut spans, mut text, tr.x + tr.w - 48.0, tr.y + 12.0, 7.0, 14.0, tc.shortcut, pal.accent, 1u32, true)
+        push_str_span(mut cur, mut spans, mut text, tr.x + 12.0, tr.y + 34.0, 6.4, 13.0, tc.body_line1, tt_muted, 1u32, false)
+        push_str_span(mut cur, mut spans, mut text, tr.x + 12.0, tr.y + 52.0, 6.4, 13.0, tc.body_line2, tt_muted, 1u32, false)
+    }
+
+    // --- LAYER 3: Cascading Context Menu GPU Rows & Text ---
+    let gpu_row_cnt: u64 = 0u64
+    if st.menu.open && st.menu.depth > 0u32 {
+        let max_lvl = if st.menu.depth > 3u32 { 3u32 } else { st.menu.depth }
+        for lvl in 0u32..max_lvl {
+            let lu = lvl.to_u64()
+            let mid = st.menu.menu_ids[lu]
+            let mr = st.menu.panel_rects[lu]
+            let slide_y = (1.0 - clampf(st.menu.open_anim[lu], 0.0, 1.0)) * 5.0
+            let n = menu_item_count(mid)
+            let ry = mr.y + MENU_PAD_Y
+            for r in 0u32..n {
+                let meta = menu_item_meta(mid, r)
+                let rh = if meta.kind == .Divider { MENU_DIV_H } else { MENU_ROW_H }
+                if gpu_row_cnt < MAX_GPU_MENU_ROWS {
+                    let bo = gpu_row_cnt * 32u64
+                    put_f32_le(mut mrows, bo, mr.x)
+                    put_f32_le(mut mrows, bo + 4u64, ry)
+                    put_f32_le(mut mrows, bo + 8u64, mr.w)
+                    put_f32_le(mut mrows, bo + 12u64, rh)
+                    put_u32_le(mut mrows, bo + 16u64, lvl)
+                    let k_u32 = match meta.kind {
+                        .Action => 0u32
+                        .Checkable => 1u32
+                        .Submenu => 2u32
+                        .Divider => 3u32
+                    }
+                    put_u32_le(mut mrows, bo + 20u64, k_u32)
+                    let hov = st.menu.hovered_row[lu] == r.to_i32()
+                    let chk = meta.kind == .Checkable && st.menu.is_checked(meta.check_bit)
+                    let fl: u32 = (if hov { 1u32 } else { 0u32 })
+                        | (if chk { 2u32 } else { 0u32 })
+                        | (if meta.disabled { 4u32 } else { 0u32 })
+                        | (if meta.danger { 8u32 } else { 0u32 })
+                    put_u32_le(mut mrows, bo + 24u64, fl)
+                    put_u32_le(mut mrows, bo + 28u64, meta.icon_id)
+                    gpu_row_cnt += 1u64
+                }
+                if meta.kind != .Divider {
+                    let lbl_col = if meta.disabled {
+                        pal.text_disabled
+                    } else if meta.danger {
+                        pal.danger
+                    } else if st.menu.hovered_row[lu] == r.to_i32() {
+                        pal.text_primary
+                    } else {
+                        pal.text_primary
+                    }
+                    push_str_span(mut cur, mut spans, mut text, mr.x + 34.0, ry - slide_y + 6.0, 7.2, 15.0, meta.label, lbl_col, 3u32, st.menu.hovered_row[lu] == r.to_i32())
+                    if meta.shortcut.len() > 0u64 {
+                        let sw = meta.shortcut.len().to_f32() * 6.4
+                        let sx = mr.x + mr.w - sw - 14.0
+                        push_str_span(mut cur, mut spans, mut text, sx, ry - slide_y + 7.0, 6.4, 13.0, meta.shortcut, if meta.disabled { pal.text_disabled } else { pal.text_muted }, 3u32, false)
+                    }
+                }
+                ry += rh
+            }
+        }
+    }
+
+    // --- LAYER 4 TEXT: Focus-Trapped Modal Dialog ---
+    if st.modal.scrim_alpha > 0.05 {
+        let mb = st.modal.bounds
+        let is_dest = st.modal.kind == .DestructiveConfirm
+        push_str_span(mut cur, mut spans, mut text, mb.x + 76.0, mb.y + 24.0, 9.0, 18.0, if is_dest { "Delete Selected Layer?" } else { "Floating Layer Specification" }, pal.text_primary, 4u32, true)
+        push_str_span(mut cur, mut spans, mut text, mb.x + 76.0, mb.y + 47.0, 7.0, 14.0, if is_dest { "Destructive Confirm Sheet  |  Scrim Locked" } else { "Standard Sheet  |  Click-Outside Dismiss" }, if is_dest { pal.danger } else { pal.accent }, 4u32, true)
+        push_str_span(mut cur, mut spans, mut text, mb.x + 24.0, mb.y + 76.0, 7.2, 14.0, if is_dest { "Removing Hero Surface clears 4 bound token slots." } else { "Modal pushes FOCUS_MODAL_SCOPE onto FocusTree." }, pal.text_secondary, 4u32, false)
+        push_str_span(mut cur, mut spans, mut text, mb.x + 24.0, mb.y + 96.0, 7.2, 14.0, "Tab cycles strictly inside dialog; Esc restores focus.", pal.text_secondary, 4u32, false)
+
+        {
+            let st_p = cur.text_pos
+            let ep = append_str("FocusTree Trap: ", mut text, st_p)
+            ep = append_str(focus_label(st.focus.focused_id), mut text, ep)
+            ep = append_str(" (depth=", mut text, ep)
+            ep = append_u64(st.focus.trap_depth.to_u64(), mut text, ep)
+            ep = append_str(")", mut text, ep)
+            emit_span(mut cur, mut spans, mb.x + 38.0, mb.y + 134.0, 7.0, 14.0, st_p, ep, pal.focus_ring, 4u32, true)
+        }
+
+        push_str_span(mut cur, mut spans, mut text, mb.x + 168.0, mb.y + 189.0, 7.4, 15.0, "Cancel", pal.text_primary, 4u32, true)
+        push_str_span(mut cur, mut spans, mut text, mb.x + 250.0, mb.y + 189.0, 7.2, 15.0, if is_dest { "Archive" } else { "Details" }, pal.text_secondary, 4u32, false)
+        push_str_span(mut cur, mut spans, mut text, mb.x + 354.0, mb.y + 189.0, 7.4, 15.0, if is_dest { "Delete" } else { "Accept" }, white, 4u32, true)
+    }
+
+    // --- Pack OverlayUniforms (512 bytes) ---
+    put_u32_le(mut uni, 0u64, px_w.to_u32())
+    put_u32_le(mut uni, 4u64, px_h.to_u32())
+    put_f32_le(mut uni, 8u64, scale_factor)
+    put_f32_le(mut uni, 12u64, cfg.time_s)
+
+    put_u32_le(mut uni, 16u64, st.theme.to_u32())
+    put_u32_le(mut uni, 20u64, st.top_overlay().z_index())
+    put_u32_le(mut uni, 24u64, st.focus.focused_id)
+    put_u32_le(mut uni, 28u64, st.focus.trap_depth)
+
+    put_u32_le(mut uni, 32u64, st.selected_canvas_node)
+    put_u32_le(mut uni, 36u64, if st.menu.open { st.menu.depth } else { 0u32 })
+    put_u32_le(mut uni, 40u64, if st.drawer.open { 1u32 } else { 0u32 })
+    put_u32_le(mut uni, 44u64, st.drawer.active_tab)
+
+    put_u32_le(mut uni, 48u64, st.drawer.toggles_mask)
+    put_u32_le(mut uni, 52u64, if st.modal.open { 1u32 } else { 0u32 })
+    put_u32_le(mut uni, 56u64, if st.modal.kind == .DestructiveConfirm { 1u32 } else { 0u32 })
+    put_u32_le(mut uni, 60u64, if st.tooltip.visible { 1u32 } else { 0u32 })
+
+    put_u32_le(mut uni, 64u64, st.tooltip.placement.resolved_side.to_u32())
+    put_u32_le(mut uni, 68u64, if st.tooltip.placement.flipped { 1u32 } else { 0u32 })
+    put_u32_le(mut uni, 72u64, cur.span_cnt.to_u32())
+    put_u32_le(mut uni, 76u64, gpu_row_cnt.to_u32())
+
+    put_f32_le(mut uni, 80u64, st.drawer.slide_anim)
+    put_f32_le(mut uni, 84u64, st.drawer.scrim_alpha)
+    put_f32_le(mut uni, 88u64, st.modal.scale_anim)
+    put_f32_le(mut uni, 92u64, st.modal.scrim_alpha)
+
+    put_f32_le(mut uni, 96u64, st.tooltip.opacity_anim)
+    put_f32_le(mut uni, 100u64, st.tooltip.placement.arrow_offset)
+    put_f32_le(mut uni, 104u64, st.pointer_x)
+    put_f32_le(mut uni, 108u64, st.pointer_y)
+
+    put_rect_f4(mut uni, 112u64, st.tooltip.placement.rect)
+    put_rect_f4(mut uni, 128u64, st.drawer.bounds)
+    put_rect_f4(mut uni, 144u64, st.modal.bounds)
+    put_rect_f4(mut uni, 160u64, st.menu.panel_rects[0u64])
+    put_rect_f4(mut uni, 176u64, st.menu.panel_rects[1u64])
+    put_rect_f4(mut uni, 192u64, st.menu.panel_rects[2u64])
+
+    put_f32_le(mut uni, 208u64, st.menu.open_anim[0u64])
+    put_f32_le(mut uni, 212u64, st.menu.open_anim[1u64])
+    put_f32_le(mut uni, 216u64, st.menu.open_anim[2u64])
+    put_f32_le(mut uni, 220u64, st.menu.checked_mask.to_f32())
+
+    put_i32_le(mut uni, 224u64, st.menu.hovered_row[0u64])
+    put_i32_le(mut uni, 228u64, st.menu.hovered_row[1u64])
+    put_i32_le(mut uni, 232u64, st.menu.hovered_row[2u64])
+    put_i32_le(mut uni, 236u64, st.last_action_id.to_i32())
+
+    put_rgba_f4(mut uni, 240u64, pal.canvas_bg)
+    put_rgba_f4(mut uni, 256u64, pal.surface_bg)
+    put_rgba_f4(mut uni, 272u64, pal.elevated_bg)
+    put_rgba_f4(mut uni, 288u64, pal.menu_bg)
+
+    put_rgba_f4(mut uni, 304u64, pal.drawer_bg)
+    put_rgba_f4(mut uni, 320u64, pal.modal_bg)
+    put_rgba_f4(mut uni, 336u64, pal.tooltip_bg)
+    put_rgba_f4(mut uni, 352u64, pal.scrim_rgba)
+
+    put_rgba_f4(mut uni, 368u64, pal.border_subtle)
+    put_rgba_f4(mut uni, 384u64, pal.border_strong)
+    put_rgba_f4(mut uni, 400u64, pal.accent)
+    put_rgba_f4(mut uni, 416u64, pal.accent_soft)
+
+    put_rgba_f4(mut uni, 432u64, pal.danger)
+    put_rgba_f4(mut uni, 448u64, pal.danger_soft)
+    put_rgba_f4(mut uni, 464u64, pal.success)
+    put_rgba_f4(mut uni, 480u64, pal.focus_ring)
+
+    put_f32_le(mut uni, 496u64, pal.shadow_alpha)
+    put_f32_le(mut uni, 500u64, pal.glass_tint)
+    put_f32_le(mut uni, 504u64, cfg.last_gpu_us.to_f32() / 1000.0)
+    put_f32_le(mut uni, 508u64, if cfg.demo_mode { 1.0 } else { 0.0 })
+
+    cur.span_cnt.to_u32()
+}
+
+// ============================================================================
+// Metal GPU OverlayRenderer (Zero Steady-State Allocations)
+// ============================================================================
+
+pub struct OverlayRenderer {
+    pub dev: metal.Device
+    pub queue: metal.Queue
+    pub lib: metal.Library
+    pub cache: metal.PipelineCache
+    pub pipe_render: metal.Pipeline
+    pub uniform_buf: metal.Buffer
+    pub menu_rows_buf: metal.Buffer
+    pub spans_buf: metal.Buffer
+    pub text_buf: metal.Buffer
+    pub sdf_atlas_buf: metal.Buffer
+    pub output_buf: metal.Buffer
+    pub uniform_bytes: std.bytes.Bytes
+    pub menu_rows_bytes: std.bytes.Bytes
+    pub spans_bytes: std.bytes.Bytes
+    pub text_bytes: std.bytes.Bytes
+    pub staging_bgra: std.bytes.Bytes
+    pub width: u64
+    pub height: u64
+    pub scale_factor: f32
+    pub device_name: str
+}
+
+pub fn OverlayRenderer.create(logical_w: u64, logical_h: u64, scale_factor: f32) -> OverlayRenderer needs { metal.MetalSys, bm_type.CoreTextSys } fails { metal.Error } {
+    let sc = if scale_factor < 1.0 { 1.0 } else { scale_factor }
+    let width = (logical_w.to_f32() * sc + 0.5).to_u64()
+    let height = (logical_h.to_f32() * sc + 0.5).to_u64()
+
+    let dev = metal.Device.system_default()?
+    let device_name = dev.name()
+    let queue = dev.new_queue()?
+    let lib = dev.new_library(MSL_OVERLAY_SHADER)?
+    let cache = lib.new_pipeline_cache()?
+    let pipe_render = cache.get("ov_render")?
+
+    let sdf_atlas_buf = bake_jfa_sdf_atlas(dev, queue, mut cache)?
+    let uniform_buf = dev.new_buffer(UNIFORM_BYTES)?
+    let menu_rows_buf = dev.new_buffer(MENU_ROWS_BUF_BYTES)?
+    let spans_buf = dev.new_buffer(SPANS_BUF_BYTES)?
+    let text_buf = dev.new_buffer(TEXT_BUF_BYTES)?
+    let output_buf = dev.new_buffer(width * height * 4u64)?
+
+    OverlayRenderer {
+        dev,
+        queue,
+        lib,
+        cache,
+        pipe_render,
+        uniform_buf,
+        menu_rows_buf,
+        spans_buf,
+        text_buf,
+        sdf_atlas_buf,
+        output_buf,
+        uniform_bytes: std.bytes.Bytes.zeroed(UNIFORM_BYTES),
+        menu_rows_bytes: std.bytes.Bytes.zeroed(MENU_ROWS_BUF_BYTES),
+        spans_bytes: std.bytes.Bytes.zeroed(SPANS_BUF_BYTES),
+        text_bytes: std.bytes.Bytes.zeroed(TEXT_BUF_BYTES),
+        staging_bgra: std.bytes.Bytes.zeroed(width * height * 4u64),
+        width,
+        height,
+        scale_factor: sc,
+        device_name,
+    }
+}
+
+pub fn OverlayRenderer.staging_view(me: OverlayRenderer) -> [u8] {
+    me.staging_bgra.view_of()
+}
+
+pub fn OverlayRenderer.close(move me: OverlayRenderer) needs { metal.MetalSys } {
+    me.output_buf.close()
+    me.sdf_atlas_buf.close()
+    me.text_buf.close()
+    me.spans_buf.close()
+    me.menu_rows_buf.close()
+    me.uniform_buf.close()
+    me.pipe_render.close()
+    me.cache.close()
+    me.lib.close()
+    me.queue.close()
+    me.dev.close()
+}
+
+pub fn OverlayRenderer.dispatch(
+    mut me: OverlayRenderer,
+    st: OverlayStack,
+    cfg: RenderConfig,
+    mut stats: bm_core.FrameStats,
+) -> RenderReceipt needs { metal.MetalSys } fails { metal.Error } {
+    let t0 = std.perf.now_ns()
+
+    let uni_sl: [u8] = me.uniform_bytes.slice_mut(0u64, UNIFORM_BYTES)
+    let mr_sl: [u8] = me.menu_rows_bytes.slice_mut(0u64, MENU_ROWS_BUF_BYTES)
+    let sp_sl: [u8] = me.spans_bytes.slice_mut(0u64, SPANS_BUF_BYTES)
+    let tx_sl: [u8] = me.text_bytes.slice_mut(0u64, TEXT_BUF_BYTES)
+
+    let span_count = pack_frame_buffers(
+        st,
+        cfg,
+        me.width,
+        me.height,
+        me.scale_factor,
+        mut uni_sl,
+        mut mr_sl,
+        mut sp_sl,
+        mut tx_sl,
+    )
+
+    me.uniform_buf.write(0u64, me.uniform_bytes.view_of())?
+    me.menu_rows_buf.write(0u64, me.menu_rows_bytes.view_of())?
+    me.spans_buf.write(0u64, me.spans_bytes.view_of())?
+    me.text_buf.write(0u64, me.text_bytes.view_of())?
+
+    let cb = me.queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    enc.set_pipeline(me.pipe_render)?
+    enc.set_buffer(0u64, me.uniform_buf, 0u64)?
+    enc.set_buffer(1u64, me.menu_rows_buf, 0u64)?
+    enc.set_buffer(2u64, me.spans_buf, 0u64)?
+    enc.set_buffer(3u64, me.text_buf, 0u64)?
+    enc.set_buffer(4u64, me.sdf_atlas_buf, 0u64)?
+    enc.set_buffer(5u64, me.output_buf, 0u64)?
+    enc.dispatch_threads(me.width, me.height, 1u64, 16u64, 16u64, 1u64)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+
+    let gpu_ns = cb.gpu_time_ns()
+    let out_sl: [u8] = me.staging_bgra.slice_mut(0u64, me.width * me.height * 4u64)
+    me.output_buf.read(0u64, mut out_sl)?
+
+    let t1 = std.perf.now_ns()
+    let wall_us = if t1 > t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+    let gpu_us = if gpu_ns > 0u64 {
+        let u = gpu_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    } else {
+        wall_us
+    }
+    stats.record_dispatch(gpu_us, wall_us)
+
+    RenderReceipt { gpu_us, wall_us, span_count }
+}

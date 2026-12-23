@@ -1,0 +1,1018 @@
+namespace bm_timeline
+
+/// Single-pass Apple Silicon Metal Shading Language (MSL) compute renderer for
+/// `bm_timeline` with JFA CoreText Menlo SDF text atlas, 16x16 threadgroup
+/// tile-culled text spans, live evaluated-property preview stage, zoomable
+/// SMPTE ruler with cyan loop brackets, beveled multi-track clips (audio
+/// waveforms, color ramps, event cues, GPU trace spans), and an expanded
+/// interactive Cubic Bezier Curve Editor with glowing diamond keyframes &
+/// draggable tangent handles (< 1.5 ms on Apple M3 GPU, 0 steady-state allocs).
+pub const MSL_TIMELINE_SHADER: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+#define TL_ATLAS_W 512u
+#define TL_ATLAS_H 384u
+#define TL_CELL_W 32u
+#define TL_CELL_H 64u
+#define TL_ATLAS_COLS 16u
+#define TL_MAX_SPANS 160u
+#define TL_MAX_TRACKS 16u
+#define TL_MAX_CLIPS 64u
+#define TL_MAX_KFS 128u
+
+#define VIEW_X 236.0f
+#define VIEW_W 1044.0f
+#define TOP_BAR_H 48.0f
+#define RULER_Y 198.0f
+#define TRACKS_Y 236.0f
+#define BOT_BAR_Y 692.0f
+
+// ============================================================================
+// SECTION 1: STARTUP JFA SDF ATLAS KERNELS
+// ============================================================================
+
+struct TlJfaParams {
+    uint width;
+    uint height;
+    uint step;
+    float max_dist;
+};
+
+static inline float tl_alpha_at(device const uchar *buf, int x, int y, int w, int h) {
+    if (x < 0 || y < 0 || x >= w || y >= h) return 0.0f;
+    return float(buf[uint(y) * uint(w) + uint(x)]) / 255.0f;
+}
+
+kernel void tl_jfa_seed(
+    device const uchar *alpha_in [[buffer(0)]],
+    device short4 *jfa_out [[buffer(1)]],
+    constant TlJfaParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    int w = int(p.width);
+    int h = int(p.height);
+    int x = int(gid.x);
+    int y = int(gid.y);
+    uint idx = gid.y * p.width + gid.x;
+
+    float c = tl_alpha_at(alpha_in, x, y, w, h);
+    bool inside = (c >= 0.5f);
+    bool near_edge = false;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            float n = tl_alpha_at(alpha_in, x + dx, y + dy, w, h);
+            if ((n >= 0.5f) != inside) near_edge = true;
+        }
+    }
+    short sx = short(x);
+    short sy = short(y);
+    short inf = short(-30000);
+    short2 out_seed = (!inside && near_edge) ? short2(sx, sy) : short2(inf, inf);
+    short2 in_seed  = (inside && near_edge)  ? short2(sx, sy) : short2(inf, inf);
+    jfa_out[idx] = short4(out_seed.x, out_seed.y, in_seed.x, in_seed.y);
+}
+
+kernel void tl_jfa_step(
+    device const short4 *jfa_in [[buffer(0)]],
+    device short4 *jfa_out [[buffer(1)]],
+    constant TlJfaParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    int w = int(p.width);
+    int h = int(p.height);
+    int x = int(gid.x);
+    int y = int(gid.y);
+    int step = int(p.step);
+    uint idx = gid.y * p.width + gid.x;
+
+    short4 best = jfa_in[idx];
+    float best_d0 = 1e20f;
+    float best_d1 = 1e20f;
+    if (best.x > -20000) {
+        float2 d = float2(float(best.x - x), float(best.y - y));
+        best_d0 = dot(d, d);
+    }
+    if (best.z > -20000) {
+        float2 d = float2(float(best.z - x), float(best.w - y));
+        best_d1 = dot(d, d);
+    }
+    for (int dy = -1; dy <= 1; ++dy) {
+        int ny = y + dy * step;
+        if (ny < 0 || ny >= h) continue;
+        for (int dx = -1; dx <= 1; ++dx) {
+            int nx = x + dx * step;
+            if (nx < 0 || nx >= w) continue;
+            short4 cand = jfa_in[uint(ny) * p.width + uint(nx)];
+            if (cand.x > -20000) {
+                float2 d = float2(float(cand.x - x), float(cand.y - y));
+                float dd = dot(d, d);
+                if (dd < best_d0) { best_d0 = dd; best.xy = cand.xy; }
+            }
+            if (cand.z > -20000) {
+                float2 d = float2(float(cand.z - x), float(cand.w - y));
+                float dd = dot(d, d);
+                if (dd < best_d1) { best_d1 = dd; best.zw = cand.zw; }
+            }
+        }
+    }
+    jfa_out[idx] = best;
+}
+
+kernel void tl_jfa_pack(
+    device const uchar *alpha_in [[buffer(0)]],
+    device const short4 *jfa_in [[buffer(1)]],
+    device uchar *sdf_out [[buffer(2)]],
+    constant TlJfaParams &p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    int x = int(gid.x);
+    int y = int(gid.y);
+    uint idx = gid.y * p.width + gid.x;
+
+    float a = float(alpha_in[idx]) / 255.0f;
+    bool inside = (a >= 0.5f);
+    short4 s = jfa_in[idx];
+    float dist = p.max_dist;
+    if (inside) {
+        if (s.x > -20000) {
+            float2 d = float2(float(s.x - x), float(s.y - y));
+            dist = length(d) - (a - 0.5f);
+        }
+        float enc = clamp(0.5f + dist / (2.0f * p.max_dist), 0.0f, 1.0f);
+        sdf_out[idx] = uchar(clamp(int(enc * 255.0f + 0.5f), 0, 255));
+    } else {
+        if (s.z > -20000) {
+            float2 d = float2(float(s.z - x), float(s.w - y));
+            dist = length(d) - (0.5f - a);
+        }
+        float enc = clamp(0.5f - dist / (2.0f * p.max_dist), 0.0f, 1.0f);
+        sdf_out[idx] = uchar(clamp(int(enc * 255.0f + 0.5f), 0, 255));
+    }
+}
+
+// ============================================================================
+// SECTION 2: DATA STRUCTURES & SDF / BEZIER HELPERS
+// ============================================================================
+
+struct TimelineUniforms {
+    uint px_w;
+    uint px_h;
+    float scale;
+    float time_s;
+
+    uint theme_id;
+    uint track_count;
+    uint clip_count;
+    uint kf_count;
+
+    uint span_count;
+    uint playing;
+    uint loop_enabled;
+    uint snap_mode;
+
+    float playhead_s;
+    float px_per_sec;
+    float scroll_s;
+    float duration_s;
+
+    float loop_in_s;
+    float loop_out_s;
+    float rate;
+    float bpm;
+
+    int expanded_track;
+    int selected_track;
+    int selected_kf;
+    int hover_track;
+
+    float eval_t0;
+    float eval_t1;
+    float eval_t2;
+    float eval_t3;
+
+    float eval_t4;
+    float eval_t5;
+    float sel_c1x;
+    float sel_c1y;
+
+    float sel_c2x;
+    float sel_c2y;
+    float sel_u;
+    float sel_y;
+
+    uint sel_preset;
+    uint undo_cursor;
+    uint undo_len;
+    uint is_light;
+
+    float4 bg_canvas;
+    float4 bg_panel;
+    float4 bg_lane_a;
+    float4 bg_lane_b;
+    float4 bg_header;
+    float4 bg_elevated;
+    float4 border_subtle;
+    float4 border_strong;
+    float4 text_primary;
+    float4 text_secondary;
+    float4 text_muted;
+    float4 accent;
+    float4 playhead_col;
+    float4 loop_cyan;
+    float4 mute_amber;
+    float4 solo_cyan;
+    float4 lock_red;
+    float4 ramp_color;
+    float4 reserved0;
+    float4 reserved1;
+    float4 reserved2;
+    float4 reserved3;
+};
+
+struct GpuTrack {
+    float y;
+    float h;
+    float eval_norm;
+    float eval_scaled;
+    uint kind;
+    uint flags;
+    uint color_rgba;
+    uint id;
+};
+
+struct GpuClip {
+    float start_s;
+    float duration_s;
+    float meta_a;
+    float meta_b;
+    uint track_id;
+    uint color_rgba;
+    uint flags;
+    uint pad;
+};
+
+struct GpuKeyframe {
+    float time_s;
+    float value;
+    float c1x;
+    float c1y;
+    float c2x;
+    float c2y;
+    uint track_id;
+    uint flags;
+};
+
+struct TextSpan {
+    float x;
+    float y;
+    float cw;
+    float ch;
+    uint off;
+    uint len;
+    uint rgba;
+    uint flags;
+};
+
+static inline float4 unpack_rgba(uint c) {
+    return float4(
+        float((c >> 24u) & 255u) / 255.0f,
+        float((c >> 16u) & 255u) / 255.0f,
+        float((c >> 8u) & 255u) / 255.0f,
+        float(c & 255u) / 255.0f
+    );
+}
+
+static inline float3 blend_over(float3 dst, float4 src) {
+    float a = clamp(src.a, 0.0f, 1.0f);
+    return mix(dst, src.rgb, a);
+}
+
+static inline float sd_rbox(float2 p, float2 center, float2 half_sz, float rad) {
+    float2 q = abs(p - center) - (half_sz - float2(rad));
+    return length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - rad;
+}
+
+static inline float sd_seg(float2 p, float2 a, float2 b) {
+    float2 pa = p - a;
+    float2 ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6f), 0.0f, 1.0f);
+    return length(pa - ba * h);
+}
+
+static inline float sd_diamond(float2 p, float2 c, float r) {
+    float2 d = abs(p - c);
+    return (d.x + d.y - r) * 0.70710678f;
+}
+
+static inline float aa_fill(float d, float aa) {
+    return 1.0f - smoothstep(-aa, aa, d);
+}
+
+static inline float aa_stroke(float d, float half_w, float aa) {
+    return 1.0f - smoothstep(half_w - aa, half_w + aa, abs(d));
+}
+
+static inline float tl_cubic(float u, float p1, float p2) {
+    float inv = 1.0f - u;
+    float u2 = u * u;
+    return 3.0f * inv * inv * u * p1 + 3.0f * inv * u2 * p2 + u2 * u;
+}
+
+static inline float tl_cubic_d(float u, float p1, float p2) {
+    float inv = 1.0f - u;
+    return 3.0f * inv * inv * p1 + 6.0f * inv * u * (p2 - p1) + 3.0f * u * u * (1.0f - p2);
+}
+
+static inline float tl_eval_bezier(float x_in, float c1x, float c1y, float c2x, float c2y) {
+    if (x_in <= 0.0f) return 0.0f;
+    if (x_in >= 1.0f) return 1.0f;
+    float lo = 0.0f;
+    float hi = 1.0f;
+    float u = x_in;
+    for (int i = 0; i < 7; ++i) {
+        float err = tl_cubic(u, c1x, c2x) - x_in;
+        if (fabs(err) < 1e-4f) break;
+        if (err < 0.0f) lo = u; else hi = u;
+        float dx = tl_cubic_d(u, c1x, c2x);
+        if (dx > 1e-4f) {
+            float nu = u - err / dx;
+            u = (nu > lo && nu < hi) ? nu : 0.5f * (lo + hi);
+        } else {
+            u = 0.5f * (lo + hi);
+        }
+    }
+    return tl_cubic(u, c1y, c2y);
+}
+
+static inline float3 ramp_eval_rgb(float u_in) {
+    float u = clamp(u_in, 0.0f, 1.0f);
+    float3 c0 = float3(0.133f, 0.827f, 0.933f);
+    float3 c1 = float3(0.659f, 0.333f, 0.969f);
+    float3 c2 = float3(0.957f, 0.247f, 0.369f);
+    float3 c3 = float3(0.961f, 0.620f, 0.043f);
+    if (u < 0.3333f) return mix(c0, c1, u * 3.0f);
+    if (u < 0.6667f) return mix(c1, c2, (u - 0.3333f) * 3.0f);
+    return mix(c2, c3, (u - 0.6667f) * 3.0f);
+}
+
+static inline float time_to_x(constant TimelineUniforms &u, float t_s) {
+    return VIEW_X + (t_s - u.scroll_s) * u.px_per_sec;
+}
+
+static inline float x_to_time(constant TimelineUniforms &u, float x) {
+    return u.scroll_s + (x - VIEW_X) / u.px_per_sec;
+}
+
+static inline float curve_val_to_y(float band_y, float band_h, float v) {
+    float inner_h = max(24.0f, band_h - 32.0f);
+    return band_y + 16.0f + (1.0f - clamp(v, 0.0f, 1.0f)) * inner_h;
+}
+
+static inline float sample_sdf_bilinear(device const uchar *atlas, float u, float v) {
+    float fx = clamp(u, 0.0f, float(TL_ATLAS_W - 1u));
+    float fy = clamp(v, 0.0f, float(TL_ATLAS_H - 1u));
+    uint x0 = uint(fx);
+    uint y0 = uint(fy);
+    uint x1 = min(x0 + 1u, TL_ATLAS_W - 1u);
+    uint y1 = min(y0 + 1u, TL_ATLAS_H - 1u);
+    float tx = fx - float(x0);
+    float ty = fy - float(y0);
+    float s00 = float(atlas[y0 * TL_ATLAS_W + x0]) / 255.0f;
+    float s10 = float(atlas[y0 * TL_ATLAS_W + x1]) / 255.0f;
+    float s01 = float(atlas[y1 * TL_ATLAS_W + x0]) / 255.0f;
+    float s11 = float(atlas[y1 * TL_ATLAS_W + x1]) / 255.0f;
+    return mix(mix(s00, s10, tx), mix(s01, s11, tx), ty);
+}
+
+static inline float3 render_tile_text(
+    float3 col,
+    float2 p,
+    float inv_s,
+    uint target_layer,
+    uint tg_cnt,
+    threadgroup const uint *tg_list,
+    device const TextSpan *spans,
+    device const uchar *text_bytes,
+    device const uchar *sdf_atlas
+) {
+    for (uint li = 0u; li < tg_cnt; ++li) {
+        TextSpan sp = spans[tg_list[li]];
+        if ((sp.flags & 1u) != target_layer) continue;
+        float w = sp.cw * float(sp.len);
+        if (p.x < sp.x || p.x >= sp.x + w || p.y < sp.y || p.y >= sp.y + sp.ch) continue;
+        uint ci = uint((p.x - sp.x) / sp.cw);
+        if (ci >= sp.len) continue;
+        uchar ch = text_bytes[sp.off + ci];
+        if (ch <= 32u || ch > 126u) continue;
+        uint gi = uint(ch) - 32u;
+        uint gx = gi % TL_ATLAS_COLS;
+        uint gy = gi / TL_ATLAS_COLS;
+        float lx = (p.x - (sp.x + float(ci) * sp.cw)) / sp.cw;
+        float ly = (p.y - sp.y) / sp.ch;
+        float au = float(gx * TL_CELL_W) + lx * float(TL_CELL_W - 1u);
+        float av = float(gy * TL_CELL_H) + ly * float(TL_CELL_H - 1u);
+        float sdf = sample_sdf_bilinear(sdf_atlas, au, av);
+        float edge = ((sp.flags & 2u) != 0u) ? 0.468f : 0.495f;
+        float spread = clamp(0.055f * (16.0f / max(sp.ch, 8.0f)) * inv_s, 0.018f, 0.14f);
+        float cov = smoothstep(edge - spread, edge + spread, sdf);
+        if (cov > 0.002f) {
+            float4 tc = unpack_rgba(sp.rgba);
+            col = mix(col, tc.rgb, cov * tc.a);
+        }
+    }
+    return col;
+}
+
+// ============================================================================
+// SECTION 3: MAIN SINGLE-PASS COMPUTE KERNEL
+// ============================================================================
+
+kernel void tl_render_frame(
+    constant TimelineUniforms &u [[buffer(0)]],
+    device const GpuTrack *tracks [[buffer(1)]],
+    device const GpuClip *clips [[buffer(2)]],
+    device const GpuKeyframe *kfs [[buffer(3)]],
+    device const TextSpan *spans [[buffer(4)]],
+    device const uchar *text_bytes [[buffer(5)]],
+    device const uchar *sdf_atlas [[buffer(6)]],
+    device uchar4 *out_bgra [[buffer(7)]],
+    device const float *curve_lut [[buffer(8)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    threadgroup uint tg_list[48];
+    threadgroup atomic_uint tg_cnt_atom;
+    uint lidx = tid.y * 16u + tid.x;
+    if (lidx == 0u) {
+        atomic_store_explicit(&tg_cnt_atom, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv_s = 1.0f / max(u.scale, 1.0f);
+    float tile_x0 = float(tgid.x * 16u) * inv_s;
+    float tile_y0 = float(tgid.y * 16u) * inv_s;
+    float tile_x1 = float((tgid.x + 1u) * 16u) * inv_s;
+    float tile_y1 = float((tgid.y + 1u) * 16u) * inv_s;
+
+    uint nsp = min(u.span_count, TL_MAX_SPANS);
+    if (lidx < nsp) {
+        TextSpan sp = spans[lidx];
+        float sp_x1 = sp.x + sp.cw * float(sp.len);
+        float sp_y1 = sp.y + sp.ch;
+        if (sp_x1 >= tile_x0 && sp.x <= tile_x1 && sp_y1 >= tile_y0 && sp.y <= tile_y1) {
+            uint slot = atomic_fetch_add_explicit(&tg_cnt_atom, 1u, memory_order_relaxed);
+            if (slot < 48u) tg_list[slot] = lidx;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint tg_cnt = min(atomic_load_explicit(&tg_cnt_atom, memory_order_relaxed), 48u);
+
+    if (gid.x >= u.px_w || gid.y >= u.px_h) return;
+
+    float2 p = (float2(gid) + 0.5f) * inv_s;
+    float aa = 0.75f * inv_s;
+    float3 col = u.bg_canvas.rgb;
+
+    // ZONE A: TOP TRANSPORT BAR (y: 0..48)
+    if (p.y < TOP_BAR_H) {
+        col = u.bg_panel.rgb;
+        if (p.y > TOP_BAR_H - 1.2f) col = blend_over(col, u.border_strong);
+
+        float d_dot = length(p - float2(24.0f, 24.0f)) - 5.5f;
+        col = blend_over(col, float4(u.accent.rgb, aa_fill(d_dot, aa)));
+        float d_ring = abs(length(p - float2(24.0f, 24.0f)) - 8.5f) - 0.9f;
+        col = blend_over(col, float4(u.accent.rgb, 0.35f * aa_fill(d_ring, aa)));
+
+        float btn_x[8] = { 282.0f, 324.0f, 380.0f, 438.0f, 496.0f, 796.0f, 856.0f, 1004.0f };
+        float btn_w[8] = {  36.0f,  50.0f,  52.0f,  52.0f,  86.0f,  54.0f,  54.0f,  150.0f };
+        for (int bi = 0; bi < 8; ++bi) {
+            float bx = btn_x[bi];
+            float bw = btn_w[bi];
+            float d = sd_rbox(p, float2(bx + bw * 0.5f, 24.0f), float2(bw * 0.5f, 14.0f), 6.0f);
+            bool active_play = (bi == 1 && u.playing != 0u);
+            bool active_loop = (bi == 2 && u.loop_enabled != 0u);
+            float3 fill = u.bg_elevated.rgb;
+            float4 brd = u.border_subtle;
+            if (active_play) {
+                fill = mix(u.bg_elevated.rgb, u.accent.rgb, u.is_light != 0u ? 0.25f : 0.35f);
+                brd = float4(u.accent.rgb, 0.85f);
+            } else if (active_loop) {
+                fill = mix(u.bg_elevated.rgb, u.loop_cyan.rgb, u.is_light != 0u ? 0.22f : 0.28f);
+                brd = float4(u.loop_cyan.rgb, 0.85f);
+            } else if (bi == 7) {
+                brd = float4(u.accent.rgb, 0.45f);
+            }
+            col = blend_over(col, float4(fill, aa_fill(d, aa)));
+            col = blend_over(col, float4(brd.rgb, brd.a * aa_stroke(d, 0.6f, aa)));
+        }
+
+        float d_tc = sd_rbox(p, float2(688.0f, 24.0f), float2(94.0f, 15.5f), 7.0f);
+        float3 tc_bg = u.is_light != 0u ? float3(0.92f, 0.94f, 0.98f) : float3(0.05f, 0.07f, 0.11f);
+        col = blend_over(col, float4(tc_bg, aa_fill(d_tc, aa)));
+        col = blend_over(col, float4(u.accent.rgb, 0.55f * aa_stroke(d_tc, 0.65f, aa)));
+
+        float d_gpu = sd_rbox(p, float2(1215.0f, 24.0f), float2(49.0f, 13.0f), 6.0f);
+        col = blend_over(col, float4(u.bg_elevated.rgb, aa_fill(d_gpu, aa)));
+        col = blend_over(col, float4(u.border_subtle.rgb, u.border_subtle.a * aa_stroke(d_gpu, 0.5f, aa)));
+    }
+
+    // ZONE B: LIVE EVALUATED-PROPERTY PREVIEW MONITOR (y: 48..198)
+    else if (p.y < RULER_Y) {
+        float cx[4] = { 16.0f, 360.0f, 680.0f, 984.0f };
+        float cw[4] = { 332.0f, 308.0f, 292.0f, 280.0f };
+        for (int ci = 0; ci < 4; ++ci) {
+            if (p.x >= cx[ci] - 2.0f && p.x <= cx[ci] + cw[ci] + 2.0f && p.y >= 54.0f && p.y <= 192.0f) {
+                float2 ctr = float2(cx[ci] + cw[ci] * 0.5f, 123.0f);
+                float d = sd_rbox(p, ctr, float2(cw[ci] * 0.5f, 67.0f), 9.0f);
+                col = blend_over(col, float4(u.bg_panel.rgb, aa_fill(d, aa)));
+                col = blend_over(col, float4(u.border_subtle.rgb, u.border_subtle.a * aa_stroke(d, 0.6f, aa)));
+
+                if (p.x > cx[ci] + 8.0f && p.x < cx[ci] + cw[ci] - 8.0f && fabs(p.y - 78.0f) < 0.65f) {
+                    col = blend_over(col, u.border_subtle);
+                }
+
+                if (ci == 0 && p.y > 80.0f && p.y < 186.0f && p.x > 24.0f && p.x < 340.0f) {
+                    float2 st_ctr = float2(182.0f, 133.0f);
+                    float d_st = sd_rbox(p, st_ctr, float2(154.0f, 49.0f), 6.0f);
+                    float3 st_bg = u.is_light != 0u ? float3(0.95f, 0.96f, 0.99f) : float3(0.06f, 0.08f, 0.12f);
+                    col = blend_over(col, float4(st_bg, aa_fill(d_st, aa)));
+
+                    if (d_st < 0.0f) {
+                        float gx = fabs(fmod(p.x - 28.0f, 22.0f));
+                        float gy = fabs(fmod(p.y - 84.0f, 22.0f));
+                        if (gx < 0.8f || gy < 0.8f) {
+                            col = blend_over(col, float4(u.border_subtle.rgb, 0.55f * u.border_subtle.a));
+                        }
+                        float orbit_x = st_ctr.x + sin(u.playhead_s * 1.45f) * (54.0f + 26.0f * u.eval_t0);
+                        float orbit_y = st_ctr.y + cos(u.playhead_s * 1.9f) * (16.0f + 12.0f * u.eval_t1);
+                        float rad = 11.0f + 14.0f * u.eval_t0 + 4.0f * u.eval_t3;
+                        float dist_orb = length(p - float2(orbit_x, orbit_y));
+                        float glow = exp(-dist_orb * dist_orb / max(180.0f, 950.0f * (0.25f + u.eval_t1)));
+                        col += u.ramp_color.rgb * glow * (u.is_light != 0u ? 0.35f : 0.65f);
+                        float ring_r = rad + 6.0f + 8.0f * u.eval_t3;
+                        float d_r = fabs(dist_orb - ring_r) - 1.1f;
+                        col = blend_over(col, float4(u.accent.rgb, (0.45f + 0.5f * u.eval_t4) * aa_fill(d_r, aa)));
+                        col = blend_over(col, float4(u.ramp_color.rgb, aa_fill(dist_orb - rad, aa)));
+                        float d_spec = length(p - float2(orbit_x - rad * 0.32f, orbit_y - rad * 0.32f)) - rad * 0.28f;
+                        col = blend_over(col, float4(1.0f, 1.0f, 1.0f, 0.55f * aa_fill(d_spec, aa)));
+                        float d_cx = sd_seg(p, float2(orbit_x - rad - 12.0f, orbit_y), float2(orbit_x + rad + 12.0f, orbit_y));
+                        float d_cy = sd_seg(p, float2(orbit_x, orbit_y - rad - 10.0f), float2(orbit_x, orbit_y + rad + 10.0f));
+                        col = blend_over(col, float4(u.text_primary.rgb, 0.22f * aa_fill(min(d_cx, d_cy) - 0.45f, aa)));
+                    }
+                }
+
+                if (ci == 1 && p.y > 82.0f && p.y < 186.0f) {
+                    float vals[6] = { u.eval_t0, u.eval_t1, u.eval_t2, u.eval_t3, u.eval_t4, u.eval_t5 };
+                    for (uint mi = 0u; mi < 6u; ++mi) {
+                        float my = 86.0f + float(mi) * 16.5f;
+                        if (p.y >= my && p.y <= my + 11.0f && p.x >= 474.0f && p.x <= 604.0f) {
+                            float d_tr = sd_rbox(p, float2(539.0f, my + 5.5f), float2(65.0f, 4.2f), 3.0f);
+                            col = blend_over(col, float4(u.bg_elevated.rgb, aa_fill(d_tr, aa)));
+                            float fill_w = max(3.0f, 130.0f * clamp(vals[mi], 0.0f, 1.0f));
+                            float d_fl = sd_rbox(p, float2(474.0f + fill_w * 0.5f, my + 5.5f), float2(fill_w * 0.5f, 4.2f), 3.0f);
+                            float4 tc = (mi == 2u) ? u.ramp_color : unpack_rgba(tracks[mi].color_rgba);
+                            bool aud = (tracks[mi].flags & 16u) != 0u;
+                            float alpha_m = aud ? 0.92f : 0.22f;
+                            col = blend_over(col, float4(tc.rgb, alpha_m * aa_fill(d_fl, aa)));
+                        }
+                    }
+                }
+
+                if (ci == 2 && p.y > 82.0f && p.y < 184.0f && p.x > 690.0f && p.x < 810.0f) {
+                    float bx0 = 696.0f;
+                    float by0 = 86.0f;
+                    float bw0 = 104.0f;
+                    float bh0 = 92.0f;
+                    float d_box = sd_rbox(p, float2(bx0 + bw0 * 0.5f, by0 + bh0 * 0.5f), float2(bw0 * 0.5f, bh0 * 0.5f), 6.0f);
+                    float3 bg_bz = u.is_light != 0u ? float3(0.95f, 0.96f, 0.99f) : float3(0.06f, 0.08f, 0.12f);
+                    col = blend_over(col, float4(bg_bz, aa_fill(d_box, aa)));
+                    col = blend_over(col, float4(u.border_subtle.rgb, u.border_subtle.a * aa_stroke(d_box, 0.5f, aa)));
+
+                    if (d_box < 0.0f) {
+                        float px_in = bx0 + 10.0f;
+                        float py_in = by0 + 10.0f;
+                        float pw_in = bw0 - 20.0f;
+                        float ph_in = bh0 - 20.0f;
+                        float2 p0 = float2(px_in, py_in + ph_in);
+                        float2 p1 = float2(px_in + pw_in, py_in);
+                        float2 h1 = float2(px_in + u.sel_c1x * pw_in, py_in + (1.0f - u.sel_c1y) * ph_in);
+                        float2 h2 = float2(px_in + u.sel_c2x * pw_in, py_in + (1.0f - u.sel_c2y) * ph_in);
+
+                        float d_a1 = sd_seg(p, p0, h1);
+                        float d_a2 = sd_seg(p, p1, h2);
+                        col = blend_over(col, float4(u.mute_amber.rgb, 0.72f * aa_fill(min(d_a1, d_a2) - 0.65f, aa)));
+
+                        float min_cd = 1e6f;
+                        float2 prev_pt = p0;
+                        for (int s = 1; s <= 16; ++s) {
+                            float fx = float(s) / 16.0f;
+                            float fy = (u.sel_preset == 3u) ? ((fx >= 1.0f) ? 1.0f : 0.0f) : tl_eval_bezier(fx, u.sel_c1x, u.sel_c1y, u.sel_c2x, u.sel_c2y);
+                            float2 cur_pt = float2(px_in + fx * pw_in, py_in + (1.0f - clamp(fy, -0.2f, 1.2f)) * ph_in);
+                            min_cd = min(min_cd, sd_seg(p, prev_pt, cur_pt));
+                            prev_pt = cur_pt;
+                        }
+                        col = blend_over(col, float4(u.accent.rgb, 0.25f * exp(-min_cd * 0.55f)));
+                        col = blend_over(col, float4(u.accent.rgb, aa_fill(min_cd - 1.35f, aa)));
+
+                        col = blend_over(col, float4(u.mute_amber.rgb, aa_fill(length(p - h1) - 3.2f, aa)));
+                        col = blend_over(col, float4(u.loop_cyan.rgb, aa_fill(length(p - h2) - 3.2f, aa)));
+
+                        float2 live_pt = float2(px_in + u.sel_u * pw_in, py_in + (1.0f - clamp(u.sel_y, 0.0f, 1.0f)) * ph_in);
+                        col = blend_over(col, float4(u.playhead_col.rgb, aa_fill(length(p - live_pt) - 3.8f, aa)));
+                    }
+                }
+
+                if (ci == 3 && p.y > 84.0f && p.y < 156.0f && p.x > 994.0f && p.x < 1254.0f) {
+                    float mx0 = 996.0f;
+                    float my0 = 88.0f;
+                    float mw0 = 256.0f;
+                    float mh0 = 64.0f;
+                    float d_mm = sd_rbox(p, float2(mx0 + mw0 * 0.5f, my0 + mh0 * 0.5f), float2(mw0 * 0.5f, mh0 * 0.5f), 5.0f);
+                    float3 mm_bg = u.is_light != 0u ? float3(0.95f, 0.96f, 0.99f) : float3(0.06f, 0.08f, 0.12f);
+                    col = blend_over(col, float4(mm_bg, aa_fill(d_mm, aa)));
+
+                    if (d_mm < 0.0f) {
+                        float dur = max(1.0f, u.duration_s);
+                        if (u.loop_enabled != 0u) {
+                            float lx0 = mx0 + (u.loop_in_s / dur) * mw0;
+                            float lx1 = mx0 + (u.loop_out_s / dur) * mw0;
+                            if (p.x >= lx0 && p.x <= lx1) {
+                                col = blend_over(col, float4(u.loop_cyan.rgb, 0.15f));
+                            }
+                        }
+                        uint nc = min(u.clip_count, TL_MAX_CLIPS);
+                        for (uint k = 0u; k < nc; ++k) {
+                            GpuClip mc = clips[k];
+                            if ((mc.flags & 2u) == 0u || mc.track_id >= 6u) continue;
+                            float x0 = mx0 + (mc.start_s / dur) * mw0;
+                            float x1 = mx0 + ((mc.start_s + mc.duration_s) / dur) * mw0;
+                            float y0 = my0 + 4.0f + float(mc.track_id) * 9.5f;
+                            if (p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y0 + 6.5f) {
+                                float4 cc = unpack_rgba(mc.color_rgba);
+                                col = mix(col, cc.rgb, 0.85f);
+                            }
+                        }
+                        float vx0 = mx0 + clamp(u.scroll_s / dur, 0.0f, 1.0f) * mw0;
+                        float vx1 = mx0 + clamp((u.scroll_s + VIEW_W / u.px_per_sec) / dur, 0.0f, 1.0f) * mw0;
+                        float d_vp = sd_rbox(p, float2(0.5f * (vx0 + vx1), my0 + mh0 * 0.5f), float2(max(4.0f, 0.5f * (vx1 - vx0)), mh0 * 0.5f - 1.5f), 2.0f);
+                        col = blend_over(col, float4(u.text_primary.rgb, 0.55f * aa_stroke(d_vp, 0.65f, aa)));
+                        float mpx = mx0 + clamp(u.playhead_s / dur, 0.0f, 1.0f) * mw0;
+                        col = blend_over(col, float4(u.playhead_col.rgb, aa_fill(fabs(p.x - mpx) - 0.8f, aa)));
+                    }
+                }
+            }
+        }
+    }
+
+    // ZONE C: ZOOMABLE TIMECODE RULER (y: 198..236)
+    else if (p.y < TRACKS_Y) {
+        if (p.x < VIEW_X) {
+            col = u.bg_header.rgb;
+        } else {
+            col = u.bg_panel.rgb;
+            float lin_x = time_to_x(u, u.loop_in_s);
+            float lout_x = time_to_x(u, u.loop_out_s);
+            if (u.loop_enabled != 0u) {
+                if (p.x >= lin_x && p.x <= lout_x) {
+                    if (p.y >= RULER_Y + 2.0f && p.y <= RULER_Y + 13.0f) {
+                        col = blend_over(col, float4(u.loop_cyan.rgb, u.is_light != 0u ? 0.24f : 0.30f));
+                    } else {
+                        col = blend_over(col, float4(u.loop_cyan.rgb, 0.07f));
+                    }
+                }
+                float d_lin = sd_rbox(p, float2(lin_x + 3.0f, RULER_Y + 8.0f), float2(4.0f, 6.5f), 2.0f);
+                float d_lout = sd_rbox(p, float2(lout_x - 3.0f, RULER_Y + 8.0f), float2(4.0f, 6.5f), 2.0f);
+                col = blend_over(col, float4(u.loop_cyan.rgb, aa_fill(min(d_lin, d_lout), aa)));
+            }
+
+            float step_s = (u.px_per_sec >= 140.0f) ? 0.5f : ((u.px_per_sec >= 70.0f) ? 1.0f : 2.0f);
+            float minor_s = step_s * 0.25f;
+            float t_pix = x_to_time(u, p.x);
+            if (t_pix >= 0.0f && t_pix <= u.duration_s) {
+                float d_maj = fabs(t_pix - round(t_pix / step_s) * step_s) * u.px_per_sec;
+                float d_min = fabs(t_pix - round(t_pix / minor_s) * minor_s) * u.px_per_sec;
+                if (p.y >= TRACKS_Y - 12.0f && d_maj < 0.75f) {
+                    col = blend_over(col, u.border_strong);
+                } else if (p.y >= TRACKS_Y - 6.0f && d_min < 0.65f) {
+                    col = blend_over(col, u.border_subtle);
+                }
+            }
+        }
+        if (fabs(p.y - RULER_Y) < 0.8f || fabs(p.y - (TRACKS_Y - 0.6f)) < 0.8f) {
+            col = blend_over(col, u.border_strong);
+        }
+        if (fabs(p.x - VIEW_X) < 0.8f) col = blend_over(col, u.border_strong);
+    }
+
+    // ZONE D: MULTI-TRACK SEQUENCER BODY (y: 236..692)
+    else if (p.y < BOT_BAR_Y) {
+        uint vis = min(u.track_count, 6u);
+        int hit_ti = -1;
+        for (uint ti = 0u; ti < vis; ++ti) {
+            if (p.y >= tracks[ti].y && p.y < tracks[ti].y + tracks[ti].h) {
+                hit_ti = int(ti);
+                break;
+            }
+        }
+
+        if (hit_ti >= 0) {
+            GpuTrack tr = tracks[hit_ti];
+            float4 tr_col = unpack_rgba(tr.color_rgba);
+            bool muted = (tr.flags & 1u) != 0u;
+            bool solo = (tr.flags & 2u) != 0u;
+            bool locked = (tr.flags & 4u) != 0u;
+            bool expanded = (tr.flags & 8u) != 0u;
+            bool audible = (tr.flags & 16u) != 0u;
+            bool sel_tr = (tr.flags & 32u) != 0u;
+
+            if (p.x < VIEW_X) {
+                col = sel_tr ? mix(u.bg_header.rgb, u.bg_elevated.rgb, 0.45f) : u.bg_header.rgb;
+                if (hit_ti == u.hover_track) col = mix(col, u.bg_elevated.rgb, 0.25f);
+                if (p.x < 5.0f) {
+                    col = audible ? tr_col.rgb : mix(u.bg_header.rgb, tr_col.rgb, 0.28f);
+                }
+                float by_btn = tr.y + tr.h - 16.0f;
+                float bx_arr[4] = { 129.0f, 159.0f, 189.0f, 219.0f };
+                bool on_arr[4] = { muted, solo, locked, expanded };
+                float3 col_arr[4] = { u.mute_amber.rgb, u.solo_cyan.rgb, u.lock_red.rgb, u.accent.rgb };
+                for (int bi = 0; bi < 4; ++bi) {
+                    float d_b = sd_rbox(p, float2(bx_arr[bi], by_btn), float2(11.5f, 9.5f), 4.0f);
+                    float3 bg_b = on_arr[bi] ? col_arr[bi] : u.bg_elevated.rgb;
+                    col = blend_over(col, float4(bg_b, (on_arr[bi] ? 0.92f : 0.85f) * aa_fill(d_b, aa)));
+                    col = blend_over(col, float4(u.border_subtle.rgb, u.border_subtle.a * aa_stroke(d_b, 0.5f, aa)));
+                }
+            } else {
+                col = ((hit_ti & 1) == 0) ? u.bg_lane_a.rgb : u.bg_lane_b.rgb;
+                if (expanded) {
+                    col = u.is_light != 0u ? float3(0.96f, 0.97f, 1.0f) : float3(0.07f, 0.095f, 0.145f);
+                }
+
+                float step_s = (u.px_per_sec >= 140.0f) ? 0.5f : ((u.px_per_sec >= 70.0f) ? 1.0f : 2.0f);
+                float t_pix = x_to_time(u, p.x);
+                if (t_pix >= 0.0f && t_pix <= u.duration_s) {
+                    float d_maj = fabs(t_pix - round(t_pix / step_s) * step_s) * u.px_per_sec;
+                    if (d_maj < 0.65f) {
+                        col = blend_over(col, float4(u.border_subtle.rgb, 0.72f * u.border_subtle.a));
+                    }
+                }
+
+                if (u.loop_enabled != 0u && t_pix >= u.loop_in_s && t_pix <= u.loop_out_s) {
+                    col = blend_over(col, float4(u.loop_cyan.rgb, u.is_light != 0u ? 0.055f : 0.05f));
+                }
+
+                if (expanded) {
+                    for (int gi = 0; gi <= 4; ++gi) {
+                        float gy = curve_val_to_y(tr.y, tr.h, float(gi) * 0.25f);
+                        if (fabs(p.y - gy) < 0.55f) {
+                            col = blend_over(col, float4(u.border_subtle.rgb, (gi == 2 ? 1.15f : 0.65f) * u.border_subtle.a));
+                        }
+                    }
+
+                    float fu = clamp((p.x - VIEW_X) / VIEW_W, 0.0f, 1.0f) * 511.0f;
+                    uint i0 = min(uint(fu), 510u);
+                    float ft = fu - float(i0);
+                    float v_c = mix(curve_lut[i0], curve_lut[i0 + 1u], ft);
+                    float cy_c = curve_val_to_y(tr.y, tr.h, v_c);
+                    float v_l = curve_lut[(i0 > 0u) ? (i0 - 1u) : 0u];
+                    float v_r = curve_lut[min(i0 + 2u, 511u)];
+                    float slope = (curve_val_to_y(tr.y, tr.h, v_r) - curve_val_to_y(tr.y, tr.h, v_l)) / (2.0f * (VIEW_W / 511.0f));
+                    float dist_curve = fabs(p.y - cy_c) / sqrt(1.0f + slope * slope);
+
+                    float y_base = curve_val_to_y(tr.y, tr.h, 0.0f);
+                    if (p.y > cy_c && p.y <= y_base) {
+                        float depth = clamp((y_base - p.y) / max(1.0f, y_base - cy_c), 0.0f, 1.0f);
+                        col = blend_over(col, float4(tr_col.rgb, (0.04f + 0.16f * depth) * (audible ? 1.0f : 0.3f)));
+                    }
+
+                    col = blend_over(col, float4(tr_col.rgb, (audible ? 0.30f : 0.10f) * exp(-dist_curve * 0.35f)));
+                    col = blend_over(col, float4(tr_col.rgb, (audible ? 0.98f : 0.45f) * aa_fill(dist_curve - 1.65f, aa)));
+
+                    if (u.selected_kf >= 0 && uint(u.selected_kf) < u.kf_count) {
+                        GpuKeyframe sk = kfs[u.selected_kf];
+                        if ((sk.flags & 2u) != 0u && sk.track_id == tr.id) {
+                            int nxt = -1;
+                            float nxt_t = 1e9f;
+                            uint nk = min(u.kf_count, TL_MAX_KFS);
+                            for (uint ki = 0u; ki < nk; ++ki) {
+                                GpuKeyframe ck = kfs[ki];
+                                if ((ck.flags & 2u) != 0u && ck.track_id == tr.id && ck.time_s > sk.time_s && ck.time_s < nxt_t) {
+                                    nxt_t = ck.time_s;
+                                    nxt = int(ki);
+                                }
+                            }
+                            if (nxt >= 0) {
+                                GpuKeyframe nk_s = kfs[nxt];
+                                float2 p0 = float2(time_to_x(u, sk.time_s), curve_val_to_y(tr.y, tr.h, sk.value));
+                                float2 p1 = float2(time_to_x(u, nk_s.time_s), curve_val_to_y(tr.y, tr.h, nk_s.value));
+                                float2 h1 = float2(p0.x + (p1.x - p0.x) * sk.c1x, p0.y + (p1.y - p0.y) * sk.c1y);
+                                float2 h2 = float2(p0.x + (p1.x - p0.x) * sk.c2x, p0.y + (p1.y - p0.y) * sk.c2y);
+
+                                float d_l1 = sd_seg(p, p0, h1);
+                                float d_l2 = sd_seg(p, p1, h2);
+                                float dash = step(0.0f, sin((p.x + p.y) * 0.75f));
+                                col = blend_over(col, float4(u.mute_amber.rgb, (0.45f + 0.45f * dash) * aa_fill(d_l1 - 0.85f, aa)));
+                                col = blend_over(col, float4(u.loop_cyan.rgb, (0.45f + 0.45f * dash) * aa_fill(d_l2 - 0.85f, aa)));
+
+                                float dh1 = length(p - h1);
+                                float dh2 = length(p - h2);
+                                col = blend_over(col, float4(u.mute_amber.rgb, 0.35f * exp(-dh1 * 0.25f)));
+                                col = blend_over(col, float4(u.mute_amber.rgb, aa_fill(dh1 - 5.2f, aa)));
+                                col = blend_over(col, float4(1.0f, 1.0f, 1.0f, aa_fill(dh1 - 2.2f, aa)));
+
+                                col = blend_over(col, float4(u.loop_cyan.rgb, 0.35f * exp(-dh2 * 0.25f)));
+                                col = blend_over(col, float4(u.loop_cyan.rgb, aa_fill(dh2 - 5.2f, aa)));
+                                col = blend_over(col, float4(1.0f, 1.0f, 1.0f, aa_fill(dh2 - 2.2f, aa)));
+                            }
+                        }
+                    }
+
+                    uint nk = min(u.kf_count, TL_MAX_KFS);
+                    for (uint ki = 0u; ki < nk; ++ki) {
+                        GpuKeyframe kf = kfs[ki];
+                        if ((kf.flags & 2u) == 0u || kf.track_id != tr.id) continue;
+                        float2 kp = float2(time_to_x(u, kf.time_s), curve_val_to_y(tr.y, tr.h, kf.value));
+                        if (fabs(p.x - kp.x) > 18.0f || fabs(p.y - kp.y) > 18.0f) continue;
+                        bool is_sel = (kf.flags & 1u) != 0u;
+                        float rad = is_sel ? 8.2f : 6.2f;
+                        float dd = sd_diamond(p, kp, rad);
+                        float3 kc = is_sel ? u.mute_amber.rgb : tr_col.rgb;
+                        col = blend_over(col, float4(kc, (is_sel ? 0.45f : 0.24f) * exp(-max(0.0f, dd) * 0.32f)));
+                        col = blend_over(col, float4(kc, aa_fill(dd, aa)));
+                        col = blend_over(col, float4(1.0f, 1.0f, 1.0f, aa_stroke(dd, 0.7f, aa)));
+                    }
+                } else {
+                    uint nc = min(u.clip_count, TL_MAX_CLIPS);
+                    float pad_y = 6.0f;
+                    float clip_y0 = tr.y + pad_y;
+                    float clip_h = max(18.0f, tr.h - pad_y * 2.0f);
+                    float clip_yc = clip_y0 + clip_h * 0.5f;
+
+                    for (uint ci = 0u; ci < nc; ++ci) {
+                        GpuClip cl = clips[ci];
+                        if ((cl.flags & 2u) == 0u || cl.track_id != tr.id) continue;
+                        float cx0 = time_to_x(u, cl.start_s);
+                        float cx1 = time_to_x(u, cl.start_s + cl.duration_s);
+                        if (p.x < cx0 - 3.0f || p.x > cx1 + 3.0f) continue;
+                        float cw = max(8.0f, cx1 - cx0);
+                        float2 ctr = float2(0.5f * (cx0 + cx1), clip_yc);
+                        float d_cl = sd_rbox(p, ctr, float2(cw * 0.5f, clip_h * 0.5f), 6.0f);
+                        if (d_cl > 3.0f) continue;
+
+                        float4 cc = unpack_rgba(cl.color_rgba);
+                        bool sel_c = (cl.flags & 1u) != 0u;
+                        float dim = audible ? 1.0f : 0.32f;
+
+                        float grad_t = clamp((p.y - clip_y0) / clip_h, 0.0f, 1.0f);
+                        float3 body_col = mix(
+                            mix(u.bg_elevated.rgb, cc.rgb, u.is_light != 0u ? 0.24f : 0.30f),
+                            mix(u.bg_panel.rgb, cc.rgb, u.is_light != 0u ? 0.14f : 0.18f),
+                            grad_t
+                        );
+                        col = blend_over(col, float4(body_col, (0.94f * dim) * aa_fill(d_cl, aa)));
+
+                        if (d_cl < 0.0f) {
+                            if (p.y < clip_y0 + 3.8f) {
+                                col = blend_over(col, float4(cc.rgb, 0.92f * dim));
+                            }
+                            if (p.x - cx0 < 4.5f || cx1 - p.x < 4.5f) {
+                                col = blend_over(col, float4(1.0f, 1.0f, 1.0f, (sel_c ? 0.34f : 0.16f) * dim));
+                            }
+
+                            float local_u = clamp((p.x - cx0) / cw, 0.0f, 1.0f);
+
+                            if (tr.kind == 0u) {
+                                float cfu = clamp((p.x - VIEW_X) / VIEW_W, 0.0f, 1.0f) * 511.0f;
+                                uint ci0 = min(uint(cfu), 510u);
+                                uint lut_off = (tr.id == 1u) ? 512u : 0u;
+                                float kv = mix(curve_lut[lut_off + ci0], curve_lut[lut_off + ci0 + 1u], cfu - float(ci0));
+                                float ky = clip_y0 + 18.0f + (1.0f - kv) * max(10.0f, clip_h - 24.0f);
+                                float d_sp = fabs(p.y - ky);
+                                if (p.y > ky && p.y < clip_y0 + clip_h - 4.0f) {
+                                    col = blend_over(col, float4(cc.rgb, 0.14f * dim));
+                                }
+                                col = blend_over(col, float4(cc.rgb, 0.92f * dim * aa_fill(d_sp - 1.15f, aa)));
+                            } else if (tr.kind == 1u) {
+                                if (p.y >= clip_y0 + 19.0f && p.y <= clip_y0 + clip_h - 6.0f) {
+                                    float ramp_u = mix(cl.meta_a, cl.meta_b, local_u);
+                                    float3 rc = ramp_eval_rgb(ramp_u);
+                                    col = blend_over(col, float4(rc, 0.88f * dim));
+                                }
+                            } else if (tr.kind == 2u) {
+                                float wy_mid = clip_y0 + clip_h * 0.62f;
+                                float wy_amp = max(6.0f, clip_h * 0.32f);
+                                float bar_x = floor(p.x * 0.3333f) * 3.0f;
+                                float bt = x_to_time(u, bar_x) - cl.start_s;
+                                float env = 0.32f + 0.68f * fabs(sin(bt * cl.meta_b * 3.14159f));
+                                float h1 = fabs(sin(bt * 23.7f + 0.4f)) * 0.65f + fabs(cos(bt * 51.3f)) * 0.35f;
+                                float amp = clamp(cl.meta_a * env * (0.35f + 0.65f * h1), 0.08f, 1.0f) * wy_amp;
+                                float in_bar = step(0.45f, fmod(p.x, 3.0f));
+                                if (fabs(p.y - wy_mid) <= amp && in_bar > 0.5f) {
+                                    col = blend_over(col, float4(cc.rgb, 0.85f * dim));
+                                }
+                                if (fabs(p.y - wy_mid) < 0.5f) {
+                                    col = blend_over(col, float4(1.0f, 1.0f, 1.0f, 0.16f * dim));
+                                }
+                            } else if (tr.kind == 3u) {
+                                float pin_y = clip_y0 + clip_h * 0.66f;
+                                float step_ev = 0.5f;
+                                float local_t = t_pix - cl.start_s;
+                                float nearest_t = round(local_t / step_ev) * step_ev;
+                                float pin_x = time_to_x(u, cl.start_s + nearest_t);
+                                float dd = sd_diamond(p, float2(pin_x, pin_y), 4.8f);
+                                col = blend_over(col, float4(1.0f, 1.0f, 1.0f, 0.88f * dim * aa_fill(dd, aa)));
+                                float dv = fabs(p.x - pin_x);
+                                if (p.y > clip_y0 + 18.0f && p.y < clip_y0 + clip_h - 4.0f) {
+                                    col = blend_over(col, float4(cc.rgb, 0.45f * dim * aa_fill(dv - 0.6f, aa)));
+                                }
+                            } else if (tr.kind == 4u) {
+                                float bar_y = clip_y0 + clip_h - 10.0f;
+                                if (p.y >= bar_y && p.y <= bar_y + 5.0f && p.x >= cx0 + 8.0f && p.x <= cx1 - 8.0f) {
+                                    float frac = (p.x - (cx0 + 8.0f)) / max(4.0f, cw - 16.0f);
+                                    float3 sc = (frac <= cl.meta_b) ? cc.rgb : u.bg_panel.rgb;
+                                    col = blend_over(col, float4(sc, 0.85f * dim));
+                                }
+                            }
+                        }
+
+                        float4 ob = sel_c ? float4(1.0f, 1.0f, 1.0f, 0.92f) : float4(cc.rgb, 0.58f * dim);
+                        float ow = sel_c ? 1.15f : 0.65f;
+                        col = blend_over(col, float4(ob.rgb, ob.a * aa_stroke(d_cl, ow, aa)));
+                    }
+
+                    if (tr.kind == 0u) {
+                        uint nk = min(u.kf_count, TL_MAX_KFS);
+                        for (uint ki = 0u; ki < nk; ++ki) {
+                            GpuKeyframe kf = kfs[ki];
+                            if ((kf.flags & 2u) == 0u || kf.track_id != tr.id) continue;
+                            float kx = time_to_x(u, kf.time_s);
+                            float ky = clip_y0 + 18.0f + (1.0f - kf.value) * max(10.0f, clip_h - 24.0f);
+                            if (fabs(p.x - kx) > 8.0f || fabs(p.y - ky) > 8.0f) continue;
+                            bool is_sel = (kf.flags & 1u) != 0u;
+                            float dd = sd_diamond(p, float2(kx, ky), is_sel ? 5.2f : 3.8f);
+                            float3 kc = is_sel ? u.mute_amber.rgb : float3(1.0f, 1.0f, 1.0f);
+                            col = blend_over(col, float4(kc, 0.95f * aa_fill(dd, aa)));
+                        }
+                    }
+                }
+            }
+
+            if (fabs(p.y - (tr.y + tr.h - 0.5f)) < 0.65f) {
+                col = blend_over(col, u.border_subtle);
+            }
+        }
+        if (fabs(p.x - VIEW_X) < 0.8f) col = blend_over(col, u.border_strong);
+    }
+
+    // ZONE E: BOTTOM STATUS BAR (y: 692..720)
+    else {
+        col = u.bg_panel.rgb;
+        if (p.y < BOT_BAR_Y + 1.0f) col = blend_over(col, u.border_strong);
+    }
+
+    if (tg_cnt > 0u) {
+        col = render_tile_text(col, p, inv_s, 0u, tg_cnt, tg_list, spans, text_bytes, sdf_atlas);
+    }
+
+    // OVERLAY: GLOWING PLAYHEAD NEEDLE & RULER CAP
+    if (p.y >= RULER_Y && p.y < BOT_BAR_Y && p.x >= VIEW_X) {
+        float ph_x = time_to_x(u, u.playhead_s);
+        float dx = fabs(p.x - ph_x);
+        if (dx < 16.0f) {
+            col = blend_over(col, float4(u.playhead_col.rgb, 0.24f * exp(-dx * 0.42f)));
+            col = blend_over(col, float4(u.playhead_col.rgb, aa_fill(dx - 0.95f, aa)));
+            if (p.y < TRACKS_Y) {
+                float d_cap = sd_diamond(p, float2(ph_x, RULER_Y + 22.0f), 7.5f);
+                col = blend_over(col, float4(u.playhead_col.rgb, aa_fill(d_cap, aa)));
+                col = blend_over(col, float4(1.0f, 1.0f, 1.0f, 0.85f * aa_stroke(d_cap, 0.65f, aa)));
+            }
+            if (u.expanded_track >= 0 && uint(u.expanded_track) < u.track_count) {
+                GpuTrack et = tracks[u.expanded_track];
+                if (p.y >= et.y && p.y < et.y + et.h) {
+                    float ev = u.eval_t0;
+                    if (et.id == 1u) ev = u.eval_t1;
+                    else if (et.id == 2u) ev = u.eval_t2;
+                    float ey = curve_val_to_y(et.y, et.h, ev);
+                    float dr = length(p - float2(ph_x, ey));
+                    col = blend_over(col, float4(u.playhead_col.rgb, aa_fill(dr - 5.2f, aa)));
+                    col = blend_over(col, float4(1.0f, 1.0f, 1.0f, aa_fill(dr - 2.3f, aa)));
+                }
+            }
+        }
+    }
+
+    if (tg_cnt > 0u) {
+        col = render_tile_text(col, p, inv_s, 1u, tg_cnt, tg_list, spans, text_bytes, sdf_atlas);
+    }
+
+    uchar r8 = uchar(clamp(int(col.r * 255.0f + 0.5f), 0, 255));
+    uchar g8 = uchar(clamp(int(col.g * 255.0f + 0.5f), 0, 255));
+    uchar b8 = uchar(clamp(int(col.b * 255.0f + 0.5f), 0, 255));
+    out_bgra[gid.y * u.px_w + gid.x] = uchar4(b8, g8, r8, uchar(255));
+}
+"""

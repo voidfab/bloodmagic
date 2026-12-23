@@ -1,0 +1,852 @@
+namespace bm_overlay
+
+/// Single-pass Apple Silicon Metal Shading Language (MSL) compute renderer for
+/// `bm_overlay` with strict 5-layer Z-stack compositing, analytical drop shadows,
+/// frosted backdrop scrims, collision-placed arrow tooltips, 3-level cascading
+/// context menus, spring slide-over drawer, focus-trapped modal dialog, and
+/// 16x16 threadgroup tile-culled CoreText SDF typography.
+pub const MSL_OVERLAY_SHADER: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+#define OV_ATLAS_W 512u
+#define OV_ATLAS_H 384u
+#define OV_CELL_W 32u
+#define OV_CELL_H 64u
+#define OV_ATLAS_COLS 16u
+#define OV_MAX_SPANS 192u
+#define OV_MAX_MENU_ROWS 24u
+#define OV_TILE_CAP 28u
+
+// ============================================================================
+// SECTION 1: STARTUP JUMP-FLOOD SDF ATLAS BAKER (512 x 384)
+// ============================================================================
+
+struct OvJfaParams {
+    uint width;
+    uint height;
+    uint step;
+    float max_dist;
+};
+
+static inline float ov_alpha_at(device const uchar *alpha_in, int x, int y, int w, int h) {
+    int cx = clamp(x, 0, w - 1);
+    int cy = clamp(y, 0, h - 1);
+    return float(alpha_in[uint(cy) * uint(w) + uint(cx)]) / 255.0f;
+}
+
+kernel void ov_jfa_seed(
+    device const uchar *alpha_in [[buffer(0)]],
+    device short4 *jfa_out [[buffer(1)]],
+    constant OvJfaParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    int w = int(p.width);
+    int h = int(p.height);
+    int x = int(gid.x);
+    int y = int(gid.y);
+    uint idx = gid.y * p.width + gid.x;
+
+    float c = ov_alpha_at(alpha_in, x, y, w, h);
+    bool inside = (c >= 0.5f);
+    bool near_edge = false;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            float n = ov_alpha_at(alpha_in, x + dx, y + dy, w, h);
+            if ((n >= 0.5f) != inside) near_edge = true;
+        }
+    }
+    short sx = short(x);
+    short sy = short(y);
+    short inf = short(-30000);
+    short2 out_seed = (!inside && near_edge) ? short2(sx, sy) : short2(inf, inf);
+    short2 in_seed  = (inside && near_edge)  ? short2(sx, sy) : short2(inf, inf);
+    jfa_out[idx] = short4(out_seed.x, out_seed.y, in_seed.x, in_seed.y);
+}
+
+kernel void ov_jfa_step(
+    device const short4 *jfa_in [[buffer(0)]],
+    device short4 *jfa_out [[buffer(1)]],
+    constant OvJfaParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    int w = int(p.width);
+    int h = int(p.height);
+    int x = int(gid.x);
+    int y = int(gid.y);
+    int step = int(p.step);
+    uint idx = gid.y * p.width + gid.x;
+
+    short4 best = jfa_in[idx];
+    float best_d0 = 1e20f;
+    float best_d1 = 1e20f;
+    if (best.x > -20000) {
+        float2 d = float2(float(best.x - x), float(best.y - y));
+        best_d0 = dot(d, d);
+    }
+    if (best.z > -20000) {
+        float2 d = float2(float(best.z - x), float(best.w - y));
+        best_d1 = dot(d, d);
+    }
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        int ny = y + dy * step;
+        if (ny < 0 || ny >= h) continue;
+        for (int dx = -1; dx <= 1; ++dx) {
+            int nx = x + dx * step;
+            if (nx < 0 || nx >= w) continue;
+            short4 cand = jfa_in[uint(ny) * p.width + uint(nx)];
+            if (cand.x > -20000) {
+                float2 d = float2(float(cand.x - x), float(cand.y - y));
+                float dd = dot(d, d);
+                if (dd < best_d0) { best_d0 = dd; best.xy = cand.xy; }
+            }
+            if (cand.z > -20000) {
+                float2 d = float2(float(cand.z - x), float(cand.w - y));
+                float dd = dot(d, d);
+                if (dd < best_d1) { best_d1 = dd; best.zw = cand.zw; }
+            }
+        }
+    }
+    jfa_out[idx] = best;
+}
+
+kernel void ov_jfa_pack(
+    device const uchar *alpha_in [[buffer(0)]],
+    device const short4 *jfa_in [[buffer(1)]],
+    device uchar *sdf_out [[buffer(2)]],
+    constant OvJfaParams &p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    int x = int(gid.x);
+    int y = int(gid.y);
+    uint idx = gid.y * p.width + gid.x;
+
+    float a = float(alpha_in[idx]) / 255.0f;
+    bool inside = (a >= 0.5f);
+    short4 s = jfa_in[idx];
+    float dist = p.max_dist;
+    if (inside) {
+        if (s.x > -20000) {
+            float2 d = float2(float(s.x - x), float(s.y - y));
+            dist = length(d) - (a - 0.5f);
+        }
+        float enc = clamp(0.5f + dist / (2.0f * p.max_dist), 0.0f, 1.0f);
+        sdf_out[idx] = uchar(clamp(int(enc * 255.0f + 0.5f), 0, 255));
+    } else {
+        if (s.z > -20000) {
+            float2 d = float2(float(s.z - x), float(s.w - y));
+            dist = length(d) - (0.5f - a);
+        }
+        float enc = clamp(0.5f - dist / (2.0f * p.max_dist), 0.0f, 1.0f);
+        sdf_out[idx] = uchar(clamp(int(enc * 255.0f + 0.5f), 0, 255));
+    }
+}
+
+// ============================================================================
+// SECTION 2: DATA STRUCTURES & SDF PRIMITIVES
+// ============================================================================
+
+struct OverlayUniforms {
+    uint px_w;
+    uint px_h;
+    float scale;
+    float time_s;
+
+    uint theme_id;
+    uint top_layer;
+    uint focus_id;
+    uint trap_depth;
+
+    uint selected_node;
+    uint menu_depth;
+    uint drawer_open;
+    uint drawer_tab;
+
+    uint drawer_toggles;
+    uint modal_open;
+    uint modal_kind;
+    uint tooltip_vis;
+
+    uint tooltip_side;
+    uint tooltip_flipped;
+    uint span_count;
+    uint menu_row_count;
+
+    float drawer_anim;
+    float drawer_scrim;
+    float modal_scale;
+    float modal_scrim;
+
+    float tooltip_opacity;
+    float tooltip_arrow_off;
+    float pointer_x;
+    float pointer_y;
+
+    float4 tooltip_rect;
+    float4 drawer_rect;
+    float4 modal_rect;
+    float4 menu_rect0;
+    float4 menu_rect1;
+    float4 menu_rect2;
+
+    float4 menu_anims;
+    int4 menu_hovered;
+
+    float4 canvas_bg;
+    float4 surface_bg;
+    float4 elevated_bg;
+    float4 menu_bg;
+
+    float4 drawer_bg;
+    float4 modal_bg;
+    float4 tooltip_bg;
+    float4 scrim_rgba;
+
+    float4 border_subtle;
+    float4 border_strong;
+    float4 accent;
+    float4 accent_soft;
+
+    float4 danger;
+    float4 danger_soft;
+    float4 success;
+    float4 focus_ring;
+
+    float4 params; // shadow_alpha, glass_tint, last_gpu_ms, demo_mode
+};
+
+struct MenuRowGpu {
+    float4 rect;
+    uint level;
+    uint kind;   // 0=Action, 1=Checkable, 2=Submenu, 3=Divider
+    uint flags;  // bit0=hovered, bit1=checked, bit2=disabled, bit3=danger
+    uint icon_id;
+};
+
+struct TextSpan {
+    float4 box;       // x, y, char_w, char_h
+    uint start;
+    uint len;
+    uint color_rgba;
+    uint layer_flags; // bits 0..2 = layer (0..4), bit 3 = bold
+};
+
+static inline float sd_rrect(float2 p, float4 rect, float r) {
+    float2 center = rect.xy + rect.zw * 0.5f;
+    float2 half_sz = max(rect.zw * 0.5f - float2(r), float2(0.0f));
+    float2 q = abs(p - center) - half_sz;
+    return length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - r;
+}
+
+static inline float sd_seg(float2 p, float2 a, float2 b) {
+    float2 pa = p - a;
+    float2 ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6f), 0.0f, 1.0f);
+    return length(pa - ba * h);
+}
+
+static inline float sd_tri(float2 p, float2 p0, float2 p1, float2 p2) {
+    float2 e0 = p1 - p0, e1 = p2 - p1, e2 = p0 - p2;
+    float2 v0 = p - p0, v1 = p - p1, v2 = p - p2;
+    float2 pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 1e-6f), 0.0f, 1.0f);
+    float2 pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 1e-6f), 0.0f, 1.0f);
+    float2 pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 1e-6f), 0.0f, 1.0f);
+    float s = sign(e0.x * e2.y - e0.y * e2.x);
+    float2 d = min(min(float2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x)),
+                       float2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x))),
+                       float2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x)));
+    return -sqrt(d.x) * sign(d.y);
+}
+
+static inline float4 unpack_rgba(uint packed) {
+    return float4(
+        float((packed >> 24u) & 255u) / 255.0f,
+        float((packed >> 16u) & 255u) / 255.0f,
+        float((packed >> 8u)  & 255u) / 255.0f,
+        float(packed & 255u) / 255.0f
+    );
+}
+
+static inline float sample_sdf_bilinear(device const uchar *atlas, float u, float v) {
+    float x = clamp(u, 0.0f, float(OV_ATLAS_W - 1u));
+    float y = clamp(v, 0.0f, float(OV_ATLAS_H - 1u));
+    uint x0 = uint(x);
+    uint y0 = uint(y);
+    uint x1 = min(x0 + 1u, OV_ATLAS_W - 1u);
+    uint y1 = min(y0 + 1u, OV_ATLAS_H - 1u);
+    float fx = x - float(x0);
+    float fy = y - float(y0);
+    float s00 = float(atlas[y0 * OV_ATLAS_W + x0]) / 255.0f;
+    float s10 = float(atlas[y0 * OV_ATLAS_W + x1]) / 255.0f;
+    float s01 = float(atlas[y1 * OV_ATLAS_W + x0]) / 255.0f;
+    float s11 = float(atlas[y1 * OV_ATLAS_W + x1]) / 255.0f;
+    return mix(mix(s00, s10, fx), mix(s01, s11, fx), fy);
+}
+
+static inline float3 draw_shadowed_panel(
+    float3 col,
+    float2 p,
+    float4 rect,
+    float radius,
+    float4 fill,
+    float4 border,
+    float shadow_alpha,
+    float shadow_blur,
+    float shadow_y,
+    float glass_tint,
+    float aa
+) {
+    // Soft elevation shadow
+    float d_sh = sd_rrect(p - float2(0.0f, shadow_y), rect, radius);
+    if (d_sh < shadow_blur * 2.4f) {
+        float sh = exp(-max(d_sh, 0.0f) * max(d_sh, 0.0f) / max(shadow_blur * shadow_blur * 0.55f, 1.0f));
+        float sh_a = clamp(sh * shadow_alpha, 0.0f, 0.82f);
+        col = mix(col, float3(0.01f, 0.015f, 0.025f), sh_a);
+    }
+
+    float d = sd_rrect(p, rect, radius);
+    if (d < 2.0f) {
+        float fill_cov = smoothstep(aa, -aa, d);
+        float3 panel_rgb = fill.rgb;
+        if (glass_tint > 0.01f) {
+            float top_grad = clamp(1.0f - (p.y - rect.y) / max(rect.w, 1.0f), 0.0f, 1.0f);
+            panel_rgb += float3(0.14f, 0.22f, 0.34f) * (top_grad * top_grad * glass_tint);
+        }
+        col = mix(col, panel_rgb, fill_cov * fill.a);
+
+        // Crisp 1px border + top inner specular rim for glass
+        float b_cov = smoothstep(aa, -aa, abs(d + 0.5f) - 0.5f);
+        col = mix(col, border.rgb, b_cov * border.a);
+        if (glass_tint > 0.08f && d < 0.0f && p.y - rect.y < 1.6f) {
+            col = mix(col, float3(0.85f, 0.94f, 1.0f), 0.22f * glass_tint * fill_cov);
+        }
+    }
+    return col;
+}
+
+static inline float3 draw_focus_ring(float3 col, float2 p, float4 rect, float radius, float4 ring_col, float aa) {
+    float d = sd_rrect(p, float4(rect.x - 2.0f, rect.y - 2.0f, rect.z + 4.0f, rect.w + 4.0f), radius + 2.0f);
+    float ring = smoothstep(aa, -aa, abs(d) - 1.15f);
+    float glow = exp(-abs(d) * 0.45f) * 0.25f;
+    col = mix(col, ring_col.rgb, clamp(glow, 0.0f, 0.35f));
+    col = mix(col, ring_col.rgb, ring * ring_col.a);
+    return col;
+}
+
+static inline float3 composite_text_layer(
+    float3 col,
+    float2 p,
+    uint target_layer,
+    float aa,
+    uint tile_cnt,
+    threadgroup const ushort *tile_spans,
+    device const TextSpan *spans,
+    device const uchar *text_buf,
+    device const uchar *sdf_atlas
+) {
+    for (uint ti = 0u; ti < tile_cnt; ++ti) {
+        TextSpan sp = spans[tile_spans[ti]];
+        uint layer = sp.layer_flags & 7u;
+        if (layer != target_layer) continue;
+
+        float x0 = sp.box.x;
+        float y0 = sp.box.y;
+        float cw = sp.box.z;
+        float ch = sp.box.w;
+        float x1 = x0 + float(sp.len) * cw;
+        if (p.x < x0 - 1.0f || p.x >= x1 + 1.0f || p.y < y0 - 1.0f || p.y >= y0 + ch + 1.0f) {
+            continue;
+        }
+        int ci = int(floor((p.x - x0) / cw));
+        if (ci < 0 || uint(ci) >= sp.len) continue;
+        uchar byte_ch = text_buf[sp.start + uint(ci)];
+        if (byte_ch <= 32u || byte_ch >= 127u) continue;
+
+        uint gi = uint(byte_ch) - 32u;
+        uint gx = gi % OV_ATLAS_COLS;
+        uint gy = gi / OV_ATLAS_COLS;
+        float lx = (p.x - (x0 + float(ci) * cw)) / cw;
+        float ly = (p.y - y0) / ch;
+        float u = float(gx * OV_CELL_W) + clamp(lx, 0.0f, 1.0f) * float(OV_CELL_W - 1u);
+        float v = float(gy * OV_CELL_H) + clamp(ly, 0.0f, 1.0f) * float(OV_CELL_H - 1u);
+        float sdf = sample_sdf_bilinear(sdf_atlas, u, v);
+        bool bold = (sp.layer_flags & 8u) != 0u;
+        float edge = bold ? 0.455f : 0.488f;
+        float w = clamp(0.085f * aa * (16.0f / max(ch, 8.0f)), 0.025f, 0.14f);
+        float cov = smoothstep(edge - w, edge + w, sdf);
+        if (cov > 0.002f) {
+            float4 tc = unpack_rgba(sp.color_rgba);
+            col = mix(col, tc.rgb, cov * tc.a);
+        }
+    }
+    return col;
+}
+
+static inline float3 draw_menu_icon(float3 col, float2 p, float2 c, uint icon_id, float4 ic_col, float aa) {
+    float d = 1e6f;
+    if (icon_id == 1u) { // Duplicate (two offset squares)
+        float d1 = abs(sd_rrect(p, float4(c.x - 5.0f, c.y - 5.0f, 7.0f, 7.0f), 1.5f)) - 0.65f;
+        float d2 = abs(sd_rrect(p, float4(c.x - 1.5f, c.y - 1.5f, 7.0f, 7.0f), 1.5f)) - 0.65f;
+        d = min(d1, d2);
+    } else if (icon_id == 2u) { // Copy (clipboard)
+        d = abs(sd_rrect(p, float4(c.x - 4.5f, c.y - 5.5f, 9.0f, 11.0f), 1.8f)) - 0.65f;
+    } else if (icon_id == 3u) { // Transform (diamond / axes)
+        float d1 = sd_seg(p, c + float2(-5.0f, 0.0f), c + float2(5.0f, 0.0f)) - 0.65f;
+        float d2 = sd_seg(p, c + float2(0.0f, -5.0f), c + float2(0.0f, 5.0f)) - 0.65f;
+        d = min(d1, d2);
+    } else if (icon_id == 4u) { // Export (up-right arrow)
+        float d1 = sd_seg(p, c + float2(-4.0f, 4.0f), c + float2(4.0f, -4.0f)) - 0.7f;
+        float d2 = sd_seg(p, c + float2(0.0f, -4.0f), c + float2(4.0f, -4.0f)) - 0.7f;
+        float d3 = sd_seg(p, c + float2(4.0f, -4.0f), c + float2(4.0f, 0.0f)) - 0.7f;
+        d = min(d1, min(d2, d3));
+    } else if (icon_id == 8u) { // Danger trash / X
+        float d1 = sd_seg(p, c + float2(-4.0f, -4.0f), c + float2(4.0f, 4.0f)) - 0.8f;
+        float d2 = sd_seg(p, c + float2(4.0f, -4.0f), c + float2(-4.0f, 4.0f)) - 0.8f;
+        d = min(d1, d2);
+    } else {
+        d = abs(length(p - c) - 4.0f) - 0.7f;
+    }
+    float cov = smoothstep(aa, -aa, d);
+    return mix(col, ic_col.rgb, cov * ic_col.a);
+}
+
+// ============================================================================
+// SECTION 3: MAIN SINGLE-PASS COMPUTE RENDERER (16x16 TILE CULLED)
+// ============================================================================
+
+kernel void ov_render(
+    constant OverlayUniforms &u [[buffer(0)]],
+    device const MenuRowGpu *menu_rows [[buffer(1)]],
+    device const TextSpan *spans [[buffer(2)]],
+    device const uchar *text_buf [[buffer(3)]],
+    device const uchar *sdf_atlas [[buffer(4)]],
+    device uchar4 *out_bgra [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid_flat [[thread_index_in_threadgroup]]
+) {
+    // 16x16 threadgroup tile culling for SDF text spans
+    threadgroup ushort tile_spans[OV_TILE_CAP];
+    threadgroup atomic_uint tile_count;
+    if (tid_flat == 0u) {
+        atomic_store_explicit(&tile_count, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv_scale = 1.0f / max(u.scale, 1.0f);
+    float tile_x0 = float(tgid.x * 16u) * inv_scale - 2.0f;
+    float tile_y0 = float(tgid.y * 16u) * inv_scale - 2.0f;
+    float tile_x1 = float((tgid.x + 1u) * 16u) * inv_scale + 2.0f;
+    float tile_y1 = float((tgid.y + 1u) * 16u) * inv_scale + 2.0f;
+
+    uint n_spans = min(u.span_count, OV_MAX_SPANS);
+    if (tid_flat < n_spans) {
+        TextSpan sp = spans[tid_flat];
+        float sx0 = sp.box.x;
+        float sy0 = sp.box.y;
+        float sx1 = sx0 + float(sp.len) * sp.box.z;
+        float sy1 = sy0 + sp.box.w;
+        if (sx1 >= tile_x0 && sx0 <= tile_x1 && sy1 >= tile_y0 && sy0 <= tile_y1) {
+            uint slot = atomic_fetch_add_explicit(&tile_count, 1u, memory_order_relaxed);
+            if (slot < OV_TILE_CAP) {
+                tile_spans[slot] = ushort(tid_flat);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint tcnt = min(atomic_load_explicit(&tile_count, memory_order_relaxed), OV_TILE_CAP);
+
+    if (gid.x >= u.px_w || gid.y >= u.px_h) return;
+
+    float2 p = (float2(gid) + 0.5f) * inv_scale;
+    float aa = 0.85f * inv_scale;
+    float glass_tint = u.params.y;
+    float sh_alpha = u.params.x;
+
+    // ------------------------------------------------------------------------
+    // LAYER 0: DESIGN CANVAS BACKDROP, ARTBOARD CARDS, TOOLBAR & STATUS BAR
+    // ------------------------------------------------------------------------
+    float3 col = u.canvas_bg.rgb;
+
+    // Subtle radial studio vignette + dot grid inside canvas area
+    if (p.y >= 48.0f && p.y <= 692.0f) {
+        float2 vc = (p - float2(640.0f, 370.0f)) / float2(720.0f, 420.0f);
+        float glow = exp(-dot(vc, vc) * 1.4f);
+        float3 tint_glow = (u.theme_id == 1u) ? float3(-0.015f, -0.010f, 0.0f) : u.accent.rgb * 0.055f;
+        col += tint_glow * glow;
+
+        // Crisp 24px engineering dot grid
+        float2 gmod = fmod(p + float2(12.0f, 12.0f), 24.0f) - 12.0f;
+        float dot_d = length(gmod) - 1.05f;
+        float dot_cov = smoothstep(aa, -aa, dot_d);
+        float3 dot_col = (u.theme_id == 1u) ? float3(0.76f, 0.80f, 0.86f) : float3(0.24f, 0.30f, 0.40f);
+        col = mix(col, dot_col, dot_cov * 0.42f);
+    }
+
+    // Artboard Card A (Hero Design Component — left)
+    float4 card_a = float4(72.0f, 114.0f, 388.0f, 252.0f);
+    col = draw_shadowed_panel(col, p, card_a, 14.0f, u.surface_bg, u.selected_node == 1u ? u.accent : u.border_subtle, sh_alpha * 0.45f, 14.0f, 6.0f, glass_tint * 0.5f, aa);
+    // Gradient hero preview banner inside Card A
+    float4 hero_box = float4(90.0f, 166.0f, 352.0f, 108.0f);
+    float d_hero = sd_rrect(p, hero_box, 10.0f);
+    if (d_hero < 1.5f) {
+        float hcov = smoothstep(aa, -aa, d_hero);
+        float gx = clamp((p.x - hero_box.x) / hero_box.z, 0.0f, 1.0f);
+        float gy = clamp((p.y - hero_box.y) / hero_box.w, 0.0f, 1.0f);
+        float3 g1 = mix(u.accent.rgb, float3(0.45f, 0.32f, 0.96f), gx);
+        float3 g2 = mix(g1, float3(0.10f, 0.78f, 0.74f), gy * 0.65f);
+        // Subtle diagonal sheen lines
+        float wave = 0.5f + 0.5f * sin((gx * 9.0f - gy * 5.0f) + u.time_s * 1.1f);
+        g2 += float3(0.06f) * wave;
+        col = mix(col, g2, hcov);
+    }
+    // Mini token swatches inside Card A footer
+    for (uint sw = 0u; sw < 4u; ++sw) {
+        float4 sw_r = float4(90.0f + float(sw) * 88.0f, 294.0f, 78.0f, 52.0f);
+        col = draw_shadowed_panel(col, p, sw_r, 8.0f, u.elevated_bg, u.border_subtle, 0.0f, 1.0f, 0.0f, 0.0f, aa);
+        float4 dot_r = float4(sw_r.x + 10.0f, sw_r.y + 10.0f, 16.0f, 16.0f);
+        float dd = sd_rrect(p, dot_r, 4.0f);
+        float4 sc = (sw == 0u) ? u.accent : ((sw == 1u) ? u.success : ((sw == 2u) ? float4(0.65f, 0.45f, 0.98f, 1.0f) : u.danger));
+        col = mix(col, sc.rgb, smoothstep(aa, -aa, dd));
+    }
+
+    // Artboard Card B (Z-Stack & Collision Telemetry — middle)
+    float4 card_b = float4(492.0f, 114.0f, 368.0f, 252.0f);
+    col = draw_shadowed_panel(col, p, card_b, 14.0f, u.surface_bg, u.selected_node == 2u ? u.accent : u.border_subtle, sh_alpha * 0.45f, 14.0f, 6.0f, glass_tint * 0.5f, aa);
+    // Z-order stack visualization pills inside Card B
+    for (uint z = 0u; z < 4u; ++z) {
+        float4 zr = float4(512.0f, 168.0f + float(z) * 44.0f, 328.0f, 34.0f);
+        bool z_active = (z == 0u && u.modal_open != 0u) ||
+                        (z == 1u && u.menu_depth > 0u) ||
+                        (z == 2u && u.drawer_open != 0u) ||
+                        (z == 3u && u.tooltip_vis != 0u);
+        float4 zfill = z_active ? u.accent_soft : u.elevated_bg;
+        float4 zbord = z_active ? u.accent : u.border_subtle;
+        col = draw_shadowed_panel(col, p, zr, 8.0f, zfill, zbord, 0.0f, 1.0f, 0.0f, 0.0f, aa);
+        float4 led = float4(zr.x + 12.0f, zr.y + 12.0f, 10.0f, 10.0f);
+        float ld = sd_rrect(p, led, 5.0f);
+        float3 led_c = z_active ? u.success.rgb : u.border_strong.rgb;
+        col = mix(col, led_c, smoothstep(aa, -aa, ld));
+    }
+
+    // Bottom Canvas Card C (Interactive Placement Sandbox & Keyboard Map)
+    float4 card_c = float4(72.0f, 396.0f, 788.0f, 256.0f);
+    col = draw_shadowed_panel(col, p, card_c, 14.0f, u.surface_bg, u.border_subtle, sh_alpha * 0.40f, 14.0f, 6.0f, glass_tint * 0.4f, aa);
+    // Dashed viewport safe-margin preview box inside Card C
+    float4 safe_box = float4(96.0f, 446.0f, 360.0f, 182.0f);
+    col = draw_shadowed_panel(col, p, safe_box, 10.0f, u.elevated_bg, u.border_strong, 0.0f, 1.0f, 0.0f, 0.0f, aa);
+    // Right half of Card C: FocusTree Scope Visualizer
+    float4 focus_box = float4(476.0f, 446.0f, 360.0f, 182.0f);
+    col = draw_shadowed_panel(col, p, focus_box, 10.0f, u.elevated_bg, u.trap_depth > 0u ? u.focus_ring : u.border_subtle, 0.0f, 1.0f, 0.0f, 0.0f, aa);
+
+    // Right-Edge Collision Anchor Pin (near right edge so tooltip flips Right -> Left!)
+    float4 edge_pin = float4(1172.0f, 210.0f, 88.0f, 38.0f);
+    bool edge_hot = (u.tooltip_vis != 0u && u.tooltip_flipped != 0u);
+    col = draw_shadowed_panel(col, p, edge_pin, 10.0f, edge_hot ? u.accent_soft : u.elevated_bg, edge_hot ? u.accent : u.border_strong, sh_alpha * 0.3f, 8.0f, 3.0f, glass_tint, aa);
+
+    // Bottom-Right Clamp Anchor Pin
+    float4 clamp_pin = float4(1136.0f, 626.0f, 124.0f, 38.0f);
+    col = draw_shadowed_panel(col, p, clamp_pin, 10.0f, u.elevated_bg, u.border_strong, sh_alpha * 0.3f, 8.0f, 3.0f, glass_tint, aa);
+
+    // Focus ring on base canvas if no modal/drawer trap active
+    if (u.trap_depth == 0u && u.focus_id == 14u) {
+        col = draw_focus_ring(col, p, card_a, 14.0f, u.focus_ring, aa);
+    } else if (u.trap_depth == 0u && u.focus_id == 15u) {
+        col = draw_focus_ring(col, p, card_b, 14.0f, u.focus_ring, aa);
+    }
+
+    // Top Chrome Bar (y: 0..48)
+    if (p.y <= 50.0f) {
+        float bar_cov = smoothstep(aa, -aa, p.y - 48.0f);
+        col = mix(col, u.surface_bg.rgb, bar_cov);
+        float line_cov = smoothstep(aa, -aa, abs(p.y - 48.0f) - 0.5f);
+        col = mix(col, u.border_subtle.rgb, line_cov * u.border_subtle.a);
+
+        // Brand emblem pill
+        float4 brand_dot = float4(18.0f, 15.0f, 18.0f, 18.0f);
+        float bd = sd_rrect(p, brand_dot, 5.0f);
+        col = mix(col, u.accent.rgb, smoothstep(aa, -aa, bd));
+
+        // 5 Interactive Toolbar Action Buttons
+        float4 b_menu   = float4(540.0f, 9.0f, 118.0f, 30.0f);
+        float4 b_drawer = float4(668.0f, 9.0f, 118.0f, 30.0f);
+        float4 b_modal  = float4(796.0f, 9.0f, 126.0f, 30.0f);
+        float4 b_theme  = float4(932.0f, 9.0f, 152.0f, 30.0f);
+        float4 b_sheet  = float4(1094.0f, 9.0f, 162.0f, 30.0f);
+
+        col = draw_shadowed_panel(col, p, b_menu,   8.0f, u.menu_depth > 0u ? u.accent_soft : u.elevated_bg, u.menu_depth > 0u ? u.accent : u.border_subtle, 0.0f, 1.0f, 0.0f, 0.0f, aa);
+        col = draw_shadowed_panel(col, p, b_drawer, 8.0f, u.drawer_open != 0u ? u.accent_soft : u.elevated_bg, u.drawer_open != 0u ? u.accent : u.border_subtle, 0.0f, 1.0f, 0.0f, 0.0f, aa);
+        col = draw_shadowed_panel(col, p, b_modal,  8.0f, (u.modal_open != 0u && u.modal_kind == 1u) ? u.danger_soft : u.elevated_bg, (u.modal_open != 0u && u.modal_kind == 1u) ? u.danger : u.border_subtle, 0.0f, 1.0f, 0.0f, 0.0f, aa);
+        col = draw_shadowed_panel(col, p, b_theme,  8.0f, u.elevated_bg, u.border_strong, 0.0f, 1.0f, 0.0f, 0.0f, aa);
+        col = draw_shadowed_panel(col, p, b_sheet,  8.0f, (u.modal_open != 0u && u.modal_kind == 0u) ? u.accent_soft : u.elevated_bg, u.border_subtle, 0.0f, 1.0f, 0.0f, 0.0f, aa);
+    }
+
+    // Bottom Status Bar (y: 692..720)
+    if (p.y >= 690.0f) {
+        float sb_cov = smoothstep(aa, -aa, 692.0f - p.y);
+        col = mix(col, u.surface_bg.rgb, sb_cov);
+        float line_cov = smoothstep(aa, -aa, abs(p.y - 692.0f) - 0.5f);
+        col = mix(col, u.border_subtle.rgb, line_cov * u.border_subtle.a);
+    }
+
+    // Layer 0 Text (Base Canvas + Chrome + Status Bar)
+    col = composite_text_layer(col, p, 0u, aa, tcnt, tile_spans, spans, text_buf, sdf_atlas);
+
+    // ------------------------------------------------------------------------
+    // LAYER 1: SPRING SLIDE-OVER INSPECTOR DRAWER (Z = 20)
+    // ------------------------------------------------------------------------
+    if (u.drawer_anim > 0.01f) {
+        // Subtle scrim over canvas behind drawer
+        if (p.y >= 48.0f && p.y <= 692.0f) {
+            col = mix(col, u.scrim_rgba.rgb, clamp(u.drawer_scrim * u.scrim_rgba.a, 0.0f, 0.45f));
+        }
+        float4 dr = u.drawer_rect;
+        col = draw_shadowed_panel(col, p, dr, 0.0f, u.drawer_bg, u.border_strong, sh_alpha * 0.85f, 24.0f, 0.0f, glass_tint, aa);
+        if (p.x >= dr.x && p.x <= dr.x + dr.z && p.y >= dr.y && p.y <= dr.y + dr.w) {
+            // Drawer Close Pill
+            float4 cl_r = float4(dr.x + 258.0f, dr.y + 16.0f, 62.0f, 28.0f);
+            col = draw_shadowed_panel(col, p, cl_r, 7.0f, u.elevated_bg, u.border_subtle, 0.0f, 1.0f, 0.0f, 0.0f, aa);
+
+            // 3 Segmented Inspector Tabs
+            for (uint tb = 0u; tb < 3u; ++tb) {
+                float4 tr = float4(dr.x + 20.0f + float(tb) * 100.0f, dr.y + 60.0f, 94.0f, 28.0f);
+                bool active = (tb == u.drawer_tab);
+                col = draw_shadowed_panel(col, p, tr, 7.0f, active ? u.accent_soft : u.elevated_bg, active ? u.accent : u.border_subtle, 0.0f, 1.0f, 0.0f, 0.0f, aa);
+            }
+
+            // 4 Interactive Toggle Switches
+            for (uint tg = 0u; tg < 4u; ++tg) {
+                float4 row_r = float4(dr.x + 20.0f, dr.y + 124.0f + float(tg) * 50.0f, 300.0f, 38.0f);
+                bool on = ((u.drawer_toggles >> tg) & 1u) != 0u;
+                col = draw_shadowed_panel(col, p, row_r, 9.0f, u.elevated_bg, u.border_subtle, 0.0f, 1.0f, 0.0f, 0.0f, aa);
+
+                // Pill switch track & thumb
+                float4 sw_trk = float4(row_r.x + 244.0f, row_r.y + 9.0f, 40.0f, 20.0f);
+                float d_trk = sd_rrect(p, sw_trk, 10.0f);
+                col = mix(col, on ? u.accent.rgb : u.border_strong.rgb, smoothstep(aa, -aa, d_trk));
+                float knob_x = on ? (sw_trk.x + 22.0f) : (sw_trk.x + 2.0f);
+                float d_kn = sd_rrect(p, float4(knob_x, sw_trk.y + 2.0f, 16.0f, 16.0f), 8.0f);
+                col = mix(col, float3(0.98f, 0.99f, 1.0f), smoothstep(aa, -aa, d_kn));
+            }
+
+            // Elevation & Spring Meter Card inside drawer
+            float4 sp_card = float4(dr.x + 20.0f, dr.y + 344.0f, 300.0f, 128.0f);
+            col = draw_shadowed_panel(col, p, sp_card, 10.0f, u.elevated_bg, u.border_subtle, 0.0f, 1.0f, 0.0f, 0.0f, aa);
+            // Spring curve bar
+            float4 bar_bg = float4(sp_card.x + 14.0f, sp_card.y + 92.0f, 272.0f, 12.0f);
+            col = mix(col, u.canvas_bg.rgb, smoothstep(aa, -aa, sd_rrect(p, bar_bg, 6.0f)));
+            float4 bar_fg = float4(bar_bg.x, bar_bg.y, bar_bg.z * clamp(u.drawer_anim, 0.0f, 1.0f), bar_bg.w);
+            col = mix(col, u.accent.rgb, smoothstep(aa, -aa, sd_rrect(p, bar_fg, 6.0f)));
+        }
+        // Drawer Text Layer (2)
+        col = composite_text_layer(col, p, 2u, aa, tcnt, tile_spans, spans, text_buf, sdf_atlas);
+    }
+
+    // ------------------------------------------------------------------------
+    // LAYER 2: COLLISION-AWARE RICH TOOLTIP WITH ARROW POINTER (Z = 25)
+    // ------------------------------------------------------------------------
+    if (u.tooltip_opacity > 0.01f) {
+        float4 tr = u.tooltip_rect;
+        float top_a = clamp(u.tooltip_opacity, 0.0f, 1.0f);
+        float4 tfill = float4(u.tooltip_bg.rgb, u.tooltip_bg.a * top_a);
+        float4 tbord = float4(u.tooltip_flipped != 0u ? u.accent.rgb : u.border_strong.rgb, 0.85f * top_a);
+
+        // Collision-placed arrow triangle pointing directly to anchor center!
+        float2 a0, a1, a2;
+        float aw = 7.0f;
+        float ah = 7.0f;
+        if (u.tooltip_side == 0u) { // Top -> arrow at bottom edge pointing down
+            float ax = tr.x + u.tooltip_arrow_off;
+            a0 = float2(ax - aw, tr.y + tr.w - 0.5f);
+            a1 = float2(ax + aw, tr.y + tr.w - 0.5f);
+            a2 = float2(ax, tr.y + tr.w + ah);
+        } else if (u.tooltip_side == 1u) { // Bottom -> arrow at top edge pointing up
+            float ax = tr.x + u.tooltip_arrow_off;
+            a0 = float2(ax - aw, tr.y + 0.5f);
+            a1 = float2(ax + aw, tr.y + 0.5f);
+            a2 = float2(ax, tr.y - ah);
+        } else if (u.tooltip_side == 2u) { // Left -> arrow at right edge pointing right
+            float ay = tr.y + u.tooltip_arrow_off;
+            a0 = float2(tr.x + tr.z - 0.5f, ay - aw);
+            a1 = float2(tr.x + tr.z - 0.5f, ay + aw);
+            a2 = float2(tr.x + tr.z + ah, ay);
+        } else { // Right -> arrow at left edge pointing left
+            float ay = tr.y + u.tooltip_arrow_off;
+            a0 = float2(tr.x + 0.5f, ay - aw);
+            a1 = float2(tr.x + 0.5f, ay + aw);
+            a2 = float2(tr.x - ah, ay);
+        }
+        float d_arr = sd_tri(p, a0, a1, a2);
+        col = draw_shadowed_panel(col, p, tr, 10.0f, tfill, tbord, sh_alpha * 0.72f * top_a, 16.0f, 6.0f, glass_tint, aa);
+        if (d_arr < 1.5f) {
+            float acov = smoothstep(aa, -aa, d_arr);
+            col = mix(col, tfill.rgb, acov * tfill.a);
+        }
+        // Shortcut kbd badge inside tooltip top-right
+        float4 kbd_r = float4(tr.x + tr.z - 54.0f, tr.y + 9.0f, 44.0f, 20.0f);
+        col = draw_shadowed_panel(col, p, kbd_r, 5.0f, float4(u.accent.rgb, 0.22f * top_a), float4(u.accent.rgb, 0.65f * top_a), 0.0f, 1.0f, 0.0f, 0.0f, aa);
+
+        // Tooltip Text Layer (1)
+        col = composite_text_layer(col, p, 1u, aa, tcnt, tile_spans, spans, text_buf, sdf_atlas);
+    }
+
+    // ------------------------------------------------------------------------
+    // LAYER 3: CASCADING CONTEXT MENU & SUBMENU PANELS (UP TO 3 LEVELS, Z = 30)
+    // ------------------------------------------------------------------------
+    if (u.menu_depth > 0u) {
+        float4 mrects[3] = { u.menu_rect0, u.menu_rect1, u.menu_rect2 };
+        float manims[3] = { u.menu_anims.x, u.menu_anims.y, u.menu_anims.z };
+        uint n_rows = min(u.menu_row_count, OV_MAX_MENU_ROWS);
+
+        for (uint lvl = 0u; lvl < min(u.menu_depth, 3u); ++lvl) {
+            float4 mr = mrects[lvl];
+            float ma = clamp(manims[lvl], 0.0f, 1.0f);
+            if (ma <= 0.01f) continue;
+
+            // Subtle scale-in vertical glide
+            float slide_y = (1.0f - ma) * 5.0f;
+            float4 draw_mr = float4(mr.x, mr.y - slide_y, mr.z, mr.w);
+            float4 mfill = float4(u.menu_bg.rgb, u.menu_bg.a * ma);
+            float4 mbord = float4(u.border_strong.rgb, u.border_strong.a * ma);
+            col = draw_shadowed_panel(col, p, draw_mr, 11.0f, mfill, mbord, sh_alpha * 0.92f * ma, 20.0f + float(lvl) * 4.0f, 8.0f, glass_tint, aa);
+
+            // Render rows belonging to this level
+            if (p.x >= draw_mr.x - 2.0f && p.x <= draw_mr.x + draw_mr.z + 2.0f &&
+                p.y >= draw_mr.y - 2.0f && p.y <= draw_mr.y + draw_mr.w + 2.0f) {
+                for (uint r = 0u; r < n_rows; ++r) {
+                    MenuRowGpu row = menu_rows[r];
+                    if (row.level != lvl) continue;
+                    float4 rr = float4(row.rect.x, row.rect.y - slide_y, row.rect.z, row.rect.w);
+
+                    if (row.kind == 3u) { // Divider
+                        float cy = rr.y + rr.w * 0.5f;
+                        if (p.x >= rr.x + 8.0f && p.x <= rr.x + rr.z - 8.0f) {
+                            float dc = smoothstep(aa, -aa, abs(p.y - cy) - 0.5f);
+                            col = mix(col, u.border_subtle.rgb, dc * u.border_subtle.a * ma);
+                        }
+                        continue;
+                    }
+
+                    bool hovered  = (row.flags & 1u) != 0u;
+                    bool checked  = (row.flags & 2u) != 0u;
+                    bool disabled = (row.flags & 4u) != 0u;
+                    bool danger   = (row.flags & 8u) != 0u;
+
+                    if (hovered && !disabled) {
+                        float4 hi_r = float4(rr.x + 5.0f, rr.y + 1.0f, rr.z - 10.0f, rr.w - 2.0f);
+                        float4 hi_c = danger ? u.danger_soft : u.accent_soft;
+                        float4 hi_b = danger ? u.danger : u.accent;
+                        float dh = sd_rrect(p, hi_r, 6.0f);
+                        col = mix(col, hi_c.rgb, smoothstep(aa, -aa, dh) * hi_c.a * ma);
+                        float db = smoothstep(aa, -aa, abs(dh + 0.5f) - 0.5f);
+                        col = mix(col, hi_b.rgb, db * 0.45f * ma);
+                    }
+
+                    // Left icon / checkmark indicator
+                    float2 ic = float2(rr.x + 19.0f, rr.y + rr.w * 0.5f);
+                    if (row.kind == 1u) { // Checkable
+                        if (checked) {
+                            float d1 = sd_seg(p, ic + float2(-4.0f, 0.0f), ic + float2(-1.0f, 3.2f)) - 0.9f;
+                            float d2 = sd_seg(p, ic + float2(-1.0f, 3.2f), ic + float2(4.5f, -3.5f)) - 0.9f;
+                            col = mix(col, u.accent.rgb, smoothstep(aa, -aa, min(d1, d2)) * ma);
+                        } else {
+                            float db = abs(sd_rrect(p, float4(ic.x - 4.5f, ic.y - 4.5f, 9.0f, 9.0f), 2.5f)) - 0.65f;
+                            col = mix(col, u.border_strong.rgb, smoothstep(aa, -aa, db) * 0.7f * ma);
+                        }
+                    } else if (row.icon_id > 0u) {
+                        float4 ic_c = danger ? u.danger : (disabled ? float4(u.border_subtle.rgb, 0.55f) : (hovered ? u.accent : u.border_strong));
+                        col = draw_menu_icon(col, p, ic, row.icon_id, float4(ic_c.rgb, 0.9f * ma), aa);
+                    }
+
+                    // Right submenu chevron '>'
+                    if (row.kind == 2u) {
+                        float2 ch_c = float2(rr.x + rr.z - 16.0f, rr.y + rr.w * 0.5f);
+                        float d1 = sd_seg(p, ch_c + float2(-2.5f, -4.0f), ch_c + float2(2.0f, 0.0f)) - 0.85f;
+                        float d2 = sd_seg(p, ch_c + float2(2.0f, 0.0f), ch_c + float2(-2.5f, 4.0f)) - 0.85f;
+                        float3 ch_col = hovered ? u.accent.rgb : u.border_strong.rgb;
+                        col = mix(col, ch_col, smoothstep(aa, -aa, min(d1, d2)) * ma);
+                    }
+                }
+            }
+        }
+        // Context Menu Text Layer (3)
+        col = composite_text_layer(col, p, 3u, aa, tcnt, tile_spans, spans, text_buf, sdf_atlas);
+    }
+
+    // ------------------------------------------------------------------------
+    // LAYER 4: FOCUS-TRAPPED FROSTED MODAL DIALOG + DIM SCRIM (Z = 40)
+    // ------------------------------------------------------------------------
+    if (u.modal_scrim > 0.01f) {
+        // Frosted backdrop dim scrim over all lower layers
+        float scrim_a = clamp(u.modal_scrim * u.scrim_rgba.a, 0.0f, 0.85f);
+        // Subtle frosted blue-charcoal desaturation + veil
+        float lum = dot(col, float3(0.299f, 0.587f, 0.114f));
+        float3 frosted_bg = mix(col, float3(lum), 0.35f * u.modal_scrim);
+        col = mix(frosted_bg, u.scrim_rgba.rgb, scrim_a);
+
+        // Spring-scaled modal bounds around center
+        float4 mb = u.modal_rect;
+        float sc = clamp(u.modal_scale, 0.85f, 1.06f);
+        float2 mc = mb.xy + mb.zw * 0.5f;
+        float2 msz = mb.zw * sc;
+        float4 draw_mb = float4(mc - msz * 0.5f, msz);
+
+        float4 modal_bord = (u.modal_kind == 1u) ? float4(u.danger.rgb, 0.55f) : u.border_strong;
+        col = draw_shadowed_panel(col, p, draw_mb, 16.0f, float4(u.modal_bg.rgb, u.modal_bg.a * u.modal_scrim), modal_bord, sh_alpha * 1.15f * u.modal_scrim, 34.0f, 14.0f, glass_tint + 0.14f, aa);
+
+        // Top accent warning / info icon badge inside modal
+        float4 badge_r = float4(draw_mb.x + 24.0f, draw_mb.y + 24.0f, 38.0f, 38.0f);
+        float4 badge_fill = (u.modal_kind == 1u) ? u.danger_soft : u.accent_soft;
+        float4 badge_bord = (u.modal_kind == 1u) ? u.danger : u.accent;
+        col = draw_shadowed_panel(col, p, badge_r, 10.0f, badge_fill, badge_bord, 0.0f, 1.0f, 0.0f, 0.0f, aa);
+        float2 bc = badge_r.xy + badge_r.zw * 0.5f;
+        if (u.modal_kind == 1u) {
+            // Exclamation mark
+            float d1 = sd_seg(p, bc + float2(0.0f, -7.0f), bc + float2(0.0f, 1.5f)) - 1.4f;
+            float d2 = length(p - (bc + float2(0.0f, 6.2f))) - 1.6f;
+            col = mix(col, u.danger.rgb, smoothstep(aa, -aa, min(d1, d2)) * u.modal_scrim);
+        } else {
+            float d1 = abs(length(p - bc) - 7.5f) - 1.2f;
+            col = mix(col, u.accent.rgb, smoothstep(aa, -aa, d1) * u.modal_scrim);
+        }
+
+        // Focus-trap status pill inside modal body
+        float4 trap_r = float4(draw_mb.x + 24.0f, draw_mb.y + 124.0f, draw_mb.z - 48.0f, 34.0f);
+        col = draw_shadowed_panel(col, p, trap_r, 8.0f, u.elevated_bg, u.border_subtle, 0.0f, 1.0f, 0.0f, 0.0f, aa);
+
+        // 3 Modal Action Buttons (Cancel [201], Keep Copy [202], Delete/Confirm [203])
+        float4 btn_cancel = float4(draw_mb.x + 148.0f, draw_mb.y + 178.0f, 84.0f, 36.0f);
+        float4 btn_sec    = float4(draw_mb.x + 240.0f, draw_mb.y + 178.0f, 86.0f, 36.0f);
+        float4 btn_conf   = float4(draw_mb.x + 334.0f, draw_mb.y + 178.0f, 86.0f, 36.0f);
+
+        col = draw_shadowed_panel(col, p, btn_cancel, 9.0f, u.elevated_bg, u.border_strong, 0.0f, 1.0f, 0.0f, 0.0f, aa);
+        col = draw_shadowed_panel(col, p, btn_sec,    9.0f, u.elevated_bg, u.border_subtle, 0.0f, 1.0f, 0.0f, 0.0f, aa);
+        float4 prim_fill = (u.modal_kind == 1u) ? u.danger : u.accent;
+        col = draw_shadowed_panel(col, p, btn_conf,   9.0f, prim_fill, float4(1.0f, 1.0f, 1.0f, 0.25f), sh_alpha * 0.45f, 10.0f, 3.0f, 0.0f, aa);
+
+        // Live bm_plugin.FocusTree Keyboard Focus Ring inside trapped Modal!
+        if (u.focus_id == 201u) {
+            col = draw_focus_ring(col, p, btn_cancel, 9.0f, u.focus_ring, aa);
+        } else if (u.focus_id == 202u) {
+            col = draw_focus_ring(col, p, btn_sec, 9.0f, u.focus_ring, aa);
+        } else if (u.focus_id == 203u) {
+            col = draw_focus_ring(col, p, btn_conf, 9.0f, u.focus_ring, aa);
+        }
+
+        // Modal Text Layer (4)
+        col = composite_text_layer(col, p, 4u, aa, tcnt, tile_spans, spans, text_buf, sdf_atlas);
+    }
+
+    // Clamp & write BGRA8 pixel
+    float3 srgb = clamp(col, 0.0f, 1.0f);
+    uchar r8 = uchar(clamp(int(srgb.r * 255.0f + 0.5f), 0, 255));
+    uchar g8 = uchar(clamp(int(srgb.g * 255.0f + 0.5f), 0, 255));
+    uchar b8 = uchar(clamp(int(srgb.b * 255.0f + 0.5f), 0, 255));
+    out_bgra[gid.y * u.px_w + gid.x] = uchar4(b8, g8, r8, 255u);
+}
+"""

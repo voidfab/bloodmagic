@@ -313,6 +313,100 @@ pub fn apply_filter(len: u32) -> u32 {
     // Zero-alloc substring + severity filter + 30-node collapsible Tree View
     apply_filter_impl(len)
 }`
+  },
+  {
+    id: "dock_studio",
+    cmdId: 3,
+    name: "Dock Studio",
+    primitive: "bm_dock",
+    wasmSize: "20.9 KB",
+    wasmBytes: "21,410 B",
+    gpuMs: "0.31 ms",
+    wgslLines: "Binary Split-Tree + 5-Zone Drop",
+    href: "./web_dock_studio/",
+    tagline: "Multi-pane binary split-tree window manager with 5-zone tab drag/merge, gutter resize, zoom, pin/dirty badges & workspace presets.",
+    guarantees: "caps: [] · 0 WASM imports · Pure Blood WASM",
+    code: `// bm_dock — binary split-tree docking & tab-strip core (caps: [], 0 imports)
+@export("dock_drop_tab")
+pub fn dock_drop_tab(tab_id: u32, target_leaf: u32, zone: u32) -> u32 {
+    // 5-zone drop: center merge or N/S/E/W binary split with auto-prune
+    drop_tab_impl(tab_id, target_leaf, zone)
+}`
+  },
+  {
+    id: "form_studio",
+    cmdId: 13,
+    name: "Form Studio",
+    primitive: "bm_forms",
+    wasmSize: "21.3 KB",
+    wasmBytes: "21,778 B",
+    gpuMs: "0.29 ms",
+    wgslLines: "OKLCH/HSV + Scrubbers + Combobox",
+    href: "./web_form_studio/",
+    tagline: "Validated inputs, Blender/Figma numeric scrubbers, multi-tag searchable combobox, OKLCH/HSV color picker with WCAG AAA & spring toggles.",
+    guarantees: "caps: [] · 0 WASM imports · Pure Blood WASM",
+    code: `// bm_forms — accessible form controls & OKLCH color picker (0 imports)
+@export("forms_scrub")
+pub fn forms_scrub(id: u32, delta_px: f32, fine: u32) -> f32 {
+    // Shift 0.1x precision scrub + bounds clamp + dirty tracking
+    scrub_impl(id, delta_px, fine != 0u32)
+}`
+  },
+  {
+    id: "overlay_studio",
+    cmdId: 3,
+    name: "Overlay Studio",
+    primitive: "bm_overlay",
+    wasmSize: "17.2 KB",
+    wasmBytes: "17,648 B",
+    gpuMs: "0.27 ms",
+    wgslLines: "Menus + Popovers + Modals + Tooltips",
+    href: "./web_overlay_studio/",
+    tagline: "Cascading context menus, collision-aware popovers, focus-trapped modal dialogs & slide-over drawers, and hover-delay rich tooltips.",
+    guarantees: "caps: [] · 0 WASM imports · Pure Blood WASM",
+    code: `// bm_overlay — menus, collision-aware popovers & focus-trapped modals
+@export("overlay_place_popover")
+pub fn overlay_place_popover(ax: f32, ay: f32, vw: f32, vh: f32) -> u32 {
+    // Flip/clamp placement inside viewport bounds + Escape stack unwind
+    place_popover_impl(ax, ay, vw, vh)
+}`
+  },
+  {
+    id: "timeline_studio",
+    cmdId: 4,
+    name: "Timeline Studio",
+    primitive: "bm_timeline",
+    wasmSize: "20.9 KB",
+    wasmBytes: "21,377 B",
+    gpuMs: "0.33 ms",
+    wgslLines: "Keyframes + Bezier Curves + Clips",
+    href: "./web_timeline_studio/",
+    tagline: "Multi-track keyframe sequencer, playhead scrubbing, cubic Bezier easing curve editor & clip timeline with live spring evaluation.",
+    guarantees: "caps: [] · 0 WASM imports · Pure Blood WASM",
+    code: `// bm_timeline — multi-track keyframe & cubic Bezier easing core (0 imports)
+@export("timeline_eval")
+pub fn timeline_eval(track_id: u32, t_s: f32) -> f32 {
+    // Binary-search keyframe span + Newton-Raphson cubic Bezier easing
+    eval_track_impl(track_id, t_s)
+}`
+  },
+  {
+    id: "vector_studio",
+    cmdId: 5,
+    name: "Vector Studio",
+    primitive: "bm_vector",
+    wasmSize: "12.2 KB",
+    wasmBytes: "12,530 B",
+    gpuMs: "0.24 ms",
+    wgslLines: "Paths + MIT earcut + 33 Icons",
+    href: "./web_vector_studio/",
+    tagline: "Pure-Blood 2D vector paths, MIT bleeding-earcut polygon triangulation with holes, stroke joins/caps, linear/radial gradients & 33 UI icons.",
+    guarantees: "caps: [] · 0 WASM imports · Pure Blood WASM",
+    code: `// bm_vector — pure-Blood paths + MIT bleeding-earcut holes (caps: [])
+pub fn triangulate_path(rings: [[Vec2]], opts: TriOptions) -> VecMesh {
+    // Flatten cubic Beziers -> bleeding_earcut Delaunay-refined mesh
+    triangulate_rings(rings, opts)
+}`
   }
 ];
 
@@ -1222,6 +1316,127 @@ function drawMiniPreviews(t) {
       ctx.beginPath();
       ctx.moveTo(gx + pinW, gy);
       ctx.lineTo(gx + pinW, gy + gh);
+      ctx.stroke();
+    } else if (sc.id === "dock_studio") {
+      const gx = 14, gy = 26, gw = w - 28, gh = h - 58;
+      const split = gw * (0.26 + 0.04 * Math.sin(t * 0.7));
+      const hSplit = gh * 0.62;
+      const panes = [
+        [gx, gy, split - 2, gh],
+        [gx + split + 2, gy, gw - split - 2, hSplit - 2],
+        [gx + split + 2, gy + hSplit + 2, gw - split - 2, gh - hSplit - 2]
+      ];
+      panes.forEach(([px, py, pw, ph], idx) => {
+        ctx.fillStyle = cSurf;
+        ctx.fillRect(px, py, pw, ph);
+        ctx.strokeStyle = idx === 1 ? cAcc : cBorder;
+        ctx.lineWidth = idx === 1 ? 1.4 : 1;
+        ctx.strokeRect(px, py, pw, ph);
+        ctx.fillStyle = hexAlpha(cAcc, idx === 1 ? 0.25 : 0.08);
+        ctx.fillRect(px + 1, py + 1, pw - 2, 11);
+        ctx.fillStyle = idx === 1 ? cAcc : hexAlpha(cText, 0.45);
+        ctx.fillRect(px + 5, py + 5, Math.min(34, pw * 0.32), 2.5);
+      });
+    } else if (sc.id === "form_studio") {
+      const gx = 16, gy = 30, gw = w - 32, gh = h - 64;
+      const sw = gw * 0.42;
+      const grad = ctx.createLinearGradient(gx, gy, gx + sw, gy + gh);
+      grad.addColorStop(0, `hsl(${(t * 28) % 360}, 85%, 62%)`);
+      grad.addColorStop(1, "#0f172a");
+      ctx.fillStyle = grad;
+      ctx.fillRect(gx, gy, sw, gh);
+      ctx.strokeStyle = cBorder;
+      ctx.strokeRect(gx, gy, sw, gh);
+      const rx = gx + sw + 12, rw = gw - sw - 12;
+      for (let i = 0; i < 4; i++) {
+        const ry = gy + i * (gh * 0.25);
+        const pct = 0.25 + 0.65 * Math.abs(Math.sin(t * 0.9 + i * 1.1));
+        ctx.fillStyle = cSurf;
+        ctx.fillRect(rx, ry, rw, 12);
+        ctx.fillStyle = i === 0 ? cAcc : "#22e695";
+        ctx.fillRect(rx, ry, rw * pct, 12);
+        ctx.strokeStyle = cBorder;
+        ctx.strokeRect(rx, ry, rw, 12);
+      }
+    } else if (sc.id === "overlay_studio") {
+      const gx = 16, gy = 26, gw = w - 32, gh = h - 58;
+      ctx.fillStyle = hexAlpha(cSurf, 0.6);
+      ctx.fillRect(gx, gy, gw, gh);
+      const mx = gx + 14, my = gy + 10, mw = gw * 0.44, mh = gh - 20;
+      ctx.fillStyle = cSurf;
+      ctx.fillRect(mx, my, mw, mh);
+      ctx.strokeStyle = cBorder;
+      ctx.strokeRect(mx, my, mw, mh);
+      const hi = Math.floor((t * 1.4) % 4);
+      for (let i = 0; i < 4; i++) {
+        const ry = my + 8 + i * ((mh - 16) / 4);
+        if (i === hi) {
+          ctx.fillStyle = hexAlpha(cAcc, 0.22);
+          ctx.fillRect(mx + 4, ry, mw - 8, 12);
+        }
+        ctx.fillStyle = i === hi ? cAcc : hexAlpha(cText, 0.5);
+        ctx.fillRect(mx + 10, ry + 5, mw * 0.55, 2.5);
+      }
+      const px = mx + mw - 6, py = my + 18 + hi * 6;
+      ctx.fillStyle = cBg;
+      ctx.fillRect(px, py, gw * 0.44, gh * 0.56);
+      ctx.strokeStyle = cAcc;
+      ctx.strokeRect(px, py, gw * 0.44, gh * 0.56);
+    } else if (sc.id === "timeline_studio") {
+      const gx = 14, gy = 28, gw = w - 28, gh = h - 62;
+      ctx.fillStyle = cSurf;
+      ctx.fillRect(gx, gy, gw, gh);
+      ctx.strokeStyle = cBorder;
+      ctx.strokeRect(gx, gy, gw, gh);
+      const cols = ["#38bdf8", "#f59e0b", "#22e695", "#f43f5e"];
+      for (let r = 0; r < 4; r++) {
+        const ry = gy + 12 + r * ((gh - 18) / 4);
+        const bx = gx + 10 + ((r * 27) % 40);
+        const bw = gw * (0.34 + 0.12 * (r % 2));
+        ctx.fillStyle = hexAlpha(cols[r], 0.25);
+        ctx.fillRect(bx, ry, bw, 10);
+        ctx.strokeStyle = cols[r];
+        ctx.strokeRect(bx, ry, bw, 10);
+        [bx, bx + bw * 0.5, bx + bw].forEach((kx) => {
+          ctx.fillStyle = cols[r];
+          ctx.beginPath();
+          ctx.moveTo(kx, ry + 1);
+          ctx.lineTo(kx + 4, ry + 5);
+          ctx.lineTo(kx, ry + 9);
+          ctx.lineTo(kx - 4, ry + 5);
+          ctx.closePath();
+          ctx.fill();
+        });
+      }
+      const head = gx + ((t * 48) % gw);
+      ctx.strokeStyle = cAcc;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(head, gy);
+      ctx.lineTo(head, gy + gh);
+      ctx.stroke();
+    } else if (sc.id === "vector_studio") {
+      const cx = w * 0.5, cy = h * 0.45, rad = Math.min(w, h) * 0.28;
+      ctx.strokeStyle = hexAlpha(cAcc, 0.35);
+      ctx.lineWidth = 1;
+      for (let i = 0; i < 6; i++) {
+        const a0 = t * 0.5 + (i * Math.PI) / 3;
+        const a1 = a0 + Math.PI / 3;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(cx + Math.cos(a0) * rad, cy + Math.sin(a0) * rad);
+        ctx.lineTo(cx + Math.cos(a1) * rad, cy + Math.sin(a1) * rad);
+        ctx.closePath();
+        ctx.fillStyle = hexAlpha(i % 2 === 0 ? cAcc : "#22e695", 0.20);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.arc(cx, cy, rad * 0.38, 0, Math.PI * 2);
+      ctx.fillStyle = cBg;
+      ctx.fill();
+      ctx.strokeStyle = cAcc;
+      ctx.lineWidth = 1.5;
       ctx.stroke();
     } else {
       const cx = w * 0.5;
