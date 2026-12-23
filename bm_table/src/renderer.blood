@@ -1,0 +1,559 @@
+namespace bm_table
+
+pub const ATLAS_W: u64 = 512u64
+pub const ATLAS_H: u64 = 384u64
+pub const ATLAS_CELL_W: u64 = 32u64
+pub const ATLAS_CELL_H: u64 = 64u64
+pub const ATLAS_COLS: u64 = 16u64
+pub const ATLAS_BYTES: u64 = 196608u64
+
+pub const UNIFORM_FLOATS: u64 = 32u64
+pub const UNIFORM_BYTES: u64 = 128u64
+pub const COL_GPU_BYTES: u64 = 32u64
+pub const COLS_BUF_BYTES: u64 = 256u64
+pub const ROW_GPU_BYTES: u64 = 96u64
+pub const ROWS_BUF_BYTES: u64 = 2688u64
+pub const CELL_TEXT_BYTES: u64 = 5376u64
+pub const CELL_META_BYTES: u64 = 896u64
+pub const MISC_TEXT_BYTES: u64 = 512u64
+
+@derive(Copy, Eq, Show)
+pub struct RenderReceipt {
+    pub gpu_us: u64
+    pub wall_us: u64
+    pub first_row: u64
+    pub visible_rows: u64
+}
+
+@derive(Copy)
+pub struct RenderConfig {
+    pub time_s: f32
+    pub active_tab: u32
+    pub demo_mode: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn put_u32_le(mut dst: [u8], byte_off: u64, v: u32) {
+    dst[byte_off] = (v & 255u32).to_u8()
+    dst[byte_off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    dst[byte_off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    dst[byte_off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn put_f32_le(mut dst: [u8], byte_off: u64, v: f32) {
+    put_u32_le(mut dst, byte_off, v.to_bits())
+}
+
+/// Builds a baseline-anchored single-glyph probe string `"|Hg <ch> gH|"` so CoreText
+/// centers every ASCII glyph identically on the exact Menlo baseline.
+priv fn make_anchor_str(ch: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    b.push_str("|Hg ")
+    b.push_byte(ch)
+    b.push_str(" gH|")
+    try { b.to_str()? } catch {
+        std.Malformed { .. } => "|Hg ? gH|"
+    }
+}
+
+priv fn bake_coretext_menlo_alpha() -> std.bytes.Bytes needs { bm_type.CoreTextSys } fails { metal.Error } {
+    let atlas = std.bytes.Bytes.zeroed(ATLAS_BYTES)
+    let strip_w: u64 = 320u64
+    let strip_h: u64 = 80u64
+    let strip = std.bytes.Bytes.zeroed(strip_w * strip_h)
+
+    for ch_u in 33u64..127u64 {
+        let sample = make_anchor_str(ch_u.to_u8())
+        let strip_sl: [u8] = strip.slice_mut(0u64, strip_w * strip_h)
+        let _ = bm_type.rasterize_text_rect(
+            "Menlo-Regular",
+            sample,
+            42.0,
+            0.0,
+            strip_w.to_u32(),
+            strip_h.to_u32(),
+            0,
+            0,
+            strip_w.to_u32(),
+            strip_h.to_u32(),
+            bm_type.ALIGN_CENTER,
+            true,
+            mut strip_sl,
+        )?
+
+        let gi = ch_u - 32u64
+        let gx = gi % ATLAS_COLS
+        let gy = gi / ATLAS_COLS
+        let dst_x0 = gx * ATLAS_CELL_W
+        let dst_y0 = gy * ATLAS_CELL_H
+        let src_x0: u64 = (strip_w - ATLAS_CELL_W) / 2u64
+        let src_y0: u64 = (strip_h - ATLAS_CELL_H) / 2u64
+
+        let sv = strip.view_of()
+        let dst_sl: [u8] = atlas.slice_mut(0u64, ATLAS_BYTES)
+        for row in 0u64..ATLAS_CELL_H {
+            let sy_off = (src_y0 + row) * strip_w + src_x0
+            let dy_off = (dst_y0 + row) * ATLAS_W + dst_x0
+            for col in 0u64..ATLAS_CELL_W {
+                dst_sl[dy_off + col] = sv[sy_off + col]
+            }
+        }
+    }
+    atlas
+}
+
+priv fn write_jfa_params(buf_params: metal.Buffer, width: u32, height: u32, step: u32, max_dist: f32) needs { metal.MetalSys } fails { metal.Error } {
+    let raw = std.bytes.Bytes.with_capacity(16u64)
+    raw.push_u32_le(width)
+    raw.push_u32_le(height)
+    raw.push_u32_le(step)
+    raw.push_u32_le(max_dist.to_bits())
+    buf_params.write(0u64, raw.view_of())?
+}
+
+priv fn bake_atlas_sdf_gpu(
+    dev: metal.Device,
+    queue: metal.Queue,
+    cache: metal.PipelineCache,
+    alpha_host: std.bytes.Bytes,
+    sdf_out_buf: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let p_seed = cache.get("tb_jfa_seed")?
+    defer p_seed.close()
+    let p_step = cache.get("tb_jfa_step")?
+    defer p_step.close()
+    let p_pack = cache.get("tb_jfa_pack")?
+    defer p_pack.close()
+
+    let alpha_buf = dev.new_buffer(ATLAS_BYTES)?
+    defer alpha_buf.close()
+    alpha_buf.write(0u64, alpha_host.view_of())?
+
+    let jfa_bytes = ATLAS_BYTES * 8u64
+    let jfa_a = dev.new_buffer(jfa_bytes)?
+    defer jfa_a.close()
+    let jfa_b = dev.new_buffer(jfa_bytes)?
+    defer jfa_b.close()
+
+    let params_buf = dev.new_buffer(64u64)?
+    defer params_buf.close()
+
+    // Seed pass
+    write_jfa_params(params_buf, ATLAS_W.to_u32(), ATLAS_H.to_u32(), 1u32, 6.0)?
+    let cb0 = queue.new_command_buffer()?
+    defer cb0.close()
+    let e0 = cb0.compute_encoder()?
+    defer e0.close()
+    e0.set_pipeline(p_seed)?
+    e0.set_buffer(0u64, params_buf, 0u64)?
+    e0.set_buffer(1u64, alpha_buf, 0u64)?
+    e0.set_buffer(2u64, jfa_a, 0u64)?
+    e0.dispatch_threads(ATLAS_W, ATLAS_H, 1u64, 16u64, 16u64, 1u64)?
+    e0.end()?
+    cb0.commit()?
+    cb0.wait()?
+
+    // 4 JFA ping-pong steps: 8, 4, 2, 1
+    let ping_a = true
+    let steps: [u32; 4] = [8u32, 4u32, 2u32, 1u32]
+    for si in 0u64..4u64 {
+        write_jfa_params(params_buf, ATLAS_W.to_u32(), ATLAS_H.to_u32(), steps[si], 6.0)?
+        let cbs = queue.new_command_buffer()?
+        defer cbs.close()
+        let es = cbs.compute_encoder()?
+        defer es.close()
+        es.set_pipeline(p_step)?
+        es.set_buffer(0u64, params_buf, 0u64)?
+        if ping_a {
+            es.set_buffer(1u64, jfa_a, 0u64)?
+            es.set_buffer(2u64, jfa_b, 0u64)?
+        } else {
+            es.set_buffer(1u64, jfa_b, 0u64)?
+            es.set_buffer(2u64, jfa_a, 0u64)?
+        }
+        es.dispatch_threads(ATLAS_W, ATLAS_H, 1u64, 16u64, 16u64, 1u64)?
+        es.end()?
+        cbs.commit()?
+        cbs.wait()?
+        ping_a = !ping_a
+    }
+
+    // Pack signed distance into uchar atlas
+    write_jfa_params(params_buf, ATLAS_W.to_u32(), ATLAS_H.to_u32(), 1u32, 6.0)?
+    let cbp = queue.new_command_buffer()?
+    defer cbp.close()
+    let ep = cbp.compute_encoder()?
+    defer ep.close()
+    ep.set_pipeline(p_pack)?
+    ep.set_buffer(0u64, params_buf, 0u64)?
+    ep.set_buffer(1u64, alpha_buf, 0u64)?
+    if ping_a {
+        ep.set_buffer(2u64, jfa_a, 0u64)?
+    } else {
+        ep.set_buffer(2u64, jfa_b, 0u64)?
+    }
+    ep.set_buffer(3u64, sdf_out_buf, 0u64)?
+    ep.dispatch_threads(ATLAS_W, ATLAS_H, 1u64, 16u64, 16u64, 1u64)?
+    ep.end()?
+    cbp.commit()?
+    cbp.wait()?
+}
+
+/// Persistent, zero-steady-state-allocation Apple Silicon Metal GPU Compute Renderer
+/// for `bm_table`. All GPU buffers, staging byte arrays, and the 512x384 CoreText
+/// Menlo SDF glyph atlas are created once in `create()` and reused across every frame.
+pub struct TableRenderer {
+    dev: metal.Device
+    queue: metal.Queue
+    lib: metal.Library
+    cache: metal.PipelineCache
+    pipe_render: metal.Pipeline
+    uniform_buf: metal.Buffer
+    cols_buf: metal.Buffer
+    rows_buf: metal.Buffer
+    cell_text_buf: metal.Buffer
+    cell_meta_buf: metal.Buffer
+    misc_text_buf: metal.Buffer
+    sdf_atlas_buf: metal.Buffer
+    output_buf: metal.Buffer
+    // Pre-allocated host staging buffers (0 steady-state heap allocs!)
+    uniform_bytes: std.bytes.Bytes
+    cols_bytes: std.bytes.Bytes
+    rows_bytes: std.bytes.Bytes
+    cell_text_bytes: std.bytes.Bytes
+    cell_meta_bytes: std.bytes.Bytes
+    misc_text_bytes: std.bytes.Bytes
+    spark_scratch: buf<f32>
+    staging_bgra: std.bytes.Bytes
+    pub width: u64
+    pub height: u64
+    pub logical_w: f32
+    pub logical_h: f32
+    pub scale_factor: f32
+    pub device_name: str
+}
+
+pub fn TableRenderer.create(logical_w: u64, logical_h: u64, scale_factor: f32) -> TableRenderer needs { metal.MetalSys, bm_type.CoreTextSys } fails { metal.Error } {
+    let dev = metal.Device.system_default()?
+    let dev_name = dev.name()
+    let queue = dev.new_queue()?
+    let lib = dev.new_library(MSL_TABLE_SHADER)?
+    let cache = lib.new_pipeline_cache()?
+    let pipe_render = cache.get("table_render")?
+
+    let px_w = (logical_w.to_f32() * scale_factor + 0.5).to_u64()
+    let px_h = (logical_h.to_f32() * scale_factor + 0.5).to_u64()
+    let out_bytes = px_w * px_h * 4u64
+
+    let uniform_buf = dev.new_buffer(UNIFORM_BYTES)?
+    let cols_buf = dev.new_buffer(COLS_BUF_BYTES)?
+    let rows_buf = dev.new_buffer(ROWS_BUF_BYTES)?
+    let cell_text_buf = dev.new_buffer(CELL_TEXT_BYTES)?
+    let cell_meta_buf = dev.new_buffer(CELL_META_BYTES)?
+    let misc_text_buf = dev.new_buffer(MISC_TEXT_BYTES)?
+    let sdf_atlas_buf = dev.new_buffer(ATLAS_BYTES)?
+    let output_buf = dev.new_buffer(out_bytes)?
+
+    let alpha_host = bake_coretext_menlo_alpha()?
+    bake_atlas_sdf_gpu(dev, queue, cache, alpha_host, sdf_atlas_buf)?
+
+    TableRenderer {
+        dev,
+        queue,
+        lib,
+        cache,
+        pipe_render,
+        uniform_buf,
+        cols_buf,
+        rows_buf,
+        cell_text_buf,
+        cell_meta_buf,
+        misc_text_buf,
+        sdf_atlas_buf,
+        output_buf,
+        uniform_bytes: std.bytes.Bytes.zeroed(UNIFORM_BYTES),
+        cols_bytes: std.bytes.Bytes.zeroed(COLS_BUF_BYTES),
+        rows_bytes: std.bytes.Bytes.zeroed(ROWS_BUF_BYTES),
+        cell_text_bytes: std.bytes.Bytes.zeroed(CELL_TEXT_BYTES),
+        cell_meta_bytes: std.bytes.Bytes.zeroed(CELL_META_BYTES),
+        misc_text_bytes: std.bytes.Bytes.zeroed(MISC_TEXT_BYTES),
+        spark_scratch: std.buf.filled<f32>(SPARKLINE_SAMPLES, 0.5),
+        staging_bgra: std.bytes.Bytes.zeroed(out_bytes),
+        width: px_w,
+        height: px_h,
+        logical_w: logical_w.to_f32(),
+        logical_h: logical_h.to_f32(),
+        scale_factor,
+        device_name: dev_name,
+    }
+}
+
+pub fn TableRenderer.staging_view(me: TableRenderer) -> [u8] {
+    me.staging_bgra.view_of()
+}
+
+pub fn TableRenderer.close(move me: TableRenderer) needs { metal.MetalSys } {
+    me.output_buf.close()
+    me.sdf_atlas_buf.close()
+    me.misc_text_buf.close()
+    me.cell_meta_buf.close()
+    me.cell_text_buf.close()
+    me.rows_buf.close()
+    me.cols_buf.close()
+    me.uniform_buf.close()
+    me.pipe_render.close()
+    me.cache.close()
+    me.lib.close()
+    me.queue.close()
+    me.dev.close()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pack_cell_text(
+    tbl: DataTable,
+    row: FleetRowData,
+    col_idx: u64,
+    mut dst: [u8],
+    base_off: u64,
+) -> (u64, u32) {
+    let cap = base_off + CELL_TEXT_STRIDE
+    match col_idx {
+        0u64 => {
+            if row.is_tree_row {
+                let tr = tbl.tree_rows.get(row.tree_node_idx.to_u64())
+                let end = write_ascii_bytes(tr.label, mut dst, base_off, cap)
+                (end - base_off, 4u32)
+            } else {
+                let end = format_node_id(row.row_id, row.role_idx, mut dst, base_off, cap)
+                (end - base_off, 4u32)
+            }
+        }
+        1u64 => {
+            let end = write_ascii_bytes(region_name(row.region_idx), mut dst, base_off, cap)
+            (end - base_off, 0u32)
+        }
+        2u64 => {
+            let end = write_ascii_bytes(row.status.label(), mut dst, base_off, cap)
+            (end - base_off, 0u32)
+        }
+        3u64 => {
+            let p = write_f32_1dp(row.cpu_pct, mut dst, base_off, cap)
+            p = write_ascii_bytes("%", mut dst, p, cap)
+            (p - base_off, 4u32)
+        }
+        4u64 => {
+            let p = write_f32_1dp(row.p99_ms, mut dst, base_off, cap)
+            p = write_ascii_bytes(" ms", mut dst, p, cap)
+            let tag: u32 = if row.p99_ms >= 115.0 { 3u32 } else if row.p99_ms >= 47.0 { 2u32 } else { 1u32 }
+            (p - base_off, tag)
+        }
+        5u64 => (0u64, 0u32)
+        6u64 => {
+            let p = write_f32_1dp(row.rps_k, mut dst, base_off, cap)
+            p = write_ascii_bytes(" k/s", mut dst, p, cap)
+            (p - base_off, 4u32)
+        }
+        _ => {
+            let p = write_f32_1dp(row.mem_gb, mut dst, base_off, cap)
+            p = write_ascii_bytes(" GB", mut dst, p, cap)
+            (p - base_off, 0u32)
+        }
+    }
+}
+
+/// Packs visible columns, rows, sparklines, cell text, and filter overlay into
+/// pre-allocated staging buffers and executes ONE Metal compute pass (`0` heap allocs!).
+pub fn TableRenderer.dispatch(
+    mut me: TableRenderer,
+    tbl: DataTable,
+    cfg: RenderConfig,
+    mut stats: bm_core.FrameStats,
+) -> RenderReceipt needs { metal.MetalSys } fails { metal.Error } {
+    let t0 = std.perf.now_ns()
+
+    let body_h = me.logical_h - (TOP_CHROME_H + COL_HDR_H + STATUS_BAR_H)
+    let total_rows = tbl.visible_row_count()
+    let win = visible_row_window(tbl.scroll.pos_y, ROW_H_LOGICAL, body_h, total_rows)
+    let ncol = tbl.col_count()
+    let max_sy = tbl.max_scroll_y(body_h)
+    let max_sx = tbl.max_scroll_x(me.logical_w)
+
+    // 1. Pack Column Definitions + Header Titles into misc_text[0..255]
+    let cols_sl: [u8] = me.cols_bytes.slice_mut(0u64, COLS_BUF_BYTES)
+    let misc_sl: [u8] = me.misc_text_bytes.slice_mut(0u64, MISC_TEXT_BYTES)
+    let title_cursor: u64 = 0u64
+    let x_acc: f32 = 0.0
+
+    for c in 0u64..ncol {
+        let cd = tbl.cols.get(c)
+        let t_off = title_cursor
+        let t_end = write_ascii_bytes(cd.title, mut misc_sl, title_cursor, 250u64)
+        let t_len = t_end - t_off
+        title_cursor = t_end
+
+        let flags: u32 = 0u32
+        if cd.pinned_left { flags = flags | 1u32 }
+        if cd.sortable { flags = flags | 2u32 }
+        if tbl.sort.dir == .Asc && tbl.sort.col_idx == c { flags = flags | 4u32 }
+        if tbl.sort.dir == .Desc && tbl.sort.col_idx == c { flags = flags | 8u32 }
+        if tbl.resizing_col == c.to_i32() { flags = flags | 16u32 }
+
+        let base = c * COL_GPU_BYTES
+        put_f32_le(mut cols_sl, base + 0u64, x_acc)
+        put_f32_le(mut cols_sl, base + 4u64, cd.width)
+        put_u32_le(mut cols_sl, base + 8u64, cd.kind.to_u32())
+        put_u32_le(mut cols_sl, base + 12u64, cd.align.to_u32())
+        put_u32_le(mut cols_sl, base + 16u64, flags)
+        put_u32_le(mut cols_sl, base + 20u64, t_off.to_u32())
+        put_u32_le(mut cols_sl, base + 24u64, t_len.to_u32())
+        put_u32_le(mut cols_sl, base + 28u64, 0u32)
+        x_acc += cd.width
+    }
+
+    // Pack Quick-Filter Query into misc_text[256..319]
+    let qv = tbl.query_buf.view_of()
+    for qi in 0u64..tbl.query_len {
+        misc_sl[256u64 + qi] = qv[qi]
+    }
+    // Pack live match counter string ("4,812 / 100,000") into misc_text[320..383]
+    let mp = write_u64_commas(total_rows, mut misc_sl, 320u64, 383u64)
+    mp = write_ascii_bytes(" / ", mut misc_sl, mp, 383u64)
+    let denom = if tbl.mode == .TreeHierarchy { tbl.tree_rows.len() } else { VIRTUAL_ROW_COUNT }
+    mp = write_u64_commas(denom, mut misc_sl, mp, 383u64)
+    let match_str_len = mp - 320u64
+
+    // Pack Severity Filter label into misc_text[384..447]
+    let sp = write_ascii_bytes(tbl.severity_filter.label(), mut misc_sl, 384u64, 447u64)
+    let sev_str_len = sp - 384u64
+
+    // 2. Pack Visible Rows, 16-sample Sparklines, and Cell Text (0 heap allocs!)
+    let rows_sl: [u8] = me.rows_bytes.slice_mut(0u64, ROWS_BUF_BYTES)
+    let ctxt_sl: [u8] = me.cell_text_bytes.slice_mut(0u64, CELL_TEXT_BYTES)
+    let cmeta_sl: [u8] = me.cell_meta_bytes.slice_mut(0u64, CELL_META_BYTES)
+    let spk_sl: [f32] = std.buf.slice_mut<f32>(mut me.spark_scratch, 0u64, SPARKLINE_SAMPLES)
+
+    for slot in 0u64..win.visible_count {
+        let vis_idx = win.first_row + slot
+        let row = tbl.row_at(vis_idx)
+
+        let rflags: u32 = 0u32
+        if tbl.sel.is_selected(vis_idx) { rflags = rflags | 1u32 }
+        if tbl.sel.active_row == vis_idx { rflags = rflags | 2u32 }
+        if tbl.hover_vis_row == vis_idx.to_i32() { rflags = rflags | 4u32 }
+        if row.is_tree_row { rflags = rflags | 8u32 }
+        if row.has_children { rflags = rflags | 16u32 }
+        if row.expanded { rflags = rflags | 32u32 }
+
+        let rbase = slot * ROW_GPU_BYTES
+        put_u32_le(mut rows_sl, rbase + 0u64, vis_idx.to_u32())
+        put_u32_le(mut rows_sl, rbase + 4u64, rflags)
+        put_u32_le(mut rows_sl, rbase + 8u64, row.status.to_u32())
+        put_u32_le(mut rows_sl, rbase + 12u64, row.depth.to_u32())
+        put_f32_le(mut rows_sl, rbase + 16u64, clampf(row.cpu_pct / 100.0, 0.0, 1.0))
+        put_f32_le(mut rows_sl, rbase + 20u64, row.p99_ms)
+        put_u32_le(mut rows_sl, rbase + 24u64, row.tree_branch_mask)
+        put_u32_le(mut rows_sl, rbase + 28u64, if row.is_last_sibling { 1u32 } else { 0u32 })
+
+        fill_sparkline_16(row.row_id, row.status, row.cpu_pct, cfg.time_s, mut spk_sl)
+        for si in 0u64..SPARKLINE_SAMPLES {
+            put_f32_le(mut rows_sl, rbase + 32u64 + si * 4u64, spk_sl[si])
+        }
+
+        for c in 0u64..ncol {
+            let cell_i = slot * MAX_COLS + c
+            let (clen, ctag) = pack_cell_text(tbl, row, c, mut ctxt_sl, cell_i * CELL_TEXT_STRIDE)
+            let packed_meta = (clen.to_u32() & 255u32) | ((ctag & 255u32) << 8u32)
+            put_u32_le(mut cmeta_sl, cell_i * 4u64, packed_meta)
+        }
+    }
+
+    // 3. Pack Uniforms
+    let uni_sl: [u8] = me.uniform_bytes.slice_mut(0u64, UNIFORM_BYTES)
+    put_f32_le(mut uni_sl, 0u64, me.logical_w)
+    put_f32_le(mut uni_sl, 4u64, me.logical_h)
+    put_f32_le(mut uni_sl, 8u64, me.scale_factor)
+    put_f32_le(mut uni_sl, 12u64, cfg.time_s)
+
+    put_f32_le(mut uni_sl, 16u64, tbl.theme.to_u32().to_f32())
+    put_f32_le(mut uni_sl, 20u64, tbl.mode.to_u32().to_f32())
+    put_f32_le(mut uni_sl, 24u64, ncol.to_f32())
+    put_f32_le(mut uni_sl, 28u64, win.visible_count.to_f32())
+
+    put_f32_le(mut uni_sl, 32u64, tbl.scroll.pos_y)
+    put_f32_le(mut uni_sl, 36u64, tbl.scroll.pos_x)
+    put_f32_le(mut uni_sl, 40u64, max_sy)
+    put_f32_le(mut uni_sl, 44u64, max_sx)
+
+    put_f32_le(mut uni_sl, 48u64, TOP_CHROME_H)
+    put_f32_le(mut uni_sl, 52u64, COL_HDR_H)
+    put_f32_le(mut uni_sl, 56u64, ROW_H_LOGICAL)
+    put_f32_le(mut uni_sl, 60u64, STATUS_BAR_H)
+
+    put_f32_le(mut uni_sl, 64u64, win.first_row.to_f32())
+    put_f32_le(mut uni_sl, 68u64, total_rows.to_f32())
+    put_f32_le(mut uni_sl, 72u64, tbl.sort.col_idx.to_f32())
+    put_f32_le(mut uni_sl, 76u64, tbl.sort.dir.to_u32().to_f32())
+
+    put_f32_le(mut uni_sl, 80u64, tbl.hover_vis_row.to_f32())
+    put_f32_le(mut uni_sl, 84u64, tbl.resizing_col.to_f32())
+    put_f32_le(mut uni_sl, 88u64, tbl.hover_divider_col.to_f32())
+    put_f32_le(mut uni_sl, 92u64, tbl.pinned_width())
+
+    put_f32_le(mut uni_sl, 96u64, if tbl.filter_active { 1.0 } else { 0.0 })
+    put_f32_le(mut uni_sl, 100u64, tbl.query_len.to_f32())
+    put_f32_le(mut uni_sl, 104u64, tbl.severity_filter.to_u32().to_f32())
+    put_f32_le(mut uni_sl, 108u64, total_rows.to_f32())
+
+    put_f32_le(mut uni_sl, 112u64, cfg.active_tab.to_f32())
+    put_f32_le(mut uni_sl, 116u64, if cfg.demo_mode { 1.0 } else { 0.0 })
+    put_f32_le(mut uni_sl, 120u64, match_str_len.to_f32())
+    put_f32_le(mut uni_sl, 124u64, sev_str_len.to_f32())
+
+    // 4. Upload to Metal unified-memory buffers & run single compute pass
+    me.uniform_buf.write(0u64, me.uniform_bytes.view_of())?
+    me.cols_buf.write(0u64, me.cols_bytes.view_of())?
+    me.rows_buf.write(0u64, me.rows_bytes.view_of())?
+    me.cell_text_buf.write(0u64, me.cell_text_bytes.view_of())?
+    me.cell_meta_buf.write(0u64, me.cell_meta_bytes.view_of())?
+    me.misc_text_buf.write(0u64, me.misc_text_bytes.view_of())?
+
+    let cb = me.queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    enc.set_pipeline(me.pipe_render)?
+    enc.set_buffer(0u64, me.uniform_buf, 0u64)?
+    enc.set_buffer(1u64, me.cols_buf, 0u64)?
+    enc.set_buffer(2u64, me.rows_buf, 0u64)?
+    enc.set_buffer(3u64, me.cell_text_buf, 0u64)?
+    enc.set_buffer(4u64, me.cell_meta_buf, 0u64)?
+    enc.set_buffer(5u64, me.misc_text_buf, 0u64)?
+    enc.set_buffer(6u64, me.sdf_atlas_buf, 0u64)?
+    enc.set_buffer(7u64, me.output_buf, 0u64)?
+    enc.dispatch_threads(me.width, me.height, 1u64, 16u64, 16u64, 1u64)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+
+    let gpu_ns = cb.gpu_time_ns()
+    let out_sl: [u8] = me.staging_bgra.slice_mut(0u64, me.width * me.height * 4u64)
+    me.output_buf.read(0u64, mut out_sl)?
+
+    let t1 = std.perf.now_ns()
+    let wall_us = if t1 > t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+    let gpu_us = if gpu_ns > 0u64 {
+        let u = gpu_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    } else {
+        wall_us
+    }
+    stats.record_dispatch(gpu_us, wall_us)
+
+    RenderReceipt {
+        gpu_us,
+        wall_us,
+        first_row: win.first_row,
+        visible_rows: win.visible_count,
+    }
+}

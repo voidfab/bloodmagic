@@ -1,0 +1,462 @@
+namespace bm_richtext
+
+pub const ATLAS_W: u64 = 512u64
+pub const ATLAS_H: u64 = 384u64
+pub const ATLAS_CELL_W: u64 = 32u64
+pub const ATLAS_CELL_H: u64 = 64u64
+pub const ATLAS_COLS: u64 = 16u64
+pub const ATLAS_BYTES: u64 = 196608u64
+
+pub const UNIFORM_FLOATS: u64 = 32u64
+pub const ROW_H_LOGICAL: f32 = 19.0
+pub const CHAR_W_LOGICAL: f32 = 8.8
+pub const HEADER_H_LOGICAL: f32 = 46.0
+pub const STATUS_H_LOGICAL: f32 = 28.0
+pub const MINIMAP_W_LOGICAL: f32 = 88.0
+
+@derive(Copy, Eq, Show)
+pub struct RenderReceipt {
+    pub gpu_us: u64
+    pub wall_us: u64
+    pub first_row: u64
+    pub visible_rows: u64
+}
+
+@derive(Copy)
+pub struct RenderConfig {
+    pub time_s: f32
+    pub theme: EditorTheme
+    pub active_tab: u32
+    pub demo_mode: bool
+    pub gpu_ms_display: f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pack_u32_buf_to_le_bytes(src: buf<u32>, count: u64, mut dst: [u8]) {
+    for i in 0u64..count {
+        let v = src.get(i)
+        let off = i * 4u64
+        dst[off] = (v & 255u32).to_u8()
+        dst[off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+        dst[off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+        dst[off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+    }
+}
+
+priv fn make_anchor_str(ch: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(9u64)
+    b.push_str("|Hg ")
+    b.push_byte(ch)
+    b.push_str(" gH|")
+    try { b.to_str()? } catch {
+        std.Malformed { .. } => "|Hg ? gH|"
+    }
+}
+
+/// Rasterizes all 95 printable ASCII glyphs (32..126) with Apple CoreText Menlo
+/// into a perfectly baseline-aligned 512x384 grayscale atlas (16x6 grid of 32x64 cells).
+priv fn bake_coretext_menlo_alpha() -> std.bytes.Bytes needs { bm_type.CoreTextSys } fails { metal.Error } {
+    let atlas = std.bytes.Bytes.zeroed(ATLAS_BYTES)
+    let strip_w: u64 = 320u64
+    let strip_h: u64 = 80u64
+    let strip = std.bytes.Bytes.zeroed(strip_w * strip_h)
+
+        for ch_u in 33u64..127u64 {
+            let sample = make_anchor_str(ch_u.to_u8())
+            let strip_sl: [u8] = strip.slice_mut(0u64, strip_w * strip_h)
+            let _ = bm_type.rasterize_text_rect(
+                "Menlo-Regular",
+                sample,
+                42.0,
+                0.0,
+                strip_w.to_u32(),
+                strip_h.to_u32(),
+                0,
+                0,
+                strip_w.to_u32(),
+                strip_h.to_u32(),
+                bm_type.ALIGN_CENTER,
+                true,
+                mut strip_sl,
+            )?
+
+            let gi = ch_u - 32u64
+            let gx = gi % ATLAS_COLS
+            let gy = gi / ATLAS_COLS
+            let dst_x0 = gx * ATLAS_CELL_W
+            let dst_y0 = gy * ATLAS_CELL_H
+            let src_x0: u64 = (strip_w - ATLAS_CELL_W) / 2u64
+            let src_y0: u64 = (strip_h - ATLAS_CELL_H) / 2u64
+
+            let sv = strip.view_of()
+            let dst_sl: [u8] = atlas.slice_mut(0u64, ATLAS_BYTES)
+            for row in 0u64..ATLAS_CELL_H {
+                let sy_off = (src_y0 + row) * strip_w + src_x0
+                let dy_off = (dst_y0 + row) * ATLAS_W + dst_x0
+                for col in 0u64..ATLAS_CELL_W {
+                    dst_sl[dy_off + col] = sv[sy_off + col]
+                }
+            }
+        }
+    atlas
+}
+
+priv fn write_jfa_params(buf_params: metal.Buffer, width: u32, height: u32, step: u32, max_dist: f32) needs { metal.MetalSys } fails { metal.Error } {
+    let raw = std.bytes.Bytes.with_capacity(16u64)
+    raw.push_u32_le(width)
+    raw.push_u32_le(height)
+    raw.push_u32_le(step)
+    let fbits = max_dist.to_bits()
+    raw.push_u32_le(fbits)
+    buf_params.write(0u64, raw.view_of())?
+}
+
+/// Runs the one-time startup Jump-Flood SDF bake on the 512x384 CoreText Menlo atlas.
+priv fn bake_atlas_sdf_gpu(
+    dev: metal.Device,
+    queue: metal.Queue,
+    cache: metal.PipelineCache,
+    alpha_host: std.bytes.Bytes,
+    sdf_out_buf: metal.Buffer,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let p_seed = cache.get("rt_jfa_seed")?
+    defer p_seed.close()
+    let p_step = cache.get("rt_jfa_step")?
+    defer p_step.close()
+    let p_pack = cache.get("rt_jfa_pack")?
+    defer p_pack.close()
+
+    let alpha_buf = dev.new_buffer(ATLAS_BYTES)?
+    defer alpha_buf.close()
+    alpha_buf.write(0u64, alpha_host.view_of())?
+
+    let jfa_bytes = ATLAS_BYTES * 8u64 // float2 per pixel
+    let jfa_a = dev.new_buffer(jfa_bytes)?
+    defer jfa_a.close()
+    let jfa_b = dev.new_buffer(jfa_bytes)?
+    defer jfa_b.close()
+
+    let params_buf = dev.new_buffer(64u64)?
+    defer params_buf.close()
+
+    // Seed pass
+    write_jfa_params(params_buf, ATLAS_W.to_u32(), ATLAS_H.to_u32(), 1u32, 6.0)?
+    let cb0 = queue.new_command_buffer()?
+    defer cb0.close()
+    let e0 = cb0.compute_encoder()?
+    defer e0.close()
+    e0.set_pipeline(p_seed)?
+    e0.set_buffer(0u64, params_buf, 0u64)?
+    e0.set_buffer(1u64, alpha_buf, 0u64)?
+    e0.set_buffer(2u64, jfa_a, 0u64)?
+    e0.dispatch_threads(ATLAS_W, ATLAS_H, 1u64, 16u64, 16u64, 1u64)?
+    e0.end()?
+    cb0.commit()?
+    cb0.wait()?
+
+    // 4 JFA ping-pong steps: 8, 4, 2, 1 (covers radius >= 15px, plenty for max_dist=6.0)
+    let ping_a = true
+    let steps: [u32; 4] = [8u32, 4u32, 2u32, 1u32]
+    for si in 0u64..4u64 {
+        write_jfa_params(params_buf, ATLAS_W.to_u32(), ATLAS_H.to_u32(), steps[si], 6.0)?
+        let cbs = queue.new_command_buffer()?
+        defer cbs.close()
+        let es = cbs.compute_encoder()?
+        defer es.close()
+        es.set_pipeline(p_step)?
+        es.set_buffer(0u64, params_buf, 0u64)?
+        if ping_a {
+            es.set_buffer(1u64, jfa_a, 0u64)?
+            es.set_buffer(2u64, jfa_b, 0u64)?
+        } else {
+            es.set_buffer(1u64, jfa_b, 0u64)?
+            es.set_buffer(2u64, jfa_a, 0u64)?
+        }
+        es.dispatch_threads(ATLAS_W, ATLAS_H, 1u64, 16u64, 16u64, 1u64)?
+        es.end()?
+        cbs.commit()?
+        cbs.wait()?
+        ping_a = !ping_a
+    }
+
+    // Pack signed distance into uchar atlas
+    write_jfa_params(params_buf, ATLAS_W.to_u32(), ATLAS_H.to_u32(), 1u32, 6.0)?
+    let cbp = queue.new_command_buffer()?
+    defer cbp.close()
+    let ep = cbp.compute_encoder()?
+    defer ep.close()
+    ep.set_pipeline(p_pack)?
+    ep.set_buffer(0u64, params_buf, 0u64)?
+    ep.set_buffer(1u64, alpha_buf, 0u64)?
+    if ping_a {
+        ep.set_buffer(2u64, jfa_a, 0u64)?
+    } else {
+        ep.set_buffer(2u64, jfa_b, 0u64)?
+    }
+    ep.set_buffer(3u64, sdf_out_buf, 0u64)?
+    ep.dispatch_threads(ATLAS_W, ATLAS_H, 1u64, 16u64, 16u64, 1u64)?
+    ep.end()?
+    cbp.commit()?
+    cbp.wait()?
+}
+
+/// Persistent, zero-steady-state-allocation Apple Silicon Metal GPU Compute Renderer
+/// for `bm_richtext`. All GPU buffers, staging buffers, and the 512x384 CoreText Menlo
+/// SDF glyph atlas are created once at `create()` and reused across every frame.
+pub struct RichTextRenderer {
+    dev: metal.Device
+    queue: metal.Queue
+    lib: metal.Library
+    cache: metal.PipelineCache
+    pipe_render: metal.Pipeline
+    uniform_buf: metal.Buffer
+    cells_buf: metal.Buffer
+    row_meta_buf: metal.Buffer
+    minimap_buf: metal.Buffer
+    find_text_buf: metal.Buffer
+    sdf_atlas_buf: metal.Buffer
+    output_buf: metal.Buffer
+    staging_bgra: std.bytes.Bytes
+    cells_bytes: std.bytes.Bytes
+    row_meta_bytes: std.bytes.Bytes
+    minimap_bytes: std.bytes.Bytes
+    find_text_bytes: std.bytes.Bytes
+    uniform_host: buf<f32>
+    pub packer: ViewportPacker
+    pub width: u64
+    pub height: u64
+    pub dpr: f32
+    pub bgra_bytes: u64
+    pub device_name: str
+}
+
+pub fn RichTextRenderer.create(width: u64, height: u64, dpr: f32) -> RichTextRenderer needs { metal.MetalSys, bm_type.CoreTextSys } fails { metal.Error } {
+    if width == 0u64 || height == 0u64 || width > 8192u64 || height > 8192u64 {
+        fail metal.Error { message: "invalid RichTextRenderer dimensions" }
+    }
+    let eff_dpr = if dpr < 1.0 { 1.0 } else { dpr }
+    let bgra_bytes = width * height * 4u64
+    let cells_byte_len = MAX_VIS_CELLS * 4u64
+    let meta_byte_len = MAX_VIS_ROWS * 4u64 * 4u64
+    let minimap_byte_len = MINIMAP_BINS * 4u64
+    let find_byte_len = 128u64 * 4u64
+
+    let alpha_host = bake_coretext_menlo_alpha()?
+
+    let dev = metal.Device.system_default()?
+    errdefer dev.close()
+    let device_name = dev.name()
+
+    let queue = dev.new_queue()?
+    errdefer queue.close()
+    let lib = dev.new_library(MSL_RICHTEXT_SHADER)?
+    errdefer lib.close()
+    let cache = lib.new_pipeline_cache()?
+    errdefer cache.close()
+    let pipe_render = cache.get("richtext_render")?
+    errdefer pipe_render.close()
+
+    let uniform_buf = dev.new_buffer(UNIFORM_FLOATS * 4u64)?
+    errdefer uniform_buf.close()
+    let cells_buf = dev.new_buffer(cells_byte_len)?
+    errdefer cells_buf.close()
+    let row_meta_buf = dev.new_buffer(meta_byte_len)?
+    errdefer row_meta_buf.close()
+    let minimap_buf = dev.new_buffer(minimap_byte_len)?
+    errdefer minimap_buf.close()
+    let find_text_buf = dev.new_buffer(find_byte_len)?
+    errdefer find_text_buf.close()
+    let sdf_atlas_buf = dev.new_buffer(ATLAS_BYTES)?
+    errdefer sdf_atlas_buf.close()
+    let output_buf = dev.new_buffer(bgra_bytes)?
+    errdefer output_buf.close()
+
+    bake_atlas_sdf_gpu(dev, queue, cache, alpha_host, sdf_atlas_buf)?
+
+    RichTextRenderer {
+        dev,
+        queue,
+        lib,
+        cache,
+        pipe_render,
+        uniform_buf,
+        cells_buf,
+        row_meta_buf,
+        minimap_buf,
+        find_text_buf,
+        sdf_atlas_buf,
+        output_buf,
+        staging_bgra: std.bytes.Bytes.zeroed(bgra_bytes),
+        cells_bytes: std.bytes.Bytes.zeroed(cells_byte_len),
+        row_meta_bytes: std.bytes.Bytes.zeroed(meta_byte_len),
+        minimap_bytes: std.bytes.Bytes.zeroed(minimap_byte_len),
+        find_text_bytes: std.bytes.Bytes.zeroed(find_byte_len),
+        uniform_host: std.buf.filled<f32>(UNIFORM_FLOATS, 0.0),
+        packer: ViewportPacker.new(),
+        width,
+        height,
+        dpr: eff_dpr,
+        bgra_bytes,
+        device_name,
+    }
+}
+
+pub fn RichTextRenderer.close(move r: RichTextRenderer) needs { metal.MetalSys } {
+    r.output_buf.close()
+    r.sdf_atlas_buf.close()
+    r.find_text_buf.close()
+    r.minimap_buf.close()
+    r.row_meta_buf.close()
+    r.cells_buf.close()
+    r.uniform_buf.close()
+    r.pipe_render.close()
+    r.cache.close()
+    r.lib.close()
+    r.queue.close()
+    r.dev.close()
+}
+
+pub fn RichTextRenderer.staging_view(r: RichTextRenderer) -> [u8] {
+    r.staging_bgra.view_of()
+}
+
+/// Computes the target logical pixel position `(x, y)` of the caret for smooth spring glide.
+@budget(max_heap_allocs: 0)
+pub fn RichTextRenderer.caret_target_xy(
+    r: RichTextRenderer,
+    doc: VirtualDoc,
+    caret: CaretState,
+    scroll: ScrollState,
+) -> (f32, f32) {
+    let gut_w = gutter_width_px(doc.line_count(), CHAR_W_LOGICAL)
+    let text_x0 = gut_w + 14.0 - scroll.pos_x
+    let tx = text_x0 + caret.col.to_f32() * CHAR_W_LOGICAL
+    let ty = HEADER_H_LOGICAL + (caret.line.to_f32() * ROW_H_LOGICAL - scroll.pos_y) + ROW_H_LOGICAL * 0.5
+    (tx, ty)
+}
+
+/// Single-pass zero-steady-state-allocation Metal compute dispatch for the visible viewport.
+pub fn RichTextRenderer.dispatch(
+    mut r: RichTextRenderer,
+    doc: VirtualDoc,
+    caret: CaretState,
+    scroll: ScrollState,
+    search: SearchState,
+    cfg: RenderConfig,
+    mut stats: bm_core.FrameStats,
+) -> RenderReceipt needs { metal.MetalSys } fails { metal.Error } {
+    let lw = r.width.to_f32() / r.dpr
+    let lh = r.height.to_f32() / r.dpr
+    let ed_h = lh - HEADER_H_LOGICAL - STATUS_H_LOGICAL
+    let total = doc.line_count()
+    let gut_w = gutter_width_px(total, CHAR_W_LOGICAL)
+
+    let win = r.packer.pack_frame(doc, caret, scroll, search, ROW_H_LOGICAL, ed_h)
+
+    // Convert packed u32 buffers to LE byte views in place (0 heap allocs)
+    {
+        let dst: [u8] = r.cells_bytes.slice_mut(0u64, MAX_VIS_CELLS * 4u64)
+        pack_u32_buf_to_le_bytes(r.packer.cells_u32, MAX_VIS_CELLS, mut dst)
+    }
+    {
+        let dst: [u8] = r.row_meta_bytes.slice_mut(0u64, MAX_VIS_ROWS * 16u64)
+        pack_u32_buf_to_le_bytes(r.packer.row_meta_u32, MAX_VIS_ROWS * 4u64, mut dst)
+    }
+    {
+        let dst: [u8] = r.minimap_bytes.slice_mut(0u64, MINIMAP_BINS * 4u64)
+        pack_u32_buf_to_le_bytes(r.packer.minimap_u32, MINIMAP_BINS, mut dst)
+    }
+    {
+        let dst: [u8] = r.find_text_bytes.slice_mut(0u64, 128u64 * 4u64)
+        pack_u32_buf_to_le_bytes(r.packer.find_text_u32, 128u64, mut dst)
+    }
+
+    let total_content_h = total.to_f32() * ROW_H_LOGICAL
+    let max_scroll_y = if total_content_h > ed_h { total_content_h - ed_h } else { 1.0 }
+    let scroll_norm_y = clampf(scroll.pos_y / max_scroll_y, 0.0, 1.0)
+    let vp_norm_h = clampf(ed_h / (if total_content_h > 1.0 { total_content_h } else { 1.0 }), 0.04, 1.0)
+    let caret_vis = if caret.vis_y >= HEADER_H_LOGICAL - 4.0 && caret.vis_y <= HEADER_H_LOGICAL + ed_h + 4.0 { 1.0 } else { 0.0 }
+
+    r.uniform_host.set(0u64, r.width.to_f32())
+    r.uniform_host.set(1u64, r.height.to_f32())
+    r.uniform_host.set(2u64, r.dpr)
+    r.uniform_host.set(3u64, cfg.time_s)
+    r.uniform_host.set(4u64, 0.0)
+    r.uniform_host.set(5u64, HEADER_H_LOGICAL)
+    r.uniform_host.set(6u64, lw)
+    r.uniform_host.set(7u64, ed_h)
+    r.uniform_host.set(8u64, gut_w)
+    r.uniform_host.set(9u64, MINIMAP_W_LOGICAL)
+    r.uniform_host.set(10u64, ROW_H_LOGICAL)
+    r.uniform_host.set(11u64, CHAR_W_LOGICAL)
+    r.uniform_host.set(12u64, win.scroll_frac_px)
+    r.uniform_host.set(13u64, scroll.pos_x)
+    r.uniform_host.set(14u64, scroll_norm_y)
+    r.uniform_host.set(15u64, vp_norm_h)
+    r.uniform_host.set(16u64, caret.vis_x)
+    r.uniform_host.set(17u64, caret.vis_y)
+    r.uniform_host.set(18u64, caret.blink_phase)
+    r.uniform_host.set(19u64, caret_vis)
+    r.uniform_host.set(20u64, cfg.theme.id().to_f32())
+    r.uniform_host.set(21u64, if doc.mode == .VirtualLogs100k { 1.0 } else { 0.0 })
+    r.uniform_host.set(22u64, search.open_anim)
+    r.uniform_host.set(23u64, search.query_len.to_f32())
+    r.uniform_host.set(24u64, total.to_f32())
+    r.uniform_host.set(25u64, cfg.active_tab.to_f32())
+    r.uniform_host.set(26u64, cfg.gpu_ms_display)
+    r.uniform_host.set(27u64, if cfg.demo_mode { 1.0 } else { 0.0 })
+    r.uniform_host.set(28u64, win.first_row.to_f32())
+    r.uniform_host.set(29u64, win.visible_count.to_f32())
+    r.uniform_host.set(30u64, search.total_matches.to_f32())
+    r.uniform_host.set(31u64, 0.0)
+
+    r.uniform_buf.write_f32(0u64, r.uniform_host.view_of())?
+    r.cells_buf.write(0u64, r.cells_bytes.view_of())?
+    r.row_meta_buf.write(0u64, r.row_meta_bytes.view_of())?
+    r.minimap_buf.write(0u64, r.minimap_bytes.view_of())?
+    r.find_text_buf.write(0u64, r.find_text_bytes.view_of())?
+
+    let t0 = std.perf.now_ns()
+    let cb = r.queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    enc.set_pipeline(r.pipe_render)?
+    enc.set_buffer(0u64, r.uniform_buf, 0u64)?
+    enc.set_buffer(1u64, r.cells_buf, 0u64)?
+    enc.set_buffer(2u64, r.row_meta_buf, 0u64)?
+    enc.set_buffer(3u64, r.minimap_buf, 0u64)?
+    enc.set_buffer(4u64, r.find_text_buf, 0u64)?
+    enc.set_buffer(5u64, r.sdf_atlas_buf, 0u64)?
+    enc.set_buffer(6u64, r.output_buf, 0u64)?
+    enc.dispatch_threads(r.width, r.height, 1u64, 16u64, 16u64, 1u64)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    let t1 = std.perf.now_ns()
+
+    let gpu_ns = cb.gpu_time_ns()
+    let wall_ns = if t1 > t0 { t1 - t0 } else { 1000u64 }
+    let gpu_us = if gpu_ns > 0u64 {
+        let u = gpu_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    } else {
+        let u = wall_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    }
+    let wall_us = {
+        let u = wall_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    }
+
+    let out_sl: [u8] = r.staging_bgra.slice_mut(0u64, r.bgra_bytes)
+    r.output_buf.read(0u64, mut out_sl)?
+    stats.record_dispatch(gpu_us, wall_us)
+
+    RenderReceipt {
+        gpu_us,
+        wall_us,
+        first_row: win.first_row,
+        visible_rows: win.visible_count,
+    }
+}

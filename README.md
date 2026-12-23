@@ -1,10 +1,44 @@
 # bloodmagic
 
-Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + Blood WASM & WebGPU Browser Engine + 3D Split-Flap Mechanical Departure Boards + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + 2D Raymarched SDF Lighting & Volumetric Penumbra + Verlet Catenary Switchboard Physics + Multi-Camera Found-Footage & Entity Compositing + Microfiche Dossier Optics + Voice/Tape/Binaural DSP + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
+**Live Browser Playground (8 Zero-Import Blood WASM + WebGPU Apps): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
 
-## Workspace Packages (`59` Members) + Standalone Web Showcase
+Modular, zero-realloc **Blood `0.0.19` Core UI/UX Primitive Suite + Cross-Platform Zero-CoreText Typography (`bm_font`) + Single-Source WGSL Shader Pipeline (`bm_optics`/`bnaga`) + Live 8-App Blood WASM & WebGPU Playground (`docs/`) + Apple Silicon Metal GPU Compute + 3D Split-Flap Mechanical Boards + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + 2D Raymarched SDF Lighting + Verlet Switchboard Physics + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
 
-### 32 Core Libraries
+## Live Blood WASM + WebGPU Browser Playground (`docs/`)
+
+Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/bloodmagic/) (or run `python3 -m http.server 8080 --directory docs` locally — zero build step, zero external CDNs, zero JS host imports) to interact with the live Blood `0.0.19` WASM workbench (`playground_core.wasm`, `22.1 KB`) and **8** standalone freestanding Blood WASM + WebGPU WGSL showcases:
+
+| App | Path | Primitive | WASM Core (0 Imports) | Highlights |
+| --- | --- | --- | --- | --- |
+| **KineticBoard** | `docs/web_kinetic_board/` | `bm_splitflap` | `19.1 KB` | 144-drum gravity-hinged Solari split-flap board, Futaba 14-seg VFD & 6-tube Nixie array (`splitflap.wgsl`) |
+| **PatchBay** | `docs/web_patch_bay/` | `bm_patchbay` | `19.6 KB` | Modular synth TRS jack matrix with Verlet catenary cable physics & Web Audio (`patchbay.wgsl`) |
+| **LidarScan** | `docs/web_lidar_scan/` | `bm_lidar` | `11.9 KB` | Real-time volumetric point-cloud radar sweep & acoustic ping decay (`lidar.wgsl`) |
+| **NodeGraph Studio** | `docs/web_nodegraph_studio/` | `bm_nodegraph` | `27.0 KB` | Interactive 9-node spatial DAG with magnetic Bezier wires, cycle rejection, marquee select & minimap (`nodegraph.wgsl`) |
+| **Chart Studio** | `docs/web_chart_studio/` | `bm_charts` | `17.4 KB` | 4-pane GPU data-viz workbench: 256-pt streaming splines + EMA, 64-bar OHLCV candles, 8×3 spring bars & 32×16 heatmap (`charts.wgsl`) |
+| **Optics Glass** | `docs/web_optics_glass/` | `bm_optics` | `13.6 KB` | Single-source WGSL liquid-glass refraction, Snell chromatic dispersion & Fresnel caustics (`bm_optics.wgsl`) |
+| **Code Canvas 100K** | `docs/web_code_canvas/` | `bm_richtext` | `46.3 KB` | 100,000-line `O(1)` virtualized code & log editor with 11-kind tokenizer, spring caret, `Cmd+F` & minimap |
+| **DataGrid Studio 100K** | `docs/web_datagrid_studio/` | `bm_table` | `21.8 KB` | 100,000-row virtualized sortable/filterable data grid & hierarchical tree-table with spring scroll |
+
+## Workspace Packages (`75` Members) + Live Web Playground (`docs/`)
+
+### 42 Core MIT Libraries
+
+#### Core UI/UX Primitives, Plugin Architecture, Zero-CoreText Fonts & Single-Source WGSL (`10` Packages)
+
+| Package | Role | Dependencies |
+| --- | --- | --- |
+| `bm_theme/` | Zero-alloc (`caps: []`) **WCAG 2.1 contrast-checked theme token system** (Obsidian Dark, Paper Light, Swiss Minimal, High Contrast), sRGB luminance/contrast verifier & damped spring color morphing | Pure Blood (`caps: []`) |
+| `bm_plugin/` | Zero-alloc (`caps: []`) **typed capability-scoped plugin registry**, deterministic lifecycle hook dispatcher & theme-aware extension contracts | `bm_theme` (`caps: []`) |
+| `bm_layout/` | Zero-alloc (`caps: []`) **single-pass flexbox, split-pane & constraint geometry solver** over flat `f32` rect arenas | Pure Blood (`caps: []`) |
+| `bm_chrome/` | Zero-alloc **window chrome, dockable tab strips, status bars & `Cmd+K` boundary-aware fuzzy command palette** with Apple Silicon Metal GPU renderer | `metal`, `bm_core`, `bm_gpu`, `bm_type`, `bm_layout` |
+| `bm_charts/` | Persistent zero-realloc **4-pane GPU data-viz & telemetry charting engine**: 256-pt streaming area/spline + EMA, 1-2-5 Wilkinson ticks, 64-bar OHLCV candles, 8×3 spring latency bars & 32×16 bilinear thermal heatmap | `metal`, `bm_core`, `bm_gpu`, `bm_type` |
+| `bm_nodegraph/` | Pure-Blood (`caps: []`) **spatial DAG node-graph core** (cubic Bezier routing, magnetic port snapping, BFS cycle rejection, marquee select, undo/redo, minimap) + Apple Silicon Metal GPU compute renderer | `metal`, `bm_core`, `bm_gpu`, `bm_type` |
+| `bm_richtext/` | Pure-Blood (`caps: []`) **100,000-line `O(1)` virtualized rich-text / code & structured log editor core** (11-kind syntax tokenizer, critically-damped spring caret, `Cmd+F` search, undo/redo) + single-pass Metal GPU renderer | `metal`, `bm_core`, `bm_type` |
+| `bm_table/` | Pure-Blood (`caps: []`) **100,000-row virtualized sortable, filterable, column-resizable data grid & hierarchical tree-table core** + single-pass Metal GPU compute renderer | `metal`, `bm_core`, `bm_type` |
+| `bm_font/` | Cross-platform **zero-CoreText, zero-FFI (`caps: []`) pure-Blood TrueType/WOFF2 font loader, shaper, analytic Bezier R8 rasterizer & shelf atlas packer** feeding `bm_type` GPU JFA SDF (`OpenMono` OFL fonts bundled in `bm_font/assets/`) | `font_raster` (`woff`, `shape`, `font`, `brotli`) |
+| `bm_optics/` | **Single-source WGSL (`shaders/bm_optics.wgsl`) physical edge-refraction, Snell chromatic dispersion & Fresnel liquid-glass material engine** with in-process pure-Blood `bnaga` 4-target cross-compilation (Metal 2.4 MSL, Vulkan SPIR-V `0x07230203`, DX12 HLSL SM 5.1, WebGPU WGSL), checked-in `generated/bm_optics.{metal,spv,hlsl}`, `scripts/compile_wgsl.sh` & zero-alloc Metal compute renderer | `metal`, `bm_core`, `bm_gpu`, `bnaga` |
+
+#### GPU Compute, Typography, Tactile Controls, Optics, VFX, LIDAR, Physics & Anthology Libraries (`32` Packages)
 
 | Package | Role | Dependencies |
 | --- | --- | --- |
@@ -41,7 +75,18 @@ Modular, zero-realloc **Blood `0.0.19` + Apple Silicon Metal GPU Compute + Blood
 | `bm_patchbay/` | Persistent zero-realloc **Verlet catenary patch-cord physics (`16` cables × `16` nodes, `32` TRS jacks), modular signal routing graph & Apple Silicon Metal GPU cable/TRS jack renderer** (`PatchBay`, `PatchRenderer`, `JackDesc`, `CableState`, `CableStyle`, `HitTarget`, composable `MSL_PATCHBAY_LIB` + `src/bm_patchbay.metal`) | `metal`, `bm_core`, `bm_gpu` |
 | `bm_splitflap/` | Persistent zero-realloc **3D gravity-hinged Solari split-flap mechanical departure board (`6×24` = `144` drums, 48-char wheel), 14-segment Futaba VFD phosphor grid & stacked-cathode IN-18 Nixie tube bank** on Apple Silicon Metal compute (`SplitFlapBoard`, `SplitFlapRenderer`, `FlapColor`, `VfdStrip`, `NixieBank`, composable `MSL_SPLITFLAP_LIB`) | `metal`, `bm_core`, `bm_gpu`, `bm_type` |
 
-### 27 Flagship Examples
+### 33 Flagship Examples
+
+#### Core UI/UX Primitives, Cross-Platform Typography & Data-Viz Showcases (`6` Apps)
+
+| Example | Role | Packages Used |
+| --- | --- | --- |
+| `examples/chrome_workbench/` | **`CHROME WORKBENCH // WORKSPACE SHELL & CMD+K PALETTE`** — Interactive Apple Silicon Metal GPU desktop workbench showcasing `bm_layout` constraint splits, `bm_chrome` dockable tabs, status bar, fuzzy `Cmd+K` palette & JFA SDF chrome typography | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_drone`, `bm_layout`, `bm_chrome`, `ui` |
+| `examples/chart_studio/` | **`CHART STUDIO // 4-PANE GPU DATA-VIZ WORKBENCH`** — Full-bleed Apple Silicon Metal GPU charting studio on `bm_charts` (streaming splines + EMA, OHLCV candlesticks, spring bar groups, bilinear thermal heatmap, cursor-anchored zoom) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_charts`, `ui` |
+| `examples/nodegraph_studio/` | **`NODEGRAPH STUDIO // SPATIAL SHADER & AUDIO DAG`** — Interactive Metal GPU node-graph editor on `bm_nodegraph` (magnetic cubic Bezier wiring, typed port validation, cycle rejection, marquee selection, minimap & undo/redo) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_nodegraph`, `ui` |
+| `examples/code_canvas/` | **`CODE CANVAS // 100,000-LINE GPU CODE & LOG INSPECTOR`** — Interactive Metal GPU virtualized code/log editor on `bm_richtext` (100K lines at 60 fps, 11-kind syntax highlighting, spring caret, `Cmd+F` search & minimap scrubber) | `metal`, `bm_core`, `bm_export`, `bm_type`, `bm_richtext`, `ui` |
+| `examples/portable_type_demo/` | **`PORTABLE TYPE DEMO // ZERO-CORETEXT PURE-BLOOD WOFF2 -> GPU JFA SDF`** — Cross-platform `bm_font` (`OpenMono` WOFF2/Brotli + analytic R8 rasterization, zero CoreText FFI) feeding `bm_type` 11-pass GPU JFA SDF 6-material Retina 2x typography | `metal`, `bm_font`, `bm_type` |
+| `examples/datagrid_studio/` | **`DATAGRID STUDIO // 100,000-ROW GPU DATA GRID & TREE INSPECTOR`** — Interactive Apple Silicon Metal GPU virtualized 100K-row fleet/process telemetry table & hierarchical tree-table on `bm_table` (sorting, live filtering, resizable columns) | `metal`, `bm_core`, `bm_export`, `bm_type`, `bm_table`, `ui` |
 
 #### Frontier Split-Flap Boards, Typography, 3D PBR Controls, Metal VFX, Volumetric LIDAR, 2D SDF Lighting, Switchboard Physics & SCP Containment (`14` Apps)
 
@@ -117,15 +162,24 @@ let rc = field.step_and_shade(uniforms, 8u64, mut stats)?
 ## Quick Start
 
 ```sh
-# Check, lint all 58 own packages, and run the entire native test suite
+# Check, lint all 16 core UI/UX & cross-platform packages, and run the entire native test suite (347 tests)
 blood check
-blood lint bm_core bm_gpu bm_looks bm_glass bm_canvas bm_export bm_audio bm_scene bm_physics bm_wm bm_tactile bm_episode bm_sound bm_scene3d bm_camcorder bm_bathysphere bm_terminal bm_stripchart bm_tilering bm_type bm_controls bm_footage bm_drone bm_dossier bm_voice_fx bm_entity bm_vfx bm_lidar bm_lighting bm_patchbay bm_splitflap prism_studio avatar_studio hyperfluid_console aetherium_os photonic_fluid_os nexus_desktop signal09 orbital12 frequency04 stairwell087 mainframe079 siteecho meridian_vault type_foundry tactile_deck vfx_stage blindspot lidar_scan microfiche1974 specimen119 glass_garden shadow_lab patch_bay invisible_wing kinetic_board exchange093 platform04b
+blood lint bm_theme bm_plugin bm_layout bm_chrome bm_charts bm_nodegraph bm_richtext bm_font bm_optics bm_table chrome_workbench chart_studio nodegraph_studio code_canvas portable_type_demo datagrid_studio
 BLOOD_NO_VERDICT_CACHE=1 blood test --show-output
 
-# Serve the zero-build 19.1 KB Blood WASM + WebGPU browser showcase locally
-python3 -m http.server 8080 --directory web/kinetic_board
+# Serve the 8-app live Blood WASM + WebGPU playground locally (same tree published at voidfab.github.io/bloodmagic/)
+python3 -m http.server 8080 --directory docs
 
-# Build all 27 flagship apps
+# Verify single-source WGSL -> Metal / SPIR-V / HLSL artifacts for bm_optics
+./scripts/compile_wgsl.sh
+
+# Build the 6 new UI/UX & cross-platform flagship apps (plus all 27 existing apps)
+blood build chrome_workbench.main -o bloodmagic-chrome-workbench
+blood build chart_studio.main -o bloodmagic-chart-studio
+blood build nodegraph_studio.main -o bloodmagic-nodegraph-studio
+blood build code_canvas.main -o bloodmagic-code-canvas
+blood build portable_type_demo.main -o bloodmagic-portable-type-demo
+blood build datagrid_studio.main -o bloodmagic-datagrid-studio
 blood build prism_studio.main -o bloodmagic-prism
 blood build avatar_studio.main -o bloodmagic-avatar
 blood build hyperfluid_console.main -o bloodmagic-hyperfluid
@@ -220,9 +274,12 @@ NEXUS_REPO_DIR=. ./bloodmagic-nexus
 ./scripts/package_app.sh ./bloodmagic-nexus NexusDesktop.app dev.voidfab.bloodmagic.nexus "Nexus Desktop"
 ```
 
-## Verified Apple Silicon Receipts (Apple M2 Max)
+## Verified Apple Silicon Receipts
 
-- **Workspace checks**: `blood check` PASS, `blood lint` **0 findings** across all **58** checked packages (`31` pure/Blood/CoreText/Metal libraries + `27` examples; `metal` FFI crate tested natively), **`231 / 231`** native tests PASS (`0` failed, `0` skipped, `0` refused).
+- **Workspace checks (`75` members: `42` core MIT libraries + `33` examples)**: `blood check` PASS, `blood lint` **0 findings** across all checked packages (including all `16` new UI/UX, cross-platform font & single-source WGSL packages), **`347 / 347`** native tests PASS (`0` failed, `0` skipped, `0` refused).
+- **Core UI/UX Primitives, Cross-Platform Fonts (`bm_font`), Single-Source WGSL (`bm_optics`/`bnaga`) & 8-App Live Playground (`docs/`)**:
+  - Native test suite proves WCAG 2.1 theme contrast & spring morphing (`bm_theme`), capability-scoped plugin dispatch (`bm_plugin`), flat-arena constraint layout (`bm_layout`), dockable tab chrome & fuzzy command palette (`bm_chrome`, `examples/chrome_workbench`), 4-pane GPU charting (`bm_charts`, `examples/chart_studio`), spatial DAG node graph with cycle rejection & undo/redo (`bm_nodegraph`, `examples/nodegraph_studio`), 100K-line virtualized rich-text code/log editor (`bm_richtext`, `examples/code_canvas`), 100K-row sortable/filterable data grid & tree-table (`bm_table`, `examples/datagrid_studio`), zero-CoreText pure-Blood WOFF2/Brotli -> analytic R8 -> GPU JFA SDF typography (`bm_font`, `examples/portable_type_demo`), and in-process `bnaga` single-source WGSL -> Metal 2.4 MSL / SPIR-V `0x07230203` / HLSL SM 5.1 compilation + 60-frame zero-alloc Metal GPU execution (`bm_optics`).
+  - `docs/` serves the zero-import Blood WASM playground (`22.1 KB`) and all **8** live Blood WASM + WebGPU apps (`web_kinetic_board`, `web_patch_bay`, `web_lidar_scan`, `web_nodegraph_studio`, `web_chart_studio`, `web_optics_glass`, `web_code_canvas`, `web_datagrid_studio`) at `https://voidfab.github.io/bloodmagic/` with HTTP `200 OK` verified on every HTML, WGSL, and `.wasm` asset.
 - **`bm_splitflap`, `examples/kinetic_board`, `examples/exchange093`, `examples/platform04b` & `web/kinetic_board` (19.1 KB Blood WASM + WebGPU)**:
   - Native test suite proves persistent 6×24 (`144`-drum) gravity-hinged Solari split-flap kinematics, 14-segment VFD phosphor grid & stacked-cathode Nixie bank Metal compute rendering (`bm_splitflap`, `examples/kinetic_board`), plus convergence SCP episodes `examples/exchange093` and `examples/platform04b` running clean procedural fallbacks on a fresh clone with `0` lint findings and `0` steady-state heap allocs; `web/kinetic_board/` ships the prebuilt **19.1 KB** freestanding Blood WASM + WebGPU WGSL showcase alongside its `web/bm_splitflap_wasm/` source.
 - **`bm_lighting`, `bm_patchbay` & 3 flagship showcases/episodes (`examples/shadow_lab`, `examples/patch_bay`, `examples/invisible_wing`)**:

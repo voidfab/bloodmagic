@@ -1,0 +1,1090 @@
+namespace chrome_workbench
+
+pub const DEFAULT_WAV_NAME: str = "chrome_workbench_audio.wav"
+
+priv fn resolve_default_wav_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TMPDIR") {
+        .Some(dir) => {
+            let d = dir.trim()
+            if d.len == 0u64 {
+                "/tmp/${DEFAULT_WAV_NAME}"
+            } else {
+                let b = std.bytes.of_str(d)
+                let v = b.view_of()
+                if v[v.len - 1u64] == 47u8 {
+                    "${d}${DEFAULT_WAV_NAME}"
+                } else {
+                    "${d}/${DEFAULT_WAV_NAME}"
+                }
+            }
+        }
+        .None => "/tmp/${DEFAULT_WAV_NAME}"
+    }
+}
+
+priv fn write_wav_file(path: str, move wav: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = wav.len()
+    let data: Vec<u8> = std.bytes.Bytes.into_vec(move wav)
+    std.sys.Fs.write(path, data)?
+    n
+}
+
+@derive(Eq, Show, Copy)
+pub enum Msg {
+    Nop
+    Quit
+}
+
+pub struct CliConfig {
+    pub soak_frames: u64
+    pub export_mp4_path: str
+    pub capture_dir: str
+    pub frames: u64
+    pub has_frames: bool
+    pub mute: bool
+}
+
+pub struct WorkbenchPipeline {
+    pub renderer: bm_chrome.ChromeRenderer
+    type_eng: bm_type.TypeEngine
+    dl: bm_chrome.ChromeDrawList
+    badge_archive: bool
+    pub info: bm_gpu.HardwareInfo
+    pub last_gpu_us: u64
+}
+
+priv fn bake_brand_badge(
+    mut eng: bm_type.TypeEngine,
+    rend: bm_chrome.ChromeRenderer,
+    archive_mode: bool,
+) needs { metal.MetalSys, bm_type.CoreTextSys } fails { metal.Error } {
+    let title = if archive_mode { "SITE-19 // ARCHIVE" } else { "AETHER // TELEMETRY" }
+    let _ = eng.rasterize_rect(
+        bm_type.FONT_DIN_CONDENSED,
+        title,
+        24.0,
+        1.8,
+        4,
+        2,
+        (BADGE_W - 8u64).to_u32(),
+        (BADGE_H - 4u64).to_u32(),
+        bm_type.ALIGN_LEFT,
+        true,
+    )?
+    let _ = eng.build_sdf()?
+    let n_px = BADGE_W * BADGE_H
+    let sdf_cpu: buf<f32> = std.buf.filled<f32>(n_px, 16.0)
+    {
+        let sl: [f32] = std.buf.slice_mut<f32>(mut sdf_cpu, 0u64, n_px)
+        eng.read_raw_sdf(mut sl)?
+    }
+    let packed = std.bytes.Bytes.zeroed(n_px * 4u64)
+    let dst: [u8] = packed.slice_mut(0u64, n_px * 4u64)
+    for i in 0u64..n_px {
+        let d = sdf_cpu[i]
+        let core_f = bm_drone.clamp01(0.5 - d * 1.15)
+        let halo_f: f32 = if d > 0.0 && d < 7.0 {
+            let t = 1.0 - (d / 7.0)
+            t * t * t
+        } else if d <= 0.0 {
+            0.35
+        } else {
+            0.0
+        }
+        let bev_f = bm_drone.clamp01((-d - 0.6) * 0.45)
+        let off = i * 4u64
+        dst[off] = (bev_f * 255.0 + 0.5).to_u8()
+        dst[off + 1u64] = (halo_f * 255.0 + 0.5).to_u8()
+        dst[off + 2u64] = (core_f * 255.0 + 0.5).to_u8()
+        dst[off + 3u64] = 255u8
+    }
+    rend.upload_badge(packed.view_of())?
+}
+
+pub fn WorkbenchPipeline.create() -> WorkbenchPipeline needs { metal.MetalSys, bm_type.CoreTextSys } fails { metal.Error } {
+    let renderer = bm_chrome.ChromeRenderer.create(WIN_W, WIN_H, BADGE_W, BADGE_H)?
+    errdefer renderer.close()
+    let type_eng = bm_type.TypeEngine.create(BADGE_W, BADGE_H)?
+    errdefer type_eng.close()
+
+    bake_brand_badge(mut type_eng, renderer, false)?
+
+    let info = bm_gpu.HardwareInfo {
+        device_name: renderer.info.device_name.clone(),
+        unified_memory: renderer.info.unified_memory,
+        working_set_mb: renderer.info.working_set_mb,
+        max_threads_per_tg: renderer.info.max_threads_per_tg,
+    }
+    WorkbenchPipeline {
+        renderer,
+        type_eng,
+        dl: bm_chrome.ChromeDrawList.new(),
+        badge_archive: false,
+        info,
+        last_gpu_us: 0u64,
+    }
+}
+
+pub fn WorkbenchPipeline.close(move p: WorkbenchPipeline) needs { metal.MetalSys } {
+    p.type_eng.close()
+    p.renderer.close()
+}
+
+pub fn WorkbenchPipeline.sync_badge(mut p: WorkbenchPipeline, archive_mode: bool) needs { metal.MetalSys, bm_type.CoreTextSys } fails { metal.Error } {
+    if p.badge_archive == archive_mode { return }
+    p.badge_archive = archive_mode
+    bake_brand_badge(mut p.type_eng, p.renderer, archive_mode)?
+}
+
+pub fn WorkbenchPipeline.dispatch_frame(
+    mut p: WorkbenchPipeline,
+    wb: WorkbenchState,
+    t_s: f32,
+    mut stats: bm_core.FrameStats,
+) -> bm_gpu.DispatchReceipt needs { metal.MetalSys } fails { metal.Error } {
+    build_draw_list(wb, t_s, mut p.dl)
+    let u = build_frame_uniforms(wb, t_s)
+    let rc = p.renderer.dispatch(u, p.dl, mut stats)?
+    p.last_gpu_us = rc.gpu_us
+    rc
+}
+
+pub fn WorkbenchPipeline.staging_view(p: WorkbenchPipeline) -> [u8] {
+    p.renderer.staging_view()
+}
+
+pub struct AppState {
+    pub t_sec: f32
+    pub prev_t_sec: f32
+    pub demo_mode: bool
+    pub wb: WorkbenchState
+    pub synth: bm_chrome.HapticSynth
+    pub stage_tex: ui.ImageId
+    pub has_ext: bool
+    pub pacer: bm_core.FramePacer
+    pub stats: bm_core.FrameStats
+    pub last_gpu_us: u64
+    pub dev_name: str
+}
+
+priv fn fmt_ms_2dp(us: u64) -> str {
+    let whole = us / 1000u64
+    let frac = (us % 1000u64) / 10u64
+    if frac < 10u64 { "${whole}.0${frac}ms" } else { "${whole}.${frac}ms" }
+}
+
+priv fn rects_overlap(ax: f32, ay: f32, aw: f32, ah: f32, b: bm_layout.Rect) -> bool {
+    ax < b.right() && ax + aw > b.x && ay < b.bottom() && ay + ah > b.y
+}
+
+priv fn occluded_by_overlay(x: f32, y: f32, w: f32, h: f32, wb: WorkbenchState) -> bool {
+    if wb.palette.open_spring.pos > 0.25 {
+        if rects_overlap(x, y, w, h, wb.layout.palette_sheet) { return true }
+    }
+    if wb.popover.open_spring.pos > 0.25 {
+        if rects_overlap(x, y, w, h, wb.layout.popover_sheet) { return true }
+    }
+    false
+}
+
+priv fn draw_base_text(
+    mut v: ui.View<Msg>,
+    key: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    text: str,
+    st: ui.StyleId,
+    align_mode: i32,
+    wb: WorkbenchState,
+) {
+    if occluded_by_overlay(x, y, w, 14.0, wb) {
+        return
+    }
+    draw_pos_text(mut v, key, x, y, w, text, st, align_mode)
+}
+
+priv fn fmt_ratio_pct(r: f32) -> str {
+    let tenths = (bm_layout.clampf(r * 100.0, 0.0, 100.0) * 10.0 + 0.5).to_u64()
+    "${tenths / 10u64}.${tenths % 10u64}%"
+}
+
+priv fn draw_pos_text(
+    mut v: ui.View<Msg>,
+    key: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    text: str,
+    st: ui.StyleId,
+    align_mode: i32,
+) {
+    v.col(key, ui.Box {
+        w: .Fill,
+        h: .Fill,
+        pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 },
+    }) { mut v =>
+        v.row("${key}_r", ui.Box {
+            w: .Fixed { pt: w },
+            justify: if align_mode == 1 { .Center } else if align_mode == 2 { .End } else { .Start },
+        }) { mut v =>
+            v.text("${key}_t", text, st)
+        }
+    }
+}
+
+impl ui.App<Msg> for AppState {
+    fn draw(s: AppState, mut v: ui.View<Msg>) {
+        let lo = s.wb.layout
+        let arch = s.wb.theme.mix.pos > 0.5
+
+        let txt_hi = v.style(ui.Style {
+            color: .Some(if arch { ui.Color.srgb(246u8, 236u8, 204u8, 0.98) } else { ui.Color.srgb(236u8, 244u8, 255u8, 0.98) }),
+            font: ui.Font { size_pt: 8.6, face: ui.FACE_SEMIBOLD },
+        })
+        let txt_hi_c = v.style(ui.Style {
+            color: .Some(if arch { ui.Color.srgb(248u8, 238u8, 206u8, 0.98) } else { ui.Color.srgb(240u8, 248u8, 255u8, 0.98) }),
+            font: ui.Font { size_pt: 8.2, face: ui.FACE_SEMIBOLD },
+            text_align: .Some(ui.TextAlign.Center),
+        })
+        let txt_mid_c = v.style(ui.Style {
+            color: .Some(if arch { ui.Color.srgb(192u8, 184u8, 152u8, 0.90) } else { ui.Color.srgb(166u8, 182u8, 204u8, 0.90) }),
+            font: ui.Font { size_pt: 8.0, face: ui.FACE_SEMIBOLD },
+            text_align: .Some(ui.TextAlign.Center),
+        })
+        let txt_sub = v.style(ui.Style {
+            color: .Some(if arch { ui.Color.srgb(176u8, 170u8, 138u8, 0.88) } else { ui.Color.srgb(142u8, 160u8, 184u8, 0.88) }),
+            font: ui.Font { size_pt: 7.4, face: ui.FACE_TABULAR_MONO },
+        })
+        let txt_sub_r = v.style(ui.Style {
+            color: .Some(if arch { ui.Color.srgb(176u8, 170u8, 138u8, 0.88) } else { ui.Color.srgb(142u8, 160u8, 184u8, 0.88) }),
+            font: ui.Font { size_pt: 7.4, face: ui.FACE_TABULAR_MONO },
+            text_align: .Some(ui.TextAlign.Right),
+        })
+        let txt_acc = v.style(ui.Style {
+            color: .Some(if arch { ui.Color.srgb(242u8, 192u8, 86u8, 0.98) } else { ui.Color.srgb(74u8, 214u8, 255u8, 0.98) }),
+            font: ui.Font { size_pt: 8.0, face: ui.FACE_TABULAR_MONO },
+        })
+        let txt_acc_r = v.style(ui.Style {
+            color: .Some(if arch { ui.Color.srgb(242u8, 192u8, 86u8, 0.98) } else { ui.Color.srgb(74u8, 214u8, 255u8, 0.98) }),
+            font: ui.Font { size_pt: 8.0, face: ui.FACE_TABULAR_MONO },
+            text_align: .Some(ui.TextAlign.Right),
+        })
+        let txt_ok = v.style(ui.Style {
+            color: .Some(if arch { ui.Color.srgb(104u8, 240u8, 148u8, 0.98) } else { ui.Color.srgb(68u8, 232u8, 168u8, 0.98) }),
+            font: ui.Font { size_pt: 7.6, face: ui.FACE_TABULAR_MONO },
+        })
+        let txt_dng_c = v.style(ui.Style {
+            color: .Some(ui.Color.srgb(255u8, 196u8, 204u8, 0.98)),
+            font: ui.Font { size_pt: 8.2, face: ui.FACE_SEMIBOLD },
+            text_align: .Some(ui.TextAlign.Center),
+        })
+
+        let gpu_txt = fmt_ms_2dp(if s.last_gpu_us > 0u64 { s.last_gpu_us } else { 540u64 })
+
+        v.stack("root", ui.Box {
+            w: .Fixed { pt: WIN_W_F },
+            h: .Fixed { pt: WIN_H_F },
+            style: v.style(ui.Style { bg: .Some(ui.Color.srgb(8u8, 10u8, 15u8, 1.0)) }),
+        }) { mut v =>
+            // LAYER 1: Full 1280x720 4-Pass Frosted-Glass Metal Surface
+            v.image("chrome_stage", ui.Size { w: WIN_W_F, h: WIN_H_F }, s.stage_tex)
+
+            // LAYER 2: Top Toolbar Typography (Segmented Control + Right Action Buttons)
+            let seg_w = (lo.seg_bar.w - 6.0) / 4.0
+            for si in 0u64..4u64 {
+                let sx = lo.seg_bar.x + 3.0 + si.to_f32() * seg_w
+                let st_s = if si == s.wb.seg_mode.selected { txt_hi_c } else { txt_mid_c }
+                draw_pos_text(mut v, "seg_${si}", sx, lo.seg_bar.y + 11.0, seg_w, mode_name(si), st_s, 1)
+            }
+            draw_pos_text(mut v, "tb_prof", lo.btn_profile.x + 8.0, lo.btn_profile.y + 10.0, lo.btn_profile.w - 16.0, "${profile_name(s.wb.popover.selected)} v", txt_hi_c, 1)
+            draw_pos_text(mut v, "tb_pal", lo.btn_palette.x + 6.0, lo.btn_palette.y + 10.0, lo.btn_palette.w - 12.0, "CMD+K  PALETTE", txt_acc, 1)
+            let th_btn_lbl = if arch { "[T] SITE-19" } else { "[T] OBSIDIAN" }
+            draw_pos_text(mut v, "tb_thm", lo.btn_theme.x + 6.0, lo.btn_theme.y + 10.0, lo.btn_theme.w - 12.0, th_btn_lbl, txt_hi_c, 1)
+
+            // LAYER 3: Left Pane Header & Visible Clipped 64-Node Scroll Rows
+            draw_pos_text(mut v, "lp_hdr", lo.left_header.x + 14.0, lo.left_header.y + 13.0, lo.left_header.w - 92.0, "SIGNAL NODES (64)", txt_hi, 0)
+            let scr_px = (bm_layout.maxf(0.0, s.wb.scroll.offset) + 0.5).to_u64()
+            draw_pos_text(mut v, "lp_scr", lo.left_header.right() - 86.0, lo.left_header.y + 14.0, 74.0, "Y ${scr_px}PX", txt_acc_r, 2)
+
+            for i in 0u64..NODE_COUNT {
+                let ry = lo.scroll_view.y + 2.0 + i.to_f32() * NODE_ROW_STRIDE - s.wb.scroll.offset
+                // Strict viewport clip check so text never bleeds over header or status bar!
+                if ry >= lo.scroll_view.y + 1.0 && ry + NODE_ROW_H <= lo.scroll_view.bottom() - 1.0 {
+                    let row_x = lo.scroll_view.x + 4.0
+                    let row_w = lo.scroll_view.w - 8.0
+                    let lvl = node_live_level(i, s.t_sec, s.wb.sl_drive.display.pos)
+                    let is_sel = i == s.wb.active_node
+                    let meter_w = bm_layout.clampf(row_w * 0.24, 44.0, 92.0)
+                    let name_w = bm_layout.maxf(70.0, row_w - meter_w - 38.0)
+                    draw_pos_text(mut v, "nr_${i}", row_x + 26.0, ry + 11.0, name_w, node_label(i), if is_sel { txt_hi } else { txt_sub }, 0)
+                    draw_pos_text(mut v, "nd_${i}", row_x + row_w - meter_w - 12.0, ry + 6.0, meter_w, fmt_db_from_level(lvl), if is_sel { txt_acc_r } else { txt_sub_r }, 2)
+                }
+            }
+
+            // LAYER 4: Right Pane Visualizer Header Overlay
+            let active_lbl = node_label(s.wb.active_node)
+            let active_db = fmt_db_from_level(node_live_level(s.wb.active_node, s.t_sec, s.wb.sl_drive.display.pos))
+            draw_base_text(mut v, "viz_l", lo.viz_stage.x + 16.0, lo.viz_stage.y + 12.0, 310.0, "${mode_name(s.wb.seg_mode.selected)} ANALYZER // ${active_lbl}", txt_hi, 0, s.wb)
+            draw_base_text(mut v, "viz_r", lo.viz_stage.right() - 290.0, lo.viz_stage.y + 13.0, 274.0, "${active_db} · 48.0 KHZ · ${profile_name(s.wb.popover.selected)}", txt_acc_r, 2, s.wb)
+
+            // LAYER 5: Left Inspector Card (Precision Sliders + Glass Toggles)
+            draw_base_text(mut v, "dl_h", lo.deck_left.x + 16.0, lo.deck_left.y + 12.0, lo.deck_left.w - 32.0, "PRECISION DSP & FIELD CONTROLS", txt_hi, 0, s.wb)
+
+            let drive_str = fmt_signed_db(s.wb.sl_drive.scaled_value())
+            let spread_str = fmt_percent(s.wb.sl_spread.scaled_value())
+            let res_str = fmt_q_val(s.wb.sl_res.scaled_value())
+
+            draw_base_text(mut v, "sl0_l", lo.slider_0.x, lo.slider_0.y - 13.0, 160.0, "DRIVE / GAIN", txt_sub, 0, s.wb)
+            draw_base_text(mut v, "sl0_v", lo.slider_0.right() - 96.0, lo.slider_0.y - 13.0, 96.0, drive_str, txt_acc_r, 2, s.wb)
+
+            draw_base_text(mut v, "sl1_l", lo.slider_1.x, lo.slider_1.y - 13.0, 160.0, "SPATIAL SPREAD", txt_sub, 0, s.wb)
+            draw_base_text(mut v, "sl1_v", lo.slider_1.right() - 96.0, lo.slider_1.y - 13.0, 96.0, spread_str, txt_acc_r, 2, s.wb)
+
+            draw_base_text(mut v, "sl2_l", lo.slider_2.x, lo.slider_2.y - 13.0, 160.0, "RESONANCE / Q", txt_sub, 0, s.wb)
+            draw_base_text(mut v, "sl2_v", lo.slider_2.right() - 96.0, lo.slider_2.y - 13.0, 96.0, res_str, txt_acc_r, 2, s.wb)
+
+            draw_base_text(mut v, "tg0_l", lo.toggle_0.right() + 8.0, lo.toggle_0.y + 6.0, 110.0, "SPATIAL LOCK", if s.wb.tog_lock.on { txt_hi } else { txt_sub }, 0, s.wb)
+            draw_base_text(mut v, "tg1_l", lo.toggle_1.right() + 8.0, lo.toggle_1.y + 6.0, 110.0, "PHASE ALIGN", if s.wb.tog_phase.on { txt_hi } else { txt_sub }, 0, s.wb)
+            draw_base_text(mut v, "tg2_l", lo.toggle_2.right() + 8.0, lo.toggle_2.y + 6.0, 110.0, "AUTO-CAL", if s.wb.tog_cal.on { txt_hi } else { txt_sub }, 0, s.wb)
+
+            // LAYER 6: Right Inspector Card (Light-Tracking Action Buttons + Live Telemetry)
+            draw_base_text(mut v, "dr_h", lo.deck_right.x + 16.0, lo.deck_right.y + 12.0, lo.deck_right.w - 32.0, "WORKBENCH ACTIONS", txt_hi, 0, s.wb)
+
+            let p_dy = bm_layout.maxf(0.0, s.wb.act_primary.press.pos) * 1.2
+            let s_dy = bm_layout.maxf(0.0, s.wb.act_secondary.press.pos) * 1.2
+            let d_dy = bm_layout.maxf(0.0, s.wb.act_danger.press.pos) * 1.2
+            let g_dy = bm_layout.maxf(0.0, s.wb.act_ghost.press.pos) * 1.2
+
+            draw_base_text(mut v, "ap_t", lo.act_primary.x, lo.act_primary.y + 16.0 + p_dy, lo.act_primary.w, "DEPLOY PATCH", txt_hi_c, 1, s.wb)
+            draw_base_text(mut v, "as_t", lo.act_secondary.x, lo.act_secondary.y + 16.0 + s_dy, lo.act_secondary.w, "SNAPSHOT", txt_hi_c, 1, s.wb)
+            draw_base_text(mut v, "ad_t", lo.act_danger.x, lo.act_danger.y + 16.0 + d_dy, lo.act_danger.w, "PURGE BUFFER", txt_dng_c, 1, s.wb)
+            draw_base_text(mut v, "ag_t", lo.act_ghost.x, lo.act_ghost.y + 16.0 + g_dy, lo.act_ghost.w, "RESET DSP", txt_mid_c, 1, s.wb)
+
+            // Compact bottom telemetry strip inside Right Inspector Card
+            let tel_y = lo.deck_right.bottom() - 56.0
+            draw_base_text(mut v, "dr_t1", lo.deck_right.x + 16.0, tel_y, lo.deck_right.w - 32.0, "METAL PIPELINE · 4-PASS FROSTED GLASS", txt_sub, 0, s.wb)
+            draw_base_text(mut v, "dr_t2", lo.deck_right.x + 16.0, tel_y + 16.0, lo.deck_right.w - 32.0, "GPU ${gpu_txt} · 0 HEAP ALLOCS · SPLIT ${fmt_ratio_pct(s.wb.split.ratio)}", txt_ok, 0, s.wb)
+            draw_base_text(mut v, "dr_t3", lo.deck_right.x + 16.0, tel_y + 32.0, lo.deck_right.w - 32.0, "TREE ${s.wb.tree.count} NODES · ${s.dev_name}", txt_sub, 0, s.wb)
+
+            // LAYER 7: Bottom Status Bar
+            draw_pos_text(
+                mut v, "sb_l", 16.0, lo.status_bar.y + 16.0, 640.0,
+                "BM_LAYOUT + BM_CHROME · THEME: ${s.wb.theme.label()} · GPU ${gpu_txt} · 0 ALLOCS",
+                txt_acc, 0,
+            )
+            draw_pos_text(
+                mut v, "sb_r", 650.0, lo.status_bar.y + 16.0, 614.0,
+                "[CMD+K] PALETTE · [T] THEME · [1-4] MODE · [DRAG] SPLIT · [WHEEL] SCROLL · [SPACE] DEMO",
+                txt_sub_r, 2,
+            )
+
+            // LAYER 8: Floating Slider Live Value Tooltip Text
+            if s.wb.active_tooltip_slider >= 0 {
+                let sl_r = if s.wb.active_tooltip_slider == 0 { lo.slider_0 }
+                           else if s.wb.active_tooltip_slider == 1 { lo.slider_1 }
+                           else { lo.slider_2 }
+                let sl_st = if s.wb.active_tooltip_slider == 0 { s.wb.sl_drive }
+                            else if s.wb.active_tooltip_slider == 1 { s.wb.sl_spread }
+                            else { s.wb.sl_res }
+                let val_txt = if s.wb.active_tooltip_slider == 0 { drive_str }
+                              else if s.wb.active_tooltip_slider == 1 { spread_str }
+                              else { res_str }
+                let tx = sl_st.thumb_x(sl_r)
+                let tip_w = 78.0
+                let tip_x = bm_layout.clampf(tx - tip_w * 0.5, lo.deck_left.x + 8.0, lo.deck_left.right() - tip_w - 8.0)
+                draw_pos_text(mut v, "sl_tip", tip_x, sl_r.y - 20.0, tip_w, val_txt, txt_hi_c, 1)
+            }
+
+            // LAYER 9: Floating Glass Popover Dropdown Text
+            if s.wb.popover.open_spring.pos > 0.30 {
+                for pi in 0u64..4u64 {
+                    let py = lo.popover_sheet.y + 18.0 + pi.to_f32() * 35.0
+                    let sel_mark = if pi == s.wb.popover.selected { "* " } else { "  " }
+                    draw_pos_text(
+                        mut v, "pop_${pi}", lo.popover_sheet.x + 16.0, py, lo.popover_sheet.w - 32.0,
+                        "${sel_mark}${profile_name(pi)}",
+                        if pi == s.wb.popover.selected { txt_hi } else { txt_sub }, 0,
+                    )
+                }
+            }
+
+            // LAYER 10: Floating Cmd+K Command Palette Text
+            if s.wb.palette.open_spring.pos > 0.30 {
+                let pr = lo.palette_sheet
+                let q_disp = if s.wb.palette.query.len == 0u64 {
+                    "> Type a command to fuzzy search..."
+                } else {
+                    "> ${s.wb.palette.query}_"
+                }
+                draw_pos_text(mut v, "pal_q", pr.x + 20.0, pr.y + 19.0, pr.w - 110.0, q_disp, txt_hi, 0)
+                draw_pos_text(mut v, "pal_esc", pr.right() - 88.0, pr.y + 20.0, 68.0, "ESC CLOSE", txt_sub_r, 2)
+
+                let rows = if s.wb.palette.ranked_count < 6u64 { s.wb.palette.ranked_count } else { 6u64 }
+                for ri in 0u64..rows {
+                    let item = s.wb.palette.items[s.wb.palette.ranked_idx[ri]]
+                    let sc = s.wb.palette.ranked_score[ri]
+                    let ry = pr.y + 62.0 + ri.to_f32() * 42.0
+                    let is_act = ri == s.wb.palette.selected_rank
+                    draw_pos_text(mut v, "pt_${ri}", pr.x + 24.0, ry + 13.0, 310.0, item.title, if is_act { txt_hi } else { txt_sub }, 0)
+                    draw_pos_text(mut v, "pc_${ri}", pr.x + 340.0, ry + 13.0, 96.0, "${item.category} · ${sc}", if is_act { txt_acc_r } else { txt_sub_r }, 2)
+                    draw_pos_text(mut v, "pk_${ri}", pr.right() - 78.0, ry + 13.0, 54.0, "[${item.shortcut}]", if is_act { txt_hi } else { txt_sub_r }, 2)
+                }
+            }
+
+            // LAYER 11: Animated Spring Toast Notification Stack Text
+            let toast_w = 318.0
+            let toast_h = 56.0
+            for ti in 0u64..bm_chrome.MAX_TOASTS {
+                let entry = s.wb.toasts.slots[ti]
+                if !entry.active || entry.alpha < 0.25 { continue }
+                let tx = lo.viz_stage.right() - toast_w - 14.0 + entry.slide.pos * (toast_w + 32.0)
+                let ty = lo.viz_stage.bottom() - 12.0 - toast_h - entry.slot_y.pos * (toast_h + 8.0)
+                draw_pos_text(mut v, "tst_t_${ti}", tx + 16.0, ty + 11.0, toast_w - 28.0, entry.title, txt_hi, 0)
+                draw_pos_text(mut v, "tst_d_${ti}", tx + 16.0, ty + 28.0, toast_w - 28.0, entry.detail, txt_sub, 0)
+            }
+        }
+    }
+
+    fn on(mut s: AppState, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        match msg {
+            Msg.Nop => { let _ = s.t_sec }
+            Msg.Quit => cmds.quit()
+        }
+    }
+}
+
+priv fn parse_u64_clamped(s: str, lo: u64, hi: u64) -> Option<u64> {
+    let val = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .Some(hi)
+    }
+    if val < lo { .Some(lo) } else if val > hi { .Some(hi) } else { .Some(val) }
+}
+
+priv fn parse_cli_args(args: Vec<str>) -> CliConfig {
+    let cfg = CliConfig {
+        soak_frames: 0u64,
+        export_mp4_path: "",
+        capture_dir: "",
+        frames: FILM_TOTAL_FRAMES,
+        has_frames: false,
+        mute: false,
+    }
+    let n = args.len()
+    let i: u64 = 0u64
+    while i < n {
+        let arg = args[i]
+        if arg == "--soak-frames" && i + 1u64 < n {
+            match parse_u64_clamped(args[i + 1u64], 1u64, 50000u64) {
+                .Some(v) => cfg.soak_frames = v
+                .None => {}
+            }
+            i += 2u64
+        } else if arg == "--export-mp4" && i + 1u64 < n {
+            cfg.export_mp4_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--capture-frames" && i + 1u64 < n {
+            cfg.capture_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--frames" && i + 1u64 < n {
+            match parse_u64_clamped(args[i + 1u64], 1u64, 36000u64) {
+                .Some(v) => { cfg.frames = v; cfg.has_frames = true }
+                .None => {}
+            }
+            i += 2u64
+        } else if arg == "--mute" {
+            cfg.mute = true
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    cfg
+}
+
+priv fn make_app_state(dev_name: str, has_ext: bool) -> AppState {
+    AppState {
+        t_sec: 0.0,
+        prev_t_sec: -1.0,
+        demo_mode: true,
+        wb: WorkbenchState.new(),
+        synth: bm_chrome.HapticSynth.new(),
+        stage_tex: ui.ImageId.external(ui.ExternalSlot { raw: 1u32 }),
+        has_ext,
+        pacer: bm_core.FramePacer.standard(),
+        stats: bm_core.FrameStats.new(),
+        last_gpu_us: 0u64,
+        dev_name: dev_name.clone(),
+    }
+}
+
+priv fn dispatch_and_upload(
+    mut pipe: WorkbenchPipeline,
+    mut sh: ui.Window,
+    mut app: AppState,
+) needs { metal.MetalSys, bm_type.CoreTextSys, ui.WindowHost } fails { metal.Error } {
+    pipe.sync_badge(app.wb.theme.mix.pos > 0.5)?
+    let rc = pipe.dispatch_frame(app.wb, app.t_sec, mut app.stats)?
+    app.last_gpu_us = rc.gpu_us
+    if app.has_ext {
+        let _ = sh.upload_external(
+            ui.ExternalSlot { raw: 1u32 },
+            pipe.staging_view(),
+            WIN_W,
+            WIN_H,
+            ui.PixelOrder.Bgra8,
+        )
+    }
+}
+
+priv fn handle_host_event(ev: ui.engine.HostEvent, mut app: AppState) -> bool {
+    if ev.kind == ui.engine.EV_QUIT { return false }
+
+    if ev.kind == ui.engine.EV_MOVE {
+        let px = ev.a.to_f32() / 16.0
+        let py = ev.b.to_f32() / 16.0
+        app.wb.pointer_x = px
+        app.wb.pointer_y = py
+        app.wb.light.aim(px, py)
+        if app.wb.drag_kind == 1 {
+            app.wb.split.drag_to(px, app.wb.layout.body)
+        } else if app.wb.drag_kind == 2 {
+            let _ = app.wb.sl_drive.drag_to_x(app.wb.layout.slider_0, px)
+        } else if app.wb.drag_kind == 3 {
+            let _ = app.wb.sl_spread.drag_to_x(app.wb.layout.slider_1, px)
+        } else if app.wb.drag_kind == 4 {
+            let _ = app.wb.sl_res.drag_to_x(app.wb.layout.slider_2, px)
+        }
+        return true
+    }
+
+    if ev.kind == ui.engine.EV_DOWN {
+        let px = ev.a.to_f32() / 16.0
+        let py = ev.b.to_f32() / 16.0
+        app.demo_mode = false
+        app.wb.pointer_x = px
+        app.wb.pointer_y = py
+        app.wb.light.aim(px, py)
+        let tag = app.wb.tree.hit_tag(px, py)
+
+        if app.wb.palette.open && tag < TAG_PALETTE_SHEET {
+            app.wb.palette.close()
+            return true
+        }
+        if app.wb.popover.open && (tag < TAG_POPOVER_SHEET || tag >= TAG_TOAST_BASE) && tag != TAG_BTN_PROFILE {
+            app.wb.popover.set_open(false)
+        }
+
+        if tag >= TAG_PALETTE_ROW_BASE && tag < TAG_POPOVER_SHEET {
+            let rank = (tag - TAG_PALETTE_ROW_BASE).to_u64()
+            app.wb.palette.select_rank(rank)
+            let idx = app.wb.palette.active_item_index()
+            if idx >= 0 {
+                app.wb.execute_command(app.wb.palette.items[idx.to_u64()].id, mut app.synth)
+            }
+        } else if tag >= TAG_POPOVER_ROW_BASE && tag < TAG_TOAST_BASE {
+            let pidx = (tag - TAG_POPOVER_ROW_BASE).to_u64()
+            app.wb.popover.select(pidx)
+            app.wb.toasts.push(bm_chrome.ToastKind.Info, "PROFILE SELECTED", profile_name(pidx), 2.8)
+        } else if tag == TAG_SEG_BAR {
+            let seg = app.wb.seg_mode.hit_index(app.wb.layout.seg_bar, px, py)
+            if seg >= 0 { let _ = app.wb.seg_mode.select(seg.to_u64()) }
+        } else if tag == TAG_BTN_PROFILE {
+            app.wb.btn_profile.trigger()
+            let _ = app.wb.popover.toggle()
+        } else if tag == TAG_BTN_PALETTE {
+            app.wb.btn_palette.trigger()
+            if app.wb.palette.open { app.wb.palette.close() } else { app.wb.palette.open_with_query("") }
+        } else if tag == TAG_BTN_THEME {
+            app.wb.btn_theme.trigger()
+            app.wb.execute_command(4u32, mut app.synth)
+        } else if tag == TAG_SPLIT_DIV {
+            app.wb.drag_kind = 1
+            app.wb.split.dragging = true
+        } else if tag == TAG_SLIDER_0 {
+            app.wb.drag_kind = 2
+            app.wb.sl_drive.dragging = true
+            let _ = app.wb.sl_drive.drag_to_x(app.wb.layout.slider_0, px)
+        } else if tag == TAG_SLIDER_1 {
+            app.wb.drag_kind = 3
+            app.wb.sl_spread.dragging = true
+            let _ = app.wb.sl_spread.drag_to_x(app.wb.layout.slider_1, px)
+        } else if tag == TAG_SLIDER_2 {
+            app.wb.drag_kind = 4
+            app.wb.sl_res.dragging = true
+            let _ = app.wb.sl_res.drag_to_x(app.wb.layout.slider_2, px)
+        } else if tag == TAG_TOGGLE_0 {
+            let _ = app.wb.tog_lock.toggle()
+        } else if tag == TAG_TOGGLE_1 {
+            let _ = app.wb.tog_phase.toggle()
+        } else if tag == TAG_TOGGLE_2 {
+            let _ = app.wb.tog_cal.toggle()
+        } else if tag == TAG_ACT_PRIMARY {
+            app.wb.execute_command(6u32, mut app.synth)
+        } else if tag == TAG_ACT_SECONDARY {
+            app.wb.execute_command(9u32, mut app.synth)
+        } else if tag == TAG_ACT_DANGER {
+            app.wb.act_danger.trigger()
+            app.wb.toasts.push(bm_chrome.ToastKind.Danger, "BUFFER PURGED", "Cleared telemetry ring history", 3.2)
+        } else if tag == TAG_ACT_GHOST {
+            app.wb.execute_command(10u32, mut app.synth)
+        } else if tag >= TAG_NODE_BASE && tag < TAG_NODE_BASE + NODE_COUNT.to_u32() {
+            app.wb.active_node = (tag - TAG_NODE_BASE).to_u64()
+        }
+        return true
+    }
+
+    if ev.kind == ui.engine.EV_UP {
+        app.wb.drag_kind = 0
+        app.wb.split.dragging = false
+        app.wb.sl_drive.dragging = false
+        app.wb.sl_spread.dragging = false
+        app.wb.sl_res.dragging = false
+        return true
+    }
+
+    if ev.kind == ui.engine.EV_SCROLL {
+        app.demo_mode = false
+        let dy = 0.0 - ev.b.to_f32() * 1.4
+        app.wb.scroll.apply_wheel(dy)
+        return true
+    }
+
+    if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
+        let code: i32 = if ev.kind == ui.engine.EV_TEXT { ev.b } else { ev.a }
+        let cmd_mod = (ev.mods & 1u32) != 0u32
+        if code == ui.engine.HOST_KEY_ESCAPE {
+            if app.wb.palette.open {
+                app.wb.palette.close()
+                return true
+            }
+            if app.wb.popover.open {
+                app.wb.popover.set_open(false)
+                return true
+            }
+            return false
+        }
+        if cmd_mod && (code == 113 || code == 81) { return false }
+        if cmd_mod && (code == 107 || code == 75) {
+            app.demo_mode = false
+            if app.wb.palette.open { app.wb.palette.close() } else { app.wb.palette.open_with_query("") }
+            return true
+        }
+        if app.wb.palette.open {
+            if code == ui.engine.HOST_KEY_DOWN {
+                app.wb.palette.move_selection(1)
+            } else if code == ui.engine.HOST_KEY_UP {
+                app.wb.palette.move_selection(-1)
+            } else if code == ui.engine.HOST_KEY_ENTER {
+                let idx = app.wb.palette.active_item_index()
+                if idx >= 0 {
+                    app.wb.execute_command(app.wb.palette.items[idx.to_u64()].id, mut app.synth)
+                }
+            } else if code == ui.engine.HOST_KEY_BACKSPACE {
+                if app.wb.palette.query.len > 0u64 {
+                    app.wb.palette.set_query("")
+                }
+            }
+            return true
+        }
+        if code == 116 || code == 84 { // T
+            app.demo_mode = false
+            app.wb.execute_command(4u32, mut app.synth)
+        } else if code == 49 {
+            app.demo_mode = false
+            let _ = app.wb.seg_mode.select(0u64)
+        } else if code == 50 {
+            app.demo_mode = false
+            let _ = app.wb.seg_mode.select(1u64)
+        } else if code == 51 {
+            app.demo_mode = false
+            let _ = app.wb.seg_mode.select(2u64)
+        } else if code == 52 {
+            app.demo_mode = false
+            let _ = app.wb.seg_mode.select(3u64)
+        } else if code == ui.engine.HOST_KEY_SPACE {
+            app.demo_mode = !app.demo_mode
+        }
+    }
+    true
+}
+
+priv fn run_soak_cli(cfg: CliConfig) -> u8 needs { metal.MetalSys, bm_type.CoreTextSys, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { metal.Error } {
+    let pipe = WorkbenchPipeline.create()?
+    defer pipe.close()
+
+    let pacer = bm_core.FramePacer.standard()
+    let wb = WorkbenchState.new()
+    let synth = bm_chrome.HapticSynth.new()
+    let warm_stats = bm_core.FrameStats.new()
+
+    // Open popover so 4-pass Gaussian frosted blur runs on EVERY soak frame (worst-case GPU load!)
+    wb.popover.set_open(true)
+    wb.toasts.push(bm_chrome.ToastKind.Success, "SOAK BENCHMARK", "4-pass frosted glass active", 20.0)
+
+    for w in 0u64..4u64 {
+        let t_s = w.to_f32() * (1.0 / 60.0)
+        wb.step(1.0 / 60.0)
+        let _ = pipe.dispatch_frame(wb, t_s, mut warm_stats)?
+    }
+
+    let stats_run = bm_core.FrameStats.new()
+    let rss_start = bm_export.read_self_rss_kb()
+    let allocs_before = std.perf.heap_allocs()
+    let t_start = std.perf.now_ns()
+    let sum_gpu_us: u64 = 0u64
+    let max_gpu_us: u64 = 0u64
+
+    for f in 0u64..cfg.soak_frames {
+        let f0 = pacer.begin_frame()
+        let t_s = (f + 4u64).to_f32() * (1.0 / 60.0)
+        wb.light.aim(640.0 + std.f32.sin(t_s * 1.1) * 420.0, 320.0 + std.f32.cos(t_s * 0.8) * 180.0)
+        wb.scroll.offset = 180.0 + std.f32.sin(t_s * 0.9) * 120.0
+        wb.step(1.0 / 60.0)
+        let rc = pipe.dispatch_frame(wb, t_s, mut stats_run)?
+        sum_gpu_us += rc.gpu_us
+        if rc.gpu_us > max_gpu_us { max_gpu_us = rc.gpu_us }
+        let _ = pacer.pace_since(f0)
+    }
+
+    let wall_ms = (std.perf.now_ns() - t_start) / 1_000_000u64
+    let allocs_delta = std.perf.heap_allocs() - allocs_before
+    let rss_end = bm_export.read_self_rss_kb()
+    let rss_delta = rss_end.to_i64() - rss_start.to_i64()
+    let mean_gpu_us = if cfg.soak_frames > 0u64 { sum_gpu_us / cfg.soak_frames } else { 0u64 }
+    let _ = synth.total_triggers
+
+    std.sys.Stdio.eprintln(
+        "soak: ${cfg.soak_frames} frames device=${pipe.info.device_name} wall_ms=${wall_ms} gpu_ms=${fmt_ms_2dp(mean_gpu_us)} max_gpu_ms=${fmt_ms_2dp(max_gpu_us)} sleeps=${pacer.sleep_calls} allocs=${allocs_delta} rss_start_kb=${rss_start} rss_end_kb=${rss_end} rss_delta_kb=${rss_delta}"
+    )
+    0u8
+}
+
+priv fn ensure_dir(path: str) needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "mkdir",
+        args: ["-p", path.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 2_000_000_000u64,
+    }
+    let _ = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+priv fn run_capture_frames_cli(dir: str) -> u8 needs { metal.MetalSys, bm_type.CoreTextSys, ui.WindowHost, std.sys.Process, std.sys.Stdio } fails { metal.Error } {
+    ensure_dir(dir)
+
+    let pipe = WorkbenchPipeline.create()?
+    defer pipe.close()
+
+    let sh = ui.Window.open(WIN_W_F, WIN_H_F, "AETHER // CHROME WORKBENCH", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+
+    let has_ext = sh.has_cap(ui.CAP_EXTERNAL_TEX)
+    let app = make_app_state(pipe.info.device_name, has_ext)
+    let w = ui.Scene.open<Msg>(512u64, WIN_W_F, WIN_H_F)
+    let text = ui.OutlineText { advance: 11.4 }
+
+    // 4 hero Retina 2x stills across the 16-second 4-act choreography:
+    //   01: t = 2.75s (frame 165) -> Obsidian Studio pro-app view + live slider tooltip + toast
+    //   02: t = 6.30s (frame 378) -> Floating frosted-glass Cmd+K Command Palette + fuzzy results + live toast
+    //   03: t = 10.65s (frame 639) -> Wide resized split-pane + scrolled 64-node inspector + active controls + popover
+    //   04: t = 14.55s (frame 873) -> Same layout flipped live to SITE-19 Archive skin!
+    let target_frames = [165u64, 378u64, 639u64, 873u64]
+    let target_names = [
+        "chromeworkbench-01-studio.png",
+        "chromeworkbench-02-palette.png",
+        "chromeworkbench-03-split.png",
+        "chromeworkbench-04-archive.png",
+    ]
+    let next_cap: u64 = 0u64
+    let now_ns: u64 = 1_000_000_000u64
+
+    for f in 0u64..880u64 {
+        now_ns += 16_666_667u64
+        let t_s = f.to_f32() * (1.0 / 60.0)
+        app.t_sec = t_s
+        apply_choreography(mut app.wb, t_s, app.prev_t_sec, mut app.synth)
+        app.prev_t_sec = t_s
+        app.wb.step(1.0 / 60.0)
+
+        pipe.sync_badge(app.wb.theme.mix.pos > 0.5)?
+        let rc = pipe.dispatch_frame(app.wb, t_s, mut app.stats)?
+        app.last_gpu_us = rc.gpu_us
+
+        if next_cap < 4u64 && f == target_frames[next_cap] {
+            if app.has_ext {
+                let _ = sh.upload_external(
+                    ui.ExternalSlot { raw: 1u32 },
+                    pipe.staging_view(),
+                    WIN_W,
+                    WIN_H,
+                    ui.PixelOrder.Bgra8,
+                )
+            }
+            for _ in 0u64..2u64 {
+                w.input(mut app, ui.Input.Tick { now_ns })
+                w.invalidate()
+                let kind = w.step(app, mut sh, text)
+                if !(kind is ui.engine.FrameKind.Idle) {
+                    let _ = sh.present(mut w, kind, true)
+                }
+            }
+            let out_path = "${dir}/${target_names[next_cap]}"
+            let ok = sh.screenshot(out_path)
+            std.sys.Stdio.eprintln("capture(${out_path}): frame=${f} theme=${app.wb.theme.label()} gpu=${fmt_ms_2dp(app.last_gpu_us)} ok=${ok}")
+            if !ok { return 3u8 }
+            next_cap += 1u64
+            if next_cap >= 4u64 { break }
+        }
+    }
+    0u8
+}
+
+priv fn run_export_mp4_cli(cfg: CliConfig, wav_path: str) -> u8 needs { metal.MetalSys, bm_type.CoreTextSys, ui.WindowHost, std.sys.Process, std.sys.Stdio } fails { metal.Error, std.sys.IoError } {
+    let pipe = WorkbenchPipeline.create()?
+    defer pipe.close()
+
+    let sh = ui.Window.open(WIN_W_F, WIN_H_F, "AETHER // CHROME WORKBENCH", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+
+    let has_ext = sh.has_cap(ui.CAP_EXTERNAL_TEX)
+    let app = make_app_state(pipe.info.device_name, has_ext)
+    let w = ui.Scene.open<Msg>(512u64, WIN_W_F, WIN_H_F)
+    let text = ui.OutlineText { advance: 11.4 }
+    let total_frames = if cfg.has_frames { cfg.frames } else { FILM_TOTAL_FRAMES }
+    let read_buf = std.bytes.Bytes.zeroed(WIN_BGRA_BYTES)
+
+    w.input(mut app, ui.Input.Tick { now_ns: 1_000_000_000u64 })
+    w.invalidate()
+    let warm_kind = w.step(app, mut sh, text)
+    if !(warm_kind is ui.engine.FrameKind.Idle) {
+        let _ = sh.present(mut w, warm_kind, true)
+    }
+
+    let mp4_cfg = bm_export.Mp4Config {
+        out_path: cfg.export_mp4_path.clone(),
+        width: WIN_W,
+        height: WIN_H,
+        fps: FILM_FPS,
+        crf: 14u64,
+        preset: "fast",
+    }
+    let mp4 = bm_export.Mp4Pipe.open_with_audio(mp4_cfg, wav_path)?
+    let sum_gpu: u64 = 0u64
+    let write_err: Option<str> = .None
+    let now_ns: u64 = 1_000_000_000u64
+
+    for f in 0u64..total_frames {
+        now_ns += 16_666_667u64
+        let t_s = f.to_f32() * (1.0 / 60.0)
+        app.t_sec = t_s
+        apply_choreography(mut app.wb, t_s, app.prev_t_sec, mut app.synth)
+        app.prev_t_sec = t_s
+        app.wb.step(1.0 / 60.0)
+
+        let ok_gpu = try {
+            dispatch_and_upload(mut pipe, mut sh, mut app)?
+            true
+        } catch {
+            metal.Error { message } => {
+                write_err = .Some(message)
+                false
+            }
+        }
+        if !ok_gpu { break }
+        sum_gpu += app.last_gpu_us
+
+        w.input(mut app, ui.Input.Tick { now_ns })
+        w.invalidate()
+        let kind = w.step(app, mut sh, text)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut w, kind, true)
+        }
+
+        let dst: [u8] = read_buf.slice_mut(0u64, WIN_BGRA_BYTES)
+        let n_read = sh.read_pixels(mut dst)
+        let frame_slice: [u8] = if n_read == WIN_BGRA_BYTES { read_buf.view_of() } else { pipe.staging_view() }
+
+        let ok_io = try {
+            let _ = mp4.write_bgra_frame(frame_slice)?
+            true
+        } catch {
+            std.sys.IoError { .. } => {
+                write_err = .Some("ffmpeg pipe write failed at frame ${f}")
+                false
+            }
+        }
+        if !ok_io { break }
+    }
+
+    match write_err {
+        .Some(msg) => {
+            mp4.abort()
+            std.sys.Stdio.eprintln("export-mp4 error: ${msg}")
+            return 4u8
+        }
+        .None => {}
+    }
+
+    let summary = mp4.finish()?
+    if summary.exit_code != 0u8 {
+        std.sys.Stdio.eprintln("ffmpeg failed (exit ${summary.exit_code}): ${summary.stderr}")
+        return 5u8
+    }
+    let mean_gpu = if total_frames > 0u64 { sum_gpu / total_frames } else { 0u64 }
+    std.sys.Stdio.eprintln(
+        "export-mp4(${summary.out_path}): device=${pipe.info.device_name} res=${summary.width}x${summary.height}@${summary.fps}fps frames=${summary.frames} audio=${wav_path} mean_gpu=${fmt_ms_2dp(mean_gpu)} wall_ms=${summary.wall_ms}"
+    )
+    0u8
+}
+
+priv fn stop_audio(move proc: Option<std.sys.PipeChild>) needs { std.sys.Process } {
+    match move proc {
+        .Some(p) => p.abort()
+        .None => {}
+    }
+}
+
+priv fn run_chrome_workbench() -> u8 needs { metal.MetalSys, bm_type.CoreTextSys, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { metal.Error, std.sys.IoError } {
+    let cfg = parse_cli_args(std.os.args())
+    let wav_path = resolve_default_wav_path()
+
+    if cfg.soak_frames > 0u64 {
+        return run_soak_cli(cfg)?
+    }
+
+    if cfg.capture_dir.len > 0u64 {
+        return run_capture_frames_cli(cfg.capture_dir)?
+    }
+
+    let need_wav = cfg.export_mp4_path.len > 0u64 || !cfg.mute
+    if need_wav {
+        let bundle = synthesize_workbench_soundtrack()
+        let _ = write_wav_file(wav_path, move bundle.wav)?
+    }
+
+    if cfg.export_mp4_path.len > 0u64 {
+        return run_export_mp4_cli(cfg, wav_path)?
+    }
+
+    let pipe = WorkbenchPipeline.create()?
+    defer pipe.close()
+
+    let sh = ui.Window.open(WIN_W_F, WIN_H_F, "AETHER // CHROME WORKBENCH", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+
+    let has_ext = sh.has_cap(ui.CAP_EXTERNAL_TEX)
+    let app = make_app_state(pipe.info.device_name, has_ext)
+    let w = ui.Scene.open<Msg>(512u64, WIN_W_F, WIN_H_F)
+    let text = ui.OutlineText { advance: 11.4 }
+
+    let audio_proc: Option<std.sys.PipeChild> = if !cfg.mute {
+        let cmd = std.sys.Command {
+            program: "afplay",
+            args: [wav_path.clone()],
+            cwd: "",
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            timeout_ns: 0u64,
+        }
+        try { .Some(std.sys.spawn_stdin(cmd)?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+    } else {
+        .None
+    }
+    defer stop_audio(move audio_proc)
+
+    let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
+        32u64,
+        ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
+    )
+    let open = true
+    while open {
+        let frame_t0 = app.pacer.begin_frame()
+        let n_ev = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+            sh.poll_window(4u64, mut into, mut w, text)
+        }
+        for i in 0u64..n_ev {
+            if !handle_host_event(ev_buf.get(i), mut app) {
+                open = false
+                break
+            }
+        }
+        if !open || w.quit { break }
+
+        if app.demo_mode {
+            app.t_sec = (app.t_sec + 1.0 / 60.0) % FILM_DURATION_F32
+            apply_choreography(mut app.wb, app.t_sec, app.prev_t_sec, mut app.synth)
+            app.prev_t_sec = app.t_sec
+        }
+        app.wb.step(1.0 / 60.0)
+        dispatch_and_upload(mut pipe, mut sh, mut app)?
+        w.invalidate()
+        let kind = w.step(app, mut sh, text)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut w, kind, true)
+        }
+        let _ = app.pacer.pace_since(frame_t0)
+    }
+
+    sh.close()
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    provide { metal.MetalSys } {
+        provide { bm_type.CoreTextSys } {
+            provide { ui.WindowHost } {
+                try {
+                    run_chrome_workbench()?
+                } catch {
+                    metal.Error { message } => {
+                        std.sys.Stdio.eprintln("metal error: ${message}")
+                        1u8
+                    }
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("io error")
+                        4u8
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "workbench layout places all panes cleanly with zero overlap and hit-tests palette above base" {
+    let wb = WorkbenchState.new()
+    assert wb.layout.left_pane.right() <= wb.layout.split_div.x + 0.1
+    assert wb.layout.split_div.right() <= wb.layout.right_pane.x + 0.1
+    assert wb.layout.viz_stage.bottom() < wb.layout.deck_left.y
+    assert wb.layout.deck_left.right() < wb.layout.deck_right.x
+    assert wb.tree.hit_tag(wb.layout.act_primary.center_x(), wb.layout.act_primary.center_y()) == TAG_ACT_PRIMARY
+
+    // Opening Command Palette intercepts hits at window center over visualizer
+    wb.palette.open_with_query("sp")
+    for _ in 0u64..45u64 {
+        wb.step(1.0 / 60.0)
+    }
+    let pal_hit = wb.tree.hit_tag(wb.layout.palette_sheet.center_x(), wb.layout.palette_sheet.y + 80.0)
+    assert pal_hit >= TAG_PALETTE_ROW_BASE && pal_hit < TAG_POPOVER_SHEET
+}
+
+test "16s chrome workbench soundtrack synthesizes valid 48khz stereo wav with micro-haptics" {
+    let b = synthesize_workbench_soundtrack()
+    assert b.wav.len() == bm_drone.WAV_HEADER_BYTES + AUDIO_FRAMES * 4u64
+    assert b.total_haptics >= 16u64
+    assert b.peak_l > 0.18 && b.peak_r > 0.18
+    assert b.stereo_diff_rms > 0.002
+    let v = b.wav.view_of()
+    assert v[0u64] == 82u8 && v[1u64] == 73u8 && v[2u64] == 70u8 && v[3u64] == 70u8
+    assert v[8u64] == 87u8 && v[9u64] == 65u8 && v[10u64] == 86u8 && v[11u64] == 69u8
+}

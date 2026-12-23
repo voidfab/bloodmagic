@@ -1,0 +1,181 @@
+/// Native Apple Silicon Metal compute renderer executing `bnaga`-compiled WGSL -> MSL / `.metallib`
+/// with 0 steady-state heap allocations per frame.
+namespace bm_optics
+
+pub struct OpticsRenderer {
+    dev: metal.Device
+    queue: metal.Queue
+    lib: metal.Library
+    cache: metal.PipelineCache
+    pipe: metal.Pipeline
+    uniform_buf: metal.Buffer
+    output_buf: metal.Buffer
+    sizes_buf: metal.Buffer
+    uniform_host: buf<f32>
+    staging: std.bytes.Bytes
+    pub width: u64
+    pub height: u64
+    pub byte_size: u64
+    pub info: bm_gpu.HardwareInfo
+    pub last_gpu_us: u64
+}
+
+priv fn OpticsRenderer.init_with_lib(
+    width: u64,
+    height: u64,
+    move dev: metal.Device,
+    move lib: metal.Library,
+) -> OpticsRenderer needs { metal.MetalSys } fails { metal.Error } {
+    errdefer dev.close()
+    errdefer lib.close()
+
+    let byte_size = width * height * 4u64
+    let device_name = dev.name()
+    let unified_memory = dev.has_unified_memory()
+    let working_set_mb = dev.recommended_working_set() / (1024u64 * 1024u64)
+
+    let queue = dev.new_queue()?
+    errdefer queue.close()
+    let cache = lib.new_pipeline_cache()?
+    errdefer cache.close()
+    let pipe = cache.get("bm_optics_render")?
+    errdefer pipe.close()
+    let max_threads_per_tg = pipe.max_threads()
+
+    let uniform_buf = dev.new_buffer(UNIFORM_BYTES)?
+    errdefer uniform_buf.close()
+    let output_buf = dev.new_buffer(byte_size)?
+    errdefer output_buf.close()
+    // Buffer slot 2 holds `_mslBufferSizes { uint size1; }` required by bnaga runtime-array binding
+    let sizes_buf = dev.new_buffer(16u64)?
+    errdefer sizes_buf.close()
+
+    let bs32 = byte_size.to_u32()
+    let sz_bytes = std.bytes.Bytes.zeroed(16u64)
+    let sz_mut: [u8] = sz_bytes.slice_mut(0u64, 16u64)
+    sz_mut[0u64] = (bs32 & 0xFFu32).to_u8()
+    sz_mut[1u64] = ((bs32 >> 8u32) & 0xFFu32).to_u8()
+    sz_mut[2u64] = ((bs32 >> 16u32) & 0xFFu32).to_u8()
+    sz_mut[3u64] = ((bs32 >> 24u32) & 0xFFu32).to_u8()
+    sz_mut[4u64] = sz_mut[0u64]
+    sz_mut[5u64] = sz_mut[1u64]
+    sz_mut[6u64] = sz_mut[2u64]
+    sz_mut[7u64] = sz_mut[3u64]
+    sizes_buf.write(0u64, sz_bytes.view_of())?
+
+    OpticsRenderer {
+        dev,
+        queue,
+        lib,
+        cache,
+        pipe,
+        uniform_buf,
+        output_buf,
+        sizes_buf,
+        uniform_host: std.buf.filled<f32>(UNIFORM_FLOATS, 0.0),
+        staging: std.bytes.Bytes.zeroed(byte_size),
+        width,
+        height,
+        byte_size,
+        info: bm_gpu.HardwareInfo {
+            device_name,
+            unified_memory,
+            working_set_mb,
+            max_threads_per_tg,
+        },
+        last_gpu_us: 0u64,
+    }
+}
+
+/// Creates a renderer by compiling `bnaga`-emitted MSL source directly on the Metal device.
+pub fn OpticsRenderer.create_from_msl(width: u64, height: u64, msl_source: str) -> OpticsRenderer needs { metal.MetalSys } fails { metal.Error } {
+    if width == 0u64 || height == 0u64 || width > 8192u64 || height > 8192u64 {
+        fail metal.Error { message: "invalid OpticsRenderer dimensions" }
+    }
+    let dev = metal.Device.system_default()?
+    let lib = try { dev.new_library(msl_source)? } catch {
+        e => { dev.close(); fail e }
+    }
+    OpticsRenderer.init_with_lib(width, height, move dev, move lib)?
+}
+
+/// Creates a renderer from a pre-compiled `.metallib` built via `bnaga` + `xcrun metal`.
+pub fn OpticsRenderer.create_from_metallib(width: u64, height: u64, metallib_path: str) -> OpticsRenderer needs { metal.MetalSys } fails { metal.Error } {
+    if width == 0u64 || height == 0u64 || width > 8192u64 || height > 8192u64 {
+        fail metal.Error { message: "invalid OpticsRenderer dimensions" }
+    }
+    let dev = metal.Device.system_default()?
+    let lib = try { dev.new_library_from_file(metallib_path)? } catch {
+        e => { dev.close(); fail e }
+    }
+    OpticsRenderer.init_with_lib(width, height, move dev, move lib)?
+}
+
+pub fn OpticsRenderer.close(move r: OpticsRenderer) needs { metal.MetalSys } {
+    r.sizes_buf.close()
+    r.output_buf.close()
+    r.uniform_buf.close()
+    r.pipe.close()
+    r.cache.close()
+    r.lib.close()
+    r.queue.close()
+    r.dev.close()
+}
+
+pub fn OpticsRenderer.staging_view(r: OpticsRenderer) -> [u8] {
+    r.staging.view_of()
+}
+
+/// Dispatches the `bnaga`-generated Metal compute shader on Apple Silicon with 0 steady-state allocs.
+pub fn OpticsRenderer.render(
+    mut r: OpticsRenderer,
+    d: OpticsDeck,
+    pack_bgra: bool,
+    mut stats: bm_core.FrameStats,
+) -> bm_gpu.DispatchReceipt needs { metal.MetalSys } fails { metal.Error } {
+    let u_mut: [f32] = std.buf.slice_mut<f32>(mut r.uniform_host, 0u64, UNIFORM_FLOATS)
+    let _ = pack_uniforms(d, r.width.to_f32(), r.height.to_f32(), pack_bgra, mut u_mut)
+
+    let u_sl: [f32] = std.buf.slice<f32>(r.uniform_host, 0u64, UNIFORM_FLOATS)
+    r.uniform_buf.write_f32(0u64, u_sl)?
+
+    let tx = if r.width < 16u64 { r.width } else { 16u64 }
+    let ty = if r.height < 16u64 { r.height } else { 16u64 }
+
+    let t0 = std.perf.now_ns()
+    let cb = r.queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    enc.set_buffer(0u64, r.uniform_buf, 0u64)?
+    enc.set_buffer(1u64, r.output_buf, 0u64)?
+    enc.set_buffer(2u64, r.sizes_buf, 0u64)?
+    enc.set_pipeline(r.pipe)?
+    enc.dispatch_threads(r.width, r.height, 1u64, tx, ty, 1u64)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    let t1 = std.perf.now_ns()
+
+    let dst: [u8] = r.staging.slice_mut(0u64, r.byte_size)
+    r.output_buf.read(0u64, mut dst)?
+
+    let gpu_ns = cb.gpu_time_ns()
+    let wall_ns = if t1 > t0 { t1 - t0 } else { 1000u64 }
+    let used_gpu_clock = gpu_ns > 0u64
+    let gpu_us = if used_gpu_clock {
+        let u = gpu_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    } else {
+        let u = wall_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    }
+    let wall_us = {
+        let u = wall_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    }
+
+    r.last_gpu_us = gpu_us
+    stats.record_dispatch(gpu_us, wall_us)
+    bm_gpu.DispatchReceipt { gpu_us, wall_us, gpu_ns, wall_ns, used_gpu_clock }
+}

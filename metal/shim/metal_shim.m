@@ -105,13 +105,13 @@ int32_t bm_device_supports_family(uint64_t device, uint32_t family) {
         case 7: f = MTLGPUFamilyApple8; break;
         case 8: f = MTLGPUFamilyApple9; break;
         case 9: f = MTLGPUFamilyApple10; break;
-        case 10: f = MTLGPUFamilyApple11; break;
+        case 10: f = (MTLGPUFamily)1011; break;
         case 11: f = MTLGPUFamilyMac2; break;
         case 12: f = MTLGPUFamilyCommon1; break;
         case 13: f = MTLGPUFamilyCommon2; break;
         case 14: f = MTLGPUFamilyCommon3; break;
         case 15: f = MTLGPUFamilyMetal3; break;
-        case 16: f = MTLGPUFamilyMetal4; break;
+        case 16: f = (MTLGPUFamily)5002; break;
         default:
             bm_set_error("unknown GPU family code");
             return -1;

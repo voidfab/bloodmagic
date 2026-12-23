@@ -1,0 +1,1107 @@
+namespace bm_table
+
+/// Single-pass Apple Silicon Metal Shading Language (MSL) compute renderer for
+/// `bm_table`:
+///   1. Startup Jump-Flood SDF baker (`tb_jfa_seed`, `tb_jfa_step`, `tb_jfa_pack`)
+///      converting a baseline-aligned CoreText Menlo sheet into a 512x384 SDF atlas.
+///   2. Sub-millisecond single-pass virtualized data-grid & tree-table kernel
+///      (`table_render`) rendering:
+///      - Top studio chrome bar & bottom status bar backing
+///      - Sticky column headers with SDF titles, geometric sort triangles, and
+///        glowing draggable column divider highlights
+///      - Pinned left column (`NODE ID` / Tree hierarchy) with soft vertical drop shadow
+///      - Virtualized zebra-tinted rows with hover, multi-selection band, and active cursor
+///      - Pill-free semantic architectural status badges (`HEALTHY`, `DEGRADED`, `CRITICAL`, `DRAINING`)
+///      - Beveled inline CPU/latency progress bars with specular top edge + tabular percent
+///      - Crisp anti-aliased 16-sample inline mini sparklines with gradient area fill & terminal dot
+///      - Hierarchical Tree-Table indentation guide lines & geometric disclosure chevrons
+///      - Floating Quick-Filter search card with severity chip & live match counter
+///      - Smooth elastic vertical & horizontal scrollbars
+pub const MSL_TABLE_SHADER: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+#define TB_ATLAS_W 512u
+#define TB_ATLAS_H 384u
+#define TB_CELL_W 32u
+#define TB_CELL_H 64u
+#define TB_ATLAS_COLS 16u
+
+#define TB_MAX_COLS 8u
+#define TB_MAX_VIS_ROWS 28u
+#define TB_CELL_STRIDE 24u
+#define TB_SPARK_N 16u
+
+#define TB_COL_PINNED 1u
+#define TB_COL_SORTABLE 2u
+#define TB_COL_SORT_ASC 4u
+#define TB_COL_SORT_DESC 8u
+#define TB_COL_RESIZING 16u
+
+#define TB_ROW_SELECTED 1u
+#define TB_ROW_ACTIVE 2u
+#define TB_ROW_HOVERED 4u
+#define TB_ROW_IS_TREE 8u
+#define TB_ROW_HAS_CHILDREN 16u
+#define TB_ROW_EXPANDED 32u
+
+// ============================================================================
+// SECTION 1: STARTUP JUMP-FLOOD SDF ATLAS BAKER (512 x 384)
+// ============================================================================
+
+struct TbJfaParams {
+    uint width;
+    uint height;
+    uint step;
+    float max_dist;
+};
+
+static inline float tb_alpha_at(device const uchar *alpha_in, int x, int y, int w, int h) {
+    int cx = clamp(x, 0, w - 1);
+    int cy = clamp(y, 0, h - 1);
+    return float(alpha_in[uint(cy) * uint(w) + uint(cx)]) * (1.0f / 255.0f);
+}
+
+kernel void tb_jfa_seed(
+    constant TbJfaParams &p [[buffer(0)]],
+    device const uchar *alpha_in [[buffer(1)]],
+    device float2 *jfa_dst [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    int w = int(p.width);
+    int h = int(p.height);
+    int x = int(gid.x);
+    int y = int(gid.y);
+    uint idx = gid.y * p.width + gid.x;
+
+    float a = tb_alpha_at(alpha_in, x, y, w, h);
+    bool inside = (a >= 0.5f);
+    float tl = tb_alpha_at(alpha_in, x - 1, y - 1, w, h);
+    float tc = tb_alpha_at(alpha_in, x,     y - 1, w, h);
+    float tr = tb_alpha_at(alpha_in, x + 1, y - 1, w, h);
+    float ml = tb_alpha_at(alpha_in, x - 1, y,     w, h);
+    float mr = tb_alpha_at(alpha_in, x + 1, y,     w, h);
+    float bl = tb_alpha_at(alpha_in, x - 1, y + 1, w, h);
+    float bc = tb_alpha_at(alpha_in, x,     y + 1, w, h);
+    float br = tb_alpha_at(alpha_in, x + 1, y + 1, w, h);
+
+    bool crosses =
+        ((tl >= 0.5f) != inside) || ((tc >= 0.5f) != inside) || ((tr >= 0.5f) != inside) ||
+        ((ml >= 0.5f) != inside) || ((mr >= 0.5f) != inside) ||
+        ((bl >= 0.5f) != inside) || ((bc >= 0.5f) != inside) || ((br >= 0.5f) != inside) ||
+        (a > 0.04f && a < 0.96f);
+
+    if (crosses) {
+        float gx = (tr + 2.0f * mr + br) - (tl + 2.0f * ml + bl);
+        float gy = (bl + 2.0f * bc + br) - (tl + 2.0f * tc + tr);
+        float glen = sqrt(gx * gx + gy * gy);
+        float2 offset = float2(0.0f);
+        if (glen > 0.001f) {
+            float2 gdir = float2(gx, gy) / glen;
+            offset = gdir * clamp(0.5f - a, -0.5f, 0.5f);
+        }
+        jfa_dst[idx] = float2(float(x) + 0.5f, float(y) + 0.5f) + offset;
+    } else {
+        jfa_dst[idx] = float2(-1.0e6f, -1.0e6f);
+    }
+}
+
+kernel void tb_jfa_step(
+    constant TbJfaParams &p [[buffer(0)]],
+    device const float2 *jfa_src [[buffer(1)]],
+    device float2 *jfa_dst [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    int w = int(p.width);
+    int h = int(p.height);
+    int x = int(gid.x);
+    int y = int(gid.y);
+    int st = int(p.step);
+    float2 pos = float2(float(x) + 0.5f, float(y) + 0.5f);
+
+    float2 best = float2(-1.0e6f, -1.0e6f);
+    float best_d2 = 1.0e20f;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        int ny = y + dy * st;
+        if (ny < 0 || ny >= h) continue;
+        for (int dx = -1; dx <= 1; ++dx) {
+            int nx = x + dx * st;
+            if (nx < 0 || nx >= w) continue;
+            float2 cand = jfa_src[uint(ny) * p.width + uint(nx)];
+            if (cand.x < -1.0e5f) continue;
+            float2 diff = cand - pos;
+            float d2 = dot(diff, diff);
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best = cand;
+            }
+        }
+    }
+    jfa_dst[gid.y * p.width + gid.x] = best;
+}
+
+kernel void tb_jfa_pack(
+    constant TbJfaParams &p [[buffer(0)]],
+    device const uchar *alpha_in [[buffer(1)]],
+    device const float2 *jfa_src [[buffer(2)]],
+    device uchar *sdf_out [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    uint idx = gid.y * p.width + gid.x;
+    float a = float(alpha_in[idx]) * (1.0f / 255.0f);
+    float2 pos = float2(float(gid.x) + 0.5f, float(gid.y) + 0.5f);
+    float2 seed = jfa_src[idx];
+    float dist = (seed.x < -1.0e5f) ? p.max_dist : length(seed - pos);
+    float sd = (a >= 0.5f) ? -dist : dist;
+    float norm = clamp(0.5f - (sd / (2.0f * p.max_dist)), 0.0f, 1.0f);
+    sdf_out[idx] = uchar(clamp(norm * 255.0f + 0.5f, 0.0f, 255.0f));
+}
+
+// ============================================================================
+// SECTION 2: DATA STRUCTURES & THEME PALETTES
+// ============================================================================
+
+struct TableUniforms {
+    float width;
+    float height;
+    float scale_factor;
+    float time_s;
+
+    float theme_id;
+    float mode_id;
+    float col_count;
+    float vis_row_count;
+
+    float scroll_y;
+    float scroll_x;
+    float max_scroll_y;
+    float max_scroll_x;
+
+    float top_chrome_h;
+    float col_hdr_h;
+    float row_h;
+    float status_h;
+
+    float first_vis_row;
+    float total_rows;
+    float sort_col;
+    float sort_dir;
+
+    float hover_vis_row;
+    float resize_col;
+    float hover_divider_col;
+    float pinned_w;
+
+    float filter_active;
+    float filter_query_len;
+    float filter_sev;
+    float filter_matches;
+
+    float active_tab;
+    float demo_mode;
+    float filter_match_str_len;
+    float filter_sev_str_len;
+};
+
+struct ColGpu {
+    float x_start;
+    float width;
+    uint kind;
+    uint align;
+    uint flags;
+    uint title_off;
+    uint title_len;
+    uint pad;
+};
+
+struct RowGpu {
+    uint vis_index;
+    uint flags;
+    uint status;
+    uint depth;
+    float cpu_frac;
+    float p99_ms;
+    uint tree_branch_mask;
+    uint is_last_sibling;
+    float spark[TB_SPARK_N];
+};
+
+struct ThemeColors {
+    float3 bg;
+    float3 chrome_bg;
+    float3 chrome_border;
+    float3 hdr_bg;
+    float3 hdr_bg_bot;
+    float3 hdr_text;
+    float3 row_even;
+    float3 row_odd;
+    float3 row_hover;
+    float3 row_sel;
+    float3 row_sel_edge;
+    float3 grid_line;
+    float3 pinned_bg_tint;
+    float3 text_hi;
+    float3 text_mid;
+    float3 text_dim;
+    float3 accent;
+    float3 healthy;
+    float3 degraded;
+    float3 critical;
+    float3 draining;
+    float3 bar_track;
+    float3 guide_line;
+    float3 filter_card;
+    float3 filter_border;
+    float is_light;
+};
+
+static inline ThemeColors get_theme(uint tid) {
+    ThemeColors t;
+    if (tid == 1u) {
+        // PAPER LEDGER (Crisp Warm Daylight Archival)
+        t.bg             = float3(0.968f, 0.960f, 0.941f);
+        t.chrome_bg      = float3(0.925f, 0.914f, 0.886f);
+        t.chrome_border  = float3(0.816f, 0.796f, 0.753f);
+        t.hdr_bg         = float3(0.942f, 0.931f, 0.906f);
+        t.hdr_bg_bot     = float3(0.902f, 0.890f, 0.862f);
+        t.hdr_text       = float3(0.240f, 0.265f, 0.315f);
+        t.row_even       = float3(0.985f, 0.979f, 0.966f);
+        t.row_odd        = float3(0.949f, 0.940f, 0.918f);
+        t.row_hover      = float3(0.906f, 0.926f, 0.965f);
+        t.row_sel        = float3(0.848f, 0.900f, 0.978f);
+        t.row_sel_edge   = float3(0.145f, 0.388f, 0.922f);
+        t.grid_line      = float3(0.848f, 0.831f, 0.792f);
+        t.pinned_bg_tint = float3(-0.015f, -0.014f, -0.012f);
+        t.text_hi        = float3(0.088f, 0.108f, 0.148f);
+        t.text_mid       = float3(0.245f, 0.278f, 0.335f);
+        t.text_dim       = float3(0.450f, 0.470f, 0.510f);
+        t.accent         = float3(0.145f, 0.388f, 0.922f);
+        t.healthy        = float3(0.055f, 0.545f, 0.340f);
+        t.degraded       = float3(0.765f, 0.440f, 0.030f);
+        t.critical       = float3(0.810f, 0.140f, 0.180f);
+        t.draining       = float3(0.460f, 0.245f, 0.785f);
+        t.bar_track      = float3(0.855f, 0.840f, 0.808f);
+        t.guide_line     = float3(0.680f, 0.665f, 0.630f);
+        t.filter_card    = float3(0.992f, 0.988f, 0.978f);
+        t.filter_border  = float3(0.145f, 0.388f, 0.922f);
+        t.is_light       = 1.0f;
+    } else if (tid == 2u) {
+        // SWISS MONO (High-Contrast International Editorial)
+        t.bg             = float3(0.055f, 0.055f, 0.058f);
+        t.chrome_bg      = float3(0.082f, 0.082f, 0.086f);
+        t.chrome_border  = float3(0.220f, 0.220f, 0.230f);
+        t.hdr_bg         = float3(0.105f, 0.105f, 0.110f);
+        t.hdr_bg_bot     = float3(0.078f, 0.078f, 0.082f);
+        t.hdr_text       = float3(0.780f, 0.780f, 0.790f);
+        t.row_even       = float3(0.062f, 0.062f, 0.066f);
+        t.row_odd        = float3(0.082f, 0.082f, 0.087f);
+        t.row_hover      = float3(0.132f, 0.125f, 0.120f);
+        t.row_sel        = float3(0.215f, 0.115f, 0.075f);
+        t.row_sel_edge   = float3(1.000f, 0.320f, 0.060f);
+        t.grid_line      = float3(0.165f, 0.165f, 0.175f);
+        t.pinned_bg_tint = float3(0.012f, 0.012f, 0.014f);
+        t.text_hi        = float3(0.960f, 0.960f, 0.965f);
+        t.text_mid       = float3(0.760f, 0.760f, 0.775f);
+        t.text_dim       = float3(0.490f, 0.490f, 0.510f);
+        t.accent         = float3(1.000f, 0.340f, 0.080f);
+        t.healthy        = float3(0.320f, 0.880f, 0.540f);
+        t.degraded       = float3(0.980f, 0.720f, 0.180f);
+        t.critical       = float3(1.000f, 0.260f, 0.220f);
+        t.draining       = float3(0.680f, 0.680f, 0.960f);
+        t.bar_track      = float3(0.155f, 0.155f, 0.165f);
+        t.guide_line     = float3(0.340f, 0.340f, 0.360f);
+        t.filter_card    = float3(0.095f, 0.095f, 0.102f);
+        t.filter_border  = float3(1.000f, 0.340f, 0.080f);
+        t.is_light       = 0.0f;
+    } else {
+        // OBSIDIAN GRID (Architectural Midnight Telemetry)
+        t.bg             = float3(0.043f, 0.055f, 0.078f);
+        t.chrome_bg      = float3(0.058f, 0.074f, 0.106f);
+        t.chrome_border  = float3(0.145f, 0.188f, 0.258f);
+        t.hdr_bg         = float3(0.078f, 0.100f, 0.142f);
+        t.hdr_bg_bot     = float3(0.060f, 0.078f, 0.114f);
+        t.hdr_text       = float3(0.615f, 0.710f, 0.840f);
+        t.row_even       = float3(0.048f, 0.062f, 0.088f);
+        t.row_odd        = float3(0.062f, 0.080f, 0.112f);
+        t.row_hover      = float3(0.095f, 0.135f, 0.200f);
+        t.row_sel        = float3(0.092f, 0.182f, 0.295f);
+        t.row_sel_edge   = float3(0.220f, 0.760f, 0.990f);
+        t.grid_line      = float3(0.118f, 0.152f, 0.212f);
+        t.pinned_bg_tint = float3(0.008f, 0.012f, 0.018f);
+        t.text_hi        = float3(0.915f, 0.945f, 0.985f);
+        t.text_mid       = float3(0.710f, 0.775f, 0.870f);
+        t.text_dim       = float3(0.455f, 0.535f, 0.655f);
+        t.accent         = float3(0.240f, 0.785f, 0.995f);
+        t.healthy        = float3(0.185f, 0.855f, 0.565f);
+        t.degraded       = float3(0.985f, 0.690f, 0.195f);
+        t.critical       = float3(0.990f, 0.315f, 0.365f);
+        t.draining       = float3(0.675f, 0.515f, 0.990f);
+        t.bar_track      = float3(0.108f, 0.140f, 0.198f);
+        t.guide_line     = float3(0.235f, 0.310f, 0.425f);
+        t.filter_card    = float3(0.072f, 0.096f, 0.140f);
+        t.filter_border  = float3(0.240f, 0.785f, 0.995f);
+        t.is_light       = 0.0f;
+    }
+    return t;
+}
+
+static inline float3 status_color(uint st, ThemeColors t) {
+    switch (st) {
+        case 1u: return t.degraded;
+        case 2u: return t.critical;
+        case 3u: return t.draining;
+        default: return t.healthy;
+    }
+}
+
+// ============================================================================
+// SECTION 3: ANALYTICAL SDF GEOMETRY & CORETEXT MENLO SDF GLYPH SAMPLER
+// ============================================================================
+
+static inline float sd_round_rect(float2 p, float2 b, float r) {
+    float2 q = abs(p) - b + float2(r);
+    return min(max(q.x, q.y), 0.0f) + length(max(q, float2(0.0f))) - r;
+}
+
+static inline float sd_segment(float2 p, float2 a, float2 b) {
+    float2 pa = p - a;
+    float2 ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1.0e-6f), 0.0f, 1.0f);
+    return length(pa - ba * h);
+}
+
+static inline float sd_triangle(float2 p, float2 p0, float2 p1, float2 p2) {
+    float2 e0 = p1 - p0; float2 e1 = p2 - p1; float2 e2 = p0 - p2;
+    float2 v0 = p - p0;  float2 v1 = p - p1;  float2 v2 = p - p2;
+    float2 pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 1.0e-6f), 0.0f, 1.0f);
+    float2 pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 1.0e-6f), 0.0f, 1.0f);
+    float2 pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 1.0e-6f), 0.0f, 1.0f);
+    float s = sign(e0.x * e2.y - e0.y * e2.x);
+    float2 d = min(
+        min(float2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x)),
+            float2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x))),
+        float2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x))
+    );
+    return -sqrt(d.x) * sign(d.y);
+}
+
+static inline float sample_glyph_sdf(
+    device const uchar *atlas,
+    uint ascii_code,
+    float u_loc,
+    float v_loc,
+    float scale_factor,
+    float glyph_h
+) {
+    if (ascii_code <= 32u || ascii_code > 126u) return 0.0f;
+    if (u_loc < -0.04f || u_loc > 1.04f || v_loc < -0.04f || v_loc > 1.04f) return 0.0f;
+    uint gi = ascii_code - 32u;
+    uint gx = gi % TB_ATLAS_COLS;
+    uint gy = gi / TB_ATLAS_COLS;
+
+    float cell_x0 = float(gx * TB_CELL_W);
+    float cell_y0 = float(gy * TB_CELL_H);
+    float ax = clamp(cell_x0 + 16.0f + (u_loc - 0.5f) * 25.3f, cell_x0 + 0.5f, cell_x0 + 30.5f);
+    float ay = clamp(cell_y0 + 32.0f + (v_loc - 0.5f) * 53.0f, cell_y0 + 0.5f, cell_y0 + 62.5f);
+
+    int x0 = int(floor(ax));
+    int y0 = int(floor(ay));
+    int x1 = min(x0 + 1, int(TB_ATLAS_W) - 1);
+    int y1 = min(y0 + 1, int(TB_ATLAS_H) - 1);
+    float fx = ax - float(x0);
+    float fy = ay - float(y0);
+
+    float s00 = float(atlas[uint(y0) * TB_ATLAS_W + uint(x0)]);
+    float s10 = float(atlas[uint(y0) * TB_ATLAS_W + uint(x1)]);
+    float s01 = float(atlas[uint(y1) * TB_ATLAS_W + uint(x0)]);
+    float s11 = float(atlas[uint(y1) * TB_ATLAS_W + uint(x1)]);
+    float s0 = mix(s00, s10, fx);
+    float s1 = mix(s01, s11, fx);
+    float sdf_u = mix(s0, s1, fy) * (1.0f / 255.0f);
+
+    // Distance in output pixels
+    float px_range = max(1.2f, 12.0f * (glyph_h / 53.0f) * scale_factor);
+    float dist_px = (sdf_u - 0.5f) * px_range;
+    return smoothstep(-0.55f, 0.55f, dist_px);
+}
+
+static inline float sample_text_run(
+    device const uchar *atlas,
+    device const uchar *text_buf,
+    uint base_off,
+    uint len,
+    float px,
+    float py,
+    float start_x,
+    float start_y,
+    float char_w,
+    float char_h,
+    float scale_factor
+) {
+    if (len == 0u) return 0.0f;
+    float rel_x = px - start_x;
+    float rel_y = py - start_y;
+    if (rel_x < 0.0f || rel_y < 0.0f || rel_y >= char_h) return 0.0f;
+    uint ci = uint(floor(rel_x / char_w));
+    if (ci >= len) return 0.0f;
+    float u = (rel_x - float(ci) * char_w) / char_w;
+    float v = rel_y / char_h;
+    uint ch = uint(text_buf[base_off + ci]);
+    return sample_glyph_sdf(atlas, ch, u, v, scale_factor, char_h);
+}
+
+// ============================================================================
+// SECTION 4: SINGLE-PASS DATA GRID & TREE-TABLE KERNEL
+// ============================================================================
+
+kernel void table_render(
+    constant TableUniforms &u [[buffer(0)]],
+    device const ColGpu *cols [[buffer(1)]],
+    device const RowGpu *rows [[buffer(2)]],
+    device const uchar *cell_text [[buffer(3)]],
+    device const uint *cell_meta [[buffer(4)]],
+    device const uchar *misc_text [[buffer(5)]],
+    device const uchar *sdf_atlas [[buffer(6)]],
+    device uchar4 *out_bgra [[buffer(7)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint out_w = uint(u.width * u.scale_factor + 0.5f);
+    uint out_h = uint(u.height * u.scale_factor + 0.5f);
+    if (gid.x >= out_w || gid.y >= out_h) return;
+
+    float px = (float(gid.x) + 0.5f) / u.scale_factor;
+    float py = (float(gid.y) + 0.5f) / u.scale_factor;
+    float aa = 0.75f / max(u.scale_factor, 1.0f);
+
+    uint tid = uint(u.theme_id + 0.5f);
+    ThemeColors th = get_theme(tid);
+    float3 col = th.bg;
+
+    float top_h = u.top_chrome_h;
+    float hdr_h = u.col_hdr_h;
+    float grid_top = top_h + hdr_h;
+    float grid_bot = u.height - u.status_h;
+    uint ncol = min(uint(u.col_count + 0.5f), TB_MAX_COLS);
+
+    // ------------------------------------------------------------------------
+    // REGION A: TOP STUDIO CHROME BAR (y = 0 .. top_h)
+    // ------------------------------------------------------------------------
+    if (py < top_h) {
+        float grad = py / max(top_h, 1.0f);
+        col = mix(th.chrome_bg * 1.04f, th.chrome_bg * 0.96f, grad);
+
+        // macOS subtle traffic dots on far left
+        float dot_y = top_h * 0.5f;
+        float3 dcols[3] = {
+            float3(0.95f, 0.36f, 0.33f),
+            float3(0.96f, 0.74f, 0.25f),
+            float3(0.24f, 0.79f, 0.38f)
+        };
+        for (int di = 0; di < 3; ++di) {
+            float dx = 22.0f + float(di) * 18.0f;
+            float d = length(float2(px - dx, py - dot_y)) - 5.2f;
+            float cov = 1.0f - smoothstep(-aa, aa, d);
+            col = mix(col, dcols[di], cov * 0.88f);
+        }
+
+        // Tab 1 capsule: [1] 100K FLEET (x = 84 .. 304)
+        bool tab2 = (u.active_tab > 0.5f);
+        float d_t1 = sd_round_rect(float2(px - 194.0f, py - 24.0f), float2(108.0f, 14.0f), 6.0f);
+        if (!tab2) {
+            col = mix(col, mix(th.hdr_bg, th.accent, 0.14f), 1.0f - smoothstep(-aa, aa, d_t1));
+            float b1 = abs(d_t1) - 0.8f;
+            col = mix(col, th.accent, (1.0f - smoothstep(-aa, aa, b1)) * 0.62f);
+        } else {
+            col = mix(col, th.hdr_bg, (1.0f - smoothstep(-aa, aa, d_t1)) * 0.45f);
+        }
+
+        // Tab 2 capsule: [2] TREE VIEW (x = 316 .. 516)
+        float d_t2 = sd_round_rect(float2(px - 416.0f, py - 24.0f), float2(98.0f, 14.0f), 6.0f);
+        if (tab2) {
+            col = mix(col, mix(th.hdr_bg, th.accent, 0.14f), 1.0f - smoothstep(-aa, aa, d_t2));
+            float b2 = abs(d_t2) - 0.8f;
+            col = mix(col, th.accent, (1.0f - smoothstep(-aa, aa, b2)) * 0.62f);
+        } else {
+            col = mix(col, th.hdr_bg, (1.0f - smoothstep(-aa, aa, d_t2)) * 0.45f);
+        }
+
+        // Action pills on right: [F] FILTER, [S] SORT, [T] THEME
+        float d_pf = sd_round_rect(float2(px - (u.width - 378.0f), py - 24.0f), float2(52.0f, 13.0f), 5.0f);
+        float f_act = (u.filter_active > 0.5f) ? 1.0f : 0.0f;
+        col = mix(col, mix(th.hdr_bg, th.accent, 0.18f * f_act), 1.0f - smoothstep(-aa, aa, d_pf));
+        col = mix(col, mix(th.chrome_border, th.accent, f_act), (1.0f - smoothstep(-aa, aa, abs(d_pf) - 0.7f)) * 0.8f);
+
+        float d_ps = sd_round_rect(float2(px - (u.width - 266.0f), py - 24.0f), float2(52.0f, 13.0f), 5.0f);
+        float s_act = (u.sort_dir > 0.5f) ? 1.0f : 0.0f;
+        col = mix(col, mix(th.hdr_bg, th.accent, 0.16f * s_act), 1.0f - smoothstep(-aa, aa, d_ps));
+        col = mix(col, mix(th.chrome_border, th.accent, s_act), (1.0f - smoothstep(-aa, aa, abs(d_ps) - 0.7f)) * 0.8f);
+
+        float d_pt = sd_round_rect(float2(px - (u.width - 114.0f), py - 24.0f), float2(92.0f, 13.0f), 5.0f);
+        col = mix(col, th.hdr_bg, 1.0f - smoothstep(-aa, aa, d_pt));
+        col = mix(col, th.chrome_border, (1.0f - smoothstep(-aa, aa, abs(d_pt) - 0.7f)) * 0.85f);
+
+        // Bottom hairline
+        if (py >= top_h - 1.0f) {
+            col = th.chrome_border;
+        }
+    }
+    // ------------------------------------------------------------------------
+    // REGION B: BOTTOM STATUS BAR (y = grid_bot .. height)
+    // ------------------------------------------------------------------------
+    else if (py >= grid_bot) {
+        col = th.chrome_bg;
+        if (py < grid_bot + 1.0f) {
+            col = th.chrome_border;
+        }
+    }
+    // ------------------------------------------------------------------------
+    // REGION C: VIRTUALIZED DATA GRID & TREE-TABLE VIEWPORT
+    // ------------------------------------------------------------------------
+    else {
+        // Resolve pinned left column vs horizontally scrolled columns
+        bool in_pinned = (px < u.pinned_w && ncol > 0u);
+        int col_idx = -1;
+        float cx = 0.0f;
+        float cw = 0.0f;
+
+        if (in_pinned) {
+            col_idx = 0;
+            cx = px;
+            cw = cols[0].width;
+        } else {
+            float vx = px + u.scroll_x;
+            for (uint c = 1u; c < ncol; ++c) {
+                float x0 = cols[c].x_start;
+                float w = cols[c].width;
+                if (vx >= x0 && vx < x0 + w) {
+                    col_idx = int(c);
+                    cx = vx - x0;
+                    cw = w;
+                    break;
+                }
+            }
+        }
+
+        // --- C1: STICKY COLUMN HEADER BAR ---
+        if (py < grid_top) {
+            float hy = py - top_h;
+            float hgrad = hy / max(hdr_h, 1.0f);
+            col = mix(th.hdr_bg, th.hdr_bg_bot, hgrad);
+            if (in_pinned) {
+                col = clamp(col + th.pinned_bg_tint, 0.0f, 1.0f);
+            }
+
+            if (col_idx >= 0) {
+                ColGpu cg = cols[uint(col_idx)];
+                bool is_sorted_asc  = (cg.flags & TB_COL_SORT_ASC) != 0u;
+                bool is_sorted_desc = (cg.flags & TB_COL_SORT_DESC) != 0u;
+                bool is_sorted = is_sorted_asc || is_sorted_desc;
+                bool is_resizing = (int(u.resize_col + 0.5f) == col_idx);
+                bool is_hover_div = (int(u.hover_divider_col + 0.5f) == col_idx);
+
+                if (is_sorted) {
+                    col = mix(col, th.accent, th.is_light > 0.5f ? 0.08f : 0.11f);
+                    // Crisp 2px top accent bar on active sorted column
+                    if (hy < 2.2f) {
+                        col = th.accent;
+                    }
+                }
+
+                // Header title SDF text
+                float h_cw = 7.4f;
+                float h_ch = 14.5f;
+                float text_w = float(cg.title_len) * h_cw;
+                float sort_pad = is_sorted ? 16.0f : 0.0f;
+                float tx0 = 14.0f;
+                if (cg.align == 1u) {
+                    tx0 = max(8.0f, (cw - text_w - sort_pad) * 0.5f);
+                } else if (cg.align == 2u) {
+                    tx0 = max(8.0f, cw - text_w - sort_pad - 14.0f);
+                }
+                float ty0 = (hdr_h - h_ch) * 0.5f + 0.5f;
+                float gcov = sample_text_run(
+                    sdf_atlas, misc_text, cg.title_off, cg.title_len,
+                    cx, hy, tx0, ty0, h_cw, h_ch, u.scale_factor
+                );
+                float3 hcol = is_sorted ? th.accent : th.hdr_text;
+                col = mix(col, hcol, gcov);
+
+                // Crisp geometric Sort Arrow Triangle (▲ Asc / ▼ Desc)
+                if (is_sorted) {
+                    float ax = tx0 + text_w + 9.0f;
+                    float ay = hdr_h * 0.5f;
+                    float2 p0, p1, p2;
+                    if (is_sorted_asc) {
+                        p0 = float2(ax, ay - 3.6f);
+                        p1 = float2(ax - 4.0f, ay + 3.2f);
+                        p2 = float2(ax + 4.0f, ay + 3.2f);
+                    } else {
+                        p0 = float2(ax, ay + 3.6f);
+                        p1 = float2(ax + 4.0f, ay - 3.2f);
+                        p2 = float2(ax - 4.0f, ay - 3.2f);
+                    }
+                    float td = sd_triangle(float2(cx, hy), p0, p1, p2);
+                    col = mix(col, th.accent, 1.0f - smoothstep(-aa, aa, td));
+                }
+
+                // Column right divider + interactive resize highlight
+                float dist_edge = cw - cx;
+                if (is_resizing || is_hover_div) {
+                    if (dist_edge <= 2.4f) {
+                        col = th.accent;
+                    } else if (dist_edge <= 6.5f) {
+                        col = mix(col, th.accent, 0.25f);
+                    }
+                } else if (dist_edge <= 1.0f) {
+                    col = th.grid_line;
+                }
+            }
+
+            // Header bottom border
+            if (py >= grid_top - 1.2f) {
+                col = th.chrome_border;
+            }
+        }
+        // --- C2: VIRTUALIZED DATA ROWS ---
+        else {
+            float content_y = (py - grid_top) + u.scroll_y;
+            int row_global = int(floor(content_y / u.row_h));
+            int first_row = int(u.first_vis_row + 0.5f);
+            int slot = row_global - first_row;
+            int vis_n = int(u.vis_row_count + 0.5f);
+
+            if (slot >= 0 && slot < vis_n && slot < int(TB_MAX_VIS_ROWS)) {
+                RowGpu r = rows[uint(slot)];
+                float ry = content_y - float(row_global) * u.row_h;
+                bool is_sel    = (r.flags & TB_ROW_SELECTED) != 0u;
+                bool is_active = (r.flags & TB_ROW_ACTIVE) != 0u;
+                bool is_hover  = (r.flags & TB_ROW_HOVERED) != 0u;
+                bool is_tree   = (r.flags & TB_ROW_IS_TREE) != 0u;
+                bool has_child = (r.flags & TB_ROW_HAS_CHILDREN) != 0u;
+                bool expanded  = (r.flags & TB_ROW_EXPANDED) != 0u;
+
+                // Zebra base + hover + selection
+                col = ((r.vis_index & 1u) == 0u) ? th.row_even : th.row_odd;
+                if (in_pinned) {
+                    col = clamp(col + th.pinned_bg_tint, 0.0f, 1.0f);
+                }
+                if (is_hover) {
+                    col = mix(col, th.row_hover, 0.72f);
+                }
+                if (is_sel) {
+                    col = mix(col, th.row_sel, 0.90f);
+                }
+
+                // Crisp left selection indicator bar on pinned edge
+                if (is_sel && px < 3.2f) {
+                    col = th.row_sel_edge;
+                }
+                // Active keyboard cursor top/bottom subtle hairline
+                if (is_active && (ry < 1.0f || ry > u.row_h - 1.1f)) {
+                    col = mix(col, th.accent, 0.75f);
+                }
+
+                // Render cell contents
+                if (col_idx >= 0) {
+                    ColGpu cg = cols[uint(col_idx)];
+                    uint cell_idx = uint(slot) * TB_MAX_COLS + uint(col_idx);
+                    uint meta = cell_meta[cell_idx];
+                    uint clen = meta & 255u;
+                    uint ctag = (meta >> 8u) & 255u;
+                    uint text_off = cell_idx * TB_CELL_STRIDE;
+
+                    float char_w = 7.8f;
+                    float char_h = 15.2f;
+                    float text_y = (u.row_h - char_h) * 0.5f + 0.5f;
+
+                    // Subtle vertical column separator hairline
+                    if ((cw - cx) <= 1.0f) {
+                        col = mix(col, th.grid_line, 0.55f);
+                    }
+                    // Resize vertical guide line through body while actively dragging
+                    if (int(u.resize_col + 0.5f) == col_idx && (cw - cx) <= 1.6f) {
+                        col = mix(col, th.accent, 0.85f);
+                    }
+
+                    // --- CELL KIND 5: TREE NODE (or Pinned NODE ID in Flat mode) ---
+                    if (cg.kind == 5u) {
+                        if (is_tree) {
+                            float indent_step = 18.0f;
+                            float base_x = 14.0f;
+                            float depth_f = float(r.depth);
+
+                            // Ancestor vertical guide lines (for depths 1 .. depth-1)
+                            for (uint d = 1u; d < 4u; ++d) {
+                                if (d < r.depth && ((r.tree_branch_mask & (1u << d)) != 0u)) {
+                                    float gx = base_x + float(d - 1u) * indent_step + 5.0f;
+                                    if (abs(cx - gx) < 0.65f) {
+                                        col = mix(col, th.guide_line, 0.75f);
+                                    }
+                                }
+                            }
+                            // Own depth vertical + horizontal branch connector
+                            if (r.depth > 0u) {
+                                float gx = base_x + float(r.depth - 1u) * indent_step + 5.0f;
+                                float mid_y = u.row_h * 0.5f;
+                                float v_max = (r.is_last_sibling != 0u) ? mid_y : u.row_h;
+                                if (abs(cx - gx) < 0.65f && ry <= v_max) {
+                                    col = mix(col, th.guide_line, 0.82f);
+                                }
+                                if (abs(ry - mid_y) < 0.65f && cx >= gx && cx <= gx + 10.5f) {
+                                    col = mix(col, th.guide_line, 0.82f);
+                                }
+                            }
+
+                            // Disclosure chevron (▸ collapsed / ▾ expanded) or leaf dot
+                            float chev_x = base_x + depth_f * indent_step + 5.0f;
+                            float chev_y = u.row_h * 0.5f;
+                            if (has_child) {
+                                float2 p0, p1, p2;
+                                if (expanded) {
+                                    p0 = float2(chev_x, chev_y + 3.4f);
+                                    p1 = float2(chev_x + 4.2f, chev_y - 2.6f);
+                                    p2 = float2(chev_x - 4.2f, chev_y - 2.6f);
+                                } else {
+                                    p0 = float2(chev_x + 3.6f, chev_y);
+                                    p1 = float2(chev_x - 2.6f, chev_y - 4.0f);
+                                    p2 = float2(chev_x - 2.6f, chev_y + 4.0f);
+                                }
+                                float td = sd_triangle(float2(cx, ry), p0, p1, p2);
+                                float3 ccol = (r.depth == 0u) ? th.accent : th.text_mid;
+                                col = mix(col, ccol, 1.0f - smoothstep(-aa, aa, td));
+                            } else {
+                                float dd = length(float2(cx - chev_x, ry - chev_y)) - 2.4f;
+                                col = mix(col, status_color(r.status, th), (1.0f - smoothstep(-aa, aa, dd)) * 0.90f);
+                            }
+
+                            // Tree label text
+                            float tx0 = base_x + depth_f * indent_step + 15.0f;
+                            if (cx < cw - 6.0f) {
+                                float cov = sample_text_run(
+                                    sdf_atlas, cell_text, text_off, clen,
+                                    cx, ry, tx0, text_y, char_w, char_h, u.scale_factor
+                                );
+                                float3 tcol = (r.depth == 0u) ? th.accent : ((r.depth == 1u) ? th.text_hi : th.text_mid);
+                                if (is_sel) tcol = th.text_hi;
+                                col = mix(col, tcol, cov);
+                            }
+                        } else {
+                            // Flat 100k NODE ID with subtle status indicator pip
+                            float pip_d = length(float2(cx - 14.0f, ry - u.row_h * 0.5f)) - 2.6f;
+                            col = mix(col, status_color(r.status, th), (1.0f - smoothstep(-aa, aa, pip_d)) * 0.92f);
+
+                            float tx0 = 25.0f;
+                            if (cx < cw - 8.0f) {
+                                float cov = sample_text_run(
+                                    sdf_atlas, cell_text, text_off, clen,
+                                    cx, ry, tx0, text_y, char_w, char_h, u.scale_factor
+                                );
+                                // Subtle dim on "nd-" prefix, crisp hi on id + role
+                                float3 tcol = (cx < tx0 + 3.0f * char_w) ? th.text_dim : th.text_hi;
+                                col = mix(col, tcol, cov);
+                            }
+                        }
+                    }
+                    // --- CELL KIND 2: PILL-FREE ARCHITECTURAL STATUS BADGE ---
+                    else if (cg.kind == 2u) {
+                        float3 scol = status_color(r.status, th);
+                        float bw = min(cw - 18.0f, 88.0f);
+                        float bh = 18.0f;
+                        float bx = cw * 0.5f;
+                        float by = u.row_h * 0.5f;
+                        // Sharp 2px chamfered architectural tag (pill-free!)
+                        float bd = sd_round_rect(float2(cx - bx, ry - by), float2(bw * 0.5f, bh * 0.5f), 2.0f);
+                        float fill_alpha = (th.is_light > 0.5f) ? 0.13f : 0.16f;
+                        col = mix(col, scol, (1.0f - smoothstep(-aa, aa, bd)) * fill_alpha);
+
+                        // Crisp 1px semantic hairline border
+                        float border_cov = 1.0f - smoothstep(-aa, aa, abs(bd) - 0.55f);
+                        col = mix(col, scol, border_cov * (th.is_light > 0.5f ? 0.48f : 0.42f));
+
+                        // Solid 2.5px left accent bar inside the badge
+                        float left_x = bx - bw * 0.5f;
+                        if (bd <= 0.2f && cx >= left_x && cx <= left_x + 3.0f) {
+                            col = scol;
+                        }
+
+                        // Uppercase badge label
+                        float bcw = 7.0f;
+                        float bch = 13.4f;
+                        float btw = float(clen) * bcw;
+                        float btx = bx - btw * 0.5f + 2.0f;
+                        float bty = (u.row_h - bch) * 0.5f + 0.5f;
+                        float cov = sample_text_run(
+                            sdf_atlas, cell_text, text_off, clen,
+                            cx, ry, btx, bty, bcw, bch, u.scale_factor
+                        );
+                        float3 btxt_col = (th.is_light > 0.5f) ? scol * 0.82f : mix(scol, float3(1.0f), 0.25f);
+                        col = mix(col, btxt_col, cov);
+                    }
+                    // --- CELL KIND 3: BEVELED INLINE PROGRESS BAR + TABULAR % ---
+                    else if (cg.kind == 3u) {
+                        float pct_w = 50.0f;
+                        float bar_x0 = 12.0f;
+                        float bar_w = max(24.0f, cw - pct_w - 22.0f);
+                        float bar_h = 9.0f;
+                        float bar_cx = bar_x0 + bar_w * 0.5f;
+                        float bar_cy = u.row_h * 0.5f;
+
+                        // Recessed beveled track
+                        float td = sd_round_rect(float2(cx - bar_cx, ry - bar_cy), float2(bar_w * 0.5f, bar_h * 0.5f), 2.5f);
+                        float track_cov = 1.0f - smoothstep(-aa, aa, td);
+                        float3 trk = th.bar_track;
+                        // Subtle recessed inner bevel shadow at top of track
+                        if (ry < bar_cy - 1.5f) trk *= 0.88f;
+                        col = mix(col, trk, track_cov);
+
+                        // Active filled bar with semantic color ramp + top specular bevel
+                        float fill_w = max(4.0f, bar_w * clamp(r.cpu_frac, 0.02f, 1.0f));
+                        float fcx = bar_x0 + fill_w * 0.5f;
+                        float fd = sd_round_rect(float2(cx - fcx, ry - bar_cy), float2(fill_w * 0.5f, bar_h * 0.5f), 2.5f);
+                        float fill_cov = (1.0f - smoothstep(-aa, aa, fd)) * track_cov;
+
+                        float3 fcol = (r.cpu_frac > 0.82f) ? th.critical : ((r.cpu_frac > 0.58f) ? th.degraded : th.healthy);
+                        float grad_x = clamp((cx - bar_x0) / max(fill_w, 1.0f), 0.0f, 1.0f);
+                        float3 bar_shaded = mix(fcol * 0.82f, fcol * 1.12f, grad_x);
+                        // Top specular bevel highlight
+                        if (ry < bar_cy - 1.5f) {
+                            bar_shaded = mix(bar_shaded, float3(1.0f), 0.24f);
+                        } else if (ry > bar_cy + 2.0f) {
+                            bar_shaded *= 0.84f;
+                        }
+                        col = mix(col, clamp(bar_shaded, 0.0f, 1.0f), fill_cov);
+
+                        // Subtle track border
+                        float tb = 1.0f - smoothstep(-aa, aa, abs(td) - 0.45f);
+                        col = mix(col, th.grid_line, tb * 0.7f);
+
+                        // Right-aligned tabular percentage text
+                        float tw = float(clen) * char_w;
+                        float tx0 = cw - tw - 10.0f;
+                        float cov = sample_text_run(
+                            sdf_atlas, cell_text, text_off, clen,
+                            cx, ry, tx0, text_y, char_w, char_h, u.scale_factor
+                        );
+                        float3 pcol = (r.cpu_frac > 0.82f) ? th.critical : th.text_hi;
+                        col = mix(col, pcol, cov);
+                    }
+                    // --- CELL KIND 4: CRISP INLINE 16-SAMPLE MINI SPARKLINE ---
+                    else if (cg.kind == 4u) {
+                        float pad_x = 14.0f;
+                        float pad_y = 5.0f;
+                        float sw = max(24.0f, cw - pad_x * 2.0f);
+                        float sh = max(8.0f, u.row_h - pad_y * 2.0f);
+
+                        if (cx >= pad_x - 4.0f && cx <= pad_x + sw + 4.0f && ry >= pad_y - 3.0f && ry <= pad_y + sh + 3.0f) {
+                            // Subtle baseline hairline
+                            if (abs(ry - (pad_y + sh)) < 0.55f && cx >= pad_x && cx <= pad_x + sw) {
+                                col = mix(col, th.grid_line, 0.75f);
+                            }
+
+                            float3 scol = status_color(r.status, th);
+                            float step_x = sw / float(TB_SPARK_N - 1u);
+
+                            // Area fill beneath interpolated polyline
+                            if (cx >= pad_x && cx <= pad_x + sw) {
+                                float fx_s = clamp((cx - pad_x) / step_x, 0.0f, float(TB_SPARK_N - 1u) - 0.001f);
+                                uint i0 = uint(floor(fx_s));
+                                uint i1 = min(i0 + 1u, TB_SPARK_N - 1u);
+                                float frac = fx_s - float(i0);
+                                float sval = mix(r.spark[i0], r.spark[i1], frac);
+                                float curve_y = pad_y + sh * (1.0f - sval);
+                                if (ry >= curve_y && ry <= pad_y + sh) {
+                                    float vgrad = 1.0f - clamp((ry - curve_y) / max(sh, 1.0f), 0.0f, 1.0f);
+                                    float area_a = (th.is_light > 0.5f ? 0.19f : 0.22f) * vgrad;
+                                    col = mix(col, scol, area_a);
+                                }
+                            }
+
+                            // Exact SDF polyline distance over nearby segments (fast 3-segment window!)
+                            float fx_c = clamp((cx - pad_x) / step_x, 0.0f, float(TB_SPARK_N - 1u));
+                            int seg_c = int(floor(fx_c));
+                            int s_lo = max(0, seg_c - 1);
+                            int s_hi = min(int(TB_SPARK_N) - 2, seg_c + 1);
+                            float min_d = 1.0e5f;
+                            for (int si = s_lo; si <= s_hi; ++si) {
+                                float2 a = float2(pad_x + float(si) * step_x,     pad_y + sh * (1.0f - r.spark[uint(si)]));
+                                float2 b = float2(pad_x + float(si + 1) * step_x, pad_y + sh * (1.0f - r.spark[uint(si + 1)]));
+                                min_d = min(min_d, sd_segment(float2(cx, ry), a, b));
+                            }
+                            float stroke_cov = 1.0f - smoothstep(0.62f - aa, 0.62f + aa, min_d);
+                            col = mix(col, scol, stroke_cov * 0.96f);
+
+                            // Glowing terminal dot on latest sample (sample 15)
+                            float2 tip = float2(pad_x + sw, pad_y + sh * (1.0f - r.spark[TB_SPARK_N - 1u]));
+                            float tip_d = length(float2(cx, ry) - tip);
+                            float halo = exp(-tip_d * tip_d * 0.18f) * (th.is_light > 0.5f ? 0.22f : 0.42f);
+                            col = mix(col, scol, halo);
+                            float dot_cov = 1.0f - smoothstep(2.1f - aa, 2.1f + aa, tip_d);
+                            col = mix(col, (th.is_light > 0.5f) ? scol : mix(scol, float3(1.0f), 0.35f), dot_cov);
+                        }
+                    }
+                    // --- CELL KIND 0 (TEXT) & 1 (NUMERIC) ---
+                    else {
+                        float tw = float(clen) * char_w;
+                        float tx0 = 12.0f;
+                        if (cg.align == 1u) {
+                            tx0 = max(6.0f, (cw - tw) * 0.5f);
+                        } else if (cg.align == 2u) {
+                            tx0 = max(6.0f, cw - tw - 12.0f);
+                        }
+                        if (cx >= 4.0f && cx <= cw - 4.0f) {
+                            float cov = sample_text_run(
+                                sdf_atlas, cell_text, text_off, clen,
+                                cx, ry, tx0, text_y, char_w, char_h, u.scale_factor
+                            );
+                            float3 tcol = th.text_mid;
+                            if (ctag == 1u) {
+                                tcol = th.healthy;
+                            } else if (ctag == 2u) {
+                                tcol = th.degraded;
+                            } else if (ctag == 3u) {
+                                tcol = th.critical;
+                            } else if (ctag == 4u) {
+                                tcol = th.text_hi;
+                            }
+                            col = mix(col, tcol, cov);
+                        }
+                    }
+                }
+
+                // Row bottom hairline
+                if (ry >= u.row_h - 1.0f) {
+                    col = mix(col, th.grid_line, 0.52f);
+                }
+            }
+        }
+
+        // --- C3: PINNED LEFT COLUMN VERTICAL DROP SHADOW ---
+        if (!in_pinned && u.pinned_w > 1.0f) {
+            float dx_pin = px - u.pinned_w;
+            if (dx_pin >= 0.0f && dx_pin < 18.0f) {
+                float scroll_boost = clamp(u.scroll_x / 24.0f, 0.0f, 1.0f);
+                float strength = mix(0.14f, 0.42f, scroll_boost) * (th.is_light > 0.5f ? 0.55f : 1.0f);
+                float falloff = exp(-dx_pin * 0.24f);
+                col *= (1.0f - strength * falloff);
+            }
+            if (dx_pin >= 0.0f && dx_pin < 1.1f) {
+                col = mix(col, th.chrome_border, 0.85f);
+            }
+        }
+
+        // --- C4: FLOATING QUICK-FILTER SEARCH BAR OVERLAY ---
+        if (u.filter_active > 0.5f) {
+            float fx0 = u.width - 442.0f;
+            float fy0 = grid_top + 10.0f;
+            float fw = 424.0f;
+            float fh = 42.0f;
+            float fcx = fx0 + fw * 0.5f;
+            float fcy = fy0 + fh * 0.5f;
+            float fd = sd_round_rect(float2(px - fcx, py - fcy), float2(fw * 0.5f, fh * 0.5f), 8.0f);
+
+            // Soft elevation shadow beneath floating filter card
+            if (fd > 0.0f && fd < 16.0f) {
+                float sh_a = exp(-fd * 0.24f) * (th.is_light > 0.5f ? 0.16f : 0.46f);
+                col *= (1.0f - sh_a);
+            }
+
+            if (fd <= 1.2f) {
+                float card_cov = 1.0f - smoothstep(-aa, aa, fd);
+                col = mix(col, th.filter_card, card_cov * 0.97f);
+
+                // Magnifying glass icon on left
+                float2 mg_c = float2(fx0 + 21.0f, fcy - 1.5f);
+                float ring_d = abs(length(float2(px, py) - mg_c) - 5.0f) - 0.9f;
+                float handle_d = sd_segment(float2(px, py), mg_c + float2(3.6f, 3.6f), mg_c + float2(7.6f, 7.6f)) - 0.9f;
+                float icon_cov = 1.0f - smoothstep(-aa, aa, min(ring_d, handle_d));
+                col = mix(col, th.accent, icon_cov * card_cov);
+
+                // Query input text (stored in misc_text[256..319])
+                uint qlen = uint(u.filter_query_len + 0.5f);
+                float qcw = 7.8f;
+                float qch = 15.0f;
+                float qtx = fx0 + 36.0f;
+                float qty = fcy - qch * 0.5f + 0.5f;
+                if (qlen > 0u) {
+                    float qcov = sample_text_run(
+                        sdf_atlas, misc_text, 256u, qlen,
+                        px, py, qtx, qty, qcw, qch, u.scale_factor
+                    );
+                    col = mix(col, th.text_hi, qcov * card_cov);
+                }
+                // Crisp blinking caret at end of query
+                float blink = 0.5f + 0.5f * sin(u.time_s * 6.0f);
+                float caret_x = qtx + float(qlen) * qcw + 2.0f;
+                if (abs(px - caret_x) < 0.85f && abs(py - fcy) < 8.0f && blink > 0.25f) {
+                    col = mix(col, th.accent, card_cov);
+                }
+
+                // Severity badge chip inside filter bar (misc_text[384..447])
+                uint slen = uint(u.filter_sev_str_len + 0.5f);
+                float sev_x = fx0 + fw - 186.0f;
+                float sd_chip = sd_round_rect(float2(px - sev_x, py - fcy), float2(36.0f, 11.0f), 3.0f);
+                float3 sev_col = (u.filter_sev < 0.5f) ? th.accent : status_color(uint(u.filter_sev - 0.5f), th);
+                col = mix(col, sev_col, (1.0f - smoothstep(-aa, aa, sd_chip)) * 0.18f * card_cov);
+                col = mix(col, sev_col, (1.0f - smoothstep(-aa, aa, abs(sd_chip) - 0.55f)) * 0.65f * card_cov);
+                float scw = 6.6f;
+                float sch = 12.6f;
+                float scov = sample_text_run(
+                    sdf_atlas, misc_text, 384u, slen,
+                    px, py, sev_x - float(slen) * scw * 0.5f, fcy - sch * 0.5f + 0.5f,
+                    scw, sch, u.scale_factor
+                );
+                col = mix(col, sev_col, scov * card_cov);
+
+                // Live match count text (misc_text[320..383], right-aligned)
+                uint mlen = uint(u.filter_match_str_len + 0.5f);
+                float mcw = 7.0f;
+                float mch = 13.5f;
+                float mtx = fx0 + fw - float(mlen) * mcw - 14.0f;
+                float mcov = sample_text_run(
+                    sdf_atlas, misc_text, 320u, mlen,
+                    px, py, mtx, fcy - mch * 0.5f + 0.5f,
+                    mcw, mch, u.scale_factor
+                );
+                col = mix(col, th.text_mid, mcov * card_cov);
+
+                // Glowing border around floating filter bar
+                float bcov = 1.0f - smoothstep(-aa, aa, abs(fd) - 0.85f);
+                col = mix(col, th.filter_border, bcov * 0.88f);
+            }
+        }
+
+        // --- C5: SMOOTH ELASTIC VERTICAL & HORIZONTAL SCROLLBARS ---
+        float body_h = grid_bot - grid_top;
+        if (u.max_scroll_y > 1.0f && py >= grid_top + 2.0f && py <= grid_bot - 2.0f) {
+            float track_h = body_h - 12.0f;
+            float ratio = clamp(body_h / max(u.total_rows * u.row_h, body_h), 0.045f, 1.0f);
+            float thumb_h = max(28.0f, track_h * ratio);
+            float t_norm = clamp(u.scroll_y / max(u.max_scroll_y, 1.0f), 0.0f, 1.0f);
+            float thumb_y = grid_top + 6.0f + t_norm * (track_h - thumb_h) + thumb_h * 0.5f;
+            float sbd = sd_round_rect(float2(px - (u.width - 6.0f), py - thumb_y), float2(3.0f, thumb_h * 0.5f), 3.0f);
+            float sbcov = 1.0f - smoothstep(-aa, aa, sbd);
+            col = mix(col, mix(th.text_dim, th.accent, 0.35f), sbcov * 0.68f);
+        }
+        if (u.max_scroll_x > 1.0f && px >= u.pinned_w + 4.0f && px <= u.width - 14.0f) {
+            float track_w = (u.width - 18.0f) - (u.pinned_w + 8.0f);
+            float ratio_x = clamp((u.width - u.pinned_w) / max((u.width - u.pinned_w) + u.max_scroll_x, 1.0f), 0.12f, 1.0f);
+            float thumb_w = max(36.0f, track_w * ratio_x);
+            float tx_norm = clamp(u.scroll_x / max(u.max_scroll_x, 1.0f), 0.0f, 1.0f);
+            float thumb_x = (u.pinned_w + 8.0f) + tx_norm * (track_w - thumb_w) + thumb_w * 0.5f;
+            float hsbd = sd_round_rect(float2(px - thumb_x, py - (grid_bot - 5.5f)), float2(thumb_w * 0.5f, 2.8f), 2.8f);
+            float hsbcov = 1.0f - smoothstep(-aa, aa, hsbd);
+            col = mix(col, mix(th.text_dim, th.accent, 0.35f), hsbcov * 0.65f);
+        }
+    }
+
+    float3 rgb = clamp(col, 0.0f, 1.0f);
+    uchar r8 = uchar(rgb.x * 255.0f + 0.5f);
+    uchar g8 = uchar(rgb.y * 255.0f + 0.5f);
+    uchar b8 = uchar(rgb.z * 255.0f + 0.5f);
+    out_bgra[gid.y * out_w + gid.x] = uchar4(b8, g8, r8, 255u);
+}
+"""

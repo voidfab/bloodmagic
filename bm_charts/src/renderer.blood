@@ -1,0 +1,493 @@
+namespace bm_charts
+
+pub const UNIFORM_FLOATS: u64 = 160u64
+pub const DATA_FLOATS: u64 = 5120u64
+pub const TS_PACK_BUCKETS: u64 = 256u64
+pub const MAX_GPU_CANDLES: u64 = 128u64
+
+pub const OFF_TS: u64 = 0u64
+pub const OFF_CANDLES: u64 = 1024u64
+pub const OFF_CANDLE_EMA: u64 = 1792u64
+pub const OFF_BARS: u64 = 2048u64
+pub const OFF_HEATMAP: u64 = 2176u64
+pub const OFF_SPARK: u64 = 4224u64
+pub const OFF_TICKS_Y: u64 = 4480u64
+pub const OFF_TICKS_X: u64 = 4544u64
+
+@derive(Copy, Eq, Show)
+pub struct RenderReceipt {
+    pub gpu_us: u64
+    pub wall_us: u64
+    pub used_gpu_clock: bool
+}
+
+/// Persistent zero-steady-state-allocation Apple Silicon Metal GPU Chart Renderer.
+/// Renders antialiased SDF line/area curves, OHLC candlesticks + volume, rounded bevel-lit
+/// grouped/stacked bars, perceptual 2D heatmaps, hairline gridlines + ticks, crosshair, and
+/// frosted tooltips in ONE single sub-millisecond Metal compute pass.
+pub struct ChartRenderer {
+    dev: metal.Device
+    queue: metal.Queue
+    lib: metal.Library
+    cache: metal.PipelineCache
+    pipe: metal.Pipeline
+    uniform_buf: metal.Buffer
+    data_buf: metal.Buffer
+    badge_buf: metal.Buffer
+    output_buf: metal.Buffer
+    uniform_host: buf<f32>
+    data_host: buf<f32>
+    staging_bgra: std.bytes.Bytes
+    pub width: u64
+    pub height: u64
+    pub scale_factor: f32
+    pub pixel_count: u64
+    pub bgra_bytes: u64
+    pub badge_capacity: u64
+    pub device_name: str
+    pub last_gpu_us: u64
+}
+
+pub fn ChartRenderer.create(width: u64, height: u64, scale_factor: f32) -> ChartRenderer needs { metal.MetalSys } fails { metal.Error } {
+    if width == 0u64 || height == 0u64 || width > 8192u64 || height > 8192u64 {
+        fail metal.Error { message: "invalid ChartRenderer dimensions" }
+    }
+    let pixel_count = width * height
+    let bgra_bytes = pixel_count * 4u64
+    let uniform_bytes = UNIFORM_FLOATS * 4u64
+    let data_bytes = DATA_FLOATS * 4u64
+    // Pre-allocate badge buffer large enough for Retina 2x header title (up to 640x96 BGRA)
+    let badge_capacity: u64 = 640u64 * 96u64 * 4u64
+
+    let dev = metal.Device.system_default()?
+    errdefer dev.close()
+    let device_name = dev.name()
+
+    let queue = dev.new_queue()?
+    errdefer queue.close()
+    let lib = dev.new_library(MSL_CHARTS_LIB)?
+    errdefer lib.close()
+    let cache = lib.new_pipeline_cache()?
+    errdefer cache.close()
+    let pipe = cache.get("bm_charts_render")?
+    errdefer pipe.close()
+
+    let uniform_buf = dev.new_buffer(uniform_bytes)?
+    errdefer uniform_buf.close()
+    let data_buf = dev.new_buffer(data_bytes)?
+    errdefer data_buf.close()
+    let badge_buf = dev.new_buffer(badge_capacity)?
+    errdefer badge_buf.close()
+    let output_buf = dev.new_buffer(bgra_bytes)?
+    errdefer output_buf.close()
+
+    let uniform_host: buf<f32> = std.buf.filled<f32>(UNIFORM_FLOATS, 0.0)
+    let data_host: buf<f32> = std.buf.filled<f32>(DATA_FLOATS, 0.0)
+    let staging_bgra = std.bytes.Bytes.zeroed(bgra_bytes)
+
+    ChartRenderer {
+        dev,
+        queue,
+        lib,
+        cache,
+        pipe,
+        uniform_buf,
+        data_buf,
+        badge_buf,
+        output_buf,
+        uniform_host,
+        data_host,
+        staging_bgra,
+        width,
+        height,
+        scale_factor: maxf(1.0, scale_factor),
+        pixel_count,
+        bgra_bytes,
+        badge_capacity,
+        device_name,
+        last_gpu_us: 0u64,
+    }
+}
+
+pub fn ChartRenderer.close(move r: ChartRenderer) needs { metal.MetalSys } {
+    r.output_buf.close()
+    r.badge_buf.close()
+    r.data_buf.close()
+    r.uniform_buf.close()
+    r.pipe.close()
+    r.cache.close()
+    r.lib.close()
+    r.queue.close()
+    r.dev.close()
+}
+
+pub fn ChartRenderer.staging_view(r: ChartRenderer) -> [u8] {
+    r.staging_bgra.view_of()
+}
+
+pub fn ChartRenderer.upload_badge(r: ChartRenderer, badge_bgra: [u8]) needs { metal.MetalSys } fails { metal.Error } {
+    if badge_bgra.len == 0u64 || badge_bgra.len > r.badge_capacity {
+        fail metal.Error { message: "badge_bgra size exceeds ChartRenderer badge_capacity" }
+    }
+    r.badge_buf.write(0u64, badge_bgra)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn set_u4(mut u: buf<f32>, slot: u64, x: f32, y: f32, z: f32, w: f32) {
+    let base = slot * 4u64
+    u[base] = x
+    u[base + 1u64] = y
+    u[base + 2u64] = z
+    u[base + 3u64] = w
+}
+
+@budget(max_heap_allocs: 0)
+priv fn set_rgba(mut u: buf<f32>, slot: u64, c: Rgba) {
+    set_u4(mut u, slot, c.r, c.g, c.b, c.a)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn set_rect(mut u: buf<f32>, slot: u64, r: PlotRect) {
+    set_u4(mut u, slot, r.x, r.y, r.w, r.h)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ChartRenderer.begin_frame(
+    mut r: ChartRenderer,
+    theme: ChartTheme,
+    time_s: f32,
+    focus_pane: i32,
+    streaming: bool,
+    header_h: f32,
+    footer_h: f32,
+    active_tab: i32,
+    hovered_pane: i32,
+) {
+    set_u4(mut r.uniform_host, 0u64, r.width.to_f32(), r.height.to_f32(), r.scale_factor, time_s)
+    set_u4(
+        mut r.uniform_host,
+        1u64,
+        focus_pane.to_f32(),
+        theme.kind.to_u32().to_f32(),
+        theme.heatmap_cmap.to_f32(),
+        if streaming { 1.0 } else { 0.0 },
+    )
+    set_rgba(mut r.uniform_host, 2u64, theme.bg_canvas)
+    set_rgba(mut r.uniform_host, 3u64, theme.bg_panel)
+    set_rgba(mut r.uniform_host, 4u64, theme.bg_plot)
+    set_rgba(mut r.uniform_host, 5u64, theme.border)
+    set_rgba(mut r.uniform_host, 6u64, theme.border_active)
+    set_rgba(mut r.uniform_host, 7u64, theme.grid_major)
+    set_rgba(mut r.uniform_host, 8u64, theme.axis_line)
+    set_rgba(mut r.uniform_host, 9u64, theme.crosshair)
+    set_rgba(mut r.uniform_host, 10u64, theme.series[0u64])
+    set_rgba(mut r.uniform_host, 11u64, theme.series[1u64])
+    set_rgba(mut r.uniform_host, 12u64, theme.series[2u64])
+    set_rgba(mut r.uniform_host, 13u64, theme.series[3u64])
+    set_rgba(mut r.uniform_host, 14u64, theme.bull)
+    set_rgba(mut r.uniform_host, 15u64, theme.bear)
+
+    for i in 0u64..4u64 {
+        set_u4(mut r.uniform_host, 16u64 + i, 0.0, 0.0, 0.0, 0.0)
+        set_u4(mut r.uniform_host, 20u64 + i, 0.0, 0.0, 0.0, 0.0)
+    }
+    set_u4(mut r.uniform_host, 24u64, 0.0, 0.0, 0.0, 0.0)
+    set_u4(mut r.uniform_host, 25u64, 0.0, 0.0, 0.0, -1.0)
+    set_u4(mut r.uniform_host, 26u64, 0.0, 3.0, 0.5, -1.0)
+    set_u4(mut r.uniform_host, 27u64, 0.0, 0.0, 0.0, -1.0)
+    set_u4(mut r.uniform_host, 28u64, 2.0, 2.0, 0.5, 0.5)
+    set_u4(mut r.uniform_host, 29u64, 0.0, 0.0, 0.0, 0.0)
+    set_u4(mut r.uniform_host, 30u64, -1.0, 0.0, 0.0, 0.0)
+    set_u4(mut r.uniform_host, 31u64, 0.0, 0.0, 0.0, 0.0)
+    set_u4(mut r.uniform_host, 32u64, 0.0, 0.0, 0.0, 0.0)
+    set_u4(mut r.uniform_host, 33u64, header_h, footer_h, active_tab.to_f32(), if theme.is_light { 1.0 } else { 0.0 })
+    set_u4(mut r.uniform_host, 34u64, 0.0, 0.0, 0.0, 0.0)
+    set_u4(mut r.uniform_host, 35u64, 0.0, 0.0, 0.0, 0.0)
+    set_u4(mut r.uniform_host, 36u64, 0.0, 0.0, 0.0, 0.0)
+    set_u4(mut r.uniform_host, 37u64, 0.0, 0.0, 0.0, 0.0)
+    set_u4(mut r.uniform_host, 38u64, 0.0, 0.0, 0.0, hovered_pane.to_f32())
+    set_u4(mut r.uniform_host, 39u64, 0.0, 0.0, 0.0, 0.0)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ChartRenderer.set_badge_rect(mut r: ChartRenderer, rect: PlotRect) {
+    set_rect(mut r.uniform_host, 34u64, rect)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ChartRenderer.set_pane_geometry(mut r: ChartRenderer, pane_idx: u64, pane: PlotRect, plot: PlotRect) {
+    if pane_idx >= 4u64 { return }
+    set_rect(mut r.uniform_host, 16u64 + pane_idx, pane)
+    set_rect(mut r.uniform_host, 20u64 + pane_idx, plot)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ChartRenderer.set_pane_ticks(mut r: ChartRenderer, pane_idx: u64, vp: ChartViewport, y_ticks: TickSet, x_ticks: TickSet) {
+    if pane_idx >= 4u64 { return }
+    let ny = if y_ticks.count > MAX_TICKS { MAX_TICKS } else { y_ticks.count }
+    let nx = if x_ticks.count > MAX_TICKS { MAX_TICKS } else { x_ticks.count }
+    r.uniform_host[35u64 * 4u64 + pane_idx] = ny.to_f32()
+    r.uniform_host[36u64 * 4u64 + pane_idx] = nx.to_f32()
+    for i in 0u64..ny {
+        r.data_host[OFF_TICKS_Y + pane_idx * MAX_TICKS + i] = vp.data_to_norm_y(y_ticks.values[i])
+    }
+    for i in 0u64..nx {
+        r.data_host[OFF_TICKS_X + pane_idx * MAX_TICKS + i] = vp.data_to_norm_x(x_ticks.values[i])
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ChartRenderer.set_timeseries_data(
+    mut r: ChartRenderer,
+    vp: ChartViewport,
+    s0: TimeSeries,
+    s1: TimeSeries,
+    s2: TimeSeries,
+    num_series: u64,
+    has_hover: bool,
+    hover_u: f32,
+    hy0: f32,
+    hy1: f32,
+    hy2: f32,
+    hover_series: i32,
+) {
+    let ns = if num_series > 3u64 { 3u64 } else { num_series }
+    if ns >= 1u64 {
+        let sl0: [f32] = std.buf.slice_mut<f32>(mut r.data_host, OFF_TS, OFF_TS + TS_PACK_BUCKETS)
+        let _ = s0.pack_viewport_y(vp, TS_PACK_BUCKETS, mut sl0)
+    }
+    if ns >= 2u64 {
+        let sl1: [f32] = std.buf.slice_mut<f32>(mut r.data_host, OFF_TS + TS_PACK_BUCKETS, OFF_TS + 2u64 * TS_PACK_BUCKETS)
+        let _ = s1.pack_viewport_y(vp, TS_PACK_BUCKETS, mut sl1)
+    }
+    if ns >= 3u64 {
+        let sl2: [f32] = std.buf.slice_mut<f32>(mut r.data_host, OFF_TS + 2u64 * TS_PACK_BUCKETS, OFF_TS + 3u64 * TS_PACK_BUCKETS)
+        let _ = s2.pack_viewport_y(vp, TS_PACK_BUCKETS, mut sl2)
+    }
+    set_u4(
+        mut r.uniform_host,
+        24u64,
+        ns.to_f32(),
+        TS_PACK_BUCKETS.to_f32(),
+        clamp01(hover_u),
+        if has_hover { 1.0 } else { 0.0 },
+    )
+    set_u4(mut r.uniform_host, 25u64, hy0, hy1, hy2, hover_series.to_f32())
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ChartRenderer.set_candle_data(
+    mut r: ChartRenderer,
+    vp: ChartViewport,
+    cs: CandleSeries,
+    hover_chrono_idx: i32,
+) {
+    if cs.len == 0u64 {
+        set_u4(mut r.uniform_host, 26u64, 0.0, 3.0, 0.5, -1.0)
+        return
+    }
+    let max_vol: f32 = 1e-6
+    let packed: u64 = 0u64
+    let mapped_hover: i32 = -1
+    let vis_span = maxf(1e-4, vp.x_max - vp.x_min)
+    let margin = vis_span * 0.04
+
+    for i in 0u64..cs.len {
+        let c = cs.at(i)
+        if c.time >= vp.x_min - margin && c.time <= vp.x_max + margin {
+            if c.volume > max_vol { max_vol = c.volume }
+        }
+    }
+
+    let ema_val: f32 = cs.at(0u64).close
+    let ema_alpha: f32 = 2.0 / 13.0
+    let ema_pts: [f32; 256] = [0.0; 256]
+    let ema_ts: [f32; 256] = [0.0; 256]
+    for i in 0u64..cs.len {
+        let c = cs.at(i)
+        if i == 0u64 {
+            ema_val = c.close
+        } else {
+            ema_val = ema_alpha * c.close + (1.0 - ema_alpha) * ema_val
+        }
+        ema_pts[i] = ema_val
+        ema_ts[i] = c.time
+
+        if packed < MAX_GPU_CANDLES && c.time >= vp.x_min - margin && c.time <= vp.x_max + margin {
+            let off = OFF_CANDLES + packed * 6u64
+            r.data_host[off] = vp.data_to_norm_x(c.time)
+            r.data_host[off + 1u64] = vp.data_to_norm_y(c.open)
+            r.data_host[off + 2u64] = vp.data_to_norm_y(c.high)
+            r.data_host[off + 3u64] = vp.data_to_norm_y(c.low)
+            r.data_host[off + 4u64] = vp.data_to_norm_y(c.close)
+            r.data_host[off + 5u64] = clamp01(c.volume / max_vol)
+            if i.to_i32() == hover_chrono_idx {
+                mapped_hover = packed.to_i32()
+            }
+            packed += 1u64
+        }
+    }
+
+    // Pack EMA-12 overlay curve across visible viewport
+    let inv = 1.0 / (TS_PACK_BUCKETS - 1u64).to_f32()
+    for b in 0u64..TS_PACK_BUCKETS {
+        let tq = vp.x_min + (b.to_f32() * inv) * vis_span
+        let lo: u64 = 0u64
+        let hi: u64 = cs.len - 1u64
+        if tq <= ema_ts[0u64] {
+            r.data_host[OFF_CANDLE_EMA + b] = vp.data_to_norm_y(ema_pts[0u64])
+        } else if tq >= ema_ts[hi] {
+            r.data_host[OFF_CANDLE_EMA + b] = vp.data_to_norm_y(ema_pts[hi])
+        } else {
+            while lo + 1u64 < hi {
+                let mid = lo + (hi - lo) / 2u64
+                if ema_ts[mid] <= tq { lo = mid } else { hi = mid }
+            }
+            let dt = ema_ts[hi] - ema_ts[lo]
+            let f = if dt > 1e-6 { clamp01((tq - ema_ts[lo]) / dt) } else { 0.0 }
+            r.data_host[OFF_CANDLE_EMA + b] = vp.data_to_norm_y(lerpf(ema_pts[lo], ema_pts[hi], f))
+        }
+    }
+    r.uniform_host[38u64 * 4u64] = 1.0
+
+    let pitch_px = if packed > 1u64 { vp.plot.w / packed.to_f32() } else { 14.0 }
+    let half_w = clampf(pitch_px * 0.34, 1.5, 11.0)
+    let last_c = cs.at(cs.len - 1u64)
+    let last_norm = vp.data_to_norm_y(last_c.close)
+    set_u4(mut r.uniform_host, 26u64, packed.to_f32(), half_w, last_norm, mapped_hover.to_f32())
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ChartRenderer.set_bars_data(
+    mut r: ChartRenderer,
+    vp: ChartViewport,
+    bg: BarGroupSeries,
+    hover_cat: i32,
+) {
+    let span_y = maxf(1e-4, vp.y_max - vp.y_min)
+    for cat in 0u64..bg.num_cats {
+        let base = cat * BAR_MAX_SERIES
+        for s in 0u64..bg.num_series {
+            let v = bg.values[base + s]
+            r.data_host[OFF_BARS + base + s] = clamp01((v - vp.y_min) / span_y)
+        }
+    }
+    set_u4(
+        mut r.uniform_host,
+        27u64,
+        bg.num_cats.to_f32(),
+        bg.num_series.to_f32(),
+        if bg.stacked { 1.0 } else { 0.0 },
+        hover_cat.to_f32(),
+    )
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ChartRenderer.set_heatmap_data(
+    mut r: ChartRenderer,
+    hm: HeatmapGrid,
+    has_probe: bool,
+    probe_u: f32,
+    probe_v: f32,
+    cbar_x: f32,
+    cbar_w: f32,
+) {
+    let inv_span = 1.0 / maxf(1e-6, hm.val_max - hm.val_min)
+    let total = hm.cols * hm.rows
+    for i in 0u64..total {
+        r.data_host[OFF_HEATMAP + i] = clamp01((hm.cells[i] - hm.val_min) * inv_span)
+    }
+    set_u4(mut r.uniform_host, 28u64, hm.cols.to_f32(), hm.rows.to_f32(), clamp01(probe_u), clamp01(probe_v))
+    r.uniform_host[29u64 * 4u64] = if has_probe { 1.0 } else { 0.0 }
+    r.uniform_host[29u64 * 4u64 + 1u64] = cbar_x
+    r.uniform_host[29u64 * 4u64 + 2u64] = cbar_w
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ChartRenderer.set_sparkline_data(
+    mut r: ChartRenderer,
+    spark_rect: PlotRect,
+    vp: ChartViewport,
+    ts: TimeSeries,
+    has_hover: bool,
+    hover_u: f32,
+    hover_y_norm: f32,
+) {
+    let sl: [f32] = std.buf.slice_mut<f32>(mut r.data_host, OFF_SPARK, OFF_SPARK + TS_PACK_BUCKETS)
+    let n = ts.pack_viewport_y(vp, TS_PACK_BUCKETS, mut sl)
+    set_rect(mut r.uniform_host, 32u64, spark_rect)
+    r.uniform_host[29u64 * 4u64 + 3u64] = if n >= 2u64 { 1.0 } else { 0.0 }
+    set_u4(
+        mut r.uniform_host,
+        37u64,
+        n.to_f32(),
+        clamp01(hover_u),
+        clamp01(hover_y_norm),
+        if has_hover { 1.0 } else { 0.0 },
+    )
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ChartRenderer.set_crosshair_and_tooltip(
+    mut r: ChartRenderer,
+    ch: CrosshairState,
+    tooltip: PlotRect,
+) {
+    set_u4(
+        mut r.uniform_host,
+        30u64,
+        if ch.active { ch.active_pane.to_f32() } else { -1.0 },
+        ch.snapped_x,
+        ch.snapped_y,
+        ch.smooth_y,
+    )
+    set_rect(mut r.uniform_host, 31u64, tooltip)
+}
+
+/// Dispatches ONE single Metal compute pass into the persistent BGRA staging buffer
+/// with zero steady-state heap allocations.
+pub fn ChartRenderer.dispatch(mut r: ChartRenderer) -> RenderReceipt needs { metal.MetalSys } fails { metal.Error } {
+    let u_sl: [f32] = std.buf.slice<f32>(r.uniform_host, 0u64, UNIFORM_FLOATS)
+    let d_sl: [f32] = std.buf.slice<f32>(r.data_host, 0u64, DATA_FLOATS)
+    r.uniform_buf.write_f32(0u64, u_sl)?
+    r.data_buf.write_f32(0u64, d_sl)?
+
+    let tx = if r.width < 16u64 { r.width } else { 16u64 }
+    let ty = if r.height < 16u64 { r.height } else { 16u64 }
+
+    let t0 = std.perf.now_ns()
+    let cb = r.queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    enc.set_buffers(
+        0u64,
+        [r.uniform_buf.at(0u64), r.data_buf.at(0u64), r.badge_buf.at(0u64), r.output_buf.at(0u64)],
+    )?
+    enc.set_pipeline(r.pipe)?
+    enc.dispatch_threads(r.width, r.height, 1u64, tx, ty, 1u64)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    let t1 = std.perf.now_ns()
+
+    let gpu_ns = cb.gpu_time_ns()
+    let wall_ns = if t1 > t0 { t1 - t0 } else { 1000u64 }
+    let used_gpu_clock = gpu_ns > 0u64
+    let gpu_us = if used_gpu_clock {
+        let v = gpu_ns / 1000u64
+        if v == 0u64 { 1u64 } else { v }
+    } else {
+        let v = wall_ns / 1000u64
+        if v == 0u64 { 1u64 } else { v }
+    }
+    let wall_us = {
+        let v = wall_ns / 1000u64
+        if v == 0u64 { 1u64 } else { v }
+    }
+    r.last_gpu_us = gpu_us
+
+    let dst: [u8] = r.staging_bgra.slice_mut(0u64, r.bgra_bytes)
+    r.output_buf.read(0u64, mut dst)?
+    RenderReceipt { gpu_us, wall_us, used_gpu_clock }
+}

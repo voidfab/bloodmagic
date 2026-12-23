@@ -1,0 +1,232 @@
+namespace bm_nodegraph
+
+pub const UNIFORM_FLOATS: u64 = 36u64
+pub const NODES_GPU_FLOATS: u64 = MAX_NODES * NODE_GPU_STRIDE
+pub const PORTS_GPU_FLOATS: u64 = MAX_PORTS * PORT_GPU_STRIDE
+pub const EDGES_GPU_FLOATS: u64 = MAX_EDGES * EDGE_GPU_STRIDE
+
+/// Reusable zero-steady-state-allocation Metal compute renderer for `NodeGraph`.
+pub struct NodeGraphRenderer {
+    dev: metal.Device
+    queue: metal.Queue
+    lib: metal.Library
+    cache: metal.PipelineCache
+    pipe: metal.Pipeline
+    uniform_buf: metal.Buffer
+    nodes_buf: metal.Buffer
+    ports_buf: metal.Buffer
+    edges_buf: metal.Buffer
+    output_buf: metal.Buffer
+    uniform_host: buf<f32>
+    nodes_host: buf<f32>
+    ports_host: buf<f32>
+    edges_host: buf<f32>
+    staging: std.bytes.Bytes
+    pub width: u64
+    pub height: u64
+    pub byte_size: u64
+    pub info: bm_gpu.HardwareInfo
+    pub last_gpu_us: u64
+}
+
+pub fn NodeGraphRenderer.create(width: u64, height: u64) -> NodeGraphRenderer needs { metal.MetalSys } fails { metal.Error } {
+    if width == 0u64 || height == 0u64 || width > 8192u64 || height > 8192u64 {
+        fail metal.Error { message: "invalid NodeGraphRenderer dimensions" }
+    }
+
+    let byte_size = width * height * 4u64
+
+    let dev = metal.Device.system_default()?
+    errdefer dev.close()
+    let device_name = dev.name()
+    let unified_memory = dev.has_unified_memory()
+    let working_set_mb = dev.recommended_working_set() / (1024u64 * 1024u64)
+
+    let queue = dev.new_queue()?
+    errdefer queue.close()
+    let lib = dev.new_library(MSL_NODEGRAPH_LIB)?
+    errdefer lib.close()
+    let cache = lib.new_pipeline_cache()?
+    errdefer cache.close()
+    let pipe = cache.get("bmng_render_nodegraph")?
+    errdefer pipe.close()
+    let max_threads_per_tg = pipe.max_threads()
+
+    let uniform_buf = dev.new_buffer(UNIFORM_FLOATS * 4u64)?
+    errdefer uniform_buf.close()
+    let nodes_buf = dev.new_buffer(NODES_GPU_FLOATS * 4u64)?
+    errdefer nodes_buf.close()
+    let ports_buf = dev.new_buffer(PORTS_GPU_FLOATS * 4u64)?
+    errdefer ports_buf.close()
+    let edges_buf = dev.new_buffer(EDGES_GPU_FLOATS * 4u64)?
+    errdefer edges_buf.close()
+    let output_buf = dev.new_buffer(byte_size)?
+    errdefer output_buf.close()
+
+    NodeGraphRenderer {
+        dev,
+        queue,
+        lib,
+        cache,
+        pipe,
+        uniform_buf,
+        nodes_buf,
+        ports_buf,
+        edges_buf,
+        output_buf,
+        uniform_host: std.buf.filled<f32>(UNIFORM_FLOATS, 0.0),
+        nodes_host: std.buf.filled<f32>(NODES_GPU_FLOATS, 0.0),
+        ports_host: std.buf.filled<f32>(PORTS_GPU_FLOATS, 0.0),
+        edges_host: std.buf.filled<f32>(EDGES_GPU_FLOATS, 0.0),
+        staging: std.bytes.Bytes.zeroed(byte_size),
+        width,
+        height,
+        byte_size,
+        info: bm_gpu.HardwareInfo {
+            device_name,
+            unified_memory,
+            working_set_mb,
+            max_threads_per_tg,
+        },
+        last_gpu_us: 0u64,
+    }
+}
+
+pub fn NodeGraphRenderer.close(move r: NodeGraphRenderer) needs { metal.MetalSys } {
+    r.output_buf.close()
+    r.edges_buf.close()
+    r.ports_buf.close()
+    r.nodes_buf.close()
+    r.uniform_buf.close()
+    r.pipe.close()
+    r.cache.close()
+    r.lib.close()
+    r.queue.close()
+    r.dev.close()
+}
+
+pub fn NodeGraphRenderer.staging_view(r: NodeGraphRenderer) -> [u8] {
+    r.staging.view_of()
+}
+
+/// Dispatches one Metal compute pass of the full spatial node-graph with 0 steady-state allocs.
+pub fn NodeGraphRenderer.render(
+    mut r: NodeGraphRenderer,
+    g: NodeGraph,
+    chrome_top: f32,
+    chrome_bot: f32,
+    mut stats: bm_core.FrameStats,
+) -> bm_gpu.DispatchReceipt needs { metal.MetalSys } fails { metal.Error } {
+    let n_sl: [f32] = std.buf.slice_mut<f32>(mut r.nodes_host, 0u64, NODES_GPU_FLOATS)
+    let p_sl: [f32] = std.buf.slice_mut<f32>(mut r.ports_host, 0u64, PORTS_GPU_FLOATS)
+    let e_sl: [f32] = std.buf.slice_mut<f32>(mut r.edges_host, 0u64, EDGES_GPU_FLOATS)
+
+    pack_nodes_gpu(g, mut n_sl)
+    pack_ports_gpu(g, mut p_sl)
+    let packed_edges = pack_edges_gpu(g, mut e_sl)
+
+    let wire_active = g.interaction.wire_src_port >= 0
+    let wire_snapped = wire_active && g.interaction.wire_snap_port >= 0
+    let wire_p0 = if wire_active { g.port_world_pos(g.interaction.wire_src_port.to_u64()) } else { Vec2.new(0.0, 0.0) }
+    let wire_p3 = if wire_snapped {
+        g.port_world_pos(g.interaction.wire_snap_port.to_u64())
+    } else {
+        g.interaction.wire_cur_world
+    }
+    let wire_is_input = wire_active && g.ports[g.interaction.wire_src_port.to_u64()].dir == PortDir.Input
+    let wp_start = if wire_is_input { wire_p3 } else { wire_p0 }
+    let wp_end = if wire_is_input { wire_p0 } else { wire_p3 }
+    let wire_ptype: f32 = if wire_active {
+        g.ports[g.interaction.wire_src_port.to_u64()].ptype.to_u32().to_f32()
+    } else {
+        0.0
+    }
+
+    let mm_r = g.minimap_rect()
+    let mm_wb = g.minimap_world_bounds()
+
+    r.uniform_host[0u64] = r.width.to_f32()
+    r.uniform_host[1u64] = r.height.to_f32()
+    r.uniform_host[2u64] = g.time_s
+    r.uniform_host[3u64] = g.camera.x
+    r.uniform_host[4u64] = g.camera.y
+    r.uniform_host[5u64] = g.camera.zoom
+    r.uniform_host[6u64] = g.theme.to_u32().to_f32()
+    r.uniform_host[7u64] = g.node_count.to_f32()
+    r.uniform_host[8u64] = g.port_count.to_f32()
+    r.uniform_host[9u64] = packed_edges.to_f32()
+    r.uniform_host[10u64] = if wire_active { 1.0 } else { 0.0 }
+    r.uniform_host[11u64] = if wire_snapped { 1.0 } else { 0.0 }
+    r.uniform_host[12u64] = wp_start.x
+    r.uniform_host[13u64] = wp_start.y
+    r.uniform_host[14u64] = wp_end.x
+    r.uniform_host[15u64] = wp_end.y
+    r.uniform_host[16u64] = wire_ptype
+    r.uniform_host[17u64] = if g.interaction.marquee_active { 1.0 } else { 0.0 }
+    r.uniform_host[18u64] = g.interaction.marquee_start.x
+    r.uniform_host[19u64] = g.interaction.marquee_start.y
+    r.uniform_host[20u64] = g.interaction.marquee_end.x
+    r.uniform_host[21u64] = g.interaction.marquee_end.y
+    r.uniform_host[22u64] = mm_r.x
+    r.uniform_host[23u64] = mm_r.y
+    r.uniform_host[24u64] = mm_r.w
+    r.uniform_host[25u64] = mm_r.h
+    r.uniform_host[26u64] = mm_wb.x
+    r.uniform_host[27u64] = mm_wb.y
+    r.uniform_host[28u64] = mm_wb.w
+    r.uniform_host[29u64] = mm_wb.h
+    r.uniform_host[30u64] = chrome_top
+    r.uniform_host[31u64] = chrome_bot
+    r.uniform_host[32u64] = maxf(r.width.to_f32() / maxf(g.camera.view_w, 1.0), 1.0)
+    r.uniform_host[33u64] = 0.0
+    r.uniform_host[34u64] = 0.0
+    r.uniform_host[35u64] = 0.0
+
+    let u_sl: [f32] = std.buf.slice<f32>(r.uniform_host, 0u64, UNIFORM_FLOATS)
+    r.uniform_buf.write_f32(0u64, u_sl)?
+    r.nodes_buf.write_f32(0u64, n_sl)?
+    r.ports_buf.write_f32(0u64, p_sl)?
+    r.edges_buf.write_f32(0u64, e_sl)?
+
+    let tx = if r.width < 16u64 { r.width } else { 16u64 }
+    let ty = if r.height < 16u64 { r.height } else { 16u64 }
+
+    let t0 = std.perf.now_ns()
+    let cb = r.queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    enc.set_buffer(0u64, r.uniform_buf, 0u64)?
+    enc.set_buffer(1u64, r.nodes_buf, 0u64)?
+    enc.set_buffer(2u64, r.ports_buf, 0u64)?
+    enc.set_buffer(3u64, r.edges_buf, 0u64)?
+    enc.set_buffer(4u64, r.output_buf, 0u64)?
+    enc.set_pipeline(r.pipe)?
+    enc.dispatch_threads(r.width, r.height, 1u64, tx, ty, 1u64)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    let t1 = std.perf.now_ns()
+
+    let dst: [u8] = r.staging.slice_mut(0u64, r.byte_size)
+    r.output_buf.read(0u64, mut dst)?
+
+    let gpu_ns = cb.gpu_time_ns()
+    let wall_ns = if t1 > t0 { t1 - t0 } else { 1000u64 }
+    let used_gpu_clock = gpu_ns > 0u64
+    let gpu_us = if used_gpu_clock {
+        let u = gpu_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    } else {
+        let u = wall_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    }
+    let wall_us = {
+        let u = wall_ns / 1000u64
+        if u == 0u64 { 1u64 } else { u }
+    }
+
+    r.last_gpu_us = gpu_us
+    stats.record_dispatch(gpu_us, wall_us)
+    bm_gpu.DispatchReceipt { gpu_us, wall_us, gpu_ns, wall_ns, used_gpu_clock }
+}
