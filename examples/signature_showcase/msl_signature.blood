@@ -1,0 +1,1330 @@
+namespace signature_showcase
+
+/// Single-pass unified Apple Silicon Metal GPU compute shader for
+/// AETHERIA // Real-Time Optics & Signal Compositor (`signature_showcase`).
+/// Compiled with `xcrun -sdk macosx metal -Wall -Wextra -Werror` (0 warnings).
+pub const MSL_SIGNATURE_SHADER: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+#define SIG_ATLAS_W 512u
+#define SIG_ATLAS_H 384u
+#define SIG_CELL_W 32u
+#define SIG_CELL_H 64u
+#define SIG_ATLAS_COLS 16u
+
+#define SIG_MAX_SEGS 2048u
+#define SIG_MAX_ICONS 48u
+#define SIG_MAX_SPANS 512u
+#define SIG_MAX_TEXT 16384u
+
+#define SIG_TX 16u
+#define SIG_TY 16u
+#define SIG_TILE_W 80.0f
+#define SIG_TILE_H 45.0f
+#define SIG_TILE_STRIDE 17u
+
+#define SIG_CHART_N 96u
+#define SIG_TL_SAMPLES 128u
+#define SIG_MAX_KFS 32u
+
+// ============================================================================
+// SECTION 1: STARTUP JUMP-FLOODING SDF ATLAS KERNELS (CoreText Menlo -> SDF)
+// ============================================================================
+
+struct SigJfaParams {
+    uint width;
+    uint height;
+    uint step;
+    float max_dist;
+};
+
+static inline float sig_alpha_at(device const uchar *alpha_in, int x, int y, int w, int h) {
+    int cx = clamp(x, 0, w - 1);
+    int cy = clamp(y, 0, h - 1);
+    return float(alpha_in[uint(cy) * uint(w) + uint(cx)]) * (1.0f / 255.0f);
+}
+
+kernel void sig_jfa_seed(
+    constant SigJfaParams &p [[buffer(0)]],
+    device const uchar *alpha_in [[buffer(1)]],
+    device float2 *jfa_dst [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    int x = int(gid.x);
+    int y = int(gid.y);
+    int w = int(p.width);
+    int h = int(p.height);
+    float a = sig_alpha_at(alpha_in, x, y, w, h);
+    bool inside = a >= 0.5f;
+    bool is_edge = false;
+    for (int dy = -1; dy <= 1 && !is_edge; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            bool n_in = sig_alpha_at(alpha_in, x + dx, y + dy, w, h) >= 0.5f;
+            if (n_in != inside) {
+                is_edge = true;
+                break;
+            }
+        }
+    }
+    uint idx = gid.y * p.width + gid.x;
+    jfa_dst[idx] = is_edge ? float2(float(x), float(y)) : float2(-1.0f, -1.0f);
+}
+
+kernel void sig_jfa_step(
+    constant SigJfaParams &p [[buffer(0)]],
+    device const float2 *jfa_src [[buffer(1)]],
+    device float2 *jfa_dst [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    int x = int(gid.x);
+    int y = int(gid.y);
+    int w = int(p.width);
+    int h = int(p.height);
+    int s = int(p.step);
+    float2 cur = float2(float(x), float(y));
+    float2 best = float2(-1.0f, -1.0f);
+    float best_d2 = 1e30f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            int nx = x + dx * s;
+            int ny = y + dy * s;
+            if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+            float2 seed = jfa_src[uint(ny) * p.width + uint(nx)];
+            if (seed.x >= 0.0f) {
+                float2 d = seed - cur;
+                float d2 = dot(d, d);
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    best = seed;
+                }
+            }
+        }
+    }
+    jfa_dst[gid.y * p.width + gid.x] = best;
+}
+
+kernel void sig_jfa_pack(
+    constant SigJfaParams &p [[buffer(0)]],
+    device const uchar *alpha_in [[buffer(1)]],
+    device const float2 *jfa_src [[buffer(2)]],
+    device uchar *sdf_out [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    uint idx = gid.y * p.width + gid.x;
+    float a = float(alpha_in[idx]) * (1.0f / 255.0f);
+    float2 seed = jfa_src[idx];
+    float dist = p.max_dist;
+    if (seed.x >= 0.0f) {
+        dist = min(length(seed - float2(float(gid.x), float(gid.y))), p.max_dist);
+    }
+    float signed_d = (a >= 0.5f) ? dist : -dist;
+    float norm = clamp(0.5f + 0.5f * (signed_d / max(p.max_dist, 1.0f)), 0.0f, 1.0f);
+    sdf_out[idx] = uchar(norm * 255.0f + 0.5f);
+}
+
+// ============================================================================
+// SECTION 2: SDF, COLOR, CUBIC BEZIER, GLYPH & ICON HELPERS
+// ============================================================================
+
+static inline float3 over_col(float3 dst, float3 src, float a) {
+    return mix(dst, src, clamp(a, 0.0f, 1.0f));
+}
+
+static inline float sd_rounded_box(float2 p, float2 center, float2 half_size, float r) {
+    float2 d = abs(p - center) - (half_size - float2(r));
+    return length(max(d, 0.0f)) + min(max(d.x, d.y), 0.0f) - r;
+}
+
+static inline float sd_rrect(float2 p, float4 rect, float r) {
+    float2 hs = rect.zw * 0.5f;
+    float rr = min(r, min(hs.x, hs.y));
+    return sd_rounded_box(p, rect.xy + hs, hs, rr);
+}
+
+static inline float sd_seg(float2 p, float2 a, float2 b) {
+    float2 pa = p - a;
+    float2 ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6f), 0.0f, 1.0f);
+    return length(pa - ba * h);
+}
+
+static inline float sd_hexagon(float2 p, float r) {
+    const float3 k = float3(-0.866025404f, 0.5f, 0.577350269f);
+    float2 q = abs(p);
+    q -= 2.0f * min(dot(k.xy, q), 0.0f) * k.xy;
+    q -= float2(clamp(q.x, -k.z * r, k.z * r), r);
+    return length(q) * sign(q.y);
+}
+
+static inline float sd_diamond(float2 p, float r) {
+    return (fabs(p.x) + fabs(p.y) - r) * 0.70710678f;
+}
+
+static inline float2 rot2(float2 p, float ang) {
+    float c = cos(ang);
+    float s = sin(ang);
+    return float2(p.x * c - p.y * s, p.x * s + p.y * c);
+}
+
+static inline float3 hsv_to_rgb(float h, float s, float v) {
+    float hh = fmod(h, 360.0f);
+    if (hh < 0.0f) hh += 360.0f;
+    float c = v * s;
+    float x = c * (1.0f - fabs(fmod(hh / 60.0f, 2.0f) - 1.0f));
+    float m = v - c;
+    float3 rgb = float3(0.0f);
+    if (hh < 60.0f) rgb = float3(c, x, 0.0f);
+    else if (hh < 120.0f) rgb = float3(x, c, 0.0f);
+    else if (hh < 180.0f) rgb = float3(0.0f, c, x);
+    else if (hh < 240.0f) rgb = float3(0.0f, x, c);
+    else if (hh < 300.0f) rgb = float3(x, 0.0f, c);
+    else rgb = float3(c, 0.0f, x);
+    return rgb + float3(m);
+}
+
+static inline float2 eval_cubic_pt(float2 p0, float2 c1, float2 c2, float2 p3, float t) {
+    float u = 1.0f - t;
+    float uu = u * u;
+    float tt = t * t;
+    return p0 * (uu * u) + c1 * (3.0f * uu * t) + c2 * (3.0f * u * tt) + p3 * (tt * t);
+}
+
+static inline float sample_sdf_bilinear(device const uchar *atlas, float u, float v) {
+    float x = clamp(u, 0.0f, float(SIG_ATLAS_W - 2u));
+    float y = clamp(v, 0.0f, float(SIG_ATLAS_H - 2u));
+    uint x0 = uint(x);
+    uint y0 = uint(y);
+    float fx = x - float(x0);
+    float fy = y - float(y0);
+    uint row0 = y0 * SIG_ATLAS_W + x0;
+    uint row1 = (y0 + 1u) * SIG_ATLAS_W + x0;
+    float a = float(atlas[row0]);
+    float b = float(atlas[row0 + 1u]);
+    float c = float(atlas[row1]);
+    float d = float(atlas[row1 + 1u]);
+    return mix(mix(a, b, fx), mix(c, d, fx), fy) * (1.0f / 255.0f);
+}
+
+static inline float sample_glyph_cov(
+    device const uchar *atlas,
+    uchar ch,
+    float lx,
+    float ly,
+    float cw,
+    float ch_h,
+    float aa_px,
+    bool bold
+) {
+    if (ch <= 32u || ch >= 127u) return 0.0f;
+    if (lx < 0.0f || lx >= cw || ly < 0.0f || ly >= ch_h) return 0.0f;
+    uint gi = uint(ch - 32u);
+    uint col = gi % SIG_ATLAS_COLS;
+    uint row = gi / SIG_ATLAS_COLS;
+    float u = float(col * SIG_CELL_W) + (lx / cw) * float(SIG_CELL_W);
+    float v = float(row * SIG_CELL_H) + (ly / ch_h) * float(SIG_CELL_H);
+    float sd = sample_sdf_bilinear(atlas, u, v);
+    float edge = bold ? 0.455f : 0.495f;
+    float w = clamp(0.058f / max(aa_px, 0.5f), 0.022f, 0.095f);
+    return smoothstep(edge - w, edge + w, sd);
+}
+
+static inline float3 draw_spans_tile(
+    float3 col,
+    float2 p,
+    float scale,
+    device const uint *spans,
+    device const uint *tiles,
+    device const uchar *text_bytes,
+    device const uchar *atlas
+) {
+    uint tx = min(uint(max(p.x, 0.0f) / SIG_TILE_W), SIG_TX - 1u);
+    uint ty = min(uint(max(p.y, 0.0f) / SIG_TILE_H), SIG_TY - 1u);
+    uint boff = (ty * SIG_TX + tx) * SIG_TILE_STRIDE;
+    uint cnt = min(tiles[boff], SIG_TILE_STRIDE - 1u);
+    for (uint bi = 0u; bi < cnt; ++bi) {
+        uint base = tiles[boff + 1u + bi] * 8u;
+        float sy = as_type<float>(spans[base + 1u]);
+        float ch_h = as_type<float>(spans[base + 3u]);
+        if (p.y < sy || p.y >= sy + ch_h) continue;
+        float sx = as_type<float>(spans[base + 0u]);
+        float cw = as_type<float>(spans[base + 2u]);
+        uint slen = spans[base + 5u];
+        if (slen == 0u) continue;
+        float total_w = float(slen) * cw;
+        if (p.x < sx || p.x >= sx + total_w) continue;
+        float dx = p.x - sx;
+        uint ci = uint(dx / cw);
+        if (ci >= slen) continue;
+        uint off = spans[base + 4u] + ci;
+        if (off >= SIG_MAX_TEXT) continue;
+        uchar ch = text_bytes[off];
+        if (ch <= 32u || ch >= 127u) continue;
+        uint flags = spans[base + 7u];
+        bool bold = (flags & 256u) != 0u;
+        float cov = sample_glyph_cov(atlas, ch, dx - float(ci) * cw, p.y - sy, cw, ch_h, scale, bold);
+        if (cov > 0.002f) {
+            uint packed = spans[base + 6u];
+            float3 tc = float3(
+                float((packed >> 24u) & 255u),
+                float((packed >> 16u) & 255u),
+                float((packed >> 8u) & 255u)
+            ) * (1.0f / 255.0f);
+            float ta = float(packed & 255u) * (1.0f / 255.0f);
+            col = over_col(col, tc, cov * ta);
+        }
+    }
+    return col;
+}
+
+static inline float3 draw_spans_range(
+    float3 col,
+    float2 p,
+    float scale,
+    device const uint *spans,
+    uint i_start,
+    uint i_end,
+    device const uchar *text_bytes,
+    device const uchar *atlas
+) {
+    for (uint i = i_start; i < i_end; ++i) {
+        uint base = i * 8u;
+        uint slen = spans[base + 5u];
+        if (slen == 0u) continue;
+        float sy = as_type<float>(spans[base + 1u]);
+        float ch_h = as_type<float>(spans[base + 3u]);
+        if (p.y < sy || p.y >= sy + ch_h) continue;
+        float sx = as_type<float>(spans[base + 0u]);
+        float cw = as_type<float>(spans[base + 2u]);
+        float total_w = float(slen) * cw;
+        if (p.x < sx || p.x >= sx + total_w) continue;
+        float dx = p.x - sx;
+        uint ci = uint(dx / cw);
+        if (ci >= slen) continue;
+        uint off = spans[base + 4u] + ci;
+        if (off >= SIG_MAX_TEXT) continue;
+        uchar ch = text_bytes[off];
+        if (ch <= 32u || ch >= 127u) continue;
+        uint flags = spans[base + 7u];
+        bool bold = (flags & 256u) != 0u;
+        float cov = sample_glyph_cov(atlas, ch, dx - float(ci) * cw, p.y - sy, cw, ch_h, scale, bold);
+        if (cov > 0.002f) {
+            uint packed = spans[base + 6u];
+            float3 tc = float3(
+                float((packed >> 24u) & 255u),
+                float((packed >> 16u) & 255u),
+                float((packed >> 8u) & 255u)
+            ) * (1.0f / 255.0f);
+            float ta = float(packed & 255u) * (1.0f / 255.0f);
+            col = over_col(col, tc, cov * ta);
+        }
+    }
+    return col;
+}
+
+static inline float3 draw_icons_layer(
+    float3 col,
+    float2 p,
+    float aa,
+    uint target_layer,
+    device const float *icon_boxes,
+    device const float *segs
+) {
+    for (uint i = 0u; i < SIG_MAX_ICONS; ++i) {
+        uint ib = i * 8u;
+        float w = icon_boxes[ib + 2u];
+        if (w <= 0.5f) continue;
+        uint layer = uint(icon_boxes[ib + 7u] + 0.5f);
+        if (layer != target_layer) continue;
+        float x = icon_boxes[ib + 0u];
+        float y = icon_boxes[ib + 1u];
+        float h = icon_boxes[ib + 3u];
+        if (p.x < x - 2.0f || p.x > x + w + 2.0f || p.y < y - 2.0f || p.y > y + h + 2.0f) continue;
+        uint start = uint(icon_boxes[ib + 4u] + 0.5f);
+        uint count = uint(icon_boxes[ib + 5u] + 0.5f);
+        float hw = icon_boxes[ib + 6u];
+        float best_d = 1e9f;
+        float3 sc = float3(1.0f);
+        float sa = 0.0f;
+        for (uint k = 0u; k < count; ++k) {
+            if (start + k >= SIG_MAX_SEGS) break;
+            uint si = (start + k) * 8u;
+            float2 a = float2(segs[si + 0u], segs[si + 1u]);
+            float2 b = float2(segs[si + 2u], segs[si + 3u]);
+            float d = sd_seg(p, a, b);
+            if (d < best_d) {
+                best_d = d;
+                sc = float3(segs[si + 4u], segs[si + 5u], segs[si + 6u]);
+                sa = segs[si + 7u];
+            }
+        }
+        float cov = smoothstep(hw + aa, hw - aa, best_d);
+        if (cov > 0.002f) {
+            col = over_col(col, sc, cov * sa);
+        }
+    }
+    return col;
+}
+
+static inline float4 get_rect(device const float *rects, uint idx) {
+    uint b = idx * 4u;
+    return float4(rects[b], rects[b + 1u], rects[b + 2u], rects[b + 3u]);
+}
+
+// ============================================================================
+// SECTION 3: PHYSICAL LIQUID-GLASS OPTICS BENCH + SNELL RGB DISPERSION
+// ============================================================================
+
+static inline float3 sample_optical_bench(
+    float2 lp,
+    float2 size,
+    float t_s,
+    float hue_deg,
+    float disp_norm,
+    bool is_paper,
+    uint theme_idx
+) {
+    float2 uv = lp / max(size, float2(1.0f));
+    float2 c = lp - size * 0.5f;
+
+    // Luminous studio backdrop gradient tailored per theme
+    float3 base_a;
+    float3 base_b;
+    if (is_paper) {
+        base_a = float3(0.955f, 0.968f, 0.988f);
+        base_b = float3(0.875f, 0.905f, 0.955f);
+    } else if (theme_idx == 2u) {
+        base_a = float3(0.085f, 0.118f, 0.172f);
+        base_b = float3(0.052f, 0.072f, 0.115f);
+    } else {
+        base_a = float3(0.042f, 0.062f, 0.118f);
+        base_b = float3(0.018f, 0.026f, 0.058f);
+    }
+    float3 col = mix(base_a, base_b, clamp(uv.y * 0.85f + uv.x * 0.15f, 0.0f, 1.0f));
+
+    // Soft studio radial illumination spots behind the glass so refraction pops vividly
+    float3 spec_a = hsv_to_rgb(hue_deg, is_paper ? 0.72f : 0.86f, is_paper ? 0.92f : 0.96f);
+    float3 spec_b = hsv_to_rgb(hue_deg + 118.0f, is_paper ? 0.74f : 0.88f, is_paper ? 0.90f : 0.94f);
+    float3 spec_c = hsv_to_rgb(hue_deg + 235.0f, is_paper ? 0.68f : 0.84f, is_paper ? 0.88f : 0.92f);
+
+    float2 p1 = size * float2(0.30f + 0.05f * sin(t_s * 0.7f), 0.36f + 0.04f * cos(t_s * 0.6f));
+    float2 p2 = size * float2(0.70f - 0.05f * cos(t_s * 0.5f), 0.60f + 0.04f * sin(t_s * 0.8f));
+    float2 p3 = size * float2(0.52f, 0.24f);
+
+    float g1 = exp(-dot(lp - p1, lp - p1) / (size.x * size.x * 0.085f));
+    float g2 = exp(-dot(lp - p2, lp - p2) / (size.x * size.x * 0.095f));
+    float g3 = exp(-dot(lp - p3, lp - p3) / (size.x * size.x * 0.060f));
+
+    if (is_paper) {
+        col = mix(col, mix(float3(1.0f), spec_a, 0.34f), g1 * 0.65f);
+        col = mix(col, mix(float3(1.0f), spec_b, 0.32f), g2 * 0.62f);
+        col = mix(col, mix(float3(1.0f), spec_c, 0.26f), g3 * 0.45f);
+    } else {
+        col += spec_a * (g1 * (0.42f + 0.16f * disp_norm));
+        col += spec_b * (g2 * (0.38f + 0.16f * disp_norm));
+        col += spec_c * (g3 * 0.24f);
+    }
+
+    // Crisp architectural optical calibration grid (high-contrast feature for edge refraction!)
+    float step_grid = 28.0f;
+    float gx = fabs(fmod(lp.x + step_grid * 0.5f, step_grid) - step_grid * 0.5f);
+    float gy = fabs(fmod(lp.y + step_grid * 0.5f, step_grid) - step_grid * 0.5f);
+    float line_g = max(smoothstep(1.15f, 0.25f, gx), smoothstep(1.15f, 0.25f, gy));
+    float3 grid_col = is_paper ? float3(0.18f, 0.26f, 0.42f) : float3(0.52f, 0.72f, 0.98f);
+    col = over_col(col, grid_col, line_g * (is_paper ? 0.14f : 0.15f));
+
+    // Diagonal polychromatic optical beam ribbon passing right behind the central prism!
+    float beam_d = fabs((c.y * 0.84f + c.x * 0.42f) + 18.0f * sin(c.x * 0.018f - t_s * 1.4f));
+    float beam_core = exp(-beam_d * beam_d / 340.0f);
+    float beam_sharp = smoothstep(5.5f, 0.8f, beam_d);
+    float beam_hue = hue_deg + (c.x / max(size.x, 1.0f)) * 160.0f + t_s * 18.0f;
+    float3 beam_rgb = hsv_to_rgb(beam_hue, is_paper ? 0.82f : 0.92f, is_paper ? 0.86f : 1.0f);
+    if (is_paper) {
+        col = over_col(col, beam_rgb, beam_core * 0.36f + beam_sharp * 0.58f);
+    } else {
+        col += beam_rgb * (beam_core * 0.46f + beam_sharp * 0.65f);
+    }
+
+    // Secondary orthogonal precision wave ribbon
+    float w2_d = fabs((c.y - 36.0f * sin(c.x * 0.025f + t_s * 1.1f)) - 12.0f);
+    float w2_line = smoothstep(2.6f, 0.4f, w2_d);
+    float3 w2_col = hsv_to_rgb(hue_deg + 145.0f, 0.85f, is_paper ? 0.72f : 0.98f);
+    col = over_col(col, w2_col, w2_line * (is_paper ? 0.48f : 0.55f));
+
+    // Concentric interferometer rings around center
+    float r = length(c);
+    float ring_pat = fabs(sin(r * 0.115f - t_s * 1.2f));
+    float ring_line = smoothstep(0.985f, 0.998f, ring_pat) * exp(-r * 0.0045f);
+    col = over_col(col, is_paper ? float3(0.16f, 0.34f, 0.78f) : float3(0.75f, 0.92f, 1.0f), ring_line * 0.36f);
+
+    // High-contrast optical bar targets (left & right flanks) so edge refraction magnifies crisp stripes
+    if (fabs(c.x) > size.x * 0.14f && fabs(c.x) < size.x * 0.38f && fabs(c.y) < size.y * 0.30f) {
+        float stripe = smoothstep(0.45f, 0.55f, 0.5f + 0.5f * sin(lp.y * 0.38f));
+        float env = smoothstep(size.y * 0.30f, size.y * 0.18f, fabs(c.y)) *
+                    smoothstep(size.x * 0.38f, size.x * 0.32f, fabs(c.x));
+        float3 bar_c = is_paper ? float3(0.10f, 0.18f, 0.36f) : float3(0.84f, 0.94f, 1.0f);
+        col = over_col(col, bar_c, stripe * env * (is_paper ? 0.16f : 0.14f));
+    }
+
+    return col;
+}
+
+static inline float sd_hero_prism(float2 p, float2 center, float angle_rad, float morph) {
+    float2 q = rot2(p - center, angle_rad);
+    float d_hex = sd_hexagon(q, 92.0f) - 18.0f;
+    float d_pill = sd_rounded_box(q, float2(0.0f), float2(118.0f, 78.0f), 38.0f);
+    return mix(d_pill, d_hex, clamp(morph, 0.0f, 1.0f));
+}
+
+static inline float sd_secondary_lens(float2 p, float2 vp_size) {
+    float2 c = float2(vp_size.x * 0.20f, vp_size.y * 0.24f);
+    return sd_rounded_box(p, c, float2(74.0f, 34.0f), 26.0f);
+}
+
+static inline float sd_spectrum_bar_prism(float2 p, float2 vp_size) {
+    float2 c = float2(vp_size.x * 0.25f, vp_size.y * 0.84f);
+    return sd_rounded_box(p, c, float2(112.0f, 22.0f), 16.0f);
+}
+
+static inline float3 shade_glass_element(
+    float3 bg_col,
+    float2 lp,
+    float2 vp_size,
+    float d,
+    float2 grad,
+    float bevel_w,
+    float bevel_depth,
+    float eta_r,
+    float eta_g,
+    float eta_b,
+    float f0,
+    float fresnel_pow,
+    float spec_int,
+    float t_s,
+    float hue_deg,
+    float disp_norm,
+    bool is_paper,
+    uint theme_idx,
+    float aa
+) {
+    // Soft ambient shadow outside glass element
+    if (d > 0.0f && d < 24.0f) {
+        float sh = exp(-d * 0.15f) * (is_paper ? 0.16f : 0.40f);
+        bg_col *= (1.0f - sh);
+    }
+    if (d > aa * 1.5f) return bg_col;
+
+    float mask = 1.0f - smoothstep(-aa, aa, d);
+    float edge_t = clamp((-d) / max(bevel_w, 4.0f), 0.0f, 1.0f);
+    // Smooth spherical-cap curved bevel profile
+    float slope = (1.0f - edge_t) * (1.0f - edge_t * 0.25f);
+    float nz = sqrt(max(1.0f - slope * slope * 0.86f, 0.16f));
+    float2 n_xy = grad * (slope * 0.92f);
+    float3 N = normalize(float3(n_xy.x, n_xy.y, nz));
+
+    // Real Snell RGB chromatic dispersion + gentle interior convex magnification
+    float2 from_center = (lp - vp_size * 0.52f) * 0.055f;
+    float disp_amp = bevel_depth * (1.28f + 0.98f * disp_norm);
+    float2 off_r = -N.xy * ((1.0f - eta_r) * disp_amp) - from_center * (1.0f - eta_r);
+    float2 off_g = -N.xy * ((1.0f - eta_g) * disp_amp) - from_center * (1.0f - eta_g);
+    float2 off_b = -N.xy * ((1.0f - eta_b) * disp_amp) - from_center * (1.0f - eta_b);
+
+    float3 sr = sample_optical_bench(lp + off_r, vp_size, t_s, hue_deg, disp_norm, is_paper, theme_idx);
+    float3 sg = sample_optical_bench(lp + off_g, vp_size, t_s, hue_deg, disp_norm, is_paper, theme_idx);
+    float3 sb = sample_optical_bench(lp + off_b, vp_size, t_s, hue_deg, disp_norm, is_paper, theme_idx);
+    float3 refr = float3(sr.r, sg.g, sb.b);
+
+    // Physical Schlick Fresnel rim reflection
+    float cos_th = clamp(N.z, 0.0f, 1.0f);
+    float fres = f0 + (1.0f - f0) * pow(1.0f - cos_th, clamp(fresnel_pow, 1.5f, 7.0f));
+
+    // Dual studio directional specular lights
+    float3 L1 = normalize(float3(-0.55f, -0.68f, 0.48f));
+    float3 L2 = normalize(float3(0.62f, 0.54f, 0.56f));
+    float3 V = float3(0.0f, 0.0f, 1.0f);
+    float3 H1 = normalize(L1 + V);
+    float3 H2 = normalize(L2 + V);
+    float sp1 = pow(max(dot(N, H1), 0.0f), 36.0f) * spec_int;
+    float sp2 = pow(max(dot(N, H2), 0.0f), 22.0f) * (spec_int * 0.50f);
+
+    // Prismatic rainbow dispersion caustic ONLY along the curved bevel rim (proper smoothstep order!)
+    float bevel_ring = smoothstep(0.08f, 0.55f, slope) * (1.0f - smoothstep(0.18f, 0.96f, edge_t));
+    float angle_n = atan2(N.y, N.x) * 57.29578f;
+    float3 prism_caustic = hsv_to_rgb(angle_n * 1.45f + hue_deg + 45.0f, 0.90f, 1.0f);
+
+    float3 glass_tint = is_paper ? float3(0.95f, 0.98f, 1.00f) : float3(0.84f, 0.94f, 1.00f);
+    float3 out_c = mix(refr, glass_tint, is_paper ? 0.12f : 0.06f);
+    out_c += prism_caustic * (bevel_ring * (0.28f + 0.54f * disp_norm));
+    out_c = mix(out_c, float3(1.0f), clamp(fres * (is_paper ? 0.45f : 0.55f), 0.0f, 0.80f));
+    out_c += float3(0.96f, 0.98f, 1.0f) * (sp1 * 0.62f);
+    out_c += hsv_to_rgb(hue_deg + 35.0f, 0.45f, 1.0f) * (sp2 * 0.34f);
+
+    // Crisp specular edge rim
+    float rim = 1.0f - smoothstep(0.0f, 1.8f, fabs(d));
+    float3 rim_c = is_paper ? float3(0.22f, 0.44f, 0.92f) : float3(0.86f, 0.96f, 1.0f);
+    out_c = over_col(out_c, rim_c, rim * (is_paper ? 0.48f : 0.68f));
+
+    return mix(bg_col, clamp(out_c, 0.0f, 1.0f), mask);
+}
+
+static inline float3 node_cat_color(uint cat, bool is_paper) {
+    if (is_paper) {
+        if (cat == 0u) return float3(0.02f, 0.54f, 0.72f); // Input cyan
+        if (cat == 1u) return float3(0.15f, 0.45f, 0.88f); // Analyze cobalt
+        if (cat == 2u) return float3(0.04f, 0.58f, 0.42f); // Field emerald
+        if (cat == 3u) return float3(0.49f, 0.23f, 0.92f); // Shader violet
+        if (cat == 4u) return float3(0.86f, 0.15f, 0.46f); // Post magenta
+        return float3(0.82f, 0.46f, 0.04f);                // Output amber
+    }
+    if (cat == 0u) return float3(0.22f, 0.74f, 0.97f);
+    if (cat == 1u) return float3(0.38f, 0.65f, 0.98f);
+    if (cat == 2u) return float3(0.20f, 0.83f, 0.60f);
+    if (cat == 3u) return float3(0.65f, 0.54f, 0.98f);
+    if (cat == 4u) return float3(0.96f, 0.45f, 0.71f);
+    return float3(0.98f, 0.75f, 0.14f);
+}
+
+static inline float3 track_color(uint ti, bool is_paper) {
+    if (is_paper) {
+        if (ti == 0u) return float3(0.08f, 0.48f, 0.86f);
+        if (ti == 1u) return float3(0.86f, 0.16f, 0.48f);
+        if (ti == 2u) return float3(0.04f, 0.58f, 0.42f);
+        return float3(0.82f, 0.48f, 0.04f);
+    }
+    if (ti == 0u) return float3(0.22f, 0.74f, 0.97f);
+    if (ti == 1u) return float3(0.96f, 0.45f, 0.71f);
+    if (ti == 2u) return float3(0.20f, 0.83f, 0.60f);
+    return float3(0.98f, 0.75f, 0.14f);
+}
+
+// ============================================================================
+// SECTION 4: MAIN UNIFIED AETHERIA SIGNATURE COMPUTE KERNEL
+// ============================================================================
+
+kernel void sig_render(
+    constant float *u [[buffer(0)]],
+    device const float *rects [[buffer(1)]],
+    device const float *dag_nodes [[buffer(2)]],
+    device const float *dag_edges [[buffer(3)]],
+    device const float *dag_ports [[buffer(4)]],
+    device const float *tl_curves [[buffer(5)]],
+    device const float *tl_kfs [[buffer(6)]],
+    device const float *charts [[buffer(7)]],
+    device const float *segs [[buffer(8)]],
+    device const float *icon_boxes [[buffer(9)]],
+    device const uint *spans [[buffer(10)]],
+    device const uchar *text_bytes [[buffer(11)]],
+    device const uchar *atlas [[buffer(12)]],
+    device uchar4 *output [[buffer(13)]],
+    device const uint *band_idx [[buffer(14)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint res_x = uint(u[0] + 0.5f);
+    uint res_y = uint(u[1] + 0.5f);
+    if (gid.x >= res_x || gid.y >= res_y) return;
+
+    float scale = u[4];
+    float2 p = (float2(float(gid.x) + 0.5f, float(gid.y) + 0.5f)) / scale;
+    float aa = 0.72f / max(scale, 1.0f);
+    float t_s = u[5];
+    float playhead_s = u[6];
+    uint theme_idx = uint(u[7] + 0.5f);
+    float3 accent = float3(u[8], u[9], u[10]);
+    bool is_paper = u[11] > 0.5f;
+    float3 bg = float3(u[12], u[13], u[14]);
+    float3 panel_bg = float3(u[15], u[16], u[17]);
+    float3 elev_bg = float3(u[18], u[19], u[20]);
+    float3 border_c = float3(u[21], u[22], u[23]);
+    float border_a = u[24];
+
+    float live_disp = u[26];
+    float live_angle = u[27];
+    float live_hue = u[28];
+    float morph = u[29];
+    float eta_r = u[30];
+    float eta_g = u[31];
+    float eta_b = u[32];
+    float f0 = u[33];
+    float bevel_w = u[34];
+    float bevel_depth = u[35];
+    float fresnel_pow = u[36];
+    float spec_int = u[37];
+    uint active_pane = uint(u[38] + 0.5f);
+    uint plugin_mask = uint(u[39] + 0.5f);
+    bool palette_open = u[40] > 0.5f;
+    uint pal_count = uint(u[41] + 0.5f);
+    uint pal_sel = uint(u[42] + 0.5f);
+    float toast_alpha = u[43];
+    float loop_in_s = u[45];
+    float loop_out_s = u[46];
+    float dur_s = max(u[47], 1.0f);
+
+    float disp_norm = clamp(live_disp / 0.155f, 0.0f, 1.0f);
+    bool optics_on = (plugin_mask & 1u) != 0u;
+    bool graph_on = (plugin_mask & 2u) != 0u;
+    bool tel_on = (plugin_mask & 8u) != 0u;
+
+    float4 r_opt = get_rect(rects, 0u);
+    float4 r_dag = get_rect(rects, 1u);
+    float4 r_tl  = get_rect(rects, 2u);
+    float4 r_pal = get_rect(rects, 3u);
+    float4 r_tst = get_rect(rects, 4u);
+    float4 r_opt_in = get_rect(rects, 5u);
+    float4 r_dag_in = get_rect(rects, 6u);
+    float4 r_tl_in  = get_rect(rects, 7u);
+    float4 r_hud    = get_rect(rects, 8u);
+
+    // 1. Canvas backdrop
+    float3 col = bg;
+
+    // 2. Top chrome bar (y in 0..38) + Bottom status bar (y in 696..720)
+    if (p.y < 38.0f) {
+        col = mix(elev_bg, panel_bg, 0.35f);
+        if (p.y > 37.0f) col = over_col(col, border_c, border_a * 1.4f);
+
+        // Brand prism emblem badge (x: 12..34, y: 8..30)
+        float4 logo_r = float4(12.0f, 8.0f, 22.0f, 22.0f);
+        float dl = sd_rrect(p, logo_r, 6.0f);
+        if (dl < aa) {
+            float3 lc = mix(accent, hsv_to_rgb(live_hue + 40.0f, 0.85f, 0.96f), clamp((p.x - 12.0f) / 22.0f, 0.0f, 1.0f));
+            col = over_col(col, lc, smoothstep(aa, -aa, dl) * 0.24f);
+            float lr = smoothstep(1.2f, 0.0f, fabs(dl));
+            col = over_col(col, lc, lr * 0.85f);
+        }
+
+        // 4 Live Plugin Switcher pills (x: 248..636, y: 7..31)
+        for (uint pi = 0u; pi < 4u; ++pi) {
+            float px0 = 248.0f + float(pi) * 96.0f;
+            float4 pr = float4(px0, 7.0f, 90.0f, 24.0f);
+            float dp = sd_rrect(p, pr, 12.0f);
+            bool pen = ((plugin_mask >> pi) & 1u) != 0u;
+            if (dp < aa) {
+                float3 fill = pen ? mix(panel_bg, accent, is_paper ? 0.12f : 0.16f) : panel_bg;
+                col = over_col(col, fill, smoothstep(aa, -aa, dp));
+                float br = smoothstep(1.1f, 0.0f, fabs(dp));
+                col = over_col(col, pen ? accent : border_c, br * (pen ? 0.55f : border_a));
+                // Glowing active status dot
+                float dd = length(p - float2(px0 + 12.0f, 19.0f)) - 3.2f;
+                float3 dot_c = pen ? float3(0.20f, 0.85f, 0.58f) : float3(0.48f, 0.54f, 0.64f);
+                col = over_col(col, dot_c, smoothstep(aa, -aa, dd));
+            }
+        }
+
+        // 3 Theme switcher pills (x: 660..976, y: 7..31)
+        for (uint ti = 0u; ti < 3u; ++ti) {
+            float tx0 = 660.0f + float(ti) * 106.0f;
+            float4 tr = float4(tx0, 7.0f, 100.0f, 24.0f);
+            float dt = sd_rrect(p, tr, 6.0f);
+            bool active_t = (ti == theme_idx);
+            if (dt < aa) {
+                float3 fill = active_t ? accent : mix(panel_bg, elev_bg, 0.5f);
+                col = over_col(col, fill, smoothstep(aa, -aa, dt) * (active_t ? (is_paper ? 0.16f : 0.24f) : 1.0f));
+                float br = smoothstep(1.2f, 0.0f, fabs(dt));
+                col = over_col(col, active_t ? accent : border_c, br * (active_t ? 0.90f : border_a));
+            }
+        }
+
+        // Cmd+K pill button (x: 992..1084, y: 7..31)
+        float4 cmd_r = float4(992.0f, 7.0f, 92.0f, 24.0f);
+        float dcmd = sd_rrect(p, cmd_r, 6.0f);
+        if (dcmd < aa) {
+            float3 cfill = palette_open ? accent : panel_bg;
+            col = over_col(col, cfill, smoothstep(aa, -aa, dcmd) * (palette_open ? 0.28f : 1.0f));
+            col = over_col(col, palette_open ? accent : border_c, smoothstep(1.1f, 0.0f, fabs(dcmd)) * (palette_open ? 0.95f : border_a * 1.4f));
+        }
+
+        // Right telemetry badge (x: 1094..1268, y: 7..31)
+        float4 tel_r = float4(1094.0f, 7.0f, 174.0f, 24.0f);
+        float dtel = sd_rrect(p, tel_r, 6.0f);
+        if (dtel < aa) {
+            col = over_col(col, panel_bg, smoothstep(aa, -aa, dtel));
+            col = over_col(col, border_c, smoothstep(1.0f, 0.0f, fabs(dtel)) * border_a);
+        }
+    } else if (p.y >= 696.0f) {
+        col = mix(elev_bg, panel_bg, 0.45f);
+        if (p.y < 697.0f) col = over_col(col, border_c, border_a * 1.4f);
+    }
+
+    // 3. Three bm_dock Studio Pane Frames
+    for (uint pi = 0u; pi < 3u; ++pi) {
+        float4 pr = (pi == 0u) ? r_opt : ((pi == 1u) ? r_dag : r_tl);
+        float dp = sd_rrect(p, pr, 10.0f);
+        if (dp < aa) {
+            float mask = smoothstep(aa, -aa, dp);
+            col = over_col(col, panel_bg, mask);
+            // Pane header strip (28 px)
+            if (p.y < pr.y + 28.0f) {
+                col = over_col(col, elev_bg, mask * 0.85f);
+                // Active tab pill highlight
+                float4 tab_r = float4(pr.x + 8.0f, pr.y + 4.0f, 168.0f, 21.0f);
+                float dtab = sd_rrect(p, tab_r, 5.0f);
+                if (dtab < aa) {
+                    col = over_col(col, panel_bg, smoothstep(aa, -aa, dtab));
+                    if (pi == active_pane && p.y < pr.y + 6.2f) {
+                        col = over_col(col, accent, smoothstep(aa, -aa, dtab));
+                    }
+                }
+                if (p.y > pr.y + 27.0f) {
+                    col = over_col(col, border_c, border_a * 1.2f);
+                }
+            }
+            float rim = smoothstep(1.25f, 0.0f, fabs(dp));
+            bool is_act = (pi == active_pane);
+            col = over_col(col, is_act ? accent : border_c, rim * (is_act ? 0.72f : border_a));
+        }
+    }
+
+    // 4. PANE 0 (TOP-LEFT): LIVE REFRACTIVE BM_OPTICS VIEWPORT
+    if (p.x >= r_opt_in.x && p.x <= r_opt_in.x + r_opt_in.z &&
+        p.y >= r_opt_in.y && p.y <= r_opt_in.y + r_opt_in.w) {
+        float2 lp = p - r_opt_in.xy;
+        float2 vp_sz = r_opt_in.zw;
+        float3 ocol = sample_optical_bench(lp, vp_sz, t_s, live_hue, disp_norm, is_paper, theme_idx);
+
+        float2 hero_c = vp_sz * float2(0.54f, 0.50f);
+        float d_hero = sd_hero_prism(lp, hero_c, live_angle, morph);
+        float d_lens = sd_secondary_lens(lp, vp_sz);
+        float d_bar  = sd_spectrum_bar_prism(lp, vp_sz);
+
+        if (optics_on) {
+            float eps = 1.25f;
+            if (d_lens < 24.0f) {
+                float2 g_lens = (d_lens < 2.0f) ? normalize(float2(
+                    sd_secondary_lens(lp + float2(eps, 0.0f), vp_sz) - sd_secondary_lens(lp - float2(eps, 0.0f), vp_sz),
+                    sd_secondary_lens(lp + float2(0.0f, eps), vp_sz) - sd_secondary_lens(lp - float2(0.0f, eps), vp_sz)
+                ) + float2(1e-5f)) : float2(0.0f, 1.0f);
+                ocol = shade_glass_element(
+                    ocol, lp, vp_sz, d_lens, g_lens, 18.0f, bevel_depth * 0.78f,
+                    eta_r, eta_g, eta_b, f0, fresnel_pow, spec_int * 0.9f,
+                    t_s, live_hue + 45.0f, disp_norm, is_paper, theme_idx, aa
+                );
+            }
+            if (d_bar < 24.0f) {
+                float2 g_bar = (d_bar < 2.0f) ? normalize(float2(
+                    sd_spectrum_bar_prism(lp + float2(eps, 0.0f), vp_sz) - sd_spectrum_bar_prism(lp - float2(eps, 0.0f), vp_sz),
+                    sd_spectrum_bar_prism(lp + float2(0.0f, eps), vp_sz) - sd_spectrum_bar_prism(lp - float2(0.0f, eps), vp_sz)
+                ) + float2(1e-5f)) : float2(0.0f, 1.0f);
+                ocol = shade_glass_element(
+                    ocol, lp, vp_sz, d_bar, g_bar, 14.0f, bevel_depth * 0.85f,
+                    eta_r, eta_g, eta_b, f0, fresnel_pow, spec_int * 0.95f,
+                    t_s, live_hue + 140.0f, disp_norm, is_paper, theme_idx, aa
+                );
+                if (d_bar < -5.0f) {
+                    float u_bar = clamp((lp.x - (vp_sz.x * 0.25f - 96.0f)) / 192.0f, 0.0f, 1.0f);
+                    float3 sc = hsv_to_rgb(u_bar * 360.0f + live_hue, 0.88f, is_paper ? 0.84f : 0.98f);
+                    float bar_band = 1.0f - smoothstep(3.0f, 7.5f, fabs(lp.y - vp_sz.y * 0.84f));
+                    ocol = over_col(ocol, sc, bar_band * 0.56f);
+                }
+            }
+            if (d_hero < 24.0f) {
+                float2 g_hero = (d_hero < 2.0f) ? normalize(float2(
+                    sd_hero_prism(lp + float2(eps, 0.0f), hero_c, live_angle, morph) - sd_hero_prism(lp - float2(eps, 0.0f), hero_c, live_angle, morph),
+                    sd_hero_prism(lp + float2(0.0f, eps), hero_c, live_angle, morph) - sd_hero_prism(lp - float2(0.0f, eps), hero_c, live_angle, morph)
+                ) + float2(1e-5f)) : float2(0.0f, 1.0f);
+                ocol = shade_glass_element(
+                    ocol, lp, vp_sz, d_hero, g_hero, bevel_w, bevel_depth,
+                    eta_r, eta_g, eta_b, f0, fresnel_pow, spec_int,
+                    t_s, live_hue, disp_norm, is_paper, theme_idx, aa
+                );
+            }
+        } else {
+            // Wireframe fallback when OpticsPlugin is toggled off
+            float wf = smoothstep(1.8f, 0.2f, fabs(d_hero));
+            ocol = over_col(ocol, accent, wf * 0.85f);
+        }
+
+        // Glowing morphing optical reticle centered inside the hero glass prism
+        float2 rq = rot2(lp - hero_c, -live_angle * 0.65f);
+        float r_rad = length(rq);
+        float ret_r = 34.0f + 12.0f * morph;
+        float ret_ring = smoothstep(1.4f, 0.2f, fabs(r_rad - ret_r));
+        float ret_inner = smoothstep(1.2f, 0.2f, fabs(r_rad - ret_r * 0.52f));
+        float cross_x = smoothstep(1.1f, 0.2f, fabs(rq.y)) * smoothstep(ret_r + 16.0f, ret_r + 12.0f, fabs(rq.x)) * smoothstep(ret_r - 12.0f, ret_r - 8.0f, fabs(rq.x));
+        float cross_y = smoothstep(1.1f, 0.2f, fabs(rq.x)) * smoothstep(ret_r + 16.0f, ret_r + 12.0f, fabs(rq.y)) * smoothstep(ret_r - 12.0f, ret_r - 8.0f, fabs(rq.y));
+        float d_dia = sd_diamond(rq, 7.5f + 2.5f * morph);
+        float dia_rim = smoothstep(1.3f, 0.2f, fabs(d_dia));
+        float3 ret_c = is_paper ? float3(0.08f, 0.34f, 0.88f) : hsv_to_rgb(live_hue + 18.0f, 0.55f, 1.0f);
+        float ret_glow = exp(-fabs(r_rad - ret_r) * 0.22f) * (is_paper ? 0.14f : 0.32f);
+        if (!is_paper) ocol += ret_c * ret_glow;
+        ocol = over_col(ocol, ret_c, clamp(ret_ring * 0.88f + ret_inner * 0.45f + (cross_x + cross_y) * 0.80f + dia_rim * 0.95f, 0.0f, 1.0f));
+
+        // Live bm_charts Telemetry Overlay HUD (bottom-right of optics viewport when TelemetryPlugin is active)
+        if (tel_on) {
+            float dh = sd_rrect(p, r_hud, 8.0f);
+            if (dh < aa) {
+                float hmask = smoothstep(aa, -aa, dh);
+                float3 hbg = is_paper ? float3(0.98f, 0.99f, 1.00f) : float3(0.05f, 0.08f, 0.14f);
+                ocol = over_col(ocol, hbg, hmask * (is_paper ? 0.86f : 0.80f));
+                ocol = over_col(ocol, accent, smoothstep(1.2f, 0.0f, fabs(dh)) * 0.55f);
+
+                // Dual sparklines inside HUD (IOR cyan + GPU emerald)
+                float sx0 = r_hud.x + 10.0f;
+                float sy0 = r_hud.y + 24.0f;
+                float sw = r_hud.z - 20.0f;
+                float sh = r_hud.w - 34.0f;
+                if (p.x >= sx0 && p.x <= sx0 + sw && p.y >= sy0 && p.y <= sy0 + sh) {
+                    float u_s = clamp((p.x - sx0) / max(sw, 1.0f), 0.0f, 1.0f);
+                    float fidx = u_s * float(SIG_CHART_N - 1u);
+                    uint i0 = min(uint(fidx), SIG_CHART_N - 1u);
+                    uint i1 = min(i0 + 1u, SIG_CHART_N - 1u);
+                    float frac = fidx - float(i0);
+                    float v_ior = mix(charts[i0], charts[i1], frac);
+                    float v_gpu = mix(charts[SIG_CHART_N * 2u + i0], charts[SIG_CHART_N * 2u + i1], frac);
+                    float y_ior = sy0 + (1.0f - v_ior) * sh;
+                    float y_gpu = sy0 + (1.0f - v_gpu) * sh;
+
+                    float3 c_ior = is_paper ? float3(0.10f, 0.45f, 0.90f) : float3(0.22f, 0.78f, 0.98f);
+                    float3 c_gpu = is_paper ? float3(0.04f, 0.62f, 0.44f) : float3(0.22f, 0.86f, 0.60f);
+
+                    if (p.y >= y_ior) {
+                        float af = clamp(1.0f - (p.y - y_ior) / max(sh, 1.0f), 0.0f, 1.0f);
+                        ocol = over_col(ocol, c_ior, af * 0.22f);
+                    }
+                    ocol = over_col(ocol, c_ior, smoothstep(1.8f, 0.35f, fabs(p.y - y_ior)) * 0.95f);
+                    ocol = over_col(ocol, c_gpu, smoothstep(1.5f, 0.30f, fabs(p.y - y_gpu)) * 0.88f);
+                }
+            }
+        }
+
+        // Clip smoothly to inner viewport rounded rect
+        float d_clip = sd_rrect(p, r_opt_in, 6.0f);
+        col = mix(col, clamp(ocol, 0.0f, 1.0f), smoothstep(aa, -aa, d_clip));
+    }
+
+    // 5. PANE 1 (TOP-RIGHT): LIVE BM_NODEGRAPH SIGNAL DAG
+    if (p.x >= r_dag_in.x && p.x <= r_dag_in.x + r_dag_in.z &&
+        p.y >= r_dag_in.y && p.y <= r_dag_in.y + r_dag_in.w) {
+        float2 gp = p - r_dag_in.xy;
+        float3 dcol = is_paper ? float3(0.968f, 0.976f, 0.992f) : mix(bg, panel_bg, 0.55f);
+
+        // Engineering dot grid
+        float gstep = 20.0f;
+        float2 cell = fmod(gp + gstep * 0.5f, gstep) - gstep * 0.5f;
+        float dot_d = length(cell) - 1.05f;
+        float3 dot_c = is_paper ? float3(0.55f, 0.62f, 0.74f) : float3(0.32f, 0.42f, 0.58f);
+        dcol = over_col(dcol, dot_c, smoothstep(aa, -aa, dot_d) * 0.42f);
+
+        // Draw 9 smooth Cubic Bezier DAG wires + animated glowing signal packets!
+        for (uint ei = 0u; ei < 9u; ++ei) {
+            uint eb = ei * 12u;
+            float2 p0 = float2(dag_edges[eb + 0u], dag_edges[eb + 1u]);
+            float2 c1 = float2(dag_edges[eb + 2u], dag_edges[eb + 3u]);
+            float2 c2 = float2(dag_edges[eb + 4u], dag_edges[eb + 5u]);
+            float2 p3 = float2(dag_edges[eb + 6u], dag_edges[eb + 7u]);
+            float3 ec = float3(dag_edges[eb + 8u], dag_edges[eb + 9u], dag_edges[eb + 10u]);
+            float spd = dag_edges[eb + 11u];
+
+            float min_x = min(min(p0.x, p3.x), min(c1.x, c2.x)) - 14.0f;
+            float max_x = max(max(p0.x, p3.x), max(c1.x, c2.x)) + 14.0f;
+            float min_y = min(min(p0.y, p3.y), min(c1.y, c2.y)) - 14.0f;
+            float max_y = max(max(p0.y, p3.y), max(c1.y, c2.y)) + 14.0f;
+            if (p.x < min_x || p.x > max_x || p.y < min_y || p.y > max_y) continue;
+
+            float best_d = 1e9f;
+            float best_t = 0.0f;
+            float2 prev_pt = p0;
+            for (uint si = 1u; si <= 12u; ++si) {
+                float tf = float(si) / 12.0f;
+                float2 cur_pt = eval_cubic_pt(p0, c1, c2, p3, tf);
+                float sd = sd_seg(p, prev_pt, cur_pt);
+                if (sd < best_d) {
+                    best_d = sd;
+                    best_t = tf;
+                }
+                prev_pt = cur_pt;
+            }
+            float wire_a = graph_on ? 1.0f : 0.35f;
+            // Subtle outer glow
+            float wglow = exp(-best_d * 0.32f) * (is_paper ? 0.14f : 0.32f) * wire_a;
+            if (!is_paper) dcol += ec * wglow;
+            // Crisp Bezier stroke
+            dcol = over_col(dcol, ec, smoothstep(1.9f + aa, 0.6f, best_d) * 0.88f * wire_a);
+
+            // Animated glowing Bezier data packets travelling along the wire!
+            if (graph_on) {
+                float pkt0 = fract(t_s * spd + float(ei) * 0.19f);
+                float pkt1 = fract(pkt0 + 0.5f);
+                float2 q0 = eval_cubic_pt(p0, c1, c2, p3, pkt0);
+                float2 q1 = eval_cubic_pt(p0, c1, c2, p3, pkt1);
+                float dq = min(length(p - q0), length(p - q1));
+                if (dq < 14.0f) {
+                    float pglow = exp(-dq * 0.28f);
+                    float3 pcol = mix(ec, float3(1.0f), 0.65f);
+                    if (!is_paper) dcol += pcol * (pglow * 0.72f);
+                    dcol = over_col(dcol, pcol, smoothstep(4.2f, 1.4f, dq));
+                }
+                // Trailing wake highlight along wire
+                float dt_p = fract(pkt0 - best_t);
+                if (dt_p < 0.18f && best_d < 3.0f) {
+                    float wake = (1.0f - dt_p / 0.18f) * smoothstep(2.6f, 0.5f, best_d);
+                    dcol = over_col(dcol, float3(1.0f), wake * 0.62f);
+                }
+            }
+        }
+
+        // Draw 6 rounded elevated DAG node cards
+        for (uint ni = 0u; ni < 6u; ++ni) {
+            uint nb = ni * 8u;
+            float4 nr = float4(dag_nodes[nb + 0u], dag_nodes[nb + 1u], dag_nodes[nb + 2u], dag_nodes[nb + 3u]);
+            uint cat = uint(dag_nodes[nb + 4u] + 0.5f);
+            bool sel = dag_nodes[nb + 5u] > 0.5f;
+            float nval = clamp(dag_nodes[nb + 6u], 0.0f, 1.0f);
+            float3 nc = node_cat_color(cat, is_paper);
+
+            if (p.x < nr.x - 14.0f || p.x > nr.x + nr.z + 14.0f || p.y < nr.y - 14.0f || p.y > nr.y + nr.w + 14.0f) continue;
+            float dn = sd_rrect(p, nr, 8.0f);
+            if (dn > 0.0f && dn < 14.0f) {
+                float sh = exp(-dn * 0.22f) * (is_paper ? 0.10f : 0.34f);
+                dcol *= (1.0f - sh);
+            }
+            if (dn < aa) {
+                float nmask = smoothstep(aa, -aa, dn);
+                float3 card_bg = is_paper ? float3(1.0f, 1.0f, 1.0f) : mix(panel_bg, elev_bg, 0.65f);
+                dcol = over_col(dcol, card_bg, nmask);
+
+                // Colored category header strip (22 px)
+                if (p.y < nr.y + 22.0f) {
+                    dcol = over_col(dcol, nc, nmask * (is_paper ? 0.16f : 0.26f));
+                    if (p.y < nr.y + 3.0f) {
+                        dcol = over_col(dcol, nc, nmask * 0.95f);
+                    }
+                    if (p.y > nr.y + 21.0f) {
+                        dcol = over_col(dcol, border_c, border_a);
+                    }
+                }
+
+                // Live internal signal meter bar at bottom of node card
+                float4 mr = float4(nr.x + 10.0f, nr.y + nr.w - 15.0f, nr.z - 20.0f, 6.0f);
+                float dm = sd_rrect(p, mr, 3.0f);
+                if (dm < aa) {
+                    dcol = over_col(dcol, is_paper ? float3(0.89f, 0.92f, 0.96f) : float3(0.06f, 0.09f, 0.15f), smoothstep(aa, -aa, dm));
+                    float fw = max(mr.z * nval, 4.0f);
+                    float4 fr = float4(mr.x, mr.y, fw, mr.w);
+                    float df = sd_rrect(p, fr, 3.0f);
+                    if (df < aa) {
+                        float3 fc = mix(nc, float3(1.0f), 0.18f);
+                        dcol = over_col(dcol, fc, smoothstep(aa, -aa, df));
+                    }
+                }
+
+                // Crisp border + glowing selection ring
+                float rim = smoothstep(sel ? 1.8f : 1.15f, 0.0f, fabs(dn));
+                dcol = over_col(dcol, sel ? nc : border_c, rim * (sel ? 0.98f : border_a * 1.4f));
+            }
+        }
+
+        // Draw typed input/output port sockets
+        for (uint pi = 0u; pi < 14u; ++pi) {
+            uint pb = pi * 8u;
+            if (dag_ports[pb + 6u] < 0.5f) continue;
+            float2 pp = float2(dag_ports[pb + 0u], dag_ports[pb + 1u]);
+            float3 pc = float3(dag_ports[pb + 3u], dag_ports[pb + 4u], dag_ports[pb + 5u]);
+            float dp = length(p - pp);
+            if (dp < 8.0f) {
+                dcol = over_col(dcol, panel_bg, smoothstep(6.0f + aa, 5.2f, dp));
+                dcol = over_col(dcol, pc, smoothstep(4.6f + aa, 3.6f, dp));
+                dcol = over_col(dcol, float3(1.0f), smoothstep(1.9f + aa, 1.0f, dp) * 0.72f);
+            }
+        }
+
+        // Subtle live minimap box in bottom-right corner of DAG
+        float4 mm = float4(r_dag_in.x + r_dag_in.z - 102.0f, r_dag_in.y + r_dag_in.w - 60.0f, 92.0f, 50.0f);
+        float dmm = sd_rrect(p, mm, 5.0f);
+        if (dmm < aa) {
+            dcol = over_col(dcol, is_paper ? float3(0.95f, 0.97f, 1.0f) : float3(0.05f, 0.08f, 0.14f), smoothstep(aa, -aa, dmm) * 0.84f);
+            dcol = over_col(dcol, border_c, smoothstep(1.0f, 0.0f, fabs(dmm)) * border_a * 1.5f);
+            for (uint ni = 0u; ni < 6u; ++ni) {
+                uint nb = ni * 8u;
+                float nx = (dag_nodes[nb + 0u] - r_dag_in.x) / max(r_dag_in.z, 1.0f);
+                float ny = (dag_nodes[nb + 1u] - r_dag_in.y) / max(r_dag_in.w, 1.0f);
+                float4 mn = float4(mm.x + 6.0f + nx * (mm.z - 22.0f), mm.y + 6.0f + ny * (mm.w - 16.0f), 14.0f, 7.0f);
+                if (sd_rrect(p, mn, 2.0f) < 0.0f) {
+                    dcol = over_col(dcol, node_cat_color(uint(dag_nodes[nb + 4u] + 0.5f), is_paper), 0.90f);
+                }
+            }
+        }
+
+        float d_clip = sd_rrect(p, r_dag_in, 6.0f);
+        col = mix(col, clamp(dcol, 0.0f, 1.0f), smoothstep(aa, -aa, d_clip));
+    }
+
+    // 6. PANE 2 (BOTTOM FULL-WIDTH): LIVE BM_TIMELINE MULTI-TRACK KEYFRAME SEQUENCER
+    if (p.x >= r_tl_in.x && p.x <= r_tl_in.x + r_tl_in.z &&
+        p.y >= r_tl_in.y && p.y <= r_tl_in.y + r_tl_in.w) {
+        float3 tcol = panel_bg;
+        float hdr_w = 212.0f;
+        float ruler_h = 22.0f;
+        float lane_x0 = r_tl_in.x + hdr_w;
+        float lane_w = r_tl_in.z - hdr_w - 8.0f;
+        float lanes_y0 = r_tl_in.y + ruler_h;
+        float lanes_h = r_tl_in.w - ruler_h - 4.0f;
+
+        // Track row heights: Track 0 (IOR expanded 32%), Track 1 (DISPERSION expanded 32%), Track 2 (LENS ANGLE 19%), Track 3 (SPECTRUM RAMP 17%)
+        float y0 = lanes_y0;
+        float h0 = lanes_h * 0.32f;
+        float y1 = y0 + h0;
+        float h1 = lanes_h * 0.32f;
+        float y2 = y1 + h1;
+        float h2 = lanes_h * 0.19f;
+        float y3 = y2 + h2;
+        float h3 = lanes_h - h0 - h1 - h2;
+
+        // Time ruler strip
+        if (p.y < lanes_y0) {
+            tcol = elev_bg;
+            if (p.x >= lane_x0) {
+                float u_t = (p.x - lane_x0) / max(lane_w, 1.0f);
+                float t_val = u_t * dur_s;
+                // Highlighted loop bracket range
+                if (t_val >= loop_in_s && t_val <= loop_out_s) {
+                    tcol = over_col(tcol, accent, is_paper ? 0.14f : 0.18f);
+                    if (p.y < r_tl_in.y + 3.0f) tcol = over_col(tcol, accent, 0.90f);
+                }
+                // Second ticks
+                float sec_f = fmod(t_val, 1.0f);
+                float px_sec = lane_w / dur_s;
+                float dx_tick = min(sec_f, 1.0f - sec_f) * px_sec;
+                if (dx_tick < 0.75f && p.y > lanes_y0 - 8.0f) {
+                    tcol = over_col(tcol, border_c, border_a * 2.2f);
+                }
+            }
+            if (p.y > lanes_y0 - 1.0f) tcol = over_col(tcol, border_c, border_a * 1.4f);
+        } else {
+            // Track rows
+            uint ti = (p.y < y1) ? 0u : ((p.y < y2) ? 1u : ((p.y < y3) ? 2u : 3u));
+            float ry = (ti == 0u) ? y0 : ((ti == 1u) ? y1 : ((ti == 2u) ? y2 : y3));
+            float rh = (ti == 0u) ? h0 : ((ti == 1u) ? h1 : ((ti == 2u) ? h2 : h3));
+            float3 tc = track_color(ti, is_paper);
+
+            // Alternating subtle track stripe
+            float3 lane_bg = ((ti & 1u) == 0u) ? panel_bg : mix(panel_bg, bg, is_paper ? 0.45f : 0.32f);
+            tcol = lane_bg;
+
+            // Left track header cell
+            if (p.x < lane_x0) {
+                tcol = mix(elev_bg, panel_bg, 0.35f);
+                if (p.x < r_tl_in.x + 4.0f) tcol = tc;
+                if (p.x > lane_x0 - 1.0f) tcol = over_col(tcol, border_c, border_a * 1.6f);
+                // M / S badge pills inside track header
+                float by = ry + rh * 0.5f - 7.0f;
+                float4 bm = float4(lane_x0 - 44.0f, by, 16.0f, 14.0f);
+                float4 bs = float4(lane_x0 - 24.0f, by, 16.0f, 14.0f);
+                if (sd_rrect(p, bm, 3.0f) < 0.0f) tcol = over_col(tcol, panel_bg, 0.85f);
+                if (sd_rrect(p, bs, 3.0f) < 0.0f) tcol = over_col(tcol, tc, 0.25f);
+            } else {
+                // Vertical beat grid lines
+                float u_t = clamp((p.x - lane_x0) / max(lane_w, 1.0f), 0.0f, 1.0f);
+                float t_val = u_t * dur_s;
+                float sec_f = fmod(t_val, 2.0f);
+                float px_2s = (lane_w / dur_s) * 2.0f;
+                if (min(sec_f, 2.0f - sec_f) * (px_2s * 0.5f) < 0.65f) {
+                    tcol = over_col(tcol, border_c, border_a * 0.7f);
+                }
+
+                // Track 3 = vivid continuous SPECTRUM RAMP gradient bar
+                if (ti == 3u) {
+                    float4 sr = float4(lane_x0 + 4.0f, ry + 6.0f, lane_w - 8.0f, rh - 12.0f);
+                    float ds = sd_rrect(p, sr, 4.0f);
+                    if (ds < aa) {
+                        float fidx = u_t * float(SIG_TL_SAMPLES - 1u);
+                        uint i0 = min(uint(fidx), SIG_TL_SAMPLES - 1u);
+                        uint i1 = min(i0 + 1u, SIG_TL_SAMPLES - 1u);
+                        float hv = mix(tl_curves[3u * SIG_TL_SAMPLES + i0], tl_curves[3u * SIG_TL_SAMPLES + i1], fidx - float(i0));
+                        float3 rc = hsv_to_rgb(hv * 360.0f, is_paper ? 0.78f : 0.86f, is_paper ? 0.88f : 0.94f);
+                        tcol = over_col(tcol, rc, smoothstep(aa, -aa, ds) * 0.85f);
+                    }
+                } else {
+                    // Cubic Bezier spline curve sampled from bm_timeline!
+                    float pad_y = 8.0f;
+                    float plot_h = max(rh - pad_y * 2.0f, 8.0f);
+                    float fidx = u_t * float(SIG_TL_SAMPLES - 1u);
+                    uint i0 = min(uint(fidx), SIG_TL_SAMPLES - 1u);
+                    uint i1 = min(i0 + 1u, SIG_TL_SAMPLES - 1u);
+                    float frac = fidx - float(i0);
+                    float v_cur = mix(tl_curves[ti * SIG_TL_SAMPLES + i0], tl_curves[ti * SIG_TL_SAMPLES + i1], frac);
+                    float v_prev = tl_curves[ti * SIG_TL_SAMPLES + (i0 > 0u ? i0 - 1u : 0u)];
+                    float v_next = tl_curves[ti * SIG_TL_SAMPLES + min(i1 + 1u, SIG_TL_SAMPLES - 1u)];
+                    float y_cur = ry + pad_y + (1.0f - v_cur) * plot_h;
+                    // Slope-corrected anti-aliased distance to curve
+                    float dv_dx = (v_next - v_prev) * plot_h / max(2.0f * lane_w / float(SIG_TL_SAMPLES - 1u), 1.0f);
+                    float dist_c = fabs(p.y - y_cur) / sqrt(1.0f + dv_dx * dv_dx);
+
+                    // Soft translucent gradient fill under the Bezier curve
+                    if (p.y >= y_cur && p.y <= ry + rh - 2.0f) {
+                        float fill_t = clamp(1.0f - (p.y - y_cur) / max(rh - 6.0f, 1.0f), 0.0f, 1.0f);
+                        tcol = over_col(tcol, tc, fill_t * (is_paper ? 0.16f : 0.22f));
+                    }
+                    // Curve glow + sharp anti-aliased stroke
+                    if (!is_paper && dist_c < 9.0f) {
+                        tcol += tc * (exp(-dist_c * 0.42f) * 0.34f);
+                    }
+                    tcol = over_col(tcol, mix(tc, float3(1.0f), is_paper ? 0.0f : 0.20f), smoothstep(2.0f + aa, 0.55f, dist_c));
+                }
+
+                // Keyframe diamonds + Bezier tangent handles for selected keyframe!
+                for (uint ki = 0u; ki < SIG_MAX_KFS; ++ki) {
+                    uint kb = ki * 8u;
+                    float k_trk = tl_kfs[kb + 0u];
+                    if (k_trk < -0.5f || uint(k_trk + 0.5f) != ti) continue;
+                    float kt = tl_kfs[kb + 1u];
+                    float kv = tl_kfs[kb + 2u];
+                    bool ksel = tl_kfs[kb + 3u] > 0.5f;
+                    float pad_y = (ti == 3u) ? (rh * 0.5f) : 8.0f;
+                    float plot_h = (ti == 3u) ? 0.0f : max(rh - 16.0f, 8.0f);
+                    float kx = lane_x0 + kt * lane_w;
+                    if (fabs(p.x - kx) > 54.0f) continue;
+                    float2 kp = float2(kx, (ti == 3u) ? (ry + rh * 0.5f) : (ry + pad_y + (1.0f - kv) * plot_h));
+
+                    // Draw glowing Cubic Bezier tangent handles on selected keyframe
+                    if (ksel && ti < 3u) {
+                        float2 h_l = kp + float2(-46.0f, 14.0f);
+                        float2 h_r = kp + float2(46.0f, 18.0f);
+                        float dhl = sd_seg(p, kp, h_l);
+                        float dhr = sd_seg(p, kp, h_r);
+                        float3 hc = is_paper ? float3(0.90f, 0.24f, 0.52f) : float3(1.0f, 0.84f, 0.42f);
+                        tcol = over_col(tcol, hc, smoothstep(1.3f + aa, 0.3f, min(dhl, dhr)) * 0.90f);
+                        float dhdot = min(length(p - h_l), length(p - h_r)) - 3.6f;
+                        tcol = over_col(tcol, hc, smoothstep(aa, -aa, dhdot));
+                    }
+
+                    // Keyframe diamond
+                    float dd = sd_diamond(p - kp, ksel ? 6.2f : 4.6f);
+                    if (dd < 4.0f) {
+                        if (!is_paper && ksel) tcol += tc * (exp(-max(dd, 0.0f) * 0.5f) * 0.55f);
+                        float3 dfill = ksel ? float3(1.0f, 0.94f, 0.72f) : (is_paper ? float3(1.0f) : tc);
+                        tcol = over_col(tcol, dfill, smoothstep(aa, -aa, dd));
+                        tcol = over_col(tcol, ksel ? tc : (is_paper ? tc : float3(1.0f)), smoothstep(1.1f, 0.0f, fabs(dd)) * 0.92f);
+                    }
+                }
+            }
+
+            // Track bottom divider
+            if (p.y > ry + rh - 1.0f) tcol = over_col(tcol, border_c, border_a);
+        }
+
+        // Full-height glowing Playhead needle + live intersection dots on every curve!
+        float ph_x = lane_x0 + clamp(playhead_s / dur_s, 0.0f, 1.0f) * lane_w;
+        float d_ph = fabs(p.x - ph_x);
+        float3 ph_c = is_paper ? float3(0.90f, 0.12f, 0.32f) : float3(0.98f, 0.32f, 0.54f);
+        if (d_ph < 10.0f && p.x >= lane_x0 - 4.0f) {
+            if (!is_paper) tcol += ph_c * (exp(-d_ph * 0.35f) * 0.38f);
+            tcol = over_col(tcol, ph_c, smoothstep(1.4f + aa, 0.35f, d_ph));
+        }
+        // Playhead top crown marker in ruler
+        if (p.y >= r_tl_in.y + 2.0f && p.y <= lanes_y0 + 1.0f) {
+            float4 cap_r = float4(ph_x - 7.0f, r_tl_in.y + 3.0f, 14.0f, 14.0f);
+            float dc = sd_rrect(p, cap_r, 3.0f);
+            if (dc < aa) tcol = over_col(tcol, ph_c, smoothstep(aa, -aa, dc));
+        }
+        // Live intersection halo dot on Track 0, 1, 2 at playhead
+        if (d_ph < 12.0f && p.y >= lanes_y0) {
+            uint ph_idx = min(uint(clamp(playhead_s / dur_s, 0.0f, 1.0f) * float(SIG_TL_SAMPLES - 1u)), SIG_TL_SAMPLES - 1u);
+            for (uint ti = 0u; ti < 3u; ++ti) {
+                float ry = (ti == 0u) ? y0 : ((ti == 1u) ? y1 : y2);
+                float rh = (ti == 0u) ? h0 : ((ti == 1u) ? h1 : h2);
+                float v_ph = tl_curves[ti * SIG_TL_SAMPLES + ph_idx];
+                float2 ip = float2(ph_x, ry + 8.0f + (1.0f - v_ph) * max(rh - 16.0f, 8.0f));
+                float dip = length(p - ip);
+                if (dip < 8.0f) {
+                    float3 tc = track_color(ti, is_paper);
+                    tcol = over_col(tcol, tc, smoothstep(5.5f, 3.8f, dip) * 0.85f);
+                    tcol = over_col(tcol, float3(1.0f), smoothstep(3.2f, 1.8f, dip));
+                }
+            }
+        }
+
+        float d_clip = sd_rrect(p, r_tl_in, 6.0f);
+        col = mix(col, clamp(tcol, 0.0f, 1.0f), smoothstep(aa, -aa, d_clip));
+    }
+
+    // 7. Layer-0 Vector Icons + Layer-0 Tiled Text Spans
+    col = draw_icons_layer(col, p, aa, 0u, icon_boxes, segs);
+    col = draw_spans_tile(col, p, scale, spans, band_idx, text_bytes, atlas);
+
+    // 8. LAYER 2: FLOATING CMD+K COMMAND PALETTE + ACTIVE PLUGIN MANIFEST TELEMETRY
+    if (palette_open) {
+        // Soft dim scrim
+        col = mix(col, is_paper ? float3(0.08f, 0.12f, 0.22f) : float3(0.02f, 0.03f, 0.06f), is_paper ? 0.34f : 0.56f);
+
+        float dpal = sd_rrect(p, r_pal, 14.0f);
+        if (dpal > 0.0f && dpal < 36.0f) {
+            col *= (1.0f - exp(-dpal * 0.085f) * (is_paper ? 0.28f : 0.55f));
+        }
+        if (dpal < aa) {
+            float pmask = smoothstep(aa, -aa, dpal);
+            float3 mbg = is_paper ? float3(0.99f, 0.995f, 1.0f) : mix(panel_bg, elev_bg, 0.45f);
+            col = over_col(col, mbg, pmask * 0.96f);
+
+            // Search input box top
+            float4 inp = float4(r_pal.x + 14.0f, r_pal.y + 14.0f, r_pal.z - 28.0f, 36.0f);
+            float dinp = sd_rrect(p, inp, 8.0f);
+            if (dinp < aa) {
+                col = over_col(col, is_paper ? float3(0.94f, 0.96f, 0.99f) : bg, smoothstep(aa, -aa, dinp));
+                col = over_col(col, accent, smoothstep(1.3f, 0.0f, fabs(dinp)) * 0.85f);
+            }
+
+            // Left column: Fuzzy-matched Command Rows (x: r_pal.x + 14 .. r_pal.x + 390)
+            uint show_n = min(pal_count, 6u);
+            for (uint ri = 0u; ri < show_n; ++ri) {
+                float4 row_r = float4(r_pal.x + 14.0f, r_pal.y + 64.0f + float(ri) * 34.0f, 384.0f, 30.0f);
+                float dr = sd_rrect(p, row_r, 6.0f);
+                if (dr < aa && ri == pal_sel) {
+                    col = over_col(col, accent, smoothstep(aa, -aa, dr) * (is_paper ? 0.16f : 0.24f));
+                    col = over_col(col, accent, smoothstep(1.1f, 0.0f, fabs(dr)) * 0.72f);
+                }
+            }
+
+            // Right column: Active Plugin Manifest Telemetry Card (x: r_pal.x + 412 .. r_pal.x + r_pal.z - 14)
+            float4 mcard = float4(r_pal.x + 412.0f, r_pal.y + 64.0f, r_pal.z - 426.0f, 206.0f);
+            float dm = sd_rrect(p, mcard, 10.0f);
+            if (dm < aa) {
+                col = over_col(col, is_paper ? float3(0.94f, 0.96f, 0.99f) : mix(bg, panel_bg, 0.4f), smoothstep(aa, -aa, dm));
+                col = over_col(col, border_c, smoothstep(1.1f, 0.0f, fabs(dm)) * border_a * 1.6f);
+                // 4 plugin manifest rows with live green status dots
+                for (uint pi = 0u; pi < 4u; ++pi) {
+                    float py = mcard.y + 34.0f + float(pi) * 38.0f;
+                    float4 prow = float4(mcard.x + 10.0f, py, mcard.z - 20.0f, 32.0f);
+                    float dpr = sd_rrect(p, prow, 6.0f);
+                    if (dpr < aa) {
+                        col = over_col(col, is_paper ? float3(1.0f) : elev_bg, smoothstep(aa, -aa, dpr) * 0.85f);
+                        bool pen = ((plugin_mask >> pi) & 1u) != 0u;
+                        float dd = length(p - float2(prow.x + 12.0f, py + 16.0f)) - 3.5f;
+                        col = over_col(col, pen ? float3(0.20f, 0.86f, 0.58f) : float3(0.50f, 0.56f, 0.65f), smoothstep(aa, -aa, dd));
+                    }
+                }
+            }
+
+            // Outer modal rim
+            col = over_col(col, accent, smoothstep(1.5f, 0.0f, fabs(dpal)) * 0.82f);
+        }
+
+        col = draw_icons_layer(col, p, aa, 2u, icon_boxes, segs);
+        col = draw_spans_range(col, p, scale, spans, 420u, 496u, text_bytes, atlas);
+    }
+
+    // 9. LAYER 3: TOAST NOTIFICATION
+    if (toast_alpha > 0.02f) {
+        float dt = sd_rrect(p, r_tst, 10.0f);
+        if (dt < aa) {
+            float tmask = smoothstep(aa, -aa, dt) * toast_alpha;
+            float3 tbg = is_paper ? float3(1.0f) : elev_bg;
+            col = over_col(col, tbg, tmask * 0.94f);
+            col = over_col(col, accent, smoothstep(1.3f, 0.0f, fabs(dt)) * toast_alpha * 0.85f);
+            float dd = length(p - float2(r_tst.x + 18.0f, r_tst.y + r_tst.w * 0.5f)) - 5.0f;
+            col = over_col(col, accent, smoothstep(aa, -aa, dd) * toast_alpha);
+        }
+        col = draw_spans_range(col, p, scale, spans, 496u, SIG_MAX_SPANS, text_bytes, atlas);
+    }
+
+    // Write BGRA8 output pixel
+    float3 out_rgb = clamp(col, 0.0f, 1.0f);
+    uchar r8 = uchar(out_rgb.r * 255.0f + 0.5f);
+    uchar g8 = uchar(out_rgb.g * 255.0f + 0.5f);
+    uchar b8 = uchar(out_rgb.b * 255.0f + 0.5f);
+    output[gid.y * res_x + gid.x] = uchar4(b8, g8, r8, 255u);
+}
+"""

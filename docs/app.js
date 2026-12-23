@@ -424,6 +424,23 @@ pub fn run_audit(tree: InspectTree, focus: FocusTree) -> AuditReport {
     // Overlap errors, clip overflow, WCAG AA contrast & unlabeled focus checks
     audit_layout_and_a11y(tree, focus)
 }`
+  },
+  {
+    cmdId: 7,
+    name: "Aetheria Optics Compositor",
+    primitive: "bm_optics + bm_nodegraph + bm_timeline",
+    wasmSize: "11.2 KB",
+    wasmBytes: "11,484 B",
+    gpuMs: "3.89 ms",
+    wgslLines: "Snell RGB + 6-Node DAG + 4-Track Sequencer",
+    href: "./web_signature_showcase/",
+    tagline: "Flagship multi-primitive compositor uniting liquid-glass Snell RGB optics, 6-node Bezier DAG, 4-track keyframe sequencer, 4 live plugins & 3 themes.",
+    guarantees: "caps: [] · 0 WASM imports · WebGPU WGSL + Canvas2D",
+    code: `// signature_showcase — Aetheria multi-primitive compositor
+pub fn step_compositor(mut s: AetheriaState, dt: f32) {
+    let vals = s.timeline.eval_all(s.playhead);
+    s.optics.apply_dag(s.graph.solve(vals));
+}`
   }
 ];
 
