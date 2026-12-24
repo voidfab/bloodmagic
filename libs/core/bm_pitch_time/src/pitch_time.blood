@@ -1,0 +1,1102 @@
+namespace bm_pitch_time
+
+/// Minimum allowed time-stretch ratio (4x faster / shorter).
+pub const MIN_STRETCH_RATIO: f64 = 0.25f64
+/// Maximum allowed time-stretch ratio (4x slower / longer).
+pub const MAX_STRETCH_RATIO: f64 = 4.0f64
+/// Minimum allowed pitch shift in semitones (two octaves down).
+pub const MIN_PITCH_SEMITONES: f64 = -24.0f64
+/// Maximum allowed pitch shift in semitones (two octaves up).
+pub const MAX_PITCH_SEMITONES: f64 = 24.0f64
+/// Default FFT window length for phase-vocoder and spectral analysis.
+pub const DEFAULT_FFT_SIZE: u64 = 1024u64
+/// Default analysis/synthesis hop divisor (`fft_size / 4`).
+pub const DEFAULT_HOP_DIVISOR: u64 = 4u64
+/// Minimum supported FFT length (must be a power of two).
+pub const MIN_FFT_SIZE: u64 = 2u64
+/// Maximum supported FFT length (must be a power of two).
+pub const MAX_FFT_SIZE: u64 = 65536u64
+/// Maximum supported sample count for bounded DSP buffers.
+pub const MAX_SAMPLES: u64 = 4194304u64
+/// Default half-width (in taps on each side) for windowed-sinc resampling.
+pub const DEFAULT_SINC_HALF_WIDTH: u64 = 8u64
+
+priv const PI_F64: f64 = 3.14159265358979323846f64
+priv const TAU_F64: f64 = 6.28318530717958647692f64
+priv const MIN_NORM_EPS: f64 = 1.0e-8f64
+priv const SILENCE_FLOOR_DB: f64 = -120.0f64
+priv const SILENCE_AMP_EPS: f64 = 1.0e-6f64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_LOWER_E: u8 = 101u8
+priv const MAX_WSOLA_OVERLAP: u64 = 256u64
+priv const MAX_SINC_HALF_WIDTH: u64 = 64u64
+
+/// Error returned by FFT, phase-vocoder, pitch-shift, resampling, and WSOLA operations.
+@derive(Copy, Eq, Show)
+pub enum PitchTimeError {
+    InvalidSampleRate,
+    NonFiniteInput,
+    InvalidStretchRatio,
+    InvalidSemitones,
+    InvalidFftSize,
+    InvalidHopSize,
+    InvalidParameter,
+    EmptyBuffer,
+    BufferTooShort,
+    LengthMismatch,
+    MaxSamplesExceeded,
+}
+
+/// Returns a stable lowercase string identifier for `err`.
+pub fn PitchTimeError.as_str(err: PitchTimeError) -> str {
+    match err {
+        .InvalidSampleRate => "invalid_sample_rate",
+        .NonFiniteInput => "non_finite_input",
+        .InvalidStretchRatio => "invalid_stretch_ratio",
+        .InvalidSemitones => "invalid_semitones",
+        .InvalidFftSize => "invalid_fft_size",
+        .InvalidHopSize => "invalid_hop_size",
+        .InvalidParameter => "invalid_parameter",
+        .EmptyBuffer => "empty_buffer",
+        .BufferTooShort => "buffer_too_short",
+        .LengthMismatch => "length_mismatch",
+        .MaxSamplesExceeded => "max_samples_exceeded",
+    }
+}
+
+/// Complex time- or frequency-domain buffer with equal-length real and imaginary lanes.
+pub struct ComplexBuffer {
+    pub re: Vec<f64>,
+    pub im: Vec<f64>,
+}
+
+/// Configuration for phase-vocoder time stretching and pitch shifting.
+@derive(Copy, Eq)
+pub struct PhaseVocoderConfig {
+    pub fft_size: u64,
+    pub hop_size: u64,
+    pub phase_lock: bool,
+}
+
+/// Configuration for WSOLA (Waveform Similarity Overlap-Add) time stretching.
+@derive(Copy, Eq)
+pub struct WsolaConfig {
+    pub window_size: u64,
+    pub hop_size: u64,
+    pub tolerance: u64,
+}
+
+/// Summary metrics describing a time-stretch or pitch-shift transformation.
+@derive(Copy)
+pub struct ProcessStats {
+    pub input_len: u64,
+    pub output_len: u64,
+    pub measured_ratio: f64,
+    pub dominant_freq_in: f64,
+    pub dominant_freq_out: f64,
+    pub peak_db: f64,
+}
+
+/// Output samples paired with summary spectral and timing metrics.
+pub struct ProcessResult {
+    pub samples: Vec<f64>,
+    pub stats: ProcessStats,
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a <= b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+/// Returns `true` when `n` is a power of two within `[MIN_FFT_SIZE, MAX_FFT_SIZE]`.
+pub fn is_valid_fft_size(n: u64) -> bool {
+    n >= MIN_FFT_SIZE && n <= MAX_FFT_SIZE && (n & (n - 1u64)) == 0u64
+}
+
+priv fn require_sample_rate(sample_rate: f64) -> Result<f64, PitchTimeError> {
+    if !std.f64.is_finite(sample_rate) {
+        return .Err(.NonFiniteInput)
+    }
+    if sample_rate <= 0.0f64 {
+        return .Err(.InvalidSampleRate)
+    }
+    .Ok(sample_rate)
+}
+
+priv fn require_stretch_ratio(ratio: f64) -> Result<f64, PitchTimeError> {
+    if !std.f64.is_finite(ratio) {
+        return .Err(.NonFiniteInput)
+    }
+    if ratio < MIN_STRETCH_RATIO || ratio > MAX_STRETCH_RATIO {
+        return .Err(.InvalidStretchRatio)
+    }
+    .Ok(ratio)
+}
+
+priv fn require_semitones(semitones: f64) -> Result<f64, PitchTimeError> {
+    if !std.f64.is_finite(semitones) {
+        return .Err(.NonFiniteInput)
+    }
+    if semitones < MIN_PITCH_SEMITONES || semitones > MAX_PITCH_SEMITONES {
+        return .Err(.InvalidSemitones)
+    }
+    .Ok(semitones)
+}
+
+priv fn require_finite_slice(samples: Vec<f64>) -> Result<(), PitchTimeError> {
+    let n = samples.len()
+    if n == 0u64 {
+        return .Err(.EmptyBuffer)
+    }
+    if n > MAX_SAMPLES {
+        return .Err(.MaxSamplesExceeded)
+    }
+    for i in 0u64..n {
+        if !std.f64.is_finite(samples[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    .Ok(())
+}
+
+priv fn wrap_pi(angle: f64) -> f64 {
+    std.f64.rem_euclid(angle + PI_F64, TAU_F64) - PI_F64
+}
+
+priv fn make_zeros(n: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for _i in 0u64..n {
+        out.push(0.0f64)
+    }
+    out
+}
+
+priv fn clone_vec(src: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(B_MINUS)
+        let mag = (0i64 - v).to_u64()
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let last_nonzero = 0u64
+    let tmp = frac
+    for idx in 0u64..places {
+        if (tmp % 10u64) != 0u64 {
+            last_nonzero = places - idx
+            break
+        }
+        tmp /= 10u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+}
+
+priv fn push_f64_fmt(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax == 0.0f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    if ax >= 1.0e9f64 || ax < 1.0e-6f64 {
+        let exp = 0i64
+        let mant = ax
+        while mant >= 10.0f64 && exp < 310i64 {
+            mant /= 10.0f64
+            exp += 1i64
+        }
+        while mant < 1.0f64 && exp > -325i64 {
+            mant *= 10.0f64
+            exp -= 1i64
+        }
+        let scaled = std.f64.round(mant * 1.0e6f64).to_u64()
+        let whole = scaled / 1000000u64
+        let frac = scaled % 1000000u64
+        if whole >= 10u64 {
+            whole = 1u64
+            frac = 0u64
+            exp += 1i64
+        }
+        out.push_u64(whole)
+        push_fixed_digits(mut out, frac, 6u64)
+        out.push_byte(B_LOWER_E)
+        push_i64_dec(mut out, exp)
+        return
+    }
+    let scaled = std.f64.round(ax * 1.0e6f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    push_fixed_digits(mut out, frac, 6u64)
+}
+
+priv fn bytes_to_str_safe(out: std.bytes.Bytes) -> str {
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+/// Constructs a zero-initialized `ComplexBuffer` of length `len`.
+pub fn ComplexBuffer.new(len: u64) -> Result<ComplexBuffer, PitchTimeError> {
+    if len == 0u64 {
+        return .Err(.EmptyBuffer)
+    }
+    if len > MAX_SAMPLES {
+        return .Err(.MaxSamplesExceeded)
+    }
+    .Ok(ComplexBuffer { re: make_zeros(len), im: make_zeros(len) })
+}
+
+/// Constructs a `ComplexBuffer` from a finite power-of-two real signal.
+pub fn ComplexBuffer.from_real(signal: Vec<f64>) -> Result<ComplexBuffer, PitchTimeError> {
+    require_finite_slice(signal)?
+    let n = signal.len()
+    if !is_valid_fft_size(n) {
+        return .Err(.InvalidFftSize)
+    }
+    .Ok(ComplexBuffer { re: clone_vec(signal), im: make_zeros(n) })
+}
+
+/// Returns the element count of `buf`.
+pub fn ComplexBuffer.len(buf: ComplexBuffer) -> u64 {
+    buf.re.len()
+}
+
+/// Computes total squared magnitude energy `sum(re^2 + im^2)` of `buf`.
+pub fn ComplexBuffer.energy(buf: ComplexBuffer) -> Result<f64, PitchTimeError> {
+    let n = buf.re.len()
+    if n == 0u64 {
+        return .Err(.EmptyBuffer)
+    }
+    if buf.im.len() != n {
+        return .Err(.LengthMismatch)
+    }
+    let total = 0.0f64
+    for i in 0u64..n {
+        let r = buf.re[i]
+        let im = buf.im[i]
+        if !std.f64.is_finite(r) || !std.f64.is_finite(im) {
+            return .Err(.NonFiniteInput)
+        }
+        total += r * r + im * im
+    }
+    .Ok(total)
+}
+
+/// Returns the default `PhaseVocoderConfig` (`fft_size = 1024`, `hop_size = 256`, `phase_lock = true`).
+pub fn PhaseVocoderConfig.default() -> PhaseVocoderConfig {
+    PhaseVocoderConfig {
+        fft_size: DEFAULT_FFT_SIZE,
+        hop_size: DEFAULT_FFT_SIZE / DEFAULT_HOP_DIVISOR,
+        phase_lock: true,
+    }
+}
+
+/// Validates FFT size and hop bounds in `cfg`.
+pub fn PhaseVocoderConfig.validate(cfg: PhaseVocoderConfig) -> Result<(), PitchTimeError> {
+    if !is_valid_fft_size(cfg.fft_size) || cfg.fft_size < 16u64 {
+        return .Err(.InvalidFftSize)
+    }
+    if cfg.hop_size == 0u64 || cfg.hop_size >= cfg.fft_size {
+        return .Err(.InvalidHopSize)
+    }
+    .Ok(())
+}
+
+/// Constructs a validated `PhaseVocoderConfig`.
+pub fn PhaseVocoderConfig.new(
+    fft_size: u64,
+    hop_size: u64,
+    phase_lock: bool
+) -> Result<PhaseVocoderConfig, PitchTimeError> {
+    let cfg = PhaseVocoderConfig {
+        fft_size: fft_size,
+        hop_size: hop_size,
+        phase_lock: phase_lock,
+    }
+    cfg.validate()?
+    .Ok(cfg)
+}
+
+/// Validates window, hop, and search tolerance bounds in `cfg`.
+pub fn WsolaConfig.validate(cfg: WsolaConfig) -> Result<(), PitchTimeError> {
+    if cfg.window_size < 64u64 || cfg.window_size > MAX_FFT_SIZE || (cfg.window_size % 2u64) != 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    if cfg.hop_size == 0u64 || cfg.hop_size >= cfg.window_size {
+        return .Err(.InvalidHopSize)
+    }
+    if cfg.tolerance > cfg.window_size {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(())
+}
+
+/// Constructs a validated `WsolaConfig`.
+pub fn WsolaConfig.new(
+    window_size: u64,
+    hop_size: u64,
+    tolerance: u64
+) -> Result<WsolaConfig, PitchTimeError> {
+    let cfg = WsolaConfig {
+        window_size: window_size,
+        hop_size: hop_size,
+        tolerance: tolerance,
+    }
+    cfg.validate()?
+    .Ok(cfg)
+}
+
+/// Builds a speech-friendly `WsolaConfig` (~40 ms even window, 50% overlap) for `sample_rate`.
+pub fn WsolaConfig.default_for_rate(sample_rate: f64) -> Result<WsolaConfig, PitchTimeError> {
+    let sr = require_sample_rate(sample_rate)?
+    let raw = std.f64.round(sr * 0.04f64).to_u64()
+    let win = if raw < 64u64 {
+        64u64
+    } else if raw > MAX_FFT_SIZE {
+        MAX_FFT_SIZE
+    } else if (raw % 2u64) != 0u64 {
+        raw + 1u64
+    } else {
+        raw
+    }
+    let hop = win / 2u64
+    let tol = max_u64(win / 4u64, 16u64)
+    WsolaConfig.new(win, hop, tol)
+}
+
+/// Generates a periodic Hann window of length `size` (COLA-compliant for `hop = size / 2` and `size / 4`).
+pub fn hann_window(size: u64) -> Result<Vec<f64>, PitchTimeError> {
+    if size < MIN_FFT_SIZE || size > MAX_FFT_SIZE {
+        return .Err(.InvalidParameter)
+    }
+    let out: Vec<f64> = []
+    let denom = size.to_f64()
+    for i in 0u64..size {
+        let w = 0.5f64 * (1.0f64 - std.f64.cos(TAU_F64 * i.to_f64() / denom))
+        out.push(w)
+    }
+    .Ok(out)
+}
+
+priv fn fft_complex_inplace(mut re: Vec<f64>, mut im: Vec<f64>, inverse: bool) {
+    let n = re.len()
+    let j = 0u64
+    for i in 0u64..n {
+        if i < j {
+            let tr = re[i]
+            let ti = im[i]
+            re[i] = re[j]
+            im[i] = im[j]
+            re[j] = tr
+            im[j] = ti
+        }
+        let bit = n >> 1u64
+        while bit > 0u64 && (j & bit) != 0u64 {
+            j ^= bit
+            bit >>= 1u64
+        }
+        j ^= bit
+    }
+
+    let sign = if inverse { 1.0f64 } else { -1.0f64 }
+    let size = 2u64
+    while size <= n {
+        let half = size >> 1u64
+        let step_angle = sign * TAU_F64 / size.to_f64()
+        let wlen_re = std.f64.cos(step_angle)
+        let wlen_im = std.f64.sin(step_angle)
+        let base = 0u64
+        while base < n {
+            let w_re = 1.0f64
+            let w_im = 0.0f64
+            for k in 0u64..half {
+                let u = base + k
+                let v = u + half
+                let vr = re[v] * w_re - im[v] * w_im
+                let vi = re[v] * w_im + im[v] * w_re
+                let ur = re[u]
+                let ui = im[u]
+                re[u] = ur + vr
+                im[u] = ui + vi
+                re[v] = ur - vr
+                im[v] = ui - vi
+                let next_re = w_re * wlen_re - w_im * wlen_im
+                let next_im = w_re * wlen_im + w_im * wlen_re
+                w_re = next_re
+                w_im = next_im
+            }
+            base += size
+        }
+        size <<= 1u64
+    }
+
+    if inverse {
+        let inv_n = 1.0f64 / n.to_f64()
+        for i in 0u64..n {
+            re[i] = re[i] * inv_n
+            im[i] = im[i] * inv_n
+        }
+    }
+}
+
+priv fn validate_complex_fft_input(buf: ComplexBuffer) -> Result<u64, PitchTimeError> {
+    let n = buf.re.len()
+    if n == 0u64 {
+        return .Err(.EmptyBuffer)
+    }
+    if buf.im.len() != n {
+        return .Err(.LengthMismatch)
+    }
+    if !is_valid_fft_size(n) {
+        return .Err(.InvalidFftSize)
+    }
+    for i in 0u64..n {
+        if !std.f64.is_finite(buf.re[i]) || !std.f64.is_finite(buf.im[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    .Ok(n)
+}
+
+/// Computes the forward radix-2 Cooley-Tukey complex FFT of `buf`.
+pub fn fft_complex(buf: ComplexBuffer) -> Result<ComplexBuffer, PitchTimeError> {
+    let _ = validate_complex_fft_input(buf)?
+    let re = clone_vec(buf.re)
+    let im = clone_vec(buf.im)
+    fft_complex_inplace(mut re, mut im, false)
+    .Ok(ComplexBuffer { re: re, im: im })
+}
+
+/// Computes the inverse radix-2 Cooley-Tukey complex FFT of `buf` (scaled by `1/N`).
+pub fn ifft_complex(buf: ComplexBuffer) -> Result<ComplexBuffer, PitchTimeError> {
+    let _ = validate_complex_fft_input(buf)?
+    let re = clone_vec(buf.re)
+    let im = clone_vec(buf.im)
+    fft_complex_inplace(mut re, mut im, true)
+    .Ok(ComplexBuffer { re: re, im: im })
+}
+
+/// Computes the forward radix-2 FFT of a finite power-of-two real signal.
+pub fn fft_real(signal: Vec<f64>) -> Result<ComplexBuffer, PitchTimeError> {
+    let buf = ComplexBuffer.from_real(signal)?
+    fft_complex(buf)
+}
+
+/// Computes the inverse radix-2 FFT and returns the real lane.
+pub fn ifft_real(spectrum: ComplexBuffer) -> Result<Vec<f64>, PitchTimeError> {
+    let out = ifft_complex(spectrum)?
+    .Ok(out.re)
+}
+
+/// Computes peak absolute amplitude in dBFS (floored at `-120.0` dB for silence).
+pub fn peak_db(signal: Vec<f64>) -> Result<f64, PitchTimeError> {
+    require_finite_slice(signal)?
+    let max_abs = 0.0f64
+    for i in 0u64..signal.len() {
+        let a = std.f64.abs(signal[i])
+        if a > max_abs {
+            max_abs = a
+        }
+    }
+    if max_abs <= SILENCE_AMP_EPS {
+        return .Ok(SILENCE_FLOOR_DB)
+    }
+    let db = 20.0f64 * std.f64.log10(max_abs)
+    if db < SILENCE_FLOOR_DB {
+        .Ok(SILENCE_FLOOR_DB)
+    } else {
+        .Ok(db)
+    }
+}
+
+/// Returns the positive-frequency bin index (`0..=N/2`) with the largest FFT magnitude.
+pub fn dominant_bin(signal: Vec<f64>) -> Result<u64, PitchTimeError> {
+    let spec = fft_real(signal)?
+    let half = spec.re.len() / 2u64
+    let best_k = 0u64
+    let best_mag2 = -1.0f64
+    for k in 0u64..=half {
+        let r = spec.re[k]
+        let im = spec.im[k]
+        let m2 = r * r + im * im
+        if m2 > best_mag2 {
+            best_mag2 = m2
+            best_k = k
+        }
+    }
+    .Ok(best_k)
+}
+
+/// Estimates the dominant frequency in Hz using a Hann-windowed FFT with parabolic bin interpolation.
+pub fn dominant_frequency(
+    signal: Vec<f64>,
+    sample_rate: f64,
+    fft_size: u64
+) -> Result<f64, PitchTimeError> {
+    let sr = require_sample_rate(sample_rate)?
+    require_finite_slice(signal)?
+    if !is_valid_fft_size(fft_size) || fft_size < 16u64 {
+        return .Err(.InvalidFftSize)
+    }
+    let n = min_u64(signal.len(), fft_size)
+    let win = hann_window(n)?
+    let re = make_zeros(fft_size)
+    let im = make_zeros(fft_size)
+    for i in 0u64..n {
+        re[i] = signal[i] * win[i]
+    }
+    fft_complex_inplace(mut re, mut im, false)
+
+    let half = fft_size / 2u64
+    let mags = make_zeros(half + 1u64)
+    let best_k = 0u64
+    let best_mag = 0.0f64
+    for k in 0u64..=half {
+        let m = std.f64.hypot(re[k], im[k])
+        mags[k] = m
+        if k >= 1u64 && k < half && m > best_mag {
+            best_mag = m
+            best_k = k
+        }
+    }
+    if best_mag <= 1.0e-12f64 || best_k == 0u64 {
+        return .Ok(0.0f64)
+    }
+
+    let delta = 0.0f64
+    if best_k >= 1u64 && best_k + 1u64 <= half {
+        let alpha = mags[best_k - 1u64]
+        let beta = mags[best_k]
+        let gamma = mags[best_k + 1u64]
+        let denom = alpha - 2.0f64 * beta + gamma
+        if std.f64.abs(denom) > 1.0e-12f64 {
+            let d = 0.5f64 * (alpha - gamma) / denom
+            if d > -1.0f64 && d < 1.0f64 {
+                delta = d
+            }
+        }
+    }
+    .Ok((best_k.to_f64() + delta) * sr / fft_size.to_f64())
+}
+
+/// Computes `ProcessStats` comparing `input` and `output` at `sample_rate`.
+pub fn ProcessStats.compute(
+    input: Vec<f64>,
+    output: Vec<f64>,
+    sample_rate: f64,
+    fft_size: u64
+) -> Result<ProcessStats, PitchTimeError> {
+    let sr = require_sample_rate(sample_rate)?
+    require_finite_slice(input)?
+    require_finite_slice(output)?
+    if !is_valid_fft_size(fft_size) || fft_size < 16u64 {
+        return .Err(.InvalidFftSize)
+    }
+    let in_len = input.len()
+    let out_len = output.len()
+    let ratio = out_len.to_f64() / in_len.to_f64()
+    let dom_in = dominant_frequency(input, sr, fft_size)?
+    let dom_out = dominant_frequency(output, sr, fft_size)?
+    let pk = peak_db(output)?
+    .Ok(ProcessStats {
+        input_len: in_len,
+        output_len: out_len,
+        measured_ratio: ratio,
+        dominant_freq_in: dom_in,
+        dominant_freq_out: dom_out,
+        peak_db: pk,
+    })
+}
+
+/// Serializes `st` as a deterministic JSON object.
+pub fn ProcessStats.snapshot_json(st: ProcessStats) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"input_len\":")
+    out.push_u64(st.input_len)
+    out.push_str(",\"output_len\":")
+    out.push_u64(st.output_len)
+    out.push_str(",\"measured_ratio\":")
+    push_f64_fmt(mut out, st.measured_ratio)
+    out.push_str(",\"dominant_freq_in\":")
+    push_f64_fmt(mut out, st.dominant_freq_in)
+    out.push_str(",\"dominant_freq_out\":")
+    push_f64_fmt(mut out, st.dominant_freq_out)
+    out.push_str(",\"peak_db\":")
+    push_f64_fmt(mut out, st.peak_db)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+/// Serializes `res.stats` as a deterministic JSON object.
+pub fn ProcessResult.snapshot_json(res: ProcessResult) -> str {
+    res.stats.snapshot_json()
+}
+
+/// Time-stretches `input` using a Hann-windowed, COLA-normalized phase vocoder
+/// with phase unwrapping and optional vertical identity phase locking.
+pub fn stretch_phase_vocoder(
+    input: Vec<f64>,
+    sample_rate: f64,
+    ratio: f64,
+    cfg: PhaseVocoderConfig
+) -> Result<Vec<f64>, PitchTimeError> {
+    let _sr = require_sample_rate(sample_rate)?
+    let r = require_stretch_ratio(ratio)?
+    cfg.validate()?
+    require_finite_slice(input)?
+
+    let n = cfg.fft_size
+    let hs = cfg.hop_size
+    let in_len = input.len()
+    if in_len < n {
+        return .Err(.BufferTooShort)
+    }
+
+    let raw_out_len = std.f64.round(in_len.to_f64() * r).to_u64()
+    let out_len = max_u64(1u64, raw_out_len)
+    if out_len > MAX_SAMPLES {
+        return .Err(.MaxSamplesExceeded)
+    }
+
+    let half_n = n / 2u64
+    let half_n_i = half_n.to_i64()
+    let in_len_i = in_len.to_i64()
+    let bins = half_n + 1u64
+    let win = hann_window(n)?
+    let inv_n = 1.0f64 / n.to_f64()
+    let hs_f = hs.to_f64()
+
+    let acc_len = out_len + n
+    let acc = make_zeros(acc_len)
+    let norm = make_zeros(acc_len)
+    let prev_phase = make_zeros(bins)
+    let synth_phase = make_zeros(bins)
+    let cur_phase = make_zeros(bins)
+    let cur_mag = make_zeros(bins)
+    let out_phase = make_zeros(bins)
+
+    let first_frame = true
+    let prev_a_pos_i = 0i64
+    let s_pos = 0u64
+    let stop_s = out_len + half_n
+    let re = make_zeros(n)
+    let im = make_zeros(n)
+
+    while s_pos <= stop_s && s_pos + n <= acc_len {
+        let a_pos_i = std.f64.round(s_pos.to_f64() / r).to_i64() - half_n_i
+
+        for i in 0u64..n {
+            let idx = a_pos_i + i.to_i64()
+            let sample = if idx >= 0i64 && idx < in_len_i {
+                input[idx.to_u64()]
+            } else {
+                0.0f64
+            }
+            re[i] = sample * win[i]
+            im[i] = 0.0f64
+        }
+
+        fft_complex_inplace(mut re, mut im, false)
+
+        for k in 0u64..bins {
+            cur_mag[k] = std.f64.hypot(re[k], im[k])
+            cur_phase[k] = std.f64.atan2(im[k], re[k])
+        }
+
+        if first_frame {
+            for k in 0u64..bins {
+                prev_phase[k] = cur_phase[k]
+                synth_phase[k] = cur_phase[k]
+                out_phase[k] = cur_phase[k]
+            }
+            first_frame = false
+            prev_a_pos_i = a_pos_i
+        } else {
+            let actual_ha_i = a_pos_i - prev_a_pos_i
+            let actual_ha_f = actual_ha_i.to_f64()
+            for k in 0u64..bins {
+                if actual_ha_i > 0i64 {
+                    let omega_k = TAU_F64 * k.to_f64() * inv_n
+                    let expected = omega_k * actual_ha_f
+                    let dphi = wrap_pi(cur_phase[k] - prev_phase[k] - expected)
+                    let inst_freq = omega_k + dphi / actual_ha_f
+                    synth_phase[k] = synth_phase[k] + inst_freq * hs_f
+                }
+                prev_phase[k] = cur_phase[k]
+            }
+            prev_a_pos_i = a_pos_i
+
+            if cfg.phase_lock {
+                let peaks: Vec<u64> = []
+                if cur_mag[0u64] >= cur_mag[1u64] {
+                    peaks.push(0u64)
+                }
+                for k in 1u64..half_n {
+                    if cur_mag[k] > cur_mag[k - 1u64] && cur_mag[k] >= cur_mag[k + 1u64] {
+                        peaks.push(k)
+                    }
+                }
+                if cur_mag[half_n] > cur_mag[half_n - 1u64] {
+                    peaks.push(half_n)
+                }
+
+                if peaks.len() == 0u64 {
+                    for k in 0u64..bins {
+                        out_phase[k] = synth_phase[k]
+                    }
+                } else {
+                    let p_count = peaks.len()
+                    for idx in 0u64..p_count {
+                        let pk = peaks[idx]
+                        let start_k = if idx == 0u64 {
+                            0u64
+                        } else {
+                            (peaks[idx - 1u64] + pk) / 2u64 + 1u64
+                        }
+                        let end_k = if idx + 1u64 >= p_count {
+                            half_n
+                        } else {
+                            (pk + peaks[idx + 1u64]) / 2u64
+                        }
+                        let rot = synth_phase[pk] - cur_phase[pk]
+                        for k in start_k..=end_k {
+                            out_phase[k] = cur_phase[k] + rot
+                        }
+                    }
+                }
+            } else {
+                for k in 0u64..bins {
+                    out_phase[k] = synth_phase[k]
+                }
+            }
+        }
+
+        re[0u64] = cur_mag[0u64] * std.f64.cos(out_phase[0u64])
+        im[0u64] = 0.0f64
+        for k in 1u64..half_n {
+            let m = cur_mag[k]
+            let ph = out_phase[k]
+            let rr = m * std.f64.cos(ph)
+            let ii = m * std.f64.sin(ph)
+            re[k] = rr
+            im[k] = ii
+            re[n - k] = rr
+            im[n - k] = -ii
+        }
+        re[half_n] = cur_mag[half_n] * std.f64.cos(out_phase[half_n])
+        im[half_n] = 0.0f64
+
+        fft_complex_inplace(mut re, mut im, true)
+
+        for i in 0u64..n {
+            let w = win[i]
+            let pos = s_pos + i
+            acc[pos] = acc[pos] + re[i] * w
+            norm[pos] = norm[pos] + w * w
+        }
+
+        s_pos += hs
+    }
+
+    let out: Vec<f64> = []
+    for t in 0u64..out_len {
+        let pos = half_n + t
+        let wsum = norm[pos]
+        if wsum > MIN_NORM_EPS {
+            out.push(acc[pos] / wsum)
+        } else {
+            out.push(0.0f64)
+        }
+    }
+    .Ok(out)
+}
+
+/// Time-stretches `input` via the phase vocoder and computes `ProcessStats`.
+pub fn stretch_phase_vocoder_with_stats(
+    input: Vec<f64>,
+    sample_rate: f64,
+    ratio: f64,
+    cfg: PhaseVocoderConfig
+) -> Result<ProcessResult, PitchTimeError> {
+    let samples = stretch_phase_vocoder(input, sample_rate, ratio, cfg)?
+    let stats = ProcessStats.compute(input, samples, sample_rate, cfg.fft_size)?
+    .Ok(ProcessResult { samples: samples, stats: stats })
+}
+
+/// Resamples `input` to `out_len` samples using a Blackman-windowed sinc kernel
+/// with automatic anti-aliasing low-pass scaling when downsampling.
+pub fn resample_windowed_sinc(
+    input: Vec<f64>,
+    out_len: u64,
+    half_width: u64
+) -> Result<Vec<f64>, PitchTimeError> {
+    require_finite_slice(input)?
+    if out_len == 0u64 {
+        return .Err(.EmptyBuffer)
+    }
+    if out_len > MAX_SAMPLES {
+        return .Err(.MaxSamplesExceeded)
+    }
+    if half_width < 2u64 || half_width > MAX_SINC_HALF_WIDTH {
+        return .Err(.InvalidParameter)
+    }
+
+    let in_len = input.len()
+    if out_len == in_len {
+        return .Ok(clone_vec(input))
+    }
+
+    let step = in_len.to_f64() / out_len.to_f64()
+    let cutoff = if step > 1.0f64 { 1.0f64 / step } else { 1.0f64 }
+    let hw_i = half_width.to_i64()
+    let hw_f = half_width.to_f64()
+    let two_hw_f = 2.0f64 * hw_f
+    let in_len_i = in_len.to_i64()
+
+    let out: Vec<f64> = []
+    for t in 0u64..out_len {
+        let src = t.to_f64() * step
+        let center = std.f64.floor(src).to_i64()
+        let sum = 0.0f64
+        let w_sum = 0.0f64
+        for offset in -hw_i..=hw_i {
+            let idx = center + offset
+            if idx >= 0i64 && idx < in_len_i {
+                let d = src - idx.to_f64()
+                let ad = std.f64.abs(d)
+                if ad <= hw_f {
+                    let arg = d * cutoff
+                    let sinc_v = if std.f64.abs(arg) < 1.0e-12f64 {
+                        1.0f64
+                    } else {
+                        let px = PI_F64 * arg
+                        std.f64.sin(px) / px
+                    }
+                    let u = (d + hw_f) / two_hw_f
+                    let win_v = 0.42f64 - 0.5f64 * std.f64.cos(TAU_F64 * u) + 0.08f64 * std.f64.cos(2.0f64 * TAU_F64 * u)
+                    let weight = cutoff * sinc_v * win_v
+                    sum += input[idx.to_u64()] * weight
+                    w_sum += weight
+                }
+            }
+        }
+        if std.f64.abs(w_sum) > 1.0e-12f64 {
+            out.push(sum / w_sum)
+        } else {
+            out.push(0.0f64)
+        }
+    }
+    .Ok(out)
+}
+
+/// Shifts the pitch of `input` by `semitones` (`-24..+24`) while preserving exact sample length.
+/// Combines phase-vocoder time stretching with anti-aliased windowed-sinc resampling.
+pub fn shift_pitch_semitones(
+    input: Vec<f64>,
+    sample_rate: f64,
+    semitones: f64,
+    cfg: PhaseVocoderConfig
+) -> Result<Vec<f64>, PitchTimeError> {
+    let sr = require_sample_rate(sample_rate)?
+    let st = require_semitones(semitones)?
+    cfg.validate()?
+    require_finite_slice(input)?
+    if input.len() < cfg.fft_size {
+        return .Err(.BufferTooShort)
+    }
+    if std.f64.abs(st) < 1.0e-12f64 {
+        return .Ok(clone_vec(input))
+    }
+
+    let pitch_factor = std.f64.pow(2.0f64, st / 12.0f64)
+    let stretched = stretch_phase_vocoder(input, sr, pitch_factor, cfg)?
+    resample_windowed_sinc(stretched, input.len(), DEFAULT_SINC_HALF_WIDTH)
+}
+
+/// Shifts pitch by `semitones` (`-24..+24`) preserving duration and computes `ProcessStats`.
+pub fn shift_pitch_semitones_with_stats(
+    input: Vec<f64>,
+    sample_rate: f64,
+    semitones: f64,
+    cfg: PhaseVocoderConfig
+) -> Result<ProcessResult, PitchTimeError> {
+    let samples = shift_pitch_semitones(input, sample_rate, semitones, cfg)?
+    let stats = ProcessStats.compute(input, samples, sample_rate, cfg.fft_size)?
+    .Ok(ProcessResult { samples: samples, stats: stats })
+}
+
+priv fn find_best_wsola_offset(
+    input: Vec<f64>,
+    ref_pos: u64,
+    nominal: u64,
+    tol: u64,
+    ov_len: u64,
+    max_start: u64
+) -> u64 {
+    let ref_energy = 0.0f64
+    for i in 0u64..ov_len {
+        let rv = input[ref_pos + i]
+        ref_energy += rv * rv
+    }
+    if ref_energy <= 1.0e-12f64 {
+        return min_u64(nominal, max_start)
+    }
+
+    let lo = if nominal > tol { nominal - tol } else { 0u64 }
+    let hi_raw = nominal + tol
+    let hi = min_u64(hi_raw, max_start)
+    let lo_c = min_u64(lo, max_start)
+    let best_cand = min_u64(nominal, max_start)
+    let best_score = -2.0f64
+    let tol_f = if tol > 0u64 { tol.to_f64() } else { 1.0f64 }
+
+    for cand in lo_c..=hi {
+        let dot = 0.0f64
+        let cand_energy = 0.0f64
+        for i in 0u64..ov_len {
+            let rv = input[ref_pos + i]
+            let cv = input[cand + i]
+            dot += rv * cv
+            cand_energy += cv * cv
+        }
+        let denom = std.f64.sqrt(ref_energy * cand_energy)
+        let corr = if denom > 1.0e-12f64 { dot / denom } else { 0.0f64 }
+        let dist = if cand >= nominal { cand - nominal } else { nominal - cand }
+        let score = corr - 1.0e-6f64 * (dist.to_f64() / tol_f)
+        if score > best_score {
+            best_score = score
+            best_cand = cand
+        }
+    }
+    best_cand
+}
+
+/// Time-stretches `input` using WSOLA (Waveform Similarity Overlap-Add) cross-correlation
+/// search to preserve pitch and speech transients.
+pub fn stretch_wsola(
+    input: Vec<f64>,
+    sample_rate: f64,
+    ratio: f64,
+    cfg: WsolaConfig
+) -> Result<Vec<f64>, PitchTimeError> {
+    let _sr = require_sample_rate(sample_rate)?
+    let r = require_stretch_ratio(ratio)?
+    cfg.validate()?
+    require_finite_slice(input)?
+
+    let in_len = input.len()
+    let win_len = cfg.window_size
+    if in_len < win_len {
+        return .Err(.BufferTooShort)
+    }
+
+    let raw_out_len = std.f64.round(in_len.to_f64() * r).to_u64()
+    let out_len = max_u64(1u64, raw_out_len)
+    if out_len > MAX_SAMPLES {
+        return .Err(.MaxSamplesExceeded)
+    }
+
+    let hs = cfg.hop_size
+    let tol = cfg.tolerance
+    let max_start = in_len - win_len
+    let ov_len = min_u64(min_u64(hs, win_len - hs), MAX_WSOLA_OVERLAP)
+    let win = hann_window(win_len)?
+
+    let acc_len = out_len + win_len
+    let acc = make_zeros(acc_len)
+    let norm = make_zeros(acc_len)
+
+    for i in 0u64..win_len {
+        let w = win[i]
+        acc[i] = input[i] * w
+        norm[i] = w
+    }
+    let best_offset = 0u64
+    let s_pos = hs
+
+    while s_pos < out_len && s_pos + win_len <= acc_len {
+        let nominal_raw = std.f64.round(s_pos.to_f64() / r).to_u64()
+        let nominal = min_u64(nominal_raw, max_start)
+        let nat_ref = best_offset + hs
+        let chosen = if nat_ref + ov_len <= in_len && ov_len > 0u64 {
+            find_best_wsola_offset(input, nat_ref, nominal, tol, ov_len, max_start)
+        } else {
+            nominal
+        }
+
+        for i in 0u64..win_len {
+            let w = win[i]
+            let dst = s_pos + i
+            acc[dst] = acc[dst] + input[chosen + i] * w
+            norm[dst] = norm[dst] + w
+        }
+
+        best_offset = chosen
+        s_pos += hs
+    }
+
+    let out: Vec<f64> = []
+    for t in 0u64..out_len {
+        let wsum = norm[t]
+        if wsum > MIN_NORM_EPS {
+            out.push(acc[t] / wsum)
+        } else {
+            out.push(0.0f64)
+        }
+    }
+    .Ok(out)
+}
+
+/// Time-stretches `input` via WSOLA and computes `ProcessStats`.
+pub fn stretch_wsola_with_stats(
+    input: Vec<f64>,
+    sample_rate: f64,
+    ratio: f64,
+    cfg: WsolaConfig
+) -> Result<ProcessResult, PitchTimeError> {
+    let samples = stretch_wsola(input, sample_rate, ratio, cfg)?
+    let stats = ProcessStats.compute(input, samples, sample_rate, DEFAULT_FFT_SIZE)?
+    .Ok(ProcessResult { samples: samples, stats: stats })
+}

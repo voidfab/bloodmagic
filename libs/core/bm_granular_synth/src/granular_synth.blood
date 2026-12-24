@@ -1,0 +1,1413 @@
+namespace bm_granular_synth
+
+/// Minimum supported grain duration in milliseconds.
+pub const MIN_GRAIN_MS: f64 = 1.0f64
+/// Maximum supported grain duration in milliseconds.
+pub const MAX_GRAIN_MS: f64 = 4000.0f64
+/// Maximum supported grain scheduler density in grains per second.
+pub const MAX_DENSITY_HZ: f64 = 2000.0f64
+/// Hard upper bound on simultaneous grain voices.
+pub const MAX_VOICES_LIMIT: u64 = 256u64
+/// Hard upper bound on comb/allpass delay line length in samples.
+pub const MAX_DELAY_SAMPLES: u64 = 96000u64
+/// Hard upper bound on sample rate in Hz.
+pub const MAX_SAMPLE_RATE_HZ: f64 = 384000.0f64
+/// Default finite peak ceiling applied to rendered outputs.
+pub const DEFAULT_OUTPUT_LIMIT: f64 = 16.0f64
+/// Silence floor in decibels returned by telemetry helpers.
+pub const SILENCE_DB: f64 = -120.0f64
+
+priv const PI_F64: f64 = 3.141592653589793f64
+priv const TWO_PI_F64: f64 = 6.283185307179586f64
+priv const QUARTER_PI_F64: f64 = 0.7853981633974483f64
+priv const DEFAULT_SEED_FALLBACK: u64 = 0x9e3779b97f4a7c15u64
+priv const INV_2_53: f64 = 1.0f64 / 9007199254740992.0f64
+priv const MAX_FEEDBACK: f64 = 0.999f64
+priv const MAX_ALLPASS_GAIN: f64 = 0.95f64
+priv const MIN_SILENCE_AMP: f64 = 1.0e-6f64
+priv const MAX_SPAWNS_PER_SAMPLE: u64 = 16u64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_LOWER_E: u8 = 101u8
+
+/// Errors returned by granular engine, windowing, interpolation, and FX guards.
+@derive(Copy, Eq, Show)
+pub enum GranularError {
+    InvalidSampleRate,
+    NonFiniteInput,
+    EmptySource,
+    InvalidGrainSize,
+    InvalidDensity,
+    InvalidParameter,
+    InvalidVoiceCap,
+    InvalidDelay,
+    NonFiniteOutput,
+}
+
+/// Returns a stable lowercase identifier for `err`.
+pub fn GranularError.as_str(err: GranularError) -> str {
+    match err {
+        .InvalidSampleRate => "invalid_sample_rate",
+        .NonFiniteInput => "non_finite_input",
+        .EmptySource => "empty_source",
+        .InvalidGrainSize => "invalid_grain_size",
+        .InvalidDensity => "invalid_density",
+        .InvalidParameter => "invalid_parameter",
+        .InvalidVoiceCap => "invalid_voice_cap",
+        .InvalidDelay => "invalid_delay",
+        .NonFiniteOutput => "non_finite_output",
+    }
+}
+
+/// Supported grain amplitude envelope window shapes.
+@derive(Copy, Eq, Show)
+pub enum WindowShape {
+    Hann,
+    Tukey,
+    Gaussian,
+    Triangle,
+}
+
+/// Returns a stable lowercase identifier for `shape`.
+pub fn WindowShape.as_str(shape: WindowShape) -> str {
+    match shape {
+        .Hann => "hann",
+        .Tukey => "tukey",
+        .Gaussian => "gaussian",
+        .Triangle => "triangle",
+    }
+}
+
+/// Deterministic xorshift64 pseudo-random number generator.
+@derive(Copy)
+pub struct XorShift64 {
+    pub state: u64,
+}
+
+/// Constructs a seeded `XorShift64`, substituting a non-zero seed if `seed == 0`.
+pub fn XorShift64.new(seed: u64) -> XorShift64 {
+    let s = if seed == 0u64 { DEFAULT_SEED_FALLBACK } else { seed }
+    XorShift64 { state: s }
+}
+
+/// Advances `rng` and returns the next 64-bit unsigned integer.
+pub fn XorShift64.next_u64(mut rng: XorShift64) -> u64 {
+    let x = rng.state
+    if x == 0u64 {
+        x = DEFAULT_SEED_FALLBACK
+    }
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    rng.state = x
+    x
+}
+
+/// Returns a deterministic uniform sample in `[0.0, 1.0)`.
+pub fn XorShift64.next_unit(mut rng: XorShift64) -> f64 {
+    (rng.next_u64() >> 11u64).to_f64() * INV_2_53
+}
+
+/// Returns a deterministic uniform sample in `[-1.0, 1.0)`.
+pub fn XorShift64.next_bipolar(mut rng: XorShift64) -> f64 {
+    rng.next_unit() * 2.0f64 - 1.0f64
+}
+
+/// One stereo sample frame.
+@derive(Copy)
+pub struct StereoFrame {
+    pub left: f64,
+    pub right: f64,
+}
+
+/// Non-interleaved stereo audio buffer.
+pub struct StereoBuffer {
+    pub left: Vec<f64>,
+    pub right: Vec<f64>,
+    pub sample_rate: f64,
+}
+
+/// Summary audio telemetry computed over a `StereoBuffer`.
+@derive(Copy)
+pub struct AudioMetrics {
+    pub rms_db: f64,
+    pub peak_db: f64,
+    pub peak_abs: f64,
+    pub stereo_width: f64,
+}
+
+/// Returns the number of sample frames stored in `buf`.
+pub fn StereoBuffer.len(buf: StereoBuffer) -> u64 {
+    let l = buf.left.len()
+    let r = buf.right.len()
+    if l < r { l } else { r }
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a >= b { a } else { b }
+}
+
+priv fn require_finite(v: f64) -> Result<f64, GranularError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFiniteInput)
+    }
+    .Ok(v)
+}
+
+priv fn require_sample_rate(sr: f64) -> Result<f64, GranularError> {
+    if !std.f64.is_finite(sr) || sr <= 0.0f64 || sr > MAX_SAMPLE_RATE_HZ {
+        return .Err(.InvalidSampleRate)
+    }
+    .Ok(sr)
+}
+
+priv fn require_unit_range(v: f64) -> Result<f64, GranularError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFiniteInput)
+    }
+    if v < 0.0f64 || v > 1.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(v)
+}
+
+priv fn require_output_sample(v: f64, limit: f64) -> Result<f64, GranularError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFiniteOutput)
+    }
+    .Ok(clamp_f64(v, 0.0f64 - limit, limit))
+}
+
+priv fn amp_to_db(amp: f64) -> f64 {
+    if !std.f64.is_finite(amp) || amp <= MIN_SILENCE_AMP {
+        return SILENCE_DB
+    }
+    20.0f64 * std.f64.log10(amp)
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(B_MINUS)
+        let mag = (0i64 - v).to_u64()
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let last_nonzero = 0u64
+    let tmp = frac
+    for idx in 0u64..places {
+        if (tmp % 10u64) != 0u64 {
+            last_nonzero = places - idx
+            break
+        }
+        tmp /= 10u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+}
+
+priv fn push_f64_fmt(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax == 0.0f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    if ax >= 1.0e9f64 || ax < 1.0e-6f64 {
+        let exp = 0i64
+        let mant = ax
+        while mant >= 10.0f64 && exp < 310i64 {
+            mant /= 10.0f64
+            exp += 1i64
+        }
+        while mant < 1.0f64 && exp > -325i64 {
+            mant *= 10.0f64
+            exp -= 1i64
+        }
+        let scaled = std.f64.round(mant * 1.0e6f64).to_u64()
+        let whole = scaled / 1000000u64
+        let frac = scaled % 1000000u64
+        if whole >= 10u64 {
+            whole = 1u64
+            frac = 0u64
+            exp += 1i64
+        }
+        out.push_u64(whole)
+        push_fixed_digits(mut out, frac, 6u64)
+        out.push_byte(B_LOWER_E)
+        push_i64_dec(mut out, exp)
+        return
+    }
+    let scaled = std.f64.round(ax * 1.0e6f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    push_fixed_digits(mut out, frac, 6u64)
+}
+
+priv fn bytes_to_str_safe(out: std.bytes.Bytes) -> str {
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+/// Evaluates a normalized, endpoint-zero grain window at `phase` in `[0.0, 1.0]`.
+pub fn eval_window(
+    shape: WindowShape,
+    phase: f64,
+    tukey_alpha: f64,
+    gaussian_sigma: f64
+) -> Result<f64, GranularError> {
+    let p = require_finite(phase)?
+    let alpha = require_unit_range(tukey_alpha)?
+    let sigma = require_finite(gaussian_sigma)?
+    if sigma <= 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    if p <= 0.0f64 || p >= 1.0f64 {
+        return .Ok(0.0f64)
+    }
+    let raw = match shape {
+        .Hann => 0.5f64 * (1.0f64 - std.f64.cos(TWO_PI_F64 * p)),
+        .Tukey => {
+            if alpha <= 0.0f64 {
+                1.0f64
+            } else {
+                let half = alpha * 0.5f64
+                if p < half {
+                    0.5f64 * (1.0f64 + std.f64.cos(PI_F64 * (2.0f64 * p / alpha - 1.0f64)))
+                } else if p > 1.0f64 - half {
+                    0.5f64 * (1.0f64 + std.f64.cos(PI_F64 * (2.0f64 * (1.0f64 - p) / alpha - 1.0f64)))
+                } else {
+                    1.0f64
+                }
+            }
+        }
+        .Gaussian => {
+            let edge_z = (0.0f64 - 0.5f64) / sigma
+            let edge = std.f64.exp(-0.5f64 * edge_z * edge_z)
+            let z = (p - 0.5f64) / sigma
+            let g = std.f64.exp(-0.5f64 * z * z)
+            let denom = 1.0f64 - edge
+            if denom <= 1.0e-12f64 {
+                1.0f64
+            } else {
+                clamp_f64((g - edge) / denom, 0.0f64, 1.0f64)
+            }
+        }
+        .Triangle => 1.0f64 - std.f64.abs(2.0f64 * p - 1.0f64),
+    }
+    if !std.f64.is_finite(raw) {
+        return .Err(.NonFiniteOutput)
+    }
+    .Ok(clamp_f64(raw, 0.0f64, 1.0f64))
+}
+
+/// Builds a peak-normalized, endpoint-zero lookup table of length `len >= 2`.
+pub fn build_window_table(
+    shape: WindowShape,
+    len: u64,
+    tukey_alpha: f64,
+    gaussian_sigma: f64
+) -> Result<Vec<f64>, GranularError> {
+    if len < 2u64 {
+        return .Err(.InvalidParameter)
+    }
+    let table: Vec<f64> = []
+    let denom = (len - 1u64).to_f64()
+    let peak = 0.0f64
+    for i in 0u64..len {
+        let p = i.to_f64() / denom
+        let v = eval_window(shape, p, tukey_alpha, gaussian_sigma)?
+        if v > peak {
+            peak = v
+        }
+        table.push(v)
+    }
+    table[0u64] = 0.0f64
+    table[len - 1u64] = 0.0f64
+    if peak > 0.0f64 && std.f64.abs(peak - 1.0f64) > 1.0e-12f64 {
+        let inv = 1.0f64 / peak
+        for i in 1u64..(len - 1u64) {
+            table[i] = clamp_f64(table[i] * inv, 0.0f64, 1.0f64)
+        }
+    }
+    .Ok(table)
+}
+
+/// Equal-power stereo panning gains for `pan` in `[-1.0, 1.0]`.
+pub fn equal_power_pan(pan: f64) -> Result<StereoFrame, GranularError> {
+    let p = require_finite(pan)?
+    let cp = clamp_f64(p, -1.0f64, 1.0f64)
+    let angle = (cp + 1.0f64) * QUARTER_PI_F64
+    .Ok(StereoFrame {
+        left: std.f64.cos(angle),
+        right: std.f64.sin(angle),
+    })
+}
+
+priv fn map_index(idx: i64, len: u64, wrap: bool) -> u64 {
+    let n = len.to_i64()
+    if wrap {
+        let r = idx % n
+        if r < 0i64 {
+            (r + n).to_u64()
+        } else {
+            r.to_u64()
+        }
+    } else if idx <= 0i64 {
+        0u64
+    } else if idx >= n {
+        len - 1u64
+    } else {
+        idx.to_u64()
+    }
+}
+
+priv fn hermite4(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    let c0 = p1
+    let c1 = 0.5f64 * (p2 - p0)
+    let c2 = p0 - 2.5f64 * p1 + 2.0f64 * p2 - 0.5f64 * p3
+    let c3 = 0.5f64 * (p3 - p0) + 1.5f64 * (p1 - p2)
+    ((c3 * t + c2) * t + c1) * t + c0
+}
+
+/// Reads a single sample using 4-point Catmull-Rom cubic interpolation.
+pub fn cubic_sample_hermite(buf: Vec<f64>, pos: f64, wrap: bool) -> Result<f64, GranularError> {
+    let len = buf.len()
+    if len == 0u64 {
+        return .Err(.EmptySource)
+    }
+    let p = require_finite(pos)?
+    let fl = std.f64.floor(p)
+    let t = p - fl
+    let base = fl.to_i64()
+    let i0 = map_index(base - 1i64, len, wrap)
+    let i1 = map_index(base, len, wrap)
+    let i2 = map_index(base + 1i64, len, wrap)
+    let i3 = map_index(base + 2i64, len, wrap)
+    let v = hermite4(buf[i0], buf[i1], buf[i2], buf[i3], t)
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFiniteOutput)
+    }
+    .Ok(v)
+}
+
+/// Computes RMS dB, peak dB, peak amplitude, and M/S stereo width for `buf`.
+pub fn compute_audio_metrics(buf: StereoBuffer) -> Result<AudioMetrics, GranularError> {
+    let n = buf.len()
+    if n == 0u64 {
+        return .Ok(AudioMetrics {
+            rms_db: SILENCE_DB,
+            peak_db: SILENCE_DB,
+            peak_abs: 0.0f64,
+            stereo_width: 0.0f64,
+        })
+    }
+    let sum_sq = 0.0f64
+    let mid_sq = 0.0f64
+    let side_sq = 0.0f64
+    let peak = 0.0f64
+    for i in 0u64..n {
+        let l = buf.left[i]
+        let r = buf.right[i]
+        if !std.f64.is_finite(l) || !std.f64.is_finite(r) {
+            return .Err(.NonFiniteOutput)
+        }
+        sum_sq += 0.5f64 * (l * l + r * r)
+        let m = 0.5f64 * (l + r)
+        let s = 0.5f64 * (l - r)
+        mid_sq += m * m
+        side_sq += s * s
+        let pa = max_f64(std.f64.abs(l), std.f64.abs(r))
+        if pa > peak {
+            peak = pa
+        }
+    }
+    let inv_n = 1.0f64 / n.to_f64()
+    let rms = std.f64.sqrt(sum_sq * inv_n)
+    let mid_rms = std.f64.sqrt(mid_sq * inv_n)
+    let side_rms = std.f64.sqrt(side_sq * inv_n)
+    let denom = mid_rms + side_rms
+    let width = if denom <= 1.0e-12f64 { 0.0f64 } else { clamp_f64(side_rms / denom, 0.0f64, 1.0f64) }
+    .Ok(AudioMetrics {
+        rms_db: amp_to_db(rms),
+        peak_db: amp_to_db(peak),
+        peak_abs: peak,
+        stereo_width: width,
+    })
+}
+
+/// Configuration for `GranularEngine`.
+pub struct GranularConfig {
+    pub sample_rate: f64,
+    pub grain_size_ms: f64,
+    pub density_hz: f64,
+    pub position: f64,
+    pub position_jitter: f64,
+    pub pitch_ratio: f64,
+    pub pitch_jitter_semitones: f64,
+    pub stereo_spread: f64,
+    pub reverse_prob: f64,
+    pub max_voices: u64,
+    pub window: WindowShape,
+    pub tukey_alpha: f64,
+    pub gaussian_sigma: f64,
+    pub gain: f64,
+    pub seed: u64,
+    pub freeze: bool,
+    pub scrub_pos: f64,
+    pub wrap_source: bool,
+    pub output_limit: f64,
+}
+
+/// Returns a safe default `GranularConfig` at `sample_rate`.
+pub fn GranularConfig.default(sample_rate: f64) -> Result<GranularConfig, GranularError> {
+    let sr = require_sample_rate(sample_rate)?
+    .Ok(GranularConfig {
+        sample_rate: sr,
+        grain_size_ms: 80.0f64,
+        density_hz: 16.0f64,
+        position: 0.25f64,
+        position_jitter: 0.05f64,
+        pitch_ratio: 1.0f64,
+        pitch_jitter_semitones: 0.0f64,
+        stereo_spread: 0.5f64,
+        reverse_prob: 0.0f64,
+        max_voices: 32u64,
+        window: .Hann,
+        tukey_alpha: 0.5f64,
+        gaussian_sigma: 0.22f64,
+        gain: 0.5f64,
+        seed: 0x5eed1234u64,
+        freeze: false,
+        scrub_pos: 0.25f64,
+        wrap_source: true,
+        output_limit: DEFAULT_OUTPUT_LIMIT,
+    })
+}
+
+/// Validates all parameters and safety bounds in `cfg`.
+pub fn GranularConfig.validate(cfg: GranularConfig) -> Result<(), GranularError> {
+    let _ = require_sample_rate(cfg.sample_rate)?
+    let gs = require_finite(cfg.grain_size_ms)?
+    if gs < MIN_GRAIN_MS || gs > MAX_GRAIN_MS {
+        return .Err(.InvalidGrainSize)
+    }
+    let den = require_finite(cfg.density_hz)?
+    if den < 0.0f64 || den > MAX_DENSITY_HZ {
+        return .Err(.InvalidDensity)
+    }
+    let _ = require_unit_range(cfg.position)?
+    let _ = require_unit_range(cfg.position_jitter)?
+    let pr = require_finite(cfg.pitch_ratio)?
+    if pr <= 0.0f64 || pr > 16.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    let pj = require_finite(cfg.pitch_jitter_semitones)?
+    if pj < 0.0f64 || pj > 48.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    let _ = require_unit_range(cfg.stereo_spread)?
+    let _ = require_unit_range(cfg.reverse_prob)?
+    if cfg.max_voices == 0u64 || cfg.max_voices > MAX_VOICES_LIMIT {
+        return .Err(.InvalidVoiceCap)
+    }
+    let _ = require_unit_range(cfg.tukey_alpha)?
+    let sig = require_finite(cfg.gaussian_sigma)?
+    if sig <= 0.0f64 || sig > 10.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    let g = require_finite(cfg.gain)?
+    if g < 0.0f64 || g > DEFAULT_OUTPUT_LIMIT {
+        return .Err(.InvalidParameter)
+    }
+    let _ = require_unit_range(cfg.scrub_pos)?
+    let lim = require_finite(cfg.output_limit)?
+    if lim <= 0.0f64 || lim > 128.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(())
+}
+
+/// Active grain voice slot managed inside `GranularEngine`.
+@derive(Copy)
+pub struct GrainVoice {
+    pub active: bool,
+    pub age_samples: u64,
+    pub duration_samples: u64,
+    pub read_pos: f64,
+    pub playback_step: f64,
+    pub pan_l: f64,
+    pub pan_r: f64,
+    pub gain: f64,
+    pub reversed: bool,
+}
+
+priv fn inactive_voice() -> GrainVoice {
+    GrainVoice {
+        active: false,
+        age_samples: 0u64,
+        duration_samples: 1u64,
+        read_pos: 0.0f64,
+        playback_step: 1.0f64,
+        pan_l: 0.0f64,
+        pan_r: 0.0f64,
+        gain: 0.0f64,
+        reversed: false,
+    }
+}
+
+priv fn validate_source_buf(source: Vec<f64>) -> Result<(), GranularError> {
+    if source.len() == 0u64 {
+        return .Err(.EmptySource)
+    }
+    for i in 0u64..source.len() {
+        if !std.f64.is_finite(source[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    .Ok(())
+}
+
+priv fn clone_vec_f64(src: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+/// Deterministic granular scheduler and cloud synthesizer.
+pub struct GranularEngine {
+    pub config: GranularConfig,
+    pub source: Vec<f64>,
+    pub voices: Vec<GrainVoice>,
+    pub rng: XorShift64,
+    pub spawn_phase: f64,
+    pub spawned_total: u64,
+    pub voice_drops: u64,
+    pub active_grains: u64,
+    pub reversed_spawned: u64,
+    pub samples_rendered: u64,
+    pub last_rms_db: f64,
+    pub last_peak_db: f64,
+    pub last_stereo_width: f64,
+    pub scrub_phase: f64,
+}
+
+priv fn clone_config(c: GranularConfig) -> GranularConfig {
+    GranularConfig {
+        sample_rate: c.sample_rate,
+        grain_size_ms: c.grain_size_ms,
+        density_hz: c.density_hz,
+        position: c.position,
+        position_jitter: c.position_jitter,
+        pitch_ratio: c.pitch_ratio,
+        pitch_jitter_semitones: c.pitch_jitter_semitones,
+        stereo_spread: c.stereo_spread,
+        reverse_prob: c.reverse_prob,
+        max_voices: c.max_voices,
+        window: c.window,
+        tukey_alpha: c.tukey_alpha,
+        gaussian_sigma: c.gaussian_sigma,
+        gain: c.gain,
+        seed: c.seed,
+        freeze: c.freeze,
+        scrub_pos: c.scrub_pos,
+        wrap_source: c.wrap_source,
+        output_limit: c.output_limit,
+    }
+}
+
+/// Constructs a validated `GranularEngine` from a finite non-empty source buffer.
+pub fn GranularEngine.new(
+    source: Vec<f64>,
+    config: GranularConfig
+) -> Result<GranularEngine, GranularError> {
+    let src_copy = clone_vec_f64(source)
+    validate_source_buf(clone_vec_f64(src_copy))?
+    config.validate()?
+    let voices: Vec<GrainVoice> = []
+    for _i in 0u64..config.max_voices {
+        voices.push(inactive_voice())
+    }
+    let rng = XorShift64.new(config.seed)
+    .Ok(GranularEngine {
+        config: clone_config(config),
+        source: src_copy,
+        voices: voices,
+        rng: rng,
+        spawn_phase: 0.0f64,
+        spawned_total: 0u64,
+        voice_drops: 0u64,
+        active_grains: 0u64,
+        reversed_spawned: 0u64,
+        samples_rendered: 0u64,
+        last_rms_db: SILENCE_DB,
+        last_peak_db: SILENCE_DB,
+        last_stereo_width: 0.0f64,
+        scrub_phase: 0.0f64,
+    })
+}
+
+/// Resets voice pool, counters, scheduler phase, and RNG state to initial seed.
+pub fn GranularEngine.reset(mut engine: GranularEngine) {
+    for v in mut engine.voices {
+        v = inactive_voice()
+    }
+    engine.rng = XorShift64.new(engine.config.seed)
+    engine.spawn_phase = 0.0f64
+    engine.spawned_total = 0u64
+    engine.voice_drops = 0u64
+    engine.active_grains = 0u64
+    engine.reversed_spawned = 0u64
+    engine.samples_rendered = 0u64
+    engine.last_rms_db = SILENCE_DB
+    engine.last_peak_db = SILENCE_DB
+    engine.last_stereo_width = 0.0f64
+    engine.scrub_phase = 0.0f64
+}
+
+/// Updates engine configuration after validation, resizing the voice pool if needed.
+pub fn GranularEngine.set_config(
+    mut engine: GranularEngine,
+    config: GranularConfig
+) -> Result<(), GranularError> {
+    config.validate()?
+    let new_cap = config.max_voices
+    let cur_cap = engine.voices.len()
+    if new_cap > cur_cap {
+        for _i in cur_cap..new_cap {
+            engine.voices.push(inactive_voice())
+        }
+    } else if new_cap < cur_cap {
+        let trimmed: Vec<GrainVoice> = []
+        let active = 0u64
+        for i in 0u64..new_cap {
+            let v = engine.voices[i]
+            if v.active {
+                active += 1u64
+            }
+            trimmed.push(v)
+        }
+        engine.voices = trimmed
+        engine.active_grains = active
+    }
+    engine.config = clone_config(config)
+    .Ok(())
+}
+
+/// Replaces the source buffer after validating non-emptiness and finiteness.
+pub fn GranularEngine.set_source(
+    mut engine: GranularEngine,
+    source: Vec<f64>
+) -> Result<(), GranularError> {
+    let src_copy = clone_vec_f64(source)
+    validate_source_buf(clone_vec_f64(src_copy))?
+    engine.source = src_copy
+    engine.reset()
+    .Ok(())
+}
+
+/// Enables or disables freeze/scrub mode and sets normalized `scrub_pos`.
+pub fn GranularEngine.set_freeze(
+    mut engine: GranularEngine,
+    freeze: bool,
+    scrub_pos: f64
+) -> Result<(), GranularError> {
+    let sp = require_unit_range(scrub_pos)?
+    engine.config.freeze = freeze
+    engine.config.scrub_pos = sp
+    .Ok(())
+}
+
+priv fn find_free_voice(engine: GranularEngine) -> i64 {
+    for i in 0u64..engine.voices.len() {
+        if !engine.voices[i].active {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+priv fn sample_source_at(engine: GranularEngine, pos: f64) -> Result<f64, GranularError> {
+    let len = engine.source.len()
+    if len == 0u64 {
+        return .Err(.EmptySource)
+    }
+    let fl = std.f64.floor(pos)
+    let t = pos - fl
+    let base = fl.to_i64()
+    let wrap = engine.config.wrap_source
+    let i0 = map_index(base - 1i64, len, wrap)
+    let i1 = map_index(base, len, wrap)
+    let i2 = map_index(base + 1i64, len, wrap)
+    let i3 = map_index(base + 2i64, len, wrap)
+    let v = hermite4(engine.source[i0], engine.source[i1], engine.source[i2], engine.source[i3], t)
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFiniteOutput)
+    }
+    .Ok(v)
+}
+
+/// Spawns one grain immediately using the engine RNG and config; returns `false` if capped.
+pub fn GranularEngine.trigger_grain(mut engine: GranularEngine) -> Result<bool, GranularError> {
+    let slot = find_free_voice(engine)
+    if slot < 0i64 {
+        engine.voice_drops += 1u64
+        return .Ok(false)
+    }
+    let src_len = engine.source.len()
+    if src_len == 0u64 {
+        return .Err(.EmptySource)
+    }
+    let dur_f = std.f64.round(engine.config.grain_size_ms * 0.001f64 * engine.config.sample_rate)
+    let dur = if dur_f < 2.0f64 { 2u64 } else { dur_f.to_u64() }
+
+    let base_norm = if engine.config.freeze { engine.config.scrub_pos } else { engine.config.position }
+    let pos_norm = if engine.config.position_jitter > 0.0f64 {
+        let j = engine.rng.next_bipolar() * engine.config.position_jitter
+        let raw = base_norm + j
+        if engine.config.wrap_source {
+            let wrapped = raw - std.f64.floor(raw)
+            clamp_f64(wrapped, 0.0f64, 1.0f64)
+        } else {
+            clamp_f64(raw, 0.0f64, 1.0f64)
+        }
+    } else {
+        base_norm
+    }
+
+    let rate = engine.config.pitch_ratio
+    if engine.config.pitch_jitter_semitones > 0.0f64 {
+        let semi = engine.rng.next_bipolar() * engine.config.pitch_jitter_semitones
+        rate = rate * std.f64.pow(2.0f64, semi / 12.0f64)
+    }
+    if !std.f64.is_finite(rate) || rate <= 0.0f64 {
+        return .Err(.NonFiniteOutput)
+    }
+
+    let pan = if engine.config.stereo_spread > 0.0f64 {
+        engine.rng.next_bipolar() * engine.config.stereo_spread
+    } else {
+        0.0f64
+    }
+    let pg = equal_power_pan(pan)?
+
+    let reversed = false
+    if engine.config.reverse_prob >= 1.0f64 {
+        reversed = true
+    } else if engine.config.reverse_prob > 0.0f64 {
+        reversed = engine.rng.next_unit() < engine.config.reverse_prob
+    }
+
+    let max_idx = (src_len - 1u64).to_f64()
+    let start_pos = pos_norm * max_idx
+    let span = (dur - 1u64).to_f64() * rate
+    let read_pos = start_pos
+    let step = rate
+    if reversed {
+        let rev_start = start_pos + span
+        if !engine.config.wrap_source {
+            rev_start = clamp_f64(rev_start, 0.0f64, max_idx)
+        }
+        read_pos = rev_start
+        step = 0.0f64 - rate
+        engine.reversed_spawned += 1u64
+    }
+
+    engine.voices[slot.to_u64()] = GrainVoice {
+        active: true,
+        age_samples: 0u64,
+        duration_samples: dur,
+        read_pos: read_pos,
+        playback_step: step,
+        pan_l: pg.left,
+        pan_r: pg.right,
+        gain: engine.config.gain,
+        reversed: reversed,
+    }
+    engine.spawned_total += 1u64
+    engine.active_grains += 1u64
+    .Ok(true)
+}
+
+/// Advances the scheduler and active grain voices by one stereo frame.
+pub fn GranularEngine.render_sample(mut engine: GranularEngine) -> Result<StereoFrame, GranularError> {
+    if engine.config.density_hz > 0.0f64 {
+        engine.spawn_phase += engine.config.density_hz / engine.config.sample_rate
+        let spawned_now = 0u64
+        while engine.spawn_phase >= 1.0f64 - 1.0e-12f64 && spawned_now < MAX_SPAWNS_PER_SAMPLE {
+            engine.spawn_phase -= 1.0f64
+            if engine.spawn_phase < 0.0f64 {
+                engine.spawn_phase = 0.0f64
+            }
+            let _ = engine.trigger_grain()?
+            spawned_now += 1u64
+        }
+    }
+
+    let out_l = 0.0f64
+    let out_r = 0.0f64
+    let active_count = 0u64
+    let win_shape = engine.config.window
+    let t_alpha = engine.config.tukey_alpha
+    let g_sigma = engine.config.gaussian_sigma
+
+    for i in 0u64..engine.voices.len() {
+        let v = engine.voices[i]
+        if v.active {
+            let denom = if v.duration_samples > 1u64 { (v.duration_samples - 1u64).to_f64() } else { 1.0f64 }
+            let phase = v.age_samples.to_f64() / denom
+            let w = eval_window(win_shape, phase, t_alpha, g_sigma)?
+            let s = sample_source_at(engine, v.read_pos)?
+            let amp = s * w * v.gain
+            out_l += amp * v.pan_l
+            out_r += amp * v.pan_r
+            v.read_pos += v.playback_step
+            v.age_samples += 1u64
+            if v.age_samples >= v.duration_samples {
+                v.active = false
+            } else {
+                active_count += 1u64
+            }
+            engine.voices[i] = v
+        }
+    }
+
+    engine.active_grains = active_count
+    engine.samples_rendered += 1u64
+    let lim = engine.config.output_limit
+    let safe_l = require_output_sample(out_l, lim)?
+    let safe_r = require_output_sample(out_r, lim)?
+    .Ok(StereoFrame { left: safe_l, right: safe_r })
+}
+
+priv fn update_engine_metrics(mut engine: GranularEngine, left: Vec<f64>, right: Vec<f64>) -> Result<(), GranularError> {
+    let n = left.len()
+    if n == 0u64 {
+        return .Ok(())
+    }
+    let sum_sq = 0.0f64
+    let mid_sq = 0.0f64
+    let side_sq = 0.0f64
+    let peak = 0.0f64
+    for i in 0u64..n {
+        let l = left[i]
+        let r = right[i]
+        sum_sq += 0.5f64 * (l * l + r * r)
+        let m = 0.5f64 * (l + r)
+        let s = 0.5f64 * (l - r)
+        mid_sq += m * m
+        side_sq += s * s
+        let pa = max_f64(std.f64.abs(l), std.f64.abs(r))
+        if pa > peak {
+            peak = pa
+        }
+    }
+    let inv_n = 1.0f64 / n.to_f64()
+    let rms = std.f64.sqrt(sum_sq * inv_n)
+    let mid_rms = std.f64.sqrt(mid_sq * inv_n)
+    let side_rms = std.f64.sqrt(side_sq * inv_n)
+    let denom = mid_rms + side_rms
+    engine.last_rms_db = amp_to_db(rms)
+    engine.last_peak_db = amp_to_db(peak)
+    engine.last_stereo_width = if denom <= 1.0e-12f64 { 0.0f64 } else { clamp_f64(side_rms / denom, 0.0f64, 1.0f64) }
+    .Ok(())
+}
+
+/// Renders `frames` stereo samples from the granular engine and updates telemetry.
+pub fn GranularEngine.render_block(
+    mut engine: GranularEngine,
+    frames: u64
+) -> Result<StereoBuffer, GranularError> {
+    let left: Vec<f64> = []
+    let right: Vec<f64> = []
+    for _i in 0u64..frames {
+        let f = engine.render_sample()?
+        left.push(f.left)
+        right.push(f.right)
+    }
+    update_engine_metrics(mut engine, clone_vec_f64(left), clone_vec_f64(right))?
+    .Ok(StereoBuffer {
+        left: left,
+        right: right,
+        sample_rate: engine.config.sample_rate,
+    })
+}
+
+/// Freeze/scrub wavetable texture renderer using dual overlapping Hann-windowed taps.
+pub fn GranularEngine.render_freeze_scrub(
+    mut engine: GranularEngine,
+    scrub_pos: f64,
+    texture_rate_hz: f64,
+    frames: u64
+) -> Result<StereoBuffer, GranularError> {
+    let sp = require_unit_range(scrub_pos)?
+    let rate = require_finite(texture_rate_hz)?
+    if rate <= 0.0f64 || rate > MAX_DENSITY_HZ {
+        return .Err(.InvalidDensity)
+    }
+    engine.config.freeze = true
+    engine.config.scrub_pos = sp
+    let src_len = engine.source.len()
+    if src_len == 0u64 {
+        return .Err(.EmptySource)
+    }
+    let window_samples = std.f64.round(engine.config.grain_size_ms * 0.001f64 * engine.config.sample_rate)
+    if window_samples < 4.0f64 {
+        window_samples = 4.0f64
+    }
+    let max_idx = (src_len - 1u64).to_f64()
+    let center = sp * max_idx
+    let spread_offset = engine.config.stereo_spread * window_samples * 0.125f64
+    let phase_inc = rate / engine.config.sample_rate
+    let lim = engine.config.output_limit
+    let gain = engine.config.gain
+
+    let left: Vec<f64> = []
+    let right: Vec<f64> = []
+    for _i in 0u64..frames {
+        let p0 = engine.scrub_phase - std.f64.floor(engine.scrub_phase)
+        let p1 = (p0 + 0.5f64) - std.f64.floor(p0 + 0.5f64)
+        let w0 = eval_window(.Hann, p0, engine.config.tukey_alpha, engine.config.gaussian_sigma)?
+        let w1 = eval_window(.Hann, p1, engine.config.tukey_alpha, engine.config.gaussian_sigma)?
+
+        let pos_l0 = center + (p0 - 0.5f64) * window_samples
+        let pos_l1 = center + (p1 - 0.5f64) * window_samples
+        let pos_r0 = pos_l0 + spread_offset
+        let pos_r1 = pos_l1 - spread_offset
+
+        let sl0 = sample_source_at(engine, pos_l0)?
+        let sl1 = sample_source_at(engine, pos_l1)?
+        let sr0 = sample_source_at(engine, pos_r0)?
+        let sr1 = sample_source_at(engine, pos_r1)?
+
+        let out_l = require_output_sample((sl0 * w0 + sl1 * w1) * gain, lim)?
+        let out_r = require_output_sample((sr0 * w0 + sr1 * w1) * gain, lim)?
+        left.push(out_l)
+        right.push(out_r)
+        engine.scrub_phase += phase_inc
+    }
+    engine.samples_rendered += frames
+    update_engine_metrics(mut engine, clone_vec_f64(left), clone_vec_f64(right))?
+    .Ok(StereoBuffer {
+        left: left,
+        right: right,
+        sample_rate: engine.config.sample_rate,
+    })
+}
+
+/// Serializes engine telemetry as deterministic JSON.
+pub fn GranularEngine.snapshot_json(engine: GranularEngine) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("{\"active_grains\":")
+    out.push_u64(engine.active_grains)
+    out.push_str(",\"spawned_total\":")
+    out.push_u64(engine.spawned_total)
+    out.push_str(",\"voice_drops\":")
+    out.push_u64(engine.voice_drops)
+    out.push_str(",\"rms_db\":")
+    push_f64_fmt(mut out, engine.last_rms_db)
+    out.push_str(",\"peak_db\":")
+    push_f64_fmt(mut out, engine.last_peak_db)
+    out.push_str(",\"stereo_width\":")
+    push_f64_fmt(mut out, engine.last_stereo_width)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+/// Karplus-Strong / damped feedback comb resonator.
+pub struct CombResonator {
+    pub buffer: Vec<f64>,
+    pub write_idx: u64,
+    pub feedback: f64,
+    pub damp: f64,
+    pub lp_state: f64,
+    pub sample_rate: f64,
+}
+
+/// Constructs a damped feedback comb resonator with bounded delay and feedback.
+pub fn CombResonator.new(
+    sample_rate: f64,
+    delay_samples: u64,
+    feedback: f64,
+    damp: f64
+) -> Result<CombResonator, GranularError> {
+    let sr = require_sample_rate(sample_rate)?
+    if delay_samples < 2u64 || delay_samples > MAX_DELAY_SAMPLES {
+        return .Err(.InvalidDelay)
+    }
+    let fb = require_finite(feedback)?
+    if fb < 0.0f64 || fb > MAX_FEEDBACK {
+        return .Err(.InvalidParameter)
+    }
+    let dp = require_unit_range(damp)?
+    let buf: Vec<f64> = []
+    for _i in 0u64..delay_samples {
+        buf.push(0.0f64)
+    }
+    .Ok(CombResonator {
+        buffer: buf,
+        write_idx: 0u64,
+        feedback: fb,
+        damp: dp,
+        lp_state: 0.0f64,
+        sample_rate: sr,
+    })
+}
+
+/// Constructs a Karplus-Strong resonator tuned near `freq_hz`.
+pub fn CombResonator.from_freq(
+    sample_rate: f64,
+    freq_hz: f64,
+    feedback: f64,
+    damp: f64
+) -> Result<CombResonator, GranularError> {
+    let sr = require_sample_rate(sample_rate)?
+    let f = require_finite(freq_hz)?
+    if f <= 0.0f64 || f >= sr * 0.5f64 {
+        return .Err(.InvalidParameter)
+    }
+    let delay_f = std.f64.round(sr / f)
+    let delay = if delay_f < 2.0f64 { 2u64 } else { delay_f.to_u64() }
+    CombResonator.new(sr, delay, feedback, damp)
+}
+
+/// Clears the comb resonator delay line and damping filter state.
+pub fn CombResonator.reset(mut comb: CombResonator) {
+    for elem in mut comb.buffer {
+        elem = 0.0f64
+    }
+    comb.write_idx = 0u64
+    comb.lp_state = 0.0f64
+}
+
+/// Fills the comb delay line with seeded bipolar noise for Karplus-Strong plucking.
+pub fn CombResonator.excite_noise(
+    mut comb: CombResonator,
+    seed: u64,
+    amplitude: f64
+) -> Result<(), GranularError> {
+    let amp = require_finite(amplitude)?
+    if amp < 0.0f64 || amp > DEFAULT_OUTPUT_LIMIT {
+        return .Err(.InvalidParameter)
+    }
+    let rng = XorShift64.new(seed)
+    for elem in mut comb.buffer {
+        elem = rng.next_bipolar() * amp
+    }
+    comb.write_idx = 0u64
+    comb.lp_state = 0.0f64
+    .Ok(())
+}
+
+/// Processes a single sample through the damped feedback comb resonator.
+pub fn CombResonator.process_sample(
+    mut comb: CombResonator,
+    input: f64
+) -> Result<f64, GranularError> {
+    let x = require_finite(input)?
+    let len = comb.buffer.len()
+    if len == 0u64 {
+        return .Err(.InvalidDelay)
+    }
+    let delayed = comb.buffer[comb.write_idx]
+    comb.lp_state = delayed * (1.0f64 - comb.damp) + comb.lp_state * comb.damp
+    let next = require_output_sample(x + comb.lp_state * comb.feedback, DEFAULT_OUTPUT_LIMIT)?
+    comb.buffer[comb.write_idx] = next
+    comb.write_idx = (comb.write_idx + 1u64) % len
+    require_output_sample(delayed, DEFAULT_OUTPUT_LIMIT)
+}
+
+/// Processes a mono slice through the damped feedback comb resonator.
+pub fn CombResonator.process_buffer(
+    mut comb: CombResonator,
+    input: Vec<f64>
+) -> Result<Vec<f64>, GranularError> {
+    let out: Vec<f64> = []
+    for i in 0u64..input.len() {
+        let y = comb.process_sample(input[i])?
+        out.push(y)
+    }
+    .Ok(out)
+}
+
+/// Canonical Schroeder allpass delay line.
+pub struct AllpassDelay {
+    pub buffer: Vec<f64>,
+    pub write_idx: u64,
+    pub gain: f64,
+}
+
+/// Constructs a stable Schroeder allpass delay line with `|gain| <= MAX_ALLPASS_GAIN`.
+pub fn AllpassDelay.new(delay_samples: u64, gain: f64) -> Result<AllpassDelay, GranularError> {
+    if delay_samples == 0u64 || delay_samples > MAX_DELAY_SAMPLES {
+        return .Err(.InvalidDelay)
+    }
+    let g = require_finite(gain)?
+    if std.f64.abs(g) > MAX_ALLPASS_GAIN {
+        return .Err(.InvalidParameter)
+    }
+    let buf: Vec<f64> = []
+    for _i in 0u64..delay_samples {
+        buf.push(0.0f64)
+    }
+    .Ok(AllpassDelay {
+        buffer: buf,
+        write_idx: 0u64,
+        gain: g,
+    })
+}
+
+/// Clears the allpass delay buffer.
+pub fn AllpassDelay.reset(mut ap: AllpassDelay) {
+    for elem in mut ap.buffer {
+        elem = 0.0f64
+    }
+    ap.write_idx = 0u64
+}
+
+/// Processes one sample through the canonical Schroeder allpass filter.
+pub fn AllpassDelay.process_sample(
+    mut ap: AllpassDelay,
+    input: f64
+) -> Result<f64, GranularError> {
+    let x = require_finite(input)?
+    let len = ap.buffer.len()
+    if len == 0u64 {
+        return .Err(.InvalidDelay)
+    }
+    let delayed = ap.buffer[ap.write_idx]
+    let g = ap.gain
+    let v = require_output_sample(x + g * delayed, DEFAULT_OUTPUT_LIMIT)?
+    let out = require_output_sample(delayed - g * v, DEFAULT_OUTPUT_LIMIT)?
+    ap.buffer[ap.write_idx] = v
+    ap.write_idx = (ap.write_idx + 1u64) % len
+    .Ok(out)
+}
+
+/// Stereo Schroeder 4-comb + 2-allpass diffuser with bounded octave shimmer tap.
+pub struct ShimmerDiffuser {
+    pub sample_rate: f64,
+    pub wet: f64,
+    pub shimmer: f64,
+    pub comb_l0: CombResonator,
+    pub comb_l1: CombResonator,
+    pub comb_l2: CombResonator,
+    pub comb_l3: CombResonator,
+    pub comb_r0: CombResonator,
+    pub comb_r1: CombResonator,
+    pub comb_r2: CombResonator,
+    pub comb_r3: CombResonator,
+    pub ap_l0: AllpassDelay,
+    pub ap_l1: AllpassDelay,
+    pub ap_r0: AllpassDelay,
+    pub ap_r1: AllpassDelay,
+    pub shimmer_buf_l: Vec<f64>,
+    pub shimmer_buf_r: Vec<f64>,
+    pub shimmer_write: u64,
+    pub shimmer_phase: f64,
+}
+
+priv fn scale_delay(base_44k: u64, sample_rate: f64) -> u64 {
+    let scaled = std.f64.round(base_44k.to_f64() * sample_rate / 44100.0f64)
+    let d = if scaled < 2.0f64 { 2u64 } else { scaled.to_u64() }
+    if d > MAX_DELAY_SAMPLES { MAX_DELAY_SAMPLES } else { d }
+}
+
+/// Constructs a stereo Schroeder/allpass shimmer diffuser.
+pub fn ShimmerDiffuser.new(
+    sample_rate: f64,
+    room_size: f64,
+    damp: f64,
+    wet: f64,
+    shimmer: f64
+) -> Result<ShimmerDiffuser, GranularError> {
+    let sr = require_sample_rate(sample_rate)?
+    let room = require_unit_range(room_size)?
+    let dp = require_unit_range(damp)?
+    let wt = require_unit_range(wet)?
+    let sh = require_unit_range(shimmer)?
+    let fb = clamp_f64(0.35f64 + room * 0.52f64, 0.0f64, 0.88f64)
+    let sbuf_len = scale_delay(2048u64, sr)
+    let sbl: Vec<f64> = []
+    let sbr: Vec<f64> = []
+    for _i in 0u64..sbuf_len {
+        sbl.push(0.0f64)
+        sbr.push(0.0f64)
+    }
+    .Ok(ShimmerDiffuser {
+        sample_rate: sr,
+        wet: wt,
+        shimmer: clamp_f64(sh * 0.45f64, 0.0f64, 0.45f64),
+        comb_l0: CombResonator.new(sr, scale_delay(1117u64, sr), fb, dp)?,
+        comb_l1: CombResonator.new(sr, scale_delay(1277u64, sr), fb * 0.98f64, dp)?,
+        comb_l2: CombResonator.new(sr, scale_delay(1423u64, sr), fb * 0.96f64, dp)?,
+        comb_l3: CombResonator.new(sr, scale_delay(1559u64, sr), fb * 0.95f64, dp)?,
+        comb_r0: CombResonator.new(sr, scale_delay(1153u64, sr), fb, dp)?,
+        comb_r1: CombResonator.new(sr, scale_delay(1307u64, sr), fb * 0.98f64, dp)?,
+        comb_r2: CombResonator.new(sr, scale_delay(1451u64, sr), fb * 0.96f64, dp)?,
+        comb_r3: CombResonator.new(sr, scale_delay(1583u64, sr), fb * 0.95f64, dp)?,
+        ap_l0: AllpassDelay.new(scale_delay(223u64, sr), 0.5f64)?,
+        ap_l1: AllpassDelay.new(scale_delay(557u64, sr), 0.5f64)?,
+        ap_r0: AllpassDelay.new(scale_delay(241u64, sr), 0.5f64)?,
+        ap_r1: AllpassDelay.new(scale_delay(571u64, sr), 0.5f64)?,
+        shimmer_buf_l: sbl,
+        shimmer_buf_r: sbr,
+        shimmer_write: 0u64,
+        shimmer_phase: 0.0f64,
+    })
+}
+
+/// Resets all internal comb, allpass, and shimmer delay lines.
+pub fn ShimmerDiffuser.reset(mut d: ShimmerDiffuser) {
+    d.comb_l0.reset()
+    d.comb_l1.reset()
+    d.comb_l2.reset()
+    d.comb_l3.reset()
+    d.comb_r0.reset()
+    d.comb_r1.reset()
+    d.comb_r2.reset()
+    d.comb_r3.reset()
+    d.ap_l0.reset()
+    d.ap_l1.reset()
+    d.ap_r0.reset()
+    d.ap_r1.reset()
+    for i in 0u64..d.shimmer_buf_l.len() {
+        d.shimmer_buf_l[i] = 0.0f64
+        d.shimmer_buf_r[i] = 0.0f64
+    }
+    d.shimmer_write = 0u64
+    d.shimmer_phase = 0.0f64
+}
+
+priv fn read_wrap_linear(buf: Vec<f64>, pos: f64) -> f64 {
+    let len = buf.len()
+    if len == 0u64 {
+        return 0.0f64
+    }
+    let fl = std.f64.floor(pos)
+    let t = pos - fl
+    let base = fl.to_i64()
+    let i0 = map_index(base, len, true)
+    let i1 = map_index(base + 1i64, len, true)
+    buf[i0] * (1.0f64 - t) + buf[i1] * t
+}
+
+/// Processes one stereo frame through the Schroeder/allpass shimmer diffuser.
+pub fn ShimmerDiffuser.process_frame(
+    mut d: ShimmerDiffuser,
+    frame: StereoFrame
+) -> Result<StereoFrame, GranularError> {
+    let in_l = require_finite(frame.left)?
+    let in_r = require_finite(frame.right)?
+
+    let s_len = d.shimmer_buf_l.len()
+    let shim_l = 0.0f64
+    let shim_r = 0.0f64
+    if d.shimmer > 0.0f64 && s_len > 2u64 {
+        let p0 = d.shimmer_phase - std.f64.floor(d.shimmer_phase)
+        let p1 = (p0 + 0.5f64) - std.f64.floor(p0 + 0.5f64)
+        let w0 = 0.5f64 * (1.0f64 - std.f64.cos(TWO_PI_F64 * p0))
+        let w1 = 0.5f64 * (1.0f64 - std.f64.cos(TWO_PI_F64 * p1))
+        let len_f = s_len.to_f64()
+        let base_w = d.shimmer_write.to_f64()
+        let r0 = base_w - p0 * len_f
+        let r1 = base_w - p1 * len_f
+        shim_l = read_wrap_linear(clone_vec_f64(d.shimmer_buf_l), r0) * w0
+            + read_wrap_linear(clone_vec_f64(d.shimmer_buf_l), r1) * w1
+        shim_r = read_wrap_linear(clone_vec_f64(d.shimmer_buf_r), r0) * w0
+            + read_wrap_linear(clone_vec_f64(d.shimmer_buf_r), r1) * w1
+        d.shimmer_phase += 1.0f64 / len_f
+    }
+
+    let feed_l = require_output_sample(in_l + shim_r * d.shimmer, DEFAULT_OUTPUT_LIMIT)?
+    let feed_r = require_output_sample(in_r + shim_l * d.shimmer, DEFAULT_OUTPUT_LIMIT)?
+
+    let cl = 0.25f64 * (
+        d.comb_l0.process_sample(feed_l)?
+        + d.comb_l1.process_sample(feed_l)?
+        + d.comb_l2.process_sample(feed_l)?
+        + d.comb_l3.process_sample(feed_l)?
+    )
+    let cr = 0.25f64 * (
+        d.comb_r0.process_sample(feed_r)?
+        + d.comb_r1.process_sample(feed_r)?
+        + d.comb_r2.process_sample(feed_r)?
+        + d.comb_r3.process_sample(feed_r)?
+    )
+
+    let yl = d.ap_l1.process_sample(d.ap_l0.process_sample(cl)?)?
+    let yr = d.ap_r1.process_sample(d.ap_r0.process_sample(cr)?)?
+
+    if s_len > 0u64 {
+        d.shimmer_buf_l[d.shimmer_write] = require_output_sample(yl, DEFAULT_OUTPUT_LIMIT)?
+        d.shimmer_buf_r[d.shimmer_write] = require_output_sample(yr, DEFAULT_OUTPUT_LIMIT)?
+        d.shimmer_write = (d.shimmer_write + 1u64) % s_len
+    }
+
+    let dry = 1.0f64 - d.wet
+    let out_l = require_output_sample(in_l * dry + yl * d.wet, DEFAULT_OUTPUT_LIMIT)?
+    let out_r = require_output_sample(in_r * dry + yr * d.wet, DEFAULT_OUTPUT_LIMIT)?
+    .Ok(StereoFrame { left: out_l, right: out_r })
+}
+
+/// Processes a stereo buffer through the Schroeder/allpass shimmer diffuser.
+pub fn ShimmerDiffuser.process_buffer(
+    mut d: ShimmerDiffuser,
+    buf: StereoBuffer
+) -> Result<StereoBuffer, GranularError> {
+    let n = buf.len()
+    let left: Vec<f64> = []
+    let right: Vec<f64> = []
+    for i in 0u64..n {
+        let f = d.process_frame(StereoFrame { left: buf.left[i], right: buf.right[i] })?
+        left.push(f.left)
+        right.push(f.right)
+    }
+    .Ok(StereoBuffer {
+        left: left,
+        right: right,
+        sample_rate: buf.sample_rate,
+    })
+}

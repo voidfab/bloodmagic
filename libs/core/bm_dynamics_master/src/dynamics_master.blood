@@ -1,0 +1,1507 @@
+namespace bm_dynamics_master
+
+/// Minimum accepted sample rate in Hz.
+pub const MIN_SAMPLE_RATE: f64 = 1.0e-6f64
+/// Minimum dB floor used for silence and meter clamping.
+pub const MIN_DB_FLOOR: f64 = -120.0f64
+/// Minimum supported dynamics ratio (`>= 1:1`).
+pub const MIN_RATIO: f64 = 1.0f64
+/// Maximum supported lookahead delay in samples for `LookaheadLimiter`.
+pub const MAX_LOOKAHEAD_SAMPLES: u64 = 4096u64
+/// Oversampling factor used by true-peak detection and oversampled clipping.
+pub const OVERSAMPLE_FACTOR: u64 = 4u64
+
+priv const SQRT_HALF: f64 = 0.7071067811865476f64
+priv const EPS_LIN: f64 = 1.0e-12f64
+priv const EPS_ENERGY: f64 = 1.0e-24f64
+priv const RMS_WINDOW_MS: f64 = 5.0f64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_LOWER_E: u8 = 101u8
+
+/// Errors returned by dynamics processing, limiting, crossover, and M/S operations.
+@derive(Copy, Eq, Show)
+pub enum DynamicsError {
+    InvalidSampleRate,
+    NonFiniteInput,
+    InvalidParameter,
+    InvalidRatio,
+    InvalidTimeConstant,
+    InvalidCrossover,
+    InvalidLookahead,
+    BufferMismatch,
+    EmptyBuffer,
+}
+
+/// Returns a stable lowercase string identifier for `err`.
+pub fn DynamicsError.as_str(err: DynamicsError) -> str {
+    match err {
+        .InvalidSampleRate => "invalid_sample_rate",
+        .NonFiniteInput => "non_finite_input",
+        .InvalidParameter => "invalid_parameter",
+        .InvalidRatio => "invalid_ratio",
+        .InvalidTimeConstant => "invalid_time_constant",
+        .InvalidCrossover => "invalid_crossover",
+        .InvalidLookahead => "invalid_lookahead",
+        .BufferMismatch => "buffer_mismatch",
+        .EmptyBuffer => "empty_buffer",
+    }
+}
+
+/// Level detection mode for `Compressor`.
+@derive(Copy, Eq, Show)
+pub enum DetectorMode {
+    Peak,
+    Rms,
+}
+
+/// Transfer-curve direction for `Compressor`.
+@derive(Copy, Eq, Show)
+pub enum DynamicsMode {
+    Compress,
+    Expand,
+}
+
+/// Saturation curve used by `SoftClipper`.
+@derive(Copy, Eq, Show)
+pub enum SoftClipMode {
+    Tanh,
+    Cubic,
+}
+
+priv fn require_finite(v: f64) -> Result<f64, DynamicsError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFiniteInput)
+    }
+    .Ok(v)
+}
+
+priv fn require_sample_rate(sr: f64) -> Result<f64, DynamicsError> {
+    if !std.f64.is_finite(sr) {
+        return .Err(.NonFiniteInput)
+    }
+    if sr <= 0.0f64 || sr < MIN_SAMPLE_RATE {
+        return .Err(.InvalidSampleRate)
+    }
+    .Ok(sr)
+}
+
+priv fn require_positive_ms(ms: f64) -> Result<f64, DynamicsError> {
+    if !std.f64.is_finite(ms) {
+        return .Err(.NonFiniteInput)
+    }
+    if ms <= 0.0f64 {
+        return .Err(.InvalidTimeConstant)
+    }
+    .Ok(ms)
+}
+
+priv fn require_ratio(ratio: f64) -> Result<f64, DynamicsError> {
+    if !std.f64.is_finite(ratio) {
+        return .Err(.NonFiniteInput)
+    }
+    if ratio < MIN_RATIO {
+        return .Err(.InvalidRatio)
+    }
+    .Ok(ratio)
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a >= b { a } else { b }
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a <= b { a } else { b }
+}
+
+priv fn time_coeff(ms: f64, sample_rate: f64) -> f64 {
+    let samples = ms * 0.001f64 * sample_rate
+    if samples <= 0.0f64 {
+        0.0f64
+    } else {
+        std.f64.exp(-1.0f64 / samples)
+    }
+}
+
+/// Converts a decibel value to a linear amplitude ratio.
+pub fn db_to_linear(db: f64) -> Result<f64, DynamicsError> {
+    let x = require_finite(db)?
+    .Ok(std.f64.pow(10.0f64, clamp_f64(x, -240.0f64, 120.0f64) / 20.0f64))
+}
+
+/// Converts a non-negative linear amplitude to decibels, clamped to `MIN_DB_FLOOR`.
+pub fn linear_to_db(lin: f64) -> Result<f64, DynamicsError> {
+    let x = require_finite(lin)?
+    if x < 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    if x <= EPS_LIN {
+        return .Ok(MIN_DB_FLOOR)
+    }
+    .Ok(max_f64(MIN_DB_FLOOR, 20.0f64 * std.f64.log10(x)))
+}
+
+priv fn lin_to_db_unchecked(lin: f64) -> f64 {
+    if !std.f64.is_finite(lin) || lin <= EPS_LIN {
+        return MIN_DB_FLOOR
+    }
+    max_f64(MIN_DB_FLOOR, 20.0f64 * std.f64.log10(lin))
+}
+
+priv fn db_to_lin_unchecked(db: f64) -> f64 {
+    if !std.f64.is_finite(db) {
+        return 0.0f64
+    }
+    std.f64.pow(10.0f64, clamp_f64(db, -240.0f64, 120.0f64) / 20.0f64)
+}
+
+/// Numerically stable hyperbolic tangent bounded strictly within `[-1.0, 1.0]`.
+pub fn tanh_approx(x: f64) -> f64 {
+    if !std.f64.is_finite(x) {
+        if x > 0.0f64 { return 1.0f64 }
+        if x < 0.0f64 { return -1.0f64 }
+        return 0.0f64
+    }
+    if x > 20.0f64 {
+        return 1.0f64
+    }
+    if x < -20.0f64 {
+        return -1.0f64
+    }
+    let ax = std.f64.abs(x)
+    let e = std.f64.exp(-2.0f64 * ax)
+    let m = (1.0f64 - e) / (1.0f64 + e)
+    if x < 0.0f64 { -m } else { m }
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(B_MINUS)
+        let mag = (0i64 - v).to_u64()
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let last_nonzero = 0u64
+    let tmp = frac
+    for idx in 0u64..places {
+        if (tmp % 10u64) != 0u64 {
+            last_nonzero = places - idx
+            break
+        }
+        tmp /= 10u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+}
+
+priv fn push_f64_fmt(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax == 0.0f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    if ax >= 1.0e9f64 || ax < 1.0e-6f64 {
+        let exp = 0i64
+        let mant = ax
+        while mant >= 10.0f64 && exp < 310i64 {
+            mant /= 10.0f64
+            exp += 1i64
+        }
+        while mant < 1.0f64 && exp > -325i64 {
+            mant *= 10.0f64
+            exp -= 1i64
+        }
+        let scaled = std.f64.round(mant * 1.0e6f64).to_u64()
+        let whole = scaled / 1000000u64
+        let frac = scaled % 1000000u64
+        if whole >= 10u64 {
+            whole = 1u64
+            frac = 0u64
+            exp += 1i64
+        }
+        out.push_u64(whole)
+        push_fixed_digits(mut out, frac, 6u64)
+        out.push_byte(B_LOWER_E)
+        push_i64_dec(mut out, exp)
+        return
+    }
+    let scaled = std.f64.round(ax * 1.0e6f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    push_fixed_digits(mut out, frac, 6u64)
+}
+
+priv fn bytes_to_str_safe(out: std.bytes.Bytes) -> str {
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+priv fn validate_stereo_pair(left: Vec<f64>, right: Vec<f64>) -> Result<u64, DynamicsError> {
+    let n = left.len()
+    if n != right.len() {
+        return .Err(.BufferMismatch)
+    }
+    if n == 0u64 {
+        return .Err(.EmptyBuffer)
+    }
+    for i in 0u64..n {
+        if !std.f64.is_finite(left[i]) || !std.f64.is_finite(right[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    .Ok(n)
+}
+
+priv fn zeros_vec(n: u64) -> Vec<f64> {
+    let v: Vec<f64> = []
+    for _i in 0u64..n {
+        v.push(0.0f64)
+    }
+    v
+}
+
+priv fn fill_vec(n: u64, val: f64) -> Vec<f64> {
+    let v: Vec<f64> = []
+    for _i in 0u64..n {
+        v.push(val)
+    }
+    v
+}
+
+/// Pair of equal-length left and right audio channels.
+pub struct StereoBuffer {
+    pub left: Vec<f64>,
+    pub right: Vec<f64>,
+}
+
+/// Constructs a `StereoBuffer` after verifying both channels have equal length.
+pub fn StereoBuffer.new(left: Vec<f64>, right: Vec<f64>) -> Result<StereoBuffer, DynamicsError> {
+    if left.len() != right.len() {
+        return .Err(.BufferMismatch)
+    }
+    let out_l: Vec<f64> = []
+    let out_r: Vec<f64> = []
+    for i in 0u64..left.len() {
+        if !std.f64.is_finite(left[i]) || !std.f64.is_finite(right[i]) {
+            return .Err(.NonFiniteInput)
+        }
+        out_l.push(left[i])
+        out_r.push(right[i])
+    }
+    .Ok(StereoBuffer { left: out_l, right: out_r })
+}
+
+/// Creates a zero-filled `StereoBuffer` of length `len`.
+pub fn StereoBuffer.zeros(len: u64) -> StereoBuffer {
+    StereoBuffer { left: zeros_vec(len), right: zeros_vec(len) }
+}
+
+/// Returns the sample count of `buf`.
+pub fn StereoBuffer.len(buf: StereoBuffer) -> u64 {
+    buf.left.len()
+}
+
+/// Validates that `buf` is non-empty, equal-length, and contains only finite samples.
+pub fn StereoBuffer.validate(buf: StereoBuffer) -> Result<(), DynamicsError> {
+    let n = buf.left.len()
+    if n != buf.right.len() {
+        return .Err(.BufferMismatch)
+    }
+    if n == 0u64 {
+        return .Err(.EmptyBuffer)
+    }
+    for i in 0u64..n {
+        if !std.f64.is_finite(buf.left[i]) || !std.f64.is_finite(buf.right[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    .Ok(())
+}
+
+/// Read-only telemetry snapshot for mastering dynamics processors.
+@derive(Copy)
+pub struct MasterSnapshot {
+    pub gain_reduction_db: f64,
+    pub peak_in_db: f64,
+    pub peak_out_db: f64,
+    pub correlation: f64,
+    pub crest_factor_db: f64,
+}
+
+/// Serializes `s` to deterministic JSON with keys
+/// `gain_reduction_db`, `peak_in_db`, `peak_out_db`, `correlation`, and `crest_factor_db`.
+pub fn MasterSnapshot.snapshot_json(s: MasterSnapshot) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("{\"gain_reduction_db\":")
+    push_f64_fmt(mut out, s.gain_reduction_db)
+    out.push_str(",\"peak_in_db\":")
+    push_f64_fmt(mut out, s.peak_in_db)
+    out.push_str(",\"peak_out_db\":")
+    push_f64_fmt(mut out, s.peak_out_db)
+    out.push_str(",\"correlation\":")
+    push_f64_fmt(mut out, s.correlation)
+    out.push_str(",\"crest_factor_db\":")
+    push_f64_fmt(mut out, s.crest_factor_db)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+/// Running stereo dynamics meter state.
+@derive(Copy)
+pub struct MeterState {
+    pub peak_in_lin: f64,
+    pub peak_out_lin: f64,
+    pub sum_out_sq: f64,
+    pub sum_lr: f64,
+    pub sum_ll: f64,
+    pub sum_rr: f64,
+    pub sample_count: u64,
+    pub max_gr_db: f64,
+}
+
+/// Creates a cleared `MeterState`.
+pub fn MeterState.new() -> MeterState {
+    MeterState {
+        peak_in_lin: 0.0f64,
+        peak_out_lin: 0.0f64,
+        sum_out_sq: 0.0f64,
+        sum_lr: 0.0f64,
+        sum_ll: 0.0f64,
+        sum_rr: 0.0f64,
+        sample_count: 0u64,
+        max_gr_db: 0.0f64,
+    }
+}
+
+/// Resets all accumulated meter statistics to zero.
+pub fn MeterState.reset(mut m: MeterState) {
+    m.peak_in_lin = 0.0f64
+    m.peak_out_lin = 0.0f64
+    m.sum_out_sq = 0.0f64
+    m.sum_lr = 0.0f64
+    m.sum_ll = 0.0f64
+    m.sum_rr = 0.0f64
+    m.sample_count = 0u64
+    m.max_gr_db = 0.0f64
+}
+
+priv fn meter_observe(
+    mut m: MeterState,
+    in_l: f64,
+    in_r: f64,
+    out_l: f64,
+    out_r: f64,
+    gr_db: f64
+) {
+    let pin = max_f64(std.f64.abs(in_l), std.f64.abs(in_r))
+    let pout = max_f64(std.f64.abs(out_l), std.f64.abs(out_r))
+    if pin > m.peak_in_lin {
+        m.peak_in_lin = pin
+    }
+    if pout > m.peak_out_lin {
+        m.peak_out_lin = pout
+    }
+    m.sum_out_sq = m.sum_out_sq + 0.5f64 * (out_l * out_l + out_r * out_r)
+    m.sum_lr = m.sum_lr + out_l * out_r
+    m.sum_ll = m.sum_ll + out_l * out_l
+    m.sum_rr = m.sum_rr + out_r * out_r
+    m.sample_count = m.sample_count + 1u64
+    if gr_db > m.max_gr_db {
+        m.max_gr_db = gr_db
+    }
+}
+
+/// Builds a `MasterSnapshot` from accumulated meter readings.
+pub fn MeterState.snapshot(m: MeterState, current_gr_db: f64) -> MasterSnapshot {
+    let corr = {
+        let denom_sq = m.sum_ll * m.sum_rr
+        if denom_sq <= EPS_ENERGY {
+            0.0f64
+        } else {
+            clamp_f64(m.sum_lr / std.f64.sqrt(denom_sq), -1.0f64, 1.0f64)
+        }
+    }
+    let crest = if m.sample_count == 0u64 {
+        0.0f64
+    } else {
+        let rms = std.f64.sqrt(m.sum_out_sq / m.sample_count.to_f64())
+        if rms <= EPS_LIN || m.peak_out_lin <= EPS_LIN {
+            0.0f64
+        } else {
+            clamp_f64(20.0f64 * std.f64.log10(m.peak_out_lin / rms), 0.0f64, 120.0f64)
+        }
+    }
+    MasterSnapshot {
+        gain_reduction_db: max_f64(0.0f64, current_gr_db),
+        peak_in_db: lin_to_db_unchecked(m.peak_in_lin),
+        peak_out_db: lin_to_db_unchecked(m.peak_out_lin),
+        correlation: corr,
+        crest_factor_db: crest,
+    }
+}
+
+/// Configuration for a soft-knee stereo-linked compressor or downward expander.
+@derive(Copy)
+pub struct CompressorConfig {
+    pub sample_rate: f64,
+    pub threshold_db: f64,
+    pub ratio: f64,
+    pub knee_db: f64,
+    pub attack_ms: f64,
+    pub release_ms: f64,
+    pub makeup_gain_db: f64,
+    pub detector: DetectorMode,
+    pub mode: DynamicsMode,
+}
+
+/// Validates all parameters in `cfg`.
+pub fn CompressorConfig.validate(cfg: CompressorConfig) -> Result<(), DynamicsError> {
+    let _ = require_sample_rate(cfg.sample_rate)?
+    let _ = require_finite(cfg.threshold_db)?
+    let _ = require_ratio(cfg.ratio)?
+    let knee = require_finite(cfg.knee_db)?
+    if knee < 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    let _ = require_positive_ms(cfg.attack_ms)?
+    let _ = require_positive_ms(cfg.release_ms)?
+    let _ = require_finite(cfg.makeup_gain_db)?
+    .Ok(())
+}
+
+/// Constructs a validated `CompressorConfig`.
+pub fn CompressorConfig.new(
+    sample_rate: f64,
+    threshold_db: f64,
+    ratio: f64,
+    knee_db: f64,
+    attack_ms: f64,
+    release_ms: f64,
+    makeup_gain_db: f64,
+    detector: DetectorMode,
+    mode: DynamicsMode
+) -> Result<CompressorConfig, DynamicsError> {
+    let cfg = CompressorConfig {
+        sample_rate: sample_rate,
+        threshold_db: threshold_db,
+        ratio: ratio,
+        knee_db: knee_db,
+        attack_ms: attack_ms,
+        release_ms: release_ms,
+        makeup_gain_db: makeup_gain_db,
+        detector: detector,
+        mode: mode,
+    }
+    cfg.validate()?
+    .Ok(cfg)
+}
+
+priv fn compute_static_gain_db(cfg: CompressorConfig, input_db: f64) -> f64 {
+    let d = input_db - cfg.threshold_db
+    let w = cfg.knee_db
+    let half_w = 0.5f64 * w
+    let raw = match cfg.mode {
+        .Compress => {
+            let slope = (1.0f64 / cfg.ratio) - 1.0f64
+            if w <= 0.0f64 {
+                if d <= 0.0f64 { 0.0f64 } else { slope * d }
+            } else if d <= -half_w {
+                0.0f64
+            } else if d >= half_w {
+                slope * d
+            } else {
+                let t = d + half_w
+                slope * (t * t) / (2.0f64 * w)
+            }
+        }
+        .Expand => {
+            let slope = cfg.ratio - 1.0f64
+            if w <= 0.0f64 {
+                if d >= 0.0f64 { 0.0f64 } else { slope * d }
+            } else if d >= half_w {
+                0.0f64
+            } else if d <= -half_w {
+                slope * d
+            } else {
+                let t = d - half_w
+                -slope * (t * t) / (2.0f64 * w)
+            }
+        }
+    }
+    clamp_f64(raw, MIN_DB_FLOOR, 0.0f64)
+}
+
+/// Evaluates the static soft-knee gain reduction in dB (`<= 0.0`) for `input_db`.
+pub fn CompressorConfig.static_gain_db(
+    cfg: CompressorConfig,
+    input_db: f64
+) -> Result<f64, DynamicsError> {
+    cfg.validate()?
+    let x = require_finite(input_db)?
+    .Ok(compute_static_gain_db(cfg, x))
+}
+
+/// Soft-knee stereo-linked compressor/expander processor.
+pub struct Compressor {
+    pub cfg: CompressorConfig,
+    attack_coeff: f64,
+    release_coeff: f64,
+    rms_coeff: f64,
+    makeup_lin: f64,
+    env_db: f64,
+    rms_sq: f64,
+    pub last_gain_reduction_db: f64,
+    pub meter: MeterState,
+}
+
+/// Constructs a validated `Compressor` with zeroed envelope and meter state.
+pub fn Compressor.new(cfg: CompressorConfig) -> Result<Compressor, DynamicsError> {
+    cfg.validate()?
+    .Ok(Compressor {
+        cfg: cfg,
+        attack_coeff: time_coeff(cfg.attack_ms, cfg.sample_rate),
+        release_coeff: time_coeff(cfg.release_ms, cfg.sample_rate),
+        rms_coeff: time_coeff(RMS_WINDOW_MS, cfg.sample_rate),
+        makeup_lin: db_to_lin_unchecked(cfg.makeup_gain_db),
+        env_db: 0.0f64,
+        rms_sq: 0.0f64,
+        last_gain_reduction_db: 0.0f64,
+        meter: MeterState.new(),
+    })
+}
+
+/// Resets envelope, detector, and meter state to initial values.
+pub fn Compressor.reset(mut c: Compressor) {
+    c.env_db = 0.0f64
+    c.rms_sq = 0.0f64
+    c.last_gain_reduction_db = 0.0f64
+    c.meter.reset()
+}
+
+/// Processes one stereo sample pair with stereo-linked gain detection.
+pub fn Compressor.process_sample(
+    mut c: Compressor,
+    left: f64,
+    right: f64
+) -> Result<(f64, f64), DynamicsError> {
+    let l = require_finite(left)?
+    let r = require_finite(right)?
+    let det_lin = match c.cfg.detector {
+        .Peak => max_f64(std.f64.abs(l), std.f64.abs(r)),
+        .Rms => {
+            let sq = 0.5f64 * (l * l + r * r)
+            c.rms_sq = c.rms_coeff * c.rms_sq + (1.0f64 - c.rms_coeff) * sq
+            std.f64.sqrt(max_f64(0.0f64, c.rms_sq))
+        }
+    }
+    let det_db = lin_to_db_unchecked(det_lin)
+    let target_gr_db = compute_static_gain_db(c.cfg, det_db)
+    let coeff = if target_gr_db < c.env_db {
+        c.attack_coeff
+    } else {
+        c.release_coeff
+    }
+    c.env_db = clamp_f64(
+        coeff * c.env_db + (1.0f64 - coeff) * target_gr_db,
+        MIN_DB_FLOOR,
+        0.0f64
+    )
+    let gr_pos_db = max_f64(0.0f64, -c.env_db)
+    c.last_gain_reduction_db = gr_pos_db
+    let gain = db_to_lin_unchecked(c.env_db) * c.makeup_lin
+    let out_l = l * gain
+    let out_r = r * gain
+    meter_observe(mut c.meter, l, r, out_l, out_r, gr_pos_db)
+    .Ok((out_l, out_r))
+}
+
+/// Processes equal-length stereo buffers through `c`.
+pub fn Compressor.process_buffer(
+    mut c: Compressor,
+    left: Vec<f64>,
+    right: Vec<f64>
+) -> Result<StereoBuffer, DynamicsError> {
+    let n = validate_stereo_pair(left, right)?
+    let out_l: Vec<f64> = []
+    let out_r: Vec<f64> = []
+    for i in 0u64..n {
+        let pair = c.process_sample(left[i], right[i])?
+        out_l.push(pair.0)
+        out_r.push(pair.1)
+    }
+    .Ok(StereoBuffer { left: out_l, right: out_r })
+}
+
+/// Returns the most recent applied gain reduction in dB (`>= 0.0`).
+pub fn Compressor.gain_reduction_db(c: Compressor) -> f64 {
+    c.last_gain_reduction_db
+}
+
+/// Returns a `MasterSnapshot` of the compressor meters and current gain reduction.
+pub fn Compressor.snapshot(c: Compressor) -> MasterSnapshot {
+    c.meter.snapshot(c.last_gain_reduction_db)
+}
+
+/// Serializes the compressor meter snapshot as deterministic JSON.
+pub fn Compressor.snapshot_json(c: Compressor) -> str {
+    c.snapshot().snapshot_json()
+}
+
+priv fn catmull_rom(s0: f64, s1: f64, s2: f64, s3: f64, t: f64) -> f64 {
+    let t2 = t * t
+    let t3 = t2 * t
+    let c0 = 2.0f64 * s1
+    let c1 = (s2 - s0) * t
+    let c2 = (2.0f64 * s0 - 5.0f64 * s1 + 4.0f64 * s2 - s3) * t2
+    let c3 = (-s0 + 3.0f64 * s1 - 3.0f64 * s2 + s3) * t3
+    0.5f64 * (c0 + c1 + c2 + c3)
+}
+
+priv fn stencil_true_peak_4x(s0: f64, s1: f64, s2: f64, s3: f64) -> f64 {
+    let p = max_f64(std.f64.abs(s1), std.f64.abs(s2))
+    let p1 = std.f64.abs(catmull_rom(s0, s1, s2, s3, 0.25f64))
+    let p2 = std.f64.abs(catmull_rom(s0, s1, s2, s3, 0.5f64))
+    let p3 = std.f64.abs(catmull_rom(s0, s1, s2, s3, 0.75f64))
+    max_f64(max_f64(p, p1), max_f64(p2, p3))
+}
+
+/// Computes the 4x oversampled Catmull-Rom true peak (linear magnitude) of stereo buffers.
+pub fn true_peak_4x(left: Vec<f64>, right: Vec<f64>) -> Result<f64, DynamicsError> {
+    let n = validate_stereo_pair(left, right)?
+    let peak = 0.0f64
+    let l0 = 0.0f64
+    let l1 = 0.0f64
+    let l2 = 0.0f64
+    let r0 = 0.0f64
+    let r1 = 0.0f64
+    let r2 = 0.0f64
+    for i in 0u64..n {
+        let l3 = left[i]
+        let r3 = right[i]
+        let pl = max_f64(std.f64.abs(l3), stencil_true_peak_4x(l0, l1, l2, l3))
+        let pr = max_f64(std.f64.abs(r3), stencil_true_peak_4x(r0, r1, r2, r3))
+        let cur = max_f64(pl, pr)
+        if cur > peak {
+            peak = cur
+        }
+        l0 = l1
+        l1 = l2
+        l2 = l3
+        r0 = r1
+        r1 = r2
+        r2 = r3
+    }
+    let tail_l = max_f64(
+        stencil_true_peak_4x(l0, l1, l2, 0.0f64),
+        stencil_true_peak_4x(l1, l2, 0.0f64, 0.0f64)
+    )
+    let tail_r = max_f64(
+        stencil_true_peak_4x(r0, r1, r2, 0.0f64),
+        stencil_true_peak_4x(r1, r2, 0.0f64, 0.0f64)
+    )
+    .Ok(max_f64(peak, max_f64(tail_l, tail_r)))
+}
+
+/// Lookahead brickwall true-peak limiter with 4x oversampled inter-sample peak detection.
+pub struct LookaheadLimiter {
+    pub sample_rate: f64,
+    pub ceiling_db: f64,
+    pub lookahead_ms: f64,
+    pub release_ms: f64,
+    ceiling_lin: f64,
+    delay_len: u64,
+    attack_coeff: f64,
+    release_coeff: f64,
+    delay_l: Vec<f64>,
+    delay_r: Vec<f64>,
+    req_gain: Vec<f64>,
+    write_pos: u64,
+    hist_l0: f64,
+    hist_l1: f64,
+    hist_l2: f64,
+    hist_r0: f64,
+    hist_r1: f64,
+    hist_r2: f64,
+    out_l0: f64,
+    out_l1: f64,
+    out_l2: f64,
+    out_r0: f64,
+    out_r1: f64,
+    out_r2: f64,
+    env_gain: f64,
+    pub last_gain_reduction_db: f64,
+    pub meter: MeterState,
+}
+
+/// Constructs a validated `LookaheadLimiter`.
+/// Enforces a minimum internal lookahead of 4 samples so the 4-tap oversampled
+/// peak detector always sees upcoming inter-sample peaks before output.
+pub fn LookaheadLimiter.new(
+    sample_rate: f64,
+    ceiling_db: f64,
+    lookahead_ms: f64,
+    release_ms: f64
+) -> Result<LookaheadLimiter, DynamicsError> {
+    let sr = require_sample_rate(sample_rate)?
+    let ceil_db = require_finite(ceiling_db)?
+    let la_ms = require_positive_ms(lookahead_ms)?
+    let rel_ms = require_positive_ms(release_ms)?
+    let raw_delay = std.f64.round(la_ms * 0.001f64 * sr).to_u64()
+    if raw_delay > MAX_LOOKAHEAD_SAMPLES {
+        return .Err(.InvalidLookahead)
+    }
+    let delay_len = if raw_delay < 4u64 { 4u64 } else { raw_delay }
+    let attack_ms = max_f64(0.05f64, la_ms * 0.5f64)
+    .Ok(LookaheadLimiter {
+        sample_rate: sr,
+        ceiling_db: ceil_db,
+        lookahead_ms: la_ms,
+        release_ms: rel_ms,
+        ceiling_lin: db_to_lin_unchecked(ceil_db),
+        delay_len: delay_len,
+        attack_coeff: time_coeff(attack_ms, sr),
+        release_coeff: time_coeff(rel_ms, sr),
+        delay_l: zeros_vec(delay_len),
+        delay_r: zeros_vec(delay_len),
+        req_gain: fill_vec(delay_len, 1.0f64),
+        write_pos: 0u64,
+        hist_l0: 0.0f64,
+        hist_l1: 0.0f64,
+        hist_l2: 0.0f64,
+        hist_r0: 0.0f64,
+        hist_r1: 0.0f64,
+        hist_r2: 0.0f64,
+        out_l0: 0.0f64,
+        out_l1: 0.0f64,
+        out_l2: 0.0f64,
+        out_r0: 0.0f64,
+        out_r1: 0.0f64,
+        out_r2: 0.0f64,
+        env_gain: 1.0f64,
+        last_gain_reduction_db: 0.0f64,
+        meter: MeterState.new(),
+    })
+}
+
+/// Returns the lookahead delay length in samples.
+pub fn LookaheadLimiter.latency_samples(lim: LookaheadLimiter) -> u64 {
+    lim.delay_len
+}
+
+/// Resets delay lines, history, envelope, and meter state.
+pub fn LookaheadLimiter.reset(mut lim: LookaheadLimiter) {
+    for i in 0u64..lim.delay_len {
+        lim.delay_l[i] = 0.0f64
+        lim.delay_r[i] = 0.0f64
+        lim.req_gain[i] = 1.0f64
+    }
+    lim.write_pos = 0u64
+    lim.hist_l0 = 0.0f64
+    lim.hist_l1 = 0.0f64
+    lim.hist_l2 = 0.0f64
+    lim.hist_r0 = 0.0f64
+    lim.hist_r1 = 0.0f64
+    lim.hist_r2 = 0.0f64
+    lim.out_l0 = 0.0f64
+    lim.out_l1 = 0.0f64
+    lim.out_l2 = 0.0f64
+    lim.out_r0 = 0.0f64
+    lim.out_r1 = 0.0f64
+    lim.out_r2 = 0.0f64
+    lim.env_gain = 1.0f64
+    lim.last_gain_reduction_db = 0.0f64
+    lim.meter.reset()
+}
+
+/// Processes one stereo sample pair with 4x true-peak lookahead limiting.
+/// Guarantees both sample peaks and 4x Catmull-Rom inter-sample peaks stay `<= ceiling_db`.
+pub fn LookaheadLimiter.process_sample(
+    mut lim: LookaheadLimiter,
+    left: f64,
+    right: f64
+) -> Result<(f64, f64), DynamicsError> {
+    let l = require_finite(left)?
+    let r = require_finite(right)?
+    let idx = lim.write_pos
+    let dl = lim.delay_l[idx]
+    let dr = lim.delay_r[idx]
+
+    let tp_l = max_f64(
+        std.f64.abs(l),
+        stencil_true_peak_4x(lim.hist_l0, lim.hist_l1, lim.hist_l2, l)
+    )
+    let tp_r = max_f64(
+        std.f64.abs(r),
+        stencil_true_peak_4x(lim.hist_r0, lim.hist_r1, lim.hist_r2, r)
+    )
+    let tp = max_f64(tp_l, tp_r)
+    let req = if tp > lim.ceiling_lin && tp > 0.0f64 {
+        lim.ceiling_lin / tp
+    } else {
+        1.0f64
+    }
+
+    lim.hist_l0 = lim.hist_l1
+    lim.hist_l1 = lim.hist_l2
+    lim.hist_l2 = l
+    lim.hist_r0 = lim.hist_r1
+    lim.hist_r1 = lim.hist_r2
+    lim.hist_r2 = r
+
+    lim.delay_l[idx] = l
+    lim.delay_r[idx] = r
+    lim.req_gain[idx] = req
+    lim.write_pos = (idx + 1u64) % lim.delay_len
+
+    let min_req = 1.0f64
+    for i in 0u64..lim.delay_len {
+        let g = lim.req_gain[i]
+        if g < min_req {
+            min_req = g
+        }
+    }
+
+    if min_req < lim.env_gain {
+        lim.env_gain = lim.attack_coeff * lim.env_gain + (1.0f64 - lim.attack_coeff) * min_req
+    } else {
+        lim.env_gain = lim.release_coeff * lim.env_gain + (1.0f64 - lim.release_coeff) * min_req
+    }
+    if min_req < lim.env_gain {
+        lim.env_gain = min_req
+    }
+    lim.env_gain = clamp_f64(lim.env_gain, 0.0f64, 1.0f64)
+
+    let out_l = dl * lim.env_gain
+    let out_r = dr * lim.env_gain
+    let out_tp = max_f64(
+        max_f64(std.f64.abs(out_l), std.f64.abs(out_r)),
+        max_f64(
+            stencil_true_peak_4x(lim.out_l0, lim.out_l1, lim.out_l2, out_l),
+            stencil_true_peak_4x(lim.out_r0, lim.out_r1, lim.out_r2, out_r)
+        )
+    )
+    let applied_gain = lim.env_gain
+    if out_tp > lim.ceiling_lin && out_tp > 0.0f64 {
+        let trim = lim.ceiling_lin / out_tp
+        out_l = out_l * trim
+        out_r = out_r * trim
+        applied_gain = applied_gain * trim
+        lim.env_gain = min_f64(lim.env_gain, applied_gain)
+    }
+    lim.out_l0 = lim.out_l1
+    lim.out_l1 = lim.out_l2
+    lim.out_l2 = out_l
+    lim.out_r0 = lim.out_r1
+    lim.out_r1 = lim.out_r2
+    lim.out_r2 = out_r
+
+    let gr_db = if applied_gain >= 1.0f64 {
+        0.0f64
+    } else {
+        max_f64(0.0f64, -lin_to_db_unchecked(applied_gain))
+    }
+    lim.last_gain_reduction_db = gr_db
+    meter_observe(mut lim.meter, l, r, out_l, out_r, gr_db)
+    .Ok((out_l, out_r))
+}
+
+/// Processes equal-length stereo buffers through `lim`.
+pub fn LookaheadLimiter.process_buffer(
+    mut lim: LookaheadLimiter,
+    left: Vec<f64>,
+    right: Vec<f64>
+) -> Result<StereoBuffer, DynamicsError> {
+    let n = validate_stereo_pair(left, right)?
+    let out_l: Vec<f64> = []
+    let out_r: Vec<f64> = []
+    for i in 0u64..n {
+        let pair = lim.process_sample(left[i], right[i])?
+        out_l.push(pair.0)
+        out_r.push(pair.1)
+    }
+    .Ok(StereoBuffer { left: out_l, right: out_r })
+}
+
+/// Returns the most recent applied gain reduction in dB (`>= 0.0`).
+pub fn LookaheadLimiter.gain_reduction_db(lim: LookaheadLimiter) -> f64 {
+    lim.last_gain_reduction_db
+}
+
+/// Returns a `MasterSnapshot` of the limiter meters and current gain reduction.
+pub fn LookaheadLimiter.snapshot(lim: LookaheadLimiter) -> MasterSnapshot {
+    lim.meter.snapshot(lim.last_gain_reduction_db)
+}
+
+/// Serializes the limiter meter snapshot as deterministic JSON.
+pub fn LookaheadLimiter.snapshot_json(lim: LookaheadLimiter) -> str {
+    lim.snapshot().snapshot_json()
+}
+
+@derive(Copy)
+priv struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+priv fn biquad_reset(mut bq: Biquad) {
+    bq.z1 = 0.0f64
+    bq.z2 = 0.0f64
+}
+
+priv fn biquad_tick(mut bq: Biquad, x: f64) -> f64 {
+    let y = bq.b0 * x + bq.z1
+    bq.z1 = bq.b1 * x - bq.a1 * y + bq.z2
+    bq.z2 = bq.b2 * x - bq.a2 * y
+    y
+}
+
+priv fn butterworth_lp(freq_hz: f64, sample_rate: f64) -> Biquad {
+    let w0 = std.f64.TAU * freq_hz / sample_rate
+    let cos_w = std.f64.cos(w0)
+    let sin_w = std.f64.sin(w0)
+    let alpha = sin_w / (2.0f64 * SQRT_HALF)
+    let a0 = 1.0f64 + alpha
+    let b1 = 1.0f64 - cos_w
+    let b0 = 0.5f64 * b1
+    Biquad {
+        b0: b0 / a0,
+        b1: b1 / a0,
+        b2: b0 / a0,
+        a1: (-2.0f64 * cos_w) / a0,
+        a2: (1.0f64 - alpha) / a0,
+        z1: 0.0f64,
+        z2: 0.0f64,
+    }
+}
+
+priv fn butterworth_hp(freq_hz: f64, sample_rate: f64) -> Biquad {
+    let w0 = std.f64.TAU * freq_hz / sample_rate
+    let cos_w = std.f64.cos(w0)
+    let sin_w = std.f64.sin(w0)
+    let alpha = sin_w / (2.0f64 * SQRT_HALF)
+    let a0 = 1.0f64 + alpha
+    let b0 = 0.5f64 * (1.0f64 + cos_w)
+    let b1 = -(1.0f64 + cos_w)
+    Biquad {
+        b0: b0 / a0,
+        b1: b1 / a0,
+        b2: b0 / a0,
+        a1: (-2.0f64 * cos_w) / a0,
+        a2: (1.0f64 - alpha) / a0,
+        z1: 0.0f64,
+        z2: 0.0f64,
+    }
+}
+
+priv fn butterworth_ap(freq_hz: f64, sample_rate: f64) -> Biquad {
+    let w0 = std.f64.TAU * freq_hz / sample_rate
+    let cos_w = std.f64.cos(w0)
+    let sin_w = std.f64.sin(w0)
+    let alpha = sin_w / (2.0f64 * SQRT_HALF)
+    let a0 = 1.0f64 + alpha
+    Biquad {
+        b0: (1.0f64 - alpha) / a0,
+        b1: (-2.0f64 * cos_w) / a0,
+        b2: (1.0f64 + alpha) / a0,
+        a1: (-2.0f64 * cos_w) / a0,
+        a2: (1.0f64 - alpha) / a0,
+        z1: 0.0f64,
+        z2: 0.0f64,
+    }
+}
+
+/// Phase-coherent 3-band Linkwitz-Riley 4th-order (LR4) crossover filter bank.
+/// Low band is phase-aligned with `mid + high` via a 2nd-order Butterworth allpass at `f_hi`,
+/// so `low + mid + high` sums to exact unity magnitude across the entire spectrum.
+pub struct Lr4Crossover3 {
+    pub sample_rate: f64,
+    pub f_lo_hz: f64,
+    pub f_hi_hz: f64,
+    lp_lo_1_l: Biquad,
+    lp_lo_2_l: Biquad,
+    hp_lo_1_l: Biquad,
+    hp_lo_2_l: Biquad,
+    ap_hi_l: Biquad,
+    lp_hi_1_l: Biquad,
+    lp_hi_2_l: Biquad,
+    hp_hi_1_l: Biquad,
+    hp_hi_2_l: Biquad,
+    lp_lo_1_r: Biquad,
+    lp_lo_2_r: Biquad,
+    hp_lo_1_r: Biquad,
+    hp_lo_2_r: Biquad,
+    ap_hi_r: Biquad,
+    lp_hi_1_r: Biquad,
+    lp_hi_2_r: Biquad,
+    hp_hi_1_r: Biquad,
+    hp_hi_2_r: Biquad,
+}
+
+/// Constructs a validated 3-band LR4 crossover with `0 < f_lo_hz < f_hi_hz < sample_rate / 2`.
+pub fn Lr4Crossover3.new(
+    sample_rate: f64,
+    f_lo_hz: f64,
+    f_hi_hz: f64
+) -> Result<Lr4Crossover3, DynamicsError> {
+    let sr = require_sample_rate(sample_rate)?
+    let flo = require_finite(f_lo_hz)?
+    let fhi = require_finite(f_hi_hz)?
+    let nyquist = 0.5f64 * sr
+    if flo <= 0.0f64 || fhi <= 0.0f64 || flo >= fhi || flo >= nyquist || fhi >= nyquist {
+        return .Err(.InvalidCrossover)
+    }
+    .Ok(Lr4Crossover3 {
+        sample_rate: sr,
+        f_lo_hz: flo,
+        f_hi_hz: fhi,
+        lp_lo_1_l: butterworth_lp(flo, sr),
+        lp_lo_2_l: butterworth_lp(flo, sr),
+        hp_lo_1_l: butterworth_hp(flo, sr),
+        hp_lo_2_l: butterworth_hp(flo, sr),
+        ap_hi_l: butterworth_ap(fhi, sr),
+        lp_hi_1_l: butterworth_lp(fhi, sr),
+        lp_hi_2_l: butterworth_lp(fhi, sr),
+        hp_hi_1_l: butterworth_hp(fhi, sr),
+        hp_hi_2_l: butterworth_hp(fhi, sr),
+        lp_lo_1_r: butterworth_lp(flo, sr),
+        lp_lo_2_r: butterworth_lp(flo, sr),
+        hp_lo_1_r: butterworth_hp(flo, sr),
+        hp_lo_2_r: butterworth_hp(flo, sr),
+        ap_hi_r: butterworth_ap(fhi, sr),
+        lp_hi_1_r: butterworth_lp(fhi, sr),
+        lp_hi_2_r: butterworth_lp(fhi, sr),
+        hp_hi_1_r: butterworth_hp(fhi, sr),
+        hp_hi_2_r: butterworth_hp(fhi, sr),
+    })
+}
+
+/// Clears all biquad filter delay states.
+pub fn Lr4Crossover3.reset(mut xo: Lr4Crossover3) {
+    biquad_reset(mut xo.lp_lo_1_l)
+    biquad_reset(mut xo.lp_lo_2_l)
+    biquad_reset(mut xo.hp_lo_1_l)
+    biquad_reset(mut xo.hp_lo_2_l)
+    biquad_reset(mut xo.ap_hi_l)
+    biquad_reset(mut xo.lp_hi_1_l)
+    biquad_reset(mut xo.lp_hi_2_l)
+    biquad_reset(mut xo.hp_hi_1_l)
+    biquad_reset(mut xo.hp_hi_2_l)
+    biquad_reset(mut xo.lp_lo_1_r)
+    biquad_reset(mut xo.lp_lo_2_r)
+    biquad_reset(mut xo.hp_lo_1_r)
+    biquad_reset(mut xo.hp_lo_2_r)
+    biquad_reset(mut xo.ap_hi_r)
+    biquad_reset(mut xo.lp_hi_1_r)
+    biquad_reset(mut xo.lp_hi_2_r)
+    biquad_reset(mut xo.hp_hi_1_r)
+    biquad_reset(mut xo.hp_hi_2_r)
+}
+
+/// Splits one stereo sample pair into `(low_l, low_r, mid_l, mid_r, high_l, high_r)`.
+pub fn Lr4Crossover3.split_sample(
+    mut xo: Lr4Crossover3,
+    left: f64,
+    right: f64
+) -> Result<(f64, f64, f64, f64, f64, f64), DynamicsError> {
+    let l = require_finite(left)?
+    let r = require_finite(right)?
+    let lo_raw_l = biquad_tick(mut xo.lp_lo_2_l, biquad_tick(mut xo.lp_lo_1_l, l))
+    let lo_l = biquad_tick(mut xo.ap_hi_l, lo_raw_l)
+    let rem_l = biquad_tick(mut xo.hp_lo_2_l, biquad_tick(mut xo.hp_lo_1_l, l))
+    let mid_l = biquad_tick(mut xo.lp_hi_2_l, biquad_tick(mut xo.lp_hi_1_l, rem_l))
+    let hi_l = biquad_tick(mut xo.hp_hi_2_l, biquad_tick(mut xo.hp_hi_1_l, rem_l))
+
+    let lo_raw_r = biquad_tick(mut xo.lp_lo_2_r, biquad_tick(mut xo.lp_lo_1_r, r))
+    let lo_r = biquad_tick(mut xo.ap_hi_r, lo_raw_r)
+    let rem_r = biquad_tick(mut xo.hp_lo_2_r, biquad_tick(mut xo.hp_lo_1_r, r))
+    let mid_r = biquad_tick(mut xo.lp_hi_2_r, biquad_tick(mut xo.lp_hi_1_r, rem_r))
+    let hi_r = biquad_tick(mut xo.hp_hi_2_r, biquad_tick(mut xo.hp_hi_1_r, rem_r))
+    .Ok((lo_l, lo_r, mid_l, mid_r, hi_l, hi_r))
+}
+
+/// 3-band LR4 crossover multiband mastering compressor with independent per-band dynamics.
+pub struct MultibandMaster {
+    pub crossover: Lr4Crossover3,
+    pub low_band: Compressor,
+    pub mid_band: Compressor,
+    pub high_band: Compressor,
+    pub meter: MeterState,
+}
+
+/// Constructs a validated `MultibandMaster`.
+/// All three band configs must share the same `sample_rate`.
+pub fn MultibandMaster.new(
+    sample_rate: f64,
+    f_lo_hz: f64,
+    f_hi_hz: f64,
+    low_cfg: CompressorConfig,
+    mid_cfg: CompressorConfig,
+    high_cfg: CompressorConfig
+) -> Result<MultibandMaster, DynamicsError> {
+    let xo = Lr4Crossover3.new(sample_rate, f_lo_hz, f_hi_hz)?
+    let low_band = Compressor.new(low_cfg)?
+    let mid_band = Compressor.new(mid_cfg)?
+    let high_band = Compressor.new(high_cfg)?
+    if low_cfg.sample_rate != xo.sample_rate
+        || mid_cfg.sample_rate != xo.sample_rate
+        || high_cfg.sample_rate != xo.sample_rate
+    {
+        return .Err(.InvalidSampleRate)
+    }
+    .Ok(MultibandMaster {
+        crossover: xo,
+        low_band: low_band,
+        mid_band: mid_band,
+        high_band: high_band,
+        meter: MeterState.new(),
+    })
+}
+
+/// Resets crossover filters, all three band compressors, and master meters.
+pub fn MultibandMaster.reset(mut mb: MultibandMaster) {
+    mb.crossover.reset()
+    mb.low_band.reset()
+    mb.mid_band.reset()
+    mb.high_band.reset()
+    mb.meter.reset()
+}
+
+/// Processes one stereo sample pair across low, mid, and high LR4 bands and sums the result.
+pub fn MultibandMaster.process_sample(
+    mut mb: MultibandMaster,
+    left: f64,
+    right: f64
+) -> Result<(f64, f64), DynamicsError> {
+    let bands = mb.crossover.split_sample(left, right)?
+    let lo_out = mb.low_band.process_sample(bands.0, bands.1)?
+    let mid_out = mb.mid_band.process_sample(bands.2, bands.3)?
+    let hi_out = mb.high_band.process_sample(bands.4, bands.5)?
+    let out_l = lo_out.0 + mid_out.0 + hi_out.0
+    let out_r = lo_out.1 + mid_out.1 + hi_out.1
+    let gr_max = max_f64(
+        max_f64(mb.low_band.last_gain_reduction_db, mb.mid_band.last_gain_reduction_db),
+        mb.high_band.last_gain_reduction_db
+    )
+    meter_observe(mut mb.meter, left, right, out_l, out_r, gr_max)
+    .Ok((out_l, out_r))
+}
+
+/// Processes equal-length stereo buffers through `mb`.
+pub fn MultibandMaster.process_buffer(
+    mut mb: MultibandMaster,
+    left: Vec<f64>,
+    right: Vec<f64>
+) -> Result<StereoBuffer, DynamicsError> {
+    let n = validate_stereo_pair(left, right)?
+    let out_l: Vec<f64> = []
+    let out_r: Vec<f64> = []
+    for i in 0u64..n {
+        let pair = mb.process_sample(left[i], right[i])?
+        out_l.push(pair.0)
+        out_r.push(pair.1)
+    }
+    .Ok(StereoBuffer { left: out_l, right: out_r })
+}
+
+/// Returns the most recent `(low, mid, high)` gain reductions in dB (`>= 0.0`).
+pub fn MultibandMaster.band_gain_reduction_db(mb: MultibandMaster) -> (f64, f64, f64) {
+    (
+        mb.low_band.last_gain_reduction_db,
+        mb.mid_band.last_gain_reduction_db,
+        mb.high_band.last_gain_reduction_db
+    )
+}
+
+/// Returns a `MasterSnapshot` summarizing master peak, correlation, crest factor, and max band GR.
+pub fn MultibandMaster.snapshot(mb: MultibandMaster) -> MasterSnapshot {
+    let gr_max = max_f64(
+        max_f64(mb.low_band.last_gain_reduction_db, mb.mid_band.last_gain_reduction_db),
+        mb.high_band.last_gain_reduction_db
+    )
+    mb.meter.snapshot(gr_max)
+}
+
+/// Serializes the multiband master snapshot as deterministic JSON.
+pub fn MultibandMaster.snapshot_json(mb: MultibandMaster) -> str {
+    mb.snapshot().snapshot_json()
+}
+
+/// Encodes one stereo `(left, right)` sample into Mid/Side `(mid, side)`.
+pub fn ms_encode_sample(left: f64, right: f64) -> Result<(f64, f64), DynamicsError> {
+    let l = require_finite(left)?
+    let r = require_finite(right)?
+    .Ok((0.5f64 * (l + r), 0.5f64 * (l - r)))
+}
+
+/// Decodes one Mid/Side `(mid, side)` sample back to stereo `(left, right)`.
+pub fn ms_decode_sample(mid: f64, side: f64) -> Result<(f64, f64), DynamicsError> {
+    let m = require_finite(mid)?
+    let s = require_finite(side)?
+    .Ok((m + s, m - s))
+}
+
+/// Encodes equal-length stereo buffers into Mid/Side (`left = mid`, `right = side`).
+pub fn ms_encode_buffer(left: Vec<f64>, right: Vec<f64>) -> Result<StereoBuffer, DynamicsError> {
+    let n = validate_stereo_pair(left, right)?
+    let mid: Vec<f64> = []
+    let side: Vec<f64> = []
+    for i in 0u64..n {
+        mid.push(0.5f64 * (left[i] + right[i]))
+        side.push(0.5f64 * (left[i] - right[i]))
+    }
+    .Ok(StereoBuffer { left: mid, right: side })
+}
+
+/// Decodes equal-length Mid/Side buffers back into stereo `(left, right)`.
+pub fn ms_decode_buffer(mid: Vec<f64>, side: Vec<f64>) -> Result<StereoBuffer, DynamicsError> {
+    let n = validate_stereo_pair(mid, side)?
+    let left: Vec<f64> = []
+    let right: Vec<f64> = []
+    for i in 0u64..n {
+        left.push(mid[i] + side[i])
+        right.push(mid[i] - side[i])
+    }
+    .Ok(StereoBuffer { left: left, right: right })
+}
+
+/// Applies Mid/Side stereo width scaling (`0.0` = mono, `1.0` = unchanged, `> 1.0` = wider).
+pub fn apply_stereo_width(
+    left: Vec<f64>,
+    right: Vec<f64>,
+    width: f64
+) -> Result<StereoBuffer, DynamicsError> {
+    let w = require_finite(width)?
+    if w < 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    let n = validate_stereo_pair(left, right)?
+    let out_l: Vec<f64> = []
+    let out_r: Vec<f64> = []
+    for i in 0u64..n {
+        let m = 0.5f64 * (left[i] + right[i])
+        let s = 0.5f64 * (left[i] - right[i]) * w
+        out_l.push(m + s)
+        out_r.push(m - s)
+    }
+    .Ok(StereoBuffer { left: out_l, right: out_r })
+}
+
+/// Computes the Pearson phase correlation meter value in `[-1.0, 1.0]`.
+/// Returns `+1.0` for identical mono channels, `-1.0` for polarity-inverted mono,
+/// and `0.0` for silence or orthogonal signals.
+pub fn stereo_correlation(left: Vec<f64>, right: Vec<f64>) -> Result<f64, DynamicsError> {
+    let n = validate_stereo_pair(left, right)?
+    let sum_lr = 0.0f64
+    let sum_ll = 0.0f64
+    let sum_rr = 0.0f64
+    for i in 0u64..n {
+        let l = left[i]
+        let r = right[i]
+        sum_lr = sum_lr + l * r
+        sum_ll = sum_ll + l * l
+        sum_rr = sum_rr + r * r
+    }
+    let denom_sq = sum_ll * sum_rr
+    if denom_sq <= EPS_ENERGY {
+        return .Ok(0.0f64)
+    }
+    .Ok(clamp_f64(sum_lr / std.f64.sqrt(denom_sq), -1.0f64, 1.0f64))
+}
+
+priv fn sat_cubic(u: f64) -> f64 {
+    if u <= -1.5f64 {
+        return -1.0f64
+    }
+    if u >= 1.5f64 {
+        return 1.0f64
+    }
+    u - (4.0f64 / 27.0f64) * u * u * u
+}
+
+/// Gentle analog-style soft clipper (`tanh` or C1 cubic) with optional 4x oversampling.
+pub struct SoftClipper {
+    pub mode: SoftClipMode,
+    pub drive: f64,
+    pub ceiling: f64,
+    pub oversample_4x: bool,
+    pub meter: MeterState,
+}
+
+/// Constructs a validated `SoftClipper`.
+pub fn SoftClipper.new(
+    mode: SoftClipMode,
+    drive: f64,
+    ceiling: f64,
+    oversample_4x: bool
+) -> Result<SoftClipper, DynamicsError> {
+    let d = require_finite(drive)?
+    let c = require_finite(ceiling)?
+    if d <= 0.0f64 || c <= 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(SoftClipper {
+        mode: mode,
+        drive: d,
+        ceiling: c,
+        oversample_4x: oversample_4x,
+        meter: MeterState.new(),
+    })
+}
+
+/// Resets soft-clipper meter state.
+pub fn SoftClipper.reset(mut sc: SoftClipper) {
+    sc.meter.reset()
+}
+
+priv fn clip_scalar(sc: SoftClipper, x: f64) -> f64 {
+    let u = (sc.drive * x) / sc.ceiling
+    let y_norm = match sc.mode {
+        .Tanh => tanh_approx(u),
+        .Cubic => sat_cubic(u),
+    }
+    clamp_f64(sc.ceiling * y_norm, -sc.ceiling, sc.ceiling)
+}
+
+/// Shapes a single stereo sample pair without oversampling.
+pub fn SoftClipper.process_sample(
+    mut sc: SoftClipper,
+    left: f64,
+    right: f64
+) -> Result<(f64, f64), DynamicsError> {
+    let l = require_finite(left)?
+    let r = require_finite(right)?
+    let out_l = clip_scalar(sc, l)
+    let out_r = clip_scalar(sc, r)
+    let gr = max_f64(
+        0.0f64,
+        lin_to_db_unchecked(max_f64(std.f64.abs(l), std.f64.abs(r)))
+            - lin_to_db_unchecked(max_f64(std.f64.abs(out_l), std.f64.abs(out_r)))
+    )
+    meter_observe(mut sc.meter, l, r, out_l, out_r, gr)
+    .Ok((out_l, out_r))
+}
+
+priv fn clip_channel_4x(sc: SoftClipper, src: Vec<f64>) -> Vec<f64> {
+    let n = src.len()
+    let out: Vec<f64> = []
+    for i in 0u64..n {
+        let s0 = if i >= 1u64 { src[i - 1u64] } else { 0.0f64 }
+        let s1 = src[i]
+        let s2 = if i + 1u64 < n { src[i + 1u64] } else { 0.0f64 }
+        let s3 = if i + 2u64 < n { src[i + 2u64] } else { 0.0f64 }
+        let y0 = clip_scalar(sc, s1)
+        let y1 = clip_scalar(sc, catmull_rom(s0, s1, s2, s3, 0.25f64))
+        let y2 = clip_scalar(sc, catmull_rom(s0, s1, s2, s3, 0.5f64))
+        let y3 = clip_scalar(sc, catmull_rom(s0, s1, s2, s3, 0.75f64))
+        let avg = 0.25f64 * (y0 + y1 + y2 + y3)
+        out.push(clamp_f64(avg, -sc.ceiling, sc.ceiling))
+    }
+    out
+}
+
+/// Processes equal-length stereo buffers through `sc`, using 4x oversampled shaping when enabled.
+pub fn SoftClipper.process_buffer(
+    mut sc: SoftClipper,
+    left: Vec<f64>,
+    right: Vec<f64>
+) -> Result<StereoBuffer, DynamicsError> {
+    let n = validate_stereo_pair(left, right)?
+    if !sc.oversample_4x {
+        let out_l: Vec<f64> = []
+        let out_r: Vec<f64> = []
+        for i in 0u64..n {
+            let pair = sc.process_sample(left[i], right[i])?
+            out_l.push(pair.0)
+            out_r.push(pair.1)
+        }
+        return .Ok(StereoBuffer { left: out_l, right: out_r })
+    }
+    let out_l = clip_channel_4x(sc, left)
+    let out_r = clip_channel_4x(sc, right)
+    for i in 0u64..n {
+        let gr = max_f64(
+            0.0f64,
+            lin_to_db_unchecked(max_f64(std.f64.abs(left[i]), std.f64.abs(right[i])))
+                - lin_to_db_unchecked(max_f64(std.f64.abs(out_l[i]), std.f64.abs(out_r[i])))
+        )
+        meter_observe(mut sc.meter, left[i], right[i], out_l[i], out_r[i], gr)
+    }
+    .Ok(StereoBuffer { left: out_l, right: out_r })
+}
+
+/// Evaluates the 4x oversampled true peak of the soft-clipped signal without mutating `sc`.
+pub fn SoftClipper.check_oversampled_peak(
+    sc: SoftClipper,
+    left: Vec<f64>,
+    right: Vec<f64>
+) -> Result<f64, DynamicsError> {
+    let n = validate_stereo_pair(left, right)?
+    let out_l = clip_channel_4x(sc, left)
+    let out_r = clip_channel_4x(sc, right)
+    let max_p = 0.0f64
+    for i in 0u64..n {
+        let p = max_f64(std.f64.abs(out_l[i]), std.f64.abs(out_r[i]))
+        if p > max_p {
+            max_p = p
+        }
+    }
+    let _ = max_p
+    true_peak_4x(out_l, out_r)
+}
+
+/// Returns a `MasterSnapshot` of the soft-clipper meters.
+pub fn SoftClipper.snapshot(sc: SoftClipper) -> MasterSnapshot {
+    sc.meter.snapshot(sc.meter.max_gr_db)
+}
+
+/// Serializes the soft-clipper meter snapshot as deterministic JSON.
+pub fn SoftClipper.snapshot_json(sc: SoftClipper) -> str {
+    sc.snapshot().snapshot_json()
+}
