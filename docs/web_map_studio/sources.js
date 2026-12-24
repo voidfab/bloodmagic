@@ -74,14 +74,15 @@ export class Sources {
     return key==="local"?this.local:key==="rim"?this.rim:this.sample;
   }
   get photo(){return this.current.overlay || this.current.aerial;}
-  openRim(mode){
+  openRim(mode,loaded){
     if(this.rim){
       this.owner.selectScene("rim",mode);
+      loaded?.();
       $("map-view").scrollIntoView({block:"nearest"});
       return;
     }
     this.open(false,true);
-    this.read([],null,mode);
+    this.read([],null,mode,loaded);
   }
   open(overlay=false,rim=false){
     $("file-inputs").hidden=rim;
@@ -95,7 +96,7 @@ export class Sources {
     this.job?.terminate();this.job=null;
     $("file-inputs").inert=false;
   }
-  read(files,url,rimMode=null){
+  read(files,url,rimMode=null,loaded){
     this.stop();
     const rim=rimMode!==null;
     const overlay=!rim && $("open-as").value==="overlay";
@@ -131,6 +132,7 @@ export class Sources {
       }
       $("data-dialog").close();
       s.controls();s.request();s.invalidate(true);
+      loaded?.();
       $("map-view").scrollIntoView({block:"nearest"});
     };
     $("file-inputs").inert=true;

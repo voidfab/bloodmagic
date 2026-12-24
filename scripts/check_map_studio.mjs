@@ -20,6 +20,7 @@ import {clipLine,stations,cloudFrame} from "../docs/web_map_studio/section.js";
 
 import {GeoidModel,frames,monuments,rimReturn,frameTransform,sourceGrid,fromGrid,solve,mapGrid,nadZone} from "../docs/web_map_studio/reference.js";
 import {readControlCSV,template,controlCSV,report} from "../docs/web_map_studio/reference-csv.js";
+import {assessmentSurface,residualStats,groundPoints,assess,differenceCSV} from "../docs/web_map_studio/height-check.js";
 import {transect} from "../docs/web_map_studio/control-plots.js";
 
 const file=name=>readFileSync(new URL("../docs/web_map_studio/"+name,import.meta.url));
@@ -431,4 +432,46 @@ test("control CSV validates complete files, geographic and projected forms, and 
   assert.throws(()=>read(template(points).replace("name","model")),/unique columns/);
   assert.throws(()=>read(template([])),/No observations/);
   assert.throws(()=>read(template(Array(5001).fill(monuments[0]))),/5,000/);
+});
+
+test("compare DEM against all ground returns on the original grid, independently sampled with rasterio and SciPy",async()=>{
+  const registration={epsg:6339,epoch:2010,model:"geoid12b"};
+  const src=await readTiff(new Blob([file("data/rim-elevation.tif")]));
+  const cloud=await readCloud(wasm,new Blob([file("data/rim.las.gz")]));
+  const grid=assessmentSurface({...src,registration},"NAVD88");
+  const {stats,worst,reasons}=await assess(wasm,models,grid,groundPoints({...cloud,registration}));
+  assert.equal(stats.n,23187);assert.equal(reasons.size,0);
+  close(stats.mean,.009867621649273302);close(stats.mae,.07794972875858712);
+  close(stats.rmse,.1766122435300875);close(stats.p95,.24369396403153587);
+  close(stats.max,5.3908756858986635);
+  close(worst.east,562292.51);close(worst.north,5115754.5);close(worst.delta,-stats.max);
+  assert.equal(residualStats(wasm,[]),null);
+  const all=residualStats(wasm,Array.from({length:74000},(_,i)=>({delta:i%2?-.5:1.25})));
+  close(all.mean,.375);close(all.mae,.875);close(all.rmse,Math.sqrt(.90625));
+  const points=[...monuments,rimReturn,{...rimReturn,epoch:2011}];
+  const compare=await assess(wasm,models,grid,points);
+  assert.equal(compare.stats.n,1);
+  assert.equal(compare.reasons.get("Epoch mismatch"),1);assert.equal(compare.reasons.get("Outside terrain"),4);
+  assert.equal(differenceCSV(grid,compare.rows).trim().split("\n").length,points.length+1);
+  assert.throws(()=>assessmentSurface(src,"NAVD88"),/NAD83/);
+  assert.throws(()=>assessmentSurface({...src,registration},"Datum unknown"),/NAVD88/);
+  assert.throws(()=>[...groundPoints(cloud)],/NAVD88/);
+});
+
+test("height checks reconcile geoid models, respect rotated rasters and leave no-data rows blank",async()=>{
+  const grid={epsg:6339,east:562499.48,north:5115502.53};
+  const registration={epsg:6339,epoch:2010,model:"geoid18"};
+  const input={width:2,height:2,values:Float32Array.of(2500,2600,2400,NaN),
+    transform:[grid.east-1.5,2,1,grid.north+.5,1,-2],registration};
+  const surface=assessmentSurface(input,"NAVD88");
+  const points=[{...rimReturn,grid},{...rimReturn,grid:{...grid,east:grid.east+3,north:grid.north-1}}];
+  const checked=await assess(wasm,models,surface,points);
+  close(checked.rows[0].delta,2500-2498.74047123794);
+  assert.equal(checked.rows[1].reason,"No elevation in cell");
+  const off=await assess(wasm,{},surface,points);
+  assert.equal(off.stats,null);
+  assert.equal(off.reasons.size,1);
+  const abort=new AbortController();
+  abort.abort();
+  await assert.rejects(assess(wasm,models,surface,points,abort.signal),{name:"AbortError"});
 });

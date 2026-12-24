@@ -168,6 +168,7 @@ import {FieldSurvey} from "./field.js";
     $("field").hidden=$("field-footer").hidden=!mapping;
     $("control").hidden=$("control-footer").hidden=!reference;
     $("export-btn").hidden=!field;
+    $("open-height-check").hidden=!reference;
     $("scene").hidden=state.mode>2;
     $("bdg-wasm").parentElement.classList.toggle("hidden",field);
     if(survey && (survey.active!==mapping || (mapping && (survey.mode!==state.mode ||

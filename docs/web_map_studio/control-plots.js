@@ -2,7 +2,7 @@ import {resizeCanvas} from "./profile.js";
 import {heightPair} from "./reference.js";
 
 const ink="#ebeeef",mute="#9ea9ad",line="#31393d",orange="#ff713d";
-const font='11px "IBM Plex Mono", monospace';
+const font='11px "JetBrains Mono", monospace';
 const $=id=>document.getElementById("control-"+id);
 export const sign=(n,digits=2)=>(n>0?"+":"")+n.toFixed(digits).replace(/^-/,"−");
 export const fmt=(n,digits=3)=>Number.isFinite(n)?n.toFixed(digits)+" m":"—";

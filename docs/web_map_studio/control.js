@@ -1,3 +1,4 @@
+import {ElevationCheck} from "./elevation-check.js";
 import {download} from "./field.js";
 import {readControlCSV,template,controlCSV,report} from "./reference-csv.js";
 import {frames,monuments,rimReturn,nadZoneNumber,frameTransform,fromGrid,sourceGrid,GeoidModel,modelNames,solve} from "./reference.js";
@@ -26,6 +27,7 @@ export class SurveyControl{
     }
     $("to").value="7912";
     for(let code=6328;code<=6348;code++)$("zone").add(new Option("NAD83(2011) / UTM "+nadZoneNumber(code)+"N  ·  EPSG:"+code,code));
+    this.check=new ElevationCheck(this);
     this.bind();
     this.list();
     this.select(1);
@@ -46,12 +48,14 @@ export class SurveyControl{
     this.models={...this.bundled,...this.models};
     this.ready=true;this.loading=false;
     this.markers();this.refresh();
+    if(this.active && new URLSearchParams(location.search).get("check")==="ground" && !document.querySelector("dialog[open]"))this.check.open(true);
   }
   list(){
     $("site").replaceChildren(...this.sites.map((p,i)=>new Option(p.name,i)),new Option("Manual position",-1));
     if(this.pick)$("site").add(new Option(this.pick.name+" · Selected",-2));
     this.markers();
   }
+  get imported(){return this.sites!==bundled;}
   get point(){
     return this.index===-2?this.pick:this.sites[this.index];
   }
@@ -67,6 +71,11 @@ export class SurveyControl{
     if(!r?.map)return null;
     const {local,rim}=this.survey.sources;
     for(const [scene,f] of [["local",local?.values&&local.frame],["rim",rim?.frame],["field",SAMPLE]]){
+      if(scene==="rim" && !f && r.nad?.epoch===2010){
+        const grid=this.survey.proj.utm(r.nad.lon,r.nad.lat,6339);
+        if(grid && grid[0]>=561900 && grid[0]<563100 && grid[1]>5114900 && grid[1]<=5116100)
+          return {scene,load:true};
+      }
       if(!f)continue;
       // Reuse the raster's planar registration, including its zero
       // ellipsoid height convention, so a return lands on its source XY.
@@ -130,7 +139,7 @@ export class SurveyControl{
   refresh(center=false){
     let result=null,error="";
     const p=this.point,model=$("model").value;
-    const source=this.index===-2?(p.source==="Terrain"?"Native elevation grid":"LiDAR return · Class "+p.classification):p && bundled.includes(p)?p===rimReturn?"Ground return · Washington 3DEP":"Washington 3DEP · Survey monument":p?"Local observation":"Manual coordinates";
+    const source=this.index===-2?(p.source==="Terrain"?"Native elevation grid":p.source==="LiDAR"?"LiDAR return · Class "+p.classification:"Selected observation"):p && bundled.includes(p)?p===rimReturn?"Ground return · Washington 3DEP":"Washington 3DEP · Survey monument":p?"Local observation":"Manual coordinates";
     set("origin",source+(this.index>=0 && this.sites!==bundled?" · "+(this.index+1)+" of "+this.sites.length:""));
     $("input-row").hidden=$("kind").value!=="navd88";
     $("project").hidden=this.sites===bundled;
@@ -155,8 +164,10 @@ export class SurveyControl{
     $("locate").title=match?({rim:"Crater rim",local:"Local survey",field:"Regional terrain"})[match.scene]:"Outside loaded terrain";
     this.map.update(result,this.solved.filter(m=>m.index!==this.index),model,this.models,center);
     this.plots.update(result,this.models);
+    this.map.track=this.plots.series;
   }
   bind(){
+    document.getElementById("open-height-check").onclick=()=>this.check.open();
     $("site").onchange=()=>this.select(Number($("site").value));
     $("project").onclick=()=>{this.sites=bundled;this.list();this.reset();};
     this.bindFiles();
@@ -209,10 +220,15 @@ export class SurveyControl{
     $("locate").onclick=()=>{
       const match=this.terrain(this.result);
       if(!match)return;
-      this.survey.selectScene(match.scene,0);
-      this.survey.locate([match.x,match.y]);
-      document.getElementById("field-overlay").focus({preventScroll:true});
-      document.getElementById("map-view").scrollIntoView({block:"nearest"});
+      const locate=()=>{
+        const current=this.terrain(this.result);
+        if(!current || current.load)return;
+        this.survey.locate([current.x,current.y]);
+        document.getElementById("field-overlay").focus({preventScroll:true});
+        document.getElementById("map-view").scrollIntoView({block:"nearest"});
+      };
+      if(match.load)this.survey.sources.openRim(0,locate);
+      else {this.survey.selectScene(match.scene,0);locate();}
     };
   }
   bindFiles(){
@@ -298,7 +314,7 @@ export class SurveyControl{
   }
   snapshot(){
     const r=this.result;
-    return {ready:!!this.ready,terrain:!!this.map.image,layer:this.map.layer,points:this.sites.length,
+    return {ready:!!this.ready,error:$("error").hidden?null:$("error").textContent,rendering:!!this.loading,terrain:!!this.map.image,layer:this.map.layer,points:this.sites.length,
       source:r?.input.frame,target:r?.out.frame,epoch:r?.out.epoch,shift:r?.horizontal,delta:r?.difference,
       model:this.map.model,navd88:r?.heights?.[this.map.model]?.H};
   }

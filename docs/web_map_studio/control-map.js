@@ -9,7 +9,7 @@ const $=id=>document.getElementById("control-"+id);
 const clamp=(n,a,b)=>Math.max(a,Math.min(b,n));
 const cool=["#193652","#296274","#72a6a1","#d0c9a5","#cc8056","#943b29"];
 const blue=["#132636","#1f4564","#337d91","#76b1a7","#c2c694","#f7ddbc"];
-const font='11px "IBM Plex Mono",monospace';
+const font='11px "JetBrains Mono",monospace';
 const locations=[
   [-122.1944,46.1912,"Mount St. Helens"],[-122.127,46.258,"Spirit Lake"],
   [-122.1887,46.272,"Johnston Ridge"],[-122.292,46.267,"Coldwater Lake"]
@@ -28,8 +28,10 @@ class Viewport {
   }
   home(){
     this.initial=true;
-    this.x=1024;this.y=768;this.scale=this.fit;
-    if(this.w<670)this.x=860;
+    this.scale=this.fit;
+    this.x=this.w<670?860:1024;
+    // Keep FEMAWA_02 visible above the cone on a wide display.
+    this.y=this.h?Math.min(768,330+(this.h/2-65)/this.scale):768;
   }
   pan(dx,dy){
     this.initial=false;
@@ -58,9 +60,13 @@ class Viewport {
   within(x,y,pad=0){return x>=pad && x<=this.w-pad && y>=pad && y<=this.h-pad;}
   focus(point){
     if(!point || Math.abs(point.lat)>85)return;
-    const [x,y]=this.at(point.lon,point.lat);
-    if(this.within(x,y,Math.min(this.h*.2,75)))return;
-    [this.x,this.y]=pixel(point.lon,point.lat,SAMPLE);
+    if(this.within(...this.at(point.lon,point.lat),Math.min(this.h*.16,52)))return;
+    const target=pixel(point.lon,point.lat,SAMPLE);
+    if(target[0]>450 && target[0]<1480 && target[1]>290 && target[1]<1190){
+      this.home();
+      if(this.within(...this.at(point.lon,point.lat),28))return;
+    }
+    [this.x,this.y]=target;
     this.initial=false;
   }
 }
@@ -214,12 +220,12 @@ export class ControlMap {
     const [x,y]=v.screen(0,0),W=SAMPLE.width*v.scale,H=SAMPLE.height*v.scale;
     const inside=x<w && y<h && x+W>0 && y+H>0;
     c.fillStyle="#131d24";c.fillRect(0,0,w,h);
+    $("key").textContent=change?"Δ NAVD88 · cm":show?modelNames[this.model]+" · N (m)":"Terrain";
     if(layer){
       c.drawImage(layer.canvas,-layer.dx/2,-layer.dy/2,w+layer.dx,h+layer.dy);
-      $("key").textContent=change?"Δ NAVD88 · cm":modelNames[this.model]+" · N (m)";
       $("scale").style.background="linear-gradient(to right,"+layer.colors.join(",")+")";
       $("ticks").replaceChildren(...[layer.lo,(layer.hi+layer.lo)/2,layer.hi].map(n=>{
-        const el=document.createElement("span");el.textContent=sign(n,change?1:2);return el;
+        const el=document.createElement("span");el.textContent=sign(n,change && n*10===Math.round(n*10)?1:2);return el;
       }));
     }
     $("legend").hidden=!layer;
@@ -286,9 +292,10 @@ export class ControlMap {
       c.save();c.textAlign="center";c.lineWidth=3;c.fillStyle="#f3f1e6";c.strokeStyle="#17232bb0";
       c.strokeText(name,x,y-7);c.fillText(name,x,y-7);c.restore();
     }
-    if(this.solution?.difference!=null){
+    if(this.solution?.difference!=null && this.track?.length){
       const a=this.solution.map;
-      const [mx,my]=v.at(a.lon,a.lat),width=12000/(SAMPLE.step*Math.cos(a.lat*Math.PI/180))*v.scale;
+      const [mx,my]=v.at(a.lon,a.lat);
+      const width=(this.track[120].lon-this.track[0].lon)*v.scale*2**(SAMPLE.z+8)/360;
       c.strokeStyle="#111518bf";c.lineWidth=3;c.beginPath();c.moveTo(mx-width,my);c.lineTo(mx+width,my);c.stroke();
       c.setLineDash([6,5]);c.strokeStyle="#eae9ddda";c.lineWidth=1.25;c.stroke();c.setLineDash([]);
       for(const x of [mx-width,mx+width]){c.fillStyle="#edf1ef";c.fillRect(x-1,my-6,2,12);}

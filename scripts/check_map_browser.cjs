@@ -35,7 +35,7 @@ async function check(page){
   const click=selector=>page.click(selector);
   const tab=async id=>{
     await click(`[data-mode="${id}"]`);
-    if(id<=2 || id===5)await ready();
+    if(id<=2 || id===5 || id===6)await ready();
   };
   const download=async key=>{
     await click("#export-btn");
@@ -288,8 +288,110 @@ async function check(page){
   await page.goto(site.href+"?mode=5");await ready();
   assert.equal((await state()).layer,"lidar");assert.equal((await state()).epsg,6339);
   await tab(0);assert.equal((await state()).layer,"slate");
+  // The seventh tab lazy-loads its models. Original map shortcuts retain
+  // their numbers. Native source cells and the control plot stay linked.
+  await page.goto(site.href+"?mode=6");await ready();
+  await page.waitForFunction(()=>window.__bloodmagic.snapshot().survey?.terrain);
+  const control=await state();
+  assert.equal(control.source,6319);assert.equal(control.target,7912);assert.equal(control.epoch,2010);
+  assert.ok(Math.abs(control.shift-1.39809957)<1e-6);
+  assert.ok(Math.abs(control.delta+.049609378)<1e-6);
+  assert.equal(await page.textContent("#control-H"),"1201.197 m");
+  assert.equal(await page.textContent("#control-h"),"1180.527 m");
+  await page.focus("#control-track");await page.keyboard.press("End");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Home");
+  await click('[data-geoid="model"]');assert.equal((await state()).layer,"model");
+  await click("#control-format");
+  assert.equal(await page.inputValue("#control-zone"),"6339");
+  assert.ok(Math.abs(Number(await page.inputValue("#control-x"))-559310.59904)<.0001);
+  await click("#control-format");
+  await page.fill("#control-epoch","2023.75");
+  assert.equal((await state()).delta,null);
+  assert.equal(await page.textContent("#control-H"),"—");
+  await page.fill("#control-y","95");
+  assert.equal(await page.isVisible("#control-error"),true);assert.ok(await page.isDisabled("#control-save"));
+  await click("#btn-reset");await ready();
+  await page.selectOption("#control-site","4");await page.selectOption("#control-model","geoid18");
+  assert.equal(await page.inputValue("#control-input-model"),"geoid12b");
+  assert.ok(Math.abs((await state()).navd88-2498.740471)<1e-6);
+  const dl=async id=>{
+    const [file]=await Promise.all([page.waitForEvent("download"),click(id)]);
+    return fs.readFileSync(await file.path());
+  };
+  await click("#export-btn");
+  const report=JSON.parse(await dl("#control-report"));
+  assert.equal(report.source.h,2498.79);assert.equal(report.target.frame,7912);
+  assert.equal(report.navd88.selected,"geoid18");
+  await click("#control-batch");
+  const example=await dl("#example-csv");
+  const loadCSV=buffer=>page.setInputFiles("#control-csv",upload("control.csv",buffer));
+  await loadCSV(Buffer.from(example.toString().replace("6319","4326")));
+  await page.waitForFunction(()=>document.querySelector("#list-status").textContent.includes("Row 2"));
+  assert.equal((await state()).points,5);
+  await loadCSV(example);
+  await page.locator("#control-list").waitFor({state:"hidden"});
+  await click("#export-btn");
+  const result=(await dl("#control-stations")).toString().trim().split(/\r?\n/);
+  assert.equal(result.length,6);assert.match(result[0],/horizontal_shift_m/);
+  await click("#control-project");await ready();
+  await click("#control-grid");
+  const model=path.join(__dirname,"../docs/web_map_studio/data/geoid18.bin");
+  await page.selectOption("#load-model","geoid18");
+  await page.setInputFiles("#ngs-file",upload("bad.bin",Buffer.alloc(20)));
+  await page.waitForFunction(()=>document.querySelector("#grid-status").textContent.includes("NGS"));
+  await page.setInputFiles("#ngs-file",model);
+  await page.locator("#control-file").waitFor({state:"hidden"});
+  assert.match(await page.textContent("#control-coverage"),/Local grid/);
+  await click("#control-restore");
+  assert.match(await page.textContent("#control-coverage"),/NOAA/);
+  await click("#control-save");
+  assert.match(await page.textContent("#control-feedback"),/Saved/);
+  await click("#control-locate");await ready();
+  assert.equal((await state()).points,1);assert.equal((await state()).pinned,true);
+  await page.keyboard.press("7");await ready();
+  assert.equal((await state()).layer,"change");
+  await click("#export-btn");
+  assert.equal((await dl("#control-png")).readUInt32BE(0),0x89504e47);
+  await click("#open-height-check");
+  await page.locator("#check-content").waitFor({state:"visible"});
+  assert.match(await page.textContent("#check-status"),/23,187 of 23,187/);
+  assert.equal(await page.textContent("#check-rmse"),"0.177 m");
+  assert.equal(await page.textContent("#check-delta"),"−5.391 m");
+  const differences=(await dl("#check-export")).toString().trim().split(/\r?\n/);
+  assert.equal(differences.length,23188);assert.match(differences[0],/terrain_minus_point_m/);
+  await page.selectOption("#check-points","list");
+  await page.waitForFunction(()=>document.querySelector("#check-status").textContent.includes("4 outside terrain"));
+  await page.selectOption("#check-points","rim");
+  await page.locator("#check-content").waitFor({state:"visible"});
+  await click("#check-inspect");
+  assert.equal(Number(await page.inputValue("#control-x")),562292.51);
+  assert.equal(Number(await page.inputValue("#control-y")),5115754.5);
+  await click("#control-locate");
+  await page.waitForFunction(()=>window.__bloodmagic.snapshot().survey?.dataset==="rim");
+  await ready();
+  assert.ok(Math.abs((await state()).elevation-2318.9491243)<.00001);
+  assert.match(await page.textContent("#utm"),/562292.51 E\s+5115754.50 N/);
+  await click("#terrain-control");await ready();
+  assert.equal(Number(await page.inputValue("#control-z")).toFixed(2),"2318.95");
+  await tab(5);await page.selectOption("#slice-direction","map");await ready();
+  await page.focus("#cloud-chart");await page.keyboard.press("Home");await ready();
+  const h=Number(await page.textContent("#cloud-height"));
+  assert.ok(h>2000);
+  await click("#cloud-control");await ready();
+  assert.equal((await state()).navd88.toFixed(2),h.toFixed(2));
+  await click("#btn-reset");
+  for(const width of [320,393,720,1024,1920]){
+    await page.setViewportSize({width,height:842});await ready();
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width);
+    assert.ok(await page.locator("#control-map").isVisible());
+  }
+  await page.goto(site.href+"?mode=6&check=ground");
+  await page.locator("#check-content").waitFor({state:"visible"});
+  assert.equal(await page.textContent("#check-mae"),"0.078 m");
+  await page.keyboard.press("Escape");
   assert.deepEqual(errors,[]);
-  console.log("Map Atlas passed. Verified field analysis, profiles, exports, linked LiDAR sections, imports, mobile layouts and legacy scenes.");
+  console.log("Map Atlas passed. Verified field analysis, profiles, exports, linked LiDAR sections, imports, survey control, residuals, mobile layouts and legacy scenes.");
 }
 
 async function main(){
