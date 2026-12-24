@@ -1,0 +1,230 @@
+namespace bm_text_gpu
+
+/// Shared reusable MSL typography prelude (`MSL_TEXT_GPU_LIB`).
+/// - 1:1 exact integer texel fetch (zero bilinear blur, zero SDF corner rounding)
+/// - IEC 61966-2-1 linear-space gamma-correct blending
+/// - Perceptual stem darkening for dark-on-light (`TF_DARK_ON_LIGHT`)
+/// - Anti-bloom contrast curve for light-on-dark
+/// - Optional 1px phosphor halo (`TF_HALO`) and horizontal clip (`TF_CLIP_ACTIVE`)
+/// - 16x16 tile-binned compute pipeline (`bmtg_clear_tiles`, `bmtg_bin_glyphs`, `bmtg_apply_tile_glyphs`)
+pub const MSL_TEXT_GPU_LIB: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+#ifndef BMTG_TILE_SIZE
+#define BMTG_TILE_SIZE 16u
+#endif
+
+#ifndef BMTG_GAMMA_DARK
+#define BMTG_GAMMA_DARK 0.72f
+#endif
+
+#ifndef BMTG_GAMMA_LIGHT
+#define BMTG_GAMMA_LIGHT 1.04f
+#endif
+
+constant uint BMTG_TF_DARK_ON_LIGHT = 1u;
+constant uint BMTG_TF_HALO          = 2u;
+constant uint BMTG_TF_LAYER1        = 4u;
+constant uint BMTG_TF_CLIP_ACTIVE   = 8u;
+
+struct BmtgParams {
+    uint width;
+    uint height;
+    uint atlas_w;
+    uint atlas_h;
+    uint quad_count;
+    uint tile_cols;
+    uint tile_rows;
+    uint max_per_tile;
+};
+
+struct BmtgGlyphQuad {
+    float x;
+    float y;
+    float w;
+    float h;
+    uint uv0;     // u0 (low 16) | (v0 (high 16) << 16)
+    uint rgba;    // r | g<<8 | b<<16 | a<<24 (sRGB bytes)
+    uint flags;
+    uint clip_x;  // clip_x0 (low 16) | (clip_x1 (high 16) << 16)
+};
+
+static inline float bmtg_srgb_to_lin_ch(float c) {
+    return (c <= 0.04045f) ? (c * (1.0f / 12.92f)) : pow((c + 0.055f) * (1.0f / 1.055f), 2.4f);
+}
+
+static inline float bmtg_lin_to_srgb_ch(float c) {
+    float x = clamp(c, 0.0f, 1.0f);
+    return (x <= 0.0031308f) ? (x * 12.92f) : (1.055f * pow(x, 1.0f / 2.4f) - 0.055f);
+}
+
+static inline float3 bmtg_srgb_to_lin(float3 c) {
+    return float3(bmtg_srgb_to_lin_ch(c.x), bmtg_srgb_to_lin_ch(c.y), bmtg_srgb_to_lin_ch(c.z));
+}
+
+static inline float3 bmtg_lin_to_srgb(float3 c) {
+    return float3(bmtg_lin_to_srgb_ch(c.x), bmtg_lin_to_srgb_ch(c.y), bmtg_lin_to_srgb_ch(c.z));
+}
+
+static inline float4 bmtg_unpack_rgba(uint packed) {
+    float r = float(packed & 0xFFu) * (1.0f / 255.0f);
+    float g = float((packed >> 8u) & 0xFFu) * (1.0f / 255.0f);
+    float b = float((packed >> 16u) & 0xFFu) * (1.0f / 255.0f);
+    float a = float((packed >> 24u) & 0xFFu) * (1.0f / 255.0f);
+    return float4(r, g, b, a);
+}
+
+static inline float bmtg_alpha_at(device const uchar* atlas, uint ax, uint ay, uint atlas_w, uint atlas_h) {
+    if (ax >= atlas_w || ay >= atlas_h) return 0.0f;
+    return float(atlas[ay * atlas_w + ax]) * (1.0f / 255.0f);
+}
+
+static inline float3 bmtg_apply_tile_glyphs(
+    float3 dst_lin,
+    uint px,
+    uint py,
+    uint layer,
+    constant BmtgParams& p,
+    device const uchar* atlas,
+    device const BmtgGlyphQuad* quads,
+    device const uint* tile_counts,
+    device const uint* tile_indices
+) {
+    uint tx = px / BMTG_TILE_SIZE;
+    uint ty = py / BMTG_TILE_SIZE;
+    if (tx >= p.tile_cols || ty >= p.tile_rows) return dst_lin;
+    uint tile_id = ty * p.tile_cols + tx;
+    uint cnt = min(tile_counts[tile_id], p.max_per_tile);
+    uint base = tile_id * p.max_per_tile;
+    float fpx = float(px);
+    float fpy = float(py);
+
+    for (uint i = 0u; i < cnt; ++i) {
+        uint qidx = tile_indices[base + i];
+        if (qidx >= p.quad_count) continue;
+        BmtgGlyphQuad q = quads[qidx];
+        uint q_layer = ((q.flags & BMTG_TF_LAYER1) != 0u) ? 1u : 0u;
+        if (q_layer != layer) continue;
+
+        if ((q.flags & BMTG_TF_CLIP_ACTIVE) != 0u) {
+            uint c0 = q.clip_x & 0xFFFFu;
+            uint c1 = (q.clip_x >> 16u) & 0xFFFFu;
+            if (px < c0 || px >= c1) continue;
+        }
+
+        bool halo = (q.flags & BMTG_TF_HALO) != 0u;
+        float pad = halo ? 1.0f : 0.0f;
+        if (fpx < q.x - pad || fpx >= q.x + q.w + pad || fpy < q.y - pad || fpy >= q.y + q.h + pad) {
+            continue;
+        }
+
+        int lx = int(fpx - q.x);
+        int ly = int(fpy - q.y);
+        int gw = int(q.w);
+        int gh = int(q.h);
+        uint u0 = q.uv0 & 0xFFFFu;
+        uint v0 = (q.uv0 >> 16u) & 0xFFFFu;
+        float4 fg_srgb = bmtg_unpack_rgba(q.rgba);
+        float3 fg_lin = bmtg_srgb_to_lin(fg_srgb.xyz);
+
+        if (halo) {
+            float hs = 0.0f;
+            if (lx - 1 >= 0 && lx - 1 < gw && ly >= 0 && ly < gh)
+                hs += bmtg_alpha_at(atlas, u0 + uint(lx - 1), v0 + uint(ly), p.atlas_w, p.atlas_h) * 0.18f;
+            if (lx + 1 >= 0 && lx + 1 < gw && ly >= 0 && ly < gh)
+                hs += bmtg_alpha_at(atlas, u0 + uint(lx + 1), v0 + uint(ly), p.atlas_w, p.atlas_h) * 0.18f;
+            if (lx >= 0 && lx < gw && ly - 1 >= 0 && ly - 1 < gh)
+                hs += bmtg_alpha_at(atlas, u0 + uint(lx), v0 + uint(ly - 1), p.atlas_w, p.atlas_h) * 0.18f;
+            if (lx >= 0 && lx < gw && ly + 1 >= 0 && ly + 1 < gh)
+                hs += bmtg_alpha_at(atlas, u0 + uint(lx), v0 + uint(ly + 1), p.atlas_w, p.atlas_h) * 0.18f;
+            if (lx - 1 >= 0 && lx - 1 < gw && ly - 1 >= 0 && ly - 1 < gh)
+                hs += bmtg_alpha_at(atlas, u0 + uint(lx - 1), v0 + uint(ly - 1), p.atlas_w, p.atlas_h) * 0.07f;
+            if (lx + 1 >= 0 && lx + 1 < gw && ly - 1 >= 0 && ly - 1 < gh)
+                hs += bmtg_alpha_at(atlas, u0 + uint(lx + 1), v0 + uint(ly - 1), p.atlas_w, p.atlas_h) * 0.07f;
+            if (lx - 1 >= 0 && lx - 1 < gw && ly + 1 >= 0 && ly + 1 < gh)
+                hs += bmtg_alpha_at(atlas, u0 + uint(lx - 1), v0 + uint(ly + 1), p.atlas_w, p.atlas_h) * 0.07f;
+            if (lx + 1 >= 0 && lx + 1 < gw && ly + 1 >= 0 && ly + 1 < gh)
+                hs += bmtg_alpha_at(atlas, u0 + uint(lx + 1), v0 + uint(ly + 1), p.atlas_w, p.atlas_h) * 0.07f;
+            float ha = clamp(hs * fg_srgb.w * 0.42f, 0.0f, 0.45f);
+            dst_lin = mix(dst_lin, fg_lin, ha);
+        }
+
+        if (lx >= 0 && lx < gw && ly >= 0 && ly < gh) {
+            float cov = bmtg_alpha_at(atlas, u0 + uint(lx), v0 + uint(ly), p.atlas_w, p.atlas_h);
+            if (cov > 0.0f) {
+                float gamma = ((q.flags & BMTG_TF_DARK_ON_LIGHT) != 0u) ? BMTG_GAMMA_DARK : BMTG_GAMMA_LIGHT;
+                cov = pow(cov, gamma);
+                float alpha = cov * fg_srgb.w;
+                dst_lin = mix(dst_lin, fg_lin, alpha);
+            }
+        }
+    }
+    return dst_lin;
+}
+
+kernel void bmtg_clear_tiles(
+    constant BmtgParams& p [[buffer(0)]],
+    device uint* tile_counts [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = p.tile_cols * p.tile_rows;
+    if (gid >= total) return;
+    tile_counts[gid] = 0u;
+}
+
+kernel void bmtg_bin_glyphs(
+    constant BmtgParams& p [[buffer(0)]],
+    device const BmtgGlyphQuad* quads [[buffer(1)]],
+    device atomic_uint* tile_counts [[buffer(2)]],
+    device uint* tile_indices [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.quad_count) return;
+    BmtgGlyphQuad q = quads[gid];
+    float pad = ((q.flags & BMTG_TF_HALO) != 0u) ? 1.0f : 0.0f;
+    int x0 = max(0, int(floor(q.x - pad)));
+    int y0 = max(0, int(floor(q.y - pad)));
+    int x1 = min(int(p.width) - 1, int(ceil(q.x + q.w + pad)) - 1);
+    int y1 = min(int(p.height) - 1, int(ceil(q.y + q.h + pad)) - 1);
+    if (x1 < x0 || y1 < y0) return;
+
+    int tx0 = x0 / int(BMTG_TILE_SIZE);
+    int ty0 = y0 / int(BMTG_TILE_SIZE);
+    int tx1 = min(int(p.tile_cols) - 1, x1 / int(BMTG_TILE_SIZE));
+    int ty1 = min(int(p.tile_rows) - 1, y1 / int(BMTG_TILE_SIZE));
+
+    for (int ty = ty0; ty <= ty1; ++ty) {
+        for (int tx = tx0; tx <= tx1; ++tx) {
+            uint tile_id = uint(ty) * p.tile_cols + uint(tx);
+            uint slot = atomic_fetch_add_explicit(&tile_counts[tile_id], 1u, memory_order_relaxed);
+            if (slot < p.max_per_tile) {
+                tile_indices[tile_id * p.max_per_tile + slot] = gid;
+            }
+        }
+    }
+}
+
+kernel void bmtg_composite_layer(
+    constant BmtgParams& p [[buffer(0)]],
+    device const uchar* atlas [[buffer(1)]],
+    device const BmtgGlyphQuad* quads [[buffer(2)]],
+    device const uint* tile_counts [[buffer(3)]],
+    device const uint* tile_indices [[buffer(4)]],
+    device uchar4* out_bgra [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    uint idx = gid.y * p.width + gid.x;
+    uchar4 cur = out_bgra[idx];
+    float3 dst_srgb = float3(float(cur.z), float(cur.y), float(cur.x)) * (1.0f / 255.0f);
+    float3 dst_lin = bmtg_srgb_to_lin(dst_srgb);
+    dst_lin = bmtg_apply_tile_glyphs(dst_lin, gid.x, gid.y, 0u, p, atlas, quads, tile_counts, tile_indices);
+    dst_lin = bmtg_apply_tile_glyphs(dst_lin, gid.x, gid.y, 1u, p, atlas, quads, tile_counts, tile_indices);
+    float3 out_srgb = bmtg_lin_to_srgb(dst_lin);
+    uchar r = uchar(clamp(out_srgb.x * 255.0f + 0.5f, 0.0f, 255.0f));
+    uchar g = uchar(clamp(out_srgb.y * 255.0f + 0.5f, 0.0f, 255.0f));
+    uchar b = uchar(clamp(out_srgb.z * 255.0f + 0.5f, 0.0f, 255.0f));
+    out_bgra[idx] = uchar4(b, g, r, 255u);
+}
+"""

@@ -1,0 +1,896 @@
+namespace bm_text_gpu
+
+pub const DEFAULT_ATLAS_W: u32 = 2048u32
+pub const DEFAULT_ATLAS_H: u32 = 1024u32
+pub const ATLAS_GUTTER_PX: u32 = 1u32
+pub const GLYPH_QUAD_BYTES: u64 = 32u64
+pub const FONT_SLOT_COUNT: u64 = 5u64
+pub const DEFAULT_MAX_PER_TILE: u32 = 128u32
+pub const TILE_SIZE_PX: u32 = 16u32
+
+pub const TF_DARK_ON_LIGHT: u32 = 1u32
+pub const TF_HALO: u32 = 2u32
+pub const TF_LAYER1: u32 = 4u32
+pub const TF_CLIP_ACTIVE: u32 = 8u32
+
+@derive(Copy, Eq, Show)
+pub enum FontSlot {
+    SansRegular,
+    SansMedium,
+    SansSemiBold,
+    MonoRegular,
+    MonoSemiBold,
+}
+
+pub fn FontSlot.to_u8(slot: FontSlot) -> u8 {
+    match slot {
+        .SansRegular => 0u8
+        .SansMedium => 1u8
+        .SansSemiBold => 2u8
+        .MonoRegular => 3u8
+        .MonoSemiBold => 4u8
+    }
+}
+
+pub fn FontSlot.from_u8(id: u8) -> FontSlot {
+    match id {
+        1u8 => .SansMedium
+        2u8 => .SansSemiBold
+        3u8 => .MonoRegular
+        4u8 => .MonoSemiBold
+        _ => .SansRegular
+    }
+}
+
+pub fn FontSlot.label(slot: FontSlot) -> str {
+    match slot {
+        .SansRegular => "Inter Regular"
+        .SansMedium => "Inter Medium"
+        .SansSemiBold => "Inter SemiBold"
+        .MonoRegular => "JetBrains Mono Regular"
+        .MonoSemiBold => "JetBrains Mono SemiBold"
+    }
+}
+
+@derive(Eq, Show)
+pub enum TextError {
+    InvalidAtlasDim(str),
+    InvalidFont(str),
+    Io(str),
+    AtlasOverflow(str),
+}
+
+pub fn TextError.message(e: TextError) -> str {
+    match e {
+        .InvalidAtlasDim(msg) => "invalid atlas dimensions: $msg"
+        .InvalidFont(msg) => "invalid font: $msg"
+        .Io(msg) => "font io error: $msg"
+        .AtlasOverflow(msg) => "glyph atlas overflow: $msg"
+    }
+}
+
+/// Packs sRGB byte channels into the shader `rgba` word (`R` low byte, `A` high byte).
+pub fn pack_rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32) | (a.to_u32() << 24u32)
+}
+
+pub fn pack_rgb(r: u8, g: u8, b: u8) -> u32 {
+    pack_rgba(r, g, b, 255u8)
+}
+
+pub fn pack_clip_x(min_x: u32, max_x: u32) -> u32 {
+    let lo = if min_x > 65535u32 { 65535u32 } else { min_x }
+    let hi = if max_x > 65535u32 { 65535u32 } else { max_x }
+    lo | (hi << 16u32)
+}
+
+/// 32-byte packed GPU glyph quad matching Metal (`BmtgGlyphQuad`) and WGSL (`BmtgGlyphQuad`).
+@derive(Copy, Eq, Show)
+pub struct GlyphQuad {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub u0: u16 = 0u16
+    pub v0: u16 = 0u16
+    pub rgba: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub clip_x: u32 = 0u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct AtlasEntry {
+    pub u0: u16 = 0u16
+    pub v0: u16 = 0u16
+    pub w: u16 = 0u16
+    pub h: u16 = 0u16
+    pub bearing_x: i32 = 0
+    pub bearing_y: i32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct AtlasStats {
+    pub atlas_w: u32
+    pub atlas_h: u32
+    pub glyph_count: u64
+    pub cache_hits: u64
+    pub cache_misses: u64
+    pub dirty_y0: u32
+    pub dirty_y1: u32
+    pub atlas_dirty: bool
+    pub used_rows: u32
+}
+
+@derive(Copy, Eq)
+priv struct SkyNode {
+    x: u32
+    y: u32
+    w: u32
+}
+
+priv fn is_pow2(v: u32) -> bool {
+    v > 0u32 && (v & (v - 1u32)) == 0u32
+}
+
+priv fn clamp_px_size(px_size: f32) -> f32 {
+    if !std.f32.is_finite(px_size) || px_size < 4.0 {
+        return 4.0
+    }
+    if px_size > 256.0 {
+        return 256.0
+    }
+    px_size
+}
+
+/// Half-pixel quantized size key (`12.0 -> 24`, `13.5 -> 27`).
+pub fn quantize_size_q(px_size: f32) -> u32 {
+    let clamped = clamp_px_size(px_size)
+    std.f32.round(clamped * 2.0).to_u32()
+}
+
+pub fn make_glyph_key(slot: u8, gid: u16, codepoint: u32, size_q: u32) -> u64 {
+    let s = slot.to_u64() & 0xFFu64
+    let q = size_q.to_u64() & 0xFFFFu64
+    let g = if gid != 0u16 {
+        gid.to_u64()
+    } else {
+        (1u64 << 31u64) | (codepoint.to_u64() & 0x1F_FFFFu64)
+    }
+    (s << 48u64) | (q << 32u64) | g
+}
+
+@budget(max_heap_allocs: 0)
+priv fn put_u16_le(mut dst: [u8], off: u64, v: u16) {
+    dst[off] = (v & 255u16).to_u8()
+    dst[off + 1u64] = ((v >> 8u16) & 255u16).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn put_u32_le(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = (v & 255u32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn put_f32_le(mut dst: [u8], off: u64, v: f32) {
+    put_u32_le(mut dst, off, v.to_bits())
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_quad_le(q: GlyphQuad, mut dst: [u8], off: u64) {
+    put_f32_le(mut dst, off, q.x)
+    put_f32_le(mut dst, off + 4u64, q.y)
+    put_f32_le(mut dst, off + 8u64, q.w)
+    put_f32_le(mut dst, off + 12u64, q.h)
+    put_u16_le(mut dst, off + 16u64, q.u0)
+    put_u16_le(mut dst, off + 18u64, q.v0)
+    put_u32_le(mut dst, off + 20u64, q.rgba)
+    put_u32_le(mut dst, off + 24u64, q.flags)
+    put_u32_le(mut dst, off + 28u64, q.clip_x)
+}
+
+/// Pure-Blood native-pixel-size R8 skyline glyph atlas & shaped text engine.
+/// Zero CoreText/platform FFI — produces identical metrics and coverage across OSes/WASM.
+pub struct TextEngine {
+    faces: font_raster.FaceSet
+    cache: font_raster.GlyphCache
+    entries: Map<u64, AtlasEntry>
+    skyline: Vec<SkyNode>
+    atlas: std.bytes.Bytes
+    pub atlas_w: u32
+    pub atlas_h: u32
+    pub dirty_y0: u32
+    pub dirty_y1: u32
+    pub atlas_dirty: bool
+    pub used_rows: u32
+    pub hits: u64
+    pub misses: u64
+    loaded: [bool; 5]
+    supersample_small: bool
+}
+
+pub fn TextEngine.new(atlas_w: u32, atlas_h: u32) -> TextEngine fails { TextError } {
+    if !is_pow2(atlas_w) || !is_pow2(atlas_h) || atlas_w < 128u32 || atlas_h < 128u32 || atlas_w > 8192u32 || atlas_h > 8192u32 {
+        fail TextError.InvalidAtlasDim("atlas dimensions must be power-of-two in 128..=8192")
+    }
+    let total = atlas_w.to_u64() * atlas_h.to_u64()
+    let sky: Vec<SkyNode> = [SkyNode { x: 0u32, y: 0u32, w: atlas_w }]
+    TextEngine {
+        faces: font_raster.FaceSet.new(),
+        cache: font_raster.GlyphCache.new(),
+        entries: Map.new(),
+        skyline: sky,
+        atlas: std.bytes.Bytes.zeroed(total),
+        atlas_w,
+        atlas_h,
+        dirty_y0: 0u32,
+        dirty_y1: 0u32,
+        atlas_dirty: false,
+        used_rows: 0u32,
+        hits: 0u64,
+        misses: 0u64,
+        loaded: [false; 5],
+        supersample_small: false,
+    }
+}
+
+pub fn TextEngine.new_default() -> TextEngine {
+    let total = DEFAULT_ATLAS_W.to_u64() * DEFAULT_ATLAS_H.to_u64()
+    let sky: Vec<SkyNode> = [SkyNode { x: 0u32, y: 0u32, w: DEFAULT_ATLAS_W }]
+    TextEngine {
+        faces: font_raster.FaceSet.new(),
+        cache: font_raster.GlyphCache.new(),
+        entries: Map.new(),
+        skyline: sky,
+        atlas: std.bytes.Bytes.zeroed(total),
+        atlas_w: DEFAULT_ATLAS_W,
+        atlas_h: DEFAULT_ATLAS_H,
+        dirty_y0: 0u32,
+        dirty_y1: 0u32,
+        atlas_dirty: false,
+        used_rows: 0u32,
+        hits: 0u64,
+        misses: 0u64,
+        loaded: [false; 5],
+        supersample_small: false,
+    }
+}
+
+pub fn TextEngine.set_supersample_small(mut eng: TextEngine, enabled: bool) {
+    if eng.supersample_small != enabled {
+        eng.supersample_small = enabled
+        eng.reset_atlas()
+    }
+}
+
+pub fn TextEngine.set_face_bytes(mut eng: TextEngine, slot: FontSlot, bytes: [u8]) fails { TextError } {
+    if bytes.len() == 0u64 {
+        fail TextError.InvalidFont("empty font bytes for ${slot.label()}")
+    }
+    let parsed = try {
+        font_raster.Font.parse(bytes, 0u32)?
+    } catch {
+        font_raster.Error.Truncated(ctx) => fail TextError.InvalidFont("${slot.label()} truncated: $ctx")
+        font_raster.Error.InvalidMagic(m) => fail TextError.InvalidFont("${slot.label()} bad magic: $m")
+        font_raster.Error.MissingTable(t) => fail TextError.InvalidFont("${slot.label()} missing table: $t")
+        font_raster.Error.UnsupportedFormat(msg) => fail TextError.InvalidFont("${slot.label()} unsupported: $msg")
+    }
+    if parsed.num_glyphs == 0u16 || parsed.units_per_em == 0u16 {
+        fail TextError.InvalidFont("${slot.label()} has zero glyphs or units_per_em")
+    }
+    let idx = slot.to_u8()
+    eng.faces.set_face_owned(idx, move parsed)
+    eng.loaded[idx.to_u64()] = true
+    eng.cache.sync_face_set(eng.faces)
+    eng.reset_atlas()
+}
+
+pub fn TextEngine.from_bytes(
+    atlas_w: u32,
+    atlas_h: u32,
+    sans_regular: [u8],
+    sans_medium: [u8],
+    sans_semibold: [u8],
+    mono_regular: [u8],
+    mono_semibold: [u8],
+) -> TextEngine fails { TextError } {
+    let eng = TextEngine.new(atlas_w, atlas_h)?
+    eng.set_face_bytes(.SansRegular, sans_regular)?
+    eng.set_face_bytes(.SansMedium, sans_medium)?
+    eng.set_face_bytes(.SansSemiBold, sans_semibold)?
+    eng.set_face_bytes(.MonoRegular, mono_regular)?
+    eng.set_face_bytes(.MonoSemiBold, mono_semibold)?
+    eng
+}
+
+priv fn default_asset_path(slot: FontSlot) -> str {
+    match slot {
+        .SansRegular => "libs/gpu/bm_font/assets/Inter-Regular.ttf"
+        .SansMedium => "libs/gpu/bm_font/assets/Inter-Medium.ttf"
+        .SansSemiBold => "libs/gpu/bm_font/assets/Inter-SemiBold.ttf"
+        .MonoRegular => "libs/gpu/bm_font/assets/JetBrainsMono-Regular.ttf"
+        .MonoSemiBold => "libs/gpu/bm_font/assets/JetBrainsMono-SemiBold.ttf"
+    }
+}
+
+priv fn read_asset_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { TextError } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        err => fail TextError.Io("failed to read $path: $err")
+    }
+    raw
+}
+
+pub fn TextEngine.load_default_assets(mut eng: TextEngine) needs { std.sys.Fs } fails { TextError } {
+    let s0 = read_asset_bytes(default_asset_path(.SansRegular))?
+    let s1 = read_asset_bytes(default_asset_path(.SansMedium))?
+    let s2 = read_asset_bytes(default_asset_path(.SansSemiBold))?
+    let s3 = read_asset_bytes(default_asset_path(.MonoRegular))?
+    let s4 = read_asset_bytes(default_asset_path(.MonoSemiBold))?
+    eng.set_face_bytes(.SansRegular, s0)?
+    eng.set_face_bytes(.SansMedium, s1)?
+    eng.set_face_bytes(.SansSemiBold, s2)?
+    eng.set_face_bytes(.MonoRegular, s3)?
+    eng.set_face_bytes(.MonoSemiBold, s4)?
+}
+
+pub fn TextEngine.load_default_engine() -> TextEngine needs { std.sys.Fs } fails { TextError } {
+    let eng = TextEngine.new_default()
+    eng.load_default_assets()?
+    eng
+}
+
+pub fn TextEngine.is_slot_loaded(eng: TextEngine, slot: FontSlot) -> bool {
+    eng.loaded[slot.to_u8().to_u64()]
+}
+
+pub fn TextEngine.reset_atlas(mut eng: TextEngine) {
+    let total = eng.atlas_w.to_u64() * eng.atlas_h.to_u64()
+    let sl: [u8] = eng.atlas.slice_mut(0u64, total)
+    for i in 0u64..total {
+        sl[i] = 0u8
+    }
+    eng.entries = Map.new()
+    eng.skyline = [SkyNode { x: 0u32, y: 0u32, w: eng.atlas_w }]
+    eng.dirty_y0 = 0u32
+    eng.dirty_y1 = 0u32
+    eng.atlas_dirty = false
+    eng.used_rows = 0u32
+    eng.hits = 0u64
+    eng.misses = 0u64
+}
+
+pub fn TextEngine.clear_dirty(mut eng: TextEngine) {
+    eng.dirty_y0 = 0u32
+    eng.dirty_y1 = 0u32
+    eng.atlas_dirty = false
+}
+
+pub fn TextEngine.atlas_view(eng: TextEngine) -> [u8] {
+    eng.atlas.view_of()
+}
+
+pub fn TextEngine.stats(eng: TextEngine) -> AtlasStats {
+    AtlasStats {
+        atlas_w: eng.atlas_w,
+        atlas_h: eng.atlas_h,
+        glyph_count: eng.entries.len(),
+        cache_hits: eng.hits,
+        cache_misses: eng.misses,
+        dirty_y0: eng.dirty_y0,
+        dirty_y1: eng.dirty_y1,
+        atlas_dirty: eng.atlas_dirty,
+        used_rows: eng.used_rows,
+    }
+}
+
+pub fn TextEngine.line_metrics(eng: TextEngine, face: FontSlot, px_size: f32) -> bm_font.LineMetrics {
+    let sz = clamp_px_size(px_size)
+    let m = eng.faces.metrics(face.to_u8(), sz)
+    bm_font.LineMetrics {
+        ascent: m.ascent,
+        descent: m.descent,
+        leading: m.leading,
+        cap_height: m.cap_height,
+        line_height: m.line_height,
+    }
+}
+
+pub fn TextEngine.measure_width(mut eng: TextEngine, face: FontSlot, px_size: f32, text: str) -> f32 {
+    if text.len() == 0u64 {
+        return 0.0
+    }
+    let q = quantize_size_q(px_size)
+    let sz = q.to_f32() * 0.5
+    let shaped = eng.cache.shape_cached(eng.faces, face.to_u8(), text, sz)
+    let w: f32 = 0.0
+    for i in 0u64..shaped.len() {
+        w += shaped[i].x_advance
+    }
+    if w < 0.0 { 0.0 } else { w }
+}
+
+priv fn skyline_fit(sky: [SkyNode], idx: u64, rect_w: u32, rect_h: u32, atlas_w: u32, atlas_h: u32) -> Option<u32> {
+    let x = sky[idx].x
+    if x + rect_w > atlas_w {
+        return .None
+    }
+    let w_left = rect_w
+    let i = idx
+    let y = sky[idx].y
+    let n = sky.len()
+    while w_left > 0u32 {
+        if i >= n { return .None }
+        if sky[i].y > y {
+            y = sky[i].y
+        }
+        if y + rect_h > atlas_h {
+            return .None
+        }
+        if sky[i].w >= w_left {
+            w_left = 0u32
+        } else {
+            w_left -= sky[i].w
+            i += 1u64
+        }
+    }
+    .Some(y)
+}
+
+priv fn skyline_alloc(mut eng: TextEngine, gw: u32, gh: u32) -> Option<(u32, u32)> {
+    // 1px zero gutter on left/top/right/bottom -> reserve (gw + 2, gh + 2), return (x + 1, y + 1).
+    let req_w = gw + ATLAS_GUTTER_PX * 2u32
+    let req_h = gh + ATLAS_GUTTER_PX * 2u32
+    if req_w > eng.atlas_w || req_h > eng.atlas_h {
+        return .None
+    }
+
+    let best_y = eng.atlas_h
+    let best_w = eng.atlas_w
+    let best_i: u64 = 0u64
+    let found = false
+    let n = eng.skyline.len()
+    for i in 0u64..n {
+        if skyline_fit(eng.skyline, i, req_w, req_h, eng.atlas_w, eng.atlas_h) is .Some(y) {
+            if !found || y < best_y || (y == best_y && eng.skyline[i].w < best_w) {
+                best_y = y
+                best_w = eng.skyline[i].w
+                best_i = i
+                found = true
+            }
+        }
+    }
+    if !found {
+        return .None
+    }
+
+    let place_x = eng.skyline[best_i].x
+    let place_y = best_y
+    let new_top = place_y + req_h
+
+    let next_sky: Vec<SkyNode> = Vec.with_capacity(n + 2u64)
+    for i in 0u64..best_i {
+        next_sky.push(eng.skyline[i])
+    }
+    next_sky.push(SkyNode { x: place_x, y: new_top, w: req_w })
+
+    let end_x = place_x + req_w
+    for i in best_i..n {
+        let node = eng.skyline[i]
+        let node_end = node.x + node.w
+        if node_end <= end_x {
+            continue
+        }
+        if node.x < end_x {
+            next_sky.push(SkyNode { x: end_x, y: node.y, w: node_end - end_x })
+        } else {
+            next_sky.push(node)
+        }
+    }
+
+    // Merge adjacent spans at equal height.
+    let merged: Vec<SkyNode> = Vec.with_capacity(next_sky.len())
+    for i in 0u64..next_sky.len() {
+        let cur = next_sky[i]
+        if merged.len() > 0u64 {
+            let last_idx = merged.len() - 1u64
+            let last = merged[last_idx]
+            if last.y == cur.y && last.x + last.w == cur.x {
+                merged[last_idx] = SkyNode { x: last.x, y: last.y, w: last.w + cur.w }
+                continue
+            }
+        }
+        merged.push(cur)
+    }
+    eng.skyline = move merged
+
+    if new_top > eng.used_rows {
+        eng.used_rows = new_top
+    }
+    .Some((place_x + ATLAS_GUTTER_PX, place_y + ATLAS_GUTTER_PX))
+}
+
+priv fn mark_dirty_rows(mut eng: TextEngine, y0: u32, y1: u32) {
+    if y1 <= y0 { return }
+    let lo = if y0 > 0u32 { y0 - 1u32 } else { 0u32 }
+    let hi = if y1 + 1u32 < eng.atlas_h { y1 + 1u32 } else { eng.atlas_h }
+    if !eng.atlas_dirty {
+        eng.dirty_y0 = lo
+        eng.dirty_y1 = hi
+        eng.atlas_dirty = true
+    } else {
+        if lo < eng.dirty_y0 { eng.dirty_y0 = lo }
+        if hi > eng.dirty_y1 { eng.dirty_y1 = hi }
+    }
+}
+
+priv fn downsample_2x(move rg: font_raster.RasterGlyph) -> font_raster.RasterGlyph {
+    if rg.width == 0u32 || rg.height == 0u32 {
+        return rg
+    }
+    let bx = rg.bearing_x
+    let by = rg.bearing_y
+    // Align origin to even coordinates in 2x space:
+    // x_min = bx, y_min = -by
+    let x0_2x = bx
+    let y0_2x = -by
+    let ox0 = if x0_2x >= 0 { (x0_2x / 2) * 2 } else { ((x0_2x - 1) / 2) * 2 }
+    let oy0 = if y0_2x >= 0 { (y0_2x / 2) * 2 } else { ((y0_2x - 1) / 2) * 2 }
+    let x1_2x = x0_2x + rg.width.to_i32()
+    let y1_2x = y0_2x + rg.height.to_i32()
+    let out_w = ((x1_2x - ox0 + 1) / 2).to_u32()
+    let out_h = ((y1_2x - oy0 + 1) / 2).to_u32()
+    if out_w == 0u32 || out_h == 0u32 {
+        return font_raster.RasterGlyph {}
+    }
+    let alpha: Vec<u8> = Vec.with_capacity(out_w.to_u64() * out_h.to_u64())
+    let sw = rg.width.to_i32()
+    let sh = rg.height.to_i32()
+    let sw_u = rg.width.to_u64()
+    for oy in 0u32..out_h {
+        let sy_base = oy0 + oy.to_i32() * 2 - y0_2x
+        for ox in 0u32..out_w {
+            let sx_base = ox0 + ox.to_i32() * 2 - x0_2x
+            let sum: u32 = 0u32
+            for dy in 0..2 {
+                let sy = sy_base + dy.to_i32()
+                if sy < 0 || sy >= sh { continue }
+                let row = sy.to_u64() * sw_u
+                for dx in 0..2 {
+                    let sx = sx_base + dx.to_i32()
+                    if sx < 0 || sx >= sw { continue }
+                    sum += rg.alpha[row + sx.to_u64()].to_u32()
+                }
+            }
+            alpha.push(((sum + 2u32) / 4u32).to_u8())
+        }
+    }
+    font_raster.RasterGlyph {
+        width: out_w,
+        height: out_h,
+        bearing_x: ox0 / 2,
+        bearing_y: -(oy0 / 2),
+        alpha,
+    }
+}
+
+priv fn blit_glyph(mut eng: TextEngine, rg: font_raster.RasterGlyph, dst_x: u32, dst_y: u32) {
+    let gw = rg.width.to_u64()
+    let gh = rg.height.to_u64()
+    let aw = eng.atlas_w.to_u64()
+    let total = aw * eng.atlas_h.to_u64()
+    let dst: [u8] = eng.atlas.slice_mut(0u64, total)
+    for row in 0u64..gh {
+        let dst_base = (dst_y.to_u64() + row) * aw + dst_x.to_u64()
+        let src_base = row * gw
+        for col in 0u64..gw {
+            dst[dst_base + col] = rg.alpha[src_base + col]
+        }
+    }
+}
+
+pub fn TextEngine.ensure_glyph(
+    mut eng: TextEngine,
+    slot_u8: u8,
+    gid: u16,
+    codepoint: u32,
+    size_q: u32,
+) -> AtlasEntry {
+    let key = make_glyph_key(slot_u8, gid, codepoint, size_q)
+    if eng.entries.get_view(key) is .Some(hit) {
+        eng.hits += 1u64
+        return hit.to_owned()
+    }
+    eng.misses += 1u64
+    let sz = size_q.to_f32() * 0.5
+    let rg = if eng.supersample_small && sz <= 14.0 {
+        let hi = eng.cache.rasterize(eng.faces, slot_u8, gid, codepoint, sz * 2.0)
+        downsample_2x(move hi)
+    } else {
+        eng.cache.rasterize(eng.faces, slot_u8, gid, codepoint, sz)
+    }
+    if rg.width == 0u32 || rg.height == 0u32 {
+        let empty = AtlasEntry {
+            u0: 0u16,
+            v0: 0u16,
+            w: 0u16,
+            h: 0u16,
+            bearing_x: rg.bearing_x,
+            bearing_y: rg.bearing_y,
+        }
+        eng.entries.insert(key, empty)
+        return empty
+    }
+
+    let pos_opt = skyline_alloc(mut eng, rg.width, rg.height)
+    let pos = match pos_opt {
+        .Some(p) => p
+        .None => {
+            eng.reset_atlas()
+            match skyline_alloc(mut eng, rg.width, rg.height) {
+                .Some(p) => p
+                .None => {
+                    return AtlasEntry {
+                        u0: 0u16,
+                        v0: 0u16,
+                        w: 0u16,
+                        h: 0u16,
+                        bearing_x: rg.bearing_x,
+                        bearing_y: rg.bearing_y,
+                    }
+                }
+            }
+        }
+    }
+    let gx = pos.0
+    let gy = pos.1
+    blit_glyph(mut eng, rg, gx, gy)
+    mark_dirty_rows(mut eng, gy, gy + rg.height)
+
+    let entry = AtlasEntry {
+        u0: gx.to_u16(),
+        v0: gy.to_u16(),
+        w: rg.width.to_u16(),
+        h: rg.height.to_u16(),
+        bearing_x: rg.bearing_x,
+        bearing_y: rg.bearing_y,
+    }
+    eng.entries.insert(key, entry)
+    entry
+}
+
+/// Reusable shaped-glyph quad batch. Steady-state `clear()` + `push_*` avoids reallocs.
+pub struct TextBatch {
+    pub quads: Vec<GlyphQuad>
+    staging: std.bytes.Bytes
+}
+
+pub fn TextBatch.new(initial_quads: u64) -> TextBatch {
+    let cap = if initial_quads < 64u64 { 64u64 } else { initial_quads }
+    TextBatch {
+        quads: Vec.with_capacity(cap),
+        staging: std.bytes.Bytes.zeroed(cap * GLYPH_QUAD_BYTES),
+    }
+}
+
+pub fn TextBatch.clear(mut b: TextBatch) {
+    b.quads.clear()
+}
+
+pub fn TextBatch.len(b: TextBatch) -> u64 {
+    b.quads.len()
+}
+
+pub fn TextBatch.is_empty(b: TextBatch) -> bool {
+    b.quads.len() == 0u64
+}
+
+pub fn TextBatch.measure_width(
+    _b: TextBatch,
+    mut eng: TextEngine,
+    face: FontSlot,
+    px_size: f32,
+    text: str,
+) -> f32 {
+    eng.measure_width(face, px_size, text)
+}
+
+priv fn push_run_internal(
+    mut b: TextBatch,
+    mut eng: TextEngine,
+    face: FontSlot,
+    px_size: f32,
+    x: f32,
+    baseline_y: f32,
+    text: str,
+    rgba: u32,
+    flags: u32,
+    clip_x: u32,
+) -> f32 {
+    if text.len() == 0u64 {
+        return x
+    }
+    let q = quantize_size_q(px_size)
+    let sz = q.to_f32() * 0.5
+    let shaped = eng.cache.shape_cached(eng.faces, face.to_u8(), text, sz)
+    let pen_x = x
+    let has_clip = (flags & TF_CLIP_ACTIVE) != 0u32
+    let clip_x0 = (clip_x & 0xFFFFu32).to_f32()
+    let clip_x1 = ((clip_x >> 16u32) & 0xFFFFu32).to_f32()
+
+    for i in 0u64..shaped.len() {
+        let sg = shaped[i]
+        let entry = eng.ensure_glyph(sg.face_slot, sg.gid, sg.codepoint, q)
+        if entry.w > 0u16 && entry.h > 0u16 {
+            let qx = std.f32.floor(pen_x + sg.x_offset + entry.bearing_x.to_f32() + 0.5)
+            let qy = std.f32.floor(baseline_y - sg.y_offset - entry.bearing_y.to_f32() + 0.5)
+            let qw = entry.w.to_f32()
+            let qh = entry.h.to_f32()
+            if !has_clip || (qx + qw > clip_x0 && qx < clip_x1) {
+                b.quads.push(GlyphQuad {
+                    x: qx,
+                    y: qy,
+                    w: qw,
+                    h: qh,
+                    u0: entry.u0,
+                    v0: entry.v0,
+                    rgba,
+                    flags,
+                    clip_x,
+                })
+            }
+        }
+        pen_x += sg.x_advance
+    }
+    pen_x
+}
+
+pub fn TextBatch.push_text(
+    mut b: TextBatch,
+    mut eng: TextEngine,
+    face: FontSlot,
+    px_size: f32,
+    x: f32,
+    baseline_y: f32,
+    text: str,
+    rgba: u32,
+    flags: u32,
+) -> f32 {
+    push_run_internal(mut b, mut eng, face, px_size, x, baseline_y, text, rgba, flags & (~TF_CLIP_ACTIVE), 0u32)
+}
+
+pub fn TextBatch.push_text_top(
+    mut b: TextBatch,
+    mut eng: TextEngine,
+    face: FontSlot,
+    px_size: f32,
+    x: f32,
+    top_y: f32,
+    text: str,
+    rgba: u32,
+    flags: u32,
+) -> f32 {
+    let q = quantize_size_q(px_size)
+    let sz = q.to_f32() * 0.5
+    let m = eng.line_metrics(face, sz)
+    let base_y = std.f32.floor(top_y + m.ascent + 0.5)
+    push_run_internal(mut b, mut eng, face, sz, x, base_y, text, rgba, flags & (~TF_CLIP_ACTIVE), 0u32)
+}
+
+pub fn TextBatch.push_text_center(
+    mut b: TextBatch,
+    mut eng: TextEngine,
+    face: FontSlot,
+    px_size: f32,
+    cx: f32,
+    baseline_y: f32,
+    text: str,
+    rgba: u32,
+    flags: u32,
+) -> f32 {
+    let w = eng.measure_width(face, px_size, text)
+    let start_x = std.f32.floor(cx - w * 0.5 + 0.5)
+    push_run_internal(mut b, mut eng, face, px_size, start_x, baseline_y, text, rgba, flags & (~TF_CLIP_ACTIVE), 0u32)
+}
+
+pub fn TextBatch.push_text_right(
+    mut b: TextBatch,
+    mut eng: TextEngine,
+    face: FontSlot,
+    px_size: f32,
+    right_x: f32,
+    baseline_y: f32,
+    text: str,
+    rgba: u32,
+    flags: u32,
+) -> f32 {
+    let w = eng.measure_width(face, px_size, text)
+    let start_x = std.f32.floor(right_x - w + 0.5)
+    push_run_internal(mut b, mut eng, face, px_size, start_x, baseline_y, text, rgba, flags & (~TF_CLIP_ACTIVE), 0u32)
+}
+
+pub fn TextBatch.push_text_clipped(
+    mut b: TextBatch,
+    mut eng: TextEngine,
+    face: FontSlot,
+    px_size: f32,
+    x: f32,
+    baseline_y: f32,
+    max_w: f32,
+    text: str,
+    rgba: u32,
+    flags: u32,
+) -> f32 {
+    if max_w <= 0.0 {
+        return x
+    }
+    let c0_i = std.f32.floor(x).to_i32()
+    let c1_i = std.f32.ceil(x + max_w).to_i32()
+    let c0 = if c0_i < 0 { 0u32 } else if c0_i > 65535 { 65535u32 } else { c0_i.to_u32() }
+    let c1 = if c1_i < 0 { 0u32 } else if c1_i > 65535 { 65535u32 } else { c1_i.to_u32() }
+    if c1 <= c0 {
+        return x
+    }
+    let clip_word = pack_clip_x(c0, c1)
+    push_run_internal(mut b, mut eng, face, px_size, x, baseline_y, text, rgba, flags | TF_CLIP_ACTIVE, clip_word)
+}
+
+pub fn TextBatch.push_text_dpi(
+    mut b: TextBatch,
+    mut eng: TextEngine,
+    face: FontSlot,
+    px_size: f32,
+    scale: f32,
+    x: f32,
+    baseline_y: f32,
+    text: str,
+    rgba: u32,
+    flags: u32,
+) -> f32 {
+    let eff_scale = if std.f32.is_finite(scale) && scale > 0.0 { scale } else { 1.0 }
+    push_run_internal(
+        mut b,
+        mut eng,
+        face,
+        px_size * eff_scale,
+        x * eff_scale,
+        baseline_y * eff_scale,
+        text,
+        rgba,
+        flags & (~TF_CLIP_ACTIVE),
+        0u32,
+    )
+}
+
+pub fn TextBatch.write_quad_bytes(b: TextBatch, mut dst: [u8]) -> u64 {
+    let count = b.quads.len()
+    let needed = count * GLYPH_QUAD_BYTES
+    let limit = if dst.len < needed { dst.len / GLYPH_QUAD_BYTES } else { count }
+    for i in 0u64..limit {
+        encode_quad_le(b.quads[i], mut dst, i * GLYPH_QUAD_BYTES)
+    }
+    limit * GLYPH_QUAD_BYTES
+}
+
+pub fn TextBatch.pack_quad_bytes(mut b: TextBatch) -> [u8] {
+    let needed = b.quads.len() * GLYPH_QUAD_BYTES
+    if needed > b.staging.len() {
+        let cap = b.staging.len()
+        if cap < 2048u64 { cap = 2048u64 }
+        while cap < needed {
+            cap = cap * 2u64
+        }
+        b.staging = std.bytes.Bytes.zeroed(cap)
+    }
+    if needed > 0u64 {
+        let count = b.quads.len()
+        let sl: [u8] = b.staging.slice_mut(0u64, needed)
+        for i in 0u64..count {
+            encode_quad_le(b.quads[i], mut sl, i * GLYPH_QUAD_BYTES)
+        }
+    }
+    b.staging.view_of()[0u64..needed]
+}

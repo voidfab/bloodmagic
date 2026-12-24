@@ -1,0 +1,203 @@
+namespace bm_text_gpu
+
+pub const PARAMS_BYTES: u64 = 32u64
+
+/// Persistent zero-realloc Metal GPU buffer state for `MSL_TEXT_GPU_LIB`.
+/// Tracks dirty-row uploads for the R8 atlas (`0` bytes in steady state).
+pub struct MetalTextState {
+    pub atlas_buf: metal.Buffer
+    pub quad_buf: metal.Buffer
+    pub tile_counts_buf: metal.Buffer
+    pub tile_indices_buf: metal.Buffer
+    pub params_buf: metal.Buffer
+    clear_pipe: metal.Pipeline
+    bin_pipe: metal.Pipeline
+    params_staging: std.bytes.Bytes
+    pub atlas_w: u32
+    pub atlas_h: u32
+    pub screen_w: u32
+    pub screen_h: u32
+    pub tile_cols: u32
+    pub tile_rows: u32
+    pub max_quads: u32
+    pub max_per_tile: u32
+    pub last_quad_count: u32
+    pub last_atlas_bytes_uploaded: u64
+}
+
+priv fn pack_params(
+    mut dst: [u8],
+    width: u32,
+    height: u32,
+    atlas_w: u32,
+    atlas_h: u32,
+    quad_count: u32,
+    tile_cols: u32,
+    tile_rows: u32,
+    max_per_tile: u32,
+) {
+    put_u32_le(mut dst, 0u64, width)
+    put_u32_le(mut dst, 4u64, height)
+    put_u32_le(mut dst, 8u64, atlas_w)
+    put_u32_le(mut dst, 12u64, atlas_h)
+    put_u32_le(mut dst, 16u64, quad_count)
+    put_u32_le(mut dst, 20u64, tile_cols)
+    put_u32_le(mut dst, 24u64, tile_rows)
+    put_u32_le(mut dst, 28u64, max_per_tile)
+}
+
+pub fn MetalTextState.new(
+    dev: metal.Device,
+    lib_cache: metal.PipelineCache,
+    atlas_w: u32,
+    atlas_h: u32,
+    screen_w: u32,
+    screen_h: u32,
+    max_quads: u32,
+    max_per_tile: u32,
+) -> MetalTextState needs { metal.MetalSys } fails { metal.Error } {
+    if atlas_w == 0u32 || atlas_h == 0u32 || screen_w == 0u32 || screen_h == 0u32 {
+        fail metal.Error { message: "bm_text_gpu MetalTextState dimensions must be non-zero" }
+    }
+    let mq = if max_quads == 0u32 { 4096u32 } else { max_quads }
+    let mpt = if max_per_tile == 0u32 { DEFAULT_MAX_PER_TILE } else { max_per_tile }
+    let tile_cols = (screen_w + TILE_SIZE_PX - 1u32) / TILE_SIZE_PX
+    let tile_rows = (screen_h + TILE_SIZE_PX - 1u32) / TILE_SIZE_PX
+    let tile_total = tile_cols.to_u64() * tile_rows.to_u64()
+
+    let atlas_buf = dev.new_buffer(atlas_w.to_u64() * atlas_h.to_u64())?
+    errdefer atlas_buf.close()
+    let quad_buf = dev.new_buffer(mq.to_u64() * GLYPH_QUAD_BYTES)?
+    errdefer quad_buf.close()
+    let tile_counts_buf = dev.new_buffer(tile_total * 4u64)?
+    errdefer tile_counts_buf.close()
+    let tile_indices_buf = dev.new_buffer(tile_total * mpt.to_u64() * 4u64)?
+    errdefer tile_indices_buf.close()
+    let params_buf = dev.new_buffer(64u64)?
+    errdefer params_buf.close()
+
+    let clear_pipe = lib_cache.get("bmtg_clear_tiles")?
+    errdefer clear_pipe.close()
+    let bin_pipe = lib_cache.get("bmtg_bin_glyphs")?
+    errdefer bin_pipe.close()
+
+    MetalTextState {
+        atlas_buf,
+        quad_buf,
+        tile_counts_buf,
+        tile_indices_buf,
+        params_buf,
+        clear_pipe,
+        bin_pipe,
+        params_staging: std.bytes.Bytes.zeroed(PARAMS_BYTES),
+        atlas_w,
+        atlas_h,
+        screen_w,
+        screen_h,
+        tile_cols,
+        tile_rows,
+        max_quads: mq,
+        max_per_tile: mpt,
+        last_quad_count: 0u32,
+        last_atlas_bytes_uploaded: 0u64,
+    }
+}
+
+pub fn MetalTextState.close(move st: MetalTextState) needs { metal.MetalSys } {
+    st.bin_pipe.close()
+    st.clear_pipe.close()
+    st.params_buf.close()
+    st.tile_indices_buf.close()
+    st.tile_counts_buf.close()
+    st.quad_buf.close()
+    st.atlas_buf.close()
+}
+
+/// Uploads only newly dirtied atlas rows (`0` bytes in steady state) + active quad bytes + params.
+pub fn MetalTextState.upload_if_dirty(
+    mut st: MetalTextState,
+    mut eng: TextEngine,
+    mut batch: TextBatch,
+) -> u64 needs { metal.MetalSys } fails { metal.Error } {
+    let atlas_uploaded: u64 = 0u64
+    if eng.atlas_dirty && eng.dirty_y1 > eng.dirty_y0 {
+        let aw = st.atlas_w.to_u64()
+        let y0 = eng.dirty_y0.to_u64()
+        let y1 = if eng.dirty_y1 <= st.atlas_h { eng.dirty_y1.to_u64() } else { st.atlas_h.to_u64() }
+        if y1 > y0 {
+            let off = y0 * aw
+            let len = (y1 - y0) * aw
+            let view = eng.atlas_view()
+            let slice = view[off..off + len]
+            st.atlas_buf.write(off, slice)?
+            atlas_uploaded = len
+        }
+        eng.clear_dirty()
+    }
+    st.last_atlas_bytes_uploaded = atlas_uploaded
+
+    let raw_count = batch.len()
+    let capped = if raw_count > st.max_quads.to_u64() { st.max_quads.to_u64() } else { raw_count }
+    st.last_quad_count = capped.to_u32()
+
+    if capped > 0u64 {
+        let packed = batch.pack_quad_bytes()
+        let qbytes = capped * GLYPH_QUAD_BYTES
+        st.quad_buf.write(0u64, packed[0u64..qbytes])?
+    }
+
+    let p_sl: [u8] = st.params_staging.slice_mut(0u64, PARAMS_BYTES)
+    pack_params(
+        mut p_sl,
+        st.screen_w,
+        st.screen_h,
+        st.atlas_w,
+        st.atlas_h,
+        st.last_quad_count,
+        st.tile_cols,
+        st.tile_rows,
+        st.max_per_tile,
+    )
+    st.params_buf.write(0u64, st.params_staging.view_of())?
+    atlas_uploaded
+}
+
+pub fn MetalTextState.bind(
+    st: MetalTextState,
+    enc: metal.Encoder,
+    base_slot: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    enc.set_buffers(base_slot, [
+        st.params_buf.at(0u64),
+        st.atlas_buf.at(0u64),
+        st.quad_buf.at(0u64),
+        st.tile_counts_buf.at(0u64),
+        st.tile_indices_buf.at(0u64),
+    ])?
+}
+
+pub fn MetalTextState.encode_bin(
+    st: MetalTextState,
+    enc: metal.Encoder,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let tile_total = st.tile_cols.to_u64() * st.tile_rows.to_u64()
+    let clear_tg = if tile_total < 64u64 { tile_total } else { 64u64 }
+    enc.set_pipeline(st.clear_pipe)?
+    enc.set_buffers(0u64, [st.params_buf.at(0u64), st.tile_counts_buf.at(0u64)])?
+    enc.dispatch_threads(tile_total, 1u64, 1u64, clear_tg, 1u64, 1u64)?
+    enc.memory_barrier(.Buffers)?
+
+    if st.last_quad_count > 0u32 {
+        let qn = st.last_quad_count.to_u64()
+        let bin_tg = if qn < 64u64 { qn } else { 64u64 }
+        enc.set_pipeline(st.bin_pipe)?
+        enc.set_buffers(0u64, [
+            st.params_buf.at(0u64),
+            st.quad_buf.at(0u64),
+            st.tile_counts_buf.at(0u64),
+            st.tile_indices_buf.at(0u64),
+        ])?
+        enc.dispatch_threads(qn, 1u64, 1u64, bin_tg, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+    }
+}
