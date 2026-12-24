@@ -842,6 +842,22 @@ pk_encode();`
     code: `// web_fluid_sheet — zero-import fluid + PBR + DAG + NFA
 fluid_step(); sheet_recalc();
 rx_match();`
+  },
+  {
+    id: "sigint_feed",
+    cmdId: 31,
+    name: "SIGINT Feed Studio",
+    primitive: "bm_media_ingest + bm_video_surface + bm_sensor_bus + bm_device_discovery",
+    wasmSize: "31.3 KB",
+    wasmBytes: "32,042 B",
+    gpuMs: "0.63 ms",
+    wgslLines: "Multiview YUV/NV12 + SRTLA/HLS + Sensor Bus + UPnP/DB Discovery",
+    href: "./web_sigint_feed/",
+    tagline: "PostIndustrial 1+5 multiview YUV/NV12/UYVY/P010 mosaic, SRTLA bonding, HLS ladder, MQTT sensor bus & XXE-proof UPnP/DB discovery w/ URI redaction.",
+    guarantees: "caps: [] · 0 WASM imports · 58 exports · 0.63 ms Metal",
+    code: `// web_sigint_feed — zero-import multiview + ingest + sensors + discovery
+mv_step(); in_set_uri();
+dd_sweep_ttl();`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

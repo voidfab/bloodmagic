@@ -107,6 +107,7 @@
     { slug: "web_probe_graph", title: "Probe & Graph Studio", pkg: "bm_gi_probes", desc: "PostIndustrial L2 SH9 GI probes, Barnes-Hut/DAG graph, scoped hotkey router & TLV/CRC32C inspector." },
     { slug: "web_signature_showcase", title: "Signature Showcase", pkg: "bm_app", desc: "Unified multi-primitive BloodMagic showcase." },
     { slug: "web_shadow_midi", title: "Shadow & MIDI Studio", pkg: "bm_soft_shadows", desc: "PostIndustrial CSM/PCSS soft shadows, SDF bevel FX, rich block editor & 16-step MIDI arpeggiator." },
+    { slug: "web_sigint_feed", title: "SIGINT Feed Studio", pkg: "bm_media_ingest", desc: "PostIndustrial 1+5 multiview YUV/NV12 mosaic, SRTLA/HLS ingest, MQTT sensor bus & UPnP/DB discovery." },
     { slug: "web_strand_hsm", title: "Strand & HSM Studio", pkg: "bm_spline_mesh", desc: "Dark Aero Bishop spline sweeper, XPBD hair strands, CSV pivot lab & hierarchical statechart." },
     { slug: "web_synth_rig", title: "Synth & Rig Studio", pkg: "bm_synth_dsp", desc: "Dark Aero FABRIK IK puppet, PolyBLEP/FFT synth & 3D L-System growth with window.__bloodmagic." },
     { slug: "web_terrain_audio", title: "Terrain & Audio Studio", pkg: "bm_terrain_erosion", desc: "Dark Aero hydraulic/thermal terrain erosion, SAH BVH raycast, modular audio DAG & Flexbox solver." },
