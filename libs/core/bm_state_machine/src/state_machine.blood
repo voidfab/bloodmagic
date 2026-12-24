@@ -1,0 +1,1227 @@
+namespace bm_state_machine
+
+pub const MAX_HSM_DEPTH: u64 = 16u64
+pub const DEFAULT_TRACE_CAPACITY: u64 = 64u64
+pub const DEFAULT_DEFER_CAPACITY: u64 = 64u64
+pub const DEFAULT_MAX_FLAGS: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+pub enum HsmError {
+    UnknownState { id: u32 }
+    DuplicateState { id: u32 }
+    InvalidParent { state: u32, parent: u32 }
+    InvalidInitialChild { state: u32, child: u32 }
+    CycleDetected { state: u32 }
+    DepthExceeded { state: u32, depth: u64 }
+    InvalidFlagId { flag_id: u32 }
+    EmptyGraph
+    InvalidEvent
+    QueueFull
+}
+
+pub struct HsmState {
+    pub id: u32
+    pub name: str
+    pub parent: Option<u32>
+    pub initial_child: Option<u32>
+    pub use_history: bool
+    pub deferred_events: Vec<str>
+}
+
+pub struct HsmTransition {
+    pub source: u32
+    pub event_name: str
+    pub target: u32
+    pub guard_flag_id: Option<u32>
+    pub guard_expected: bool
+    pub guard_min_val: Option<i64>
+}
+
+pub struct HsmGraph {
+    pub states: Vec<HsmState>
+    pub transitions: Vec<HsmTransition>
+    pub root_initial: Option<u32>
+}
+
+pub struct TransitionPlan {
+    pub source: u32
+    pub target: u32
+    pub lca: Option<u32>
+    pub exit_list: Vec<u32>
+    pub entry_list: Vec<u32>
+    pub resolved_leaf: u32
+}
+
+pub struct TraceEntry {
+    pub seq: u64
+    pub event_name: str
+    pub from_state: u32
+    pub to_state: u32
+    pub lca: Option<u32>
+    pub exited: Vec<u32>
+    pub entered: Vec<u32>
+    pub replayed: bool
+}
+
+pub struct StepResult {
+    pub handled: bool
+    pub deferred: bool
+    pub blocked_by_guard: bool
+    pub transitioned: bool
+    pub current_state: u32
+    pub exit_list: Vec<u32>
+    pub entry_list: Vec<u32>
+    pub replayed_count: u64
+}
+
+pub struct HsmInstance {
+    pub current_state: u32
+    pub flags: Vec<i64>
+    pub history: Vec<Option<u32>>
+    pub deferred_queue: Vec<str>
+    pub defer_capacity: u64
+    pub trace: Vec<TraceEntry>
+    pub trace_capacity: u64
+    pub trace_start: u64
+    pub total_transitions: u64
+    pub next_seq: u64
+    pub started: bool
+}
+
+priv fn bytes_to_str_lossless(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_u64_decimal(mut out: std.bytes.Bytes, v_in: u64) {
+    let v = v_in
+    if v == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let digits = std.bytes.Bytes.with_capacity(20u64)
+    while v > 0u64 {
+        let d = (v % 10u64).to_u8()
+        digits.push_byte(48u8 + d)
+        v = v / 10u64
+    }
+    let n = digits.len()
+    for i in 0u64..n {
+        out.push_byte(digits.byte(n - 1u64 - i))
+    }
+}
+
+priv fn push_i64_decimal(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(45u8)
+        let mag = (-(v + 1i64)).to_u64() + 1u64
+        push_u64_decimal(mut out, mag)
+    } else {
+        push_u64_decimal(mut out, v.to_u64())
+    }
+}
+
+priv fn clone_u32_vec(src: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn clone_str_vec(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..src.len() {
+        out.push(src[i].clone())
+    }
+    move out
+}
+
+priv fn contains_u32(list: Vec<u32>, target: u32) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_str(list: Vec<str>, target: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn reverse_u32_vec(src: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = src.len()
+    for i in 0u64..n {
+        out.push(src[n - 1u64 - i])
+    }
+    move out
+}
+
+priv fn find_state_idx(g: HsmGraph, id: u32) -> Option<u64> {
+    for i in 0u64..g.states.len() {
+        if g.states[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn state_name_or_id(g: HsmGraph, id: u32) -> str {
+    match find_state_idx(g, id) {
+        .Some(idx) => g.states[idx].name.clone()
+        .None => "s_${id}"
+    }
+}
+
+priv fn is_mermaid_ident_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+priv fn is_safe_mermaid_ident(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        if !is_mermaid_ident_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_mermaid_id(mut out: std.bytes.Bytes, s: HsmState) {
+    if is_safe_mermaid_ident(s.name) {
+        out.push_str(s.name)
+    } else {
+        out.push_str("s_")
+        push_u64_decimal(mut out, s.id.to_u64())
+    }
+}
+
+priv fn push_mermaid_id_by_u32(mut out: std.bytes.Bytes, g: HsmGraph, id: u32) {
+    match find_state_idx(g, id) {
+        .Some(idx) => push_mermaid_id(mut out, g.states[idx])
+        .None => {
+            out.push_str("s_")
+            push_u64_decimal(mut out, id.to_u64())
+        }
+    }
+}
+
+priv fn push_sanitized_label(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 10u8 || b == 13u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+pub fn HsmGraph.new() -> HsmGraph {
+    HsmGraph {
+        states: Vec.new<HsmState>()
+        transitions: Vec.new<HsmTransition>()
+        root_initial: .None
+    }
+}
+
+pub fn HsmGraph.add_state(
+    mut g: HsmGraph,
+    id: u32,
+    name: str,
+    parent: Option<u32>,
+    initial_child: Option<u32>,
+    use_history: bool,
+) -> Result<(), HsmError> {
+    match find_state_idx(g, id) {
+        .Some(_) => return .Err(HsmError.DuplicateState { id: id })
+        .None => ()
+    }
+    g.states.push(HsmState {
+        id: id
+        name: name.clone()
+        parent: parent
+        initial_child: initial_child
+        use_history: use_history
+        deferred_events: Vec.new<str>()
+    })
+    .Ok(())
+}
+
+pub fn HsmGraph.set_root_initial(mut g: HsmGraph, state_id: u32) -> Result<(), HsmError> {
+    match find_state_idx(g, state_id) {
+        .None => return .Err(HsmError.UnknownState { id: state_id })
+        .Some(_) => ()
+    }
+    g.root_initial = .Some(state_id)
+    .Ok(())
+}
+
+pub fn HsmGraph.set_initial_child(mut g: HsmGraph, parent_id: u32, child_id: u32) -> Result<(), HsmError> {
+    let pidx = match find_state_idx(g, parent_id) {
+        .Some(i) => i
+        .None => return .Err(HsmError.UnknownState { id: parent_id })
+    }
+    let cidx = match find_state_idx(g, child_id) {
+        .Some(i) => i
+        .None => return .Err(HsmError.InvalidInitialChild { state: parent_id, child: child_id })
+    }
+    match g.states[cidx].parent {
+        .Some(pid) => {
+            if pid != parent_id {
+                return .Err(HsmError.InvalidInitialChild { state: parent_id, child: child_id })
+            }
+        }
+        .None => return .Err(HsmError.InvalidInitialChild { state: parent_id, child: child_id })
+    }
+    g.states[pidx].initial_child = .Some(child_id)
+    .Ok(())
+}
+
+pub fn HsmGraph.defer_event(mut g: HsmGraph, state_id: u32, event_name: str) -> Result<(), HsmError> {
+    if event_name.is_empty() {
+        return .Err(HsmError.InvalidEvent)
+    }
+    let idx = match find_state_idx(g, state_id) {
+        .Some(i) => i
+        .None => return .Err(HsmError.UnknownState { id: state_id })
+    }
+    if !contains_str(g.states[idx].deferred_events, event_name) {
+        g.states[idx].deferred_events.push(event_name.clone())
+    }
+    .Ok(())
+}
+
+pub fn HsmGraph.add_transition(
+    mut g: HsmGraph,
+    source: u32,
+    event_name: str,
+    target: u32,
+) -> Result<(), HsmError> {
+    if event_name.is_empty() {
+        return .Err(HsmError.InvalidEvent)
+    }
+    match find_state_idx(g, source) {
+        .None => return .Err(HsmError.UnknownState { id: source })
+        .Some(_) => ()
+    }
+    match find_state_idx(g, target) {
+        .None => return .Err(HsmError.UnknownState { id: target })
+        .Some(_) => ()
+    }
+    g.transitions.push(HsmTransition {
+        source: source
+        event_name: event_name.clone()
+        target: target
+        guard_flag_id: .None
+        guard_expected: true
+        guard_min_val: .None
+    })
+    .Ok(())
+}
+
+pub fn HsmGraph.add_guarded_transition(
+    mut g: HsmGraph,
+    source: u32,
+    event_name: str,
+    target: u32,
+    flag_id: u32,
+    expected: bool,
+) -> Result<(), HsmError> {
+    if event_name.is_empty() {
+        return .Err(HsmError.InvalidEvent)
+    }
+    match find_state_idx(g, source) {
+        .None => return .Err(HsmError.UnknownState { id: source })
+        .Some(_) => ()
+    }
+    match find_state_idx(g, target) {
+        .None => return .Err(HsmError.UnknownState { id: target })
+        .Some(_) => ()
+    }
+    g.transitions.push(HsmTransition {
+        source: source
+        event_name: event_name.clone()
+        target: target
+        guard_flag_id: .Some(flag_id)
+        guard_expected: expected
+        guard_min_val: .None
+    })
+    .Ok(())
+}
+
+pub fn HsmGraph.add_threshold_transition(
+    mut g: HsmGraph,
+    source: u32,
+    event_name: str,
+    target: u32,
+    flag_id: u32,
+    min_val: i64,
+) -> Result<(), HsmError> {
+    if event_name.is_empty() {
+        return .Err(HsmError.InvalidEvent)
+    }
+    match find_state_idx(g, source) {
+        .None => return .Err(HsmError.UnknownState { id: source })
+        .Some(_) => ()
+    }
+    match find_state_idx(g, target) {
+        .None => return .Err(HsmError.UnknownState { id: target })
+        .Some(_) => ()
+    }
+    g.transitions.push(HsmTransition {
+        source: source
+        event_name: event_name.clone()
+        target: target
+        guard_flag_id: .Some(flag_id)
+        guard_expected: true
+        guard_min_val: .Some(min_val)
+    })
+    .Ok(())
+}
+
+pub fn HsmGraph.state_count(g: HsmGraph) -> u64 {
+    g.states.len()
+}
+
+pub fn HsmGraph.transition_count(g: HsmGraph) -> u64 {
+    g.transitions.len()
+}
+
+priv fn ancestry_root_to_state(g: HsmGraph, state_id: u32) -> Result<Vec<u32>, HsmError> {
+    let rev: Vec<u32> = []
+    let cur = state_id
+    let depth = 0u64
+    let done = false
+    while !done {
+        let idx = match find_state_idx(g, cur) {
+            .Some(i) => i
+            .None => return .Err(HsmError.UnknownState { id: cur })
+        }
+        if contains_u32(rev, cur) {
+            return .Err(HsmError.CycleDetected { state: cur })
+        }
+        rev.push(cur)
+        match g.states[idx].parent {
+            .None => {
+                done = true
+            }
+            .Some(pid) => {
+                match find_state_idx(g, pid) {
+                    .None => return .Err(HsmError.InvalidParent { state: cur, parent: pid })
+                    .Some(_) => ()
+                }
+                depth += 1u64
+                if depth > MAX_HSM_DEPTH {
+                    return .Err(HsmError.DepthExceeded { state: state_id, depth: depth })
+                }
+                if contains_u32(rev, pid) {
+                    return .Err(HsmError.CycleDetected { state: pid })
+                }
+                cur = pid
+            }
+        }
+    }
+    .Ok(reverse_u32_vec(rev))
+}
+
+pub fn HsmGraph.validate(g: HsmGraph) -> Result<(), HsmError> {
+    if g.states.is_empty() {
+        return .Err(HsmError.EmptyGraph)
+    }
+    for i in 0u64..g.states.len() {
+        let s = g.states[i]
+        for j in (i + 1u64)..g.states.len() {
+            if g.states[j].id == s.id {
+                return .Err(HsmError.DuplicateState { id: s.id })
+            }
+        }
+        let _ = match ancestry_root_to_state(g, s.id) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        match s.initial_child {
+            .None => ()
+            .Some(cid) => {
+                let cidx = match find_state_idx(g, cid) {
+                    .Some(idx) => idx
+                    .None => return .Err(HsmError.InvalidInitialChild { state: s.id, child: cid })
+                }
+                match g.states[cidx].parent {
+                    .Some(pid) => {
+                        if pid != s.id {
+                            return .Err(HsmError.InvalidInitialChild { state: s.id, child: cid })
+                        }
+                    }
+                    .None => return .Err(HsmError.InvalidInitialChild { state: s.id, child: cid })
+                }
+            }
+        }
+    }
+    match g.root_initial {
+        .None => ()
+        .Some(rid) => {
+            match find_state_idx(g, rid) {
+                .None => return .Err(HsmError.UnknownState { id: rid })
+                .Some(_) => ()
+            }
+        }
+    }
+    for i in 0u64..g.transitions.len() {
+        let t = g.transitions[i]
+        if t.event_name.is_empty() {
+            return .Err(HsmError.InvalidEvent)
+        }
+        match find_state_idx(g, t.source) {
+            .None => return .Err(HsmError.UnknownState { id: t.source })
+            .Some(_) => ()
+        }
+        match find_state_idx(g, t.target) {
+            .None => return .Err(HsmError.UnknownState { id: t.target })
+            .Some(_) => ()
+        }
+    }
+    .Ok(())
+}
+
+pub fn HsmGraph.state_depth(g: HsmGraph, state_id: u32) -> Result<u64, HsmError> {
+    let path = match ancestry_root_to_state(g, state_id) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(path.len() - 1u64)
+}
+
+priv fn is_direct_child(g: HsmGraph, parent_id: u32, child_id: u32) -> bool {
+    match find_state_idx(g, child_id) {
+        .None => false
+        .Some(cidx) => {
+            match g.states[cidx].parent {
+                .Some(pid) => pid == parent_id
+                .None => false
+            }
+        }
+    }
+}
+
+priv fn resolve_descendants(
+    g: HsmGraph,
+    history: Vec<Option<u32>>,
+    start_id: u32,
+) -> Result<Vec<u32>, HsmError> {
+    let chain: Vec<u32> = []
+    let cur = start_id
+    let steps = 0u64
+    let done = false
+    while !done {
+        let idx = match find_state_idx(g, cur) {
+            .Some(i) => i
+            .None => return .Err(HsmError.UnknownState { id: cur })
+        }
+        let s = g.states[idx]
+        let next_opt: Option<u32> = .None
+        if s.use_history && idx < history.len() {
+            match history[idx] {
+                .Some(h_id) => {
+                    if is_direct_child(g, s.id, h_id) {
+                        next_opt = .Some(h_id)
+                    }
+                }
+                .None => ()
+            }
+        }
+        match next_opt {
+            .None => {
+                next_opt = s.initial_child
+            }
+            .Some(_) => ()
+        }
+        match next_opt {
+            .None => {
+                done = true
+            }
+            .Some(child_id) => {
+                if child_id == start_id || contains_u32(chain, child_id) {
+                    return .Err(HsmError.CycleDetected { state: child_id })
+                }
+                steps += 1u64
+                if steps > MAX_HSM_DEPTH {
+                    return .Err(HsmError.DepthExceeded { state: child_id, depth: steps })
+                }
+                chain.push(child_id)
+                cur = child_id
+            }
+        }
+    }
+    .Ok(move chain)
+}
+
+pub fn plan_transition(
+    g: HsmGraph,
+    history: Vec<Option<u32>>,
+    from_state: u32,
+    target_state: u32,
+) -> Result<TransitionPlan, HsmError> {
+    let path_from = match ancestry_root_to_state(g, from_state) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let path_to = match ancestry_root_to_state(g, target_state) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let exit_list: Vec<u32> = []
+    let entry_list: Vec<u32> = []
+    let lca: Option<u32> = .None
+    if from_state == target_state {
+        let idx = match find_state_idx(g, from_state) {
+            .Some(i) => i
+            .None => return .Err(HsmError.UnknownState { id: from_state })
+        }
+        lca = g.states[idx].parent
+        exit_list.push(from_state)
+        entry_list.push(target_state)
+    } else {
+        let min_len = if path_from.len() < path_to.len() { path_from.len() } else { path_to.len() }
+        let k = 0u64
+        while k < min_len && path_from[k] == path_to[k] {
+            k += 1u64
+        }
+        if k > 0u64 {
+            lca = .Some(path_from[k - 1u64])
+        }
+        let ei = path_from.len()
+        while ei > k {
+            ei -= 1u64
+            exit_list.push(path_from[ei])
+        }
+        for ni in k..path_to.len() {
+            entry_list.push(path_to[ni])
+        }
+    }
+    let tail = match resolve_descendants(g, history, target_state) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..tail.len() {
+        entry_list.push(tail[i])
+    }
+    let resolved_leaf = if entry_list.is_empty() {
+        target_state
+    } else {
+        entry_list[entry_list.len() - 1u64]
+    }
+    .Ok(TransitionPlan {
+        source: from_state
+        target: target_state
+        lca: lca
+        exit_list: move exit_list
+        entry_list: move entry_list
+        resolved_leaf: resolved_leaf
+    })
+}
+
+priv fn make_empty_history(count: u64) -> Vec<Option<u32>> {
+    let h: Vec<Option<u32>> = []
+    for _i in 0u64..count {
+        h.push(.None)
+    }
+    move h
+}
+
+priv fn make_zero_flags(count: u64) -> Vec<i64> {
+    let f: Vec<i64> = []
+    for _i in 0u64..count {
+        f.push(0i64)
+    }
+    move f
+}
+
+priv fn push_trace(mut inst: HsmInstance, move entry: TraceEntry) {
+    if inst.trace_capacity == 0u64 {
+        return
+    }
+    if inst.trace.len() < inst.trace_capacity {
+        inst.trace.push(move entry)
+    } else {
+        let slot = inst.trace_start % inst.trace_capacity
+        inst.trace[slot] = move entry
+        inst.trace_start = (inst.trace_start + 1u64) % inst.trace_capacity
+    }
+}
+
+priv fn clone_trace_entry(e: TraceEntry) -> TraceEntry {
+    TraceEntry {
+        seq: e.seq
+        event_name: e.event_name.clone()
+        from_state: e.from_state
+        to_state: e.to_state
+        lca: e.lca
+        exited: clone_u32_vec(e.exited)
+        entered: clone_u32_vec(e.entered)
+        replayed: e.replayed
+    }
+}
+
+pub fn HsmInstance.ordered_trace(inst: HsmInstance) -> Vec<TraceEntry> {
+    let out: Vec<TraceEntry> = []
+    let n = inst.trace.len()
+    for i in 0u64..n {
+        let idx = (inst.trace_start + i) % n
+        out.push(clone_trace_entry(inst.trace[idx]))
+    }
+    move out
+}
+
+pub fn HsmInstance.new(
+    g: HsmGraph,
+    flag_count: u64,
+    trace_capacity: u64,
+    defer_capacity: u64,
+) -> Result<HsmInstance, HsmError> {
+    match g.validate() {
+        .Ok(_) => ()
+        .Err(e) => return .Err(e)
+    }
+    let root_id = match g.root_initial {
+        .Some(id) => id
+        .None => g.states[0u64].id
+    }
+    let history = make_empty_history(g.states.len())
+    let path_to = match ancestry_root_to_state(g, root_id) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let tail = match resolve_descendants(g, history, root_id) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let entry: Vec<u32> = []
+    for i in 0u64..path_to.len() {
+        entry.push(path_to[i])
+    }
+    for i in 0u64..tail.len() {
+        entry.push(tail[i])
+    }
+    let leaf = entry[entry.len() - 1u64]
+    let inst = HsmInstance {
+        current_state: leaf
+        flags: make_zero_flags(flag_count)
+        history: move history
+        deferred_queue: Vec.new<str>()
+        defer_capacity: defer_capacity
+        trace: Vec.new<TraceEntry>()
+        trace_capacity: trace_capacity
+        trace_start: 0u64
+        total_transitions: 0u64
+        next_seq: 1u64
+        started: true
+    }
+    let init_entry = TraceEntry {
+        seq: 0u64
+        event_name: "<init>"
+        from_state: leaf
+        to_state: leaf
+        lca: .None
+        exited: Vec.new<u32>()
+        entered: move entry
+        replayed: false
+    }
+    push_trace(mut inst, move init_entry)
+    .Ok(move inst)
+}
+
+pub fn HsmInstance.set_flag(mut inst: HsmInstance, flag_id: u32, value: i64) -> Result<(), HsmError> {
+    let idx = flag_id.to_u64()
+    if idx >= inst.flags.len() {
+        return .Err(HsmError.InvalidFlagId { flag_id: flag_id })
+    }
+    inst.flags[idx] = value
+    .Ok(())
+}
+
+pub fn HsmInstance.set_bool_flag(mut inst: HsmInstance, flag_id: u32, value: bool) -> Result<(), HsmError> {
+    inst.set_flag(flag_id, if value { 1i64 } else { 0i64 })
+}
+
+pub fn HsmInstance.get_flag(inst: HsmInstance, flag_id: u32) -> Result<i64, HsmError> {
+    let idx = flag_id.to_u64()
+    if idx >= inst.flags.len() {
+        return .Err(HsmError.InvalidFlagId { flag_id: flag_id })
+    }
+    .Ok(inst.flags[idx])
+}
+
+priv fn eval_guard(inst: HsmInstance, t: HsmTransition) -> Result<bool, HsmError> {
+    match t.guard_flag_id {
+        .None => .Ok(true)
+        .Some(fid) => {
+            let idx = fid.to_u64()
+            if idx >= inst.flags.len() {
+                return .Err(HsmError.InvalidFlagId { flag_id: fid })
+            }
+            let val = inst.flags[idx]
+            match t.guard_min_val {
+                .Some(min_v) => .Ok(val >= min_v)
+                .None => {
+                    let b = val != 0i64
+                    .Ok(b == t.guard_expected)
+                }
+            }
+        }
+    }
+}
+
+priv fn record_shallow_history(g: HsmGraph, mut history: Vec<Option<u32>>, exit_list: Vec<u32>) {
+    for i in 0u64..exit_list.len() {
+        let sid = exit_list[i]
+        match find_state_idx(g, sid) {
+            .None => ()
+            .Some(sidx) => {
+                match g.states[sidx].parent {
+                    .None => ()
+                    .Some(pid) => {
+                        match find_state_idx(g, pid) {
+                            .None => ()
+                            .Some(pidx) => {
+                                if g.states[pidx].use_history && pidx < history.len() {
+                                    history[pidx] = .Some(sid)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn is_event_deferred_by_any(g: HsmGraph, state_ids: Vec<u32>, event_name: str) -> bool {
+    for i in 0u64..state_ids.len() {
+        match find_state_idx(g, state_ids[i]) {
+            .None => ()
+            .Some(idx) => {
+                if contains_str(g.states[idx].deferred_events, event_name) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn pop_deferred_for_exited(
+    g: HsmGraph,
+    mut inst: HsmInstance,
+    exit_list: Vec<u32>,
+) -> Vec<str> {
+    let to_replay: Vec<str> = []
+    let kept: Vec<str> = []
+    for i in 0u64..inst.deferred_queue.len() {
+        let ev = inst.deferred_queue[i].clone()
+        if is_event_deferred_by_any(g, exit_list, ev) {
+            to_replay.push(ev)
+        } else {
+            kept.push(ev)
+        }
+    }
+    inst.deferred_queue = move kept
+    move to_replay
+}
+
+priv fn dispatch_one(
+    g: HsmGraph,
+    mut inst: HsmInstance,
+    event_name: str,
+    replayed: bool,
+) -> Result<StepResult, HsmError> {
+    if event_name.is_empty() {
+        return .Err(HsmError.InvalidEvent)
+    }
+    let active_root_to_leaf = match ancestry_root_to_state(g, inst.current_state) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let active_leaf_to_root = reverse_u32_vec(active_root_to_leaf)
+    let matched_target: Option<u32> = .None
+    let blocked = false
+    for ai in 0u64..active_leaf_to_root.len() {
+        let sid = active_leaf_to_root[ai]
+        for ti in 0u64..g.transitions.len() {
+            let t = g.transitions[ti]
+            if t.source == sid && t.event_name == event_name {
+                let ok = match eval_guard(inst, t) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                if ok {
+                    matched_target = .Some(t.target)
+                    break
+                } else {
+                    blocked = true
+                }
+            }
+        }
+        match matched_target {
+            .Some(_) => break
+            .None => ()
+        }
+    }
+    match matched_target {
+        .Some(target_id) => {
+            let from_state = inst.current_state
+            let plan = match plan_transition(g, inst.history, from_state, target_id) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            record_shallow_history(g, mut inst.history, plan.exit_list)
+            inst.current_state = plan.resolved_leaf
+            inst.total_transitions += 1u64
+            let seq = inst.next_seq
+            inst.next_seq += 1u64
+            push_trace(mut inst, TraceEntry {
+                seq: seq
+                event_name: event_name.clone()
+                from_state: from_state
+                to_state: plan.resolved_leaf
+                lca: plan.lca
+                exited: clone_u32_vec(plan.exit_list)
+                entered: clone_u32_vec(plan.entry_list)
+                replayed: replayed
+            })
+            .Ok(StepResult {
+                handled: true
+                deferred: false
+                blocked_by_guard: false
+                transitioned: true
+                current_state: plan.resolved_leaf
+                exit_list: move plan.exit_list
+                entry_list: move plan.entry_list
+                replayed_count: 0u64
+            })
+        }
+        .None => {
+            if !blocked && is_event_deferred_by_any(g, active_leaf_to_root, event_name) {
+                if inst.deferred_queue.len() >= inst.defer_capacity {
+                    return .Err(HsmError.QueueFull)
+                }
+                inst.deferred_queue.push(event_name.clone())
+                return .Ok(StepResult {
+                    handled: false
+                    deferred: true
+                    blocked_by_guard: false
+                    transitioned: false
+                    current_state: inst.current_state
+                    exit_list: Vec.new<u32>()
+                    entry_list: Vec.new<u32>()
+                    replayed_count: 0u64
+                })
+            }
+            .Ok(StepResult {
+                handled: false
+                deferred: false
+                blocked_by_guard: blocked
+                transitioned: false
+                current_state: inst.current_state
+                exit_list: Vec.new<u32>()
+                entry_list: Vec.new<u32>()
+                replayed_count: 0u64
+            })
+        }
+    }
+}
+
+pub fn HsmInstance.send_event(
+    mut inst: HsmInstance,
+    g: HsmGraph,
+    event_name: str,
+) -> Result<StepResult, HsmError> {
+    let first = match dispatch_one(g, mut inst, event_name, false) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if !first.transitioned {
+        return .Ok(move first)
+    }
+    let replay_limit = inst.defer_capacity * 2u64 + 1u64
+    let replayed_total = 0u64
+    let pending = pop_deferred_for_exited(g, mut inst, first.exit_list)
+    let cursor = 0u64
+    while cursor < pending.len() && replayed_total < replay_limit {
+        let ev = pending[cursor].clone()
+        cursor += 1u64
+        let step = match dispatch_one(g, mut inst, ev, true) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        replayed_total += 1u64
+        if step.transitioned {
+            let more = pop_deferred_for_exited(g, mut inst, step.exit_list)
+            for mi in 0u64..more.len() {
+                pending.push(more[mi].clone())
+            }
+        }
+    }
+    .Ok(StepResult {
+        handled: first.handled
+        deferred: first.deferred
+        blocked_by_guard: first.blocked_by_guard
+        transitioned: first.transitioned
+        current_state: inst.current_state
+        exit_list: move first.exit_list
+        entry_list: move first.entry_list
+        replayed_count: replayed_total
+    })
+}
+
+pub fn replay_events(
+    g: HsmGraph,
+    initial_flags: Vec<i64>,
+    events: Vec<str>,
+    trace_capacity: u64,
+    defer_capacity: u64,
+) -> Result<HsmInstance, HsmError> {
+    let inst = match HsmInstance.new(g, initial_flags.len(), trace_capacity, defer_capacity) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..initial_flags.len() {
+        inst.flags[i] = initial_flags[i]
+    }
+    for i in 0u64..events.len() {
+        let _ = match inst.send_event(g, events[i]) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(move inst)
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, depth: u64) {
+    for _i in 0u64..depth {
+        out.push_str("    ")
+    }
+}
+
+priv fn has_children(g: HsmGraph, parent_id: u32) -> bool {
+    for i in 0u64..g.states.len() {
+        match g.states[i].parent {
+            .Some(pid) => {
+                if pid == parent_id {
+                    return true
+                }
+            }
+            .None => ()
+        }
+    }
+    false
+}
+
+priv fn export_mermaid_state(mut out: std.bytes.Bytes, g: HsmGraph, s: HsmState, depth: u64) {
+    let composite = has_children(g, s.id)
+    if composite {
+        push_indent(mut out, depth)
+        out.push_str("state ")
+        if !is_safe_mermaid_ident(s.name) {
+            out.push_byte(34u8)
+            push_sanitized_label(mut out, s.name)
+            out.push_str("\" as ")
+        }
+        push_mermaid_id(mut out, s)
+        out.push_str(" {\n")
+        if s.use_history {
+            push_indent(mut out, depth + 1u64)
+            out.push_str("%% shallow_history\n")
+        }
+        match s.initial_child {
+            .Some(cid) => {
+                push_indent(mut out, depth + 1u64)
+                out.push_str("[*] --> ")
+                push_mermaid_id_by_u32(mut out, g, cid)
+                out.push_byte(10u8)
+            }
+            .None => ()
+        }
+        for i in 0u64..g.states.len() {
+            let child = g.states[i]
+            match child.parent {
+                .Some(pid) => {
+                    if pid == s.id {
+                        export_mermaid_state(mut out, g, child, depth + 1u64)
+                    }
+                }
+                .None => ()
+            }
+        }
+        push_indent(mut out, depth)
+        out.push_str("}\n")
+    } else {
+        push_indent(mut out, depth)
+        if !is_safe_mermaid_ident(s.name) {
+            out.push_str("state ")
+            out.push_byte(34u8)
+            push_sanitized_label(mut out, s.name)
+            out.push_str("\" as ")
+        }
+        push_mermaid_id(mut out, s)
+        out.push_byte(10u8)
+    }
+}
+
+pub fn export_mermaid(g: HsmGraph) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("stateDiagram-v2\n")
+    match g.root_initial {
+        .Some(rid) => {
+            out.push_str("    [*] --> ")
+            push_mermaid_id_by_u32(mut out, g, rid)
+            out.push_byte(10u8)
+        }
+        .None => ()
+    }
+    for i in 0u64..g.states.len() {
+        let s = g.states[i]
+        match s.parent {
+            .None => export_mermaid_state(mut out, g, s, 1u64)
+            .Some(_) => ()
+        }
+    }
+    for i in 0u64..g.transitions.len() {
+        let t = g.transitions[i]
+        out.push_str("    ")
+        push_mermaid_id_by_u32(mut out, g, t.source)
+        out.push_str(" --> ")
+        push_mermaid_id_by_u32(mut out, g, t.target)
+        out.push_str(" : ")
+        push_sanitized_label(mut out, t.event_name)
+        match t.guard_flag_id {
+            .Some(fid) => {
+                out.push_str(" [f")
+                push_u64_decimal(mut out, fid.to_u64())
+                match t.guard_min_val {
+                    .Some(mv) => {
+                        out.push_str(">=")
+                        push_i64_decimal(mut out, mv)
+                    }
+                    .None => {
+                        if !t.guard_expected {
+                            out.push_str("==0")
+                        } else {
+                            out.push_str("==1")
+                        }
+                    }
+                }
+                out.push_byte(93u8)
+            }
+            .None => ()
+        }
+        out.push_byte(10u8)
+    }
+    bytes_to_str_lossless(out)
+}
+
+priv fn push_u32_array_json(mut out: std.bytes.Bytes, list: Vec<u32>) {
+    out.push_byte(91u8)
+    for i in 0u64..list.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_u64_decimal(mut out, list[i].to_u64())
+    }
+    out.push_byte(93u8)
+}
+
+priv fn push_str_array_json(mut out: std.bytes.Bytes, list: Vec<str>) {
+    out.push_byte(91u8)
+    for i in 0u64..list.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_json_str(mut out, list[i])
+    }
+    out.push_byte(93u8)
+}
+
+pub fn HsmInstance.snapshot_json(inst: HsmInstance, g: HsmGraph) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"current_state\":")
+    push_u64_decimal(mut out, inst.current_state.to_u64())
+    out.push_str(",\"current_name\":")
+    push_json_str(mut out, state_name_or_id(g, inst.current_state))
+    out.push_str(",\"total_transitions\":")
+    push_u64_decimal(mut out, inst.total_transitions)
+    out.push_str(",\"started\":")
+    out.push_str(if inst.started { "true" } else { "false" })
+    out.push_str(",\"flags\":[")
+    for i in 0u64..inst.flags.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_i64_decimal(mut out, inst.flags[i])
+    }
+    out.push_str("],\"history\":[")
+    for i in 0u64..inst.history.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        match inst.history[i] {
+            .Some(hid) => push_u64_decimal(mut out, hid.to_u64())
+            .None => out.push_str("null")
+        }
+    }
+    out.push_str("],\"deferred_queue\":")
+    push_str_array_json(mut out, clone_str_vec(inst.deferred_queue))
+    out.push_str(",\"trace\":[")
+    let ordered = inst.ordered_trace()
+    for i in 0u64..ordered.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let e = ordered[i]
+        out.push_str("{\"seq\":")
+        push_u64_decimal(mut out, e.seq)
+        out.push_str(",\"event\":")
+        push_json_str(mut out, e.event_name)
+        out.push_str(",\"from\":")
+        push_u64_decimal(mut out, e.from_state.to_u64())
+        out.push_str(",\"to\":")
+        push_u64_decimal(mut out, e.to_state.to_u64())
+        out.push_str(",\"lca\":")
+        match e.lca {
+            .Some(lid) => push_u64_decimal(mut out, lid.to_u64())
+            .None => out.push_str("null")
+        }
+        out.push_str(",\"exited\":")
+        push_u32_array_json(mut out, clone_u32_vec(e.exited))
+        out.push_str(",\"entered\":")
+        push_u32_array_json(mut out, clone_u32_vec(e.entered))
+        out.push_str(",\"replayed\":")
+        out.push_str(if e.replayed { "true" } else { "false" })
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    bytes_to_str_lossless(out)
+}

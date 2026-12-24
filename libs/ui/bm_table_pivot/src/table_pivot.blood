@@ -1,0 +1,1406 @@
+namespace bm_table_pivot
+
+pub const MAX_INPUT_BYTES: u64 = 16777216u64
+pub const MAX_ROWS: u64 = 100000u64
+pub const MAX_COLS: u64 = 512u64
+pub const MAX_FIELD_BYTES: u64 = 65536u64
+pub const MAX_GROUP_BY_COLS: u64 = 32u64
+pub const MAX_AGGS: u64 = 64u64
+pub const MAX_SORT_SPECS: u64 = 16u64
+
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_PLUS: u8 = 43u8
+priv const B_COMMA: u8 = 44u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_0: u8 = 48u8
+priv const B_9: u8 = 57u8
+priv const B_UPPER_E: u8 = 69u8
+priv const B_LOWER_E: u8 = 101u8
+
+priv const FNV1A_OFFSET: u64 = 14695981039346656037u64
+priv const FNV1A_PRIME: u64 = 1099511628211u64
+
+/// Options controlling RFC 4180 CSV/TSV parsing and exporting with hard resource caps.
+@derive(Copy)
+pub struct DelimitedOptions {
+    pub delimiter: u8
+    pub has_header: bool
+    pub use_crlf: bool
+    pub max_bytes: u64
+    pub max_rows: u64
+    pub max_cols: u64
+    pub max_field_bytes: u64
+}
+
+/// Returns default RFC 4180 CSV options (comma delimiter, header row, LF output, default caps).
+pub fn DelimitedOptions.csv() -> DelimitedOptions {
+    DelimitedOptions {
+        delimiter: B_COMMA
+        has_header: true
+        use_crlf: false
+        max_bytes: MAX_INPUT_BYTES
+        max_rows: MAX_ROWS
+        max_cols: MAX_COLS
+        max_field_bytes: MAX_FIELD_BYTES
+    }
+}
+
+/// Returns default TSV options (tab delimiter, header row, LF output, default caps).
+pub fn DelimitedOptions.tsv() -> DelimitedOptions {
+    DelimitedOptions {
+        delimiter: B_TAB
+        has_header: true
+        use_crlf: false
+        max_bytes: MAX_INPUT_BYTES
+        max_rows: MAX_ROWS
+        max_cols: MAX_COLS
+        max_field_bytes: MAX_FIELD_BYTES
+    }
+}
+
+/// Aggregation function applied to a target column within each pivot group.
+@derive(Copy, Eq, Show)
+pub enum AggFn {
+    Sum,
+    Mean,
+    Min,
+    Max,
+    P50,
+    P95,
+    Count,
+    CountDistinct,
+}
+
+/// Specification for a single pivot aggregation output column.
+pub struct AggSpec {
+    pub col: u32
+    pub agg: AggFn
+    pub label: str
+}
+
+/// Creates an `AggSpec` with an auto-generated column label.
+pub fn AggSpec.new(col: u32, agg: AggFn) -> AggSpec {
+    AggSpec { col: col, agg: agg, label: "" }
+}
+
+/// Creates an `AggSpec` with an explicit column label.
+pub fn AggSpec.named(col: u32, agg: AggFn, label: str) -> AggSpec {
+    AggSpec { col: col, agg: agg, label: label.clone() }
+}
+
+/// Deterministic sort key specifying a column index and direction.
+@derive(Copy, Eq, Show)
+pub struct SortSpec {
+    pub col: u32
+    pub desc: bool
+}
+
+/// Creates an ascending `SortSpec` for `col`.
+pub fn SortSpec.asc(col: u32) -> SortSpec {
+    SortSpec { col: col, desc: false }
+}
+
+/// Creates a descending `SortSpec` for `col`.
+pub fn SortSpec.desc(col: u32) -> SortSpec {
+    SortSpec { col: col, desc: true }
+}
+
+/// Columnar string column storing a header name and one value per row.
+pub struct StringColumn {
+    pub name: str
+    pub values: Vec<str>
+}
+
+/// Columnar `f64` column storing an aggregation header name and one value per pivot row.
+pub struct FloatColumn {
+    pub name: str
+    pub values: Vec<f64>
+}
+
+/// Columnar string-backed DataFrame for lossless CSV/TSV round-tripping and pivoting.
+pub struct DataFrame {
+    pub columns: Vec<StringColumn>
+    pub row_count: u64
+}
+
+/// Columnar result of a multi-key pivot aggregation.
+pub struct PivotTable {
+    pub group_columns: Vec<StringColumn>
+    pub agg_columns: Vec<FloatColumn>
+    pub row_counts: Vec<u64>
+    pub row_count: u64
+}
+
+/// Full specification for `pivot_with_spec`.
+pub struct PivotSpec {
+    pub group_by_cols: Vec<u32>
+    pub aggs: Vec<AggSpec>
+    pub sort_by: Vec<SortSpec>
+}
+
+priv fn effective_cap(requested: u64, hard_max: u64) -> u64 {
+    if requested == 0u64 || requested > hard_max { hard_max } else { requested }
+}
+
+priv fn validate_delimiter(delim: u8) -> Result<(), str> {
+    if delim == 0u8 || delim == B_CR || delim == B_LF || delim == B_QUOTE {
+        return .Err("invalid delimiter byte")
+    }
+    .Ok(())
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == B_SPACE || b == B_TAB || b == B_CR || b == B_LF
+}
+
+priv fn str_cmp_lex(a: str, b: str) -> i32 {
+    let al = a.len()
+    let bl = b.len()
+    let n = if al < bl { al } else { bl }
+    for i in 0u64..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return -1i32 }
+        if ab > bb { return 1i32 }
+    }
+    if al < bl { -1i32 } else if al > bl { 1i32 } else { 0i32 }
+}
+
+priv fn str_eq_bytes(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) { return false }
+    }
+    true
+}
+
+priv fn fnv1a_update_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()).wrapping_mul(FNV1A_PRIME)
+}
+
+priv fn fnv1a_update_u64(h: u64, v: u64) -> u64 {
+    let cur = h
+    let x = v
+    for _ in 0u64..8u64 {
+        cur = fnv1a_update_byte(cur, (x & 255u64).to_u8())
+        x = x >> 8u64
+    }
+    cur
+}
+
+priv fn fnv1a_update_str(h: u64, s: str) -> u64 {
+    let cur = fnv1a_update_u64(h, s.len())
+    for i in 0u64..s.len() {
+        cur = fnv1a_update_byte(cur, s.byte(i))
+    }
+    cur
+}
+
+priv fn make_auto_header(idx: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    b.push_str("col_")
+    b.push_u64(idx)
+    b.into_str_lossy()
+}
+
+priv fn agg_fn_prefix(agg: AggFn) -> str {
+    match agg {
+        .Sum => "sum_"
+        .Mean => "mean_"
+        .Min => "min_"
+        .Max => "max_"
+        .P50 => "p50_"
+        .P95 => "p95_"
+        .Count => "count_"
+        .CountDistinct => "distinct_"
+    }
+}
+
+priv fn make_agg_header(spec: AggSpec, col_name: str) -> str {
+    if spec.label.len() > 0u64 {
+        return spec.label.clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(col_name.len() + 16u64)
+    b.push_str(agg_fn_prefix(spec.agg))
+    b.push_str(col_name)
+    b.into_str_lossy()
+}
+
+priv fn pow10_f64(exp: i64) -> f64 {
+    if exp == 0i64 { return 1.0 }
+    let neg = exp < 0i64
+    let e = if neg { 0i64 - exp } else { exp }
+    if e > 308i64 {
+        return if neg { 0.0 } else { 1.0e308 * 10.0 }
+    }
+    let res: f64 = 1.0
+    let base: f64 = 10.0
+    let rem = e
+    while rem > 0i64 {
+        if (rem & 1i64) != 0i64 {
+            res = res * base
+        }
+        rem = rem >> 1i64
+        if rem > 0i64 {
+            base = base * base
+        }
+    }
+    if neg { 1.0 / res } else { res }
+}
+
+/// Parses an ASCII decimal/scientific float string, returning `None` for non-numeric or non-finite inputs.
+pub fn parse_finite_f64(raw: str) -> Option<f64> {
+    let left: u64 = 0u64
+    let right = raw.len()
+    while left < right && is_ascii_ws(raw.byte(left)) {
+        left += 1u64
+    }
+    while right > left && is_ascii_ws(raw.byte(right - 1u64)) {
+        right -= 1u64
+    }
+    if left >= right { return .None }
+    if right - left > 128u64 { return .None }
+
+    let i = left
+    let neg = false
+    let first = raw.byte(i)
+    if first == B_MINUS {
+        neg = true
+        i += 1u64
+    } else if first == B_PLUS {
+        i += 1u64
+    }
+    if i >= right { return .None }
+
+    let int_digits: u64 = 0u64
+    let frac_digits: u64 = 0u64
+    let mant: f64 = 0.0
+    let exp_adjust: i64 = 0i64
+    let seen_dot = false
+    let sig_digits: u64 = 0u64
+
+    while i < right {
+        let b = raw.byte(i)
+        if b >= B_0 && b <= B_9 {
+            let d = (b - B_0).to_f64()
+            if seen_dot {
+                frac_digits += 1u64
+            } else {
+                int_digits += 1u64
+            }
+            if sig_digits < 18u64 {
+                if sig_digits > 0u64 || d > 0.0 {
+                    mant = mant * 10.0 + d
+                    sig_digits += 1u64
+                    if seen_dot {
+                        exp_adjust -= 1i64
+                    }
+                }
+            } else if !seen_dot {
+                exp_adjust += 1i64
+            }
+            i += 1u64
+        } else if b == B_DOT && !seen_dot {
+            seen_dot = true
+            i += 1u64
+        } else {
+            break
+        }
+    }
+
+    if int_digits == 0u64 && frac_digits == 0u64 {
+        return .None
+    }
+
+    let exp_val: i64 = 0i64
+    if i < right && (raw.byte(i) == B_LOWER_E || raw.byte(i) == B_UPPER_E) {
+        i += 1u64
+        if i >= right { return .None }
+        let exp_neg = false
+        let eb = raw.byte(i)
+        if eb == B_MINUS {
+            exp_neg = true
+            i += 1u64
+        } else if eb == B_PLUS {
+            i += 1u64
+        }
+        let exp_digits: u64 = 0u64
+        while i < right {
+            let d = raw.byte(i)
+            if d < B_0 || d > B_9 { return .None }
+            if exp_val < 10000i64 {
+                exp_val = exp_val * 10i64 + (d - B_0).to_i64()
+            }
+            exp_digits += 1u64
+            i += 1u64
+        }
+        if exp_digits == 0u64 { return .None }
+        if exp_neg {
+            exp_val = 0i64 - exp_val
+        }
+    }
+
+    if i != right {
+        return .None
+    }
+
+    if mant == 0.0 {
+        return .Some(0.0)
+    }
+
+    let total_exp = exp_adjust + exp_val
+    if total_exp > 308i64 {
+        return .None
+    }
+    if total_exp < -340i64 {
+        return .Some(0.0)
+    }
+
+    let val = if total_exp >= -308i64 {
+        mant * pow10_f64(total_exp)
+    } else {
+        let step1 = mant * pow10_f64(-300i64)
+        step1 * pow10_f64(total_exp + 300i64)
+    }
+    if neg {
+        val = 0.0 - val
+    }
+    if !std.f64.is_finite(val) {
+        return .None
+    }
+    if val == 0.0 { .Some(0.0) } else { .Some(val) }
+}
+
+priv fn push_f64_compact(mut out: std.bytes.Bytes, raw: f64) {
+    if !std.f64.is_finite(raw) {
+        out.push_byte(B_0)
+        return
+    }
+    let ax = std.f64.abs(raw)
+    if ax < 0.0000005 {
+        out.push_byte(B_0)
+        return
+    }
+    if raw < 0.0 {
+        out.push_byte(B_MINUS)
+    }
+    if ax >= 9.0e15 {
+        out.push_u64(9000000000000000u64)
+        return
+    }
+    let whole_f = std.f64.floor(ax)
+    let frac_f = ax - whole_f
+    let scaled_frac = (frac_f * 1000000.0 + 0.5).to_u64()
+    let whole = whole_f.to_u64()
+    if scaled_frac >= 1000000u64 {
+        whole += 1u64
+        scaled_frac = 0u64
+    }
+    out.push_u64(whole)
+    if scaled_frac == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let div: u64 = 100000u64
+    let rem = scaled_frac
+    while div > 0u64 && rem > 0u64 {
+        let d = rem / div
+        out.push_byte(B_0 + d.to_u8())
+        rem = rem % div
+        div = div / 10u64
+    }
+}
+
+priv fn clamp_slice_range(total: u64, offset: u64, limit: u64) -> (u64, u64) {
+    let start = if offset > total { total } else { offset }
+    let rem = total - start
+    let take = if limit > rem { rem } else { limit }
+    (start, start + take)
+}
+
+/// Creates an empty columnar `DataFrame` with the given header names.
+pub fn DataFrame.new(headers: Vec<str>) -> Result<DataFrame, str> {
+    if headers.len() > MAX_COLS {
+        return .Err("column count exceeds max cap")
+    }
+    let cols: Vec<StringColumn> = Vec.with_capacity(headers.len())
+    for i in 0u64..headers.len() {
+        cols.push(StringColumn { name: headers[i].clone(), values: [] })
+    }
+    .Ok(DataFrame { columns: cols, row_count: 0u64 })
+}
+
+/// Returns the number of columns in the `DataFrame`.
+pub fn DataFrame.col_count(df: DataFrame) -> u64 {
+    df.columns.len()
+}
+
+/// Returns the number of rows in the `DataFrame`.
+pub fn DataFrame.row_count(df: DataFrame) -> u64 {
+    df.row_count
+}
+
+/// Looks up a column index by exact header name.
+pub fn DataFrame.find_col(df: DataFrame, name: str) -> Option<u32> {
+    for i in 0u64..df.columns.len() {
+        if str_eq_bytes(df.columns[i].name, name) {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Returns the cell at `(row, col)`, or `None` when out of bounds.
+pub fn DataFrame.cell(df: DataFrame, row: u64, col: u64) -> Option<str> {
+    if col >= df.columns.len() || row >= df.row_count {
+        return .None
+    }
+    .Some(df.columns[col].values[row].clone())
+}
+
+/// Appends one row matching the frame's column count.
+pub fn DataFrame.push_row(mut df: DataFrame, row: [str]) -> Result<(), str> {
+    if row.len() != df.columns.len() {
+        return .Err("row length does not match column count")
+    }
+    if df.row_count >= MAX_ROWS {
+        return .Err("row count exceeds max cap")
+    }
+    for c in 0u64..df.columns.len() {
+        df.columns[c].values.push(row[c].clone())
+    }
+    df.row_count += 1u64
+    .Ok(())
+}
+
+/// Returns a virtualized row-slice window `[offset, offset + limit)` with overflow-safe bounds clamping.
+pub fn DataFrame.slice_rows(df: DataFrame, offset: u64, limit: u64) -> DataFrame {
+    let (start, end) = clamp_slice_range(df.row_count, offset, limit)
+    let take = end - start
+    let out_cols: Vec<StringColumn> = Vec.with_capacity(df.columns.len())
+    for c in 0u64..df.columns.len() {
+        let vals: Vec<str> = Vec.with_capacity(take)
+        for r in start..end {
+            vals.push(df.columns[c].values[r].clone())
+        }
+        out_cols.push(StringColumn { name: df.columns[c].name.clone(), values: vals })
+    }
+    DataFrame { columns: out_cols, row_count: take }
+}
+
+priv fn parse_delimited_row(
+    input: str,
+    mut pos: u64,
+    delim: u8,
+    max_cols: u64,
+    max_field_bytes: u64
+) -> Result<(Vec<str>, u64, bool), str> {
+    let n = input.len()
+    let fields: Vec<str> = []
+    while true {
+        if fields.len() >= max_cols {
+            return .Err("column count exceeds max_cols cap")
+        }
+        let buf = std.bytes.Bytes.with_capacity(16u64)
+        if pos < n && input.byte(pos) == B_QUOTE {
+            pos += 1u64
+            let closed = false
+            while pos < n {
+                let b = input.byte(pos)
+                if b == B_QUOTE {
+                    if pos + 1u64 < n && input.byte(pos + 1u64) == B_QUOTE {
+                        if buf.len() >= max_field_bytes {
+                            return .Err("field length exceeds max_field_bytes cap")
+                        }
+                        buf.push_byte(B_QUOTE)
+                        pos += 2u64
+                    } else {
+                        pos += 1u64
+                        closed = true
+                        break
+                    }
+                } else {
+                    if buf.len() >= max_field_bytes {
+                        return .Err("field length exceeds max_field_bytes cap")
+                    }
+                    buf.push_byte(b)
+                    pos += 1u64
+                }
+            }
+            if !closed {
+                return .Err("unclosed quoted field")
+            }
+            fields.push(buf.into_str_lossy())
+            if pos >= n {
+                return .Ok((fields, pos, false))
+            }
+            let sep = input.byte(pos)
+            if sep == delim {
+                pos += 1u64
+                continue
+            } else if sep == B_CR {
+                if pos + 1u64 < n && input.byte(pos + 1u64) == B_LF {
+                    pos += 2u64
+                } else {
+                    pos += 1u64
+                }
+                return .Ok((fields, pos, true))
+            } else if sep == B_LF {
+                pos += 1u64
+                return .Ok((fields, pos, true))
+            } else {
+                return .Err("unexpected character after closing quote")
+            }
+        } else {
+            let hit_delim = false
+            let hit_eol = false
+            while pos < n {
+                let b = input.byte(pos)
+                if b == delim {
+                    pos += 1u64
+                    hit_delim = true
+                    break
+                } else if b == B_CR {
+                    pos += if pos + 1u64 < n && input.byte(pos + 1u64) == B_LF { 2u64 } else { 1u64 }
+                    hit_eol = true
+                    break
+                } else if b == B_LF {
+                    pos += 1u64
+                    hit_eol = true
+                    break
+                } else if b == B_QUOTE {
+                    return .Err("unexpected quote inside unquoted field")
+                } else {
+                    if buf.len() >= max_field_bytes {
+                        return .Err("field length exceeds max_field_bytes cap")
+                    }
+                    buf.push_byte(b)
+                    pos += 1u64
+                }
+            }
+            fields.push(buf.into_str_lossy())
+            if hit_eol {
+                return .Ok((fields, pos, true))
+            }
+            if hit_delim {
+                if pos >= n {
+                    if fields.len() >= max_cols {
+                        return .Err("column count exceeds max_cols cap")
+                    }
+                    fields.push("")
+                    return .Ok((fields, pos, false))
+                }
+                continue
+            }
+            return .Ok((fields, pos, false))
+        }
+    }
+    .Err("unreachable")
+}
+
+/// Parses RFC 4180 CSV/TSV text into a columnar `DataFrame` with strict quote validation and resource caps.
+pub fn parse_delimited(input: str, opts: DelimitedOptions) -> Result<DataFrame, str> {
+    match validate_delimiter(opts.delimiter) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let max_bytes = effective_cap(opts.max_bytes, MAX_INPUT_BYTES)
+    let max_rows = effective_cap(opts.max_rows, MAX_ROWS)
+    let max_cols = effective_cap(opts.max_cols, MAX_COLS)
+    let max_field_bytes = effective_cap(opts.max_field_bytes, MAX_FIELD_BYTES)
+
+    if input.len() > max_bytes {
+        return .Err("input exceeds max_bytes cap")
+    }
+    if input.len() == 0u64 {
+        return .Ok(DataFrame { columns: [], row_count: 0u64 })
+    }
+
+    let pos: u64 = 0u64
+    let n = input.len()
+    let cols: Vec<StringColumn> = []
+    let expected_cols: u64 = 0u64
+    let data_rows: u64 = 0u64
+    let first_row = true
+
+    while pos < n {
+        let (row, next_pos, _had_eol) = match parse_delimited_row(input, mut pos, opts.delimiter, max_cols, max_field_bytes) {
+            .Ok(t) => t
+            .Err(e) => { return .Err(e) }
+        }
+        pos = next_pos
+        if first_row {
+            first_row = false
+            expected_cols = row.len()
+            if expected_cols == 0u64 {
+                continue
+            }
+            if opts.has_header {
+                for c in 0u64..expected_cols {
+                    cols.push(StringColumn { name: row[c].clone(), values: [] })
+                }
+                continue
+            } else {
+                for c in 0u64..expected_cols {
+                    let vals: Vec<str> = []
+                    vals.push(row[c].clone())
+                    cols.push(StringColumn { name: make_auto_header(c), values: vals })
+                }
+                data_rows = 1u64
+                if data_rows > max_rows {
+                    return .Err("row count exceeds max_rows cap")
+                }
+                continue
+            }
+        }
+        if row.len() != expected_cols {
+            return .Err("ragged row column count mismatch")
+        }
+        if data_rows >= max_rows {
+            return .Err("row count exceeds max_rows cap")
+        }
+        for c in 0u64..expected_cols {
+            cols[c].values.push(row[c].clone())
+        }
+        data_rows += 1u64
+    }
+
+    .Ok(DataFrame { columns: cols, row_count: data_rows })
+}
+
+priv fn field_needs_quoting(s: str, delim: u8) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == delim || b == B_QUOTE || b == B_CR || b == B_LF {
+            return true
+        }
+    }
+    false
+}
+
+priv fn write_escaped_field(mut out: std.bytes.Bytes, s: str, delim: u8, max_bytes: u64) -> Result<(), str> {
+    if field_needs_quoting(s, delim) {
+        if out.len() + 2u64 > max_bytes {
+            return .Err("output exceeds max_bytes cap")
+        }
+        out.push_byte(B_QUOTE)
+        for i in 0u64..s.len() {
+            let b = s.byte(i)
+            let need = if b == B_QUOTE { 2u64 } else { 1u64 }
+            if out.len() + need > max_bytes {
+                return .Err("output exceeds max_bytes cap")
+            }
+            if b == B_QUOTE {
+                out.push_byte(B_QUOTE)
+                out.push_byte(B_QUOTE)
+            } else {
+                out.push_byte(b)
+            }
+        }
+        if out.len() + 1u64 > max_bytes {
+            return .Err("output exceeds max_bytes cap")
+        }
+        out.push_byte(B_QUOTE)
+    } else {
+        if out.len() + s.len() > max_bytes {
+            return .Err("output exceeds max_bytes cap")
+        }
+        out.push_str(s)
+    }
+    .Ok(())
+}
+
+priv fn write_eol(mut out: std.bytes.Bytes, use_crlf: bool, max_bytes: u64) -> Result<(), str> {
+    let need = if use_crlf { 2u64 } else { 1u64 }
+    if out.len() + need > max_bytes {
+        return .Err("output exceeds max_bytes cap")
+    }
+    if use_crlf {
+        out.push_byte(B_CR)
+    }
+    out.push_byte(B_LF)
+    .Ok(())
+}
+
+/// Serializes a columnar `DataFrame` to RFC 4180 CSV/TSV with proper quote escaping and resource caps.
+pub fn write_delimited(df: DataFrame, opts: DelimitedOptions) -> Result<str, str> {
+    match validate_delimiter(opts.delimiter) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let max_bytes = effective_cap(opts.max_bytes, MAX_INPUT_BYTES)
+    let max_rows = effective_cap(opts.max_rows, MAX_ROWS)
+    let max_cols = effective_cap(opts.max_cols, MAX_COLS)
+    let num_cols = df.columns.len()
+    if num_cols > max_cols {
+        return .Err("column count exceeds max_cols cap")
+    }
+    if df.row_count > max_rows {
+        return .Err("row count exceeds max_rows cap")
+    }
+    if num_cols == 0u64 {
+        return .Ok("")
+    }
+    for c in 0u64..num_cols {
+        if df.columns[c].values.len() != df.row_count {
+            return .Err("column length mismatch")
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    if opts.has_header {
+        for c in 0u64..num_cols {
+            if c > 0u64 {
+                if out.len() + 1u64 > max_bytes { return .Err("output exceeds max_bytes cap") }
+                out.push_byte(opts.delimiter)
+            }
+            match write_escaped_field(mut out, df.columns[c].name, opts.delimiter, max_bytes) {
+                .Ok(_) => {}
+                .Err(e) => { return .Err(e) }
+            }
+        }
+        match write_eol(mut out, opts.use_crlf, max_bytes) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(e) }
+        }
+    }
+
+    for r in 0u64..df.row_count {
+        for c in 0u64..num_cols {
+            if c > 0u64 {
+                if out.len() + 1u64 > max_bytes { return .Err("output exceeds max_bytes cap") }
+                out.push_byte(opts.delimiter)
+            }
+            match write_escaped_field(mut out, df.columns[c].values[r], opts.delimiter, max_bytes) {
+                .Ok(_) => {}
+                .Err(e) => { return .Err(e) }
+            }
+        }
+        match write_eol(mut out, opts.use_crlf, max_bytes) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(e) }
+        }
+    }
+
+    .Ok(out.into_str_lossy())
+}
+
+priv fn merge_sort_f64(move items: Vec<f64>) -> Vec<f64> {
+    let n = items.len()
+    if n <= 1u64 { return move items }
+    let cur = move items
+    let width: u64 = 1u64
+    while width < n {
+        let next: Vec<f64> = Vec.with_capacity(n)
+        let left: u64 = 0u64
+        while left < n {
+            let mid = left + width
+            if mid > n { mid = n }
+            let right = left + width * 2u64
+            if right > n { right = n }
+            let i = left
+            let j = mid
+            while i < mid && j < right {
+                if cur[i] <= cur[j] {
+                    next.push(cur[i])
+                    i += 1u64
+                } else {
+                    next.push(cur[j])
+                    j += 1u64
+                }
+            }
+            while i < mid {
+                next.push(cur[i])
+                i += 1u64
+            }
+            while j < right {
+                next.push(cur[j])
+                j += 1u64
+            }
+            left = right
+        }
+        cur = move next
+        width = width * 2u64
+    }
+    cur
+}
+
+priv fn merge_sort_str(move items: Vec<str>) -> Vec<str> {
+    let n = items.len()
+    if n <= 1u64 { return move items }
+    let cur = move items
+    let width: u64 = 1u64
+    while width < n {
+        let next: Vec<str> = Vec.with_capacity(n)
+        let left: u64 = 0u64
+        while left < n {
+            let mid = left + width
+            if mid > n { mid = n }
+            let right = left + width * 2u64
+            if right > n { right = n }
+            let i = left
+            let j = mid
+            while i < mid && j < right {
+                if str_cmp_lex(cur[i], cur[j]) <= 0i32 {
+                    next.push(cur[i].clone())
+                    i += 1u64
+                } else {
+                    next.push(cur[j].clone())
+                    j += 1u64
+                }
+            }
+            while i < mid {
+                next.push(cur[i].clone())
+                i += 1u64
+            }
+            while j < right {
+                next.push(cur[j].clone())
+                j += 1u64
+            }
+            left = right
+        }
+        cur = move next
+        width = width * 2u64
+    }
+    cur
+}
+
+priv fn quantile_sorted(sorted: [f64], p: f64) -> f64 {
+    let n = sorted.len()
+    if n == 0u64 { return 0.0 }
+    if n == 1u64 { return sorted[0] }
+    let idx = p * (n - 1u64).to_f64()
+    let lo = idx.to_u64()
+    let hi = if lo + 1u64 < n { lo + 1u64 } else { lo }
+    let frac = idx - lo.to_f64()
+    let v = sorted[lo] + (sorted[hi] - sorted[lo]) * frac
+    if std.f64.is_finite(v) { v } else { sorted[lo] }
+}
+
+priv fn compute_agg_for_group(col: StringColumn, rows: [u64], agg: AggFn) -> f64 {
+    let nr = rows.len()
+    if nr == 0u64 { return 0.0 }
+    match agg {
+        .Count => {
+            let cnt: u64 = 0u64
+            for i in 0u64..nr {
+                if col.values[rows[i]].len() > 0u64 {
+                    cnt += 1u64
+                }
+            }
+            cnt.to_f64()
+        }
+        .CountDistinct => {
+            let non_empty: Vec<str> = []
+            for i in 0u64..nr {
+                let s = col.values[rows[i]]
+                if s.len() > 0u64 {
+                    non_empty.push(s.clone())
+                }
+            }
+            if non_empty.len() == 0u64 { return 0.0 }
+            let sorted = merge_sort_str(move non_empty)
+            let distinct: u64 = 1u64
+            for i in 1u64..sorted.len() {
+                if !str_eq_bytes(sorted[i], sorted[i - 1u64]) {
+                    distinct += 1u64
+                }
+            }
+            distinct.to_f64()
+        }
+        .Sum => {
+            let sum: f64 = 0.0
+            for i in 0u64..nr {
+                match parse_finite_f64(col.values[rows[i]]) {
+                    .Some(v) => {
+                        let next = sum + v
+                        if std.f64.is_finite(next) {
+                            sum = next
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if std.f64.is_finite(sum) { sum } else { 0.0 }
+        }
+        .Mean => {
+            let sum: f64 = 0.0
+            let cnt: u64 = 0u64
+            for i in 0u64..nr {
+                match parse_finite_f64(col.values[rows[i]]) {
+                    .Some(v) => {
+                        let next = sum + v
+                        if std.f64.is_finite(next) {
+                            sum = next
+                            cnt += 1u64
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if cnt == 0u64 {
+                0.0
+            } else {
+                let mean = sum / cnt.to_f64()
+                if std.f64.is_finite(mean) { mean } else { 0.0 }
+            }
+        }
+        .Min => {
+            let found = false
+            let best: f64 = 0.0
+            for i in 0u64..nr {
+                match parse_finite_f64(col.values[rows[i]]) {
+                    .Some(v) => {
+                        if !found || v < best {
+                            best = v
+                            found = true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if found { best } else { 0.0 }
+        }
+        .Max => {
+            let found = false
+            let best: f64 = 0.0
+            for i in 0u64..nr {
+                match parse_finite_f64(col.values[rows[i]]) {
+                    .Some(v) => {
+                        if !found || v > best {
+                            best = v
+                            found = true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if found { best } else { 0.0 }
+        }
+        .P50 => {
+            let nums: Vec<f64> = []
+            for i in 0u64..nr {
+                match parse_finite_f64(col.values[rows[i]]) {
+                    .Some(v) => { nums.push(v) }
+                    .None => {}
+                }
+            }
+            if nums.len() == 0u64 { return 0.0 }
+            let sorted = merge_sort_f64(move nums)
+            quantile_sorted(sorted, 0.5)
+        }
+        .P95 => {
+            let nums: Vec<f64> = []
+            for i in 0u64..nr {
+                match parse_finite_f64(col.values[rows[i]]) {
+                    .Some(v) => { nums.push(v) }
+                    .None => {}
+                }
+            }
+            if nums.len() == 0u64 { return 0.0 }
+            let sorted = merge_sort_f64(move nums)
+            quantile_sorted(sorted, 0.95)
+        }
+    }
+}
+
+priv struct GroupBucket {
+    hash: u64
+    key_row: u64
+    rows: Vec<u64>
+}
+
+priv fn group_keys_equal(df: DataFrame, group_cols: [u32], row_a: u64, row_b: u64) -> bool {
+    for k in 0u64..group_cols.len() {
+        let c = group_cols[k].to_u64()
+        if !str_eq_bytes(df.columns[c].values[row_a], df.columns[c].values[row_b]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn group_key_hash(df: DataFrame, group_cols: [u32], row: u64) -> u64 {
+    let h = FNV1A_OFFSET
+    for k in 0u64..group_cols.len() {
+        let c = group_cols[k].to_u64()
+        h = fnv1a_update_str(h, df.columns[c].values[row])
+    }
+    h
+}
+
+/// Groups `df` by `group_by_cols` and computes the requested numeric/distinct aggregations.
+pub fn pivot(df: DataFrame, group_by_cols: [u32], aggs: [AggSpec]) -> Result<PivotTable, str> {
+    if group_by_cols.len() > MAX_GROUP_BY_COLS {
+        return .Err("group_by_cols exceeds max cap")
+    }
+    if aggs.len() > MAX_AGGS {
+        return .Err("aggs exceeds max cap")
+    }
+    let num_cols = df.columns.len()
+    for i in 0u64..group_by_cols.len() {
+        if group_by_cols[i].to_u64() >= num_cols {
+            return .Err("group_by column index out of bounds")
+        }
+    }
+    for i in 0u64..aggs.len() {
+        if aggs[i].col.to_u64() >= num_cols {
+            return .Err("aggregation column index out of bounds")
+        }
+    }
+
+    let buckets: Vec<GroupBucket> = []
+    let hash_heads: Vec<i64> = []
+    let next_bucket: Vec<i64> = []
+    let num_hash_slots: u64 = 64u64
+    while num_hash_slots < df.row_count * 2u64 && num_hash_slots < 131072u64 {
+        num_hash_slots = num_hash_slots * 2u64
+    }
+    let slot_mask = num_hash_slots - 1u64
+    for _ in 0u64..num_hash_slots {
+        hash_heads.push(-1i64)
+    }
+
+    for r in 0u64..df.row_count {
+        let h = group_key_hash(df, group_by_cols, r)
+        let slot = h & slot_mask
+        let idx = hash_heads[slot]
+        let found: i64 = -1i64
+        while idx >= 0i64 {
+            let bi = idx.to_u64()
+            if buckets[bi].hash == h && group_keys_equal(df, group_by_cols, buckets[bi].key_row, r) {
+                found = idx
+                break
+            }
+            idx = next_bucket[bi]
+        }
+        if found >= 0i64 {
+            buckets[found.to_u64()].rows.push(r)
+        } else {
+            let new_idx = buckets.len().to_i64()
+            let rlist: Vec<u64> = []
+            rlist.push(r)
+            buckets.push(GroupBucket { hash: h, key_row: r, rows: rlist })
+            next_bucket.push(hash_heads[slot])
+            hash_heads[slot] = new_idx
+        }
+    }
+
+    let group_count = buckets.len()
+    let group_columns: Vec<StringColumn> = Vec.with_capacity(group_by_cols.len())
+    for k in 0u64..group_by_cols.len() {
+        let c = group_by_cols[k].to_u64()
+        let vals: Vec<str> = Vec.with_capacity(group_count)
+        for bi in 0u64..group_count {
+            vals.push(df.columns[c].values[buckets[bi].key_row].clone())
+        }
+        group_columns.push(StringColumn { name: df.columns[c].name.clone(), values: vals })
+    }
+
+    let agg_columns: Vec<FloatColumn> = Vec.with_capacity(aggs.len())
+    for a in 0u64..aggs.len() {
+        let spec = aggs[a]
+        let c = spec.col.to_u64()
+        let hdr = make_agg_header(spec, df.columns[c].name)
+        let vals: Vec<f64> = Vec.with_capacity(group_count)
+        for bi in 0u64..group_count {
+            vals.push(compute_agg_for_group(df.columns[c], buckets[bi].rows, spec.agg))
+        }
+        agg_columns.push(FloatColumn { name: hdr, values: vals })
+    }
+
+    let row_counts: Vec<u64> = Vec.with_capacity(group_count)
+    for bi in 0u64..group_count {
+        row_counts.push(buckets[bi].rows.len())
+    }
+
+    .Ok(PivotTable {
+        group_columns: group_columns
+        agg_columns: agg_columns
+        row_counts: row_counts
+        row_count: group_count
+    })
+}
+
+/// Executes a full `PivotSpec` (grouping, aggregations, and optional deterministic multi-column sort).
+pub fn pivot_with_spec(df: DataFrame, spec: PivotSpec) -> Result<PivotTable, str> {
+    let pt = match pivot(df, spec.group_by_cols, spec.aggs) {
+        .Ok(p) => p
+        .Err(e) => { return .Err(e) }
+    }
+    if spec.sort_by.len() == 0u64 {
+        return .Ok(pt)
+    }
+    pt.sort_by(spec.sort_by)
+}
+
+/// Returns the total column count (`group_columns.len() + agg_columns.len()`).
+pub fn PivotTable.col_count(pt: PivotTable) -> u64 {
+    pt.group_columns.len() + pt.agg_columns.len()
+}
+
+/// Returns the number of pivot groups (rows).
+pub fn PivotTable.row_count(pt: PivotTable) -> u64 {
+    pt.row_count
+}
+
+/// Returns the string cell for group column `col` at `row`.
+pub fn PivotTable.group_cell(pt: PivotTable, row: u64, col: u64) -> Option<str> {
+    if col >= pt.group_columns.len() || row >= pt.row_count {
+        return .None
+    }
+    .Some(pt.group_columns[col].values[row].clone())
+}
+
+/// Returns the numeric cell for aggregation column `agg_col` at `row`.
+pub fn PivotTable.agg_cell(pt: PivotTable, row: u64, agg_col: u64) -> Option<f64> {
+    if agg_col >= pt.agg_columns.len() || row >= pt.row_count {
+        return .None
+    }
+    .Some(pt.agg_columns[agg_col].values[row])
+}
+
+/// Returns a virtualized row-slice window `[offset, offset + limit)` with overflow-safe bounds clamping.
+pub fn PivotTable.slice_rows(pt: PivotTable, offset: u64, limit: u64) -> PivotTable {
+    let (start, end) = clamp_slice_range(pt.row_count, offset, limit)
+    let take = end - start
+    let out_groups: Vec<StringColumn> = Vec.with_capacity(pt.group_columns.len())
+    for c in 0u64..pt.group_columns.len() {
+        let vals: Vec<str> = Vec.with_capacity(take)
+        for r in start..end {
+            vals.push(pt.group_columns[c].values[r].clone())
+        }
+        out_groups.push(StringColumn { name: pt.group_columns[c].name.clone(), values: vals })
+    }
+    let out_aggs: Vec<FloatColumn> = Vec.with_capacity(pt.agg_columns.len())
+    for c in 0u64..pt.agg_columns.len() {
+        let vals: Vec<f64> = Vec.with_capacity(take)
+        for r in start..end {
+            vals.push(pt.agg_columns[c].values[r])
+        }
+        out_aggs.push(FloatColumn { name: pt.agg_columns[c].name.clone(), values: vals })
+    }
+    let out_counts: Vec<u64> = Vec.with_capacity(take)
+    for r in start..end {
+        out_counts.push(pt.row_counts[r])
+    }
+    PivotTable {
+        group_columns: out_groups
+        agg_columns: out_aggs
+        row_counts: out_counts
+        row_count: take
+    }
+}
+
+priv fn cmp_f64_total(a: f64, b: f64, desc: bool) -> i32 {
+    let af = std.f64.is_finite(a)
+    let bf = std.f64.is_finite(b)
+    if !af && !bf { return 0i32 }
+    if !af { return 1i32 }
+    if !bf { return -1i32 }
+    if a < b {
+        if desc { 1i32 } else { -1i32 }
+    } else if a > b {
+        if desc { -1i32 } else { 1i32 }
+    } else {
+        0i32
+    }
+}
+
+priv fn df_row_cmp(df: DataFrame, specs: [SortSpec], ra: u64, rb: u64) -> bool {
+    for s in 0u64..specs.len() {
+        let c = specs[s].col.to_u64()
+        let cmp = str_cmp_lex(df.columns[c].values[ra], df.columns[c].values[rb])
+        if cmp != 0i32 {
+            return if specs[s].desc { cmp > 0i32 } else { cmp < 0i32 }
+        }
+    }
+    ra < rb
+}
+
+priv fn pt_row_cmp(pt: PivotTable, specs: [SortSpec], ra: u64, rb: u64) -> bool {
+    let g_len = pt.group_columns.len()
+    for s in 0u64..specs.len() {
+        let c = specs[s].col.to_u64()
+        let cmp = if c < g_len {
+            let sc = str_cmp_lex(pt.group_columns[c].values[ra], pt.group_columns[c].values[rb])
+            if specs[s].desc { 0i32 - sc } else { sc }
+        } else {
+            let ac = c - g_len
+            cmp_f64_total(pt.agg_columns[ac].values[ra], pt.agg_columns[ac].values[rb], specs[s].desc)
+        }
+        if cmp != 0i32 {
+            return cmp < 0i32
+        }
+    }
+    ra < rb
+}
+
+/// Deterministically and stably sorts a `DataFrame` by one or more columns (lexical byte order).
+pub fn DataFrame.sort_by(df: DataFrame, specs: [SortSpec]) -> Result<DataFrame, str> {
+    if specs.len() > MAX_SORT_SPECS {
+        return .Err("sort spec count exceeds max cap")
+    }
+    let num_cols = df.columns.len()
+    for s in 0u64..specs.len() {
+        if specs[s].col.to_u64() >= num_cols {
+            return .Err("sort column index out of bounds")
+        }
+    }
+    let n = df.row_count
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for r in 0u64..n {
+        order.push(r)
+    }
+    if n > 1u64 && specs.len() > 0u64 {
+        let width: u64 = 1u64
+        while width < n {
+            let next: Vec<u64> = Vec.with_capacity(n)
+            let left: u64 = 0u64
+            while left < n {
+                let mid = left + width
+                if mid > n { mid = n }
+                let right = left + width * 2u64
+                if right > n { right = n }
+                let i = left
+                let j = mid
+                while i < mid && j < right {
+                    if df_row_cmp(df, specs, order[i], order[j]) {
+                        next.push(order[i])
+                        i += 1u64
+                    } else {
+                        next.push(order[j])
+                        j += 1u64
+                    }
+                }
+                while i < mid {
+                    next.push(order[i])
+                    i += 1u64
+                }
+                while j < right {
+                    next.push(order[j])
+                    j += 1u64
+                }
+                left = right
+            }
+            order = move next
+            width = width * 2u64
+        }
+    }
+    let out_cols: Vec<StringColumn> = Vec.with_capacity(num_cols)
+    for c in 0u64..num_cols {
+        let vals: Vec<str> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            vals.push(df.columns[c].values[order[i]].clone())
+        }
+        out_cols.push(StringColumn { name: df.columns[c].name.clone(), values: vals })
+    }
+    .Ok(DataFrame { columns: out_cols, row_count: n })
+}
+
+/// Deterministically and stably sorts a `PivotTable` across group (lexical) and aggregation (numeric) columns.
+pub fn PivotTable.sort_by(pt: PivotTable, specs: [SortSpec]) -> Result<PivotTable, str> {
+    if specs.len() > MAX_SORT_SPECS {
+        return .Err("sort spec count exceeds max cap")
+    }
+    let total_cols = pt.col_count()
+    for s in 0u64..specs.len() {
+        if specs[s].col.to_u64() >= total_cols {
+            return .Err("sort column index out of bounds")
+        }
+    }
+    let n = pt.row_count
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for r in 0u64..n {
+        order.push(r)
+    }
+    if n > 1u64 && specs.len() > 0u64 {
+        let width: u64 = 1u64
+        while width < n {
+            let next: Vec<u64> = Vec.with_capacity(n)
+            let left: u64 = 0u64
+            while left < n {
+                let mid = left + width
+                if mid > n { mid = n }
+                let right = left + width * 2u64
+                if right > n { right = n }
+                let i = left
+                let j = mid
+                while i < mid && j < right {
+                    if pt_row_cmp(pt, specs, order[i], order[j]) {
+                        next.push(order[i])
+                        i += 1u64
+                    } else {
+                        next.push(order[j])
+                        j += 1u64
+                    }
+                }
+                while i < mid {
+                    next.push(order[i])
+                    i += 1u64
+                }
+                while j < right {
+                    next.push(order[j])
+                    j += 1u64
+                }
+                left = right
+            }
+            order = move next
+            width = width * 2u64
+        }
+    }
+    let out_groups: Vec<StringColumn> = Vec.with_capacity(pt.group_columns.len())
+    for c in 0u64..pt.group_columns.len() {
+        let vals: Vec<str> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            vals.push(pt.group_columns[c].values[order[i]].clone())
+        }
+        out_groups.push(StringColumn { name: pt.group_columns[c].name.clone(), values: vals })
+    }
+    let out_aggs: Vec<FloatColumn> = Vec.with_capacity(pt.agg_columns.len())
+    for c in 0u64..pt.agg_columns.len() {
+        let vals: Vec<f64> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            vals.push(pt.agg_columns[c].values[order[i]])
+        }
+        out_aggs.push(FloatColumn { name: pt.agg_columns[c].name.clone(), values: vals })
+    }
+    let out_counts: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out_counts.push(pt.row_counts[order[i]])
+    }
+    .Ok(PivotTable {
+        group_columns: out_groups
+        agg_columns: out_aggs
+        row_counts: out_counts
+        row_count: n
+    })
+}
+
+/// Converts a `PivotTable` into a columnar `DataFrame` suitable for `write_delimited` export.
+pub fn PivotTable.to_dataframe(pt: PivotTable) -> DataFrame {
+    let total_cols = pt.col_count()
+    let out_cols: Vec<StringColumn> = Vec.with_capacity(total_cols)
+    for c in 0u64..pt.group_columns.len() {
+        let vals: Vec<str> = Vec.with_capacity(pt.row_count)
+        for r in 0u64..pt.row_count {
+            vals.push(pt.group_columns[c].values[r].clone())
+        }
+        out_cols.push(StringColumn { name: pt.group_columns[c].name.clone(), values: vals })
+    }
+    for c in 0u64..pt.agg_columns.len() {
+        let vals: Vec<str> = Vec.with_capacity(pt.row_count)
+        for r in 0u64..pt.row_count {
+            let b = std.bytes.Bytes.with_capacity(24u64)
+            push_f64_compact(mut b, pt.agg_columns[c].values[r])
+            vals.push(b.into_str_lossy())
+        }
+        out_cols.push(StringColumn { name: pt.agg_columns[c].name.clone(), values: vals })
+    }
+    DataFrame { columns: out_cols, row_count: pt.row_count }
+}
