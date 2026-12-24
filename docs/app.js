@@ -858,6 +858,22 @@ rx_match();`
     code: `// web_sigint_feed — zero-import multiview + ingest + sensors + discovery
 mv_step(); in_set_uri();
 dd_sweep_ttl();`
+  },
+  {
+    id: "audio_pro",
+    cmdId: 32,
+    name: "Audio Pro Studio",
+    primitive: "bm_audio_input + bm_audio_io + bm_audio_meter + bm_audio_dsp_pro",
+    wasmSize: "24.8 KB",
+    wasmBytes: "25,365 B",
+    gpuMs: "1.38 ms",
+    wgslLines: "PeakCache + BS.1770 LUFS + FLAC/Sinc/TPDF + STFT/RBJ EQ6",
+    href: "./web_audio_pro/",
+    tagline: "PostIndustrial sound-engineering console: multi-res waveform, ring/drift/VAD, WAV/FLAC/Sinc/TPDF, BS.1770-4 LUFS/4x True Peak, 6-band EQ & limiter.",
+    guarantees: "caps: [] · 0 WASM imports · 40 exports · 1.38 ms Metal",
+    code: `// web_audio_pro — zero-import capture + LUFS + EQ + limiter
+eq_set_band(2, 6);
+step();`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

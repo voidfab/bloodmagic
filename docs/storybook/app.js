@@ -92,6 +92,7 @@
     { slug: "web_effects_studio", title: "Effects Studio", pkg: "bm_effects", desc: "Interactive service/layer/bundle middleware playground." },
     { slug: "web_fluid_sdf", title: "Fluid + SDF Studio", pkg: "bm_fluid_fx", desc: "2D Navier-Stokes Stable Fluids, CSG 3D SDF raymarcher & 2D CSS-Grid auto-fit/dense/RTL solver." },
     { slug: "web_form_studio", title: "Form Studio", pkg: "bm_forms", desc: "Validated controls, OKLCH picker and tag combobox." },
+    { slug: "web_audio_pro", title: "Audio Pro Studio", pkg: "bm_audio_input", desc: "PostIndustrial multi-res waveform, VAD, FLAC/Sinc/TPDF, BS.1770-4 LUFS/4x True Peak, STFT & RBJ EQ6." },
     { slug: "web_fluid_sheet", title: "Fluid & Sheet Studio", pkg: "bm_fluid_3d", desc: "PostIndustrial 3D smoke plume, procedural PBR tiles, reactive formula DAG & Thompson NFA regex." },
     { slug: "web_kinetic_board", title: "Kinetic Board", pkg: "bm_splitflap", desc: "144-drum Solari split-flap, VFD and Nixie showcase." },
     { slug: "web_lidar_scan", title: "LIDAR Scan", pkg: "bm_lidar", desc: "Spatial point-cloud and depth scan showcase." },
