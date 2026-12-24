@@ -1,0 +1,1207 @@
+namespace bm_compositor_nodes
+
+pub const MAX_DIM: u32 = 16_384u32
+pub const MAX_PIXELS: u64 = 16_777_216u64
+pub const MAX_BLUR_RADIUS: u32 = 128u32
+pub const MAX_NODES: u64 = 4_096u64
+priv const NO_IDX: u32 = 4_294_967_295u32
+priv const ALPHA_EPS: f32 = 1.0e-6f32
+
+@derive(Copy, Eq, Show)
+pub enum BlendMode {
+    Over
+    Multiply
+    Screen
+    Overlay
+    Add
+    SoftLight
+    Difference
+}
+
+@derive(Copy, Eq, Show)
+pub enum CompNodeKind {
+    Source
+    Blend
+    ChromaKey
+    LumaKey
+    TrackMatte
+    BoxBlur
+    Glow
+    Output
+}
+
+@derive(Copy, Eq, Show)
+pub enum CompError {
+    CycleDetected { node: u32 }
+    MissingNode { node: u32 }
+    InvalidDims
+    InvalidInput { node: u32 }
+    CapacityExceeded
+}
+
+/// Straight (non-premultiplied) linear RGBA buffer with channels in [0.0, 1.0],
+/// stored row-major as tightly packed [r, g, b, a, ...] floats.
+pub struct CompBuffer {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<f32>
+}
+
+@derive(Copy)
+pub struct CompNode {
+    pub id: u32
+    pub source_idx: u32
+    pub opacity: f32
+    pub key_r: f32
+    pub key_g: f32
+    pub key_b: f32
+    pub threshold: f32
+    pub softness: f32
+    pub spill_suppress: f32
+    pub luma_lo: f32
+    pub luma_hi: f32
+    pub blur_radius: u32
+    pub glow_intensity: f32
+    pub kind: CompNodeKind
+    pub blend_mode: BlendMode
+    pub invert: bool
+}
+
+@derive(Copy)
+pub struct CompEdge {
+    pub from_id: u32
+    pub to_id: u32
+    pub slot: u32
+}
+
+pub struct CompGraph {
+    priv dag: graph.DiGraph<u32, ()>
+    priv dag_nodes: Vec<graph.NodeId>
+    pub nodes: Vec<CompNode>
+    pub edges: Vec<CompEdge>
+    priv sources: Vec<CompBuffer>
+    priv overflow: bool
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(x) { return lo }
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn clamp01(x: f32) -> f32 {
+    clamp_f32(x, 0.0f32, 1.0f32)
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if a >= b { a } else { b }
+}
+
+priv fn luma_linear(r: f32, g: f32, b: f32) -> f32 {
+    clamp01(0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b)
+}
+
+priv fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let span = edge1 - edge0
+    if !std.f32.is_finite(span) || span <= ALPHA_EPS {
+        return if x >= edge0 { 1.0f32 } else { 0.0f32 }
+    }
+    let t = clamp01((x - edge0) / span)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn rgb_to_cbcr(r: f32, g: f32, b: f32) -> (f32, f32) {
+    let cb = -0.168736f32 * r - 0.331264f32 * g + 0.5f32 * b
+    let cr = 0.5f32 * r - 0.418688f32 * g - 0.081312f32 * b
+    (cb, cr)
+}
+
+priv fn dims_valid(width: u32, height: u32) -> bool {
+    if width == 0u32 || height == 0u32 { return false }
+    if width > MAX_DIM || height > MAX_DIM { return false }
+    let count = width.to_u64() * height.to_u64()
+    count > 0u64 && count <= MAX_PIXELS
+}
+
+priv fn buf_valid(buf: CompBuffer) -> bool {
+    if !dims_valid(buf.width, buf.height) { return false }
+    buf.rgba.len() == buf.width.to_u64() * buf.height.to_u64() * 4u64
+}
+
+pub fn CompBuffer.new(width: u32, height: u32) -> Result<CompBuffer, CompError> {
+    if !dims_valid(width, height) { return .Err(CompError.InvalidDims) }
+    let n = width.to_u64() * height.to_u64() * 4u64
+    .Ok(CompBuffer { width: width, height: height, rgba: Vec.filled<f32>(n, 0.0f32) })
+}
+
+pub fn CompBuffer.solid(width: u32, height: u32, r: f32, g: f32, b: f32, a: f32) -> Result<CompBuffer, CompError> {
+    if !dims_valid(width, height) { return .Err(CompError.InvalidDims) }
+    let px = width.to_u64() * height.to_u64()
+    let data: Vec<f32> = Vec.with_capacity<f32>(px * 4u64)
+    let cr = clamp01(r)
+    let cg = clamp01(g)
+    let cb = clamp01(b)
+    let ca = clamp01(a)
+    for _ in 0u64..px {
+        data.push(cr)
+        data.push(cg)
+        data.push(cb)
+        data.push(ca)
+    }
+    .Ok(CompBuffer { width: width, height: height, rgba: data })
+}
+
+pub fn CompBuffer.clone_buf(buf: CompBuffer) -> CompBuffer {
+    let n = buf.rgba.len()
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        out.push(clamp01(buf.rgba[i]))
+    }
+    CompBuffer { width: buf.width, height: buf.height, rgba: out }
+}
+
+pub fn CompBuffer.pixel_count(buf: CompBuffer) -> u64 {
+    buf.width.to_u64() * buf.height.to_u64()
+}
+
+pub fn CompBuffer.get_pixel(buf: CompBuffer, x: u32, y: u32) -> (f32, f32, f32, f32) {
+    if !buf_valid(buf) || x >= buf.width || y >= buf.height {
+        return (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let idx = (y.to_u64() * buf.width.to_u64() + x.to_u64()) * 4u64
+    (buf.rgba[idx], buf.rgba[idx + 1u64], buf.rgba[idx + 2u64], buf.rgba[idx + 3u64])
+}
+
+pub fn CompBuffer.set_pixel(mut buf: CompBuffer, x: u32, y: u32, r: f32, g: f32, b: f32, a: f32) {
+    if !buf_valid(buf) || x >= buf.width || y >= buf.height { return }
+    let idx = (y.to_u64() * buf.width.to_u64() + x.to_u64()) * 4u64
+    buf.rgba[idx] = clamp01(r)
+    buf.rgba[idx + 1u64] = clamp01(g)
+    buf.rgba[idx + 2u64] = clamp01(b)
+    buf.rgba[idx + 3u64] = clamp01(a)
+}
+
+priv fn blend_channel(cb: f32, cs: f32, mode: BlendMode) -> f32 {
+    match mode {
+        .Over => cs
+        .Multiply => cb * cs
+        .Screen => cb + cs - cb * cs
+        .Overlay => {
+            if cb <= 0.5f32 {
+                2.0f32 * cb * cs
+            } else {
+                1.0f32 - 2.0f32 * (1.0f32 - cb) * (1.0f32 - cs)
+            }
+        }
+        .Add => clamp01(cb + cs)
+        .SoftLight => {
+            if cs <= 0.5f32 {
+                cb - (1.0f32 - 2.0f32 * cs) * cb * (1.0f32 - cb)
+            } else {
+                let d = if cb <= 0.25f32 {
+                    ((16.0f32 * cb - 12.0f32) * cb + 4.0f32) * cb
+                } else {
+                    std.f32.sqrt(cb)
+                }
+                cb + (2.0f32 * cs - 1.0f32) * (d - cb)
+            }
+        }
+        .Difference => std.f32.abs(cb - cs)
+    }
+}
+
+pub fn blend_pixel(
+    base: (f32, f32, f32, f32),
+    src: (f32, f32, f32, f32),
+    mode: BlendMode,
+    opacity: f32,
+) -> (f32, f32, f32, f32) {
+    let br = clamp01(base.0)
+    let bg = clamp01(base.1)
+    let bb = clamp01(base.2)
+    let ba = clamp01(base.3)
+
+    let sr = clamp01(src.0)
+    let sg = clamp01(src.1)
+    let sb = clamp01(src.2)
+    let sa = clamp01(src.3) * clamp01(opacity)
+
+    let ao = sa + ba * (1.0f32 - sa)
+    if ao <= ALPHA_EPS {
+        return (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+
+    let inv_ba = 1.0f32 - ba
+    let inv_sa = 1.0f32 - sa
+    let sab = sa * ba
+
+    let pr = sa * inv_ba * sr + ba * inv_sa * br + sab * blend_channel(br, sr, mode)
+    let pg = sa * inv_ba * sg + ba * inv_sa * bg + sab * blend_channel(bg, sg, mode)
+    let pb = sa * inv_ba * sb + ba * inv_sa * bb + sab * blend_channel(bb, sb, mode)
+
+    let inv_ao = 1.0f32 / ao
+    (clamp01(pr * inv_ao), clamp01(pg * inv_ao), clamp01(pb * inv_ao), clamp01(ao))
+}
+
+priv fn blend_buffers(base: CompBuffer, src: CompBuffer, mode: BlendMode, opacity: f32) -> Result<CompBuffer, CompError> {
+    if !buf_valid(base) || !buf_valid(src) { return .Err(CompError.InvalidDims) }
+    if base.width != src.width || base.height != src.height { return .Err(CompError.InvalidDims) }
+    let px = base.width.to_u64() * base.height.to_u64()
+    let out: Vec<f32> = Vec.with_capacity<f32>(px * 4u64)
+    for i in 0u64..px {
+        let o = i * 4u64
+        let p = blend_pixel(
+            (base.rgba[o], base.rgba[o + 1u64], base.rgba[o + 2u64], base.rgba[o + 3u64]),
+            (src.rgba[o], src.rgba[o + 1u64], src.rgba[o + 2u64], src.rgba[o + 3u64]),
+            mode,
+            opacity,
+        )
+        out.push(p.0)
+        out.push(p.1)
+        out.push(p.2)
+        out.push(p.3)
+    }
+    .Ok(CompBuffer { width: base.width, height: base.height, rgba: out })
+}
+
+priv fn empty_buf() -> CompBuffer {
+    CompBuffer { width: 0u32, height: 0u32, rgba: Vec.new<f32>() }
+}
+
+pub fn chroma_key_rgba(
+    src: CompBuffer,
+    key_r: f32,
+    key_g: f32,
+    key_b: f32,
+    threshold: f32,
+    softness: f32,
+    spill_suppress: f32,
+) -> CompBuffer {
+    if !buf_valid(src) { return empty_buf() }
+    let kr = clamp01(key_r)
+    let kg = clamp01(key_g)
+    let kb = clamp01(key_b)
+    let (kcb, kcr) = rgb_to_cbcr(kr, kg, kb)
+    let thr = clamp_f32(threshold, 0.0f32, 2.0f32)
+    let soft = clamp_f32(softness, 0.0f32, 2.0f32)
+    let spill = clamp01(spill_suppress)
+    let green_dom = kg >= kr && kg >= kb
+    let blue_dom = kb > kr && kb >= kg
+
+    let px = src.width.to_u64() * src.height.to_u64()
+    let out: Vec<f32> = Vec.with_capacity<f32>(px * 4u64)
+    for i in 0u64..px {
+        let o = i * 4u64
+        let r = clamp01(src.rgba[o])
+        let g = clamp01(src.rgba[o + 1u64])
+        let b = clamp01(src.rgba[o + 2u64])
+        let a = clamp01(src.rgba[o + 3u64])
+
+        let (pcb, pcr) = rgb_to_cbcr(r, g, b)
+        let dcb = pcb - kcb
+        let dcr = pcr - kcr
+        let dist = std.f32.sqrt(dcb * dcb + dcr * dcr)
+        let key_alpha = smoothstep(thr, thr + soft, dist)
+
+        let sr = r
+        let sg = g
+        let sb = b
+        if spill > 0.0f32 {
+            if green_dom {
+                let lim = max_f32(r, b)
+                if sg > lim { sg = sg - (sg - lim) * spill }
+            } else if blue_dom {
+                let lim = max_f32(r, g)
+                if sb > lim { sb = sb - (sb - lim) * spill }
+            } else {
+                let lim = max_f32(g, b)
+                if sr > lim { sr = sr - (sr - lim) * spill }
+            }
+        }
+
+        out.push(clamp01(sr))
+        out.push(clamp01(sg))
+        out.push(clamp01(sb))
+        out.push(clamp01(a * key_alpha))
+    }
+    CompBuffer { width: src.width, height: src.height, rgba: out }
+}
+
+pub fn luma_key_rgba(src: CompBuffer, lo: f32, hi: f32, invert: bool) -> CompBuffer {
+    if !buf_valid(src) { return empty_buf() }
+    let lo_raw = clamp01(lo)
+    let hi_raw = clamp01(hi)
+    let lo_c = if lo_raw <= hi_raw { lo_raw } else { hi_raw }
+    let hi_c = if lo_raw <= hi_raw { hi_raw } else { lo_raw }
+
+    let px = src.width.to_u64() * src.height.to_u64()
+    let out: Vec<f32> = Vec.with_capacity<f32>(px * 4u64)
+    for i in 0u64..px {
+        let o = i * 4u64
+        let r = clamp01(src.rgba[o])
+        let g = clamp01(src.rgba[o + 1u64])
+        let b = clamp01(src.rgba[o + 2u64])
+        let a = clamp01(src.rgba[o + 3u64])
+
+        let y = luma_linear(r, g, b)
+        let m = smoothstep(lo_c, hi_c, y)
+        let cov = if invert { 1.0f32 - m } else { m }
+
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(clamp01(a * cov))
+    }
+    CompBuffer { width: src.width, height: src.height, rgba: out }
+}
+
+/// Applies a luma-alpha track matte: coverage = matte.a * luma(matte.rgb).
+/// Works identically for alpha mattes (white RGB, varying A) and luma mattes
+/// (grayscale RGB, A = 1). If matte dimensions differ, samples clamped coordinates.
+pub fn apply_track_matte(fg: CompBuffer, matte: CompBuffer, inverted: bool) -> CompBuffer {
+    if !buf_valid(fg) || !buf_valid(matte) { return empty_buf() }
+    let w = fg.width.to_u64()
+    let h = fg.height.to_u64()
+    let mw = matte.width.to_u64()
+    let mh = matte.height.to_u64()
+    let same = w == mw && h == mh
+
+    let out: Vec<f32> = Vec.with_capacity<f32>(w * h * 4u64)
+    for y in 0u64..h {
+        let my = if same { y } else if y < mh { y } else { mh - 1u64 }
+        for x in 0u64..w {
+            let fo = (y * w + x) * 4u64
+            let fr = clamp01(fg.rgba[fo])
+            let fg_c = clamp01(fg.rgba[fo + 1u64])
+            let fb = clamp01(fg.rgba[fo + 2u64])
+            let fa = clamp01(fg.rgba[fo + 3u64])
+
+            let mx = if same { x } else if x < mw { x } else { mw - 1u64 }
+            let mo = (my * mw + mx) * 4u64
+            let mr = clamp01(matte.rgba[mo])
+            let mg = clamp01(matte.rgba[mo + 1u64])
+            let mb = clamp01(matte.rgba[mo + 2u64])
+            let ma = clamp01(matte.rgba[mo + 3u64])
+
+            let m = ma * luma_linear(mr, mg, mb)
+            let cov = if inverted { 1.0f32 - m } else { m }
+
+            out.push(fr)
+            out.push(fg_c)
+            out.push(fb)
+            out.push(clamp01(fa * cov))
+        }
+    }
+    CompBuffer { width: fg.width, height: fg.height, rgba: out }
+}
+
+priv fn clamp_index(idx: i64, len: i64) -> u64 {
+    if idx < 0i64 {
+        0u64
+    } else if idx >= len {
+        (len - 1i64).to_u64()
+    } else {
+        idx.to_u64()
+    }
+}
+
+/// Separable box blur in premultiplied linear alpha, returning straight [0, 1] RGBA.
+/// Uses clamped-to-edge boundaries and O(W * H) sliding-window accumulation.
+pub fn separable_box_blur(src: CompBuffer, radius: u32) -> CompBuffer {
+    if !buf_valid(src) { return empty_buf() }
+    if radius == 0u32 { return CompBuffer.clone_buf(src) }
+    let r = if radius > MAX_BLUR_RADIUS { MAX_BLUR_RADIUS } else { radius }
+    let ri = r.to_u64().to_i64()
+    let w = src.width.to_u64()
+    let h = src.height.to_u64()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let win = (2u64 * r.to_u64() + 1u64).to_f64()
+    let inv_win = 1.0f64 / win
+
+    let total = w * h * 4u64
+    let premul: Vec<f32> = Vec.with_capacity<f32>(total)
+    for i in 0u64..(w * h) {
+        let o = i * 4u64
+        let cr = clamp01(src.rgba[o])
+        let cg = clamp01(src.rgba[o + 1u64])
+        let cb = clamp01(src.rgba[o + 2u64])
+        let ca = clamp01(src.rgba[o + 3u64])
+        premul.push(cr * ca)
+        premul.push(cg * ca)
+        premul.push(cb * ca)
+        premul.push(ca)
+    }
+
+    let horiz: Vec<f32> = Vec.filled<f32>(total, 0.0f32)
+    for y in 0u64..h {
+        let row = y * w
+        let sr = 0.0f64
+        let sg = 0.0f64
+        let sb = 0.0f64
+        let sa = 0.0f64
+        for k in (-ri)..(ri + 1i64) {
+            let cx = clamp_index(k, wi)
+            let o = (row + cx) * 4u64
+            sr = sr + premul[o].to_f64()
+            sg = sg + premul[o + 1u64].to_f64()
+            sb = sb + premul[o + 2u64].to_f64()
+            sa = sa + premul[o + 3u64].to_f64()
+        }
+        for x in 0u64..w {
+            let dst = (row + x) * 4u64
+            horiz[dst] = (sr * inv_win).to_f32()
+            horiz[dst + 1u64] = (sg * inv_win).to_f32()
+            horiz[dst + 2u64] = (sb * inv_win).to_f32()
+            horiz[dst + 3u64] = (sa * inv_win).to_f32()
+
+            let xi = x.to_i64()
+            let rem_x = clamp_index(xi - ri, wi)
+            let add_x = clamp_index(xi + ri + 1i64, wi)
+            let ro = (row + rem_x) * 4u64
+            let ao = (row + add_x) * 4u64
+            sr = sr + premul[ao].to_f64() - premul[ro].to_f64()
+            sg = sg + premul[ao + 1u64].to_f64() - premul[ro + 1u64].to_f64()
+            sb = sb + premul[ao + 2u64].to_f64() - premul[ro + 2u64].to_f64()
+            sa = sa + premul[ao + 3u64].to_f64() - premul[ro + 3u64].to_f64()
+        }
+    }
+
+    let out: Vec<f32> = Vec.filled<f32>(total, 0.0f32)
+    for x in 0u64..w {
+        let sr = 0.0f64
+        let sg = 0.0f64
+        let sb = 0.0f64
+        let sa = 0.0f64
+        for k in (-ri)..(ri + 1i64) {
+            let cy = clamp_index(k, hi)
+            let o = (cy * w + x) * 4u64
+            sr = sr + horiz[o].to_f64()
+            sg = sg + horiz[o + 1u64].to_f64()
+            sb = sb + horiz[o + 2u64].to_f64()
+            sa = sa + horiz[o + 3u64].to_f64()
+        }
+        for y in 0u64..h {
+            let dst = (y * w + x) * 4u64
+            let pr = (sr * inv_win).to_f32()
+            let pg = (sg * inv_win).to_f32()
+            let pb = (sb * inv_win).to_f32()
+            let pa = clamp01((sa * inv_win).to_f32())
+            if pa > ALPHA_EPS {
+                let inv_a = 1.0f32 / pa
+                out[dst] = clamp01(pr * inv_a)
+                out[dst + 1u64] = clamp01(pg * inv_a)
+                out[dst + 2u64] = clamp01(pb * inv_a)
+                out[dst + 3u64] = pa
+            }
+
+            let yi = y.to_i64()
+            let rem_y = clamp_index(yi - ri, hi)
+            let add_y = clamp_index(yi + ri + 1i64, hi)
+            let ro = (rem_y * w + x) * 4u64
+            let ao = (add_y * w + x) * 4u64
+            sr = sr + horiz[ao].to_f64() - horiz[ro].to_f64()
+            sg = sg + horiz[ao + 1u64].to_f64() - horiz[ro + 1u64].to_f64()
+            sb = sb + horiz[ao + 2u64].to_f64() - horiz[ro + 2u64].to_f64()
+            sa = sa + horiz[ao + 3u64].to_f64() - horiz[ro + 3u64].to_f64()
+        }
+    }
+
+    CompBuffer { width: src.width, height: src.height, rgba: out }
+}
+
+priv fn apply_glow(src: CompBuffer, threshold: f32, radius: u32, intensity: f32) -> CompBuffer {
+    if !buf_valid(src) { return empty_buf() }
+    let thr = clamp01(threshold)
+    let gain = clamp_f32(intensity, 0.0f32, 8.0f32)
+    let px = src.width.to_u64() * src.height.to_u64()
+    let bright: Vec<f32> = Vec.with_capacity<f32>(px * 4u64)
+    for i in 0u64..px {
+        let o = i * 4u64
+        let r = clamp01(src.rgba[o])
+        let g = clamp01(src.rgba[o + 1u64])
+        let b = clamp01(src.rgba[o + 2u64])
+        let a = clamp01(src.rgba[o + 3u64])
+        let y = luma_linear(r, g, b)
+        let w = if y > thr && (1.0f32 - thr) > ALPHA_EPS {
+            clamp01((y - thr) / (1.0f32 - thr))
+        } else {
+            0.0f32
+        }
+        bright.push(r * w)
+        bright.push(g * w)
+        bright.push(b * w)
+        bright.push(a * w)
+    }
+    let bp = CompBuffer { width: src.width, height: src.height, rgba: bright }
+    let pass1 = separable_box_blur(bp, radius)
+    let blurred = separable_box_blur(pass1, radius)
+
+    let out: Vec<f32> = Vec.with_capacity<f32>(px * 4u64)
+    for i in 0u64..px {
+        let o = i * 4u64
+        let sr = clamp01(src.rgba[o])
+        let sg = clamp01(src.rgba[o + 1u64])
+        let sb = clamp01(src.rgba[o + 2u64])
+        let sa = clamp01(src.rgba[o + 3u64])
+        let gr = clamp01(blurred.rgba[o]) * gain
+        let gg = clamp01(blurred.rgba[o + 1u64]) * gain
+        let gb = clamp01(blurred.rgba[o + 2u64]) * gain
+        let ga = clamp01(blurred.rgba[o + 3u64]) * gain
+        out.push(clamp01(sr + gr))
+        out.push(clamp01(sg + gg))
+        out.push(clamp01(sb + gb))
+        out.push(clamp01(max_f32(sa, ga)))
+    }
+    CompBuffer { width: src.width, height: src.height, rgba: out }
+}
+
+priv fn default_node(id: u32, kind: CompNodeKind) -> CompNode {
+    CompNode {
+        id: id,
+        kind: kind,
+        source_idx: NO_IDX,
+        blend_mode: BlendMode.Over,
+        opacity: 1.0f32,
+        key_r: 0.0f32,
+        key_g: 1.0f32,
+        key_b: 0.0f32,
+        threshold: 0.2f32,
+        softness: 0.1f32,
+        spill_suppress: 0.5f32,
+        luma_lo: 0.1f32,
+        luma_hi: 0.9f32,
+        invert: false,
+        blur_radius: 0u32,
+        glow_intensity: 0.0f32,
+    }
+}
+
+priv fn node_slot_count(kind: CompNodeKind) -> u32 {
+    match kind {
+        .Source => 0u32
+        .Blend => 2u32
+        .ChromaKey => 1u32
+        .LumaKey => 1u32
+        .TrackMatte => 2u32
+        .BoxBlur => 1u32
+        .Glow => 1u32
+        .Output => 1u32
+    }
+}
+
+priv fn map_graph_err(e: graph.Error) -> CompError {
+    match e {
+        graph.Error.Cycle { node } => CompError.CycleDetected { node: node.raw }
+        graph.Error.InvalidNode { node, .. } => CompError.MissingNode { node: node.raw }
+        graph.Error.CapacityExceeded => CompError.CapacityExceeded
+        _ => CompError.CapacityExceeded
+    }
+}
+
+priv fn push_node(mut g: CompGraph, node: CompNode) -> u32 {
+    let idx = g.nodes.len()
+    if idx >= MAX_NODES {
+        g.overflow = true
+        return NO_IDX
+    }
+    let id = idx.to_u32()
+    let add_res = try { g.dag.add_node(id)? }
+    match add_res {
+        .Ok(nid) => {
+            g.dag_nodes.push(nid)
+            g.nodes.push(CompNode { id: id, ..node })
+            id
+        }
+        .Err(_) => {
+            g.overflow = true
+            NO_IDX
+        }
+    }
+}
+
+pub fn CompGraph.new() -> CompGraph {
+    CompGraph {
+        dag: graph.DiGraph.new<u32, ()>(),
+        dag_nodes: Vec.new<graph.NodeId>(),
+        nodes: Vec.new<CompNode>(),
+        edges: Vec.new<CompEdge>(),
+        sources: Vec.new<CompBuffer>(),
+        overflow: false,
+    }
+}
+
+pub fn CompGraph.node_count(g: CompGraph) -> u64 {
+    g.nodes.len()
+}
+
+pub fn CompGraph.edge_count(g: CompGraph) -> u64 {
+    g.edges.len()
+}
+
+pub fn CompGraph.add_source(mut g: CompGraph, buf: CompBuffer) -> u32 {
+    let sidx = g.sources.len().to_u32()
+    g.sources.push(CompBuffer.clone_buf(buf))
+    let n = default_node(0u32, CompNodeKind.Source)
+    push_node(mut g, CompNode { source_idx: sidx, ..n })
+}
+
+pub fn CompGraph.add_blend(mut g: CompGraph, mode: BlendMode, opacity: f32) -> u32 {
+    let n = default_node(0u32, CompNodeKind.Blend)
+    push_node(mut g, CompNode { blend_mode: mode, opacity: clamp01(opacity), ..n })
+}
+
+pub fn CompGraph.add_chroma_key(
+    mut g: CompGraph,
+    key_r: f32,
+    key_g: f32,
+    key_b: f32,
+    threshold: f32,
+    softness: f32,
+    spill_suppress: f32,
+) -> u32 {
+    let n = default_node(0u32, CompNodeKind.ChromaKey)
+    push_node(mut g, CompNode {
+        key_r: clamp01(key_r),
+        key_g: clamp01(key_g),
+        key_b: clamp01(key_b),
+        threshold: clamp_f32(threshold, 0.0f32, 2.0f32),
+        softness: clamp_f32(softness, 0.0f32, 2.0f32),
+        spill_suppress: clamp01(spill_suppress),
+        ..n
+    })
+}
+
+pub fn CompGraph.add_luma_key(mut g: CompGraph, lo: f32, hi: f32, invert: bool) -> u32 {
+    let n = default_node(0u32, CompNodeKind.LumaKey)
+    push_node(mut g, CompNode {
+        luma_lo: clamp01(lo),
+        luma_hi: clamp01(hi),
+        invert: invert,
+        ..n
+    })
+}
+
+pub fn CompGraph.add_track_matte(mut g: CompGraph, inverted: bool) -> u32 {
+    let n = default_node(0u32, CompNodeKind.TrackMatte)
+    push_node(mut g, CompNode { invert: inverted, ..n })
+}
+
+pub fn CompGraph.add_blur(mut g: CompGraph, radius: u32) -> u32 {
+    let n = default_node(0u32, CompNodeKind.BoxBlur)
+    let r = if radius > MAX_BLUR_RADIUS { MAX_BLUR_RADIUS } else { radius }
+    push_node(mut g, CompNode { blur_radius: r, ..n })
+}
+
+pub fn CompGraph.add_glow(mut g: CompGraph, threshold: f32, radius: u32, intensity: f32) -> u32 {
+    let n = default_node(0u32, CompNodeKind.Glow)
+    let r = if radius > MAX_BLUR_RADIUS { MAX_BLUR_RADIUS } else { radius }
+    push_node(mut g, CompNode {
+        threshold: clamp01(threshold),
+        blur_radius: r,
+        glow_intensity: clamp_f32(intensity, 0.0f32, 8.0f32),
+        ..n
+    })
+}
+
+pub fn CompGraph.add_output(mut g: CompGraph) -> u32 {
+    push_node(mut g, default_node(0u32, CompNodeKind.Output))
+}
+
+pub fn CompGraph.connect(mut g: CompGraph, from_id: u32, to_id: u32, slot: u32) -> Result<(), CompError> {
+    if g.overflow { return .Err(CompError.CapacityExceeded) }
+    let n = g.nodes.len()
+    if from_id.to_u64() >= n { return .Err(CompError.MissingNode { node: from_id }) }
+    if to_id.to_u64() >= n { return .Err(CompError.MissingNode { node: to_id }) }
+    let slots = node_slot_count(g.nodes[to_id.to_u64()].kind)
+    if slot >= slots { return .Err(CompError.InvalidInput { node: to_id }) }
+    for i in 0u64..g.edges.len() {
+        let e = g.edges[i]
+        if e.to_id == to_id && e.slot == slot {
+            return .Err(CompError.InvalidInput { node: to_id })
+        }
+    }
+    let add_res = try {
+        let _ = g.dag.add_edge(g.dag_nodes[from_id.to_u64()], g.dag_nodes[to_id.to_u64()], ())?
+    }
+    match add_res {
+        .Ok(_) => {
+            g.edges.push(CompEdge { from_id: from_id, to_id: to_id, slot: slot })
+            .Ok(())
+        }
+        .Err(e) => .Err(map_graph_err(e))
+    }
+}
+
+pub fn CompGraph.has_cycle(g: CompGraph) -> bool {
+    let r = try { g.dag.toposort()? }
+    match r {
+        .Ok(_) => false
+        .Err(graph.Error.Cycle { .. }) => true
+        .Err(_) => false
+    }
+}
+
+pub fn CompGraph.topo_order(g: CompGraph) -> Result<Vec<u32>, CompError> {
+    if g.overflow { return .Err(CompError.CapacityExceeded) }
+    let r = try { g.dag.toposort()? }
+    match r {
+        .Ok(list) => {
+            let out: Vec<u32> = Vec.with_capacity<u32>(list.len())
+            for i in 0u64..list.len() {
+                out.push(list[i].raw)
+            }
+            .Ok(out)
+        }
+        .Err(e) => .Err(map_graph_err(e))
+    }
+}
+
+pub fn CompGraph.evaluate(g: CompGraph, output_id: u32) -> Result<CompBuffer, CompError> {
+    if g.overflow { return .Err(CompError.CapacityExceeded) }
+    let n = g.nodes.len()
+    if output_id.to_u64() >= n { return .Err(CompError.MissingNode { node: output_id }) }
+    let order = match g.topo_order() {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+
+    let in0: Vec<u32> = Vec.filled<u32>(n, NO_IDX)
+    let in1: Vec<u32> = Vec.filled<u32>(n, NO_IDX)
+    for i in 0u64..g.edges.len() {
+        let e = g.edges[i]
+        if e.to_id.to_u64() >= n || e.from_id.to_u64() >= n {
+            return .Err(CompError.MissingNode { node: e.to_id })
+        }
+        if e.slot == 0u32 {
+            in0[e.to_id.to_u64()] = e.from_id
+        } else if e.slot == 1u32 {
+            in1[e.to_id.to_u64()] = e.from_id
+        }
+    }
+
+    let live: Vec<bool> = Vec.filled<bool>(n, false)
+    live[output_id.to_u64()] = true
+    let out_nid = g.dag_nodes[output_id.to_u64()]
+    for i in 0u64..n {
+        if i == output_id.to_u64() { continue }
+        let reach = try { g.dag.has_path(g.dag_nodes[i], out_nid)? }
+        match reach {
+            .Ok(true) => live[i] = true
+            .Ok(false) => ()
+            .Err(e) => return .Err(map_graph_err(e))
+        }
+    }
+
+    let results: Vec<CompBuffer> = Vec.with_capacity<CompBuffer>(n)
+    let ready: Vec<bool> = Vec.filled<bool>(n, false)
+    for _ in 0u64..n {
+        results.push(empty_buf())
+    }
+
+    for k in 0u64..order.len() {
+        let id = order[k]
+        let idx = id.to_u64()
+        if !live[idx] { continue }
+        let node = g.nodes[idx]
+        let needed = node_slot_count(node.kind)
+        if needed >= 1u32 {
+            let s0 = in0[idx]
+            if s0 == NO_IDX || !ready[s0.to_u64()] {
+                return .Err(CompError.InvalidInput { node: id })
+            }
+        }
+        if needed >= 2u32 {
+            let s1 = in1[idx]
+            if s1 == NO_IDX || !ready[s1.to_u64()] {
+                return .Err(CompError.InvalidInput { node: id })
+            }
+        }
+
+        let buf = match node.kind {
+            .Source => {
+                if node.source_idx.to_u64() >= g.sources.len() {
+                    return .Err(CompError.InvalidInput { node: id })
+                }
+                let src = g.sources[node.source_idx.to_u64()]
+                if !buf_valid(src) { return .Err(CompError.InvalidDims) }
+                CompBuffer.clone_buf(src)
+            }
+            .Blend => {
+                let b0 = results[in0[idx].to_u64()]
+                let b1 = results[in1[idx].to_u64()]
+                match blend_buffers(b0, b1, node.blend_mode, node.opacity) {
+                    .Ok(b) => b
+                    .Err(e) => return .Err(e)
+                }
+            }
+            .ChromaKey => {
+                let b0 = results[in0[idx].to_u64()]
+                if !buf_valid(b0) { return .Err(CompError.InvalidDims) }
+                chroma_key_rgba(
+                    b0,
+                    node.key_r,
+                    node.key_g,
+                    node.key_b,
+                    node.threshold,
+                    node.softness,
+                    node.spill_suppress,
+                )
+            }
+            .LumaKey => {
+                let b0 = results[in0[idx].to_u64()]
+                if !buf_valid(b0) { return .Err(CompError.InvalidDims) }
+                luma_key_rgba(b0, node.luma_lo, node.luma_hi, node.invert)
+            }
+            .TrackMatte => {
+                let fg = results[in0[idx].to_u64()]
+                let matte = results[in1[idx].to_u64()]
+                if !buf_valid(fg) || !buf_valid(matte) { return .Err(CompError.InvalidDims) }
+                apply_track_matte(fg, matte, node.invert)
+            }
+            .BoxBlur => {
+                let b0 = results[in0[idx].to_u64()]
+                if !buf_valid(b0) { return .Err(CompError.InvalidDims) }
+                separable_box_blur(b0, node.blur_radius)
+            }
+            .Glow => {
+                let b0 = results[in0[idx].to_u64()]
+                if !buf_valid(b0) { return .Err(CompError.InvalidDims) }
+                apply_glow(b0, node.threshold, node.blur_radius, node.glow_intensity)
+            }
+            .Output => {
+                let b0 = results[in0[idx].to_u64()]
+                if !buf_valid(b0) { return .Err(CompError.InvalidDims) }
+                CompBuffer.clone_buf(b0)
+            }
+        }
+        results[idx] = buf
+        ready[idx] = true
+    }
+
+    if !ready[output_id.to_u64()] {
+        return .Err(CompError.InvalidInput { node: output_id })
+    }
+    .Ok(CompBuffer.clone_buf(results[output_id.to_u64()]))
+}
+
+pub const MSL_COMPOSITOR_LIB: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint COMP_BLEND_OVER = 0u;
+constant uint COMP_BLEND_MULTIPLY = 1u;
+constant uint COMP_BLEND_SCREEN = 2u;
+constant uint COMP_BLEND_OVERLAY = 3u;
+constant uint COMP_BLEND_ADD = 4u;
+constant uint COMP_BLEND_SOFT_LIGHT = 5u;
+constant uint COMP_BLEND_DIFFERENCE = 6u;
+
+constant float COMP_ALPHA_EPS = 1.0e-6f;
+
+struct CompBlendParams {
+    uint width;
+    uint height;
+    uint mode;
+    float opacity;
+};
+
+struct CompChromaKeyParams {
+    uint width;
+    uint height;
+    float key_r;
+    float key_g;
+    float key_b;
+    float threshold;
+    float softness;
+    float spill_suppress;
+};
+
+struct CompLumaKeyParams {
+    uint width;
+    uint height;
+    float lo;
+    float hi;
+    uint invert;
+    uint pad0;
+};
+
+struct CompTrackMatteParams {
+    uint fg_width;
+    uint fg_height;
+    uint matte_width;
+    uint matte_height;
+    uint inverted;
+    uint pad0;
+};
+
+struct CompBlurParams {
+    uint width;
+    uint height;
+    uint radius;
+    uint unpremultiply;
+};
+
+struct CompGlowParams {
+    uint width;
+    uint height;
+    float threshold;
+    float intensity;
+};
+
+static inline float comp_clamp01(float x) {
+    return isfinite(x) ? clamp(x, 0.0f, 1.0f) : 0.0f;
+}
+
+static inline float comp_luma(float3 rgb) {
+    return comp_clamp01(0.2126f * rgb.r + 0.7152f * rgb.g + 0.0722f * rgb.b);
+}
+
+static inline float comp_smoothstep(float edge0, float edge1, float x) {
+    float span = edge1 - edge0;
+    if (!isfinite(span) || span <= COMP_ALPHA_EPS) {
+        return (x >= edge0) ? 1.0f : 0.0f;
+    }
+    float t = comp_clamp01((x - edge0) / span);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static inline float2 comp_rgb_to_cbcr(float3 rgb) {
+    float cb = -0.168736f * rgb.r - 0.331264f * rgb.g + 0.5f * rgb.b;
+    float cr = 0.5f * rgb.r - 0.418688f * rgb.g - 0.081312f * rgb.b;
+    return float2(cb, cr);
+}
+
+static inline float comp_blend_channel(float cb, float cs, uint mode) {
+    if (mode == COMP_BLEND_OVER) {
+        return cs;
+    } else if (mode == COMP_BLEND_MULTIPLY) {
+        return cb * cs;
+    } else if (mode == COMP_BLEND_SCREEN) {
+        return cb + cs - cb * cs;
+    } else if (mode == COMP_BLEND_OVERLAY) {
+        return (cb <= 0.5f)
+            ? (2.0f * cb * cs)
+            : (1.0f - 2.0f * (1.0f - cb) * (1.0f - cs));
+    } else if (mode == COMP_BLEND_ADD) {
+        return comp_clamp01(cb + cs);
+    } else if (mode == COMP_BLEND_SOFT_LIGHT) {
+        if (cs <= 0.5f) {
+            return cb - (1.0f - 2.0f * cs) * cb * (1.0f - cb);
+        }
+        float d = (cb <= 0.25f)
+            ? (((16.0f * cb - 12.0f) * cb + 4.0f) * cb)
+            : sqrt(cb);
+        return cb + (2.0f * cs - 1.0f) * (d - cb);
+    } else if (mode == COMP_BLEND_DIFFERENCE) {
+        return fabs(cb - cs);
+    }
+    return cs;
+}
+
+static inline float4 comp_blend_pixel(float4 base_px, float4 src_px, uint mode, float opacity) {
+    float3 b = float3(comp_clamp01(base_px.r), comp_clamp01(base_px.g), comp_clamp01(base_px.b));
+    float ba = comp_clamp01(base_px.a);
+    float3 s = float3(comp_clamp01(src_px.r), comp_clamp01(src_px.g), comp_clamp01(src_px.b));
+    float sa = comp_clamp01(src_px.a) * comp_clamp01(opacity);
+
+    float ao = sa + ba * (1.0f - sa);
+    if (ao <= COMP_ALPHA_EPS) {
+        return float4(0.0f);
+    }
+    float3 blended = float3(
+        comp_blend_channel(b.r, s.r, mode),
+        comp_blend_channel(b.g, s.g, mode),
+        comp_blend_channel(b.b, s.b, mode)
+    );
+    float3 pm = sa * (1.0f - ba) * s + ba * (1.0f - sa) * b + (sa * ba) * blended;
+    float inv_ao = 1.0f / ao;
+    return float4(
+        comp_clamp01(pm.r * inv_ao),
+        comp_clamp01(pm.g * inv_ao),
+        comp_clamp01(pm.b * inv_ao),
+        comp_clamp01(ao)
+    );
+}
+
+static inline float4 comp_chroma_key_pixel(float4 px, constant CompChromaKeyParams& p) {
+    float3 rgb = float3(comp_clamp01(px.r), comp_clamp01(px.g), comp_clamp01(px.b));
+    float a = comp_clamp01(px.a);
+    float3 key_rgb = float3(comp_clamp01(p.key_r), comp_clamp01(p.key_g), comp_clamp01(p.key_b));
+    float2 delta = comp_rgb_to_cbcr(rgb) - comp_rgb_to_cbcr(key_rgb);
+    float dist = length(delta);
+    float thr = clamp(p.threshold, 0.0f, 2.0f);
+    float soft = clamp(p.softness, 0.0f, 2.0f);
+    float key_alpha = comp_smoothstep(thr, thr + soft, dist);
+
+    float spill = comp_clamp01(p.spill_suppress);
+    if (spill > 0.0f) {
+        bool green_dom = (key_rgb.g >= key_rgb.r) && (key_rgb.g >= key_rgb.b);
+        bool blue_dom = (key_rgb.b > key_rgb.r) && (key_rgb.b >= key_rgb.g);
+        if (green_dom) {
+            float lim = max(rgb.r, rgb.b);
+            if (rgb.g > lim) { rgb.g -= (rgb.g - lim) * spill; }
+        } else if (blue_dom) {
+            float lim = max(rgb.r, rgb.g);
+            if (rgb.b > lim) { rgb.b -= (rgb.b - lim) * spill; }
+        } else {
+            float lim = max(rgb.g, rgb.b);
+            if (rgb.r > lim) { rgb.r -= (rgb.r - lim) * spill; }
+        }
+    }
+
+    return float4(comp_clamp01(rgb.r), comp_clamp01(rgb.g), comp_clamp01(rgb.b), comp_clamp01(a * key_alpha));
+}
+
+static inline float4 comp_luma_key_pixel(float4 px, constant CompLumaKeyParams& p) {
+    float3 rgb = float3(comp_clamp01(px.r), comp_clamp01(px.g), comp_clamp01(px.b));
+    float a = comp_clamp01(px.a);
+    float lo_raw = comp_clamp01(p.lo);
+    float hi_raw = comp_clamp01(p.hi);
+    float lo_c = min(lo_raw, hi_raw);
+    float hi_c = max(lo_raw, hi_raw);
+    float m = comp_smoothstep(lo_c, hi_c, comp_luma(rgb));
+    float cov = (p.invert != 0u) ? (1.0f - m) : m;
+    return float4(rgb, comp_clamp01(a * cov));
+}
+
+static inline float4 comp_track_matte_pixel(float4 fg_px, float4 matte_px, uint inverted) {
+    float3 fg_rgb = float3(comp_clamp01(fg_px.r), comp_clamp01(fg_px.g), comp_clamp01(fg_px.b));
+    float fa = comp_clamp01(fg_px.a);
+    float3 m_rgb = float3(comp_clamp01(matte_px.r), comp_clamp01(matte_px.g), comp_clamp01(matte_px.b));
+    float ma = comp_clamp01(matte_px.a);
+    float m = ma * comp_luma(m_rgb);
+    float cov = (inverted != 0u) ? (1.0f - m) : m;
+    return float4(fg_rgb, comp_clamp01(fa * cov));
+}
+
+kernel void comp_blend_kernel(
+    texture2d<float, access::read> base_tex [[texture(0)]],
+    texture2d<float, access::read> src_tex [[texture(1)]],
+    texture2d<float, access::write> out_tex [[texture(2)]],
+    constant CompBlendParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.width || gid.y >= params.height) { return; }
+    out_tex.write(comp_blend_pixel(base_tex.read(gid), src_tex.read(gid), params.mode, params.opacity), gid);
+}
+
+kernel void comp_chroma_key_kernel(
+    texture2d<float, access::read> src_tex [[texture(0)]],
+    texture2d<float, access::write> out_tex [[texture(1)]],
+    constant CompChromaKeyParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.width || gid.y >= params.height) { return; }
+    out_tex.write(comp_chroma_key_pixel(src_tex.read(gid), params), gid);
+}
+
+kernel void comp_luma_key_kernel(
+    texture2d<float, access::read> src_tex [[texture(0)]],
+    texture2d<float, access::write> out_tex [[texture(1)]],
+    constant CompLumaKeyParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.width || gid.y >= params.height) { return; }
+    out_tex.write(comp_luma_key_pixel(src_tex.read(gid), params), gid);
+}
+
+kernel void comp_track_matte_kernel(
+    texture2d<float, access::read> fg_tex [[texture(0)]],
+    texture2d<float, access::read> matte_tex [[texture(1)]],
+    texture2d<float, access::write> out_tex [[texture(2)]],
+    constant CompTrackMatteParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.fg_width || gid.y >= params.fg_height) { return; }
+    if (params.matte_width == 0u || params.matte_height == 0u) {
+        out_tex.write(float4(0.0f), gid);
+        return;
+    }
+    uint2 mcoord = uint2(min(gid.x, params.matte_width - 1u), min(gid.y, params.matte_height - 1u));
+    out_tex.write(comp_track_matte_pixel(fg_tex.read(gid), matte_tex.read(mcoord), params.inverted), gid);
+}
+
+kernel void comp_box_blur_h_kernel(
+    texture2d<float, access::read> src_tex [[texture(0)]],
+    texture2d<float, access::write> out_tex [[texture(1)]],
+    constant CompBlurParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.width || gid.y >= params.height) { return; }
+    int r = int(min(params.radius, 128u));
+    int max_x = int(params.width) - 1;
+    float4 acc = float4(0.0f);
+    for (int k = -r; k <= r; ++k) {
+        int sx = clamp(int(gid.x) + k, 0, max_x);
+        float4 px = src_tex.read(uint2(uint(sx), gid.y));
+        float a = comp_clamp01(px.a);
+        acc += float4(comp_clamp01(px.r) * a, comp_clamp01(px.g) * a, comp_clamp01(px.b) * a, a);
+    }
+    float inv_w = 1.0f / float(2 * r + 1);
+    out_tex.write(acc * inv_w, gid);
+}
+
+kernel void comp_box_blur_v_kernel(
+    texture2d<float, access::read> src_tex [[texture(0)]],
+    texture2d<float, access::write> out_tex [[texture(1)]],
+    constant CompBlurParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.width || gid.y >= params.height) { return; }
+    int r = int(min(params.radius, 128u));
+    int max_y = int(params.height) - 1;
+    float4 acc = float4(0.0f);
+    for (int k = -r; k <= r; ++k) {
+        int sy = clamp(int(gid.y) + k, 0, max_y);
+        acc += src_tex.read(uint2(gid.x, uint(sy)));
+    }
+    float4 avg = acc / float(2 * r + 1);
+    if (params.unpremultiply != 0u) {
+        float a = comp_clamp01(avg.a);
+        if (a <= COMP_ALPHA_EPS) {
+            out_tex.write(float4(0.0f), gid);
+            return;
+        }
+        float inv_a = 1.0f / a;
+        out_tex.write(float4(comp_clamp01(avg.r * inv_a), comp_clamp01(avg.g * inv_a), comp_clamp01(avg.b * inv_a), a), gid);
+    } else {
+        out_tex.write(avg, gid);
+    }
+}
+
+kernel void comp_glow_extract_kernel(
+    texture2d<float, access::read> src_tex [[texture(0)]],
+    texture2d<float, access::write> out_tex [[texture(1)]],
+    constant CompGlowParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.width || gid.y >= params.height) { return; }
+    float4 px = src_tex.read(gid);
+    float3 rgb = float3(comp_clamp01(px.r), comp_clamp01(px.g), comp_clamp01(px.b));
+    float a = comp_clamp01(px.a);
+    float thr = comp_clamp01(params.threshold);
+    float y = comp_luma(rgb);
+    float w = (y > thr && (1.0f - thr) > COMP_ALPHA_EPS) ? comp_clamp01((y - thr) / (1.0f - thr)) : 0.0f;
+    out_tex.write(float4(rgb * w, a * w), gid);
+}
+
+kernel void comp_glow_composite_kernel(
+    texture2d<float, access::read> src_tex [[texture(0)]],
+    texture2d<float, access::read> glow_tex [[texture(1)]],
+    texture2d<float, access::write> out_tex [[texture(2)]],
+    constant CompGlowParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.width || gid.y >= params.height) { return; }
+    float4 s = src_tex.read(gid);
+    float4 g = glow_tex.read(gid);
+    float gain = clamp(params.intensity, 0.0f, 8.0f);
+    float3 rgb = float3(
+        comp_clamp01(comp_clamp01(s.r) + comp_clamp01(g.r) * gain),
+        comp_clamp01(comp_clamp01(s.g) + comp_clamp01(g.g) * gain),
+        comp_clamp01(comp_clamp01(s.b) + comp_clamp01(g.b) * gain)
+    );
+    float a = comp_clamp01(max(comp_clamp01(s.a), comp_clamp01(g.a) * gain));
+    out_tex.write(float4(rgb, a), gid);
+}
+"""
