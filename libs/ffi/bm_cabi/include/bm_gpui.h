@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define BM_ABI_VERSION 3u
+#define BM_ABI_VERSION 4u
 
 #define BM_WIDGET_CHARTS          0u
 #define BM_WIDGET_NODEGRAPH       1u
@@ -122,6 +122,14 @@ int32_t  bm_surface_get_signal(uint64_t handle, uint32_t signal_id, int64_t *out
 int32_t  bm_surface_poll_signal_events(uint64_t handle, BmSignalEvent *out_events, uint32_t max_events, uint32_t *out_count);
 int32_t  bm_surface_step_and_render(uint64_t handle, float dt_ms, BmFrameView *out_frame);
 int32_t  bm_surface_destroy(uint64_t handle);
+
+/* C-ABI v4 additive exports: AI-native UI driver (bm_ui_driver) */
+#define BM_DRIVER_MAX_CMD_BYTES 65536u
+
+int32_t  bm_driver_snapshot_json(uint64_t handle, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len);
+int32_t  bm_driver_compact_snapshot(uint64_t handle, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len);
+int32_t  bm_driver_exec_json(uint64_t handle, const uint8_t *cmd_ptr, uint32_t cmd_len, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len);
+int32_t  bm_driver_mcp_schema_json(uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len);
 
 #ifdef __cplusplus
 }

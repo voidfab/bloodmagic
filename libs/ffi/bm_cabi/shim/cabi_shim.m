@@ -87,6 +87,13 @@ typedef struct BmcSurface {
     uint32_t bmtg_max_per_tile;
     uint64_t bmtg_text_key;
     uint8_t bmtg_text_ready;
+    char driver_route[128];
+    char driver_filter[128];
+    uint32_t driver_focused_idx;
+    uint8_t *driver_pending_out;
+    uint32_t driver_pending_out_len;
+    uint8_t *driver_pending_cmd;
+    uint32_t driver_pending_cmd_len;
 } BmcSurface;
 
 static BmcSurface g_slots[BMC_MAX_SURFACES];
@@ -152,6 +159,55 @@ __attribute__((weak)) int64_t bm_cabi_blood_eval_signals(
     int64_t ps = param_scalar < 25 ? 25 : (param_scalar > 400 ? 400 : param_scalar);
     int64_t ep = dirty_epoch < 0 ? 0 : dirty_epoch;
     return th * 1000 + ps + ep + selected_index;
+}
+__attribute__((weak)) int32_t bm_cabi_blood_driver_snapshot_json(
+    uint64_t slot,
+    uint64_t out_buf,
+    uint32_t out_cap,
+    uint64_t out_len) {
+    (void)slot; (void)out_buf; (void)out_cap; (void)out_len;
+    return BM_ERR_INVALID_ARG;
+}
+__attribute__((weak)) int32_t bm_cabi_blood_driver_compact_snapshot(
+    uint64_t slot,
+    uint64_t out_buf,
+    uint32_t out_cap,
+    uint64_t out_len) {
+    (void)slot; (void)out_buf; (void)out_cap; (void)out_len;
+    return BM_ERR_INVALID_ARG;
+}
+__attribute__((weak)) int32_t bm_cabi_blood_driver_exec_json(
+    uint64_t slot,
+    uint64_t cmd_ptr,
+    uint32_t cmd_len,
+    uint64_t out_buf,
+    uint32_t out_cap,
+    uint64_t out_len) {
+    (void)slot; (void)cmd_ptr; (void)cmd_len; (void)out_buf; (void)out_cap; (void)out_len;
+    return BM_ERR_INVALID_ARG;
+}
+__attribute__((weak)) int32_t bm_cabi_blood_driver_mcp_schema_json(
+    uint64_t out_buf,
+    uint32_t out_cap,
+    uint64_t out_len) {
+    (void)out_buf; (void)out_cap; (void)out_len;
+    return BM_ERR_INVALID_ARG;
+}
+
+static const char *bmc_default_widget_route(uint32_t kind) {
+    switch (kind) {
+    case BM_WIDGET_CHARTS: return "/charts";
+    case BM_WIDGET_NODEGRAPH: return "/nodegraph";
+    case BM_WIDGET_OPTICS: return "/optics";
+    case BM_WIDGET_DOCK: return "/dock";
+    case BM_WIDGET_TIMELINE: return "/timeline";
+    case BM_WIDGET_DEVTOOLS: return "/devtools";
+    case BM_WIDGET_CANVAS_PRO: return "/canvas_pro";
+    case BM_WIDGET_MARKDOWN: return "/markdown";
+    case BM_WIDGET_TREE: return "/tree";
+    case BM_WIDGET_EFFECTS_SUMMARY: return "/effects_summary";
+    default: return "/";
+    }
 }
 
 static void bmc_push_signal_event(
@@ -401,6 +457,15 @@ static void bmc_free_slot(BmcSurface *s) {
     s->event_head = 0u;
     s->event_count = 0u;
     memset(s->event_ring, 0, sizeof(s->event_ring));
+    memset(s->driver_route, 0, sizeof(s->driver_route));
+    memset(s->driver_filter, 0, sizeof(s->driver_filter));
+    s->driver_focused_idx = 0u;
+    free(s->driver_pending_out);
+    free(s->driver_pending_cmd);
+    s->driver_pending_out = NULL;
+    s->driver_pending_out_len = 0u;
+    s->driver_pending_cmd = NULL;
+    s->driver_pending_cmd_len = 0u;
 }
 
 static int32_t bmc_alloc_buf(BmcSurface *s, uint32_t idx, uint32_t bytes) {
@@ -686,6 +751,14 @@ uint64_t bmc_surface_create(uint32_t widget_kind, uint32_t width, uint32_t heigh
         s->event_head = 0u;
         s->event_count = 0u;
         memset(s->event_ring, 0, sizeof(s->event_ring));
+        memset(s->driver_route, 0, sizeof(s->driver_route));
+        strncpy(s->driver_route, bmc_default_widget_route(widget_kind), sizeof(s->driver_route) - 1u);
+        memset(s->driver_filter, 0, sizeof(s->driver_filter));
+        s->driver_focused_idx = 1u;
+        s->driver_pending_out = NULL;
+        s->driver_pending_out_len = 0u;
+        s->driver_pending_cmd = NULL;
+        s->driver_pending_cmd_len = 0u;
         s->dev = dev;
         s->queue = queue;
 
@@ -1112,4 +1185,287 @@ int32_t bmc_surface_destroy(uint64_t handle) {
         bmc_free_slot(s);
     }
     return BM_OK;
+}
+
+/* ---- C-ABI v4 driver helpers called by Blood `extern service CabiSys` ---- */
+
+int32_t bmc_copy_out_bytes(
+    const uint8_t *src,
+    size_t src_len,
+    uint64_t out_buf_addr,
+    uint32_t out_cap,
+    uint64_t out_len_addr) {
+    if (out_len_addr == 0u) return BM_ERR_NULL_OUT;
+    if (out_cap > 0u && out_buf_addr == 0u) return BM_ERR_NULL_OUT;
+    if (src_len > (size_t)UINT32_MAX) return BM_ERR_CAPACITY;
+    uint32_t *out_len = (uint32_t *)(uintptr_t)out_len_addr;
+    uint32_t needed = (uint32_t)src_len;
+    *out_len = needed;
+    if (out_cap == 0u && out_buf_addr == 0u) {
+        return BM_OK;
+    }
+    if (out_cap < needed) {
+        return BM_ERR_CAPACITY;
+    }
+    if (needed > 0u && src != NULL) {
+        uint8_t *dst = (uint8_t *)(uintptr_t)out_buf_addr;
+        memcpy(dst, src, src_len);
+    }
+    return BM_OK;
+}
+
+uint8_t bmc_read_cmd_byte(uint64_t cmd_ptr_addr, uint32_t cmd_len, uint32_t idx) {
+    if (cmd_ptr_addr == 0u || idx >= cmd_len) return 0u;
+    const uint8_t *p = (const uint8_t *)(uintptr_t)cmd_ptr_addr;
+    return p[idx];
+}
+
+uint32_t bmc_driver_get_u32(uint64_t slot, uint32_t field) {
+    if (slot >= BMC_MAX_SURFACES) return 0u;
+    BmcSurface *s = &g_slots[slot];
+    if (!s->active) return 0u;
+    switch (field) {
+    case 0u: return s->widget_kind;
+    case 1u: return s->width;
+    case 2u: return s->height;
+    case 3u: return s->theme_id;
+    case 4u: return (uint32_t)s->paused;
+    case 5u: return (uint32_t)s->skip_readback;
+    case 6u: return s->driver_focused_idx;
+    case 7u: return (uint32_t)s->dirty;
+    default: return 0u;
+    }
+}
+
+int64_t bmc_driver_get_i64(uint64_t slot, uint32_t field) {
+    if (slot >= BMC_MAX_SURFACES) return 0;
+    BmcSurface *s = &g_slots[slot];
+    if (!s->active) return 0;
+    switch (field) {
+    case 0u: return s->signal_vals[BM_SIGNAL_PARAM_SCALAR];
+    case 1u: return s->signal_vals[BM_SIGNAL_DIRTY_EPOCH];
+    case 2u: return s->signal_vals[BM_SIGNAL_SELECTED_INDEX];
+    case 3u: return s->signal_vals[BM_SIGNAL_DERIVED_SUMMARY];
+    default: return 0;
+    }
+}
+
+void bmc_driver_set_u32(uint64_t slot, uint32_t field, uint32_t val) {
+    if (slot >= BMC_MAX_SURFACES) return;
+    BmcSurface *s = &g_slots[slot];
+    if (!s->active) return;
+    switch (field) {
+    case 3u:
+        s->theme_id = val % 3u;
+        (void)bmc_set_signal_internal(s, BM_SIGNAL_THEME_ID, (int64_t)s->theme_id, BM_SIGNAL_SRC_BLOOD, 1u);
+        break;
+    case 4u:
+        s->paused = val ? 1u : 0u;
+        s->dirty = 1u;
+        break;
+    case 5u:
+        s->skip_readback = val ? 1u : 0u;
+        break;
+    case 6u:
+        s->driver_focused_idx = val;
+        break;
+    case 8u:
+        s->scroll_x = 0.0f;
+        s->scroll_y = 0.0f;
+        s->time_s = 0.0f;
+        s->dirty = 1u;
+        break;
+    default:
+        break;
+    }
+}
+
+void bmc_driver_set_i64(uint64_t slot, uint32_t field, int64_t val) {
+    if (slot >= BMC_MAX_SURFACES) return;
+    BmcSurface *s = &g_slots[slot];
+    if (!s->active) return;
+    switch (field) {
+    case 0u:
+        (void)bmc_set_signal_internal(s, BM_SIGNAL_PARAM_SCALAR, val, BM_SIGNAL_SRC_BLOOD, 1u);
+        break;
+    case 2u:
+        (void)bmc_set_signal_internal(s, BM_SIGNAL_SELECTED_INDEX, val, BM_SIGNAL_SRC_BLOOD, 1u);
+        break;
+    default:
+        break;
+    }
+}
+
+static const char *bmc_driver_str_field(const BmcSurface *s, uint32_t field) {
+    return field == 0u ? s->driver_route : (field == 1u ? s->driver_filter : "");
+}
+
+uint32_t bmc_driver_get_str_len(uint64_t slot, uint32_t field) {
+    if (slot >= BMC_MAX_SURFACES) return 0u;
+    const BmcSurface *s = &g_slots[slot];
+    if (!s->active) return 0u;
+    return (uint32_t)strlen(bmc_driver_str_field(s, field));
+}
+
+uint8_t bmc_driver_get_str_byte(uint64_t slot, uint32_t field, uint32_t idx) {
+    if (slot >= BMC_MAX_SURFACES) return 0u;
+    const BmcSurface *s = &g_slots[slot];
+    if (!s->active) return 0u;
+    const char *p = bmc_driver_str_field(s, field);
+    size_t n = strlen(p);
+    if ((size_t)idx >= n) return 0u;
+    return (uint8_t)p[idx];
+}
+
+void bmc_driver_set_str(uint64_t slot, uint32_t field, const uint8_t *src, size_t len) {
+    if (slot >= BMC_MAX_SURFACES) return;
+    BmcSurface *s = &g_slots[slot];
+    if (!s->active) return;
+    char *dst = field == 0u ? s->driver_route : (field == 1u ? s->driver_filter : NULL);
+    if (!dst) return;
+    size_t cap = 127u;
+    size_t n = len < cap ? len : cap;
+    if (n > 0u && src != NULL) {
+        memcpy(dst, src, n);
+    }
+    dst[n] = '\0';
+}
+
+/* ---- Public C-ABI v4 driver entry points ---- */
+
+int32_t bmc_driver_snapshot_json(
+    uint64_t handle,
+    uint64_t out_buf,
+    uint32_t out_cap,
+    uint64_t out_len) {
+    if (out_len == 0u) return BM_ERR_NULL_OUT;
+    if (out_cap > 0u && out_buf == 0u) return BM_ERR_NULL_OUT;
+    uint32_t slot_idx = 0u;
+    BmcSurface *s = bmc_resolve(handle, &slot_idx);
+    if (!s) return BM_ERR_INVALID_HANDLE;
+    return bm_cabi_blood_driver_snapshot_json((uint64_t)slot_idx, out_buf, out_cap, out_len);
+}
+
+int32_t bmc_driver_compact_snapshot(
+    uint64_t handle,
+    uint64_t out_buf,
+    uint32_t out_cap,
+    uint64_t out_len) {
+    if (out_len == 0u) return BM_ERR_NULL_OUT;
+    if (out_cap > 0u && out_buf == 0u) return BM_ERR_NULL_OUT;
+    uint32_t slot_idx = 0u;
+    BmcSurface *s = bmc_resolve(handle, &slot_idx);
+    if (!s) return BM_ERR_INVALID_HANDLE;
+    return bm_cabi_blood_driver_compact_snapshot((uint64_t)slot_idx, out_buf, out_cap, out_len);
+}
+
+static void bmc_driver_clear_pending(BmcSurface *s) {
+    free(s->driver_pending_out);
+    free(s->driver_pending_cmd);
+    s->driver_pending_out = NULL;
+    s->driver_pending_out_len = 0u;
+    s->driver_pending_cmd = NULL;
+    s->driver_pending_cmd_len = 0u;
+}
+
+static void bmc_driver_save_pending(
+    BmcSurface *s,
+    const uint8_t *cmd,
+    uint32_t cmd_len,
+    const uint8_t *out,
+    uint32_t out_len) {
+    bmc_driver_clear_pending(s);
+    if (out_len == 0u || !out || cmd_len == 0u || !cmd) return;
+    uint8_t *out_copy = (uint8_t *)malloc(out_len);
+    uint8_t *cmd_copy = (uint8_t *)malloc(cmd_len);
+    if (!out_copy || !cmd_copy) {
+        free(out_copy);
+        free(cmd_copy);
+        return;
+    }
+    memcpy(out_copy, out, out_len);
+    memcpy(cmd_copy, cmd, cmd_len);
+    s->driver_pending_out = out_copy;
+    s->driver_pending_out_len = out_len;
+    s->driver_pending_cmd = cmd_copy;
+    s->driver_pending_cmd_len = cmd_len;
+}
+
+int32_t bmc_driver_exec_json(
+    uint64_t handle,
+    uint64_t cmd_ptr,
+    uint32_t cmd_len,
+    uint64_t out_buf,
+    uint32_t out_cap,
+    uint64_t out_len) {
+    if (out_len == 0u) return BM_ERR_NULL_OUT;
+    if (out_cap > 0u && out_buf == 0u) return BM_ERR_NULL_OUT;
+    if (cmd_ptr == 0u || cmd_len == 0u || cmd_len > BM_DRIVER_MAX_CMD_BYTES) {
+        return BM_ERR_INVALID_ARG;
+    }
+    uint32_t slot_idx = 0u;
+    BmcSurface *s = bmc_resolve(handle, &slot_idx);
+    if (!s) return BM_ERR_INVALID_HANDLE;
+
+    const uint8_t *cmd_bytes = (const uint8_t *)(uintptr_t)cmd_ptr;
+    uint32_t *out_len_ptr = (uint32_t *)(uintptr_t)out_len;
+
+    if (s->driver_pending_out != NULL &&
+        s->driver_pending_cmd != NULL &&
+        s->driver_pending_cmd_len == cmd_len &&
+        memcmp(s->driver_pending_cmd, cmd_bytes, cmd_len) == 0) {
+        uint32_t needed = s->driver_pending_out_len;
+        *out_len_ptr = needed;
+        if (out_cap == 0u && out_buf == 0u) {
+            return BM_OK;
+        }
+        if (out_cap < needed) {
+            return BM_ERR_CAPACITY;
+        }
+        memcpy((uint8_t *)(uintptr_t)out_buf, s->driver_pending_out, needed);
+        bmc_driver_clear_pending(s);
+        return BM_OK;
+    }
+    bmc_driver_clear_pending(s);
+
+    uint32_t stage_cap = out_cap > BM_DRIVER_MAX_CMD_BYTES ? out_cap : BM_DRIVER_MAX_CMD_BYTES;
+    uint8_t *stage = (uint8_t *)malloc(stage_cap);
+    if (!stage) return BM_ERR_CAPACITY;
+    uint32_t needed = 0u;
+    int32_t rc = bm_cabi_blood_driver_exec_json(
+        (uint64_t)slot_idx,
+        cmd_ptr,
+        cmd_len,
+        (uint64_t)(uintptr_t)stage,
+        stage_cap,
+        (uint64_t)(uintptr_t)&needed);
+    *out_len_ptr = needed;
+    if (rc != BM_OK) {
+        free(stage);
+        return rc;
+    }
+    if (out_cap == 0u && out_buf == 0u) {
+        bmc_driver_save_pending(s, cmd_bytes, cmd_len, stage, needed);
+        free(stage);
+        return BM_OK;
+    }
+    if (out_cap < needed) {
+        bmc_driver_save_pending(s, cmd_bytes, cmd_len, stage, needed);
+        free(stage);
+        return BM_ERR_CAPACITY;
+    }
+    if (needed > 0u) {
+        memcpy((uint8_t *)(uintptr_t)out_buf, stage, needed);
+    }
+    free(stage);
+    return BM_OK;
+}
+
+int32_t bmc_driver_mcp_schema_json(
+    uint64_t out_buf,
+    uint32_t out_cap,
+    uint64_t out_len) {
+    if (out_len == 0u) return BM_ERR_NULL_OUT;
+    if (out_cap > 0u && out_buf == 0u) return BM_ERR_NULL_OUT;
+    return bm_cabi_blood_driver_mcp_schema_json(out_buf, out_cap, out_len);
 }

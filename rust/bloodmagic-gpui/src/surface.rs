@@ -834,6 +834,101 @@ impl BloodSurface {
             _owner: PhantomData,
         })
     }
+
+    pub fn driver_snapshot_json(&self) -> Result<String, BmError> {
+        let _g = lock_ffi();
+        read_cabi_utf8(|ptr, cap, out_len| unsafe {
+            sys::bm_driver_snapshot_json(self.handle, ptr, cap, out_len)
+        })
+    }
+
+    pub fn driver_compact_snapshot(&self) -> Result<String, BmError> {
+        let _g = lock_ffi();
+        read_cabi_utf8(|ptr, cap, out_len| unsafe {
+            sys::bm_driver_compact_snapshot(self.handle, ptr, cap, out_len)
+        })
+    }
+
+    pub fn driver_exec_json(&mut self, cmd_json: &str) -> Result<String, BmError> {
+        let bytes = cmd_json.as_bytes();
+        if bytes.is_empty() || bytes.len() > 65_536 {
+            return Err(BmError::InvalidArg);
+        }
+        let cmd_len = u32::try_from(bytes.len()).map_err(|_| BmError::InvalidArg)?;
+        let _g = lock_ffi();
+        let out = read_cabi_utf8_with_init(4096, |ptr, cap, out_len| unsafe {
+            sys::bm_driver_exec_json(self.handle, bytes.as_ptr(), cmd_len, ptr, cap, out_len)
+        })?;
+        if let Ok(th) = self.get_signal_unlocked(SignalId::ThemeId) {
+            self.theme = match th.clamp(0, 2) {
+                1 => ThemeId::PaperLight,
+                2 => ThemeId::HighContrast,
+                _ => ThemeId::Obsidian,
+            };
+        }
+        Ok(out)
+    }
+
+    fn get_signal_unlocked(&self, id: SignalId) -> Result<i64, BmError> {
+        let mut val: i64 = 0;
+        let rc = unsafe { sys::bm_surface_get_signal(self.handle, id.as_raw(), &mut val) };
+        if rc == sys::BM_OK {
+            Ok(val)
+        } else {
+            Err(BmError::from_code(rc))
+        }
+    }
+}
+
+const MAX_DRIVER_OUTPUT_BYTES: u32 = 16 * 1024 * 1024;
+
+fn read_cabi_utf8_with_init<F>(init_cap: u32, mut call: F) -> Result<String, BmError>
+where
+    F: FnMut(*mut u8, u32, *mut u32) -> i32,
+{
+    let mut cap = if init_cap == 0 { 0 } else { init_cap.min(MAX_DRIVER_OUTPUT_BYTES) };
+    if cap == 0 {
+        let mut needed: u32 = 0;
+        let rc = call(core::ptr::null_mut(), 0, &mut needed);
+        if rc != sys::BM_OK {
+            return Err(BmError::from_code(rc));
+        }
+        if needed == 0 {
+            return Ok(String::new());
+        }
+        if needed > MAX_DRIVER_OUTPUT_BYTES {
+            return Err(BmError::Capacity);
+        }
+        cap = needed;
+    }
+    for _ in 0..2 {
+        let mut buf = vec![0u8; cap as usize];
+        let mut written: u32 = 0;
+        let rc = call(buf.as_mut_ptr(), cap, &mut written);
+        if rc == sys::BM_OK {
+            let n = usize::min(written as usize, buf.len());
+            buf.truncate(n);
+            return String::from_utf8(buf).map_err(|_| BmError::InvalidArg);
+        }
+        if rc == sys::BM_ERR_CAPACITY && written > cap && written <= MAX_DRIVER_OUTPUT_BYTES {
+            cap = written;
+            continue;
+        }
+        return Err(BmError::from_code(rc));
+    }
+    Err(BmError::Capacity)
+}
+
+fn read_cabi_utf8<F>(call: F) -> Result<String, BmError>
+where
+    F: FnMut(*mut u8, u32, *mut u32) -> i32,
+{
+    read_cabi_utf8_with_init(0, call)
+}
+
+pub fn driver_mcp_schema_json() -> Result<String, BmError> {
+    let _g = lock_ffi();
+    read_cabi_utf8(|ptr, cap, out_len| unsafe { sys::bm_driver_mcp_schema_json(ptr, cap, out_len) })
 }
 
 impl Drop for BloodSurface {

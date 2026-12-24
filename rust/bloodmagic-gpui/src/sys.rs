@@ -1,6 +1,6 @@
 use core::ffi::c_void;
 
-pub const BM_ABI_VERSION: u32 = 3;
+pub const BM_ABI_VERSION: u32 = 4;
 
 pub const BM_WIDGET_CHARTS: u32 = 0;
 pub const BM_WIDGET_NODEGRAPH: u32 = 1;
@@ -163,4 +163,29 @@ extern "C" {
         out_frame: *mut BmFrameView,
     ) -> i32;
     pub fn bm_surface_destroy(handle: u64) -> i32;
+    pub fn bm_driver_snapshot_json(
+        handle: u64,
+        out_buf: *mut u8,
+        out_cap: u32,
+        out_len: *mut u32,
+    ) -> i32;
+    pub fn bm_driver_compact_snapshot(
+        handle: u64,
+        out_buf: *mut u8,
+        out_cap: u32,
+        out_len: *mut u32,
+    ) -> i32;
+    pub fn bm_driver_exec_json(
+        handle: u64,
+        cmd_ptr: *const u8,
+        cmd_len: u32,
+        out_buf: *mut u8,
+        out_cap: u32,
+        out_len: *mut u32,
+    ) -> i32;
+    pub fn bm_driver_mcp_schema_json(
+        out_buf: *mut u8,
+        out_cap: u32,
+        out_len: *mut u32,
+    ) -> i32;
 }

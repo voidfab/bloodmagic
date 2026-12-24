@@ -7,8 +7,9 @@ pub mod gpui_element;
 
 pub use host::{FrameTelemetry, HeadlessHost, HostViewport, SurfaceHost};
 pub use surface::{
-    abi_version, BloodSurface, BmError, FrameSnapshot, IOSurfaceFrame, IOSurfaceInfo, Modifiers,
-    PointerKind, SignalBinding, SignalEvent, SignalId, SignalSource, ThemeId, WidgetKind,
+    abi_version, driver_mcp_schema_json, BloodSurface, BmError, FrameSnapshot, IOSurfaceFrame,
+    IOSurfaceInfo, Modifiers, PointerKind, SignalBinding, SignalEvent, SignalId, SignalSource,
+    ThemeId, WidgetKind,
 };
 
 #[cfg(feature = "gpui")]
@@ -448,5 +449,49 @@ mod tests {
             assert_eq!(rgba[r_off + 2], bgra[b_off]);
             assert_eq!(rgba[r_off + 3], bgra[b_off + 3]);
         }
+    }
+
+    #[test]
+    fn driver_v4_snapshot_exec_and_mcp_schema() {
+        let mut s = BloodSurface::new(WidgetKind::Charts, 640, 360, 1.0).expect("create");
+        let snap_json = s.driver_snapshot_json().expect("snapshot json");
+        assert!(snap_json.contains("\"app_name\":\"bm_cabi_surface\""));
+        assert!(snap_json.contains("\"ref_id\":\"@e2\""));
+        assert!(snap_json.contains("\"test_id\":\"btn_pause\""));
+        assert!(snap_json.contains("\"route\":\"/charts\""));
+
+        let compact = s.driver_compact_snapshot().expect("compact snapshot");
+        assert!(compact.starts_with("[page=/charts 640x360 hash="));
+        assert!(compact.contains("@e3 toggle \"Pause Animation\" #btn_pause"));
+
+        let click_res = s
+            .driver_exec_json(r#"{"id":"c1","cmd":"click","target":"@e3"}"#)
+            .expect("click pause");
+        assert!(click_res.contains("\"ok\":true"));
+
+        let assert_res = s
+            .driver_exec_json(
+                r##"{"id":"a1","cmd":"assert_state","target":"#btn_pause","state":"checked","expected":true}"##,
+            )
+            .expect("assert pause checked");
+        assert!(assert_res.contains("\"ok\":true"));
+
+        let nav_res = s
+            .driver_exec_json(r#"{"id":"n1","cmd":"navigate","route":"/theme/paper_light"}"#)
+            .expect("navigate");
+        assert!(nav_res.contains("\"ok\":true"));
+        assert_eq!(s.theme(), ThemeId::PaperLight);
+        assert_eq!(s.get_signal(SignalId::ThemeId).expect("theme signal"), 1);
+
+        let snap_after = s.driver_snapshot_json().expect("snapshot after");
+        assert!(snap_after.contains("\"route\":\"/theme/paper_light\""));
+        assert!(snap_after.contains("\"value\":\"paper_light\""));
+
+        let schema = driver_mcp_schema_json().expect("mcp schema");
+        assert!(schema.contains("\"server\":\"bm_cabi_surface\""));
+        assert!(schema.contains("\"name\":\"ui_snapshot\""));
+        assert!(schema.contains("\"name\":\"set_theme\""));
+
+        assert_eq!(s.driver_exec_json(""), Err(BmError::InvalidArg));
     }
 }
