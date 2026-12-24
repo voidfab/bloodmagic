@@ -13,7 +13,7 @@ async function checkCatalog(page) {
     const get = id => document.getElementById(id);
     const select = get("compact-catalog");
     const stories = [...select.options].map(o => o.value).filter(Boolean);
-    const studios = [], failures = [];
+    const studios = [], shared = {}, failures = [];
     for (const name of stories) {
       select.value = name;
       select.dispatchEvent(new Event("change"));
@@ -27,12 +27,17 @@ async function checkCatalog(page) {
         get("tab-studio").click();
         if (!get("no-studio").getClientRects().length || !get("availability-detail").textContent.trim()
             || get("studio-iframe").hasAttribute("src")) failures.push(name + " missing explanation");
+        const link = get("shared-studio");
+        // Exercise a non-default route for each shared host in the studio sweep.
+        if (!link.hidden && Number(new URL(link.href).searchParams.get("mode")) > 0) {
+          shared[link.pathname] = link.href;
+        }
         get("tab-preview").click();
       } else {
         studios.push(get("btn-open-studio").href);
       }
     }
-    return { studios, failures, count: stories.length };
+    return { studios, shared, failures, count: stories.length };
   });
   assert.deepEqual(results.failures, []);
   assert(results.studios.length > 0);
@@ -90,7 +95,7 @@ async function main() {
     await page.waitForSelector(".item:target .source");
     assert.match(page.url(), /bm_nodegraph\.html#.*create-styled/);
     await checkGuides(page);
-    const { studios, count } = await checkCatalog(page);
+    const { studios, shared, count } = await checkCatalog(page);
     assert.equal(studios.length, cards, "Playground and Storybook studio counts differ");
     // Probe any early driver before releasing the WASM request. A snapshot
     // may report that it is still loading, but must not read uninitialized memory.
@@ -104,11 +109,21 @@ async function main() {
       }
     });
     let workspaces = 0;
-    for (const url of new Set(studios)) {
+    for (const studio of new Set(studios)) {
+      const url = shared[new URL(studio).pathname] || studio;
       try {
         const [module] = await Promise.all([page.waitForResponse("**/*.wasm"), page.goto(url)]);
         assert(module.ok(), module.url());
         await module.finished();
+        const mode = new URL(url).searchParams.get("mode");
+        if (mode !== null) {
+          await page.waitForFunction(index => {
+            const tabs = document.querySelectorAll('.tabs [role="tab"], .mode-btn, .page-btn');
+            const tab = tabs[index];
+            if (tab) return tab.matches('[aria-selected="true"], .active');
+            return index === 1 && document.querySelector("#btn-pt-stage")?.classList.contains("active");
+          }, Number(mode));
+        }
         if (await page.locator('script[src$="/workspace.js"]').count()) {
           await checkWorkspace(page);
           workspaces++;

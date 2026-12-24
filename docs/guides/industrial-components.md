@@ -197,9 +197,9 @@ npm install --prefix "$out" playwright-core
 NODE_PATH="$out/node_modules" node scripts/check_docs_browser.cjs http://localhost:8080/
 ```
 
-The same script accepts `https://voidfab.github.io/bloodmagic/`. It checks symbol search, preview labels, missing studio explanations, phone layouts and single-frame stepping with reduced motion.
+The same script accepts `https://voidfab.github.io/bloodmagic/`. It checks symbol search, preview labels, missing studio explanations, shared studio links, phone layouts and single-frame stepping with reduced motion.
 
-For a new multi-mode studio, use the table of modes in `docs/web_terrain_audio/index.html` as a starting point. Load `components.css`, `workspace.css` and `solver.css` in that order. Load `studio.js` and `workspace.js` before the app. After WebAssembly initialization, call `StudioWorkspace.start` with the exports, a playback predicate, a render function and a control update function. It handles keyboard navigation, reduced motion, slider fills and the initial zero-based `?mode=` parameter.
+For a new multi-mode studio, use the table of modes in `docs/web_terrain_audio/index.html` as a starting point. Load `components.css`, `workspace.css` and `solver.css` in that order. Load `studio.js` and `workspace.js` before the app. After WebAssembly initialization, call `StudioWorkspace.start` with the exports, a playback predicate, a render function and a control update function. It handles keyboard navigation, reduced motion, slider fills and the initial zero-based `?mode=` parameter. For a solver that ignores ticks while paused, use `StudioWorkspace.step(wasm, running, dt)` for the Step action. A driver that exposes `snapshot()` before WebAssembly is ready should return `{ ready: false }` until setup finishes.
 
 Register the studio in the Playground and Storybook galleries. For a package demonstrated by another studio, add its slug, mode number and visible mode name in `docs/storybook/availability.js`. Describe a native requirement only when the example actually depends on it. Cards list their modules until a custom diagram is added in `docs/previews.js`.
 
@@ -213,7 +213,7 @@ The native studios below accept `--edges square`, `--edges chamfered` or `--edge
 | `--screenshot FILE` with a native overlay | `aetherium_os`, `avatar_studio`, `hyperfluid_console`, `nexus_desktop`, `photonic_fluid_os`, `prism_studio` |
 | `--capture-frames DIR` | `chrome_workbench`, `nodegraph_studio`, `patch_bay` |
 | `--proof-dir DIR` | `fluid_sdf_studio`, `magic_page`, `map_atlas_studio`, `materials_vfx_studio`, `pathtrace_studio`, `synth_rig_studio` |
-| `--proof DIR` | `physics_motion_studio`, `avatar_voxel_studio`, `ocean_vol_studio`, `terrain_audio_studio`, `csg_nav_studio`, `atmos_cmd_studio`, `cine_lod_studio`, `strand_hsm_studio`, `shadow_midi_studio`, `probe_graph_studio`, `fluid_sheet_studio`, `sigint_feed_studio`, `audio_pro_studio`, `voice_vqe_lab`, `motion_comp_studio`, `cad_nurbs_studio` |
+| `--proof DIR` | `physics_motion_studio`, `avatar_voxel_studio`, `ocean_vol_studio`, `terrain_audio_studio`, `csg_nav_studio`, `atmos_cmd_studio`, `cine_lod_studio`, `strand_hsm_studio`, `shadow_midi_studio`, `probe_graph_studio`, `fluid_sheet_studio`, `sigint_feed_studio`, `audio_pro_studio`, `voice_vqe_lab`, `motion_comp_studio`, `cad_nurbs_studio`, `gpui_agent_studio` |
 
 For the examples with `--proof DIR`, `--export-mp4 FILE` records the four views. The reduced-motion flag removes tab travel and fades while retaining the simulation and audio.
 

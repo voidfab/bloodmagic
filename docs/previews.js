@@ -443,6 +443,32 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
         label(String(v), x+10, y+12, col===2 ? accent : text);
       }
     }
+  } else if (id === "gpui_agent") {
+    pane(6, 8, 173, 158, "INSPECTOR");
+    const rows = [["Window",0],["Dock",1],["Canvas",2],["Panel",2],["Button",3]];
+    for (const [i,[name,depth]] of rows.entries()) {
+      const x = 20+15*depth, y = 53+24*i;
+      if (i===2) rect(11,y-10,163,20,accent+"22");
+      if (depth) path([[x-12,y-15],[x-12,y],[x-4,y]],muted);
+      rect(x,y-3,7,7,i===2 ? accent : muted);
+      label(name,x+15,y,i===2 ? accent : text);
+    }
+    pane(194, 8, 200, 158, "FRAME PROFILE");
+    const flame = (x,y,w,ink) => rect(205+x, y, w-2, 12, ink);
+    const span = 88+Math.sin(t)*12;
+    flame(0,140,180,muted);
+    flame(0,126,span,accent2);
+    flame(span,126,180-span,ok);
+    flame(0,112,32,muted);
+    flame(32,112,span-32,accent);
+    flame(span,112,35,ok);
+    flame(span+35,112,145-span,muted);
+    flame(32,98,span-48,accent);
+    flame(32,84,span-58,accent);
+    flame(span+35,98,28,accent2);
+    label("CPU",205,58,muted);
+    label("GPU",315,58,muted);
+    rect(205,71,180,1,border);
   } else if (id === "cad_nurbs") {
     grid();
     const project = (u,v) => {
