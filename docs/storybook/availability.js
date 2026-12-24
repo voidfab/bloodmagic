@@ -73,7 +73,10 @@ const StudioAvailability = (() => {
     bm_json_query: ["web_data_query", 3, "JSON query"],
     bm_compress_lz: ["web_vault_cas", 1, "Compress LZ"],
     bm_merkle_cas: ["web_vault_cas", 2, "Merkle CAS"],
-    bm_patch_diff: ["web_vault_cas", 3, "Patch diff"]
+    bm_patch_diff: ["web_vault_cas", 3, "Patch diff"],
+    bm_dns_wire: ["web_net_proto", 1, "DNS wire"],
+    bm_pcap_inspect: ["web_net_proto", 2, "PCAP & BPF-lite"],
+    bm_net_sim: ["web_net_proto", 3, "Net simulator"]
   };
 
   // Only describe a platform requirement when the example really needs it.
