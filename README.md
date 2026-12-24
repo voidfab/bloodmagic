@@ -1,6 +1,6 @@
 # bloodmagic
 
-**`v2.0.0` · Live Browser Playground (42 Zero-Import Blood WASM + WebGPU Apps + Interactive [Storybook](https://voidfab.github.io/bloodmagic/storybook/) + [API Reference (171 packages)](https://voidfab.github.io/bloodmagic/api/) + [Architecture Guides](https://voidfab.github.io/bloodmagic/guides/)): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
+**`v2.0.0` · Live Browser Playground (43 Zero-Import Blood WASM + WebGPU Apps + Interactive [Storybook](https://voidfab.github.io/bloodmagic/storybook/) + [API Reference (171 packages)](https://voidfab.github.io/bloodmagic/api/) + [Architecture Guides](https://voidfab.github.io/bloodmagic/guides/)): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
 
 BloodMagic is a modular UI, graphics and audio toolkit written in **Blood 0.0.19**. It includes native Metal components, portable WGSL shaders, a Rust/GPUI host and freestanding browser studios.
 
@@ -17,7 +17,7 @@ Try `--edges square`, `--edges chamfered` or `--edges rounded` in the [29 native
 
 ## Live Blood WASM + WebGPU Browser Playground (`docs/`)
 
-Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/bloodmagic/) (or run `python3 -m http.server 8080 --directory docs` locally — zero build step, zero external CDNs, zero JS host imports) to interact with the live Blood `0.0.19` WASM workbench (`playground_core.wasm`, `22.1 KB`), the [**138-component Storybook**](https://voidfab.github.io/bloodmagic/storybook/) (`docs/storybook/`), the [**zero-CDN API Portal**](https://voidfab.github.io/bloodmagic/api/) (`171` packages), the [**5 architecture guides**](https://voidfab.github.io/bloodmagic/guides/) (`docs/guides/`), and **42** standalone freestanding Blood WASM + WebGPU WGSL showcases:
+Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/bloodmagic/) (or run `python3 -m http.server 8080 --directory docs` locally — zero build step, zero external CDNs, zero JS host imports) to interact with the live Blood `0.0.19` WASM workbench (`playground_core.wasm`, `22.1 KB`), the [**142-component Storybook**](https://voidfab.github.io/bloodmagic/storybook/) (`docs/storybook/`), the [**zero-CDN API Portal**](https://voidfab.github.io/bloodmagic/api/) (`171` packages), the [**5 architecture guides**](https://voidfab.github.io/bloodmagic/guides/) (`docs/guides/`), and **43** standalone freestanding Blood WASM + WebGPU WGSL showcases:
 
 | App | Path | Primitive | WASM Core (0 Imports) | Highlights |
 | --- | --- | --- | --- | --- |
@@ -63,6 +63,7 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | **Fluid & Sheet Studio** | `docs/web_fluid_sheet/` | `bm_fluid_3d` + `bm_procedural_tex` + `bm_spreadsheet_eval` + `bm_regex_lite` | `31.7 KB` | PostIndustrial 3D Eulerian smoke plume, seamless Worley/Warp/Hex/Carbon PBR tiles, reactive formula DAG w/ cycle guard, Thompson NFA regex & `window.__bloodmagic` (`0.64 ms` native Metal) |
 | **SIGINT Feed Studio** | `docs/web_sigint_feed/` | `bm_media_ingest` + `bm_video_surface` + `bm_sensor_bus` + `bm_device_discovery` | `31.3 KB` | PostIndustrial 1+5 multiview YUV/NV12/UYVY/P010 mosaic, SRTLA bonding, HLS ladder, MQTT sensor bus, XXE-proof UPnP/DB discovery w/ URI redaction & `window.__bloodmagic` (`0.63 ms` native Metal) |
 | **Audio Pro Studio** | `docs/web_audio_pro/` | `bm_audio_input` + `bm_audio_io` + `bm_audio_meter` + `bm_audio_dsp_pro` | `24.8 KB` | PostIndustrial multi-res waveform/VAD/ring, WAV/RF64/BWF/AIFF-80b/FLAC/Sinc/TPDF, BS.1770-4 LUFS/4x True Peak, 6-band RBJ EQ, STFT denoiser & `window.__bloodmagic` (`1.38 ms` native Metal) |
+| **Voice VQE Lab** | `docs/web_voice_vqe/` | `bm_audio_vqe` + `bm_audio_spectral` + `bm_audio_ab_compare` + `bm_audio_capture_ui` | `22.9 KB` | PostIndustrial NLMS AEC w/ double-talk freeze, GCC-PHAT DOA, Mel/F0/formant waterfall, MCD/SI-SDR/ABX, routing DAG, latency budget & `window.__bloodmagic` (`0.71 ms` native Metal) |
 
 ## Repository Layout
 
@@ -81,7 +82,7 @@ bloodmagic/
 ├── tools/             Project scaffolding, shader compilation, Storybook and API generation
 ├── examples/          58 Blood examples + gpui_host_demo (Rust/GPUI)
 ├── rust/              bloodmagic-gpui safe Rust & GPUI integration crate
-├── docs/              42 zero-import WASM apps, 138-component Storybook, 171-package API portal & 5 guides
+├── docs/              43 zero-import WASM apps, 142-component Storybook, 171-package API portal & 5 guides
 ├── scripts/           compile_wgsl.sh, package_app.sh, bake_entity.py
 └── web/               freestanding WASM build harness
 ```
@@ -393,7 +394,7 @@ blood check
 ./scripts/compile_wgsl.sh
 BLOOD_NO_VERDICT_CACHE=1 blood test --timeout 180 --show-output
 
-# Serve the playground, Storybook and 42 browser studios. Stop the server with Ctrl+C.
+# Serve the playground, Storybook and 43 browser studios. Stop the server with Ctrl+C.
 python3 -m http.server 8080 --directory docs
 
 # Build selected native examples.

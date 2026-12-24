@@ -874,6 +874,21 @@ dd_sweep_ttl();`
     code: `// web_audio_pro — zero-import capture + LUFS + EQ + limiter
 eq_set_band(2, 6);
 step();`
+  },
+  {
+    id: "voice_vqe",
+    cmdId: 33,
+    name: "Voice VQE Lab",
+    primitive: "bm_audio_vqe + bm_audio_spectral + bm_audio_ab_compare + bm_audio_capture_ui",
+    wasmSize: "22.9 KB",
+    wasmBytes: "23,482 B",
+    gpuMs: "0.71 ms",
+    wgslLines: "NLMS AEC + DOA Beamformer + Mel/YIN/LPC + A/B Quality + Routing DAG",
+    href: "./web_voice_vqe/",
+    tagline: "PostIndustrial room-array voice lab: NLMS AEC w/ double-talk freeze, GCC-PHAT DOA, Mel/F0/formant waterfall, MCD/SI-SDR/ABX & latency routing.",
+    guarantees: "caps: [] · 0 WASM imports · 40 exports · 0.71 ms Metal",
+    code: `// web_voice_vqe — zero-import AEC + Mel/formant + A/B + routing
+step(); rt_toggle(5, 1);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
