@@ -758,6 +758,21 @@ dag_fork();`
     code: `// web_cine_lod — zero-import camera + LOD + OKLCH + Gantt
 cam_add_trauma(0.45); lod_set_dist(21.5);
 color_set_scheme(1);`
+  },
+  {
+    cmdId: 27,
+    name: "Strand & HSM Studio",
+    primitive: "bm_spline_mesh + bm_cloth_hair + bm_table_pivot + bm_state_machine",
+    wasmSize: "25.6 KB",
+    wasmBytes: "26,244 B",
+    gpuMs: "0.73 ms",
+    wgslLines: "Bishop Spline + XPBD Hair + CSV Pivot + HSM Statechart",
+    href: "./web_strand_hsm/",
+    tagline: "Dark Aero Bishop parallel-transport spline sweeper, XPBD hair strands w/ Kajiya-Kay shading, live CSV pivot aggregator & hierarchical statechart.",
+    guarantees: "caps: [] · 0 WASM imports · 35 exports · 0.73 ms Metal",
+    code: `// web_strand_hsm — zero-import spline + hair + pivot + HSM
+spl_set_preset(1); hair_gust(1.2);
+hsm_send("pause");`
   }
 ];
 
