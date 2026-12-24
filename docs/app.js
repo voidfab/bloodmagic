@@ -713,6 +713,21 @@ mcp_exec("tools/list");`
     code: `// web_terrain_audio — zero-import terrain + BVH + DSP + Flex
 erode_step(); rebuild_bvh();
 solve_flex();`
+  },
+  {
+    cmdId: 24,
+    name: "CSG & NavMesh Studio",
+    primitive: "bm_csg_solid + bm_navmesh + bm_svg_dom + bm_color_lut",
+    wasmSize: "27.1 KB",
+    wasmBytes: "27,704 B",
+    gpuMs: "0.80 ms",
+    wgslLines: "CSG BSP + NavMesh A*/Funnel + SVG + 3D LUT",
+    href: "./web_csg_nav/",
+    tagline: "Dark Aero BSP CSG booleans, clickable NavMesh A* + Simple Stupid Funnel, SVG Bezier flattener & 3D LUT + ASC CDL color grading.",
+    guarantees: "caps: [] · 0 WASM imports · 41 exports · 0.80 ms Metal",
+    code: `// web_csg_nav — zero-import CSG + NavMesh + SVG + LUT
+csg_set_op(1); nav_toggle_cell(4, 8);
+lut_set_preset(1);`
   }
 ];
 
