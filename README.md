@@ -40,7 +40,7 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 bloodmagic/
 ├── libs/
 │   ├── core/          13 foundational crates (bm_core, bm_theme, bm_layout, bm_plugin, bm_effects, bm_signals, bm_anim, bm_a11y, bm_verify, bm_parallel, bm_app, bm_storybook, bm_perf_lab)
-│   ├── gpu/           23 GPU, WGSL, font, optics, vector & 3D crates (metal, bm_gpu, bm_platform_gpu, bm_render_graph, bm_atlas_pack, bm_wgsl*, bm_optics, bm_font, bm_type, bm_text_shaper, bm_text_gpu, ...)
+│   ├── gpu/           26 GPU, WGSL, font, optics, vector & 3D crates (metal, bm_gpu, bm_platform_gpu, bm_render_graph, bm_atlas_pack, bm_wgsl*, bm_optics, bm_font, bm_type, bm_text_shaper, bm_text_gpu, bm_ui_draw, bm_typeset, bm_stage_fx, ...)
 │   ├── ui/            27 interactive UI, data-viz, editor & local-first crates (bm_chrome, bm_dock, bm_forms, bm_charts, bm_nodegraph, bm_table, bm_richtext, bm_crdt_text, bm_query, ...)
 │   ├── ffi/            2 host ABI & sandbox crates (bm_cabi v3, bm_plugin_wasm)
 │   ├── audio/          4 real-time DSP & sound crates (bm_audio, bm_sound, bm_drone, bm_voice_fx)
@@ -54,9 +54,9 @@ bloodmagic/
 └── web/               freestanding WASM build harness
 ```
 
-## Workspace Packages (`134` Members) + `rust/bloodmagic-gpui` + `examples/gpui_host_demo` + Live Web Playground (`docs/`)
+## Workspace Packages (`137` Members) + `rust/bloodmagic-gpui` + `examples/gpui_host_demo` + Live Web Playground (`docs/`)
 
-### 90 Core MIT Libraries & Tooling
+### 93 Core MIT Libraries & Tooling
 
 #### Core UI/UX Primitives, Plugin Architecture, Zero-CoreText Fonts, Single-Source WGSL, GPUI C-ABI v3 & Blood-Native Waves F–P (`52` Packages + Rust Crate)
 
@@ -95,6 +95,9 @@ bloodmagic/
 | `bm_wgsl_suite/` | **5-shader single-source WGSL core primitive suite** (`dock_pane`, `form_control`, `overlay_surface`, `timeline_track`, `devtools_overlay`) compiled in-process via pure-Blood `bnaga` (`36.6 µs`) -> Metal `.metallib` (`41–301 µs`), Vulkan SPIR-V, DX12 HLSL & WebGPU WGSL | `metal`, `bm_core`, `bm_gpu`, `bnaga` |
 | `bm_text_shaper/` | Pure-Blood (`caps: []`) **zero-CoreText UTF-8 grapheme cluster segmenter, UAX #14 line breaker, kerning/ligatures & dynamic LRU shelf glyph atlas** (`15.07 ns` hit, 4 `verify.property` fuzz proofs) over `bm_font` | `bm_font`, `bm_theme`, `bm_layout`, `verify` |
 | `libs/gpu/bm_text_gpu/` | **Native-pixel R8 skyline shaped-text GPU engine** (Inter Regular/Medium/SemiBold + JetBrains Mono Regular/SemiBold OFL, 1:1 texel fetch, linear-space gamma-correct blending + stem darkening `0.72/1.04`, 16×16 tile binning, WGSL twin via `bnaga`, `2,747` glyphs in `218 µs`, `0B` steady-state upload) | `bm_font`, `font_raster`, `metal`, `bm_core`, `bm_gpu`, `bnaga`, `verify` |
+| `libs/gpu/bm_ui_draw/` | Pure-Blood (`caps: []`) **unified single-WGSL UI renderer** (`Quad` w/ analytic `erf()` shadows, `Tri`, cubic `Stroke`, `Picture`, `Glyph`, linear premul alpha) compiled via `bnaga` to MSL/SPIR-V/HLSL/WGSL (`6/6`, `425.4 ns` 256-quad encode; inspired by CC0 `angiogram`) | `bnaga`, `abi`, `verify` |
+| `libs/gpu/bm_typeset/` | Pure-Blood (`caps: []`) **multi-run styled paragraph typesetter** with bidi levels, tabular-figure locking, hanging indents, orphan fill & role slicing feeding `bm_text_gpu` (`11/11`, `9.49 µs` 1KB; inspired by CC0 `blood-note`) | `verify` |
+| `libs/gpu/bm_stage_fx/` | Pure-Blood (`caps: []`) **auto-zoom camera, spring pointer trail, callout bubbles & astronomical sky/sun/moon-phase parallax shader prelude** (`8/8`, `126.8 ns` zoom, `747.9 ns` sky; inspired by MIT `bloodshot` + `lull`) | `math`, `motion`, `color`, `verify` |
 | `bm_storybook/` | Pure-Blood (`caps: []`) **31-primitive story registry, live `provide` theme/middleware audit & RGBA visual diff gate** (FNV-1a hash, max channel delta, `verify.property` proofs) + static zero-CDN `docs/storybook/` | `bm_theme`, `bm_layout`, `bm_plugin`, `bm_effects`, `verify` |
 | `bm_ime_input/` | Pure-Blood (`caps: []`) **IME composition state machine, dead keys, multi-touch gestures & chorded keymap trie** (`27.3 ns` chord lookup, `29.9 ns` gesture step, 2 `verify.property` proofs) | `bm_layout`, `bm_text_shaper`, `verify` |
 | `bm_clipboard_dnd/` | Pure-Blood (`caps: []`) **typed MIME clipboard (`ClipboardService` + layers), spring drag ghosts & `linear` `DragSessionGuard`**, C11 `include/bm_clipboard_dnd.h` header (`2.05 ns` negotiate, `88.3 ns` 64-target drag step) | `bm_theme`, `bm_layout`, `bm_plugin`, `bm_effects`, `bm_anim`, `verify` |
