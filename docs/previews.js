@@ -562,6 +562,73 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
       rect(222+i*10, 134, 8, 10, (i===5||i===6||i===11) ? accent : ok);
     }
     label("AIMD · RFC 6298", 224, 154, muted, 9);
+  } else if (id === "transport_raft") {
+    pane(6, 8, 198, 158, "RAFT 5-NODE SPLIT");
+    path([[46,56],[46,118]], accent, 1.8);
+    path([[132,48],[172,88]], ok, 1.5);
+    path([[172,88],[132,126]], ok, 1.5);
+    path([[132,48],[132,126]], accent, 1.8);
+    path([[86,34],[86,144]], "#ff4d4d", 1.5);
+    for (const [x,y,ink] of [[46,56,accent],[46,118,"#ff4d4d"],[132,48,ok],[172,88,ok],[132,126,accent]]) {
+      rect(x-12, y-12, 24, 24, bg, ink);
+      rect(x-5, y-5, 10, 10, ink);
+    }
+    label("MIN 2/5  |  MAJ 3/5", 22, 152, muted, 9);
+    pane(212, 8, 182, 76, "QUIC / TLS 1.3 WIRE");
+    for (const [i,[w,ink]] of [[44,accent2],[76,accent],[124,ok],[158,muted]].entries()) {
+      rect(222, 34+i*11, 162, 6, bg);
+      rect(222, 34+i*11, w, 6, ink);
+    }
+    pane(212, 92, 182, 74, "SDP / RTP JITTER");
+    const jt = [];
+    for (let i=0; i<=15; i++) {
+      jt.push([222+i*10, 142-Math.round(i*1.8+6*Math.sin(t+i*0.7))]);
+    }
+    path(jt, ok, 1.8);
+    label("SEQ WRAP · SSRC", 224, 154, muted, 9);
+  } else if (id === "ai_sandbox") {
+    pane(6, 8, 198, 76, "TENSOR / ROPE");
+    for (let r=0; r<4; r++) for (let c=0; c<8; c++) {
+      const v = Math.sin(t + r*0.8 + c*0.5);
+      rect(16+c*22, 32+r*11, 18, 8, v > 0.2 ? accent : (v < -0.2 ? accent2 : ok));
+    }
+    pane(6, 92, 198, 74, "BPE / EXPR VM");
+    for (const [i,[x,w,ink]] of [[16,42,accent],[62,56,ok],[122,36,accent2],[162,32,muted]].entries()) {
+      rect(x, 118, w, 14, bg, ink);
+      label(i===0 ? "BOS" : (i===1 ? "tok" : (i===2 ? "xF0" : "EOS")), x+6, 125, ink, 9);
+    }
+    rect(16, 140, 178, 10, bg);
+    rect(16, 140, 122, 10, ok);
+    label("BXVM · FUEL OK", 22, 158, muted, 9);
+    pane(212, 8, 182, 158, "IVF-FLAT ANN");
+    const cpts = [[256,56,accent],[342,58,accent2],[260,124,ok],[344,126,muted]];
+    path([[302,90],[256,56]], accent, 1.6);
+    path([[302,90],[342,58]], accent2, 1.6);
+    for (const [cx,cy,ink] of cpts) {
+      rect(cx-5, cy-5, 10, 10, bg, ink);
+      rect(cx-16, cy-12, 4, 4, ink);
+      rect(cx+12, cy+8, 4, 4, ink);
+    }
+    rect(298, 86, 8, 8, accent);
+    label("RECALL@5 · 100%", 224, 154, muted, 9);
+  } else if (id === "robotics_slam") {
+    pane(6, 8, 198, 76, "PID / MPC");
+    const sp = [];
+    for (let i=0; i<=18; i++) {
+      const y = 72 - Math.round(32*(1 - Math.exp(-i*0.32)*Math.cos(i*0.45)));
+      sp.push([16+i*9, y]);
+    }
+    path(sp, accent, 1.8);
+    pane(6, 92, 198, 74, "A* COSTMAP");
+    for (const [rx,ry,rw,rh] of [[52,116,12,26],[104,122,12,30],[146,112,14,18]]) rect(rx, ry, rw, rh, "#5a2424", "#ff4d4d");
+    path([[18,122],[44,148],[94,158],[136,154],[186,144]], ok, 1.8);
+    rect(16, 120, 5, 5, ok); rect(184, 142, 5, 5, accent);
+    pane(212, 8, 182, 158, "6-DOF + 2D SLAM");
+    path([[252,120],[262,82],[298,64],[318,76]], text, 2.2);
+    for (const [jx,jy,ink] of [[252,120,ok],[262,82,accent],[298,64,accent2],[318,76,accent]]) rect(jx-3, jy-3, 6, 6, ink);
+    rect(330, 102, 48, 42, bg, ok);
+    path([[324,108],[372,96],[384,140],[334,148],[326,102]], "#ff4d4d", 1.2);
+    label("ICP · LOOP CLOSED", 224, 154, muted, 9);
   } else if (id === "cad_nurbs") {
     grid();
     const project = (u,v) => {

@@ -1,0 +1,1465 @@
+namespace bm_astar_grid
+
+/// Maximum supported occupancy grid width in cells.
+pub const MAX_GRID_WIDTH: u64 = 1024u64
+/// Maximum supported occupancy grid height in cells.
+pub const MAX_GRID_HEIGHT: u64 = 1024u64
+/// Maximum supported total cell count (`width * height`).
+pub const MAX_GRID_CELLS: u64 = 262144u64
+/// Maximum supported obstacle or costmap inflation radius in cells.
+pub const MAX_INFLATION_RADIUS: u64 = 128u64
+/// Base traversal multiplier applied to every free step before costmap penalties.
+pub const DEFAULT_BASE_COST: f64 = 1.0f64
+/// Diagonal unit step length (`sqrt(2)`).
+pub const SQRT2: f64 = 1.4142135623730951f64
+/// Sentinel distance returned internally for unreachable flow-field cells.
+pub const UNREACHABLE_DIST: u64 = 0xffffffffffffffffu64
+
+priv const INF_COST: f64 = 1.0e300f64
+priv const U64_MAX: u64 = 0xffffffffffffffffu64
+priv const U32_MASK: u64 = 4294967295u64
+priv const FNV32_OFFSET: u64 = 2166136261u64
+priv const FNV32_PRIME: u64 = 16777619u64
+priv const IEEE_EXP_MASK: u64 = 0x7ffu64
+priv const IEEE_EXP_SHIFT: u64 = 52u64
+
+/// Error variants returned by occupancy grid, planner, smoothing, and flow-field operations.
+@derive(Copy)
+pub enum GridError {
+    /// Grid dimensions are zero, exceed `MAX_GRID_WIDTH`/`MAX_GRID_HEIGHT`, or overflow `MAX_GRID_CELLS`.
+    InvalidDims,
+    /// Supplied cell coordinate or rectangle lies outside the grid bounds.
+    OutOfBounds,
+    /// Start cell is blocked or inflated-lethal.
+    BlockedStart,
+    /// Goal cell is blocked or inflated-lethal.
+    BlockedGoal,
+    /// Path or smoothing input contains a blocked cell.
+    BlockedCell,
+    /// Costmap weight, inflation penalty, or heuristic weight is negative, NaN, or infinite.
+    InvalidWeight,
+    /// Inflation radius exceeds `MAX_INFLATION_RADIUS`.
+    InvalidRadius,
+    /// Path segment cuts a corner or crosses an obstacle.
+    InvalidPath,
+    /// Accumulated path or edge cost overflowed finite `f64` arithmetic.
+    CostOverflow,
+}
+
+/// Neighbor expansion topology used by planners and flow fields.
+@derive(Copy)
+pub enum Connectivity {
+    /// Cardinal neighbors only (N, S, E, W).
+    FourWay,
+    /// Cardinal and diagonal neighbors with strict corner-cutting prevention.
+    EightWay,
+}
+
+/// Distance heuristic used by A* and Weighted A*.
+@derive(Copy)
+pub enum Heuristic {
+    /// L1 distance (`|dx| + |dy|`). Admissible for 4-way grids.
+    Manhattan,
+    /// L2 distance (`sqrt(dx^2 + dy^2)`). Admissible for 4-way and 8-way grids.
+    Euclidean,
+    /// Diagonal distance (`max(dx, dy) + (sqrt(2) - 1) * min(dx, dy)`). Exact for unit 8-way grids.
+    Octile,
+    /// L-infinity distance (`max(dx, dy)`). Admissible for 4-way and 8-way grids.
+    Chebyshev,
+}
+
+/// Integer 2D cell coordinate on an occupancy grid.
+@derive(Copy)
+pub struct Cell {
+    /// Zero-based column index.
+    pub x: u64,
+    /// Zero-based row index.
+    pub y: u64,
+}
+
+/// Constructs a `Cell` at `(x, y)`.
+pub fn Cell.new(x: u64, y: u64) -> Cell {
+    Cell { x: x, y: y }
+}
+
+/// Returns `true` when two cells have identical coordinates.
+pub fn Cell.eq(a: Cell, b: Cell) -> bool {
+    a.x == b.x && a.y == b.y
+}
+
+/// Configuration for `plan_weighted_astar`.
+@derive(Copy)
+pub struct PlannerConfig {
+    /// Expansion connectivity (`FourWay` or `EightWay`).
+    pub connectivity: Connectivity,
+    /// Heuristic estimator guiding expansion.
+    pub heuristic: Heuristic,
+    /// Heuristic multiplier (`0.0` = Dijkstra, `1.0` = A*, `> 1.0` = Weighted A*).
+    pub weight: f64,
+}
+
+/// Standard optimal 4-way A* configuration (`Manhattan`, weight `1.0`).
+pub fn PlannerConfig.astar_4way() -> PlannerConfig {
+    PlannerConfig { connectivity: .FourWay, heuristic: .Manhattan, weight: 1.0f64 }
+}
+
+/// Standard optimal 8-way A* configuration (`Octile`, weight `1.0`).
+pub fn PlannerConfig.astar_8way() -> PlannerConfig {
+    PlannerConfig { connectivity: .EightWay, heuristic: .Octile, weight: 1.0f64 }
+}
+
+/// Optimal 4-way Dijkstra configuration (weight `0.0`).
+pub fn PlannerConfig.dijkstra_4way() -> PlannerConfig {
+    PlannerConfig { connectivity: .FourWay, heuristic: .Manhattan, weight: 0.0f64 }
+}
+
+/// Optimal 8-way Dijkstra configuration (weight `0.0`).
+pub fn PlannerConfig.dijkstra_8way() -> PlannerConfig {
+    PlannerConfig { connectivity: .EightWay, heuristic: .Octile, weight: 0.0f64 }
+}
+
+/// Custom Weighted A* configuration. Weight is validated when planning.
+pub fn PlannerConfig.weighted_astar(
+    connectivity: Connectivity,
+    heuristic: Heuristic,
+    weight: f64,
+) -> PlannerConfig {
+    PlannerConfig { connectivity: connectivity, heuristic: heuristic, weight: weight }
+}
+
+/// 2D occupancy grid supporting base obstacles, costmap weights, and obstacle/cost inflation.
+pub struct OccupancyGrid {
+    width: u64,
+    height: u64,
+    inflation_radius: u64,
+    blocked: Vec<bool>,
+    inflated_blocked: Vec<bool>,
+    base_weights: Vec<f64>,
+    inflation_weights: Vec<f64>,
+}
+
+/// Result returned when a planner reaches the goal cell.
+pub struct PlanResult {
+    /// Ordered cell sequence from start (index 0) to goal (last index).
+    pub path: Vec<Cell>,
+    /// Total weighted traversal cost along `path`.
+    pub cost: f64,
+    /// Total Euclidean polyline length along `path`.
+    pub length: f64,
+    /// Number of unique grid cells popped and expanded during search.
+    pub nodes_expanded: u64,
+}
+
+/// BFS distance map and unit-step flow gradient directed toward a single goal cell.
+pub struct FlowField {
+    /// Grid width in cells.
+    pub width: u64,
+    /// Grid height in cells.
+    pub height: u64,
+    /// Target cell that all gradients flow toward.
+    pub goal: Cell,
+    /// Connectivity used when computing BFS distances and gradients.
+    pub connectivity: Connectivity,
+    distances: Vec<u64>,
+    dir_x: Vec<i64>,
+    dir_y: Vec<i64>,
+    reachable: u64,
+}
+
+@derive(Copy)
+priv struct HeapNode {
+    idx: u64,
+    f: f64,
+    h: f64,
+}
+
+priv fn is_finite_f64(v: f64) -> bool {
+    let bits = v.to_bits()
+    ((bits >> IEEE_EXP_SHIFT) & IEEE_EXP_MASK) != IEEE_EXP_MASK
+}
+
+priv fn is_valid_nonneg_f64(v: f64) -> bool {
+    is_finite_f64(v) && v >= 0.0f64
+}
+
+priv fn canonical_f64(v: f64) -> f64 {
+    if v == 0.0f64 { 0.0f64 } else { v }
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a <= b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+priv fn connectivity_code(c: Connectivity) -> u64 {
+    match c {
+        .FourWay => 4u64,
+        .EightWay => 8u64,
+    }
+}
+
+priv fn connectivity_name(c: Connectivity) -> str {
+    match c {
+        .FourWay => "4way",
+        .EightWay => "8way",
+    }
+}
+
+priv fn fnv32_mix_u64(h: u64, v: u64) -> u64 {
+    let acc = h
+    for i in 0u64..8u64 {
+        let byte = (v >> (i * 8u64)) & 0xffu64
+        acc = ((acc ^ byte).wrapping_mul(FNV32_PRIME)) & U32_MASK
+    }
+    acc
+}
+
+priv fn hex_digit_lower(nib: u8) -> u8 {
+    if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+}
+
+priv fn push_u32_hex(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("0x")
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 4u64
+        let nib = ((v >> shift) & 0xfu64).to_u8()
+        out.push_byte(hex_digit_lower(nib))
+    }
+}
+
+priv fn push_f64_fixed(mut out: std.bytes.Bytes, v: f64, decimals: u64) {
+    if !is_finite_f64(v) {
+        out.push_str("0.00")
+        return
+    }
+    let neg = v < 0.0f64
+    let abs_v = if neg { 0.0f64 - v } else { v }
+    let scale = 1u64
+    for _i in 0u64..decimals {
+        scale = scale * 10u64
+    }
+    let scaled = (abs_v * scale.to_f64() + 0.5f64).to_u64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    if neg && scaled > 0u64 {
+        out.push_byte(45u8)
+    }
+    out.push_u64(whole)
+    if decimals > 0u64 {
+        out.push_byte(46u8)
+        let div = scale / 10u64
+        while div > 0u64 {
+            let d = ((frac / div) % 10u64).to_u8()
+            out.push_byte(48u8 + d)
+            div = div / 10u64
+        }
+    }
+}
+
+priv fn bytes_to_str_safe(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn cell_idx(width: u64, x: u64, y: u64) -> u64 {
+    y * width + x
+}
+
+priv fn idx_to_cell(width: u64, idx: u64) -> Cell {
+    Cell { x: idx % width, y: idx / width }
+}
+
+priv fn euclid_dist(a: Cell, b: Cell) -> f64 {
+    let dx = abs_diff_u64(a.x, b.x).to_f64()
+    let dy = abs_diff_u64(a.y, b.y).to_f64()
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+priv fn compute_heuristic(h: Heuristic, a: Cell, b: Cell) -> f64 {
+    let dx = abs_diff_u64(a.x, b.x)
+    let dy = abs_diff_u64(a.y, b.y)
+    match h {
+        .Manhattan => (dx + dy).to_f64(),
+        .Euclidean => {
+            let fx = dx.to_f64()
+            let fy = dy.to_f64()
+            std.f64.sqrt(fx * fx + fy * fy)
+        }
+        .Octile => {
+            let mn = min_u64(dx, dy).to_f64()
+            let mx = max_u64(dx, dy).to_f64()
+            mx + (SQRT2 - 1.0f64) * mn
+        }
+        .Chebyshev => max_u64(dx, dy).to_f64(),
+    }
+}
+
+/// Allocates a new free `width x height` occupancy grid with zero costmap weights.
+pub fn OccupancyGrid.new(width: u64, height: u64) -> Result<OccupancyGrid, GridError> {
+    if width == 0u64 || height == 0u64 || width > MAX_GRID_WIDTH || height > MAX_GRID_HEIGHT {
+        return .Err(.InvalidDims)
+    }
+    if width > MAX_GRID_CELLS / height {
+        return .Err(.InvalidDims)
+    }
+    let total = width * height
+    let blocked: Vec<bool> = Vec.with_capacity(total)
+    let inflated_blocked: Vec<bool> = Vec.with_capacity(total)
+    let base_weights: Vec<f64> = Vec.with_capacity(total)
+    let inflation_weights: Vec<f64> = Vec.with_capacity(total)
+    for _i in 0u64..total {
+        blocked.push(false)
+        inflated_blocked.push(false)
+        base_weights.push(0.0f64)
+        inflation_weights.push(0.0f64)
+    }
+    .Ok(OccupancyGrid {
+        width: width,
+        height: height,
+        inflation_radius: 0u64,
+        blocked: move blocked,
+        inflated_blocked: move inflated_blocked,
+        base_weights: move base_weights,
+        inflation_weights: move inflation_weights,
+    })
+}
+
+/// Returns the grid width in cells.
+pub fn OccupancyGrid.width(g: OccupancyGrid) -> u64 {
+    g.width
+}
+
+/// Returns the grid height in cells.
+pub fn OccupancyGrid.height(g: OccupancyGrid) -> u64 {
+    g.height
+}
+
+/// Returns the last applied inflation radius in cells.
+pub fn OccupancyGrid.inflation_radius(g: OccupancyGrid) -> u64 {
+    g.inflation_radius
+}
+
+/// Returns `true` when `(x, y)` lies inside the grid bounds.
+pub fn OccupancyGrid.in_bounds(g: OccupancyGrid, x: u64, y: u64) -> bool {
+    x < g.width && y < g.height
+}
+
+/// Returns `true` when `(x, y)` is out of bounds, blocked, or inflated-lethal.
+pub fn OccupancyGrid.is_blocked(g: OccupancyGrid, x: u64, y: u64) -> bool {
+    if !g.in_bounds(x, y) {
+        return true
+    }
+    let idx = cell_idx(g.width, x, y)
+    g.blocked[idx] || g.inflated_blocked[idx]
+}
+
+/// Returns `true` when `(x, y)` is in bounds and traversable.
+pub fn OccupancyGrid.is_free(g: OccupancyGrid, x: u64, y: u64) -> bool {
+    !g.is_blocked(x, y)
+}
+
+/// Returns the total number of cells currently blocked (including inflated lethal cells).
+pub fn OccupancyGrid.blocked_count(g: OccupancyGrid) -> u64 {
+    let count = 0u64
+    let total = g.width * g.height
+    for i in 0u64..total {
+        if g.blocked[i] || g.inflated_blocked[i] {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Sets or clears a base obstacle at `(x, y)`.
+pub fn OccupancyGrid.set_blocked(
+    mut g: OccupancyGrid,
+    x: u64,
+    y: u64,
+    blocked: bool,
+) -> Result<(), GridError> {
+    if !g.in_bounds(x, y) {
+        return .Err(.OutOfBounds)
+    }
+    let idx = cell_idx(g.width, x, y)
+    g.blocked[idx] = blocked
+    .Ok(())
+}
+
+/// Paints an inclusive axis-aligned rectangle `[x0..=x1] x [y0..=y1]` as blocked or free.
+pub fn OccupancyGrid.paint_rect(
+    mut g: OccupancyGrid,
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+    blocked: bool,
+) -> Result<(), GridError> {
+    if !g.in_bounds(x0, y0) || !g.in_bounds(x1, y1) {
+        return .Err(.OutOfBounds)
+    }
+    let lx = min_u64(x0, x1)
+    let hx = max_u64(x0, x1)
+    let ly = min_u64(y0, y1)
+    let hy = max_u64(y0, y1)
+    let y = ly
+    while y <= hy {
+        let x = lx
+        while x <= hx {
+            g.blocked[cell_idx(g.width, x, y)] = blocked
+            x += 1u64
+        }
+        y += 1u64
+    }
+    .Ok(())
+}
+
+/// Paints all in-bounds cells within Euclidean `radius` of center `(cx, cy)`.
+pub fn OccupancyGrid.paint_circle(
+    mut g: OccupancyGrid,
+    cx: u64,
+    cy: u64,
+    radius: u64,
+    blocked: bool,
+) -> Result<(), GridError> {
+    if !g.in_bounds(cx, cy) {
+        return .Err(.OutOfBounds)
+    }
+    if radius > MAX_INFLATION_RADIUS {
+        return .Err(.InvalidRadius)
+    }
+    let r2 = radius * radius
+    let lx = if cx > radius { cx - radius } else { 0u64 }
+    let hx = min_u64(g.width - 1u64, cx + radius)
+    let ly = if cy > radius { cy - radius } else { 0u64 }
+    let hy = min_u64(g.height - 1u64, cy + radius)
+    let y = ly
+    while y <= hy {
+        let dy = abs_diff_u64(y, cy)
+        let x = lx
+        while x <= hx {
+            let dx = abs_diff_u64(x, cx)
+            if dx * dx + dy * dy <= r2 {
+                g.blocked[cell_idx(g.width, x, y)] = blocked
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    .Ok(())
+}
+
+/// Sets the non-negative extra traversal weight at `(x, y)`. Rejects negative, NaN, and Inf values.
+pub fn OccupancyGrid.set_weight(
+    mut g: OccupancyGrid,
+    x: u64,
+    y: u64,
+    weight: f64,
+) -> Result<(), GridError> {
+    if !g.in_bounds(x, y) {
+        return .Err(.OutOfBounds)
+    }
+    if !is_valid_nonneg_f64(weight) {
+        return .Err(.InvalidWeight)
+    }
+    g.base_weights[cell_idx(g.width, x, y)] = canonical_f64(weight)
+    .Ok(())
+}
+
+/// Paints a non-negative costmap weight across inclusive rectangle `[x0..=x1] x [y0..=y1]`.
+pub fn OccupancyGrid.paint_weight_rect(
+    mut g: OccupancyGrid,
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+    weight: f64,
+) -> Result<(), GridError> {
+    if !g.in_bounds(x0, y0) || !g.in_bounds(x1, y1) {
+        return .Err(.OutOfBounds)
+    }
+    if !is_valid_nonneg_f64(weight) {
+        return .Err(.InvalidWeight)
+    }
+    let w = canonical_f64(weight)
+    let lx = min_u64(x0, x1)
+    let hx = max_u64(x0, x1)
+    let ly = min_u64(y0, y1)
+    let hy = max_u64(y0, y1)
+    let y = ly
+    while y <= hy {
+        let x = lx
+        while x <= hx {
+            g.base_weights[cell_idx(g.width, x, y)] = w
+            x += 1u64
+        }
+        y += 1u64
+    }
+    .Ok(())
+}
+
+/// Returns the base (uninflated) extra costmap weight at `(x, y)`.
+pub fn OccupancyGrid.base_weight_at(g: OccupancyGrid, x: u64, y: u64) -> Result<f64, GridError> {
+    if !g.in_bounds(x, y) {
+        return .Err(.OutOfBounds)
+    }
+    .Ok(g.base_weights[cell_idx(g.width, x, y)])
+}
+
+/// Returns the effective extra costmap weight (base + inflation penalty) at `(x, y)`.
+pub fn OccupancyGrid.weight_at(g: OccupancyGrid, x: u64, y: u64) -> Result<f64, GridError> {
+    if !g.in_bounds(x, y) {
+        return .Err(.OutOfBounds)
+    }
+    let idx = cell_idx(g.width, x, y)
+    let total = g.base_weights[idx] + g.inflation_weights[idx]
+    if !is_finite_f64(total) {
+        return .Err(.CostOverflow)
+    }
+    .Ok(total)
+}
+
+/// Clears all inflated lethal cells and inflated costmap penalties while keeping base obstacles.
+pub fn OccupancyGrid.clear_inflation(mut g: OccupancyGrid) {
+    let total = g.width * g.height
+    for i in 0u64..total {
+        g.inflated_blocked[i] = false
+        g.inflation_weights[i] = 0.0f64
+    }
+    g.inflation_radius = 0u64
+}
+
+/// Marks cells within Euclidean `radius` of any base obstacle as inflated-lethal.
+pub fn OccupancyGrid.inflate_obstacles(mut g: OccupancyGrid, radius: u64) -> Result<(), GridError> {
+    if radius > MAX_INFLATION_RADIUS {
+        return .Err(.InvalidRadius)
+    }
+    let total = g.width * g.height
+    for i in 0u64..total {
+        g.inflated_blocked[i] = false
+    }
+    g.inflation_radius = radius
+    if radius == 0u64 {
+        return .Ok(())
+    }
+    let r2 = radius * radius
+    let w = g.width
+    let h = g.height
+    for oy in 0u64..h {
+        for ox in 0u64..w {
+            if g.blocked[cell_idx(w, ox, oy)] {
+                let lx = if ox > radius { ox - radius } else { 0u64 }
+                let hx = min_u64(w - 1u64, ox + radius)
+                let ly = if oy > radius { oy - radius } else { 0u64 }
+                let hy = min_u64(h - 1u64, oy + radius)
+                let ny = ly
+                while ny <= hy {
+                    let dy = abs_diff_u64(ny, oy)
+                    let nx = lx
+                    while nx <= hx {
+                        let dx = abs_diff_u64(nx, ox)
+                        if dx * dx + dy * dy <= r2 {
+                            let nidx = cell_idx(w, nx, ny)
+                            if !g.blocked[nidx] {
+                                g.inflated_blocked[nidx] = true
+                            }
+                        }
+                        nx += 1u64
+                    }
+                    ny += 1u64
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Adds a linearly decaying soft costmap penalty around every base obstacle within `radius`.
+pub fn OccupancyGrid.inflate_costs(
+    mut g: OccupancyGrid,
+    radius: u64,
+    max_penalty: f64,
+) -> Result<(), GridError> {
+    if radius > MAX_INFLATION_RADIUS {
+        return .Err(.InvalidRadius)
+    }
+    if !is_valid_nonneg_f64(max_penalty) {
+        return .Err(.InvalidWeight)
+    }
+    let total = g.width * g.height
+    for i in 0u64..total {
+        g.inflation_weights[i] = 0.0f64
+    }
+    g.inflation_radius = radius
+    if radius == 0u64 || max_penalty == 0.0f64 {
+        return .Ok(())
+    }
+    let r2 = radius * radius
+    let denom = (radius + 1u64).to_f64()
+    let w = g.width
+    let h = g.height
+    for oy in 0u64..h {
+        for ox in 0u64..w {
+            if g.blocked[cell_idx(w, ox, oy)] {
+                let lx = if ox > radius { ox - radius } else { 0u64 }
+                let hx = min_u64(w - 1u64, ox + radius)
+                let ly = if oy > radius { oy - radius } else { 0u64 }
+                let hy = min_u64(h - 1u64, oy + radius)
+                let ny = ly
+                while ny <= hy {
+                    let dy = abs_diff_u64(ny, oy)
+                    let nx = lx
+                    while nx <= hx {
+                        let dx = abs_diff_u64(nx, ox)
+                        let d2 = dx * dx + dy * dy
+                        if d2 > 0u64 && d2 <= r2 {
+                            let d = std.f64.sqrt(d2.to_f64())
+                            let penalty = max_penalty * (1.0f64 - d / denom)
+                            let nidx = cell_idx(w, nx, ny)
+                            if penalty > g.inflation_weights[nidx] {
+                                g.inflation_weights[nidx] = penalty
+                            }
+                        }
+                        nx += 1u64
+                    }
+                    ny += 1u64
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Returns a deterministic JSON summary of grid dimensions, obstacles, inflation, and state hash.
+pub fn OccupancyGrid.snapshot_json(g: OccupancyGrid) -> str {
+    let h = FNV32_OFFSET
+    h = fnv32_mix_u64(h, g.width)
+    h = fnv32_mix_u64(h, g.height)
+    h = fnv32_mix_u64(h, g.inflation_radius)
+    let total = g.width * g.height
+    for i in 0u64..total {
+        let flag = if g.blocked[i] { 1u64 } else { 0u64 }
+        let iflag = if g.inflated_blocked[i] { 2u64 } else { 0u64 }
+        h = fnv32_mix_u64(h, flag | iflag)
+        h = fnv32_mix_u64(h, canonical_f64(g.base_weights[i]).to_bits())
+        h = fnv32_mix_u64(h, canonical_f64(g.inflation_weights[i]).to_bits())
+    }
+
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("{\"width\":")
+    out.push_u64(g.width)
+    out.push_str(",\"height\":")
+    out.push_u64(g.height)
+    out.push_str(",\"blocked_count\":")
+    out.push_u64(g.blocked_count())
+    out.push_str(",\"inflation_radius\":")
+    out.push_u64(g.inflation_radius)
+    out.push_str(",\"hash\":\"")
+    push_u32_hex(mut out, h)
+    out.push_str("\"}")
+    bytes_to_str_safe(out)
+}
+
+/// Returns a deterministic JSON summary of a `PlanResult`.
+pub fn PlanResult.snapshot_json(p: PlanResult) -> str {
+    let h = FNV32_OFFSET
+    h = fnv32_mix_u64(h, p.path.len())
+    h = fnv32_mix_u64(h, canonical_f64(p.cost).to_bits())
+    h = fnv32_mix_u64(h, canonical_f64(p.length).to_bits())
+    h = fnv32_mix_u64(h, p.nodes_expanded)
+    for i in 0u64..p.path.len() {
+        h = fnv32_mix_u64(h, p.path[i].x)
+        h = fnv32_mix_u64(h, p.path[i].y)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("{\"steps\":")
+    out.push_u64(p.path.len())
+    out.push_str(",\"cost\":")
+    push_f64_fixed(mut out, p.cost, 3u64)
+    out.push_str(",\"length\":")
+    push_f64_fixed(mut out, p.length, 3u64)
+    out.push_str(",\"nodes_expanded\":")
+    out.push_u64(p.nodes_expanded)
+    out.push_str(",\"hash\":\"")
+    push_u32_hex(mut out, h)
+    out.push_str("\"}")
+    bytes_to_str_safe(out)
+}
+
+priv fn heap_less(a: HeapNode, b: HeapNode) -> bool {
+    if a.f < b.f {
+        true
+    } else if a.f > b.f {
+        false
+    } else if a.h < b.h {
+        true
+    } else if a.h > b.h {
+        false
+    } else {
+        a.idx < b.idx
+    }
+}
+
+priv fn heap_push(mut heap: Vec<HeapNode>, mut heap_len: u64, node: HeapNode) {
+    let pos = heap_len
+    if pos < heap.len() {
+        heap[pos] = node
+    } else {
+        heap.push(node)
+    }
+    heap_len += 1u64
+    while pos > 0u64 {
+        let parent = (pos - 1u64) / 2u64
+        if heap_less(heap[pos], heap[parent]) {
+            let tmp = heap[parent]
+            heap[parent] = heap[pos]
+            heap[pos] = tmp
+            pos = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut heap: Vec<HeapNode>, mut heap_len: u64) -> HeapNode {
+    let top = heap[0u64]
+    heap_len -= 1u64
+    if heap_len > 0u64 {
+        heap[0u64] = heap[heap_len]
+        let pos = 0u64
+        while true {
+            let left = pos * 2u64 + 1u64
+            let right = left + 1u64
+            let smallest = pos
+            if left < heap_len && heap_less(heap[left], heap[smallest]) {
+                smallest = left
+            }
+            if right < heap_len && heap_less(heap[right], heap[smallest]) {
+                smallest = right
+            }
+            if smallest != pos {
+                let tmp = heap[pos]
+                heap[pos] = heap[smallest]
+                heap[smallest] = tmp
+                pos = smallest
+            } else {
+                break
+            }
+        }
+    }
+    top
+}
+
+priv fn can_step(g: OccupancyGrid, cx: u64, cy: u64, nx: u64, ny: u64, is_diag: bool) -> bool {
+    if !g.is_free(nx, ny) {
+        return false
+    }
+    if is_diag {
+        return g.is_free(nx, cy) && g.is_free(cx, ny)
+    }
+    true
+}
+
+priv fn validate_start_goal(g: OccupancyGrid, start: Cell, goal: Cell) -> Result<(), GridError> {
+    if !g.in_bounds(start.x, start.y) || !g.in_bounds(goal.x, goal.y) {
+        return .Err(.OutOfBounds)
+    }
+    if g.is_blocked(start.x, start.y) {
+        return .Err(.BlockedStart)
+    }
+    if g.is_blocked(goal.x, goal.y) {
+        return .Err(.BlockedGoal)
+    }
+    .Ok(())
+}
+
+priv fn reconstruct_path(width: u64, came_from: Vec<u64>, start_idx: u64, goal_idx: u64) -> Vec<Cell> {
+    let rev: Vec<Cell> = Vec.with_capacity(32u64)
+    let cur = goal_idx
+    rev.push(idx_to_cell(width, cur))
+    while cur != start_idx {
+        cur = came_from[cur]
+        rev.push(idx_to_cell(width, cur))
+    }
+    let out: Vec<Cell> = Vec.with_capacity(rev.len())
+    let n = rev.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        out.push(rev[i])
+    }
+    move out
+}
+
+priv fn try_relax(
+    g: OccupancyGrid,
+    cfg: PlannerConfig,
+    goal: Cell,
+    cur_idx: u64,
+    cx: u64,
+    cy: u64,
+    nx: u64,
+    ny: u64,
+    is_diag: bool,
+    closed: Vec<bool>,
+    mut g_score: Vec<f64>,
+    mut came_from: Vec<u64>,
+    mut heap: Vec<HeapNode>,
+    mut heap_len: u64,
+) -> Result<(), GridError> {
+    if !can_step(g, cx, cy, nx, ny, is_diag) {
+        return .Ok(())
+    }
+    let n_idx = cell_idx(g.width, nx, ny)
+    if closed[n_idx] {
+        return .Ok(())
+    }
+    let step_dist = if is_diag { SQRT2 } else { DEFAULT_BASE_COST }
+    let w_extra = g.base_weights[n_idx] + g.inflation_weights[n_idx]
+    let step_cost = step_dist * (DEFAULT_BASE_COST + w_extra)
+    let tentative = g_score[cur_idx] + step_cost
+    if !is_finite_f64(step_cost) || !is_finite_f64(tentative) {
+        return .Err(.CostOverflow)
+    }
+    if tentative < g_score[n_idx] {
+        g_score[n_idx] = tentative
+        came_from[n_idx] = cur_idx
+        let h_val = if cfg.weight == 0.0f64 {
+            0.0f64
+        } else {
+            compute_heuristic(cfg.heuristic, Cell { x: nx, y: ny }, goal)
+        }
+        let f_val = tentative + cfg.weight * h_val
+        if !is_finite_f64(f_val) {
+            return .Err(.CostOverflow)
+        }
+        heap_push(mut heap, mut heap_len, HeapNode { idx: n_idx, f: f_val, h: h_val })
+    }
+    .Ok(())
+}
+
+/// Computes the Euclidean polyline length of `path`.
+pub fn path_length(path: [Cell]) -> f64 {
+    if path.len() <= 1u64 {
+        return 0.0f64
+    }
+    let total = 0.0f64
+    for i in 1u64..path.len() {
+        total += euclid_dist(path[i - 1u64], path[i])
+    }
+    total
+}
+
+/// Checks exact integer supercover line of sight between cells `a` and `b`, preventing corner-cutting.
+pub fn has_line_of_sight(g: OccupancyGrid, a: Cell, b: Cell) -> bool {
+    if !g.is_free(a.x, a.y) || !g.is_free(b.x, b.y) {
+        return false
+    }
+    let dx = abs_diff_u64(a.x, b.x)
+    let dy = abs_diff_u64(a.y, b.y)
+    if dx == 0u64 && dy == 0u64 {
+        return true
+    }
+    let inc_x = b.x >= a.x
+    let inc_y = b.y >= a.y
+    let x = a.x
+    let y = a.y
+    let i = 0u64
+    let j = 0u64
+    while i < dx || j < dy {
+        let lhs = if i < dx { (2u64 * i + 1u64) * dy } else { U64_MAX }
+        let rhs = if j < dy { (2u64 * j + 1u64) * dx } else { U64_MAX }
+        if lhs < rhs {
+            x = if inc_x { x + 1u64 } else { x - 1u64 }
+            i += 1u64
+            if !g.is_free(x, y) {
+                return false
+            }
+        } else if rhs < lhs {
+            y = if inc_y { y + 1u64 } else { y - 1u64 }
+            j += 1u64
+            if !g.is_free(x, y) {
+                return false
+            }
+        } else {
+            let nx = if inc_x { x + 1u64 } else { x - 1u64 }
+            let ny = if inc_y { y + 1u64 } else { y - 1u64 }
+            if !g.is_free(nx, y) || !g.is_free(x, ny) || !g.is_free(nx, ny) {
+                return false
+            }
+            x = nx
+            y = ny
+            i += 1u64
+            j += 1u64
+        }
+    }
+    true
+}
+
+/// Returns `true` when every cell and every consecutive segment of `path` is collision-free.
+pub fn is_collision_free(g: OccupancyGrid, path: [Cell]) -> bool {
+    let n = path.len()
+    if n == 0u64 {
+        return true
+    }
+    if !g.is_free(path[0u64].x, path[0u64].y) {
+        return false
+    }
+    for i in 1u64..n {
+        if !has_line_of_sight(g, path[i - 1u64], path[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn segment_weighted_cost(g: OccupancyGrid, a: Cell, b: Cell) -> Result<f64, GridError> {
+    let dx = abs_diff_u64(a.x, b.x)
+    let dy = abs_diff_u64(a.y, b.y)
+    if dx == 0u64 && dy == 0u64 {
+        return .Ok(0.0f64)
+    }
+    if dx <= 1u64 && dy <= 1u64 {
+        let is_diag = dx == 1u64 && dy == 1u64
+        if !can_step(g, a.x, a.y, b.x, b.y, is_diag) {
+            return .Err(.InvalidPath)
+        }
+        let step_dist = if is_diag { SQRT2 } else { DEFAULT_BASE_COST }
+        let w = g.weight_at(b.x, b.y)?
+        let c = step_dist * (DEFAULT_BASE_COST + w)
+        if !is_finite_f64(c) {
+            return .Err(.CostOverflow)
+        }
+        return .Ok(c)
+    }
+    if !has_line_of_sight(g, a, b) {
+        return .Err(.InvalidPath)
+    }
+    let inc_x = b.x >= a.x
+    let inc_y = b.y >= a.y
+    let x = a.x
+    let y = a.y
+    let i = 0u64
+    let j = 0u64
+    let sum_w = 0.0f64
+    let count = 0u64
+    while i < dx || j < dy {
+        let lhs = if i < dx { (2u64 * i + 1u64) * dy } else { U64_MAX }
+        let rhs = if j < dy { (2u64 * j + 1u64) * dx } else { U64_MAX }
+        if lhs < rhs {
+            x = if inc_x { x + 1u64 } else { x - 1u64 }
+            i += 1u64
+        } else if rhs < lhs {
+            y = if inc_y { y + 1u64 } else { y - 1u64 }
+            j += 1u64
+        } else {
+            x = if inc_x { x + 1u64 } else { x - 1u64 }
+            y = if inc_y { y + 1u64 } else { y - 1u64 }
+            i += 1u64
+            j += 1u64
+        }
+        let w = g.weight_at(x, y)?
+        sum_w += w
+        count += 1u64
+    }
+    let avg_w = if count > 0u64 { sum_w / count.to_f64() } else { 0.0f64 }
+    let c = euclid_dist(a, b) * (DEFAULT_BASE_COST + avg_w)
+    if !is_finite_f64(c) {
+        return .Err(.CostOverflow)
+    }
+    .Ok(c)
+}
+
+/// Computes total weighted traversal cost along `path`, rejecting OOB, blocked, or colliding paths.
+pub fn path_cost(g: OccupancyGrid, path: [Cell]) -> Result<f64, GridError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Ok(0.0f64)
+    }
+    if !g.in_bounds(path[0u64].x, path[0u64].y) {
+        return .Err(.OutOfBounds)
+    }
+    if g.is_blocked(path[0u64].x, path[0u64].y) {
+        return .Err(.BlockedCell)
+    }
+    let total = 0.0f64
+    for i in 1u64..n {
+        let prev = path[i - 1u64]
+        let cur = path[i]
+        if !g.in_bounds(cur.x, cur.y) {
+            return .Err(.OutOfBounds)
+        }
+        if g.is_blocked(cur.x, cur.y) {
+            return .Err(.BlockedCell)
+        }
+        let seg = segment_weighted_cost(g, prev, cur)?
+        total += seg
+        if !is_finite_f64(total) {
+            return .Err(.CostOverflow)
+        }
+    }
+    .Ok(total)
+}
+
+/// Runs configurable A*, Weighted A*, or Dijkstra (`cfg.weight == 0.0`).
+pub fn plan_weighted_astar(
+    g: OccupancyGrid,
+    start: Cell,
+    goal: Cell,
+    cfg: PlannerConfig,
+) -> Result<Option<PlanResult>, GridError> {
+    if !is_valid_nonneg_f64(cfg.weight) {
+        return .Err(.InvalidWeight)
+    }
+    validate_start_goal(g, start, goal)?
+    if Cell.eq(start, goal) {
+        let p: Vec<Cell> = Vec.with_capacity(1u64)
+        p.push(start)
+        return .Ok(.Some(PlanResult {
+            path: move p,
+            cost: 0.0f64,
+            length: 0.0f64,
+            nodes_expanded: 1u64,
+        }))
+    }
+
+    let w = g.width
+    let h = g.height
+    let total = w * h
+    let start_idx = cell_idx(w, start.x, start.y)
+    let goal_idx = cell_idx(w, goal.x, goal.y)
+
+    let g_score: Vec<f64> = Vec.with_capacity(total)
+    let came_from: Vec<u64> = Vec.with_capacity(total)
+    let closed: Vec<bool> = Vec.with_capacity(total)
+    for _i in 0u64..total {
+        g_score.push(INF_COST)
+        came_from.push(start_idx)
+        closed.push(false)
+    }
+    g_score[start_idx] = 0.0f64
+
+    let heap: Vec<HeapNode> = Vec.with_capacity(64u64)
+    let heap_len = 0u64
+    let h0 = if cfg.weight == 0.0f64 { 0.0f64 } else { compute_heuristic(cfg.heuristic, start, goal) }
+    let f0 = cfg.weight * h0
+    if !is_finite_f64(f0) {
+        return .Err(.CostOverflow)
+    }
+    heap_push(mut heap, mut heap_len, HeapNode { idx: start_idx, f: f0, h: h0 })
+
+    let expanded = 0u64
+    let allow_diag = match cfg.connectivity {
+        .FourWay => false,
+        .EightWay => true,
+    }
+
+    while heap_len > 0u64 {
+        let cur = heap_pop(mut heap, mut heap_len)
+        let cur_idx = cur.idx
+        if closed[cur_idx] {
+            continue
+        }
+        closed[cur_idx] = true
+        expanded += 1u64
+        if cur_idx == goal_idx {
+            let path = reconstruct_path(w, came_from, start_idx, goal_idx)
+            let cost = g_score[goal_idx]
+            let len = path_length(path)
+            return .Ok(.Some(PlanResult {
+                path: move path,
+                cost: cost,
+                length: len,
+                nodes_expanded: expanded,
+            }))
+        }
+
+        let c = idx_to_cell(w, cur_idx)
+        let cx = c.x
+        let cy = c.y
+        if cx > 0u64 {
+            try_relax(g, cfg, goal, cur_idx, cx, cy, cx - 1u64, cy, false, closed, mut g_score, mut came_from, mut heap, mut heap_len)?
+        }
+        if cx + 1u64 < w {
+            try_relax(g, cfg, goal, cur_idx, cx, cy, cx + 1u64, cy, false, closed, mut g_score, mut came_from, mut heap, mut heap_len)?
+        }
+        if cy > 0u64 {
+            try_relax(g, cfg, goal, cur_idx, cx, cy, cx, cy - 1u64, false, closed, mut g_score, mut came_from, mut heap, mut heap_len)?
+        }
+        if cy + 1u64 < h {
+            try_relax(g, cfg, goal, cur_idx, cx, cy, cx, cy + 1u64, false, closed, mut g_score, mut came_from, mut heap, mut heap_len)?
+        }
+        if allow_diag {
+            if cx > 0u64 && cy > 0u64 {
+                try_relax(g, cfg, goal, cur_idx, cx, cy, cx - 1u64, cy - 1u64, true, closed, mut g_score, mut came_from, mut heap, mut heap_len)?
+            }
+            if cx + 1u64 < w && cy > 0u64 {
+                try_relax(g, cfg, goal, cur_idx, cx, cy, cx + 1u64, cy - 1u64, true, closed, mut g_score, mut came_from, mut heap, mut heap_len)?
+            }
+            if cx > 0u64 && cy + 1u64 < h {
+                try_relax(g, cfg, goal, cur_idx, cx, cy, cx - 1u64, cy + 1u64, true, closed, mut g_score, mut came_from, mut heap, mut heap_len)?
+            }
+            if cx + 1u64 < w && cy + 1u64 < h {
+                try_relax(g, cfg, goal, cur_idx, cx, cy, cx + 1u64, cy + 1u64, true, closed, mut g_score, mut came_from, mut heap, mut heap_len)?
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+/// Runs optimal A* using `Manhattan` for 4-way and `Octile` for 8-way connectivity.
+pub fn plan_astar(
+    g: OccupancyGrid,
+    start: Cell,
+    goal: Cell,
+    connectivity: Connectivity,
+) -> Result<Option<PlanResult>, GridError> {
+    let cfg = match connectivity {
+        .FourWay => PlannerConfig.astar_4way(),
+        .EightWay => PlannerConfig.astar_8way(),
+    }
+    plan_weighted_astar(g, start, goal, cfg)
+}
+
+/// Runs optimal Dijkstra search (zero heuristic weight).
+pub fn plan_dijkstra(
+    g: OccupancyGrid,
+    start: Cell,
+    goal: Cell,
+    connectivity: Connectivity,
+) -> Result<Option<PlanResult>, GridError> {
+    let cfg = match connectivity {
+        .FourWay => PlannerConfig.dijkstra_4way(),
+        .EightWay => PlannerConfig.dijkstra_8way(),
+    }
+    plan_weighted_astar(g, start, goal, cfg)
+}
+
+/// Greedy Theta*-style line-of-sight smoothing preserving collision-free and corner-cutting guarantees.
+pub fn smooth_path_los(g: OccupancyGrid, path: [Cell]) -> Result<Vec<Cell>, GridError> {
+    let n = path.len()
+    if n == 0u64 {
+        let empty: Vec<Cell> = Vec.with_capacity(0u64)
+        return .Ok(move empty)
+    }
+    if !g.in_bounds(path[0u64].x, path[0u64].y) {
+        return .Err(.OutOfBounds)
+    }
+    if g.is_blocked(path[0u64].x, path[0u64].y) {
+        return .Err(.BlockedCell)
+    }
+    for i in 1u64..n {
+        if !g.in_bounds(path[i].x, path[i].y) {
+            return .Err(.OutOfBounds)
+        }
+        if g.is_blocked(path[i].x, path[i].y) {
+            return .Err(.BlockedCell)
+        }
+        if !has_line_of_sight(g, path[i - 1u64], path[i]) {
+            return .Err(.InvalidPath)
+        }
+    }
+    let out: Vec<Cell> = Vec.with_capacity(n)
+    out.push(path[0u64])
+    if n == 1u64 {
+        return .Ok(move out)
+    }
+    let anchor = 0u64
+    while anchor + 1u64 < n {
+        let chosen = anchor + 1u64
+        let probe = n - 1u64
+        while probe > anchor + 1u64 {
+            if has_line_of_sight(g, path[anchor], path[probe]) {
+                chosen = probe
+                break
+            }
+            probe -= 1u64
+        }
+        out.push(path[chosen])
+        anchor = chosen
+    }
+    .Ok(move out)
+}
+
+priv fn bfs_visit(
+    g: OccupancyGrid,
+    cx: u64,
+    cy: u64,
+    nx: u64,
+    ny: u64,
+    is_diag: bool,
+    cur_dist: u64,
+    mut distances: Vec<u64>,
+    mut queue: Vec<u64>,
+) {
+    if !can_step(g, cx, cy, nx, ny, is_diag) {
+        return
+    }
+    let n_idx = cell_idx(g.width, nx, ny)
+    if distances[n_idx] == UNREACHABLE_DIST {
+        distances[n_idx] = cur_dist + 1u64
+        queue.push(n_idx)
+    }
+}
+
+priv fn consider_dir(
+    g: OccupancyGrid,
+    distances: Vec<u64>,
+    cx: u64,
+    cy: u64,
+    nx: u64,
+    ny: u64,
+    is_diag: bool,
+    mut best_dist: u64,
+    mut best_dx: i64,
+    mut best_dy: i64,
+) {
+    if !can_step(g, cx, cy, nx, ny, is_diag) {
+        return
+    }
+    let nd = distances[cell_idx(g.width, nx, ny)]
+    if nd < best_dist {
+        best_dist = nd
+        best_dx = if nx > cx { 1i64 } else if nx < cx { -1i64 } else { 0i64 }
+        best_dy = if ny > cy { 1i64 } else if ny < cy { -1i64 } else { 0i64 }
+    }
+}
+
+/// Computes a BFS distance map and unit-step gradient flow field converging on `goal`.
+pub fn compute_flow_field(
+    g: OccupancyGrid,
+    goal: Cell,
+    connectivity: Connectivity,
+) -> Result<FlowField, GridError> {
+    if !g.in_bounds(goal.x, goal.y) {
+        return .Err(.OutOfBounds)
+    }
+    if g.is_blocked(goal.x, goal.y) {
+        return .Err(.BlockedGoal)
+    }
+    let w = g.width
+    let h = g.height
+    let total = w * h
+    let distances: Vec<u64> = Vec.with_capacity(total)
+    let dir_x: Vec<i64> = Vec.with_capacity(total)
+    let dir_y: Vec<i64> = Vec.with_capacity(total)
+    for _i in 0u64..total {
+        distances.push(UNREACHABLE_DIST)
+        dir_x.push(0i64)
+        dir_y.push(0i64)
+    }
+
+    let goal_idx = cell_idx(w, goal.x, goal.y)
+    distances[goal_idx] = 0u64
+    let queue: Vec<u64> = Vec.with_capacity(64u64)
+    queue.push(goal_idx)
+    let head = 0u64
+    let allow_diag = match connectivity {
+        .FourWay => false,
+        .EightWay => true,
+    }
+
+    while head < queue.len() {
+        let cur_idx = queue[head]
+        head += 1u64
+        let c = idx_to_cell(w, cur_idx)
+        let cx = c.x
+        let cy = c.y
+        let d = distances[cur_idx]
+        if cx > 0u64 {
+            bfs_visit(g, cx, cy, cx - 1u64, cy, false, d, mut distances, mut queue)
+        }
+        if cx + 1u64 < w {
+            bfs_visit(g, cx, cy, cx + 1u64, cy, false, d, mut distances, mut queue)
+        }
+        if cy > 0u64 {
+            bfs_visit(g, cx, cy, cx, cy - 1u64, false, d, mut distances, mut queue)
+        }
+        if cy + 1u64 < h {
+            bfs_visit(g, cx, cy, cx, cy + 1u64, false, d, mut distances, mut queue)
+        }
+        if allow_diag {
+            if cx > 0u64 && cy > 0u64 {
+                bfs_visit(g, cx, cy, cx - 1u64, cy - 1u64, true, d, mut distances, mut queue)
+            }
+            if cx + 1u64 < w && cy > 0u64 {
+                bfs_visit(g, cx, cy, cx + 1u64, cy - 1u64, true, d, mut distances, mut queue)
+            }
+            if cx > 0u64 && cy + 1u64 < h {
+                bfs_visit(g, cx, cy, cx - 1u64, cy + 1u64, true, d, mut distances, mut queue)
+            }
+            if cx + 1u64 < w && cy + 1u64 < h {
+                bfs_visit(g, cx, cy, cx + 1u64, cy + 1u64, true, d, mut distances, mut queue)
+            }
+        }
+    }
+
+    let reachable = queue.len()
+    for i in 0u64..total {
+        let cur_d = distances[i]
+        if cur_d == UNREACHABLE_DIST || cur_d == 0u64 {
+            continue
+        }
+        let c = idx_to_cell(w, i)
+        let cx = c.x
+        let cy = c.y
+        let best_d = cur_d
+        let best_dx = 0i64
+        let best_dy = 0i64
+        if cx > 0u64 {
+            consider_dir(g, distances, cx, cy, cx - 1u64, cy, false, mut best_d, mut best_dx, mut best_dy)
+        }
+        if cx + 1u64 < w {
+            consider_dir(g, distances, cx, cy, cx + 1u64, cy, false, mut best_d, mut best_dx, mut best_dy)
+        }
+        if cy > 0u64 {
+            consider_dir(g, distances, cx, cy, cx, cy - 1u64, false, mut best_d, mut best_dx, mut best_dy)
+        }
+        if cy + 1u64 < h {
+            consider_dir(g, distances, cx, cy, cx, cy + 1u64, false, mut best_d, mut best_dx, mut best_dy)
+        }
+        if allow_diag {
+            if cx > 0u64 && cy > 0u64 {
+                consider_dir(g, distances, cx, cy, cx - 1u64, cy - 1u64, true, mut best_d, mut best_dx, mut best_dy)
+            }
+            if cx + 1u64 < w && cy > 0u64 {
+                consider_dir(g, distances, cx, cy, cx + 1u64, cy - 1u64, true, mut best_d, mut best_dx, mut best_dy)
+            }
+            if cx > 0u64 && cy + 1u64 < h {
+                consider_dir(g, distances, cx, cy, cx - 1u64, cy + 1u64, true, mut best_d, mut best_dx, mut best_dy)
+            }
+            if cx + 1u64 < w && cy + 1u64 < h {
+                consider_dir(g, distances, cx, cy, cx + 1u64, cy + 1u64, true, mut best_d, mut best_dx, mut best_dy)
+            }
+        }
+        dir_x[i] = best_dx
+        dir_y[i] = best_dy
+    }
+
+    .Ok(FlowField {
+        width: w,
+        height: h,
+        goal: goal,
+        connectivity: connectivity,
+        distances: move distances,
+        dir_x: move dir_x,
+        dir_y: move dir_y,
+        reachable: reachable,
+    })
+}
+
+/// Returns the number of reachable cells (including the goal).
+pub fn FlowField.reachable_count(ff: FlowField) -> u64 {
+    ff.reachable
+}
+
+/// Returns the BFS hop distance from `(x, y)` to the goal, or `.None` if OOB or unreachable.
+pub fn FlowField.distance_at(ff: FlowField, x: u64, y: u64) -> Option<u64> {
+    if x >= ff.width || y >= ff.height {
+        return .None
+    }
+    let d = ff.distances[cell_idx(ff.width, x, y)]
+    if d == UNREACHABLE_DIST { .None } else { .Some(d) }
+}
+
+/// Returns the unit-step gradient `(dx, dy)` toward the goal, or `.None` if OOB or unreachable.
+pub fn FlowField.direction_at(ff: FlowField, x: u64, y: u64) -> Option<(i64, i64)> {
+    if x >= ff.width || y >= ff.height {
+        return .None
+    }
+    let idx = cell_idx(ff.width, x, y)
+    if ff.distances[idx] == UNREACHABLE_DIST {
+        return .None
+    }
+    .Some((ff.dir_x[idx], ff.dir_y[idx]))
+}
+
+/// Returns the next cell along the flow-field gradient from `c`, or `.None` if at goal/OOB/unreachable.
+pub fn FlowField.next_cell(ff: FlowField, c: Cell) -> Option<Cell> {
+    if c.x >= ff.width || c.y >= ff.height {
+        return .None
+    }
+    let idx = cell_idx(ff.width, c.x, c.y)
+    let d = ff.distances[idx]
+    if d == UNREACHABLE_DIST || d == 0u64 {
+        return .None
+    }
+    let dx = ff.dir_x[idx]
+    let dy = ff.dir_y[idx]
+    let nx = if dx > 0i64 { c.x + 1u64 } else if dx < 0i64 { c.x - 1u64 } else { c.x }
+    let ny = if dy > 0i64 { c.y + 1u64 } else if dy < 0i64 { c.y - 1u64 } else { c.y }
+    .Some(Cell { x: nx, y: ny })
+}
+
+/// Traces a shortest-hop path from `start` to `ff.goal` by following the flow gradient.
+pub fn FlowField.trace_path(ff: FlowField, start: Cell) -> Result<Option<Vec<Cell>>, GridError> {
+    if start.x >= ff.width || start.y >= ff.height {
+        return .Err(.OutOfBounds)
+    }
+    let s_idx = cell_idx(ff.width, start.x, start.y)
+    if ff.distances[s_idx] == UNREACHABLE_DIST {
+        return .Ok(.None)
+    }
+    let out: Vec<Cell> = Vec.with_capacity(ff.distances[s_idx] + 1u64)
+    let cur = start
+    out.push(cur)
+    let max_steps = ff.width * ff.height
+    let step = 0u64
+    while !Cell.eq(cur, ff.goal) && step < max_steps {
+        match ff.next_cell(cur) {
+            .Some(next) => {
+                out.push(next)
+                cur = next
+                step += 1u64
+            }
+            .None => return .Ok(.None),
+        }
+    }
+    if !Cell.eq(cur, ff.goal) {
+        return .Ok(.None)
+    }
+    .Ok(.Some(move out))
+}
+
+/// Returns a deterministic JSON summary of a `FlowField`.
+pub fn FlowField.snapshot_json(ff: FlowField) -> str {
+    let h = FNV32_OFFSET
+    h = fnv32_mix_u64(h, ff.width)
+    h = fnv32_mix_u64(h, ff.height)
+    h = fnv32_mix_u64(h, ff.goal.x)
+    h = fnv32_mix_u64(h, ff.goal.y)
+    h = fnv32_mix_u64(h, connectivity_code(ff.connectivity))
+    h = fnv32_mix_u64(h, ff.reachable)
+    let total = ff.width * ff.height
+    for i in 0u64..total {
+        h = fnv32_mix_u64(h, ff.distances[i])
+    }
+
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"width\":")
+    out.push_u64(ff.width)
+    out.push_str(",\"height\":")
+    out.push_u64(ff.height)
+    out.push_str(",\"goal_x\":")
+    out.push_u64(ff.goal.x)
+    out.push_str(",\"goal_y\":")
+    out.push_u64(ff.goal.y)
+    out.push_str(",\"connectivity\":\"")
+    out.push_str(connectivity_name(ff.connectivity))
+    out.push_str("\",\"reachable\":")
+    out.push_u64(ff.reachable)
+    out.push_str(",\"hash\":\"")
+    push_u32_hex(mut out, h)
+    out.push_str("\"}")
+    bytes_to_str_safe(out)
+}

@@ -1,0 +1,1467 @@
+namespace bm_pid_mpc
+
+/// Minimum allowed innovation variance before raising `SingularInnovation`.
+pub const MIN_INNOVATION_VAR: f64 = 1.0e-12f64
+/// Maximum supported receding-horizon length for `Mpc1D`.
+pub const MAX_MPC_HORIZON: u64 = 64u64
+/// Maximum allowed RK4 substeps per `SecondOrderPlant.step` call.
+pub const MAX_PLANT_SUBSTEPS: u64 = 256u64
+
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_LOWER_E: u8 = 101u8
+priv const PSD_TOL: f64 = 1.0e-12f64
+priv const DYKSTRA_SWEEPS: u64 = 16u64
+priv const ARMIJO_STEPS: u64 = 24u64
+
+/// Errors returned by PID, plant, Kalman filter, and MPC operations.
+@derive(Copy, Eq, Show)
+pub enum ControlError {
+    InvalidDt,
+    NonFiniteInput,
+    NegativeGain,
+    NegativeCovariance,
+    InvertedBounds,
+    SingularInnovation,
+    InvalidParameter,
+    EmptySeries,
+}
+
+/// Returns a stable lowercase string identifier for `err`.
+pub fn ControlError.as_str(err: ControlError) -> str {
+    match err {
+        .InvalidDt => "invalid_dt",
+        .NonFiniteInput => "non_finite_input",
+        .NegativeGain => "negative_gain",
+        .NegativeCovariance => "negative_covariance",
+        .InvertedBounds => "inverted_bounds",
+        .SingularInnovation => "singular_innovation",
+        .InvalidParameter => "invalid_parameter",
+        .EmptySeries => "empty_series",
+    }
+}
+
+priv fn require_finite(v: f64) -> Result<f64, ControlError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFiniteInput)
+    }
+    .Ok(v)
+}
+
+priv fn require_dt(dt: f64) -> Result<f64, ControlError> {
+    if !std.f64.is_finite(dt) {
+        return .Err(.NonFiniteInput)
+    }
+    if dt <= 0.0f64 {
+        return .Err(.InvalidDt)
+    }
+    .Ok(dt)
+}
+
+priv fn require_nonneg_gain(v: f64) -> Result<f64, ControlError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFiniteInput)
+    }
+    if v < 0.0f64 {
+        return .Err(.NegativeGain)
+    }
+    .Ok(v)
+}
+
+priv fn require_nonneg_cov(v: f64) -> Result<f64, ControlError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFiniteInput)
+    }
+    if v < 0.0f64 {
+        return .Err(.NegativeCovariance)
+    }
+    .Ok(v)
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a >= b { a } else { b }
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a <= b { a } else { b }
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(B_MINUS)
+        let mag = (0i64 - v).to_u64()
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let last_nonzero = 0u64
+    let tmp = frac
+    for idx in 0u64..places {
+        if (tmp % 10u64) != 0u64 {
+            last_nonzero = places - idx
+            break
+        }
+        tmp /= 10u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+}
+
+priv fn push_f64_fmt(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax == 0.0f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    if ax >= 1.0e9f64 || ax < 1.0e-6f64 {
+        let exp = 0i64
+        let mant = ax
+        while mant >= 10.0f64 && exp < 310i64 {
+            mant /= 10.0f64
+            exp += 1i64
+        }
+        while mant < 1.0f64 && exp > -325i64 {
+            mant *= 10.0f64
+            exp -= 1i64
+        }
+        let scaled = std.f64.round(mant * 1.0e6f64).to_u64()
+        let whole = scaled / 1000000u64
+        let frac = scaled % 1000000u64
+        if whole >= 10u64 {
+            whole = 1u64
+            frac = 0u64
+            exp += 1i64
+        }
+        out.push_u64(whole)
+        push_fixed_digits(mut out, frac, 6u64)
+        out.push_byte(B_LOWER_E)
+        push_i64_dec(mut out, exp)
+        return
+    }
+    let scaled = std.f64.round(ax * 1.0e6f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    push_fixed_digits(mut out, frac, 6u64)
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, b: bool) {
+    if b {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn bytes_to_str_safe(out: std.bytes.Bytes) -> str {
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+/// Configuration for a PID controller with derivative-on-measurement filtering
+/// and back-calculation plus clamping anti-windup.
+pub struct PidConfig {
+    pub kp: f64,
+    pub ki: f64,
+    pub kd: f64,
+    pub deriv_tau: f64,
+    pub back_calc_gain: f64,
+    pub u_min: f64,
+    pub u_max: f64,
+    pub i_min: f64,
+    pub i_max: f64,
+}
+
+/// Validates every gain, filter time constant, and clamp bound in `cfg`.
+pub fn PidConfig.validate(cfg: PidConfig) -> Result<(), ControlError> {
+    let _ = require_nonneg_gain(cfg.kp)?
+    let _ = require_nonneg_gain(cfg.ki)?
+    let _ = require_nonneg_gain(cfg.kd)?
+    let _ = require_nonneg_gain(cfg.deriv_tau)?
+    let _ = require_nonneg_gain(cfg.back_calc_gain)?
+    let u_lo = require_finite(cfg.u_min)?
+    let u_hi = require_finite(cfg.u_max)?
+    if u_lo > u_hi {
+        return .Err(.InvertedBounds)
+    }
+    let i_lo = require_finite(cfg.i_min)?
+    let i_hi = require_finite(cfg.i_max)?
+    if i_lo > i_hi {
+        return .Err(.InvertedBounds)
+    }
+    .Ok(())
+}
+
+/// Constructs a validated `PidConfig`.
+pub fn PidConfig.new(
+    kp: f64,
+    ki: f64,
+    kd: f64,
+    deriv_tau: f64,
+    back_calc_gain: f64,
+    u_min: f64,
+    u_max: f64,
+    i_min: f64,
+    i_max: f64
+) -> Result<PidConfig, ControlError> {
+    let cfg = PidConfig {
+        kp: kp,
+        ki: ki,
+        kd: kd,
+        deriv_tau: deriv_tau,
+        back_calc_gain: back_calc_gain,
+        u_min: u_min,
+        u_max: u_max,
+        i_min: i_min,
+        i_max: i_max,
+    }
+    cfg.validate()?
+    .Ok(cfg)
+}
+
+/// Serializes `cfg` as a deterministic JSON object.
+pub fn PidConfig.snapshot_json(cfg: PidConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"kp\":")
+    push_f64_fmt(mut out, cfg.kp)
+    out.push_str(",\"ki\":")
+    push_f64_fmt(mut out, cfg.ki)
+    out.push_str(",\"kd\":")
+    push_f64_fmt(mut out, cfg.kd)
+    out.push_str(",\"deriv_tau\":")
+    push_f64_fmt(mut out, cfg.deriv_tau)
+    out.push_str(",\"back_calc_gain\":")
+    push_f64_fmt(mut out, cfg.back_calc_gain)
+    out.push_str(",\"u_min\":")
+    push_f64_fmt(mut out, cfg.u_min)
+    out.push_str(",\"u_max\":")
+    push_f64_fmt(mut out, cfg.u_max)
+    out.push_str(",\"i_min\":")
+    push_f64_fmt(mut out, cfg.i_min)
+    out.push_str(",\"i_max\":")
+    push_f64_fmt(mut out, cfg.i_max)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+/// Mutable runtime state for a PID controller.
+@derive(Copy)
+pub struct PidState {
+    pub integral: f64,
+    pub prev_measurement: f64,
+    pub filtered_deriv: f64,
+    pub last_output: f64,
+    pub last_error: f64,
+    pub saturated: bool,
+    pub initialized: bool,
+    pub step_count: u64,
+}
+
+/// Detailed output returned by `PidState.step`.
+@derive(Copy)
+pub struct PidStepOutput {
+    pub output: f64,
+    pub unsat_output: f64,
+    pub p_term: f64,
+    pub i_term: f64,
+    pub d_term: f64,
+    pub error: f64,
+    pub saturated: bool,
+}
+
+/// Creates a zero-initialized `PidState`.
+pub fn PidState.new() -> PidState {
+    PidState {
+        integral: 0.0f64,
+        prev_measurement: 0.0f64,
+        filtered_deriv: 0.0f64,
+        last_output: 0.0f64,
+        last_error: 0.0f64,
+        saturated: false,
+        initialized: false,
+        step_count: 0u64,
+    }
+}
+
+/// Clears all controller memory back to its initial state.
+pub fn PidState.reset(mut s: PidState) {
+    s.integral = 0.0f64
+    s.prev_measurement = 0.0f64
+    s.filtered_deriv = 0.0f64
+    s.last_output = 0.0f64
+    s.last_error = 0.0f64
+    s.saturated = false
+    s.initialized = false
+    s.step_count = 0u64
+}
+
+/// Performs a bumpless reset so the next step at `(setpoint, measurement)` holds
+/// `current_output` (clamped to `[u_min, u_max]` with integral clamped to `[i_min, i_max]`).
+pub fn PidState.reset_bumpless(
+    mut s: PidState,
+    cfg: PidConfig,
+    setpoint: f64,
+    measurement: f64,
+    current_output: f64
+) -> Result<(), ControlError> {
+    cfg.validate()?
+    let sp = require_finite(setpoint)?
+    let y = require_finite(measurement)?
+    let u0 = require_finite(current_output)?
+    let err = require_finite(sp - y)?
+    let p_term = require_finite(cfg.kp * err)?
+    let u_clamped = clamp_f64(u0, cfg.u_min, cfg.u_max)
+    let i_new = clamp_f64(require_finite(u_clamped - p_term)?, cfg.i_min, cfg.i_max)
+    s.integral = i_new
+    s.prev_measurement = y
+    s.filtered_deriv = 0.0f64
+    s.last_output = u_clamped
+    s.last_error = err
+    s.saturated = u_clamped != u0
+    s.initialized = true
+    .Ok(())
+}
+
+/// Advances the PID controller by `dt` seconds using derivative-on-measurement,
+/// first-order low-pass derivative filtering, output saturation, and
+/// back-calculation plus clamping anti-windup.
+pub fn PidState.step(
+    mut s: PidState,
+    cfg: PidConfig,
+    setpoint: f64,
+    measurement: f64,
+    dt: f64
+) -> Result<PidStepOutput, ControlError> {
+    cfg.validate()?
+    let sp = require_finite(setpoint)?
+    let y = require_finite(measurement)?
+    let h = require_dt(dt)?
+
+    let err = require_finite(sp - y)?
+    let p_term = require_finite(cfg.kp * err)?
+
+    let next_deriv = if !s.initialized {
+        0.0f64
+    } else {
+        let raw_dm = require_finite((s.prev_measurement - y) / h)?
+        if cfg.deriv_tau > 0.0f64 {
+            let alpha = h / (cfg.deriv_tau + h)
+            require_finite(s.filtered_deriv + alpha * (raw_dm - s.filtered_deriv))?
+        } else {
+            raw_dm
+        }
+    }
+    let d_term = require_finite(cfg.kd * next_deriv)?
+
+    let i_cand = clamp_f64(
+        require_finite(s.integral + cfg.ki * err * h)?,
+        cfg.i_min,
+        cfg.i_max
+    )
+    let u_unsat = require_finite(p_term + i_cand + d_term)?
+    let u_sat = clamp_f64(u_unsat, cfg.u_min, cfg.u_max)
+    let is_sat = u_sat != u_unsat
+    let aw = require_finite(cfg.back_calc_gain * (u_sat - u_unsat) * h)?
+    let i_next = clamp_f64(require_finite(i_cand + aw)?, cfg.i_min, cfg.i_max)
+
+    s.integral = i_next
+    s.prev_measurement = y
+    s.filtered_deriv = next_deriv
+    s.last_output = u_sat
+    s.last_error = err
+    s.saturated = is_sat
+    s.initialized = true
+    s.step_count += 1u64
+
+    .Ok(PidStepOutput {
+        output: u_sat,
+        unsat_output: u_unsat,
+        p_term: p_term,
+        i_term: i_cand,
+        d_term: d_term,
+        error: err,
+        saturated: is_sat,
+    })
+}
+
+/// Serializes `s` as a deterministic JSON object.
+pub fn PidState.snapshot_json(s: PidState) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"integral\":")
+    push_f64_fmt(mut out, s.integral)
+    out.push_str(",\"prev_measurement\":")
+    push_f64_fmt(mut out, s.prev_measurement)
+    out.push_str(",\"filtered_deriv\":")
+    push_f64_fmt(mut out, s.filtered_deriv)
+    out.push_str(",\"last_output\":")
+    push_f64_fmt(mut out, s.last_output)
+    out.push_str(",\"last_error\":")
+    push_f64_fmt(mut out, s.last_error)
+    out.push_str(",\"saturated\":")
+    push_bool(mut out, s.saturated)
+    out.push_str(",\"initialized\":")
+    push_bool(mut out, s.initialized)
+    out.push_str(",\"step_count\":")
+    out.push_u64(s.step_count)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+/// First-order linear lag plant `tau * dy/dt + y = gain * u` using exact ZOH discretization.
+@derive(Copy)
+pub struct FirstOrderPlant {
+    pub gain: f64,
+    pub tau: f64,
+    pub y: f64,
+}
+
+/// Constructs a validated `FirstOrderPlant`.
+pub fn FirstOrderPlant.new(gain: f64, tau: f64, y0: f64) -> Result<FirstOrderPlant, ControlError> {
+    let g = require_finite(gain)?
+    let t = require_finite(tau)?
+    if t <= 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    let y = require_finite(y0)?
+    .Ok(FirstOrderPlant { gain: g, tau: t, y: y })
+}
+
+/// Advances the first-order plant by `dt` seconds under constant input `u`.
+pub fn FirstOrderPlant.step(mut p: FirstOrderPlant, u: f64, dt: f64) -> Result<f64, ControlError> {
+    let uv = require_finite(u)?
+    let h = require_dt(dt)?
+    if !std.f64.is_finite(p.tau) || p.tau <= 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    let _ = require_finite(p.gain)?
+    let _ = require_finite(p.y)?
+    let decay = std.f64.exp((0.0f64 - h) / p.tau)
+    let next_y = require_finite(decay * p.y + p.gain * (1.0f64 - decay) * uv)?
+    p.y = next_y
+    .Ok(next_y)
+}
+
+/// Serializes `p` as a deterministic JSON object.
+pub fn FirstOrderPlant.snapshot_json(p: FirstOrderPlant) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    out.push_str("{\"gain\":")
+    push_f64_fmt(mut out, p.gain)
+    out.push_str(",\"tau\":")
+    push_f64_fmt(mut out, p.tau)
+    out.push_str(",\"y\":")
+    push_f64_fmt(mut out, p.y)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+/// Second-order linear plant `y'' + 2*zeta*omega_n*y' + omega_n^2*y = gain*omega_n^2*u`
+/// integrated with sub-stepped RK4.
+@derive(Copy)
+pub struct SecondOrderPlant {
+    pub gain: f64,
+    pub omega_n: f64,
+    pub zeta: f64,
+    pub y: f64,
+    pub v: f64,
+}
+
+/// Constructs a validated `SecondOrderPlant`.
+pub fn SecondOrderPlant.new(
+    gain: f64,
+    omega_n: f64,
+    zeta: f64,
+    y0: f64,
+    v0: f64
+) -> Result<SecondOrderPlant, ControlError> {
+    let g = require_finite(gain)?
+    let wn = require_finite(omega_n)?
+    if wn <= 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    let z = require_finite(zeta)?
+    if z < 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    let y = require_finite(y0)?
+    let v = require_finite(v0)?
+    .Ok(SecondOrderPlant { gain: g, omega_n: wn, zeta: z, y: y, v: v })
+}
+
+priv fn second_order_accel(gain: f64, wn2: f64, two_z_wn: f64, y: f64, v: f64, u: f64) -> f64 {
+    wn2 * (gain * u - y) - two_z_wn * v
+}
+
+/// Advances the second-order plant by `dt` seconds under constant input `u`.
+pub fn SecondOrderPlant.step(mut p: SecondOrderPlant, u: f64, dt: f64) -> Result<f64, ControlError> {
+    let uv = require_finite(u)?
+    let h_total = require_dt(dt)?
+    if !std.f64.is_finite(p.omega_n) || p.omega_n <= 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    if !std.f64.is_finite(p.zeta) || p.zeta < 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    let _ = require_finite(p.gain)?
+    let _ = require_finite(p.y)?
+    let _ = require_finite(p.v)?
+
+    let ratio = p.omega_n * h_total / 0.1f64
+    let substeps = if !std.f64.is_finite(ratio) || ratio >= MAX_PLANT_SUBSTEPS.to_f64() {
+        MAX_PLANT_SUBSTEPS
+    } else {
+        let ceil_n = ratio.to_u64() + 1u64
+        if ceil_n < 1u64 { 1u64 } else { ceil_n }
+    }
+    let h = h_total / substeps.to_f64()
+    let wn2 = require_finite(p.omega_n * p.omega_n)?
+    let two_z_wn = require_finite(2.0f64 * p.zeta * p.omega_n)?
+    let y = p.y
+    let v = p.v
+    for _i in 0u64..substeps {
+        let k1y = v
+        let k1v = second_order_accel(p.gain, wn2, two_z_wn, y, v, uv)
+        let k2y = v + 0.5f64 * h * k1v
+        let k2v = second_order_accel(p.gain, wn2, two_z_wn, y + 0.5f64 * h * k1y, v + 0.5f64 * h * k1v, uv)
+        let k3y = v + 0.5f64 * h * k2v
+        let k3v = second_order_accel(p.gain, wn2, two_z_wn, y + 0.5f64 * h * k2y, v + 0.5f64 * h * k2v, uv)
+        let k4y = v + h * k3v
+        let k4v = second_order_accel(p.gain, wn2, two_z_wn, y + h * k3y, v + h * k3v, uv)
+        y = require_finite(y + (h / 6.0f64) * (k1y + 2.0f64 * k2y + 2.0f64 * k3y + k4y))?
+        v = require_finite(v + (h / 6.0f64) * (k1v + 2.0f64 * k2v + 2.0f64 * k3v + k4v))?
+    }
+    p.y = y
+    p.v = v
+    .Ok(y)
+}
+
+/// Serializes `p` as a deterministic JSON object.
+pub fn SecondOrderPlant.snapshot_json(p: SecondOrderPlant) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"gain\":")
+    push_f64_fmt(mut out, p.gain)
+    out.push_str(",\"omega_n\":")
+    push_f64_fmt(mut out, p.omega_n)
+    out.push_str(",\"zeta\":")
+    push_f64_fmt(mut out, p.zeta)
+    out.push_str(",\"y\":")
+    push_f64_fmt(mut out, p.y)
+    out.push_str(",\"v\":")
+    push_f64_fmt(mut out, p.v)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+/// Classical time-domain step-response quality metrics.
+@derive(Copy)
+pub struct StepMetrics {
+    pub setpoint: f64,
+    pub final_value: f64,
+    pub peak_value: f64,
+    pub overshoot_pct: f64,
+    pub steady_state_error: f64,
+    pub settling_time: f64,
+    pub rise_time: f64,
+    pub settled: bool,
+}
+
+/// Computes overshoot, steady-state error, settling time, and 10%-90% rise time
+/// for a uniformly sampled response trace starting at `t = 0`.
+pub fn compute_step_metrics(
+    samples: Vec<f64>,
+    setpoint: f64,
+    dt: f64,
+    settle_band_frac: f64
+) -> Result<StepMetrics, ControlError> {
+    let sp = require_finite(setpoint)?
+    let h = require_dt(dt)?
+    let band_frac = require_finite(settle_band_frac)?
+    if band_frac <= 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    let n = samples.len()
+    if n == 0u64 {
+        return .Err(.EmptySeries)
+    }
+    for i in 0u64..n {
+        let _ = require_finite(samples[i])?
+    }
+    let y0 = samples[0u64]
+    let y_final = samples[n - 1u64]
+    let delta = sp - y0
+    let step_mag = std.f64.abs(delta)
+    let dir = if delta >= 0.0f64 { 1.0f64 } else { -1.0f64 }
+
+    let peak_val = y0
+    let max_progress = 0.0f64
+    for i in 0u64..n {
+        let prog = (samples[i] - y0) * dir
+        if prog > max_progress {
+            max_progress = prog
+            peak_val = samples[i]
+        }
+    }
+    let overshoot_pct = if step_mag > 1.0e-12f64 && max_progress > step_mag {
+        ((max_progress - step_mag) / step_mag) * 100.0f64
+    } else {
+        0.0f64
+    }
+
+    let ss_err = sp - y_final
+    let band = if step_mag > 1.0e-12f64 {
+        step_mag * band_frac
+    } else {
+        band_frac
+    }
+    let last_outside = n
+    for i in 0u64..n {
+        if std.f64.abs(samples[i] - sp) > band {
+            last_outside = i
+        }
+    }
+    let settled = last_outside != (n - 1u64)
+    let settling_time = if last_outside == n {
+        0.0f64
+    } else if !settled {
+        (n - 1u64).to_f64() * h
+    } else {
+        (last_outside + 1u64).to_f64() * h
+    }
+
+    let t10 = 0.0f64
+    let t90 = 0.0f64
+    let got10 = false
+    let got90 = false
+    if step_mag > 1.0e-12f64 {
+        let target10 = 0.1f64 * step_mag
+        let target90 = 0.9f64 * step_mag
+        for i in 0u64..n {
+            let prog = (samples[i] - y0) * dir
+            if !got10 && prog >= target10 {
+                t10 = i.to_f64() * h
+                got10 = true
+            }
+            if !got90 && prog >= target90 {
+                t90 = i.to_f64() * h
+                got90 = true
+            }
+        }
+    }
+    let rise_time = if got10 && got90 && t90 >= t10 { t90 - t10 } else { 0.0f64 }
+
+    .Ok(StepMetrics {
+        setpoint: sp,
+        final_value: y_final,
+        peak_value: peak_val,
+        overshoot_pct: overshoot_pct,
+        steady_state_error: ss_err,
+        settling_time: settling_time,
+        rise_time: rise_time,
+        settled: settled,
+    })
+}
+
+/// Serializes `m` as a deterministic JSON object.
+pub fn StepMetrics.snapshot_json(m: StepMetrics) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"setpoint\":")
+    push_f64_fmt(mut out, m.setpoint)
+    out.push_str(",\"final_value\":")
+    push_f64_fmt(mut out, m.final_value)
+    out.push_str(",\"peak_value\":")
+    push_f64_fmt(mut out, m.peak_value)
+    out.push_str(",\"overshoot_pct\":")
+    push_f64_fmt(mut out, m.overshoot_pct)
+    out.push_str(",\"steady_state_error\":")
+    push_f64_fmt(mut out, m.steady_state_error)
+    out.push_str(",\"settling_time\":")
+    push_f64_fmt(mut out, m.settling_time)
+    out.push_str(",\"rise_time\":")
+    push_f64_fmt(mut out, m.rise_time)
+    out.push_str(",\"settled\":")
+    push_bool(mut out, m.settled)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+/// Runs a closed-loop PID step simulation against a `FirstOrderPlant`, returning
+/// `steps + 1` output samples including `plant.y` at `t = 0`.
+pub fn simulate_pid_first_order(
+    cfg: PidConfig,
+    plant: FirstOrderPlant,
+    setpoint: f64,
+    dt: f64,
+    steps: u64
+) -> Result<Vec<f64>, ControlError> {
+    cfg.validate()?
+    let sp = require_finite(setpoint)?
+    let h = require_dt(dt)?
+    let p = plant
+    let ctrl = PidState.new()
+    let trace: Vec<f64> = []
+    trace.push(require_finite(p.y)?)
+    for _i in 0u64..steps {
+        let out = ctrl.step(cfg, sp, p.y, h)?
+        let y_next = p.step(out.output, h)?
+        trace.push(y_next)
+    }
+    .Ok(trace)
+}
+
+/// Runs a closed-loop PID step simulation against a `SecondOrderPlant`, returning
+/// `steps + 1` output samples including `plant.y` at `t = 0`.
+pub fn simulate_pid_second_order(
+    cfg: PidConfig,
+    plant: SecondOrderPlant,
+    setpoint: f64,
+    dt: f64,
+    steps: u64
+) -> Result<Vec<f64>, ControlError> {
+    cfg.validate()?
+    let sp = require_finite(setpoint)?
+    let h = require_dt(dt)?
+    let p = plant
+    let ctrl = PidState.new()
+    let trace: Vec<f64> = []
+    trace.push(require_finite(p.y)?)
+    for _i in 0u64..steps {
+        let out = ctrl.step(cfg, sp, p.y, h)?
+        let y_next = p.step(out.output, h)?
+        trace.push(y_next)
+    }
+    .Ok(trace)
+}
+
+/// Scalar 1D Kalman filter with Joseph-form covariance updates.
+@derive(Copy)
+pub struct Kalman1D {
+    pub x: f64,
+    pub p: f64,
+    pub q: f64,
+    pub r: f64,
+    pub last_innovation: f64,
+    pub last_gain: f64,
+    pub last_s: f64,
+    pub update_count: u64,
+}
+
+/// Result returned by `Kalman1D.update`.
+@derive(Copy)
+pub struct KalmanUpdate1D {
+    pub x: f64,
+    pub p: f64,
+    pub innovation: f64,
+    pub innovation_var: f64,
+    pub gain: f64,
+}
+
+/// Constructs a validated `Kalman1D` filter.
+pub fn Kalman1D.new(x0: f64, p0: f64, q: f64, r: f64) -> Result<Kalman1D, ControlError> {
+    let x = require_finite(x0)?
+    let p = require_nonneg_cov(p0)?
+    let qv = require_nonneg_cov(q)?
+    let rv = require_nonneg_cov(r)?
+    .Ok(Kalman1D {
+        x: x,
+        p: p,
+        q: qv,
+        r: rv,
+        last_innovation: 0.0f64,
+        last_gain: 0.0f64,
+        last_s: 0.0f64,
+        update_count: 0u64,
+    })
+}
+
+/// Predicts forward by `dt` seconds with rate control input `u`.
+pub fn Kalman1D.predict(mut kf: Kalman1D, u: f64, dt: f64) -> Result<f64, ControlError> {
+    let uv = require_finite(u)?
+    let h = require_dt(dt)?
+    let _ = require_nonneg_cov(kf.q)?
+    let _ = require_nonneg_cov(kf.p)?
+    let next_x = require_finite(kf.x + uv * h)?
+    let next_p = require_nonneg_cov(kf.p + kf.q * h)?
+    kf.x = next_x
+    kf.p = next_p
+    .Ok(next_x)
+}
+
+/// Assimilates scalar measurement `z` using the numerically stable Joseph-form
+/// covariance update `P = (1 - K)^2 * P + K^2 * R`.
+pub fn Kalman1D.update(mut kf: Kalman1D, z: f64) -> Result<KalmanUpdate1D, ControlError> {
+    let zv = require_finite(z)?
+    let p = require_nonneg_cov(kf.p)?
+    let r = require_nonneg_cov(kf.r)?
+    let innov = require_finite(zv - kf.x)?
+    let s = p + r
+    if !std.f64.is_finite(s) || s <= MIN_INNOVATION_VAR {
+        return .Err(.SingularInnovation)
+    }
+    let k = require_finite(p / s)?
+    let next_x = require_finite(kf.x + k * innov)?
+    let omk = 1.0f64 - k
+    let p_raw = require_finite(omk * p * omk + k * r * k)?
+    let next_p = if p_raw < 0.0f64 { 0.0f64 } else { p_raw }
+
+    kf.x = next_x
+    kf.p = next_p
+    kf.last_innovation = innov
+    kf.last_gain = k
+    kf.last_s = s
+    kf.update_count += 1u64
+
+    .Ok(KalmanUpdate1D {
+        x: next_x,
+        p: next_p,
+        innovation: innov,
+        innovation_var: s,
+        gain: k,
+    })
+}
+
+/// Serializes `kf` as a deterministic JSON object.
+pub fn Kalman1D.snapshot_json(kf: Kalman1D) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"x\":")
+    push_f64_fmt(mut out, kf.x)
+    out.push_str(",\"p\":")
+    push_f64_fmt(mut out, kf.p)
+    out.push_str(",\"q\":")
+    push_f64_fmt(mut out, kf.q)
+    out.push_str(",\"r\":")
+    push_f64_fmt(mut out, kf.r)
+    out.push_str(",\"last_innovation\":")
+    push_f64_fmt(mut out, kf.last_innovation)
+    out.push_str(",\"last_gain\":")
+    push_f64_fmt(mut out, kf.last_gain)
+    out.push_str(",\"last_s\":")
+    push_f64_fmt(mut out, kf.last_s)
+    out.push_str(",\"update_count\":")
+    out.push_u64(kf.update_count)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+/// Constant-velocity 2D Kalman filter over state `[pos, vel]` observing `pos`
+/// with symmetric Joseph-form covariance updates.
+pub struct Kalman2D {
+    pub pos: f64,
+    pub vel: f64,
+    pub p00: f64,
+    pub p01: f64,
+    pub p11: f64,
+    pub q_accel: f64,
+    pub r_meas: f64,
+    pub last_innovation: f64,
+    pub last_k0: f64,
+    pub last_k1: f64,
+    pub last_s: f64,
+    pub update_count: u64,
+}
+
+/// Result returned by `Kalman2D.update`.
+pub struct KalmanUpdate2D {
+    pub pos: f64,
+    pub vel: f64,
+    pub innovation: f64,
+    pub innovation_var: f64,
+    pub k0: f64,
+    pub k1: f64,
+    pub p00: f64,
+    pub p01: f64,
+    pub p11: f64,
+}
+
+priv fn validate_cov_2x2(p00: f64, p01: f64, p11: f64) -> Result<(), ControlError> {
+    let _ = require_nonneg_cov(p00)?
+    let _ = require_finite(p01)?
+    let _ = require_nonneg_cov(p11)?
+    let det = require_finite(p00 * p11 - p01 * p01)?
+    if det < (0.0f64 - PSD_TOL) {
+        return .Err(.NegativeCovariance)
+    }
+    .Ok(())
+}
+
+/// Constructs a validated constant-velocity `Kalman2D` filter.
+pub fn Kalman2D.new(
+    pos0: f64,
+    vel0: f64,
+    p00: f64,
+    p01: f64,
+    p11: f64,
+    q_accel: f64,
+    r_meas: f64
+) -> Result<Kalman2D, ControlError> {
+    let pos = require_finite(pos0)?
+    let vel = require_finite(vel0)?
+    validate_cov_2x2(p00, p01, p11)?
+    let q = require_nonneg_cov(q_accel)?
+    let r = require_nonneg_cov(r_meas)?
+    .Ok(Kalman2D {
+        pos: pos,
+        vel: vel,
+        p00: p00,
+        p01: p01,
+        p11: p11,
+        q_accel: q,
+        r_meas: r,
+        last_innovation: 0.0f64,
+        last_k0: 0.0f64,
+        last_k1: 0.0f64,
+        last_s: 0.0f64,
+        update_count: 0u64,
+    })
+}
+
+/// Predicts `[pos, vel]` and covariance forward by `dt` seconds under optional
+/// acceleration input `accel` using a discrete white-noise acceleration model.
+pub fn Kalman2D.predict(mut kf: Kalman2D, accel: f64, dt: f64) -> Result<(), ControlError> {
+    let a = require_finite(accel)?
+    let h = require_dt(dt)?
+    validate_cov_2x2(kf.p00, kf.p01, kf.p11)?
+    let q = require_nonneg_cov(kf.q_accel)?
+
+    let h2 = h * h
+    let h3 = h2 * h
+    let h4 = h2 * h2
+    let next_pos = require_finite(kf.pos + kf.vel * h + 0.5f64 * a * h2)?
+    let next_vel = require_finite(kf.vel + a * h)?
+
+    let q00 = 0.25f64 * h4 * q
+    let q01 = 0.5f64 * h3 * q
+    let q11 = h2 * q
+
+    let np00 = require_finite(kf.p00 + 2.0f64 * h * kf.p01 + h2 * kf.p11 + q00)?
+    let np01 = require_finite(kf.p01 + h * kf.p11 + q01)?
+    let np11 = require_finite(kf.p11 + q11)?
+
+    kf.pos = next_pos
+    kf.vel = next_vel
+    kf.p00 = if np00 < 0.0f64 { 0.0f64 } else { np00 }
+    kf.p01 = np01
+    kf.p11 = if np11 < 0.0f64 { 0.0f64 } else { np11 }
+    .Ok(())
+}
+
+/// Assimilates scalar position measurement `z_pos` using the Joseph-form
+/// covariance update `P = (I - K H) P (I - K H)^T + K R K^T`.
+pub fn Kalman2D.update(mut kf: Kalman2D, z_pos: f64) -> Result<KalmanUpdate2D, ControlError> {
+    let z = require_finite(z_pos)?
+    validate_cov_2x2(kf.p00, kf.p01, kf.p11)?
+    let r = require_nonneg_cov(kf.r_meas)?
+
+    let innov = require_finite(z - kf.pos)?
+    let s = kf.p00 + r
+    if !std.f64.is_finite(s) || s <= MIN_INNOVATION_VAR {
+        return .Err(.SingularInnovation)
+    }
+    let k0 = require_finite(kf.p00 / s)?
+    let k1 = require_finite(kf.p01 / s)?
+
+    let next_pos = require_finite(kf.pos + k0 * innov)?
+    let next_vel = require_finite(kf.vel + k1 * innov)?
+
+    let a00 = 1.0f64 - k0
+    let a10 = 0.0f64 - k1
+    let raw_p00 = require_finite(a00 * a00 * kf.p00 + k0 * k0 * r)?
+    let raw_p01 = require_finite(a00 * (a10 * kf.p00 + kf.p01) + k0 * k1 * r)?
+    let raw_p11 = require_finite(a10 * (a10 * kf.p00 + 2.0f64 * kf.p01) + kf.p11 + k1 * k1 * r)?
+
+    let np00 = if raw_p00 < 0.0f64 { 0.0f64 } else { raw_p00 }
+    let np11 = if raw_p11 < 0.0f64 { 0.0f64 } else { raw_p11 }
+
+    kf.pos = next_pos
+    kf.vel = next_vel
+    kf.p00 = np00
+    kf.p01 = raw_p01
+    kf.p11 = np11
+    kf.last_innovation = innov
+    kf.last_k0 = k0
+    kf.last_k1 = k1
+    kf.last_s = s
+    kf.update_count += 1u64
+
+    .Ok(KalmanUpdate2D {
+        pos: next_pos,
+        vel: next_vel,
+        innovation: innov,
+        innovation_var: s,
+        k0: k0,
+        k1: k1,
+        p00: np00,
+        p01: raw_p01,
+        p11: np11,
+    })
+}
+
+/// Serializes `kf` as a deterministic JSON object.
+pub fn Kalman2D.snapshot_json(kf: Kalman2D) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"pos\":")
+    push_f64_fmt(mut out, kf.pos)
+    out.push_str(",\"vel\":")
+    push_f64_fmt(mut out, kf.vel)
+    out.push_str(",\"p00\":")
+    push_f64_fmt(mut out, kf.p00)
+    out.push_str(",\"p01\":")
+    push_f64_fmt(mut out, kf.p01)
+    out.push_str(",\"p11\":")
+    push_f64_fmt(mut out, kf.p11)
+    out.push_str(",\"q_accel\":")
+    push_f64_fmt(mut out, kf.q_accel)
+    out.push_str(",\"r_meas\":")
+    push_f64_fmt(mut out, kf.r_meas)
+    out.push_str(",\"last_innovation\":")
+    push_f64_fmt(mut out, kf.last_innovation)
+    out.push_str(",\"last_k0\":")
+    push_f64_fmt(mut out, kf.last_k0)
+    out.push_str(",\"last_k1\":")
+    push_f64_fmt(mut out, kf.last_k1)
+    out.push_str(",\"last_s\":")
+    push_f64_fmt(mut out, kf.last_s)
+    out.push_str(",\"update_count\":")
+    out.push_u64(kf.update_count)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+/// Finite-horizon 1D linear MPC-lite controller for `x_{k+1} = a * x_k + b * u_k`
+/// subject to `|u_k| <= u_max` and slew rate `|u_k - u_{k-1}| <= du_max`.
+pub struct Mpc1D {
+    pub a: f64,
+    pub b: f64,
+    pub horizon: u64,
+    pub q_err: f64,
+    pub q_term: f64,
+    pub r_u: f64,
+    pub r_du: f64,
+    pub u_max: f64,
+    pub du_max: f64,
+    pub max_iters: u64,
+    pub step_size: f64,
+    pub tolerance: f64,
+}
+
+/// Solution returned by `Mpc1D.solve_constant` or `Mpc1D.solve_trajectory`.
+pub struct MpcResult {
+    pub u0: f64,
+    pub u_seq: Vec<f64>,
+    pub x_pred: Vec<f64>,
+    pub cost: f64,
+    pub initial_cost: f64,
+    pub iterations: u64,
+    pub converged: bool,
+}
+
+/// Validates all parameters and bounds of `mpc`.
+pub fn Mpc1D.validate(mpc: Mpc1D) -> Result<(), ControlError> {
+    let _ = require_finite(mpc.a)?
+    let _ = require_finite(mpc.b)?
+    if mpc.horizon == 0u64 || mpc.horizon > MAX_MPC_HORIZON {
+        return .Err(.InvalidParameter)
+    }
+    let _ = require_nonneg_gain(mpc.q_err)?
+    let _ = require_nonneg_gain(mpc.q_term)?
+    let _ = require_nonneg_gain(mpc.r_u)?
+    let _ = require_nonneg_gain(mpc.r_du)?
+    let u_m = require_finite(mpc.u_max)?
+    if u_m < 0.0f64 {
+        return .Err(.InvertedBounds)
+    }
+    let du_m = require_finite(mpc.du_max)?
+    if du_m < 0.0f64 {
+        return .Err(.InvertedBounds)
+    }
+    if mpc.max_iters == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    let ss = require_finite(mpc.step_size)?
+    if ss <= 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    let tol = require_finite(mpc.tolerance)?
+    if tol < 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(())
+}
+
+/// Constructs a validated `Mpc1D` controller.
+pub fn Mpc1D.new(
+    a: f64,
+    b: f64,
+    horizon: u64,
+    q_err: f64,
+    q_term: f64,
+    r_u: f64,
+    r_du: f64,
+    u_max: f64,
+    du_max: f64,
+    max_iters: u64,
+    step_size: f64,
+    tolerance: f64
+) -> Result<Mpc1D, ControlError> {
+    let mpc = Mpc1D {
+        a: a,
+        b: b,
+        horizon: horizon,
+        q_err: q_err,
+        q_term: q_term,
+        r_u: r_u,
+        r_du: r_du,
+        u_max: u_max,
+        du_max: du_max,
+        max_iters: max_iters,
+        step_size: step_size,
+        tolerance: tolerance,
+    }
+    mpc.validate()?
+    .Ok(mpc)
+}
+
+priv fn zeros_vec(n: u64) -> Vec<f64> {
+    let v: Vec<f64> = []
+    for _i in 0u64..n {
+        v.push(0.0f64)
+    }
+    v
+}
+
+priv fn copy_vec(src: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+/// Projects `u` onto `{ |u_k| <= u_max, |u_k - u_{k-1}| <= du_max }` using
+/// Dykstra's alternating projections followed by a strict forward feasibility clamp.
+priv fn project_controls(u: Vec<f64>, u_prev: f64, u_max: f64, du_max: f64) -> Vec<f64> {
+    let n = u.len()
+    let x = copy_vec(u)
+    let c_box = zeros_vec(n)
+    let c_slew = zeros_vec(n)
+    let lo0 = max_f64(0.0f64 - u_max, u_prev - du_max)
+    let hi0 = min_f64(u_max, u_prev + du_max)
+
+    for _sweep in 0u64..DYKSTRA_SWEEPS {
+        for k in 0u64..n {
+            let yk = x[k] + c_box[k]
+            let proj = if k == 0u64 {
+                clamp_f64(yk, lo0, hi0)
+            } else {
+                clamp_f64(yk, 0.0f64 - u_max, u_max)
+            }
+            c_box[k] = yk - proj
+            x[k] = proj
+        }
+        let s_work = zeros_vec(n)
+        for k in 0u64..n {
+            s_work[k] = x[k] + c_slew[k]
+        }
+        let s_in = copy_vec(s_work)
+        if n > 0u64 {
+            s_work[0u64] = clamp_f64(s_work[0u64], u_prev - du_max, u_prev + du_max)
+        }
+        for k in 1u64..n {
+            let d = s_work[k] - s_work[k - 1u64]
+            if d > du_max {
+                let adj = 0.5f64 * (d - du_max)
+                s_work[k - 1u64] = s_work[k - 1u64] + adj
+                s_work[k] = s_work[k] - adj
+            } else if d < (0.0f64 - du_max) {
+                let adj = 0.5f64 * ((0.0f64 - du_max) - d)
+                s_work[k - 1u64] = s_work[k - 1u64] - adj
+                s_work[k] = s_work[k] + adj
+            }
+        }
+        for k in 0u64..n {
+            c_slew[k] = s_in[k] - s_work[k]
+            x[k] = s_work[k]
+        }
+    }
+
+    let prev = u_prev
+    for k in 0u64..n {
+        let lo = max_f64(0.0f64 - u_max, prev - du_max)
+        let hi = min_f64(u_max, prev + du_max)
+        let val = clamp_f64(x[k], lo, hi)
+        x[k] = val
+        prev = val
+    }
+    x
+}
+
+priv fn rollout_and_cost(
+    mpc: Mpc1D,
+    x0: f64,
+    u_prev: f64,
+    u: Vec<f64>,
+    refs: Vec<f64>
+) -> Result<(Vec<f64>, f64), ControlError> {
+    let n = mpc.horizon
+    let x_pred: Vec<f64> = []
+    let xk = x0
+    let prev_u = u_prev
+    let cost = 0.0f64
+    for k in 0u64..n {
+        let uk = u[k]
+        let x_next = require_finite(mpc.a * xk + mpc.b * uk)?
+        x_pred.push(x_next)
+        let err = x_next - refs[k]
+        let du = uk - prev_u
+        let w = if k == (n - 1u64) { mpc.q_err + mpc.q_term } else { mpc.q_err }
+        cost = require_finite(cost + w * err * err + mpc.r_u * uk * uk + mpc.r_du * du * du)?
+        xk = x_next
+        prev_u = uk
+    }
+    .Ok((x_pred, cost))
+}
+
+priv fn mpc_gradient(
+    mpc: Mpc1D,
+    u_prev: f64,
+    u: Vec<f64>,
+    x_pred: Vec<f64>,
+    refs: Vec<f64>
+) -> Result<Vec<f64>, ControlError> {
+    let n = mpc.horizon
+    let grad = zeros_vec(n)
+    let lam = 0.0f64
+    let idx = n
+    while idx > 0u64 {
+        idx -= 1u64
+        let w = if idx == (n - 1u64) { mpc.q_err + mpc.q_term } else { mpc.q_err }
+        let err = x_pred[idx] - refs[idx]
+        let d_dx = 2.0f64 * w * err + mpc.a * lam
+        let prev_u = if idx == 0u64 { u_prev } else { u[idx - 1u64] }
+        let du_term = 2.0f64 * mpc.r_du * (u[idx] - prev_u)
+        let next_du_term = if idx + 1u64 < n {
+            2.0f64 * mpc.r_du * (u[idx + 1u64] - u[idx])
+        } else {
+            0.0f64
+        }
+        let g = require_finite(mpc.b * d_dx + 2.0f64 * mpc.r_u * u[idx] + du_term - next_du_term)?
+        grad[idx] = g
+        lam = require_finite(d_dx)?
+    }
+    .Ok(grad)
+}
+
+/// Solves the receding-horizon MPC problem for a time-varying reference slice
+/// of length `mpc.horizon`.
+pub fn Mpc1D.solve_trajectory(
+    mpc: Mpc1D,
+    x0: f64,
+    u_prev: f64,
+    refs: Vec<f64>
+) -> Result<MpcResult, ControlError> {
+    mpc.validate()?
+    let x_init = require_finite(x0)?
+    let up = require_finite(u_prev)?
+    let n = mpc.horizon
+    if refs.len() != n {
+        return .Err(.InvalidParameter)
+    }
+    for i in 0u64..n {
+        let _ = require_finite(refs[i])?
+    }
+    let lo0 = max_f64(0.0f64 - mpc.u_max, up - mpc.du_max)
+    let hi0 = min_f64(mpc.u_max, up + mpc.du_max)
+    if lo0 > hi0 {
+        return .Err(.InvertedBounds)
+    }
+
+    let seed_u: Vec<f64> = []
+    for _k in 0u64..n {
+        seed_u.push(up)
+    }
+    let u = project_controls(seed_u, up, mpc.u_max, mpc.du_max)
+    let (x_pred, cost) = rollout_and_cost(mpc, x_init, up, u, refs)?
+    let initial_cost = cost
+    let converged = false
+    let iters = 0u64
+
+    for iter in 0u64..mpc.max_iters {
+        iters = iter + 1u64
+        let grad = mpc_gradient(mpc, up, u, x_pred, refs)?
+        let alpha = mpc.step_size
+        let accepted = false
+        let best_u = copy_vec(u)
+        let best_x = copy_vec(x_pred)
+        let best_cost = cost
+        let max_step = 0.0f64
+
+        for _bt in 0u64..ARMIJO_STEPS {
+            let cand_raw: Vec<f64> = []
+            for k in 0u64..n {
+                cand_raw.push(require_finite(u[k] - alpha * grad[k])?)
+            }
+            let cand_u = project_controls(cand_raw, up, mpc.u_max, mpc.du_max)
+            let (cand_x, cand_cost) = rollout_and_cost(mpc, x_init, up, cand_u, refs)?
+            let diff_norm = 0.0f64
+            for k in 0u64..n {
+                let d = std.f64.abs(cand_u[k] - u[k])
+                if d > diff_norm {
+                    diff_norm = d
+                }
+            }
+            if cand_cost < best_cost {
+                best_u = cand_u
+                best_x = cand_x
+                best_cost = cand_cost
+                max_step = diff_norm
+                accepted = true
+                break
+            }
+            if diff_norm <= mpc.tolerance {
+                max_step = diff_norm
+                break
+            }
+            alpha *= 0.5f64
+        }
+
+        if !accepted {
+            converged = true
+            break
+        }
+        let cost_drop = cost - best_cost
+        u = best_u
+        x_pred = best_x
+        cost = best_cost
+        if max_step <= mpc.tolerance && cost_drop <= mpc.tolerance {
+            converged = true
+            break
+        }
+    }
+
+    let u0 = u[0u64]
+    .Ok(MpcResult {
+        u0: u0,
+        u_seq: u,
+        x_pred: x_pred,
+        cost: cost,
+        initial_cost: initial_cost,
+        iterations: iters,
+        converged: converged,
+    })
+}
+
+/// Solves the receding-horizon MPC problem against a constant target `ref_val`.
+pub fn Mpc1D.solve_constant(
+    mpc: Mpc1D,
+    x0: f64,
+    u_prev: f64,
+    ref_val: f64
+) -> Result<MpcResult, ControlError> {
+    mpc.validate()?
+    let rv = require_finite(ref_val)?
+    let refs: Vec<f64> = []
+    for _k in 0u64..mpc.horizon {
+        refs.push(rv)
+    }
+    mpc.solve_trajectory(x0, u_prev, refs)
+}
+
+/// Serializes `mpc` as a deterministic JSON object.
+pub fn Mpc1D.snapshot_json(mpc: Mpc1D) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"a\":")
+    push_f64_fmt(mut out, mpc.a)
+    out.push_str(",\"b\":")
+    push_f64_fmt(mut out, mpc.b)
+    out.push_str(",\"horizon\":")
+    out.push_u64(mpc.horizon)
+    out.push_str(",\"q_err\":")
+    push_f64_fmt(mut out, mpc.q_err)
+    out.push_str(",\"q_term\":")
+    push_f64_fmt(mut out, mpc.q_term)
+    out.push_str(",\"r_u\":")
+    push_f64_fmt(mut out, mpc.r_u)
+    out.push_str(",\"r_du\":")
+    push_f64_fmt(mut out, mpc.r_du)
+    out.push_str(",\"u_max\":")
+    push_f64_fmt(mut out, mpc.u_max)
+    out.push_str(",\"du_max\":")
+    push_f64_fmt(mut out, mpc.du_max)
+    out.push_str(",\"max_iters\":")
+    out.push_u64(mpc.max_iters)
+    out.push_str(",\"step_size\":")
+    push_f64_fmt(mut out, mpc.step_size)
+    out.push_str(",\"tolerance\":")
+    push_f64_fmt(mut out, mpc.tolerance)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+/// Serializes `res` as a deterministic JSON object.
+pub fn MpcResult.snapshot_json(res: MpcResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"u0\":")
+    push_f64_fmt(mut out, res.u0)
+    out.push_str(",\"cost\":")
+    push_f64_fmt(mut out, res.cost)
+    out.push_str(",\"initial_cost\":")
+    push_f64_fmt(mut out, res.initial_cost)
+    out.push_str(",\"iterations\":")
+    out.push_u64(res.iterations)
+    out.push_str(",\"converged\":")
+    push_bool(mut out, res.converged)
+    out.push_str(",\"u_seq\":[")
+    for i in 0u64..res.u_seq.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        push_f64_fmt(mut out, res.u_seq[i])
+    }
+    out.push_str("],\"x_pred\":[")
+    for i in 0u64..res.x_pred.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        push_f64_fmt(mut out, res.x_pred[i])
+    }
+    out.push_str("]}")
+    bytes_to_str_safe(out)
+}

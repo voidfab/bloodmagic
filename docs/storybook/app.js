@@ -77,6 +77,7 @@
 
   const ALL_STUDIOS = [
     { slug: "web_agent_driver", title: "Agent Driver Studio", pkg: "bm_ui_driver", desc: "AI-native @eN control console, NDJSON protocol, MCP tools and a live component inspector." },
+    { slug: "web_ai_sandbox", title: "AI Sandbox Studio", pkg: "bm_tensor_ops", desc: "F32/int8 tensor ops & RoPE, lossless byte-level BPE, IVF-Flat vector ANN & fuel-bounded BXVM v1 bytecode VM." },
     { slug: "web_atmos_cmd", title: "Atmos & Cmd Studio", pkg: "bm_sky_atmos", desc: "Rayleigh/Mie sky, 3D OBB decals, fuzzy command palette & branching undo DAG." },
     { slug: "web_avatar_voxel", title: "Avatar & Voxel GI Studio", pkg: "bm_voxel_gi", desc: "3D DDA voxel room, gaze/viseme avatar, shader graph sphere & window.__bloodmagic." },
     { slug: "web_canvas_pro", title: "Canvas Pro", pkg: "bm_canvas_pro", desc: "Infinite pan/zoom spatial canvas with SIMD frustum culling." },
@@ -111,6 +112,7 @@
     { slug: "web_patch_bay", title: "Patch Bay", pkg: "bm_patchbay", desc: "Modular analog patch-cable routing showcase." },
     { slug: "web_prism_canvas", title: "Prism Canvas", pkg: "bm_studio", desc: "Spatial workspace with shared headers, tabs and a live inspector." },
     { slug: "web_probe_graph", title: "Probe & Graph Studio", pkg: "bm_gi_probes", desc: "L2 SH9 GI probes, Barnes-Hut/DAG graph, scoped hotkey router & TLV/CRC32C inspector." },
+    { slug: "web_robotics_slam", title: "Robotics SLAM Studio", pkg: "bm_pid_mpc", desc: "Anti-windup PID/Kalman/MPC-lite, inflated A*/Dijkstra/Theta* LOS planner, 6-DOF DH DLS-IK & 2D ICP/pose-graph SLAM." },
     { slug: "web_signature_showcase", title: "Signature Showcase", pkg: "bm_app", desc: "Unified multi-primitive BloodMagic showcase." },
     { slug: "web_shadow_midi", title: "Shadow & MIDI Studio", pkg: "bm_soft_shadows", desc: "CSM/PCSS soft shadows, SDF bevel FX, rich block editor & 16-step MIDI arpeggiator." },
     { slug: "web_sigint_feed", title: "SIGINT Feed Studio", pkg: "bm_media_ingest", desc: "1+5 multiview YUV/NV12 mosaic, SRTLA/HLS ingest, MQTT sensor bus & UPnP/DB discovery." },
@@ -120,6 +122,7 @@
     { slug: "web_terrain_audio", title: "Terrain & Audio Studio", pkg: "bm_terrain_erosion", desc: "Hydraulic/thermal terrain erosion, SAH BVH raycast, modular audio DAG & Flexbox solver." },
     { slug: "web_timeline_studio", title: "Timeline Studio", pkg: "bm_timeline", desc: "Multi-track keyframe sequencer and easing curves." },
     { slug: "web_toast_studio", title: "Toast & Sheet Studio", pkg: "bm_toast_sheet", desc: "Physics toasts and 4-edge snap-detent drawers." },
+    { slug: "web_transport_raft", title: "Transport Raft Studio", pkg: "bm_raft_core", desc: "5-node Raft consensus w/ partitions, RFC 9000 QUIC varint/frame codec, TLS 1.3 wire framing (not crypto) & SDP/RTP/RTCP jitter." },
     { slug: "web_tree_studio", title: "Tree Studio", pkg: "bm_tree", desc: "100K-node outliner with fuzzy filter and DnD." },
     { slug: "web_vault_cas", title: "Vault CAS Studio", pkg: "bm_crypto_hash", desc: "SHA-256/BLAKE2s/HKDF, LZ4F/Huffman codecs, domain-separated Merkle CAS & GC, BPD1 delta & 3-way merge." },
     { slug: "web_vector_studio", title: "Vector Studio", pkg: "bm_vector", desc: "Earcut polygon triangulation, gradients and icons." },

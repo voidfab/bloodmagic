@@ -996,6 +996,51 @@ set_mode(2); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 36 exports · 0.78 ms Metal",
     code: `// web_net_proto — zero-import HTTP/WS + DNS + PCAP + Net Sim
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "transport_raft",
+    cmdId: 41,
+    name: "Transport Raft Studio",
+    primitive: "bm_raft_core + bm_quic_frame + bm_tls_record + bm_sdp_rtp",
+    wasmSize: "24.8 KB",
+    wasmBytes: "25,424 B",
+    gpuMs: "0.79 ms",
+    wgslLines: "5-Node Raft + QUIC v1 + TLS 1.3 Framing + SDP/RTP",
+    href: "./web_transport_raft/",
+    tagline: "5-node Raft consensus w/ split-brain safety, RFC 9000 QUIC varint/frame codec, TLS 1.3 wire framing (not crypto) & SDP/RTP/RTCP jitter.",
+    guarantees: "caps: [] · 0 WASM imports · 46 exports · 0.79 ms Metal",
+    code: `// web_transport_raft — zero-import Raft + QUIC + TLS + RTP
+set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "ai_sandbox",
+    cmdId: 42,
+    name: "AI Sandbox Studio",
+    primitive: "bm_tensor_ops + bm_bpe_token + bm_vector_ann + bm_expr_vm",
+    wasmSize: "27.8 KB",
+    wasmBytes: "28,417 B",
+    gpuMs: "0.82 ms",
+    wgslLines: "Tensor/RoPE + BPE + IVF-Flat ANN + BXVM v1",
+    href: "./web_ai_sandbox/",
+    tagline: "F32/int8 tensor ops & RoPE, lossless byte-level BPE w/ UTF-8 & CRC32C, IVF-Flat vector ANN w/ recall@5, and fuel-bounded BXVM v1 bytecode VM.",
+    guarantees: "caps: [] · 0 WASM imports · 42 exports · 0.82 ms Metal",
+    code: `// web_ai_sandbox — zero-import Tensor + BPE + ANN + VM
+set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "robotics_slam",
+    cmdId: 43,
+    name: "Robotics SLAM Studio",
+    primitive: "bm_pid_mpc + bm_astar_grid + bm_kinematics_6dof + bm_lidar_slam",
+    wasmSize: "29.0 KB",
+    wasmBytes: "29,700 B",
+    gpuMs: "1.01 ms",
+    wgslLines: "PID/MPC + A* Costmap + 6-DOF IK + 2D SLAM",
+    href: "./web_robotics_slam/",
+    tagline: "Anti-windup PID/Kalman/MPC-lite, inflated A*/Dijkstra/Theta* LOS planner, 6-DOF DH DLS-IK manipulator & 2D ICP/LogOdds/pose-graph SLAM.",
+    guarantees: "caps: [] · 0 WASM imports · 42 exports · 1.01 ms Metal",
+    code: `// web_robotics_slam — zero-import PID + A* + IK + SLAM
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

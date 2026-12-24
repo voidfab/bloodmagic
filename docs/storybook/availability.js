@@ -76,7 +76,16 @@ const StudioAvailability = (() => {
     bm_patch_diff: ["web_vault_cas", 3, "Patch diff"],
     bm_dns_wire: ["web_net_proto", 1, "DNS wire"],
     bm_pcap_inspect: ["web_net_proto", 2, "PCAP & BPF-lite"],
-    bm_net_sim: ["web_net_proto", 3, "Net simulator"]
+    bm_net_sim: ["web_net_proto", 3, "Net simulator"],
+    bm_quic_frame: ["web_transport_raft", 1, "QUIC framing"],
+    bm_tls_record: ["web_transport_raft", 2, "TLS 1.3 framing"],
+    bm_sdp_rtp: ["web_transport_raft", 3, "SDP & RTP/RTCP"],
+    bm_bpe_token: ["web_ai_sandbox", 1, "BPE tokenizer"],
+    bm_vector_ann: ["web_ai_sandbox", 2, "Vector ANN"],
+    bm_expr_vm: ["web_ai_sandbox", 3, "Expr VM"],
+    bm_astar_grid: ["web_robotics_slam", 1, "A* & costmap"],
+    bm_kinematics_6dof: ["web_robotics_slam", 2, "6-DOF kinematics"],
+    bm_lidar_slam: ["web_robotics_slam", 3, "2D LiDAR SLAM"]
   };
 
   // Only describe a platform requirement when the example really needs it.
