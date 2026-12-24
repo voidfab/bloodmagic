@@ -1,0 +1,1649 @@
+//! Pure wire framing and handshake metadata inspection for RFC 8446 TLS 1.3.
+//!
+//! IMPORTANT: This module performs wire framing, structural validation, and
+//! metadata parsing/encoding ONLY. It does NOT implement cryptographic TLS
+//! security (no AEAD, key schedule, HKDF, ECDHE, signatures, X.509 validation,
+//! or constant-time secrecy guarantees).
+
+namespace bm_tls_record
+
+/// Byte length of the TLS record layer header (`type` + `legacy_version` + `length`).
+pub const TLS_RECORD_HEADER_LEN: u64 = 5u64
+/// Byte length of a TLS handshake message header (`msg_type` + 24-bit `length`).
+pub const TLS_HANDSHAKE_HEADER_LEN: u64 = 4u64
+/// Maximum `TLSPlaintext.fragment` length in bytes (RFC 8446 §5.1).
+pub const TLS_MAX_PLAINTEXT_LEN: u64 = 16384u64
+/// Maximum `TLSCiphertext.encrypted_record` length in bytes (RFC 8446 §5.2).
+pub const TLS_MAX_CIPHERTEXT_LEN: u64 = 16640u64
+/// Maximum handshake message body length accepted by this codec (64 KiB cap).
+pub const TLS_MAX_HANDSHAKE_LEN: u64 = 65536u64
+/// Maximum length of `legacy_session_id` / `legacy_session_id_echo` (RFC 8446 §4.1.2).
+pub const TLS_MAX_SESSION_ID_LEN: u64 = 32u64
+/// Maximum length of a single SNI hostname in bytes.
+pub const TLS_MAX_SNI_LEN: u64 = 255u64
+/// Maximum key_exchange placeholder length accepted for `key_share` metadata.
+pub const TLS_MAX_KEY_SHARE_LEN: u64 = 2048u64
+
+/// Legacy TLS 1.0 version wire value (allowed in initial ClientHello record headers).
+pub const TLS_LEGACY_VERSION_10: u16 = 0x0301u16
+/// Legacy TLS 1.1 version wire value.
+pub const TLS_LEGACY_VERSION_11: u16 = 0x0302u16
+/// Legacy TLS 1.2 version wire value (standard RFC 8446 `legacy_record_version` / `legacy_version`).
+pub const TLS_LEGACY_VERSION_12: u16 = 0x0303u16
+/// TLS 1.3 protocol version wire value (used inside `supported_versions`, RFC 8446 §4.2.1).
+pub const TLS_VERSION_13: u16 = 0x0304u16
+
+/// RFC 8446 TLS 1.3 cipher suite: `TLS_AES_128_GCM_SHA256`.
+pub const TLS_AES_128_GCM_SHA256: u16 = 0x1301u16
+/// RFC 8446 TLS 1.3 cipher suite: `TLS_AES_256_GCM_SHA384`.
+pub const TLS_AES_256_GCM_SHA384: u16 = 0x1302u16
+/// RFC 8446 TLS 1.3 cipher suite: `TLS_CHACHA20_POLY1305_SHA256`.
+pub const TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303u16
+
+/// TLS extension type: `server_name` (SNI, RFC 6066 §3).
+pub const EXT_SERVER_NAME: u16 = 0u16
+/// TLS extension type: `supported_groups` (RFC 8446 §4.2.7).
+pub const EXT_SUPPORTED_GROUPS: u16 = 10u16
+/// TLS extension type: `signature_algorithms` (RFC 8446 §4.2.3).
+pub const EXT_SIGNATURE_ALGORITHMS: u16 = 13u16
+/// TLS extension type: `application_layer_protocol_negotiation` (ALPN, RFC 7301).
+pub const EXT_ALPN: u16 = 16u16
+/// TLS extension type: `supported_versions` (RFC 8446 §4.2.1).
+pub const EXT_SUPPORTED_VERSIONS: u16 = 43u16
+/// TLS extension type: `key_share` (RFC 8446 §4.2.8).
+pub const EXT_KEY_SHARE: u16 = 51u16
+
+/// Named group: `secp256r1`.
+pub const GROUP_SECP256R1: u16 = 0x0017u16
+/// Named group: `secp384r1`.
+pub const GROUP_SECP384R1: u16 = 0x0018u16
+/// Named group: `secp521r1`.
+pub const GROUP_SECP521R1: u16 = 0x0019u16
+/// Named group: `x25519`.
+pub const GROUP_X25519: u16 = 0x001du16
+/// Named group: `x448`.
+pub const GROUP_X448: u16 = 0x001eu16
+
+/// Signature scheme: `ecdsa_secp256r1_sha256`.
+pub const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403u16
+/// Signature scheme: `ecdsa_secp384r1_sha384`.
+pub const SIG_ECDSA_SECP384R1_SHA384: u16 = 0x0503u16
+/// Signature scheme: `rsa_pss_rsae_sha256`.
+pub const SIG_RSA_PSS_RSAE_SHA256: u16 = 0x0804u16
+/// Signature scheme: `rsa_pss_rsae_sha384`.
+pub const SIG_RSA_PSS_RSAE_SHA384: u16 = 0x0805u16
+/// Signature scheme: `ed25519`.
+pub const SIG_ED25519: u16 = 0x0807u16
+
+priv const B_ZERO: u8 = 48u8
+priv const B_COMMA: u8 = 44u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_LBRACE: u8 = 123u8
+priv const B_RBRACE: u8 = 125u8
+priv const B_LBRACKET: u8 = 91u8
+priv const B_RBRACKET: u8 = 93u8
+priv const B_DEL: u8 = 127u8
+priv const SNI_HOST_NAME_TYPE: u8 = 0u8
+priv const HEX_DIGITS: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+]
+/// RFC 8446 §4.1.3 SHA-256("HelloRetryRequest") magic ServerHello random.
+priv const HRR_MAGIC: [u8; 32] = [
+    0xcfu8, 0x21u8, 0xadu8, 0x74u8, 0xe5u8, 0x9au8, 0x61u8, 0x11u8,
+    0xbeu8, 0x1du8, 0x8cu8, 0x02u8, 0x1eu8, 0x65u8, 0xb8u8, 0x91u8,
+    0xc2u8, 0xa2u8, 0x11u8, 0x16u8, 0x7au8, 0xbbu8, 0x8cu8, 0x5eu8,
+    0x07u8, 0x9eu8, 0x09u8, 0xe2u8, 0xc8u8, 0xa8u8, 0x33u8, 0x9cu8,
+]
+/// RFC 8446 §4.1.3 TLS 1.2 downgrade sentinel (`"DOWNGRD\x01"`).
+priv const DOWNGRADE_TLS12_SENTINEL: [u8; 8] = [
+    0x44u8, 0x4fu8, 0x57u8, 0x4eu8, 0x47u8, 0x52u8, 0x44u8, 0x01u8,
+]
+/// RFC 8446 §4.1.3 TLS 1.1-or-below downgrade sentinel (`"DOWNGRD\x00"`).
+priv const DOWNGRADE_TLS11_SENTINEL: [u8; 8] = [
+    0x44u8, 0x4fu8, 0x57u8, 0x4eu8, 0x47u8, 0x52u8, 0x44u8, 0x00u8,
+]
+
+/// Errors returned by TLS record, handshake, extension, and alert codecs.
+@derive(Copy)
+pub enum TlsError {
+    Truncated,
+    TrailingBytes,
+    InvalidContentType,
+    InvalidLegacyVersion,
+    RecordTooLarge,
+    InvalidHandshakeType,
+    HandshakeTooLarge,
+    InvalidSessionIdLength,
+    EmptyCipherSuites,
+    OddLength,
+    EmptyCompressionMethods,
+    DuplicateExtension,
+    MalformedExtension,
+    InvalidServerName,
+    InvalidAlpn,
+    InvalidKeyShare,
+    InvalidAlertLevel,
+    InvalidAlertLength,
+    InvalidUtf8,
+}
+
+/// RFC 8446 §5.1 TLS record layer content types.
+@derive(Copy)
+pub enum ContentType {
+    ChangeCipherSpec,
+    Alert,
+    Handshake,
+    ApplicationData,
+}
+
+/// RFC 8446 §4 TLS handshake message types.
+@derive(Copy)
+pub enum HandshakeType {
+    ClientHello,
+    ServerHello,
+    NewSessionTicket,
+    EndOfEarlyData,
+    EncryptedExtensions,
+    Certificate,
+    CertificateRequest,
+    CertificateVerify,
+    Finished,
+    KeyUpdate,
+    MessageHash,
+    Unknown(u8),
+}
+
+/// RFC 8446 Appendix B.4 TLS 1.3 cipher suites.
+@derive(Copy)
+pub enum Tls13CipherSuite {
+    Aes128GcmSha256,
+    Aes256GcmSha384,
+    ChaCha20Poly1305Sha256,
+}
+
+/// RFC 8446 §4.1.3 ServerHello downgrade protection sentinel classification.
+@derive(Copy)
+pub enum DowngradeSentinel {
+    None,
+    Tls12,
+    Tls11OrBelow,
+}
+
+/// RFC 8446 §6 alert severity level.
+@derive(Copy)
+pub enum AlertLevel {
+    Warning,
+    Fatal,
+}
+
+/// RFC 8446 §6 alert description codes.
+@derive(Copy)
+pub enum AlertDescription {
+    CloseNotify,
+    UnexpectedMessage,
+    BadRecordMac,
+    RecordOverflow,
+    HandshakeFailure,
+    BadCertificate,
+    UnsupportedCertificate,
+    CertificateRevoked,
+    CertificateExpired,
+    CertificateUnknown,
+    IllegalParameter,
+    UnknownCa,
+    AccessDenied,
+    DecodeError,
+    DecryptError,
+    ProtocolVersion,
+    InsufficientSecurity,
+    InternalError,
+    InappropriateFallback,
+    UserCanceled,
+    MissingExtension,
+    UnsupportedExtension,
+    UnrecognizedName,
+    BadCertificateStatusResponse,
+    UnknownPskIdentity,
+    CertificateRequired,
+    NoApplicationProtocol,
+    Unknown(u8),
+}
+
+/// Decoded or outgoing two-byte TLS alert payload.
+@derive(Copy)
+pub struct TlsAlert {
+    pub level: AlertLevel,
+    pub description: AlertDescription,
+}
+
+/// Decoded or outgoing TLS record layer frame.
+pub struct TlsRecord {
+    pub content_type: ContentType,
+    pub legacy_record_version: u16,
+    pub fragment: Vec<u8>,
+}
+
+/// Decoded generic TLS handshake frame (`msg_type` + body bytes).
+pub struct HandshakeFrame {
+    pub msg_type: HandshakeType,
+    pub body: Vec<u8>,
+}
+
+/// Metadata-only entry for the `key_share` extension (no cryptographic key bytes stored).
+@derive(Copy)
+pub struct KeyShareMeta {
+    pub group: u16,
+    pub key_len: u16,
+}
+
+/// Raw bytes for an unrecognized or unparsed TLS extension.
+pub struct UnknownExtension {
+    pub ext_type: u16,
+    pub data: Vec<u8>,
+}
+
+/// Typed TLS handshake extension.
+pub enum TlsExtension {
+    ServerName(Vec<str>),
+    Alpn(Vec<str>),
+    SupportedVersionsClient(Vec<u16>),
+    SupportedVersionsServer(u16),
+    SupportedGroups(Vec<u16>),
+    SignatureAlgorithms(Vec<u16>),
+    KeyShareClient(Vec<KeyShareMeta>),
+    KeyShareServer(KeyShareMeta),
+    KeyShareHrr(u16),
+    Unknown(UnknownExtension),
+}
+
+/// Parsed or outgoing TLS `ClientHello` handshake message (RFC 8446 §4.1.2).
+pub struct ClientHello {
+    pub legacy_version: u16,
+    pub random: [u8; 32],
+    pub legacy_session_id: Vec<u8>,
+    pub cipher_suites: Vec<u16>,
+    pub legacy_compression_methods: Vec<u8>,
+    pub extensions: Vec<TlsExtension>,
+}
+
+/// Parsed or outgoing TLS `ServerHello` / `HelloRetryRequest` message (RFC 8446 §4.1.3).
+pub struct ServerHello {
+    pub legacy_version: u16,
+    pub random: [u8; 32],
+    pub legacy_session_id_echo: Vec<u8>,
+    pub cipher_suite: u16,
+    pub legacy_compression_method: u8,
+    pub extensions: Vec<TlsExtension>,
+}
+
+/// Returns a short diagnostic label for a `TlsError`.
+pub fn TlsError.label(err: TlsError) -> str {
+    match err {
+        .Truncated => "truncated",
+        .TrailingBytes => "trailing_bytes",
+        .InvalidContentType => "invalid_content_type",
+        .InvalidLegacyVersion => "invalid_legacy_version",
+        .RecordTooLarge => "record_too_large",
+        .InvalidHandshakeType => "invalid_handshake_type",
+        .HandshakeTooLarge => "handshake_too_large",
+        .InvalidSessionIdLength => "invalid_session_id_length",
+        .EmptyCipherSuites => "empty_cipher_suites",
+        .OddLength => "odd_length",
+        .EmptyCompressionMethods => "empty_compression_methods",
+        .DuplicateExtension => "duplicate_extension",
+        .MalformedExtension => "malformed_extension",
+        .InvalidServerName => "invalid_server_name",
+        .InvalidAlpn => "invalid_alpn",
+        .InvalidKeyShare => "invalid_key_share",
+        .InvalidAlertLevel => "invalid_alert_level",
+        .InvalidAlertLength => "invalid_alert_length",
+        .InvalidUtf8 => "invalid_utf8",
+    }
+}
+
+/// Returns the wire byte value for a `ContentType`.
+pub fn ContentType.to_u8(ct: ContentType) -> u8 {
+    match ct {
+        .ChangeCipherSpec => 20u8,
+        .Alert => 21u8,
+        .Handshake => 22u8,
+        .ApplicationData => 23u8,
+    }
+}
+
+/// Decodes a wire byte into a `ContentType`.
+pub fn ContentType.from_u8(code: u8) -> Result<ContentType, TlsError> {
+    match code {
+        20u8 => .Ok(.ChangeCipherSpec),
+        21u8 => .Ok(.Alert),
+        22u8 => .Ok(.Handshake),
+        23u8 => .Ok(.ApplicationData),
+        _ => .Err(.InvalidContentType),
+    }
+}
+
+/// Returns a short label for a `ContentType`.
+pub fn ContentType.label(ct: ContentType) -> str {
+    match ct {
+        .ChangeCipherSpec => "change_cipher_spec",
+        .Alert => "alert",
+        .Handshake => "handshake",
+        .ApplicationData => "application_data",
+    }
+}
+
+/// Returns the wire byte value for a `HandshakeType`.
+pub fn HandshakeType.to_u8(ht: HandshakeType) -> u8 {
+    match ht {
+        .ClientHello => 1u8,
+        .ServerHello => 2u8,
+        .NewSessionTicket => 4u8,
+        .EndOfEarlyData => 5u8,
+        .EncryptedExtensions => 8u8,
+        .Certificate => 11u8,
+        .CertificateRequest => 13u8,
+        .CertificateVerify => 15u8,
+        .Finished => 20u8,
+        .KeyUpdate => 24u8,
+        .MessageHash => 254u8,
+        .Unknown(code) => code,
+    }
+}
+
+/// Decodes a wire byte into a `HandshakeType`.
+pub fn HandshakeType.from_u8(code: u8) -> HandshakeType {
+    match code {
+        1u8 => .ClientHello,
+        2u8 => .ServerHello,
+        4u8 => .NewSessionTicket,
+        5u8 => .EndOfEarlyData,
+        8u8 => .EncryptedExtensions,
+        11u8 => .Certificate,
+        13u8 => .CertificateRequest,
+        15u8 => .CertificateVerify,
+        20u8 => .Finished,
+        24u8 => .KeyUpdate,
+        254u8 => .MessageHash,
+        other => .Unknown(other),
+    }
+}
+
+/// Returns the 16-bit wire identifier for a `Tls13CipherSuite`.
+pub fn Tls13CipherSuite.to_u16(suite: Tls13CipherSuite) -> u16 {
+    match suite {
+        .Aes128GcmSha256 => TLS_AES_128_GCM_SHA256,
+        .Aes256GcmSha384 => TLS_AES_256_GCM_SHA384,
+        .ChaCha20Poly1305Sha256 => TLS_CHACHA20_POLY1305_SHA256,
+    }
+}
+
+/// Parses a 16-bit wire identifier into a TLS 1.3 cipher suite if supported.
+pub fn Tls13CipherSuite.from_u16(code: u16) -> Option<Tls13CipherSuite> {
+    match code {
+        0x1301u16 => .Some(.Aes128GcmSha256),
+        0x1302u16 => .Some(.Aes256GcmSha384),
+        0x1303u16 => .Some(.ChaCha20Poly1305Sha256),
+        _ => .None,
+    }
+}
+
+/// Returns the IANA name for a `Tls13CipherSuite`.
+pub fn Tls13CipherSuite.label(suite: Tls13CipherSuite) -> str {
+    match suite {
+        .Aes128GcmSha256 => "TLS_AES_128_GCM_SHA256",
+        .Aes256GcmSha384 => "TLS_AES_256_GCM_SHA384",
+        .ChaCha20Poly1305Sha256 => "TLS_CHACHA20_POLY1305_SHA256",
+    }
+}
+
+/// Returns a short label for a `DowngradeSentinel`.
+pub fn DowngradeSentinel.label(s: DowngradeSentinel) -> str {
+    match s {
+        .None => "none",
+        .Tls12 => "tls12",
+        .Tls11OrBelow => "tls11_or_below",
+    }
+}
+
+/// Returns the wire byte for an `AlertLevel`.
+pub fn AlertLevel.to_u8(level: AlertLevel) -> u8 {
+    match level {
+        .Warning => 1u8,
+        .Fatal => 2u8,
+    }
+}
+
+/// Parses a wire byte into an `AlertLevel`.
+pub fn AlertLevel.from_u8(code: u8) -> Result<AlertLevel, TlsError> {
+    match code {
+        1u8 => .Ok(.Warning),
+        2u8 => .Ok(.Fatal),
+        _ => .Err(.InvalidAlertLevel),
+    }
+}
+
+/// Returns a short label for an `AlertLevel`.
+pub fn AlertLevel.label(level: AlertLevel) -> str {
+    match level {
+        .Warning => "warning",
+        .Fatal => "fatal",
+    }
+}
+
+/// Returns the wire byte for an `AlertDescription`.
+pub fn AlertDescription.to_u8(desc: AlertDescription) -> u8 {
+    match desc {
+        .CloseNotify => 0u8,
+        .UnexpectedMessage => 10u8,
+        .BadRecordMac => 20u8,
+        .RecordOverflow => 22u8,
+        .HandshakeFailure => 40u8,
+        .BadCertificate => 42u8,
+        .UnsupportedCertificate => 43u8,
+        .CertificateRevoked => 44u8,
+        .CertificateExpired => 45u8,
+        .CertificateUnknown => 46u8,
+        .IllegalParameter => 47u8,
+        .UnknownCa => 48u8,
+        .AccessDenied => 49u8,
+        .DecodeError => 50u8,
+        .DecryptError => 51u8,
+        .ProtocolVersion => 70u8,
+        .InsufficientSecurity => 71u8,
+        .InternalError => 80u8,
+        .InappropriateFallback => 86u8,
+        .UserCanceled => 90u8,
+        .MissingExtension => 109u8,
+        .UnsupportedExtension => 110u8,
+        .UnrecognizedName => 112u8,
+        .BadCertificateStatusResponse => 113u8,
+        .UnknownPskIdentity => 115u8,
+        .CertificateRequired => 116u8,
+        .NoApplicationProtocol => 120u8,
+        .Unknown(code) => code,
+    }
+}
+
+/// Parses a wire byte into an `AlertDescription`.
+pub fn AlertDescription.from_u8(code: u8) -> AlertDescription {
+    match code {
+        0u8 => .CloseNotify,
+        10u8 => .UnexpectedMessage,
+        20u8 => .BadRecordMac,
+        22u8 => .RecordOverflow,
+        40u8 => .HandshakeFailure,
+        42u8 => .BadCertificate,
+        43u8 => .UnsupportedCertificate,
+        44u8 => .CertificateRevoked,
+        45u8 => .CertificateExpired,
+        46u8 => .CertificateUnknown,
+        47u8 => .IllegalParameter,
+        48u8 => .UnknownCa,
+        49u8 => .AccessDenied,
+        50u8 => .DecodeError,
+        51u8 => .DecryptError,
+        70u8 => .ProtocolVersion,
+        71u8 => .InsufficientSecurity,
+        80u8 => .InternalError,
+        86u8 => .InappropriateFallback,
+        90u8 => .UserCanceled,
+        109u8 => .MissingExtension,
+        110u8 => .UnsupportedExtension,
+        112u8 => .UnrecognizedName,
+        113u8 => .BadCertificateStatusResponse,
+        115u8 => .UnknownPskIdentity,
+        116u8 => .CertificateRequired,
+        120u8 => .NoApplicationProtocol,
+        other => .Unknown(other),
+    }
+}
+
+/// Returns the IANA mnemonic label for an `AlertDescription`.
+pub fn AlertDescription.label(desc: AlertDescription) -> str {
+    match desc {
+        .CloseNotify => "close_notify",
+        .UnexpectedMessage => "unexpected_message",
+        .BadRecordMac => "bad_record_mac",
+        .RecordOverflow => "record_overflow",
+        .HandshakeFailure => "handshake_failure",
+        .BadCertificate => "bad_certificate",
+        .UnsupportedCertificate => "unsupported_certificate",
+        .CertificateRevoked => "certificate_revoked",
+        .CertificateExpired => "certificate_expired",
+        .CertificateUnknown => "certificate_unknown",
+        .IllegalParameter => "illegal_parameter",
+        .UnknownCa => "unknown_ca",
+        .AccessDenied => "access_denied",
+        .DecodeError => "decode_error",
+        .DecryptError => "decrypt_error",
+        .ProtocolVersion => "protocol_version",
+        .InsufficientSecurity => "insufficient_security",
+        .InternalError => "internal_error",
+        .InappropriateFallback => "inappropriate_fallback",
+        .UserCanceled => "user_canceled",
+        .MissingExtension => "missing_extension",
+        .UnsupportedExtension => "unsupported_extension",
+        .UnrecognizedName => "unrecognized_name",
+        .BadCertificateStatusResponse => "bad_certificate_status_response",
+        .UnknownPskIdentity => "unknown_psk_identity",
+        .CertificateRequired => "certificate_required",
+        .NoApplicationProtocol => "no_application_protocol",
+        .Unknown(_) => "unknown",
+    }
+}
+
+/// Returns the wire extension type ID for a `TlsExtension`.
+pub fn TlsExtension.ext_type(ext: TlsExtension) -> u16 {
+    match ext {
+        .ServerName(_) => EXT_SERVER_NAME,
+        .Alpn(_) => EXT_ALPN,
+        .SupportedVersionsClient(_) => EXT_SUPPORTED_VERSIONS,
+        .SupportedVersionsServer(_) => EXT_SUPPORTED_VERSIONS,
+        .SupportedGroups(_) => EXT_SUPPORTED_GROUPS,
+        .SignatureAlgorithms(_) => EXT_SIGNATURE_ALGORITHMS,
+        .KeyShareClient(_) => EXT_KEY_SHARE,
+        .KeyShareServer(_) => EXT_KEY_SHARE,
+        .KeyShareHrr(_) => EXT_KEY_SHARE,
+        .Unknown(u) => u.ext_type,
+    }
+}
+
+/// Returns true if `version` is a valid legacy record layer version (`0x0301`..=`0x0303`).
+pub fn is_valid_legacy_record_version(version: u16) -> bool {
+    version == TLS_LEGACY_VERSION_10
+        || version == TLS_LEGACY_VERSION_11
+        || version == TLS_LEGACY_VERSION_12
+}
+
+/// Returns the RFC 8446 §4.1.3 HelloRetryRequest magic 32-byte random.
+pub fn hello_retry_request_random() -> [u8; 32] {
+    HRR_MAGIC
+}
+
+/// Returns true if the 32-byte `random` matches the HelloRetryRequest magic sentinel.
+pub fn is_hello_retry_request_random(random: [u8; 32]) -> bool {
+    for i in 0u64..32u64 {
+        if random[i] != HRR_MAGIC[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true if this `ServerHello` is a `HelloRetryRequest`.
+pub fn ServerHello.is_hello_retry_request(sh: ServerHello) -> bool {
+    is_hello_retry_request_random(sh.random)
+}
+
+/// Detects RFC 8446 §4.1.3 downgrade protection sentinels in the last 8 bytes of `random`.
+pub fn detect_downgrade_sentinel(random: [u8; 32]) -> DowngradeSentinel {
+    let is_12 = true
+    let is_11 = true
+    for i in 0u64..8u64 {
+        let b = random[24u64.wrapping_add(i)]
+        if b != DOWNGRADE_TLS12_SENTINEL[i] {
+            is_12 = false
+        }
+        if b != DOWNGRADE_TLS11_SENTINEL[i] {
+            is_11 = false
+        }
+    }
+    if is_12 {
+        .Tls12
+    } else if is_11 {
+        .Tls11OrBelow
+    } else {
+        .None
+    }
+}
+
+/// Returns true if the `ServerHello` random carries a TLS downgrade sentinel.
+pub fn ServerHello.has_downgrade_sentinel(sh: ServerHello) -> bool {
+    match detect_downgrade_sentinel(sh.random) {
+        .None => false,
+        _ => true,
+    }
+}
+
+/// Selects the first server-preferred TLS 1.3 cipher suite offered by the client.
+pub fn negotiate_cipher_suite(client_suites: [u16], server_prefs: [u16]) -> Option<Tls13CipherSuite> {
+    for i in 0u64..server_prefs.len() {
+        let pref = server_prefs[i]
+        match Tls13CipherSuite.from_u16(pref) {
+            .Some(suite) => {
+                for j in 0u64..client_suites.len() {
+                    if client_suites[j] == pref {
+                        return .Some(suite)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+/// Selects the first server-preferred ALPN protocol offered by the client.
+pub fn select_alpn(client_protos: [str], server_prefs: [str]) -> Option<str> {
+    for i in 0u64..server_prefs.len() {
+        let pref = server_prefs[i]
+        if pref.len() == 0u64 {
+            continue
+        }
+        for j in 0u64..client_protos.len() {
+            if client_protos[j] == pref {
+                return .Some(pref.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn push_u16_be(mut out: Vec<u8>, value: u16) {
+    let v = value.to_u64()
+    out.push(((v >> 8u64) & 0xffu64).to_u8())
+    out.push((v & 0xffu64).to_u8())
+}
+
+priv fn set_u16_be(mut out: Vec<u8>, offset: u64, value: u16) {
+    let v = value.to_u64()
+    out[offset] = ((v >> 8u64) & 0xffu64).to_u8()
+    out[offset.wrapping_add(1u64)] = (v & 0xffu64).to_u8()
+}
+
+priv fn push_u24_be(mut out: Vec<u8>, value: u64) {
+    out.push(((value >> 16u64) & 0xffu64).to_u8())
+    out.push(((value >> 8u64) & 0xffu64).to_u8())
+    out.push((value & 0xffu64).to_u8())
+}
+
+priv fn push_bytes(mut out: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+}
+
+priv fn push_str_bytes(mut out: Vec<u8>, s: str) {
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+}
+
+priv fn has_remaining(bytes: [u8], offset: u64, need: u64) -> bool {
+    let n = bytes.len()
+    offset <= n && n.wrapping_sub(offset) >= need
+}
+
+priv fn read_u16_be(bytes: [u8], offset: u64) -> Result<u16, TlsError> {
+    if !has_remaining(bytes, offset, 2u64) {
+        return .Err(.Truncated)
+    }
+    let hi = bytes[offset].to_u16() << 8u16
+    let lo = bytes[offset.wrapping_add(1u64)].to_u16()
+    .Ok(hi | lo)
+}
+
+priv fn read_u24_be(bytes: [u8], offset: u64) -> Result<u64, TlsError> {
+    if !has_remaining(bytes, offset, 3u64) {
+        return .Err(.Truncated)
+    }
+    let b0 = bytes[offset].to_u64() << 16u64
+    let b1 = bytes[offset.wrapping_add(1u64)].to_u64() << 8u64
+    let b2 = bytes[offset.wrapping_add(2u64)].to_u64()
+    .Ok(b0 | b1 | b2)
+}
+
+priv fn slice_vec(bytes: [u8], offset: u64, len: u64) -> Result<Vec<u8>, TlsError> {
+    if !has_remaining(bytes, offset, len) {
+        return .Err(.Truncated)
+    }
+    let out: Vec<u8> = []
+    for i in 0u64..len {
+        out.push(bytes[offset.wrapping_add(i)])
+    }
+    .Ok(out)
+}
+
+priv fn bytes_to_str_checked(b: std.bytes.Bytes) -> Result<str, TlsError> {
+    try {
+        .Ok(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8)
+    }
+}
+
+priv fn bytes_to_str_lossless(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn is_ascii_ctl(b: u8) -> bool {
+    b < 32u8 || b == B_DEL
+}
+
+priv fn validate_sni_host(host: str) -> Result<bool, TlsError> {
+    let n = host.len()
+    if n == 0u64 || n > TLS_MAX_SNI_LEN {
+        return .Err(.InvalidServerName)
+    }
+    for i in 0u64..n {
+        let b = host.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 || is_ascii_ctl(b) {
+            return .Err(.InvalidServerName)
+        }
+    }
+    .Ok(true)
+}
+
+priv fn validate_alpn_proto(proto: str) -> Result<bool, TlsError> {
+    let n = proto.len()
+    if n == 0u64 || n > 255u64 {
+        return .Err(.InvalidAlpn)
+    }
+    for i in 0u64..n {
+        let b = proto.byte(i)
+        if b == 0u8 || is_ascii_ctl(b) {
+            return .Err(.InvalidAlpn)
+        }
+    }
+    .Ok(true)
+}
+
+priv fn has_duplicate_ext_type(seen: [u16], ext_type: u16) -> bool {
+    for i in 0u64..seen.len() {
+        if seen[i] == ext_type {
+            return true
+        }
+    }
+    false
+}
+
+/// Encodes a two-byte TLS alert payload.
+pub fn encode_alert(alert: TlsAlert) -> Vec<u8> {
+    [alert.level.to_u8(), alert.description.to_u8()]
+}
+
+/// Decodes an exact two-byte TLS alert payload.
+pub fn decode_alert(bytes: [u8]) -> Result<TlsAlert, TlsError> {
+    if bytes.len() != 2u64 {
+        return .Err(.InvalidAlertLength)
+    }
+    let level = AlertLevel.from_u8(bytes[0u64])?
+    let desc = AlertDescription.from_u8(bytes[1u64])
+    .Ok(TlsAlert { level: level, description: desc })
+}
+
+/// Encodes a TLS record layer frame, enforcing plaintext or ciphertext max fragment length.
+pub fn encode_record(rec: TlsRecord, is_ciphertext: bool) -> Result<Vec<u8>, TlsError> {
+    if !is_valid_legacy_record_version(rec.legacy_record_version) {
+        return .Err(.InvalidLegacyVersion)
+    }
+    let max_len = if is_ciphertext { TLS_MAX_CIPHERTEXT_LEN } else { TLS_MAX_PLAINTEXT_LEN }
+    let frag_len = rec.fragment.len()
+    if frag_len > max_len {
+        return .Err(.RecordTooLarge)
+    }
+    let out: Vec<u8> = []
+    out.push(rec.content_type.to_u8())
+    push_u16_be(mut out, rec.legacy_record_version)
+    push_u16_be(mut out, frag_len.to_u16())
+    push_bytes(mut out, rec.fragment)
+    .Ok(out)
+}
+
+/// Decodes one TLS record starting at `offset`, returning `(record, next_offset)`.
+pub fn decode_record_at(bytes: [u8], offset: u64, is_ciphertext: bool) -> Result<(TlsRecord, u64), TlsError> {
+    if !has_remaining(bytes, offset, TLS_RECORD_HEADER_LEN) {
+        return .Err(.Truncated)
+    }
+    let ct = ContentType.from_u8(bytes[offset])?
+    let version = read_u16_be(bytes, offset.wrapping_add(1u64))?
+    if !is_valid_legacy_record_version(version) {
+        return .Err(.InvalidLegacyVersion)
+    }
+    let frag_len = read_u16_be(bytes, offset.wrapping_add(3u64))?.to_u64()
+    let max_len = if is_ciphertext { TLS_MAX_CIPHERTEXT_LEN } else { TLS_MAX_PLAINTEXT_LEN }
+    if frag_len > max_len {
+        return .Err(.RecordTooLarge)
+    }
+    let body_off = offset.wrapping_add(TLS_RECORD_HEADER_LEN)
+    let fragment = slice_vec(bytes, body_off, frag_len)?
+    let next_off = body_off.wrapping_add(frag_len)
+    .Ok((
+        TlsRecord {
+            content_type: ct,
+            legacy_record_version: version,
+            fragment: fragment,
+        },
+        next_off,
+    ))
+}
+
+/// Decodes a single exact TLS record frame, rejecting trailing bytes.
+pub fn decode_record(bytes: [u8], is_ciphertext: bool) -> Result<TlsRecord, TlsError> {
+    let (rec, next_off) = decode_record_at(bytes, 0u64, is_ciphertext)?
+    if next_off != bytes.len() {
+        return .Err(.TrailingBytes)
+    }
+    .Ok(rec)
+}
+
+/// Decodes a sequence of back-to-back TLS records from `bytes`.
+pub fn decode_records(bytes: [u8], is_ciphertext: bool) -> Result<Vec<TlsRecord>, TlsError> {
+    let out: Vec<TlsRecord> = []
+    let pos = 0u64
+    let n = bytes.len()
+    while pos < n {
+        let (rec, next_off) = decode_record_at(bytes, pos, is_ciphertext)?
+        out.push(rec)
+        pos = next_off
+    }
+    .Ok(out)
+}
+
+/// Encodes a framed TLS handshake message (`msg_type` + 24-bit length + body).
+pub fn encode_handshake(msg_type: HandshakeType, body: [u8]) -> Result<Vec<u8>, TlsError> {
+    let body_len = body.len()
+    if body_len > TLS_MAX_HANDSHAKE_LEN {
+        return .Err(.HandshakeTooLarge)
+    }
+    let out: Vec<u8> = []
+    out.push(msg_type.to_u8())
+    push_u24_be(mut out, body_len)
+    push_bytes(mut out, body)
+    .Ok(out)
+}
+
+/// Decodes one TLS handshake message starting at `offset`, returning `(frame, next_offset)`.
+pub fn decode_handshake_at(bytes: [u8], offset: u64) -> Result<(HandshakeFrame, u64), TlsError> {
+    if !has_remaining(bytes, offset, TLS_HANDSHAKE_HEADER_LEN) {
+        return .Err(.Truncated)
+    }
+    let msg_type = HandshakeType.from_u8(bytes[offset])
+    let body_len = read_u24_be(bytes, offset.wrapping_add(1u64))?
+    if body_len > TLS_MAX_HANDSHAKE_LEN {
+        return .Err(.HandshakeTooLarge)
+    }
+    let body_off = offset.wrapping_add(TLS_HANDSHAKE_HEADER_LEN)
+    let body = slice_vec(bytes, body_off, body_len)?
+    .Ok((HandshakeFrame { msg_type: msg_type, body: body }, body_off.wrapping_add(body_len)))
+}
+
+priv fn encode_extension_payload(ext: TlsExtension) -> Result<Vec<u8>, TlsError> {
+    let out: Vec<u8> = []
+    match ext {
+        .ServerName(hosts) => {
+            if hosts.len() == 0u64 {
+                return .Err(.InvalidServerName)
+            }
+            push_u16_be(mut out, 0u16)
+            for i in 0u64..hosts.len() {
+                let h = hosts[i]
+                validate_sni_host(h)?
+                out.push(SNI_HOST_NAME_TYPE)
+                push_u16_be(mut out, h.len().to_u16())
+                push_str_bytes(mut out, h)
+            }
+            let list_len = out.len().wrapping_sub(2u64)
+            if list_len > 65535u64 {
+                return .Err(.MalformedExtension)
+            }
+            set_u16_be(mut out, 0u64, list_len.to_u16())
+        }
+        .Alpn(protos) => {
+            if protos.len() == 0u64 {
+                return .Err(.InvalidAlpn)
+            }
+            push_u16_be(mut out, 0u16)
+            for i in 0u64..protos.len() {
+                let p = protos[i]
+                validate_alpn_proto(p)?
+                out.push(p.len().to_u8())
+                push_str_bytes(mut out, p)
+            }
+            let list_len = out.len().wrapping_sub(2u64)
+            if list_len > 65535u64 {
+                return .Err(.MalformedExtension)
+            }
+            set_u16_be(mut out, 0u64, list_len.to_u16())
+        }
+        .SupportedVersionsClient(versions) => {
+            let n = versions.len()
+            if n == 0u64 || n > 127u64 {
+                return .Err(.MalformedExtension)
+            }
+            out.push((n.wrapping_mul(2u64)).to_u8())
+            for i in 0u64..n {
+                push_u16_be(mut out, versions[i])
+            }
+        }
+        .SupportedVersionsServer(version) => {
+            push_u16_be(mut out, version)
+        }
+        .SupportedGroups(groups) => {
+            let byte_len = groups.len().wrapping_mul(2u64)
+            if byte_len == 0u64 || byte_len > 65534u64 {
+                return .Err(.MalformedExtension)
+            }
+            push_u16_be(mut out, byte_len.to_u16())
+            for i in 0u64..groups.len() {
+                push_u16_be(mut out, groups[i])
+            }
+        }
+        .SignatureAlgorithms(algs) => {
+            let byte_len = algs.len().wrapping_mul(2u64)
+            if byte_len == 0u64 || byte_len > 65534u64 {
+                return .Err(.MalformedExtension)
+            }
+            push_u16_be(mut out, byte_len.to_u16())
+            for i in 0u64..algs.len() {
+                push_u16_be(mut out, algs[i])
+            }
+        }
+        .KeyShareClient(entries) => {
+            push_u16_be(mut out, 0u16)
+            for i in 0u64..entries.len() {
+                let e = entries[i]
+                let klen = e.key_len.to_u64()
+                if klen == 0u64 || klen > TLS_MAX_KEY_SHARE_LEN {
+                    return .Err(.InvalidKeyShare)
+                }
+                push_u16_be(mut out, e.group)
+                push_u16_be(mut out, e.key_len)
+                // Placeholder zero bytes: metadata-only codec never emits cryptographic key material.
+                for _j in 0u64..klen {
+                    out.push(0u8)
+                }
+            }
+            let list_len = out.len().wrapping_sub(2u64)
+            if list_len > 65535u64 {
+                return .Err(.InvalidKeyShare)
+            }
+            set_u16_be(mut out, 0u64, list_len.to_u16())
+        }
+        .KeyShareServer(entry) => {
+            let klen = entry.key_len.to_u64()
+            if klen == 0u64 || klen > TLS_MAX_KEY_SHARE_LEN {
+                return .Err(.InvalidKeyShare)
+            }
+            push_u16_be(mut out, entry.group)
+            push_u16_be(mut out, entry.key_len)
+            // Placeholder zero bytes: metadata-only codec never emits cryptographic key material.
+            for _j in 0u64..klen {
+                out.push(0u8)
+            }
+        }
+        .KeyShareHrr(group) => {
+            push_u16_be(mut out, group)
+        }
+        .Unknown(u) => {
+            if u.data.len() > 65535u64 {
+                return .Err(.MalformedExtension)
+            }
+            push_bytes(mut out, u.data)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn encode_extensions(exts: [TlsExtension]) -> Result<Vec<u8>, TlsError> {
+    let seen: Vec<u16> = []
+    let out: Vec<u8> = []
+    push_u16_be(mut out, 0u16)
+    for i in 0u64..exts.len() {
+        let ext = exts[i]
+        let et = ext.ext_type()
+        if has_duplicate_ext_type(seen, et) {
+            return .Err(.DuplicateExtension)
+        }
+        seen.push(et)
+        let payload = encode_extension_payload(ext)?
+        if payload.len() > 65535u64 {
+            return .Err(.MalformedExtension)
+        }
+        push_u16_be(mut out, et)
+        push_u16_be(mut out, payload.len().to_u16())
+        push_bytes(mut out, payload)
+    }
+    let total_len = out.len().wrapping_sub(2u64)
+    if total_len > 65535u64 {
+        return .Err(.MalformedExtension)
+    }
+    set_u16_be(mut out, 0u64, total_len.to_u16())
+    .Ok(out)
+}
+
+priv fn decode_sni_extension(data: [u8]) -> Result<TlsExtension, TlsError> {
+    if data.len() < 2u64 {
+        return .Err(.MalformedExtension)
+    }
+    let list_len = read_u16_be(data, 0u64)?.to_u64()
+    if list_len == 0u64 || list_len.wrapping_add(2u64) != data.len() {
+        return .Err(.MalformedExtension)
+    }
+    let hosts: Vec<str> = []
+    let pos = 2u64
+    let end = data.len()
+    while pos < end {
+        if !has_remaining(data, pos, 3u64) {
+            return .Err(.MalformedExtension)
+        }
+        let name_type = data[pos]
+        let name_len = read_u16_be(data, pos.wrapping_add(1u64))?.to_u64()
+        pos = pos.wrapping_add(3u64)
+        if name_type != SNI_HOST_NAME_TYPE {
+            return .Err(.InvalidServerName)
+        }
+        if name_len == 0u64 || !has_remaining(data, pos, name_len) {
+            return .Err(.InvalidServerName)
+        }
+        let buf = std.bytes.Bytes.with_capacity(name_len)
+        for i in 0u64..name_len {
+            let b = data[pos.wrapping_add(i)]
+            if b == 0u8 || b == 10u8 || b == 13u8 || is_ascii_ctl(b) {
+                return .Err(.InvalidServerName)
+            }
+            buf.push_byte(b)
+        }
+        let host = bytes_to_str_checked(buf)?
+        validate_sni_host(host)?
+        hosts.push(host)
+        pos = pos.wrapping_add(name_len)
+    }
+    .Ok(.ServerName(hosts))
+}
+
+priv fn decode_alpn_extension(data: [u8]) -> Result<TlsExtension, TlsError> {
+    if data.len() < 2u64 {
+        return .Err(.MalformedExtension)
+    }
+    let list_len = read_u16_be(data, 0u64)?.to_u64()
+    if list_len == 0u64 || list_len.wrapping_add(2u64) != data.len() {
+        return .Err(.MalformedExtension)
+    }
+    let protos: Vec<str> = []
+    let pos = 2u64
+    let end = data.len()
+    while pos < end {
+        let plen = data[pos].to_u64()
+        pos = pos.wrapping_add(1u64)
+        if plen == 0u64 || !has_remaining(data, pos, plen) {
+            return .Err(.InvalidAlpn)
+        }
+        let buf = std.bytes.Bytes.with_capacity(plen)
+        for i in 0u64..plen {
+            let b = data[pos.wrapping_add(i)]
+            if b == 0u8 || is_ascii_ctl(b) {
+                return .Err(.InvalidAlpn)
+            }
+            buf.push_byte(b)
+        }
+        protos.push(bytes_to_str_checked(buf)?)
+        pos = pos.wrapping_add(plen)
+    }
+    .Ok(.Alpn(protos))
+}
+
+priv fn decode_u16_list_extension(data: [u8]) -> Result<Vec<u16>, TlsError> {
+    if data.len() < 2u64 {
+        return .Err(.MalformedExtension)
+    }
+    let byte_len = read_u16_be(data, 0u64)?.to_u64()
+    if byte_len == 0u64 || (byte_len & 1u64) != 0u64 || byte_len.wrapping_add(2u64) != data.len() {
+        return .Err(.MalformedExtension)
+    }
+    let out: Vec<u16> = []
+    let pos = 2u64
+    while pos < data.len() {
+        out.push(read_u16_be(data, pos)?)
+        pos = pos.wrapping_add(2u64)
+    }
+    .Ok(out)
+}
+
+priv fn decode_supported_versions(data: [u8], is_server: bool) -> Result<TlsExtension, TlsError> {
+    if is_server {
+        if data.len() != 2u64 {
+            return .Err(.MalformedExtension)
+        }
+        return .Ok(.SupportedVersionsServer(read_u16_be(data, 0u64)?))
+    }
+    if data.len() < 1u64 {
+        return .Err(.MalformedExtension)
+    }
+    let byte_len = data[0u64].to_u64()
+    if byte_len == 0u64 || (byte_len & 1u64) != 0u64 || byte_len.wrapping_add(1u64) != data.len() {
+        return .Err(.MalformedExtension)
+    }
+    let versions: Vec<u16> = []
+    let pos = 1u64
+    while pos < data.len() {
+        versions.push(read_u16_be(data, pos)?)
+        pos = pos.wrapping_add(2u64)
+    }
+    .Ok(.SupportedVersionsClient(versions))
+}
+
+priv fn decode_key_share(data: [u8], is_server: bool, is_hrr: bool) -> Result<TlsExtension, TlsError> {
+    if is_hrr {
+        if data.len() != 2u64 {
+            return .Err(.InvalidKeyShare)
+        }
+        return .Ok(.KeyShareHrr(read_u16_be(data, 0u64)?))
+    }
+    if is_server {
+        if data.len() < 4u64 {
+            return .Err(.InvalidKeyShare)
+        }
+        let group = read_u16_be(data, 0u64)?
+        let klen = read_u16_be(data, 2u64)?.to_u64()
+        if klen == 0u64 || klen > TLS_MAX_KEY_SHARE_LEN || klen.wrapping_add(4u64) != data.len() {
+            return .Err(.InvalidKeyShare)
+        }
+        return .Ok(.KeyShareServer(KeyShareMeta { group: group, key_len: klen.to_u16() }))
+    }
+    if data.len() < 2u64 {
+        return .Err(.InvalidKeyShare)
+    }
+    let list_len = read_u16_be(data, 0u64)?.to_u64()
+    if list_len.wrapping_add(2u64) != data.len() {
+        return .Err(.InvalidKeyShare)
+    }
+    let entries: Vec<KeyShareMeta> = []
+    let pos = 2u64
+    let end = data.len()
+    while pos < end {
+        if !has_remaining(data, pos, 4u64) {
+            return .Err(.InvalidKeyShare)
+        }
+        let group = read_u16_be(data, pos)?
+        let klen = read_u16_be(data, pos.wrapping_add(2u64))?.to_u64()
+        pos = pos.wrapping_add(4u64)
+        if klen == 0u64 || klen > TLS_MAX_KEY_SHARE_LEN || !has_remaining(data, pos, klen) {
+            return .Err(.InvalidKeyShare)
+        }
+        entries.push(KeyShareMeta { group: group, key_len: klen.to_u16() })
+        pos = pos.wrapping_add(klen)
+    }
+    .Ok(.KeyShareClient(entries))
+}
+
+priv fn decode_extension_one(
+    ext_type: u16,
+    data: Vec<u8>,
+    is_server: bool,
+    is_hrr: bool,
+) -> Result<TlsExtension, TlsError> {
+    match ext_type {
+        0u16 => decode_sni_extension(data),
+        10u16 => .Ok(.SupportedGroups(decode_u16_list_extension(data)?)),
+        13u16 => .Ok(.SignatureAlgorithms(decode_u16_list_extension(data)?)),
+        16u16 => decode_alpn_extension(data),
+        43u16 => decode_supported_versions(data, is_server),
+        51u16 => decode_key_share(data, is_server, is_hrr),
+        _ => .Ok(.Unknown(UnknownExtension { ext_type: ext_type, data: data.clone() })),
+    }
+}
+
+priv fn decode_extensions(
+    bytes: [u8],
+    offset: u64,
+    is_server: bool,
+    is_hrr: bool,
+) -> Result<Vec<TlsExtension>, TlsError> {
+    if offset == bytes.len() {
+        return .Ok([])
+    }
+    let ext_total = read_u16_be(bytes, offset)?.to_u64()
+    let pos = offset.wrapping_add(2u64)
+    if !has_remaining(bytes, pos, ext_total) {
+        return .Err(.Truncated)
+    }
+    let end = pos.wrapping_add(ext_total)
+    if end != bytes.len() {
+        return .Err(.TrailingBytes)
+    }
+    let seen: Vec<u16> = []
+    let exts: Vec<TlsExtension> = []
+    while pos < end {
+        if end.wrapping_sub(pos) < 4u64 {
+            return .Err(.MalformedExtension)
+        }
+        let ext_type = read_u16_be(bytes, pos)?
+        let ext_len = read_u16_be(bytes, pos.wrapping_add(2u64))?.to_u64()
+        pos = pos.wrapping_add(4u64)
+        if ext_len > end.wrapping_sub(pos) {
+            return .Err(.MalformedExtension)
+        }
+        if has_duplicate_ext_type(seen, ext_type) {
+            return .Err(.DuplicateExtension)
+        }
+        seen.push(ext_type)
+        let data = slice_vec(bytes, pos, ext_len)?
+        exts.push(decode_extension_one(ext_type, data, is_server, is_hrr)?)
+        pos = pos.wrapping_add(ext_len)
+    }
+    .Ok(exts)
+}
+
+/// Encodes a `ClientHello` as a framed TLS handshake message.
+pub fn encode_client_hello(ch: ClientHello) -> Result<Vec<u8>, TlsError> {
+    if !is_valid_legacy_record_version(ch.legacy_version) {
+        return .Err(.InvalidLegacyVersion)
+    }
+    if ch.legacy_session_id.len() > TLS_MAX_SESSION_ID_LEN {
+        return .Err(.InvalidSessionIdLength)
+    }
+    if ch.cipher_suites.len() == 0u64 {
+        return .Err(.EmptyCipherSuites)
+    }
+    if ch.cipher_suites.len().wrapping_mul(2u64) > 65534u64 {
+        return .Err(.HandshakeTooLarge)
+    }
+    if ch.legacy_compression_methods.len() == 0u64 || ch.legacy_compression_methods.len() > 255u64 {
+        return .Err(.EmptyCompressionMethods)
+    }
+    let body: Vec<u8> = []
+    push_u16_be(mut body, ch.legacy_version)
+    for i in 0u64..32u64 {
+        body.push(ch.random[i])
+    }
+    body.push(ch.legacy_session_id.len().to_u8())
+    push_bytes(mut body, ch.legacy_session_id)
+    push_u16_be(mut body, ch.cipher_suites.len().wrapping_mul(2u64).to_u16())
+    for i in 0u64..ch.cipher_suites.len() {
+        push_u16_be(mut body, ch.cipher_suites[i])
+    }
+    body.push(ch.legacy_compression_methods.len().to_u8())
+    push_bytes(mut body, ch.legacy_compression_methods)
+    if ch.extensions.len() > 0u64 {
+        let ext_bytes = encode_extensions(ch.extensions)?
+        push_bytes(mut body, ext_bytes)
+    }
+    encode_handshake(.ClientHello, body)
+}
+
+/// Decodes a framed `ClientHello` handshake message.
+pub fn decode_client_hello(bytes: [u8]) -> Result<ClientHello, TlsError> {
+    let (frame, next_off) = decode_handshake_at(bytes, 0u64)?
+    if next_off != bytes.len() {
+        return .Err(.TrailingBytes)
+    }
+    match frame.msg_type {
+        .ClientHello => {}
+        _ => return .Err(.InvalidHandshakeType),
+    }
+    let b = frame.body
+    if b.len() < 35u64 {
+        return .Err(.Truncated)
+    }
+    let legacy_version = read_u16_be(b, 0u64)?
+    if !is_valid_legacy_record_version(legacy_version) {
+        return .Err(.InvalidLegacyVersion)
+    }
+    let random: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        random[i] = b[2u64.wrapping_add(i)]
+    }
+    let pos = 34u64
+    let sid_len = b[pos].to_u64()
+    pos = pos.wrapping_add(1u64)
+    if sid_len > TLS_MAX_SESSION_ID_LEN {
+        return .Err(.InvalidSessionIdLength)
+    }
+    let legacy_session_id = slice_vec(b, pos, sid_len)?
+    pos = pos.wrapping_add(sid_len)
+    let cs_bytes_len = read_u16_be(b, pos)?.to_u64()
+    pos = pos.wrapping_add(2u64)
+    if cs_bytes_len == 0u64 {
+        return .Err(.EmptyCipherSuites)
+    }
+    if (cs_bytes_len & 1u64) != 0u64 {
+        return .Err(.OddLength)
+    }
+    if !has_remaining(b, pos, cs_bytes_len) {
+        return .Err(.Truncated)
+    }
+    let cipher_suites: Vec<u16> = []
+    let cs_end = pos.wrapping_add(cs_bytes_len)
+    while pos < cs_end {
+        cipher_suites.push(read_u16_be(b, pos)?)
+        pos = pos.wrapping_add(2u64)
+    }
+    if !has_remaining(b, pos, 1u64) {
+        return .Err(.Truncated)
+    }
+    let comp_len = b[pos].to_u64()
+    pos = pos.wrapping_add(1u64)
+    if comp_len == 0u64 {
+        return .Err(.EmptyCompressionMethods)
+    }
+    let legacy_compression_methods = slice_vec(b, pos, comp_len)?
+    pos = pos.wrapping_add(comp_len)
+    let extensions = decode_extensions(b, pos, false, false)?
+    .Ok(ClientHello {
+        legacy_version: legacy_version,
+        random: random,
+        legacy_session_id: legacy_session_id,
+        cipher_suites: cipher_suites,
+        legacy_compression_methods: legacy_compression_methods,
+        extensions: extensions,
+    })
+}
+
+/// Encodes a `ServerHello` (or `HelloRetryRequest`) as a framed TLS handshake message.
+pub fn encode_server_hello(sh: ServerHello) -> Result<Vec<u8>, TlsError> {
+    if !is_valid_legacy_record_version(sh.legacy_version) {
+        return .Err(.InvalidLegacyVersion)
+    }
+    if sh.legacy_session_id_echo.len() > TLS_MAX_SESSION_ID_LEN {
+        return .Err(.InvalidSessionIdLength)
+    }
+    let body: Vec<u8> = []
+    push_u16_be(mut body, sh.legacy_version)
+    for i in 0u64..32u64 {
+        body.push(sh.random[i])
+    }
+    body.push(sh.legacy_session_id_echo.len().to_u8())
+    push_bytes(mut body, sh.legacy_session_id_echo)
+    push_u16_be(mut body, sh.cipher_suite)
+    body.push(sh.legacy_compression_method)
+    if sh.extensions.len() > 0u64 {
+        let ext_bytes = encode_extensions(sh.extensions)?
+        push_bytes(mut body, ext_bytes)
+    }
+    encode_handshake(.ServerHello, body)
+}
+
+/// Decodes a framed `ServerHello` (or `HelloRetryRequest`) handshake message.
+pub fn decode_server_hello(bytes: [u8]) -> Result<ServerHello, TlsError> {
+    let (frame, next_off) = decode_handshake_at(bytes, 0u64)?
+    if next_off != bytes.len() {
+        return .Err(.TrailingBytes)
+    }
+    match frame.msg_type {
+        .ServerHello => {}
+        _ => return .Err(.InvalidHandshakeType),
+    }
+    let b = frame.body
+    if b.len() < 35u64 {
+        return .Err(.Truncated)
+    }
+    let legacy_version = read_u16_be(b, 0u64)?
+    if !is_valid_legacy_record_version(legacy_version) {
+        return .Err(.InvalidLegacyVersion)
+    }
+    let random: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        random[i] = b[2u64.wrapping_add(i)]
+    }
+    let pos = 34u64
+    let sid_len = b[pos].to_u64()
+    pos = pos.wrapping_add(1u64)
+    if sid_len > TLS_MAX_SESSION_ID_LEN {
+        return .Err(.InvalidSessionIdLength)
+    }
+    let legacy_session_id_echo = slice_vec(b, pos, sid_len)?
+    pos = pos.wrapping_add(sid_len)
+    let cipher_suite = read_u16_be(b, pos)?
+    pos = pos.wrapping_add(2u64)
+    if !has_remaining(b, pos, 1u64) {
+        return .Err(.Truncated)
+    }
+    let legacy_compression_method = b[pos]
+    pos = pos.wrapping_add(1u64)
+    let is_hrr = is_hello_retry_request_random(random)
+    let extensions = decode_extensions(b, pos, true, is_hrr)?
+    .Ok(ServerHello {
+        legacy_version: legacy_version,
+        random: random,
+        legacy_session_id_echo: legacy_session_id_echo,
+        cipher_suite: cipher_suite,
+        legacy_compression_method: legacy_compression_method,
+        extensions: extensions,
+    })
+}
+
+/// Returns the first SNI hostname advertised in a `ClientHello`, if present.
+pub fn ClientHello.server_name(ch: ClientHello) -> Option<str> {
+    for i in 0u64..ch.extensions.len() {
+        match ch.extensions[i] {
+            .ServerName(hosts) => {
+                if hosts.len() > 0u64 {
+                    return .Some(hosts[0u64].clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// Returns the ALPN protocol list advertised in a `ClientHello`.
+pub fn ClientHello.alpn_protocols(ch: ClientHello) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..ch.extensions.len() {
+        match ch.extensions[i] {
+            .Alpn(protos) => {
+                for j in 0u64..protos.len() {
+                    out.push(protos[j].clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Returns true if `ClientHello` advertises TLS 1.3 (`0x0304`) in `supported_versions`.
+pub fn ClientHello.supports_tls13(ch: ClientHello) -> bool {
+    for i in 0u64..ch.extensions.len() {
+        match ch.extensions[i] {
+            .SupportedVersionsClient(versions) => {
+                for j in 0u64..versions.len() {
+                    if versions[j] == TLS_VERSION_13 {
+                        return true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Returns the selected version from a `ServerHello`'s `supported_versions` extension, if any.
+pub fn ServerHello.selected_version(sh: ServerHello) -> Option<u16> {
+    for i in 0u64..sh.extensions.len() {
+        match sh.extensions[i] {
+            .SupportedVersionsServer(v) => return .Some(v),
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn push_u64_dec(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let digits: Vec<u8> = []
+    let v = value
+    while v > 0u64 {
+        digits.push((B_ZERO.to_u64().wrapping_add(v % 10u64)).to_u8())
+        v = v / 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i = i.wrapping_sub(1u64)
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn push_hex_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    for i in 0u64..data.len() {
+        let b = data[i].to_u64()
+        out.push_byte(HEX_DIGITS[(b >> 4u64) & 0x0fu64])
+        out.push_byte(HEX_DIGITS[b & 0x0fu64])
+    }
+}
+
+priv fn push_hex_arr32(mut out: std.bytes.Bytes, data: [u8; 32]) {
+    for i in 0u64..32u64 {
+        let b = data[i].to_u64()
+        out.push_byte(HEX_DIGITS[(b >> 4u64) & 0x0fu64])
+        out.push_byte(HEX_DIGITS[b & 0x0fu64])
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_u16_array_json(mut out: std.bytes.Bytes, vals: [u16]) {
+    out.push_byte(B_LBRACKET)
+    for i in 0u64..vals.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        push_u64_dec(mut out, vals[i].to_u64())
+    }
+    out.push_byte(B_RBRACKET)
+}
+
+priv fn push_str_array_json(mut out: std.bytes.Bytes, vals: [str]) {
+    out.push_byte(B_LBRACKET)
+    for i in 0u64..vals.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        push_json_str(mut out, vals[i])
+    }
+    out.push_byte(B_RBRACKET)
+}
+
+priv fn push_ext_json(mut out: std.bytes.Bytes, ext: TlsExtension) {
+    out.push_str("{\"type\":")
+    push_u64_dec(mut out, ext.ext_type().to_u64())
+    out.push_str(",\"value\":")
+    match ext {
+        .ServerName(hosts) => push_str_array_json(mut out, hosts),
+        .Alpn(protos) => push_str_array_json(mut out, protos),
+        .SupportedVersionsClient(vs) => push_u16_array_json(mut out, vs),
+        .SupportedVersionsServer(v) => push_u64_dec(mut out, v.to_u64()),
+        .SupportedGroups(gs) => push_u16_array_json(mut out, gs),
+        .SignatureAlgorithms(algs) => push_u16_array_json(mut out, algs),
+        .KeyShareClient(entries) => {
+            out.push_byte(B_LBRACKET)
+            for i in 0u64..entries.len() {
+                if i > 0u64 {
+                    out.push_byte(B_COMMA)
+                }
+                let e = entries[i]
+                out.push_str("{\"group\":")
+                push_u64_dec(mut out, e.group.to_u64())
+                out.push_str(",\"key_len\":")
+                push_u64_dec(mut out, e.key_len.to_u64())
+                out.push_byte(B_RBRACE)
+            }
+            out.push_byte(B_RBRACKET)
+        }
+        .KeyShareServer(e) => {
+            out.push_str("{\"group\":")
+            push_u64_dec(mut out, e.group.to_u64())
+            out.push_str(",\"key_len\":")
+            push_u64_dec(mut out, e.key_len.to_u64())
+            out.push_byte(B_RBRACE)
+        }
+        .KeyShareHrr(group) => push_u64_dec(mut out, group.to_u64()),
+        .Unknown(u) => {
+            out.push_byte(B_QUOTE)
+            push_hex_bytes(mut out, u.data)
+            out.push_byte(B_QUOTE)
+        }
+    }
+    out.push_byte(B_RBRACE)
+}
+
+/// Emits a deterministic JSON snapshot of a `TlsRecord`.
+pub fn TlsRecord.snapshot_json(rec: TlsRecord) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"schema\":\"tls_record.v1\",\"kind\":\"record\",\"content_type\":\"")
+    out.push_str(rec.content_type.label())
+    out.push_str("\",\"legacy_record_version\":")
+    push_u64_dec(mut out, rec.legacy_record_version.to_u64())
+    out.push_str(",\"length\":")
+    push_u64_dec(mut out, rec.fragment.len())
+    out.push_byte(B_RBRACE)
+    bytes_to_str_lossless(out)
+}
+
+/// Emits a deterministic JSON snapshot of a `TlsAlert`.
+pub fn TlsAlert.snapshot_json(alert: TlsAlert) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    out.push_str("{\"schema\":\"tls_record.v1\",\"kind\":\"alert\",\"level\":\"")
+    out.push_str(alert.level.label())
+    out.push_str("\",\"description\":\"")
+    out.push_str(alert.description.label())
+    out.push_str("\",\"code\":")
+    push_u64_dec(mut out, alert.description.to_u8().to_u64())
+    out.push_byte(B_RBRACE)
+    bytes_to_str_lossless(out)
+}
+
+/// Emits a deterministic JSON snapshot of a `ClientHello`.
+pub fn ClientHello.snapshot_json(ch: ClientHello) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"schema\":\"tls_record.v1\",\"kind\":\"client_hello\",\"legacy_version\":")
+    push_u64_dec(mut out, ch.legacy_version.to_u64())
+    out.push_str(",\"random\":\"")
+    push_hex_arr32(mut out, ch.random)
+    out.push_str("\",\"session_id_len\":")
+    push_u64_dec(mut out, ch.legacy_session_id.len())
+    out.push_str(",\"cipher_suites\":")
+    push_u16_array_json(mut out, ch.cipher_suites)
+    out.push_str(",\"extensions\":[")
+    for i in 0u64..ch.extensions.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        push_ext_json(mut out, ch.extensions[i])
+    }
+    out.push_str("]}")
+    bytes_to_str_lossless(out)
+}
+
+/// Emits a deterministic JSON snapshot of a `ServerHello`.
+pub fn ServerHello.snapshot_json(sh: ServerHello) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"schema\":\"tls_record.v1\",\"kind\":\"server_hello\",\"legacy_version\":")
+    push_u64_dec(mut out, sh.legacy_version.to_u64())
+    out.push_str(",\"random\":\"")
+    push_hex_arr32(mut out, sh.random)
+    out.push_str("\",\"is_hrr\":")
+    out.push_str(if sh.is_hello_retry_request() { "true" } else { "false" })
+    out.push_str(",\"downgrade_sentinel\":\"")
+    out.push_str(detect_downgrade_sentinel(sh.random).label())
+    out.push_str("\",\"session_id_len\":")
+    push_u64_dec(mut out, sh.legacy_session_id_echo.len())
+    out.push_str(",\"cipher_suite\":")
+    push_u64_dec(mut out, sh.cipher_suite.to_u64())
+    out.push_str(",\"extensions\":[")
+    for i in 0u64..sh.extensions.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        push_ext_json(mut out, sh.extensions[i])
+    }
+    out.push_str("]}")
+    bytes_to_str_lossless(out)
+}

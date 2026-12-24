@@ -1,0 +1,1937 @@
+namespace bm_raft_core
+
+/// Parts-per-million probability denominator (1,000,000 = 100%).
+pub const PPM_SCALE: u64 = 1000000u64
+/// Default minimum election timeout in simulator ticks.
+pub const DEFAULT_ELECTION_TIMEOUT_MIN: u64 = 10u64
+/// Default maximum election timeout in simulator ticks.
+pub const DEFAULT_ELECTION_TIMEOUT_MAX: u64 = 20u64
+/// Default leader heartbeat interval in simulator ticks.
+pub const DEFAULT_HEARTBEAT_INTERVAL: u64 = 3u64
+/// Default maximum log entries carried by a single `AppendEntries` RPC.
+pub const DEFAULT_MAX_ENTRIES_PER_APPEND: u64 = 16u64
+
+priv const SM_INC: u64 = 0x9e3779b97f4a7c15u64
+priv const SM_MUL1: u64 = 0xbf58476d1ce4e5b9u64
+priv const SM_MUL2: u64 = 0x94d049bb133111ebu64
+priv const XS_MUL: u64 = 0x2545f4914f6cdd1du64
+priv const FALLBACK_SEED: u64 = 0x6a09e667f3bcc909u64
+priv const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325u64
+priv const FNV_PRIME: u64 = 0x100000001b3u64
+
+priv fn clamp_ppm(p: u64) -> u64 {
+    if p > PPM_SCALE { PPM_SCALE } else { p }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a <= b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+priv fn fnv_mix_u64(h: u64, v: u64) -> u64 {
+    let acc = h
+    for i in 0u64..8u64 {
+        let byte = (v >> (i * 8u64)) & 0xffu64
+        acc = (acc ^ byte).wrapping_mul(FNV_PRIME)
+    }
+    acc
+}
+
+priv fn fnv_mix_str(h: u64, s: str) -> u64 {
+    let acc = fnv_mix_u64(h, s.len())
+    for i in 0u64..s.len() {
+        acc = (acc ^ s.byte(i).to_u64()).wrapping_mul(FNV_PRIME)
+    }
+    acc
+}
+
+priv fn hex_digit_lower(nib: u8) -> u8 {
+    if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+}
+
+priv fn push_u64_hex(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("0x")
+    for i in 0u64..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = ((v >> shift) & 0xfu64).to_u8()
+        out.push_byte(hex_digit_lower(nib))
+    }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 8u8 {
+            out.push_byte(92u8)
+            out.push_byte(98u8)
+        } else if b == 12u8 {
+            out.push_byte(92u8)
+            out.push_byte(102u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(b >> 4u8))
+            out.push_byte(hex_digit_lower(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    push_json_escaped(mut out, s)
+    out.push_byte(34u8)
+}
+
+priv fn bytes_to_str_safe(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+/// Mixes a 64-bit integer with SplitMix64.
+pub fn splitmix64(x: u64) -> u64 {
+    let z = x.wrapping_add(SM_INC)
+    z = (z ^ (z >> 30u64)).wrapping_mul(SM_MUL1)
+    z = (z ^ (z >> 27u64)).wrapping_mul(SM_MUL2)
+    z ^ (z >> 31u64)
+}
+
+/// Deterministic xorshift64* PRNG seeded through SplitMix64.
+@derive(Copy)
+pub struct SimRng {
+    pub state: u64,
+}
+
+/// Creates a deterministic PRNG initialized from `seed`.
+pub fn SimRng.new(seed: u64) -> SimRng {
+    let mixed = splitmix64(seed)
+    SimRng { state: if mixed == 0u64 { FALLBACK_SEED } else { mixed } }
+}
+
+/// Advances the generator and returns the next 64-bit value.
+pub fn SimRng.next_u64(mut r: SimRng) -> u64 {
+    let x = if r.state == 0u64 { FALLBACK_SEED } else { r.state }
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    r.state = x
+    x.wrapping_mul(XS_MUL)
+}
+
+/// Returns a value in `[lo, hi]` inclusive (returns `lo` when `hi <= lo`).
+pub fn SimRng.next_range_incl(mut r: SimRng, lo: u64, hi: u64) -> u64 {
+    if hi <= lo {
+        return lo
+    }
+    let span = hi - lo + 1u64
+    lo + (r.next_u64() % span)
+}
+
+/// Returns `true` with probability `prob_ppm / PPM_SCALE`.
+pub fn SimRng.next_bool_ppm(mut r: SimRng, prob_ppm: u64) -> bool {
+    let p = clamp_ppm(prob_ppm)
+    if p == 0u64 {
+        return false
+    }
+    if p >= PPM_SCALE {
+        return true
+    }
+    (r.next_u64() % PPM_SCALE) < p
+}
+
+/// Role held by a Raft node in its current term.
+@derive(Copy)
+pub enum Role {
+    Follower,
+    Candidate,
+    Leader,
+}
+
+/// Converts a `Role` to a stable numeric tag (`0`, `1`, `2`).
+pub fn Role.to_u8(r: Role) -> u8 {
+    match r {
+        .Follower => 0u8,
+        .Candidate => 1u8,
+        .Leader => 2u8,
+    }
+}
+
+/// Returns the lowercase JSON name of a `Role`.
+pub fn Role.as_str(r: Role) -> str {
+    match r {
+        .Follower => "follower",
+        .Candidate => "candidate",
+        .Leader => "leader",
+    }
+}
+
+/// Error returned by Raft proposal, snapshot, and simulator operations.
+@derive(Copy)
+pub enum RaftError {
+    NotLeader,
+    NoLeader,
+    NodeNotFound,
+    NodeCrashed,
+    InvalidSnapshot,
+}
+
+/// Single replicated log entry with 1-based `index`.
+pub struct LogEntry {
+    pub term: u64,
+    pub index: u64,
+    pub command: str,
+}
+
+/// Constructs a log entry for `(term, index, command)`.
+pub fn LogEntry.new(term: u64, index: u64, command: str) -> LogEntry {
+    LogEntry { term: term, index: index, command: command.clone() }
+}
+
+priv fn clone_entry(e: LogEntry) -> LogEntry {
+    LogEntry { term: e.term, index: e.index, command: e.command.clone() }
+}
+
+priv fn clone_entries(src: Vec<LogEntry>) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = []
+    for i in 0u64..src.len() {
+        out.push(clone_entry(src[i]))
+    }
+    out
+}
+
+priv fn clone_u32s(src: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+/// Compaction snapshot metadata anchored at `(last_included_index, last_included_term)`.
+pub struct SnapshotMeta {
+    pub last_included_index: u64,
+    pub last_included_term: u64,
+    pub data: str,
+}
+
+/// Constructs an empty baseline snapshot at index 0, term 0.
+pub fn SnapshotMeta.empty() -> SnapshotMeta {
+    SnapshotMeta { last_included_index: 0u64, last_included_term: 0u64, data: "" }
+}
+
+priv fn clone_snapshot(s: SnapshotMeta) -> SnapshotMeta {
+    SnapshotMeta {
+        last_included_index: s.last_included_index,
+        last_included_term: s.last_included_term,
+        data: s.data.clone(),
+    }
+}
+
+/// Durable Raft state saved across crashes and restored on restart.
+pub struct PersistedState {
+    pub current_term: u64,
+    pub voted_for: Option<u32>,
+    pub log: Vec<LogEntry>,
+    pub snapshot: SnapshotMeta,
+}
+
+/// Raft `RequestVote` RPC payload.
+@derive(Copy)
+pub struct RequestVote {
+    pub term: u64,
+    pub candidate_id: u32,
+    pub last_log_index: u64,
+    pub last_log_term: u64,
+}
+
+/// Raft `RequestVoteReply` RPC payload.
+@derive(Copy)
+pub struct RequestVoteReply {
+    pub term: u64,
+    pub vote_granted: bool,
+    pub voter_id: u32,
+}
+
+/// Raft `AppendEntries` RPC payload.
+pub struct AppendEntries {
+    pub term: u64,
+    pub leader_id: u32,
+    pub prev_log_index: u64,
+    pub prev_log_term: u64,
+    pub entries: Vec<LogEntry>,
+    pub leader_commit: u64,
+}
+
+/// Raft `AppendEntriesReply` RPC payload with fast-backup conflict hints.
+@derive(Copy)
+pub struct AppendEntriesReply {
+    pub term: u64,
+    pub success: bool,
+    pub match_index: u64,
+    pub conflict_index: u64,
+    pub conflict_term: u64,
+    pub follower_id: u32,
+}
+
+/// Raft `InstallSnapshot` RPC payload.
+pub struct InstallSnapshot {
+    pub term: u64,
+    pub leader_id: u32,
+    pub last_included_index: u64,
+    pub last_included_term: u64,
+    pub offset: u64,
+    pub data: str,
+    pub done: bool,
+}
+
+/// Raft `InstallSnapshotReply` RPC payload.
+@derive(Copy)
+pub struct InstallSnapshotReply {
+    pub term: u64,
+    pub last_included_index: u64,
+    pub success: bool,
+    pub follower_id: u32,
+}
+
+/// Tagged union of all Raft RPC request and reply messages.
+pub enum RpcMessage {
+    RequestVote(RequestVote),
+    RequestVoteReply(RequestVoteReply),
+    AppendEntries(AppendEntries),
+    AppendEntriesReply(AppendEntriesReply),
+    InstallSnapshot(InstallSnapshot),
+    InstallSnapshotReply(InstallSnapshotReply),
+}
+
+priv fn rpc_kind_tag(msg: RpcMessage) -> u64 {
+    match msg {
+        .RequestVote(_) => 1u64,
+        .RequestVoteReply(_) => 2u64,
+        .AppendEntries(_) => 3u64,
+        .AppendEntriesReply(_) => 4u64,
+        .InstallSnapshot(_) => 5u64,
+        .InstallSnapshotReply(_) => 6u64,
+    }
+}
+
+priv fn rpc_term(msg: RpcMessage) -> u64 {
+    match msg {
+        .RequestVote(r) => r.term,
+        .RequestVoteReply(r) => r.term,
+        .AppendEntries(r) => r.term,
+        .AppendEntriesReply(r) => r.term,
+        .InstallSnapshot(r) => r.term,
+        .InstallSnapshotReply(r) => r.term,
+    }
+}
+
+priv fn clone_rpc_msg(msg: RpcMessage) -> RpcMessage {
+    match msg {
+        .RequestVote(r) => .RequestVote(r),
+        .RequestVoteReply(r) => .RequestVoteReply(r),
+        .AppendEntries(r) => .AppendEntries(AppendEntries {
+            term: r.term,
+            leader_id: r.leader_id,
+            prev_log_index: r.prev_log_index,
+            prev_log_term: r.prev_log_term,
+            entries: clone_entries(r.entries),
+            leader_commit: r.leader_commit,
+        }),
+        .AppendEntriesReply(r) => .AppendEntriesReply(r),
+        .InstallSnapshot(r) => .InstallSnapshot(InstallSnapshot {
+            term: r.term,
+            leader_id: r.leader_id,
+            last_included_index: r.last_included_index,
+            last_included_term: r.last_included_term,
+            offset: r.offset,
+            data: r.data.clone(),
+            done: r.done,
+        }),
+        .InstallSnapshotReply(r) => .InstallSnapshotReply(r),
+    }
+}
+
+/// Network envelope carrying an RPC message between two nodes.
+pub struct Envelope {
+    pub from: u32,
+    pub to: u32,
+    pub send_tick: u64,
+    pub deliver_tick: u64,
+    pub seq: u64,
+    pub msg: RpcMessage,
+}
+
+/// Timing and batching configuration for a Raft node and cluster simulator.
+@derive(Copy)
+pub struct RaftConfig {
+    pub election_timeout_min: u64,
+    pub election_timeout_max: u64,
+    pub heartbeat_interval: u64,
+    pub max_entries_per_append: u64,
+    pub snapshot_threshold: u64,
+}
+
+/// Returns the default deterministic `RaftConfig`.
+pub fn RaftConfig.default() -> RaftConfig {
+    RaftConfig {
+        election_timeout_min: DEFAULT_ELECTION_TIMEOUT_MIN,
+        election_timeout_max: DEFAULT_ELECTION_TIMEOUT_MAX,
+        heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+        max_entries_per_append: DEFAULT_MAX_ENTRIES_PER_APPEND,
+        snapshot_threshold: 0u64,
+    }
+}
+
+/// Returns `true` if a candidate's log `(cand_term, cand_index)` is at least as up-to-date
+/// as a voter's log `(voter_term, voter_index)` per Raft section 5.4.1.
+pub fn is_log_up_to_date(
+    cand_term: u64,
+    cand_index: u64,
+    voter_term: u64,
+    voter_index: u64,
+) -> bool {
+    if cand_term != voter_term {
+        cand_term > voter_term
+    } else {
+        cand_index >= voter_index
+    }
+}
+
+priv fn contains_u32(list: Vec<u32>, target: u32) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_peer_pos(peers: Vec<u32>, target: u32) -> Option<u64> {
+    for i in 0u64..peers.len() {
+        if peers[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Single deterministic Raft consensus state machine node.
+pub struct RaftNode {
+    pub id: u32,
+    pub peers: Vec<u32>,
+    pub role: Role,
+    pub current_term: u64,
+    pub voted_for: Option<u32>,
+    pub log: Vec<LogEntry>,
+    pub snapshot: SnapshotMeta,
+    pub commit_index: u64,
+    pub last_applied: u64,
+    pub next_index: Vec<u64>,
+    pub match_index: Vec<u64>,
+    pub votes_received: Vec<u32>,
+    pub election_elapsed: u64,
+    pub election_timeout: u64,
+    pub heartbeat_elapsed: u64,
+    pub crashed: bool,
+    pub cfg: RaftConfig,
+    pub leader_hint: Option<u32>,
+    pub election_count: u64,
+    pub heartbeat_count: u64,
+    pub applied_count: u64,
+    pub applied_commands: Vec<str>,
+    pub step_down_count: u64,
+    pub stale_reject_count: u64,
+    pub conflict_truncations: u64,
+    pub snapshot_installs: u64,
+}
+
+/// Constructs a follower node initialized at term 0 with an empty log.
+pub fn RaftNode.new(id: u32, all_node_ids: Vec<u32>, cfg: RaftConfig, election_timeout: u64) -> RaftNode {
+    let peers: Vec<u32> = []
+    let next_index: Vec<u64> = []
+    let match_index: Vec<u64> = []
+    for i in 0u64..all_node_ids.len() {
+        let pid = all_node_ids[i]
+        if pid != id {
+            peers.push(pid)
+            next_index.push(1u64)
+            match_index.push(0u64)
+        }
+    }
+    let min_t = max_u64(1u64, cfg.election_timeout_min)
+    let max_t = max_u64(min_t, cfg.election_timeout_max)
+    let norm_cfg = RaftConfig {
+        election_timeout_min: min_t,
+        election_timeout_max: max_t,
+        heartbeat_interval: max_u64(1u64, cfg.heartbeat_interval),
+        max_entries_per_append: max_u64(1u64, cfg.max_entries_per_append),
+        snapshot_threshold: cfg.snapshot_threshold,
+    }
+    RaftNode {
+        id: id,
+        peers: peers,
+        role: .Follower,
+        current_term: 0u64,
+        voted_for: .None,
+        log: [],
+        snapshot: SnapshotMeta.empty(),
+        commit_index: 0u64,
+        last_applied: 0u64,
+        next_index: next_index,
+        match_index: match_index,
+        votes_received: [],
+        election_elapsed: 0u64,
+        election_timeout: max_u64(1u64, election_timeout),
+        heartbeat_elapsed: 0u64,
+        crashed: false,
+        cfg: norm_cfg,
+        leader_hint: .None,
+        election_count: 0u64,
+        heartbeat_count: 0u64,
+        applied_count: 0u64,
+        applied_commands: [],
+        step_down_count: 0u64,
+        stale_reject_count: 0u64,
+        conflict_truncations: 0u64,
+        snapshot_installs: 0u64,
+    }
+}
+
+/// Returns the total cluster size including this node.
+pub fn RaftNode.cluster_size(node: RaftNode) -> u64 {
+    node.peers.len() + 1u64
+}
+
+/// Returns the strict majority quorum size `(N / 2) + 1`.
+pub fn RaftNode.quorum_size(node: RaftNode) -> u64 {
+    (node.cluster_size() / 2u64) + 1u64
+}
+
+/// Returns the total logical log length (snapshot index plus live entries).
+pub fn RaftNode.log_len(node: RaftNode) -> u64 {
+    node.snapshot.last_included_index + node.log.len()
+}
+
+/// Returns the 1-based index of the last log entry (or `snapshot.last_included_index` when empty).
+pub fn RaftNode.last_log_index(node: RaftNode) -> u64 {
+    if node.log.len() > 0u64 {
+        node.log[node.log.len() - 1u64].index
+    } else {
+        node.snapshot.last_included_index
+    }
+}
+
+/// Returns the term of the last log entry (or `snapshot.last_included_term` when empty).
+pub fn RaftNode.last_log_term(node: RaftNode) -> u64 {
+    if node.log.len() > 0u64 {
+        node.log[node.log.len() - 1u64].term
+    } else {
+        node.snapshot.last_included_term
+    }
+}
+
+/// Looks up the term stored at 1-based `index`, returning `.None` if compacted or absent.
+pub fn RaftNode.term_at(node: RaftNode, index: u64) -> Option<u64> {
+    if index == 0u64 {
+        return .Some(0u64)
+    }
+    if index == node.snapshot.last_included_index {
+        return .Some(node.snapshot.last_included_term)
+    }
+    if index < node.snapshot.last_included_index {
+        return .None
+    }
+    let off = index - node.snapshot.last_included_index - 1u64
+    if off < node.log.len() {
+        .Some(node.log[off].term)
+    } else {
+        .None
+    }
+}
+
+/// Looks up the live log entry at 1-based `index`, returning `.None` if compacted or absent.
+pub fn RaftNode.entry_at(node: RaftNode, index: u64) -> Option<LogEntry> {
+    if index <= node.snapshot.last_included_index {
+        return .None
+    }
+    let off = index - node.snapshot.last_included_index - 1u64
+    if off < node.log.len() {
+        .Some(clone_entry(node.log[off]))
+    } else {
+        .None
+    }
+}
+
+/// Transitions the node to `Follower` at `new_term`, clearing votes if the term increased.
+pub fn RaftNode.become_follower(mut node: RaftNode, new_term: u64) {
+    let was_non_follower = Role.to_u8(node.role) != Role.to_u8(.Follower)
+    if new_term > node.current_term {
+        node.current_term = new_term
+        node.voted_for = .None
+        node.leader_hint = .None
+    }
+    node.role = .Follower
+    node.votes_received = []
+    node.heartbeat_elapsed = 0u64
+    if was_non_follower {
+        node.step_down_count += 1u64
+    }
+}
+
+priv fn apply_committed(mut node: RaftNode) {
+    if node.last_applied < node.snapshot.last_included_index {
+        node.last_applied = node.snapshot.last_included_index
+    }
+    if node.commit_index < node.snapshot.last_included_index {
+        node.commit_index = node.snapshot.last_included_index
+    }
+    let upper = min_u64(node.commit_index, node.last_log_index())
+    while node.last_applied < upper {
+        let next_idx = node.last_applied + 1u64
+        match node.entry_at(next_idx) {
+            .Some(entry) => {
+                node.applied_commands.push(entry.command)
+                node.applied_count += 1u64
+                node.last_applied = next_idx
+            }
+            .None => {
+                break
+            }
+        }
+    }
+}
+
+priv fn become_leader(mut node: RaftNode) {
+    node.role = .Leader
+    node.leader_hint = .Some(node.id)
+    node.heartbeat_elapsed = 0u64
+    node.election_elapsed = 0u64
+    let next_idx = node.last_log_index() + 1u64
+    let new_next: Vec<u64> = []
+    let new_match: Vec<u64> = []
+    for _i in 0u64..node.peers.len() {
+        new_next.push(next_idx)
+        new_match.push(0u64)
+    }
+    node.next_index = new_next
+    node.match_index = new_match
+}
+
+priv fn build_append_or_snapshot(node: RaftNode, peer_pos: u64) -> RpcMessage {
+    let ni = node.next_index[peer_pos]
+    if ni <= node.snapshot.last_included_index {
+        return .InstallSnapshot(InstallSnapshot {
+            term: node.current_term,
+            leader_id: node.id,
+            last_included_index: node.snapshot.last_included_index,
+            last_included_term: node.snapshot.last_included_term,
+            offset: 0u64,
+            data: node.snapshot.data.clone(),
+            done: true,
+        })
+    }
+    let prev_index = ni - 1u64
+    let prev_term = match node.term_at(prev_index) {
+        .Some(t) => t,
+        .None => node.snapshot.last_included_term,
+    }
+    let entries: Vec<LogEntry> = []
+    let last_idx = node.last_log_index()
+    let cap = max_u64(1u64, node.cfg.max_entries_per_append)
+    let cur = ni
+    let pushed = 0u64
+    while cur <= last_idx && pushed < cap {
+        match node.entry_at(cur) {
+            .Some(e) => {
+                entries.push(e)
+                pushed += 1u64
+            }
+            .None => {
+                break
+            }
+        }
+        cur += 1u64
+    }
+    .AppendEntries(AppendEntries {
+        term: node.current_term,
+        leader_id: node.id,
+        prev_log_index: prev_index,
+        prev_log_term: prev_term,
+        entries: entries,
+        leader_commit: node.commit_index,
+    })
+}
+
+/// Starts a new election term, votes for self, and returns outbound `RequestVote` envelopes.
+/// Single-node clusters promote immediately to `Leader`.
+pub fn RaftNode.start_election(mut node: RaftNode, now_tick: u64, next_timeout: u64) -> Vec<Envelope> {
+    let out: Vec<Envelope> = []
+    if node.crashed {
+        return out
+    }
+    node.current_term += 1u64
+    node.role = .Candidate
+    node.voted_for = .Some(node.id)
+    node.leader_hint = .None
+    node.votes_received = [node.id]
+    node.election_elapsed = 0u64
+    node.election_timeout = max_u64(1u64, next_timeout)
+    node.election_count += 1u64
+    if node.votes_received.len() >= node.quorum_size() {
+        become_leader(mut node)
+        return out
+    }
+    let last_idx = node.last_log_index()
+    let last_term = node.last_log_term()
+    for i in 0u64..node.peers.len() {
+        out.push(Envelope {
+            from: node.id,
+            to: node.peers[i],
+            send_tick: now_tick,
+            deliver_tick: now_tick,
+            seq: 0u64,
+            msg: .RequestVote(RequestVote {
+                term: node.current_term,
+                candidate_id: node.id,
+                last_log_index: last_idx,
+                last_log_term: last_term,
+            }),
+        })
+    }
+    out
+}
+
+/// Produces outbound `AppendEntries` or `InstallSnapshot` envelopes for every peer.
+pub fn RaftNode.broadcast_append_entries(mut node: RaftNode, now_tick: u64) -> Vec<Envelope> {
+    let out: Vec<Envelope> = []
+    if node.crashed || Role.to_u8(node.role) != Role.to_u8(.Leader) {
+        return out
+    }
+    node.heartbeat_elapsed = 0u64
+    node.heartbeat_count += 1u64
+    for i in 0u64..node.peers.len() {
+        out.push(Envelope {
+            from: node.id,
+            to: node.peers[i],
+            send_tick: now_tick,
+            deliver_tick: now_tick,
+            seq: 0u64,
+            msg: build_append_or_snapshot(node, i),
+        })
+    }
+    out
+}
+
+/// Advances the leader's `commit_index` using only entries from `current_term` (Raft 5.4.2).
+pub fn RaftNode.advance_commit_index(mut node: RaftNode) -> bool {
+    if Role.to_u8(node.role) != Role.to_u8(.Leader) {
+        return false
+    }
+    let quorum = node.quorum_size()
+    let last_idx = node.last_log_index()
+    let advanced = false
+    let n = last_idx
+    while n > node.commit_index {
+        let is_cur_term = match node.term_at(n) {
+            .Some(t) => t == node.current_term,
+            .None => false,
+        }
+        if is_cur_term {
+            let count = 1u64
+            for i in 0u64..node.match_index.len() {
+                if node.match_index[i] >= n {
+                    count += 1u64
+                }
+            }
+            if count >= quorum {
+                node.commit_index = n
+                advanced = true
+                break
+            }
+        }
+        n -= 1u64
+    }
+    if advanced {
+        apply_committed(mut node)
+    }
+    advanced
+}
+
+/// Appends a new command to the leader's log and returns its 1-based index.
+pub fn RaftNode.propose(mut node: RaftNode, command: str) -> Result<u64, RaftError> {
+    if node.crashed {
+        return .Err(.NodeCrashed)
+    }
+    if Role.to_u8(node.role) != Role.to_u8(.Leader) {
+        return .Err(.NotLeader)
+    }
+    let idx = node.last_log_index() + 1u64
+    node.log.push(LogEntry { term: node.current_term, index: idx, command: command.clone() })
+    let _ = node.advance_commit_index()
+    .Ok(idx)
+}
+
+/// Compacts committed entries through `up_to_index` into the node's local snapshot.
+pub fn RaftNode.create_snapshot(mut node: RaftNode, up_to_index: u64, data: str) -> bool {
+    if up_to_index <= node.snapshot.last_included_index || up_to_index > node.commit_index {
+        return false
+    }
+    let snap_term = match node.term_at(up_to_index) {
+        .Some(t) => t,
+        .None => return false,
+    }
+    let remaining: Vec<LogEntry> = []
+    for i in 0u64..node.log.len() {
+        let e = node.log[i]
+        if e.index > up_to_index {
+            remaining.push(clone_entry(e))
+        }
+    }
+    node.log = remaining
+    node.snapshot = SnapshotMeta {
+        last_included_index: up_to_index,
+        last_included_term: snap_term,
+        data: data.clone(),
+    }
+    if node.last_applied < up_to_index {
+        node.last_applied = up_to_index
+    }
+    true
+}
+
+/// Handles an incoming `RequestVote` RPC while enforcing term step-down and log completeness.
+pub fn RaftNode.handle_request_vote(mut node: RaftNode, req: RequestVote) -> RequestVoteReply {
+    if req.term < node.current_term {
+        node.stale_reject_count += 1u64
+        return RequestVoteReply {
+            term: node.current_term,
+            vote_granted: false,
+            voter_id: node.id,
+        }
+    }
+    if req.term > node.current_term {
+        node.become_follower(req.term)
+    }
+    let can_vote = match node.voted_for {
+        .None => true,
+        .Some(vid) => vid == req.candidate_id,
+    }
+    let up_to_date = is_log_up_to_date(
+        req.last_log_term,
+        req.last_log_index,
+        node.last_log_term(),
+        node.last_log_index(),
+    )
+    if can_vote && up_to_date {
+        node.voted_for = .Some(req.candidate_id)
+        node.election_elapsed = 0u64
+        RequestVoteReply {
+            term: node.current_term,
+            vote_granted: true,
+            voter_id: node.id,
+        }
+    } else {
+        RequestVoteReply {
+            term: node.current_term,
+            vote_granted: false,
+            voter_id: node.id,
+        }
+    }
+}
+
+/// Handles a `RequestVoteReply` RPC; returns `true` if this node just won leadership.
+pub fn RaftNode.handle_request_vote_reply(mut node: RaftNode, reply: RequestVoteReply) -> bool {
+    if reply.term > node.current_term {
+        node.become_follower(reply.term)
+        return false
+    }
+    if Role.to_u8(node.role) != Role.to_u8(.Candidate) || reply.term != node.current_term {
+        return false
+    }
+    if !reply.vote_granted {
+        return false
+    }
+    if !contains_u32(node.votes_received, reply.voter_id) {
+        node.votes_received.push(reply.voter_id)
+    }
+    if node.votes_received.len() >= node.quorum_size() {
+        become_leader(mut node)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn first_index_of_term(node: RaftNode, target_term: u64, upper_index: u64) -> u64 {
+    let first = upper_index
+    for i in 0u64..node.log.len() {
+        let e = node.log[i]
+        if e.index > upper_index {
+            break
+        }
+        if e.term == target_term {
+            first = e.index
+            break
+        }
+    }
+    max_u64(first, node.snapshot.last_included_index + 1u64)
+}
+
+/// Handles an incoming `AppendEntries` RPC with term validation and conflicting-suffix truncation.
+pub fn RaftNode.handle_append_entries(mut node: RaftNode, req: AppendEntries) -> AppendEntriesReply {
+    if req.term < node.current_term {
+        node.stale_reject_count += 1u64
+        return AppendEntriesReply {
+            term: node.current_term,
+            success: false,
+            match_index: 0u64,
+            conflict_index: 0u64,
+            conflict_term: 0u64,
+            follower_id: node.id,
+        }
+    }
+    if req.term > node.current_term {
+        node.become_follower(req.term)
+    } else if Role.to_u8(node.role) == Role.to_u8(.Candidate) {
+        node.become_follower(req.term)
+    }
+    node.leader_hint = .Some(req.leader_id)
+    node.election_elapsed = 0u64
+
+    let start_pos = 0u64
+    let effective_prev_index = req.prev_log_index
+    if req.prev_log_index < node.snapshot.last_included_index {
+        let skip = node.snapshot.last_included_index - req.prev_log_index
+        if skip <= req.entries.len() {
+            let anchor = req.entries[skip - 1u64]
+            if anchor.index == node.snapshot.last_included_index
+                && anchor.term == node.snapshot.last_included_term
+            {
+                start_pos = skip
+                effective_prev_index = node.snapshot.last_included_index
+            } else {
+                node.stale_reject_count += 1u64
+                return AppendEntriesReply {
+                    term: node.current_term,
+                    success: false,
+                    match_index: node.snapshot.last_included_index,
+                    conflict_index: node.snapshot.last_included_index + 1u64,
+                    conflict_term: 0u64,
+                    follower_id: node.id,
+                }
+            }
+        } else {
+            return AppendEntriesReply {
+                term: node.current_term,
+                success: true,
+                match_index: node.snapshot.last_included_index,
+                conflict_index: 0u64,
+                conflict_term: 0u64,
+                follower_id: node.id,
+            }
+        }
+    } else {
+        match node.term_at(req.prev_log_index) {
+            .None => {
+                return AppendEntriesReply {
+                    term: node.current_term,
+                    success: false,
+                    match_index: node.last_log_index(),
+                    conflict_index: node.last_log_index() + 1u64,
+                    conflict_term: 0u64,
+                    follower_id: node.id,
+                }
+            }
+            .Some(existing_term) => {
+                if existing_term != req.prev_log_term {
+                    let c_idx = first_index_of_term(node, existing_term, req.prev_log_index)
+                    return AppendEntriesReply {
+                        term: node.current_term,
+                        success: false,
+                        match_index: node.snapshot.last_included_index,
+                        conflict_index: c_idx,
+                        conflict_term: existing_term,
+                        follower_id: node.id,
+                    }
+                }
+            }
+        }
+    }
+
+    let last_verified = effective_prev_index
+    for i in start_pos..req.entries.len() {
+        let incoming = req.entries[i]
+        let expected_idx = effective_prev_index + 1u64 + (i - start_pos)
+        if incoming.index != expected_idx {
+            break
+        }
+        if incoming.index <= node.snapshot.last_included_index {
+            last_verified = node.snapshot.last_included_index
+            continue
+        }
+        let off = incoming.index - node.snapshot.last_included_index - 1u64
+        if off < node.log.len() {
+            if node.log[off].term != incoming.term {
+                let kept: Vec<LogEntry> = []
+                for k in 0u64..off {
+                    kept.push(clone_entry(node.log[k]))
+                }
+                node.log = kept
+                node.conflict_truncations += 1u64
+                node.log.push(clone_entry(incoming))
+            }
+        } else if off == node.log.len() {
+            node.log.push(clone_entry(incoming))
+        }
+        last_verified = incoming.index
+    }
+
+    if req.leader_commit > node.commit_index {
+        let new_commit = min_u64(req.leader_commit, min_u64(last_verified, node.last_log_index()))
+        if new_commit > node.commit_index {
+            node.commit_index = new_commit
+            apply_committed(mut node)
+        }
+    }
+
+    AppendEntriesReply {
+        term: node.current_term,
+        success: true,
+        match_index: last_verified,
+        conflict_index: 0u64,
+        conflict_term: 0u64,
+        follower_id: node.id,
+    }
+}
+
+/// Handles an `AppendEntriesReply` RPC, updating `next_index`, `match_index`, and `commit_index`.
+pub fn RaftNode.handle_append_entries_reply(mut node: RaftNode, reply: AppendEntriesReply) -> bool {
+    if reply.term > node.current_term {
+        node.become_follower(reply.term)
+        return false
+    }
+    if Role.to_u8(node.role) != Role.to_u8(.Leader) || reply.term != node.current_term {
+        return false
+    }
+    let pos = match find_peer_pos(node.peers, reply.follower_id) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    if reply.success {
+        if reply.match_index > node.match_index[pos] {
+            node.match_index[pos] = reply.match_index
+        }
+        let target_next = node.match_index[pos] + 1u64
+        if target_next > node.next_index[pos] {
+            node.next_index[pos] = target_next
+        }
+        node.advance_commit_index()
+    } else {
+        let backup = if reply.conflict_index > 0u64 {
+            let candidate = reply.conflict_index
+            if reply.conflict_term > 0u64 {
+                let found_last: Option<u64> = .None
+                for i in 0u64..node.log.len() {
+                    let e = node.log[i]
+                    if e.term == reply.conflict_term {
+                        found_last = .Some(e.index)
+                    } else if e.term > reply.conflict_term {
+                        break
+                    }
+                }
+                match found_last {
+                    .Some(idx) => idx + 1u64,
+                    .None => reply.conflict_index,
+                }
+            } else {
+                candidate
+            }
+        } else if node.next_index[pos] > 1u64 {
+            node.next_index[pos] - 1u64
+        } else {
+            1u64
+        }
+        node.next_index[pos] = max_u64(1u64, backup)
+        false
+    }
+}
+
+/// Handles an incoming `InstallSnapshot` RPC, compacting older entries and preserving matching suffix.
+pub fn RaftNode.handle_install_snapshot(mut node: RaftNode, req: InstallSnapshot) -> InstallSnapshotReply {
+    if req.term < node.current_term {
+        node.stale_reject_count += 1u64
+        return InstallSnapshotReply {
+            term: node.current_term,
+            last_included_index: node.snapshot.last_included_index,
+            success: false,
+            follower_id: node.id,
+        }
+    }
+    if req.term > node.current_term {
+        node.become_follower(req.term)
+    } else if Role.to_u8(node.role) == Role.to_u8(.Candidate) {
+        node.become_follower(req.term)
+    }
+    node.leader_hint = .Some(req.leader_id)
+    node.election_elapsed = 0u64
+
+    if req.last_included_index <= node.snapshot.last_included_index {
+        return InstallSnapshotReply {
+            term: node.current_term,
+            last_included_index: node.snapshot.last_included_index,
+            success: true,
+            follower_id: node.id,
+        }
+    }
+
+    if req.done {
+        let keep_suffix = match node.term_at(req.last_included_index) {
+            .Some(t) => t == req.last_included_term,
+            .None => false,
+        }
+        let next_log: Vec<LogEntry> = []
+        if keep_suffix {
+            for i in 0u64..node.log.len() {
+                let e = node.log[i]
+                if e.index > req.last_included_index {
+                    next_log.push(clone_entry(e))
+                }
+            }
+        }
+        node.log = next_log
+        node.snapshot = SnapshotMeta {
+            last_included_index: req.last_included_index,
+            last_included_term: req.last_included_term,
+            data: req.data.clone(),
+        }
+        if node.commit_index < req.last_included_index {
+            node.commit_index = req.last_included_index
+        }
+        if node.last_applied < req.last_included_index {
+            node.last_applied = req.last_included_index
+        }
+        node.snapshot_installs += 1u64
+        apply_committed(mut node)
+    }
+
+    InstallSnapshotReply {
+        term: node.current_term,
+        last_included_index: node.snapshot.last_included_index,
+        success: true,
+        follower_id: node.id,
+    }
+}
+
+/// Handles an `InstallSnapshotReply` RPC on the leader.
+pub fn RaftNode.handle_install_snapshot_reply(
+    mut node: RaftNode,
+    reply: InstallSnapshotReply,
+) -> bool {
+    if reply.term > node.current_term {
+        node.become_follower(reply.term)
+        return false
+    }
+    if Role.to_u8(node.role) != Role.to_u8(.Leader) || reply.term != node.current_term {
+        return false
+    }
+    if !reply.success {
+        return false
+    }
+    let pos = match find_peer_pos(node.peers, reply.follower_id) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    if reply.last_included_index > node.match_index[pos] {
+        node.match_index[pos] = reply.last_included_index
+    }
+    let target_next = node.match_index[pos] + 1u64
+    if target_next > node.next_index[pos] {
+        node.next_index[pos] = target_next
+    }
+    node.advance_commit_index()
+}
+
+/// Captures durable state (`current_term`, `voted_for`, `log`, `snapshot`) for persistence.
+pub fn RaftNode.snapshot_persisted(node: RaftNode) -> PersistedState {
+    PersistedState {
+        current_term: node.current_term,
+        voted_for: node.voted_for,
+        log: clone_entries(node.log),
+        snapshot: clone_snapshot(node.snapshot),
+    }
+}
+
+/// Simulates a sudden node crash, discarding volatile leadership and election state.
+pub fn RaftNode.crash(mut node: RaftNode) {
+    node.crashed = true
+    node.role = .Follower
+    node.votes_received = []
+    node.leader_hint = .None
+    node.election_elapsed = 0u64
+    node.heartbeat_elapsed = 0u64
+}
+
+/// Restarts a node from previously saved `PersistedState`.
+pub fn RaftNode.restart(mut node: RaftNode, persisted: PersistedState, new_timeout: u64) {
+    node.crashed = false
+    node.role = .Follower
+    node.current_term = persisted.current_term
+    node.voted_for = persisted.voted_for
+    node.log = clone_entries(persisted.log)
+    node.snapshot = clone_snapshot(persisted.snapshot)
+    node.commit_index = node.snapshot.last_included_index
+    node.last_applied = node.snapshot.last_included_index
+    node.votes_received = []
+    node.leader_hint = .None
+    node.election_elapsed = 0u64
+    node.election_timeout = max_u64(1u64, new_timeout)
+    node.heartbeat_elapsed = 0u64
+    let new_next: Vec<u64> = []
+    let new_match: Vec<u64> = []
+    for _i in 0u64..node.peers.len() {
+        new_next.push(node.last_log_index() + 1u64)
+        new_match.push(0u64)
+    }
+    node.next_index = new_next
+    node.match_index = new_match
+}
+
+/// Renders a compact JSON summary for a single node.
+pub fn RaftNode.snapshot_json(node: RaftNode) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"id\":")
+    out.push_u64(node.id.to_u64())
+    out.push_str(",\"role\":")
+    push_json_str(mut out, Role.as_str(node.role))
+    out.push_str(",\"term\":")
+    out.push_u64(node.current_term)
+    out.push_str(",\"voted_for\":")
+    match node.voted_for {
+        .Some(v) => out.push_u64(v.to_u64()),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"commit_index\":")
+    out.push_u64(node.commit_index)
+    out.push_str(",\"last_applied\":")
+    out.push_u64(node.last_applied)
+    out.push_str(",\"log_len\":")
+    out.push_u64(node.log_len())
+    out.push_str(",\"snapshot_index\":")
+    out.push_u64(node.snapshot.last_included_index)
+    out.push_str(",\"election_count\":")
+    out.push_u64(node.election_count)
+    out.push_str(",\"heartbeat_count\":")
+    out.push_u64(node.heartbeat_count)
+    out.push_str(",\"crashed\":")
+    out.push_str(if node.crashed { "true" } else { "false" })
+    out.push_byte(125u8)
+    bytes_to_str_safe(out)
+}
+
+/// Aggregate summary metrics for a `RaftCluster`.
+pub struct ClusterSummary {
+    pub leader_id: Option<u32>,
+    pub term: u64,
+    pub commit_index: u64,
+    pub log_len: u64,
+    pub election_count: u64,
+    pub heartbeat_count: u64,
+    pub partition_drops: u64,
+    pub random_drops: u64,
+    pub delivered_count: u64,
+    pub tick: u64,
+    pub trace_hash: u64,
+}
+
+/// Deterministic Raft cluster and packet-level network simulator.
+pub struct RaftCluster {
+    pub nodes: Vec<RaftNode>,
+    pub persisted: Vec<PersistedState>,
+    pub in_flight: Vec<Envelope>,
+    pub partition_blocked: Vec<bool>,
+    pub drop_rate_ppm: u64,
+    pub min_delay_ticks: u64,
+    pub max_delay_ticks: u64,
+    pub tick: u64,
+    pub next_msg_seq: u64,
+    pub rng: SimRng,
+    pub partition_drops: u64,
+    pub random_drops: u64,
+    pub delivered_count: u64,
+    pub leader_history_terms: Vec<u64>,
+    pub leader_history_ids: Vec<u32>,
+    pub trace_hash: u64,
+}
+
+priv fn draw_timeout(mut rng: SimRng, cfg: RaftConfig) -> u64 {
+    let min_t = max_u64(1u64, cfg.election_timeout_min)
+    let max_t = max_u64(min_t, cfg.election_timeout_max)
+    rng.next_range_incl(min_t, max_t)
+}
+
+/// Constructs a deterministic cluster of `node_count` nodes (IDs `0..node_count`) seeded by `seed`.
+pub fn RaftCluster.new(node_count: u64, cfg: RaftConfig, seed: u64) -> RaftCluster {
+    let rng = SimRng.new(seed)
+    let ids: Vec<u32> = []
+    for i in 0u64..node_count {
+        ids.push(i.to_u32())
+    }
+    let nodes: Vec<RaftNode> = []
+    let persisted: Vec<PersistedState> = []
+    for i in 0u64..node_count {
+        let timeout = draw_timeout(mut rng, cfg)
+        let n = RaftNode.new(i.to_u32(), clone_u32s(ids), cfg, timeout)
+        persisted.push(n.snapshot_persisted())
+        nodes.push(n)
+    }
+    let blocked: Vec<bool> = []
+    for _i in 0u64..(node_count * node_count) {
+        blocked.push(false)
+    }
+    RaftCluster {
+        nodes: nodes,
+        persisted: persisted,
+        in_flight: [],
+        partition_blocked: blocked,
+        drop_rate_ppm: 0u64,
+        min_delay_ticks: 1u64,
+        max_delay_ticks: 1u64,
+        tick: 0u64,
+        next_msg_seq: 1u64,
+        rng: rng,
+        partition_drops: 0u64,
+        random_drops: 0u64,
+        delivered_count: 0u64,
+        leader_history_terms: [],
+        leader_history_ids: [],
+        trace_hash: FNV_OFFSET_BASIS,
+    }
+}
+
+priv fn find_node_idx(c: RaftCluster, id: u32) -> Option<u64> {
+    for i in 0u64..c.nodes.len() {
+        if c.nodes[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn record_leader(mut c: RaftCluster, term: u64, id: u32) {
+    for i in 0u64..c.leader_history_terms.len() {
+        if c.leader_history_terms[i] == term && c.leader_history_ids[i] == id {
+            return
+        }
+    }
+    c.leader_history_terms.push(term)
+    c.leader_history_ids.push(id)
+    let h = fnv_mix_u64(c.trace_hash, 0x1eab00u64)
+    h = fnv_mix_u64(h, term)
+    c.trace_hash = fnv_mix_u64(h, id.to_u64())
+}
+
+priv fn sync_persisted(mut c: RaftCluster, idx: u64) {
+    if idx < c.nodes.len() && idx < c.persisted.len() {
+        c.persisted[idx] = c.nodes[idx].snapshot_persisted()
+    }
+}
+
+/// Sets the unidirectional link block state between `from` and `to`.
+pub fn RaftCluster.set_link_blocked(mut c: RaftCluster, from: u32, to: u32, blocked: bool) {
+    let n = c.nodes.len()
+    let f = match find_node_idx(c, from) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let t = match find_node_idx(c, to) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let slot = f * n + t
+    if slot < c.partition_blocked.len() {
+        c.partition_blocked[slot] = blocked
+    }
+}
+
+/// Blocks all traffic in both directions between `group_a` and `group_b`.
+pub fn RaftCluster.set_partition(mut c: RaftCluster, group_a: Vec<u32>, group_b: Vec<u32>) {
+    for i in 0u64..group_a.len() {
+        for j in 0u64..group_b.len() {
+            c.set_link_blocked(group_a[i], group_b[j], true)
+            c.set_link_blocked(group_b[j], group_a[i], true)
+        }
+    }
+    let h = fnv_mix_u64(c.trace_hash, 0x50415254u64)
+    c.trace_hash = fnv_mix_u64(h, c.tick)
+}
+
+/// Clears all network partition blocks across the cluster.
+pub fn RaftCluster.heal_all(mut c: RaftCluster) {
+    for blocked in mut c.partition_blocked {
+        blocked = false
+    }
+    let h = fnv_mix_u64(c.trace_hash, 0x4845414cu64)
+    c.trace_hash = fnv_mix_u64(h, c.tick)
+}
+
+/// Configures random packet drop rate in parts-per-million `[0, 1_000_000]`.
+pub fn RaftCluster.set_drop_rate_ppm(mut c: RaftCluster, ppm: u64) {
+    c.drop_rate_ppm = clamp_ppm(ppm)
+}
+
+/// Configures deterministic one-way network latency range in ticks.
+pub fn RaftCluster.set_delay_range(mut c: RaftCluster, min_ticks: u64, max_ticks: u64) {
+    let lo = max_u64(1u64, min_ticks)
+    c.min_delay_ticks = lo
+    c.max_delay_ticks = max_u64(lo, max_ticks)
+}
+
+priv fn is_link_blocked(c: RaftCluster, from: u32, to: u32) -> bool {
+    let n = c.nodes.len()
+    let f = match find_node_idx(c, from) {
+        .Some(i) => i,
+        .None => return true,
+    }
+    let t = match find_node_idx(c, to) {
+        .Some(i) => i,
+        .None => return true,
+    }
+    if c.nodes[f].crashed || c.nodes[t].crashed {
+        return true
+    }
+    let slot = f * n + t
+    if slot < c.partition_blocked.len() {
+        c.partition_blocked[slot]
+    } else {
+        false
+    }
+}
+
+priv fn enqueue_envelope(mut c: RaftCluster, env: Envelope) {
+    let h = fnv_mix_u64(c.trace_hash, 0x53454e44u64)
+    h = fnv_mix_u64(h, env.from.to_u64())
+    h = fnv_mix_u64(h, env.to.to_u64())
+    h = fnv_mix_u64(h, rpc_kind_tag(env.msg))
+    c.trace_hash = fnv_mix_u64(h, rpc_term(env.msg))
+
+    if is_link_blocked(c, env.from, env.to) {
+        c.partition_drops += 1u64
+        return
+    }
+    if c.drop_rate_ppm > 0u64 && c.rng.next_bool_ppm(c.drop_rate_ppm) {
+        c.random_drops += 1u64
+        return
+    }
+    let delay = c.rng.next_range_incl(c.min_delay_ticks, c.max_delay_ticks)
+    let seq = c.next_msg_seq
+    c.next_msg_seq += 1u64
+    c.in_flight.push(Envelope {
+        from: env.from,
+        to: env.to,
+        send_tick: c.tick,
+        deliver_tick: c.tick + delay,
+        seq: seq,
+        msg: clone_rpc_msg(env.msg),
+    })
+}
+
+priv fn enqueue_all(mut c: RaftCluster, envs: Vec<Envelope>) {
+    for i in 0u64..envs.len() {
+        enqueue_envelope(mut c, envs[i])
+    }
+}
+
+priv fn env_before(a: Envelope, b: Envelope) -> bool {
+    if a.deliver_tick != b.deliver_tick {
+        a.deliver_tick < b.deliver_tick
+    } else {
+        a.seq < b.seq
+    }
+}
+
+priv fn clone_envelope(e: Envelope) -> Envelope {
+    Envelope {
+        from: e.from,
+        to: e.to,
+        send_tick: e.send_tick,
+        deliver_tick: e.deliver_tick,
+        seq: e.seq,
+        msg: clone_rpc_msg(e.msg),
+    }
+}
+
+priv fn sort_envelopes(envs: Vec<Envelope>) -> Vec<Envelope> {
+    let n = envs.len()
+    let used: Vec<bool> = []
+    for _i in 0u64..n {
+        used.push(false)
+    }
+    let out: Vec<Envelope> = []
+    for _k in 0u64..n {
+        let best_idx: Option<u64> = .None
+        for i in 0u64..n {
+            if used[i] {
+                continue
+            }
+            match best_idx {
+                .None => {
+                    best_idx = .Some(i)
+                }
+                .Some(b) => {
+                    if env_before(envs[i], envs[b]) {
+                        best_idx = .Some(i)
+                    }
+                }
+            }
+        }
+        match best_idx {
+            .Some(b) => {
+                used[b] = true
+                out.push(clone_envelope(envs[b]))
+            }
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn deliver_one(mut c: RaftCluster, env: Envelope) {
+    let to_idx = match find_node_idx(c, env.to) {
+        .Some(i) => i,
+        .None => return,
+    }
+    if is_link_blocked(c, env.from, env.to) {
+        c.partition_drops += 1u64
+        return
+    }
+    c.delivered_count += 1u64
+    let h = fnv_mix_u64(c.trace_hash, 0x44454c56u64)
+    h = fnv_mix_u64(h, c.tick)
+    h = fnv_mix_u64(h, env.to.to_u64())
+    c.trace_hash = fnv_mix_u64(h, rpc_kind_tag(env.msg))
+
+    match env.msg {
+        .RequestVote(req) => {
+            let reply = c.nodes[to_idx].handle_request_vote(req)
+            sync_persisted(mut c, to_idx)
+            enqueue_envelope(mut c, Envelope {
+                from: env.to,
+                to: env.from,
+                send_tick: c.tick,
+                deliver_tick: c.tick,
+                seq: 0u64,
+                msg: .RequestVoteReply(reply),
+            })
+        }
+        .RequestVoteReply(reply) => {
+            let won = c.nodes[to_idx].handle_request_vote_reply(reply)
+            let term_now = c.nodes[to_idx].current_term
+            let id_now = c.nodes[to_idx].id
+            let outbound: Vec<Envelope> = []
+            if won {
+                outbound = c.nodes[to_idx].broadcast_append_entries(c.tick)
+            }
+            sync_persisted(mut c, to_idx)
+            if won {
+                record_leader(mut c, term_now, id_now)
+                enqueue_all(mut c, outbound)
+            }
+        }
+        .AppendEntries(req) => {
+            let reply = c.nodes[to_idx].handle_append_entries(req)
+            sync_persisted(mut c, to_idx)
+            enqueue_envelope(mut c, Envelope {
+                from: env.to,
+                to: env.from,
+                send_tick: c.tick,
+                deliver_tick: c.tick,
+                seq: 0u64,
+                msg: .AppendEntriesReply(reply),
+            })
+        }
+        .AppendEntriesReply(reply) => {
+            let _ = c.nodes[to_idx].handle_append_entries_reply(reply)
+            let needs_retry = !reply.success
+                && Role.to_u8(c.nodes[to_idx].role) == Role.to_u8(.Leader)
+                && reply.term == c.nodes[to_idx].current_term
+            let retry_env: Option<Envelope> = .None
+            if needs_retry {
+                match find_peer_pos(c.nodes[to_idx].peers, reply.follower_id) {
+                    .Some(p) => {
+                        let from_id = c.nodes[to_idx].id
+                        let msg = build_append_or_snapshot(c.nodes[to_idx], p)
+                        retry_env = .Some(Envelope {
+                            from: from_id,
+                            to: reply.follower_id,
+                            send_tick: c.tick,
+                            deliver_tick: c.tick,
+                            seq: 0u64,
+                            msg: msg,
+                        })
+                    }
+                    .None => {}
+                }
+            }
+            sync_persisted(mut c, to_idx)
+            match retry_env {
+                .Some(e) => enqueue_envelope(mut c, e),
+                .None => {}
+            }
+        }
+        .InstallSnapshot(req) => {
+            let reply = c.nodes[to_idx].handle_install_snapshot(req)
+            sync_persisted(mut c, to_idx)
+            enqueue_envelope(mut c, Envelope {
+                from: env.to,
+                to: env.from,
+                send_tick: c.tick,
+                deliver_tick: c.tick,
+                seq: 0u64,
+                msg: .InstallSnapshotReply(reply),
+            })
+        }
+        .InstallSnapshotReply(reply) => {
+            let _ = c.nodes[to_idx].handle_install_snapshot_reply(reply)
+            sync_persisted(mut c, to_idx)
+        }
+    }
+}
+
+/// Advances the cluster simulator by one tick, delivering due RPCs and stepping timers.
+pub fn RaftCluster.step(mut c: RaftCluster) {
+    c.tick += 1u64
+    let due: Vec<Envelope> = []
+    let remaining: Vec<Envelope> = []
+    for i in 0u64..c.in_flight.len() {
+        let env = c.in_flight[i]
+        if env.deliver_tick <= c.tick {
+            due.push(clone_envelope(env))
+        } else {
+            remaining.push(clone_envelope(env))
+        }
+    }
+    c.in_flight = remaining
+    let ordered = sort_envelopes(due)
+    for i in 0u64..ordered.len() {
+        deliver_one(mut c, ordered[i])
+    }
+
+    for i in 0u64..c.nodes.len() {
+        if c.nodes[i].crashed {
+            continue
+        }
+        if Role.to_u8(c.nodes[i].role) == Role.to_u8(.Leader) {
+            c.nodes[i].heartbeat_elapsed += 1u64
+            let outbound: Vec<Envelope> = []
+            if c.nodes[i].heartbeat_elapsed >= c.nodes[i].cfg.heartbeat_interval {
+                outbound = c.nodes[i].broadcast_append_entries(c.tick)
+            }
+            if outbound.len() > 0u64 {
+                enqueue_all(mut c, outbound)
+            }
+        } else {
+            c.nodes[i].election_elapsed += 1u64
+            let outbound: Vec<Envelope> = []
+            let became_leader = false
+            let term_now = 0u64
+            let id_now = c.nodes[i].id
+            if c.nodes[i].election_elapsed >= c.nodes[i].election_timeout {
+                let next_to = draw_timeout(mut c.rng, c.nodes[i].cfg)
+                outbound = c.nodes[i].start_election(c.tick, next_to)
+                if Role.to_u8(c.nodes[i].role) == Role.to_u8(.Leader) {
+                    became_leader = true
+                    term_now = c.nodes[i].current_term
+                }
+            }
+            sync_persisted(mut c, i)
+            if became_leader {
+                record_leader(mut c, term_now, id_now)
+            }
+            if outbound.len() > 0u64 {
+                enqueue_all(mut c, outbound)
+            }
+        }
+    }
+}
+
+/// Runs `ticks` deterministic simulation steps.
+pub fn RaftCluster.run_ticks(mut c: RaftCluster, ticks: u64) {
+    for _i in 0u64..ticks {
+        c.step()
+    }
+}
+
+/// Crashes the specified node while retaining its last durable `PersistedState`.
+pub fn RaftCluster.crash_node(mut c: RaftCluster, node_id: u32) -> Result<(), RaftError> {
+    let idx = match find_node_idx(c, node_id) {
+        .Some(i) => i,
+        .None => return .Err(.NodeNotFound),
+    }
+    c.persisted[idx] = c.nodes[idx].snapshot_persisted()
+    c.nodes[idx].crash()
+    let h = fnv_mix_u64(c.trace_hash, 0x43524153u64)
+    c.trace_hash = fnv_mix_u64(h, node_id.to_u64())
+    .Ok(())
+}
+
+/// Restarts a crashed node from its saved durable `PersistedState`.
+pub fn RaftCluster.restart_node(mut c: RaftCluster, node_id: u32) -> Result<(), RaftError> {
+    let idx = match find_node_idx(c, node_id) {
+        .Some(i) => i,
+        .None => return .Err(.NodeNotFound),
+    }
+    let next_to = draw_timeout(mut c.rng, c.nodes[idx].cfg)
+    let saved = c.persisted[idx]
+    c.nodes[idx].restart(saved, next_to)
+    let h = fnv_mix_u64(c.trace_hash, 0x52455354u64)
+    c.trace_hash = fnv_mix_u64(h, node_id.to_u64())
+    .Ok(())
+}
+
+/// Submits a client command directly to `leader_id` and schedules immediate replication.
+pub fn RaftCluster.propose(mut c: RaftCluster, leader_id: u32, command: str) -> Result<u64, RaftError> {
+    let idx = match find_node_idx(c, leader_id) {
+        .Some(i) => i,
+        .None => return .Err(.NodeNotFound),
+    }
+    let res = c.nodes[idx].propose(command)
+    match res {
+        .Ok(log_idx) => {
+            let outbound = c.nodes[idx].broadcast_append_entries(c.tick)
+            sync_persisted(mut c, idx)
+            let h = fnv_mix_u64(c.trace_hash, 0x50524f50u64)
+            h = fnv_mix_u64(h, log_idx)
+            c.trace_hash = fnv_mix_str(h, command)
+            enqueue_all(mut c, outbound)
+            .Ok(log_idx)
+        }
+        .Err(err) => .Err(err),
+    }
+}
+
+/// Finds the active leader with the highest term, if any live leader exists.
+pub fn RaftCluster.current_leader(c: RaftCluster) -> Option<u32> {
+    let best_id: Option<u32> = .None
+    let best_term = 0u64
+    for i in 0u64..c.nodes.len() {
+        let n = c.nodes[i]
+        if !n.crashed && Role.to_u8(n.role) == Role.to_u8(.Leader) {
+            match best_id {
+                .None => {
+                    best_id = .Some(n.id)
+                    best_term = n.current_term
+                }
+                .Some(_) => {
+                    if n.current_term > best_term {
+                        best_id = .Some(n.id)
+                        best_term = n.current_term
+                    }
+                }
+            }
+        }
+    }
+    best_id
+}
+
+/// Submits a client command to the current highest-term leader.
+pub fn RaftCluster.propose_to_leader(mut c: RaftCluster, command: str) -> Result<u64, RaftError> {
+    match c.current_leader() {
+        .Some(lid) => c.propose(lid, command),
+        .None => .Err(.NoLeader),
+    }
+}
+
+/// Triggers log compaction / snapshot creation on `node_id` up to `up_to_index`.
+pub fn RaftCluster.compact_node(
+    mut c: RaftCluster,
+    node_id: u32,
+    up_to_index: u64,
+    data: str,
+) -> Result<bool, RaftError> {
+    let idx = match find_node_idx(c, node_id) {
+        .Some(i) => i,
+        .None => return .Err(.NodeNotFound),
+    }
+    let ok = c.nodes[idx].create_snapshot(up_to_index, data)
+    sync_persisted(mut c, idx)
+    if ok {
+        .Ok(true)
+    } else {
+        .Err(.InvalidSnapshot)
+    }
+}
+
+/// Returns all node IDs recorded as leader in `term`.
+pub fn RaftCluster.leaders_in_term(c: RaftCluster, term: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u64..c.leader_history_terms.len() {
+        if c.leader_history_terms[i] == term {
+            out.push(c.leader_history_ids[i])
+        }
+    }
+    out
+}
+
+/// Verifies Election Safety: no term has ever had two distinct leaders.
+pub fn RaftCluster.verify_election_safety(c: RaftCluster) -> bool {
+    for i in 0u64..c.leader_history_terms.len() {
+        for j in (i + 1u64)..c.leader_history_terms.len() {
+            if c.leader_history_terms[i] == c.leader_history_terms[j]
+                && c.leader_history_ids[i] != c.leader_history_ids[j]
+            {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Verifies Log Matching across all pairs of live nodes for every shared committed index.
+pub fn RaftCluster.verify_log_matching(c: RaftCluster) -> bool {
+    let n = c.nodes.len()
+    for i in 0u64..n {
+        if c.nodes[i].crashed {
+            continue
+        }
+        for j in (i + 1u64)..n {
+            if c.nodes[j].crashed {
+                continue
+            }
+            let a = c.nodes[i]
+            let b = c.nodes[j]
+            let start = max_u64(a.snapshot.last_included_index, b.snapshot.last_included_index)
+            if start == 0u64 {
+                start = 1u64
+            }
+            let end = min_u64(a.commit_index, b.commit_index)
+            for idx in start..(end + 1u64) {
+                match a.term_at(idx) {
+                    .Some(ta) => {
+                        match b.term_at(idx) {
+                            .Some(tb) => {
+                                if ta != tb {
+                                    return false
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Computes aggregate summary statistics for the cluster.
+pub fn RaftCluster.summary(c: RaftCluster) -> ClusterSummary {
+    let leader_id = c.current_leader()
+    let max_term = 0u64
+    let ref_commit = 0u64
+    let ref_log_len = 0u64
+    let elections = 0u64
+    let heartbeats = 0u64
+    for i in 0u64..c.nodes.len() {
+        let n = c.nodes[i]
+        if n.current_term > max_term {
+            max_term = n.current_term
+        }
+        if n.commit_index > ref_commit {
+            ref_commit = n.commit_index
+        }
+        if n.log_len() > ref_log_len {
+            ref_log_len = n.log_len()
+        }
+        elections += n.election_count
+        heartbeats += n.heartbeat_count
+    }
+    match leader_id {
+        .Some(lid) => {
+            match find_node_idx(c, lid) {
+                .Some(idx) => {
+                    let ln = c.nodes[idx]
+                    max_term = ln.current_term
+                    ref_commit = ln.commit_index
+                    ref_log_len = ln.log_len()
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    ClusterSummary {
+        leader_id: leader_id,
+        term: max_term,
+        commit_index: ref_commit,
+        log_len: ref_log_len,
+        election_count: elections,
+        heartbeat_count: heartbeats,
+        partition_drops: c.partition_drops,
+        random_drops: c.random_drops,
+        delivered_count: c.delivered_count,
+        tick: c.tick,
+        trace_hash: c.trace_hash,
+    }
+}
+
+/// Renders a deterministic JSON snapshot of cluster state and summary counters.
+pub fn RaftCluster.snapshot_json(c: RaftCluster) -> str {
+    let s = c.summary()
+    let out = std.bytes.Bytes.with_capacity(256u64 + c.nodes.len() * 160u64)
+    out.push_str("{\"leader_id\":")
+    match s.leader_id {
+        .Some(lid) => out.push_u64(lid.to_u64()),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"term\":")
+    out.push_u64(s.term)
+    out.push_str(",\"commit_index\":")
+    out.push_u64(s.commit_index)
+    out.push_str(",\"log_len\":")
+    out.push_u64(s.log_len)
+    out.push_str(",\"election_count\":")
+    out.push_u64(s.election_count)
+    out.push_str(",\"heartbeat_count\":")
+    out.push_u64(s.heartbeat_count)
+    out.push_str(",\"partition_drops\":")
+    out.push_u64(s.partition_drops)
+    out.push_str(",\"random_drops\":")
+    out.push_u64(s.random_drops)
+    out.push_str(",\"delivered_count\":")
+    out.push_u64(s.delivered_count)
+    out.push_str(",\"tick\":")
+    out.push_u64(s.tick)
+    out.push_str(",\"trace_hash\":\"")
+    push_u64_hex(mut out, s.trace_hash)
+    out.push_str("\",\"nodes\":[")
+    for i in 0u64..c.nodes.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str(c.nodes[i].snapshot_json())
+    }
+    out.push_str("]}")
+    bytes_to_str_safe(out)
+}
