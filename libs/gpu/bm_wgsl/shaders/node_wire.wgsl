@@ -18,7 +18,7 @@ struct NodeWireUniforms {
     socket_cfg: vec4<f32>,   // x: radius_px, y: ring_px, z: glow_radius_px, w: pulse_phase
     bg_cfg: vec4<f32>,       // rgb: canvas bg, w: grid_alpha
     node_cfg: vec4<f32>,     // rgb: node glass bg, w: dpi_scale
-    reserved: vec4<f32>,     // x: exposure, y: frame_idx, z: show_nodes, w: checksum_tag
+    reserved: vec4<f32>,     // x: exposure, y: frame_idx, z: show_nodes / edge_mode, w: checksum_tag
 };
 
 @group(0) @binding(0) var<uniform> u: NodeWireUniforms;
@@ -30,7 +30,20 @@ fn hash21(p_in: vec2<f32>) -> f32 {
     return fract(p.x * p.y);
 }
 
+// 0 and 1 preserve the original inputs. Positive modes use the industrial
+// material. 2 = square, 3 = opposing chamfers, 4 = rounded. Negative
+// modes change the silhouette only, retaining the classic material.
+fn industrial() -> bool { return u.reserved.z >= 2.0; }
+
 fn sd_round_box(p: vec2<f32>, b: vec2<f32>, r_in: f32) -> f32 {
+    let edge_mode = abs(u.reserved.z);
+    if (edge_mode >= 2.0 && edge_mode < 3.5) {
+        let q0 = abs(p) - b;
+        let edge = max(q0.x, q0.y);
+        if (edge_mode < 2.5) { return edge; }
+        let cut = min(max(0.0, r_in * 0.65), min(b.x, b.y) * 0.62);
+        return max(edge, (abs(p.x - p.y) - b.x - b.y + cut) * 0.70710678);
+    }
     let r = min(r_in, min(b.x, b.y) * 0.96);
     let q = abs(p) - max(b - vec2<f32>(r, r), vec2<f32>(0.0));
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
@@ -73,6 +86,28 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
 
 fn draw_node_card(col_in: vec3<f32>, px: vec2<f32>, center: vec2<f32>, half_sz: vec2<f32>, hdr_col: vec3<f32>, scale: f32) -> vec3<f32> {
     let aa = max(0.85 * scale, 0.75);
+    if (industrial()) {
+        let p = px - center;
+        let d = sd_round_box(p, half_sz, 10.0 * scale);
+        if (d >= aa) { return col_in; }
+        let uv = p / half_sz;
+        let hdr = uv.y < -0.52;
+        var face = u.node_cfg.rgb + select(vec3<f32>(0.0), vec3<f32>(0.029), hdr);
+        // One type key and two signal levels, matching the native graph.
+        let key = max(abs(p.x - half_sz.x * 0.80), abs(p.y + half_sz.y * 0.76));
+        face = mix(face, hdr_col, 1.0 - smoothstep(3.3 * scale, 4.3 * scale, key));
+        if (uv.x > -0.83 && uv.x < 0.83) {
+            let level_a = 1.0 - smoothstep(2.3 * scale, 3.3 * scale, abs(p.y - half_sz.y * 0.53));
+            let level_b = 1.0 - smoothstep(1.4 * scale, 2.4 * scale, abs(p.y - half_sz.y * 0.73));
+            face = mix(face, select(face + vec3<f32>(0.13), hdr_col, uv.x < 0.51), level_a);
+            face = mix(face, select(face + vec3<f32>(0.13), u.comet_col.rgb, uv.x < 0.15), level_b * 0.8);
+            if (abs(p.y + half_sz.y * 0.76) < 3.2 * scale && uv.x < 0.08) {
+                face = mix(face, u.comet_col.rgb, 0.85);
+            }
+        }
+        face += vec3<f32>(0.10 * (1.0 - smoothstep(0.0, 1.25 * scale, abs(d))));
+        return mix(col_in, face, 1.0 - smoothstep(-aa, aa, d));
+    }
     let d_sh = sd_round_box(px - (center + vec2<f32>(0.0, 10.0 * scale)), half_sz, 13.0 * scale);
     let sh = (1.0 - smoothstep(-2.0 * scale, 22.0 * scale, d_sh)) * 0.56;
     var col = col_in * (1.0 - sh);
@@ -106,7 +141,7 @@ fn draw_socket(col_in: vec3<f32>, px: vec2<f32>, pos: vec2<f32>, tint: vec3<f32>
     let d = length(px - pos);
     var col = col_in;
     // Outer socket bloom glow.
-    col += tint * exp(-max(d - r, 0.0) / glow_r) * (0.55 + boost * 0.85);
+    if (!industrial()) { col += tint * exp(-max(d - r, 0.0) / glow_r) * (0.55 + boost * 0.85); }
     // Dark recessed pin socket interior.
     let fill = 1.0 - smoothstep(r - aa, r + aa, d);
     col = mix(col, vec3<f32>(0.03, 0.04, 0.07), fill);
@@ -139,6 +174,14 @@ fn eval_wire(
     let d = dt.x;
     let t = dt.y;
     let base_col = mix(col_a, col_b, t);
+    if (industrial()) {
+        let half_width = max(thick_px * scale * 0.5, 0.5);
+        let mask = 1.0 - smoothstep(half_width - 0.65, half_width + 0.65, d);
+        let cable = mix(col_in, mix(base_col, u.comet_col.rgb, 0.25), mask * 0.88);
+        let packet = bezier3(p0, c1, c2, p3, fract(comet_t));
+        let radius = u.comet_col.w * scale;
+        return mix(cable, u.comet_col.rgb, 1.0 - smoothstep(radius - aa, radius + aa, length(px - packet)));
+    }
     let half_w = max(thick_px * scale * 0.5, 1.0);
 
     var col = col_in;
@@ -171,11 +214,19 @@ fn eval_node_wire(px: vec2<f32>) -> vec4<f32> {
     let uv = px / res;
     var col = u.bg_cfg.rgb * (1.0 - dot(uv - vec2<f32>(0.5), uv - vec2<f32>(0.5)) * 0.36);
 
-    // Subtle nodegraph dot grid.
-    let gs = 30.0 * scale;
-    let gv = (fract(px / gs) - vec2<f32>(0.5)) * gs;
-    let gm = 1.0 - smoothstep(0.6 * scale, 1.8 * scale, length(gv));
-    col += vec3<f32>(0.36, 0.46, 0.64) * gm * u.bg_cfg.w;
+    if (industrial()) {
+        let spacing = 88.0 * scale;
+        let cell = abs(fract(px / spacing) - vec2<f32>(0.5)) * spacing;
+        let axis = 1.0 - smoothstep(0.15, 0.95, min(cell.x, cell.y));
+        let cross = 1.0 - smoothstep(2.0 * scale, 3.0 * scale, max(cell.x, cell.y));
+        col = u.bg_cfg.rgb + vec3<f32>(axis * (0.08 + 0.56 * cross) * u.bg_cfg.w);
+    } else {
+        // Subtle nodegraph dot grid.
+        let gs = 30.0 * scale;
+        let gv = (fract(px / gs) - vec2<f32>(0.5)) * gs;
+        let gm = 1.0 - smoothstep(0.6 * scale, 1.8 * scale, length(gv));
+        col += vec3<f32>(0.36, 0.46, 0.64) * gm * u.bg_cfg.w;
+    }
 
     let p0 = u.wire_p0_p3.xy * res;
     let p3 = u.wire_p0_p3.zw * res;
@@ -194,7 +245,7 @@ fn eval_node_wire(px: vec2<f32>) -> vec4<f32> {
     let tc2 = vec2<f32>(tp3.x - tc_dx, tp3.y);
 
     // Optional stylized SDF node bodies behind sockets.
-    if (u.reserved.z > 0.5) {
+    if (abs(u.reserved.z) > 0.5) {
         let half_sz = vec2<f32>(res.x * 0.115, res.y * 0.185);
         col = draw_node_card(col, px, vec2<f32>(p0.x - half_sz.x, p0.y + res.y * 0.04), half_sz, u.wire_col_a.rgb, scale);
         col = draw_node_card(col, px, vec2<f32>(p3.x + half_sz.x, p3.y - res.y * 0.01), half_sz, u.wire_col_b.rgb, scale);
@@ -202,8 +253,8 @@ fn eval_node_wire(px: vec2<f32>) -> vec4<f32> {
     }
 
     // Draw tertiary, secondary, then hero primary wire so brightest comet layers on top.
-    col = eval_wire(col, px, tp0, tc1, tc2, tp3, u.ter_col.rgb * 0.85, u.ter_col.rgb, max(u.wire_cfg.x * 0.72, 1.8), u.wire_cfg.y * 0.6 + 0.25, u.wire_cfg.z * 0.75, u.wire_cfg.w * 0.65, scale);
-    col = eval_wire(col, px, sp0, sc1, sc2, sp3, u.sec_col.rgb, u.wire_col_b.rgb, max(u.wire_cfg.x * 0.84, 2.2), u.sec_col.w, u.wire_cfg.z * 0.9, u.wire_cfg.w * 0.85, scale);
+    col = eval_wire(col, px, tp0, tc1, tc2, tp3, u.ter_col.rgb * 0.85, u.ter_col.rgb, select(max(u.wire_cfg.x * 0.72, 1.8), u.wire_cfg.x * 0.85, industrial()), u.wire_cfg.y * 0.6 + 0.25, u.wire_cfg.z * 0.75, u.wire_cfg.w * 0.65, scale);
+    col = eval_wire(col, px, sp0, sc1, sc2, sp3, u.sec_col.rgb, u.wire_col_b.rgb, select(max(u.wire_cfg.x * 0.84, 2.2), u.wire_cfg.x * 0.85, industrial()), u.sec_col.w, u.wire_cfg.z * 0.9, u.wire_cfg.w * 0.85, scale);
     col = eval_wire(col, px, p0, c1, c2, p3, u.wire_col_a.rgb, u.wire_col_b.rgb, u.wire_cfg.x, u.wire_cfg.y, u.wire_cfg.z, u.wire_cfg.w, scale);
 
     // Port socket glow boosts when comet arrives/leaves endpoint.
@@ -217,6 +268,8 @@ fn eval_node_wire(px: vec2<f32>) -> vec4<f32> {
     col = draw_socket(col, px, tp0, u.ter_col.rgb, 0.25, scale);
     col = draw_socket(col, px, tp3, u.ter_col.rgb, 0.25, scale);
 
+    // Industrial tokens are already in display space.
+    if (industrial()) { return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0); }
     let expo = max(u.reserved.x, 0.6);
     let mapped = linear_to_srgb(col * expo / (col * expo + vec3<f32>(1.0)));
     let dith = (hash21(px) - 0.5) / 255.0;

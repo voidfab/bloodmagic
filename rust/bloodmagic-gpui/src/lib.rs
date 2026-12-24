@@ -28,7 +28,7 @@ mod tests {
         let stride = stride as usize;
         for y in (0..height as usize).step_by(2) {
             let row = &bgra[y * stride..y * stride + (width as usize) * 4];
-            for px in row.chunks_exact(4).step_by(2) {
+            for px in row.chunks(4).step_by(2) {
                 let luma = 0.114 * f64::from(px[0])
                     + 0.587 * f64::from(px[1])
                     + 0.299 * f64::from(px[2]);
@@ -111,11 +111,12 @@ mod tests {
     fn bidirectional_signal_bridge_and_derived_summary() {
         let mut s = BloodSurface::new(WidgetKind::Charts, 320, 180, 1.0).expect("create");
         let mut binding = SignalBinding::from_surface(&s).expect("binding");
-        assert_eq!(binding.value(SignalId::ThemeId), 0);
+        assert_eq!(binding.value(SignalId::ThemeId), 3);
+        assert_eq!(s.theme(), ThemeId::Industrial);
         assert_eq!(binding.value(SignalId::ParamScalar), 100);
         assert_eq!(binding.value(SignalId::DirtyEpoch), 0);
         assert_eq!(binding.value(SignalId::SelectedIndex), 0);
-        assert_eq!(binding.value(SignalId::DerivedSummary), 100);
+        assert_eq!(binding.value(SignalId::DerivedSummary), 3100);
 
         assert_eq!(
             s.set_signal(SignalId::DerivedSummary, 999),
@@ -152,14 +153,15 @@ mod tests {
         let blood_events = binding.pull_events(&mut s).expect("pull blood events");
         assert!(blood_events
             .iter()
-            .any(|e| e.signal_id == SignalId::ThemeId && e.source == SignalSource::Blood && e.value == 0));
+            .any(|e| e.signal_id == SignalId::ThemeId && e.source == SignalSource::Blood && e.value == 3));
         assert!(blood_events
             .iter()
             .any(|e| e.signal_id == SignalId::SelectedIndex && e.source == SignalSource::Blood && e.value == 3));
         assert!(blood_events
             .iter()
             .any(|e| e.signal_id == SignalId::DirtyEpoch && e.source == SignalSource::Blood && e.value == 1));
-        assert_eq!(binding.value(SignalId::DerivedSummary), 184);
+        assert_eq!(binding.value(SignalId::DerivedSummary), 3184);
+        assert_eq!(s.theme(), ThemeId::Industrial);
     }
 
     #[test]
@@ -184,6 +186,8 @@ mod tests {
             let snap = surface.step_and_render(16.67).expect("skip render");
             assert!(snap.skip_readback());
             assert!(snap.pixels_bgra().is_empty());
+        assert!(snap.to_bgra_tight_vec().is_empty());
+        assert!(snap.to_rgba_vec().is_empty());
             assert_ne!(snap.iosurface_id(), 0);
             assert!(!snap.mtl_texture_ptr().is_null());
             assert_eq!(snap.heap_allocs(), 0);
@@ -267,12 +271,68 @@ mod tests {
         );
         assert!(var > 1.0, "post-resize frame should be non-blank");
     }
+    #[test]
+    fn industrial_and_classic_theme_round_trip_all_widgets() {
+        for kind in WidgetKind::ALL {
+            let mut s = BloodSurface::new(kind, 512, 320, 1.0).expect("create");
+            let industrial = fnv1a_sample(s.step_and_render(0.0).expect("industrial").pixels_bgra());
+            for theme in [ThemeId::Obsidian, ThemeId::PaperLight, ThemeId::HighContrast] {
+                s.set_theme(theme).expect("select legacy theme");
+                let frame = s.step_and_render(0.0).expect("classic render");
+                assert_ne!(industrial, fnv1a_sample(frame.pixels_bgra()), "{kind:?} {theme:?}");
+                assert_eq!(s.get_signal(SignalId::ThemeId).unwrap(), i64::from(theme.as_raw()));
+            }
+            s.key(b't'.into(), Modifiers::NONE).expect("cycle to industrial");
+            assert_eq!(s.theme(), ThemeId::Industrial);
+            let restored = s.step_and_render(0.0).expect("restore");
+            assert_eq!(industrial, fnv1a_sample(restored.pixels_bgra()), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn graph_drag_tracks_the_selected_node_across_zoom_and_reset() {
+        for dpr in [1, 2] {
+            let scale = dpr as f32;
+            let mut s = BloodSurface::new(WidgetKind::NodeGraph, 588 * dpr, 288 * dpr, scale)
+                .expect("graph");
+            let start = fnv1a_sample(s.step_and_render(0.0).unwrap().pixels_bgra());
+            // The FFT panel initially occupies [226, 362) x [20, 122).
+            let send = |s: &mut BloodSurface, kind, x, y| {
+                s.pointer(kind, x * scale, y * scale, Modifiers::NONE).unwrap();
+            };
+            send(&mut s, PointerKind::Down, 338.0, 50.0);
+            assert_eq!(s.get_signal(SignalId::SelectedIndex).unwrap(), 1);
+            send(&mut s, PointerKind::Move, 350.0, 68.0);
+            send(&mut s, PointerKind::Up, 380.0, 82.0);
+            let moved = s.step_and_render(0.0).unwrap();
+            assert_eq!(moved.heap_allocs(), 0);
+            assert_ne!(fnv1a_sample(moved.pixels_bgra()), start);
+
+            // Only the displaced panel covers this point. Repeat after
+            // changing pixel density and zoom, without moving the node again.
+            send(&mut s, PointerKind::Down, 380.0, 82.0);
+            assert_eq!(s.get_signal(SignalId::SelectedIndex).unwrap(), 1);
+            send(&mut s, PointerKind::Up, 380.0, 82.0);
+            let dpr = 3 - dpr;
+            let scale = dpr as f32;
+            s.resize(588 * dpr, 288 * dpr, scale).unwrap();
+            s.scroll(0.0, 25.0 * scale).unwrap();
+            s.step_and_render(0.0).unwrap();
+            s.pointer(PointerKind::Down, 399.0 * scale, 80.0 * scale, Modifiers::NONE).unwrap();
+            assert_eq!(s.get_signal(SignalId::SelectedIndex).unwrap(), 1);
+            s.pointer(PointerKind::Up, 399.0 * scale, 80.0 * scale, Modifiers::NONE).unwrap();
+            s.key(u32::from(b'r'), Modifiers::NONE).unwrap();
+            s.step_and_render(0.0).unwrap();
+            s.pointer(PointerKind::Down, 399.0 * scale, 80.0 * scale, Modifiers::NONE).unwrap();
+            assert_eq!(s.get_signal(SignalId::SelectedIndex).unwrap(), -1);
+        }
+    }
 
     #[test]
     fn pointer_scroll_key_theme_events_update_state() {
         let mut surface = BloodSurface::new(WidgetKind::NodeGraph, 400, 240, 2.0).expect("create");
-        let h_obsidian = {
-            let s = surface.step_and_render(16.67).expect("obsidian render");
+        let h_industrial = {
+            let s = surface.step_and_render(16.67).expect("industrial render");
             fnv1a_sample(s.pixels_bgra())
         };
 
@@ -300,7 +360,7 @@ mod tests {
             fnv1a_sample(s.pixels_bgra())
         };
         assert_ne!(
-            h_obsidian, h_paper,
+            h_industrial, h_paper,
             "theme + input events must change rendered pixels"
         );
 
@@ -376,8 +436,8 @@ mod tests {
 
         assert_eq!(host.sync_gpui_theme(false).expect("light"), ThemeId::PaperLight);
         assert_eq!(host.surface().theme(), ThemeId::PaperLight);
-        assert_eq!(host.sync_gpui_theme(true).expect("dark"), ThemeId::Obsidian);
-        assert_eq!(host.surface().theme(), ThemeId::Obsidian);
+        assert_eq!(host.sync_gpui_theme(true).expect("dark"), ThemeId::Industrial);
+        assert_eq!(host.surface().theme(), ThemeId::Industrial);
 
         let rgba_len = host
             .render_frame(16.67, |snap| snap.to_rgba_vec().len())

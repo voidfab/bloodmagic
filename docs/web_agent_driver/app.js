@@ -424,40 +424,23 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
-  function roundRect(x, y, w, h, r) {
-    const rr = Math.min(r, w * 0.5, h * 0.5);
+  const p = StudioUI.palette;
+  function panelPath(x, y, w, h, radius) {
     ctx.beginPath();
-    ctx.moveTo(x + rr, y);
-    ctx.arcTo(x + w, y, x + w, y + h, rr);
-    ctx.arcTo(x + w, y + h, x, y + h, rr);
-    ctx.arcTo(x, y + h, x, y, rr);
-    ctx.arcTo(x, y, x + w, y, rr);
-    ctx.closePath();
+    StudioUI.panelPath(ctx, x, y, w, h, radius);
   }
 
-  function drawGlassBox(x, y, w, h, active, focused) {
-    const grad = ctx.createLinearGradient(x, y, x, y + h);
-    if (active) {
-      grad.addColorStop(0, "rgba(82, 178, 207, 0.28)");
-      grad.addColorStop(1, "rgba(28, 72, 92, 0.34)");
-    } else {
-      grad.addColorStop(0, "rgba(24, 34, 52, 0.78)");
-      grad.addColorStop(1, "rgba(11, 16, 26, 0.88)");
-    }
-    roundRect(x, y, w, h, 9);
-    ctx.fillStyle = grad;
+  function panel(x, y, w, h, active, focused) {
+    panelPath(x, y, w, h, 8);
+    ctx.fillStyle = active ? p.raised : p.face;
     ctx.fill();
-    ctx.lineWidth = focused ? 2 : 1;
-    ctx.strokeStyle = focused ? "#6dd0ec" : (active ? "rgba(82,178,207,0.55)" : "rgba(168,214,232,0.16)");
-    ctx.stroke();
-
-    // 1px refractive top bevel highlight
-    ctx.beginPath();
-    ctx.moveTo(x + 9, y + 1);
-    ctx.lineTo(x + w - 9, y + 1);
-    ctx.strokeStyle = "rgba(210, 240, 252, 0.16)";
     ctx.lineWidth = 1;
+    ctx.strokeStyle = focused ? p.focus : p.rule;
     ctx.stroke();
+    if (active) {
+      ctx.fillStyle = p.signal;
+      ctx.fillRect(x + 8, y + h - 2, w - 16, 2);
+    }
   }
 
   function render() {
@@ -467,16 +450,11 @@
     const route = wasm.get_route();
     const wave = readWave();
 
-    // Smoked abyssal backdrop
-    const bg = ctx.createLinearGradient(0, 0, 0, H);
-    bg.addColorStop(0, "#0c1320");
-    bg.addColorStop(0.55, "#070b12");
-    bg.addColorStop(1, "#05080d");
-    ctx.fillStyle = bg;
+    ctx.fillStyle = p.bed;
     ctx.fillRect(0, 0, W, H);
 
     // Subtle deep-sea refractive grid
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.05)";
+    ctx.strokeStyle = p.rule + "55";
     ctx.lineWidth = 1;
     for (let gx = 40; gx < W; gx += 48) {
       ctx.beginPath();
@@ -496,12 +474,12 @@
     const badgeY = H * 0.05;
     const badgeW = W * 0.19;
     const badgeH = H * 0.085;
-    drawGlassBox(badgeX, badgeY, badgeW, badgeH, tel[TEL.RUNNING] > 0.5, false);
-    ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = tel[TEL.RUNNING] > 0.5 ? "#5ec79d" : "#d99b52";
+    const compact = W < 540;
+    ctx.font = "600 11px JetBrains Mono, monospace";
+    ctx.fillStyle = tel[TEL.RUNNING] > 0.5 ? p.ok : p.warn;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(tel[TEL.RUNNING] > 0.5 ? "WASM LIVE" : "PAUSED", badgeX + badgeW * 0.5, badgeY + badgeH * 0.5);
+    ctx.fillText(tel[TEL.RUNNING] > 0.5 ? "WASM LIVE" : "PAUSED", badgeX + badgeW * 0.5, badgeY + badgeH * 0.5, badgeW);
 
     // Main content surface card
     const cx = W * 0.04;
@@ -509,31 +487,37 @@
     const cw = W * 0.92;
     const ch = H * 0.535;
     if (route === 0) {
-      drawGlassBox(cx, cy, cw, ch, false, false);
+      panel(cx, cy, cw, ch, false, false);
       ctx.textAlign = "left";
-      ctx.font = "700 13px ui-sans-serif, system-ui, sans-serif";
-      ctx.fillStyle = "#e8f1f6";
-      ctx.fillText("Overview · Live Signal Telemetry", cx + 18, cy + 24);
-      ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
-      ctx.fillStyle = "#8ca4b5";
-      ctx.fillText(`energy=${tel[TEL.ENERGY].toFixed(3)}  gain=${Math.round(tel[TEL.GAIN])}  rate=${Math.round(tel[TEL.RATE])}Hz  thresh=${Math.round(tel[TEL.THRESH])}`, cx + 18, cy + 46);
+      ctx.font = '600 16px "IBM Plex Sans Condensed", sans-serif';
+      ctx.fillStyle = p.ink;
+      ctx.fillText("LIVE SIGNAL TELEMETRY", cx + 18, cy + 24);
+      ctx.font = "11px JetBrains Mono, monospace";
+      ctx.fillStyle = p.muted;
+      ctx.fillText(compact ? `Gain ${Math.round(tel[TEL.GAIN])}%   ${Math.round(tel[TEL.RATE])} Hz   Gate ${Math.round(tel[TEL.THRESH])}%` : `energy=${tel[TEL.ENERGY].toFixed(3)}  gain=${Math.round(tel[TEL.GAIN])}  rate=${Math.round(tel[TEL.RATE])}Hz  thresh=${Math.round(tel[TEL.THRESH])}`, cx + 18, cy + 46, cw - 36);
 
       // Waveform chart driven by WASM OFF_WAVE
       const px = cx + 18;
       const py = cy + 68;
       const pw = cw - 36;
       const ph = ch - 92;
-      roundRect(px, py, pw, ph, 7);
-      ctx.fillStyle = "rgba(4, 7, 12, 0.72)";
+      panelPath(px, py, pw, ph, 7);
+      ctx.fillStyle = p.bed;
       ctx.fill();
-      ctx.strokeStyle = "rgba(168,214,232,0.12)";
+      ctx.strokeStyle = p.rule;
       ctx.stroke();
-
+      ctx.beginPath();
+      for (let i = 1; i < 8; i++) {
+        const x = px + pw * i / 8;
+        ctx.moveTo(x, py);
+        ctx.lineTo(x, py + ph);
+      }
+      ctx.stroke();
       // Threshold horizontal dashed line
       const thY = py + ph * (1 - tel[TEL.THRESH] / 100);
       ctx.save();
       ctx.setLineDash([5, 5]);
-      ctx.strokeStyle = "rgba(217, 155, 82, 0.65)";
+      ctx.strokeStyle = p.edge;
       ctx.beginPath();
       ctx.moveTo(px + 2, thY);
       ctx.lineTo(px + pw - 2, thY);
@@ -548,8 +532,8 @@
         if (i === 0) ctx.moveTo(vx, vy);
         else ctx.lineTo(vx, vy);
       }
-      ctx.strokeStyle = "#52b2cf";
-      ctx.lineWidth = 2.4;
+      ctx.strokeStyle = p.signal;
+      ctx.lineWidth = 1.6;
       ctx.stroke();
 
       // Area glow fill
@@ -557,53 +541,56 @@
       ctx.lineTo(px, py + ph);
       ctx.closePath();
       const fg = ctx.createLinearGradient(0, py, 0, py + ph);
-      fg.addColorStop(0, "rgba(82, 178, 207, 0.25)");
-      fg.addColorStop(1, "rgba(82, 178, 207, 0.0)");
+      fg.addColorStop(0, p.signal + "28");
+      fg.addColorStop(1, p.signal + "00");
       ctx.fillStyle = fg;
       ctx.fill();
     } else if (route === 1) {
       // Controls page subtitle
       ctx.textAlign = "left";
-      ctx.font = "700 13px ui-sans-serif, system-ui, sans-serif";
-      ctx.fillStyle = "#e8f1f6";
-      ctx.fillText("Controls · Semantic Sliders & Text Input", W * 0.04, H * 0.195);
+      ctx.font = '600 15px "IBM Plex Sans Condensed", sans-serif';
+      ctx.fillStyle = p.ink;
+      ctx.fillText("CONTROLS", W * 0.04, H * 0.18);
 
       // Live readout card on right of sliders
       const rx = W * 0.64;
       const ry = H * 0.24;
       const rw = W * 0.32;
       const rh = H * 0.43;
-      drawGlassBox(rx, ry, rw, rh, false, false);
-      ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
-      ctx.fillStyle = "#587082";
-      ctx.fillText("LIVE DRIVER STATE", rx + 14, ry + 22);
-      ctx.font = "600 12px ui-monospace, SFMono-Regular, Menlo, monospace";
-      ctx.fillStyle = "#52b2cf";
-      ctx.fillText(`Gain:   ${Math.round(tel[TEL.GAIN])}%`, rx + 14, ry + 54);
-      ctx.fillText(`Rate:   ${Math.round(tel[TEL.RATE])} Hz`, rx + 14, ry + 80);
-      ctx.fillText(`Thresh: ${Math.round(tel[TEL.THRESH])}%`, rx + 14, ry + 106);
-      ctx.fillStyle = "#5ec79d";
-      ctx.fillText(`Prompt: "${readText().slice(0, 14)}"`, rx + 14, ry + 138);
-      ctx.fillStyle = "#8ca4b5";
-      ctx.fillText(`Hash: ${hexHash(wasm.get_hash())}`, rx + 14, ry + 168);
+      panel(rx, ry, rw, rh, false, false);
+      ctx.font = '600 14px "IBM Plex Sans Condensed", sans-serif';
+      ctx.fillStyle = p.ink;
+      ctx.fillText(compact ? "STATE" : "DRIVER STATE", rx + 10, ry + 18, rw - 20);
+      ctx.font = "11px JetBrains Mono, monospace";
+      ctx.fillStyle = p.secondary;
+      const values = [
+        ["Gain", Math.round(tel[TEL.GAIN]) + "%"],
+        ["Rate", Math.round(tel[TEL.RATE]) + " Hz"],
+        ["Gate", Math.round(tel[TEL.THRESH]) + "%"],
+        ["Prompt", readText().slice(0, compact ? 10 : 14)],
+        ["Hash", hexHash(wasm.get_hash())]
+      ];
+      values.forEach(([label, val], i) => {
+        ctx.fillText(`${!compact || i < 3 ? label + " " : ""}${val}`, rx + 10, ry + (i + 2) * rh / 7, rw - 20);
+      });
     } else {
       // Inspector page: semantic element matrix + hash
-      drawGlassBox(cx, cy, cw, ch, false, false);
+      panel(cx, cy, cw, ch, false, false);
       ctx.textAlign = "left";
-      ctx.font = "700 13px ui-sans-serif, system-ui, sans-serif";
-      ctx.fillStyle = "#e8f1f6";
-      ctx.fillText(`Inspector · Semantic Matrix (${hexHash(wasm.get_hash())})`, cx + 18, cy + 24);
-      ctx.font = "600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-      ctx.fillStyle = "#587082";
-      ctx.fillText("REF   ROLE     ROUTE      LABEL            VALUE", cx + 18, cy + 48);
+      ctx.font = '600 16px "IBM Plex Sans Condensed", sans-serif';
+      ctx.fillStyle = p.ink;
+      ctx.fillText(`SEMANTIC MATRIX (${hexHash(wasm.get_hash())})`, cx + 18, cy + 24, cw - 36);
+      ctx.font = "600 10.5px JetBrains Mono, monospace";
+      ctx.fillStyle = p.muted;
+      ctx.fillText(compact ? "REF   ROLE     LABEL" : "REF   ROLE     ROUTE      LABEL            VALUE", cx + 18, cy + 48, cw - 36);
       const stepY = Math.min(20, (ch - 68) / Math.max(1, els.length));
       for (let i = 0; i < els.length; i++) {
         const e = els[i];
         const y = cy + 66 + i * stepY;
-        ctx.fillStyle = e.focused ? "#6dd0ec" : (e.visible ? "#c8e3ed" : "#4b6070");
+        ctx.fillStyle = e.focused ? p.focus : (e.visible ? p.secondary : p.muted);
         const valStr = typeof e.value === "string" ? `"${e.value.slice(0, 12)}"` : String(e.value);
-        const line = `${e.ref.padEnd(5)} ${e.role.padEnd(8)} ${e.route.padEnd(10)} ${e.label.padEnd(16)} ${valStr}`;
-        ctx.fillText(line, cx + 18, y);
+        const line = compact ? `${e.ref.padEnd(5)} ${e.role.padEnd(8)} ${e.label}` : `${e.ref.padEnd(5)} ${e.role.padEnd(8)} ${e.route.padEnd(10)} ${e.label.padEnd(16)} ${valStr}`;
+        ctx.fillText(line, cx + 18, y, cw - 36);
       }
     }
 
@@ -614,86 +601,76 @@
       const y = el.bounds.y * H;
       const w = el.bounds.w * W;
       const h = el.bounds.h * H;
-      drawGlassBox(x, y, w, h, el.active, el.focused);
+      panel(x, y, w, h, el.active, el.focused);
 
       if (el.role === "slider") {
         const norm = (Number(el.value) - el.min) / Math.max(1e-5, el.max - el.min);
         ctx.textAlign = "left";
-        ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
-        ctx.fillStyle = "#c8e3ed";
+        ctx.font = "600 11px JetBrains Mono, monospace";
+        ctx.fillStyle = p.secondary;
         ctx.fillText(`${el.label}`, x + 12, y + h * 0.34);
         ctx.textAlign = "right";
-        ctx.fillStyle = "#52b2cf";
+        ctx.fillStyle = p.ink;
         ctx.fillText(`${Math.round(el.value)}`, x + w - 12, y + h * 0.34);
 
         const tx = x + 12;
         const ty = y + h * 0.68;
         const tw = w - 24;
-        ctx.fillStyle = "rgba(6, 10, 16, 0.85)";
-        roundRect(tx, ty - 4, tw, 8, 4);
-        ctx.fill();
-        ctx.fillStyle = "#3c99b8";
-        roundRect(tx, ty - 4, Math.max(8, tw * norm), 8, 4);
-        ctx.fill();
-        const kx = tx + tw * norm;
-        ctx.beginPath();
-        ctx.arc(kx, ty, 7, 0, Math.PI * 2);
-        ctx.fillStyle = "#e8f6fb";
-        ctx.fill();
-        ctx.strokeStyle = "#3c99b8";
-        ctx.lineWidth = 2;
-        ctx.stroke();
+        ctx.fillStyle = p.rule;
+        ctx.fillRect(tx, ty - 1, tw, 3);
+        ctx.fillStyle = p.secondary;
+        ctx.fillRect(tx, ty - 1, tw * norm, 3);
+        ctx.fillStyle = p.ink;
+        ctx.fillRect(tx + tw * norm - 2, ty - 7, 4, 15);
       } else if (el.role === "textbox") {
         ctx.textAlign = "left";
-        ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
-        ctx.fillStyle = "#6e8899";
+        ctx.font = "600 10px JetBrains Mono, monospace";
+        ctx.fillStyle = p.muted;
         ctx.fillText(`${el.label}`, x + 12, y + 16);
-        ctx.font = "600 13px ui-monospace, SFMono-Regular, Menlo, monospace";
-        ctx.fillStyle = "#e8f6fb";
-        ctx.fillText(`> ${readText()}_`, x + 12, y + h * 0.64);
+        ctx.font = "600 13px JetBrains Mono, monospace";
+        ctx.fillStyle = p.ink;
+        ctx.fillText(`> ${readText()}_`, x + 12, y + h * 0.64, w - 24);
       } else if (el.role === "toggle") {
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
-        ctx.font = "600 12px ui-sans-serif, system-ui, sans-serif";
-        ctx.fillStyle = el.active ? "#e8f6fb" : "#8ca4b5";
-        ctx.fillText(el.label, x + 14, y + h * 0.5);
-        const pillW = 38;
-        const pillH = 20;
-        const px = x + w - pillW - 12;
-        const py = y + (h - pillH) * 0.5;
-        roundRect(px, py, pillW, pillH, 10);
-        ctx.fillStyle = el.active ? "#3c99b8" : "rgba(30, 42, 58, 0.9)";
+        ctx.font = "600 12px Inter, sans-serif";
+        ctx.fillStyle = el.active ? p.ink : p.muted;
+        const sw = compact ? 22 : 30;
+        const sh = compact ? 12 : 16;
+        const px = x + w - sw - 8;
+        const py = y + (h - sh) * .5;
+        ctx.fillText(el.label, x + 8, y + h * 0.5, w - sw - 20);
+        panelPath(px, py, sw, sh, 3);
+        ctx.fillStyle = el.active ? p.signal + "42" : p.rule;
         ctx.fill();
-        ctx.beginPath();
-        ctx.arc(el.active ? px + pillW - 10 : px + 10, py + 10, 7, 0, Math.PI * 2);
-        ctx.fillStyle = "#e8f6fb";
-        ctx.fill();
+        ctx.fillStyle = el.active ? p.signal : p.muted;
+        ctx.fillRect(px + 2 + (el.active ? sw - sh : 0), py + 2, sh - 4, sh - 4);
       } else {
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.font = "600 12px ui-sans-serif, system-ui, sans-serif";
-        ctx.fillStyle = el.active ? "#f0fbff" : "#b8d0de";
-        ctx.fillText(el.label, x + w * 0.5, y + h * 0.5);
+        ctx.font = "600 12px Inter, sans-serif";
+        ctx.fillStyle = el.active ? p.ink : p.secondary;
+        ctx.fillText(el.label, x + w * 0.5, y + h * 0.5, w - 10);
       }
 
       // Live @e* bounding-box overlay
       if (showOverlay) {
         ctx.save();
         ctx.setLineDash([4, 3]);
-        ctx.strokeStyle = el.focused ? "#5ec79d" : "rgba(82, 178, 207, 0.72)";
+        ctx.strokeStyle = el.focused ? p.focus : p.edge;
         ctx.lineWidth = el.focused ? 1.8 : 1;
         ctx.strokeRect(x + 1, y + 1, w - 2, h - 2);
         ctx.restore();
 
         const chip = el.ref;
-        ctx.font = "700 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.font = "700 10px JetBrains Mono, monospace";
         const cw2 = Math.max(26, ctx.measureText(chip).width + 8);
-        roundRect(x + 4, y - 9, cw2, 16, 4);
-        ctx.fillStyle = el.focused ? "#5ec79d" : "#3c99b8";
+        panelPath(x + 4, y - 9, cw2, 16, 4);
+        ctx.fillStyle = el.focused ? p.focus : p.secondary;
         ctx.fill();
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.fillStyle = "#061018";
+        ctx.fillStyle = p.inverse;
         ctx.fillText(chip, x + 4 + cw2 * 0.5, y - 1);
       }
     }
@@ -877,7 +854,17 @@
     requestAnimationFrame(frame);
   }
 
+  function pauseForReducedMotion() {
+    if (wasm && StudioUI.reduced && readTel()[TEL.RUNNING] > .5) {
+      const focus = wasm.get_focus();
+      wasm.cmd_click(4);
+      wasm.set_focus(focus);
+      syncDom();
+    }
+  }
+
   async function boot() {
+    await StudioUI.loadFonts();
     resize();
     bindEvents();
     try {
@@ -901,6 +888,8 @@
       $("b-bytes").textContent = `${(wasmBytes / 1024).toFixed(1)} KB`;
       $("b-exports").textContent = String(exportCount);
       $("text-e10").value = readText();
+      pauseForReducedMotion();
+      window.addEventListener("studio-motion", pauseForReducedMotion);
       syncDom();
       requestAnimationFrame(frame);
     } catch (err) {

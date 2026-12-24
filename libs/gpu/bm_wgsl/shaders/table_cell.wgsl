@@ -18,7 +18,7 @@ struct TableCellUniforms {
     accent_ok: vec4<f32>,    // rgb: emerald OK badge
     accent_warn: vec4<f32>,  // rgb: amber WARN badge
     accent_crit: vec4<f32>,  // rgb: coral CRIT badge
-    accent_sync: vec4<f32>,  // rgb: cyan SYNC badge & sparkline
+    accent_sync: vec4<f32>,  // rgb: SYNC status & sparkline, w: edge_mode
 };
 
 @group(0) @binding(0) var<uniform> u: TableCellUniforms;
@@ -30,7 +30,20 @@ fn hash21(p_in: vec2<f32>) -> f32 {
     return fract(p.x * p.y);
 }
 
+// 0 and 1 preserve the original inputs. Positive modes use the industrial
+// material. 2 = square, 3 = opposing chamfers, 4 = rounded. Negative
+// modes change the silhouette only, retaining the classic material.
+fn industrial() -> bool { return u.accent_sync.w >= 2.0; }
+
 fn sd_round_box(p: vec2<f32>, b: vec2<f32>, r_in: f32) -> f32 {
+    let edge_mode = abs(u.accent_sync.w);
+    if (edge_mode >= 2.0 && edge_mode < 3.5) {
+        let q0 = abs(p) - b;
+        let edge = max(q0.x, q0.y);
+        if (edge_mode < 2.5) { return edge; }
+        let cut = min(max(0.0, r_in * 0.65), min(b.x, b.y) * 0.62);
+        return max(edge, (abs(p.x - p.y) - b.x - b.y + cut) * 0.70710678);
+    }
     let r = min(r_in, min(b.x, b.y) * 0.96);
     let q = abs(p) - max(b - vec2<f32>(r, r), vec2<f32>(0.0));
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
@@ -124,7 +137,7 @@ fn eval_table(px: vec2<f32>) -> vec4<f32> {
     let t_c = (t_mn + t_mx) * 0.5;
     let t_h = (t_mx - t_mn) * 0.5;
 
-    var col = u.row_even.rgb * 0.72;
+    var col = select(u.row_even.rgb * 0.72, u.row_odd.rgb, industrial());
     let d_tbl = sd_round_box(px - t_c, t_h, 14.0 * scale);
     let tbl_mask = 1.0 - smoothstep(-aa, aa, d_tbl);
 
@@ -173,47 +186,59 @@ fn eval_table(px: vec2<f32>) -> vec4<f32> {
             let div_m = 1.0 - smoothstep(0.0, 0.95 * scale, div_d);
             inner = mix(inner, vec3<f32>(0.56, 0.66, 0.82), div_m * u.row_odd.w);
 
-            // Column 0: Label skeleton bar + row avatar dot.
-            let dot_d = length(px - vec2<f32>(t_mn.x + tw * 0.046, r_cy)) - 5.5 * scale;
             let st_code = get_status(row_idx);
             let st_col = status_color(st_code);
-            inner = mix(inner, st_col * 0.85, 1.0 - smoothstep(-aa * 0.5, aa * 0.7, dot_d));
+            // Keep status in one column. Classic also shows an avatar.
+            if (!industrial()) {
+                let dot_d = length(px - vec2<f32>(t_mn.x + tw * 0.046, r_cy)) - 5.5 * scale;
+                inner = mix(inner, st_col * 0.85, 1.0 - smoothstep(-aa * 0.5, aa * 0.7, dot_d));
+            }
+            let label_x = t_mn.x + tw * select(0.075, 0.038, industrial());
             let lbl_w = tw * (0.042 + f32((row_idx * 5) % 4) * 0.011);
-            let d_lbl = sd_round_box(px - vec2<f32>(t_mn.x + tw * 0.075 + lbl_w, r_cy - 5.0 * scale), vec2<f32>(lbl_w, 4.0 * scale), 3.0 * scale);
+            let d_lbl = sd_round_box(px - vec2<f32>(label_x + lbl_w, r_cy - 5.0 * scale), vec2<f32>(lbl_w, 4.0 * scale), 3.0 * scale);
             inner = mix(inner, vec3<f32>(0.82, 0.88, 0.96), (1.0 - smoothstep(-aa * 0.5, aa * 0.7, d_lbl)) * 0.62);
-            let d_sub = sd_round_box(px - vec2<f32>(t_mn.x + tw * 0.075 + lbl_w * 0.68, r_cy + 8.0 * scale), vec2<f32>(lbl_w * 0.68, 2.8 * scale), 2.5 * scale);
+            let d_sub = sd_round_box(px - vec2<f32>(label_x + lbl_w * 0.68, r_cy + 8.0 * scale), vec2<f32>(lbl_w * 0.68, 2.8 * scale), 2.5 * scale);
             inner = mix(inner, vec3<f32>(0.56, 0.66, 0.80), (1.0 - smoothstep(-aa * 0.5, aa * 0.7, d_sub)) * 0.34);
 
-            // Column 1: Status badge pill (translucent tint + 1px border + glowing status dot).
+            // A single square status key and a short label.
             let b_c = vec2<f32>(t_mn.x + tw * 0.30, r_cy);
             let b_h = vec2<f32>(tw * 0.068, min(row_h * 0.28, 15.0 * scale));
-            let db = sd_round_box(px - b_c, b_h, u.status_b.z * scale);
-            let bf = 1.0 - smoothstep(-aa, aa, db);
-            let br = 1.0 - smoothstep(0.0, 1.15 * scale, abs(db));
-            inner = mix(inner, st_col * 0.24 + u.row_even.rgb * 0.45, bf * 0.92);
-            inner += st_col * br * 0.82;
-            let bd_dot = length(px - vec2<f32>(b_c.x - b_h.x * 0.56, b_c.y)) - 3.6 * scale;
-            inner += st_col * exp(-max(bd_dot, 0.0) / (5.5 * scale)) * 0.55;
-            inner = mix(inner, mix(st_col, vec3<f32>(1.0), 0.35), 1.0 - smoothstep(-aa * 0.5, aa * 0.7, bd_dot));
-            let b_txt = sd_round_box(px - vec2<f32>(b_c.x + b_h.x * 0.16, b_c.y), vec2<f32>(b_h.x * 0.42, 3.0 * scale), 2.5 * scale);
-            inner = mix(inner, mix(st_col, vec3<f32>(1.0), 0.65), (1.0 - smoothstep(-aa * 0.5, aa * 0.7, b_txt)) * 0.82);
+            if (industrial()) {
+                let key = abs(px - vec2<f32>(b_c.x - b_h.x * 0.60, b_c.y));
+                let key_d = max(key.x, key.y) - min(4.2 * scale, b_h.x * 0.18);
+                let label = sd_round_box(px - vec2<f32>(b_c.x + b_h.x * 0.20, b_c.y),
+                    vec2<f32>(b_h.x * 0.43, 2.5 * scale), 0.0);
+                inner = mix(inner, st_col, 1.0 - smoothstep(-aa, aa, key_d));
+                inner = mix(inner, vec3<f32>(0.77, 0.80, 0.80), 1.0 - smoothstep(-aa, aa, label));
+            } else {
+                let db = sd_round_box(px - b_c, b_h, u.status_b.z * scale);
+                let bf = 1.0 - smoothstep(-aa, aa, db);
+                let br = 1.0 - smoothstep(0.0, 1.15 * scale, abs(db));
+                inner = mix(inner, st_col * 0.24 + u.row_even.rgb * 0.45, bf * 0.92);
+                inner += st_col * br * 0.82;
+                let bd_dot = length(px - vec2<f32>(b_c.x - b_h.x * 0.56, b_c.y)) - 3.6 * scale;
+                inner += st_col * exp(-max(bd_dot, 0.0) / (5.5 * scale)) * 0.55;
+                inner = mix(inner, mix(st_col, vec3<f32>(1.0), 0.35), 1.0 - smoothstep(-aa * 0.5, aa * 0.7, bd_dot));
+                let b_txt = sd_round_box(px - vec2<f32>(b_c.x + b_h.x * 0.16, b_c.y), vec2<f32>(b_h.x * 0.42, 3.0 * scale), 2.5 * scale);
+                inner = mix(inner, mix(st_col, vec3<f32>(1.0), 0.65), (1.0 - smoothstep(-aa * 0.5, aa * 0.7, b_txt)) * 0.82);
+            }
 
             // Column 2: Inline progress bar (recessed track + gradient fill + bright leading cap).
             let prog = get_progress(row_idx);
             let p_x0 = t_mn.x + tw * 0.42;
             let p_w = tw * 0.24;
-            let p_h = min(row_h * 0.18, 10.0 * scale);
+            let p_h = min(row_h * 0.18, select(10.0, 6.0, industrial()) * scale);
             let d_trk = sd_round_box(px - vec2<f32>(p_x0 + p_w * 0.5, r_cy), vec2<f32>(p_w * 0.5, p_h * 0.5), u.status_b.w * scale);
-            inner = mix(inner, vec3<f32>(0.05, 0.07, 0.11), 1.0 - smoothstep(-aa, aa, d_trk));
-            inner += vec3<f32>(0.36, 0.46, 0.64) * (1.0 - smoothstep(0.0, 0.9 * scale, abs(d_trk))) * 0.28;
-            let f_w = max(p_w * prog, p_h);
+            inner = mix(inner, select(vec3<f32>(0.05, 0.07, 0.11), vec3<f32>(0.19, 0.21, 0.23), industrial()), 1.0 - smoothstep(-aa, aa, d_trk));
+            if (!industrial()) { inner += vec3<f32>(0.36, 0.46, 0.64) * (1.0 - smoothstep(0.0, 0.9 * scale, abs(d_trk))) * 0.28; }
+            let f_w = select(max(p_w * prog, p_h), p_w * clamp(prog, 0.0, 1.0), industrial());
             let d_fil = sd_round_box(px - vec2<f32>(p_x0 + f_w * 0.5, r_cy), vec2<f32>(f_w * 0.5, p_h * 0.46), u.status_b.w * scale);
             let fm = 1.0 - smoothstep(-aa, aa, d_fil);
             let pf = clamp((px.x - p_x0) / max(f_w, 1.0), 0.0, 1.0);
             let bar_col = mix(st_col * 0.68, mix(st_col, vec3<f32>(0.92, 0.98, 1.0), 0.28), pf);
-            inner = mix(inner, bar_col, fm);
+            inner = mix(inner, select(bar_col, st_col, industrial()), select(0.0, fm, f_w > 0.0));
             let tip_d = length(px - vec2<f32>(p_x0 + f_w - p_h * 0.2, r_cy));
-            inner += st_col * exp(-tip_d / (8.5 * scale)) * 0.34 * fm;
+            if (!industrial()) { inner += st_col * exp(-tip_d / (8.5 * scale)) * 0.34 * fm; }
 
             // Column 3: 16-sample mini-sparkline with gradient fill & endpoint dot.
             let sx0 = t_mn.x + tw * 0.715;
@@ -240,11 +265,11 @@ fn eval_table(px: vec2<f32>) -> vec4<f32> {
                     inner = mix(inner, st_col, af * 0.22);
                 }
                 let sp_col = mix(st_col, vec3<f32>(0.94, 0.98, 1.0), 0.18);
-                inner += st_col * exp(-min_d / (4.5 * scale)) * 0.26;
-                inner = mix(inner, sp_col, 1.0 - smoothstep(0.65 * scale, 1.85 * scale, min_d));
+                if (!industrial()) { inner += st_col * exp(-min_d / (4.5 * scale)) * 0.26; }
+                inner = mix(inner, sp_col, 1.0 - smoothstep(select(0.65, 0.28, industrial()) * scale, select(1.85, 1.32, industrial()) * scale, min_d));
                 let last_y = sy_bot - get_row_spark(row_idx, 15) * sh;
                 let d_end = length(px - vec2<f32>(sx1, last_y));
-                inner += st_col * exp(-d_end / (6.5 * scale)) * 0.65;
+                if (!industrial()) { inner += st_col * exp(-d_end / (6.5 * scale)) * 0.65; }
                 inner = mix(inner, vec3<f32>(1.0), 1.0 - smoothstep(1.8 * scale, 3.0 * scale, d_end));
             }
         }
@@ -259,8 +284,10 @@ fn eval_table(px: vec2<f32>) -> vec4<f32> {
     }
 
     let tbl_edge = 1.0 - smoothstep(0.0, 1.2 * scale, abs(d_tbl));
-    col += vec3<f32>(0.38, 0.50, 0.68) * tbl_edge * 0.62;
+    col += vec3<f32>(0.38, 0.50, 0.68) * tbl_edge * select(0.62, 0.22, industrial());
 
+    // Industrial tokens are already in display space.
+    if (industrial()) { return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0); }
     let mapped = linear_to_srgb(col * 1.15 / (col * 1.15 + vec3<f32>(1.0)));
     let dith = (hash21(px) - 0.5) / 255.0;
     return vec4<f32>(clamp(mapped + vec3<f32>(dith), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);

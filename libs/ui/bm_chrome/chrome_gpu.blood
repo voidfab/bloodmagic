@@ -16,6 +16,7 @@ pub const PRIM_VISUALIZER: f32 = 9.0
 pub const PRIM_FROSTED_SHEET: f32 = 10.0
 pub const PRIM_TOAST_BAR: f32 = 11.0
 pub const PRIM_HIGHLIGHT_PILL: f32 = 12.0
+pub const PRIM_LEVEL: f32 = 13.0
 
 /// Zero-alloc flat primitive command list uploaded directly to Metal each frame.
 /// Base primitives (layer 0) are stored first, then overlay primitives (layer 1)
@@ -136,6 +137,12 @@ pub fn ChromeDrawList.push_scroll_thumb(mut dl: ChromeDrawList, rect: bm_layout.
     dl.push_raw(PRIM_SCROLL_THUMB, rect, rect.w * 0.5, active, 0.0, 0.0, 1.0, 0.0, 0.0)
 }
 
+/// Linear level display. The value stays aligned to the left edge while resizing.
+@budget(max_heap_allocs: 0)
+pub fn ChromeDrawList.push_level_meter(mut dl: ChromeDrawList, rect: bm_layout.Rect, level: f32) {
+    dl.push_raw(PRIM_LEVEL, rect, 0.0, bm_layout.clampf(level, 0.0, 1.0), 0.0, 0.0, 1.0, 0.0, 0.0)
+}
+
 @budget(max_heap_allocs: 0)
 pub fn ChromeDrawList.push_visualizer(mut dl: ChromeDrawList, rect: bm_layout.Rect, radius: f32) {
     dl.push_raw(PRIM_VISUALIZER, rect, radius, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
@@ -194,13 +201,11 @@ pub struct ChromeFrameUniforms {
     pub palette_dim: f32
 }
 
-/// Persistent zero-steady-state-allocation Metal 4-pass compute renderer for `bm_chrome`:
-///   1. Base UI & Telemetry Visualizer pass
-///   2. Half-res Horizontal 9-tap Gaussian Blur
-///   3. Half-res Vertical 9-tap Gaussian Blur
-///   4. Frosted-Glass Overlays + Archive Patina Composite
-/// All 4 passes execute in a single Metal command buffer for sub-millisecond M2 Max frame times.
+/// All passes share one command buffer. Solid panels use the blur scratch
+/// space for the spectrum. Only translucent overlays request Gaussian blur.
 pub struct ChromeRenderer {
+    industrial: bool
+    pipe_history: metal.Pipeline
     dev: metal.Device
     queue: metal.Queue
     lib: metal.Library
@@ -229,6 +234,11 @@ pub struct ChromeRenderer {
 }
 
 pub fn ChromeRenderer.create(width: u64, height: u64, badge_w: u64, badge_h: u64) -> ChromeRenderer needs { metal.MetalSys } fails { metal.Error } {
+    ChromeRenderer.create_styled(width, height, badge_w, badge_h, bm_theme.theme_post_industrial())?
+}
+
+/// Select the panel finish and edge geometry once, when building the pipeline.
+pub fn ChromeRenderer.create_styled(width: u64, height: u64, badge_w: u64, badge_h: u64, style: bm_theme.ThemeTokens) -> ChromeRenderer needs { metal.MetalSys } fails { metal.Error } {
     if width < 64u64 || height < 64u64 || width > 8192u64 || height > 8192u64 {
         fail metal.Error { message: "invalid ChromeRenderer dimensions" }
     }
@@ -246,11 +256,13 @@ pub fn ChromeRenderer.create(width: u64, height: u64, badge_w: u64, badge_h: u64
 
     let queue = dev.new_queue()?
     errdefer queue.close()
-    let lib = dev.new_library(MSL_CHROME_LIB)?
+    let lib = dev.new_library(bm_ui_draw.component_msl(MSL_CHROME_LIB, style))?
     errdefer lib.close()
     let cache = lib.new_pipeline_cache()?
     errdefer cache.close()
 
+    let pipe_history = cache.get("bm_chrome_history")?
+    errdefer pipe_history.close()
     let pipe_base = cache.get("bm_chrome_render_base")?
     errdefer pipe_base.close()
     let pipe_blur_h = cache.get("bm_chrome_blur_h")?
@@ -269,7 +281,10 @@ pub fn ChromeRenderer.create(width: u64, height: u64, badge_w: u64, badge_h: u64
     errdefer badge_buf.close()
     let base_buf = dev.new_buffer(bgra_bytes)?
     errdefer base_buf.close()
-    let blur_tmp_buf = dev.new_buffer(blur_bytes)?
+    let industrial = style.finish == .Industrial
+    let scope_bytes = width * 72u64 * 4u64
+    let scratch_bytes = if industrial && scope_bytes > blur_bytes { scope_bytes } else { blur_bytes }
+    let blur_tmp_buf = dev.new_buffer(scratch_bytes)?
     errdefer blur_tmp_buf.close()
     let blur_out_buf = dev.new_buffer(blur_bytes)?
     errdefer blur_out_buf.close()
@@ -280,6 +295,8 @@ pub fn ChromeRenderer.create(width: u64, height: u64, badge_w: u64, badge_h: u64
     let staging_bgra = std.bytes.Bytes.zeroed(bgra_bytes)
 
     ChromeRenderer {
+        industrial,
+        pipe_history,
         dev,
         queue,
         lib,
@@ -324,6 +341,7 @@ pub fn ChromeRenderer.close(move r: ChromeRenderer) needs { metal.MetalSys } {
     r.pipe_comp.close()
     r.pipe_blur_v.close()
     r.pipe_blur_h.close()
+    r.pipe_history.close()
     r.pipe_base.close()
     r.cache.close()
     r.lib.close()
@@ -403,6 +421,15 @@ pub fn ChromeRenderer.dispatch(
     let enc = cb.compute_encoder()?
     defer enc.close()
 
+    if r.industrial {
+        if u.viz_mode == 0u32 {
+            enc.set_buffers(0u64, [r.globals_buf.at(0u64), r.blur_tmp_buf.at(0u64)])?
+            enc.set_pipeline(r.pipe_history)?
+            enc.dispatch_threads(r.width, 72u64, 1u64, 16u64, 8u64, 1u64)?
+        }
+        enc.set_buffers(4u64, [r.blur_tmp_buf.at(0u64)])?
+    }
+
     // Pass 1: Base UI + Telemetry Visualizer
     enc.set_buffers(0u64, [
         r.globals_buf.at(0u64),
@@ -414,7 +441,7 @@ pub fn ChromeRenderer.dispatch(
     enc.dispatch_threads(r.width, r.height, 1u64, 16u64, 16u64, 1u64)?
 
     // Passes 2 & 3: Separable Gaussian Blur only needed when overlays are present
-    if dl.overlay_count > 0u64 {
+    if !r.industrial && dl.overlay_count > 0u64 {
         enc.set_buffers(0u64, [
             r.globals_buf.at(0u64),
             r.base_buf.at(0u64),

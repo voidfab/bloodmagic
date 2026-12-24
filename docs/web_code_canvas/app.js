@@ -7,46 +7,34 @@ const MINIMAP_W = 92;
 const TOP_PAD_PX = 10;
 const TEXT_PAD_X = 14;
 
+const { palette, rgb } = StudioUI;
 const THEMES = [
   {
-    name: "OBSIDIAN CODE",
+    name: "INDUSTRIAL",
     scheme: "dark",
-    css: {
-      bg: "#0b0f17", chrome: "#0f1521", chromeHi: "#161f30",
-      border: "#233047", borderHi: "#38bdf8", text: "#e6edf7",
-      muted: "#8294b0", accent: "#38bdf8", emerald: "#22e695",
-      amber: "#f59e0b", crimson: "#f43f5e"
-    },
-    bgRgb: [0.043, 0.059, 0.090],
-    gridRgb: [0.145, 0.205, 0.310],
-    accentRgb: [0.220, 0.741, 0.973],
-    errRgb: [0.957, 0.247, 0.369],
-    warnRgb: [0.961, 0.620, 0.043],
-    matchRgb: [0.133, 0.902, 0.584],
-    gutterBg: "rgba(13, 19, 31, 0.94)",
-    gutterLine: "#1f2b40",
-    gutterNum: "#556887",
-    gutterNumActive: "#38bdf8",
-    activeLineBg: "rgba(56, 189, 248, 0.08)",
-    selBg: "rgba(56, 189, 248, 0.26)",
-    matchBg: "rgba(245, 158, 11, 0.24)",
-    matchActiveBg: "rgba(34, 230, 149, 0.34)",
-    matchActiveBorder: "#22e695",
-    caretColor: "#22e695",
-    caretGlow: "rgba(34, 230, 149, 0.55)",
-    badgeBg: { 7: "rgba(244, 63, 94, 0.20)", 8: "rgba(245, 158, 11, 0.20)", 9: "rgba(34, 230, 149, 0.16)" },
+    css: StudioUI.chrome,
+    bgRgb: rgb(palette.bed),
+    gridRgb: rgb(palette.rule),
+    accentRgb: rgb(palette.signal),
+    errRgb: rgb(palette.fault),
+    warnRgb: rgb(palette.warn),
+    matchRgb: rgb(palette.ok),
+    gutterBg: palette.face,
+    gutterLine: palette.rule,
+    gutterNum: palette.muted,
+    gutterNumActive: palette.signal,
+    activeLineBg: palette.raised,
+    selBg: palette.info + "38",
+    matchBg: palette.warn + "33",
+    matchActiveBg: palette.signal + "38",
+    matchActiveBorder: palette.signal,
+    caretColor: palette.ink,
+    caretGlow: "transparent",
+    badgeBg: { 7: palette.fault + "22", 8: palette.warn + "22", 9: palette.ok + "1f" },
     tokens: [
-      "#e2ebf8", // 0 Plain
-      "#38bdf8", // 1 Keyword
-      "#c084fc", // 2 TypeName
-      "#4ade80", // 3 StringLit
-      "#fbbf24", // 4 NumberLit
-      "#64748b", // 5 Comment
-      "#94a3b8", // 6 Operator
-      "#fb7185", // 7 ErrorTag
-      "#fbbf24", // 8 WarnTag
-      "#34d399", // 9 InfoTag
-      "#ffffff"  // 10 MatchHighlight
+      palette.ink, palette.focus, palette.info, palette.ok, palette.warn,
+      palette.muted, palette.secondary, palette.fault, palette.warn, palette.info,
+      palette.ink
     ]
   },
   {
@@ -175,14 +163,15 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
 
   let mm_x = u.viewport.x - u.scroll_info.w;
   if (px.x < mm_x) {
-    // Subtle precision dot-grid + caret radial energy
-    let g = fract(px / 22.0) - vec2<f32>(0.5);
-    let dot_a = smoothstep(0.08, 0.02, length(g)) * 0.22;
-    col = mix(col, u.grid_col.rgb, dot_a);
+    if (u.time_theme.y > 0.5) {
+      let g = fract(px / 22.0) - vec2<f32>(0.5);
+      let dot_a = (1.0 - smoothstep(0.02, 0.08, length(g))) * 0.22;
+      col = mix(col, u.grid_col.rgb, dot_a);
 
-    let d_caret = length((px - u.caret) * vec2<f32>(0.55, 1.35));
-    let glow = exp(-d_caret * 0.0085) * select(0.11, 0.05, u.time_theme.y > 0.5 && u.time_theme.y < 1.5);
-    col = mix(col, u.accent_col.rgb, clamp(glow, 0.0, 0.22));
+      let d_caret = length((px - u.caret) * vec2<f32>(0.55, 1.35));
+      let glow = exp(-d_caret * 0.0085) * select(0.11, 0.05, u.time_theme.y < 1.5);
+      col = mix(col, u.accent_col.rgb, glow);
+    }
   } else {
     // GPU-rendered 128-bin minimap with density, severity & search match ticks
     let local_x = (px.x - mm_x) / max(u.scroll_info.w, 1.0);
@@ -341,12 +330,13 @@ function renderBackdropFallback(ctx, w, h, stats, caret, minimap, th) {
   ctx.fillRect(0, 0, w, h);
 
   const mmX = w - MINIMAP_W;
-  // Subtle caret ambient aura
-  const gr = ctx.createRadialGradient(caret[2], caret[3] + 11, 2, caret[2], caret[3] + 11, 180);
-  gr.addColorStop(0, th.scheme === "light" ? "rgba(29,78,216,0.06)" : "rgba(56,189,248,0.10)");
-  gr.addColorStop(1, "rgba(0,0,0,0)");
-  ctx.fillStyle = gr;
-  ctx.fillRect(0, 0, mmX, h);
+  if (th !== THEMES[0]) {
+    const gr = ctx.createRadialGradient(caret[2], caret[3] + 11, 2, caret[2], caret[3] + 11, 180);
+    gr.addColorStop(0, th.scheme === "light" ? "rgba(29,78,216,0.06)" : "rgba(56,189,248,0.10)");
+    gr.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = gr;
+    ctx.fillRect(0, 0, mmX, h);
+  }
 
   // Minimap background & separator
   ctx.fillStyle = th.gutterBg;
@@ -449,7 +439,9 @@ function renderEditorText(ctx, w, h, stats, caret, th) {
   ctx.fillStyle = th.gutterLine;
   ctx.fillRect(gutterW, 0, 1, h);
 
-  ctx.font = `13.5px "SF Mono", ui-monospace, "Cascadia Mono", Menlo, Monaco, Consolas, monospace`;
+  // JetBrains Mono has a 0.6 em advance. Match the Blood editor's cell grid.
+  ctx.font = `400 ${charW / 0.6}px "JetBrains Mono", monospace`;
+  ctx.fontKerning = "none";
   ctx.textBaseline = "middle";
 
   const textX0 = gutterW + TEXT_PAD_X;
@@ -523,20 +515,15 @@ function renderEditorText(ctx, w, h, stats, caret, th) {
       while (end < len && toks[end] === tk) end++;
       const seg = lineStr.slice(c, end);
       ctx.fillStyle = th.tokens[tk] || th.tokens[0];
-      if (tk === 7 || tk === 8 || tk === 9 || tk === 1) {
-        ctx.font = `600 13.5px "SF Mono", ui-monospace, "Cascadia Mono", Menlo, Monaco, Consolas, monospace`;
-      } else {
-        ctx.font = `400 13.5px "SF Mono", ui-monospace, "Cascadia Mono", Menlo, Monaco, Consolas, monospace`;
-      }
       ctx.fillText(seg, textX0 + c * charW, y + rowH * 0.52);
       c = end;
     }
   }
 
-  // Smooth spring caret (drawn with subtle bloom)
-  const cx = caret[2];
-  const cy = caret[3];
-  const alpha = caret[6];
+  // The last two coordinates are the exact target of the animated caret.
+  const cx = StudioUI.reduced ? caret[4] : caret[2];
+  const cy = StudioUI.reduced ? caret[5] : caret[3];
+  const alpha = StudioUI.reduced ? 1 : caret[6];
   if (cy >= -rowH && cy <= h + rowH) {
     ctx.save();
     ctx.globalAlpha = editFocus ? alpha : alpha * 0.45;
@@ -640,6 +627,7 @@ function minimapScrub(clientY) {
 }
 
 async function boot() {
+  await StudioUI.loadFonts();
   const resp = await fetch("./code_canvas.wasm");
   const wasmBytes = await resp.arrayBuffer();
   wasmKB = (wasmBytes.byteLength / 1024).toFixed(1);
@@ -653,7 +641,6 @@ async function boot() {
   backendName = gpu ? "WEBGPU" : "CANVAS2D";
   applyCssTheme(0);
 
-  // Measure actual monospace glyph advance so click-to-caret matches DPR font metrics
   const textCtx = dom.textCanvas.getContext("2d");
   const fallbackCtx = gpu ? null : dom.gpuCanvas.getContext("2d");
 

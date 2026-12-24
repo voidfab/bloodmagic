@@ -14,7 +14,7 @@ struct DevtoolsOverlayUniforms {
     bad_rgba: vec4<f32>,
     accent_rgba: vec4<f32>,
     grade_cfg: vec4<f32>,
-    reserved: vec4<f32>,
+    reserved: vec4<f32>,    // z: edge_mode
 };
 
 @group(0) @binding(0) var<uniform> u: DevtoolsOverlayUniforms;
@@ -26,7 +26,20 @@ fn hash21(p_in: vec2<f32>) -> f32 {
     return fract(p.x * p.y);
 }
 
+// 0 and 1 preserve the original inputs. Positive modes use the industrial
+// material. 2 = square, 3 = opposing chamfers, 4 = rounded. Negative
+// modes change the silhouette only, retaining the classic material.
+fn industrial() -> bool { return u.reserved.z >= 2.0; }
+
 fn sd_box(p: vec2<f32>, b: vec2<f32>, r_in: f32) -> f32 {
+    let edge_mode = abs(u.reserved.z);
+    if (edge_mode >= 2.0 && edge_mode < 3.5) {
+        let q0 = abs(p) - b;
+        let edge = max(q0.x, q0.y);
+        if (edge_mode < 2.5) { return edge; }
+        let cut = min(max(0.0, r_in * 0.65), min(b.x, b.y) * 0.62);
+        return max(edge, (abs(p.x - p.y) - b.x - b.y + cut) * 0.70710678);
+    }
     let r = min(r_in, min(b.x, b.y) * 0.96);
     let q = abs(p) - max(b - vec2<f32>(r, r), vec2<f32>(0.0, 0.0));
     return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
@@ -62,7 +75,7 @@ fn eval_devtools_overlay(px: vec2<f32>) -> vec4<f32> {
             abs(fract(px.x / g + 0.5) - 0.5) * g,
             abs(fract(px.y / g + 0.5) - 0.5) * g,
         );
-        col += vec3<f32>(0.24, 0.30, 0.42) * (1.0 - smoothstep(0.0, 0.8 * scale, gd)) * 0.14;
+        col += vec3<f32>(0.24, 0.30, 0.42) * (1.0 - smoothstep(0.0, 0.8 * scale, gd)) * select(0.14, 0.085, industrial());
     }
 
     // 1. Target inspected element box-model (margin -> border -> padding -> content)
@@ -97,17 +110,17 @@ fn eval_devtools_overlay(px: vec2<f32>) -> vec4<f32> {
     let in_margin = (1.0 - smoothstep(-aa, aa, d_margin)) * smoothstep(-aa, aa, d_border);
     if (in_margin > 0.001) {
         let hatch = smoothstep(0.35, 0.65, fract((px.x + px.y) / (9.0 * scale)));
-        col = mix(col, u.margin_rgba.rgb, in_margin * mix(0.24, 0.44, hatch));
+        col = mix(col, u.margin_rgba.rgb, in_margin * mix(select(0.24, 0.14, industrial()), select(0.44, 0.32, industrial()), hatch));
     }
     // Border band (warm yellow)
     let in_border = (1.0 - smoothstep(-aa, aa, d_border)) * smoothstep(-aa, aa, d_pad);
     col = mix(col, u.warn_rgba.rgb, in_border * 0.58);
     // Padding band (emerald)
     let in_pad = (1.0 - smoothstep(-aa, aa, d_pad)) * smoothstep(-aa, aa, d_content);
-    col = mix(col, u.padding_rgba.rgb, in_pad * 0.42);
+    col = mix(col, u.padding_rgba.rgb, in_pad * select(0.42, 0.24, industrial()));
     // Content box (cyan)
     let in_content = 1.0 - smoothstep(-aa, aa, d_content);
-    col = mix(col, u.content_rgba.rgb, in_content * 0.42);
+    col = mix(col, u.content_rgba.rgb, in_content * select(0.42, 0.28, industrial()));
     // Crisp content wireframe crosshairs + center badge
     let cross_x = 1.0 - smoothstep(0.0, 1.0 * scale, abs(rel.x));
     let cross_y = 1.0 - smoothstep(0.0, 1.0 * scale, abs(rel.y));
@@ -124,9 +137,9 @@ fn eval_devtools_overlay(px: vec2<f32>) -> vec4<f32> {
     col = mix(col, u.accent_rgba.rgb, (1.0 - smoothstep(0.6 * scale, 1.7 * scale, min(d_f01, d_f12))) * jump_dash * 0.85);
     for (var f: i32 = 0; f < 3; f = f + 1) {
         let fp = select(select(f2, f1, f == 1), f0, f == 0);
-        let fd = length(px - fp) - 9.0 * scale;
+        let fd = select(length(px - fp) - 9.0 * scale, sd_box(px - fp, vec2<f32>(6.8 * scale), 2.0 * scale), industrial());
         col = mix(col, u.accent_rgba.rgb, 1.0 - smoothstep(-aa * 0.6, aa * 0.6, fd));
-        let inner = length(px - fp) - 3.2 * scale;
+        let inner = select(length(px - fp) - 3.2 * scale, sd_box(px - fp, vec2<f32>(4.8 * scale), 1.0 * scale), industrial());
         col = mix(col, vec3<f32>(0.04, 0.08, 0.14), 1.0 - smoothstep(-aa * 0.6, aa * 0.6, inner));
     }
 
@@ -160,7 +173,7 @@ fn eval_devtools_overlay(px: vec2<f32>) -> vec4<f32> {
                 } else if (dist_bot >= h2) {
                     bcol = select(u.warn_rgba.rgb, u.bad_rgba.rgb, total_h > 0.68);
                 }
-                col = mix(col, bcol, bar_mask * 0.92);
+                col = mix(col, bcol, bar_mask * select(0.92, 0.79, industrial()));
             }
             // 16.67 ms (60 fps) budget threshold dashed line
             let bud_y = plot_y1 - plot_h * clamp(u.waterfall_cfg.y, 0.35, 0.85);
@@ -170,6 +183,8 @@ fn eval_devtools_overlay(px: vec2<f32>) -> vec4<f32> {
         }
     }
 
+    // Industrial tokens are already in display space.
+    if (industrial()) { return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0); }
     let expo = max(u.grade_cfg.x, 0.5);
     let mapped = linear_to_srgb(col * expo / (col * expo + vec3<f32>(1.0, 1.0, 1.0)));
     let dith = (hash21(px) - 0.5) / 255.0;

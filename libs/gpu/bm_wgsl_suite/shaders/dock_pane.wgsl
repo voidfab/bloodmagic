@@ -14,7 +14,7 @@ struct DockPaneUniforms {
     compass_cfg: vec4<f32>,
     gutter_cfg: vec4<f32>,
     grade_cfg: vec4<f32>,
-    reserved: vec4<f32>,
+    reserved: vec4<f32>,    // z: edge_mode
 };
 
 @group(0) @binding(0) var<uniform> u: DockPaneUniforms;
@@ -26,7 +26,20 @@ fn hash21(p_in: vec2<f32>) -> f32 {
     return fract(p.x * p.y);
 }
 
+// 0 and 1 preserve the original inputs. Positive modes use the industrial
+// material. 2 = square, 3 = opposing chamfers, 4 = rounded. Negative
+// modes change the silhouette only, retaining the classic material.
+fn industrial() -> bool { return u.reserved.z >= 2.0; }
+
 fn sd_box(p: vec2<f32>, b: vec2<f32>, r_in: f32) -> f32 {
+    let edge_mode = abs(u.reserved.z);
+    if (edge_mode >= 2.0 && edge_mode < 3.5) {
+        let q0 = abs(p) - b;
+        let edge = max(q0.x, q0.y);
+        if (edge_mode < 2.5) { return edge; }
+        let cut = min(max(0.0, r_in * 0.65), min(b.x, b.y) * 0.62);
+        return max(edge, (abs(p.x - p.y) - b.x - b.y + cut) * 0.70710678);
+    }
     let r = min(r_in, min(b.x, b.y) * 0.95);
     let q = abs(p) - max(b - vec2<f32>(r, r), vec2<f32>(0.0, 0.0));
     return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
@@ -98,7 +111,7 @@ fn draw_tab_strip(
 
             // Dirty dot or file type dot
             let dot_p = vec2<f32>(tx0 + 10.0 * scale, tc.y);
-            let dot_d = length(px - dot_p) - 2.6 * scale;
+            let dot_d = select(length(px - dot_p) - 2.6 * scale, sd_box(px - dot_p, vec2<f32>(2.4 * scale), 0.0), industrial());
             let dot_m = 1.0 - smoothstep(-aa * 0.6, aa * 0.6, dot_d);
             let dot_col = select(u.accent_b.rgb, u.warn_rgba.rgb, i == 1);
             col = mix(col, dot_col, dot_m * select(0.65, 1.0, is_act || i == 1));
@@ -140,17 +153,25 @@ fn eval_dock_pane(px: vec2<f32>) -> vec4<f32> {
     // Top studio chrome bar
     if (px.y < top_h) {
         col = u.header_bg.rgb * 0.96;
-        // Window traffic lights
-        for (var k: i32 = 0; k < 3; k = k + 1) {
-            let lp = vec2<f32>((14.0 + f32(k) * 14.0) * scale, top_h * 0.5);
-            let ld = length(px - lp) - 4.0 * scale;
-            let lm = 1.0 - smoothstep(-aa * 0.6, aa * 0.6, ld);
-            let lc = select(
-                select(vec3<f32>(0.24, 0.82, 0.44), vec3<f32>(0.96, 0.74, 0.22), k == 1),
-                vec3<f32>(0.98, 0.36, 0.34),
-                k == 0,
-            );
-            col = mix(col, lc, lm);
+        if (industrial()) {
+            // Studio mark.
+            let mark = px / scale - vec2<f32>(23.0, top_h * 0.5 / scale);
+            let stroke = abs(abs(mark.x + mark.y * 0.38) - 4.7);
+            let sd = max(stroke - 2.8, abs(mark.y) - 7.0);
+            col = mix(col, vec3<f32>(0.95, 0.95, 0.92), 1.0 - smoothstep(-0.6, 0.6, sd));
+        } else {
+            // Window traffic lights
+            for (var k: i32 = 0; k < 3; k = k + 1) {
+                let lp = vec2<f32>((14.0 + f32(k) * 14.0) * scale, top_h * 0.5);
+                let ld = length(px - lp) - 4.0 * scale;
+                let lm = 1.0 - smoothstep(-aa * 0.6, aa * 0.6, ld);
+                let lc = select(
+                    select(vec3<f32>(0.24, 0.82, 0.44), vec3<f32>(0.96, 0.74, 0.22), k == 1),
+                    vec3<f32>(0.98, 0.36, 0.34),
+                    k == 0,
+                );
+                col = mix(col, lc, lm);
+            }
         }
         // Workspace pill centered
         let pill_d = sd_box(px - vec2<f32>(res.x * 0.5, top_h * 0.5), vec2<f32>(88.0 * scale, 8.0 * scale), 6.0 * scale);
@@ -159,7 +180,7 @@ fn eval_dock_pane(px: vec2<f32>) -> vec4<f32> {
         col = mix(col, u.pane_bg.rgb * 1.15, pill_m);
         col = mix(col, u.border_rgba.rgb, pill_rim * 0.75);
         // Active dot inside workspace pill
-        let wp_d = length(px - vec2<f32>(res.x * 0.5 - 68.0 * scale, top_h * 0.5)) - 2.6 * scale;
+        let wp_d = select(length(px - vec2<f32>(res.x * 0.5 - 68.0 * scale, top_h * 0.5)) - 2.6 * scale, sd_box(px - vec2<f32>(res.x * 0.5 - 68.0 * scale, top_h * 0.5), vec2<f32>(2.6 * scale), 0.0), industrial());
         col = mix(col, u.accent_rgba.rgb, 1.0 - smoothstep(-aa * 0.6, aa * 0.6, wp_d));
         // Hairline under top bar
         let h_m = 1.0 - smoothstep(0.0, 1.0 * scale, abs(px.y - top_h));
@@ -168,12 +189,12 @@ fn eval_dock_pane(px: vec2<f32>) -> vec4<f32> {
 
     // Bottom status bar
     if (px.y > res.y - bot_h) {
-        col = mix(u.header_bg.rgb * 0.88, u.accent_rgba.rgb * 0.14, 0.22);
+        col = select(mix(u.header_bg.rgb * 0.88, u.accent_rgba.rgb * 0.14, 0.22), u.pane_bg.rgb, industrial());
         let h_m = 1.0 - smoothstep(0.0, 1.0 * scale, abs(px.y - (res.y - bot_h)));
         col = mix(col, u.border_rgba.rgb, h_m);
         // Left branch badge + right FPS meter bar
         let br_d = sd_box(px - vec2<f32>(48.0 * scale, res.y - bot_h * 0.5), vec2<f32>(34.0 * scale, 4.0 * scale), 3.0 * scale);
-        col = mix(col, u.accent_rgba.rgb, (1.0 - smoothstep(-aa, aa, br_d)) * 0.72);
+        col = mix(col, select(u.accent_rgba.rgb, u.accent_b.rgb, industrial()), (1.0 - smoothstep(-aa, aa, br_d)) * 0.72);
         let st_d = sd_box(px - vec2<f32>(res.x - 56.0 * scale, res.y - bot_h * 0.5), vec2<f32>(40.0 * scale, 4.0 * scale), 3.0 * scale);
         col = mix(col, u.accent_b.rgb, (1.0 - smoothstep(-aa, aa, st_d)) * 0.65);
     }
@@ -200,7 +221,7 @@ fn eval_dock_pane(px: vec2<f32>) -> vec4<f32> {
                         let is_sel = (r == 3);
                         if (is_sel) {
                             let row_d = sd_box(px - vec2<f32>(l_w * 0.5, ry), vec2<f32>(l_w * 0.5 - 4.0 * scale, 7.5 * scale), 3.5 * scale);
-                            col = mix(col, u.accent_rgba.rgb * 0.25, (1.0 - smoothstep(-aa, aa, row_d)) * 0.9);
+                            col = mix(col, select(u.accent_rgba.rgb * 0.25, u.header_bg.rgb, industrial()), (1.0 - smoothstep(-aa, aa, row_d)) * 0.9);
                         }
                         let indent = select(select(1.0, 2.0, r == 3 || r == 4 || r == 7), 0.0, r == 0 || r == 5);
                         let ix = (14.0 + indent * 12.0) * scale;
@@ -230,7 +251,7 @@ fn eval_dock_pane(px: vec2<f32>) -> vec4<f32> {
                 // Active line highlight
                 let act_y = work_y0 + tab_h + 64.0 * scale;
                 if (abs(px.y - act_y) < 7.5 * scale) {
-                    col = mix(col, u.accent_rgba.rgb * 0.14, 0.45);
+                    col = mix(col, select(u.accent_rgba.rgb * 0.14, u.header_bg.rgb, industrial()), 0.45);
                 }
                 // Syntax-highlighted code lines
                 for (var ln: i32 = 0; ln < 9; ln = ln + 1) {
@@ -242,7 +263,7 @@ fn eval_dock_pane(px: vec2<f32>) -> vec4<f32> {
                         let tok_x0 = gutter_x + 12.0 * scale + ind;
                         let kw_w = (16.0 + f32((ln * 3) % 4) * 6.0) * scale;
                         let kw_d = sd_box(px - vec2<f32>(tok_x0 + kw_w * 0.5, ly), vec2<f32>(kw_w * 0.5, 2.4 * scale), 1.8 * scale);
-                        let kw_col = select(u.accent_b.rgb, u.accent_rgba.rgb, (ln % 2) == 0);
+                        let kw_col = select(select(u.accent_b.rgb, u.accent_rgba.rgb, (ln % 2) == 0), select(u.accent_b.rgb, vec3<f32>(0.61, 0.84, 0.70), (ln % 2) == 0), industrial());
                         col = mix(col, kw_col, (1.0 - smoothstep(-aa * 0.6, aa * 0.6, kw_d)) * 0.82);
                         let rest_w = min((48.0 + f32((ln * 17 + 5) % 7) * 18.0) * scale, max(c_x0 + c_w - tok_x0 - kw_w - 22.0 * scale, 10.0 * scale));
                         let rd = sd_box(px - vec2<f32>(tok_x0 + kw_w + 8.0 * scale + rest_w * 0.5, ly), vec2<f32>(rest_w * 0.5, 2.4 * scale), 1.8 * scale);
@@ -254,7 +275,7 @@ fn eval_dock_pane(px: vec2<f32>) -> vec4<f32> {
             // Active pane border glow
             let p_d = sd_box(px - vec2<f32>(c_x0 + c_w * 0.5, work_y0 + ct_h * 0.5), vec2<f32>(c_w * 0.5, ct_h * 0.5), 0.0);
             let p_rim = 1.0 - smoothstep(0.0, 1.8 * scale, abs(p_d));
-            col = mix(col, u.accent_rgba.rgb, p_rim * 0.82);
+            if (!industrial()) { col = mix(col, u.accent_rgba.rgb, p_rim * 0.82); }
         }
 
         // Bottom-left Console pane
@@ -268,7 +289,7 @@ fn eval_dock_pane(px: vec2<f32>) -> vec4<f32> {
                 let ly = cb_y0 + tab_h + (14.0 + f32(ln) * 14.0) * scale;
                 if (ly < work_y1 - 6.0 * scale) {
                     let b_d = sd_box(px - vec2<f32>(c_x0 + 16.0 * scale, ly), vec2<f32>(3.0 * scale, 3.0 * scale), 1.5 * scale);
-                    let b_col = select(vec3<f32>(0.24, 0.86, 0.54), u.warn_rgba.rgb, ln == 2);
+                    let b_col = select(select(vec3<f32>(0.24, 0.86, 0.54), vec3<f32>(0.61, 0.84, 0.70), industrial()), u.warn_rgba.rgb, ln == 2);
                     col = mix(col, b_col, 1.0 - smoothstep(-aa * 0.6, aa * 0.6, b_d));
                     let lw = min((52.0 + f32((ln * 11) % 5) * 16.0) * scale, max(bl_w - 38.0 * scale, 8.0 * scale));
                     let ld = sd_box(px - vec2<f32>(c_x0 + 26.0 * scale + lw * 0.5, ly), vec2<f32>(lw * 0.5, 2.2 * scale), 1.5 * scale);
@@ -290,7 +311,7 @@ fn eval_dock_pane(px: vec2<f32>) -> vec4<f32> {
                 let bx = br_x0 + 8.0 * scale + (f32(b) + 0.5) * bar_step;
                 let by = work_y1 - 8.0 * scale - bh * 0.5;
                 let bd = sd_box(px - vec2<f32>(bx, by), vec2<f32>(bar_step * 0.34, bh * 0.5), 1.5 * scale);
-                let bc = mix(u.accent_rgba.rgb, u.accent_b.rgb, f32(b) / 13.0);
+                let bc = select(mix(u.accent_rgba.rgb, u.accent_b.rgb, f32(b) / 13.0), select(u.accent_b.rgb * 0.8, u.accent_rgba.rgb, b == 9), industrial());
                 col = mix(col, bc, (1.0 - smoothstep(-aa * 0.6, aa * 0.6, bd)) * 0.85);
             }
         }
@@ -307,13 +328,24 @@ fn eval_dock_pane(px: vec2<f32>) -> vec4<f32> {
             let pv_d = sd_box(px - pv_c, vec2<f32>(r_w * 0.42, 48.0 * scale), 8.0 * scale);
             let pv_m = 1.0 - smoothstep(-aa, aa, pv_d);
             if (pv_m > 0.001) {
-                let d_orb = length(px - pv_c);
-                var pcol = vec3<f32>(0.05, 0.07, 0.12);
-                pcol += u.accent_rgba.rgb * exp(-d_orb / max(pv_r * 0.9, 1.0)) * 0.95;
-                pcol += u.accent_b.rgb * exp(-length(px - (pv_c + vec2<f32>(pv_r * 0.45, -pv_r * 0.3))) / max(pv_r * 0.6, 1.0)) * 0.72;
-                let ring = 1.0 - smoothstep(0.6 * scale, 2.0 * scale, abs(d_orb - pv_r * 0.62));
-                pcol += vec3<f32>(0.90, 0.97, 1.0) * ring * 0.55;
-                col = mix(col, pcol, pv_m);
+                if (industrial()) {
+                    // The inspector samples a signal trace in the preview well.
+                    let local = (px - pv_c) / max(pv_r, 1.0);
+                    let phase = local.x * 4.4 + t * 1.4;
+                    let trace = (0.32 * sin(phase) + 0.10 * cos(phase * 2.8)) * cos(local.x * 0.84);
+                    let line = 1.0 - smoothstep(0.2, 1.7, abs(local.y - trace) * pv_r);
+                    let center = 1.0 - smoothstep(0.0, 1.0, abs(local.y * pv_r));
+                    let bed = mix(u.bg_color.rgb, u.border_rgba.rgb, center);
+                    col = mix(col, mix(bed, u.accent_rgba.rgb, line), pv_m);
+                } else {
+                    let d_orb = length(px - pv_c);
+                    var pcol = vec3<f32>(0.05, 0.07, 0.12);
+                    pcol += u.accent_rgba.rgb * exp(-d_orb / max(pv_r * 0.9, 1.0)) * 0.95;
+                    pcol += u.accent_b.rgb * exp(-length(px - (pv_c + vec2<f32>(pv_r * 0.45, -pv_r * 0.3))) / max(pv_r * 0.6, 1.0)) * 0.72;
+                    let ring = 1.0 - smoothstep(0.6 * scale, 2.0 * scale, abs(d_orb - pv_r * 0.62));
+                    pcol += vec3<f32>(0.90, 0.97, 1.0) * ring * 0.55;
+                    col = mix(col, pcol, pv_m);
+                }
             }
             // Inspector key/value sliders
             for (var s: i32 = 0; s < 4; s = s + 1) {
@@ -327,7 +359,7 @@ fn eval_dock_pane(px: vec2<f32>) -> vec4<f32> {
                     col = mix(col, vec3<f32>(0.16, 0.20, 0.30), 1.0 - smoothstep(-aa * 0.6, aa * 0.6, trk_d));
                     let frac = 0.25 + 0.62 * (0.5 + 0.5 * sin(f32(s) * 1.7 + 0.6));
                     let fill_d = sd_box(px - vec2<f32>(trk_x0 + trk_w * frac * 0.5, sy), vec2<f32>(trk_w * frac * 0.5, 2.5 * scale), 2.5 * scale);
-                    col = mix(col, select(u.accent_rgba.rgb, u.accent_b.rgb, s == 2), 1.0 - smoothstep(-aa * 0.6, aa * 0.6, fill_d));
+                    col = mix(col, select(u.accent_rgba.rgb, u.accent_b.rgb, s == 2 || industrial()), 1.0 - smoothstep(-aa * 0.6, aa * 0.6, fill_d));
                 }
             }
         }
@@ -371,7 +403,7 @@ fn eval_dock_pane(px: vec2<f32>) -> vec4<f32> {
                 let dz_d = sd_box(px - vec2<f32>(c_x0 + c_w * 0.75, work_y0 + tab_h + (ct_h - tab_h) * 0.5), vec2<f32>(c_w * 0.24, (ct_h - tab_h) * 0.47), 6.0 * scale);
                 let dz_m = 1.0 - smoothstep(-aa, aa, dz_d);
                 let dz_r = 1.0 - smoothstep(0.0, 1.4 * scale, abs(dz_d));
-                col = mix(col, u.accent_rgba.rgb, dz_m * 0.16 * u.compass_cfg.x);
+                col = mix(col, u.accent_rgba.rgb, dz_m * select(0.16, 0.066, industrial()) * u.compass_cfg.x);
                 col = mix(col, u.accent_rgba.rgb, dz_r * 0.85 * u.compass_cfg.x);
             }
             for (var z: i32 = 0; z < 5; z = z + 1) {
@@ -384,14 +416,16 @@ fn eval_dock_pane(px: vec2<f32>) -> vec4<f32> {
                 let zm = 1.0 - smoothstep(-aa, aa, zd);
                 let zr = 1.0 - smoothstep(0.0, 1.2 * scale, abs(zd));
                 let is_az = (z == active_zone);
-                let zfill = select(vec3<f32>(0.07, 0.10, 0.16), u.accent_rgba.rgb * 0.55, is_az);
-                let zedge = select(vec3<f32>(0.48, 0.62, 0.84), vec3<f32>(0.90, 0.98, 1.0), is_az);
+                let zfill = select(select(vec3<f32>(0.07, 0.10, 0.16), u.accent_rgba.rgb * 0.55, is_az), select(u.header_bg.rgb, u.accent_rgba.rgb, is_az), industrial());
+                let zedge = select(select(vec3<f32>(0.48, 0.62, 0.84), vec3<f32>(0.90, 0.98, 1.0), is_az), select(u.border_rgba.rgb, u.accent_rgba.rgb, is_az), industrial());
                 col = mix(col, zfill, zm * 0.82 * u.compass_cfg.x);
                 col = mix(col, zedge, zr * 0.90 * u.compass_cfg.x);
             }
         }
     }
 
+    // Industrial tokens are already in display space.
+    if (industrial()) { return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0); }
     let expo = max(u.grade_cfg.x, 0.5);
     let mapped = linear_to_srgb(col * expo / (col * expo + vec3<f32>(1.0, 1.0, 1.0)));
     let dith = (hash21(px) - 0.5) / 255.0;

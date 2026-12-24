@@ -347,12 +347,13 @@ priv fn init_cable_nodes(
     by: f32,
     whip_vx: f32,
     whip_vy: f32,
+    sag: f32 = -1.0,
 ) {
     let base = cable_idx * NODES_PER_CABLE
     let dx = bx - ax
     let dy = by - ay
     let dist = sqrtf(dx * dx + dy * dy)
-    let droop = clampf(dist * 0.24 + 28.0, 32.0, 118.0)
+    let droop = if sag >= 0.0 { sag } else { clampf(dist * 0.24 + 28.0, 32.0, 118.0) }
     let denom = (NODES_PER_CABLE - 1u64).to_f32()
 
     for i in 0u64..NODES_PER_CABLE {
@@ -360,7 +361,8 @@ priv fn init_cable_nodes(
         let arch = 4.0 * t * (1.0 - t)
         let nx = ax + dx * t
         let ny = ay + dy * t + arch * droop
-        let clamped_y = if ny > p.floor_y_limit { p.floor_y_limit } else { ny }
+        let clamped_y = if sag >= 0.0 && (i == 0u64 || i == NODES_PER_CABLE - 1u64) { ny }
+            else if ny > p.floor_y_limit { p.floor_y_limit } else { ny }
         let idx = base + i
         p.node_x[idx] = nx
         p.node_y[idx] = clamped_y
@@ -819,6 +821,73 @@ pub fn PatchBay.bus_signal_level(p: PatchBay) -> f32 {
     if sinks == 0u64 { 0.0 } else { clamp01(sum / 2.6) }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn sync_pins(p: PatchBay, mut cb: CableState) {
+    if cb.jack_a >= 0 && cb.jack_a.to_u64() < p.jack_count {
+        let ja = p.jacks[cb.jack_a.to_u64()]
+        cb.pin_a_x = ja.x
+        cb.pin_a_y = ja.y
+        cb.end_a_z = 0.0
+    }
+    if cb.jack_b >= 0 && cb.jack_b.to_u64() < p.jack_count {
+        let jb = p.jacks[cb.jack_b.to_u64()]
+        cb.pin_b_x = jb.x
+        cb.pin_b_y = jb.y
+        cb.end_b_z = 0.0
+    }
+}
+
+// Pin height, droop and layer separation are shared by still and moving
+// cables. Refresh bounds after every drag so picking follows the new shape.
+@budget(max_heap_allocs: 0)
+priv fn finish_cable(mut p: PatchBay, c: u64, cb: CableState) {
+    let base = c * NODES_PER_CABLE
+    let denom = (NODES_PER_CABLE - 1u64).to_f32()
+    for i in 0u64..NODES_PER_CABLE {
+        let t = i.to_f32() / denom
+        let line_y = cb.pin_a_y + (cb.pin_b_y - cb.pin_a_y) * t
+        let droop_px = p.node_y[base + i] - line_y
+        let pos_droop = if droop_px > 0.0 { droop_px } else { 0.0 }
+        let arch = 4.0 * t * (1.0 - t)
+        let lift_z = cb.end_a_z * (1.0 - t) * 26.0 + cb.end_b_z * t * 26.0
+        let layer_z = (c % 4u64).to_f32() * 2.2 * arch
+        p.node_z[base + i] = clampf(4.0 + arch * 12.0 + pos_droop * 0.24 + lift_z + layer_z, 2.0, 54.0)
+    }
+
+    p.cables[c] = cb
+    update_cable_bounds(mut p, c)
+}
+
+/// Resolve the current patch without advancing the clock, injecting impulses,
+/// or delaying signal and LED changes. A loose plug still follows the pointer.
+@budget(max_heap_allocs: 0)
+pub fn PatchBay.settle(mut p: PatchBay) {
+    p.seismic_energy = 0.0
+    p.propagate_signals()
+    let last = NODES_PER_CABLE - 1u64
+    for c in 0u64..MAX_CABLES {
+        let cb = p.cables[c]
+        if !cb.active { continue }
+        sync_pins(p, mut cb)
+        // Approximate the sag from the slack available after spanning the
+        // pins. Reset Verlet history as well so resuming causes no whip.
+        let dx = cb.pin_b_x - cb.pin_a_x
+        let dy = cb.pin_b_y - cb.pin_a_y
+        let len = cb.rest_seg_len * last.to_f32()
+        let spare = len * len - dx * dx - dy * dy
+        let deeper_y = if cb.pin_a_y > cb.pin_b_y { cb.pin_a_y } else { cb.pin_b_y }
+        let room = p.floor_y_limit - deeper_y
+        let sag = if spare > 0.0 && room > 0.0 { clampf(0.5 * sqrtf(spare), 0.0, room) } else { 0.0 }
+        init_cable_nodes(mut p, c, cb.pin_a_x, cb.pin_a_y, cb.pin_b_x, cb.pin_b_y, 0.0, 0.0, sag)
+        finish_cable(mut p, c, cb)
+    }
+    for i in 0u64..p.jack_count {
+        let j = p.jacks[i]
+        j.led_level = clamp01(j.signal_amp + if j.plugged { 0.14 } else { 0.0 })
+        p.jacks[i] = j
+    }
+}
+
 /// Steps Verlet integration, 4-iteration distance constraint relaxation, subtle floor vibration,
 /// cable droop height `z`, signal routing propagation, and LED ballistics with ZERO heap allocs.
 @budget(max_heap_allocs: 0)
@@ -836,25 +905,12 @@ pub fn PatchBay.step(mut p: PatchBay, dt: f32) {
     p.propagate_signals()
 
     let damp = clampf(p.damping, 0.90, 0.999)
-    let denom = (NODES_PER_CABLE - 1u64).to_f32()
 
     for c in 0u64..MAX_CABLES {
         let cb = p.cables[c]
         if !cb.active { continue }
 
-        // Keep pinned endpoints locked to seated jack coordinates
-        if cb.jack_a >= 0 && cb.jack_a.to_u64() < p.jack_count {
-            let ja = p.jacks[cb.jack_a.to_u64()]
-            cb.pin_a_x = ja.x
-            cb.pin_a_y = ja.y
-            cb.end_a_z = 0.0
-        }
-        if cb.jack_b >= 0 && cb.jack_b.to_u64() < p.jack_count {
-            let jb = p.jacks[cb.jack_b.to_u64()]
-            cb.pin_b_x = jb.x
-            cb.pin_b_y = jb.y
-            cb.end_b_z = 0.0
-        }
+        sync_pins(p, mut cb)
 
         // Advance traveling voltage pulse phase
         cb.pulse_phase += h * (0.85 + cb.pulse_speed * 1.15 + cb.overload * 1.65)
@@ -941,21 +997,7 @@ pub fn PatchBay.step(mut p: PatchBay, dt: f32) {
             p.node_y[base + last] = cb.pin_b_y
         }
 
-        // 3. Compute physical height `z` off faceplate proportional to catenary droop & swing
-        // (drives soft projected shadow offset & penumbra blur on GPU!)
-        for i in 0u64..NODES_PER_CABLE {
-            let t = i.to_f32() / denom
-            let line_y = cb.pin_a_y + (cb.pin_b_y - cb.pin_a_y) * t
-            let droop_px = p.node_y[base + i] - line_y
-            let pos_droop = if droop_px > 0.0 { droop_px } else { 0.0 }
-            let arch = 4.0 * t * (1.0 - t)
-            let lift_z = cb.end_a_z * (1.0 - t) * 26.0 + cb.end_b_z * t * 26.0
-            let layer_z = (c % 4u64).to_f32() * 2.2 * arch
-            p.node_z[base + i] = clampf(4.0 + arch * 12.0 + pos_droop * 0.24 + lift_z + layer_z, 2.0, 54.0)
-        }
-
-        p.cables[c] = cb
-        update_cable_bounds(mut p, c)
+        finish_cable(mut p, c, cb)
     }
 
     // 4. Smooth LED ballistics for all jacks

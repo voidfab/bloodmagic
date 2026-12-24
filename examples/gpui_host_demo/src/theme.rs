@@ -1,24 +1,30 @@
 use bloodmagic_gpui::ThemeId;
 use gpui::{rgba, Rgba};
 
-pub const HEADER_HEIGHT: f32 = 52.0;
-pub const TOOLBAR_HEIGHT: f32 = 44.0;
+pub const HEADER_HEIGHT: f32 = 46.0;
+pub const TOOLBAR_HEIGHT: f32 = 40.0;
 pub const STATUS_HEIGHT: f32 = 34.0;
 pub const CHROME_PAD: f32 = 14.0;
-pub const PANE_GAP: f32 = 12.0;
+pub const PANE_GAP: f32 = 9.0;
+
+pub const FONT_HEADING: &[u8] = include_bytes!("../../../libs/gpu/bm_font/assets/IBMPlexSansCondensed-SemiBold.ttf");
+pub const FONT_INTERFACE: &[u8] = include_bytes!("../../../libs/gpu/bm_font/assets/Inter-Medium.ttf");
+pub const FONT_READOUT: &[u8] = include_bytes!("../../../libs/gpu/bm_font/assets/JetBrainsMono-Regular.ttf");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HostThemeId {
+    Industrial,
     Obsidian,
     Phosphor,
     Paper,
 }
 
 impl HostThemeId {
-    pub const ALL: [HostThemeId; 3] = [Self::Obsidian, Self::Phosphor, Self::Paper];
+    pub const ALL: [HostThemeId; 4] = [Self::Industrial, Self::Obsidian, Self::Paper, Self::Phosphor];
 
     pub const fn name(self) -> &'static str {
         match self {
+            Self::Industrial => "Industrial",
             Self::Obsidian => "Obsidian",
             Self::Phosphor => "Phosphor",
             Self::Paper => "Paper",
@@ -27,14 +33,16 @@ impl HostThemeId {
 
     pub const fn next(self) -> Self {
         match self {
-            Self::Obsidian => Self::Phosphor,
-            Self::Phosphor => Self::Paper,
-            Self::Paper => Self::Obsidian,
+            Self::Industrial => Self::Obsidian,
+            Self::Obsidian => Self::Paper,
+            Self::Paper => Self::Phosphor,
+            Self::Phosphor => Self::Industrial,
         }
     }
 
     pub const fn to_bm_theme(self) -> ThemeId {
         match self {
+            Self::Industrial => ThemeId::Industrial,
             Self::Obsidian => ThemeId::Obsidian,
             Self::Phosphor => ThemeId::HighContrast,
             Self::Paper => ThemeId::PaperLight,
@@ -43,6 +51,7 @@ impl HostThemeId {
 
     pub const fn from_bm_theme(theme: ThemeId) -> Self {
         match theme {
+            ThemeId::Industrial => Self::Industrial,
             ThemeId::Obsidian => Self::Obsidian,
             ThemeId::PaperLight => Self::Paper,
             ThemeId::HighContrast => Self::Phosphor,
@@ -51,14 +60,27 @@ impl HostThemeId {
 
     pub const fn palette(self) -> HostPalette {
         match self {
+            Self::Industrial => HostPalette {
+                bg_canvas: 0x050607,
+                bg_chrome: 0x090B0C,
+                bg_panel: 0x0E1012,
+
+                bg_active: 0x1B1E21,
+                border: 0x303539,
+
+                text_primary: 0xF3F2EB,
+                text_muted: 0x9DA7AA,
+                accent: 0xFF713D,
+                ok: 0x9BD8B2,
+            },
             Self::Obsidian => HostPalette {
                 bg_canvas: 0x0B0E14,
                 bg_chrome: 0x111620,
                 bg_panel: 0x161D2A,
-                bg_pill: 0x1D2738,
+
                 bg_active: 0x24344D,
                 border: 0x263144,
-                border_active: 0x58A6FF,
+
                 text_primary: 0xE6EDF3,
                 text_muted: 0x8B98AB,
                 accent: 0x58A6FF,
@@ -68,10 +90,10 @@ impl HostThemeId {
                 bg_canvas: 0x050A07,
                 bg_chrome: 0x08130C,
                 bg_panel: 0x0B1A10,
-                bg_pill: 0x102819,
+
                 bg_active: 0x173B24,
                 border: 0x1E4D2F,
-                border_active: 0x4BFF8F,
+
                 text_primary: 0xD8FFE5,
                 text_muted: 0x76B88E,
                 accent: 0x4BFF8F,
@@ -81,10 +103,10 @@ impl HostThemeId {
                 bg_canvas: 0xF3F1EC,
                 bg_chrome: 0xFAF9F6,
                 bg_panel: 0xFFFFFF,
-                bg_pill: 0xEAE6DE,
+
                 bg_active: 0xDCE8FA,
                 border: 0xD6D1C7,
-                border_active: 0x1E62D0,
+
                 text_primary: 0x1B1F24,
                 text_muted: 0x5C6570,
                 accent: 0x1E62D0,
@@ -99,10 +121,10 @@ pub struct HostPalette {
     pub bg_canvas: u32,
     pub bg_chrome: u32,
     pub bg_panel: u32,
-    pub bg_pill: u32,
+
     pub bg_active: u32,
     pub border: u32,
-    pub border_active: u32,
+
     pub text_primary: u32,
     pub text_muted: u32,
     pub accent: u32,
@@ -124,14 +146,9 @@ impl HostPalette {
     }
 }
 
-pub fn format_telemetry_pill(gpu_us: u32, heap_allocs: u64, iosurface_id: u32, scale: f32) -> String {
-    let timing = if gpu_us > 0 {
-        let ms = gpu_us as f32 / 1000.0;
-        format!("{gpu_us} us ({ms:.2} ms)")
-    } else {
-        "0 us (idle)".to_string()
-    };
-    format!("{timing}  |  allocs: {heap_allocs}  |  IOSurface #{iosurface_id}  |  {scale:.0}x")
+pub fn format_telemetry(gpu_us: u32, heap_allocs: u64, iosurface_id: u32, scale: f32) -> String {
+    let ms = gpu_us as f32 / 1000.0;
+    format!("GPU {ms:.2} ms   /   BLOOD ALLOCS {heap_allocs}   /   IOSURFACE {iosurface_id}   /   {scale}x")
 }
 
 #[cfg(test)]
@@ -140,9 +157,14 @@ mod tests {
 
     #[test]
     fn theme_cycle_and_bm_mapping() {
-        assert_eq!(HostThemeId::Obsidian.next(), HostThemeId::Phosphor);
-        assert_eq!(HostThemeId::Phosphor.next(), HostThemeId::Paper);
-        assert_eq!(HostThemeId::Paper.next(), HostThemeId::Obsidian);
+        let mut theme = HostThemeId::Industrial;
+        for expected in HostThemeId::ALL {
+            assert_eq!(theme, expected);
+            assert_eq!(HostThemeId::from_bm_theme(theme.to_bm_theme()), theme);
+            theme = theme.next();
+        }
+        assert_eq!(theme, HostThemeId::Industrial);
+        assert_eq!(theme.to_bm_theme().as_raw(), 3);
 
         assert_eq!(HostThemeId::Obsidian.to_bm_theme(), ThemeId::Obsidian);
         assert_eq!(HostThemeId::Phosphor.to_bm_theme(), ThemeId::HighContrast);

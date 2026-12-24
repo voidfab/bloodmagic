@@ -1,11 +1,11 @@
 const INPUT_DEFS = [
-  { label: "TOKEN NAME", placeholder: "e.g. glass.prism_frost", pw: false },
-  { label: "OWNER EMAIL", placeholder: "name@studio.io", pw: false },
-  { label: "ACCENT HEX", placeholder: "#RRGGBB", pw: false },
-  { label: "SIGNING KEY", placeholder: "Enter secret key", pw: true },
+  { label: "Token name", placeholder: "e.g. surface.graphite", pw: false },
+  { label: "Owner email", placeholder: "name@studio.io", pw: false },
+  { label: "Accent hex", placeholder: "#RRGGBB", pw: false },
+  { label: "Signing key", placeholder: "Enter secret key", pw: true },
 ];
 const ERR_MSG = [
-  "Validated cleanly",
+  "",
   "Required field cannot be empty",
   "Expected email like name@domain.tld",
   "Must be a valid decimal number",
@@ -15,10 +15,10 @@ const ERR_MSG = [
   "Short secret (< 10 chars)",
 ];
 const SCRUB_DEFS = [
-  { label: "BLUR", unit: "px", dec: 1, plus: false },
+  { label: "Blur", unit: "px", dec: 1, plus: false },
   { label: "IOR", unit: "", dec: 2, plus: false },
-  { label: "GAIN", unit: "dB", dec: 1, plus: true },
-  { label: "DECAY", unit: "ms", dec: 0, plus: false },
+  { label: "Gain", unit: "dB", dec: 1, plus: true },
+  { label: "Decay", unit: "ms", dec: 0, plus: false },
 ];
 const COMBO_OPTS = [
   ["Subsurface", "OPTICS"], ["Anisotropic", "SURFACE"], ["Clearcoat", "SURFACE"],
@@ -29,11 +29,11 @@ const COMBO_OPTS = [
 const CHECK_LABELS = ["Hardware MSAA 4x", "HDR Wide Gamut", "Auto-Sync Tokens"];
 const RADIO_LABELS = ["ACES Filmic", "AgX Punchy", "Khronos PBR", "Linear HDR"];
 const THEMES = [
-  { attr: "obsidian", label: "[T] OBSIDIAN" },
-  { attr: "paper", label: "[T] PAPER LIGHT" },
-  { attr: "highcontrast", label: "[T] HIGH CONTRAST" },
+  { attr: "obsidian", label: "Industrial   T" },
+  { attr: "paper", label: "Paper   T" },
+  { attr: "highcontrast", label: "High contrast   T" },
 ];
-const WCAG_GRADES = ["FAIL", "AA+", "AA", "AAA"];
+const WCAG_GRADES = ["FAIL", "AA large", "AA", "AAA"];
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -57,10 +57,56 @@ const rdF32 = (off, i) => new Float32Array(mem.buffer, BASE + off, 64)[i];
 const rdStr = (off, len) => dec.decode(new Uint8Array(mem.buffer, BASE + off, len));
 
 function writeInBuf(str) {
-  const bytes = enc.encode(str.slice(0, 48));
-  new Uint8Array(mem.buffer, IN_BUF, 48).fill(0);
-  new Uint8Array(mem.buffer, IN_BUF, bytes.length).set(bytes);
-  return bytes.length;
+  const buf = new Uint8Array(mem.buffer, IN_BUF, 48);
+  buf.fill(0);
+  return enc.encodeInto(str, buf).written;
+}
+
+// Apply the studio defaults through the same input API as typed edits. The
+// original WASM palette is fixed, so compare against the visible starting values.
+const { palette } = StudioUI;
+const swatches = [palette.signal, palette.ok, palette.info, palette.secondary,
+  palette.warn, palette.edge, palette.fault, palette.ink];
+function applyField(i, value) {
+  ex.input_apply_buf(i, writeInBuf(value));
+}
+function readValues() {
+  return [
+    ...INPUT_DEFS.map((_, i) => rdStr(512 + i * 48, rdU32(256 + i * 64, 4))),
+    ...SCRUB_DEFS.map((_, i) => rdF32(896 + i * 64, 0)),
+    rdF32(0, 15), rdU32(1152, 4), rdU32(1344, 12),
+    ...CHECK_LABELS.map((_, i) => rdU32(1344, i))
+  ];
+}
+function setDefaults() {
+  applyField(0, "surface.graphite");
+  applyField(2, palette.signal.toUpperCase());
+}
+setDefaults();
+let baseline = readValues();
+
+function resetForm() {
+  ex.form_reset_all();
+  setDefaults();
+  baseline = readValues();
+  comboInput.value = "";
+  syncAll();
+}
+
+function checkForm() {
+  const field = document.querySelector(".text-input.invalid");
+  if (field) field.focus();
+  else document.getElementById("submitBtn").focus();
+}
+
+function applyForm() {
+  if (rdU32(0, 3)) {
+    document.querySelector(".text-input.invalid")?.focus();
+    return;
+  }
+  ex.form_submit();
+  baseline = readValues();
+  syncAll();
 }
 
 // Build DOM controls once
@@ -69,21 +115,19 @@ const inputEls = INPUT_DEFS.map((d, i) => {
   const wrap = document.createElement("div");
   wrap.className = "field";
   wrap.innerHTML = `
-    <div class="field-hdr"><span>${d.label}</span><span class="vtag valid mono" id="vt${i}">VALID</span></div>
-    <input class="text-input mono" id="inp${i}" type="${d.pw ? "password" : "text"}" placeholder="${d.placeholder}" autocomplete="off" />
-    <div class="helper" id="hlp${i}">Validated cleanly</div>
+    <label class="field-hdr" for="inp${i}">${d.label}</label>
+    <input class="text-input mono" id="inp${i}" type="${d.pw ? "password" : "text"}" aria-describedby="hlp${i}" placeholder="${d.placeholder}" maxlength="48" autocomplete="off" />
+    <div class="helper" id="hlp${i}"></div>
   `;
   inputsGrid.appendChild(wrap);
   const el = wrap.querySelector("input");
   el.addEventListener("focus", () => ex.set_focus(i));
   el.addEventListener("input", () => {
-    const n = writeInBuf(el.value);
-    ex.input_apply_buf(i, n);
-    syncAll(i);
+    applyField(i, el.value);
+    syncAll();
   });
   return {
     el,
-    tag: wrap.querySelector(`#vt${i}`),
     hlp: wrap.querySelector(`#hlp${i}`),
   };
 });
@@ -94,28 +138,40 @@ const scrubEls = SCRUB_DEFS.map((d, s) => {
   const el = document.createElement("div");
   el.className = "scrubber";
   el.innerHTML = `<div class="scrubber-fill"></div><span class="scrubber-lbl">${d.label}</span><span class="fine-pill mono">FINE 0.1X</span><span class="scrubber-val mono"></span>`;
+  el.setAttribute("role", "slider");
+  el.setAttribute("aria-label", d.label);
+  el.tabIndex = 0;
+  el.addEventListener("keydown", e => {
+    const sign = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[e.key];
+    if (!sign) return;
+    e.preventDefault();
+    ex.scrub_begin(s, 0);
+    ex.scrub_drag(s, sign * rdF32(896 + s * 64, 5), e.shiftKey ? 1 : 0);
+    ex.scrub_end(s);
+    syncAll();
+  });
   scrubsGrid.appendChild(el);
   el.addEventListener("pointerdown", (e) => {
     activeScrub = s;
     el.setPointerCapture(e.pointerId);
     ex.set_focus(4 + s);
     ex.scrub_begin(s, e.clientX);
-    syncAll(-1);
+    syncAll();
   });
   el.addEventListener("pointermove", (e) => {
     if (activeScrub !== s) return;
     ex.scrub_drag(s, e.clientX, e.shiftKey ? 1 : 0);
-    syncAll(-1);
+    syncAll();
   });
-  el.addEventListener("pointerup", () => {
+  el.addEventListener("lostpointercapture", () => {
     if (activeScrub !== s) return;
     activeScrub = -1;
     ex.scrub_end(s);
-    syncAll(-1);
+    syncAll();
   });
   el.addEventListener("dblclick", () => {
     ex.scrub_reset(s);
-    syncAll(-1);
+    syncAll();
   });
   return {
     el,
@@ -126,15 +182,15 @@ const scrubEls = SCRUB_DEFS.map((d, s) => {
 
 const swatchesGrid = document.getElementById("swatchesGrid");
 const swatchEls = [];
-for (let k = 0; k < 8; k++) {
-  const hex = rdU32(1408, k);
+for (const color of swatches) {
   const btn = document.createElement("button");
   btn.className = "sw-chip";
-  btn.style.background = "#" + hex.toString(16).padStart(6, "0");
-  btn.title = "#" + hex.toString(16).padStart(6, "0").toUpperCase();
+  btn.style.background = color;
+  btn.title = color.toUpperCase();
+  btn.setAttribute("aria-label", btn.title);
   btn.addEventListener("click", () => {
-    ex.color_select_swatch(k);
-    syncAll(-1);
+    applyField(2, btn.title);
+    syncAll();
   });
   swatchesGrid.appendChild(btn);
   swatchEls.push(btn);
@@ -142,20 +198,31 @@ for (let k = 0; k < 8; k++) {
 
 const checkList = document.getElementById("checkList");
 const checkEls = CHECK_LABELS.map((lbl, c) => {
-  const row = document.createElement("div");
+  const row = document.createElement("button");
+  row.setAttribute("role", "checkbox");
   row.className = "chk-row";
   row.innerHTML = `<span class="chk-box mono"></span><span>${lbl}</span>`;
-  row.addEventListener("click", () => { ex.check_toggle(c); syncAll(-1); });
+  row.addEventListener("click", () => { ex.check_toggle(c); syncAll(); });
   checkList.appendChild(row);
   return { row, box: row.querySelector(".chk-box") };
 });
 
 const radioList = document.getElementById("radioList");
 const radioEls = RADIO_LABELS.map((lbl, r) => {
-  const row = document.createElement("div");
+  const row = document.createElement("button");
+  row.setAttribute("role", "radio");
+  row.addEventListener("keydown", e => {
+    const dir = { ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1 }[e.key];
+    if (!dir) return;
+    e.preventDefault();
+    const next = (r + dir + RADIO_LABELS.length) % RADIO_LABELS.length;
+    ex.radio_select(next);
+    syncAll();
+    radioEls[next].row.focus();
+  });
   row.className = "rad-row";
   row.innerHTML = `<span class="rad-dot"></span><span>${lbl}</span>`;
-  row.addEventListener("click", () => { ex.radio_select(r); syncAll(-1); });
+  row.addEventListener("click", () => { ex.radio_select(r); syncAll(); });
   radioList.appendChild(row);
   return { row, dot: row.querySelector(".rad-dot") };
 });
@@ -175,11 +242,11 @@ function bindCanvasDrag(canvas, onPoint) {
     const u = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
     const v = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
     onPoint(u, v);
-    syncAll(-1);
+    syncAll();
   };
   canvas.addEventListener("pointerdown", (e) => { down = true; canvas.setPointerCapture(e.pointerId); send(e); });
   canvas.addEventListener("pointermove", (e) => { if (down) send(e); });
-  canvas.addEventListener("pointerup", () => { down = false; });
+  canvas.addEventListener("lostpointercapture", () => { down = false; });
 }
 bindCanvasDrag(svCanvas, (u, v) => ex.color_set_sv(u, 1 - v));
 bindCanvasDrag(hueCanvas, (u) => ex.color_set_hue(u * 359.9));
@@ -192,33 +259,34 @@ const comboList = document.getElementById("comboList");
 const comboHdr = document.getElementById("comboHdr");
 const tagsRow = document.getElementById("tagsRow");
 
-comboInput.addEventListener("focus", () => { ex.combo_set_open(1); syncAll(-1); });
+comboInput.addEventListener("focus", () => { ex.combo_set_open(1); syncAll(); });
+comboInput.addEventListener("blur", () => { ex.combo_set_open(0); syncAll(); });
 comboInput.addEventListener("input", () => {
   const n = writeInBuf(comboInput.value);
   ex.combo_apply_query(n);
-  syncAll(-1);
+  syncAll();
 });
 comboInput.addEventListener("keydown", (e) => {
-  if (e.key === "ArrowDown") { e.preventDefault(); ex.combo_key_nav(0); syncAll(-1); }
-  else if (e.key === "ArrowUp") { e.preventDefault(); ex.combo_key_nav(1); syncAll(-1); }
-  else if (e.key === "Enter") { e.preventDefault(); ex.combo_key_nav(2); syncAll(-1); }
-  else if (e.key === "Escape") { e.preventDefault(); ex.combo_key_nav(3); comboInput.blur(); syncAll(-1); }
+  if (e.key === "ArrowDown") { e.preventDefault(); ex.combo_key_nav(0); syncAll(); }
+  else if (e.key === "ArrowUp") { e.preventDefault(); ex.combo_key_nav(1); syncAll(); }
+  else if (e.key === "Enter") { e.preventDefault(); ex.combo_key_nav(2); syncAll(); }
+  else if (e.key === "Escape") { e.preventDefault(); ex.combo_key_nav(3); comboInput.blur(); syncAll(); }
 });
 document.addEventListener("pointerdown", (e) => {
-  if (!e.target.closest(".combo-wrap")) { ex.combo_set_open(0); syncAll(-1); }
+  if (comboPop.classList.contains("open") && !e.target.closest(".combo-wrap")) { ex.combo_set_open(0); syncAll(); }
 });
 
 // Top & bottom buttons + global shortcuts
-document.getElementById("themeBtn").addEventListener("click", () => { ex.cycle_theme(); syncAll(-1); });
-document.getElementById("validateBtn").addEventListener("click", () => { ex.form_submit(); syncAll(-1); });
-document.getElementById("resetTopBtn").addEventListener("click", () => { ex.form_reset_all(); comboInput.value = ""; syncAll(-1); });
-document.getElementById("resetBtn").addEventListener("click", () => { ex.form_reset_all(); comboInput.value = ""; syncAll(-1); });
-document.getElementById("submitBtn").addEventListener("click", () => { ex.form_submit(); syncAll(-1); });
+document.getElementById("themeBtn").addEventListener("click", () => { ex.cycle_theme(); syncAll(); });
+document.getElementById("validateBtn").addEventListener("click", checkForm);
+document.getElementById("resetTopBtn").addEventListener("click", resetForm);
+document.getElementById("resetBtn").addEventListener("click", resetForm);
+document.getElementById("submitBtn").addEventListener("click", applyForm);
 window.addEventListener("keydown", (e) => {
-  if (document.activeElement && document.activeElement.tagName === "INPUT") return;
-  if (e.key === "t" || e.key === "T") { ex.cycle_theme(); syncAll(-1); }
-  else if (e.key === "r" || e.key === "R") { ex.form_reset_all(); comboInput.value = ""; syncAll(-1); }
-  else if (e.key === "v" || e.key === "V") { ex.form_submit(); syncAll(-1); }
+  if (e.metaKey || e.ctrlKey || e.altKey || e.target.tagName === "INPUT") return;
+  if (e.key === "t" || e.key === "T") { ex.cycle_theme(); syncAll(); }
+  else if (e.key === "r" || e.key === "R") resetForm();
+  else if (e.key === "v" || e.key === "V") checkForm();
 });
 
 function renderColorCanvases(hue, sat, val, alpha, r, g, b) {
@@ -264,22 +332,22 @@ function renderColorCanvases(hue, sat, val, alpha, r, g, b) {
   alphaCtx.strokeStyle = "#fff"; alphaCtx.lineWidth = 2.5; alphaCtx.stroke();
 }
 
-function syncAll(skipInputIdx) {
+function syncAll() {
   const theme = rdU32(0, 1);
   document.documentElement.setAttribute("data-theme", THEMES[theme].attr);
   document.getElementById("themeBtn").textContent = THEMES[theme].label;
 
   const invCnt = rdU32(0, 3);
-  const dirCnt = rdU32(0, 4);
+  const dirCnt = readValues().filter((value, i) => value !== baseline[i]).length;
   const subCnt = rdU32(0, 6);
   const subFlash = rdF32(0, 8);
 
   const hb = document.getElementById("healthBadge");
-  hb.textContent = invCnt === 0 ? "ALL VALID" : `${invCnt} ${invCnt === 1 ? "ERROR" : "ERRORS"}`;
+  hb.textContent = invCnt === 0 ? "Checks passed" : `${invCnt} ${invCnt === 1 ? "error" : "errors"}`;
   hb.className = `badge mono ${invCnt === 0 ? "ok" : "err"}`;
 
   const db = document.getElementById("dirtyBadge");
-  db.textContent = `${dirCnt} DIRTY`;
+  db.textContent = `${dirCnt} ${dirCnt === 1 ? "edit" : "edits"}`;
   db.className = `badge mono ${dirCnt > 0 ? "warn" : ""}`;
 
   for (let i = 0; i < 4; i++) {
@@ -289,10 +357,9 @@ function syncAll(skipInputIdx) {
     const len = rdU32(off, 4);
     const txt = rdStr(512 + i * 48, len);
     const ui = inputEls[i];
-    if (skipInputIdx !== i && ui.el.value !== txt) ui.el.value = txt;
+    if (ui.el.value !== txt) ui.el.value = txt;
     ui.el.className = `text-input mono ${vst === 2 ? "invalid" : vst === 1 ? "warn" : ""}`;
-    ui.tag.textContent = vst === 2 ? "ERROR" : vst === 1 ? "WARN" : "VALID";
-    ui.tag.className = `vtag mono ${vst === 2 ? "invalid" : vst === 1 ? "warn" : "valid"}`;
+    ui.el.setAttribute("aria-invalid", String(vst === 2));
     ui.hlp.textContent = ERR_MSG[err] || "";
     ui.hlp.className = `helper ${vst === 2 ? "invalid" : vst === 1 ? "warn" : ""}`;
   }
@@ -308,6 +375,10 @@ function syncAll(skipInputIdx) {
     ui.fill.style.width = `${(norm * 100).toFixed(1)}%`;
     const sign = d.plus && val > 0.0005 ? "+" : "";
     ui.val.textContent = `${sign}${val.toFixed(d.dec)}${d.unit ? " " + d.unit : ""}`;
+    ui.el.setAttribute("aria-valuemin", rdF32(off, 2));
+    ui.el.setAttribute("aria-valuemax", rdF32(off, 3));
+    ui.el.setAttribute("aria-valuenow", val.toFixed(d.dec));
+    ui.el.setAttribute("aria-valuetext", ui.val.textContent);
   }
 
   // Color picker readouts & canvases
@@ -316,9 +387,11 @@ function syncAll(skipInputIdx) {
   const hex = rdU32(0, 22);
   const hexStr = "#" + hex.toString(16).padStart(6, "0").toUpperCase();
   const okl = rdF32(0, 23), okc = rdF32(0, 24), okh = rdF32(0, 25);
-  const wcag = rdF32(0, 26), grade = rdU32(0, 27), actSw = rdU32(0, 28);
-
-  document.getElementById("brandDot").style.background = hexStr;
+  // Contrast is against the displayed canvas, including the selected opacity.
+  const bg = StudioUI.rgb(getComputedStyle(document.documentElement).getPropertyValue("--bg-canvas").trim());
+  const color = StudioUI.rgb(hexStr).map((c, i) => c * alpha + bg[i] * (1 - alpha));
+  const wcag = StudioUI.contrast(bg, color);
+  const grade = wcag >= 7 ? 3 : wcag >= 4.5 ? 2 : wcag >= 3 ? 1 : 0;
   document.getElementById("previewFill").style.background =
     `rgba(${Math.round(cr * 255)}, ${Math.round(cg * 255)}, ${Math.round(cb * 255)}, ${alpha.toFixed(2)})`;
   document.getElementById("wcagRatio").textContent = `${wcag.toFixed(2)}:1`;
@@ -327,7 +400,10 @@ function syncAll(skipInputIdx) {
   document.getElementById("hexReadout").textContent = `HEX ${hexStr} · A ${Math.round(alpha * 100)}%`;
   document.getElementById("hsvReadout").textContent = `HSV ${Math.round(hue)}° ${Math.round(sat * 100)}% ${Math.round(val * 100)}%`;
   document.getElementById("lchReadout").textContent = `OKLCH ${okl.toFixed(2)} ${okc.toFixed(2)} ${Math.round(okh)}°`;
-  swatchEls.forEach((b, k) => b.classList.toggle("active", k === actSw));
+  swatchEls.forEach(b => {
+    b.classList.toggle("active", b.title === hexStr);
+    b.setAttribute("aria-pressed", String(b.title === hexStr));
+  });
   renderColorCanvases(hue, sat, val, alpha, cr, cg, cb);
 
   // Combobox tags & dropdown
@@ -340,10 +416,10 @@ function syncAll(skipInputIdx) {
   for (let o = 0; o < 12; o++) {
     if ((cbMask & (1 << o)) !== 0) {
       selCnt++;
-      const chip = document.createElement("span");
+      const chip = document.createElement("button");
       chip.className = "tag-chip";
       chip.textContent = `${COMBO_OPTS[o][0]} ×`;
-      chip.addEventListener("click", () => { ex.combo_toggle_option(o); syncAll(-1); });
+      chip.addEventListener("click", () => { ex.combo_toggle_option(o); syncAll(); });
       tagsRow.appendChild(chip);
     }
   }
@@ -359,7 +435,7 @@ function syncAll(skipInputIdx) {
       const item = document.createElement("div");
       item.className = `combo-item ${r === cbHi ? "hi" : ""}`;
       item.innerHTML = `<span>${isSel ? "☑" : "☐"} ${COMBO_OPTS[opt][0]}</span><span class="cat mono">${COMBO_OPTS[opt][1]}</span>`;
-      item.addEventListener("pointerdown", (e) => { e.preventDefault(); ex.combo_toggle_option(opt); syncAll(-1); });
+      item.addEventListener("pointerdown", (e) => { e.preventDefault(); ex.combo_toggle_option(opt); syncAll(); });
       comboList.appendChild(item);
     }
   }
@@ -367,34 +443,35 @@ function syncAll(skipInputIdx) {
   // Checks & Radios
   for (let c = 0; c < 3; c++) {
     const st = rdU32(1344, c);
-    const sp = rdF32(1344, 6 + c);
     const ui = checkEls[c];
     ui.box.className = `chk-box mono ${st !== 0 ? "on" : ""}`;
     ui.box.textContent = st === 1 ? "✓" : st === 2 ? "−" : "";
-    ui.box.style.transform = `scale(${0.85 + 0.15 * Math.min(sp, 1.15)})`;
+    ui.row.setAttribute("aria-checked", st === 2 ? "mixed" : String(st === 1));
   }
   const radSel = rdU32(1344, 12);
   radioEls.forEach((ui, r) => {
     ui.row.classList.toggle("sel", r === radSel);
     ui.dot.classList.toggle("sel", r === radSel);
+    ui.row.tabIndex = r === radSel ? 0 : -1;
+    ui.row.setAttribute("aria-checked", String(r === radSel));
   });
 
   document.getElementById("footerStatus").textContent =
     invCnt === 0
-      ? `READY TO APPLY · ${selCnt} PASSES · ${subCnt} SUBMITS`
-      : `BLOCKED: FIX ${invCnt} INVALID FIELD · ${subCnt} SUBMITS`;
+      ? `${selCnt} shader ${selCnt === 1 ? "pass" : "passes"} · ${subCnt} applied`
+      : `Check ${invCnt} ${invCnt === 1 ? "field" : "fields"} to apply`;
   const subBtn = document.getElementById("submitBtn");
-  subBtn.textContent = subFlash > 0.1 ? "SAVED OK!" : "APPLY & SUBMIT";
-  subBtn.className = `btn mono ${subFlash > 0.1 ? "saved" : invCnt > 0 ? "blocked" : "primary"}`;
+  subBtn.textContent = invCnt ? "Review errors" : subFlash > 0.1 ? "Applied" : "Apply changes";
+  subBtn.className = `btn ${invCnt ? "blocked" : subFlash > 0.1 ? "saved" : "primary"}`;
 }
 
-syncAll(-1);
+syncAll();
 let lastT = performance.now();
 function tick(now) {
   const dt = Math.min(0.05, (now - lastT) / 1000);
   lastT = now;
   ex.step_form(dt);
-  if (rdF32(0, 8) > 0.01) syncAll(-1);
+  if (document.getElementById("submitBtn").classList.contains("saved") && rdF32(0, 8) <= 0.1) syncAll();
   requestAnimationFrame(tick);
 }
 requestAnimationFrame(tick);

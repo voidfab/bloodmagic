@@ -1,3 +1,7 @@
+const { palette } = StudioUI;
+const PORT_COLORS = [palette.warn, palette.info, palette.ok, "#bdc9cd", palette.fault, palette.ink];
+const NODE_COLORS = [palette.ok, palette.info, palette.warn, "#bdc9cd", palette.fault, palette.signal];
+
 const NODE_META = [
   { title: "AUDIO INPUT",    tag: "GAIN -2.4 DB" },
   { title: "FFT ANALYZER",   tag: "2048 PT HANN" },
@@ -22,7 +26,7 @@ const PORT_LABELS = [
   "FLUX", "FLOW"
 ];
 
-const THEME_NAMES = ["OBSIDIAN GRAPH", "BLUEPRINT LIGHT", "NORD STUDIO"];
+const THEME_NAMES = ["INDUSTRIAL", "BLUEPRINT LIGHT", "NORD STUDIO"];
 const REJECT_MSGS = [
   "",
   "PORT TYPE MISMATCH — INCOMPATIBLE SIGNAL",
@@ -36,6 +40,7 @@ const MAX_PORTS = 128;
 const MAX_EDGES = 128;
 
 function portHex(ptype, theme) {
+  if (theme === 0) return PORT_COLORS[ptype % 6];
   const light = theme === 1;
   const darkSet = ["#fabd3d", "#3dd6fa", "#38e694", "#bd75fa", "#fa618f", "#dbeaff"];
   const lightSet = ["#db850f", "#0a8fc7", "#0f9e5c", "#7a3dd1", "#d12e5c", "#385cc2"];
@@ -45,7 +50,7 @@ function portHex(ptype, theme) {
 function catHex(cat, theme) {
   if (theme === 1) return ["#149466", "#0f80bd", "#d17a14", "#7a42c7", "#c73866", "#296bd1"][cat % 6];
   if (theme === 2) return ["#8fbd8a", "#87bfd1", "#ebcc8c", "#b58fad", "#d18770", "#80a1c2"][cat % 6];
-  return ["#29d18a", "#2ec2f0", "#f2ad33", "#ad6bfa", "#f55c85", "#529efa"][cat % 6];
+  return NODE_COLORS[cat % 6];
 }
 
 const app = {
@@ -64,6 +69,7 @@ const app = {
   spaceHeld: false,
   spacePanUsed: false,
   panActive: false,
+  initialView: true,
   panLastX: 0,
   panLastY: 0,
   lastTs: 0,
@@ -96,7 +102,40 @@ function resizeCanvases() {
     app.ovCanvas.width = pw;
     app.ovCanvas.height = ph;
   }
-  if (app.wasm) app.wasm.set_viewport(w, h);
+  app.wasm.set_viewport(w, h);
+  if (app.initialView) frameOpening(w, h);
+}
+
+// At phone widths a full fit makes the labels disappear. Keep the central
+// processor and probe in the space above the WASM minimap. On short landscape
+// screens, focus the processor to the left of the map instead.
+function frameOpening(w, h) {
+  const ex = app.wasm;
+  if ((w >= 760 && h >= 420) || ex.get_node_count() < NODE_META.length) {
+    ex.fit_all();
+    return;
+  }
+  const cam = new Float32Array(app.mem.buffer, ex.get_camera_ptr(), 16);
+  const nodes = new Float32Array(app.mem.buffer, ex.get_nodes_ptr(), ex.get_node_count() * 12);
+  // The initial diagram follows NODE_META, with twelve floats per node.
+  const processor = 4 * 12, probe = 8 * 12;
+  const span = nodes[probe + 1] + nodes[probe + 3] - nodes[processor + 1];
+  const above = cam[9] >= span * .8 + 20;
+  const controls = document.querySelector(".zoom-tools");
+  const gutter = controls.offsetLeft + controls.offsetWidth;
+  const left = !above && cam[8] - gutter >= nodes[processor + 2] + 16;
+  const bottom = above ? probe : processor;
+  const cx = nodes[processor] + nodes[processor + 2] / 2;
+  const cy = (nodes[processor + 1] + nodes[bottom + 1] + nodes[bottom + 3]) / 2;
+  const tx = left ? (cam[8] + gutter) / 2 : w / 2;
+  const ty = left ? h / 2 : cam[9] / 2;
+  const zoom = above ? Math.min(1, (cam[9] - 20) / span) : 1;
+  // The host zoom action scales by 1 - delta / 500, clamped per event.
+  for (let i = 0; i < 8 && Math.abs(cam[7] - zoom) > .001; i++) {
+    ex.wheel_zoom(w / 2, h / 2, 500 * (1 - zoom / cam[7]));
+  }
+  finishCamera(cam);
+  ex.pan_canvas(tx - w / 2 - (cx - cam[0]) * cam[2], ty - h / 2 - (cy - cam[1]) * cam[2]);
 }
 
 async function initWebGPU(canvas) {
@@ -105,10 +144,7 @@ async function initWebGPU(canvas) {
     const adapter = await navigator.gpu.requestAdapter();
     if (!adapter) return null;
     const device = await adapter.requestDevice();
-    const context = canvas.getContext("webgpu");
-    if (!context) return null;
     const format = navigator.gpu.getPreferredCanvasFormat();
-    context.configure({ device, format, alphaMode: "opaque" });
 
     const wgsl = await (await fetch("./nodegraph.wgsl")).text();
     const module = device.createShaderModule({ code: wgsl });
@@ -118,13 +154,16 @@ async function initWebGPU(canvas) {
       return null;
     }
 
-    const pipeline = device.createRenderPipeline({
+    const pipeline = await device.createRenderPipelineAsync({
       layout: "auto",
       vertex: { module, entryPoint: "vs_main" },
       fragment: { module, entryPoint: "fs_main", targets: [{ format }] },
       primitive: { topology: "triangle-list" }
     });
 
+    const context = canvas.getContext("webgpu");
+    if (!context) return null;
+    context.configure({ device, format, alphaMode: "opaque" });
     const uniformBuf = device.createBuffer({
       size: 36 * 4,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
@@ -165,7 +204,7 @@ function renderWebGPU(cam, wire, marq, stats, nCnt, pCnt, eCnt, nPtr, pPtr, ePtr
   u[0] = app.gpuCanvas.width;
   u[1] = app.gpuCanvas.height;
   u[2] = app.dpr;
-  u[3] = stats[1];
+  u[3] = StudioUI.reduced ? 0 : stats[1];
 
   u[4] = cam[0];
   u[5] = cam[1];
@@ -185,7 +224,7 @@ function renderWebGPU(cam, wire, marq, stats, nCnt, pCnt, eCnt, nPtr, pPtr, ePtr
   u[16] = wire[4];
   u[17] = wire[5];
   u[18] = wire[6];
-  u[19] = 0;
+  u[19] = StudioUI.reduced ? 1 : 0;
 
   u[20] = marq[0];
   u[21] = marq[1];
@@ -193,7 +232,7 @@ function renderWebGPU(cam, wire, marq, stats, nCnt, pCnt, eCnt, nPtr, pPtr, ePtr
   u[23] = marq[3];
 
   u[24] = marq[4];
-  u[25] = 0;
+  u[25] = StudioUI.edges === "rounded" ? 2 : StudioUI.edges === "chamfered" ? 1 : 0;
   u[26] = 0;
   u[27] = 0;
 
@@ -237,11 +276,12 @@ function renderCanvas2D(cam, nodes, ports, edges, wire, marq, stats, nCnt, pCnt,
   const isLight = theme === 1;
   const isNord = theme === 2;
   const cx = cam[0], cy = cam[1], z = Math.max(cam[2], 0.05);
-  const t = stats[1];
+  const t = StudioUI.reduced ? 0 : stats[1];
+  const industrial = theme === 0;
 
   ctx.save();
   ctx.scale(app.dpr, app.dpr);
-  ctx.fillStyle = isLight ? "#eef4fa" : isNord ? "#222938" : "#0b0f18";
+  ctx.fillStyle = isLight ? "#eef4fa" : isNord ? "#222938" : palette.bed;
   ctx.fillRect(0, 0, w, h);
 
   // World-space transform
@@ -250,14 +290,34 @@ function renderCanvas2D(cam, nodes, ports, edges, wire, marq, stats, nCnt, pCnt,
   ctx.scale(z, z);
   ctx.translate(-cx, -cy);
 
-  // Dot grid
-  const step = 24;
+  // The industrial grid uses registration crosses at the major lines.
+  const step = industrial ? (z < 0.50 ? 240 : 120) : 24;
   const x0 = Math.floor((cx - w * 0.5 / z) / step) * step;
   const x1 = cx + w * 0.5 / z;
   const y0 = Math.floor((cy - h * 0.5 / z) / step) * step;
   const y1 = cy + h * 0.5 / z;
   ctx.fillStyle = isLight ? "rgba(90,120,160,0.38)" : "rgba(95,130,175,0.28)";
-  if (z > 0.35) {
+  if (industrial) {
+    ctx.lineWidth = 1 / z;
+    ctx.strokeStyle = "#0e1011";
+    ctx.beginPath();
+    for (let x = x0; x <= x1; x += step) {
+      ctx.moveTo(x, y0); ctx.lineTo(x, y1);
+    }
+    for (let y = y0; y <= y1; y += step) {
+      ctx.moveTo(x0, y); ctx.lineTo(x1, y);
+    }
+    ctx.stroke();
+    ctx.strokeStyle = palette.rule;
+    ctx.beginPath();
+    for (let x = x0; x <= x1; x += step) {
+      for (let y = y0; y <= y1; y += step) {
+        ctx.moveTo(x - 5 / z, y); ctx.lineTo(x + 5 / z, y);
+        ctx.moveTo(x, y - 5 / z); ctx.lineTo(x, y + 5 / z);
+      }
+    }
+    ctx.stroke();
+  } else if (z > 0.35) {
     for (let gx = x0; gx <= x1; gx += step) {
       for (let gy = y0; gy <= y1; gy += step) {
         const maj = (gx % 120 === 0 && gy % 120 === 0);
@@ -276,19 +336,22 @@ function renderCanvas2D(cam, nodes, ports, edges, wire, marq, stats, nCnt, pCnt,
     const phase = edges[b + 9];
     const fl = Math.round(edges[b + 11]);
     const col = portHex(ptype, theme);
-    ctx.strokeStyle = col;
-    ctx.lineWidth = (fl & 1) ? 3.5 : (fl & 2) ? 2.8 : 2.2;
+    ctx.strokeStyle = industrial && (fl & 1) ? palette.signal : col;
+    ctx.lineWidth = (fl & 1) ? 3.2 : (fl & 2) ? 2.7 : industrial ? 1.8 : 2.2;
+    ctx.globalAlpha = industrial && !fl ? 0.78 : 1;
     ctx.beginPath();
     ctx.moveTo(p0x, p0y);
     ctx.bezierCurveTo(p1x, p1y, p2x, p2y, p3x, p3y);
     ctx.stroke();
+    ctx.globalAlpha = 1;
+    if (StudioUI.reduced) continue;
 
     const u = phase, inv = 1 - u;
     const px = inv * inv * inv * p0x + 3 * inv * inv * u * p1x + 3 * inv * u * u * p2x + u * u * u * p3x;
     const py = inv * inv * inv * p0y + 3 * inv * inv * u * p1y + 3 * inv * u * u * p2y + u * u * u * p3y;
     ctx.fillStyle = "#ffffff";
     ctx.beginPath();
-    ctx.arc(px, py, 3.2, 0, Math.PI * 2);
+    ctx.arc(px, py, industrial ? 1.9 : 3.2, 0, Math.PI * 2);
     ctx.fill();
   }
 
@@ -301,6 +364,36 @@ function renderCanvas2D(cam, nodes, ports, edges, wire, marq, stats, nCnt, pCnt,
     const cat = Math.round(nodes[b + 4]);
     const sel = (fl & 2) !== 0;
     const cCol = catHex(cat, theme);
+
+    if (industrial) {
+      ctx.beginPath();
+      StudioUI.panelPath(ctx, nx, ny, nw, nh, 6);
+      ctx.fillStyle = fl & 4 ? palette.raised : palette.face;
+      ctx.fill();
+      ctx.save();
+      ctx.clip();
+      ctx.fillStyle = "#16181a";
+      ctx.fillRect(nx, ny, nw, 28);
+      ctx.fillStyle = palette.rule;
+      ctx.fillRect(nx, ny + 28, nw, 1 / z);
+      ctx.fillStyle = cCol;
+      ctx.fillRect(nx + nw - 16.5, ny + 11.5, 5, 5);
+      ctx.restore();
+      ctx.strokeStyle = sel ? palette.signal : fl & 4 ? palette.edge : palette.rule;
+      ctx.lineWidth = sel ? 2 : 1;
+      ctx.stroke();
+      if (!(fl & 8) && nh >= 92) {
+        const width = nw - 28;
+        ctx.fillStyle = palette.rule;
+        ctx.fillRect(nx + 14, ny + nh - 22, width, 5);
+        ctx.fillRect(nx + 14, ny + nh - 12, width, 3);
+        ctx.fillStyle = cCol;
+        ctx.fillRect(nx + 14, ny + nh - 22, width * nodes[b + 6], 5);
+        ctx.fillStyle = palette.secondary;
+        ctx.fillRect(nx + 14, ny + nh - 12, width * nodes[b + 7], 3);
+      }
+      continue;
+    }
 
     ctx.fillStyle = isLight ? "#f8fbff" : isNord ? "#2c3445" : "#151c29";
     ctx.strokeStyle = sel ? "#38bdf8" : (isLight ? "#b4c6dc" : "#2b3b54");
@@ -329,7 +422,14 @@ function renderCanvas2D(cam, nodes, ports, edges, wire, marq, stats, nCnt, pCnt,
     const px = ports[b], py = ports[b + 1];
     const ptype = Math.round(ports[b + 2]);
     const col = portHex(ptype, theme);
-    ctx.fillStyle = isLight ? "#f5f8fc" : "#0b0f18";
+    if (industrial && (fl & 12)) {
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(px, py, 10, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.fillStyle = isLight ? "#f5f8fc" : palette.bed;
     ctx.beginPath();
     ctx.arc(px, py, 6.2, 0, Math.PI * 2);
     ctx.fill();
@@ -337,10 +437,10 @@ function renderCanvas2D(cam, nodes, ports, edges, wire, marq, stats, nCnt, pCnt,
     ctx.beginPath();
     ctx.arc(px, py, 4.5, 0, Math.PI * 2);
     ctx.fill();
-    if (fl & 2) {
-      ctx.fillStyle = "#ffffff";
+    if (fl & 10 || industrial) {
+      ctx.fillStyle = fl & 10 ? palette.ink : palette.bed;
       ctx.beginPath();
-      ctx.arc(px, py, 1.8, 0, Math.PI * 2);
+      ctx.arc(px, py, fl & 10 ? 1.8 : 2.5, 0, Math.PI * 2);
       ctx.fill();
     }
   }
@@ -365,8 +465,8 @@ function renderCanvas2D(cam, nodes, ports, edges, wire, marq, stats, nCnt, pCnt,
     const ry = Math.min(marq[2], marq[4]);
     const rw = Math.abs(marq[3] - marq[1]);
     const rh = Math.abs(marq[4] - marq[2]);
-    ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
-    ctx.strokeStyle = "#38bdf8";
+    ctx.fillStyle = industrial ? "#ff713d24" : "rgba(56, 189, 248, 0.14)";
+    ctx.strokeStyle = industrial ? palette.signal : "#38bdf8";
     ctx.lineWidth = 1.4 / z;
     ctx.setLineDash([6 / z, 4 / z]);
     ctx.fillRect(rx, ry, rw, rh);
@@ -378,15 +478,29 @@ function renderCanvas2D(cam, nodes, ports, edges, wire, marq, stats, nCnt, pCnt,
 
   // Minimap
   const mx = cam[8], my = cam[9], mw = cam[10], mh = cam[11];
-  ctx.fillStyle = isLight ? "rgba(244,248,252,0.92)" : "rgba(13,18,28,0.9)";
-  ctx.strokeStyle = isLight ? "#adc0d6" : "#3a506e";
+  ctx.fillStyle = isLight ? "rgba(244,248,252,0.92)" : industrial ? palette.face : "rgba(13,18,28,0.9)";
+  ctx.strokeStyle = isLight ? "#adc0d6" : industrial ? palette.rule : "#3a506e";
   ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.roundRect(mx, my, mw, mh, 6);
+  if (industrial) StudioUI.panelPath(ctx, mx, my, mw, mh, 6);
+  else ctx.roundRect(mx, my, mw, mh, 6);
   ctx.fill();
   ctx.stroke();
+  ctx.clip();
 
   const wx = cam[12], wy = cam[13], ww = Math.max(cam[14], 1), wh = Math.max(cam[15], 1);
+  // Project the same edges as the GPU pass, clipped to the minimap frame.
+  ctx.lineWidth = 0.85;
+  ctx.globalAlpha = 0.72;
+  for (let i = 0; i < eCnt; i++) {
+    const b = i * 12;
+    ctx.strokeStyle = portHex(Math.round(edges[b + 8]), theme);
+    ctx.beginPath();
+    ctx.moveTo(mx + (edges[b] - wx) / ww * mw, my + (edges[b + 1] - wy) / wh * mh);
+    ctx.lineTo(mx + (edges[b + 6] - wx) / ww * mw, my + (edges[b + 7] - wy) / wh * mh);
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
   for (let i = 0; i < nCnt; i++) {
     const b = i * 12;
     if ((Math.round(nodes[b + 5]) & 1) === 0) continue;
@@ -399,7 +513,12 @@ function renderCanvas2D(cam, nodes, ports, edges, wire, marq, stats, nCnt, pCnt,
   }
   const vrx = mx + ((cx - w * 0.5 / z - wx) / ww) * mw;
   const vry = my + ((cy - h * 0.5 / z - wy) / wh) * mh;
-  ctx.strokeStyle = isLight ? "#0284c7" : "#38bdf8";
+  ctx.strokeStyle = isLight ? "#0284c7" : industrial ? palette.signal : "#38bdf8";
+  if (industrial) {
+    ctx.fillStyle = "#ff713d21";
+    ctx.fillRect(vrx, vry, (w / z / ww) * mw, (h / z / wh) * mh);
+  }
+  ctx.lineWidth = 1.5;
   ctx.strokeRect(vrx, vry, (w / z / ww) * mw, (h / z / wh) * mh);
 
   ctx.restore();
@@ -422,13 +541,20 @@ function renderTypographyOverlay(cam, nodes, ports, stats, nCnt, pCnt) {
     (wy - cy) * z + h * 0.5
   ];
 
+  ctx.save();
+  // Labels belong to the canvas underneath the minimap, including while panning.
+  ctx.beginPath();
+  ctx.rect(0, 0, w, h);
+  ctx.rect(cam[8], cam[9], cam[10], cam[11]);
+  ctx.clip("evenodd");
+
   // Draw crisp node titles, parameter tags & port labels scaled cleanly to zoom
   if (z >= 0.36) {
     const alpha = Math.min(1, (z - 0.36) / 0.22);
     ctx.globalAlpha = alpha;
-    const titlePx = Math.max(8, Math.min(20, 10.5 * z));
+    const titlePx = Math.max(8, Math.min(20, 13.5 * z));
     const tagPx = Math.max(7, Math.min(16, 8.5 * z));
-    const portPx = Math.max(7, Math.min(16, 8.8 * z));
+    const portPx = Math.max(7, Math.min(16, 10 * z));
 
     for (let i = 0; i < nCnt; i++) {
       const b = i * 12;
@@ -441,21 +567,21 @@ function renderTypographyOverlay(cam, nodes, ports, stats, nCnt, pCnt) {
       if (sx + sw < -20 || sx > w + 20 || sy + sh < -20 || sy > h + 20) continue;
 
       const meta = NODE_META[i] || { title: `NODE ${i + 1}`, tag: "" };
-      ctx.font = `700 ${titlePx.toFixed(1)}px "JetBrains Mono", "SF Mono", ui-monospace, monospace`;
+      ctx.font = `600 ${titlePx.toFixed(1)}px "IBM Plex Sans Condensed", sans-serif`;
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
-      ctx.fillStyle = isLight ? "#0f1d2e" : "#eaf2fc";
-      ctx.fillText(meta.title, sx + 10 * z, sy + 15.5 * z);
+      ctx.fillStyle = isLight ? "#0f1d2e" : palette.ink;
+      ctx.fillText(meta.title, sx + 10 * z, sy + 14.5 * z, sw - 32 * z);
 
-      if (meta.tag && z >= 0.52) {
-        ctx.font = `600 ${tagPx.toFixed(1)}px "JetBrains Mono", "SF Mono", ui-monospace, monospace`;
-        ctx.fillStyle = isLight ? "#4a6482" : "#7e95b5";
+      if (meta.tag && !(fl & 8) && nh >= 92 && z >= 0.52) {
+        ctx.font = `400 ${tagPx.toFixed(1)}px "JetBrains Mono", "SF Mono", ui-monospace, monospace`;
+        ctx.fillStyle = isLight ? "#4a6482" : palette.muted;
         ctx.fillText(meta.tag, sx + 14 * z, sy + (nh - 31) * z);
       }
     }
 
     if (z >= 0.48) {
-      ctx.font = `600 ${portPx.toFixed(1)}px "JetBrains Mono", "SF Mono", ui-monospace, monospace`;
+      ctx.font = `500 ${portPx.toFixed(1)}px Inter, sans-serif`;
       ctx.textBaseline = "middle";
       for (let i = 0; i < pCnt; i++) {
         const b = i * 8;
@@ -468,19 +594,21 @@ function renderTypographyOverlay(cam, nodes, ports, stats, nCnt, pCnt) {
         if (sx < -40 || sx > w + 40 || sy < -20 || sy > h + 20) continue;
         const lbl = PORT_LABELS[i] || `P${i}`;
         ctx.textAlign = isOut ? "right" : "left";
-        ctx.fillStyle = isSnap ? "#ffffff" : (isLight ? "#2a415e" : "#b8cae0");
+        ctx.fillStyle = isSnap ? "#ffffff" : (isLight ? "#2a415e" : palette.secondary);
         ctx.fillText(lbl, sx + (isOut ? -11 : 11) * z, sy);
       }
     }
     ctx.globalAlpha = 1;
   }
 
+  ctx.restore();
+
   // Minimap header label
   const mx = cam[8], my = cam[9];
-  ctx.font = "700 9px \"JetBrains Mono\", ui-monospace, monospace";
+  ctx.font = "400 9px \"JetBrains Mono\", ui-monospace, monospace";
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
-  ctx.fillStyle = isLight ? "rgba(30,52,80,0.72)" : "rgba(170,198,230,0.72)";
+  ctx.fillStyle = isLight ? "rgba(30,52,80,0.72)" : palette.muted;
   ctx.fillText("MINIMAP · PAN", mx + 8, my + 6);
 
   ctx.restore();
@@ -492,7 +620,7 @@ function syncHud(cam, stats) {
     app.lastTheme = theme;
     document.documentElement.dataset.theme = String(theme);
     const tl = document.getElementById("theme-label");
-    if (tl) tl.textContent = `// ${THEME_NAMES[theme] || "OBSIDIAN GRAPH"}`;
+    if (tl) tl.textContent = `/   ${THEME_NAMES[theme] || "INDUSTRIAL"}`;
   }
 
   document.getElementById("st-nodes").textContent = String(Math.round(stats[2]));
@@ -502,7 +630,10 @@ function syncHud(cam, stats) {
   document.getElementById("st-undo").textContent = `${Math.round(stats[6])}/${Math.round(stats[7])}`;
 
   const demoBtn = document.getElementById("btn-demo");
-  if (demoBtn) demoBtn.classList.toggle("is-active", stats[8] > 0.5);
+  if (demoBtn) {
+    demoBtn.classList.toggle("is-active", stats[8] > 0.5);
+    demoBtn.setAttribute("aria-pressed", String(stats[8] > 0.5));
+  }
 
   const toast = document.getElementById("reject-toast");
   const reason = Math.round(stats[13]);
@@ -545,6 +676,8 @@ function frame(ts) {
   const wire = new Float32Array(app.mem.buffer, ex.get_drag_wire_ptr(), 8);
   const marq = new Float32Array(app.mem.buffer, ex.get_marquee_ptr(), 8);
   const stats = new Float32Array(app.mem.buffer, ex.get_stats_ptr(), 16);
+  // Coalesce wheel, fit and minimap gestures to one adjustment per frame.
+  if (StudioUI.reduced && stats[8] <= .5) finishCamera(cam);
   const nodes = new Float32Array(app.mem.buffer, nPtr, nCnt * 12);
   const ports = new Float32Array(app.mem.buffer, pPtr, pCnt * 8);
 
@@ -561,14 +694,36 @@ function frame(ts) {
   requestAnimationFrame(frame);
 }
 
+// The compiled graph exposes current and target camera coordinates. Advance
+// through its regular step API so hit testing follows the same pose as paint.
+function finishCamera(cam) {
+  for (let i = 0; i < 40; i++) {
+    const distance = Math.abs(cam[0] - cam[5]) + Math.abs(cam[1] - cam[6]);
+    const scale = Math.abs(cam[2] - cam[7]);
+    if (distance * cam[2] < .05 && scale < .00002) break;
+    app.wasm.step_graph(40);
+  }
+}
+
 function bindControls() {
   const canvas = app.gpuCanvas;
+  // Preserve manual framing across resizes and phone rotation.
+  function fitAll() {
+    app.initialView = false;
+    app.wasm.fit_all();
+  }
+  function toggleDemo() {
+    app.initialView = false;
+    app.wasm.toggle_demo();
+  }
   const relPos = (ev) => {
     const r = canvas.getBoundingClientRect();
     return [ev.clientX - r.left, ev.clientY - r.top];
   };
 
   canvas.addEventListener("pointerdown", (ev) => {
+    if (!ev.isPrimary) return;
+    app.initialView = false;
     canvas.setPointerCapture(ev.pointerId);
     const [sx, sy] = relPos(ev);
     if (ev.button === 1 || (ev.button === 0 && app.spaceHeld)) {
@@ -585,6 +740,7 @@ function bindControls() {
   });
 
   canvas.addEventListener("pointermove", (ev) => {
+    if (!ev.isPrimary) return;
     const [sx, sy] = relPos(ev);
     if (app.panActive) {
       app.wasm.pan_canvas(sx - app.panLastX, sy - app.panLastY);
@@ -596,6 +752,7 @@ function bindControls() {
   });
 
   const endPointer = (ev) => {
+    if (!ev.isPrimary) return;
     const [sx, sy] = relPos(ev);
     if (app.panActive) {
       app.panActive = false;
@@ -611,19 +768,27 @@ function bindControls() {
   canvas.addEventListener("wheel", (ev) => {
     ev.preventDefault();
     const [sx, sy] = relPos(ev);
+    app.initialView = false;
     app.wasm.wheel_zoom(sx, sy, ev.deltaY);
   }, { passive: false });
 
   document.getElementById("btn-theme").addEventListener("click", () => app.wasm.cycle_theme());
-  document.getElementById("btn-fit").addEventListener("click", () => app.wasm.fit_all());
+  document.getElementById("btn-fit").addEventListener("click", fitAll);
+  function zoom(delta) {
+    app.initialView = false;
+    app.wasm.wheel_zoom(app.viewW / 2, app.viewH / 2, delta);
+  }
+  document.getElementById("btn-zoom-in").addEventListener("click", () => zoom(-180));
+  document.getElementById("btn-zoom-out").addEventListener("click", () => zoom(180));
   document.getElementById("btn-undo").addEventListener("click", () => app.wasm.undo());
   document.getElementById("btn-redo").addEventListener("click", () => app.wasm.redo());
   document.getElementById("btn-delete").addEventListener("click", () => app.wasm.delete_selected());
-  document.getElementById("btn-demo").addEventListener("click", () => app.wasm.toggle_demo());
+  document.getElementById("btn-demo").addEventListener("click", toggleDemo);
 
   window.addEventListener("keydown", (ev) => {
     if (ev.target && (ev.target.tagName === "INPUT" || ev.target.tagName === "TEXTAREA")) return;
     const k = ev.key.toLowerCase();
+    if (ev.code === "Space" && ev.target instanceof HTMLButtonElement) return;
     if (ev.code === "Space") {
       ev.preventDefault();
       if (!app.spaceHeld) {
@@ -638,20 +803,23 @@ function bindControls() {
       if (ev.shiftKey) app.wasm.redo(); else app.wasm.undo();
       return;
     }
-    if (k === "t") { ev.preventDefault(); app.wasm.cycle_theme(); }
-    else if (k === "f") { ev.preventDefault(); app.wasm.fit_all(); }
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (k === "+" || k === "=") { ev.preventDefault(); zoom(-180); }
+    else if (k === "-") { ev.preventDefault(); zoom(180); }
+    else if (k === "t") { ev.preventDefault(); app.wasm.cycle_theme(); }
+    else if (k === "f") { ev.preventDefault(); fitAll(); }
     else if (k === "z") { ev.preventDefault(); app.wasm.undo(); }
     else if (k === "y") { ev.preventDefault(); app.wasm.redo(); }
     else if (ev.key === "Delete" || ev.key === "Backspace") { ev.preventDefault(); app.wasm.delete_selected(); }
   });
 
   window.addEventListener("keyup", (ev) => {
-    if (ev.code === "Space") {
+    if (ev.code === "Space" && app.spaceHeld) {
       const wasPan = app.spacePanUsed;
       app.spaceHeld = false;
       app.spacePanUsed = false;
       canvas.style.cursor = "default";
-      if (!wasPan) app.wasm.toggle_demo();
+      if (!wasPan) toggleDemo();
     }
   });
 
@@ -671,14 +839,21 @@ async function boot() {
   app.mem = instance.exports.memory;
   app.wasm.init_graph();
 
-  resizeCanvases();
-  app.wasm.fit_all();
-
+  // Canvas text alone does not cause all browsers to fetch the heading face.
+  await Promise.all(['600 14px "IBM Plex Sans Condensed"', "500 10px Inter", '400 10px "JetBrains Mono"']
+    .map(font => document.fonts.load(font).catch(() => [])));
   app.gpu = await initWebGPU(app.gpuCanvas);
   if (!app.gpu) {
+    // The canvas context type is immutable after configuration.
+    if (!app.gpuCanvas.getContext("2d")) {
+      const replacement = app.gpuCanvas.cloneNode(false);
+      app.gpuCanvas.replaceWith(replacement);
+      app.gpuCanvas = replacement;
+    }
     app.backend = "CANVAS 2D";
     app.ctx2d = app.gpuCanvas.getContext("2d");
   }
+  resizeCanvases();
   updateBadge();
   bindControls();
   requestAnimationFrame(frame);

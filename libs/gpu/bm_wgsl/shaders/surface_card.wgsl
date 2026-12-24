@@ -18,7 +18,7 @@ struct SurfaceCardUniforms {
     sheen_cfg: vec4<f32>,     // x: top_caustic, y: inner_glow, z: grain_amp, w: elevation_z
     secondary_a: vec4<f32>,   // rgb: secondary orb color, w: orb_speed
     secondary_b: vec4<f32>,   // rgb: tertiary orb color, w: exposure
-    reserved: vec4<f32>,      // x: dpi_scale, y: frame_idx, z: theme_mode, w: checksum_tag
+    reserved: vec4<f32>,      // x: dpi_scale, y: frame_idx, z: edge_mode, w: checksum_tag
 };
 
 @group(0) @binding(0) var<uniform> u: SurfaceCardUniforms;
@@ -30,7 +30,20 @@ fn hash21(p_in: vec2<f32>) -> f32 {
     return fract(p.x * p.y);
 }
 
+// 0 and 1 preserve the original inputs. Positive modes use the industrial
+// material. 2 = square, 3 = opposing chamfers, 4 = rounded. Negative
+// modes change the silhouette only, retaining the classic material.
+fn industrial() -> bool { return u.reserved.z >= 2.0; }
+
 fn sd_squircle(p: vec2<f32>, b: vec2<f32>, r_in: f32, n_exp: f32) -> f32 {
+    let edge_mode = abs(u.reserved.z);
+    if (edge_mode >= 2.0 && edge_mode < 3.5) {
+        let q0 = abs(p) - b;
+        let edge = max(q0.x, q0.y);
+        if (edge_mode < 2.5) { return edge; }
+        let cut = min(max(0.0, r_in * 0.65), min(b.x, b.y) * 0.62);
+        return max(edge, (abs(p.x - p.y) - b.x - b.y + cut) * 0.70710678);
+    }
     let r = min(r_in, min(b.x, b.y) * 0.96);
     let inner = max(b - vec2<f32>(r, r), vec2<f32>(0.0, 0.0));
     let q = abs(p) - inner;
@@ -85,9 +98,72 @@ fn backdrop_color(px: vec2<f32>, res: vec2<f32>, scale: f32, blur_mix: f32) -> v
     return col;
 }
 
+// The industrial card uses the same footprint, pointer and tile controls.
+// Keep the small display legible at thumbnail scale without a text atlas.
+fn industrial_surface(px: vec2<f32>, res: vec2<f32>, scale: f32) -> vec4<f32> {
+    let extent = max(u.card_rect.zw * res, vec2<f32>(1.0));
+    let rel = px - u.card_rect.xy * res;
+    let d = sd_squircle(rel, extent, u.card_style.x * scale, 2.0);
+    let aa = max(0.7, 0.55 * scale);
+    let bg = u.bg_top.rgb;
+    if (d > aa) { return vec4<f32>(bg, 1.0); }
+
+    let uv = rel / extent;
+    let rule = u.border_rgba.rgb;
+    let ink = u.secondary_b.rgb;
+    var face = u.tint_rgba.rgb;
+    let pointer = length(px - u.pointer_cfg.xy * res) / max(1.0, u.pointer_cfg.w * scale);
+    face += vec3<f32>(u.pointer_cfg.z * exp(-pointer) * 0.52);
+
+    let header = uv.y < -0.38;
+    if (header) {
+        face = mix(face, u.bg_bot.rgb, 0.36);
+        let mark = abs(rel - u.badge_rect.xy * extent);
+        if (mark.x < u.badge_rect.z * extent.x && mark.y < 4.0 * scale) { face = ink; }
+        if (uv.x > -0.76 && uv.x < -0.46 && abs(rel.y + extent.y * 0.48) < 2.0 * scale) {
+            face = u.secondary_a.rgb;
+        }
+        if (uv.x > 0.52 && uv.x < 0.88 && abs(uv.y + 0.69) < 0.065 && fract(uv.x * 38.0) < 0.68) {
+            face = select(rule, u.accent_rgba.rgb, uv.x < 0.79);
+        }
+    }
+    if (abs(rel.y + 0.38 * extent.y) < 0.60 * scale) { face = rule; }
+
+    if (u.tile_cfg.x > 0.5 && !header) {
+        let count = clamp(floor(u.tile_cfg.y), 1.0, 12.0);
+        let index = clamp(floor((uv.x + 0.92) / 1.84 * count), 0.0, count - 1.0);
+        let selected = index == floor(u.tile_cfg.z);
+        let half_size = extent * vec2<f32>(0.85 / count, 0.48);
+        let center = vec2<f32>(-0.92 + 1.84 * (index + 0.5) / count, 0.26);
+        let p = rel - center * extent;
+        let sd = sd_squircle(p, half_size, u.tile_cfg.w * scale, 2.0);
+        let local = p / half_size;
+        let key = select(u.secondary_a.rgb, u.accent_rgba.rgb, selected);
+        var tile = mix(bg, face, 0.20);
+        if (abs(local.x) < 0.81 && local.y > -0.76 && local.y < 0.35) {
+            let x = (local.x + 0.81) * 9.8;
+            let wave = floor(x) * 0.46 + u.viewport.z * 2.0 + index;
+            let h = 0.52 + 0.28 * sin(wave) + 0.15 * cos(wave * 2.42 + index);
+            if (local.y > 0.35 - h && fract(x) < 0.72) { tile = key; }
+        }
+        if (local.x > -0.81 && local.x < 0.10 && abs(p.y - half_size.y * 0.68) < 2.6 * scale) {
+            tile = ink;
+        }
+        face = mix(face, tile, 1.0 - smoothstep(-aa, aa, sd));
+        face = mix(face, rule, 1.0 - smoothstep(0.0, scale * 1.1, abs(sd)));
+        if (selected && abs(local.x) < 0.88 && abs(p.y - half_size.y) < 1.5 * scale) {
+            face = key;
+        }
+    }
+    let edge = 1.0 - smoothstep(0.0, u.card_style.z * scale + aa, abs(d));
+    let col = mix(face, rule, edge);
+    return vec4<f32>(mix(bg, col, 1.0 - smoothstep(-aa, aa, d)), 1.0);
+}
+
 fn eval_surface_card(px: vec2<f32>) -> vec4<f32> {
     let res = max(u.viewport.xy, vec2<f32>(1.0, 1.0));
     let scale = max(u.reserved.x, 0.5);
+    if (industrial()) { return industrial_surface(px, res, scale); }
     let sharp_bg = backdrop_color(px, res, scale, 0.0);
     var col = sharp_bg;
 

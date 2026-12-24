@@ -1,41 +1,29 @@
 # gpui_host_demo
 
-Standalone MIT-licensed Rust/GPUI host demo embedding `bloodmagic-gpui` (`BloodMagicView` + `libbm_cabi.dylib`) inside native GPUI flex chrome with live theme-token sync and event routing.
+A GPUI 0.2 host for the ten Metal widgets exposed by BloodMagic C ABI v4. The interactive window shows one live surface at a time. The headless mode composites all ten into a 2560 × 1440 PNG with separate host chrome.
 
-## Fold-In Path
+## Run on macOS
 
-In the main workspace layout, point `bloodmagic-gpui` at:
-
-```toml
-bloodmagic-gpui = { path = "../../rust/bloodmagic-gpui", features = ["gpui"] }
-```
-
-In this standalone staging directory it temporarily references `../../gpui_rust/bloodmagic-gpui`.
-
-## Features
-
-- Native GPUI 0.2 `Application` host window (`BloodMagicHostApp`) with flex chrome.
-- Header bar with app title and live frame-time + zero-alloc telemetry pill.
-- Widget selector tabs for all 5 `bm_cabi` Metal widgets: `Charts`, `NodeGraph`, `Optics`, `Dock`, `Timeline` (keys `1`–`5`).
-- Live theme-token switcher (`Obsidian`, `Phosphor`, `Paper`, key `T`) synced into `bm_cabi` (`ThemeId::Obsidian`, `ThemeId::HighContrast`, `ThemeId::PaperLight`).
-- Pointer, scroll, and key event forwarding into `BloodMagicView`.
-- `--headless-proof <out.png>` mode rendering a `2560x1440` Retina 2x proof PNG combining the host chrome tokens/layout with live Metal-rendered frames for all 5 widgets and all 3 themes from `libbm_cabi.dylib`.
-
-## Running
+From the BloodMagic repository root, build the library once and keep the environment variable set for Cargo.
 
 ```sh
-export BLOODMAGIC_CABI_DIR=/path/to/bm_cabi
-
-# Interactive GPUI host window
-cargo run --release
-
-# Headless 2560x1440 Retina 2x proof PNG
-cargo run --release -- --headless-proof ./gpui-host-demo-proof.png
-
-# Tests and lints
-cargo test
-cargo clippy -- -D warnings
+export BLOODMAGIC_CABI_DIR="$(mktemp -d)"
+blood build bm_cabi.main --dev --emit cdylib -o "$BLOODMAGIC_CABI_DIR/libbm_cabi.dylib"
+cargo run --locked --manifest-path examples/gpui_host_demo/Cargo.toml
+cargo run --locked --manifest-path examples/gpui_host_demo/Cargo.toml -- --headless-proof "$BLOODMAGIC_CABI_DIR/widgets.png"
+cargo test --locked --manifest-path examples/gpui_host_demo/Cargo.toml
 ```
+
+| Input | Action |
+| --- | --- |
+| `1`–`5` | Charts, NodeGraph, Optics, Dock, Timeline |
+| `6`–`0` | DevTools, CanvasPro, Markdown, Tree, EffectsSummary |
+| `T` | Cycle Industrial, Obsidian, Paper and Phosphor |
+| `+` / `-` | Adjust the host parameter |
+| `Space` / `R` | Pause or resume / reset |
+| Drag / scroll | Interact with the selected widget |
+
+See the [GPUI guide](../../docs/guides/gpui-embedding.md) for theme IDs, presentation paths and signal events. The [Rust crate](../../rust/bloodmagic-gpui/) provides `BloodMagicView` behind its `gpui` feature.
 
 ## License
 

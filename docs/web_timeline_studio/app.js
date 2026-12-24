@@ -32,17 +32,19 @@
     "JFA SDF 0.38ms", "UI COMP 0.54ms", "BEZIER 0.42ms", "BLIT 0.24ms"
   ];
   const PRESET_NAMES = ["LINEAR", "EASE-IO", "EXPO", "STEP"];
-  const SNAP_NAMES = ["SNAP:FRM", "SNAP:BEAT", "SNAP:KEY", "SNAP:OFF"];
+  const SNAP_NAMES = ["Snap frame", "Snap beat", "Snap key", "Snap off"];
   const THEME_KEYS = ["obsidian", "paper", "nord"];
-  const THEME_NAMES = ["OBSIDIAN DAW", "PAPER MOTION", "NORD TRACE"];
+  const THEME_NAMES = ["Industrial", "Paper", "Nord"];
 
+  const { palette } = StudioUI;
+  const industrialTracks = [palette.info, palette.warn, "#cf9d99", palette.ok, "#c4b7d7", "#94c5c9"];
   const PALETTES = [
     {
-      bgCanvas: "#0B0E14", bgPanel: "#111620", bgLaneA: "#131924", bgLaneB: "#0F141D",
-      bgHeader: "#161D2A", bgElevated: "#1E2738", borderSubtle: "rgba(216,226,246,0.12)",
-      borderStrong: "rgba(216,226,246,0.26)", textPrimary: "#F1F5FC", textSecondary: "#AEBCD2",
-      textMuted: "#6D7D98", accent: "#38BDF8", playhead: "#FF6B4A", loopCyan: "#22D3EE",
-      muteAmber: "#F59E0B", soloCyan: "#06B6D4", lockRed: "#F43F5E", stageBg: "#0D1119", light: false
+      bgCanvas: palette.bed, bgPanel: palette.face, bgLaneA: palette.face, bgLaneB: palette.bed,
+      bgHeader: palette.raised, bgElevated: palette.raised, borderSubtle: palette.rule,
+      borderStrong: palette.edge, textPrimary: palette.ink, textSecondary: palette.secondary,
+      textMuted: palette.muted, accent: palette.signal, playhead: palette.signal, loopCyan: palette.info,
+      muteAmber: palette.warn, soloCyan: palette.ok, lockRed: palette.fault, stageBg: palette.bed, light: false
     },
     {
       bgCanvas: "#F3F5F9", bgPanel: "#FFFFFF", bgLaneA: "#FAFBFD", bgLaneB: "#F1F4F9",
@@ -116,7 +118,7 @@
     for (let i = 0; i < trkCnt; i++) {
       const b = i * 16;
       tracks.push({
-        id: tu[b], kind: tu[b + 1], color: hexStr(tu[b + 2]),
+        id: tu[b], kind: tu[b + 1], color: su[1] === 0 ? industrialTracks[i] : hexStr(tu[b + 2]),
         flags: tu[b + 3], evalNorm: tf[b + 7], evalScaled: tf[b + 8],
         name: TRACK_NAMES[i] || `Track ${i}`
       });
@@ -128,7 +130,8 @@
     for (let i = 0; i < clpCnt; i++) {
       const b = i * 8;
       clips.push({
-        idx: i, trackId: cu[b], color: hexStr(cu[b + 1]), flags: cu[b + 2],
+        idx: i, trackId: cu[b], flags: cu[b + 2],
+        color: su[1] === 0 ? industrialTracks[cu[b]] || palette.muted : hexStr(cu[b + 1]),
         start: cf[b + 4], dur: cf[b + 5], ma: cf[b + 6], mb: cf[b + 7],
         label: CLIP_LABELS[i] || `CLIP ${i + 1}`
       });
@@ -190,23 +193,26 @@
 
   function roundRect(x, y, w, h, r) {
     ctx.beginPath();
-    ctx.roundRect(x, y, w, h, r);
+    StudioUI.panelPath(ctx, x, y, w, h, r);
   }
 
   function syncToolbar(st) {
-    document.documentElement.setAttribute("data-theme", THEME_KEYS[st.theme]);
+    if (document.documentElement.dataset.theme !== THEME_KEYS[st.theme]) {
+      document.documentElement.dataset.theme = THEME_KEYS[st.theme];
+    }
     const mm = String(st.smpteM).padStart(2, "0");
     const ss = String(st.smpteS).padStart(2, "0");
     const ff = String(st.smpteF).padStart(2, "0");
-    smpteEl.innerHTML = `${mm}:${ss}:${ff}<span>F${st.totFrm}</span>`;
-    btnPlay.textContent = st.playing ? "PAUSE" : "PLAY";
+    const timecode = `${mm}:${ss}:${ff}`;
+    if (smpteEl.firstChild?.nodeValue !== timecode) smpteEl.innerHTML = `${timecode}<span>F${st.totFrm}</span>`;
+    btnPlay.textContent = st.playing ? "Pause" : "Play";
     btnPlay.classList.toggle("active-play", st.playing);
     btnLoop.classList.toggle("active-loop", st.loopOn);
     btnRate.textContent = `${st.rate.toFixed(2)}x`;
     btnSnap.textContent = SNAP_NAMES[st.snap];
     btnTheme.textContent = THEME_NAMES[st.theme];
     const sk = st.selKf >= 0 ? st.kfs[st.selKf] : null;
-    btnPreset.textContent = sk ? PRESET_NAMES[sk.preset] : "EASE";
+    btnPreset.textContent = sk ? PRESET_NAMES[sk.preset] : "Ease";
   }
 
   function renderFrame() {
@@ -214,6 +220,14 @@
     const pal = PALETTES[st.theme];
     syncToolbar(st);
 
+    // Backing pixels follow the displayed size. Blood keeps the motion and
+    // pointer model in 1280 x 672 logical coordinates.
+    const scale = canvas.clientWidth * Math.min(2, window.devicePixelRatio || 1) / W;
+    if (canvas.width !== Math.round(W * scale)) {
+      canvas.width = Math.round(W * scale);
+      canvas.height = Math.round(H * scale);
+    }
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
     ctx.clearRect(0, 0, W, H);
     ctx.fillStyle = pal.bgCanvas;
     ctx.fillRect(0, 0, W, H);
@@ -233,7 +247,7 @@
       ctx.lineWidth = 1;
       ctx.stroke();
       ctx.fillStyle = pal.textSecondary;
-      ctx.font = "bold 11px ui-monospace, Menlo, monospace";
+      ctx.font = '600 14px "IBM Plex Sans Condensed", sans-serif';
       ctx.fillText(c.title, c.x + 12, 24);
       ctx.beginPath();
       ctx.moveTo(c.x + 10, 31); ctx.lineTo(c.x + c.w - 10, 31);
@@ -255,22 +269,40 @@
     const ox = 182 + Math.sin(st.playhead * 1.45) * (54 + 26 * st.evals[0]);
     const oy = 85 + Math.cos(st.playhead * 1.9) * (15 + 11 * st.evals[1]);
     const rad = 11 + 14 * st.evals[0] + 4 * st.evals[3];
-    const grd = ctx.createRadialGradient(ox, oy, 2, ox, oy, rad * (2.2 + st.evals[1]));
-    grd.addColorStop(0, rampRgbStr);
-    grd.addColorStop(1, "rgba(0,0,0,0)");
-    ctx.globalAlpha = pal.light ? 0.35 : 0.6;
-    ctx.fillStyle = grd;
-    ctx.beginPath(); ctx.arc(ox, oy, rad * (2.2 + st.evals[1]), 0, Math.PI * 2); ctx.fill();
-    ctx.globalAlpha = 1;
-    ctx.strokeStyle = pal.accent;
-    ctx.lineWidth = 1.6;
-    ctx.beginPath(); ctx.arc(ox, oy, rad + 6 + 7 * st.evals[3], 0, Math.PI * 2); ctx.stroke();
-    ctx.fillStyle = rampRgbStr;
-    ctx.beginPath(); ctx.arc(ox, oy, rad, 0, Math.PI * 2); ctx.fill();
+    if (st.theme === 0) {
+      const gap = 5 + rad + st.evals[3] * 7;
+      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = pal.textSecondary;
+      ctx.beginPath();
+      ctx.arc(ox, oy, gap, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(ox - gap - 9, oy); ctx.lineTo(ox - gap + 7, oy);
+      ctx.moveTo(ox + gap - 7, oy); ctx.lineTo(ox + gap + 9, oy);
+      ctx.moveTo(ox, oy - gap - 9); ctx.lineTo(ox, oy - gap + 7);
+      ctx.moveTo(ox, oy + gap - 7); ctx.lineTo(ox, oy + gap + 9);
+      ctx.strokeStyle = pal.accent;
+      ctx.stroke();
+      ctx.fillStyle = rampRgbStr;
+      ctx.fillRect(ox - 4, oy - 4, 8, 8);
+    } else {
+      const grd = ctx.createRadialGradient(ox, oy, 2, ox, oy, rad * (2.2 + st.evals[1]));
+      grd.addColorStop(0, rampRgbStr);
+      grd.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.globalAlpha = pal.light ? 0.35 : 0.6;
+      ctx.fillStyle = grd;
+      ctx.beginPath(); ctx.arc(ox, oy, rad * (2.2 + st.evals[1]), 0, Math.PI * 2); ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = pal.accent;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.arc(ox, oy, rad + 6 + 7 * st.evals[3], 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = rampRgbStr;
+      ctx.beginPath(); ctx.arc(ox, oy, rad, 0, Math.PI * 2); ctx.fill();
+    }
     ctx.restore();
 
     // Card 1: Evaluated Channels
-    ctx.font = "11px ui-monospace, Menlo, monospace";
+    ctx.font = "11px JetBrains Mono, monospace";
     for (let i = 0; i < st.trkCnt; i++) {
       const tr = st.tracks[i];
       const aud = (tr.flags & 16) !== 0;
@@ -284,7 +316,7 @@
       ctx.globalAlpha = aud ? 0.92 : 0.22;
       ctx.fill();
       ctx.globalAlpha = 1;
-      ctx.fillStyle = aud ? pal.accent : pal.muteAmber;
+      ctx.fillStyle = aud ? pal.textPrimary : pal.muteAmber;
       ctx.fillText(aud ? tr.evalScaled.toFixed(2) : "MUTE", 612, my + 9);
     }
 
@@ -314,15 +346,15 @@
       ctx.fillStyle = pal.muteAmber; ctx.beginPath(); ctx.arc(h1[0], h1[1], 3.5, 0, Math.PI * 2); ctx.fill();
       ctx.fillStyle = pal.loopCyan; ctx.beginPath(); ctx.arc(h2[0], h2[1], 3.5, 0, Math.PI * 2); ctx.fill();
 
-      ctx.fillStyle = pal.accent; ctx.font = "bold 11px ui-monospace, Menlo, monospace";
+      ctx.fillStyle = pal.accent; ctx.font = "bold 11px JetBrains Mono, monospace";
       ctx.fillText(`PRESET: ${PRESET_NAMES[sk.preset]}`, 806, 52);
-      ctx.fillStyle = pal.muteAmber; ctx.font = "11px ui-monospace, Menlo, monospace";
+      ctx.fillStyle = pal.muteAmber; ctx.font = "11px JetBrains Mono, monospace";
       ctx.fillText(`C1: ${sk.c1x.toFixed(2)}, ${sk.c1y.toFixed(2)}`, 806, 72);
       ctx.fillStyle = pal.loopCyan;
       ctx.fillText(`C2: ${sk.c2x.toFixed(2)}, ${sk.c2y.toFixed(2)}`, 806, 90);
       ctx.fillStyle = pal.textPrimary;
       ctx.fillText(`T=${sk.t.toFixed(2)}s V=${sk.v.toFixed(2)}`, 806, 110);
-      ctx.fillStyle = pal.textMuted; ctx.font = "10px ui-monospace, Menlo, monospace";
+      ctx.fillStyle = pal.textMuted; ctx.font = "10px JetBrains Mono, monospace";
       ctx.fillText("KEYS [1-4] PRESET", 806, 127);
     }
 
@@ -348,7 +380,7 @@
     const mpx = mx0 + (st.playhead / st.duration) * mw0;
     ctx.strokeStyle = pal.playhead; ctx.lineWidth = 1.6;
     ctx.beginPath(); ctx.moveTo(mpx, my0); ctx.lineTo(mpx, my0 + mh0); ctx.stroke();
-    ctx.fillStyle = pal.loopCyan; ctx.font = "11px ui-monospace, Menlo, monospace";
+    ctx.fillStyle = pal.loopCyan; ctx.font = "11px JetBrains Mono, monospace";
     ctx.fillText(`LOOP ${st.loopIn.toFixed(1)}s..${st.loopOut.toFixed(1)}s  UNDO ${st.undoCur}/${st.undoLen}`, 998, 124);
 
     // 2. ZOOMABLE TIMECODE RULER
@@ -357,7 +389,7 @@
     ctx.fillStyle = pal.bgPanel;
     ctx.fillRect(VIEW_X, RULER_Y, VIEW_W, RULER_H);
 
-    ctx.fillStyle = pal.textPrimary; ctx.font = "bold 11px ui-monospace, Menlo, monospace";
+    ctx.fillStyle = pal.textPrimary; ctx.font = "bold 11px JetBrains Mono, monospace";
     ctx.fillText("TRACKS", 14, RULER_Y + 23);
     ctx.fillStyle = pal.textMuted;
     ctx.fillText("M", 124, RULER_Y + 23);
@@ -378,7 +410,7 @@
     }
     const stepS = st.pps >= 150 ? 0.5 : (st.pps >= 70 ? 1.0 : 2.0);
     const firstT = Math.floor(st.scroll / stepS) * stepS;
-    ctx.font = "10.5px ui-monospace, Menlo, monospace";
+    ctx.font = "10.5px JetBrains Mono, monospace";
     for (let t = firstT; t <= st.duration + 0.01; t += stepS) {
       const tx = timeToX(st, t);
       if (tx < VIEW_X - 20 || tx > W + 20) continue;
@@ -416,10 +448,10 @@
       ctx.globalAlpha = 1;
 
       ctx.fillStyle = audible ? pal.textPrimary : pal.textMuted;
-      ctx.font = "bold 12px ui-monospace, Menlo, monospace";
+      ctx.font = "600 12px Inter, sans-serif";
       ctx.fillText(tr.name, 14, band.y + 19);
       ctx.fillStyle = tr.color;
-      ctx.font = "bold 10px ui-monospace, Menlo, monospace";
+      ctx.font = "bold 10px JetBrains Mono, monospace";
       ctx.fillText(TRACK_KINDS[ti], 14, band.y + band.h - 11);
 
       const by = band.y + band.h - 24;
@@ -435,7 +467,7 @@
         ctx.fill();
         ctx.strokeStyle = pal.borderSubtle; ctx.stroke();
         ctx.fillStyle = b.on ? (pal.light ? "#FFF" : "#0B0E14") : pal.textSecondary;
-        ctx.font = "bold 11px ui-monospace, Menlo, monospace";
+        ctx.font = "bold 11px JetBrains Mono, monospace";
         ctx.fillText(b.lbl, b.x + 8, by + 13);
       }
 
@@ -466,12 +498,12 @@
           ctx.strokeStyle = pal.borderSubtle;
           ctx.beginPath(); ctx.moveTo(VIEW_X, gy); ctx.lineTo(W, gy); ctx.stroke();
         }
-        ctx.fillStyle = pal.accent; ctx.font = "bold 10.5px ui-monospace, Menlo, monospace";
+        ctx.fillStyle = pal.accent; ctx.font = "bold 10.5px JetBrains Mono, monospace";
         ctx.fillText("1.00  BEZIER CURVE EDITOR (DRAG DIAMONDS & TANGENTS, SHIFT+CLICK TO INSERT)", VIEW_X + 10, band.y + 14);
-        ctx.fillStyle = pal.textMuted; ctx.font = "10px ui-monospace, Menlo, monospace";
+        ctx.fillStyle = pal.textMuted; ctx.font = "10px JetBrains Mono, monospace";
         ctx.fillText("0.00", VIEW_X + 10, band.y + band.h - 6);
 
-        // Filled curve & luminous stroke from Blood WASM 256-sample exact Bezier LUT!
+        // Blood supplies the sampled Bezier curve and draggable tangents.
         ctx.beginPath();
         const yBase = valToY(band, 0);
         for (let s = 0; s < 256; s++) {
@@ -494,7 +526,7 @@
         ctx.strokeStyle = tr.color;
         ctx.lineWidth = 2.6;
         ctx.shadowColor = tr.color;
-        ctx.shadowBlur = 8;
+        ctx.shadowBlur = st.theme === 0 ? 0 : 8;
         ctx.stroke();
         ctx.shadowBlur = 0;
 
@@ -531,7 +563,7 @@
           ctx.translate(kx, ky);
           ctx.rotate(Math.PI / 4);
           ctx.fillStyle = sel ? pal.muteAmber : tr.color;
-          ctx.shadowColor = ctx.fillStyle; ctx.shadowBlur = sel ? 10 : 5;
+          ctx.shadowColor = ctx.fillStyle; ctx.shadowBlur = st.theme === 0 ? 0 : sel ? 10 : 5;
           ctx.fillRect(-r * 0.72, -r * 0.72, r * 1.44, r * 1.44);
           ctx.shadowBlur = 0;
           ctx.strokeStyle = "#FFFFFF"; ctx.lineWidth = 1.3;
@@ -550,17 +582,19 @@
           const sel = (cl.flags & 1) !== 0;
           ctx.globalAlpha = audible ? 0.94 : 0.34;
           roundRect(cx0, cy, cw, ch, 6);
-          ctx.fillStyle = pal.light ? cl.color + "30" : cl.color + "38";
+        ctx.fillStyle = cl.color + (st.theme === 0 ? "25" : pal.light ? "30" : "38");
           ctx.fill();
           ctx.fillStyle = cl.color;
-          ctx.fillRect(cx0 + 2, cy, Math.max(4, cw - 4), 3.5);
+        ctx.fillRect(cx0 + 4, cy, Math.max(2, cw - 8), 2);
 
           // Embedded visuals
           if (tr.kind === 1) {
             const rgd = ctx.createLinearGradient(cx0, 0, cx1, 0);
-            rgd.addColorStop(0, "#22D3EE"); rgd.addColorStop(0.5, "#A855F7"); rgd.addColorStop(1, "#F59E0B");
+          rgd.addColorStop(0, "#22D3EE"); rgd.addColorStop(0.5, "#A855F7"); rgd.addColorStop(1, "#F59E0B");
+          if (st.theme === 0) ctx.globalAlpha *= 0.7;
             ctx.fillStyle = rgd;
             ctx.fillRect(cx0 + 5, cy + 19, Math.max(2, cw - 10), Math.max(6, ch - 25));
+          ctx.globalAlpha = audible ? 0.94 : 0.34;
           } else if (tr.kind === 2) {
             ctx.fillStyle = cl.color;
             const mid = cy + ch * 0.62, amp = ch * 0.30;
@@ -584,14 +618,15 @@
           }
 
           roundRect(cx0, cy, cw, ch, 6);
-          ctx.strokeStyle = sel ? "#FFFFFF" : cl.color;
+        ctx.strokeStyle = sel ? pal.textPrimary : st.theme === 0 ? cl.color + "88" : cl.color;
           ctx.lineWidth = sel ? 1.8 : 1.0;
           ctx.stroke();
 
           if (cw > 36) {
-            ctx.fillStyle = pal.light ? pal.textPrimary : "#F8FAFC";
-            ctx.font = "bold 10.5px ui-monospace, Menlo, monospace";
-            ctx.fillText(cl.label, Math.max(cx0 + 7, VIEW_X + 6), cy + 15);
+          ctx.fillStyle = pal.textPrimary;
+            ctx.font = "bold 10.5px JetBrains Mono, monospace";
+          const tx = Math.max(cx0 + 7, VIEW_X + 6);
+          if (cx1 - tx > 19) ctx.fillText(cl.label, tx, cy + 15, cx1 - tx - 5);
           }
           ctx.globalAlpha = 1;
         }
@@ -615,7 +650,7 @@
       ctx.strokeStyle = pal.playhead;
       ctx.lineWidth = 2;
       ctx.shadowColor = pal.playhead;
-      ctx.shadowBlur = 10;
+      ctx.shadowBlur = st.theme === 0 ? 0 : 10;
       ctx.beginPath(); ctx.moveTo(phX, RULER_Y); ctx.lineTo(phX, TRACKS_Y + TRACKS_H); ctx.stroke();
       ctx.translate(phX, RULER_Y + 21);
       ctx.rotate(Math.PI / 4);
@@ -840,6 +875,7 @@
   });
 
   async function boot() {
+    await StudioUI.loadFonts();
     const resp = await fetch("timeline_studio.wasm");
     const bytes = await resp.arrayBuffer();
     const { instance } = await WebAssembly.instantiate(bytes, {});
@@ -847,6 +883,7 @@
     mem = ex.memory;
     ex.init_timeline();
     BASE = ex.get_state_ptr();
+    if (StudioUI.reduced && readState().playing) ex.toggle_play();
     badge.textContent = `BLOOD WASM READY // ${(bytes.byteLength / 1024).toFixed(1)} KB // 0 IMPORTS`;
 
     let last = performance.now();

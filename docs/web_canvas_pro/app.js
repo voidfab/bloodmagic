@@ -16,7 +16,19 @@
     11: "nwse-resize", 12: "ns-resize", 13: "nesw-resize", 14: "ew-resize",
     15: "nwse-resize", 16: "ns-resize", 17: "nesw-resize", 18: "ew-resize",
   };
-  const NEW_COLORS = [0x5b8affff, 0x38bdf8ff, 0x34d399ff, 0xfbbf24ff, 0xf472b6ff, 0xa78bfaff];
+  const p = StudioUI.palette;
+  const NEW_COLORS = [p.secondary, p.info, p.ok, p.warn, p.fault, p.muted]
+    .map(hex => parseInt(hex.slice(1) + "ff", 16));
+  // The compiled presets use packed RGBA. Map their known colors at paint
+  // time so custom colors and the undo history remain intact.
+  const SWATCHES = new Map([
+    [0x3b82f6ff, p.info], [0x60a5faff, p.secondary], [0x38bdf8ff, p.info],
+    [0xfbbf24ff, p.warn], [0x10b981ff, p.ok], [0x34d399ff, p.ok],
+    [0x2dd4bfff, p.ok], [0x818cf8ff, p.secondary], [0x8b5cf6ff, p.muted],
+    [0xa78bfaff, p.muted], [0xf472b6ff, p.fault], [0xfb7185ff, p.fault],
+    [0xf59e0bff, p.warn], [0xf97316ff, p.fault], [0xfb923cff, p.warn],
+    [0xfde047ff, p.warn], [0x0ea5e9ff, p.info], [0x5b8affff, p.secondary]
+  ]);
 
   const canvas = document.getElementById("viewport");
   const ctx = canvas.getContext("2d");
@@ -54,7 +66,8 @@
   let nodeU32 = null;
   let nodeI32 = null;
 
-  let dpr = Math.min(window.devicePixelRatio || 1, 2);
+  let viewScale = 1;
+  let dpr = 1;
   let vpW = window.innerWidth;
   let vpH = window.innerHeight;
   let tool = "select";
@@ -84,9 +97,12 @@
   }
 
   function resize() {
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
-    vpW = window.innerWidth;
-    vpH = window.innerHeight;
+    // The WASM camera stops at 8% zoom. Keep all 240 stress nodes
+    // reachable in Fit mode, then invert this scale for pointer input.
+    viewScale = Math.min(1, window.innerWidth / 420);
+    dpr = Math.min(window.devicePixelRatio || 1, 2) * viewScale;
+    vpW = window.innerWidth / viewScale;
+    vpH = window.innerHeight / viewScale;
     canvas.width = Math.round(vpW * dpr);
     canvas.height = Math.round(vpH * dpr);
     if (wasm) {
@@ -95,12 +111,14 @@
     }
   }
 
-  function rgbaCss(hex, alphaOverride) {
-    const r = (hex >>> 24) & 0xff;
-    const g = (hex >>> 16) & 0xff;
-    const b = (hex >>> 8) & 0xff;
-    const a = alphaOverride !== undefined ? alphaOverride : ((hex & 0xff) / 255);
-    return `rgba(${r},${g},${b},${a})`;
+  function frameBoard() {
+    if (vpW > 1230 && vpH > 750) return;
+    const compact = vpW <= 610;
+    const zoom = Math.max(.18, Math.min(.88,
+      vpW / (compact ? 494 : 1460), (vpH - 205) / (compact ? 660 : 620)));
+    wasm.zoom_at(vpW / 2, vpH / 2, zoom / camF32[CAM_OFF.zoom]);
+    const cx = compact ? 200 : 150;
+    wasm.pan_by((camF32[CAM_OFF.x] - cx) * zoom, camF32[CAM_OFF.y] * zoom + (compact ? 28 : 0));
   }
 
   function setTool(next) {
@@ -110,15 +128,9 @@
     canvas.style.cursor = tool === "pan" ? "grab" : "default";
   }
 
-  function roundRect(c, x, y, w, h, r) {
-    const rr = Math.min(r, w * 0.5, h * 0.5);
+  function panelPath(c, x, y, w, h, r) {
     c.beginPath();
-    c.moveTo(x + rr, y);
-    c.arcTo(x + w, y, x + w, y + h, rr);
-    c.arcTo(x + w, y + h, x, y + h, rr);
-    c.arcTo(x, y + h, x, y, rr);
-    c.arcTo(x, y, x + w, y, rr);
-    c.closePath();
+    StudioUI.panelPath(c, x, y, w, h, r);
   }
 
   function w2s(wx, wy, cx, cy, z) {
@@ -133,7 +145,8 @@
 
     ctx.lineWidth = 1;
     if (minor * z >= 10) {
-      ctx.strokeStyle = `rgba(148,163,184,${(0.065 * minorAlpha).toFixed(3)})`;
+      ctx.strokeStyle = p.rule;
+      ctx.globalAlpha = minorAlpha * .32;
       ctx.beginPath();
       const sx0 = Math.floor(left / minor) * minor;
       for (let x = sx0; x <= right; x += minor) {
@@ -150,7 +163,8 @@
       ctx.stroke();
     }
 
-    ctx.strokeStyle = "rgba(148,163,184,0.12)";
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = p.rule + "aa";
     ctx.beginPath();
     const mx0 = Math.floor(left / major) * major;
     for (let x = mx0; x <= right; x += major) {
@@ -168,7 +182,7 @@
 
     // World origin crosshair
     const [ox, oy] = w2s(0, 0, cx, cy, z);
-    ctx.strokeStyle = "rgba(91,138,255,0.28)";
+    ctx.strokeStyle = p.edge + "60";
     ctx.beginPath();
     ctx.moveTo(Math.round(ox) + 0.5, 0);
     ctx.lineTo(Math.round(ox) + 0.5, vpH);
@@ -195,7 +209,8 @@
       const packed = nodeU32[b + 5];
       const id = packed & 0xffff;
       const kind = (packed >>> 16) & 0xff;
-      const color = nodeU32[b + 6];
+      const packedColor = nodeU32[b + 6];
+      const color = SWATCHES.get(packedColor) || "#" + (packedColor >>> 8).toString(16).padStart(6, "0");
       const selected = (nodeU32[b + 7] & 2) !== 0;
 
       const sx = (wx - cx) * z + vpW * 0.5;
@@ -204,54 +219,50 @@
       const sh = wh * z;
 
       if (kind === 1) {
-        roundRect(ctx, sx, sy, sw, sh, Math.min(12, 12 * z));
-        ctx.fillStyle = rgbaCss(color, 0.08);
+        panelPath(ctx, sx, sy, sw, sh, Math.min(12, 12 * z));
+        ctx.fillStyle = p.face + "df";
         ctx.fill();
         ctx.lineWidth = selected ? 1.8 : 1;
-        ctx.strokeStyle = selected ? "#5b8aff" : rgbaCss(color, 0.35);
+        ctx.strokeStyle = selected ? p.signal : p.rule;
         ctx.stroke();
-        if (sw > 40 && sh > 24) {
-          ctx.fillStyle = rgbaCss(color, 0.9);
-          ctx.font = `600 ${Math.max(10, Math.min(13, 12 * z))}px ui-monospace, SFMono-Regular, monospace`;
+        if (sw > 62 && sh > 32) {
+          ctx.fillStyle = color;
+          ctx.font = `600 ${Math.max(10, Math.min(16, 16 * z))}px "IBM Plex Sans Condensed", sans-serif`;
           ctx.fillText(`FRAME #${id}`, sx + 10, sy + Math.max(14, 18 * Math.min(1, z)));
         }
       } else if (kind === 3) {
         ctx.beginPath();
         ctx.ellipse(sx + sw * 0.5, sy + sh * 0.5, sw * 0.5, sh * 0.5, 0, 0, Math.PI * 2);
-        ctx.fillStyle = rgbaCss(color, 0.2);
+        ctx.fillStyle = color + "11";
         ctx.fill();
         ctx.lineWidth = selected ? 2 : 1.25;
-        ctx.strokeStyle = selected ? "#7ca3ff" : rgbaCss(color, 0.85);
+        ctx.strokeStyle = selected ? p.signal : color + "aa";
         ctx.stroke();
         if (sw > 52 && sh > 28) {
-          ctx.fillStyle = "rgba(230,237,247,0.9)";
-          ctx.font = `500 ${Math.max(10, Math.min(12, 11 * z))}px ui-monospace, SFMono-Regular, monospace`;
+          ctx.fillStyle = p.ink;
+          ctx.font = `500 ${Math.max(10, Math.min(12, 11 * z))}px JetBrains Mono, monospace`;
           ctx.textAlign = "center";
           ctx.fillText(`#${id}`, sx + sw * 0.5, sy + sh * 0.5 + 4);
           ctx.textAlign = "left";
         }
       } else {
-        roundRect(ctx, sx, sy, sw, sh, Math.min(10, 9 * z));
-        ctx.fillStyle = kind === 2 ? rgbaCss(color, 0.16) : "#151923";
+        panelPath(ctx, sx, sy, sw, sh, Math.min(10, 9 * z));
+        ctx.fillStyle = kind === 2 ? color + "15" : p.raised;
         ctx.fill();
         ctx.lineWidth = selected ? 1.8 : 1;
-        ctx.strokeStyle = selected ? "#7ca3ff" : rgbaCss(color, 0.5);
+        ctx.strokeStyle = selected ? p.signal : p.rule;
         ctx.stroke();
 
-        // Crisp accent bar
-        const barH = Math.max(2, Math.min(4, 3 * z));
-        ctx.fillStyle = rgbaCss(color, 0.9);
-        roundRect(ctx, sx + 1, sy + 1, Math.max(2, sw - 2), barH, 2);
-        ctx.fill();
-
-        if (sw > 44 && sh > 26) {
-          ctx.fillStyle = "rgba(230,237,247,0.9)";
-          ctx.font = `600 ${Math.max(9, Math.min(12, 11 * z))}px ui-monospace, SFMono-Regular, monospace`;
-          ctx.fillText(`${KIND_LABELS[kind] || "CARD"} ${id}`, sx + 10, sy + Math.max(16, 22 * Math.min(1, z)));
+        if (sw > 66 && sh > 26) {
+          ctx.fillStyle = color;
+          ctx.fillRect(sx + sw - 14, sy + 9, 5, 5);
+          ctx.fillStyle = p.ink;
+          ctx.font = `600 ${Math.max(11, Math.min(15, 16 * z))}px "IBM Plex Sans Condensed", sans-serif`;
+          ctx.fillText(`${KIND_LABELS[kind] || "CARD"} ${id}`, sx + 8, sy + Math.max(16, 22 * Math.min(1, z)), sw - 28);
           if (sh > 48) {
-            ctx.fillStyle = "rgba(139,152,174,0.85)";
-            ctx.font = `400 ${Math.max(9, Math.min(11, 10 * z))}px ui-monospace, SFMono-Regular, monospace`;
-            ctx.fillText(`${Math.round(ww)}×${Math.round(wh)}`, sx + 10, sy + Math.max(30, 38 * Math.min(1, z)));
+            ctx.fillStyle = p.muted;
+            ctx.font = `400 ${Math.max(9, Math.min(11, 10 * z))}px JetBrains Mono, monospace`;
+            ctx.fillText(`${Math.round(ww)}×${Math.round(wh)}`, sx + 8, sy + Math.max(30, 38 * Math.min(1, z)), sw - 16);
           }
         }
       }
@@ -264,7 +275,7 @@
     const syOn = camU32[CAM_OFF.snapYOn] !== 0;
     if (sxOn || syOn) {
       ctx.save();
-      ctx.strokeStyle = "#fbbf24";
+      ctx.strokeStyle = p.warn;
       ctx.lineWidth = 1;
       ctx.setLineDash([4, 3]);
       if (sxOn) {
@@ -293,9 +304,9 @@
       const [x, y] = w2s(camF32[CAM_OFF.selX], camF32[CAM_OFF.selY], cx, cy, z);
       const w = camF32[CAM_OFF.selW] * z;
       const h = camF32[CAM_OFF.selH] * z;
-      ctx.fillStyle = "rgba(91,138,255,0.06)";
+      ctx.fillStyle = p.signal + "0c";
       ctx.fillRect(x, y, w, h);
-      ctx.strokeStyle = "#5b8aff";
+      ctx.strokeStyle = p.signal;
       ctx.lineWidth = 1.5;
       ctx.strokeRect(x, y, w, h);
 
@@ -304,22 +315,22 @@
         [x + w, y + h], [x + w * 0.5, y + h], [x, y + h], [x, y + h * 0.5],
       ];
       for (const [hx, hy] of handles) {
-        ctx.fillStyle = "#f8fafc";
-        ctx.strokeStyle = "#3b82f6";
+        ctx.fillStyle = p.bed;
+        ctx.strokeStyle = p.signal;
         ctx.lineWidth = 1.5;
         ctx.fillRect(hx - 4, hy - 4, 8, 8);
         ctx.strokeRect(hx - 4, hy - 4, 8, 8);
       }
 
       const label = `${Math.round(camF32[CAM_OFF.selW])} × ${Math.round(camF32[CAM_OFF.selH])}`;
-      ctx.font = "600 10px ui-monospace, SFMono-Regular, monospace";
+      ctx.font = "600 10px JetBrains Mono, monospace";
       const tw = ctx.measureText(label).width + 10;
       const lx = x + w * 0.5 - tw * 0.5;
       const ly = y + h + 8;
-      roundRect(ctx, lx, ly, tw, 17, 4);
-      ctx.fillStyle = "#3b82f6";
+      panelPath(ctx, lx, ly, tw, 17, 4);
+      ctx.fillStyle = p.signal;
       ctx.fill();
-      ctx.fillStyle = "#fff";
+      ctx.fillStyle = p.inverse;
       ctx.fillText(label, lx + 5, ly + 12);
     }
 
@@ -329,8 +340,8 @@
       const my = Math.min(interaction.startY, interaction.curY);
       const mw = Math.abs(interaction.curX - interaction.startX);
       const mh = Math.abs(interaction.curY - interaction.startY);
-      ctx.fillStyle = "rgba(91,138,255,0.12)";
-      ctx.strokeStyle = "rgba(91,138,255,0.9)";
+      ctx.fillStyle = p.signal + "18";
+      ctx.strokeStyle = p.signal;
       ctx.lineWidth = 1;
       ctx.fillRect(mx, my, mw, mh);
       ctx.strokeRect(mx, my, mw, mh);
@@ -368,7 +379,7 @@
       const y = oy + (nodeF32[b + 1] - minY) * scale;
       const w = Math.max(2, nodeF32[b + 2] * scale);
       const h = Math.max(2, nodeF32[b + 3] * scale);
-      mctx.fillStyle = sel ? "#60a5fa" : vis ? "#34d399" : "rgba(148,163,184,0.22)";
+      mctx.fillStyle = sel ? p.signal : vis ? p.muted : p.rule;
       mctx.fillRect(x, y, w, h);
     }
 
@@ -376,7 +387,7 @@
     const vy = oy + (cy - (vpH * 0.5) / z - minY) * scale;
     const vw = (vpW / z) * scale;
     const vh = (vpH / z) * scale;
-    mctx.strokeStyle = "#f8fafc";
+    mctx.strokeStyle = p.ink;
     mctx.lineWidth = 2;
     mctx.strokeRect(vx, vy, vw, vh);
   }
@@ -402,7 +413,7 @@
 
       ctx.save();
       ctx.scale(dpr, dpr);
-      ctx.fillStyle = "#0c0e13";
+      ctx.fillStyle = p.bed;
       ctx.fillRect(0, 0, vpW, vpH);
 
       drawGrid(cx, cy, z, major, minor, minorA);
@@ -439,8 +450,8 @@
   canvas.addEventListener("pointerdown", (e) => {
     if (!wasm) return;
     canvas.setPointerCapture(e.pointerId);
-    const sx = e.clientX;
-    const sy = e.clientY;
+    const sx = e.clientX / viewScale;
+    const sy = e.clientY / viewScale;
     cursorSX = sx;
     cursorSY = sy;
     const now = performance.now();
@@ -463,8 +474,8 @@
 
   canvas.addEventListener("pointermove", (e) => {
     if (!wasm) return;
-    const sx = e.clientX;
-    const sy = e.clientY;
+    const sx = e.clientX / viewScale;
+    const sy = e.clientY / viewScale;
     cursorSX = sx;
     cursorSY = sy;
     if (!interaction) return;
@@ -493,7 +504,8 @@
   function finishPointer(e) {
     if (!interaction || !wasm) return;
     if (interaction.kind === "pan") {
-      wasm.pan_release(interaction.vx, interaction.vy);
+      if (StudioUI.reduced) wasm.pan_release(0, 0);
+      else wasm.pan_release(interaction.vx, interaction.vy);
       canvas.style.cursor = tool === "pan" || spaceHeld ? "grab" : "default";
     } else if (interaction.kind === "drag") {
       wasm.end_drag();
@@ -510,7 +522,7 @@
     if (!wasm) return;
     e.preventDefault();
     const factor = Math.exp(-e.deltaY * 0.0022);
-    wasm.zoom_at(e.clientX, e.clientY, factor);
+    wasm.zoom_at(e.clientX / viewScale, e.clientY / viewScale, factor);
     refreshViews();
   }, { passive: false });
 
@@ -533,6 +545,8 @@
   btnUndo.addEventListener("click", () => { if (wasm) { wasm.undo(); refreshViews(); } });
   btnDel.addEventListener("click", () => { if (wasm) { wasm.delete_selected(); refreshViews(); } });
   btnFit.addEventListener("click", () => { if (wasm) { wasm.fit_all(); refreshViews(); } });
+  document.getElementById("btn-out").onclick = () => wasm?.zoom_at(vpW / 2, vpH / 2, .8);
+  document.getElementById("btn-in").onclick = () => wasm?.zoom_at(vpW / 2, vpH / 2, 1.25);
 
   function selectPreset(p) {
     if (!wasm) return;
@@ -541,6 +555,7 @@
     btnPreset1.classList.toggle("active", p === 1);
     wasm.load_preset(p);
     refreshViews();
+    if (p === 0) frameBoard();
   }
   btnPreset0.addEventListener("click", () => selectPreset(0));
   btnPreset1.addEventListener("click", () => selectPreset(1));
@@ -582,6 +597,7 @@
   window.addEventListener("resize", resize);
 
   async function boot() {
+    await StudioUI.loadFonts();
     resize();
     const res = await fetch("canvas_pro.wasm");
     const bytes = await res.arrayBuffer();
@@ -590,13 +606,14 @@
     wasm = instance.exports;
     wasm.init_canvas(vpW, vpH);
     refreshViews();
+    frameBoard();
     elBadge.textContent = `${kb} KB · 0 imports`;
     requestAnimationFrame(frame);
   }
 
   boot().catch((err) => {
     elBadge.textContent = "wasm error";
-    elBadge.style.color = "#fb7185";
+    elBadge.style.color = p.fault;
     console.error(err);
   });
 })();

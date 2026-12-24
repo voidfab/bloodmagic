@@ -21,7 +21,7 @@ struct PatchBayUniforms {
 
     bus_level: f32,
     dragging: f32,
-    drag_cable: f32,
+    panel_edges: f32, // 0 = classic, 1 = square, 2 = chamfered, 3 = rounded
     carrier_hz: f32,
 };
 
@@ -122,6 +122,68 @@ fn bmpb_light_rgb(warmth: f32) -> vec3<f32> {
     return mix(cool_day, warm_tung, bmpb_clamp01(warmth));
 }
 
+// Industrial surfaces share the controls' display-referred sRGB palette.
+const BED = vec3f(5, 6, 7) / 255.0;
+const FACE = vec3f(14, 16, 18) / 255.0;
+const RAISED = vec3f(27, 30, 33) / 255.0;
+const RULE = vec3f(48, 53, 57) / 255.0;
+const EDGE = vec3f(104, 113, 117) / 255.0;
+const INK = vec3f(243, 242, 235) / 255.0;
+const SIGNAL = vec3f(255, 113, 61) / 255.0;
+const OK = vec3f(155, 216, 178) / 255.0;
+const FAULT = vec3f(255, 129, 118) / 255.0;
+const INFO = vec3f(156, 203, 219) / 255.0;
+
+fn jacket(style: u32) -> vec3f {
+    if (style == 1u) { return FAULT; }
+    if (style == 2u) { return SIGNAL; }
+    if (style == 3u) { return INFO; }
+    if (style == 4u) { return vec3f(246, 203, 115) / 255.0; }
+    return vec3f(197, 203, 203) / 255.0;
+}
+
+fn panelDistance(p: vec2f, extent: vec2f) -> f32 {
+    let delta = abs(p) - extent;
+    let side = max(delta.x, delta.y);
+    if (u.panel_edges == 2.0) {
+        return max(side, (abs(p.x - p.y) - extent.x - extent.y + 8.0) * 0.70710678);
+    }
+    if (u.panel_edges == 3.0) { return bmpb_sd_round_box(p, extent, 10.0); }
+    return side;
+}
+
+fn matrixPlate(p: vec2f, ov: f32) -> vec3f {
+    if (p.y < 108.0) {
+        if (p.y >= 107.0) { return RULE; }
+        if (p.y > 25.0 && p.y < 80.0 && (i32(p.x) == 303 || i32(p.x) == 469 || i32(p.x) == 639)) {
+            return RULE;
+        }
+        let d = panelDistance(p - vec2f(1058, 54), vec2f(198, 36));
+        if (d >= 0.0) { return FACE; }
+        if (d > -1.0) { return RULE; }
+        // Interpolate Blood's scope samples in screen space. Correct for line
+        // slope so steep and horizontal parts have the same apparent weight.
+        let uv = (p - vec2f(860, 18)) / vec2f(396, 72);
+        let grid = abs(fract(uv * vec2f(12, 4) + vec2f(0.5)) - vec2f(0.5));
+        let hair = 1.0 - smoothstep(0.0, 1.0, min(grid.x * 33.0, grid.y * 18.0));
+        let idx = clamp(uv.x, 0.0, 1.0) * f32(BMPB_SCOPE_SAMPLES - 1u);
+        let i = min(u32(idx), BMPB_SCOPE_SAMPLES - 2u);
+        let sampleY = mix(scope[i], scope[i + 1u], fract(idx)) * 29.0;
+        let slope = (scope[i + 1u] - scope[i]) * 29.0 * f32(BMPB_SCOPE_SAMPLES - 1u) / 396.0;
+        let beam = abs(p.y - 54.0 + sampleY) * inverseSqrt(1.0 + slope * slope);
+        return mix(mix(BED, RULE, hair * 0.75), mix(OK, FAULT, ov), 1.0 - smoothstep(0.35, 1.35, beam));
+    }
+    let cx = select(select(1102.0, 640.0, p.x < 937.0), 178.0, p.x < 343.0);
+    let halfWidth = select(158.0, 290.0, cx == 640.0);
+    let q = p - vec2f(cx, 343);
+    let d = panelDistance(q, vec2f(halfWidth, 223));
+    if (d >= 0.0) { return BED; }
+    if (d > -1.0) { return mix(FACE, RULE, 0.6); }
+    if (p.y < 150.0) { return select(FACE + vec3f(0.024), BED, p.y > 149.0); }
+    let grain = bmpb_hash21(floor(p * vec2f(0.145, 2.0))) - 0.5;
+    return FACE + vec3f(0.008 * (1.0 - q.y / 223.0) + 0.012 * grain);
+}
+
 fn bmpb_accent_rgb(accent_id: u32) -> vec3<f32> {
     if (accent_id == 0u) { return vec3<f32>(1.00, 0.62, 0.16); }
     if (accent_id == 1u) { return vec3<f32>(0.18, 0.94, 0.54); }
@@ -182,6 +244,10 @@ fn bmpb_pbr(
     diff += kd * albedo * vec3<f32>(0.14, 0.16, 0.20) * max(dot(N, L2), 0.0);
     let R = reflect(-V, N);
     let env = bmpb_env(R, rough, warmth) * F * mix(0.28, 1.02, metallic);
+    if (u.panel_edges > 0.0) {
+        let light = diff + F * spec * ndl * lcol + env;
+        return vec3f(0.025) + 1.35 * light / (vec3f(1.0) + light);
+    }
     return diff + F * spec * ndl * lcol * 1.45 + env;
 }
 
@@ -396,6 +462,27 @@ fn bmpb_shade_jack(
     let L = bmpb_light_dir(p, light_pos);
     let V = vec3<f32>(0.0, 0.0, 1.0);
     var col = bg;
+    if (u.panel_edges > 0.0) {
+        let accents = array<vec3f, 4>(SIGNAL, OK, INFO, FAULT);
+        let live = mix(accents[min(u32(j.accent_id + 0.5), 3u)], FAULT, saturate(overload_level));
+        let d = bmpb_sd_hex(q, 15.0);
+        let shadow = bmpb_sd_hex(q + L.xy * 4.0, 16.0);
+        col *= 0.54 + 0.46 * smoothstep(0.0, 4.0, shadow);
+        let rn = q / max(r, 0.001);
+        if (d < 1.0) {
+            let grad = vec2f(bmpb_sd_hex(q + vec2f(1, 0), 15.0), bmpb_sd_hex(q + vec2f(0, 1), 15.0)) - vec2f(d);
+            let N = normalize(vec3f(grad * smoothstep(-3.0, -0.8, d), 0.88));
+            let steel = bmpb_pbr(N, V, L, EDGE, 0.85, 0.32, warmth) + RULE * (0.60 + 0.15 * bmpb_hash21(p));
+            col = mix(col, steel, 1.0 - smoothstep(-0.6, 0.6, d));
+            let ring = EDGE * (0.78 - 0.46 * dot(rn, L.xy) + 0.15 * cos(r * 5.0));
+            col = mix(col, ring, 1.0 - smoothstep(10.6, 11.9, r));
+            col = mix(col, BED + vec3f(0.016 * max(0.0, -rn.y)), 1.0 - smoothstep(7.6, 8.8, r));
+        }
+        let led = max(abs(q.x - 22.0), abs(q.y + 16.0)) - 2.55;
+        col = mix(col, mix(RULE, live, j.plugged * saturate(0.56 + 0.44 * j.led_level)), 1.0 - smoothstep(-0.5, 0.5, led));
+        if (hovered) { col = mix(col, SIGNAL, 1.0 - smoothstep(0.58, 1.5, abs(r - 20.0))); }
+        return col;
+    }
 
     // 1) Riveted anodized label plate above jack (cy - 34)
     let lq = q - vec2<f32>(0.0, -34.0);
@@ -586,6 +673,10 @@ fn bmpb_shade_plug(
         ));
         let brass = mix(vec3<f32>(0.86, 0.68, 0.32), vec3<f32>(0.62, 0.45, 0.19), knurl_band * (0.28 - 0.22 * k_pat));
         var bcol = bmpb_pbr(N_br, V, L, brass, 0.95, 0.18 + 0.12 * knurl_band, warmth);
+        if (u.panel_edges > 0.0) {
+            let sleeve = mix(RULE, EDGE, 0.72 - 0.26 * knurl);
+            bcol = bmpb_pbr(N_br, V, L, sleeve, 0.90, 0.26, warmth) + RULE * 0.34;
+        }
 
         let ring_m = smoothstep(7.3, 6.8, r) * smoothstep(4.8, 5.4, r);
         if (ring_m > 0.001) {
@@ -597,13 +688,16 @@ fn bmpb_shade_plug(
             var rcol = bmpb_pbr(N_br, V, L, ring_rgb, 0.35, 0.32, warmth);
             let p_rgb = select(vec3<f32>(1.0, 0.72, 0.26), vec3<f32>(1.0, 0.24, 0.18), overload_level > 0.4);
             rcol += p_rgb * pulse_glow * 0.45;
+            if (u.panel_edges > 0.0) {
+                rcol = mix(jacket(style_id), FAULT, saturate(overload_level)) * (0.82 + 0.18 * saturate(pulse_glow));
+            }
             bcol = mix(bcol, rcol, ring_m);
         }
 
         let cap_m = smoothstep(5.2, 4.4, r);
         if (cap_m > 0.001) {
             let N_cap = normalize(vec3<f32>(-rn.x * 0.28 * (r / 5.0), -rn.y * 0.28 * (r / 5.0), 0.96));
-            let cap_c = bmpb_pbr(N_cap, V, L, vec3<f32>(0.92, 0.76, 0.40), 0.96, 0.14, warmth);
+            let cap_c = bmpb_pbr(N_cap, V, L, select(vec3f(0.92, 0.76, 0.40), RAISED, u.panel_edges > 0.0), 0.96, 0.14, warmth);
             bcol = mix(bcol, cap_c, cap_m);
         }
 
@@ -695,7 +789,7 @@ fn bmpb_eval_cable_shadow(
     }
 
     let L = bmpb_light_dir(p, light_pos);
-    let sh_dir = -L.xy / max(L.z, 0.42);
+    let sh_dir = select(-L.xy / max(L.z, 0.42), -L.xy * 0.48 / max(L.z, 0.65), u.panel_edges > 0.0);
 
     var max_sh: f32 = 0.0;
     for (var s: u32 = 0u; s < BMPB_NODES_PER_CABLE - 1u; s = s + 1u) {
@@ -759,7 +853,7 @@ fn bmpb_shade_cable_body(
     pulse_rgb = mix(pulse_rgb, vec3<f32>(1.00, 0.18, 0.14), bmpb_clamp01(c.overload));
 
     let aura_fall = exp(-max(d_edge, 0.0) * 0.24);
-    col += pulse_rgb * aura_fall * (pulse_env * 0.28 + ov_arc * 0.48);
+    if (u.panel_edges == 0.0) { col += pulse_rgb * aura_fall * (pulse_env * 0.28 + ov_arc * 0.48); }
 
     let mask = smoothstep(0.85, -0.75, d_edge);
     if (mask <= 0.001) { return col; }
@@ -818,6 +912,13 @@ fn bmpb_shade_cable_body(
         rough = 0.44;
         bump_amp = 0.24;
     }
+    let shell = mix(jacket(style_id), FAULT, saturate(c.overload) * 0.22);
+    if (u.panel_edges > 0.0) {
+        albedo = shell * (0.48 + 0.09 * weave_h);
+        metallic = 0.13;
+        rough = 0.50;
+        bump_amp = 0.14;
+    }
 
     let N_cyl = normalize(vec3<f32>(perp.x * cu, perp.y * cu, nz));
     let N = normalize(N_cyl + vec3<f32>(
@@ -835,6 +936,13 @@ fn bmpb_shade_cable_body(
     let th = dot(T3, H);
     let aniso = pow(max(0.0, 1.0 - th * th), mix(14.0, 32.0, 1.0 - rough));
     let ndl = max(dot(N_cyl, L), 0.0);
+    if (u.panel_edges > 0.0) {
+        let phase = fract(hit.arc_s * (1.1 + c.pulse_speed * 0.55) - c.pulse_phase * 0.44);
+        let pulse = saturate(c.signal_amp) * (1.0 - smoothstep(0.018, 0.105, abs(phase - 0.5)));
+        cable_col += shell * (0.33 + 0.045 * weave_h) + INK * aniso * ndl * 0.13;
+        cable_col *= 1.0 - 0.45 * smoothstep(0.42, 1.0, abs(cu));
+        return mix(col, mix(cable_col, INK, exp(-cu * cu * 2.3) * pulse), mask * plug_clear);
+    }
     let aniso_tint = mix(vec3<f32>(1.0), albedo * 1.4 + vec3<f32>(0.25), metallic);
     cable_col += aniso_tint * bmpb_light_rgb(warmth) * aniso * ndl * (0.28 + 0.36 * metallic);
 
@@ -867,28 +975,34 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let L = bmpb_light_dir(p, light_pos);
     let V = vec3<f32>(0.0, 0.0, 1.0);
 
-    // 1. Brushed-bronze 1968 Meridian chassis faceplate
-    let brush = (bmpb_noise2(vec2<f32>(p.x * 0.038, p.y * 1.25)) - 0.5) * 0.020;
-    let grain = (bmpb_noise2(p * 0.55) - 0.5) * 0.012;
-    let N_bg = normalize(vec3<f32>(grain * 1.1, brush * 2.2, 1.0));
-    let bg_alb = mix(vec3<f32>(0.056, 0.049, 0.042), vec3<f32>(0.092, 0.036, 0.030), ov * 0.72)
-               + vec3<f32>(brush * 0.42 + grain * 0.22);
-    var col = bmpb_pbr(N_bg, V, L, bg_alb, 0.74, 0.40, warmth);
+    let industrial = u.panel_edges > 0.0;
+    var col: vec3f;
+    if (industrial) {
+        col = matrixPlate(p, ov);
+    } else {
+        // 1. Brushed-bronze 1968 Meridian chassis faceplate
+        let brush = (bmpb_noise2(vec2<f32>(p.x * 0.038, p.y * 1.25)) - 0.5) * 0.020;
+        let grain = (bmpb_noise2(p * 0.55) - 0.5) * 0.012;
+        let N_bg = normalize(vec3<f32>(grain * 1.1, brush * 2.2, 1.0));
+        let bg_alb = mix(vec3<f32>(0.056, 0.049, 0.042), vec3<f32>(0.092, 0.036, 0.030), ov * 0.72)
+                   + vec3<f32>(brush * 0.42 + grain * 0.22);
+        col = bmpb_pbr(N_bg, V, L, bg_alb, 0.74, 0.40, warmth);
 
-    // Subtle chassis outer bezel border
-    let frame_d = bmpb_sd_round_box(p - vec2<f32>(u.width * 0.5, u.height * 0.5), vec2<f32>(u.width * 0.5 - 8.0, u.height * 0.5 - 8.0), 6.0);
-    let frame_rim = exp(-abs(frame_d) * 1.2);
-    col += mix(vec3<f32>(0.54, 0.44, 0.28), vec3<f32>(0.85, 0.26, 0.18), ov) * frame_rim * 0.42;
+        // Subtle chassis outer bezel border
+        let frame_d = bmpb_sd_round_box(p - vec2<f32>(u.width * 0.5, u.height * 0.5), vec2<f32>(u.width * 0.5 - 8.0, u.height * 0.5 - 8.0), 6.0);
+        let frame_rim = exp(-abs(frame_d) * 1.2);
+        col += mix(vec3<f32>(0.54, 0.44, 0.28), vec3<f32>(0.85, 0.26, 0.18), ov) * frame_rim * 0.42;
 
-    // 2. Top header bar chassis + VFD readout window + Live CRT Oscilloscope
-    col = bmpb_shade_bay_panel(col, p, 20.0, 12.0, 1240.0, 96.0, ov, L, V, warmth);
-    col = bmpb_shade_vfd_window(col, p, warmth);
-    col = bmpb_shade_crt_scope(col, p, L, V, warmth);
+        // 2. Top header bar chassis + VFD readout window + Live CRT Oscilloscope
+        col = bmpb_shade_bay_panel(col, p, 20.0, 12.0, 1240.0, 96.0, ov, L, V, warmth);
+        col = bmpb_shade_vfd_window(col, p, warmth);
+        col = bmpb_shade_crt_scope(col, p, L, V, warmth);
 
-    // 3. Three riveted modular bays
-    col = bmpb_shade_bay_panel(col, p, 20.0, 120.0, 316.0, 446.0, ov, L, V, warmth);
-    col = bmpb_shade_bay_panel(col, p, 350.0, 120.0, 580.0, 446.0, ov, L, V, warmth);
-    col = bmpb_shade_bay_panel(col, p, 944.0, 120.0, 316.0, 446.0, ov, L, V, warmth);
+        // 3. Three riveted modular bays
+        col = bmpb_shade_bay_panel(col, p, 20.0, 120.0, 316.0, 446.0, ov, L, V, warmth);
+        col = bmpb_shade_bay_panel(col, p, 350.0, 120.0, 580.0, 446.0, ov, L, V, warmth);
+        col = bmpb_shade_bay_panel(col, p, 944.0, 120.0, 316.0, 446.0, ov, L, V, warmth);
+    }
 
     // 4. 24 Machined Hexagonal Brass TRS Jacks + Jewel LEDs
     let n_jacks = min(u32(u.jack_count + 0.5), BMPB_MAX_JACKS);
@@ -899,7 +1013,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     // 5. Crisp silkscreen/engraved labels & VFD text BEFORE cables so cables & shadows pass OVER labels!
     let lbl = textureSampleLevel(label_tex, label_samp, in.uv, 0.0);
-    if (lbl.a > 0.004) {
+    if (!industrial && lbl.a > 0.004) {
         let lbl_lin = pow(max(lbl.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
         // Emissive VFD/scope labels glow brightly; silkscreen metal text picks up subtle tungsten light
         let is_emissive = select(0.0, 1.0, p.y < 106.0 && p.x > 490.0);
@@ -908,7 +1022,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let n_cables = min(u32(u.cable_count + 0.5), BMPB_MAX_CABLES);
-    let cable_r: f32 = 5.4;
+    let cable_r = select(5.4, 3.7, industrial);
 
     // 6. Pass 1: Soft projected cable drop-shadows onto faceplate, labels & sockets
     var sh_acc: f32 = 0.0;
@@ -916,7 +1030,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let sh = bmpb_eval_cable_shadow(p, cables[c], c * BMPB_NODES_PER_CABLE, cable_r, light_pos);
         sh_acc = max(sh_acc, sh);
     }
-    col *= (1.0 - sh_acc);
+    col *= (1.0 - sh_acc * select(1.0, 0.66, industrial));
 
     // 7. Pass 2: Knurled brass 1/4" plugs seated in jacks (or lifted under cursor!)
     for (var c: u32 = 0u; c < n_cables; c = c + 1u) {
@@ -935,7 +1049,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     for (var c: u32 = 0u; c < n_cables; c = c + 1u) {
         col = bmpb_shade_cable_body(col, p, cables[c], c * BMPB_NODES_PER_CABLE, cable_r, u.time_s, light_pos, warmth);
     }
-
+    if (industrial) {
+        return vec4f(mix(saturate(col), lbl.rgb, lbl.a), 1.0);
+    }
     // Subtle overload crimson border vignette pulse
     if (ov > 0.05) {
         let edge_d = length((in.uv - vec2<f32>(0.5)) * vec2<f32>(1.5, 1.7));

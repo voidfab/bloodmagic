@@ -7,7 +7,7 @@ use bloodmagic_gpui::{
 use image::{ImageBuffer, Rgba, RgbaImage};
 
 use crate::theme::{
-    format_telemetry_pill, HostPalette, HostThemeId, CHROME_PAD, HEADER_HEIGHT, PANE_GAP,
+    format_telemetry, HostPalette, HostThemeId, CHROME_PAD, HEADER_HEIGHT, PANE_GAP,
     STATUS_HEIGHT, TOOLBAR_HEIGHT,
 };
 
@@ -41,7 +41,7 @@ fn luma_stddev(rgba: &[u8]) -> f64 {
     let mut sum = 0.0f64;
     let mut sum_sq = 0.0f64;
     let mut count = 0u64;
-    for px in rgba.chunks_exact(4).step_by(4) {
+    for px in rgba.chunks(4).step_by(4) {
         let luma = 0.299 * f64::from(px[0]) + 0.587 * f64::from(px[1]) + 0.114 * f64::from(px[2]);
         sum += luma;
         sum_sq += luma * luma;
@@ -218,135 +218,6 @@ fn fill_rect(img: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, color: [u8; 4]
     }
 }
 
-fn rounded_rect_sdf(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
-    let cx = x + w * 0.5;
-    let cy = y + h * 0.5;
-    let qx = (px - cx).abs() - (w * 0.5 - r);
-    let qy = (py - cy).abs() - (h * 0.5 - r);
-    let ox = qx.max(0.0);
-    let oy = qy.max(0.0);
-    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_rounded_box(
-    img: &mut RgbaImage,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    radius: f32,
-    fill: [u8; 4],
-    border: Option<(f32, [u8; 4])>,
-) {
-    let x0 = (x - 2).max(0) as u32;
-    let y0 = (y - 2).max(0) as u32;
-    let x1 = (x + w + 2).min(img.width() as i32).max(0) as u32;
-    let y1 = (y + h + 2).min(img.height() as i32).max(0) as u32;
-    let stride = img.width() as usize * 4;
-    let buf: &mut [u8] = img.as_mut();
-    for py in y0..y1 {
-        let fy = py as f32 + 0.5;
-        let row = py as usize * stride;
-        for px in x0..x1 {
-            let fx = px as f32 + 0.5;
-            let d = rounded_rect_sdf(fx, fy, x as f32, y as f32, w as f32, h as f32, radius);
-            if d > 1.0 {
-                continue;
-            }
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            let off = row + px as usize * 4;
-            if fill[3] > 0 && cov > 0.0 {
-                let c = [fill[0], fill[1], fill[2], ((fill[3] as f32) * cov) as u8];
-                blend_px(&mut buf[off..off + 4], c);
-            }
-            if let Some((bw, bc)) = border {
-                let bd = (d + bw * 0.5).abs() - bw * 0.5;
-                let bcov = (0.5 - bd).clamp(0.0, 1.0);
-                if bcov > 0.0 {
-                    let c = [bc[0], bc[1], bc[2], ((bc[3] as f32) * bcov) as u8];
-                    blend_px(&mut buf[off..off + 4], c);
-                }
-            }
-        }
-    }
-}
-
-fn draw_circle(img: &mut RgbaImage, cx: f32, cy: f32, r: f32, color: [u8; 4]) {
-    let x0 = (cx - r - 2.0).floor().max(0.0) as u32;
-    let y0 = (cy - r - 2.0).floor().max(0.0) as u32;
-    let x1 = (cx + r + 2.0).ceil().min(img.width() as f32) as u32;
-    let y1 = (cy + r + 2.0).ceil().min(img.height() as f32) as u32;
-    let stride = img.width() as usize * 4;
-    let buf: &mut [u8] = img.as_mut();
-    for py in y0..y1 {
-        let dy = py as f32 + 0.5 - cy;
-        let row = py as usize * stride;
-        for px in x0..x1 {
-            let dx = px as f32 + 0.5 - cx;
-            let d = (dx * dx + dy * dy).sqrt() - r;
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                let off = row + px as usize * 4;
-                let c = [color[0], color[1], color[2], ((color[3] as f32) * cov) as u8];
-                blend_px(&mut buf[off..off + 4], c);
-            }
-        }
-    }
-}
-
-fn blit_rgba_rounded(
-    dst: &mut RgbaImage,
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-    dx: i32,
-    dy: i32,
-    radius: f32,
-) {
-    let dw = dst.width() as i32;
-    let dh = dst.height() as i32;
-    let dst_buf: &mut [u8] = dst.as_mut();
-    for sy in 0..src_h as i32 {
-        let py = dy + sy;
-        if py < 0 || py >= dh {
-            continue;
-        }
-        let fy = py as f32 + 0.5;
-        let srow = sy as usize * src_w as usize * 4;
-        let drow = py as usize * dw as usize * 4;
-        for sx in 0..src_w as i32 {
-            let px = dx + sx;
-            if px < 0 || px >= dw {
-                continue;
-            }
-            let fx = px as f32 + 0.5;
-            let d = rounded_rect_sdf(
-                fx,
-                fy,
-                dx as f32,
-                dy as f32,
-                src_w as f32,
-                src_h as f32,
-                radius,
-            );
-            if d > 1.0 {
-                continue;
-            }
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            let soff = srow + sx as usize * 4;
-            let doff = drow + px as usize * 4;
-            let c = [
-                src[soff],
-                src[soff + 1],
-                src[soff + 2],
-                ((src[soff + 3] as f32) * cov) as u8,
-            ];
-            blend_px(&mut dst_buf[doff..doff + 4], c);
-        }
-    }
-}
-
 #[cfg(target_os = "macos")]
 mod text {
     use core_foundation::attributed_string::CFMutableAttributedString;
@@ -357,7 +228,7 @@ mod text {
     use core_graphics::color_space::CGColorSpace;
     use core_graphics::context::CGContext;
     use core_graphics::geometry::CGAffineTransform;
-    use core_text::font::new_from_name;
+    use core_text::font::{new_from_buffer, new_from_name, CTFont};
     use core_text::line::CTLine;
     use core_text::string_attributes::{
         kCTFontAttributeName, kCTForegroundColorFromContextAttributeName,
@@ -367,6 +238,7 @@ mod text {
     pub struct TextSurface {
         ctx: CGContext,
         width: usize,
+        fonts: Vec<(&'static str, CTFont)>,
         height: usize,
     }
 
@@ -388,15 +260,23 @@ mod text {
             ctx.set_text_matrix(&CGAffineTransform::new(1.0, 0.0, 0.0, 1.0, 0.0, 0.0));
             Self {
                 ctx,
+                fonts: [
+                    (super::FONT_BOLD, crate::theme::FONT_HEADING),
+                    (super::FONT_UI, crate::theme::FONT_INTERFACE),
+                    (super::FONT_MONO, crate::theme::FONT_READOUT),
+                ]
+                .into_iter()
+                .filter_map(|(name, bytes)| new_from_buffer(bytes).ok().map(|face| (name, face)))
+                .collect(),
                 width: width as usize,
                 height: height as usize,
             }
         }
 
         fn make_line(&self, text: &str, font_name: &str, size_px: f64) -> CTLine {
-            let font = new_from_name(font_name, size_px)
-                .or_else(|_| new_from_name("HelveticaNeue", size_px))
-                .expect("system font");
+            let font = self.fonts.iter().find(|(name, _)| *name == font_name)
+                .map(|(_, font)| font.clone_with_font_size(size_px))
+                .unwrap_or_else(|| new_from_name("HelveticaNeue", size_px).expect("system font"));
             let cf_str = CFString::new(text);
             let mut attr = CFMutableAttributedString::new();
             attr.replace_str(&cf_str, CFRange::init(0, 0));
@@ -478,12 +358,12 @@ mod text {
     }
 }
 
-const FONT_UI: &str = "HelveticaNeue-Medium";
-const FONT_BOLD: &str = "HelveticaNeue-Bold";
-const FONT_MONO: &str = "Menlo-Regular";
+const FONT_UI: &str = "Inter";
+const FONT_BOLD: &str = "IBM Plex Sans Condensed";
+const FONT_MONO: &str = "JetBrains Mono";
 
 pub fn generate_proof_png(out_path: &Path) -> Result<Vec<WidgetProofCapture>, String> {
-    let active_theme = HostThemeId::Obsidian;
+    let active_theme = HostThemeId::Industrial;
     let pal = active_theme.palette();
     let s = SCALE as i32;
 
@@ -508,24 +388,25 @@ pub fn generate_proof_png(out_path: &Path) -> Result<Vec<WidgetProofCapture>, St
     let y1 = body_y + row_h + gap;
     let y2 = body_y + (row_h + gap) * 2;
 
-    let inner_inset = 2 * s;
+    let inner_inset = 1;
+    let caption = 21 * s;
     let pane_specs = [
-        (WidgetKind::Charts, HostThemeId::Obsidian, pad, y0, w3, row_h, true),
-        (WidgetKind::NodeGraph, HostThemeId::Obsidian, pad + w3 + gap, y0, w3, row_h, false),
-        (WidgetKind::Optics, HostThemeId::Phosphor, pad + (w3 + gap) * 2, y0, w3_r, row_h, false),
-        (WidgetKind::Dock, HostThemeId::Paper, pad, y1, w3, row_h, false),
-        (WidgetKind::Timeline, HostThemeId::Obsidian, pad + w3 + gap, y1, w3, row_h, false),
-        (WidgetKind::DevTools, HostThemeId::Obsidian, pad + (w3 + gap) * 2, y1, w3_r, row_h, false),
-        (WidgetKind::CanvasPro, HostThemeId::Obsidian, pad, y2, w4, row_h_last, false),
-        (WidgetKind::Markdown, HostThemeId::Paper, pad + w4 + gap, y2, w4, row_h_last, false),
-        (WidgetKind::Tree, HostThemeId::Obsidian, pad + (w4 + gap) * 2, y2, w4, row_h_last, false),
-        (WidgetKind::EffectsSummary, HostThemeId::Phosphor, pad + (w4 + gap) * 3, y2, w4_r, row_h_last, false),
+        (WidgetKind::Charts, active_theme, pad, y0, w3, row_h, true),
+        (WidgetKind::NodeGraph, active_theme, pad + w3 + gap, y0, w3, row_h, false),
+        (WidgetKind::Optics, active_theme, pad + (w3 + gap) * 2, y0, w3_r, row_h, false),
+        (WidgetKind::Dock, active_theme, pad, y1, w3, row_h, false),
+        (WidgetKind::Timeline, active_theme, pad + w3 + gap, y1, w3, row_h, false),
+        (WidgetKind::DevTools, active_theme, pad + (w3 + gap) * 2, y1, w3_r, row_h, false),
+        (WidgetKind::CanvasPro, active_theme, pad, y2, w4, row_h_last, false),
+        (WidgetKind::Markdown, active_theme, pad + w4 + gap, y2, w4, row_h_last, false),
+        (WidgetKind::Tree, active_theme, pad + (w4 + gap) * 2, y2, w4, row_h_last, false),
+        (WidgetKind::EffectsSummary, active_theme, pad + (w4 + gap) * 3, y2, w4_r, row_h_last, false),
     ];
 
     let mut captures = Vec::with_capacity(WidgetKind::ALL.len());
     for (kind, th, _, _, pw, ph, _) in pane_specs {
         let cap_w = (pw - inner_inset * 2) as u32;
-        let cap_h = (ph - inner_inset * 2) as u32;
+        let cap_h = (ph - caption - inner_inset * 2) as u32;
         captures.push(capture_widget(kind, th, cap_w, cap_h)?);
     }
 
@@ -535,10 +416,7 @@ pub fn generate_proof_png(out_path: &Path) -> Result<Vec<WidgetProofCapture>, St
 
     let chrome = HostPalette::rgba_u8(pal.bg_chrome, 255);
     let panel = HostPalette::rgba_u8(pal.bg_panel, 255);
-    let pill = HostPalette::rgba_u8(pal.bg_pill, 255);
-    let active_bg = HostPalette::rgba_u8(pal.bg_active, 255);
     let border = HostPalette::rgba_u8(pal.border, 255);
-    let border_act = HostPalette::rgba_u8(pal.border_active, 255);
     let fg = HostPalette::rgba_u8(pal.text_primary, 255);
     let muted = HostPalette::rgba_u8(pal.text_muted, 255);
     let accent = HostPalette::rgba_u8(pal.accent, 255);
@@ -547,60 +425,34 @@ pub fn generate_proof_png(out_path: &Path) -> Result<Vec<WidgetProofCapture>, St
     // Header bar
     fill_rect(&mut canvas, 0, 0, PROOF_W as i32, header_h, chrome);
     fill_rect(&mut canvas, 0, header_h - 2, PROOF_W as i32, 2, border);
-
-    for (i, hex) in [0xFF5F57u32, 0xFEBC2E, 0x28C840].into_iter().enumerate() {
-        draw_circle(
-            &mut canvas,
-            (pad + 14 + i as i32 * 40) as f32,
-            header_h as f32 * 0.5,
-            11.0,
-            HostPalette::rgba_u8(hex, 235),
-        );
+    // Two strokes echo the native studio mark.
+    for y in 0..32 {
+        let x = pad + (31 - y) * 2 / 5;
+        fill_rect(&mut canvas, x, header_h / 2 - 16 + y, 10, 1, fg);
+        fill_rect(&mut canvas, x + 16, header_h / 2 - 16 + y, 10, 1, fg);
     }
-
-    let title_x = (pad + 142) as f64;
-    overlay.draw("BloodMagic Host", title_x, 62.0, FONT_BOLD, 34.0, fg);
-    let subtitle = format!(
-        "GPUI 0.2  ·  bm_cabi v{}  ·  10 Metal Widgets  ·  bm_signals Bridge  ·  2560x1440 Retina",
-        abi_version()
-    );
-    overlay.draw(&subtitle, title_x + 295.0, 60.0, FONT_UI, 20.0, muted);
+    let title_x = (pad + 60) as f64;
+    let title = "BLOODMAGIC HOST";
+    overlay.draw(title, title_x, 58.0, FONT_BOLD, 34.0, fg);
+    let subtitle = format!("GPUI 0.2   /   C ABI v{}   /   10 METAL WIDGETS", abi_version());
+    let sub_x = title_x + overlay.measure(title, FONT_BOLD, 34.0) + 40.0;
+    overlay.draw(&subtitle, sub_x, 54.0, FONT_MONO, 18.0, muted);
 
     let total_avg_us: f64 = captures.iter().map(|c| c.avg_us).sum::<f64>() / captures.len() as f64;
     let hero = &captures[0];
-    let pill_text = format_telemetry_pill(
+    let telemetry_text = format_telemetry(
         total_avg_us.round() as u32,
         captures.iter().map(|c| c.max_allocs).sum(),
         hero.iosurface_id,
         SCALE,
     );
-    let pill_tw = overlay.measure(&pill_text, FONT_MONO, 21.0);
-    let pill_w = pill_tw as i32 + 76;
-    let pill_h = 52;
-    let pill_x = PROOF_W as i32 - pad - pill_w;
-    let pill_y = (header_h - pill_h) / 2;
-    draw_rounded_box(
-        &mut canvas,
-        pill_x,
-        pill_y,
-        pill_w,
-        pill_h,
-        26.0,
-        pill,
-        Some((2.0, border)),
-    );
-    draw_circle(&mut canvas, (pill_x + 28) as f32, (pill_y + pill_h / 2) as f32, 8.0, ok);
-    overlay.draw(
-        &pill_text,
-        (pill_x + 48) as f64,
-        (pill_y + 33) as f64,
-        FONT_MONO,
-        21.0,
-        fg,
-    );
+    let telemetry_tw = overlay.measure(&telemetry_text, FONT_MONO, 21.0);
+    let telemetry_x = PROOF_W as f64 - pad as f64 - telemetry_tw;
+    fill_rect(&mut canvas, telemetry_x as i32 - 26, header_h / 2 - 5, 10, 10, ok);
+    overlay.draw(&telemetry_text, telemetry_x, 54.0, FONT_MONO, 21.0, fg);
 
-    // Toolbar: 5 widget tabs + 3 theme switcher pills
     fill_rect(&mut canvas, 0, header_h, PROOF_W as i32, toolbar_h, panel);
+    // Keep the selector strip in the same order as the live host.
     fill_rect(
         &mut canvas,
         0,
@@ -622,16 +474,9 @@ pub fn generate_proof_png(out_path: &Path) -> Result<Vec<WidgetProofCapture>, St
         let tw = overlay.measure(&label, FONT_UI, 18.0);
         let tab_w = tw as i32 + 34;
         let is_active = kind == WidgetKind::Charts;
-        draw_rounded_box(
-            &mut canvas,
-            tab_x,
-            tab_y,
-            tab_w,
-            tab_h,
-            10.0,
-            if is_active { active_bg } else { pill },
-            Some((2.0, if is_active { border_act } else { border })),
-        );
+        if is_active {
+            fill_rect(&mut canvas, tab_x, header_h + toolbar_h - 4, tab_w, 3, accent);
+        }
         overlay.draw(
             &label,
             (tab_x + 17) as f64,
@@ -647,107 +492,39 @@ pub fn generate_proof_png(out_path: &Path) -> Result<Vec<WidgetProofCapture>, St
     for th in HostThemeId::ALL.into_iter().rev() {
         let label = th.name();
         let tw = overlay.measure(label, FONT_UI, 21.0);
-        let btn_w = tw as i32 + 78;
+        let btn_w = tw as i32 + 32;
         rx -= btn_w;
         let is_active = th == active_theme;
-        draw_rounded_box(
-            &mut canvas,
-            rx,
-            tab_y,
-            btn_w,
-            tab_h,
-            12.0,
-            if is_active { active_bg } else { pill },
-            Some((2.0, if is_active { border_act } else { border })),
-        );
-        let swatch = HostPalette::rgba_u8(th.palette().accent, 255);
-        draw_circle(&mut canvas, (rx + 28) as f32, (tab_y + tab_h / 2) as f32, 9.0, swatch);
+        if is_active {
+            fill_rect(&mut canvas, rx, header_h + toolbar_h - 4, btn_w, 3, accent);
+        }
         overlay.draw(
-            label,
-            (rx + 48) as f64,
-            (tab_y + 33) as f64,
-            if is_active { FONT_BOLD } else { FONT_UI },
-            21.0,
-            if is_active { fg } else { muted },
+            label, (rx + 16) as f64, (tab_y + 32) as f64,
+            FONT_UI, 21.0, if is_active { fg } else { muted },
         );
         rx -= 12;
     }
-    let th_label = "Theme Sync:";
-    let th_lw = overlay.measure(th_label, FONT_UI, 20.0);
-    overlay.draw(
-        th_label,
-        (rx - th_lw as i32 - 8) as f64,
-        (tab_y + 33) as f64,
-        FONT_UI,
-        20.0,
-        muted,
-    );
+    if rx < tab_x { return Err("Host selectors overlap".to_string()); }
 
-    // 5 live Metal widget panes inside GPUI host cards
+    // Telemetry sits above each frame. Copy the entire live image verbatim.
     for (spec, cap) in pane_specs.into_iter().zip(captures.iter()) {
-        let (kind, th, px, py, pw, ph, is_hero) = spec;
-        let card_border = if is_hero {
-            HostPalette::rgba_u8(pal.border_active, 255)
-        } else {
-            HostPalette::rgba_u8(th.palette().border, 255)
+        let (kind, _, x, y, width, height, is_hero) = spec;
+        fill_rect(&mut canvas, x, y, width, height, border);
+        fill_rect(&mut canvas, x + 1, y + 1, width - 2, caption - 1, panel);
+        if is_hero { fill_rect(&mut canvas, x, y, 4, caption, accent); }
+        let label = match kind {
+            WidgetKind::CanvasPro => "CANVAS PRO".to_string(),
+            WidgetKind::EffectsSummary => "EFFECTS".to_string(),
+            _ => kind.name().to_uppercase(),
         };
-        draw_rounded_box(
-            &mut canvas,
-            px,
-            py,
-            pw,
-            ph,
-            18.0,
-            HostPalette::rgba_u8(th.palette().bg_panel, 255),
-            Some((if is_hero { 3.0 } else { 2.0 }, card_border)),
-        );
-        blit_rgba_rounded(
-            &mut canvas,
-            &cap.rgba,
-            cap.width,
-            cap.height,
-            px + inner_inset,
-            py + inner_inset,
-            14.0,
-        );
-
-        let badge = format!(
-            "{} · {:.0}us · {}a · #{} · sig={} (p={})",
-            kind.name(),
-            cap.avg_us,
-            cap.max_allocs,
-            cap.iosurface_id,
-            cap.derived_summary,
-            cap.param_scalar,
-        );
-        let bw = overlay.measure(&badge, FONT_MONO, 15.0) as i32 + 38;
-        let bh = 32;
-        let bx = px + 14;
-        let by = py + 14;
-        draw_rounded_box(
-            &mut canvas,
-            bx,
-            by,
-            bw,
-            bh,
-            8.0,
-            [11, 14, 20, 218],
-            Some((1.5, HostPalette::rgba_u8(th.palette().border_active, 195))),
-        );
-        draw_circle(
-            &mut canvas,
-            (bx + 16) as f32,
-            (by + bh / 2) as f32,
-            5.0,
-            HostPalette::rgba_u8(if cap.zero_copy { th.palette().ok } else { th.palette().accent }, 255),
-        );
-        overlay.draw(
-            &badge,
-            (bx + 28) as f64,
-            (by + 21) as f64,
-            FONT_MONO,
-            15.0,
-            [230, 237, 243, 255],
+        overlay.draw(&label, (x + 16) as f64, (y + 29) as f64, FONT_BOLD, 22.0, fg);
+        let timing = format!("{:.0} µs", cap.avg_us);
+        let timing_x = (x + width - 16) as f64 - overlay.measure(&timing, FONT_MONO, 17.0);
+        overlay.draw(&timing, timing_x, (y + 28) as f64, FONT_MONO, 17.0, muted);
+        let frame = ImageBuffer::<Rgba<u8>, _>::from_raw(cap.width, cap.height, cap.rgba.as_slice())
+            .ok_or_else(|| format!("Invalid {} frame length", kind.name()))?;
+        image::imageops::replace(
+            &mut canvas, &frame, i64::from(x + inner_inset), i64::from(y + caption + inner_inset),
         );
     }
 
@@ -758,7 +535,7 @@ pub fn generate_proof_png(out_path: &Path) -> Result<Vec<WidgetProofCapture>, St
     let total_events: usize = captures.iter().map(|c| c.signal_events).sum();
     let zc_count = captures.iter().filter(|c| c.zero_copy).count();
     let left_status = format!(
-        "bm_signals: hero[param={}, epoch={}, sel={}, derived={}]  ·  {} events drained",
+        "SIGNALS    PARAM {}    EPOCH {}    SEL {}    SUM {}    /    {} EVENTS",
         hero.param_scalar, hero.dirty_epoch, hero.selected_index, hero.derived_summary, total_events
     );
     overlay.draw(
@@ -771,7 +548,7 @@ pub fn generate_proof_png(out_path: &Path) -> Result<Vec<WidgetProofCapture>, St
     );
 
     let right_status = format!(
-        "10/10 widgets · zero-copy {zc_count}/10 · 0 steady allocs · avg {total_avg_us:.1} us/widget"
+        "{} WIDGETS    {} IOSURFACES    /    MEAN {total_avg_us:.1} µs", captures.len(), zc_count
     );
     let rsw = overlay.measure(&right_status, FONT_MONO, 18.0);
     overlay.draw(

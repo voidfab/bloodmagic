@@ -14,7 +14,7 @@ struct FormControlUniforms {
     accent_b: vec4<f32>,
     ok_rgba: vec4<f32>,
     grade_cfg: vec4<f32>,
-    reserved: vec4<f32>,
+    reserved: vec4<f32>,    // z: edge_mode
 };
 
 @group(0) @binding(0) var<uniform> u: FormControlUniforms;
@@ -26,7 +26,20 @@ fn hash21(p_in: vec2<f32>) -> f32 {
     return fract(p.x * p.y);
 }
 
+// 0 and 1 preserve the original inputs. Positive modes use the industrial
+// material. 2 = square, 3 = opposing chamfers, 4 = rounded. Negative
+// modes change the silhouette only, retaining the classic material.
+fn industrial() -> bool { return u.reserved.z >= 2.0; }
+
 fn sd_box(p: vec2<f32>, b: vec2<f32>, r_in: f32) -> f32 {
+    let edge_mode = abs(u.reserved.z);
+    if (edge_mode >= 2.0 && edge_mode < 3.5) {
+        let q0 = abs(p) - b;
+        let edge = max(q0.x, q0.y);
+        if (edge_mode < 2.5) { return edge; }
+        let cut = min(max(0.0, r_in * 0.65), min(b.x, b.y) * 0.62);
+        return max(edge, (abs(p.x - p.y) - b.x - b.y + cut) * 0.70710678);
+    }
     let r = min(r_in, min(b.x, b.y) * 0.96);
     let q = abs(p) - max(b - vec2<f32>(r, r), vec2<f32>(0.0, 0.0));
     return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
@@ -51,7 +64,9 @@ fn oklch_to_rgb(l: f32, c: f32, h_rad: f32) -> vec3<f32> {
     let r = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
     let g = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
     let bl = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
-    return clamp(vec3<f32>(r, g, bl), vec3<f32>(0.0), vec3<f32>(1.0));
+    let linear = clamp(vec3<f32>(r, g, bl), vec3<f32>(0.0), vec3<f32>(1.0));
+    if (industrial()) { return linear_to_srgb(linear); }
+    return linear;
 }
 
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
@@ -71,7 +86,7 @@ fn eval_form_control(px: vec2<f32>) -> vec4<f32> {
     var col = mix(u.bg_top.rgb, u.bg_bot.rgb, clamp(uv.y * 0.9 + uv.x * 0.15, 0.0, 1.0));
     let g_step = 24.0 * scale;
     let gv = (fract(px / g_step) - vec2<f32>(0.5, 0.5)) * g_step;
-    col += vec3<f32>(0.36, 0.48, 0.68) * smoothstep(1.3 * scale, 0.3 * scale, length(gv)) * 0.08;
+    if (!industrial()) { col += vec3<f32>(0.36, 0.48, 0.68) * smoothstep(1.3 * scale, 0.3 * scale, length(gv)) * 0.08; }
 
     let card_c = u.card_rect.xy * res;
     let card_h = u.card_rect.zw * res;
@@ -81,14 +96,14 @@ fn eval_form_control(px: vec2<f32>) -> vec4<f32> {
     // Directional elevation shadow
     let d_sh = sd_box(rel - vec2<f32>(0.0, 14.0 * scale), card_h, 16.0 * scale);
     let sh = (1.0 - smoothstep(-6.0 * scale, 28.0 * scale, d_sh)) * 0.58 * smoothstep(-1.0, 1.5, d_card);
-    col *= (1.0 - sh);
+    if (!industrial()) { col *= (1.0 - sh); }
 
     let card_m = 1.0 - smoothstep(-aa, aa, d_card);
     if (card_m > 0.001) {
         var panel = u.card_bg.rgb;
         // Subtle top bevel glow
         let local_uv = rel / max(card_h, vec2<f32>(1.0, 1.0));
-        panel += u.accent_rgba.rgb * pow(clamp(1.0 - (local_uv.y * 0.5 + 0.5), 0.0, 1.0), 2.5) * 0.08;
+        if (!industrial()) { panel += u.accent_rgba.rgb * pow(clamp(1.0 - (local_uv.y * 0.5 + 0.5), 0.0, 1.0), 2.5) * 0.08; }
 
         let pad_x = card_h.x * 0.84;
         let col_left_w = pad_x * 0.92;
@@ -106,7 +121,7 @@ fn eval_form_control(px: vec2<f32>) -> vec4<f32> {
         let in_rim = 1.0 - smoothstep(0.0, 1.6 * scale, abs(d_in));
         let focus = clamp(u.input_cfg.x, 0.0, 1.0);
         let focus_halo = exp(-max(d_in, 0.0) / (7.0 * scale)) * focus * 0.42;
-        panel += u.accent_rgba.rgb * focus_halo;
+        if (!industrial()) { panel += u.accent_rgba.rgb * focus_halo; }
         panel = mix(panel, u.field_bg.rgb, in_m);
         panel = mix(panel, mix(u.border_rgba.rgb, u.accent_rgba.rgb, focus), in_rim * (0.55 + 0.45 * focus));
         // Input text glyph bars + blinking caret
@@ -124,12 +139,13 @@ fn eval_form_control(px: vec2<f32>) -> vec4<f32> {
         let lbl2 = sd_box(rel - (sc_c + vec2<f32>(-sc_w + 34.0 * scale, -18.0 * scale)), vec2<f32>(34.0 * scale, 2.8 * scale), 2.0 * scale);
         panel = mix(panel, vec3<f32>(0.62, 0.72, 0.88), (1.0 - smoothstep(-aa * 0.6, aa * 0.6, lbl2)) * 0.85);
         let val = clamp(u.scrubber_cfg.x, 0.05, 0.95);
-        let trk_d = sd_box(rel - sc_c, vec2<f32>(sc_w, 5.0 * scale), 5.0 * scale);
-        panel = mix(panel, u.field_bg.rgb * 1.25, 1.0 - smoothstep(-aa, aa, trk_d));
+        let track_half = select(5.0, 2.0, industrial()) * scale;
+        let trk_d = sd_box(rel - sc_c, vec2<f32>(sc_w, track_half), 5.0 * scale);
+        panel = mix(panel, select(u.field_bg.rgb * 1.25, u.border_rgba.rgb, industrial()), 1.0 - smoothstep(-aa, aa, trk_d));
         let fill_x = sc_c.x - sc_w + sc_w * val;
-        let fill_d = sd_box(rel - vec2<f32>(fill_x, sc_c.y), vec2<f32>(sc_w * val, 5.0 * scale), 5.0 * scale);
+        let fill_d = sd_box(rel - vec2<f32>(fill_x, sc_c.y), vec2<f32>(sc_w * val, track_half), 5.0 * scale);
         let sc_u = clamp((rel.x - (sc_c.x - sc_w)) / max(sc_w * 2.0, 1.0), 0.0, 1.0);
-        let fill_col = mix(u.accent_rgba.rgb, u.accent_b.rgb, sc_u);
+        let fill_col = select(mix(u.accent_rgba.rgb, u.accent_b.rgb, sc_u), vec3<f32>(0.77, 0.80, 0.80), industrial());
         panel = mix(panel, fill_col, 1.0 - smoothstep(-aa, aa, fill_d));
         // Scale ticks under scrubber
         for (var k: i32 = 0; k < 9; k = k + 1) {
@@ -140,11 +156,16 @@ fn eval_form_control(px: vec2<f32>) -> vec4<f32> {
         }
         // Thumb knob
         let thumb_p = vec2<f32>(sc_c.x - sc_w + sc_w * 2.0 * val, sc_c.y);
-        let th_d = length(rel - thumb_p) - 9.0 * scale;
-        panel += u.accent_rgba.rgb * exp(-max(th_d, 0.0) / (8.0 * scale)) * 0.45;
-        panel = mix(panel, vec3<f32>(0.94, 0.97, 1.0), 1.0 - smoothstep(-aa, aa, th_d));
-        let th_in = length(rel - thumb_p) - 3.6 * scale;
-        panel = mix(panel, u.accent_rgba.rgb, 1.0 - smoothstep(-aa * 0.6, aa * 0.6, th_in));
+        if (industrial()) {
+            let thumb = sd_box(rel - thumb_p, vec2<f32>(2.4, 10.0) * scale, 0.0);
+            panel = mix(panel, vec3<f32>(0.95, 0.95, 0.92), 1.0 - smoothstep(-aa, aa, thumb));
+        } else {
+            let th_d = length(rel - thumb_p) - 9.0 * scale;
+            panel += u.accent_rgba.rgb * exp(-max(th_d, 0.0) / (8.0 * scale)) * 0.45;
+            panel = mix(panel, vec3<f32>(0.94, 0.97, 1.0), 1.0 - smoothstep(-aa, aa, th_d));
+            let th_in = length(rel - thumb_p) - 3.6 * scale;
+            panel = mix(panel, u.accent_rgba.rgb, 1.0 - smoothstep(-aa * 0.6, aa * 0.6, th_in));
+        }
 
         // 3. Toggle switches row (ON + OFF) + checkbox chips
         let tog_y = card_h.y * 0.42;
@@ -152,12 +173,18 @@ fn eval_form_control(px: vec2<f32>) -> vec4<f32> {
             let is_on = select(u.toggle_cfg.y, u.toggle_cfg.x, i == 0);
             let tgc = vec2<f32>(left_cx - sc_w + (26.0 + f32(i) * 86.0) * scale, tog_y);
             let tgd = sd_box(rel - tgc, vec2<f32>(20.0 * scale, 11.0 * scale), 11.0 * scale);
-            let track_col = mix(u.field_bg.rgb * 1.4, u.ok_rgba.rgb, is_on);
+            let track_col = select(mix(u.field_bg.rgb * 1.4, u.ok_rgba.rgb, is_on), mix(u.border_rgba.rgb, u.accent_rgba.rgb, is_on) * 0.32, industrial());
             panel = mix(panel, track_col, 1.0 - smoothstep(-aa, aa, tgd));
-            panel = mix(panel, mix(u.border_rgba.rgb, u.ok_rgba.rgb, is_on), (1.0 - smoothstep(0.0, 1.1 * scale, abs(tgd))) * 0.75);
+            panel = mix(panel, mix(u.border_rgba.rgb, select(u.ok_rgba.rgb, u.accent_rgba.rgb, industrial()), is_on), (1.0 - smoothstep(0.0, 1.1 * scale, abs(tgd))) * 0.75);
             let knob_x = mix(tgc.x - 9.0 * scale, tgc.x + 9.0 * scale, is_on);
-            let kd = length(rel - vec2<f32>(knob_x, tgc.y)) - 7.8 * scale;
-            panel = mix(panel, vec3<f32>(0.96, 0.98, 1.0), 1.0 - smoothstep(-aa, aa, kd));
+            if (industrial()) {
+                let knob = sd_box(rel - vec2<f32>(knob_x, tgc.y), vec2<f32>(7.0) * scale, 2.0 * scale);
+                let tint = mix(vec3<f32>(0.62, 0.65, 0.67), u.accent_rgba.rgb, is_on);
+                panel = mix(panel, tint, 1.0 - smoothstep(-aa, aa, knob));
+            } else {
+                let kd = length(rel - vec2<f32>(knob_x, tgc.y)) - 7.8 * scale;
+                panel = mix(panel, vec3<f32>(0.96, 0.98, 1.0), 1.0 - smoothstep(-aa, aa, kd));
+            }
             // Small label bar next to toggle
             let ld = sd_box(rel - (tgc + vec2<f32>(36.0 * scale, 0.0)), vec2<f32>(12.0 * scale, 2.5 * scale), 1.5 * scale);
             panel = mix(panel, vec3<f32>(0.62, 0.72, 0.86), (1.0 - smoothstep(-aa * 0.6, aa * 0.6, ld)) * 0.75);
@@ -188,7 +215,7 @@ fn eval_form_control(px: vec2<f32>) -> vec4<f32> {
         // 4. OKLCH Hue/Chroma Ring + Center Preview Swatch
         let wh_c = vec2<f32>(right_cx, -card_h.y * 0.12);
         let wh_r_out = min(card_h.x * 0.30, card_h.y * 0.48);
-        let wh_r_in = wh_r_out * 0.62;
+        let wh_r_in = wh_r_out * select(0.62, 0.78, industrial());
         let wp = rel - wh_c;
         let wd = length(wp);
         let ring_d = max(wd - wh_r_out, wh_r_in - wd);
@@ -205,12 +232,12 @@ fn eval_form_control(px: vec2<f32>) -> vec4<f32> {
         let mk_d = length(rel - mk_p) - 6.5 * scale;
         panel = mix(panel, vec3<f32>(1.0, 1.0, 1.0), 1.0 - smoothstep(-aa * 0.6, aa * 0.6, abs(mk_d) - 1.2 * scale));
 
-        // Center live OKLCH swatch disc
+        // Live OKLCH swatch
         let sel_rgb = oklch_to_rgb(u.oklch_cfg.x, u.oklch_cfg.y, sel_h);
-        let sw_d = wd - wh_r_in * 0.72;
-        panel += sel_rgb * exp(-max(sw_d, 0.0) / (10.0 * scale)) * 0.35;
+        let sw_d = select(wd - wh_r_in * 0.72, sd_box(wp, vec2<f32>(wh_r_in * 0.53), 4.0 * scale), industrial());
+        if (!industrial()) { panel += sel_rgb * exp(-max(sw_d, 0.0) / (10.0 * scale)) * 0.35; }
         panel = mix(panel, sel_rgb, 1.0 - smoothstep(-aa, aa, sw_d));
-        panel = mix(panel, vec3<f32>(0.92, 0.96, 1.0), (1.0 - smoothstep(0.0, 1.2 * scale, abs(sw_d))) * 0.45);
+        if (!industrial()) { panel = mix(panel, vec3<f32>(0.92, 0.96, 1.0), (1.0 - smoothstep(0.0, 1.2 * scale, abs(sw_d))) * 0.45); }
 
         // 5-chip OKLCH ramp swatches beneath wheel
         let chip_y = card_h.y * 0.62;
@@ -229,6 +256,8 @@ fn eval_form_control(px: vec2<f32>) -> vec4<f32> {
     let c_rim = 1.0 - smoothstep(0.0, 1.3 * scale, abs(d_card));
     col = mix(col, u.border_rgba.rgb, c_rim * 0.72);
 
+    // Industrial tokens are already in display space.
+    if (industrial()) { return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0); }
     let expo = max(u.grade_cfg.x, 0.5);
     let mapped = linear_to_srgb(col * expo / (col * expo + vec3<f32>(1.0, 1.0, 1.0)));
     let dith = (hash21(px) - 0.5) / 255.0;

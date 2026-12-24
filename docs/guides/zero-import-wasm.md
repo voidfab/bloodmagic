@@ -26,9 +26,15 @@ Any non-zero import count sets `WASM_FAIL_IMPORTS` (`WasmDiagCode.HasImports`); 
 
 `bm_perf_lab` also enforces `FrameBudget` presets (`GpuTarget2ms`, `ProMotion120Hz`, `ZeroAllocStrict`, `ZeroCopyStrict`) and SIMD `f32x4` RMSE/PSNR visual diffs built on `bm_storybook.diff_buffers_rgba`.
 
-## All 22 Live WASM Apps in `docs/`
+## Browser studios
 
-Every module below is served directly from `docs/` (GitHub Pages with `.nojekyll`, locally via `python3 -m http.server 8080 --directory docs`). Exact on-disk binary sizes:
+Serve the 37 studio modules and the playground shell from the repository root.
+
+```sh
+python3 -m http.server 8080 --directory docs
+```
+
+Open `http://localhost:8080/`. Use `?edges=chamfered&reduced=1` on a studio URL to preview the alternate geometry with reduced motion. The modules use the shared styling in `docs/components.css` and browser helpers in `docs/studio.js`. Theme and motion controls in the host can repaint paused views.
 
 | Directory | Binary | Bytes |
 | --- | --- | --- |
@@ -41,18 +47,33 @@ Every module below is served directly from `docs/` (GitHub Pages with `.nojekyll
 | `docs/web_optics_glass/` | `optics_glass.wasm` | `13,892` |
 | `docs/web_tree_studio/` | `tree_studio.wasm` | `15,242` |
 | `docs/web_toast_studio/` | `toast_studio.wasm` | `15,848` |
+| `docs/web_agent_driver/` | `agent_driver_studio.wasm` | `15,959` |
+| `docs/web_ocean_vol/` | `ocean_vol_studio.wasm` | `17,499` |
 | `docs/web_overlay_studio/` | `overlay_studio.wasm` | `17,648` |
 | `docs/web_chart_studio/` | `chart_studio.wasm` | `17,866` |
 | `docs/web_markdown_studio/` | `markdown_studio.wasm` | `18,150` |
 | `docs/web_canvas_pro/` | `canvas_pro.wasm` | `19,540` |
 | `docs/web_kinetic_board/` | `kinetic_board.wasm` | `19,601` |
 | `docs/web_patch_bay/` | `patch_bay.wasm` | `20,113` |
+| `docs/web_xpbd_motion/` | `xpbd_motion_studio.wasm` | `20,688` |
+| `docs/web_fluid_sdf/` | `fluid_sdf_studio.wasm` | `20,813` |
+| `docs/web_synth_rig/` | `synth_rig_studio.wasm` | `20,981` |
 | `docs/web_timeline_studio/` | `timeline_studio.wasm` | `21,377` |
 | `docs/web_dock_studio/` | `dock_studio.wasm` | `21,410` |
 | `docs/web_form_studio/` | `form_studio.wasm` | `21,778` |
 | `docs/web_datagrid_studio/` | `datagrid_studio.wasm` | `22,311` |
+| `docs/web_avatar_voxel/` | `avatar_voxel_studio.wasm` | `22,446` |
 | `docs/web_collab_studio/` | `collab_studio.wasm` | `23,923` |
+| `docs/web_terrain_audio/` | `terrain_audio_studio.wasm` | `24,275` |
+| `docs/web_vfx_icons/` | `vfx_icons_studio.wasm` | `24,563` |
+| `docs/web_cine_lod/` | `cine_lod_studio.wasm` | `24,627` |
+| `docs/web_strand_hsm/` | `strand_hsm_studio.wasm` | `26,244` |
+| `docs/web_magic_page/` | `magic_page.wasm` | `26,585` |
+| `docs/web_atmos_cmd/` | `atmos_cmd_studio.wasm` | `27,455` |
 | `docs/web_nodegraph_studio/` | `nodegraph_studio.wasm` | `27,604` |
+| `docs/web_cinema_studio/` | `cinema_studio.wasm` | `27,667` |
+| `docs/web_csg_nav/` | `csg_nav_studio.wasm` | `27,704` |
+| `docs/web_map_studio/` | `map_atlas_studio.wasm` | `31,753` |
 | `docs/web_code_canvas/` | `code_canvas.wasm` | `47,428` |
 
 The root playground shell (`docs/playground_core.wasm`) is `22,635` bytes.

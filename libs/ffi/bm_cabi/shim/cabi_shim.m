@@ -14,6 +14,19 @@
 #define BMC_MAX_BUFS 10u
 #define BMC_MAX_DIM 8192u
 #define BMC_SIGNAL_EVENT_CAP 64u
+#define BMC_TEXT_RUNS 12u
+
+// Mirror bm_text_gpu.GlyphQuad. Preserve the initial positions so camera
+// movement can be applied absolutely, without accumulating rounding errors.
+typedef struct {
+    float x, y, w, h;
+    uint32_t uv, rgba, flags, clip_x;
+} BmcGlyph;
+_Static_assert(sizeof(BmcGlyph) == 32u, "BmtgGlyphQuad stride");
+
+typedef struct {
+    uint32_t first, end;
+} BmcTextRun;
 
 /* Buffer slot conventions shared with src/cabi.blood:
  * Charts:         0=uniform(640), 1=data(20480), 2=badge(245760)
@@ -28,6 +41,12 @@
  * EffectsSummary: 0=uniform(256), 1=services(512)
  */
 
+// Embedded graph hit boxes are in surface pixels. Store the displacement
+// in graph units so the same layout survives resizing and zoom.
+typedef struct BmcGraphAxis {
+    float start, span, delta;
+} BmcGraphAxis;
+
 typedef struct BmcSurface {
     uint8_t active;
     uint32_t generation;
@@ -40,6 +59,9 @@ typedef struct BmcSurface {
     float ptr_x;
     float ptr_y;
     uint8_t ptr_down;
+    BmcGraphAxis graph_axes[8];
+    float graph_scale;
+    int graph_drag;
     uint32_t ptr_mods;
     float scroll_x;
     float scroll_y;
@@ -69,6 +91,7 @@ typedef struct BmcSurface {
     __strong id<MTLCommandQueue> queue;
     __strong id<MTLLibrary> lib;
     __strong id<MTLComputePipelineState> pipe;
+    __strong id<MTLComputePipelineState> classic_pipe;
     __strong id<MTLLibrary> bmtg_lib;
     __strong id<MTLComputePipelineState> pipe_bmtg_clear;
     __strong id<MTLComputePipelineState> pipe_bmtg_bin;
@@ -87,6 +110,8 @@ typedef struct BmcSurface {
     uint32_t bmtg_max_per_tile;
     uint64_t bmtg_text_key;
     uint8_t bmtg_text_ready;
+    __strong NSData *bmtg_origins;
+    BmcTextRun bmtg_runs[BMC_TEXT_RUNS];
     char driver_route[128];
     char driver_filter[128];
     uint32_t driver_focused_idx;
@@ -155,7 +180,7 @@ __attribute__((weak)) int64_t bm_cabi_blood_eval_signals(
     int64_t param_scalar,
     int64_t dirty_epoch,
     int64_t selected_index) {
-    int64_t th = theme_id < 0 ? 0 : (theme_id > 2 ? 2 : theme_id);
+    int64_t th = theme_id < 0 ? 0 : (theme_id > BM_THEME_INDUSTRIAL ? BM_THEME_INDUSTRIAL : theme_id);
     int64_t ps = param_scalar < 25 ? 25 : (param_scalar > 400 ? 400 : param_scalar);
     int64_t ep = dirty_epoch < 0 ? 0 : dirty_epoch;
     return th * 1000 + ps + ep + selected_index;
@@ -239,7 +264,7 @@ static int32_t bmc_set_signal_internal(
     switch (signal_id) {
     case BM_SIGNAL_THEME_ID:
         if (val < 0) val = 0;
-        else if (val > 2) val = 2;
+        else if (val > BM_THEME_INDUSTRIAL) val = BM_THEME_INDUSTRIAL;
         break;
     case BM_SIGNAL_PARAM_SCALAR:
         if (val < 25) val = 25;
@@ -428,6 +453,7 @@ static void bmc_free_slot(BmcSurface *s) {
         s->buf_sizes[i] = 0u;
     }
     s->pipe = nil;
+    s->classic_pipe = nil;
     s->bmtg_lib = nil;
     s->pipe_bmtg_clear = nil;
     s->pipe_bmtg_bin = nil;
@@ -435,6 +461,7 @@ static void bmc_free_slot(BmcSurface *s) {
     s->bmtg_params_buf = nil;
     s->bmtg_atlas_buf = nil;
     s->bmtg_quad_buf = nil;
+    s->bmtg_origins = nil;
     s->bmtg_tile_counts_buf = nil;
     s->bmtg_tile_indices_buf = nil;
     s->bmtg_atlas_w = 0u;
@@ -573,7 +600,11 @@ int32_t bmc_compile_widget_pipeline(
         id<MTLComputePipelineState> pso = [s->dev newComputePipelineStateWithFunction:fn error:&err];
         if (!pso) return BM_ERR_GPU;
         s->lib = lib;
-        s->pipe = pso;
+        if (s->theme_id == BM_THEME_INDUSTRIAL || s->widget_kind == BM_WIDGET_OPTICS) {
+            s->pipe = pso;
+        } else {
+            s->classic_pipe = pso;
+        }
         return BM_OK;
     }
 }
@@ -619,6 +650,33 @@ void bmc_bmtg_upload_atlas(uint64_t slot, uint32_t byte_off, const uint8_t *data
     memcpy((uint8_t *)[s->bmtg_atlas_buf contents] + byte_off, data, len);
 }
 
+void bmc_bmtg_track_run(uint64_t slot, uint32_t group, uint32_t first, uint32_t end) {
+    if (slot >= BMC_MAX_SURFACES || group >= BMC_TEXT_RUNS) return;
+    g_slots[slot].bmtg_runs[group] = (BmcTextRun){first, end};
+}
+
+void bmc_bmtg_position_run(uint64_t slot, uint32_t group, float dx, float dy, float top, float bottom) {
+    if (slot >= BMC_MAX_SURFACES || group >= BMC_TEXT_RUNS) return;
+    BmcSurface *s = &g_slots[slot];
+    BmcTextRun run = s->bmtg_runs[group];
+    if (!s->bmtg_origins || run.first >= run.end || run.end > s->bmtg_quad_count) return;
+    const BmcGlyph *src = s->bmtg_origins.bytes;
+    BmcGlyph *dst = [s->bmtg_quad_buf contents];
+    dx = roundf(dx);
+    dy = roundf(dy);
+    for (uint32_t i = run.first; i < run.end; ++i) {
+        BmcGlyph q = src[i];
+        q.x += dx;
+        q.y += dy;
+        // Clip the glyph and its R8 atlas coordinates together.
+        float skip = fminf(q.h, fmaxf(ceilf(top - q.y), 0.0f));
+        q.y += skip;
+        q.uv += (uint32_t)skip << 16;
+        q.h = fmaxf(0.0f, fminf(q.h - skip, floorf(bottom - q.y)));
+        dst[i] = q;
+    }
+}
+
 void bmc_bmtg_upload_quads(uint64_t slot, const uint8_t *data, size_t len, uint32_t quad_count) {
     if (slot >= BMC_MAX_SURFACES) return;
     BmcSurface *s = &g_slots[slot];
@@ -628,8 +686,11 @@ void bmc_bmtg_upload_quads(uint64_t slot, const uint8_t *data, size_t len, uint3
         return;
     }
     uint32_t capped = quad_count > s->bmtg_max_quads ? s->bmtg_max_quads : quad_count;
-    size_t copy_len = (size_t)capped * 32u;
-    if (copy_len > len) copy_len = len;
+    if (capped > len / sizeof(BmcGlyph)) capped = (uint32_t)(len / sizeof(BmcGlyph));
+    size_t copy_len = (size_t)capped * sizeof(BmcGlyph);
+    if (s->bmtg_runs[0].end > 0) {
+        s->bmtg_origins = [[NSData alloc] initWithBytes:data length:copy_len];
+    }
     memcpy([s->bmtg_quad_buf contents], data, copy_len);
     s->bmtg_quad_count = capped;
 }
@@ -652,6 +713,16 @@ void bmc_bmtg_set_params(
         quad_count, tile_cols, tile_rows, max_per_tile
     };
     memcpy([s->bmtg_params_buf contents], p, sizeof(p));
+}
+
+float bmc_read_f32(uint64_t slot, uint32_t buf_idx, uint32_t byte_off) {
+    if (slot >= BMC_MAX_SURFACES || buf_idx >= BMC_MAX_BUFS) return 0.0f;
+    BmcSurface *s = &g_slots[slot];
+    const uint8_t *base = s->buf_ptrs[buf_idx];
+    if (!base || (uint64_t)byte_off + 4u > s->buf_sizes[buf_idx]) return 0.0f;
+    float value;
+    memcpy(&value, base + byte_off, sizeof(value));
+    return value;
 }
 
 void bmc_write_f32(uint64_t slot, uint32_t buf_idx, uint32_t byte_off, float val) {
@@ -727,7 +798,7 @@ uint64_t bmc_surface_create(uint32_t widget_kind, uint32_t width, uint32_t heigh
         if (g_next_gen == 0u) g_next_gen = 1u;
         s->widget_kind = widget_kind;
         s->scale = scale;
-        s->theme_id = 0u;
+        s->theme_id = BM_THEME_INDUSTRIAL;
         s->time_s = 0.0f;
         s->ptr_x = (float)width * 0.5f;
         s->ptr_y = (float)height * 0.5f;
@@ -739,14 +810,17 @@ uint64_t bmc_surface_create(uint32_t widget_kind, uint32_t width, uint32_t heigh
         s->key_mods = 0u;
         s->key_seq = 0u;
         s->paused = 0u;
+        memset(s->graph_axes, 0, sizeof(s->graph_axes));
+        s->graph_scale = 0.0f;
+        s->graph_drag = -1;
         s->dirty = 1u;
         s->last_gpu_us = 0u;
         s->skip_readback = 0u;
-        s->signal_vals[BM_SIGNAL_THEME_ID] = 0;
+        s->signal_vals[BM_SIGNAL_THEME_ID] = s->theme_id;
         s->signal_vals[BM_SIGNAL_PARAM_SCALAR] = 100;
         s->signal_vals[BM_SIGNAL_DIRTY_EPOCH] = 0;
         s->signal_vals[BM_SIGNAL_SELECTED_INDEX] = 0;
-        s->signal_vals[BM_SIGNAL_DERIVED_SUMMARY] = bm_cabi_blood_eval_signals(0, 100, 0, 0);
+        s->signal_vals[BM_SIGNAL_DERIVED_SUMMARY] = bm_cabi_blood_eval_signals(s->theme_id, 100, 0, 0);
         s->signal_epoch = 0u;
         s->event_head = 0u;
         s->event_count = 0u;
@@ -802,17 +876,53 @@ int32_t bmc_surface_resize(uint64_t handle, uint32_t width, uint32_t height, flo
     s->dirty = 1u;
     return BM_OK;
 }
+float bmc_graph_axis(uint64_t slot, uint32_t axis, float start, float span, float scale) {
+    if (slot >= BMC_MAX_SURFACES || axis >= 8u) return 0.0f;
+    BmcSurface *s = &g_slots[slot];
+    BmcGraphAxis *a = &s->graph_axes[axis];
+    s->graph_scale = scale;
+    a->start = start + a->delta * scale;
+    a->span = span;
+    return a->delta;
+}
+
+static void bmc_graph_pointer(BmcSurface *s, uint32_t kind, float x, float y) {
+    if (kind == BM_POINTER_DOWN) {
+        s->graph_drag = -1;
+        // Last painted node is on top.
+        for (int i = 3; i >= 0; --i) {
+            BmcGraphAxis *a = &s->graph_axes[2 * i];
+            if (x >= a[0].start && x < a[0].start + a[0].span &&
+                y >= a[1].start && y < a[1].start + a[1].span) {
+                s->graph_drag = i;
+                break;
+            }
+        }
+        (void)bmc_set_signal_internal(s, BM_SIGNAL_SELECTED_INDEX, s->graph_drag, BM_SIGNAL_SRC_BLOOD, 0u);
+    } else if (s->graph_drag >= 0 && s->graph_scale > 0.0f) {
+        BmcGraphAxis *a = &s->graph_axes[s->graph_drag * 2];
+        a[0].delta += (x - s->ptr_x) / s->graph_scale;
+        a[1].delta += (y - s->ptr_y) / s->graph_scale;
+        // Input can arrive more than once between draws.
+        a[0].start += x - s->ptr_x;
+        a[1].start += y - s->ptr_y;
+        if (kind == BM_POINTER_UP) s->graph_drag = -1;
+    }
+}
 
 int32_t bmc_surface_pointer(uint64_t handle, uint32_t kind, float x, float y, uint32_t mods) {
     BmcSurface *s = bmc_resolve(handle, NULL);
     if (!s) return BM_ERR_INVALID_HANDLE;
     if (kind > BM_POINTER_UP || !isfinite(x) || !isfinite(y)) return BM_ERR_INVALID_ARG;
+    if (s->widget_kind == BM_WIDGET_NODEGRAPH) bmc_graph_pointer(s, kind, x, y);
     s->ptr_x = x;
     s->ptr_y = y;
     s->ptr_mods = mods;
     if (kind == BM_POINTER_DOWN) {
         s->ptr_down = 1u;
-        (void)bmc_set_signal_internal(s, BM_SIGNAL_SELECTED_INDEX, (int64_t)(x / 64.0f), BM_SIGNAL_SRC_BLOOD, 0u);
+        if (s->widget_kind != BM_WIDGET_NODEGRAPH) {
+            (void)bmc_set_signal_internal(s, BM_SIGNAL_SELECTED_INDEX, (int64_t)(x / 64.0f), BM_SIGNAL_SRC_BLOOD, 0u);
+        }
     } else if (kind == BM_POINTER_UP) s->ptr_down = 0u;
     s->dirty = 1u;
     return BM_OK;
@@ -838,13 +948,18 @@ int32_t bmc_surface_key(uint64_t handle, uint32_t keycode, uint32_t mods) {
     if (keycode == 32u) {
         s->paused = s->paused ? 0u : 1u;
     } else if (keycode == 116u || keycode == 84u) {
-        uint32_t next_theme = (s->theme_id + 1u) % 3u;
+        uint32_t next_theme = (s->theme_id + 1u) % BM_THEME_COUNT;
         s->theme_id = next_theme;
         (void)bmc_set_signal_internal(s, BM_SIGNAL_THEME_ID, (int64_t)next_theme, BM_SIGNAL_SRC_BLOOD, 0u);
     } else if (keycode == 114u || keycode == 82u) {
         s->scroll_x = 0.0f;
         s->scroll_y = 0.0f;
         s->time_s = 0.0f;
+        if (s->widget_kind == BM_WIDGET_NODEGRAPH) {
+            for (int i = 0; i < 8; ++i) s->graph_axes[i].delta = 0.0f;
+            s->graph_drag = -1;
+            (void)bmc_set_signal_internal(s, BM_SIGNAL_SELECTED_INDEX, 0, BM_SIGNAL_SRC_BLOOD, 0u);
+        }
     }
     s->dirty = 1u;
     return BM_OK;
@@ -853,10 +968,8 @@ int32_t bmc_surface_key(uint64_t handle, uint32_t keycode, uint32_t mods) {
 int32_t bmc_surface_set_theme(uint64_t handle, uint32_t theme_id) {
     BmcSurface *s = bmc_resolve(handle, NULL);
     if (!s) return BM_ERR_INVALID_HANDLE;
-    s->theme_id = theme_id;
-    (void)bmc_set_signal_internal(s, BM_SIGNAL_THEME_ID, (int64_t)(theme_id % 3u), BM_SIGNAL_SRC_HOST, 0u);
-    s->dirty = 1u;
-    return BM_OK;
+    s->theme_id = theme_id % BM_THEME_COUNT;
+    return bmc_set_signal_internal(s, BM_SIGNAL_THEME_ID, (int64_t)s->theme_id, BM_SIGNAL_SRC_HOST, 1u);
 }
 
 int32_t bmc_surface_set_skip_readback(uint64_t handle, uint32_t skip) {
@@ -953,7 +1066,8 @@ static int32_t bmc_dispatch_widget(BmcSurface *s, uint32_t *out_gpu_us) {
         if (!cb) return BM_ERR_GPU;
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (!enc) return BM_ERR_GPU;
-        [enc setComputePipelineState:s->pipe];
+        bool classic = s->theme_id != BM_THEME_INDUSTRIAL && s->widget_kind != BM_WIDGET_OPTICS;
+        [enc setComputePipelineState:classic ? s->classic_pipe : s->pipe];
 
         switch (s->widget_kind) {
         case BM_WIDGET_CHARTS:
@@ -1115,13 +1229,22 @@ int32_t bmc_surface_step_and_render(uint64_t handle, float dt_ms, BmFrameView *o
             BM_SIGNAL_SRC_BLOOD,
             0u);
         float param_scroll = (float)(s->signal_vals[BM_SIGNAL_PARAM_SCALAR] - 100) * 0.05f;
-        uint32_t th_eff = s->theme_id % 3u;
+        uint32_t th_eff = s->theme_id;
+        // Only compile the alternate material once, on first use. Optics
+        // selects both finishes through its existing uniform block.
+        if (th_eff != BM_THEME_INDUSTRIAL && s->widget_kind != BM_WIDGET_OPTICS && !s->classic_pipe) {
+            int32_t rc = bm_cabi_blood_compile((uint64_t)slot_idx, s->widget_kind);
+            if (rc != BM_OK) return rc;
+        }
         uint64_t tkey = 14695981039346656037ULL;
         tkey = bmc_fnv_u64(tkey, s->widget_kind);
         tkey = bmc_fnv_u64(tkey, s->width);
         tkey = bmc_fnv_u64(tkey, s->height);
         tkey = bmc_fnv_u64(tkey, th_eff);
         if (!s->bmtg_text_ready || tkey != s->bmtg_text_key) {
+            memset(s->bmtg_runs, 0, sizeof(s->bmtg_runs));
+            s->bmtg_origins = nil;
+            s->bmtg_quad_count = 0;
             uint32_t mode_u = (uint32_t)((((int32_t)(s->scroll_y + param_scroll)) % 4 + 4) % 4);
             (void)bm_cabi_blood_emit_text(
                 (uint64_t)slot_idx,
@@ -1256,7 +1379,7 @@ void bmc_driver_set_u32(uint64_t slot, uint32_t field, uint32_t val) {
     if (!s->active) return;
     switch (field) {
     case 3u:
-        s->theme_id = val % 3u;
+        s->theme_id = val % BM_THEME_COUNT;
         (void)bmc_set_signal_internal(s, BM_SIGNAL_THEME_ID, (int64_t)s->theme_id, BM_SIGNAL_SRC_BLOOD, 1u);
         break;
     case 4u:

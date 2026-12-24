@@ -43,7 +43,7 @@
   function makeToastEl(id) {
     const el = document.createElement("div");
     el.className = "toast";
-    el.innerHTML = `<div class="toast-head"><span class="toast-title"></span><button data-act="close" style="padding:2px 6px;font-size:11px;">x</button></div><div class="toast-meta"></div><div class="bar"><div></div></div><div class="toast-actions"></div>`;
+    el.innerHTML = `<div class="toast-head"><span class="toast-title"></span><button data-act="close" aria-label="Dismiss notification" style="padding:2px 6px;font-size:11px;">×</button></div><div class="toast-meta"></div><div class="bar"><div></div></div><div class="toast-actions"></div>`;
     let pointerId = null;
     let startX = 0;
     let lastX = 0;
@@ -101,7 +101,6 @@
     const placement = gu[G_PLACEMENT];
     const seen = new Set();
     const vw = window.innerWidth;
-    const vh = window.innerHeight;
 
     for (let i = 0; i < maxToasts; i++) {
       const b = i * stride;
@@ -116,7 +115,7 @@
       const rem = tf[b + F_REM];
       const x = tf[b + F_X];
       const y = tf[b + F_Y];
-      const sc = tf[b + F_SC];
+      const sc = themeId === 0 ? 1 : tf[b + F_SC];
       const op = tf[b + F_OP];
 
       seen.add(id);
@@ -137,10 +136,11 @@
       }
       el.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) scale(${sc.toFixed(3)})`;
       el.style.opacity = op.toFixed(3);
+      el.inert = op < 0.05;
       const badge = count > 1 ? ` x${count}` : "";
       el.querySelector(".toast-title").textContent = `${KIND_NAMES[kind] || "Toast"}${badge} · ${labels.get(id) || `#${id}`}`;
       el.querySelector(".toast-meta").textContent = kind === 4
-        ? `Progress ${Math.round(prog * 100)}% (CancelToken active)`
+        ? `Progress ${Math.round(prog * 100)}%`
         : dur > 0 ? `Auto-dismiss ${(rem * 0.001).toFixed(1)}s` : "Persistent";
       const bar = el.querySelector(".bar");
       if (kind === 4) {
@@ -187,7 +187,8 @@
     backdrop.style.pointerEvents = frac > 0.02 ? "auto" : "none";
     sheetEl.style.opacity = frac > 0.004 ? "1" : "0";
     sheetEl.style.pointerEvents = frac > 0.02 ? "auto" : "none";
-    sheetEl.style.borderRadius = edge === 0 ? "16px 16px 0 0" : edge === 3 ? "0 0 16px 16px" : edge === 1 ? "0 16px 16px 0" : "16px 0 0 16px";
+    sheetEl.inert = frac <= 0.02;
+    sheetEl.style.borderRadius = "var(--bm-radius)";
     const sideCap = Math.min(vw, 440);
     if (edge === 0) {
       sheetEl.style.left = "0"; sheetEl.style.right = "0"; sheetEl.style.bottom = "0"; sheetEl.style.top = "auto";
@@ -250,14 +251,20 @@
       themeId = themeId === 0 ? 1 : 0;
       ex.set_theme(themeId);
       document.documentElement.dataset.theme = themeId === 0 ? "obsidian" : "paper";
-      e.target.textContent = `Theme: ${themeId === 0 ? "Obsidian" : "Paper"}`;
+      e.target.textContent = `Theme: ${themeId === 0 ? "Industrial" : "Paper"}`;
     };
-    document.getElementById("btn-reduced").onclick = (e) => {
-      reduced = reduced === 0 ? 1 : 0;
-      ex.set_reduced_motion(reduced);
-      e.target.textContent = `Reduced Motion: ${reduced ? "On" : "Off"}`;
-      e.target.classList.toggle("toggle-active", reduced === 1);
-    };
+    const motion = document.getElementById("btn-reduced");
+    function updateMotion() {
+      const value = !!reduced || StudioUI.reduced;
+      ex.set_reduced_motion(Number(value));
+      motion.textContent = value ? "Reduced motion on" : "Reduced motion off";
+      motion.classList.toggle("toggle-active", value);
+      motion.disabled = StudioUI.reduced;
+      motion.setAttribute("aria-pressed", String(value));
+    }
+    motion.onclick = () => { reduced = 1 - reduced; updateMotion(); };
+    window.addEventListener("studio-motion", updateMotion);
+    updateMotion();
 
     let dragId = null;
     let lastPos = 0;

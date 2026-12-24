@@ -3,8 +3,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="$ROOT/libs/gpu/bm_optics/generated"
-TMP_BUILD="${TMPDIR:-/tmp}/bloodmagic-wgsl"
-mkdir -p "$OUT_DIR" "$TMP_BUILD"
+cd "$ROOT"
+TMP_BUILD="$(mktemp -d "${TMPDIR:-/tmp}/bloodmagic-wgsl.XXXXXXXX")"
+trap 'rm -rf "$TMP_BUILD"' EXIT
 
 WGSL="$ROOT/libs/gpu/bm_optics/shaders/bm_optics.wgsl"
 OUT_METAL="$OUT_DIR/bm_optics.metal"
@@ -13,11 +14,11 @@ OUT_METALLIB="$TMP_BUILD/bm_optics.metallib"
 OUT_SPV="$OUT_DIR/bm_optics.spv"
 OUT_HLSL="$OUT_DIR/bm_optics.hlsl"
 
-echo "=== [1/3] Apple Silicon Metal xcrun syntax + .air -> .metallib check ==="
+echo "=== [1/4] Apple Silicon Metal xcrun syntax + .air -> .metallib check ==="
 xcrun -sdk macosx metal -c "$OUT_METAL" -o "$OUT_AIR"
 xcrun -sdk macosx metallib "$OUT_AIR" -o "$OUT_METALLIB"
 
-echo "=== [2/3] Verify SPIR-V magic (0x07230203), MSL bindings & HLSL cleanliness ==="
+echo "=== [2/4] Verify SPIR-V magic (0x07230203), MSL bindings & HLSL cleanliness ==="
 python3 - "$OUT_SPV" "$OUT_HLSL" "$OUT_METAL" "$OUT_METALLIB" "$WGSL" << 'PY'
 import struct, sys, os
 spv, hlsl, msl, mlib, wgsl = sys.argv[1:6]
@@ -36,5 +37,16 @@ for name, p in [("wgsl", wgsl), ("metal", msl), ("metallib", mlib), ("spv", spv)
     print(f"SIZE {name}={os.path.getsize(p)} bytes ({p})")
 PY
 
-echo "=== [3/3] Re-run pure-Blood bnaga in-process 4-target test ==="
-blood test bm_optics
+echo "=== [3/4] Generate the portable UI shaders and build their Metal libraries ==="
+blood build bm_wgsl_codegen.main --dev -o "$TMP_BUILD/generate"
+"$TMP_BUILD/generate"
+for dir in libs/gpu/bm_wgsl libs/gpu/bm_wgsl_suite; do
+    for src in "$dir"/shaders/*.wgsl; do
+        name="$(basename "$src" .wgsl)"
+        xcrun -sdk macosx metal -c "$dir/generated/$name.metal" -o "$TMP_BUILD/$name.air"
+        xcrun -sdk macosx metallib "$TMP_BUILD/$name.air" -o "$dir/generated/$name.metallib"
+    done
+done
+
+echo "=== [4/4] Test shader compilation, binding layouts and live Metal rendering ==="
+blood test bm_optics bm_wgsl bm_wgsl_suite bm_platform_gpu --timeout 180

@@ -14,6 +14,12 @@ pub const BM_WIDGET_TREE: u32 = 8;
 pub const BM_WIDGET_EFFECTS_SUMMARY: u32 = 9;
 pub const BM_WIDGET_COUNT: u32 = 10;
 
+pub const BM_THEME_OBSIDIAN: u32 = 0;
+pub const BM_THEME_PAPER_LIGHT: u32 = 1;
+pub const BM_THEME_HIGH_CONTRAST: u32 = 2;
+pub const BM_THEME_INDUSTRIAL: u32 = 3;
+pub const BM_THEME_COUNT: u32 = 4;
+
 pub const BM_POINTER_MOVE: u32 = 0;
 pub const BM_POINTER_DOWN: u32 = 1;
 pub const BM_POINTER_UP: u32 = 2;

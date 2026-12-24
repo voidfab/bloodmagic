@@ -14,7 +14,7 @@ struct OverlaySurfaceUniforms {
     danger_rgba: vec4<f32>,
     menu_state: vec4<f32>,
     grade_cfg: vec4<f32>,
-    reserved: vec4<f32>,
+    reserved: vec4<f32>,    // z: edge_mode
 };
 
 @group(0) @binding(0) var<uniform> u: OverlaySurfaceUniforms;
@@ -26,7 +26,20 @@ fn hash21(p_in: vec2<f32>) -> f32 {
     return fract(p.x * p.y);
 }
 
+// 0 and 1 preserve the original inputs. Positive modes use the industrial
+// material. 2 = square, 3 = opposing chamfers, 4 = rounded. Negative
+// modes change the silhouette only, retaining the classic material.
+fn industrial() -> bool { return u.reserved.z >= 2.0; }
+
 fn sd_box(p: vec2<f32>, b: vec2<f32>, r_in: f32) -> f32 {
+    let edge_mode = abs(u.reserved.z);
+    if (edge_mode >= 2.0 && edge_mode < 3.5) {
+        let q0 = abs(p) - b;
+        let edge = max(q0.x, q0.y);
+        if (edge_mode < 2.5) { return edge; }
+        let cut = min(max(0.0, r_in * 0.65), min(b.x, b.y) * 0.62);
+        return max(edge, (abs(p.x - p.y) - b.x - b.y + cut) * 0.70710678);
+    }
     let r = min(r_in, min(b.x, b.y) * 0.96);
     let q = abs(p) - max(b - vec2<f32>(r, r), vec2<f32>(0.0, 0.0));
     return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
@@ -49,6 +62,7 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
 fn backdrop_scene(px: vec2<f32>, res: vec2<f32>, scale: f32, blur_mix: f32) -> vec3<f32> {
     let uv = px / res;
     var col = mix(u.bg_top.rgb, u.bg_bot.rgb, clamp(uv.y * 0.85 + uv.x * 0.2, 0.0, 1.0));
+    if (industrial()) { return col; }
     let orb1 = vec2<f32>(0.24, 0.30) * res;
     let orb2 = vec2<f32>(0.76, 0.66) * res;
     let r = min(res.x, res.y) * mix(0.32, 0.56, blur_mix);
@@ -84,7 +98,7 @@ fn eval_overlay_surface(px: vec2<f32>) -> vec4<f32> {
     let d_doc = sd_box(px - doc_c, doc_h, 12.0 * scale);
     let doc_m = 1.0 - smoothstep(-aa, aa, d_doc);
     if (doc_m > 0.001) {
-        var doc = vec3<f32>(0.08, 0.10, 0.16);
+        var doc = select(vec3<f32>(0.08, 0.10, 0.16), u.menu_bg.rgb * 1.4, industrial());
         for (var r: i32 = 0; r < 7; r = r + 1) {
             let ry = doc_c.y - doc_h.y + (34.0 + f32(r) * 28.0) * scale;
             let rw = doc_h.x * (0.45 + f32((r * 7) % 4) * 0.1);
@@ -113,7 +127,7 @@ fn eval_overlay_surface(px: vec2<f32>) -> vec4<f32> {
     let menu_m = 1.0 - smoothstep(-aa, aa, d_menu);
     if (menu_m > 0.001) {
         let frost = backdrop_scene(px, res, scale, 0.85);
-        var mcol = mix(frost * 0.55, u.menu_bg.rgb, 0.86);
+        var mcol = select(mix(frost * 0.55, u.menu_bg.rgb, 0.86), u.menu_bg.rgb, industrial());
         let hover_i = i32(floor(u.menu_state.x + 0.5));
         let row_h = (mh.y * 2.0 - 16.0 * scale) / 6.0;
         for (var i: i32 = 0; i < 6; i = i + 1) {
@@ -122,7 +136,7 @@ fn eval_overlay_surface(px: vec2<f32>) -> vec4<f32> {
             let is_danger = (i == 5);
             if (is_hov) {
                 let hd = sd_box(mr - vec2<f32>(0.0, ry), vec2<f32>(mh.x - 6.0 * scale, row_h * 0.44), 6.0 * scale);
-                mcol = mix(mcol, u.accent_rgba.rgb * 0.34, (1.0 - smoothstep(-aa, aa, hd)) * 0.92);
+                mcol = mix(mcol, select(u.accent_rgba.rgb * 0.34, u.border_rgba.rgb * 0.70, industrial()), (1.0 - smoothstep(-aa, aa, hd)) * 0.92);
             }
             if (i == 4) {
                 let sep_d = abs(mr.y - (ry - row_h * 0.5));
@@ -154,7 +168,7 @@ fn eval_overlay_surface(px: vec2<f32>) -> vec4<f32> {
             }
         }
         // Top inner specular highlight
-        mcol += vec3<f32>(0.88, 0.94, 1.0) * exp(-max(-d_menu, 0.0) / (2.0 * scale)) * 0.10;
+        if (!industrial()) { mcol += vec3<f32>(0.88, 0.94, 1.0) * exp(-max(-d_menu, 0.0) / (2.0 * scale)) * 0.10; }
         col = mix(col, mcol, menu_m);
     }
     col = mix(col, u.border_rgba.rgb, (1.0 - smoothstep(0.0, 1.3 * scale, abs(d_menu))) * 0.82);
@@ -168,7 +182,7 @@ fn eval_overlay_surface(px: vec2<f32>) -> vec4<f32> {
     let sub_m = 1.0 - smoothstep(-aa, aa, d_sub);
     if (sub_m > 0.001) {
         let frost_s = backdrop_scene(px, res, scale, 0.92);
-        var scol = mix(frost_s * 0.58, u.menu_bg.rgb * 1.1, 0.88);
+        var scol = select(mix(frost_s * 0.58, u.menu_bg.rgb * 1.1, 0.88), u.menu_bg.rgb * 1.30, industrial());
         let row_h = (sh.y * 2.0 - 14.0 * scale) / 4.0;
         let sub_hov = i32(floor(u.menu_state.y + 0.5));
         for (var j: i32 = 0; j < 4; j = j + 1) {
@@ -176,9 +190,9 @@ fn eval_overlay_surface(px: vec2<f32>) -> vec4<f32> {
             let is_hov = (j == sub_hov);
             if (is_hov) {
                 let hd = sd_box(sr - vec2<f32>(0.0, ry), vec2<f32>(sh.x - 5.0 * scale, row_h * 0.42), 5.0 * scale);
-                scol = mix(scol, u.accent_b.rgb * 0.36, 1.0 - smoothstep(-aa, aa, hd));
+                scol = mix(scol, select(u.accent_b.rgb * 0.36, u.border_rgba.rgb, industrial()), 1.0 - smoothstep(-aa, aa, hd));
             }
-            let dot_d = length(sr - vec2<f32>(-sh.x + 15.0 * scale, ry)) - 2.6 * scale;
+            let dot_d = select(length(sr - vec2<f32>(-sh.x + 15.0 * scale, ry)) - 2.6 * scale, sd_box(sr - vec2<f32>(-sh.x + 15.0 * scale, ry), vec2<f32>(2.6 * scale), 0.0), industrial());
             scol = mix(scol, select(vec3<f32>(0.42, 0.52, 0.68), u.accent_b.rgb, is_hov), 1.0 - smoothstep(-aa * 0.6, aa * 0.6, dot_d));
             let lw = sh.x * (0.34 + f32((j * 3) % 3) * 0.08);
             let ld = sd_box(sr - vec2<f32>(-sh.x + 26.0 * scale + lw, ry), vec2<f32>(lw, 2.6 * scale), 1.8 * scale);
@@ -186,7 +200,7 @@ fn eval_overlay_surface(px: vec2<f32>) -> vec4<f32> {
         }
         col = mix(col, scol, sub_m);
     }
-    col = mix(col, mix(u.border_rgba.rgb, u.accent_b.rgb, 0.28), (1.0 - smoothstep(0.0, 1.3 * scale, abs(d_sub))) * 0.85);
+    col = mix(col, mix(u.border_rgba.rgb, u.accent_b.rgb, select(0.28, 0.08, industrial())), (1.0 - smoothstep(0.0, 1.3 * scale, abs(d_sub))) * 0.85);
 
     // Z-Layer 4: Floating arrow tooltip pill with bottom pointer caret
     let tc = u.tip_rect.xy * res;
@@ -196,19 +210,21 @@ fn eval_overlay_surface(px: vec2<f32>) -> vec4<f32> {
     let caret_p = tr - vec2<f32>(0.0, th.y + 3.0 * scale);
     let caret_rot = vec2<f32>(caret_p.x * 0.7071 - caret_p.y * 0.7071, caret_p.x * 0.7071 + caret_p.y * 0.7071);
     let caret_d = sd_box(caret_rot, vec2<f32>(6.0 * scale, 6.0 * scale), 1.0 * scale);
-    let tip_d = min(body_d, caret_d);
+    let tip_d = select(min(body_d, caret_d), body_d, industrial());
     col = apply_shadow(col, tr, th, 8.0 * scale, sh_off * 0.7, sh_blur * 0.65, sh_op * 0.9, tip_d);
     let tip_m = 1.0 - smoothstep(-aa, aa, tip_d);
     if (tip_m > 0.001) {
-        var tcol = vec3<f32>(0.08, 0.11, 0.18);
-        let t_dot = length(tr - vec2<f32>(-th.x + 14.0 * scale, 0.0)) - 3.2 * scale;
+        var tcol = select(vec3<f32>(0.08, 0.11, 0.18), u.menu_bg.rgb * 1.8, industrial());
+        let t_dot = select(length(tr - vec2<f32>(-th.x + 14.0 * scale, 0.0)) - 3.2 * scale, sd_box(tr - vec2<f32>(-th.x + 14.0 * scale, 0.0), vec2<f32>(3.2 * scale), 0.0), industrial());
         tcol = mix(tcol, u.accent_rgba.rgb, 1.0 - smoothstep(-aa * 0.6, aa * 0.6, t_dot));
         let t_bar = sd_box(tr - vec2<f32>(6.0 * scale, 0.0), vec2<f32>(th.x * 0.62, 2.8 * scale), 2.0 * scale);
         tcol = mix(tcol, vec3<f32>(0.90, 0.96, 1.0), (1.0 - smoothstep(-aa * 0.6, aa * 0.6, t_bar)) * 0.92);
         col = mix(col, tcol, tip_m);
     }
-    col = mix(col, u.accent_rgba.rgb, (1.0 - smoothstep(0.0, 1.2 * scale, abs(tip_d))) * 0.65);
+    col = mix(col, select(u.accent_rgba.rgb, u.border_rgba.rgb, industrial()), (1.0 - smoothstep(0.0, 1.2 * scale, abs(tip_d))) * 0.65);
 
+    // Industrial tokens are already in display space.
+    if (industrial()) { return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0); }
     let expo = max(u.grade_cfg.x, 0.5);
     let mapped = linear_to_srgb(col * expo / (col * expo + vec3<f32>(1.0, 1.0, 1.0)));
     let dith = (hash21(px) - 0.5) / 255.0;

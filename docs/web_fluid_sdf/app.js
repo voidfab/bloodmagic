@@ -1,5 +1,6 @@
 (() => {
   "use strict";
+  const colors = StudioUI.palette;
 
   const $ = (id) => document.getElementById(id);
   const stage = $("stage");
@@ -34,13 +35,8 @@
   };
 
   const GRID_COLORS = [
-    ["#52dbff", "rgba(82,219,255,0.16)"],
-    ["#ff781f", "rgba(255,120,31,0.16)"],
-    ["#a78bfa", "rgba(167,139,250,0.16)"],
-    ["#6bff9e", "rgba(107,255,158,0.15)"],
-    ["#fb7185", "rgba(251,113,133,0.15)"],
-    ["#facc15", "rgba(250,204,21,0.14)"],
-  ];
+    colors.info, colors.secondary, colors.ok, colors.warn, colors.signal, colors.fault
+  ].map(c => [c, c + "16"]);
 
   const state = {
     wasm: null,
@@ -72,7 +68,6 @@
     hueIdx: 0,
     fpsSmooth: 60,
     lastTs: 0,
-    rafId: 0,
     gridDirty: true,
   };
 
@@ -88,8 +83,8 @@
   function resizeCanvas() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const rect = stage.getBoundingClientRect();
-    const w = Math.max(320, Math.round(rect.width * dpr));
-    const h = Math.max(240, Math.round(rect.height * dpr));
+    const w = Math.max(1, Math.round(rect.width * dpr));
+    const h = Math.max(1, Math.round(rect.height * dpr));
     if (stage.width !== w || stage.height !== h) {
       stage.width = w;
       stage.height = h;
@@ -165,7 +160,7 @@
     offCtx.putImageData(imgRef, 0, 0);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
-    ctx.fillStyle = "#05070c";
+    ctx.fillStyle = colors.bed;
     ctx.fillRect(0, 0, stage.width, stage.height);
     ctx.drawImage(off, 0, 0, stage.width, stage.height);
   }
@@ -179,21 +174,14 @@
     const totalH = Math.max(120, tel[TEL.GRID_HEIGHT]);
     const cw = state.gridW;
 
-    ctx.fillStyle = "#06080f";
+    ctx.fillStyle = colors.bed;
     ctx.fillRect(0, 0, W, H);
 
-    // Subtle blueprint dots
-    ctx.fillStyle = "rgba(148,163,184,0.08)";
-    const step = Math.max(18, Math.round(W / 38));
-    for (let y = step; y < H; y += step) {
-      for (let x = step; x < W; x += step) {
-        ctx.fillRect(x, y, 1.5, 1.5);
-      }
-    }
+    StudioUI.plotGrid(ctx, W, H, W / 14);
 
     const padX = Math.round(W * 0.06);
-    const padTop = Math.round(H * 0.13);
-    const padBot = Math.round(H * 0.07);
+    const padTop = Math.max(40, Math.round(H * 0.13));
+    const padBot = Math.max(18, Math.round(H * 0.07));
     const scale = Math.min((W - padX * 2) / cw, (H - padTop - padBot) / totalH);
     const drawW = cw * scale;
     const drawH = totalH * scale;
@@ -201,16 +189,16 @@
     const oy = padTop;
 
     const fontPx = Math.max(10, Math.round(Math.min(W, H) * 0.017));
-    ctx.font = `600 ${fontPx}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    ctx.font = `400 ${fontPx}px JetBrains Mono, monospace`;
 
     // Container frame & width ruler
-    ctx.strokeStyle = "rgba(82,219,255,0.45)";
+    ctx.strokeStyle = "rgba(156,203,219,0.45)";
     ctx.lineWidth = 1.5;
     ctx.strokeRect(ox, oy, drawW, drawH);
 
     // Top ruler line
     const ry = oy - fontPx * 1.9;
-    ctx.strokeStyle = "rgba(148,163,184,0.45)";
+    ctx.strokeStyle = "rgba(157,167,170,0.45)";
     ctx.beginPath();
     ctx.moveTo(ox, ry);
     ctx.lineTo(ox + drawW, ry);
@@ -222,7 +210,7 @@
 
     const dirLabel = state.gridRtl ? "← RTL" : "LTR →";
     const rulerTxt = `${cw}px · ${cols} cols · gap ${state.gridGap}px · ${state.gridDense ? "DENSE" : "SPARSE"} · ${dirLabel}`;
-    ctx.fillStyle = "#52dbff";
+    ctx.fillStyle = colors.secondary;
     ctx.textAlign = "center";
     ctx.textBaseline = "bottom";
     ctx.fillText(rulerTxt, ox + drawW * 0.5, ry - 4);
@@ -236,14 +224,14 @@
       const minPx = tracks[c * 6 + 2];
       const fr = tracks[c * 6 + 3];
       const locked = tracks[c * 6 + 4] > 0.5;
-      ctx.fillStyle = locked ? "rgba(255,120,31,0.06)" : "rgba(82,219,255,0.045)";
+      ctx.fillStyle = locked ? "rgba(255,113,61,0.06)" : "rgba(156,203,219,0.045)";
       ctx.fillRect(tx, oy, tw, drawH);
-      ctx.strokeStyle = locked ? "rgba(255,120,31,0.28)" : "rgba(148,163,184,0.16)";
+      ctx.strokeStyle = locked ? "rgba(255,113,61,0.28)" : "rgba(157,167,170,0.16)";
       ctx.setLineDash([4, 4]);
       ctx.strokeRect(tx, oy, tw, drawH);
       ctx.setLineDash([]);
       if (tw > fontPx * 3.8) {
-        ctx.fillStyle = locked ? "#ff781f" : "#93a1b8";
+        ctx.fillStyle = locked ? colors.signal : colors.muted;
         ctx.textAlign = "center";
         ctx.textBaseline = "bottom";
         ctx.fillText(
@@ -251,10 +239,10 @@
           tx + tw * 0.5,
           oy - 4
         );
-        ctx.fillStyle = "rgba(148,163,184,0.65)";
-        ctx.font = `500 ${Math.max(9, fontPx - 2)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+        ctx.fillStyle = "rgba(157,167,170,0.65)";
+        ctx.font = `400 ${Math.max(9, fontPx - 2)}px JetBrains Mono, monospace`;
         ctx.fillText(locked ? `min(${minPx})` : `${fr.toFixed(1)}fr`, tx + tw * 0.5, oy + drawH + fontPx + 2);
-        ctx.font = `600 ${fontPx}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+        ctx.font = `400 ${fontPx}px JetBrains Mono, monospace`;
       }
     }
 
@@ -292,14 +280,14 @@
           const hw = tracks[cc * 6 + 1] * scale;
           const hy = oy + rowData[rr * 2] * scale;
           const hh = rowData[rr * 2 + 1] * scale;
-          ctx.fillStyle = "rgba(251,113,133,0.06)";
+          ctx.fillStyle = "rgba(255,129,118,0.06)";
           ctx.fillRect(hx + 1, hy + 1, Math.max(0, hw - 2), Math.max(0, hh - 2));
-          ctx.strokeStyle = "rgba(251,113,133,0.34)";
+          ctx.strokeStyle = "rgba(255,129,118,0.34)";
           ctx.setLineDash([4, 4]);
           ctx.strokeRect(hx + 1, hy + 1, Math.max(0, hw - 2), Math.max(0, hh - 2));
           ctx.setLineDash([]);
           if (hw > 34 && hh > 20) {
-            ctx.fillStyle = "rgba(251,113,133,0.65)";
+            ctx.fillStyle = "rgba(255,129,118,0.65)";
             ctx.textAlign = "center";
             ctx.textBaseline = "middle";
             ctx.fillText("HOLE", hx + hw * 0.5, hy + hh * 0.5);
@@ -326,22 +314,22 @@
 
       ctx.fillStyle = fill;
       ctx.beginPath();
-      ctx.roundRect(dx, dy, dw, dh, Math.min(8, Math.max(3, 6 * scale)));
+      StudioUI.panelPath(ctx, dx, dy, dw, dh, Math.min(8, Math.max(3, 6 * scale)));
       ctx.fill();
       ctx.strokeStyle = stroke;
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1;
       ctx.stroke();
 
       if (dw > 30 && dh > 22) {
-        ctx.fillStyle = "#edf2ff";
+        ctx.fillStyle = colors.ink;
         ctx.textAlign = "left";
         ctx.textBaseline = "top";
         ctx.fillText(`#${i + 1}`, dx + 8, dy + 6);
         if (dw > 66 && dh > 38) {
-          ctx.fillStyle = "rgba(237,242,255,0.72)";
-          ctx.font = `500 ${Math.max(9, fontPx - 2)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+          ctx.fillStyle = "rgba(243,242,235,0.72)";
+          ctx.font = `400 ${Math.max(9, fontPx - 2)}px JetBrains Mono, monospace`;
           ctx.fillText(`${Math.round(w)}×${Math.round(h)}px`, dx + 8, dy + 8 + fontPx);
-          ctx.font = `600 ${fontPx}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+          ctx.font = `400 ${fontPx}px JetBrains Mono, monospace`;
         }
       }
 
@@ -356,9 +344,9 @@
     }
   }
 
-  function updateTelemetry(tel) {
+  function updateTelemetry(tel, paused) {
     $("tel-frame").textContent = "F" + Math.round(tel[TEL.FRAME]);
-    const fpsStr = state.fpsSmooth.toFixed(0);
+    const fpsStr = paused ? "0" : state.fpsSmooth.toFixed(0);
     $("b-fps").textContent = fpsStr;
     $("t-fps").textContent = fpsStr + " fps";
 
@@ -411,22 +399,17 @@
     }
   }
 
-  function frame(ts) {
-    if (!state.lastTs) state.lastTs = ts;
-    const rawDt = (ts - state.lastTs) / 1000;
-    state.lastTs = ts;
+  function frame(ts, paused, advance) {
+    const rawDt = paused || !state.lastTs ? 1 / 60 : (ts - state.lastTs) / 1000;
+    state.lastTs = paused ? 0 : ts;
     const dt = Math.min(0.04, Math.max(0.004, rawDt));
     if (rawDt > 0.001) {
       state.fpsSmooth = state.fpsSmooth * 0.9 + (1 / rawDt) * 0.1;
     }
 
-    if (state.mode !== 2) {
-      state.wasm.step_studio(dt);
-    } else if (state.gridDirty) {
-      state.wasm.step_studio(dt);
-    }
+    if (state.mode === 2 ? state.gridDirty : advance) state.wasm.step_studio(dt);
 
-    if (state.mode === 1 && state.autoSpin) {
+    if (advance && state.mode === 1 && state.autoSpin) {
       state.yaw += dt * 0.55;
     }
 
@@ -439,8 +422,7 @@
       drawGrid(tel);
     }
 
-    updateTelemetry(tel);
-    state.rafId = requestAnimationFrame(frame);
+    updateTelemetry(tel, paused);
   }
 
   function pointerPos(ev) {
@@ -599,6 +581,7 @@
   }
 
   async function boot() {
+    await StudioUI.loadFonts();
     try {
       const resp = await fetch("fluid_sdf_studio.wasm");
       if (!resp.ok) throw new Error(`HTTP ${resp.status} loading fluid_sdf_studio.wasm`);
@@ -636,7 +619,11 @@
       resizeCanvas();
       bindEvents();
       setMode(0);
-      state.rafId = requestAnimationFrame(frame);
+      // Prepare a still of the actual flow when autoplay is disabled.
+      if (StudioUI.reduced) {
+        for (let i = 0; i < 36; i++) state.wasm.step_studio(1 / 60);
+      }
+      StudioUI.simulation(stage, $("sim-play"), $("sim-step"), frame);
     } catch (err) {
       showError("Failed to boot Blood WASM studio: " + (err && err.message ? err.message : String(err)));
     }

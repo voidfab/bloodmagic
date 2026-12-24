@@ -13,7 +13,7 @@ use gpui::{
 };
 
 use crate::theme::{
-    format_telemetry_pill, HostPalette, HostThemeId, HEADER_HEIGHT, STATUS_HEIGHT, TOOLBAR_HEIGHT,
+    format_telemetry, HostPalette, HostThemeId, CHROME_PAD, HEADER_HEIGHT, STATUS_HEIGHT, TOOLBAR_HEIGHT,
 };
 
 struct BloodMagicHostApp {
@@ -22,13 +22,12 @@ struct BloodMagicHostApp {
     signals: SignalBinding,
     view: Entity<BloodMagicView>,
     focus_handle: FocusHandle,
-    last_event: String,
 }
 
 impl BloodMagicHostApp {
     fn new(cx: &mut Context<Self>) -> Self {
         let active_widget = WidgetKind::Charts;
-        let active_theme = HostThemeId::Obsidian;
+        let active_theme = HostThemeId::Industrial;
         let view = cx.new(|cx| {
             let mut v = BloodMagicView::new(active_widget, 1280.0, 590.0, 2.0, cx)
                 .expect("create BloodMagicView");
@@ -43,7 +42,6 @@ impl BloodMagicHostApp {
             signals,
             view,
             focus_handle: cx.focus_handle(),
-            last_event: "ready".to_string(),
         }
     }
 
@@ -65,11 +63,11 @@ impl BloodMagicHostApp {
             v
         });
         self.signals = SignalBinding::from_surface(self.view.read(cx).surface()).unwrap_or_default();
-        self.last_event = format!("widget -> {}", kind.name());
         cx.notify();
     }
 
     fn select_theme(&mut self, theme: HostThemeId, cx: &mut Context<Self>) {
+        if self.active_theme == theme { return; }
         self.active_theme = theme;
         let mut signals = self.signals;
         self.view.update(cx, |v, cx| {
@@ -82,7 +80,6 @@ impl BloodMagicHostApp {
             cx.notify();
         });
         self.signals = signals;
-        self.last_event = format!("theme -> {}", theme.name());
         cx.notify();
     }
 
@@ -95,7 +92,6 @@ impl BloodMagicHostApp {
             cx.notify();
         });
         self.signals = signals;
-        self.last_event = format!("param -> {next}");
         cx.notify();
     }
 
@@ -113,9 +109,11 @@ impl BloodMagicHostApp {
             "0" => self.select_widget(WidgetKind::EffectsSummary, window, cx),
             "+" | "=" => self.adjust_param(10, cx),
             "-" | "_" => self.adjust_param(-10, cx),
-            "t" | "T" => self.select_theme(self.active_theme.next(), cx),
-            other => {
-                let code = other.bytes().next().map(u32::from).unwrap_or(0);
+            "t" | "T" if !ev.is_held => self.select_theme(self.active_theme.next(), cx),
+            other if !ev.is_held => {
+                let Some(code) = bloodmagic_gpui::gpui_element::gpui_keycode(other) else {
+                    return;
+                };
                 let mut signals = self.signals;
                 self.view.update(cx, |v, cx| {
                     let mods = bloodmagic_gpui::gpui_element::gpui_modifiers(ev.keystroke.modifiers);
@@ -125,11 +123,56 @@ impl BloodMagicHostApp {
                 });
                 self.signals = signals;
                 self.active_theme = HostThemeId::from_bm_theme(self.view.read(cx).surface().theme());
-                self.last_event = format!("key -> {other}");
                 cx.notify();
             }
+            _ => {}
         }
     }
+}
+
+fn studio_mark(color: gpui::Rgba) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let pos = |x, y| bounds.origin + gpui::point(px(x), px(y));
+            let mut path = gpui::PathBuilder::fill();
+            for x in [0.0, 8.0] {
+                path.move_to(pos(x, 16.0));
+                path.line_to(pos(x + 6.0, 0.0));
+                path.line_to(pos(x + 11.0, 0.0));
+                path.line_to(pos(x + 5.0, 16.0));
+                path.close();
+            }
+            if let Ok(mark) = path.build() {
+                window.paint_path(mark, color);
+            }
+        },
+    )
+    .w(px(19.0))
+    .h(px(16.0))
+    .flex_shrink_0()
+}
+
+fn selector(
+    id: (&'static str, usize),
+    pal: HostPalette,
+    active: bool,
+    label: String,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h_full()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .px(px(10.0))
+        .text_size(px(11.0))
+        .cursor_pointer()
+        .text_color(rgb(if active { pal.text_primary } else { pal.text_muted }))
+        .border_b_2()
+        .border_color(rgb(if active { pal.accent } else { pal.bg_panel }))
+        .hover(move |s| s.bg(rgb(pal.bg_active)).text_color(rgb(pal.text_primary)))
+        .child(label)
 }
 
 impl Render for BloodMagicHostApp {
@@ -142,225 +185,169 @@ impl Render for BloodMagicHostApp {
         self.active_theme = HostThemeId::from_bm_theme(self.view.read(cx).surface().theme());
         let pal = self.active_theme.palette();
         let telemetry = self.view.read(cx).last_telemetry().unwrap_or_default();
-        let scale = window.scale_factor();
-        let pill_label = format_telemetry_pill(
-            telemetry.gpu_us,
-            telemetry.heap_allocs,
-            telemetry.iosurface_id,
-            scale,
-        );
-
+        let width = f32::from(window.viewport_size().width);
         let header = div()
             .h(px(HEADER_HEIGHT))
             .w_full()
-            .px_4()
+            .px(px(CHROME_PAD))
             .flex()
-            .flex_row()
+            .flex_shrink_0()
             .items_center()
             .justify_between()
-            .bg(HostPalette::gpui_color(pal.bg_chrome))
+            .overflow_hidden()
+            .bg(rgb(pal.bg_chrome))
             .border_b_1()
-            .border_color(HostPalette::gpui_color(pal.border))
+            .border_color(rgb(pal.border))
             .child(
                 div()
                     .flex()
-                    .flex_row()
                     .items_center()
-                    .gap_3()
+                    .gap(px(11.0))
+                    .child(studio_mark(rgb(pal.text_primary)))
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(HostPalette::gpui_color(pal.text_primary))
-                            .child("BloodMagic Host"),
+                            .font_family("IBM Plex Sans Condensed")
+                            .text_size(px(17.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal.text_primary))
+                            .child("BLOODMAGIC HOST"),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(HostPalette::gpui_color(pal.text_muted))
-                            .child(format!("GPUI 0.2 · bm_cabi v{} · Metal", abi_version())),
-                    ),
+                    .when(width >= 920.0, |row| {
+                        row.child(
+                            div()
+                                .ml(px(9.0))
+                                .font_family("JetBrains Mono")
+                                .text_size(px(10.0))
+                                .text_color(rgb(pal.text_muted))
+                                .child(format!("GPUI 0.2   /   C ABI v{}   /   10 METAL WIDGETS", abi_version())),
+                        )
+                    }),
             )
-            .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .rounded_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .bg(HostPalette::gpui_color(pal.bg_pill))
-                    .border_1()
-                    .border_color(HostPalette::gpui_color(pal.border))
-                    .child(
-                        div()
-                            .w(px(8.0))
-                            .h(px(8.0))
-                            .rounded_full()
-                            .bg(HostPalette::gpui_color(pal.ok)),
+            .when(width >= 370.0 && telemetry.frame_index > 0, |header| {
+                let timing = if width >= 640.0 {
+                    format_telemetry(
+                        telemetry.gpu_us,
+                        telemetry.heap_allocs,
+                        telemetry.iosurface_id,
+                        window.scale_factor(),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(HostPalette::gpui_color(pal.text_primary))
-                            .child(pill_label),
-                    ),
-            );
+                } else {
+                    format!("GPU {:.2} ms", telemetry.gpu_us as f32 / 1000.0)
+                };
+                header.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(div().size(px(5.0)).bg(rgb(if telemetry.heap_allocs == 0 {
+                            pal.ok
+                        } else {
+                            pal.accent
+                        })))
+                        .child(
+                            div()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(10.5))
+                                .text_color(rgb(pal.text_primary))
+                                .child(timing),
+                        ),
+                )
+            });
 
-        let mut widget_tabs = div().flex().flex_row().items_center().gap_2();
+        let mut widgets = div()
+            .id("widgets")
+            .h_full()
+            .flex()
+            .min_w_0()
+            .overflow_x_scroll();
         for (idx, kind) in WidgetKind::ALL.into_iter().enumerate() {
-            let is_active = self.active_widget == kind;
-            widget_tabs = widget_tabs.child(
-                div()
-                    .id(("widget-tab", idx))
-                    .px_3()
-                    .py_1()
-                    .rounded_md()
-                    .text_xs()
-                    .cursor_pointer()
-                    .bg(HostPalette::gpui_color(if is_active {
-                        pal.bg_active
-                    } else {
-                        pal.bg_pill
-                    }))
-                    .border_1()
-                    .border_color(HostPalette::gpui_color(if is_active {
-                        pal.border_active
-                    } else {
-                        pal.border
-                    }))
-                    .text_color(HostPalette::gpui_color(if is_active {
-                        pal.text_primary
-                    } else {
-                        pal.text_muted
-                    }))
+            let name = match kind {
+                WidgetKind::EffectsSummary => "Effects",
+                _ => kind.name(),
+            };
+            let label = format!("{} {}", (idx + 1) % 10, name);
+            widgets = widgets.child(
+                selector(("widget-tab", idx), pal, self.active_widget == kind, label)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_widget(kind, window, cx);
-                    }))
-                    .child(format!("{} {}", idx + 1, kind.name())),
+                    })),
             );
         }
 
-        let mut theme_tabs = div().flex().flex_row().items_center().gap_2().child(
-            div()
-                .text_xs()
-                .text_color(HostPalette::gpui_color(pal.text_muted))
-                .child("Theme:"),
-        );
-        for (idx, th) in HostThemeId::ALL.into_iter().enumerate() {
-            let is_active = self.active_theme == th;
-            theme_tabs = theme_tabs.child(
-                div()
-                    .id(("theme-tab", idx))
-                    .px_3()
-                    .py_1()
-                    .rounded_md()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .text_xs()
-                    .cursor_pointer()
-                    .bg(HostPalette::gpui_color(if is_active {
-                        pal.bg_active
-                    } else {
-                        pal.bg_pill
-                    }))
-                    .border_1()
-                    .border_color(HostPalette::gpui_color(if is_active {
-                        pal.border_active
-                    } else {
-                        pal.border
-                    }))
-                    .text_color(HostPalette::gpui_color(if is_active {
-                        pal.text_primary
-                    } else {
-                        pal.text_muted
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_theme(th, cx);
-                    }))
-                    .child(
-                        div()
-                            .w(px(8.0))
-                            .h(px(8.0))
-                            .rounded_full()
-                            .bg(rgb(th.palette().accent)),
-                    )
-                    .child(th.name()),
+        let mut themes = div().h_full().flex().flex_shrink_0().ml(px(8.0));
+        if width >= 1180.0 {
+            for (idx, theme) in HostThemeId::ALL.into_iter().enumerate() {
+                themes = themes.child(
+                    selector(("theme-tab", idx), pal, self.active_theme == theme, theme.name().into())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_theme(theme, cx);
+                        })),
+                );
+            }
+        } else {
+            themes = themes.child(
+                selector(("cycle-theme", 0), pal, true, format!("[T]  {}", self.active_theme.name()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_theme(this.active_theme.next(), cx);
+                    })),
             );
         }
-
         let toolbar = div()
             .h(px(TOOLBAR_HEIGHT))
             .w_full()
-            .px_4()
+            .px(px(CHROME_PAD))
             .flex()
-            .flex_row()
+            .flex_shrink_0()
             .items_center()
             .justify_between()
-            .bg(HostPalette::gpui_color(pal.bg_panel))
+            .bg(rgb(pal.bg_panel))
             .border_b_1()
-            .border_color(HostPalette::gpui_color(pal.border))
-            .child(widget_tabs)
-            .child(theme_tabs);
+            .border_color(rgb(pal.border))
+            .child(widgets)
+            .child(themes);
 
         let viewport = div()
             .flex_1()
             .w_full()
             .overflow_hidden()
-            .p_2()
-            .child(
-                div()
-                    .size_full()
-                    .rounded_lg()
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(HostPalette::gpui_color(pal.border))
-                    .child(self.view.clone()),
-            );
+            .child(self.view.clone());
 
         let status = div()
             .h(px(STATUS_HEIGHT))
             .w_full()
-            .px_4()
+            .px(px(CHROME_PAD))
             .flex()
-            .flex_row()
+            .flex_shrink_0()
             .items_center()
             .justify_between()
-            .bg(HostPalette::gpui_color(pal.bg_chrome))
+            .overflow_hidden()
+            .bg(rgb(pal.bg_chrome))
             .border_t_1()
-            .border_color(HostPalette::gpui_color(pal.border))
-            .text_xs()
-            .child(
-                div()
-                    .text_color(HostPalette::gpui_color(pal.text_muted))
-                    .child(format!(
-                        "Events -> BloodMagicView ({})  |  [1-9,0] Widget  [T] Theme  [+/-] Param",
-                        self.last_event
-                    )),
-            )
-            .child(
-                div()
-                    .text_color(HostPalette::gpui_color(pal.accent))
-                    .child(format!(
-                        "bm_signals[p={} ep={} sel={} sum={}] · {} · {}x{} · 0-alloc: {}",
-                        self.signals.value(SignalId::ParamScalar),
-                        self.signals.value(SignalId::DirtyEpoch),
-                        self.signals.value(SignalId::SelectedIndex),
-                        self.signals.value(SignalId::DerivedSummary),
-                        self.active_widget.name(),
-                        telemetry.width,
-                        telemetry.height,
-                        telemetry.heap_allocs == 0
-                    )),
-            );
+            .border_color(rgb(pal.border))
+            .font_family("JetBrains Mono")
+            .text_size(px(10.0))
+            .text_color(rgb(pal.text_muted))
+            .when(width >= 480.0, |bar| {
+                bar.child("[1-0] Widget    [T] Theme    [+/-] Param    [Space] Play / pause    [R] Reset")
+            })
+            .when(width >= 965.0 || width < 480.0, |bar| {
+                bar.child(format!(
+                    "PARAM {}    EPOCH {}    SEL {}    SUM {}    /    {} x {}",
+                    self.signals.value(SignalId::ParamScalar),
+                    self.signals.value(SignalId::DirtyEpoch),
+                    self.signals.value(SignalId::SelectedIndex),
+                    self.signals.value(SignalId::DerivedSummary),
+                    telemetry.width,
+                    telemetry.height,
+                ))
+            });
 
         div()
             .size_full()
             .flex()
             .flex_col()
+            .font_family("Inter")
+            .font_weight(gpui::FontWeight::MEDIUM)
             .bg(HostPalette::gpui_color(pal.bg_canvas))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
@@ -419,13 +406,22 @@ fn main() {
         }
         Ok(None) => {
             Application::new().run(|cx: &mut App| {
+                let _ = cx.text_system().add_fonts(vec![
+                    theme::FONT_HEADING.into(),
+                    theme::FONT_INTERFACE.into(),
+                    theme::FONT_READOUT.into(),
+                ]);
                 let bounds = Bounds::centered(None, size(px(1280.0), px(720.0)), cx);
                 cx.open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         ..Default::default()
                     },
-                    |_, cx| cx.new(BloodMagicHostApp::new),
+                    |window, cx| {
+                        let host = cx.new(BloodMagicHostApp::new);
+                        host.read(cx).focus_handle.focus(window);
+                        host
+                    },
                 )
                 .expect("open BloodMagicHostApp window");
                 cx.activate(true);
@@ -458,7 +454,7 @@ mod tests {
     #[test]
     fn headless_capture_all_widgets_zero_alloc() {
         for kind in WidgetKind::ALL {
-            let cap = proof::capture_widget(kind, HostThemeId::Obsidian, 640, 360)
+            let cap = proof::capture_widget(kind, HostThemeId::Industrial, 640, 360)
                 .expect("capture widget");
             assert_eq!(cap.max_allocs, 0);
             assert!(cap.iosurface_id > 0);

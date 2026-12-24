@@ -4,21 +4,18 @@
 const TAB_BAR_H = 30;
 const ZONE_LABELS = ["", "MERGE TAB", "SPLIT LEFT", "SPLIT RIGHT", "SPLIT TOP", "SPLIT BOTTOM"];
 
+const { palette } = StudioUI;
 const THEMES = [
   {
-    name: "OBSIDIAN IDE",
+    name: "INDUSTRIAL",
     isLight: false,
-    css: {
-      bg: "#090c12", chrome: "#0d121c", chromeHi: "#151e30",
-      border: "#1e2a3f", text: "#e8f0fc", dim: "#7c8fa8",
-      accent: "#38bdf8", emerald: "#22e695", amber: "#f59e0b"
-    },
-    bg: "#090c12", paneBg: "#0e131e", paneActive: "#111724",
-    tabStrip: "#0a0e16", tabActive: "#151e2f", tabHover: "#121a29",
-    border: "#1e2a3f", borderHi: "#38bdf8",
-    textHi: "#e8f0fc", textDim: "#8499b8", textMuted: "#516582",
-    accent: "#38bdf8", amber: "#f59e0b", emerald: "#22e695", purple: "#a78bfa", rose: "#fb7185",
-    gutter: "#0b101a", chrome: "#0d121c"
+    css: StudioUI.chrome,
+    bg: palette.bed, paneBg: palette.bed, paneActive: palette.face,
+    tabStrip: palette.face, tabActive: palette.raised, tabHover: palette.raised,
+    border: palette.rule, borderHi: palette.edge,
+    textHi: palette.ink, textDim: palette.secondary, textMuted: palette.muted,
+    accent: palette.signal, amber: palette.warn, emerald: palette.ok, purple: palette.info, rose: palette.fault,
+    gutter: palette.face, chrome: palette.face
   },
   {
     name: "PAPER STUDIO",
@@ -80,6 +77,7 @@ function applyThemeVars(themeId) {
   lastThemeId = themeId;
   const t = THEMES[themeId % THEMES.length];
   const root = document.documentElement.style;
+  root.colorScheme = t.isLight ? "light" : "dark";
   root.setProperty("--bg", t.css.bg);
   root.setProperty("--chrome", t.css.chrome);
   root.setProperty("--chrome-hi", t.css.chromeHi);
@@ -89,7 +87,7 @@ function applyThemeVars(themeId) {
   root.setProperty("--accent", t.css.accent);
   root.setProperty("--emerald", t.css.emerald);
   root.setProperty("--amber", t.css.amber);
-  btnTheme.textContent = `[T] ${t.name}`;
+  btnTheme.textContent = `${t.name}   T`;
 }
 
 function readStats() {
@@ -165,7 +163,129 @@ function readDragTitle() {
 
 function roundRect(x, y, w, h, r) {
   ctx.beginPath();
-  ctx.roundRect(x, y, w, h, r);
+  StudioUI.panelPath(ctx, x, y, Math.max(0, w), Math.max(0, h), r);
+}
+
+// Orthographic view of the vented rotor. Z is the distance from the face in
+// units of the outside radius. Keep the light fixed as the part turns.
+function drawRotor(x, y, w, h, theme, time) {
+  const r = Math.min(w * 0.43, (h - 20) * 0.5);
+  if (r < 14) return;
+  const tau = Math.PI * 2;
+  const theta = time * 0.32 + Math.PI * 1.16;
+  const slope = 0.69;
+  const depth = Math.sqrt(1 - slope * slope);
+  const cx = x + w / 2, cy = y + h / 2;
+  ctx.fillStyle = theme.paneBg;
+  ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = theme.border;
+  ctx.globalAlpha = 0.46;
+  for (let i = -Math.floor(w / 96); i <= w / 96; i++) {
+    ctx.fillRect(Math.floor(cx) + i * 48, y, 1, h);
+  }
+  for (let i = -Math.floor(h / 96); i <= h / 96; i++) {
+    ctx.fillRect(x, Math.floor(cy) + i * 48, w, 1);
+  }
+  ctx.globalAlpha = 1;
+  ctx.save();
+  ctx.translate(cx, cy - r * 0.05);
+  ctx.rotate(-0.49);
+  ctx.scale(r, r);
+
+  function metal(...colors) {
+    const grad = ctx.createLinearGradient(-1, -0.22, 1, 0.17);
+    colors.forEach((color, i) => grad.addColorStop(i / (colors.length - 1), color));
+    return grad;
+  }
+  function ring(radius, z, fill, stroke, lineWidth = 0.005) {
+    ctx.beginPath();
+    ctx.ellipse(0, -z * depth, radius, radius * slope, 0, 0, tau);
+    ctx.fillStyle = fill;
+    ctx.fill();
+    if (stroke) {
+      ctx.lineWidth = lineWidth;
+      ctx.strokeStyle = stroke;
+      ctx.stroke();
+    }
+  }
+  function vertex(radius, angle, z) {
+    ctx.lineTo(radius * Math.cos(angle), radius * Math.sin(angle) * slope - z * depth);
+  }
+  const rim = metal("#93948f", "#e0dfd6", "#878b89", "#515652", "#a1a5a1", "#757872");
+  const wall = metal("#444844", "#868884", "#2a2c2a", "#141616", "#565958", "#222523");
+  const groove = "#1b1e1e";
+  // Turned rim, circumferential grooves and scale.
+  ring(0.99, -0.195, "#101112");
+  ring(1, -0.147, wall, "#333633");
+  ring(1, -0.102, wall, groove);
+  ring(1, -0.068, wall, "#777a76");
+  ring(1, 0, rim, "#cecec4");
+  ring(0.975, 0, rim, "#464946");
+  ctx.beginPath();
+  for (let i = 0; i < 120; i++) {
+    const a = theta + i * tau / 120;
+    ctx.moveTo(0.97 * Math.cos(a), 0.97 * Math.sin(a) * slope);
+    vertex(i % 5 ? 0.951 : 0.925, a, 0);
+  }
+  ctx.lineWidth = 0.006;
+  ctx.strokeStyle = groove;
+  ctx.stroke();
+  ring(0.91, 0, rim, "#52554e");
+  ring(0.886, 0, wall, "#deded2");
+  ring(0.853, -0.016, rim, groove);
+  ring(0.799, -0.016, groove, "#c7c7bc");
+  // Index strip spans the top of the rim.
+  ctx.beginPath();
+  for (let i = 0; i <= 8; i++) vertex(0.998, theta + i * 0.019, 0);
+  for (let i = 8; i >= 0; i--) vertex(0.81, theta + i * 0.019, 0);
+  ctx.closePath();
+  ctx.fillStyle = theme.accent;
+  ctx.fill();
+
+  // Slotted ventilation channel. Each fin has an exposed side and a bevel.
+  ctx.save();
+  ctx.beginPath();
+  ctx.ellipse(0, 0.016 * depth, 0.798, 0.798 * slope, 0, 0, tau);
+  ctx.clip();
+  ring(0.799, -0.016, wall);
+  ring(0.805, -0.14, "#0a0c0b");
+  for (let i = 0; i < 24; i++) {
+    const a = theta + i * tau / 24;
+    const b = a + 0.13;
+    const side = Math.cos(a) > 0 ? 0.093 : 0;
+    ctx.beginPath();
+    vertex(0.41, a + side, -0.14);
+    vertex(0.81, b + side, -0.14);
+    vertex(0.81, b + side, -0.043);
+    vertex(0.41, a + side, -0.043);
+    ctx.fillStyle = Math.cos(a) > 0 ? "#363935" : "#222523";
+    ctx.fill();
+    ctx.beginPath();
+    vertex(0.41, a, -0.043);
+    vertex(0.81, b, -0.043);
+    vertex(0.81, b + 0.093, -0.043);
+    vertex(0.41, a + 0.093, -0.043);
+    ctx.closePath();
+    ctx.fillStyle = wall;
+    ctx.fill();
+    ctx.strokeStyle = "#777b76";
+    ctx.lineWidth = 0.004;
+    ctx.stroke();
+  }
+  ctx.restore();
+  ring(0.468, -0.091, wall);
+  ring(0.468, 0.067, rim, "#b2b5b1");
+  ring(0.432, 0.067, wall, groove);
+  ring(0.374, 0.09, wall, "#8b8e88");
+  ring(0.29, 0.11, rim, groove);
+  ring(0.236, 0.11, wall, "#dfded4");
+  ring(0.16, 0.11, "#0e1110", "#aaada5", 0.01);
+  ctx.restore();
+
+  ctx.fillStyle = theme.textDim;
+  ctx.font = '400 11px "JetBrains Mono", monospace';
+  ctx.fillText("ROTOR   /   01", x + 12, y + 17);
+  if (h > 116) ctx.fillText(w > 214 ? "ORTHOGRAPHIC   /   24 SLOTS" : "24 SLOTS", x + 12, y + h - 16);
 }
 
 function drawPaneContent(lf, theme, timeS) {
@@ -180,7 +300,7 @@ function drawPaneContent(lf, theme, timeS) {
   ctx.clip();
 
   const k = lf.activeKind;
-  ctx.font = '11.5px ui-monospace, "SF Mono", Menlo, monospace';
+  ctx.font = '11.5px JetBrains Mono, monospace';
   ctx.textBaseline = "middle";
 
   if (k === 0) {
@@ -203,7 +323,7 @@ function drawPaneContent(lf, theme, timeS) {
       const ry = by + 8 + i * 21;
       if (ry > by + bh) return;
       if (r.active) {
-        ctx.fillStyle = theme.isLight ? "rgba(37,99,235,0.12)" : "rgba(56,189,248,0.14)";
+        ctx.fillStyle = theme.accent + '20';
         ctx.fillRect(bx, ry, bw, 20);
         ctx.fillStyle = theme.accent;
         ctx.fillRect(bx, ry, 2.5, 20);
@@ -219,9 +339,7 @@ function drawPaneContent(lf, theme, timeS) {
       ctx.fillText(r.txt, bx + 10 + r.d * 10, ry + 10);
       if (r.mod) {
         ctx.fillStyle = r.mod === "amber" ? theme.amber : theme.emerald;
-        ctx.beginPath();
-        ctx.arc(bx + bw - 14, ry + 10, 3, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.fillRect(bx + bw - 16, ry + 8, 4, 4);
       }
     });
   } else if (k === 1) {
@@ -231,34 +349,32 @@ function drawPaneContent(lf, theme, timeS) {
     ctx.fillRect(bx + 37, by, 1, bh);
 
     const lines = [
-      { c: theme.textMuted, t: "// bm_dock GPU glass prism shader" },
-      { c: theme.purple, t: "@group(0) @binding(0) var<uniform> u: Frame;" },
-      { c: theme.accent, t: "struct DockHit { zone: u32, alpha: f32 };" },
-      { c: theme.textDim, t: "" },
-      { c: theme.amber, t: "@compute @workgroup_size(16, 16, 1)" },
-      { c: theme.purple, t: "fn dock_glass_pass(@builtin(global_id) g: vec3u) {" },
-      { c: theme.textHi, t: "  let uv = (vec2f(g.xy) + 0.5) / u.viewport;", active: true },
-      { c: theme.accent, t: "  let d = sd_rounded_box(uv - u.box_c, u.ext, 8.0);" },
-      { c: theme.emerald, t: "  let rim = smoothstep(2.4, 0.0, abs(d)) * u.glow;" },
-      { c: theme.textHi, t: "  let fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.0);" },
-      { c: theme.amber, t: "  let glass = mix(u.bg_rgb, u.accent_rgb, 0.22);" },
-      { c: theme.textHi, t: "  let out_rgb = glass + rim * u.accent_rgb * 0.85;" },
-      { c: theme.emerald, t: "  textureStore(stage_out, g.xy, vec4f(out_rgb, 1.0));" },
-      { c: theme.purple, t: "}" },
-      { c: theme.textMuted, t: "// Pure Blood binary split-tree: 0 heap allocs" }
+      { c: theme.textMuted, t: "// Rotor profile in local coordinates" },
+      { c: theme.textHi, t: "fn rotor(p: vec3f) -> f32 {" },
+      { c: theme.purple, t: "    let r = length(p.xy);" },
+      { c: theme.purple, t: "    let a = atan2(p.y, p.x);" },
+      { c: theme.amber, t: "    let step = 6.283185 / 24.0;" },
+      { c: theme.textDim, t: "    let fin = a - step * round(a / step);" },
+      { c: theme.textHi, t: "    let slot = abs(fin) - 0.047;", active: true },
+      { c: theme.purple, t: "    let rim = abs(r - 0.9) - 0.10;" },
+      { c: theme.purple, t: "    let hub = abs(r - 0.3) - 0.14;" },
+      { c: theme.textDim, t: "    let vane = max(slot, abs(r - 0.62) - 0.2);" },
+      { c: theme.amber, t: "    let d = min(min(hub, rim), vane);" },
+      { c: theme.emerald, t: "    return max(d, abs(p.z) - 0.08);" },
+      { c: theme.textHi, t: "}" }
     ];
     lines.forEach((ln, i) => {
       const ry = by + 10 + i * 19;
       if (ry > by + bh) return;
       if (ln.active) {
-        ctx.fillStyle = theme.isLight ? "rgba(37,99,235,0.09)" : "rgba(56,189,248,0.11)";
+        ctx.fillStyle = theme.accent + "18";
         ctx.fillRect(bx + 38, ry - 8, bw - 38, 19);
       }
       ctx.fillStyle = ln.active ? theme.accent : theme.textMuted;
       ctx.fillText(String(i + 1).padStart(2, " "), bx + 11, ry + 1);
       ctx.fillStyle = ln.c;
       ctx.fillText(ln.t, bx + 48, ry + 1);
-      if (ln.active && Math.sin(timeS * 6.0) > -0.1) {
+      if (ln.active && (StudioUI.reduced || Math.sin(timeS * 6.0) > -0.1)) {
         const cw = ctx.measureText(ln.t).width;
         ctx.fillStyle = theme.accent;
         ctx.fillRect(bx + 49 + cw, ry - 6, 2, 14);
@@ -291,73 +407,7 @@ function drawPaneContent(lf, theme, timeS) {
       ctx.fillRect(barX, ry + 8, barW * pct, 8);
     });
   } else if (k === 3) {
-    const grad = ctx.createLinearGradient(bx, by, bx, by + bh);
-    grad.addColorStop(0, "#090f1d");
-    grad.addColorStop(1, "#132038");
-    ctx.fillStyle = grad;
-    ctx.fillRect(bx, by, bw, bh);
-
-    const cx = bx + bw * 0.5;
-    const cy = by + bh * 0.5;
-    const rad = Math.min(bw, bh) * 0.26;
-
-    ctx.strokeStyle = "rgba(56, 189, 248, 0.22)";
-    ctx.lineWidth = 1;
-    for (let i = -6; i <= 6; i++) {
-      ctx.beginPath();
-      ctx.moveTo(cx + i * 16, cy + bh * 0.14);
-      ctx.lineTo(cx + i * 74, by + bh);
-      ctx.stroke();
-    }
-    for (let r = 0; r < 5; r++) {
-      const t = ((r + (timeS * 0.5) % 1) / 5);
-      const gy = cy + bh * 0.14 + t * t * bh * 0.36;
-      ctx.beginPath();
-      ctx.moveTo(bx, gy);
-      ctx.lineTo(bx + bw, gy);
-      ctx.stroke();
-    }
-
-    const aura = ctx.createRadialGradient(cx, cy, 4, cx, cy, rad * 2.1);
-    aura.addColorStop(0, "rgba(56, 189, 248, 0.32)");
-    aura.addColorStop(0.5, "rgba(167, 139, 250, 0.14)");
-    aura.addColorStop(1, "rgba(0, 0, 0, 0)");
-    ctx.fillStyle = aura;
-    ctx.fillRect(bx, by, bw, bh);
-
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.strokeStyle = theme.accent;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.ellipse(0, 0, rad * 1.42, rad * 0.52, Math.sin(timeS * 0.5) * 0.2, 0, Math.PI * 2);
-    ctx.stroke();
-
-    ctx.rotate(timeS * 0.8);
-    ctx.beginPath();
-    for (let i = 0; i < 6; i++) {
-      const a = (i / 6) * Math.PI * 2;
-      const px = Math.cos(a) * rad;
-      const py = Math.sin(a) * rad;
-      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-    }
-    ctx.closePath();
-    const cg = ctx.createLinearGradient(-rad, -rad, rad, rad);
-    cg.addColorStop(0, "#38bdf8");
-    cg.addColorStop(0.5, "#a78bfa");
-    cg.addColorStop(1, "#22e695");
-    ctx.fillStyle = cg;
-    ctx.globalAlpha = 0.78;
-    ctx.fill();
-    ctx.globalAlpha = 1;
-    ctx.strokeStyle = "#e8f4ff";
-    ctx.lineWidth = 1.6;
-    ctx.stroke();
-    ctx.restore();
-
-    ctx.fillStyle = "rgba(230,242,255,0.85)";
-    ctx.fillText("3D VIEWPORT // LIVE WASM", bx + 10, by + 15);
-    ctx.fillText("60 FPS · ZERO ALLOCS", bx + 10, by + bh - 14);
+    drawRotor(bx, by, bw, bh, theme, timeS);
   } else if (k === 4) {
     const items = [
       { hdr: true, lbl: "DOCKING ENGINE" },
@@ -365,10 +415,10 @@ function drawPaneContent(lf, theme, timeS) {
       { lbl: "SPRING K    18", val: 0.74, col: theme.accent },
       { lbl: "AUTO PRUNE  ON", val: 0.92, col: theme.emerald },
       { lbl: "ZERO ALLOC  ON", val: 0.96, col: theme.emerald },
-      { hdr: true, lbl: "GLASS & OPTICS" },
-      { lbl: "BLUR RAD  12.4", val: 0.64, col: theme.purple },
-      { lbl: "SPECULAR  0.82", val: 0.82, col: theme.accent },
-      { lbl: "EDGE ZONE  27%", val: 0.42, col: theme.amber }
+      { hdr: true, lbl: "ROTOR PROFILE" },
+      { lbl: "SLOTS       24", val: 0.50, col: theme.purple },
+      { lbl: "RADIUS    1.00", val: 1, col: theme.textDim },
+      { lbl: "HUB       0.44", val: 0.44, col: theme.amber }
     ];
     items.forEach((it, i) => {
       const ry = by + 8 + i * 26;
@@ -416,7 +466,7 @@ function drawPaneContent(lf, theme, timeS) {
     ctx.fillStyle = theme.textHi;
     ctx.fillText(`FRAME BUDGET  ${(1000 / Math.max(fpsSmooth, 1)).toFixed(1)}ms  |  0 WASM ALLOCS`, bx + 12, by + 16);
     const cx = bx + 12, cy = by + 30, cw = Math.max(30, bw - 24), ch = Math.max(24, bh - 42);
-    ctx.fillStyle = theme.gutter;
+    ctx.fillStyle = theme.paneActive;
     ctx.fillRect(cx, cy, cw, ch);
     ctx.strokeStyle = theme.emerald;
     ctx.setLineDash([4, 4]);
@@ -447,6 +497,34 @@ function drawPaneContent(lf, theme, timeS) {
   ctx.restore();
 }
 
+// Blood keeps a minimum logical width of 480. On a compact viewport use
+// its pane zoom to show one workspace at a time without discarding the tree.
+const compact = matchMedia("(max-width: 780px)");
+const paneSelector = document.getElementById("paneSelector");
+let compactEntry = compact.matches;
+let compactZoom = false;
+let scaleX = 1;
+let scaleY = 1;
+
+function updatePaneMenu(st, leaves, tabs) {
+  if (st.zoomedLeaf < 0) {
+    const options = leaves.map(l => [l.nodeIdx, tabs[l.tabStart + l.activeLocal]?.title || "Empty"]);
+    const key = JSON.stringify(options);
+    if (paneSelector.dataset.panes !== key) {
+      paneSelector.replaceChildren(new Option("Overview", "-1"),
+        ...options.map(([id, label]) => new Option(label, id)));
+      paneSelector.dataset.panes = key;
+    }
+    if (compactEntry) {
+      const preview = leaves.find(l => l.activeKind === 3);
+      if (preview) ex.toggle_zoom_pane(preview.nodeIdx);
+    }
+  }
+  compactEntry = false;
+  compactZoom = st.zoomedLeaf >= 0;
+  paneSelector.value = String(st.zoomedLeaf);
+}
+
 function render(now) {
   const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
   lastTs = now;
@@ -466,13 +544,16 @@ function render(now) {
     ex.set_viewport(cw, ch);
   }
 
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  scaleX = cw / st.viewW;
+  scaleY = ch / st.viewH;
+  ctx.setTransform(dpr * scaleX, 0, 0, dpr * scaleY, 0, 0);
   ctx.fillStyle = theme.bg;
-  ctx.fillRect(0, 0, cw, ch);
+  ctx.fillRect(0, 0, st.viewW, st.viewH);
 
   const leaves = readLeaves(st.leafCount);
   const tabs = readTabs(st.tabCount);
   const splits = readSplits(st.splitCount);
+  if (compact.matches) updatePaneMenu(st, leaves, tabs);
 
   if (st.resizeSplit >= 0 || st.hoverSplit >= 0) {
     const sp = splits.find(s => s.nodeIdx === (st.resizeSplit >= 0 ? st.resizeSplit : st.hoverSplit));
@@ -527,23 +608,16 @@ function render(now) {
         ctx.moveTo(dx, dy - 4); ctx.lineTo(dx + 4, dy);
         ctx.lineTo(dx, dy + 4); ctx.lineTo(dx - 4, dy);
         ctx.closePath(); ctx.fill();
-      } else if (tMod) {
-        ctx.fillStyle = theme.amber;
-        ctx.beginPath();
-        ctx.arc(dx, dy, 3.3, 0, Math.PI * 2);
-        ctx.fill();
       } else {
-        ctx.fillStyle = theme.textMuted;
-        ctx.beginPath();
-        ctx.arc(dx, dy, 2.2, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.fillStyle = tMod ? theme.amber : theme.textMuted;
+        ctx.fillRect(dx - 2, dy - 2, 4, 4);
       }
 
       ctx.save();
       ctx.beginPath();
       ctx.rect(tb.x + 18, tb.y, Math.max(10, tb.w - (tPin ? 24 : 38)), tb.h);
       ctx.clip();
-      ctx.font = (tAct ? "600 " : "500 ") + '11px ui-monospace, "SF Mono", Menlo, monospace';
+      ctx.font = '600 13px "IBM Plex Sans Condensed", sans-serif';
       ctx.fillStyle = tDrg ? theme.textMuted : (tAct ? theme.textHi : theme.textDim);
       ctx.textBaseline = "middle";
       ctx.fillText(tb.title, tb.x + 20, dy + 0.5);
@@ -568,12 +642,20 @@ function render(now) {
     if (isZoomed) {
       ctx.fillStyle = theme.accent;
       ctx.fillRect(zx - 2.5, zy - 2, 5, 4);
-      ctx.font = '600 10.5px ui-monospace, "SF Mono", Menlo, monospace';
+      ctx.font = '600 10.5px JetBrains Mono, monospace';
       ctx.textBaseline = "middle";
-      ctx.fillText("MAXIMIZED · [Z]", lf.x + lf.w - 135, zy);
+      if (lf.w >= 630) ctx.fillText("MAXIMIZED · [Z]", lf.x + lf.w - 135, zy);
     }
 
-    drawPaneContent(lf, theme, st.timeS);
+    const time = StudioUI.reduced ? 0 : st.timeS;
+    if (isZoomed && scaleX < 1) {
+      ctx.save();
+      ctx.scale(1 / scaleX, 1);
+      drawPaneContent({ ...lf, w: cw }, theme, time);
+      ctx.restore();
+    } else {
+      drawPaneContent(lf, theme, time);
+    }
 
     ctx.strokeStyle = (isActLeaf || isZoomed) ? theme.borderHi : theme.border;
     ctx.lineWidth = (isActLeaf || isZoomed) ? 1.2 : 1;
@@ -583,7 +665,7 @@ function render(now) {
   for (const sp of splits) {
     const isHov = (sp.flags & 1) !== 0;
     const isRes = (sp.flags & 2) !== 0;
-    ctx.fillStyle = isRes ? theme.accent : (isHov ? "rgba(56,189,248,0.35)" : theme.bg);
+    ctx.fillStyle = isRes ? theme.accent : (isHov ? theme.borderHi : theme.bg);
     ctx.fillRect(sp.x, sp.y, sp.w, sp.h);
     const gx = sp.x + sp.w * 0.5;
     const gy = sp.y + sp.h * 0.5;
@@ -599,9 +681,9 @@ function render(now) {
   if (st.dragActive) {
     if (st.dragZone !== 0 && st.prevW > 4 && st.prevH > 4 && st.dragAlpha > 0.01) {
       ctx.save();
-      ctx.globalAlpha = st.dragAlpha;
+      ctx.globalAlpha = StudioUI.reduced ? 1 : st.dragAlpha;
       roundRect(st.prevX, st.prevY, st.prevW, st.prevH, 8);
-      ctx.fillStyle = theme.isLight ? "rgba(37, 99, 235, 0.18)" : "rgba(56, 189, 248, 0.20)";
+      ctx.fillStyle = theme.accent + "24";
       ctx.fill();
       ctx.strokeStyle = theme.accent;
       ctx.lineWidth = 2;
@@ -616,7 +698,7 @@ function render(now) {
       ctx.lineWidth = 1.2;
       ctx.stroke();
       ctx.fillStyle = theme.accent;
-      ctx.font = '700 10.5px ui-monospace, "SF Mono", Menlo, monospace';
+      ctx.font = '700 10.5px JetBrains Mono, monospace';
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText(ZONE_LABELS[st.dragZone] || "", bx, by + 0.5);
@@ -651,8 +733,9 @@ function render(now) {
 
     const dg = readDragTitle();
     const gw = 152, gh = 30;
-    const gx = st.dragPx - gw * 0.5;
-    const gy = st.dragPy - gh * 0.5;
+    const gx = Math.max(1, Math.min(cw - gw - 1, st.dragPx - gw * 0.5));
+    // Offset the floating tab so all drop targets remain visible.
+    const gy = Math.min(ch - gh - 27, Math.max(41, st.dragPy + 56));
     ctx.save();
     ctx.shadowColor = "rgba(0,0,0,0.45)";
     ctx.shadowBlur = 16;
@@ -666,20 +749,18 @@ function render(now) {
     ctx.lineWidth = 1.5;
     ctx.stroke();
     ctx.fillStyle = (dg.flags & 4) ? theme.amber : theme.accent;
-    ctx.beginPath();
-    ctx.arc(gx + 14, gy + gh * 0.5, 3.5, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.fillRect(gx + 11, gy + 12, 6, 6);
     ctx.fillStyle = theme.textHi;
-    ctx.font = '600 11px ui-monospace, "SF Mono", Menlo, monospace';
+    ctx.font = '600 11px JetBrains Mono, monospace';
     ctx.textBaseline = "middle";
     ctx.fillText(dg.title, gx + 25, gy + gh * 0.5 + 0.5);
   }
 
   btnZoom.classList.toggle("active", st.zoomedLeaf >= 0);
-  btnZoom.textContent = st.zoomedLeaf >= 0 ? "[Z] RESTORE" : "[Z] ZOOM";
+  btnZoom.textContent = st.zoomedLeaf >= 0 ? "Restore   Z" : "Zoom   Z";
   btnSave.classList.toggle("saved", st.presetSaved);
   sbLeft.textContent = st.zoomedLeaf >= 0
-    ? `ZOOMED PANE · ${st.tabCount} TABS`
+    ? `ZOOMED PANE · ${st.tabCount} ${st.tabCount === 1 ? "TAB" : "TABS"}`
     : (st.dragActive
         ? `DRAGGING -> ${ZONE_LABELS[st.dragZone] || "MOVE OVER PANE"}`
         : `${st.leafCount} PANES · ${st.splitCount} SPLITS · ${st.tabCount} TABS`);
@@ -689,6 +770,7 @@ function render(now) {
 }
 
 async function boot() {
+  await StudioUI.loadFonts();
   const resp = await fetch("./dock_studio.wasm");
   const buf = await resp.arrayBuffer();
   wasmBytesLen = buf.byteLength;
@@ -699,13 +781,22 @@ async function boot() {
 
   wasmBadge.textContent = `${(wasmBytesLen / 1024).toFixed(1)} KB · 0 IMPORTS`;
   ex.init_dock(window.innerWidth, window.innerHeight);
+  paneSelector.addEventListener("change", () => {
+    if (readStats().zoomedLeaf >= 0) ex.toggle_zoom_pane(-1);
+    if (paneSelector.value !== "-1") ex.toggle_zoom_pane(Number(paneSelector.value));
+  });
+  compact.addEventListener("change", () => {
+    compactEntry = compact.matches;
+    if (!compactEntry && compactZoom && readStats().zoomedLeaf >= 0) ex.toggle_zoom_pane(-1);
+    compactZoom = false;
+  });
 
   canvas.addEventListener("pointerdown", e => {
     canvas.setPointerCapture(e.pointerId);
-    ex.pointer_down(e.clientX, e.clientY);
+    ex.pointer_down(e.clientX / scaleX, e.clientY / scaleY);
   });
   canvas.addEventListener("pointermove", e => {
-    ex.pointer_move(e.clientX, e.clientY);
+    ex.pointer_move(e.clientX / scaleX, e.clientY / scaleY);
   });
   canvas.addEventListener("pointerup", () => {
     ex.pointer_up();

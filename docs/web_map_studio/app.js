@@ -1,5 +1,6 @@
 (() => {
   "use strict";
+  const colors = StudioUI.palette;
 
   const $ = (id) => document.getElementById(id);
   const stage = $("stage");
@@ -85,7 +86,7 @@
     yaw: 0,
     globeZoom: 0.92,
     tileZ: 4,
-    autoSpin: true,
+    autoSpin: !StudioUI.reduced,
     panX: 0,
     panY: 0,
     viewZoom: 1.0,
@@ -236,7 +237,7 @@
   function drawHilbertInset() {
     const w = miniCanvas.width;
     const h = miniCanvas.height;
-    mctx.fillStyle = "#05080f";
+    mctx.fillStyle = colors.bed;
     mctx.fillRect(0, 0, w, h);
 
     if (!wasm) return;
@@ -280,7 +281,7 @@
         if (i === 0) mctx.moveTo(cx, cy);
         else mctx.lineTo(cx, cy);
       }
-      mctx.strokeStyle = "#52dbff";
+      mctx.strokeStyle = colors.info;
       mctx.lineWidth = 1.6;
       mctx.stroke();
 
@@ -289,7 +290,7 @@
       const hy = Math.floor((t[2] / Math.max(1, 1 << t[0])) * n);
       mctx.fillStyle = "rgba(255, 120, 31, 0.45)";
       mctx.fillRect(ox + hx * cell + 1, oy + hy * cell + 1, cell - 2, cell - 2);
-      mctx.strokeStyle = "#ff781f";
+      mctx.strokeStyle = colors.signal;
       mctx.strokeRect(ox + hx * cell + 1, oy + hy * cell + 1, cell - 2, cell - 2);
       // Restore active tile result for telemetry
       wasm.tile_from_lonlat(state.clon, state.clat, state.tileZ);
@@ -303,13 +304,13 @@
       const hx = new Float32Array(memory.buffer, hxPtr, wasm.get_hub_count());
       const hz = new Float32Array(memory.buffer, hzPtr, wasm.get_hub_count());
 
-      mctx.fillStyle = "#93a1b8";
-      mctx.font = "10px ui-monospace, Menlo, monospace";
+      mctx.fillStyle = colors.muted;
+      mctx.font = "10px JetBrains Mono, monospace";
       mctx.fillText(`PATH: H${state.routeFrom} → H${state.routeTo} (${rLen} hops)`, 12, 18);
       if (rLen > 0) {
         let str = "";
         for (let i = 0; i < rLen; i++) str += (i ? " › " : "") + `H${rIds[i]}`;
-        mctx.fillStyle = "#ff781f";
+        mctx.fillStyle = colors.signal;
         mctx.fillText(str.slice(0, 34), 12, 34);
         if (str.length > 34) mctx.fillText(str.slice(34, 68), 12, 48);
       }
@@ -326,12 +327,12 @@
           if (i === 0) mctx.moveTo(sx(hx[id]), sy(hz[id]));
           else mctx.lineTo(sx(hx[id]), sy(hz[id]));
         }
-        mctx.strokeStyle = "#ff781f";
+        mctx.strokeStyle = colors.signal;
         mctx.lineWidth = 2;
         mctx.stroke();
       }
       for (let i = 0; i < hx.length; i++) {
-        mctx.fillStyle = (i === state.routeFrom || i === state.routeTo) ? "#6bff9e" : "rgba(82,219,255,0.55)";
+        mctx.fillStyle = (i === state.routeFrom || i === state.routeTo) ? colors.ok : "rgba(82,219,255,0.55)";
         mctx.beginPath();
         mctx.arc(sx(hx[i]), sy(hz[i]), (i === state.routeFrom || i === state.routeTo) ? 3.5 : 1.8, 0, Math.PI * 2);
         mctx.fill();
@@ -373,21 +374,21 @@
         if (x === 0) mctx.moveTo(px, py);
         else mctx.lineTo(px, py);
       }
-      mctx.strokeStyle = "#52dbff";
+      mctx.strokeStyle = colors.info;
       mctx.lineWidth = 1.6;
       mctx.stroke();
 
-      mctx.fillStyle = "#64748b";
-      mctx.font = "9.5px ui-monospace, Menlo, monospace";
+      mctx.fillStyle = colors.muted;
+      mctx.font = "9.5px JetBrains Mono, monospace";
       mctx.fillText("SLICE y=50%", 10, 14);
       mctx.fillText("SEA 0.36", w - 58, seaY - 4);
     }
   }
 
   function drawBackgroundGrid() {
-    ctx.fillStyle = "#04060b";
+    ctx.fillStyle = colors.bed;
     ctx.fillRect(0, 0, W, H);
-    ctx.strokeStyle = "rgba(82, 219, 255, 0.055)";
+    ctx.strokeStyle = colors.rule + "6c";
     ctx.lineWidth = 1;
     const step = 48;
     for (let x = (state.panX % step + step) % step; x < W; x += step) {
@@ -417,19 +418,19 @@
     const az = (state.sunAz * Math.PI) / 180;
     const sx = Math.sin(az) * (r - 6);
     const sy = -Math.cos(az) * (r - 6);
-    ctx.strokeStyle = "#ff781f";
+    ctx.strokeStyle = colors.signal;
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(0, 0);
     ctx.lineTo(sx, sy);
     ctx.stroke();
-    ctx.fillStyle = "#ff781f";
+    ctx.fillStyle = colors.signal;
     ctx.beginPath();
     ctx.arc(sx, sy, 3.2, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = "#93a1b8";
-    ctx.font = "9px ui-monospace, Menlo, monospace";
+    ctx.fillStyle = colors.muted;
+    ctx.font = "9px JetBrains Mono, monospace";
     ctx.textAlign = "center";
     ctx.fillText("N", 0, -r - 4);
     ctx.restore();
@@ -463,7 +464,7 @@
 
     drawCompass(W - 44, 44, 22);
     ctx.fillStyle = "rgba(237,242,255,0.82)";
-    ctx.font = "600 11px ui-monospace, Menlo, monospace";
+    ctx.font = "600 11px JetBrains Mono, monospace";
     const sub = state.mode === 1 ? ["LAMBERT", "NORMAL RGB", "SLOPE", "RELIEF+N"][state.normalStyle]
       : state.mode === 2 ? ["RGB", "NDVI", "THERMAL IR", "SAR"][state.satBand]
       : `STEP ${state.contourStep.toFixed(2)}`;
@@ -485,21 +486,21 @@
     const pf = new Float32Array(memory.buffer, pPtr, 4);
     const pu = new Uint32Array(memory.buffer, pPtr, 4);
 
-    ctx.font = "600 10px ui-monospace, Menlo, monospace";
+    ctx.font = "600 10px JetBrains Mono, monospace";
     for (let i = 0; i < BEACONS.length; i++) {
       const b = BEACONS[i];
       const vis = wasm.globe_project(b.lon, b.lat, state.clon, state.clat, state.tilt, state.yaw, state.globeZoom);
       if (vis && pu[3]) {
         const sx = dx + (pf[0] * 0.5 + 0.5) * size;
         const sy = dy + (0.5 - pf[1] * 0.5) * size;
-        ctx.fillStyle = "#ff781f";
+        ctx.fillStyle = colors.signal;
         ctx.beginPath();
         ctx.arc(sx, sy, 3.2, 0, Math.PI * 2);
         ctx.fill();
         ctx.strokeStyle = "rgba(7,9,14,0.85)";
         ctx.lineWidth = 2;
         ctx.strokeText(b.name, sx + 6, sy + 3);
-        ctx.fillStyle = "#edf2ff";
+        ctx.fillStyle = colors.ink;
         ctx.fillText(b.name, sx + 6, sy + 3);
       }
     }
@@ -518,7 +519,7 @@
     ctx.restore();
 
     ctx.fillStyle = "rgba(237,242,255,0.82)";
-    ctx.font = "600 11px ui-monospace, Menlo, monospace";
+    ctx.font = "600 11px JetBrains Mono, monospace";
     ctx.fillText(`ORTHOGRAPHIC GLOBE · LON ${state.clon.toFixed(1)}° LAT ${state.clat.toFixed(1)}° · z${state.tileZ}`, 16, 24);
   }
 
@@ -619,10 +620,8 @@
     const rIds = new Uint32Array(memory.buffer, wasm.get_route_ptr(), rLen);
     if (rLen > 1) {
       ctx.save();
-      ctx.strokeStyle = "#ff781f";
+      ctx.strokeStyle = colors.signal;
       ctx.lineWidth = 3;
-      ctx.shadowColor = "#ff781f";
-      ctx.shadowBlur = 10;
       ctx.beginPath();
       for (let i = 0; i < rLen; i++) {
         const p = hubScreenPts[rIds[i]];
@@ -634,26 +633,26 @@
     }
 
     // Hubs
-    ctx.font = "600 9.5px ui-monospace, Menlo, monospace";
+    ctx.font = "600 9.5px JetBrains Mono, monospace";
     for (let i = 0; i < hubCount; i++) {
       const p = hubScreenPts[i];
       const scVal = secCol[hSec[i] % secCol.length];
       const isEnd = i === state.routeFrom || i === state.routeTo;
-      ctx.fillStyle = isEnd ? "#6bff9e" : `rgb(${scVal & 255},${(scVal >> 8) & 255},${(scVal >> 16) & 255})`;
+      ctx.fillStyle = isEnd ? colors.ok : `rgb(${scVal & 255},${(scVal >> 8) & 255},${(scVal >> 16) & 255})`;
       ctx.beginPath();
       ctx.arc(p.x, p.y, isEnd ? 5.2 : 3.2, 0, Math.PI * 2);
       ctx.fill();
       if (isEnd) {
-        ctx.strokeStyle = "#04060b";
+        ctx.strokeStyle = colors.bed;
         ctx.lineWidth = 1.5;
         ctx.stroke();
       }
-      ctx.fillStyle = isEnd ? "#6bff9e" : "rgba(237,242,255,0.72)";
+      ctx.fillStyle = isEnd ? colors.ok : "rgba(237,242,255,0.72)";
       ctx.fillText(`H${i}`, p.x + 6, p.y + 3);
     }
 
     ctx.fillStyle = "rgba(237,242,255,0.82)";
-    ctx.font = "600 11px ui-monospace, Menlo, monospace";
+    ctx.font = "600 11px JetBrains Mono, monospace";
     ctx.fillText(`BARRED SPIRAL · ${starCount} STARS · 8 VORONOI SECTORS · A* H${state.routeFrom}→H${state.routeTo}`, 16, 24);
   }
 
@@ -678,7 +677,7 @@
         if (state.clon > 180) state.clon -= 360;
         state.dirty = true;
       }
-      if (state.mode === 4 && !dragging) {
+      if (state.mode === 4 && !dragging && !StudioUI.reduced) {
         state.galYaw += dt * 0.08;
       }
       if (state.dirty) syncWasmAndRender();
@@ -695,6 +694,9 @@
 
   function bindEvents() {
     window.addEventListener("resize", resize);
+    window.addEventListener("studio-motion", () => {
+      if (StudioUI.reduced) { state.autoSpin = false; updateUI(); }
+    });
 
     document.querySelectorAll(".mode-btn").forEach((b) => {
       b.addEventListener("click", () => {
@@ -892,6 +894,7 @@
   }
 
   async function boot() {
+    await StudioUI.loadFonts();
     resize();
     bindEvents();
     updateUI();

@@ -1,5 +1,6 @@
 (() => {
   "use strict";
+  const colors = StudioUI.palette;
 
   const $ = (id) => document.getElementById(id);
   const stage = $("stage");
@@ -71,7 +72,7 @@
   const decoder = new TextDecoder();
 
   const ui = {
-    playing: true,
+    playing: !StudioUI.reduced,
     fps: 60,
     bpm: 120,
     keyAz: 38,
@@ -228,7 +229,7 @@
     const bg = ctx.createRadialGradient(W * 0.52, H * 0.44, 40, W * 0.5, H * 0.5, Math.max(W, H) * 0.72);
     bg.addColorStop(0, "#121a28");
     bg.addColorStop(0.55, "#090d16");
-    bg.addColorStop(1, "#04060b");
+    bg.addColorStop(1, colors.bed);
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, W, H);
 
@@ -331,7 +332,7 @@
         ctx.lineWidth = 0.65;
         ctx.stroke();
       } else {
-        ctx.strokeStyle = objId === 2 ? "#ff8b3d" : objId === 3 ? "#e2e8f0" : "#52dbff";
+        ctx.strokeStyle = objId === 2 ? colors.signal : objId === 3 ? colors.secondary : colors.info;
         ctx.lineWidth = 1.0;
         ctx.stroke();
       }
@@ -359,13 +360,13 @@
     const by1 = Math.max(0, Math.min(1, f32[TEL.BBOX_Y1])) * H;
     if (bx1 > bx0 && by1 > by0) {
       ctx.save();
-      ctx.strokeStyle = "rgba(82, 219, 255, 0.28)";
+      ctx.strokeStyle = colors.info + "77";
       ctx.setLineDash([5, 5]);
       ctx.lineWidth = 1;
       ctx.strokeRect(bx0, by0, bx1 - bx0, by1 - by0);
       ctx.setLineDash([]);
-      ctx.fillStyle = "rgba(82, 219, 255, 0.85)";
-      ctx.font = "600 9.5px ui-monospace, Menlo, monospace";
+      ctx.fillStyle = colors.info;
+      ctx.font = "600 9.5px JetBrains Mono, monospace";
       ctx.fillText(`HERO ${f32[TEL.COVERAGE].toFixed(1)}%`, bx0 + 4, Math.max(12, by0 - 5));
       ctx.restore();
     }
@@ -380,8 +381,8 @@
         ctx.beginPath();
         ctx.arc(x, y, rad, 0, Math.PI * 2);
         ctx.stroke();
-        ctx.fillStyle = coc < 1.8 ? "#6bff9e" : "#ff944d";
-        ctx.font = "600 9.5px ui-monospace, Menlo, monospace";
+        ctx.fillStyle = coc < 1.8 ? colors.ok : colors.warn;
+        ctx.font = "600 9.5px JetBrains Mono, monospace";
         ctx.fillText(`${label} CoC ${coc.toFixed(1)}`, x + rad + 6, y + 3);
         ctx.restore();
       };
@@ -418,7 +419,7 @@
         const wx = W * alpha;
         ctx.fillStyle = "rgba(6, 9, 15, 0.90)";
         ctx.fillRect(0, 0, wx, H);
-        ctx.fillStyle = "#52dbff";
+        ctx.fillStyle = colors.info;
         ctx.fillRect(wx - 2, 0, 3, H);
       }
     }
@@ -427,21 +428,28 @@
     const shot = u32[TEL.SHOT];
     const info = SHOTS[shot] || SHOTS[0];
     ctx.save();
-    ctx.font = "600 11.5px ui-monospace, Menlo, monospace";
-    const text = `${info.name}  |  ${info.sub}`;
-    const tw = ctx.measureText(text).width + 24;
+    ctx.font = "500 12px Inter, sans-serif";
+    const lines = [""];
+    for (const word of info.sub.split(" ")) {
+      const last = lines.length - 1;
+      const next = lines[last] ? lines[last] + " " + word : word;
+      if (ctx.measureText(next).width > W - 52) lines.push(word);
+      else lines[last] = next;
+    }
+    const tw = Math.max(...lines.map(line => ctx.measureText(line).width)) + 24;
     const tx = (W - tw) * 0.5;
-    const ty = H - 58;
-    ctx.fillStyle = "rgba(7, 9, 14, 0.78)";
-    ctx.strokeStyle = "rgba(82, 219, 255, 0.25)";
+    const th = 12 + 16 * lines.length;
+    const ty = H - th - (W < 560 ? 12 : 44);
+    ctx.fillStyle = colors.bed + "ed";
+    ctx.strokeStyle = colors.rule;
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.roundRect(tx, ty, tw, 26, 7);
+    StudioUI.panelPath(ctx, tx, ty, tw, th, 6);
     ctx.fill();
     ctx.stroke();
-    ctx.fillStyle = "#edf2ff";
+    ctx.fillStyle = colors.ink;
     ctx.textAlign = "center";
-    ctx.fillText(text, W * 0.5, ty + 16.5);
+    lines.forEach((line, i) => ctx.fillText(line, W * .5, ty + 18 + i * 16));
     ctx.restore();
   }
 
@@ -507,7 +515,7 @@
       syncPtTexture(u32[TEL.PT_SPP]);
 
       if (ui.ptStage) {
-        ctx.fillStyle = "#04060b";
+        ctx.fillStyle = colors.bed;
         ctx.fillRect(0, 0, W, H);
         const s = Math.min(W, H) * 0.90;
         const dx = (W - s) * 0.5;
@@ -517,8 +525,8 @@
         ctx.strokeStyle = "rgba(107, 255, 158, 0.38)";
         ctx.lineWidth = 1.5;
         ctx.strokeRect(dx, dy, s, s);
-        ctx.fillStyle = "#6bff9e";
-        ctx.font = "600 11px ui-monospace, Menlo, monospace";
+        ctx.fillStyle = colors.ok;
+        ctx.font = "600 11px JetBrains Mono, monospace";
         ctx.fillText(`PROGRESSIVE CORNELL PATH TRACE · ${u32[TEL.PT_SPP]} SPP · BLOOD WASM`, 16, 24);
       } else {
         drawScene3D(u32, f32);
@@ -538,6 +546,9 @@
 
   function bindEvents() {
     window.addEventListener("resize", resize);
+    window.addEventListener("studio-motion", () => {
+      if (StudioUI.reduced && ui.playing) $("btn-play").click();
+    });
 
     $("btn-play").addEventListener("click", () => {
       ui.playing = !ui.playing;
@@ -547,7 +558,10 @@
 
     document.querySelectorAll(".shot-btn").forEach((b) => {
       b.addEventListener("click", () => {
-        if (wasm) wasm.set_shot(Number(b.dataset.shot));
+        if (!wasm) return;
+        const shot = Number(b.dataset.shot);
+        if (ui.playing) wasm.set_shot(shot);
+        else wasm.set_time((shot + .5) * duration / SHOTS.length);
       });
     });
 
@@ -585,7 +599,7 @@
 
     $("btn-reset").addEventListener("click", () => {
       Object.assign(ui, {
-        playing: true, fps: 60, bpm: 120, keyAz: 38, keyEl: 44, fillRatio: 0.34,
+        playing: !StudioUI.reduced, fps: 60, bpm: 120, keyAz: 38, keyEl: 44, fillRatio: 0.34,
         wireMode: 1, ptStage: false, orbitYaw: 0, orbitPitch: 0, zoom: 1.0,
       });
       $("sl-bpm").value = "120";
@@ -593,12 +607,13 @@
       $("sl-kel").value = "44";
       $("sl-fill").value = "34";
       if (wasm) {
-        wasm.set_playing(1);
+        wasm.set_playing(Number(ui.playing));
         wasm.set_fps(60);
         wasm.set_bpm(120);
         wasm.set_orbit(0, 0, 1.0);
         wasm.set_key_light(38, 44, 0.34);
         wasm.set_shot(0);
+        if (!ui.playing) wasm.set_time(1.6);
       }
       drawBeatTicks();
       updateButtons();
@@ -685,7 +700,7 @@
         e.preventDefault();
         $("btn-play").click();
       } else if (e.key >= "1" && e.key <= "5") {
-        if (wasm) wasm.set_shot(Number(e.key) - 1);
+        document.querySelector(`.shot-btn[data-shot="${Number(e.key) - 1}"]`)?.click();
       } else if (e.key === "p" || e.key === "P") {
         $("btn-pt-stage").click();
       } else if (e.key === "c" || e.key === "C") {
@@ -697,6 +712,7 @@
   }
 
   async function boot() {
+    await StudioUI.loadFonts();
     resize();
     bindEvents();
     updateButtons();
@@ -718,6 +734,10 @@
       duration = wasm.get_duration();
 
       wasm.init_studio(ui.fps, ui.bpm);
+      if (!ui.playing) {
+        wasm.set_playing(0);
+        wasm.set_time(1.6);
+      }
       wasm.set_pathtrace_enabled(1);
       renderAuditTable();
       refreshSrt();

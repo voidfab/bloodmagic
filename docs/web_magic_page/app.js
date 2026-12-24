@@ -20,11 +20,12 @@
   const CUE_NAMES = ["BOOT", "ARM + SPHERE", "LOOK DIAL", "SKY + LIFT", "HEX 1→7", "FEED SWAP", "SIGNAL + RISE", "LANDING"];
   const ASCII_RAMP = " .:-=+*#%@";
 
+  const p = StudioUI.palette;
   const WORLDS = [
     {
-      id: "obsidian",
-      label: "OBSIDIAN BENCH",
-      brandP: "Obsidian", brandL: "OBSIDIAN",
+      id: "industrial",
+      label: "INDUSTRIAL BENCH",
+      brandL: "INDUSTRIAL",
       liveP: "Live", liveL: "LIVE",
       armP: "Arm", armL: "ARM [A]",
       machines: ["beryl", "cinder", "flint", "quartz", "slate"],
@@ -33,29 +34,29 @@
       targets: ["VESSEL A", "RELAY B", "DRONE C"],
       feeds: ["NORTH", "QUAY", "GATE", "ARRAY", "YARD", "ROOF", "WEST"],
       tabs: [
-        { eyebrow: "SYSTEM PULSE", titleP: "Bench is steady", titleL: "BENCH IS STEADY", sub: "4 of 5 nodes answering · last frame 6.2 ms ago" },
-        { eyebrow: "EXTERIOR · FIVE DAYS", titleP: "Clear ridge ahead", titleL: "CLEAR RIDGE AHEAD", sub: "light breeze · dry air from the west" },
-        { eyebrow: "CLUSTER FLEET", titleP: "Five nodes, one clock", titleL: "FIVE NODES, ONE CLOCK", sub: "router responds in 38 ms on the edge node" },
-        { eyebrow: "FRAME SIGNAL", titleP: "Every cycle measured", titleL: "EVERY CYCLE MEASURED", sub: "each stage traced against its budget" },
+        { eyebrow: "SYSTEM PULSE", titleL: "BENCH IS STEADY", sub: "4 of 5 nodes answering · last frame 6.2 ms ago" },
+        { eyebrow: "EXTERIOR · FIVE DAYS", titleL: "CLEAR RIDGE AHEAD", sub: "light breeze · dry air from the west" },
+        { eyebrow: "CLUSTER FLEET", titleL: "FIVE NODES, ONE CLOCK", sub: "router responds in 38 ms on the edge node" },
+        { eyebrow: "FRAME SIGNAL", titleL: "EVERY CYCLE MEASURED", sub: "each stage traced against its budget" },
       ],
       plain: {
-        paper: "#F4F4F2", card: "#FFFFFF", hair: "#D5D6D9", ink: "#1D2026",
-        soft: "#565A63", link: "#1D56B8", accent: "#1D56B8", accent2: "#B84E0A",
-        ok: "#17733D", sea: "#E3EDF3", land: "#F4EDE0", land2: "#DBBF94",
-        contour: "#804D24", water: "#387AC7", zone: "#995C00", shadow: "rgba(29,32,38,0.08)",
+        paper: p.bed, card: p.face, hair: p.rule, ink: p.ink,
+        soft: p.muted, link: p.info, accent: p.info, accent2: p.signal,
+        ok: p.ok, sea: "#19282e", land: "#303638", land2: "#505653",
+        contour: p.secondary, water: p.info, zone: p.warn, shadow: "rgba(0,0,0,.6)",
       },
       lit: {
-        paper: "#040509", card: "#0B0F18", hair: "#1E293B", ink: "#EDF2FF",
-        soft: "#7C8AA3", link: "#52DBFF", accent: "#52DBFF", accent2: "#FF781F",
-        ok: "#6BFF9E", sea: "#08141E", land: "#16202C", land2: "#263749",
-        contour: "#52DBFF", water: "#2EE6FF", zone: "#FFB329", fringeA: "#FF3861", fringeB: "#2EE6FF",
-        violet: "#B885FF", alarm: "#FF4D57", shadow: "rgba(0,0,0,0.52)",
+        paper: "#090a0b", card: "#171a1c", hair: "#424749", ink: p.ink,
+        soft: "#b4bdbc", link: p.focus, accent: p.signal, accent2: p.focus,
+        ok: p.ok, sea: "#172126", land: "#2c2823", land2: "#54463b",
+        contour: p.focus, water: p.info, zone: p.warn, fringeA: p.signal, fringeB: p.ink,
+        violet: p.info, alarm: p.fault, shadow: "rgba(0,0,0,.62)",
       },
     },
     {
       id: "foundry",
       label: "FOUNDRY BAY",
-      brandP: "Foundry", brandL: "FOUNDRY",
+      brandL: "FOUNDRY",
       liveP: "Active", liveL: "ACTIVE",
       armP: "Latch", armL: "LATCH [A]",
       machines: ["anvils", "bellows", "crucible", "derrick", "kiln"],
@@ -64,10 +65,10 @@
       targets: ["BARGE", "SKIFF", "TUG"],
       feeds: ["QUAY", "LOCK", "KILN", "GATE", "MOLE", "CRANE", "BERTH"],
       tabs: [
-        { eyebrow: "FOUNDRY FLOOR", titleP: "Furnace is balanced", titleL: "FURNACE IS BALANCED", sub: "4 of 5 bays running · last pour 4.8 s ago" },
-        { eyebrow: "HARBOR · FIVE DAYS", titleP: "Warm front arriving", titleL: "WARM FRONT ARRIVING", sub: "steady tide · low cloud over the quay" },
-        { eyebrow: "HARBOR FLEET", titleP: "Five bays, one line", titleL: "FIVE BAYS, ONE LINE", sub: "pressure controller holds within 0.4 kPa" },
-        { eyebrow: "THERMAL SIGNAL", titleP: "Every degree tracked", titleL: "EVERY DEGREE TRACKED", sub: "sensor legs plotted against tolerance" },
+        { eyebrow: "FOUNDRY FLOOR", titleL: "FURNACE IS BALANCED", sub: "4 of 5 bays running · last pour 4.8 s ago" },
+        { eyebrow: "HARBOR · FIVE DAYS", titleL: "WARM FRONT ARRIVING", sub: "steady tide · low cloud over the quay" },
+        { eyebrow: "HARBOR FLEET", titleL: "FIVE BAYS, ONE LINE", sub: "pressure controller holds within 0.4 kPa" },
+        { eyebrow: "THERMAL SIGNAL", titleL: "EVERY DEGREE TRACKED", sub: "sensor legs plotted against tolerance" },
       ],
       plain: {
         paper: "#EFECE4", card: "#FAF8F4", hair: "#CFC9BE", ink: "#231F1B",
@@ -108,13 +109,46 @@
   let lastTs = 0;
   let fpsAccum = 0;
   let fpsFrames = 0;
-  let fpsShown = 60;
+  let globals;
   let dragging = false;
-  let dragStartX = 0;
   let dragLastX = 0;
   let dragMoved = 0;
-  let hitZones = { arm: null, swarm: null, map: null, hex: null, feeds: [], rise: null, dial: null };
+  const hitZones = { tabs: [], arm: null, swarm: null, map: null, hex: null, feeds: [], rise: null, dial: null };
+  const compact = matchMedia("(max-width: 800px)");
+  let layout;
 
+  // Each page draws in its existing design units. Stack the groups at
+  // phone widths and apply their transforms before painting any labels.
+  function placeCard(ctx, x, y, w, h) {
+    const { page, base } = layout;
+    ctx.setTransform(base);
+    if (compact.matches) {
+      const group = (left, top, width, row, start = 14, span = 612) => {
+        const zoom = span / width;
+        ctx.translate(start - left * zoom, row - top * zoom);
+        ctx.scale(zoom, zoom);
+      };
+      if (x === 32 && y < 392) group(32, 92, 600, 80);
+      else if (page < 2 && x === 32) group(32, 392, 600, 1020);
+      else if (page < 2 || y === 92) group(656, 92, 752, 386);
+      else if (page === 2) {
+        if (w === 612) group(x, y, w, y);
+        else group(x, y, w, x === 32 ? 978 : 1172);
+      } else if (x === 32) group(x, y, w, 634);
+      else group(888, 392, 520, 986);
+    }
+    if (layout.current && document.activeElement === stage) layout.frames.push(screenRect(ctx, x, y, w, h));
+  }
+
+  // The pointer and focus bracket must follow the same transforms on
+  // both skins, including when swiping a panel past a viewport edge.
+  function screenRect(ctx, x, y, w, h) {
+    const m = ctx.getTransform();
+    return {
+      x: (m.a * x + m.e) / dpr, y: (m.d * y + m.f) / dpr,
+      w: w * m.a / dpr, h: h * m.d / dpr
+    };
+  }
   // Reusable small layout helper
   const BW = 1440;
   const BH = 900;
@@ -122,8 +156,8 @@
   function resize() {
     const rect = stage.getBoundingClientRect();
     dpr = Math.min(window.devicePixelRatio || 1, 2);
-    W = Math.max(320, Math.round(rect.width));
-    H = Math.max(240, Math.round(rect.height));
+    W = Math.max(1, Math.round(rect.width));
+    H = Math.max(1, Math.round(rect.height));
     const pw = Math.round(W * dpr);
     const ph = Math.round(H * dpr);
     if (stage.width !== pw || stage.height !== ph) {
@@ -143,17 +177,12 @@
   }
 
   function rrect(ctx, x, y, w, h, r) {
-    const rr = Math.min(r, w * 0.5, h * 0.5);
     ctx.beginPath();
-    ctx.moveTo(x + rr, y);
-    ctx.arcTo(x + w, y, x + w, y + h, rr);
-    ctx.arcTo(x + w, y + h, x, y + h, rr);
-    ctx.arcTo(x, y + h, x, y, rr);
-    ctx.arcTo(x, y, x + w, y, rr);
-    ctx.closePath();
+    StudioUI.panelPath(ctx, x, y, w, h, r);
   }
 
   function drawCard(ctx, x, y, w, h, pal, isLit, elev = 0, ptrX = 0.5, ptrY = 0.5, tilt = 0) {
+    placeCard(ctx, x, y, w, h);
     const dx = tilt * (ptrX - 0.5) * elev * 22;
     const dy = tilt * (ptrY - 0.5) * elev * 18 - tilt * elev * 14;
     ctx.save();
@@ -170,14 +199,14 @@
     ctx.shadowBlur = 0;
     ctx.shadowOffsetX = 0;
     ctx.shadowOffsetY = 0;
-    ctx.strokeStyle = isLit && elev > 0.5 ? pal.accent + "66" : pal.hair;
-    ctx.lineWidth = isLit && elev > 0.5 ? 1.4 : 1;
+    ctx.strokeStyle = pal.hair;
+    ctx.lineWidth = 1;
     ctx.stroke();
 
     // Subtle top rim sheen on lifted or lit glass slabs
     if (isLit) {
       const g = ctx.createLinearGradient(x, y, x, y + Math.min(h, 48));
-      g.addColorStop(0, "rgba(255,255,255,0.06)");
+      g.addColorStop(0, "rgba(255,255,255,0.035)");
       g.addColorStop(1, "rgba(255,255,255,0.0)");
       rrect(ctx, x + 1, y + 1, w - 2, Math.min(h - 2, 48), 13);
       ctx.fillStyle = g;
@@ -202,11 +231,11 @@
   function drawSkinScene(ctx, isLit, snap) {
     const world = WORLDS[snap.world];
     const pal = isLit ? world.lit : world.plain;
-    const sx = W / BW;
-    const sy = H / BH;
-    const scale = Math.min(sx, sy);
-    const ox = (W - BW * scale) * 0.5;
-    const oy = (H - BH * scale) * 0.5;
+    const small = compact.matches;
+    const width = small ? 640 : BW, height = small ? 1560 : BH;
+    const scale = Math.min(W / width, H / height);
+    const ox = (W - width * scale) / 2;
+    const oy = (H - height * scale) / 2;
 
     ctx.save();
     ctx.scale(dpr, dpr);
@@ -218,7 +247,7 @@
     // Subtle drafting grid on lit skin or dot-matrix grain on plain paper
     if (isLit) {
       const bg = ctx.createRadialGradient(W * 0.5, H * 0.32, 40, W * 0.5, H * 0.5, Math.max(W, H) * 0.72);
-      bg.addColorStop(0, world.id === "obsidian" ? "rgba(82,219,255,0.06)" : "rgba(255,179,71,0.07)");
+      bg.addColorStop(0, pal.accent2 + "08");
       bg.addColorStop(1, "rgba(0,0,0,0)");
       ctx.fillStyle = bg;
       ctx.fillRect(0, 0, W, H);
@@ -229,112 +258,93 @@
 
     // Header chrome (fixed position across both skins -> zero layout shift!)
     ctx.fillStyle = pal.card;
-    ctx.fillRect(0, 0, BW, 64);
+    ctx.fillRect(0, 0, width, 64);
     ctx.strokeStyle = pal.hair;
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(0, 64);
-    ctx.lineTo(BW, 64);
+    ctx.lineTo(width, 64);
     ctx.stroke();
 
-    // Brand wordmark
-    ctx.fillStyle = pal.accent;
-    rrect(ctx, 32, 18, 28, 28, 7);
-    ctx.fill();
-    ctx.fillStyle = isLit ? "#040509" : "#FFFFFF";
-    ctx.font = "800 15px ui-sans-serif, system-ui, sans-serif";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText("M", 46, 32.5);
-
-    ctx.textAlign = "left";
+    // Brand and live status
     ctx.fillStyle = pal.ink;
-    ctx.font = "700 17px ui-sans-serif, system-ui, sans-serif";
-    ctx.fillText(isLit ? world.brandL : world.brandP, 72, 32);
-
-    // Live dot + label
-    ctx.fillStyle = pal.ok;
     ctx.beginPath();
-    ctx.arc(198, 32, 4.5 + Math.sin(snap.time * 4) * (isLit ? 1.2 : 0), 0, Math.PI * 2);
+    for (const x of [22, 36]) {
+      ctx.moveTo(x+10, 20);
+      ctx.lineTo(x+21, 20);
+      ctx.lineTo(x+11, 44);
+      ctx.lineTo(x, 44);
+      ctx.closePath();
+    }
     ctx.fill();
-    ctx.fillStyle = pal.soft;
-    ctx.font = "600 12px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillText(isLit ? world.liveL : world.liveP, 210, 32.5);
-
-    // Fixed 4-page tab pills
-    for (let i = 0; i < 4; i++) {
-      const tx = 540 + i * 94;
-      const active = Math.abs(snap.pagePos - i) < 0.5;
-      rrect(ctx, tx, 17, 84, 30, 8);
-      ctx.fillStyle = active ? (isLit ? pal.accent + "22" : pal.accent + "14") : "transparent";
-      ctx.fill();
-      ctx.strokeStyle = active ? pal.accent : "transparent";
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-      ctx.fillStyle = active ? pal.accent : pal.soft;
-      ctx.font = "700 11.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-      ctx.textAlign = "center";
-      ctx.fillText(PAGE_NAMES[i], tx + 42, 32.5);
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    ctx.font = "600 21px IBM Plex Sans Condensed, sans-serif";
+    ctx.fillText(world.brandL, 72, 32, 102);
+    if (!small) {
+      ctx.fillStyle = pal.ok;
+      ctx.fillRect(216, 29, 6, 6);
+      ctx.fillStyle = pal.soft;
+      ctx.font = "400 12px JetBrains Mono, monospace";
+      ctx.fillText(isLit ? world.liveL : world.liveP, 232, 32);
     }
 
-    // ARM trigger button (exact fixed seat in header)
-    const armX = 1236, armY = 14, armW = 172, armH = 36;
-    if (!isLit) hitZones.arm = { x: ox + armX * scale, y: oy + armY * scale, w: armW * scale, h: armH * scale };
-    rrect(ctx, armX, armY, armW, armH, 9);
+    const tabWidth = small ? 76 : 94;
+    hitZones.tabs = [];
+    for (let i = 0; i < 4; i++) {
+      const tx = (small ? 183 : 540) + i * tabWidth;
+      const selected = Math.abs(snap.pagePos - i) < 0.5;
+      ctx.fillStyle = selected ? pal.ink : pal.soft;
+      ctx.font = "600 17px IBM Plex Sans Condensed, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(PAGE_NAMES[i], tx+tabWidth/2, 32);
+      hitZones.tabs.push(screenRect(ctx, tx, 0, tabWidth, 64));
+    }
+    ctx.fillStyle = pal.accent2;
+    ctx.fillRect((small ? 183 : 540) + snap.pagePos * tabWidth + 8, 61, tabWidth-16, 3);
+
+    const armW = small ? 118 : 172, armH = 36;
+    const armX = width - armW - (small ? 14 : 32), armY = 14;
+    hitZones.arm = screenRect(ctx, armX, armY, armW, armH);
+    rrect(ctx, armX, armY, armW, armH, 7);
     ctx.fillStyle = isLit ? pal.accent2 : pal.ink;
     ctx.fill();
-    ctx.fillStyle = isLit ? "#080504" : "#FFFFFF";
-    ctx.font = "700 12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = pal.paper;
+    ctx.font = "600 16px Inter, sans-serif";
     ctx.textAlign = "center";
-    ctx.fillText(isLit ? world.armL : world.armP, armX + armW * 0.5, armY + armH * 0.5 + 0.5);
+    ctx.fillText(isLit ? world.armL : world.armP, armX + armW/2, 32);
 
-    // Sliding 4-page FlingDeck clip area
     ctx.save();
     ctx.beginPath();
-    ctx.rect(0, 65, BW, 802);
+    ctx.rect(0, 65, width, small ? height - 65 : 802);
     ctx.clip();
-
+    const frames = [];
+    hitZones.swarm = hitZones.map = hitZones.hex = hitZones.rise = null;
+    hitZones.feeds = [];
     for (let p = 0; p < 4; p++) {
-      const offset = (p - snap.pagePos) * BW;
-      if (offset < -BW * 1.05 || offset > BW * 1.05) continue;
+      const offset = (p - snap.pagePos) * width;
+      if (Math.abs(offset) >= width) continue;
       ctx.save();
       ctx.translate(offset, 0);
+      layout = { page: p, base: ctx.getTransform(), current: p === Math.round(snap.pagePos), frames };
       if (p === 0) drawPagePulse(ctx, world, pal, isLit, snap);
       else if (p === 1) drawPageSky(ctx, world, pal, isLit, snap);
-      else if (p === 2) drawPageFleet(ctx, world, pal, isLit, snap, ox, oy, scale, offset);
-      else drawPageSignal(ctx, world, pal, isLit, snap, ox, oy, scale, offset);
+      else if (p === 2) drawPageFleet(ctx, world, pal, isLit, snap);
+      else drawPageSignal(ctx, world, pal, isLit, snap);
       ctx.restore();
     }
     ctx.restore();
 
-    // Focus Bracket (Tab/Arrows 4-corner L-bracket)
-    const focusBoxes = [
-      [32, 92, 600, 196],
-      [656, 92, 240, 136],
-      [912, 92, 240, 136],
-      [1168, 92, 240, 136],
-      [656, 244, 752, 232],
-      [32, 392, 600, 204],
-      [656, 492, 752, 360],
-      [32, 612, 600, 240],
-    ];
-    const fb = focusBoxes[snap.focusIdx % 8];
-    const bLen = 16;
-    ctx.strokeStyle = isLit ? pal.accent : pal.ink;
-    ctx.lineWidth = isLit ? 2.4 : 1.6;
-    ctx.globalAlpha = isLit ? 0.85 : 0.42;
-    const drawCorner = (x, y, dx, dy) => {
-      ctx.beginPath();
-      ctx.moveTo(x + dx * bLen, y);
-      ctx.lineTo(x, y);
-      ctx.lineTo(x, y + dy * bLen);
-      ctx.stroke();
-    };
-    drawCorner(fb[0] - 4, fb[1] - 4, 1, 1);
-    drawCorner(fb[0] + fb[2] + 4, fb[1] - 4, -1, 1);
-    drawCorner(fb[0] - 4, fb[1] + fb[3] + 4, 1, -1);
-    drawCorner(fb[0] + fb[2] + 4, fb[1] + fb[3] + 4, -1, -1);
-    ctx.globalAlpha = 1;
+    if (frames.length && stage === document.activeElement) {
+      const fb = frames[snap.focusIdx % frames.length];
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.strokeStyle = pal.accent2;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(fb.x - 3, fb.y - 3, fb.w + 6, fb.h + 6);
+      ctx.restore();
+    }
+    if (small) { ctx.restore(); return; }
 
     // Footer chrome
     ctx.fillStyle = pal.card;
@@ -346,7 +356,7 @@
     ctx.lineTo(BW, 868);
     ctx.stroke();
     ctx.fillStyle = pal.soft;
-    ctx.font = "500 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "400 11px JetBrains Mono, monospace";
     ctx.textAlign = "left";
     ctx.fillText("1-4 pages · A arm wavefront · L look dial · T tilt · I inspect · G swarm · O cue play · R reset", 32, 884.5);
     ctx.textAlign = "right";
@@ -362,22 +372,22 @@
     drawCard(ctx, 32, 92, 600, 196, pal, isLit, 0.7, snap.ptrX, snap.ptrY, tilt);
     ctx.textAlign = "left";
     ctx.fillStyle = pal.accent;
-    ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "400 13px JetBrains Mono, monospace";
     ctx.fillText("// " + t.eyebrow, 58, 126);
     ctx.fillStyle = pal.ink;
-    ctx.font = "800 38px ui-sans-serif, system-ui, sans-serif";
-    ctx.fillText(isLit ? t.titleL : t.titleP, 58, 174);
+    ctx.font = "600 42px IBM Plex Sans Condensed, sans-serif";
+    ctx.fillText(t.titleL, 58, 174, 548);
     ctx.fillStyle = pal.soft;
-    ctx.font = "500 14px ui-sans-serif, system-ui, sans-serif";
-    ctx.fillText(t.sub, 58, 212);
+    ctx.font = "500 17px Inter, sans-serif";
+    ctx.fillText(t.sub, 58, 212, 548);
 
     // Status strip
-    ctx.fillStyle = isLit ? pal.accent + "22" : pal.hair + "55";
+    ctx.fillStyle = isLit ? pal.accent + "10" : pal.hair + "66";
     rrect(ctx, 58, 236, 548, 30, 7);
     ctx.fill();
-    ctx.fillStyle = pal.ok;
-    ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillText(`● SKIN ${isLit ? "PHOSPHOR LIT" : "PLAIN PAPER"}   ·   REVERSALS ${snap.reversals}   ·   SWARM 2000/${snap.finite}`, 72, 251.5);
+    ctx.fillStyle = pal.soft;
+    ctx.font = "400 13px JetBrains Mono, monospace";
+    ctx.fillText(`${isLit ? "LIT" : snap.world ? "PAPER" : "GRAPHITE"}   /   REVERSALS ${snap.reversals}   /   SWARM ${snap.finite} / 2000`, 72, 251.5);
   }
 
   function drawMagicStrip(ctx, pal, isLit, snap) {
@@ -393,10 +403,10 @@
       const ix = 52 + i * 116;
       ctx.textAlign = "left";
       ctx.fillStyle = pal.soft;
-      ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "400 13px JetBrains Mono, monospace";
       ctx.fillText(items[i][0], ix, 329);
       ctx.fillStyle = i === 0 && snap.armActive ? pal.accent2 : pal.ink;
-      ctx.font = "700 14px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "400 16px JetBrains Mono, monospace";
       ctx.fillText(items[i][1], ix, 352);
     }
   }
@@ -405,17 +415,17 @@
     drawCard(ctx, x, y, w, h, pal, isLit, 0.9, snap.ptrX, snap.ptrY, snap.liftMix);
     ctx.textAlign = "left";
     ctx.fillStyle = pal.soft;
-    ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "600 18px IBM Plex Sans Condensed, sans-serif";
     ctx.fillText(label, x + 22, y + 30);
-    ctx.fillStyle = isLit ? (color || pal.ink) : pal.ink;
-    ctx.font = "800 34px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = pal.ink;
+    ctx.font = "600 44px IBM Plex Sans Condensed, sans-serif";
     ctx.fillText(value, x + 22, y + 76);
     const vw = ctx.measureText(value).width;
     ctx.fillStyle = pal.soft;
-    ctx.font = "600 12px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillText(unit, x + 28 + vw, y + 76);
-    ctx.fillStyle = pal.ok;
-    ctx.font = "500 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "400 16px JetBrains Mono, monospace";
+    ctx.fillText(unit, x + 28 + vw, y + 84);
+    ctx.fillStyle = color || pal.soft;
+    ctx.font = "400 13px JetBrains Mono, monospace";
     ctx.fillText(sub, x + 22, y + 110);
   }
 
@@ -431,8 +441,8 @@
     drawCard(ctx, 656, 244, 752, 232, pal, isLit, 0.5, snap.ptrX, snap.ptrY, snap.liftMix);
     ctx.textAlign = "left";
     ctx.fillStyle = pal.soft;
-    ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillText("READING BAND · 72-SAMPLE LIVE SPARKLINE", 680, 274);
+    ctx.font = "600 18px IBM Plex Sans Condensed, sans-serif";
+    ctx.fillText("READING BAND · 72 SAMPLES", 680, 274);
     ctx.textAlign = "right";
     ctx.fillStyle = pal.accent;
     ctx.fillText(`FRAME ${snap.frameMs.toFixed(1)} ms`, 1384, 274);
@@ -473,7 +483,7 @@
     drawCard(ctx, 32, 392, 600, 204, pal, isLit, 0.4, snap.ptrX, snap.ptrY, snap.liftMix);
     ctx.textAlign = "left";
     ctx.fillStyle = pal.soft;
-    ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "600 17px IBM Plex Sans Condensed, sans-serif";
     ctx.fillText("WIRE ROUTE · SIGNAL BUSES & LIVE PULSES", 56, 422);
 
     const busY = [466, 512, 558];
@@ -486,7 +496,7 @@
       ctx.bezierCurveTo(220, busY[b] - 24 + b * 16, 400, busY[b] + 24 - b * 16, 598, busY[b]);
       ctx.stroke();
       ctx.fillStyle = pal.soft;
-      ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "400 13px JetBrains Mono, monospace";
       ctx.fillText(world.legs[b].toUpperCase(), 64, busY[b] - 12);
     }
     for (let i = 0; i < 8; i++) {
@@ -514,7 +524,7 @@
     drawCard(ctx, 656, 492, 752, 360, pal, isLit, 0.8, snap.ptrX, snap.ptrY, snap.liftMix);
     ctx.textAlign = "left";
     ctx.fillStyle = pal.soft;
-    ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "600 18px IBM Plex Sans Condensed, sans-serif";
     ctx.fillText("RING INSTRUMENT · 5-AXIS + WOVEN IRIS", 680, 522);
 
     const cx = 920, cy = 676;
@@ -571,23 +581,20 @@
       ctx.fill();
       ctx.textAlign = "left";
       ctx.fillStyle = pal.soft;
-      ctx.font = "600 12px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "400 17px JetBrains Mono, monospace";
       ctx.fillText(world.rings[r].toUpperCase(), 1126, ly + 0.5);
       ctx.textAlign = "right";
       ctx.fillStyle = pal.ink;
-      ctx.font = "700 15px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "400 17px JetBrains Mono, monospace";
       ctx.fillText(`${Math.round(val * 100)}%`, 1372, ly + 0.5);
     }
 
     // 2,000-dot Lossless Swarm panel
     drawCard(ctx, 32, 612, 600, 240, pal, isLit, 0.7, snap.ptrX, snap.ptrY, snap.liftMix);
-    if (!isLit) {
-      const sx = W / BW, sy = H / BH, sc = Math.min(sx, sy);
-      hitZones.swarm = { x: (W - BW * sc) * 0.5 + 32 * sc, y: (H - BH * sc) * 0.5 + 612 * sc, w: 600 * sc, h: 240 * sc };
-    }
+    if (layout.current) hitZones.swarm = screenRect(ctx, 32, 612, 600, 240);
     ctx.textAlign = "left";
     ctx.fillStyle = pal.soft;
-    ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "600 17px IBM Plex Sans Condensed, sans-serif";
     ctx.fillText(`SWARM · 2,000 DOTS · ${FORM_NAMES[snap.swarmForm]} (CLICK TO MORPH)`, 56, 640);
 
     const swX = 56, swY = 654, swW = 552, swH = 182;
@@ -631,8 +638,8 @@
         );
         const alpha = 0.08 + snap.liftMix * 0.14;
         og.addColorStop(0, "rgba(255,255,255,0)");
-        og.addColorStop(0.45, `rgba(82,219,255,${alpha})`);
-        og.addColorStop(0.55, `rgba(255,160,210,${alpha})`);
+        og.addColorStop(0.45, `rgba(223,237,242,${alpha})`);
+        og.addColorStop(0.55, `rgba(255,170,114,${alpha})`);
         og.addColorStop(1, "rgba(255,255,255,0)");
         ctx.fillStyle = og;
         ctx.fillRect(box.x, box.y, box.w, box.h);
@@ -640,7 +647,7 @@
       }
       ctx.textAlign = "center";
       ctx.fillStyle = pal.soft;
-      ctx.font = "700 12px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "600 19px IBM Plex Sans Condensed, sans-serif";
       ctx.fillText(days[d], box.x + 72, box.y + 32);
 
       // Vertical bar meter
@@ -656,10 +663,10 @@
       ctx.fill();
 
       ctx.fillStyle = pal.ink;
-      ctx.font = "800 22px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "600 28px IBM Plex Sans Condensed, sans-serif";
       ctx.fillText(`${tops[d]}°`, box.x + 72, box.y + 258);
       ctx.fillStyle = pal.soft;
-      ctx.font = "500 12px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "400 16px JetBrains Mono, monospace";
       ctx.fillText(`low ${lows[d]}°`, box.x + 72, box.y + 280);
     }
 
@@ -667,16 +674,15 @@
     drawCard(ctx, 32, 392, 600, 460, pal, isLit, 0.45, snap.ptrX, snap.ptrY, snap.liftMix);
     ctx.textAlign = "left";
     ctx.fillStyle = pal.soft;
-    ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "600 17px IBM Plex Sans Condensed, sans-serif";
     ctx.fillText("THERMAL CADENCE · 24 × 7 GLASS SLAB", 56, 424);
     for (let r = 0; r < 7; r++) {
       for (let c = 0; c < 24; c++) {
         const v = 0.5 + 0.48 * Math.sin(c * 0.34 + r * 0.9 + snap.time * 0.6) * Math.cos(r * 0.6 + c * 0.14);
         const cx = 56 + c * 23;
         const cy = 456 + r * 52;
-        ctx.fillStyle = isLit
-          ? `rgba(${Math.round(82 + v * 173)},${Math.round(115 + (1 - v) * 105)},${Math.round(255 - v * 180)},${0.2 + v * 0.72})`
-          : `rgba(29,86,184,${0.12 + v * 0.78})`;
+        ctx.fillStyle = (isLit ? pal.accent : pal.accent2) +
+          Math.round((.10 + v * .86) * 255).toString(16).padStart(2, "0");
         rrect(ctx, cx, cy, 18, 42, 4);
         ctx.fill();
       }
@@ -686,7 +692,7 @@
     drawCard(ctx, 656, 560, 752, 292, pal, isLit, 0.65, snap.ptrX, snap.ptrY, snap.liftMix);
     ctx.textAlign = "left";
     ctx.fillStyle = pal.soft;
-    ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "600 18px IBM Plex Sans Condensed, sans-serif";
     ctx.fillText("48H TEMPERATURE & OPAL HORIZON", 680, 592);
     ctx.beginPath();
     for (let i = 0; i <= 48; i++) {
@@ -700,18 +706,16 @@
     ctx.stroke();
   }
 
-  function drawPageFleet(ctx, world, pal, isLit, snap, ox, oy, scale, pageOffset) {
+  function drawPageFleet(ctx, world, pal, isLit, snap) {
     drawHero(ctx, world, pal, isLit, snap, 2);
     drawMagicStrip(ctx, pal, isLit, snap);
 
     // HexSplit 1->7 interactive panel
     const hexCard = drawCard(ctx, 656, 92, 752, 284, pal, isLit, 0.7, snap.ptrX, snap.ptrY, snap.liftMix);
-    if (!isLit) {
-      hitZones.hex = { x: ox + (656 + pageOffset) * scale, y: oy + 92 * scale, w: 752 * scale, h: 284 * scale };
-    }
+    if (layout.current) hitZones.hex = screenRect(ctx, 656, 92, 752, 284);
     ctx.textAlign = "left";
     ctx.fillStyle = pal.soft;
-    ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "600 18px IBM Plex Sans Condensed, sans-serif";
     ctx.fillText(`HEX SPLIT 1→7 · ${snap.hexOpen ? "EXPANDED" : "PACKED"} (CLICK TO TOGGLE)`, 680, 122);
     const hcx = hexCard.x + 250, hcy = hexCard.y + 158;
     const hR = 40;
@@ -729,52 +733,49 @@
       ctx.lineWidth = i === 0 ? 2.2 : 1.4;
       ctx.stroke();
       ctx.fillStyle = pal.ink;
-      ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "600 15px IBM Plex Sans Condensed, sans-serif";
       ctx.textAlign = "center";
       ctx.fillText(i === 0 ? "CORE" : `H${i}`, px, py + 1);
     }
     ctx.textAlign = "left";
     ctx.fillStyle = pal.ink;
-    ctx.font = "700 16px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "400 18px JetBrains Mono, monospace";
     ctx.fillText(snap.hexOpen ? "7 axial cells online" : "1 core hex seated", 1100, 198);
     ctx.fillStyle = pal.soft;
-    ctx.font = "500 12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "400 16px JetBrains Mono, monospace";
     ctx.fillText("ring-one stagger: 22 ms", 1100, 224);
     ctx.fillText(`A* route waypoints: ${snap.routeLen}`, 1100, 248);
 
     // 5 host status strips
     for (let h = 0; h < 5; h++) {
-      const hx = 32 + h * 278;
-      drawCard(ctx, hx, 392, 262, 168, pal, isLit, 0.35, snap.ptrX, snap.ptrY, snap.liftMix);
+      const row = compact.matches;
+      const hx = row ? 14 : 32 + h * 278, hy = row ? 634 + h * 68 : 392;
+      const load = Math.max(.1, Math.min(.95, .3 + h * .12 + Math.sin(snap.time * 1.1 + h) * .1));
+      const temp = (44 + h * 3 + Math.sin(snap.time * .4 + h) * 2).toFixed(1);
+      drawCard(ctx, hx, hy, row ? 612 : 262, row ? 56 : 168, pal, isLit, .35, snap.ptrX, snap.ptrY, snap.liftMix);
       ctx.textAlign = "left";
       ctx.fillStyle = pal.ok;
-      ctx.beginPath();
-      ctx.arc(hx + 24, 424, 5, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.fillRect(hx + 20, hy + (row ? 24 : 29), 7, 7);
       ctx.fillStyle = pal.ink;
-      ctx.font = "700 15px ui-monospace, SFMono-Regular, Menlo, monospace";
-      ctx.fillText(world.machines[h].toUpperCase(), hx + 38, 425);
+      ctx.font = "600 19px IBM Plex Sans Condensed, sans-serif";
+      ctx.fillText(world.machines[h].toUpperCase(), hx + 38, hy + (row ? 28 : 33), row ? 92 : 202);
       ctx.fillStyle = pal.soft;
-      ctx.font = "500 11px ui-monospace, SFMono-Regular, Menlo, monospace";
-      ctx.fillText(`load ${(0.28 + h * 0.11 + Math.sin(snap.time + h) * 0.08).toFixed(2)}`, hx + 22, 462);
-      // Mini bar
+      ctx.font = row ? "400 17px JetBrains Mono, monospace" : "400 14px JetBrains Mono, monospace";
+      ctx.fillText(`load ${load.toFixed(2)}`, hx + (row ? 148 : 22), hy + (row ? 28 : 70));
+      ctx.fillText(`temp ${temp} °C`, hx + (row ? 460 : 22), hy + (row ? 28 : 132));
+      const x = hx + (row ? 260 : 22), y = hy + (row ? 23 : 88), w = row ? 172 : 218;
       ctx.fillStyle = pal.hair;
-      rrect(ctx, hx + 22, 480, 218, 10, 5);
+      rrect(ctx, x, y, w, 10, 5);
       ctx.fill();
-      const load = Math.max(0.1, Math.min(0.95, 0.3 + h * 0.12 + Math.sin(snap.time * 1.1 + h) * 0.1));
-      ctx.fillStyle = load > 0.78 ? pal.accent2 : pal.accent;
-      rrect(ctx, hx + 22, 480, 218 * load, 10, 5);
+      ctx.fillStyle = load > .78 ? pal.accent2 : pal.accent;
+      rrect(ctx, x, y, w * load, 10, 5);
       ctx.fill();
-      ctx.fillStyle = pal.soft;
-      ctx.fillText(`temp ${(44 + h * 3 + Math.sin(snap.time * 0.4 + h) * 2).toFixed(1)} °C`, hx + 22, 524);
     }
 
     // Meridian Island Bathymetry Map (32x20 WASM terrain grid + isolines + zones + A* route + targets + footprint)
     const mx = 32, my = 576, mw = 912, mh = 272;
     drawCard(ctx, mx, my, mw, mh, pal, isLit, 0.3, snap.ptrX, snap.ptrY, snap.liftMix);
-    if (!isLit) {
-      hitZones.map = { x: ox + (mx + pageOffset) * scale, y: oy + my * scale, w: mw * scale, h: mh * scale };
-    }
+    if (layout.current) hitZones.map = screenRect(ctx, mx+12, my+28, mw-24, mh-38);
     const gW = 32, gH = 20;
     const cw = (mw - 24) / gW, ch = (mh - 38) / gH;
     const gx0 = mx + 12, gy0 = my + 28;
@@ -782,7 +783,7 @@
       for (let i = 0; i < gW; i++) {
         const elev = snap.terrain[j * gW + i];
         let col;
-        if (elev <= -0.35) col = isLit ? "#061019" : "#C9DCE8";
+        if (elev <= -0.35) col = isLit || !snap.world ? "#061019" : "#C9DCE8";
         else if (elev <= 0.0) col = pal.sea;
         else if (elev <= 0.25) col = pal.land;
         else col = pal.land2;
@@ -865,24 +866,23 @@
       ctx.arc(tx, ty, 5.5, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = pal.ink;
-      ctx.font = "700 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "400 13px JetBrains Mono, monospace";
       ctx.textAlign = "left";
       ctx.fillText(world.targets[t], tx + 9, ty + 3);
     }
 
     ctx.textAlign = "left";
     ctx.fillStyle = pal.soft;
-    ctx.font = "700 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillText("MERIDIAN ISLAND · BATHYMETRY · ISOLINES · A* ROUTE (CLICK TO PLOT)", mx + 16, my + 18);
+    ctx.font = "400 16px JetBrains Mono, monospace";
+    ctx.fillText("MERIDIAN ISLAND · BATHYMETRY · PLOT ROUTE", mx + 16, my + 18);
 
     // Swappable 1+6 FeedWall
     const fx = 960, fy = 576, fw = 448, fh = 272;
     drawCard(ctx, fx, fy, fw, fh, pal, isLit, 0.4, snap.ptrX, snap.ptrY, snap.liftMix);
     ctx.textAlign = "left";
     ctx.fillStyle = pal.soft;
-    ctx.font = "700 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillText(`FEED WALL 1+6 · ${FEED_LOOKS[snap.feedLook]}`, fx + 14, fy + 18);
-    if (!isLit) hitZones.feeds = [];
+    ctx.font = "400 12px JetBrains Mono, monospace";
+    ctx.fillText(`FEED WALL 1+6 · ${FEED_LOOKS[snap.feedLook]} · TAP MAIN TO CYCLE`, fx + 14, fy + 18);
 
     const innerX = fx + 12, innerY = fy + 28, innerW = fw - 24, innerH = fh - 40;
     for (let tile = 0; tile < 7; tile++) {
@@ -891,8 +891,8 @@
       const rw = snap.feedPos[tile * 4 + 2] * innerW;
       const rh = snap.feedPos[tile * 4 + 3] * innerH;
       const slot = snap.feedOrder.indexOf(tile);
-      if (!isLit && slot > 0) {
-        hitZones.feeds.push({ slot, x: ox + (rx + pageOffset) * scale, y: oy + ry * scale, w: rw * scale, h: rh * scale });
+      if (layout.current) {
+        hitZones.feeds.push({ slot, ...screenRect(ctx, rx, ry, rw, rh) });
       }
       rrect(ctx, rx, ry, rw, rh, 6);
       if (snap.feedLook === 3) {
@@ -902,15 +902,36 @@
         tg.addColorStop(1, "#ffda79");
         ctx.fillStyle = tg;
       } else if (snap.feedLook === 1) {
-        ctx.fillStyle = isLit ? "#1d2229" : "#d8dadf";
+        ctx.fillStyle = isLit || !snap.world ? "#22262a" : "#d8dadf";
       } else {
-        ctx.fillStyle = tile === snap.feedOrder[0] ? (isLit ? "#0d1f2d" : "#dbe7ef") : (isLit ? "#111722" : "#e7eaee");
+        ctx.fillStyle = tile === snap.feedOrder[0] ? pal.accent + "19" : pal.paper;
       }
       ctx.fill();
       ctx.strokeStyle = tile === snap.feedOrder[0] ? pal.accent : pal.hair;
       ctx.lineWidth = tile === snap.feedOrder[0] ? 1.8 : 1;
       ctx.stroke();
 
+      // Draw different cross-sections of the 32 × 20 terrain field. The
+      // selected feed retains its sampling window when it changes slots.
+      ctx.save();
+      ctx.clip();
+      const step = rw > 120 || snap.feedLook === 2 ? 1 : 3;
+      for (let row = 0; row < 20; row += step) {
+        const sample = (row + 3 * tile) % 20;
+        ctx.beginPath();
+        for (let col = 0; col < 32; col++) {
+          const elevation = snap.terrain[sample * 32 + col];
+          const x = rx + rw * (.05 + col * .9 / 31);
+          const y = ry + rh * (.43 + row * .024 - elevation * .26);
+          if (col === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = snap.feedLook === 3 ? "#ffffff99" : snap.feedLook === 1 ? pal.soft :
+          row === 9 ? pal.accent2 : pal.accent + "99";
+        ctx.stroke();
+      }
+      ctx.restore();
       // Animated scan stripe inside feed tile
       const scanY = ry + ((snap.time * (22 + tile * 5)) % Math.max(10, rh));
       ctx.strokeStyle = pal.accent + "44";
@@ -921,13 +942,13 @@
       ctx.stroke();
 
       ctx.fillStyle = snap.feedLook === 3 ? "#fff" : pal.ink;
-      ctx.font = tile === snap.feedOrder[0] ? "700 11px ui-monospace, SFMono-Regular, Menlo, monospace" : "700 9px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = tile === snap.feedOrder[0] ? "600 15px IBM Plex Sans Condensed, sans-serif" : "600 12px IBM Plex Sans Condensed, sans-serif";
       ctx.textAlign = "left";
       ctx.fillText(world.feeds[tile], rx + 7, ry + 14);
     }
   }
 
-  function drawPageSignal(ctx, world, pal, isLit, snap, ox, oy, scale, pageOffset) {
+  function drawPageSignal(ctx, world, pal, isLit, snap) {
     drawHero(ctx, world, pal, isLit, snap, 3);
     drawMagicStrip(ctx, pal, isLit, snap);
 
@@ -935,32 +956,32 @@
     drawCard(ctx, 656, 92, 752, 284, pal, isLit, 0.5, snap.ptrX, snap.ptrY, snap.liftMix);
     ctx.textAlign = "left";
     ctx.fillStyle = pal.soft;
-    ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "600 18px IBM Plex Sans Condensed, sans-serif";
     ctx.fillText("STAGE BUDGETS · MILLISECOND TRACE", 680, 122);
     const budgets = [220, 380, 260, 300, 16];
     for (let i = 0; i < 5; i++) {
       const ly = 152 + i * 42;
       const used = budgets[i] * (0.58 + 0.25 * Math.sin(snap.time * 0.9 + i * 1.4));
       ctx.fillStyle = pal.ink;
-      ctx.font = "700 12px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "600 18px IBM Plex Sans Condensed, sans-serif";
       ctx.textAlign = "left";
       ctx.fillText(world.legs[i].toUpperCase(), 680, ly + 10);
       ctx.fillStyle = pal.hair;
-      rrect(ctx, 790, ly, 490, 16, 6);
+      rrect(ctx, 790, ly, 450, 16, 6);
       ctx.fill();
       ctx.fillStyle = i === 4 ? pal.ok : pal.accent;
-      rrect(ctx, 790, ly, 490 * Math.min(1, used / budgets[i]), 16, 6);
+      rrect(ctx, 790, ly, 450 * Math.min(1, used / budgets[i]), 16, 6);
       ctx.fill();
       ctx.textAlign = "right";
       ctx.fillStyle = pal.soft;
-      ctx.fillText(`${used.toFixed(1)} / ${budgets[i]} ms`, 1384, ly + 10);
+      ctx.fillText(`${used.toFixed(1)} / ${budgets[i]} ms`, 1384, ly + 10, 132);
     }
 
     // TrackPlot Radar sweep + leader-line callouts
     drawCard(ctx, 32, 392, 840, 460, pal, isLit, 0.4, snap.ptrX, snap.ptrY, snap.liftMix);
     ctx.textAlign = "left";
     ctx.fillStyle = pal.soft;
-    ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "600 18px IBM Plex Sans Condensed, sans-serif";
     ctx.fillText("TRACK PLOT · RADAR SWEEP & LEADER-LINE CALLOUTS", 56, 422);
 
     const rcx = 452, rcy = 632, rMax = 192;
@@ -1022,20 +1043,18 @@
       ctx.lineTo(lx + (bx >= rcx ? 52 : 0), ly);
       ctx.stroke();
       ctx.fillStyle = pal.ink;
-      ctx.font = "700 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "400 14px JetBrains Mono, monospace";
       ctx.textAlign = "left";
       ctx.fillText(`${labels[b]} · ${Math.round(rad * 0.5)}m`, lx, ly - 5);
     }
 
     // RiseChart 48-min x 6-band lifted ridgeline
     const hBox = drawCard(ctx, 888, 392, 520, 300, pal, isLit, 0.75, snap.ptrX, snap.ptrY, snap.liftMix);
-    if (!isLit) {
-      hitZones.rise = { x: ox + (888 + pageOffset) * scale, y: oy + 392 * scale, w: 520 * scale, h: 300 * scale };
-    }
+    if (layout.current) hitZones.rise = screenRect(ctx, hBox.x, hBox.y, hBox.w, hBox.h);
     ctx.textAlign = "left";
     ctx.fillStyle = pal.soft;
-    ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillText(`RISE CHART · 48-MIN RIDGELINE (${snap.histLift > 0.5 ? "LIFTED" : "FLAT"} · CLICK)`, hBox.x + 20, hBox.y + 28);
+    ctx.font = "600 15px IBM Plex Sans Condensed, sans-serif";
+    ctx.fillText(`RISE CHART · 48-MIN RIDGELINE (${snap.histLift > 0.5 ? "LIFTED" : "FLAT"})`, hBox.x + 20, hBox.y + 28);
 
     const lift = snap.histLift;
     const bandCols = [pal.accent, pal.ok, pal.accent2, isLit ? pal.violet : pal.soft, pal.accent, pal.ok];
@@ -1068,7 +1087,7 @@
     if (open <= 0.02) { hitZones.dial = null; return; }
     const cx = W * 0.5;
     const cy = H - 14;
-    const r = Math.min(W, H) * 0.24 * (0.45 + 0.55 * open);
+    const r = Math.min(W, H) * (compact.matches ? .41 : .24) * (0.45 + 0.55 * open);
     hitZones.dial = { cx, cy, r };
 
     const world = WORLDS[snap.world];
@@ -1082,7 +1101,7 @@
     ctx.beginPath();
     ctx.arc(cx, cy, r + 14, Math.PI, 0, false);
     ctx.closePath();
-    ctx.fillStyle = snap.armProg > 0.5 ? "rgba(6,10,18,0.92)" : "rgba(255,255,255,0.94)";
+    ctx.fillStyle = pal.card + "f4";
     ctx.fill();
     ctx.strokeStyle = pal.accent;
     ctx.lineWidth = 2;
@@ -1107,7 +1126,7 @@
       const lx = cx + Math.cos(am) * (r * 0.68);
       const ly = cy + Math.sin(am) * (r * 0.68);
       ctx.fillStyle = active ? pal.accent : pal.ink;
-      ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "400 11px JetBrains Mono, monospace";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText(LOOK_NAMES[i], lx, ly);
@@ -1170,7 +1189,7 @@
     ctx.lineWidth = 1;
     ctx.stroke();
     ctx.fillStyle = "#EDF2FF";
-    ctx.font = "700 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "400 10px JetBrains Mono, monospace";
     ctx.textAlign = "left";
     ctx.fillText(`LOCK ${Math.round(snap.retLock * 100)}% · ${Math.round(snap.ptrX * 1440)},${Math.round(snap.ptrY * 900)}`, tx + 8, ty + 15);
     ctx.fillStyle = pal.accent;
@@ -1243,7 +1262,7 @@
       sctx.save();
       sctx.fillStyle = isLit ? "#030709" : "#f2efe9";
       sctx.fillRect(0, 0, pw, ph);
-      sctx.font = `700 ${Math.round(ch * 0.92)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      sctx.font = `700 ${Math.round(ch * 0.92)}px JetBrains Mono, monospace`;
       sctx.textBaseline = "top";
       sctx.fillStyle = isLit ? "#6bff9e" : "#1a1f26";
       for (let y = 0; y < ph; y += ch) {
@@ -1330,29 +1349,38 @@
     };
   }
 
+  function press(button, on) {
+    if (button.classList.contains("active") !== on) button.classList.toggle("active", on);
+    if (button.getAttribute("aria-pressed") !== String(on)) button.setAttribute("aria-pressed", String(on));
+  }
   function syncUI(snap) {
     const world = WORLDS[snap.world];
-    document.documentElement.dataset.world = world.id;
-    document.documentElement.dataset.skin = snap.armTarget ? "lit" : "plain";
-    $("btn-arm").classList.toggle("active", snap.armTarget === 1);
-    $("btn-look").textContent = `LOOK: ${LOOK_NAMES[snap.lookIdx]} `;
-    const lk = document.createElement("kbd"); lk.textContent = "L"; $("btn-look").appendChild(lk);
-    $("btn-look").classList.toggle("active", snap.dialOpen === 1 || snap.lookIdx !== 0);
-    $("btn-lift").classList.toggle("active", snap.liftTarget === 1);
-    $("btn-inspect").classList.toggle("active", snap.inspectTarget === 1);
-    $("btn-form").textContent = `FORM: ${FORM_NAMES[snap.swarmForm]} `;
-    const fk = document.createElement("kbd"); fk.textContent = "G"; $("btn-form").appendChild(fk);
-    $("btn-play").classList.toggle("active", snap.autoplay === 1);
-    $("btn-hex").classList.toggle("active", snap.hexOpen === 1);
-    $("btn-rise").classList.toggle("active", snap.histTarget === 1);
-    $("btn-world").textContent = world.label;
-    stage.classList.toggle("inspect", snap.inspectTarget === 1);
+    const root = document.documentElement.dataset;
+    if (root.world !== world.id) root.world = world.id;
+    const skin = snap.armTarget ? "lit" : "plain";
+    if (root.skin !== skin) root.skin = skin;
+    press($("btn-arm"), !!snap.armTarget);
+    press($("btn-look"), !!snap.lookIdx);
+    press($("btn-dial"), !!snap.dialOpen);
+    press($("btn-lift"), !!snap.liftTarget);
+    press($("btn-inspect"), !!snap.inspectTarget);
+    press($("btn-play"), !!snap.autoplay);
+    press($("btn-hex"), !!snap.hexOpen);
+    press($("btn-rise"), !!snap.histTarget);
+    stage.classList.toggle("inspect", !!snap.inspectTarget);
+    document.querySelectorAll(".page-btn").forEach(btn => press(btn, Number(btn.dataset.page) === snap.pageTarget));
 
-    document.querySelectorAll(".page-btn").forEach((btn) => {
-      btn.classList.toggle("active", Number(btn.dataset.page) === snap.pageTarget);
-    });
-    $("bdg-state").textContent = `${snap.armTarget ? "LIT" : "PLAIN"} · ${PAGE_NAMES[snap.pageTarget]} · ${LOOK_NAMES[snap.lookIdx]}`;
-    $("cue-label").textContent = `CUE ${snap.cueT.toFixed(1).padStart(4, "0")} / 40.0s · ${CUE_NAMES[snap.cuePhase]}`;
+    // Update the label without replacing its shortcut or disturbing focus.
+    function label(id, value) {
+      const node = $(id).firstChild;
+      if (node.nodeValue !== value) node.nodeValue = value;
+    }
+    label("btn-look", (compact.matches ? "" : "LOOK ") + LOOK_NAMES[snap.lookIdx] + " ");
+    label("btn-form", (compact.matches ? "" : "FORM ") + FORM_NAMES[snap.swarmForm] + " ");
+    label("btn-play", snap.autoplay ? "STOP " : "PLAY ");
+    label("btn-world", compact.matches ? world.brandL : world.label);
+    label("bdg-state", `${snap.armTarget ? "LIT" : snap.world ? "PAPER" : "GRAPHITE"} · ${PAGE_NAMES[snap.pageTarget]} · ${LOOK_NAMES[snap.lookIdx]}`);
+    label("cue-label", `CUE ${snap.cueT.toFixed(1).padStart(4, "0")} / 40.0s · ${CUE_NAMES[snap.cuePhase]}`);
     $("cue-fill").style.width = `${(snap.cueT / 40) * 100}%`;
   }
 
@@ -1417,24 +1445,43 @@
     drawInspectReticle(sctx, snap);
   }
 
-  function frame(ts) {
-    if (!lastTs) lastTs = ts;
-    const dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) * 0.001));
-    lastTs = ts;
-    fpsAccum += dt;
-    fpsFrames++;
-    if (fpsAccum >= 0.45) {
-      fpsShown = Math.round(fpsFrames / fpsAccum);
-      $("bdg-fps").textContent = `${fpsShown} fps`;
-      fpsAccum = 0;
-      fpsFrames = 0;
+  let pending = false, settle = false;
+  function requestFrame(finish = false) {
+    settle ||= finish;
+    if (!pending) {
+      pending = true;
+      requestAnimationFrame(frame);
     }
-
-    wasm.step_magic(dt);
+  }
+  function frame(ts) {
+    pending = false;
+    const paused = StudioUI.reduced && !globals[G.AUTOPLAY];
+    if (paused) {
+      lastTs = 0;
+      $("bdg-fps").textContent = "Still";
+      // Resolve transitions inside WASM before displaying a single still.
+      if (settle) {
+        for (let i = 0; i < 26; ++i) wasm.step_magic(0.05);
+      } else if (dragging || globals[G.INSPECT_TARGET]) {
+        wasm.step_magic(0.05);
+      }
+    } else {
+      const dt = lastTs ? Math.min(.05, Math.max(.001, (ts - lastTs) * .001)) : 1/60;
+      lastTs = ts;
+      fpsAccum += dt;
+      fpsFrames++;
+      if (fpsAccum >= .45) {
+        $("bdg-fps").textContent = Math.round(fpsFrames / fpsAccum) + " fps";
+        fpsAccum = 0;
+        fpsFrames = 0;
+      }
+      wasm.step_magic(dt);
+    }
+    settle = false;
     const snap = readSnapshot();
     renderFrame(snap);
     syncUI(snap);
-    requestAnimationFrame(frame);
+    if (!paused) requestFrame();
   }
 
   function hit(box, x, y) {
@@ -1442,7 +1489,20 @@
   }
 
   function bindEvents() {
-    window.addEventListener("resize", resize);
+    window.addEventListener("resize", () => { resize(); requestFrame(); });
+    window.addEventListener("studio-motion", () => {
+      if (StudioUI.reduced && globals[G.AUTOPLAY]) wasm.toggle_autoplay();
+      requestFrame(true);
+    });
+    document.addEventListener("click", e => {
+      if (e.target.closest("button, #cue-track")) requestFrame(true);
+    });
+    stage.addEventListener("focus", () => requestFrame());
+    stage.addEventListener("blur", () => requestFrame());
+    stage.addEventListener("lostpointercapture", () => {
+      if (dragging) { wasm.drag_page(0, 0); dragging = false; requestFrame(true); }
+    });
+    $("btn-dial").addEventListener("click", () => wasm.toggle_dial());
     $("btn-arm").addEventListener("click", () => wasm.trigger_arm(0.88, 0.05));
     document.querySelectorAll(".page-btn").forEach((btn) => {
       btn.addEventListener("click", () => wasm.set_page(Number(btn.dataset.page)));
@@ -1482,11 +1542,11 @@
           ang = Math.max(0, Math.min(Math.PI, ang));
           const idx = Math.min(4, Math.max(0, Math.floor(((Math.PI - ang) / Math.PI) * 5)));
           wasm.set_look(idx);
+          requestFrame(true);
           return;
         }
       }
       dragging = true;
-      dragStartX = x;
       dragLastX = x;
       dragMoved = 0;
       stage.setPointerCapture(ev.pointerId);
@@ -1497,6 +1557,7 @@
       const x = ev.clientX - r.left;
       const y = ev.clientY - r.top;
       wasm.set_pointer(x / r.width, y / r.height);
+      if (dragging || globals[G.INSPECT_TARGET]) requestFrame();
       if (dragging) {
         const dx = x - dragLastX;
         dragMoved += Math.abs(dx);
@@ -1508,6 +1569,7 @@
     stage.addEventListener("pointerup", (ev) => {
       if (!dragging) return;
       dragging = false;
+      requestFrame(true);
       const r = stage.getBoundingClientRect();
       const x = ev.clientX - r.left;
       const y = ev.clientY - r.top;
@@ -1516,7 +1578,10 @@
         return;
       }
       // Click actions inside canvas
-      if (hit(hitZones.arm, x, y)) {
+      const tab = hitZones.tabs.findIndex(box => hit(box, x, y));
+      if (tab >= 0) {
+        wasm.set_page(tab);
+      } else if (hit(hitZones.arm, x, y)) {
         wasm.trigger_arm(x / r.width, y / r.height);
       } else if (hit(hitZones.swarm, x, y)) {
         wasm.cycle_swarm_form();
@@ -1530,15 +1595,19 @@
         wasm.toggle_history_lift();
       } else {
         for (const f of hitZones.feeds) {
-          if (hit(f, x, y)) { wasm.swap_feed(f.slot); return; }
+          if (hit(f, x, y)) {
+            if (f.slot === 0) wasm.cycle_feed_look();
+            else wasm.swap_feed(f.slot);
+            return;
+          }
         }
-        // Clicking header pill areas or stage fallback fires pulse
+        // A press on the unoccupied stage emits a pulse.
         wasm.fire_wire_pulse();
       }
     });
 
     window.addEventListener("keydown", (ev) => {
-      if (ev.target.tagName === "INPUT" || ev.target.tagName === "TEXTAREA") return;
+      if (ev.ctrlKey || ev.altKey || ev.metaKey || ev.target.matches("input, select, textarea, [contenteditable]")) return;
       const k = ev.key.toLowerCase();
       if (k === "a") wasm.trigger_arm(0.88, 0.05);
       else if (k === "1") wasm.set_page(0);
@@ -1551,14 +1620,16 @@
       else if (k === "g") wasm.cycle_swarm_form();
       else if (k === "o") wasm.toggle_autoplay();
       else if (k === "r") wasm.reset_magic();
-      else if (k === "tab") { ev.preventDefault(); wasm.step_focus(ev.shiftKey ? -1 : 1); }
-      else if (ev.key === "ArrowRight") { ev.preventDefault(); wasm.step_focus(1); }
-      else if (ev.key === "ArrowLeft") { ev.preventDefault(); wasm.step_focus(-1); }
-      else if (ev.key === "Escape") { wasm.toggle_dial(); }
+      else if (ev.key === "ArrowRight" && ev.target === stage) { ev.preventDefault(); wasm.step_focus(1); }
+      else if (ev.key === "ArrowLeft" && ev.target === stage) { ev.preventDefault(); wasm.step_focus(-1); }
+      else if (ev.key === "Escape" && globals[G.DIAL_OPEN]) wasm.toggle_dial();
+      else return;
+      requestFrame(true);
     });
   }
 
   async function boot() {
+    await StudioUI.loadFonts();
     resize();
     const res = await fetch("magic_page.wasm");
     const buf = await res.arrayBuffer();
@@ -1568,9 +1639,10 @@
     const inst = await WebAssembly.instantiate(mod, {});
     wasm = inst.exports;
     wasm.init_magic(0);
+    globals = new Uint32Array(wasm.memory.buffer, wasm.get_globals_ptr(), 50);
     $("bdg-wasm").textContent = `${(wasmBytes / 1024).toFixed(1)} KB · ${importCount} imports`;
     bindEvents();
-    requestAnimationFrame(frame);
+    requestFrame(true);
   }
 
   boot().catch((err) => {

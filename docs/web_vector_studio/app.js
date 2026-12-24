@@ -35,6 +35,8 @@ const ICONS = [
 ];
 
 (async () => {
+  const {palette} = StudioUI;
+  await StudioUI.loadFonts();
   const res = await fetch("vector_studio.wasm");
   const bytes = await res.arrayBuffer();
   const { instance } = await WebAssembly.instantiate(bytes, {});
@@ -44,15 +46,27 @@ const ICONS = [
 
   const canvas = document.getElementById("stage");
   const ctx = canvas.getContext("2d");
+  let playing = !StudioUI.reduced;
+  const viewW = canvas.width, viewH = canvas.height;
+  const resize = () => {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = Math.max(1, Math.round(canvas.clientWidth * dpr));
+    canvas.height = Math.round(canvas.width * viewH / viewW);
+    ctx.setTransform(canvas.width / viewW, 0, 0, canvas.height / viewH, 0, 0);
+  };
+  resize();
+  new ResizeObserver(resize).observe(canvas);
   const iconGrid = document.getElementById("icon-grid");
-  let playing = true;
+  const iconScene = document.querySelector('[data-s="2"]');
 
   ICONS.forEach(([name, d], idx) => {
     const b = document.createElement("button");
     b.className = "icon-btn" + (idx === 9 ? " active" : "");
+    b.setAttribute("aria-label", name);
     b.title = name;
     b.innerHTML = `<svg viewBox="0 0 24 24"><path d="${d}"/></svg>`;
     b.onclick = () => {
+      if (!iconScene.classList.contains("active")) iconScene.click();
       ex.select_icon(idx);
       document.getElementById("v-icon").textContent = name;
       [...iconGrid.children].forEach((c, i) => c.classList.toggle("active", i === idx));
@@ -85,10 +99,21 @@ const ICONS = [
   document.getElementById("btn-wire").onclick = (e) => { e.target.classList.toggle("active"); ex.toggle_wireframe(); };
   document.getElementById("btn-refine").onclick = (e) => { e.target.classList.toggle("active"); ex.toggle_refine(); };
   document.getElementById("btn-theme").onclick = () => ex.toggle_theme();
-  document.getElementById("btn-play").onclick = (e) => { playing = !playing; e.target.classList.toggle("active", playing); };
+  const play = document.getElementById("btn-play");
+  function setPlaying(next) {
+    playing = next;
+    play.classList.toggle("active", next);
+    play.setAttribute("aria-pressed", String(next));
+  }
+  setPlaying(playing);
+  play.onclick = () => setPlaying(!playing);
+  window.addEventListener("studio-motion", () => { if (StudioUI.reduced) setPlaying(false); });
 
-  function draw() {
-    if (playing) ex.step_vector(1 / 60);
+  let previous = performance.now();
+  function draw(now) {
+    const dt = Math.min(.05, Math.max(0, (now - previous) / 1000));
+    previous = now;
+    if (playing) ex.step_vector(dt);
     const mem = ex.memory.buffer;
     const sp = ex.get_state_ptr();
     const hdr = new Uint32Array(mem, sp, 16);
@@ -104,31 +129,37 @@ const ICONS = [
     document.getElementById("m-dev").textContent = `${hdr[10]} ppm`;
     document.getElementById("m-icons").textContent = hdr[9];
 
-    ctx.fillStyle = light ? "#f4f7fb" : "#0a0e17";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = light ? "#f4f7fb" : palette.bed;
+    ctx.fillRect(0, 0, viewW, viewH);
 
     // Drafting grid
-    ctx.strokeStyle = light ? "rgba(15,40,80,0.08)" : "rgba(96,165,250,0.09)";
+    ctx.strokeStyle = light ? "rgba(15,40,80,0.08)" : palette.rule + "88";
     ctx.lineWidth = 1;
-    for (let x = 0; x < canvas.width; x += 24) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, canvas.height); ctx.stroke(); }
-    for (let y = 0; y < canvas.height; y += 24) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(canvas.width, y); ctx.stroke(); }
+    for (let x = 0; x < viewW; x += 24) { ctx.beginPath(); ctx.moveTo(x + .5, 0); ctx.lineTo(x + .5, viewH); ctx.stroke(); }
+    for (let y = 0; y < viewH; y += 24) { ctx.beginPath(); ctx.moveTo(0, y + .5); ctx.lineTo(viewW, y + .5); ctx.stroke(); }
 
     const verts = new Float32Array(mem, ex.get_verts_ptr(), nVerts * 2);
     const tris = new Uint32Array(mem, ex.get_tris_ptr(), nTris * 3);
     const paints = new Uint32Array(mem, ex.get_paints_ptr(), nTris);
 
-    const g0 = ctx.createLinearGradient(80, 60, 520, 420);
-    g0.addColorStop(0, "#38bdf8"); g0.addColorStop(0.5, "#6366f1"); g0.addColorStop(1, "#a855f7");
-    const g1 = ctx.createLinearGradient(360, 80, 680, 380);
-    g1.addColorStop(0, "#f97316"); g1.addColorStop(0.5, "#ec4899"); g1.addColorStop(1, "#8b5cf6");
-    const g2 = ctx.createLinearGradient(420, 180, 760, 400);
-    g2.addColorStop(0, "#10b981"); g2.addColorStop(0.5, "#06b6d4"); g2.addColorStop(1, "#3b82f6");
-    const fills = [g0, g1, g2];
+    const steel = ctx.createLinearGradient(86, 72, 340, 356);
+    steel.addColorStop(0, light ? "#535d65" : palette.ink);
+    steel.addColorStop(.48, light ? "#899397" : palette.muted);
+    steel.addColorStop(1, "#41494c");
+    const oxide = ctx.createLinearGradient(432, 94, 566, 360);
+    oxide.addColorStop(0, "#ffb182");
+    oxide.addColorStop(.54, palette.signal);
+    oxide.addColorStop(1, "#8d301a");
+    const slate = ctx.createLinearGradient(420, 180, 760, 400);
+    slate.addColorStop(0, "#46626a");
+    slate.addColorStop(.6, palette.info);
+    slate.addColorStop(1, light ? "#557582" : palette.secondary);
+    const fills = [steel, oxide, slate];
 
     ctx.save();
-    ctx.translate(canvas.width / 2, canvas.height / 2);
+    ctx.translate(viewW / 2, viewH / 2);
     ctx.scale(zoom, zoom);
-    ctx.translate(-canvas.width / 2, -canvas.height / 2);
+    ctx.translate(-viewW / 2, -viewH / 2);
     for (let i = 0; i < nTris; i++) {
       const i0 = tris[i * 3] * 2;
       const i1 = tris[i * 3 + 1] * 2;
@@ -141,7 +172,7 @@ const ICONS = [
       ctx.fillStyle = fills[paints[i] % 3];
       ctx.fill();
       if (wire) {
-        ctx.strokeStyle = light ? "rgba(20,33,61,0.38)" : "rgba(224,242,254,0.42)";
+        ctx.strokeStyle = light ? "rgba(20,33,61,0.38)" : palette.bed + "88";
         ctx.lineWidth = 0.8 / zoom;
         ctx.stroke();
       }

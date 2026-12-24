@@ -40,7 +40,7 @@ const TIPS = {
   1: { title: "Cascading Menu", kbd: "M", body: "3-level submenu tree with edge collision flip, typeahead jump & hover-delay." },
   2: { title: "Inspector Drawer", kbd: "D", body: "Spring slide-over panel with focus scope and live floating-layer toggles." },
   3: { title: "Focus-Trapped Modal", kbd: "C", body: "Pushes FocusTree modal trap over frosted scrim; Escape restores prior focus." },
-  4: { title: "Cycle Overlay Theme", kbd: "T", body: "Switch Obsidian Overlay, Paper Light & Swiss Glass palettes live at 60 FPS." },
+  4: { title: "Cycle Overlay Theme", kbd: "T", body: "Switch Industrial, Paper Light & Swiss Glass palettes live at 60 FPS." },
   5: { title: "Edge Collision Anchor", kbd: "R→L", body: "Preferred Right flips Left near viewport edge with exact clamped arrow offset." },
   6: { title: "Viewport Clamp Anchor", kbd: "B→T", body: "Bottom preference flips Top inside 12px safe margin without clipping." },
 };
@@ -54,7 +54,7 @@ const FOCUS_NAMES = {
 };
 const SIDE_NAMES = ["Top", "Bottom", "Left", "Right"];
 const THEME_ATTRS = ["obsidian", "paper", "glass"];
-const THEME_NAMES = ["Obsidian Overlay", "Paper Light", "Swiss Glass"];
+const THEME_NAMES = ["Industrial", "Paper Light", "Swiss Glass"];
 
 const resp = await fetch("./overlay_studio.wasm");
 const bytes = await resp.arrayBuffer();
@@ -76,7 +76,7 @@ window.addEventListener("resize", () => ex.set_viewport(window.innerWidth, windo
 // Right-click anywhere to test collision-flipping cascading menus!
 window.addEventListener("contextmenu", (e) => {
   e.preventDefault();
-  ex.open_context_menu(e.clientX, e.clientY);
+  if (!u32(384, 0)) ex.open_context_menu(e.clientX, e.clientY);
 });
 
 // Outside click dismissal for menu
@@ -133,12 +133,21 @@ document.querySelectorAll("[data-tip]").forEach((el) => {
 
 // Keyboard accessibility: Tab trap, Escape peel, Arrows, Enter, Typeahead, Studio shortcuts
 window.addEventListener("keydown", (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "Escape") { e.preventDefault(); ex.handle_escape(); return; }
-  if (e.key === "Tab") { e.preventDefault(); ex.handle_tab(e.shiftKey ? 1 : 0); return; }
-  if (u32(384, 0)) { // Modal open
-    if (e.key === "Enter") { e.preventDefault(); ex.close_modal(u32(0, 5) === 203 ? 1 : 0); }
+  if (e.key === "Tab") {
+    if (u32(384, 0)) e.preventDefault();
+    else if (u32(384, 16)) {
+      e.preventDefault();
+      const index = drawerControls.indexOf(document.activeElement);
+      const count = drawerControls.length;
+      drawerControls[(index + (e.shiftKey ? count - 1 : 1)) % count].focus();
+      return;
+    }
+    ex.handle_tab(e.shiftKey ? 1 : 0);
     return;
   }
+  if (u32(384, 0)) return; // Native buttons handle Enter and Space.
   if (u32(256, 24)) { // Context menu open
     if (e.key === "ArrowDown") { e.preventDefault(); ex.menu_key_nav(1); return; }
     if (e.key === "ArrowUp") { e.preventDefault(); ex.menu_key_nav(-1); return; }
@@ -181,9 +190,11 @@ function renderMenus() {
     for (const p of panels) {
       const div = document.createElement("div");
       div.className = "menu-panel";
-      div.style.left = `${p.x}px`;
-      div.style.top = `${p.y}px`;
-      div.style.width = `${p.w}px`;
+      const width = Math.min(p.w, window.innerWidth - 12);
+      div.style.width = `${width}px`;
+      div.style.left = `${Math.max(6, Math.min(p.x, window.innerWidth - width - 6))}px`;
+      div.style.top = `${Math.max(6, p.y)}px`;
+      div.style.maxHeight = `${Math.max(80, window.innerHeight - p.y - 6)}px`;
       div.style.zIndex = String(30 + p.lvl);
       const items = MENUS[p.mid] || [];
       items.forEach((it, idx) => {
@@ -212,10 +223,67 @@ function renderMenus() {
   for (let lvl = 0; lvl < panels.length; lvl++) {
     const el = menuRoot.children[lvl];
     if (el) {
-      const a = Math.min(1, Math.max(0.05, panels[lvl].anim));
+      const a = StudioUI.reduced ? 1 : Math.min(1, Math.max(0.05, panels[lvl].anim));
       el.style.opacity = String(a);
       el.style.transform = `translateY(${(1 - a) * 5}px)`;
     }
+  }
+}
+
+const slide = StudioUI.damped(0);
+
+const trapTargets = ["modal-cancel", "modal-sec", "modal-confirm"];
+let lastModalFocus = 0, returnFocus = null;
+function syncModalFocus(isOpen, focusId) {
+  $("modal-scrim").inert = !isOpen;
+  if (isOpen && focusId !== lastModalFocus) {
+    if (!lastModalFocus) returnFocus = document.activeElement;
+    $(trapTargets[focusId - 201] || "modal-cancel").focus({ preventScroll: true });
+    lastModalFocus = focusId;
+  } else if (!isOpen && lastModalFocus) {
+    returnFocus?.focus({ preventScroll: true });
+    lastModalFocus = 0;
+  }
+}
+
+// The WASM focus tree describes five controls. The host also has a
+// Tokens tab and two additional switches. Cycle every visible control
+// and match the WASM cursor only when the element has a native ID.
+const drawerControls = [...$("drawer").querySelectorAll("button")];
+const drawerTargets = [
+  ...$("drawer-tabs").querySelectorAll("[data-tab='0'], [data-tab='1']"),
+  ...$("drawer-toggles").querySelectorAll("[data-bit='0'], [data-bit='1']"),
+  $("btn-drawer-close")
+];
+$("drawer").addEventListener("focusin", e => {
+  const index = drawerTargets.indexOf(e.target);
+  if (index < 0 || u32(384, 0) || !u32(384, 16)) return;
+  for (let i = 0; i < drawerTargets.length && u32(0, 5) !== 101 + index; i++) {
+    ex.handle_tab(0);
+  }
+});
+let drawerOpener = null;
+function syncDrawerFocus(open) {
+  if (open && !drawerOpener) {
+    drawerOpener = document.activeElement === document.body ? $("btn-drawer") : document.activeElement;
+    drawerTargets[0].focus({ preventScroll: true });
+  } else if (!open && drawerOpener) {
+    drawerOpener.focus({ preventScroll: true });
+    drawerOpener = null;
+  }
+}
+
+function layerDisplay(active) {
+  const labels = { modal: "Dialog", menu: "Menu", drawer: "Inspector", tooltip: "Tooltip" };
+  let front = "Canvas";
+  for (const [key, on] of Object.entries(active)) {
+    $("z-" + key).classList.toggle("active", on);
+    $("plane-" + key).classList.toggle("active", on);
+    if (on) front = labels[key];
+  }
+  if ($("front-layer").textContent !== front) {
+    $("front-layer").textContent = front;
+    $("layer-hint").textContent = front === "Canvas" ? "M for menu" : "Esc to dismiss";
   }
 }
 
@@ -238,14 +306,16 @@ function tick(now) {
   const invoked = u32(256, 27);
 
   $("top-layer-lbl").textContent = `Z=${topZ}`;
-  $("z-modal").classList.toggle("active", u32(384, 0) !== 0);
-  $("z-menu").classList.toggle("active", u32(256, 24) !== 0);
+  const isModal = !!u32(384, 0), isDrawer = !!u32(384, 16);
+  $("drawer").inert = !isDrawer || isModal;
+  syncModalFocus(isModal, focusId);
+  if (!isModal) syncDrawerFocus(isDrawer);
   $("z-menu-depth").textContent = `depth ${u32(256, 25)}`;
-  $("z-drawer").classList.toggle("active", u32(384, 16) !== 0);
-  const drwAnim = f32(384, 18);
+  const progress = slide(Number(isDrawer), dt);
+  const drwAnim = theme === 0 || StudioUI.reduced ? progress : f32(384, 18);
   $("z-drawer-anim").textContent = `${Math.round(drwAnim * 100)}%`;
   const ttVis = u32(512, 0) !== 0;
-  $("z-tooltip").classList.toggle("active", ttVis);
+  layerDisplay({ tooltip: ttVis, drawer: isDrawer, menu: !!u32(256, 24), modal: isModal });
   $("z-tt-mode").textContent = ttVis ? (u32(512, 14) ? "warm-skip 0ms" : "350ms ready") : "idle";
 
   $("btn-menu").classList.toggle("active", u32(256, 24) !== 0);
@@ -259,27 +329,37 @@ function tick(now) {
   $("tel-side").textContent = `${SIDE_NAMES[ttSide]} (${ttFlip ? "FLIPPED" : "DIRECT"})`;
   $("tel-clamp").textContent = `X=${u32(512, 4) ? "yes" : "no"} Y=${u32(512, 5) ? "yes" : "no"} | Arrow=${Math.round(f32(512, 10))}px`;
   $("tel-action").textContent = lastAct ? `ID #${lastAct} (invoked ${invoked})` : `None (invoked ${invoked})`;
-  $("tel-focus").textContent = `${FOCUS_NAMES[focusId] || "Node"} (${focusId})`;
-  $("tel-trap").textContent = trapDepth ? `${trapDepth} (MODAL TRAPPED)` : `0 (UNTRAPPED)`;
+  const inDrawer = isDrawer && !isModal && $("drawer").contains(document.activeElement);
+  const focusName = inDrawer ? "Drawer." + document.activeElement.textContent.trim() :
+    FOCUS_NAMES[focusId] || "Node";
+  $("tel-focus").textContent = inDrawer ? focusName : `${focusName} (${focusId})`;
+  $("tel-trap").textContent = trapDepth ? `${trapDepth} (ACTIVE)` : `0 (UNTRAPPED)`;
   $("tel-modal-cnt").textContent = `${u32(384, 10)} / ${u32(384, 11)}`;
 
   // Drawer
-  const drwScrim = f32(384, 20);
+  const drwScrim = theme === 0 || StudioUI.reduced ? 0.32 * progress : f32(384, 20);
   $("drawer-scrim").style.opacity = String(drwScrim);
   $("drawer-scrim").style.pointerEvents = u32(384, 16) ? "auto" : "none";
   $("drawer").style.right = "0px";
-  $("drawer").style.transform = `translateX(${(1 - drwAnim) * 356}px)`;
+  $("drawer").style.transform = `translateX(${(1 - drwAnim) * 110}%)`;
+  $("drawer-travel").textContent = StudioUI.reduced ? "Reduced motion" :
+    (theme === 0 ? "Critically damped" : "Spring");
   $("drawer-spring-bar").style.width = `${Math.min(100, Math.max(0, drwAnim * 100))}%`;
   const drwTab = u32(384, 25);
-  document.querySelectorAll("#drawer-tabs .tab").forEach((el) => el.classList.toggle("active", Number(el.dataset.tab) === drwTab));
+  document.querySelectorAll("#drawer-tabs .tab").forEach(el => {
+    const selected = Number(el.dataset.tab) === drwTab;
+    el.classList.toggle("active", selected);
+    el.setAttribute("aria-pressed", String(selected));
+  });
   const togMask = u32(384, 26);
   document.querySelectorAll("#drawer-toggles .toggle-row").forEach((el) => {
     const bit = Number(el.dataset.bit);
     el.querySelector(".switch").classList.toggle("on", ((togMask >> bit) & 1) !== 0);
+    el.setAttribute("aria-checked", String(!!((togMask >> bit) & 1)));
   });
 
   // Tooltip
-  const ttOp = f32(512, 13);
+  const ttOp = StudioUI.reduced ? Number(ttVis) : f32(512, 13);
   const ttEl = $("tooltip");
   if (ttOp > 0.02) {
     const tid = u32(512, 1);
@@ -303,18 +383,22 @@ function tick(now) {
   }
 
   // Modal
-  const modScrim = f32(384, 3);
-  const modScale = f32(384, 4);
+  const modScrim = StudioUI.reduced ? Number(isModal) : f32(384, 3);
+  const modScale = Math.min(1, Math.max(0, f32(384, 4)));
   const modKind = u32(384, 1);
   $("modal-scrim").style.opacity = String(modScrim);
   $("modal-scrim").style.pointerEvents = u32(384, 0) ? "auto" : "none";
-  $("modal-card").style.transform = `scale(${modScale})`;
+  $("modal-card").style.transform = StudioUI.reduced ? "none" :
+    (theme === 0 ? `translateY(${(1 - modScale) * 28}px)` : `scale(${modScale})`);
   $("modal-card").classList.toggle("destructive", modKind === 1);
   $("modal-badge").className = modKind === 1 ? "modal-badge dest" : "modal-badge std";
   $("modal-badge").textContent = modKind === 1 ? "!" : "i";
-  $("modal-title").textContent = modKind === 1 ? "Delete Selected Layer?" : "Floating Layer Specification";
-  $("modal-sub").textContent = modKind === 1 ? "Destructive Confirm Sheet • Scrim Locked" : "Standard Sheet • Click-Outside Dismiss";
-  $("modal-sub").style.color = modKind === 1 ? "var(--danger)" : "var(--accent)";
+  $("modal-title").textContent = modKind === 1 ? "Delete selected layer?" : "Floating layers";
+  $("modal-sub").textContent = modKind === 1 ? "Confirmation required" : "Placement settings";
+  $("modal-sub").style.color = modKind === 1 ? "var(--danger)" : "var(--text-secondary)";
+  $("modal-desc").textContent = modKind === 1
+    ? "This example records the confirmation locally. Press Escape to return to the previous layer."
+    : "Open the context menu near an edge to see it shift into view. Tab moves focus between the actions below.";
   $("modal-confirm").className = modKind === 1 ? "btn primary-danger" : "btn primary";
   $("modal-confirm").textContent = modKind === 1 ? "Delete" : "Accept";
   $("modal-sec").textContent = modKind === 1 ? "Archive" : "Details";
@@ -325,7 +409,7 @@ function tick(now) {
 
   renderMenus();
 
-  $("status-left").textContent = `BM_OVERLAY // ${THEME_NAMES[theme]}  |  Focus: ${FOCUS_NAMES[focusId] || focusId}  |  Trap: ${trapDepth}  |  WASM: ${(bytes.byteLength / 1024).toFixed(2)} KB`;
+  $("status-left").textContent = `BM_OVERLAY // ${THEME_NAMES[theme]}  |  Focus: ${focusName}  |  Trap: ${trapDepth}  |  WASM: ${(bytes.byteLength / 1024).toFixed(2)} KB`;
   requestAnimationFrame(tick);
 }
 

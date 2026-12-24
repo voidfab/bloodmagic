@@ -1,5 +1,6 @@
 (() => {
   "use strict";
+  const colors = StudioUI.palette;
 
   const $ = (id) => document.getElementById(id);
   const stage = $("stage");
@@ -102,7 +103,6 @@
     lastTs: 0,
     fpsSmooth: 60,
     frame: 0,
-    rafId: 0,
   };
 
   const f32 = (ptr, len) => new Float32Array(state.mem.buffer, ptr, len);
@@ -117,8 +117,8 @@
   function resizeCanvas() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const rect = stage.getBoundingClientRect();
-    const w = Math.max(320, Math.round(rect.width * dpr));
-    const h = Math.max(240, Math.round(rect.height * dpr));
+    const w = Math.max(1, Math.round(rect.width * dpr));
+    const h = Math.max(1, Math.round(rect.height * dpr));
     if (stage.width !== w || stage.height !== h) {
       stage.width = w;
       stage.height = h;
@@ -236,20 +236,20 @@
     const floorY = H * 0.88;
 
     const bg = ctx.createRadialGradient(W * 0.5, H * 0.42, 0, W * 0.5, H * 0.5, Math.max(W, H) * 0.72);
-    bg.addColorStop(0, "#0b1222");
-    bg.addColorStop(0.65, "#060911");
-    bg.addColorStop(1, "#030408");
+    bg.addColorStop(0, colors.face);
+    bg.addColorStop(0.65, colors.bed);
+    bg.addColorStop(1, "#030405");
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, W, H);
 
     // Subtle floor plane + sheen
     const floorGrad = ctx.createLinearGradient(0, floorY, 0, H);
-    floorGrad.addColorStop(0, "rgba(82,219,255,0.12)");
-    floorGrad.addColorStop(0.25, "rgba(18,24,38,0.62)");
-    floorGrad.addColorStop(1, "#04060b");
+    floorGrad.addColorStop(0, "rgba(156,203,219,0.12)");
+    floorGrad.addColorStop(0.25, colors.raised + "99");
+    floorGrad.addColorStop(1, colors.bed);
     ctx.fillStyle = floorGrad;
     ctx.fillRect(0, floorY, W, H - floorY);
-    ctx.strokeStyle = "rgba(82,219,255,0.36)";
+    ctx.strokeStyle = "rgba(156,203,219,0.36)";
     ctx.lineWidth = Math.max(1, W * 0.0014);
     ctx.beginPath();
     ctx.moveTo(0, floorY);
@@ -261,12 +261,12 @@
     const ax = (state.attrOn ? state.attrX : 0.5 + 0.24 * Math.cos(t * 0.85)) * W;
     const ay = (state.attrOn ? state.attrY : 0.42 + 0.18 * Math.sin(t * 1.13)) * H;
     const halo = ctx.createRadialGradient(ax, ay, 0, ax, ay, Math.min(W, H) * 0.18);
-    halo.addColorStop(0, state.attrOn ? "rgba(255,120,31,0.22)" : "rgba(82,219,255,0.12)");
+    halo.addColorStop(0, state.attrOn ? "rgba(255,113,61,0.22)" : "rgba(156,203,219,0.12)");
     halo.addColorStop(1, "rgba(0,0,0,0)");
     ctx.fillStyle = halo;
     ctx.fillRect(0, 0, W, H);
     if (state.attrOn) {
-      ctx.strokeStyle = "rgba(255,120,31,0.72)";
+      ctx.strokeStyle = "rgba(255,113,61,0.72)";
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.arc(ax, ay, 12, 0, Math.PI * 2);
@@ -356,7 +356,7 @@
     matImg.data.set(u8(state.wasm.get_mat_rgba_ptr(), res * res * 4));
     offMatCtx.putImageData(matImg, 0, 0);
 
-    ctx.fillStyle = "#05070c";
+    ctx.fillStyle = colors.bed;
     ctx.fillRect(0, 0, W, H);
 
     const n = state.matTile;
@@ -375,7 +375,7 @@
     }
 
     // Tile seam guide & frame
-    ctx.strokeStyle = "rgba(82,219,255,0.45)";
+    ctx.strokeStyle = "rgba(156,203,219,0.45)";
     ctx.lineWidth = 1.5;
     ctx.strokeRect(ox, oy, size, size);
     if (n > 1) {
@@ -397,7 +397,7 @@
     const gy = pad + 34;
     const gr = 24;
     ctx.fillStyle = "rgba(6,8,13,0.78)";
-    ctx.strokeStyle = "rgba(148,163,184,0.34)";
+    ctx.strokeStyle = "rgba(157,167,170,0.34)";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.arc(gx, gy, gr, 0, Math.PI * 2);
@@ -412,7 +412,7 @@
     ctx.moveTo(gx, gy);
     ctx.lineTo(lx, ly);
     ctx.stroke();
-    ctx.fillStyle = "#fde047";
+    ctx.fillStyle = "#f6cb73";
     ctx.beginPath();
     ctx.arc(lx, ly, 4, 0, Math.PI * 2);
     ctx.fill();
@@ -424,22 +424,18 @@
     const W = stage.width;
     const H = stage.height;
 
-    ctx.fillStyle = "#06080f";
+    ctx.fillStyle = colors.bed;
     ctx.fillRect(0, 0, W, H);
 
-    // Subtle grid dots
-    ctx.fillStyle = "rgba(148,163,184,0.1)";
-    const step = Math.max(22, Math.round(W / 32));
-    for (let y = step; y < H; y += step) {
-      for (let x = step; x < W; x += step) ctx.fillRect(x, y, 1.5, 1.5);
-    }
+    StudioUI.plotGrid(ctx, W, H, W / 14);
+    const unit = Math.max(0.65, Math.min(W, H) / 520);
 
     // Rubber-band boundary box
     const [bx0, by0] = boardToPx(-0.72, -0.62, W, H);
     const [bx1, by1] = boardToPx(0.72, 0.62, W, H);
-    ctx.strokeStyle = "rgba(148,163,184,0.34)";
-    ctx.lineWidth = 1.5;
-    ctx.setLineDash([7, 6]);
+    ctx.strokeStyle = colors.edge;
+    ctx.lineWidth = Math.max(1, unit);
+    ctx.setLineDash([6 * unit, 5 * unit]);
     ctx.strokeRect(bx0, by0, bx1 - bx0, by1 - by0);
     ctx.setLineDash([]);
 
@@ -450,12 +446,19 @@
     for (let i = 0; i < dCount; i++) {
       const [dx, dy] = boardToPx(dets[i * 2], dets[i * 2 + 1], W, H);
       const act = i === activeIdx;
-      ctx.strokeStyle = act ? "rgba(82,219,255,0.85)" : "rgba(148,163,184,0.38)";
-      ctx.fillStyle = act ? "rgba(82,219,255,0.14)" : "rgba(18,24,38,0.5)";
-      ctx.lineWidth = act ? 2 : 1.2;
+      const r = (act ? 15 : 10) * unit;
+      ctx.strokeStyle = act ? colors.signal : colors.edge;
+      ctx.fillStyle = act ? colors.signal + "18" : colors.face;
+      ctx.lineWidth = Math.max(1, unit);
       ctx.beginPath();
-      ctx.arc(dx, dy, act ? 18 : 11, 0, Math.PI * 2);
+      StudioUI.panelPath(ctx, dx - r, dy - r, 2 * r, 2 * r, r * .46);
       ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(dx - r * .5, dy);
+      ctx.lineTo(dx + r * .5, dy);
+      ctx.moveTo(dx, dy - r * .5);
+      ctx.lineTo(dx, dy + r * .5);
       ctx.stroke();
     }
 
@@ -471,8 +474,8 @@
       const [x0, y0] = boardToPx(trail[i0 * 4], trail[i0 * 4 + 1], W, H);
       const [x1, y1] = boardToPx(trail[i1 * 4], trail[i1 * 4 + 1], W, H);
       const a = ((k + 1) / 48) * 0.52;
-      ctx.strokeStyle = `rgba(167,139,250,${a.toFixed(3)})`;
-      ctx.lineWidth = 1.5 + (k / 48) * 5;
+      ctx.strokeStyle = `rgba(255,113,61,${a.toFixed(3)})`;
+      ctx.lineWidth = (1 + (k / 48) * 2) * unit;
       ctx.beginPath();
       ctx.moveTo(x0, y0);
       ctx.lineTo(x1, y1);
@@ -490,8 +493,8 @@
     const [prx, pry] = boardToPx(projX, projY, W, H);
 
     // Spring tether to snapped detent
-    ctx.strokeStyle = "rgba(82,219,255,0.45)";
-    ctx.lineWidth = 2;
+    ctx.strokeStyle = colors.signal;
+    ctx.lineWidth = Math.max(1, unit);
     ctx.beginPath();
     ctx.moveTo(trx, try_);
     ctx.lineTo(cx, cy);
@@ -500,14 +503,14 @@
     // Overscroll raw cursor tether
     if (state.dragging && tel[TEL.PUCK_OVERSCROLL] > 0.005) {
       const [rx, ry] = boardToPx(state.rawDragX, state.rawDragY, W, H);
-      ctx.strokeStyle = "rgba(255,120,31,0.75)";
+      ctx.strokeStyle = "rgba(255,113,61,0.75)";
       ctx.setLineDash([4, 4]);
       ctx.beginPath();
       ctx.moveTo(cx, cy);
       ctx.lineTo(rx, ry);
       ctx.stroke();
       ctx.setLineDash([]);
-      ctx.fillStyle = "rgba(255,120,31,0.5)";
+      ctx.fillStyle = "rgba(255,113,61,0.5)";
       ctx.beginPath();
       ctx.arc(rx, ry, 5, 0, Math.PI * 2);
       ctx.fill();
@@ -515,7 +518,7 @@
 
     // Exponential momentum projection vector
     if (tel[TEL.PUCK_SPD] > 0.04) {
-      ctx.strokeStyle = "rgba(107,255,158,0.8)";
+      ctx.strokeStyle = "rgba(155,216,178,0.8)";
       ctx.setLineDash([5, 4]);
       ctx.lineWidth = 2;
       ctx.beginPath();
@@ -523,33 +526,30 @@
       ctx.lineTo(prx, pry);
       ctx.stroke();
       ctx.setLineDash([]);
-      ctx.strokeStyle = "rgba(107,255,158,0.9)";
+      ctx.strokeStyle = "rgba(155,216,178,0.9)";
       ctx.beginPath();
       ctx.arc(prx, pry, 8, 0, Math.PI * 2);
       ctx.stroke();
     }
 
-    // Main draggable puck
-    const pr = Math.max(22, Math.min(W, H) * 0.048);
-    const glow = ctx.createRadialGradient(cx, cy, pr * 0.2, cx, cy, pr * 2.1);
-    glow.addColorStop(0, state.dragging ? "rgba(255,120,31,0.34)" : "rgba(82,219,255,0.28)");
-    glow.addColorStop(1, "rgba(0,0,0,0)");
-    ctx.fillStyle = glow;
-    ctx.fillRect(cx - pr * 2.2, cy - pr * 2.2, pr * 4.4, pr * 4.4);
-
-    const pGrad = ctx.createLinearGradient(cx - pr, cy - pr, cx + pr, cy + pr);
-    pGrad.addColorStop(0, state.dragging ? "#ffb36b" : "#7ee8ff");
-    pGrad.addColorStop(1, state.dragging ? "#ff781f" : "#3b82f6");
-    ctx.fillStyle = pGrad;
+    // A thin rim, a machined face and a positive grip indicator.
+    const pr = Math.max(16, Math.min(W, H) * 0.052);
+    ctx.fillStyle = colors.inverse;
     ctx.beginPath();
     ctx.arc(cx, cy, pr, 0, Math.PI * 2);
     ctx.fill();
-    ctx.strokeStyle = "#ffffff";
-    ctx.lineWidth = 2;
+    ctx.strokeStyle = state.dragging ? colors.signal : colors.muted;
+    ctx.lineWidth = Math.max(unit, 1);
     ctx.stroke();
-
-    ctx.fillStyle = "#06080f";
-    ctx.font = `700 ${Math.round(pr * 0.36)}px ui-monospace, SFMono-Regular, monospace`;
+    ctx.beginPath();
+    ctx.arc(cx, cy, pr - 4 * unit, 0, Math.PI * 2);
+    const finish = ctx.createLinearGradient(cx, cy - pr, cx, cy + pr);
+    finish.addColorStop(0, state.dragging ? colors.focus : colors.ink);
+    finish.addColorStop(1, state.dragging ? colors.signal : colors.secondary);
+    ctx.fillStyle = finish;
+    ctx.fill();
+    ctx.fillStyle = colors.inverse;
+    ctx.font = `600 ${Math.round(pr * .62)}px IBM Plex Sans Condensed, sans-serif`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(`D${activeIdx}`, cx, cy);
@@ -581,32 +581,35 @@
     if (state.iconStripDirty) rebuildIconStrip();
     const W = stage.width;
     const H = stage.height;
-    ctx.fillStyle = "#060910";
+    ctx.fillStyle = colors.bed;
     ctx.fillRect(0, 0, W, H);
 
-    const pad = Math.round(Math.min(W, H) * 0.06);
-    const gridSz = Math.min(H - pad * 2.2, W * 0.56);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const compact = W < 640 * dpr;
+    const pad = Math.round(Math.min(W, H) * (compact ? .04 : .06));
+    const fontPx = Math.round((compact ? 10 : 12) * dpr);
+    const gridSz = Math.floor(Math.min(H - pad * 2 - 2 * fontPx, W * (compact ? .48 : .56)));
     const gx = pad;
-    const gy = Math.round((H - gridSz) * 0.5 + 8);
+    const gy = Math.round((H - gridSz) * 0.5 + fontPx);
 
     // Zoomed R8 Pixel-Grid Inspector
     const sz = state.iconSize;
     const buf = u8(state.wasm.get_icon_r8_ptr(), sz * sz);
     const cell = gridSz / sz;
-    ctx.fillStyle = "#0c111d";
+    ctx.fillStyle = colors.face;
     ctx.fillRect(gx, gy, gridSz, gridSz);
     for (let r = 0; r < sz; r++) {
       for (let c = 0; c < sz; c++) {
         const a = buf[r * sz + c];
         if (a > 0) {
           const af = a / 255;
-          ctx.fillStyle = `rgba(82,219,255,${af.toFixed(3)})`;
+          ctx.fillStyle = `rgba(243,242,235,${af.toFixed(3)})`;
           ctx.fillRect(gx + c * cell, gy + r * cell, Math.ceil(cell), Math.ceil(cell));
         }
       }
     }
     if (sz <= 48) {
-      ctx.strokeStyle = "rgba(148,163,184,0.14)";
+      ctx.strokeStyle = colors.edge + "66";
       ctx.lineWidth = 0.75;
       ctx.beginPath();
       for (let i = 0; i <= sz; i++) {
@@ -618,57 +621,61 @@
       }
       ctx.stroke();
     }
-    ctx.strokeStyle = "rgba(82,219,255,0.45)";
-    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = colors.edge;
+    ctx.lineWidth = 1;
     ctx.strokeRect(gx, gy, gridSz, gridSz);
 
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = `600 ${Math.max(11, Math.round(W * 0.013))}px ui-monospace, SFMono-Regular, monospace`;
+    ctx.fillStyle = colors.muted;
+    ctx.font = `400 ${fontPx}px JetBrains Mono, monospace`;
     ctx.textAlign = "left";
     ctx.textBaseline = "bottom";
-    ctx.fillText(`R8 COVERAGE INSPECTOR · ${sz}×${sz} (${sz * sz} B)`, gx, gy - 7);
+    ctx.fillText(compact ? `R8 · ${sz}×${sz}` : `R8 COVERAGE INSPECTOR · ${sz}×${sz} (${sz * sz} B)`, gx, gy - 7);
 
-    // Right column: 1:1 dark & light optical crispness strip
+    // Compare against both polarities. Fit larger sizes on narrow screens.
     const rx = gx + gridSz + pad;
-    const rw = Math.max(120, W - rx - pad);
+    const rw = W - rx - pad;
     const sizes = [16, 24, 48, 96];
-    const rowH = Math.floor((gridSz - 30) / 4);
-    ctx.fillStyle = "#94a3b8";
-    ctx.fillText("1:1 DARK / LIGHT STRIP", rx, gy - 7);
+    const gap = Math.round(pad / 2);
+    const rowH = Math.floor((gridSz - gap * 3) / 4);
+    const fitted = rowH - 8 < 96 * dpr;
+    const labelW = Math.round(fontPx * 3.5);
+    ctx.fillStyle = colors.muted;
+    ctx.fillText(fitted ? "DARK / LIGHT" : "1:1 DARK / LIGHT STRIP", rx, gy - 7);
 
     sizes.forEach((s, idx) => {
-      const y = gy + idx * (rowH + 10);
-      ctx.fillStyle = "#0b101b";
-      ctx.strokeStyle = s === sz ? "rgba(82,219,255,0.65)" : "rgba(148,163,184,0.18)";
+      const y = gy + idx * (rowH + gap);
+      ctx.fillStyle = colors.face;
+      ctx.strokeStyle = s === sz ? colors.signal : colors.rule;
       ctx.lineWidth = s === sz ? 1.5 : 1;
       ctx.fillRect(rx, y, rw, rowH);
       ctx.strokeRect(rx, y, rw, rowH);
 
       // Light swatch on right half
-      const swW = Math.round(rw * 0.44);
-      ctx.fillStyle = "#eef2ff";
+      const swW = Math.round((rw - labelW) / 2);
+      ctx.fillStyle = colors.ink;
       ctx.fillRect(rx + rw - swW, y + 1, swW - 1, rowH - 2);
 
-      const dsz = Math.min(s * (window.devicePixelRatio || 1), rowH - 12);
+      const dsz = Math.max(1, Math.min(s * dpr, rowH - 8, swW - 6));
       const data = state.iconStripCache[s];
       if (data) {
-        blitR8(data, s, rx + Math.round(rw * 0.28 - dsz * 0.5), y + Math.round((rowH - dsz) * 0.5), dsz, [237, 242, 255]);
-        blitR8(data, s, rx + rw - swW + Math.round((swW - dsz) * 0.5), y + Math.round((rowH - dsz) * 0.5), dsz, [15, 23, 42]);
+        blitR8(data, s, rx + labelW + Math.round((swW - dsz) * .5), y + Math.round((rowH - dsz) * .5), dsz, [243, 242, 235]);
+        blitR8(data, s, rx + rw - swW + Math.round((swW - dsz) * 0.5), y + Math.round((rowH - dsz) * 0.5), dsz, [9, 11, 12]);
       }
 
-      ctx.fillStyle = s === sz ? "#52dbff" : "#64748b";
+      ctx.fillStyle = s === sz ? colors.signal : colors.muted;
       ctx.textAlign = "left";
-      ctx.textBaseline = "top";
-      ctx.fillText(`${s}px`, rx + 8, y + 6);
+      ctx.textBaseline = "middle";
+      ctx.fillText(compact ? `${s}` : `${s}px`, rx + Math.round(fontPx / 2), y + rowH / 2);
     });
 
     $("sim-sub").textContent = `${ICON_NAMES[state.iconId]} · ${sz}×${sz} R8`;
   }
 
-  function updateTelemetry(tel) {
+  function updateTelemetry(tel, paused) {
     $("t-frame").textContent = String(state.frame);
-    $("t-fps").textContent = `${Math.round(state.fpsSmooth)}`;
-    $("b-fps").textContent = `${Math.round(state.fpsSmooth)}`;
+    const fps = paused ? "0" : String(Math.round(state.fpsSmooth));
+    $("t-fps").textContent = fps;
+    $("b-fps").textContent = fps;
 
     let rows = [];
     if (state.mode === 0) {
@@ -714,12 +721,12 @@
       .join("");
   }
 
-  function frame(ts) {
-    const dt = state.lastTs ? Math.min(0.05, Math.max(0.004, (ts - state.lastTs) / 1000)) : 0.016;
+  function frame(ts, paused, advance) {
+    const dt = state.lastTs && !paused ? Math.min(0.05, Math.max(0.004, (ts - state.lastTs) / 1000)) : 1 / 60;
     if (state.lastTs) state.fpsSmooth = state.fpsSmooth * 0.9 + (1 / dt) * 0.1;
-    state.lastTs = ts;
+    state.lastTs = paused ? 0 : ts;
 
-    state.frame = state.wasm.step_studio(dt);
+    if (advance) state.frame = state.wasm.step_studio(dt);
     const tel = f32(state.wasm.get_tel_ptr(), 32);
 
     if (state.mode === 0) drawVfx(tel);
@@ -727,8 +734,7 @@
     else if (state.mode === 2) drawSpring(tel);
     else drawIcons(tel);
 
-    if (state.frame % 3 === 0) updateTelemetry(tel);
-    state.rafId = requestAnimationFrame(frame);
+    if (paused || state.frame % 3 === 0) updateTelemetry(tel, paused);
   }
 
   function bindEvents() {
@@ -911,6 +917,7 @@
   }
 
   async function boot() {
+    await StudioUI.loadFonts();
     try {
       const resp = await fetch("vfx_icons_studio.wasm");
       if (!resp.ok) throw new Error(`HTTP ${resp.status} loading vfx_icons_studio.wasm`);
@@ -941,8 +948,11 @@
       resizeCanvas();
       bindEvents();
       setMode(0);
-      updateTelemetry(f32(state.wasm.get_tel_ptr(), 32));
-      state.rafId = requestAnimationFrame(frame);
+      if (StudioUI.reduced) {
+        for (let i = 0; i < 48; i++) state.frame = state.wasm.step_studio(1 / 60);
+      }
+      updateTelemetry(f32(state.wasm.get_tel_ptr(), 32), StudioUI.reduced);
+      StudioUI.simulation(stage, $("sim-play"), $("sim-step"), frame);
     } catch (err) {
       showError("Failed to boot Blood WASM studio: " + (err && err.message ? err.message : String(err)));
     }

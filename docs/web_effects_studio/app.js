@@ -1,15 +1,16 @@
 (() => {
   "use strict";
-  const THEME_NAMES = ["Obsidian", "Paper", "Swiss", "HighContrast"];
+  const THEME_NAMES = ["Industrial", "Paper", "Swiss", "HighContrast"];
+  const { palette } = StudioUI;
   const PALETTES = [
     {
-      bg: "#090c13", chrome: "#0d121c", card: "#101622", cardAlt: "#151d2d",
-      pill: "#1a2438", border: "#24324c", text: "#ecf2fc", dim: "#8ea2c0",
-      muted: "#5e7290", accent: "#38bdf8", accentSoft: "rgba(56,189,248,0.16)",
-      onAccent: "#080e18", emerald: "#34d399", emeraldSoft: "rgba(52,211,153,0.16)",
-      amber: "#fbbf24", amberSoft: "rgba(251,191,36,0.16)", rose: "#fb7185",
-      roseSoft: "rgba(251,113,133,0.16)", purple: "#a78bfa",
-      purpleSoft: "rgba(167,139,250,0.16)", track: "#1c263a"
+      bg: palette.bed, chrome: palette.face, card: palette.face, cardAlt: palette.raised,
+      pill: palette.raised, border: palette.rule, text: palette.ink, dim: palette.secondary,
+      muted: palette.muted, accent: palette.signal, accentSoft: palette.signal + "18",
+      onAccent: palette.inverse, emerald: palette.ok, emeraldSoft: palette.ok + "1a",
+      amber: palette.warn, amberSoft: palette.warn + "1a", rose: palette.fault,
+      roseSoft: palette.fault + "1a", purple: palette.info,
+      purpleSoft: palette.info + "1a", track: palette.rule
     },
     {
       bg: "#efece4", chrome: "#e7e2d6", card: "#f9f6f0", cardAlt: "#f1ece3",
@@ -71,7 +72,8 @@
     r.setProperty("--purple", p.purple);
     r.setProperty("--purple-soft", p.purpleSoft);
     r.setProperty("--track", p.track);
-    r.setProperty("--motion", reduced ? "0ms" : "180ms");
+    r.setProperty("--motion", reduced || StudioUI.reduced ? "0ms" : "160ms");
+    r.colorScheme = themeIdx === 1 || themeIdx === 2 ? "light" : "dark";
   }
 
   function benchRowHtml(title, meta, scalarUs, fastUs, fastLabel) {
@@ -94,6 +96,7 @@
   }
 
   async function boot() {
+    await StudioUI.loadFonts();
     const resp = await fetch("./effects_studio.wasm");
     const bytes = await resp.arrayBuffer();
     const mod = await WebAssembly.compile(bytes);
@@ -101,6 +104,7 @@
     const inst = await WebAssembly.instantiate(mod, {});
     const ex = inst.exports;
     ex.init_studio();
+    if (StudioUI.reduced) ex.toggle_middleware(0);
 
     document.getElementById("wasm-badge").textContent = `${imports.length} JS IMPORTS`;
     document.getElementById("size-badge").textContent = `${(bytes.byteLength / 1024).toFixed(1)} KB WASM`;
@@ -116,6 +120,9 @@
 
       const chosen = s[1], eff = s[2], redMw = s[3] !== 0, conMw = s[4] !== 0, audMw = s[5] !== 0;
       const rawC = s[6], effC = s[7], floor = s[8], mscale = s[9], fb = s[10] !== 0;
+      // The compiled sample predates Industrial. Display the actual foreground
+      // and background contrast for its replacement at slot zero.
+      const industrial = Math.round(StudioUI.contrast(StudioUI.rgb(palette.bed), StudioUI.rgb(palette.ink)) * 100);
       applyPalette(eff, mscale === 0);
 
       document.getElementById("eff-theme-pill").textContent = THEME_NAMES[eff];
@@ -125,6 +132,7 @@
 
       const mwR = document.getElementById("mw-reduced");
       mwR.textContent = `[${redMw ? "ON" : "OFF"}] ThemeService.WithReducedMotion(${redMw})`;
+      mwR.disabled = StudioUI.reduced;
       mwR.classList.toggle("on-purple", redMw);
 
       const mwC = document.getElementById("mw-contrast");
@@ -135,14 +143,14 @@
       mwA.textContent = `[${audMw ? "ON" : "OFF"}] Focus/AnnouncerService.${audMw ? "Audited" : "Memory"}`;
       mwA.classList.toggle("on-emerald", audMw);
 
-      document.getElementById("stack-outer").textContent = `outer: ThemeService.${THEME_NAMES[chosen]}`;
+      document.getElementById("stack-outer").textContent = `outer: ThemeService.${chosen ? THEME_NAMES[chosen] : "PostIndustrial"}`;
       document.getElementById("stack-wrap").textContent = `wrap: WithReducedMotion(${mscale === 0})`;
       document.getElementById("stack-inner").textContent = `inner: WithMinContrast(${floor})`;
       document.getElementById("stack-result").textContent = fb ? `FALLBACK -> HighContrast` : `PASS -> ${THEME_NAMES[eff]}`;
 
-      document.getElementById("m-contrast").textContent = fmtX100(effC, ":1");
+      document.getElementById("m-contrast").textContent = fmtX100(eff ? effC : industrial, ":1");
       document.getElementById("m-motion").textContent = fmtX100(mscale, "x");
-      document.getElementById("m-floor").textContent = `${fmtX100(rawC, "")} / ${fmtX100(floor, "")}`;
+      document.getElementById("m-floor").textContent = `${fmtX100(chosen ? rawC : industrial, "")} / ${fmtX100(floor, "")}`;
       document.getElementById("m-telem").textContent = `${s[11]} ev · ${s[12]} ann`;
 
       const phase = g[0];

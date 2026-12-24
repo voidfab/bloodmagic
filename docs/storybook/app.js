@@ -1,5 +1,15 @@
 (() => {
   const THEMES = {
+    PostIndustrial: {
+      bg: "#050607", surface: "#0e1012", elevated: "#1b1e21",
+      glass: "#0e1012", hairline: "none", glow: "none",
+      focusRing: "0 0 0 2px #ffaa72",
+      text: "#f3f2eb", text2: "#c5cbcb", muted: "#9da7aa",
+      border: "#303539", borderStrong: "#687175",
+      accent: "#ff713d", accentHover: "#ff9564",
+      success: "#9bd8b2", warning: "#f6cb73", danger: "#ff8176",
+      reduced: false, layer: "bm_effects.ThemeService.PostIndustrial"
+    },
     DarkAero: {
       bg: "#070a10", surface: "#0c111a", elevated: "#131a28",
       glass: "rgba(12,17,26,0.78)",
@@ -62,132 +72,17 @@
     }
   };
 
-  const CATEGORIES = ["All", "Core", "Data & Canvas", "Layout & Chrome", "Blood-Native", "Portability & FFI"];
-
-  const STORIES = [
-    { name: "bm_theme", cat: "Core", pure: true, verify: true, wasmKb: null, studio: null, desc: "WCAG 2.1 contrast-checked token presets (DarkAero, Obsidian, Paper, Swiss, HighContrast) and damped spring color morphing.", code: "let tok = bm_theme.theme_dark_aero()\nlet ratio = bm_theme.contrast_ratio(tok.text_primary, tok.bg_canvas)" },
-    { name: "bm_plugin", cat: "Core", pure: true, verify: false, wasmKb: null, studio: null, desc: "Zero-alloc capability-scoped plugin registry, command palette hooks, keymap and widget slots.", code: "let host = bm_plugin.PluginHost.new()\nlet m = bm_plugin.PluginManifest.make(1u32, \"demo\", 1u16, 0u16, 0u16, bm_plugin.CAP_THEMES)\nlet _ = host.register_plugin(m)" },
-    { name: "bm_layout", cat: "Core", pure: true, verify: true, wasmKb: null, studio: null, desc: "Single-pass flexbox, split-pane and z-order hit-test solver over flat pre-allocated arenas.", code: "let tree = bm_layout.LayoutTree.new(64u64)\nlet root = tree.add_node(bm_layout.NO_NODE, bm_layout.NodeStyle.row(8.0, bm_layout.Insets.all(12.0)))\ntree.solve(1280.0, 720.0)" },
-    { name: "bm_app", cat: "Core", pure: true, verify: false, wasmKb: null, studio: "web_signature_showcase", desc: "Unified declarative application shell composing theme, plugin, layout, dock and forms.", code: "let app = bm_app.AppShell.new()\napp.step(dt_s)" },
-
-    { name: "bm_charts", cat: "Data & Canvas", pure: true, verify: false, wasmKb: 17.4, studio: "web_chart_studio", desc: "4-pane GPU telemetry charts: 256-pt streaming EMA splines, OHLCV candles, spring bars and thermal heatmap.", code: "step_charts(dt_ms)\nwheel_zoom(nx, delta)" },
-    { name: "bm_nodegraph", cat: "Data & Canvas", pure: true, verify: false, wasmKb: 27.0, studio: "web_nodegraph_studio", desc: "Spatial DAG node-graph with cubic Bezier routing, magnetic port snapping, BFS cycle rejection and undo/redo.", code: "pointer_down(sx, sy, shift_held)\nconnect_ports(src_p, dst_p)" },
-    { name: "bm_richtext", cat: "Data & Canvas", pure: true, verify: false, wasmKb: 46.3, studio: "web_code_canvas", desc: "100,000-line O(1) virtualized code and log editor with 11-kind tokenizer, spring caret and Cmd+F search.", code: "apply_search(query_len)\nstep_editor(dt_ms)" },
-    { name: "bm_table", cat: "Data & Canvas", pure: true, verify: false, wasmKb: 24.0, studio: "web_datagrid_studio", desc: "100,000-row virtualized sortable, filterable, column-resizable data grid and hierarchical tree-table.", code: "sort_by_column(col_idx, asc)\napply_filter(len)" },
-    { name: "bm_vector", cat: "Data & Canvas", pure: false, verify: true, wasmKb: 22.0, studio: "web_vector_studio", desc: "2D vector paths, bleeding-earcut polygon triangulation with holes, gradients and 33-icon library.", code: "let p = bm_vector.VectorPath.new()\np.rounded_rect(0.0, 0.0, 120.0, 64.0, 8.0)\nlet mesh = bm_vector.triangulate_path(p, 0.8)" },
-    { name: "bm_canvas_pro", cat: "Data & Canvas", pure: true, verify: true, wasmKb: 19.8, studio: "web_canvas_pro", desc: "Infinite pan/zoom 2D spatial canvas with zoom-to-cursor, SIMD f32x4 frustum culling and 8-handle resize.", code: "cam.zoom_at(sx, sy, factor)\nlet vis = canvas.cull_viewport(cam)" },
-    { name: "bm_markdown", cat: "Data & Canvas", pure: true, verify: true, wasmKb: 21.2, studio: "web_markdown_studio", desc: "Incremental streaming CommonMark/GFM parser and virtualized rich-doc engine (O(tail) append).", code: "doc.append_chunk(chunk)\nlet slice = doc.visible_blocks(scroll_y, view_h)" },
-    { name: "bm_chat_stream", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "AI streaming conversation surface over native md, mermaid and math.tex with 10K-turn virtual slice (134 ns).", code: "chat.append_token(turn_id, chunk)\nlet slice = chat.visible_turns(scroll_y, view_h)" },
-    { name: "bm_diff_viewer", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "Code diff and review viewer over native diff, syntax and fuzzy with unified/side-by-side hunks (3.47 ns slice).", code: "let dv = bm_diff_viewer.DiffViewer.from_pair(old_src, new_src)\nlet vis = dv.visible_rows(scroll_y, view_h)" },
-    { name: "bm_data_inspector", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "Structured JSON/TOML/YAML and binary Mach-O/ELF/PE header inspector with hex dump (282 ns/row).", code: "let tree = bm_data_inspector.inspect_json(payload)\nlet row = bm_data_inspector.format_hex_row(bytes, off)" },
-    { name: "bm_agent_canvas", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "Multi-agent workflow DAG and Gantt trace board with toposort, Tarjan SCC and critical-path ms (1.32 us).", code: "let plan = board.compute_critical_path()\nlet cost = board.rollup_tokens()" },
-    { name: "bm_grid_sheet", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "Formula spreadsheet and pivot grid over decimal, csv, graph and bm_signals with A1 refs (5.0 us recalc).", code: "sheet.set_formula(row, col, \"=SUM(A1:A8)\")\nsheet.recalc()" },
-    { name: "bm_calendar_gantt", cat: "Data & Canvas", pure: false, verify: true, wasmKb: null, studio: null, desc: "Resource scheduler and Gantt dependency planner with FS/SS CPM slack (2.14 us) and TZif v3 DST snapping.", code: "let cpm = gantt.solve_cpm()\nlet hits = gantt.scan_conflicts()" },
-    { name: "bm_chart_3d_geo", cat: "Data & Canvas", pure: false, verify: true, wasmKb: null, studio: null, desc: "Data-viz v2 over math, Oklab/P3 color and kmeans: axial hexbin, 3D orbit projection and choropleth ramps.", code: "let bins = bm_chart_3d_geo.hexbin_points(pts, radius)\nlet proj = cam.project(p3)" },
-    { name: "bm_scene3d_gltf", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "Ready-asset glTF 2.0/GLB viewer core with OpenPBR materials, animation clips and ray-AABB pick (364 ns).", code: "scene.update_world_transforms(t_s)\nlet hit = scene.pick_ray(ray)" },
-    { name: "bm_map_tiles", cat: "Data & Canvas", pure: true, verify: true, wasmKb: 31.0, studio: "web_map_studio", desc: "PMTiles v3 Hilbert-curve tile index, 4 projections (incl. OrthographicGlobe), quadtree LOD and LRU TileCache.", code: "let id = bm_map_tiles.xy_to_hilbert(z, x, y)\nlet p = proj.forward(geo)" },
-    { name: "bm_map_topo", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "Topographic DEM, Horn 3x3 normals, Sobel slope/aspect, Laplacian AO, Swiss hillshade, contours and satellite/SAR.", code: "let n = field.normal_at(x, y, z_factor)\nlet segs = field.contours(interval)" },
-    { name: "bm_map_galaxy", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "100K-star SoA+SIMD spiral galaxy, nebulae, Voronoi sectors, DiGraph A* hyperlanes and MSL_MAP_GALAXY_LIB.", code: "let proj = project_stars_simd(cat, cam)\nlet route = net.route_astar(src, dst)" },
-
-    { name: "bm_chrome", cat: "Layout & Chrome", pure: false, verify: false, wasmKb: 22.1, studio: null, desc: "Window chrome, dockable tab strips, status bars and Cmd+K boundary-aware fuzzy command palette.", code: "let hits = pg_fuzzy_search(query_len)" },
-    { name: "bm_dock", cat: "Layout & Chrome", pure: true, verify: true, wasmKb: 18.5, studio: "web_dock_studio", desc: "Binary split-tree docking window manager, tab-strip drag/drop and pane zoom.", code: "let dt = bm_dock.DockTree.new()\nlet _ = dt.dock_tab(tab_id, target, bm_dock.DropZone.Right)" },
-    { name: "bm_forms", cat: "Layout & Chrome", pure: true, verify: false, wasmKb: 20.4, studio: "web_form_studio", desc: "Accessible validated inputs, OKLCH/HSV perceptual color picker, scrubbers and tag combobox.", code: "form.set_value(field_id, val)\nlet ok = form.validate_all()" },
-    { name: "bm_overlay", cat: "Layout & Chrome", pure: true, verify: false, wasmKb: 19.2, studio: "web_overlay_studio", desc: "Cascading context menus, collision-aware popovers, focus-trapped modals and hover tooltips.", code: "overlay.open_modal(dialog_id, anchor)\noverlay.dismiss_top()" },
-    { name: "bm_timeline", cat: "Layout & Chrome", pure: true, verify: false, wasmKb: 19.6, studio: "web_timeline_studio", desc: "Multi-track keyframe sequencer, playhead scrubbing and cubic Bezier easing curves.", code: "tl.scrub_to(time_s)\nlet v = tl.eval_track(track_id, time_s)" },
-    { name: "bm_devtools", cat: "Layout & Chrome", pure: true, verify: false, wasmKb: 23.0, studio: "web_devtools_studio", desc: "Cmd+Shift+I UI inspector: box-model overlay, WCAG audit, FocusTree visualizer and 120-frame waterfall.", code: "dt.inspect_at(px, py)\nlet issues = dt.audit_wcag()" },
-    { name: "bm_tree", cat: "Layout & Chrome", pure: true, verify: true, wasmKb: 18.8, studio: "web_tree_studio", desc: "100,000-node virtualized outliner and file explorer with ancestor fuzzy filter and cycle-safe DnD.", code: "tree.set_filter(query)\ntree.move_node(src_id, dst_id, bm_tree.DropPos.Inside)" },
-    { name: "bm_toast_sheet", cat: "Layout & Chrome", pure: true, verify: false, wasmKb: 17.6, studio: "web_toast_studio", desc: "Physics-stacked swipe-to-dismiss toasts, CancelToken task queue and 4-edge snap-detent sheets.", code: "let g = ToastGuard.push(code, 3000u32)\nsheet.snap_to(bm_toast_sheet.Detent.Half)" },
-    { name: "bm_ime_input", cat: "Layout & Chrome", pure: true, verify: true, wasmKb: null, studio: null, desc: "IME composition state machine, dead keys, multi-touch gestures and chorded keymap trie (27.3 ns lookup).", code: "ime.commit_preedit(text)\nlet cmd = keymap.match_chord(events)" },
-    { name: "bm_clipboard_dnd", cat: "Layout & Chrome", pure: true, verify: true, wasmKb: null, studio: null, desc: "Typed MIME clipboard (ClipboardService + layers), spring drag ghosts and linear DragSessionGuard.", code: "let g = DragSessionGuard.begin(mime_mask, src_id)\nDragSessionGuard.finish(move g, target_id)" },
-    { name: "bm_multiwindow", cat: "Layout & Chrome", pure: false, verify: true, wasmKb: null, studio: null, desc: "DPI-aware multi-monitor topology, ProMotion pacing, tear-off dock panes and FNV-1a session restore.", code: "let win = mgr.tear_off_pane(pane_id, display_id)\nmgr.redock_window(win, target_leaf)" },
-
-    { name: "bm_effects", cat: "Blood-Native", pure: true, verify: false, wasmKb: 16.5, studio: "web_effects_studio", desc: "UI service + composable layer/bundle context, linear compile-time safety guards and scoped Arena helpers.", code: "provide { bm_effects.ThemeService.Obsidian, bm_effects.ThemeService.WithReducedMotion(true) } {\n    bm_effects.check_theme_contrast()?\n}" },
-    { name: "bm_verify", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Formal property fuzzing, Model state-machine exploration, conform checks and verify.breaks mutations.", code: "verify.property(seed: 1001u64, trials: 400u64, name: \"check\") { mut t => true }" },
-    { name: "bm_parallel", cat: "Blood-Native", pure: true, verify: false, wasmKb: null, studio: null, desc: "SoA columnar arenas, portable SIMD f32x4 hit-test/luma, structured concurrency and SimClock replay.", code: "let hits = bm_parallel.simd_hit_test_batch(rects, count, px, py)" },
-    { name: "bm_signals", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Glitch-free depth-bucketed reactive DAG with zero-alloc flush and linear SubscriptionGuard.", code: "let sub = graph.subscribe(derived_id)\ngraph.flush()" },
-    { name: "bm_anim", cat: "Blood-Native", pure: true, verify: false, wasmKb: null, studio: null, desc: "Interruptible SoA SIMD f32x4 critically-damped springs, FLIP rect morphs and WithReducedMotion snap.", code: "bm_anim.step_springs_simd(pool, dt_s, reduced_motion)" },
-    { name: "bm_a11y", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "ARIA semantic accessibility tree (28 roles), roving tabindex, live-region linear guard and C11 header.", code: "let g = bm_a11y.LiveRegionGuard.announce(code, bm_effects.Politeness.Polite)" },
-    { name: "bm_crdt_text", cat: "Blood-Native", pure: true, verify: true, wasmKb: 23.4, studio: "web_collab_studio", desc: "RGA collaborative text and LWW-register map CRDT with causal buffering and 200-trial SEC proofs (7.79 us merge).", code: "let delta = peer_a.export_delta_since(peer_b.clock)\npeer_b.apply_delta(delta)" },
-    { name: "bm_state_persist", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Local-first CBOR snapshot and framed WAL recovery engine with branching HistoryTree and migrations.", code: "let wal = store.append_wal(frame)\nlet snap = store.recover_latest()" },
-    { name: "bm_query", cat: "Blood-Native", pure: false, verify: false, wasmKb: null, studio: null, desc: "Reactive async data-fetching and SWR cache engine with tag invalidation and optimistic UndoTxGuard.", code: "let res = client.fetch_swr(key, stale_ms)\nclient.invalidate_tag(tag_id)" },
-    { name: "bm_perf_lab", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Automated regression and quality gate suite: WASM 0-import audit, budgets, SIMD RMSE/PSNR and coverage.", code: "let rep = bm_perf_lab.audit_wasm_bytes(bytes, bm_perf_lab.WasmTier.Standard)\nlet cov = bm_perf_lab.check_storybook_coverage(reg, bm_perf_lab.CoveragePolicy.defaults())" },
-    { name: "bm_magic_motion", cat: "Blood-Native", pure: true, verify: true, wasmKb: 26.0, studio: "web_magic_page", desc: "Magic Page motion: CRT Boot, Arm wavefront w/ mid-flight reversal, FlingDeck, FocusBracket and .cues CueSheet.", code: "arm.press(now, cx, cy)\nlet f = arm.sample(now, rect)" },
-    { name: "bm_magic_instruments", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Magic Page instruments: RingInstrument, TrackPlot, Iris, 2,000-dot SIMD Swarm, Skein, Reticle, WireRoute and Alarm.", code: "swarm.step_simd(dt_s)\nlet fit = reticle_fit_clear(target, obstacles)" },
-    { name: "bm_magic_looks", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Magic Page looks: dual Skins, FanDial, Bone/Halftone dot screens, DotType/SliceCut, LayerTilt, MacroCam and RiseChart.", code: "let dots = halftone_grid(rect, angle_rad)\nlet p = macro_cam.project(x, y)" },
-    { name: "bm_magic_map", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Meridian Island heightfield/bathymetry, Isolines, LabelDodger, Zones, A* Route, Footprint, HexSplit and FeedWall.", code: "let path = find_route(grid, zones, src, dst)\nhex_split.toggle(now)" },
-    { name: "bm_magic_world", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Strict world.toml schema, obsidian_bench and foundry_bay worlds, room_fit, 4-page 1440x900 layout and MockFeed.", code: "let w = load_world_toml(src)?\nlet pages = default_pages(w)" },
-    { name: "bm_cinema_core", cat: "Blood-Native", pure: true, verify: true, wasmKb: 27.0, studio: "web_cinema_studio", desc: "Frame-exact video timeline over native timeline+motion: rational fps, Timecode, BeatGrid, RenderSessionGuard and SRT/VTT.", code: "let plan = eval_composition_frame(comp, frame)\nlet srt = export_composition_srt(comp)" },
-    { name: "bm_motion_script", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Agent-writable shot choreography TOML DSL: CameraMove rigs, pre-render WCAG/safe-area diagnostics and frame eval (173 ns).", code: "let script = parse_shot_script_toml(src)?\nlet report = validate_script(script)" },
-    { name: "bm_scene_dsl", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Procedural 3D modeling, 3-point LightRig, MeshSoA primitives, audit_scene_frame self-checks and MSL_CINEMA_3D_LIB.", code: "let scene = parse_scene_dsl_toml(src)?\nlet audit = audit_scene_frame(scene, cam)" },
-    { name: "bm_pathtrace", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Progressive Monte Carlo PBR path tracer: 8-bin SAH BVH SoA, GGX/Dielectric, Owen-Halton, ACES & MSL_PATHTRACE_LIB.", code: "let hit = intersect_bvh(bvh, tris, ray)\nlet rgb = render_pixel_sample(scene, cam, px, py, w, h, spp, 8)" },
-    { name: "bm_tokens", cat: "Core", pure: true, verify: true, wasmKb: null, studio: null, desc: "Un-driftable semantic design-token graph: OKLCH 11-step ramps, cycle-safe aliases, WCAG+APCA & 4-target codegen.", code: "let spec = parse_token_spec_toml(src)?\nlet wgsl = emit_wgsl_uniforms(spec)" },
-    { name: "bm_plot", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "Scientific plot engine: Wilkinson ticks, 5 colormaps, KDE violin, BoxStats, RK4 streamlines, contours, Sankey & SVG.", code: "let ticks = nice_ticks_linear(lo, hi, 6)\nlet svg = export_svg(dl, 800.0, 500.0)" },
-    { name: "bm_fluid_fx", cat: "Blood-Native", pure: true, verify: true, wasmKb: 20.3, studio: "web_fluid_sdf", desc: "2D/2.5D Eulerian Stable Fluids: advection, curl-noise, vorticity confinement, Jacobi pressure & MSL_FLUID_LIB.", code: "step_fluid(mut grid, cfg, dt_s)\nlet d = max_abs_divergence(grid)" },
-    { name: "bm_sdf3d", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "CSG 3D SDF modeling & raymarcher: gyroid, smooth CSG, domain warps, tetra normals, soft shadow, 5-tap AO & SSS.", code: "let hit = raymarch_sdf(scene, ro, rd, 96u32)\nlet n = calc_normal_tetra(scene, hit.pos)" },
-    { name: "bm_layout_grid", cat: "Layout & Chrome", pure: true, verify: true, wasmKb: null, studio: null, desc: "2D CSS-Grid track solver: fr/minmax/auto-fill/auto-fit, named areas, sparse/dense pack, subgrid, RTL & hit_test.", code: "let layout = solve_grid(container, items, w, h)\nlet hit = hit_test(layout, px, py)" },
-    { name: "bm_docgen", cat: "Core", pure: true, verify: true, wasmKb: null, studio: null, desc: "Zero-dependency Blood API doc extractor & zero-CDN HTML/Markdown/JSON emitter with XSS-safe escape_html.", code: "let doc = parse_module_docs(\"m\", src)\nlet html = emit_html_page(doc, idx)" },
-    { name: "bm_materials", cat: "Blood-Native", pure: true, verify: true, wasmKb: 24.0, studio: "web_vfx_icons", desc: "Seamless procedural PBR texture synthesis: 7 tileable sets, wrapping Sobel normal/AO, height blend & MSL_MATERIALS_LIB.", code: "let set = gen_brushed_metal(64u32, 42u64)\nlet err = measure_pbr_seam_error(set)" },
-    { name: "bm_particles_gpu", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "SoA+SIMD particle, curl-turbulence & ribbon-trail VFX engine (1.96x SIMD speedup) + MSL_PARTICLES_LIB.", code: "step_particles_simd(mut pool, dt_s)\nlet strip = trail.build_strip(cam_pos)" },
-    { name: "bm_gestures", cat: "Layout & Chrome", pure: true, verify: true, wasmKb: null, studio: null, desc: "Multi-pointer gesture recognizer, Theil-Sen/Tukey VelocityTracker, iOS rubber-band overscroll & snap springs.", code: "let off = rubber_band_offset(d, 400.0)\nlet end = project_momentum_end(p, v, 0.998)" },
-    { name: "bm_icon_pack", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "Pure-Blood SVG path parser, 48 crisp 24x24 stroke icons, escaped SVG/WGSL exporters & analytical R8 SDF raster.", code: "let icon = parse_icon(IconId.Globe)\nlet r8 = rasterize_icon_aa(icon, 24u32, 2.0)" },
-    { name: "bm_ui_driver", cat: "Core", pure: true, verify: true, wasmKb: 15.6, studio: "web_agent_driver", desc: "AI-native app control & introspection: @eN refs, compact LLM snapshot, NDJSON/JSON-RPC cmds, replay trace & MCP manifest.", code: "let compact = format_snapshot_compact(snap)\nlet mcp = emit_mcp_tools_json(\"app\", acts)" },
-    { name: "bm_synth_dsp", cat: "Blood-Native", pure: true, verify: true, wasmKb: 20.5, studio: "web_synth_rig", desc: "Polyphonic modular synth, ZDF SVF, ping-pong delay, FDN-4 reverb, radix-2 FFT spectrum & WAV PCM16 encoder.", code: "let db = fft_magnitude_db_spectrum(buf)\nlet wav = encode_wav_pcm16(l, r, 48000u32)" },
-    { name: "bm_postfx", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "HDR post-FX: dual-Kawase bloom, ACES/AgX/Khronos PBR Neutral, tetrahedral 3D LUT, grading & MSL_POSTFX_LIB.", code: "let out = process_frame_postfx(hdr, cfg)\nlet c = sample_lut3d_tetra(lut, rgb)" },
-    { name: "bm_rig_ik", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Skeletal FK, pole-vector 2-bone IK, cone-limited FABRIK chain IK, SpringChain & procedural biped gait.", code: "solve_fabrik(mut chain, target, 24u32)\nlet fk = solve_fk(skel, pose)" },
-    { name: "bm_lsystem", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "Stochastic/parametric 3D L-System rewrite & 3D turtle emitting MeshSoA branches + LeafCloud (5 presets).", code: "let (mesh, leaves) = generate_lsystem(preset, 42u64)" },
-    { name: "bm_xpbd", cat: "Blood-Native", pure: true, verify: true, wasmKb: 20.2, studio: "web_xpbd_motion", desc: "XPBD 2D/3D cloth, rope & soft-body solver: exact alpha/dt2 compliance, bend, pins, sphere/floor colliders & normals.", code: "step_xpbd(mut world, dt_s, 3u32)\ncompute_cloth_normals(mut world)" },
-    { name: "bm_motion_machine", cat: "Layout & Chrome", pure: true, verify: true, wasmKb: null, studio: null, desc: "Rive-style interactive animation state machine: Bool/Number/Trigger, crossfades, 1D blend tree & snapshot_json().", code: "mm.fire_trigger(\"alert\")\nmm.step(dt_s)" },
-    { name: "bm_spatial_audio", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Binaural 3D spatial audio: Woodworth ITD/ILD HRTF, distance rolloff, Doppler, 6-wall reflections & occlusion LPF.", code: "let hrtf = compute_hrtf(listener, src)\nmix_spatial_block(mut voice, inp, out_l, out_r)" },
-    { name: "bm_reaction_fx", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "GPU Gray-Scott reaction-diffusion, CA & Voronoi growth: 6 presets, DarkAeroAbyssal palette & MSL_REACTION_LIB.", code: "step_gray_scott(mut grid, preset, dt)\nrender_palette_rgba8(grid, pal)" },
-    { name: "bm_voxel_gi", cat: "Blood-Native", pure: true, verify: true, wasmKb: 21.9, studio: "web_avatar_voxel", desc: "3D Amanatides-Woo DDA voxel raycaster, greedy quad mesher (3.71x reduction), 6-cone GI & MSL_VOXEL_GI_LIB.", code: "let hit = raycast_voxel_dda(chunk, ro, rd, 64)\nlet mesh = build_greedy_mesh(chunk)" },
-    { name: "bm_avatar_director", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "52-channel ARKit blendshape, viseme coarticulation, saccadic gaze solver & JSON expression director.", code: "let _ = director.apply_expression_json(msg)\ndirector.step(dt_s)" },
-    { name: "bm_shader_graph", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "Visual DAG PBR/VFX shader node-graph compiler over pkg/graph: cycle/type checks & deterministic WGSL/MSL.", code: "let msl = compile_msl(g)?\nlet wgsl = compile_wgsl(g)?" },
-    { name: "bm_driver_suite", cat: "Core", pure: true, verify: true, wasmKb: null, studio: null, desc: "AI-driven E2E scenario runner, flaky-hash detector, escaped JUnit XML/Markdown reports & MCP bundler.", code: "let rep = run_suite_with_hashes(suite, runs)\nlet xml = emit_junit_xml(rep)" },
-    { name: "bm_water_fft", cat: "Blood-Native", pure: true, verify: true, wasmKb: 17.1, studio: "web_ocean_vol", desc: "Tessendorf Phillips/JONSWAP FFT ocean heightfield (SIMD f32x4), Jacobian foam, Fresnel & MSL_WATER_LIB.", code: "let field = build_field_at_time(spec, t_s)\nlet c = shade_ocean_surface(s, sun)" },
-    { name: "bm_mesh_ops", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "Procedural TriMesh/QuadMesh ops: Loop/Catmull-Clark subdiv, Taubin smooth, QEM decimate & Euler check.", code: "let sub = subdivide_loop(arch)\nlet dec = decimate_cluster_qem(sub, 0.35)" },
-    { name: "bm_volumetrics", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Beer-Lambert transmittance, dual-lobe HG phase, twilight clouds, god-rays, IGN dither & MSL_VOLUMETRICS_LIB.", code: "let (t, rgb, od, d) = march_volume_ray(ro, rd, 260.0, 24, atmo, px, py, frame)" },
-    { name: "bm_mcp_server", cat: "Core", pure: true, verify: true, wasmKb: null, studio: null, desc: "Pure-Blood MCP 2024-11-05 JSON-RPC 2.0 server: fuzz-safe parser, capability/URI guards & framing.", code: "let out = server.dispatch_line(line)\nlet notif = build_progress_notification_json(tok, i, n, true, msg)" },
-    { name: "bm_bvh_accel", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "8-bucket binned SAH binary BVH, slab ray-AABB, Moller-Trumbore hit, shadow any-hit & dynamic refit.", code: "let tree = BvhTree.build(tris)\nlet hit = tree.raycast_closest(ro, rd, t_max)" },
-    { name: "bm_terrain_erosion", cat: "Blood-Native", pure: true, verify: true, wasmKb: 23.7, studio: "web_terrain_audio", desc: "Hydraulic droplet & thermal talus erosion, slope/flow/biome splats & MSL_TERRAIN_LIB triplanar shader.", code: "let stats = erode_hydraulic(mut hf, cfg)\nlet maps = compute_terrain_maps(hf, 12.2, 3.2)" },
-    { name: "bm_audio_graph", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Modular DSP audio graph over pkg/graph: cycle check, toposort, zero-alloc block mix & soft limiter.", code: "let mut g = compile_graph(ambient_pad_graph(), 48000.0)?\nlet m = g.process_block(out_l, out_r)" },
-    { name: "bm_layout_flex", cat: "Layout & Chrome", pure: true, verify: true, wasmKb: null, studio: null, desc: "Full CSS Flexbox solver: row/col/reverse, multi-line wrap, justify/align, gap, min/max & margin.", code: "let res = solve_flex(container, items)\nlet r0 = res.rects[0]" },
-    { name: "bm_csg_solid", cat: "Blood-Native", pure: true, verify: true, wasmKb: 27.1, studio: "web_csg_nav", desc: "BSP-tree CSG solid booleans (union/subtract/intersect/invert), depth cap, triangulation & signed volume.", code: "let out = csg_subtract(box_s, cyl_s)\nlet tris = triangulate_solid(out)" },
-    { name: "bm_navmesh", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Convex polygon NavMesh, portal linking, obstacle inflation, A* corridor & Simple Stupid Funnel smoothing.", code: "let path = mesh.find_path(start, goal)\nlet len = path.length" },
-    { name: "bm_svg_dom", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "Fuzz-safe SVG path (M/L/H/V/C/Q/Z) & DOM parser/serializer, Mat2D transform stack & Bezier flattening.", code: "let doc = parse_svg_doc(xml)?\nlet polys = flatten_doc_polylines(doc, 0.25)" },
-    { name: "bm_color_lut", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "3D/1D cinema color grading LUT: .cube parser/writer, trilinear/tetrahedral, ASC CDL & MSL_COLOR_LUT_LIB.", code: "let lut = dark_aero_abyssal_lut(17)\nlet c = lut.sample_tetrahedral(rgb)" },
-    { name: "bm_sky_atmos", cat: "Blood-Native", pure: true, verify: true, wasmKb: 26.8, studio: "web_atmos_cmd", desc: "Physical Rayleigh + Mie + Ozone sky scattering, transmittance LUT, sun disk, aerial fog & MSL_SKY_ATMOS_LIB.", code: "let sky = twilight_dark_aero_sky()\nlet c = integrate_sky_luminance(sky, dir)" },
-    { name: "bm_decals", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "3D OBB decal projector: normal-angle fade, edge feather, atlas UV remap, priority batch & MSL_DECALS_LIB.", code: "let s = project_decal_point(decal, pos, n)\nlet out = batch.evaluate(pos, n, base)" },
-    { name: "bm_command_palette", cat: "Layout & Chrome", pure: true, verify: true, wasmKb: null, studio: null, desc: "Optimal DP fuzzy matcher, 2-stroke keybinding chord parser, MRU ranker & escaped JSON snapshot.", code: "let hits = palette.query(\"sp\", \"\", 10)\nlet chord = parse_key_chord(\"Cmd+K Cmd+S\")?" },
-    { name: "bm_undo_tree", cat: "Core", pure: true, verify: true, wasmKb: null, studio: null, desc: "Branching non-linear undo/redo DAG tree: coalescing, checkpoints, diff_transition & bounded pruning.", code: "let diff = tree.diff_transition(6u32, 11u32)\nlet json = tree.snapshot_json()" },
-    { name: "bm_camera_rig", cat: "Blood-Native", pure: true, verify: true, wasmKb: 24.0, studio: "web_cine_lod", desc: "Orbit/fly/follow camera rig, Catmull-Rom rail, trauma2 shake, view-proj & 6-plane frustum culling.", code: "let p = rail.sample_position(u)\nlet vis = frustum.intersects_sphere(c, r)" },
-    { name: "bm_lod_mesh", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Deterministic vertex-weld LOD chain, screen-space error, hysteresis deadband, geomorph & batch cull.", code: "let chain = build_lod_chain(base, 4, 0.25)\nlet sel = select_lod_hysteresis(chain, prev, d, fov, h, 14.0, 0.25)" },
-    { name: "bm_color_harmony", cat: "Layout & Chrome", pure: true, verify: true, wasmKb: null, studio: null, desc: "OKLCH/Oklab perceptual harmonies, WCAG/APCA contrast auto-fixer, Machado CVD sim & tonal ramps.", code: "let fg = ensure_wcag_contrast(c, bg, 4.5)\nlet p = simulate_cvd(fg, CvdMode.Protanopia)" },
-    { name: "bm_task_graph", cat: "Core", pure: true, verify: true, wasmKb: null, studio: null, desc: "Deterministic N-worker DAG scheduler over pkg/graph: CPM slack, waves & Chrome Trace JSON export.", code: "let sched = compile_schedule(tg, 4u32, 16667u64)?\nlet json = emit_chrome_trace_json(sched)" },
-    { name: "bm_spline_mesh", cat: "Blood-Native", pure: true, verify: true, wasmKb: 25.6, studio: "web_strand_hsm", desc: "3D Bezier/Catmull-Rom splines, arc-length LUT, Bishop vs Frenet frames & swept tube/ribbon/profile extrusion.", code: "let frames = compute_bishop_frames(sp, 48)\nlet mesh = extrude_tube(frames, 0.2, 16, true)" },
-    { name: "bm_cloth_hair", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "XPBD hair/strand solver, curl wind, sphere/capsule collision, ribbon mesh & Kajiya-Kay/Marschner MSL_HAIR_LIB.", code: "step_hair_sim(mut strands, col, cfg, t, dt)\nlet ribbons = build_hair_ribbons(strands, cam)" },
-    { name: "bm_table_pivot", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "RFC 4180 CSV/TSV parser, multi-key pivot table (sum/mean/min/max/p50/p95/distinct), stable sort & slice.", code: "let df = parse_delimited(csv, DelimitedOptions.csv())?\nlet pv = pivot(df, [0], aggs)" },
-    { name: "bm_state_machine", cat: "Core", pure: true, verify: true, wasmKb: null, studio: null, desc: "Hierarchical statecharts (HSM): nested substates, LCA exit/entry, shallow history, deferral & Mermaid v2.", code: "let res = inst.send_event(\"pause\")\nlet mmd = export_mermaid(graph)" },
-
-    { name: "bm_font", cat: "Portability & FFI", pure: true, verify: false, wasmKb: null, studio: null, desc: "Zero-CoreText pure-Blood TrueType/WOFF2 loader, shaper, analytic Bezier R8 rasterizer and shelf atlas.", code: "let atlas = bm_font.FontAtlas.new(1024u32, 1024u32)\nlet _ = atlas.rasterize_glyph(gid, 16.0)" },
-    { name: "bm_text_shaper", cat: "Portability & FFI", pure: true, verify: true, wasmKb: null, studio: null, desc: "UTF-8 grapheme cluster segmenter, UAX #14 line breaker, kerning/ligatures and LRU shelf glyph atlas.", code: "let lines = shaper.layout_text(text, max_w)\nlet g = atlas.lookup(key)" },
-    { name: "bm_optics", cat: "Portability & FFI", pure: false, verify: false, wasmKb: 20.8, studio: "web_optics_glass", desc: "Single-source WGSL physical edge-refraction, Snell chromatic dispersion and Fresnel liquid glass via bnaga.", code: "optics.dispatch_frame(surface, params)" },
-    { name: "bm_wgsl", cat: "Portability & FFI", pure: false, verify: false, wasmKb: null, studio: null, desc: "4-shader single-source WGSL core primitive pipeline compiled to Metal MSL, Vulkan SPIR-V, DX12 HLSL and WGSL.", code: "let out = bnaga.compile(wgsl_src, target)" },
-    { name: "bm_wgsl_suite", cat: "Portability & FFI", pure: false, verify: false, wasmKb: null, studio: null, desc: "5-shader WGSL suite: dock_pane, form_control, overlay_surface, timeline_track and devtools_overlay.", code: "let lib = bm_wgsl_suite.compile_all(target)" },
-    { name: "bm_cabi", cat: "Portability & FFI", pure: false, verify: false, wasmKb: null, studio: null, desc: "MIT C-ABI v2 host bridge (libbm_cabi.dylib, include/bm_gpui.h) with 10 live Metal widgets and IOSurfaceRef.", code: "bm_surface_iosurface_info(surf, &info)\nbm_surface_render(surf, dt_s)" },
-    { name: "bm_platform_gpu", cat: "Portability & FFI", pure: true, verify: true, wasmKb: null, studio: null, desc: "Cross-platform GPU backend contract and 4-target validator over SPIR-V, HLSL, MSL and WGSL + C11 vtable.", code: "let ok = bm_platform_gpu.validate_spirv(bytes)\nlet grid = bm_platform_gpu.plan_dispatch_grid(w, h, 8u32, 8u32)" },
-    { name: "bm_render_graph", cat: "Portability & FFI", pure: true, verify: true, wasmKb: null, studio: null, desc: "Declarative frame render-graph compiler with RAW/WAW/WAR barriers, dead-pass cull and linear PassEncoderGuard.", code: "let plan = graph.compile()\nlet g = PassEncoderGuard.begin(pass_id, step, kind, t0, barriers)" },
-    { name: "bm_atlas_pack", cat: "Portability & FFI", pure: true, verify: true, wasmKb: null, studio: null, desc: "Multi-page GPU texture and 33-icon SDF atlas manager with Skyline/Guillotine packing and linear AtlasPageGuard.", code: "let slot = pool.insert(key, w, h)\nlet g = pool.begin_page_upload(slot.page)" },
-    { name: "bm_plugin_wasm", cat: "Portability & FFI", pure: true, verify: true, wasmKb: null, studio: null, desc: "Capability-gated WASM plugin host ABI with fuel budgets, trap quarantine and linear WasmInvokeGuard.", code: "let g = WasmInvokeGuard.enter(mut host, plugin_id, fuel, req_cap)\nlet res = g.finish(mut host)" }
-  ];
+  const STORIES = StoryCatalog;
+  const CATEGORIES = ["All", ...new Set(STORIES.map(story => story.cat))];
 
   const ALL_STUDIOS = [
-    { slug: "web_agent_driver", title: "Agent Driver Studio", pkg: "bm_ui_driver", desc: "AI-native @eN control console, NDJSON protocol, MCP tools & Dark Aero studio." },
+    { slug: "web_agent_driver", title: "Agent Driver Studio", pkg: "bm_ui_driver", desc: "AI-native @eN control console, NDJSON protocol, MCP tools and a live component inspector." },
     { slug: "web_atmos_cmd", title: "Atmos & Cmd Studio", pkg: "bm_sky_atmos", desc: "Dark Aero Rayleigh/Mie sky, 3D OBB decals, fuzzy command palette & branching undo DAG." },
     { slug: "web_avatar_voxel", title: "Avatar & Voxel GI Studio", pkg: "bm_voxel_gi", desc: "Dark Aero 3D DDA voxel room, gaze/viseme avatar, shader graph sphere & window.__bloodmagic." },
     { slug: "web_canvas_pro", title: "Canvas Pro", pkg: "bm_canvas_pro", desc: "Infinite pan/zoom spatial canvas with SIMD frustum culling." },
     { slug: "web_chart_studio", title: "Chart Studio", pkg: "bm_charts", desc: "4-pane EMA splines, OHLCV candles, bars and heatmap." },
-    { slug: "web_cinema_studio", title: "Cinema Studio", pkg: "bm_cinema_core", desc: "5-shot PBR/wireframe cinema rig, BeatGrid, SRT, Cornell path tracer & OKLCH audit." },
     { slug: "web_cine_lod", title: "Cine & LOD Studio", pkg: "bm_camera_rig", desc: "Dark Aero Catmull-Rom camera rail, LOD hysteresis, OKLCH harmony/CVD & DAG task Gantt." },
+    { slug: "web_cinema_studio", title: "Cinema Studio", pkg: "bm_cinema_core", desc: "5-shot PBR/wireframe cinema rig, BeatGrid, SRT, Cornell path tracer & OKLCH audit." },
     { slug: "web_code_canvas", title: "Code Canvas", pkg: "bm_richtext", desc: "100K-line virtualized editor with 11-kind tokenizer." },
     { slug: "web_collab_studio", title: "Collab Studio", pkg: "bm_crdt_text", desc: "Offline-first 2-peer RGA collaborative text & LWW whiteboard." },
     { slug: "web_csg_nav", title: "CSG & NavMesh Studio", pkg: "bm_csg_solid", desc: "Dark Aero CSG booleans, NavMesh A*+Funnel, SVG flattener & 3D LUT color grading." },
@@ -207,7 +102,7 @@
     { slug: "web_optics_glass", title: "Optics Glass", pkg: "bm_optics", desc: "WGSL liquid glass refraction and Fresnel dispersion." },
     { slug: "web_overlay_studio", title: "Overlay Studio", pkg: "bm_overlay", desc: "Menus, popovers, focus-trapped modals and tooltips." },
     { slug: "web_patch_bay", title: "Patch Bay", pkg: "bm_patchbay", desc: "Modular analog patch-cable routing showcase." },
-    { slug: "web_prism_canvas", title: "Prism Canvas", pkg: "bm_canvas_pro", desc: "Flagship 10-library spatial workspace (0.42 ms GPU)." },
+    { slug: "web_prism_canvas", title: "Prism Canvas", pkg: "bm_studio", desc: "Spatial workspace with shared headers, tabs and a live inspector." },
     { slug: "web_signature_showcase", title: "Signature Showcase", pkg: "bm_app", desc: "Unified multi-primitive BloodMagic showcase." },
     { slug: "web_strand_hsm", title: "Strand & HSM Studio", pkg: "bm_spline_mesh", desc: "Dark Aero Bishop spline sweeper, XPBD hair strands, CSV pivot lab & hierarchical statechart." },
     { slug: "web_synth_rig", title: "Synth & Rig Studio", pkg: "bm_synth_dsp", desc: "Dark Aero FABRIK IK puppet, PolyBLEP/FFT synth & 3D L-System growth with window.__bloodmagic." },
@@ -220,13 +115,19 @@
     { slug: "web_xpbd_motion", title: "Physics & Motion Studio", pkg: "bm_xpbd", desc: "Dark Aero XPBD cloth/collider, Motion FSM, Gray-Scott reaction-diffusion & window.__bloodmagic." }
   ];
 
+  const params = new URLSearchParams(location.search);
+  const osMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  const initialStory = STORIES.find(s => s.name === params.get("story")) || STORIES[0];
+  const variants = { square: "Square", chamfered: "Chamfered", rounded: "Rounded" };
   const state = {
-    theme: "DarkAero",
-    reducedMotion: false,
+    theme: Object.hasOwn(THEMES, params.get("theme")) ? params.get("theme") : "PostIndustrial",
+    edges: StudioUI.edges,
+    reducedMotion: params.get("reduced") === "1",
     minContrast: 450,
     cat: "All",
     query: "",
-    selected: "bm_theme",
+    selected: initialStory.name,
+    studioOverride: null,
     view: "preview"
   };
 
@@ -263,16 +164,40 @@
       name: escalated ? "HighContrast" : state.theme,
       tok,
       escalated,
-      reduced: tok.reduced || state.reducedMotion,
+      reduced: base.reduced || state.reducedMotion || osMotion.matches,
       ratio: contrastRatio(tok.text, tok.bg)
     };
   }
 
+  function serviceLayers(res) {
+    const layers = [THEMES[state.theme].layer];
+    if (state.minContrast > 450) layers.push(`bm_effects.ThemeService.WithMinContrast(${state.minContrast}u32)`);
+    if (res.reduced && !THEMES[state.theme].reduced) layers.push("bm_effects.ThemeService.WithReducedMotion(true)");
+    if (res.name !== "PostIndustrial" || state.edges !== "square") {
+      layers.push(`bm_effects.ThemeService.WithEdges(.${variants[state.edges]})`);
+    }
+    return layers;
+  }
+
   function provideExpression(res) {
-    const parts = [THEMES[state.theme].layer];
-    if (state.reducedMotion) parts.push("bm_effects.ThemeService.WithReducedMotion(true)");
-    if (state.minContrast > 450) parts.push(`bm_effects.ThemeService.WithMinContrast(${state.minContrast}u32)`);
-    return `provide { ${parts.join(", ")} }`;
+    const layers = serviceLayers(res);
+    if (layers.length === 1) return "provide { " + layers[0] + " }";
+    return layers.map(layer => "provide { " + layer + " } { ").join("") + "…" + " }".repeat(layers.length);
+  }
+
+  function wrapper(res) {
+    const layers = serviceLayers(res);
+    const indent = i => "    ".repeat(i);
+    const start = layers.map((layer, i) => `${indent(i)}provide { ${layer} } {`);
+    const end = layers.map((_, i) => indent(layers.length - 1 - i) + "}");
+    return [...start, indent(layers.length) + "let contrast = bm_effects.check_theme_contrast()?", ...end].join("\n");
+  }
+
+  function studioUrl(slug) {
+    const query = new URLSearchParams();
+    if (state.edges !== "square") query.set("edges", state.edges);
+    if (resolvedTheme().reduced) query.set("reduced", "1");
+    return `../${slug}/index.html${query.size ? "?" + query : ""}`;
   }
 
   function fnv1aHex(bytes) {
@@ -285,26 +210,72 @@
     return "0x" + h.toString(16).padStart(16, "0");
   }
 
-  function renderSwatchBuffer(ctx, themeName) {
-    const t = THEMES[themeName];
-    const w = ctx.canvas.width;
-    const h = ctx.canvas.height;
-    ctx.fillStyle = t.bg;
-    ctx.fillRect(0, 0, w, h);
-    ctx.fillStyle = t.surface;
-    ctx.fillRect(8, 8, w - 16, h - 16);
-    ctx.fillStyle = t.elevated;
-    ctx.fillRect(16, 16, w - 32, 22);
-    ctx.fillStyle = t.accent;
-    ctx.fillRect(16, 46, 56, 34);
-    ctx.fillStyle = t.success;
-    ctx.fillRect(78, 56, 28, 24);
-    ctx.fillStyle = t.text;
-    ctx.fillRect(22, 23, 68, 8);
-    ctx.fillStyle = t.muted;
-    ctx.fillRect(112, 56, 32, 6);
-    ctx.fillRect(112, 68, 22, 6);
-    return ctx.getImageData(0, 0, w, h).data;
+  const { width, height, entries } = StoryPanels;
+  const bytesPerPanel = width * height * 4;
+  const reference = (theme, edges) => entries.find(entry => entry.theme === theme && entry.edges === edges);
+  const hashHex = entry => BigInt(entry.hash).toString(16).padStart(16, "0");
+  let panelData;
+
+  async function loadPanels() {
+    const response = await fetch("./panels.rgba.gz");
+    if (!response.ok) throw new Error("Missing reference data");
+    let bytes = await response.arrayBuffer();
+    // Static hosts can also serve this file with Content-Encoding gzip.
+    const header = new Uint8Array(bytes, 0, 2);
+    if (header[0] === 0x1f && header[1] === 0x8b) {
+      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+      bytes = await new Response(stream).arrayBuffer();
+    }
+    if (bytes.byteLength !== entries.length * bytesPerPanel) throw new Error("Invalid reference data");
+    return bytes;
+  }
+
+  function drawReference(bytes, key) {
+    const theme = el("diff-theme-" + key).value;
+    const edge = el("diff-edge-" + key).value;
+    const entry = reference(theme, edge);
+    const offset = entries.indexOf(entry) * bytesPerPanel;
+    const rgba = new Uint8ClampedArray(bytes, offset, bytesPerPanel);
+    if (fnv1aHex(rgba) !== "0x" + hashHex(entry)) throw new Error("Reference hash mismatch");
+    const canvas = el("diff-canvas-" + key);
+    canvas.getContext("2d").putImageData(new ImageData(rgba, width, height), 0, 0);
+    el("cap-" + key).textContent = "FNV-1a  " + hashHex(entry);
+    return rgba;
+  }
+
+  function setupDiff() {
+    el("diff-size").textContent = width + " × " + height;
+    for (const canvas of document.querySelectorAll(".diff-frame canvas")) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    for (const key of ["a", "b"]) {
+      const palette = el("diff-theme-" + key);
+      for (const btn of document.querySelectorAll(".seg-btn")) {
+        palette.add(new Option(btn.textContent, btn.dataset.theme));
+      }
+      const edge = el("diff-edge-" + key);
+      for (const [value, label] of Object.entries(variants)) edge.add(new Option(label, value));
+    }
+    for (const control of document.querySelectorAll(".diff-card input, .diff-card select")) {
+      control.addEventListener("change", runDiff);
+    }
+    const zoom = document.querySelectorAll("[data-zoom]");
+    for (const button of zoom) button.onclick = () => {
+      for (const b of zoom) b.setAttribute("aria-pressed", b === button);
+      document.querySelector(".diff-canvases").classList.toggle("corner", button.dataset.zoom === "corner");
+    };
+  }
+
+  let lastTheme, lastEdges;
+  function selectReference() {
+    const { name } = resolvedTheme();
+    if (lastTheme === name && lastEdges === state.edges) return;
+    lastTheme = name;
+    lastEdges = state.edges;
+    el("diff-theme-a").value = el("diff-theme-b").value = name;
+    el("diff-edge-a").value = state.edges;
+    el("diff-edge-b").value = state.edges === "square" ? "chamfered" : "square";
   }
 
   function toast(msg) {
@@ -353,13 +324,26 @@
     r.setProperty("--warning", res.tok.warning);
     r.setProperty("--danger", res.tok.danger);
     document.body.classList.toggle("reduced-motion", res.reduced);
-
-    document.querySelectorAll(".seg-btn").forEach((b) => {
-      b.classList.toggle("active", b.dataset.theme === state.theme);
+    document.documentElement.dataset.edges = state.edges;
+    document.documentElement.dataset.reducedMotion = String(res.reduced);
+    document.documentElement.dataset.preset = res.name;
+    r.colorScheme = ["Paper", "Swiss"].includes(res.name) ? "light" : "dark";
+    document.querySelectorAll(".seg-btn").forEach(b => {
+      const on = b.dataset.theme === state.theme;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", String(on));
     });
-
+    document.querySelectorAll("[data-edge]").forEach(b => {
+      b.setAttribute("aria-pressed", String(b.dataset.edge === state.edges));
+    });
+    el("compact-theme").value = state.theme;
+    el("nav-playground").href = StudioUI.catalogURL("../index.html", state.theme, state.reducedMotion);
+    el("nav-guides").href = StudioUI.catalogURL("../guides/", state.theme, state.reducedMotion);
     const rmBtn = el("btn-reduced-motion");
-    rmBtn.setAttribute("aria-pressed", String(state.reducedMotion));
+    rmBtn.setAttribute("aria-pressed", String(res.reduced));
+    rmBtn.disabled = osMotion.matches || THEMES[state.theme].reduced;
+    rmBtn.title = osMotion.matches ? "Reduced motion enabled in system settings"
+      : rmBtn.disabled ? "High contrast uses reduced motion" : "Reduce motion in the preview";
 
     const badge = el("contrast-badge");
     const tier = res.ratio >= 7 ? "AAA" : res.ratio >= 4.5 ? "AA" : "LOW";
@@ -368,27 +352,32 @@
 
     el("provide-expr").textContent = provideExpression(res);
     el("escalation-tag").hidden = !res.escalated;
-    el("motion-state").textContent = `motion: ${res.reduced ? "0.0" : "1.0"}`;
+    el("motion-state").textContent = res.reduced ? "Reduced motion" : "Motion on";
 
     renderTokens(res);
     renderStory();
+    renderStudiosGrid();
+    selectReference();
+    if (state.view === "diff") runDiff();
   }
 
   function renderCategories() {
-    const wrap = el("cat-filters");
-    wrap.innerHTML = "";
-    CATEGORIES.forEach((cat) => {
-      const count = cat === "All" ? STORIES.length : STORIES.filter((s) => s.cat === cat).length;
-      const btn = document.createElement("button");
-      btn.className = "cat-chip" + (state.cat === cat ? " active" : "");
-      btn.textContent = `${cat} (${count})`;
-      btn.addEventListener("click", () => {
-        state.cat = cat;
-        renderCategories();
-        renderStoryList();
-      });
-      wrap.appendChild(btn);
-    });
+    const menu = el("cat-filters");
+    menu.replaceChildren(...CATEGORIES.map(cat => {
+      const count = cat === "All" ? STORIES.length : STORIES.filter(s => s.cat === cat).length;
+      return new Option(`${cat === "All" ? "All categories" : cat}  (${count})`, cat);
+    }));
+    menu.value = state.cat;
+  }
+
+  function selectStory(name) {
+    state.selected = name;
+    state.studioOverride = null;
+    renderStoryList();
+    renderStory();
+    if (state.view === "studios" || (state.view === "studio" && !STORIES.find(s => s.name === name)?.studio)) {
+      setView("preview");
+    }
   }
 
   function filteredStories() {
@@ -404,6 +393,12 @@
     const list = el("story-list");
     list.innerHTML = "";
     const items = filteredStories();
+    const selectedVisible = items.some(s => s.name === state.selected);
+    el("story-count").textContent = items.length;
+    const compact = el("compact-catalog");
+    compact.replaceChildren(new Option("Choose a component", ""), ...items.map(s => new Option(s.name, s.name)));
+    compact.value = selectedVisible ? state.selected : "";
+    compact.disabled = items.length === 0;
     if (items.length === 0) {
       const empty = document.createElement("div");
       empty.style.padding = "12px";
@@ -419,16 +414,16 @@
       btn.setAttribute("aria-selected", String(state.selected === s.name));
       const left = document.createElement("span");
       left.textContent = s.name;
+      btn.dataset.story = s.name;
+      btn.tabIndex = s.name === state.selected || (s === items[0] && !selectedVisible) ? 0 : -1;
       const right = document.createElement("span");
       right.className = "story-item-meta";
       if (s.pure) right.innerHTML += '<span class="dot dot-core" title="caps: [] pure core"></span>';
       if (s.studio) right.innerHTML += '<span class="dot dot-studio" title="Live WASM studio available"></span>';
       btn.append(left, right);
       btn.addEventListener("click", () => {
-        state.selected = s.name;
-        if (state.view === "studios") setView("preview");
-        renderStoryList();
-        renderStory();
+        selectStory(s.name);
+        list.querySelector(".active")?.focus({ preventScroll: true });
       });
       list.appendChild(btn);
     });
@@ -452,105 +447,102 @@
       </div>
     `).join("");
 
-    el("props-meta").innerHTML = `
-      <div>requested: <strong>${res.requested}</strong></div>
-      <div>resolved: <strong>${res.name}</strong></div>
-      <div>min_contrast: <strong>${(state.minContrast / 100).toFixed(2)}:1</strong></div>
-      <div>reduced_motion: <strong>${res.reduced}</strong></div>
-    `;
+    el("token-theme").textContent = res.name === "PostIndustrial" ? "Industrial" : res.name;
+    el("props-meta").textContent = "Primary text on canvas";
   }
 
-  function buildMiniPreview(story, res) {
+  function buildMiniPreview(story, res, code) {
     const stage = el("mini-stage");
     stage.innerHTML = "";
-    const hashCanvas = document.createElement("canvas");
-    hashCanvas.width = 160;
-    hashCanvas.height = 96;
-    const hctx = hashCanvas.getContext("2d");
-    const raw = renderSwatchBuffer(hctx, res.name);
-    el("preview-hash").textContent = `FNV-1a: ${fnv1aHex(raw)}`;
-
-    const top = document.createElement("div");
-    top.className = "mini-panel";
-    if (story.cat === "Data & Canvas") {
-      const bars = [28, 46, 39, 64, 82, 55, 74, 91, 49, 68, 79, 60];
-      top.innerHTML = `<div class="mini-bars">${bars.map((h, i) => `<div class="mini-bar ${i % 3 === 1 ? "alt" : i % 5 === 0 ? "warn" : ""}" style="height:${h}%"></div>`).join("")}</div>`;
-    } else if (story.cat === "Layout & Chrome") {
-      top.innerHTML = `<div class="mini-row"><div class="mini-box">Sidebar 290px</div><div class="mini-box" style="flex:2">Active Pane (${story.name})</div><div class="mini-box">Inspector</div></div>`;
-    } else if (story.cat === "Blood-Native") {
-      top.innerHTML = `<div class="mini-row"><span class="pill pure">caps: []</span><span class="pill verify">linear guards</span><span class="pill cat">${res.reduced ? "motion: 0.0" : "spring: active"}</span></div><p style="margin:10px 0 0;color:var(--text-2);font-family:var(--sans)">Scoped context evaluated cleanly with ${res.ratio.toFixed(2)}:1 contrast on ${res.name}.</p>`;
-    } else if (story.cat === "Portability & FFI") {
-      top.innerHTML = `<div class="mini-row"><div class="mini-box">MSL 2.4</div><div class="mini-box">SPIR-V</div><div class="mini-box">HLSL 5.1</div><div class="mini-box">WGSL</div></div>`;
-    } else {
-      top.innerHTML = `<div class="mini-row"><input class="mini-input-demo" value="${story.name} // ${res.name}" readonly aria-label="Sample input" /><button class="mini-btn-demo" type="button" id="mini-pulse-btn">Audit WCAG</button></div>`;
-    }
-    stage.appendChild(top);
-
-    const foot = document.createElement("div");
-    foot.className = "mini-row";
-    foot.innerHTML = `<span class="mono-dim">${story.studio ? `Studio: ../${story.studio}/` : "Core / FFI package (no standalone browser studio)"}</span>`;
-    stage.appendChild(foot);
-
-    const pulse = document.getElementById("mini-pulse-btn");
-    if (pulse) pulse.addEventListener("click", () => toast(`${res.name}: ${res.ratio.toFixed(2)}:1 contrast verified`));
+    const hash = hashHex(reference(res.name, state.edges));
+    el("preview-hash").textContent = "Panel ref  " + hash;
+    el("preview-hash").title = "Compare panels using the native FNV-1a reference";
+    el("preview-label").textContent = StoryPreview.mount(stage, { ...story, code }, res, {
+      open: () => setView("studio"), copyText, contrastRatio,
+      onChange: () => { el("api-code").textContent = snippetFor(story, res); }
+    });
   }
 
   function renderStory() {
     const story = STORIES.find((s) => s.name === state.selected) || STORIES[0];
     const res = resolvedTheme();
-    el("story-title").textContent = story.name;
-    el("story-cat").textContent = story.cat;
-    el("story-caps").textContent = story.pure ? "caps: []" : "GPU / FFI";
-    el("story-verify").hidden = !story.verify;
+    const override = state.view === "studio" && ALL_STUDIOS.find(s => s.slug === state.studioOverride);
+    const standalone = override && override.slug !== story.studio && override.pkg !== story.name;
+    el("story-title").textContent = override ? override.title : story.name;
+    el("story-cat").textContent = standalone ? override.pkg : story.cat;
+    el("story-caps").textContent = standalone ? "Web studio" : story.pure ? "caps: []" : "Host / FFI";
+    el("story-verify").hidden = standalone || !story.verify;
     const wasm = el("story-wasm");
-    if (story.wasmKb) {
+    if (!standalone && story.wasmKb) {
       wasm.hidden = false;
       wasm.textContent = `${story.wasmKb.toFixed(1)} KB WASM`;
     } else {
       wasm.hidden = true;
     }
-    el("story-desc").textContent = story.desc;
+    el("story-desc").textContent = override ? override.desc : story.desc;
 
     const openBtn = el("btn-open-studio");
-    if (story.studio) {
+    if (state.studioOverride || story.studio) {
       openBtn.hidden = false;
-      openBtn.href = `../${story.studio}/index.html`;
+      openBtn.href = studioUrl(state.studioOverride || story.studio);
     } else {
       openBtn.hidden = true;
     }
 
     el("api-title").textContent = `${story.name} — Blood API`;
-    el("api-code").textContent = story.code;
-    el("provide-code").textContent = `${provideExpression(res)} {\n    let ratio = bm_effects.check_theme_contrast()?\n    // ${story.name}: contrast >= ${(state.minContrast / 100).toFixed(2)}:1\n    ratio\n}`;
+    const code = snippetFor(story, res);
+    el("api-code").textContent = code;
+    el("provide-code").textContent = wrapper(res);
 
-    const iframe = el("studio-iframe");
-    const noStudio = el("no-studio");
-    const direct = el("studio-direct-link");
-    if (story.studio) {
-      const targetUrl = `../${story.studio}/index.html`;
-      if (state.view === "studio" && iframe.getAttribute("src") !== targetUrl) {
-        iframe.setAttribute("src", targetUrl);
-      }
-      iframe.hidden = false;
-      noStudio.hidden = true;
-      direct.href = targetUrl;
-      direct.hidden = false;
-      el("studio-bar-label").textContent = `Embedded live WASM studio: ${targetUrl}`;
-      el("tab-studio").textContent = "Live WASM Studio";
-    } else {
-      iframe.removeAttribute("src");
-      iframe.hidden = true;
-      noStudio.hidden = false;
-      direct.hidden = true;
-      el("studio-bar-label").textContent = `No standalone WASM studio for ${story.name}`;
-      el("tab-studio").textContent = "Live WASM Studio";
+    renderEmbed();
+    if (state.view === "preview") buildMiniPreview(story, res, code);
+  }
+
+  function snippetFor(story, res) {
+    if (story.name === "bm_icon_pack") return StoryPreview.iconSnippet();
+    if (story.name === "bm_effects") return wrapper(res);
+    if (story.name === "bm_tokens") {
+      return story.code.replace(".Square, false", "." + variants[state.edges] + ", " + res.reduced);
     }
+    if (story.name === "bm_app") {
+      const preset = { Obsidian: "ObsidianDark", Swiss: "SwissMinimal", Paper: "PaperLight" };
+      return story.code.replace(".PostIndustrial", "." + (preset[res.name] || res.name));
+    }
+    const names = {
+      PostIndustrial: "post_industrial", Paper: "paper_light", Swiss: "swiss_minimal",
+      Obsidian: "obsidian_dark", HighContrast: "high_contrast", DarkAero: "dark_aero"
+    };
+    const base = "bm_theme.theme_" + names[res.name] + "()";
+    const edges = ".with_edges(." + variants[state.edges] + ")";
+    const motion = res.reduced ? ".with_reduced_motion(true)" : "";
+    const code = story.code.replaceAll("bm_theme.theme_post_industrial()", base + edges + motion);
+    if (["bm_font", "bm_text_gpu", "bm_text_shaper"].includes(story.name)) return StoryPreview.typeSnippet(code);
+    if (story.name === "bm_wm") return StoryPreview.workspaceSnippet(code);
+    if (story.name === "bm_anim" || story.name === "bm_ui_draw") return StoryPreview.responseSnippet(code);
+    return code;
+  }
 
-    buildMiniPreview(story, res);
+  function renderEmbed() {
+    const story = STORIES.find(s => s.name === state.selected);
+    const slug = state.studioOverride || story.studio;
+    const frame = el("studio-iframe");
+    const direct = el("studio-direct-link");
+    direct.hidden = frame.hidden = !slug;
+    el("no-studio").hidden = Boolean(slug);
+    el("tab-studio").disabled = !slug;
+    el("studio-bar-label").textContent = ALL_STUDIOS.find(s => s.slug === slug)?.title || "No standalone studio";
+    if (!slug || state.view !== "studio") {
+      frame.removeAttribute("src");
+      return;
+    }
+    const url = studioUrl(slug);
+    if (frame.getAttribute("src") !== url) frame.setAttribute("src", url);
+    direct.href = url;
   }
 
   function setView(view) {
     state.view = view;
+    if (view !== "studio") state.studioOverride = null;
     document.querySelectorAll(".tab-btn").forEach((b) => {
       const active = b.dataset.view === view;
       b.classList.toggle("active", active);
@@ -559,68 +551,69 @@
     document.querySelectorAll(".view-panel").forEach((p) => {
       p.classList.toggle("active", p.id === `view-${view}`);
     });
-    if (view === "studio") {
-      const story = STORIES.find((s) => s.name === state.selected);
-      if (story && story.studio) {
-        const target = `../${story.studio}/index.html`;
-        if (el("studio-iframe").getAttribute("src") !== target) {
-          el("studio-iframe").setAttribute("src", target);
-        }
-      }
-    }
+    StoryPreview.unmount();
+    renderStory();
     if (view === "diff") runDiff();
   }
 
-  function runDiff() {
-    const tA = el("diff-theme-a").value;
-    const tB = el("diff-theme-b").value;
-    const tol = Math.max(0, Math.min(255, parseInt(el("diff-tol").value, 10) || 0));
-    const maxPct = Math.max(0, Math.min(100, parseFloat(el("diff-max-pct").value) || 0));
-
-    const cA = el("diff-canvas-a");
-    const cB = el("diff-canvas-b");
-    const cOut = el("diff-canvas-out");
-    const dA = renderSwatchBuffer(cA.getContext("2d"), tA);
-    const dB = renderSwatchBuffer(cB.getContext("2d"), tB);
-    const outCtx = cOut.getContext("2d");
-    const outImg = outCtx.createImageData(cOut.width, cOut.height);
-
-    let changed = 0;
-    let maxDelta = 0;
-    const totalPx = cOut.width * cOut.height;
-    for (let i = 0; i < dA.length; i += 4) {
-      const d = Math.max(
-        Math.abs(dA[i] - dB[i]),
-        Math.abs(dA[i + 1] - dB[i + 1]),
-        Math.abs(dA[i + 2] - dB[i + 2]),
-        Math.abs(dA[i + 3] - dB[i + 3])
-      );
-      if (d > maxDelta) maxDelta = d;
-      if (d > tol) {
-        changed++;
-        outImg.data[i] = Math.min(255, d * 2);
-        outImg.data[i + 1] = 60;
-        outImg.data[i + 2] = 90;
-        outImg.data[i + 3] = 255;
-      } else {
-        const l = Math.round(dA[i] * 0.25);
-        outImg.data[i] = l;
-        outImg.data[i + 1] = l;
-        outImg.data[i + 2] = l;
-        outImg.data[i + 3] = 255;
+  async function runDiff() {
+    let a, b;
+    try {
+      if (!panelData) {
+        el("diff-stats").textContent = "Loading native panels…";
+        panelData = loadPanels();
       }
+      const bytes = await panelData;
+      a = drawReference(bytes, "a");
+      b = drawReference(bytes, "b");
+    } catch {
+      panelData = undefined;
+      for (const canvas of document.querySelectorAll(".diff-frame canvas")) {
+        canvas.getContext("2d").clearRect(0, 0, width, height);
+      }
+      el("cap-a").textContent = el("cap-b").textContent = "";
+      el("diff-stats").textContent = "Reference data unavailable. Serve the docs folder over HTTP and check the generated Storybook files.";
+      return;
     }
-    outCtx.putImageData(outImg, 0, 0);
-    const pct = (changed * 100) / totalPx;
-    const pass = pct <= maxPct;
+    const tolerance = Math.max(0, Math.min(255, Math.trunc(Number(el("diff-tol").value) || 0)));
+    const limit = Math.max(0, Math.min(10000, Math.round(Number(el("diff-max-pct").value) * 100) || 0));
+    el("diff-tol").value = tolerance;
+    el("diff-max-pct").value = limit / 100;
+    const out = new ImageData(width, height);
+    let changed = 0, maxDelta = 0;
+    for (let i = 0; i < a.length; i += 4) {
+      const delta = Math.max(Math.abs(a[i] - b[i]), Math.abs(a[i+1] - b[i+1]),
+        Math.abs(a[i+2] - b[i+2]), Math.abs(a[i+3] - b[i+3]));
+      maxDelta = Math.max(maxDelta, delta);
+      if (delta > tolerance) {
+        changed++;
+        // Emphasize faint seams without washing out changes in the signal.
+        const level = Math.sqrt(delta / 255);
+        out.data[i] = 123 + level * 256;
+        out.data[i+1] = 39 + level * 136;
+        out.data[i+2] = 20 + level * 87;
+      } else {
+        const luma = 6 + (a[i] + 2*a[i+1] + a[i+2]) / 12;
+        out.data[i] = luma;
+        out.data[i+1] = luma + 2;
+        out.data[i+2] = luma + 3;
+      }
+      out.data[i+3] = 255;
+    }
+    el("diff-canvas-out").getContext("2d").putImageData(out, 0, 0);
 
-    el("cap-a").textContent = `A: ${tA} (${fnv1aHex(dA).slice(0, 10)}...)`;
-    el("cap-b").textContent = `B: ${tB} (${fnv1aHex(dB).slice(0, 10)}...)`;
+    // Match bm_storybook.diff_buffers_rgba, including sub-percent thresholds.
+    const total = width * height;
+    const pass = changed * 10000 <= limit * total;
+    const fraction = changed * 100 / total;
+    // A threshold can split values that display as the same hundredth.
+    const digits = !pass && Math.floor(fraction * 100) === limit ? 5 : 2;
+    const percent = fraction.toFixed(digits);
     el("diff-stats").innerHTML = `
-      <div class="diff-stat ${pass ? "pass" : "fail"}">${pass ? "GATE PASS" : "GATE FAIL"}</div>
-      <div class="diff-stat">changed: ${changed}/${totalPx} px (${pct.toFixed(2)}%)</div>
-      <div class="diff-stat">max_channel_delta: ${maxDelta}</div>
-      <div class="diff-stat">tol: ${tol} &middot; limit: ${maxPct.toFixed(2)}%</div>
+      <div class="diff-stat ${pass ? "pass" : "fail"}">Result<b>${pass ? "Pass" : "Fail"}</b></div>
+      <div class="diff-stat">Changed area<b>${percent}%</b></div>
+      <div class="diff-stat">Pixels changed<b>${changed} <small>/ ${total}</small></b></div>
+      <div class="diff-stat">Largest delta<b>${maxDelta} <small>/ 255</small></b></div>
     `;
   }
 
@@ -633,7 +626,7 @@
         <div class="studio-card-desc">${s.desc}</div>
         <div class="studio-card-actions">
           <button class="ghost-btn" data-embed="${s.slug}" data-pkg="${s.pkg}">Preview</button>
-          <a class="primary-btn" href="../${s.slug}/index.html" target="_blank" rel="noopener noreferrer">Launch &#8599;</a>
+          <a class="primary-btn" href="${studioUrl(s.slug)}" target="_blank" rel="noopener noreferrer">Launch &#8599;</a>
         </div>
       </article>
     `).join("");
@@ -642,35 +635,50 @@
       btn.addEventListener("click", () => {
         const slug = btn.dataset.embed;
         const pkg = btn.dataset.pkg;
-        const match = STORIES.find((st) => st.name === pkg);
+        const match = STORIES.find(st => st.studio === slug) || STORIES.find(st => st.name === pkg);
         if (match) state.selected = match.name;
+        state.studioOverride = slug;
         renderStoryList();
-        renderStory();
-        const iframe = el("studio-iframe");
-        iframe.hidden = false;
-        el("no-studio").hidden = true;
-        iframe.setAttribute("src", `../${slug}/index.html`);
-        el("studio-direct-link").href = `../${slug}/index.html`;
-        el("studio-direct-link").hidden = false;
-        el("studio-bar-label").textContent = `Embedded live WASM studio: ../${slug}/index.html`;
-        state.view = "studio";
-        document.querySelectorAll(".tab-btn").forEach((b) => {
-          const active = b.dataset.view === "studio";
-          b.classList.toggle("active", active);
-          b.setAttribute("aria-selected", String(active));
-        });
-        document.querySelectorAll(".view-panel").forEach((p) => {
-          p.classList.toggle("active", p.id === "view-studio");
-        });
+        el("story-list").querySelector(".active")?.scrollIntoView({ block: "nearest" });
+        setView("studio");
       });
     });
   }
 
+  const presetMenu = el("compact-theme");
   document.querySelectorAll(".seg-btn").forEach((btn) => {
+    presetMenu.add(new Option(btn.textContent, btn.dataset.theme));
     btn.addEventListener("click", () => {
       state.theme = btn.dataset.theme;
       applyTheme();
     });
+  });
+
+  presetMenu.addEventListener("change", () => {
+    state.theme = presetMenu.value;
+    applyTheme();
+  });
+  document.querySelectorAll("[data-edge]").forEach(btn => btn.addEventListener("click", () => {
+    state.edges = btn.dataset.edge;
+    applyTheme();
+  }));
+  osMotion.addEventListener("change", applyTheme);
+  el("cat-filters").addEventListener("change", event => {
+    state.cat = event.target.value;
+    renderStoryList();
+  });
+  el("compact-catalog").addEventListener("change", event => {
+    if (event.target.value) selectStory(event.target.value);
+  });
+  el("story-list").addEventListener("keydown", event => {
+    const items = [...event.currentTarget.querySelectorAll("button")];
+    const current = items.indexOf(event.target);
+    const next = { ArrowDown: current + 1, ArrowUp: current - 1, Home: 0, End: items.length - 1 }[event.key];
+    if (next == null) return;
+    event.preventDefault();
+    const item = items[Math.max(0, Math.min(next, items.length - 1))];
+    item.click();
+    el("story-list").querySelector(".active").scrollIntoView({ block: "nearest" });
   });
 
   el("btn-reduced-motion").addEventListener("click", () => {
@@ -703,6 +711,11 @@
   el("btn-copy-head").addEventListener("click", () => copyText(el("api-code").textContent));
   el("btn-copy-api").addEventListener("click", () => copyText(el("api-code").textContent));
   el("btn-copy-provide").addEventListener("click", () => copyText(el("provide-code").textContent));
+  el("preview-hash").addEventListener("click", () => {
+    lastTheme = undefined;
+    selectReference();
+    setView("diff");
+  });
   el("btn-run-diff").addEventListener("click", runDiff);
   el("btn-reload-iframe").addEventListener("click", () => {
     const iframe = el("studio-iframe");
@@ -711,7 +724,7 @@
   });
 
   window.addEventListener("keydown", (e) => {
-    if (e.key === "/" && document.activeElement !== el("search-input")) {
+    if (e.key === "/" && !e.target.matches("input,textarea,select,[contenteditable]")) {
       e.preventDefault();
       el("search-input").focus();
     }
@@ -719,7 +732,9 @@
 
   renderCategories();
   renderStoryList();
-  renderStudiosGrid();
+  setupDiff();
   applyTheme();
-  runDiff();
+  el("story-list").querySelector(".active")?.scrollIntoView({ block: "nearest" });
+  const view = params.get("view");
+  if (["api", "diff", "studios"].includes(view) || (view === "studio" && initialStory.studio)) setView(view);
 })();

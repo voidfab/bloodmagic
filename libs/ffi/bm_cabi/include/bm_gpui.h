@@ -23,6 +23,12 @@ extern "C" {
 #define BM_WIDGET_EFFECTS_SUMMARY 9u
 #define BM_WIDGET_COUNT           10u
 
+#define BM_THEME_OBSIDIAN        0u
+#define BM_THEME_PAPER_LIGHT     1u
+#define BM_THEME_HIGH_CONTRAST   2u
+#define BM_THEME_INDUSTRIAL      3u
+#define BM_THEME_COUNT           4u
+
 #define BM_POINTER_MOVE 0u
 #define BM_POINTER_DOWN 1u
 #define BM_POINTER_UP   2u

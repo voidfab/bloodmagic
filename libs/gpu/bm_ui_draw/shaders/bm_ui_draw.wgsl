@@ -114,6 +114,7 @@ const QUAD_KIND_GRADIENT: u32 = 1u;
 const QUAD_KIND_SHADOW_ONLY: u32 = 2u;
 const QUAD_FLAG_PLAIN: u32 = 1u;
 const QUAD_FLAG_CLIP: u32 = 2u;
+const QUAD_FLAG_CHAMFER: u32 = 4u;
 
 const TRI_FLAG_FLAT: u32 = 1u;
 const TRI_FLAG_CLIP: u32 = 2u;
@@ -268,7 +269,12 @@ fn quad_fs(in: BoxOut) -> @location(0) vec4<f32> {
     let p = in.pt - vec2<f32>(q.rect_x, q.rect_y) - half_size;
     let r4 = vec4<f32>(q.r_tl, q.r_tr, q.r_br, q.r_bl);
     let r = pick_corner_radius(p, r4, half_size);
-    let d = rounded_box_sdf(p, half_size, r);
+    var d = rounded_box_sdf(p, half_size, r);
+    if ((q.flags & QUAD_FLAG_CHAMFER) != 0u) {
+        let side = max(abs(p.x) - half_size.x, abs(p.y) - half_size.y);
+        let cut = (abs(p.x - p.y) - half_size.x - half_size.y + r) * 0.70710678;
+        d = max(side, cut);
+    }
     let sc = max(frame.scale, 1.0);
     let whole = clamp(0.5 - d * sc, 0.0, 1.0);
 

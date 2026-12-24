@@ -18,7 +18,7 @@ struct ChartPrimitivesUniforms {
     frame_color: vec4<f32>,  // rgb: panel border color, w: dpi_scale
     heat_cfg: vec4<f32>,     // x: cols, y: rows, z: phase, w: intensity
     crosshair: vec4<f32>,    // x: focus_u (0..1), y: show_dots, z: glow_amp, w: exposure
-    reserved: vec4<f32>,     // x: palette_mode, y: frame_idx, z: pad, w: checksum_tag
+    reserved: vec4<f32>,     // x: palette_mode, y: frame_idx, z: edge_mode, w: checksum_tag
 };
 
 @group(0) @binding(0) var<uniform> u: ChartPrimitivesUniforms;
@@ -30,7 +30,20 @@ fn hash21(p_in: vec2<f32>) -> f32 {
     return fract(p.x * p.y);
 }
 
+// 0 and 1 preserve the original inputs. Positive modes use the industrial
+// material. 2 = square, 3 = opposing chamfers, 4 = rounded. Negative
+// modes change the silhouette only, retaining the classic material.
+fn industrial() -> bool { return u.reserved.z >= 2.0; }
+
 fn sd_round_box(p: vec2<f32>, b: vec2<f32>, r_in: f32) -> f32 {
+    let edge_mode = abs(u.reserved.z);
+    if (edge_mode >= 2.0 && edge_mode < 3.5) {
+        let q0 = abs(p) - b;
+        let edge = max(q0.x, q0.y);
+        if (edge_mode < 2.5) { return edge; }
+        let cut = min(max(0.0, r_in * 0.65), min(b.x, b.y) * 0.62);
+        return max(edge, (abs(p.x - p.y) - b.x - b.y + cut) * 0.70710678);
+    }
     let r = min(r_in, min(b.x, b.y) * 0.96);
     let q = abs(p) - max(b - vec2<f32>(r, r), vec2<f32>(0.0, 0.0));
     return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
@@ -100,6 +113,18 @@ fn eval_spline_y(t_norm: f32) -> f32 {
 // Perceptual Inferno/Turbo-inspired colormap ramp (zero LUT texture needed).
 fn colormap_ramp(t_in: f32) -> vec3<f32> {
     let t = clamp(t_in, 0.0, 1.0);
+    if (industrial()) {
+        // Oxide, shared with the chart studio's heatmap.
+        let c0 = vec3<f32>(10.0, 13.0, 15.0) / 255.0;
+        let c1 = vec3<f32>(56.0, 63.0, 65.0) / 255.0;
+        let c2 = vec3<f32>(136.0, 74.0, 53.0) / 255.0;
+        let c3 = vec3<f32>(255.0, 113.0, 61.0) / 255.0;
+        let c4 = vec3<f32>(251.0, 234.0, 194.0) / 255.0;
+        if (t < 0.25) { return mix(c0, c1, t * 4.0); }
+        if (t < 0.50) { return mix(c1, c2, t * 4.0 - 1.0); }
+        if (t < 0.75) { return mix(c2, c3, t * 4.0 - 2.0); }
+        return mix(c3, c4, t * 4.0 - 3.0);
+    }
     let c0 = vec3<f32>(0.04, 0.05, 0.16);
     let c1 = vec3<f32>(0.10, 0.24, 0.56);
     let c2 = vec3<f32>(0.06, 0.62, 0.72);
@@ -126,7 +151,7 @@ fn draw_panel(col_in: vec3<f32>, px: vec2<f32>, mn: vec2<f32>, mx: vec2<f32>, r:
     let d = sd_round_box(px - c, h, r);
     let fill = 1.0 - smoothstep(-0.8 * scale, 0.8 * scale, d);
     let edge = 1.0 - smoothstep(0.0, 1.15 * scale, abs(d));
-    var col = mix(col_in, u.bg_color.rgb * 1.38 + vec3<f32>(0.008, 0.012, 0.020), fill);
+    var col = mix(col_in, select(u.bg_color.rgb * 1.38 + vec3<f32>(0.008, 0.012, 0.020), u.area_bot.rgb, industrial()), fill);
     col = mix(col, u.frame_color.rgb, edge * 0.68);
     return col;
 }
@@ -161,7 +186,7 @@ fn eval_chart(px: vec2<f32>) -> vec4<f32> {
             1.0 - smoothstep(0.3 * scale, 1.1 * scale, gx) * 0.55
         );
         if (lx >= 0.0 && lx <= 1.0 && ly >= 0.0 && ly <= 1.0) {
-            col += vec3<f32>(0.34, 0.45, 0.62) * grid_line * u.bg_color.w;
+            col += select(vec3<f32>(0.34, 0.45, 0.62), u.bar_low.rgb, industrial()) * grid_line * u.bg_color.w;
         }
 
         let curve_y_norm = eval_spline_y(lx);
@@ -186,11 +211,11 @@ fn eval_chart(px: vec2<f32>) -> vec4<f32> {
             let b_pt = vec2<f32>(p0.x + t1 * pw, p1.y - eval_spline_y(t1) * ph);
             min_d = min(min_d, sd_seg(px, a_pt, b_pt));
         }
-        let stroke_r = max(u.curve_color.w * scale * 0.5, 1.1);
+        let stroke_r = max(u.curve_color.w * scale * 0.5, select(1.1, 0.6, industrial()));
         let halo = exp(-min_d / (7.5 * scale)) * u.crosshair.z * 0.42;
         let stroke = 1.0 - smoothstep(stroke_r - aa * 0.55, stroke_r + aa * 0.75, min_d);
         col += u.curve_color.rgb * halo;
-        col = mix(col, mix(u.curve_color.rgb, vec3<f32>(0.96, 0.99, 1.0), 0.25), stroke);
+        col = mix(col, mix(u.curve_color.rgb, vec3<f32>(0.96, 0.99, 1.0), select(0.25, 0.0, industrial())), stroke);
 
         // Crosshair vertical guide & glowing vertex marker dots.
         let ch_x = p0.x + clamp(u.crosshair.x, 0.0, 1.0) * pw;
@@ -210,7 +235,7 @@ fn eval_chart(px: vec2<f32>) -> vec4<f32> {
             }
         }
         let d_focus = length(px - vec2<f32>(ch_x, ch_y));
-        col += u.curve_color.rgb * exp(-d_focus / (11.0 * scale)) * 0.75;
+        if (!industrial()) { col += u.curve_color.rgb * exp(-d_focus / (11.0 * scale)) * 0.75; }
         col = mix(col, vec3<f32>(1.0, 1.0, 1.0), 1.0 - smoothstep(2.8 * scale, 4.2 * scale, d_focus));
     }
 
@@ -241,11 +266,15 @@ fn eval_chart(px: vec2<f32>) -> vec4<f32> {
             let yf = clamp((bp1.y - px.y) / max(bar_h, 1.0), 0.0, 1.0);
             var bcol = mix(u.bar_low.rgb, u.bar_high.rgb, yf);
             if (is_act) {
-                bcol = mix(bcol, vec3<f32>(0.96, 0.72, 0.28), 0.58);
-                col += vec3<f32>(0.96, 0.68, 0.24) * exp(-max(db, 0.0) / (9.0 * scale)) * 0.30;
+                if (industrial()) {
+                    bcol = u.curve_color.rgb;
+                } else {
+                    bcol = mix(bcol, vec3<f32>(0.96, 0.72, 0.28), 0.58);
+                    col += vec3<f32>(0.96, 0.68, 0.24) * exp(-max(db, 0.0) / (9.0 * scale)) * 0.30;
+                }
             }
             let cap_rim = exp(-max(-db, 0.0) / (2.5 * scale)) * smoothstep(0.65, 1.0, yf);
-            bcol += vec3<f32>(0.92, 0.97, 1.0) * cap_rim * 0.36;
+            if (!industrial()) { bcol += vec3<f32>(0.92, 0.97, 1.0) * cap_rim * 0.36; }
             col = mix(col, bcol, bm);
         }
     }
@@ -269,7 +298,7 @@ fn eval_chart(px: vec2<f32>) -> vec4<f32> {
             col = mix(col, colormap_ramp(rt), rm);
         }
         let r_rim = 1.0 - smoothstep(0.0, 1.0 * scale, abs(d_ramp));
-        col += vec3<f32>(0.85, 0.90, 1.0) * r_rim * 0.22;
+        if (!industrial()) { col += vec3<f32>(0.85, 0.90, 1.0) * r_rim * 0.22; }
 
         // 8 x 4 heatmap matrix above the continuous ramp.
         let mat_mx_y = hp1.y - ramp_h - 14.0 * scale;
@@ -293,12 +322,14 @@ fn eval_chart(px: vec2<f32>) -> vec4<f32> {
                     let cell_col = colormap_ramp(val);
                     let cell_rim = 1.0 - smoothstep(0.0, 0.9 * scale, abs(dc));
                     col = mix(col, cell_col, cm * 0.96);
-                    col += vec3<f32>(1.0, 1.0, 1.0) * cell_rim * 0.14;
+                    if (!industrial()) { col += vec3<f32>(1.0, 1.0, 1.0) * cell_rim * 0.14; }
                 }
             }
         }
     }
 
+    // Industrial tokens are already in display space.
+    if (industrial()) { return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0); }
     let expo = max(u.crosshair.w, 0.6);
     let mapped = linear_to_srgb(col * expo / (col * expo + vec3<f32>(1.0)));
     let dith = (hash21(px) - 0.5) / 255.0;

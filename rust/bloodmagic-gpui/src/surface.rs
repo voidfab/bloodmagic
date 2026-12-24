@@ -103,19 +103,29 @@ impl PointerKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum ThemeId {
-    Obsidian = 0,
-    PaperLight = 1,
-    HighContrast = 2,
+    Obsidian = sys::BM_THEME_OBSIDIAN,
+    PaperLight = sys::BM_THEME_PAPER_LIGHT,
+    HighContrast = sys::BM_THEME_HIGH_CONTRAST,
+    Industrial = sys::BM_THEME_INDUSTRIAL,
 }
 
 impl ThemeId {
+    fn from_signal(value: i64) -> Self {
+        match value.clamp(0, Self::Industrial as i64) {
+            1 => Self::PaperLight,
+            2 => Self::HighContrast,
+            3 => Self::Industrial,
+            _ => Self::Obsidian,
+        }
+    }
+
     pub const fn as_raw(self) -> u32 {
         self as u32
     }
 
     pub const fn from_dark_mode(is_dark: bool) -> Self {
         if is_dark {
-            Self::Obsidian
+            Self::Industrial
         } else {
             Self::PaperLight
         }
@@ -423,26 +433,20 @@ impl<'a> FrameSnapshot<'a> {
         self.heap_allocs
     }
 
+    /// Return tightly packed RGBA pixels, or an empty buffer when readback is disabled.
     pub fn to_rgba_vec(&self) -> Vec<u8> {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let stride = self.stride_bytes as usize;
-        let row_bytes = w.saturating_mul(4);
-        let mut out = vec![0u8; row_bytes.saturating_mul(h)];
-        for y in 0..h {
-            let src_row = &self.pixels_bgra[y * stride..y * stride + row_bytes];
-            let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
-            for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = src[3];
-            }
+        let mut out = self.to_bgra_tight_vec();
+        for pixel in out.chunks_mut(4) {
+            pixel.swap(0, 2);
         }
         out
     }
 
+    /// Return tightly packed BGRA pixels, or an empty buffer when readback is disabled.
     pub fn to_bgra_tight_vec(&self) -> Vec<u8> {
+        if self.pixels_bgra.is_empty() {
+            return Vec::new();
+        }
         let w = self.width as usize;
         let h = self.height as usize;
         let stride = self.stride_bytes as usize;
@@ -509,7 +513,7 @@ impl BloodSurface {
             width,
             height,
             scale,
-            theme: ThemeId::Obsidian,
+            theme: ThemeId::Industrial,
             skip_readback: false,
         })
     }
@@ -588,6 +592,9 @@ impl BloodSurface {
         let _g = lock_ffi();
         let rc = unsafe { sys::bm_surface_key(self.handle, keycode, mods.bits()) };
         if rc == sys::BM_OK {
+            if keycode == u32::from(b't') || keycode == u32::from(b'T') {
+                self.theme = ThemeId::from_signal(self.get_signal_unlocked(SignalId::ThemeId)?);
+            }
             Ok(())
         } else {
             Err(BmError::from_code(rc))
@@ -681,11 +688,7 @@ impl BloodSurface {
             return Err(BmError::from_code(rc));
         }
         if id == SignalId::ThemeId {
-            self.theme = match val.clamp(0, 2) {
-                1 => ThemeId::PaperLight,
-                2 => ThemeId::HighContrast,
-                _ => ThemeId::Obsidian,
-            };
+            self.theme = ThemeId::from_signal(val);
         }
         Ok(())
     }
@@ -860,11 +863,7 @@ impl BloodSurface {
             sys::bm_driver_exec_json(self.handle, bytes.as_ptr(), cmd_len, ptr, cap, out_len)
         })?;
         if let Ok(th) = self.get_signal_unlocked(SignalId::ThemeId) {
-            self.theme = match th.clamp(0, 2) {
-                1 => ThemeId::PaperLight,
-                2 => ThemeId::HighContrast,
-                _ => ThemeId::Obsidian,
-            };
+            self.theme = ThemeId::from_signal(th);
         }
         Ok(out)
     }

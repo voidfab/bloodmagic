@@ -10,7 +10,7 @@ use bloodmagic_gpui::{
 const COMP_W: u32 = 2560;
 const COMP_H: u32 = 1440;
 const TILE_W: u32 = 620;
-const TILE_H: u32 = 348;
+const TILE_H: u32 = 378;
 const WIDE_W: u32 = 1256;
 const FRAMES: usize = 20;
 
@@ -21,7 +21,7 @@ fn luma_stddev(bgra: &[u8], width: u32, height: u32) -> f64 {
     let row_bytes = (width as usize) * 4;
     for y in (0..height as usize).step_by(2) {
         let row = &bgra[y * row_bytes..(y + 1) * row_bytes];
-        for px in row.chunks_exact(4).step_by(2) {
+        for px in row.chunks(4).step_by(2) {
             let luma = 0.114 * f64::from(px[0])
                 + 0.587 * f64::from(px[1])
                 + 0.299 * f64::from(px[2]);
@@ -40,7 +40,7 @@ fn fill_rect(dst: &mut [u8], dst_w: u32, x: u32, y: u32, w: u32, h: u32, bgra: [
     for row_y in y..(y + h).min(COMP_H) {
         let off = (row_y as usize) * stride + (x as usize) * 4;
         let end = (off + (w as usize) * 4).min((row_y as usize + 1) * stride);
-        for px in dst[off..end].chunks_exact_mut(4) {
+        for px in dst[off..end].chunks_mut(4) {
             px.copy_from_slice(&bgra);
         }
     }
@@ -195,8 +195,13 @@ fn render_tile(kind: WidgetKind, w: u32, h: u32, theme: ThemeId) -> (Vec<u8>, u3
     let mut last_bgra = Vec::new();
     for frame in 0..FRAMES {
         let t = frame as f32 / FRAMES as f32;
-        let px = (w as f32) * (0.25 + 0.5 * t);
-        let py = (h as f32) * (0.35 + 0.3 * (t * std::f32::consts::PI).sin());
+        let (x, y) = if kind == WidgetKind::NodeGraph {
+            (0.46 + t * 0.08, 0.22 + 0.05 * t)
+        } else {
+            (0.25 + 0.5 * t, 0.35 + 0.3 * (t * std::f32::consts::PI).sin())
+        };
+        let px = w as f32 * x;
+        let py = h as f32 * y;
         let ptr_kind = match frame {
             4 => PointerKind::Down,
             14 => PointerKind::Up,
@@ -228,7 +233,7 @@ fn main() {
         .filter(|s| !s.trim().is_empty())
         .or_else(|| env::args().nth(1))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("bm-cabi-v2-10widgets-proof.png"));
+        .unwrap_or_else(|| PathBuf::from(format!("bm-cabi-v{}-10widgets-proof.png", abi_version())));
 
     println!("bm_cabi ABI v{}", abi_version());
     println!(
@@ -236,60 +241,61 @@ fn main() {
         "Widget", "Avg(us)", "IOSurface", "Bytes/Row", "LumaSD", "Allocs"
     );
 
-    let bg = [0x14, 0x10, 0x0C, 0xFF];
-    let card_hdr = [0x22, 0x1A, 0x13, 0xFF];
-    let border = [0x4D, 0x3C, 0x2F, 0xFF];
-    let text_hi = [0xFA, 0xF0, 0xE6, 0xFF];
-    let text_acc = [0xF8, 0xBD, 0x38, 0xFF];
-    let text_ok = [0x99, 0xD3, 0x34, 0xFF];
+    let bg = [0x07, 0x06, 0x05, 0xFF];
+    let card_hdr = [0x12, 0x10, 0x0E, 0xFF];
+    let border = [0x39, 0x35, 0x30, 0xFF];
+    let text_hi = [0xEB, 0xF2, 0xF3, 0xFF];
+    let text_muted = [0xAA, 0xA7, 0x9D, 0xFF];
+    let accent = [0x3D, 0x71, 0xFF, 0xFF];
 
     let mut comp = vec![0u8; (COMP_W as usize) * (COMP_H as usize) * 4];
-    for px in comp.chunks_exact_mut(4) {
+    for px in comp.chunks_mut(4) {
         px.copy_from_slice(&bg);
     }
 
+    fill_rect(&mut comp, COMP_W, 16, 24, 4, 48, accent);
     draw_text(
         &mut comp,
         COMP_W,
+        38,
         24,
-        24,
-        "BLOODMAGIC C-ABI V2  |  10 LIVE METAL WIDGETS  |  ZERO-COPY IOSURFACE",
+        &format!("BLOODMAGIC    /    METAL WIDGETS    /    C ABI V{}", abi_version()),
         3,
         text_hi,
     );
     draw_text(
         &mut comp,
         COMP_W,
-        24,
+        38,
         58,
-        "2560X1440 PROOF SHEET  |  0 STEADY-STATE HEAP ALLOCS  |  DOCK NARROW + WIDE VERIFIED",
+        "INDUSTRIAL    /    10 WIDGETS    /    11 SURFACES",
         2,
-        text_acc,
+        text_muted,
     );
 
     let slots: [(WidgetKind, u32, u32, u32, ThemeId); 11] = [
-        (WidgetKind::Charts, 16, 102, TILE_W, ThemeId::Obsidian),
-        (WidgetKind::NodeGraph, 652, 102, TILE_W, ThemeId::Obsidian),
-        (WidgetKind::Optics, 1288, 102, TILE_W, ThemeId::Obsidian),
-        (WidgetKind::Dock, 1924, 102, TILE_W, ThemeId::PaperLight),
-        (WidgetKind::Timeline, 16, 540, TILE_W, ThemeId::Obsidian),
-        (WidgetKind::DevTools, 652, 540, TILE_W, ThemeId::Obsidian),
-        (WidgetKind::CanvasPro, 1288, 540, TILE_W, ThemeId::Obsidian),
-        (WidgetKind::Markdown, 1924, 540, TILE_W, ThemeId::Obsidian),
-        (WidgetKind::Tree, 16, 978, TILE_W, ThemeId::Obsidian),
-        (WidgetKind::EffectsSummary, 652, 978, TILE_W, ThemeId::Obsidian),
-        (WidgetKind::Dock, 1288, 978, WIDE_W, ThemeId::Obsidian),
+        (WidgetKind::Charts, 16, 102, TILE_W, ThemeId::Industrial),
+        (WidgetKind::NodeGraph, 652, 102, TILE_W, ThemeId::Industrial),
+        (WidgetKind::Optics, 1288, 102, TILE_W, ThemeId::Industrial),
+        (WidgetKind::Dock, 1924, 102, TILE_W, ThemeId::Industrial),
+        (WidgetKind::Timeline, 16, 528, TILE_W, ThemeId::Industrial),
+        (WidgetKind::DevTools, 652, 528, TILE_W, ThemeId::Industrial),
+        (WidgetKind::CanvasPro, 1288, 528, TILE_W, ThemeId::Industrial),
+        (WidgetKind::Markdown, 1924, 528, TILE_W, ThemeId::Industrial),
+        (WidgetKind::Tree, 16, 954, TILE_W, ThemeId::Industrial),
+        (WidgetKind::EffectsSummary, 652, 954, TILE_W, ThemeId::Industrial),
+        (WidgetKind::Dock, 1288, 954, WIDE_W, ThemeId::Industrial),
     ];
 
     for (idx, (kind, ox, oy, w, theme)) in slots.into_iter().enumerate() {
         let (buf, avg_us, surf_id, sd, bpr) = render_tile(kind, w, TILE_H, theme);
-        let label = if idx == 10 {
-            format!("DOCK WIDE ({}X{})  {}US  ID#{}", w, TILE_H, avg_us, surf_id)
-        } else if kind == WidgetKind::Dock {
-            format!("3 DOCK NARROW ({}X{})  {}US  ID#{}", w, TILE_H, avg_us, surf_id)
-        } else {
-            format!("{} {}  {}US  ID#{}  SD:{:.1}", idx, kind.name(), avg_us, surf_id, sd)
+        let name = match kind {
+            WidgetKind::Dock if idx == 10 => "Dock wide",
+            WidgetKind::Dock => "Dock narrow",
+            WidgetKind::EffectsSummary => "Effects",
+            _ => kind.name(),
         };
+        let label = format!("{:02}   /   {name}", idx + 1);
         println!(
             "{:<16} {:>7} {:>9} {:>10} {:>10.2} {:>8}",
             if idx == 10 { "Dock(Wide)" } else { kind.name() },
@@ -300,7 +306,8 @@ fn main() {
             0
         );
         fill_rect(&mut comp, COMP_W, ox, oy, w, 32, card_hdr);
-        draw_text(&mut comp, COMP_W, ox + 10, oy + 9, &label, 2, if idx == 10 || kind == WidgetKind::Dock { text_ok } else { text_hi });
+        draw_text(&mut comp, COMP_W, ox + 12, oy + 9, &label, 2, text_hi);
+        draw_text(&mut comp, COMP_W, ox + w - 132, oy + 9, &format!("GPU {avg_us} US"), 2, text_muted);
         blit_tile(&mut comp, COMP_W, &buf, w, TILE_H, ox, oy + 32);
         stroke_rect(&mut comp, COMP_W, ox, oy, w, TILE_H + 32, border);
     }
@@ -310,9 +317,9 @@ fn main() {
         COMP_W,
         24,
         1394,
-        "ALL 10 WIDGETS RENDERED ON APPLE SILICON METAL  |  BM_SURFACE_IOSURFACE_INFO + SKIP_READBACK VERIFIED",
+        "20 FRAMES PER SURFACE    /    0 STEADY-STATE BLOOD HEAP ALLOCS",
         2,
-        text_ok,
+        text_muted,
     );
 
     encode_png_via_ffmpeg(&comp, COMP_W, COMP_H, &out_path);

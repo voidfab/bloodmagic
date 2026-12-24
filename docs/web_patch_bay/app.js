@@ -25,6 +25,115 @@ const CABLE_COLORS_2D = [
 
 const ACCENT_HEX = ["#ff9e29", "#2ef08a", "#3de0ff", "#ff3329"];
 
+const INDUSTRIAL_LEADS = ["#c5cbcb", "#ff8176", "#ff713d", "#9ccbdb", "#f6cb73"];
+const STATUS_INKS = ["#ff713d", "#9bd8b2", "#9ccbdb", "#ff8176"];
+
+function matrixLabels(ctx, jacks, tel) {
+  const { ink, muted, secondary, signal, fault } = StudioUI.palette;
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "left";
+  ctx.fillStyle = ink;
+  ctx.font = '600 23px "IBM Plex Sans Condensed", sans-serif';
+  ctx.fillText("PATCH MATRIX", 34, 40);
+  ctx.font = '400 11px "JetBrains Mono", monospace';
+  ctx.fillStyle = muted;
+  ctx.fillText("MERIDIAN    /    24 TRS JACKS", 34, 70);
+  function reading(x, title, val, color = ink) {
+    ctx.fillStyle = muted;
+    ctx.font = '400 11px "JetBrains Mono", monospace';
+    ctx.fillText(title, x, 33);
+    ctx.fillStyle = color;
+    ctx.font = '600 24px "IBM Plex Sans Condensed", sans-serif';
+    ctx.fillText(val, x, 66);
+  }
+  reading(328, "ROUTES", tel.activeRoutes + " / " + MAX_CABLES);
+  reading(494, "CARRIER", tel.carrierHz.toFixed(1) + " HZ");
+  reading(664, "BUS OUTPUT", Math.round(Math.min(tel.busLevel, 1) * 100) + "%", tel.overloadArmed ? fault : ink);
+  ctx.fillStyle = ink;
+  ctx.font = '600 15px "IBM Plex Sans Condensed", sans-serif';
+  ctx.fillText("01   /   SIGNAL GENERATORS", 36, 136);
+  ctx.fillText("02   /   MODULATION MATRIX", 366, 136);
+  ctx.fillText("03   /   CONTAINMENT BUS", 960, 136);
+  ctx.textAlign = "center";
+  ctx.font = '400 12px "JetBrains Mono", monospace';
+  for (let i = 0; i < MAX_JACKS; i++) {
+    const x = jacks[i * 8], y = jacks[i * 8 + 1] - 34;
+    ctx.fillStyle = "rgba(14,16,18,.85)";
+    ctx.fillRect(x - 29, y - 8, 58, 16);
+    ctx.fillStyle = tel.hoveredJack === i ? signal : jacks[i * 8 + 7] ? ink : secondary;
+    ctx.fillText(JACK_LABELS[i], x, y);
+  }
+}
+
+function matrixSurface(ctx, jacks, scope, tel) {
+  const { bed, face, raised, rule, edge, fault, ok } = StudioUI.palette;
+  ctx.fillStyle = bed;
+  ctx.fillRect(0, 0, STAGE_W, STAGE_H);
+  ctx.fillStyle = face;
+  ctx.fillRect(0, 0, STAGE_W, 107);
+  ctx.fillStyle = rule;
+  ctx.fillRect(0, 107, STAGE_W, 1);
+  for (const x of [303, 469, 639]) ctx.fillRect(x, 25, 1, 55);
+  for (const [x, width] of [[20, 316], [350, 580], [944, 316]]) {
+    ctx.save();
+    ctx.beginPath();
+    StudioUI.panelPath(ctx, x, 120, width, 446, 9);
+    ctx.clip();
+    ctx.fillStyle = face;
+    ctx.fillRect(x, 120, width, 446);
+    ctx.fillStyle = raised;
+    ctx.fillRect(x, 120, width, 30);
+    ctx.strokeStyle = rule;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.restore();
+  }
+  ctx.save();
+  ctx.beginPath();
+  StudioUI.panelPath(ctx, 860, 18, 396, 72, 9);
+  ctx.clip();
+  ctx.fillStyle = bed;
+  ctx.fill();
+  ctx.fillStyle = rule;
+  for (let i = 0; i <= 12; i++) ctx.fillRect(860 + 33 * i, 18, 1, 72);
+  for (let i = 0; i <= 4; i++) ctx.fillRect(860, 18 + 18 * i, 396, 1);
+  ctx.beginPath();
+  ctx.lineWidth = 1.7;
+  ctx.strokeStyle = tel.overloadArmed ? fault : ok;
+  for (let i = 0; i < SCOPE_SAMPLES; i++) {
+    ctx.lineTo(860 + i * 396 / (SCOPE_SAMPLES - 1), 54 - scope[i] * 29);
+  }
+  ctx.stroke();
+  ctx.restore();
+  for (let i = 0; i < MAX_JACKS; i++) {
+    const x = jacks[i * 8], y = jacks[i * 8 + 1];
+    ctx.fillStyle = edge;
+    ctx.beginPath();
+    for (let k = 0; k < 6; k++) {
+      const a = (k * Math.PI) / 3;
+      ctx.lineTo(x + Math.cos(a) * 17, y + Math.sin(a) * 17);
+    }
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(x, y, 10, 0, Math.PI * 2);
+    ctx.fillStyle = bed;
+    ctx.fill();
+    ctx.strokeStyle = rule;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    if (i === tel.hoveredJack) {
+      ctx.beginPath();
+      ctx.arc(x, y, 20, 0, Math.PI * 2);
+      ctx.strokeStyle = StudioUI.palette.focus;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+    const accent = STATUS_INKS[Math.round(jacks[i * 8 + 6]) % 4];
+    ctx.fillStyle = jacks[i * 8 + 7] ? (tel.overloadArmed ? fault : accent) : rule;
+    ctx.fillRect(x + 20, y - 18, 5, 5);
+  }
+}
+
 function buildSilkscreenCanvas(jacksF32, telemetry) {
   const c = document.createElement("canvas");
   c.width = STAGE_W;
@@ -34,7 +143,7 @@ function buildSilkscreenCanvas(jacksF32, telemetry) {
 }
 
 function drawSilkscreen(ctx, jacksF32, tel) {
-  ctx.clearRect(0, 0, STAGE_W, STAGE_H);
+  if (tel.industrial) return matrixLabels(ctx, jacksF32, tel);
   const ov = tel.overloadArmed || tel.overloadLevel > 0.45;
 
   // 1. Engraved Meridian Patch Matrix brass plaque
@@ -479,9 +588,12 @@ class PatchBayWebGpuRenderer {
   }
 
   render(jacksF32, cablesF32, nodesF32, scopeF32, tel, light) {
-    const labelKey = `${tel.activeRoutes}|${tel.carrierHz.toFixed(1)}|${tel.overloadArmed ? 1 : 0}|${tel.fpsLabel}`;
+    const labelKey = tel.industrial
+      ? `I|${tel.activeRoutes}|${tel.carrierHz.toFixed(1)}|${tel.overloadArmed}|${tel.hoveredJack}|${Math.round(tel.busLevel * 100)}|${tel.jackMask}`
+      : `${tel.activeRoutes}|${tel.carrierHz.toFixed(1)}|${tel.overloadArmed ? 1 : 0}|${tel.fpsLabel}`;
     if (labelKey !== this.lastLabelKey) {
       this.lastLabelKey = labelKey;
+      this.labelCtx.clearRect(0, 0, STAGE_W, STAGE_H);
       drawSilkscreen(this.labelCtx, jacksF32, tel);
       this.device.queue.copyExternalImageToTexture(
         { source: this.labelCanvas },
@@ -505,7 +617,7 @@ class PatchBayWebGpuRenderer {
     u[11] = tel.hoveredJack;
     u[12] = tel.busLevel;
     u[13] = tel.dragging ? 1.0 : 0.0;
-    u[14] = tel.dragCable;
+    u[14] = tel.industrial ? { square: 1, chamfered: 2, rounded: 3 }[StudioUI.edges] : 0;
     u[15] = tel.carrierHz;
 
     this.device.queue.writeBuffer(this.buffers.uniformBuf, 0, u);
@@ -533,6 +645,23 @@ class PatchBayWebGpuRenderer {
   }
 }
 
+// Cubic through the same 16 Verlet samples as the GPU spline.
+function traceCord(ctx, nodes, base, shadow) {
+  const coord = (i, axis) => {
+    const k = (base + Math.max(0, Math.min(NODES_PER_CABLE - 1, i))) * 4;
+    const offset = shadow ? (axis === 1 ? 4 + nodes[k + 2] * 0.28 : 4) : 0;
+    return nodes[k + axis] + offset;
+  };
+  ctx.beginPath();
+  ctx.moveTo(coord(0, 0), coord(0, 1));
+  for (let i = 0; i < NODES_PER_CABLE - 1; i++) {
+    const x = coord(i, 0), y = coord(i, 1);
+    const nx = coord(i + 1, 0), ny = coord(i + 1, 1);
+    ctx.bezierCurveTo(x + (nx - coord(i - 1, 0)) / 6, y + (ny - coord(i - 1, 1)) / 6,
+      nx - (coord(i + 2, 0) - x) / 6, ny - (coord(i + 2, 1) - y) / 6, nx, ny);
+  }
+}
+
 class PatchBayCanvas2DRenderer {
   constructor(canvas) {
     this.canvas = canvas;
@@ -544,92 +673,96 @@ class PatchBayCanvas2DRenderer {
     const ctx = this.ctx;
     const ov = tel.overloadLevel;
 
-    // 1. Brushed bronze faceplate
-    const g = ctx.createRadialGradient(light.x, light.y, 40, STAGE_W * 0.5, STAGE_H * 0.5, 860);
-    g.addColorStop(0, ov > 0.45 ? "#4a241f" : "#3a3126");
-    g.addColorStop(1, ov > 0.45 ? "#1c0e0d" : "#151310");
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, STAGE_W, STAGE_H);
+    if (tel.industrial) {
+      matrixSurface(ctx, jacksF32, scopeF32, tel);
+    } else {
+      // 1. Brushed bronze faceplate
+      const g = ctx.createRadialGradient(light.x, light.y, 40, STAGE_W * 0.5, STAGE_H * 0.5, 860);
+      g.addColorStop(0, ov > 0.45 ? "#4a241f" : "#3a3126");
+      g.addColorStop(1, ov > 0.45 ? "#1c0e0d" : "#151310");
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, STAGE_W, STAGE_H);
 
-    // Bays
-    const bays = [
-      [20, 12, 1240, 96],
-      [20, 120, 316, 446],
-      [350, 120, 580, 446],
-      [944, 120, 316, 446],
-    ];
-    for (const [bx, by, bw, bh] of bays) {
-      ctx.fillStyle = "rgba(18, 16, 15, 0.72)";
-      ctx.strokeStyle = ov > 0.45 ? "#8b362b" : "#62533c";
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.roundRect(bx, by, bw, bh, 5);
-      ctx.fill();
-      ctx.stroke();
-    }
-
-    // VFD & CRT scope box
-    ctx.fillStyle = ov > 0.45 ? "#1b0807" : "#071713";
-    ctx.fillRect(492, 20, 338, 80);
-    ctx.fillRect(846, 20, 412, 80);
-
-    // Live CRT trace
-    ctx.save();
-    ctx.strokeStyle = ov > 0.45 ? "#ff3b2c" : "#2ef5a8";
-    ctx.lineWidth = 2.2;
-    ctx.shadowColor = ctx.strokeStyle;
-    ctx.shadowBlur = 10;
-    ctx.beginPath();
-    for (let i = 0; i < SCOPE_SAMPLES; i++) {
-      const x = 850 + (i / (SCOPE_SAMPLES - 1)) * 404;
-      const y = 60 - scopeF32[i] * 28;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
-    ctx.restore();
-
-    // 24 TRS Jacks
-    for (let i = 0; i < MAX_JACKS; i++) {
-      const x = jacksF32[i * 8 + 0];
-      const y = jacksF32[i * 8 + 1];
-      const led = jacksF32[i * 8 + 3];
-      const acc = Math.round(jacksF32[i * 8 + 6]) % 4;
-      // Label plate
-      ctx.fillStyle = "#221d17";
-      ctx.fillRect(x - 38, y - 43, 76, 19);
-      // Hex nut
-      ctx.fillStyle = "#b89048";
-      ctx.beginPath();
-      for (let k = 0; k < 6; k++) {
-        const a = (k * Math.PI) / 3 + Math.PI / 6;
-        const hx = x + Math.cos(a) * 18;
-        const hy = y + Math.sin(a) * 18;
-        if (k === 0) ctx.moveTo(hx, hy);
-        else ctx.lineTo(hx, hy);
+      // Bays
+      const bays = [
+        [20, 12, 1240, 96],
+        [20, 120, 316, 446],
+        [350, 120, 580, 446],
+        [944, 120, 316, 446],
+      ];
+      for (const [bx, by, bw, bh] of bays) {
+        ctx.fillStyle = "rgba(18, 16, 15, 0.72)";
+        ctx.strokeStyle = ov > 0.45 ? "#8b362b" : "#62533c";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, bw, bh, 5);
+        ctx.fill();
+        ctx.stroke();
       }
-      ctx.closePath();
-      ctx.fill();
-      // Bore
-      ctx.fillStyle = "#08090c";
-      ctx.beginPath();
-      ctx.arc(x, y, 8.5, 0, Math.PI * 2);
-      ctx.fill();
-      // LED
-      ctx.save();
-      const lcol = ov > 0.45 ? "#ff3329" : ACCENT_HEX[acc];
-      ctx.fillStyle = lcol;
-      ctx.globalAlpha = 0.25 + 0.75 * led;
-      ctx.shadowColor = lcol;
-      ctx.shadowBlur = 10 * led;
-      ctx.beginPath();
-      ctx.arc(x + 23.5, y - 17.5, 3.6, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-    }
 
-    // Silkscreen labels
-    drawSilkscreen(ctx, jacksF32, tel);
+      // VFD & CRT scope box
+      ctx.fillStyle = ov > 0.45 ? "#1b0807" : "#071713";
+      ctx.fillRect(492, 20, 338, 80);
+      ctx.fillRect(846, 20, 412, 80);
+
+      // Live CRT trace
+      ctx.save();
+      ctx.strokeStyle = ov > 0.45 ? "#ff3b2c" : "#2ef5a8";
+      ctx.lineWidth = 2.2;
+      ctx.shadowColor = ctx.strokeStyle;
+      ctx.shadowBlur = 10;
+      ctx.beginPath();
+      for (let i = 0; i < SCOPE_SAMPLES; i++) {
+        const x = 850 + (i / (SCOPE_SAMPLES - 1)) * 404;
+        const y = 60 - scopeF32[i] * 28;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.restore();
+
+      // 24 TRS Jacks
+      for (let i = 0; i < MAX_JACKS; i++) {
+        const x = jacksF32[i * 8 + 0];
+        const y = jacksF32[i * 8 + 1];
+        const led = jacksF32[i * 8 + 3];
+        const acc = Math.round(jacksF32[i * 8 + 6]) % 4;
+        // Label plate
+        ctx.fillStyle = "#221d17";
+        ctx.fillRect(x - 38, y - 43, 76, 19);
+        // Hex nut
+        ctx.fillStyle = "#b89048";
+        ctx.beginPath();
+        for (let k = 0; k < 6; k++) {
+          const a = (k * Math.PI) / 3 + Math.PI / 6;
+          const hx = x + Math.cos(a) * 18;
+          const hy = y + Math.sin(a) * 18;
+          if (k === 0) ctx.moveTo(hx, hy);
+          else ctx.lineTo(hx, hy);
+        }
+        ctx.closePath();
+        ctx.fill();
+        // Bore
+        ctx.fillStyle = "#08090c";
+        ctx.beginPath();
+        ctx.arc(x, y, 8.5, 0, Math.PI * 2);
+        ctx.fill();
+        // LED
+        ctx.save();
+        const lcol = ov > 0.45 ? "#ff3329" : ACCENT_HEX[acc];
+        ctx.fillStyle = lcol;
+        ctx.globalAlpha = 0.25 + 0.75 * led;
+        ctx.shadowColor = lcol;
+        ctx.shadowBlur = 10 * led;
+        ctx.beginPath();
+        ctx.arc(x + 23.5, y - 17.5, 3.6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Silkscreen labels
+      drawSilkscreen(ctx, jacksF32, tel);
+    }
 
     // Hanging cables (shadows + body + plugs)
     ctx.lineCap = "round";
@@ -639,54 +772,56 @@ class PatchBayCanvas2DRenderer {
       const base = c * NODES_PER_CABLE;
       const st = Math.round(cablesF32[c * 12 + 1]) % 5;
       const pal = CABLE_COLORS_2D[st];
+      const lead = INDUSTRIAL_LEADS[st];
 
       // Drop shadow
       ctx.strokeStyle = "rgba(0,0,0,0.45)";
-      ctx.lineWidth = 12;
-      ctx.beginPath();
-      for (let i = 0; i < NODES_PER_CABLE; i++) {
-        const nx = nodesF32[(base + i) * 4 + 0] + 6;
-        const ny = nodesF32[(base + i) * 4 + 1] + nodesF32[(base + i) * 4 + 2] * 0.65 + 4;
-        if (i === 0) ctx.moveTo(nx, ny);
-        else ctx.lineTo(nx, ny);
-      }
+      ctx.lineWidth = tel.industrial ? 8 : 12;
+      traceCord(ctx, nodesF32, base, true);
       ctx.stroke();
 
       // Braided cord body
-      ctx.strokeStyle = ov > 0.45 ? "#d93526" : pal.base;
-      ctx.lineWidth = 10.5;
-      ctx.beginPath();
-      for (let i = 0; i < NODES_PER_CABLE; i++) {
-        const nx = nodesF32[(base + i) * 4 + 0];
-        const ny = nodesF32[(base + i) * 4 + 1];
-        if (i === 0) ctx.moveTo(nx, ny);
-        else ctx.lineTo(nx, ny);
-      }
+      ctx.strokeStyle = tel.industrial ? lead + "aa" : ov > 0.45 ? "#d93526" : pal.base;
+      ctx.lineWidth = tel.industrial ? 7.4 : 10.5;
+      traceCord(ctx, nodesF32, base, false);
       ctx.stroke();
 
-      ctx.strokeStyle = ov > 0.45 ? "#ffb499" : pal.hi;
-      ctx.lineWidth = 3.2;
+      ctx.strokeStyle = tel.industrial ? lead : ov > 0.45 ? "#ffb499" : pal.hi;
+      ctx.lineWidth = tel.industrial ? 2.5 : 3.2;
       ctx.stroke();
 
       // Brass plugs
       for (const idx of [base, base + NODES_PER_CABLE - 1]) {
         const px = nodesF32[idx * 4 + 0];
         const py = nodesF32[idx * 4 + 1];
-        ctx.fillStyle = "#d9ae58";
+        ctx.fillStyle = tel.industrial ? "#303539" : "#d9ae58";
         ctx.beginPath();
         ctx.arc(px, py, 11.5, 0, Math.PI * 2);
         ctx.fill();
-        ctx.fillStyle = pal.hi;
+        ctx.fillStyle = tel.industrial ? lead : pal.hi;
         ctx.beginPath();
         ctx.arc(px, py, 6.0, 0, Math.PI * 2);
         ctx.fill();
       }
     }
+    if (tel.industrial) matrixLabels(ctx, jacksF32, tel);
   }
 }
 
 async function main() {
+  await StudioUI.loadFonts();
   const canvas = document.getElementById("patchbay-canvas");
+  const finish = document.getElementById("btn-finish");
+  let industrial = new URLSearchParams(location.search).get("theme") !== "classic";
+  function setFinish(value) {
+    industrial = value;
+    document.documentElement.dataset.finish = value ? "industrial" : "classic";
+    finish.textContent = value ? "Industrial" : "1968";
+    finish.title = value ? "Use the 1968 brass switchboard" : "Use the industrial switchboard";
+    finish.setAttribute("aria-pressed", String(value));
+  }
+  setFinish(industrial);
+  finish.addEventListener("click", () => setFinish(!industrial));
   const statusBadge = document.getElementById("status-badge");
   const telemetryEl = document.getElementById("telemetry-readout");
   const btnPatchA = document.getElementById("btn-patch-a");
@@ -723,8 +858,11 @@ async function main() {
 
   function readTelemetry(fpsLabel) {
     const rawHov = evU32[3];
+    let jackMask = 0;
+    for (let i = 0; i < MAX_JACKS; i++) if (jacksF32[i * 8 + 7]) jackMask |= 1 << i;
     return {
       totalClacks: evU32[1],
+      industrial, jackMask,
       activeRoutes: evU32[2],
       hoveredJack: rawHov >= MAX_JACKS ? -1 : rawHov,
       dragging: evU32[4] !== 0,
@@ -784,8 +922,9 @@ async function main() {
     hzValEl.textContent = `${tel.carrierHz.toFixed(1)} HZ`;
   }
 
-  btnPatchA.addEventListener("click", () => { ex.trigger_preset(0); drainClacks(); syncButtons(); });
-  btnPatchB.addEventListener("click", () => { ex.trigger_preset(1); drainClacks(); syncButtons(); });
+  let settle = true;
+  btnPatchA.addEventListener("click", () => { ex.trigger_preset(0); settle = true; drainClacks(); syncButtons(); });
+  btnPatchB.addEventListener("click", () => { ex.trigger_preset(1); settle = true; drainClacks(); syncButtons(); });
   btnUnplug.addEventListener("click", () => { ex.trigger_preset(2); drainClacks(); syncButtons(); });
   btnShake.addEventListener("click", () => { ex.trigger_shake(); drainClacks(); });
   btnOverload.addEventListener("click", () => { ex.toggle_overload(); drainClacks(); syncButtons(); });
@@ -796,27 +935,34 @@ async function main() {
   });
   btnAudio.addEventListener("click", async () => {
     const on = await audio.setEnabled(!audio.enabled);
-    btnAudio.textContent = on ? "AUDIO: ON" : "AUDIO: OFF";
+    btnAudio.textContent = on ? "Audio on" : "Audio off";
+    btnAudio.setAttribute("aria-pressed", String(on));
     btnAudio.classList.toggle("is-active", on);
   });
 
   // Keyboard shortcuts
   window.addEventListener("keydown", (e) => {
     if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
-    if (e.key === "1") { ex.trigger_preset(0); drainClacks(); syncButtons(); }
-    else if (e.key === "2") { ex.trigger_preset(1); drainClacks(); syncButtons(); }
-    else if (e.key === "3") { ex.trigger_preset(2); drainClacks(); syncButtons(); }
-    else if (e.key === "4" || e.key === " ") { e.preventDefault(); ex.trigger_shake(); drainClacks(); }
-    else if (e.key === "o" || e.key === "O") { ex.toggle_overload(); drainClacks(); syncButtons(); }
-    else if (e.key === "m" || e.key === "M") { btnAudio.click(); }
+    if (e.key === "1") btnPatchA.click();
+    else if (e.key === "2") btnPatchB.click();
+    else if (e.key === "3") btnUnplug.click();
+    else if (e.key === "4" || (e.key === " " && e.target.tagName !== "BUTTON")) {
+      e.preventDefault();
+      btnShake.click();
+    }
+    else if (e.key === "t" || e.key === "T") finish.click();
+    else if (e.key === "o" || e.key === "O") btnOverload.click();
+    else if (e.key === "m" || e.key === "M") btnAudio.click();
     else if (e.key === "q" || e.key === "Q") {
       const hz = Math.min(1200, evF32[9] + 25);
       ex.set_carrier_hz(hz);
       syncButtons();
+      requestTick();
     } else if (e.key === "a" || e.key === "A") {
       const hz = Math.max(110, evF32[9] - 25);
       ex.set_carrier_hz(hz);
       syncButtons();
+      requestTick();
     }
   });
 
@@ -830,30 +976,93 @@ async function main() {
     return [nx, ny];
   }
 
-  canvas.addEventListener("pointerdown", (e) => {
-    const [nx, ny] = normPos(e);
+  const viewport = canvas.parentElement;
+  const detail = document.getElementById("btn-detail");
+  const position = document.getElementById("board-view");
+  const compact = matchMedia("(max-width: 1020px)");
+  let panning = null, drag = null, slide = 0;
+  function setDetail(enabled) {
+    viewport.classList.toggle("detail", enabled);
+    position.hidden = !enabled;
+    detail.setAttribute("aria-pressed", String(enabled));
+    detail.textContent = enabled ? "Fit" : "Detail";
+    viewport.scrollLeft = 0;
+    if (enabled) updateSpan();
+    position.value = "0";
+  }
+  function updateSpan() {
+    position.style.setProperty("--span", (100 * viewport.clientWidth / viewport.scrollWidth) + "%");
+  }
+  new ResizeObserver(updateSpan).observe(viewport);
+  detail.addEventListener("click", () => setDetail(position.hidden));
+  compact.addEventListener("change", () => setDetail(false));
+  position.addEventListener("input", () => {
+    viewport.scrollLeft = (viewport.scrollWidth - viewport.clientWidth) * Number(position.value) / 1000;
+  });
+  viewport.addEventListener("scroll", () => {
+    position.value = String(Math.round(1000 * viewport.scrollLeft / Math.max(1, viewport.scrollWidth - viewport.clientWidth)));
+  });
+
+  // Pan the board on empty space. Edge scrolling keeps a cord attached to
+  // the finger when the destination jack is outside the magnified viewport.
+  function edgeScroll() {
+    slide = 0;
+    if (!drag || position.hidden) return;
+    const box = viewport.getBoundingClientRect();
+    const dx = drag.clientX < box.left + 32 ? -1 : drag.clientX > box.right - 32 ? 1 : 0;
+    if (!dx) return;
+    const before = viewport.scrollLeft;
+    viewport.scrollLeft += dx * 7;
+    if (viewport.scrollLeft !== before) {
+      ex.pointer_move(...normPos(drag));
+      requestTick();
+      slide = requestAnimationFrame(edgeScroll);
+    }
+  }
+
+  canvas.addEventListener("pointerdown", e => {
+    if (!e.isPrimary || e.button !== 0) return;
     canvas.setPointerCapture(e.pointerId);
-    const hit = ex.pointer_down(nx, ny);
-    if (hit) {
+    if (ex.pointer_down(...normPos(e))) {
+      drag = e;
       canvas.style.cursor = "grabbing";
       drainClacks();
       syncButtons();
+    } else if (!position.hidden) {
+      e.preventDefault();
+      panning = { x: e.clientX, offset: viewport.scrollLeft };
     }
   });
 
-  canvas.addEventListener("pointermove", (e) => {
+  canvas.addEventListener("pointermove", e => {
+    if (!e.isPrimary) return;
+    if (panning) {
+      e.preventDefault();
+      viewport.scrollLeft = panning.offset + panning.x - e.clientX;
+      return;
+    }
+    if (drag) {
+      drag = e;
+      if (!slide && !position.hidden) slide = requestAnimationFrame(edgeScroll);
+    }
     const [nx, ny] = normPos(e);
     light.targetX = nx * STAGE_W;
     light.targetY = ny * STAGE_H * 0.72 + 40;
     ex.pointer_move(nx, ny);
-    const dragging = evU32[4] !== 0;
-    const hov = evU32[3] < MAX_JACKS;
-    canvas.style.cursor = dragging ? "grabbing" : hov ? "grab" : "default";
+    const hovering = evU32[3] < MAX_JACKS;
+    canvas.style.cursor = drag ? "grabbing" : hovering || panning ? "grab" : "default";
   });
 
   function finishDrag(e) {
-    const [nx, ny] = normPos(e);
-    ex.pointer_up(nx, ny);
+    if (!e.isPrimary) return;
+    if (panning) e.preventDefault();
+    panning = null;
+    if (!drag) return;
+    cancelAnimationFrame(slide);
+    slide = 0;
+    drag = null;
+    ex.pointer_up(...normPos(e));
+    settle = true;
     canvas.style.cursor = "default";
     drainClacks();
     syncButtons();
@@ -870,39 +1079,46 @@ async function main() {
   let fpsDisplay = 60;
   let lastHudUpdate = 0;
 
-  function frame(now) {
-    const dtMs = Math.min(33.3, Math.max(1.0, now - lastT));
+  function frame(now, paused, advance) {
+    const dtMs = paused ? (advance ? 1000 / 60 : 0) : Math.min(33.3, Math.max(1.0, now - lastT));
     lastT = now;
 
-    ex.step_bay(dtMs);
+    if (settle && paused) {
+      // Find the resting cable shape before drawing a changed patch.
+      for (let i = 0; i < 50; i++) ex.step_bay(1000 / 60);
+    }
+    settle = false;
+    if (advance) ex.step_bay(dtMs);
     drainClacks();
 
-    light.x += (light.targetX - light.x) * Math.min(1, dtMs * 0.01);
-    light.y += (light.targetY - light.y) * Math.min(1, dtMs * 0.01);
+    const lamp = paused ? (advance ? 1 : 0) : 1 - Math.exp(-dtMs * 0.01);
+    light.x += (light.targetX - light.x) * lamp;
+    light.y += (light.targetY - light.y) * lamp;
 
-    fpsAccum += dtMs;
-    fpsFrames += 1;
+    if (!paused) {
+      fpsAccum += dtMs;
+      fpsFrames++;
+    }
     if (fpsAccum >= 400) {
       fpsDisplay = Math.round((fpsFrames * 1000) / fpsAccum);
       fpsAccum = 0;
       fpsFrames = 0;
     }
 
-    const tel = readTelemetry(`${renderer.backendName} · ${fpsDisplay} HZ`);
+    const tel = readTelemetry(`${renderer.backendName} · ${paused ? "PAUSED" : fpsDisplay + " HZ"}`);
     audio.updateSynth(tel);
     renderer.render(jacksF32, cablesF32, nodesF32, scopeF32, tel, light);
 
-    if (now - lastHudUpdate > 140) {
+    if (paused || now - lastHudUpdate > 140) {
       lastHudUpdate = now;
-      statusBadge.textContent = `BLOOD WASM (${wasmKb} KB) · ${renderer.backendName} · ${fpsDisplay} FPS`;
+      statusBadge.textContent = `BLOOD WASM (${wasmKb} KB) · ${renderer.backendName} · ${paused ? "PAUSED" : fpsDisplay + " FPS"}`;
       const modeTxt = tel.overloadArmed ? "OVERLOAD SURGE" : tel.activeRoutes > 0 ? "LIVE ROUTING" : "STANDBY";
       telemetryEl.textContent = `JACKS: 24 · ROUTES: ${String(tel.activeRoutes).padStart(2, "0")}/08 · CARRIER: ${tel.carrierHz.toFixed(1)} HZ · CLACKS: ${tel.totalClacks} · STATUS: ${modeTxt}`;
     }
-
-    requestAnimationFrame(frame);
   }
 
-  requestAnimationFrame(frame);
+  const requestTick = StudioUI.simulation(canvas, document.getElementById("btn-play"),
+    document.getElementById("btn-step"), frame);
 }
 
 main().catch((err) => {

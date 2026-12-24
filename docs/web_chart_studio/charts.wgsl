@@ -22,6 +22,11 @@ struct Uniforms {
   hover_v: f32,
   hover_idx: f32,
   hover_sub: f32,
+  // x edge style, y reduced motion, zw horizontal padding. The host also uses these colors for
+  // Canvas2D and the text / probe overlay.
+  geometry: vec4<f32>,
+  colors: array<vec4<f32>, 13>,
+  stops: array<vec4<f32>, 5>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -64,98 +69,36 @@ struct Palette {
   c_bull: vec3<f32>,
   c_bear: vec3<f32>,
   c_cross: vec3<f32>,
-  is_light: f32,
 };
 
-fn get_palette(theme_id: u32) -> Palette {
-  var pal: Palette;
-  if (theme_id == 1u) {
-    // Paper Light
-    pal.bg        = vec3<f32>(0.886, 0.914, 0.949);
-    pal.card      = vec3<f32>(0.969, 0.980, 0.992);
-    pal.plot_bg   = vec3<f32>(0.937, 0.957, 0.980);
-    pal.header_bg = vec3<f32>(0.918, 0.941, 0.969);
-    pal.border    = vec3<f32>(0.733, 0.796, 0.867);
-    pal.grid      = vec3<f32>(0.824, 0.867, 0.918);
-    pal.c_req     = vec3<f32>(0.008, 0.518, 0.780);
-    pal.c_gpu     = vec3<f32>(0.851, 0.467, 0.024);
-    pal.c_tok     = vec3<f32>(0.486, 0.227, 0.929);
-    pal.c_ema     = vec3<f32>(0.059, 0.114, 0.180);
-    pal.c_bull    = vec3<f32>(0.020, 0.588, 0.412);
-    pal.c_bear    = vec3<f32>(0.882, 0.114, 0.282);
-    pal.c_cross   = vec3<f32>(0.180, 0.290, 0.420);
-    pal.is_light  = 1.0;
-  } else if (theme_id == 2u) {
-    // Terminal Mint
-    pal.bg        = vec3<f32>(0.018, 0.039, 0.030);
-    pal.card      = vec3<f32>(0.031, 0.071, 0.055);
-    pal.plot_bg   = vec3<f32>(0.020, 0.051, 0.039);
-    pal.header_bg = vec3<f32>(0.043, 0.094, 0.074);
-    pal.border    = vec3<f32>(0.106, 0.243, 0.188);
-    pal.grid      = vec3<f32>(0.067, 0.165, 0.125);
-    pal.c_req     = vec3<f32>(0.180, 0.902, 0.651);
-    pal.c_gpu     = vec3<f32>(0.984, 0.749, 0.141);
-    pal.c_tok     = vec3<f32>(0.220, 0.741, 0.973);
-    pal.c_ema     = vec3<f32>(0.851, 0.976, 0.616);
-    pal.c_bull    = vec3<f32>(0.180, 0.902, 0.651);
-    pal.c_bear    = vec3<f32>(0.984, 0.443, 0.522);
-    pal.c_cross   = vec3<f32>(0.541, 0.949, 0.788);
-    pal.is_light  = 0.0;
-  } else {
-    // Obsidian Pro
-    pal.bg        = vec3<f32>(0.027, 0.039, 0.063);
-    pal.card      = vec3<f32>(0.051, 0.075, 0.118);
-    pal.plot_bg   = vec3<f32>(0.035, 0.051, 0.082);
-    pal.header_bg = vec3<f32>(0.067, 0.098, 0.153);
-    pal.border    = vec3<f32>(0.141, 0.200, 0.294);
-    pal.grid      = vec3<f32>(0.094, 0.137, 0.208);
-    pal.c_req     = vec3<f32>(0.133, 0.827, 0.933);
-    pal.c_gpu     = vec3<f32>(0.961, 0.725, 0.220);
-    pal.c_tok     = vec3<f32>(0.659, 0.333, 0.969);
-    pal.c_ema     = vec3<f32>(0.925, 0.957, 0.996);
-    pal.c_bull    = vec3<f32>(0.133, 0.902, 0.584);
-    pal.c_bear    = vec3<f32>(0.957, 0.247, 0.369);
-    pal.c_cross   = vec3<f32>(0.600, 0.745, 0.910);
-    pal.is_light  = 0.0;
-  }
-  return pal;
+fn get_palette() -> Palette {
+  return Palette(
+    u.colors[0].rgb, u.colors[1].rgb, u.colors[2].rgb, u.colors[3].rgb,
+    u.colors[4].rgb, u.colors[5].rgb, u.colors[6].rgb, u.colors[7].rgb,
+    u.colors[8].rgb, u.colors[9].rgb, u.colors[10].rgb, u.colors[11].rgb,
+    u.colors[12].rgb
+  );
 }
 
-fn eval_ramp(t_in: f32, ramp_id: u32) -> vec3<f32> {
-  let t = clamp(t_in, 0.0, 1.0);
-  if (ramp_id == 1u) {
-    // Viridis
-    let c0 = vec3<f32>(0.267, 0.005, 0.329);
-    let c1 = vec3<f32>(0.254, 0.265, 0.530);
-    let c2 = vec3<f32>(0.164, 0.471, 0.558);
-    let c3 = vec3<f32>(0.267, 0.679, 0.460);
-    let c4 = vec3<f32>(0.993, 0.906, 0.144);
-    if (t < 0.25) { return mix(c0, c1, t * 4.0); }
-    if (t < 0.50) { return mix(c1, c2, (t - 0.25) * 4.0); }
-    if (t < 0.75) { return mix(c2, c3, (t - 0.50) * 4.0); }
-    return mix(c3, c4, (t - 0.75) * 4.0);
-  } else if (ramp_id == 2u) {
-    // Ice-Amber
-    let c0 = vec3<f32>(0.035, 0.075, 0.165);
-    let c1 = vec3<f32>(0.067, 0.325, 0.553);
-    let c2 = vec3<f32>(0.220, 0.776, 0.878);
-    let c3 = vec3<f32>(0.969, 0.745, 0.259);
-    let c4 = vec3<f32>(0.996, 0.953, 0.820);
-    if (t < 0.25) { return mix(c0, c1, t * 4.0); }
-    if (t < 0.50) { return mix(c1, c2, (t - 0.25) * 4.0); }
-    if (t < 0.75) { return mix(c2, c3, (t - 0.50) * 4.0); }
-    return mix(c3, c4, (t - 0.75) * 4.0);
+fn eval_ramp(value: f32) -> vec3<f32> {
+  let t = clamp(value, 0.0, 1.0) * 4.0;
+  let lo = min(3u, u32(t));
+  return mix(u.stops[lo].rgb, u.stops[lo + 1u].rgb, t - f32(lo));
+}
+
+// Positive distance inside the frame, measured in CSS pixels.
+fn inset(pos: vec2<f32>, extent: vec2<f32>) -> f32 {
+  let side = extent - abs(pos);
+  let edge = min(side.x, side.y);
+  let r = min(10.0, min(extent.x, extent.y));
+  if (u.geometry.x == 1.0) {
+    return min(edge, (extent.x + extent.y - r - abs(pos.x - pos.y)) * 0.707107);
   }
-  // Magma (default)
-  let c0 = vec3<f32>(0.020, 0.016, 0.086);
-  let c1 = vec3<f32>(0.282, 0.078, 0.443);
-  let c2 = vec3<f32>(0.714, 0.215, 0.475);
-  let c3 = vec3<f32>(0.980, 0.525, 0.224);
-  let c4 = vec3<f32>(0.992, 0.957, 0.710);
-  if (t < 0.25) { return mix(c0, c1, t * 4.0); }
-  if (t < 0.50) { return mix(c1, c2, (t - 0.25) * 4.0); }
-  if (t < 0.75) { return mix(c2, c3, (t - 0.50) * 4.0); }
-  return mix(c3, c4, (t - 0.75) * 4.0);
+  if (u.geometry.x == 2.0) {
+    let q = vec2<f32>(r) - side;
+    return r - length(max(q, vec2<f32>(0.0))) - min(max(q.x, q.y), 0.0);
+  }
+  return edge;
 }
 
 fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
@@ -227,13 +170,12 @@ fn draw_curve_aa(
   cy_px: f32,
   dy_dx: f32,
   half_w: f32,
-  glow_amp: f32,
-  is_light: f32
+  glow_amp: f32
 ) -> vec3<f32> {
   let perp = abs(y_px - cy_px) / sqrt(1.0 + dy_dx * dy_dx);
   let core = 1.0 - smoothstep(half_w - 0.65, half_w + 0.65, perp);
   var out = col;
-  if (glow_amp > 0.001 && is_light < 0.5) {
+  if (glow_amp > 0.001 && u.theme == 2.0) {
     let glow = exp(-perp * 0.28) * glow_amp;
     out = out + curve_col * glow;
   }
@@ -266,9 +208,8 @@ fn draw_grid_ticks(
 
 @fragment
 fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
-  let pal = get_palette(u32(u.theme + 0.5));
+  let pal = get_palette();
   let focus = u32(u.focus_pane + 0.5);
-  let ramp = u32(u.ramp_id + 0.5);
 
   var pane: u32 = 1u;
   var lx: f32 = inp.uv.x;
@@ -293,8 +234,9 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
 
   // Outer card gap & crisp 1px architectural frame
   let gap = select(5.0, 7.0, focus > 0u);
-  let in_card = (px >= gap && px <= pane_w_px - gap && py >= gap && py <= pane_h_px - gap);
-  if (!in_card) {
+  let extent = vec2<f32>(pane_w_px, pane_h_px) * 0.5;
+  let border_dist = inset(vec2<f32>(px, py) - extent, extent - vec2<f32>(gap));
+  if (border_dist < 0.0) {
     return vec4<f32>(pal.bg, 1.0);
   }
 
@@ -311,15 +253,14 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
 
   // Highlight active hovered card border
   let is_hov_pane = (u.hover_active > 0.5 && u32(u.hover_pane + 0.5) == pane);
-  let border_dist = min(min(px - gap, pane_w_px - gap - px), min(py - gap, pane_h_px - gap - py));
   if (border_dist < 1.15) {
-    let bcol = select(pal.border, pal.c_req, is_hov_pane);
+    let bcol = select(pal.border, pal.c_req, is_hov_pane && u.theme != 0.0);
     return vec4<f32>(bcol, 1.0);
   }
 
   // Exact shared plot rect margins
-  let pad_l = select(0.095, 0.068, focus > 0u);
-  let pad_r = select(0.965, 0.972, focus > 0u);
+  let pad_l = u.geometry.z;
+  let pad_r = u.geometry.w;
   let pad_t = select(0.155, 0.105, focus > 0u);
   let pad_b = select(0.865, 0.895, focus > 0u);
 
@@ -333,7 +274,7 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
   // Subtle vertical ramp legend on right margin of Pane 4
   if (pane == 4u && px > pr_px + 4.0 && px < pr_px + 13.0 && py >= pt_px && py <= pb_px) {
     let rt = 1.0 - (py - pt_px) / plot_h_px;
-    col = eval_ramp(rt, ramp);
+    col = eval_ramp(rt);
     return vec4<f32>(col, 1.0);
   }
 
@@ -385,24 +326,24 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
     // Translucent gradient area fills under REQ/S and TOK/S
     if (plot_y >= y_req) {
       let depth = clamp((plot_y - y_req) / max(1.0, plot_h_px - y_req), 0.0, 1.0);
-      let fill_a = (1.0 - depth) * (1.0 - depth) * select(0.26, 0.16, pal.is_light > 0.5);
+      let fill_a = (1.0 - depth) * (1.0 - depth) * select(0.16, 0.26, u.theme == 2.0);
       col = mix(col, pal.c_req, fill_a);
     }
     if (plot_y >= y_tok) {
       let depth = clamp((plot_y - y_tok) / max(1.0, plot_h_px - y_tok), 0.0, 1.0);
-      let fill_a = (1.0 - depth) * (1.0 - depth) * select(0.11, 0.07, pal.is_light > 0.5);
+      let fill_a = (1.0 - depth) * (1.0 - depth) * select(0.05, 0.11, u.theme == 2.0);
       col = mix(col, pal.c_tok, fill_a);
     }
 
     // Draw curves back-to-front with analytic AA & outer glow
-    col = draw_curve_aa(col, pal.c_tok, plot_y, y_tok, d_tok, 1.15, 0.16, pal.is_light);
-    col = draw_curve_aa(col, pal.c_gpu, plot_y, y_gpu, d_gpu, 1.25, 0.18, pal.is_light);
-    col = draw_curve_aa(col, pal.c_req, plot_y, y_req, d_req, 1.65, 0.30, pal.is_light);
+    col = draw_curve_aa(col, pal.c_tok, plot_y, y_tok, d_tok, 1.15, 0.16);
+    col = draw_curve_aa(col, pal.c_gpu, plot_y, y_gpu, d_gpu, 1.25, 0.18);
+    col = draw_curve_aa(col, pal.c_req, plot_y, y_req, d_req, 1.65, 0.30);
 
     // Crisp dashed EMA curve
     let dash = step(0.32, fract(plot_x / 9.0));
     if (dash > 0.5) {
-      col = draw_curve_aa(col, pal.c_ema, plot_y, y_ema, d_ema, 1.05, 0.12, pal.is_light);
+      col = draw_curve_aa(col, pal.c_ema, plot_y, y_ema, d_ema, 1.05, 0.12);
     }
 
     // Live pulsing tip dot at rightmost sample when viewing live edge
@@ -411,7 +352,7 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
       let tip_y = (1.0 - (last_s.x - ymin) / yspan) * plot_h_px;
       let dist_tip = length(vec2<f32>(plot_x - (plot_w_px - 2.0), plot_y - tip_y));
       let pulse = 0.7 + 0.3 * sin(u.time_s * 6.0);
-      if (pal.is_light < 0.5) {
+      if (u.theme == 2.0 && u.geometry.y == 0.0) {
         col = col + pal.c_req * exp(-dist_tip * 0.25) * 0.65 * pulse;
       }
       col = mix(col, pal.c_ema, 1.0 - smoothstep(2.2, 3.2, dist_tip));
@@ -515,7 +456,7 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
     let e_nxt = sample_ema12_spline(fx + eps);
     let y_ema12 = (1.0 - (e_cur - ymin) / yspan) * plot_h_px;
     let d_ema12 = ((e_prv - e_nxt) / yspan) * plot_h_px * 0.5;
-    col = draw_curve_aa(col, pal.c_gpu, plot_y, y_ema12, d_ema12, 1.45, 0.28, pal.is_light);
+    col = draw_curve_aa(col, pal.c_gpu, plot_y, y_ema12, d_ema12, 1.45, 0.28);
 
     // Crosshair hairlines
     if (is_hov_pane) {
@@ -564,7 +505,7 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
 
         var bcol = pal.c_req;
         if (sub == 1u) { bcol = pal.c_gpu; }
-        else if (sub == 2u) { bcol = pal.c_bear; }
+        else if (sub == 2u) { bcol = select(pal.c_bear, pal.c_bull, u.theme == 0.0); }
 
         let is_hov_bar = (is_hov_cat && u32(u.hover_sub + 0.5) == sub);
 
@@ -575,6 +516,7 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
           if (plot_y - y_top < 2.0) {
             shade = mix(shade, vec3<f32>(1.0), 0.32);
           }
+          if (u.theme == 0.0) { shade = bcol * (1.0 - 0.19 * h_frac); }
           let edge_l = (in_sub - 0.10) * (plot_w_px / 30.0);
           let edge_r = (0.90 - in_sub) * (plot_w_px / 30.0);
           if (is_hov_bar && (edge_l < 1.3 || edge_r < 1.3 || (plot_y - y_top) < 1.5)) {
@@ -600,7 +542,7 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
     // PANE 4: 32x16 2D Thermal / Latency Density Heatmap + Isoline Contours
     // =========================================================================
     let d = sample_heat_bilinear(pu, pv);
-    col = eval_ramp(d, ramp);
+    col = eval_ramp(d);
 
     // Analytical finite-difference gradient for uniform-safe isoline contour rings
     let du = 1.0 / plot_w_px;

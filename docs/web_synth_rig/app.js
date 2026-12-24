@@ -337,7 +337,7 @@
     $("btn-run").classList.toggle("active", snap.running);
 
     if (m === 0) {
-      $("stage-hint").textContent = "Drag anywhere on canvas to pull the IK target orb & Verlet scarf.";
+      $("stage-hint").textContent = "Drag to position the IK target and the Verlet tail.";
       $("panel-badge").textContent = "7 joints · 10 tail";
       $("m0-k").textContent = "Bone Drift"; $("m0-v").textContent = snap.ik.drift.toFixed(5);
       $("m1-k").textContent = "End Error"; $("m1-v").textContent = snap.ik.error.toFixed(4);
@@ -382,7 +382,7 @@
   function resize() {
     const rect = stage.getBoundingClientRect();
     dpr = Math.min(window.devicePixelRatio || 1, 2);
-    W = Math.max(320, Math.round(rect.width));
+    W = Math.max(1, Math.round(rect.width));
     H = Math.max(240, Math.round(rect.height));
     stage.width = Math.round(W * dpr);
     stage.height = Math.round(H * dpr);
@@ -399,15 +399,12 @@
     return [(sx - W * 0.5) / scale, (H * 0.52 - sy) / scale];
   }
 
+  const p = StudioUI.palette;
   function drawBackdrop() {
-    const bg = ctx.createRadialGradient(W * 0.5, H * 0.46, 12, W * 0.5, H * 0.5, Math.max(W, H) * 0.72);
-    bg.addColorStop(0, "#101b2c");
-    bg.addColorStop(0.55, "#080d16");
-    bg.addColorStop(1, "#05070c");
-    ctx.fillStyle = bg;
+    ctx.fillStyle = p.bed;
     ctx.fillRect(0, 0, W, H);
 
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.055)";
+    ctx.strokeStyle = p.rule + "6b";
     ctx.lineWidth = 1;
     const step = 44;
     for (let x = (W % step) * 0.5; x < W; x += step) {
@@ -428,19 +425,17 @@
     const [rx, ry] = worldToScreen(0, -0.58);
     ctx.save();
     ctx.setLineDash([5, 6]);
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.16)";
+    ctx.strokeStyle = p.edge;
     ctx.lineWidth = 1.2;
     ctx.beginPath();
     ctx.arc(rx, ry, 1.02 * scale, 0, Math.PI * 2);
     ctx.stroke();
     ctx.restore();
 
-    const floorGrad = ctx.createLinearGradient(rx - 140, ry, rx + 140, ry);
-    floorGrad.addColorStop(0, "rgba(82,178,207,0)");
-    floorGrad.addColorStop(0.5, "rgba(82,178,207,0.45)");
-    floorGrad.addColorStop(1, "rgba(82,178,207,0)");
-    ctx.fillStyle = floorGrad;
-    ctx.fillRect(rx - 160, ry + 10, 320, 2);
+    ctx.fillStyle = p.rule;
+    ctx.fillRect(rx - 140, ry + 10, 280, 1);
+    ctx.fillStyle = p.edge;
+    ctx.fillRect(rx - 36, ry + 9, 72, 3);
 
     // Secondary Verlet spring scarf/tail
     ctx.save();
@@ -450,10 +445,11 @@
       const [x0, y0] = worldToScreen(tail[i * 4], tail[i * 4 + 1]);
       const [x1, y1] = worldToScreen(tail[(i + 1) * 4], tail[(i + 1) * 4 + 1]);
       const f = 1 - i / 9;
-      ctx.strokeStyle = `rgba(94, 199, 157, ${(0.22 + f * 0.62).toFixed(2)})`;
+      ctx.strokeStyle = p.edge;
+      ctx.globalAlpha = .25 + f * .75;
       ctx.lineWidth = 2.5 + f * 7;
       ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
-      ctx.strokeStyle = `rgba(180, 245, 224, ${(0.18 + f * 0.4).toFixed(2)})`;
+      ctx.strokeStyle = p.secondary;
       ctx.lineWidth = 1 + f * 2;
       ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
     }
@@ -464,65 +460,72 @@
     const [ex, ey] = worldToScreen(joints[24], joints[25]);
     ctx.save();
     ctx.setLineDash([4, 4]);
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.35)";
+    ctx.strokeStyle = p.signal;
     ctx.beginPath(); ctx.moveTo(ex, ey); ctx.lineTo(tx, ty); ctx.stroke();
     ctx.restore();
 
-    // Bones (smoked glass + slate-cyan highlight)
-    ctx.lineCap = "round";
+    // Tapered links. Orient the front edge and the recessed channel
+    // with the actual bone to avoid sliding highlights as the rig moves.
     for (let i = 0; i < 6; i++) {
       const [x0, y0] = worldToScreen(joints[i * 4], joints[i * 4 + 1]);
       const [x1, y1] = worldToScreen(joints[(i + 1) * 4], joints[(i + 1) * 4 + 1]);
-      const thick = 16 - i * 1.4;
-      ctx.strokeStyle = "rgba(6, 12, 20, 0.85)";
-      ctx.lineWidth = thick + 4;
-      ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
-
-      const bg = ctx.createLinearGradient(x0, y0, x1, y1);
-      bg.addColorStop(0, "#243b4d");
-      bg.addColorStop(0.5, "#3c99b8");
-      bg.addColorStop(1, "#6bcce8");
-      ctx.strokeStyle = bg;
-      ctx.lineWidth = thick;
-      ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
-
-      ctx.strokeStyle = "rgba(220, 248, 255, 0.35)";
-      ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+      const length = Math.hypot(x1 - x0, y1 - y0);
+      const half = Math.min(12 - i, length * .27);
+      if (half < 1) continue;
+      ctx.save();
+      ctx.translate(x0, y0);
+      ctx.rotate(Math.atan2(y1 - y0, x1 - x0));
+      const metal = ctx.createLinearGradient(0, -half, 0, half);
+      metal.addColorStop(0, p.ink);
+      metal.addColorStop(.15, p.muted);
+      metal.addColorStop(.7, p.edge);
+      metal.addColorStop(1, p.rule);
+      ctx.beginPath();
+      ctx.moveTo(0, -half);
+      ctx.lineTo(length, -half * .72);
+      ctx.lineTo(length, half * .72);
+      ctx.lineTo(0, half);
+      ctx.closePath();
+      ctx.strokeStyle = p.bed;
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      ctx.fillStyle = metal;
+      ctx.fill();
+      ctx.fillStyle = p.raised;
+      ctx.fillRect(half, -2, length - 2 * half, 4);
+      ctx.restore();
     }
 
     // Joint rivets
     for (let i = 0; i < 7; i++) {
       const [jx, jy] = worldToScreen(joints[i * 4], joints[i * 4 + 1]);
-      const rad = i === 0 ? 10 : (i === 5 ? 11 : 6.5 - i * 0.25);
+      const rad = i === 0 ? 12 : (i === 5 ? 8 : 8.5 - i * .5);
       ctx.beginPath(); ctx.arc(jx, jy, rad, 0, Math.PI * 2);
-      ctx.fillStyle = i === 0 ? "#182838" : "#0e1926";
+      ctx.fillStyle = p.face;
       ctx.fill();
       ctx.lineWidth = 2;
-      ctx.strokeStyle = i === 5 ? "#5ec79d" : "#52b2cf";
+      ctx.strokeStyle = i === 5 ? p.signal : p.secondary;
       ctx.stroke();
       ctx.beginPath(); ctx.arc(jx, jy, rad * 0.38, 0, Math.PI * 2);
-      ctx.fillStyle = "#d9f6ff";
+      ctx.fillStyle = p.edge;
       ctx.fill();
     }
 
-    // Draggable target orb
-    const orbG = ctx.createRadialGradient(tx, ty, 2, tx, ty, 34);
-    orbG.addColorStop(0, "rgba(110, 218, 245, 0.65)");
-    orbG.addColorStop(0.45, "rgba(60, 153, 184, 0.20)");
-    orbG.addColorStop(1, "rgba(60, 153, 184, 0)");
-    ctx.fillStyle = orbG;
-    ctx.beginPath(); ctx.arc(tx, ty, 34, 0, Math.PI * 2); ctx.fill();
-
-    ctx.beginPath(); ctx.arc(tx, ty, 11, 0, Math.PI * 2);
-    ctx.fillStyle = "rgba(82, 178, 207, 0.28)";
-    ctx.fill();
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = "#8ce2f7";
+    // Reach target
+    ctx.save();
+    ctx.strokeStyle = p.signal;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(tx, ty, 13, 0, Math.PI * 2);
     ctx.stroke();
-    ctx.beginPath(); ctx.arc(tx, ty, 3.5, 0, Math.PI * 2);
-    ctx.fillStyle = "#eefcff";
-    ctx.fill();
+    ctx.translate(tx, ty);
+    ctx.fillStyle = p.signal;
+    for (let i = 0; i < 4; i++) {
+      ctx.fillRect(8, -1, 13, 2);
+      ctx.rotate(Math.PI / 2);
+    }
+    ctx.fillRect(-2, -2, 4, 4);
+    ctx.restore();
   }
 
   function renderSynth() {
@@ -535,21 +538,25 @@
     const topH = (H - pad * 3) * 0.48;
     const botY = pad * 2 + topH;
     const botH = (H - pad * 3) * 0.52;
+    function panel(y, height) {
+      ctx.beginPath();
+      StudioUI.panelPath(ctx, pad, y, w, height, 8);
+      ctx.fillStyle = p.face;
+      ctx.fill();
+      ctx.strokeStyle = p.rule;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
 
-    // Upper card: Waveform oscilloscope
-    ctx.fillStyle = "rgba(6, 10, 16, 0.72)";
-    ctx.strokeStyle = "rgba(168, 214, 232, 0.14)";
-    ctx.lineWidth = 1;
-    ctx.fillRect(pad, pad, w, topH);
-    ctx.strokeRect(pad, pad, w, topH);
+    panel(pad, topH);
 
     const midY = pad + topH * 0.5;
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.16)";
+    ctx.strokeStyle = p.rule;
     ctx.beginPath(); ctx.moveTo(pad, midY); ctx.lineTo(pad + w, midY); ctx.stroke();
 
-    ctx.font = "600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "#7693a6";
-    ctx.fillText(`POLYBLEP + SVF OSCILLOSCOPE  ·  ${WAVES[Math.round(t[TEL.SWAVE])].toUpperCase()}  ·  ${Math.round(t[TEL.SFREQ])} Hz`, pad + 12, pad + 18);
+    ctx.font = '600 14px "IBM Plex Sans Condensed", sans-serif';
+    ctx.fillStyle = p.ink;
+    ctx.fillText(`POLYBLEP + SVF OSCILLOSCOPE  ·  ${WAVES[Math.round(t[TEL.SWAVE])].toUpperCase()}  ·  ${Math.round(t[TEL.SFREQ])} Hz`, pad + 12, pad + 22, w - 24);
 
     ctx.beginPath();
     for (let i = 0; i < 128; i++) {
@@ -557,23 +564,13 @@
       const py = midY - wave[i] * (topH * 0.39);
       if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
     }
-    ctx.strokeStyle = "#52b2cf";
-    ctx.lineWidth = 2.6;
+    ctx.strokeStyle = p.signal;
+    ctx.lineWidth = 1.6;
     ctx.stroke();
 
-    // Soft glow under stroke
-    ctx.strokeStyle = "rgba(160, 234, 252, 0.55)";
-    ctx.lineWidth = 1.0;
-    ctx.stroke();
-
-    // Lower card: FFT magnitude spectrum
-    ctx.fillStyle = "rgba(6, 10, 16, 0.72)";
-    ctx.strokeStyle = "rgba(168, 214, 232, 0.14)";
-    ctx.fillRect(pad, botY, w, botH);
-    ctx.strokeRect(pad, botY, w, botH);
-
-    ctx.fillStyle = "#7693a6";
-    ctx.fillText(`RADIX-2 FFT SPECTRUM (128-PT HANN)  ·  PEAK BIN #${Math.round(t[TEL.SPEAK])}  ·  RMS ${t[TEL.SRMS].toFixed(3)}`, pad + 12, botY + 18);
+    panel(botY, botH);
+    ctx.fillStyle = p.ink;
+    ctx.fillText(`FFT 128  ·  PEAK #${Math.round(t[TEL.SPEAK])}  ·  RMS ${t[TEL.SRMS].toFixed(3)}`, pad + 12, botY + 22, w - 24);
 
     const plotX = pad + 12;
     const plotY = botY + 28;
@@ -587,15 +584,7 @@
       const bh = m * plotH;
       const bx = plotX + b * barW + 1;
       const by = plotY + plotH - bh;
-      const g = ctx.createLinearGradient(0, by, 0, plotY + plotH);
-      if (b === peakBin) {
-        g.addColorStop(0, "#7de3bf");
-        g.addColorStop(1, "rgba(60, 153, 184, 0.25)");
-      } else {
-        g.addColorStop(0, "#66cae6");
-        g.addColorStop(1, "rgba(32, 78, 98, 0.22)");
-      }
-      ctx.fillStyle = g;
+      ctx.fillStyle = b === peakBin ? p.signal : p.secondary;
       ctx.fillRect(bx, by, Math.max(2, barW - 2.2), bh);
     }
 
@@ -604,10 +593,11 @@
     const cutX = plotX + cutNorm * plotW;
     ctx.save();
     ctx.setLineDash([4, 4]);
-    ctx.strokeStyle = "rgba(217, 155, 82, 0.85)";
+    ctx.strokeStyle = p.warn;
     ctx.lineWidth = 1.5;
     ctx.beginPath(); ctx.moveTo(cutX, plotY); ctx.lineTo(cutX, plotY + plotH); ctx.stroke();
-    ctx.fillStyle = "#d99b52";
+    ctx.fillStyle = p.warn;
+    ctx.font = "10px JetBrains Mono, monospace";
     ctx.fillText(`CUTOFF ${Math.round(t[TEL.SCUTOFF])}Hz`, Math.min(plotX + plotW - 110, Math.max(plotX, cutX + 5)), plotY + 12);
     ctx.restore();
   }
@@ -624,7 +614,7 @@
     const cy = H * 0.52;
 
     // Subtle ground ellipse for 3D grounding
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.14)";
+    ctx.strokeStyle = p.rule;
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.ellipse(cx, cy + 0.62 * scale, 0.62 * scale, 0.12 * scale, 0, 0, Math.PI * 2);
@@ -649,7 +639,7 @@
       const depth = kind ? dk - 16 : dk;
       const fog = Math.max(0.28, Math.min(1.0, 1.35 - zavg * 0.28));
 
-      let color = "#52b2cf";
+      let color;
       let lw = Math.max(1.1, 6.2 - depth * 1.15);
       if (preset === 0) {
         color = kind ? `rgba(88, 198, 168, ${fog.toFixed(2)})` : `rgba(116, 134, 152, ${fog.toFixed(2)})`;
@@ -703,6 +693,7 @@
     $("btn-reset").addEventListener("click", () => {
       stopAudio();
       wasm.init_studio(29001);
+      pauseForReducedMotion();
       syncDom();
     });
 
@@ -803,7 +794,15 @@
     requestAnimationFrame(frame);
   }
 
+  function pauseForReducedMotion() {
+    if (wasm && StudioUI.reduced) {
+      wasm.set_running(0);
+      syncDom();
+    }
+  }
+
   async function boot() {
+    await StudioUI.loadFonts();
     resize();
     bindEvents();
     try {
@@ -822,6 +821,8 @@
       $("b-imports").textContent = String(importCount);
       $("b-bytes").textContent = `${(wasmBytes / 1024).toFixed(1)} KB`;
       $("b-exports").textContent = String(exportCount);
+      pauseForReducedMotion();
+      window.addEventListener("studio-motion", pauseForReducedMotion);
       syncDom();
       requestAnimationFrame(frame);
     } catch (err) {

@@ -20,7 +20,7 @@ struct OpticsUniforms {
     popover_state: vec4<f32>,  // open_spring (0..1), morph_tilt, corner_r_norm, reduced_motion
     accent_rgba: vec4<f32>,    // r, g, b, glow_intensity
     btn_extra: vec4<f32>,      // ior_override, disp_boost, ring_angle, enabled
-    reserved: vec4<f32>,       // pixel_scale, frame_idx, debug_mode, checksum_tag
+    reserved: vec4<f32>,       // pixel_scale, frame_idx, edge (0 round, 1 square, 2 chamfer) + 4 industrial, checksum_tag
 };
 
 @group(0) @binding(0) var<uniform> u: OpticsUniforms;
@@ -35,6 +35,15 @@ const TAU: f32 = 6.28318530718;
 
 // Exact C2 superellipse squircle (n=4 algebraic fast path + smooth r blend, zero pow()).
 fn sd_squircle(p: vec2<f32>, b: vec2<f32>, r_in: f32, n_exp: f32) -> f32 {
+    let style = u.reserved.z;
+    let edge = select(style, style - 4.0, style >= 4.0);
+    if (edge == 1.0 || edge == 2.0) {
+        let q_box = abs(p) - b;
+        let box = length(max(q_box, vec2<f32>(0.0))) + min(max(q_box.x, q_box.y), 0.0);
+        let cut = min(min(b.x, b.y) * 0.38, 12.0 * u.viewport.y / 720.0);
+        let diagonal = (abs(p.x - p.y) - (b.x + b.y - cut)) * 0.70710678;
+        return select(box, max(box, diagonal), edge == 2.0);
+    }
     let r = min(r_in, min(b.x, b.y) * 0.98);
     let inner = max(b - vec2<f32>(r, r), vec2<f32>(0.0, 0.0));
     let q = abs(p) - inner;
@@ -84,6 +93,33 @@ fn hash21(p: vec2<f32>) -> f32 {
     return fract(sin(h) * 43758.5453123);
 }
 
+// A backlit calibration grid gives the lens fine, high-contrast details
+// to bend. Keep the axis, rulings and diagonal band in optical space.
+fn calibration_plate(px: vec2<f32>, res: vec2<f32>, mode: f32) -> vec3<f32> {
+    let scale = max(min(res.x, res.y) / 720.0, 0.5);
+    let xy = (px - 0.5 * res) / scale;
+    let ink = vec3<f32>(0.62, 0.67, 0.68);
+    let graphite = vec3<f32>(0.0055, 0.0069, 0.0084);
+    let minor = abs(fract(xy / 24.0 + 0.5) - 0.5) * 24.0;
+    let major = abs(fract(xy / 120.0 + 0.5) - 0.5) * 120.0;
+    let fine = 1.0 - smoothstep(0.1, 0.85, min(minor.x, minor.y));
+    let rule = 1.0 - smoothstep(0.25, 1.25, min(major.x, major.y));
+    let marks = 1.0 - smoothstep(4.0, 5.0, max(major.x, major.y));
+    let signal = mix(vec3<f32>(0.96, 0.115, 0.025), vec3<f32>(0.08, 0.48, 0.72), mode);
+    var plate = graphite + ink * (0.009 * fine + 0.026 * rule + 0.13 * marks * rule);
+
+    // Refraction test: one oblique bundle plus a fine index scale.
+    let x = xy.x + xy.y * 0.72;
+    let band = abs(fract((x + 88.0) / 478.0) - 0.5) * 478.0;
+    let strip = 1.0 - smoothstep(6.0, 7.2, band);
+    let lead = 1.0 - smoothstep(1.0, 2.0, abs(band - 12.0));
+    let ticks = 1.0 - smoothstep(0.25, 1.25, abs(fract(x / 12.0) - 0.5) * 12.0);
+    plate += ink * (strip * 0.075 + lead * 0.12);
+    plate += signal * (1.0 - smoothstep(1.0, 2.0, abs(xy.y - 10.0)));
+    plate += ink * ticks * (1.0 - smoothstep(7.0, 8.0, abs(xy.y - 22.0))) * 0.28;
+    return plate;
+}
+
 fn sample_backdrop(px: vec2<f32>) -> vec3<f32> {
     let res = max(u.viewport.xy, vec2<f32>(1.0, 1.0));
     let uv = px / res;
@@ -91,6 +127,9 @@ fn sample_backdrop(px: vec2<f32>) -> vec3<f32> {
     let p_norm = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);
     let t = u.viewport.z;
     let mode = u.optics1.w;
+    if (u.reserved.z >= 4.0) {
+        return calibration_plate(px, res, mode);
+    }
 
     // 1. Coastal Dusk + Deep Architectural Basin Horizon
     let horizon_y = 0.54 + 0.015 * sin(uv.x * 5.0 + t * 0.35);
@@ -237,6 +276,7 @@ fn eval_glass_squircle(
     let res = max(u.viewport.xy, vec2<f32>(1.0, 1.0));
     let scale = max(min(res.x, res.y) / 720.0, 0.5);
     let local = px - center;
+    let industrial = u.reserved.z >= 4.0;
     let pad = 64.0 * scale;
     if (abs(local.x) > half_ext.x + pad || abs(local.y) > half_ext.y + pad) {
         return base_bg;
@@ -263,7 +303,7 @@ fn eval_glass_squircle(
             let away_light = clamp(dot(grad_out, -normalize(to_light_2d + vec2<f32>(1e-4, 1e-4))), 0.0, 1.0);
             let caustic_falloff = exp(-d / (18.0 * scale)) * away_light * away_light * u.light_vec.w;
             let caustic_rgb = mix(vec3<f32>(0.55, 0.88, 1.0), accent, 0.45);
-            out_col += caustic_rgb * caustic_falloff * 0.36;
+            out_col += caustic_rgb * caustic_falloff * select(0.36, 0.012, industrial);
         }
 
         if (d > 1.8 * scale) {
@@ -272,7 +312,7 @@ fn eval_glass_squircle(
     }
 
     // 2. Interior Curved-Edge Dome / Bevel Profile
-    let bevel_w = clamp(bevel_w_in * scale, 6.0 * scale, min(half_ext.x, half_ext.y) * 0.95);
+    let bevel_w = clamp(bevel_w_in * scale * select(1.0, 0.44, industrial), 6.0 * scale, min(half_ext.x, half_ext.y) * 0.95);
     let depth_in = max(-d, 0.0);
     let t_bevel = clamp(depth_in / bevel_w, 0.0, 1.0);
 
@@ -332,6 +372,11 @@ fn eval_glass_squircle(
     let glass_body = mix(refr_col * (1.03 + 0.08 * accent_amt), tint.rgb, clamp(tint.a * (0.65 + 0.35 * h_dome), 0.0, 0.55));
     var col = glass_body + accent * (accent_amt * (0.08 + 0.16 * rim_band));
 
+    if (industrial) {
+        col = mix(refr_col, vec3<f32>(0.016, 0.019, 0.021), 0.34 + 0.32 * tint.a);
+        col += accent * accent_amt * (0.01 + rim_band * 0.08);
+    }
+
     // 5. Schlick Fresnel Grazing Reflection + Environment Sky Reflection
     let V_up = vec3<f32>(0.0, 0.0, 1.0);
     let ndotv = clamp(dot(N, V_up), 0.0, 1.0);
@@ -341,7 +386,7 @@ fn eval_glass_squircle(
 
     let refl_dir = reflect(-V_up, N);
     let env_sky = mix(vec3<f32>(0.32, 0.58, 0.92), vec3<f32>(1.00, 0.92, 0.84), clamp(0.5 - refl_dir.y * 0.7, 0.0, 1.0));
-    col = mix(col, env_sky * 1.15, clamp(fresnel * 0.78, 0.0, 0.82));
+    col = mix(col, env_sky * select(1.15, 0.16, industrial), clamp(fresnel * 0.78, 0.0, 0.82));
 
     // 6. Directional Pointer-Light Specular + Crisp Double-Bevel Rim Glints
     let H = normalize(light_dir + V_up);
@@ -349,16 +394,16 @@ fn eval_glass_squircle(
     let spec_broad = pow(ndoth, 28.0) * 0.35;
     let spec_tight = pow(ndoth, 160.0) * 1.35;
     let spec_col = vec3<f32>(1.00, 0.98, 0.95) * (spec_broad + spec_tight) * u.optics1.z;
-    col += spec_col * (0.28 + 0.92 * rim_band);
+    col += spec_col * select(0.28 + 0.92 * rim_band, 0.009 + 0.32 * rim_band, industrial);
 
     // Crisp razor-thin outer Fresnel lip + secondary inner total-internal-reflection rim
-    let outer_lip = exp(-pow(depth_in / (2.1 * scale), 2.0));
+    let outer_lip = exp(-pow(depth_in / (select(2.1, 1.05, industrial) * scale), 2.0));
     let inner_lip = exp(-pow((depth_in - bevel_w * 0.58) / (3.2 * scale), 2.0)) * 0.42;
     let rim_align = 0.48 + 0.52 * clamp(dot(n2, normalize(light_dir.xy + vec2<f32>(1e-4, 1e-4))), -0.2, 1.0);
     let rim_opp = 0.25 + 0.75 * clamp(dot(-n2, normalize(light_dir.xy + vec2<f32>(1e-4, 1e-4))), 0.0, 1.0);
     // Chromatic rim glint: warm-cyan top-lit edge, cool-violet internal counter-edge
     col += vec3<f32>(0.96, 0.99, 1.00) * outer_lip * rim_align * (0.58 * u.optics1.z);
-    col += mix(vec3<f32>(0.52, 0.86, 1.00), accent, 0.5) * inner_lip * rim_opp * 0.48;
+    col += mix(vec3<f32>(0.52, 0.86, 1.00), accent, 0.5) * inner_lip * rim_opp * select(0.48, 0.075, industrial);
 
     // Smooth analytic AA coverage at d in [-1.2*scale .. +1.2*scale]
     let cov = smoothstep(1.25 * scale, -1.25 * scale, d);
@@ -398,8 +443,9 @@ fn eval_optics(px: vec2<f32>) -> vec4<f32> {
     let bevel_w = u.optics0.z;
     let bevel_depth = u.optics0.w;
     let frost = u.optics1.y;
-    let accent = u.accent_rgba.rgb;
+    let accent = select(u.accent_rgba.rgb, pow(u.accent_rgba.rgb, vec3<f32>(2.2)), u.reserved.z >= 4.0);
     let accent_i = u.accent_rgba.a;
+    let industrial = u.reserved.z >= 4.0;
 
     var col = sample_backdrop(px);
 
@@ -429,22 +475,31 @@ fn eval_optics(px: vec2<f32>) -> vec4<f32> {
         let gp = pop_local - gauge_c;
         let gr = length(gp);
         let gauge_rad = pop_ext.y * 0.56;
-        let ring_track = exp(-pow((gr - gauge_rad) / (3.0 * scale), 2.0));
+        let ring_track = exp(-pow(abs(gr - gauge_rad) / (select(3.0, 1.2, industrial) * scale), 2.0));
         let ang = atan2(gp.y, gp.x);
         let fill_span = clamp((ior - 1.0) / 1.0, 0.08, 0.98) * TAU - PI;
         let arc_on = smoothstep(0.06, -0.04, ang - fill_span);
-        col += vec3<f32>(0.90, 0.96, 1.00) * ring_track * 0.22 * inner_mask;
-        col += mix(accent, vec3<f32>(1.00, 0.84, 0.42), 0.35) * ring_track * arc_on * 0.85 * inner_mask;
+        let arc = select(mix(accent, vec3<f32>(1.00, 0.84, 0.42), 0.35), accent, industrial);
+        col += vec3<f32>(0.90, 0.96, 1.00) * ring_track * select(0.22, 0.07, industrial) * inner_mask;
+        col += arc * ring_track * arc_on * 0.85 * inner_mask;
+        if (industrial) {
+            let radial = abs(gr - gauge_rad - 9.0 * scale);
+            let tick = abs(fract(ang * 60.0 / TAU + 0.5) - 0.5);
+            let ruled = (1.0 - smoothstep(0.03, 0.14, tick)) * (1.0 - smoothstep(2.5, 3.5, radial));
+            let needle = sd_segment(gp, vec2<f32>(0.0), vec2<f32>(cos(fill_span), sin(fill_span)) * gauge_rad * 0.82);
+            col += vec3<f32>(0.58) * ruled * inner_mask;
+            col += accent * (1.0 - smoothstep(0.35, 1.7, needle / scale)) * inner_mask;
+        }
 
         // Inner lens specular iris dot inside gauge
         let dot_ang = u.btn_extra.z + t * 0.65;
         let dot_p = gauge_c + vec2<f32>(cos(dot_ang), sin(dot_ang)) * (gauge_rad * 0.62);
         let d_dot = length(pop_local - dot_p);
-        col += vec3<f32>(1.00, 0.95, 0.85) * exp(-d_dot / (5.5 * scale)) * 0.72 * inner_mask;
+        col += vec3<f32>(1.00, 0.95, 0.85) * exp(-d_dot / (5.5 * scale)) * select(0.72, 0.0, industrial) * inner_mask;
 
         // Chromatic Snell spectrum readout bars on right side of popover card
-        let bar_area_c = vec2<f32>(pop_ext.x * 0.20, -pop_ext.y * 0.14);
-        let bar_ext = vec2<f32>(pop_ext.x * 0.56, pop_ext.y * 0.11);
+        let bar_area_c = vec2<f32>(pop_ext.x * select(0.20, 0.32, industrial), -pop_ext.y * 0.14);
+        let bar_ext = vec2<f32>(pop_ext.x * select(0.56, 0.48, industrial), pop_ext.y * select(0.11, 0.085, industrial));
         let bp = pop_local - bar_area_c;
         let d_bar = sd_squircle(bp, bar_ext, bar_ext.y * 0.9, 2.6);
         if (d_bar < 2.0 * scale) {
@@ -454,19 +509,21 @@ fn eval_optics(px: vec2<f32>) -> vec4<f32> {
             let spec_r = clamp(1.5 - abs(bx * 4.0 - 0.6), 0.0, 1.0) + clamp(bx * 2.5 - 1.8, 0.0, 0.65);
             let spec_g = clamp(1.4 - abs(bx * 4.0 - 1.8), 0.0, 1.0);
             let spec_b = clamp(1.5 - abs(bx * 4.0 - 3.2), 0.0, 1.0);
-            let spec_rgb = vec3<f32>(spec_r, spec_g, spec_b);
+            let spec_rgb = select(vec3<f32>(spec_r, spec_g, spec_b), mix(vec3<f32>(0.14, 0.18, 0.19), vec3<f32>(0.83, 0.86, 0.83), bx), industrial);
             let fill_x = smoothstep(clamp(disp * 12.0 + 0.18, 0.15, 0.98), clamp(disp * 12.0 + 0.12, 0.10, 0.92), bx);
-            col = mix(col, mix(col * 0.65, spec_rgb * 1.15, 0.25 + 0.75 * fill_x), bcov * 0.65 * inner_mask);
+            let division = smoothstep(0.04, 0.16, abs(fract(bx * 26.0) - 0.5));
+            let meter = select(bcov, bcov * division, industrial);
+            col = mix(col, mix(col * 0.65, spec_rgb * 1.15, 0.25 + 0.75 * fill_x), meter * 0.65 * inner_mask);
         }
 
         // Secondary etched precision waveform meter below spectrum bar
-        let wave_c = vec2<f32>(pop_ext.x * 0.20, pop_ext.y * 0.30);
+        let wave_c = vec2<f32>(bar_area_c.x, pop_ext.y * 0.30);
         let wp = pop_local - wave_c;
         if (abs(wp.x) < bar_ext.x && abs(wp.y) < pop_ext.y * 0.26) {
             let wx = wp.x / max(bar_ext.x, 1.0);
             let wy = sin(wx * 9.0 + t * 2.2 + pop_tilt * 3.0) * (pop_ext.y * 0.14) * cos(wx * 1.4);
             let w_dist = abs(wp.y - wy);
-            let w_glow = exp(-w_dist / (2.4 * scale));
+            let w_glow = select(exp(-w_dist / (2.4 * scale)), 1.0 - smoothstep(0.25, 2.1, w_dist / scale), industrial);
             col += mix(vec3<f32>(0.42, 0.94, 1.00), accent, 0.4) * w_glow * 0.78 * inner_mask;
         }
     }
@@ -503,12 +560,12 @@ fn eval_optics(px: vec2<f32>) -> vec4<f32> {
         let icon_c = vec2<f32>(-btn_ext.x * 0.44, 0.0);
         let d_ring = abs(length(bp_loc - icon_c) - icon_r);
         let pulse = 0.72 + 0.28 * sin(u.button_state.z * TAU);
-        col += vec3<f32>(0.94, 0.99, 1.00) * exp(-d_ring / (2.0 * scale)) * (0.78 * pulse);
+        col += vec3<f32>(0.94, 0.99, 1.00) * exp(-d_ring / (select(2.0, .75, industrial) * scale)) * (0.78 * pulse);
         // Three precision pill bars suggesting action label
         let b1 = sd_segment(bp_loc, vec2<f32>(-btn_ext.x * 0.14, -btn_ext.y * 0.16), vec2<f32>(btn_ext.x * 0.58, -btn_ext.y * 0.16));
         let b2 = sd_segment(bp_loc, vec2<f32>(-btn_ext.x * 0.14,  btn_ext.y * 0.18), vec2<f32>(btn_ext.x * 0.34,  btn_ext.y * 0.18));
-        col += vec3<f32>(0.95, 0.98, 1.00) * exp(-b1 / (2.4 * scale)) * 0.72;
-        col += mix(vec3<f32>(0.72, 0.92, 1.00), accent, 0.5) * exp(-b2 / (2.2 * scale)) * 0.58;
+        col += vec3<f32>(0.95, 0.98, 1.00) * exp(-b1 / (select(2.4, .85, industrial) * scale)) * 0.72;
+        col += mix(vec3<f32>(0.72, 0.92, 1.00), accent, 0.5) * exp(-b2 / (select(2.2, .7, industrial) * scale)) * 0.58;
     }
 
     // -----------------------------------------------------------------------
@@ -535,12 +592,12 @@ fn eval_optics(px: vec2<f32>) -> vec4<f32> {
     if (d_track < -1.0 * scale) {
         let fill_cov = smoothstep(knob_x + 4.0 * scale, knob_x - 8.0 * scale, px.x);
         let fill_grad = mix(accent, vec3<f32>(0.98, 0.84, 0.44), clamp((px.x - (sl_c.x - sl_ext.x)) / max(2.0 * sl_ext.x, 1.0), 0.0, 1.0));
-        col += fill_grad * fill_cov * 0.42;
+        col += select(fill_grad * 0.42, accent * 0.33, industrial) * fill_cov;
 
         // Fine vertical calibration ticks along the track (visibly magnified by the thumb!)
         let tick_u = fract((sl_loc.x + sl_ext.x) / (18.0 * scale));
         let tick_m = smoothstep(0.14, 0.03, abs(tick_u - 0.5));
-        col += vec3<f32>(0.92, 0.97, 1.00) * tick_m * 0.22;
+        col += vec3<f32>(0.92, 0.97, 1.00) * tick_m * select(0.22, 0.06, industrial);
     }
 
     // Velocity-stretched elastic liquid-glass magnifying lens thumb!
@@ -587,7 +644,9 @@ fn eval_optics(px: vec2<f32>) -> vec4<f32> {
             let d_pip = length(seg_loc - vec2<f32>(pip_x, 0.0));
             let is_sel = exp(-pow(seg_idx - f32(j), 2.0) * 6.0);
             let pip_col = mix(vec3<f32>(0.70, 0.84, 0.98), vec3<f32>(1.00, 0.96, 0.82), is_sel);
-            col += pip_col * exp(-d_pip / ((3.8 + 2.4 * is_sel) * scale)) * (0.35 + 0.58 * is_sel);
+            if (!industrial) {
+                col += pip_col * exp(-d_pip / ((3.8 + 2.4 * is_sel) * scale)) * (0.35 + 0.58 * is_sel);
+            }
         }
     }
 
@@ -603,10 +662,17 @@ fn eval_optics(px: vec2<f32>) -> vec4<f32> {
         vec4<f32>(0.94, 0.98, 1.00, 0.10), accent, accent_i * 0.72, col
     );
 
+    if (industrial && d_seg_rail < -3.0 * scale) {
+        let sector = fract((seg_loc.x + seg_ext.x) / seg_w);
+        let index_d = abs(sector - 0.5) * seg_w;
+        let stroke = (1.0 - smoothstep(12.0, 13.5, index_d / scale)) * (1.0 - smoothstep(1.0, 2.0, abs(seg_loc.y) / scale));
+        let blend_x = 1.0 - smoothstep(0.34, 0.52, abs(px.x - pill_cx) / seg_w);
+        col += mix(vec3<f32>(0.21), accent, blend_x) * stroke;
+    }
     // Subtle pointer-light beacon halo (shows live light source vector!)
     let ptr_px = u.light_vec.xy * res;
     let d_ptr = length(px - ptr_px);
-    col += vec3<f32>(1.00, 0.92, 0.76) * exp(-d_ptr / (16.0 * scale)) * 0.34;
+    col += vec3<f32>(1.00, 0.92, 0.76) * exp(-d_ptr / (16.0 * scale)) * select(0.34, 0.02, industrial);
     col += vec3<f32>(1.00, 0.99, 0.96) * smoothstep(3.5 * scale, 1.0 * scale, d_ptr) * 0.65;
 
     // -----------------------------------------------------------------------

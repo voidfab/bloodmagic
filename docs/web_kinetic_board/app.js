@@ -797,6 +797,7 @@ class Canvas2DFallbackRenderer {
 }
 
 async function boot() {
+  await StudioUI.loadFonts();
   const canvas = document.getElementById("board-canvas");
   const badgeEl = document.getElementById("status-badge");
   const telemetryEl = document.getElementById("telemetry-readout");
@@ -872,9 +873,12 @@ async function boot() {
     }
   }
 
+  let resolveMessage = false;
   function triggerMode(modeId) {
     audio.triggerKeycap(modeId === 2 ? 0.85 : 1.02 + modeId * 0.04);
     wasm.trigger_mode(modeId);
+    resolveMessage = true;
+    requestTick();
     if (modeId < 3) syncModeUi(modeId, modeId === 2);
   }
 
@@ -885,6 +889,7 @@ async function boot() {
   sealBtn?.addEventListener("click", () => {
     audio.triggerKeycap(0.78);
     const armed = (wasm.toggle_seal_gate() >>> 0) === 1;
+    resolveMessage = true;
     syncModeUi(armed ? 2 : 0, armed);
   });
 
@@ -912,6 +917,8 @@ async function boot() {
     }
     const colorId = parseInt(colorSelect?.value || "1", 10) || 0;
     wasm.set_custom_text(len, colorId);
+    resolveMessage = true;
+    requestTick();
     audio.triggerKeycap(1.06);
     syncModeUi(-1, false);
   }
@@ -965,12 +972,21 @@ async function boot() {
   let fpsFrames = 0;
   let badgeTick = 0;
 
-  function frame(now) {
-    const dtMs = Math.min(Math.max(now - lastTs, 1.0), 40.0);
+  function frame(now, paused, advance) {
+    const dtMs = paused ? (advance ? 1000 / 60 : 0) : Math.min(Math.max(now - lastTs, 1.0), 40.0);
     lastTs = now;
 
-    // 1. Step real Blood WASM physics engine
-    const impacts = wasm.step_board(dtMs) >>> 0;
+    // Resolve the full message offscreen while paused. A drum may wait for
+    // earlier rows, so allow the cascade to start before testing for idle.
+    if (resolveMessage && paused) {
+      const telemetry = new Float32Array(wasm.memory.buffer, telemPtr, 32);
+      for (let i = 0; i < 320; i++) {
+        wasm.step_board(32);
+        if (i > 45 && telemetry[2] === 0) break;
+      }
+    }
+    resolveMessage = false;
+    const impacts = advance ? wasm.step_board(dtMs) >>> 0 : 0;
 
     // 2. Zero-copy typed array views directly over Blood WASM linear memory
     const buf = wasm.memory.buffer;
@@ -990,7 +1006,7 @@ async function boot() {
           audio.triggerClack(pan, pitch, gain, (s / spawns) * 0.013);
         }
       }
-      if (telemF32[13] > 0.5) audio.triggerRelayTick();
+      if (advance && telemF32[13] > 0.5) audio.triggerRelayTick();
       audio.updateAtmosphere(telemF32[3], telemF32[14] > 0.5);
     }
 
@@ -999,36 +1015,38 @@ async function boot() {
     state.alertMix = telemF32[3];
     state.warmth = telemF32[11];
     state.vfdFlicker = telemF32[10];
-    state.lightX += (state.targetLightX - state.lightX) * 0.12;
-    state.lightY += (state.targetLightY - state.lightY) * 0.12;
+    const lamp = paused ? (advance ? 1 : 0) : 1 - Math.exp(-dtMs * 0.008);
+    state.lightX += (state.targetLightX - state.lightX) * lamp;
+    state.lightY += (state.targetLightY - state.lightY) * lamp;
 
     renderer.render(cellsF32, vfdU32, nixieF32, state);
 
     // 5. Update FPS & live Blood telemetry badge
-    fpsAccum += dtMs;
-    fpsFrames += 1;
+    if (!paused) {
+      fpsAccum += dtMs;
+      fpsFrames++;
+    }
     if (fpsAccum >= 400) {
       state.fps = Math.round((fpsFrames * 1000) / fpsAccum);
       fpsAccum = 0;
       fpsFrames = 0;
     }
     badgeTick = (badgeTick + 1) % 6;
-    if (badgeTick === 0) {
+    if (paused || badgeTick === 0) {
       const activeFlips = Math.round(telemF32[2]);
       const totalClacks = Math.round(telemF32[9]);
       const depthVal = (Math.round(telemF32[8]) / 10).toFixed(1).padStart(6, "0");
       if (badgeEl) {
-        badgeEl.textContent = `BLOOD WASM (${wasmKB} KB) · ${renderer.backendName} · ${state.fps} FPS`;
+        badgeEl.textContent = `BLOOD WASM (${wasmKB} KB) · ${renderer.backendName} · ${paused ? "PAUSED" : state.fps + " FPS"}`;
       }
       if (telemetryEl) {
         telemetryEl.textContent = `DRUMS: ${cellCount} · ACTIVE: ${String(activeFlips).padStart(3, "0")} · CLACKS: ${totalClacks} · DEPTH: ${depthVal}M`;
       }
     }
-
-    requestAnimationFrame(frame);
   }
 
-  requestAnimationFrame(frame);
+  const requestTick = StudioUI.simulation(canvas, document.getElementById("btn-play"),
+    document.getElementById("btn-step"), frame);
 }
 
 boot().catch((err) => {

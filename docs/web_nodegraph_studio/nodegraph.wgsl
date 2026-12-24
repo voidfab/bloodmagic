@@ -30,7 +30,7 @@ struct Uniforms {
     wire_p3x: f32,
     wire_p3y: f32,
     wire_ptype: f32,
-    pad0: f32,
+    reduced: f32,
 
     marquee_active: f32,
     marquee_x0: f32,
@@ -38,7 +38,7 @@ struct Uniforms {
     marquee_x1: f32,
 
     marquee_y1: f32,
-    pad1: f32,
+    edge_style: f32,
     pad2: f32,
     pad3: f32,
 
@@ -77,12 +77,35 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
+// Post-industrial graphite and fine rules mirror the native component.
+const BED = vec3<f32>(0.020, 0.024, 0.027);
+const FACE = vec3<f32>(0.055, 0.063, 0.071);
+const RULE = vec3<f32>(0.188, 0.208, 0.224);
+const INK = vec3<f32>(0.953, 0.949, 0.922);
+const SIGNAL = vec3<f32>(1.0, 0.443, 0.239);
+
 fn sd_rbox(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
     let q = abs(p) - b + vec2<f32>(r);
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
 
+fn panel(p: vec2<f32>, half_sz: vec2<f32>, radius: f32) -> f32 {
+    if (u.edge_style > 1.5) { return sd_rbox(p, half_sz, radius); }
+    let d = sd_rbox(p, half_sz, 0.0);
+    if (u.edge_style < 0.5) { return d; }
+    let cut = (abs(p.x - p.y) - half_sz.x - half_sz.y + radius) * 0.70710678;
+    return max(d, cut);
+}
+
 fn port_color(ptype: u32, theme: u32) -> vec3<f32> {
+    if (theme == 0u) {
+        let ports = array<vec3<f32>, 6>(
+            vec3<f32>(0.965, 0.796, 0.451), vec3<f32>(0.612, 0.796, 0.859),
+            vec3<f32>(0.608, 0.847, 0.698), vec3<f32>(0.742, 0.789, 0.802),
+            vec3<f32>(1.00, 0.506, 0.463), INK
+        );
+        return ports[ptype % 6u];
+    }
     let light = (theme == 1u);
     if (ptype == 0u) { return select(vec3<f32>(0.98, 0.74, 0.24), vec3<f32>(0.86, 0.52, 0.06), light); }
     if (ptype == 1u) { return select(vec3<f32>(0.24, 0.84, 0.98), vec3<f32>(0.04, 0.56, 0.78), light); }
@@ -109,12 +132,12 @@ fn cat_color(cat: u32, theme: u32) -> vec3<f32> {
         if (cat == 4u) { return vec3<f32>(0.82, 0.53, 0.44); }
         return vec3<f32>(0.50, 0.63, 0.76);
     }
-    if (cat == 0u) { return vec3<f32>(0.16, 0.82, 0.54); }
-    if (cat == 1u) { return vec3<f32>(0.18, 0.76, 0.94); }
-    if (cat == 2u) { return vec3<f32>(0.95, 0.68, 0.20); }
-    if (cat == 3u) { return vec3<f32>(0.68, 0.42, 0.98); }
-    if (cat == 4u) { return vec3<f32>(0.96, 0.36, 0.52); }
-    return vec3<f32>(0.32, 0.62, 0.98);
+    let categories = array<vec3<f32>, 6>(
+        vec3<f32>(0.608, 0.847, 0.698), vec3<f32>(0.612, 0.796, 0.859),
+        vec3<f32>(0.965, 0.796, 0.451), vec3<f32>(0.742, 0.789, 0.802),
+        vec3<f32>(1.00, 0.506, 0.463), SIGNAL
+    );
+    return categories[cat % 6u];
 }
 
 fn bezier_dist_t(p: vec2<f32>, p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>, p3: vec2<f32>) -> vec2<f32> {
@@ -177,6 +200,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let theme = u32(u.theme_id + 0.5);
     let is_light = (theme == 1u);
     let is_nord = (theme == 2u);
+    let industrial = theme == 0u;
+    let motion = u.reduced < 0.5;
 
     // 1. Studio radial vignette backdrop
     let uv = sp / max(screen_sz, vec2<f32>(1.0));
@@ -195,7 +220,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     // 2. Infinite multi-scale pan/zoom dot grid + major hairlines + origin axes
     let minor_step: f32 = 24.0;
-    let major_step: f32 = 120.0;
+    let major_step: f32 = select(120.0, 240.0, industrial && zoom < 0.50);
     let g_min = abs(fract(wp / minor_step + vec2<f32>(0.5)) - vec2<f32>(0.5)) * minor_step;
     let d_dot = length(g_min);
     let minor_vis = smoothstep(0.32, 0.72, zoom);
@@ -223,13 +248,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         is_light
     );
 
-    col = mix(col, maj_col, maj_line * select(0.42, 0.52, is_light));
-    col = mix(col, dot_col, dot_mask * select(0.46, 0.48, is_light));
-    col = mix(col, cross_col, cross_mask * select(0.52, 0.55, is_light));
+    if (industrial) {
+        col = mix(BED, RULE, maj_line * 0.20);
+        col = mix(col, RULE, cross_mask * 0.90);
+    } else {
+        col = mix(col, maj_col, maj_line * select(0.42, 0.52, is_light));
+        col = mix(col, dot_col, dot_mask * select(0.46, 0.48, is_light));
+        col = mix(col, cross_col, cross_mask * select(0.52, 0.55, is_light));
 
-    let orig_d = min(abs(wp.x), abs(wp.y));
-    let orig_line = 1.0 - smoothstep(0.5 * aa, 1.5 * aa, orig_d);
-    col = mix(col, cross_col, orig_line * 0.22);
+        let orig_d = min(abs(wp.x), abs(wp.y));
+        let orig_line = 1.0 - smoothstep(0.5 * aa, 1.5 * aa, orig_d);
+        col = mix(col, cross_col, orig_line * 0.22);
+    }
 
     // 3. Anti-aliased cubic Bezier wires + directional traveling data-flow packets
     let e_count = min(u32(u.edge_count + 0.5), MAX_EDGES);
@@ -262,6 +292,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let e_hov = (eflags & 2u) != 0u;
 
         let wcol = port_color(ptype, theme);
+        if (industrial) {
+            let width = select(select(0.92, 1.32, e_hov), 1.52, e_sel);
+            let trace = 1.0 - smoothstep(width - 0.7 * aa, width + 0.7 * aa, d);
+            let wire = select(mix(wcol, INK, 0.23), SIGNAL, e_sel);
+            col = mix(col, wire, trace * select(0.76, 1.0, e_hov || e_sel));
+            if (motion) {
+                let head = exp(-pow(abs(bt - phase) * 56.0, 2.0));
+                let packet = 1.0 - smoothstep(width, width + 1.2 * aa, d);
+                col = mix(col, INK, head * packet);
+            }
+            continue;
+        }
         let thick = select(select(2.25, 3.0, e_hov), 3.6, e_sel);
 
         // Subtle wire shadow
@@ -274,7 +316,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         col = mix(col, base_c, core_cov * 0.95);
 
         // Two traveling comet packets along the wire
-        let pkt = max(packet_glow(bt, phase), packet_glow(bt, fract(phase + 0.5)) * 0.72);
+        let pkt = select(0.0, max(packet_glow(bt, phase), packet_glow(bt, fract(phase + 0.5)) * 0.72), motion);
         let pkt_halo = exp(-d * 0.22) * pkt * strength;
         let pkt_core = (1.0 - smoothstep(thick * 0.65, thick * 1.4 + 0.6 * aa, d)) * pkt;
         col += wcol * pkt_halo * select(0.75, 0.30, is_light);
@@ -308,6 +350,35 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let cat_rgb = cat_color(cat, theme);
         let nc = vec2<f32>(nx + nw * 0.5, ny + nh * 0.5);
         let half_sz = vec2<f32>(nw * 0.5, nh * 0.5);
+        if (industrial) {
+            let d = panel(wp - nc, half_sz, 6.0);
+            if (d > aa) { continue; }
+            let local = wp - vec2<f32>(nx, ny);
+            var card = FACE + vec3<f32>(0.014 * (1.0 - local.y / nh));
+            if (local.y < HEADER_H) { card += vec3<f32>(0.017); }
+            if (n_hov) { card += vec3<f32>(0.014); }
+            if (abs(local.y - HEADER_H) < 0.55 * aa) { card = mix(card, RULE, 0.63); }
+            let mark = local - vec2<f32>(nw - 14.0, HEADER_H * 0.5);
+            if (max(abs(mark.x), abs(mark.y)) < 2.6) { card = cat_rgb * 0.84; }
+
+            // Two quiet, continuous meters. The port type owns the color.
+            if (!n_col && nh >= 92.0 && local.x >= 14.0 && local.x < nw - 14.0) {
+                let x = local.x - 14.0;
+                let width = nw - 28.0;
+                let meter = mix(cat_rgb, INK, 0.42);
+                if (local.y >= nh - 22.0 && local.y < nh - 17.0) {
+                    card = select(RULE, meter, x < param0 * width);
+                } else if (local.y >= nh - 12.0 && local.y < nh - 9.0) {
+                    card = select(RULE, vec3<f32>(0.76, 0.79, 0.79), x < param1 * width);
+                }
+            }
+            let rim = select(RULE, mix(RULE, INK, 0.44), n_hov);
+            let line = select(0.7, 1.6, n_sel);
+            let mask = 1.0 - smoothstep(line - 0.6 * aa, line + 0.6 * aa, abs(d));
+            card = mix(card, select(rim, SIGNAL, n_sel), mask);
+            col = mix(col, card, 1.0 - smoothstep(-0.55 * aa, 0.55 * aa, d));
+            continue;
+        }
         let r_card: f32 = 8.0;
 
         // Soft elevation drop shadow
@@ -363,10 +434,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // Activity stage pulse LED (top right of header)
             let led_p = vec2<f32>(nx + nw - 14.0, ny + HEADER_H * 0.5 + 1.0);
             let d_led = length(wp - led_p);
-            let led_halo = exp(-d_led * 0.38) * (0.28 + 0.55 * pulse);
+            let led_halo = exp(-d_led * 0.38) * (0.28 + 0.55 * select(0.0, pulse, motion));
             let led_core = 1.0 - smoothstep(2.4, 3.4, d_led);
             card_col += cat_rgb * led_halo * select(0.85, 0.32, is_light);
-            card_col = mix(card_col, mix(cat_rgb, vec3<f32>(1.0), 0.45 + 0.40 * pulse), led_core);
+            card_col = mix(card_col, mix(cat_rgb, vec3<f32>(1.0), 0.45 + 0.40 * select(0.0, pulse, motion)), led_core);
 
             // Live animated dual telemetry parameter bars at bottom of card
             if (!n_col && nh >= 92.0) {
@@ -410,7 +481,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 is_light
             );
             let rim_col = select(
-                select(mix(rim_base, cat_rgb, 0.18 + 0.22 * pulse), mix(rim_base, cat_rgb, 0.65), n_hov),
+                select(mix(rim_base, cat_rgb, 0.18 + 0.22 * select(0.0, pulse, motion)), mix(rim_base, cat_rgb, 0.65), n_hov),
                 mix(cat_rgb, vec3<f32>(0.45, 0.85, 1.0), 0.45),
                 n_sel
             );
@@ -442,7 +513,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let ring_d = abs(d - pulse_r);
             let ring_cov = 1.0 - smoothstep(0.9, 2.0 + aa, ring_d);
             let glow = exp(-d * 0.16) * select(0.28, 0.58, p_snap);
-            col += pcol * glow * select(0.95, 0.45, is_light);
+            if (!industrial) { col += pcol * glow * select(0.95, 0.45, is_light); }
             col = mix(col, mix(pcol, vec3<f32>(1.0), 0.35), ring_cov * 0.92);
         }
 
@@ -484,10 +555,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let snapped = (u.wire_snapped > 0.5);
             let wcol = port_color(wtype, theme);
             let dash = select(smoothstep(0.32, 0.52, fract(bt * 16.0 - u.time_s * 2.2)), 1.0, snapped);
-            let w_thick = select(2.4, 3.1, snapped);
+            let w_thick = select(select(2.4, 3.1, snapped), select(1.1, 1.5, snapped), industrial);
             let halo = exp(-d * 0.20) * select(0.30, 0.52, snapped);
             let cov = (1.0 - smoothstep(w_thick - 0.8 * aa, w_thick + 0.8 * aa, d)) * mix(0.35, 1.0, dash);
-            col += wcol * halo * select(1.0, 0.40, is_light);
+            if (!industrial) { col += wcol * halo * select(1.0, 0.40, is_light); }
             col = mix(col, mix(wcol, vec3<f32>(1.0), select(0.24, 0.42, snapped)), cov);
         }
     }
@@ -500,7 +571,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let mh = max((m1 - m0) * 0.5, vec2<f32>(1.0));
         let dm = sd_rbox(wp - mc, mh, 4.0);
         if (dm <= 3.0 * aa) {
-            let mcol = select(vec3<f32>(0.28, 0.76, 1.00), vec3<f32>(0.10, 0.44, 0.88), is_light);
+            let mcol = select(select(vec3<f32>(0.28, 0.76, 1.00), vec3<f32>(0.10, 0.44, 0.88), is_light), SIGNAL, industrial);
             let fill_cov = 1.0 - smoothstep(-0.5 * aa, 0.5 * aa, dm);
             col = mix(col, mcol, fill_cov * 0.15);
 
@@ -521,7 +592,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let mm_sh = (1.0 - smoothstep(0.0, 16.0, d_mm_sh)) * select(0.52, 0.18, is_light);
         col = mix(col, select(vec3<f32>(0.01, 0.015, 0.03), vec3<f32>(0.38, 0.48, 0.62), is_light), mm_sh);
     }
-    let d_mm = sd_rbox(sp - mm_c, mm_half, 6.0);
+    let d_mm = select(sd_rbox(sp - mm_c, mm_half, 6.0), panel(sp - mm_c, mm_half, 6.0), industrial);
     if (d_mm <= 1.8) {
         let mm_cov = 1.0 - smoothstep(-0.6 * inv_dpr, 0.7 * inv_dpr, d_mm);
         let mm_bg = select(
@@ -529,7 +600,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             vec3<f32>(0.955, 0.970, 0.992),
             is_light
         );
-        var mm_col = mix(col, mm_bg, 0.90);
+        var mm_col = select(mix(col, mm_bg, 0.90), FACE, industrial);
 
         let mm_uv = (sp - mm_pos) / max(mm_sz, vec2<f32>(1.0));
         let mm_world = vec2<f32>(u.mm_wx + mm_uv.x * u.mm_ww, u.mm_wy + mm_uv.y * u.mm_wh);
@@ -567,7 +638,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let vp_c = vec2<f32>(u.cam_x, u.cam_y);
         let vp_diff = abs(mm_world - vp_c) - view_half_w;
         let d_vp = length(max(vp_diff, vec2<f32>(0.0))) + min(max(vp_diff.x, vp_diff.y), 0.0);
-        let vp_col = select(vec3<f32>(0.32, 0.82, 1.00), vec3<f32>(0.10, 0.42, 0.86), is_light);
+        let vp_col = select(select(vec3<f32>(0.32, 0.82, 1.00), vec3<f32>(0.10, 0.42, 0.86), is_light), SIGNAL, industrial);
         if (d_vp <= 0.0) {
             mm_col = mix(mm_col, vp_col, 0.13);
         }
@@ -575,14 +646,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         mm_col = mix(mm_col, vp_col, vp_border * 0.92);
 
         let mm_rim = 1.0 - smoothstep(0.0, 1.4 * inv_dpr, abs(d_mm));
-        let mm_rim_col = select(vec3<f32>(0.24, 0.34, 0.48), vec3<f32>(0.68, 0.77, 0.88), is_light);
+        let mm_rim_col = select(select(vec3<f32>(0.24, 0.34, 0.48), vec3<f32>(0.68, 0.77, 0.88), is_light), RULE, industrial);
         mm_col = mix(mm_col, mm_rim_col, mm_rim * 0.90);
 
         col = mix(col, mm_col, mm_cov);
     }
 
     // 9. Reject flash rim (cycle / port-type mismatch warning)
-    if (u.reject_flash > 0.01) {
+    if (motion && u.reject_flash > 0.01) {
         let edge_d = length((uv - vec2<f32>(0.5)) * vec2<f32>(1.5, 1.65));
         col += vec3<f32>(0.42, 0.06, 0.10) * smoothstep(0.58, 1.10, edge_d) * u.reject_flash;
     }

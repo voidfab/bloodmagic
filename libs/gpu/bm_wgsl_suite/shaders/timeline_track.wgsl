@@ -14,7 +14,7 @@ struct TimelineTrackUniforms {
     clip_col_c: vec4<f32>,
     clip_col_d: vec4<f32>,
     grade_cfg: vec4<f32>,
-    reserved: vec4<f32>,
+    reserved: vec4<f32>,    // z: edge_mode
 };
 
 @group(0) @binding(0) var<uniform> u: TimelineTrackUniforms;
@@ -26,7 +26,20 @@ fn hash21(p_in: vec2<f32>) -> f32 {
     return fract(p.x * p.y);
 }
 
+// 0 and 1 preserve the original inputs. Positive modes use the industrial
+// material. 2 = square, 3 = opposing chamfers, 4 = rounded. Negative
+// modes change the silhouette only, retaining the classic material.
+fn industrial() -> bool { return u.reserved.z >= 2.0; }
+
 fn sd_box(p: vec2<f32>, b: vec2<f32>, r_in: f32) -> f32 {
+    let edge_mode = abs(u.reserved.z);
+    if (edge_mode >= 2.0 && edge_mode < 3.5) {
+        let q0 = abs(p) - b;
+        let edge = max(q0.x, q0.y);
+        if (edge_mode < 2.5) { return edge; }
+        let cut = min(max(0.0, r_in * 0.65), min(b.x, b.y) * 0.62);
+        return max(edge, (abs(p.x - p.y) - b.x - b.y + cut) * 0.70710678);
+    }
     let r = min(r_in, min(b.x, b.y) * 0.96);
     let q = abs(p) - max(b - vec2<f32>(r, r), vec2<f32>(0.0, 0.0));
     return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
@@ -114,8 +127,8 @@ fn eval_timeline_track(px: vec2<f32>) -> vec4<f32> {
             let lbl_d = sd_box(px - vec2<f32>(38.0 * scale, cy), vec2<f32>(24.0 * scale, 3.0 * scale), 1.8 * scale);
             col = mix(col, vec3<f32>(0.76, 0.84, 0.94), (1.0 - smoothstep(-aa * 0.6, aa * 0.6, lbl_d)) * 0.82);
             // Mute/Solo dots
-            let md = length(px - vec2<f32>(hdr_w - 26.0 * scale, cy)) - 3.6 * scale;
-            let sd = length(px - vec2<f32>(hdr_w - 13.0 * scale, cy)) - 3.6 * scale;
+            let md = select(length(px - vec2<f32>(hdr_w - 26.0 * scale, cy)) - 3.6 * scale, sd_box(px - vec2<f32>(hdr_w - 26.0 * scale, cy), vec2<f32>(2.8 * scale), 0.0), industrial());
+            let sd = select(length(px - vec2<f32>(hdr_w - 13.0 * scale, cy)) - 3.6 * scale, sd_box(px - vec2<f32>(hdr_w - 13.0 * scale, cy), vec2<f32>(2.8 * scale), 0.0), industrial());
             col = mix(col, select(vec3<f32>(0.24, 0.28, 0.38), bar_col, track_i != 2), 1.0 - smoothstep(-aa * 0.6, aa * 0.6, md));
             col = mix(col, select(vec3<f32>(0.24, 0.28, 0.38), u.clip_col_d.rgb, track_i == 1), 1.0 - smoothstep(-aa * 0.6, aa * 0.6, sd));
         } else {
@@ -152,7 +165,7 @@ fn eval_timeline_track(px: vec2<f32>) -> vec4<f32> {
                 let cm = 1.0 - smoothstep(-aa, aa, cd);
                 if (cm > 0.001) {
                     let u_clip = clamp((px.x - x0) / max(x1 - x0, 1.0), 0.0, 1.0);
-                    let rcol = mix(u.clip_col_b.rgb * 0.72, u.clip_col_a.rgb * 0.82, u_clip);
+                    let rcol = select(mix(u.clip_col_b.rgb * 0.72, u.clip_col_a.rgb * 0.82, u_clip), u.clip_col_b.rgb * 0.37, industrial());
                     col = mix(col, rcol, cm * 0.82);
                 }
                 col = mix(col, u.clip_col_b.rgb, (1.0 - smoothstep(0.0, 1.2 * scale, abs(cd))) * 0.9);
@@ -164,7 +177,7 @@ fn eval_timeline_track(px: vec2<f32>) -> vec4<f32> {
                     let kr = vec2<f32>(kp.x * 0.7071 - kp.y * 0.7071, kp.x * 0.7071 + kp.y * 0.7071);
                     let kd = sd_box(kr, vec2<f32>(6.5 * scale, 6.5 * scale), 1.0 * scale);
                     col = mix(col, u.clip_col_c.rgb, 1.0 - smoothstep(-aa * 0.6, aa * 0.6, kd));
-                    col = mix(col, vec3<f32>(1.0, 1.0, 1.0), (1.0 - smoothstep(0.0, 1.0 * scale, abs(kd))) * 0.55);
+                    if (!industrial()) { col = mix(col, vec3<f32>(1.0, 1.0, 1.0), (1.0 - smoothstep(0.0, 1.0 * scale, abs(kd))) * 0.55); }
                 }
             } else {
                 // GPU Trace span bars
@@ -220,8 +233,8 @@ fn eval_timeline_track(px: vec2<f32>) -> vec4<f32> {
                 d_min = min(d_min, sd_seg(px, prev, curr));
                 prev = curr;
             }
-            col += u.playhead_rgba.rgb * exp(-d_min / (7.0 * scale)) * 0.35;
-            col = mix(col, u.playhead_rgba.rgb, 1.0 - smoothstep(1.2 * scale, 2.6 * scale, d_min));
+            if (!industrial()) { col += u.playhead_rgba.rgb * exp(-d_min / (7.0 * scale)) * 0.35; }
+            col = mix(col, u.playhead_rgba.rgb, 1.0 - smoothstep(select(1.2, 0.48, industrial()) * scale, select(2.6, 1.74, industrial()) * scale, d_min));
 
             // Tangent handle knobs + endpoint diamonds
             let k1 = length(px - p1) - 5.2 * scale;
@@ -240,11 +253,13 @@ fn eval_timeline_track(px: vec2<f32>) -> vec4<f32> {
     // 4. Playhead needle + shield cap across all tracks
     let ph_x = hdr_w + clamp(u.play_cfg.x, 0.02, 0.98) * area_w;
     let ph_d = abs(px.x - ph_x);
-    col += u.playhead_rgba.rgb * exp(-ph_d / (5.5 * scale)) * 0.25;
+    if (!industrial()) { col += u.playhead_rgba.rgb * exp(-ph_d / (5.5 * scale)) * 0.25; }
     col = mix(col, u.playhead_rgba.rgb, 1.0 - smoothstep(0.5 * scale, 1.5 * scale, ph_d));
     let cap_d = sd_box(px - vec2<f32>(ph_x, 8.0 * scale), vec2<f32>(6.5 * scale, 7.0 * scale), 2.0 * scale);
     col = mix(col, u.playhead_rgba.rgb, 1.0 - smoothstep(-aa * 0.6, aa * 0.6, cap_d));
 
+    // Industrial tokens are already in display space.
+    if (industrial()) { return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0); }
     let expo = max(u.grade_cfg.x, 0.5);
     let mapped = linear_to_srgb(col * expo / (col * expo + vec3<f32>(1.0, 1.0, 1.0)));
     let dith = (hash21(px) - 0.5) / 255.0;

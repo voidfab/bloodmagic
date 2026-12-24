@@ -1,58 +1,75 @@
-# Embedding BloodMagic in GPUI via `bm_cabi`
+# Embedding BloodMagic in GPUI
 
-Host Rust and GPUI applications embed live BloodMagic Metal widgets through the MIT-licensed C-ABI v2 bridge (`bm_cabi`, `libbm_cabi.dylib`, `bm_cabi/include/bm_gpui.h`) and its safe Rust wrapper crate (`rust/bloodmagic-gpui`).
+The host uses the C ABI in `libs/ffi/bm_cabi/include/bm_gpui.h` and the Rust crate in `rust/bloodmagic-gpui`. Build both from the same checkout. The header defines `BM_ABI_VERSION = 4`. A C caller should check `bm_abi_version()` before creating a surface.
 
-## C-ABI v2 Surface (`BM_ABI_VERSION = 2`)
+## Run the example
 
-`bm_cabi/include/bm_gpui.h` exposes 10 live Metal widgets (`BM_WIDGET_COUNT = 10`):
+From the repository root on macOS with Metal, Blood 0.0.19 and Rust installed, build the library and run the GPUI 0.2 example.
 
-- `BM_WIDGET_CHARTS` (`0`)
-- `BM_WIDGET_NODEGRAPH` (`1`)
-- `BM_WIDGET_OPTICS` (`2`)
-- `BM_WIDGET_DOCK` (`3`)
-- `BM_WIDGET_TIMELINE` (`4`)
-- `BM_WIDGET_DEVTOOLS` (`5`)
-- `BM_WIDGET_CANVAS_PRO` (`6`)
-- `BM_WIDGET_MARKDOWN` (`7`)
-- `BM_WIDGET_TREE` (`8`)
-- `BM_WIDGET_EFFECTS_SUMMARY` (`9`)
+```sh
+export BLOODMAGIC_CABI_DIR="$(mktemp -d)"
+blood build bm_cabi.main --dev --emit cdylib -o "$BLOODMAGIC_CABI_DIR/libbm_cabi.dylib"
+cargo run --locked --manifest-path examples/gpui_host_demo/Cargo.toml
+```
 
-Core functions:
+The window displays one active surface. Use the number keys to select a widget, `T` to cycle themes, `Space` to pause or resume, and `R` to reset. The node graph accepts pointer drags and scroll zoom.
 
-- Lifecycle: `bm_abi_version`, `bm_surface_create`, `bm_surface_resize`, `bm_surface_destroy`
-- Input & theme: `bm_surface_pointer`, `bm_surface_scroll`, `bm_surface_key`, `bm_surface_set_theme`
-- Rendering & zero-copy: `bm_surface_set_skip_readback`, `bm_surface_iosurface_info`, `bm_surface_step_and_render`
+| Key | Rust WidgetKind | ABI ID |
+| --- | --- | --- |
+| 1 | `Charts` | 0 |
+| 2 | `NodeGraph` | 1 |
+| 3 | `Optics` | 2 |
+| 4 | `Dock` | 3 |
+| 5 | `Timeline` | 4 |
+| 6 | `DevTools` | 5 |
+| 7 | `CanvasPro` | 6 |
+| 8 | `Markdown` | 7 |
+| 9 | `Tree` | 8 |
+| 0 | `EffectsSummary` | 9 |
 
-Struct layouts are pinned by C11 `_Static_assert` checks (`sizeof(BmFrameView) == 56`, `sizeof(BmIOSurfaceInfo) == 32`) and mirrored by Rust `size_of` / `align_of` / `offset_of!` unit tests in `rust/bloodmagic-gpui/src/lib.rs`.
+To inspect all ten Metal surfaces in one 2560 × 1440 PNG, use the headless compositor. It draws its own chrome and does not need a visible GPUI window. Keep the same `BLOODMAGIC_CABI_DIR` for the tests.
 
-## Zero-Copy `IOSurfaceRef` / `MTLTexture` Path
+```sh
+cargo run --locked --manifest-path examples/gpui_host_demo/Cargo.toml -- --headless-proof "$BLOODMAGIC_CABI_DIR/widgets.png"
+cargo test --locked --manifest-path rust/bloodmagic-gpui/Cargo.toml --features gpui
+cargo test --locked --manifest-path examples/gpui_host_demo/Cargo.toml
+```
 
-Every `BmFrameView` and `BmIOSurfaceInfo` exposes:
+## Create a surface
 
-- `iosurface_id`: global Mach/IOSurface identifier (`uint32_t`).
-- `iosurface_bytes_per_row`: aligned surface pitch.
-- `mtl_texture_ptr`: `id<MTLTexture>` backed by the same `IOSurfaceRef`.
-- `skip_readback`: when enabled via `bm_surface_set_skip_readback(handle, 1)`, `bm_surface_step_and_render` skips CPU readback completely—leaving `pixels_bgra` empty while updating the shared GPU surface in place with `0` heap allocations.
+`BloodSurface` owns a single handle and destroys it on drop. Width and height are physical pixels. The scale factor tells the renderer how to size the UI inside those pixels. `FrameSnapshot` borrows the surface. Copy bytes you need to keep before resizing or requesting another frame.
 
-Hosts that bind `IOSurfaceLookup(snapshot.iosurface_id())` directly into a Metal/GPUI compositor achieve zero CPU readback and zero BGRA->RGBA swizzle. For maximum portability across GPUI versions, `BloodMagicView::step_image` also supports `gpui::img(RenderImage)` readback.
+```rust
+use bloodmagic_gpui::{BloodSurface, BmError, ThemeId, WidgetKind};
 
-## Safe Rust Wrapper & Theme Sync
+fn graph_pixels() -> Result<Vec<u8>, BmError> {
+    let mut graph = BloodSurface::new(WidgetKind::NodeGraph, 1280, 720, 2.0)?;
+    graph.set_theme(ThemeId::Industrial)?;
+    let frame = graph.step_and_render(1000.0 / 60.0)?;
+    Ok(frame.to_rgba_vec())
+}
+```
 
-`rust/bloodmagic-gpui` wraps raw handles in RAII `BloodSurface`:
+Use the host enum for theme changes. These IDs are separate from the six native `bm_theme` presets and their registry IDs.
 
-- `SurfaceHost` / `HeadlessHost` provide typed viewport scaling, frame telemetry (`gpu_us`, `heap_allocs`, `dirty`), and safe event dispatch.
-- `bm_surface_set_theme(handle, theme_id)` synchronizes host theme switches to BloodMagic's 4 WCAG-checked presets (`Obsidian`, `Paper`, `Swiss`, `HighContrast`), driving `bm_theme` / `bm_effects` and reactive `bm_signals` updates inside the widget.
-- Input events map GPUI modifiers (`shift`, `control`, `alt`, `platform || function`) to `BM_MOD_*` bitmasks and dispatch to `bm_surface_pointer`, `bm_surface_scroll`, and `bm_surface_key`.
+| Host selection | Rust ThemeId | ABI ID |
+| --- | --- | --- |
+| Industrial (default) | `Industrial` | 3 |
+| Obsidian | `Obsidian` | 0 |
+| Paper | `PaperLight` | 1 |
+| Phosphor | `HighContrast` | 2 |
 
-## GPUI `Render` Integration (`BloodMagicView`)
+## Present a frame
 
-With the optional `gpui` feature enabled, `rust/bloodmagic-gpui/src/gpui_element.rs` provides `BloodMagicView`:
+The optional `gpui` feature provides `BloodMagicView`. Its canvas measures the final pane during prepaint. Pointer coordinates are relative to the pane and scaled by the viewport. The view requests frames while active and redrawing. It reuses the cached image on clean frames.
 
-- Holds a `BloodSurface`, `HostViewport`, cached `Arc<RenderImage>`, and `FocusHandle`.
-- Handles `MouseMoveEvent`, `MouseDownEvent`, `MouseUpEvent`, `ScrollWheelEvent`, and `KeyDownEvent`, calling `cx.notify()` on updates.
-- See `examples/gpui_host_demo/` for a complete Rust/GPUI `Application` hosting multiple live `bm_cabi` widgets side by side with native flex chrome and `--headless-proof`.
+- **GPUI image path.** Leave readback enabled. `step_image` removes row padding and uploads BGRA to a `RenderImage`. The canvas paints it with `window.paint_image`. Use `to_rgba_vec()` for standard RGBA exports.
+- **Metal compositor path.** Set `bm_surface_set_skip_readback(handle, 1)` and use `bm_surface_get_mtl_texture` or `bm_surface_get_iosurface_ref`. Get the current dimensions and aligned stride from `bm_surface_iosurface_info`. Reacquire handles after a resize. The CPU pixel slice and both vector conversion methods are empty while readback is disabled.
 
-## Further Reading
+`BmFrameView` has a 56-byte layout, `BmIOSurfaceInfo` uses 32 bytes and `BmSignalEvent` uses 24. C11 assertions and Rust layout tests check these sizes and field offsets. The `heap_allocs` counter covers the Blood render step. The Rust image upload and PNG conversion can allocate separately.
 
-- Back to [Guides](./index.html) · [Storybook](../storybook/index.html) · [Playground](../index.html)
-- Source: [github.com/voidfab/bloodmagic](https://github.com/voidfab/bloodmagic).
+## Exchange state
+
+Use `bm_surface_sync_signal` to push a host change, `bm_surface_get_signal` to read the latest value, and `bm_surface_poll_signal_events` to drain changes. The demo uses `SignalBinding` to synchronize its header, selected theme and numeric parameter with the active widget.
+
+[Industrial components](./industrial-components.md) · [Guides](./index.html) · [Storybook](../storybook/index.html)

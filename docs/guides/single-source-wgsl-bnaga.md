@@ -1,14 +1,14 @@
 # Single-Source WGSL via Pure-Blood `bnaga`
 
-BloodMagic authors GPU shaders once in WebGPU WGSL and translates them in-process through pure-Blood `bnaga` into native backend artifacts—eliminating hand-maintained MSL/SPIR-V/HLSL ports and drift.
+The ten portable shaders below share a WGSL source across WebGPU, Metal, Vulkan and Direct3D. BloodMagic uses `bnaga` for the native translations.
 
 ## Shader Inventory (10 Single-Source `.wgsl` Shaders)
 
 | Package | Shaders |
 | --- | --- |
-| `bm_optics/shaders/` | `bm_optics.wgsl` (liquid glass refraction, Snell chromatic dispersion, Fresnel) |
-| `bm_wgsl/shaders/` | `surface_card.wgsl`, `chart_primitives.wgsl`, `node_wire.wgsl`, `table_cell.wgsl` |
-| `bm_wgsl_suite/shaders/` | `dock_pane.wgsl`, `form_control.wgsl`, `overlay_surface.wgsl`, `timeline_track.wgsl`, `devtools_overlay.wgsl` |
+| `libs/gpu/bm_optics/shaders/` | `bm_optics.wgsl` (liquid glass refraction, Snell chromatic dispersion, Fresnel) |
+| `libs/gpu/bm_wgsl/shaders/` | `surface_card.wgsl`, `chart_primitives.wgsl`, `node_wire.wgsl`, `table_cell.wgsl` |
+| `libs/gpu/bm_wgsl_suite/shaders/` | `dock_pane.wgsl`, `form_control.wgsl`, `overlay_surface.wgsl`, `timeline_track.wgsl`, `devtools_overlay.wgsl` |
 
 ## Four-Target Compilation Pipeline
 
@@ -29,11 +29,27 @@ Metal    Vulkan   DX12     WebGPU
 - **DX12 HLSL SM 5.1**: Emits clean `cbuffer` and compute entry points matching the original WGSL binding layout.
 - **WebGPU WGSL**: Runs directly in the browser with zero translation overhead.
 
-Checked-in reference outputs live under `bm_optics/generated/bm_optics.{metal,spv,hlsl}`. Run `./scripts/compile_wgsl.sh` to verify Metal `.air` -> `.metallib` compilation, SPIR-V header/magic checks, HLSL cleanliness, MSL binding assertions, and `blood test bm_optics`.
+## Build and verify
 
-Measured translation times (`README.md`):
-- `bm_wgsl_suite` 5-shader in-process `bnaga` pass: `36.6 µs` -> Metal `.metallib` (`41–301 µs`).
-- `bm_optics` + core WGSL shaders: `23 µs – 4.33 ms` depending on shader complexity.
+Run this from the repository root on macOS with Blood 0.0.19, Python 3 and the Xcode Metal tools. Do this before running the full native suite on a fresh checkout.
+
+```sh
+./scripts/compile_wgsl.sh
+```
+
+The script checks the tracked optics artifacts in `libs/gpu/bm_optics/generated` and builds `bm_wgsl_codegen`. The tool reads the four core shaders and five studio shaders from their registries. It writes WGSL, Metal, SPIR-V and HLSL into the ignored `generated/` directories of `bm_wgsl` and `bm_wgsl_suite`. The script compiles those Metal sources into nine local `.metallib` files, then runs the optics, shader and platform tests.
+
+For source translation alone, run the following commands. The generator does not produce Metal binaries or update the tracked optics references.
+
+```sh
+out="$(mktemp -d)"
+blood build bm_wgsl_codegen.main --dev -o "$out/generate"
+"$out/generate"
+```
+
+## Select a panel style
+
+The default packers use square industrial panels. Pass `bm_theme.ThemeTokens` before the output buffer in a `pack_*_styled` call to select the edge treatment and motion preference. These packers preserve the 256-byte uniform layout. With reduced motion the packed time stays at zero. See [Industrial components](./industrial-components.md) for the token API.
 
 ## Cross-Platform Contract & Validation (`bm_platform_gpu`)
 

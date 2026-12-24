@@ -1,7 +1,8 @@
 (() => {
   "use strict";
 
-  const PALETTE = ["#fde68a", "#bae6fd", "#bbf7d0", "#fecdd3", "#ddd6fe", "#fed7aa"];
+  const { palette } = StudioUI;
+  const PALETTE = [palette.warn, palette.info, palette.ok, palette.fault, "#c3afd5", palette.signal];
   const TAGS = ["Idea", "Note", "CRDT", "Sync", "Edge", "Spec", "Ping", "Ship", "Fix", "Lock"];
   const KIND_NAMES = ["INS", "DEL", "CUR", "SHP+", "SHP×"];
   const SHAPE_NAMES = ["Note", "Card", "Node", "Pill"];
@@ -184,7 +185,7 @@
       node.style.top = (y / 10) + "%";
       node.style.width = (w / 10) + "%";
       node.style.height = (h / 10) + "%";
-      node.style.background = PALETTE[color];
+      node.style.setProperty("--swatch", PALETTE[color]);
 
       const top = document.createElement("div");
       top.className = "shape-top";
@@ -223,7 +224,8 @@
 
       const label = document.createElement("div");
       label.className = "shape-tag";
-      label.textContent = `${SHAPE_NAMES[kind % 4]} · ${TAGS[tag % TAGS.length]}`;
+      const type = SHAPE_NAMES[kind % 4], name = TAGS[tag % TAGS.length];
+      label.textContent = type === name ? type : `${type} · ${name}`;
 
       node.append(top, label);
 
@@ -554,9 +556,9 @@
 
     $("theme-btn").addEventListener("click", () => {
       const root = document.documentElement;
-      const next = root.getAttribute("data-theme") === "obsidian" ? "paper" : "obsidian";
+      const next = root.getAttribute("data-theme") === "industrial" ? "paper" : "industrial";
       root.setAttribute("data-theme", next);
-      $("theme-btn").textContent = next === "obsidian" ? "Paper" : "Obsidian";
+      $("theme-btn").textContent = next === "industrial" ? "Paper" : "Industrial";
     });
   }
 

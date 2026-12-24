@@ -1,4 +1,7 @@
-const THEME_NAMES = ["Obsidian Dark", "Paper Light", "Swiss Minimal", "High Contrast"];
+import { drawDiagram } from "./previews.js";
+
+const THEME_NAMES = ["Obsidian Dark", "Paper Light", "Swiss Minimal", "High Contrast", "Industrial", "Dark Aero"];
+const PRESETS = ["Obsidian", "Paper", "Swiss", "HighContrast", "PostIndustrial", "DarkAero"];
 const TOKEN_LABELS = ["bg", "surface", "surface-hi", "border", "text", "muted", "accent", "accent2"];
 const CAT_NAMES = ["Core UI", "Viz & Showcase", "GPU & Type", "Action"];
 const SIGNAL_UNITS = ["ms", "kops/s", "ms"];
@@ -8,15 +11,9 @@ const COMMANDS = [
     id: 0, title: "bm_theme", cat: 0, layer: "Core UI",
     desc: "WCAG 2.1 contrast-checked token presets with damped spring color morphing.",
     memory: "16 KB BSS slab / caps: []", targets: "Metal, Vulkan, DX12, WASM",
-    code: `// bm_theme — WCAG 2.1 tokens + spring interpolation (caps: [])
-pub fn set_preset(preset: u32) -> u32 {
-    pg_set_theme(preset % 4u32) // Obsidian | Paper | Swiss | Hi-Contrast
-}
-pub fn contrast_ratio(fg_lum: f32, bg_lum: f32) -> f32 {
-    let hi = if fg_lum > bg_lum { fg_lum } else { bg_lum }
-    let lo = if fg_lum < bg_lum { fg_lum } else { bg_lum }
-    (hi + 0.05) / (lo + 0.05)   // >= 7.0:1 AAA verified every frame
-}`
+    code: `// bm_theme
+let tok = bm_theme.theme_post_industrial().with_edges(.Square)
+let ratio = bm_theme.contrast_ratio(tok.text_primary, tok.bg_canvas)`
   },
   {
     id: 1, title: "bm_plugin", cat: 0, layer: "Core UI",
@@ -185,7 +182,7 @@ pub fn step_detent(angle: f32, steps: u32, stiffness: f32) -> f32 {
     angle + (nearest - angle) * stiffness
 }`
   },
-  { id: 14, title: "Toggle Theme", cat: 3, desc: "Cycle Obsidian Dark -> Paper Light -> Swiss Minimal -> High Contrast [T]" },
+  { id: 14, title: "Toggle Theme", cat: 3, desc: "Cycle Industrial, Dark Aero, Obsidian, Paper, Swiss and High Contrast [T]" },
   { id: 15, title: "Switch Inspect Mode", cat: 3, desc: "Flip all showcase cards between Live WebGPU Preview and Blood API [I]" },
   { id: 16, title: "Inject Telemetry Spike", cat: 3, desc: "Inject synthetic GPU frame burst into live Blood WASM ring buffer" },
   { id: 17, title: "Open Architecture Map", cat: 3, desc: "Switch to Tab 02: Primitive Catalog, bnaga WGSL & Pure-Blood Font Stack" }
@@ -213,7 +210,7 @@ const SHOWCASES = [
     wasmSize: "19.6 KB",
     wasmBytes: "20,113 B",
     gpuMs: "0.45 ms",
-    wgslLines: "patchbay.wgsl (37 KB)",
+    wgslLines: "patchbay.wgsl (43 KB)",
     href: "./web_patch_bay/",
     tagline: "Interactive modular synth jack matrix with Verlet catenary cable physics and live Web Audio synth.",
     guarantees: "caps: [] · 0 WASM imports · 16 KB BSS slab"
@@ -239,7 +236,7 @@ const SHOWCASES = [
     wasmSize: "27.0 KB",
     wasmBytes: "27,604 B",
     gpuMs: "0.42 ms",
-    wgslLines: "nodegraph.wgsl (24 KB)",
+    wgslLines: "nodegraph.wgsl (28 KB)",
     href: "./web_nodegraph_studio/",
     tagline: "Interactive 9-node spatial audio/shader DAG with magnetic Bezier wires, cycle rejection, marquee select & minimap.",
     guarantees: "caps: [] · 0 WASM imports · 32 KB BSS slab"
@@ -252,7 +249,7 @@ const SHOWCASES = [
     wasmSize: "17.4 KB",
     wasmBytes: "17,866 B",
     gpuMs: "0.38 ms",
-    wgslLines: "charts.wgsl (23 KB)",
+    wgslLines: "charts.wgsl (20 KB)",
     href: "./web_chart_studio/",
     tagline: "4-pane GPU data-viz workbench: 256-pt streaming splines + EMA, 64-bar OHLCV candles, 8x3 spring latency bars & 32x16 bilinear thermal heatmap.",
     guarantees: "caps: [] · 0 WASM imports · 16 KB BSS slab"
@@ -265,7 +262,7 @@ const SHOWCASES = [
     wasmSize: "13.6 KB",
     wasmBytes: "13,892 B",
     gpuMs: "0.35 ms",
-    wgslLines: "bm_optics.wgsl (32 KB)",
+    wgslLines: "bm_optics.wgsl (36 KB)",
     href: "./web_optics_glass/",
     tagline: "Single-source WGSL liquid-glass refraction, chromatic dispersion & specular caustics compiled via bnaga to Metal, SPIR-V, HLSL & WebGPU.",
     guarantees: "caps: [] · 0 WASM imports · 4 KB BSS slab",
@@ -409,6 +406,7 @@ pub fn triangulate_path(rings: [[Vec2]], opts: TriOptions) -> VecMesh {
 }`
   },
   {
+    id: "devtools_studio",
     cmdId: 6,
     name: "DevTools Inspector",
     primitive: "bm_devtools",
@@ -426,6 +424,7 @@ pub fn run_audit(tree: InspectTree, focus: FocusTree) -> AuditReport {
 }`
   },
   {
+    id: "signature_showcase",
     cmdId: 7,
     name: "Aetheria Optics Compositor",
     primitive: "bm_optics + bm_nodegraph + bm_timeline",
@@ -443,6 +442,7 @@ pub fn step_compositor(mut s: AetheriaState, dt: f32) {
 }`
   },
   {
+    id: "effects_studio",
     cmdId: 8,
     name: "Effects Studio",
     primitive: "bm_effects + bm_parallel + bm_verify",
@@ -460,6 +460,7 @@ provide { ThemeService.Paper, ThemeService.WithReducedMotion(true) } {
 }`
   },
   {
+    id: "canvas_pro",
     cmdId: 9,
     name: "Canvas Pro",
     primitive: "bm_canvas_pro",
@@ -475,6 +476,7 @@ cam.zoom_to_cursor(sx, sy, wheel_delta);
 let vis = cull_visible_simd(arena, cam.world_viewport(), mut mask);`
   },
   {
+    id: "markdown_studio",
     cmdId: 10,
     name: "Markdown Studio",
     primitive: "bm_markdown",
@@ -490,6 +492,7 @@ doc.append_chunk(chunk);
 let slice = doc.visible_block_range(scroll_y, view_h);`
   },
   {
+    id: "tree_studio",
     cmdId: 11,
     name: "Tree Explorer 100K",
     primitive: "bm_tree",
@@ -505,6 +508,7 @@ tree.move_node(src, dst, DropPos.Inside)?;
 let rows = tree.visible_slice(scroll_y, view_h, 24.0);`
   },
   {
+    id: "toast_studio",
     cmdId: 12,
     name: "Toast & Sheet Studio",
     primitive: "bm_toast_sheet",
@@ -520,6 +524,7 @@ let g = stack.push_progress(job_id, token);
 stack.dismiss(move g);`
   },
   {
+    id: "prism_canvas",
     cmdId: 13,
     name: "Prism Canvas",
     primitive: "10-Library Spatial Workspace",
@@ -535,6 +540,7 @@ let sum = signals.flush(); // 5 + 7 = 12 (0 glitch)
 let vis = tree.visible_slice(scroll_y, view_h, 24.0);`
   },
   {
+    id: "collab_studio",
     cmdId: 13,
     name: "Collab Studio",
     primitive: "bm_crdt_text + RGA/LWW CRDT",
@@ -550,6 +556,7 @@ let delta = peer_a.export_delta_since(peer_b.clock);
 peer_b.apply_delta(delta); // SEC-convergent`
   },
   {
+    id: "magic_page",
     cmdId: 13,
     name: "Magic Page",
     primitive: "libs/magic/* (5 crates)",
@@ -565,6 +572,7 @@ magic_toggle_arm();         // circular plain <-> lit wavefront
 magic_set_look(2);          // LIT | BONE | HALFTONE | CRT | ASCII`
   },
   {
+    id: "map_studio",
     cmdId: 14,
     name: "Map Atlas Studio",
     primitive: "libs/maps/* (3 crates)",
@@ -580,6 +588,7 @@ set_mode(4);                // 0:TOPO 1:NORMAL 2:SAT 3:GLOBE 4:GALAXY
 compute_hyperlane_route(2, 17);`
   },
   {
+    id: "cinema_studio",
     cmdId: 15,
     name: "Cinema Studio",
     primitive: "libs/cinema/* + bm_pathtrace",
@@ -595,6 +604,7 @@ set_bpm(120); set_pathtrace_enabled(1);
 step_studio(dt_ms); run_oklch_audit();`
   },
   {
+    id: "fluid_sdf",
     cmdId: 16,
     name: "Fluid + SDF Studio",
     primitive: "bm_fluid_fx + bm_sdf3d + bm_layout_grid",
@@ -610,6 +620,7 @@ set_mode(0); fluid_burst(0.5, 0.5);
 step_studio(dt_ms);`
   },
   {
+    id: "vfx_icons",
     cmdId: 17,
     name: "Materials & VFX Studio",
     primitive: "bm_materials + bm_particles_gpu + bm_gestures + bm_icon_pack",
@@ -625,9 +636,10 @@ set_mode(0); vfx_burst(0.5, 0.5);
 step_studio(dt_ms);`
   },
   {
+    id: "agent_driver",
     cmdId: 18,
     name: "Agent Driver Studio",
-    primitive: "bm_ui_driver + Dark Aero",
+    primitive: "bm_ui_driver",
     wasmSize: "15.6 KB",
     wasmBytes: "15,959 B",
     gpuMs: "1.12 ms",
@@ -640,21 +652,23 @@ window.__bloodmagic.click("@e3");
 window.__bloodmagic.assertState("#route", "2");`
   },
   {
+    id: "synth_rig",
     cmdId: 19,
     name: "Synth & Rig Studio",
     primitive: "bm_synth_dsp + bm_postfx + bm_rig_ik + bm_lsystem",
     wasmSize: "20.5 KB",
     wasmBytes: "20,981 B",
     gpuMs: "0.59 ms",
-    wgslLines: "Dark Aero FABRIK IK + PolyBLEP/FFT + 3D L-System",
+    wgslLines: "FABRIK IK + PolyBLEP/FFT + 3D L-System",
     href: "./web_synth_rig/",
-    tagline: "Dark Aero FABRIK IK puppet w/ spring tail, PolyBLEP synth + 128-pt FFT spectrum (WebAudio on click), 3D L-System growth & window.__bloodmagic automation.",
+    tagline: "FABRIK IK puppet w/ spring tail, PolyBLEP synth + 128-pt FFT spectrum (WebAudio on click), 3D L-System growth & window.__bloodmagic automation.",
     guarantees: "caps: [] · 0 WASM imports · 28 exports · 0.59 ms Metal",
     code: `// web_synth_rig — zero-import synth + IK + L-system
 set_mode(0); ik_set_target(0.6, 0.7);
 step_studio(dt_ms);`
   },
   {
+    id: "xpbd_motion",
     cmdId: 20,
     name: "Physics & Motion Studio",
     primitive: "bm_xpbd + bm_motion_machine + bm_spatial_audio + bm_reaction_fx",
@@ -670,6 +684,7 @@ set_mode(2); gs_brush(0.5, 0.5, 1);
 step_studio(dt_ms);`
   },
   {
+    id: "avatar_voxel",
     cmdId: 21,
     name: "Avatar & Voxel GI Studio",
     primitive: "bm_voxel_gi + bm_avatar_director + bm_shader_graph + bm_driver_suite",
@@ -685,6 +700,7 @@ set_mode(1); avatar_set_emotion(1);
 step_studio(dt_ms);`
   },
   {
+    id: "ocean_vol",
     cmdId: 22,
     name: "Ocean & Volumetric Studio",
     primitive: "bm_water_fft + bm_mesh_ops + bm_volumetrics + bm_mcp_server",
@@ -700,6 +716,7 @@ set_wind(16.5); set_cloud_cov(0.56);
 mcp_exec("tools/list");`
   },
   {
+    id: "terrain_audio",
     cmdId: 23,
     name: "Terrain & Audio Studio",
     primitive: "bm_terrain_erosion + bm_bvh_accel + bm_audio_graph + bm_layout_flex",
@@ -715,6 +732,7 @@ erode_step(); rebuild_bvh();
 solve_flex();`
   },
   {
+    id: "csg_nav",
     cmdId: 24,
     name: "CSG & NavMesh Studio",
     primitive: "bm_csg_solid + bm_navmesh + bm_svg_dom + bm_color_lut",
@@ -730,6 +748,7 @@ csg_set_op(1); nav_toggle_cell(4, 8);
 lut_set_preset(1);`
   },
   {
+    id: "atmos_cmd",
     cmdId: 25,
     name: "Atmos & Cmd Studio",
     primitive: "bm_sky_atmos + bm_decals + bm_command_palette + bm_undo_tree",
@@ -745,6 +764,7 @@ sky_set_preset(0); cmd_eval_query();
 dag_fork();`
   },
   {
+    id: "cine_lod",
     cmdId: 26,
     name: "Cine & LOD Studio",
     primitive: "bm_camera_rig + bm_lod_mesh + bm_color_harmony + bm_task_graph",
@@ -760,6 +780,7 @@ cam_add_trauma(0.45); lod_set_dist(21.5);
 color_set_scheme(1);`
   },
   {
+    id: "strand_hsm",
     cmdId: 27,
     name: "Strand & HSM Studio",
     primitive: "bm_spline_mesh + bm_cloth_hair + bm_table_pivot + bm_state_machine",
@@ -775,6 +796,10 @@ spl_set_preset(1); hair_gust(1.2);
 hsm_send("pause");`
   }
 ];
+// Pin the reference graph and optics alongside the chart controls.
+const priority = ["nodegraph_studio", "optics_glass", "timeline_studio"];
+const rank = sc => priority.includes(sc.id) ? priority.indexOf(sc.id) : priority.length;
+SHOWCASES.sort((a, b) => rank(a) - rank(b));
 
 function escapeHtml(s) {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -823,7 +848,12 @@ const state = {
   mem: null,
   wasmBytes: 0,
   themeColors: {},
-  themePreset: 0,
+  themePreset: 4,
+  reduce: new URLSearchParams(location.search).get("reduced") === "1",
+  held: false,
+  blend: null,
+  plot: "history",
+  history: [],
   signalMode: 0,
   inspectGlobal: false,
   mountedFrames: new Set(),
@@ -869,9 +899,7 @@ function executeCommand(cmdId) {
   if (!cmd) return;
   closePalette();
   if (cmdId === 14) {
-    const next = state.wasm.pg_cycle_theme();
-    syncThemeButtons(next);
-    setStatus(`THEME MORPHING &rarr; <strong>${THEME_NAMES[next].toUpperCase()}</strong>`);
+    cycleTheme();
     return;
   }
   if (cmdId === 15) {
@@ -893,7 +921,7 @@ function executeCommand(cmdId) {
     switchTab("workbench");
     const card = document.querySelector(`.showcase-card[data-showcase="${cmd.showcaseId}"]`);
     if (card) {
-      card.scrollIntoView({ behavior: "smooth", block: "center" });
+      card.scrollIntoView({ behavior: lowMotion() ? "instant" : "smooth", block: "center" });
       card.classList.add("highlight");
       setTimeout(() => card.classList.remove("highlight"), 1500);
     }
@@ -902,15 +930,17 @@ function executeCommand(cmdId) {
   }
   if (cmdId === 4) {
     switchTab("workbench");
-    document.getElementById("panel-charts").scrollIntoView({ behavior: "smooth", block: "center" });
+    document.getElementById("panel-charts").scrollIntoView({ behavior: lowMotion() ? "instant" : "smooth", block: "center" });
     document.getElementById("chart-code-drawer").classList.add("open");
+    document.getElementById("btn-chart-code").setAttribute("aria-expanded", "true");
     setStatus(`INSPECTING <strong>bm_charts</strong> STREAMING ENGINE`);
     return;
   }
   if (cmdId === 0) {
     switchTab("workbench");
-    document.getElementById("panel-theme").scrollIntoView({ behavior: "smooth", block: "center" });
+    document.getElementById("panel-theme").scrollIntoView({ behavior: lowMotion() ? "instant" : "smooth", block: "center" });
     document.getElementById("theme-code-drawer").classList.add("open");
+    document.getElementById("btn-theme-code").setAttribute("aria-expanded", "true");
     setStatus(`INSPECTING <strong>bm_theme</strong> WCAG SPRING ENGINE`);
     return;
   }
@@ -922,11 +952,11 @@ function openApiModal(cmd) {
   document.getElementById("api-modal-title").textContent = `${cmd.layer || "Primitive"} // Blood 0.0.19 API`;
   document.getElementById("api-modal-desc").textContent = `${cmd.desc} (${cmd.memory || "caps: []"} · ${cmd.targets || "Native + WASM"})`;
   document.getElementById("api-modal-code").innerHTML = highlightBlood(cmd.code || `// ${cmd.title}`);
-  document.getElementById("api-modal").classList.add("open");
+  document.getElementById("api-modal").showModal();
 }
 
 function closeApiModal() {
-  document.getElementById("api-modal").classList.remove("open");
+  document.getElementById("api-modal").close();
 }
 
 function openPalette() {
@@ -934,7 +964,7 @@ function openPalette() {
   state.paletteIdx = 0;
   const modal = document.getElementById("palette-modal");
   const input = document.getElementById("palette-input");
-  modal.classList.add("open");
+  modal.showModal();
   input.value = "";
   renderPaletteResults("");
   input.focus();
@@ -942,7 +972,7 @@ function openPalette() {
 
 function closePalette() {
   state.paletteOpen = false;
-  document.getElementById("palette-modal").classList.remove("open");
+  document.getElementById("palette-modal").close();
 }
 
 function renderPaletteResults(query) {
@@ -950,15 +980,17 @@ function renderPaletteResults(query) {
   state.paletteResults = results;
   if (state.paletteIdx >= results.length) state.paletteIdx = Math.max(0, results.length - 1);
   const list = document.getElementById("palette-list");
+  const input = document.getElementById("palette-input");
   document.getElementById("palette-count").textContent = `${results.length} / ${COMMANDS.length} matches (Blood WASM ranked)`;
   if (results.length === 0) {
+    input.removeAttribute("aria-activedescendant");
     list.innerHTML = `<div class="fuzzy-row"><span>No matching primitive or command</span><span class="fuzzy-meta">0 hits</span></div>`;
     return;
   }
   list.innerHTML = results.map((r, idx) => {
     const cmd = COMMANDS[r.id];
     const sel = idx === state.paletteIdx ? " selected" : "";
-    return `<div class="fuzzy-row${sel}" data-cmd="${r.id}" data-idx="${idx}">
+    return `<div class="fuzzy-row${sel}" role="option" id="command-${r.id}" aria-selected="${!!sel}" data-cmd="${r.id}" data-idx="${idx}">
       <div>
         <div>${renderHighlightedTitle(cmd.title, r.mask)}</div>
         <div class="fuzzy-meta">${escapeHtml(cmd.desc)}</div>
@@ -969,6 +1001,9 @@ function renderPaletteResults(query) {
       </div>
     </div>`;
   }).join("");
+  const active = list.querySelector(".selected");
+  input.setAttribute("aria-activedescendant", active.id);
+  active.scrollIntoView({ block: "nearest" });
 }
 
 function renderInlineFuzzy(query) {
@@ -980,10 +1015,10 @@ function renderInlineFuzzy(query) {
   }
   list.innerHTML = results.map((r) => {
     const cmd = COMMANDS[r.id];
-    return `<div class="fuzzy-row" data-cmd="${r.id}">
+    return `<button class="fuzzy-row" data-cmd="${r.id}">
       <span>${renderHighlightedTitle(cmd.title, r.mask)}</span>
       <span class="fuzzy-meta"><span>${CAT_NAMES[r.cat]}</span><span class="fuzzy-score">${r.score}</span></span>
-    </div>`;
+    </button>`;
   }).join("");
 }
 
@@ -991,12 +1026,14 @@ function syncThemeButtons(preset) {
   state.themePreset = preset;
   document.querySelectorAll(".seg-btn[data-theme]").forEach((btn) => {
     btn.classList.toggle("active", Number(btn.dataset.theme) === preset);
+    btn.setAttribute("aria-pressed", String(Number(btn.dataset.theme) === preset));
   });
 }
 
 function switchTab(tabName) {
   document.querySelectorAll(".tab-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === tabName);
+    b.setAttribute("aria-pressed", String(b.dataset.tab === tabName));
   });
   document.querySelectorAll(".tab-panel").forEach((p) => {
     p.classList.toggle("active", p.id === `tab-${tabName}`);
@@ -1010,7 +1047,7 @@ function toggleGlobalInspect() {
   document.querySelectorAll(".showcase-card").forEach((card) => {
     card.classList.toggle("inspecting", next);
     const btn = card.querySelector(".btn-card-flip");
-    if (btn) btn.textContent = next ? "Live View" : "Inspect Code";
+    if (btn) btn.textContent = next ? "Preview" : "Inspect";
   });
   setStatus(next ? `INSPECT MODE <strong>ON</strong> &middot; SHOWING BLOOD 0.0.19 APIs` : `LIVE SHOWCASE MODE <strong>ACTIVE</strong>`);
 }
@@ -1020,10 +1057,44 @@ function buildSwatches() {
   grid.innerHTML = TOKEN_LABELS.map((name) => `
     <div class="swatch" data-tok="${name}">
       <div class="swatch-chip" id="chip-${name}"></div>
-      <div class="swatch-name">--${name}</div>
+      <div class="swatch-name">${name}</div>
       <div class="swatch-hex" id="hex-${name}">#000000</div>
     </div>
   `).join("");
+}
+
+function studioURL(sc) {
+  const url = new URL(sc.href, location.href);
+  if (StudioUI.edges !== "square") url.searchParams.set("edges", StudioUI.edges);
+  if (lowMotion()) url.searchParams.set("reduced", "1");
+  return url.href;
+}
+function updateStudioLinks() {
+  document.getElementById("nav-storybook").href = StudioUI.catalogURL(
+    "./storybook/", PRESETS[state.themePreset], state.reduce
+  );
+  document.getElementById("nav-guides").href = StudioUI.catalogURL(
+    "./guides/", PRESETS[state.themePreset], state.reduce
+  );
+  for (const sc of SHOWCASES) {
+    const card = document.getElementById("stage-live-" + sc.id)?.closest(".showcase-card");
+    if (card) for (const a of card.querySelectorAll("a")) a.href = studioURL(sc);
+  }
+}
+
+function studioPlaceholder(sc) {
+  return `
+    <canvas class="preview-canvas" id="preview-${sc.id}" aria-hidden="true"></canvas>
+    <div class="preview-overlay">
+      <div class="overlay-top">
+        <span>${sc.wgslLines}</span>
+        <span>0 IMPORTS</span>
+      </div>
+      <div class="overlay-cta">
+        <button class="cmd-btn btn-mount-frame" data-showcase="${sc.id}">Run here</button>
+        <a class="cmd-btn" href="${studioURL(sc)}" target="_blank" rel="noopener">Open &#8599;</a>
+      </div>
+    </div>`;
 }
 
 function buildShowcaseCards() {
@@ -1037,22 +1108,12 @@ function buildShowcaseCards() {
             <div class="card-title">${sc.name}</div>
             <div class="card-spec"><strong>${sc.primitive}</strong> &middot; ${sc.wasmSize} WASM &middot; ${sc.gpuMs} GPU</div>
           </div>
-          <button class="mini-btn btn-card-flip" data-showcase="${sc.id}">Inspect Code</button>
+          <button class="mini-btn btn-card-flip" data-showcase="${sc.id}">Inspect</button>
         </div>
 
         <div class="card-stage">
           <div class="stage-live" id="stage-live-${sc.id}">
-            <canvas class="preview-canvas" id="preview-${sc.id}"></canvas>
-            <div class="preview-overlay">
-              <div class="overlay-top">
-                <span>${sc.wgslLines}</span>
-                <span>0 IMPORTS</span>
-              </div>
-              <div class="overlay-cta">
-                <button class="cmd-btn btn-mount-frame" data-showcase="${sc.id}" data-href="${sc.href}">Mount Live WebGPU</button>
-                <a class="cmd-btn" href="${sc.href}" target="_blank" rel="noopener">Launch &#8599;</a>
-              </div>
-            </div>
+            ${studioPlaceholder(sc)}
           </div>
 
           <div class="stage-inspect">
@@ -1068,7 +1129,7 @@ function buildShowcaseCards() {
         <div class="card-foot">
           <span>${sc.tagline}</span>
           <div class="card-foot-links">
-            <a href="${sc.href}" target="_blank" rel="noopener">${sc.href} &#8599;</a>
+            <a href="${studioURL(sc)}" target="_blank" rel="noopener">Launch ${sc.name} &#8599;</a>
           </div>
         </div>
       </article>
@@ -1082,29 +1143,18 @@ function mountShowcaseFrame(scId) {
   const host = document.getElementById(`stage-live-${scId}`);
   if (!host) return;
   state.mountedFrames.add(scId);
-  host.innerHTML = `<iframe class="live-iframe" src="${sc.href}" title="${sc.name} Live Blood WASM + WebGPU"></iframe>`;
-  setStatus(`MOUNTED LIVE WEBGPU DEMO: <strong>${sc.name}</strong> (${sc.wasmSize} WASM)`);
+  host.innerHTML = `<iframe class="live-iframe" src="${studioURL(sc)}" title="${sc.name} Live Blood WASM" loading="lazy"></iframe>`;
+  setStatus(`Running <strong>${sc.name}</strong> &middot; ${sc.wasmSize} WASM`);
 }
 
 function unmountAllFrames() {
-  state.mountedFrames.clear();
   for (const sc of SHOWCASES) {
-    const host = document.getElementById(`stage-live-${sc.id}`);
-    if (!host) continue;
-    host.innerHTML = `
-      <canvas class="preview-canvas" id="preview-${sc.id}"></canvas>
-      <div class="preview-overlay">
-        <div class="overlay-top">
-          <span>${sc.wgslLines}</span>
-          <span>0 IMPORTS</span>
-        </div>
-        <div class="overlay-cta">
-          <button class="cmd-btn btn-mount-frame" data-showcase="${sc.id}" data-href="${sc.href}">Mount Live WebGPU</button>
-          <a class="cmd-btn" href="${sc.href}" target="_blank" rel="noopener">Launch &#8599;</a>
-        </div>
-      </div>`;
+    if (!state.mountedFrames.has(sc.id)) continue;
+    const host = document.getElementById("stage-live-" + sc.id);
+    host.innerHTML = studioPlaceholder(sc);
   }
-  setStatus(`UNLOADED EMBEDDED WEBGPU FRAMES &middot; ZERO IDLE GPU CONTEXTS`);
+  state.mountedFrames.clear();
+  setStatus("Embedded studios unloaded");
 }
 
 function renderArchitectureTable() {
@@ -1122,40 +1172,154 @@ function renderArchitectureTable() {
   `).join("");
 }
 
-function applyThemeFromWasm() {
-  const ptr = state.wasm.pg_get_theme_ptr();
-  const t = new Float32Array(state.mem.buffer, ptr, 32);
-  const root = document.documentElement.style;
-  for (let i = 0; i < 8; i++) {
-    const hex = rgbToHex(t[i * 3], t[i * 3 + 1], t[i * 3 + 2]);
-    const name = TOKEN_LABELS[i];
-    state.themeColors[name] = hex;
-    root.setProperty(`--${name}`, hex);
-    const chip = document.getElementById(`chip-${name}`);
-    const hexEl = document.getElementById(`hex-${name}`);
-    if (chip) chip.style.background = hex;
-    if (hexEl) hexEl.textContent = hex;
+// The published module holds the original four presets. The two host
+// palettes use the same eight roles without changing its memory layout.
+const colors = StudioUI.palette;
+const hostThemes = {
+  4: [colors.bed, colors.face, colors.raised, colors.rule, colors.ink, colors.muted, colors.signal, colors.info],
+  5: ["#070a10", "#0c111a", "#131a28", "#1e262d", "#dce6f0", "#728ca3", "#3c99b8", "#52b2cf"]
+};
+const themeOrder = [4, 5, 0, 1, 2, 3];
+function lowMotion() {
+  return StudioUI.prefersReducedMotion || state.reduce || state.themePreset === 3;
+}
+function updateMotion() {
+  const checkbox = document.getElementById("reduce-motion");
+  checkbox.checked = lowMotion();
+  checkbox.disabled = StudioUI.prefersReducedMotion || state.themePreset === 3;
+  document.documentElement.dataset.paused = String(lowMotion());
+  document.documentElement.dataset.reducedMotion = String(lowMotion());
+  if (lowMotion()) {
+    if (state.savedHold === undefined) state.savedHold = state.held;
+    state.held = true;
+    state.blend = null;
+    if (state.themePreset < 4) state.wasm.pg_snap_theme(state.themePreset);
+  } else if (state.savedHold !== undefined) {
+    state.held = state.savedHold;
+    state.savedHold = undefined;
   }
-  const crTB = t[24];
-  const crAB = t[25];
-  const crMB = t[26];
-  const crTS = t[27];
-  const energy = t[30];
-  const grade = (v) => (v >= 7.0 ? "AAA" : v >= 4.5 ? "AA" : "LOW");
+  updateStudioLinks();
+  document.getElementById("btn-hold").textContent = state.held ? "Play" : "Hold";
+  schedule();
+}
+function selectTheme(preset) {
+  const old = state.themePreset;
+  const light = n => n === 1 || n === 2;
+  syncThemeButtons(preset);
+  updateMotion();
+  const snap = lowMotion() || old === 3 || light(old) !== light(preset);
+  document.documentElement.style.colorScheme = light(preset) ? "light" : "dark";
+  if (!snap && !state.held && !hostThemes[old] && !hostThemes[preset] && !state.blend) {
+    state.wasm.pg_set_theme(preset);
+  } else {
+    if (!hostThemes[preset]) state.wasm.pg_snap_theme(preset);
+    state.blend = snap ? null : {
+      from: TOKEN_LABELS.map(name => StudioUI.rgb(state.themeColors[name])),
+      advance: StudioUI.damped(0)
+    };
+  }
+  setStatus(THEME_NAMES[preset] + " &middot; " + StudioUI.edges + " edges");
+  applyThemeFromWasm(0);
+}
+function cycleTheme() {
+  selectTheme(themeOrder[(themeOrder.indexOf(state.themePreset) + 1) % themeOrder.length]);
+}
 
-  document.getElementById("hdr-contrast-label").textContent = `${crTB.toFixed(2)}:1 ${grade(crTB)}`;
-  document.getElementById("wcag-tb").textContent = `${crTB.toFixed(2)} : 1`;
-  document.getElementById("wcag-ab").textContent = `${crAB.toFixed(2)} : 1`;
-  document.getElementById("wcag-mb").textContent = `${crMB.toFixed(2)} : 1`;
-  document.getElementById("wcag-ts").textContent = `${crTS.toFixed(2)} : 1`;
-  document.getElementById("wcag-grade").textContent = grade(crTB);
-  document.getElementById("wcag-ab-grade").textContent = grade(crAB);
-  document.getElementById("wcag-mb-grade").textContent = grade(crMB);
-  document.getElementById("wcag-ts-grade").textContent = grade(crTS);
+function applyThemeFromWasm(dt = 0) {
+  const t = new Float32Array(state.mem.buffer, state.wasm.pg_get_theme_ptr(), 32);
+  const host = hostThemes[state.themePreset];
+  let energy = host ? 0 : t[30];
+  const blend = state.blend;
+  const fraction = blend ? blend.advance(1, dt) : 1;
+  if (blend) energy = (1 - fraction) * 5;
+  if (fraction === 1) state.blend = null;
+  let changed = false;
+  for (let i = 0; i < TOKEN_LABELS.length; i++) {
+    const name = TOKEN_LABELS[i];
+    let hex = host ? host[i] : rgbToHex(t[3*i], t[3*i+1], t[3*i+2]);
+    if (blend && fraction < 1) {
+      const mix = StudioUI.rgb(hex).map((v, c) => blend.from[i][c] * (1 - fraction) + v * fraction);
+      hex = rgbToHex(...mix);
+    }
+    if (state.themeColors[name] === hex) continue;
+    changed = true;
+    state.themeColors[name] = hex;
+    document.documentElement.style.setProperty("--" + name, hex);
+    document.getElementById("chip-" + name).style.background = hex;
+    document.getElementById("hex-" + name).textContent = hex;
+  }
+  if (changed) {
+    const c = state.themeColors;
+    function report(id, first, second) {
+      const ratio = StudioUI.contrast(StudioUI.rgb(first), StudioUI.rgb(second));
+      const grade = ratio >= 7 ? "AAA" : ratio >= 4.5 ? "AA" : "LOW";
+      document.getElementById("wcag-" + id).textContent = ratio.toFixed(2) + " : 1";
+      document.getElementById(id === "tb" ? "wcag-grade" : "wcag-" + id + "-grade").textContent = grade;
+      if (id === "tb") document.getElementById("hdr-contrast-label").textContent = ratio.toFixed(2) + ":1 " + grade;
+    }
+    report("tb", c.text, c.bg);
+    report("ab", c.accent, c.bg);
+    report("mb", c.muted, c.bg);
+    report("ts", c.text, c.surface);
+  }
+  const val = document.getElementById("spring-val");
+  if (val.textContent !== energy.toFixed(2)) {
+    document.getElementById("spring-fill").style.width = Math.min(100, energy * 18).toFixed(1) + "%";
+    val.textContent = energy.toFixed(2);
+  }
+}
 
-  const pct = Math.min(100, energy * 18);
-  document.getElementById("spring-fill").style.width = `${pct.toFixed(1)}%`;
-  document.getElementById("spring-val").textContent = energy.toFixed(2);
+// Store real, chronological windows from the module. Reuse the rows on
+// every subsequent sample and restart the history when units change.
+function captureRow() {
+  const ex = state.wasm;
+  const meta = new Float32Array(state.mem.buffer, ex.pg_get_chart_meta_ptr(), 32);
+  if (meta[19] === state.sequence || meta[0] !== state.capacity) return;
+  state.sequence = meta[19];
+  state.head = (state.head + 1) % state.history.length;
+  state.history[state.head].set(new Float32Array(state.mem.buffer, ex.pg_get_chart_raw_ptr(), state.capacity));
+}
+function warmHistory() {
+  state.head = -1;
+  state.sequence = -1;
+  // pg_step samples at 30 Hz. Start with a full depth of readings even
+  // for a still frame or after switching to a different instrument.
+  for (let i = 0; i < state.capacity + state.history.length; i++) {
+    state.wasm.pg_step(1/30);
+    captureRow();
+  }
+}
+
+function drawHistory(ctx, left, top, width, height, yMin, span) {
+  const {bg, text, muted} = state.themeColors;
+  const depth = state.history.length;
+  const scale = height / span;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(left, top, width, height);
+  ctx.clip();
+  for (let j = depth - 1; j > 0; j--) {
+    const row = state.history[(depth + state.head - j) % depth];
+    const rel = j/(depth-1);
+    const inset = width * .052 * rel;
+    ctx.beginPath();
+    for (let i = 0; i < row.length; i++) {
+      const x = left + inset + i * (width - 2*inset) / (row.length-1);
+      const z = height - (row[i] - yMin)*scale;
+      const y = top + z * (1 - rel * .32) - height * .07 * rel;
+      if (i === 0) ctx.moveTo(x,y);
+      else ctx.lineTo(x,y);
+    }
+    ctx.strokeStyle = hexAlpha(rel < .42 ? text : muted, .53 - rel * .29);
+    ctx.lineWidth = .85;
+    ctx.stroke();
+    ctx.lineTo(left + width - inset, top + height);
+    ctx.lineTo(left + inset, top + height);
+    ctx.closePath();
+    ctx.fillStyle = hexAlpha(bg, .59);
+    ctx.fill();
+  }
+  ctx.restore();
 }
 
 function drawTelemetryChart() {
@@ -1187,12 +1351,7 @@ function drawTelemetryChart() {
   const tickCount = Math.floor(meta[4]);
   const unit = SIGNAL_UNITS[state.signalMode] || "ms";
 
-  const cBg = state.themeColors.bg || "#0a0c10";
-  const cBorder = state.themeColors.border || "#2c3548";
-  const cMuted = state.themeColors.muted || "#94a3b8";
-  const cText = state.themeColors.text || "#e8edf5";
-  const cAcc = state.themeColors.accent || "#f59e0b";
-  const cAcc2 = state.themeColors.accent2 || "#22d3ee";
+  const {bg:cBg, border:cBorder, muted:cMuted, text:cText, accent:cAcc, accent2:cAcc2} = state.themeColors;
 
   ctx.fillStyle = cBg;
   ctx.fillRect(0, 0, w, h);
@@ -1206,7 +1365,13 @@ function drawTelemetryChart() {
   const span = Math.max(0.0001, yMax - yMin);
   const mapY = (v) => padT + ph - ((v - yMin) / span) * ph;
 
-  ctx.font = '10px "JetBrains Mono", ui-monospace, monospace';
+  ctx.font = '400 10px "JetBrains Mono", monospace';
+  const divisions = w < 420 ? 4 : 8;
+  for (let i = 0; i <= divisions; i++) {
+    const x = Math.round(padL + pw * i / divisions);
+    ctx.fillStyle = hexAlpha(cBorder, .58);
+    ctx.fillRect(x, padT, 1, ph);
+  }
   ctx.textAlign = "right";
   ctx.textBaseline = "middle";
   for (let i = 0; i < tickCount; i++) {
@@ -1219,6 +1384,11 @@ function drawTelemetryChart() {
     ctx.moveTo(padL, Math.round(y) + 0.5);
     ctx.lineTo(w - padR, Math.round(y) + 0.5);
     ctx.stroke();
+    ctx.fillStyle = hexAlpha(cMuted, .44);
+    for (let j = 0; j <= divisions; j++) {
+      const x = Math.round(padL + pw * j / divisions);
+      ctx.fillRect(x, Math.round(y)-2, 1, 5);
+    }
     ctx.fillStyle = cMuted;
     const lbl = yStep < 1 ? tv.toFixed(1) : tv.toFixed(0);
     ctx.fillText(lbl, padL - 7, y);
@@ -1227,8 +1397,9 @@ function drawTelemetryChart() {
   if (count >= 2) {
     const mapX = (idx) => padL + (idx / (count - 1)) * pw;
 
+    if (state.plot === "history") drawHistory(ctx, padL, padT, pw, ph, yMin, span);
     const grad = ctx.createLinearGradient(0, padT, 0, padT + ph);
-    grad.addColorStop(0, hexAlpha(cAcc, 0.30));
+    grad.addColorStop(0, hexAlpha(cAcc, .10));
     grad.addColorStop(1, hexAlpha(cAcc, 0.02));
     ctx.beginPath();
     ctx.moveTo(mapX(0), padT + ph);
@@ -1243,7 +1414,7 @@ function drawTelemetryChart() {
       const x = mapX(i), y = mapY(aux[i]);
       if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     }
-    ctx.strokeStyle = hexAlpha(cMuted, 0.65);
+    ctx.strokeStyle = hexAlpha(cMuted, 0.58);
     ctx.lineWidth = 1.25;
     ctx.stroke();
 
@@ -1262,7 +1433,7 @@ function drawTelemetryChart() {
       if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     }
     ctx.strokeStyle = cAcc2;
-    ctx.lineWidth = 2.0;
+    ctx.lineWidth = 1.25;
     ctx.setLineDash([5, 3]);
     ctx.stroke();
     ctx.setLineDash([]);
@@ -1297,35 +1468,42 @@ function drawTelemetryChart() {
     }
   }
 
-  ctx.fillStyle = cMuted;
+  ctx.fillStyle = cAcc;
   ctx.textAlign = "left";
   ctx.fillText(`RAW (${unit})`, padL, h - 8);
   ctx.fillStyle = cAcc2;
   ctx.fillText("EMA 0.16", padL + 84, h - 8);
   ctx.fillStyle = cMuted;
   ctx.textAlign = "right";
-  ctx.fillText(`SEQ #${Math.floor(meta[19])}`, w - padR, h - 8);
+  ctx.fillText((w < 318 ? "#" : "SEQ #") + Math.floor(meta[19]), w - padR, h - 8);
 
-  document.getElementById("stat-latest").textContent = `${meta[7].toFixed(2)} / ${meta[8].toFixed(2)} ${unit}`;
-  document.getElementById("stat-axis").textContent = `[${yMin.toFixed(0)}, ${yMax.toFixed(0)}] Δ${yStep < 1 ? yStep.toFixed(1) : yStep.toFixed(0)}`;
-  document.getElementById("stat-peak").textContent = `${meta[6].toFixed(2)} ${unit}`;
-  document.getElementById("stat-ring").textContent = `${count} pts / 0 alloc`;
+  stat("stat-latest", `${meta[7].toFixed(2)} / ${meta[8].toFixed(2)}`, `${unit}`);
+  stat("stat-axis", `${yMin} – ${yMax}`, `Δ ${yStep < 1 ? yStep.toFixed(1) : yStep.toFixed(0)}`);
+  stat("stat-peak", `${meta[6].toFixed(2)}`, `${unit}`);
+  stat("stat-ring", `${count}`, `samples`);
 
   ctx.restore();
 }
 
+function stat(id, value, unit) {
+  const el = document.getElementById(id);
+  if (el.firstChild.nodeValue !== value) el.firstChild.nodeValue = value;
+  if (el.lastChild.textContent !== unit) el.lastChild.textContent = unit;
+}
+
 function drawMiniPreviews(t) {
-  const cBg = state.themeColors.bg || "#0a0c10";
-  const cSurf = state.themeColors.surface || "#12161f";
-  const cBorder = state.themeColors.border || "#2c3548";
-  const cAcc = state.themeColors.accent || "#f59e0b";
-  const cAcc2 = state.themeColors.accent2 || "#22d3ee";
-  const cText = state.themeColors.text || "#e8edf5";
+  const {bg:cBg, surface:cSurf, border:cBorder, accent:cAcc, accent2:cAcc2, text:cText} = state.themeColors;
+  const dark = StudioUI.rgb(cBg)[0] < .5;
+  const ok = dark ? colors.ok : "#206647";
+  const fault = dark ? colors.fault : "#b43151";
+  const warning = dark ? colors.warn : "#805708";
 
   for (const sc of SHOWCASES) {
     if (state.mountedFrames.has(sc.id)) continue;
     const canvas = document.getElementById(`preview-${sc.id}`);
     if (!canvas) continue;
+    const bounds = canvas.getBoundingClientRect();
+    if (bounds.top > innerHeight + 100 || bounds.bottom < -100) continue;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = canvas.clientWidth;
     const h = canvas.clientHeight;
@@ -1460,7 +1638,7 @@ function drawMiniPreviews(t) {
         const cx = ox + 4 + u * (qw - 8);
         const y1 = qy0 + (1 - v1) * (qh - 8) + 4;
         const y2 = qy0 + (1 - v2) * (qh - 8) + 4;
-        ctx.strokeStyle = bull ? "#22e695" : "#f43f5e";
+        ctx.strokeStyle = bull ? ok : fault;
         ctx.fillStyle = ctx.strokeStyle;
         ctx.lineWidth = 1;
         ctx.beginPath(); ctx.moveTo(cx, Math.min(y1, y2) - 4); ctx.lineTo(cx, Math.max(y1, y2) + 4); ctx.stroke();
@@ -1468,7 +1646,7 @@ function drawMiniPreviews(t) {
       }
       // Q3: Latency bars
       const by = my + 4;
-      const bcols = [cAcc, "#f5b938", "#f43f5e"];
+      const bcols = [cAcc, warning, fault];
       for (let g = 0; g < 4; g++) {
         for (let b = 0; b < 3; b++) {
           const frac = 0.24 + 0.22 * b + 0.16 * Math.sin(t * 1.5 + g * 1.1 + b);
@@ -1481,7 +1659,7 @@ function drawMiniPreviews(t) {
       // Q4: Thermal heatmap blobs
       const hx = mx + 6, hy = my + 4;
       const blobs = [
-        [0.32 + 0.14 * Math.cos(t * 0.8), 0.45 + 0.18 * Math.sin(t * 1.1), "#f59e0b"],
+        [0.32 + 0.14 * Math.cos(t * 0.8), 0.45 + 0.18 * Math.sin(t * 1.1), warning],
         [0.68 + 0.14 * Math.sin(t * 0.7), 0.55 + 0.16 * Math.cos(t * 0.9), "#ec4899"]
       ];
       for (const [bu, bv, bcol] of blobs) {
@@ -1492,90 +1670,6 @@ function drawMiniPreviews(t) {
         ctx.fillStyle = rg;
         ctx.fillRect(hx + 1, hy + 1, qw - 2, qh - 2);
       }
-    } else if (sc.id === "nodegraph_studio") {
-      // Subtle dot grid
-      ctx.fillStyle = hexAlpha(cBorder, 0.55);
-      for (let gx = 16; gx < w - 12; gx += 18) {
-        for (let gy = 30; gy < h - 38; gy += 18) {
-          ctx.fillRect(gx, gy, 1.4, 1.4);
-        }
-      }
-      const nds = [
-        { x: w * 0.08, y: h * 0.24, bw: 62, bh: 30, col: "#22e695", lbl: "AUDIO" },
-        { x: w * 0.37, y: h * 0.16, bw: 66, bh: 32, col: cAcc2,     lbl: "FFT" },
-        { x: w * 0.37, y: h * 0.50, bw: 66, bh: 30, col: cAcc,      lbl: "CURL" },
-        { x: w * 0.70, y: h * 0.32, bw: 68, bh: 34, col: "#a855f7", lbl: "BLOOM" }
-      ];
-      const links = [
-        [0, 1, "#22e695"],
-        [0, 2, cAcc],
-        [1, 3, cAcc2],
-        [2, 3, "#a855f7"]
-      ];
-      for (let i = 0; i < links.length; i++) {
-        const [a, b, col] = links[i];
-        const x0 = nds[a].x + nds[a].bw, y0 = nds[a].y + nds[a].bh * 0.56;
-        const x1 = nds[b].x, y1 = nds[b].y + nds[b].bh * 0.56;
-        const dx = Math.max(24, (x1 - x0) * 0.5);
-        ctx.strokeStyle = col;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(x0, y0);
-        ctx.bezierCurveTo(x0 + dx, y0, x1 - dx, y1, x1, y1);
-        ctx.stroke();
-        const u = (t * 0.48 + i * 0.23) % 1, iv = 1 - u;
-        const px = iv*iv*iv*x0 + 3*iv*iv*u*(x0+dx) + 3*iv*u*u*(x1-dx) + u*u*u*x1;
-        const py = iv*iv*iv*y0 + 3*iv*iv*u*y0 + 3*iv*u*u*y1 + u*u*u*y1;
-        ctx.fillStyle = "#ffffff";
-        ctx.beginPath();
-        ctx.arc(px, py, 2.8, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.font = "bold 8.5px monospace";
-      ctx.textAlign = "left";
-      ctx.textBaseline = "middle";
-      for (const n of nds) {
-        ctx.fillStyle = cSurf;
-        ctx.strokeStyle = cBorder;
-        ctx.lineWidth = 1.2;
-        ctx.fillRect(n.x, n.y, n.bw, n.bh);
-        ctx.strokeRect(n.x, n.y, n.bw, n.bh);
-        ctx.fillStyle = n.col;
-        ctx.fillRect(n.x, n.y, n.bw, 3);
-        ctx.fillStyle = cText;
-        ctx.fillText(n.lbl, n.x + 6, n.y + 13);
-        ctx.fillStyle = n.col;
-        ctx.beginPath(); ctx.arc(n.x + n.bw, n.y + n.bh * 0.56, 3, 0, Math.PI * 2); ctx.fill();
-        ctx.beginPath(); ctx.arc(n.x, n.y + n.bh * 0.56, 3, 0, Math.PI * 2); ctx.fill();
-      }
-    } else if (sc.id === "optics_glass") {
-      for (let i = 0; i < 9; i++) {
-        const y = 32 + i * ((h - 68) / 9);
-        ctx.fillStyle = i % 2 === 0 ? hexAlpha(cSurf, 0.9) : hexAlpha(cBorder, 0.35);
-        ctx.fillRect(18, y, w - 36, 7);
-      }
-      const lx = w * 0.5 + Math.cos(t * 0.9) * (w * 0.16);
-      const ly = h * 0.48 + Math.sin(t * 1.15) * (h * 0.12);
-      const lr = Math.min(w, h) * 0.24;
-      const disp = [[-3.5, "#f43f5e"], [0, "#22e695"], [3.5, "#38bdf8"]];
-      for (const [dx, col] of disp) {
-        ctx.strokeStyle = hexAlpha(col, 0.65);
-        ctx.lineWidth = 2.2;
-        ctx.beginPath();
-        ctx.arc(lx + dx, ly, lr, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-      const lg = ctx.createRadialGradient(lx - lr * 0.3, ly - lr * 0.3, 2, lx, ly, lr);
-      lg.addColorStop(0, "rgba(255,255,255,0.42)");
-      lg.addColorStop(0.55, hexAlpha(cAcc2, 0.18));
-      lg.addColorStop(1, hexAlpha(cAcc, 0.08));
-      ctx.fillStyle = lg;
-      ctx.beginPath();
-      ctx.arc(lx, ly, lr, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = "rgba(255,255,255,0.55)";
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
     } else if (sc.id === "code_canvas") {
       const gx = 16, gy = 30, gw = 34, mmW = 30;
       const eh = h - 66;
@@ -1588,7 +1682,7 @@ function drawMiniPreviews(t) {
       const rows = 9;
       const rh = eh / rows;
       const activeR = Math.floor((t * 1.4) % rows);
-      const pal = [cAcc, "#c084fc", "#4ade80", "#fbbf24", "#f43f5e", cAcc2];
+      const pal = [cAcc, "#c084fc", "#4ade80", "#fbbf24", fault, cAcc2];
       for (let r = 0; r < rows; r++) {
         const y = gy + r * rh;
         if (r === activeR) {
@@ -1607,17 +1701,17 @@ function drawMiniPreviews(t) {
         }
       }
       const cy = gy + activeR * rh + 2;
-      ctx.fillStyle = "#22e695";
+      ctx.fillStyle = ok;
       ctx.fillRect(gx + gw + 46 + Math.sin(t * 3.1) * 18, cy, 2, rh - 4);
       for (let b = 0; b < 24; b++) {
         const by = gy + 3 + (b / 24) * (eh - 6);
         ctx.fillStyle = hexAlpha(cBorder, 0.85);
         ctx.fillRect(w - gx - mmW + 3, by, 10 + ((b * 7) % 10), 2);
         if (b % 7 === 0) {
-          ctx.fillStyle = "#f43f5e";
+          ctx.fillStyle = fault;
           ctx.fillRect(w - gx - 9, by, 5, 2.2);
         } else if (b % 5 === 0) {
-          ctx.fillStyle = "#22e695";
+          ctx.fillStyle = ok;
           ctx.fillRect(w - gx - 5, by, 4, 2.2);
         }
       }
@@ -1635,7 +1729,7 @@ function drawMiniPreviews(t) {
       const rows = 7;
       const rh = (gh - hdrH) / rows;
       const activeR = Math.floor((t * 1.1) % rows);
-      const sevCols = ["#22e695", "#f59e0b", "#f43f5e", "#94a3b8"];
+      const sevCols = [ok, warning, fault, state.themeColors.muted];
       for (let r = 0; r < rows; r++) {
         const ry = gy + hdrH + r * rh;
         if (r === activeR) {
@@ -1662,7 +1756,7 @@ function drawMiniPreviews(t) {
         const pct = 0.25 + 0.65 * Math.abs(Math.sin(r * 1.3 + t * 0.6));
         ctx.fillStyle = hexAlpha(cBorder, 0.7);
         ctx.fillRect(bx, ry + rh * 0.40, bw, 3.5);
-        ctx.fillStyle = pct > 0.75 ? "#f43f5e" : pct > 0.55 ? "#f59e0b" : "#22e695";
+        ctx.fillStyle = pct > 0.75 ? fault : pct > 0.55 ? warning : ok;
         ctx.fillRect(bx, ry + rh * 0.40, bw * pct, 3.5);
         // Inline sparkline
         const sx = bx + bw + 12;
@@ -1683,104 +1777,6 @@ function drawMiniPreviews(t) {
       ctx.moveTo(gx + pinW, gy);
       ctx.lineTo(gx + pinW, gy + gh);
       ctx.stroke();
-    } else if (sc.id === "dock_studio") {
-      const gx = 14, gy = 26, gw = w - 28, gh = h - 58;
-      const split = gw * (0.26 + 0.04 * Math.sin(t * 0.7));
-      const hSplit = gh * 0.62;
-      const panes = [
-        [gx, gy, split - 2, gh],
-        [gx + split + 2, gy, gw - split - 2, hSplit - 2],
-        [gx + split + 2, gy + hSplit + 2, gw - split - 2, gh - hSplit - 2]
-      ];
-      panes.forEach(([px, py, pw, ph], idx) => {
-        ctx.fillStyle = cSurf;
-        ctx.fillRect(px, py, pw, ph);
-        ctx.strokeStyle = idx === 1 ? cAcc : cBorder;
-        ctx.lineWidth = idx === 1 ? 1.4 : 1;
-        ctx.strokeRect(px, py, pw, ph);
-        ctx.fillStyle = hexAlpha(cAcc, idx === 1 ? 0.25 : 0.08);
-        ctx.fillRect(px + 1, py + 1, pw - 2, 11);
-        ctx.fillStyle = idx === 1 ? cAcc : hexAlpha(cText, 0.45);
-        ctx.fillRect(px + 5, py + 5, Math.min(34, pw * 0.32), 2.5);
-      });
-    } else if (sc.id === "form_studio") {
-      const gx = 16, gy = 30, gw = w - 32, gh = h - 64;
-      const sw = gw * 0.42;
-      const grad = ctx.createLinearGradient(gx, gy, gx + sw, gy + gh);
-      grad.addColorStop(0, `hsl(${(t * 28) % 360}, 85%, 62%)`);
-      grad.addColorStop(1, "#0f172a");
-      ctx.fillStyle = grad;
-      ctx.fillRect(gx, gy, sw, gh);
-      ctx.strokeStyle = cBorder;
-      ctx.strokeRect(gx, gy, sw, gh);
-      const rx = gx + sw + 12, rw = gw - sw - 12;
-      for (let i = 0; i < 4; i++) {
-        const ry = gy + i * (gh * 0.25);
-        const pct = 0.25 + 0.65 * Math.abs(Math.sin(t * 0.9 + i * 1.1));
-        ctx.fillStyle = cSurf;
-        ctx.fillRect(rx, ry, rw, 12);
-        ctx.fillStyle = i === 0 ? cAcc : "#22e695";
-        ctx.fillRect(rx, ry, rw * pct, 12);
-        ctx.strokeStyle = cBorder;
-        ctx.strokeRect(rx, ry, rw, 12);
-      }
-    } else if (sc.id === "overlay_studio") {
-      const gx = 16, gy = 26, gw = w - 32, gh = h - 58;
-      ctx.fillStyle = hexAlpha(cSurf, 0.6);
-      ctx.fillRect(gx, gy, gw, gh);
-      const mx = gx + 14, my = gy + 10, mw = gw * 0.44, mh = gh - 20;
-      ctx.fillStyle = cSurf;
-      ctx.fillRect(mx, my, mw, mh);
-      ctx.strokeStyle = cBorder;
-      ctx.strokeRect(mx, my, mw, mh);
-      const hi = Math.floor((t * 1.4) % 4);
-      for (let i = 0; i < 4; i++) {
-        const ry = my + 8 + i * ((mh - 16) / 4);
-        if (i === hi) {
-          ctx.fillStyle = hexAlpha(cAcc, 0.22);
-          ctx.fillRect(mx + 4, ry, mw - 8, 12);
-        }
-        ctx.fillStyle = i === hi ? cAcc : hexAlpha(cText, 0.5);
-        ctx.fillRect(mx + 10, ry + 5, mw * 0.55, 2.5);
-      }
-      const px = mx + mw - 6, py = my + 18 + hi * 6;
-      ctx.fillStyle = cBg;
-      ctx.fillRect(px, py, gw * 0.44, gh * 0.56);
-      ctx.strokeStyle = cAcc;
-      ctx.strokeRect(px, py, gw * 0.44, gh * 0.56);
-    } else if (sc.id === "timeline_studio") {
-      const gx = 14, gy = 28, gw = w - 28, gh = h - 62;
-      ctx.fillStyle = cSurf;
-      ctx.fillRect(gx, gy, gw, gh);
-      ctx.strokeStyle = cBorder;
-      ctx.strokeRect(gx, gy, gw, gh);
-      const cols = ["#38bdf8", "#f59e0b", "#22e695", "#f43f5e"];
-      for (let r = 0; r < 4; r++) {
-        const ry = gy + 12 + r * ((gh - 18) / 4);
-        const bx = gx + 10 + ((r * 27) % 40);
-        const bw = gw * (0.34 + 0.12 * (r % 2));
-        ctx.fillStyle = hexAlpha(cols[r], 0.25);
-        ctx.fillRect(bx, ry, bw, 10);
-        ctx.strokeStyle = cols[r];
-        ctx.strokeRect(bx, ry, bw, 10);
-        [bx, bx + bw * 0.5, bx + bw].forEach((kx) => {
-          ctx.fillStyle = cols[r];
-          ctx.beginPath();
-          ctx.moveTo(kx, ry + 1);
-          ctx.lineTo(kx + 4, ry + 5);
-          ctx.lineTo(kx, ry + 9);
-          ctx.lineTo(kx - 4, ry + 5);
-          ctx.closePath();
-          ctx.fill();
-        });
-      }
-      const head = gx + ((t * 48) % gw);
-      ctx.strokeStyle = cAcc;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(head, gy);
-      ctx.lineTo(head, gy + gh);
-      ctx.stroke();
     } else if (sc.id === "vector_studio") {
       const cx = w * 0.5, cy = h * 0.45, rad = Math.min(w, h) * 0.28;
       ctx.strokeStyle = hexAlpha(cAcc, 0.35);
@@ -1793,7 +1789,7 @@ function drawMiniPreviews(t) {
         ctx.lineTo(cx + Math.cos(a0) * rad, cy + Math.sin(a0) * rad);
         ctx.lineTo(cx + Math.cos(a1) * rad, cy + Math.sin(a1) * rad);
         ctx.closePath();
-        ctx.fillStyle = hexAlpha(i % 2 === 0 ? cAcc : "#22e695", 0.20);
+        ctx.fillStyle = hexAlpha(i % 2 === 0 ? cAcc : ok, 0.20);
         ctx.fill();
         ctx.stroke();
       }
@@ -1804,7 +1800,7 @@ function drawMiniPreviews(t) {
       ctx.strokeStyle = cAcc;
       ctx.lineWidth = 1.5;
       ctx.stroke();
-    } else {
+    } else if (sc.id === "lidar_scan") {
       const cx = w * 0.5;
       const cy = h * 0.45;
       const rad = Math.min(w, h) * 0.34;
@@ -1837,48 +1833,82 @@ function drawMiniPreviews(t) {
         ctx.fillStyle = i % 5 === 0 ? hexAlpha(cAcc, decay) : hexAlpha(cAcc2, decay);
         ctx.fillRect(cx + Math.cos(ang) * rr - 1.5, cy + Math.sin(ang) * rr - 1.5, 3, 3);
       }
+    } else {
+      drawDiagram(ctx, sc.id, w, h, state.themeColors, t);
     }
     ctx.restore();
   }
 }
 
+// A held chart repaints on interaction or geometry changes only.
+let queued = false;
+function schedule() {
+  if (queued) return;
+  queued = true;
+  requestAnimationFrame(tick);
+}
 function tick(ts) {
-  if (!state.lastTs) state.lastTs = ts;
-  const dt = Math.min(0.05, Math.max(0.001, (ts - state.lastTs) / 1000));
+  queued = false;
+  const dt = state.lastTs ? Math.min(.05, Math.max(.001, (ts - state.lastTs) / 1000)) : 1/60;
   state.lastTs = ts;
-  state.animTime += dt;
-
-  state.fpsFrames++;
-  state.fpsAccum += dt;
-  if (state.fpsAccum >= 0.5) {
-    state.fpsVal = Math.round(state.fpsFrames / state.fpsAccum);
-    document.getElementById("fps-label").textContent = String(state.fpsVal);
-    state.fpsFrames = 0;
-    state.fpsAccum = 0;
+  if (!state.held) {
+    state.animTime += dt;
+    state.fpsFrames++;
+    state.fpsAccum += dt;
+    if (state.fpsAccum >= .5) {
+      state.fpsVal = Math.round(state.fpsFrames / state.fpsAccum);
+      document.getElementById("fps-label").textContent = state.fpsVal + " FPS";
+      state.fpsFrames = 0;
+      state.fpsAccum = 0;
+    }
+    state.wasm.pg_step(dt);
+  } else {
+    document.getElementById("fps-label").textContent = "HELD";
   }
-
-  state.wasm.pg_step(dt);
-  applyThemeFromWasm();
+  captureRow();
+  applyThemeFromWasm(dt);
   drawTelemetryChart();
   drawMiniPreviews(state.animTime);
 
-  requestAnimationFrame(tick);
+  if (!state.held || state.blend) schedule();
+  else state.lastTs = 0;
 }
 
 function bindEvents() {
-  document.querySelectorAll(".seg-btn[data-theme]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const id = Number(btn.dataset.theme);
-      state.wasm.pg_set_theme(id);
-      syncThemeButtons(id);
-      setStatus(`THEME MORPHING &rarr; <strong>${THEME_NAMES[id].toUpperCase()}</strong>`);
-    });
+  for (const type of ["click", "keydown", "resize", "scroll"]) {
+    window.addEventListener(type, schedule, {passive:true});
+  }
+  new ResizeObserver(schedule).observe(document.getElementById("telemetry-canvas"));
+  document.querySelectorAll(".seg-btn[data-theme]").forEach(btn =>
+    btn.addEventListener("click", () => selectTheme(Number(btn.dataset.theme))));
+  document.getElementById("btn-cycle-theme").addEventListener("click", cycleTheme);
+  const controls = document.querySelectorAll("[data-edge]");
+  function edge(value) {
+    document.documentElement.dataset.edges = value;
+    updateStudioLinks();
+    for (const btn of controls) {
+      const match = btn.dataset.edge === value;
+      btn.classList.toggle("active", match);
+      btn.setAttribute("aria-pressed", String(match));
+    }
+  }
+  for (const btn of controls) btn.addEventListener("click", () => edge(btn.dataset.edge));
+  edge(StudioUI.edges);
+  window.addEventListener("studio-motion", updateMotion);
+  document.getElementById("reduce-motion").addEventListener("change", e => {
+    state.reduce = e.target.checked;
+    updateMotion();
   });
-
-  document.getElementById("btn-cycle-theme").addEventListener("click", () => {
-    const next = state.wasm.pg_cycle_theme();
-    syncThemeButtons(next);
-    setStatus(`THEME MORPHING &rarr; <strong>${THEME_NAMES[next].toUpperCase()}</strong>`);
+  document.getElementById("btn-hold").addEventListener("click", e => {
+    state.held = !state.held;
+    e.currentTarget.textContent = state.held ? "Play" : "Hold";
+  });
+  for (const btn of document.querySelectorAll("[data-plot]")) btn.addEventListener("click", () => {
+    state.plot = btn.dataset.plot;
+    for (const b of document.querySelectorAll("[data-plot]")) {
+      b.classList.toggle("active", b === btn);
+      b.setAttribute("aria-pressed", String(b === btn));
+    }
   });
 
   document.getElementById("btn-inspect-global").addEventListener("click", toggleGlobalInspect);
@@ -1892,8 +1922,12 @@ function bindEvents() {
       const m = Number(btn.dataset.sig);
       state.signalMode = m;
       state.wasm.pg_set_signal_mode(m);
+      warmHistory();
+      document.getElementById("chart-channel").textContent = "0" + (m + 1) + "  /  Synthetic input";
+      document.getElementById("signal-title").textContent = ["GPU frame time", "WASM throughput", "Harmonic motion"][m];
       document.querySelectorAll(".mini-btn[data-sig]").forEach((b) => {
         b.classList.toggle("active", Number(b.dataset.sig) === m);
+        b.setAttribute("aria-pressed", String(b === btn));
       });
     });
   });
@@ -1903,23 +1937,33 @@ function bindEvents() {
     setStatus(`INJECTED <strong>+5.0 SPIKE</strong> &middot; 1-2-5 TICKS AUTO-RESCALED`);
   });
 
-  document.getElementById("btn-chart-code").addEventListener("click", () => {
-    document.getElementById("chart-code-drawer").classList.toggle("open");
-  });
-
-  document.getElementById("btn-theme-code").addEventListener("click", () => {
-    document.getElementById("theme-code-drawer").classList.toggle("open");
-  });
+  for (const id of ["chart", "theme"]) {
+    const btn = document.getElementById("btn-" + id + "-code");
+    btn.addEventListener("click", () => {
+      const isOpen = document.getElementById(id + "-code-drawer").classList.toggle("open");
+      btn.setAttribute("aria-expanded", String(isOpen));
+    });
+  }
 
   const chartCanvas = document.getElementById("telemetry-canvas");
-  chartCanvas.addEventListener("mousemove", (e) => {
+  chartCanvas.addEventListener("pointermove", (e) => {
     const rect = chartCanvas.getBoundingClientRect();
     const nx = (e.clientX - rect.left - 46) / Math.max(1, rect.width - 60);
     state.wasm.pg_set_hover(nx, 1);
+    schedule();
   });
-  chartCanvas.addEventListener("mouseleave", () => {
+  chartCanvas.addEventListener("pointerleave", () => {
     state.wasm.pg_set_hover(0, 0);
+    schedule();
   });
+  chartCanvas.addEventListener("keydown", e => {
+    if (!["ArrowLeft", "ArrowRight", "Escape"].includes(e.key)) return;
+    e.preventDefault();
+    const meta = new Float32Array(state.mem.buffer, state.wasm.pg_get_chart_meta_ptr(), 32);
+    const i = meta[11] < 0 ? meta[0] - 1 : meta[11] + (e.key === "ArrowRight" ? 1 : -1);
+    state.wasm.pg_set_hover(Math.min(1, Math.max(0, i / (meta[0]-1))), e.key === "Escape" ? 0 : 1);
+  });
+  chartCanvas.addEventListener("blur", () => { state.wasm.pg_set_hover(0, 0); schedule(); });
 
   const inlineInput = document.getElementById("inline-fuzzy-input");
   inlineInput.addEventListener("input", () => renderInlineFuzzy(inlineInput.value));
@@ -1933,7 +1977,7 @@ function bindEvents() {
     if (flip) {
       const card = flip.closest(".showcase-card");
       const nowInspect = card.classList.toggle("inspecting");
-      flip.textContent = nowInspect ? "Live View" : "Inspect Code";
+      flip.textContent = nowInspect ? "Preview" : "Inspect";
       return;
     }
     const mount = e.target.closest(".btn-mount-frame");
@@ -1969,7 +2013,9 @@ function bindEvents() {
   document.getElementById("palette-modal").addEventListener("click", (e) => {
     if (e.target.id === "palette-modal") closePalette();
   });
-
+  document.getElementById("palette-modal").addEventListener("close", () => {
+    state.paletteOpen = false;
+  });
   const palInput = document.getElementById("palette-input");
   palInput.addEventListener("input", () => {
     state.paletteIdx = 0;
@@ -2001,6 +2047,7 @@ function bindEvents() {
   });
 
   window.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" && document.getElementById("api-modal").open) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       if (state.paletteOpen) closePalette(); else openPalette();
@@ -2012,13 +2059,11 @@ function bindEvents() {
       return;
     }
     const tag = (document.activeElement && document.activeElement.tagName || "").toLowerCase();
-    if (tag === "input" || tag === "textarea") return;
+    if (e.metaKey || e.altKey || e.ctrlKey || state.paletteOpen || tag === "input" || tag === "textarea") return;
 
     const k = e.key.toLowerCase();
     if (k === "t") {
-      const next = state.wasm.pg_cycle_theme();
-      syncThemeButtons(next);
-      setStatus(`THEME MORPHING &rarr; <strong>${THEME_NAMES[next].toUpperCase()}</strong>`);
+      cycleTheme();
     } else if (k === "i") {
       toggleGlobalInspect();
     } else if (k === "1") {
@@ -2033,6 +2078,7 @@ function bindEvents() {
 }
 
 async function boot() {
+  await StudioUI.loadFonts();
   buildSwatches();
   buildShowcaseCards();
   renderArchitectureTable();
@@ -2054,14 +2100,23 @@ async function boot() {
   state.mem = inst.exports.memory;
 
   state.wasm.pg_init(0xB100D019);
+  state.capacity = state.wasm.pg_get_chart_cap();
+  state.history = Array.from({length: 48}, () => new Float32Array(state.capacity));
+  warmHistory();
 
   document.getElementById("wasm-size-label").textContent = `${(state.wasmBytes / 1024).toFixed(1)} KB`;
   document.getElementById("wasm-imports-label").textContent = "ZERO IMPORTS";
 
   bindEvents();
+  const initial = PRESETS.indexOf(new URLSearchParams(location.search).get("theme"));
+  syncThemeButtons(initial < 0 ? 4 : initial);
+  if (!hostThemes[state.themePreset]) state.wasm.pg_snap_theme(state.themePreset);
+  document.documentElement.style.colorScheme = [1, 2].includes(state.themePreset) ? "light" : "dark";
+  updateMotion();
   applyThemeFromWasm();
+  setStatus(`Blood 0.0.19 &middot; ${SHOWCASES.length} studios`);
   renderInlineFuzzy("");
-  requestAnimationFrame(tick);
+  schedule();
 }
 
 boot().catch((err) => {

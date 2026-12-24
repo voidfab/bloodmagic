@@ -46,15 +46,21 @@ const tabF = () => new Float32Array(mem.buffer, BASE + OFF_TABS, 16 * TAB_STRIDE
 const tabU = () => new Uint32Array(mem.buffer, BASE + OFF_TABS, 16 * TAB_STRIDE);
 const histU = () => new Uint32Array(mem.buffer, BASE + OFF_HIST, 120 * 4);
 
+const { palette } = StudioUI;
 function themePalette(tid) {
   if (tid === 1) return { bg: "#eef2f7", surf: "#ffffff", elev: "#f1f5f9", bord: "#cbd5e1", txt: "#0f172a", muted: "#475569", lowFg: "#d5dce6", acc: "#0284c7", ok: "#059669", warn: "#d97706", err: "#e11d48" };
   if (tid === 2) return { bg: "#000000", surf: "#09090b", elev: "#18181b", bord: "#facc15", txt: "#ffffff", muted: "#e4e4e7", lowFg: "#3f3f46", acc: "#22d3ee", ok: "#4ade80", warn: "#facc15", err: "#fb7185" };
-  return { bg: "#070a10", surf: "#0f1522", elev: "#161f33", bord: "#253352", txt: "#e6eefc", muted: "#8ea1c2", lowFg: "#2a3348", acc: "#38bdf8", ok: "#10b981", warn: "#f59e0b", err: "#f43f5e" };
+  return {
+    bg: palette.bed, surf: palette.face, elev: palette.raised, bord: palette.rule,
+    txt: palette.ink, muted: palette.muted, acc: palette.signal,
+    ok: palette.ok, warn: palette.warn, err: palette.fault,
+    lowFg: "#292f34" // Deliberately low contrast for the audit sample.
+  };
 }
 
 function roundRect(c, x, y, w, h, r) {
   c.beginPath();
-  c.roundRect(x, y, w, h, r);
+  StudioUI.panelPath(c, x, y, w, h, r);
 }
 
 function drawStage() {
@@ -71,14 +77,14 @@ function drawStage() {
   document.getElementById("btn-toggle").classList.toggle("active", open);
   document.getElementById("btn-modal").classList.toggle("active", modal);
   dock.style.display = open ? "flex" : "none";
-  document.querySelector("main").style.gridTemplateColumns = open ? "1fr 370px" : "1fr";
+  document.querySelector("main").classList.toggle("collapsed", !open);
   document.querySelectorAll(".tabs button").forEach((b) => {
     b.classList.toggle("active", Number(b.dataset.mode) === mode);
   });
 
   ctx.fillStyle = pal.bg;
   ctx.fillRect(0, 0, stage.width, stage.height);
-  ctx.strokeStyle = tid === 1 ? "rgba(15,23,42,0.06)" : "rgba(148,163,184,0.08)";
+  ctx.strokeStyle = tid === 1 ? "rgba(15,23,42,0.06)" : "rgba(157,167,170,0.10)";
   ctx.lineWidth = 1;
   for (let gx = 0; gx < stage.width; gx += 32) { ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, stage.height); ctx.stroke(); }
   for (let gy = 0; gy < stage.height; gy += 32) { ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(stage.width, gy); ctx.stroke(); }
@@ -96,10 +102,10 @@ function drawStage() {
 
   // Toolbar
   drawBox(1, pal.surf, pal.bord, 0);
-  drawBox(2, pal.elev, pal.acc, 6);
+  drawBox(2, pal.elev, pal.bord, 6);
   drawBox(3, pal.elev, pal.bord, 6);
   drawBox(4, pal.elev, pal.bord, 6);
-  ctx.font = "600 12px ui-monospace, monospace";
+  ctx.font = "600 12px JetBrains Mono, monospace";
   ctx.fillStyle = pal.txt;
   ctx.fillText("Dashboard", 42, 26);
   ctx.fillStyle = pal.muted;
@@ -108,33 +114,33 @@ function drawStage() {
 
   // Hero card
   drawBox(5, pal.surf, pal.bord, 12);
-  ctx.font = "700 14px -apple-system, sans-serif";
+  ctx.font = '600 17px "IBM Plex Sans Condensed", sans-serif';
   ctx.fillStyle = pal.txt;
-  ctx.fillText("PRO-APP SAMPLE SURFACE // LIVE INSPECT TARGET", 46, 104);
-  ctx.font = "500 12px ui-monospace, monospace";
+  ctx.fillText("SAMPLE SURFACE   /   INSPECT TARGET", 46, 104);
+  ctx.font = "500 12px JetBrains Mono, monospace";
   ctx.fillStyle = fix ? pal.ok : pal.lowFg;
-  ctx.fillText(fix ? "WCAG AA Verified: Primary contrast >= 7.0:1" : "Low-contrast caption (1.42:1 fails WCAG AA 4.5:1)", 46, 136);
+  ctx.fillText(fix ? "Contrast corrected" : "Low-contrast caption (audit target)", 46, 136);
   drawBox(8, pal.elev, pal.bord, 8);
   const badge = drawBox(9, fix ? "rgba(16,185,129,.22)" : "rgba(245,158,11,.22)", fix ? pal.ok : pal.warn, 6);
   ctx.fillStyle = pal.txt;
-  ctx.font = "600 11px ui-monospace, monospace";
+  ctx.font = "600 11px JetBrains Mono, monospace";
   ctx.fillText(fix ? "Badge fits ClipHost" : "Overflowing ClipHost Badge >>", badge.x + 12, badge.y + 18);
 
   // Action card
   drawBox(10, pal.surf, pal.bord, 12);
-  ctx.font = "700 12px -apple-system, sans-serif";
+  ctx.font = '600 16px "IBM Plex Sans Condensed", sans-serif';
   ctx.fillStyle = pal.txt;
-  ctx.fillText("INTERACTIVE CONTROLS (OVERLAP & FOCUS AUDIT TARGETS)", 46, 298);
-  const btnSave = drawBox(11, pal.acc, "rgba(255,255,255,.25)", 8);
-  ctx.fillStyle = tid === 1 ? "#ffffff" : "#06101b";
-  ctx.font = "700 12px -apple-system, sans-serif";
+  ctx.fillText("CONTROL GROUP   /   HIT TARGETS", 46, 298);
+  const btnSave = drawBox(11, pal.txt, pal.bord, 8);
+  ctx.fillStyle = pal.bg;
+  ctx.font = "700 12px Inter, sans-serif";
   ctx.fillText("Save Scene", btnSave.x + 28, btnSave.y + 23);
   const btnExp = drawBox(12, pal.elev, pal.bord, 8);
   ctx.fillStyle = pal.txt;
   ctx.fillText("Export App", btnExp.x + 30, btnExp.y + 23);
   const btnUl = drawBox(13, pal.elev, pal.bord, 8);
   ctx.strokeStyle = pal.acc; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(btnUl.x + 24, btnUl.y + 19, 6, 0, Math.PI * 2); ctx.stroke();
-  ctx.font = "500 11px ui-monospace, monospace";
+  ctx.font = "500 11px JetBrains Mono, monospace";
   ctx.fillStyle = fix ? pal.ok : pal.warn;
   ctx.fillText(fix ? "Labeled icon btn" : "<- Unlabeled focusable", btnUl.x + 56, btnUl.y + 23);
   const sld = drawBox(14, pal.elev, pal.bord, 6);
@@ -144,7 +150,7 @@ function drawStage() {
   // Bottom mini sparkline
   roundRect(ctx, 24, 438, 608, 100, 10);
   ctx.fillStyle = pal.surf; ctx.fill(); ctx.strokeStyle = pal.bord; ctx.lineWidth = 1; ctx.stroke();
-  ctx.fillStyle = pal.muted; ctx.font = "600 11px ui-monospace, monospace";
+  ctx.fillStyle = pal.muted; ctx.font = "600 11px JetBrains Mono, monospace";
   ctx.fillText(`120-FRAME ROLLING BUDGET (p50 ${(h[20]/1000).toFixed(2)}ms · p95 ${(h[21]/1000).toFixed(2)}ms · p99 ${(h[22]/1000).toFixed(2)}ms · >16.67ms: ${h[24]})`, 42, 460);
   const hs = histU();
   for (let i = 0; i < 120; i++) {
@@ -162,14 +168,14 @@ function drawStage() {
     ctx.fillRect(0, 0, stage.width, stage.height);
     roundRect(ctx, 198, 166, 332, 180, 14);
     ctx.fillStyle = pal.elev; ctx.fill(); ctx.strokeStyle = pal.acc; ctx.lineWidth = 2; ctx.stroke();
-    ctx.fillStyle = pal.txt; ctx.font = "700 15px -apple-system, sans-serif";
-    ctx.fillText("Modal Focus Trap Active", 224, 200);
-    ctx.fillStyle = pal.muted; ctx.font = "12px ui-monospace, monospace";
+    ctx.fillStyle = pal.txt; ctx.font = '600 17px "IBM Plex Sans Condensed", sans-serif';
+    ctx.fillText("MODAL FOCUS TRAP", 224, 200);
+    ctx.fillStyle = pal.muted; ctx.font = "12px JetBrains Mono, monospace";
     ctx.fillText("Tab cycles strictly inside scope #200", 224, 224);
     ctx.fillStyle = pal.err; ctx.fillText("Press [M] to release modal trap", 224, 248);
-    for (const [id, lbl, bg, fg] of [[15, "Cancel", pal.surf, pal.txt], [16, "Apply", pal.acc, "#06101b"], [17, "Close", pal.surf, pal.txt]]) {
+    for (const [id, lbl, bg, fg] of [[15, "Cancel", pal.surf, pal.txt], [16, "Apply", pal.txt, pal.bg], [17, "Close", pal.surf, pal.txt]]) {
       const r = drawBox(id, bg, pal.bord, 7);
-      ctx.fillStyle = fg; ctx.font = "600 12px -apple-system, sans-serif";
+      ctx.fillStyle = fg; ctx.font = "600 12px Inter, sans-serif";
       ctx.fillText(lbl, r.x + 18, r.y + 21);
     }
   }
@@ -178,15 +184,15 @@ function drawStage() {
   if (open) {
     if (mode === 0) {
       const bx = boxArr();
-      ctx.fillStyle = "rgba(245,158,11,0.32)"; ctx.fillRect(bx[0], bx[1], bx[2], bx[3]);
-      ctx.fillStyle = "rgba(16,185,129,0.32)"; ctx.fillRect(bx[8], bx[9], bx[10], bx[11]);
-      ctx.fillStyle = "rgba(56,189,248,0.38)"; ctx.fillRect(bx[12], bx[13], bx[14], bx[15]);
-      ctx.setLineDash([4, 3]); ctx.strokeStyle = "#f59e0b"; ctx.strokeRect(bx[0], bx[1], bx[2], bx[3]);
-      ctx.setLineDash([]); ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.5; ctx.strokeRect(bx[4], bx[5], bx[6], bx[7]);
+      ctx.fillStyle = pal.warn + "38"; ctx.fillRect(bx[0], bx[1], bx[2], bx[3]);
+      ctx.fillStyle = pal.ok + "38"; ctx.fillRect(bx[8], bx[9], bx[10], bx[11]);
+      ctx.fillStyle = pal.acc + "40"; ctx.fillRect(bx[12], bx[13], bx[14], bx[15]);
+      ctx.setLineDash([4, 3]); ctx.strokeStyle = pal.warn; ctx.strokeRect(bx[0], bx[1], bx[2], bx[3]);
+      ctx.setLineDash([]); ctx.strokeStyle = pal.acc; ctx.lineWidth = 1.5; ctx.strokeRect(bx[4], bx[5], bx[6], bx[7]);
       const lbl = `${LABELS[nu[sel * NODE_STRIDE + 10]] || "node"} ${Math.round(bx[6])}x${Math.round(bx[7])}`;
       roundRect(ctx, bx[4], Math.max(8, bx[5] - 28), lbl.length * 7.4 + 18, 22, 6);
-      ctx.fillStyle = "rgba(7,12,22,0.92)"; ctx.fill(); ctx.strokeStyle = pal.acc; ctx.stroke();
-      ctx.fillStyle = "#38bdf8"; ctx.font = "600 11px ui-monospace, monospace";
+      ctx.fillStyle = pal.elev; ctx.fill(); ctx.strokeStyle = pal.acc; ctx.stroke();
+      ctx.fillStyle = pal.acc; ctx.font = "600 11px JetBrains Mono, monospace";
       ctx.fillText(lbl, bx[4] + 9, Math.max(23, bx[5] - 13));
     } else if (mode === 1) {
       const tf = tabF(), tu = tabU();
@@ -208,7 +214,7 @@ function drawStage() {
         ctx.setLineDash([]);
         ctx.fillStyle = isFoc ? pal.ok : lcol;
         ctx.beginPath(); ctx.arc(tf[o], tf[o + 1], 11, 0, Math.PI * 2); ctx.fill();
-        ctx.fillStyle = "#06101b"; ctx.font = "700 11px ui-monospace, monospace";
+        ctx.fillStyle = "#06101b"; ctx.font = "700 11px JetBrains Mono, monospace";
         ctx.fillText(String(tu[o + 4]), tf[o] - 3.5, tf[o + 1] + 4);
       }
     } else if (mode === 2) {
@@ -306,8 +312,8 @@ function renderDock(h, mode, fix, sel, pal) {
       const lay = hs[i * 4], pnt = hs[i * 4 + 1], gpu = hs[i * 4 + 2], tot = hs[i * 4 + 3];
       const x = 8 + i * 2.7;
       const hl = (lay / 22000) * 165, hp = (pnt / 22000) * 165, hg = (gpu / 22000) * 165;
-      wf.fillStyle = "#38bdf8"; wf.fillRect(x, 180 - hl, 1.9, hl);
-      wf.fillStyle = "#a855f7"; wf.fillRect(x, 180 - hl - hp, 1.9, hp);
+      wf.fillStyle = pal.acc; wf.fillRect(x, 180 - hl, 1.9, hl);
+      wf.fillStyle = pal.muted; wf.fillRect(x, 180 - hl - hp, 1.9, hp);
       wf.fillStyle = tot > 16670 ? pal.err : pal.ok; wf.fillRect(x, 180 - hl - hp - hg, 1.9, hg);
     }
     const by = 180 - (16670 / 22000) * 165;
@@ -339,4 +345,5 @@ window.addEventListener("keydown", (e) => {
   else if (["1", "2", "3", "4"].includes(e.key)) { ex.set_mode(Number(e.key) - 1); drawStage(); }
 });
 
+await StudioUI.loadFonts();
 drawStage();

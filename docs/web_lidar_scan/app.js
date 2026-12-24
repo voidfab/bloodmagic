@@ -377,20 +377,26 @@ class WebGpuLidarRenderer {
     );
   }
 
-  render(uniformsF32) {
+  render(uniformsF32, advance, scanOnly = false) {
     this.device.queue.writeBuffer(this.uniformBuf, 0, uniformsF32.buffer, uniformsF32.byteOffset, UNIFORM_BYTES);
 
     const rays = Math.max(1, Math.min(4096, Math.round(uniformsF32[18])));
     const enc = this.device.createCommandEncoder();
 
     // 1. Compute Pass: age 65,536 points + volumetric SDF raymarch sweep
-    const cp = enc.beginComputePass();
-    cp.setBindGroup(0, this.bindGroups.compute);
-    cp.setPipeline(this.pipes.age);
-    cp.dispatchWorkgroups(MAX_POINTS / 256);
-    cp.setPipeline(this.pipes.sweep);
-    cp.dispatchWorkgroups(Math.ceil(rays / 64));
-    cp.end();
+    if (advance) {
+      const cp = enc.beginComputePass();
+      cp.setBindGroup(0, this.bindGroups.compute);
+      cp.setPipeline(this.pipes.age);
+      cp.dispatchWorkgroups(MAX_POINTS / 256);
+      cp.setPipeline(this.pipes.sweep);
+      cp.dispatchWorkgroups(Math.ceil(rays / 64));
+      cp.end();
+    }
+    if (scanOnly) {
+      this.device.queue.submit([enc.finish()]);
+      return;
+    }
 
     // 2. Render Pass A: 65,536-point additive HDR Gaussian splat
     const rpSplat = enc.beginRenderPass({
@@ -463,8 +469,7 @@ class Canvas2DLidarFallback {
     return [bestD, bestCls];
   }
 
-  render(u) {
-    const ctx = this.ctx;
+  scan(u) {
     const dt = u[3];
     const halfLife = Math.max(u[16], 1.0);
     if (u[23] > 0.5) {
@@ -513,7 +518,13 @@ class Canvas2DLidarFallback {
         if (t > 24) break;
       }
     }
+  }
 
+  render(u, advance, scanOnly = false) {
+    if (advance) this.scan(u);
+    if (scanOnly) return;
+    const halfLife = Math.max(u[16], 1.0);
+    const ctx = this.ctx;
     ctx.fillStyle = "#04080d";
     ctx.fillRect(0, 0, STAGE_W, STAGE_H);
     const cy = Math.cos(u[7]), sy = Math.sin(u[7]);
@@ -558,6 +569,7 @@ function fmtSigned(v) {
 }
 
 async function boot() {
+  await StudioUI.loadFonts();
   const canvas = document.getElementById("lidar-canvas");
   const badgeEl = document.getElementById("status-badge");
   const opticalEl = document.getElementById("optical-readout");
@@ -604,6 +616,15 @@ async function boot() {
   if (!renderer) {
     renderer = new Canvas2DLidarFallback(canvas);
   }
+  // Warm up the CPU and GPU together. Each fan tick writes a different
+  // slice of the point buffer. Defer presentation until the room is visible.
+  if (StudioUI.reduced) {
+    const u = new Float32Array(wasm.memory.buffer, uniformsPtr, UNIFORM_FLOATS);
+    for (let i = 0; i < 47; i++) {
+      wasm.step_lidar(32);
+      renderer.render(u, true, true);
+    }
+  }
 
   const audio = new LidarAudioEngine();
   let currentPalette = 0;
@@ -634,6 +655,7 @@ async function boot() {
 
   function selectMode(modeId) {
     audio.triggerKeycap(0.95 + modeId * 0.06);
+    requestTick();
     if (modeId === 3) {
       wasm.trigger_clear();
       syncUi(0, currentPalette, overdriveOn);
@@ -647,6 +669,7 @@ async function boot() {
   function cyclePalette() {
     const nextPal = (currentPalette + 1) % 4;
     wasm.set_palette(nextPal);
+    requestTick();
     audio.triggerKeycap(1.12);
     const u = new Float32Array(wasm.memory.buffer, uniformsPtr, UNIFORM_FLOATS);
     syncUi(Math.round(u[40]), Math.round(u[11]), u[39] > 0.5);
@@ -654,6 +677,7 @@ async function boot() {
 
   function toggleOverdrive() {
     const armed = (wasm.toggle_overdrive() >>> 0) === 1;
+    requestTick();
     audio.triggerKeycap(armed ? 0.72 : 1.05);
     const u = new Float32Array(wasm.memory.buffer, uniformsPtr, UNIFORM_FLOATS);
     syncUi(Math.round(u[40]), Math.round(u[11]), armed);
@@ -703,6 +727,7 @@ async function boot() {
   window.addEventListener("keydown", (ev) => {
     const k = ev.key.toLowerCase();
     keys.add(k);
+    if (["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright"].includes(k)) requestTick();
     if (k === "1") selectMode(0);
     else if (k === "2") selectMode(1);
     else if (k === "3") selectMode(2);
@@ -712,6 +737,7 @@ async function boot() {
     else if (k === "m") audioBtn?.click();
   });
   window.addEventListener("keyup", (ev) => keys.delete(ev.key.toLowerCase()));
+  window.addEventListener("blur", () => keys.clear());
 
   syncUi(0, 0, false);
 
@@ -740,8 +766,8 @@ async function boot() {
   let fps = 60;
   let uiTick = 0;
 
-  function frame(now) {
-    const dtMs = Math.min(Math.max(now - lastTs, 1.0), 40.0);
+  function frame(now, paused, advance) {
+    const dtMs = paused ? (advance ? 1000 / 60 : 0) : Math.min(Math.max(now - lastTs, 1.0), 40.0);
     lastTs = now;
 
     // Continuous WASD walk inside the subterranean pillar hall
@@ -757,7 +783,7 @@ async function boot() {
     }
 
     // 1. Step pure Blood WASM 3D LIDAR engine
-    wasm.step_lidar(dtMs);
+    if (advance) wasm.step_lidar(dtMs);
 
     // 2. Zero-copy Float32Array view directly over Blood WASM linear memory
     const u = new Float32Array(wasm.memory.buffer, uniformsPtr, UNIFORM_FLOATS);
@@ -771,11 +797,13 @@ async function boot() {
     audio.updateContinuous(u[41], u[42], u[35], u[39] > 0.5, u[44]);
 
     // 4. Dispatch WebGPU dual-pass compute + HDR splat + ACES resolve
-    renderer.render(u);
+    renderer.render(u, advance);
 
     // 5. Update FPS & HUD telemetry readouts
-    fpsAccum += dtMs;
-    fpsFrames += 1;
+    if (!paused) {
+      fpsAccum += dtMs;
+      fpsFrames++;
+    }
     if (fpsAccum >= 400) {
       fps = Math.round((fpsFrames * 1000) / fpsAccum);
       fpsAccum = 0;
@@ -783,7 +811,7 @@ async function boot() {
     }
 
     uiTick = (uiTick + 1) % 6;
-    if (uiTick === 0) {
+    if (paused || uiTick === 0) {
       const pts = Math.round(u[37]);
       const dist = u[32];
       const brg = Math.round(u[33]) % 360;
@@ -793,7 +821,7 @@ async function boot() {
       const statusWord = over || crit ? "BREACH" : dist < 9.5 ? "CONTACT" : "SCANNING";
 
       if (badgeEl) {
-        badgeEl.textContent = `BLOOD WASM (${wasmKB} KB) · ${renderer.backendName} · ${fps} FPS`;
+        badgeEl.textContent = `BLOOD WASM (${wasmKB} KB) · ${renderer.backendName} · ${paused ? "PAUSED" : fps + " FPS"}`;
       }
       if (opticalEl) {
         opticalEl.textContent = `OPTICAL: 0.00 LUX // LIDAR: ${statusWord}`;
@@ -816,11 +844,10 @@ async function boot() {
         bayAnom.textContent = `DIST ${dist.toFixed(1)} M · BRG ${brgStr} DEG · ${statusWord}`;
       }
     }
-
-    requestAnimationFrame(frame);
   }
 
-  requestAnimationFrame(frame);
+  const requestTick = StudioUI.simulation(canvas, document.getElementById("btn-play"),
+    document.getElementById("btn-step"), frame);
 }
 
 boot().catch((err) => {

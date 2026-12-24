@@ -17,48 +17,33 @@ const REGIONS = [
 const STATUS_LABELS = ["HEALTHY", "DEGRADED", "CRITICAL", "DRAINING"];
 const TIER_TAGS = ["CLU", "REG", "POD", "WRK"];
 
+const { palette } = StudioUI;
 const THEMES = [
   {
-    name: "OBSIDIAN GRID",
+    name: "INDUSTRIAL",
     scheme: "dark",
-    css: {
-      bg: "#090d14", chrome: "#0e1420", chromeHi: "#151e30",
-      border: "#223047", borderHi: "#38bdf8", text: "#e6edf7",
-      muted: "#7f92b0", accent: "#38bdf8", emerald: "#22e695",
-      amber: "#f59e0b", crimson: "#f43f5e", drain: "#94a3b8"
-    },
-    bg: "#090d14",
-    rowEven: "#090d14",
-    rowOdd: "#0c121c",
-    rowHover: "#131d2e",
-    rowSel: "rgba(56, 189, 248, 0.16)",
-    rowActive: "rgba(56, 189, 248, 0.24)",
-    hdrBg: "#0f1624",
-    hdrSortedBg: "#132036",
-    pinnedBg: "#0b1019",
-    pinnedOdd: "#0e1522",
-    gridLine: "#1a2538",
-    hdrLine: "#283954",
-    text: "#e6edf7",
-    textMuted: "#7f92b0",
-    textDim: "#566885",
-    accent: "#38bdf8",
-    treeLine: "#314666",
-    barTrack: "#182336",
-    statusFg: ["#22e695", "#f59e0b", "#fb7185", "#94a3b8"],
-    statusBg: [
-      "rgba(34, 230, 149, 0.12)",
-      "rgba(245, 158, 11, 0.14)",
-      "rgba(244, 63, 94, 0.16)",
-      "rgba(148, 163, 184, 0.13)"
-    ],
-    statusBorder: [
-      "rgba(34, 230, 149, 0.45)",
-      "rgba(245, 158, 11, 0.50)",
-      "rgba(244, 63, 94, 0.55)",
-      "rgba(148, 163, 184, 0.40)"
-    ],
-    shadow: "rgba(0, 0, 0, 0.55)"
+    css: StudioUI.chrome,
+    bg: palette.bed,
+    rowEven: palette.bed,
+    rowOdd: palette.face,
+    rowHover: palette.raised,
+    rowSel: palette.signal + "14",
+    rowActive: palette.signal + "24",
+    hdrBg: palette.face,
+    hdrSortedBg: palette.raised,
+    pinnedBg: palette.bed,
+    pinnedOdd: palette.face,
+    gridLine: palette.rule,
+    hdrLine: palette.rule,
+    text: palette.ink,
+    textMuted: palette.secondary,
+    textDim: palette.muted,
+    accent: palette.signal,
+    treeLine: palette.edge,
+    barTrack: palette.rule,
+    statusFg: [palette.ok, palette.warn, palette.fault, palette.muted],
+    statusBg: [palette.ok, palette.warn, palette.fault, palette.muted].map(c => c + "14"),
+    shadow: "transparent"
   },
   {
     name: "PAPER LEDGER",
@@ -385,7 +370,7 @@ function syncChrome(st, cols) {
 
 function drawCellText(text, x, y, w, align, color, bold = false) {
   ctx.fillStyle = color;
-  ctx.font = `${bold ? "700 " : "500 "}11.5px "SF Mono", ui-monospace, Menlo, Consolas, monospace`;
+  ctx.font = `${bold ? "700 " : "500 "}11.5px JetBrains Mono, monospace`;
   ctx.textBaseline = "middle";
   const pad = 10;
   if (align === 2) {
@@ -407,17 +392,22 @@ function drawStatusBadge(statusIdx, x, y, w, theme) {
   const bx = Math.round(x + (w - bw) * 0.5) + 0.5;
   const by = Math.round(y - bh * 0.5) + 0.5;
 
-  ctx.fillStyle = theme.statusBg[statusIdx];
-  ctx.fillRect(bx, by, bw, bh);
-  ctx.strokeStyle = theme.statusBorder[statusIdx];
-  ctx.lineWidth = 1;
-  ctx.strokeRect(bx, by, bw, bh);
+  if (theme.statusBorder) {
+    ctx.beginPath();
+    StudioUI.panelPath(ctx, bx, by, bw, bh, 4);
+    ctx.fillStyle = theme.statusBg[statusIdx];
+    ctx.fill();
+    ctx.strokeStyle = theme.statusBorder[statusIdx];
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
 
   // Leading square status pip
   ctx.fillStyle = theme.statusFg[statusIdx];
   ctx.fillRect(bx + 6, by + 6, 5, 5);
 
-  ctx.font = `700 9.5px "SF Mono", ui-monospace, Menlo, Consolas, monospace`;
+  if (!theme.statusBorder && statusIdx === 0) ctx.fillStyle = theme.textMuted;
+  ctx.font = '400 10.5px "JetBrains Mono", monospace';
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
   ctx.fillText(label, bx + 15, y + 0.5);
@@ -428,7 +418,7 @@ function drawCpuBar(cpuPct, x, y, w, theme) {
   const textW = 46;
   const barX = x + pad;
   const barW = Math.max(24, w - pad * 2 - textW - 8);
-  const barH = 7;
+  const barH = theme.statusBorder ? 7 : 4;
   const barY = Math.round(y - barH * 0.5);
 
   ctx.fillStyle = theme.barTrack;
@@ -437,7 +427,7 @@ function drawCpuBar(cpuPct, x, y, w, theme) {
   const frac = Math.max(0, Math.min(1, cpuPct / 100));
   const fillCol = cpuPct >= 85 ? theme.statusFg[2]
     : cpuPct >= 65 ? theme.statusFg[1]
-    : theme.statusFg[0];
+    : theme === THEMES[0] ? theme.textMuted : theme.statusFg[0];
   ctx.fillStyle = fillCol;
   ctx.fillRect(barX, barY, Math.max(2, Math.round(barW * frac)), barH);
 
@@ -455,7 +445,7 @@ function drawSparkline(samples, statusIdx, x, y, w, theme) {
   const sh = 18;
   const sx = x + padX;
   const sy = y - sh * 0.5;
-  const col = theme.statusFg[statusIdx];
+  const col = theme === THEMES[0] && statusIdx === 0 ? theme.textMuted : theme.statusFg[statusIdx];
 
   // Baseline grid rule
   ctx.strokeStyle = theme.gridLine;
@@ -504,7 +494,7 @@ function drawNodeIdCell(row, x, rowTop, w, theme) {
 
   if (!row.isTree) {
     // 100K flat fleet node id: highlight role suffix subtly
-    ctx.font = `600 11.5px "SF Mono", ui-monospace, Menlo, Consolas, monospace`;
+    ctx.font = `600 11.5px JetBrains Mono, monospace`;
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
     const dash = row.label.lastIndexOf("-");
@@ -514,7 +504,7 @@ function drawNodeIdCell(row, x, rowTop, w, theme) {
       ctx.fillStyle = theme.text;
       ctx.fillText(prefix, x + 12, cy);
       const pw = ctx.measureText(prefix).width;
-      ctx.fillStyle = theme.accent;
+      ctx.fillStyle = row.active ? theme.accent : theme.textMuted;
       ctx.fillText(role, x + 12 + pw, cy);
     } else {
       ctx.fillStyle = theme.text;
@@ -578,14 +568,14 @@ function drawNodeIdCell(row, x, rowTop, w, theme) {
 
   // Subtle depth tier tag
   const tag = TIER_TAGS[d] || "WRK";
-  ctx.font = `700 8.5px "SF Mono", ui-monospace, Menlo, Consolas, monospace`;
+  ctx.font = `700 8.5px JetBrains Mono, monospace`;
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
   ctx.fillStyle = theme.textDim;
   ctx.fillText(tag, nodeX + 14, cy + 0.5);
 
   // Node label
-  ctx.font = `${d <= 1 ? "700 " : "500 "}11.5px "SF Mono", ui-monospace, Menlo, Consolas, monospace`;
+  ctx.font = `${d <= 1 ? "700 " : "500 "}11.5px JetBrains Mono, monospace`;
   ctx.fillStyle = d === 0 ? theme.accent : theme.text;
   ctx.fillText(row.label, nodeX + 36, cy);
 }
@@ -608,7 +598,7 @@ function drawHeaderCell(col, x, w, theme, isHovered, isDivHover) {
   const arrow = col.sortDir === 1 ? " \u25B2" : col.sortDir === 2 ? " \u25BC" : "";
   const label = col.title + arrow;
   ctx.fillStyle = col.sortDir !== 0 ? theme.accent : theme.textMuted;
-  ctx.font = `700 10px "SF Mono", ui-monospace, Menlo, Consolas, monospace`;
+  ctx.font = `700 10px JetBrains Mono, monospace`;
   ctx.textBaseline = "middle";
   const pad = 10;
   if (col.align === 2) {
@@ -813,7 +803,7 @@ function renderFrame(dtMs) {
   // Empty filter state message
   if (visCount === 0) {
     ctx.fillStyle = theme.textMuted;
-    ctx.font = `600 12px "SF Mono", ui-monospace, Menlo, Consolas, monospace`;
+    ctx.font = `600 12px JetBrains Mono, monospace`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText("NO MATCHING NODES — PRESS ESC TO CLEAR FILTER", state.viewW * 0.5, HDR_H + (state.viewH - HDR_H) * 0.45);
@@ -1157,6 +1147,7 @@ function bindEvents() {
 }
 
 async function boot() {
+  await StudioUI.loadFonts();
   const resp = await fetch("./datagrid_studio.wasm");
   if (!resp.ok) throw new Error(`Failed to load datagrid_studio.wasm: ${resp.status}`);
   const bytes = await resp.arrayBuffer();

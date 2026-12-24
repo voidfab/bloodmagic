@@ -1,19 +1,19 @@
-const THEME_NAMES = ["OBSIDIAN PRO", "PAPER LIGHT", "TERMINAL MINT"];
-const RAMP_NAMES = ["MAGMA", "VIRIDIS", "ICE-AMBER"];
+const THEME_NAMES = ["INDUSTRIAL", "PAPER LIGHT", "TERMINAL MINT"];
+const RAMP_NAMES = ["OXIDE", "VIRIDIS", "ICE-AMBER"];
 const MODE_NAMES = ["4-PANE", "STREAM", "OHLC", "LATENCY", "THERMAL"];
 const BAR_LABELS = ["INGEST", "PARSE", "ROUTER", "EMBED", "INFER", "TTS", "ENCODE", "FLUSH"];
 
 const PAD_QUAD = { l: 0.095, r: 0.965, t: 0.155, b: 0.865, gap: 5, hdr: 29 };
 const PAD_SOLO = { l: 0.068, r: 0.972, t: 0.105, b: 0.895, gap: 7, hdr: 36 };
 
+const { palette } = StudioUI;
 const PALETTES = [
   {
-    // 0: Obsidian Pro
-    bg: "#070a10", card: "#0d131f", plotBg: "#090d15", headerBg: "#111927",
-    border: "#24334b", grid: "#182335", text: "#e6eef8", muted: "#7f94b0",
-    req: "#22d3ee", gpu: "#f5b938", tok: "#a855f7", ema: "#ecf4fe",
-    bull: "#22e695", bear: "#f43f5e", cross: "#99bee8",
-    tipBg: "rgba(9, 14, 24, 0.93)", tipBorder: "#344b6e", light: false
+    bg: palette.bed, card: palette.face, plotBg: palette.bed, headerBg: palette.face,
+    border: palette.rule, grid: palette.rule, text: palette.ink, muted: palette.muted,
+    req: palette.signal, gpu: palette.info, tok: palette.ok, ema: palette.secondary,
+    bull: palette.ok, bear: palette.fault, cross: palette.secondary,
+    tipBg: palette.raised, tipBorder: palette.edge, light: false
   },
   {
     // 1: Paper Light
@@ -34,16 +34,22 @@ const PALETTES = [
 ];
 
 const RAMP_STOPS = [
-  // 0: Magma
-  [[5, 4, 22], [72, 20, 113], [182, 55, 121], [250, 134, 57], [253, 244, 181]],
+  // 0: Oxide. Preserve Magma in the alternate palettes.
+  [[10, 13, 15], [56, 63, 65], [136, 74, 53], [255, 113, 61], [251, 234, 194]],
   // 1: Viridis
   [[68, 1, 84], [65, 68, 135], [42, 120, 142], [68, 173, 117], [253, 231, 37]],
   // 2: Ice-Amber
   [[9, 19, 42], [17, 83, 141], [56, 198, 224], [247, 190, 66], [254, 243, 209]]
 ];
+const MAGMA = [[5, 4, 22], [72, 20, 113], [182, 55, 121], [250, 134, 57], [253, 244, 181]];
+function rampStops(theme, id) {
+  return theme !== 0 && id === 0 ? MAGMA : RAMP_STOPS[id];
+}
+function rampName(theme, id) {
+  return theme !== 0 && id === 0 ? "MAGMA" : RAMP_NAMES[id];
+}
 
-function sampleRampRGB(t, rampId) {
-  const stops = RAMP_STOPS[rampId % 3];
+function sampleRampRGB(t, stops) {
   const u = Math.max(0, Math.min(1, t)) * 4;
   const i = Math.min(3, Math.floor(u));
   const f = u - i;
@@ -88,7 +94,8 @@ const app = {
   lastFocus: -1,
   lastRamp: -1,
   lastLive: -1,
-  uniformData: new Float32Array(16)
+  // 16 chart scalars, geometry vec4, 13 palette colors and five ramp stops.
+  uniformData: new Float32Array(16 + (1 + 13 + 5) * 4)
 };
 
 function updateBadge() {
@@ -142,7 +149,7 @@ async function initWebGPU(canvas) {
     });
 
     const mkBuf = (size, usage) => device.createBuffer({ size, usage });
-    const uniformBuf = mkBuf(64, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    const uniformBuf = mkBuf(app.uniformData.byteLength, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     const streamBuf  = mkBuf(256 * 16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
     const candleBuf  = mkBuf(64 * 32, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
     const barBuf     = mkBuf(24 * 16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
@@ -171,8 +178,18 @@ async function initWebGPU(canvas) {
   }
 }
 
+// Preserve the WASM's logical coordinates while reserving enough room for
+// axis ticks on narrow screens. Both renderers consume the same bounds.
+function chartPadding(focus, width) {
+  const pad = focus ? PAD_SOLO : PAD_QUAD;
+  const paneW = focus ? width : width / 2;
+  if (paneW > 900) return pad;
+  return { ...pad, l: Math.max(pad.l, Math.min(0.19, 42 / paneW)),
+    r: Math.min(pad.r, 1 - Math.min(0.15, 31 / paneW)) };
+}
+
 function getPaneRects(focus, viewW, viewH) {
-  const pad = focus === 0 ? PAD_QUAD : PAD_SOLO;
+  const pad = chartPadding(focus, viewW);
   const list = [];
   if (focus === 0) {
     const hw = viewW * 0.5, hh = viewH * 0.5;
@@ -222,6 +239,20 @@ function renderWebGPU() {
   u[13] = hv[3];  // hover_v
   u[14] = hv[4];  // hover_idx
   u[15] = hv[5];  // hover_sub
+  u[16] = ["square", "chamfered", "rounded"].indexOf(StudioUI.edges);
+  u[17] = Number(StudioUI.reduced);
+  const pad = chartPadding(hv[19], app.viewW);
+  u[18] = pad.l;
+  u[19] = pad.r;
+  const theme = Math.round(hv[18]), ramp = Math.round(hv[21]);
+  if (theme !== app.lastTheme || ramp !== app.lastRamp) {
+    const pal = PALETTES[theme];
+    // Matches get_palette in charts.wgsl.
+    const colors = [pal.bg, pal.card, pal.plotBg, pal.headerBg, pal.border, pal.grid,
+      pal.req, pal.gpu, pal.tok, pal.ema, pal.bull, pal.bear, pal.cross];
+    colors.forEach((hex, i) => u.set(StudioUI.rgb(hex), 20 + i * 4));
+    rampStops(theme, ramp).forEach((color, i) => u.set(color.map(c => c / 255), 72 + i * 4));
+  }
 
   const q = g.device.queue;
   q.writeBuffer(g.uniformBuf, 0, u);
@@ -255,6 +286,7 @@ function renderCanvas2DFallback() {
   const focus = Math.round(hv[19]);
   const ramp = Math.round(hv[21]) % 3;
   const pal = PALETTES[theme];
+  const stops = rampStops(theme, ramp);
   const xmin = hv[12], xmax = hv[13], xspan = Math.max(0.001, xmax - xmin);
 
   ctx.save();
@@ -265,13 +297,18 @@ function renderCanvas2DFallback() {
   const panes = getPaneRects(focus, app.viewW, app.viewH);
   for (const p of panes) {
     const isHov = hv[0] > 0.5 && Math.round(hv[1]) === p.id;
+    ctx.save();
+    ctx.beginPath();
+    StudioUI.panelPath(ctx, p.cx + 0.5, p.cy + 0.5, p.cw - 1, p.ch - 1, 10);
     ctx.fillStyle = pal.card;
-    ctx.fillRect(p.cx, p.cy, p.cw, p.ch);
+    ctx.fill();
+    ctx.clip();
     ctx.fillStyle = pal.headerBg;
     ctx.fillRect(p.cx, p.cy, p.cw, p.hdr);
-    ctx.strokeStyle = isHov ? pal.req : pal.border;
+    ctx.restore();
+    ctx.strokeStyle = theme && isHov ? pal.req : pal.border;
     ctx.lineWidth = 1;
-    ctx.strokeRect(p.cx + 0.5, p.cy + 0.5, p.cw - 1, p.ch - 1);
+    ctx.stroke();
     ctx.beginPath();
     ctx.moveTo(p.cx, p.cy + p.hdr + 0.5);
     ctx.lineTo(p.cx + p.cw, p.cy + p.hdr + 0.5);
@@ -301,7 +338,7 @@ function renderCanvas2DFallback() {
 
       // Area under REQ/S
       const grad = ctx.createLinearGradient(0, p.py, 0, p.py + p.ph);
-      grad.addColorStop(0, pal.light ? "rgba(2,132,199,0.22)" : "rgba(34,211,238,0.28)");
+      grad.addColorStop(0, pal.req + (theme === 0 ? "29" : "40"));
       grad.addColorStop(1, "rgba(0,0,0,0)");
       ctx.beginPath();
       ctx.moveTo(toX(i0), p.py + p.ph);
@@ -409,7 +446,7 @@ function renderCanvas2DFallback() {
         ctx.beginPath(); ctx.moveTo(p.px, y); ctx.lineTo(p.px + p.pw, y); ctx.stroke();
       }
       const catW = p.pw / 8;
-      const cols = [pal.req, pal.gpu, pal.bear];
+      const cols = [pal.req, pal.gpu, theme === 0 ? pal.bull : pal.bear];
       for (let c = 0; c < 8; c++) {
         if (isHov && Math.round(hv[4]) === c) {
           ctx.fillStyle = pal.light ? "rgba(15,29,46,0.06)" : "rgba(255,255,255,0.05)";
@@ -433,14 +470,14 @@ function renderCanvas2DFallback() {
         }
       }
     } else {
-      // Bilinear 64x32 offscreen image upscaled smoothly
+      // Upscale the bilinear color field and draw contours at screen resolution.
       if (!app.heatOff) {
         app.heatOff = document.createElement("canvas");
         app.heatOff.width = 96;
         app.heatOff.height = 48;
       }
       const octx = app.heatOff.getContext("2d");
-      const img = octx.createImageData(96, 48);
+      const img = app.heatImg ||= octx.createImageData(96, 48);
       const data = img.data;
       for (let y = 0; y < 48; y++) {
         const pv = (y + 0.5) / 48;
@@ -452,19 +489,18 @@ function renderCanvas2DFallback() {
           const x0 = Math.floor(gx), x1 = Math.min(31, x0 + 1), fx = gx - x0;
           const d = (heat[y0 * 32 + x0] * (1 - fx) + heat[y0 * 32 + x1] * fx) * (1 - fy) +
                     (heat[y1 * 32 + x0] * (1 - fx) + heat[y1 * 32 + x1] * fx) * fy;
-          const [r, g, b] = sampleRampRGB(d, ramp);
+          const [r, g, b] = sampleRampRGB(d, stops);
           const o = (y * 96 + x) * 4;
-          const iso = Math.abs((d * 8) % 1 - 0.5);
-          const boost = iso > 0.45 ? 48 : 0;
-          data[o] = Math.min(255, r + boost);
-          data[o + 1] = Math.min(255, g + boost);
-          data[o + 2] = Math.min(255, b + boost);
+          data[o] = r;
+          data[o + 1] = g;
+          data[o + 2] = b;
           data[o + 3] = 255;
         }
       }
       octx.putImageData(img, 0, 0);
       ctx.imageSmoothingEnabled = true;
       ctx.drawImage(app.heatOff, p.px, p.py, p.pw, p.ph);
+      heatContours(ctx, p, heat, pal.bg);
 
       if (isHov) {
         const hx = p.px + hv[2] * p.pw, hy = p.py + hv[3] * p.ph;
@@ -484,13 +520,54 @@ function renderCanvas2DFallback() {
       const rx = p.px + p.pw + 4;
       const rgrad = ctx.createLinearGradient(0, p.py + p.ph, 0, p.py);
       for (let s = 0; s <= 4; s++) {
-        const [r, g, b] = sampleRampRGB(s / 4, ramp);
+        const [r, g, b] = sampleRampRGB(s / 4, stops);
         rgrad.addColorStop(s / 4, `rgb(${r},${g},${b})`);
       }
       ctx.fillStyle = rgrad;
       ctx.fillRect(rx, p.py, 9, p.ph);
     }
   }
+  ctx.restore();
+}
+
+// Draw contour lines in CSS pixels independently of the offscreen raster.
+// Connect crossings of adjacent cell edges, including clamped outer samples.
+function heatContours(ctx, p, heat, gridColor) {
+  const sx = p.pw / 32, sy = p.ph / 16;
+  const value = (x, y) => heat[Math.min(15, Math.max(0, y)) * 32 + Math.min(31, Math.max(0, x))];
+  ctx.save();
+  ctx.translate(p.px, p.py);
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = gridColor;
+  ctx.globalAlpha = 0.14;
+  ctx.beginPath();
+  for (let x = 1; x < 32; x++) { ctx.moveTo(x * sx, 0); ctx.lineTo(x * sx, p.ph); }
+  for (let y = 1; y < 16; y++) { ctx.moveTo(0, y * sy); ctx.lineTo(p.pw, y * sy); }
+  ctx.stroke();
+  ctx.globalAlpha = 0.42;
+  ctx.strokeStyle = "#fffaf0";
+  ctx.beginPath();
+  let crossing = false;
+  function point(x, y) {
+    if (crossing) ctx.lineTo(x * sx, y * sy);
+    else ctx.moveTo(x * sx, y * sy);
+    crossing = !crossing;
+  }
+  for (let y = -1; y < 16; y++) {
+    for (let x = -1; x < 32; x++) {
+      const a = value(x, y), b = value(x + 1, y);
+      const c = value(x + 1, y + 1), d = value(x, y + 1);
+      const px = x + 0.5, py = y + 0.5;
+      for (let k = 1; k <= 8; k++) {
+        const t = k / 8;
+        if ((a < t) !== (b < t)) point(px + (t - a) / (b - a), py);
+        if ((b < t) !== (c < t)) point(px + 1, py + (t - b) / (c - b));
+        if ((d < t) !== (c < t)) point(px + (t - d) / (c - d), py + 1);
+        if ((a < t) !== (d < t)) point(px, py + (t - a) / (d - a));
+      }
+    }
+  }
+  ctx.stroke();
   ctx.restore();
 }
 
@@ -516,7 +593,7 @@ function drawOverlay() {
     const hy = p.cy + p.hdr * 0.5 + 1;
 
     // Pane title + live KPI readout in header bar
-    ctx.font = `700 ${focus ? 11.5 : 10.5}px ${fontMono}`;
+    ctx.font = `600 ${focus ? 17 : 15}px "IBM Plex Sans Condensed", sans-serif`;
     ctx.textBaseline = "middle";
     ctx.textAlign = "left";
     ctx.fillStyle = pal.text;
@@ -524,25 +601,25 @@ function drawOverlay() {
     let title = "";
     let kpi = "";
     if (p.id === 1) {
-      title = "[1] STREAM TELEMETRY  ·  256-PT RING + EMA";
+      title = "01   STREAM TELEMETRY";
       const last = 255 * 4;
       kpi = `REQ ${stream[last].toFixed(1)}  GPU ${stream[last + 1].toFixed(0)}%  TOK ${stream[last + 2].toFixed(1)}  EMA ${stream[last + 3].toFixed(1)}`;
     } else if (p.id === 2) {
-      title = "[2] OHLCV CANDLES  ·  64-BAR + EMA-12 + VOL";
+      title = "02   OHLC + VOLUME";
       const last = 63 * 8;
       const cl = candles[last + 3], op = candles[last], ema12 = candles[last + 5];
       const chg = cl - op;
       kpi = `LAST ${cl.toFixed(2)} (${chg >= 0 ? "+" : ""}${chg.toFixed(2)})  EMA12 ${ema12.toFixed(2)}`;
     } else if (p.id === 3) {
-      title = "[3] LATENCY PERCENTILES  ·  8x3 SPRING GROUPS";
+      title = "03   LATENCY PERCENTILES";
       kpi = `AVG  p50 ${ticks[45].toFixed(1)}  p95 ${ticks[46].toFixed(1)}  p99 ${ticks[47].toFixed(1)} ms`;
     } else {
-      title = `[4] THERMAL DENSITY  ·  32x16 BILINEAR (${RAMP_NAMES[ramp]})`;
+      title = "04   THERMAL DENSITY";
       const peakC = 32 + ticks[59] * 58;
       const meanC = 32 + ticks[60] * 58;
       kpi = `PEAK ${peakC.toFixed(1)}°C  MEAN ${meanC.toFixed(1)}°C`;
     }
-    ctx.fillText(title, p.cx + 10, hy);
+    ctx.fillText(title, p.cx + 13, hy, p.cw - 22);
 
     if (p.cw > 420) {
       ctx.font = `600 ${focus ? 10.5 : 9.5}px ${fontMono}`;
@@ -578,10 +655,10 @@ function drawOverlay() {
       }
       // Thermal ramp scale labels top/bottom
       ctx.textAlign = "left";
-      ctx.font = `600 8.5px ${fontMono}`;
+      ctx.font = `400 10px ${fontMono}`;
       ctx.fillStyle = pal.muted;
-      ctx.fillText("90°", p.px + p.pw + 2, p.py - 8);
-      ctx.fillText("32°", p.px + p.pw + 2, p.py + p.ph + 9);
+      ctx.fillText("90°", p.px + p.pw + 1, p.py - 8);
+      ctx.fillText("32°", p.px + p.pw + 1, p.py + p.ph + 9);
     }
 
     // X-axis labels & legend row
@@ -591,11 +668,12 @@ function drawOverlay() {
     ctx.fillStyle = pal.muted;
 
     if (p.id === 1) {
-      for (let k = 0; k <= 6; k++) {
-        const u = k / 6;
+      const divisions = p.pw < 245 ? 2 : p.pw < 380 ? 4 : 6;
+      for (let k = 0; k <= divisions; k++) {
+        const u = k / divisions;
         const idx = Math.round((xmin + u * (xmax - xmin)) * 255);
         const secAgo = ((255 - idx) * 0.05);
-        ctx.textAlign = k === 0 ? "left" : k === 6 ? "right" : "center";
+        ctx.textAlign = k === 0 ? "left" : k === divisions ? "right" : "center";
         ctx.fillText(secAgo < 0.05 ? "NOW" : `-${secAgo.toFixed(1)}s`, p.px + u * p.pw, xLabelY);
       }
       // Inline series legend bottom-left
@@ -605,8 +683,9 @@ function drawOverlay() {
       ];
       let lx = p.px;
       ctx.textAlign = "left";
-      ctx.font = `600 8.5px ${fontMono}`;
+      ctx.font = `400 10px ${fontMono}`;
       for (const [c, lbl] of items) {
+        if (lx + 47 > p.cx + p.cw) break;
         ctx.fillStyle = c;
         ctx.fillRect(lx, ly - 3, 7, 6);
         ctx.fillStyle = pal.muted;
@@ -627,8 +706,9 @@ function drawOverlay() {
       ];
       let lx = p.px;
       ctx.textAlign = "left";
-      ctx.font = `600 8.5px ${fontMono}`;
+      ctx.font = `400 10px ${fontMono}`;
       for (const [c, lbl] of items) {
+        if (lx + 47 > p.cx + p.cw) break;
         ctx.fillStyle = c;
         ctx.fillRect(lx, ly - 3, 7, 6);
         ctx.fillStyle = pal.muted;
@@ -639,18 +719,19 @@ function drawOverlay() {
       const catW = p.pw / 8;
       ctx.textAlign = "center";
       for (let c = 0; c < 8; c++) {
-        const lbl = p.pw < 340 ? BAR_LABELS[c].slice(0, 4) : BAR_LABELS[c];
+        const lbl = p.pw < 220 ? BAR_LABELS[c][0] : p.pw < 340 ? BAR_LABELS[c].slice(0, 4) : BAR_LABELS[c];
         ctx.fillStyle = (isHov && Math.round(hv[4]) === c) ? pal.text : pal.muted;
         ctx.fillText(lbl, p.px + (c + 0.5) * catW, xLabelY);
       }
       const ly = p.cy + p.ch - 9;
       const items = [
-        [pal.req, "P50"], [pal.gpu, "P95"], [pal.bear, "P99"], [pal.ema, "PEAK"]
+        [pal.req, "P50"], [pal.gpu, "P95"], [theme === 0 ? pal.bull : pal.bear, "P99"], [pal.ema, "PEAK"]
       ];
       let lx = p.px;
       ctx.textAlign = "left";
-      ctx.font = `600 8.5px ${fontMono}`;
+      ctx.font = `400 10px ${fontMono}`;
       for (const [c, lbl] of items) {
+        if (lx + 47 > p.cx + p.cw) break;
         ctx.fillStyle = c;
         ctx.fillRect(lx, ly - 3, 7, 6);
         ctx.fillStyle = pal.muted;
@@ -666,9 +747,9 @@ function drawOverlay() {
       }
       const ly = p.cy + p.ch - 9;
       ctx.textAlign = "left";
-      ctx.font = `600 8.5px ${fontMono}`;
+      ctx.font = `400 10px ${fontMono}`;
       ctx.fillStyle = pal.muted;
-      ctx.fillText("BILINEAR PROBE  ·  8 ISOLINE CONTOURS  ·  PRESS [R] FOR RAMP", p.px, ly);
+      ctx.fillText(p.cw > 395 ? "BILINEAR PROBE  ·  8 CONTOURS  ·  [R] RAMP" : rampName(theme, ramp), p.px, ly);
     }
 
     // Magnetic crosshair tooltip card
@@ -698,7 +779,7 @@ function drawOverlay() {
         header = `STAGE · ${BAR_LABELS[cat]}`;
         rows.push(["P50", `${hv[6].toFixed(2)} ms`, pal.req]);
         rows.push(["P95", `${hv[7].toFixed(2)} ms`, pal.gpu]);
-        rows.push(["P99", `${hv[8].toFixed(2)} ms`, pal.bear]);
+        rows.push(["P99", `${hv[8].toFixed(2)} ms`, theme === 0 ? pal.bull : pal.bear]);
         rows.push(["PEAK", `${hv[9].toFixed(2)} ms`, pal.ema]);
       } else {
         header = `CELL C${String(Math.round(hv[4])).padStart(2, "0")} · R${String(Math.round(hv[5])).padStart(2, "0")}`;
@@ -708,7 +789,7 @@ function drawOverlay() {
         rows.push(["MEAN", `${(32 + hv[11] * 58).toFixed(1)} °C`, pal.muted]);
       }
 
-      const cardW = 166;
+      const cardW = Math.min(166, p.cw - 6);
       const cardH = 26 + rows.length * 15 + 6;
       let tx = hx + 14;
       let ty = hy - cardH * 0.5;
@@ -716,13 +797,15 @@ function drawOverlay() {
       tx = Math.max(p.px + 4, Math.min(p.px + p.pw - cardW - 4, tx));
       ty = Math.max(p.py + 4, Math.min(p.py + p.ph - cardH - 4, ty));
 
+      ctx.beginPath();
+      StudioUI.panelPath(ctx, tx + 0.5, ty + 0.5, cardW - 1, cardH - 1, 6);
       ctx.fillStyle = pal.tipBg;
-      ctx.fillRect(tx, ty, cardW, cardH);
+      ctx.fill();
       ctx.strokeStyle = pal.tipBorder;
       ctx.lineWidth = 1;
-      ctx.strokeRect(tx + 0.5, ty + 0.5, cardW - 1, cardH - 1);
+      ctx.stroke();
       ctx.fillStyle = pal.req;
-      ctx.fillRect(tx, ty, cardW, 2);
+      ctx.fillRect(tx + 6, ty, cardW - 12, 2);
 
       ctx.font = `700 9.5px ${fontMono}`;
       ctx.textAlign = "left";
@@ -757,6 +840,7 @@ function syncChrome() {
     app.lastTheme = theme;
     document.documentElement.setAttribute("data-theme", String(theme));
     document.getElementById("brand-theme").textContent = THEME_NAMES[theme];
+    app.lastRamp = -1;
   }
   if (focus !== app.lastFocus) {
     app.lastFocus = focus;
@@ -768,13 +852,17 @@ function syncChrome() {
   }
   if (ramp !== app.lastRamp) {
     app.lastRamp = ramp;
-    document.getElementById("lbl-ramp").textContent = RAMP_NAMES[ramp];
-    document.getElementById("st-ramp").textContent = RAMP_NAMES[ramp];
+    document.getElementById("lbl-ramp").textContent = rampName(theme, ramp);
+    document.getElementById("st-ramp").textContent = rampName(theme, ramp);
   }
   if (live !== app.lastLive) {
     app.lastLive = live;
     const btn = document.getElementById("btn-live");
-    if (btn) btn.classList.toggle("is-active", live === 1);
+    if (btn) {
+      btn.classList.toggle("is-active", !!live);
+      btn.setAttribute("aria-pressed", String(!!live));
+      document.getElementById("stream-state").textContent = live ? "Live" : "Paused";
+    }
   }
 
   const span = Math.max(0.125, hv[13] - hv[12]);
@@ -798,10 +886,15 @@ function wireEvents() {
 
   const toNorm = (e) => {
     const r = stage.getBoundingClientRect();
-    return [
-      (e.clientX - r.left) / Math.max(1, r.width),
-      (e.clientY - r.top) / Math.max(1, r.height)
-    ];
+    const x = (e.clientX - r.left) / Math.max(1, r.width);
+    const focus = app.wasm.get_focus_pane();
+    const pad = chartPadding(focus, app.viewW);
+    const logical = focus ? PAD_SOLO : PAD_QUAD;
+    const cols = focus ? 1 : 2;
+    const col = Math.min(cols - 1, Math.floor(x * cols));
+    const u = (x * cols - col - pad.l) / (pad.r - pad.l);
+    const mapped = (col + logical.l + u * (logical.r - logical.l)) / cols;
+    return [mapped, (e.clientY - r.top) / Math.max(1, r.height)];
   };
 
   stage.addEventListener("pointermove", (e) => {
@@ -906,6 +999,7 @@ function frame(ts) {
 }
 
 async function main() {
+  await StudioUI.loadFonts();
   app.gpuCanvas = document.getElementById("gpu-canvas");
   app.ovCanvas = document.getElementById("overlay-canvas");
   app.ovCtx = app.ovCanvas.getContext("2d");
@@ -928,6 +1022,8 @@ async function main() {
     ticks:   new Float32Array(app.mem.buffer, app.wasm.get_ticks_ptr(), 64)
   };
 
+  if (window.innerWidth < 760) app.wasm.set_focus_pane(1);
+  if (StudioUI.reduced && app.views.hover[20]) app.wasm.toggle_stream();
   resizeCanvases();
   app.gpu = await initWebGPU(app.gpuCanvas);
   if (!app.gpu) {

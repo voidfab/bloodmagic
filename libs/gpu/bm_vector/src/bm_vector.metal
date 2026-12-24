@@ -7,9 +7,7 @@ using namespace metal;
 #define BMV_MAX_TILE_DOTS 128u
 #define BMV_MAX_TILE_RECTS 64u
 #define BMV_MAX_TILE_SPANS 64u
-#define BMV_ATLAS_COLS 16u
-#define BMV_ATLAS_CELL_W 32.0f
-#define BMV_ATLAS_CELL_H 64.0f
+#define BMV_COVERAGE_SIDE 1024u
 #define BMV_ATLAS_W 512.0f
 #define BMV_ATLAS_H 384.0f
 
@@ -82,8 +80,8 @@ struct BmvRect {
     float4 border_col;
     float radius;
     float border_w;
-    float pad0;
-    float pad1;
+    float foreground;
+    float studio_bar;
 };
 
 struct BmvSpan {
@@ -149,12 +147,45 @@ static inline float bmv_seg_dist(float2 p, float2 a, float2 b) {
     return length(pa - ba * h);
 }
 
-static inline float bmv_sdf_round_rect(float2 p, float4 b, float r) {
+static inline float bmv_panel_distance(float2 p, float4 b, float r) {
     float2 hs = b.zw * 0.5f;
     float2 c = b.xy + hs;
+#ifdef BM_EDGES
+    return bm_panel_distance(p - c, hs, r);
+#else
     float rr = clamp(r, 0.0f, min(hs.x, hs.y));
     float2 q = abs(p - c) - (hs - float2(rr));
     return length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - rr;
+#endif
+}
+
+static inline float4 bmv_panel_over(float4 col, float2 px, float pixel, BmvRect r, bool dark) {
+    float d = bmv_panel_distance(px, r.bounds, r.radius);
+    if (d < 1.2f) {
+        float fill_a = clamp(0.5f - d / pixel, 0.0f, 1.0f);
+        if (r.fill_col.a > 0.001f) {
+            float3 paint = r.fill_col.rgb;
+#if BM_INDUSTRIAL
+            if (r.radius > 0.0f && dark) {
+                float2 half_size = r.bounds.zw * 0.5f;
+                paint = bm_machined(paint, px - r.bounds.xy - half_size, half_size, d, pixel, false);
+            }
+#endif
+#ifdef BM_EDGES
+            if (r.studio_bar > 0.5f) {
+                float2 p = px - r.bounds.xy - float2(29.0f, r.bounds.w * 0.5f);
+                paint = mix(paint, r.border_col.rgb, bm_studio_mark(p, 0.62f * pixel));
+            }
+#endif
+            col = bmv_over(col, float4(paint, r.fill_col.a * fill_a));
+        }
+        if (r.border_w > 0.01f && r.border_col.a > 0.001f) {
+            float bd = abs(d + r.border_w * 0.5f) - r.border_w * 0.5f;
+            float ba = clamp(0.5f - bd / pixel, 0.0f, 1.0f);
+            col = bmv_over(col, float4(r.border_col.rgb, r.border_col.a * ba));
+        }
+    }
+    return col;
 }
 
 static inline void bmv_sort_u32(threadgroup uint *arr, uint count) {
@@ -186,10 +217,11 @@ kernel void bmv_render_main(
     BmvUniforms u = *u_ptr;
     uint lid = tid2.y * BMV_TILE_SZ + tid2.x;
 
-    float tx0 = float(tg_id.x * BMV_TILE_SZ) - 2.0f;
-    float ty0 = float(tg_id.y * BMV_TILE_SZ) - 2.0f;
-    float tx1 = float(tg_id.x * BMV_TILE_SZ + BMV_TILE_SZ) + 2.0f;
-    float ty1 = float(tg_id.y * BMV_TILE_SZ + BMV_TILE_SZ) + 2.0f;
+    float pixel = 1.0f / max(1.0f, u.dpi_scale);
+    float tx0 = float(tg_id.x * BMV_TILE_SZ) * pixel - 2.0f;
+    float ty0 = float(tg_id.y * BMV_TILE_SZ) * pixel - 2.0f;
+    float tx1 = float(tg_id.x * BMV_TILE_SZ + BMV_TILE_SZ) * pixel + 2.0f;
+    float ty1 = float(tg_id.y * BMV_TILE_SZ + BMV_TILE_SZ) * pixel + 2.0f;
 
     threadgroup atomic_uint tg_tri_cnt;
     threadgroup atomic_uint tg_seg_cnt;
@@ -266,20 +298,22 @@ kernel void bmv_render_main(
     if (lid == 1u && n_rects > 1u) { bmv_sort_u32(tg_rects, n_rects); }
     if (lid == 2u && n_segs > 1u) { bmv_sort_u32(tg_segs, n_segs); }
     if (lid == 3u && n_dots > 1u) { bmv_sort_u32(tg_dots, n_dots); }
+    if (lid == 4u && n_spans > 1u) { bmv_sort_u32(tg_spans, n_spans); }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (gid.x >= u.width || gid.y >= u.height) {
         return;
     }
 
-    float2 px = float2(float(gid.x) + 0.5f, float(gid.y) + 0.5f);
+    float2 px = (float2(gid) + 0.5f) * pixel;
     float4 col = float4(u.bg_col.rgb, 1.0f);
 
-    // Subtle radial ambient vignette for studio depth
-    float2 uv = float2(px.x / float(u.width), px.y / float(u.height));
+#if !BM_INDUSTRIAL
+    float2 uv = (float2(gid) + 0.5f) / float2(u.width, u.height);
     float2 dv = uv - float2(0.5f, 0.45f);
     float vig = 1.0f - clamp(dot(dv, dv) * 0.55f, 0.0f, 0.18f);
     col.rgb *= vig;
+#endif
 
     // 1. Optional drafting grid (minor + major lines)
     if ((u.flags & 2u) != 0u && u.grid_step >= 8.0f) {
@@ -301,22 +335,11 @@ kernel void bmv_render_main(
         }
     }
 
-    // 2. Rounded UI background panels (layer 0 = behind vectors)
+    // 2. Background panels
     for (uint ri = 0u; ri < n_rects; ++ri) {
         BmvRect r = rects[tg_rects[ri]];
-        if (r.pad0 > 0.5f) { continue; }
-        float d = bmv_sdf_round_rect(px, r.bounds, r.radius);
-        if (d < 1.2f) {
-            float fill_a = clamp(0.5f - d, 0.0f, 1.0f);
-            if (r.fill_col.a > 0.001f) {
-                col = bmv_over(col, float4(r.fill_col.rgb, r.fill_col.a * fill_a));
-            }
-            if (r.border_w > 0.01f && r.border_col.a > 0.001f) {
-                float bd = abs(d + r.border_w * 0.5f) - r.border_w * 0.5f;
-                float ba = clamp(0.6f - bd, 0.0f, 1.0f);
-                col = bmv_over(col, float4(r.border_col.rgb, r.border_col.a * ba));
-            }
-        }
+        if (r.foreground > 0.5f) { continue; }
+        col = bmv_panel_over(col, px, pixel, r, (u.flags & 1u) != 0u);
     }
 
     // 3. Seam-free 4x RGSS MSAA triangle rasterization (earcut + stroke meshes)
@@ -341,7 +364,7 @@ kernel void bmv_render_main(
             float4 pcol = float4(0.0f);
             for (uint k = 0u; k < 4u; ++k) {
                 if (s_last_draw[k] == t.draw_id) { continue; }
-                float2 sp = px + offs[k];
+                float2 sp = px + offs[k] * pixel;
                 if (bmv_pt_in_tri(sp, t.v0, t.v1, t.v2)) {
                     if (!paint_ready) {
                         uint pid = min(t.paint_id, max(u.paint_count, 1u) - 1u);
@@ -359,31 +382,20 @@ kernel void bmv_render_main(
         }
     }
 
-    // 4. Foreground rounded UI chrome / pills / HUD cards (pad0 > 0.5)
+    // 4. Foreground panels
     for (uint ri = 0u; ri < n_rects; ++ri) {
         BmvRect r = rects[tg_rects[ri]];
-        if (r.pad0 <= 0.5f) { continue; }
-        float d = bmv_sdf_round_rect(px, r.bounds, r.radius);
-        if (d < 1.2f) {
-            float fill_a = clamp(0.5f - d, 0.0f, 1.0f);
-            if (r.fill_col.a > 0.001f) {
-                col = bmv_over(col, float4(r.fill_col.rgb, r.fill_col.a * fill_a));
-            }
-            if (r.border_w > 0.01f && r.border_col.a > 0.001f) {
-                float bd = abs(d + r.border_w * 0.5f) - r.border_w * 0.5f;
-                float ba = clamp(0.6f - bd, 0.0f, 1.0f);
-                col = bmv_over(col, float4(r.border_col.rgb, r.border_col.a * ba));
-            }
-        }
+        if (r.foreground <= 0.5f) { continue; }
+        col = bmv_panel_over(col, px, pixel, r, (u.flags & 1u) != 0u);
     }
 
     // 5. Crisp anti-aliased overlay segments (wireframe edges, Bezier handles, dividers)
     for (uint si = 0u; si < n_segs; ++si) {
         BmvSeg s = segs[tg_segs[si]];
         float d = bmv_seg_dist(px, s.a, s.b);
-        float edge = s.half_w + s.feather;
+        float edge = s.half_w + s.feather * pixel;
         if (d < edge) {
-            float a = clamp((edge - d) / max(s.feather, 0.65f), 0.0f, 1.0f);
+            float a = clamp((edge - d) / (max(s.feather, 0.65f) * pixel), 0.0f, 1.0f);
             col = bmv_over(col, float4(s.col.rgb, s.col.a * a));
         }
     }
@@ -395,16 +407,16 @@ kernel void bmv_render_main(
         if (d.ring_w > 0.01f) {
             float rd = abs(dist - d.radius) - d.ring_w * 0.5f;
             if (rd < 1.0f) {
-                float a = clamp(0.65f - rd, 0.0f, 1.0f);
+                float a = clamp(0.5f - rd / pixel, 0.0f, 1.0f);
                 col = bmv_over(col, float4(d.col.rgb, d.col.a * a));
             }
         } else if (dist < d.radius + 1.0f) {
-            float a = clamp(d.radius + 0.5f - dist, 0.0f, 1.0f);
+            float a = clamp(0.5f + (d.radius - dist) / pixel, 0.0f, 1.0f);
             col = bmv_over(col, float4(d.col.rgb, d.col.a * a));
         }
     }
 
-    // 7. Optional CoreText SDF atlas text spans
+    // 7. Optional coverage or SDF glyphs, preserving the original float atlas API
     if ((u.flags & 8u) != 0u && n_spans > 0u) {
         for (uint spi = 0u; spi < n_spans; ++spi) {
             BmvSpan sp = spans[tg_spans[spi]];
@@ -413,11 +425,18 @@ kernel void bmv_render_main(
                 float sy = (px.y - sp.y) / max(sp.h, 1.0f);
                 float au = mix(sp.u0, sp.u1, sx);
                 float av = mix(sp.v0, sp.v1, sy);
-                int ix = clamp(int(au * BMV_ATLAS_W), 0, int(BMV_ATLAS_W) - 1);
-                int iy = clamp(int(av * BMV_ATLAS_H), 0, int(BMV_ATLAS_H) - 1);
-                float sd = atlas_sdf[uint(iy) * uint(BMV_ATLAS_W) + uint(ix)];
-                float soft = max(sp.softness, 0.55f);
-                float a = clamp(0.5f - sd / soft, 0.0f, 1.0f);
+                float a;
+                if ((u.flags & 16u) != 0u) {
+                    device const uchar *mask = reinterpret_cast<device const uchar *>(atlas_sdf);
+                    uint2 xy = uint2(saturate(float2(au, av)) * float(BMV_COVERAGE_SIDE));
+                    xy = min(xy, uint2(BMV_COVERAGE_SIDE - 1u));
+                    a = float(mask[xy.y * BMV_COVERAGE_SIDE + xy.x]) / 255.0f;
+                } else {
+                    int ix = clamp(int(au * BMV_ATLAS_W), 0, int(BMV_ATLAS_W) - 1);
+                    int iy = clamp(int(av * BMV_ATLAS_H), 0, int(BMV_ATLAS_H) - 1);
+                    float sd = atlas_sdf[uint(iy) * uint(BMV_ATLAS_W) + uint(ix)];
+                    a = clamp(0.5f - sd / max(sp.softness, 0.55f), 0.0f, 1.0f);
+                }
                 if (a > 0.01f) {
                     col = bmv_over(col, float4(sp.col.rgb, sp.col.a * a));
                 }
