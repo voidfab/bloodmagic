@@ -1,0 +1,1923 @@
+namespace bm_fulltext_index
+
+/// Maximum accepted raw query length in bytes.
+pub const MAX_QUERY_BYTES: u64 = 4096u64
+/// Maximum accepted lexical tokens per query.
+pub const MAX_QUERY_TOKENS: u64 = 128u64
+/// Maximum accepted nesting depth for parenthesized or negated queries.
+pub const MAX_QUERY_DEPTH: u64 = 16u64
+/// Maximum accepted AST nodes in a parsed query plan.
+pub const MAX_QUERY_NODES: u64 = 128u64
+/// Default BM25F term frequency saturation parameter k1.
+pub const DEFAULT_K1: f64 = 1.2f64
+/// Default BM25F field length normalization parameter b.
+pub const DEFAULT_B: f64 = 0.75f64
+/// Field identifier for document title.
+pub const FIELD_TITLE: u8 = 0u8
+/// Field identifier for document body.
+pub const FIELD_BODY: u8 = 1u8
+/// Field identifier for document tags.
+pub const FIELD_TAGS: u8 = 2u8
+
+priv const FNV_OFFSET_32: u64 = 2166136261u64
+priv const FNV_PRIME_32: u64 = 16777619u64
+priv const U32_MASK: u64 = 4294967295u64
+priv const NO_NODE: u32 = 4294967295u32
+
+/// Errors returned when parsing or validating a search query.
+@derive(Copy)
+pub enum QueryError {
+    empty_query,
+    query_too_long,
+    too_many_tokens,
+    max_depth_exceeded,
+    too_many_nodes,
+    unexpected_token,
+    unclosed_quote,
+    unclosed_paren,
+    empty_phrase,
+}
+
+/// Configuration controlling tokenization, stemming, stopwords, and BM25F weights.
+@derive(Copy)
+pub struct IndexConfig {
+    pub k1: f64,
+    pub b: f64,
+    pub title_weight: f64,
+    pub body_weight: f64,
+    pub tags_weight: f64,
+    pub use_stemming: bool,
+    pub use_stopwords: bool,
+}
+
+/// Returns the default BM25F index configuration.
+pub fn IndexConfig.default() -> IndexConfig {
+    IndexConfig {
+        k1: DEFAULT_K1,
+        b: DEFAULT_B,
+        title_weight: 3.0f64,
+        body_weight: 1.0f64,
+        tags_weight: 2.0f64,
+        use_stemming: true,
+        use_stopwords: true,
+    }
+}
+
+/// Options controlling stemming and stopword filtering during tokenization.
+@derive(Copy)
+pub struct TokenizerOptions {
+    pub use_stemming: bool,
+    pub use_stopwords: bool,
+}
+
+/// Returns default tokenizer options with stemming and stopword filtering enabled.
+pub fn TokenizerOptions.default() -> TokenizerOptions {
+    TokenizerOptions { use_stemming: true, use_stopwords: true }
+}
+
+/// Returns a `TokenizerOptions` struct for `IndexConfig`.
+pub fn IndexConfig.tokenizer_options(cfg: IndexConfig) -> TokenizerOptions {
+    TokenizerOptions { use_stemming: cfg.use_stemming, use_stopwords: cfg.use_stopwords }
+}
+
+/// A normalized token paired with its original byte offsets and raw token position.
+pub struct TokenSpan {
+    pub term: str,
+    pub start_byte: u64,
+    pub end_byte: u64,
+    pub position: u32,
+}
+
+/// Input document stored and indexed across title, body, and tags fields.
+pub struct IndexDoc {
+    pub doc_id: str,
+    pub title: str,
+    pub body: str,
+    pub tags: str,
+}
+
+/// Ranked search result containing document id, BM25F score, and matched terms.
+pub struct SearchHit {
+    pub doc_id: str,
+    pub score: f64,
+    pub matched_terms: Vec<str>,
+}
+
+/// Extracted snippet window with byte bounds and highlight match count.
+pub struct Snippet {
+    pub text: str,
+    pub start_byte: u64,
+    pub end_byte: u64,
+    pub match_count: u64,
+}
+
+/// A single term inside a parsed phrase with its relative token gap.
+pub struct PhraseTerm {
+    pub term: str,
+    pub rel_pos: u32,
+}
+
+/// AST node kind for parsed search queries.
+@derive(Copy)
+pub enum QueryNodeKind {
+    term,
+    prefix,
+    phrase,
+    op_and,
+    op_or,
+    op_not,
+}
+
+/// Flat-arena node inside a parsed `QueryPlan`.
+pub struct QueryNode {
+    pub kind: QueryNodeKind,
+    pub text: str,
+    pub phrase_terms: Vec<PhraseTerm>,
+    pub left: u32,
+    pub right: u32,
+}
+
+/// Validated, bounded query AST ready for evaluation against an index.
+pub struct QueryPlan {
+    pub nodes: Vec<QueryNode>,
+    pub root: u32,
+}
+
+priv struct DocEntry {
+    doc_id: str,
+    title: str,
+    body: str,
+    tags: str,
+    title_len: u64,
+    body_len: u64,
+    tags_len: u64,
+    deleted: bool,
+    hash: u32,
+}
+
+priv struct FieldPosting {
+    doc_slot: u32,
+    field: u8,
+    positions: Vec<u32>,
+}
+
+priv struct TermEntry {
+    term: str,
+    postings: Vec<FieldPosting>,
+}
+
+/// Pure-Blood inverted full-text index with positional postings, tombstones, and BM25F scoring.
+pub struct FullTextIndex {
+    cfg: IndexConfig,
+    docs: Vec<DocEntry>,
+    terms: Vec<TermEntry>,
+    live_docs: u64,
+    total_title_len: u64,
+    total_body_len: u64,
+    total_tags_len: u64,
+}
+
+@derive(Copy)
+priv enum QTokKind {
+    word,
+    prefix,
+    phrase,
+    lparen,
+    rparen,
+    kw_and,
+    kw_or,
+    kw_not,
+}
+
+priv struct QTok {
+    kind: QTokKind,
+    text: str,
+}
+
+priv struct EvalHit {
+    doc_slot: u32,
+    score: f64,
+    matched: Vec<str>,
+}
+
+/// Computes a masked 32-bit FNV-1a digest over UTF-8 bytes of `s`.
+pub fn fnv1a_32(s: str) -> u32 {
+    let h = FNV_OFFSET_32
+    for i in 0u64..s.len() {
+        h = ((h ^ s.byte(i).to_u64()).wrapping_mul(FNV_PRIME_32)) & U32_MASK
+    }
+    h.to_u32()
+}
+
+priv fn fnv1a_32_update(h_in: u64, s: str) -> u64 {
+    let h = h_in & U32_MASK
+    for i in 0u64..s.len() {
+        h = ((h ^ s.byte(i).to_u64()).wrapping_mul(FNV_PRIME_32)) & U32_MASK
+    }
+    h
+}
+
+priv fn bytes_to_str_safe(move b: std.bytes.Bytes) -> str {
+    b.into_str_lossy()
+}
+
+priv fn hex_digit_lower(v: u8) -> u8 {
+    let d = v & 15u8
+    if d < 10u8 { 48u8 + d } else { 97u8 + (d - 10u8) }
+}
+
+priv fn push_u32_hex(mut out: std.bytes.Bytes, v: u32) {
+    out.push_str("0x")
+    let vu = v.to_u64()
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 4u64
+        let nib = ((vu >> shift) & 0xfu64).to_u8()
+        out.push_byte(hex_digit_lower(nib))
+    }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(b >> 4u8))
+            out.push_byte(hex_digit_lower(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    push_json_escaped(mut out, s)
+    out.push_byte(34u8)
+}
+
+/// Escapes quotes, backslashes, and control characters for JSON string literals.
+pub fn escape_json_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    push_json_escaped(mut out, s)
+    bytes_to_str_safe(out)
+}
+
+priv fn push_html_escaped_range(mut out: std.bytes.Bytes, s: str, start: u64, end: u64) {
+    let n = s.len()
+    let hi = if end <= n { end } else { n }
+    let lo = if start <= hi { start } else { hi }
+    let i = lo
+    while i < hi {
+        let b = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 39u8 {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+/// Strictly HTML-escapes `&`, `<`, `>`, `"`, and `'` in `s`.
+pub fn escape_html_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    push_html_escaped_range(mut out, s, 0u64, s.len())
+    bytes_to_str_safe(out)
+}
+
+priv fn push_f64_fixed(mut out: std.bytes.Bytes, v: f64, decimals: u64) {
+    let neg = v < 0.0f64
+    let abs_v = if neg { 0.0f64 - v } else { v }
+    let scale = 1u64
+    for _i in 0u64..decimals {
+        scale = scale * 10u64
+    }
+    let scaled = (abs_v * scale.to_f64() + 0.5f64).to_u64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    if neg && scaled > 0u64 {
+        out.push_byte(45u8)
+    }
+    out.push_u64(whole)
+    if decimals > 0u64 {
+        out.push_byte(46u8)
+        let div = scale / 10u64
+        while div > 0u64 {
+            let d = ((frac / div) % 10u64).to_u8()
+            out.push_byte(48u8 + d)
+            div = div / 10u64
+        }
+    }
+}
+
+priv fn str_cmp(a: str, b: str) -> i64 {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    for i in 0u64..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return -1i64
+        }
+        if ba > bb {
+            return 1i64
+        }
+    }
+    if na < nb {
+        -1i64
+    } else if na > nb {
+        1i64
+    } else {
+        0i64
+    }
+}
+
+priv fn str_starts_with_bytes(s: str, prefix: str) -> bool {
+    let pn = prefix.len()
+    if s.len() < pn {
+        return false
+    }
+    for i in 0u64..pn {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_ends_with_bytes(s: str, suffix: str) -> bool {
+    let sn = s.len()
+    let xn = suffix.len()
+    if sn < xn {
+        return false
+    }
+    let off = sn - xn
+    for i in 0u64..xn {
+        if s.byte(off + i) != suffix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let hi = if end <= n { end } else { n }
+    let lo = if start <= hi { start } else { hi }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    let i = lo
+    while i < hi {
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    bytes_to_str_safe(out)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn is_ascii_vowel(b: u8) -> bool {
+    b == 97u8 || b == 101u8 || b == 105u8 || b == 111u8 || b == 117u8
+}
+
+priv fn is_ascii_non_ascii(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) >= 128u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_vowel_in_prefix(s: str, len: u64) -> bool {
+    let lim = if len <= s.len() { len } else { s.len() }
+    for i in 0u64..lim {
+        let b = s.byte(i)
+        if is_ascii_vowel(b) || (i > 0u64 && b == 121u8) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn replace_suffix(s: str, drop_len: u64, rep: str) -> str {
+    let keep = if s.len() >= drop_len { s.len() - drop_len } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(keep + rep.len())
+    for i in 0u64..keep {
+        out.push_byte(s.byte(i))
+    }
+    out.push_str(rep)
+    bytes_to_str_safe(out)
+}
+
+/// Returns true if the normalized lowercase word is a common English stopword.
+pub fn is_stopword(term: str) -> bool {
+    term == "a" || term == "an" || term == "and" || term == "are" || term == "as"
+        || term == "at" || term == "be" || term == "but" || term == "by" || term == "for"
+        || term == "if" || term == "in" || term == "into" || term == "is" || term == "it"
+        || term == "no" || term == "not" || term == "of" || term == "on" || term == "or"
+        || term == "such" || term == "that" || term == "the" || term == "their"
+        || term == "then" || term == "there" || term == "these" || term == "they"
+        || term == "this" || term == "to" || term == "was" || term == "will" || term == "with"
+}
+
+priv fn clone_vec_str(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i].clone())
+    }
+    move out
+}
+
+priv fn clone_vec_u32(src: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn clone_field_posting(fp: FieldPosting) -> FieldPosting {
+    FieldPosting {
+        doc_slot: fp.doc_slot,
+        field: fp.field,
+        positions: clone_vec_u32(fp.positions),
+    }
+}
+
+priv fn clone_term_entry(te: TermEntry) -> TermEntry {
+    let ps: Vec<FieldPosting> = Vec.with_capacity(te.postings.len())
+    for i in 0u64..te.postings.len() {
+        ps.push(clone_field_posting(te.postings[i]))
+    }
+    TermEntry { term: te.term.clone(), postings: ps }
+}
+
+priv fn clone_doc_entry(d: DocEntry) -> DocEntry {
+    DocEntry {
+        doc_id: d.doc_id.clone(),
+        title: d.title.clone(),
+        body: d.body.clone(),
+        tags: d.tags.clone(),
+        title_len: d.title_len,
+        body_len: d.body_len,
+        tags_len: d.tags_len,
+        deleted: d.deleted,
+        hash: d.hash,
+    }
+}
+
+priv fn clone_eval_hit(h: EvalHit) -> EvalHit {
+    EvalHit {
+        doc_slot: h.doc_slot,
+        score: h.score,
+        matched: clone_vec_str(h.matched),
+    }
+}
+
+priv fn clone_search_hit(h: SearchHit) -> SearchHit {
+    SearchHit {
+        doc_id: h.doc_id.clone(),
+        score: h.score,
+        matched_terms: clone_vec_str(h.matched_terms),
+    }
+}
+
+priv fn cleanup_verb_stem(stem: str) -> str {
+    let n = stem.len()
+    if n < 2u64 {
+        return stem.clone()
+    }
+    if str_ends_with_bytes(stem, "at") || str_ends_with_bytes(stem, "bl") || str_ends_with_bytes(stem, "iz") {
+        return replace_suffix(stem, 0u64, "e")
+    }
+    let last = stem.byte(n - 1u64)
+    let prev = stem.byte(n - 2u64)
+    if last == prev && is_ascii_alpha(last) && !is_ascii_vowel(last) && last != 108u8 && last != 115u8 && last != 122u8 {
+        return slice_str(stem, 0u64, n - 1u64)
+    }
+    stem.clone()
+}
+
+/// Lightweight Porter-style English suffix stemmer preserving non-ASCII and short terms.
+pub fn stem_porter_lite(word: str) -> str {
+    if word.len() <= 2u64 || is_ascii_non_ascii(word) {
+        return word.clone()
+    }
+    let s = word.clone()
+    if str_ends_with_bytes(s, "sses") {
+        s = replace_suffix(s, 4u64, "ss")
+    } else if str_ends_with_bytes(s, "ies") && s.len() > 4u64 {
+        s = replace_suffix(s, 3u64, "y")
+    } else if str_ends_with_bytes(s, "ss") {
+        s = s
+    } else if str_ends_with_bytes(s, "s") && s.len() > 3u64 && s.byte(s.len() - 2u64) != 115u8 {
+        s = slice_str(s, 0u64, s.len() - 1u64)
+    }
+
+    if str_ends_with_bytes(s, "ization") && s.len() >= 10u64 {
+        s = replace_suffix(s, 7u64, "ize")
+    } else if str_ends_with_bytes(s, "ational") && s.len() >= 10u64 {
+        s = replace_suffix(s, 7u64, "ate")
+    } else if str_ends_with_bytes(s, "ation") && s.len() >= 8u64 {
+        s = replace_suffix(s, 5u64, "ate")
+    } else if str_ends_with_bytes(s, "ator") && s.len() >= 7u64 {
+        s = replace_suffix(s, 4u64, "ate")
+    } else if str_ends_with_bytes(s, "iness") && s.len() >= 8u64 {
+        s = replace_suffix(s, 5u64, "y")
+    } else if str_ends_with_bytes(s, "ment") && s.len() >= 7u64 && has_vowel_in_prefix(s, s.len() - 4u64) {
+        s = slice_str(s, 0u64, s.len() - 4u64)
+    } else if str_ends_with_bytes(s, "ness") && s.len() >= 7u64 && has_vowel_in_prefix(s, s.len() - 4u64) {
+        s = slice_str(s, 0u64, s.len() - 4u64)
+    } else if str_ends_with_bytes(s, "able") && s.len() >= 7u64 && has_vowel_in_prefix(s, s.len() - 4u64) {
+        s = slice_str(s, 0u64, s.len() - 4u64)
+    } else if str_ends_with_bytes(s, "ible") && s.len() >= 7u64 && has_vowel_in_prefix(s, s.len() - 4u64) {
+        s = slice_str(s, 0u64, s.len() - 4u64)
+    } else if str_ends_with_bytes(s, "less") && s.len() >= 7u64 && has_vowel_in_prefix(s, s.len() - 4u64) {
+        s = slice_str(s, 0u64, s.len() - 4u64)
+    } else if str_ends_with_bytes(s, "ful") && s.len() >= 6u64 && has_vowel_in_prefix(s, s.len() - 3u64) {
+        s = slice_str(s, 0u64, s.len() - 3u64)
+    } else if str_ends_with_bytes(s, "ous") && s.len() >= 6u64 && has_vowel_in_prefix(s, s.len() - 3u64) {
+        s = slice_str(s, 0u64, s.len() - 3u64)
+    } else if str_ends_with_bytes(s, "ive") && s.len() >= 6u64 && has_vowel_in_prefix(s, s.len() - 3u64) {
+        s = slice_str(s, 0u64, s.len() - 3u64)
+    }
+
+    if str_ends_with_bytes(s, "eed") && s.len() > 4u64 {
+        s = replace_suffix(s, 3u64, "ee")
+    } else if str_ends_with_bytes(s, "ing") && s.len() > 4u64 && has_vowel_in_prefix(s, s.len() - 3u64) {
+        s = cleanup_verb_stem(slice_str(s, 0u64, s.len() - 3u64))
+    } else if str_ends_with_bytes(s, "ed") && s.len() > 3u64 && has_vowel_in_prefix(s, s.len() - 2u64) {
+        s = cleanup_verb_stem(slice_str(s, 0u64, s.len() - 2u64))
+    }
+
+    if str_ends_with_bytes(s, "ly") && s.len() > 4u64 && has_vowel_in_prefix(s, s.len() - 2u64) {
+        s = slice_str(s, 0u64, s.len() - 2u64)
+    }
+    s
+}
+
+priv fn is_unicode_punct_cp(cp: u64) -> bool {
+    cp == 0x00a0u64 || cp == 0x00abu64 || cp == 0x00b7u64 || cp == 0x00bbu64
+        || (cp >= 0x2000u64 && cp <= 0x206fu64)
+        || (cp >= 0x3000u64 && cp <= 0x3003u64)
+        || (cp >= 0xff01u64 && cp <= 0xff0fu64)
+        || (cp >= 0xff1au64 && cp <= 0xff20u64)
+}
+
+@derive(Copy)
+priv struct DecodedRune {
+    cp: u64,
+    len: u64,
+    valid: bool,
+}
+
+priv fn decode_utf8_at(text: str, pos: u64) -> DecodedRune {
+    let n = text.len()
+    if pos >= n {
+        return DecodedRune { cp: 0u64, len: 0u64, valid: false }
+    }
+    let b0 = text.byte(pos)
+    if b0 < 0x80u8 {
+        return DecodedRune { cp: b0.to_u64(), len: 1u64, valid: true }
+    }
+    if b0 >= 0xc2u8 && b0 <= 0xdfu8 && pos + 1u64 < n {
+        let b1 = text.byte(pos + 1u64)
+        if (b1 & 0xc0u8) == 0x80u8 {
+            let cp = ((b0.to_u64() & 0x1fu64) << 6u64) | (b1.to_u64() & 0x3fu64)
+            return DecodedRune { cp: cp, len: 2u64, valid: true }
+        }
+    }
+    if b0 >= 0xe0u8 && b0 <= 0xefu8 && pos + 2u64 < n {
+        let b1 = text.byte(pos + 1u64)
+        let b2 = text.byte(pos + 2u64)
+        if (b1 & 0xc0u8) == 0x80u8 && (b2 & 0xc0u8) == 0x80u8 {
+            let cp = ((b0.to_u64() & 0x0fu64) << 12u64)
+                | ((b1.to_u64() & 0x3fu64) << 6u64)
+                | (b2.to_u64() & 0x3fu64)
+            return DecodedRune { cp: cp, len: 3u64, valid: true }
+        }
+    }
+    if b0 >= 0xf0u8 && b0 <= 0xf4u8 && pos + 3u64 < n {
+        let b1 = text.byte(pos + 1u64)
+        let b2 = text.byte(pos + 2u64)
+        let b3 = text.byte(pos + 3u64)
+        if (b1 & 0xc0u8) == 0x80u8 && (b2 & 0xc0u8) == 0x80u8 && (b3 & 0xc0u8) == 0x80u8 {
+            let cp = ((b0.to_u64() & 0x07u64) << 18u64)
+                | ((b1.to_u64() & 0x3fu64) << 12u64)
+                | ((b2.to_u64() & 0x3fu64) << 6u64)
+                | (b3.to_u64() & 0x3fu64)
+            return DecodedRune { cp: cp, len: 4u64, valid: true }
+        }
+    }
+    DecodedRune { cp: 0u64, len: 1u64, valid: false }
+}
+
+priv fn is_word_rune(r: DecodedRune) -> bool {
+    if !r.valid {
+        return false
+    }
+    if r.cp < 128u64 {
+        return is_ascii_alnum(r.cp.to_u8())
+    }
+    !is_unicode_punct_cp(r.cp)
+}
+
+priv fn is_apostrophe_cp(cp: u64) -> bool {
+    cp == 39u64 || cp == 0x2019u64
+}
+
+priv fn push_folded_rune(mut out: std.bytes.Bytes, text: str, pos: u64, r: DecodedRune) {
+    if r.len == 1u64 {
+        out.push_byte(ascii_lower(text.byte(pos)))
+    } else if r.len == 2u64 && r.cp >= 0xc0u64 && r.cp <= 0xdeu64 && r.cp != 0xd7u64 {
+        let lower_cp = r.cp + 0x20u64
+        out.push_byte((0xc0u64 | (lower_cp >> 6u64)).to_u8())
+        out.push_byte((0x80u64 | (lower_cp & 0x3fu64)).to_u8())
+    } else {
+        for k in 0u64..r.len {
+            out.push_byte(text.byte(pos + k))
+        }
+    }
+}
+
+/// Tokenizes UTF-8 text into lowercase, optionally stemmed tokens with byte spans and positions.
+pub fn tokenize_with_spans(text: str, opts: TokenizerOptions) -> Vec<TokenSpan> {
+    let out: Vec<TokenSpan> = []
+    let n = text.len()
+    let i = 0u64
+    let raw_pos = 0u32
+    while i < n {
+        let r = decode_utf8_at(text, i)
+        if !is_word_rune(r) {
+            i += if r.len > 0u64 { r.len } else { 1u64 }
+            continue
+        }
+        let start = i
+        let buf = std.bytes.Bytes.with_capacity(16u64)
+        let end = i
+        while i < n {
+            let cur = decode_utf8_at(text, i)
+            if is_word_rune(cur) {
+                push_folded_rune(mut buf, text, i, cur)
+                i += cur.len
+                end = i
+            } else if is_apostrophe_cp(cur.cp) {
+                let after_ap = i + cur.len
+                let next_r = decode_utf8_at(text, after_ap)
+                if is_word_rune(next_r) {
+                    let after_next = after_ap + next_r.len
+                    let peek_after = decode_utf8_at(text, after_next)
+                    let is_possessive = (next_r.cp == 115u64 || next_r.cp == 83u64) && !is_word_rune(peek_after)
+                    if is_possessive {
+                        i = after_next
+                        end = i
+                        break
+                    }
+                    i = after_ap
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        let raw_term = bytes_to_str_safe(buf)
+        if raw_term.len() > 0u64 {
+            let pos = raw_pos
+            raw_pos += 1u32
+            if opts.use_stopwords && is_stopword(raw_term) {
+                continue
+            }
+            let final_term = if opts.use_stemming { stem_porter_lite(raw_term) } else { raw_term }
+            out.push(TokenSpan {
+                term: final_term,
+                start_byte: start,
+                end_byte: end,
+                position: pos,
+            })
+        }
+    }
+    move out
+}
+
+priv fn find_term_slot(terms: Vec<TermEntry>, term: str) -> (bool, u64) {
+    let lo = 0u64
+    let hi = terms.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = str_cmp(terms[mid].term, term)
+        if c == 0i64 {
+            return (true, mid)
+        } else if c < 0i64 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    (false, lo)
+}
+
+priv fn insert_term_posting(mut terms: Vec<TermEntry>, term: str, doc_slot: u32, field: u8, pos: u32) {
+    let found = find_term_slot(terms, term)
+    if found.0 {
+        let tidx = found.1
+        let plen = terms[tidx].postings.len()
+        if plen > 0u64 && terms[tidx].postings[plen - 1u64].doc_slot == doc_slot && terms[tidx].postings[plen - 1u64].field == field {
+            terms[tidx].postings[plen - 1u64].positions.push(pos)
+        } else {
+            let ps: Vec<u32> = [pos]
+            terms[tidx].postings.push(FieldPosting { doc_slot: doc_slot, field: field, positions: ps })
+        }
+    } else {
+        let insert_at = found.1
+        let ps: Vec<u32> = [pos]
+        let fps: Vec<FieldPosting> = [FieldPosting { doc_slot: doc_slot, field: field, positions: ps }]
+        let new_entry = TermEntry { term: term.clone(), postings: fps }
+        terms.push(clone_term_entry(new_entry))
+        let k = terms.len() - 1u64
+        while k > insert_at {
+            terms[k] = clone_term_entry(terms[k - 1u64])
+            k -= 1u64
+        }
+        terms[insert_at] = move new_entry
+    }
+}
+
+priv fn index_field_tokens(mut terms: Vec<TermEntry>, doc_slot: u32, field: u8, spans: Vec<TokenSpan>) {
+    for i in 0u64..spans.len() {
+        insert_term_posting(mut terms, spans[i].term, doc_slot, field, spans[i].position)
+    }
+}
+
+/// Creates an empty `FullTextIndex` with the supplied configuration.
+pub fn FullTextIndex.new(cfg: IndexConfig) -> FullTextIndex {
+    FullTextIndex {
+        cfg: cfg,
+        docs: [],
+        terms: [],
+        live_docs: 0u64,
+        total_title_len: 0u64,
+        total_body_len: 0u64,
+        total_tags_len: 0u64,
+    }
+}
+
+/// Creates an empty `FullTextIndex` using `IndexConfig.default()`.
+pub fn FullTextIndex.default() -> FullTextIndex {
+    FullTextIndex.new(IndexConfig.default())
+}
+
+/// Returns total document slots stored including tombstones.
+pub fn FullTextIndex.doc_count(idx: FullTextIndex) -> u64 {
+    idx.docs.len()
+}
+
+/// Returns the number of live (non-deleted) documents.
+pub fn FullTextIndex.live_count(idx: FullTextIndex) -> u64 {
+    idx.live_docs
+}
+
+/// Returns the number of tombstoned slots awaiting compaction via `vacuum()`.
+pub fn FullTextIndex.tombstone_count(idx: FullTextIndex) -> u64 {
+    if idx.docs.len() >= idx.live_docs { idx.docs.len() - idx.live_docs } else { 0u64 }
+}
+
+/// Returns the number of distinct terms currently stored in the inverted index.
+pub fn FullTextIndex.term_count(idx: FullTextIndex) -> u64 {
+    idx.terms.len()
+}
+
+/// Returns the active index configuration.
+pub fn FullTextIndex.config(idx: FullTextIndex) -> IndexConfig {
+    idx.cfg
+}
+
+priv fn find_live_doc_slot(idx: FullTextIndex, doc_id: str) -> Option<u64> {
+    let i = idx.docs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if !idx.docs[i].deleted && idx.docs[i].doc_id == doc_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns true if a live document with `doc_id` exists in the index.
+pub fn FullTextIndex.contains_doc(idx: FullTextIndex, doc_id: str) -> bool {
+    match find_live_doc_slot(idx, doc_id) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Retrieves a live document by `doc_id`, or `.None` if absent or deleted.
+pub fn FullTextIndex.get_doc(idx: FullTextIndex, doc_id: str) -> Option<IndexDoc> {
+    match find_live_doc_slot(idx, doc_id) {
+        .Some(slot) => .Some(IndexDoc {
+            doc_id: idx.docs[slot].doc_id.clone(),
+            title: idx.docs[slot].title.clone(),
+            body: idx.docs[slot].body.clone(),
+            tags: idx.docs[slot].tags.clone(),
+        }),
+        .None => .None,
+    }
+}
+
+priv fn mark_slot_deleted(mut idx: FullTextIndex, slot: u64) {
+    idx.docs[slot].deleted = true
+    if idx.live_docs > 0u64 {
+        idx.live_docs -= 1u64
+    }
+    if idx.total_title_len >= idx.docs[slot].title_len {
+        idx.total_title_len -= idx.docs[slot].title_len
+    } else {
+        idx.total_title_len = 0u64
+    }
+    if idx.total_body_len >= idx.docs[slot].body_len {
+        idx.total_body_len -= idx.docs[slot].body_len
+    } else {
+        idx.total_body_len = 0u64
+    }
+    if idx.total_tags_len >= idx.docs[slot].tags_len {
+        idx.total_tags_len -= idx.docs[slot].tags_len
+    } else {
+        idx.total_tags_len = 0u64
+    }
+}
+
+/// Marks a live document as deleted (tombstone) and returns true if it existed.
+pub fn FullTextIndex.delete_doc(mut idx: FullTextIndex, doc_id: str) -> bool {
+    match find_live_doc_slot(idx, doc_id) {
+        .Some(slot) => {
+            mark_slot_deleted(mut idx, slot)
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn compute_doc_hash(doc: IndexDoc) -> u32 {
+    let h = FNV_OFFSET_32
+    h = fnv1a_32_update(h, doc.doc_id)
+    h = fnv1a_32_update(h, "\x00")
+    h = fnv1a_32_update(h, doc.title)
+    h = fnv1a_32_update(h, "\x00")
+    h = fnv1a_32_update(h, doc.body)
+    h = fnv1a_32_update(h, "\x00")
+    h = fnv1a_32_update(h, doc.tags)
+    (h & U32_MASK).to_u32()
+}
+
+/// Adds or replaces a document in the index, returning its assigned slot id.
+pub fn FullTextIndex.add_doc(mut idx: FullTextIndex, doc: IndexDoc) -> u64 {
+    match find_live_doc_slot(idx, doc.doc_id) {
+        .Some(prev) => mark_slot_deleted(mut idx, prev),
+        .None => {},
+    }
+    let topts = idx.cfg.tokenizer_options()
+    let title_toks = tokenize_with_spans(doc.title, topts)
+    let body_toks = tokenize_with_spans(doc.body, topts)
+    let tags_toks = tokenize_with_spans(doc.tags, topts)
+    let slot = idx.docs.len()
+    let slot_u32 = slot.to_u32()
+    let tl = title_toks.len()
+    let bl = body_toks.len()
+    let gl = tags_toks.len()
+    idx.docs.push(DocEntry {
+        doc_id: doc.doc_id.clone(),
+        title: doc.title.clone(),
+        body: doc.body.clone(),
+        tags: doc.tags.clone(),
+        title_len: tl,
+        body_len: bl,
+        tags_len: gl,
+        deleted: false,
+        hash: compute_doc_hash(doc),
+    })
+    index_field_tokens(mut idx.terms, slot_u32, FIELD_TITLE, title_toks)
+    index_field_tokens(mut idx.terms, slot_u32, FIELD_BODY, body_toks)
+    index_field_tokens(mut idx.terms, slot_u32, FIELD_TAGS, tags_toks)
+    idx.live_docs += 1u64
+    idx.total_title_len += tl
+    idx.total_body_len += bl
+    idx.total_tags_len += gl
+    slot
+}
+
+/// Compacts away tombstoned documents and dead terms, returning reclaimed tombstone count.
+pub fn FullTextIndex.vacuum(mut idx: FullTextIndex) -> u64 {
+    let reclaimed = idx.tombstone_count()
+    if reclaimed == 0u64 {
+        return 0u64
+    }
+    let old_n = idx.docs.len()
+    let slot_map: Vec<u32> = Vec.with_capacity(old_n)
+    let new_docs: Vec<DocEntry> = Vec.with_capacity(idx.live_docs)
+    let new_tl = 0u64
+    let new_bl = 0u64
+    let new_gl = 0u64
+    for i in 0u64..old_n {
+        if idx.docs[i].deleted {
+            slot_map.push(NO_NODE)
+        } else {
+            let new_slot = new_docs.len().to_u32()
+            slot_map.push(new_slot)
+            new_tl += idx.docs[i].title_len
+            new_bl += idx.docs[i].body_len
+            new_gl += idx.docs[i].tags_len
+            new_docs.push(clone_doc_entry(idx.docs[i]))
+        }
+    }
+    let new_terms: Vec<TermEntry> = Vec.with_capacity(idx.terms.len())
+    for ti in 0u64..idx.terms.len() {
+        let kept_postings: Vec<FieldPosting> = []
+        for pi in 0u64..idx.terms[ti].postings.len() {
+            let mapped = slot_map[idx.terms[ti].postings[pi].doc_slot.to_u64()]
+            if mapped != NO_NODE {
+                kept_postings.push(FieldPosting {
+                    doc_slot: mapped,
+                    field: idx.terms[ti].postings[pi].field,
+                    positions: clone_vec_u32(idx.terms[ti].postings[pi].positions),
+                })
+            }
+        }
+        if kept_postings.len() > 0u64 {
+            new_terms.push(TermEntry { term: idx.terms[ti].term.clone(), postings: kept_postings })
+        }
+    }
+    idx.docs = move new_docs
+    idx.terms = move new_terms
+    idx.live_docs = idx.docs.len()
+    idx.total_title_len = new_tl
+    idx.total_body_len = new_bl
+    idx.total_tags_len = new_gl
+    reclaimed
+}
+
+priv fn normalize_single_term(raw: str, cfg: IndexConfig) -> str {
+    let toks = tokenize_with_spans(raw, TokenizerOptions { use_stemming: cfg.use_stemming, use_stopwords: false })
+    if toks.len() > 0u64 {
+        toks[0].term.clone()
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn tokenize_phrase(raw: str, cfg: IndexConfig) -> Vec<PhraseTerm> {
+    let spans = tokenize_with_spans(raw, cfg.tokenizer_options())
+    let out: Vec<PhraseTerm> = Vec.with_capacity(spans.len())
+    if spans.len() == 0u64 {
+        return move out
+    }
+    let base = spans[0].position
+    for i in 0u64..spans.len() {
+        let rel = if spans[i].position >= base { spans[i].position - base } else { 0u32 }
+        out.push(PhraseTerm { term: spans[i].term.clone(), rel_pos: rel })
+    }
+    move out
+}
+
+priv fn lex_query(query: str) -> Result<Vec<QTok>, QueryError> {
+    let n = query.len()
+    if n > MAX_QUERY_BYTES {
+        return .Err(.query_too_long)
+    }
+    let toks: Vec<QTok> = []
+    let i = 0u64
+    while i < n {
+        let b = query.byte(i)
+        if is_ascii_ws(b) {
+            i += 1u64
+            continue
+        }
+        if toks.len() >= MAX_QUERY_TOKENS {
+            return .Err(.too_many_tokens)
+        }
+        if b == 40u8 {
+            toks.push(QTok { kind: .lparen, text: "(" })
+            i += 1u64
+        } else if b == 41u8 {
+            toks.push(QTok { kind: .rparen, text: ")" })
+            i += 1u64
+        } else if b == 34u8 {
+            i += 1u64
+            let start = i
+            let closed = false
+            while i < n {
+                if query.byte(i) == 34u8 {
+                    closed = true
+                    break
+                }
+                i += 1u64
+            }
+            if !closed {
+                return .Err(.unclosed_quote)
+            }
+            let phrase_text = slice_str(query, start, i)
+            i += 1u64
+            toks.push(QTok { kind: .phrase, text: phrase_text })
+        } else if b == 42u8 {
+            return .Err(.unexpected_token)
+        } else {
+            let start = i
+            while i < n {
+                let c = query.byte(i)
+                if is_ascii_ws(c) || c == 40u8 || c == 41u8 || c == 34u8 {
+                    break
+                }
+                i += 1u64
+            }
+            let raw = slice_str(query, start, i)
+            if raw == "AND" {
+                toks.push(QTok { kind: .kw_and, text: raw })
+            } else if raw == "OR" {
+                toks.push(QTok { kind: .kw_or, text: raw })
+            } else if raw == "NOT" {
+                toks.push(QTok { kind: .kw_not, text: raw })
+            } else if raw.len() > 1u64 && raw.byte(raw.len() - 1u64) == 42u8 {
+                let pfx = slice_str(raw, 0u64, raw.len() - 1u64)
+                toks.push(QTok { kind: .prefix, text: pfx })
+            } else {
+                toks.push(QTok { kind: .word, text: raw })
+            }
+        }
+    }
+    if toks.len() == 0u64 {
+        return .Err(.empty_query)
+    }
+    .Ok(toks)
+}
+
+priv struct ParserState {
+    toks: Vec<QTok>,
+    pos: u64,
+    nodes: Vec<QueryNode>,
+    cfg: IndexConfig,
+}
+
+priv fn push_node(mut ps: ParserState, move node: QueryNode) -> Result<u32, QueryError> {
+    if ps.nodes.len() >= MAX_QUERY_NODES {
+        return .Err(.too_many_nodes)
+    }
+    let id = ps.nodes.len().to_u32()
+    ps.nodes.push(move node)
+    .Ok(id)
+}
+
+priv fn peek_kind(ps: ParserState) -> Option<QTokKind> {
+    if ps.pos < ps.toks.len() {
+        .Some(ps.toks[ps.pos].kind)
+    } else {
+        .None
+    }
+}
+
+priv fn can_start_primary(k: QTokKind) -> bool {
+    match k {
+        .word => true,
+        .prefix => true,
+        .phrase => true,
+        .lparen => true,
+        .kw_not => true,
+        _ => false,
+    }
+}
+
+priv fn parse_primary(mut ps: ParserState, depth: u64) -> Result<u32, QueryError> {
+    if depth > MAX_QUERY_DEPTH {
+        return .Err(.max_depth_exceeded)
+    }
+    if ps.pos >= ps.toks.len() {
+        return .Err(.unexpected_token)
+    }
+    let tok = ps.toks[ps.pos]
+    match tok.kind {
+        .lparen => {
+            ps.pos += 1u64
+            let inner = parse_or(mut ps, depth + 1u64)?
+            match peek_kind(ps) {
+                .Some(.rparen) => {
+                    ps.pos += 1u64
+                    .Ok(inner)
+                },
+                _ => .Err(.unclosed_paren),
+            }
+        },
+        .word => {
+            ps.pos += 1u64
+            let norm = normalize_single_term(tok.text, ps.cfg)
+            push_node(mut ps, QueryNode {
+                kind: .term,
+                text: norm,
+                phrase_terms: [],
+                left: NO_NODE,
+                right: NO_NODE,
+            })
+        },
+        .prefix => {
+            ps.pos += 1u64
+            let norm = normalize_single_term(tok.text, IndexConfig {
+                k1: ps.cfg.k1,
+                b: ps.cfg.b,
+                title_weight: ps.cfg.title_weight,
+                body_weight: ps.cfg.body_weight,
+                tags_weight: ps.cfg.tags_weight,
+                use_stemming: false,
+                use_stopwords: false,
+            })
+            if norm.len() == 0u64 {
+                return .Err(.unexpected_token)
+            }
+            push_node(mut ps, QueryNode {
+                kind: .prefix,
+                text: norm,
+                phrase_terms: [],
+                left: NO_NODE,
+                right: NO_NODE,
+            })
+        },
+        .phrase => {
+            ps.pos += 1u64
+            let pts = tokenize_phrase(tok.text, ps.cfg)
+            if pts.len() == 0u64 {
+                return .Err(.empty_phrase)
+            }
+            push_node(mut ps, QueryNode {
+                kind: .phrase,
+                text: tok.text,
+                phrase_terms: pts,
+                left: NO_NODE,
+                right: NO_NODE,
+            })
+        },
+        _ => .Err(.unexpected_token),
+    }
+}
+
+priv fn parse_not(mut ps: ParserState, depth: u64) -> Result<u32, QueryError> {
+    if depth > MAX_QUERY_DEPTH {
+        return .Err(.max_depth_exceeded)
+    }
+    match peek_kind(ps) {
+        .Some(.kw_not) => {
+            ps.pos += 1u64
+            let child = parse_not(mut ps, depth + 1u64)?
+            push_node(mut ps, QueryNode {
+                kind: .op_not,
+                text: "",
+                phrase_terms: [],
+                left: child,
+                right: NO_NODE,
+            })
+        },
+        _ => parse_primary(mut ps, depth),
+    }
+}
+
+priv fn parse_and(mut ps: ParserState, depth: u64) -> Result<u32, QueryError> {
+    if depth > MAX_QUERY_DEPTH {
+        return .Err(.max_depth_exceeded)
+    }
+    let left = parse_not(mut ps, depth)?
+    let keep_going = true
+    while keep_going {
+        match peek_kind(ps) {
+            .Some(.kw_and) => {
+                ps.pos += 1u64
+                let right = parse_not(mut ps, depth)?
+                left = push_node(mut ps, QueryNode {
+                    kind: .op_and,
+                    text: "",
+                    phrase_terms: [],
+                    left: left,
+                    right: right,
+                })?
+            },
+            .Some(.kw_not) => {
+                let negated = parse_not(mut ps, depth)?
+                left = push_node(mut ps, QueryNode {
+                    kind: .op_and,
+                    text: "",
+                    phrase_terms: [],
+                    left: left,
+                    right: negated,
+                })?
+            },
+            _ => {
+                keep_going = false
+            },
+        }
+    }
+    .Ok(left)
+}
+
+priv fn parse_or(mut ps: ParserState, depth: u64) -> Result<u32, QueryError> {
+    if depth > MAX_QUERY_DEPTH {
+        return .Err(.max_depth_exceeded)
+    }
+    let left = parse_and(mut ps, depth)?
+    let keep_going = true
+    while keep_going {
+        match peek_kind(ps) {
+            .Some(.kw_or) => {
+                ps.pos += 1u64
+                let right = parse_and(mut ps, depth)?
+                left = push_node(mut ps, QueryNode {
+                    kind: .op_or,
+                    text: "",
+                    phrase_terms: [],
+                    left: left,
+                    right: right,
+                })?
+            },
+            .Some(k) => {
+                if can_start_primary(k) {
+                    let right = parse_and(mut ps, depth)?
+                    left = push_node(mut ps, QueryNode {
+                        kind: .op_or,
+                        text: "",
+                        phrase_terms: [],
+                        left: left,
+                        right: right,
+                    })?
+                } else {
+                    keep_going = false
+                }
+            },
+            .None => {
+                keep_going = false
+            },
+        }
+    }
+    .Ok(left)
+}
+
+/// Parses a boolean/phrase/prefix query into a bounded AST plan.
+pub fn parse_query(query: str, cfg: IndexConfig) -> Result<QueryPlan, QueryError> {
+    let toks = lex_query(query)?
+    let ps = ParserState { toks: toks, pos: 0u64, nodes: [], cfg: cfg }
+    let root = parse_or(mut ps, 0u64)?
+    if ps.pos != ps.toks.len() {
+        return .Err(.unexpected_token)
+    }
+    .Ok(QueryPlan { nodes: ps.nodes, root: root })
+}
+
+priv fn avg_field_len(idx: FullTextIndex, field: u8) -> f64 {
+    if idx.live_docs == 0u64 {
+        return 0.0f64
+    }
+    let total = if field == FIELD_TITLE {
+        idx.total_title_len
+    } else if field == FIELD_BODY {
+        idx.total_body_len
+    } else {
+        idx.total_tags_len
+    }
+    total.to_f64() / idx.live_docs.to_f64()
+}
+
+priv fn field_weight(cfg: IndexConfig, field: u8) -> f64 {
+    if field == FIELD_TITLE {
+        cfg.title_weight
+    } else if field == FIELD_BODY {
+        cfg.body_weight
+    } else {
+        cfg.tags_weight
+    }
+}
+
+priv fn doc_field_len(d: DocEntry, field: u8) -> u64 {
+    if field == FIELD_TITLE {
+        d.title_len
+    } else if field == FIELD_BODY {
+        d.body_len
+    } else {
+        d.tags_len
+    }
+}
+
+priv fn bm25f_idf(live_n: u64, df: u64) -> f64 {
+    if live_n == 0u64 || df == 0u64 {
+        return 0.0f64
+    }
+    let nf = live_n.to_f64()
+    let dff = df.to_f64()
+    let num = nf - dff + 0.5f64
+    let safe_num = if num > 0.0f64 { num } else { 0.0f64 }
+    let val = std.f64.ln(1.0f64 + safe_num / (dff + 0.5f64))
+    if val > 0.0f64 { val } else { 0.0f64 }
+}
+
+priv fn field_norm(cfg: IndexConfig, doc_len: u64, avg_len: f64) -> f64 {
+    if avg_len <= 0.0f64 {
+        return 1.0f64
+    }
+    let norm = (1.0f64 - cfg.b) + cfg.b * (doc_len.to_f64() / avg_len)
+    if norm > 0.0001f64 { norm } else { 0.0001f64 }
+}
+
+priv fn bm25f_saturate(w_tf: f64, k1: f64) -> f64 {
+    let denom = w_tf + k1
+    if denom <= 0.0f64 {
+        return 0.0f64
+    }
+    (w_tf * (k1 + 1.0f64)) / denom
+}
+
+priv fn eval_term_entry(idx: FullTextIndex, te: TermEntry) -> Vec<EvalHit> {
+    let doc_slots: Vec<u32> = []
+    let doc_wtfs: Vec<f64> = []
+    let avg_t = avg_field_len(idx, FIELD_TITLE)
+    let avg_b = avg_field_len(idx, FIELD_BODY)
+    let avg_g = avg_field_len(idx, FIELD_TAGS)
+
+    for i in 0u64..te.postings.len() {
+        let fp = te.postings[i]
+        let slot_u = fp.doc_slot.to_u64()
+        if slot_u >= idx.docs.len() || idx.docs[slot_u].deleted {
+            continue
+        }
+        let d = idx.docs[slot_u]
+        let avg_l = if fp.field == FIELD_TITLE { avg_t } else if fp.field == FIELD_BODY { avg_b } else { avg_g }
+        let dl = doc_field_len(d, fp.field)
+        let norm = field_norm(idx.cfg, dl, avg_l)
+        let contrib = field_weight(idx.cfg, fp.field) * fp.positions.len().to_f64() / norm
+        let cur_n = doc_slots.len()
+        if cur_n > 0u64 && doc_slots[cur_n - 1u64] == fp.doc_slot {
+            doc_wtfs[cur_n - 1u64] = doc_wtfs[cur_n - 1u64] + contrib
+        } else {
+            doc_slots.push(fp.doc_slot)
+            doc_wtfs.push(contrib)
+        }
+    }
+
+    let df = doc_slots.len()
+    let idf = bm25f_idf(idx.live_docs, df)
+    let out: Vec<EvalHit> = Vec.with_capacity(df)
+    for i in 0u64..df {
+        let sc = idf * bm25f_saturate(doc_wtfs[i], idx.cfg.k1)
+        let mt: Vec<str> = [te.term.clone()]
+        out.push(EvalHit { doc_slot: doc_slots[i], score: sc, matched: mt })
+    }
+    move out
+}
+
+priv fn insert_unique_sorted_str(mut list: Vec<str>, s: str) {
+    let lo = 0u64
+    let hi = list.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = str_cmp(list[mid], s)
+        if c == 0i64 {
+            return
+        } else if c < 0i64 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    list.push(s.clone())
+    let k = list.len() - 1u64
+    while k > lo {
+        list[k] = list[k - 1u64].clone()
+        k -= 1u64
+    }
+    list[lo] = s.clone()
+}
+
+priv fn merge_matched_terms(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(a.len() + b.len())
+    for i in 0u64..a.len() {
+        insert_unique_sorted_str(mut out, a[i])
+    }
+    for i in 0u64..b.len() {
+        insert_unique_sorted_str(mut out, b[i])
+    }
+    move out
+}
+
+priv fn merge_or_hits(a: Vec<EvalHit>, b: Vec<EvalHit>) -> Vec<EvalHit> {
+    let out: Vec<EvalHit> = Vec.with_capacity(a.len() + b.len())
+    let ia = 0u64
+    let ib = 0u64
+    while ia < a.len() && ib < b.len() {
+        if a[ia].doc_slot < b[ib].doc_slot {
+            out.push(clone_eval_hit(a[ia]))
+            ia += 1u64
+        } else if b[ib].doc_slot < a[ia].doc_slot {
+            out.push(clone_eval_hit(b[ib]))
+            ib += 1u64
+        } else {
+            out.push(EvalHit {
+                doc_slot: a[ia].doc_slot,
+                score: a[ia].score + b[ib].score,
+                matched: merge_matched_terms(a[ia].matched, b[ib].matched),
+            })
+            ia += 1u64
+            ib += 1u64
+        }
+    }
+    while ia < a.len() {
+        out.push(clone_eval_hit(a[ia]))
+        ia += 1u64
+    }
+    while ib < b.len() {
+        out.push(clone_eval_hit(b[ib]))
+        ib += 1u64
+    }
+    move out
+}
+
+priv fn merge_and_hits(a: Vec<EvalHit>, b: Vec<EvalHit>) -> Vec<EvalHit> {
+    let out: Vec<EvalHit> = []
+    let ia = 0u64
+    let ib = 0u64
+    while ia < a.len() && ib < b.len() {
+        if a[ia].doc_slot < b[ib].doc_slot {
+            ia += 1u64
+        } else if b[ib].doc_slot < a[ia].doc_slot {
+            ib += 1u64
+        } else {
+            out.push(EvalHit {
+                doc_slot: a[ia].doc_slot,
+                score: a[ia].score + b[ib].score,
+                matched: merge_matched_terms(a[ia].matched, b[ib].matched),
+            })
+            ia += 1u64
+            ib += 1u64
+        }
+    }
+    move out
+}
+
+priv fn eval_not_hits(idx: FullTextIndex, child: Vec<EvalHit>) -> Vec<EvalHit> {
+    let out: Vec<EvalHit> = []
+    let ci = 0u64
+    for s in 0u64..idx.docs.len() {
+        if idx.docs[s].deleted {
+            continue
+        }
+        let su = s.to_u32()
+        while ci < child.len() && child[ci].doc_slot < su {
+            ci += 1u64
+        }
+        if ci < child.len() && child[ci].doc_slot == su {
+            ci += 1u64
+            continue
+        }
+        out.push(EvalHit { doc_slot: su, score: 0.0f64, matched: [] })
+    }
+    move out
+}
+
+priv fn eval_single_term(idx: FullTextIndex, term: str) -> Vec<EvalHit> {
+    let found = find_term_slot(idx.terms, term)
+    if !found.0 {
+        return []
+    }
+    eval_term_entry(idx, idx.terms[found.1])
+}
+
+priv fn eval_prefix(idx: FullTextIndex, pfx: str) -> Vec<EvalHit> {
+    let acc: Vec<EvalHit> = []
+    let lo = 0u64
+    let hi = idx.terms.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if str_cmp(idx.terms[mid].term, pfx) < 0i64 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let i = lo
+    while i < idx.terms.len() {
+        if !str_starts_with_bytes(idx.terms[i].term, pfx) {
+            break
+        }
+        let hits = eval_term_entry(idx, idx.terms[i])
+        acc = merge_or_hits(acc, hits)
+        i += 1u64
+    }
+    move acc
+}
+
+priv fn has_u32_sorted(list: Vec<u32>, target: u32) -> bool {
+    let lo = 0u64
+    let hi = list.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if list[mid] == target {
+            return true
+        } else if list[mid] < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+priv fn find_field_positions(te: TermEntry, doc_slot: u32, field: u8) -> Option<Vec<u32>> {
+    let lo = 0u64
+    let hi = te.postings.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let fp = te.postings[mid]
+        if fp.doc_slot < doc_slot || (fp.doc_slot == doc_slot && fp.field < field) {
+            lo = mid + 1u64
+        } else if fp.doc_slot > doc_slot || fp.field > field {
+            hi = mid
+        } else {
+            return .Some(fp.positions)
+        }
+    }
+    .None
+}
+
+priv fn eval_phrase(idx: FullTextIndex, phrase_terms: Vec<PhraseTerm>) -> Vec<EvalHit> {
+    if phrase_terms.len() == 0u64 {
+        return []
+    }
+    let term_indices: Vec<u64> = Vec.with_capacity(phrase_terms.len())
+    for i in 0u64..phrase_terms.len() {
+        let f = find_term_slot(idx.terms, phrase_terms[i].term)
+        if !f.0 {
+            return []
+        }
+        term_indices.push(f.1)
+    }
+
+    let first_te = idx.terms[term_indices[0]]
+    let doc_slots: Vec<u32> = []
+    let doc_wtfs: Vec<f64> = []
+    let avg_t = avg_field_len(idx, FIELD_TITLE)
+    let avg_b = avg_field_len(idx, FIELD_BODY)
+    let avg_g = avg_field_len(idx, FIELD_TAGS)
+
+    for pi in 0u64..first_te.postings.len() {
+        let fp0 = first_te.postings[pi]
+        let slot_u = fp0.doc_slot.to_u64()
+        if slot_u >= idx.docs.len() || idx.docs[slot_u].deleted {
+            continue
+        }
+        let matches_in_field = 0u64
+        for p0i in 0u64..fp0.positions.len() {
+            let base_pos = fp0.positions[p0i]
+            let all_ok = for k in 1u64..phrase_terms.len() {
+                let target_pos = base_pos + phrase_terms[k].rel_pos
+                let other_te = idx.terms[term_indices[k]]
+                match find_field_positions(other_te, fp0.doc_slot, fp0.field) {
+                    .Some(pos_list) => {
+                        if !has_u32_sorted(pos_list, target_pos) {
+                            break false
+                        }
+                    },
+                    .None => {
+                        break false
+                    },
+                }
+            } else {
+                true
+            }
+            if all_ok {
+                matches_in_field += 1u64
+            }
+        }
+        if matches_in_field > 0u64 {
+            let d = idx.docs[slot_u]
+            let avg_l = if fp0.field == FIELD_TITLE { avg_t } else if fp0.field == FIELD_BODY { avg_b } else { avg_g }
+            let dl = doc_field_len(d, fp0.field)
+            let norm = field_norm(idx.cfg, dl, avg_l)
+            let contrib = field_weight(idx.cfg, fp0.field) * matches_in_field.to_f64() / norm
+            let cur_n = doc_slots.len()
+            if cur_n > 0u64 && doc_slots[cur_n - 1u64] == fp0.doc_slot {
+                doc_wtfs[cur_n - 1u64] = doc_wtfs[cur_n - 1u64] + contrib
+            } else {
+                doc_slots.push(fp0.doc_slot)
+                doc_wtfs.push(contrib)
+            }
+        }
+    }
+
+    let uniq_terms: Vec<str> = []
+    for k in 0u64..phrase_terms.len() {
+        insert_unique_sorted_str(mut uniq_terms, phrase_terms[k].term)
+    }
+
+    let df = doc_slots.len()
+    let idf = bm25f_idf(idx.live_docs, df)
+    let out: Vec<EvalHit> = Vec.with_capacity(df)
+    for i in 0u64..df {
+        let sc = idf * bm25f_saturate(doc_wtfs[i], idx.cfg.k1)
+        let mt: Vec<str> = Vec.with_capacity(uniq_terms.len())
+        for j in 0u64..uniq_terms.len() {
+            mt.push(uniq_terms[j].clone())
+        }
+        out.push(EvalHit { doc_slot: doc_slots[i], score: sc, matched: mt })
+    }
+    move out
+}
+
+priv fn eval_node(idx: FullTextIndex, plan: QueryPlan, node_id: u32) -> Vec<EvalHit> {
+    let n = plan.nodes[node_id.to_u64()]
+    match n.kind {
+        .term => eval_single_term(idx, n.text),
+        .prefix => eval_prefix(idx, n.text),
+        .phrase => eval_phrase(idx, n.phrase_terms),
+        .op_and => {
+            let l = eval_node(idx, plan, n.left)
+            let r = eval_node(idx, plan, n.right)
+            merge_and_hits(l, r)
+        },
+        .op_or => {
+            let l = eval_node(idx, plan, n.left)
+            let r = eval_node(idx, plan, n.right)
+            merge_or_hits(l, r)
+        },
+        .op_not => {
+            let c = eval_node(idx, plan, n.left)
+            eval_not_hits(idx, c)
+        },
+    }
+}
+
+priv fn hit_comes_before(a: SearchHit, b: SearchHit) -> bool {
+    if a.score > b.score {
+        true
+    } else if a.score < b.score {
+        false
+    } else {
+        str_cmp(a.doc_id, b.doc_id) < 0i64
+    }
+}
+
+/// Evaluates a parsed `QueryPlan` and returns up to `limit` hits ranked by BM25F score.
+pub fn FullTextIndex.search_plan(idx: FullTextIndex, plan: QueryPlan, limit: u64) -> Vec<SearchHit> {
+    let raw = eval_node(idx, plan, plan.root)
+    let ranked: Vec<SearchHit> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let slot = raw[i].doc_slot.to_u64()
+        ranked.push(SearchHit {
+            doc_id: idx.docs[slot].doc_id.clone(),
+            score: raw[i].score,
+            matched_terms: clone_vec_str(raw[i].matched),
+        })
+    }
+    for i in 1u64..ranked.len() {
+        let key = clone_search_hit(ranked[i])
+        let j = i
+        while j > 0u64 && hit_comes_before(key, ranked[j - 1u64]) {
+            ranked[j] = clone_search_hit(ranked[j - 1u64])
+            j -= 1u64
+        }
+        ranked[j] = move key
+    }
+    if limit == 0u64 || limit >= ranked.len() {
+        return move ranked
+    }
+    let out: Vec<SearchHit> = Vec.with_capacity(limit)
+    for i in 0u64..limit {
+        out.push(clone_search_hit(ranked[i]))
+    }
+    move out
+}
+
+/// Parses and executes a search query returning up to `limit` ranked hits (`0` means unlimited).
+pub fn FullTextIndex.search(idx: FullTextIndex, query: str, limit: u64) -> Result<Vec<SearchHit>, QueryError> {
+    let plan = parse_query(query, idx.cfg)?
+    .Ok(idx.search_plan(plan, limit))
+}
+
+priv fn token_matches_query_terms(tok_term: str, query_terms: Vec<str>, use_stemming: bool) -> bool {
+    for i in 0u64..query_terms.len() {
+        let qt = query_terms[i]
+        if qt.len() == 0u64 {
+            continue
+        }
+        if qt.len() > 1u64 && qt.byte(qt.len() - 1u64) == 42u8 {
+            let pfx_toks = tokenize_with_spans(slice_str(qt, 0u64, qt.len() - 1u64), TokenizerOptions { use_stemming: false, use_stopwords: false })
+            if pfx_toks.len() > 0u64 && str_starts_with_bytes(tok_term, pfx_toks[0].term) {
+                return true
+            }
+        } else {
+            let qtoks = tokenize_with_spans(qt, TokenizerOptions { use_stemming: use_stemming, use_stopwords: false })
+            if qtoks.len() > 0u64 && tok_term == qtoks[0].term {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn snap_utf8_floor(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let p = if pos <= n { pos } else { n }
+    while p > 0u64 && p < n && (s.byte(p) & 0xc0u8) == 0x80u8 {
+        p -= 1u64
+    }
+    p
+}
+
+priv fn snap_utf8_ceil(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let p = if pos <= n { pos } else { n }
+    while p < n && (s.byte(p) & 0xc0u8) == 0x80u8 {
+        p += 1u64
+    }
+    p
+}
+
+priv fn build_snippet(
+    text: str,
+    query_terms: Vec<str>,
+    window_bytes: u64,
+    open_tag: str,
+    close_tag: str,
+    escape_html: bool,
+) -> Snippet {
+    let n = text.len()
+    let spans = tokenize_with_spans(text, TokenizerOptions { use_stemming: true, use_stopwords: false })
+    let matched_starts: Vec<u64> = []
+    let matched_ends: Vec<u64> = []
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        if token_matches_query_terms(sp.term, query_terms, true) {
+            matched_starts.push(sp.start_byte)
+            matched_ends.push(sp.end_byte)
+        }
+    }
+    let win_start = 0u64
+    let win_end = n
+    if window_bytes > 0u64 && window_bytes < n {
+        if matched_starts.len() > 0u64 {
+            let center = matched_starts[0] + (matched_ends[0] - matched_starts[0]) / 2u64
+            let half = window_bytes / 2u64
+            win_start = if center > half { center - half } else { 0u64 }
+            win_end = win_start + window_bytes
+            if win_end > n {
+                win_end = n
+                win_start = if n > window_bytes { n - window_bytes } else { 0u64 }
+            }
+        } else {
+            win_start = 0u64
+            win_end = window_bytes
+        }
+        win_start = snap_utf8_floor(text, win_start)
+        win_end = snap_utf8_ceil(text, win_end)
+    }
+
+    let out = std.bytes.Bytes.with_capacity((win_end - win_start) + 32u64)
+    let cursor = win_start
+    let count = 0u64
+    for i in 0u64..matched_starts.len() {
+        let ms = matched_starts[i]
+        let me = matched_ends[i]
+        if ms < win_start || me > win_end || ms < cursor {
+            continue
+        }
+        if escape_html {
+            push_html_escaped_range(mut out, text, cursor, ms)
+        } else {
+            out.push_str(slice_str(text, cursor, ms))
+        }
+        out.push_str(open_tag)
+        if escape_html {
+            push_html_escaped_range(mut out, text, ms, me)
+        } else {
+            out.push_str(slice_str(text, ms, me))
+        }
+        out.push_str(close_tag)
+        cursor = me
+        count += 1u64
+    }
+    if escape_html {
+        push_html_escaped_range(mut out, text, cursor, win_end)
+    } else {
+        out.push_str(slice_str(text, cursor, win_end))
+    }
+    Snippet {
+        text: bytes_to_str_safe(out),
+        start_byte: win_start,
+        end_byte: win_end,
+        match_count: count,
+    }
+}
+
+/// Extracts a UTF-8-aligned snippet wrapping matched tokens in `open_tag` and `close_tag`.
+pub fn highlight_snippet(
+    text: str,
+    query_terms: Vec<str>,
+    window_bytes: u64,
+    open_tag: str,
+    close_tag: str,
+) -> Snippet {
+    build_snippet(text, query_terms, window_bytes, open_tag, close_tag, false)
+}
+
+/// Extracts a UTF-8-aligned snippet wrapping matched tokens in `<mark>` and `</mark>`.
+pub fn highlight_snippet_default(text: str, query_terms: Vec<str>, window_bytes: u64) -> Snippet {
+    build_snippet(text, query_terms, window_bytes, "<mark>", "</mark>", false)
+}
+
+/// Extracts a snippet strictly HTML-escaping all document text inside and outside highlight delimiters.
+pub fn highlight_snippet_escaped(
+    text: str,
+    query_terms: Vec<str>,
+    window_bytes: u64,
+    open_tag: str,
+    close_tag: str,
+) -> Snippet {
+    build_snippet(text, query_terms, window_bytes, open_tag, close_tag, true)
+}
+
+/// Produces a deterministic JSON summary of index metrics, live doc ids, terms, and checksum.
+pub fn FullTextIndex.snapshot_json(idx: FullTextIndex) -> str {
+    let live_ids: Vec<str> = Vec.with_capacity(idx.live_docs)
+    for i in 0u64..idx.docs.len() {
+        if !idx.docs[i].deleted {
+            insert_unique_sorted_str(mut live_ids, idx.docs[i].doc_id)
+        }
+    }
+    let h = FNV_OFFSET_32
+    for i in 0u64..live_ids.len() {
+        h = fnv1a_32_update(h, live_ids[i])
+        h = fnv1a_32_update(h, "\x00")
+    }
+    for i in 0u64..idx.terms.len() {
+        h = fnv1a_32_update(h, idx.terms[i].term)
+        h = fnv1a_32_update(h, "\x01")
+    }
+    let digest = (h & U32_MASK).to_u32()
+
+    let out = std.bytes.Bytes.with_capacity(192u64 + live_ids.len() * 20u64 + idx.terms.len() * 12u64)
+    out.push_str("{\"doc_count\":")
+    out.push_u64(idx.doc_count())
+    out.push_str(",\"live_count\":")
+    out.push_u64(idx.live_count())
+    out.push_str(",\"tombstone_count\":")
+    out.push_u64(idx.tombstone_count())
+    out.push_str(",\"term_count\":")
+    out.push_u64(idx.term_count())
+    out.push_str(",\"k1\":")
+    push_f64_fixed(mut out, idx.cfg.k1, 2u64)
+    out.push_str(",\"b\":")
+    push_f64_fixed(mut out, idx.cfg.b, 2u64)
+    out.push_str(",\"hash\":\"")
+    push_u32_hex(mut out, digest)
+    out.push_str("\",\"doc_ids\":[")
+    for i in 0u64..live_ids.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_json_str(mut out, live_ids[i])
+    }
+    out.push_str("],\"terms\":[")
+    for i in 0u64..idx.terms.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_json_str(mut out, idx.terms[i].term)
+    }
+    out.push_str("]}")
+    bytes_to_str_safe(out)
+}

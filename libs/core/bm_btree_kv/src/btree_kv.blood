@@ -1,0 +1,1629 @@
+namespace bm_btree_kv
+
+/// Wire magic bytes for BTKV v1 pages ("BTKV" in little-endian u32).
+pub const BTKV_MAGIC: u32 = 0x564b5442u32
+/// Current BTKV wire format version.
+pub const BTKV_VERSION: u16 = 1u16
+/// Fixed byte length of the BTKV page header.
+pub const BTKV_HEADER_SIZE: u64 = 36u64
+/// Byte length of the Castagnoli CRC32C trailer.
+pub const BTKV_TRAILER_SIZE: u64 = 4u64
+/// Minimum allowed B+Tree order (max children per internal node).
+pub const MIN_ORDER: u64 = 3u64
+/// Default B+Tree order.
+pub const DEFAULT_ORDER: u64 = 8u64
+/// Maximum allowed B+Tree order.
+pub const MAX_ORDER: u64 = 256u64
+/// Maximum permitted key length in bytes during decode/encode.
+pub const MAX_KEY_BYTES: u64 = 65536u64
+/// Maximum permitted value length in bytes during decode/encode.
+pub const MAX_VAL_BYTES: u64 = 16777216u64
+/// Maximum permitted entry count in an encoded store.
+pub const MAX_ENTRIES: u64 = 1000000u64
+/// Maximum permitted total encoded store size in bytes.
+pub const MAX_STORE_BYTES: u64 = 67108864u64
+
+priv const NONE_NODE: u64 = 0xffffffffffffffffu64
+priv const CRC32C_POLY: u64 = 0x82f63b78u64
+priv const U32_MASK: u64 = 4294967295u64
+priv const FNV32_OFFSET: u64 = 2166136261u64
+priv const FNV32_PRIME: u64 = 16777619u64
+
+/// Error variants returned by B+Tree KV operations, invariant checks, MVCC, and page codec.
+@derive(Copy)
+pub enum KvError {
+    /// Requested tree order is outside [MIN_ORDER, MAX_ORDER].
+    InvalidOrder,
+    /// Snapshot identifier is unknown or already released.
+    UnknownSnapshot,
+    /// Encoded buffer does not match the BTKV magic bytes.
+    BadMagic,
+    /// Encoded buffer uses an unsupported version or nonzero reserved flags.
+    BadVersion,
+    /// Encoded buffer ended before the declared header or payload finished.
+    Truncated,
+    /// Encoded buffer, entry count, key, or value exceeds configured limits.
+    Oversized,
+    /// Castagnoli CRC32C trailer does not match computed checksum.
+    CrcMismatch,
+    /// Decoded keys are not strictly ascending.
+    CorruptKeyOrder,
+    /// Decoded bytes contain invalid UTF-8, trailing garbage, or malformed structure.
+    CorruptData,
+    /// Structural B+Tree invariant check failed.
+    InvariantViolation,
+}
+
+/// Owned key-value entry returned by scans and min/max queries.
+pub struct KvEntry {
+    /// Entry key.
+    pub key: str,
+    /// Entry value.
+    pub value: str,
+}
+
+/// Opaque identifier for an active MVCC snapshot.
+@derive(Copy)
+pub struct SnapshotId {
+    /// Monotonic snapshot identifier assigned at creation time.
+    pub id: u64,
+}
+
+priv struct BTreeNode {
+    active: bool,
+    is_leaf: bool,
+    keys: Vec<str>,
+    values: Vec<str>,
+    children: Vec<u64>,
+    prev_leaf: u64,
+    next_leaf: u64,
+}
+
+priv struct VersionRecord {
+    version: u64,
+    deleted: bool,
+    value: str,
+}
+
+priv struct KeyHistory {
+    key: str,
+    records: Vec<VersionRecord>,
+}
+
+@derive(Copy)
+priv struct ActiveSnapshot {
+    id: u64,
+    version: u64,
+}
+
+/// Deterministic ordered B+Tree key-value store with leaf sibling links, MVCC snapshots, and BTKV codec.
+pub struct BTreeKv {
+    order: u64,
+    nodes: Vec<BTreeNode>,
+    free_list: Vec<u64>,
+    root: u64,
+    first_leaf: u64,
+    last_leaf: u64,
+    height: u64,
+    live_nodes: u64,
+    count: u64,
+    current_version: u64,
+    next_snap_id: u64,
+    snapshots: Vec<ActiveSnapshot>,
+    history: Vec<KeyHistory>,
+}
+
+priv fn min_leaf_keys(order: u64) -> u64 {
+    order / 2u64
+}
+
+priv fn max_leaf_keys(order: u64) -> u64 {
+    order - 1u64
+}
+
+priv fn min_internal_keys(order: u64) -> u64 {
+    ((order + 1u64) / 2u64) - 1u64
+}
+
+priv fn max_internal_keys(order: u64) -> u64 {
+    order - 1u64
+}
+
+priv fn clamp_order(order: u64) -> u64 {
+    if order < MIN_ORDER {
+        MIN_ORDER
+    } else if order > MAX_ORDER {
+        MAX_ORDER
+    } else {
+        order
+    }
+}
+
+priv fn str_cmp(a: str, b: str) -> i64 {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    for i in 0u64..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return -1i64
+        }
+        if ba > bb {
+            return 1i64
+        }
+    }
+    if na < nb {
+        -1i64
+    } else if na > nb {
+        1i64
+    } else {
+        0i64
+    }
+}
+
+priv fn str_starts_with(s: str, prefix: str) -> bool {
+    let np = prefix.len()
+    if s.len() < np {
+        return false
+    }
+    for i in 0u64..np {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Computes Castagnoli CRC32C over `bytes[start..end]`.
+pub fn crc32c_slice(bytes: [u8], start: u64, end: u64) -> u32 {
+    let n = bytes.len()
+    let hi = if end <= n { end } else { n }
+    let lo = if start <= hi { start } else { hi }
+    let crc = U32_MASK
+    let i = lo
+    while i < hi {
+        crc = (crc ^ bytes[i].to_u64()) & U32_MASK
+        for _bit in 0u64..8u64 {
+            let mask = 0u64.wrapping_sub(crc & 1u64) & U32_MASK
+            crc = ((crc >> 1u64) ^ (CRC32C_POLY & mask)) & U32_MASK
+        }
+        i += 1u64
+    }
+    ((crc ^ U32_MASK) & U32_MASK).to_u32()
+}
+
+/// Computes Castagnoli CRC32C over the entire byte slice.
+pub fn crc32c(bytes: [u8]) -> u32 {
+    crc32c_slice(bytes, 0u64, bytes.len())
+}
+
+priv fn fnv32_mix_byte(h: u64, b: u8) -> u64 {
+    ((h ^ b.to_u64()).wrapping_mul(FNV32_PRIME)) & U32_MASK
+}
+
+priv fn fnv32_mix_str(h_in: u64, s: str) -> u64 {
+    let h = h_in
+    let n = s.len()
+    for i in 0u64..4u64 {
+        h = fnv32_mix_byte(h, ((n >> (i * 8u64)) & 255u64).to_u8())
+    }
+    for i in 0u64..n {
+        h = fnv32_mix_byte(h, s.byte(i))
+    }
+    h
+}
+
+priv fn read_u16_le(bytes: [u8], offset: u64) -> u16 {
+    let b0 = bytes[offset].to_u64()
+    let b1 = bytes[offset + 1u64].to_u64()
+    (b0 | (b1 << 8u64)).to_u16()
+}
+
+priv fn read_u32_le(bytes: [u8], offset: u64) -> u32 {
+    let b0 = bytes[offset].to_u64()
+    let b1 = bytes[offset + 1u64].to_u64()
+    let b2 = bytes[offset + 2u64].to_u64()
+    let b3 = bytes[offset + 3u64].to_u64()
+    (b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)).to_u32()
+}
+
+priv fn read_u64_le(bytes: [u8], offset: u64) -> u64 {
+    let acc = 0u64
+    for i in 0u64..8u64 {
+        acc = acc | (bytes[offset + i].to_u64() << (i * 8u64))
+    }
+    acc
+}
+
+priv fn hex_digit_lower(v: u8) -> u8 {
+    let d = v & 15u8
+    if d < 10u8 { 48u8 + d } else { 97u8 + (d - 10u8) }
+}
+
+priv fn push_u32_hex(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("0x")
+    let masked = v & U32_MASK
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 4u64
+        let nib = ((masked >> shift) & 15u64).to_u8()
+        out.push_byte(hex_digit_lower(nib))
+    }
+}
+
+priv fn bytes_to_str_safe(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn decode_utf8_range(bytes: [u8], start: u64, len: u64, max_len: u64) -> Result<str, KvError> {
+    if len > max_len {
+        return .Err(.Oversized)
+    }
+    let buf = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        buf.push_byte(bytes[start + i])
+    }
+    try {
+        .Ok(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.CorruptData)
+    }
+}
+
+priv fn clone_node(node: BTreeNode) -> BTreeNode {
+    BTreeNode {
+        active: node.active,
+        is_leaf: node.is_leaf,
+        keys: clone_str_vec(node.keys, 0u64, node.keys.len()),
+        values: clone_str_vec(node.values, 0u64, node.values.len()),
+        children: clone_u64_vec(node.children, 0u64, node.children.len()),
+        prev_leaf: node.prev_leaf,
+        next_leaf: node.next_leaf,
+    }
+}
+
+priv fn make_empty_node(is_leaf: bool) -> BTreeNode {
+    BTreeNode {
+        active: true,
+        is_leaf: is_leaf,
+        keys: [],
+        values: [],
+        children: [],
+        prev_leaf: NONE_NODE,
+        next_leaf: NONE_NODE,
+    }
+}
+
+priv fn alloc_node(mut store: BTreeKv, is_leaf: bool) -> u64 {
+    store.live_nodes += 1u64
+    let recycled = try {
+        store.free_list.pop()?
+    } catch {
+        std.NotFound { .. } => NONE_NODE
+    }
+    if recycled != NONE_NODE {
+        store.nodes[recycled] = make_empty_node(is_leaf)
+        return recycled
+    }
+    let id = store.nodes.len()
+    store.nodes.push(make_empty_node(is_leaf))
+    id
+}
+
+priv fn free_node(mut store: BTreeKv, id: u64) {
+    store.nodes[id] = BTreeNode {
+        active: false,
+        is_leaf: true,
+        keys: [],
+        values: [],
+        children: [],
+        prev_leaf: NONE_NODE,
+        next_leaf: NONE_NODE,
+    }
+    store.free_list.push(id)
+    if store.live_nodes > 0u64 {
+        store.live_nodes -= 1u64
+    }
+}
+
+priv fn pop_str_checked(mut v: Vec<str>) -> str {
+    let last_idx = v.len() - 1u64
+    let out = v[last_idx].clone()
+    let _ = try { v.pop()? } catch { std.NotFound { .. } => return out }
+    out
+}
+
+priv fn pop_u64_or_none(mut v: Vec<u64>) -> u64 {
+    try {
+        v.pop()?
+    } catch {
+        std.NotFound { .. } => NONE_NODE
+    }
+}
+
+priv fn insert_str_at(mut v: Vec<str>, idx: u64, item: str) {
+    v.push(item.clone())
+    let i = v.len() - 1u64
+    while i > idx {
+        v[i] = v[i - 1u64].clone()
+        i -= 1u64
+    }
+    v[idx] = item.clone()
+}
+
+priv fn remove_str_at(mut v: Vec<str>, idx: u64) -> str {
+    let removed = v[idx].clone()
+    let last = v.len() - 1u64
+    let i = idx
+    while i < last {
+        v[i] = v[i + 1u64].clone()
+        i += 1u64
+    }
+    let _ = pop_str_checked(mut v)
+    removed
+}
+
+priv fn insert_u64_at(mut v: Vec<u64>, idx: u64, item: u64) {
+    v.push(item)
+    let i = v.len() - 1u64
+    while i > idx {
+        v[i] = v[i - 1u64]
+        i -= 1u64
+    }
+    v[idx] = item
+}
+
+priv fn remove_u64_at(mut v: Vec<u64>, idx: u64) -> u64 {
+    let removed = v[idx]
+    let last = v.len() - 1u64
+    let i = idx
+    while i < last {
+        v[i] = v[i + 1u64]
+        i += 1u64
+    }
+    let _ = pop_u64_or_none(mut v)
+    removed
+}
+
+priv fn lower_bound_str(keys: Vec<str>, target: str) -> u64 {
+    let lo = 0u64
+    let hi = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if str_cmp(keys[mid], target) < 0i64 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn upper_bound_str(keys: Vec<str>, target: str) -> u64 {
+    let lo = 0u64
+    let hi = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if str_cmp(keys[mid], target) <= 0i64 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn descend_to_leaf(store: BTreeKv, key: str) -> u64 {
+    let cur = store.root
+    while !store.nodes[cur].is_leaf {
+        let child_idx = upper_bound_str(store.nodes[cur].keys, key)
+        cur = store.nodes[cur].children[child_idx]
+    }
+    cur
+}
+
+priv fn descend_with_path(store: BTreeKv, key: str) -> (u64, Vec<(u64, u64)>) {
+    let path: Vec<(u64, u64)> = []
+    let cur = store.root
+    while !store.nodes[cur].is_leaf {
+        let child_idx = upper_bound_str(store.nodes[cur].keys, key)
+        path.push((cur, child_idx))
+        cur = store.nodes[cur].children[child_idx]
+    }
+    (cur, move path)
+}
+
+priv fn clone_str_vec(src: Vec<str>, start: u64, end: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(end - start)
+    for i in start..end {
+        out.push(src[i].clone())
+    }
+    move out
+}
+
+priv fn clone_u64_vec(src: Vec<u64>, start: u64, end: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(end - start)
+    for i in start..end {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn history_lower_bound(history: Vec<KeyHistory>, key: str) -> u64 {
+    let lo = 0u64
+    let hi = history.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if str_cmp(history[mid].key, key) < 0i64 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn clone_key_history(kh: KeyHistory) -> KeyHistory {
+    let recs: Vec<VersionRecord> = Vec.with_capacity(kh.records.len())
+    for i in 0u64..kh.records.len() {
+        let r = kh.records[i]
+        recs.push(VersionRecord {
+            version: r.version,
+            deleted: r.deleted,
+            value: r.value.clone(),
+        })
+    }
+    KeyHistory {
+        key: kh.key.clone(),
+        records: recs,
+    }
+}
+
+priv fn record_mvcc_version(mut store: BTreeKv, key: str, version: u64, deleted: bool, value: str) {
+    let idx = history_lower_bound(store.history, key)
+    let rec = VersionRecord {
+        version: version,
+        deleted: deleted,
+        value: value.clone(),
+    }
+    if idx < store.history.len() && str_cmp(store.history[idx].key, key) == 0i64 {
+        let kh = clone_key_history(store.history[idx])
+        kh.records.push(rec)
+        store.history[idx] = kh
+        return
+    }
+    let recs: Vec<VersionRecord> = [rec]
+    let new_kh = KeyHistory {
+        key: key.clone(),
+        records: recs,
+    }
+    store.history.push(KeyHistory { key: "", records: [] })
+    let i = store.history.len() - 1u64
+    while i > idx {
+        let prev = clone_key_history(store.history[i - 1u64])
+        store.history[i] = prev
+        i -= 1u64
+    }
+    store.history[idx] = new_kh
+}
+
+priv fn find_snapshot_version(store: BTreeKv, snap: SnapshotId) -> Result<u64, KvError> {
+    for i in 0u64..store.snapshots.len() {
+        let s = store.snapshots[i]
+        if s.id == snap.id {
+            return .Ok(s.version)
+        }
+    }
+    .Err(.UnknownSnapshot)
+}
+
+priv fn resolve_key_at(kh: KeyHistory, snap_version: u64) -> Option<str> {
+    let i = kh.records.len()
+    while i > 0u64 {
+        i -= 1u64
+        let rec = kh.records[i]
+        if rec.version <= snap_version {
+            if rec.deleted {
+                return .None
+            }
+            return .Some(rec.value.clone())
+        }
+    }
+    .None
+}
+
+/// Creates a new empty B+Tree KV store, clamping `order` to `[MIN_ORDER, MAX_ORDER]`.
+pub fn BTreeKv.new(order: u64) -> BTreeKv {
+    let eff = clamp_order(order)
+    let nodes: Vec<BTreeNode> = [make_empty_node(true)]
+    BTreeKv {
+        order: eff,
+        nodes: nodes,
+        free_list: [],
+        root: 0u64,
+        first_leaf: 0u64,
+        last_leaf: 0u64,
+        height: 1u64,
+        live_nodes: 1u64,
+        count: 0u64,
+        current_version: 0u64,
+        next_snap_id: 1u64,
+        snapshots: [],
+        history: [],
+    }
+}
+
+/// Creates a new empty B+Tree KV store, returning `Err(InvalidOrder)` if `order` is out of range.
+pub fn BTreeKv.try_new(order: u64) -> Result<BTreeKv, KvError> {
+    if order < MIN_ORDER || order > MAX_ORDER {
+        return .Err(.InvalidOrder)
+    }
+    .Ok(BTreeKv.new(order))
+}
+
+/// Creates a new empty B+Tree KV store with `DEFAULT_ORDER`.
+pub fn BTreeKv.with_default_order() -> BTreeKv {
+    BTreeKv.new(DEFAULT_ORDER)
+}
+
+/// Returns the configured B+Tree order (max children per internal node).
+pub fn BTreeKv.order(store: BTreeKv) -> u64 {
+    store.order
+}
+
+/// Returns the monotonic write version of the store (0 when no writes have occurred).
+pub fn BTreeKv.current_version(store: BTreeKv) -> u64 {
+    store.current_version
+}
+
+/// Returns the number of live keys currently stored in the B+Tree.
+pub fn BTreeKv.len(store: BTreeKv) -> u64 {
+    store.count
+}
+
+/// Returns true when the store holds no live keys.
+pub fn BTreeKv.is_empty(store: BTreeKv) -> bool {
+    store.count == 0u64
+}
+
+/// Returns the current height of the B+Tree (1 for a leaf-only root).
+pub fn BTreeKv.height(store: BTreeKv) -> u64 {
+    store.height
+}
+
+/// Returns the number of active nodes currently in the B+Tree.
+pub fn BTreeKv.node_count(store: BTreeKv) -> u64 {
+    store.live_nodes
+}
+
+/// Returns the number of currently active MVCC snapshots.
+pub fn BTreeKv.active_snapshot_count(store: BTreeKv) -> u64 {
+    store.snapshots.len()
+}
+
+/// Returns the total number of retained MVCC version records across all keys.
+pub fn BTreeKv.version_entry_count(store: BTreeKv) -> u64 {
+    let total = 0u64
+    for i in 0u64..store.history.len() {
+        total += store.history[i].records.len()
+    }
+    total
+}
+
+/// Inserts or overwrites `key` with `value`, returning the new monotonic write version.
+pub fn BTreeKv.put(mut store: BTreeKv, key: str, value: str) -> u64 {
+    let (leaf_id, path) = descend_with_path(store, key)
+    let leaf = clone_node(store.nodes[leaf_id])
+    let pos = lower_bound_str(leaf.keys, key)
+    if pos < leaf.keys.len() && str_cmp(leaf.keys[pos], key) == 0i64 {
+        leaf.values[pos] = value.clone()
+        store.nodes[leaf_id] = leaf
+        store.current_version += 1u64
+        record_mvcc_version(mut store, key, store.current_version, false, value)
+        return store.current_version
+    }
+
+    insert_str_at(mut leaf.keys, pos, key)
+    insert_str_at(mut leaf.values, pos, value)
+    store.count += 1u64
+    store.current_version += 1u64
+    record_mvcc_version(mut store, key, store.current_version, false, value)
+
+    if leaf.keys.len() <= max_leaf_keys(store.order) {
+        store.nodes[leaf_id] = leaf
+        return store.current_version
+    }
+
+    // Split overflowing leaf node.
+    let mid = leaf.keys.len() / 2u64
+    let nkeys = leaf.keys.len()
+    let right_keys = clone_str_vec(leaf.keys, mid, nkeys)
+    let right_vals = clone_str_vec(leaf.values, mid, nkeys)
+    let left_keys = clone_str_vec(leaf.keys, 0u64, mid)
+    let left_vals = clone_str_vec(leaf.values, 0u64, mid)
+    let old_next = leaf.next_leaf
+    let old_prev = leaf.prev_leaf
+    let promo_key = right_keys[0].clone()
+
+    let right_id = alloc_node(mut store, true)
+    store.nodes[right_id] = BTreeNode {
+        active: true,
+        is_leaf: true,
+        keys: right_keys,
+        values: right_vals,
+        children: [],
+        prev_leaf: leaf_id,
+        next_leaf: old_next,
+    }
+    store.nodes[leaf_id] = BTreeNode {
+        active: true,
+        is_leaf: true,
+        keys: left_keys,
+        values: left_vals,
+        children: [],
+        prev_leaf: old_prev,
+        next_leaf: right_id,
+    }
+    if old_next != NONE_NODE {
+        let nxt = clone_node(store.nodes[old_next])
+        nxt.prev_leaf = right_id
+        store.nodes[old_next] = nxt
+    } else {
+        store.last_leaf = right_id
+    }
+
+    // Propagate separator upward through ancestors.
+    let cur_left_id = leaf_id
+    let cur_right_id = right_id
+    let cur_promo = promo_key
+    while !path.is_empty() {
+        let step = try {
+            path.pop()?
+        } catch {
+            std.NotFound { .. } => break
+        }
+        let parent_id = step.0
+        let child_idx = step.1
+        let parent = clone_node(store.nodes[parent_id])
+        insert_str_at(mut parent.keys, child_idx, cur_promo)
+        insert_u64_at(mut parent.children, child_idx + 1u64, cur_right_id)
+        if parent.keys.len() <= max_internal_keys(store.order) {
+            store.nodes[parent_id] = parent
+            return store.current_version
+        }
+        let im = parent.keys.len() / 2u64
+        let p_nkeys = parent.keys.len()
+        let p_nch = parent.children.len()
+        let up_key = parent.keys[im].clone()
+        let lp_keys = clone_str_vec(parent.keys, 0u64, im)
+        let lp_ch = clone_u64_vec(parent.children, 0u64, im + 1u64)
+        let rp_keys = clone_str_vec(parent.keys, im + 1u64, p_nkeys)
+        let rp_ch = clone_u64_vec(parent.children, im + 1u64, p_nch)
+        let right_int_id = alloc_node(mut store, false)
+        store.nodes[right_int_id] = BTreeNode {
+            active: true,
+            is_leaf: false,
+            keys: rp_keys,
+            values: [],
+            children: rp_ch,
+            prev_leaf: NONE_NODE,
+            next_leaf: NONE_NODE,
+        }
+        store.nodes[parent_id] = BTreeNode {
+            active: true,
+            is_leaf: false,
+            keys: lp_keys,
+            values: [],
+            children: lp_ch,
+            prev_leaf: NONE_NODE,
+            next_leaf: NONE_NODE,
+        }
+        cur_left_id = parent_id
+        cur_right_id = right_int_id
+        cur_promo = up_key
+    }
+
+    let new_root = alloc_node(mut store, false)
+    store.nodes[new_root] = BTreeNode {
+        active: true,
+        is_leaf: false,
+        keys: [cur_promo],
+        values: [],
+        children: [cur_left_id, cur_right_id],
+        prev_leaf: NONE_NODE,
+        next_leaf: NONE_NODE,
+    }
+    store.root = new_root
+    store.height += 1u64
+    store.current_version
+}
+
+/// Retrieves the live value associated with `key`, or `None` if absent.
+pub fn BTreeKv.get(store: BTreeKv, key: str) -> Option<str> {
+    let leaf_id = descend_to_leaf(store, key)
+    let leaf = clone_node(store.nodes[leaf_id])
+    let pos = lower_bound_str(leaf.keys, key)
+    if pos < leaf.keys.len() && str_cmp(leaf.keys[pos], key) == 0i64 {
+        .Some(leaf.values[pos].clone())
+    } else {
+        .None
+    }
+}
+
+/// Returns true if `key` currently exists in the live B+Tree.
+pub fn BTreeKv.contains(store: BTreeKv, key: str) -> bool {
+    store.get(key).is_some()
+}
+
+priv fn rebalance_after_leaf_delete(mut store: BTreeKv, leaf_id: u64, mut path: Vec<(u64, u64)>) {
+    if leaf_id == store.root {
+        return
+    }
+    let min_l = min_leaf_keys(store.order)
+    if store.nodes[leaf_id].keys.len() >= min_l {
+        return
+    }
+    let step = try {
+        path.pop()?
+    } catch {
+        std.NotFound { .. } => return
+    }
+    let parent_id = step.0
+    let child_idx = step.1
+    let parent = clone_node(store.nodes[parent_id])
+
+    // Borrow from left sibling leaf if it has spare keys.
+    if child_idx > 0u64 {
+        let left_id = parent.children[child_idx - 1u64]
+        if store.nodes[left_id].keys.len() > min_l {
+            let left = clone_node(store.nodes[left_id])
+            let cur = clone_node(store.nodes[leaf_id])
+            let bk = pop_str_checked(mut left.keys)
+            let bv = pop_str_checked(mut left.values)
+            insert_str_at(mut cur.keys, 0u64, bk)
+            insert_str_at(mut cur.values, 0u64, bv)
+            parent.keys[child_idx - 1u64] = bk
+            store.nodes[left_id] = left
+            store.nodes[leaf_id] = cur
+            store.nodes[parent_id] = parent
+            return
+        }
+    }
+
+    // Borrow from right sibling leaf if it has spare keys.
+    if child_idx + 1u64 < parent.children.len() {
+        let right_id = parent.children[child_idx + 1u64]
+        if store.nodes[right_id].keys.len() > min_l {
+            let right = clone_node(store.nodes[right_id])
+            let cur = clone_node(store.nodes[leaf_id])
+            let bk = remove_str_at(mut right.keys, 0u64)
+            let bv = remove_str_at(mut right.values, 0u64)
+            cur.keys.push(bk)
+            cur.values.push(bv)
+            parent.keys[child_idx] = right.keys[0].clone()
+            store.nodes[right_id] = right
+            store.nodes[leaf_id] = cur
+            store.nodes[parent_id] = parent
+            return
+        }
+    }
+
+    // Merge with left or right sibling leaf.
+    if child_idx > 0u64 {
+        let left_id = parent.children[child_idx - 1u64]
+        let left = clone_node(store.nodes[left_id])
+        let cur = clone_node(store.nodes[leaf_id])
+        for i in 0u64..cur.keys.len() {
+            left.keys.push(cur.keys[i].clone())
+            left.values.push(cur.values[i].clone())
+        }
+        let old_next = cur.next_leaf
+        left.next_leaf = old_next
+        store.nodes[left_id] = left
+        if old_next != NONE_NODE {
+            let nxt = clone_node(store.nodes[old_next])
+            nxt.prev_leaf = left_id
+            store.nodes[old_next] = nxt
+        } else {
+            store.last_leaf = left_id
+        }
+        free_node(mut store, leaf_id)
+        let _ = remove_str_at(mut parent.keys, child_idx - 1u64)
+        let _ = remove_u64_at(mut parent.children, child_idx)
+        store.nodes[parent_id] = parent
+    } else {
+        let right_id = parent.children[child_idx + 1u64]
+        let cur = clone_node(store.nodes[leaf_id])
+        let right = clone_node(store.nodes[right_id])
+        for i in 0u64..right.keys.len() {
+            cur.keys.push(right.keys[i].clone())
+            cur.values.push(right.values[i].clone())
+        }
+        let old_next = right.next_leaf
+        cur.next_leaf = old_next
+        store.nodes[leaf_id] = cur
+        if old_next != NONE_NODE {
+            let nxt = clone_node(store.nodes[old_next])
+            nxt.prev_leaf = leaf_id
+            store.nodes[old_next] = nxt
+        } else {
+            store.last_leaf = leaf_id
+        }
+        free_node(mut store, right_id)
+        let _ = remove_str_at(mut parent.keys, child_idx)
+        let _ = remove_u64_at(mut parent.children, child_idx + 1u64)
+        store.nodes[parent_id] = parent
+    }
+
+    rebalance_internal_upward(mut store, parent_id, mut path)
+}
+
+priv fn rebalance_internal_upward(mut store: BTreeKv, start_id: u64, mut path: Vec<(u64, u64)>) {
+    let min_i = min_internal_keys(store.order)
+    let cur_id = start_id
+    while true {
+        if cur_id == store.root {
+            if store.nodes[cur_id].keys.is_empty() {
+                let new_root = store.nodes[cur_id].children[0]
+                free_node(mut store, cur_id)
+                store.root = new_root
+                if store.height > 1u64 {
+                    store.height -= 1u64
+                }
+            }
+            return
+        }
+        if store.nodes[cur_id].keys.len() >= min_i {
+            return
+        }
+        let step = try {
+            path.pop()?
+        } catch {
+            std.NotFound { .. } => return
+        }
+        let parent_id = step.0
+        let child_idx = step.1
+        let parent = clone_node(store.nodes[parent_id])
+
+        // Borrow from left internal sibling.
+        if child_idx > 0u64 {
+            let left_id = parent.children[child_idx - 1u64]
+            if store.nodes[left_id].keys.len() > min_i {
+                let left = clone_node(store.nodes[left_id])
+                let cur = clone_node(store.nodes[cur_id])
+                let sep = parent.keys[child_idx - 1u64].clone()
+                let pulled_key = pop_str_checked(mut left.keys)
+                let pulled_ch = pop_u64_or_none(mut left.children)
+                insert_str_at(mut cur.keys, 0u64, sep)
+                insert_u64_at(mut cur.children, 0u64, pulled_ch)
+                parent.keys[child_idx - 1u64] = pulled_key
+                store.nodes[left_id] = left
+                store.nodes[cur_id] = cur
+                store.nodes[parent_id] = parent
+                return
+            }
+        }
+
+        // Borrow from right internal sibling.
+        if child_idx + 1u64 < parent.children.len() {
+            let right_id = parent.children[child_idx + 1u64]
+            if store.nodes[right_id].keys.len() > min_i {
+                let right = clone_node(store.nodes[right_id])
+                let cur = clone_node(store.nodes[cur_id])
+                let sep = parent.keys[child_idx].clone()
+                let pulled_key = remove_str_at(mut right.keys, 0u64)
+                let pulled_ch = remove_u64_at(mut right.children, 0u64)
+                cur.keys.push(sep)
+                cur.children.push(pulled_ch)
+                parent.keys[child_idx] = pulled_key
+                store.nodes[right_id] = right
+                store.nodes[cur_id] = cur
+                store.nodes[parent_id] = parent
+                return
+            }
+        }
+
+        // Merge with left or right internal sibling.
+        if child_idx > 0u64 {
+            let left_id = parent.children[child_idx - 1u64]
+            let left = clone_node(store.nodes[left_id])
+            let cur = clone_node(store.nodes[cur_id])
+            let sep = remove_str_at(mut parent.keys, child_idx - 1u64)
+            let _ = remove_u64_at(mut parent.children, child_idx)
+            left.keys.push(sep)
+            for i in 0u64..cur.keys.len() {
+                left.keys.push(cur.keys[i].clone())
+            }
+            for i in 0u64..cur.children.len() {
+                left.children.push(cur.children[i])
+            }
+            store.nodes[left_id] = left
+            store.nodes[parent_id] = parent
+            free_node(mut store, cur_id)
+        } else {
+            let right_id = parent.children[child_idx + 1u64]
+            let cur = clone_node(store.nodes[cur_id])
+            let right = clone_node(store.nodes[right_id])
+            let sep = remove_str_at(mut parent.keys, child_idx)
+            let _ = remove_u64_at(mut parent.children, child_idx + 1u64)
+            cur.keys.push(sep)
+            for i in 0u64..right.keys.len() {
+                cur.keys.push(right.keys[i].clone())
+            }
+            for i in 0u64..right.children.len() {
+                cur.children.push(right.children[i])
+            }
+            store.nodes[cur_id] = cur
+            store.nodes[parent_id] = parent
+            free_node(mut store, right_id)
+        }
+        cur_id = parent_id
+    }
+}
+
+/// Deletes `key` from the live B+Tree, rebalancing nodes and recording an MVCC tombstone if present.
+pub fn BTreeKv.delete(mut store: BTreeKv, key: str) -> bool {
+    let (leaf_id, path) = descend_with_path(store, key)
+    let leaf = clone_node(store.nodes[leaf_id])
+    let pos = lower_bound_str(leaf.keys, key)
+    if pos >= leaf.keys.len() || str_cmp(leaf.keys[pos], key) != 0i64 {
+        return false
+    }
+    let _ = remove_str_at(mut leaf.keys, pos)
+    let _ = remove_str_at(mut leaf.values, pos)
+    store.nodes[leaf_id] = leaf
+    store.count -= 1u64
+    store.current_version += 1u64
+    record_mvcc_version(mut store, key, store.current_version, true, "")
+    rebalance_after_leaf_delete(mut store, leaf_id, mut path)
+    true
+}
+
+/// Scans live entries in `[lo, hi]` (respecting inclusivity flags) using leaf sibling links; returns empty when `limit == 0`.
+pub fn BTreeKv.range_scan(
+    store: BTreeKv,
+    lo: str,
+    hi: str,
+    inclusive_lo: bool,
+    inclusive_hi: bool,
+    limit: u64,
+) -> Vec<KvEntry> {
+    let out: Vec<KvEntry> = []
+    if limit == 0u64 {
+        return move out
+    }
+    let cmp_lh = str_cmp(lo, hi)
+    if cmp_lh > 0i64 || (cmp_lh == 0i64 && (!inclusive_lo || !inclusive_hi)) {
+        return move out
+    }
+    let leaf_id = descend_to_leaf(store, lo)
+    let idx = lower_bound_str(store.nodes[leaf_id].keys, lo)
+    while leaf_id != NONE_NODE {
+        let leaf = clone_node(store.nodes[leaf_id])
+        let n = leaf.keys.len()
+        while idx < n {
+            let k = leaf.keys[idx]
+            let c_lo = str_cmp(k, lo)
+            if c_lo < 0i64 || (c_lo == 0i64 && !inclusive_lo) {
+                idx += 1u64
+                continue
+            }
+            let c_hi = str_cmp(k, hi)
+            if c_hi > 0i64 || (c_hi == 0i64 && !inclusive_hi) {
+                return move out
+            }
+            out.push(KvEntry {
+                key: k.clone(),
+                value: leaf.values[idx].clone(),
+            })
+            if out.len() >= limit {
+                return move out
+            }
+            idx += 1u64
+        }
+        leaf_id = leaf.next_leaf
+        idx = 0u64
+    }
+    move out
+}
+
+/// Scans live entries whose keys start with `prefix` using leaf sibling links; returns empty when `limit == 0`.
+pub fn BTreeKv.prefix_scan(store: BTreeKv, prefix: str, limit: u64) -> Vec<KvEntry> {
+    let out: Vec<KvEntry> = []
+    if limit == 0u64 {
+        return move out
+    }
+    let leaf_id = if prefix.is_empty() { store.first_leaf } else { descend_to_leaf(store, prefix) }
+    let idx = if prefix.is_empty() { 0u64 } else { lower_bound_str(store.nodes[leaf_id].keys, prefix) }
+    while leaf_id != NONE_NODE {
+        let leaf = clone_node(store.nodes[leaf_id])
+        let n = leaf.keys.len()
+        while idx < n {
+            let k = leaf.keys[idx]
+            if !prefix.is_empty() && !str_starts_with(k, prefix) {
+                return move out
+            }
+            out.push(KvEntry {
+                key: k.clone(),
+                value: leaf.values[idx].clone(),
+            })
+            if out.len() >= limit {
+                return move out
+            }
+            idx += 1u64
+        }
+        leaf_id = leaf.next_leaf
+        idx = 0u64
+    }
+    move out
+}
+
+/// Returns the smallest live entry in key order, or `None` if empty.
+pub fn BTreeKv.min_entry(store: BTreeKv) -> Option<KvEntry> {
+    if store.first_leaf == NONE_NODE {
+        return .None
+    }
+    let leaf = store.nodes[store.first_leaf]
+    if leaf.keys.is_empty() {
+        return .None
+    }
+    .Some(KvEntry {
+        key: leaf.keys[0].clone(),
+        value: leaf.values[0].clone(),
+    })
+}
+
+/// Returns the largest live entry in key order, or `None` if empty.
+pub fn BTreeKv.max_entry(store: BTreeKv) -> Option<KvEntry> {
+    if store.last_leaf == NONE_NODE {
+        return .None
+    }
+    let leaf = store.nodes[store.last_leaf]
+    let n = leaf.keys.len()
+    if n == 0u64 {
+        return .None
+    }
+    .Some(KvEntry {
+        key: leaf.keys[n - 1u64].clone(),
+        value: leaf.values[n - 1u64].clone(),
+    })
+}
+
+priv fn verify_subtree(
+    store: BTreeKv,
+    node_id: u64,
+    depth: u64,
+    has_lo: bool,
+    lo_bound: str,
+    has_hi: bool,
+    hi_bound: str,
+    mut visited: Vec<bool>,
+    mut leaves: Vec<u64>,
+    mut leaf_depth_set: Vec<u64>,
+    mut total_keys: Vec<u64>,
+) -> Result<(), KvError> {
+    if node_id == NONE_NODE || node_id >= store.nodes.len() {
+        return .Err(.InvariantViolation)
+    }
+    if visited[node_id] {
+        return .Err(.InvariantViolation)
+    }
+    visited[node_id] = true
+    let node = store.nodes[node_id]
+    if !node.active {
+        return .Err(.InvariantViolation)
+    }
+    let nkeys = node.keys.len()
+    for i in 1u64..nkeys {
+        if str_cmp(node.keys[i - 1u64], node.keys[i]) >= 0i64 {
+            return .Err(.InvariantViolation)
+        }
+    }
+    if has_lo && nkeys > 0u64 && str_cmp(node.keys[0], lo_bound) < 0i64 {
+        return .Err(.InvariantViolation)
+    }
+    if has_hi && nkeys > 0u64 && str_cmp(node.keys[nkeys - 1u64], hi_bound) >= 0i64 {
+        return .Err(.InvariantViolation)
+    }
+
+    if node.is_leaf {
+        if !node.children.is_empty() || node.values.len() != nkeys {
+            return .Err(.InvariantViolation)
+        }
+        if node_id == store.root {
+            if nkeys > max_leaf_keys(store.order) {
+                return .Err(.InvariantViolation)
+            }
+        } else if nkeys < min_leaf_keys(store.order) || nkeys > max_leaf_keys(store.order) {
+            return .Err(.InvariantViolation)
+        }
+        if leaf_depth_set.is_empty() {
+            leaf_depth_set.push(depth)
+        } else if leaf_depth_set[0] != depth {
+            return .Err(.InvariantViolation)
+        }
+        leaves.push(node_id)
+        total_keys[0] += nkeys
+        return .Ok(())
+    }
+
+    if !node.values.is_empty() || node.prev_leaf != NONE_NODE || node.next_leaf != NONE_NODE {
+        return .Err(.InvariantViolation)
+    }
+    if node.children.len() != nkeys + 1u64 {
+        return .Err(.InvariantViolation)
+    }
+    if node_id == store.root {
+        if nkeys == 0u64 || nkeys > max_internal_keys(store.order) {
+            return .Err(.InvariantViolation)
+        }
+    } else if nkeys < min_internal_keys(store.order) || nkeys > max_internal_keys(store.order) {
+        return .Err(.InvariantViolation)
+    }
+
+    for i in 0u64..node.children.len() {
+        let ch_has_lo = if i == 0u64 { has_lo } else { true }
+        let ch_has_hi = if i == nkeys { has_hi } else { true }
+        let ch_lo = if i == 0u64 { lo_bound } else { node.keys[i - 1u64] }
+        let ch_hi = if i == nkeys { hi_bound } else { node.keys[i] }
+        verify_subtree(
+            store,
+            node.children[i],
+            depth + 1u64,
+            ch_has_lo,
+            ch_lo,
+            ch_has_hi,
+            ch_hi,
+            mut visited,
+            mut leaves,
+            mut leaf_depth_set,
+            mut total_keys,
+        )?
+    }
+    .Ok(())
+}
+
+/// Checks sorted keys, separator bounds, node occupancy, balanced leaf depths, sibling links, and counters.
+pub fn BTreeKv.verify_invariants(store: BTreeKv) -> Result<(), KvError> {
+    if store.order < MIN_ORDER || store.order > MAX_ORDER {
+        return .Err(.InvariantViolation)
+    }
+    let n = store.nodes.len()
+    if store.root == NONE_NODE || store.root >= n || !store.nodes[store.root].active {
+        return .Err(.InvariantViolation)
+    }
+    let visited: Vec<bool> = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        visited.push(false)
+    }
+    let leaves: Vec<u64> = []
+    let leaf_depth_set: Vec<u64> = []
+    let total_keys: Vec<u64> = [0u64]
+    verify_subtree(
+        store,
+        store.root,
+        1u64,
+        false,
+        "",
+        false,
+        "",
+        mut visited,
+        mut leaves,
+        mut leaf_depth_set,
+        mut total_keys,
+    )?
+    if leaves.is_empty() || leaf_depth_set.is_empty() {
+        return .Err(.InvariantViolation)
+    }
+    if leaf_depth_set[0] != store.height {
+        return .Err(.InvariantViolation)
+    }
+    if total_keys[0] != store.count {
+        return .Err(.InvariantViolation)
+    }
+    let visited_count = 0u64
+    for i in 0u64..n {
+        if visited[i] {
+            visited_count += 1u64
+        } else if store.nodes[i].active {
+            return .Err(.InvariantViolation)
+        }
+    }
+    if visited_count != store.live_nodes {
+        return .Err(.InvariantViolation)
+    }
+    let nl = leaves.len()
+    if store.first_leaf != leaves[0] || store.last_leaf != leaves[nl - 1u64] {
+        return .Err(.InvariantViolation)
+    }
+    for i in 0u64..nl {
+        let lid = leaves[i]
+        let node = store.nodes[lid]
+        let exp_prev = if i == 0u64 { NONE_NODE } else { leaves[i - 1u64] }
+        let exp_next = if i + 1u64 == nl { NONE_NODE } else { leaves[i + 1u64] }
+        if node.prev_leaf != exp_prev || node.next_leaf != exp_next {
+            return .Err(.InvariantViolation)
+        }
+        if i > 0u64 {
+            let prev_node = store.nodes[leaves[i - 1u64]]
+            if !prev_node.keys.is_empty() && !node.keys.is_empty() {
+                if str_cmp(prev_node.keys[prev_node.keys.len() - 1u64], node.keys[0]) >= 0i64 {
+                    return .Err(.InvariantViolation)
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Captures an isolated MVCC snapshot at the store's current write version.
+pub fn BTreeKv.snapshot(mut store: BTreeKv) -> SnapshotId {
+    let sid = store.next_snap_id
+    store.next_snap_id += 1u64
+    store.snapshots.push(ActiveSnapshot {
+        id: sid,
+        version: store.current_version,
+    })
+    SnapshotId { id: sid }
+}
+
+/// Reads `key` as visible at snapshot `snap`.
+pub fn BTreeKv.get_at(store: BTreeKv, snap: SnapshotId, key: str) -> Result<Option<str>, KvError> {
+    let ver = find_snapshot_version(store, snap)?
+    let idx = history_lower_bound(store.history, key)
+    if idx < store.history.len() && str_cmp(store.history[idx].key, key) == 0i64 {
+        .Ok(resolve_key_at(store.history[idx], ver))
+    } else {
+        .Ok(.None)
+    }
+}
+
+/// Scans entries in `[lo, hi]` as visible at snapshot `snap`; returns empty when `limit == 0`.
+pub fn BTreeKv.range_scan_at(
+    store: BTreeKv,
+    snap: SnapshotId,
+    lo: str,
+    hi: str,
+    inclusive_lo: bool,
+    inclusive_hi: bool,
+    limit: u64,
+) -> Result<Vec<KvEntry>, KvError> {
+    let ver = find_snapshot_version(store, snap)?
+    let out: Vec<KvEntry> = []
+    if limit == 0u64 {
+        return .Ok(move out)
+    }
+    let cmp_lh = str_cmp(lo, hi)
+    if cmp_lh > 0i64 || (cmp_lh == 0i64 && (!inclusive_lo || !inclusive_hi)) {
+        return .Ok(move out)
+    }
+    let i = history_lower_bound(store.history, lo)
+    let n = store.history.len()
+    while i < n {
+        let kh = store.history[i]
+        let c_lo = str_cmp(kh.key, lo)
+        if c_lo < 0i64 || (c_lo == 0i64 && !inclusive_lo) {
+            i += 1u64
+            continue
+        }
+        let c_hi = str_cmp(kh.key, hi)
+        if c_hi > 0i64 || (c_hi == 0i64 && !inclusive_hi) {
+            return .Ok(move out)
+        }
+        match resolve_key_at(kh, ver) {
+            .Some(v) => {
+                out.push(KvEntry {
+                    key: kh.key.clone(),
+                    value: v,
+                })
+                if out.len() >= limit {
+                    return .Ok(move out)
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+/// Scans entries matching `prefix` as visible at snapshot `snap`; returns empty when `limit == 0`.
+pub fn BTreeKv.prefix_scan_at(
+    store: BTreeKv,
+    snap: SnapshotId,
+    prefix: str,
+    limit: u64,
+) -> Result<Vec<KvEntry>, KvError> {
+    let ver = find_snapshot_version(store, snap)?
+    let out: Vec<KvEntry> = []
+    if limit == 0u64 {
+        return .Ok(move out)
+    }
+    let i = if prefix.is_empty() { 0u64 } else { history_lower_bound(store.history, prefix) }
+    let n = store.history.len()
+    while i < n {
+        let kh = store.history[i]
+        if !prefix.is_empty() && !str_starts_with(kh.key, prefix) {
+            return .Ok(move out)
+        }
+        match resolve_key_at(kh, ver) {
+            .Some(v) => {
+                out.push(KvEntry {
+                    key: kh.key.clone(),
+                    value: v,
+                })
+                if out.len() >= limit {
+                    return .Ok(move out)
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+/// Releases an active MVCC snapshot so superseded versions may be reclaimed by `gc_versions()`.
+pub fn BTreeKv.release_snapshot(mut store: BTreeKv, snap: SnapshotId) -> Result<(), KvError> {
+    let n = store.snapshots.len()
+    for i in 0u64..n {
+        if store.snapshots[i].id == snap.id {
+            let last = n - 1u64
+            let j = i
+            while j < last {
+                store.snapshots[j] = store.snapshots[j + 1u64]
+                j += 1u64
+            }
+            let _ = try {
+                store.snapshots.pop()?
+            } catch {
+                std.NotFound { .. } => ActiveSnapshot { id: 0u64, version: 0u64 }
+            }
+            return .Ok(())
+        }
+    }
+    .Err(.UnknownSnapshot)
+}
+
+/// Reclaims MVCC versions strictly superseded at or below the oldest active snapshot version.
+pub fn BTreeKv.gc_versions(mut store: BTreeKv) -> u64 {
+    let horizon = store.current_version
+    for i in 0u64..store.snapshots.len() {
+        let sv = store.snapshots[i].version
+        if sv < horizon {
+            horizon = sv
+        }
+    }
+    let reclaimed = 0u64
+    let new_history: Vec<KeyHistory> = []
+    for i in 0u64..store.history.len() {
+        let kh = store.history[i]
+        let rn = kh.records.len()
+        let keep_idx_opt: Option<u64> = .None
+        for j in 0u64..rn {
+            if kh.records[j].version <= horizon {
+                keep_idx_opt = .Some(j)
+            }
+        }
+        let start_idx = match keep_idx_opt {
+            .None => 0u64,
+            .Some(kidx) => {
+                if kh.records[kidx].deleted {
+                    kidx + 1u64
+                } else {
+                    kidx
+                }
+            },
+        }
+        reclaimed += start_idx
+        if start_idx < rn {
+            let kept: Vec<VersionRecord> = []
+            for j in start_idx..rn {
+                let rec = kh.records[j]
+                kept.push(VersionRecord {
+                    version: rec.version,
+                    deleted: rec.deleted,
+                    value: rec.value.clone(),
+                })
+            }
+            new_history.push(KeyHistory {
+                key: kh.key.clone(),
+                records: kept,
+            })
+        }
+    }
+    store.history = new_history
+    reclaimed
+}
+
+priv fn collect_all_entries(store: BTreeKv) -> Vec<KvEntry> {
+    let out: Vec<KvEntry> = Vec.with_capacity(store.count)
+    let leaf_id = store.first_leaf
+    while leaf_id != NONE_NODE {
+        let leaf = clone_node(store.nodes[leaf_id])
+        for i in 0u64..leaf.keys.len() {
+            out.push(KvEntry {
+                key: leaf.keys[i].clone(),
+                value: leaf.values[i].clone(),
+            })
+        }
+        leaf_id = leaf.next_leaf
+    }
+    move out
+}
+
+/// Encodes the live store state into a compact BTKV v1 byte vector with Castagnoli CRC32C trailer.
+pub fn BTreeKv.encode_store(store: BTreeKv) -> Result<Vec<u8>, KvError> {
+    let entries = collect_all_entries(store)
+    if entries.len() > MAX_ENTRIES {
+        return .Err(.Oversized)
+    }
+    let payload_len = 0u64
+    for i in 0u64..entries.len() {
+        let kl = entries[i].key.len()
+        let vl = entries[i].value.len()
+        if kl > MAX_KEY_BYTES || vl > MAX_VAL_BYTES {
+            return .Err(.Oversized)
+        }
+        if MAX_STORE_BYTES - payload_len < 8u64 + kl + vl {
+            return .Err(.Oversized)
+        }
+        payload_len += 8u64 + kl + vl
+    }
+    if MAX_STORE_BYTES - BTKV_HEADER_SIZE - BTKV_TRAILER_SIZE < payload_len {
+        return .Err(.Oversized)
+    }
+    let total = BTKV_HEADER_SIZE + payload_len + BTKV_TRAILER_SIZE
+    let buf = std.bytes.Bytes.with_capacity(total)
+    buf.push_u32_le(BTKV_MAGIC)
+    buf.push_u16_le(BTKV_VERSION)
+    buf.push_u16_le(0u16)
+    buf.push_u32_le(store.order.to_u32())
+    buf.push_u64_le(store.current_version)
+    buf.push_u32_le(store.height.to_u32())
+    buf.push_u32_le(store.live_nodes.to_u32())
+    buf.push_u32_le(entries.len().to_u32())
+    buf.push_u32_le(payload_len.to_u32())
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        buf.push_u32_le(e.key.len().to_u32())
+        buf.push_str(e.key)
+        buf.push_u32_le(e.value.len().to_u32())
+        buf.push_str(e.value)
+    }
+    let view = buf.view_of()
+    let crc = crc32c_slice(view, 0u64, BTKV_HEADER_SIZE + payload_len)
+    buf.push_u32_le(crc)
+    let out: Vec<u8> = Vec.with_capacity(buf.len())
+    let final_view = buf.view_of()
+    for i in 0u64..final_view.len() {
+        out.push(final_view[i])
+    }
+    .Ok(move out)
+}
+
+/// Decodes and validates a BTKV v1 byte slice into a verified B+Tree KV store.
+pub fn BTreeKv.decode_store(bytes: [u8]) -> Result<BTreeKv, KvError> {
+    let n = bytes.len()
+    if n < BTKV_HEADER_SIZE + BTKV_TRAILER_SIZE {
+        return .Err(.Truncated)
+    }
+    if n > MAX_STORE_BYTES {
+        return .Err(.Oversized)
+    }
+    if read_u32_le(bytes, 0u64) != BTKV_MAGIC {
+        return .Err(.BadMagic)
+    }
+    if read_u16_le(bytes, 4u64) != BTKV_VERSION {
+        return .Err(.BadVersion)
+    }
+    if read_u16_le(bytes, 6u64) != 0u16 {
+        return .Err(.BadVersion)
+    }
+    let order = read_u32_le(bytes, 8u64).to_u64()
+    if order < MIN_ORDER || order > MAX_ORDER {
+        return .Err(.InvalidOrder)
+    }
+    let current_version = read_u64_le(bytes, 12u64)
+    let header_height = read_u32_le(bytes, 20u64).to_u64()
+    let header_nodes = read_u32_le(bytes, 24u64).to_u64()
+    let entry_count = read_u32_le(bytes, 28u64).to_u64()
+    let payload_len = read_u32_le(bytes, 32u64).to_u64()
+    if entry_count > MAX_ENTRIES || payload_len > MAX_STORE_BYTES {
+        return .Err(.Oversized)
+    }
+    let rem_after_hdr = n - BTKV_HEADER_SIZE
+    if rem_after_hdr < payload_len + BTKV_TRAILER_SIZE {
+        return .Err(.Truncated)
+    }
+    if rem_after_hdr != payload_len + BTKV_TRAILER_SIZE {
+        return .Err(.CorruptData)
+    }
+    let payload_end = BTKV_HEADER_SIZE + payload_len
+    let expected_crc = read_u32_le(bytes, payload_end)
+    let actual_crc = crc32c_slice(bytes, 0u64, payload_end)
+    if actual_crc != expected_crc {
+        return .Err(.CrcMismatch)
+    }
+    if header_height == 0u64 || header_nodes == 0u64 {
+        return .Err(.CorruptData)
+    }
+
+    let rebuilt = BTreeKv.new(order)
+    let pos = BTKV_HEADER_SIZE
+    let prev_key = ""
+    for i in 0u64..entry_count {
+        if payload_end - pos < 4u64 {
+            return .Err(.Truncated)
+        }
+        let kl = read_u32_le(bytes, pos).to_u64()
+        pos += 4u64
+        if kl > MAX_KEY_BYTES {
+            return .Err(.Oversized)
+        }
+        if payload_end - pos < kl + 4u64 {
+            return .Err(.Truncated)
+        }
+        let k = decode_utf8_range(bytes, pos, kl, MAX_KEY_BYTES)?
+        pos += kl
+        if i > 0u64 && str_cmp(prev_key, k) >= 0i64 {
+            return .Err(.CorruptKeyOrder)
+        }
+        prev_key = k.clone()
+        let vl = read_u32_le(bytes, pos).to_u64()
+        pos += 4u64
+        if vl > MAX_VAL_BYTES {
+            return .Err(.Oversized)
+        }
+        if payload_end - pos < vl {
+            return .Err(.Truncated)
+        }
+        let v = decode_utf8_range(bytes, pos, vl, MAX_VAL_BYTES)?
+        pos += vl
+        let _ = rebuilt.put(k, v)
+    }
+    if pos != payload_end {
+        return .Err(.CorruptData)
+    }
+    rebuilt.current_version = current_version
+    for kh in mut rebuilt.history {
+        for rec in mut kh.records {
+            rec.version = current_version
+        }
+    }
+    rebuilt.verify_invariants()?
+    .Ok(rebuilt)
+}
+
+/// Returns a deterministic JSON summary containing tree geometry, MVCC counters, and state hash.
+pub fn BTreeKv.snapshot_json(store: BTreeKv) -> str {
+    let entries = collect_all_entries(store)
+    let h = FNV32_OFFSET
+    for i in 0u64..entries.len() {
+        h = fnv32_mix_str(h, entries[i].key)
+        h = fnv32_mix_str(h, entries[i].value)
+    }
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"order\":")
+    out.push_u64(store.order)
+    out.push_str(",\"version\":")
+    out.push_u64(store.current_version)
+    out.push_str(",\"len\":")
+    out.push_u64(store.count)
+    out.push_str(",\"height\":")
+    out.push_u64(store.height)
+    out.push_str(",\"node_count\":")
+    out.push_u64(store.live_nodes)
+    out.push_str(",\"active_snapshots\":")
+    out.push_u64(store.snapshots.len())
+    out.push_str(",\"version_entries\":")
+    out.push_u64(store.version_entry_count())
+    out.push_str(",\"state_hash\":\"")
+    push_u32_hex(mut out, h)
+    out.push_str("\"}")
+    bytes_to_str_safe(out)
+}
