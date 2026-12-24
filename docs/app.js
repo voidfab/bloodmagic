@@ -949,6 +949,21 @@ set_mode("bridge"); step();`
     guarantees: "caps: [] · 0 WASM imports · 47 exports · 0.69 ms Metal",
     code: `// web_sync_telemetry — zero-import RPC + CRDT + TSDB + replay
 set_mode(2); step_studio(0.016);`
+  },
+  {
+    id: "data_query",
+    cmdId: 38,
+    name: "Data Query Studio",
+    primitive: "bm_fulltext_index + bm_btree_kv + bm_sql_lite + bm_json_query",
+    wasmSize: "22.4 KB",
+    wasmBytes: "22,985 B",
+    gpuMs: "0.86 ms",
+    wgslLines: "BM25F Fulltext + B+Tree MVCC + SQL Engine + JSONPath/jq",
+    href: "./web_data_query/",
+    tagline: "BM25F inverted index w/ safe snippets, MVCC B+Tree range scans & CRC32C pages, embedded SQL JOIN/GROUP BY & JSONPath/jq-lite w/ redaction.",
+    guarantees: "caps: [] · 0 WASM imports · 34 exports · 0.86 ms Metal",
+    code: `// web_data_query — zero-import fulltext + B+Tree + SQL + JSON
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

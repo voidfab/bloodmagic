@@ -70,6 +70,7 @@ Open the [Playground](https://voidfab.github.io/bloodmagic/) or run `python3 -m 
 | **CAD NURBS Studio** | `docs/web_cad_nurbs/` | `bm_nurbs_surf` + `bm_vector_path` + `bm_cad_constraints` + `bm_mesh_io` | `23.9 KB` | Bicubic NURBS dome/saddle w/ zebra & Gaussian K, 2D Boolean/offset paths, LM constraint solver, fuzz-safe OBJ/STL/PLY/SVG & `window.__bloodmagic` (`0.62 ms` native Metal) |
 | **GPUI Agent Studio** | `docs/web_gpui_agent/` | `bm_gpui_bridge` + `bm_ui_inspector_mcp` + `bm_dock_layout_v2` + `bm_perf_profiler` | `17.7 KB` | ABI v5 swapchain/rings, semantic tree diff + NDJSON replay, tear-off Dock v2, CPU/GPU flamegraph & `window.__bloodmagic` (`0.83 ms` native Metal) |
 | **Sync Telemetry Studio** | `docs/web_sync_telemetry/` | `bm_wire_rpc` + `bm_crdt_state` + `bm_timeseries_db` + `bm_event_replay` | `25.4 KB` | 19B CRC32C wire RPC w/ backpressure, 3-node CRDT convergence, Gorilla DoD+XOR LTTB TSDB, branching event replay DAG & `window.__bloodmagic` (`0.69 ms` native Metal) |
+| **Data Query Studio** | `docs/web_data_query/` | `bm_fulltext_index` + `bm_btree_kv` + `bm_sql_lite` + `bm_json_query` | `22.4 KB` | BM25F inverted index w/ safe snippets, MVCC B+Tree range scans & CRC32C pages, embedded SQL JOIN/GROUP BY, JSONPath/jq-lite w/ redaction & `window.__bloodmagic` (`0.86 ms` native Metal) |
 
 ## Repository Layout
 
@@ -95,7 +96,7 @@ bloodmagic/
 
 ## Workspace packages
 
-### 155 libraries and 4 tools
+### 159 libraries and 4 tools
 
 #### UI components, typography, portable shaders and host integration
 
@@ -261,6 +262,10 @@ bloodmagic/
 | `libs/core/bm_crdt_state/` | Pure-Blood (`caps: []`) **convergent replicated state primitives**: `VectorClock`, PN-Counter, add-wins OR-Set & LWW-Map w/ tombstones & JSON snapshot (`15/15`) | `verify` |
 | `libs/core/bm_timeseries_db/` | Pure-Blood (`caps: []`) **time-series store & anomaly engine**: Gorilla DoD+XOR bit-exact f64 codec, LTTB downsampling, buckets & Welford z-score anomalies (`15/15`) | `verify` |
 | `libs/core/bm_event_replay/` | Pure-Blood (`caps: []`) **branching time-travel event replay DAG**: periodic checkpoints, ADD/MOD/DEL diff, EVRP v1 codec & CRC32C tamper guards (`14/14`) | `verify` |
+| `libs/core/bm_fulltext_index/` | Pure-Blood (`caps: []`) **BM25F inverted full-text search index**: UTF-8 tokenizer w/ byte spans, Porter-lite stemmer, phrase/boolean/prefix queries & XSS-safe snippets (`17/17`) | `verify` |
+| `libs/core/bm_btree_kv/` | Pure-Blood (`caps: []`) **deterministic ordered B+Tree KV store**: leaf sibling range/prefix scans, MVCC snapshots + GC & `BTKV v1` CRC32C codec (`15/15`) | `verify` |
+| `libs/core/bm_sql_lite/` | Pure-Blood (`caps: []`) **embedded relational SQL engine**: `SELECT`/`JOIN`/`GROUP BY`/`HAVING`/`ORDER`/`LIMIT`, 3-valued NULL logic, linear `LIKE`, `explain()` & CSV/JSON export (`16/16`) | `verify` |
+| `libs/core/bm_json_query/` | Pure-Blood (`caps: []`) **bounded JSONPath & jq-lite query engine**: RFC 8259 codec, pipes/`map`/`select`/`del`, sensitive-key redaction & structural `diff_json` (`16/16`) | `verify` |
 
 #### GPU Compute, Typography, Tactile Controls, Optics, VFX, LIDAR, Physics & Anthology Libraries (`32` Packages)
 

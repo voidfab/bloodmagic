@@ -492,6 +492,30 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
     rect(334, 64, 5, 5, text);
     rect(216, 146, 170, 6, border);
     rect(216, 146, 118, 6, ok);
+  } else if (id === "data_query") {
+    pane(6, 8, 192, 78, "BM25F HITS");
+    const scores = [0.92, 0.74, 0.51];
+    for (let i=0; i<3; i++) {
+      const y = 40+i*14;
+      rect(14, y, 174, 8, bg);
+      rect(14, y, Math.round(174*scores[i]*(.9+.08*Math.sin(t+i))), 8, i===0 ? accent : (i===1 ? accent2 : ok));
+    }
+    pane(6, 94, 192, 72, "BTREE MVCC");
+    rect(78, 116, 48, 12, surface, accent);
+    path([[102,128],[46,144]], muted);
+    path([[102,128],[102,144]], muted);
+    path([[102,128],[158,144]], muted);
+    for (const [x,ink] of [[24,accent2],[80,ok],[136,accent2]]) rect(x, 144, 44, 12, ink);
+    pane(206, 8, 188, 158, "SQL / JSON");
+    for (let r=0; r<4; r++) {
+      const y = 42+r*22;
+      panel(214, y, 82, 16, bg, r===0 ? accent : border);
+      panel(302, y, 82, 16, bg, r===2 ? ok : border);
+      label(r===0 ? "JOIN" : (r===1 ? "GROUP" : (r===2 ? "ORDER" : "LIMIT")), 224, y+8, r===0 ? accent : text, 9);
+      label(r===0 ? "$.svc" : (r===1 ? "map()" : (r===2 ? "REDACT" : "DIFF")), 312, y+8, r===2 ? ok : text, 9);
+    }
+    rect(214, 138, 170, 14, bg, accent2);
+    label("3-VAL NULL  ·  CRC32C", 224, 145, accent2, 9);
   } else if (id === "cad_nurbs") {
     grid();
     const project = (u,v) => {

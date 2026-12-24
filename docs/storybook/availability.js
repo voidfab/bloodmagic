@@ -66,7 +66,10 @@ const StudioAvailability = (() => {
     bm_perf_profiler: ["web_gpui_agent", 3, "Flamegraph"],
     bm_crdt_state: ["web_sync_telemetry", 1, "CRDT state"],
     bm_timeseries_db: ["web_sync_telemetry", 2, "TSDB Gorilla"],
-    bm_event_replay: ["web_sync_telemetry", 3, "Event replay"]
+    bm_event_replay: ["web_sync_telemetry", 3, "Event replay"],
+    bm_btree_kv: ["web_data_query", 1, "B+Tree MVCC"],
+    bm_sql_lite: ["web_data_query", 2, "SQL engine"],
+    bm_json_query: ["web_data_query", 3, "JSON query"]
   };
 
   // Only describe a platform requirement when the example really needs it.

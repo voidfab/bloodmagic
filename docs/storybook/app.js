@@ -86,6 +86,7 @@
     { slug: "web_code_canvas", title: "Code Canvas", pkg: "bm_richtext", desc: "100K-line virtualized editor with 11-kind tokenizer." },
     { slug: "web_collab_studio", title: "Collab Studio", pkg: "bm_crdt_text", desc: "Offline-first 2-peer RGA collaborative text & LWW whiteboard." },
     { slug: "web_csg_nav", title: "CSG & NavMesh Studio", pkg: "bm_csg_solid", desc: "CSG booleans, NavMesh A*+Funnel, SVG flattener & 3D LUT color grading." },
+    { slug: "web_data_query", title: "Data Query Studio", pkg: "bm_fulltext_index", desc: "BM25F full-text search, MVCC B+Tree scans & CRC32C pages, embedded SQL JOIN/GROUP BY & JSONPath/jq-lite." },
     { slug: "web_datagrid_studio", title: "DataGrid Studio", pkg: "bm_table", desc: "100K-row sortable, filterable virtualized grid." },
     { slug: "web_devtools_studio", title: "DevTools Studio", pkg: "bm_devtools", desc: "Box-model inspector, WCAG audit and GPU waterfall." },
     { slug: "web_dock_studio", title: "Dock Studio", pkg: "bm_dock", desc: "Binary split-tree docking window manager." },
