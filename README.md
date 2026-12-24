@@ -2,7 +2,7 @@
 
 **Live Browser Playground (22 Zero-Import Blood WASM + WebGPU Apps + Interactive [Storybook](https://voidfab.github.io/bloodmagic/storybook/)): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
 
-Modular, zero-realloc **Blood `0.0.19` Core UI/UX Primitive Suite (Waves A–N: `bm_dock`, `bm_forms`, `bm_overlay`, `bm_timeline`, `bm_app`, `bm_vector`, `bm_wgsl`, `bm_wgsl_suite`, `bm_devtools`, `bm_cabi` v2, `bm_effects`, `bm_verify`, `bm_parallel`, `bm_signals`, `bm_anim`, `bm_a11y`, `bm_text_shaper`, `bm_canvas_pro`, `bm_markdown`, `bm_tree`, `bm_toast_sheet`, `bm_storybook`, `bm_ime_input`, `bm_clipboard_dnd`, `bm_multiwindow`, `bm_platform_gpu`, `bm_chat_stream`, `bm_diff_viewer`, `bm_data_inspector`, `bm_agent_canvas`, `bm_grid_sheet`, `bm_calendar_gantt`, `bm_chart_3d_geo`, `bm_scene3d_gltf`, `bm_crdt_text`, `bm_state_persist`, `bm_query` + `rust/bloodmagic-gpui` v2 + `examples/gpui_host_demo`) + Cross-Platform Zero-CoreText Typography (`bm_font` / `bm_type` `PureBlood` mode) + Single-Source WGSL Shader Pipeline (`bm_optics`/`bm_wgsl`/`bm_wgsl_suite`/`bnaga`) + Live 22-App Blood WASM & WebGPU Playground + 31-Primitive Storybook (`docs/`) + Apple Silicon Metal GPU Compute + 3D Split-Flap Mechanical Boards + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + 2D Raymarched SDF Lighting + Verlet Switchboard Physics + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
+Modular, zero-realloc **Blood `0.0.19` Core UI/UX Primitive Suite (Waves A–O: `bm_dock`, `bm_forms`, `bm_overlay`, `bm_timeline`, `bm_app`, `bm_vector`, `bm_wgsl`, `bm_wgsl_suite`, `bm_devtools`, `bm_cabi` v2, `bm_effects`, `bm_verify`, `bm_parallel`, `bm_signals`, `bm_anim`, `bm_a11y`, `bm_text_shaper`, `bm_canvas_pro`, `bm_markdown`, `bm_tree`, `bm_toast_sheet`, `bm_storybook`, `bm_ime_input`, `bm_clipboard_dnd`, `bm_multiwindow`, `bm_platform_gpu`, `bm_chat_stream`, `bm_diff_viewer`, `bm_data_inspector`, `bm_agent_canvas`, `bm_grid_sheet`, `bm_calendar_gantt`, `bm_chart_3d_geo`, `bm_scene3d_gltf`, `bm_crdt_text`, `bm_state_persist`, `bm_query`, `bm_render_graph`, `bm_atlas_pack`, `bm_plugin_wasm`, `bm_perf_lab` + `rust/bloodmagic-gpui` v2 + `examples/gpui_host_demo`) + Cross-Platform Zero-CoreText Typography (`bm_font` / `bm_type` `PureBlood` mode) + Single-Source WGSL Shader Pipeline (`bm_optics`/`bm_wgsl`/`bm_wgsl_suite`/`bnaga`) + Live 22-App Blood WASM & WebGPU Playground + 31-Primitive Storybook (`docs/`) + Apple Silicon Metal GPU Compute + 3D Split-Flap Mechanical Boards + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + 2D Raymarched SDF Lighting + Verlet Switchboard Physics + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
 
 ## Live Blood WASM + WebGPU Browser Playground (`docs/`)
 
@@ -33,11 +33,11 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | **Prism Canvas** | `docs/web_prism_canvas/` | 10 core libraries | `8.3 KB` | Flagship spatial workspace: `bm_canvas_pro`, `bm_markdown`, `bm_tree`, `bm_toast_sheet`, `bm_signals`, `bm_anim`, `bm_a11y`, `bm_effects`, `bm_devtools`, `bm_charts` |
 | **Collab Studio** | `docs/web_collab_studio/` | `bm_crdt_text` + RGA/LWW | `23.4 KB` | Offline-first 2-peer RGA collaborative text & LWW whiteboard with latency, out-of-order, duplicate & partition toggles (200-op chaos verified) |
 
-## Workspace Packages (`122` Members) + `rust/bloodmagic-gpui` + `examples/gpui_host_demo` + Live Web Playground (`docs/`)
+## Workspace Packages (`126` Members) + `rust/bloodmagic-gpui` + `examples/gpui_host_demo` + Live Web Playground (`docs/`)
 
-### 79 Core MIT Libraries
+### 83 Core MIT Libraries
 
-#### Core UI/UX Primitives, Plugin Architecture, Zero-CoreText Fonts, Single-Source WGSL, GPUI C-ABI v2 & Blood-Native Waves F–N (`47` Packages + Rust Crate)
+#### Core UI/UX Primitives, Plugin Architecture, Zero-CoreText Fonts, Single-Source WGSL, GPUI C-ABI v2 & Blood-Native Waves F–O (`51` Packages + Rust Crate)
 
 | Package | Role | Dependencies |
 | --- | --- | --- |
@@ -89,6 +89,10 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | `bm_crdt_text/` | Pure-Blood (`caps: []`) **RGA collaborative text & LWW-register map CRDT** with out-of-order causal buffering, remote cursors, tombstone GC checks & 200-trial 3-peer `verify.property` SEC convergence proof (`7.79 µs` delta merge) | `bm_theme`, `bm_layout`, `verify` |
 | `bm_state_persist/` | Pure-Blood (`caps: []`) **local-first snapshot & WAL engine over native `cbor` RFC 8949 + `verify`**: deterministic envelopes, framed WAL recovery, branching `HistoryTree`, schema migrations & `MemFs` crash-recovery tests (`553 ns` branch walk) | `bm_theme`, `bm_effects`, `cbor`, `verify` |
 | `bm_query/` | **Reactive async data-fetching & cache invalidation engine over native `cache` + `schedule` + `bm_effects` + `bm_signals`**: SWR windows, tag/prefix invalidation, in-flight dedupe, optimistic `UndoTxGuard`, `CancelToken`/`with_timeout` & `SimClock` (`5.81 ns` cache hit) | `bm_effects`, `bm_signals`, `cache`, `schedule` |
+| `bm_render_graph/` | Pure-Blood (`caps: []`) **declarative frame render-graph compiler over native `gpu` + `graph` + `ui.render_plan` + `verify`**: RAW/WAW/WAR hazard edges, dead-pass culling, barrier insertion, transient aliasing, `linear PassEncoderGuard` & `PassTiming` (`2.17 µs` 16-pass compile) | `gpu`, `graph`, `ui.render_plan`, `verify` |
+| `bm_atlas_pack/` | Pure-Blood (`caps: []`) **multi-page GPU texture & 33-icon SDF atlas manager over native `gpu.LruIndex` + `verify`**: Skyline & Guillotine packing, mip-chain budgets, `linear AtlasPageGuard` dirty-rect uploads & non-overlap proof (`7.96 ns` hit fastpath) | `gpu`, `verify` |
+| `bm_plugin_wasm/` | Pure-Blood (`caps: []`) **capability-gated WASM plugin host contract & fuel/step-budget ABI over native `abi` (`@derive(abi.C)`) + `bm_plugin` + `bm_effects`**: 0-import enforcement, cap ceiling, trap quarantine, hot-reload rollback, `linear WasmInvokeGuard` & C11 header (`1.75 ns` cap check) | `bm_theme`, `bm_plugin`, `bm_effects`, `abi`, `verify` |
+| `bm_perf_lab/` | Pure-Blood (`caps: []`) **automated regression & quality gate suite over `bm_storybook` + `std.simd` `f32x4`**: WASM 0-import & tier-size validator, frame/memory micro-budgets, SIMD RMSE/PSNR visual diff, noise-floor hysteresis & coverage checker (`19.88 ns` WASM audit) | `bm_theme`, `bm_layout`, `bm_plugin`, `bm_effects`, `bm_storybook`, `verify` |
 
 #### GPU Compute, Typography, Tactile Controls, Optics, VFX, LIDAR, Physics & Anthology Libraries (`32` Packages)
 

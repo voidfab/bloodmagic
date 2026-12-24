@@ -1,0 +1,466 @@
+namespace bm_render_graph
+
+priv fn rw_tex_usage() -> gpu.TextureUsage {
+    gpu.TextureUsage.empty()
+        .with(gpu.TEX_RENDER_ATTACHMENT)
+        .with(gpu.TEX_SAMPLED)
+        .with(gpu.TEX_STORAGE)
+}
+
+priv fn default_clear() -> gpu.ClearColor {
+    gpu.ClearColor { r: 0.1f32, g: 0.2f32, b: 0.3f32, a: 1.0f32 }
+}
+
+priv fn index_in_order(order: [PassHandle], pass: PassHandle) -> u64 {
+    for i in 0u64..order.len() {
+        if order[i] == pass { return i }
+    }
+    order.len()
+}
+
+priv fn has_hazard(edges: [DepEdge], from: PassHandle, to: PassHandle, hazard: HazardKind) -> bool {
+    for i in 0u64..edges.len() {
+        let e = edges[i]
+        if e.from == from.raw && e.to == to.raw && e.hazard == hazard {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_barrier(
+    barriers: [Barrier],
+    pass: PassHandle,
+    res: ResourceId,
+    from_s: ResourceState,
+    to_s: ResourceState,
+) -> bool {
+    for i in 0u64..barriers.len() {
+        let b = barriers[i]
+        if b.pass == pass && b.resource == res && b.from_state == from_s && b.to_state == to_s {
+            return true
+        }
+    }
+    false
+}
+
+test "hazard ordering derives RAW WAW WAR edges and preserves order" {
+    let ok = try {
+        let rg = RenderGraph.new()
+        let tex = rg.add_transient_texture(
+            "hdr",
+            gpu.TextureFormat.Rgba16Float,
+            640u32,
+            360u32,
+            rw_tex_usage(),
+            gpu.MemoryHint.DevicePrivate,
+        )?
+        let p_write1 = rg.add_render_pass("clear_write", default_clear())?
+        let p_read = rg.add_compute_pass("tonemap_read")?
+        let p_write2 = rg.add_render_pass("overwrite", default_clear())?
+        let p_present = rg.add_present_pass("present")?
+
+        rg.write_color(p_write1, tex, .Some(default_clear()))?
+        rg.read_shader(p_read, tex)?
+        rg.write_color(p_write2, tex, .None)?
+        rg.read_present(p_present, tex)?
+
+        let compiled = rg.compile()?
+        let ord = compiled.execution_order.view_of()
+        assert ord.len() == 4u64
+        assert has_hazard(compiled.edges.view_of(), p_write1, p_read, HazardKind.Raw)
+        assert has_hazard(compiled.edges.view_of(), p_write1, p_write2, HazardKind.Waw)
+        assert has_hazard(compiled.edges.view_of(), p_read, p_write2, HazardKind.War)
+        assert has_hazard(compiled.edges.view_of(), p_write2, p_present, HazardKind.Raw)
+
+        let i0 = index_in_order(ord, p_write1)
+        let i1 = index_in_order(ord, p_read)
+        let i2 = index_in_order(ord, p_write2)
+        let i3 = index_in_order(ord, p_present)
+        assert i0 < i1 && i1 < i2 && i2 < i3
+        true
+    } catch {
+        e => prop_err_false(e)
+    }
+    assert ok
+}
+
+test "cycle detection rejects both explicit and resource-hazard cycles" {
+    let explicit_cycle = try {
+        let rg = RenderGraph.new()
+        let a = rg.add_render_pass("a", default_clear())?
+        let b = rg.add_render_pass("b", default_clear())?
+        let p = rg.add_present_pass("present")?
+        rg.add_edge(a, b)?
+        rg.add_edge(b, a)?
+        rg.add_edge(b, p)?
+        let _ = rg.compile()?
+        true
+    }
+    assert explicit_cycle is .Err(.CycleDetected { .. })
+
+    let hazard_cycle = try {
+        let rg = RenderGraph.new()
+        let r1 = rg.add_transient_texture(
+            "r1",
+            gpu.TextureFormat.Rgba8Unorm,
+            128u32,
+            128u32,
+            rw_tex_usage(),
+            gpu.MemoryHint.DevicePrivate,
+        )?
+        let r2 = rg.add_transient_texture(
+            "r2",
+            gpu.TextureFormat.Rgba8Unorm,
+            128u32,
+            128u32,
+            rw_tex_usage(),
+            gpu.MemoryHint.DevicePrivate,
+        )?
+        let p0 = rg.add_render_pass("p0", default_clear())?
+        let p1 = rg.add_render_pass("p1", default_clear())?
+        let present = rg.add_present_pass("present")?
+        rg.write_color(p0, r1, .None)?
+        rg.write_color(p1, r2, .None)?
+        rg.read_shader(p0, r2)?
+        rg.read_shader(p1, r1)?
+        rg.read_present(present, r2)?
+        let _ = rg.compile()?
+        true
+    }
+    assert hazard_cycle is .Err(.CycleDetected { .. })
+}
+
+test "dead-pass culling drops unreachable passes and requires a sink" {
+    let no_sink = try {
+        let rg = RenderGraph.new()
+        let _ = rg.add_render_pass("orphan", default_clear())?
+        let _ = rg.compile()?
+        true
+    }
+    assert no_sink is .Err(.NoSink)
+
+    let ok = try {
+        let rg = RenderGraph.new()
+        let used = rg.add_transient_texture(
+            "used",
+            gpu.TextureFormat.Rgba8Unorm,
+            256u32,
+            256u32,
+            rw_tex_usage(),
+            gpu.MemoryHint.DevicePrivate,
+        )?
+        let dead_tex = rg.add_transient_texture(
+            "dead_tex",
+            gpu.TextureFormat.Rgba8Unorm,
+            512u32,
+            512u32,
+            rw_tex_usage(),
+            gpu.MemoryHint.DevicePrivate,
+        )?
+        let live_src = rg.add_render_pass("live_src", default_clear())?
+        let dead_pass = rg.add_render_pass("dead_pass", default_clear())?
+        let pinned_pass = rg.add_compute_pass("pinned_compute")?
+        let present = rg.add_present_pass("present")?
+
+        rg.write_color(live_src, used, .Some(default_clear()))?
+        rg.write_color(dead_pass, dead_tex, .None)?
+        rg.pin_pass(pinned_pass)?
+        rg.read_present(present, used)?
+
+        let compiled = rg.compile()?
+        assert compiled.culled_count == 1u32
+        assert compiled.execution_order.len() == 3u64
+        assert compiled.step_of_pass[dead_pass.raw.to_u64()] == NO_PASS
+        assert compiled.culled_bytes == 512u64 * 512u64 * 4u64
+        true
+    } catch {
+        e => prop_err_false(e)
+    }
+    assert ok
+}
+
+test "automatic barriers insert color compute shader-read and present transitions" {
+    let ok = try {
+        let rg = RenderGraph.new()
+        let color_tex = rg.add_transient_texture(
+            "color",
+            gpu.TextureFormat.Rgba8Unorm,
+            320u32,
+            240u32,
+            rw_tex_usage(),
+            gpu.MemoryHint.DevicePrivate,
+        )?
+        let comp_tex = rg.add_transient_texture(
+            "comp",
+            gpu.TextureFormat.Rgba8Unorm,
+            320u32,
+            240u32,
+            rw_tex_usage(),
+            gpu.MemoryHint.DevicePrivate,
+        )?
+        let p_draw = rg.add_render_pass("draw", default_clear())?
+        let p_compute = rg.add_compute_pass("blur")?
+        let p_present = rg.add_present_pass("present")?
+
+        rg.write_color(p_draw, color_tex, .Some(default_clear()))?
+        rg.read_shader(p_compute, color_tex)?
+        rg.write_compute(p_compute, comp_tex)?
+        rg.read_shader(p_present, comp_tex)?
+        rg.read_present(p_present, comp_tex)?
+
+        let compiled = rg.compile()?
+        let bs = compiled.barriers.view_of()
+        assert has_barrier(bs, p_draw, color_tex, ResourceState.Undefined, ResourceState.ColorTarget)
+        assert has_barrier(bs, p_compute, color_tex, ResourceState.ColorTarget, ResourceState.ShaderRead)
+        assert has_barrier(bs, p_compute, comp_tex, ResourceState.Undefined, ResourceState.ComputeWrite)
+        assert has_barrier(bs, p_present, comp_tex, ResourceState.ComputeWrite, ResourceState.ShaderRead)
+        assert has_barrier(bs, p_present, comp_tex, ResourceState.ShaderRead, ResourceState.Present)
+        true
+    } catch {
+        e => prop_err_false(e)
+    }
+    assert ok
+}
+
+test "transient resource aliasing reuses non-overlapping compatible slots and reports savings" {
+    let ok = try {
+        let rg = RenderGraph.new()
+        let fmt = gpu.TextureFormat.Rgba8Unorm
+        let usage = rw_tex_usage()
+        let t0 = rg.add_transient_texture("t0", fmt, 512u32, 512u32, usage, gpu.MemoryHint.DevicePrivate)?
+        let t1 = rg.add_transient_texture("t1", fmt, 512u32, 512u32, usage, gpu.MemoryHint.DevicePrivate)?
+        let t2 = rg.add_transient_texture("t2", fmt, 512u32, 512u32, usage, gpu.MemoryHint.DevicePrivate)?
+        let t3 = rg.add_transient_texture("t3", fmt, 512u32, 512u32, usage, gpu.MemoryHint.DevicePrivate)?
+        let p0 = rg.add_render_pass("p0", default_clear())?
+        let p1 = rg.add_render_pass("p1", default_clear())?
+        let p2 = rg.add_render_pass("p2", default_clear())?
+        let p3 = rg.add_render_pass("p3", default_clear())?
+        let present = rg.add_present_pass("present")?
+
+        rg.write_color(p0, t0, .Some(default_clear()))?
+        rg.read_shader(p1, t0)?
+        rg.write_color(p1, t1, .None)?
+        rg.read_shader(p2, t1)?
+        rg.write_color(p2, t2, .None)?
+        rg.read_shader(p3, t2)?
+        rg.write_color(p3, t3, .None)?
+        rg.read_present(present, t3)?
+
+        let compiled = rg.compile()?
+        let one_bytes = 512u64 * 512u64 * 4u64
+        assert compiled.unaliased_bytes == one_bytes * 4u64
+        assert compiled.pool_slots.len() == 2u64
+        assert compiled.aliased_bytes == one_bytes * 2u64
+        assert compiled.saved_bytes == one_bytes * 2u64
+        true
+    } catch {
+        e => prop_err_false(e)
+    }
+    assert ok
+}
+
+test "lowering to ui.render_plan validates submits and completes via LeaseTracker" {
+    let leases = ui.render_plan.LeaseTracker.new(2u64, 4u64, 4u64)
+    let bound = leases.bind(7u32, 1u64)
+    assert bound is .Some(_)
+    let .Some(ext_tex) = bound else { return }
+
+    let ok = try {
+        let rg = RenderGraph.new()
+        let base_tex = rg.add_transient_texture(
+            "base",
+            gpu.TextureFormat.Bgra8Unorm,
+            800u32,
+            600u32,
+            rw_tex_usage(),
+            gpu.MemoryHint.DevicePrivate,
+        )?
+        let atlas_tex = rg.add_transient_texture(
+            "atlas",
+            gpu.TextureFormat.R8Unorm,
+            256u32,
+            256u32,
+            rw_tex_usage(),
+            gpu.MemoryHint.DevicePrivate,
+        )?
+        let ext_res = rg.add_external_texture(
+            "video",
+            gpu.TextureFormat.Rgba8Unorm,
+            320u32,
+            180u32,
+            gpu.TextureUsage.empty().with(gpu.TEX_SAMPLED),
+            gpu.MemoryHint.DevicePrivate,
+            .Some(ext_tex),
+        )?
+        let out_tex = rg.add_transient_texture(
+            "out",
+            gpu.TextureFormat.Bgra8Unorm,
+            800u32,
+            600u32,
+            rw_tex_usage(),
+            gpu.MemoryHint.DevicePrivate,
+        )?
+
+        let p_color = rg.add_render_pass("color", default_clear())?
+        let p_atlas = rg.add_render_pass("atlas", default_clear())?
+        let p_glyphs = rg.add_render_pass("glyphs", default_clear())?
+        let p_ext = rg.add_render_pass("external", default_clear())?
+        let p_present = rg.add_present_pass("present")?
+
+        rg.set_plan_hint(p_color, PlanHint.Color)?
+        rg.set_plan_hint(p_atlas, PlanHint.Atlas)?
+        rg.set_plan_hint(p_glyphs, PlanHint.Glyphs { color: p_color, atlas: p_atlas })?
+        rg.set_plan_hint(p_ext, PlanHint.External { color: p_glyphs, resource: ext_res })?
+        rg.set_plan_hint(p_present, PlanHint.Present { color: p_ext })?
+
+        rg.write_color(p_color, base_tex, .Some(default_clear()))?
+        rg.write_color(p_atlas, atlas_tex, .None)?
+        rg.read_shader(p_glyphs, base_tex)?
+        rg.read_shader(p_glyphs, atlas_tex)?
+        rg.write_color(p_glyphs, out_tex, .None)?
+        rg.read_shader(p_ext, ext_res)?
+        rg.read_shader(p_ext, out_tex)?
+        rg.write_color(p_ext, base_tex, .None)?
+        rg.read_present(p_present, base_tex)?
+
+        let compiled = rg.compile()?
+        let plan = compiled.to_render_plan(rg, 1u64)?
+        validate_plan(plan, leases)?
+        let fence = submit_plan(mut leases, plan)?
+        assert leases.retire(ext_tex)
+        assert (try validate_plan(plan, leases)) is .Err(.PlanInvalid { err: ui.render_plan.PlanError.StaleTexture })
+        assert leases.reclaim() is .None
+        assert complete_plan(mut leases, fence)
+        assert !complete_plan(mut leases, fence)
+        assert leases.reclaim() == .Some(ext_tex)
+        true
+    } catch {
+        e => prop_err_false(e)
+    }
+    assert ok
+}
+
+test "PassEncoderGuard lifecycle produces PassTiming matching FrameProfiler fields" {
+    let g0 = PassEncoderGuard.begin(3u32, 1u32, PassKind.Render, 100u64, 2u32)
+    g0.draw(12u32)
+    g0.draw(4u32)
+    let t0 = PassEncoderGuard.end_pass(move g0, 450u64, 20u64, 30u64, 0u64)
+    assert t0.pass_id == 3u32
+    assert t0.step_index == 1u32
+    assert t0.draw_calls == 16u32
+    assert t0.barrier_count == 2u32
+    assert t0.gpu_us == 350u64
+    assert t0.total_us == 400u64
+    assert t0.heap_allocs == 0u64
+
+    let g1 = PassEncoderGuard.begin(4u32, 2u32, PassKind.Compute, 500u64, 1u32)
+    g1.dispatch(8u32)
+    let t1 = PassEncoderGuard.end_pass(move g1, 700u64, 5u64, 10u64, 1u64)
+    assert t1.dispatch_calls == 8u32
+    assert t1.gpu_us == 200u64
+
+    let agg = PassTiming.aggregate([t0, t1])
+    assert agg.layout_us == 25u64
+    assert agg.paint_us == 40u64
+    assert agg.gpu_us == 550u64
+    assert agg.total_us == 615u64
+    assert agg.heap_allocs == 1u64
+    assert agg.draw_calls == 16u32
+    assert agg.dispatch_calls == 8u32
+    assert agg.barrier_count == 3u32
+}
+
+priv fn prop_err_false(e: RenderGraphError) -> bool {
+    match e {
+        RenderGraphError.InvalidResource { .. } => false
+        RenderGraphError.InvalidPass { .. } => false
+        RenderGraphError.InvalidDesc { .. } => false
+        RenderGraphError.CycleDetected { .. } => false
+        RenderGraphError.NoSink => false
+        RenderGraphError.MissingExternalBinding { .. } => false
+        RenderGraphError.CulledDependency { .. } => false
+        RenderGraphError.PlanInvalid { .. } => false
+        RenderGraphError.GraphFailure => false
+        RenderGraphError.Overflow => false
+    }
+}
+
+test "property: compiled order satisfies all RAW edges and aliased lifetimes never overlap" {
+    verify.property(seed: 17_001u64, trials: 160u64, name: "bm_render_graph_invariants") { mut t =>
+        let ok = try {
+            let n_res = t.uint_span(2u64, 10u64)
+            let n_passes = t.uint_span(2u64, 12u64)
+            let rg = RenderGraph.with_capacity(n_res, n_passes + 1u64, n_passes * 4u64)
+            let usage = rw_tex_usage()
+            let res_ids: Vec<ResourceId> = Vec.with_capacity<ResourceId>(n_res)
+            for r in 0u64..n_res {
+                let fmt = if t.bool() { gpu.TextureFormat.Rgba8Unorm } else { gpu.TextureFormat.Rgba16Float }
+                let dim = if t.bool() { 128u32 } else { 256u32 }
+                let rid = rg.add_transient_texture("r", fmt, dim, dim, usage, gpu.MemoryHint.DevicePrivate)?
+                res_ids.push(rid)
+            }
+            let passes: Vec<PassHandle> = Vec.with_capacity<PassHandle>(n_passes)
+            for p in 0u64..n_passes {
+                let ph = if t.bool() {
+                    rg.add_render_pass("rp", default_clear())?
+                } else {
+                    rg.add_compute_pass("cp")?
+                }
+                if p > 0u64 {
+                    let src_r = res_ids[t.pick(n_res)]
+                    rg.read_shader(ph, src_r)?
+                }
+                let dst_r = res_ids[t.pick(n_res)]
+                if t.bool() {
+                    rg.write_color(ph, dst_r, .None)?
+                } else {
+                    rg.write_compute(ph, dst_r)?
+                }
+                passes.push(ph)
+            }
+            let present = rg.add_present_pass("present")?
+            rg.read_present(present, res_ids[t.pick(n_res)])?
+
+            let res_compile = try {
+                rg.compile()?
+            }
+            let compiled = match res_compile {
+                .Ok(c) => c
+                .Err(RenderGraphError.CycleDetected { .. }) => return true
+                .Err(e) => return prop_err_false(e)
+            }
+
+            let ord = compiled.execution_order.view_of()
+            for i in 0u64..compiled.edges.len() {
+                let e = compiled.edges[i]
+                let sf = compiled.step_of_pass[e.from.to_u64()]
+                let st = compiled.step_of_pass[e.to.to_u64()]
+                if sf == NO_PASS || st == NO_PASS { return false }
+                if sf >= st { return false }
+            }
+
+            let lts = compiled.lifetimes.view_of()
+            for i in 0u64..lts.len() {
+                let a = lts[i]
+                if a.first_step > a.last_step { return false }
+                if a.slot_id == NO_SLOT { return false }
+                for j in (i + 1u64)..lts.len() {
+                    let b = lts[j]
+                    if a.slot_id == b.slot_id {
+                        let disjoint = a.last_step < b.first_step || b.last_step < a.first_step
+                        if !disjoint { return false }
+                    }
+                }
+            }
+
+            if compiled.aliased_bytes > compiled.unaliased_bytes { return false }
+            if compiled.saved_bytes != compiled.unaliased_bytes - compiled.aliased_bytes { return false }
+            if ord.len() + compiled.culled_count.to_u64() != rg.passes.len() { return false }
+            true
+        } catch {
+            e => prop_err_false(e)
+        }
+        ok
+    }
+}
