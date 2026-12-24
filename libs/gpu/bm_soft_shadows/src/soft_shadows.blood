@@ -1,0 +1,566 @@
+namespace bm_soft_shadows
+
+pub const MAX_CASCADES: u32 = 8u32
+pub const POISSON_TAP_COUNT: u32 = 16u32
+pub const DEFAULT_MIN_VARIANCE: f32 = 1.0e-5f32
+pub const DEFAULT_BLEED_REDUCTION: f32 = 0.2f32
+
+priv const EPS: f32 = 1.0e-6f32
+priv const TWO_PI: f32 = 6.283185307179586f32
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(x) { return lo }
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn clamp01(x: f32) -> f32 {
+    clamp_f32(x, 0.0f32, 1.0f32)
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if a >= b { a } else { b }
+}
+
+priv fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+priv fn vec3_is_finite(v: math.Vec3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+priv fn safe_normalize_opt(v: math.Vec3) -> Option<math.Vec3> {
+    if !vec3_is_finite(v) { return .None }
+    let len = v.length()
+    if !std.f32.is_finite(len) || len <= EPS { return .None }
+    .Some(v.scale(1.0f32 / len))
+}
+
+priv fn rgb_clamp01(c: color.Rgb) -> color.Rgb {
+    let cl = color.Rgb.clean(c)
+    color.Rgb.new(clamp01(cl.r), clamp01(cl.g), clamp01(cl.b))
+}
+
+@derive(Copy)
+pub enum ShadowError {
+    InvalidDepthRange,
+    InvalidCascadeCount,
+    DegenerateLightDir,
+    InvalidExtent,
+    InvalidResolution,
+}
+
+@derive(Copy)
+pub struct LightBasis {
+    pub right: math.Vec3
+    pub up: math.Vec3
+    pub forward: math.Vec3
+}
+
+pub fn build_light_basis(light_dir: math.Vec3) -> Result<LightBasis, ShadowError> {
+    let forward = match safe_normalize_opt(light_dir) {
+        .Some(v) => v,
+        .None => return .Err(.DegenerateLightDir),
+    }
+    let up_ref = if forward.y.abs() > 0.99f32 {
+        math.Vec3.Z
+    } else {
+        math.Vec3.Y
+    }
+    let right = match safe_normalize_opt(up_ref.cross(forward)) {
+        .Some(v) => v,
+        .None => return .Err(.DegenerateLightDir),
+    }
+    let up = match safe_normalize_opt(forward.cross(right)) {
+        .Some(v) => v,
+        .None => return .Err(.DegenerateLightDir),
+    }
+    .Ok(LightBasis { right, up, forward })
+}
+
+pub struct CascadeBounds {
+    pub basis: LightBasis
+    pub min_x: f32
+    pub max_x: f32
+    pub min_y: f32
+    pub max_y: f32
+    pub near_z: f32
+    pub far_z: f32
+    pub world_per_texel: f32
+    pub snapped_center: math.Vec3
+    pub light_view: math.Mat4
+    pub light_proj: math.Mat4
+}
+
+pub fn compute_pssm_splits(
+    near: f32,
+    far: f32,
+    count: u32,
+    lambda: f32
+) -> Result<Vec<f32>, ShadowError> {
+    if !std.f32.is_finite(near) || !std.f32.is_finite(far) || near <= 0.0f32 || far <= near {
+        return .Err(.InvalidDepthRange)
+    }
+    if count == 0u32 || count > MAX_CASCADES {
+        return .Err(.InvalidCascadeCount)
+    }
+    let l = clamp01(lambda)
+    let ratio = far / near
+    let span = far - near
+    let n_f = count.to_f32()
+    let splits: Vec<f32> = Vec.with_capacity(count.to_u64() + 1u64)
+    splits.push(near)
+    for i in 1u32..count {
+        let p = i.to_f32() / n_f
+        let c_log = near * std.f32.pow(ratio, p)
+        let c_uni = near + span * p
+        splits.push(lerp_f32(c_uni, c_log, l))
+    }
+    splits.push(far)
+    .Ok(splits)
+}
+
+pub fn select_cascade_index(view_depth: f32, splits: Vec<f32>) -> u32 {
+    let n = splits.len()
+    if n <= 2u64 {
+        return 0u32
+    }
+    let count = (n - 1u64).to_u32()
+    if !std.f32.is_finite(view_depth) {
+        return 0u32
+    }
+    for i in 0u32..count {
+        if view_depth <= splits[i.to_u64() + 1u64] {
+            return i
+        }
+    }
+    count - 1u32
+}
+
+pub fn compute_cascade_bounds(
+    camera_center: math.Vec3,
+    light_dir: math.Vec3,
+    radius: f32,
+    depth_extent: f32,
+    shadow_map_res: u32
+) -> Result<CascadeBounds, ShadowError> {
+    if !vec3_is_finite(camera_center) {
+        return .Err(.InvalidExtent)
+    }
+    if !std.f32.is_finite(radius) || radius <= EPS || !std.f32.is_finite(depth_extent) || depth_extent <= EPS {
+        return .Err(.InvalidExtent)
+    }
+    if shadow_map_res == 0u32 {
+        return .Err(.InvalidResolution)
+    }
+    let basis = match build_light_basis(light_dir) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    let world_per_texel = (2.0f32 * radius) / shadow_map_res.to_f32()
+    let lx = camera_center.dot(basis.right)
+    let ly = camera_center.dot(basis.up)
+    let lz = camera_center.dot(basis.forward)
+    let snap_lx = std.f32.floor(lx / world_per_texel) * world_per_texel
+    let snap_ly = std.f32.floor(ly / world_per_texel) * world_per_texel
+    let half_depth = depth_extent * 0.5f32
+    let min_x = snap_lx - radius
+    let max_x = snap_lx + radius
+    let min_y = snap_ly - radius
+    let max_y = snap_ly + radius
+    let near_z = lz - half_depth
+    let far_z = lz + half_depth
+    let snapped_center = basis.right.scale(snap_lx)
+        .add(basis.up.scale(snap_ly))
+        .add(basis.forward.scale(lz))
+    let origin = math.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+    let light_view = math.Mat4.look_at_rh(origin, basis.forward.scale(-1.0f32), basis.up)
+    let light_proj = math.Mat4.orthographic_rh_zo(min_x, max_x, min_y, max_y, near_z, far_z)
+    .Ok(CascadeBounds {
+        basis,
+        min_x,
+        max_x,
+        min_y,
+        max_y,
+        near_z,
+        far_z,
+        world_per_texel,
+        snapped_center,
+        light_view,
+        light_proj,
+    })
+}
+
+pub fn compute_cascade_bias(
+    base_bias: f32,
+    slope_scale: f32,
+    n_dot_l: f32,
+    cascade_texel_size: f32,
+    max_bias: f32
+) -> f32 {
+    let cap = max_f32(if std.f32.is_finite(max_bias) { max_bias } else { 0.0f32 }, 0.0f32)
+    if cap <= 0.0f32 {
+        return 0.0f32
+    }
+    let bb = max_f32(if std.f32.is_finite(base_bias) { base_bias } else { 0.0f32 }, 0.0f32)
+    let ss = max_f32(if std.f32.is_finite(slope_scale) { slope_scale } else { 0.0f32 }, 0.0f32)
+    let texel = max_f32(if std.f32.is_finite(cascade_texel_size) { cascade_texel_size } else { 0.0f32 }, 0.0f32)
+    let cos_t = clamp_f32(n_dot_l, EPS, 1.0f32)
+    let sin_t = std.f32.sqrt(max_f32(1.0f32 - cos_t * cos_t, 0.0f32))
+    let slope = sin_t / cos_t
+    let raw = (bb + ss * slope) * (if texel > 0.0f32 { texel } else { 1.0f32 })
+    clamp_f32(raw, 0.0f32, cap)
+}
+
+pub fn poisson_disk_tap(index: u32) -> math.Vec2 {
+    let idx = index % POISSON_TAP_COUNT
+    if idx == 0u32 { return math.Vec2.new(-0.94201624f32, -0.39906216f32) }
+    if idx == 1u32 { return math.Vec2.new(0.94558609f32, -0.76890725f32) }
+    if idx == 2u32 { return math.Vec2.new(-0.09418410f32, -0.92938870f32) }
+    if idx == 3u32 { return math.Vec2.new(0.34495938f32, 0.29387760f32) }
+    if idx == 4u32 { return math.Vec2.new(-0.91588581f32, 0.45771432f32) }
+    if idx == 5u32 { return math.Vec2.new(-0.81544232f32, -0.87912464f32) }
+    if idx == 6u32 { return math.Vec2.new(-0.38277543f32, 0.27676845f32) }
+    if idx == 7u32 { return math.Vec2.new(0.97484398f32, 0.75648379f32) }
+    if idx == 8u32 { return math.Vec2.new(0.44323325f32, -0.97511554f32) }
+    if idx == 9u32 { return math.Vec2.new(0.53742981f32, -0.47373420f32) }
+    if idx == 10u32 { return math.Vec2.new(-0.26496911f32, -0.41893023f32) }
+    if idx == 11u32 { return math.Vec2.new(0.79197514f32, 0.19090188f32) }
+    if idx == 12u32 { return math.Vec2.new(-0.24188840f32, 0.99706507f32) }
+    if idx == 13u32 { return math.Vec2.new(-0.81409955f32, 0.91437590f32) }
+    if idx == 14u32 { return math.Vec2.new(0.19984126f32, 0.78641367f32) }
+    math.Vec2.new(0.14383161f32, -0.14100790f32)
+}
+
+pub fn poisson_disk_16() -> Vec<math.Vec2> {
+    let taps: Vec<math.Vec2> = Vec.with_capacity(POISSON_TAP_COUNT.to_u64())
+    for i in 0u32..POISSON_TAP_COUNT {
+        let p = poisson_disk_tap(i)
+        let len = std.f32.sqrt(p.x * p.x + p.y * p.y)
+        if len > 1.0f32 {
+            taps.push(math.Vec2.new(p.x / len, p.y / len))
+        } else {
+            taps.push(p)
+        }
+    }
+    taps
+}
+
+pub fn poisson_rotation_angle(screen_x: f32, screen_y: f32) -> f32 {
+    let sx = if std.f32.is_finite(screen_x) { screen_x } else { 0.0f32 }
+    let sy = if std.f32.is_finite(screen_y) { screen_y } else { 0.0f32 }
+    let dot = 0.06711056f32 * sx + 0.00583715f32 * sy
+    let frac_a = dot - std.f32.floor(dot)
+    let scaled = 52.9829189f32 * frac_a
+    let noise = scaled - std.f32.floor(scaled)
+    clamp01(noise) * TWO_PI
+}
+
+pub fn rotate_poisson_tap(tap: math.Vec2, angle_rad: f32) -> math.Vec2 {
+    let a = if std.f32.is_finite(angle_rad) { angle_rad } else { 0.0f32 }
+    let c = std.f32.cos(a)
+    let s = std.f32.sin(a)
+    math.Vec2.new(tap.x * c - tap.y * s, tap.x * s + tap.y * c)
+}
+
+pub fn pcss_search_radius(light_size: f32, receiver_depth: f32, near_plane: f32) -> f32 {
+    let ls = max_f32(if std.f32.is_finite(light_size) { light_size } else { 0.0f32 }, 0.0f32)
+    let rd = max_f32(if std.f32.is_finite(receiver_depth) { receiver_depth } else { EPS }, EPS)
+    let np = max_f32(if std.f32.is_finite(near_plane) { near_plane } else { EPS }, EPS)
+    if rd <= np {
+        return 0.0f32
+    }
+    ls * ((rd - np) / rd)
+}
+
+pub fn pcss_blocker_average(
+    blocker_depths: Vec<f32>,
+    receiver_depth: f32,
+    bias: f32
+) -> Option<f32> {
+    if !std.f32.is_finite(receiver_depth) {
+        return .None
+    }
+    let b = max_f32(if std.f32.is_finite(bias) { bias } else { 0.0f32 }, 0.0f32)
+    let thresh = receiver_depth - b
+    let sum = 0.0f32
+    let count = 0u64
+    for i in 0u64..blocker_depths.len() {
+        let d = blocker_depths[i]
+        if std.f32.is_finite(d) && d < thresh {
+            sum = sum + d
+            count = count + 1u64
+        }
+    }
+    if count == 0u64 {
+        return .None
+    }
+    .Some(sum / count.to_f32())
+}
+
+pub fn compute_pcss_penumbra(
+    light_size: f32,
+    receiver_depth: f32,
+    avg_blocker_depth: f32,
+    min_radius: f32,
+    max_radius: f32
+) -> f32 {
+    let lo = max_f32(if std.f32.is_finite(min_radius) { min_radius } else { 0.0f32 }, 0.0f32)
+    let hi = max_f32(if std.f32.is_finite(max_radius) { max_radius } else { lo }, lo)
+    if !std.f32.is_finite(light_size) || !std.f32.is_finite(receiver_depth) || !std.f32.is_finite(avg_blocker_depth) {
+        return lo
+    }
+    let ls = max_f32(light_size, 0.0f32)
+    if avg_blocker_depth >= receiver_depth || ls <= 0.0f32 {
+        return lo
+    }
+    let denom = max_f32(avg_blocker_depth, EPS)
+    let ratio = (receiver_depth - avg_blocker_depth) / denom
+    clamp_f32(ls * ratio, lo, hi)
+}
+
+pub fn chebyshev_vsm_shadow(
+    moment1: f32,
+    moment2: f32,
+    receiver_depth: f32,
+    min_variance: f32,
+    bleed_reduction: f32
+) -> f32 {
+    if !std.f32.is_finite(moment1) || !std.f32.is_finite(moment2) || !std.f32.is_finite(receiver_depth) {
+        return 1.0f32
+    }
+    if receiver_depth <= moment1 {
+        return 1.0f32
+    }
+    let mv = max_f32(if std.f32.is_finite(min_variance) { min_variance } else { DEFAULT_MIN_VARIANCE }, EPS)
+    let raw_var = moment2 - moment1 * moment1
+    let variance = max_f32(raw_var, mv)
+    let d = receiver_depth - moment1
+    let p_max = variance / (variance + d * d)
+    let r = clamp_f32(bleed_reduction, 0.0f32, 0.999f32)
+    if r <= 0.0f32 {
+        return clamp01(p_max)
+    }
+    clamp01((p_max - r) / (1.0f32 - r))
+}
+
+pub fn dark_aero_shadow_tint() -> color.Rgb {
+    color.Rgb.new(0.10f32, 0.16f32, 0.28f32)
+}
+
+pub fn apply_cool_shadow_tint(
+    lit_color: color.Rgb,
+    shadow_visibility: f32,
+    tint: color.Rgb,
+    strength: f32
+) -> color.Rgb {
+    let lc = rgb_clamp01(lit_color)
+    let tc = rgb_clamp01(tint)
+    let vis = clamp01(shadow_visibility)
+    let s = clamp01(strength)
+    let occluded = (1.0f32 - vis) * s
+    let shadowed = color.Rgb.new(
+        lc.r * tc.r + tc.r * 0.18f32,
+        lc.g * tc.g + tc.g * 0.22f32,
+        lc.b * tc.b + tc.b * 0.30f32,
+    )
+    color.Rgb.new(
+        clamp01(lerp_f32(lc.r, shadowed.r, occluded)),
+        clamp01(lerp_f32(lc.g, shadowed.g, occluded)),
+        clamp01(lerp_f32(lc.b, shadowed.b, occluded)),
+    )
+}
+
+pub const MSL_SHADOWS_LIB: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint SHADOW_MAX_CASCADES = 8u;
+constant uint SHADOW_POISSON_COUNT = 16u;
+constant float2 SHADOW_POISSON_16[16] = {
+    float2(-0.94201624f, -0.39906216f),
+    float2( 0.94558609f, -0.76890725f),
+    float2(-0.09418410f, -0.92938870f),
+    float2( 0.34495938f,  0.29387760f),
+    float2(-0.91588581f,  0.45771432f),
+    float2(-0.81544232f, -0.87912464f),
+    float2(-0.38277543f,  0.27676845f),
+    float2( 0.97484398f,  0.75648379f),
+    float2( 0.44323325f, -0.97511554f),
+    float2( 0.53742981f, -0.47373420f),
+    float2(-0.26496911f, -0.41893023f),
+    float2( 0.79197514f,  0.19090188f),
+    float2(-0.24188840f,  0.99706507f),
+    float2(-0.81409955f,  0.91437590f),
+    float2( 0.19984126f,  0.78641367f),
+    float2( 0.14383161f, -0.14100790f)
+};
+
+struct ShadowParamsGpu {
+    float split_depths[8];
+    uint cascade_count;
+    float base_bias;
+    float slope_scale;
+    float max_bias;
+    float light_size;
+    float min_penumbra;
+    float max_penumbra;
+    float min_variance;
+    float bleed_reduction;
+    float tint_strength;
+    float pad0;
+    float pad1;
+    float3 shadow_tint;
+    float pad2;
+};
+
+static inline float2 shadow_poisson_tap_msl(uint index) {
+    float2 t = SHADOW_POISSON_16[index % SHADOW_POISSON_COUNT];
+    float l = length(t);
+    return (l > 1.0f) ? (t / l) : t;
+}
+
+static inline uint shadow_select_cascade_msl(float view_depth, constant ShadowParamsGpu& params) {
+    uint count = min(max(params.cascade_count, 1u), SHADOW_MAX_CASCADES);
+    for (uint i = 0u; i < count; ++i) {
+        if (view_depth <= params.split_depths[i]) return i;
+    }
+    return count - 1u;
+}
+
+static inline float shadow_slope_bias_msl(float n_dot_l, float texel_size, constant ShadowParamsGpu& params) {
+    float c = clamp(n_dot_l, 1e-6f, 1.0f);
+    float slope = sqrt(max(1.0f - c * c, 0.0f)) / c;
+    float raw = (max(params.base_bias, 0.0f) + max(params.slope_scale, 0.0f) * slope) * max(texel_size, 1e-6f);
+    return clamp(raw, 0.0f, max(params.max_bias, 0.0f));
+}
+
+static inline float shadow_pcf_poisson_msl(
+    depth2d_array<float> shadow_map,
+    sampler shadow_sampler,
+    float2 uv,
+    uint cascade_idx,
+    float receiver_depth,
+    float bias,
+    float filter_radius,
+    float angle_rad
+) {
+    float c = cos(angle_rad);
+    float s = sin(angle_rad);
+    float lit = 0.0f;
+    for (uint i = 0u; i < SHADOW_POISSON_COUNT; ++i) {
+        float2 p = shadow_poisson_tap_msl(i);
+        float2 rot = float2(p.x * c - p.y * s, p.x * s + p.y * c);
+        float sample_d = shadow_map.sample(shadow_sampler, clamp(uv + rot * filter_radius, float2(0.0f), float2(1.0f)), cascade_idx);
+        lit += (receiver_depth - bias <= sample_d) ? 1.0f : 0.0f;
+    }
+    return lit / float(SHADOW_POISSON_COUNT);
+}
+
+static inline float shadow_pcss_penumbra_msl(
+    float light_size,
+    float receiver_depth,
+    float avg_blocker_depth,
+    float min_penumbra,
+    float max_penumbra
+) {
+    float lo = max(min_penumbra, 0.0f);
+    float hi = max(max_penumbra, lo);
+    if (avg_blocker_depth >= receiver_depth || light_size <= 0.0f) return lo;
+    float denom = max(avg_blocker_depth, 1e-6f);
+    return clamp(light_size * (receiver_depth - avg_blocker_depth) / denom, lo, hi);
+}
+
+static inline float shadow_pcss_msl(
+    depth2d_array<float> shadow_map,
+    sampler shadow_sampler,
+    float2 uv,
+    uint cascade_idx,
+    float receiver_depth,
+    float bias,
+    float search_radius,
+    float angle_rad,
+    constant ShadowParamsGpu& params
+) {
+    float c = cos(angle_rad);
+    float s = sin(angle_rad);
+    float blocker_sum = 0.0f;
+    float blocker_count = 0.0f;
+    for (uint i = 0u; i < SHADOW_POISSON_COUNT; ++i) {
+        float2 p = shadow_poisson_tap_msl(i);
+        float2 rot = float2(p.x * c - p.y * s, p.x * s + p.y * c);
+        float d = shadow_map.sample(shadow_sampler, clamp(uv + rot * search_radius, float2(0.0f), float2(1.0f)), cascade_idx);
+        if (d < receiver_depth - bias) {
+            blocker_sum += d;
+            blocker_count += 1.0f;
+        }
+    }
+    if (blocker_count <= 0.0f) return 1.0f;
+    float avg_blocker = blocker_sum / blocker_count;
+    float penumbra = shadow_pcss_penumbra_msl(
+        params.light_size,
+        receiver_depth,
+        avg_blocker,
+        params.min_penumbra,
+        params.max_penumbra
+    );
+    return shadow_pcf_poisson_msl(shadow_map, shadow_sampler, uv, cascade_idx, receiver_depth, bias, penumbra, angle_rad);
+}
+
+static inline float shadow_chebyshev_vsm_msl(
+    float2 moments,
+    float receiver_depth,
+    float min_variance,
+    float bleed_reduction
+) {
+    if (receiver_depth <= moments.x) return 1.0f;
+    float variance = max(moments.y - moments.x * moments.x, max(min_variance, 1e-6f));
+    float d = receiver_depth - moments.x;
+    float p_max = variance / (variance + d * d);
+    float r = clamp(bleed_reduction, 0.0f, 0.999f);
+    return clamp((p_max - r) / (1.0f - r), 0.0f, 1.0f);
+}
+
+static inline float3 shadow_dark_aero_tint_msl(
+    float3 lit_rgb,
+    float visibility,
+    float3 shadow_tint,
+    float strength
+) {
+    float3 lc = clamp(lit_rgb, float3(0.0f), float3(1.0f));
+    float3 tc = clamp(shadow_tint, float3(0.0f), float3(1.0f));
+    float occluded = (1.0f - clamp(visibility, 0.0f, 1.0f)) * clamp(strength, 0.0f, 1.0f);
+    float3 shadowed = lc * tc + tc * float3(0.18f, 0.22f, 0.30f);
+    return clamp(mix(lc, shadowed, occluded), float3(0.0f), float3(1.0f));
+}
+
+kernel void shadow_compose_kernel(
+    constant uint& sample_count [[buffer(0)]],
+    constant ShadowParamsGpu& params [[buffer(1)]],
+    depth2d_array<float> shadow_map [[texture(0)]],
+    sampler shadow_sampler [[sampler(0)]],
+    device const float4* uv_depth_ndotl [[buffer(2)]],
+    device const float2* vsm_moments [[buffer(3)]],
+    device const float4* lit_colors [[buffer(4)]],
+    device float4* out_colors [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= sample_count) return;
+    float4 req = uv_depth_ndotl[gid];
+    float2 uv = req.xy;
+    float depth = req.z;
+    float ndotl = req.w;
+    uint cascade_idx = shadow_select_cascade_msl(depth, params);
+    float bias = shadow_slope_bias_msl(ndotl, 1.0f / 2048.0f, params);
+    float angle = float(gid & 63u) * 0.09817477f;
+    float pcss_vis = shadow_pcss_msl(shadow_map, shadow_sampler, uv, cascade_idx, depth, bias, 0.008f, angle, params);
+    float vsm_vis = shadow_chebyshev_vsm_msl(vsm_moments[gid], depth, params.min_variance, params.bleed_reduction);
+    float vis = min(pcss_vis, vsm_vis);
+    float3 shaded = shadow_dark_aero_tint_msl(lit_colors[gid].rgb, vis, params.shadow_tint, params.tint_strength);
+    out_colors[gid] = float4(shaded, vis);
+}
+"""
+
+pub fn msl_shadows_lib() -> str {
+    MSL_SHADOWS_LIB
+}
