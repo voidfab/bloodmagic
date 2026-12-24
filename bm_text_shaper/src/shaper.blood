@@ -17,7 +17,6 @@ pub const LIG_LE: u16 = 14u16
 pub const LIG_GE: u16 = 15u16
 
 const MAX_ATLAS_DIM: u32 = 8192u32
-const MIN_HASH_CAP: u64 = 16u64
 
 @derive(Eq, Show)
 pub enum ShaperError {
@@ -1323,14 +1322,6 @@ pub struct AtlasSlot {
 }
 
 @derive(Copy, Eq, Show)
-priv struct LruNode {
-    shelf_idx: i32
-    prev: i32
-    next: i32
-    alive: bool
-}
-
-@derive(Copy, Eq, Show)
 priv struct AtlasShelf {
     y: u32
     height: u32
@@ -1344,23 +1335,6 @@ pub fn make_glyph_key(gid: u16, codepoint: u32, px_size: f32) -> u64 {
     let px_q4 = std.f32.round(sz * 16.0).to_u64() & 0xFFFFu64
     let id = if gid != 0u16 { gid.to_u64() } else { (codepoint.to_u64() & 0x1FFFFFu64) | 0x200000u64 }
     (id << 20u64) | px_q4 | 0x1u64
-}
-
-@budget(max_heap_allocs: 0)
-priv fn hash_u64(k: u64) -> u64 {
-    let x = k.wrapping_mul(0x9E3779B97F4A7C15u64)
-    x = (x ^ (x >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
-    x = (x ^ (x >> 27u64)).wrapping_mul(0x94D049BB133111EBu64)
-    x ^ (x >> 31u64)
-}
-
-@budget(max_heap_allocs: 0)
-priv fn next_pow2(v: u64) -> u64 {
-    let p: u64 = MIN_HASH_CAP
-    while p < v && p < (1u64 << 30u64) {
-        p = p << 1u64
-    }
-    p
 }
 
 pub struct LruGlyphAtlas {
@@ -1377,16 +1351,11 @@ pub struct LruGlyphAtlas {
     dirty_rects: Vec<DirtyRect>
     dirty_cap: u64
     slots: Vec<AtlasSlot>
-    nodes: Vec<LruNode>
-    free_head: i32
-    lru_head: i32
-    lru_tail: i32
+    slot_shelf: Vec<i32>
+    slot_alive: Vec<bool>
+    lru: gpu.LruIndex
     shelves: Vec<AtlasShelf>
     next_shelf_y: u32
-    hash_mask: u64
-    hash_keys: Vec<u64>
-    hash_vals: Vec<i32>
-    hash_used: Vec<bool>
 }
 
 pub fn LruGlyphAtlas.new(
@@ -1401,8 +1370,8 @@ pub fn LruGlyphAtlas.new(
     if padding * 2u32 >= width || padding * 2u32 >= height {
         fail ShaperError.InvalidAtlasConfig("atlas padding exceeds dimensions")
     }
-    if max_entries == 0u64 {
-        fail ShaperError.InvalidAtlasConfig("max_entries must be > 0")
+    if max_entries == 0u64 || max_entries >= 0xFFFF_FFFFu64 {
+        fail ShaperError.InvalidAtlasConfig("max_entries out of range")
     }
 
     let px_total = width.to_u64() * height.to_u64()
@@ -1426,26 +1395,12 @@ pub fn LruGlyphAtlas.new(
         v1: 0.0,
     }
     let slots: Vec<AtlasSlot> = Vec.with_capacity(max_entries)
-    let nodes: Vec<LruNode> = Vec.with_capacity(max_entries)
-    for i in 0u64..max_entries {
-        let nxt = if i + 1u64 < max_entries { (i + 1u64).to_i32() } else { NO_IDX }
+    let slot_shelf: Vec<i32> = Vec.with_capacity(max_entries)
+    let slot_alive: Vec<bool> = Vec.with_capacity(max_entries)
+    for _ in 0u64..max_entries {
         slots.push(empty_slot)
-        nodes.push(LruNode {
-            shelf_idx: NO_IDX,
-            prev: NO_IDX,
-            next: nxt,
-            alive: false,
-        })
-    }
-
-    let hash_cap = next_pow2(max_entries * 2u64)
-    let hash_keys: Vec<u64> = Vec.with_capacity(hash_cap)
-    let hash_vals: Vec<i32> = Vec.with_capacity(hash_cap)
-    let hash_used: Vec<bool> = Vec.with_capacity(hash_cap)
-    for _ in 0u64..hash_cap {
-        hash_keys.push(0u64)
-        hash_vals.push(NO_IDX)
-        hash_used.push(false)
+        slot_shelf.push(NO_IDX)
+        slot_alive.push(false)
     }
 
     let dirty_cap = if max_entries < 64u64 { 64u64 } else { max_entries }
@@ -1468,159 +1423,19 @@ pub fn LruGlyphAtlas.new(
         dirty_rects,
         dirty_cap,
         slots,
-        nodes,
-        free_head: 0,
-        lru_head: NO_IDX,
-        lru_tail: NO_IDX,
+        slot_shelf,
+        slot_alive,
+        lru: gpu.LruIndex.new(max_entries.to_u32(), 0u64),
         shelves: Vec.with_capacity(64u64),
         next_shelf_y: padding,
-        hash_mask: hash_cap - 1u64,
-        hash_keys,
-        hash_vals,
-        hash_used,
     }
-}
-
-@budget(max_heap_allocs: 0)
-priv fn hash_find_entry(atlas: LruGlyphAtlas, key: u64) -> i32 {
-    let cap = atlas.hash_mask + 1u64
-    let idx = hash_u64(key) & atlas.hash_mask
-    for _ in 0u64..cap {
-        if !atlas.hash_used[idx] {
-            return NO_IDX
-        }
-        if atlas.hash_keys[idx] == key {
-            return atlas.hash_vals[idx]
-        }
-        idx = (idx + 1u64) & atlas.hash_mask
-    }
-    NO_IDX
-}
-
-@budget(max_heap_allocs: 0)
-priv fn hash_insert_entry(mut atlas: LruGlyphAtlas, key: u64, entry_idx: i32) {
-    let cap = atlas.hash_mask + 1u64
-    let idx = hash_u64(key) & atlas.hash_mask
-    for _ in 0u64..cap {
-        if !atlas.hash_used[idx] || atlas.hash_keys[idx] == key {
-            atlas.hash_used[idx] = true
-            atlas.hash_keys[idx] = key
-            atlas.hash_vals[idx] = entry_idx
-            return
-        }
-        idx = (idx + 1u64) & atlas.hash_mask
-    }
-}
-
-@budget(max_heap_allocs: 0)
-priv fn hash_remove_key(mut atlas: LruGlyphAtlas, key: u64) {
-    let cap = atlas.hash_mask + 1u64
-    let idx = hash_u64(key) & atlas.hash_mask
-    let found = for _ in 0u64..cap {
-        if !atlas.hash_used[idx] {
-            return
-        }
-        if atlas.hash_keys[idx] == key {
-            break true
-        }
-        idx = (idx + 1u64) & atlas.hash_mask
-    } else {
-        false
-    }
-    if !found { return }
-
-    // Backward-shift deletion preserves probe chains without tombstones or allocations.
-    let hole = idx
-    let cur = (idx + 1u64) & atlas.hash_mask
-    for _ in 0u64..cap {
-        if !atlas.hash_used[cur] {
-            atlas.hash_used[hole] = false
-            atlas.hash_keys[hole] = 0u64
-            atlas.hash_vals[hole] = NO_IDX
-            return
-        }
-        let ideal = hash_u64(atlas.hash_keys[cur]) & atlas.hash_mask
-        let d_cur = cur.wrapping_sub(ideal) & atlas.hash_mask
-        let d_hole = hole.wrapping_sub(ideal) & atlas.hash_mask
-        if d_hole < d_cur {
-            atlas.hash_keys[hole] = atlas.hash_keys[cur]
-            atlas.hash_vals[hole] = atlas.hash_vals[cur]
-            hole = cur
-        }
-        cur = (cur + 1u64) & atlas.hash_mask
-    }
-    atlas.hash_used[hole] = false
-    atlas.hash_keys[hole] = 0u64
-    atlas.hash_vals[hole] = NO_IDX
-}
-
-@budget(max_heap_allocs: 0)
-priv fn lru_unlink(mut atlas: LruGlyphAtlas, idx: i32) {
-    let e = atlas.nodes[idx.to_u64()]
-    if e.prev != NO_IDX {
-        let p = atlas.nodes[e.prev.to_u64()]
-        atlas.nodes[e.prev.to_u64()] = LruNode {
-            shelf_idx: p.shelf_idx,
-            prev: p.prev,
-            next: e.next,
-            alive: p.alive,
-        }
-    } else {
-        atlas.lru_head = e.next
-    }
-    if e.next != NO_IDX {
-        let n = atlas.nodes[e.next.to_u64()]
-        atlas.nodes[e.next.to_u64()] = LruNode {
-            shelf_idx: n.shelf_idx,
-            prev: e.prev,
-            next: n.next,
-            alive: n.alive,
-        }
-    } else {
-        atlas.lru_tail = e.prev
-    }
-    atlas.nodes[idx.to_u64()] = LruNode {
-        shelf_idx: e.shelf_idx,
-        prev: NO_IDX,
-        next: NO_IDX,
-        alive: e.alive,
-    }
-}
-
-@budget(max_heap_allocs: 0)
-priv fn lru_push_head(mut atlas: LruGlyphAtlas, idx: i32) {
-    let old_head = atlas.lru_head
-    let cur = atlas.nodes[idx.to_u64()]
-    atlas.nodes[idx.to_u64()] = LruNode {
-        shelf_idx: cur.shelf_idx,
-        prev: NO_IDX,
-        next: old_head,
-        alive: cur.alive,
-    }
-    if old_head != NO_IDX {
-        let h = atlas.nodes[old_head.to_u64()]
-        atlas.nodes[old_head.to_u64()] = LruNode {
-            shelf_idx: h.shelf_idx,
-            prev: idx,
-            next: h.next,
-            alive: h.alive,
-        }
-    } else {
-        atlas.lru_tail = idx
-    }
-    atlas.lru_head = idx
 }
 
 /// Steady-state O(1) LRU lookup. Guaranteed zero heap allocations.
 @budget(max_heap_allocs: 0)
 pub fn LruGlyphAtlas.get(mut atlas: LruGlyphAtlas, key: u64) -> Option<AtlasSlot> {
-    let idx = hash_find_entry(atlas, key)
-    if idx == NO_IDX {
+    let .Some(idx) = atlas.lru.touch(gpu.CacheKey.from_u64(key)) else {
         return .None
-    }
-    if atlas.lru_head != idx {
-        lru_unlink(mut atlas, idx)
-        lru_push_head(mut atlas, idx)
     }
     atlas.hits += 1u64
     .Some(atlas.slots[idx.to_u64()])
@@ -1661,17 +1476,18 @@ pub fn LruGlyphAtlas.clear_dirty_rects(mut atlas: LruGlyphAtlas) {
 }
 
 priv fn evict_lru_tail(mut atlas: LruGlyphAtlas) -> bool {
-    let idx = atlas.lru_tail
-    if idx == NO_IDX { return false }
-    let e = atlas.nodes[idx.to_u64()]
-    if !e.alive { return false }
-    let dead_key = atlas.slots[idx.to_u64()].key
+    // Requesting u64::MAX bytes with byte_budget == 0 forces next_evict to return the LRU tail
+    // whenever any entry exists (each entry records at least 1 byte), including pixel-full evictions.
+    let .Some(idx_u32) = atlas.lru.next_evict(0xFFFF_FFFF_FFFF_FFFFu64) else {
+        return false
+    }
+    let idx = idx_u32.to_u64()
+    if !atlas.slot_alive[idx] { return false }
+    let shelf_idx = atlas.slot_shelf[idx]
+    let _ = atlas.lru.remove(idx_u32)
 
-    lru_unlink(mut atlas, idx)
-    hash_remove_key(mut atlas, dead_key)
-
-    if e.shelf_idx != NO_IDX {
-        let si = e.shelf_idx.to_u64()
+    if shelf_idx != NO_IDX {
+        let si = shelf_idx.to_u64()
         let sh = atlas.shelves[si]
         let nu = if sh.used_entries > 0u32 { sh.used_entries - 1u32 } else { 0u32 }
         let ncx = if nu == 0u32 { atlas.padding } else { sh.cursor_x }
@@ -1692,14 +1508,9 @@ priv fn evict_lru_tail(mut atlas: LruGlyphAtlas) -> bool {
         u1: 0.0,
         v1: 0.0,
     }
-    atlas.slots[idx.to_u64()] = empty_slot
-    atlas.nodes[idx.to_u64()] = LruNode {
-        shelf_idx: NO_IDX,
-        prev: NO_IDX,
-        next: atlas.free_head,
-        alive: false,
-    }
-    atlas.free_head = idx
+    atlas.slots[idx] = empty_slot
+    atlas.slot_shelf[idx] = NO_IDX
+    atlas.slot_alive[idx] = false
     atlas.live_count -= 1u64
     atlas.evictions += 1u64
 
@@ -1797,7 +1608,7 @@ pub fn LruGlyphAtlas.insert_raw(
         }
     }
 
-    while atlas.live_count >= atlas.max_entries || atlas.free_head == NO_IDX {
+    while atlas.live_count >= atlas.max_entries {
         if !evict_lru_tail(mut atlas) {
             fail ShaperError.AtlasOverflow("no free entry slot in LRU atlas")
         }
@@ -1835,6 +1646,15 @@ pub fn LruGlyphAtlas.insert_raw(
                 fail ShaperError.AtlasOverflow("unable to place ${gw}x${gh} glyph after eviction")
             }
         }
+    }
+
+    let entry_bytes = 1u64 + gw.to_u64() * gh.to_u64()
+    let .Some(entry_u32) = atlas.lru.insert(gpu.CacheKey.from_u64(key), entry_bytes) else {
+        fail ShaperError.AtlasOverflow("no free entry slot in LRU atlas")
+    }
+    let entry_idx = entry_u32.to_u64()
+
+    if gw > 0u32 && gh > 0u32 {
         let sh = atlas.shelves[shelf_idx.to_u64()]
         atlas.shelves[shelf_idx.to_u64()] = AtlasShelf {
             y: sh.y,
@@ -1854,9 +1674,6 @@ pub fn LruGlyphAtlas.insert_raw(
         record_dirty(mut atlas, gx, gy, gw, gh)
     }
 
-    let entry_idx = atlas.free_head
-    atlas.free_head = atlas.nodes[entry_idx.to_u64()].next
-
     let slot = AtlasSlot {
         key,
         x: gx,
@@ -1871,15 +1688,9 @@ pub fn LruGlyphAtlas.insert_raw(
         u1: (gx + gw).to_f32() * inv_w,
         v1: (gy + gh).to_f32() * inv_h,
     }
-    atlas.slots[entry_idx.to_u64()] = slot
-    atlas.nodes[entry_idx.to_u64()] = LruNode {
-        shelf_idx,
-        prev: NO_IDX,
-        next: NO_IDX,
-        alive: true,
-    }
-    hash_insert_entry(mut atlas, key, entry_idx)
-    lru_push_head(mut atlas, entry_idx)
+    atlas.slots[entry_idx] = slot
+    atlas.slot_shelf[entry_idx] = shelf_idx
+    atlas.slot_alive[entry_idx] = true
     atlas.live_count += 1u64
     slot
 }
@@ -1899,61 +1710,36 @@ pub fn LruGlyphAtlas.get_or_rasterize(
     atlas.insert_raw(key, rg.width, rg.height, rg.bearing_x, rg.bearing_y, sz * 0.6, rg.alpha)?
 }
 
-/// Checks all structural invariants: LRU list consistency, hash bijectivity,
-/// atlas bounds, zero overlaps between live glyphs, and shelf accounting.
+/// Checks all structural invariants: LRU index bijectivity, atlas bounds,
+/// zero overlaps between live glyphs, and shelf accounting.
 pub fn LruGlyphAtlas.check_invariants(atlas: LruGlyphAtlas) -> bool {
     if atlas.live_count > atlas.max_entries { return false }
+    if atlas.live_count != atlas.lru.len().to_u64() { return false }
 
-    // 1. Forward LRU walk.
-    let fwd_count: u64 = 0u64
-    let cur = atlas.lru_head
-    let prev = NO_IDX
-    let cap = atlas.nodes.len()
-    let seen: Vec<bool> = Vec.with_capacity(cap)
-    for _ in 0u64..cap { seen.push(false) }
-
-    while cur != NO_IDX {
-        if cur < 0 || cur.to_u64() >= cap { return false }
-        let ci = cur.to_u64()
-        if seen[ci] { return false }
-        seen[ci] = true
-        let e = atlas.nodes[ci]
-        if !e.alive { return false }
-        if e.prev != prev { return false }
-        if hash_find_entry(atlas, atlas.slots[ci].key) != cur { return false }
-        prev = cur
-        cur = e.next
-        fwd_count += 1u64
-    }
-    if prev != atlas.lru_tail { return false }
-    if fwd_count != atlas.live_count { return false }
-
-    // 2. Hash table live count matches.
-    let hash_live: u64 = 0u64
-    for i in 0u64..atlas.hash_used.len() {
-        if atlas.hash_used[i] {
-            let vi = atlas.hash_vals[i]
-            if vi < 0 || vi.to_u64() >= cap { return false }
-            if !atlas.nodes[vi.to_u64()].alive { return false }
-            hash_live += 1u64
+    let cap = atlas.slots.len()
+    let alive_count: u64 = 0u64
+    for i in 0u64..cap {
+        if atlas.slot_alive[i] {
+            if atlas.lru.peek(gpu.CacheKey.from_u64(atlas.slots[i].key)) != .Some(i.to_u32()) {
+                return false
+            }
+            alive_count += 1u64
         }
     }
-    if hash_live != atlas.live_count { return false }
+    if alive_count != atlas.live_count { return false }
 
-    // 3. Bounds & pairwise non-overlap of live non-empty glyphs.
+    // Bounds & pairwise non-overlap of live non-empty glyphs.
     let pad = atlas.padding
     let live_nonempty: u64 = 0u64
     for i in 0u64..cap {
-        let a = atlas.nodes[i]
         let sa = atlas.slots[i]
-        if !a.alive || sa.width == 0u32 || sa.height == 0u32 { continue }
+        if !atlas.slot_alive[i] || sa.width == 0u32 || sa.height == 0u32 { continue }
         live_nonempty += 1u64
         if sa.x < pad || sa.y < pad { return false }
         if sa.x + sa.width + pad > atlas.width || sa.y + sa.height + pad > atlas.height { return false }
         for j in (i + 1u64)..cap {
-            let b = atlas.nodes[j]
             let sb = atlas.slots[j]
-            if !b.alive || sb.width == 0u32 || sb.height == 0u32 { continue }
+            if !atlas.slot_alive[j] || sb.width == 0u32 || sb.height == 0u32 { continue }
             let sep = sa.x + sa.width <= sb.x
                 || sb.x + sb.width <= sa.x
                 || sa.y + sa.height <= sb.y
@@ -1962,7 +1748,7 @@ pub fn LruGlyphAtlas.check_invariants(atlas: LruGlyphAtlas) -> bool {
         }
     }
 
-    // 4. Shelf used_entries accounting.
+    // Shelf used_entries accounting.
     let shelf_sum: u64 = 0u64
     for si in 0u64..atlas.shelves.len() {
         shelf_sum += atlas.shelves[si].used_entries.to_u64()
