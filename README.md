@@ -6,7 +6,7 @@ Modular, zero-realloc **Blood `0.0.19` Core UI/UX Primitive Suite (Waves A–P: 
 
 ## Live Blood WASM + WebGPU Browser Playground (`docs/`)
 
-Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/bloodmagic/) (or run `python3 -m http.server 8080 --directory docs` locally — zero build step, zero external CDNs, zero JS host imports) to interact with the live Blood `0.0.19` WASM workbench (`playground_core.wasm`, `22.1 KB`), the [**58-primitive Storybook**](https://voidfab.github.io/bloodmagic/storybook/) (`docs/storybook/`), the [**4 architecture guides**](https://voidfab.github.io/bloodmagic/guides/) (`docs/guides/`), and **24** standalone freestanding Blood WASM + WebGPU WGSL showcases:
+Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/bloodmagic/) (or run `python3 -m http.server 8080 --directory docs` locally — zero build step, zero external CDNs, zero JS host imports) to interact with the live Blood `0.0.19` WASM workbench (`playground_core.wasm`, `22.1 KB`), the [**61-primitive Storybook**](https://voidfab.github.io/bloodmagic/storybook/) (`docs/storybook/`), the [**4 architecture guides**](https://voidfab.github.io/bloodmagic/guides/) (`docs/guides/`), and **24** standalone freestanding Blood WASM + WebGPU WGSL showcases:
 
 | App | Path | Primitive | WASM Core (0 Imports) | Highlights |
 | --- | --- | --- | --- | --- |
@@ -50,9 +50,9 @@ bloodmagic/
 │   ├── maps/           3 vast multi-domain map crates (bm_map_tiles, bm_map_topo, bm_map_galaxy)
 │   └── cinema/         3 programmatic video, motion-design & 3D cinema crates (bm_cinema_core, bm_motion_script, bm_scene_dsl)
 ├── tools/             bm_cli_scaffold starter generator CLI
-├── examples/          45 flagship Blood apps + gpui_host_demo (Rust/GPUI)
+├── examples/          46 flagship Blood apps + gpui_host_demo (Rust/GPUI)
 ├── rust/              bloodmagic-gpui safe Rust & GPUI integration crate
-├── docs/              24 zero-import WASM apps, 58-primitive Storybook & 4 architecture guides
+├── docs/              24 zero-import WASM apps, 61-primitive Storybook & 4 architecture guides
 ├── scripts/           compile_wgsl.sh, package_app.sh, bake_entity.py
 └── web/               freestanding WASM build harness
 ```

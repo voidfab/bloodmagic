@@ -1,0 +1,298 @@
+namespace cinema_reel
+
+priv const AUDIO_OUT_PATH: str = "/tmp/cinema_reel_audio.wav"
+
+priv struct CliConfig {
+    pub proof: bool
+    pub export_srt: str
+    pub export_mp4: str
+}
+
+priv fn fmt_ms(us: u64) -> str {
+    let whole = us / 1000u64
+    let frac = (us % 1000u64) / 10u64
+    if frac < 10u64 { "${whole}.0${frac}ms" } else { "${whole}.${frac}ms" }
+}
+
+priv fn parse_cli() -> CliConfig needs { std.sys.Env } {
+    let cfg = CliConfig { proof: false, export_srt: "", export_mp4: "" }
+    let args = std.os.args()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--proof" {
+            cfg.proof = true
+            i += 1u64
+        } else if a == "--export-srt" && i + 1u64 < args.len() {
+            cfg.export_srt = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--export-mp4" && i + 1u64 < args.len() {
+            cfg.export_mp4 = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    cfg
+}
+
+priv fn save_bgra_png(path: str, width: u64, height: u64, bgra: [u8]) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.Command {
+        program: "ffmpeg",
+        args: [
+            "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgra",
+            "-s", "${width}x${height}", "-i", "-", "-frames:v", "1", "-pix_fmt", "rgba",
+            path.clone(),
+        ],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+    }
+    let child = std.sys.spawn_stdin(cmd)?
+    let wrote = try {
+        child.write_all(bgra)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        child.abort()
+        return false
+    }
+    let out = child.close()?
+    match out.status {
+        std.sys.Exit.Code { code } => code == 0u8
+        _ => false
+    }
+}
+
+priv fn run_export_srt(out_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bm_cinema_core.CinemaError, bm_motion_script.ScriptParseError, bm_scene_dsl.SceneDslError, std.sys.IoError } {
+    let st = CinemaState.new()?
+    let srt = bm_cinema_core.export_composition_srt(st.comp)
+    std.sys.Fs.write(out_path, std.bytes.of_str(srt))?
+    std.sys.Stdio.eprintln("srt exported: ${out_path} (${srt.len()} bytes, ${SHOT_COUNT} cues)")
+    0u8
+}
+
+priv fn run_proof() -> u8 needs { metal.MetalSys, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { metal.Error, bm_text_gpu.TextError, bm_cinema_core.CinemaError, bm_motion_script.ScriptParseError, bm_scene_dsl.SceneDslError, std.sys.IoError } {
+    let st = CinemaState.new()?
+    if !st.script_report.ok {
+        std.sys.Stdio.eprintln("script validation failed: ${st.script_report.error_count} errors")
+        return 2u8
+    }
+    let ren = CinemaRenderer.create()?
+    defer ren.close()
+
+    let names: [str; 5] = [
+        "/tmp/cinema-reel-01-open.png",
+        "/tmp/cinema-reel-02-orbit.png",
+        "/tmp/cinema-reel-03-typography.png",
+        "/tmp/cinema-reel-04-lighting.png",
+        "/tmp/cinema-reel-05-finale.png",
+    ]
+    let sum_gpu: u64 = 0u64
+    for i in 0u64..5u64 {
+        let fidx = proof_frame_for_shot(i)
+        let rf = st.eval_frame(fidx)
+        let rc = ren.dispatch(rf)?
+        sum_gpu += rc.gpu_us
+        let ok = save_bgra_png(names[i], ren.width, ren.height, ren.staging_view())?
+        if !ok {
+            std.sys.Stdio.eprintln("failed saving ${names[i]}")
+            return 2u8
+        }
+        std.sys.Stdio.eprintln(
+            "proof ${i + 1u64}/5 shot=${rf.shot_id} f=${fidx} tc=${rf.timecode_str}: gpu=${fmt_ms(rc.gpu_us)} wall=${fmt_ms(rc.wall_us)} r=${rc.rect_count} l=${rc.line_count} d=${rc.dot_count} q=${rc.quad_count} cov=${(rf.audit.hero_coverage * 100.0).to_u64()}% tris=${rf.audit.total_triangles}"
+        )
+    }
+    std.sys.Stdio.eprintln("proof avg_gpu=${fmt_ms(sum_gpu / 5u64)} device=${ren.device_name}")
+    0u8
+}
+
+priv fn run_export_mp4(out_path: str) -> u8 needs { metal.MetalSys, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { metal.Error, bm_text_gpu.TextError, bm_cinema_core.CinemaError, bm_motion_script.ScriptParseError, bm_scene_dsl.SceneDslError, std.sys.IoError } {
+    let st = CinemaState.new()?
+    if !st.script_report.ok {
+        std.sys.Stdio.eprintln("script validation failed: ${st.script_report.error_count} errors")
+        return 2u8
+    }
+
+    // 1. Synthesize deterministic 16.0s 48 kHz stereo PCM soundtrack (-1.5 dBFS peak)
+    let t_aud0 = std.perf.now_ns()
+    let audio = synthesize_reel_audio()
+    let peak_b = audio.peak_before
+    let peak_a = audio.peak_after
+    let rms_db = audio.rms_dbfs
+    let wav_bytes = write_audio_wav(AUDIO_OUT_PATH, move audio.wav)?
+    let aud_ms = (std.perf.now_ns() - t_aud0) / 1_000_000u64
+    std.sys.Stdio.eprintln(
+        "audio: ${AUDIO_OUT_PATH} (${wav_bytes} bytes, 48kHz 2ch 16-bit, peak_raw=${fmt_f2(peak_b)} -> norm=${fmt_f2(peak_a)} (-1.5 dBFS), rms=${fmt_f1(rms_db)} dBFS, synth=${aud_ms}ms)"
+    )
+
+    // 2. Open ffmpeg pipe with H.264 + AAC stereo 192k + faststart
+    let ren = CinemaRenderer.create()?
+    defer ren.close()
+
+    let cmd = std.sys.Command {
+        program: "ffmpeg",
+        args: [
+            "-v", "error", "-y",
+            "-f", "rawvideo", "-pix_fmt", "bgra",
+            "-s", "${ren.width}x${ren.height}",
+            "-r", "${REEL_FPS}",
+            "-i", "-",
+            "-i", AUDIO_OUT_PATH,
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-crf", "17", "-preset", "fast",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+            "-shortest", "-movflags", "+faststart",
+            out_path.clone(),
+        ],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+    }
+    let started_ns = std.perf.now_ns()
+    let child = std.sys.spawn_stdin(cmd)?
+
+    let expected_frame: u64 = 0u64
+    let delivered_frames: u64 = 0u64
+    let sum_gpu: u64 = 0u64
+    let max_gpu: u64 = 0u64
+
+    for f in 0u64..REEL_TOTAL_FRAMES {
+        let rf = st.eval_frame(f)
+        let rc = try { ren.dispatch(rf)? } catch {
+            e => {
+                child.abort()
+                fail e
+            }
+        }
+        sum_gpu += rc.gpu_us
+        if rc.gpu_us > max_gpu { max_gpu = rc.gpu_us }
+        if f != expected_frame {
+            child.abort()
+            std.sys.Stdio.eprintln("render session rejected out-of-order frame ${f} (expected ${expected_frame})")
+            return 3u8
+        }
+        let _ = bm_cinema_core.frame_to_us(bm_cinema_core.FrameIndex.new(f), st.comp.rate)
+        expected_frame += 1u64
+        delivered_frames += 1u64
+        let wrote = try {
+            child.write_all(ren.staging_view())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote {
+            child.abort()
+            std.sys.Stdio.eprintln("mp4 pipe write failed at frame ${f}")
+            return 2u8
+        }
+    }
+
+    let final_ok = delivered_frames == REEL_TOTAL_FRAMES
+    if !final_ok {
+        std.sys.Stdio.eprintln("render session incomplete: ${delivered_frames} / ${REEL_TOTAL_FRAMES}")
+    }
+    let out = child.close()?
+    let wall_ms = (std.perf.now_ns() - started_ns) / 1_000_000u64
+    let exit_code: u8 = match out.status {
+        std.sys.Exit.Code { code } => code
+        _ => 255u8
+    }
+    std.sys.Stdio.eprintln(
+        "export(${out_path}): ${REEL_TOTAL_FRAMES} frames @ ${REEL_FPS}fps (${ren.width}x${ren.height}) device=${ren.device_name} avg_gpu=${fmt_ms(sum_gpu / REEL_TOTAL_FRAMES)} max_gpu=${fmt_ms(max_gpu)} wall=${wall_ms}ms exit=${exit_code}"
+    )
+    if exit_code != 0u8 {
+        std.sys.Stdio.eprintln("ffmpeg stderr: ${out.stderr}")
+    }
+    if final_ok && exit_code == 0u8 { 0u8 } else { 3u8 }
+}
+
+priv fn run_app() -> u8 needs { metal.MetalSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { metal.Error, bm_text_gpu.TextError, bm_cinema_core.CinemaError, bm_motion_script.ScriptParseError, bm_scene_dsl.SceneDslError, std.sys.IoError } {
+    let cfg = parse_cli()
+    if cfg.export_srt.len() > 0u64 { return run_export_srt(cfg.export_srt)? }
+    if cfg.proof { return run_proof()? }
+    if cfg.export_mp4.len() > 0u64 { return run_export_mp4(cfg.export_mp4)? }
+    std.sys.Stdio.eprintln("cinema_reel: pass --proof, --export-srt <path.srt>, or --export-mp4 <path.mp4>")
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    provide { metal.MetalSys } {
+        try {
+            run_app()?
+        } catch {
+            metal.Error { message } => {
+                std.sys.Stdio.eprintln("metal error: ${message}")
+                1u8
+            }
+            bm_text_gpu.TextError.InvalidAtlasDim(m) => {
+                std.sys.Stdio.eprintln("text error: ${m}")
+                1u8
+            }
+            bm_text_gpu.TextError.InvalidFont(m) => {
+                std.sys.Stdio.eprintln("text error: ${m}")
+                1u8
+            }
+            bm_text_gpu.TextError.Io(m) => {
+                std.sys.Stdio.eprintln("text error: ${m}")
+                1u8
+            }
+            bm_text_gpu.TextError.AtlasOverflow(m) => {
+                std.sys.Stdio.eprintln("text error: ${m}")
+                1u8
+            }
+            bm_cinema_core.CinemaError.InvalidFrameRate { detail, .. } => {
+                std.sys.Stdio.eprintln("cinema framerate error: ${detail}")
+                1u8
+            }
+            bm_cinema_core.CinemaError.InvalidTimecode { detail } => {
+                std.sys.Stdio.eprintln("cinema timecode error: ${detail}")
+                1u8
+            }
+            bm_cinema_core.CinemaError.InvalidBeatGrid { detail } => {
+                std.sys.Stdio.eprintln("cinema beatgrid error: ${detail}")
+                1u8
+            }
+            bm_cinema_core.CinemaError.InvalidComposition { detail } => {
+                std.sys.Stdio.eprintln("cinema composition error: ${detail}")
+                1u8
+            }
+            bm_cinema_core.CinemaError.InvalidSpeedCurve { detail } => {
+                std.sys.Stdio.eprintln("cinema speedcurve error: ${detail}")
+                1u8
+            }
+            bm_cinema_core.CinemaError.OutOfOrderFrame { expected, got } => {
+                std.sys.Stdio.eprintln("cinema out of order frame: expected ${expected}, got ${got}")
+                1u8
+            }
+            bm_cinema_core.CinemaError.DuplicateFrame { frame } => {
+                std.sys.Stdio.eprintln("cinema duplicate frame: ${frame}")
+                1u8
+            }
+            bm_cinema_core.CinemaError.FrameOutOfRange { frame, total_frames } => {
+                std.sys.Stdio.eprintln("cinema frame out of range: ${frame} / ${total_frames}")
+                1u8
+            }
+            bm_cinema_core.CinemaError.SessionIncomplete { delivered, total_frames } => {
+                std.sys.Stdio.eprintln("cinema session incomplete: ${delivered} / ${total_frames}")
+                1u8
+            }
+            bm_motion_script.ScriptParseError { section, key, reason } => {
+                std.sys.Stdio.eprintln("motion script error [${section}.${key}]: ${reason}")
+                1u8
+            }
+            bm_scene_dsl.SceneDslError { section, key, reason } => {
+                std.sys.Stdio.eprintln("scene dsl error [${section}.${key}]: ${reason}")
+                1u8
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("io error")
+                1u8
+            }
+        }
+    }
+}
