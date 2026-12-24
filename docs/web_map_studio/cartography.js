@@ -89,7 +89,12 @@ function tag(c,text,x,y,align="center",color=ink) {
 function drawGrid(c,v,proj) {
   const zone=proj.utm(...position(v.x,v.y))?.[2];
   if(!zone)return;
-  const corners=[[0,0],[0,v.h],[v.w,0],[v.w,v.h]].map(p =>
+  // Fit can leave margins on any side of the image. Label the visible
+  // edge of the raster, inside its clipping rectangle.
+  const [xMin,yMin]=v.screen(0,0),[xMax,yMax]=v.screen(GRID.width,GRID.height);
+  const l=Math.max(0,xMin),r=Math.min(v.w,xMax),t=Math.max(0,yMin),b=Math.min(v.h,yMax);
+  if(r<=l || b<=t)return;
+  const corners=[[l,t],[l,b],[r,t],[r,b]].map(p =>
     proj.utm(...position(...v.world(...p)),zone));
   if(corners.some(pt => !pt)) return;
   const ideal=94*spacing(v.y)[0]/v.scale;
@@ -106,21 +111,35 @@ function drawGrid(c,v,proj) {
     const ll=proj.lonlat(x,y,zone);
     return ll ? v.screen(...pixel(...ll)) : [NaN,NaN];
   };
-  c.save();
-  c.strokeStyle="#f5f8f743";c.lineWidth=.65;c.beginPath();
-  for (let x=x0;x<=x1;x+=step) {
-    const a=pt(x,y0),b=pt(x,y1);c.moveTo(...a);c.lineTo(...b);
-    if (b[0]>255 && b[0]<v.w-95 && v.w>620) tag(c,step<1000 ? Number(x.toFixed(3))+" E" : x/1000+" km E",b[0],13);
+  const cols=Math.round((x1-x0)/step)+1,rows=Math.round((y1-y0)/step)+1;
+  const nodes=Array.from({length:rows},(_,j)=>Array.from({length:cols},(_,i)=>pt(x0+i*step,y0+j*step)));
+  const tags=[];
+  c.save();c.strokeStyle="#f5f8f743";c.lineWidth=.65;c.beginPath();
+  function line(points,axis,value) {
+    c.moveTo(...points[0]);
+    const edge=axis===0?t+13:l+10;
+    for(let i=1;i<points.length;i++){
+      const a=points[i-1],z=points[i];
+      c.lineTo(...z);
+      if(v.w<=620)continue;
+      const k=(edge-a[1-axis])/(z[1-axis]-a[1-axis]);
+      if(!(k>=0 && k<1))continue;
+      const at=a[axis]+k*(z[axis]-a[axis]);
+      const label=step<1000?Number(value.toFixed(3)):value/1000+" km";
+      if(axis===0 && at>Math.max(l+50,255) && at<Math.min(r-50,v.w-95) && b-t>24)
+        tags.push([label+" E",at,edge]);
+      if(axis===1 && at>Math.max(t+24,112) && at<Math.min(b-12,v.h-80) && r-l>122)
+        tags.push([label+" N",edge,at,"left"]);
+    }
   }
-  for (let y=y0;y<=y1;y+=step) {
-    const a=pt(x0,y),b=pt(x1,y);c.moveTo(...a);c.lineTo(...b);
-    if (a[1]>112 && a[1]<v.h-80 && v.w>620) tag(c,step<1000 ? Number(y.toFixed(3))+" N" : y/1000+" km N",10,a[1],"left");
-  }
+  for(let i=0;i<cols;i++)line(nodes.map(row=>row[i]),0,x0+i*step);
+  nodes.forEach((row,j)=>line(row,1,y0+j*step));
   c.stroke();
   c.fillStyle="#fafaf3ad";
-  for(let x=x0;x<=x1;x+=step)for(let y=y0;y<=y1;y+=step){
-    const [a,b]=pt(x,y); c.fillRect(a-3,b-.5,6,1);c.fillRect(a-.5,b-3,1,6);
+  for(const row of nodes)for(const [x,y] of row){
+    c.fillRect(x-3,y-.5,6,1);c.fillRect(x-.5,y-3,1,6);
   }
+  for(const args of tags)tag(c,...args);
   c.restore();
 }
 
@@ -196,7 +215,7 @@ export function drawMap(canvas,v,layers) {
   c.save();
   c.beginPath();c.rect(l,t,W*v.scale,H*v.scale);c.clip();
   c.save();c.translate(l,t);c.scale(v.scale,v.scale);
-  c.imageSmoothingEnabled=v.scale<=5;
+  c.imageSmoothingEnabled=true;
   c.imageSmoothingQuality="high";
   c.drawImage(layers.image,0,0,W,H);
   if(layers.other) {
@@ -208,13 +227,14 @@ export function drawMap(canvas,v,layers) {
   if(layers.local)layers.local(c,v);
   if(layers.contours)layers.contours(c,v);
   c.restore();
+  if(layers.returns)layers.returns(c,v);
   if(layers.grid)drawGrid(c,v,layers.proj);
   if(layers.labels)placeNames(c,v);
   if(layers.bounds) {
     const corners=layers.bounds.map(p=>v.screen(...p));
     c.beginPath();for(const p of corners)c.lineTo(...p);c.closePath();
-    c.fillStyle="#ff713d24";c.fill();c.strokeStyle=signal;c.lineWidth=2;c.stroke();
-    tag(c,"LiDAR",corners[0][0],corners[0][1]-14,"left",signal);
+    if(!layers.returns){c.fillStyle="#ff713d24";c.fill();}c.strokeStyle=signal;c.lineWidth=2;c.stroke();
+    tag(c,layers.returns?"LiDAR · Returns":"LiDAR",corners[0][0],corners[0][1]-14,"left",signal);
   }
   c.restore();
 }
@@ -239,7 +259,7 @@ function orientation(c,v) {
   c.restore();
 }
 
-export function drawOverlay(canvas,v,{ends,probe,lock,split,comparing,hover,t,profile,labels}) {
+export function drawOverlay(canvas,v,{ends,probe,lock,split,comparing,hover,t,profile,labels,points}) {
   const box=resizeCanvas(canvas);if(!box)return;
   const {ctx:c,w,h}=box;
   if(comparing) {
@@ -252,6 +272,7 @@ export function drawOverlay(canvas,v,{ends,probe,lock,split,comparing,hover,t,pr
     if(x>96)tag(c,labels[0],x-12,h-77,"right");
     if(x<w-96)tag(c,labels[1],x+12,h-77,"left");
   }
+  points?.draw(c,v);
   if(ends) {
     const [[x1,y1],[x2,y2]]=ends.map(p=>v.screen(...p));
     c.save();

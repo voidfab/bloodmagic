@@ -35,8 +35,13 @@ export class Sources {
     };
     $("data-dialog").onclose=()=>{
       this.stop();$("file-url").value="";
-      if(this.owner.lidar.loading && this.owner.lidar.fromDialog) {
-        this.owner.lidar.loader?.abort();this.owner.lidar.loading=false;
+      const lidar=this.owner.lidar;
+      if(lidar.fromDialog) {
+        if(lidar.loading)lidar.loader?.abort();
+        lidar.fromDialog=false;
+        lidar.loading=false;
+        lidar.error=null;
+        if(lidar.active && lidar.cloud)this.owner.notify();
       }
     };
     $("layers-btn").onclick=()=>this.open();
@@ -94,6 +99,7 @@ export class Sources {
       }
       $("data-dialog").close();
       s.controls();s.request();s.invalidate(true);
+      $("map-view").scrollIntoView({block:"nearest"});
     };
     $("file-inputs").inert=true;
     message("Reading spatial reference and preparing the map…");

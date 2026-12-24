@@ -1,7 +1,8 @@
 import {heightAt, position, spacing, GRID} from "./survey.js";
 
 export const meters = m => Math.round(m).toLocaleString("en-US") + " m";
-export const distance = m => m >= 1000 ? (m/1000).toFixed(2) + " km" : meters(m);
+export const distance = m => m >= 1000 ? (m/1000).toFixed(2) + " km" :
+  m>0 && m<100 ? m.toFixed(2)+" m" : meters(m);
 
 // Integrate ground distance along the line as drawn, with a sample at
 // most one display pixel apart. A native sampler can request denser
@@ -12,7 +13,7 @@ export function sampleLine(grid, [ax,ay], [bx,by], native=null) {
   const samples = [];
   let length=0, ascent=0, descent=0, high=-Infinity, low=Infinity, missing=0;
   for (let i=0; i<=n; ++i) {
-    const x = ax+i*dx, y = ay+i*dy, z = native ? native.sample(x,y) : heightAt(grid,x,y);
+    const x = ax+i*dx, y = ay+i*dy, z = native ? native.sample(x,y) : grid ? heightAt(grid,x,y) : null;
     if (z === null)missing++;
     if (i) {
       const [east,south] = spacing(y-.5*dy);
@@ -26,7 +27,10 @@ export function sampleLine(grid, [ax,ay], [bx,by], native=null) {
     if(z!==null){high=Math.max(high,z);low=Math.min(low,z);}
     samples.push({x,y,z,d:length});
   }
-  return {samples,length,high,low,ascent,descent,missing};
+  // Initial direction of the drawn line, in the tangent plane at A.
+  const [east,south]=spacing(ay);
+  const bearing=length ? (Math.atan2(dx*east,-dy*south)*180/Math.PI+360)%360 : null;
+  return {samples,length,high,low,ascent,descent,missing,bearing};
 }
 
 export function csv(profile) {
@@ -49,8 +53,10 @@ export function features(profile, pin) {
   })];
   if (profile) {
     list.push(feature("LineString",profile.samples.map(p => position(p.x,p.y)),{
-      name:"A–B", length_m:profile.length, ascent_m:profile.missing?null:profile.ascent, missing_samples:profile.missing,
-      descent_m:profile.missing?null:profile.descent, max_elevation_m:profile.high, vertical_datum:GRID.unit, source:GRID.name || "USGS 3DEP",
+      name:"A–B", length_m:profile.length, initial_bearing_deg:profile.bearing,
+      ascent_m:profile.missing?null:profile.ascent, missing_samples:profile.missing,
+      descent_m:profile.missing?null:profile.descent, max_elevation_m:Number.isFinite(profile.high)?profile.high:null,
+      vertical_datum:GRID.unit, source:GRID.name || "USGS 3DEP",
     }));
   }
   return JSON.stringify({type:"FeatureCollection",features:list},null,2);

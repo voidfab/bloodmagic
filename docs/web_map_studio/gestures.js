@@ -98,6 +98,7 @@ export function mapGestures(s, canvas) {
       case "ArrowUp":v.pan(0,n);break;
       case "ArrowDown":v.pan(0,-n);break;
       case "Home":v.home(true);break;
+      case "p":case "P":if(!e.metaKey && !e.ctrlKey && !e.altKey)s.points.open();else return;break;
       case "Enter":s.choose(v.bound(v.x,v.y));break;
       default:return;
     }
