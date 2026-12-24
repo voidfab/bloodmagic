@@ -57,6 +57,9 @@
     { name: "bm_calendar_gantt", cat: "Data & Canvas", pure: false, verify: true, wasmKb: null, studio: null, desc: "Resource scheduler and Gantt dependency planner with FS/SS CPM slack (2.14 us) and TZif v3 DST snapping.", code: "let cpm = gantt.solve_cpm()\nlet hits = gantt.scan_conflicts()" },
     { name: "bm_chart_3d_geo", cat: "Data & Canvas", pure: false, verify: true, wasmKb: null, studio: null, desc: "Data-viz v2 over math, Oklab/P3 color and kmeans: axial hexbin, 3D orbit projection and choropleth ramps.", code: "let bins = bm_chart_3d_geo.hexbin_points(pts, radius)\nlet proj = cam.project(p3)" },
     { name: "bm_scene3d_gltf", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "Ready-asset glTF 2.0/GLB viewer core with OpenPBR materials, animation clips and ray-AABB pick (364 ns).", code: "scene.update_world_transforms(t_s)\nlet hit = scene.pick_ray(ray)" },
+    { name: "bm_map_tiles", cat: "Data & Canvas", pure: true, verify: true, wasmKb: 31.0, studio: "web_map_studio", desc: "PMTiles v3 Hilbert-curve tile index, 4 projections (incl. OrthographicGlobe), quadtree LOD and LRU TileCache.", code: "let id = bm_map_tiles.xy_to_hilbert(z, x, y)\nlet p = proj.forward(geo)" },
+    { name: "bm_map_topo", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "Topographic DEM, Horn 3x3 normals, Sobel slope/aspect, Laplacian AO, Swiss hillshade, contours and satellite/SAR.", code: "let n = field.normal_at(x, y, z_factor)\nlet segs = field.contours(interval)" },
+    { name: "bm_map_galaxy", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "100K-star SoA+SIMD spiral galaxy, nebulae, Voronoi sectors, DiGraph A* hyperlanes and MSL_MAP_GALAXY_LIB.", code: "let proj = project_stars_simd(cat, cam)\nlet route = net.route_astar(src, dst)" },
 
     { name: "bm_chrome", cat: "Layout & Chrome", pure: false, verify: false, wasmKb: 22.1, studio: null, desc: "Window chrome, dockable tab strips, status bars and Cmd+K boundary-aware fuzzy command palette.", code: "let hits = pg_fuzzy_search(query_len)" },
     { name: "bm_dock", cat: "Layout & Chrome", pure: true, verify: true, wasmKb: 18.5, studio: "web_dock_studio", desc: "Binary split-tree docking window manager, tab-strip drag/drop and pane zoom.", code: "let dt = bm_dock.DockTree.new()\nlet _ = dt.dock_tab(tab_id, target, bm_dock.DropZone.Right)" },
@@ -111,6 +114,7 @@
     { slug: "web_kinetic_board", title: "Kinetic Board", pkg: "bm_splitflap", desc: "144-drum Solari split-flap, VFD and Nixie showcase." },
     { slug: "web_lidar_scan", title: "LIDAR Scan", pkg: "bm_lidar", desc: "Spatial point-cloud and depth scan showcase." },
     { slug: "web_magic_page", title: "Magic Page", pkg: "bm_magic_motion", desc: "4-page kinetic console: ARM wavefront, Swarm, Meridian Island & HALFTONE FanDial." },
+    { slug: "web_map_studio", title: "Map Atlas Studio", pkg: "bm_map_tiles", desc: "5-domain cartographic engine: Topo/Contours, Normal/Relief, Satellite/NDVI/SAR, 3D Globe/PMTiles & Spiral Galaxy A*." },
     { slug: "web_markdown_studio", title: "Markdown Studio", pkg: "bm_markdown", desc: "Streaming CommonMark/GFM rich-document engine." },
     { slug: "web_nodegraph_studio", title: "NodeGraph Studio", pkg: "bm_nodegraph", desc: "Bezier DAG graph with magnetic port snapping." },
     { slug: "web_optics_glass", title: "Optics Glass", pkg: "bm_optics", desc: "WGSL liquid glass refraction and Fresnel dispersion." },

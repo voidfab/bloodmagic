@@ -563,6 +563,21 @@ peer_b.apply_delta(delta); // SEC-convergent`
     code: `// web_magic_page — zero-import Magic Page engine
 magic_toggle_arm();         // circular plain <-> lit wavefront
 magic_set_look(2);          // LIT | BONE | HALFTONE | CRT | ASCII`
+  },
+  {
+    cmdId: 14,
+    name: "Map Atlas Studio",
+    primitive: "libs/maps/* (3 crates)",
+    wasmSize: "31.0 KB",
+    wasmBytes: "31,753 B",
+    gpuMs: "1.87 ms",
+    wgslLines: "Topo + Normal + Satellite + Globe + 100K Galaxy",
+    href: "./web_map_studio/",
+    tagline: "5-domain cartographic engine: Oklab Topo/Contours, Horn-Sobel Normal/Relief, Multispectral Satellite/NDVI/TIR/SAR, Orthographic 3D Globe + PMTiles Hilbert Quadtree & Spiral Galaxy A*.",
+    guarantees: "caps: [] · 0 WASM imports · 59 exports · 1.87 ms Metal",
+    code: `// web_map_studio — zero-import multi-domain atlas engine
+set_mode(4);                // 0:TOPO 1:NORMAL 2:SAT 3:GLOBE 4:GALAXY
+compute_hyperlane_route(2, 17);`
   }
 ];
 
