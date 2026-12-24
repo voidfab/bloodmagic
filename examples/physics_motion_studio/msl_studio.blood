@@ -1,0 +1,859 @@
+namespace physics_motion_studio
+
+pub const MSL_XPBD_STUDIO: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct XpbdUniforms {
+    uint vp_w;
+    uint vp_h;
+    uint tri_count;
+    uint cap_count;
+    float cam_yaw;
+    float cam_pitch;
+    float cam_dist;
+    float time_s;
+    float4 sphere0; // xyz, radius
+    float4 target_pt; // xyz, floor_y
+    float4 wind_vec; // xyz, pad
+};
+
+struct XpbdTri {
+    float4 p0; // xyz, u0
+    float4 p1; // xyz, u1
+    float4 p2; // xyz, u2
+    float4 n0; // xyz, v0
+    float4 n1; // xyz, v1
+    float4 n2; // xyz, v2
+    float4 col; // rgb, mat_kind (0=cloth, 1=ico)
+    float4 meta; // double_sided, emissive, rough, pad
+};
+
+struct XpbdCap {
+    float4 a; // xyz, r
+    float4 b; // xyz, glow
+    float4 col; // rgb, pad
+};
+
+static inline float3 xp_cam_pos(constant XpbdUniforms& u, float3 tgt) {
+    float cy = cos(u.cam_yaw), sy = sin(u.cam_yaw);
+    float cp = cos(u.cam_pitch), sp = sin(u.cam_pitch);
+    return tgt + float3(sy * cp, sp, cy * cp) * u.cam_dist;
+}
+
+static inline float3 xp_project(float3 wp, constant XpbdUniforms& u, float3 ro, float3 fwd, float3 right, float3 up) {
+    float3 rel = wp - ro;
+    float z = dot(rel, fwd);
+    if (z <= 0.12f) return float3(-1.0f, -1.0f, -1.0f);
+    float aspect = float(u.vp_w) / float(u.vp_h);
+    float focal = 1.82f;
+    float sx = (dot(rel, right) * focal / (z * aspect) * 0.5f + 0.5f) * float(u.vp_w);
+    float sy = (0.5f - dot(rel, up) * focal / z * 0.5f) * float(u.vp_h);
+    return float3(sx, sy, z);
+}
+
+static inline uint xp_pack_z_id(float z, uint id) {
+    float zn = clamp((z - 0.12f) / 18.0f, 0.0f, 1.0f);
+    uint qz = min(uint(zn * 16383.0f), 16383u);
+    return (qz << 18u) | (id & 0x3FFFFu);
+}
+
+static inline float xp_edge(float2 a, float2 b, float2 c) {
+    return (c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x);
+}
+
+kernel void pms_xpbd_clear(
+    constant XpbdUniforms& u [[buffer(0)]],
+    device uint* zbuf [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.vp_w || gid.y >= u.vp_h) return;
+    zbuf[gid.y * u.vp_w + gid.x] = 0xFFFFFFFFu;
+}
+
+kernel void pms_xpbd_raster_tris(
+    constant XpbdUniforms& u [[buffer(0)]],
+    device const XpbdTri* tris [[buffer(1)]],
+    device atomic_uint* zbuf [[buffer(2)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid >= u.tri_count) return;
+    XpbdTri tr = tris[tid];
+    float3 tgt = float3(0.08f, 0.92f, 0.0f);
+    float3 ro = xp_cam_pos(u, tgt);
+    float3 fwd = normalize(tgt - ro);
+    float3 right = normalize(cross(fwd, float3(0.0f, 1.0f, 0.0f)));
+    float3 up = cross(right, fwd);
+
+    float3 s0 = xp_project(tr.p0.xyz, u, ro, fwd, right, up);
+    float3 s1 = xp_project(tr.p1.xyz, u, ro, fwd, right, up);
+    float3 s2 = xp_project(tr.p2.xyz, u, ro, fwd, right, up);
+    if (s0.z <= 0.0f || s1.z <= 0.0f || s2.z <= 0.0f) return;
+
+    float area = xp_edge(s0.xy, s1.xy, s2.xy);
+    if (abs(area) < 0.05f) return;
+    float inv_a = 1.0f / area;
+
+    int minx = max(int(floor(min(s0.x, min(s1.x, s2.x)))), 0);
+    int maxx = min(int(ceil(max(s0.x, max(s1.x, s2.x)))), int(u.vp_w - 1u));
+    int miny = max(int(floor(min(s0.y, min(s1.y, s2.y)))), 0);
+    int maxy = min(int(ceil(max(s0.y, max(s1.y, s2.y)))), int(u.vp_h - 1u));
+    if (maxx - minx > 320 || maxy - miny > 320) return;
+
+    for (int y = miny; y <= maxy; ++y) {
+        for (int x = minx; x <= maxx; ++x) {
+            float2 p = float2(float(x) + 0.5f, float(y) + 0.5f);
+            float w0 = xp_edge(s1.xy, s2.xy, p) * inv_a;
+            float w1 = xp_edge(s2.xy, s0.xy, p) * inv_a;
+            float w2 = 1.0f - w0 - w1;
+            if (w0 >= -0.002f && w1 >= -0.002f && w2 >= -0.002f) {
+                float z = w0 * s0.z + w1 * s1.z + w2 * s2.z;
+                uint pk = xp_pack_z_id(z, tid);
+                atomic_fetch_min_explicit(&zbuf[uint(y) * u.vp_w + uint(x)], pk, memory_order_relaxed);
+            }
+        }
+    }
+}
+
+static inline float xp_hit_sphere(float3 ro, float3 rd, float3 c, float r) {
+    float3 oc = ro - c;
+    float b = dot(oc, rd);
+    float h = b * b - (dot(oc, oc) - r * r);
+    if (h < 0.0f) return -1.0f;
+    float t = -b - sqrt(h);
+    return (t > 0.05f) ? t : -1.0f;
+}
+
+static inline float xp_hit_capsule(float3 ro, float3 rd, float3 pa, float3 pb, float r) {
+    float3 ba = pb - pa;
+    float3 oa = ro - pa;
+    float baba = dot(ba, ba);
+    if (baba < 1e-6f) return xp_hit_sphere(ro, rd, pa, r);
+    float bard = dot(ba, rd);
+    float baoa = dot(ba, oa);
+    float rdoa = dot(rd, oa);
+    float oaoa = dot(oa, oa);
+    float a = baba - bard * bard;
+    float b = baba * rdoa - baoa * bard;
+    float c = baba * oaoa - baoa * baoa - r * r * baba;
+    float h = b * b - a * c;
+    if (h >= 0.0f && a > 1e-6f) {
+        float t = (-b - sqrt(h)) / a;
+        float y = baoa + t * bard;
+        if (y > 0.0f && y < baba && t > 0.05f) return t;
+    }
+    float t0 = xp_hit_sphere(ro, rd, pa, r);
+    float t1 = xp_hit_sphere(ro, rd, pb, r);
+    if (t0 > 0.0f && (t1 < 0.0f || t0 < t1)) return t0;
+    return t1;
+}
+
+static inline float3 xp_capsule_normal(float3 hp, float3 pa, float3 pb) {
+    float3 ba = pb - pa;
+    float l2 = dot(ba, ba);
+    if (l2 < 1e-6f) return normalize(hp - pa);
+    float h = clamp(dot(hp - pa, ba) / l2, 0.0f, 1.0f);
+    return normalize(hp - (pa + ba * h));
+}
+
+static inline float3 xp_sky(float3 rd) {
+    float h = clamp(rd.y * 0.5f + 0.5f, 0.0f, 1.0f);
+    float3 c = mix(float3(0.008f, 0.015f, 0.028f), float3(0.018f, 0.036f, 0.062f), pow(h, 0.78f));
+    float hor = exp(-abs(rd.y + 0.03f) * 14.0f);
+    c += float3(0.035f, 0.115f, 0.165f) * hor * 0.75f;
+    float glow = pow(max(dot(rd, normalize(float3(0.45f, 0.55f, 0.70f))), 0.0f), 28.0f);
+    c += float3(0.06f, 0.18f, 0.26f) * glow * 0.45f;
+    return c;
+}
+
+kernel void pms_xpbd_shade(
+    constant XpbdUniforms& u [[buffer(0)]],
+    device const XpbdTri* tris [[buffer(1)]],
+    device const XpbdCap* caps [[buffer(2)]],
+    device const uint* zbuf [[buffer(3)]],
+    device float4* out_rgba [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.vp_w || gid.y >= u.vp_h) return;
+    float3 tgt = float3(0.08f, 0.92f, 0.0f);
+    float3 ro = xp_cam_pos(u, tgt);
+    float3 fwd = normalize(tgt - ro);
+    float3 right = normalize(cross(fwd, float3(0.0f, 1.0f, 0.0f)));
+    float3 up = cross(right, fwd);
+    float aspect = float(u.vp_w) / float(u.vp_h);
+    float2 ndc = float2(
+        ((float(gid.x) + 0.5f) / float(u.vp_w) * 2.0f - 1.0f) * aspect,
+        1.0f - (float(gid.y) + 0.5f) / float(u.vp_h) * 2.0f
+    );
+    float focal = 1.82f;
+    float3 rd = normalize(fwd * focal + right * ndc.x + up * ndc.y);
+
+    float3 l_key = normalize(float3(0.58f, 0.74f, 0.48f));
+    float3 l_fill = normalize(float3(-0.72f, 0.35f, -0.35f));
+    float3 l_rim = normalize(float3(-0.22f, 0.42f, -0.88f));
+    float3 v = -rd;
+    float floor_y = u.target_pt.w;
+
+    float3 col = xp_sky(rd);
+    float best_t = 1e6f;
+
+    // Perspective Dark Aero floor plane
+    if (rd.y < -0.002f) {
+        float tf = (floor_y - ro.y) / rd.y;
+        if (tf > 0.05f && tf < best_t) {
+            best_t = tf;
+            float3 hp = ro + rd * tf;
+            float r = length(hp.xz);
+            float gx = smoothstep(0.024f, 0.0f, abs(fract(hp.x * 1.5f) - 0.5f));
+            float gz = smoothstep(0.024f, 0.0f, abs(fract(hp.z * 1.5f) - 0.5f));
+            float rings = smoothstep(0.028f, 0.0f, abs(fract(r * 0.75f) - 0.5f)) * exp(-r * 0.24f);
+            // Soft contact shadows under cloth sphere and companion icosahedron
+            float sd0 = length(hp.xz - u.sphere0.xz);
+            float sh0 = mix(0.28f, 1.0f, smoothstep(u.sphere0.w * 0.35f, u.sphere0.w * 1.85f, sd0));
+            float sd1 = length(hp.xz - u.target_pt.xz);
+            float sh1 = mix(0.32f, 1.0f, smoothstep(0.18f, 0.95f, sd1));
+            float sd_cloth = length((hp.xz - float2(-0.15f, 0.08f)) / float2(1.45f, 1.05f));
+            float sh_c = mix(0.55f, 1.0f, smoothstep(0.2f, 1.25f, sd_cloth));
+            float sh = min(sh0, min(sh1, sh_c));
+            float3 fc = float3(0.006f, 0.011f, 0.021f) * sh
+                + float3(0.032f, 0.118f, 0.165f) * max(gx, gz) * 0.50f * exp(-r * 0.20f)
+                + float3(0.055f, 0.215f, 0.285f) * rings * 0.48f;
+            col = mix(col, fc, exp(-tf * 0.11f));
+        }
+    }
+
+    // Ray-traced collider sphere (smoked glass + refractive cyan rim)
+    float ts = xp_hit_sphere(ro, rd, u.sphere0.xyz, u.sphere0.w);
+    if (ts > 0.0f && ts < best_t) {
+        best_t = ts;
+        float3 hp = ro + rd * ts;
+        float3 n = normalize(hp - u.sphere0.xyz);
+        float ndl = max(dot(n, l_key), 0.0f);
+        float ndv = max(dot(n, v), 0.0f);
+        float fres = pow(1.0f - ndv, 3.0f);
+        float3 h = normalize(l_key + v);
+        float spec = pow(max(dot(n, h), 0.0f), 64.0f);
+        float3 refl = xp_sky(reflect(-v, n));
+        col = float3(0.018f, 0.042f, 0.072f) * (0.28f + 0.72f * ndl)
+            + refl * (0.35f + 0.55f * fres)
+            + float3(0.32f, 0.72f, 0.85f) * (fres * 0.65f + spec * 1.15f);
+    }
+
+    // Ray-traced capsules (rope segments + pin stand + pin beacons)
+    for (uint ci = 0u; ci < u.cap_count; ++ci) {
+        XpbdCap cp = caps[ci];
+        float tc = xp_hit_capsule(ro, rd, cp.a.xyz, cp.b.xyz, cp.a.w);
+        if (tc > 0.0f && tc < best_t) {
+            best_t = tc;
+            float3 hp = ro + rd * tc;
+            float3 n = xp_capsule_normal(hp, cp.a.xyz, cp.b.xyz);
+            float ndl = max(dot(n, l_key), 0.0f);
+            float ndv = max(dot(n, v), 0.0f);
+            float fres = pow(1.0f - ndv, 2.5f);
+            float3 h = normalize(l_key + v);
+            float spec = pow(max(dot(n, h), 0.0f), 36.0f);
+            col = cp.col.rgb * (0.18f + 0.85f * ndl)
+                + float3(0.32f, 0.70f, 0.82f) * (spec * 0.55f + fres * 0.35f)
+                + cp.col.rgb * cp.b.w;
+        }
+    }
+
+    // Compare against GPU-rasterized XPBD cloth + soft icosahedron triangles
+    uint pk = zbuf[gid.y * u.vp_w + gid.x];
+    if (pk != 0xFFFFFFFFu) {
+        float tri_z = (float(pk >> 18u) / 16383.0f) * 18.0f + 0.12f;
+        float tri_t = tri_z / max(dot(rd, fwd), 0.01f);
+        if (tri_t < best_t) {
+            uint tid = pk & 0x3FFFFu;
+            if (tid < u.tri_count) {
+                XpbdTri tr = tris[tid];
+                float3 s0 = xp_project(tr.p0.xyz, u, ro, fwd, right, up);
+                float3 s1 = xp_project(tr.p1.xyz, u, ro, fwd, right, up);
+                float3 s2 = xp_project(tr.p2.xyz, u, ro, fwd, right, up);
+                float area = xp_edge(s0.xy, s1.xy, s2.xy);
+                float2 p = float2(float(gid.x) + 0.5f, float(gid.y) + 0.5f);
+                float w0 = 0.333f, w1 = 0.333f, w2 = 0.334f;
+                if (abs(area) > 0.05f) {
+                    float inv_a = 1.0f / area;
+                    w0 = clamp(xp_edge(s1.xy, s2.xy, p) * inv_a, 0.0f, 1.0f);
+                    w1 = clamp(xp_edge(s2.xy, s0.xy, p) * inv_a, 0.0f, 1.0f);
+                    w2 = max(0.0f, 1.0f - w0 - w1);
+                }
+                float3 wp = tr.p0.xyz * w0 + tr.p1.xyz * w1 + tr.p2.xyz * w2;
+                float3 n = normalize(tr.n0.xyz * w0 + tr.n1.xyz * w1 + tr.n2.xyz * w2);
+                if (tr.meta.x > 0.5f && dot(n, v) < 0.0f) n = -n;
+
+                float ndl = max(dot(n, l_key), 0.0f);
+                float ndf = max(dot(n, l_fill), 0.0f);
+                float ndr = max(dot(n, l_rim), 0.0f);
+                float ndv = max(dot(n, v), 0.0f);
+                float fres = pow(1.0f - ndv, 3.0f);
+                float3 h = normalize(l_key + v);
+                float spec = pow(max(dot(n, h), 0.0f), tr.col.w > 0.5f ? 52.0f : 26.0f);
+
+                if (tr.col.w < 0.5f) {
+                    // Draped Dark Aero silk cloth with subtle UV weave & sheen
+                    float uv_u = tr.p0.w * w0 + tr.p1.w * w1 + tr.p2.w * w2;
+                    float uv_v = tr.n0.w * w0 + tr.n1.w * w1 + tr.n2.w * w2;
+                    float weave = 0.94f + 0.06f * sin(uv_u * 88.0f) * sin(uv_v * 68.0f);
+                    float seam_u = smoothstep(0.03f, 0.0f, abs(fract(uv_u * 8.0f) - 0.5f));
+                    float seam_v = smoothstep(0.03f, 0.0f, abs(fract(uv_v * 6.0f) - 0.5f));
+                    float wire = max(seam_u, seam_v) * 0.22f;
+                    float3 base = mix(float3(0.048f, 0.225f, 0.340f), float3(0.145f, 0.515f, 0.610f), clamp(uv_v * 0.85f + 0.15f * ndl, 0.0f, 1.0f)) * weave;
+                    // Back-edge subtle amber bounce
+                    float3 sss = float3(0.06f, 0.28f, 0.36f) * pow(max(dot(-l_key, v), 0.0f), 2.5f) * 0.38f;
+                    col = base * (0.18f + 0.82f * ndl + 0.28f * ndf)
+                        + float3(0.28f, 0.72f, 0.86f) * (fres * 0.68f + spec * 0.52f + ndr * 0.24f)
+                        + float3(0.62f, 0.44f, 0.20f) * max(dot(n, float3(0.0f, -1.0f, 0.0f)), 0.0f) * 0.12f
+                        + float3(0.45f, 0.84f, 0.96f) * wire * (0.35f + 0.65f * fres)
+                        + sss;
+                    float sphere_dist = length(wp - u.sphere0.xyz) - u.sphere0.w;
+                    float contact = 0.72f + 0.28f * smoothstep(0.0f, 0.22f, sphere_dist);
+                    col *= contact;
+                } else {
+                    // Faceted soft icosahedron crystal (amber + sea-glass rim)
+                    float3 fn = normalize(cross(tr.p1.xyz - tr.p0.xyz, tr.p2.xyz - tr.p0.xyz));
+                    if (dot(fn, v) < 0.0f) fn = -fn;
+                    float3 n_mix = normalize(mix(n, fn, 0.68f));
+                    float fndl = max(dot(n_mix, l_key), 0.0f);
+                    float fndv = max(dot(n_mix, v), 0.0f);
+                    float ffres = pow(1.0f - fndv, 2.6f);
+                    float3 fh = normalize(l_key + v);
+                    float fspec = pow(max(dot(n_mix, fh), 0.0f), 68.0f);
+                    float edge_b = min(w0, min(w1, w2));
+                    float facet_line = smoothstep(0.045f, 0.008f, edge_b);
+                    col = tr.col.rgb * (0.20f + 0.92f * fndl + 0.24f * ndf)
+                        + float3(0.95f, 0.76f, 0.46f) * fspec * 0.85f
+                        + float3(0.32f, 0.78f, 0.88f) * ffres * 0.58f
+                        + float3(0.95f, 0.78f, 0.48f) * facet_line * 0.42f;
+                }
+                col = mix(xp_sky(rd), col, exp(-tri_t * 0.05f));
+            }
+        }
+    }
+
+    // Subtle filmic curve + sRGB encode
+    col = col / (col + float3(0.85f));
+    col = pow(clamp(col * 1.38f, 0.0f, 1.0f), float3(1.0f / 2.2f));
+    out_rgba[gid.y * u.vp_w + gid.x] = float4(col, 1.0f);
+}
+"""
+
+pub const MSL_MOTION_VP: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct MotionVpUniforms {
+    uint vp_w;
+    uint vp_h;
+    float time_s;
+    float active_x;
+    float active_y;
+    float blend_w;
+    float energy;
+    float blend_val;
+};
+
+kernel void pms_motion_vp_render(
+    constant MotionVpUniforms& u [[buffer(0)]],
+    device float4* out_rgba [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.vp_w || gid.y >= u.vp_h) return;
+    float2 p = float2(float(gid.x) + 0.5f, float(gid.y) + 0.5f);
+    float2 uv = p / float2(float(u.vp_w), float(u.vp_h));
+    float3 bg = mix(float3(0.022f, 0.032f, 0.052f), float3(0.034f, 0.050f, 0.080f), uv.y);
+
+    // Subtle blueprint dot grid across node-graph stage
+    if (p.x >= 16.0f && p.x < 714.0f && p.y >= 38.0f && p.y < 436.0f) {
+        float gx = abs(fmod(p.x - 16.0f, 24.0f) - 12.0f);
+        float gy = abs(fmod(p.y - 38.0f, 24.0f) - 12.0f);
+        float dotg = smoothstep(1.3f, 0.3f, length(float2(gx, gy)));
+        bg = mix(bg, float3(0.24f, 0.50f, 0.62f), dotg * 0.14f);
+        // Active state ambient halo
+        float d_act = length(p - float2(u.active_x, u.active_y));
+        float pulse = 0.85f + 0.15f * sin(u.time_s * 3.8f);
+        bg += float3(0.11f, 0.38f, 0.48f) * exp(-d_act * 0.0082f) * 0.44f * pulse;
+        bg += float3(0.06f, 0.28f, 0.25f) * exp(-abs(d_act - 88.0f - 18.0f * u.blend_w) * 0.09f) * 0.10f;
+    }
+
+    // Blend-tree curve sub-panel subtle gradient backdrop (16..714, 452..716)
+    if (p.x >= 16.0f && p.x < 714.0f && p.y >= 452.0f && p.y < 716.0f) {
+        float fx = (p.x - 16.0f) / 698.0f;
+        float fy = (p.y - 452.0f) / 264.0f;
+        bg = mix(float3(0.018f, 0.028f, 0.046f), float3(0.026f, 0.042f, 0.068f), 1.0f - fy);
+        if (abs(fx - u.energy) < 0.004f) {
+            bg += float3(0.24f, 0.64f, 0.78f) * 0.22f;
+        }
+    }
+
+    // Right column backdrop (730..1052)
+    if (p.x >= 730.0f && p.x < 1052.0f && p.y >= 38.0f && p.y < 716.0f) {
+        bg = float3(0.021f, 0.032f, 0.052f);
+        float d_prev = length(p - float2(891.0f, 128.0f));
+        bg += float3(0.10f, 0.34f, 0.42f) * exp(-d_prev * 0.016f) * (0.20f + 0.35f * u.blend_val);
+    }
+
+    out_rgba[gid.y * u.vp_w + gid.x] = float4(bg, 1.0f);
+}
+"""
+
+pub const MSL_SPATIAL_VP: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct SpatialVpUniforms {
+    uint vp_w;
+    uint vp_h;
+    float time_s;
+    float src_x; // room meters [-4, 4]
+    float src_y; // room meters [0, 3.2]
+    float src_z; // room meters [-5, 5]
+    float azimuth_rad;
+    float occlusion;
+    float gain_l;
+    float gain_r;
+    float itd_ms;
+    float doppler;
+    float cutoff_hz;
+    float room_w;
+    float room_d;
+    float room_h;
+};
+
+kernel void pms_spatial_vp_render(
+    constant SpatialVpUniforms& u [[buffer(0)]],
+    device float4* out_rgba [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.vp_w || gid.y >= u.vp_h) return;
+    float2 p = float2(float(gid.x) + 0.5f, float(gid.y) + 0.5f);
+    float3 bg = mix(float3(0.020f, 0.030f, 0.050f), float3(0.030f, 0.045f, 0.072f), p.y / float(u.vp_h));
+
+    // Top-down shoebox room acoustic radar (16..616, 40..500)
+    if (p.x >= 16.0f && p.x < 616.0f && p.y >= 40.0f && p.y < 500.0f) {
+        float2 c = float2(316.0f, 270.0f);
+        float rx = (p.x - c.x) / 54.0f; // meters
+        float rz = (p.y - c.y) / 40.0f; // meters
+        bg = float3(0.015f, 0.024f, 0.042f);
+        if (abs(rx) <= u.room_w * 0.5f && abs(rz) <= u.room_d * 0.5f) {
+            float d_m = length(float2(rx, rz));
+            float ring = smoothstep(0.06f, 0.0f, abs(fract(d_m) - 0.5f));
+            float cross_g = max(
+                smoothstep(0.04f, 0.0f, abs(fract(rx) - 0.5f)),
+                smoothstep(0.04f, 0.0f, abs(fract(rz) - 0.5f))
+            );
+            bg = float3(0.018f, 0.032f, 0.054f)
+                + float3(0.08f, 0.25f, 0.34f) * cross_g * 0.22f
+                + float3(0.14f, 0.44f, 0.54f) * ring * 0.32f * exp(-d_m * 0.14f);
+
+            // Acoustic wavefronts expanding from source
+            float ds = length(float2(rx - u.src_x, rz - u.src_z));
+            float wave = pow(max(0.0f, sin(ds * 4.5f - u.time_s * 6.5f)), 8.0f) * exp(-ds * 0.38f);
+            bg += float3(0.28f, 0.72f, 0.84f) * wave * 0.30f;
+
+            // Warm source beacon glow
+            bg += float3(0.88f, 0.62f, 0.26f) * exp(-ds * 2.1f) * 0.65f;
+
+            // Subtle listener forward listening cone
+            if (rz < 0.0f && abs(rx) < abs(rz) * 0.68f) {
+                float cone = exp(-d_m * 0.32f);
+                bg += float3(0.16f, 0.48f, 0.44f) * cone * 0.22f;
+            }
+            // Radar sweep line
+            float sweep_a = u.time_s * 1.4f;
+            float2 sd = float2(sin(sweep_a), -cos(sweep_a));
+            float ang_d = dot(normalize(float2(rx, rz) + float2(1e-4f)), sd);
+            float perp = dot(float2(rx, rz), float2(-sd.y, sd.x));
+            if (ang_d > 0.0f && abs(perp) < 0.12f) {
+                bg += float3(0.24f, 0.72f, 0.66f) * exp(-d_m * 0.22f) * 0.18f;
+            }
+        }
+    }
+
+    // Elevation profile backdrop (634..1052, 40..278)
+    if (p.x >= 634.0f && p.x < 1052.0f && p.y >= 40.0f && p.y < 278.0f) {
+        bg = float3(0.017f, 0.027f, 0.046f);
+        float sx = 843.0f + (u.src_z / (u.room_d * 0.5f)) * 155.0f;
+        float sy = 232.0f - (u.src_y / u.room_h) * 148.0f;
+        float d = length(p - float2(sx, sy));
+        bg += float3(0.84f, 0.58f, 0.24f) * exp(-d * 0.045f) * 0.48f;
+    }
+
+    // Lower panels backdrop
+    if ((p.x >= 634.0f && p.x < 1052.0f && p.y >= 294.0f && p.y < 500.0f) ||
+        (p.x >= 16.0f && p.x < 1052.0f && p.y >= 518.0f && p.y < 716.0f)) {
+        bg = float3(0.016f, 0.025f, 0.043f);
+    }
+
+    out_rgba[gid.y * u.vp_w + gid.x] = float4(bg, 1.0f);
+}
+"""
+
+pub const MSL_REACTION_UPSAMPLE: str = """
+struct RxViewUniforms {
+    uint vp_w;
+    uint vp_h;
+    uint rx_w;
+    uint rx_h;
+    float time_s;
+    float vignette;
+    float palette_id;
+    float pad;
+};
+
+static inline float3 rx_srgb_unpack(uchar4 c) {
+    return float3(float(c.x), float(c.y), float(c.z)) * (1.0f / 255.0f);
+}
+
+kernel void pms_reaction_upsample(
+    constant RxViewUniforms& u [[buffer(0)]],
+    device const uchar4* rx_rgba [[buffer(1)]],
+    device float4* out_rgba [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.vp_w || gid.y >= u.vp_h) return;
+    float fu = (float(gid.x) + 0.5f) / float(u.vp_w);
+    float fv = (float(gid.y) + 0.5f) / float(u.vp_h);
+
+    float gx = fu * float(u.rx_w) - 0.5f;
+    float gy = fv * float(u.rx_h) - 0.5f;
+    int x0 = int(floor(gx));
+    int y0 = int(floor(gy));
+    float tx = gx - float(x0);
+    float ty = gy - float(y0);
+    int w = int(u.rx_w);
+    int h = int(u.rx_h);
+    int ix0 = ((x0 % w) + w) % w;
+    int ix1 = (ix0 + 1) % w;
+    int iy0 = ((y0 % h) + h) % h;
+    int iy1 = (iy0 + 1) % h;
+
+    float3 c00 = rx_srgb_unpack(rx_rgba[uint(iy0) * u.rx_w + uint(ix0)]);
+    float3 c10 = rx_srgb_unpack(rx_rgba[uint(iy0) * u.rx_w + uint(ix1)]);
+    float3 c01 = rx_srgb_unpack(rx_rgba[uint(iy1) * u.rx_w + uint(ix0)]);
+    float3 c11 = rx_srgb_unpack(rx_rgba[uint(iy1) * u.rx_w + uint(ix1)]);
+    float3 col = mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+
+    // Subtle organic luminance edge highlight + Dark Aero glass vignette
+    float3 cr = rx_srgb_unpack(rx_rgba[uint(iy0) * u.rx_w + uint(ix1)]);
+    float3 cd = rx_srgb_unpack(rx_rgba[uint(iy1) * u.rx_w + uint(ix0)]);
+    float grad = length(cr - c00) + length(cd - c00);
+    float3 rim_c = (u.palette_id < 0.5f) ? float3(0.28f, 0.76f, 0.90f) : float3(0.32f, 0.92f, 0.68f);
+    col += rim_c * clamp(grad * 0.28f, 0.0f, 0.16f);
+
+    float2 d = (float2(fu, fv) - 0.5f) * float2(1.9f, 1.9f);
+    float vig = 1.0f - u.vignette * clamp(dot(d, d) * 0.34f, 0.0f, 0.55f);
+    col *= vig;
+
+    // Subtle hairline calibration grid
+    float fx_g = abs(fract(fu * 12.0f) - 0.5f);
+    float fy_g = abs(fract(fv * 8.0f) - 0.5f);
+    float grid_l = max(smoothstep(0.008f, 0.0f, fx_g), smoothstep(0.008f, 0.0f, fy_g));
+    col = mix(col, float3(0.36f, 0.72f, 0.84f), grid_l * 0.045f);
+
+    out_rgba[gid.y * u.vp_w + gid.x] = float4(clamp(col, 0.0f, 1.0f), 1.0f);
+}
+"""
+
+pub const MSL_COMPOSE_STUDIO: str = """
+struct StudioUniforms {
+    uint px_w;
+    uint px_h;
+    uint mode_id;
+    float time_s;
+    uint rect_count;
+    uint line_count;
+    uint dot_count;
+    uint _pad0;
+    uint vp_w;
+    uint vp_h;
+    uint _pad1;
+    uint _pad2;
+    float4 transition;
+    float4 vp_rect;
+    float4 bg_color;
+    float4 grid_color;
+};
+
+struct RectCmd {
+    float x;
+    float y;
+    float w;
+    float h;
+    float rad;
+    float bord_w;
+    uint fill_rgba;
+    uint bord_rgba;
+    uint flags;
+    uint _pad;
+};
+
+struct LineCmd {
+    float x0;
+    float y0;
+    float x1;
+    float y1;
+    float width;
+    uint rgba;
+    uint flags;
+    uint _pad;
+};
+
+struct DotCmd {
+    float x;
+    float y;
+    float r;
+    float glow;
+    uint rgba;
+    uint flags;
+};
+
+#define PMS_TILE_RECT_CAP 96u
+#define PMS_TILE_LINE_CAP 256u
+#define PMS_TILE_DOT_CAP  96u
+
+static inline float4 pms_unpack(uint v) {
+    return float4(
+        float(v & 255u) * (1.0f / 255.0f),
+        float((v >> 8u) & 255u) * (1.0f / 255.0f),
+        float((v >> 16u) & 255u) * (1.0f / 255.0f),
+        float((v >> 24u) & 255u) * (1.0f / 255.0f)
+    );
+}
+
+static inline float3 pms_over(float3 dst, float3 src, float a) {
+    return mix(dst, src, clamp(a, 0.0f, 1.0f));
+}
+
+static inline float pms_sd_rbox(float2 p, float4 r, float rad) {
+    float2 c = r.xy + r.zw * 0.5f;
+    float2 b = max(r.zw * 0.5f - float2(rad), float2(0.0f));
+    float2 q = abs(p - c) - b;
+    return length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - rad;
+}
+
+static inline float pms_sd_seg(float2 p, float2 a, float2 b) {
+    float2 pa = p - a;
+    float2 ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-4f), 0.0f, 1.0f);
+    return length(pa - ba * h);
+}
+
+static inline float3 pms_apply_rect(float3 col, float2 p, RectCmd rc, float aa) {
+    float4 box = float4(rc.x, rc.y, rc.w, rc.h);
+    float d = pms_sd_rbox(p, box, rc.rad);
+    float4 fill = pms_unpack(rc.fill_rgba);
+    float4 bord = pms_unpack(rc.bord_rgba);
+    if ((rc.flags & 1u) != 0u && d > -2.0f && d < 22.0f) {
+        col = pms_over(col, float3(0.008f, 0.012f, 0.022f), exp(-max(d, 0.0f) * 0.18f) * 0.36f);
+    }
+    if ((rc.flags & 4u) != 0u && d > -1.0f && d < 16.0f) {
+        col = pms_over(col, bord.rgb, exp(-max(d, 0.0f) * 0.30f) * 0.24f);
+    }
+    if (d < aa + 1.0f && fill.a > 0.002f) {
+        float fm = smoothstep(aa, -aa, d);
+        col = pms_over(col, fill.rgb, fill.a * fm);
+    }
+    if (rc.bord_w > 0.01f && bord.a > 0.002f && abs(d) < rc.bord_w + aa + 1.0f) {
+        float bm = smoothstep(aa, -aa, abs(d) - rc.bord_w * 0.5f);
+        if ((rc.flags & 2u) != 0u) {
+            float perim = (abs(p.y - rc.y) < 3.0f || abs(p.y - (rc.y + rc.h)) < 3.0f) ? p.x : p.y;
+            if (fmod(abs(perim), 10.0f) >= 5.5f) bm = 0.0f;
+        }
+        col = pms_over(col, bord.rgb, bord.a * bm);
+    }
+    // Dark Aero / Frutiger Deep: 1px refractive top-edge specular hairline (flags & 16)
+    if ((rc.flags & 16u) != 0u && p.x >= rc.x + rc.rad && p.x <= rc.x + rc.w - rc.rad) {
+        float dy = abs(p.y - (rc.y + 1.0f));
+        if (dy < 0.75f) {
+            float edge_fade = smoothstep(0.0f, 36.0f, p.x - rc.x) * smoothstep(0.0f, 36.0f, (rc.x + rc.w) - p.x);
+            col = pms_over(col, float3(0.549f, 0.804f, 0.882f), 0.16f * edge_fade * (1.0f - dy));
+        }
+    }
+    return col;
+}
+
+static inline float3 pms_apply_line(float3 col, float2 p, LineCmd ln, float aa) {
+    float2 a = float2(ln.x0, ln.y0);
+    float2 b = float2(ln.x1, ln.y1);
+    float d = pms_sd_seg(p, a, b) - ln.width * 0.5f;
+    float4 c = pms_unpack(ln.rgba);
+    if ((ln.flags & 8u) != 0u && d > -1.0f && d < 8.0f) {
+        col = pms_over(col, c.rgb, exp(-max(d, 0.0f) * 0.54f) * c.a * 0.32f);
+    }
+    if (d < aa + 1.0f) {
+        float m = smoothstep(aa, -aa, d);
+        if ((ln.flags & 1u) != 0u) {
+            float2 dir = b - a;
+            float len = max(length(dir), 1e-4f);
+            float t = dot(p - a, dir / len);
+            if (fmod(abs(t), 10.0f) >= 5.2f) m = 0.0f;
+        }
+        col = pms_over(col, c.rgb, c.a * m);
+    }
+    return col;
+}
+
+static inline float3 pms_apply_dot(float3 col, float2 p, DotCmd dt, float aa) {
+    float d = length(p - float2(dt.x, dt.y)) - dt.r;
+    float4 c = pms_unpack(dt.rgba);
+    if (dt.glow > 0.01f && d < dt.r * 2.5f + 8.0f) {
+        col = pms_over(col, c.rgb, exp(-max(d, 0.0f) / max(dt.glow, 0.5f)) * c.a * 0.36f);
+    }
+    if ((dt.flags & 2u) != 0u) {
+        float rd = abs(d) - 1.1f;
+        if (rd < aa + 1.0f) col = pms_over(col, c.rgb, c.a * smoothstep(aa, -aa, rd));
+    } else if (d < aa + 1.0f) {
+        col = pms_over(col, c.rgb, c.a * smoothstep(aa, -aa, d));
+    }
+    return col;
+}
+
+kernel void pms_compose(
+    constant StudioUniforms& u [[buffer(0)]],
+    device const RectCmd* rects [[buffer(1)]],
+    device const LineCmd* lines [[buffer(2)]],
+    device const DotCmd* dots [[buffer(3)]],
+    device const float4* xpbd_rgba [[buffer(4)]],
+    device const float4* motion_rgba [[buffer(5)]],
+    device const float4* spatial_rgba [[buffer(6)]],
+    device const float4* reaction_rgba [[buffer(7)]],
+    device uchar4* out_bgra [[buffer(8)]],
+    constant BmtgParams& tp [[buffer(9)]],
+    device const uchar* atlas [[buffer(10)]],
+    device const BmtgGlyphQuad* quads [[buffer(11)]],
+    device const uint* tile_counts [[buffer(12)]],
+    device const uint* tile_indices [[buffer(13)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    threadgroup uint t_rects[PMS_TILE_RECT_CAP];
+    threadgroup uint t_lines[PMS_TILE_LINE_CAP];
+    threadgroup uint t_dots[PMS_TILE_DOT_CAP];
+    threadgroup uint t_rcnt;
+    threadgroup uint t_lcnt;
+    threadgroup uint t_dcnt;
+
+    float tx0 = float(tgid.x * 16u);
+    float ty0 = float(tgid.y * 16u);
+    float tx1 = tx0 + 16.0f;
+    float ty1 = ty0 + 16.0f;
+    uint lidx = tid.y * 16u + tid.x;
+    if (lidx == 0u) { t_rcnt = 0u; t_lcnt = 0u; t_dcnt = 0u; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = lidx; i < u.rect_count; i += 256u) {
+        RectCmd rc = rects[i];
+        float pad = ((rc.flags & 1u) != 0u) ? 24.0f : 16.0f;
+        if (rc.x + rc.w + pad >= tx0 && rc.x - pad <= tx1 &&
+            rc.y + rc.h + pad >= ty0 && rc.y - pad <= ty1) {
+            uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_rcnt, 1u, memory_order_relaxed);
+            if (slot < PMS_TILE_RECT_CAP) t_rects[slot] = i;
+        }
+    }
+    for (uint i = lidx; i < u.line_count; i += 256u) {
+        LineCmd ln = lines[i];
+        float pad = ln.width + (((ln.flags & 8u) != 0u) ? 9.0f : 4.0f);
+        if (max(ln.x0, ln.x1) + pad >= tx0 && min(ln.x0, ln.x1) - pad <= tx1 &&
+            max(ln.y0, ln.y1) + pad >= ty0 && min(ln.y0, ln.y1) - pad <= ty1) {
+            uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_lcnt, 1u, memory_order_relaxed);
+            if (slot < PMS_TILE_LINE_CAP) t_lines[slot] = i;
+        }
+    }
+    for (uint i = lidx; i < u.dot_count; i += 256u) {
+        DotCmd dt = dots[i];
+        float pad = dt.r + dt.glow * 2.5f + 8.0f;
+        if (dt.x + pad >= tx0 && dt.x - pad <= tx1 &&
+            dt.y + pad >= ty0 && dt.y - pad <= ty1) {
+            uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_dcnt, 1u, memory_order_relaxed);
+            if (slot < PMS_TILE_DOT_CAP) t_dots[slot] = i;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid.x >= u.px_w || gid.y >= u.px_h) return;
+
+    uint rcnt = min(t_rcnt, PMS_TILE_RECT_CAP);
+    uint lcnt = min(t_lcnt, PMS_TILE_LINE_CAP);
+    uint dcnt = min(t_dcnt, PMS_TILE_DOT_CAP);
+    if (lidx == 0u) {
+        for (uint a = 1u; a < rcnt; ++a) {
+            uint key = t_rects[a]; uint b = a;
+            while (b > 0u && t_rects[b - 1u] > key) { t_rects[b] = t_rects[b - 1u]; --b; }
+            t_rects[b] = key;
+        }
+        for (uint a = 1u; a < lcnt; ++a) {
+            uint key = t_lines[a]; uint b = a;
+            while (b > 0u && t_lines[b - 1u] > key) { t_lines[b] = t_lines[b - 1u]; --b; }
+            t_lines[b] = key;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float2 p = float2(float(gid.x) + 0.5f, float(gid.y) + 0.5f);
+    float aa = 0.78f;
+
+    float3 col = mix(float3(0.027f, 0.039f, 0.063f), float3(0.047f, 0.066f, 0.102f), p.y / float(u.px_h));
+    float d_mid = length(p - float2(580.0f, 360.0f));
+    col += float3(0.016f, 0.042f, 0.062f) * exp(-d_mid * 0.0022f);
+    float gx = abs(fmod(p.x + 28.0f, 28.0f) - 14.0f);
+    float gy = abs(fmod(p.y + 28.0f, 28.0f) - 14.0f);
+    col = pms_over(col, u.grid_color.rgb, smoothstep(1.0f, 0.2f, length(float2(gx, gy))) * u.grid_color.a);
+
+    for (uint i = 0u; i < rcnt; ++i) {
+        RectCmd rc = rects[t_rects[i]];
+        if ((rc.flags & 8u) == 0u) col = pms_apply_rect(col, p, rc, aa);
+    }
+
+    float4 vr = u.vp_rect;
+    if (p.x >= vr.x && p.x < vr.x + vr.z && p.y >= vr.y && p.y < vr.y + vr.w) {
+        uint px = min(uint(p.x - vr.x), u.vp_w - 1u);
+        uint py = min(uint(p.y - vr.y), u.vp_h - 1u);
+        uint vi = py * u.vp_w + px;
+        if (u.mode_id == 0u) col = xpbd_rgba[vi].rgb;
+        else if (u.mode_id == 1u) col = motion_rgba[vi].rgb;
+        else if (u.mode_id == 2u) col = spatial_rgba[vi].rgb;
+        else col = reaction_rgba[vi].rgb;
+    }
+
+    for (uint i = 0u; i < lcnt; ++i) {
+        LineCmd ln = lines[t_lines[i]];
+        if ((ln.flags & 4u) == 0u) col = pms_apply_line(col, p, ln, aa);
+    }
+    for (uint i = 0u; i < dcnt; ++i) {
+        DotCmd dt = dots[t_dots[i]];
+        if ((dt.flags & 1u) == 0u) col = pms_apply_dot(col, p, dt, aa);
+    }
+
+    col = bmtg_lin_to_srgb(bmtg_apply_tile_glyphs(
+        bmtg_srgb_to_lin(col), gid.x, gid.y, 0u, tp, atlas, quads, tile_counts, tile_indices
+    ));
+
+    for (uint i = 0u; i < rcnt; ++i) {
+        RectCmd rc = rects[t_rects[i]];
+        if ((rc.flags & 8u) != 0u) col = pms_apply_rect(col, p, rc, aa);
+    }
+    for (uint i = 0u; i < lcnt; ++i) {
+        LineCmd ln = lines[t_lines[i]];
+        if ((ln.flags & 4u) != 0u) col = pms_apply_line(col, p, ln, aa);
+    }
+    for (uint i = 0u; i < dcnt; ++i) {
+        DotCmd dt = dots[t_dots[i]];
+        if ((dt.flags & 1u) != 0u) col = pms_apply_dot(col, p, dt, aa);
+    }
+
+    col = bmtg_lin_to_srgb(bmtg_apply_tile_glyphs(
+        bmtg_srgb_to_lin(col), gid.x, gid.y, 1u, tp, atlas, quads, tile_counts, tile_indices
+    ));
+
+    float fade = clamp(u.transition.x, 0.0f, 1.0f);
+    if (fade < 0.999f) col *= fade;
+
+    uint out_idx = gid.y * u.px_w + gid.x;
+    uchar r8 = uchar(clamp(int(col.r * 255.0f + 0.5f), 0, 255));
+    uchar g8 = uchar(clamp(int(col.g * 255.0f + 0.5f), 0, 255));
+    uchar b8 = uchar(clamp(int(col.b * 255.0f + 0.5f), 0, 255));
+    out_bgra[out_idx] = uchar4(b8, g8, r8, 255u);
+}
+"""

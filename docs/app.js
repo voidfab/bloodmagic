@@ -653,6 +653,21 @@ window.__bloodmagic.assertState("#route", "2");`
     code: `// web_synth_rig — zero-import synth + IK + L-system
 set_mode(0); ik_set_target(0.6, 0.7);
 step_studio(dt_ms);`
+  },
+  {
+    cmdId: 20,
+    name: "Physics & Motion Studio",
+    primitive: "bm_xpbd + bm_motion_machine + bm_spatial_audio + bm_reaction_fx",
+    wasmSize: "20.2 KB",
+    wasmBytes: "20,688 B",
+    gpuMs: "0.63 ms",
+    wgslLines: "XPBD Cloth + Motion FSM + Gray-Scott + Binaural 3D",
+    href: "./web_xpbd_motion/",
+    tagline: "Dark Aero XPBD cloth & sphere collider, Rive-style motion state machine, Gray-Scott reaction-diffusion brush & window.__bloodmagic automation (15/15).",
+    guarantees: "caps: [] · 0 WASM imports · 28 exports · 0.63 ms Metal",
+    code: `// web_xpbd_motion — zero-import physics + motion + RD
+set_mode(2); gs_brush(0.5, 0.5, 1);
+step_studio(dt_ms);`
   }
 ];
 

@@ -135,6 +135,10 @@
     { name: "bm_postfx", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "HDR post-FX: dual-Kawase bloom, ACES/AgX/Khronos PBR Neutral, tetrahedral 3D LUT, grading & MSL_POSTFX_LIB.", code: "let out = process_frame_postfx(hdr, cfg)\nlet c = sample_lut3d_tetra(lut, rgb)" },
     { name: "bm_rig_ik", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Skeletal FK, pole-vector 2-bone IK, cone-limited FABRIK chain IK, SpringChain & procedural biped gait.", code: "solve_fabrik(mut chain, target, 24u32)\nlet fk = solve_fk(skel, pose)" },
     { name: "bm_lsystem", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "Stochastic/parametric 3D L-System rewrite & 3D turtle emitting MeshSoA branches + LeafCloud (5 presets).", code: "let (mesh, leaves) = generate_lsystem(preset, 42u64)" },
+    { name: "bm_xpbd", cat: "Blood-Native", pure: true, verify: true, wasmKb: 20.2, studio: "web_xpbd_motion", desc: "XPBD 2D/3D cloth, rope & soft-body solver: exact alpha/dt2 compliance, bend, pins, sphere/floor colliders & normals.", code: "step_xpbd(mut world, dt_s, 3u32)\ncompute_cloth_normals(mut world)" },
+    { name: "bm_motion_machine", cat: "Layout & Chrome", pure: true, verify: true, wasmKb: null, studio: null, desc: "Rive-style interactive animation state machine: Bool/Number/Trigger, crossfades, 1D blend tree & snapshot_json().", code: "mm.fire_trigger(\"alert\")\nmm.step(dt_s)" },
+    { name: "bm_spatial_audio", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Binaural 3D spatial audio: Woodworth ITD/ILD HRTF, distance rolloff, Doppler, 6-wall reflections & occlusion LPF.", code: "let hrtf = compute_hrtf(listener, src)\nmix_spatial_block(mut voice, inp, out_l, out_r)" },
+    { name: "bm_reaction_fx", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "GPU Gray-Scott reaction-diffusion, CA & Voronoi growth: 6 presets, DarkAeroAbyssal palette & MSL_REACTION_LIB.", code: "step_gray_scott(mut grid, preset, dt)\nrender_palette_rgba8(grid, pal)" },
 
     { name: "bm_font", cat: "Portability & FFI", pure: true, verify: false, wasmKb: null, studio: null, desc: "Zero-CoreText pure-Blood TrueType/WOFF2 loader, shaper, analytic Bezier R8 rasterizer and shelf atlas.", code: "let atlas = bm_font.FontAtlas.new(1024u32, 1024u32)\nlet _ = atlas.rasterize_glyph(gid, 16.0)" },
     { name: "bm_text_shaper", cat: "Portability & FFI", pure: true, verify: true, wasmKb: null, studio: null, desc: "UTF-8 grapheme cluster segmenter, UAX #14 line breaker, kerning/ligatures and LRU shelf glyph atlas.", code: "let lines = shaper.layout_text(text, max_w)\nlet g = atlas.lookup(key)" },
@@ -177,7 +181,8 @@
     { slug: "web_toast_studio", title: "Toast & Sheet Studio", pkg: "bm_toast_sheet", desc: "Physics toasts and 4-edge snap-detent drawers." },
     { slug: "web_tree_studio", title: "Tree Studio", pkg: "bm_tree", desc: "100K-node outliner with fuzzy filter and DnD." },
     { slug: "web_vector_studio", title: "Vector Studio", pkg: "bm_vector", desc: "Earcut polygon triangulation, gradients and icons." },
-    { slug: "web_vfx_icons", title: "Materials & VFX Studio", pkg: "bm_materials", desc: "Procedural PBR materials, GPU particle/ribbon swarm, rubber-band spring lab & analytical SDF vector icons." }
+    { slug: "web_vfx_icons", title: "Materials & VFX Studio", pkg: "bm_materials", desc: "Procedural PBR materials, GPU particle/ribbon swarm, rubber-band spring lab & analytical SDF vector icons." },
+    { slug: "web_xpbd_motion", title: "Physics & Motion Studio", pkg: "bm_xpbd", desc: "Dark Aero XPBD cloth/collider, Motion FSM, Gray-Scott reaction-diffusion & window.__bloodmagic." }
   ];
 
   const state = {
