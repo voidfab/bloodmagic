@@ -43,7 +43,8 @@ bloodmagic/
 │   ├── ui/            27 interactive UI, data-viz, editor & local-first crates (bm_chrome, bm_dock, bm_forms, bm_charts, bm_nodegraph, bm_table, bm_richtext, bm_crdt_text, bm_query, ...)
 │   ├── ffi/            2 host ABI & sandbox crates (bm_cabi v3, bm_plugin_wasm)
 │   ├── audio/          4 real-time DSP & sound crates (bm_audio, bm_sound, bm_drone, bm_voice_fx)
-│   └── instruments/   15 tactile hardware & anthology crates (bm_splitflap, bm_patchbay, bm_lidar, bm_controls, bm_terminal, ...)
+│   ├── instruments/   15 tactile hardware & anthology crates (bm_splitflap, bm_patchbay, bm_lidar, bm_controls, bm_terminal, ...)
+│   └── magic/          5 kinetic Magic Page crates (bm_magic_motion, bm_magic_instruments, bm_magic_looks, bm_magic_map, bm_magic_world)
 ├── tools/             bm_cli_scaffold starter generator CLI
 ├── examples/          43 flagship Blood apps + gpui_host_demo (Rust/GPUI)
 ├── rust/              bloodmagic-gpui safe Rust & GPUI integration crate
@@ -52,9 +53,9 @@ bloodmagic/
 └── web/               freestanding WASM build harness
 ```
 
-## Workspace Packages (`127` Members) + `rust/bloodmagic-gpui` + `examples/gpui_host_demo` + Live Web Playground (`docs/`)
+## Workspace Packages (`132` Members) + `rust/bloodmagic-gpui` + `examples/gpui_host_demo` + Live Web Playground (`docs/`)
 
-### 84 Core MIT Libraries & Tooling
+### 89 Core MIT Libraries & Tooling
 
 #### Core UI/UX Primitives, Plugin Architecture, Zero-CoreText Fonts, Single-Source WGSL, GPUI C-ABI v3 & Blood-Native Waves F–P (`52` Packages + Rust Crate)
 
@@ -113,6 +114,11 @@ bloodmagic/
 | `bm_plugin_wasm/` | Pure-Blood (`caps: []`) **capability-gated WASM plugin host contract & fuel/step-budget ABI over native `abi` (`@derive(abi.C)`) + `bm_plugin` + `bm_effects`**: 0-import enforcement, cap ceiling, trap quarantine, hot-reload rollback, `linear WasmInvokeGuard` & C11 header (`1.75 ns` cap check) | `bm_theme`, `bm_plugin`, `bm_effects`, `abi`, `verify` |
 | `bm_perf_lab/` | Pure-Blood (`caps: []`) **automated regression & quality gate suite over `bm_storybook` + `std.simd` `f32x4`**: WASM 0-import & tier-size validator, frame/memory micro-budgets, SIMD RMSE/PSNR visual diff, noise-floor hysteresis & coverage checker (`19.88 ns` WASM audit) | `bm_theme`, `bm_layout`, `bm_plugin`, `bm_effects`, `bm_storybook`, `verify` |
 | `bm_cli_scaffold/` | **Starter project generator CLI** (`blood run bm_cli_scaffold.main -- new <app> [--desktop \| --wasm \| --gpui-plugin]`): strict `[a-z][a-z0-9_]*` validation, path-traversal guard, zero-CDN GitHub Pages WASM scaffolding & pure `generate_plan` templates (`3/3` tests, `0` lint) | Pure Blood (`caps: [.Env, .Fs, .Stdio]`) |
+| `libs/magic/bm_magic_motion/` | Pure-Blood (`caps: []`) **Magic Page motion primitives over native `motion` + `verify`**: CRT `Boot`, circular `Arm` wavefront skin-flip w/ continuous mid-flight reversal, `FlingDeck`/`Coast`, 4-corner `FocusBracket`/`ValueKeys` & `.cues` `CueSheet`/`Flow` (`10/10`, `373.6 ns` wavefront) | `motion`, `verify` |
+| `libs/magic/bm_magic_instruments/` | Pure-Blood (`caps: []`) **Magic Page kinetic instruments over native `math` + `motion` + `std.simd`**: `RingInstrument`/`RingStack`, `TrackPlot`/`Callout`, woven `Iris`, **2,000-dot SoA+SIMD `f32x4` `Swarm` (`7.15 µs`)**, `Skein`, 7-piece `Reticle`, `WireRoute`, `Well`, `ReadingBand`, `WaitingLine` & `Alarm` (`9/9`) | `math`, `motion`, `verify` |
+| `libs/magic/bm_magic_looks/` | Pure-Blood (`caps: []`) **Magic Page visual looks & hand-overs over native `color` + `math`**: dual `Skins`/`Crossing`, `FanDial`, `Bone` & `Halftone` dot screens, 5×7 `DotType` & `SliceCut`, `LayerTilt`, `MacroCam` 3×3 homography (`484.5 ns`), `Relief`/`GlassSlab`, `RainMask`, `SwitchOff`/`Shatter` & `RiseChart` (`9/9`) | `color`, `math`, `verify` |
+| `libs/magic/bm_magic_map/` | Pure-Blood (`caps: []`) **Meridian Island procedural map & multi-feed wall over native `noise` + `graph` + `color` + `math`**: `IslandField`/`Bathymetry`, `Survey`, `Isolines`/`TerrainLift`, `LabelDodger`, `Zones`/`Targets`, A* `Route`, `Footprint`, 1→7 `HexSplit` & 1+6 `FeedWall`/`FeedLooks` (`8/8`) | `noise`, `graph`, `color`, `math`, `verify` |
+| `libs/magic/bm_magic_world/` | Pure-Blood (`caps: []`) **data-driven `world.toml` schema, strict loader & 4-page layout over native `toml` + `color` + `bm_theme`**: `obsidian_bench` & `foundry_bay` worlds, `room_fit` checker, `PULSE`/`SKY`/`FLEET`/`SIGNAL` 1440×900 blueprint & deterministic `MockFeed` (`6/6`, `762.9 ns` layout) | `bm_theme`, `bm_layout`, `toml`, `color`, `verify` |
 
 #### GPU Compute, Typography, Tactile Controls, Optics, VFX, LIDAR, Physics & Anthology Libraries (`32` Packages)
 
