@@ -810,6 +810,22 @@ hsm_send("pause");`
     code: `// web_shadow_midi — zero-import shadows + SDF FX + editor + MIDI
 doc_toggle_check(0); seq_toggle_step(4);
 seq_step_once();`
+  },
+  {
+    id: "probe_graph",
+    cmdId: 29,
+    name: "Probe & Graph Studio",
+    primitive: "bm_gi_probes + bm_chart_network + bm_hotkey_router + bm_binary_pack",
+    wasmSize: "27.5 KB",
+    wasmBytes: "28,198 B",
+    gpuMs: "0.68 ms",
+    wgslLines: "L2 SH9 Probes + Barnes-Hut Graph + Hotkey Router + TLV/CRC32C",
+    href: "./web_probe_graph/",
+    tagline: "PostIndustrial L2 SH9 GI probe grid w/ Chebyshev leak guard, Barnes-Hut/DAG graph layout, scoped modal hotkey router & TLV/CRC32C packet inspector.",
+    guarantees: "caps: [] · 0 WASM imports · 42 exports · 0.68 ms Metal",
+    code: `// web_probe_graph — zero-import GI + graph + hotkeys + TLV
+sh_sample(); gr_step();
+pk_encode();`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

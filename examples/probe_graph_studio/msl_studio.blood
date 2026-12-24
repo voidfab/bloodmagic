@@ -1,0 +1,491 @@
+namespace probe_graph_studio
+
+pub const MSL_GI_SCENE_BODY: str = """
+struct GiSceneUniforms {
+    uint vp_w;
+    uint vp_h;
+    float time_s;
+    float cam_yaw;
+    float cam_pitch;
+    float cam_dist;
+    float exposure;
+    uint mode_flags;
+    float4 wall_box;
+    float4 target_pos;
+    float4 sky_zenith;
+    float4 sky_horizon;
+    float4 sky_ground;
+    float4 key_dir;
+    float4 key_color;
+};
+
+static inline float3 pgs_norm(float3 v) {
+    float l = length(v);
+    return l > 1e-6f ? (v / l) : float3(0.0f, 1.0f, 0.0f);
+}
+
+static inline float pgs_hit_sphere(float3 ro, float3 rd, float3 center, float rad) {
+    float3 oc = ro - center;
+    float b = dot(oc, rd);
+    float c = dot(oc, oc) - rad * rad;
+    float h = b * b - c;
+    if (h < 0.0f) return -1.0f;
+    float t = -b - sqrt(h);
+    return t > 0.05f ? t : -1.0f;
+}
+
+static inline float pgs_hit_box(float3 ro, float3 rd, float3 bmin, float3 bmax, thread float3& out_n) {
+    float3 inv = 1.0f / select(copysign(float3(1e-6f), rd), rd, abs(rd) > 1e-6f);
+    float3 t0 = (bmin - ro) * inv;
+    float3 t1 = (bmax - ro) * inv;
+    float3 tmin = min(t0, t1);
+    float3 tmax = max(t0, t1);
+    float t_enter = max(max(tmin.x, tmin.y), tmin.z);
+    float t_exit = min(min(tmax.x, tmax.y), tmax.z);
+    if (t_enter > t_exit || t_exit < 0.05f || t_enter < 0.05f) return -1.0f;
+    if (t_enter == tmin.x) out_n = float3(rd.x > 0.0f ? -1.0f : 1.0f, 0.0f, 0.0f);
+    else if (t_enter == tmin.y) out_n = float3(0.0f, rd.y > 0.0f ? -1.0f : 1.0f, 0.0f);
+    else out_n = float3(0.0f, 0.0f, rd.z > 0.0f ? -1.0f : 1.0f);
+    return t_enter;
+}
+
+kernel void pgs_gi_scene(
+    constant GiSceneUniforms& u [[buffer(0)]],
+    constant GiProbeGridParams& gp [[buffer(1)]],
+    device const GiProbeGpu* probes [[buffer(2)]],
+    device float4* out_rgba [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.vp_w || gid.y >= u.vp_h) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(float(u.vp_w), float(u.vp_h));
+    float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
+    float aspect = float(u.vp_w) / max(float(u.vp_h), 1.0f);
+
+    float cp = cos(u.cam_pitch), sp = sin(u.cam_pitch);
+    float cy = cos(u.cam_yaw), sy = sin(u.cam_yaw);
+    float3 tgt = u.target_pos.xyz;
+    float3 ro = tgt + float3(sy * cp, sp, cy * cp) * u.cam_dist;
+    float3 fwd = pgs_norm(tgt - ro);
+    float3 right = pgs_norm(cross(fwd, float3(0.0f, 1.0f, 0.0f)));
+    float3 up = cross(right, fwd);
+    float3 rd = pgs_norm(fwd + right * (ndc.x * aspect * 0.44f) + up * (ndc.y * 0.44f));
+
+    // PostIndustrial charcoal horizon backdrop with subtle elevation gradient
+    float sky_t = clamp(rd.y * 0.5f + 0.5f, 0.0f, 1.0f);
+    float3 col = mix(float3(0.030f, 0.033f, 0.038f), float3(0.068f, 0.080f, 0.095f), smoothstep(0.35f, 0.92f, sky_t));
+    // Subtle studio grid ticks on horizon background
+    float3 kdir = pgs_norm(u.key_dir.xyz);
+    float sun_glint = pow(max(dot(rd, kdir), 0.0f), 48.0f);
+    col += float3(1.0f, 0.443f, 0.239f) * sun_glint * 0.35f;
+
+    float best_t = 1e9f;
+    float3 hit_p = float3(0.0f);
+    float3 hit_n = float3(0.0f, 1.0f, 0.0f);
+    int hit_kind = 0; // 0=sky, 1=floor, 2=wall, 3=probe_sphere, 4=sample_puck
+    uint hit_probe_idx = 0u;
+
+    // 1. Floor plane y = 0
+    if (rd.y < -1e-4f) {
+        float tf = -ro.y / rd.y;
+        if (tf > 0.05f && tf < best_t) {
+            float3 fp = ro + rd * tf;
+            if (abs(fp.x) < 9.5f && abs(fp.z) < 7.5f) {
+                best_t = tf;
+                hit_p = fp;
+                hit_n = float3(0.0f, 1.0f, 0.0f);
+                hit_kind = 1;
+            }
+        }
+    }
+
+    // 2. Central leak-prevention barrier wall
+    float3 wn = float3(0.0f, 0.0f, 1.0f);
+    float3 bmin = float3(-0.18f, 0.0f, -2.8f);
+    float3 bmax = float3(0.18f, 2.75f, 2.8f);
+    float tw = pgs_hit_box(ro, rd, bmin, bmax, wn);
+    if (tw > 0.0f && tw < best_t) {
+        best_t = tw;
+        hit_p = ro + rd * tw;
+        hit_n = wn;
+        hit_kind = 2;
+    }
+
+    // 3. Probe spheres in 3D grid (shaded directly by their SH9 coefficients)
+    float3 origin = gp.origin_nbias.xyz;
+    float3 spacing = gp.spacing_vbias.xyz;
+    float probe_r = 0.27f;
+    for (uint iz = 0u; iz < gp.nz; ++iz) {
+        for (uint iy = 0u; iy < gp.ny; ++iy) {
+            for (uint ix = 0u; ix < gp.nx; ++ix) {
+                float3 pc = origin + float3(float(ix), float(iy), float(iz)) * spacing;
+                float tp = pgs_hit_sphere(ro, rd, pc, probe_r);
+                if (tp > 0.0f && tp < best_t) {
+                    best_t = tp;
+                    hit_p = ro + rd * tp;
+                    hit_n = pgs_norm(hit_p - pc);
+                    hit_kind = 3;
+                    hit_probe_idx = (iz * gp.ny + iy) * gp.nx + ix;
+                }
+            }
+        }
+    }
+
+    // 4. Two ground receiver spheres comparing front (lit) vs rear (Chebyshev-guarded) GI
+    float3 puck_a = float3(1.55f, 0.42f, 0.0f);
+    float tpa = pgs_hit_sphere(ro, rd, puck_a, 0.42f);
+    if (tpa > 0.0f && tpa < best_t) {
+        best_t = tpa;
+        hit_p = ro + rd * tpa;
+        hit_n = pgs_norm(hit_p - puck_a);
+        hit_kind = 4;
+    }
+    float3 puck_b = float3(-1.55f, 0.42f, 0.0f);
+    float tpb = pgs_hit_sphere(ro, rd, puck_b, 0.42f);
+    if (tpb > 0.0f && tpb < best_t) {
+        best_t = tpb;
+        hit_p = ro + rd * tpb;
+        hit_n = pgs_norm(hit_p - puck_b);
+        hit_kind = 4;
+    }
+
+    if (hit_kind != 0) {
+        float3 v = -rd;
+        if (hit_kind == 3) {
+            // Pure L2 SH9 irradiance on probe sphere + crisp PostIndustrial Fresnel ring
+            float3 irr = gi_sh_evaluate_irradiance_msl(probes[hit_probe_idx], hit_n);
+            float ndotv = max(dot(hit_n, v), 0.0f);
+            float rim = pow(1.0f - ndotv, 3.0f);
+            float is_occl = probes[hit_probe_idx].visibility.x < 10.0f ? 1.0f : 0.0f;
+            float3 rim_c = mix(float3(0.61f, 0.80f, 0.86f), float3(1.0f, 0.443f, 0.239f), is_occl);
+            float3 hdr = irr * (0.48f * u.exposure) + rim_c * rim * (is_occl > 0.5f ? 0.52f : 0.62f);
+            col = gi_aces_tonemap_msl(hdr);
+        } else if (hit_kind == 4) {
+            float3 irr = gi_sample_probe_grid_msl(probes, gp, hit_p, hit_n, v);
+            float ndl = max(dot(hit_n, kdir), 0.0f);
+            float shd = hit_p.x < 0.0f ? 0.08f : 1.0f;
+            float3 albedo = float3(0.76f, 0.77f, 0.74f);
+            float3 h = pgs_norm(kdir + v);
+            float spec = pow(max(dot(hit_n, h), 0.0f), 40.0f) * 0.35f * shd;
+            float3 hdr = (albedo * (irr * 0.36f + u.key_color.rgb * ndl * shd * 0.72f) + spec) * u.exposure;
+            col = gi_aces_tonemap_msl(hdr);
+        } else if (hit_kind == 2) {
+            // Central barrier wall with crisp horizontal seams
+            float3 irr = gi_sample_probe_grid_msl(probes, gp, hit_p, hit_n, v);
+            float ndl = max(dot(hit_n, kdir), 0.0f);
+            float seam_y = abs(fract(hit_p.y * 1.45f) - 0.5f);
+            float seam_z = abs(fract(hit_p.z * 0.72f) - 0.5f);
+            float groove = smoothstep(0.47f, 0.495f, max(seam_y, seam_z));
+            float3 base = mix(float3(0.16f, 0.175f, 0.19f), float3(0.06f, 0.065f, 0.072f), groove);
+            // Signal-orange edge stripe along wall top for instant barrier readability
+            if (hit_p.y > 2.66f) base = float3(1.0f, 0.443f, 0.239f) * 0.85f;
+            float3 hdr = base * (irr * 0.40f + u.key_color.rgb * ndl * 0.55f + 0.05f) * u.exposure;
+            col = gi_aces_tonemap_msl(hdr);
+        } else {
+            // Ground floor grid with real trilinear Chebyshev-guarded GI sample
+            float3 irr = gi_sample_probe_grid_msl(probes, gp, hit_p, hit_n, v);
+            float2 gf = abs(fract(hit_p.xz * 1.0f + 0.5f) - 0.5f);
+            float line_m = 1.0f - smoothstep(0.015f, 0.045f, min(gf.x, gf.y));
+            float shadow_back = smoothstep(-0.3f, 0.8f, hit_p.x);
+            float3 base = mix(float3(0.055f, 0.060f, 0.068f), float3(0.18f, 0.20f, 0.22f), line_m * 0.55f);
+            float dist_fade = exp(-dot(hit_p.xz, hit_p.xz) * 0.022f);
+            float3 hdr = base * (irr * 0.34f + u.key_color.rgb * (0.12f + 0.36f * shadow_back)) * u.exposure;
+            col = mix(float3(0.022f, 0.024f, 0.028f), gi_aces_tonemap_msl(hdr), clamp(dist_fade + 0.12f, 0.0f, 1.0f));
+        }
+    }
+
+    // Crisp subtle vignette inside 3D bay
+    float vig = 1.0f - dot(uv - 0.5f, uv - 0.5f) * 0.22f;
+    out_rgba[gid.y * u.vp_w + gid.x] = float4(clamp(col * max(vig, 0.82f), 0.0f, 1.0f), 1.0f);
+}
+"""
+
+pub const MSL_COMPOSE_STUDIO: str = """
+struct StudioUniforms {
+    uint px_w;
+    uint px_h;
+    uint mode_id;
+    float time_s;
+    uint rect_count;
+    uint line_count;
+    uint dot_count;
+    uint pad0;
+    uint vp_w;
+    uint vp_h;
+    uint has_vp;
+    uint pad2;
+    float4 transition;
+    float4 vp_rect;
+    float4 bg_color;
+    float4 grid_color;
+};
+
+struct RectCmd {
+    float x;
+    float y;
+    float w;
+    float h;
+    float radius;
+    float border_w;
+    uint fill_rgba;
+    uint border_rgba;
+    uint flags;
+    uint pad;
+};
+
+struct LineCmd {
+    float x0;
+    float y0;
+    float x1;
+    float y1;
+    float width;
+    uint rgba;
+    uint flags;
+    float dash_period;
+};
+
+struct DotCmd {
+    float x;
+    float y;
+    float r;
+    uint rgba;
+    uint flags;
+    float glow;
+};
+
+constant uint PGS_TILE_RECT_CAP = 192u;
+constant uint PGS_TILE_LINE_CAP = 512u;
+constant uint PGS_TILE_DOT_CAP = 192u;
+
+static inline float4 pgs_unpack(uint p) {
+    return float4(
+        float(p & 255u) / 255.0f,
+        float((p >> 8u) & 255u) / 255.0f,
+        float((p >> 16u) & 255u) / 255.0f,
+        float((p >> 24u) & 255u) / 255.0f
+    );
+}
+
+static inline float3 pgs_over(float3 dst, float3 src, float a) {
+    float c = clamp(a, 0.0f, 1.0f);
+    return dst * (1.0f - c) + src * c;
+}
+
+static inline float pgs_sd_seg(float2 p, float2 a, float2 b) {
+    float2 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1.0e-5f), 0.0f, 1.0f);
+    return length(pa - ba * h);
+}
+
+static inline float3 pgs_apply_rect(float3 col, float2 p, RectCmd rc, float aa) {
+    float4 box = float4(rc.x, rc.y, rc.w, rc.h);
+    float4 fc = pgs_unpack(rc.fill_rgba);
+    float4 bc = pgs_unpack(rc.border_rgba);
+    float3 fill_rgb = fc.rgb;
+    float d = bm_studio_rect(p, box, rc.radius, rc.flags, aa, bc.rgb, fill_rgb);
+
+    if ((rc.flags & 1u) != 0u && d > 0.0f && d < 14.0f) {
+        col = pgs_over(col, float3(0.0f), exp(-d * 0.25f) * 0.30f);
+    }
+    if ((rc.flags & 4u) != 0u && d > -1.0f && d < 14.0f) {
+        col = pgs_over(col, bc.rgb, exp(-max(d, 0.0f) * 0.28f) * bc.a * 0.38f);
+    }
+    if (fc.a > 0.001f && d < aa + 0.5f) {
+        col = pgs_over(col, fill_rgb, fc.a * smoothstep(aa, -aa, d));
+    }
+    if (rc.border_w > 0.01f && bc.a > 0.001f) {
+        float bd = abs(d + rc.border_w * 0.5f) - rc.border_w * 0.5f;
+        if (bd < aa + 0.5f) {
+            float mask = 1.0f;
+            if ((rc.flags & 2u) != 0u) {
+                float perim = (p.x - rc.x) + (p.y - rc.y);
+                mask = (fmod(abs(perim), 10.0f) < 5.5f) ? 1.0f : 0.0f;
+            }
+            if ((rc.flags & 16u) != 0u && p.y < rc.y + 2.0f) {
+                mask = 1.25f;
+            }
+            col = pgs_over(col, bc.rgb, min(bc.a * mask, 1.0f) * smoothstep(aa, -aa, bd));
+        }
+    }
+    return col;
+}
+
+static inline float3 pgs_apply_line(float3 col, float2 p, LineCmd ln, float aa) {
+    float2 a = float2(ln.x0, ln.y0), b = float2(ln.x1, ln.y1);
+    float d = pgs_sd_seg(p, a, b) - ln.width * 0.5f;
+    float4 c = pgs_unpack(ln.rgba);
+    if ((ln.flags & 8u) != 0u && d < 9.0f) {
+        col = pgs_over(col, c.rgb, exp(-max(d, 0.0f) * 0.38f) * c.a * 0.34f);
+    }
+    if (d < aa + 1.0f) {
+        float mask = 1.0f;
+        if ((ln.flags & 1u) != 0u && ln.dash_period > 1.0f) {
+            float2 ba = b - a;
+            float along = dot(p - a, normalize(ba));
+            mask = (fmod(max(along, 0.0f), ln.dash_period) < ln.dash_period * 0.56f) ? 1.0f : 0.0f;
+        }
+        col = pgs_over(col, c.rgb, c.a * mask * smoothstep(aa, -aa, d));
+    }
+    return col;
+}
+
+static inline float3 pgs_apply_dot(float3 col, float2 p, DotCmd dt, float aa) {
+    float d = length(p - float2(dt.x, dt.y)) - dt.r;
+    float4 c = pgs_unpack(dt.rgba);
+    if (dt.glow > 0.01f && d < dt.r * 2.5f + 8.0f) {
+        col = pgs_over(col, c.rgb, exp(-max(d, 0.0f) / max(dt.glow, 0.5f)) * c.a * 0.38f);
+    }
+    if ((dt.flags & 2u) != 0u) {
+        float rd = abs(d) - 1.5f;
+        if (rd < aa + 1.0f) col = pgs_over(col, c.rgb, c.a * smoothstep(aa, -aa, rd));
+    } else if (d < aa + 1.0f) {
+        col = pgs_over(col, c.rgb, c.a * smoothstep(aa, -aa, d));
+    }
+    return col;
+}
+
+kernel void pgs_compose(
+    constant StudioUniforms& u [[buffer(0)]],
+    device const RectCmd* rects [[buffer(1)]],
+    device const LineCmd* lines [[buffer(2)]],
+    device const DotCmd* dots [[buffer(3)]],
+    device const float4* vp_rgba [[buffer(4)]],
+    device uchar4* out_bgra [[buffer(5)]],
+    constant BmtgParams& tp [[buffer(6)]],
+    device const uchar* atlas [[buffer(7)]],
+    device const BmtgGlyphQuad* quads [[buffer(8)]],
+    device const uint* tile_counts [[buffer(9)]],
+    device const uint* tile_indices [[buffer(10)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    threadgroup uint t_rects[PGS_TILE_RECT_CAP];
+    threadgroup uint t_lines[PGS_TILE_LINE_CAP];
+    threadgroup uint t_dots[PGS_TILE_DOT_CAP];
+    threadgroup uint t_rcnt;
+    threadgroup uint t_lcnt;
+    threadgroup uint t_dcnt;
+
+    float tx0 = float(tgid.x * 16u);
+    float ty0 = float(tgid.y * 16u);
+    float tx1 = tx0 + 16.0f;
+    float ty1 = ty0 + 16.0f;
+    uint lidx = tid.y * 16u + tid.x;
+    if (lidx == 0u) { t_rcnt = 0u; t_lcnt = 0u; t_dcnt = 0u; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = lidx; i < u.rect_count; i += 256u) {
+        RectCmd rc = rects[i];
+        float pad = ((rc.flags & 1u) != 0u) ? 16.0f : 12.0f;
+        if (rc.x + rc.w + pad >= tx0 && rc.x - pad <= tx1 &&
+            rc.y + rc.h + pad >= ty0 && rc.y - pad <= ty1) {
+            uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_rcnt, 1u, memory_order_relaxed);
+            if (slot < PGS_TILE_RECT_CAP) t_rects[slot] = i;
+        }
+    }
+    for (uint i = lidx; i < u.line_count; i += 256u) {
+        LineCmd ln = lines[i];
+        float pad = ln.width + (((ln.flags & 8u) != 0u) ? 9.0f : 3.0f);
+        if (max(ln.x0, ln.x1) + pad >= tx0 && min(ln.x0, ln.x1) - pad <= tx1 &&
+            max(ln.y0, ln.y1) + pad >= ty0 && min(ln.y0, ln.y1) - pad <= ty1) {
+            uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_lcnt, 1u, memory_order_relaxed);
+            if (slot < PGS_TILE_LINE_CAP) t_lines[slot] = i;
+        }
+    }
+    for (uint i = lidx; i < u.dot_count; i += 256u) {
+        DotCmd dt = dots[i];
+        float pad = dt.r + dt.glow * 2.5f + 8.0f;
+        if (dt.x + pad >= tx0 && dt.x - pad <= tx1 &&
+            dt.y + pad >= ty0 && dt.y - pad <= ty1) {
+            uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_dcnt, 1u, memory_order_relaxed);
+            if (slot < PGS_TILE_DOT_CAP) t_dots[slot] = i;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid.x >= u.px_w || gid.y >= u.px_h) return;
+
+    uint rcnt = min(t_rcnt, PGS_TILE_RECT_CAP);
+    uint lcnt = min(t_lcnt, PGS_TILE_LINE_CAP);
+    uint dcnt = min(t_dcnt, PGS_TILE_DOT_CAP);
+    if (lidx == 0u) {
+        for (uint a = 1u; a < rcnt; ++a) {
+            uint key = t_rects[a]; uint b = a;
+            while (b > 0u && t_rects[b - 1u] > key) { t_rects[b] = t_rects[b - 1u]; --b; }
+            t_rects[b] = key;
+        }
+        for (uint a = 1u; a < lcnt; ++a) {
+            uint key = t_lines[a]; uint b = a;
+            while (b > 0u && t_lines[b - 1u] > key) { t_lines[b] = t_lines[b - 1u]; --b; }
+            t_lines[b] = key;
+        }
+        for (uint a = 1u; a < dcnt; ++a) {
+            uint key = t_dots[a]; uint b = a;
+            while (b > 0u && t_dots[b - 1u] > key) { t_dots[b] = t_dots[b - 1u]; --b; }
+            t_dots[b] = key;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float2 p = float2(float(gid.x) + 0.5f, float(gid.y) + 0.5f);
+    float aa = 0.72f;
+
+    // Pure PostIndustrial #050607 bed with faint drafting crosshairs
+    float3 col = BM_BED;
+    float gx = abs(fmod(p.x, 48.0f) - 24.0f);
+    float gy = abs(fmod(p.y, 48.0f) - 24.0f);
+    float cross_d = max(min(gx, gy) - 0.5f, max(gx, gy) - 2.5f);
+    col = pgs_over(col, u.grid_color.rgb, smoothstep(aa, -aa, cross_d) * u.grid_color.a * 0.45f);
+
+    for (uint i = 0u; i < rcnt; ++i) {
+        RectCmd rc = rects[t_rects[i]];
+        if ((rc.flags & 8u) == 0u) col = pgs_apply_rect(col, p, rc, aa);
+    }
+
+    if (u.has_vp != 0u) {
+        float4 vr = u.vp_rect;
+        if (p.x >= vr.x && p.x < vr.x + vr.z && p.y >= vr.y && p.y < vr.y + vr.w) {
+            uint px = min(uint(p.x - vr.x), u.vp_w - 1u);
+            uint py = min(uint(p.y - vr.y), u.vp_h - 1u);
+            col = vp_rgba[py * u.vp_w + px].rgb;
+        }
+    }
+
+    for (uint i = 0u; i < lcnt; ++i) {
+        LineCmd ln = lines[t_lines[i]];
+        if ((ln.flags & 4u) == 0u) col = pgs_apply_line(col, p, ln, aa);
+    }
+    for (uint i = 0u; i < dcnt; ++i) {
+        DotCmd dt = dots[t_dots[i]];
+        if ((dt.flags & 1u) == 0u) col = pgs_apply_dot(col, p, dt, aa);
+    }
+
+    col = bmtg_lin_to_srgb(bmtg_apply_tile_glyphs(
+        bmtg_srgb_to_lin(col), gid.x, gid.y, 0u, tp, atlas, quads, tile_counts, tile_indices
+    ));
+
+    for (uint i = 0u; i < rcnt; ++i) {
+        RectCmd rc = rects[t_rects[i]];
+        if ((rc.flags & 8u) != 0u) col = pgs_apply_rect(col, p, rc, aa);
+    }
+    for (uint i = 0u; i < lcnt; ++i) {
+        LineCmd ln = lines[t_lines[i]];
+        if ((ln.flags & 4u) != 0u) col = pgs_apply_line(col, p, ln, aa);
+    }
+    for (uint i = 0u; i < dcnt; ++i) {
+        DotCmd dt = dots[t_dots[i]];
+        if ((dt.flags & 1u) != 0u) col = pgs_apply_dot(col, p, dt, aa);
+    }
+
+    col = bmtg_lin_to_srgb(bmtg_apply_tile_glyphs(
+        bmtg_srgb_to_lin(col), gid.x, gid.y, 1u, tp, atlas, quads, tile_counts, tile_indices
+    ));
+
+    col = bm_studio_transition(col, p.y, float(u.px_h), u.transition.x);
+
+    uint out_idx = gid.y * u.px_w + gid.x;
+    uchar r8 = uchar(clamp(int(col.r * 255.0f + 0.5f), 0, 255));
+    uchar g8 = uchar(clamp(int(col.g * 255.0f + 0.5f), 0, 255));
+    uchar b8 = uchar(clamp(int(col.b * 255.0f + 0.5f), 0, 255));
+    out_bgra[out_idx] = uchar4(b8, g8, r8, 255u);
+}
+"""
