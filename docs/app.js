@@ -805,7 +805,7 @@ hsm_send("pause");`
     gpuMs: "0.60 ms",
     wgslLines: "CSM/PCSS Shadows + SDF Emblem FX + Rich Editor + MIDI Arp",
     href: "./web_shadow_midi/",
-    tagline: "Dark Aero CSM/PCSS soft shadows, SDF bevel/glow emblems, XSS-safe block editor & 16-step MIDI sequencer/arpeggiator (WebAudio on click).",
+    tagline: "PostIndustrial CSM/PCSS soft shadows, SDF bevel/glow emblems, XSS-safe block editor & 16-step MIDI sequencer/arpeggiator (WebAudio on click).",
     guarantees: "caps: [] · 0 WASM imports · 35 exports · 0.60 ms Metal",
     code: `// web_shadow_midi — zero-import shadows + SDF FX + editor + MIDI
 doc_toggle_check(0); seq_toggle_step(4);
@@ -826,6 +826,22 @@ seq_step_once();`
     code: `// web_probe_graph — zero-import GI + graph + hotkeys + TLV
 sh_sample(); gr_step();
 pk_encode();`
+  },
+  {
+    id: "fluid_sheet",
+    cmdId: 30,
+    name: "Fluid & Sheet Studio",
+    primitive: "bm_fluid_3d + bm_procedural_tex + bm_spreadsheet_eval + bm_regex_lite",
+    wasmSize: "31.7 KB",
+    wasmBytes: "32,433 B",
+    gpuMs: "0.64 ms",
+    wgslLines: "3D Fluid Smoke + Procedural PBR + Formula DAG + Thompson NFA",
+    href: "./web_fluid_sheet/",
+    tagline: "PostIndustrial 3D Eulerian smoke plume, seamless Worley/Warp/Hex/Carbon PBR tiles, reactive spreadsheet DAG w/ cycle guard & linear-time Thompson NFA.",
+    guarantees: "caps: [] · 0 WASM imports · 41 exports · 0.64 ms Metal",
+    code: `// web_fluid_sheet — zero-import fluid + PBR + DAG + NFA
+fluid_step(); sheet_recalc();
+rx_match();`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
