@@ -1,0 +1,1465 @@
+namespace bm_sensor_bus
+
+pub const MAX_TOPIC_LEN: u64 = 128u64
+pub const MAX_TOPIC_SEGMENTS: u64 = 16u64
+pub const MAX_NMEA_LEN: u64 = 256u64
+pub const MAX_KV_LINE_LEN: u64 = 2048u64
+pub const MAX_KV_PAIRS: u64 = 64u64
+pub const MAX_JSON_LEN: u64 = 2048u64
+pub const MAX_JSON_FIELDS: u64 = 32u64
+pub const DEFAULT_MAX_CHANNELS: u64 = 256u64
+pub const DEFAULT_WINDOW_CAP: u64 = 64u64
+pub const DEFAULT_MAX_ALERTS: u64 = 128u64
+pub const DEFAULT_MAX_SUBS: u64 = 128u64
+pub const DEFAULT_MAX_RULES: u64 = 128u64
+pub const DEFAULT_EMA_ALPHA: f64 = 0.25
+
+@derive(Copy, Eq)
+pub enum SensorError {
+    InvalidTopic,
+    InvalidFilter,
+    InvalidSentence,
+    BadChecksum,
+    InvalidField,
+    InvalidJson,
+    PayloadTooLarge,
+    TooManyFields,
+    TooManyEntries,
+    DuplicateId,
+    NotFound,
+}
+
+@derive(Copy, Eq)
+pub enum ReadingKind {
+    Scalar,
+    Vec3,
+    Quat,
+    SpectrumBin,
+    GeoPoint,
+    Status,
+    Bytes,
+}
+
+pub enum SensorValue {
+    Scalar { v: f64 },
+    Vec3 { x: f64, y: f64, z: f64 },
+    GeoPoint { lat_deg: f64, lon_deg: f64, alt_m: f64 },
+    Status { code: i32, text: str },
+    Spectrum { freq_hz: u32, power_dbm: f64, bw_hz: f64 },
+    RawLen { len: u64 },
+}
+
+pub struct SensorReading {
+    pub topic: str,
+    pub ts_ms: u64,
+    pub seq: u64,
+    pub quality: f32,
+    pub value: SensorValue,
+}
+
+@derive(Copy, Eq)
+pub enum AlertOp {
+    Gt,
+    Lt,
+    BandOut,
+    StaleMs,
+}
+
+pub struct AlertRule {
+    pub id: u32,
+    pub topic_filter: str,
+    pub op: AlertOp,
+    pub threshold_lo: f64,
+    pub threshold_hi: f64,
+    pub cooldown_ms: u64,
+}
+
+pub struct AlertEvent {
+    pub rule_id: u32,
+    pub topic: str,
+    pub ts_ms: u64,
+    pub value: f64,
+    pub reason: str,
+}
+
+pub struct ChannelWindow {
+    pub cap: u64,
+    pub samples: Vec<f64>,
+    pub timestamps: Vec<u64>,
+    pub head: u64,
+    pub len: u64,
+    pub count: u64,
+    pub min: f64,
+    pub max: f64,
+    pub mean: f64,
+    pub ema: f64,
+    pub ema_alpha: f64,
+    pub last_ts_ms: u64,
+    pub rate_hz: f64,
+}
+
+pub struct ChannelStats {
+    pub count: u64,
+    pub len: u64,
+    pub min: f64,
+    pub max: f64,
+    pub mean: f64,
+    pub ema: f64,
+    pub last_ts_ms: u64,
+    pub rate_hz: f64,
+    pub last_seq: u64,
+}
+
+priv struct Subscription {
+    id: u32,
+    filter: str,
+    matched: u64,
+}
+
+priv struct RuleState {
+    rule: AlertRule,
+    has_fired: bool,
+    last_fired_ts_ms: u64,
+}
+
+priv struct ChannelEntry {
+    topic: str,
+    last_value: SensorValue,
+    last_quality: f32,
+    last_ts_ms: u64,
+    last_seq: u64,
+    window: ChannelWindow,
+}
+
+pub struct SensorBus {
+    subs: Vec<Subscription>,
+    rules: Vec<RuleState>,
+    channels: Vec<ChannelEntry>,
+    alerts: Vec<AlertEvent>,
+    max_channels: u64,
+    window_cap: u64,
+    max_alerts: u64,
+    next_sub_id: u32,
+    next_seq: u64,
+    published_total: u64,
+}
+
+priv struct JsonField {
+    key: str,
+    raw: str,
+    str_val: str,
+    is_string: bool,
+}
+
+priv struct JsonCursor {
+    src: str,
+    len: u64,
+    pos: u64,
+}
+
+priv fn is_finite_f64(v: f64) -> bool {
+    v == v && (v - v) == 0.0
+}
+
+priv fn is_finite_f32(v: f32) -> bool {
+    v == v && (v - v) == 0.0f32
+}
+
+priv fn safe_f64(v: f64) -> f64 {
+    if is_finite_f64(v) { v } else { 0.0 }
+}
+
+priv fn abs_f64(v: f64) -> f64 {
+    if v < 0.0 { 0.0 - v } else { v }
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let lo = if start > n { n } else { start }
+    let hi = if end > n { n } else { end }
+    if hi <= lo { return "" }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi {
+        out.push_byte(s.byte(i))
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn split_byte(s: str, sep: u8, max_parts: u64) -> Result<Vec<str>, SensorError> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        if s.byte(i) == sep {
+            if out.len() + 1u64 >= max_parts {
+                return .Err(.TooManyFields)
+            }
+            out.push(slice_str(s, start, i))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(slice_str(s, start, n))
+    .Ok(move out)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn parse_hex_nibble(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 97u8 + 10u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 65u8 + 10u8).to_u32()) }
+    .None
+}
+
+priv fn hex_lower(v: u8) -> u8 {
+    let d = v & 15u8
+    if d < 10u8 { 48u8 + d } else { 97u8 + (d - 10u8) }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 8u8 {
+            out.push_byte(92u8)
+            out.push_byte(98u8)
+        } else if b == 12u8 {
+            out.push_byte(92u8)
+            out.push_byte(102u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_lower(b >> 4u8))
+            out.push_byte(hex_lower(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    push_json_escaped(mut out, s)
+    out.push_byte(34u8)
+}
+
+priv fn push_f64_json(mut out: std.bytes.Bytes, v: f64) {
+    let x = safe_f64(v)
+    let neg = x < 0.0
+    let mag = abs_f64(x)
+    if mag > 9000000000000.0 {
+        if neg { out.push_byte(45u8) }
+        out.push_u64(9000000000000u64)
+        return
+    }
+    let scale = 10000u64
+    let scaled_f = mag * 10000.0 + 0.5
+    let scaled = scaled_f.to_u64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    if neg && scaled > 0u64 {
+        out.push_byte(45u8)
+    }
+    out.push_u64(whole)
+    if frac == 0u64 {
+        return
+    }
+    out.push_byte(46u8)
+    let d0 = (frac / 1000u64) % 10u64
+    let d1 = (frac / 100u64) % 10u64
+    let d2 = (frac / 10u64) % 10u64
+    let d3 = frac % 10u64
+    out.push_byte((48u64 + d0).to_u8())
+    if d1 != 0u64 || d2 != 0u64 || d3 != 0u64 {
+        out.push_byte((48u64 + d1).to_u8())
+    }
+    if d2 != 0u64 || d3 != 0u64 {
+        out.push_byte((48u64 + d2).to_u8())
+    }
+    if d3 != 0u64 {
+        out.push_byte((48u64 + d3).to_u8())
+    }
+}
+
+priv fn push_i32_json(mut out: std.bytes.Bytes, v: i32) {
+    out.push_i64(v.to_i64())
+}
+
+priv fn clone_value(val: SensorValue) -> SensorValue {
+    match val {
+        .Scalar { v } => .Scalar { v: v },
+        .Vec3 { x, y, z } => .Vec3 { x: x, y: y, z: z },
+        .GeoPoint { lat_deg, lon_deg, alt_m } => .GeoPoint { lat_deg: lat_deg, lon_deg: lon_deg, alt_m: alt_m },
+        .Status { code, text } => .Status { code: code, text: text.clone() },
+        .Spectrum { freq_hz, power_dbm, bw_hz } => .Spectrum { freq_hz: freq_hz, power_dbm: power_dbm, bw_hz: bw_hz },
+        .RawLen { len } => .RawLen { len: len },
+    }
+}
+
+pub fn reading_kind(val: SensorValue) -> ReadingKind {
+    match val {
+        .Scalar { .. } => .Scalar,
+        .Vec3 { .. } => .Vec3,
+        .GeoPoint { .. } => .GeoPoint,
+        .Status { .. } => .Status,
+        .Spectrum { .. } => .SpectrumBin,
+        .RawLen { .. } => .Bytes,
+    }
+}
+
+priv fn reading_scalar(val: SensorValue) -> Option<f64> {
+    match val {
+        .Scalar { v } => .Some(v),
+        .Spectrum { power_dbm, .. } => .Some(power_dbm),
+        .RawLen { len } => .Some(len.to_f64()),
+        .Status { code, .. } => .Some(code.to_f64()),
+        _ => .None,
+    }
+}
+
+priv fn is_valid_topic_byte(b: u8) -> bool {
+    if b <= 32u8 || b == 127u8 { return false }
+    if b == 43u8 || b == 35u8 { return false }
+    true
+}
+
+pub fn validate_topic(topic: str) -> Result<(), SensorError> {
+    let n = topic.len()
+    if n == 0u64 || n > MAX_TOPIC_LEN {
+        return .Err(.InvalidTopic)
+    }
+    let segs = 1u64
+    for i in 0u64..n {
+        let b = topic.byte(i)
+        if !is_valid_topic_byte(b) {
+            return .Err(.InvalidTopic)
+        }
+        if b == 47u8 {
+            segs += 1u64
+            if segs > MAX_TOPIC_SEGMENTS {
+                return .Err(.InvalidTopic)
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn validate_topic_filter(filter: str) -> Result<(), SensorError> {
+    let n = filter.len()
+    if n == 0u64 || n > MAX_TOPIC_LEN {
+        return .Err(.InvalidFilter)
+    }
+    for i in 0u64..n {
+        let b = filter.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return .Err(.InvalidFilter)
+        }
+    }
+    let parts = match split_byte(filter, 47u8, MAX_TOPIC_SEGMENTS) {
+        .Ok(p) => p,
+        .Err(_) => return .Err(.InvalidFilter),
+    }
+    let count = parts.len()
+    for i in 0u64..count {
+        let seg = parts[i]
+        let has_hash = false
+        let has_plus = false
+        for j in 0u64..seg.len() {
+            let b = seg.byte(j)
+            if b == 35u8 { has_hash = true }
+            if b == 43u8 { has_plus = true }
+        }
+        if has_hash {
+            if seg.len() != 1u64 || i + 1u64 != count {
+                return .Err(.InvalidFilter)
+            }
+        }
+        if has_plus && seg.len() != 1u64 {
+            return .Err(.InvalidFilter)
+        }
+    }
+    .Ok(())
+}
+
+pub fn topic_matches(filter: str, topic: str) -> bool {
+    match validate_topic_filter(filter) {
+        .Ok(_) => {},
+        .Err(_) => return false,
+    }
+    match validate_topic(topic) {
+        .Ok(_) => {},
+        .Err(_) => return false,
+    }
+    let f_parts = match split_byte(filter, 47u8, MAX_TOPIC_SEGMENTS) {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    let t_parts = match split_byte(topic, 47u8, MAX_TOPIC_SEGMENTS) {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    let flen = f_parts.len()
+    let tlen = t_parts.len()
+    let fi = 0u64
+    let ti = 0u64
+    while fi < flen {
+        let fseg = f_parts[fi]
+        if fseg == "#" {
+            return true
+        }
+        if ti >= tlen {
+            return false
+        }
+        if fseg != "+" && fseg != t_parts[ti] {
+            return false
+        }
+        fi += 1u64
+        ti += 1u64
+        if fi + 1u64 == flen && f_parts[fi] == "#" && ti == tlen {
+            return true
+        }
+    }
+    ti == tlen
+}
+
+pub fn ChannelWindow.new(cap: u64) -> ChannelWindow {
+    ChannelWindow.with_alpha(cap, DEFAULT_EMA_ALPHA)
+}
+
+pub fn ChannelWindow.with_alpha(cap: u64, ema_alpha: f64) -> ChannelWindow {
+    let real_cap = if cap == 0u64 { 1u64 } else { cap }
+    let alpha = if is_finite_f64(ema_alpha) && ema_alpha > 0.0 && ema_alpha <= 1.0 {
+        ema_alpha
+    } else {
+        DEFAULT_EMA_ALPHA
+    }
+    let samples: Vec<f64> = []
+    let timestamps: Vec<u64> = []
+    for _ in 0u64..real_cap {
+        samples.push(0.0)
+        timestamps.push(0u64)
+    }
+    ChannelWindow {
+        cap: real_cap,
+        samples: move samples,
+        timestamps: move timestamps,
+        head: 0u64,
+        len: 0u64,
+        count: 0u64,
+        min: 0.0,
+        max: 0.0,
+        mean: 0.0,
+        ema: 0.0,
+        ema_alpha: alpha,
+        last_ts_ms: 0u64,
+        rate_hz: 0.0,
+    }
+}
+
+pub fn ChannelWindow.push(mut w: ChannelWindow, value: f64, ts_ms: u64) {
+    let v = safe_f64(value)
+    if w.count == 0u64 {
+        w.ema = v
+    } else {
+        w.ema = w.ema_alpha * v + (1.0 - w.ema_alpha) * w.ema
+    }
+    w.samples[w.head] = v
+    w.timestamps[w.head] = ts_ms
+    w.head = (w.head + 1u64) % w.cap
+    if w.len < w.cap {
+        w.len += 1u64
+    }
+    w.count += 1u64
+    w.last_ts_ms = ts_ms
+
+    let sum = 0.0
+    let lo = 0.0
+    let hi = 0.0
+    let oldest_ts = ts_ms
+    let newest_ts = ts_ms
+    let oldest_idx = if w.len < w.cap { 0u64 } else { w.head }
+    for i in 0u64..w.len {
+        let idx = (oldest_idx + i) % w.cap
+        let sv = w.samples[idx]
+        let st = w.timestamps[idx]
+        if i == 0u64 {
+            lo = sv
+            hi = sv
+            oldest_ts = st
+            newest_ts = st
+        } else {
+            if sv < lo { lo = sv }
+            if sv > hi { hi = sv }
+            if st < oldest_ts { oldest_ts = st }
+            if st > newest_ts { newest_ts = st }
+        }
+        sum += sv
+    }
+    w.min = lo
+    w.max = hi
+    w.mean = if w.len > 0u64 { sum / w.len.to_f64() } else { 0.0 }
+    if w.len >= 2u64 && newest_ts > oldest_ts {
+        let dt_ms = (newest_ts - oldest_ts).to_f64()
+        w.rate_hz = (w.len - 1u64).to_f64() * 1000.0 / dt_ms
+    } else {
+        w.rate_hz = 0.0
+    }
+}
+
+priv fn parse_u64_strict(s: str) -> Result<u64, SensorError> {
+    if s.is_empty() {
+        return .Err(.InvalidField)
+    }
+    for i in 0u64..s.len() {
+        if !is_ascii_digit(s.byte(i)) {
+            return .Err(.InvalidField)
+        }
+    }
+    try {
+        .Ok(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidField),
+        std.Overflow { .. } => .Err(.InvalidField),
+    }
+}
+
+priv fn parse_f64_strict(s: str) -> Result<f64, SensorError> {
+    if s.is_empty() {
+        return .Err(.InvalidField)
+    }
+    let v = try {
+        std.num.parse_f64(s)?
+    } catch {
+        std.Malformed { .. } => return .Err(.InvalidField),
+    }
+    if !is_finite_f64(v) {
+        return .Err(.InvalidField)
+    }
+    .Ok(v)
+}
+
+priv fn parse_nmea_time_ms(s: str) -> u64 {
+    if s.len() < 6u64 {
+        return 0u64
+    }
+    let hh = match parse_u64_strict(slice_str(s, 0u64, 2u64)) {
+        .Ok(v) => v,
+        .Err(_) => return 0u64,
+    }
+    let mm = match parse_u64_strict(slice_str(s, 2u64, 4u64)) {
+        .Ok(v) => v,
+        .Err(_) => return 0u64,
+    }
+    let ss_f = match parse_f64_strict(slice_str(s, 4u64, s.len())) {
+        .Ok(v) => v,
+        .Err(_) => return 0u64,
+    }
+    if hh >= 24u64 || mm >= 60u64 || ss_f < 0.0 || ss_f >= 60.0 {
+        return 0u64
+    }
+    ((hh * 3600u64 + mm * 60u64) * 1000u64) + (ss_f * 1000.0 + 0.5).to_u64()
+}
+
+priv fn parse_nmea_coord(raw: str, deg_digits: u64, hemi: str) -> Result<f64, SensorError> {
+    if raw.len() <= deg_digits + 1u64 || hemi.len() != 1u64 {
+        return .Err(.InvalidField)
+    }
+    let deg = parse_u64_strict(slice_str(raw, 0u64, deg_digits))?
+    let mins = parse_f64_strict(slice_str(raw, deg_digits, raw.len()))?
+    if mins < 0.0 || mins >= 60.0 {
+        return .Err(.InvalidField)
+    }
+    let val = deg.to_f64() + (mins / 60.0)
+    let h = hemi.byte(0u64)
+    if deg_digits == 2u64 {
+        if val > 90.0 { return .Err(.InvalidField) }
+        if h == 78u8 { return .Ok(val) }
+        if h == 83u8 { return .Ok(0.0 - val) }
+        .Err(.InvalidField)
+    } else {
+        if val > 180.0 { return .Err(.InvalidField) }
+        if h == 69u8 { return .Ok(val) }
+        if h == 87u8 { return .Ok(0.0 - val) }
+        .Err(.InvalidField)
+    }
+}
+
+pub fn parse_nmea_gga(sentence: str) -> Result<SensorReading, SensorError> {
+    if sentence.len() > MAX_NMEA_LEN {
+        return .Err(.PayloadTooLarge)
+    }
+    let line = sentence.trim()
+    let n = line.len()
+    if n < 6u64 || line.byte(0u64) != 36u8 {
+        return .Err(.InvalidSentence)
+    }
+    let star_pos = n
+    let found_star = false
+    for i in 1u64..n {
+        if line.byte(i) == 42u8 {
+            if found_star {
+                return .Err(.InvalidSentence)
+            }
+            star_pos = i
+            found_star = true
+        }
+    }
+    let body = if found_star {
+        if star_pos + 3u64 != n {
+            return .Err(.BadChecksum)
+        }
+        let .Some(hi) = parse_hex_nibble(line.byte(star_pos + 1u64)) else {
+            return .Err(.BadChecksum)
+        }
+        let .Some(lo) = parse_hex_nibble(line.byte(star_pos + 2u64)) else {
+            return .Err(.BadChecksum)
+        }
+        let expected = ((hi << 4u32) | lo).to_u8()
+        let actual = 0u8
+        for i in 1u64..star_pos {
+            actual = actual ^ line.byte(i)
+        }
+        if actual != expected {
+            return .Err(.BadChecksum)
+        }
+        slice_str(line, 0u64, star_pos)
+    } else {
+        line
+    }
+    let fields = split_byte(body, 44u8, 24u64)?
+    if fields.len() < 10u64 {
+        return .Err(.InvalidSentence)
+    }
+    let tag = fields[0u64]
+    if tag != "$$GPGGA" && tag != "$$GNGGA" {
+        return .Err(.InvalidSentence)
+    }
+    let ts_ms = parse_nmea_time_ms(fields[1u64])
+    let lat_deg = parse_nmea_coord(fields[2u64], 2u64, fields[3u64])?
+    let lon_deg = parse_nmea_coord(fields[4u64], 3u64, fields[5u64])?
+    let fix_q = if fields[6u64].is_empty() {
+        0u64
+    } else {
+        parse_u64_strict(fields[6u64])?
+    }
+    let quality = if fix_q == 0u64 {
+        0.0f32
+    } else if fix_q == 1u64 || fix_q == 2u64 || fix_q == 4u64 || fix_q == 5u64 {
+        1.0f32
+    } else {
+        0.5f32
+    }
+    let alt_m = if fields[9u64].is_empty() {
+        0.0
+    } else {
+        parse_f64_strict(fields[9u64])?
+    }
+    .Ok(SensorReading {
+        topic: "gps/gga",
+        ts_ms: ts_ms,
+        seq: 0u64,
+        quality: quality,
+        value: .GeoPoint { lat_deg: lat_deg, lon_deg: lon_deg, alt_m: alt_m },
+    })
+}
+
+pub fn parse_kv_telemetry(line: str, ts_ms: u64) -> Result<Vec<SensorReading>, SensorError> {
+    if line.len() > MAX_KV_LINE_LEN {
+        return .Err(.PayloadTooLarge)
+    }
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        let empty: Vec<SensorReading> = []
+        return .Ok(move empty)
+    }
+    let pairs = split_byte(trimmed, 44u8, MAX_KV_PAIRS)?
+    let out: Vec<SensorReading> = []
+    for i in 0u64..pairs.len() {
+        let pair = pairs[i].trim()
+        if pair.is_empty() {
+            return .Err(.InvalidField)
+        }
+        let eq_pos = for j in 0u64..pair.len() {
+            if pair.byte(j) == 61u8 {
+                break j
+            }
+        } else {
+            return .Err(.InvalidField)
+        }
+        let key = slice_str(pair, 0u64, eq_pos).trim()
+        let val_s = slice_str(pair, eq_pos + 1u64, pair.len()).trim()
+        validate_topic(key)?
+        let v = parse_f64_strict(val_s)?
+        out.push(SensorReading {
+            topic: key,
+            ts_ms: ts_ms,
+            seq: i,
+            quality: 1.0f32,
+            value: .Scalar { v: v },
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn jc_skip_ws(mut c: JsonCursor) {
+    while c.pos < c.len {
+        let b = c.src.byte(c.pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            c.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn jc_parse_hex4(mut c: JsonCursor) -> Result<u32, SensorError> {
+    if c.pos + 4u64 > c.len {
+        return .Err(.InvalidJson)
+    }
+    let acc = 0u32
+    for _ in 0u64..4u64 {
+        let .Some(d) = parse_hex_nibble(c.src.byte(c.pos)) else {
+            return .Err(.InvalidJson)
+        }
+        acc = (acc << 4u32) | d
+        c.pos += 1u64
+    }
+    .Ok(acc)
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) -> bool {
+    if cp <= 0x7fu32 {
+        out.push_byte(cp.to_u8())
+        true
+    } else if cp <= 0x7ffu32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+        true
+    } else if cp >= 0xd800u32 && cp <= 0xdfffu32 {
+        false
+    } else if cp <= 0xffffu32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+        true
+    } else if cp <= 0x10ffffu32 {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+        true
+    } else {
+        false
+    }
+}
+
+priv fn jc_parse_string(mut c: JsonCursor) -> Result<str, SensorError> {
+    jc_skip_ws(mut c)
+    if c.pos >= c.len || c.src.byte(c.pos) != 34u8 {
+        return .Err(.InvalidJson)
+    }
+    c.pos += 1u64
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    while c.pos < c.len {
+        let b = c.src.byte(c.pos)
+        if b == 34u8 {
+            c.pos += 1u64
+            return .Ok(bytes_to_str_lossy(out))
+        }
+        if b < 32u8 {
+            return .Err(.InvalidJson)
+        }
+        if b == 92u8 {
+            c.pos += 1u64
+            if c.pos >= c.len {
+                return .Err(.InvalidJson)
+            }
+            let esc = c.src.byte(c.pos)
+            c.pos += 1u64
+            if esc == 34u8 { out.push_byte(34u8) }
+            else if esc == 92u8 { out.push_byte(92u8) }
+            else if esc == 47u8 { out.push_byte(47u8) }
+            else if esc == 98u8 { out.push_byte(8u8) }
+            else if esc == 102u8 { out.push_byte(12u8) }
+            else if esc == 110u8 { out.push_byte(10u8) }
+            else if esc == 114u8 { out.push_byte(13u8) }
+            else if esc == 116u8 { out.push_byte(9u8) }
+            else if esc == 117u8 {
+                let cp = jc_parse_hex4(mut c)?
+                if cp >= 0xd800u32 && cp <= 0xdbffu32 {
+                    if c.pos + 2u64 > c.len || c.src.byte(c.pos) != 92u8 || c.src.byte(c.pos + 1u64) != 117u8 {
+                        return .Err(.InvalidJson)
+                    }
+                    c.pos += 2u64
+                    let lo = jc_parse_hex4(mut c)?
+                    if lo < 0xdc00u32 || lo > 0xdfffu32 {
+                        return .Err(.InvalidJson)
+                    }
+                    let full = 0x10000u32 + ((cp - 0xd800u32) << 10u32) + (lo - 0xdc00u32)
+                    if !push_utf8_cp(mut out, full) {
+                        return .Err(.InvalidJson)
+                    }
+                } else if !push_utf8_cp(mut out, cp) {
+                    return .Err(.InvalidJson)
+                }
+            } else {
+                return .Err(.InvalidJson)
+            }
+        } else {
+            out.push_byte(b)
+            c.pos += 1u64
+        }
+    }
+    .Err(.InvalidJson)
+}
+
+priv fn jc_skip_number(mut c: JsonCursor) -> Result<(), SensorError> {
+    if c.pos < c.len && c.src.byte(c.pos) == 45u8 {
+        c.pos += 1u64
+    }
+    if c.pos >= c.len || !is_ascii_digit(c.src.byte(c.pos)) {
+        return .Err(.InvalidJson)
+    }
+    if c.src.byte(c.pos) == 48u8 {
+        c.pos += 1u64
+    } else {
+        while c.pos < c.len && is_ascii_digit(c.src.byte(c.pos)) {
+            c.pos += 1u64
+        }
+    }
+    if c.pos < c.len && c.src.byte(c.pos) == 46u8 {
+        c.pos += 1u64
+        if c.pos >= c.len || !is_ascii_digit(c.src.byte(c.pos)) {
+            return .Err(.InvalidJson)
+        }
+        while c.pos < c.len && is_ascii_digit(c.src.byte(c.pos)) {
+            c.pos += 1u64
+        }
+    }
+    if c.pos < c.len && (c.src.byte(c.pos) == 101u8 || c.src.byte(c.pos) == 69u8) {
+        c.pos += 1u64
+        if c.pos < c.len && (c.src.byte(c.pos) == 43u8 || c.src.byte(c.pos) == 45u8) {
+            c.pos += 1u64
+        }
+        if c.pos >= c.len || !is_ascii_digit(c.src.byte(c.pos)) {
+            return .Err(.InvalidJson)
+        }
+        while c.pos < c.len && is_ascii_digit(c.src.byte(c.pos)) {
+            c.pos += 1u64
+        }
+    }
+    .Ok(())
+}
+
+priv fn jc_skip_primitive(mut c: JsonCursor) -> Result<(), SensorError> {
+    jc_skip_ws(mut c)
+    if c.pos >= c.len {
+        return .Err(.InvalidJson)
+    }
+    let b = c.src.byte(c.pos)
+    if b == 116u8 {
+        if c.pos + 4u64 <= c.len && slice_str(c.src, c.pos, c.pos + 4u64) == "true" {
+            c.pos += 4u64
+            return .Ok(())
+        }
+        return .Err(.InvalidJson)
+    }
+    if b == 102u8 {
+        if c.pos + 5u64 <= c.len && slice_str(c.src, c.pos, c.pos + 5u64) == "false" {
+            c.pos += 5u64
+            return .Ok(())
+        }
+        return .Err(.InvalidJson)
+    }
+    if b == 110u8 {
+        if c.pos + 4u64 <= c.len && slice_str(c.src, c.pos, c.pos + 4u64) == "null" {
+            c.pos += 4u64
+            return .Ok(())
+        }
+        return .Err(.InvalidJson)
+    }
+    if b == 45u8 || is_ascii_digit(b) {
+        return jc_skip_number(mut c)
+    }
+    .Err(.InvalidJson)
+}
+
+priv fn parse_json_fields(src: str) -> Result<Vec<JsonField>, SensorError> {
+    if src.len() > MAX_JSON_LEN {
+        return .Err(.PayloadTooLarge)
+    }
+    let c = JsonCursor { src: src.clone(), len: src.len(), pos: 0u64 }
+    jc_skip_ws(mut c)
+    if c.pos >= c.len || c.src.byte(c.pos) != 123u8 {
+        return .Err(.InvalidJson)
+    }
+    c.pos += 1u64
+    let fields: Vec<JsonField> = []
+    jc_skip_ws(mut c)
+    if c.pos < c.len && c.src.byte(c.pos) == 125u8 {
+        c.pos += 1u64
+        jc_skip_ws(mut c)
+        if c.pos != c.len {
+            return .Err(.InvalidJson)
+        }
+        return .Ok(move fields)
+    }
+    loop {
+        if fields.len() >= MAX_JSON_FIELDS {
+            return .Err(.TooManyFields)
+        }
+        let key = jc_parse_string(mut c)?
+        for i in 0u64..fields.len() {
+            if fields[i].key == key {
+                return .Err(.InvalidJson)
+            }
+        }
+        jc_skip_ws(mut c)
+        if c.pos >= c.len || c.src.byte(c.pos) != 58u8 {
+            return .Err(.InvalidJson)
+        }
+        c.pos += 1u64
+        jc_skip_ws(mut c)
+        if c.pos >= c.len {
+            return .Err(.InvalidJson)
+        }
+        let val_start = c.pos
+        let is_str = c.src.byte(c.pos) == 34u8
+        let str_val = if is_str {
+            jc_parse_string(mut c)?
+        } else {
+            jc_skip_primitive(mut c)?
+            ""
+        }
+        let raw = slice_str(c.src, val_start, c.pos)
+        fields.push(JsonField { key: key, raw: raw, str_val: str_val, is_string: is_str })
+        jc_skip_ws(mut c)
+        if c.pos >= c.len {
+            return .Err(.InvalidJson)
+        }
+        let sep = c.src.byte(c.pos)
+        if sep == 44u8 {
+            c.pos += 1u64
+        } else if sep == 125u8 {
+            c.pos += 1u64
+            jc_skip_ws(mut c)
+            if c.pos != c.len {
+                return .Err(.InvalidJson)
+            }
+            return .Ok(move fields)
+        } else {
+            return .Err(.InvalidJson)
+        }
+    }
+}
+
+pub fn parse_json_reading(json: str) -> Result<SensorReading, SensorError> {
+    let fields = parse_json_fields(json)?
+    let has_topic = false
+    let topic = ""
+    let ts_ms = 0u64
+    let seq = 0u64
+    let has_value = false
+    let val = 0.0
+    let quality = 1.0f32
+
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        if f.key == "topic" {
+            if !f.is_string {
+                return .Err(.InvalidJson)
+            }
+            topic = f.str_val.clone()
+            has_topic = true
+        } else if f.key == "ts_ms" {
+            if f.is_string {
+                return .Err(.InvalidJson)
+            }
+            ts_ms = parse_u64_strict(f.raw)?
+        } else if f.key == "seq" {
+            if f.is_string {
+                return .Err(.InvalidJson)
+            }
+            seq = parse_u64_strict(f.raw)?
+        } else if f.key == "value" {
+            if f.is_string {
+                return .Err(.InvalidJson)
+            }
+            val = parse_f64_strict(f.raw)?
+            has_value = true
+        } else if f.key == "quality" {
+            if f.is_string {
+                return .Err(.InvalidJson)
+            }
+            let q = parse_f64_strict(f.raw)?
+            if q < 0.0 || q > 1.0 {
+                return .Err(.InvalidField)
+            }
+            quality = q.to_f32()
+        }
+    }
+
+    if !has_topic || !has_value {
+        return .Err(.InvalidJson)
+    }
+    validate_topic(topic)?
+    .Ok(SensorReading {
+        topic: topic,
+        ts_ms: ts_ms,
+        seq: seq,
+        quality: quality,
+        value: .Scalar { v: val },
+    })
+}
+
+priv fn rule_matches_op(op: AlertOp, lo: f64, hi: f64, value: f64) -> bool {
+    match op {
+        .Gt => value > hi,
+        .Lt => value < lo,
+        .BandOut => value < lo || value > hi,
+        .StaleMs => false,
+    }
+}
+
+priv fn alert_reason(op: AlertOp) -> str {
+    match op {
+        .Gt => "above_threshold",
+        .Lt => "below_threshold",
+        .BandOut => "out_of_band",
+        .StaleMs => "stale_channel",
+    }
+}
+
+priv fn cooldown_allows(rs: RuleState, now_ms: u64) -> bool {
+    if !rs.has_fired {
+        return true
+    }
+    if now_ms < rs.last_fired_ts_ms {
+        return false
+    }
+    (now_ms - rs.last_fired_ts_ms) >= rs.rule.cooldown_ms
+}
+
+priv fn push_alert_capped(mut bus: SensorBus, ev: AlertEvent) {
+    if bus.max_alerts == 0u64 {
+        return
+    }
+    if bus.alerts.len() >= bus.max_alerts {
+        let keep: Vec<AlertEvent> = []
+        for i in 1u64..bus.alerts.len() {
+            let old = bus.alerts[i]
+            keep.push(AlertEvent {
+                rule_id: old.rule_id,
+                topic: old.topic.clone(),
+                ts_ms: old.ts_ms,
+                value: old.value,
+                reason: old.reason.clone(),
+            })
+        }
+        bus.alerts = move keep
+    }
+    bus.alerts.push(AlertEvent {
+        rule_id: ev.rule_id,
+        topic: ev.topic.clone(),
+        ts_ms: ev.ts_ms,
+        value: ev.value,
+        reason: ev.reason.clone(),
+    })
+}
+
+priv fn clone_alert_event(ev: AlertEvent) -> AlertEvent {
+    AlertEvent {
+        rule_id: ev.rule_id,
+        topic: ev.topic.clone(),
+        ts_ms: ev.ts_ms,
+        value: ev.value,
+        reason: ev.reason.clone(),
+    }
+}
+
+pub fn SensorBus.new() -> SensorBus {
+    SensorBus.with_limits(DEFAULT_MAX_CHANNELS, DEFAULT_WINDOW_CAP, DEFAULT_MAX_ALERTS)
+}
+
+pub fn SensorBus.with_limits(max_channels: u64, window_cap: u64, max_alerts: u64) -> SensorBus {
+    SensorBus {
+        subs: [],
+        rules: [],
+        channels: [],
+        alerts: [],
+        max_channels: if max_channels == 0u64 { 1u64 } else { max_channels },
+        window_cap: if window_cap == 0u64 { 1u64 } else { window_cap },
+        max_alerts: max_alerts,
+        next_sub_id: 1u32,
+        next_seq: 1u64,
+        published_total: 0u64,
+    }
+}
+
+pub fn SensorBus.subscribe(mut bus: SensorBus, filter: str) -> Result<u32, SensorError> {
+    validate_topic_filter(filter)?
+    if bus.subs.len() >= DEFAULT_MAX_SUBS {
+        return .Err(.TooManyEntries)
+    }
+    let id = bus.next_sub_id
+    bus.next_sub_id += 1u32
+    bus.subs.push(Subscription { id: id, filter: filter.clone(), matched: 0u64 })
+    .Ok(id)
+}
+
+pub fn SensorBus.unsubscribe(mut bus: SensorBus, sub_id: u32) -> bool {
+    let found = false
+    let keep: Vec<Subscription> = []
+    for i in 0u64..bus.subs.len() {
+        let s = bus.subs[i]
+        if s.id == sub_id && !found {
+            found = true
+        } else {
+            keep.push(Subscription { id: s.id, filter: s.filter.clone(), matched: s.matched })
+        }
+    }
+    if found {
+        bus.subs = move keep
+    }
+    found
+}
+
+pub fn SensorBus.add_alert_rule(mut bus: SensorBus, rule: AlertRule) -> Result<(), SensorError> {
+    validate_topic_filter(rule.topic_filter)?
+    if !is_finite_f64(rule.threshold_lo) || !is_finite_f64(rule.threshold_hi) {
+        return .Err(.InvalidField)
+    }
+    match rule.op {
+        .BandOut => {
+            if rule.threshold_lo > rule.threshold_hi {
+                return .Err(.InvalidField)
+            }
+        },
+        _ => {},
+    }
+    if bus.rules.len() >= DEFAULT_MAX_RULES {
+        return .Err(.TooManyEntries)
+    }
+    for i in 0u64..bus.rules.len() {
+        if bus.rules[i].rule.id == rule.id {
+            return .Err(.DuplicateId)
+        }
+    }
+    bus.rules.push(RuleState {
+        rule: AlertRule {
+            id: rule.id,
+            topic_filter: rule.topic_filter.clone(),
+            op: rule.op,
+            threshold_lo: rule.threshold_lo,
+            threshold_hi: rule.threshold_hi,
+            cooldown_ms: rule.cooldown_ms,
+        },
+        has_fired: false,
+        last_fired_ts_ms: 0u64,
+    })
+    .Ok(())
+}
+
+pub fn SensorBus.matching_count(bus: SensorBus, topic: str) -> u64 {
+    let hits = 0u64
+    for i in 0u64..bus.subs.len() {
+        if topic_matches(bus.subs[i].filter, topic) {
+            hits += 1u64
+        }
+    }
+    hits
+}
+
+pub fn SensorBus.publish(mut bus: SensorBus, reading: SensorReading) -> Result<Vec<AlertEvent>, SensorError> {
+    validate_topic(reading.topic)?
+    let seq = if reading.seq == 0u64 { bus.next_seq } else { reading.seq }
+    bus.next_seq += 1u64
+    bus.published_total += 1u64
+    let q = if is_finite_f32(reading.quality) && reading.quality >= 0.0f32 && reading.quality <= 1.0f32 {
+        reading.quality
+    } else {
+        0.0f32
+    }
+
+    let ch_idx = for i in 0u64..bus.channels.len() {
+        if bus.channels[i].topic == reading.topic {
+            break i
+        }
+    } else {
+        bus.channels.len()
+    }
+    let found_ch = ch_idx < bus.channels.len()
+    let scalar_opt = reading_scalar(reading.value)
+    if found_ch {
+        bus.channels[ch_idx].last_value = clone_value(reading.value)
+        bus.channels[ch_idx].last_quality = q
+        bus.channels[ch_idx].last_ts_ms = reading.ts_ms
+        bus.channels[ch_idx].last_seq = seq
+        match scalar_opt {
+            .Some(sv) => bus.channels[ch_idx].window.push(sv, reading.ts_ms),
+            .None => {},
+        }
+    } else {
+        if bus.channels.len() >= bus.max_channels {
+            return .Err(.TooManyEntries)
+        }
+        let win = ChannelWindow.new(bus.window_cap)
+        match scalar_opt {
+            .Some(sv) => win.push(sv, reading.ts_ms),
+            .None => {},
+        }
+        bus.channels.push(ChannelEntry {
+            topic: reading.topic.clone(),
+            last_value: clone_value(reading.value),
+            last_quality: q,
+            last_ts_ms: reading.ts_ms,
+            last_seq: seq,
+            window: move win,
+        })
+    }
+
+    for i in 0u64..bus.subs.len() {
+        if topic_matches(bus.subs[i].filter, reading.topic) {
+            bus.subs[i].matched += 1u64
+        }
+    }
+
+    let fired: Vec<AlertEvent> = []
+    match scalar_opt {
+        .Some(sv) => {
+            for i in 0u64..bus.rules.len() {
+                let rule_id = bus.rules[i].rule.id
+                let rule_filter = bus.rules[i].rule.topic_filter.clone()
+                let rule_op = bus.rules[i].rule.op
+                let rule_lo = bus.rules[i].rule.threshold_lo
+                let rule_hi = bus.rules[i].rule.threshold_hi
+                let allowed = cooldown_allows(bus.rules[i], reading.ts_ms)
+                if topic_matches(rule_filter, reading.topic) {
+                    if rule_matches_op(rule_op, rule_lo, rule_hi, sv) && allowed {
+                        bus.rules[i].has_fired = true
+                        bus.rules[i].last_fired_ts_ms = reading.ts_ms
+                        let ev = AlertEvent {
+                            rule_id: rule_id,
+                            topic: reading.topic.clone(),
+                            ts_ms: reading.ts_ms,
+                            value: sv,
+                            reason: alert_reason(rule_op),
+                        }
+                        push_alert_capped(mut bus, clone_alert_event(ev))
+                        fired.push(ev)
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    .Ok(move fired)
+}
+
+pub fn SensorBus.check_stale(mut bus: SensorBus, now_ms: u64) -> Vec<AlertEvent> {
+    let fired: Vec<AlertEvent> = []
+    for i in 0u64..bus.rules.len() {
+        let is_stale_rule = match bus.rules[i].rule.op {
+            .StaleMs => true,
+            _ => false,
+        }
+        if !is_stale_rule {
+            continue
+        }
+        let rule_id = bus.rules[i].rule.id
+        let rule_filter = bus.rules[i].rule.topic_filter.clone()
+        let limit_ms = if bus.rules[i].rule.threshold_hi > 0.0 {
+            bus.rules[i].rule.threshold_hi
+        } else {
+            bus.rules[i].rule.threshold_lo
+        }
+        for j in 0u64..bus.channels.len() {
+            let ch_topic = bus.channels[j].topic.clone()
+            let ch_ts = bus.channels[j].last_ts_ms
+            if !topic_matches(rule_filter, ch_topic) {
+                continue
+            }
+            if now_ms > ch_ts {
+                let age_ms = (now_ms - ch_ts).to_f64()
+                if age_ms > limit_ms && cooldown_allows(bus.rules[i], now_ms) {
+                    bus.rules[i].has_fired = true
+                    bus.rules[i].last_fired_ts_ms = now_ms
+                    let ev = AlertEvent {
+                        rule_id: rule_id,
+                        topic: ch_topic,
+                        ts_ms: now_ms,
+                        value: age_ms,
+                        reason: alert_reason(.StaleMs),
+                    }
+                    push_alert_capped(mut bus, clone_alert_event(ev))
+                    fired.push(ev)
+                }
+            }
+        }
+    }
+    move fired
+}
+
+pub fn SensorBus.channel_stats(bus: SensorBus, topic: str) -> Option<ChannelStats> {
+    for i in 0u64..bus.channels.len() {
+        let ch = bus.channels[i]
+        if ch.topic == topic {
+            return .Some(ChannelStats {
+                count: ch.window.count,
+                len: ch.window.len,
+                min: ch.window.min,
+                max: ch.window.max,
+                mean: ch.window.mean,
+                ema: ch.window.ema,
+                last_ts_ms: ch.last_ts_ms,
+                rate_hz: ch.window.rate_hz,
+                last_seq: ch.last_seq,
+            })
+        }
+    }
+    .None
+}
+
+pub fn SensorBus.recent_alerts(bus: SensorBus, limit: u64) -> Vec<AlertEvent> {
+    let out: Vec<AlertEvent> = []
+    let n = bus.alerts.len()
+    if limit == 0u64 || n == 0u64 {
+        return move out
+    }
+    let start = if limit >= n { 0u64 } else { n - limit }
+    for i in start..n {
+        out.push(clone_alert_event(bus.alerts[i]))
+    }
+    move out
+}
+
+priv fn push_value_json(mut out: std.bytes.Bytes, val: SensorValue) {
+    match val {
+        .Scalar { v } => {
+            out.push_str("{\"kind\":\"scalar\",\"value\":")
+            push_f64_json(mut out, v)
+            out.push_byte(125u8)
+        },
+        .Vec3 { x, y, z } => {
+            out.push_str("{\"kind\":\"vec3\",\"x\":")
+            push_f64_json(mut out, x)
+            out.push_str(",\"y\":")
+            push_f64_json(mut out, y)
+            out.push_str(",\"z\":")
+            push_f64_json(mut out, z)
+            out.push_byte(125u8)
+        },
+        .GeoPoint { lat_deg, lon_deg, alt_m } => {
+            out.push_str("{\"kind\":\"geo\",\"lat_deg\":")
+            push_f64_json(mut out, lat_deg)
+            out.push_str(",\"lon_deg\":")
+            push_f64_json(mut out, lon_deg)
+            out.push_str(",\"alt_m\":")
+            push_f64_json(mut out, alt_m)
+            out.push_byte(125u8)
+        },
+        .Status { code, text } => {
+            out.push_str("{\"kind\":\"status\",\"code\":")
+            push_i32_json(mut out, code)
+            out.push_str(",\"text\":")
+            push_json_str(mut out, text)
+            out.push_byte(125u8)
+        },
+        .Spectrum { freq_hz, power_dbm, bw_hz } => {
+            out.push_str("{\"kind\":\"spectrum\",\"freq_hz\":")
+            out.push_u64(freq_hz.to_u64())
+            out.push_str(",\"power_dbm\":")
+            push_f64_json(mut out, power_dbm)
+            out.push_str(",\"bw_hz\":")
+            push_f64_json(mut out, bw_hz)
+            out.push_byte(125u8)
+        },
+        .RawLen { len } => {
+            out.push_str("{\"kind\":\"bytes\",\"len\":")
+            out.push_u64(len)
+            out.push_byte(125u8)
+        },
+    }
+}
+
+pub fn SensorBus.snapshot_json(bus: SensorBus) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"published_total\":")
+    out.push_u64(bus.published_total)
+    out.push_str(",\"subscription_count\":")
+    out.push_u64(bus.subs.len())
+    out.push_str(",\"rule_count\":")
+    out.push_u64(bus.rules.len())
+    out.push_str(",\"channels\":[")
+    for i in 0u64..bus.channels.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let ch = bus.channels[i]
+        out.push_str("{\"topic\":")
+        push_json_str(mut out, ch.topic)
+        out.push_str(",\"ts_ms\":")
+        out.push_u64(ch.last_ts_ms)
+        out.push_str(",\"seq\":")
+        out.push_u64(ch.last_seq)
+        out.push_str(",\"quality\":")
+        push_f64_json(mut out, ch.last_quality.to_f64())
+        out.push_str(",\"count\":")
+        out.push_u64(ch.window.count)
+        out.push_str(",\"mean\":")
+        push_f64_json(mut out, ch.window.mean)
+        out.push_str(",\"ema\":")
+        push_f64_json(mut out, ch.window.ema)
+        out.push_str(",\"min\":")
+        push_f64_json(mut out, ch.window.min)
+        out.push_str(",\"max\":")
+        push_f64_json(mut out, ch.window.max)
+        out.push_str(",\"rate_hz\":")
+        push_f64_json(mut out, ch.window.rate_hz)
+        out.push_str(",\"last\":")
+        push_value_json(mut out, ch.last_value)
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"recent_alerts\":[")
+    for i in 0u64..bus.alerts.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let a = bus.alerts[i]
+        out.push_str("{\"rule_id\":")
+        out.push_u64(a.rule_id.to_u64())
+        out.push_str(",\"topic\":")
+        push_json_str(mut out, a.topic)
+        out.push_str(",\"ts_ms\":")
+        out.push_u64(a.ts_ms)
+        out.push_str(",\"value\":")
+        push_f64_json(mut out, a.value)
+        out.push_str(",\"reason\":")
+        push_json_str(mut out, a.reason)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    bytes_to_str_lossy(out)
+}
