@@ -578,6 +578,21 @@ magic_set_look(2);          // LIT | BONE | HALFTONE | CRT | ASCII`
     code: `// web_map_studio — zero-import multi-domain atlas engine
 set_mode(4);                // 0:TOPO 1:NORMAL 2:SAT 3:GLOBE 4:GALAXY
 compute_hyperlane_route(2, 17);`
+  },
+  {
+    cmdId: 15,
+    name: "Cinema Studio",
+    primitive: "libs/cinema/* + bm_pathtrace",
+    wasmSize: "27.0 KB",
+    wasmBytes: "27,667 B",
+    gpuMs: "1.14 ms",
+    wgslLines: "5-Shot PBR + BeatGrid + SRT + Cornell PT + OKLCH",
+    href: "./web_cinema_studio/",
+    tagline: "Programmatic 5-shot cinema engine with rational fps timecode, BeatGrid, 3D PBR/wireframe framing audit, SRT cues, progressive 64x64 Cornell Box path tracer & OKLCH WCAG audit.",
+    guarantees: "caps: [] · 0 WASM imports · 36 exports · 1.14 ms Metal",
+    code: `// web_cinema_studio — zero-import cinema + path-trace engine
+set_bpm(120); set_pathtrace_enabled(1);
+step_studio(dt_ms); run_oklch_audit();`
   }
 ];
 
