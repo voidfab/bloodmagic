@@ -1,12 +1,12 @@
 # bloodmagic
 
-**`v1.0.0` · Live Browser Playground (22 Zero-Import Blood WASM + WebGPU Apps + Interactive [Storybook](https://voidfab.github.io/bloodmagic/storybook/) + [Architecture Guides](https://voidfab.github.io/bloodmagic/guides/)): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
+**`v1.0.0` · Live Browser Playground (23 Zero-Import Blood WASM + WebGPU Apps + Interactive [Storybook](https://voidfab.github.io/bloodmagic/storybook/) + [Architecture Guides](https://voidfab.github.io/bloodmagic/guides/)): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
 
-Modular, zero-realloc **Blood `0.0.19` Core UI/UX Primitive Suite (Waves A–P: `bm_dock`, `bm_forms`, `bm_overlay`, `bm_timeline`, `bm_app`, `bm_vector`, `bm_wgsl`, `bm_wgsl_suite`, `bm_devtools`, `bm_cabi` v3, `bm_effects`, `bm_verify`, `bm_parallel`, `bm_signals`, `bm_anim`, `bm_a11y`, `bm_text_shaper`, `bm_canvas_pro`, `bm_markdown`, `bm_tree`, `bm_toast_sheet`, `bm_storybook`, `bm_ime_input`, `bm_clipboard_dnd`, `bm_multiwindow`, `bm_platform_gpu`, `bm_chat_stream`, `bm_diff_viewer`, `bm_data_inspector`, `bm_agent_canvas`, `bm_grid_sheet`, `bm_calendar_gantt`, `bm_chart_3d_geo`, `bm_scene3d_gltf`, `bm_crdt_text`, `bm_state_persist`, `bm_query`, `bm_render_graph`, `bm_atlas_pack`, `bm_plugin_wasm`, `bm_perf_lab`, `bm_cli_scaffold` + `rust/bloodmagic-gpui` v3 + `examples/gpui_host_demo`) + Cross-Platform Zero-CoreText Typography (`bm_font` / `bm_type` `PureBlood` mode) + Single-Source WGSL Shader Pipeline (`bm_optics`/`bm_wgsl`/`bm_wgsl_suite`/`bnaga`) + Live 22-App Blood WASM & WebGPU Playground + 50-Primitive Storybook + 4 Architecture Guides (`docs/`) + Apple Silicon Metal GPU Compute + 3D Split-Flap Mechanical Boards + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + 2D Raymarched SDF Lighting + Verlet Switchboard Physics + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
+Modular, zero-realloc **Blood `0.0.19` Core UI/UX Primitive Suite (Waves A–P: `bm_dock`, `bm_forms`, `bm_overlay`, `bm_timeline`, `bm_app`, `bm_vector`, `bm_wgsl`, `bm_wgsl_suite`, `bm_devtools`, `bm_cabi` v3, `bm_effects`, `bm_verify`, `bm_parallel`, `bm_signals`, `bm_anim`, `bm_a11y`, `bm_text_shaper`, `bm_canvas_pro`, `bm_markdown`, `bm_tree`, `bm_toast_sheet`, `bm_storybook`, `bm_ime_input`, `bm_clipboard_dnd`, `bm_multiwindow`, `bm_platform_gpu`, `bm_chat_stream`, `bm_diff_viewer`, `bm_data_inspector`, `bm_agent_canvas`, `bm_grid_sheet`, `bm_calendar_gantt`, `bm_chart_3d_geo`, `bm_scene3d_gltf`, `bm_crdt_text`, `bm_state_persist`, `bm_query`, `bm_render_graph`, `bm_atlas_pack`, `bm_plugin_wasm`, `bm_perf_lab`, `bm_cli_scaffold`, `bm_magic_{motion,instruments,looks,map,world}` + `rust/bloodmagic-gpui` v3 + `examples/gpui_host_demo`) + Cross-Platform Zero-CoreText Typography (`bm_font` / `bm_type` `PureBlood` mode) + Single-Source WGSL Shader Pipeline (`bm_optics`/`bm_wgsl`/`bm_wgsl_suite`/`bnaga`) + Live 23-App Blood WASM & WebGPU Playground + 55-Primitive Storybook + 4 Architecture Guides (`docs/`) + Apple Silicon Metal GPU Compute + 3D Split-Flap Mechanical Boards + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + 2D Raymarched SDF Lighting + Verlet Switchboard Physics + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
 
 ## Live Blood WASM + WebGPU Browser Playground (`docs/`)
 
-Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/bloodmagic/) (or run `python3 -m http.server 8080 --directory docs` locally — zero build step, zero external CDNs, zero JS host imports) to interact with the live Blood `0.0.19` WASM workbench (`playground_core.wasm`, `22.1 KB`), the [**50-primitive Storybook**](https://voidfab.github.io/bloodmagic/storybook/) (`docs/storybook/`), the [**4 architecture guides**](https://voidfab.github.io/bloodmagic/guides/) (`docs/guides/`), and **22** standalone freestanding Blood WASM + WebGPU WGSL showcases:
+Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/bloodmagic/) (or run `python3 -m http.server 8080 --directory docs` locally — zero build step, zero external CDNs, zero JS host imports) to interact with the live Blood `0.0.19` WASM workbench (`playground_core.wasm`, `22.1 KB`), the [**55-primitive Storybook**](https://voidfab.github.io/bloodmagic/storybook/) (`docs/storybook/`), the [**4 architecture guides**](https://voidfab.github.io/bloodmagic/guides/) (`docs/guides/`), and **23** standalone freestanding Blood WASM + WebGPU WGSL showcases:
 
 | App | Path | Primitive | WASM Core (0 Imports) | Highlights |
 | --- | --- | --- | --- | --- |
@@ -32,6 +32,7 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | **Toast & Sheet Studio** | `docs/web_toast_studio/` | `bm_toast_sheet` | `15.5 KB` | Physics-stacked swipe-to-dismiss toasts, `CancelToken` progress queue, 4-edge snap-detent drawers/sheets & `linear` guards |
 | **Prism Canvas** | `docs/web_prism_canvas/` | 10 core libraries | `8.3 KB` | Flagship spatial workspace: `bm_canvas_pro`, `bm_markdown`, `bm_tree`, `bm_toast_sheet`, `bm_signals`, `bm_anim`, `bm_a11y`, `bm_effects`, `bm_devtools`, `bm_charts` |
 | **Collab Studio** | `docs/web_collab_studio/` | `bm_crdt_text` + RGA/LWW | `23.4 KB` | Offline-first 2-peer RGA collaborative text & LWW whiteboard with latency, out-of-order, duplicate & partition toggles (200-op chaos verified) |
+| **Magic Page** | `docs/web_magic_page/` | `libs/magic/*` (5 crates) | `26.0 KB` | 4-page kinetic console: plain-to-lit `ARM` wavefront, 2,000-dot `Swarm`, `Iris`, `Meridian Island` bathymetry/isolines/A*, `1+6 FeedWall` & `HALFTONE` `FanDial` (`1.53 ms` native Metal) |
 
 ## Repository Layout
 
@@ -46,14 +47,14 @@ bloodmagic/
 │   ├── instruments/   15 tactile hardware & anthology crates (bm_splitflap, bm_patchbay, bm_lidar, bm_controls, bm_terminal, ...)
 │   └── magic/          5 kinetic Magic Page crates (bm_magic_motion, bm_magic_instruments, bm_magic_looks, bm_magic_map, bm_magic_world)
 ├── tools/             bm_cli_scaffold starter generator CLI
-├── examples/          43 flagship Blood apps + gpui_host_demo (Rust/GPUI)
+├── examples/          44 flagship Blood apps + gpui_host_demo (Rust/GPUI)
 ├── rust/              bloodmagic-gpui safe Rust & GPUI integration crate
-├── docs/              22 zero-import WASM apps, 50-primitive Storybook & 4 architecture guides
+├── docs/              23 zero-import WASM apps, 55-primitive Storybook & 4 architecture guides
 ├── scripts/           compile_wgsl.sh, package_app.sh, bake_entity.py
 └── web/               freestanding WASM build harness
 ```
 
-## Workspace Packages (`132` Members) + `rust/bloodmagic-gpui` + `examples/gpui_host_demo` + Live Web Playground (`docs/`)
+## Workspace Packages (`133` Members) + `rust/bloodmagic-gpui` + `examples/gpui_host_demo` + Live Web Playground (`docs/`)
 
 ### 89 Core MIT Libraries & Tooling
 

@@ -548,6 +548,21 @@ let vis = tree.visible_slice(scroll_y, view_h, 24.0);`
     code: `// web_collab_studio — zero-import 2-peer CRDT convergence
 let delta = peer_a.export_delta_since(peer_b.clock);
 peer_b.apply_delta(delta); // SEC-convergent`
+  },
+  {
+    cmdId: 13,
+    name: "Magic Page",
+    primitive: "libs/magic/* (5 crates)",
+    wasmSize: "26.0 KB",
+    wasmBytes: "26,585 B",
+    gpuMs: "1.53 ms",
+    wgslLines: "ARM Wavefront + Island Map + Halftone",
+    href: "./web_magic_page/",
+    tagline: "Flagship 4-page kinetic console: plain-to-lit ARM wavefront, 2,000-dot Swarm, Iris, Meridian Island bathymetry/isolines/A*, 1+6 FeedWall & HALFTONE FanDial.",
+    guarantees: "caps: [] · 0 WASM imports · 49 exports · 1.53 ms Metal",
+    code: `// web_magic_page — zero-import Magic Page engine
+magic_toggle_arm();         // circular plain <-> lit wavefront
+magic_set_look(2);          // LIT | BONE | HALFTONE | CRT | ASCII`
   }
 ];
 
