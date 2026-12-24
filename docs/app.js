@@ -593,6 +593,21 @@ compute_hyperlane_route(2, 17);`
     code: `// web_cinema_studio — zero-import cinema + path-trace engine
 set_bpm(120); set_pathtrace_enabled(1);
 step_studio(dt_ms); run_oklch_audit();`
+  },
+  {
+    cmdId: 16,
+    name: "Fluid + SDF Studio",
+    primitive: "bm_fluid_fx + bm_sdf3d + bm_layout_grid",
+    wasmSize: "20.3 KB",
+    wasmBytes: "20,813 B",
+    gpuMs: "0.65 ms",
+    wgslLines: "Navier-Stokes + CSG Gyroid + CSS Grid 2D",
+    href: "./web_fluid_sdf/",
+    tagline: "Interactive 2D Eulerian Stable Fluids (vorticity/curl/Jacobi), CSG 3D SDF sphere-trace raymarcher (gyroid/soft shadows/AO) & 2D CSS-Grid auto-fit/dense/RTL solver.",
+    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.65 ms Metal",
+    code: `// web_fluid_sdf — zero-import fluid + SDF + grid engine
+set_mode(0); fluid_burst(0.5, 0.5);
+step_studio(dt_ms);`
   }
 ];
 
