@@ -1,0 +1,1187 @@
+namespace bm_patch_diff
+
+/// Magic identifier (`"BPD1"`) at the start of every binary delta header.
+pub const BPD_MAGIC: u32 = 0x42504431u32
+/// Current binary delta format version.
+pub const BPD_VERSION: u8 = 1u8
+/// Fixed byte size of the binary delta header.
+pub const BPD_HEADER_SIZE: u64 = 29u64
+/// Default maximum output bytes accepted by `apply_binary_delta`.
+pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 16777216u64
+/// Default edit-distance ceiling for `diff_lines`.
+pub const DEFAULT_MAX_EDIT_DISTANCE: u64 = 1024u64
+/// Copy opcode in a binary delta op stream.
+pub const OP_COPY: u8 = 1u8
+/// Insert opcode in a binary delta op stream.
+pub const OP_INSERT: u8 = 2u8
+
+priv const CRC32C_POLY: u64 = 0x82f63b78u64
+priv const U32_MASK: u64 = 0xffffffffu64
+priv const NO_ENTRY: u64 = 0xffffffffffffffffu64
+priv const ROLL_WIN: u64 = 8u64
+priv const ROLL_BASE: u64 = 257u64
+priv const HT_SIZE: u64 = 4096u64
+priv const HT_MASK: u64 = 4095u64
+priv const B_LF: u8 = 10u8
+priv const B_SPACE: u8 = 32u8
+priv const B_PLUS: u8 = 43u8
+priv const B_COMMA: u8 = 44u8
+priv const B_MINUS: u8 = 45u8
+priv const B_ZERO: u8 = 48u8
+priv const B_NINE: u8 = 57u8
+priv const B_AT: u8 = 64u8
+
+/// Errors returned by binary delta, line-diff, and unified-patch operations.
+@derive(Copy)
+pub enum PatchError {
+    Truncated,
+    BadMagic,
+    BadVersion,
+    SourceLengthMismatch,
+    PreCrcMismatch,
+    PostCrcMismatch,
+    OutOfBoundsCopy,
+    OutputLimitExceeded,
+    InvalidOpcode,
+    EditLimitExceeded,
+    ContextMismatch,
+    MalformedPatch,
+}
+
+/// Edit tag for a single line in a Myers diff script.
+@derive(Copy)
+pub enum DiffTag {
+    Equal,
+    Delete,
+    Insert,
+}
+
+/// Single line entry in a Myers edit script.
+pub struct DiffEdit {
+    pub tag: DiffTag,
+    pub old_line: u64,
+    pub new_line: u64,
+    pub text: str,
+}
+
+/// Classification of a hunk produced by 3-way text merge.
+@derive(Copy)
+pub enum MergeHunkKind {
+    Clean,
+    Ours,
+    Theirs,
+    Conflict,
+}
+
+/// Contiguous span produced by `merge_3way`.
+pub struct MergeHunk {
+    pub kind: MergeHunkKind,
+    pub base_start: u64,
+    pub base_len: u64,
+    pub lines: Vec<str>,
+}
+
+/// Result returned by `merge_3way`.
+pub struct MergeResult {
+    pub merged: str,
+    pub has_conflicts: bool,
+    pub conflict_count: u64,
+    pub hunks: Vec<MergeHunk>,
+}
+
+priv struct LineChunk {
+    pub b_start: u64,
+    pub b_end: u64,
+    pub repl: Vec<str>,
+}
+
+@derive(Copy)
+priv struct HunkHeader {
+    pub old_start: u64,
+    pub old_count: u64,
+    pub new_start: u64,
+    pub new_count: u64,
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, value: u32) {
+    let v = value.to_u64()
+    out.push((v & 0xffu64).to_u8())
+    out.push(((v >> 8u64) & 0xffu64).to_u8())
+    out.push(((v >> 16u64) & 0xffu64).to_u8())
+    out.push(((v >> 24u64) & 0xffu64).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, value: u64) {
+    for i in 0u64..8u64 {
+        let shift = (i * 8u64) & 63u64
+        out.push(((value >> shift) & 0xffu64).to_u8())
+    }
+}
+
+priv fn read_u32_le(bytes: [u8], offset: u64) -> u32 {
+    let v = bytes[offset].to_u64()
+        | (bytes[offset + 1u64].to_u64() << 8u64)
+        | (bytes[offset + 2u64].to_u64() << 16u64)
+        | (bytes[offset + 3u64].to_u64() << 24u64)
+    (v & U32_MASK).to_u32()
+}
+
+priv fn read_u64_le(bytes: [u8], offset: u64) -> u64 {
+    let acc = 0u64
+    for i in 0u64..8u64 {
+        let shift = (i * 8u64) & 63u64
+        acc = acc | (bytes[offset + i].to_u64() << shift)
+    }
+    acc
+}
+
+/// Computes the Castagnoli CRC32C checksum over `bytes[start..end]`.
+pub fn crc32c_slice(bytes: [u8], start: u64, end: u64) -> u32 {
+    let n = bytes.len()
+    let hi = if end <= n { end } else { n }
+    let lo = if start <= hi { start } else { hi }
+    let crc = U32_MASK
+    let i = lo
+    while i < hi {
+        crc = (crc ^ bytes[i].to_u64()) & U32_MASK
+        for _bit in 0u64..8u64 {
+            let mask = 0u64.wrapping_sub(crc & 1u64) & U32_MASK
+            crc = ((crc >> 1u64) ^ (CRC32C_POLY & mask)) & U32_MASK
+        }
+        i += 1u64
+    }
+    ((crc ^ U32_MASK) & U32_MASK).to_u32()
+}
+
+/// Computes the Castagnoli CRC32C checksum over all bytes in `bytes`.
+pub fn crc32c(bytes: [u8]) -> u32 {
+    crc32c_slice(bytes, 0u64, bytes.len())
+}
+
+priv fn roll_pow() -> u64 {
+    let p = 1u64
+    for _i in 0u64..(ROLL_WIN - 1u64) {
+        p = p.wrapping_mul(ROLL_BASE) & U32_MASK
+    }
+    p
+}
+
+priv fn roll_hash_init(data: [u8], start: u64) -> u64 {
+    let h = 0u64
+    for i in 0u64..ROLL_WIN {
+        h = (h.wrapping_mul(ROLL_BASE)).wrapping_add(data[start + i].to_u64()) & U32_MASK
+    }
+    h
+}
+
+priv fn roll_hash_step(h: u64, old_b: u8, new_b: u8, pow_w: u64) -> u64 {
+    let drop_term = old_b.to_u64().wrapping_mul(pow_w) & U32_MASK
+    let trimmed = h.wrapping_sub(drop_term) & U32_MASK
+    (trimmed.wrapping_mul(ROLL_BASE)).wrapping_add(new_b.to_u64()) & U32_MASK
+}
+
+priv fn emit_insert(mut out: Vec<u8>, mut pending: Vec<u8>) {
+    if pending.len() == 0u64 {
+        return
+    }
+    out.push(OP_INSERT)
+    push_u64_le(mut out, pending.len())
+    for i in 0u64..pending.len() {
+        out.push(pending[i])
+    }
+    pending.clear()
+}
+
+priv fn emit_copy(mut out: Vec<u8>, offset: u64, length: u64) {
+    if length == 0u64 {
+        return
+    }
+    out.push(OP_COPY)
+    push_u64_le(mut out, offset)
+    push_u64_le(mut out, length)
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn win_match(src: [u8], si: u64, dst: [u8], di: u64) -> bool {
+    for i in 0u64..ROLL_WIN {
+        if src[si + i] != dst[di + i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Encodes a rolling-hash `BPD1` binary delta transforming `src` into `dst`.
+pub fn encode_binary_delta(src: [u8], dst: [u8]) -> Vec<u8> {
+    let src_len = src.len()
+    let dst_len = dst.len()
+    let pre_crc = crc32c(src)
+    let post_crc = crc32c(dst)
+    let out: Vec<u8> = []
+    push_u32_le(mut out, BPD_MAGIC)
+    out.push(BPD_VERSION)
+    push_u64_le(mut out, src_len)
+    push_u64_le(mut out, dst_len)
+    push_u32_le(mut out, pre_crc)
+    push_u32_le(mut out, post_crc)
+    if dst_len == 0u64 {
+        return out
+    }
+    if bytes_equal(src, dst) {
+        emit_copy(mut out, 0u64, src_len)
+        return out
+    }
+    if src_len < ROLL_WIN || dst_len < ROLL_WIN {
+        out.push(OP_INSERT)
+        push_u64_le(mut out, dst_len)
+        for i in 0u64..dst_len {
+            out.push(dst[i])
+        }
+        return out
+    }
+    let pow_w = roll_pow()
+    let ht: Vec<u64> = Vec.with_capacity(HT_SIZE)
+    for _i in 0u64..HT_SIZE {
+        ht.push(NO_ENTRY)
+    }
+    let stride = if src_len <= 16384u64 { 1u64 } else { 4u64 }
+    let last_src = src_len - ROLL_WIN
+    let si = 0u64
+    let sh = roll_hash_init(src, 0u64)
+    while si <= last_src {
+        let slot = sh & HT_MASK
+        ht[slot] = si
+        if stride == 1u64 {
+            if si < last_src {
+                sh = roll_hash_step(sh, src[si], src[si + ROLL_WIN], pow_w)
+            }
+            si += 1u64
+        } else {
+            si += stride
+            if si <= last_src {
+                sh = roll_hash_init(src, si)
+            }
+        }
+    }
+    let pending: Vec<u8> = []
+    let di = 0u64
+    let last_dst = dst_len - ROLL_WIN
+    let dh = roll_hash_init(dst, 0u64)
+    let dh_valid = true
+    while di < dst_len {
+        if di <= last_dst {
+            if !dh_valid {
+                dh = roll_hash_init(dst, di)
+                dh_valid = true
+            }
+            let cand = ht[dh & HT_MASK]
+            if cand != NO_ENTRY && win_match(src, cand, dst, di) {
+                let mlen = ROLL_WIN
+                while cand + mlen < src_len && di + mlen < dst_len && src[cand + mlen] == dst[di + mlen] {
+                    mlen += 1u64
+                }
+                emit_insert(mut out, mut pending)
+                emit_copy(mut out, cand, mlen)
+                di += mlen
+                dh_valid = false
+                continue
+            }
+            pending.push(dst[di])
+            if di < last_dst {
+                dh = roll_hash_step(dh, dst[di], dst[di + ROLL_WIN], pow_w)
+            } else {
+                dh_valid = false
+            }
+            di += 1u64
+        } else {
+            pending.push(dst[di])
+            di += 1u64
+        }
+    }
+    emit_insert(mut out, mut pending)
+    out
+}
+
+/// Applies a `BPD1` binary delta to `src`, enforcing magic, version, CRCs, bounds, and `max_output_bytes`.
+pub fn apply_binary_delta(src: [u8], patch: [u8], max_output_bytes: u64) -> Result<Vec<u8>, PatchError> {
+    let plen = patch.len()
+    if plen < BPD_HEADER_SIZE {
+        return .Err(.Truncated)
+    }
+    if read_u32_le(patch, 0u64) != BPD_MAGIC {
+        return .Err(.BadMagic)
+    }
+    if patch[4u64] != BPD_VERSION {
+        return .Err(.BadVersion)
+    }
+    let source_len = read_u64_le(patch, 5u64)
+    let target_len = read_u64_le(patch, 13u64)
+    let pre_crc = read_u32_le(patch, 21u64)
+    let post_crc = read_u32_le(patch, 25u64)
+    if source_len != src.len() {
+        return .Err(.SourceLengthMismatch)
+    }
+    if target_len > max_output_bytes {
+        return .Err(.OutputLimitExceeded)
+    }
+    if crc32c(src) != pre_crc {
+        return .Err(.PreCrcMismatch)
+    }
+    let out: Vec<u8> = Vec.with_capacity(target_len)
+    let pos = BPD_HEADER_SIZE
+    while pos < plen {
+        let op = patch[pos]
+        pos += 1u64
+        if op == OP_COPY {
+            if plen - pos < 16u64 {
+                return .Err(.Truncated)
+            }
+            let offset = read_u64_le(patch, pos)
+            let length = read_u64_le(patch, pos + 8u64)
+            pos += 16u64
+            if offset > src.len() || length > src.len() - offset {
+                return .Err(.OutOfBoundsCopy)
+            }
+            if length > target_len - out.len() {
+                return .Err(.OutputLimitExceeded)
+            }
+            for i in 0u64..length {
+                out.push(src[offset + i])
+            }
+        } else if op == OP_INSERT {
+            if plen - pos < 8u64 {
+                return .Err(.Truncated)
+            }
+            let length = read_u64_le(patch, pos)
+            pos += 8u64
+            if length > plen - pos {
+                return .Err(.Truncated)
+            }
+            if length > target_len - out.len() {
+                return .Err(.OutputLimitExceeded)
+            }
+            for i in 0u64..length {
+                out.push(patch[pos + i])
+            }
+            pos += length
+        } else {
+            return .Err(.InvalidOpcode)
+        }
+    }
+    if out.len() != target_len {
+        return .Err(.Truncated)
+    }
+    if crc32c(out) != post_crc {
+        return .Err(.PostCrcMismatch)
+    }
+    .Ok(out)
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn push_u64_dec(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let digits: Vec<u8> = []
+    let v = value
+    while v > 0u64 {
+        digits.push((B_ZERO.to_u64() + (v % 10u64)).to_u8())
+        v = v / 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    if end <= start {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(s.byte(i))
+    }
+    bytes_to_str(out)
+}
+
+priv fn ends_with_nl(s: str) -> bool {
+    let n = s.len()
+    n > 0u64 && s.byte(n - 1u64) == B_LF
+}
+
+priv fn split_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let n = text.len()
+    if n == 0u64 {
+        return lines
+    }
+    let start = 0u64
+    for i in 0u64..n {
+        if text.byte(i) == B_LF {
+            lines.push(slice_str(text, start, i))
+            start = i + 1u64
+        }
+    }
+    if start < n {
+        lines.push(slice_str(text, start, n))
+    }
+    lines
+}
+
+priv fn join_lines(lines: Vec<str>, trailing_nl: bool) -> str {
+    if lines.len() == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(lines.len() * 16u64)
+    for i in 0u64..lines.len() {
+        if i > 0u64 {
+            out.push_byte(B_LF)
+        }
+        out.push_str(lines[i])
+    }
+    if trailing_nl {
+        out.push_byte(B_LF)
+    }
+    bytes_to_str(out)
+}
+
+priv fn clone_str_vec(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i].clone())
+    }
+    out
+}
+
+priv fn str_vecs_equal(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn diff_lines_vecs(a: Vec<str>, b: Vec<str>, max_d: u64) -> Result<Vec<DiffEdit>, PatchError> {
+    let n = a.len()
+    let m = b.len()
+    let prefix = 0u64
+    while prefix < n && prefix < m && a[prefix] == b[prefix] {
+        prefix += 1u64
+    }
+    let suffix = 0u64
+    while suffix < n - prefix && suffix < m - prefix && a[n - 1u64 - suffix] == b[m - 1u64 - suffix] {
+        suffix += 1u64
+    }
+    let na = n - prefix - suffix
+    let nb = m - prefix - suffix
+    let out: Vec<DiffEdit> = []
+    for i in 0u64..prefix {
+        out.push(DiffEdit {
+            tag: .Equal,
+            old_line: i,
+            new_line: i,
+            text: a[i].clone(),
+        })
+    }
+    if na == 0u64 || nb == 0u64 {
+        if na + nb > max_d {
+            return .Err(.EditLimitExceeded)
+        }
+        for i in 0u64..na {
+            let oi = prefix + i
+            out.push(DiffEdit {
+                tag: .Delete,
+                old_line: oi,
+                new_line: prefix,
+                text: a[oi].clone(),
+            })
+        }
+        for j in 0u64..nb {
+            let nj = prefix + j
+            out.push(DiffEdit {
+                tag: .Insert,
+                old_line: prefix + na,
+                new_line: nj,
+                text: b[nj].clone(),
+            })
+        }
+        for s in 0u64..suffix {
+            let oi = n - suffix + s
+            let nj = m - suffix + s
+            out.push(DiffEdit {
+                tag: .Equal,
+                old_line: oi,
+                new_line: nj,
+                text: a[oi].clone(),
+            })
+        }
+        return .Ok(out)
+    }
+    let total = na + nb
+    let d_limit = if total < max_d { total } else { max_d }
+    let d_lim_i = d_limit.to_i64()
+    let na_i = na.to_i64()
+    let nb_i = nb.to_i64()
+    let offset = d_lim_i
+    let v_len = (2i64 * d_lim_i + 1i64).to_u64()
+    let v: Vec<i64> = Vec.with_capacity(v_len)
+    for _i in 0u64..v_len {
+        v.push(0i64)
+    }
+    let trace_data: Vec<i64> = []
+    let trace_starts: Vec<u64> = []
+    let found = false
+    let found_d = 0i64
+    let d = 0i64
+    while d <= d_lim_i {
+        let k = 0i64 - d
+        while k <= d {
+            let idx = (k + offset).to_u64()
+            let x = if k == 0i64 - d || (k != d && v[(k - 1i64 + offset).to_u64()] < v[(k + 1i64 + offset).to_u64()]) {
+                v[(k + 1i64 + offset).to_u64()]
+            } else {
+                v[(k - 1i64 + offset).to_u64()] + 1i64
+            }
+            let y = x - k
+            while x < na_i && y < nb_i && a[prefix + x.to_u64()] == b[prefix + y.to_u64()] {
+                x += 1i64
+                y += 1i64
+            }
+            v[idx] = x
+            if x >= na_i && y >= nb_i {
+                found = true
+                found_d = d
+                break
+            }
+            k += 2i64
+        }
+        trace_starts.push(trace_data.len())
+        let sk = 0i64 - d
+        while sk <= d {
+            trace_data.push(v[(sk + offset).to_u64()])
+            sk += 1i64
+        }
+        if found {
+            break
+        }
+        d += 1i64
+    }
+    if !found {
+        return .Err(.EditLimitExceeded)
+    }
+    let rev: Vec<DiffEdit> = []
+    let x = na_i
+    let y = nb_i
+    let bd = found_d
+    while bd > 0i64 {
+        let prev_d = bd - 1i64
+        let base_idx = trace_starts[prev_d.to_u64()]
+        let k = x - y
+        let prev_k = if k == 0i64 - bd {
+            k + 1i64
+        } else if k == bd {
+            k - 1i64
+        } else {
+            let left_v = trace_data[base_idx + (k - 1i64 + prev_d).to_u64()]
+            let right_v = trace_data[base_idx + (k + 1i64 + prev_d).to_u64()]
+            if left_v < right_v { k + 1i64 } else { k - 1i64 }
+        }
+        let prev_x = trace_data[base_idx + (prev_k + prev_d).to_u64()]
+        let prev_y = prev_x - prev_k
+        while x > prev_x && y > prev_y {
+            x -= 1i64
+            y -= 1i64
+            let oi = prefix + x.to_u64()
+            let nj = prefix + y.to_u64()
+            rev.push(DiffEdit {
+                tag: .Equal,
+                old_line: oi,
+                new_line: nj,
+                text: a[oi].clone(),
+            })
+        }
+        if x == prev_x {
+            let nj = prefix + prev_y.to_u64()
+            rev.push(DiffEdit {
+                tag: .Insert,
+                old_line: prefix + prev_x.to_u64(),
+                new_line: nj,
+                text: b[nj].clone(),
+            })
+        } else {
+            let oi = prefix + prev_x.to_u64()
+            rev.push(DiffEdit {
+                tag: .Delete,
+                old_line: oi,
+                new_line: prefix + prev_y.to_u64(),
+                text: a[oi].clone(),
+            })
+        }
+        x = prev_x
+        y = prev_y
+        bd -= 1i64
+    }
+    while x > 0i64 && y > 0i64 {
+        x -= 1i64
+        y -= 1i64
+        let oi = prefix + x.to_u64()
+        let nj = prefix + y.to_u64()
+        rev.push(DiffEdit {
+            tag: .Equal,
+            old_line: oi,
+            new_line: nj,
+            text: a[oi].clone(),
+        })
+    }
+    let ri = rev.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        let item = rev[ri]
+        out.push(DiffEdit {
+            tag: item.tag,
+            old_line: item.old_line,
+            new_line: item.new_line,
+            text: item.text.clone(),
+        })
+    }
+    for s in 0u64..suffix {
+        let oi = n - suffix + s
+        let nj = m - suffix + s
+        out.push(DiffEdit {
+            tag: .Equal,
+            old_line: oi,
+            new_line: nj,
+            text: a[oi].clone(),
+        })
+    }
+    .Ok(out)
+}
+
+priv fn fallback_replace_diff(old_text: str, new_text: str) -> Vec<DiffEdit> {
+    let a = split_lines(old_text)
+    let b = split_lines(new_text)
+    let out: Vec<DiffEdit> = []
+    for i in 0u64..a.len() {
+        out.push(DiffEdit {
+            tag: .Delete,
+            old_line: i,
+            new_line: 0u64,
+            text: a[i].clone(),
+        })
+    }
+    for j in 0u64..b.len() {
+        out.push(DiffEdit {
+            tag: .Insert,
+            old_line: a.len(),
+            new_line: j,
+            text: b[j].clone(),
+        })
+    }
+    out
+}
+
+/// Computes a deterministic Myers line-diff edit script with an explicit edit-distance bound.
+pub fn diff_lines_bounded(old_text: str, new_text: str, max_edit_distance: u64) -> Result<Vec<DiffEdit>, PatchError> {
+    let a = split_lines(old_text)
+    let b = split_lines(new_text)
+    diff_lines_vecs(a, b, max_edit_distance)
+}
+
+/// Computes a deterministic Myers line-diff edit script using `DEFAULT_MAX_EDIT_DISTANCE`.
+pub fn diff_lines(old_text: str, new_text: str) -> Vec<DiffEdit> {
+    match diff_lines_bounded(old_text, new_text, DEFAULT_MAX_EDIT_DISTANCE) {
+        .Ok(edits) => edits,
+        .Err(_) => fallback_replace_diff(old_text, new_text),
+    }
+}
+
+priv fn is_change(tag: DiffTag) -> bool {
+    match tag {
+        .Equal => false,
+        .Delete => true,
+        .Insert => true,
+    }
+}
+
+/// Formats a unified diff patch between `old_text` and `new_text` with `context_lines` of context.
+pub fn format_unified_diff(
+    old_name: str,
+    new_name: str,
+    old_text: str,
+    new_text: str,
+    context_lines: u64,
+) -> str {
+    let edits = diff_lines(old_text, new_text)
+    let elen = edits.len()
+    let has_change = for i in 0u64..elen {
+        if is_change(edits[i].tag) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_change {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(128u64 + old_name.len() + new_name.len() + elen * 16u64)
+    out.push_str("--- ")
+    out.push_str(old_name)
+    out.push_byte(B_LF)
+    out.push_str("+++ ")
+    out.push_str(new_name)
+    out.push_byte(B_LF)
+    let i = 0u64
+    while i < elen {
+        if !is_change(edits[i].tag) {
+            i += 1u64
+            continue
+        }
+        let h_start = if i > context_lines { i - context_lines } else { 0u64 }
+        let last_change = i
+        let j = i
+        while j < elen {
+            if is_change(edits[j].tag) {
+                last_change = j
+                j += 1u64
+            } else {
+                let gap = j - last_change
+                if gap <= context_lines * 2u64 {
+                    j += 1u64
+                } else {
+                    break
+                }
+            }
+        }
+        let h_end = if elen - last_change > context_lines {
+            last_change + context_lines + 1u64
+        } else {
+            elen
+        }
+        let old_count = 0u64
+        let new_count = 0u64
+        for k in h_start..h_end {
+            match edits[k].tag {
+                .Equal => {
+                    old_count += 1u64
+                    new_count += 1u64
+                }
+                .Delete => {
+                    old_count += 1u64
+                }
+                .Insert => {
+                    new_count += 1u64
+                }
+            }
+        }
+        let old_start0 = edits[h_start].old_line
+        let new_start0 = edits[h_start].new_line
+        let old_hdr = if old_count == 0u64 { old_start0 } else { old_start0 + 1u64 }
+        let new_hdr = if new_count == 0u64 { new_start0 } else { new_start0 + 1u64 }
+        out.push_str("@@ -")
+        push_u64_dec(mut out, old_hdr)
+        out.push_byte(B_COMMA)
+        push_u64_dec(mut out, old_count)
+        out.push_str(" +")
+        push_u64_dec(mut out, new_hdr)
+        out.push_byte(B_COMMA)
+        push_u64_dec(mut out, new_count)
+        out.push_str(" @@\n")
+        for k in h_start..h_end {
+            let prefix = match edits[k].tag {
+                .Equal => B_SPACE,
+                .Delete => B_MINUS,
+                .Insert => B_PLUS,
+            }
+            out.push_byte(prefix)
+            out.push_str(edits[k].text)
+            out.push_byte(B_LF)
+        }
+        i = h_end
+    }
+    bytes_to_str(out)
+}
+
+priv fn starts_with_prefix(s: str, p: str) -> bool {
+    if s.len() < p.len() {
+        return false
+    }
+    for i in 0u64..p.len() {
+        if s.byte(i) != p.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_u64_at(s: str, start: u64) -> Result<(u64, u64), PatchError> {
+    let n = s.len()
+    let p = start
+    if p >= n || s.byte(p) < B_ZERO || s.byte(p) > B_NINE {
+        return .Err(.MalformedPatch)
+    }
+    let val = 0u64
+    while p < n && s.byte(p) >= B_ZERO && s.byte(p) <= B_NINE {
+        let d = (s.byte(p) - B_ZERO).to_u64()
+        if val > (NO_ENTRY - d) / 10u64 {
+            return .Err(.MalformedPatch)
+        }
+        val = val * 10u64 + d
+        p += 1u64
+    }
+    .Ok((val, p))
+}
+
+priv fn parse_hunk_header(line: str) -> Result<HunkHeader, PatchError> {
+    if !starts_with_prefix(line, "@@ -") {
+        return .Err(.MalformedPatch)
+    }
+    let (old_start, p1) = parse_u64_at(line, 4u64)?
+    let old_count = 1u64
+    let p2 = p1
+    if p2 < line.len() && line.byte(p2) == B_COMMA {
+        let (c, np) = parse_u64_at(line, p2 + 1u64)?
+        old_count = c
+        p2 = np
+    }
+    if p2 + 2u64 >= line.len() || line.byte(p2) != B_SPACE || line.byte(p2 + 1u64) != B_PLUS {
+        return .Err(.MalformedPatch)
+    }
+    let (new_start, p3) = parse_u64_at(line, p2 + 2u64)?
+    let new_count = 1u64
+    let p4 = p3
+    if p4 < line.len() && line.byte(p4) == B_COMMA {
+        let (c, np) = parse_u64_at(line, p4 + 1u64)?
+        new_count = c
+        p4 = np
+    }
+    if p4 + 2u64 >= line.len()
+        || line.byte(p4) != B_SPACE
+        || line.byte(p4 + 1u64) != B_AT
+        || line.byte(p4 + 2u64) != B_AT
+    {
+        return .Err(.MalformedPatch)
+    }
+    .Ok(HunkHeader {
+        old_start: old_start,
+        old_count: old_count,
+        new_start: new_start,
+        new_count: new_count,
+    })
+}
+
+/// Applies a unified diff patch to `old_text`, rejecting context mismatches and malformed hunks.
+pub fn apply_unified_diff(old_text: str, patch_text: str) -> Result<str, PatchError> {
+    if patch_text.len() == 0u64 {
+        return .Ok(old_text.clone())
+    }
+    let old_lines = split_lines(old_text)
+    let p_lines = split_lines(patch_text)
+    let p_idx = 0u64
+    if p_idx < p_lines.len() && starts_with_prefix(p_lines[p_idx], "--- ") {
+        p_idx += 1u64
+        if p_idx >= p_lines.len() || !starts_with_prefix(p_lines[p_idx], "+++ ") {
+            return .Err(.MalformedPatch)
+        }
+        p_idx += 1u64
+    }
+    let out_lines: Vec<str> = []
+    let old_cursor = 0u64
+    let hunk_count = 0u64
+    while p_idx < p_lines.len() {
+        let hdr = parse_hunk_header(p_lines[p_idx])?
+        p_idx += 1u64
+        hunk_count += 1u64
+        let target_start = if hdr.old_count == 0u64 {
+            hdr.old_start
+        } else {
+            if hdr.old_start == 0u64 {
+                return .Err(.MalformedPatch)
+            }
+            hdr.old_start - 1u64
+        }
+        if target_start < old_cursor || target_start > old_lines.len() {
+            return .Err(.ContextMismatch)
+        }
+        while old_cursor < target_start {
+            out_lines.push(old_lines[old_cursor].clone())
+            old_cursor += 1u64
+        }
+        let old_rem = hdr.old_count
+        let new_rem = hdr.new_count
+        while p_idx < p_lines.len() && !starts_with_prefix(p_lines[p_idx], "@@ ") {
+            let line = p_lines[p_idx]
+            p_idx += 1u64
+            if starts_with_prefix(line, "\\ ") {
+                continue
+            }
+            if line.len() == 0u64 {
+                return .Err(.MalformedPatch)
+            }
+            let prefix = line.byte(0u64)
+            let body = slice_str(line, 1u64, line.len())
+            if prefix == B_SPACE {
+                if old_rem == 0u64 || new_rem == 0u64 || old_cursor >= old_lines.len() {
+                    return .Err(.ContextMismatch)
+                }
+                if old_lines[old_cursor] != body {
+                    return .Err(.ContextMismatch)
+                }
+                out_lines.push(body)
+                old_cursor += 1u64
+                old_rem -= 1u64
+                new_rem -= 1u64
+            } else if prefix == B_MINUS {
+                if old_rem == 0u64 || old_cursor >= old_lines.len() {
+                    return .Err(.ContextMismatch)
+                }
+                if old_lines[old_cursor] != body {
+                    return .Err(.ContextMismatch)
+                }
+                old_cursor += 1u64
+                old_rem -= 1u64
+            } else if prefix == B_PLUS {
+                if new_rem == 0u64 {
+                    return .Err(.MalformedPatch)
+                }
+                out_lines.push(body)
+                new_rem -= 1u64
+            } else {
+                return .Err(.MalformedPatch)
+            }
+        }
+        if old_rem != 0u64 || new_rem != 0u64 {
+            return .Err(.MalformedPatch)
+        }
+    }
+    if hunk_count == 0u64 {
+        return .Err(.MalformedPatch)
+    }
+    while old_cursor < old_lines.len() {
+        out_lines.push(old_lines[old_cursor].clone())
+        old_cursor += 1u64
+    }
+    let trailing_nl = if old_text.len() > 0u64 { ends_with_nl(old_text) } else { true }
+    .Ok(join_lines(out_lines, trailing_nl))
+}
+
+priv fn edits_to_chunks(edits: Vec<DiffEdit>) -> Vec<LineChunk> {
+    let chunks: Vec<LineChunk> = []
+    let i = 0u64
+    let n = edits.len()
+    while i < n {
+        if !is_change(edits[i].tag) {
+            i += 1u64
+            continue
+        }
+        let b_start = edits[i].old_line
+        let b_end = b_start
+        let repl: Vec<str> = []
+        while i < n && is_change(edits[i].tag) {
+            match edits[i].tag {
+                .Delete => {
+                    b_end = edits[i].old_line + 1u64
+                }
+                .Insert => {
+                    repl.push(edits[i].text.clone())
+                }
+                .Equal => {}
+            }
+            i += 1u64
+        }
+        chunks.push(LineChunk {
+            b_start: b_start,
+            b_end: b_end,
+            repl: repl,
+        })
+    }
+    chunks
+}
+
+priv fn chunks_overlap(w_start: u64, w_end: u64, c_start: u64, c_end: u64) -> bool {
+    if c_start < w_end {
+        return true
+    }
+    if c_start == w_end && (w_start == w_end || c_start == c_end) {
+        return true
+    }
+    false
+}
+
+priv fn build_side_slice(base_lines: Vec<str>, chunks: Vec<LineChunk>, first: u64, last: u64, w_start: u64, w_end: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let cursor = w_start
+    for idx in first..last {
+        let ch = chunks[idx]
+        while cursor < ch.b_start {
+            out.push(base_lines[cursor].clone())
+            cursor += 1u64
+        }
+        for r in 0u64..ch.repl.len() {
+            out.push(ch.repl[r].clone())
+        }
+        cursor = ch.b_end
+    }
+    while cursor < w_end {
+        out.push(base_lines[cursor].clone())
+        cursor += 1u64
+    }
+    out
+}
+
+priv fn push_hunk(
+    mut hunks: Vec<MergeHunk>,
+    mut merged_lines: Vec<str>,
+    kind: MergeHunkKind,
+    base_start: u64,
+    base_len: u64,
+    lines: Vec<str>,
+) {
+    if lines.len() == 0u64 {
+        return
+    }
+    for i in 0u64..lines.len() {
+        merged_lines.push(lines[i].clone())
+    }
+    hunks.push(MergeHunk {
+        kind: kind,
+        base_start: base_start,
+        base_len: base_len,
+        lines: clone_str_vec(lines),
+    })
+}
+
+/// Performs a deterministic 3-way line merge, emitting standard conflict markers on overlaps.
+pub fn merge_3way(base: str, ours: str, theirs: str) -> MergeResult {
+    let base_lines = split_lines(base)
+    let ours_edits = diff_lines(base, ours)
+    let theirs_edits = diff_lines(base, theirs)
+    let o_chunks = edits_to_chunks(ours_edits)
+    let t_chunks = edits_to_chunks(theirs_edits)
+    let hunks: Vec<MergeHunk> = []
+    let merged_lines: Vec<str> = []
+    let conflict_count = 0u64
+    let oi = 0u64
+    let ti = 0u64
+    let bi = 0u64
+    let on = o_chunks.len()
+    let tn = t_chunks.len()
+    while oi < on || ti < tn {
+        let next_start = if oi < on && ti < tn {
+            if o_chunks[oi].b_start <= t_chunks[ti].b_start {
+                o_chunks[oi].b_start
+            } else {
+                t_chunks[ti].b_start
+            }
+        } else if oi < on {
+            o_chunks[oi].b_start
+        } else {
+            t_chunks[ti].b_start
+        }
+        if next_start > bi {
+            let clean: Vec<str> = []
+            for p in bi..next_start {
+                clean.push(base_lines[p].clone())
+            }
+            push_hunk(mut hunks, mut merged_lines, .Clean, bi, next_start - bi, clean)
+            bi = next_start
+        }
+        let w_start = next_start
+        let w_end = next_start
+        let o_first = oi
+        let t_first = ti
+        if oi < on && o_chunks[oi].b_start == next_start {
+            if o_chunks[oi].b_end > w_end {
+                w_end = o_chunks[oi].b_end
+            }
+            oi += 1u64
+        } else if ti < tn {
+            if t_chunks[ti].b_end > w_end {
+                w_end = t_chunks[ti].b_end
+            }
+            ti += 1u64
+        }
+        let expanded = true
+        while expanded {
+            expanded = false
+            while oi < on && chunks_overlap(w_start, w_end, o_chunks[oi].b_start, o_chunks[oi].b_end) {
+                if o_chunks[oi].b_end > w_end {
+                    w_end = o_chunks[oi].b_end
+                }
+                oi += 1u64
+                expanded = true
+            }
+            while ti < tn && chunks_overlap(w_start, w_end, t_chunks[ti].b_start, t_chunks[ti].b_end) {
+                if t_chunks[ti].b_end > w_end {
+                    w_end = t_chunks[ti].b_end
+                }
+                ti += 1u64
+                expanded = true
+            }
+        }
+        let o_has = oi > o_first
+        let t_has = ti > t_first
+        let o_slice = build_side_slice(base_lines, o_chunks, o_first, oi, w_start, w_end)
+        let t_slice = build_side_slice(base_lines, t_chunks, t_first, ti, w_start, w_end)
+        let b_len = w_end - w_start
+        if o_has && !t_has {
+            push_hunk(mut hunks, mut merged_lines, .Ours, w_start, b_len, o_slice)
+        } else if t_has && !o_has {
+            push_hunk(mut hunks, mut merged_lines, .Theirs, w_start, b_len, t_slice)
+        } else if str_vecs_equal(o_slice, t_slice) {
+            push_hunk(mut hunks, mut merged_lines, .Clean, w_start, b_len, o_slice)
+        } else {
+            conflict_count += 1u64
+            let c_lines: Vec<str> = []
+            c_lines.push("<<<<<<< ours")
+            for k in 0u64..o_slice.len() {
+                c_lines.push(o_slice[k].clone())
+            }
+            c_lines.push("=======")
+            for k in 0u64..t_slice.len() {
+                c_lines.push(t_slice[k].clone())
+            }
+            c_lines.push(">>>>>>> theirs")
+            push_hunk(mut hunks, mut merged_lines, .Conflict, w_start, b_len, c_lines)
+        }
+        bi = w_end
+    }
+    if bi < base_lines.len() {
+        let tail: Vec<str> = []
+        for p in bi..base_lines.len() {
+            tail.push(base_lines[p].clone())
+        }
+        push_hunk(mut hunks, mut merged_lines, .Clean, bi, base_lines.len() - bi, tail)
+    }
+    let trailing_nl = ends_with_nl(base) || ends_with_nl(ours) || ends_with_nl(theirs)
+    MergeResult {
+        merged: join_lines(merged_lines, trailing_nl),
+        has_conflicts: conflict_count > 0u64,
+        conflict_count: conflict_count,
+        hunks: hunks,
+    }
+}
