@@ -1,0 +1,883 @@
+namespace bm_timeseries_db
+
+priv const GORILLA_MAGIC_0: u8 = 0x47u8
+priv const GORILLA_MAGIC_1: u8 = 0x54u8
+priv const GORILLA_MAGIC_2: u8 = 0x53u8
+priv const GORILLA_MAGIC_3: u8 = 0x31u8
+priv const GORILLA_VERSION: u8 = 1u8
+priv const RAW_POINT_BYTES: u64 = 16u64
+priv const MAX_VARINT_GROUPS: u64 = 10u64
+
+@derive(Copy)
+pub struct TsPoint {
+    pub ts_ms: u64,
+    pub val: f64,
+}
+
+@derive(Copy)
+pub enum AggMode {
+    Min,
+    Max,
+    Avg,
+    Last,
+}
+
+@derive(Copy)
+pub struct AnomalyHit {
+    pub ts_ms: u64,
+    pub val: f64,
+    pub z_score: f64,
+}
+
+pub struct CompressedSeries {
+    pub bytes: Vec<u8>,
+    pub count: u64,
+    pub raw_bytes: u64,
+}
+
+pub fn CompressedSeries.byte_len(s: CompressedSeries) -> u64 {
+    s.bytes.len()
+}
+
+pub fn CompressedSeries.point_count(s: CompressedSeries) -> u64 {
+    s.count
+}
+
+pub fn CompressedSeries.compression_ratio(s: CompressedSeries) -> f64 {
+    let blen = s.bytes.len()
+    if blen == 0u64 {
+        return 0.0f64
+    }
+    s.raw_bytes.to_f64() / blen.to_f64()
+}
+
+priv struct BitWriter {
+    bytes: Vec<u8>,
+    cur: u8,
+    bits_used: u64,
+}
+
+priv fn bw_new(cap: u64) -> BitWriter {
+    BitWriter {
+        bytes: Vec.with_capacity(cap),
+        cur: 0u8,
+        bits_used: 0u64,
+    }
+}
+
+priv fn bw_push_byte(mut w: BitWriter, b: u8) {
+    w.bytes.push(b)
+}
+
+priv fn bw_write_bit(mut w: BitWriter, bit: u64) {
+    let shift = 7u64 - w.bits_used
+    if (bit & 1u64) != 0u64 {
+        w.cur = w.cur | (1u8 << shift.to_u8())
+    }
+    w.bits_used = w.bits_used + 1u64
+    if w.bits_used == 8u64 {
+        w.bytes.push(w.cur)
+        w.cur = 0u8
+        w.bits_used = 0u64
+    }
+}
+
+priv fn bw_write_bits(mut w: BitWriter, value: u64, count: u64) {
+    let rem = count
+    while rem > 0u64 {
+        rem = rem - 1u64
+        bw_write_bit(mut w, (value >> rem) & 1u64)
+    }
+}
+
+priv fn bw_write_uleb128(mut w: BitWriter, value_in: u64) {
+    let v = value_in
+    while true {
+        let low = (v & 0x7fu64).to_u8()
+        v = v >> 7u64
+        if v == 0u64 {
+            w.bytes.push(low)
+            return
+        }
+        w.bytes.push(low | 0x80u8)
+    }
+}
+
+priv fn bw_write_u64_le(mut w: BitWriter, v: u64) {
+    for i in 0u64..8u64 {
+        w.bytes.push(((v >> (i * 8u64)) & 0xffu64).to_u8())
+    }
+}
+
+priv fn bw_finish(move w: BitWriter) -> Vec<u8> {
+    if w.bits_used > 0u64 {
+        w.bytes.push(w.cur)
+    }
+    move w.bytes
+}
+
+@derive(Copy)
+priv struct BitReader {
+    byte_pos: u64,
+    bit_pos: u64,
+}
+
+priv fn br_new() -> BitReader {
+    BitReader {
+        byte_pos: 0u64,
+        bit_pos: 0u64,
+    }
+}
+
+priv fn br_read_byte(mut r: BitReader, data: [u8]) -> Option<u8> {
+    if r.byte_pos >= data.len() {
+        return Option.None
+    }
+    let b = data[r.byte_pos]
+    r.byte_pos = r.byte_pos + 1u64
+    Option.Some(b)
+}
+
+priv fn br_read_uleb128(mut r: BitReader, data: [u8]) -> Option<u64> {
+    let result = 0u64
+    let shift = 0u64
+    let group = 0u64
+    while group < MAX_VARINT_GROUPS {
+        let b = match br_read_byte(mut r, data) {
+            Option.Some(v) => v,
+            Option.None => return Option.None,
+        }
+        let payload = (b & 0x7fu8).to_u64()
+        if group == 9u64 && payload > 1u64 {
+            return Option.None
+        }
+        result = result | (payload << shift)
+        if (b & 0x80u8) == 0u8 {
+            return Option.Some(result)
+        }
+        shift = shift + 7u64
+        group = group + 1u64
+    }
+    Option.None
+}
+
+priv fn br_read_u64_le(mut r: BitReader, data: [u8]) -> Option<u64> {
+    if r.byte_pos + 8u64 > data.len() {
+        return Option.None
+    }
+    let acc = 0u64
+    for i in 0u64..8u64 {
+        acc = acc | (data[r.byte_pos + i].to_u64() << (i * 8u64))
+    }
+    r.byte_pos = r.byte_pos + 8u64
+    Option.Some(acc)
+}
+
+priv fn br_read_bit(mut r: BitReader, data: [u8]) -> Option<u64> {
+    if r.byte_pos >= data.len() {
+        return Option.None
+    }
+    let shift = 7u64 - r.bit_pos
+    let bit = ((data[r.byte_pos] >> shift.to_u8()) & 1u8).to_u64()
+    r.bit_pos = r.bit_pos + 1u64
+    if r.bit_pos == 8u64 {
+        r.byte_pos = r.byte_pos + 1u64
+        r.bit_pos = 0u64
+    }
+    Option.Some(bit)
+}
+
+priv fn br_read_bits(mut r: BitReader, data: [u8], count: u64) -> Option<u64> {
+    let acc = 0u64
+    for _i in 0u64..count {
+        let bit = match br_read_bit(mut r, data) {
+            Option.Some(b) => b,
+            Option.None => return Option.None,
+        }
+        acc = (acc << 1u64) | bit
+    }
+    Option.Some(acc)
+}
+
+priv fn br_check_eof_zero_pad(r: BitReader, data: [u8]) -> bool {
+    if r.bit_pos == 0u64 {
+        return r.byte_pos == data.len()
+    }
+    if r.byte_pos + 1u64 != data.len() {
+        return false
+    }
+    let rem_bits = 8u64 - r.bit_pos
+    let mask = ((1u64 << rem_bits) - 1u64).to_u8()
+    (data[r.byte_pos] & mask) == 0u8
+}
+
+priv fn zigzag_encode_i64(value: i64) -> u64 {
+    if value >= 0i64 {
+        value.to_u64() << 1u64
+    } else {
+        let mag = (0i64.wrapping_sub(value.wrapping_add(1i64))).to_u64()
+        (mag << 1u64) | 1u64
+    }
+}
+
+priv fn zigzag_decode_i64(value: u64) -> i64 {
+    let half = (value >> 1u64).to_i64()
+    if (value & 1u64) == 0u64 {
+        half
+    } else {
+        (0i64.wrapping_sub(half)).wrapping_sub(1i64)
+    }
+}
+
+priv fn bw_write_bit_varint(mut w: BitWriter, value_in: u64) {
+    let v = value_in
+    while true {
+        let low = v & 0x7fu64
+        v = v >> 7u64
+        if v == 0u64 {
+            bw_write_bit(mut w, 0u64)
+            bw_write_bits(mut w, low, 7u64)
+            return
+        }
+        bw_write_bit(mut w, 1u64)
+        bw_write_bits(mut w, low, 7u64)
+    }
+}
+
+priv fn br_read_bit_varint(mut r: BitReader, data: [u8]) -> Option<u64> {
+    let result = 0u64
+    let shift = 0u64
+    let group = 0u64
+    while group < MAX_VARINT_GROUPS {
+        let cont = match br_read_bit(mut r, data) {
+            Option.Some(b) => b,
+            Option.None => return Option.None,
+        }
+        let payload = match br_read_bits(mut r, data, 7u64) {
+            Option.Some(v) => v,
+            Option.None => return Option.None,
+        }
+        if group == 9u64 && payload > 1u64 {
+            return Option.None
+        }
+        result = result | (payload << shift)
+        if cont == 0u64 {
+            return Option.Some(result)
+        }
+        shift = shift + 7u64
+        group = group + 1u64
+    }
+    Option.None
+}
+
+priv fn clz_u64(x: u64) -> u64 {
+    if x == 0u64 {
+        return 64u64
+    }
+    let n = 0u64
+    let v = x
+    if (v & 0xffffffff00000000u64) == 0u64 {
+        n = n + 32u64
+        v = v << 32u64
+    }
+    if (v & 0xffff000000000000u64) == 0u64 {
+        n = n + 16u64
+        v = v << 16u64
+    }
+    if (v & 0xff00000000000000u64) == 0u64 {
+        n = n + 8u64
+        v = v << 8u64
+    }
+    if (v & 0xf000000000000000u64) == 0u64 {
+        n = n + 4u64
+        v = v << 4u64
+    }
+    if (v & 0xc000000000000000u64) == 0u64 {
+        n = n + 2u64
+        v = v << 2u64
+    }
+    if (v & 0x8000000000000000u64) == 0u64 {
+        n = n + 1u64
+    }
+    n
+}
+
+priv fn encode_dod(mut w: BitWriter, dod: i64) {
+    if dod == 0i64 {
+        bw_write_bit(mut w, 0u64)
+        return
+    }
+    if dod >= -63i64 && dod <= 64i64 {
+        bw_write_bits(mut w, 2u64, 2u64)
+        bw_write_bits(mut w, (dod + 63i64).to_u64(), 7u64)
+        return
+    }
+    if dod >= -255i64 && dod <= 256i64 {
+        bw_write_bits(mut w, 6u64, 3u64)
+        bw_write_bits(mut w, (dod + 255i64).to_u64(), 9u64)
+        return
+    }
+    if dod >= -2047i64 && dod <= 2048i64 {
+        bw_write_bits(mut w, 14u64, 4u64)
+        bw_write_bits(mut w, (dod + 2047i64).to_u64(), 12u64)
+        return
+    }
+    bw_write_bits(mut w, 15u64, 4u64)
+    bw_write_bit_varint(mut w, zigzag_encode_i64(dod))
+}
+
+priv fn decode_dod(mut r: BitReader, data: [u8]) -> Option<i64> {
+    let b0 = match br_read_bit(mut r, data) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    if b0 == 0u64 {
+        return Option.Some(0i64)
+    }
+    let b1 = match br_read_bit(mut r, data) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    if b1 == 0u64 {
+        let v = match br_read_bits(mut r, data, 7u64) {
+            Option.Some(x) => x,
+            Option.None => return Option.None,
+        }
+        return Option.Some(v.to_i64() - 63i64)
+    }
+    let b2 = match br_read_bit(mut r, data) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    if b2 == 0u64 {
+        let v = match br_read_bits(mut r, data, 9u64) {
+            Option.Some(x) => x,
+            Option.None => return Option.None,
+        }
+        return Option.Some(v.to_i64() - 255i64)
+    }
+    let b3 = match br_read_bit(mut r, data) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    if b3 == 0u64 {
+        let v = match br_read_bits(mut r, data, 12u64) {
+            Option.Some(x) => x,
+            Option.None => return Option.None,
+        }
+        return Option.Some(v.to_i64() - 2047i64)
+    }
+    let zz = match br_read_bit_varint(mut r, data) {
+        Option.Some(x) => x,
+        Option.None => return Option.None,
+    }
+    Option.Some(zigzag_decode_i64(zz))
+}
+
+pub fn encode_gorilla(points: [TsPoint]) -> Vec<u8> {
+    let n = points.len()
+    let cap = if n == 0u64 { 8u64 } else { 16u64 + n * 4u64 }
+    let w = bw_new(cap)
+    bw_push_byte(mut w, GORILLA_MAGIC_0)
+    bw_push_byte(mut w, GORILLA_MAGIC_1)
+    bw_push_byte(mut w, GORILLA_MAGIC_2)
+    bw_push_byte(mut w, GORILLA_MAGIC_3)
+    bw_push_byte(mut w, GORILLA_VERSION)
+    bw_write_uleb128(mut w, n)
+    if n == 0u64 {
+        return bw_finish(move w)
+    }
+    let prev_ts = points[0u64].ts_ms
+    let prev_bits = points[0u64].val.to_bits()
+    bw_write_uleb128(mut w, prev_ts)
+    bw_write_u64_le(mut w, prev_bits)
+    let prev_delta = 0i64
+    let has_window = false
+    let prev_leading = 0u64
+    let prev_trailing = 0u64
+    for i in 1u64..n {
+        let pt = points[i]
+        let delta = pt.ts_ms.wrapping_sub(prev_ts).to_i64()
+        let dod = delta.wrapping_sub(prev_delta)
+        encode_dod(mut w, dod)
+        prev_ts = pt.ts_ms
+        prev_delta = delta
+        let cur_bits = pt.val.to_bits()
+        let xor_val = cur_bits ^ prev_bits
+        if xor_val == 0u64 {
+            bw_write_bit(mut w, 0u64)
+        } else {
+            bw_write_bit(mut w, 1u64)
+            let raw_leading = clz_u64(xor_val)
+            let leading = if raw_leading > 31u64 { 31u64 } else { raw_leading }
+            let trailing = xor_val.trailing_zeros()
+            if has_window && leading >= prev_leading && trailing >= prev_trailing {
+                bw_write_bit(mut w, 0u64)
+                let sig_bits = 64u64 - prev_leading - prev_trailing
+                bw_write_bits(mut w, xor_val >> prev_trailing, sig_bits)
+            } else {
+                bw_write_bit(mut w, 1u64)
+                let sig_bits = 64u64 - leading - trailing
+                bw_write_bits(mut w, leading, 5u64)
+                bw_write_bits(mut w, sig_bits - 1u64, 6u64)
+                bw_write_bits(mut w, xor_val >> trailing, sig_bits)
+                prev_leading = leading
+                prev_trailing = trailing
+                has_window = true
+            }
+        }
+        prev_bits = cur_bits
+    }
+    bw_finish(move w)
+}
+
+pub fn decode_gorilla(bytes: [u8]) -> Option<Vec<TsPoint>> {
+    if bytes.len() < 6u64 {
+        return Option.None
+    }
+    if bytes[0u64] != GORILLA_MAGIC_0
+        || bytes[1u64] != GORILLA_MAGIC_1
+        || bytes[2u64] != GORILLA_MAGIC_2
+        || bytes[3u64] != GORILLA_MAGIC_3
+        || bytes[4u64] != GORILLA_VERSION
+    {
+        return Option.None
+    }
+    let r = br_new()
+    r.byte_pos = 5u64
+    let count = match br_read_uleb128(mut r, bytes) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    if count == 0u64 {
+        if r.byte_pos != bytes.len() {
+            return Option.None
+        }
+        return Option.Some([])
+    }
+    let prev_ts = match br_read_uleb128(mut r, bytes) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    let prev_bits = match br_read_u64_le(mut r, bytes) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    let rem_bytes = bytes.len() - r.byte_pos
+    let rem_bits = rem_bytes * 8u64
+    if count > 1u64 && (count - 1u64) > rem_bits / 2u64 {
+        return Option.None
+    }
+    let out = Vec.with_capacity(count)
+    out.push(TsPoint { ts_ms: prev_ts, val: std.f64.from_bits(prev_bits) })
+    let prev_delta = 0i64
+    let has_window = false
+    let prev_leading = 0u64
+    let prev_trailing = 0u64
+    for _i in 1u64..count {
+        let dod = match decode_dod(mut r, bytes) {
+            Option.Some(v) => v,
+            Option.None => return Option.None,
+        }
+        let delta = prev_delta.wrapping_add(dod)
+        let cur_ts = prev_ts.wrapping_add(delta.to_u64())
+        prev_delta = delta
+        prev_ts = cur_ts
+        let val_flag = match br_read_bit(mut r, bytes) {
+            Option.Some(v) => v,
+            Option.None => return Option.None,
+        }
+        let cur_bits = prev_bits
+        if val_flag != 0u64 {
+            let win_flag = match br_read_bit(mut r, bytes) {
+                Option.Some(v) => v,
+                Option.None => return Option.None,
+            }
+            if win_flag == 0u64 {
+                if !has_window {
+                    return Option.None
+                }
+                let sig_bits = 64u64 - prev_leading - prev_trailing
+                let sig = match br_read_bits(mut r, bytes, sig_bits) {
+                    Option.Some(v) => v,
+                    Option.None => return Option.None,
+                }
+                cur_bits = prev_bits ^ (sig << prev_trailing)
+            } else {
+                let leading = match br_read_bits(mut r, bytes, 5u64) {
+                    Option.Some(v) => v,
+                    Option.None => return Option.None,
+                }
+                let sig_minus_1 = match br_read_bits(mut r, bytes, 6u64) {
+                    Option.Some(v) => v,
+                    Option.None => return Option.None,
+                }
+                let sig_bits = sig_minus_1 + 1u64
+                if leading + sig_bits > 64u64 {
+                    return Option.None
+                }
+                let trailing = 64u64 - leading - sig_bits
+                let sig = match br_read_bits(mut r, bytes, sig_bits) {
+                    Option.Some(v) => v,
+                    Option.None => return Option.None,
+                }
+                cur_bits = prev_bits ^ (sig << trailing)
+                prev_leading = leading
+                prev_trailing = trailing
+                has_window = true
+            }
+        }
+        prev_bits = cur_bits
+        out.push(TsPoint { ts_ms: cur_ts, val: std.f64.from_bits(cur_bits) })
+    }
+    if !br_check_eof_zero_pad(r, bytes) {
+        return Option.None
+    }
+    Option.Some(move out)
+}
+
+priv fn rel_ts_f64(ts_ms: u64, base_ts: u64) -> f64 {
+    if ts_ms >= base_ts {
+        (ts_ms - base_ts).to_f64()
+    } else {
+        -((base_ts - ts_ms).to_f64())
+    }
+}
+
+pub fn downsample_lttb(points: [TsPoint], target_buckets: u64) -> Vec<TsPoint> {
+    let n = points.len()
+    if target_buckets == 0u64 || n == 0u64 {
+        return []
+    }
+    if target_buckets >= n || n <= 2u64 {
+        let copy = Vec.with_capacity(n)
+        for i in 0u64..n {
+            copy.push(points[i])
+        }
+        return move copy
+    }
+    if target_buckets == 1u64 {
+        return [points[0u64]]
+    }
+    if target_buckets == 2u64 {
+        return [points[0u64], points[n - 1u64]]
+    }
+    let out = Vec.with_capacity(target_buckets)
+    let base_ts = points[0u64].ts_ms
+    out.push(points[0u64])
+    let every = (n - 2u64).to_f64() / (target_buckets - 2u64).to_f64()
+    let a_idx = 0u64
+    let inner = target_buckets - 2u64
+    for i in 0u64..inner {
+        let avg_start = ((i + 1u64).to_f64() * every).to_u64() + 1u64
+        let avg_end_raw = ((i + 2u64).to_f64() * every).to_u64() + 1u64
+        let avg_end = if avg_end_raw < n { avg_end_raw } else { n }
+        let avg_x = 0.0f64
+        let avg_y = 0.0f64
+        if avg_start < avg_end {
+            let sum_x = 0.0f64
+            let sum_y = 0.0f64
+            for j in avg_start..avg_end {
+                sum_x = sum_x + rel_ts_f64(points[j].ts_ms, base_ts)
+                sum_y = sum_y + points[j].val
+            }
+            let cnt = (avg_end - avg_start).to_f64()
+            avg_x = sum_x / cnt
+            avg_y = sum_y / cnt
+        } else {
+            avg_x = rel_ts_f64(points[n - 1u64].ts_ms, base_ts)
+            avg_y = points[n - 1u64].val
+        }
+        let range_offs = (i.to_f64() * every).to_u64() + 1u64
+        let range_to_raw = ((i + 1u64).to_f64() * every).to_u64() + 1u64
+        let range_to = if range_to_raw < n - 1u64 { range_to_raw } else { n - 1u64 }
+        let ax = rel_ts_f64(points[a_idx].ts_ms, base_ts)
+        let ay = points[a_idx].val
+        let dx_a_avg = ax - avg_x
+        let dy_avg_a = avg_y - ay
+        let max_area = -1.0f64
+        let next_a = range_offs
+        for j in range_offs..range_to {
+            let px = rel_ts_f64(points[j].ts_ms, base_ts)
+            let py = points[j].val
+            let area = std.f64.abs(dx_a_avg * (py - ay) - (ax - px) * dy_avg_a)
+            if area > max_area {
+                max_area = area
+                next_a = j
+            }
+        }
+        out.push(points[next_a])
+        a_idx = next_a
+    }
+    out.push(points[n - 1u64])
+    move out
+}
+
+priv fn is_sorted_by_ts(points: [TsPoint]) -> bool {
+    let n = points.len()
+    if n <= 1u64 {
+        return true
+    }
+    for i in 1u64..n {
+        if points[i].ts_ms < points[i - 1u64].ts_ms {
+            return false
+        }
+    }
+    true
+}
+
+priv fn clone_points(points: [TsPoint]) -> Vec<TsPoint> {
+    let n = points.len()
+    let out = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(points[i])
+    }
+    move out
+}
+
+priv fn sort_points_by_ts(mut pts: Vec<TsPoint>) {
+    let n = pts.len()
+    for i in 1u64..n {
+        let key = pts[i]
+        let j = i
+        while j > 0u64 && pts[j - 1u64].ts_ms > key.ts_ms {
+            pts[j] = pts[j - 1u64]
+            j = j - 1u64
+        }
+        pts[j] = key
+    }
+}
+
+priv fn emit_bucket(mut out: Vec<TsPoint>, bucket_ts: u64, min_v: f64, max_v: f64, sum_v: f64, count: u64, last_v: f64, mode: AggMode) {
+    let v = match mode {
+        AggMode.Min => min_v,
+        AggMode.Max => max_v,
+        AggMode.Avg => sum_v / count.to_f64(),
+        AggMode.Last => last_v,
+    }
+    out.push(TsPoint { ts_ms: bucket_ts, val: v })
+}
+
+pub fn aggregate_buckets(points: [TsPoint], bucket_ms: u64, mode: AggMode) -> Vec<TsPoint> {
+    let n = points.len()
+    if n == 0u64 || bucket_ms == 0u64 {
+        return []
+    }
+    let ordered = clone_points(points)
+    if !is_sorted_by_ts(points) {
+        sort_points_by_ts(mut ordered)
+    }
+    let out = Vec.new()
+    let first = ordered[0u64]
+    let cur_id = first.ts_ms / bucket_ms
+    let min_v = first.val
+    let max_v = first.val
+    let sum_v = first.val
+    let last_v = first.val
+    let count = 1u64
+    for i in 1u64..ordered.len() {
+        let p = ordered[i]
+        let bid = p.ts_ms / bucket_ms
+        if bid != cur_id {
+            emit_bucket(mut out, cur_id * bucket_ms, min_v, max_v, sum_v, count, last_v, mode)
+            cur_id = bid
+            min_v = p.val
+            max_v = p.val
+            sum_v = p.val
+            last_v = p.val
+            count = 1u64
+        } else {
+            if p.val < min_v { min_v = p.val }
+            if p.val > max_v { max_v = p.val }
+            sum_v = sum_v + p.val
+            last_v = p.val
+            count = count + 1u64
+        }
+    }
+    emit_bucket(mut out, cur_id * bucket_ms, min_v, max_v, sum_v, count, last_v, mode)
+    move out
+}
+
+pub fn detect_zscore_anomalies(points: [TsPoint], window: u64, z_thresh: f64) -> Vec<AnomalyHit> {
+    let n = points.len()
+    if window < 2u64 || n <= window || !std.f64.is_finite(z_thresh) || z_thresh < 0.0f64 {
+        return []
+    }
+    let hits = Vec.new()
+    let win_f = window.to_f64()
+    for i in window..n {
+        let cand = points[i]
+        if std.f64.is_finite(cand.val) {
+            let mean = 0.0f64
+            let m2 = 0.0f64
+            let valid = true
+            let k = 0u64
+            let start = i - window
+            while k < window {
+                let x = points[start + k].val
+                if !std.f64.is_finite(x) {
+                    valid = false
+                    break
+                }
+                k = k + 1u64
+                let delta = x - mean
+                mean = mean + delta / k.to_f64()
+                let delta2 = x - mean
+                m2 = m2 + delta * delta2
+            }
+            if valid {
+                let variance = if m2 > 0.0f64 { m2 / win_f } else { 0.0f64 }
+                let stddev = std.f64.sqrt(variance)
+                let diff = cand.val - mean
+                if stddev == 0.0f64 {
+                    if diff != 0.0f64 {
+                        let inf_z = if diff > 0.0f64 { 1.0f64 / 0.0f64 } else { -1.0f64 / 0.0f64 }
+                        hits.push(AnomalyHit { ts_ms: cand.ts_ms, val: cand.val, z_score: inf_z })
+                    }
+                } else {
+                    let z = diff / stddev
+                    if std.f64.abs(z) > z_thresh {
+                        hits.push(AnomalyHit { ts_ms: cand.ts_ms, val: cand.val, z_score: z })
+                    }
+                }
+            }
+        }
+    }
+    move hits
+}
+
+priv struct SeriesRing {
+    name: str,
+    data: Vec<TsPoint>,
+    head: u64,
+    max_cap: u64,
+}
+
+priv fn ring_new(name: str, max_cap: u64) -> SeriesRing {
+    SeriesRing {
+        name: name.clone(),
+        data: Vec.new(),
+        head: 0u64,
+        max_cap: max_cap,
+    }
+}
+
+priv fn ring_append(mut r: SeriesRing, pt: TsPoint) {
+    if r.max_cap == 0u64 {
+        return
+    }
+    if r.data.len() < r.max_cap {
+        r.data.push(pt)
+    } else {
+        r.data[r.head] = pt
+        r.head = (r.head + 1u64) % r.max_cap
+    }
+}
+
+priv fn ring_linearize(r: SeriesRing) -> Vec<TsPoint> {
+    let n = r.data.len()
+    let out = Vec.with_capacity(n)
+    if n == 0u64 {
+        return move out
+    }
+    if n < r.max_cap || r.head == 0u64 {
+        for i in 0u64..n {
+            out.push(r.data[i])
+        }
+        return move out
+    }
+    for i in 0u64..n {
+        let idx = (r.head + i) % n
+        out.push(r.data[idx])
+    }
+    move out
+}
+
+priv fn ring_range(r: SeriesRing, t0: u64, t1: u64) -> Vec<TsPoint> {
+    let n = r.data.len()
+    let out = Vec.new()
+    if n == 0u64 || t0 > t1 {
+        return move out
+    }
+    let start = if n < r.max_cap { 0u64 } else { r.head }
+    for i in 0u64..n {
+        let idx = (start + i) % n
+        let p = r.data[idx]
+        if p.ts_ms >= t0 && p.ts_ms <= t1 {
+            out.push(p)
+        }
+    }
+    move out
+}
+
+pub struct TimeSeriesStore {
+    max_points_per_series: u64,
+    index: std.Map<str, u64>,
+    rings: Vec<SeriesRing>,
+}
+
+pub fn TimeSeriesStore.new(max_points_per_series: u64) -> TimeSeriesStore {
+    TimeSeriesStore {
+        max_points_per_series: max_points_per_series,
+        index: std.Map.new(),
+        rings: Vec.new(),
+    }
+}
+
+pub fn TimeSeriesStore.append(mut store: TimeSeriesStore, series_name: str, ts_ms: u64, val: f64) {
+    let pt = TsPoint { ts_ms: ts_ms, val: val }
+    match store.index.lookup(series_name) {
+        Option.Some(idx) => {
+            ring_append(mut store.rings[idx], pt)
+        }
+        Option.None => {
+            let idx = store.rings.len()
+            let r = ring_new(series_name, store.max_points_per_series)
+            ring_append(mut r, pt)
+            store.rings.push(move r)
+            store.index.insert(series_name.clone(), idx)
+        }
+    }
+}
+
+pub fn TimeSeriesStore.query_range(store: TimeSeriesStore, series_name: str, t0: u64, t1: u64) -> Vec<TsPoint> {
+    match store.index.lookup(series_name) {
+        Option.Some(idx) => ring_range(store.rings[idx], t0, t1),
+        Option.None => [],
+    }
+}
+
+pub fn TimeSeriesStore.query_lttb(store: TimeSeriesStore, series_name: str, t0: u64, t1: u64, target_buckets: u64) -> Vec<TsPoint> {
+    let pts = store.query_range(series_name, t0, t1)
+    downsample_lttb(pts, target_buckets)
+}
+
+pub fn TimeSeriesStore.compact_series(store: TimeSeriesStore, series_name: str) -> CompressedSeries {
+    let pts = match store.index.lookup(series_name) {
+        Option.Some(idx) => ring_linearize(store.rings[idx]),
+        Option.None => [],
+    }
+    let count = pts.len()
+    let bytes = encode_gorilla(pts)
+    CompressedSeries {
+        bytes: move bytes,
+        count: count,
+        raw_bytes: count * RAW_POINT_BYTES,
+    }
+}
+
+pub fn TimeSeriesStore.series_names(store: TimeSeriesStore) -> Vec<str> {
+    let names = Vec.with_capacity(store.rings.len())
+    for i in 0u64..store.rings.len() {
+        names.push(store.rings[i].name.clone())
+    }
+    move names
+}
+
+pub fn TimeSeriesStore.total_points(store: TimeSeriesStore) -> u64 {
+    let total = 0u64
+    for i in 0u64..store.rings.len() {
+        total = total + store.rings[i].data.len()
+    }
+    total
+}

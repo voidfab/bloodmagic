@@ -1,0 +1,770 @@
+namespace bm_wire_rpc
+
+pub const WIRE_MAGIC: u32 = 0x57525043u32
+pub const WIRE_VERSION: u8 = 1u8
+pub const WIRE_HEADER_SIZE: u64 = 19u64
+pub const WIRE_TRAILER_SIZE: u64 = 4u64
+pub const WIRE_OVERHEAD_SIZE: u64 = 23u64
+pub const DEFAULT_MAX_PAYLOAD: u64 = 1048576u64
+pub const MAX_JSON_DEPTH: u64 = 64u64
+priv const MAX_U32_U64: u64 = 0xffffffffu64
+priv const CRC32C_POLY: u64 = 0x82f63b78u64
+priv const U32_MASK: u64 = 0xffffffffu64
+priv const B_QUOTE: u8 = 34u8
+priv const B_BACKSLASH: u8 = 92u8
+priv const B_LBRACE: u8 = 123u8
+priv const B_RBRACE: u8 = 125u8
+priv const B_LBRACKET: u8 = 91u8
+priv const B_RBRACKET: u8 = 93u8
+priv const B_COLON: u8 = 58u8
+priv const B_COMMA: u8 = 44u8
+priv const B_MINUS: u8 = 45u8
+priv const B_PLUS: u8 = 43u8
+priv const B_DOT: u8 = 46u8
+priv const B_ZERO: u8 = 48u8
+priv const B_NINE: u8 = 57u8
+priv const B_LOWER_E: u8 = 101u8
+priv const B_UPPER_E: u8 = 69u8
+priv const B_SPACE: u8 = 32u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const MAX_U32_VAL: u32 = 0xffffffffu32
+
+@derive(Copy)
+pub enum RpcError {
+    OversizedFrame,
+    Truncated,
+    BadMagic,
+    CrcMismatch,
+    BadJson,
+    UnknownId,
+    Timeout,
+    Cancelled,
+    BackpressureFull,
+}
+
+@derive(Copy)
+pub enum FrameKind {
+    Request,
+    Response,
+    StreamChunk,
+    StreamEnd,
+    Cancel,
+    Ping,
+    Pong,
+}
+
+pub struct WireFrame {
+    pub kind: FrameKind,
+    pub seq_id: u64,
+    pub flags: u8,
+    pub payload: str,
+}
+
+pub struct PendingCall {
+    pub seq_id: u64,
+    pub method: str,
+    pub sent_ms: u64,
+    pub timeout_ms: u64,
+    pub chunks_rx: u32,
+    pub cancelled: bool,
+}
+
+pub struct RpcMuxSession {
+    pub max_inflight: u64,
+    pub high_watermark: u64,
+    pub low_watermark: u64,
+    pub next_seq_id: u64,
+    pub pending: Vec<PendingCall>,
+    pub backpressured: bool,
+    pub last_ping_ms: u64,
+    pub last_pong_ms: u64,
+    pub rtt_ewma: u64,
+    pub has_rtt_sample: bool,
+    pub ping_in_flight: bool,
+}
+
+pub fn FrameKind.to_byte(kind: FrameKind) -> u8 {
+    match kind {
+        .Request => 1u8,
+        .Response => 2u8,
+        .StreamChunk => 3u8,
+        .StreamEnd => 4u8,
+        .Cancel => 5u8,
+        .Ping => 6u8,
+        .Pong => 7u8,
+    }
+}
+
+pub fn FrameKind.from_byte(b: u8) -> Result<FrameKind, RpcError> {
+    match b {
+        1u8 => .Ok(.Request),
+        2u8 => .Ok(.Response),
+        3u8 => .Ok(.StreamChunk),
+        4u8 => .Ok(.StreamEnd),
+        5u8 => .Ok(.Cancel),
+        6u8 => .Ok(.Ping),
+        7u8 => .Ok(.Pong),
+        _ => .Err(.BadMagic),
+    }
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, value: u32) {
+    let v = value.to_u64()
+    out.push((v & 0xffu64).to_u8())
+    out.push(((v >> 8u64) & 0xffu64).to_u8())
+    out.push(((v >> 16u64) & 0xffu64).to_u8())
+    out.push(((v >> 24u64) & 0xffu64).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, value: u64) {
+    for i in 0u64..8u64 {
+        out.push(((value >> (i * 8u64)) & 0xffu64).to_u8())
+    }
+}
+
+priv fn read_u32_le(bytes: [u8], offset: u64) -> u32 {
+    bytes[offset].to_u32()
+        | (bytes[offset + 1u64].to_u32() << 8u32)
+        | (bytes[offset + 2u64].to_u32() << 16u32)
+        | (bytes[offset + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(bytes: [u8], offset: u64) -> u64 {
+    let acc = 0u64
+    for i in 0u64..8u64 {
+        acc = acc | (bytes[offset + i].to_u64() << (i * 8u64))
+    }
+    acc
+}
+
+pub fn crc32c_slice(bytes: [u8], start: u64, end: u64) -> u32 {
+    let n = bytes.len()
+    let hi = if end <= n { end } else { n }
+    let lo = if start <= hi { start } else { hi }
+    let crc = U32_MASK
+    let i = lo
+    while i < hi {
+        crc = (crc ^ bytes[i].to_u64()) & U32_MASK
+        for _bit in 0u64..8u64 {
+            let mask = 0u64.wrapping_sub(crc & 1u64) & U32_MASK
+            crc = ((crc >> 1u64) ^ (CRC32C_POLY & mask)) & U32_MASK
+        }
+        i += 1u64
+    }
+    ((crc ^ U32_MASK) & U32_MASK).to_u32()
+}
+
+pub fn encode_wire_frame(frame: WireFrame, max_payload: u64) -> Result<Vec<u8>, RpcError> {
+    let payload_len = frame.payload.len()
+    if payload_len > max_payload || payload_len > MAX_U32_U64 {
+        return .Err(.OversizedFrame)
+    }
+    let out: Vec<u8> = []
+    push_u32_le(mut out, WIRE_MAGIC)
+    out.push(WIRE_VERSION)
+    out.push(FrameKind.to_byte(frame.kind))
+    out.push(frame.flags)
+    push_u64_le(mut out, frame.seq_id)
+    push_u32_le(mut out, payload_len.to_u32())
+    for i in 0u64..payload_len {
+        out.push(frame.payload.byte(i))
+    }
+    let body_end = WIRE_HEADER_SIZE + payload_len
+    let checksum = crc32c_slice(out, 0u64, body_end)
+    push_u32_le(mut out, checksum)
+    .Ok(out)
+}
+
+pub fn decode_wire_frame(bytes: [u8], max_payload: u64) -> Result<(WireFrame, u64), RpcError> {
+    let n = bytes.len()
+    if n < WIRE_OVERHEAD_SIZE {
+        return .Err(.Truncated)
+    }
+    if read_u32_le(bytes, 0u64) != WIRE_MAGIC {
+        return .Err(.BadMagic)
+    }
+    if bytes[4u64] != WIRE_VERSION {
+        return .Err(.BadMagic)
+    }
+    let kind = FrameKind.from_byte(bytes[5u64])?
+    let flags = bytes[6u64]
+    let seq_id = read_u64_le(bytes, 7u64)
+    let payload_len = read_u32_le(bytes, 15u64).to_u64()
+    if payload_len > max_payload {
+        return .Err(.OversizedFrame)
+    }
+    let body_end = WIRE_HEADER_SIZE + payload_len
+    let total = body_end + WIRE_TRAILER_SIZE
+    if n < total {
+        return .Err(.Truncated)
+    }
+    let expected_crc = read_u32_le(bytes, body_end)
+    let actual_crc = crc32c_slice(bytes, 0u64, body_end)
+    if actual_crc != expected_crc {
+        return .Err(.CrcMismatch)
+    }
+    let buf = std.bytes.Bytes.with_capacity(payload_len)
+    for i in 0u64..payload_len {
+        buf.push_byte(bytes[WIRE_HEADER_SIZE + i])
+    }
+    let payload = try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => return .Err(.BadJson)
+    }
+    .Ok((
+        WireFrame {
+            kind: kind,
+            seq_id: seq_id,
+            flags: flags,
+            payload: payload,
+        },
+        total,
+    ))
+}
+
+priv fn push_u64_dec(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let digits: Vec<u8> = []
+    let v = value
+    while v > 0u64 {
+        digits.push((B_ZERO.to_u64() + (v % 10u64)).to_u8())
+        v = v / 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn push_i32_dec(mut out: std.bytes.Bytes, value: i32) {
+    if value < 0i32 {
+        out.push_byte(B_MINUS)
+        let mag = 0u64.wrapping_sub(value.to_i64().to_u64())
+        push_u64_dec(mut out, mag)
+    } else {
+        push_u64_dec(mut out, value.to_i64().to_u64())
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+pub fn build_jsonrpc_request(id: u64, method: str, params_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + method.len() + params_json.len())
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    push_u64_dec(mut out, id)
+    out.push_str(",\"method\":")
+    push_json_str(mut out, method)
+    out.push_str(",\"params\":")
+    if params_json.len() == 0u64 {
+        out.push_str("{}")
+    } else {
+        out.push_str(params_json)
+    }
+    out.push_byte(B_RBRACE)
+    bytes_to_str(out)
+}
+
+pub fn build_jsonrpc_error(id: u64, code: i32, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + message.len())
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    push_u64_dec(mut out, id)
+    out.push_str(",\"error\":{\"code\":")
+    push_i32_dec(mut out, code)
+    out.push_str(",\"message\":")
+    push_json_str(mut out, message)
+    out.push_str("}}")
+    bytes_to_str(out)
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == B_SPACE || b == B_TAB || b == B_LF || b == B_CR
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= B_ZERO && b <= B_NINE
+}
+
+priv fn is_hex(b: u8) -> bool {
+    is_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn skip_ws(src: str, pos_in: u64) -> u64 {
+    let n = src.len()
+    let p = pos_in
+    while p < n && is_ws(src.byte(p)) {
+        p += 1u64
+    }
+    p
+}
+
+priv fn scan_json_string(src: str, start: u64) -> Result<u64, RpcError> {
+    let n = src.len()
+    if start >= n || src.byte(start) != B_QUOTE {
+        return .Err(.BadJson)
+    }
+    let p = start + 1u64
+    while p < n {
+        let b = src.byte(p)
+        if b == B_QUOTE {
+            return .Ok(p + 1u64)
+        }
+        if b < 0x20u8 {
+            return .Err(.BadJson)
+        }
+        if b == B_BACKSLASH {
+            p += 1u64
+            if p >= n {
+                return .Err(.BadJson)
+            }
+            let e = src.byte(p)
+            if e == 117u8 {
+                if p + 4u64 >= n {
+                    return .Err(.BadJson)
+                }
+                for h in 1u64..5u64 {
+                    if !is_hex(src.byte(p + h)) {
+                        return .Err(.BadJson)
+                    }
+                }
+                p += 5u64
+            } else if e == B_QUOTE || e == B_BACKSLASH || e == 47u8 || e == 98u8 || e == 102u8 || e == 110u8 || e == 114u8 || e == 116u8 {
+                p += 1u64
+            } else {
+                return .Err(.BadJson)
+            }
+        } else {
+            p += 1u64
+        }
+    }
+    .Err(.BadJson)
+}
+
+priv fn scan_json_number(src: str, start: u64) -> Result<u64, RpcError> {
+    let n = src.len()
+    let p = start
+    if p < n && src.byte(p) == B_MINUS {
+        p += 1u64
+    }
+    if p >= n || !is_digit(src.byte(p)) {
+        return .Err(.BadJson)
+    }
+    if src.byte(p) == B_ZERO {
+        p += 1u64
+    } else {
+        while p < n && is_digit(src.byte(p)) {
+            p += 1u64
+        }
+    }
+    if p < n && src.byte(p) == B_DOT {
+        p += 1u64
+        if p >= n || !is_digit(src.byte(p)) {
+            return .Err(.BadJson)
+        }
+        while p < n && is_digit(src.byte(p)) {
+            p += 1u64
+        }
+    }
+    if p < n && (src.byte(p) == B_LOWER_E || src.byte(p) == B_UPPER_E) {
+        p += 1u64
+        if p < n && (src.byte(p) == B_PLUS || src.byte(p) == B_MINUS) {
+            p += 1u64
+        }
+        if p >= n || !is_digit(src.byte(p)) {
+            return .Err(.BadJson)
+        }
+        while p < n && is_digit(src.byte(p)) {
+            p += 1u64
+        }
+    }
+    .Ok(p)
+}
+
+priv fn match_literal(src: str, start: u64, lit: str) -> Result<u64, RpcError> {
+    let l = lit.len()
+    if start + l > src.len() {
+        return .Err(.BadJson)
+    }
+    for i in 0u64..l {
+        if src.byte(start + i) != lit.byte(i) {
+            return .Err(.BadJson)
+        }
+    }
+    .Ok(start + l)
+}
+
+priv fn pop_stack(mut stack: Vec<u8>) -> Result<(), RpcError> {
+    try {
+        let _ = stack.pop()?
+        .Ok(())
+    } catch {
+        std.NotFound { .. } => .Err(.BadJson)
+    }
+}
+
+priv fn scan_json_value(src: str, start: u64, max_depth: u64) -> Result<u64, RpcError> {
+    // Iterative state machine to bound nesting depth without call-stack recursion.
+    // frame kind: 1 = object, 2 = array
+    // expect: 0 = root value, 1 = obj key or '}', 2 = obj colon, 3 = value, 4 = ',' or close
+    let n = src.len()
+    let stack: Vec<u8> = []
+    let p = skip_ws(src, start)
+    let expect: u8 = 0u8
+    while true {
+        p = skip_ws(src, p)
+        if expect == 1u8 {
+            if p >= n {
+                return .Err(.BadJson)
+            }
+            if src.byte(p) == B_RBRACE {
+                pop_stack(mut stack)?
+                p += 1u64
+                if stack.len() == 0u64 {
+                    return .Ok(p)
+                }
+                expect = 4u8
+                continue
+            }
+            p = scan_json_string(src, p)?
+            expect = 2u8
+            continue
+        }
+        if expect == 2u8 {
+            if p >= n || src.byte(p) != B_COLON {
+                return .Err(.BadJson)
+            }
+            p += 1u64
+            expect = 3u8
+            continue
+        }
+        if expect == 4u8 {
+            if p >= n {
+                return .Err(.BadJson)
+            }
+            let top = stack[stack.len() - 1u64]
+            let b = src.byte(p)
+            if top == 1u8 && b == B_RBRACE {
+                pop_stack(mut stack)?
+                p += 1u64
+                if stack.len() == 0u64 {
+                    return .Ok(p)
+                }
+                expect = 4u8
+                continue
+            }
+            if top == 2u8 && b == B_RBRACKET {
+                pop_stack(mut stack)?
+                p += 1u64
+                if stack.len() == 0u64 {
+                    return .Ok(p)
+                }
+                expect = 4u8
+                continue
+            }
+            if b == B_COMMA {
+                p += 1u64
+                if top == 1u8 {
+                    p = skip_ws(src, p)
+                    p = scan_json_string(src, p)?
+                    expect = 2u8
+                } else {
+                    expect = 5u8
+                }
+                continue
+            }
+            return .Err(.BadJson)
+        }
+        if p >= n {
+            return .Err(.BadJson)
+        }
+        let c = src.byte(p)
+        if expect == 3u8 && stack.len() > 0u64 && stack[stack.len() - 1u64] == 2u8 && c == B_RBRACKET {
+            pop_stack(mut stack)?
+            p += 1u64
+            if stack.len() == 0u64 {
+                return .Ok(p)
+            }
+            expect = 4u8
+            continue
+        }
+        if c == B_LBRACE {
+            if stack.len() >= max_depth {
+                return .Err(.BadJson)
+            }
+            stack.push(1u8)
+            p += 1u64
+            expect = 1u8
+            continue
+        }
+        if c == B_LBRACKET {
+            if stack.len() >= max_depth {
+                return .Err(.BadJson)
+            }
+            stack.push(2u8)
+            p += 1u64
+            expect = 3u8
+            continue
+        }
+        if c == B_QUOTE {
+            p = scan_json_string(src, p)?
+        } else if c == 116u8 {
+            p = match_literal(src, p, "true")?
+        } else if c == 102u8 {
+            p = match_literal(src, p, "false")?
+        } else if c == 110u8 {
+            p = match_literal(src, p, "null")?
+        } else if c == B_MINUS || is_digit(c) {
+            p = scan_json_number(src, p)?
+        } else {
+            return .Err(.BadJson)
+        }
+        if stack.len() == 0u64 {
+            return .Ok(p)
+        }
+        expect = 4u8
+    }
+    .Err(.BadJson)
+}
+
+pub fn validate_json(src: str, max_depth: u64) -> Result<(), RpcError> {
+    if max_depth == 0u64 {
+        return .Err(.BadJson)
+    }
+    let end = scan_json_value(src, 0u64, max_depth)?
+    let tail = skip_ws(src, end)
+    if tail != src.len() {
+        return .Err(.BadJson)
+    }
+    .Ok(())
+}
+
+pub fn RpcMuxSession.new(max_inflight: u64, high_watermark: u64, low_watermark: u64) -> RpcMuxSession {
+    let hi = if high_watermark <= max_inflight { high_watermark } else { max_inflight }
+    let lo = if low_watermark <= hi { low_watermark } else { hi }
+    RpcMuxSession {
+        max_inflight: max_inflight,
+        high_watermark: hi,
+        low_watermark: lo,
+        next_seq_id: 1u64,
+        pending: [],
+        backpressured: false,
+        last_ping_ms: 0u64,
+        last_pong_ms: 0u64,
+        rtt_ewma: 0u64,
+        has_rtt_sample: false,
+        ping_in_flight: false,
+    }
+}
+
+pub fn RpcMuxSession.is_backpressured(s: RpcMuxSession) -> bool {
+    s.backpressured
+}
+
+pub fn RpcMuxSession.inflight_count(s: RpcMuxSession) -> u64 {
+    s.pending.len()
+}
+
+pub fn RpcMuxSession.rtt_ewma_ms(s: RpcMuxSession) -> u64 {
+    s.rtt_ewma
+}
+
+priv fn update_backpressure(mut s: RpcMuxSession) {
+    let n = s.pending.len()
+    if s.high_watermark > 0u64 && n >= s.high_watermark {
+        s.backpressured = true
+    } else if s.backpressured && n <= s.low_watermark {
+        s.backpressured = false
+    }
+}
+
+priv fn find_pending_index(pending: [PendingCall], seq_id: u64) -> Option<u64> {
+    for i in 0u64..pending.len() {
+        if pending[i].seq_id == seq_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remove_pending_at(mut s: RpcMuxSession, idx: u64) {
+    let kept: Vec<PendingCall> = []
+    for i in 0u64..s.pending.len() {
+        if i != idx {
+            let p = s.pending[i]
+            kept.push(PendingCall {
+                seq_id: p.seq_id,
+                method: p.method.clone(),
+                sent_ms: p.sent_ms,
+                timeout_ms: p.timeout_ms,
+                chunks_rx: p.chunks_rx,
+                cancelled: p.cancelled,
+            })
+        }
+    }
+    s.pending = kept
+    update_backpressure(mut s)
+}
+
+pub fn RpcMuxSession.open_call(mut s: RpcMuxSession, method: str, now_ms: u64, timeout_ms: u64) -> Result<u64, RpcError> {
+    if s.backpressured || s.pending.len() >= s.max_inflight {
+        return .Err(.BackpressureFull)
+    }
+    let seq = s.next_seq_id
+    let next = seq.wrapping_add(1u64)
+    s.next_seq_id = if next == 0u64 { 1u64 } else { next }
+    s.pending.push(PendingCall {
+        seq_id: seq,
+        method: method.clone(),
+        sent_ms: now_ms,
+        timeout_ms: timeout_ms,
+        chunks_rx: 0u32,
+        cancelled: false,
+    })
+    update_backpressure(mut s)
+    .Ok(seq)
+}
+
+pub fn RpcMuxSession.record_ping(mut s: RpcMuxSession, now_ms: u64) {
+    s.last_ping_ms = now_ms
+    s.ping_in_flight = true
+}
+
+pub fn RpcMuxSession.record_pong(mut s: RpcMuxSession, now_ms: u64) {
+    s.last_pong_ms = now_ms
+    if s.ping_in_flight && now_ms >= s.last_ping_ms {
+        let sample = now_ms - s.last_ping_ms
+        if !s.has_rtt_sample {
+            s.rtt_ewma = sample
+            s.has_rtt_sample = true
+        } else {
+            s.rtt_ewma = (s.rtt_ewma * 3u64 + sample) / 4u64
+        }
+        s.ping_in_flight = false
+    }
+}
+
+pub fn RpcMuxSession.cancel_call(mut s: RpcMuxSession, seq_id: u64) -> Result<(), RpcError> {
+    let idx = match find_pending_index(s.pending, seq_id) {
+        .Some(i) => i,
+        .None => return .Err(.UnknownId),
+    }
+    if s.pending[idx].cancelled {
+        return .Err(.Cancelled)
+    }
+    s.pending[idx].cancelled = true
+    .Ok(())
+}
+
+pub fn RpcMuxSession.handle_frame(mut s: RpcMuxSession, frame: WireFrame, now_ms: u64) -> Result<u64, RpcError> {
+    match frame.kind {
+        .Ping => {
+            s.record_ping(now_ms)
+            .Ok(frame.seq_id)
+        }
+        .Pong => {
+            s.record_pong(now_ms)
+            .Ok(frame.seq_id)
+        }
+        .Request => {
+            if frame.payload.len() > 0u64 {
+                validate_json(frame.payload, MAX_JSON_DEPTH)?
+            }
+            .Ok(frame.seq_id)
+        }
+        .Response => {
+            let idx = match find_pending_index(s.pending, frame.seq_id) {
+                .Some(i) => i,
+                .None => return .Err(.UnknownId),
+            }
+            let was_cancelled = s.pending[idx].cancelled
+            remove_pending_at(mut s, idx)
+            if was_cancelled {
+                return .Err(.Cancelled)
+            }
+            if frame.payload.len() > 0u64 {
+                validate_json(frame.payload, MAX_JSON_DEPTH)?
+            }
+            .Ok(frame.seq_id)
+        }
+        .StreamChunk => {
+            let idx = match find_pending_index(s.pending, frame.seq_id) {
+                .Some(i) => i,
+                .None => return .Err(.UnknownId),
+            }
+            if s.pending[idx].cancelled {
+                return .Err(.Cancelled)
+            }
+            if frame.payload.len() > 0u64 {
+                validate_json(frame.payload, MAX_JSON_DEPTH)?
+            }
+            if s.pending[idx].chunks_rx < MAX_U32_VAL {
+                s.pending[idx].chunks_rx += 1u32
+            }
+            .Ok(frame.seq_id)
+        }
+        .StreamEnd => {
+            let idx = match find_pending_index(s.pending, frame.seq_id) {
+                .Some(i) => i,
+                .None => return .Err(.UnknownId),
+            }
+            let was_cancelled = s.pending[idx].cancelled
+            remove_pending_at(mut s, idx)
+            if was_cancelled {
+                return .Err(.Cancelled)
+            }
+            .Ok(frame.seq_id)
+        }
+        .Cancel => {
+            let idx = match find_pending_index(s.pending, frame.seq_id) {
+                .Some(i) => i,
+                .None => return .Err(.UnknownId),
+            }
+            remove_pending_at(mut s, idx)
+            .Ok(frame.seq_id)
+        }
+    }
+}
+
+pub fn RpcMuxSession.sweep_timeouts(mut s: RpcMuxSession, now_ms: u64) -> Vec<u64> {
+    let kept: Vec<PendingCall> = []
+    let expired: Vec<u64> = []
+    for i in 0u64..s.pending.len() {
+        let p = s.pending[i]
+        let is_expired = p.timeout_ms > 0u64 && now_ms >= p.sent_ms && (now_ms - p.sent_ms) >= p.timeout_ms
+        if is_expired {
+            expired.push(p.seq_id)
+        } else {
+            kept.push(PendingCall {
+                seq_id: p.seq_id,
+                method: p.method.clone(),
+                sent_ms: p.sent_ms,
+                timeout_ms: p.timeout_ms,
+                chunks_rx: p.chunks_rx,
+                cancelled: p.cancelled,
+            })
+        }
+    }
+    s.pending = kept
+    update_backpressure(mut s)
+    expired
+}
