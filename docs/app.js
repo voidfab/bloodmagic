@@ -1041,6 +1041,21 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 42 exports · 1.01 ms Metal",
     code: `// web_robotics_slam — zero-import PID + A* + IK + SLAM
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "spatial_master",
+    cmdId: 44,
+    name: "Spatial Master Studio",
+    primitive: "bm_spatial_hrtf + bm_dynamics_master + bm_pitch_time + bm_granular_synth",
+    wasmSize: "23.6 KB",
+    wasmBytes: "24,151 B",
+    gpuMs: "0.94 ms",
+    wgslLines: "HRTF/FOA + 4x TP Limiter + PV/WSOLA + Granular",
+    href: "./web_spatial_master/",
+    tagline: "Woodworth ITD/ILD HRTF & FOA ACN/SN3D, LR4 3-band dynamics & 4x true-peak limiter, phase-vocoder/WSOLA pitch-time & granular shimmer synth.",
+    guarantees: "caps: [] · 0 WASM imports · 40 exports · 0.94 ms Metal",
+    code: `// web_spatial_master — zero-import HRTF + Dyn + Pitch + Gran
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

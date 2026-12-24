@@ -116,6 +116,7 @@
     { slug: "web_signature_showcase", title: "Signature Showcase", pkg: "bm_app", desc: "Unified multi-primitive BloodMagic showcase." },
     { slug: "web_shadow_midi", title: "Shadow & MIDI Studio", pkg: "bm_soft_shadows", desc: "CSM/PCSS soft shadows, SDF bevel FX, rich block editor & 16-step MIDI arpeggiator." },
     { slug: "web_sigint_feed", title: "SIGINT Feed Studio", pkg: "bm_media_ingest", desc: "1+5 multiview YUV/NV12 mosaic, SRTLA/HLS ingest, MQTT sensor bus & UPnP/DB discovery." },
+    { slug: "web_spatial_master", title: "Spatial Master Studio", pkg: "bm_spatial_hrtf", desc: "Woodworth ITD/ILD HRTF & FOA ACN/SN3D, LR4 3-band dynamics & 4x true-peak limiter, PV/WSOLA pitch-time & granular shimmer." },
     { slug: "web_strand_hsm", title: "Strand & HSM Studio", pkg: "bm_spline_mesh", desc: "Bishop spline sweeper, XPBD hair strands, CSV pivot lab & hierarchical statechart." },
     { slug: "web_sync_telemetry", title: "Sync Telemetry Studio", pkg: "bm_wire_rpc", desc: "Multiplexed CRC32C wire RPC, 3-node CRDT convergence, Gorilla DoD+XOR LTTB time-series & event replay DAG." },
     { slug: "web_synth_rig", title: "Synth & Rig Studio", pkg: "bm_synth_dsp", desc: "FABRIK IK puppet, PolyBLEP/FFT synth & 3D L-System growth with window.__bloodmagic." },

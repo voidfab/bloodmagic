@@ -629,6 +629,26 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
     rect(330, 102, 48, 42, bg, ok);
     path([[324,108],[372,96],[384,140],[334,148],[326,102]], "#ff4d4d", 1.2);
     label("ICP · LOOP CLOSED", 224, 154, muted, 9);
+  } else if (id === "spatial_master") {
+    pane(6, 8, 198, 76, "HRTF / FOA");
+    const itd = [];
+    for (let i=0; i<=18; i++) itd.push([16+i*9, 54-Math.round(14*Math.sin((i/18)*Math.PI*2-Math.PI/2+t*0.3))]);
+    path(itd, accent, 1.8);
+    pane(6, 92, 198, 74, "PITCH / GRANULAR");
+    for (let i=0; i<4; i++) rect(16+i*46, 114, 38, 18-i*2, bg, i===0?accent:(i===1?accent2:(i===2?ok:muted)));
+    const gr = [];
+    for (let i=0; i<=16; i++) gr.push([16+i*10, 148-Math.round(8*Math.sin(t+i*0.9))]);
+    path(gr, ok, 1.6);
+    pane(212, 8, 182, 158, "4X TRUE-PEAK LIMITER");
+    path([[222,52],[384,52]], "#ff4d4d", 1.2);
+    const lim = [];
+    for (let i=0; i<=20; i++) {
+      const raw = 96 - Math.round(52*Math.abs(Math.sin(i*0.65+t*0.4)));
+      lim.push([222+i*8, Math.max(52, raw)]);
+    }
+    path(lim, ok, 1.8);
+    for (const [gx,gy,ink] of [[248,122,accent],[288,136,accent2],[334,120,ok],[362,138,accent]]) rect(gx-3, gy-3, 6, 6, ink);
+    label("CEIL -1.0 dBTP", 224, 154, muted, 9);
   } else if (id === "cad_nurbs") {
     grid();
     const project = (u,v) => {
