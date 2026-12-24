@@ -1,0 +1,993 @@
+namespace bm_query
+
+pub const DEFAULT_CACHE_CAPACITY: u64 = 256u64
+pub const DEFAULT_STALE_NS: u64 = 5_000_000_000u64
+pub const DEFAULT_SWR_NS: u64 = 30_000_000_000u64
+pub const DEFAULT_TTL_NS: u64 = 60_000_000_000u64
+pub const NO_SIGNAL: u32 = 0xFFFFFFFFu32
+
+@derive(Copy, Eq, Hash, Show)
+pub struct QueryKey {
+    pub prefix: u64
+    pub id: u64
+    pub tag: u64
+}
+
+pub fn fnv1a_hash(s: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let n: u64 = s.len
+    for i in 0u64..n {
+        h = h ^ s.byte(i).to_u64()
+        h = h.wrapping_mul(0x100000001b3u64)
+    }
+    h
+}
+
+pub fn query_tag(name: str) -> u64 {
+    fnv1a_hash(name)
+}
+
+pub fn QueryKey.new(prefix: u64, id: u64, tag: u64) -> QueryKey {
+    QueryKey { prefix, id, tag }
+}
+
+pub fn QueryKey.from_parts(prefix: str, key: str, tag: str) -> QueryKey {
+    QueryKey {
+        prefix: fnv1a_hash(prefix),
+        id: fnv1a_hash(key),
+        tag: if tag.len == 0u64 { 0u64 } else { fnv1a_hash(tag) },
+    }
+}
+
+pub fn QueryKey.with_tag(k: QueryKey, tag: u64) -> QueryKey {
+    QueryKey { prefix: k.prefix, id: k.id, tag }
+}
+
+@derive(Copy, Eq, Show)
+pub enum QueryStatus {
+    Idle
+    Loading
+    Fresh
+    Stale
+    Error
+    Cancelled
+}
+
+@derive(Copy, Eq, Show)
+pub enum QueryError {
+    Cancelled
+    Timeout
+    RetryExhausted { last_code: u32, attempts: u32 }
+    NonRetryable { code: u32, attempts: u32 }
+    InvalidConfig
+    ScheduleInvalid { kind: schedule.ErrorKind }
+    SignalFailed
+}
+
+@derive(Copy, Eq, Show)
+pub struct QueryEntry {
+    pub status: QueryStatus
+    pub error_code: u32
+    pub attempts: u32
+    pub value: i64
+    pub fetched_at_ns: u64
+    pub stale_after_ns: u64
+    pub swr_until_ns: u64
+    pub version: u64
+}
+
+pub fn QueryEntry.empty(_key: QueryKey) -> QueryEntry {
+    QueryEntry {
+        status: QueryStatus.Idle,
+        error_code: 0u32,
+        attempts: 0u32,
+        value: 0,
+        fetched_at_ns: 0u64,
+        stale_after_ns: 0u64,
+        swr_until_ns: 0u64,
+        version: 0u64,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct QueryConfig {
+    pub max_entries: u64
+    pub max_weight: u64
+    pub ttl_ns: u64
+    pub tti_ns: u64
+    pub default_stale_ns: u64
+    pub default_swr_ns: u64
+    pub policy: cache.Policy
+}
+
+pub fn QueryConfig.default() -> QueryConfig {
+    QueryConfig {
+        max_entries: DEFAULT_CACHE_CAPACITY,
+        max_weight: 0u64,
+        ttl_ns: DEFAULT_TTL_NS,
+        tti_ns: 0u64,
+        default_stale_ns: DEFAULT_STALE_NS,
+        default_swr_ns: DEFAULT_SWR_NS,
+        policy: cache.Policy.Lru,
+    }
+}
+
+pub fn QueryConfig.with_policy(
+    max_entries: u64,
+    ttl_ns: u64,
+    default_stale_ns: u64,
+    default_swr_ns: u64,
+    policy: cache.Policy,
+) -> QueryConfig {
+    QueryConfig {
+        max_entries,
+        max_weight: 0u64,
+        ttl_ns,
+        tti_ns: 0u64,
+        default_stale_ns,
+        default_swr_ns,
+        policy,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RetryPolicy {
+    pub max_retries: u64
+    pub base_delay_ns: u64
+    pub max_delay_ns: u64
+    pub jitter: Option<schedule.Jitter>
+    pub seed: u64
+    pub retryable_min_code: u32
+    pub retryable_max_code: u32
+}
+
+pub fn RetryPolicy.new(max_retries: u64, base_delay_ns: u64, max_delay_ns: u64) -> RetryPolicy {
+    RetryPolicy {
+        max_retries,
+        base_delay_ns,
+        max_delay_ns,
+        jitter: Option.None,
+        seed: 0u64,
+        retryable_min_code: 500u32,
+        retryable_max_code: 599u32,
+    }
+}
+
+pub fn RetryPolicy.with_jitter(p: RetryPolicy, kind: schedule.Jitter, seed: u64) -> RetryPolicy {
+    RetryPolicy {
+        max_retries: p.max_retries,
+        base_delay_ns: p.base_delay_ns,
+        max_delay_ns: p.max_delay_ns,
+        jitter: Option.Some(kind),
+        seed,
+        retryable_min_code: p.retryable_min_code,
+        retryable_max_code: p.retryable_max_code,
+    }
+}
+
+pub fn RetryPolicy.with_retryable_range(p: RetryPolicy, min_code: u32, max_code: u32) -> RetryPolicy {
+    RetryPolicy {
+        max_retries: p.max_retries,
+        base_delay_ns: p.base_delay_ns,
+        max_delay_ns: p.max_delay_ns,
+        jitter: p.jitter,
+        seed: p.seed,
+        retryable_min_code: min_code,
+        retryable_max_code: max_code,
+    }
+}
+
+pub fn RetryPolicy.is_retryable(p: RetryPolicy, code: u32) -> bool {
+    code == 429u32 || (code >= p.retryable_min_code && code <= p.retryable_max_code)
+}
+
+pub fn RetryPolicy.build_schedule(p: RetryPolicy) -> schedule.Schedule fails { QueryError } {
+    let base: schedule.Schedule = schedule.exponential(p.base_delay_ns)
+    let capped: schedule.Schedule = if p.max_delay_ns > 0u64 {
+        try { base.capped(p.max_delay_ns)? } catch { e => fail QueryError.ScheduleInvalid { kind: e.kind } }
+    } else {
+        move base
+    }
+    let jittered: schedule.Schedule = match p.jitter {
+        .Some(kind) => {
+            try { capped.jittered(kind)? } catch { e => fail QueryError.ScheduleInvalid { kind: e.kind } }
+        },
+        .None => move capped,
+    }
+    try { jittered.with_recurs(p.max_retries)? } catch { e => fail QueryError.ScheduleInvalid { kind: e.kind } }
+}
+
+pub fn RetryPolicy.preview_delays(
+    p: RetryPolicy,
+    start_ns: u64,
+    max_steps: u64,
+) -> Vec<schedule.Step> fails { QueryError } {
+    let sched: schedule.Schedule = p.build_schedule()?
+    schedule.dry_run(sched, start_ns, max_steps, p.seed)
+}
+
+priv fn pop_key(mut v: Vec<QueryKey>) {
+    let popped: bool = try {
+        let _ = v.pop()?
+        true
+    } catch {
+        std.NotFound {} => false,
+    }
+    let _ = popped
+}
+
+priv fn pop_in_flight(mut v: Vec<InFlightSlot>) {
+    let popped: bool = try {
+        let _ = v.pop()?
+        true
+    } catch {
+        std.NotFound {} => false,
+    }
+    let _ = popped
+}
+
+pub fn RetryPolicy.new_driver(p: RetryPolicy, start_ns: u64) -> schedule.Driver fails { QueryError } {
+    let sched: schedule.Schedule = p.build_schedule()?
+    schedule.Schedule.start_at(sched, start_ns)
+}
+
+@derive(Copy, Eq, Show)
+pub struct FetchResult {
+    pub value: i64
+    pub status: QueryStatus
+    pub attempts: u32
+    pub from_cache: bool
+    pub coalesced: bool
+    pub version: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum FetchTicket {
+    Leader { version: u64 }
+    Coalesced { version: u64 }
+}
+
+@derive(Copy)
+priv struct InFlightSlot {
+    key: QueryKey
+    version: u64
+    waiters: u32
+}
+
+@derive(Copy)
+priv struct SignalBinding {
+    key: QueryKey
+    signal_id: bm_signals.SignalId
+}
+
+pub linear struct OptimisticTx {
+    guard: bm_effects.UndoTxGuard
+    pub key: QueryKey
+    pub had_prev: bool
+    pub prev_entry: QueryEntry
+    pub optimistic_value: i64
+}
+
+pub struct QueryClient {
+    config: QueryConfig
+    entries: cache.Cache<QueryKey, QueryEntry>
+    key_index: Vec<QueryKey>
+    in_flight: Vec<InFlightSlot>
+    bindings: Vec<SignalBinding>
+    signals: bm_signals.ReactiveGraph
+    next_version: u64
+    pub dedupe_hits: u64
+    pub invalidations: u64
+    pub swr_serves: u64
+    pub optimistic_commits: u64
+    pub optimistic_rollbacks: u64
+}
+
+pub fn QueryClient.new(config: QueryConfig) -> QueryClient fails { QueryError } {
+    let ccfg: cache.Config = cache.Config {
+        max_entries: config.max_entries,
+        max_weight: config.max_weight,
+        ttl_ns: config.ttl_ns,
+        tti_ns: config.tti_ns,
+        policy: config.policy,
+    }
+    let init_cap: u64 = if config.max_entries > 0u64 { config.max_entries } else { DEFAULT_CACHE_CAPACITY }
+    let entries: cache.Cache<QueryKey, QueryEntry> = try {
+        cache.Cache.with_capacity<QueryKey, QueryEntry>(ccfg, init_cap)?
+    } catch {
+        _ => fail QueryError.InvalidConfig
+    }
+    QueryClient {
+        config,
+        entries: move entries,
+        key_index: Vec.with_capacity<QueryKey>(init_cap),
+        in_flight: [],
+        bindings: [],
+        signals: bm_signals.ReactiveGraph.new(),
+        next_version: 1u64,
+        dedupe_hits: 0u64,
+        invalidations: 0u64,
+        swr_serves: 0u64,
+        optimistic_commits: 0u64,
+        optimistic_rollbacks: 0u64,
+    }
+}
+
+pub fn QueryClient.default() -> QueryClient fails { QueryError } {
+    QueryClient.new(QueryConfig.default())?
+}
+
+priv fn find_key_index(client: QueryClient, key: QueryKey) -> Option<u64> {
+    let n: u64 = client.key_index.len()
+    for i in 0u64..n {
+        if client.key_index[i] == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn track_key(mut client: QueryClient, key: QueryKey) {
+    match find_key_index(client, key) {
+        .Some(_) => (),
+        .None => client.key_index.push(key),
+    }
+}
+
+priv fn untrack_key(mut client: QueryClient, key: QueryKey) {
+    let n: u64 = client.key_index.len()
+    for i in 0u64..n {
+        if client.key_index[i] == key {
+            let last: u64 = n - 1u64
+            if i != last {
+                client.key_index[i] = client.key_index[last]
+            }
+            pop_key(mut client.key_index)
+            return
+        }
+    }
+}
+
+priv fn find_in_flight(client: QueryClient, key: QueryKey) -> Option<u64> {
+    let n: u64 = client.in_flight.len()
+    for i in 0u64..n {
+        if client.in_flight[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn clear_in_flight(mut client: QueryClient, key: QueryKey) {
+    let n: u64 = client.in_flight.len()
+    for i in 0u64..n {
+        if client.in_flight[i].key == key {
+            let last: u64 = n - 1u64
+            if i != last {
+                client.in_flight[i] = client.in_flight[last]
+            }
+            pop_in_flight(mut client.in_flight)
+            return
+        }
+    }
+}
+
+priv fn sync_signal(mut client: QueryClient, key: QueryKey, value: i64) {
+    let n: u64 = client.bindings.len()
+    for i in 0u64..n {
+        if client.bindings[i].key == key {
+            let _ = client.signals.set_signal(client.bindings[i].signal_id, value)
+            let _ = client.signals.flush()
+            return
+        }
+    }
+}
+
+pub fn QueryClient.bind_signal(
+    mut client: QueryClient,
+    key: QueryKey,
+    initial: i64,
+) -> bm_signals.SignalId fails { QueryError } {
+    let sid: bm_signals.SignalId = try {
+        client.signals.create_signal(initial)?
+    } catch {
+        _ => fail QueryError.SignalFailed
+    }
+    client.bindings.push(SignalBinding { key, signal_id: sid })
+    sid
+}
+
+pub fn QueryClient.signal_value(client: QueryClient, sid: bm_signals.SignalId) -> i64 {
+    client.signals.get_signal(sid)
+}
+
+pub fn QueryClient.create_derived_sum(
+    mut client: QueryClient,
+    a: bm_signals.SignalId,
+    b: bm_signals.SignalId,
+) -> bm_signals.DerivedId fails { QueryError } {
+    try {
+        client.signals.create_derived_sum(a.raw, b.raw)?
+    } catch {
+        _ => fail QueryError.SignalFailed
+    }
+}
+
+pub fn QueryClient.derived_value(client: QueryClient, did: bm_signals.DerivedId) -> i64 {
+    client.signals.get_derived(did)
+}
+
+pub fn QueryClient.cache_len(client: QueryClient) -> u64 {
+    client.entries.len()
+}
+
+pub fn QueryClient.cache_stats(client: QueryClient) -> cache.Stats {
+    client.entries.stats()
+}
+
+pub fn QueryClient.is_in_flight(client: QueryClient, key: QueryKey) -> bool {
+    match find_in_flight(client, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn QueryClient.in_flight_waiters(client: QueryClient, key: QueryKey) -> u32 {
+    match find_in_flight(client, key) {
+        .Some(i) => client.in_flight[i].waiters,
+        .None => 0u32,
+    }
+}
+
+priv fn resolve_status_at(entry: QueryEntry, now_ns: u64) -> QueryStatus {
+    match entry.status {
+        QueryStatus.Fresh => {
+            if entry.stale_after_ns > 0u64 && now_ns >= entry.stale_after_ns {
+                QueryStatus.Stale
+            } else {
+                QueryStatus.Fresh
+            }
+        },
+        other => other,
+    }
+}
+
+pub fn QueryClient.get_at(mut client: QueryClient, key: QueryKey, now_ns: u64) -> Option<QueryEntry> {
+    let found: Option<QueryEntry> = client.entries.get_at(key, now_ns)
+    match found {
+        .None => .None,
+        .Some(entry) => {
+            let resolved: QueryStatus = resolve_status_at(entry, now_ns)
+            if resolved == QueryStatus.Stale && entry.status == QueryStatus.Fresh {
+                let updated: QueryEntry = QueryEntry {
+                    status: QueryStatus.Stale,
+                    error_code: entry.error_code,
+                    attempts: entry.attempts,
+                    value: entry.value,
+                    fetched_at_ns: entry.fetched_at_ns,
+                    stale_after_ns: entry.stale_after_ns,
+                    swr_until_ns: entry.swr_until_ns,
+                    version: entry.version,
+                }
+                let _ = client.entries.with_get_mut_at(key, now_ns, |mut slot: QueryEntry| {
+                    slot.status = QueryStatus.Stale
+                })
+                if updated.swr_until_ns == 0u64 || now_ns < updated.swr_until_ns {
+                    client.swr_serves = client.swr_serves + 1u64
+                }
+                return .Some(updated)
+            }
+            if resolved == QueryStatus.Stale && (entry.swr_until_ns == 0u64 || now_ns < entry.swr_until_ns) {
+                client.swr_serves = client.swr_serves + 1u64
+            }
+            .Some(entry)
+        },
+    }
+}
+
+pub fn QueryClient.peek_at(client: QueryClient, key: QueryKey, now_ns: u64) -> Option<QueryEntry> {
+    match client.entries.peek_at(key, now_ns) {
+        .None => .None,
+        .Some(entry) => {
+            let resolved: QueryStatus = resolve_status_at(entry, now_ns)
+            .Some(QueryEntry {
+                status: resolved,
+                error_code: entry.error_code,
+                attempts: entry.attempts,
+                value: entry.value,
+                fetched_at_ns: entry.fetched_at_ns,
+                stale_after_ns: entry.stale_after_ns,
+                swr_until_ns: entry.swr_until_ns,
+                version: entry.version,
+            })
+        },
+    }
+}
+
+pub fn QueryClient.store_fresh(
+    mut client: QueryClient,
+    key: QueryKey,
+    value: i64,
+    attempts: u32,
+    now_ns: u64,
+) -> QueryEntry {
+    let ver: u64 = client.next_version
+    client.next_version = std.u64.saturating_add(ver, 1u64)
+    let stale_after: u64 = if client.config.default_stale_ns > 0u64 {
+        std.u64.saturating_add(now_ns, client.config.default_stale_ns)
+    } else {
+        0u64
+    }
+    let swr_until: u64 = if client.config.default_swr_ns > 0u64 {
+        std.u64.saturating_add(now_ns, client.config.default_swr_ns)
+    } else {
+        0u64
+    }
+    let entry: QueryEntry = QueryEntry {
+        status: QueryStatus.Fresh,
+        error_code: 0u32,
+        attempts,
+        value,
+        fetched_at_ns: now_ns,
+        stale_after_ns: stale_after,
+        swr_until_ns: swr_until,
+        version: ver,
+    }
+    let _ = client.entries.put_at(key, entry, now_ns)
+    track_key(mut client, key)
+    sync_signal(mut client, key, value)
+    entry
+}
+
+pub fn QueryClient.store_status(
+    mut client: QueryClient,
+    key: QueryKey,
+    status: QueryStatus,
+    error_code: u32,
+    attempts: u32,
+    now_ns: u64,
+) -> QueryEntry {
+    let prev: Option<QueryEntry> = client.entries.peek_at(key, now_ns)
+    let ver: u64 = client.next_version
+    client.next_version = std.u64.saturating_add(ver, 1u64)
+    let base_val: i64 = match prev {
+        .Some(e) => e.value,
+        .None => 0,
+    }
+    let fetched_at: u64 = match prev {
+        .Some(e) => e.fetched_at_ns,
+        .None => now_ns,
+    }
+    let entry: QueryEntry = QueryEntry {
+        status,
+        error_code,
+        attempts,
+        value: base_val,
+        fetched_at_ns: fetched_at,
+        stale_after_ns: 0u64,
+        swr_until_ns: 0u64,
+        version: ver,
+    }
+    let _ = client.entries.put_at(key, entry, now_ns)
+    track_key(mut client, key)
+    entry
+}
+
+pub fn QueryClient.invalidate_key(mut client: QueryClient, key: QueryKey, now_ns: u64) -> bool {
+    let hit: Option<bool> = client.entries.with_get_mut_at(key, now_ns, |mut e: QueryEntry| -> bool {
+        e.status = QueryStatus.Stale
+        e.stale_after_ns = now_ns
+        true
+    })
+    match hit {
+        .Some(_) => {
+            client.invalidations = client.invalidations + 1u64
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn QueryClient.invalidate_tag(mut client: QueryClient, tag: u64, now_ns: u64) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = client.key_index.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let k: QueryKey = client.key_index[i]
+        if k.tag == tag {
+            let hit: Option<bool> = client.entries.with_get_mut_at(k, now_ns, |mut e: QueryEntry| -> bool {
+                e.status = QueryStatus.Stale
+                e.stale_after_ns = now_ns
+                true
+            })
+            match hit {
+                .Some(_) => { count = count + 1u64 },
+                .None => {
+                    let last: u64 = client.key_index.len() - 1u64
+                    if i != last {
+                        client.key_index[i] = client.key_index[last]
+                    }
+                    pop_key(mut client.key_index)
+                },
+            }
+        }
+    }
+    client.invalidations = client.invalidations + count
+    count
+}
+
+pub fn QueryClient.invalidate_prefix(mut client: QueryClient, prefix: u64, now_ns: u64) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = client.key_index.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let k: QueryKey = client.key_index[i]
+        if k.prefix == prefix {
+            let hit: Option<bool> = client.entries.with_get_mut_at(k, now_ns, |mut e: QueryEntry| -> bool {
+                e.status = QueryStatus.Stale
+                e.stale_after_ns = now_ns
+                true
+            })
+            match hit {
+                .Some(_) => { count = count + 1u64 },
+                .None => {
+                    let last: u64 = client.key_index.len() - 1u64
+                    if i != last {
+                        client.key_index[i] = client.key_index[last]
+                    }
+                    pop_key(mut client.key_index)
+                },
+            }
+        }
+    }
+    client.invalidations = client.invalidations + count
+    count
+}
+
+pub fn QueryClient.evict_key(mut client: QueryClient, key: QueryKey, now_ns: u64) -> bool {
+    let removed: Option<QueryEntry> = client.entries.remove_at(key, now_ns)
+    untrack_key(mut client, key)
+    match removed {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn QueryClient.purge_expired(mut client: QueryClient, now_ns: u64) -> u64 {
+    let dropped: u64 = client.entries.purge_expired(now_ns)
+    let i: u64 = client.key_index.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if !client.entries.contains_at(client.key_index[i], now_ns) {
+            let last: u64 = client.key_index.len() - 1u64
+            if i != last {
+                client.key_index[i] = client.key_index[last]
+            }
+            pop_key(mut client.key_index)
+        }
+    }
+    dropped
+}
+
+pub fn QueryClient.begin_fetch(mut client: QueryClient, key: QueryKey, now_ns: u64) -> FetchTicket {
+    match find_in_flight(client, key) {
+        .Some(idx) => {
+            client.in_flight[idx].waiters = client.in_flight[idx].waiters + 1u32
+            client.dedupe_hits = client.dedupe_hits + 1u64
+            FetchTicket.Coalesced { version: client.in_flight[idx].version }
+        },
+        .None => {
+            let ver: u64 = client.next_version
+            client.in_flight.push(InFlightSlot { key, version: ver, waiters: 1u32 })
+            if !client.entries.contains_at(key, now_ns) {
+                let _ = client.store_status(key, QueryStatus.Loading, 0u32, 0u32, now_ns)
+            }
+            FetchTicket.Leader { version: ver }
+        },
+    }
+}
+
+pub fn QueryClient.finish_fetch(
+    mut client: QueryClient,
+    key: QueryKey,
+    value: i64,
+    attempts: u32,
+    now_ns: u64,
+) -> QueryEntry {
+    clear_in_flight(mut client, key)
+    client.store_fresh(key, value, attempts, now_ns)
+}
+
+pub fn QueryClient.fail_fetch(
+    mut client: QueryClient,
+    key: QueryKey,
+    error_code: u32,
+    attempts: u32,
+    now_ns: u64,
+) -> QueryEntry {
+    clear_in_flight(mut client, key)
+    client.store_status(key, QueryStatus.Error, error_code, attempts, now_ns)
+}
+
+pub fn QueryClient.cancel_fetch(mut client: QueryClient, key: QueryKey, now_ns: u64) -> QueryEntry {
+    clear_in_flight(mut client, key)
+    client.store_status(key, QueryStatus.Cancelled, 0u32, 0u32, now_ns)
+}
+
+pub fn QueryClient.begin_optimistic(
+    mut client: QueryClient,
+    tx_id: u64,
+    key: QueryKey,
+    optimistic_value: i64,
+    now_ns: u64,
+) -> OptimisticTx {
+    let prev_opt: Option<QueryEntry> = client.entries.peek_at(key, now_ns)
+    let (had_prev, prev_entry): (bool, QueryEntry) = match prev_opt {
+        .Some(e) => (true, e),
+        .None => (false, QueryEntry.empty(key)),
+    }
+    let guard: bm_effects.UndoTxGuard = bm_effects.UndoTxGuard.begin(tx_id, prev_entry.value)
+    guard.stage_set(optimistic_value)
+    let _ = client.store_fresh(key, optimistic_value, 1u32, now_ns)
+    OptimisticTx {
+        guard: move guard,
+        key,
+        had_prev,
+        prev_entry,
+        optimistic_value,
+    }
+}
+
+pub fn QueryClient.commit_optimistic(
+    mut client: QueryClient,
+    move tx: OptimisticTx,
+    final_value: i64,
+    now_ns: u64,
+) -> (i64, u32) {
+    let OptimisticTx { guard, key, prev_entry, .. } = move tx
+    guard.stage_set(final_value)
+    let target: i64 = prev_entry.value
+    let out: (i64, u32) = bm_effects.UndoTxGuard.commit(move guard, mut target)
+    let _ = client.store_fresh(key, out.0, 1u32, now_ns)
+    client.optimistic_commits = client.optimistic_commits + 1u64
+    out
+}
+
+pub fn QueryClient.rollback_optimistic(
+    mut client: QueryClient,
+    move tx: OptimisticTx,
+    now_ns: u64,
+) -> i64 {
+    let OptimisticTx { guard, key, had_prev, prev_entry, .. } = move tx
+    let target: i64 = prev_entry.value
+    let restored: i64 = bm_effects.UndoTxGuard.rollback(move guard, mut target)
+    if had_prev {
+        let _ = client.entries.put_at(key, prev_entry, now_ns)
+        track_key(mut client, key)
+        sync_signal(mut client, key, restored)
+    } else {
+        let _ = client.entries.remove_at(key, now_ns)
+        untrack_key(mut client, key)
+        sync_signal(mut client, key, restored)
+    }
+    client.optimistic_rollbacks = client.optimistic_rollbacks + 1u64
+    restored
+}
+
+pub fn QueryClient.mutate_optimistic(
+    mut client: QueryClient,
+    tx_id: u64,
+    key: QueryKey,
+    optimistic_value: i64,
+    now_ns: u64,
+    op: || -> Result<i64, u32>,
+) -> Result<i64, u32> {
+    let tx: OptimisticTx = client.begin_optimistic(tx_id, key, optimistic_value, now_ns)
+    match op() {
+        .Ok(value) => {
+            let _ = client.commit_optimistic(move tx, value, now_ns)
+            Result<i64, u32>.Ok { value }
+        },
+        .Err(error) => {
+            let _ = client.rollback_optimistic(move tx, now_ns)
+            Result<i64, u32>.Err { error }
+        },
+    }
+}
+
+@derive(Copy)
+priv enum FetchOutcome {
+    Succeeded { value: i64, attempts: u32 }
+    Cancelled { attempts: u32 }
+    NonRetryable { code: u32, attempts: u32 }
+    Exhausted { last_code: u32, attempts: u32 }
+}
+
+@inline
+pub fn QueryClient.fetch_async(
+    mut client: QueryClient,
+    key: QueryKey,
+    policy: RetryPolicy,
+    timeout: std.time.Duration,
+    cancel: Option<std.tasks.CancelToken>,
+    op: u64 -> Result<i64, u32>,
+) -> FetchResult needs { std.tasks.Tasks } fails { QueryError } {
+    let now_start: u64 = std.tasks.fiber_now()
+    match client.get_at(key, now_start) {
+        .Some(entry) => {
+            if entry.status == QueryStatus.Fresh {
+                return FetchResult {
+                    value: entry.value,
+                    status: QueryStatus.Fresh,
+                    attempts: entry.attempts,
+                    from_cache: true,
+                    coalesced: false,
+                    version: entry.version,
+                }
+            }
+        },
+        .None => (),
+    }
+
+    match cancel {
+        .Some(tok) => {
+            if tok.is_cancelled() {
+                let cancelled: QueryEntry = client.cancel_fetch(key, now_start)
+                return FetchResult {
+                    value: cancelled.value,
+                    status: QueryStatus.Cancelled,
+                    attempts: 0u32,
+                    from_cache: false,
+                    coalesced: false,
+                    version: cancelled.version,
+                }
+            }
+        },
+        .None => (),
+    }
+
+    let ticket: FetchTicket = client.begin_fetch(key, now_start)
+    match ticket {
+        FetchTicket.Coalesced { version } => {
+            let cur: QueryEntry = match client.peek_at(key, now_start) {
+                .Some(e) => e,
+                .None => QueryEntry.empty(key),
+            }
+            return FetchResult {
+                value: cur.value,
+                status: cur.status,
+                attempts: 0u32,
+                from_cache: false,
+                coalesced: true,
+                version,
+            }
+        },
+        FetchTicket.Leader { .. } => (),
+    }
+
+    let d: schedule.Driver = policy.new_driver(now_start)?
+    let rng: std.rand.Rng = std.rand.seeded(policy.seed)
+    let timeout_ns: u64 = if timeout.ns > 0 { timeout.ns.to_u64() } else { 0u64 }
+    let attempt: u64 = 0u64
+    let outcome: FetchOutcome = FetchOutcome.Cancelled { attempts: 0u32 }
+    let finished: bool = false
+    let timed_out: bool = false
+
+    while !finished {
+        let cancelled_now: bool = match cancel {
+            .Some(tok) => tok.is_cancelled(),
+            .None => false,
+        }
+        if cancelled_now {
+            outcome = FetchOutcome.Cancelled { attempts: attempt.to_u32() }
+            finished = true
+        } else {
+            let next_attempts: u32 = attempt.to_u32() + 1u32
+            let out: Result<i64, u32> = op(attempt)
+            let after_op_ns: u64 = std.tasks.fiber_now()
+            let elapsed_after: u64 = std.u64.saturating_sub(after_op_ns, now_start)
+            if timeout_ns > 0u64 && elapsed_after >= timeout_ns {
+                timed_out = true
+                outcome = FetchOutcome.Exhausted { last_code: 408u32, attempts: next_attempts }
+                finished = true
+            } else {
+                match out {
+                    .Ok(v) => {
+                        outcome = FetchOutcome.Succeeded { value: v, attempts: next_attempts }
+                        finished = true
+                    },
+                    .Err(code) => {
+                        if !policy.is_retryable(code) {
+                            outcome = FetchOutcome.NonRetryable { code, attempts: next_attempts }
+                            finished = true
+                        } else {
+                            match d.step(after_op_ns, rng.next(), Option.None) {
+                                schedule.Step.Done => {
+                                    outcome = FetchOutcome.Exhausted { last_code: code, attempts: next_attempts }
+                                    finished = true
+                                },
+                                schedule.Step.Continue { delay_ns, .. } => {
+                                    if delay_ns > 0u64 {
+                                        let rem_ns: u64 = if timeout_ns > 0u64 {
+                                            std.u64.saturating_sub(timeout_ns, elapsed_after)
+                                        } else {
+                                            delay_ns
+                                        }
+                                        let sleep_res: Result<bool, std.tasks.Timeout> = try {
+                                            Result<bool, std.tasks.Timeout>.Ok {
+                                                value: with_timeout(std.time.nanos(rem_ns)) {
+                                                    try {
+                                                        std.tasks.sleep(std.time.nanos(delay_ns))?
+                                                        true
+                                                    } catch {
+                                                        std.tasks.Cancelled {} => false,
+                                                    }
+                                                },
+                                            }
+                                        } catch {
+                                            std.tasks.Timeout {} => Result<bool, std.tasks.Timeout>.Err { error: std.tasks.Timeout {} },
+                                        }
+                                        match sleep_res {
+                                            .Err(_) => {
+                                                timed_out = true
+                                                outcome = FetchOutcome.Exhausted { last_code: 408u32, attempts: next_attempts }
+                                                finished = true
+                                            },
+                                            .Ok(false) => {
+                                                outcome = FetchOutcome.Cancelled { attempts: next_attempts }
+                                                finished = true
+                                            },
+                                            .Ok(true) => {
+                                                attempt = std.u64.saturating_add(attempt, 1u64)
+                                            },
+                                        }
+                                    } else {
+                                        attempt = std.u64.saturating_add(attempt, 1u64)
+                                    }
+                                },
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    let now_end: u64 = std.tasks.fiber_now()
+    if timed_out {
+        let _ = client.fail_fetch(key, 408u32, attempt.to_u32(), now_end)
+        fail QueryError.Timeout
+    }
+    match outcome {
+        FetchOutcome.Succeeded { value, attempts } => {
+            let stored: QueryEntry = client.finish_fetch(key, value, attempts, now_end)
+            FetchResult {
+                value: stored.value,
+                status: QueryStatus.Fresh,
+                attempts,
+                from_cache: false,
+                coalesced: false,
+                version: stored.version,
+            }
+        },
+        FetchOutcome.Cancelled { attempts } => {
+            let cancelled: QueryEntry = client.cancel_fetch(key, now_end)
+            FetchResult {
+                value: cancelled.value,
+                status: QueryStatus.Cancelled,
+                attempts,
+                from_cache: false,
+                coalesced: false,
+                version: cancelled.version,
+            }
+        },
+        FetchOutcome.NonRetryable { code, attempts } => {
+            let _ = client.fail_fetch(key, code, attempts, now_end)
+            fail QueryError.NonRetryable { code, attempts }
+        },
+        FetchOutcome.Exhausted { last_code, attempts } => {
+            let _ = client.fail_fetch(key, last_code, attempts, now_end)
+            fail QueryError.RetryExhausted { last_code, attempts }
+        },
+    }
+}

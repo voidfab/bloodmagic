@@ -1,0 +1,331 @@
+namespace bm_crdt_text
+
+priv fn shuffle_ops(mut t: std.Tape, mut ops: Vec<TextOp>) {
+    let n = ops.len()
+    if n < 2u64 { return }
+    let i = n - 1u64
+    while i > 0u64 {
+        let j = t.uint_span(0u64, i)
+        if i != j {
+            let tmp = ops[i]
+            ops[i] = ops[j]
+            ops[j] = tmp
+        }
+        i -= 1u64
+    }
+}
+
+priv fn shuffle_entries(mut t: std.Tape, mut entries: Vec<LwwEntry>) {
+    let n = entries.len()
+    if n < 2u64 { return }
+    let i = n - 1u64
+    while i > 0u64 {
+        let j = t.uint_span(0u64, i)
+        if i != j {
+            let a = entries[i].clone()
+            let b = entries[j].clone()
+            entries[i] = b
+            entries[j] = a
+        }
+        i -= 1u64
+    }
+}
+
+priv fn key_name(idx: u64) -> str {
+    match idx {
+        0u64 => "alpha"
+        1u64 => "beta"
+        2u64 => "gamma"
+        3u64 => "delta"
+        _ => "omega"
+    }
+}
+
+priv fn val_name(peer: u32, step: u64) -> str {
+    "p${peer}_s${step}"
+}
+
+test "rga: concurrent insert tie-break is deterministic" {
+    let a = RgaDoc.new(0u32)
+    let b = RgaDoc.new(1u32)
+
+    let op_a = a.insert_at(0u64, 'A')
+    let op_b = b.insert_at(0u64, 'B')
+
+    // Deliver in opposite orders
+    assert a.apply(op_b)
+    assert b.apply(op_a)
+
+    // Same lamport (1), higher peer (1 > 0) sorts first
+    assert a.to_str() == "BA"
+    assert b.to_str() == "BA"
+    assert a.len_visible() == 2u64
+}
+
+test "rga: delete vs insert and delete-before-insert buffering" {
+    let a = RgaDoc.new(0u32)
+    let b = RgaDoc.new(1u32)
+    let ops = a.insert_str_at(0u64, "hi")
+    let del_h = a.delete_at(0u64) ?? TextOp.Delete { target: ROOT_ID }
+
+    // Peer B receives delete BEFORE insert, then inserts out of order
+    assert !b.apply(del_h)
+    assert b.pending_count() == 1u64
+    assert !b.apply(ops[1]) // 'i' waits for 'h'
+    assert b.pending_count() == 2u64
+    assert b.apply(ops[0]) // 'h' arrives, immediately tombstoned, 'i' drained
+
+    assert b.pending_count() == 0u64
+    assert b.to_str() == "i"
+    assert a.to_str() == "i"
+    assert b.tombstone_count() == 1u64
+    assert b.len_visible() == 1u64
+}
+
+test "rga: out-of-order causal chain buffering" {
+    let src = RgaDoc.new(0u32)
+    let ops = src.insert_str_at(0u64, "abcd")
+    let dst = RgaDoc.new(1u32)
+
+    // Deliver strictly backwards
+    let _ = dst.apply(ops[3])
+    let _ = dst.apply(ops[2])
+    let _ = dst.apply(ops[1])
+    assert dst.to_str() == ""
+    assert dst.pending_count() == 3u64
+
+    let _ = dst.apply(ops[0])
+    assert dst.pending_count() == 0u64
+    assert dst.to_str() == "abcd"
+}
+
+test "rga: duplicate op delivery is idempotent" {
+    let a = RgaDoc.new(0u32)
+    let b = RgaDoc.new(1u32)
+    let ops = a.insert_str_at(0u64, "fox")
+    let del = a.delete_at(1u64) ?? TextOp.Delete { target: ROOT_ID }
+
+    for op in ops {
+        let _ = b.apply(op)
+        assert !b.apply(op)
+    }
+    assert b.apply(del)
+    assert !b.apply(del)
+    assert b.to_str() == "fx"
+    assert b.len_visible() == 2u64
+    assert b.tombstone_count() == 1u64
+}
+
+test "rga: delta sync and multi-hop delete propagation" {
+    let a = RgaDoc.new(0u32)
+    let b = RgaDoc.new(1u32)
+    let c = RgaDoc.new(2u32)
+
+    let _ = a.insert_str_at(0u64, "hello world")
+    let d1 = a.delta_since(b.version_vector())
+    let _ = b.merge_delta(d1)
+    assert b.to_str() == "hello world"
+
+    // B edits and deletes; C syncs from B then A syncs from C
+    let _ = b.delete_at(5u64) // remove space
+    let _ = b.insert_at(5u64, '-')
+    let d2 = b.delta_since(c.version_vector())
+    let _ = c.merge_delta(d2)
+    assert c.to_str() == "hello-world"
+
+    let d3 = c.delta_since(a.version_vector())
+    let _ = a.merge_delta(d3)
+    assert a.to_str() == "hello-world"
+}
+
+test "rga: remote cursor anchor stays glued across concurrent edits" {
+    let a = RgaDoc.new(0u32)
+    let b = RgaDoc.new(1u32)
+    let ops = a.insert_str_at(0u64, "world")
+    let _ = b.merge_delta(ops)
+
+    // Anchor after 'r' (index 3 -> "wor|ld")
+    let anchor = b.anchor_at(1u32, 3u64, .After)
+    assert b.resolve_cursor(anchor) == 3u64
+
+    // Peer A inserts "hello " before index 0
+    let prefix = a.insert_str_at(0u64, "hello ")
+    let _ = b.merge_delta(prefix)
+    assert b.to_str() == "hello world"
+    assert b.resolve_cursor(anchor) == 9u64
+
+    // Peer A inserts "!" at the end; cursor does not move
+    let bang = a.insert_at(a.len_visible(), '!')
+    assert b.apply(bang)
+    assert b.resolve_cursor(anchor) == 9u64
+
+    // Peer A deletes 'r' (anchored char); cursor stays at slot 8
+    let del_r = a.delete_at(8u64) ?? TextOp.Delete { target: ROOT_ID }
+    assert b.apply(del_r)
+    assert b.to_str() == "hello wold!"
+    assert b.resolve_cursor(anchor) == 8u64
+
+    // Theme + layout helper smoke
+    let th = bm_theme.theme_obsidian_dark()
+    let col = RgaDoc.peer_cursor_color(1u32, th)
+    let rect = b.cursor_caret_rect(anchor, 10.0, 20.0, 8.0, 16.0)
+    assert col == th.success
+    assert rect.x == 74.0
+    assert rect.y == 20.0
+}
+
+test "rga: tombstone compact GC check respects causal stability" {
+    let a = RgaDoc.new(0u32)
+    let b = RgaDoc.new(1u32)
+    let ops = a.insert_str_at(0u64, "ab")
+    let _ = b.merge_delta(ops)
+
+    let _ = a.delete_at(1u64) // delete leaf 'b'
+    assert a.tombstone_count() == 1u64
+    assert a.needs_compact(1u64, 2u64)
+
+    // Synced only on 'ab', 'b' is already covered by b's vv
+    let stable = a.version_vector().min_with(b.version_vector())
+    let removed = a.compact_stable(stable)
+    assert removed == 1u64
+    assert a.tombstone_count() == 0u64
+    assert a.to_str() == "a"
+}
+
+test "lww_map: tie-break, tombstone delete, and merge" {
+    let a = LwwMap.new(0u32)
+    let b = LwwMap.new(1u32)
+
+    let e1 = a.set("k", "from_a")
+    let e2 = b.set("k", "from_b")
+
+    let _ = a.apply(e2)
+    let _ = b.apply(e1)
+    assert (a.get("k") ?? "") == "from_b"
+    assert (b.get("k") ?? "") == "from_b"
+    assert a.state_eq(b)
+
+    let del = a.remove("k")
+    assert a.get("k").is_none()
+    assert a.tombstone_count() == 1u64
+
+    let _ = b.apply(del)
+    assert b.get("k").is_none()
+    assert a.state_eq(b)
+
+    // Stale set must not resurrect tombstoned key
+    assert !b.apply(e2)
+    assert b.get("k").is_none()
+}
+
+test "property: SEC convergence across 3 peers with shuffled and duplicated delivery" {
+    verify.property(seed: 20261224u64, trials: 200u64, name: "crdt_sec_3peers") { mut t =>
+        let p0 = RgaDoc.new(0u32)
+        let p1 = RgaDoc.new(1u32)
+        let p2 = RgaDoc.new(2u32)
+        let m0 = LwwMap.new(0u32)
+        let m1 = LwwMap.new(1u32)
+        let m2 = LwwMap.new(2u32)
+
+        let text_ops: Vec<TextOp> = Vec.new()
+        let map_ops: Vec<LwwEntry> = Vec.new()
+        let steps = t.uint_span(4u64, 24u64)
+
+        for s in 0u64..steps {
+            let who = t.uint_span(0u64, 2u64)
+            let is_del = t.uint_span(0u64, 3u64) == 0u64
+            let ch: u32 = 97u32 + t.uint_span(0u64, 25u64).to_u32()
+
+            let text_op: Option<TextOp> = if who == 0u64 {
+                if is_del && p0.len_visible() > 0u64 {
+                    p0.delete_at(t.uint_span(0u64, p0.len_visible() - 1u64))
+                } else {
+                    .Some(p0.insert_at(t.uint_span(0u64, p0.len_visible()), ch))
+                }
+            } else if who == 1u64 {
+                if is_del && p1.len_visible() > 0u64 {
+                    p1.delete_at(t.uint_span(0u64, p1.len_visible() - 1u64))
+                } else {
+                    .Some(p1.insert_at(t.uint_span(0u64, p1.len_visible()), ch))
+                }
+            } else {
+                if is_del && p2.len_visible() > 0u64 {
+                    p2.delete_at(t.uint_span(0u64, p2.len_visible() - 1u64))
+                } else {
+                    .Some(p2.insert_at(t.uint_span(0u64, p2.len_visible()), ch))
+                }
+            }
+            match text_op {
+                .Some(op) => {
+                    text_ops.push(op)
+                    // Duplicate roughly half of the ops
+                    if t.uint_span(0u64, 1u64) == 1u64 {
+                        text_ops.push(op)
+                    }
+                }
+                .None => {}
+            }
+
+            let key = key_name(t.uint_span(0u64, 4u64))
+            let val = val_name(who.to_u32(), s)
+            let entry = if who == 0u64 {
+                if is_del { m0.remove(key) } else { m0.set(key, val) }
+            } else if who == 1u64 {
+                if is_del { m1.remove(key) } else { m1.set(key, val) }
+            } else {
+                if is_del { m2.remove(key) } else { m2.set(key, val) }
+            }
+            map_ops.push(entry.clone())
+            if t.uint_span(0u64, 1u64) == 1u64 {
+                map_ops.push(entry)
+            }
+
+            // Occasional partial gossip so peers build mixed causal histories
+            if t.uint_span(0u64, 3u64) == 0u64 && text_ops.len() > 0u64 {
+                let pick = text_ops[t.uint_span(0u64, text_ops.len() - 1u64)]
+                let _ = p0.apply(pick)
+                let _ = p1.apply(pick)
+                let _ = p2.apply(pick)
+            }
+        }
+
+        // Deliver shuffled + duplicated ops to every peer in independent orders
+        let d0 = text_ops.clone()
+        let d1 = text_ops.clone()
+        let d2 = text_ops.clone()
+        shuffle_ops(mut t, mut d0)
+        shuffle_ops(mut t, mut d1)
+        shuffle_ops(mut t, mut d2)
+
+        let _ = p0.merge_delta(d0)
+        let _ = p1.merge_delta(d1)
+        let _ = p2.merge_delta(d2)
+
+        let e0 = map_ops.clone()
+        let e1 = map_ops.clone()
+        let e2 = map_ops.clone()
+        shuffle_entries(mut t, mut e0)
+        shuffle_entries(mut t, mut e1)
+        shuffle_entries(mut t, mut e2)
+
+        for e in e0 { let _ = m0.apply(e) }
+        for e in e1 { let _ = m1.apply(e) }
+        for e in e2 { let _ = m2.apply(e) }
+
+        let s0 = p0.to_str()
+        let s1 = p1.to_str()
+        let s2 = p2.to_str()
+
+        p0.pending_count() == 0u64
+            && p1.pending_count() == 0u64
+            && p2.pending_count() == 0u64
+            && s0 == s1
+            && s1 == s2
+            && p0.len_visible() == p1.len_visible()
+            && p1.len_visible() == p2.len_visible()
+            && p0.tombstone_count() == p1.tombstone_count()
+            && p1.tombstone_count() == p2.tombstone_count()
+            && m0.state_eq(m1)
+            && m1.state_eq(m2)
+    }
+}

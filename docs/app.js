@@ -533,6 +533,21 @@ stack.dismiss(move g);`
     code: `// prism_canvas — 10-library flagship spatial workspace
 let sum = signals.flush(); // 5 + 7 = 12 (0 glitch)
 let vis = tree.visible_slice(scroll_y, view_h, 24.0);`
+  },
+  {
+    cmdId: 13,
+    name: "Collab Studio",
+    primitive: "bm_crdt_text + RGA/LWW CRDT",
+    wasmSize: "23.4 KB",
+    wasmBytes: "23,923 B",
+    gpuMs: "0.01 ms",
+    wgslLines: "2-Peer RGA + LWW + Chaos Net",
+    href: "./web_collab_studio/",
+    tagline: "Offline-first 2-peer RGA collaborative text & LWW sticky whiteboard with latency, out-of-order, duplicate & partition toggles (200-op chaos verified).",
+    guarantees: "caps: [] · 0 WASM imports · 35 exports",
+    code: `// web_collab_studio — zero-import 2-peer CRDT convergence
+let delta = peer_a.export_delta_since(peer_b.clock);
+peer_b.apply_delta(delta); // SEC-convergent`
   }
 ];
 

@@ -1,0 +1,704 @@
+/// Local-first binary snapshot and incremental WAL engine with branching
+/// undo/redo history tree, deterministic schema migrations, and `std.sys.Fs`
+/// persistence helpers composing native `cbor`.
+namespace bm_state_persist
+
+pub const ENVELOPE_MAGIC: u64 = 0x424D_5354_5045_5253u64
+pub const WAL_MAGIC: u32 = 0x424D_574Cu32
+pub const WAL_HEADER_LEN: u64 = 28u64
+pub const MAX_WAL_PAYLOAD_LEN: u64 = 16_777_216u64
+pub const LATEST_SCHEMA_VERSION: u32 = 2u32
+priv const MAX_MIGRATION_STEPS: u32 = 64u32
+
+@derive(Eq, Show)
+pub enum PersistError {
+    InvalidEnvelope { msg: str }
+    ChecksumMismatch { expected: u64, actual: u64 }
+    CborError { at: u64, msg: str }
+    InvalidMagic
+    UnsupportedSchema { version: u32, max_supported: u32 }
+    SchemaDowngrade { from_version: u32, to_version: u32 }
+    MigrationCycle { at_version: u32 }
+    UnknownNode { node_id: u64 }
+    UnknownBranch { branch_id: u64 }
+    CorruptRecord { offset: u64, msg: str }
+    IoFailure { msg: str }
+}
+
+priv fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len)
+    out.push_bytes(src)
+    out
+}
+
+priv fn cbor_err(e: cbor.Error) -> PersistError {
+    PersistError.CborError { at: e.at, msg: "cbor decode failure" }
+}
+
+priv fn io_err(e: std.sys.IoError) -> PersistError {
+    let _ = e
+    PersistError.IoFailure { msg: "filesystem io failure" }
+}
+
+pub fn envelope_checksum(schema_version: u32, seq: u64, payload: [u8]) -> u64 {
+    let hdr: Vec<u8> = Vec.with_capacity(12u64)
+    hdr.push_u32_le(schema_version)
+    hdr.push_u64_le(seq)
+    let h0 = std.hash.fnv1a(hdr.view_of())
+    std.hash.fnv1a_from(h0, payload)
+}
+
+pub fn persist_status_color(ok: bool, preset: bm_theme.ThemePreset) -> bm_theme.Rgba {
+    let tok = bm_theme.ThemeTokens.from_preset(preset)
+    if ok { tok.accent } else { tok.danger }
+}
+
+pub fn apply_guarded_delta(tx_id: u64, initial: i64, delta: i64, mut target: i64) -> (i64, u32) {
+    let g = bm_effects.UndoTxGuard.begin(tx_id, initial)
+    g.stage_add(delta)
+    g.commit(mut target)
+}
+
+pub struct SnapshotEnvelope {
+    pub schema_version: u32
+    pub seq: u64
+    pub checksum: u64
+    pub payload: Vec<u8>
+}
+
+pub fn SnapshotEnvelope.new(schema_version: u32, seq: u64, payload: [u8]) -> SnapshotEnvelope {
+    SnapshotEnvelope {
+        schema_version,
+        seq,
+        checksum: envelope_checksum(schema_version, seq, payload),
+        payload: clone_bytes(payload),
+    }
+}
+
+pub fn SnapshotEnvelope.verify(env: SnapshotEnvelope) -> bool {
+    let expected = envelope_checksum(env.schema_version, env.seq, env.payload.view_of())
+    env.checksum == expected
+}
+
+/// Encodes `env` as deterministic RFC 8949 Section 4.2 CBOR map with sorted keys:
+/// `"c"` (checksum), `"m"` (magic), `"p"` (payload), `"q"` (seq), `"v"` (schema_version).
+pub fn encode_snapshot(env: SnapshotEnvelope) -> Vec<u8> {
+    let enc = cbor.Encoder.with_capacity(env.payload.len() + 48u64)
+    enc.map(5u64)
+    enc.text("c")
+    enc.u64(env.checksum)
+    enc.text("m")
+    enc.u64(ENVELOPE_MAGIC)
+    enc.text("p")
+    enc.bytes(env.payload.view_of())
+    enc.text("q")
+    enc.u64(env.seq)
+    enc.text("v")
+    enc.u64(env.schema_version.to_u64())
+    enc.finish()
+}
+
+pub fn decode_snapshot(wire: [u8]) -> SnapshotEnvelope fails { PersistError } {
+    let d = try { cbor.Decoder.new(wire, cbor.Options.deterministic())? } catch { e => fail cbor_err(e) }
+    let map_len = try { d.map(wire)? } catch { e => fail cbor_err(e) }
+    let .Some(count) = map_len else {
+        fail PersistError.InvalidEnvelope { msg: "indefinite snapshot map rejected" }
+    }
+    if count != 5u64 {
+        fail PersistError.InvalidEnvelope { msg: "expected 5 snapshot envelope fields" }
+    }
+
+    let k0 = try { d.text(wire)? } catch { e => fail cbor_err(e) }
+    if k0 != "c" { fail PersistError.InvalidEnvelope { msg: "expected key c" } }
+    let checksum = try { d.u64(wire)? } catch { e => fail cbor_err(e) }
+
+    let k1 = try { d.text(wire)? } catch { e => fail cbor_err(e) }
+    if k1 != "m" { fail PersistError.InvalidEnvelope { msg: "expected key m" } }
+    let magic = try { d.u64(wire)? } catch { e => fail cbor_err(e) }
+    if magic != ENVELOPE_MAGIC { fail PersistError.InvalidMagic }
+
+    let k2 = try { d.text(wire)? } catch { e => fail cbor_err(e) }
+    if k2 != "p" { fail PersistError.InvalidEnvelope { msg: "expected key p" } }
+    let payload_slice = try { d.bytes_slice(wire)? } catch { e => fail cbor_err(e) }
+
+    let k3 = try { d.text(wire)? } catch { e => fail cbor_err(e) }
+    if k3 != "q" { fail PersistError.InvalidEnvelope { msg: "expected key q" } }
+    let seq = try { d.u64(wire)? } catch { e => fail cbor_err(e) }
+
+    let k4 = try { d.text(wire)? } catch { e => fail cbor_err(e) }
+    if k4 != "v" { fail PersistError.InvalidEnvelope { msg: "expected key v" } }
+    let ver64 = try { d.u64(wire)? } catch { e => fail cbor_err(e) }
+    if ver64 > 0xFFFF_FFFFu64 {
+        fail PersistError.InvalidEnvelope { msg: "schema_version overflows u32" }
+    }
+    try { d.expect_end()? } catch { e => fail cbor_err(e) }
+
+    let ver = ver64.to_u32()
+    let expected = envelope_checksum(ver, seq, payload_slice)
+    if checksum != expected {
+        fail PersistError.ChecksumMismatch { expected, actual: checksum }
+    }
+    SnapshotEnvelope {
+        schema_version: ver,
+        seq,
+        checksum,
+        payload: clone_bytes(payload_slice),
+    }
+}
+
+pub fn validate_snapshot_cbor(wire: [u8]) -> bool {
+    try {
+        cbor.validate(wire, cbor.Options.deterministic())?
+        true
+    } catch {
+        cbor.Error { .. } => false,
+    }
+}
+
+pub struct WalRecord {
+    pub schema_version: u32
+    pub seq: u64
+    pub checksum: u64
+    pub payload: Vec<u8>
+}
+
+pub struct WalRecovery {
+    pub records: Vec<WalRecord>
+    pub valid_bytes: u64
+    pub truncated_bytes: u64
+    pub last_seq: u64
+}
+
+pub struct WalStore {
+    pub schema_version: u32
+    pub base_seq: u64
+    pub next_seq: u64
+    pub record_count: u64
+    pub bytes: Vec<u8>
+}
+
+pub fn encode_wal_frame(schema_version: u32, seq: u64, payload: [u8]) -> Vec<u8> {
+    let checksum = envelope_checksum(schema_version, seq, payload)
+    let out: Vec<u8> = Vec.with_capacity(WAL_HEADER_LEN + payload.len)
+    out.push_u32_le(WAL_MAGIC)
+    out.push_u32_le(schema_version)
+    out.push_u64_le(seq)
+    out.push_u32_le(payload.len.to_u32())
+    out.push_u64_le(checksum)
+    out.push_bytes(payload)
+    out
+}
+
+pub fn decode_wal_frame_at(data: [u8], offset: u64) -> (WalRecord, u64) fails { PersistError } {
+    if offset > data.len || data.len - offset < WAL_HEADER_LEN {
+        fail PersistError.CorruptRecord { offset, msg: "truncated wal header" }
+    }
+    let magic = std.bytes.load_u32_le(data, offset)
+    if magic != WAL_MAGIC {
+        fail PersistError.CorruptRecord { offset, msg: "bad wal magic" }
+    }
+    let schema_version = std.bytes.load_u32_le(data, offset + 4u64)
+    let seq = std.bytes.load_u64_le(data, offset + 8u64)
+    let payload_len = std.bytes.load_u32_le(data, offset + 16u64).to_u64()
+    if payload_len > MAX_WAL_PAYLOAD_LEN {
+        fail PersistError.CorruptRecord { offset, msg: "wal payload exceeds limit" }
+    }
+    let checksum = std.bytes.load_u64_le(data, offset + 20u64)
+    let payload_start = offset + WAL_HEADER_LEN
+    let rem = data.len - payload_start
+    if payload_len > rem {
+        fail PersistError.CorruptRecord { offset, msg: "truncated wal payload" }
+    }
+    let payload_end = payload_start + payload_len
+    let payload_slice = data[payload_start..payload_end]
+    let expected = envelope_checksum(schema_version, seq, payload_slice)
+    if checksum != expected {
+        fail PersistError.ChecksumMismatch { expected, actual: checksum }
+    }
+    (
+        WalRecord {
+            schema_version,
+            seq,
+            checksum,
+            payload: clone_bytes(payload_slice),
+        },
+        payload_end,
+    )
+}
+
+pub fn recover_wal(data: [u8], min_seq_exclusive: u64) -> WalRecovery {
+    let records: Vec<WalRecord> = []
+    let offset: u64 = 0u64
+    let last_seq: u64 = min_seq_exclusive
+    while offset < data.len {
+        let step: Option<(WalRecord, u64)> = try {
+            let (rec, next_off) = decode_wal_frame_at(data, offset)?
+            .Some((rec, next_off))
+        } catch {
+            PersistError.CorruptRecord { .. } | PersistError.ChecksumMismatch { .. } => .None,
+            PersistError.InvalidEnvelope { .. }
+            | PersistError.CborError { .. }
+            | PersistError.InvalidMagic
+            | PersistError.UnsupportedSchema { .. }
+            | PersistError.SchemaDowngrade { .. }
+            | PersistError.MigrationCycle { .. }
+            | PersistError.UnknownNode { .. }
+            | PersistError.UnknownBranch { .. }
+            | PersistError.IoFailure { .. } => .None,
+        }
+        let .Some((rec, next_off)) = step else { break () }
+        if next_off <= offset { break () }
+        offset = next_off
+        if rec.seq > last_seq { last_seq = rec.seq }
+        if rec.seq > min_seq_exclusive {
+            records.push(rec)
+        }
+    }
+    WalRecovery {
+        records,
+        valid_bytes: offset,
+        truncated_bytes: data.len - offset,
+        last_seq,
+    }
+}
+
+pub fn WalStore.new(schema_version: u32, base_seq: u64) -> WalStore {
+    WalStore {
+        schema_version,
+        base_seq,
+        next_seq: base_seq + 1u64,
+        record_count: 0u64,
+        bytes: [],
+    }
+}
+
+pub fn WalStore.append(mut w: WalStore, payload: [u8]) -> u64 {
+    let seq = w.next_seq
+    let frame = encode_wal_frame(w.schema_version, seq, payload)
+    w.bytes.push_bytes(frame.view_of())
+    w.next_seq = seq + 1u64
+    w.record_count += 1u64
+    seq
+}
+
+pub fn WalStore.recover_inplace(mut w: WalStore) -> WalRecovery {
+    let rec = recover_wal(w.bytes.view_of(), w.base_seq)
+    if rec.truncated_bytes > 0u64 {
+        let clean = clone_bytes(w.bytes.view_of()[0u64..rec.valid_bytes])
+        w.bytes = clean
+    }
+    w.record_count = rec.records.len()
+    w.next_seq = rec.last_seq + 1u64
+    rec
+}
+
+pub fn WalStore.compact_into_snapshot(mut w: WalStore, base_payload: [u8]) -> SnapshotEnvelope {
+    let rec = recover_wal(w.bytes.view_of(), w.base_seq)
+    let count = rec.records.len()
+    let snap = if count > 0u64 {
+        let last = rec.records[count - 1u64]
+        SnapshotEnvelope.new(last.schema_version, last.seq, last.payload.view_of())
+    } else {
+        SnapshotEnvelope.new(w.schema_version, w.base_seq, base_payload)
+    }
+    w.bytes.clear()
+    w.base_seq = snap.seq
+    w.next_seq = snap.seq + 1u64
+    w.record_count = 0u64
+    snap
+}
+
+pub fn compact_wire(snapshot_wire: [u8], wal_wire: [u8]) -> (Vec<u8>, u64) fails { PersistError } {
+    let base = decode_snapshot(snapshot_wire)?
+    let rec = recover_wal(wal_wire, base.seq)
+    let count = rec.records.len()
+    let next_snap = if count > 0u64 {
+        let last = rec.records[count - 1u64]
+        SnapshotEnvelope.new(last.schema_version, last.seq, last.payload.view_of())
+    } else {
+        base
+    }
+    (encode_snapshot(next_snap), rec.truncated_bytes)
+}
+
+pub struct HistoryNode {
+    pub id: u64
+    pub parent: Option<u64>
+    pub branch_id: u64
+    pub seq: u64
+    pub label: str
+    pub payload: Vec<u8>
+    pub children: Vec<u64>
+    pub last_child: Option<u64>
+}
+
+pub struct BranchInfo {
+    pub id: u64
+    pub name: str
+    pub head: u64
+    pub anchor: u64
+}
+
+pub struct HistoryTree {
+    pub nodes: Vec<HistoryNode>
+    pub branches: Vec<BranchInfo>
+    pub current: u64
+    pub current_branch: u64
+    pub next_seq: u64
+}
+
+pub fn HistoryTree.new(initial_label: str, initial_payload: [u8]) -> HistoryTree {
+    let root = HistoryNode {
+        id: 0u64,
+        parent: .None,
+        branch_id: 0u64,
+        seq: 0u64,
+        label: initial_label.clone(),
+        payload: clone_bytes(initial_payload),
+        children: [],
+        last_child: .None,
+    }
+    let main_branch = BranchInfo {
+        id: 0u64,
+        name: "main",
+        head: 0u64,
+        anchor: 0u64,
+    }
+    let nodes: Vec<HistoryNode> = []
+    nodes.push(root)
+    let branches: Vec<BranchInfo> = []
+    branches.push(main_branch)
+    HistoryTree {
+        nodes,
+        branches,
+        current: 0u64,
+        current_branch: 0u64,
+        next_seq: 1u64,
+    }
+}
+
+pub fn HistoryTree.node_count(t: HistoryTree) -> u64 { t.nodes.len() }
+pub fn HistoryTree.branch_count(t: HistoryTree) -> u64 { t.branches.len() }
+pub fn HistoryTree.current_node(t: HistoryTree) -> u64 { t.current }
+pub fn HistoryTree.current_branch_id(t: HistoryTree) -> u64 { t.current_branch }
+
+pub fn HistoryTree.current_payload(t: HistoryTree) -> [u8] from { t } {
+    t.nodes[t.current].payload.view_of()
+}
+
+pub fn HistoryTree.node_payload(t: HistoryTree, node_id: u64) -> [u8] from { t } fails { PersistError } {
+    if node_id >= t.nodes.len() {
+        fail PersistError.UnknownNode { node_id }
+    }
+    t.nodes[node_id].payload.view_of()
+}
+
+pub fn HistoryTree.branch_head(t: HistoryTree, branch_id: u64) -> u64 fails { PersistError } {
+    if branch_id >= t.branches.len() {
+        fail PersistError.UnknownBranch { branch_id }
+    }
+    t.branches[branch_id].head
+}
+
+pub fn HistoryTree.commit(mut t: HistoryTree, label: str, payload: [u8]) -> u64 {
+    let parent_id = t.current
+    let branch_id = t.current_branch
+    let new_id = t.nodes.len()
+    let seq = t.next_seq
+    t.next_seq = seq + 1u64
+    let node = HistoryNode {
+        id: new_id,
+        parent: .Some(parent_id),
+        branch_id,
+        seq,
+        label: label.clone(),
+        payload: clone_bytes(payload),
+        children: [],
+        last_child: .None,
+    }
+    t.nodes.push(node)
+    t.nodes[parent_id].children.push(new_id)
+    t.nodes[parent_id].last_child = .Some(new_id)
+    t.branches[branch_id].head = new_id
+    t.current = new_id
+    new_id
+}
+
+pub fn HistoryTree.branch_from(mut t: HistoryTree, node_id: u64, name: str) -> u64 fails { PersistError } {
+    if node_id >= t.nodes.len() {
+        fail PersistError.UnknownNode { node_id }
+    }
+    let bid = t.branches.len()
+    t.branches.push(BranchInfo {
+        id: bid,
+        name: name.clone(),
+        head: node_id,
+        anchor: node_id,
+    })
+    t.current_branch = bid
+    t.current = node_id
+    bid
+}
+
+pub fn HistoryTree.branch_from_current(mut t: HistoryTree, name: str) -> u64 {
+    let bid = t.branches.len()
+    let cur = t.current
+    t.branches.push(BranchInfo {
+        id: bid,
+        name: name.clone(),
+        head: cur,
+        anchor: cur,
+    })
+    t.current_branch = bid
+    bid
+}
+
+pub fn HistoryTree.commit_or_branch(mut t: HistoryTree, label: str, payload: [u8], branch_name: str) -> (u64, u64) {
+    if t.nodes[t.current].children.len() > 0u64 {
+        let bid = t.branch_from_current(branch_name)
+        let nid = t.commit(label, payload)
+        (bid, nid)
+    } else {
+        let nid = t.commit(label, payload)
+        (t.current_branch, nid)
+    }
+}
+
+pub fn HistoryTree.undo(mut t: HistoryTree) -> Option<u64> {
+    let cur = t.current
+    let .Some(parent_id) = t.nodes[cur].parent else { return .None }
+    t.nodes[parent_id].last_child = .Some(cur)
+    t.current = parent_id
+    .Some(parent_id)
+}
+
+pub fn HistoryTree.redo(mut t: HistoryTree) -> Option<u64> {
+    let cur = t.current
+    let target = match t.nodes[cur].last_child {
+        .Some(cid) => cid,
+        .None => {
+            if t.nodes[cur].children.len() == 0u64 { return .None }
+            t.nodes[cur].children[0u64]
+        },
+    }
+    if target >= t.nodes.len() { return .None }
+    t.current = target
+    .Some(target)
+}
+
+pub fn HistoryTree.switch_branch(mut t: HistoryTree, branch_id: u64) -> u64 fails { PersistError } {
+    if branch_id >= t.branches.len() {
+        fail PersistError.UnknownBranch { branch_id }
+    }
+    let head = t.branches[branch_id].head
+    t.current_branch = branch_id
+    t.current = head
+    head
+}
+
+pub fn HistoryTree.is_ancestor(t: HistoryTree, ancestor_id: u64, descendant_id: u64) -> bool {
+    let total = t.nodes.len()
+    if ancestor_id >= total || descendant_id >= total { return false }
+    let cur = descendant_id
+    let steps: u64 = 0u64
+    while steps <= total {
+        if cur == ancestor_id { return true }
+        let .Some(p) = t.nodes[cur].parent else { return false }
+        if p >= total { return false }
+        cur = p
+        steps += 1u64
+    }
+    false
+}
+
+pub fn HistoryTree.path_to_root(t: HistoryTree, node_id: u64) -> Vec<u64> {
+    let path: Vec<u64> = []
+    let total = t.nodes.len()
+    if node_id >= total { return path }
+    let cur = node_id
+    let steps: u64 = 0u64
+    while steps <= total {
+        path.push(cur)
+        let .Some(p) = t.nodes[cur].parent else { break () }
+        if p >= total { break () }
+        cur = p
+        steps += 1u64
+    }
+    path
+}
+
+pub fn HistoryTree.common_ancestor(t: HistoryTree, a: u64, b: u64) -> Option<u64> {
+    let total = t.nodes.len()
+    if a >= total || b >= total { return .None }
+    let cur = a
+    let steps: u64 = 0u64
+    while steps <= total {
+        if t.is_ancestor(cur, b) { return .Some(cur) }
+        let .Some(p) = t.nodes[cur].parent else { break () }
+        if p >= total { break () }
+        cur = p
+        steps += 1u64
+    }
+    .None
+}
+
+/// Deterministic v1 -> v2 schema migration encoding the raw v1 payload inside
+/// a canonical RFC 8949 CBOR map with sorted keys (`data`, `format`, `migrated_from`).
+pub fn migrate_v1_to_v2(payload: [u8]) -> Vec<u8> {
+    let enc = cbor.Encoder.with_capacity(payload.len() + 40u64)
+    enc.map(3u64)
+    enc.text("data")
+    enc.bytes(payload)
+    enc.text("format")
+    enc.u64(2u64)
+    enc.text("migrated_from")
+    enc.u64(1u64)
+    enc.finish()
+}
+
+pub fn decode_v2_payload_data(v2_wire: [u8]) -> Vec<u8> fails { PersistError } {
+    let d = try { cbor.Decoder.new(v2_wire, cbor.Options.deterministic())? } catch { e => fail cbor_err(e) }
+    let map_len = try { d.map(v2_wire)? } catch { e => fail cbor_err(e) }
+    let .Some(3u64) = map_len else {
+        fail PersistError.InvalidEnvelope { msg: "expected 3-field v2 payload map" }
+    }
+    let k0 = try { d.text(v2_wire)? } catch { e => fail cbor_err(e) }
+    if k0 != "data" { fail PersistError.InvalidEnvelope { msg: "expected key data" } }
+    let data = try { d.bytes_slice(v2_wire)? } catch { e => fail cbor_err(e) }
+    let k1 = try { d.text(v2_wire)? } catch { e => fail cbor_err(e) }
+    if k1 != "format" { fail PersistError.InvalidEnvelope { msg: "expected key format" } }
+    let fmt = try { d.u64(v2_wire)? } catch { e => fail cbor_err(e) }
+    if fmt != 2u64 { fail PersistError.InvalidEnvelope { msg: "unexpected v2 format tag" } }
+    let k2 = try { d.text(v2_wire)? } catch { e => fail cbor_err(e) }
+    if k2 != "migrated_from" { fail PersistError.InvalidEnvelope { msg: "expected key migrated_from" } }
+    let _ = try { d.u64(v2_wire)? } catch { e => fail cbor_err(e) }
+    try { d.expect_end()? } catch { e => fail cbor_err(e) }
+    clone_bytes(data)
+}
+
+pub fn migrate_step(version: u32, payload: [u8]) -> (u32, Vec<u8>) fails { PersistError } {
+    if version == 1u32 {
+        (2u32, migrate_v1_to_v2(payload))
+    } else {
+        fail PersistError.UnsupportedSchema { version, max_supported: LATEST_SCHEMA_VERSION }
+    }
+}
+
+pub fn migrate_to_version(env: SnapshotEnvelope, target_version: u32) -> SnapshotEnvelope fails { PersistError } {
+    if !env.verify() {
+        let actual = env.checksum
+        let expected = envelope_checksum(env.schema_version, env.seq, env.payload.view_of())
+        fail PersistError.ChecksumMismatch { expected, actual }
+    }
+    if env.schema_version > target_version {
+        fail PersistError.SchemaDowngrade {
+            from_version: env.schema_version,
+            to_version: target_version,
+        }
+    }
+    let cur_ver = env.schema_version
+    let cur_payload = clone_bytes(env.payload.view_of())
+    let steps: u32 = 0u32
+    while cur_ver < target_version {
+        if steps >= MAX_MIGRATION_STEPS {
+            fail PersistError.MigrationCycle { at_version: cur_ver }
+        }
+        let (next_ver, next_payload) = migrate_step(cur_ver, cur_payload.view_of())?
+        if next_ver <= cur_ver {
+            fail PersistError.MigrationCycle { at_version: cur_ver }
+        }
+        cur_ver = next_ver
+        cur_payload = next_payload
+        steps += 1u32
+    }
+    SnapshotEnvelope.new(cur_ver, env.seq, cur_payload.view_of())
+}
+
+pub fn migrate_to_latest(env: SnapshotEnvelope) -> SnapshotEnvelope fails { PersistError } {
+    migrate_to_version(env, LATEST_SCHEMA_VERSION)?
+}
+
+pub fn save_snapshot_fs(path: str, env: SnapshotEnvelope) needs { std.sys.Fs } fails { PersistError } {
+    let wire = encode_snapshot(env)
+    try {
+        std.sys.Fs.write(path, wire)?
+    } catch {
+        e => fail io_err(e)
+    }
+}
+
+pub fn load_snapshot_fs(path: str) -> SnapshotEnvelope needs { std.sys.Fs } fails { PersistError } {
+    let wire = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail io_err(e)
+    }
+    decode_snapshot(wire.view_of())?
+}
+
+pub fn load_and_migrate_snapshot_fs(path: str) -> SnapshotEnvelope needs { std.sys.Fs } fails { PersistError } {
+    let env = load_snapshot_fs(path)?
+    migrate_to_latest(env)?
+}
+
+pub fn append_wal_fs(path: str, schema_version: u32, seq: u64, payload: [u8]) needs { std.sys.Fs } fails { PersistError } {
+    let frame = encode_wal_frame(schema_version, seq, payload)
+    let has_file = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail io_err(e)
+    }
+    if !has_file {
+        try {
+            std.sys.Fs.write(path, frame)?
+        } catch {
+            e => fail io_err(e)
+        }
+        return
+    }
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, frame.view_of())?
+    } catch {
+        e => fail io_err(e)
+    }
+}
+
+pub fn recover_wal_fs(path: str, min_seq_exclusive: u64) -> WalRecovery needs { std.sys.Fs } fails { PersistError } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail io_err(e)
+    }
+    let rec = recover_wal(raw.view_of(), min_seq_exclusive)
+    if rec.truncated_bytes > 0u64 {
+        let clean = clone_bytes(raw.view_of()[0u64..rec.valid_bytes])
+        try {
+            std.sys.Fs.write(path, clean)?
+        } catch {
+            e => fail io_err(e)
+        }
+    }
+    rec
+}
+
+pub fn compact_store_fs(snap_path: str, wal_path: str) -> SnapshotEnvelope needs { std.sys.Fs } fails { PersistError } {
+    let base = load_snapshot_fs(snap_path)?
+    let rec = recover_wal_fs(wal_path, base.seq)?
+    let count = rec.records.len()
+    let next_snap = if count > 0u64 {
+        let last = rec.records[count - 1u64]
+        SnapshotEnvelope.new(last.schema_version, last.seq, last.payload.view_of())
+    } else {
+        base
+    }
+    save_snapshot_fs(snap_path, next_snap)?
+    let empty: Vec<u8> = []
+    try {
+        std.sys.Fs.write(wal_path, empty)?
+    } catch {
+        e => fail io_err(e)
+    }
+    next_snap
+}

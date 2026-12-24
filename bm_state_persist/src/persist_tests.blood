@@ -1,0 +1,431 @@
+namespace bm_state_persist
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    std.bytes.eq(a, b)
+}
+
+test "cbor snapshot envelope deterministic roundtrip and checksum refusal" {
+    let payload: [u8] = b"scene=workspace;nodes=12;active=main"
+    let env = SnapshotEnvelope.new(LATEST_SCHEMA_VERSION, 7u64, payload)
+    assert env.verify()
+
+    let wire = encode_snapshot(env)
+    assert validate_snapshot_cbor(wire.view_of())
+
+    let decoded = decode_snapshot(wire.view_of())?
+    assert decoded.schema_version == LATEST_SCHEMA_VERSION
+    assert decoded.seq == 7u64
+    assert decoded.checksum == env.checksum
+    assert bytes_eq(decoded.payload.view_of(), payload)
+
+    // Flip one payload byte; deterministic CBOR remains valid but FNV-1a checksum refuses.
+    let corrupted = clone_bytes(wire.view_of())
+    let idx = wire.len() - 8u64
+    let mut_ok = false
+    let i: u64 = 0u64
+    while i < corrupted.len() {
+        if corrupted[i] == 0x77u8 {
+            corrupted[i] = 0x57u8
+            mut_ok = true
+            break ()
+        }
+        i += 1u64
+    }
+    assert mut_ok
+    let _ = idx
+    let rejected = try {
+        let _ = decode_snapshot(corrupted.view_of())?
+        false
+    } catch {
+        PersistError.ChecksumMismatch { .. } => true,
+        PersistError.InvalidEnvelope { .. }
+        | PersistError.CborError { .. }
+        | PersistError.InvalidMagic
+        | PersistError.UnsupportedSchema { .. }
+        | PersistError.SchemaDowngrade { .. }
+        | PersistError.MigrationCycle { .. }
+        | PersistError.UnknownNode { .. }
+        | PersistError.UnknownBranch { .. }
+        | PersistError.CorruptRecord { .. }
+        | PersistError.IoFailure { .. } => false,
+    }
+    assert rejected
+
+    // Trailing garbage fails deterministic CBOR decoding.
+    let with_tail = clone_bytes(wire.view_of())
+    with_tail.push(0x00u8)
+    assert !validate_snapshot_cbor(with_tail.view_of())
+    let tail_rejected = try {
+        let _ = decode_snapshot(with_tail.view_of())?
+        false
+    } catch {
+        PersistError.CborError { .. } => true,
+        PersistError.InvalidEnvelope { .. }
+        | PersistError.ChecksumMismatch { .. }
+        | PersistError.InvalidMagic
+        | PersistError.UnsupportedSchema { .. }
+        | PersistError.SchemaDowngrade { .. }
+        | PersistError.MigrationCycle { .. }
+        | PersistError.UnknownNode { .. }
+        | PersistError.UnknownBranch { .. }
+        | PersistError.CorruptRecord { .. }
+        | PersistError.IoFailure { .. } => false,
+    }
+    assert tail_rejected
+
+    // Theme & guarded-tx sibling integration sanity checks.
+    let c_ok = persist_status_color(true, bm_theme.ThemePreset.ObsidianDark)
+    let c_err = persist_status_color(false, bm_theme.ThemePreset.ObsidianDark)
+    assert c_ok.a > 0.0 && c_err.a > 0.0
+    let target: i64 = 10i64
+    let (next_val, code) = apply_guarded_delta(1u64, 10i64, 5i64, mut target)
+    assert next_val == 15i64 && target == 15i64 && code == 1u32
+}
+
+test "wal append, truncated-tail recovery, corrupt-frame refusal, and compaction" {
+    let w = WalStore.new(LATEST_SCHEMA_VERSION, 10u64)
+    let s1 = w.append(b"delta-1")
+    let s2 = w.append(b"delta-2")
+    let s3 = w.append(b"delta-3")
+    assert s1 == 11u64 && s2 == 12u64 && s3 == 13u64
+    assert w.record_count == 3u64
+    let clean_len = w.bytes.len()
+
+    // Simulate a torn crash write appending half of a record header + garbage.
+    w.bytes.push(0x4Cu8)
+    w.bytes.push(0x57u8)
+    w.bytes.push(0x4Du8)
+    w.bytes.push(0xAAu8)
+    w.bytes.push(0xFFu8)
+
+    let rec = w.recover_inplace()
+    assert rec.records.len() == 3u64
+    assert rec.valid_bytes == clean_len
+    assert rec.truncated_bytes == 5u64
+    assert rec.last_seq == 13u64
+    assert w.bytes.len() == clean_len
+    assert w.record_count == 3u64
+    assert bytes_eq(rec.records[2u64].payload.view_of(), b"delta-3")
+
+    // Corrupt a byte inside a newly appended 4th frame; recovery drops only the bad tail.
+    let s4 = w.append(b"delta-4")
+    assert s4 == 14u64
+    let frame4_len = w.bytes.len() - clean_len
+    w.bytes[w.bytes.len() - 1u64] = w.bytes[w.bytes.len() - 1u64] ^ 0x01u8
+    let rec2 = w.recover_inplace()
+    assert rec2.records.len() == 3u64
+    assert rec2.truncated_bytes == frame4_len
+    assert rec2.last_seq == 13u64
+
+    // Compact into a deterministic CBOR snapshot.
+    let snap = w.compact_into_snapshot(b"base")
+    assert snap.seq == 13u64
+    assert snap.verify()
+    assert bytes_eq(snap.payload.view_of(), b"delta-3")
+    assert w.bytes.len() == 0u64
+    assert w.record_count == 0u64
+    assert w.base_seq == 13u64
+    assert w.next_seq == 14u64
+
+    // Wire-level compact helper matches.
+    let snap0 = encode_snapshot(SnapshotEnvelope.new(LATEST_SCHEMA_VERSION, 1u64, b"v0"))
+    let w2 = WalStore.new(LATEST_SCHEMA_VERSION, 1u64)
+    let _ = w2.append(b"v1")
+    let _ = w2.append(b"v2")
+    w2.bytes.push(0x99u8)
+    let (compacted_wire, dropped) = compact_wire(snap0.view_of(), w2.bytes.view_of())?
+    assert dropped == 1u64
+    let compacted = decode_snapshot(compacted_wire.view_of())?
+    assert compacted.seq == 3u64
+    assert bytes_eq(compacted.payload.view_of(), b"v2")
+}
+
+test "branching undo/redo history tree preserves alternate futures and queries ancestors" {
+    let t = HistoryTree.new("init", b"s0")
+    let n1 = t.commit("edit-1", b"s1")
+    let n2 = t.commit("edit-2", b"s2")
+    let n3 = t.commit("edit-3", b"s3")
+    assert n1 == 1u64 && n2 == 2u64 && n3 == 3u64
+    assert bytes_eq(t.current_payload(), b"s3")
+
+    // Undo twice back to n1, verify redo walks back forward.
+    assert t.undo() == .Some(n2)
+    assert t.undo() == .Some(n1)
+    assert bytes_eq(t.current_payload(), b"s1")
+    assert t.redo() == .Some(n2)
+    assert t.undo() == .Some(n1)
+
+    // Fork from past node n1 without discarding main's future (n2 -> n3).
+    let (alt_branch, n4) = t.commit_or_branch("alt-1", b"a1", "experiment")
+    let n5 = t.commit("alt-2", b"a2")
+    assert alt_branch == 1u64
+    assert t.branch_count() == 2u64
+    assert t.node_count() == 6u64
+    assert bytes_eq(t.current_payload(), b"a2")
+
+    // Switch back to main branch; its head is still n3 with payload s3.
+    let main_head = t.switch_branch(0u64)?
+    assert main_head == n3
+    assert bytes_eq(t.current_payload(), b"s3")
+
+    // Ancestor and LCA checks.
+    assert t.is_ancestor(0u64, n3)
+    assert t.is_ancestor(n1, n5)
+    assert !t.is_ancestor(n2, n5)
+    assert !t.is_ancestor(n5, n2)
+    assert t.common_ancestor(n3, n5) == .Some(n1)
+    assert t.common_ancestor(n3, n2) == .Some(n2)
+
+    let path = t.path_to_root(n5)
+    assert path.len() == 4u64
+    assert path[0u64] == n5 && path[1u64] == n4 && path[2u64] == n1 && path[3u64] == 0u64
+    assert bytes_eq(t.node_payload(n3)?, b"s3")
+}
+
+test "schema migration v1 to v2, idempotence, and downgrade refusal" {
+    let raw_v1: [u8] = b"legacy-state-42"
+    let env_v1 = SnapshotEnvelope.new(1u32, 9u64, raw_v1)
+    let migrated = migrate_to_latest(env_v1)?
+    assert migrated.schema_version == 2u32
+    assert migrated.seq == 9u64
+    assert migrated.verify()
+    assert validate_snapshot_cbor(migrated.payload.view_of())
+
+    let extracted = decode_v2_payload_data(migrated.payload.view_of())?
+    assert bytes_eq(extracted.view_of(), raw_v1)
+
+    // Migrating already-latest v2 snapshot is a deterministic no-op.
+    let again = migrate_to_latest(migrated)?
+    assert again.schema_version == 2u32
+    assert bytes_eq(again.payload.view_of(), migrated.payload.view_of())
+
+    // Downgrade attempt (v3 -> v2 or v2 -> v1) is refused cleanly.
+    let future_env = SnapshotEnvelope.new(3u32, 10u64, b"future")
+    let downgrade_rejected = try {
+        let _ = migrate_to_latest(future_env)?
+        false
+    } catch {
+        PersistError.SchemaDowngrade { from_version: 3u32, to_version: 2u32 } => true,
+        PersistError.InvalidEnvelope { .. }
+        | PersistError.ChecksumMismatch { .. }
+        | PersistError.CborError { .. }
+        | PersistError.InvalidMagic
+        | PersistError.UnsupportedSchema { .. }
+        | PersistError.SchemaDowngrade { .. }
+        | PersistError.MigrationCycle { .. }
+        | PersistError.UnknownNode { .. }
+        | PersistError.UnknownBranch { .. }
+        | PersistError.CorruptRecord { .. }
+        | PersistError.IoFailure { .. } => false,
+    }
+    assert downgrade_rejected
+
+    let downgrade_target = try {
+        let _ = migrate_to_version(SnapshotEnvelope.new(2u32, 11u64, b"v2"), 1u32)?
+        false
+    } catch {
+        PersistError.SchemaDowngrade { from_version: 2u32, to_version: 1u32 } => true,
+        PersistError.InvalidEnvelope { .. }
+        | PersistError.ChecksumMismatch { .. }
+        | PersistError.CborError { .. }
+        | PersistError.InvalidMagic
+        | PersistError.UnsupportedSchema { .. }
+        | PersistError.SchemaDowngrade { .. }
+        | PersistError.MigrationCycle { .. }
+        | PersistError.UnknownNode { .. }
+        | PersistError.UnknownBranch { .. }
+        | PersistError.CorruptRecord { .. }
+        | PersistError.IoFailure { .. } => false,
+    }
+    assert downgrade_target
+
+    // Corrupt checksum before migration is refused.
+    let bad = SnapshotEnvelope {
+        schema_version: 1u32,
+        seq: 1u64,
+        checksum: 12345u64,
+        payload: clone_bytes(b"tampered"),
+    }
+    let bad_rejected = try {
+        let _ = migrate_to_latest(bad)?
+        false
+    } catch {
+        PersistError.ChecksumMismatch { .. } => true,
+        PersistError.InvalidEnvelope { .. }
+        | PersistError.CborError { .. }
+        | PersistError.InvalidMagic
+        | PersistError.UnsupportedSchema { .. }
+        | PersistError.SchemaDowngrade { .. }
+        | PersistError.MigrationCycle { .. }
+        | PersistError.UnknownNode { .. }
+        | PersistError.UnknownBranch { .. }
+        | PersistError.CorruptRecord { .. }
+        | PersistError.IoFailure { .. } => false,
+    }
+    assert bad_rejected
+}
+
+test "MemFs crash-recovery roundtrip for snapshot, WAL, migration, and compaction" {
+    provide { std.sys.MemFs } {
+        let snap_path = "/state.snap.cbor"
+        let wal_path = "/state.wal"
+
+        // Persist a v1 snapshot, reload, and migrate to latest.
+        let base_v1 = SnapshotEnvelope.new(1u32, 5u64, b"initial-v1")
+        save_snapshot_fs(snap_path, base_v1)?
+        let migrated = load_and_migrate_snapshot_fs(snap_path)?
+        assert migrated.schema_version == 2u32
+        assert migrated.seq == 5u64
+        let inner = decode_v2_payload_data(migrated.payload.view_of())?
+        assert bytes_eq(inner.view_of(), b"initial-v1")
+        save_snapshot_fs(snap_path, migrated)?
+
+        // Append WAL records, including an already-snapshotted stale seq=4 record.
+        append_wal_fs(wal_path, 2u32, 4u64, b"stale")?
+        append_wal_fs(wal_path, 2u32, 6u64, b"step-6")?
+        append_wal_fs(wal_path, 2u32, 7u64, b"step-7")?
+
+        // Simulate torn tail bytes directly in MemFs.
+        let fd = std.sys.Fs.open(wal_path, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, b"\x4c\x57\x4d\x42\x01\x02")?
+
+        let rec = recover_wal_fs(wal_path, 5u64)?
+        assert rec.records.len() == 2u64
+        assert rec.truncated_bytes == 6u64
+        assert bytes_eq(rec.records[0u64].payload.view_of(), b"step-6")
+        assert bytes_eq(rec.records[1u64].payload.view_of(), b"step-7")
+
+        // Compact WAL into snapshot and confirm WAL is cleared in MemFs.
+        let compacted = compact_store_fs(snap_path, wal_path)?
+        assert compacted.seq == 7u64
+        assert bytes_eq(compacted.payload.view_of(), b"step-7")
+        let reloaded = load_snapshot_fs(snap_path)?
+        assert reloaded.seq == 7u64
+        assert bytes_eq(reloaded.payload.view_of(), b"step-7")
+        let empty_wal = std.sys.Fs.read(wal_path)?
+        assert empty_wal.len() == 0u64
+    }
+}
+
+test "property: arbitrary encode/corrupt/replay never panics and valid WAL recovers exact state" {
+    verify.property(seed: 20261224u64, trials: 180u64, name: "persist_wal_cbor_invariants") { mut t =>
+        let ok: bool = true
+
+        // 1) Adversarial raw bytes into decode_snapshot and recover_wal must never panic.
+        let adv_len = t.uint_span(0u64, 96u64)
+        let adv: Vec<u8> = []
+        let i: u64 = 0u64
+        while i < adv_len {
+            adv.push(t.uint_span(0u64, 255u64).to_u8())
+            i += 1u64
+        }
+        let adv_rec = recover_wal(adv.view_of(), 0u64)
+        if adv_rec.valid_bytes + adv_rec.truncated_bytes != adv_len { ok = false }
+        let _ = try {
+            let e = decode_snapshot(adv.view_of())?
+            if !e.verify() { ok = false }
+            true
+        } catch {
+            PersistError.CborError { .. }
+            | PersistError.InvalidEnvelope { .. }
+            | PersistError.ChecksumMismatch { .. }
+            | PersistError.InvalidMagic
+            | PersistError.UnsupportedSchema { .. }
+            | PersistError.SchemaDowngrade { .. }
+            | PersistError.MigrationCycle { .. }
+            | PersistError.UnknownNode { .. }
+            | PersistError.UnknownBranch { .. }
+            | PersistError.CorruptRecord { .. }
+            | PersistError.IoFailure { .. } => true,
+        }
+
+        // 2) Valid snapshot roundtrip + optional single-byte flip must be detected.
+        let pay_len = t.uint_span(0u64, 32u64)
+        let pay: Vec<u8> = []
+        let j: u64 = 0u64
+        while j < pay_len {
+            pay.push(t.uint_span(0u64, 255u64).to_u8())
+            j += 1u64
+        }
+        let seq = t.uint_span(0u64, 50_000u64)
+        let env = SnapshotEnvelope.new(LATEST_SCHEMA_VERSION, seq, pay.view_of())
+        let wire = encode_snapshot(env)
+        let rt_ok = try {
+            let d = decode_snapshot(wire.view_of())?
+            d.seq == seq && d.schema_version == LATEST_SCHEMA_VERSION && bytes_eq(d.payload.view_of(), pay.view_of())
+        } catch {
+            PersistError.CborError { .. }
+            | PersistError.InvalidEnvelope { .. }
+            | PersistError.ChecksumMismatch { .. }
+            | PersistError.InvalidMagic
+            | PersistError.UnsupportedSchema { .. }
+            | PersistError.SchemaDowngrade { .. }
+            | PersistError.MigrationCycle { .. }
+            | PersistError.UnknownNode { .. }
+            | PersistError.UnknownBranch { .. }
+            | PersistError.CorruptRecord { .. }
+            | PersistError.IoFailure { .. } => false,
+        }
+        if !rt_ok { ok = false }
+
+        if wire.len() > 0u64 {
+            let flip_at = t.uint_span(0u64, wire.len() - 1u64)
+            let mutated = clone_bytes(wire.view_of())
+            mutated[flip_at] = mutated[flip_at] ^ 0xFFu8
+            let accepted = try {
+                let _ = decode_snapshot(mutated.view_of())?
+                true
+            } catch {
+                PersistError.CborError { .. }
+                | PersistError.InvalidEnvelope { .. }
+                | PersistError.ChecksumMismatch { .. }
+                | PersistError.InvalidMagic
+                | PersistError.UnsupportedSchema { .. }
+                | PersistError.SchemaDowngrade { .. }
+                | PersistError.MigrationCycle { .. }
+                | PersistError.UnknownNode { .. }
+                | PersistError.UnknownBranch { .. }
+                | PersistError.CorruptRecord { .. }
+                | PersistError.IoFailure { .. } => false,
+            }
+            if accepted { ok = false }
+        }
+
+        // 3) Valid WAL + optional torn tail recovers the exact committed sequence and last payload.
+        let w = WalStore.new(LATEST_SCHEMA_VERSION, seq)
+        let n_recs = t.uint_span(1u64, 6u64)
+        let last_pay: Vec<u8> = []
+        let r: u64 = 0u64
+        while r < n_recs {
+            let cur_len = t.uint_span(0u64, 20u64)
+            let cur: Vec<u8> = []
+            let c: u64 = 0u64
+            while c < cur_len {
+                cur.push(t.uint_span(0u64, 255u64).to_u8())
+                c += 1u64
+            }
+            let _ = w.append(cur.view_of())
+            last_pay = cur
+            r += 1u64
+        }
+        let valid_len = w.bytes.len()
+        let junk_len = t.uint_span(0u64, 15u64)
+        let k: u64 = 0u64
+        while k < junk_len {
+            w.bytes.push(t.uint_span(0u64, 255u64).to_u8())
+            k += 1u64
+        }
+        let rec = recover_wal(w.bytes.view_of(), seq)
+        if rec.records.len() != n_recs { ok = false }
+        if rec.valid_bytes != valid_len { ok = false }
+        if rec.truncated_bytes != junk_len { ok = false }
+        if rec.last_seq != seq + n_recs { ok = false }
+        if rec.records.len() > 0u64 {
+            let tail_rec = rec.records[rec.records.len() - 1u64]
+            if !bytes_eq(tail_rec.payload.view_of(), last_pay.view_of()) { ok = false }
+        }
+
+        ok
+    }
+}

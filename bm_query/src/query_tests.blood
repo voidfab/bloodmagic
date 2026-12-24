@@ -1,0 +1,227 @@
+namespace bm_query
+
+test "cache hit, stale-while-revalidate, tag/prefix invalidation, and LRU eviction" {
+    let cfg: QueryConfig = QueryConfig.with_policy(
+        2u64,
+        schedule.secs(60),
+        schedule.secs(5),
+        schedule.secs(20),
+        cache.Policy.Lru,
+    )
+    let client: QueryClient = QueryClient.new(cfg)?
+    let k1: QueryKey = QueryKey.new(10u64, 1u64, 77u64)
+    let k2: QueryKey = QueryKey.new(10u64, 2u64, 88u64)
+    let k3: QueryKey = QueryKey.new(20u64, 3u64, 77u64)
+
+    let _ = client.store_fresh(k1, 100, 1u32, 0u64)
+    let _ = client.store_fresh(k2, 200, 1u32, 0u64)
+    assert client.cache_len() == 2u64
+
+    let h1: QueryEntry = client.get_at(k1, schedule.secs(1)) ?? QueryEntry.empty(k1)
+    assert h1.status == QueryStatus.Fresh
+    assert h1.value == 100
+
+    let stale: QueryEntry = client.get_at(k1, schedule.secs(6)) ?? QueryEntry.empty(k1)
+    assert stale.status == QueryStatus.Stale
+    assert stale.value == 100
+    assert client.swr_serves >= 1u64
+
+    let inv_prefix: u64 = client.invalidate_prefix(10u64, schedule.secs(2))
+    assert inv_prefix == 2u64
+    let e2: QueryEntry = client.peek_at(k2, schedule.secs(2)) ?? QueryEntry.empty(k2)
+    assert e2.status == QueryStatus.Stale
+
+    let _ = client.store_fresh(k3, 300, 1u32, schedule.secs(3))
+    assert client.cache_len() == 2u64
+    assert client.cache_stats().evicted_capacity == 1u64
+
+    let inv_tag: u64 = client.invalidate_tag(77u64, schedule.secs(4))
+    assert inv_tag == 2u64
+    let e3: QueryEntry = client.peek_at(k3, schedule.secs(4)) ?? QueryEntry.empty(k3)
+    assert e3.status == QueryStatus.Stale
+}
+
+test "schedule backoff progression and jitter parity" {
+    let policy: RetryPolicy = RetryPolicy.new(4u64, schedule.ms(10), schedule.ms(50))
+    let steps: Vec<schedule.Step> = policy.preview_delays(0u64, 8u64)?
+    assert steps.len() == 4u64
+    match steps[0u64] { schedule.Step.Continue { delay_ns, .. } => assert delay_ns == schedule.ms(10), _ => assert false }
+    match steps[1u64] { schedule.Step.Continue { delay_ns, .. } => assert delay_ns == schedule.ms(20), _ => assert false }
+    match steps[2u64] { schedule.Step.Continue { delay_ns, .. } => assert delay_ns == schedule.ms(40), _ => assert false }
+    match steps[3u64] { schedule.Step.Continue { delay_ns, .. } => assert delay_ns == schedule.ms(50), _ => assert false }
+
+    let jp: RetryPolicy = policy.with_jitter(schedule.Jitter.Full, 4242u64)
+    let j1: Vec<schedule.Step> = jp.preview_delays(0u64, 5u64)?
+    let j2: Vec<schedule.Step> = jp.preview_delays(0u64, 5u64)?
+    assert j1.len() == j2.len()
+    for i in 0u64..4u64 {
+        match (j1[i], j2[i]) {
+            (schedule.Step.Continue { delay_ns: d1, .. }, schedule.Step.Continue { delay_ns: d2, .. }) => {
+                assert d1 == d2
+                assert d1 <= schedule.ms(50)
+            },
+            _ => assert false,
+        }
+    }
+    assert policy.is_retryable(503u32)
+    assert policy.is_retryable(429u32)
+    assert !policy.is_retryable(404u32)
+
+    provide { std.sys.Clock.Fixed } {
+        let sched: schedule.Schedule = RetryPolicy.new(2u64, 0u64, 0u64).build_schedule()?
+        let r: Result<i64, u32> = schedule.retry_with(
+            sched,
+            0u64,
+            |attempt: u64| -> Result<i64, u32> {
+                if attempt < 2u64 {
+                    Result<i64, u32>.Err { error: 503u32 }
+                } else {
+                    Result<i64, u32>.Ok { value: 99 }
+                }
+            },
+            |code: u32| -> bool { policy.is_retryable(code) },
+            |_code: u32| -> Option<u64> { Option.None },
+        )
+        match r { .Ok(v) => assert v == 99, .Err(_) => assert false }
+    }
+}
+
+test "in-flight request deduplication coalesces duplicate keys" {
+    let client: QueryClient = QueryClient.default()?
+    let key: QueryKey = QueryKey.from_parts("users", "u-1", "profile")
+    let t1: FetchTicket = client.begin_fetch(key, 0u64)
+    let t2: FetchTicket = client.begin_fetch(key, 10u64)
+    match t1 { FetchTicket.Leader { .. } => (), _ => assert false }
+    match t2 { FetchTicket.Coalesced { .. } => (), _ => assert false }
+    assert client.is_in_flight(key)
+    assert client.in_flight_waiters(key) == 2u32
+    assert client.dedupe_hits == 1u64
+
+    let loading: QueryEntry = client.peek_at(key, 10u64) ?? QueryEntry.empty(key)
+    assert loading.status == QueryStatus.Loading
+
+    let done: QueryEntry = client.finish_fetch(key, 777, 1u32, 20u64)
+    assert done.status == QueryStatus.Fresh
+    assert done.value == 777
+    assert !client.is_in_flight(key)
+}
+
+test "optimistic mutation commit and rollback via bm_effects.UndoTxGuard and bm_signals" {
+    let client: QueryClient = QueryClient.default()?
+    let k1: QueryKey = QueryKey.new(1u64, 1u64, 5u64)
+    let k2: QueryKey = QueryKey.new(1u64, 2u64, 5u64)
+    let s1: bm_signals.SignalId = client.bind_signal(k1, 10)?
+    let s2: bm_signals.SignalId = client.bind_signal(k2, 20)?
+    let sum_id: bm_signals.DerivedId = client.create_derived_sum(s1, s2)?
+
+    let _ = client.store_fresh(k1, 10, 1u32, 0u64)
+    let _ = client.store_fresh(k2, 20, 1u32, 0u64)
+    assert client.derived_value(sum_id) == 30
+
+    let ok_res: Result<i64, u32> = client.mutate_optimistic(1u64, k1, 99, 10u64, || -> Result<i64, u32> {
+        Result<i64, u32>.Ok { value: 50 }
+    })
+    match ok_res { .Ok(v) => assert v == 50, .Err(_) => assert false }
+    assert client.signal_value(s1) == 50
+    assert client.derived_value(sum_id) == 70
+    assert client.optimistic_commits == 1u64
+
+    let err_res: Result<i64, u32> = client.mutate_optimistic(2u64, k1, 999, 20u64, || -> Result<i64, u32> {
+        Result<i64, u32>.Err { error: 500u32 }
+    })
+    match err_res { .Err(c) => assert c == 500u32, .Ok(_) => assert false }
+    assert client.signal_value(s1) == 50
+    assert client.derived_value(sum_id) == 70
+    assert client.optimistic_rollbacks == 1u64
+
+    let e1: QueryEntry = client.peek_at(k1, 20u64) ?? QueryEntry.empty(k1)
+    assert e1.value == 50
+    assert e1.status == QueryStatus.Fresh
+}
+
+priv fn run_simclock_retry() -> (i64, u32, u64) needs { std.tasks.Tasks } fails { QueryError } {
+    let client: QueryClient = QueryClient.default()?
+    let key: QueryKey = QueryKey.new(5u64, 10u64, 1u64)
+    let policy: RetryPolicy = RetryPolicy.new(4u64, schedule.ms(10), schedule.ms(40))
+    let t0: u64 = std.tasks.fiber_now()
+    let res: FetchResult = client.fetch_async(
+        key,
+        policy,
+        std.time.millis(200),
+        Option.None,
+        |attempt: u64| -> Result<i64, u32> {
+            if attempt < 2u64 {
+                Result<i64, u32>.Err { error: 503u32 }
+            } else {
+                Result<i64, u32>.Ok { value: 4242 }
+            }
+        },
+    )?
+    let t1: u64 = std.tasks.fiber_now()
+    (res.value, res.attempts, t1 - t0)
+}
+
+test "deterministic SimClock retry lifecycle on VM engine" {
+    let r1: (i64, u32, u64) = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        run_simclock_retry()?
+    }
+    let r2: (i64, u32, u64) = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        run_simclock_retry()?
+    }
+    assert r1.0 == 4242
+    assert r1.1 == 3u32
+    assert r1.2 == schedule.ms(30)
+    assert r1.0 == r2.0 && r1.1 == r2.1 && r1.2 == r2.2
+}
+
+test "CancelToken abort and with_timeout under Tasks.Deterministic and SimClock" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let client: QueryClient = QueryClient.default()?
+        let k_cancel: QueryKey = QueryKey.new(7u64, 1u64, 1u64)
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let tok: std.tasks.CancelToken = src.token()
+        src.cancel()
+        let cres_res: Result<FetchResult, QueryError> = try {
+            Result<FetchResult, QueryError>.Ok {
+                value: client.fetch_async(
+                    k_cancel,
+                    RetryPolicy.new(2u64, schedule.ms(5), schedule.ms(10)),
+                    std.time.millis(50),
+                    Option.Some(tok),
+                    |_attempt: u64| -> Result<i64, u32> { Result<i64, u32>.Ok { value: 1 } },
+                )?,
+            }
+        } catch {
+            e => Result<FetchResult, QueryError>.Err { error: e },
+        }
+        src.close()
+        match cres_res {
+            .Ok(cres) => assert cres.status == QueryStatus.Cancelled,
+            .Err(err) => fail err,
+        }
+
+        let k_to: QueryKey = QueryKey.new(7u64, 2u64, 1u64)
+        let timed_out: bool = try {
+            let _ = client.fetch_async(
+                k_to,
+                RetryPolicy.new(5u64, schedule.ms(40), schedule.ms(80)),
+                std.time.millis(50),
+                Option.None,
+                |_attempt: u64| -> Result<i64, u32> { Result<i64, u32>.Err { error: 503u32 } },
+            )?
+            false
+        } catch {
+            QueryError.Timeout => true,
+            QueryError.Cancelled => false,
+            QueryError.RetryExhausted { .. } => false,
+            QueryError.NonRetryable { .. } => false,
+            QueryError.InvalidConfig => false,
+            QueryError.ScheduleInvalid { .. } => false,
+            QueryError.SignalFailed => false,
+        }
+        assert timed_out
+        let e_to: QueryEntry = client.peek_at(k_to, std.tasks.fiber_now()) ?? QueryEntry.empty(k_to)
+        assert e_to.status == QueryStatus.Error
+        assert e_to.error_code == 408u32
+    }
+}
