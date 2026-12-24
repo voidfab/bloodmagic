@@ -1,6 +1,6 @@
 import {download} from "./field.js";
 import {readControlCSV,template,controlCSV,report} from "./reference-csv.js";
-import {frames,monuments,rimReturn,fromGrid,sourceGrid,GeoidModel,modelNames,solve} from "./reference.js";
+import {frames,monuments,rimReturn,nadZoneNumber,frameTransform,fromGrid,sourceGrid,GeoidModel,modelNames,solve} from "./reference.js";
 import {ControlMap} from "./control-map.js";
 import {ControlPlots,fmt} from "./control-plots.js";
 import {pixel,SAMPLE} from "./survey.js";
@@ -9,9 +9,7 @@ const $=id=>document.getElementById("control-"+id);
 const set=(id,value)=>{$(id).textContent=value;};
 const message=(id,msg)=>{set(id,msg);$(id).hidden=!msg;};
 const bundled=[...monuments,rimReturn];
-const gridZone=epsg=>epsg<6330?epsg-6269:epsg-6329;
 const decimal=(n,digits=9)=>Number.isFinite(n)?n.toFixed(digits):"";
-const within=([x,y])=>x>=0&&y>=0&&x<SAMPLE.width&&y<SAMPLE.height;
 const coord=n=>Number.isFinite(n)?decimal(n)+"°":"—";
 
 export class SurveyControl{
@@ -27,7 +25,7 @@ export class SurveyControl{
       $("to").add(new Option(name+"  ·  EPSG:"+epsg,epsg));
     }
     $("to").value="7912";
-    for(let code=6328;code<=6348;code++)$("zone").add(new Option("NAD83(2011) / UTM "+gridZone(code)+"N  ·  EPSG:"+code,code));
+    for(let code=6328;code<=6348;code++)$("zone").add(new Option("NAD83(2011) / UTM "+nadZoneNumber(code)+"N  ·  EPSG:"+code,code));
     this.bind();
     this.list();
     this.select(1);
@@ -51,7 +49,34 @@ export class SurveyControl{
   }
   list(){
     $("site").replaceChildren(...this.sites.map((p,i)=>new Option(p.name,i)),new Option("Manual position",-1));
+    if(this.pick)$("site").add(new Option(this.pick.name+" · Selected",-2));
     this.markers();
+  }
+  get point(){
+    return this.index===-2?this.pick:this.sites[this.index];
+  }
+  inspect(point){
+    this.pick=point;
+    this.list();
+    this.survey.selectScene(this.survey.sources.name,6);
+    this.select(-2);
+    $("site").focus({preventScroll:true});
+    $("map").scrollIntoView({block:"nearest"});
+  }
+  terrain(r){
+    if(!r?.map)return null;
+    const {local,rim}=this.survey.sources;
+    for(const [scene,f] of [["local",local?.values&&local.frame],["rim",rim?.frame],["field",SAMPLE]]){
+      if(!f)continue;
+      // Reuse the raster's planar registration, including its zero
+      // ellipsoid height convention, so a return lands on its source XY.
+      const p=f.registration && r.nad?.epoch===f.registration.epoch?
+        frameTransform(this.wasm,r.nad.lon,r.nad.lat,0,r.nad.epoch,6319,9754):r.map;
+      if(!p)continue;
+      const [x,y]=pixel(p.lon,p.lat,f);
+      if(x>=0 && x<f.width && y>=0 && y<f.height)return {scene,x,y};
+    }
+    return null;
   }
   markers(){
     this.solved=this.sites.map((p,index)=>{
@@ -62,15 +87,16 @@ export class SurveyControl{
   select(index){
     this.index=index;
     $("site").value=String(index);
-    const p=this.sites[index];
+    const p=this.point;
     if(p){
       $("from").value=p.frame;
       $("epoch").value=String(+p.epoch.toFixed(2)===p.epoch?p.epoch.toFixed(2):p.epoch);
       $("x").value=decimal(p.lon,11);$("y").value=decimal(p.lat,11);
-      $("z").value=+decimal(p.h,3)===p.h?decimal(p.h,3):String(p.h);$("kind").value=p.kind;
+      $("z").value=decimal(p.h,Math.abs(p.h-Number(decimal(p.h,3)))<1e-8?3:6);$("kind").value=p.kind;
       $("model").value=$("input-model").value=p.model;
       if(p.grid){
-        $("zone").value=p.grid.epsg;$("x").value=p.grid.east;$("y").value=p.grid.north;
+        $("zone").value=p.grid.epsg;
+        $("x").value=Number(p.grid.east.toFixed(6));$("y").value=Number(p.grid.north.toFixed(6));
       }
       this.setGrid(!!p.grid);
     }
@@ -95,7 +121,7 @@ export class SurveyControl{
       if(!ll)throw new Error("Enter valid easting and northing in the selected zone.");
       [lon,lat]=ll;
     }
-    const p=this.sites[this.index];
+    const p=this.point;
     const form={name:"Manual",lon,lat,frame:+$("from").value,epoch:$("epoch").valueAsNumber,
       h:$("z").valueAsNumber,kind:$("kind").value};
     if(this.projected)form.grid={epsg:+$("zone").value,east:$("x").valueAsNumber,north:$("y").valueAsNumber};
@@ -103,9 +129,9 @@ export class SurveyControl{
   }
   refresh(center=false){
     let result=null,error="";
-    const p=this.sites[this.index],model=$("model").value;
-    const source=p && bundled.includes(p)?p===rimReturn?"Ground return · Washington 3DEP":"Washington 3DEP · Survey monument":p?"Local observation":"Manual coordinates";
-    set("origin",source+(p && this.sites!==bundled?" · "+(this.index+1)+" of "+this.sites.length:""));
+    const p=this.point,model=$("model").value;
+    const source=this.index===-2?(p.source==="Terrain"?"Native elevation grid":"LiDAR return · Class "+p.classification):p && bundled.includes(p)?p===rimReturn?"Ground return · Washington 3DEP":"Washington 3DEP · Survey monument":p?"Local observation":"Manual coordinates";
+    set("origin",source+(this.index>=0 && this.sites!==bundled?" · "+(this.index+1)+" of "+this.sites.length:""));
     $("input-row").hidden=$("kind").value!=="navd88";
     $("project").hidden=this.sites===bundled;
     $("format").hidden=+$("from").value!==6319;
@@ -124,7 +150,9 @@ export class SurveyControl{
       !this.models[model]?"Grid unavailable. Load the model from disk.":"Outside this model’s coverage.");
     $("copy").disabled=!result;
     $("save").disabled=!result?.map || Math.abs(result.map.lat)>85.05112878;
-    $("locate").disabled=!result?.map||!within(pixel(result.map.lon,result.map.lat,SAMPLE));
+    const match=this.terrain(result);
+    $("locate").disabled=!match;
+    $("locate").title=match?({rim:"Crater rim",local:"Local survey",field:"Regional terrain"})[match.scene]:"Outside loaded terrain";
     this.map.update(result,this.solved.filter(m=>m.index!==this.index),model,this.models,center);
     this.plots.update(result,this.models);
   }
@@ -179,9 +207,12 @@ export class SurveyControl{
       }catch(e){message("error",e.message);}
     };
     $("locate").onclick=()=>{
-      const p=this.result.map;
-      this.survey.selectScene("field",0);
-      this.survey.locate(pixel(p.lon,p.lat,SAMPLE));
+      const match=this.terrain(this.result);
+      if(!match)return;
+      this.survey.selectScene(match.scene,0);
+      this.survey.locate([match.x,match.y]);
+      document.getElementById("field-overlay").focus({preventScroll:true});
+      document.getElementById("map-view").scrollIntoView({block:"nearest"});
     };
   }
   bindFiles(){
@@ -262,7 +293,7 @@ export class SurveyControl{
     $("report").disabled=!this.result;
     $("section").disabled=!this.plots.series.some(p=>p.change!==null);
     set("file-status",this.sites.length+" list entries · Target "+frames.get(+$("to").value)+
-      (this.index===-1?". Manual edits are in the selected JSON only.":""));
+      (this.index<0?". Export the selected point separately as JSON.":""));
     $("download").showModal();
   }
   snapshot(){

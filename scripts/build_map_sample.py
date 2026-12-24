@@ -148,7 +148,7 @@ def rasters(cache, directory):
 
 
 def crater(cache, directory):
-    """Match the aerial bounds at the DEM's original metre spacing."""
+    """Crop the Washington survey in its original NAD83 metre grid."""
     path = cache / "rim-elevation.tif"
     if not path.exists():
         with rasterio.open("/vsicurl/" + RIM) as src:
@@ -162,19 +162,20 @@ def crater(cache, directory):
                                nodata=src.nodata, compress="deflate", tiled=True) as tile:
                 tile.write(data, 1)
             path.with_suffix(".part").replace(path)
-    transform = from_bounds(561900, 5114900, 563100, 5116100, 1200, 1200)
-    # Reproject horizontal positions only. Leave the measured NAVD88 heights
-    # in metres and record the vertical CRS in the output GeoTIFF.
-    heights = np.empty((1200, 1200), dtype=np.float32)
+    # Preserve the exact pixel centres, elevation samples and distributed
+    # horizontal CRS. The studio registers this particular project at
+    # NAD83(2011) epoch 2010.00 using the WA FEMA survey report.
     with rasterio.open(path) as tile:
-        reproject(tile.read(1), heights, src_crs=tile.crs, src_transform=tile.transform,
-                  src_nodata=tile.nodata, dst_crs="EPSG:32610", dst_transform=transform,
-                  dst_nodata=np.nan, resampling=Resampling.bilinear)
-    if not np.isfinite(heights).all():
+        if tile.crs.to_epsg() != 26910 or tile.res != (1, 1):
+            raise ValueError("Expected the original NAD83 / UTM zone 10N DEM")
+        window = tile.window(561900, 5114900, 563100, 5116100).round_offsets().round_lengths()
+        heights = tile.read(1, window=window, masked=True).filled(np.nan)
+        transform = tile.window_transform(window)
+    if heights.shape != (1200, 1200) or not np.isfinite(heights).all():
         raise ValueError("Incomplete crater DEM")
     with rasterio.open(directory / "rim-elevation.tif", "w", driver="GTiff",
                        width=1200, height=1200, count=1, dtype="float32",
-                       crs="EPSG:32610+5703", transform=transform, tiled=True,
+                       crs="EPSG:26910+5703", transform=transform, tiled=True,
                        compress="deflate", predictor=3, zlevel=9) as tile:
         tile.write(heights, 1)
         tile.set_band_unit(1, "m")

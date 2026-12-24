@@ -123,3 +123,49 @@ export function sourceGrid(wasm,lon,lat) {
   const epsg=zone<=19?6329+zone:zone>=59?6269+zone:null;
   return epsg?projection(wasm).utm(lon,lat,epsg):null;
 }
+
+// A generic NAD83 zone is only assigned the 2011 realization when the
+// survey documentation or the person loading the file explicitly says so.
+export function nadZone(code,assume2011=false){
+  if(isNadGrid(code))return code;
+  if(assume2011 && Number.isInteger(code) && code>=26901 && code<=26919)return 6329+code-26900;
+  return null;
+}
+
+// Horizontal registration for map layers. A planar raster has no single
+// ellipsoid height. Use zero metres for the display conversion both ways.
+// Transform actual 3D returns with solve(), including their stated heights.
+export function mapGrid(proj,epsg,epoch){
+  const nad=isNadGrid(epsg);
+  if(!nad && !(epsg>=32601 && epsg<=32660) && !(epsg>=32701 && epsg<=32760))return null;
+  const registered=nad && Number.isFinite(epoch) && epoch>=1 && epoch<10000;
+  const change=(ll,from,to)=>{
+    if(!ll || !registered)return ll;
+    const r=frameTransform(proj.wasm,ll[0],ll[1],0,epoch,from,to);
+    return r?[r.lon,r.lat]:null;
+  };
+  return {
+    approximate:nad&&!registered,
+    geographic:(east,north)=>change(proj.lonlat(east,north,epsg),6319,9754),
+    projected:(lon,lat)=>{
+      const p=change([lon,lat],9754,6319);
+      return p?proj.utm(...p,epsg)?.slice(0,2):null;
+    }
+  };
+}
+
+export const nadZoneNumber=epsg=>epsg<6330?epsg-6269:epsg-6329;
+
+// Use the registered project grid for all grid labels and ground picks.
+// Geographic display coordinates remain WGS 84 (G2139).
+export function displayGrid(proj,registration){
+  if(!registration)return proj;
+  const {epsg,epoch}=registration,grid=mapGrid(proj,epsg,epoch);
+  return {
+    lonlat:grid.geographic,
+    utm:(lon,lat)=>{
+      const xy=grid.projected(lon,lat);
+      return xy?[...xy,epsg]:null;
+    }
+  };
+}

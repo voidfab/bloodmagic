@@ -1,3 +1,4 @@
+import {nadZone,mapGrid} from "./reference.js";
 import {PMTiles} from "./pmtiles.js";
 import {MAX_PIXELS,readTiff} from "./geotiff.js";
 import {HALF,WORLD,mercator,geographic,heightAt,projection} from "./survey.js";
@@ -91,18 +92,19 @@ function register(wasm,source){
   const {width:w,height:h,epsg}=source;
   const [x,a,b,y,c,d]=affine(wasm,source.transform);
   const det=a*d-b*c, proj=projection(wasm);
-  const isUtm=(epsg>=32601 && epsg<=32660)||(epsg>=32701 && epsg<=32760);
-  check(epsg===3857 || epsg===4326 || isUtm,`Unsupported EPSG:${epsg}. Reproject to WGS 84, Web Mercator or WGS 84 UTM.`);
+  const grid=mapGrid(proj,source.registration?.epsg??epsg,source.registration?.epoch);
+  check(epsg===3857 || epsg===4326 || grid,`Unsupported EPSG:${epsg}. Check the reference frame or reproject the raster.`);
+  check(!grid?.approximate,"Enter the NAD83(2011) coordinate epoch under Coordinates, units and remote tiles.");
   const map=(i,j)=>{
     const e=x+i*a+j*b,n=y+i*c+j*d;
     if (epsg===3857)return [e,n];
-    const p=isUtm?proj.lonlat(e,n,epsg):[e,n];
+    const p=grid?grid.geographic(e,n):[e,n];
     check(p && Math.abs(p[0])<=180 && Math.abs(p[1])<=85.05112878,"Raster outside the projection domain.");
     return mercator(...p);
   };
   const inverse=(e,n)=>{
     const point=epsg===3857?[e,n]:geographic(e,n);
-    const xy=isUtm?proj.utm(...point,epsg):point;
+    const xy=grid?grid.projected(...point):point;
     if(!xy)return [NaN,NaN];
     const dx=xy[0]-x,dy=xy[1]-y;
     return [(d*dx-b*dy)/det,(a*dy-c*dx)/det];
@@ -184,11 +186,11 @@ export function warp(wasm,source,unit="auto") {
   check(valid,"No valid data in the raster.");
   const datum=source.vertical===5703?"NAVD88":source.vertical && source.vertical!==32767?"EPSG:"+source.vertical:"Datum unknown";
   Object.assign(frame,{low:values?low:null,high:values?Math.max(low+.01,high):null,
-    unit:values?datum:"",sourceCode:source.epsg,name:source.name,
+    unit:values?datum:"",sourceCode:source.epsg,name:source.name,registration:source.registration,
     source:source.source || `GeoTIFF · EPSG:${source.epsg}`,credit:source.credit || "Local file"});
   if (values) {
     const {epsg,transform}=source;
-    return {frame,values:result,original:{values,epsg,transform,width:w,height:h}};
+    return {frame,values:result,original:{values,epsg,transform,width:w,height:h,registration:source.registration}};
   }
   return {frame,pixels:new ImageData(result,width,height)};
 }
@@ -212,7 +214,7 @@ export function nativeSampler(wasm,original,frame){
   return {sample,locate,stride:Number.isFinite(scale)?1/scale:1};
 }
 
-export async function importSurvey({module,files,url,epsg,kind,unit,target}) {
+export async function importSurvey({module,files,url,epsg,kind,unit,target,epoch,model,assume2011=false}) {
   const wasm=new WebAssembly.Instance(module,{}).exports;
   const file=files?.[0];
   let source;
@@ -225,6 +227,12 @@ export async function importSurvey({module,files,url,epsg,kind,unit,target}) {
     source.source="World file · EPSG:"+epsg;
   }
   source.name=(source.name || file?.name || "PMTiles").replace(/\.(pmtiles|tiff?|png|jpe?g|webp)$/i,"").slice(0,100);
+  const code=nadZone(source.epsg,assume2011);
+  if(!code && nadZone(source.epsg,true))throw new Error("This NAD83 raster lacks a realization. Confirm NAD83(2011) and epoch under Coordinates only if the project specifies it.");
+  if(code){
+    source.registration={epsg:code,epoch,model};
+    source.source=(source.source||"GeoTIFF · EPSG:"+source.epsg)+" · NAD83(2011) @ "+epoch;
+  }
   const result=warp(wasm,source,unit);
   if(target) {
     check(!result.values,"For a new elevation grid, choose New survey.");

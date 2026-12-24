@@ -1,5 +1,6 @@
 import {cloudFrame,clipLine,stations,groundTrace} from "./section.js";
 import {GRID} from "./survey.js";
+import {nadZone,fromGrid} from "./reference.js";
 import {unpack} from "./pmtiles.js";
 import {clamp} from "./cartography.js";
 import {ramp, palettes} from "./terrain.js";
@@ -473,7 +474,7 @@ export class Lidar {
     const frame=this.frame;
     if(!this.cloud || !frame?.overlap)return;
     const mode=$("cloud-mode").value,filter=+$("cloud-filter").value;
-    const key=[mode,filter,GRID.left,GRID.top,GRID.step].join("/");
+    const key=[mode,filter,GRID.left,GRID.top,GRID.step,this.cloud.registration?.epoch].join("/");
     if(this.plan?.key!==key) {
       const xs=frame.corners.map(p=>p[0]),ys=frame.corners.map(p=>p[1]);
       const x=Math.min(...xs),y=Math.min(...ys),w=Math.max(...xs)-x,h=Math.max(...ys)-y;
@@ -509,7 +510,7 @@ export class Lidar {
   get matched() {return this.cloud && (!GRID.custom || GRID.rim || this.local);}
   get frame(){
     if(!this.matched && ((GRID.custom && !GRID.rim) || this.local))return null;
-    const sample={lo:[562000,5115000],hi:[563000,5116000],epsg:6339};
+    const sample={lo:[562000,5115000],hi:[563000,5116000],epsg:6339,registration:{epsg:6339,epoch:2010}};
     return cloudFrame(this.cloud||sample,this.survey.proj);
   }
   get coverage(){
@@ -578,6 +579,18 @@ export class Lidar {
     this.useDrawing=false;
   }
   bind(){
+    $("cloud-control").onclick=()=>{
+      const id=this.view.selected;
+      if(!this.cloud || id<0)return;
+      const {registration:g,points:p}=this.cloud;
+      const east=p[id*4],north=p[id*4+1];
+      const ll=fromGrid(this.survey.wasm,east,north,g.epsg);
+      if(!ll){this.survey.notify("This return lies outside the registered grid.",true);return;}
+      this.survey.control.inspect({
+        name:"LiDAR "+(id+1),source:"LiDAR",classification:(p[id*4+3]>>>16)&255,frame:6319,epoch:g.epoch,model:g.model,kind:"navd88",
+        h:p[id*4+2],lon:ll[0],lat:ll[1],grid:{epsg:g.epsg,east,north}
+      });
+    };
     $("open-cloud").onclick=()=>$("las-file").click();
     $("las-file").onchange=e=>{
       const file=e.target.files[0];e.target.value="";
@@ -649,6 +662,13 @@ export class Lidar {
       }
       const cloud=await readCloud(this.survey.wasm,data,signal,(value,status)=>message(status||"Reading points · "+Math.round(value*100)+"%"));
       signal.throwIfAborted();
+      const code=nadZone(cloud.epsg,!file || $("file-realization").checked);
+      if(code){
+        const epoch=file?$("file-epoch").valueAsNumber:2010;
+        const model=file?$("file-geoid").value:"geoid12b";
+        if(Number.isFinite(epoch) && (epoch<1||epoch>=10000))throw new Error("Check the NAD83(2011) coordinate epoch.");
+        cloud.registration={epsg:code,epoch,model};
+      }
       this.plan=null;
       this.cloud=cloud;
       this.view.cloud=cloud;
@@ -702,7 +722,7 @@ export class Lidar {
     set("survey-source",this.local?"LAS · Source coordinates":"Mount St. Helens · USGS · 2018");
     set("credit",this.local?"Local LAS · Original scale and units":"USGS 3DEP · WA_FEMAHQ_2018_D18 · 10TES6215");
     set("map-hint","Drag to orbit · Shift + drag to pan · Scroll to zoom · Click to pick a return");
-    set("source-detail",this.local || "NAD83(2011) / UTM 10N · EPSG:6339");
+    set("source-detail",this.local || "NAD83(2011) / UTM 10N · 2010.00");
     this.refreshLink();
     $("cloud-units").textContent=this.cloud?.vertical===5703?"m NAVD88":this.local?"Source units":"m NAVD88";
     set("cloud-x-label",this.local?"X":"Easting");set("cloud-y-label",this.local?"Y":"Northing");
@@ -715,7 +735,9 @@ export class Lidar {
     const kind=compressed?"LAZ":"LAS";
     if(this.local){
       const horizontal=epsg?"EPSG:"+epsg:"Unregistered";
-      set("survey-source",kind+" · "+horizontal);
+      const g=this.cloud.registration;
+      const epoch=g?Number.isFinite(g.epoch)?" · NAD83(2011) @ "+g.epoch:" · Approximate · No epoch":"";
+      set("survey-source",kind+" · "+horizontal+epoch);
       set("credit","Local "+kind+" · "+horizontal+(vertical?" · Height EPSG:"+vertical:" · Source units"));
     }
     set("tile-detail",`${kind} · Format ${format} · ${stride>1?"1/"+stride+" of ":""}${pretty(total)} pts`);
@@ -784,6 +806,12 @@ export class Lidar {
   }
   inspect(id){
     this.crosshair(id);
+    const g=this.cloud?.registration;
+    const enabled=g?.epoch===2010 && g.model && this.cloud.vertical===5703;
+    $("cloud-control").hidden=!enabled;
+    $("cloud-control").disabled=id<0;
+    $("cloud-reference").hidden=!g || !!enabled || this.cloud.vertical!==5703;
+    if(!$("cloud-reference").hidden)set("cloud-reference","Control requires epoch 2010.00 and a documented geoid. Set these in Open data.");
     const line=this.view.slice?.line;
     $("station-row").hidden=!line || id<0;
     if(line && id>=0 && 2*id<this.view.slice.stations.length) {

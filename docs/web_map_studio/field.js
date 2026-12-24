@@ -1,4 +1,5 @@
 import {GRID, pixel, position, projection, heightAt} from "./survey.js";
+import {displayGrid,nadZoneNumber,fromGrid} from "./reference.js";
 import {tileId} from "./pmtiles.js";
 import {gradient, palettes, ndviAt} from "./terrain.js";
 import {sampleLine, drawProfile, meters, distance, profileHit, csv, features} from "./profile.js";
@@ -52,7 +53,7 @@ export class FieldSurvey {
     this.selectScene=selectScene;
     this.wasm=wasm;
     this.module=module;
-    this.proj=projection(wasm);
+    this.proj=this.graticule=projection(wasm);
     this.camera=new Camera();
     this.mode=0;
     this.active=false;
@@ -119,6 +120,7 @@ export class FieldSurvey {
     this.measuring=0;pressed("measure",false);
     this.previous?.close();this.previous=null;
     this.grid=data.values;
+    this.graticule=displayGrid(this.proj,GRID.registration);
     this.native=data.original?nativeSampler(this.wasm,data.original,GRID):null;
     this.photo=data.image;
     if(data.image)this.images.set("visible",data.image);
@@ -397,7 +399,7 @@ export class FieldSurvey {
       const image=this.images.get(this.style) || this.previous;
       const bounds=$("footprint").checked?this.lidar.coverage:null;
       drawMap($("field-base"),v,{image,other,split:this.split,grid:$("grid").checked,
-        labels:$("labels").checked,proj:this.proj,contours:$("lines").checked && this.paths,bounds,
+        labels:$("labels").checked,proj:this.graticule,contours:$("lines").checked && this.paths,bounds,
         returns:bounds && $("returns").checked && ((c,v)=>this.lidar.pointLayer(c,v)),
         local:!this.comparing && ($("custom").checked || this.onPhoto) && this.overlay});
       this.dirty=false;
@@ -415,16 +417,22 @@ export class FieldSurvey {
     const s=this.t===null || !samples ? null : samples[Math.round(this.t*(samples.length-1))];
     const [x,y]=s ? [s.x,s.y] : this.probe;
     const z=this.photoOnly ? null : this.native ? this.native.sample(x,y) : heightAt(this.grid,x,y);
-    const [lon,lat]=position(x,y), [east,north,epsg]=this.proj.utm(lon,lat)||[];
+    const [lon,lat]=position(x,y), [east,north,epsg]=this.graticule.utm(lon,lat)||[];
+    const g=GRID.registration;
     const {slope,aspect}=z===null?{slope:null,aspect:null}:gradient(this.grid,x,y,this.native);
     this.point={x,y,z,lon,lat};
-    text("height",z===null?"—":Math.round(z).toLocaleString("en-US"));
+    $("height").classList.toggle("precise",!!g);
+    text("height",z===null?"—":g?z.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2}):Math.round(z).toLocaleString("en-US"));
     text("slope",slope===null?"—":slope.toFixed(1)+"°");
     text("aspect",slope===null?"—":orientation(aspect));
-    text("lat",Math.abs(lat).toFixed(5)+"° "+(lat<0?"S":"N"));
-    text("lon",Math.abs(lon).toFixed(5)+"° "+(lon<0?"W":"E"));
-    text("grid-zone",!epsg?"UTM":"UTM "+epsg%100+(epsg>=32700?"S":"N"));
-    text("utm",!epsg?"Outside coverage":Math.round(east)+" E  "+Math.round(north)+" N");
+    text("coords-type",g?"WGS 84 (G2139)":"WGS 84");
+    text("lat",Math.abs(lat).toFixed(g?8:5)+"° "+(lat<0?"S":"N"));
+    text("lon",Math.abs(lon).toFixed(g?8:5)+"° "+(lon<0?"W":"E"));
+    text("grid-zone",g?"NAD83 "+nadZoneNumber(g.epsg)+"N":!epsg?"UTM":"UTM "+epsg%100+(epsg>=32700?"S":"N"));
+    $("grid-zone").title=g?"NAD83(2011) / UTM · EPSG:"+g.epsg+" · Epoch "+g.epoch:"WGS 84 UTM";
+    text("utm",!epsg?"Outside coverage":east.toFixed(g?2:0)+" E  "+north.toFixed(g?2:0)+" N");
+    visible("terrain-control",g?.epoch===2010 && g.model && GRID.unit==="NAVD88");
+    $("terrain-control").disabled=z===null || !epsg;
     const tx=GRID.x+Math.floor(x/256),ty=GRID.y+Math.floor(y/256);
     const original=this.native?.locate(x,y);
     const cell=original?"Source "+Math.floor(original[0])+", "+Math.floor(original[1])+" · EPSG:"+GRID.sourceCode:"Display "+Math.floor(x)+", "+Math.floor(y)+" · EPSG:3857";
@@ -575,10 +583,20 @@ export class FieldSurvey {
       this.controls();this.invalidate(true);
     };
     $("pin").onclick=()=>this.pinTo(this.lock ? null : this.probe);
+    $("terrain-control").onclick=()=>{
+      const {lon,lat,z}=this.point;
+      const {epsg,epoch,model}=GRID.registration;
+      const [east,north]=this.graticule.utm(lon,lat);
+      const ll=fromGrid(this.wasm,east,north,epsg);
+      if(!ll)return;
+      this.control.inspect({name:"Terrain sample",frame:6319,epoch,model,kind:"navd88",
+        h:z,lon:ll[0],lat:ll[1],grid:{epsg,east,north},source:"Terrain"});
+    };
     $("copy-point").onclick=async()=>{
       const p=this.point;
       if(!p)return;
-      const value=p.lat.toFixed(6)+", "+p.lon.toFixed(6);
+      const digits=GRID.registration?9:6;
+      const value=p.lat.toFixed(digits)+", "+p.lon.toFixed(digits);
       try {
         await navigator.clipboard.writeText(value);
         this.notify("Coordinates copied");

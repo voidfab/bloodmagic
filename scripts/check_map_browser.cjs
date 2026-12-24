@@ -135,12 +135,12 @@ async function check(page){
   await ready();
   const rim=await state();
   assert.equal(rim.layer,"orthophoto");assert.equal(rim.overlay,true);
-  assert.ok(Math.abs(rim.distance-568.51892)<.001);
-  assert.ok(Math.abs(rim.elevation-2500.63278)<.001);
+  assert.ok(Math.abs(rim.distance-568.518837)<.001);
+  assert.ok(Math.abs(rim.elevation-2500.632535)<.001);
   assert.equal(await page.textContent("#datum"),"NAVD88");
   const original=await readTiff(new Blob([fs.readFileSync(path.join(__dirname,"../docs/web_map_studio/data/rim-elevation.tif"))]));
   const crater=await readTiff(new Blob([await download("dem")]));
-  assert.equal(crater.epsg,32610);assert.equal(crater.vertical,5703);assert.equal(crater.verticalUnit,9001);
+  assert.equal(crater.epsg,26910);assert.equal(crater.vertical,5703);assert.equal(crater.verticalUnit,9001);
   assert.equal(crater.width,1200);assert.equal(crater.height,1200);
   assert.deepEqual(crater.transform,original.transform);
   assert.deepEqual(crater.values,original.values);

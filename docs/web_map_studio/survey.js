@@ -36,6 +36,7 @@ export function spacing(y) {
 export function projection(wasm) {
   const pair = new Float64Array(wasm.memory.buffer, wasm.survey_xy(), 2);
   return {
+    wasm,
     utm: (lon,lat,epsg=0) => {
       const zone = wasm.survey_utm(lon,lat,epsg);
       return zone ? [pair[0],pair[1],zone] : null;

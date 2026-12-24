@@ -18,7 +18,7 @@ import {readCloud} from "../docs/web_map_studio/lidar.js";
 import {pointFile,readPoints} from "../docs/web_map_studio/points.js";
 import {clipLine,stations,cloudFrame} from "../docs/web_map_studio/section.js";
 
-import {GeoidModel,frames,monuments,rimReturn,frameTransform,sourceGrid,fromGrid,solve} from "../docs/web_map_studio/reference.js";
+import {GeoidModel,frames,monuments,rimReturn,frameTransform,sourceGrid,fromGrid,solve,mapGrid,nadZone} from "../docs/web_map_studio/reference.js";
 import {readControlCSV,template,controlCSV,report} from "../docs/web_map_studio/reference-csv.js";
 import {transect} from "../docs/web_map_studio/control-plots.js";
 
@@ -150,21 +150,35 @@ test("GeoTIFF, BigTIFF, byte order, predictor, EPSG and source interpolation",as
   await assert.rejects(()=>readTiff(new Blob([fixtures.tiff().subarray(0,1900)])),/Truncated/);
 });
 
-test("crater DEM and aerial share UTM bounds, samples retain the original height grid",async()=>{
+test("crater DEM preserves the distributed grid and uses the project registration for display",async()=>{
   const source=await readTiff(new Blob([file("data/rim-elevation.tif")]));
-  assert.equal(source.epsg,32610);assert.equal(source.vertical,5703);
+  assert.equal(source.epsg,26910);assert.equal(source.vertical,5703);
   // GDAL omits the redundant unit key for EPSG:5703. Values are in metres.
   assert.deepEqual([source.width,source.height],[1200,1200]);
-  assert.deepEqual(source.transform,[561900,1,0,5116100,0,-1]);
+  assert.deepEqual(source.transform,[561899.9999781573,1,0,5116100.000014467,0,-1]);
   const world=file("data/rim-aerial.jgw").toString().trim().split(/\s+/).map(Number);
   assert.deepEqual(world,[.6,0,0,-.6,561900.3,5116099.7]);
   assert.ok(source.values.every(Number.isFinite));
-  const {frame,original}=warp(wasm,source);
+  assert.equal(nadZone(source.epsg),null);
+  assert.equal(nadZone(source.epsg,true),6339);
+  assert.equal(nadZone(32610,true),null);
+  assert.throws(()=>warp(wasm,source),/Unsupported EPSG/);
+  assert.throws(()=>warp(wasm,{...source,epsg:6339}),/epoch/);
+  const registration={epsg:6339,epoch:2010};
+  const {frame,original}=warp(wasm,{...source,registration});
+  assert.deepEqual(original.registration,registration);
+  assert.equal(original.epsg,26910);
   const reader=nativeSampler(wasm,original,frame);
-  const height=(x,y)=>reader.sample(...pixel(...proj.lonlat(x,y,32610),frame));
-  // Independently sampled cell centre and four-cell junction, in metres.
-  close(height(562372.5,5115799.5),2282.10546875,1e-5);
-  close(height(562500,5115500),2500.8238525390625,1e-5);
+  const xy=mapGrid(proj,6339,2010);
+  const height=(i,j)=>reader.sample(...pixel(...xy.geographic(source.transform[0]+i,source.transform[3]-j),frame));
+  // Native pixel values and junction sampled separately with rasterio.
+  close(height(472.5,300.5),2282.10546875,1e-5);
+  close(height(600,600),2500.8236083984375,1e-5);
+  // PROJ 6339 → 6319 → 6317 → inverse 8970 → 7789 → 9753 → 9754 at h=0.
+  const ll=xy.geographic(562500,5115500);
+  close(ll[0],-122.19007973734132,1e-10);close(ll[1],46.19021152547048,1e-10);
+  close(xy.projected(...ll)[0],562500,1e-5);
+  close(xy.projected(...ll)[1],5115500,1e-5);
 });
 
 test("GeoTIFF exports preserve rotated metre grids, gaps, pixel corners and straight alpha",async()=>{
@@ -296,6 +310,13 @@ test("real crater cloud and oblique station/offset match projected coordinates",
   assert.equal(cloud.counts.get(2),23187);assert.equal(cloud.colors,null);
   const frame=cloudFrame(cloud,proj);
   assert.ok(frame.approximate && frame.overlap);
+  const precise=cloudFrame({...cloud,registration:{epsg:6339,epoch:2010}},proj);
+  assert.ok(!precise.approximate && precise.overlap);
+  const location=position(...precise.locate(562499.48,5115502.53));
+  close(location[0],-122.19008614090038,1e-10);close(location[1],46.190234341042746,1e-10);
+  const control=55944*4;
+  close(cloud.points[control],562499.48);close(cloud.points[control+1],5115502.53);
+  close(cloud.points[control+2],rimReturn.h);assert.equal((cloud.points[control+3]>>>16)&255,2);
   const ll=frame.locate(562500,5115500);
   close(frame.source(...ll)[0],562500,1e-5);
   const a=[562000,5115000],b=[562600,5115800];

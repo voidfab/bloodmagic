@@ -1,15 +1,16 @@
 import {GRID,pixel,position,mercator,geographic,heightAt} from "./survey.js";
 
+import {mapGrid} from "./reference.js";
+
 // Only declared, supported projected systems can link returns to a map.
 // Preserve source XY for picking and CSV, including NAD83(2011) coordinates.
-// EPSG:6339 uses a visual approximation, not a datum transformation.
+// Without an epoch a NAD83(2011) LAS link is labelled approximate.
 export function cloudFrame(cloud,proj) {
   if(!cloud)return null;
   const {lo,hi,epsg}=cloud;
-  const zone=epsg===6339?32610:epsg;
-  const utm=(zone>=32601 && zone<=32660)||(zone>=32701 && zone<=32760);
-  if(!utm && epsg!==3857)return null;
-  const ll=(x,y)=>utm?proj.lonlat(x,y,zone):geographic(x,y);
+  const grid=mapGrid(proj,cloud.registration?.epsg??epsg,cloud.registration?.epoch);
+  if(!grid && epsg!==3857)return null;
+  const ll=(x,y)=>grid?grid.geographic(x,y):geographic(x,y);
   const locate=(x,y)=>{
     const p=ll(x,y);
     if(!p || Math.abs(p[0])>180 || Math.abs(p[1])>85.05112878)return null;
@@ -17,13 +18,13 @@ export function cloudFrame(cloud,proj) {
   };
   const source=(x,y)=>{
     const p=position(x,y);
-    return utm?proj.utm(...p,zone)?.slice(0,2):mercator(...p);
+    return grid?grid.projected(...p):mercator(...p);
   };
   const corners=[[lo[0],hi[1]],[hi[0],hi[1]],[hi[0],lo[1]],[lo[0],lo[1]]].map(p=>locate(...p));
   if(corners.some(p=>!p))return null;
   const xs=corners.map(p=>p[0]),ys=corners.map(p=>p[1]);
   const overlap=Math.min(...xs)<GRID.width && Math.max(...xs)>0 && Math.min(...ys)<GRID.height && Math.max(...ys)>0;
-  return {corners,source,locate,overlap,approximate:epsg===6339,
+  return {corners,source,locate,overlap,approximate:grid?.approximate??false,
     contains:(x,y)=>x>=lo[0] && y>=lo[1] && x<=hi[0] && y<=hi[1]};
 }
 

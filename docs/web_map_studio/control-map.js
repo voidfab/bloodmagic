@@ -300,7 +300,14 @@ export class ControlMap {
         }
       }
     }
-    for(const p of this.markers)this.marker(c,p,false);
+    for(const p of this.markers){
+      const active=this.solution?.map;
+      if(active){
+        const [a,b]=v.at(active.lon,active.lat),[x,y]=v.at(p.lon,p.lat);
+        if(Math.hypot(x-a,y-b)<27)continue;
+      }
+      this.marker(c,p,false);
+    }
     if(this.solution?.map)this.marker(c,{...this.solution.map,name:this.solution.input.name},true);
     const probe=$("probe");
     probe.hidden=!this.hover || !this.probe;

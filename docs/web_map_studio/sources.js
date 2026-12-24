@@ -88,6 +88,7 @@ export class Sources {
     $("file-title").textContent=rim?"Crater rim":"Open survey data";
     message("Local files stay in this browser. Remote URLs require CORS and byte-range access.");
     $("open-as").value=overlay?"overlay":"survey";
+    $("file-epoch").value="";$("file-realization").checked=false;$("file-geoid").value="";
     $("data-dialog").showModal();
   }
   stop(){
@@ -135,7 +136,8 @@ export class Sources {
     $("file-inputs").inert=true;
     message(rim?"Loading the 1 m elevation grid and orthophoto…":"Reading spatial reference and preparing the map…");
     job.postMessage({module:this.module,files,url,rim,kind:$("file-kind").value,
-      epsg:Number($("file-crs").value),unit:$("file-units").value,target});
+      epsg:Number($("file-crs").value),unit:$("file-units").value,target,
+      epoch:$("file-epoch").valueAsNumber,model:$("file-geoid").value,assume2011:$("file-realization").checked});
   }
   activate() {
     const next=this.selected;
