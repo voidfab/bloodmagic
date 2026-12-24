@@ -1,0 +1,1112 @@
+namespace bm_audio_input
+
+pub const MAX_DEVICES: u64 = 256u64
+pub const MIN_RING_FRAMES: u64 = 2u64
+pub const MAX_RING_FRAMES: u64 = 1_048_576u64
+pub const DEFAULT_RING_FRAMES: u64 = 1024u64
+pub const MAX_CHANNELS: u16 = 64u16
+pub const MIN_SAMPLE_RATE: f32 = 8000.0f32
+pub const MAX_SAMPLE_RATE: f32 = 192000.0f32
+pub const MIN_DRIFT_RATIO: f64 = 0.995f64
+pub const MAX_DRIFT_RATIO: f64 = 1.005f64
+
+priv const TAU_F32: f32 = 6.283185307179586f32
+priv const DB_SCALE_AMP: f32 = 8.685889638065037f32
+priv const DB_TO_LOG2: f32 = 0.16609640474436812f32
+priv const INV_LN2_F32: f32 = 1.4426950408889634f32
+priv const MIN_DB: f32 = -120.0f32
+priv const MAX_DB: f32 = 24.0f32
+priv const DENORMAL_EPS: f32 = 1.0e-18f32
+priv const CLIP_THRESHOLD: f32 = 0.999f32
+priv const CLIP_CONSEC_LIMIT: u32 = 3u32
+priv const SILENCE_THRESHOLD: f32 = 1.0e-4f32
+priv const SILENCE_FRAMES_LIMIT: u64 = 128u64
+priv const VAD_FFT_MAX: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+pub enum AudioBackend {
+    CoreAudio
+    Alsa
+    Wasapi
+    Jack
+    NdiAudio
+    Aes67
+    WebAudio
+    Loopback
+    VirtualFile
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChannelLayout {
+    Mono
+    Stereo
+    Surround51
+    Surround71
+    AmbisonicsFoa
+}
+
+pub struct AudioDeviceInfo {
+    pub id: str
+    pub name: str
+    pub backend: AudioBackend
+    pub sample_rate: u32
+    pub max_channels: u16
+    pub latency_frames: u32
+    pub is_default: bool
+    pub layout: ChannelLayout
+}
+
+pub struct AudioInputRegistry {
+    devices: Vec<AudioDeviceInfo>
+    has_default: bool
+    default_id: str
+}
+
+pub struct AudioRingBuffer {
+    buf: Vec<f32>
+    capacity_frames: u64
+    mask: u64
+    channels: u16
+    write_pos: u64
+    read_pos: u64
+    overruns: u64
+    underruns: u64
+}
+
+pub struct ClockDriftTracker {
+    pub nominal_sr: f64
+    pub target_fill_ratio: f64
+    kp: f64
+    ki: f64
+    kd: f64
+    integral: f64
+    prev_error: f64
+    last_ratio: f64
+    initialized: bool
+}
+
+@derive(Copy)
+pub struct InputStripConfig {
+    pub dc_block: bool
+    pub trim_db: f32
+    pub phase_invert: bool
+    pub gate_thresh_db: f32
+    pub gate_ratio: f32
+    pub gate_attack_ms: f32
+    pub gate_release_ms: f32
+    pub gate_hold_ms: f32
+}
+
+pub struct InputStrip {
+    pub config: InputStripConfig
+    pub sample_rate: f32
+    pub channels: u16
+    dc_r: f32
+    dc_x1: Vec<f32>
+    dc_y1: Vec<f32>
+    lookahead_buf: Vec<f32>
+    lookahead_frames: u64
+    lookahead_pos: u64
+    gate_gain_lin: f32
+    gate_gain_db: f32
+    hold_remaining: u32
+    hold_frames: u32
+    attack_coeff: f32
+    release_coeff: f32
+    trim_lin: f32
+    peak_dbfs: f32
+}
+
+@derive(Copy)
+pub struct VadConfig {
+    pub energy_thresh_db: f32
+    pub zcr_max: f32
+    pub flatness_max: f32
+    pub hangover_frames: u32
+}
+
+@derive(Copy)
+pub struct VadDecision {
+    pub is_speech: bool
+    pub confidence: f32
+    pub energy_db: f32
+    pub zcr: f32
+    pub spectral_flatness: f32
+}
+
+@derive(Copy)
+pub struct VadEngine {
+    pub config: VadConfig
+    hangover_left: u32
+    frames_seen: u64
+}
+
+@derive(Copy)
+pub struct SignalHealth {
+    pub clipped_samples: u64
+    pub consecutive_clip: u32
+    pub silence_frames: u64
+    pub is_clipping: bool
+    pub is_silent: bool
+    pub dc_offset: f32
+}
+
+pub struct SignalHealthMonitor {
+    health: SignalHealth
+    channels: u16
+    clip_thresh: f32
+    clip_consec_thresh: u32
+    silence_thresh: f32
+    silence_frames_thresh: u64
+    dc_sum: f64
+    sample_count: u64
+}
+
+@derive(Copy)
+pub struct PeakPair {
+    pub min_val: f32
+    pub max_val: f32
+    pub rms_val: f32
+}
+
+pub struct PeakCache {
+    channels: u16
+    total_frames: u64
+    base_block: u64
+    level_offsets: Vec<u64>
+    level_lengths: Vec<u64>
+    level_blocks: Vec<u64>
+    data: Vec<PeakPair>
+}
+
+priv fn finite_or_f32(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+priv fn finite_or_f64(x: f64, fallback: f64) -> f64 {
+    if std.f64.is_finite(x) { x } else { fallback }
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    let v = finite_or_f32(x, lo)
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    let v = finite_or_f64(x, lo)
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn flush_denormal(x: f32) -> f32 {
+    let v = finite_or_f32(x, 0.0f32)
+    if std.f32.abs(v) < DENORMAL_EPS { 0.0f32 } else { v }
+}
+
+priv fn clamp_channels(ch: u16) -> u16 {
+    if ch == 0u16 { 1u16 } else if ch > MAX_CHANNELS { MAX_CHANNELS } else { ch }
+}
+
+priv fn sanitize_sr(sr: f32) -> f32 {
+    clamp_f32(finite_or_f32(sr, 48000.0f32), MIN_SAMPLE_RATE, MAX_SAMPLE_RATE)
+}
+
+priv fn linear_to_db(amp: f32) -> f32 {
+    let a = finite_or_f32(amp, 0.0f32)
+    let floor_a = if a < 1.0e-6f32 { 1.0e-6f32 } else { a }
+    clamp_f32(std.f32.ln(floor_a) * DB_SCALE_AMP, MIN_DB, MAX_DB)
+}
+
+priv fn db_to_linear(db: f32) -> f32 {
+    let d = clamp_f32(db, MIN_DB, MAX_DB)
+    std.f32.exp2(d * DB_TO_LOG2)
+}
+
+priv fn time_coeff(ms: f32, sample_rate: f32) -> f32 {
+    let t_ms = clamp_f32(ms, 0.05f32, 5000.0f32)
+    let samples = t_ms * 0.001f32 * sample_rate
+    if samples <= 1.0f32 { return 0.0f32 }
+    clamp_f32(std.f32.exp2((-1.0f32 / samples) * INV_LN2_F32), 0.0f32, 0.99999f32)
+}
+
+priv fn next_pow2(v: u64) -> u64 {
+    if v == 0u64 { return DEFAULT_RING_FRAMES }
+    let n = if v < MIN_RING_FRAMES { MIN_RING_FRAMES } else { v }
+    if n >= MAX_RING_FRAMES { return MAX_RING_FRAMES }
+    let p: u64 = 1u64
+    while p < n && p < MAX_RING_FRAMES {
+        p = p << 1u32
+    }
+    p
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn hex_digit_lower(v: u8) -> u8 {
+    let d = v & 15u8
+    if d < 10u8 { 48u8 + d } else { 97u8 + (d - 10u8) }
+}
+
+priv fn push_escaped_json(mut out: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 8u8 {
+            out.push_byte(92u8)
+            out.push_byte(98u8)
+        } else if b == 12u8 {
+            out.push_byte(92u8)
+            out.push_byte(102u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(b >> 4u8))
+            out.push_byte(hex_digit_lower(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_json_str_field(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_byte(34u8)
+    push_escaped_json(mut out, key)
+    out.push_str("\":\"")
+    push_escaped_json(mut out, val)
+    out.push_byte(34u8)
+}
+
+pub fn AudioBackend.label(backend: AudioBackend) -> str {
+    match backend {
+        .CoreAudio => "coreaudio"
+        .Alsa => "alsa"
+        .Wasapi => "wasapi"
+        .Jack => "jack"
+        .NdiAudio => "ndi_audio"
+        .Aes67 => "aes67"
+        .WebAudio => "web_audio"
+        .Loopback => "loopback"
+        .VirtualFile => "virtual_file"
+    }
+}
+
+priv fn backend_code(backend: AudioBackend) -> u8 {
+    match backend {
+        .CoreAudio => 0u8
+        .Alsa => 1u8
+        .Wasapi => 2u8
+        .Jack => 3u8
+        .NdiAudio => 4u8
+        .Aes67 => 5u8
+        .WebAudio => 6u8
+        .Loopback => 7u8
+        .VirtualFile => 8u8
+    }
+}
+
+pub fn ChannelLayout.channels(layout: ChannelLayout) -> u16 {
+    match layout {
+        .Mono => 1u16
+        .Stereo => 2u16
+        .Surround51 => 6u16
+        .Surround71 => 8u16
+        .AmbisonicsFoa => 4u16
+    }
+}
+
+pub fn ChannelLayout.label(layout: ChannelLayout) -> str {
+    match layout {
+        .Mono => "mono"
+        .Stereo => "stereo"
+        .Surround51 => "5.1"
+        .Surround71 => "7.1"
+        .AmbisonicsFoa => "ambisonics_foa"
+    }
+}
+
+priv fn clone_device(d: AudioDeviceInfo) -> AudioDeviceInfo {
+    AudioDeviceInfo {
+        id: d.id.clone()
+        name: d.name.clone()
+        backend: d.backend
+        sample_rate: d.sample_rate
+        max_channels: d.max_channels
+        latency_frames: d.latency_frames
+        is_default: d.is_default
+        layout: d.layout
+    }
+}
+
+priv fn clear_defaults(mut reg: AudioInputRegistry) {
+    for d in mut reg.devices {
+        d.is_default = false
+    }
+}
+
+pub fn AudioInputRegistry.new() -> AudioInputRegistry {
+    AudioInputRegistry {
+        devices: Vec.new<AudioDeviceInfo>()
+        has_default: false
+        default_id: ""
+    }
+}
+
+pub fn AudioInputRegistry.register(mut reg: AudioInputRegistry, info: AudioDeviceInfo) -> bool {
+    if info.id.is_empty() {
+        return false
+    }
+    let clean = clone_device(info)
+    let want_default = clean.is_default
+    for i in 0u64..reg.devices.len() {
+        if reg.devices[i].id == clean.id {
+            if want_default {
+                clear_defaults(mut reg)
+                reg.has_default = true
+                reg.default_id = clean.id.clone()
+            } else if reg.has_default && reg.default_id == clean.id {
+                clean.is_default = true
+            }
+            reg.devices[i] = move clean
+            return true
+        }
+    }
+    if reg.devices.len() >= MAX_DEVICES {
+        return false
+    }
+    if want_default {
+        clear_defaults(mut reg)
+        reg.has_default = true
+        reg.default_id = clean.id.clone()
+    }
+    reg.devices.push(move clean)
+    true
+}
+
+pub fn AudioInputRegistry.set_default(mut reg: AudioInputRegistry, id: str) -> bool {
+    for i in 0u64..reg.devices.len() {
+        if reg.devices[i].id == id {
+            clear_defaults(mut reg)
+            reg.devices[i].is_default = true
+            reg.has_default = true
+            reg.default_id = id.clone()
+            return true
+        }
+    }
+    false
+}
+
+pub fn AudioInputRegistry.get_default(reg: AudioInputRegistry) -> Option<AudioDeviceInfo> {
+    if !reg.has_default {
+        return .None
+    }
+    for i in 0u64..reg.devices.len() {
+        if reg.devices[i].id == reg.default_id {
+            return .Some(clone_device(reg.devices[i]))
+        }
+    }
+    .None
+}
+
+pub fn AudioInputRegistry.list_by_backend(reg: AudioInputRegistry, backend: AudioBackend) -> Vec<AudioDeviceInfo> {
+    let target = backend_code(backend)
+    let out: Vec<AudioDeviceInfo> = Vec.new<AudioDeviceInfo>()
+    for i in 0u64..reg.devices.len() {
+        if backend_code(reg.devices[i].backend) == target {
+            out.push(clone_device(reg.devices[i]))
+        }
+    }
+    move out
+}
+
+pub fn AudioInputRegistry.snapshot_json(reg: AudioInputRegistry) -> str {
+    let n = reg.devices.len()
+    let out = std.bytes.Bytes.with_capacity(96u64 + n * 160u64)
+    out.push_str("{\"schema\":\"audio_input.v1\",\"count\":")
+    out.push_u64(n)
+    out.push_str(",\"default_id\":")
+    if reg.has_default {
+        out.push_byte(34u8)
+        push_escaped_json(mut out, reg.default_id)
+        out.push_byte(34u8)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"devices\":[")
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let d = reg.devices[i]
+        out.push_byte(123u8)
+        push_json_str_field(mut out, "id", d.id)
+        out.push_byte(44u8)
+        push_json_str_field(mut out, "name", d.name)
+        out.push_byte(44u8)
+        push_json_str_field(mut out, "backend", d.backend.label())
+        out.push_str(",\"sample_rate\":")
+        out.push_u64(d.sample_rate.to_u64())
+        out.push_str(",\"max_channels\":")
+        out.push_u64(d.max_channels.to_u64())
+        out.push_str(",\"latency_frames\":")
+        out.push_u64(d.latency_frames.to_u64())
+        out.push_str(",\"is_default\":")
+        if d.is_default {
+            out.push_str("true")
+        } else {
+            out.push_str("false")
+        }
+        out.push_byte(44u8)
+        push_json_str_field(mut out, "layout", d.layout.label())
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    bytes_to_str(out)
+}
+
+// Single-producer single-consumer power-of-2 ring buffer; monotonic indices avoid modulo and allocs.
+pub fn AudioRingBuffer.new(capacity_pow2: u64, channels: u16) -> AudioRingBuffer {
+    let cap = next_pow2(capacity_pow2)
+    let ch = clamp_channels(channels)
+    let total = cap * ch.to_u64()
+    AudioRingBuffer {
+        buf: Vec.filled<f32>(total, 0.0f32)
+        capacity_frames: cap
+        mask: cap - 1u64
+        channels: ch
+        write_pos: 0u64
+        read_pos: 0u64
+        overruns: 0u64
+        underruns: 0u64
+    }
+}
+
+pub fn AudioRingBuffer.available_frames(rb: AudioRingBuffer) -> u64 {
+    rb.write_pos - rb.read_pos
+}
+
+pub fn AudioRingBuffer.free_frames(rb: AudioRingBuffer) -> u64 {
+    rb.capacity_frames - (rb.write_pos - rb.read_pos)
+}
+
+pub fn AudioRingBuffer.overrun_count(rb: AudioRingBuffer) -> u64 {
+    rb.overruns
+}
+
+pub fn AudioRingBuffer.underrun_count(rb: AudioRingBuffer) -> u64 {
+    rb.underruns
+}
+
+pub fn AudioRingBuffer.fill_ratio(rb: AudioRingBuffer) -> f32 {
+    if rb.capacity_frames == 0u64 { return 0.0f32 }
+    clamp_f32((rb.write_pos - rb.read_pos).to_f32() / rb.capacity_frames.to_f32(), 0.0f32, 1.0f32)
+}
+
+pub fn AudioRingBuffer.push_interleaved(mut rb: AudioRingBuffer, samples: Vec<f32>) -> u64 {
+    let ch = rb.channels.to_u64()
+    if ch == 0u64 { return 0u64 }
+    let frames_in = samples.len() / ch
+    if frames_in == 0u64 { return 0u64 }
+    let free = rb.free_frames()
+    let to_write = if frames_in <= free { frames_in } else { free }
+    if frames_in > free {
+        rb.overruns = rb.overruns + (frames_in - free)
+    }
+    let w = rb.write_pos
+    let mask = rb.mask
+    for f in 0u64..to_write {
+        let slot = (w + f) & mask
+        let dst = slot * ch
+        let src = f * ch
+        for c in 0u64..ch {
+            rb.buf[dst + c] = finite_or_f32(samples[src + c], 0.0f32)
+        }
+    }
+    rb.write_pos = w + to_write
+    to_write
+}
+
+pub fn AudioRingBuffer.pop_interleaved(mut rb: AudioRingBuffer, mut out: Vec<f32>) -> u64 {
+    let ch = rb.channels.to_u64()
+    if ch == 0u64 { return 0u64 }
+    let frames_req = out.len() / ch
+    if frames_req == 0u64 { return 0u64 }
+    let avail = rb.available_frames()
+    let to_read = if frames_req <= avail { frames_req } else { avail }
+    if frames_req > avail {
+        rb.underruns = rb.underruns + (frames_req - avail)
+    }
+    let r = rb.read_pos
+    let mask = rb.mask
+    for f in 0u64..to_read {
+        let slot = (r + f) & mask
+        let src = slot * ch
+        let dst = f * ch
+        for c in 0u64..ch {
+            out[dst + c] = rb.buf[src + c]
+        }
+    }
+    for f in to_read..frames_req {
+        let dst = f * ch
+        for c in 0u64..ch {
+            out[dst + c] = 0.0f32
+        }
+    }
+    rb.read_pos = r + to_read
+    to_read
+}
+
+pub fn ClockDriftTracker.new(nominal_sr: f64, target_fill_ratio: f64) -> ClockDriftTracker {
+    let sr = clamp_f64(finite_or_f64(nominal_sr, 48000.0f64), 8000.0f64, 192000.0f64)
+    let target = clamp_f64(finite_or_f64(target_fill_ratio, 0.5f64), 0.05f64, 0.95f64)
+    ClockDriftTracker {
+        nominal_sr: sr
+        target_fill_ratio: target
+        kp: 0.008f64
+        ki: 0.0008f64
+        kd: 0.0004f64
+        integral: 0.0f64
+        prev_error: 0.0f64
+        last_ratio: 1.0f64
+        initialized: false
+    }
+}
+
+pub fn ClockDriftTracker.observe(mut t: ClockDriftTracker, fill_ratio: f64, dt_frames: u64) -> f64 {
+    if dt_frames == 0u64 || !std.f64.is_finite(fill_ratio) {
+        return clamp_f64(t.last_ratio, MIN_DRIFT_RATIO, MAX_DRIFT_RATIO)
+    }
+    let fill = clamp_f64(fill_ratio, 0.0f64, 1.0f64)
+    let dt_s = clamp_f64(dt_frames.to_f64() / t.nominal_sr, 1.0e-5f64, 1.0f64)
+    let err = fill - t.target_fill_ratio
+    t.integral = clamp_f64(t.integral + err * dt_s, -4.0f64, 4.0f64)
+    let deriv = if t.initialized {
+        clamp_f64((err - t.prev_error) / dt_s, -20.0f64, 20.0f64)
+    } else {
+        0.0f64
+    }
+    t.prev_error = err
+    t.initialized = true
+    let raw_ratio = 1.0f64 + t.kp * err + t.ki * t.integral + t.kd * deriv
+    let clamped = clamp_f64(raw_ratio, MIN_DRIFT_RATIO, MAX_DRIFT_RATIO)
+    t.last_ratio = clamped
+    clamped
+}
+
+pub fn InputStripConfig.default() -> InputStripConfig {
+    InputStripConfig {
+        dc_block: true
+        trim_db: 0.0f32
+        phase_invert: false
+        gate_thresh_db: -60.0f32
+        gate_ratio: 4.0f32
+        gate_attack_ms: 1.0f32
+        gate_release_ms: 50.0f32
+        gate_hold_ms: 20.0f32
+    }
+}
+
+pub fn InputStrip.new(config: InputStripConfig, sample_rate: f32, channels: u16) -> InputStrip {
+    let sr = sanitize_sr(sample_rate)
+    let ch = clamp_channels(channels)
+    let ch_u = ch.to_u64()
+    let look_raw = (sr * 0.001f32).to_u64()
+    let look_frames = if look_raw < 1u64 { 1u64 } else if look_raw > 256u64 { 256u64 } else { look_raw }
+    let hold_f = (clamp_f32(config.gate_hold_ms, 0.0f32, 2000.0f32) * 0.001f32 * sr).to_u32()
+    let trim_lin = db_to_linear(config.trim_db)
+    let dc_r = clamp_f32(1.0f32 - (TAU_F32 * 20.0f32 / sr), 0.9f32, 0.9999f32)
+    InputStrip {
+        config: config
+        sample_rate: sr
+        channels: ch
+        dc_r: dc_r
+        dc_x1: Vec.filled<f32>(ch_u, 0.0f32)
+        dc_y1: Vec.filled<f32>(ch_u, 0.0f32)
+        lookahead_buf: Vec.filled<f32>(look_frames * ch_u, 0.0f32)
+        lookahead_frames: look_frames
+        lookahead_pos: 0u64
+        gate_gain_lin: 1.0f32
+        gate_gain_db: 0.0f32
+        hold_remaining: 0u32
+        hold_frames: hold_f
+        attack_coeff: time_coeff(config.gate_attack_ms, sr)
+        release_coeff: time_coeff(config.gate_release_ms, sr)
+        trim_lin: trim_lin
+        peak_dbfs: MIN_DB
+    }
+}
+
+pub fn InputStrip.process_block(mut strip: InputStrip, mut samples: Vec<f32>) {
+    let ch = strip.channels.to_u64()
+    if ch == 0u64 { return }
+    let frames = samples.len() / ch
+    if frames == 0u64 { return }
+
+    let pol = if strip.config.phase_invert { -1.0f32 } else { 1.0f32 }
+    let gain_pre = strip.trim_lin * pol
+    let thresh_db = clamp_f32(strip.config.gate_thresh_db, MIN_DB, MAX_DB)
+    let ratio = clamp_f32(strip.config.gate_ratio, 1.0f32, 100.0f32)
+    let exp_slope = 1.0f32 - (1.0f32 / ratio)
+    let look_len = strip.lookahead_frames
+    let pos = strip.lookahead_pos
+    let peak_out: f32 = 0.0f32
+
+    for f in 0u64..frames {
+        let base = f * ch
+        let side_peak: f32 = 0.0f32
+        let delayed_base = pos * ch
+        for c in 0u64..ch {
+            let x = finite_or_f32(samples[base + c], 0.0f32)
+            let dc_out = if strip.config.dc_block {
+                let y = flush_denormal(x - strip.dc_x1[c] + strip.dc_r * strip.dc_y1[c])
+                strip.dc_x1[c] = x
+                strip.dc_y1[c] = y
+                y
+            } else {
+                x
+            }
+            let conditioned = flush_denormal(dc_out * gain_pre)
+            let abs_c = std.f32.abs(conditioned)
+            if abs_c > side_peak {
+                side_peak = abs_c
+            }
+            let prev = strip.lookahead_buf[delayed_base + c]
+            strip.lookahead_buf[delayed_base + c] = conditioned
+            samples[base + c] = prev
+        }
+        pos = pos + 1u64
+        if pos >= look_len { pos = 0u64 }
+
+        let level_db = linear_to_db(side_peak)
+        let target_lin: f32 = 1.0f32
+        if level_db >= thresh_db {
+            strip.hold_remaining = strip.hold_frames
+            target_lin = 1.0f32
+        } else if strip.hold_remaining > 0u32 {
+            strip.hold_remaining = strip.hold_remaining - 1u32
+            target_lin = 1.0f32
+        } else {
+            let under_db = thresh_db - level_db
+            let atten_db = clamp_f32(-(under_db * exp_slope), MIN_DB, 0.0f32)
+            target_lin = db_to_linear(atten_db)
+        }
+
+        let coeff = if target_lin > strip.gate_gain_lin {
+            strip.attack_coeff
+        } else {
+            strip.release_coeff
+        }
+        strip.gate_gain_lin = flush_denormal(coeff * strip.gate_gain_lin + (1.0f32 - coeff) * target_lin)
+        let g = strip.gate_gain_lin
+        for c in 0u64..ch {
+            let y = flush_denormal(samples[base + c] * g)
+            samples[base + c] = y
+            let ay = std.f32.abs(y)
+            if ay > peak_out {
+                peak_out = ay
+            }
+        }
+    }
+
+    strip.lookahead_pos = pos
+    strip.gate_gain_db = linear_to_db(strip.gate_gain_lin)
+    strip.peak_dbfs = linear_to_db(peak_out)
+}
+
+pub fn InputStrip.current_gate_gain_db(strip: InputStrip) -> f32 {
+    strip.gate_gain_db
+}
+
+pub fn InputStrip.last_peak_dbfs(strip: InputStrip) -> f32 {
+    strip.peak_dbfs
+}
+
+pub fn VadConfig.default() -> VadConfig {
+    VadConfig {
+        energy_thresh_db: -42.0f32
+        zcr_max: 0.35f32
+        flatness_max: 0.55f32
+        hangover_frames: 6u32
+    }
+}
+
+pub fn VadEngine.new(config: VadConfig) -> VadEngine {
+    VadEngine {
+        config: config
+        hangover_left: 0u32
+        frames_seen: 0u64
+    }
+}
+
+priv fn compute_spectral_flatness(frame: Vec<f32>) -> f32 {
+    let total = frame.len()
+    if total < 4u64 { return 1.0f32 }
+    let n = if total < VAD_FFT_MAX { total } else { VAD_FFT_MAX }
+    let bins = n / 2u64
+    if bins == 0u64 { return 1.0f32 }
+    let n_f = n.to_f32()
+    let log_sum: f64 = 0.0f64
+    let lin_sum: f64 = 0.0f64
+    let eps: f64 = 1.0e-12f64
+
+    for k in 1u64..bins {
+        let re: f32 = 0.0f32
+        let im: f32 = 0.0f32
+        let k_f = k.to_f32()
+        for i in 0u64..n {
+            let src_idx = (i * total) / n
+            let win = 0.5f32 * (1.0f32 - std.f32.cos(TAU_F32 * i.to_f32() / n_f))
+            let s = finite_or_f32(frame[src_idx], 0.0f32) * win
+            let ang = TAU_F32 * k_f * i.to_f32() / n_f
+            re = re + s * std.f32.cos(ang)
+            im = im - s * std.f32.sin(ang)
+        }
+        let p = (re.to_f64() * re.to_f64() + im.to_f64() * im.to_f64()) / (n_f.to_f64() * n_f.to_f64()) + eps
+        lin_sum = lin_sum + p
+        log_sum = log_sum + std.f32.ln(p.to_f32()).to_f64()
+    }
+
+    let count = (bins - 1u64).to_f64()
+    if count <= 0.0f64 || lin_sum <= 0.0f64 {
+        return 1.0f32
+    }
+    let arith = lin_sum / count
+    let geom = std.f32.exp2((log_sum / count).to_f32() * INV_LN2_F32).to_f64()
+    clamp_f32((geom / arith).to_f32(), 0.0f32, 1.0f32)
+}
+
+pub fn VadEngine.process_frame(mut vad: VadEngine, frame: Vec<f32>) -> VadDecision {
+    let n = frame.len()
+    vad.frames_seen = vad.frames_seen + 1u64
+    if n == 0u64 {
+        if vad.hangover_left > 0u32 {
+            vad.hangover_left = vad.hangover_left - 1u32
+            return VadDecision {
+                is_speech: true
+                confidence: 0.25f32
+                energy_db: MIN_DB
+                zcr: 0.0f32
+                spectral_flatness: 1.0f32
+            }
+        }
+        return VadDecision {
+            is_speech: false
+            confidence: 0.0f32
+            energy_db: MIN_DB
+            zcr: 0.0f32
+            spectral_flatness: 1.0f32
+        }
+    }
+
+    let sum_sq: f64 = 0.0f64
+    let crossings: u64 = 0u64
+    let prev = finite_or_f32(frame[0u64], 0.0f32)
+    sum_sq = sum_sq + prev.to_f64() * prev.to_f64()
+    for i in 1u64..n {
+        let cur = finite_or_f32(frame[i], 0.0f32)
+        sum_sq = sum_sq + cur.to_f64() * cur.to_f64()
+        if (prev >= 0.0f32 && cur < 0.0f32) || (prev < 0.0f32 && cur >= 0.0f32) {
+            crossings = crossings + 1u64
+        }
+        prev = cur
+    }
+
+    let rms = std.f32.sqrt((sum_sq / n.to_f64()).to_f32())
+    let energy_db = linear_to_db(rms)
+    let zcr = if n > 1u64 {
+        clamp_f32(crossings.to_f32() / (n - 1u64).to_f32(), 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let flatness = compute_spectral_flatness(frame)
+
+    let triggered = energy_db >= vad.config.energy_thresh_db
+        && zcr <= vad.config.zcr_max
+        && flatness <= vad.config.flatness_max
+
+    let e_score = clamp_f32((energy_db - vad.config.energy_thresh_db + 12.0f32) / 24.0f32, 0.0f32, 1.0f32)
+    let z_score = clamp_f32(1.0f32 - zcr / if vad.config.zcr_max > 0.01f32 { vad.config.zcr_max } else { 0.01f32 }, 0.0f32, 1.0f32)
+    let f_score = clamp_f32(1.0f32 - flatness, 0.0f32, 1.0f32)
+    let raw_conf = clamp_f32(0.5f32 * e_score + 0.25f32 * z_score + 0.25f32 * f_score, 0.0f32, 1.0f32)
+
+    let is_speech = false
+    let conf: f32 = 0.0f32
+    if triggered {
+        vad.hangover_left = vad.config.hangover_frames
+        is_speech = true
+        conf = if raw_conf < 0.5f32 { 0.5f32 } else { raw_conf }
+    } else if vad.hangover_left > 0u32 {
+        vad.hangover_left = vad.hangover_left - 1u32
+        is_speech = true
+        conf = raw_conf * 0.5f32
+    } else {
+        is_speech = false
+        conf = raw_conf * 0.2f32
+    }
+
+    VadDecision {
+        is_speech: is_speech
+        confidence: conf
+        energy_db: energy_db
+        zcr: zcr
+        spectral_flatness: flatness
+    }
+}
+
+pub fn SignalHealthMonitor.new(channels: u16) -> SignalHealthMonitor {
+    SignalHealthMonitor {
+        health: SignalHealth {
+            clipped_samples: 0u64
+            consecutive_clip: 0u32
+            silence_frames: 0u64
+            is_clipping: false
+            is_silent: false
+            dc_offset: 0.0f32
+        }
+        channels: clamp_channels(channels)
+        clip_thresh: CLIP_THRESHOLD
+        clip_consec_thresh: CLIP_CONSEC_LIMIT
+        silence_thresh: SILENCE_THRESHOLD
+        silence_frames_thresh: SILENCE_FRAMES_LIMIT
+        dc_sum: 0.0f64
+        sample_count: 0u64
+    }
+}
+
+pub fn SignalHealthMonitor.observe_block(mut mon: SignalHealthMonitor, samples: Vec<f32>) -> SignalHealth {
+    let ch = mon.channels.to_u64()
+    if ch == 0u64 { return mon.health }
+    let frames = samples.len() / ch
+    let block_clipped = false
+
+    for f in 0u64..frames {
+        let base = f * ch
+        let frame_peak: f32 = 0.0f32
+        for c in 0u64..ch {
+            let raw = samples[base + c]
+            let is_bad = !std.f32.is_finite(raw)
+            let s = if is_bad { 1.0f32 } else { raw }
+            let a = std.f32.abs(s)
+            if a > frame_peak { frame_peak = a }
+            if !is_bad {
+                mon.dc_sum = mon.dc_sum + s.to_f64()
+                mon.sample_count = mon.sample_count + 1u64
+            }
+            if is_bad || a >= mon.clip_thresh {
+                mon.health.clipped_samples = mon.health.clipped_samples + 1u64
+                mon.health.consecutive_clip = mon.health.consecutive_clip + 1u32
+                if mon.health.consecutive_clip >= mon.clip_consec_thresh {
+                    block_clipped = true
+                }
+            } else {
+                mon.health.consecutive_clip = 0u32
+            }
+        }
+        if frame_peak <= mon.silence_thresh {
+            mon.health.silence_frames = mon.health.silence_frames + 1u64
+        } else {
+            mon.health.silence_frames = 0u64
+        }
+    }
+
+    mon.health.is_clipping = block_clipped || mon.health.consecutive_clip >= mon.clip_consec_thresh
+    mon.health.is_silent = mon.health.silence_frames >= mon.silence_frames_thresh
+    mon.health.dc_offset = if mon.sample_count > 0u64 {
+        finite_or_f32((mon.dc_sum / mon.sample_count.to_f64()).to_f32(), 0.0f32)
+    } else {
+        0.0f32
+    }
+    mon.health
+}
+
+pub fn SignalHealthMonitor.reset(mut mon: SignalHealthMonitor) {
+    mon.health = SignalHealth {
+        clipped_samples: 0u64
+        consecutive_clip: 0u32
+        silence_frames: 0u64
+        is_clipping: false
+        is_silent: false
+        dc_offset: 0.0f32
+    }
+    mon.dc_sum = 0.0f64
+    mon.sample_count = 0u64
+}
+
+pub fn PeakCache.build(samples: Vec<f32>, channels: u16, base_block: u64) -> PeakCache {
+    let ch = clamp_channels(channels)
+    let ch_u = ch.to_u64()
+    let blk = if base_block == 0u64 { 64u64 } else { base_block }
+    let total_frames = samples.len() / ch_u
+
+    let level_offsets: Vec<u64> = Vec.new<u64>()
+    let level_lengths: Vec<u64> = Vec.new<u64>()
+    let level_blocks: Vec<u64> = Vec.new<u64>()
+    let data: Vec<PeakPair> = Vec.new<PeakPair>()
+
+    if total_frames == 0u64 {
+        return PeakCache {
+            channels: ch
+            total_frames: 0u64
+            base_block: blk
+            level_offsets: move level_offsets
+            level_lengths: move level_lengths
+            level_blocks: move level_blocks
+            data: move data
+        }
+    }
+
+    let l0_len = (total_frames + blk - 1u64) / blk
+    level_offsets.push(0u64)
+    level_lengths.push(l0_len)
+    level_blocks.push(blk)
+
+    for b in 0u64..l0_len {
+        let f_start = b * blk
+        let f_end_raw = f_start + blk
+        let f_end = if f_end_raw < total_frames { f_end_raw } else { total_frames }
+        let mn: f32 = 1.0e9f32
+        let mx: f32 = -1.0e9f32
+        let sum_sq: f64 = 0.0f64
+        let count: u64 = 0u64
+        for f in f_start..f_end {
+            let base = f * ch_u
+            for c in 0u64..ch_u {
+                let s = finite_or_f32(samples[base + c], 0.0f32)
+                if s < mn { mn = s }
+                if s > mx { mx = s }
+                sum_sq = sum_sq + s.to_f64() * s.to_f64()
+                count = count + 1u64
+            }
+        }
+        let rms = if count > 0u64 {
+            std.f32.sqrt((sum_sq / count.to_f64()).to_f32())
+        } else {
+            0.0f32
+        }
+        if count == 0u64 {
+            mn = 0.0f32
+            mx = 0.0f32
+        }
+        data.push(PeakPair { min_val: mn, max_val: mx, rms_val: rms })
+    }
+
+    let prev_off: u64 = 0u64
+    let prev_len = l0_len
+    let cur_blk = blk
+    while prev_len > 1u64 {
+        let next_len = (prev_len + 1u64) / 2u64
+        let next_off = data.len()
+        cur_blk = cur_blk * 2u64
+        level_offsets.push(next_off)
+        level_lengths.push(next_len)
+        level_blocks.push(cur_blk)
+
+        for i in 0u64..next_len {
+            let a = data[prev_off + i * 2u64]
+            let second_idx = i * 2u64 + 1u64
+            if second_idx < prev_len {
+                let b = data[prev_off + second_idx]
+                let mn = if a.min_val < b.min_val { a.min_val } else { b.min_val }
+                let mx = if a.max_val > b.max_val { a.max_val } else { b.max_val }
+                let rms_sq = 0.5f64 * (a.rms_val.to_f64() * a.rms_val.to_f64() + b.rms_val.to_f64() * b.rms_val.to_f64())
+                data.push(PeakPair {
+                    min_val: mn
+                    max_val: mx
+                    rms_val: std.f32.sqrt(rms_sq.to_f32())
+                })
+            } else {
+                data.push(a)
+            }
+        }
+        prev_off = next_off
+        prev_len = next_len
+    }
+
+    PeakCache {
+        channels: ch
+        total_frames: total_frames
+        base_block: blk
+        level_offsets: move level_offsets
+        level_lengths: move level_lengths
+        level_blocks: move level_blocks
+        data: move data
+    }
+}
+
+pub fn PeakCache.levels(cache: PeakCache) -> u64 {
+    cache.level_lengths.len()
+}
+
+pub fn PeakCache.query_range(cache: PeakCache, start_frame: u64, end_frame: u64, target_bins: u64) -> Vec<PeakPair> {
+    let out: Vec<PeakPair> = Vec.new<PeakPair>()
+    let num_levels = cache.level_lengths.len()
+    if num_levels == 0u64 || target_bins == 0u64 || cache.total_frames == 0u64 {
+        return move out
+    }
+    let s_f = if start_frame < cache.total_frames { start_frame } else { cache.total_frames }
+    let e_f = if end_frame < cache.total_frames { end_frame } else { cache.total_frames }
+    if e_f <= s_f {
+        return move out
+    }
+
+    let range = e_f - s_f
+    let frames_per_bin = (range + target_bins - 1u64) / target_bins
+    let chosen: u64 = 0u64
+    for lvl in 1u64..num_levels {
+        if cache.level_blocks[lvl] <= frames_per_bin {
+            chosen = lvl
+        }
+    }
+
+    let off = cache.level_offsets[chosen]
+    let lvl_len = cache.level_lengths[chosen]
+    let blk = cache.level_blocks[chosen]
+
+    for b in 0u64..target_bins {
+        let bs = s_f + (b * range) / target_bins
+        let be = s_f + ((b + 1u64) * range) / target_bins
+        if be <= bs { be = bs + 1u64 }
+        let idx0 = bs / blk
+        let idx1 = (be + blk - 1u64) / blk
+        if idx0 >= lvl_len { idx0 = lvl_len - 1u64 }
+        if idx1 <= idx0 { idx1 = idx0 + 1u64 }
+        if idx1 > lvl_len { idx1 = lvl_len }
+
+        let mn: f32 = 1.0e9f32
+        let mx: f32 = -1.0e9f32
+        let sum_sq: f64 = 0.0f64
+        let cnt: u64 = 0u64
+        for idx in idx0..idx1 {
+            let p = cache.data[off + idx]
+            if p.min_val < mn { mn = p.min_val }
+            if p.max_val > mx { mx = p.max_val }
+            sum_sq = sum_sq + p.rms_val.to_f64() * p.rms_val.to_f64()
+            cnt = cnt + 1u64
+        }
+        let rms = if cnt > 0u64 {
+            std.f32.sqrt((sum_sq / cnt.to_f64()).to_f32())
+        } else {
+            0.0f32
+        }
+        out.push(PeakPair { min_val: mn, max_val: mx, rms_val: rms })
+    }
+    move out
+}
