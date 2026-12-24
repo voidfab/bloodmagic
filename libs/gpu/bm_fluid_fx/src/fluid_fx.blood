@@ -1,0 +1,1013 @@
+namespace bm_fluid_fx
+
+pub const MIN_GRID_DIM: u64 = 4u64
+pub const MAX_GRID_DIM: u64 = 1024u64
+
+@derive(Copy)
+pub struct FluidConfig {
+    pub cell_size: f32 = 1.0f32
+    pub jacobi_iters: u32 = 24u32
+    pub velocity_dissipation: f32 = 0.992f32
+    pub dye_dissipation: f32 = 0.996f32
+    pub temp_dissipation: f32 = 0.985f32
+    pub vorticity_strength: f32 = 12.0f32
+    pub buoyancy_temp: f32 = 0.85f32
+    pub buoyancy_weight: f32 = 0.08f32
+    pub ambient_temp: f32 = 0.0f32
+    pub noise_seed: u32 = 1337u32
+    pub noise_freq: f32 = 0.065f32
+    pub noise_strength: f32 = 0.0f32
+    pub noise_time_scale: f32 = 0.35f32
+    pub pressure_damping: f32 = 0.8f32
+    pub max_speed: f32 = 80.0f32
+    pub max_dye: f32 = 4.0f32
+}
+
+pub fn FluidConfig.default() -> FluidConfig {
+    FluidConfig {}
+}
+
+@derive(Copy, std.SoA)
+pub struct FluidSplat {
+    pub x: f32
+    pub y: f32
+    pub radius: f32
+    pub du: f32
+    pub dv: f32
+    pub dtemp: f32
+    pub dr: f32
+    pub dg: f32
+    pub db: f32
+}
+
+pub struct FluidSplatBatch {
+    pub raw: FluidSplat.SoA
+}
+
+pub fn FluidSplatBatch.with_capacity(cap: u64) -> FluidSplatBatch {
+    FluidSplatBatch { raw: FluidSplat.SoA.with_capacity(cap) }
+}
+
+pub fn FluidSplatBatch.len(b: FluidSplatBatch) -> u64 { b.raw.len() }
+pub fn FluidSplatBatch.is_empty(b: FluidSplatBatch) -> bool { b.raw.is_empty() }
+pub fn FluidSplatBatch.clear(mut b: FluidSplatBatch) { b.raw.clear() }
+pub fn FluidSplatBatch.push(mut b: FluidSplatBatch, s: FluidSplat) { b.raw.push(s) }
+
+pub struct FluidGrid {
+    pub width: u64
+    pub height: u64
+    pub time: f32
+    pub u: Vec<f32>
+    pub v: Vec<f32>
+    pub p: Vec<f32>
+    pub div: Vec<f32>
+    pub curl: Vec<f32>
+    pub temp: Vec<f32>
+    pub dye_r: Vec<f32>
+    pub dye_g: Vec<f32>
+    pub dye_b: Vec<f32>
+    pub solid: Vec<u8>
+    u_tmp: Vec<f32>
+    v_tmp: Vec<f32>
+    p_tmp: Vec<f32>
+    temp_tmp: Vec<f32>
+    dye_r_tmp: Vec<f32>
+    dye_g_tmp: Vec<f32>
+    dye_b_tmp: Vec<f32>
+}
+
+priv fn clamp_dim(d: u64) -> u64 {
+    if d < MIN_GRID_DIM { MIN_GRID_DIM } else if d > MAX_GRID_DIM { MAX_GRID_DIM } else { d }
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(x) { return lo }
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn finite_or(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+priv fn zero_vec_f32(n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        out.push(0.0f32)
+    }
+    out
+}
+
+priv fn zero_vec_u8(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        out.push(0u8)
+    }
+    out
+}
+
+priv fn cell_idx(w: u64, x: u64, y: u64) -> u64 {
+    y * w + x
+}
+
+priv fn is_boundary_or_solid(solid: [u8], w: u64, h: u64, x: u64, y: u64) -> bool {
+    if x == 0u64 || y == 0u64 || x + 1u64 >= w || y + 1u64 >= h {
+        return true
+    }
+    solid[y * w + x] != 0u8
+}
+
+priv fn copy_slice_simd(src: [f32], mut dst: [f32]) {
+    let n = src.len()
+    let chunks = n / 4u64
+    for c in 0u64..chunks {
+        let base = c * 4u64
+        let v = std.simd.f32x4.load_slice(src, base)
+        std.simd.f32x4.store_slice(v, mut dst, base)
+    }
+    let tail = chunks * 4u64
+    for i in tail..n {
+        dst[i] = src[i]
+    }
+}
+
+priv fn scale_slice_simd(mut dst: [f32], factor: f32) {
+    let n = dst.len()
+    let chunks = n / 4u64
+    let vf = std.simd.f32x4.splat(factor)
+    for c in 0u64..chunks {
+        let base = c * 4u64
+        let v = std.simd.f32x4.load_slice(dst, base) * vf
+        std.simd.f32x4.store_slice(v, mut dst, base)
+    }
+    let tail = chunks * 4u64
+    for i in tail..n {
+        dst[i] = dst[i] * factor
+    }
+}
+
+priv fn clear_slice_f32(mut dst: [f32]) {
+    let n = dst.len()
+    let chunks = n / 4u64
+    let vz = std.simd.f32x4.splat(0.0f32)
+    for c in 0u64..chunks {
+        std.simd.f32x4.store_slice(vz, mut dst, c * 4u64)
+    }
+    let tail = chunks * 4u64
+    for i in tail..n {
+        dst[i] = 0.0f32
+    }
+}
+
+priv fn safe_cell_size(cs: f32) -> f32 {
+    clamp_f32(cs, 0.01f32, 100.0f32)
+}
+
+pub fn FluidGrid.new(width: u64, height: u64) -> FluidGrid {
+    let w = clamp_dim(width)
+    let h = clamp_dim(height)
+    let n = w * h
+    let solid = zero_vec_u8(n)
+    for x in 0u64..w {
+        solid[x] = 1u8
+        solid[(h - 1u64) * w + x] = 1u8
+    }
+    for y in 0u64..h {
+        solid[y * w] = 1u8
+        solid[y * w + (w - 1u64)] = 1u8
+    }
+    FluidGrid {
+        width: w,
+        height: h,
+        time: 0.0f32,
+        u: zero_vec_f32(n),
+        v: zero_vec_f32(n),
+        p: zero_vec_f32(n),
+        div: zero_vec_f32(n),
+        curl: zero_vec_f32(n),
+        temp: zero_vec_f32(n),
+        dye_r: zero_vec_f32(n),
+        dye_g: zero_vec_f32(n),
+        dye_b: zero_vec_f32(n),
+        solid,
+        u_tmp: zero_vec_f32(n),
+        v_tmp: zero_vec_f32(n),
+        p_tmp: zero_vec_f32(n),
+        temp_tmp: zero_vec_f32(n),
+        dye_r_tmp: zero_vec_f32(n),
+        dye_g_tmp: zero_vec_f32(n),
+        dye_b_tmp: zero_vec_f32(n),
+    }
+}
+
+pub fn FluidGrid.cell_count(g: FluidGrid) -> u64 {
+    g.width * g.height
+}
+
+pub fn FluidGrid.reset(mut g: FluidGrid) {
+    g.time = 0.0f32
+    clear_slice_f32(mut g.u)
+    clear_slice_f32(mut g.v)
+    clear_slice_f32(mut g.p)
+    clear_slice_f32(mut g.div)
+    clear_slice_f32(mut g.curl)
+    clear_slice_f32(mut g.temp)
+    clear_slice_f32(mut g.dye_r)
+    clear_slice_f32(mut g.dye_g)
+    clear_slice_f32(mut g.dye_b)
+    clear_slice_f32(mut g.u_tmp)
+    clear_slice_f32(mut g.v_tmp)
+    clear_slice_f32(mut g.p_tmp)
+    clear_slice_f32(mut g.temp_tmp)
+    clear_slice_f32(mut g.dye_r_tmp)
+    clear_slice_f32(mut g.dye_g_tmp)
+    clear_slice_f32(mut g.dye_b_tmp)
+}
+
+pub fn FluidGrid.set_obstacle_circle(mut g: FluidGrid, cx: f32, cy: f32, radius: f32) {
+    let r = clamp_f32(radius, 0.0f32, 1024.0f32)
+    let r2 = r * r
+    let w = g.width
+    let h = g.height
+    for y in 1u64..(h - 1u64) {
+        let dy = y.to_f32() - cy
+        for x in 1u64..(w - 1u64) {
+            let dx = x.to_f32() - cx
+            if dx * dx + dy * dy <= r2 {
+                let i = cell_idx(w, x, y)
+                g.solid[i] = 1u8
+                g.u[i] = 0.0f32
+                g.v[i] = 0.0f32
+                g.p[i] = 0.0f32
+                g.div[i] = 0.0f32
+                g.curl[i] = 0.0f32
+                g.temp[i] = 0.0f32
+                g.dye_r[i] = 0.0f32
+                g.dye_g[i] = 0.0f32
+                g.dye_b[i] = 0.0f32
+            }
+        }
+    }
+}
+
+pub fn enforce_solid_mask(mut g: FluidGrid) {
+    let w = g.width
+    let h = g.height
+    for y in 0u64..h {
+        let border_y = y == 0u64 || y + 1u64 >= h
+        for x in 0u64..w {
+            let i = cell_idx(w, x, y)
+            if border_y || x == 0u64 || x + 1u64 >= w || g.solid[i] != 0u8 {
+                g.u[i] = 0.0f32
+                g.v[i] = 0.0f32
+                g.p[i] = 0.0f32
+                g.div[i] = 0.0f32
+                g.curl[i] = 0.0f32
+                g.temp[i] = 0.0f32
+                g.dye_r[i] = 0.0f32
+                g.dye_g[i] = 0.0f32
+                g.dye_b[i] = 0.0f32
+            }
+        }
+    }
+}
+
+priv fn clamp_velocity_and_dye(mut g: FluidGrid, max_speed: f32, max_dye: f32) {
+    let n = g.width * g.height
+    let sp_cap = clamp_f32(max_speed, 0.1f32, 1000.0f32)
+    let sp_cap2 = sp_cap * sp_cap
+    let d_cap = clamp_f32(max_dye, 0.01f32, 100.0f32)
+    for i in 0u64..n {
+        if g.solid[i] != 0u8 {
+            g.u[i] = 0.0f32
+            g.v[i] = 0.0f32
+            g.dye_r[i] = 0.0f32
+            g.dye_g[i] = 0.0f32
+            g.dye_b[i] = 0.0f32
+            g.temp[i] = 0.0f32
+            continue
+        }
+        let ux = finite_or(g.u[i], 0.0f32)
+        let vy = finite_or(g.v[i], 0.0f32)
+        let sp2 = ux * ux + vy * vy
+        if sp2 > sp_cap2 {
+            let s = sp_cap / std.f32.sqrt(sp2)
+            g.u[i] = ux * s
+            g.v[i] = vy * s
+        } else {
+            g.u[i] = ux
+            g.v[i] = vy
+        }
+        g.dye_r[i] = clamp_f32(g.dye_r[i], 0.0f32, d_cap)
+        g.dye_g[i] = clamp_f32(g.dye_g[i], 0.0f32, d_cap)
+        g.dye_b[i] = clamp_f32(g.dye_b[i], 0.0f32, d_cap)
+        g.temp[i] = clamp_f32(g.temp[i], -100.0f32, 100.0f32)
+    }
+}
+
+pub fn splat_velocity_and_dye(
+    mut g: FluidGrid,
+    pos: math.Vec2,
+    radius: f32,
+    vel_impulse: math.Vec2,
+    temp_delta: f32,
+    dye: color.Rgb,
+) {
+    let w = g.width
+    let h = g.height
+    let rad = clamp_f32(radius, 0.5f32, max_f32(w.to_f32(), h.to_f32()))
+    let inv_two_sig2 = 1.0f32 / (rad * rad)
+    let span = std.f32.ceil(rad * 3.0f32).to_i64()
+    let cx = finite_or(pos.x, w.to_f32() * 0.5f32)
+    let cy = finite_or(pos.y, h.to_f32() * 0.5f32)
+    let x0_i = cx.to_i64() - span
+    let x1_i = cx.to_i64() + span
+    let y0_i = cy.to_i64() - span
+    let y1_i = cy.to_i64() + span
+    let x0 = if x0_i < 1i64 { 1u64 } else { x0_i.to_u64() }
+    let x1 = if x1_i >= (w - 1u64).to_i64() { w - 2u64 } else { x1_i.to_u64() }
+    let y0 = if y0_i < 1i64 { 1u64 } else { y0_i.to_u64() }
+    let y1 = if y1_i >= (h - 1u64).to_i64() { h - 2u64 } else { y1_i.to_u64() }
+    if x0 > x1 || y0 > y1 { return }
+
+    let du = finite_or(vel_impulse.x, 0.0f32)
+    let dv = finite_or(vel_impulse.y, 0.0f32)
+    let dt = finite_or(temp_delta, 0.0f32)
+    let dc = color.Rgb.clean(dye)
+    let dr = max_f32(dc.r, 0.0f32)
+    let dg = max_f32(dc.g, 0.0f32)
+    let db = max_f32(dc.b, 0.0f32)
+
+    for y in y0..(y1 + 1u64) {
+        let dy = y.to_f32() - cy
+        let dy2 = dy * dy
+        for x in x0..(x1 + 1u64) {
+            let i = cell_idx(w, x, y)
+            if g.solid[i] != 0u8 { continue }
+            let dx = x.to_f32() - cx
+            let fall = std.f32.exp(-(dx * dx + dy2) * inv_two_sig2)
+            if fall < 1.0e-5f32 { continue }
+            g.u[i] = g.u[i] + du * fall
+            g.v[i] = g.v[i] + dv * fall
+            g.temp[i] = g.temp[i] + dt * fall
+            g.dye_r[i] = g.dye_r[i] + dr * fall
+            g.dye_g[i] = g.dye_g[i] + dg * fall
+            g.dye_b[i] = g.dye_b[i] + db * fall
+        }
+    }
+}
+
+pub fn splat_batch(mut g: FluidGrid, batch: FluidSplatBatch) {
+    let count = batch.raw.len()
+    for i in 0u64..count {
+        let pos = math.Vec2.new(batch.raw.x[i], batch.raw.y[i])
+        let vel = math.Vec2.new(batch.raw.du[i], batch.raw.dv[i])
+        let dye = color.Rgb.new(batch.raw.dr[i], batch.raw.dg[i], batch.raw.db[i])
+        splat_velocity_and_dye(mut g, pos, batch.raw.radius[i], vel, batch.raw.dtemp[i], dye)
+    }
+}
+
+pub fn compute_curl(mut g: FluidGrid, cell_size: f32) {
+    let w = g.width
+    let h = g.height
+    let half_inv_dx = 0.5f32 / safe_cell_size(cell_size)
+    for y in 1u64..(h - 1u64) {
+        for x in 1u64..(w - 1u64) {
+            let i = cell_idx(w, x, y)
+            if g.solid[i] != 0u8 {
+                g.curl[i] = 0.0f32
+                continue
+            }
+            let vr = if is_boundary_or_solid(g.solid, w, h, x + 1u64, y) { 0.0f32 } else { g.v[i + 1u64] }
+            let vl = if is_boundary_or_solid(g.solid, w, h, x - 1u64, y) { 0.0f32 } else { g.v[i - 1u64] }
+            let ut = if is_boundary_or_solid(g.solid, w, h, x, y + 1u64) { 0.0f32 } else { g.u[i + w] }
+            let ub = if is_boundary_or_solid(g.solid, w, h, x, y - 1u64) { 0.0f32 } else { g.u[i - w] }
+            g.curl[i] = half_inv_dx * ((vr - vl) - (ut - ub))
+        }
+    }
+}
+
+pub fn apply_vorticity_confinement(mut g: FluidGrid, strength: f32, cell_size: f32, dt_s: f32) {
+    let dt = clamp_f32(dt_s, 0.0f32, 0.25f32)
+    let k = finite_or(strength, 0.0f32)
+    if dt == 0.0f32 || k == 0.0f32 { return }
+    let w = g.width
+    let h = g.height
+    let half_inv_dx = 0.5f32 / safe_cell_size(cell_size)
+    for y in 1u64..(h - 1u64) {
+        for x in 1u64..(w - 1u64) {
+            let i = cell_idx(w, x, y)
+            if g.solid[i] != 0u8 { continue }
+            let cr = abs_f32(g.curl[i + 1u64])
+            let cl = abs_f32(g.curl[i - 1u64])
+            let ct = abs_f32(g.curl[i + w])
+            let cb = abs_f32(g.curl[i - w])
+            let gx = half_inv_dx * (cr - cl)
+            let gy = half_inv_dx * (ct - cb)
+            let mag = std.f32.sqrt(gx * gx + gy * gy) + 1.0e-5f32
+            let nx = gx / mag
+            let ny = gy / mag
+            let omega = g.curl[i]
+            g.u[i] = g.u[i] + ny * omega * k * dt
+            g.v[i] = g.v[i] - nx * omega * k * dt
+        }
+    }
+}
+
+pub fn apply_curl_noise_force(mut g: FluidGrid, cfg: FluidConfig, dt_s: f32) {
+    let dt = clamp_f32(dt_s, 0.0f32, 0.25f32)
+    let strength = finite_or(cfg.noise_strength, 0.0f32)
+    if dt == 0.0f32 || strength == 0.0f32 { return }
+    let w = g.width
+    let h = g.height
+    let freq = clamp_f32(cfg.noise_freq, 0.001f32, 4.0f32)
+    let tz = g.time * clamp_f32(cfg.noise_time_scale, 0.0f32, 20.0f32)
+    let gen = noise.Noise { seed: cfg.noise_seed }
+    let scale = strength * dt
+    for y in 1u64..(h - 1u64) {
+        let ny = y.to_f32() * freq
+        for x in 1u64..(w - 1u64) {
+            let i = cell_idx(w, x, y)
+            if g.solid[i] != 0u8 { continue }
+            let nx = x.to_f32() * freq
+            let s = gen.simplex3(nx, ny, tz)
+            g.u[i] = g.u[i] + s.gradient.y * scale
+            g.v[i] = g.v[i] - s.gradient.x * scale
+        }
+    }
+}
+
+pub fn apply_buoyancy(mut g: FluidGrid, cfg: FluidConfig, dt_s: f32) {
+    let dt = clamp_f32(dt_s, 0.0f32, 0.25f32)
+    if dt == 0.0f32 { return }
+    let n = g.width * g.height
+    let alpha = finite_or(cfg.buoyancy_temp, 0.0f32) * dt
+    let beta = finite_or(cfg.buoyancy_weight, 0.0f32) * dt * (1.0f32 / 3.0f32)
+    let amb = finite_or(cfg.ambient_temp, 0.0f32)
+    let chunks = n / 4u64
+    let v_alpha = std.simd.f32x4.splat(alpha)
+    let v_beta = std.simd.f32x4.splat(beta)
+    let v_amb = std.simd.f32x4.splat(amb)
+    for c in 0u64..chunks {
+        let base = c * 4u64
+        let vv = std.simd.f32x4.load_slice(g.v, base)
+        let vt = std.simd.f32x4.load_slice(g.temp, base) - v_amb
+        let dr = std.simd.f32x4.load_slice(g.dye_r, base)
+        let dg = std.simd.f32x4.load_slice(g.dye_g, base)
+        let db = std.simd.f32x4.load_slice(g.dye_b, base)
+        let sum_d = dr + dg + db
+        let next_v = std.simd.f32x4.fma(v_alpha, vt, vv) - v_beta * sum_d
+        std.simd.f32x4.store_slice(next_v, mut g.v, base)
+    }
+    let tail = chunks * 4u64
+    for i in tail..n {
+        let dt_rel = g.temp[i] - amb
+        let sum_d = g.dye_r[i] + g.dye_g[i] + g.dye_b[i]
+        g.v[i] = g.v[i] + alpha * dt_rel - beta * sum_d
+    }
+    for i in 0u64..n {
+        if g.solid[i] != 0u8 {
+            g.v[i] = 0.0f32
+        }
+    }
+}
+
+priv fn bilerp_field(src: [f32], w: u64, h: u64, px: f32, py: f32) -> f32 {
+    let max_x = (w - 2u64).to_f32()
+    let max_y = (h - 2u64).to_f32()
+    let cx = clamp_f32(px, 1.0f32, max_x)
+    let cy = clamp_f32(py, 1.0f32, max_y)
+    let x0 = std.f32.floor(cx).to_u64()
+    let y0 = std.f32.floor(cy).to_u64()
+    let x1 = if x0 + 1u64 < w - 1u64 { x0 + 1u64 } else { x0 }
+    let y1 = if y0 + 1u64 < h - 1u64 { y0 + 1u64 } else { y0 }
+    let tx = cx - x0.to_f32()
+    let ty = cy - y0.to_f32()
+    let i00 = y0 * w + x0
+    let i10 = y0 * w + x1
+    let i01 = y1 * w + x0
+    let i11 = y1 * w + x1
+    let a = src[i00] + (src[i10] - src[i00]) * tx
+    let b = src[i01] + (src[i11] - src[i01]) * tx
+    a + (b - a) * ty
+}
+
+pub fn advect_scalar(
+    src: [f32],
+    mut dst: [f32],
+    u: [f32],
+    v: [f32],
+    solid: [u8],
+    width: u64,
+    height: u64,
+    dt_s: f32,
+    cell_size: f32,
+    dissipation: f32,
+) {
+    let dt_dx = clamp_f32(dt_s, 0.0f32, 0.25f32) / safe_cell_size(cell_size)
+    let diss = clamp_f32(dissipation, 0.0f32, 1.0f32)
+    for y in 0u64..height {
+        let border_y = y == 0u64 || y + 1u64 >= height
+        for x in 0u64..width {
+            let i = y * width + x
+            if border_y || x == 0u64 || x + 1u64 >= width || solid[i] != 0u8 {
+                dst[i] = 0.0f32
+                continue
+            }
+            let bx = x.to_f32() - dt_dx * u[i]
+            let by = y.to_f32() - dt_dx * v[i]
+            dst[i] = bilerp_field(src, width, height, bx, by) * diss
+        }
+    }
+}
+
+pub fn advect_velocity(mut g: FluidGrid, dt_s: f32, cell_size: f32, dissipation: f32) {
+    advect_scalar(g.u, mut g.u_tmp, g.u, g.v, g.solid, g.width, g.height, dt_s, cell_size, dissipation)
+    advect_scalar(g.v, mut g.v_tmp, g.u, g.v, g.solid, g.width, g.height, dt_s, cell_size, dissipation)
+    copy_slice_simd(g.u_tmp, mut g.u)
+    copy_slice_simd(g.v_tmp, mut g.v)
+}
+
+pub fn compute_divergence(mut g: FluidGrid, cell_size: f32) {
+    let w = g.width
+    let h = g.height
+    let half_inv_dx = 0.5f32 / safe_cell_size(cell_size)
+    for y in 1u64..(h - 1u64) {
+        for x in 1u64..(w - 1u64) {
+            let i = cell_idx(w, x, y)
+            if g.solid[i] != 0u8 {
+                g.div[i] = 0.0f32
+                continue
+            }
+            let ur = if is_boundary_or_solid(g.solid, w, h, x + 1u64, y) { 0.0f32 } else { g.u[i + 1u64] }
+            let ul = if is_boundary_or_solid(g.solid, w, h, x - 1u64, y) { 0.0f32 } else { g.u[i - 1u64] }
+            let vt = if is_boundary_or_solid(g.solid, w, h, x, y + 1u64) { 0.0f32 } else { g.v[i + w] }
+            let vb = if is_boundary_or_solid(g.solid, w, h, x, y - 1u64) { 0.0f32 } else { g.v[i - w] }
+            g.div[i] = half_inv_dx * ((ur - ul) + (vt - vb))
+        }
+    }
+}
+
+priv fn jacobi_pass(
+    p_in: [f32],
+    mut p_out: [f32],
+    div: [f32],
+    solid: [u8],
+    w: u64,
+    h: u64,
+    dx2: f32,
+) {
+    for y in 1u64..(h - 1u64) {
+        for x in 1u64..(w - 1u64) {
+            let i = y * w + x
+            if solid[i] != 0u8 {
+                p_out[i] = 0.0f32
+                continue
+            }
+            let pc = p_in[i]
+            let pr = if is_boundary_or_solid(solid, w, h, x + 1u64, y) { pc } else { p_in[i + 1u64] }
+            let pl = if is_boundary_or_solid(solid, w, h, x - 1u64, y) { pc } else { p_in[i - 1u64] }
+            let pt = if is_boundary_or_solid(solid, w, h, x, y + 1u64) { pc } else { p_in[i + w] }
+            let pb = if is_boundary_or_solid(solid, w, h, x, y - 1u64) { pc } else { p_in[i - w] }
+            p_out[i] = (pl + pr + pb + pt - dx2 * div[i]) * 0.25f32
+        }
+    }
+}
+
+pub fn jacobi_pressure_iter(mut g: FluidGrid, cell_size: f32) {
+    let cs = safe_cell_size(cell_size)
+    let dx2 = cs * cs
+    jacobi_pass(g.p, mut g.p_tmp, g.div, g.solid, g.width, g.height, dx2)
+    copy_slice_simd(g.p_tmp, mut g.p)
+}
+
+priv fn solve_pressure_ping_pong(mut g: FluidGrid, cell_size: f32, iterations: u32, damping: f32) {
+    let cs = safe_cell_size(cell_size)
+    let dx2 = cs * cs
+    let damp = clamp_f32(damping, 0.0f32, 1.0f32)
+    if damp == 0.0f32 {
+        clear_slice_f32(mut g.p)
+    } else if damp < 1.0f32 {
+        scale_slice_simd(mut g.p, damp)
+    }
+    let iters = if iterations > 256u32 { 256u32 } else { iterations }
+    let on_tmp = false
+    for _ in 0u32..iters {
+        if on_tmp {
+            jacobi_pass(g.p_tmp, mut g.p, g.div, g.solid, g.width, g.height, dx2)
+            on_tmp = false
+        } else {
+            jacobi_pass(g.p, mut g.p_tmp, g.div, g.solid, g.width, g.height, dx2)
+            on_tmp = true
+        }
+    }
+    if on_tmp {
+        copy_slice_simd(g.p_tmp, mut g.p)
+    }
+}
+
+pub fn project_velocity(mut g: FluidGrid, cell_size: f32) {
+    let w = g.width
+    let h = g.height
+    let half_inv_dx = 0.5f32 / safe_cell_size(cell_size)
+    for y in 1u64..(h - 1u64) {
+        for x in 1u64..(w - 1u64) {
+            let i = cell_idx(w, x, y)
+            if g.solid[i] != 0u8 {
+                g.u[i] = 0.0f32
+                g.v[i] = 0.0f32
+                continue
+            }
+            let pc = g.p[i]
+            let pr = if is_boundary_or_solid(g.solid, w, h, x + 1u64, y) { pc } else { g.p[i + 1u64] }
+            let pl = if is_boundary_or_solid(g.solid, w, h, x - 1u64, y) { pc } else { g.p[i - 1u64] }
+            let pt = if is_boundary_or_solid(g.solid, w, h, x, y + 1u64) { pc } else { g.p[i + w] }
+            let pb = if is_boundary_or_solid(g.solid, w, h, x, y - 1u64) { pc } else { g.p[i - w] }
+            g.u[i] = g.u[i] - half_inv_dx * (pr - pl)
+            g.v[i] = g.v[i] - half_inv_dx * (pt - pb)
+        }
+    }
+}
+
+pub fn step_fluid(mut g: FluidGrid, cfg: FluidConfig, dt_s: f32) {
+    let dt = clamp_f32(dt_s, 0.0f32, 0.05f32)
+    if dt <= 0.0f32 { return }
+    let cs = safe_cell_size(cfg.cell_size)
+    g.time = g.time + dt
+
+    compute_curl(mut g, cs)
+    apply_vorticity_confinement(mut g, cfg.vorticity_strength, cs, dt)
+    apply_curl_noise_force(mut g, cfg, dt)
+    apply_buoyancy(mut g, cfg, dt)
+
+    compute_divergence(mut g, cs)
+    solve_pressure_ping_pong(mut g, cs, cfg.jacobi_iters, cfg.pressure_damping)
+    project_velocity(mut g, cs)
+
+    advect_velocity(mut g, dt, cs, cfg.velocity_dissipation)
+
+    compute_divergence(mut g, cs)
+    solve_pressure_ping_pong(mut g, cs, cfg.jacobi_iters, cfg.pressure_damping)
+    project_velocity(mut g, cs)
+
+    advect_scalar(g.temp, mut g.temp_tmp, g.u, g.v, g.solid, g.width, g.height, dt, cs, cfg.temp_dissipation)
+    advect_scalar(g.dye_r, mut g.dye_r_tmp, g.u, g.v, g.solid, g.width, g.height, dt, cs, cfg.dye_dissipation)
+    advect_scalar(g.dye_g, mut g.dye_g_tmp, g.u, g.v, g.solid, g.width, g.height, dt, cs, cfg.dye_dissipation)
+    advect_scalar(g.dye_b, mut g.dye_b_tmp, g.u, g.v, g.solid, g.width, g.height, dt, cs, cfg.dye_dissipation)
+    copy_slice_simd(g.temp_tmp, mut g.temp)
+    copy_slice_simd(g.dye_r_tmp, mut g.dye_r)
+    copy_slice_simd(g.dye_g_tmp, mut g.dye_g)
+    copy_slice_simd(g.dye_b_tmp, mut g.dye_b)
+
+    clamp_velocity_and_dye(mut g, cfg.max_speed, cfg.max_dye)
+    compute_divergence(mut g, cs)
+}
+
+pub fn max_abs_divergence(g: FluidGrid) -> f32 {
+    let n = g.width * g.height
+    let max_v = 0.0f32
+    for i in 0u64..n {
+        if g.solid[i] != 0u8 { continue }
+        let a = abs_f32(g.div[i])
+        if a > max_v { max_v = a }
+    }
+    max_v
+}
+
+pub fn total_kinetic_energy(g: FluidGrid) -> f32 {
+    let n = g.width * g.height
+    let chunks = n / 4u64
+    let acc = std.simd.f32x4.splat(0.0f32)
+    for c in 0u64..chunks {
+        let base = c * 4u64
+        let u = std.simd.f32x4.load_slice(g.u, base)
+        let v = std.simd.f32x4.load_slice(g.v, base)
+        acc = std.simd.f32x4.fma(u, u, acc)
+        acc = std.simd.f32x4.fma(v, v, acc)
+    }
+    let sum = acc.reduce_add()
+    let tail = chunks * 4u64
+    for i in tail..n {
+        sum = sum + g.u[i] * g.u[i] + g.v[i] * g.v[i]
+    }
+    0.5f32 * sum
+}
+
+pub fn total_dye_mass(g: FluidGrid) -> f32 {
+    let n = g.width * g.height
+    let chunks = n / 4u64
+    let acc = std.simd.f32x4.splat(0.0f32)
+    for c in 0u64..chunks {
+        let base = c * 4u64
+        let r = std.simd.f32x4.load_slice(g.dye_r, base)
+        let gn = std.simd.f32x4.load_slice(g.dye_g, base)
+        let b = std.simd.f32x4.load_slice(g.dye_b, base)
+        acc = acc + r + gn + b
+    }
+    let sum = acc.reduce_add()
+    let tail = chunks * 4u64
+    for i in tail..n {
+        sum = sum + g.dye_r[i] + g.dye_g[i] + g.dye_b[i]
+    }
+    sum
+}
+
+pub fn render_fluid_iridescent_rgba8(g: FluidGrid) -> Vec<u8> {
+    let n = g.width * g.height
+    let out: Vec<u8> = Vec.with_capacity(n * 4u64)
+    for i in 0u64..n {
+        if g.solid[i] != 0u8 {
+            out.push(28u8)
+            out.push(32u8)
+            out.push(40u8)
+            out.push(255u8)
+            continue
+        }
+        let speed = std.f32.sqrt(g.u[i] * g.u[i] + g.v[i] * g.v[i])
+        let phase = clamp_f32(g.curl[i] * 0.25f32 + speed * 0.08f32 + g.temp[i] * 0.15f32, -32.0f32, 32.0f32)
+        let ir = 0.5f32 + 0.5f32 * std.f32.cos(phase + 0.0f32)
+        let ig = 0.5f32 + 0.5f32 * std.f32.cos(phase + 2.0943951f32)
+        let ib = 0.5f32 + 0.5f32 * std.f32.cos(phase + 4.1887902f32)
+        let sheen = clamp_f32(speed * 0.06f32 + abs_f32(g.curl[i]) * 0.04f32, 0.0f32, 0.65f32)
+        let lin = color.Rgb.new(
+            clamp_f32(g.dye_r[i] + ir * sheen, 0.0f32, 1.0f32),
+            clamp_f32(g.dye_g[i] + ig * sheen, 0.0f32, 1.0f32),
+            clamp_f32(g.dye_b[i] + ib * sheen, 0.0f32, 1.0f32),
+        )
+        out.push(color.to_srgb_u8(lin.r))
+        out.push(color.to_srgb_u8(lin.g))
+        out.push(color.to_srgb_u8(lin.b))
+        out.push(255u8)
+    }
+    out
+}
+
+pub const MSL_FLUID_LIB: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct FluidParams {
+    uint width;
+    uint height;
+    float dt;
+    float inv_dx;
+    float dx2;
+    float dissipation;
+    float vorticity_strength;
+    float pad;
+};
+
+struct FluidSplatParams {
+    uint width;
+    uint height;
+    float cx;
+    float cy;
+    float inv_rad2;
+    float du;
+    float dv;
+    float dtemp;
+    float dr;
+    float dg;
+    float db;
+    float pad;
+};
+
+static inline uint fluid_idx(uint w, uint x, uint y) {
+    return y * w + x;
+}
+
+static inline bool fluid_is_solid(device const uchar* solid, uint w, uint h, uint x, uint y) {
+    if (x == 0u || y == 0u || x + 1u >= w || y + 1u >= h) {
+        return true;
+    }
+    return solid[fluid_idx(w, x, y)] != 0u;
+}
+
+static inline float fluid_bilerp(device const float* src, uint w, uint h, float px, float py) {
+    float max_x = float(w - 2u);
+    float max_y = float(h - 2u);
+    float cx = clamp(px, 1.0f, max_x);
+    float cy = clamp(py, 1.0f, max_y);
+    uint x0 = uint(floor(cx));
+    uint y0 = uint(floor(cy));
+    uint x1 = (x0 + 1u < w - 1u) ? (x0 + 1u) : x0;
+    uint y1 = (y0 + 1u < h - 1u) ? (y0 + 1u) : y0;
+    float tx = cx - float(x0);
+    float ty = cy - float(y0);
+    float v00 = src[fluid_idx(w, x0, y0)];
+    float v10 = src[fluid_idx(w, x1, y0)];
+    float v01 = src[fluid_idx(w, x0, y1)];
+    float v11 = src[fluid_idx(w, x1, y1)];
+    float a = mix(v00, v10, tx);
+    float b = mix(v01, v11, tx);
+    return mix(a, b, ty);
+}
+
+static inline uchar fluid_linear_to_srgb_u8(float x) {
+    float c = clamp(x, 0.0f, 1.0f);
+    float s = (c <= 0.0031308f) ? (c * 12.92f) : (1.055f * pow(c, 1.0f / 2.4f) - 0.055f);
+    return uchar(clamp(s * 255.0f + 0.5f, 0.0f, 255.0f));
+}
+
+kernel void fluid_splat(
+    constant FluidSplatParams& sp [[buffer(0)]],
+    device float* u [[buffer(1)]],
+    device float* v [[buffer(2)]],
+    device float* temp [[buffer(3)]],
+    device float* dye_r [[buffer(4)]],
+    device float* dye_g [[buffer(5)]],
+    device float* dye_b [[buffer(6)]],
+    device const uchar* solid [[buffer(7)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= sp.width || gid.y >= sp.height) return;
+    if (fluid_is_solid(solid, sp.width, sp.height, gid.x, gid.y)) return;
+    float dx = float(gid.x) - sp.cx;
+    float dy = float(gid.y) - sp.cy;
+    float fall = exp(-(dx * dx + dy * dy) * sp.inv_rad2);
+    if (fall < 1.0e-5f) return;
+    uint i = fluid_idx(sp.width, gid.x, gid.y);
+    u[i] += sp.du * fall;
+    v[i] += sp.dv * fall;
+    temp[i] += sp.dtemp * fall;
+    dye_r[i] += sp.dr * fall;
+    dye_g[i] += sp.dg * fall;
+    dye_b[i] += sp.db * fall;
+}
+
+kernel void fluid_curl(
+    constant FluidParams& p [[buffer(0)]],
+    device const float* u [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const uchar* solid [[buffer(3)]],
+    device float* curl_out [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    uint i = fluid_idx(p.width, gid.x, gid.y);
+    if (fluid_is_solid(solid, p.width, p.height, gid.x, gid.y)) {
+        curl_out[i] = 0.0f;
+        return;
+    }
+    float vr = fluid_is_solid(solid, p.width, p.height, gid.x + 1u, gid.y) ? 0.0f : v[i + 1u];
+    float vl = fluid_is_solid(solid, p.width, p.height, gid.x - 1u, gid.y) ? 0.0f : v[i - 1u];
+    float ut = fluid_is_solid(solid, p.width, p.height, gid.x, gid.y + 1u) ? 0.0f : u[i + p.width];
+    float ub = fluid_is_solid(solid, p.width, p.height, gid.x, gid.y - 1u) ? 0.0f : u[i - p.width];
+    curl_out[i] = 0.5f * p.inv_dx * ((vr - vl) - (ut - ub));
+}
+
+kernel void fluid_vorticity(
+    constant FluidParams& p [[buffer(0)]],
+    device const float* curl [[buffer(1)]],
+    device const uchar* solid [[buffer(2)]],
+    device float* u [[buffer(3)]],
+    device float* v [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    if (fluid_is_solid(solid, p.width, p.height, gid.x, gid.y)) return;
+    uint i = fluid_idx(p.width, gid.x, gid.y);
+    float cr = fabs(curl[i + 1u]);
+    float cl = fabs(curl[i - 1u]);
+    float ct = fabs(curl[i + p.width]);
+    float cb = fabs(curl[i - p.width]);
+    float gx = 0.5f * p.inv_dx * (cr - cl);
+    float gy = 0.5f * p.inv_dx * (ct - cb);
+    float mag = sqrt(gx * gx + gy * gy) + 1.0e-5f;
+    float nx = gx / mag;
+    float ny = gy / mag;
+    float omega = curl[i] * p.vorticity_strength * p.dt;
+    u[i] += ny * omega;
+    v[i] -= nx * omega;
+}
+
+kernel void fluid_advect(
+    constant FluidParams& p [[buffer(0)]],
+    device const float* src [[buffer(1)]],
+    device float* dst [[buffer(2)]],
+    device const float* u [[buffer(3)]],
+    device const float* v [[buffer(4)]],
+    device const uchar* solid [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    uint i = fluid_idx(p.width, gid.x, gid.y);
+    if (fluid_is_solid(solid, p.width, p.height, gid.x, gid.y)) {
+        dst[i] = 0.0f;
+        return;
+    }
+    float bx = float(gid.x) - p.dt * p.inv_dx * u[i];
+    float by = float(gid.y) - p.dt * p.inv_dx * v[i];
+    dst[i] = fluid_bilerp(src, p.width, p.height, bx, by) * p.dissipation;
+}
+
+kernel void fluid_divergence(
+    constant FluidParams& p [[buffer(0)]],
+    device const float* u [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const uchar* solid [[buffer(3)]],
+    device float* div_out [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    uint i = fluid_idx(p.width, gid.x, gid.y);
+    if (fluid_is_solid(solid, p.width, p.height, gid.x, gid.y)) {
+        div_out[i] = 0.0f;
+        return;
+    }
+    float ur = fluid_is_solid(solid, p.width, p.height, gid.x + 1u, gid.y) ? 0.0f : u[i + 1u];
+    float ul = fluid_is_solid(solid, p.width, p.height, gid.x - 1u, gid.y) ? 0.0f : u[i - 1u];
+    float vt = fluid_is_solid(solid, p.width, p.height, gid.x, gid.y + 1u) ? 0.0f : v[i + p.width];
+    float vb = fluid_is_solid(solid, p.width, p.height, gid.x, gid.y - 1u) ? 0.0f : v[i - p.width];
+    div_out[i] = 0.5f * p.inv_dx * ((ur - ul) + (vt - vb));
+}
+
+kernel void fluid_jacobi(
+    constant FluidParams& p [[buffer(0)]],
+    device const float* p_in [[buffer(1)]],
+    device float* p_out [[buffer(2)]],
+    device const float* div [[buffer(3)]],
+    device const uchar* solid [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    uint i = fluid_idx(p.width, gid.x, gid.y);
+    if (fluid_is_solid(solid, p.width, p.height, gid.x, gid.y)) {
+        p_out[i] = 0.0f;
+        return;
+    }
+    float pc = p_in[i];
+    float pr = fluid_is_solid(solid, p.width, p.height, gid.x + 1u, gid.y) ? pc : p_in[i + 1u];
+    float pl = fluid_is_solid(solid, p.width, p.height, gid.x - 1u, gid.y) ? pc : p_in[i - 1u];
+    float pt = fluid_is_solid(solid, p.width, p.height, gid.x, gid.y + 1u) ? pc : p_in[i + p.width];
+    float pb = fluid_is_solid(solid, p.width, p.height, gid.x, gid.y - 1u) ? pc : p_in[i - p.width];
+    p_out[i] = 0.25f * (pl + pr + pb + pt - p.dx2 * div[i]);
+}
+
+kernel void fluid_project(
+    constant FluidParams& p [[buffer(0)]],
+    device const float* pressure [[buffer(1)]],
+    device const uchar* solid [[buffer(2)]],
+    device float* u [[buffer(3)]],
+    device float* v [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    uint i = fluid_idx(p.width, gid.x, gid.y);
+    if (fluid_is_solid(solid, p.width, p.height, gid.x, gid.y)) {
+        u[i] = 0.0f;
+        v[i] = 0.0f;
+        return;
+    }
+    float pc = pressure[i];
+    float pr = fluid_is_solid(solid, p.width, p.height, gid.x + 1u, gid.y) ? pc : pressure[i + 1u];
+    float pl = fluid_is_solid(solid, p.width, p.height, gid.x - 1u, gid.y) ? pc : pressure[i - 1u];
+    float pt = fluid_is_solid(solid, p.width, p.height, gid.x, gid.y + 1u) ? pc : pressure[i + p.width];
+    float pb = fluid_is_solid(solid, p.width, p.height, gid.x, gid.y - 1u) ? pc : pressure[i - p.width];
+    u[i] -= 0.5f * p.inv_dx * (pr - pl);
+    v[i] -= 0.5f * p.inv_dx * (pt - pb);
+}
+
+kernel void fluid_render_iridescent(
+    constant FluidParams& p [[buffer(0)]],
+    device const float* u [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const float* curl [[buffer(3)]],
+    device const float* temp [[buffer(4)]],
+    device const float* dye_r [[buffer(5)]],
+    device const float* dye_g [[buffer(6)]],
+    device const float* dye_b [[buffer(7)]],
+    device const uchar* solid [[buffer(8)]],
+    device uchar4* rgba_out [[buffer(9)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    uint i = fluid_idx(p.width, gid.x, gid.y);
+    if (fluid_is_solid(solid, p.width, p.height, gid.x, gid.y)) {
+        rgba_out[i] = uchar4(28u, 32u, 40u, 255u);
+        return;
+    }
+    float speed = sqrt(u[i] * u[i] + v[i] * v[i]);
+    float phase = clamp(curl[i] * 0.25f + speed * 0.08f + temp[i] * 0.15f, -32.0f, 32.0f);
+    float3 ir = 0.5f + 0.5f * float3(
+        cos(phase),
+        cos(phase + 2.0943951f),
+        cos(phase + 4.1887902f)
+    );
+    float sheen = clamp(speed * 0.06f + fabs(curl[i]) * 0.04f, 0.0f, 0.65f);
+    float3 lin = clamp(float3(dye_r[i], dye_g[i], dye_b[i]) + ir * sheen, 0.0f, 1.0f);
+    rgba_out[i] = uchar4(
+        fluid_linear_to_srgb_u8(lin.x),
+        fluid_linear_to_srgb_u8(lin.y),
+        fluid_linear_to_srgb_u8(lin.z),
+        255u
+    );
+}
+"""
