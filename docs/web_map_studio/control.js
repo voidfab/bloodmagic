@@ -1,0 +1,274 @@
+import {download} from "./field.js";
+import {readControlCSV,template,controlCSV,report} from "./reference-csv.js";
+import {frames,monuments,rimReturn,fromGrid,sourceGrid,GeoidModel,modelNames,solve} from "./reference.js";
+import {ControlMap} from "./control-map.js";
+import {ControlPlots,fmt} from "./control-plots.js";
+import {pixel,SAMPLE} from "./survey.js";
+
+const $=id=>document.getElementById("control-"+id);
+const set=(id,value)=>{$(id).textContent=value;};
+const message=(id,msg)=>{set(id,msg);$(id).hidden=!msg;};
+const bundled=[...monuments,rimReturn];
+const gridZone=epsg=>epsg<6330?epsg-6269:epsg-6329;
+const decimal=(n,digits=9)=>Number.isFinite(n)?n.toFixed(digits):"";
+const within=([x,y])=>x>=0&&y>=0&&x<SAMPLE.width&&y<SAMPLE.height;
+const coord=n=>Number.isFinite(n)?decimal(n)+"°":"—";
+
+export class SurveyControl{
+  constructor(survey){
+    survey.control=this;
+    this.survey=survey;this.wasm=survey.wasm;
+    this.active=false;this.models={};this.bundled={};
+    this.sites=bundled;this.index=1;
+    this.map=new ControlMap(survey,index=>this.select(index),()=>this.plots.draw());
+    this.plots=new ControlPlots(p=>{this.map.cursor=p;this.map.invalidate();});
+    for(const [epsg,name] of frames){
+      $("from").add(new Option(name,epsg));
+      $("to").add(new Option(name+"  ·  EPSG:"+epsg,epsg));
+    }
+    $("to").value="7912";
+    for(let code=6328;code<=6348;code++)$("zone").add(new Option("NAD83(2011) / UTM "+gridZone(code)+"N  ·  EPSG:"+code,code));
+    this.bind();
+    this.list();
+    this.select(1);
+  }
+  show(active){
+    this.active=this.map.active=active;
+    if(!active)return;
+    this.map.camera.resize($("map").clientWidth,$("map").clientHeight);
+    this.map.loadTerrain();
+    this.map.invalidate(true);
+    this.refresh();
+    if(!this.ready && !this.loading)this.load();
+  }
+  async load(){
+    this.loading=true;
+    const entries=await Promise.allSettled(Object.keys(modelNames).map(id=>GeoidModel.bundled(this.wasm,id)));
+    for(const item of entries)if(item.status==="fulfilled")this.bundled[item.value.id]=item.value;
+    this.models={...this.bundled,...this.models};
+    this.ready=true;this.loading=false;
+    this.markers();this.refresh();
+  }
+  list(){
+    $("site").replaceChildren(...this.sites.map((p,i)=>new Option(p.name,i)),new Option("Manual position",-1));
+    this.markers();
+  }
+  markers(){
+    this.solved=this.sites.map((p,index)=>{
+      try{return {...solve(this.wasm,this.models,p,9754).map,index,name:p.name};}
+      catch{return null;}
+    }).filter(Boolean);
+  }
+  select(index){
+    this.index=index;
+    $("site").value=String(index);
+    const p=this.sites[index];
+    if(p){
+      $("from").value=p.frame;
+      $("epoch").value=String(+p.epoch.toFixed(2)===p.epoch?p.epoch.toFixed(2):p.epoch);
+      $("x").value=decimal(p.lon,11);$("y").value=decimal(p.lat,11);
+      $("z").value=+decimal(p.h,3)===p.h?decimal(p.h,3):String(p.h);$("kind").value=p.kind;
+      $("model").value=$("input-model").value=p.model;
+      if(p.grid){
+        $("zone").value=p.grid.epsg;$("x").value=p.grid.east;$("y").value=p.grid.north;
+      }
+      this.setGrid(!!p.grid);
+    }
+    this.refresh(true);
+  }
+  reset(){
+    this.map.camera.home();this.map.setLayer("change");
+    $("to").value="7912";
+    this.select(this.sites===bundled?1:0);
+  }
+  setGrid(use){
+    this.projected=use;
+    $("zone-row").hidden=!use;
+    set("x-label",use?"Easting (m)":"Longitude");
+    set("y-label",use?"Northing (m)":"Latitude");
+    set("format",use?"Enter degrees":"Enter UTM");
+  }
+  measurement(){
+    let lon=$("x").valueAsNumber,lat=$("y").valueAsNumber;
+    if(this.projected){
+      const ll=fromGrid(this.wasm,lon,lat,Number($("zone").value));
+      if(!ll)throw new Error("Enter valid easting and northing in the selected zone.");
+      [lon,lat]=ll;
+    }
+    const p=this.sites[this.index];
+    const form={name:"Manual",lon,lat,frame:+$("from").value,epoch:$("epoch").valueAsNumber,
+      h:$("z").valueAsNumber,kind:$("kind").value};
+    if(this.projected)form.grid={epsg:+$("zone").value,east:$("x").valueAsNumber,north:$("y").valueAsNumber};
+    return p||{...form,model:$("input-model").value};
+  }
+  refresh(center=false){
+    let result=null,error="";
+    const p=this.sites[this.index],model=$("model").value;
+    const source=p && bundled.includes(p)?p===rimReturn?"Ground return · Washington 3DEP":"Washington 3DEP · Survey monument":p?"Local observation":"Manual coordinates";
+    set("origin",source+(p && this.sites!==bundled?" · "+(this.index+1)+" of "+this.sites.length:""));
+    $("input-row").hidden=$("kind").value!=="navd88";
+    $("project").hidden=this.sites===bundled;
+    $("format").hidden=+$("from").value!==6319;
+    $("restore").hidden=!this.models[model]?.local;
+    try{result=solve(this.wasm,this.models,this.measurement(),+$("to").value);}
+    catch(e){error=e.message;}
+    this.result=result;
+    message("error",error);
+    message("feedback","");
+    set("lat",coord(result?.out.lat));set("lon",coord(result?.out.lon));set("h",fmt(result?.out.h));
+    const height=result?.heights?.[model];
+    set("n",fmt(height?.n));set("H",fmt(height?.H));
+    set("coverage",!this.ready?"Loading NOAA geoid grids…":height?
+      (height.local?"Local grid":"NOAA NGS")+" · NAD83(2011) at 2010.00":
+      !result?"Check the source position.":result.input.epoch!==2010?"Height models require epoch 2010.00.":
+      !this.models[model]?"Grid unavailable. Load the model from disk.":"Outside this model’s coverage.");
+    $("copy").disabled=!result;
+    $("save").disabled=!result?.map || Math.abs(result.map.lat)>85.05112878;
+    $("locate").disabled=!result?.map||!within(pixel(result.map.lon,result.map.lat,SAMPLE));
+    this.map.update(result,this.solved.filter(m=>m.index!==this.index),model,this.models,center);
+    this.plots.update(result,this.models);
+  }
+  bind(){
+    $("site").onchange=()=>this.select(Number($("site").value));
+    $("project").onclick=()=>{this.sites=bundled;this.list();this.reset();};
+    this.bindFiles();
+    $("copy").onclick=async()=>{
+      const {lon,lat,h,frame,epoch}=this.result.out;
+      try{
+        await navigator.clipboard.writeText([frame,epoch,lon,lat,h].join(","));
+        message("feedback","Copied EPSG, epoch, longitude, latitude and ellipsoid height.");
+      }catch{message("feedback","Clipboard unavailable. Use the JSON export.");}
+    };
+    $("save").onclick=()=>{
+      const {input:p,map,heights}=this.result;
+      const model=$("model").value,height=heights?.[model];
+      const note=frames.get(p.frame)+" · "+p.epoch+" · "+p.h+" m "+
+        (p.kind==="navd88"?"NAVD88 ("+modelNames[p.model]+")":"ellipsoid")+
+        " → WGS 84 (G2139)"+(height?" · NAVD88 via "+modelNames[model]:"");
+      try{
+        const count=this.survey.points.add([{name:p.name,note,lon:map.lon,lat:map.lat,z:height?.H??map.h,
+          datum:height?"NAVD88":"WGS 84 (G2139) ellipsoid"}]);
+        message("feedback",count?"Saved to field points.":"Already saved to field points.");
+      }catch(e){message("feedback",e.message);}
+    };
+    for(const id of ["from","kind","epoch","x","y","z","zone","input-model"]){
+      $(id).oninput=()=>{
+        if(id==="from" && this.projected){
+          const ll=fromGrid(this.wasm,$("x").valueAsNumber,$("y").valueAsNumber,+$("zone").value);
+          $("x").value=decimal(ll?.[0],11);$("y").value=decimal(ll?.[1],11);
+          this.setGrid(false);
+        }
+        this.index=-1;$("site").value="-1";
+        this.refresh(id==="x" || id==="y" || id==="zone");
+      };
+    }
+    $("to").onchange=$("model").onchange=()=>this.refresh();
+    $("format").onclick=()=>{
+      try{
+        const {lon,lat}=this.measurement();
+        if(this.projected){
+          $("x").value=decimal(lon,11);$("y").value=decimal(lat,11);
+        }else{
+          const grid=sourceGrid(this.wasm,lon,lat);
+          if(!grid)throw new Error("No NAD83(2011) UTM zone here.");
+          $("x").value=decimal(grid[0],5);$("y").value=decimal(grid[1],5);
+          $("zone").value=grid[2];
+        }
+        this.setGrid(!this.projected);
+        this.refresh();
+      }catch(e){message("error",e.message);}
+    };
+    $("locate").onclick=()=>{
+      const p=this.result.map;
+      this.survey.selectScene("field",0);
+      this.survey.locate(pixel(p.lon,p.lat,SAMPLE));
+    };
+  }
+  bindFiles(){
+    const byId=id=>document.getElementById(id);
+    $("batch").onclick=()=>{
+      byId("list-status").textContent="";
+      $("list").showModal();
+    };
+    $("grid").onclick=()=>{
+      byId("grid-status").textContent="";
+      byId("load-model").value=$("model").value;
+      $("file").showModal();
+    };
+    const attach=(button,field,dialog,status,limit,consume)=>{
+      const pick=byId(button),input=byId(field),note=byId(status);
+      pick.onclick=()=>input.click();
+      input.onchange=async()=>{
+        const file=input.files[0];input.value="";
+        if(!file)return;
+        pick.disabled=true;
+        note.textContent="Reading file…";
+        try{
+          if(file.size>limit*1024*1024)throw new Error("Choose a file up to "+limit+" MiB.");
+          const apply=await consume(file);
+          if(!dialog.open)return;
+          apply();
+          dialog.close();
+        }catch(e){note.textContent=e.message;}
+        finally{pick.disabled=false;}
+      };
+    };
+    attach("choose-control-csv","control-csv",$("list"),"list-status",2,async file=>{
+      const sites=readControlCSV(await file.text(),this.wasm,this.models,+$("to").value);
+      return ()=>{
+        this.sites=sites;this.list();this.select(0);
+        message("feedback",sites.length+" observations loaded. Export saves the full list.");
+      };
+    });
+    byId("example-csv").onclick=()=>download("survey-template.csv",template(bundled),"text/csv");
+    attach("choose-grid","ngs-file",$("file"),"grid-status",96,async file=>{
+      const id=byId("load-model").value;
+      const hint=/^g201(2b|8)u\d.*\.bin$/i.exec(file.name);
+      if(hint && (hint[1]==="8")!==(id==="geoid18"))
+        throw new Error("Check the grid name and selected model.");
+      const model=new GeoidModel(this.wasm,await file.arrayBuffer(),id,true);
+      return ()=>{
+        this.replaceGrid(id,model);
+        message("feedback","Loaded "+modelNames[id]+" · "+model.shape.join(" × ")+" nodes.");
+      };
+    });
+    $("restore").onclick=()=>{
+      const id=$("model").value;
+      this.replaceGrid(id,this.bundled[id]);
+    };
+    const save=(button,name,type,make)=>{
+      $(button).onclick=async()=>{
+        try{
+          const data=await make();
+          if(!data)throw new Error("Nothing to export.");
+          download("survey-"+name,data,type);$("download").close();
+        }catch(e){set("file-status",e.message);}
+      };
+    };
+    save("report","control.json","application/json",()=>report(this.result,this.models,$("model").value));
+    save("stations","transformed.csv","text/csv",()=>controlCSV(this.sites,this.wasm,this.models,+$("to").value));
+    save("section","height-change.csv","text/csv",()=>"east_m,epsg,epoch,longitude_deg,latitude_deg,navd88_change_cm\r\n"+
+      this.plots.series.map(p=>[p.east.toFixed(3),6319,2010,p.lon,p.lat,p.change].join(",")).join("\r\n")+"\r\n");
+    save("png","map.png","image/png",()=>this.map.png());
+  }
+  replaceGrid(id,grid){
+    this.models={...this.models};
+    if(grid)this.models[id]=grid;
+    else delete this.models[id];
+    $("model").value=id;
+    this.markers();this.refresh();
+  }
+  exportDialog(){
+    $("report").disabled=!this.result;
+    $("section").disabled=!this.plots.series.some(p=>p.change!==null);
+    set("file-status",this.sites.length+" list entries · Target "+frames.get(+$("to").value)+
+      (this.index===-1?". Manual edits are in the selected JSON only.":""));
+    $("download").showModal();
+  }
+  snapshot(){
+    const r=this.result;
+    return {ready:!!this.ready,terrain:!!this.map.image,layer:this.map.layer,points:this.sites.length,
+      source:r?.input.frame,target:r?.out.frame,epoch:r?.out.epoch,shift:r?.horizontal,delta:r?.difference,
+      model:this.map.model,navd88:r?.heights?.[this.map.model]?.H};
+  }
+}

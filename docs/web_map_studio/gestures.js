@@ -98,14 +98,14 @@ export function mapGestures(s, canvas) {
       case "ArrowUp":v.pan(0,n);break;
       case "ArrowDown":v.pan(0,-n);break;
       case "Home":v.home(true);break;
-      case "p":case "P":if(!e.metaKey && !e.ctrlKey && !e.altKey)s.points.open();else return;break;
+      case "p":case "P":if(s.points && !e.metaKey && !e.ctrlKey && !e.altKey)s.points.open();else return;break;
       case "Enter":s.choose(v.bound(v.x,v.y));break;
       default:return;
     }
     e.preventDefault();s.invalidate(true);
   };
   window.addEventListener("keydown",e=>{
-    if(s.active && s.mode!==5 && e.key==="Escape" && !document.querySelector("dialog[open]")){
+    if(s.active && s.mode!==5 && s.cancelMeasure && e.key==="Escape" && !document.querySelector("dialog[open]")){
       s.cancelMeasure();s.pinTo(null);s.t=null;s.invalidate();
     }
   });

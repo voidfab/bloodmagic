@@ -18,6 +18,10 @@ import {readCloud} from "../docs/web_map_studio/lidar.js";
 import {pointFile,readPoints} from "../docs/web_map_studio/points.js";
 import {clipLine,stations,cloudFrame} from "../docs/web_map_studio/section.js";
 
+import {GeoidModel,frames,monuments,rimReturn,frameTransform,sourceGrid,fromGrid,solve} from "../docs/web_map_studio/reference.js";
+import {readControlCSV,template,controlCSV,report} from "../docs/web_map_studio/reference-csv.js";
+import {transect} from "../docs/web_map_studio/control-plots.js";
+
 const file=name=>readFileSync(new URL("../docs/web_map_studio/"+name,import.meta.url));
 const module=new WebAssembly.Module(file("map_atlas_studio.wasm"));
 const wasm=new WebAssembly.Instance(module).exports;
@@ -323,4 +327,87 @@ test("GeoJSON notes round trip, distinguish surface and ellipsoid height and val
   assert.throws(()=>readPoints(JSON.stringify(other)),/outside/);
   assert.throws(()=>readPoints('{"type":"FeatureCollection","features":[]}'),/No point/);
   assert.throws(()=>readPoints('{"type":"Feature","crs":{"type":"name"}}'),/CRS/);
+});
+
+const models=Object.fromEntries(["geoid12b","geoid18"].map(id=>[id,new GeoidModel(wasm,file("data/"+id+".bin"),id)]));
+
+test("survey frames use explicit realizations, decimal epochs and the GRS 80 UTM grid",()=>{
+  const p=monuments[1];
+  // Independent PROJ pipelines EPSG:6319 → 6317 → inverse 8970 → 7789 → 7912.
+  const r=solve(wasm,models,p,7912);
+  close(r.out.lon,-122.230194238,1e-9);close(r.out.lat,46.277318704,1e-9);
+  close(r.out.h,1180.526985229,1e-6);close(r.horizontal,1.398099569,1e-6);
+  close(r.out.east,-1.32451942);close(r.out.north,.447583,1e-6);
+  assert.ok(r.closure<1e-6);
+  close(r.heights.geoid12b.n,-20.3105404860075);
+  close(r.heights.geoid18.H,1201.1469311078);
+  close(r.difference,-.0496093782);
+  const grid=sourceGrid(wasm,p.lon,p.lat);
+  assert.equal(grid[2],6339);close(grid[0],559310.5990428,1e-5);close(grid[1],5125147.768877,1e-5);
+  const ll=fromGrid(wasm,...grid);
+  close(ll[0],p.lon,1e-9);close(ll[1],p.lat,1e-9);
+  assert.equal(fromGrid(wasm,0,0,32610),null);
+  for(const src of frames.keys())for(const dst of frames.keys()){
+    const a=frameTransform(wasm,p.lon,p.lat,p.h,2024.25,src,dst);
+    const b=frameTransform(wasm,a.lon,a.lat,a.h,a.epoch,dst,src);
+    assert.equal(b.epoch,2024.25);
+    close(b.lon,p.lon,1e-10);close(b.lat,p.lat,1e-10);close(b.h,p.h,1e-6);
+  }
+  const later=solve(wasm,models,{...p,epoch:2024.5},7912);
+  assert.ok(Math.abs(later.horizontal-r.horizontal)>.05);
+  assert.equal(later.difference,null);assert.equal(later.heights,null);
+  for(const code of [4326,4979,0])assert.throws(()=>solve(wasm,models,{...p,frame:code},7912),/explicit/);
+  assert.throws(()=>solve(wasm,models,{...p,lon:4},7912),/area/);
+  assert.throws(()=>solve(wasm,models,{...p,epoch:0},7912),/epoch/);
+  assert.throws(()=>solve(wasm,models,{...p,lat:NaN},7912),/valid/);
+});
+
+test("geoid cells include outer edges, reject malformed grids and preserve the source height reference",()=>{
+  const grid=models.geoid12b;
+  assert.deepEqual(grid.shape,[241,181]);
+  for(const lon of [-124,-120])for(const lat of [45,48])assert.ok(Number.isFinite(grid.sample(lon,lat)));
+  assert.equal(grid.sample(-124.00001,45),null);assert.equal(grid.sample(NaN,48),null);
+  const data=file("data/geoid12b.bin");
+  assert.throws(()=>new GeoidModel(wasm,data.subarray(1),"geoid18"),/header/);
+  assert.throws(()=>new GeoidModel(wasm,data.subarray(0,-4),"geoid12b"),/size/);
+  assert.throws(()=>new GeoidModel(wasm,data,"toString"),/model/);
+  const rim=solve(wasm,models,rimReturn,9989);
+  close(rim.heights.geoid12b.H,2498.79);
+  close(rim.heights.geoid18.H,2498.7404712379407);
+  assert.throws(()=>solve(wasm,models,{...rimReturn,frame:9754},6319),/NAD83/);
+  assert.throws(()=>solve(wasm,models,{...rimReturn,epoch:2020},6319),/2010/);
+  assert.throws(()=>solve(wasm,{},rimReturn,6319),/coverage/);
+  const off=solve(wasm,models,{...monuments[0],lat:40},6319);
+  assert.deepEqual(off.heights,{});assert.equal(off.difference,null);
+  const series=transect(models,rim.nad);
+  assert.equal(series[0].east,-12000);assert.equal(series[240].east,12000);
+  close(series[120].change,rim.difference*100);
+  assert.equal(transect(models,{...rim.nad,epoch:2020}).length,0);
+});
+
+test("control CSV validates complete files, geographic and projected forms, and exports auditable results",()=>{
+  const points=[...monuments,{...rimReturn,name:'Crête, "A"'}];
+  const read=s=>readControlCSV(s,wasm,models,7912);
+  assert.deepEqual(read("\uFEFF"+template(points)),points);
+  const csv=controlCSV(points,wasm,models,7912);
+  assert.deepEqual(read(csv),points);
+  const reportData=JSON.parse(report(solve(wasm,models,rimReturn,9754),models,"geoid18"));
+  close(reportData.navd88.models.geoid12b.H,rimReturn.h);
+  assert.equal(reportData.target.frame,9754);
+  assert.equal(reportData.epoch_change,false);assert.equal(reportData.grids.length,2);
+  const input="name,epsg,epoch,easting_m,northing_m,height_m,height_type,model\nRim,6339,2010,562499.48,5115502.53,2498.79,NAVD88,GEOID12B\n";
+  const [p]=read(input);
+  close(p.lon,rimReturn.lon,1e-9);close(p.lat,rimReturn.lat,1e-9);
+  assert.equal(p.grid.epsg,6339);
+  for(const invalid of ["=SUM(1)","-name","@fn","+cmd",'bad"field']){
+    assert.throws(()=>read(input.replace("Rim",invalid)),/Row 2/);
+  }
+  for(const text of ["Rim,6339,0,562499,5115502,100,NAVD88,GEOID12B","Rim,6339,2010,562499,5115502,,NAVD88,GEOID12B",
+                     "Rim,6339,2010,562499,5115502,100,NAVD88,", "Rim,6339,2010,562499,5115502,100,NAVD88,other", "missing"]){
+    assert.throws(()=>read(input+text),/Row 3/);
+  }
+  assert.throws(()=>read(template(points).replace("6319","4326")),/Row 2/);
+  assert.throws(()=>read(template(points).replace("name","model")),/unique columns/);
+  assert.throws(()=>read(template([])),/No observations/);
+  assert.throws(()=>read(template(Array(5001).fill(monuments[0]))),/5,000/);
 });

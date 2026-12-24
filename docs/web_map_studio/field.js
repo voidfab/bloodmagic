@@ -34,7 +34,7 @@ const captions = {
   infrared:"Near-infrared reflectance. Brighter areas return more light in band 8.",
 };
 
-function download(filename,data,type) {
+export function download(filename,data,type) {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(data instanceof Blob ? data : new Blob([data],{type}));
   a.download=filename;
@@ -618,6 +618,7 @@ export class FieldSurvey {
       this.invalidate();
     };
     $("export-btn").onclick=()=>{
+      if(this.control?.active){this.control.exportDialog();return;}
       const cloud=this.mode===5;
       visible("download-points",this.points.count>0);
       visible("download-view",!cloud);visible("download-dem",!cloud && !this.photoOnly);

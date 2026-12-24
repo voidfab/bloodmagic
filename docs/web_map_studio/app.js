@@ -1,3 +1,4 @@
+import {SurveyControl} from "./control.js";
 import {FieldSurvey} from "./field.js";
 (() => {
   "use strict";
@@ -65,9 +66,9 @@ import {FieldSurvey} from "./field.js";
   };
 
   let wasm = null;
-  let survey = null;
+  let survey = null, control = null;
   function fieldActive() {
-    return state.mode === 5 || (state.mode <= 2 && $("scene").value !== "island");
+    return state.mode === 6 || state.mode === 5 || (state.mode <= 2 && $("scene").value !== "island");
   }
   let memory = null;
   let gridSize = 96;
@@ -77,7 +78,7 @@ import {FieldSurvey} from "./field.js";
   let exportCount = 0;
 
   const state = {
-    mode: StudioUI.initialMode(6),
+    mode: StudioUI.initialMode(7),
     seed: 1337,
     sunAz: 315,
     sunEl: 42,
@@ -162,12 +163,16 @@ import {FieldSurvey} from "./field.js";
       b.classList.toggle("active", Number(b.dataset.band) === state.satBand);
     });
 
-    const field=fieldActive();
+    const field=fieldActive(),reference=state.mode===6,mapping=field&&!reference;
     $("simulation").hidden=field;
-    $("field").hidden=$("field-footer").hidden=$("export-btn").hidden=!field;
+    $("field").hidden=$("field-footer").hidden=!mapping;
+    $("control").hidden=$("control-footer").hidden=!reference;
+    $("export-btn").hidden=!field;
     $("scene").hidden=state.mode>2;
     $("bdg-wasm").parentElement.classList.toggle("hidden",field);
-    if(survey && (survey.active!==field || survey.mode!==state.mode || (field && state.mode!==5 && survey.sources.current!==survey.sources.selected)))survey.show(field,state.mode);
+    if(survey && (survey.active!==mapping || (mapping && (survey.mode!==state.mode ||
+      (state.mode!==5 && survey.sources.current!==survey.sources.selected)))))survey.show(mapping,state.mode);
+    if(control && control.active!==reference)control.show(reference);
     if(field)return;
     resize();
     const isSun = state.mode <= 3;
@@ -768,6 +773,7 @@ import {FieldSurvey} from "./field.js";
     });
 
     $("btn-reset").addEventListener("click", () => {
+      if (state.mode===6) { control?.reset(); return; }
       if (fieldActive()) { survey?.reset(); return; }
       Object.assign(state, {
         sunAz: 315, sunEl: 42, contourStep: 0.06, showContours: 1,
@@ -925,7 +931,7 @@ import {FieldSurvey} from "./field.js";
 
     window.addEventListener("keydown", (e) => {
       if (e.metaKey || e.altKey || e.ctrlKey || e.target.matches("input,select,textarea") || document.querySelector("dialog[open]"))return;
-      if (e.key >= "1" && e.key <= "6") {
+      if (e.key >= "1" && e.key <= "7") {
         document.querySelector('.mode-btn[data-mode="' + (Number(e.key)-1) + '"]').click();
       } else if (e.key === "r" || e.key === "R") {
         $("btn-reset").click();
@@ -961,6 +967,7 @@ import {FieldSurvey} from "./field.js";
         state.dirty=true;
         updateUI();
       });
+      control=new SurveyControl(survey);
       $("scene").disabled=false;
       const scene=new URLSearchParams(location.search).get("scene");
       if(state.mode<=2 && scene==="rim"){
@@ -992,7 +999,7 @@ import {FieldSurvey} from "./field.js";
     }
   }
 
-  const MAP_MODES = ["topo", "normal", "satellite", "globe", "galaxy", "lidar"];
+  const MAP_MODES = ["topo", "normal", "satellite", "globe", "galaxy", "lidar", "control"];
   function bmSnapshot() {
     const controls = Array.from(document.querySelectorAll("button, input, select")).map((el, i) => ({
       ref: `@e${i + 1}`,
@@ -1009,11 +1016,11 @@ import {FieldSurvey} from "./field.js";
       route: MAP_MODES[state.mode] || String(state.mode),
       seed: state.seed,
       wasmLoaded: Boolean(wasm),
-      survey: fieldActive() ? survey?.snapshot() : null,
+      survey: state.mode===6 ? control?.snapshot() : fieldActive() ? survey?.snapshot() : null,
       telemetry: {
         land: ($("tel-land") && $("tel-land").textContent) || "",
         contours: ($("tel-contours") && $("tel-contours").textContent) || "",
-        tile: fieldActive() ? $("tile-detail").textContent : $("tel-zxy").textContent,
+        tile: state.mode===6 ? $("control-key").textContent : fieldActive() ? $("tile-detail").textContent : $("tel-zxy").textContent,
         stars: ($("tel-stars") && $("tel-stars").textContent) || "",
         hops: ($("tel-hops") && $("tel-hops").textContent) || "",
       },
