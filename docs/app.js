@@ -668,6 +668,21 @@ step_studio(dt_ms);`
     code: `// web_xpbd_motion — zero-import physics + motion + RD
 set_mode(2); gs_brush(0.5, 0.5, 1);
 step_studio(dt_ms);`
+  },
+  {
+    cmdId: 21,
+    name: "Avatar & Voxel GI Studio",
+    primitive: "bm_voxel_gi + bm_avatar_director + bm_shader_graph + bm_driver_suite",
+    wasmSize: "21.9 KB",
+    wasmBytes: "22,446 B",
+    gpuMs: "0.67 ms",
+    wgslLines: "Voxel DDA + 52-Ch Gaze/Visemes + Shader Graph",
+    href: "./web_avatar_voxel/",
+    tagline: "Dark Aero 3D DDA voxel room w/ AO & lanterns, spring-damped gaze/emotion/viseme avatar, procedural shader graph sphere + WGSL & window.__bloodmagic.",
+    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.67 ms Metal",
+    code: `// web_avatar_voxel — zero-import voxel + avatar + shader
+set_mode(1); avatar_set_emotion(1);
+step_studio(dt_ms);`
   }
 ];
 

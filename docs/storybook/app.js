@@ -139,6 +139,10 @@
     { name: "bm_motion_machine", cat: "Layout & Chrome", pure: true, verify: true, wasmKb: null, studio: null, desc: "Rive-style interactive animation state machine: Bool/Number/Trigger, crossfades, 1D blend tree & snapshot_json().", code: "mm.fire_trigger(\"alert\")\nmm.step(dt_s)" },
     { name: "bm_spatial_audio", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Binaural 3D spatial audio: Woodworth ITD/ILD HRTF, distance rolloff, Doppler, 6-wall reflections & occlusion LPF.", code: "let hrtf = compute_hrtf(listener, src)\nmix_spatial_block(mut voice, inp, out_l, out_r)" },
     { name: "bm_reaction_fx", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "GPU Gray-Scott reaction-diffusion, CA & Voronoi growth: 6 presets, DarkAeroAbyssal palette & MSL_REACTION_LIB.", code: "step_gray_scott(mut grid, preset, dt)\nrender_palette_rgba8(grid, pal)" },
+    { name: "bm_voxel_gi", cat: "Blood-Native", pure: true, verify: true, wasmKb: 21.9, studio: "web_avatar_voxel", desc: "3D Amanatides-Woo DDA voxel raycaster, greedy quad mesher (3.71x reduction), 6-cone GI & MSL_VOXEL_GI_LIB.", code: "let hit = raycast_voxel_dda(chunk, ro, rd, 64)\nlet mesh = build_greedy_mesh(chunk)" },
+    { name: "bm_avatar_director", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "52-channel ARKit blendshape, viseme coarticulation, saccadic gaze solver & JSON expression director.", code: "let _ = director.apply_expression_json(msg)\ndirector.step(dt_s)" },
+    { name: "bm_shader_graph", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "Visual DAG PBR/VFX shader node-graph compiler over pkg/graph: cycle/type checks & deterministic WGSL/MSL.", code: "let msl = compile_msl(g)?\nlet wgsl = compile_wgsl(g)?" },
+    { name: "bm_driver_suite", cat: "Core", pure: true, verify: true, wasmKb: null, studio: null, desc: "AI-driven E2E scenario runner, flaky-hash detector, escaped JUnit XML/Markdown reports & MCP bundler.", code: "let rep = run_suite_with_hashes(suite, runs)\nlet xml = emit_junit_xml(rep)" },
 
     { name: "bm_font", cat: "Portability & FFI", pure: true, verify: false, wasmKb: null, studio: null, desc: "Zero-CoreText pure-Blood TrueType/WOFF2 loader, shaper, analytic Bezier R8 rasterizer and shelf atlas.", code: "let atlas = bm_font.FontAtlas.new(1024u32, 1024u32)\nlet _ = atlas.rasterize_glyph(gid, 16.0)" },
     { name: "bm_text_shaper", cat: "Portability & FFI", pure: true, verify: true, wasmKb: null, studio: null, desc: "UTF-8 grapheme cluster segmenter, UAX #14 line breaker, kerning/ligatures and LRU shelf glyph atlas.", code: "let lines = shaper.layout_text(text, max_w)\nlet g = atlas.lookup(key)" },
@@ -154,6 +158,7 @@
 
   const ALL_STUDIOS = [
     { slug: "web_agent_driver", title: "Agent Driver Studio", pkg: "bm_ui_driver", desc: "AI-native @eN control console, NDJSON protocol, MCP tools & Dark Aero studio." },
+    { slug: "web_avatar_voxel", title: "Avatar & Voxel GI Studio", pkg: "bm_voxel_gi", desc: "Dark Aero 3D DDA voxel room, gaze/viseme avatar, shader graph sphere & window.__bloodmagic." },
     { slug: "web_canvas_pro", title: "Canvas Pro", pkg: "bm_canvas_pro", desc: "Infinite pan/zoom spatial canvas with SIMD frustum culling." },
     { slug: "web_chart_studio", title: "Chart Studio", pkg: "bm_charts", desc: "4-pane EMA splines, OHLCV candles, bars and heatmap." },
     { slug: "web_cinema_studio", title: "Cinema Studio", pkg: "bm_cinema_core", desc: "5-shot PBR/wireframe cinema rig, BeatGrid, SRT, Cornell path tracer & OKLCH audit." },
