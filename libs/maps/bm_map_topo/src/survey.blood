@@ -1,0 +1,154 @@
+namespace bm_map_topo
+
+/// Lossless RGB terrain formats. PMTiles v3 identifies PNG, so the vertical
+/// encoding must come from the tileset metadata or be supplied by the caller.
+@derive(Copy, Eq, Show)
+pub enum ElevationEncoding {
+    Terrarium
+    TerrainRgb
+}
+
+pub fn ElevationEncoding.metres(format: ElevationEncoding, r: u8, g: u8, b: u8) -> f64 {
+    let rg = 256.0 * r.to_f64() + g.to_f64()
+    match format {
+        .Terrarium => rg + b.to_f64() / 256.0 - 32768.0
+        .TerrainRgb => (rg * 256.0 + b.to_f64()) * 0.1 - 10000.0
+    }
+}
+
+/// Straight RGBA bytes, top to bottom, without colour-space conversion.
+/// Transparent samples become NaN, so a missing tile is never sea level.
+pub fn ElevationEncoding.decode_rgba(format: ElevationEncoding, rgba: [u8]) -> Option<Vec<f32>> {
+    if rgba.len() % 4u64 != 0u64 { return .None }
+    let out = Vec.with_capacity<f32>(rgba.len() / 4u64)
+    for i in 0u64..(rgba.len()/4u64) {
+        let j = i * 4u64
+        out.push(if rgba[j+3u64] == 0u8 {
+            std.f32.from_bits(0x7fc00000u32)
+        } else {
+            format.metres(rgba[j], rgba[j+1u64], rgba[j+2u64]).to_f32()
+        })
+    }
+    .Some(out)
+}
+
+/// Gradient in true east and north, independent of the orientation,
+/// skew or spacing of the input survey grid. Aspect is the *downslope*
+/// azimuth clockwise from north. A flat surface has no aspect.
+@derive(Copy, Show)
+pub struct TerrainGradient {
+    pub dz_east: f64
+    pub dz_north: f64
+    pub slope_deg: f64
+    pub aspect_deg: Option<f64>
+}
+
+/// Compute a Horn 3x3 gradient at the middle of a row-major stencil.
+/// Elevation and the basis are in metres. No visual exaggeration is used.
+pub fn terrain_gradient(z: [f64], basis: bm_geo.CellBasis) -> Option<TerrainGradient> {
+    if z.len() != 9u64 { return .None }
+    for value in z { if !std.f64.is_finite(value) { return .None } }
+    let a = basis.column
+    let b = basis.row
+    let det = a.x*b.y - a.y*b.x
+    let scale = std.f64.hypot(a.x,a.y) * std.f64.hypot(b.x,b.y)
+    if !std.f64.is_finite(det) || std.f64.abs(det) <= scale * 1.0e-12 { return .None }
+    let col = (z[2u64]-z[0u64] + z[8u64]-z[6u64] + 2.0*(z[5u64]-z[3u64])) / 8.0
+    let row = (z[6u64]-z[0u64] + z[8u64]-z[2u64] + 2.0*(z[7u64]-z[1u64])) / 8.0
+    // Solve the transpose of the pixel basis for the physical gradient.
+    let east = (col*b.y - row*a.y) / det
+    let north = (row*a.x - col*b.x) / det
+    let grade = std.f64.hypot(east, north)
+    if !std.f64.is_finite(grade) { return .None }
+    let deg = 57.29577951308232f64
+    let azimuth = std.f64.atan2(-east, -north) * deg
+    let aspect: Option<f64> = if grade == 0.0 { .None }
+        else if azimuth < 0.0 { .Some(azimuth + 360.0) } else { .Some(azimuth) }
+    .Some(TerrainGradient {
+        dz_east: east, dz_north: north
+        slope_deg: std.f64.atan2(grade, 1.0) * deg
+        aspect_deg: aspect
+    })
+}
+
+/// A measured raster. Heights are in metres, relative to the input
+/// vertical datum. This operation does not perform a geoid conversion.
+@derive(Copy, Show)
+pub struct SurveyGrid {
+    pub raster: bm_geo.RasterRef
+    pub nodata: Option<f32> = .None
+}
+
+pub fn SurveyGrid.height_at(s: SurveyGrid, values: [f32], p: bm_geo.LonLat) -> Option<f64> {
+    let .Some(xy) = s.raster.locate(p) else { return .None }
+    s.raster.observation(values, xy, s.nodata)
+}
+
+pub fn SurveyGrid.gradient(s: SurveyGrid, values: [f32], p: bm_geo.LonLat) -> Option<TerrainGradient> {
+    let .Some(xy) = s.raster.locate(p) else { return .None }
+    let .Some(basis) = s.raster.ground_basis(xy) else { return .None }
+    let z: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0u64..9u64 {
+        let at = bm_geo.XY { x: xy.x + (i % 3u64).to_f64() - 1.0, y: xy.y + (i / 3u64).to_f64() - 1.0 }
+        let .Some(h) = s.raster.observation(values, at, s.nodata) else { return .None }
+        z[i] = h
+    }
+    terrain_gradient(z, basis)
+}
+
+@derive(Copy, Show)
+pub struct ProfilePoint {
+    pub position: bm_geo.LonLat
+    pub distance_m: f64
+    pub elevation_m: Option<f64>
+}
+
+pub struct ElevationProfile {
+    pub samples: Vec<ProfilePoint>
+    pub length_m: f64
+    pub missing: u64
+    pub ascent_m: Option<f64>
+    pub descent_m: Option<f64>
+}
+
+/// Follow a straight line in the raster's CRS. Both endpoints are included.
+/// Distances are horizontal along the WGS 84 ellipsoid, integrated in
+/// short steps. Ascent and descent are unknown if the line crosses a hole.
+pub fn SurveyGrid.transect(s: SurveyGrid, values: [f32], a: bm_geo.LonLat, b: bm_geo.LonLat,
+    intervals: u32) -> Option<ElevationProfile>
+{
+    let r = s.raster
+    if intervals == 0u32 || intervals > 1000000u32 { return .None }
+    if values.len() != r.width.to_u64() * r.height.to_u64() { return .None }
+    let .Some(start) = r.locate(a) else { return .None }
+    let .Some(end) = r.locate(b) else { return .None }
+    let samples = Vec.with_capacity<ProfilePoint>(intervals.to_u64()+1u64)
+    let distance_m = 0.0f64
+    let ascent = 0.0f64
+    let descent = 0.0f64
+    let missing = 0u64
+    let prev = a
+    let last: Option<f64> = .None
+    for i in 0u64..(intervals.to_u64()+1u64) {
+        let t = i.to_f64() / intervals.to_f64()
+        let x = start.x + (end.x-start.x)*t
+        let y = start.y + (end.y-start.y)*t
+        let .Some(position) = r.crs.unproject(r.transform.world(x,y)) else { return .None }
+        let .Some(step) = prev.ground_step(position) else { return .None }
+        if i != 0u64 { distance_m += std.f64.hypot(step.x,step.y) }
+        let elevation_m = r.observation(values, bm_geo.XY { x, y }, s.nodata)
+        if elevation_m is .Some(z) {
+            if last is .Some(h) {
+                if z > h { ascent += z-h } else { descent += h-z }
+            }
+        } else { missing += 1u64 }
+        samples.push(ProfilePoint { position, distance_m, elevation_m })
+        prev = position
+        last = elevation_m
+    }
+    .Some(ElevationProfile {
+        samples, length_m: distance_m, missing
+        ascent_m: if missing == 0u64 { .Some(ascent) } else { .None }
+        descent_m: if missing == 0u64 { .Some(descent) } else { .None }
+    })
+}
