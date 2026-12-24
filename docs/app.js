@@ -743,6 +743,21 @@ lut_set_preset(1);`
     code: `// web_atmos_cmd — zero-import sky + decals + cmd + undo
 sky_set_preset(0); cmd_eval_query();
 dag_fork();`
+  },
+  {
+    cmdId: 26,
+    name: "Cine & LOD Studio",
+    primitive: "bm_camera_rig + bm_lod_mesh + bm_color_harmony + bm_task_graph",
+    wasmSize: "24.0 KB",
+    wasmBytes: "24,627 B",
+    gpuMs: "1.15 ms",
+    wgslLines: "Camera Rail + LOD Geomorph + OKLCH/CVD + DAG Gantt",
+    href: "./web_cine_lod/",
+    tagline: "Dark Aero Catmull-Rom camera rail & trauma shake, LOD hysteresis/geomorph ladder, OKLCH harmony + WCAG/CVD lab & DAG task critical-path Gantt.",
+    guarantees: "caps: [] · 0 WASM imports · 31 exports · 1.15 ms Metal",
+    code: `// web_cine_lod — zero-import camera + LOD + OKLCH + Gantt
+cam_add_trauma(0.45); lod_set_dist(21.5);
+color_set_scheme(1);`
   }
 ];
 
