@@ -1,0 +1,1252 @@
+namespace bm_tensor_ops
+
+/// Default hard upper bound on element count for bounded dense tensors (1,048,576 elements).
+pub const DEFAULT_MAX_ELEMENTS: u64 = 1048576u64
+/// Default square tile edge length used by `matmul`.
+pub const DEFAULT_MATMUL_TILE: u64 = 16u64
+/// Default rotary positional embedding frequency base (10,000).
+pub const DEFAULT_ROPE_BASE: f32 = 10000.0f32
+
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const SQRT_2_OVER_PI: f64 = 0.7978845608028654f64
+priv const GELU_COEFF: f64 = 0.044715f64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_LOWER_E: u8 = 101u8
+
+/// Error returned by bounded tensor construction, validation, and kernel operations.
+@derive(Copy, Eq, Show)
+pub enum TensorError {
+    ZeroDimension,
+    InvalidRank,
+    ShapeMismatch,
+    LengthMismatch,
+    MaxElementsExceeded,
+    ElementCountOverflow,
+    NonFiniteInput,
+    InvalidStride,
+    InvalidPadding,
+    InvalidParameter,
+    InvalidQuantization,
+    IndexOutOfBounds,
+    DimensionNotEven,
+}
+
+/// Returns a stable lowercase string identifier for `err`.
+pub fn TensorError.as_str(err: TensorError) -> str {
+    match err {
+        .ZeroDimension => "zero_dimension",
+        .InvalidRank => "invalid_rank",
+        .ShapeMismatch => "shape_mismatch",
+        .LengthMismatch => "length_mismatch",
+        .MaxElementsExceeded => "max_elements_exceeded",
+        .ElementCountOverflow => "element_count_overflow",
+        .NonFiniteInput => "non_finite_input",
+        .InvalidStride => "invalid_stride",
+        .InvalidPadding => "invalid_padding",
+        .InvalidParameter => "invalid_parameter",
+        .InvalidQuantization => "invalid_quantization",
+        .IndexOutOfBounds => "index_out_of_bounds",
+        .DimensionNotEven => "dimension_not_even",
+    }
+}
+
+/// Dense row-major tensor shape supporting ranks 1, 2, and 3.
+@derive(Copy, Eq)
+pub struct Shape {
+    pub rank: u8,
+    pub d0: u64,
+    pub d1: u64,
+    pub d2: u64,
+}
+
+priv fn checked_mul_u64(a: u64, b: u64) -> Result<u64, TensorError> {
+    if a == 0u64 || b == 0u64 {
+        return .Ok(0u64)
+    }
+    if a > MAX_U64 / b {
+        return .Err(.ElementCountOverflow)
+    }
+    .Ok(a * b)
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> Result<u64, TensorError> {
+    if a > MAX_U64 - b {
+        return .Err(.ElementCountOverflow)
+    }
+    .Ok(a + b)
+}
+
+priv fn validate_shape(s: Shape, max_elements: u64) -> Result<u64, TensorError> {
+    if max_elements == 0u64 {
+        return .Err(.MaxElementsExceeded)
+    }
+    let count = if s.rank == 1u8 {
+        if s.d0 == 0u64 {
+            return .Err(.ZeroDimension)
+        }
+        if s.d1 != 1u64 || s.d2 != 1u64 {
+            return .Err(.InvalidRank)
+        }
+        s.d0
+    } else if s.rank == 2u8 {
+        if s.d0 == 0u64 || s.d1 == 0u64 {
+            return .Err(.ZeroDimension)
+        }
+        if s.d2 != 1u64 {
+            return .Err(.InvalidRank)
+        }
+        checked_mul_u64(s.d0, s.d1)?
+    } else if s.rank == 3u8 {
+        if s.d0 == 0u64 || s.d1 == 0u64 || s.d2 == 0u64 {
+            return .Err(.ZeroDimension)
+        }
+        let d01 = checked_mul_u64(s.d0, s.d1)?
+        checked_mul_u64(d01, s.d2)?
+    } else {
+        return .Err(.InvalidRank)
+    }
+    if count > max_elements {
+        return .Err(.MaxElementsExceeded)
+    }
+    .Ok(count)
+}
+
+/// Constructs a validated rank-1 shape `[n]`.
+pub fn Shape.rank1(n: u64) -> Result<Shape, TensorError> {
+    let s = Shape { rank: 1u8, d0: n, d1: 1u64, d2: 1u64 }
+    let _ = validate_shape(s, DEFAULT_MAX_ELEMENTS)?
+    .Ok(s)
+}
+
+/// Constructs a validated rank-2 shape `[rows, cols]`.
+pub fn Shape.rank2(rows: u64, cols: u64) -> Result<Shape, TensorError> {
+    let s = Shape { rank: 2u8, d0: rows, d1: cols, d2: 1u64 }
+    let _ = validate_shape(s, DEFAULT_MAX_ELEMENTS)?
+    .Ok(s)
+}
+
+/// Constructs a validated rank-3 shape `[d0, d1, d2]`.
+pub fn Shape.rank3(d0: u64, d1: u64, d2: u64) -> Result<Shape, TensorError> {
+    let s = Shape { rank: 3u8, d0: d0, d1: d1, d2: d2 }
+    let _ = validate_shape(s, DEFAULT_MAX_ELEMENTS)?
+    .Ok(s)
+}
+
+/// Returns the checked total element count of `s`.
+pub fn Shape.numel(s: Shape) -> Result<u64, TensorError> {
+    validate_shape(s, MAX_U64)
+}
+
+/// Returns `true` when `a` and `b` have identical rank and extents.
+pub fn Shape.matches(a: Shape, b: Shape) -> bool {
+    a.rank == b.rank && a.d0 == b.d0 && a.d1 == b.d1 && a.d2 == b.d2
+}
+
+priv fn shape_last_dim(s: Shape) -> u64 {
+    if s.rank == 1u8 {
+        s.d0
+    } else if s.rank == 2u8 {
+        s.d1
+    } else {
+        s.d2
+    }
+}
+
+priv fn shape_outer_rows(s: Shape) -> u64 {
+    if s.rank == 1u8 {
+        1u64
+    } else if s.rank == 2u8 {
+        s.d0
+    } else {
+        s.d0 * s.d1
+    }
+}
+
+priv fn push_u64_dec(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u64(v)
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(B_MINUS)
+        let mag = (0i64 - v).to_u64()
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let last_nonzero = 0u64
+    let tmp = frac
+    for idx in 0u64..places {
+        if (tmp % 10u64) != 0u64 {
+            last_nonzero = places - idx
+            break
+        }
+        tmp /= 10u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+}
+
+priv fn push_f64_fmt(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax == 0.0f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    if ax >= 1.0e9f64 || ax < 1.0e-6f64 {
+        let exp = 0i64
+        let mant = ax
+        while mant >= 10.0f64 && exp < 310i64 {
+            mant /= 10.0f64
+            exp += 1i64
+        }
+        while mant < 1.0f64 && exp > -325i64 {
+            mant *= 10.0f64
+            exp -= 1i64
+        }
+        let scaled = std.f64.round(mant * 1.0e6f64).to_u64()
+        let whole = scaled / 1000000u64
+        let frac = scaled % 1000000u64
+        if whole >= 10u64 {
+            whole = 1u64
+            frac = 0u64
+            exp += 1i64
+        }
+        out.push_u64(whole)
+        push_fixed_digits(mut out, frac, 6u64)
+        out.push_byte(B_LOWER_E)
+        push_i64_dec(mut out, exp)
+        return
+    }
+    let scaled = std.f64.round(ax * 1.0e6f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    push_fixed_digits(mut out, frac, 6u64)
+}
+
+priv fn push_f32_fmt(mut out: std.bytes.Bytes, v: f32) {
+    push_f64_fmt(mut out, v.to_f64())
+}
+
+priv fn push_shape_json(mut out: std.bytes.Bytes, s: Shape) {
+    out.push_str("[")
+    push_u64_dec(mut out, s.d0)
+    if s.rank >= 2u8 {
+        out.push_str(",")
+        push_u64_dec(mut out, s.d1)
+    }
+    if s.rank >= 3u8 {
+        out.push_str(",")
+        push_u64_dec(mut out, s.d2)
+    }
+    out.push_str("]")
+}
+
+priv fn bytes_to_str_safe(out: std.bytes.Bytes) -> str {
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+/// Serializes `s` as a deterministic JSON array of dimensions.
+pub fn Shape.snapshot_json(s: Shape) -> str {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    push_shape_json(mut out, s)
+    bytes_to_str_safe(out)
+}
+
+priv fn require_finite_f32(v: f32) -> Result<f32, TensorError> {
+    if !std.f32.is_finite(v) {
+        return .Err(.NonFiniteInput)
+    }
+    .Ok(v)
+}
+
+priv fn require_finite_from_f64(v: f64) -> Result<f32, TensorError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFiniteInput)
+    }
+    let out = v.to_f32()
+    if !std.f32.is_finite(out) {
+        return .Err(.NonFiniteInput)
+    }
+    .Ok(out)
+}
+
+priv fn check_all_finite(data: Vec<f32>) -> Result<(), TensorError> {
+    for i in 0u64..data.len() {
+        if !std.f32.is_finite(data[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    .Ok(())
+}
+
+priv fn tanh_f64(z: f64) -> f64 {
+    if z >= 20.0f64 {
+        return 1.0f64
+    }
+    if z <= -20.0f64 {
+        return -1.0f64
+    }
+    let e = std.f64.exp(-2.0f64 * std.f64.abs(z))
+    let t = (1.0f64 - e) / (1.0f64 + e)
+    if z < 0.0f64 { 0.0f64 - t } else { t }
+}
+
+priv fn silu_f64(x: f64) -> f64 {
+    if x >= 0.0f64 {
+        x / (1.0f64 + std.f64.exp(0.0f64 - x))
+    } else {
+        let ex = std.f64.exp(x)
+        (x * ex) / (1.0f64 + ex)
+    }
+}
+
+priv fn round_clamp_i8(x: f64) -> i8 {
+    if !std.f64.is_finite(x) {
+        return 0i8
+    }
+    let clamped = if x > 127.0f64 {
+        127.0f64
+    } else if x < -127.0f64 {
+        -127.0f64
+    } else {
+        std.f64.round(x)
+    }
+    if clamped < 0.0f64 {
+        let mag = (0.0f64 - clamped).to_u64()
+        let v = 0i64 - mag.to_i64()
+        v.to_i8()
+    } else {
+        clamped.to_u64().to_i8()
+    }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a <= b { a } else { b }
+}
+
+priv fn vec_zeros_f32(n: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _i in 0u64..n {
+        out.push(0.0f32)
+    }
+    out
+}
+
+/// Summary statistics for a finite `TensorF32`.
+@derive(Copy)
+pub struct TensorStats {
+    pub shape: Shape,
+    pub count: u64,
+    pub min: f32,
+    pub max: f32,
+    pub mean: f32,
+    pub l2_norm: f32,
+}
+
+/// Serializes `st` into a deterministic single-line JSON object.
+pub fn TensorStats.snapshot_json(st: TensorStats) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("{\"shape\":")
+    push_shape_json(mut out, st.shape)
+    out.push_str(",\"count\":")
+    push_u64_dec(mut out, st.count)
+    out.push_str(",\"min\":")
+    push_f32_fmt(mut out, st.min)
+    out.push_str(",\"max\":")
+    push_f32_fmt(mut out, st.max)
+    out.push_str(",\"mean\":")
+    push_f32_fmt(mut out, st.mean)
+    out.push_str(",\"l2_norm\":")
+    push_f32_fmt(mut out, st.l2_norm)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+/// Bounded dense row-major `f32` tensor (ranks 1, 2, or 3).
+pub struct TensorF32 {
+    pub shape: Shape,
+    pub data: Vec<f32>,
+}
+
+priv fn validate_tensor_f32(t: TensorF32, max_elements: u64) -> Result<u64, TensorError> {
+    let count = validate_shape(t.shape, max_elements)?
+    if t.data.len() != count {
+        return .Err(.LengthMismatch)
+    }
+    check_all_finite(t.data)?
+    .Ok(count)
+}
+
+/// Constructs a validated `TensorF32` bounded by `max_elements`.
+pub fn TensorF32.from_vec_bounded(
+    shape: Shape,
+    data: Vec<f32>,
+    max_elements: u64,
+) -> Result<TensorF32, TensorError> {
+    let count = validate_shape(shape, max_elements)?
+    if data.len() != count {
+        return .Err(.LengthMismatch)
+    }
+    let out: Vec<f32> = []
+    for i in 0u64..count {
+        let v = data[i]
+        if !std.f32.is_finite(v) {
+            return .Err(.NonFiniteInput)
+        }
+        out.push(v)
+    }
+    .Ok(TensorF32 { shape: shape, data: out })
+}
+
+/// Constructs a validated `TensorF32` bounded by `DEFAULT_MAX_ELEMENTS`.
+pub fn TensorF32.from_vec(shape: Shape, data: Vec<f32>) -> Result<TensorF32, TensorError> {
+    TensorF32.from_vec_bounded(shape, data, DEFAULT_MAX_ELEMENTS)
+}
+
+/// Allocates a zero-initialized `TensorF32` bounded by `max_elements`.
+pub fn TensorF32.zeros_bounded(shape: Shape, max_elements: u64) -> Result<TensorF32, TensorError> {
+    let count = validate_shape(shape, max_elements)?
+    .Ok(TensorF32 { shape: shape, data: vec_zeros_f32(count) })
+}
+
+/// Allocates a zero-initialized `TensorF32` bounded by `DEFAULT_MAX_ELEMENTS`.
+pub fn TensorF32.zeros(shape: Shape) -> Result<TensorF32, TensorError> {
+    TensorF32.zeros_bounded(shape, DEFAULT_MAX_ELEMENTS)
+}
+
+/// Allocates a `TensorF32` filled with finite `value`, bounded by `DEFAULT_MAX_ELEMENTS`.
+pub fn TensorF32.filled(shape: Shape, value: f32) -> Result<TensorF32, TensorError> {
+    let count = validate_shape(shape, DEFAULT_MAX_ELEMENTS)?
+    let v = require_finite_f32(value)?
+    let data: Vec<f32> = []
+    for _i in 0u64..count {
+        data.push(v)
+    }
+    .Ok(TensorF32 { shape: shape, data: data })
+}
+
+/// Returns the number of stored elements in `t`.
+pub fn TensorF32.numel(t: TensorF32) -> u64 {
+    t.data.len()
+}
+
+/// Reads element `[i]` from a rank-1 tensor.
+pub fn TensorF32.get_1d(t: TensorF32, i: u64) -> Result<f32, TensorError> {
+    let _ = validate_tensor_f32(t, DEFAULT_MAX_ELEMENTS)?
+    if t.shape.rank != 1u8 {
+        return .Err(.InvalidRank)
+    }
+    if i >= t.shape.d0 {
+        return .Err(.IndexOutOfBounds)
+    }
+    .Ok(t.data[i])
+}
+
+/// Reads element `[r, c]` from a rank-2 row-major tensor.
+pub fn TensorF32.get_2d(t: TensorF32, r: u64, c: u64) -> Result<f32, TensorError> {
+    let _ = validate_tensor_f32(t, DEFAULT_MAX_ELEMENTS)?
+    if t.shape.rank != 2u8 {
+        return .Err(.InvalidRank)
+    }
+    if r >= t.shape.d0 || c >= t.shape.d1 {
+        return .Err(.IndexOutOfBounds)
+    }
+    .Ok(t.data[r * t.shape.d1 + c])
+}
+
+/// Reads element `[i0, i1, i2]` from a rank-3 row-major tensor.
+pub fn TensorF32.get_3d(t: TensorF32, i0: u64, i1: u64, i2: u64) -> Result<f32, TensorError> {
+    let _ = validate_tensor_f32(t, DEFAULT_MAX_ELEMENTS)?
+    if t.shape.rank != 3u8 {
+        return .Err(.InvalidRank)
+    }
+    if i0 >= t.shape.d0 || i1 >= t.shape.d1 || i2 >= t.shape.d2 {
+        return .Err(.IndexOutOfBounds)
+    }
+    let idx = (i0 * t.shape.d1 + i1) * t.shape.d2 + i2
+    .Ok(t.data[idx])
+}
+
+/// Computes summary statistics (shape, min, max, mean, l2_norm) using `f64` accumulators.
+pub fn TensorF32.stats(t: TensorF32) -> Result<TensorStats, TensorError> {
+    let count = validate_tensor_f32(t, DEFAULT_MAX_ELEMENTS)?
+    let min_v = t.data[0u64]
+    let max_v = t.data[0u64]
+    let sum = 0.0f64
+    let sum_sq = 0.0f64
+    for i in 0u64..count {
+        let v = t.data[i]
+        if v < min_v {
+            min_v = v
+        }
+        if v > max_v {
+            max_v = v
+        }
+        let vf = v.to_f64()
+        sum += vf
+        sum_sq += vf * vf
+    }
+    let mean_v = require_finite_from_f64(sum / count.to_f64())?
+    let l2_v = require_finite_from_f64(std.f64.sqrt(sum_sq))?
+    .Ok(TensorStats {
+        shape: t.shape,
+        count: count,
+        min: min_v,
+        max: max_v,
+        mean: mean_v,
+        l2_norm: l2_v,
+    })
+}
+
+/// Serializes `t`'s summary statistics into a deterministic single-line JSON snapshot.
+pub fn TensorF32.snapshot_json(t: TensorF32) -> str {
+    match t.stats() {
+        .Ok(st) => st.snapshot_json(),
+        .Err(err) => {
+            let out = std.bytes.Bytes.with_capacity(96u64)
+            out.push_str("{\"error\":\"")
+            out.push_str(err.as_str())
+            out.push_str("\",\"shape\":")
+            push_shape_json(mut out, t.shape)
+            out.push_str("}")
+            bytes_to_str_safe(out)
+        }
+    }
+}
+
+/// Symmetric signed 8-bit quantization granularity.
+@derive(Copy, Eq)
+pub enum QuantMode {
+    PerTensor,
+    PerRow,
+}
+
+/// Returns a stable lowercase string identifier for `mode`.
+pub fn QuantMode.as_str(mode: QuantMode) -> str {
+    match mode {
+        .PerTensor => "per_tensor",
+        .PerRow => "per_row",
+    }
+}
+
+/// Symmetric `i8` quantized tensor with positive finite per-tensor or per-row scales.
+pub struct QuantTensorI8 {
+    pub shape: Shape,
+    pub mode: QuantMode,
+    pub data: Vec<i8>,
+    pub scales: Vec<f32>,
+}
+
+priv fn validate_quant_i8(qt: QuantTensorI8, max_elements: u64) -> Result<u64, TensorError> {
+    let count = validate_shape(qt.shape, max_elements)?
+    if qt.data.len() != count {
+        return .Err(.LengthMismatch)
+    }
+    let expected_scales = match qt.mode {
+        .PerTensor => 1u64,
+        .PerRow => shape_outer_rows(qt.shape),
+    }
+    if qt.scales.len() != expected_scales {
+        return .Err(.InvalidQuantization)
+    }
+    for i in 0u64..qt.scales.len() {
+        let s = qt.scales[i]
+        if !std.f32.is_finite(s) || s <= 0.0f32 {
+            return .Err(.InvalidQuantization)
+        }
+    }
+    .Ok(count)
+}
+
+priv fn quant_row_scale(qt: QuantTensorI8, row: u64) -> f64 {
+    match qt.mode {
+        .PerTensor => qt.scales[0u64].to_f64(),
+        .PerRow => qt.scales[row].to_f64(),
+    }
+}
+
+/// Serializes `qt` metadata and quantization summary into a deterministic JSON snapshot.
+pub fn QuantTensorI8.snapshot_json(qt: QuantTensorI8) -> str {
+    match validate_quant_i8(qt, DEFAULT_MAX_ELEMENTS) {
+        .Err(err) => {
+            let out = std.bytes.Bytes.with_capacity(96u64)
+            out.push_str("{\"error\":\"")
+            out.push_str(err.as_str())
+            out.push_str("\",\"shape\":")
+            push_shape_json(mut out, qt.shape)
+            out.push_str("}")
+            bytes_to_str_safe(out)
+        }
+        .Ok(count) => {
+            let min_s = qt.scales[0u64]
+            let max_s = qt.scales[0u64]
+            for i in 1u64..qt.scales.len() {
+                let s = qt.scales[i]
+                if s < min_s {
+                    min_s = s
+                }
+                if s > max_s {
+                    max_s = s
+                }
+            }
+            let min_q = qt.data[0u64].to_i64()
+            let max_q = qt.data[0u64].to_i64()
+            for i in 1u64..count {
+                let q = qt.data[i].to_i64()
+                if q < min_q {
+                    min_q = q
+                }
+                if q > max_q {
+                    max_q = q
+                }
+            }
+            let out = std.bytes.Bytes.with_capacity(192u64)
+            out.push_str("{\"shape\":")
+            push_shape_json(mut out, qt.shape)
+            out.push_str(",\"mode\":\"")
+            out.push_str(qt.mode.as_str())
+            out.push_str("\",\"count\":")
+            push_u64_dec(mut out, count)
+            out.push_str(",\"scale_count\":")
+            push_u64_dec(mut out, qt.scales.len())
+            out.push_str(",\"min_scale\":")
+            push_f32_fmt(mut out, min_s)
+            out.push_str(",\"max_scale\":")
+            push_f32_fmt(mut out, max_s)
+            out.push_str(",\"min_q\":")
+            push_i64_dec(mut out, min_q)
+            out.push_str(",\"max_q\":")
+            push_i64_dec(mut out, max_q)
+            out.push_str("}")
+            bytes_to_str_safe(out)
+        }
+    }
+}
+
+/// Elementwise tensor addition `a + b` requiring matching shapes.
+pub fn add(a: TensorF32, b: TensorF32) -> Result<TensorF32, TensorError> {
+    let count = validate_tensor_f32(a, DEFAULT_MAX_ELEMENTS)?
+    let _ = validate_tensor_f32(b, DEFAULT_MAX_ELEMENTS)?
+    if !Shape.matches(a.shape, b.shape) {
+        return .Err(.ShapeMismatch)
+    }
+    let out: Vec<f32> = []
+    for i in 0u64..count {
+        let v = require_finite_f32(a.data[i] + b.data[i])?
+        out.push(v)
+    }
+    .Ok(TensorF32 { shape: a.shape, data: out })
+}
+
+/// Elementwise tensor multiplication `a * b` requiring matching shapes.
+pub fn mul(a: TensorF32, b: TensorF32) -> Result<TensorF32, TensorError> {
+    let count = validate_tensor_f32(a, DEFAULT_MAX_ELEMENTS)?
+    let _ = validate_tensor_f32(b, DEFAULT_MAX_ELEMENTS)?
+    if !Shape.matches(a.shape, b.shape) {
+        return .Err(.ShapeMismatch)
+    }
+    let out: Vec<f32> = []
+    for i in 0u64..count {
+        let v = require_finite_f32(a.data[i] * b.data[i])?
+        out.push(v)
+    }
+    .Ok(TensorF32 { shape: a.shape, data: out })
+}
+
+/// Scales every element of `t` by finite scalar `factor`.
+pub fn scale(t: TensorF32, factor: f32) -> Result<TensorF32, TensorError> {
+    let count = validate_tensor_f32(t, DEFAULT_MAX_ELEMENTS)?
+    let s = require_finite_f32(factor)?
+    let out: Vec<f32> = []
+    for i in 0u64..count {
+        let v = require_finite_f32(t.data[i] * s)?
+        out.push(v)
+    }
+    .Ok(TensorF32 { shape: t.shape, data: out })
+}
+
+/// Transposes a rank-2 tensor `[rows, cols]` to `[cols, rows]`.
+pub fn transpose_2d(t: TensorF32) -> Result<TensorF32, TensorError> {
+    let count = validate_tensor_f32(t, DEFAULT_MAX_ELEMENTS)?
+    if t.shape.rank != 2u8 {
+        return .Err(.InvalidRank)
+    }
+    let rows = t.shape.d0
+    let cols = t.shape.d1
+    let out = vec_zeros_f32(count)
+    for r in 0u64..rows {
+        let r_base = r * cols
+        for c in 0u64..cols {
+            out[c * rows + r] = t.data[r_base + c]
+        }
+    }
+    .Ok(TensorF32 {
+        shape: Shape { rank: 2u8, d0: cols, d1: rows, d2: 1u64 },
+        data: out,
+    })
+}
+
+priv fn validate_matmul_shapes(a: TensorF32, b: TensorF32) -> Result<Shape, TensorError> {
+    let _ = validate_tensor_f32(a, DEFAULT_MAX_ELEMENTS)?
+    let _ = validate_tensor_f32(b, DEFAULT_MAX_ELEMENTS)?
+    if a.shape.rank != 2u8 || b.shape.rank != 2u8 {
+        return .Err(.InvalidRank)
+    }
+    if a.shape.d1 != b.shape.d0 {
+        return .Err(.ShapeMismatch)
+    }
+    let out_shape = Shape { rank: 2u8, d0: a.shape.d0, d1: b.shape.d1, d2: 1u64 }
+    let _ = validate_shape(out_shape, DEFAULT_MAX_ELEMENTS)?
+    .Ok(out_shape)
+}
+
+/// Naive rank-2 matrix multiplication `a [m, k] @ b [k, n]` with `f64` accumulation.
+pub fn matmul_naive(a: TensorF32, b: TensorF32) -> Result<TensorF32, TensorError> {
+    let out_shape = validate_matmul_shapes(a, b)?
+    let m = a.shape.d0
+    let k = a.shape.d1
+    let n = b.shape.d1
+    let out: Vec<f32> = []
+    for i in 0u64..m {
+        let a_row = i * k
+        for j in 0u64..n {
+            let acc = 0.0f64
+            for p in 0u64..k {
+                acc += a.data[a_row + p].to_f64() * b.data[p * n + j].to_f64()
+            }
+            let v = require_finite_from_f64(acc)?
+            out.push(v)
+        }
+    }
+    .Ok(TensorF32 { shape: out_shape, data: out })
+}
+
+/// Cache-tiled rank-2 matrix multiplication `a [m, k] @ b [k, n]` with tile edge `tile`.
+pub fn matmul_tiled(a: TensorF32, b: TensorF32, tile: u64) -> Result<TensorF32, TensorError> {
+    let out_shape = validate_matmul_shapes(a, b)?
+    if tile == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    let m = a.shape.d0
+    let k = a.shape.d1
+    let n = b.shape.d1
+    let out_count = m * n
+    let acc: Vec<f64> = []
+    for _i in 0u64..out_count {
+        acc.push(0.0f64)
+    }
+    let ii = 0u64
+    while ii < m {
+        let i_end = min_u64(ii + tile, m)
+        let kk = 0u64
+        while kk < k {
+            let k_end = min_u64(kk + tile, k)
+            let jj = 0u64
+            while jj < n {
+                let j_end = min_u64(jj + tile, n)
+                for i in ii..i_end {
+                    let a_row = i * k
+                    let c_row = i * n
+                    for p in kk..k_end {
+                        let ap = a.data[a_row + p].to_f64()
+                        let b_row = p * n
+                        for j in jj..j_end {
+                            acc[c_row + j] = acc[c_row + j] + ap * b.data[b_row + j].to_f64()
+                        }
+                    }
+                }
+                jj += tile
+            }
+            kk += tile
+        }
+        ii += tile
+    }
+    let out: Vec<f32> = []
+    for idx in 0u64..out_count {
+        let v = require_finite_from_f64(acc[idx])?
+        out.push(v)
+    }
+    .Ok(TensorF32 { shape: out_shape, data: out })
+}
+
+/// Rank-2 matrix multiplication using the default tiled kernel (`DEFAULT_MATMUL_TILE`).
+pub fn matmul(a: TensorF32, b: TensorF32) -> Result<TensorF32, TensorError> {
+    matmul_tiled(a, b, DEFAULT_MATMUL_TILE)
+}
+
+/// Symmetric `i8` quantization supporting both `PerTensor` and `PerRow` scales.
+pub fn quantize_sym_i8(t: TensorF32, mode: QuantMode) -> Result<QuantTensorI8, TensorError> {
+    let count = validate_tensor_f32(t, DEFAULT_MAX_ELEMENTS)?
+    let rows = shape_outer_rows(t.shape)
+    let cols = shape_last_dim(t.shape)
+    let qdata: Vec<i8> = []
+    let scales: Vec<f32> = []
+    match mode {
+        .PerTensor => {
+            let max_abs = 0.0f64
+            for i in 0u64..count {
+                let ax = std.f64.abs(t.data[i].to_f64())
+                if ax > max_abs {
+                    max_abs = ax
+                }
+            }
+            let sc = if max_abs == 0.0f64 {
+                1.0f32
+            } else {
+                let raw = require_finite_from_f64(max_abs / 127.0f64)?
+                if raw <= 0.0f32 {
+                    return .Err(.InvalidQuantization)
+                }
+                raw
+            }
+            scales.push(sc)
+            let sc_f64 = sc.to_f64()
+            for i in 0u64..count {
+                qdata.push(round_clamp_i8(t.data[i].to_f64() / sc_f64))
+            }
+        }
+        .PerRow => {
+            for r in 0u64..rows {
+                let base = r * cols
+                let max_abs = 0.0f64
+                for c in 0u64..cols {
+                    let ax = std.f64.abs(t.data[base + c].to_f64())
+                    if ax > max_abs {
+                        max_abs = ax
+                    }
+                }
+                let sc = if max_abs == 0.0f64 {
+                    1.0f32
+                } else {
+                    let raw = require_finite_from_f64(max_abs / 127.0f64)?
+                    if raw <= 0.0f32 {
+                        return .Err(.InvalidQuantization)
+                    }
+                    raw
+                }
+                scales.push(sc)
+                let sc_f64 = sc.to_f64()
+                for c in 0u64..cols {
+                    qdata.push(round_clamp_i8(t.data[base + c].to_f64() / sc_f64))
+                }
+            }
+        }
+    }
+    .Ok(QuantTensorI8 {
+        shape: t.shape,
+        mode: mode,
+        data: qdata,
+        scales: scales,
+    })
+}
+
+/// Dequantizes a symmetric `QuantTensorI8` back to `TensorF32`.
+pub fn dequantize_sym_i8(qt: QuantTensorI8) -> Result<TensorF32, TensorError> {
+    let _ = validate_quant_i8(qt, DEFAULT_MAX_ELEMENTS)?
+    let rows = shape_outer_rows(qt.shape)
+    let cols = shape_last_dim(qt.shape)
+    let out: Vec<f32> = []
+    for r in 0u64..rows {
+        let base = r * cols
+        let sc = quant_row_scale(qt, r)
+        for c in 0u64..cols {
+            let v = require_finite_from_f64(qt.data[base + c].to_f64() * sc)?
+            out.push(v)
+        }
+    }
+    .Ok(TensorF32 { shape: qt.shape, data: out })
+}
+
+/// Dequant-accumulated matrix multiplication on two rank-2 `QuantTensorI8` operands.
+pub fn matmul_i8(a: QuantTensorI8, b: QuantTensorI8) -> Result<TensorF32, TensorError> {
+    let _ = validate_quant_i8(a, DEFAULT_MAX_ELEMENTS)?
+    let _ = validate_quant_i8(b, DEFAULT_MAX_ELEMENTS)?
+    if a.shape.rank != 2u8 || b.shape.rank != 2u8 {
+        return .Err(.InvalidRank)
+    }
+    if a.shape.d1 != b.shape.d0 {
+        return .Err(.ShapeMismatch)
+    }
+    let m = a.shape.d0
+    let k = a.shape.d1
+    let n = b.shape.d1
+    let out_shape = Shape { rank: 2u8, d0: m, d1: n, d2: 1u64 }
+    let _ = validate_shape(out_shape, DEFAULT_MAX_ELEMENTS)?
+    let out: Vec<f32> = []
+    for i in 0u64..m {
+        let a_row = i * k
+        let sa = quant_row_scale(a, i)
+        for j in 0u64..n {
+            let acc = 0.0f64
+            for p in 0u64..k {
+                let sb = quant_row_scale(b, p)
+                let qa = a.data[a_row + p].to_f64() * sa
+                let qb = b.data[p * n + j].to_f64() * sb
+                acc += qa * qb
+            }
+            let v = require_finite_from_f64(acc)?
+            out.push(v)
+        }
+    }
+    .Ok(TensorF32 { shape: out_shape, data: out })
+}
+
+/// 1D cross-correlation convolution supporting `(input [L], kernel [K]) -> [out_len]`
+/// and `(input [C_in, L], kernel [C_out, C_in, K]) -> [C_out, out_len]` with zero padding.
+pub fn conv1d(
+    input: TensorF32,
+    kernel: TensorF32,
+    stride: u64,
+    padding: u64,
+) -> Result<TensorF32, TensorError> {
+    let _ = validate_tensor_f32(input, DEFAULT_MAX_ELEMENTS)?
+    let _ = validate_tensor_f32(kernel, DEFAULT_MAX_ELEMENTS)?
+    if stride == 0u64 {
+        return .Err(.InvalidStride)
+    }
+    if padding > DEFAULT_MAX_ELEMENTS {
+        return .Err(.InvalidPadding)
+    }
+    let pad2 = checked_mul_u64(padding, 2u64)?
+    if input.shape.rank == 1u8 && kernel.shape.rank == 1u8 {
+        let in_len = input.shape.d0
+        let k_len = kernel.shape.d0
+        let padded_len = checked_add_u64(in_len, pad2)?
+        if padded_len < k_len {
+            return .Err(.InvalidPadding)
+        }
+        let out_len = (padded_len - k_len) / stride + 1u64
+        let out_shape = Shape { rank: 1u8, d0: out_len, d1: 1u64, d2: 1u64 }
+        let _ = validate_shape(out_shape, DEFAULT_MAX_ELEMENTS)?
+        let out: Vec<f32> = []
+        for o in 0u64..out_len {
+            let base = o * stride
+            let acc = 0.0f64
+            for kw in 0u64..k_len {
+                let shifted = base + kw
+                if shifted >= padding {
+                    let src_idx = shifted - padding
+                    if src_idx < in_len {
+                        acc += input.data[src_idx].to_f64() * kernel.data[kw].to_f64()
+                    }
+                }
+            }
+            let v = require_finite_from_f64(acc)?
+            out.push(v)
+        }
+        return .Ok(TensorF32 { shape: out_shape, data: out })
+    }
+    if input.shape.rank == 2u8 && kernel.shape.rank == 3u8 {
+        let c_in = input.shape.d0
+        let in_len = input.shape.d1
+        let c_out = kernel.shape.d0
+        if kernel.shape.d1 != c_in {
+            return .Err(.ShapeMismatch)
+        }
+        let k_len = kernel.shape.d2
+        let padded_len = checked_add_u64(in_len, pad2)?
+        if padded_len < k_len {
+            return .Err(.InvalidPadding)
+        }
+        let out_len = (padded_len - k_len) / stride + 1u64
+        let out_shape = Shape { rank: 2u8, d0: c_out, d1: out_len, d2: 1u64 }
+        let _ = validate_shape(out_shape, DEFAULT_MAX_ELEMENTS)?
+        let out: Vec<f32> = []
+        for co in 0u64..c_out {
+            let k_co_base = co * c_in * k_len
+            for o in 0u64..out_len {
+                let base = o * stride
+                let acc = 0.0f64
+                for ci in 0u64..c_in {
+                    let in_base = ci * in_len
+                    let k_base = k_co_base + ci * k_len
+                    for kw in 0u64..k_len {
+                        let shifted = base + kw
+                        if shifted >= padding {
+                            let src_idx = shifted - padding
+                            if src_idx < in_len {
+                                acc += input.data[in_base + src_idx].to_f64()
+                                    * kernel.data[k_base + kw].to_f64()
+                            }
+                        }
+                    }
+                }
+                let v = require_finite_from_f64(acc)?
+                out.push(v)
+            }
+        }
+        return .Ok(TensorF32 { shape: out_shape, data: out })
+    }
+    .Err(.InvalidRank)
+}
+
+/// Elementwise Rectified Linear Unit `max(0, x)`.
+pub fn relu(t: TensorF32) -> Result<TensorF32, TensorError> {
+    let count = validate_tensor_f32(t, DEFAULT_MAX_ELEMENTS)?
+    let out: Vec<f32> = []
+    for i in 0u64..count {
+        let x = t.data[i]
+        out.push(if x > 0.0f32 { x } else { 0.0f32 })
+    }
+    .Ok(TensorF32 { shape: t.shape, data: out })
+}
+
+/// Elementwise GELU using the standard tanh approximation.
+pub fn gelu(t: TensorF32) -> Result<TensorF32, TensorError> {
+    let count = validate_tensor_f32(t, DEFAULT_MAX_ELEMENTS)?
+    let out: Vec<f32> = []
+    for i in 0u64..count {
+        let x = t.data[i].to_f64()
+        let x3 = x * x * x
+        let inner = SQRT_2_OVER_PI * (x + GELU_COEFF * x3)
+        let y = 0.5f64 * x * (1.0f64 + tanh_f64(inner))
+        let v = require_finite_from_f64(y)?
+        out.push(v)
+    }
+    .Ok(TensorF32 { shape: t.shape, data: out })
+}
+
+/// Elementwise SiLU (Swish) `x * sigmoid(x)` computed stably in `f64`.
+pub fn silu(t: TensorF32) -> Result<TensorF32, TensorError> {
+    let count = validate_tensor_f32(t, DEFAULT_MAX_ELEMENTS)?
+    let out: Vec<f32> = []
+    for i in 0u64..count {
+        let v = require_finite_from_f64(silu_f64(t.data[i].to_f64()))?
+        out.push(v)
+    }
+    .Ok(TensorF32 { shape: t.shape, data: out })
+}
+
+/// Numerically stable max-shifted softmax over the last dimension of `t`.
+pub fn softmax(t: TensorF32) -> Result<TensorF32, TensorError> {
+    let count = validate_tensor_f32(t, DEFAULT_MAX_ELEMENTS)?
+    let rows = shape_outer_rows(t.shape)
+    let cols = shape_last_dim(t.shape)
+    let out = vec_zeros_f32(count)
+    let exp_buf: Vec<f64> = []
+    for _c in 0u64..cols {
+        exp_buf.push(0.0f64)
+    }
+    for r in 0u64..rows {
+        let base = r * cols
+        let max_v = t.data[base].to_f64()
+        for c in 1u64..cols {
+            let x = t.data[base + c].to_f64()
+            if x > max_v {
+                max_v = x
+            }
+        }
+        let sum = 0.0f64
+        for c in 0u64..cols {
+            let e = std.f64.exp(t.data[base + c].to_f64() - max_v)
+            exp_buf[c] = e
+            sum += e
+        }
+        if !std.f64.is_finite(sum) || sum <= 0.0f64 {
+            return .Err(.NonFiniteInput)
+        }
+        for c in 0u64..cols {
+            let v = require_finite_from_f64(exp_buf[c] / sum)?
+            out[base + c] = v
+        }
+    }
+    .Ok(TensorF32 { shape: t.shape, data: out })
+}
+
+/// Root-mean-square normalization over the last dimension of `t` with learnable `weight`.
+pub fn rms_norm(t: TensorF32, weight: TensorF32, eps: f32) -> Result<TensorF32, TensorError> {
+    let count = validate_tensor_f32(t, DEFAULT_MAX_ELEMENTS)?
+    let _ = validate_tensor_f32(weight, DEFAULT_MAX_ELEMENTS)?
+    if !std.f32.is_finite(eps) || eps <= 0.0f32 {
+        return .Err(.InvalidParameter)
+    }
+    let rows = shape_outer_rows(t.shape)
+    let cols = shape_last_dim(t.shape)
+    if weight.shape.rank != 1u8 || weight.shape.d0 != cols {
+        return .Err(.ShapeMismatch)
+    }
+    let eps_f = eps.to_f64()
+    let out = vec_zeros_f32(count)
+    for r in 0u64..rows {
+        let base = r * cols
+        let sum_sq = 0.0f64
+        for c in 0u64..cols {
+            let x = t.data[base + c].to_f64()
+            sum_sq += x * x
+        }
+        let inv_rms = 1.0f64 / std.f64.sqrt(sum_sq / cols.to_f64() + eps_f)
+        for c in 0u64..cols {
+            let y = t.data[base + c].to_f64() * inv_rms * weight.data[c].to_f64()
+            let v = require_finite_from_f64(y)?
+            out[base + c] = v
+        }
+    }
+    .Ok(TensorF32 { shape: t.shape, data: out })
+}
+
+/// Layer normalization over the last dimension of `t` with affine `gamma` and `beta`.
+pub fn layer_norm(
+    t: TensorF32,
+    gamma: TensorF32,
+    beta: TensorF32,
+    eps: f32,
+) -> Result<TensorF32, TensorError> {
+    let count = validate_tensor_f32(t, DEFAULT_MAX_ELEMENTS)?
+    let _ = validate_tensor_f32(gamma, DEFAULT_MAX_ELEMENTS)?
+    let _ = validate_tensor_f32(beta, DEFAULT_MAX_ELEMENTS)?
+    if !std.f32.is_finite(eps) || eps <= 0.0f32 {
+        return .Err(.InvalidParameter)
+    }
+    let rows = shape_outer_rows(t.shape)
+    let cols = shape_last_dim(t.shape)
+    if gamma.shape.rank != 1u8 || gamma.shape.d0 != cols {
+        return .Err(.ShapeMismatch)
+    }
+    if beta.shape.rank != 1u8 || beta.shape.d0 != cols {
+        return .Err(.ShapeMismatch)
+    }
+    let eps_f = eps.to_f64()
+    let cols_f = cols.to_f64()
+    let out = vec_zeros_f32(count)
+    for r in 0u64..rows {
+        let base = r * cols
+        let sum = 0.0f64
+        for c in 0u64..cols {
+            sum += t.data[base + c].to_f64()
+        }
+        let mean = sum / cols_f
+        let var_sum = 0.0f64
+        for c in 0u64..cols {
+            let d = t.data[base + c].to_f64() - mean
+            var_sum += d * d
+        }
+        let inv_std = 1.0f64 / std.f64.sqrt(var_sum / cols_f + eps_f)
+        for c in 0u64..cols {
+            let norm = (t.data[base + c].to_f64() - mean) * inv_std
+            let y = norm * gamma.data[c].to_f64() + beta.data[c].to_f64()
+            let v = require_finite_from_f64(y)?
+            out[base + c] = v
+        }
+    }
+    .Ok(TensorF32 { shape: t.shape, data: out })
+}
+
+/// Applies rotary positional embeddings (adjacent-pair 2D rotations) along the last dimension.
+/// Supports rank 1 `[head_dim]`, rank 2 `[seq_len, head_dim]`, and rank 3 `[batch, seq_len, head_dim]`.
+pub fn apply_rope(t: TensorF32, pos_offset: u64, base: f32) -> Result<TensorF32, TensorError> {
+    let count = validate_tensor_f32(t, DEFAULT_MAX_ELEMENTS)?
+    if !std.f32.is_finite(base) || base <= 0.0f32 {
+        return .Err(.InvalidParameter)
+    }
+    let head_dim = shape_last_dim(t.shape)
+    if (head_dim % 2u64) != 0u64 {
+        return .Err(.DimensionNotEven)
+    }
+    let half_dim = head_dim / 2u64
+    let base_f = base.to_f64()
+    let dim_f = head_dim.to_f64()
+    let inv_freq: Vec<f64> = []
+    for p in 0u64..half_dim {
+        let exponent = (2u64 * p).to_f64() / dim_f
+        let denom = std.f64.pow(base_f, exponent)
+        if !std.f64.is_finite(denom) || denom <= 0.0f64 {
+            return .Err(.InvalidParameter)
+        }
+        inv_freq.push(1.0f64 / denom)
+    }
+    let batches = if t.shape.rank == 3u8 { t.shape.d0 } else { 1u64 }
+    let seq_len = if t.shape.rank == 1u8 {
+        1u64
+    } else if t.shape.rank == 2u8 {
+        t.shape.d0
+    } else {
+        t.shape.d1
+    }
+    let out = vec_zeros_f32(count)
+    for b in 0u64..batches {
+        for s in 0u64..seq_len {
+            let pos = checked_add_u64(pos_offset, s)?
+            let pos_f = pos.to_f64()
+            let row_base = (b * seq_len + s) * head_dim
+            for p in 0u64..half_dim {
+                let angle = pos_f * inv_freq[p]
+                let cs = std.f64.cos(angle)
+                let sn = std.f64.sin(angle)
+                let idx0 = row_base + 2u64 * p
+                let idx1 = idx0 + 1u64
+                let x0 = t.data[idx0].to_f64()
+                let x1 = t.data[idx1].to_f64()
+                let y0 = require_finite_from_f64(x0 * cs - x1 * sn)?
+                let y1 = require_finite_from_f64(x0 * sn + x1 * cs)?
+                out[idx0] = y0
+                out[idx1] = y1
+            }
+        }
+    }
+    .Ok(TensorF32 { shape: t.shape, data: out })
+}
+
+/// Returns the flat index of the maximum element in `t` (first index wins ties).
+pub fn argmax(t: TensorF32) -> Result<u64, TensorError> {
+    let count = validate_tensor_f32(t, DEFAULT_MAX_ELEMENTS)?
+    let best_idx = 0u64
+    let best_val = t.data[0u64]
+    for i in 1u64..count {
+        if t.data[i] > best_val {
+            best_val = t.data[i]
+            best_idx = i
+        }
+    }
+    .Ok(best_idx)
+}
+
+/// Computes the dot product of two equal-length rank-1 tensors using `f64` accumulation.
+pub fn dot(a: TensorF32, b: TensorF32) -> Result<f32, TensorError> {
+    let count = validate_tensor_f32(a, DEFAULT_MAX_ELEMENTS)?
+    let _ = validate_tensor_f32(b, DEFAULT_MAX_ELEMENTS)?
+    if a.shape.rank != 1u8 || b.shape.rank != 1u8 {
+        return .Err(.InvalidRank)
+    }
+    if a.shape.d0 != b.shape.d0 {
+        return .Err(.ShapeMismatch)
+    }
+    let acc = 0.0f64
+    for i in 0u64..count {
+        acc += a.data[i].to_f64() * b.data[i].to_f64()
+    }
+    require_finite_from_f64(acc)
+}

@@ -1,0 +1,1223 @@
+namespace bm_bpe_token
+
+/// Number of base byte tokens (`0..=255`).
+pub const BASE_VOCAB_SIZE: u32 = 256u32
+/// Default maximum input or training corpus length in bytes (1 MiB).
+pub const MAX_INPUT_BYTES: u64 = 1048576u64
+/// Default maximum total vocabulary size (base bytes + specials + merges).
+pub const MAX_VOCAB_SIZE: u32 = 65536u32
+/// Default maximum registered special tokens.
+pub const MAX_SPECIAL_TOKENS: u64 = 256u64
+/// Default maximum byte length of one special token string.
+pub const MAX_SPECIAL_LEN: u64 = 128u64
+/// Default maximum encoded binary snapshot length in bytes (2 MiB).
+pub const MAX_SNAPSHOT_BYTES: u64 = 2097152u64
+/// Binary snapshot format version.
+pub const SNAPSHOT_VERSION: u16 = 1u16
+
+/// Canonical text for the beginning-of-sequence special token.
+pub const SPECIAL_BOS_TEXT: str = "<|bos|>"
+/// Canonical text for the end-of-sequence special token.
+pub const SPECIAL_EOS_TEXT: str = "<|eos|>"
+/// Canonical text for the padding special token.
+pub const SPECIAL_PAD_TEXT: str = "<|pad|>"
+/// Canonical text for the unknown special token.
+pub const SPECIAL_UNK_TEXT: str = "<|unk|>"
+
+priv const SNAPSHOT_MAGIC_0: u8 = 0x42u8
+priv const SNAPSHOT_MAGIC_1: u8 = 0x50u8
+priv const SNAPSHOT_MAGIC_2: u8 = 0x45u8
+priv const SNAPSHOT_MAGIC_3: u8 = 0x31u8
+priv const SNAPSHOT_HEADER_BYTES: u64 = 30u64
+priv const SNAPSHOT_TRAILER_BYTES: u64 = 4u64
+priv const SNAPSHOT_MIN_BYTES: u64 = 34u64
+
+priv const CRC32C_POLY: u64 = 0x82f63b78u64
+priv const U32_MASK: u64 = 4294967295u64
+priv const EMPTY_SLOT: u32 = 4294967295u32
+priv const NO_PAIR_RANK: u32 = 4294967295u32
+priv const ID_SPECIAL_FLAG: u32 = 0x80000000u32
+
+/// Errors returned by BPE training, encoding, decoding, rule registration, and snapshots.
+@derive(Copy)
+pub enum BpeError {
+    InputTooLarge,
+    InvalidVocabSize,
+    VocabFull,
+    TooManySpecialTokens,
+    InvalidSpecialToken,
+    DuplicateSpecialToken,
+    DuplicateMergeRule,
+    OutOfRangeMergeRule,
+    InvalidMergeOperand,
+    UnknownTokenId,
+    InvalidUtf8,
+    SnapshotTooLarge,
+    SnapshotTruncated,
+    SnapshotTrailingBytes,
+    BadSnapshotMagic,
+    UnsupportedSnapshotVersion,
+    BadSnapshotChecksum,
+    BadSnapshotData,
+    Overflow,
+}
+
+/// Returns a canonical snake_case label for a `BpeError`.
+pub fn BpeError.label(err: BpeError) -> str {
+    match err {
+        .InputTooLarge => "input_too_large",
+        .InvalidVocabSize => "invalid_vocab_size",
+        .VocabFull => "vocab_full",
+        .TooManySpecialTokens => "too_many_special_tokens",
+        .InvalidSpecialToken => "invalid_special_token",
+        .DuplicateSpecialToken => "duplicate_special_token",
+        .DuplicateMergeRule => "duplicate_merge_rule",
+        .OutOfRangeMergeRule => "out_of_range_merge_rule",
+        .InvalidMergeOperand => "invalid_merge_operand",
+        .UnknownTokenId => "unknown_token_id",
+        .InvalidUtf8 => "invalid_utf8",
+        .SnapshotTooLarge => "snapshot_too_large",
+        .SnapshotTruncated => "snapshot_truncated",
+        .SnapshotTrailingBytes => "snapshot_trailing_bytes",
+        .BadSnapshotMagic => "bad_snapshot_magic",
+        .UnsupportedSnapshotVersion => "unsupported_snapshot_version",
+        .BadSnapshotChecksum => "bad_snapshot_checksum",
+        .BadSnapshotData => "bad_snapshot_data",
+        .Overflow => "overflow",
+    }
+}
+
+/// Resource bounds guarding BPE inputs, vocabulary tables, special tokens, and snapshots.
+@derive(Copy)
+pub struct BpeLimits {
+    pub max_input_bytes: u64,
+    pub max_vocab_size: u32,
+    pub max_special_tokens: u64,
+    pub max_special_len: u64,
+    pub max_snapshot_bytes: u64,
+}
+
+/// Returns the default `BpeLimits`.
+pub fn BpeLimits.default() -> BpeLimits {
+    BpeLimits {
+        max_input_bytes: MAX_INPUT_BYTES,
+        max_vocab_size: MAX_VOCAB_SIZE,
+        max_special_tokens: MAX_SPECIAL_TOKENS,
+        max_special_len: MAX_SPECIAL_LEN,
+        max_snapshot_bytes: MAX_SNAPSHOT_BYTES,
+    }
+}
+
+/// Kind tag for a registered special token.
+@derive(Copy)
+pub enum SpecialKind {
+    Bos,
+    Eos,
+    Pad,
+    Unk,
+    Custom,
+}
+
+/// Registered special token metadata.
+pub struct SpecialToken {
+    pub id: u32,
+    pub text: str,
+    pub kind: SpecialKind,
+}
+
+/// Ordered byte-pair merge rule `(left, right) -> merged_id`.
+@derive(Copy)
+pub struct MergeRule {
+    pub left: u32,
+    pub right: u32,
+    pub merged_id: u32,
+}
+
+priv struct PairMap {
+    keys: Vec<u64>,
+    vals: Vec<u32>,
+    used: Vec<u8>,
+    count: u64,
+}
+
+priv struct IdMap {
+    keys: Vec<u32>,
+    vals: Vec<u32>,
+    used: Vec<u8>,
+    count: u64,
+}
+
+/// Deterministic byte-level BPE tokenizer with ordered merges and special tokens.
+pub struct BpeTokenizer {
+    limits: BpeLimits,
+    merges: Vec<MergeRule>,
+    merge_bytes: Vec<Vec<u8>>,
+    specials: Vec<SpecialToken>,
+    next_id: u32,
+    pair_map: PairMap,
+    id_map: IdMap,
+    last_input_bytes: u64,
+    last_token_count: u64,
+}
+
+priv fn pack_pair(left: u32, right: u32) -> u64 {
+    (left.to_u64() << 32u64) | right.to_u64()
+}
+
+priv fn hash_u64(x: u64) -> u64 {
+    let z = x.wrapping_add(0x9e3779b97f4a7c15u64)
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
+    z ^ (z >> 31u64)
+}
+
+priv fn next_pow2_min(n: u64, min_cap: u64) -> u64 {
+    let cap = min_cap
+    while cap < n {
+        cap = cap << 1u64
+    }
+    cap
+}
+
+priv fn pair_map_new(cap: u64) -> PairMap {
+    let c = next_pow2_min(cap, 16u64)
+    let keys: Vec<u64> = Vec.with_capacity(c)
+    let vals: Vec<u32> = Vec.with_capacity(c)
+    let used: Vec<u8> = Vec.with_capacity(c)
+    for _i in 0u64..c {
+        keys.push(0u64)
+        vals.push(0u32)
+        used.push(0u8)
+    }
+    PairMap { keys: keys, vals: vals, used: used, count: 0u64 }
+}
+
+priv fn pair_map_grow(mut m: PairMap) {
+    let new_cap = m.keys.len() << 1u64
+    let new_m = pair_map_new(new_cap)
+    let old_cap = m.keys.len()
+    for i in 0u64..old_cap {
+        if m.used[i] != 0u8 {
+            let mask = new_cap.wrapping_sub(1u64)
+            let slot = hash_u64(m.keys[i]) & mask
+            while new_m.used[slot] != 0u8 {
+                slot = slot.wrapping_add(1u64) & mask
+            }
+            new_m.keys[slot] = m.keys[i]
+            new_m.vals[slot] = m.vals[i]
+            new_m.used[slot] = 1u8
+            new_m.count = new_m.count.wrapping_add(1u64)
+        }
+    }
+    m.keys = new_m.keys
+    m.vals = new_m.vals
+    m.used = new_m.used
+    m.count = new_m.count
+}
+
+priv fn pair_map_get(m: PairMap, key: u64) -> Option<u32> {
+    let cap = m.keys.len()
+    let mask = cap.wrapping_sub(1u64)
+    let slot = hash_u64(key) & mask
+    for _step in 0u64..cap {
+        if m.used[slot] == 0u8 {
+            return .None
+        }
+        if m.keys[slot] == key {
+            return .Some(m.vals[slot])
+        }
+        slot = slot.wrapping_add(1u64) & mask
+    }
+    .None
+}
+
+priv fn pair_map_set(mut m: PairMap, key: u64, val: u32) {
+    if m.count.wrapping_mul(10u64) >= m.keys.len().wrapping_mul(7u64) {
+        pair_map_grow(mut m)
+    }
+    let cap = m.keys.len()
+    let mask = cap.wrapping_sub(1u64)
+    let slot = hash_u64(key) & mask
+    for _step in 0u64..cap {
+        if m.used[slot] == 0u8 {
+            m.keys[slot] = key
+            m.vals[slot] = val
+            m.used[slot] = 1u8
+            m.count = m.count.wrapping_add(1u64)
+            return
+        }
+        if m.keys[slot] == key {
+            m.vals[slot] = val
+            return
+        }
+        slot = slot.wrapping_add(1u64) & mask
+    }
+}
+
+priv fn pair_map_inc(mut m: PairMap, key: u64) -> u32 {
+    if m.count.wrapping_mul(10u64) >= m.keys.len().wrapping_mul(7u64) {
+        pair_map_grow(mut m)
+    }
+    let cap = m.keys.len()
+    let mask = cap.wrapping_sub(1u64)
+    let slot = hash_u64(key) & mask
+    for _step in 0u64..cap {
+        if m.used[slot] == 0u8 {
+            m.keys[slot] = key
+            m.vals[slot] = 1u32
+            m.used[slot] = 1u8
+            m.count = m.count.wrapping_add(1u64)
+            return 1u32
+        }
+        if m.keys[slot] == key {
+            let next = m.vals[slot].wrapping_add(1u32)
+            m.vals[slot] = next
+            return next
+        }
+        slot = slot.wrapping_add(1u64) & mask
+    }
+    0u32
+}
+
+priv fn id_map_new(cap: u64) -> IdMap {
+    let c = next_pow2_min(cap, 16u64)
+    let keys: Vec<u32> = Vec.with_capacity(c)
+    let vals: Vec<u32> = Vec.with_capacity(c)
+    let used: Vec<u8> = Vec.with_capacity(c)
+    for _i in 0u64..c {
+        keys.push(0u32)
+        vals.push(0u32)
+        used.push(0u8)
+    }
+    IdMap { keys: keys, vals: vals, used: used, count: 0u64 }
+}
+
+priv fn id_map_grow(mut m: IdMap) {
+    let new_cap = m.keys.len() << 1u64
+    let new_m = id_map_new(new_cap)
+    let old_cap = m.keys.len()
+    for i in 0u64..old_cap {
+        if m.used[i] != 0u8 {
+            let mask = new_cap.wrapping_sub(1u64)
+            let slot = hash_u64(m.keys[i].to_u64()) & mask
+            while new_m.used[slot] != 0u8 {
+                slot = slot.wrapping_add(1u64) & mask
+            }
+            new_m.keys[slot] = m.keys[i]
+            new_m.vals[slot] = m.vals[i]
+            new_m.used[slot] = 1u8
+            new_m.count = new_m.count.wrapping_add(1u64)
+        }
+    }
+    m.keys = new_m.keys
+    m.vals = new_m.vals
+    m.used = new_m.used
+    m.count = new_m.count
+}
+
+priv fn id_map_get(m: IdMap, key: u32) -> Option<u32> {
+    let cap = m.keys.len()
+    let mask = cap.wrapping_sub(1u64)
+    let slot = hash_u64(key.to_u64()) & mask
+    for _step in 0u64..cap {
+        if m.used[slot] == 0u8 {
+            return .None
+        }
+        if m.keys[slot] == key {
+            return .Some(m.vals[slot])
+        }
+        slot = slot.wrapping_add(1u64) & mask
+    }
+    .None
+}
+
+priv fn id_map_set(mut m: IdMap, key: u32, val: u32) {
+    if m.count.wrapping_mul(10u64) >= m.keys.len().wrapping_mul(7u64) {
+        id_map_grow(mut m)
+    }
+    let cap = m.keys.len()
+    let mask = cap.wrapping_sub(1u64)
+    let slot = hash_u64(key.to_u64()) & mask
+    for _step in 0u64..cap {
+        if m.used[slot] == 0u8 {
+            m.keys[slot] = key
+            m.vals[slot] = val
+            m.used[slot] = 1u8
+            m.count = m.count.wrapping_add(1u64)
+            return
+        }
+        if m.keys[slot] == key {
+            m.vals[slot] = val
+            return
+        }
+        slot = slot.wrapping_add(1u64) & mask
+    }
+}
+
+/// Computes Castagnoli CRC32C over `bytes[start..end]`.
+pub fn crc32c_slice(bytes: [u8], start: u64, end: u64) -> u32 {
+    let n = bytes.len()
+    let hi = if end <= n { end } else { n }
+    let lo = if start <= hi { start } else { hi }
+    let crc = U32_MASK
+    let i = lo
+    while i < hi {
+        crc = (crc ^ bytes[i].to_u64()) & U32_MASK
+        for _bit in 0u64..8u64 {
+            let mask = 0u64.wrapping_sub(crc & 1u64) & U32_MASK
+            crc = ((crc >> 1u64) ^ (CRC32C_POLY & mask)) & U32_MASK
+        }
+        i = i.wrapping_add(1u64)
+    }
+    ((crc ^ U32_MASK) & U32_MASK).to_u32()
+}
+
+/// Computes Castagnoli CRC32C over the entire byte slice.
+pub fn crc32c(bytes: [u8]) -> u32 {
+    crc32c_slice(bytes, 0u64, bytes.len())
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    let x = v.to_u64()
+    out.push((x & 0xffu64).to_u8())
+    out.push(((x >> 8u64) & 0xffu64).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    let x = v.to_u64()
+    out.push((x & 0xffu64).to_u8())
+    out.push(((x >> 8u64) & 0xffu64).to_u8())
+    out.push(((x >> 16u64) & 0xffu64).to_u8())
+    out.push(((x >> 24u64) & 0xffu64).to_u8())
+}
+
+priv fn read_u16_le(buf: [u8], pos: u64) -> Result<u16, BpeError> {
+    if pos.wrapping_add(2u64) > buf.len() || pos > buf.len() {
+        return .Err(.SnapshotTruncated)
+    }
+    let v = buf[pos].to_u64() | (buf[pos.wrapping_add(1u64)].to_u64() << 8u64)
+    .Ok(v.to_u16())
+}
+
+priv fn read_u32_le(buf: [u8], pos: u64) -> Result<u32, BpeError> {
+    if pos.wrapping_add(4u64) > buf.len() || pos > buf.len() {
+        return .Err(.SnapshotTruncated)
+    }
+    let v = buf[pos].to_u64()
+        | (buf[pos.wrapping_add(1u64)].to_u64() << 8u64)
+        | (buf[pos.wrapping_add(2u64)].to_u64() << 16u64)
+        | (buf[pos.wrapping_add(3u64)].to_u64() << 24u64)
+    .Ok(v.to_u32())
+}
+
+priv fn special_kind_to_u8(kind: SpecialKind) -> u8 {
+    match kind {
+        .Bos => 0u8,
+        .Eos => 1u8,
+        .Pad => 2u8,
+        .Unk => 3u8,
+        .Custom => 4u8,
+    }
+}
+
+priv fn special_kind_from_u8(tag: u8) -> Result<SpecialKind, BpeError> {
+    if tag == 0u8 {
+        return .Ok(.Bos)
+    }
+    if tag == 1u8 {
+        return .Ok(.Eos)
+    }
+    if tag == 2u8 {
+        return .Ok(.Pad)
+    }
+    if tag == 3u8 {
+        return .Ok(.Unk)
+    }
+    if tag == 4u8 {
+        return .Ok(.Custom)
+    }
+    .Err(.BadSnapshotData)
+}
+
+priv fn is_custom_delimited(text: str) -> bool {
+    let n = text.len()
+    if n < 5u64 {
+        return false
+    }
+    text.byte(0u64) == 60u8
+        && text.byte(1u64) == 124u8
+        && text.byte(n.wrapping_sub(2u64)) == 124u8
+        && text.byte(n.wrapping_sub(1u64)) == 62u8
+}
+
+priv fn validate_limits(limits: BpeLimits) -> Result<(), BpeError> {
+    if limits.max_vocab_size < BASE_VOCAB_SIZE || limits.max_vocab_size > MAX_VOCAB_SIZE {
+        return .Err(.InvalidVocabSize)
+    }
+    if limits.max_input_bytes == 0u64 || limits.max_input_bytes > MAX_INPUT_BYTES {
+        return .Err(.InputTooLarge)
+    }
+    if limits.max_special_tokens > MAX_SPECIAL_TOKENS {
+        return .Err(.TooManySpecialTokens)
+    }
+    if limits.max_special_len == 0u64 || limits.max_special_len > MAX_SPECIAL_LEN {
+        return .Err(.InvalidSpecialToken)
+    }
+    if limits.max_snapshot_bytes < SNAPSHOT_MIN_BYTES || limits.max_snapshot_bytes > MAX_SNAPSHOT_BYTES {
+        return .Err(.SnapshotTooLarge)
+    }
+    .Ok(())
+}
+
+/// Creates a new tokenizer with the base 256 byte vocabulary (`0..=255`).
+pub fn BpeTokenizer.new() -> BpeTokenizer {
+    BpeTokenizer.with_limits(BpeLimits.default())
+}
+
+/// Creates a new tokenizer configured with explicit `BpeLimits`.
+pub fn BpeTokenizer.with_limits(limits: BpeLimits) -> BpeTokenizer {
+    BpeTokenizer {
+        limits: limits,
+        merges: Vec.with_capacity(64u64),
+        merge_bytes: Vec.with_capacity(64u64),
+        specials: Vec.with_capacity(8u64),
+        next_id: BASE_VOCAB_SIZE,
+        pair_map: pair_map_new(64u64),
+        id_map: id_map_new(64u64),
+        last_input_bytes: 0u64,
+        last_token_count: 0u64,
+    }
+}
+
+/// Creates a tokenizer pre-populated with `BOS`, `EOS`, `PAD`, and `UNK` special tokens (`256..=259`).
+pub fn BpeTokenizer.with_default_specials() -> BpeTokenizer {
+    let tok = BpeTokenizer.new()
+    let _ = tok.register_special(SPECIAL_BOS_TEXT, .Bos)
+    let _ = tok.register_special(SPECIAL_EOS_TEXT, .Eos)
+    let _ = tok.register_special(SPECIAL_PAD_TEXT, .Pad)
+    let _ = tok.register_special(SPECIAL_UNK_TEXT, .Unk)
+    move tok
+}
+
+/// Returns total active vocabulary size (base 256 + special tokens + merge rules).
+pub fn BpeTokenizer.vocab_size(tok: BpeTokenizer) -> u32 {
+    let total = BASE_VOCAB_SIZE.to_u64()
+        .wrapping_add(tok.specials.len())
+        .wrapping_add(tok.merges.len())
+    total.to_u32()
+}
+
+/// Returns the number of registered ordered merge rules.
+pub fn BpeTokenizer.merge_count(tok: BpeTokenizer) -> u64 {
+    tok.merges.len()
+}
+
+/// Returns the number of registered special tokens.
+pub fn BpeTokenizer.special_count(tok: BpeTokenizer) -> u64 {
+    tok.specials.len()
+}
+
+/// Returns the configured resource limits.
+pub fn BpeTokenizer.limits(tok: BpeTokenizer) -> BpeLimits {
+    tok.limits
+}
+
+/// Returns the merge rule at rank `index`, or `.None` if out of bounds.
+pub fn BpeTokenizer.merge_at(tok: BpeTokenizer, index: u64) -> Option<MergeRule> {
+    if index >= tok.merges.len() {
+        return .None
+    }
+    .Some(tok.merges[index])
+}
+
+/// Returns the special token ID matching exact literal `text`, if registered.
+pub fn BpeTokenizer.find_special(tok: BpeTokenizer, text: str) -> Option<u32> {
+    for i in 0u64..tok.specials.len() {
+        if tok.specials[i].text == text {
+            return .Some(tok.specials[i].id)
+        }
+    }
+    .None
+}
+
+priv fn find_special_kind(tok: BpeTokenizer, kind: SpecialKind) -> Option<u32> {
+    let want = special_kind_to_u8(kind)
+    for i in 0u64..tok.specials.len() {
+        if special_kind_to_u8(tok.specials[i].kind) == want {
+            return .Some(tok.specials[i].id)
+        }
+    }
+    .None
+}
+
+/// Returns the registered `BOS` token ID, if present.
+pub fn BpeTokenizer.bos_id(tok: BpeTokenizer) -> Option<u32> {
+    find_special_kind(tok, .Bos)
+}
+
+/// Returns the registered `EOS` token ID, if present.
+pub fn BpeTokenizer.eos_id(tok: BpeTokenizer) -> Option<u32> {
+    find_special_kind(tok, .Eos)
+}
+
+/// Returns the registered `PAD` token ID, if present.
+pub fn BpeTokenizer.pad_id(tok: BpeTokenizer) -> Option<u32> {
+    find_special_kind(tok, .Pad)
+}
+
+/// Returns the registered `UNK` token ID, if present.
+pub fn BpeTokenizer.unk_id(tok: BpeTokenizer) -> Option<u32> {
+    find_special_kind(tok, .Unk)
+}
+
+/// Registers a special token with an explicit token ID, enforcing bounds and uniqueness.
+pub fn BpeTokenizer.register_special_with_id(
+    mut tok: BpeTokenizer,
+    id: u32,
+    text: str,
+    kind: SpecialKind,
+) -> Result<(), BpeError> {
+    if tok.specials.len() >= tok.limits.max_special_tokens {
+        return .Err(.TooManySpecialTokens)
+    }
+    if tok.vocab_size() >= tok.limits.max_vocab_size {
+        return .Err(.VocabFull)
+    }
+    let n = text.len()
+    if n == 0u64 || n > tok.limits.max_special_len {
+        return .Err(.InvalidSpecialToken)
+    }
+    if id < BASE_VOCAB_SIZE || id >= tok.limits.max_vocab_size {
+        return .Err(.OutOfRangeMergeRule)
+    }
+    match id_map_get(tok.id_map, id) {
+        .Some(_) => return .Err(.DuplicateSpecialToken),
+        .None => {},
+    }
+    for i in 0u64..tok.specials.len() {
+        if tok.specials[i].text == text {
+            return .Err(.DuplicateSpecialToken)
+        }
+    }
+    let idx = tok.specials.len().to_u32()
+    if idx >= ID_SPECIAL_FLAG {
+        return .Err(.Overflow)
+    }
+    tok.specials.push(SpecialToken { id: id, text: text.clone(), kind: kind })
+    id_map_set(mut tok.id_map, id, idx | ID_SPECIAL_FLAG)
+    if id >= tok.next_id && id < EMPTY_SLOT {
+        tok.next_id = id.wrapping_add(1u32)
+    }
+    .Ok(())
+}
+
+/// Registers a special token, allocating the next monotonic ID.
+pub fn BpeTokenizer.register_special(
+    mut tok: BpeTokenizer,
+    text: str,
+    kind: SpecialKind,
+) -> Result<u32, BpeError> {
+    if tok.specials.len() >= tok.limits.max_special_tokens {
+        return .Err(.TooManySpecialTokens)
+    }
+    let id = tok.next_id
+    while id < tok.limits.max_vocab_size {
+        match id_map_get(tok.id_map, id) {
+            .Some(_) => id = id.wrapping_add(1u32),
+            .None => break,
+        }
+    }
+    if id >= tok.limits.max_vocab_size {
+        return .Err(.VocabFull)
+    }
+    tok.register_special_with_id(id, text, kind)?
+    .Ok(id)
+}
+
+/// Registers a custom `<|...|>` special token, rejecting strings without `<|` and `|>`.
+pub fn BpeTokenizer.add_custom_special(
+    mut tok: BpeTokenizer,
+    text: str,
+) -> Result<u32, BpeError> {
+    if !is_custom_delimited(text) {
+        return .Err(.InvalidSpecialToken)
+    }
+    tok.register_special(text, .Custom)
+}
+
+priv fn append_token_bytes(tok: BpeTokenizer, id: u32, mut out: Vec<u8>) -> Result<(), BpeError> {
+    if id < BASE_VOCAB_SIZE {
+        out.push(id.to_u8())
+        return .Ok(())
+    }
+    match id_map_get(tok.id_map, id) {
+        .Some(encoded) => {
+            if (encoded & ID_SPECIAL_FLAG) != 0u32 {
+                let idx = (encoded & (ID_SPECIAL_FLAG.wrapping_sub(1u32))).to_u64()
+                let s = tok.specials[idx].text
+                for i in 0u64..s.len() {
+                    out.push(s.byte(i))
+                }
+            } else {
+                let idx = encoded.to_u64()
+                let b = tok.merge_bytes[idx]
+                for i in 0u64..b.len() {
+                    out.push(b[i])
+                }
+            }
+            .Ok(())
+        }
+        .None => .Err(.UnknownTokenId),
+    }
+}
+
+priv fn is_valid_merge_operand(tok: BpeTokenizer, id: u32) -> bool {
+    if id < BASE_VOCAB_SIZE {
+        return true
+    }
+    match id_map_get(tok.id_map, id) {
+        .Some(encoded) => (encoded & ID_SPECIAL_FLAG) == 0u32,
+        .None => false,
+    }
+}
+
+/// Adds an ordered merge rule `(left, right) -> merged_id`, rejecting duplicates and invalid IDs.
+pub fn BpeTokenizer.add_merge_rule(
+    mut tok: BpeTokenizer,
+    left: u32,
+    right: u32,
+    merged_id: u32,
+) -> Result<(), BpeError> {
+    if tok.vocab_size() >= tok.limits.max_vocab_size {
+        return .Err(.VocabFull)
+    }
+    if merged_id < BASE_VOCAB_SIZE || merged_id >= tok.limits.max_vocab_size {
+        return .Err(.OutOfRangeMergeRule)
+    }
+    if left >= merged_id || right >= merged_id {
+        return .Err(.OutOfRangeMergeRule)
+    }
+    match id_map_get(tok.id_map, merged_id) {
+        .Some(_) => return .Err(.DuplicateMergeRule),
+        .None => {},
+    }
+    if !is_valid_merge_operand(tok, left) || !is_valid_merge_operand(tok, right) {
+        return .Err(.InvalidMergeOperand)
+    }
+    let key = pack_pair(left, right)
+    match pair_map_get(tok.pair_map, key) {
+        .Some(_) => return .Err(.DuplicateMergeRule),
+        .None => {},
+    }
+    let expanded: Vec<u8> = Vec.with_capacity(8u64)
+    append_token_bytes(tok, left, mut expanded)?
+    append_token_bytes(tok, right, mut expanded)?
+    let rank = tok.merges.len().to_u32()
+    if rank >= ID_SPECIAL_FLAG {
+        return .Err(.Overflow)
+    }
+    tok.merges.push(MergeRule { left: left, right: right, merged_id: merged_id })
+    tok.merge_bytes.push(expanded)
+    pair_map_set(mut tok.pair_map, key, rank)
+    id_map_set(mut tok.id_map, merged_id, rank)
+    if merged_id >= tok.next_id && merged_id < EMPTY_SLOT {
+        tok.next_id = merged_id.wrapping_add(1u32)
+    }
+    .Ok(())
+}
+
+/// Adds an ordered merge rule `(left, right)`, allocating the next monotonic ID.
+pub fn BpeTokenizer.add_merge(
+    mut tok: BpeTokenizer,
+    left: u32,
+    right: u32,
+) -> Result<u32, BpeError> {
+    let id = tok.next_id
+    while id < tok.limits.max_vocab_size {
+        match id_map_get(tok.id_map, id) {
+            .Some(_) => id = id.wrapping_add(1u32),
+            .None => break,
+        }
+    }
+    if id >= tok.limits.max_vocab_size {
+        return .Err(.VocabFull)
+    }
+    tok.add_merge_rule(left, right, id)?
+    .Ok(id)
+}
+
+/// Trains a deterministic byte-level BPE tokenizer from `corpus` bytes up to `target_vocab_size`.
+pub fn train_bpe_bytes_with_limits(
+    corpus: [u8],
+    target_vocab_size: u32,
+    limits: BpeLimits,
+) -> Result<BpeTokenizer, BpeError> {
+    validate_limits(limits)?
+    if corpus.len() > limits.max_input_bytes {
+        return .Err(.InputTooLarge)
+    }
+    if target_vocab_size < BASE_VOCAB_SIZE || target_vocab_size > limits.max_vocab_size {
+        return .Err(.InvalidVocabSize)
+    }
+    let tok = BpeTokenizer.with_limits(limits)
+    if corpus.len() < 2u64 || target_vocab_size == BASE_VOCAB_SIZE {
+        return .Ok(tok)
+    }
+    let seq: Vec<u32> = Vec.with_capacity(corpus.len())
+    for i in 0u64..corpus.len() {
+        seq.push(corpus[i].to_u32())
+    }
+    while tok.vocab_size() < target_vocab_size && seq.len() >= 2u64 {
+        let counts = pair_map_new(64u64)
+        let best_count = 0u32
+        let best_left = EMPTY_SLOT
+        let best_right = EMPTY_SLOT
+        let n = seq.len().wrapping_sub(1u64)
+        for i in 0u64..n {
+            let l = seq[i]
+            let r = seq[i.wrapping_add(1u64)]
+            let c = pair_map_inc(mut counts, pack_pair(l, r))
+            if c > best_count || (c == best_count && (l < best_left || (l == best_left && r < best_right))) {
+                best_count = c
+                best_left = l
+                best_right = r
+            }
+        }
+        if best_count < 2u32 {
+            break
+        }
+        let merged_id = tok.add_merge(best_left, best_right)?
+        let next_seq: Vec<u32> = Vec.with_capacity(seq.len())
+        let i = 0u64
+        while i < seq.len() {
+            if i.wrapping_add(1u64) < seq.len()
+                && seq[i] == best_left
+                && seq[i.wrapping_add(1u64)] == best_right
+            {
+                next_seq.push(merged_id)
+                i = i.wrapping_add(2u64)
+            } else {
+                next_seq.push(seq[i])
+                i = i.wrapping_add(1u64)
+            }
+        }
+        seq = next_seq
+    }
+    .Ok(tok)
+}
+
+/// Trains a deterministic byte-level BPE tokenizer from UTF-8 `corpus` up to `target_vocab_size`.
+pub fn train_bpe(corpus: str, target_vocab_size: u32) -> Result<BpeTokenizer, BpeError> {
+    let bytes: Vec<u8> = Vec.with_capacity(corpus.len())
+    for i in 0u64..corpus.len() {
+        bytes.push(corpus.byte(i))
+    }
+    train_bpe_bytes_with_limits(bytes, target_vocab_size, BpeLimits.default())
+}
+
+/// Trains a deterministic byte-level BPE tokenizer from UTF-8 `corpus` with custom `BpeLimits`.
+pub fn train_bpe_with_limits(
+    corpus: str,
+    target_vocab_size: u32,
+    limits: BpeLimits,
+) -> Result<BpeTokenizer, BpeError> {
+    let bytes: Vec<u8> = Vec.with_capacity(corpus.len())
+    for i in 0u64..corpus.len() {
+        bytes.push(corpus.byte(i))
+    }
+    train_bpe_bytes_with_limits(bytes, target_vocab_size, limits)
+}
+
+priv fn match_longest_special(tok: BpeTokenizer, data: [u8], pos: u64) -> Option<(u32, u64)> {
+    let rem = data.len().wrapping_sub(pos)
+    let best_len = 0u64
+    let best_id = 0u32
+    for i in 0u64..tok.specials.len() {
+        let s = tok.specials[i].text
+        let slen = s.len()
+        if slen > best_len && slen <= rem {
+            let matched = for j in 0u64..slen {
+                if data[pos.wrapping_add(j)] != s.byte(j) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                best_len = slen
+                best_id = tok.specials[i].id
+            }
+        }
+    }
+    if best_len > 0u64 {
+        return .Some((best_id, best_len))
+    }
+    .None
+}
+
+priv fn encode_segment(tok: BpeTokenizer, data: [u8], start: u64, end: u64, mut out: Vec<u32>) {
+    if start >= end {
+        return
+    }
+    let seg_len = end.wrapping_sub(start)
+    let ids: Vec<u32> = Vec.with_capacity(seg_len)
+    for i in start..end {
+        ids.push(data[i].to_u32())
+    }
+    if tok.merges.len() > 0u64 {
+        while ids.len() >= 2u64 {
+            let best_rank = NO_PAIR_RANK
+            let best_left = 0u32
+            let best_right = 0u32
+            let best_merged = 0u32
+            let n = ids.len().wrapping_sub(1u64)
+            for i in 0u64..n {
+                let l = ids[i]
+                let r = ids[i.wrapping_add(1u64)]
+                match pair_map_get(tok.pair_map, pack_pair(l, r)) {
+                    .Some(rank) => {
+                        if rank < best_rank {
+                            best_rank = rank
+                            best_left = l
+                            best_right = r
+                            best_merged = tok.merges[rank.to_u64()].merged_id
+                        }
+                    }
+                    .None => {},
+                }
+            }
+            if best_rank == NO_PAIR_RANK {
+                break
+            }
+            let next_ids: Vec<u32> = Vec.with_capacity(ids.len())
+            let i = 0u64
+            while i < ids.len() {
+                if i.wrapping_add(1u64) < ids.len()
+                    && ids[i] == best_left
+                    && ids[i.wrapping_add(1u64)] == best_right
+                {
+                    next_ids.push(best_merged)
+                    i = i.wrapping_add(2u64)
+                } else {
+                    next_ids.push(ids[i])
+                    i = i.wrapping_add(1u64)
+                }
+            }
+            ids = next_ids
+        }
+    }
+    for i in 0u64..ids.len() {
+        out.push(ids[i])
+    }
+}
+
+priv fn encode_bytes_inner(
+    tok: BpeTokenizer,
+    data: [u8],
+    allow_special: bool,
+) -> Result<Vec<u32>, BpeError> {
+    if data.len() > tok.limits.max_input_bytes {
+        return .Err(.InputTooLarge)
+    }
+    let out: Vec<u32> = Vec.with_capacity(data.len())
+    if !allow_special || tok.specials.len() == 0u64 {
+        encode_segment(tok, data, 0u64, data.len(), mut out)
+        return .Ok(out)
+    }
+    let seg_start = 0u64
+    let pos = 0u64
+    while pos < data.len() {
+        match match_longest_special(tok, data, pos) {
+            .Some((spec_id, spec_len)) => {
+                encode_segment(tok, data, seg_start, pos, mut out)
+                out.push(spec_id)
+                pos = pos.wrapping_add(spec_len)
+                seg_start = pos
+            }
+            .None => {
+                pos = pos.wrapping_add(1u64)
+            }
+        }
+    }
+    encode_segment(tok, data, seg_start, data.len(), mut out)
+    .Ok(out)
+}
+
+/// Encodes raw bytes into token IDs without mutating snapshot metrics.
+pub fn BpeTokenizer.encode_bytes_readonly(
+    tok: BpeTokenizer,
+    data: [u8],
+    allow_special: bool,
+) -> Result<Vec<u32>, BpeError> {
+    encode_bytes_inner(tok, data, allow_special)
+}
+
+/// Encodes raw bytes into token IDs and updates last-encode metrics for `snapshot_json()`.
+pub fn BpeTokenizer.encode_bytes(
+    mut tok: BpeTokenizer,
+    data: [u8],
+    allow_special: bool,
+) -> Result<Vec<u32>, BpeError> {
+    let ids = encode_bytes_inner(tok, data, allow_special)?
+    tok.last_input_bytes = data.len()
+    tok.last_token_count = ids.len()
+    .Ok(ids)
+}
+
+/// Encodes UTF-8 `text` into token IDs without mutating snapshot metrics.
+pub fn BpeTokenizer.encode_readonly(
+    tok: BpeTokenizer,
+    text: str,
+    allow_special: bool,
+) -> Result<Vec<u32>, BpeError> {
+    if text.len() > tok.limits.max_input_bytes {
+        return .Err(.InputTooLarge)
+    }
+    let data: Vec<u8> = Vec.with_capacity(text.len())
+    for i in 0u64..text.len() {
+        data.push(text.byte(i))
+    }
+    encode_bytes_inner(tok, data, allow_special)
+}
+
+/// Encodes UTF-8 `text` into token IDs and updates last-encode metrics for `snapshot_json()`.
+pub fn BpeTokenizer.encode(
+    mut tok: BpeTokenizer,
+    text: str,
+    allow_special: bool,
+) -> Result<Vec<u32>, BpeError> {
+    if text.len() > tok.limits.max_input_bytes {
+        return .Err(.InputTooLarge)
+    }
+    let data: Vec<u8> = Vec.with_capacity(text.len())
+    for i in 0u64..text.len() {
+        data.push(text.byte(i))
+    }
+    let ids = encode_bytes_inner(tok, data, allow_special)?
+    tok.last_input_bytes = data.len()
+    tok.last_token_count = ids.len()
+    .Ok(ids)
+}
+
+/// Decodes token IDs into raw bytes, rejecting unknown token IDs and oversized outputs.
+pub fn BpeTokenizer.decode_bytes(tok: BpeTokenizer, ids: [u32]) -> Result<Vec<u8>, BpeError> {
+    let out: Vec<u8> = Vec.with_capacity(ids.len())
+    for i in 0u64..ids.len() {
+        append_token_bytes(tok, ids[i], mut out)?
+        if out.len() > tok.limits.max_input_bytes {
+            return .Err(.InputTooLarge)
+        }
+    }
+    .Ok(out)
+}
+
+/// Decodes token IDs into a string (lossless for valid UTF-8, replacement char for invalid raw bytes).
+pub fn BpeTokenizer.decode(tok: BpeTokenizer, ids: [u32]) -> Result<str, BpeError> {
+    let raw = tok.decode_bytes(ids)?
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        buf.push_byte(raw[i])
+    }
+    .Ok(buf.into_str_lossy())
+}
+
+/// Decodes token IDs into a string, failing with `InvalidUtf8` if the decoded bytes are not valid UTF-8.
+pub fn BpeTokenizer.decode_strict(tok: BpeTokenizer, ids: [u32]) -> Result<str, BpeError> {
+    let raw = tok.decode_bytes(ids)?
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        buf.push_byte(raw[i])
+    }
+    try {
+        .Ok(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+/// Encodes the tokenizer vocabulary (limits, specials, ordered merges) into a CRC32C-guarded binary snapshot.
+pub fn vocab_snapshot_encode(tok: BpeTokenizer) -> Result<Vec<u8>, BpeError> {
+    let out: Vec<u8> = Vec.with_capacity(
+        SNAPSHOT_MIN_BYTES
+            .wrapping_add(tok.specials.len().wrapping_mul(16u64))
+            .wrapping_add(tok.merges.len().wrapping_mul(12u64)),
+    )
+    out.push(SNAPSHOT_MAGIC_0)
+    out.push(SNAPSHOT_MAGIC_1)
+    out.push(SNAPSHOT_MAGIC_2)
+    out.push(SNAPSHOT_MAGIC_3)
+    push_u16_le(mut out, SNAPSHOT_VERSION)
+    push_u32_le(mut out, tok.limits.max_input_bytes.to_u32())
+    push_u32_le(mut out, tok.limits.max_vocab_size)
+    push_u32_le(mut out, tok.limits.max_special_tokens.to_u32())
+    push_u32_le(mut out, tok.limits.max_special_len.to_u32())
+    push_u32_le(mut out, tok.specials.len().to_u32())
+    push_u32_le(mut out, tok.merges.len().to_u32())
+    for i in 0u64..tok.specials.len() {
+        let sp = tok.specials[i]
+        let slen = sp.text.len()
+        if slen > tok.limits.max_special_len || slen > 65535u64 {
+            return .Err(.InvalidSpecialToken)
+        }
+        push_u32_le(mut out, sp.id)
+        out.push(special_kind_to_u8(sp.kind))
+        push_u16_le(mut out, slen.to_u16())
+        for j in 0u64..slen {
+            out.push(sp.text.byte(j))
+        }
+    }
+    for i in 0u64..tok.merges.len() {
+        let r = tok.merges[i]
+        push_u32_le(mut out, r.left)
+        push_u32_le(mut out, r.right)
+        push_u32_le(mut out, r.merged_id)
+    }
+    if out.len().wrapping_add(SNAPSHOT_TRAILER_BYTES) > tok.limits.max_snapshot_bytes {
+        return .Err(.SnapshotTooLarge)
+    }
+    let checksum = crc32c(out)
+    push_u32_le(mut out, checksum)
+    .Ok(out)
+}
+
+/// Method alias for `vocab_snapshot_encode`.
+pub fn BpeTokenizer.vocab_snapshot_encode(tok: BpeTokenizer) -> Result<Vec<u8>, BpeError> {
+    vocab_snapshot_encode(tok)
+}
+
+/// Decodes and validates a CRC32C-guarded binary vocabulary snapshot.
+pub fn vocab_snapshot_decode(bytes: [u8]) -> Result<BpeTokenizer, BpeError> {
+    if bytes.len() > MAX_SNAPSHOT_BYTES {
+        return .Err(.SnapshotTooLarge)
+    }
+    if bytes.len() < SNAPSHOT_MIN_BYTES {
+        return .Err(.SnapshotTruncated)
+    }
+    if bytes[0u64] != SNAPSHOT_MAGIC_0
+        || bytes[1u64] != SNAPSHOT_MAGIC_1
+        || bytes[2u64] != SNAPSHOT_MAGIC_2
+        || bytes[3u64] != SNAPSHOT_MAGIC_3
+    {
+        return .Err(.BadSnapshotMagic)
+    }
+    let body_end = bytes.len().wrapping_sub(SNAPSHOT_TRAILER_BYTES)
+    let stored_crc = read_u32_le(bytes, body_end)?
+    let actual_crc = crc32c_slice(bytes, 0u64, body_end)
+    if stored_crc != actual_crc {
+        return .Err(.BadSnapshotChecksum)
+    }
+    let ver = read_u16_le(bytes, 4u64)?
+    if ver != SNAPSHOT_VERSION {
+        return .Err(.UnsupportedSnapshotVersion)
+    }
+    let max_input = read_u32_le(bytes, 6u64)?.to_u64()
+    let max_vocab = read_u32_le(bytes, 10u64)?
+    let max_special = read_u32_le(bytes, 14u64)?.to_u64()
+    let max_spec_len = read_u32_le(bytes, 18u64)?.to_u64()
+    let special_count = read_u32_le(bytes, 22u64)?.to_u64()
+    let merge_count = read_u32_le(bytes, 26u64)?.to_u64()
+    let limits = BpeLimits {
+        max_input_bytes: max_input,
+        max_vocab_size: max_vocab,
+        max_special_tokens: max_special,
+        max_special_len: max_spec_len,
+        max_snapshot_bytes: MAX_SNAPSHOT_BYTES,
+    }
+    validate_limits(limits)?
+    if special_count > limits.max_special_tokens {
+        return .Err(.TooManySpecialTokens)
+    }
+    let max_merges = limits.max_vocab_size.wrapping_sub(BASE_VOCAB_SIZE).to_u64()
+    if merge_count > max_merges {
+        return .Err(.InvalidVocabSize)
+    }
+    let tok = BpeTokenizer.with_limits(limits)
+    let pos = SNAPSHOT_HEADER_BYTES
+    for _i in 0u64..special_count {
+        if pos.wrapping_add(7u64) > body_end {
+            return .Err(.SnapshotTruncated)
+        }
+        let id = read_u32_le(bytes, pos)?
+        let kind = special_kind_from_u8(bytes[pos.wrapping_add(4u64)])?
+        let tlen = read_u16_le(bytes, pos.wrapping_add(5u64))?.to_u64()
+        pos = pos.wrapping_add(7u64)
+        if tlen == 0u64 || tlen > limits.max_special_len {
+            return .Err(.InvalidSpecialToken)
+        }
+        if pos.wrapping_add(tlen) > body_end {
+            return .Err(.SnapshotTruncated)
+        }
+        let sbuf = std.bytes.Bytes.with_capacity(tlen)
+        for j in 0u64..tlen {
+            sbuf.push_byte(bytes[pos.wrapping_add(j)])
+        }
+        let text = try {
+            sbuf.to_str()?
+        } catch {
+            std.Malformed { .. } => return .Err(.InvalidUtf8),
+        }
+        pos = pos.wrapping_add(tlen)
+        tok.register_special_with_id(id, text, kind)?
+    }
+    for _i in 0u64..merge_count {
+        if pos.wrapping_add(12u64) > body_end {
+            return .Err(.SnapshotTruncated)
+        }
+        let left = read_u32_le(bytes, pos)?
+        let right = read_u32_le(bytes, pos.wrapping_add(4u64))?
+        let merged_id = read_u32_le(bytes, pos.wrapping_add(8u64))?
+        pos = pos.wrapping_add(12u64)
+        tok.add_merge_rule(left, right, merged_id)?
+    }
+    if pos != body_end {
+        return .Err(.SnapshotTrailingBytes)
+    }
+    .Ok(tok)
+}
+
+priv fn push_f64_fixed(mut out: std.bytes.Bytes, v: f64, decimals: u64) {
+    let neg = v < 0.0f64
+    let abs_v = if neg { 0.0f64 - v } else { v }
+    let scale = 1u64
+    for _i in 0u64..decimals {
+        scale = scale * 10u64
+    }
+    let scaled = (abs_v * scale.to_f64() + 0.5f64).to_u64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    if neg && scaled > 0u64 {
+        out.push_byte(45u8)
+    }
+    out.push_u64(whole)
+    if decimals > 0u64 {
+        out.push_byte(46u8)
+        let div = scale / 10u64
+        while div > 0u64 {
+            let d = ((frac / div) % 10u64).to_u8()
+            out.push_byte(48u8 + d)
+            div = div / 10u64
+        }
+    }
+}
+
+/// Returns a deterministic JSON metrics summary of the tokenizer state.
+pub fn BpeTokenizer.snapshot_json(tok: BpeTokenizer) -> str {
+    let ratio = if tok.last_token_count == 0u64 {
+        0.0f64
+    } else {
+        tok.last_input_bytes.to_f64() / tok.last_token_count.to_f64()
+    }
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("{\"vocab_size\":")
+    out.push_u64(tok.vocab_size().to_u64())
+    out.push_str(",\"merge_count\":")
+    out.push_u64(tok.merge_count())
+    out.push_str(",\"special_count\":")
+    out.push_u64(tok.special_count())
+    out.push_str(",\"last_token_count\":")
+    out.push_u64(tok.last_token_count)
+    out.push_str(",\"compression_ratio\":")
+    push_f64_fixed(mut out, ratio, 4u64)
+    out.push_str("}")
+    out.into_str_lossy()
+}
