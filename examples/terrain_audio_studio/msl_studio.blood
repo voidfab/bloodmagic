@@ -1,0 +1,840 @@
+namespace terrain_audio_studio
+
+pub const MSL_TERRAIN_VP: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct TerrainUniforms {
+    uint vp_w;
+    uint vp_h;
+    uint grid_w;
+    uint grid_h;
+    float4 time_meta;   // time_s, cell_size, snow_line, water_line
+    float4 cam_pos;     // xyz, fov_tan
+    float4 cam_fwd;     // xyz, fog_density
+    float4 cam_right;   // xyz, fog_height_falloff
+    float4 cam_up;      // xyz, exposure
+    float4 sun_dir;     // xyz, frame_f
+    float4 sun_color;   // rgb, height_scale
+    float4 fog_color;   // rgb, basin_glow
+};
+
+static inline float tas_hash21(float2 p) {
+    p = fract(p * float2(127.1f, 311.7f));
+    p += dot(p, p + 41.7f);
+    return fract(p.x * p.y);
+}
+
+static inline float tas_noise2(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    f = f * f * (3.0f - 2.0f * f);
+    float a = tas_hash21(i);
+    float b = tas_hash21(i + float2(1.0f, 0.0f));
+    float c = tas_hash21(i + float2(0.0f, 1.0f));
+    float d = tas_hash21(i + float2(1.0f, 1.0f));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+static inline float tas_fbm2(float2 p, uint oct) {
+    float s = 0.0f, a = 0.5f, n = 0.0f;
+    float2x2 rot = float2x2(0.80f, -0.60f, 0.60f, 0.80f);
+    for (uint i = 0u; i < oct; ++i) {
+        s += tas_noise2(p) * a;
+        n += a;
+        p = rot * p * 2.03f + float2(11.3f, 6.7f);
+        a *= 0.5f;
+    }
+    return s / max(n, 1.0e-5f);
+}
+
+static inline float tas_bilerp(device const float* buf, uint w, uint h, float gx, float gy) {
+    float cx = clamp(gx, 0.0f, float(w - 1u) - 0.001f);
+    float cy = clamp(gy, 0.0f, float(h - 1u) - 0.001f);
+    uint x0 = uint(floor(cx));
+    uint y0 = uint(floor(cy));
+    uint x1 = min(x0 + 1u, w - 1u);
+    uint y1 = min(y0 + 1u, h - 1u);
+    float fx = cx - float(x0);
+    float fy = cy - float(y0);
+    float v00 = buf[y0 * w + x0];
+    float v10 = buf[y0 * w + x1];
+    float v01 = buf[y1 * w + x0];
+    float v11 = buf[y1 * w + x1];
+    return mix(mix(v00, v10, fx), mix(v01, v11, fx), fy);
+}
+
+static inline float tas_sample_world_h(
+    float2 xz,
+    device const float* heights,
+    uint gw,
+    uint gh,
+    float cs,
+    float hscale
+) {
+    float half_w = float(gw - 1u) * cs * 0.5f;
+    float half_h = float(gh - 1u) * cs * 0.5f;
+    float gx = (xz.x + half_w) / cs;
+    float gy = (xz.y + half_h) / cs;
+    if (gx < 0.0f || gy < 0.0f || gx > float(gw - 1u) || gy > float(gh - 1u)) {
+        return -10.0f;
+    }
+    float base = tas_bilerp(heights, gw, gh, gx, gy) * hscale;
+    float edge_x = min(gx, float(gw - 1u) - gx);
+    float edge_y = min(gy, float(gh - 1u) - gy);
+    float edge = smoothstep(0.0f, 5.0f, min(edge_x, edge_y));
+    float detail = (tas_fbm2(xz * 0.28f, 3u) - 0.5f) * 0.65f * edge;
+    return base + detail;
+}
+
+static inline float3 tas_terrain_normal(
+    float2 xz,
+    device const float* heights,
+    uint gw,
+    uint gh,
+    float cs,
+    float hscale
+) {
+    float e = max(cs * 0.35f, 0.22f);
+    float hl = tas_sample_world_h(xz - float2(e, 0.0f), heights, gw, gh, cs, hscale);
+    float hr = tas_sample_world_h(xz + float2(e, 0.0f), heights, gw, gh, cs, hscale);
+    float hd = tas_sample_world_h(xz - float2(0.0f, e), heights, gw, gh, cs, hscale);
+    float hu = tas_sample_world_h(xz + float2(0.0f, e), heights, gw, gh, cs, hscale);
+    return normalize(float3(hl - hr, 2.0f * e, hd - hu));
+}
+
+static inline float3 tas_triplanar_w(float3 n, float sharp) {
+    float3 a = pow(abs(normalize(n)), float3(max(sharp, 1.0f)));
+    return a / max(a.x + a.y + a.z, 1.0e-5f);
+}
+
+static inline float3 tas_biome_splat(
+    float elev,
+    float slope_v,
+    float sed_m,
+    float flow_m,
+    float snow_line,
+    float water_line
+) {
+    float3 c_rock = float3(0.095f, 0.118f, 0.155f);
+    float3 c_lichen = float3(0.165f, 0.355f, 0.340f);
+    float3 c_snow = float3(0.765f, 0.840f, 0.905f);
+    float3 c_silt = float3(0.130f, 0.175f, 0.195f);
+
+    float w_rock = smoothstep(0.30f, 0.74f, slope_v) + 0.16f;
+    float w_snow = smoothstep(snow_line - 3.5f, snow_line + 3.5f, elev)
+        * (1.0f - smoothstep(0.46f, 0.86f, slope_v));
+    float low_band = 1.0f - smoothstep(water_line - 0.8f, water_line + 4.2f, elev);
+    float w_silt = clamp(max(low_band, sed_m * 0.78f + flow_m * 0.58f) * (1.0f - slope_v * 0.58f), 0.0f, 1.0f);
+    float w_lichen = clamp((1.0f - smoothstep(0.26f, 0.62f, slope_v)) * (1.0f - w_snow * 0.86f) * (1.0f - w_silt * 0.45f), 0.0f, 1.0f);
+    float inv_s = 1.0f / max(w_rock + w_lichen + w_snow + w_silt, 1.0e-5f);
+    return (c_rock * w_rock + c_lichen * w_lichen + c_snow * w_snow + c_silt * w_silt) * inv_s;
+}
+
+static inline float3 tas_sky(float3 rd, float3 sun_dir, float3 sun_col, float time_s) {
+    float h = clamp(rd.y, 0.0f, 1.0f);
+    float3 zenith = float3(0.014f, 0.022f, 0.044f);
+    float3 mid = float3(0.032f, 0.058f, 0.098f);
+    float3 horizon = float3(0.088f, 0.148f, 0.212f);
+    float3 col = mix(horizon, mid, smoothstep(0.0f, 0.28f, h));
+    col = mix(col, zenith, smoothstep(0.20f, 0.85f, h));
+
+    float align = max(dot(rd, sun_dir), 0.0f);
+    float band = 1.0f - clamp(abs(rd.y) * 3.2f, 0.0f, 1.0f);
+    col += float3(0.62f, 0.39f, 0.18f) * pow(align, 7.0f) * band * 0.72f;
+    col += float3(0.14f, 0.42f, 0.56f) * pow(align, 2.8f) * (1.0f - h) * 0.34f;
+    col += sun_col * smoothstep(0.9970f, 0.9994f, align) * 2.1f;
+
+    if (rd.y > 0.015f) {
+        float t = 14.0f / (rd.y + 0.08f);
+        float2 cuv = rd.xz * t * 0.036f + float2(time_s * 0.018f, -time_s * 0.009f);
+        float base = tas_fbm2(cuv, 4u);
+        float det = tas_fbm2(cuv * 2.4f + float2(time_s * 0.014f, 4.1f), 3u);
+        float dens = smoothstep(0.42f, 0.80f, base * 0.82f + det * 0.24f);
+        float3 c_dark = float3(0.034f, 0.056f, 0.088f);
+        float3 c_rim = mix(float3(0.18f, 0.36f, 0.46f), sun_col * 0.78f, clamp(align * 1.35f, 0.0f, 1.0f));
+        float3 c_col = mix(c_dark, c_rim, clamp(base * 0.65f + pow(align, 4.0f) * 0.55f, 0.0f, 1.0f));
+        col = mix(col, c_col, dens * smoothstep(0.015f, 0.18f, rd.y) * 0.68f);
+    }
+    return col;
+}
+
+static inline float3 tas_aces(float3 c) {
+    float3 x = clamp(c, float3(0.0f), float3(64.0f));
+    return clamp((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), float3(0.0f), float3(1.0f));
+}
+
+kernel void tas_terrain_render(
+    constant TerrainUniforms& u [[buffer(0)]],
+    device const float* heights [[buffer(1)]],
+    device const float* sed_masks [[buffer(2)]],
+    device const float* flow_masks [[buffer(3)]],
+    device float4* out_rgba [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.vp_w || gid.y >= u.vp_h) return;
+    float2 px = float2(gid) + 0.5f;
+    float aspect = float(u.vp_w) / float(u.vp_h);
+    float sx = (2.0f * px.x / float(u.vp_w) - 1.0f) * u.cam_pos.w * aspect;
+    float sy = (1.0f - 2.0f * px.y / float(u.vp_h)) * u.cam_pos.w;
+
+    float3 ro = u.cam_pos.xyz;
+    float3 rd = normalize(u.cam_fwd.xyz + u.cam_right.xyz * sx + u.cam_up.xyz * sy);
+    float3 sun_dir = normalize(u.sun_dir.xyz);
+    float3 sun_col = u.sun_color.xyz;
+    float cs = u.time_meta.y;
+    float snow_line = u.time_meta.z;
+    float water_line = u.time_meta.w;
+    float hscale = u.sun_color.w;
+    float time_s = u.time_meta.x;
+    float half_w = float(u.grid_w - 1u) * cs * 0.5f;
+    float half_h = float(u.grid_h - 1u) * cs * 0.5f;
+
+    float3 sky = tas_sky(rd, sun_dir, sun_col, time_s);
+    float3 col = sky;
+
+    float t = 1.5f;
+    float prev_t = t;
+    float prev_d = 100.0f;
+    bool hit = false;
+    float hit_t = 0.0f;
+
+    for (int i = 0; i < 120; ++i) {
+        float3 p = ro + rd * t;
+        if (t > 165.0f) break;
+        if (abs(p.x) <= half_w && abs(p.z) <= half_h) {
+            float th = tas_sample_world_h(p.xz, heights, u.grid_w, u.grid_h, cs, hscale);
+            float d = p.y - th;
+            if (d <= 0.0f) {
+                float f = clamp(prev_d / max(prev_d - d, 1.0e-4f), 0.0f, 1.0f);
+                hit_t = mix(prev_t, t, f);
+                hit = true;
+                break;
+            }
+            prev_t = t;
+            prev_d = d;
+            t += clamp(d * 0.48f + 0.14f, 0.14f, 2.2f);
+        } else {
+            prev_t = t;
+            prev_d = 20.0f;
+            t += 1.4f;
+        }
+    }
+
+    // Water basin plane extends cleanly to the atmospheric horizon
+    bool hit_water = false;
+    float water_t = 1.0e9f;
+    if (rd.y < -0.001f) {
+        float wt = (water_line - ro.y) / rd.y;
+        if (wt > 0.5f && wt < 260.0f) {
+            water_t = wt;
+            hit_water = true;
+        }
+    }
+
+    if (hit && (!hit_water || hit_t <= water_t)) {
+        float3 wp = ro + rd * hit_t;
+        float gx = (wp.x + half_w) / cs;
+        float gy = (wp.z + half_h) / cs;
+        float sed_m = tas_bilerp(sed_masks, u.grid_w, u.grid_h, gx, gy);
+        float flow_m = tas_bilerp(flow_masks, u.grid_w, u.grid_h, gx, gy);
+        float3 n = tas_terrain_normal(wp.xz, heights, u.grid_w, u.grid_h, cs, hscale);
+        float slope_v = clamp(sqrt(max(0.0f, 1.0f - n.y * n.y)), 0.0f, 1.0f);
+
+        float3 tw = tas_triplanar_w(n, 4.0f);
+        float det_x = tas_fbm2(wp.yz * 0.85f, 2u);
+        float det_y = tas_fbm2(wp.xz * 0.85f, 2u);
+        float det_z = tas_fbm2(wp.xy * 0.85f, 2u);
+        float detail = mix(0.82f, 1.18f, det_x * tw.x + det_y * tw.y + det_z * tw.z);
+
+        // Soft rock strata bands along elevation
+        float strata = 0.94f + 0.06f * sin(wp.y * 1.6f + det_y * 2.2f);
+        float3 albedo = tas_biome_splat(wp.y, slope_v, sed_m, flow_m, snow_line, water_line) * detail * strata;
+
+        // Subtle cyan sheen in eroded hydraulic flow channels
+        float stream = smoothstep(0.32f, 0.82f, flow_m) * (1.0f - smoothstep(0.45f, 0.85f, slope_v));
+        albedo = mix(albedo, float3(0.18f, 0.48f, 0.56f), stream * 0.52f);
+
+        // Self-shadow march toward sun
+        float shadow = 1.0f;
+        float st = 0.65f;
+        for (int s = 0; s < 22; ++s) {
+            float3 sp = wp + n * 0.25f + sun_dir * st;
+            if (abs(sp.x) >= half_w || abs(sp.z) >= half_h) break;
+            float sh = tas_sample_world_h(sp.xz, heights, u.grid_w, u.grid_h, cs, hscale);
+            float diff = sp.y - sh;
+            if (diff < 0.0f) {
+                shadow = 0.16f;
+                break;
+            }
+            shadow = min(shadow, clamp(diff * 0.35f + 0.22f, 0.18f, 1.0f));
+            st += clamp(diff * 0.55f + 0.55f, 0.55f, 2.8f);
+        }
+
+        float ndl = max(dot(n, sun_dir), 0.0f);
+        float3 v = -rd;
+        float3 hvec = normalize(sun_dir + v);
+        float spec_pow = mix(18.0f, 72.0f, max(stream, smoothstep(snow_line, snow_line + 4.0f, wp.y)));
+        float spec = pow(max(dot(n, hvec), 0.0f), spec_pow) * shadow * (0.08f + 0.34f * stream);
+
+        float ao = clamp(0.68f + 0.34f * n.y - 0.14f * sed_m, 0.34f, 1.0f);
+        float3 amb = mix(float3(0.085f, 0.145f, 0.195f), float3(0.165f, 0.285f, 0.355f), max(n.y, 0.0f)) * ao;
+        float3 lit = albedo * (sun_col * ndl * shadow * 2.15f + amb) + sun_col * spec;
+
+        // Subtle rim glow facing sea-glass horizon
+        float rim = pow(1.0f - max(dot(n, v), 0.0f), 3.0f);
+        lit += float3(0.14f, 0.36f, 0.46f) * rim * ao * 0.44f;
+
+        float dist = hit_t;
+        float h_atten = exp(-max(wp.y - water_line, 0.0f) * max(u.cam_right.w, 0.0f));
+        float fog_amt = clamp(1.0f - exp(-dist * max(u.cam_fwd.w, 0.0f) * (0.34f + 0.66f * h_atten)), 0.0f, 0.86f);
+        col = mix(lit * max(u.cam_up.w, 0.1f), u.fog_color.xyz, fog_amt);
+    } else if (hit_water) {
+        float3 wp = ro + rd * water_t;
+        float ripple = (tas_fbm2(wp.xz * 0.85f + float2(time_s * 0.32f, -time_s * 0.21f), 2u) - 0.5f) * 0.06f;
+        float3 wn = normalize(float3(ripple, 1.0f, ripple * 0.8f));
+        float ndv = clamp(dot(wn, -rd), 0.0f, 1.0f);
+        float fres = 0.03f + 0.97f * pow(1.0f - ndv, 5.0f);
+        float3 refl = tas_sky(reflect(rd, wn), sun_dir, sun_col, time_s);
+        float3 deep = float3(0.022f, 0.068f, 0.098f);
+        float spec = pow(max(dot(wn, normalize(sun_dir - rd)), 0.0f), 96.0f) * 1.1f;
+        float3 wcol = mix(deep, refl, clamp(fres * 1.1f + 0.12f, 0.0f, 0.92f)) + sun_col * spec;
+        float fog_amt = clamp(1.0f - exp(-water_t * max(u.cam_fwd.w, 0.0f) * 0.95f), 0.0f, 0.92f);
+        col = mix(wcol * max(u.cam_up.w, 0.1f), u.fog_color.xyz, fog_amt);
+    }
+
+    // Subtle Dark Aero vignette
+    float2 uv = px / float2(u.vp_w, u.vp_h);
+    float vig = 1.0f - 0.26f * dot(uv - 0.5f, uv - 0.5f) * 2.2f;
+    out_rgba[gid.y * u.vp_w + gid.x] = float4(tas_aces(col * vig), 1.0f);
+}
+"""
+
+pub const MSL_BVH_VP: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct BvhUniforms {
+    uint vp_w;
+    uint vp_h;
+    uint frame;
+    uint hit_count;
+    float4 time_meta;   // time_s, yaw, pitch, dist
+    float4 cam_pos;     // xyz, fov_tan
+    float4 cam_fwd;     // xyz, grid_w
+    float4 cam_right;   // xyz, grid_h
+    float4 cam_up;      // xyz, cell_size
+};
+
+static inline float tb_bilerp(device const float* buf, uint w, uint h, float gx, float gy) {
+    float cx = clamp(gx, 0.0f, float(w - 1u) - 0.001f);
+    float cy = clamp(gy, 0.0f, float(h - 1u) - 0.001f);
+    uint x0 = uint(floor(cx));
+    uint y0 = uint(floor(cy));
+    uint x1 = min(x0 + 1u, w - 1u);
+    uint y1 = min(y0 + 1u, h - 1u);
+    float fx = cx - float(x0);
+    float fy = cy - float(y0);
+    return mix(
+        mix(buf[y0 * w + x0], buf[y0 * w + x1], fx),
+        mix(buf[y1 * w + x0], buf[y1 * w + x1], fx),
+        fy
+    );
+}
+
+static inline float tb_sample_h(float2 xz, device const float* heights, uint gw, uint gh, float cs) {
+    float hw = float(gw - 1u) * cs * 0.5f;
+    float hh = float(gh - 1u) * cs * 0.5f;
+    float gx = (xz.x + hw) / cs;
+    float gy = (xz.y + hh) / cs;
+    if (gx < 0.0f || gy < 0.0f || gx > float(gw - 1u) || gy > float(gh - 1u)) return -999.0f;
+    return tb_bilerp(heights, gw, gh, gx, gy) * 0.65f;
+}
+
+static inline float3 tb_aces(float3 c) {
+    float3 x = clamp(c, float3(0.0f), float3(64.0f));
+    return clamp((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), float3(0.0f), float3(1.0f));
+}
+
+kernel void tas_bvh_render(
+    constant BvhUniforms& u [[buffer(0)]],
+    device const float* heights [[buffer(1)]],
+    device float4* out_rgba [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.vp_w || gid.y >= u.vp_h) return;
+    float2 px = float2(gid) + 0.5f;
+    float2 uv = px / float2(u.vp_w, u.vp_h);
+    float aspect = float(u.vp_w) / float(u.vp_h);
+    float sx = (2.0f * uv.x - 1.0f) * u.cam_pos.w * aspect;
+    float sy = (1.0f - 2.0f * uv.y) * u.cam_pos.w;
+
+    float3 ro = u.cam_pos.xyz;
+    float3 rd = normalize(u.cam_fwd.xyz + u.cam_right.xyz * sx + u.cam_up.xyz * sy);
+    uint gw = uint(u.cam_fwd.w + 0.5f);
+    uint gh = uint(u.cam_right.w + 0.5f);
+    float cs = u.cam_up.w;
+    float hw = float(gw - 1u) * cs * 0.5f;
+    float hh = float(gh - 1u) * cs * 0.5f;
+
+    float3 col = mix(float3(0.016f, 0.026f, 0.044f), float3(0.030f, 0.048f, 0.078f), 1.0f - uv.y);
+    float rg = exp(-length(uv - float2(0.50f, 0.52f)) * 2.1f);
+    col += float3(0.020f, 0.068f, 0.088f) * rg;
+
+    // Ground reference plane grid
+    if (rd.y < -0.002f) {
+        float gt = (0.0f - ro.y) / rd.y;
+        if (gt > 0.5f && gt < 180.0f) {
+            float3 gp = ro + rd * gt;
+            float gx = abs(fract(gp.x * 0.16f + 0.5f) - 0.5f);
+            float gy = abs(fract(gp.z * 0.16f + 0.5f) - 0.5f);
+            float line = max(smoothstep(0.022f, 0.003f, gx), smoothstep(0.022f, 0.003f, gy));
+            float fade = exp(-gt * 0.014f);
+            col += float3(0.11f, 0.25f, 0.34f) * line * fade * 0.26f;
+        }
+    }
+
+    // Raymarch subdued terrain relief behind wireframe AABBs
+    float t = 2.0f, prev_t = t, prev_d = 100.0f;
+    bool hit = false;
+    float hit_t = 0.0f;
+    for (int i = 0; i < 84; ++i) {
+        float3 p = ro + rd * t;
+        if (t > 140.0f) break;
+        if (abs(p.x) <= hw && abs(p.z) <= hh) {
+            float h = tb_sample_h(p.xz, heights, gw, gh, cs);
+            float d = p.y - h;
+            if (d <= 0.0f) {
+                float f = clamp(prev_d / max(prev_d - d, 1.0e-4f), 0.0f, 1.0f);
+                hit_t = mix(prev_t, t, f);
+                hit = true;
+                break;
+            }
+            prev_t = t;
+            prev_d = d;
+            t += clamp(d * 0.52f + 0.25f, 0.25f, 2.8f);
+        } else {
+            prev_t = t;
+            prev_d = 20.0f;
+            t += 1.8f;
+        }
+    }
+
+    if (hit) {
+        float3 wp = ro + rd * hit_t;
+        float e = cs * 0.5f;
+        float hl = tb_sample_h(wp.xz - float2(e, 0.0f), heights, gw, gh, cs);
+        float hr = tb_sample_h(wp.xz + float2(e, 0.0f), heights, gw, gh, cs);
+        float hd = tb_sample_h(wp.xz - float2(0.0f, e), heights, gw, gh, cs);
+        float hu = tb_sample_h(wp.xz + float2(0.0f, e), heights, gw, gh, cs);
+        float3 n = normalize(float3(hl - hr, 2.0f * e, hd - hu));
+        float3 ld = normalize(float3(0.48f, 0.62f, 0.62f));
+        float ndl = max(dot(n, ld), 0.0f);
+        float contour = smoothstep(0.08f, 0.01f, abs(fract(wp.y * 0.36f) - 0.5f));
+        float3 base = float3(0.042f, 0.072f, 0.105f) * (0.45f + 0.85f * ndl);
+        base += float3(0.11f, 0.31f, 0.40f) * contour * 0.24f;
+        float rim = pow(1.0f - max(dot(n, -rd), 0.0f), 3.0f);
+        base += float3(0.09f, 0.26f, 0.34f) * rim * 0.32f;
+        float fog = clamp(1.0f - exp(-hit_t * 0.0085f), 0.0f, 0.68f);
+        col = mix(base, col, fog);
+    }
+
+    out_rgba[gid.y * u.vp_w + gid.x] = float4(tb_aces(col * 1.18f), 1.0f);
+}
+"""
+
+pub const MSL_AUDIO_VP: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct AudioUniforms {
+    uint vp_w;
+    uint vp_h;
+    uint frame;
+    uint pad0;
+    float4 time_meta;   // time_s, rms_norm, peak_norm, energy
+};
+
+static inline float3 ta_aces(float3 c) {
+    float3 x = clamp(c, float3(0.0f), float3(64.0f));
+    return clamp((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), float3(0.0f), float3(1.0f));
+}
+
+kernel void tas_audio_render(
+    constant AudioUniforms& u [[buffer(0)]],
+    device float4* out_rgba [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.vp_w || gid.y >= u.vp_h) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(u.vp_w, u.vp_h);
+    float t = u.time_meta.x;
+    float energy = clamp(u.time_meta.w, 0.1f, 1.5f);
+
+    float3 col = mix(float3(0.015f, 0.024f, 0.042f), float3(0.028f, 0.044f, 0.072f), 1.0f - uv.y);
+    float gx = abs(fract(uv.x * 26.0f) - 0.5f);
+    float gy = abs(fract(uv.y * 18.0f) - 0.5f);
+    float grid = max(smoothstep(0.025f, 0.004f, gx), smoothstep(0.025f, 0.004f, gy));
+    col += float3(0.055f, 0.135f, 0.180f) * grid * 0.22f;
+
+    // Gentle acoustic chamber glow behind DAG + bottom analyzers
+    float g1 = exp(-length(uv - float2(0.50f, 0.26f)) * 2.2f);
+    float g2 = exp(-length(uv - float2(0.24f, 0.72f)) * 2.6f);
+    float g3 = exp(-length(uv - float2(0.78f, 0.72f)) * 2.6f);
+    col += float3(0.022f, 0.078f, 0.098f) * g1 * (0.85f + 0.25f * energy);
+    col += float3(0.018f, 0.068f, 0.062f) * g2;
+    col += float3(0.046f, 0.036f, 0.018f) * g3;
+
+    // Subtle harmonic sine ribbons in background
+    for (int i = 0; i < 3; ++i) {
+        float fi = float(i);
+        float y_w = 0.26f + (fi - 1.0f) * 0.055f
+            + sin(uv.x * (6.2f + fi * 1.8f) + t * (1.1f + fi * 0.25f)) * 0.022f * energy;
+        float d = abs(uv.y - y_w);
+        col += float3(0.04f, 0.14f, 0.19f) * exp(-d * 130.0f) * 0.24f;
+    }
+
+    out_rgba[gid.y * u.vp_w + gid.x] = float4(ta_aces(col * 1.15f), 1.0f);
+}
+"""
+
+pub const MSL_FLEX_VP: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct FlexUniforms {
+    uint vp_w;
+    uint vp_h;
+    uint frame;
+    uint preset_id;
+    float4 time_meta;   // time_s, line_count, gap_main, gap_cross
+};
+
+static inline float3 tf_aces(float3 c) {
+    float3 x = clamp(c, float3(0.0f), float3(64.0f));
+    return clamp((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), float3(0.0f), float3(1.0f));
+}
+
+kernel void tas_flex_render(
+    constant FlexUniforms& u [[buffer(0)]],
+    device float4* out_rgba [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.vp_w || gid.y >= u.vp_h) return;
+    float2 px = float2(gid) + 0.5f;
+    float2 uv = px / float2(u.vp_w, u.vp_h);
+
+    float3 col = mix(float3(0.015f, 0.023f, 0.040f), float3(0.026f, 0.040f, 0.066f), 1.0f - uv.y);
+
+    // Architectural drafting dot grid
+    float2 dp = abs(fmod(px + 24.0f, 24.0f) - 12.0f);
+    float dot_m = smoothstep(1.4f, 0.4f, length(dp));
+    col += float3(0.14f, 0.30f, 0.38f) * dot_m * 0.16f;
+
+    float g1 = exp(-length(uv - float2(0.32f, 0.34f)) * 2.3f);
+    float g2 = exp(-length(uv - float2(0.74f, 0.72f)) * 2.5f);
+    col += float3(0.020f, 0.068f, 0.090f) * g1;
+    col += float3(0.018f, 0.062f, 0.056f) * g2;
+
+    out_rgba[gid.y * u.vp_w + gid.x] = float4(tf_aces(col * 1.12f), 1.0f);
+}
+"""
+
+pub const MSL_COMPOSE_STUDIO: str = """
+struct StudioUniforms {
+    uint px_w;
+    uint px_h;
+    uint mode_id;
+    float time_s;
+    uint rect_count;
+    uint line_count;
+    uint dot_count;
+    uint pad0;
+    uint vp_w;
+    uint vp_h;
+    uint pad1;
+    uint pad2;
+    float4 transition;
+    float4 vp_rect;
+    float4 bg_color;
+    float4 grid_color;
+};
+
+struct RectCmd {
+    float x;
+    float y;
+    float w;
+    float h;
+    float radius;
+    float border_w;
+    uint fill_rgba;
+    uint border_rgba;
+    uint flags;
+    uint pad;
+};
+
+struct LineCmd {
+    float x0;
+    float y0;
+    float x1;
+    float y1;
+    float width;
+    uint rgba;
+    uint flags;
+    float dash_period;
+};
+
+struct DotCmd {
+    float x;
+    float y;
+    float r;
+    uint rgba;
+    uint flags;
+    float glow;
+};
+
+constant uint TAS_TILE_RECT_CAP = 96u;
+constant uint TAS_TILE_LINE_CAP = 384u;
+constant uint TAS_TILE_DOT_CAP = 64u;
+
+static inline float4 tas_unpack(uint p) {
+    return float4(
+        float(p & 255u) / 255.0f,
+        float((p >> 8u) & 255u) / 255.0f,
+        float((p >> 16u) & 255u) / 255.0f,
+        float((p >> 24u) & 255u) / 255.0f
+    );
+}
+
+static inline float3 tas_over(float3 dst, float3 src, float a) {
+    float c = clamp(a, 0.0f, 1.0f);
+    return dst * (1.0f - c) + src * c;
+}
+
+static inline float tas_sd_rrect(float2 p, float2 b, float r) {
+    float rr = min(r, min(b.x, b.y));
+    float2 q = abs(p) - b + float2(rr);
+    return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - rr;
+}
+
+static inline float tas_sd_seg(float2 p, float2 a, float2 b) {
+    float2 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1.0e-5f), 0.0f, 1.0f);
+    return length(pa - ba * h);
+}
+
+static inline float3 tas_apply_rect(float3 col, float2 p, RectCmd rc, float aa) {
+    float2 half_s = float2(rc.w, rc.h) * 0.5f;
+    float2 center = float2(rc.x, rc.y) + half_s;
+    float d = tas_sd_rrect(p - center, half_s, rc.radius);
+    if ((rc.flags & 1u) != 0u && d > 0.0f && d < 22.0f) {
+        col = tas_over(col, float3(0.0f), exp(-d * 0.19f) * 0.36f);
+    }
+    if ((rc.flags & 4u) != 0u && d > -1.0f && d < 16.0f) {
+        float4 bc = tas_unpack(rc.border_rgba);
+        col = tas_over(col, bc.rgb, exp(-max(d, 0.0f) * 0.24f) * bc.a * 0.32f);
+    }
+    float4 fc = tas_unpack(rc.fill_rgba);
+    if (fc.a > 0.001f && d < aa + 0.5f) {
+        col = tas_over(col, fc.rgb, fc.a * smoothstep(aa, -aa, d));
+    }
+    if (rc.border_w > 0.01f) {
+        float4 bc = tas_unpack(rc.border_rgba);
+        if (bc.a > 0.001f) {
+            float bd = abs(d + rc.border_w * 0.5f) - rc.border_w * 0.5f;
+            if (bd < aa + 0.5f) {
+                float mask = 1.0f;
+                if ((rc.flags & 2u) != 0u) {
+                    float perim = (p.x - rc.x) + (p.y - rc.y);
+                    mask = (fmod(abs(perim), 10.0f) < 5.5f) ? 1.0f : 0.0f;
+                }
+                if ((rc.flags & 16u) != 0u && p.y < rc.y + rc.h * 0.18f) {
+                    mask *= 1.18f;
+                }
+                col = tas_over(col, bc.rgb, min(bc.a * mask, 1.0f) * smoothstep(aa, -aa, bd));
+            }
+        }
+    }
+    return col;
+}
+
+static inline float3 tas_apply_line(float3 col, float2 p, LineCmd ln, float aa) {
+    float2 a = float2(ln.x0, ln.y0), b = float2(ln.x1, ln.y1);
+    float d = tas_sd_seg(p, a, b) - ln.width * 0.5f;
+    float4 c = tas_unpack(ln.rgba);
+    if ((ln.flags & 8u) != 0u && d < 9.0f) {
+        col = tas_over(col, c.rgb, exp(-max(d, 0.0f) * 0.42f) * c.a * 0.32f);
+    }
+    if (d < aa + 1.0f) {
+        float mask = 1.0f;
+        if ((ln.flags & 1u) != 0u && ln.dash_period > 1.0f) {
+            float2 ba = b - a;
+            float along = dot(p - a, normalize(ba));
+            mask = (fmod(max(along, 0.0f), ln.dash_period) < ln.dash_period * 0.56f) ? 1.0f : 0.0f;
+        }
+        col = tas_over(col, c.rgb, c.a * mask * smoothstep(aa, -aa, d));
+    }
+    return col;
+}
+
+static inline float3 tas_apply_dot(float3 col, float2 p, DotCmd dt, float aa) {
+    float d = length(p - float2(dt.x, dt.y)) - dt.r;
+    float4 c = tas_unpack(dt.rgba);
+    if (dt.glow > 0.01f && d < dt.r * 2.5f + 8.0f) {
+        col = tas_over(col, c.rgb, exp(-max(d, 0.0f) / max(dt.glow, 0.5f)) * c.a * 0.38f);
+    }
+    if ((dt.flags & 2u) != 0u) {
+        float rd = abs(d) - 1.1f;
+        if (rd < aa + 1.0f) col = tas_over(col, c.rgb, c.a * smoothstep(aa, -aa, rd));
+    } else if (d < aa + 1.0f) {
+        col = tas_over(col, c.rgb, c.a * smoothstep(aa, -aa, d));
+    }
+    return col;
+}
+
+kernel void tas_compose(
+    constant StudioUniforms& u [[buffer(0)]],
+    device const RectCmd* rects [[buffer(1)]],
+    device const LineCmd* lines [[buffer(2)]],
+    device const DotCmd* dots [[buffer(3)]],
+    device const float4* terrain_rgba [[buffer(4)]],
+    device const float4* bvh_rgba [[buffer(5)]],
+    device const float4* audio_rgba [[buffer(6)]],
+    device const float4* flex_rgba [[buffer(7)]],
+    device uchar4* out_bgra [[buffer(8)]],
+    constant BmtgParams& tp [[buffer(9)]],
+    device const uchar* atlas [[buffer(10)]],
+    device const BmtgGlyphQuad* quads [[buffer(11)]],
+    device const uint* tile_counts [[buffer(12)]],
+    device const uint* tile_indices [[buffer(13)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    threadgroup uint t_rects[TAS_TILE_RECT_CAP];
+    threadgroup uint t_lines[TAS_TILE_LINE_CAP];
+    threadgroup uint t_dots[TAS_TILE_DOT_CAP];
+    threadgroup uint t_rcnt;
+    threadgroup uint t_lcnt;
+    threadgroup uint t_dcnt;
+
+    float tx0 = float(tgid.x * 16u);
+    float ty0 = float(tgid.y * 16u);
+    float tx1 = tx0 + 16.0f;
+    float ty1 = ty0 + 16.0f;
+    uint lidx = tid.y * 16u + tid.x;
+    if (lidx == 0u) { t_rcnt = 0u; t_lcnt = 0u; t_dcnt = 0u; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = lidx; i < u.rect_count; i += 256u) {
+        RectCmd rc = rects[i];
+        float pad = ((rc.flags & 1u) != 0u) ? 24.0f : 16.0f;
+        if (rc.x + rc.w + pad >= tx0 && rc.x - pad <= tx1 &&
+            rc.y + rc.h + pad >= ty0 && rc.y - pad <= ty1) {
+            uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_rcnt, 1u, memory_order_relaxed);
+            if (slot < TAS_TILE_RECT_CAP) t_rects[slot] = i;
+        }
+    }
+    for (uint i = lidx; i < u.line_count; i += 256u) {
+        LineCmd ln = lines[i];
+        float pad = ln.width + (((ln.flags & 8u) != 0u) ? 9.0f : 4.0f);
+        if (max(ln.x0, ln.x1) + pad >= tx0 && min(ln.x0, ln.x1) - pad <= tx1 &&
+            max(ln.y0, ln.y1) + pad >= ty0 && min(ln.y0, ln.y1) - pad <= ty1) {
+            uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_lcnt, 1u, memory_order_relaxed);
+            if (slot < TAS_TILE_LINE_CAP) t_lines[slot] = i;
+        }
+    }
+    for (uint i = lidx; i < u.dot_count; i += 256u) {
+        DotCmd dt = dots[i];
+        float pad = dt.r + dt.glow * 2.5f + 8.0f;
+        if (dt.x + pad >= tx0 && dt.x - pad <= tx1 &&
+            dt.y + pad >= ty0 && dt.y - pad <= ty1) {
+            uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_dcnt, 1u, memory_order_relaxed);
+            if (slot < TAS_TILE_DOT_CAP) t_dots[slot] = i;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid.x >= u.px_w || gid.y >= u.px_h) return;
+
+    uint rcnt = min(t_rcnt, TAS_TILE_RECT_CAP);
+    uint lcnt = min(t_lcnt, TAS_TILE_LINE_CAP);
+    uint dcnt = min(t_dcnt, TAS_TILE_DOT_CAP);
+    if (lidx == 0u) {
+        for (uint a = 1u; a < rcnt; ++a) {
+            uint key = t_rects[a]; uint b = a;
+            while (b > 0u && t_rects[b - 1u] > key) { t_rects[b] = t_rects[b - 1u]; --b; }
+            t_rects[b] = key;
+        }
+        for (uint a = 1u; a < lcnt; ++a) {
+            uint key = t_lines[a]; uint b = a;
+            while (b > 0u && t_lines[b - 1u] > key) { t_lines[b] = t_lines[b - 1u]; --b; }
+            t_lines[b] = key;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float2 p = float2(float(gid.x) + 0.5f, float(gid.y) + 0.5f);
+    float aa = 0.78f;
+
+    float3 col = mix(float3(0.027f, 0.039f, 0.063f), float3(0.047f, 0.068f, 0.106f), p.y / float(u.px_h));
+    float d_mid = length(p - float2(580.0f, 360.0f));
+    col += float3(0.015f, 0.042f, 0.062f) * exp(-d_mid * 0.0022f);
+    float gx = abs(fmod(p.x + 28.0f, 28.0f) - 14.0f);
+    float gy = abs(fmod(p.y + 28.0f, 28.0f) - 14.0f);
+    col = tas_over(col, u.grid_color.rgb, smoothstep(1.0f, 0.2f, length(float2(gx, gy))) * u.grid_color.a);
+
+    for (uint i = 0u; i < rcnt; ++i) {
+        RectCmd rc = rects[t_rects[i]];
+        if ((rc.flags & 8u) == 0u) col = tas_apply_rect(col, p, rc, aa);
+    }
+
+    float4 vr = u.vp_rect;
+    if (p.x >= vr.x && p.x < vr.x + vr.z && p.y >= vr.y && p.y < vr.y + vr.w) {
+        uint px = min(uint(p.x - vr.x), u.vp_w - 1u);
+        uint py = min(uint(p.y - vr.y), u.vp_h - 1u);
+        uint vi = py * u.vp_w + px;
+        if (u.mode_id == 0u) col = terrain_rgba[vi].rgb;
+        else if (u.mode_id == 1u) col = bvh_rgba[vi].rgb;
+        else if (u.mode_id == 2u) col = audio_rgba[vi].rgb;
+        else col = flex_rgba[vi].rgb;
+    }
+
+    for (uint i = 0u; i < lcnt; ++i) {
+        LineCmd ln = lines[t_lines[i]];
+        if ((ln.flags & 4u) == 0u) col = tas_apply_line(col, p, ln, aa);
+    }
+    for (uint i = 0u; i < dcnt; ++i) {
+        DotCmd dt = dots[t_dots[i]];
+        if ((dt.flags & 1u) == 0u) col = tas_apply_dot(col, p, dt, aa);
+    }
+
+    col = bmtg_lin_to_srgb(bmtg_apply_tile_glyphs(
+        bmtg_srgb_to_lin(col), gid.x, gid.y, 0u, tp, atlas, quads, tile_counts, tile_indices
+    ));
+
+    for (uint i = 0u; i < rcnt; ++i) {
+        RectCmd rc = rects[t_rects[i]];
+        if ((rc.flags & 8u) != 0u) col = tas_apply_rect(col, p, rc, aa);
+    }
+    for (uint i = 0u; i < lcnt; ++i) {
+        LineCmd ln = lines[t_lines[i]];
+        if ((ln.flags & 4u) != 0u) col = tas_apply_line(col, p, ln, aa);
+    }
+    for (uint i = 0u; i < dcnt; ++i) {
+        DotCmd dt = dots[t_dots[i]];
+        if ((dt.flags & 1u) != 0u) col = tas_apply_dot(col, p, dt, aa);
+    }
+
+    col = bmtg_lin_to_srgb(bmtg_apply_tile_glyphs(
+        bmtg_srgb_to_lin(col), gid.x, gid.y, 1u, tp, atlas, quads, tile_counts, tile_indices
+    ));
+
+    float fade = clamp(u.transition.x, 0.0f, 1.0f);
+    if (fade < 0.999f) col *= fade;
+
+    uint out_idx = gid.y * u.px_w + gid.x;
+    uchar r8 = uchar(clamp(int(col.r * 255.0f + 0.5f), 0, 255));
+    uchar g8 = uchar(clamp(int(col.g * 255.0f + 0.5f), 0, 255));
+    uchar b8 = uchar(clamp(int(col.b * 255.0f + 0.5f), 0, 255));
+    out_bgra[out_idx] = uchar4(b8, g8, r8, 255u);
+}
+"""

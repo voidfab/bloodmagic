@@ -698,6 +698,21 @@ step_studio(dt_ms);`
     code: `// web_ocean_vol — zero-import ocean + volumetrics + MCP
 set_wind(16.5); set_cloud_cov(0.56);
 mcp_exec("tools/list");`
+  },
+  {
+    cmdId: 23,
+    name: "Terrain & Audio Studio",
+    primitive: "bm_terrain_erosion + bm_bvh_accel + bm_audio_graph + bm_layout_flex",
+    wasmSize: "23.7 KB",
+    wasmBytes: "24,275 B",
+    gpuMs: "0.81 ms",
+    wgslLines: "Erosion + SAH BVH + Audio DAG + Flexbox Solver",
+    href: "./web_terrain_audio/",
+    tagline: "Dark Aero hydraulic/thermal eroded alpine terrain, 8-bucket SAH BVH raycast, modular DSP audio graph (WebAudio on click) & live CSS Flexbox solver.",
+    guarantees: "caps: [] · 0 WASM imports · 38 exports · 0.81 ms Metal",
+    code: `// web_terrain_audio — zero-import terrain + BVH + DSP + Flex
+erode_step(); rebuild_bvh();
+solve_flex();`
   }
 ];
 
