@@ -930,5 +930,84 @@
     }
   }
 
+  const MAP_MODES = ["topo", "normal", "satellite", "globe", "galaxy"];
+  function bmSnapshot() {
+    const controls = Array.from(document.querySelectorAll("button, input, select")).map((el, i) => ({
+      ref: `@e${i + 1}`,
+      id: el.id || null,
+      tag: el.tagName.toLowerCase(),
+      label: (el.textContent || el.getAttribute("aria-label") || el.id || "").trim().slice(0, 32),
+      value: el.tagName === "INPUT" ? el.value : (el.classList.contains("active") ? 1 : 0),
+      active: el.classList.contains("active"),
+    }));
+    return {
+      version: "1.0",
+      app: "map_atlas_studio",
+      mode: state.mode,
+      route: MAP_MODES[state.mode] || String(state.mode),
+      seed: state.seed,
+      wasmLoaded: Boolean(wasm),
+      telemetry: {
+        land: ($("tel-land") && $("tel-land").textContent) || "",
+        contours: ($("tel-contours") && $("tel-contours").textContent) || "",
+        tile: ($("tel-zxy") && $("tel-zxy").textContent) || "",
+        stars: ($("tel-stars") && $("tel-stars").textContent) || "",
+        hops: ($("tel-hops") && $("tel-hops").textContent) || "",
+      },
+      controls,
+    };
+  }
+  function bmResolve(sel) {
+    if (!sel) return null;
+    const s = String(sel).trim();
+    const em = s.match(/^@?e(\d+)$/i);
+    if (em) return document.querySelectorAll("button, input, select")[Number(em[1]) - 1] || null;
+    return document.querySelector(s) || document.getElementById(s.replace(/^#/, ""));
+  }
+  window.__bloodmagic = {
+    version: "1.0",
+    app: "map_atlas_studio",
+    snapshot: bmSnapshot,
+    compact() {
+      const s = bmSnapshot();
+      return [`APP ${s.app} route=${s.route} seed=${s.seed}`, ...s.controls.slice(0, 24).map((c) => `${c.ref} ${c.tag} "${c.label}" val=${c.value}${c.active ? " [ON]" : ""}`)].join("\n");
+    },
+    click(sel) {
+      const el = bmResolve(sel);
+      if (!el) return { ok: false, status: "ERR_NOT_FOUND" };
+      el.click();
+      return { ok: true, status: "OK", route: MAP_MODES[state.mode] || String(state.mode) };
+    },
+    setValue(sel, val) {
+      const el = bmResolve(sel);
+      if (!el) return { ok: false, status: "ERR_NOT_FOUND" };
+      el.value = String(val);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return { ok: true, status: "OK", value: el.value };
+    },
+    navigate(mode) {
+      const idx = typeof mode === "number" ? mode : MAP_MODES.indexOf(String(mode || "").toLowerCase());
+      const btn = document.querySelector(`.mode-btn[data-mode="${idx >= 0 ? idx : mode}"]`);
+      if (!btn) return { ok: false, status: "ERR_BAD_ROUTE" };
+      btn.click();
+      return { ok: true, status: "OK", mode: state.mode, route: MAP_MODES[state.mode] };
+    },
+    assertState(sel, expected) {
+      if (sel === "route" || sel === "mode") {
+        const ok = String(state.mode) === String(expected) || MAP_MODES[state.mode] === String(expected).toLowerCase();
+        return { ok, actual: MAP_MODES[state.mode], expected };
+      }
+      if (sel === "seed") return { ok: String(state.seed) === String(expected), actual: state.seed, expected };
+      const el = bmResolve(sel);
+      if (!el) return { ok: false, status: "ERR_NOT_FOUND" };
+      const actual = el.tagName === "INPUT" ? el.value : (el.classList.contains("active") ? 1 : 0);
+      return { ok: String(actual) === String(expected), actual, expected };
+    },
+    mcpTools() {
+      return { app: "map_atlas_studio", tools: ["snapshot", "click", "setValue", "navigate", "assertState"] };
+    },
+  };
+
   boot();
 })();

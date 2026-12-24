@@ -623,6 +623,21 @@ step_studio(dt_ms);`
     code: `// web_vfx_icons — zero-import VFX + PBR + icon engine
 set_mode(0); vfx_burst(0.5, 0.5);
 step_studio(dt_ms);`
+  },
+  {
+    cmdId: 18,
+    name: "Agent Driver Studio",
+    primitive: "bm_ui_driver + Dark Aero",
+    wasmSize: "15.6 KB",
+    wasmBytes: "15,959 B",
+    gpuMs: "1.12 ms",
+    wgslLines: "@eN Tree + NDJSON Protocol + MCP Manifest",
+    href: "./web_agent_driver/",
+    tagline: "AI-native app control console in Dark Aero: semantic @eN snapshots, NDJSON click/type/navigate/assert_state, trace replay, MCP tool manifest & window.__bloodmagic API.",
+    guarantees: "caps: [] · 0 WASM imports · 34 exports · MCP + trace",
+    code: `// window.__bloodmagic — universal automation bridge
+window.__bloodmagic.click("@e3");
+window.__bloodmagic.assertState("#route", "2");`
   }
 ];
 

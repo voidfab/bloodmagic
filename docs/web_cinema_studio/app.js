@@ -740,5 +740,92 @@
     }
   }
 
+  const CINEMA_MODES = ["s1", "s2", "s3", "s4", "s5"];
+  function bmShotIndex() {
+    const active = document.querySelector(".shot-btn.active");
+    return active ? Number(active.dataset.shot) : 0;
+  }
+  function bmSnapshot() {
+    const controls = Array.from(document.querySelectorAll("button, input, select")).map((el, i) => ({
+      ref: `@e${i + 1}`,
+      id: el.id || null,
+      tag: el.tagName.toLowerCase(),
+      label: (el.textContent || el.getAttribute("aria-label") || el.id || "").trim().slice(0, 32),
+      value: el.tagName === "INPUT" ? el.value : (el.classList.contains("active") ? 1 : 0),
+      active: el.classList.contains("active"),
+    }));
+    const shot = bmShotIndex();
+    return {
+      version: "1.0",
+      app: "cinema_studio",
+      mode: shot,
+      route: CINEMA_MODES[shot] || String(shot),
+      playing: ui.playing,
+      fps: ui.fps,
+      bpm: ui.bpm,
+      wasmLoaded: Boolean(wasm),
+      telemetry: {
+        tc: ($("tc-overlay") && $("tc-overlay").textContent) || "",
+        coverage: ($("tel-cov") && $("tel-cov").textContent) || "",
+        contrast: ($("tel-cr") && $("tel-cr").textContent) || "",
+        spp: ($("pt-spp") && $("pt-spp").textContent) || "",
+      },
+      controls,
+    };
+  }
+  function bmResolve(sel) {
+    if (!sel) return null;
+    const s = String(sel).trim();
+    const em = s.match(/^@?e(\d+)$/i);
+    if (em) return document.querySelectorAll("button, input, select")[Number(em[1]) - 1] || null;
+    return document.querySelector(s) || document.getElementById(s.replace(/^#/, ""));
+  }
+  window.__bloodmagic = {
+    version: "1.0",
+    app: "cinema_studio",
+    snapshot: bmSnapshot,
+    compact() {
+      const s = bmSnapshot();
+      return [`APP ${s.app} route=${s.route} playing=${s.playing ? 1 : 0} bpm=${s.bpm}`, ...s.controls.slice(0, 24).map((c) => `${c.ref} ${c.tag} "${c.label}" val=${c.value}${c.active ? " [ON]" : ""}`)].join("\n");
+    },
+    click(sel) {
+      const el = bmResolve(sel);
+      if (!el) return { ok: false, status: "ERR_NOT_FOUND" };
+      el.click();
+      return { ok: true, status: "OK", route: CINEMA_MODES[bmShotIndex()] };
+    },
+    setValue(sel, val) {
+      const el = bmResolve(sel);
+      if (!el) return { ok: false, status: "ERR_NOT_FOUND" };
+      el.value = String(val);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return { ok: true, status: "OK", value: el.value };
+    },
+    navigate(mode) {
+      const s = String(mode || "").toLowerCase();
+      const idx = typeof mode === "number" ? mode : CINEMA_MODES.findIndex((m) => s === m || s.startsWith(m));
+      const btn = document.querySelector(`.shot-btn[data-shot="${idx >= 0 ? idx : mode}"]`);
+      if (!btn) return { ok: false, status: "ERR_BAD_ROUTE" };
+      btn.click();
+      return { ok: true, status: "OK", mode: bmShotIndex(), route: CINEMA_MODES[bmShotIndex()] };
+    },
+    assertState(sel, expected) {
+      const shot = bmShotIndex();
+      if (sel === "route" || sel === "mode" || sel === "shot") {
+        const ok = String(shot) === String(expected) || CINEMA_MODES[shot] === String(expected).toLowerCase();
+        return { ok, actual: CINEMA_MODES[shot], expected };
+      }
+      if (sel === "playing") return { ok: Boolean(ui.playing) === Boolean(expected), actual: ui.playing, expected };
+      const el = bmResolve(sel);
+      if (!el) return { ok: false, status: "ERR_NOT_FOUND" };
+      const actual = el.tagName === "INPUT" ? el.value : (el.classList.contains("active") ? 1 : 0);
+      return { ok: String(actual) === String(expected), actual, expected };
+    },
+    mcpTools() {
+      return { app: "cinema_studio", tools: ["snapshot", "click", "setValue", "navigate", "assertState"] };
+    },
+  };
+
   boot();
 })();

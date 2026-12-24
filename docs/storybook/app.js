@@ -1,7 +1,23 @@
 (() => {
   const THEMES = {
+    DarkAero: {
+      bg: "#070a10", surface: "#0c111a", elevated: "#131a28",
+      glass: "rgba(12,17,26,0.78)",
+      hairline: "inset 0 1px 0 rgba(140,205,225,0.14)",
+      glow: "radial-gradient(960px 520px at 16% -8%, rgba(60,153,184,0.11), transparent 62%), radial-gradient(760px 440px at 88% 12%, rgba(61,155,133,0.06), transparent 60%)",
+      focusRing: "0 0 0 2px rgba(82,178,207,0.45)",
+      text: "#dce6f0", text2: "#96abbf", muted: "#728ca3",
+      border: "rgba(140,205,225,0.14)", borderStrong: "rgba(140,205,225,0.28)",
+      accent: "#3c99b8", accentHover: "#52b2cf",
+      success: "#3d9b85", warning: "#b88b4a", danger: "#c96b77",
+      reduced: false, layer: "bm_effects.ThemeService.Custom(bm_theme.ThemePreset.DarkAero, false, 450u32)"
+    },
     Obsidian: {
       bg: "#0a0c10", surface: "#12161f", elevated: "#1b212e",
+      glass: "rgba(18,22,31,0.82)",
+      hairline: "inset 0 1px 0 rgba(226,232,245,0.10)",
+      glow: "none",
+      focusRing: "0 0 0 2px rgba(102,179,255,0.45)",
       text: "#f2f5fa", text2: "#b4c0d4", muted: "#8896ad",
       border: "rgba(226,232,245,0.14)", borderStrong: "rgba(226,232,245,0.28)",
       accent: "#58a6ff", accentHover: "#79b8ff",
@@ -10,6 +26,10 @@
     },
     Paper: {
       bg: "#f7f6f2", surface: "#ffffff", elevated: "#efece4",
+      glass: "rgba(255,255,255,0.88)",
+      hairline: "inset 0 1px 0 rgba(255,255,255,0.7)",
+      glow: "none",
+      focusRing: "0 0 0 2px rgba(26,95,214,0.35)",
       text: "#16181d", text2: "#474d59", muted: "#606775",
       border: "rgba(22,24,29,0.12)", borderStrong: "rgba(22,24,29,0.28)",
       accent: "#1a5fd6", accentHover: "#134cb0",
@@ -18,6 +38,10 @@
     },
     Swiss: {
       bg: "#f4f4f2", surface: "#fcfcfb", elevated: "#e8e8e4",
+      glass: "rgba(252,252,251,0.92)",
+      hairline: "none",
+      glow: "none",
+      focusRing: "0 0 0 2px rgba(217,43,32,0.40)",
       text: "#111111", text2: "#3d3d3d", muted: "#595959",
       border: "rgba(17,17,17,0.16)", borderStrong: "#111111",
       accent: "#d92b20", accentHover: "#b51f16",
@@ -26,6 +50,10 @@
     },
     HighContrast: {
       bg: "#000000", surface: "#0a0a0a", elevated: "#141414",
+      glass: "#0a0a0a",
+      hairline: "none",
+      glow: "none",
+      focusRing: "0 0 0 2px #ffe600",
       text: "#ffffff", text2: "#e6e6e6", muted: "#cccccc",
       border: "#b0b0b0", borderStrong: "#ffffff",
       accent: "#4cc2ff", accentHover: "#80d4ff",
@@ -37,7 +65,7 @@
   const CATEGORIES = ["All", "Core", "Data & Canvas", "Layout & Chrome", "Blood-Native", "Portability & FFI"];
 
   const STORIES = [
-    { name: "bm_theme", cat: "Core", pure: true, verify: true, wasmKb: null, studio: null, desc: "WCAG 2.1 contrast-checked token presets (Obsidian, Paper, Swiss, HighContrast) and damped spring color morphing.", code: "let tok = bm_theme.theme_obsidian_dark()\nlet ratio = bm_theme.contrast_ratio(tok.text_primary, tok.bg_canvas)" },
+    { name: "bm_theme", cat: "Core", pure: true, verify: true, wasmKb: null, studio: null, desc: "WCAG 2.1 contrast-checked token presets (DarkAero, Obsidian, Paper, Swiss, HighContrast) and damped spring color morphing.", code: "let tok = bm_theme.theme_dark_aero()\nlet ratio = bm_theme.contrast_ratio(tok.text_primary, tok.bg_canvas)" },
     { name: "bm_plugin", cat: "Core", pure: true, verify: false, wasmKb: null, studio: null, desc: "Zero-alloc capability-scoped plugin registry, command palette hooks, keymap and widget slots.", code: "let host = bm_plugin.PluginHost.new()\nlet m = bm_plugin.PluginManifest.make(1u32, \"demo\", 1u16, 0u16, 0u16, bm_plugin.CAP_THEMES)\nlet _ = host.register_plugin(m)" },
     { name: "bm_layout", cat: "Core", pure: true, verify: true, wasmKb: null, studio: null, desc: "Single-pass flexbox, split-pane and z-order hit-test solver over flat pre-allocated arenas.", code: "let tree = bm_layout.LayoutTree.new(64u64)\nlet root = tree.add_node(bm_layout.NO_NODE, bm_layout.NodeStyle.row(8.0, bm_layout.Insets.all(12.0)))\ntree.solve(1280.0, 720.0)" },
     { name: "bm_app", cat: "Core", pure: true, verify: false, wasmKb: null, studio: "web_signature_showcase", desc: "Unified declarative application shell composing theme, plugin, layout, dock and forms.", code: "let app = bm_app.AppShell.new()\napp.step(dt_s)" },
@@ -102,6 +130,7 @@
     { name: "bm_particles_gpu", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "SoA+SIMD particle, curl-turbulence & ribbon-trail VFX engine (1.96x SIMD speedup) + MSL_PARTICLES_LIB.", code: "step_particles_simd(mut pool, dt_s)\nlet strip = trail.build_strip(cam_pos)" },
     { name: "bm_gestures", cat: "Layout & Chrome", pure: true, verify: true, wasmKb: null, studio: null, desc: "Multi-pointer gesture recognizer, Theil-Sen/Tukey VelocityTracker, iOS rubber-band overscroll & snap springs.", code: "let off = rubber_band_offset(d, 400.0)\nlet end = project_momentum_end(p, v, 0.998)" },
     { name: "bm_icon_pack", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "Pure-Blood SVG path parser, 48 crisp 24x24 stroke icons, escaped SVG/WGSL exporters & analytical R8 SDF raster.", code: "let icon = parse_icon(IconId.Globe)\nlet r8 = rasterize_icon_aa(icon, 24u32, 2.0)" },
+    { name: "bm_ui_driver", cat: "Core", pure: true, verify: true, wasmKb: 15.6, studio: "web_agent_driver", desc: "AI-native app control & introspection: @eN refs, compact LLM snapshot, NDJSON/JSON-RPC cmds, replay trace & MCP manifest.", code: "let compact = format_snapshot_compact(snap)\nlet mcp = emit_mcp_tools_json(\"app\", acts)" },
 
     { name: "bm_font", cat: "Portability & FFI", pure: true, verify: false, wasmKb: null, studio: null, desc: "Zero-CoreText pure-Blood TrueType/WOFF2 loader, shaper, analytic Bezier R8 rasterizer and shelf atlas.", code: "let atlas = bm_font.FontAtlas.new(1024u32, 1024u32)\nlet _ = atlas.rasterize_glyph(gid, 16.0)" },
     { name: "bm_text_shaper", cat: "Portability & FFI", pure: true, verify: true, wasmKb: null, studio: null, desc: "UTF-8 grapheme cluster segmenter, UAX #14 line breaker, kerning/ligatures and LRU shelf glyph atlas.", code: "let lines = shaper.layout_text(text, max_w)\nlet g = atlas.lookup(key)" },
@@ -116,6 +145,7 @@
   ];
 
   const ALL_STUDIOS = [
+    { slug: "web_agent_driver", title: "Agent Driver Studio", pkg: "bm_ui_driver", desc: "AI-native @eN control console, NDJSON protocol, MCP tools & Dark Aero studio." },
     { slug: "web_canvas_pro", title: "Canvas Pro", pkg: "bm_canvas_pro", desc: "Infinite pan/zoom spatial canvas with SIMD frustum culling." },
     { slug: "web_chart_studio", title: "Chart Studio", pkg: "bm_charts", desc: "4-pane EMA splines, OHLCV candles, bars and heatmap." },
     { slug: "web_cinema_studio", title: "Cinema Studio", pkg: "bm_cinema_core", desc: "5-shot PBR/wireframe cinema rig, BeatGrid, SRT, Cornell path tracer & OKLCH audit." },
@@ -146,7 +176,7 @@
   ];
 
   const state = {
-    theme: "Obsidian",
+    theme: "DarkAero",
     reducedMotion: false,
     minContrast: 450,
     cat: "All",
@@ -262,6 +292,10 @@
     const r = document.documentElement.style;
     r.setProperty("--bg", res.tok.bg);
     r.setProperty("--surface", res.tok.surface);
+    r.setProperty("--glass", res.tok.glass);
+    r.setProperty("--hairline", res.tok.hairline);
+    r.setProperty("--bg-glow", res.tok.glow);
+    r.setProperty("--focus-ring", res.tok.focusRing);
     r.setProperty("--elevated", res.tok.elevated);
     r.setProperty("--text", res.tok.text);
     r.setProperty("--text-2", res.tok.text2);

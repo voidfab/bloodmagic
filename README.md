@@ -1,12 +1,12 @@
 # bloodmagic
 
-**`v1.0.0` · Live Browser Playground (27 Zero-Import Blood WASM + WebGPU Apps + Interactive [Storybook](https://voidfab.github.io/bloodmagic/storybook/) + [Architecture Guides](https://voidfab.github.io/bloodmagic/guides/)): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
+**`v1.0.0` · Live Browser Playground (28 Zero-Import Blood WASM + WebGPU Apps + Interactive [Storybook](https://voidfab.github.io/bloodmagic/storybook/) + [Architecture Guides](https://voidfab.github.io/bloodmagic/guides/)): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
 
 Modular, zero-realloc **Blood `0.0.19` Core UI/UX Primitive Suite (Waves A–P: `bm_dock`, `bm_forms`, `bm_overlay`, `bm_timeline`, `bm_app`, `bm_vector`, `bm_wgsl`, `bm_wgsl_suite`, `bm_devtools`, `bm_cabi` v3, `bm_effects`, `bm_verify`, `bm_parallel`, `bm_signals`, `bm_anim`, `bm_a11y`, `bm_text_shaper`, `bm_canvas_pro`, `bm_markdown`, `bm_tree`, `bm_toast_sheet`, `bm_storybook`, `bm_ime_input`, `bm_clipboard_dnd`, `bm_multiwindow`, `bm_platform_gpu`, `bm_chat_stream`, `bm_diff_viewer`, `bm_data_inspector`, `bm_agent_canvas`, `bm_grid_sheet`, `bm_calendar_gantt`, `bm_chart_3d_geo`, `bm_scene3d_gltf`, `bm_crdt_text`, `bm_state_persist`, `bm_query`, `bm_render_graph`, `bm_atlas_pack`, `bm_plugin_wasm`, `bm_perf_lab`, `bm_cli_scaffold`, `bm_magic_{motion,instruments,looks,map,world}` + `rust/bloodmagic-gpui` v3 + `examples/gpui_host_demo`) + Cross-Platform Zero-CoreText Typography (`bm_font` / `bm_type` `PureBlood` mode) + Single-Source WGSL Shader Pipeline (`bm_optics`/`bm_wgsl`/`bm_wgsl_suite`/`bnaga`) + Live 23-App Blood WASM & WebGPU Playground + 55-Primitive Storybook + 4 Architecture Guides (`docs/`) + Apple Silicon Metal GPU Compute + 3D Split-Flap Mechanical Boards + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + 2D Raymarched SDF Lighting + Verlet Switchboard Physics + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
 
 ## Live Blood WASM + WebGPU Browser Playground (`docs/`)
 
-Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/bloodmagic/) (or run `python3 -m http.server 8080 --directory docs` locally — zero build step, zero external CDNs, zero JS host imports) to interact with the live Blood `0.0.19` WASM workbench (`playground_core.wasm`, `22.1 KB`), the [**72-primitive Storybook**](https://voidfab.github.io/bloodmagic/storybook/) (`docs/storybook/`), the [**4 architecture guides**](https://voidfab.github.io/bloodmagic/guides/) (`docs/guides/`), and **27** standalone freestanding Blood WASM + WebGPU WGSL showcases:
+Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/bloodmagic/) (or run `python3 -m http.server 8080 --directory docs` locally — zero build step, zero external CDNs, zero JS host imports) to interact with the live Blood `0.0.19` WASM workbench (`playground_core.wasm`, `22.1 KB`), the [**73-primitive Storybook**](https://voidfab.github.io/bloodmagic/storybook/) (`docs/storybook/`), the [**4 architecture guides**](https://voidfab.github.io/bloodmagic/guides/) (`docs/guides/`), and **28** standalone freestanding Blood WASM + WebGPU WGSL showcases:
 
 | App | Path | Primitive | WASM Core (0 Imports) | Highlights |
 | --- | --- | --- | --- | --- |
@@ -37,6 +37,7 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | **Cinema Studio** | `docs/web_cinema_studio/` | `libs/cinema/*` + `bm_pathtrace` | `27.0 KB` | 5-shot PBR/wireframe cinema rig, rational `FrameRate`/`Timecode`, `BeatGrid`, SRT cues, progressive 64×64 Cornell Box path tracer & OKLCH WCAG audit (`1.14 ms` native Metal) |
 | **Fluid + SDF Studio** | `docs/web_fluid_sdf/` | `bm_fluid_fx` + `bm_sdf3d` + `bm_layout_grid` | `20.3 KB` | Interactive 2D Eulerian Stable Fluids (vorticity/curl/Jacobi), CSG 3D SDF sphere-trace raymarcher & 2D CSS-Grid auto-fit/dense/RTL solver (`0.65 ms` native Metal) |
 | **Materials & VFX Studio** | `docs/web_vfx_icons/` | `bm_materials` + `bm_particles_gpu` + `bm_gestures` + `bm_icon_pack` | `24.0 KB` | Tileable procedural PBR materials, swirl/curl particle & ribbon VFX, iOS rubber-band spring physics & analytical SDF R8 vector icons (`0.73 ms` native Metal) |
+| **Agent Driver Studio** | `docs/web_agent_driver/` | `bm_ui_driver` + Dark Aero | `15.6 KB` | AI-native app control console: `@eN` semantic tree, NDJSON click/type/navigate/assert, replay trace, MCP manifest & `window.__bloodmagic` API |
 
 ## Repository Layout
 
@@ -55,7 +56,7 @@ bloodmagic/
 ├── tools/             bm_cli_scaffold starter generator CLI
 ├── examples/          49 flagship Blood apps + gpui_host_demo (Rust/GPUI)
 ├── rust/              bloodmagic-gpui safe Rust & GPUI integration crate
-├── docs/              27 zero-import WASM apps, 72-primitive Storybook & 4 architecture guides
+├── docs/              28 zero-import WASM apps, 73-primitive Storybook & 4 architecture guides
 ├── scripts/           compile_wgsl.sh, package_app.sh, bake_entity.py
 └── web/               freestanding WASM build harness
 ```
@@ -147,6 +148,7 @@ bloodmagic/
 | `libs/gpu/bm_particles_gpu/` | Pure-Blood (`caps: []`) **SoA+SIMD particle, curl-turbulence & ribbon-trail VFX engine**: 5 emitter shapes, 6 force fields (`noise.Noise.curl3`), `std.simd.f32x4` stepper (`1.96×` speedup), `RibbonTrail` strip & `MSL_PARTICLES_LIB` (`8/8`, `METAL_OK`) | `math`, `noise`, `color`, `verify` |
 | `libs/ui/bm_gestures/` | Pure-Blood (`caps: []`) **multi-pointer gesture recognizer & momentum engine**: slop/arena contention, Theil-Sen/Tukey `VelocityTracker`, iOS rubber-band overscroll, snap detents & `motion` spring settling (`9/9`, `16 ns` physics) | `motion`, `verify` |
 | `libs/ui/bm_icon_pack/` | Pure-Blood (`caps: []`) **SVG path parser, 48-icon crisp 24×24 stroke set & SDF rasterizer**: full `M/L/H/V/C/S/Q/T/Z` de Casteljau flattener, XML-escaped SVG/sprite-sheet, Blood/WGSL exporters & analytical R8 AA raster (`10/10`) | `verify` |
+| `libs/core/bm_ui_driver/` | Pure-Blood (`caps: []`) **AI-native app control, introspection & automation engine**: 23 semantic roles, deterministic `@eN` refs, compact LLM/JSON snapshots, selectors/hit-test, NDJSON/JSON-RPC command dispatcher, replay trace & MCP tool manifest (`11/11`, `2.96 µs` dispatch) | `verify` |
 
 #### GPU Compute, Typography, Tactile Controls, Optics, VFX, LIDAR, Physics & Anthology Libraries (`32` Packages)
 
