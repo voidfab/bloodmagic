@@ -1,0 +1,1090 @@
+namespace bm_particles_gpu
+
+pub const FLAG_ALIVE: u32 = 1u32
+pub const FLAG_COLLIDED: u32 = 2u32
+pub const FLAG_ADDITIVE: u32 = 4u32
+
+pub const MIN_POOL_CAPACITY: u64 = 1u64
+pub const MAX_POOL_CAPACITY: u64 = 1048576u64
+pub const MAX_RIBBON_CAPACITY: u64 = 16384u64
+pub const TAU: f32 = 6.283185307179586f32
+pub const EPS_LEN: f32 = 1.0e-6f32
+pub const MAX_DT: f32 = 0.25f32
+
+priv fn finite_or(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    let v = finite_or(x, lo)
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn finite_vec3(v: math.Vec3) -> math.Vec3 {
+    math.Vec3.new(
+        finite_or(v.x, 0.0f32),
+        finite_or(v.y, 0.0f32),
+        finite_or(v.z, 0.0f32),
+    )
+}
+
+priv fn safe_normalize(v: math.Vec3, fallback: math.Vec3) -> math.Vec3 {
+    let fv = finite_vec3(v)
+    let len_sq = fv.length_sq()
+    if len_sq <= EPS_LEN * EPS_LEN {
+        let ff = finite_vec3(fallback)
+        let f_len_sq = ff.length_sq()
+        if f_len_sq <= EPS_LEN * EPS_LEN {
+            math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        } else {
+            ff.scale(1.0f32 / std.f32.sqrt(f_len_sq))
+        }
+    } else {
+        fv.scale(1.0f32 / std.f32.sqrt(len_sq))
+    }
+}
+
+priv fn make_ortho_basis(axis: math.Vec3) -> [math.Vec3; 3] {
+    let n = safe_normalize(axis, math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    let ref_v = if std.f32.abs(n.y) < 0.9f32 {
+        math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    } else {
+        math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+    }
+    let t = safe_normalize(ref_v.cross(n), math.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+    let b = safe_normalize(n.cross(t), math.Vec3.new(0.0f32, 0.0f32, 1.0f32))
+    [t, b, n]
+}
+
+priv fn lerp_rgba(a: color.Rgba, b: color.Rgba, t: f32) -> color.Rgba {
+    let u = clamp_f32(t, 0.0f32, 1.0f32)
+    color.Rgba.new(
+        std.f32.lerp(finite_or(a.r, 0.0f32), finite_or(b.r, 0.0f32), u),
+        std.f32.lerp(finite_or(a.g, 0.0f32), finite_or(b.g, 0.0f32), u),
+        std.f32.lerp(finite_or(a.b, 0.0f32), finite_or(b.b, 0.0f32), u),
+        std.f32.lerp(clamp_f32(a.a, 0.0f32, 1.0f32), clamp_f32(b.a, 0.0f32, 1.0f32), u),
+    )
+}
+
+@derive(Copy)
+pub struct Pcg32 {
+    pub state: u64
+    pub inc: u64
+}
+
+pub fn Pcg32.new(seed: u64, stream: u64) -> Pcg32 {
+    let inc = (stream << 1u64) | 1u64
+    let rng = Pcg32 { state: 0u64, inc: inc }
+    let _ = rng.next_u32()
+    rng.state = rng.state.wrapping_add(seed)
+    let _ = rng.next_u32()
+    rng
+}
+
+pub fn Pcg32.next_u32(mut rng: Pcg32) -> u32 {
+    let old = rng.state
+    rng.state = old.wrapping_mul(6364136223846793005u64).wrapping_add(rng.inc | 1u64)
+    let xorshifted = (((old >> 18u64) ^ old) >> 27u64).to_u32()
+    let rot = (old >> 59u64).to_u32()
+    let neg_rot = (0u32.wrapping_sub(rot)) & 31u32
+    (xorshifted >> rot) | (xorshifted << neg_rot)
+}
+
+pub fn Pcg32.next_f32_01(mut rng: Pcg32) -> f32 {
+    let bits = rng.next_u32() >> 8u32
+    bits.to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+pub fn Pcg32.next_f32_range(mut rng: Pcg32, lo: f32, hi: f32) -> f32 {
+    let a = finite_or(lo, 0.0f32)
+    let b = finite_or(hi, a)
+    let mn = if a <= b { a } else { b }
+    let mx = if a <= b { b } else { a }
+    mn + (mx - mn) * rng.next_f32_01()
+}
+
+@derive(Copy, std.SoA)
+pub struct Particle {
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub lifetime: f32
+    pub max_life: f32
+    pub size: f32
+    pub rotation: f32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+    pub flags: u32
+}
+
+pub fn Particle.dead() -> Particle {
+    Particle {
+        px: 0.0f32,
+        py: 0.0f32,
+        pz: 0.0f32,
+        vx: 0.0f32,
+        vy: 0.0f32,
+        vz: 0.0f32,
+        lifetime: 0.0f32,
+        max_life: 1.0f32,
+        size: 0.0f32,
+        rotation: 0.0f32,
+        r: 0.0f32,
+        g: 0.0f32,
+        b: 0.0f32,
+        a: 0.0f32,
+        flags: 0u32,
+    }
+}
+
+pub struct ParticlePool {
+    pub raw: Particle.SoA
+    pub capacity: u64
+    pub free_cursor: u64
+    pub rng: Pcg32
+    pub time: f32
+}
+
+pub fn ParticlePool.with_capacity(capacity: u64, seed: u64) -> ParticlePool {
+    let cap = if capacity < MIN_POOL_CAPACITY {
+        MIN_POOL_CAPACITY
+    } else if capacity > MAX_POOL_CAPACITY {
+        MAX_POOL_CAPACITY
+    } else {
+        capacity
+    }
+    let raw = Particle.SoA.with_capacity(cap)
+    let dead = Particle.dead()
+    for _ in 0u64..cap {
+        raw.push(dead)
+    }
+    ParticlePool {
+        raw: raw,
+        capacity: cap,
+        free_cursor: 0u64,
+        rng: Pcg32.new(seed, 0x51A7_C0DEu64),
+        time: 0.0f32,
+    }
+}
+
+pub fn ParticlePool.len(p: ParticlePool) -> u64 { p.raw.len() }
+
+pub fn ParticlePool.alive_count(p: ParticlePool) -> u64 {
+    let count: u64 = 0u64
+    let n = p.raw.len()
+    for i in 0u64..n {
+        if (p.raw.flags[i] & FLAG_ALIVE) != 0u32 && p.raw.lifetime[i] > 0.0f32 {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+pub fn ParticlePool.reset(mut p: ParticlePool) {
+    let n = p.raw.len()
+    for i in 0u64..n {
+        p.raw.px[i] = 0.0f32
+        p.raw.py[i] = 0.0f32
+        p.raw.pz[i] = 0.0f32
+        p.raw.vx[i] = 0.0f32
+        p.raw.vy[i] = 0.0f32
+        p.raw.vz[i] = 0.0f32
+        p.raw.lifetime[i] = 0.0f32
+        p.raw.max_life[i] = 1.0f32
+        p.raw.size[i] = 0.0f32
+        p.raw.rotation[i] = 0.0f32
+        p.raw.r[i] = 0.0f32
+        p.raw.g[i] = 0.0f32
+        p.raw.b[i] = 0.0f32
+        p.raw.a[i] = 0.0f32
+        p.raw.flags[i] = 0u32
+    }
+    p.free_cursor = 0u64
+    p.time = 0.0f32
+}
+
+pub fn ParticlePool.get(p: ParticlePool, index: u64) -> Option<Particle> {
+    if index >= p.raw.len() { return .None }
+    .Some(Particle {
+        px: p.raw.px[index],
+        py: p.raw.py[index],
+        pz: p.raw.pz[index],
+        vx: p.raw.vx[index],
+        vy: p.raw.vy[index],
+        vz: p.raw.vz[index],
+        lifetime: p.raw.lifetime[index],
+        max_life: p.raw.max_life[index],
+        size: p.raw.size[index],
+        rotation: p.raw.rotation[index],
+        r: p.raw.r[index],
+        g: p.raw.g[index],
+        b: p.raw.b[index],
+        a: p.raw.a[index],
+        flags: p.raw.flags[index],
+    })
+}
+
+pub fn ParticlePool.write_slot(mut p: ParticlePool, index: u64, pt: Particle) -> bool {
+    if index >= p.raw.len() { return false }
+    p.raw.px[index] = finite_or(pt.px, 0.0f32)
+    p.raw.py[index] = finite_or(pt.py, 0.0f32)
+    p.raw.pz[index] = finite_or(pt.pz, 0.0f32)
+    p.raw.vx[index] = finite_or(pt.vx, 0.0f32)
+    p.raw.vy[index] = finite_or(pt.vy, 0.0f32)
+    p.raw.vz[index] = finite_or(pt.vz, 0.0f32)
+    let ml = clamp_f32(pt.max_life, EPS_LEN, 1.0e6f32)
+    p.raw.max_life[index] = ml
+    p.raw.lifetime[index] = clamp_f32(pt.lifetime, 0.0f32, ml)
+    p.raw.size[index] = clamp_f32(pt.size, 0.0f32, 1.0e5f32)
+    p.raw.rotation[index] = finite_or(pt.rotation, 0.0f32)
+    p.raw.r[index] = finite_or(pt.r, 0.0f32)
+    p.raw.g[index] = finite_or(pt.g, 0.0f32)
+    p.raw.b[index] = finite_or(pt.b, 0.0f32)
+    p.raw.a[index] = clamp_f32(pt.a, 0.0f32, 1.0f32)
+    p.raw.flags[index] = pt.flags
+    true
+}
+
+pub fn ParticlePool.spawn_one(mut p: ParticlePool, pt: Particle) -> bool {
+    let n = p.raw.len()
+    if n == 0u64 { return false }
+    let start = p.free_cursor % n
+    for offset in 0u64..n {
+        let idx = (start + offset) % n
+        if (p.raw.flags[idx] & FLAG_ALIVE) == 0u32 {
+            let ok = p.write_slot(idx, pt)
+            p.free_cursor = (idx + 1u64) % n
+            return ok
+        }
+    }
+    false
+}
+
+@derive(Copy)
+pub enum EmitterShape {
+    Burst { center: math.Vec3, radius: f32, speed_min: f32, speed_max: f32 },
+    Cone { origin: math.Vec3, direction: math.Vec3, half_angle_rad: f32, speed_min: f32, speed_max: f32 },
+    Ring { center: math.Vec3, normal: math.Vec3, radius: f32, speed_min: f32, speed_max: f32 },
+    SphereShell { center: math.Vec3, radius: f32, speed_min: f32, speed_max: f32 },
+    Line { start: math.Vec3, end: math.Vec3, velocity_dir: math.Vec3, speed_min: f32, speed_max: f32 },
+}
+
+pub struct EmitterConfig {
+    pub shape: EmitterShape
+    pub life_min: f32 = 0.5f32
+    pub life_max: f32 = 2.0f32
+    pub size_min: f32 = 0.1f32
+    pub size_max: f32 = 0.4f32
+    pub rot_min: f32 = 0.0f32
+    pub rot_max: f32 = TAU
+    pub color_start: color.Rgba = color.Rgba { r: 1.0f32, g: 0.7f32, b: 0.3f32, a: 1.0f32 }
+    pub color_end: color.Rgba = color.Rgba { r: 0.2f32, g: 0.1f32, b: 0.8f32, a: 0.0f32 }
+    pub flags: u32 = 5u32
+}
+
+priv fn random_unit_sphere(mut rng: Pcg32) -> math.Vec3 {
+    let z = rng.next_f32_range(-1.0f32, 1.0f32)
+    let theta = rng.next_f32_range(0.0f32, TAU)
+    let r = std.f32.sqrt(clamp_f32(1.0f32 - z * z, 0.0f32, 1.0f32))
+    math.Vec3.new(r * std.f32.cos(theta), r * std.f32.sin(theta), z)
+}
+
+pub fn emit_particles(mut pool: ParticlePool, cfg: EmitterConfig, count: u64) -> u64 {
+    let spawned: u64 = 0u64
+    let life_lo = clamp_f32(cfg.life_min, EPS_LEN, 1.0e5f32)
+    let life_hi = clamp_f32(cfg.life_max, life_lo, 1.0e5f32)
+    let size_lo = clamp_f32(cfg.size_min, 0.0f32, 1.0e4f32)
+    let size_hi = clamp_f32(cfg.size_max, size_lo, 1.0e4f32)
+    let c0 = color.Rgba.clean(cfg.color_start)
+    let c1 = color.Rgba.clean(cfg.color_end)
+    let base_flags = cfg.flags | FLAG_ALIVE
+
+    for _ in 0u64..count {
+        let pos = math.Vec3.ZERO
+        let vel = math.Vec3.ZERO
+        match cfg.shape {
+            EmitterShape.Burst { center, radius, speed_min, speed_max } => {
+                let c = finite_vec3(center)
+                let dir = random_unit_sphere(mut pool.rng)
+                let rad = clamp_f32(radius, 0.0f32, 1.0e5f32)
+                let dist = rad * std.f32.pow(pool.rng.next_f32_01(), 1.0f32 / 3.0f32)
+                let spd = pool.rng.next_f32_range(speed_min, speed_max)
+                pos = c.add(dir.scale(dist))
+                vel = dir.scale(spd)
+            }
+            EmitterShape.Cone { origin, direction, half_angle_rad, speed_min, speed_max } => {
+                let basis = make_ortho_basis(direction)
+                let ha = clamp_f32(half_angle_rad, 0.0f32, 1.5707963f32)
+                let cos_max = std.f32.cos(ha)
+                let cos_t = std.f32.lerp(cos_max, 1.0f32, pool.rng.next_f32_01())
+                let sin_t = std.f32.sqrt(clamp_f32(1.0f32 - cos_t * cos_t, 0.0f32, 1.0f32))
+                let phi = pool.rng.next_f32_range(0.0f32, TAU)
+                let dir = basis[0].scale(sin_t * std.f32.cos(phi))
+                    .add(basis[1].scale(sin_t * std.f32.sin(phi)))
+                    .add(basis[2].scale(cos_t))
+                let spd = pool.rng.next_f32_range(speed_min, speed_max)
+                pos = finite_vec3(origin)
+                vel = safe_normalize(dir, basis[2]).scale(spd)
+            }
+            EmitterShape.Ring { center, normal, radius, speed_min, speed_max } => {
+                let basis = make_ortho_basis(normal)
+                let angle = pool.rng.next_f32_range(0.0f32, TAU)
+                let rad_dir = basis[0].scale(std.f32.cos(angle))
+                    .add(basis[1].scale(std.f32.sin(angle)))
+                let rad = clamp_f32(radius, 0.0f32, 1.0e5f32)
+                let spd = pool.rng.next_f32_range(speed_min, speed_max)
+                pos = finite_vec3(center).add(rad_dir.scale(rad))
+                vel = rad_dir.scale(spd)
+            }
+            EmitterShape.SphereShell { center, radius, speed_min, speed_max } => {
+                let dir = random_unit_sphere(mut pool.rng)
+                let rad = clamp_f32(radius, 0.0f32, 1.0e5f32)
+                let spd = pool.rng.next_f32_range(speed_min, speed_max)
+                pos = finite_vec3(center).add(dir.scale(rad))
+                vel = dir.scale(spd)
+            }
+            EmitterShape.Line { start, end, velocity_dir, speed_min, speed_max } => {
+                let t = pool.rng.next_f32_01()
+                let s = finite_vec3(start)
+                let e = finite_vec3(end)
+                let dir = safe_normalize(velocity_dir, math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+                let spd = pool.rng.next_f32_range(speed_min, speed_max)
+                pos = math.Vec3.lerp(s, e, t)
+                vel = dir.scale(spd)
+            }
+        }
+        let life = pool.rng.next_f32_range(life_lo, life_hi)
+        let size = pool.rng.next_f32_range(size_lo, size_hi)
+        let rot = pool.rng.next_f32_range(cfg.rot_min, cfg.rot_max)
+        let col = lerp_rgba(c0, c1, pool.rng.next_f32_01() * 0.0f32)
+        let pt = Particle {
+            px: pos.x,
+            py: pos.y,
+            pz: pos.z,
+            vx: vel.x,
+            vy: vel.y,
+            vz: vel.z,
+            lifetime: life,
+            max_life: life,
+            size: size,
+            rotation: rot,
+            r: col.r,
+            g: col.g,
+            b: col.b,
+            a: col.a,
+            flags: base_flags,
+        }
+        if pool.spawn_one(pt) {
+            spawned = spawned + 1u64
+        } else {
+            return spawned
+        }
+    }
+    spawned
+}
+
+@derive(Copy)
+pub enum ForceField {
+    Gravity { accel: math.Vec3 },
+    Drag { coeff: f32 },
+    Vortex { origin: math.Vec3, axis: math.Vec3, strength: f32, pull: f32, core_radius: f32 },
+    Attractor { target: math.Vec3, strength: f32, softening: f32 },
+    CurlNoise { seed: u32, freq: f32, strength: f32, time_scale: f32 },
+    PlaneCollider { point: math.Vec3, normal: math.Vec3, restitution: f32, friction: f32 },
+}
+
+pub fn apply_force_field(mut pool: ParticlePool, field: ForceField, dt_s: f32) {
+    let dt = clamp_f32(dt_s, 0.0f32, MAX_DT)
+    if dt == 0.0f32 { return }
+    let n = pool.raw.len()
+    match field {
+        ForceField.Gravity { accel } => {
+            let a = finite_vec3(accel)
+            let dvx = a.x * dt
+            let dvy = a.y * dt
+            let dvz = a.z * dt
+            for i in 0u64..n {
+                if (pool.raw.flags[i] & FLAG_ALIVE) != 0u32 {
+                    pool.raw.vx[i] = pool.raw.vx[i] + dvx
+                    pool.raw.vy[i] = pool.raw.vy[i] + dvy
+                    pool.raw.vz[i] = pool.raw.vz[i] + dvz
+                }
+            }
+        }
+        ForceField.Drag { coeff } => {
+            let factor = clamp_f32(1.0f32 - clamp_f32(coeff, 0.0f32, 100.0f32) * dt, 0.0f32, 1.0f32)
+            for i in 0u64..n {
+                if (pool.raw.flags[i] & FLAG_ALIVE) != 0u32 {
+                    pool.raw.vx[i] = pool.raw.vx[i] * factor
+                    pool.raw.vy[i] = pool.raw.vy[i] * factor
+                    pool.raw.vz[i] = pool.raw.vz[i] * factor
+                }
+            }
+        }
+        ForceField.Vortex { origin, axis, strength, pull, core_radius } => {
+            let o = finite_vec3(origin)
+            let ax = safe_normalize(axis, math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+            let str_dt = finite_or(strength, 0.0f32) * dt
+            let pull_dt = finite_or(pull, 0.0f32) * dt
+            let core_sq = clamp_f32(core_radius, 0.01f32, 1.0e4f32)
+            let core2 = core_sq * core_sq
+            for i in 0u64..n {
+                if (pool.raw.flags[i] & FLAG_ALIVE) != 0u32 {
+                    let p = math.Vec3.new(pool.raw.px[i], pool.raw.py[i], pool.raw.pz[i])
+                    let rel = p.sub(o)
+                    let proj = ax.scale(rel.dot(ax))
+                    let radial = rel.sub(proj)
+                    let r2 = radial.length_sq()
+                    if r2 > EPS_LEN * EPS_LEN {
+                        let r_len = std.f32.sqrt(r2)
+                        let falloff = 1.0f32 / (1.0f32 + r2 / core2)
+                        let r_dir = radial.scale(1.0f32 / r_len)
+                        let tangent = ax.cross(r_dir)
+                        let dv = tangent.scale(str_dt * falloff).sub(r_dir.scale(pull_dt * falloff))
+                        pool.raw.vx[i] = pool.raw.vx[i] + dv.x
+                        pool.raw.vy[i] = pool.raw.vy[i] + dv.y
+                        pool.raw.vz[i] = pool.raw.vz[i] + dv.z
+                    }
+                }
+            }
+        }
+        ForceField.Attractor { target, strength, softening } => {
+            let tgt = finite_vec3(target)
+            let k = finite_or(strength, 0.0f32) * dt
+            let eps = clamp_f32(softening, 0.01f32, 1.0e4f32)
+            let eps2 = eps * eps
+            for i in 0u64..n {
+                if (pool.raw.flags[i] & FLAG_ALIVE) != 0u32 {
+                    let dx = tgt.x - pool.raw.px[i]
+                    let dy = tgt.y - pool.raw.py[i]
+                    let dz = tgt.z - pool.raw.pz[i]
+                    let d2 = dx * dx + dy * dy + dz * dz + eps2
+                    let inv_d = 1.0f32 / std.f32.sqrt(d2)
+                    let scale = k * inv_d / d2
+                    pool.raw.vx[i] = pool.raw.vx[i] + dx * scale
+                    pool.raw.vy[i] = pool.raw.vy[i] + dy * scale
+                    pool.raw.vz[i] = pool.raw.vz[i] + dz * scale
+                }
+            }
+        }
+        ForceField.CurlNoise { seed, freq, strength, time_scale } => {
+            let gen = noise.Noise { seed: seed }
+            let f = clamp_f32(freq, 0.001f32, 16.0f32)
+            let s = finite_or(strength, 0.0f32) * dt
+            let tz = pool.time * clamp_f32(time_scale, 0.0f32, 32.0f32)
+            for i in 0u64..n {
+                if (pool.raw.flags[i] & FLAG_ALIVE) != 0u32 {
+                    let curl = gen.curl3(
+                        pool.raw.px[i] * f,
+                        pool.raw.py[i] * f,
+                        pool.raw.pz[i] * f + tz,
+                    )
+                    pool.raw.vx[i] = pool.raw.vx[i] + curl.x * s
+                    pool.raw.vy[i] = pool.raw.vy[i] + curl.y * s
+                    pool.raw.vz[i] = pool.raw.vz[i] + curl.z * s
+                }
+            }
+        }
+        ForceField.PlaneCollider { point, normal, restitution, friction } => {
+            let pt = finite_vec3(point)
+            let pn = safe_normalize(normal, math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+            let rest = clamp_f32(restitution, 0.0f32, 1.0f32)
+            let fric = clamp_f32(friction, 0.0f32, 1.0f32)
+            let tang_keep = 1.0f32 - fric
+            for i in 0u64..n {
+                if (pool.raw.flags[i] & FLAG_ALIVE) != 0u32 {
+                    let p = math.Vec3.new(pool.raw.px[i], pool.raw.py[i], pool.raw.pz[i])
+                    let d = p.sub(pt).dot(pn)
+                    if d < 0.0f32 {
+                        let corrected = p.sub(pn.scale(d))
+                        pool.raw.px[i] = corrected.x
+                        pool.raw.py[i] = corrected.y
+                        pool.raw.pz[i] = corrected.z
+                        let v = math.Vec3.new(pool.raw.vx[i], pool.raw.vy[i], pool.raw.vz[i])
+                        let vn = v.dot(pn)
+                        if vn < 0.0f32 {
+                            let vt = v.sub(pn.scale(vn))
+                            let v_next = vt.scale(tang_keep).sub(pn.scale(vn * rest))
+                            pool.raw.vx[i] = v_next.x
+                            pool.raw.vy[i] = v_next.y
+                            pool.raw.vz[i] = v_next.z
+                        }
+                        pool.raw.flags[i] = pool.raw.flags[i] | FLAG_COLLIDED
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn apply_forces(mut pool: ParticlePool, fields: [ForceField], dt_s: f32) {
+    let n = fields.len()
+    for i in 0u64..n {
+        apply_force_field(mut pool, fields[i], dt_s)
+    }
+}
+
+pub fn step_particles_scalar(
+    mut pool: ParticlePool,
+    drag_coeff: f32,
+    angular_vel: f32,
+    dt_s: f32,
+) -> u64 {
+    let dt = clamp_f32(dt_s, 0.0f32, MAX_DT)
+    let drag_factor = clamp_f32(1.0f32 - clamp_f32(drag_coeff, 0.0f32, 100.0f32) * dt, 0.0f32, 1.0f32)
+    let ang = finite_or(angular_vel, 0.0f32)
+    let n = pool.raw.len()
+    let alive: u64 = 0u64
+    for i in 0u64..n {
+        let fl = pool.raw.flags[i]
+        let is_alive = (fl & FLAG_ALIVE) != 0u32
+        if is_alive {
+            let nvx = pool.raw.vx[i] * drag_factor
+            let nvy = pool.raw.vy[i] * drag_factor
+            let nvz = pool.raw.vz[i] * drag_factor
+            let npx = std.f32.fma(nvx, dt, pool.raw.px[i])
+            let npy = std.f32.fma(nvy, dt, pool.raw.py[i])
+            let npz = std.f32.fma(nvz, dt, pool.raw.pz[i])
+            let nrot = std.f32.fma(ang, dt, pool.raw.rotation[i])
+            let nlife = pool.raw.lifetime[i] - dt
+            if nlife > 0.0f32 {
+                pool.raw.vx[i] = nvx
+                pool.raw.vy[i] = nvy
+                pool.raw.vz[i] = nvz
+                pool.raw.px[i] = npx
+                pool.raw.py[i] = npy
+                pool.raw.pz[i] = npz
+                pool.raw.rotation[i] = nrot
+                pool.raw.lifetime[i] = nlife
+                alive = alive + 1u64
+            } else {
+                pool.raw.vx[i] = 0.0f32
+                pool.raw.vy[i] = 0.0f32
+                pool.raw.vz[i] = 0.0f32
+                pool.raw.lifetime[i] = 0.0f32
+                pool.raw.flags[i] = 0u32
+            }
+        }
+    }
+    pool.time = pool.time + dt
+    alive
+}
+
+pub fn step_particles_simd(
+    mut pool: ParticlePool,
+    drag_coeff: f32,
+    angular_vel: f32,
+    dt_s: f32,
+) -> u64 {
+    let dt = clamp_f32(dt_s, 0.0f32, MAX_DT)
+    let drag_factor = clamp_f32(1.0f32 - clamp_f32(drag_coeff, 0.0f32, 100.0f32) * dt, 0.0f32, 1.0f32)
+    let ang = finite_or(angular_vel, 0.0f32)
+    let n = pool.raw.len()
+    let chunks = n / 4u64
+    let v_dt = std.simd.f32x4.splat(dt)
+    let v_drag = std.simd.f32x4.splat(drag_factor)
+    let v_ang = std.simd.f32x4.splat(ang)
+    let v_zero = std.simd.f32x4.splat(0.0f32)
+    let u_zero = std.simd.u32x4.splat(0u32)
+    let u_flag_alive = std.simd.u32x4.splat(FLAG_ALIVE)
+    let alive: u64 = 0u64
+
+    for c in 0u64..chunks {
+        let base = c * 4u64
+        let fl = std.simd.u32x4.load_slice(pool.raw.flags, base)
+        let was_alive = (fl & u_flag_alive) != u_zero
+
+        let px = std.simd.f32x4.load_slice(pool.raw.px, base)
+        let py = std.simd.f32x4.load_slice(pool.raw.py, base)
+        let pz = std.simd.f32x4.load_slice(pool.raw.pz, base)
+        let vx = std.simd.f32x4.load_slice(pool.raw.vx, base)
+        let vy = std.simd.f32x4.load_slice(pool.raw.vy, base)
+        let vz = std.simd.f32x4.load_slice(pool.raw.vz, base)
+        let rot = std.simd.f32x4.load_slice(pool.raw.rotation, base)
+        let life = std.simd.f32x4.load_slice(pool.raw.lifetime, base)
+
+        let nvx = vx * v_drag
+        let nvy = vy * v_drag
+        let nvz = vz * v_drag
+        let npx = std.simd.f32x4.fma(nvx, v_dt, px)
+        let npy = std.simd.f32x4.fma(nvy, v_dt, py)
+        let npz = std.simd.f32x4.fma(nvz, v_dt, pz)
+        let nrot = std.simd.f32x4.fma(v_ang, v_dt, rot)
+        let nlife = life - v_dt
+        let still_alive = was_alive & (nlife > v_zero)
+
+        let out_px = std.simd.f32x4.select(still_alive, npx, px)
+        let out_py = std.simd.f32x4.select(still_alive, npy, py)
+        let out_pz = std.simd.f32x4.select(still_alive, npz, pz)
+        let out_vx = std.simd.f32x4.select(still_alive, nvx, v_zero)
+        let out_vy = std.simd.f32x4.select(still_alive, nvy, v_zero)
+        let out_vz = std.simd.f32x4.select(still_alive, nvz, v_zero)
+        let out_rot = std.simd.f32x4.select(still_alive, nrot, rot)
+        let out_life = std.simd.f32x4.select(still_alive, nlife, v_zero)
+        let out_fl = std.simd.u32x4.select(still_alive, fl, u_zero)
+
+        std.simd.f32x4.store_slice(out_px, mut pool.raw.px, base)
+        std.simd.f32x4.store_slice(out_py, mut pool.raw.py, base)
+        std.simd.f32x4.store_slice(out_pz, mut pool.raw.pz, base)
+        std.simd.f32x4.store_slice(out_vx, mut pool.raw.vx, base)
+        std.simd.f32x4.store_slice(out_vy, mut pool.raw.vy, base)
+        std.simd.f32x4.store_slice(out_vz, mut pool.raw.vz, base)
+        std.simd.f32x4.store_slice(out_rot, mut pool.raw.rotation, base)
+        std.simd.f32x4.store_slice(out_life, mut pool.raw.lifetime, base)
+        std.simd.u32x4.store_slice(out_fl, mut pool.raw.flags, base)
+
+        alive = alive + still_alive.bitmask().popcount().to_u64()
+    }
+
+    let tail = chunks * 4u64
+    for i in tail..n {
+        let fl = pool.raw.flags[i]
+        if (fl & FLAG_ALIVE) != 0u32 {
+            let nvx = pool.raw.vx[i] * drag_factor
+            let nvy = pool.raw.vy[i] * drag_factor
+            let nvz = pool.raw.vz[i] * drag_factor
+            let npx = std.f32.fma(nvx, dt, pool.raw.px[i])
+            let npy = std.f32.fma(nvy, dt, pool.raw.py[i])
+            let npz = std.f32.fma(nvz, dt, pool.raw.pz[i])
+            let nrot = std.f32.fma(ang, dt, pool.raw.rotation[i])
+            let nlife = pool.raw.lifetime[i] - dt
+            if nlife > 0.0f32 {
+                pool.raw.vx[i] = nvx
+                pool.raw.vy[i] = nvy
+                pool.raw.vz[i] = nvz
+                pool.raw.px[i] = npx
+                pool.raw.py[i] = npy
+                pool.raw.pz[i] = npz
+                pool.raw.rotation[i] = nrot
+                pool.raw.lifetime[i] = nlife
+                alive = alive + 1u64
+            } else {
+                pool.raw.vx[i] = 0.0f32
+                pool.raw.vy[i] = 0.0f32
+                pool.raw.vz[i] = 0.0f32
+                pool.raw.lifetime[i] = 0.0f32
+                pool.raw.flags[i] = 0u32
+            }
+        }
+    }
+    pool.time = pool.time + dt
+    alive
+}
+
+pub fn apply_color_over_life(mut pool: ParticlePool, start: color.Rgba, end: color.Rgba) {
+    let c0 = color.Rgba.clean(start)
+    let c1 = color.Rgba.clean(end)
+    let n = pool.raw.len()
+    for i in 0u64..n {
+        if (pool.raw.flags[i] & FLAG_ALIVE) != 0u32 {
+            let ml = if pool.raw.max_life[i] > EPS_LEN { pool.raw.max_life[i] } else { EPS_LEN }
+            let age_t = clamp_f32(1.0f32 - pool.raw.lifetime[i] / ml, 0.0f32, 1.0f32)
+            let c = lerp_rgba(c0, c1, age_t)
+            pool.raw.r[i] = c.r
+            pool.raw.g[i] = c.g
+            pool.raw.b[i] = c.b
+            pool.raw.a[i] = c.a
+        }
+    }
+}
+
+pub fn step_simulation_simd(
+    mut pool: ParticlePool,
+    fields: [ForceField],
+    drag_coeff: f32,
+    angular_vel: f32,
+    dt_s: f32,
+) -> u64 {
+    apply_forces(mut pool, fields, dt_s)
+    step_particles_simd(mut pool, drag_coeff, angular_vel, dt_s)
+}
+
+pub fn pack_particle_rgba8(pool: ParticlePool, index: u64) -> [u8; 4] {
+    if index >= pool.raw.len() { return [0u8, 0u8, 0u8, 0u8] }
+    let r = color.to_srgb_u8(pool.raw.r[index])
+    let g = color.to_srgb_u8(pool.raw.g[index])
+    let b = color.to_srgb_u8(pool.raw.b[index])
+    let a = (clamp_f32(pool.raw.a[index], 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
+    [r, g, b, a]
+}
+
+@derive(Copy)
+pub struct RibbonVertex {
+    pub pos: math.Vec3
+    pub uv: math.Vec2
+    pub color: color.Rgba
+}
+
+pub struct RibbonTrail {
+    pub positions: Vec<math.Vec3>
+    pub widths: Vec<f32>
+    pub colors: Vec<color.Rgba>
+    pub head: u64
+    pub count: u64
+    pub capacity: u64
+}
+
+pub fn RibbonTrail.with_capacity(capacity: u64) -> RibbonTrail {
+    let cap = if capacity < 2u64 {
+        2u64
+    } else if capacity > MAX_RIBBON_CAPACITY {
+        MAX_RIBBON_CAPACITY
+    } else {
+        capacity
+    }
+    let positions = Vec.with_capacity(cap)
+    let widths = Vec.with_capacity(cap)
+    let colors = Vec.with_capacity(cap)
+    for _ in 0u64..cap {
+        positions.push(math.Vec3.ZERO)
+        widths.push(0.0f32)
+        colors.push(color.Rgba.clear())
+    }
+    RibbonTrail {
+        positions: positions,
+        widths: widths,
+        colors: colors,
+        head: 0u64,
+        count: 0u64,
+        capacity: cap,
+    }
+}
+
+pub fn RibbonTrail.len(t: RibbonTrail) -> u64 { t.count }
+
+pub fn RibbonTrail.clear(mut t: RibbonTrail) {
+    t.head = 0u64
+    t.count = 0u64
+}
+
+pub fn RibbonTrail.push_sample(mut t: RibbonTrail, pos: math.Vec3, width: f32, col: color.Rgba) {
+    let idx = t.head
+    t.positions[idx] = finite_vec3(pos)
+    t.widths[idx] = clamp_f32(width, 0.0f32, 1.0e4f32)
+    t.colors[idx] = color.Rgba.clean(col)
+    t.head = (idx + 1u64) % t.capacity
+    if t.count < t.capacity {
+        t.count = t.count + 1u64
+    }
+}
+
+priv fn ribbon_ring_index(t: RibbonTrail, chrono_idx: u64) -> u64 {
+    let oldest = (t.head + t.capacity - t.count) % t.capacity
+    (oldest + chrono_idx) % t.capacity
+}
+
+pub fn RibbonTrail.get_sample(t: RibbonTrail, chrono_idx: u64) -> Option<math.Vec3> {
+    if chrono_idx >= t.count { return .None }
+    .Some(t.positions[ribbon_ring_index(t, chrono_idx)])
+}
+
+pub fn RibbonTrail.build_strip(
+    t: RibbonTrail,
+    camera_pos: math.Vec3,
+    tail_width_scale: f32,
+    mut out: Vec<RibbonVertex>,
+) -> u64 {
+    out.clear()
+    if t.count < 2u64 { return 0u64 }
+    let cam = finite_vec3(camera_pos)
+    let tail_scale = clamp_f32(tail_width_scale, 0.0f32, 4.0f32)
+    let denom = (t.count - 1u64).to_f32()
+    let prev_side = math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+
+    for i in 0u64..t.count {
+        let cur_idx = ribbon_ring_index(t, i)
+        let p_cur = t.positions[cur_idx]
+        let p_prev = if i > 0u64 { t.positions[ribbon_ring_index(t, i - 1u64)] } else { p_cur }
+        let p_next = if i + 1u64 < t.count { t.positions[ribbon_ring_index(t, i + 1u64)] } else { p_cur }
+        let tangent = safe_normalize(p_next.sub(p_prev), math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+        let to_cam = safe_normalize(cam.sub(p_cur), math.Vec3.new(0.0f32, 0.0f32, 1.0f32))
+        let side_raw = tangent.cross(to_cam)
+        let side = safe_normalize(side_raw, prev_side)
+        if side.dot(prev_side) < 0.0f32 && i > 0u64 {
+            side = side.neg()
+        }
+        prev_side = side
+
+        let u = i.to_f32() / denom
+        let width_scale = std.f32.lerp(tail_scale, 1.0f32, u)
+        let half_w = 0.5f32 * t.widths[cur_idx] * width_scale
+        let base_col = t.colors[cur_idx]
+        let faded_col = color.Rgba.new(
+            base_col.r,
+            base_col.g,
+            base_col.b,
+            clamp_f32(base_col.a * u, 0.0f32, 1.0f32),
+        )
+        out.push(RibbonVertex {
+            pos: p_cur.sub(side.scale(half_w)),
+            uv: math.Vec2.new(u, 0.0f32),
+            color: faded_col,
+        })
+        out.push(RibbonVertex {
+            pos: p_cur.add(side.scale(half_w)),
+            uv: math.Vec2.new(u, 1.0f32),
+            color: faded_col,
+        })
+    }
+    out.len()
+}
+
+pub const MSL_PARTICLES_LIB: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint BM_FLAG_ALIVE = 1u;
+constant uint BM_FLAG_COLLIDED = 2u;
+
+struct ParticleGpu {
+    float4 pos_life;
+    float4 vel_size;
+    float4 color_rgba;
+    uint flags;
+    float max_life;
+    float rotation;
+    float pad;
+};
+
+struct ParticleSimParams {
+    uint count;
+    float dt;
+    float time;
+    float drag_coeff;
+    float angular_vel;
+    float gravity_x;
+    float gravity_y;
+    float gravity_z;
+    float curl_freq;
+    float curl_strength;
+    float curl_time_scale;
+    float plane_y;
+    float restitution;
+    float friction;
+    float pad0;
+    float pad1;
+};
+
+struct ParticleAttractorParams {
+    float3 target;
+    float strength;
+    float softening;
+    float vortex_strength;
+    float vortex_pull;
+    float vortex_core;
+};
+
+struct BillboardParams {
+    float4x4 view_proj;
+    float3 cam_right;
+    float pad0;
+    float3 cam_up;
+    float pad1;
+    float hdr_gain;
+    float pad2;
+    float pad3;
+    float pad4;
+};
+
+struct ParticleVertexOut {
+    float4 position [[position]];
+    float2 uv;
+    float4 color;
+    float life_frac;
+};
+
+struct RibbonVertexIn {
+    float3 pos;
+    float pad0;
+    float2 uv;
+    float2 pad1;
+    float4 color;
+};
+
+struct RibbonVertexOut {
+    float4 position [[position]];
+    float2 uv;
+    float4 color;
+};
+
+inline float3 bm_hash33(float3 p) {
+    p = fract(p * float3(0.1031f, 0.1030f, 0.0973f));
+    p += dot(p, p.yxz + 33.33f);
+    return fract((p.xxy + p.yxx) * p.zyx) * 2.0f - 1.0f;
+}
+
+inline float3 bm_curl_field(float3 p) {
+    const float e = 0.0625f;
+    float3 dx = float3(e, 0.0f, 0.0f);
+    float3 dy = float3(0.0f, e, 0.0f);
+    float3 dz = float3(0.0f, 0.0f, e);
+    float3 px0 = bm_hash33(floor(p - dx));
+    float3 px1 = bm_hash33(floor(p + dx));
+    float3 py0 = bm_hash33(floor(p - dy));
+    float3 py1 = bm_hash33(floor(p + dy));
+    float3 pz0 = bm_hash33(floor(p - dz));
+    float3 pz1 = bm_hash33(floor(p + dz));
+    float x = (py1.z - py0.z) - (pz1.y - pz0.y);
+    float y = (pz1.x - pz0.x) - (px1.z - px0.z);
+    float z = (px1.y - px0.y) - (py1.x - py0.x);
+    return float3(x, y, z) * (0.5f / e);
+}
+
+kernel void particles_step_kernel(
+    device ParticleGpu* particles [[buffer(0)]],
+    constant ParticleSimParams& sim [[buffer(1)]],
+    constant ParticleAttractorParams& att [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= sim.count) {
+        return;
+    }
+    ParticleGpu p = particles[gid];
+    if ((p.flags & BM_FLAG_ALIVE) == 0u) {
+        return;
+    }
+    float dt = clamp(sim.dt, 0.0f, 0.25f);
+    float3 pos = p.pos_life.xyz;
+    float life = p.pos_life.w;
+    float3 vel = p.vel_size.xyz;
+
+    vel += float3(sim.gravity_x, sim.gravity_y, sim.gravity_z) * dt;
+
+    if (att.strength != 0.0f) {
+        float3 d = att.target - pos;
+        float eps = max(att.softening, 0.01f);
+        float d2 = dot(d, d) + eps * eps;
+        float inv_d = rsqrt(d2);
+        vel += d * (att.strength * dt * inv_d / d2);
+    }
+
+    if (att.vortex_strength != 0.0f || att.vortex_pull != 0.0f) {
+        float3 rel = pos - att.target;
+        float3 radial = float3(rel.x, 0.0f, rel.z);
+        float r2 = dot(radial, radial);
+        if (r2 > 1.0e-12f) {
+            float r_inv = rsqrt(r2);
+            float3 r_dir = radial * r_inv;
+            float3 tang = float3(r_dir.z, 0.0f, -r_dir.x);
+            float core = max(att.vortex_core, 0.01f);
+            float falloff = 1.0f / (1.0f + r2 / (core * core));
+            vel += (tang * att.vortex_strength - r_dir * att.vortex_pull) * (falloff * dt);
+        }
+    }
+
+    if (sim.curl_strength != 0.0f) {
+        float3 sp = pos * sim.curl_freq + float3(0.0f, 0.0f, sim.time * sim.curl_time_scale);
+        vel += bm_curl_field(sp) * (sim.curl_strength * dt);
+    }
+
+    float drag_factor = clamp(1.0f - clamp(sim.drag_coeff, 0.0f, 100.0f) * dt, 0.0f, 1.0f);
+    vel *= drag_factor;
+    pos = fma(vel, float3(dt), pos);
+
+    if (pos.y < sim.plane_y) {
+        pos.y = sim.plane_y;
+        if (vel.y < 0.0f) {
+            float keep = 1.0f - clamp(sim.friction, 0.0f, 1.0f);
+            vel.x *= keep;
+            vel.z *= keep;
+            vel.y = -vel.y * clamp(sim.restitution, 0.0f, 1.0f);
+        }
+        p.flags |= BM_FLAG_COLLIDED;
+    }
+
+    life -= dt;
+    if (life <= 0.0f) {
+        p.pos_life = float4(pos, 0.0f);
+        p.vel_size = float4(0.0f, 0.0f, 0.0f, p.vel_size.w);
+        p.flags = 0u;
+    } else {
+        p.pos_life = float4(pos, life);
+        p.vel_size = float4(vel, p.vel_size.w);
+        p.rotation = fma(sim.angular_vel, dt, p.rotation);
+    }
+    particles[gid] = p;
+}
+
+vertex ParticleVertexOut particle_billboard_vertex(
+    const device ParticleGpu* particles [[buffer(0)]],
+    constant BillboardParams& bp [[buffer(1)]],
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]]
+) {
+    ParticleVertexOut out;
+    ParticleGpu p = particles[iid];
+    if ((p.flags & BM_FLAG_ALIVE) == 0u || p.pos_life.w <= 0.0f) {
+        out.position = float4(2.0f, 2.0f, 2.0f, 1.0f);
+        out.uv = float2(0.0f);
+        out.color = float4(0.0f);
+        out.life_frac = 0.0f;
+        return out;
+    }
+    float2 corners[4] = {
+        float2(-1.0f, -1.0f),
+        float2( 1.0f, -1.0f),
+        float2(-1.0f,  1.0f),
+        float2( 1.0f,  1.0f)
+    };
+    float2 corner = corners[vid & 3u];
+    float s = sin(p.rotation);
+    float c = cos(p.rotation);
+    float2 rot_c = float2(corner.x * c - corner.y * s, corner.x * s + corner.y * c);
+    float half_sz = max(p.vel_size.w * 0.5f, 0.0f);
+    float3 world_pos = p.pos_life.xyz
+        + bp.cam_right * (rot_c.x * half_sz)
+        + bp.cam_up * (rot_c.y * half_sz);
+    out.position = bp.view_proj * float4(world_pos, 1.0f);
+    out.uv = corner * 0.5f + 0.5f;
+    out.color = p.color_rgba;
+    float ml = max(p.max_life, 1.0e-6f);
+    out.life_frac = clamp(p.pos_life.w / ml, 0.0f, 1.0f);
+    return out;
+}
+
+fragment float4 particle_billboard_fragment(
+    ParticleVertexOut in [[stage_in]],
+    constant BillboardParams& bp [[buffer(1)]]
+) {
+    float2 q = in.uv * 2.0f - 1.0f;
+    float r2 = dot(q, q);
+    if (r2 > 1.0f) {
+        discard_fragment();
+    }
+    float core = exp(-r2 * 4.5f);
+    float halo = (1.0f - r2) * (1.0f - r2);
+    float energy = (core * 0.85f + halo * 0.35f) * in.color.a * in.life_frac;
+    float3 hdr = in.color.rgb * (energy * max(bp.hdr_gain, 0.0f));
+    return float4(hdr, energy);
+}
+
+vertex RibbonVertexOut ribbon_strip_vertex(
+    const device RibbonVertexIn* verts [[buffer(0)]],
+    constant BillboardParams& bp [[buffer(1)]],
+    uint vid [[vertex_id]]
+) {
+    RibbonVertexIn v = verts[vid];
+    RibbonVertexOut out;
+    out.position = bp.view_proj * float4(v.pos, 1.0f);
+    out.uv = v.uv;
+    out.color = v.color;
+    return out;
+}
+
+fragment float4 ribbon_strip_fragment(
+    RibbonVertexOut in [[stage_in]],
+    constant BillboardParams& bp [[buffer(1)]]
+) {
+    float across = in.uv.y * 2.0f - 1.0f;
+    float band = exp(-across * across * 3.8f);
+    float along_fade = smoothstep(0.0f, 0.25f, in.uv.x) * (1.0f - 0.15f * smoothstep(0.85f, 1.0f, in.uv.x));
+    float alpha = in.color.a * band * along_fade;
+    float3 hdr = in.color.rgb * (alpha * max(bp.hdr_gain, 0.0f));
+    return float4(hdr, alpha);
+}
+"""
