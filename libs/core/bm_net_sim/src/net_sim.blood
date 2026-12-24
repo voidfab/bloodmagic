@@ -1,0 +1,1133 @@
+namespace bm_net_sim
+
+/// Parts-per-million probability denominator (1,000,000 = 100%).
+pub const PPM_SCALE: u64 = 1000000u64
+/// Default retained transition history length for `GilbertElliott`.
+pub const DEFAULT_HISTORY_CAP: u64 = 256u64
+/// Default initial RTO in milliseconds per RFC 6298.
+pub const DEFAULT_INITIAL_RTO_MS: u64 = 1000u64
+/// Default clock granularity G in milliseconds for RFC 6298 RTO.
+pub const DEFAULT_GRANULARITY_MS: u64 = 1u64
+
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const SM_INC: u64 = 0x9e3779b97f4a7c15u64
+priv const SM_MUL1: u64 = 0xbf58476d1ce4e5b9u64
+priv const SM_MUL2: u64 = 0x94d049bb133111ebu64
+priv const XS_MUL: u64 = 0x2545f4914f6cdd1du64
+priv const FALLBACK_SEED: u64 = 0x6a09e667f3bcc909u64
+priv const B_ZERO: u8 = 48u8
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > MAX_U64 - b { MAX_U64 } else { a + b }
+}
+
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > MAX_U64 / b { MAX_U64 } else { a * b }
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn clamp_ppm(p: u64) -> u64 {
+    if p > PPM_SCALE { PPM_SCALE } else { p }
+}
+
+/// Computes `floor(a * b / d)` without overflowing `u64`.
+priv fn mul_div_sat_u64(a: u64, b: u64, d: u64) -> u64 {
+    if d == 0u64 || a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a <= MAX_U64 / b {
+        return (a * b) / d
+    }
+    let qa = a / d
+    let ra = a % d
+    let qb = b / d
+    let rb = b % d
+    let t1 = sat_mul_u64(sat_mul_u64(qa, qb), d)
+    let t2 = sat_mul_u64(qa, rb)
+    let t3 = sat_mul_u64(qb, ra)
+    let t4 = if ra <= MAX_U64 / rb { (ra * rb) / d } else { MAX_U64 }
+    sat_add_u64(sat_add_u64(t1, t2), sat_add_u64(t3, t4))
+}
+
+/// Mixes a 64-bit value with SplitMix64 finalizer arithmetic.
+pub fn splitmix64(x: u64) -> u64 {
+    let z = x.wrapping_add(SM_INC)
+    z = (z ^ (z >> 30u64)).wrapping_mul(SM_MUL1)
+    z = (z ^ (z >> 27u64)).wrapping_mul(SM_MUL2)
+    z ^ (z >> 31u64)
+}
+
+/// Deterministic xorshift64* generator seeded through SplitMix64.
+@derive(Copy)
+pub struct NetRng {
+    pub state: u64,
+}
+
+/// Creates a deterministic PRNG initialized from `seed`.
+pub fn NetRng.new(seed: u64) -> NetRng {
+    let mixed = splitmix64(seed)
+    NetRng { state: if mixed == 0u64 { FALLBACK_SEED } else { mixed } }
+}
+
+/// Advances the generator and returns the next 64-bit pseudorandom value.
+pub fn NetRng.next_u64(mut r: NetRng) -> u64 {
+    let x = if r.state == 0u64 { FALLBACK_SEED } else { r.state }
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    r.state = x
+    x.wrapping_mul(XS_MUL)
+}
+
+/// Returns a value uniformly reduced to `[0, limit)` (returns `0` when `limit == 0`).
+pub fn NetRng.next_u64_below(mut r: NetRng, limit: u64) -> u64 {
+    if limit == 0u64 {
+        return 0u64
+    }
+    r.next_u64() % limit
+}
+
+/// Returns a pseudorandom probability draw in `[0, PPM_SCALE)`.
+pub fn NetRng.next_ppm(mut r: NetRng) -> u64 {
+    r.next_u64() % PPM_SCALE
+}
+
+/// Returns `true` with probability `prob_ppm / PPM_SCALE`.
+pub fn NetRng.next_bool_ppm(mut r: NetRng, prob_ppm: u64) -> bool {
+    let p = clamp_ppm(prob_ppm)
+    if p == 0u64 {
+        return false
+    }
+    if p >= PPM_SCALE {
+        return true
+    }
+    r.next_ppm() < p
+}
+
+/// Token-bucket byte rate shaper with exact millisecond remainder tracking.
+pub struct TokenBucket {
+    pub rate_bytes_per_sec: u64,
+    pub burst_capacity: u64,
+    pub tokens: u64,
+    pub frac_rem: u64,
+    pub last_ms: u64,
+    pub passed_count: u64,
+    pub passed_bytes: u64,
+    pub drop_count: u64,
+    pub dropped_bytes: u64,
+}
+
+/// Constructs a full token bucket starting at `start_ms`.
+pub fn TokenBucket.new(rate_bytes_per_sec: u64, burst_capacity: u64, start_ms: u64) -> TokenBucket {
+    TokenBucket {
+        rate_bytes_per_sec: rate_bytes_per_sec,
+        burst_capacity: burst_capacity,
+        tokens: burst_capacity,
+        frac_rem: 0u64,
+        last_ms: start_ms,
+        passed_count: 0u64,
+        passed_bytes: 0u64,
+        drop_count: 0u64,
+        dropped_bytes: 0u64,
+    }
+}
+
+/// Refills accrued byte tokens up to `now_ms`, clamped to `burst_capacity`.
+pub fn TokenBucket.refill_to(mut tb: TokenBucket, now_ms: u64) {
+    if now_ms <= tb.last_ms {
+        return
+    }
+    let elapsed_ms = now_ms - tb.last_ms
+    tb.last_ms = now_ms
+    if tb.rate_bytes_per_sec == 0u64 || tb.burst_capacity == 0u64 {
+        return
+    }
+    if tb.tokens >= tb.burst_capacity {
+        tb.tokens = tb.burst_capacity
+        tb.frac_rem = 0u64
+        return
+    }
+    let whole_sec = elapsed_ms / 1000u64
+    let rem_ms = elapsed_ms % 1000u64
+    let sec_tokens = sat_mul_u64(whole_sec, tb.rate_bytes_per_sec)
+    let rem_prod = sat_mul_u64(rem_ms, tb.rate_bytes_per_sec)
+    let total_num = sat_add_u64(rem_prod, tb.frac_rem)
+    let ms_tokens = if rem_prod == MAX_U64 || total_num == MAX_U64 {
+        tb.burst_capacity
+    } else {
+        total_num / 1000u64
+    }
+    let new_rem = if rem_prod == MAX_U64 || total_num == MAX_U64 {
+        0u64
+    } else {
+        total_num % 1000u64
+    }
+    let added = sat_add_u64(sec_tokens, ms_tokens)
+    let updated = sat_add_u64(tb.tokens, added)
+    if updated >= tb.burst_capacity {
+        tb.tokens = tb.burst_capacity
+        tb.frac_rem = 0u64
+    } else {
+        tb.tokens = updated
+        tb.frac_rem = new_rem
+    }
+}
+
+/// Refills to `now_ms` and consumes `bytes` if available, else records a drop.
+pub fn TokenBucket.try_consume(mut tb: TokenBucket, bytes: u64, now_ms: u64) -> bool {
+    tb.refill_to(now_ms)
+    if bytes <= tb.tokens {
+        tb.tokens = tb.tokens - bytes
+        tb.passed_count = sat_add_u64(tb.passed_count, 1u64)
+        tb.passed_bytes = sat_add_u64(tb.passed_bytes, bytes)
+        true
+    } else {
+        tb.drop_count = sat_add_u64(tb.drop_count, 1u64)
+        tb.dropped_bytes = sat_add_u64(tb.dropped_bytes, bytes)
+        false
+    }
+}
+
+/// Returns the number of rejected packets recorded by this bucket.
+pub fn TokenBucket.drop_count(tb: TokenBucket) -> u64 {
+    tb.drop_count
+}
+
+/// Returns currently available tokens in bytes.
+pub fn TokenBucket.available_tokens(tb: TokenBucket) -> u64 {
+    tb.tokens
+}
+
+/// Channel state for the two-state Gilbert-Elliott burst-loss model.
+@derive(Copy)
+pub enum LinkState {
+    GOOD,
+    BAD,
+}
+
+/// Returns a numeric tag (`0` for `GOOD`, `1` for `BAD`).
+pub fn LinkState.to_u8(state: LinkState) -> u8 {
+    match state {
+        .GOOD => 0u8,
+        .BAD => 1u8,
+    }
+}
+
+/// Two-state Gilbert-Elliott Markov burst-loss model with transition history.
+pub struct GilbertElliott {
+    pub state: LinkState,
+    pub p_good_to_bad: u64,
+    pub p_bad_to_good: u64,
+    pub loss_good: u64,
+    pub loss_bad: u64,
+    pub history: Vec<LinkState>,
+    pub history_cap: u64,
+    pub transitions_good_to_bad: u64,
+    pub transitions_bad_to_good: u64,
+    pub total_packets: u64,
+    pub dropped_packets: u64,
+    pub current_loss_burst: u64,
+    pub max_loss_burst: u64,
+    pub loss_burst_count: u64,
+    pub sum_loss_burst: u64,
+    pub current_bad_run: u64,
+    pub max_bad_run: u64,
+}
+
+/// Constructs a Gilbert-Elliott model with probabilities in `[0, PPM_SCALE]`.
+pub fn GilbertElliott.new(
+    p_good_to_bad: u64,
+    p_bad_to_good: u64,
+    loss_good: u64,
+    loss_bad: u64,
+) -> GilbertElliott {
+    GilbertElliott.with_history_cap(
+        p_good_to_bad,
+        p_bad_to_good,
+        loss_good,
+        loss_bad,
+        DEFAULT_HISTORY_CAP,
+    )
+}
+
+/// Constructs a Gilbert-Elliott model with an explicit transition-history cap.
+pub fn GilbertElliott.with_history_cap(
+    p_good_to_bad: u64,
+    p_bad_to_good: u64,
+    loss_good: u64,
+    loss_bad: u64,
+    history_cap: u64,
+) -> GilbertElliott {
+    GilbertElliott {
+        state: .GOOD,
+        p_good_to_bad: clamp_ppm(p_good_to_bad),
+        p_bad_to_good: clamp_ppm(p_bad_to_good),
+        loss_good: clamp_ppm(loss_good),
+        loss_bad: clamp_ppm(loss_bad),
+        history: [],
+        history_cap: history_cap,
+        transitions_good_to_bad: 0u64,
+        transitions_bad_to_good: 0u64,
+        total_packets: 0u64,
+        dropped_packets: 0u64,
+        current_loss_burst: 0u64,
+        max_loss_burst: 0u64,
+        loss_burst_count: 0u64,
+        sum_loss_burst: 0u64,
+        current_bad_run: 0u64,
+        max_bad_run: 0u64,
+    }
+}
+
+priv fn push_state_history(mut ge: GilbertElliott, state: LinkState) {
+    if ge.history_cap == 0u64 {
+        return
+    }
+    if ge.history.len() < ge.history_cap {
+        ge.history.push(state)
+        return
+    }
+    let kept: Vec<LinkState> = []
+    for i in 1u64..ge.history.len() {
+        kept.push(ge.history[i])
+    }
+    kept.push(state)
+    ge.history = kept
+}
+
+/// Advances the Markov state by one packet and returns `true` if dropped.
+pub fn GilbertElliott.step_dropped(mut ge: GilbertElliott, mut rng: NetRng) -> bool {
+    match ge.state {
+        .GOOD => {
+            if rng.next_bool_ppm(ge.p_good_to_bad) {
+                ge.state = .BAD
+                ge.transitions_good_to_bad = sat_add_u64(ge.transitions_good_to_bad, 1u64)
+            }
+        }
+        .BAD => {
+            if rng.next_bool_ppm(ge.p_bad_to_good) {
+                ge.state = .GOOD
+                ge.transitions_bad_to_good = sat_add_u64(ge.transitions_bad_to_good, 1u64)
+            }
+        }
+    }
+    push_state_history(mut ge, ge.state)
+    let loss_prob = match ge.state {
+        .GOOD => {
+            ge.current_bad_run = 0u64
+            ge.loss_good
+        }
+        .BAD => {
+            ge.current_bad_run = sat_add_u64(ge.current_bad_run, 1u64)
+            if ge.current_bad_run > ge.max_bad_run {
+                ge.max_bad_run = ge.current_bad_run
+            }
+            ge.loss_bad
+        }
+    }
+    ge.total_packets = sat_add_u64(ge.total_packets, 1u64)
+    let dropped = rng.next_bool_ppm(loss_prob)
+    if dropped {
+        ge.dropped_packets = sat_add_u64(ge.dropped_packets, 1u64)
+        if ge.current_loss_burst == 0u64 {
+            ge.loss_burst_count = sat_add_u64(ge.loss_burst_count, 1u64)
+        }
+        ge.current_loss_burst = sat_add_u64(ge.current_loss_burst, 1u64)
+        ge.sum_loss_burst = sat_add_u64(ge.sum_loss_burst, 1u64)
+        if ge.current_loss_burst > ge.max_loss_burst {
+            ge.max_loss_burst = ge.current_loss_burst
+        }
+    } else {
+        ge.current_loss_burst = 0u64
+    }
+    dropped
+}
+
+/// Returns total GOOD->BAD plus BAD->GOOD transitions observed.
+pub fn GilbertElliott.transition_count(ge: GilbertElliott) -> u64 {
+    sat_add_u64(ge.transitions_good_to_bad, ge.transitions_bad_to_good)
+}
+
+/// Returns the realized packet loss rate in PPM.
+pub fn GilbertElliott.loss_rate_ppm(ge: GilbertElliott) -> u64 {
+    if ge.total_packets == 0u64 {
+        return 0u64
+    }
+    mul_div_sat_u64(ge.dropped_packets, PPM_SCALE, ge.total_packets)
+}
+
+/// Returns the mean consecutive loss burst length scaled by 100.
+pub fn GilbertElliott.mean_loss_burst_x100(ge: GilbertElliott) -> u64 {
+    if ge.loss_burst_count == 0u64 {
+        return 0u64
+    }
+    mul_div_sat_u64(ge.sum_loss_burst, 100u64, ge.loss_burst_count)
+}
+
+/// In-flight packet scheduled inside a `LinkQueue`.
+@derive(Copy)
+pub struct QueuedPacket {
+    pub seq: u64,
+    pub size_bytes: u64,
+    pub origin_ms: u64,
+    pub enqueued_ms: u64,
+    pub deliver_ms: u64,
+    pub reordered: bool,
+    pub hop: u32,
+}
+
+/// Bounded drop-tail link queue applying base latency, jitter, and reordering.
+pub struct LinkQueue {
+    pub base_latency_ms: u64,
+    pub jitter_ms: u64,
+    pub reorder_prob_ppm: u64,
+    pub max_depth: u64,
+    pub items: Vec<QueuedPacket>,
+    pub enqueued_count: u64,
+    pub delivered_count: u64,
+    pub dropped_count: u64,
+    pub dropped_bytes: u64,
+    pub reordered_count: u64,
+    pub has_delivered: bool,
+    pub max_delivered_seq: u64,
+}
+
+/// Constructs a bounded delay/jitter/reorder queue.
+pub fn LinkQueue.new(
+    base_latency_ms: u64,
+    jitter_ms: u64,
+    reorder_prob_ppm: u64,
+    max_depth: u64,
+) -> LinkQueue {
+    LinkQueue {
+        base_latency_ms: base_latency_ms,
+        jitter_ms: jitter_ms,
+        reorder_prob_ppm: clamp_ppm(reorder_prob_ppm),
+        max_depth: max_depth,
+        items: [],
+        enqueued_count: 0u64,
+        delivered_count: 0u64,
+        dropped_count: 0u64,
+        dropped_bytes: 0u64,
+        reordered_count: 0u64,
+        has_delivered: false,
+        max_delivered_seq: 0u64,
+    }
+}
+
+/// Enqueues a packet with origin timestamp `now_ms`; drops tail if queue is full.
+pub fn LinkQueue.enqueue(
+    mut q: LinkQueue,
+    seq: u64,
+    size_bytes: u64,
+    now_ms: u64,
+    mut rng: NetRng,
+) -> bool {
+    q.enqueue_with_origin(seq, size_bytes, now_ms, now_ms, 0u32, mut rng)
+}
+
+/// Enqueues a packet preserving end-to-end `origin_ms` and `hop` index.
+pub fn LinkQueue.enqueue_with_origin(
+    mut q: LinkQueue,
+    seq: u64,
+    size_bytes: u64,
+    origin_ms: u64,
+    now_ms: u64,
+    hop: u32,
+    mut rng: NetRng,
+) -> bool {
+    if q.items.len() >= q.max_depth {
+        q.dropped_count = sat_add_u64(q.dropped_count, 1u64)
+        q.dropped_bytes = sat_add_u64(q.dropped_bytes, size_bytes)
+        return false
+    }
+    let jitter_off = if q.jitter_ms > 0u64 {
+        rng.next_u64_below(sat_add_u64(q.jitter_ms, 1u64))
+    } else {
+        0u64
+    }
+    let delay = sat_add_u64(q.base_latency_ms, jitter_off)
+    let triggered_reorder = rng.next_bool_ppm(q.reorder_prob_ppm)
+    let final_delay = if triggered_reorder {
+        let extra = if q.jitter_ms > 0u64 { q.jitter_ms } else { 1u64 }
+        sat_add_u64(delay, sat_add_u64(extra, 1u64))
+    } else {
+        delay
+    }
+    let deliver_ms = sat_add_u64(now_ms, final_delay)
+    q.items.push(QueuedPacket {
+        seq: seq,
+        size_bytes: size_bytes,
+        origin_ms: origin_ms,
+        enqueued_ms: now_ms,
+        deliver_ms: deliver_ms,
+        reordered: false,
+        hop: hop,
+    })
+    q.enqueued_count = sat_add_u64(q.enqueued_count, 1u64)
+    true
+}
+
+/// Returns the earliest scheduled `deliver_ms` in the queue, if non-empty.
+pub fn LinkQueue.next_deliver_ms(q: LinkQueue) -> Option<u64> {
+    if q.items.len() == 0u64 {
+        return .None
+    }
+    let best = q.items[0u64].deliver_ms
+    for i in 1u64..q.items.len() {
+        if q.items[i].deliver_ms < best {
+            best = q.items[i].deliver_ms
+        }
+    }
+    .Some(best)
+}
+
+priv fn packet_comes_before(a: QueuedPacket, b: QueuedPacket) -> bool {
+    if a.deliver_ms != b.deliver_ms {
+        a.deliver_ms < b.deliver_ms
+    } else {
+        a.seq < b.seq
+    }
+}
+
+priv fn sort_packets(mut pkts: Vec<QueuedPacket>) {
+    let n = pkts.len()
+    let i = 1u64
+    while i < n {
+        let key = pkts[i]
+        let j = i
+        while j > 0u64 && packet_comes_before(key, pkts[j - 1u64]) {
+            pkts[j] = pkts[j - 1u64]
+            j -= 1u64
+        }
+        pkts[j] = key
+        i += 1u64
+    }
+}
+
+/// Drains all packets with `deliver_ms <= now_ms`, ordered by `(deliver_ms, seq)`.
+pub fn LinkQueue.drain_ready(mut q: LinkQueue, now_ms: u64) -> Vec<QueuedPacket> {
+    let ready: Vec<QueuedPacket> = []
+    let kept: Vec<QueuedPacket> = []
+    for i in 0u64..q.items.len() {
+        let pkt = q.items[i]
+        if pkt.deliver_ms <= now_ms {
+            ready.push(pkt)
+        } else {
+            kept.push(pkt)
+        }
+    }
+    q.items = kept
+    sort_packets(mut ready)
+    for i in 0u64..ready.len() {
+        let seq = ready[i].seq
+        if q.has_delivered && seq < q.max_delivered_seq {
+            ready[i].reordered = true
+            q.reordered_count = sat_add_u64(q.reordered_count, 1u64)
+        } else {
+            q.has_delivered = true
+            q.max_delivered_seq = seq
+        }
+        q.delivered_count = sat_add_u64(q.delivered_count, 1u64)
+    }
+    ready
+}
+
+/// AIMD congestion controller with slow start, additive increase, and halving on loss.
+pub struct AimdCongestion {
+    pub cwnd_bytes: u64,
+    pub ssthresh_bytes: u64,
+    pub min_cwnd_bytes: u64,
+    pub max_cwnd_bytes: u64,
+    pub mss_bytes: u64,
+    pub ai_accumulator: u64,
+    pub slow_start_acks: u64,
+    pub congestion_avoid_acks: u64,
+    pub loss_events: u64,
+    pub in_slow_start: bool,
+}
+
+/// Constructs an AIMD congestion controller with clamped min/max bounds.
+pub fn AimdCongestion.new(
+    initial_cwnd_bytes: u64,
+    ssthresh_bytes: u64,
+    min_cwnd_bytes: u64,
+    max_cwnd_bytes: u64,
+    mss_bytes: u64,
+) -> AimdCongestion {
+    let min_c = if min_cwnd_bytes == 0u64 { 1u64 } else { min_cwnd_bytes }
+    let max_c = if max_cwnd_bytes < min_c { min_c } else { max_cwnd_bytes }
+    let mss = if mss_bytes == 0u64 { 1u64 } else { mss_bytes }
+    let cwnd = clamp_u64(initial_cwnd_bytes, min_c, max_c)
+    let ss = clamp_u64(ssthresh_bytes, min_c, max_c)
+    AimdCongestion {
+        cwnd_bytes: cwnd,
+        ssthresh_bytes: ss,
+        min_cwnd_bytes: min_c,
+        max_cwnd_bytes: max_c,
+        mss_bytes: mss,
+        ai_accumulator: 0u64,
+        slow_start_acks: 0u64,
+        congestion_avoid_acks: 0u64,
+        loss_events: 0u64,
+        in_slow_start: cwnd < ss,
+    }
+}
+
+/// Updates `cwnd_bytes` upon acknowledging `acked_bytes`.
+pub fn AimdCongestion.on_ack(mut cc: AimdCongestion, acked_bytes: u64) {
+    if acked_bytes == 0u64 {
+        return
+    }
+    if cc.cwnd_bytes < cc.ssthresh_bytes {
+        cc.cwnd_bytes = clamp_u64(sat_add_u64(cc.cwnd_bytes, acked_bytes), cc.min_cwnd_bytes, cc.max_cwnd_bytes)
+        cc.slow_start_acks = sat_add_u64(cc.slow_start_acks, 1u64)
+    } else {
+        let prod = sat_mul_u64(cc.mss_bytes, acked_bytes)
+        let num = sat_add_u64(cc.ai_accumulator, prod)
+        let inc = if prod == MAX_U64 || num == MAX_U64 {
+            cc.mss_bytes
+        } else {
+            num / cc.cwnd_bytes
+        }
+        let rem = if prod == MAX_U64 || num == MAX_U64 {
+            0u64
+        } else {
+            num % cc.cwnd_bytes
+        }
+        cc.ai_accumulator = rem
+        cc.cwnd_bytes = clamp_u64(sat_add_u64(cc.cwnd_bytes, inc), cc.min_cwnd_bytes, cc.max_cwnd_bytes)
+        cc.congestion_avoid_acks = sat_add_u64(cc.congestion_avoid_acks, 1u64)
+    }
+    cc.in_slow_start = cc.cwnd_bytes < cc.ssthresh_bytes
+}
+
+/// Applies multiplicative decrease (halving) on packet loss.
+pub fn AimdCongestion.on_loss(mut cc: AimdCongestion) {
+    let half = cc.cwnd_bytes / 2u64
+    let bounded = clamp_u64(half, cc.min_cwnd_bytes, cc.max_cwnd_bytes)
+    cc.ssthresh_bytes = bounded
+    cc.cwnd_bytes = bounded
+    cc.ai_accumulator = 0u64
+    cc.loss_events = sat_add_u64(cc.loss_events, 1u64)
+    cc.in_slow_start = false
+}
+
+/// RFC 6298 smoothed RTT, RTT variance, and clamped RTO estimator.
+@derive(Copy)
+pub struct RttEstimator {
+    pub srtt_ms: u64,
+    pub rttvar_ms: u64,
+    pub rto_ms: u64,
+    pub min_rto_ms: u64,
+    pub max_rto_ms: u64,
+    pub granularity_ms: u64,
+    pub samples: u64,
+    pub has_sample: bool,
+}
+
+/// Constructs an RFC 6298 estimator with bounded `[min_rto_ms, max_rto_ms]`.
+pub fn RttEstimator.new(min_rto_ms: u64, max_rto_ms: u64, granularity_ms: u64) -> RttEstimator {
+    let lo = min_rto_ms
+    let hi = if max_rto_ms < lo { lo } else { max_rto_ms }
+    let init_rto = clamp_u64(DEFAULT_INITIAL_RTO_MS, lo, hi)
+    RttEstimator {
+        srtt_ms: 0u64,
+        rttvar_ms: 0u64,
+        rto_ms: init_rto,
+        min_rto_ms: lo,
+        max_rto_ms: hi,
+        granularity_ms: if granularity_ms == 0u64 { 1u64 } else { granularity_ms },
+        samples: 0u64,
+        has_sample: false,
+    }
+}
+
+/// Incorporates a measured RTT sample in milliseconds per RFC 6298.
+pub fn RttEstimator.observe(mut rtt: RttEstimator, sample_ms: u64) {
+    if !rtt.has_sample {
+        rtt.srtt_ms = sample_ms
+        rtt.rttvar_ms = sample_ms / 2u64
+        rtt.has_sample = true
+    } else {
+        let diff = abs_diff_u64(rtt.srtt_ms, sample_ms)
+        let var_num = sat_add_u64(sat_mul_u64(3u64, rtt.rttvar_ms), diff)
+        rtt.rttvar_ms = var_num / 4u64
+        let srtt_num = sat_add_u64(sat_mul_u64(7u64, rtt.srtt_ms), sample_ms)
+        rtt.srtt_ms = srtt_num / 8u64
+    }
+    let four_var = sat_mul_u64(4u64, rtt.rttvar_ms)
+    let margin = if four_var > rtt.granularity_ms { four_var } else { rtt.granularity_ms }
+    let raw_rto = sat_add_u64(rtt.srtt_ms, margin)
+    rtt.rto_ms = clamp_u64(raw_rto, rtt.min_rto_ms, rtt.max_rto_ms)
+    rtt.samples = sat_add_u64(rtt.samples, 1u64)
+}
+
+/// Doubles the retransmission timeout on timeout expiry, clamped to `max_rto_ms`.
+pub fn RttEstimator.backoff(mut rtt: RttEstimator) {
+    rtt.rto_ms = clamp_u64(sat_mul_u64(rtt.rto_ms, 2u64), rtt.min_rto_ms, rtt.max_rto_ms)
+}
+
+/// Configuration for a single simulated network hop.
+pub struct HopConfig {
+    pub rate_bytes_per_sec: u64,
+    pub burst_capacity: u64,
+    pub base_latency_ms: u64,
+    pub jitter_ms: u64,
+    pub reorder_prob_ppm: u64,
+    pub max_queue_depth: u64,
+    pub p_good_to_bad_ppm: u64,
+    pub p_bad_to_good_ppm: u64,
+    pub loss_good_ppm: u64,
+    pub loss_bad_ppm: u64,
+}
+
+/// Full configuration for a multi-hop discrete-event link simulation.
+pub struct SimConfig {
+    pub seed: u64,
+    pub packet_count: u64,
+    pub packet_size_bytes: u64,
+    pub send_interval_ms: u64,
+    pub initial_cwnd_bytes: u64,
+    pub initial_ssthresh_bytes: u64,
+    pub min_cwnd_bytes: u64,
+    pub max_cwnd_bytes: u64,
+    pub min_rto_ms: u64,
+    pub max_rto_ms: u64,
+    pub hops: Vec<HopConfig>,
+}
+
+/// Summary statistics returned by `simulate_link_trace`.
+pub struct SimReport {
+    pub seed: u64,
+    pub hop_count: u64,
+    pub sent: u64,
+    pub delivered: u64,
+    pub dropped: u64,
+    pub dropped_shaper: u64,
+    pub dropped_loss: u64,
+    pub dropped_queue: u64,
+    pub reordered: u64,
+    pub sent_bytes: u64,
+    pub delivered_bytes: u64,
+    pub duration_ms: u64,
+    pub throughput_bytes_per_sec: u64,
+    pub min_latency_ms: u64,
+    pub p50_latency_ms: u64,
+    pub p95_latency_ms: u64,
+    pub p99_latency_ms: u64,
+    pub max_latency_ms: u64,
+    pub final_cwnd_bytes: u64,
+    pub final_ssthresh_bytes: u64,
+    pub final_srtt_ms: u64,
+    pub final_rttvar_ms: u64,
+    pub final_rto_ms: u64,
+    pub state_transitions: u64,
+    pub max_loss_burst: u64,
+}
+
+priv fn sort_u64_heapsort(mut arr: Vec<u64>) {
+    let n = arr.len()
+    if n < 2u64 {
+        return
+    }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        let root = start
+        while true {
+            let child = sat_add_u64(sat_mul_u64(root, 2u64), 1u64)
+            if child >= n {
+                break
+            }
+            let swap_idx = if child + 1u64 < n && arr[child] < arr[child + 1u64] {
+                child + 1u64
+            } else {
+                child
+            }
+            if arr[root] < arr[swap_idx] {
+                let tmp = arr[root]
+                arr[root] = arr[swap_idx]
+                arr[swap_idx] = tmp
+                root = swap_idx
+            } else {
+                break
+            }
+        }
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = arr[0u64]
+        arr[0u64] = arr[end]
+        arr[end] = tmp
+        let root = 0u64
+        while true {
+            let child = sat_add_u64(sat_mul_u64(root, 2u64), 1u64)
+            if child >= end {
+                break
+            }
+            let swap_idx = if child + 1u64 < end && arr[child] < arr[child + 1u64] {
+                child + 1u64
+            } else {
+                child
+            }
+            if arr[root] < arr[swap_idx] {
+                let t2 = arr[root]
+                arr[root] = arr[swap_idx]
+                arr[swap_idx] = t2
+                root = swap_idx
+            } else {
+                break
+            }
+        }
+    }
+}
+
+priv fn percentile_sorted(sorted: [u64], pct: u64) -> u64 {
+    let n = sorted.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let q = n / 100u64
+    let r = n % 100u64
+    let scaled = sat_add_u64(sat_mul_u64(q, pct), (r * pct + 99u64) / 100u64)
+    let rank = clamp_u64(scaled, 1u64, n)
+    sorted[rank - 1u64]
+}
+
+priv fn push_u64_dec(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let digits: Vec<u8> = []
+    let v = value
+    while v > 0u64 {
+        digits.push((B_ZERO.to_u64() + (v % 10u64)).to_u8())
+        v = v / 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn push_json_field_u64(mut out: std.bytes.Bytes, key: str, value: u64, first: bool) {
+    if !first {
+        out.push_str(",")
+    }
+    out.push_str("\"")
+    out.push_str(key)
+    out.push_str("\":")
+    push_u64_dec(mut out, value)
+}
+
+/// Serializes `rep` into a deterministic single-line JSON snapshot.
+pub fn SimReport.snapshot_json(rep: SimReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{")
+    push_json_field_u64(mut out, "seed", rep.seed, true)
+    push_json_field_u64(mut out, "hop_count", rep.hop_count, false)
+    push_json_field_u64(mut out, "sent", rep.sent, false)
+    push_json_field_u64(mut out, "delivered", rep.delivered, false)
+    push_json_field_u64(mut out, "dropped", rep.dropped, false)
+    push_json_field_u64(mut out, "dropped_shaper", rep.dropped_shaper, false)
+    push_json_field_u64(mut out, "dropped_loss", rep.dropped_loss, false)
+    push_json_field_u64(mut out, "dropped_queue", rep.dropped_queue, false)
+    push_json_field_u64(mut out, "reordered", rep.reordered, false)
+    push_json_field_u64(mut out, "sent_bytes", rep.sent_bytes, false)
+    push_json_field_u64(mut out, "delivered_bytes", rep.delivered_bytes, false)
+    push_json_field_u64(mut out, "duration_ms", rep.duration_ms, false)
+    push_json_field_u64(mut out, "throughput_bytes_per_sec", rep.throughput_bytes_per_sec, false)
+    push_json_field_u64(mut out, "min_latency_ms", rep.min_latency_ms, false)
+    push_json_field_u64(mut out, "p50_latency_ms", rep.p50_latency_ms, false)
+    push_json_field_u64(mut out, "p95_latency_ms", rep.p95_latency_ms, false)
+    push_json_field_u64(mut out, "p99_latency_ms", rep.p99_latency_ms, false)
+    push_json_field_u64(mut out, "max_latency_ms", rep.max_latency_ms, false)
+    push_json_field_u64(mut out, "final_cwnd_bytes", rep.final_cwnd_bytes, false)
+    push_json_field_u64(mut out, "final_ssthresh_bytes", rep.final_ssthresh_bytes, false)
+    push_json_field_u64(mut out, "final_srtt_ms", rep.final_srtt_ms, false)
+    push_json_field_u64(mut out, "final_rttvar_ms", rep.final_rttvar_ms, false)
+    push_json_field_u64(mut out, "final_rto_ms", rep.final_rto_ms, false)
+    push_json_field_u64(mut out, "state_transitions", rep.state_transitions, false)
+    push_json_field_u64(mut out, "max_loss_burst", rep.max_loss_burst, false)
+    out.push_str("}")
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+priv fn inject_into_hop(
+    mut shapers: Vec<TokenBucket>,
+    mut models: Vec<GilbertElliott>,
+    mut queues: Vec<LinkQueue>,
+    hop_idx: u64,
+    seq: u64,
+    size_bytes: u64,
+    origin_ms: u64,
+    now_ms: u64,
+    mut rng: NetRng,
+) -> u8 {
+    // Return codes: 0 = enqueued, 1 = shaper drop, 2 = loss drop, 3 = queue drop.
+    if !shapers[hop_idx].try_consume(size_bytes, now_ms) {
+        return 1u8
+    }
+    if models[hop_idx].step_dropped(mut rng) {
+        return 2u8
+    }
+    if !queues[hop_idx].enqueue_with_origin(seq, size_bytes, origin_ms, now_ms, hop_idx.to_u32(), mut rng) {
+        return 3u8
+    }
+    0u8
+}
+
+/// Runs a deterministic multi-hop discrete-event network simulation trace.
+pub fn simulate_link_trace(cfg: SimConfig) -> SimReport {
+    let rng = NetRng.new(cfg.seed)
+    let hop_count = cfg.hops.len()
+    let cc = AimdCongestion.new(
+        cfg.initial_cwnd_bytes,
+        cfg.initial_ssthresh_bytes,
+        cfg.min_cwnd_bytes,
+        cfg.max_cwnd_bytes,
+        cfg.packet_size_bytes,
+    )
+    let rtt = RttEstimator.new(cfg.min_rto_ms, cfg.max_rto_ms, DEFAULT_GRANULARITY_MS)
+    if hop_count == 0u64 {
+        let sent_bytes = sat_mul_u64(cfg.packet_count, cfg.packet_size_bytes)
+        let dur = if cfg.packet_count > 1u64 {
+            sat_mul_u64(cfg.packet_count - 1u64, cfg.send_interval_ms)
+        } else {
+            0u64
+        }
+        for _i in 0u64..cfg.packet_count {
+            rtt.observe(0u64)
+            cc.on_ack(cfg.packet_size_bytes)
+        }
+        let tp = if dur > 0u64 { mul_div_sat_u64(sent_bytes, 1000u64, dur) } else { 0u64 }
+        return SimReport {
+            seed: cfg.seed,
+            hop_count: 0u64,
+            sent: cfg.packet_count,
+            delivered: cfg.packet_count,
+            dropped: 0u64,
+            dropped_shaper: 0u64,
+            dropped_loss: 0u64,
+            dropped_queue: 0u64,
+            reordered: 0u64,
+            sent_bytes: sent_bytes,
+            delivered_bytes: sent_bytes,
+            duration_ms: dur,
+            throughput_bytes_per_sec: tp,
+            min_latency_ms: 0u64,
+            p50_latency_ms: 0u64,
+            p95_latency_ms: 0u64,
+            p99_latency_ms: 0u64,
+            max_latency_ms: 0u64,
+            final_cwnd_bytes: cc.cwnd_bytes,
+            final_ssthresh_bytes: cc.ssthresh_bytes,
+            final_srtt_ms: rtt.srtt_ms,
+            final_rttvar_ms: rtt.rttvar_ms,
+            final_rto_ms: rtt.rto_ms,
+            state_transitions: 0u64,
+            max_loss_burst: 0u64,
+        }
+    }
+    let shapers: Vec<TokenBucket> = []
+    let models: Vec<GilbertElliott> = []
+    let queues: Vec<LinkQueue> = []
+    for h in 0u64..hop_count {
+        let hc = cfg.hops[h]
+        shapers.push(TokenBucket.new(hc.rate_bytes_per_sec, hc.burst_capacity, 0u64))
+        models.push(GilbertElliott.new(
+            hc.p_good_to_bad_ppm,
+            hc.p_bad_to_good_ppm,
+            hc.loss_good_ppm,
+            hc.loss_bad_ppm,
+        ))
+        queues.push(LinkQueue.new(
+            hc.base_latency_ms,
+            hc.jitter_ms,
+            hc.reorder_prob_ppm,
+            hc.max_queue_depth,
+        ))
+    }
+    let next_seq = 0u64
+    let sent = 0u64
+    let sent_bytes = 0u64
+    let delivered = 0u64
+    let delivered_bytes = 0u64
+    let dropped_shaper = 0u64
+    let dropped_loss = 0u64
+    let dropped_queue = 0u64
+    let reordered = 0u64
+    let has_delivered = false
+    let max_delivered_seq = 0u64
+    let last_event_ms = 0u64
+    let latencies: Vec<u64> = []
+    while true {
+        let has_next = false
+        let next_ms = MAX_U64
+        if next_seq < cfg.packet_count {
+            let send_ms = sat_mul_u64(next_seq, cfg.send_interval_ms)
+            next_ms = send_ms
+            has_next = true
+        }
+        for h in 0u64..hop_count {
+            match queues[h].next_deliver_ms() {
+                .Some(t) => {
+                    if !has_next || t < next_ms {
+                        next_ms = t
+                        has_next = true
+                    }
+                }
+                .None => {}
+            }
+        }
+        if !has_next {
+            break
+        }
+        if next_ms > last_event_ms {
+            last_event_ms = next_ms
+        }
+        for h in 0u64..hop_count {
+            let ready = queues[h].drain_ready(next_ms)
+            for i in 0u64..ready.len() {
+                let pkt = ready[i]
+                if h + 1u64 < hop_count {
+                    let outcome = inject_into_hop(
+                        mut shapers,
+                        mut models,
+                        mut queues,
+                        h + 1u64,
+                        pkt.seq,
+                        pkt.size_bytes,
+                        pkt.origin_ms,
+                        next_ms,
+                        mut rng,
+                    )
+                    if outcome == 1u8 {
+                        dropped_shaper = sat_add_u64(dropped_shaper, 1u64)
+                        cc.on_loss()
+                    } else if outcome == 2u8 {
+                        dropped_loss = sat_add_u64(dropped_loss, 1u64)
+                        cc.on_loss()
+                    } else if outcome == 3u8 {
+                        dropped_queue = sat_add_u64(dropped_queue, 1u64)
+                        cc.on_loss()
+                    }
+                } else {
+                    delivered = sat_add_u64(delivered, 1u64)
+                    delivered_bytes = sat_add_u64(delivered_bytes, pkt.size_bytes)
+                    if has_delivered && pkt.seq < max_delivered_seq {
+                        reordered = sat_add_u64(reordered, 1u64)
+                    } else {
+                        has_delivered = true
+                        max_delivered_seq = pkt.seq
+                    }
+                    let lat = if next_ms >= pkt.origin_ms { next_ms - pkt.origin_ms } else { 0u64 }
+                    latencies.push(lat)
+                    rtt.observe(lat)
+                    cc.on_ack(pkt.size_bytes)
+                }
+            }
+        }
+        while next_seq < cfg.packet_count {
+            let send_ms = sat_mul_u64(next_seq, cfg.send_interval_ms)
+            if send_ms > next_ms {
+                break
+            }
+            sent = sat_add_u64(sent, 1u64)
+            sent_bytes = sat_add_u64(sent_bytes, cfg.packet_size_bytes)
+            let outcome = inject_into_hop(
+                mut shapers,
+                mut models,
+                mut queues,
+                0u64,
+                next_seq,
+                cfg.packet_size_bytes,
+                send_ms,
+                send_ms,
+                mut rng,
+            )
+            if outcome == 1u8 {
+                dropped_shaper = sat_add_u64(dropped_shaper, 1u64)
+                cc.on_loss()
+            } else if outcome == 2u8 {
+                dropped_loss = sat_add_u64(dropped_loss, 1u64)
+                cc.on_loss()
+            } else if outcome == 3u8 {
+                dropped_queue = sat_add_u64(dropped_queue, 1u64)
+                cc.on_loss()
+            }
+            next_seq = sat_add_u64(next_seq, 1u64)
+        }
+    }
+    sort_u64_heapsort(mut latencies)
+    let min_lat = if latencies.len() > 0u64 { latencies[0u64] } else { 0u64 }
+    let max_lat = if latencies.len() > 0u64 { latencies[latencies.len() - 1u64] } else { 0u64 }
+    let p50 = percentile_sorted(latencies, 50u64)
+    let p95 = percentile_sorted(latencies, 95u64)
+    let p99 = percentile_sorted(latencies, 99u64)
+    let dropped = sat_add_u64(sat_add_u64(dropped_shaper, dropped_loss), dropped_queue)
+    let tp = if last_event_ms > 0u64 {
+        mul_div_sat_u64(delivered_bytes, 1000u64, last_event_ms)
+    } else {
+        0u64
+    }
+    let total_transitions = 0u64
+    let max_burst = 0u64
+    for h in 0u64..hop_count {
+        total_transitions = sat_add_u64(total_transitions, models[h].transition_count())
+        if models[h].max_loss_burst > max_burst {
+            max_burst = models[h].max_loss_burst
+        }
+    }
+    SimReport {
+        seed: cfg.seed,
+        hop_count: hop_count,
+        sent: sent,
+        delivered: delivered,
+        dropped: dropped,
+        dropped_shaper: dropped_shaper,
+        dropped_loss: dropped_loss,
+        dropped_queue: dropped_queue,
+        reordered: reordered,
+        sent_bytes: sent_bytes,
+        delivered_bytes: delivered_bytes,
+        duration_ms: last_event_ms,
+        throughput_bytes_per_sec: tp,
+        min_latency_ms: min_lat,
+        p50_latency_ms: p50,
+        p95_latency_ms: p95,
+        p99_latency_ms: p99,
+        max_latency_ms: max_lat,
+        final_cwnd_bytes: cc.cwnd_bytes,
+        final_ssthresh_bytes: cc.ssthresh_bytes,
+        final_srtt_ms: rtt.srtt_ms,
+        final_rttvar_ms: rtt.rttvar_ms,
+        final_rto_ms: rtt.rto_ms,
+        state_transitions: total_transitions,
+        max_loss_burst: max_burst,
+    }
+}

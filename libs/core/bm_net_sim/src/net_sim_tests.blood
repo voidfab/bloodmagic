@@ -1,0 +1,449 @@
+namespace bm_net_sim
+
+priv fn default_hop() -> HopConfig {
+    HopConfig {
+        rate_bytes_per_sec: 100000u64,
+        burst_capacity: 10000u64,
+        base_latency_ms: 15u64,
+        jitter_ms: 5u64,
+        reorder_prob_ppm: 50000u64,
+        max_queue_depth: 64u64,
+        p_good_to_bad_ppm: 80000u64,
+        p_bad_to_good_ppm: 300000u64,
+        loss_good_ppm: 5000u64,
+        loss_bad_ppm: 600000u64,
+    }
+}
+
+priv fn second_hop() -> HopConfig {
+    HopConfig {
+        rate_bytes_per_sec: 80000u64,
+        burst_capacity: 8000u64,
+        base_latency_ms: 25u64,
+        jitter_ms: 8u64,
+        reorder_prob_ppm: 100000u64,
+        max_queue_depth: 32u64,
+        p_good_to_bad_ppm: 50000u64,
+        p_bad_to_good_ppm: 250000u64,
+        loss_good_ppm: 0u64,
+        loss_bad_ppm: 500000u64,
+    }
+}
+
+test "net rng is deterministic from seed and diverges across seeds" {
+    let a = NetRng.new(42u64)
+    let b = NetRng.new(42u64)
+    let c = NetRng.new(43u64)
+    let diff = false
+    for _i in 0u64..16u64 {
+        let va = a.next_u64()
+        let vb = b.next_u64()
+        let vc = c.next_u64()
+        assert va == vb
+        if va != vc {
+            diff = true
+        }
+    }
+    assert diff
+}
+
+test "splitmix64 handles zero and max seeds without overflow" {
+    let z = splitmix64(0u64)
+    let m = splitmix64(0xffffffffffffffffu64)
+    assert z != m
+    assert z == splitmix64(0u64)
+    assert m == splitmix64(0xffffffffffffffffu64)
+    let r = NetRng.new(0u64)
+    assert r.next_ppm() < PPM_SCALE
+    assert r.next_u64_below(0u64) == 0u64
+}
+
+test "token bucket enforces burst cap and refills accurately with sub-byte carry" {
+    let tb = TokenBucket.new(1500u64, 3000u64, 0u64)
+    assert tb.available_tokens() == 3000u64
+    assert tb.try_consume(1000u64, 0u64)
+    assert tb.try_consume(1000u64, 0u64)
+    assert tb.try_consume(1000u64, 0u64)
+    assert !tb.try_consume(1u64, 0u64)
+    assert tb.drop_count() == 1u64
+    // After 10ms at 1500 B/s => +15 bytes exactly.
+    tb.refill_to(10u64)
+    assert tb.available_tokens() == 15u64
+    // Repeated 1ms ticks at 1500 B/s => 1.5 B/ms, 10 ticks = +15 bytes.
+    for t in 11u64..21u64 {
+        tb.refill_to(t)
+    }
+    assert tb.available_tokens() == 30u64
+    // Huge elapsed time saturates cleanly at burst_capacity.
+    tb.refill_to(0xffffffffffffffffu64)
+    assert tb.available_tokens() == 3000u64
+}
+
+test "token bucket ignores backwards clock and preserves byte conservation" {
+    let tb = TokenBucket.new(1000u64, 2000u64, 100u64)
+    assert tb.try_consume(1500u64, 100u64)
+    tb.refill_to(50u64)
+    assert tb.available_tokens() == 500u64
+    assert !tb.try_consume(600u64, 100u64)
+    assert tb.passed_bytes == 1500u64
+    assert tb.dropped_bytes == 600u64
+    assert tb.passed_count + tb.drop_count() == 2u64
+}
+
+test "gilbert elliott models lossless good and deterministic bad burst states" {
+    let ge_clean = GilbertElliott.new(0u64, PPM_SCALE, 0u64, PPM_SCALE)
+    let rng1 = NetRng.new(7u64)
+    for _i in 0u64..30u64 {
+        assert !ge_clean.step_dropped(mut rng1)
+        assert LinkState.to_u8(ge_clean.state) == LinkState.to_u8(.GOOD)
+    }
+    assert ge_clean.dropped_packets == 0u64
+    assert ge_clean.loss_rate_ppm() == 0u64
+    let ge_bad = GilbertElliott.new(PPM_SCALE, 0u64, 0u64, PPM_SCALE)
+    let rng2 = NetRng.new(9u64)
+    for _i in 0u64..20u64 {
+        assert ge_bad.step_dropped(mut rng2)
+        assert LinkState.to_u8(ge_bad.state) == LinkState.to_u8(.BAD)
+    }
+    assert ge_bad.transitions_good_to_bad == 1u64
+    assert ge_bad.max_loss_burst == 20u64
+    assert ge_bad.loss_burst_count == 1u64
+    assert ge_bad.mean_loss_burst_x100() == 2000u64
+    assert ge_bad.loss_rate_ppm() == PPM_SCALE
+}
+
+test "gilbert elliott bounds history capacity and records transitions" {
+    let ge = GilbertElliott.with_history_cap(400000u64, 400000u64, 10000u64, 800000u64, 12u64)
+    let rng = NetRng.new(12345u64)
+    for _i in 0u64..100u64 {
+        let _ = ge.step_dropped(mut rng)
+    }
+    assert ge.total_packets == 100u64
+    assert ge.history.len() == 12u64
+    assert ge.transition_count() > 0u64
+    assert ge.dropped_packets > 0u64
+    assert ge.dropped_packets < 100u64
+    assert ge.max_loss_burst >= 1u64
+}
+
+test "link queue enforces drop-tail bound and base latency" {
+    let q = LinkQueue.new(25u64, 0u64, 0u64, 2u64)
+    let rng = NetRng.new(1u64)
+    assert q.enqueue(0u64, 100u64, 10u64, mut rng)
+    assert q.enqueue(1u64, 100u64, 10u64, mut rng)
+    assert !q.enqueue(2u64, 100u64, 10u64, mut rng)
+    assert q.dropped_count == 1u64
+    assert q.dropped_bytes == 100u64
+    let early = q.drain_ready(34u64)
+    assert early.len() == 0u64
+    let ready = q.drain_ready(35u64)
+    assert ready.len() == 2u64
+    assert ready[0u64].seq == 0u64
+    assert ready[1u64].seq == 1u64
+    assert q.reordered_count == 0u64
+}
+
+test "link queue detects out-of-order delivery when reorder triggers" {
+    let q = LinkQueue.new(10u64, 0u64, PPM_SCALE, 8u64)
+    let rng = NetRng.new(5u64)
+    assert q.enqueue(0u64, 64u64, 0u64, mut rng)
+    // Disable reorder for packet 1 so packet 1 overtakes packet 0.
+    q.reorder_prob_ppm = 0u64
+    assert q.enqueue(1u64, 64u64, 0u64, mut rng)
+    let batch1 = q.drain_ready(10u64)
+    assert batch1.len() == 1u64
+    assert batch1[0u64].seq == 1u64
+    assert !batch1[0u64].reordered
+    let batch2 = q.drain_ready(20u64)
+    assert batch2.len() == 1u64
+    assert batch2[0u64].seq == 0u64
+    assert batch2[0u64].reordered
+    assert q.reordered_count == 1u64
+}
+
+test "aimd executes slow start then additive increase then multiplicative decrease" {
+    let cc = AimdCongestion.new(2000u64, 4000u64, 1000u64, 12000u64, 1000u64)
+    assert cc.in_slow_start
+    cc.on_ack(1000u64)
+    assert cc.cwnd_bytes == 3000u64
+    assert cc.in_slow_start
+    cc.on_ack(1000u64)
+    assert cc.cwnd_bytes == 4000u64
+    assert !cc.in_slow_start
+    // Congestion avoidance grows cwnd by floor(mss * acked / cwnd) with remainder carry:
+    // 4000 -> 4250 -> 4485 -> 4708 -> 4920.
+    for _i in 0u64..4u64 {
+        cc.on_ack(1000u64)
+    }
+    assert cc.cwnd_bytes == 4920u64
+    cc.on_loss()
+    assert cc.ssthresh_bytes == 2460u64
+    assert cc.cwnd_bytes == 2460u64
+    assert cc.loss_events == 1u64
+    assert !cc.in_slow_start
+    // Floor clamp check.
+    cc.on_loss()
+    cc.on_loss()
+    assert cc.cwnd_bytes == 1000u64
+    assert cc.ssthresh_bytes == 1000u64
+}
+
+test "aimd respects maximum cwnd clamp" {
+    let cc = AimdCongestion.new(9000u64, 20000u64, 500u64, 10000u64, 1000u64)
+    cc.on_ack(5000u64)
+    assert cc.cwnd_bytes == 10000u64
+    cc.on_ack(10000u64)
+    assert cc.cwnd_bytes == 10000u64
+}
+
+test "rfc 6298 rtt estimator matches textbook update equations and clamps" {
+    let rtt = RttEstimator.new(200u64, 5000u64, 10u64)
+    assert !rtt.has_sample
+    assert rtt.rto_ms == 1000u64
+    // First sample R = 100: srtt = 100, rttvar = 50, rto = 100 + max(10, 200) = 300.
+    rtt.observe(100u64)
+    assert rtt.has_sample
+    assert rtt.srtt_ms == 100u64
+    assert rtt.rttvar_ms == 50u64
+    assert rtt.rto_ms == 300u64
+    // Second sample R = 140: diff = 40, rttvar = (150 + 40)/4 = 47, srtt = (700 + 140)/8 = 105.
+    // rto = 105 + max(10, 188) = 293.
+    rtt.observe(140u64)
+    assert rtt.rttvar_ms == 47u64
+    assert rtt.srtt_ms == 105u64
+    assert rtt.rto_ms == 293u64
+    // Tiny sample clamps to min_rto_ms.
+    let small = RttEstimator.new(200u64, 5000u64, 1u64)
+    small.observe(5u64)
+    assert small.rto_ms == 200u64
+    // Exponential backoff clamps to max_rto_ms.
+    let hi = RttEstimator.new(200u64, 1500u64, 1u64)
+    hi.backoff()
+    assert hi.rto_ms == 1500u64
+}
+
+test "multi-hop simulation is deterministic and produces identical json snapshot" {
+    let cfg1 = SimConfig {
+        seed: 2026u64,
+        packet_count: 120u64,
+        packet_size_bytes: 1000u64,
+        send_interval_ms: 12u64,
+        initial_cwnd_bytes: 4000u64,
+        initial_ssthresh_bytes: 16000u64,
+        min_cwnd_bytes: 1000u64,
+        max_cwnd_bytes: 64000u64,
+        min_rto_ms: 100u64,
+        max_rto_ms: 3000u64,
+        hops: [default_hop(), second_hop()],
+    }
+    let cfg2 = SimConfig {
+        seed: 2026u64,
+        packet_count: 120u64,
+        packet_size_bytes: 1000u64,
+        send_interval_ms: 12u64,
+        initial_cwnd_bytes: 4000u64,
+        initial_ssthresh_bytes: 16000u64,
+        min_cwnd_bytes: 1000u64,
+        max_cwnd_bytes: 64000u64,
+        min_rto_ms: 100u64,
+        max_rto_ms: 3000u64,
+        hops: [default_hop(), second_hop()],
+    }
+    let r1 = simulate_link_trace(cfg1)
+    let r2 = simulate_link_trace(cfg2)
+    assert r1.snapshot_json() == r2.snapshot_json()
+    assert r1.sent == 120u64
+    assert r1.delivered + r1.dropped == r1.sent
+    assert r1.dropped == r1.dropped_shaper + r1.dropped_loss + r1.dropped_queue
+    assert r1.min_latency_ms <= r1.p50_latency_ms
+    assert r1.p50_latency_ms <= r1.p95_latency_ms
+    assert r1.p95_latency_ms <= r1.p99_latency_ms
+    assert r1.p99_latency_ms <= r1.max_latency_ms
+}
+
+test "zero-hop simulation delivers all packets cleanly" {
+    let cfg = SimConfig {
+        seed: 7u64,
+        packet_count: 10u64,
+        packet_size_bytes: 512u64,
+        send_interval_ms: 5u64,
+        initial_cwnd_bytes: 2048u64,
+        initial_ssthresh_bytes: 8192u64,
+        min_cwnd_bytes: 512u64,
+        max_cwnd_bytes: 16384u64,
+        min_rto_ms: 100u64,
+        max_rto_ms: 2000u64,
+        hops: [],
+    }
+    let rep = simulate_link_trace(cfg)
+    assert rep.sent == 10u64
+    assert rep.delivered == 10u64
+    assert rep.dropped == 0u64
+    assert rep.sent_bytes == 5120u64
+    assert rep.delivered_bytes == 5120u64
+    assert rep.p99_latency_ms == 0u64
+    assert rep.snapshot_json().len() > 20u64
+}
+
+test "property: token bucket never exceeds burst cap and conserves attempts" {
+    verify.property(seed: 1101u64, trials: 40u64, name: "token_bucket_conservation") { mut rng =>
+        let rate = rng.uint_span(1u64, 50000u64)
+        let burst = rng.uint_span(100u64, 10000u64)
+        let tb = TokenBucket.new(rate, burst, 0u64)
+        let now = 0u64
+        let attempts = 0u64
+        let steps = rng.uint_span(5u64, 40u64)
+        for _i in 0u64..steps {
+            now = now + rng.uint_span(0u64, 250u64)
+            let sz = rng.uint_span(1u64, burst + 500u64)
+            let _ = tb.try_consume(sz, now)
+            attempts += 1u64
+            if tb.available_tokens() > burst {
+                return false
+            }
+        }
+        tb.passed_count + tb.drop_count() == attempts
+    }
+}
+
+test "property: gilbert elliott loss and burst counters stay bounded" {
+    verify.property(seed: 1102u64, trials: 32u64, name: "gilbert_elliott_bounds") { mut rng =>
+        let pg2b = rng.uint_span(0u64, PPM_SCALE + 1u64)
+        let pb2g = rng.uint_span(0u64, PPM_SCALE + 1u64)
+        let lg = rng.uint_span(0u64, PPM_SCALE + 1u64)
+        let lb = rng.uint_span(0u64, PPM_SCALE + 1u64)
+        let ge = GilbertElliott.with_history_cap(pg2b, pb2g, lg, lb, 16u64)
+        let net_rng = NetRng.new(rng.uint_span(0u64, 1000000u64))
+        let n = rng.uint_span(10u64, 80u64)
+        for _i in 0u64..n {
+            let _ = ge.step_dropped(mut net_rng)
+        }
+        ge.total_packets == n
+            && ge.dropped_packets <= n
+            && ge.max_loss_burst <= ge.dropped_packets
+            && ge.sum_loss_burst == ge.dropped_packets
+            && ge.history.len() <= 16u64
+            && ge.loss_rate_ppm() <= PPM_SCALE
+    }
+}
+
+test "property: link queue preserves packet conservation and base latency lower bound" {
+    verify.property(seed: 1103u64, trials: 32u64, name: "link_queue_invariants") { mut rng =>
+        let base = rng.uint_span(0u64, 50u64)
+        let jitter = rng.uint_span(0u64, 30u64)
+        let reorder = rng.uint_span(0u64, PPM_SCALE + 1u64)
+        let depth = rng.uint_span(1u64, 20u64)
+        let q = LinkQueue.new(base, jitter, reorder, depth)
+        let net_rng = NetRng.new(rng.uint_span(0u64, 999999u64))
+        let sent = rng.uint_span(5u64, 50u64)
+        let now = 0u64
+        for seq in 0u64..sent {
+            now = now + rng.uint_span(0u64, 15u64)
+            let _ = q.enqueue(seq, 128u64, now, mut net_rng)
+            let ready = q.drain_ready(now)
+            for j in 0u64..ready.len() {
+                if ready[j].deliver_ms < ready[j].enqueued_ms + base {
+                    return false
+                }
+            }
+        }
+        let flushed = q.drain_ready(0xffffffffffffffffu64)
+        for j in 0u64..flushed.len() {
+            if flushed[j].deliver_ms < flushed[j].enqueued_ms + base {
+                return false
+            }
+        }
+        q.enqueued_count + q.dropped_count == sent
+            && q.delivered_count == q.enqueued_count
+            && q.reordered_count <= q.delivered_count
+    }
+}
+
+test "property: aimd and rtt estimator stay strictly within configured bounds" {
+    verify.property(seed: 1104u64, trials: 40u64, name: "aimd_rtt_bounds") { mut rng =>
+        let min_c = rng.uint_span(100u64, 2000u64)
+        let max_c = min_c + rng.uint_span(100u64, 20000u64)
+        let init_c = rng.uint_span(min_c, max_c + 1u64)
+        let ss = rng.uint_span(min_c, max_c + 1u64)
+        let mss = rng.uint_span(100u64, 1500u64)
+        let cc = AimdCongestion.new(init_c, ss, min_c, max_c, mss)
+        let min_rto = rng.uint_span(50u64, 400u64)
+        let max_rto = min_rto + rng.uint_span(100u64, 4000u64)
+        let rtt = RttEstimator.new(min_rto, max_rto, 1u64)
+        let ops = rng.uint_span(5u64, 40u64)
+        for _i in 0u64..ops {
+            let act = rng.pick(3u64)
+            if act == 0u64 {
+                let prev = cc.cwnd_bytes
+                cc.on_ack(rng.uint_span(1u64, mss + 1u64))
+                if cc.cwnd_bytes < prev {
+                    return false
+                }
+            } else if act == 1u64 {
+                let prev = cc.cwnd_bytes
+                cc.on_loss()
+                if cc.cwnd_bytes > prev {
+                    return false
+                }
+            } else {
+                rtt.backoff()
+            }
+            rtt.observe(rng.uint_span(0u64, 5000u64))
+            if cc.cwnd_bytes < min_c || cc.cwnd_bytes > max_c {
+                return false
+            }
+            if rtt.rto_ms < min_rto || rtt.rto_ms > max_rto {
+                return false
+            }
+        }
+        true
+    }
+}
+
+test "property: multi-hop simulation conserves packets and maintains latency ordering" {
+    verify.property(seed: 1105u64, trials: 24u64, name: "multihop_sim_conservation") { mut rng =>
+        let hop_n = rng.uint_span(1u64, 4u64)
+        let hops: Vec<HopConfig> = []
+        for _h in 0u64..hop_n {
+            hops.push(HopConfig {
+                rate_bytes_per_sec: rng.uint_span(5000u64, 200000u64),
+                burst_capacity: rng.uint_span(500u64, 15000u64),
+                base_latency_ms: rng.uint_span(1u64, 40u64),
+                jitter_ms: rng.uint_span(0u64, 20u64),
+                reorder_prob_ppm: rng.uint_span(0u64, 300000u64),
+                max_queue_depth: rng.uint_span(2u64, 32u64),
+                p_good_to_bad_ppm: rng.uint_span(0u64, 200000u64),
+                p_bad_to_good_ppm: rng.uint_span(50000u64, 600000u64),
+                loss_good_ppm: rng.uint_span(0u64, 50000u64),
+                loss_bad_ppm: rng.uint_span(100000u64, 900000u64),
+            })
+        }
+        let pkt_count = rng.uint_span(5u64, 60u64)
+        let cfg = SimConfig {
+            seed: rng.uint_span(0u64, 999999u64),
+            packet_count: pkt_count,
+            packet_size_bytes: rng.uint_span(200u64, 1500u64),
+            send_interval_ms: rng.uint_span(0u64, 20u64),
+            initial_cwnd_bytes: 2000u64,
+            initial_ssthresh_bytes: 16000u64,
+            min_cwnd_bytes: 500u64,
+            max_cwnd_bytes: 64000u64,
+            min_rto_ms: 50u64,
+            max_rto_ms: 3000u64,
+            hops: hops,
+        }
+        let rep = simulate_link_trace(cfg)
+        rep.sent == pkt_count
+            && rep.delivered + rep.dropped == rep.sent
+            && rep.dropped == rep.dropped_shaper + rep.dropped_loss + rep.dropped_queue
+            && rep.reordered <= rep.delivered
+            && rep.min_latency_ms <= rep.p50_latency_ms
+            && rep.p50_latency_ms <= rep.p95_latency_ms
+            && rep.p95_latency_ms <= rep.p99_latency_ms
+            && rep.p99_latency_ms <= rep.max_latency_ms
+            && rep.final_cwnd_bytes >= 500u64
+            && rep.final_cwnd_bytes <= 64000u64
+            && rep.final_rto_ms >= 50u64
+            && rep.final_rto_ms <= 3000u64
+    }
+}
