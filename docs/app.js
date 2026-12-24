@@ -608,6 +608,21 @@ step_studio(dt_ms); run_oklch_audit();`
     code: `// web_fluid_sdf — zero-import fluid + SDF + grid engine
 set_mode(0); fluid_burst(0.5, 0.5);
 step_studio(dt_ms);`
+  },
+  {
+    cmdId: 17,
+    name: "Materials & VFX Studio",
+    primitive: "bm_materials + bm_particles_gpu + bm_gestures + bm_icon_pack",
+    wasmSize: "24.0 KB",
+    wasmBytes: "24,563 B",
+    gpuMs: "0.73 ms",
+    wgslLines: "PBR Forge + 16K Particles + Gestures + 48 SDF Icons",
+    href: "./web_vfx_icons/",
+    tagline: "Tileable procedural PBR materials, swirl/curl particle & ribbon VFX, iOS rubber-band momentum/spring physics & analytical SDF R8 icon rasterizer.",
+    guarantees: "caps: [] · 0 WASM imports · 30 exports · 0.73 ms Metal",
+    code: `// web_vfx_icons — zero-import VFX + PBR + icon engine
+set_mode(0); vfx_burst(0.5, 0.5);
+step_studio(dt_ms);`
   }
 ];
 

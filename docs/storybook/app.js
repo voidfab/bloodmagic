@@ -98,6 +98,10 @@
     { name: "bm_sdf3d", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "CSG 3D SDF modeling & raymarcher: gyroid, smooth CSG, domain warps, tetra normals, soft shadow, 5-tap AO & SSS.", code: "let hit = raymarch_sdf(scene, ro, rd, 96u32)\nlet n = calc_normal_tetra(scene, hit.pos)" },
     { name: "bm_layout_grid", cat: "Layout & Chrome", pure: true, verify: true, wasmKb: null, studio: null, desc: "2D CSS-Grid track solver: fr/minmax/auto-fill/auto-fit, named areas, sparse/dense pack, subgrid, RTL & hit_test.", code: "let layout = solve_grid(container, items, w, h)\nlet hit = hit_test(layout, px, py)" },
     { name: "bm_docgen", cat: "Core", pure: true, verify: true, wasmKb: null, studio: null, desc: "Zero-dependency Blood API doc extractor & zero-CDN HTML/Markdown/JSON emitter with XSS-safe escape_html.", code: "let doc = parse_module_docs(\"m\", src)\nlet html = emit_html_page(doc, idx)" },
+    { name: "bm_materials", cat: "Blood-Native", pure: true, verify: true, wasmKb: 24.0, studio: "web_vfx_icons", desc: "Seamless procedural PBR texture synthesis: 7 tileable sets, wrapping Sobel normal/AO, height blend & MSL_MATERIALS_LIB.", code: "let set = gen_brushed_metal(64u32, 42u64)\nlet err = measure_pbr_seam_error(set)" },
+    { name: "bm_particles_gpu", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "SoA+SIMD particle, curl-turbulence & ribbon-trail VFX engine (1.96x SIMD speedup) + MSL_PARTICLES_LIB.", code: "step_particles_simd(mut pool, dt_s)\nlet strip = trail.build_strip(cam_pos)" },
+    { name: "bm_gestures", cat: "Layout & Chrome", pure: true, verify: true, wasmKb: null, studio: null, desc: "Multi-pointer gesture recognizer, Theil-Sen/Tukey VelocityTracker, iOS rubber-band overscroll & snap springs.", code: "let off = rubber_band_offset(d, 400.0)\nlet end = project_momentum_end(p, v, 0.998)" },
+    { name: "bm_icon_pack", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "Pure-Blood SVG path parser, 48 crisp 24x24 stroke icons, escaped SVG/WGSL exporters & analytical R8 SDF raster.", code: "let icon = parse_icon(IconId.Globe)\nlet r8 = rasterize_icon_aa(icon, 24u32, 2.0)" },
 
     { name: "bm_font", cat: "Portability & FFI", pure: true, verify: false, wasmKb: null, studio: null, desc: "Zero-CoreText pure-Blood TrueType/WOFF2 loader, shaper, analytic Bezier R8 rasterizer and shelf atlas.", code: "let atlas = bm_font.FontAtlas.new(1024u32, 1024u32)\nlet _ = atlas.rasterize_glyph(gid, 16.0)" },
     { name: "bm_text_shaper", cat: "Portability & FFI", pure: true, verify: true, wasmKb: null, studio: null, desc: "UTF-8 grapheme cluster segmenter, UAX #14 line breaker, kerning/ligatures and LRU shelf glyph atlas.", code: "let lines = shaper.layout_text(text, max_w)\nlet g = atlas.lookup(key)" },
@@ -137,7 +141,8 @@
     { slug: "web_timeline_studio", title: "Timeline Studio", pkg: "bm_timeline", desc: "Multi-track keyframe sequencer and easing curves." },
     { slug: "web_toast_studio", title: "Toast & Sheet Studio", pkg: "bm_toast_sheet", desc: "Physics toasts and 4-edge snap-detent drawers." },
     { slug: "web_tree_studio", title: "Tree Studio", pkg: "bm_tree", desc: "100K-node outliner with fuzzy filter and DnD." },
-    { slug: "web_vector_studio", title: "Vector Studio", pkg: "bm_vector", desc: "Earcut polygon triangulation, gradients and icons." }
+    { slug: "web_vector_studio", title: "Vector Studio", pkg: "bm_vector", desc: "Earcut polygon triangulation, gradients and icons." },
+    { slug: "web_vfx_icons", title: "Materials & VFX Studio", pkg: "bm_materials", desc: "Procedural PBR materials, GPU particle/ribbon swarm, rubber-band spring lab & analytical SDF vector icons." }
   ];
 
   const state = {
