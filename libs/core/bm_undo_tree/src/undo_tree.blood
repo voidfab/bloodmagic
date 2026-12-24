@@ -1,0 +1,601 @@
+namespace bm_undo_tree
+
+pub const DEFAULT_MAX_NODES: u64 = 1024u64
+
+pub struct UndoNode {
+    pub id: u32,
+    pub parent: Option<u32>,
+    pub children: Vec<u32>,
+    pub last_child: Option<u32>,
+    pub sequence: u64,
+    pub timestamp_ms: u64,
+    pub label: str,
+    pub coalesce_key: str,
+    pub payload_hash: u64,
+    pub checkpoint_name: str,
+}
+
+pub struct TransitionDiff {
+    pub undo_ids: Vec<u32>,
+    pub redo_ids: Vec<u32>,
+    pub ancestor: u32,
+}
+
+pub struct UndoTree {
+    pub nodes: Vec<UndoNode>,
+    pub root_id: u32,
+    pub cursor_id: u32,
+    pub next_id: u32,
+    pub next_seq: u64,
+    pub max_nodes: u64,
+}
+
+priv fn bytes_to_str_lossless(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn hex_digit_lower(v: u8) -> u8 {
+    let d = v & 15u8
+    if d < 10u8 { 48u8 + d } else { 97u8 + (d - 10u8) }
+}
+
+priv fn push_escaped_json_into(mut out: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 8u8 {
+            out.push_byte(92u8)
+            out.push_byte(98u8)
+        } else if b == 12u8 {
+            out.push_byte(92u8)
+            out.push_byte(102u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(b >> 4u8))
+            out.push_byte(hex_digit_lower(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+pub fn escape_json_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    push_escaped_json_into(mut out, s)
+    bytes_to_str_lossless(out)
+}
+
+priv fn push_json_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    push_escaped_json_into(mut out, s)
+    out.push_byte(34u8)
+}
+
+priv fn push_u64_decimal(mut out: std.bytes.Bytes, v_in: u64) {
+    let v = v_in
+    if v == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let digits = std.bytes.Bytes.with_capacity(20u64)
+    while v > 0u64 {
+        let d = (v % 10u64).to_u8()
+        digits.push_byte(48u8 + d)
+        v = v / 10u64
+    }
+    let n = digits.len()
+    for i in 0u64..n {
+        out.push_byte(digits.byte(n - 1u64 - i))
+    }
+}
+
+priv fn clone_u32_vec(src: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn clone_node(n: UndoNode) -> UndoNode {
+    UndoNode {
+        id: n.id,
+        parent: n.parent,
+        children: clone_u32_vec(n.children),
+        last_child: n.last_child,
+        sequence: n.sequence,
+        timestamp_ms: n.timestamp_ms,
+        label: n.label.clone(),
+        coalesce_key: n.coalesce_key.clone(),
+        payload_hash: n.payload_hash,
+        checkpoint_name: n.checkpoint_name.clone(),
+    }
+}
+
+priv fn find_node_idx(tree: UndoTree, node_id: u32) -> Option<u64> {
+    for i in 0u64..tree.nodes.len() {
+        if tree.nodes[i].id == node_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn contains_u32(list: Vec<u32>, target: u32) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn remove_u32_value(src: Vec<u32>, target: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u64..src.len() {
+        if src[i] != target {
+            out.push(src[i])
+        }
+    }
+    move out
+}
+
+priv fn reverse_u32_vec(src: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = src.len()
+    for i in 0u64..n {
+        out.push(src[n - 1u64 - i])
+    }
+    move out
+}
+
+priv fn build_ancestry(tree: UndoTree, node_id: u32) -> Vec<u32> {
+    let rev: Vec<u32> = []
+    let cur = node_id
+    let max_steps = tree.nodes.len() + 1u64
+    let steps = 0u64
+    while steps < max_steps {
+        match find_node_idx(tree, cur) {
+            .None => return [],
+            .Some(idx) => {
+                rev.push(cur)
+                match tree.nodes[idx].parent {
+                    .None => return reverse_u32_vec(rev),
+                    .Some(pid) => {
+                        if contains_u32(rev, pid) {
+                            return []
+                        }
+                        cur = pid
+                    },
+                }
+            },
+        }
+        steps += 1u64
+    }
+    []
+}
+
+priv fn unlink_and_delete_leaf(mut tree: UndoTree, target_id: u32) -> bool {
+    let idx = match find_node_idx(tree, target_id) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let parent_opt = tree.nodes[idx].parent
+    match parent_opt {
+        .Some(pid) => {
+            match find_node_idx(tree, pid) {
+                .Some(pidx) => {
+                    let p = clone_node(tree.nodes[pidx])
+                    p.children = remove_u32_value(p.children, target_id)
+                    match p.last_child {
+                        .Some(lc) => {
+                            if lc == target_id {
+                                if p.children.is_empty() {
+                                    p.last_child = .None
+                                } else {
+                                    p.last_child = .Some(p.children[p.children.len() - 1u64])
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                    tree.nodes[pidx] = p
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let kept: Vec<UndoNode> = []
+    for i in 0u64..tree.nodes.len() {
+        if tree.nodes[i].id != target_id {
+            kept.push(clone_node(tree.nodes[i]))
+        }
+    }
+    tree.nodes = kept
+    true
+}
+
+priv fn find_prune_candidate(tree: UndoTree, allow_checkpoint: bool) -> Option<u32> {
+    let best_id = 0u32
+    let best_seq = 0u64
+    let found = false
+    for i in 0u64..tree.nodes.len() {
+        let n = tree.nodes[i]
+        if n.id == tree.root_id || n.id == tree.cursor_id {
+            continue
+        }
+        if !n.children.is_empty() {
+            continue
+        }
+        if !allow_checkpoint && !n.checkpoint_name.is_empty() {
+            continue
+        }
+        if !found || n.sequence < best_seq {
+            best_id = n.id
+            best_seq = n.sequence
+            found = true
+        }
+    }
+    if found { .Some(best_id) } else { .None }
+}
+
+pub fn UndoTree.new(root_label: str, max_nodes: u64) -> UndoTree {
+    let cap = if max_nodes == 0u64 { 1u64 } else { max_nodes }
+    let root = UndoNode {
+        id: 0u32,
+        parent: .None,
+        children: [],
+        last_child: .None,
+        sequence: 0u64,
+        timestamp_ms: 0u64,
+        label: root_label.clone(),
+        coalesce_key: "",
+        payload_hash: 0u64,
+        checkpoint_name: "",
+    }
+    UndoTree {
+        nodes: [root],
+        root_id: 0u32,
+        cursor_id: 0u32,
+        next_id: 1u32,
+        next_seq: 1u64,
+        max_nodes: cap,
+    }
+}
+
+pub fn UndoTree.node_count(tree: UndoTree) -> u64 {
+    tree.nodes.len()
+}
+
+pub fn UndoTree.get_node(tree: UndoTree, node_id: u32) -> Option<UndoNode> {
+    match find_node_idx(tree, node_id) {
+        .Some(idx) => .Some(clone_node(tree.nodes[idx])),
+        .None => .None,
+    }
+}
+
+pub fn UndoTree.prune_excess(mut tree: UndoTree) -> u64 {
+    let pruned = 0u64
+    while tree.nodes.len() > tree.max_nodes {
+        let cand: Option<u32> = match find_prune_candidate(tree, false) {
+            .Some(id) => .Some(id),
+            .None => find_prune_candidate(tree, true),
+        }
+        match cand {
+            .Some(id) => {
+                if !unlink_and_delete_leaf(mut tree, id) {
+                    break
+                }
+                pruned += 1u64
+            },
+            .None => break,
+        }
+    }
+    pruned
+}
+
+pub fn UndoTree.push(
+    mut tree: UndoTree,
+    label: str,
+    coalesce_key: str,
+    payload_hash: u64,
+    timestamp_ms: u64,
+    coalesce_window_ms: u64,
+) -> u32 {
+    match find_node_idx(tree, tree.cursor_id) {
+        .Some(cidx) => {
+            let cur = clone_node(tree.nodes[cidx])
+            let can_coalesce = cur.id != tree.root_id
+                && cur.children.is_empty()
+                && cur.checkpoint_name.is_empty()
+                && !coalesce_key.is_empty()
+                && cur.coalesce_key == coalesce_key
+                && coalesce_window_ms > 0u64
+                && timestamp_ms >= cur.timestamp_ms
+                && (timestamp_ms - cur.timestamp_ms) <= coalesce_window_ms
+            if can_coalesce {
+                cur.label = label.clone()
+                cur.payload_hash = payload_hash
+                cur.timestamp_ms = timestamp_ms
+                cur.sequence = tree.next_seq
+                tree.next_seq = tree.next_seq.wrapping_add(1u64)
+                let id = cur.id
+                tree.nodes[cidx] = cur
+                return id
+            }
+            let new_id = tree.next_id
+            tree.next_id = tree.next_id.wrapping_add(1u32)
+            let seq = tree.next_seq
+            tree.next_seq = tree.next_seq.wrapping_add(1u64)
+            cur.children.push(new_id)
+            cur.last_child = .Some(new_id)
+            let parent_id = cur.id
+            tree.nodes[cidx] = cur
+            let node = UndoNode {
+                id: new_id,
+                parent: .Some(parent_id),
+                children: [],
+                last_child: .None,
+                sequence: seq,
+                timestamp_ms: timestamp_ms,
+                label: label.clone(),
+                coalesce_key: coalesce_key.clone(),
+                payload_hash: payload_hash,
+                checkpoint_name: "",
+            }
+            tree.nodes.push(node)
+            tree.cursor_id = new_id
+            let _ = tree.prune_excess()
+            new_id
+        },
+        .None => tree.root_id,
+    }
+}
+
+pub fn UndoTree.undo(mut tree: UndoTree) -> Option<u32> {
+    let cidx = match find_node_idx(tree, tree.cursor_id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let old_cursor = tree.cursor_id
+    let pid = match tree.nodes[cidx].parent {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let pidx = match find_node_idx(tree, pid) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let p = clone_node(tree.nodes[pidx])
+    p.last_child = .Some(old_cursor)
+    tree.nodes[pidx] = p
+    tree.cursor_id = pid
+    .Some(pid)
+}
+
+pub fn UndoTree.redo(mut tree: UndoTree) -> Option<u32> {
+    let cidx = match find_node_idx(tree, tree.cursor_id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let cur = clone_node(tree.nodes[cidx])
+    if cur.children.is_empty() {
+        return .None
+    }
+    let target = match cur.last_child {
+        .Some(lc) => {
+            if contains_u32(cur.children, lc) {
+                lc
+            } else {
+                cur.children[cur.children.len() - 1u64]
+            }
+        },
+        .None => cur.children[cur.children.len() - 1u64],
+    }
+    match find_node_idx(tree, target) {
+        .Some(_) => {
+            cur.last_child = .Some(target)
+            tree.nodes[cidx] = cur
+            tree.cursor_id = target
+            .Some(target)
+        },
+        .None => .None,
+    }
+}
+
+pub fn UndoTree.redo_branch(mut tree: UndoTree, child_idx: u64) -> Option<u32> {
+    let cidx = match find_node_idx(tree, tree.cursor_id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let cur = clone_node(tree.nodes[cidx])
+    if child_idx >= cur.children.len() {
+        return .None
+    }
+    let target = cur.children[child_idx]
+    match find_node_idx(tree, target) {
+        .Some(_) => {
+            cur.last_child = .Some(target)
+            tree.nodes[cidx] = cur
+            tree.cursor_id = target
+            .Some(target)
+        },
+        .None => .None,
+    }
+}
+
+pub fn UndoTree.jump_to(mut tree: UndoTree, node_id: u32) -> bool {
+    let path = build_ancestry(tree, node_id)
+    if path.is_empty() {
+        return false
+    }
+    if path.len() > 1u64 {
+        for i in 0u64..(path.len() - 1u64) {
+            let pid = path[i]
+            let cid = path[i + 1u64]
+            match find_node_idx(tree, pid) {
+                .Some(pidx) => {
+                    let p = clone_node(tree.nodes[pidx])
+                    p.last_child = .Some(cid)
+                    tree.nodes[pidx] = p
+                },
+                .None => return false,
+            }
+        }
+    }
+    tree.cursor_id = node_id
+    true
+}
+
+pub fn UndoTree.set_checkpoint(mut tree: UndoTree, name: str) -> bool {
+    let cidx = match find_node_idx(tree, tree.cursor_id) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    if !name.is_empty() {
+        for i in 0u64..tree.nodes.len() {
+            if tree.nodes[i].checkpoint_name == name && i != cidx {
+                let other = clone_node(tree.nodes[i])
+                other.checkpoint_name = ""
+                tree.nodes[i] = other
+            }
+        }
+    }
+    let cur = clone_node(tree.nodes[cidx])
+    cur.checkpoint_name = name.clone()
+    tree.nodes[cidx] = cur
+    true
+}
+
+pub fn UndoTree.find_checkpoint(tree: UndoTree, name: str) -> Option<u32> {
+    if name.is_empty() {
+        return .None
+    }
+    for i in 0u64..tree.nodes.len() {
+        if tree.nodes[i].checkpoint_name == name {
+            return .Some(tree.nodes[i].id)
+        }
+    }
+    .None
+}
+
+pub fn UndoTree.ancestry_path(tree: UndoTree, node_id: u32) -> Vec<u32> {
+    build_ancestry(tree, node_id)
+}
+
+pub fn UndoTree.common_ancestor(tree: UndoTree, a: u32, b: u32) -> Option<u32> {
+    let pa = build_ancestry(tree, a)
+    let pb = build_ancestry(tree, b)
+    if pa.is_empty() || pb.is_empty() {
+        return .None
+    }
+    let limit = if pa.len() < pb.len() { pa.len() } else { pb.len() }
+    let i = 0u64
+    while i < limit && pa[i] == pb[i] {
+        i += 1u64
+    }
+    if i == 0u64 { .None } else { .Some(pa[i - 1u64]) }
+}
+
+pub fn UndoTree.diff_transition(tree: UndoTree, from_id: u32, to_id: u32) -> Option<TransitionDiff> {
+    let pf = build_ancestry(tree, from_id)
+    let pt = build_ancestry(tree, to_id)
+    if pf.is_empty() || pt.is_empty() {
+        return .None
+    }
+    let limit = if pf.len() < pt.len() { pf.len() } else { pt.len() }
+    let lca_len = 0u64
+    while lca_len < limit && pf[lca_len] == pt[lca_len] {
+        lca_len += 1u64
+    }
+    if lca_len == 0u64 {
+        return .None
+    }
+    let ancestor = pf[lca_len - 1u64]
+    let undo_ids: Vec<u32> = []
+    let fn_len = pf.len()
+    let uf = fn_len - lca_len
+    for i in 0u64..uf {
+        undo_ids.push(pf[fn_len - 1u64 - i])
+    }
+    let redo_ids: Vec<u32> = []
+    for i in lca_len..pt.len() {
+        redo_ids.push(pt[i])
+    }
+    .Some(TransitionDiff {
+        undo_ids: undo_ids,
+        redo_ids: redo_ids,
+        ancestor: ancestor,
+    })
+}
+
+pub fn UndoTree.snapshot_json(tree: UndoTree) -> str {
+    let out = std.bytes.Bytes.with_capacity(tree.nodes.len() * 96u64 + 64u64)
+    out.push_str("{\"root\":")
+    push_u64_decimal(mut out, tree.root_id.to_u64())
+    out.push_str(",\"cursor\":")
+    push_u64_decimal(mut out, tree.cursor_id.to_u64())
+    out.push_str(",\"max_nodes\":")
+    push_u64_decimal(mut out, tree.max_nodes)
+    out.push_str(",\"nodes\":[")
+    for i in 0u64..tree.nodes.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let n = tree.nodes[i]
+        out.push_str("{\"id\":")
+        push_u64_decimal(mut out, n.id.to_u64())
+        out.push_str(",\"parent\":")
+        match n.parent {
+            .Some(pid) => push_u64_decimal(mut out, pid.to_u64()),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"children\":[")
+        for j in 0u64..n.children.len() {
+            if j > 0u64 {
+                out.push_byte(44u8)
+            }
+            push_u64_decimal(mut out, n.children[j].to_u64())
+        }
+        out.push_str("],\"last_child\":")
+        match n.last_child {
+            .Some(lc) => push_u64_decimal(mut out, lc.to_u64()),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"seq\":")
+        push_u64_decimal(mut out, n.sequence)
+        out.push_str(",\"ts\":")
+        push_u64_decimal(mut out, n.timestamp_ms)
+        out.push_str(",\"label\":")
+        push_json_quoted(mut out, n.label)
+        out.push_str(",\"key\":")
+        push_json_quoted(mut out, n.coalesce_key)
+        out.push_str(",\"hash\":")
+        push_u64_decimal(mut out, n.payload_hash)
+        out.push_str(",\"checkpoint\":")
+        push_json_quoted(mut out, n.checkpoint_name)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    bytes_to_str_lossless(out)
+}
