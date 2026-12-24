@@ -167,7 +167,7 @@ import {FieldSurvey} from "./field.js";
     $("field").hidden=$("field-footer").hidden=$("export-btn").hidden=!field;
     $("scene").hidden=state.mode>2;
     $("bdg-wasm").parentElement.classList.toggle("hidden",field);
-    if(survey && (survey.active!==field || survey.mode!==state.mode || (field && state.mode!==5 && (survey.sources.current===survey.sources.sample)===!!external)))survey.show(field,state.mode);
+    if(survey && (survey.active!==field || survey.mode!==state.mode || (field && state.mode!==5 && survey.sources.current!==survey.sources.selected)))survey.show(field,state.mode);
     if(field)return;
     resize();
     const isSun = state.mode <= 3;
@@ -726,6 +726,11 @@ import {FieldSurvey} from "./field.js";
     });
 
     $("scene").onchange=()=>{
+      if($("scene").value==="rim" && !survey?.sources.rim){
+        $("scene").value=survey?.active?survey.sources.name:"island";
+        survey?.sources.openRim(state.mode);
+        return;
+      }
       state.dirty=true;
       updateUI();
       if(!fieldActive())scheduleFrame();
@@ -956,7 +961,17 @@ import {FieldSurvey} from "./field.js";
         state.dirty=true;
         updateUI();
       });
-      updateUI();
+      $("scene").disabled=false;
+      const scene=new URLSearchParams(location.search).get("scene");
+      if(state.mode<=2 && scene==="rim"){
+        // Skip the regional archives on a direct link. Closing the loader
+        // before it succeeds should still open a usable regional survey.
+        $("data-dialog").addEventListener("close",updateUI,{once:true});
+        survey.sources.openRim(state.mode);
+      } else {
+        if(scene==="island")$("scene").value="island";
+        updateUI();
+      }
       syncWasmAndRender();
 
       $("bdg-wasm").textContent = `${(wasmBytes / 1024).toFixed(1)} KB · ${importCount} imports`;

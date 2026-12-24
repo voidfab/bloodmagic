@@ -15,6 +15,9 @@ export class Camera {
     const {width:W,height:H}=GRID;
     this.fit=Math.min(w/W,h/H);
     this.cover=Math.max(w/W,h/H);
+    // Keep the two handles of the rim transect reachable on wide or
+    // tall screens. Preserve any deliberate zoom across resizes.
+    if(GRID.rim)this.cover=Math.min(this.cover,2*w/W,2.4*h/H);
     if (ratio === null) this.home();
     else {
       this.scale=this.cover*ratio;
@@ -23,9 +26,9 @@ export class Camera {
   }
   home(showAll=false) {
     const {width:W,height:H}=GRID;
-    if(GRID.custom)showAll=true;
+    if(GRID.custom && !GRID.rim)showAll=true;
     this.scale=showAll ? this.fit : this.cover*(this.w<600 ? 1.0 : 1.06);
-    [this.x,this.y]=showAll ? [W/2,H/2] : pixel(-122.185,46.206);
+    [this.x,this.y]=showAll || GRID.rim ? [W/2,H/2] : pixel(-122.185,46.206);
     this.limit();
   }
   limit() {
@@ -234,7 +237,10 @@ export function drawMap(canvas,v,layers) {
     const corners=layers.bounds.map(p=>v.screen(...p));
     c.beginPath();for(const p of corners)c.lineTo(...p);c.closePath();
     if(!layers.returns){c.fillStyle="#ff713d24";c.fill();}c.strokeStyle=signal;c.lineWidth=2;c.stroke();
-    tag(c,layers.returns?"LiDAR · Returns":"LiDAR",corners[0][0],corners[0][1]-14,"left",signal);
+    const [x,y]=corners[0];
+    if(x>=4 && y>=34 && x<w-115 && y<h+4 && (x>225 || y>112)){
+      tag(c,layers.returns?"LiDAR · Returns":"LiDAR",x,y-14,"left",signal);
+    }
   }
   c.restore();
 }

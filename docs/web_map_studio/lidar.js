@@ -502,13 +502,13 @@ export class Lidar {
       this.plan={key,canvas,x,y,w,h};
     }
     const {canvas,x,y,w,h}=this.plan;
-    ctx.save();ctx.globalAlpha=.84;
+    ctx.save();ctx.globalAlpha=+$("returns-opacity").value/100;
     ctx.drawImage(canvas,...v.screen(x,y),w*v.scale,h*v.scale);
     ctx.restore();
   }
-  get matched() {return this.cloud && (!GRID.custom || this.local);}
+  get matched() {return this.cloud && (!GRID.custom || GRID.rim || this.local);}
   get frame(){
-    if(!this.matched && (GRID.custom || this.local))return null;
+    if(!this.matched && ((GRID.custom && !GRID.rim) || this.local))return null;
     const sample={lo:[562000,5115000],hi:[563000,5116000],epsg:6339};
     return cloudFrame(this.cloud||sample,this.survey.proj);
   }
@@ -526,7 +526,7 @@ export class Lidar {
   // in the footprint. A cancelled measurement leaves the prior line intact.
   toMap(draw) {
     const s=this.survey;
-    s.selectScene(this.local && GRID.custom?"local":"field",0);
+    s.selectScene(this.local || GRID.rim?s.sources.name:"field",0);
     $("field-overlay").focus({preventScroll:true});
     $("map-view").scrollIntoView({block:"nearest"});
     if(!this.coverage){s.notify("No overlapping survey.",true);return;}
@@ -675,6 +675,15 @@ export class Lidar {
       this.loading=false;this.error=error.message;
       if(this.fromDialog){$("file-inputs").inert=false;$("file-message").setAttribute("data-error","");}
       set("file-message",this.error);if(this.active)this.survey.notify(this.error,true);
+    } finally {
+      // A map layer can request the example cloud without opening the
+      // orbit view. The active dataset may change during the download.
+      if(!signal.aborted && !this.active && !this.fromDialog && !file){
+        const s=this.survey;
+        if(!this.cloud)$("returns").checked=false;
+        s.controls();s.invalidate(true);
+        if(this.error)s.notify(this.error,true);else s.status();
+      }
     }
   }
   reset(){
@@ -756,7 +765,7 @@ export class Lidar {
     set("slice-coordinate",line?"From A":this.local?"Y":"Northing");
     set("slice-y",line?line.start.toFixed(0)+"–"+line.end.toFixed(0)+" m":y.toFixed(1));
     $("slice-dem").hidden=!(line && this.cached.trace);
-    $("cloud-chart").setAttribute("aria-label",line?"Laser returns by station along the map transect, in metres.":"Horizontal section of laser returns.");
+    $("cloud-chart").setAttribute("aria-label",line?"Laser returns by station from A to B, in metres.":"West to east cross-section of laser returns.");
     set("slice-note",line ? "Distance along the line in the cloud grid. "+(this.frame.approximate?"Approximate NAD83 to WGS 84 alignment.":"") : "");
     $("slice-note").hidden=!line;
     set("slice-span",(2*half).toFixed(1)+unit);

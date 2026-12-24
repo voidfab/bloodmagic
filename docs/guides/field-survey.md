@@ -1,6 +1,6 @@
 # Terrain and field surveys
 
-[Open Map Atlas](../web_map_studio/) to inspect a 12.49 km transect across Mount St. Helens in Washington. The elevation, satellite scene and laser returns come from three independent surveys. The example runs from the files served with this site. Local imports are processed in the browser.
+[Open Map Atlas](../web_map_studio/) to inspect a 12.49 km transect across Mount St. Helens in Washington. Switch between the regional elevation model and satellite image, or zoom in with a separate crater survey that combines a 1 m elevation grid, an aerial image and laser returns. The example runs from the files served with this site. Local imports are processed in the browser.
 
 ## Trace a section
 
@@ -11,6 +11,14 @@
 5. In LiDAR, drag to orbit, hold Shift to pan and scroll to zoom. Pick a return in the scene or cross-section. Filter by class, change the strip width and select Isolate strip to remove points outside it. Show on terrain locates the sample on the elevation map.
 
 With the map focused, arrow keys pan, plus and minus zoom, Home fits the survey and Enter chooses the centre. Escape cancels a measurement or releases a pin. On the profile use Left, Right, Home and End. Press R to reset the view.
+
+## Inspect the crater rim
+
+Choose [Crater rim · 1 m](../web_map_studio/?scene=rim&mode=2) from the dataset menu or **Crater orthophoto** in Imagery. The studio loads a 1.2 km square on demand and starts a 569 m line across the rim. In Terrain, the default contours are 10 m apart in elevation. In Imagery, use Compare and slide the divider across the cliff to match the photograph to the shaded terrain.
+
+Enable LiDAR area, then Laser returns. The opacity slider blends the returns with the underlying map. Open LiDAR and choose **Map transect · A–B** to see those returns beside the terrain profile. At the default width of 30 m the example strip contains 1,892 sampled returns. The terrain and laser data share a project. The aerial image was acquired separately.
+
+Choose **Mount St. Helens** to return to the regional map. Switching datasets starts a fresh transect. Saved field points remain available across datasets.
 
 ## Record field points
 
@@ -30,7 +38,7 @@ Load a georeferenced image or height raster first and then open a local cloud to
 
 ## Bring a survey
 
-Select Open data. Choose New survey to replace the local dataset, or Imagery over active map to register a photo on the current terrain. The dataset menu switches between the example, your local survey and a generated island. Data stays in memory until replaced or the page is closed.
+Select Open data. Choose New survey to replace the local dataset, or Imagery over active map to register a photo on the current terrain. The dataset menu keeps both Mount St. Helens views, your local survey and a generated island available. Data stays in memory until replaced or the page is closed.
 
 | Input | Supported in this studio |
 | --- | --- |
@@ -102,6 +110,8 @@ blood build field_survey.main --dev -o /tmp/field_survey
 ## Mount St. Helens data
 
 - The terrain uses the [USGS 3DEP](https://www.usgs.gov/3d-elevation-program/about-3dep-products-services) ⅓ arc-second DEM tiles n47w123 and n47w122. The elevation archive is resampled to XYZ zooms 12 and 13 and rounded to metres. The [vertical reference](https://www.usgs.gov/faqs/what-projection-horizontal-datum-vertical-datum-and-resolution-a-usgs-digital-elevation-model) is NAVD88. Place names come from [USGS geographic names](https://cartowfs.nationalmap.gov/arcgis/rest/services/geonames/FeatureServer).
+- The close-up uses the [USGS 1 m elevation model](https://data.usgs.gov/datacatalog/data/USGS%3A77ae0551-c61e-4979-aedd-d797abdcde0e) from [tile 10 x56 y512](https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/1m/Projects/WA_FEMAHQ_2018_D18/TIFF/USGS_1M_10_x56y512_WA_FEMAHQ_2018_D18.tif). The build script uses bilinear interpolation to move the horizontal grid from NAD83 / UTM 10N (EPSG:26910) to WGS 84 / UTM 10N (EPSG:32610) and preserves the NAVD88 height reference. Grid spacing alone does not establish measurement accuracy.
+- The [USDA NAIP aerial image](https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer/) comes from The National Map. The 2,000 × 2,000 JPEG and its world file use 0.6 m output pixels in EPSG:32610. This is the requested export spacing. Both grids cover eastings 561900–563100 and northings 5114900–5116100 m.
 - Contains modified Copernicus Sentinel data 2024. [Sentinel-2A L2A, 6 September 2024, 19:21 UTC](https://earth-search.aws.element84.com/v1/collections/sentinel-2-l2a/items/S2A_10TES_20240906_0_L2A). The visible layer is a display stretch of B04, B03 and B02. The analysis archive stores B08 and B04 in reflectance steps of 0.004 and a nearest-neighbour scene classification. NDVI is an approximate visualization.
 - The one-kilometre crater extract comes from [USGS tile 10TES6215](https://rockyweb.usgs.gov/vdelivery/Datasets/Staged/Elevation/LPC/Projects/WA_FEMAHQ_2018_D18/WA_FEMAHQ_B2A_2018/LAZ/USGS_LPC_WA_FEMAHQ_2018_D18_10TES6215.laz). The project identifier is `WA_FEMAHQ_2018_D18`. The extract retains 111,554 original returns, selecting the nearest valid return to each 3 m cell centre after excluding withheld and noise records. It preserves the LAS coordinate scales and source classes.
 
@@ -109,7 +119,7 @@ blood build field_survey.main --dev -o /tmp/field_survey
 
 Rebuild the Blood module with `sh scripts/build_map_wasm.sh`. The separate [laz-rs](https://docs.rs/laz/0.14.0/laz/) decoder loads only for LAZ. To rebuild it, install Rust with the `wasm32-unknown-unknown` target and run `sh scripts/build_map_laz.sh`. See the [decoder notices](../web_map_studio/laz-notices.txt).
 
-To regenerate the sample, run `uv run scripts/build_map_sample.py /path/to/cache`. Keep that download cache outside the repository. The upstream USGS current DEM can change, so keep your source windows to reproduce a particular survey.
+To regenerate the sample, run `uv run --python 3.13 scripts/build_map_sample.py /path/to/cache`. The shipped PMTiles files use Python 3.13 gzip defaults. Keep that download cache outside the repository. USGS can update its DEM and aerial mosaic. Save the source windows, image and point file to reproduce a particular survey.
 
 Run the map checks from the repository root with Node 22.7 or newer. For the browser check, use a running local docs server, Chrome and the [temporary Playwright setup](?read=industrial-components).
 

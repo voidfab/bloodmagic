@@ -9,15 +9,17 @@
 """Build the optional, offline Mount St. Helens survey for the map studio.
 
 Run with uv run scripts/build_map_sample.py /path/to/cache. Downloads only
-the required COG windows and a single USGS LAZ granule. Keep the cache
+the required COG windows, a USGS aerial crop and a LAZ granule. Keep the cache
 outside the repository. The studio never contacts a data provider.
 """
 
 import argparse
 import contextlib
 import gzip
+import json
 import math
 import shutil
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -39,6 +41,9 @@ S2 = f"https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/10/
 DEM = "https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/n47w123/USGS_13_n47w123.tif"
 LPC = ("https://rockyweb.usgs.gov/vdelivery/Datasets/Staged/Elevation/LPC/Projects/"
        "WA_FEMAHQ_2018_D18/WA_FEMAHQ_B2A_2018/LAZ/USGS_LPC_WA_FEMAHQ_2018_D18_10TES6215.laz")
+RIM = ("https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/1m/Projects/"
+       "WA_FEMAHQ_2018_D18/TIFF/USGS_1M_10_x56y512_WA_FEMAHQ_2018_D18.tif")
+NAIP = "https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer/exportImage"
 BANDS = {"red": "B04", "green": "B03", "blue": "B02", "nir": "B08", "scl": "SCL"}
 GRID = "EPSG:3857"
 Z, X, Y, W, H = 13, 1312, 2904, 8, 6
@@ -142,6 +147,64 @@ def rasters(cache, directory):
             print(f"Packed z{level} ({m.shape[1]} x {m.shape[0]})", flush=True)
 
 
+def crater(cache, directory):
+    """Match the aerial bounds at the DEM's original metre spacing."""
+    path = cache / "rim-elevation.tif"
+    if not path.exists():
+        with rasterio.open("/vsicurl/" + RIM) as src:
+            if src.crs.to_epsg() != 26910 or src.res != (1, 1):
+                raise ValueError("Unexpected USGS metre DEM")
+            window = src.window(561850, 5114850, 563150, 5116150).round_offsets().round_lengths()
+            data = src.read(1, window=window)
+            with rasterio.open(path.with_suffix(".part"), "w", driver="GTiff",
+                               width=data.shape[1], height=data.shape[0], count=1,
+                               dtype=data.dtype, crs=src.crs, transform=src.window_transform(window),
+                               nodata=src.nodata, compress="deflate", tiled=True) as tile:
+                tile.write(data, 1)
+            path.with_suffix(".part").replace(path)
+    transform = from_bounds(561900, 5114900, 563100, 5116100, 1200, 1200)
+    # Reproject horizontal positions only. Leave the measured NAVD88 heights
+    # in metres and record the vertical CRS in the output GeoTIFF.
+    heights = np.empty((1200, 1200), dtype=np.float32)
+    with rasterio.open(path) as tile:
+        reproject(tile.read(1), heights, src_crs=tile.crs, src_transform=tile.transform,
+                  src_nodata=tile.nodata, dst_crs="EPSG:32610", dst_transform=transform,
+                  dst_nodata=np.nan, resampling=Resampling.bilinear)
+    if not np.isfinite(heights).all():
+        raise ValueError("Incomplete crater DEM")
+    with rasterio.open(directory / "rim-elevation.tif", "w", driver="GTiff",
+                       width=1200, height=1200, count=1, dtype="float32",
+                       crs="EPSG:32610+5703", transform=transform, tiled=True,
+                       compress="deflate", predictor=3, zlevel=9) as tile:
+        tile.write(heights, 1)
+        tile.set_band_unit(1, "m")
+
+
+def aerial(cache, directory):
+    """Keep USGS's natural-colour image and register it in WGS 84 UTM 10N."""
+    photo = cache / "rim-aerial.jpg"
+    if not photo.exists():
+        params = dict(bbox="561900,5114900,563100,5116100", bboxSR=32610,
+                      size="2000,2000", imageSR=32610, format="jpg",
+                      compressionQuality=92, interpolation="RSP_Bilinear", f="json")
+        with urllib.request.urlopen(NAIP + "?" + urllib.parse.urlencode(params), timeout=90) as response:
+            export = json.load(response)
+        box = export["extent"]
+        if (not export["href"].startswith("https://imagery.nationalmap.gov/")
+                or box["spatialReference"]["wkid"] != 32610
+                or [box[k] for k in ("xmin", "ymin", "xmax", "ymax")] != [561900, 5114900, 563100, 5116100]):
+            raise ValueError("Unexpected aerial image registration")
+        with urllib.request.urlopen(export["href"], timeout=90) as response:
+            data = response.read()
+        with MemoryFile(data) as mem, mem.open() as src:
+            if src.driver != "JPEG" or src.shape != (2000, 2000) or src.count != 3:
+                raise ValueError("Unexpected NAIP image layout")
+        photo.write_bytes(data)
+    shutil.copyfile(photo, directory / photo.name)
+    # World files record the first pixel centre, half a 0.6 m output cell in.
+    (directory / "rim-aerial.jgw").write_text("0.6\n0\n0\n-0.6\n561900.3\n5116099.7\n")
+
+
 def cloud(cache, directory):
     path = cache / "rim.laz"
     if not path.exists():
@@ -178,7 +241,7 @@ def cloud(cache, directory):
             import io
             data = io.BytesIO()
             las.write(data, do_compress=False)
-            file.write(gzip.compress(data.getvalue(), mtime=0))
+            file.write(gzip.compress(data.getvalue(), compresslevel=9, mtime=0))
         print(f"Packed {len(las.points):,} LAS points", flush=True)
 
 
@@ -194,6 +257,8 @@ def main():
     warnings.filterwarnings("ignore", category=rasterio.errors.NotGeoreferencedWarning)
     with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", GDAL_HTTP_MAX_RETRY="2"):
         rasters(args.cache, args.output)
+        crater(args.cache, args.output)
+    aerial(args.cache, args.output)
     cloud(args.cache, args.output)
 
 

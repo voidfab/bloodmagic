@@ -146,6 +146,23 @@ test("GeoTIFF, BigTIFF, byte order, predictor, EPSG and source interpolation",as
   await assert.rejects(()=>readTiff(new Blob([fixtures.tiff().subarray(0,1900)])),/Truncated/);
 });
 
+test("crater DEM and aerial share UTM bounds, samples retain the original height grid",async()=>{
+  const source=await readTiff(new Blob([file("data/rim-elevation.tif")]));
+  assert.equal(source.epsg,32610);assert.equal(source.vertical,5703);
+  // GDAL omits the redundant unit key for EPSG:5703. Values are in metres.
+  assert.deepEqual([source.width,source.height],[1200,1200]);
+  assert.deepEqual(source.transform,[561900,1,0,5116100,0,-1]);
+  const world=file("data/rim-aerial.jgw").toString().trim().split(/\s+/).map(Number);
+  assert.deepEqual(world,[.6,0,0,-.6,561900.3,5116099.7]);
+  assert.ok(source.values.every(Number.isFinite));
+  const {frame,original}=warp(wasm,source);
+  const reader=nativeSampler(wasm,original,frame);
+  const height=(x,y)=>reader.sample(...pixel(...proj.lonlat(x,y,32610),frame));
+  // Independently sampled cell centre and four-cell junction, in metres.
+  close(height(562372.5,5115799.5),2282.10546875,1e-5);
+  close(height(562500,5115500),2500.8238525390625,1e-5);
+});
+
 test("GeoTIFF exports preserve rotated metre grids, gaps, pixel corners and straight alpha",async()=>{
   const values=Float32Array.of(4.25,0,-3,NaN,1001,0.125);
   for(const transform of [[100,2,0,20,0,-2],[20,1,.5,40,.2,-1]]){

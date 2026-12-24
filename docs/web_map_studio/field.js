@@ -82,11 +82,14 @@ export class FieldSurvey {
   get onPhoto() { return GRID.custom && this.mode===2; }
 
   focusOverlay(){
-    const f=this.sources.current.overlay.frame;
+    const f=this.sources.photo.frame;
     const v=this.camera;
     v.x=(f.left+f.width*f.step/2-GRID.left)/GRID.step;
     v.y=(GRID.top-f.top+f.height*f.step/2)/GRID.step;
-    v.scale=.88*Math.min(v.w/(f.width*f.step/GRID.step),v.h/(f.height*f.step/GRID.step));
+    const fitX=v.w*GRID.step/(f.width*f.step), fitY=v.h*GRID.step/(f.height*f.step);
+    // The rim runs through the centre. Begin inside the sharp area
+    // rather than filling the margins with enlarged satellite pixels.
+    v.scale=f.aerial?1.035*Math.max(fitX,fitY):.88*Math.min(fitX,fitY);
     v.limit();
     this.comparing=false;
     $("swipe").hidden=true;
@@ -95,7 +98,8 @@ export class FieldSurvey {
   }
 
   defaults(){
-    this.ends=GRID.custom ? [[GRID.width*.15,GRID.height*.6],[GRID.width*.85,GRID.height*.4]] : defaultEnds();
+    this.ends=GRID.rim ? [[GRID.width*.32,GRID.height*.65],[GRID.width*.68,GRID.height*.35]] :
+      GRID.custom ? [[GRID.width*.15,GRID.height*.6],[GRID.width*.85,GRID.height*.4]] : defaultEnds();
     this.probe=GRID.custom ? [GRID.width/2,GRID.height/2] : pixel(-122.1944,46.1912);
     this.hover=false;
     this.pinTo(null);
@@ -126,12 +130,14 @@ export class FieldSurvey {
       $(id).checked=id==="footprint"?false:id==="labels"?!GRID.custom:true;
     }
     $("section").checked=!this.photoOnly;
+    $("custom").checked=!GRID.rim;
+    this.resetOpacity();
     const span=GRID.high-GRID.low;
     const intervals=[.1,.2,.5,1,2,5,10,20,25,50,100,200,500,1000,2000,5000,10000,50000];
-    const recommended=GRID.custom?(intervals.find(x=>x>=span/25) || 50000):100;
+    const recommended=GRID.rim?10:GRID.custom?(intervals.find(x=>x>=span/25) || 50000):100;
     const options=GRID.custom?intervals.filter(x=>x>=recommended/5 && x<=recommended*10):[50,100,200,500];
     $("interval").replaceChildren(...options.map(x=>new Option(x+" m",x)));
-    $("interval").value=this.interval=recommended;
+    $("interval").value=this.interval=this.defaultInterval=recommended;
     this.defaults();
     this.camera.w=0;
     this.resize();
@@ -141,12 +147,14 @@ export class FieldSurvey {
   get style() { if(this.onPhoto)return this.photoOnly?"visible":$("terrain-style").value;return $(layers[this.mode]?.control || "terrain-style").value; }
   get alternate() { return this.mode===2 ? $("terrain-style").value : $("image-style").value; }
   get showingLine() { return $("section").checked && this.mode!==5; }
-  get busy() { return this.pending.size>0; }
+  get loadingReturns() { return $("footprint").checked && $("returns").checked && this.lidar.loading; }
+  get busy() { return this.pending.size>0 || !!this.loadingReturns; }
   get ready() { if(this.mode===5)return !!this.lidar.cloud;return (this.photoOnly || !!this.grid) && this.images.has(this.style); }
 
   snapshot() {
     if(this.mode===5)return {layer:"lidar",ready:this.ready,rendering:this.lidar.loading,error:this.lidar.error||null,count:this.lidar.cloud?.count,epsg:this.lidar.cloud?.epsg,vertical:this.lidar.cloud?.vertical,section:!!this.lidar.view.slice?.line,selected:this.lidar.view.selected,strip:this.lidar.view.stripe?.length};
-    return {dataset:GRID.custom?"local":"sample",overlay:!!this.overlay,layer:this.style, ready:this.ready, rendering:this.busy, error:this.failure || null,
+    return {dataset:GRID.rim?"rim":GRID.custom?"local":"sample",overlay:!!this.overlay,
+      layer:this.onPhoto && !this.photoOnly?"orthophoto":this.style, ready:this.ready, rendering:this.busy, error:this.failure || null,
       points:this.points.count,coordinates:this.point?[this.point.lon,this.point.lat]:null, pinned:this.lock,
       elevation:this.point?.z, distance:this.profile?.length, transect:this.ends.map(p=>position(...p)),
       zoom:this.camera.scale, center:position(this.camera.x,this.camera.y),
@@ -167,7 +175,8 @@ export class FieldSurvey {
       const name=this.measuring===1?"A":"B";
       return this.notify(this.lidar.drawing?"Choose "+name+" inside the LiDAR area":"Choose point "+name);
     }
-    if (!this.ready) return this.notify(this.mode===2?"Reading satellite tiles…":"Reading elevation tiles…");
+    if (!this.ready) return this.notify(GRID.custom?"Rendering survey…":this.mode===2?"Reading satellite tiles…":"Reading elevation tiles…");
+    if (this.loadingReturns)return this.notify("Reading laser returns…");
     if (this.comparing && !this.overlay && !this.images.has(this.alternate))return this.notify("Loading comparison…");
     this.notify();
   }
@@ -239,18 +248,22 @@ export class FieldSurvey {
     text("credit",this.mode===2 || this.comparing?layers[2].credit:layer.credit);
     text("map-hint",this.photoOnly?"Drag to pan · Scroll to zoom · Click to pin":mapHint);
     for (const id of ["lines","compare"])$(id).disabled=this.photoOnly;
-    visible("compare",!this.onPhoto);
+    visible("compare",!this.onPhoto || GRID.rim);
     visible("orientation",!this.photoOnly);
     $("height").parentElement.hidden=this.photoOnly;
-    visible("custom-row",!!this.overlay);
-    visible("overlay-mix",!!this.overlay && !this.comparing && !this.onPhoto);
+    const aerial=this.sources.photo?.frame.aerial;
+    visible("crater-aerial",this.mode===2 && !GRID.custom);
+    visible("custom-row",!!this.overlay && (!this.onPhoto || !aerial));
+    visible("remove-layer",!!this.sources.current.overlay);
+    text("custom-name",aerial?"NAIP aerial":"Orthophoto");
+    visible("overlay-mix",!!this.overlay && $("custom").checked && !this.comparing && !this.onPhoto);
     $("custom").disabled=this.onPhoto;
     $("labels").disabled=GRID.custom;
     $("footprint").disabled=!this.lidar.coverage;
     if($("footprint").disabled)$("footprint").checked=false;
     visible("returns-row",$("footprint").checked);
-    $("returns").disabled=!this.lidar.cloud;
-    if($("returns").disabled)$("returns").checked=false;
+    $("returns").disabled=!!this.lidar.loading;
+    visible("returns-mix",$("footprint").checked && $("returns").checked && !!this.lidar.cloud);
     text("height-units",this.photoOnly?"":"m");
     text("datum",GRID.unit);
     if(GRID.custom){
@@ -265,10 +278,20 @@ export class FieldSurvey {
         text("layer-caption",this.photoOnly?"Measure distance and bearing on the image. Elevation and slope require a terrain raster.":"Georeferenced imagery over the current elevation survey.");
       }
     }
-    if($("footprint").checked && $("returns").checked){
+    if($("footprint").checked && $("returns").checked && this.lidar.cloud){
       text("credit",$("credit").textContent+(this.lidar.local?" · Local LiDAR":" · USGS LiDAR 2018"));
     }
-    if(this.overlay)text("credit",$("credit").textContent+" · "+this.sources.current.overlay.frame.credit);
+    if(this.overlay && ($("custom").checked || this.comparing || this.onPhoto)){
+      text("credit",$("credit").textContent+" · "+this.sources.photo.frame.credit);
+      if(aerial){
+        text("survey-source","USDA NAIP · USGS 1 m DEM");
+        text("source-detail","NAIP aerial · 1.2 × 1.2 km · Heights from USGS");
+        if(this.mode===2){
+          text("render-name","Aerial image");text("render-unit","USDA NAIP");
+          text("layer-caption","The image and laser returns were collected separately. Use Compare to inspect the 1 m terrain beneath the photo.");
+        }
+      }
+    }
     if(this.photoOnly)text("height","—");
     if(legend[style]){
       const colors=palettes[style]||["#060606","#fff"];
@@ -472,6 +495,13 @@ export class FieldSurvey {
     }
   }
 
+  resetOpacity(){
+    for(const id of ["opacity","returns-opacity"]){
+      $(id).value=$(id).defaultValue;
+      $(id+"-val").textContent=$(id).value+"%";
+    }
+  }
+
   reset(){
     if(this.mode===5)return this.lidar.reset();
     this.camera.home();
@@ -482,11 +512,14 @@ export class FieldSurvey {
     this.lineVisibility=[true,false,false];
     for(const id of ["grid","labels","section"])$(id).checked=true;
     $("section").checked=!this.photoOnly;
+    $("custom").checked=!GRID.rim;
     $("labels").checked=!GRID.custom;
     $("footprint").checked=$("returns").checked=false;
     for (const id of ["azimuth","altitude","gain"])$(id).value=$(id).defaultValue;
     for (const id of ["terrain-style","analysis-style","image-style"])$(id).selectedIndex=0;
-    if(!GRID.custom){this.interval=100;$("interval").value=100;}this.paths=null;
+    this.resetOpacity();
+    $("interval").value=this.interval=this.defaultInterval??100;
+    this.paths=null;
     this.controls();this.updateProfile();this.invalidateLighting();this.invalidate(true);
   }
 
@@ -499,7 +532,7 @@ export class FieldSurvey {
     const c=exportCanvas.getContext("2d");
     c.drawImage(base,0,0);c.drawImage($(cloud?"cloud-overlay":"field-overlay"),0,0,base.width,base.height);
     const credit=$("credit").textContent;
-    const label=$("survey-location").textContent.toUpperCase()+"  /  "+(cloud?"LIDAR":this.style.toUpperCase());
+    const label=$("survey-location").textContent.toUpperCase()+"  /  "+(cloud?"LIDAR":this.onPhoto?"ORTHOPHOTO":this.style.toUpperCase());
     const dpr=base.width/base.clientWidth;
     c.scale(dpr,dpr);
     const width=base.clientWidth;
@@ -507,7 +540,7 @@ export class FieldSurvey {
     c.fillStyle="#f3f2eb";c.font='600 14px "IBM Plex Sans Condensed",sans-serif';c.fillText(label,10,17,width-20);
     c.fillStyle="#c5cbcb";c.font='10px "JetBrains Mono",monospace';c.fillText(credit,10,33,width-20);
     exportCanvas.toBlob(blob=>{
-      if (blob) download(cloud?"point-cloud.png":(GRID.custom?"survey-":"st-helens-")+this.style+".png",blob);
+      if (blob) download(cloud?"point-cloud.png":(GRID.rim?"crater-":GRID.custom?"survey-":"st-helens-")+(this.onPhoto?"orthophoto":this.style)+".png",blob);
       else this.notify("Could not export the map",true);
     });
   }
@@ -523,7 +556,11 @@ export class FieldSurvey {
       this.debounce=setTimeout(()=>this.invalidateLighting(),85);
     };
     for(const id of ["labels","grid","footprint","returns","custom"])$(id).onchange=()=>{
-      this.controls();this.invalidate(true);
+      if(id==="returns" && $(id).checked && !this.lidar.cloud && !this.lidar.loading)this.lidar.load();
+      this.controls();this.status();this.invalidate(true);
+    };
+    $("returns-opacity").oninput=()=>{
+      text("returns-opacity-val",$("returns-opacity").value+"%");this.sliders();this.invalidate(true);
     };
     $("lines").onchange=()=>{
       this.lineVisibility[this.mode]=$("lines").checked;
