@@ -1,0 +1,362 @@
+namespace bm_calendar_gantt
+
+priv fn err_to_false(e: GanttError) -> bool {
+    match e {
+        GanttError.InvalidTask { .. } => false
+        GanttError.InvalidResource { .. } => false
+        GanttError.InvalidDuration { .. } => false
+        GanttError.InvalidZone { .. } => false
+        GanttError.CycleDetected { .. } => false
+        GanttError.DuplicateDep { .. } => false
+        GanttError.GraphFailure => false
+        GanttError.CapacityExceeded => false
+    }
+}
+
+priv fn push_u32_be(mut b: std.bytes.Bytes, v: u32) {
+    b.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+    b.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    b.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    b.push_byte((v & 0xFFu32).to_u8())
+}
+
+priv fn push_i32_be(mut b: std.bytes.Bytes, v: i32) {
+    push_u32_be(mut b, v.to_u32())
+}
+
+priv fn push_tzif_header(mut b: std.bytes.Bytes, version: u8, timecnt: u32, typecnt: u32, charcnt: u32) {
+    b.push_str("TZif")
+    b.push_byte(version)
+    for _ in 0u64..15u64 { b.push_byte(0u8) }
+    push_u32_be(mut b, 0u32)
+    push_u32_be(mut b, 0u32)
+    push_u32_be(mut b, 0u32)
+    push_u32_be(mut b, timecnt)
+    push_u32_be(mut b, typecnt)
+    push_u32_be(mut b, charcnt)
+}
+
+priv fn build_synthetic_ny_tzif() -> std.bytes.Bytes {
+    // Minimal TZif v3 with EST/EDT POSIX footer for deterministic offline DST tests.
+    let b = std.bytes.Bytes.new()
+    push_tzif_header(mut b, '3', 0u32, 1u32, 4u32)
+    push_i32_be(mut b, -18_000i32)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_str("EST")
+    b.push_byte(0u8)
+
+    push_tzif_header(mut b, '3', 0u32, 1u32, 4u32)
+    push_i32_be(mut b, -18_000i32)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_str("EST")
+    b.push_byte(0u8)
+
+    b.push_byte('\n')
+    b.push_str("EST5EDT,M3.2.0,M11.1.0")
+    b.push_byte('\n')
+    b
+}
+
+priv fn utc_epoch(year: i32, month: u8, day: u8, hour: i64, min: i64, sec: i64) -> i64 {
+    let d = std.time.Date { year, month: std.time.Month(month), day: std.time.Day(day) }
+    std.time.days_from_civil(d) * 86_400i64 + hour * 3600i64 + min * 60i64 + sec
+}
+
+test "add tasks, link deps, and reject self/multi-node cycles with rollback" {
+    let ok = try {
+        let g = CalendarGantt.new(bm_theme.theme_obsidian_dark())
+        let r0 = g.add_resource("design", 1u32)
+        let r1 = g.add_resource("build", 1u32)
+        let a = g.add_task(r0, "spec", 0i64, 100i64, 0.5, false, Recurrence.None)?
+        let b = g.add_task(r1, "impl", 0i64, 200i64, 0.25, false, Recurrence.None)?
+        let c = g.add_task(r1, "verify", 0i64, 50i64, 0.0, false, Recurrence.None)?
+        g.add_dep(a, b, DepKind.FinishToStart, 0i64)?
+        g.add_dep(b, c, DepKind.FinishToStart, 10i64)?
+
+        let self_rejected = try {
+            g.add_dep(a, a, DepKind.FinishToStart, 0i64)?
+            false
+        } catch {
+            e => e is GanttError.CycleDetected { .. }
+        }
+        let cyc_rejected = try {
+            g.add_dep(c, a, DepKind.FinishToStart, 0i64)?
+            false
+        } catch {
+            e => e is GanttError.CycleDetected { .. }
+        }
+        let dup_rejected = try {
+            g.add_dep(a, b, DepKind.StartToStart, 0i64)?
+            false
+        } catch {
+            e => e is GanttError.DuplicateDep { .. }
+        }
+        self_rejected && cyc_rejected && dup_rejected
+            && g.is_acyclic()
+            && g.dep_count() == 2u64
+            && g.scc_groups().len() == 3u64
+    } catch {
+        e => err_to_false(e)
+    }
+    assert ok
+}
+
+test "critical path and slack math across FinishToStart, StartToStart, and milestone" {
+    let ok = try {
+        let g = CalendarGantt.new(bm_theme.theme_obsidian_dark())
+        let r0 = g.add_resource("lane0", 1u32)
+        let r1 = g.add_resource("lane1", 1u32)
+        // A(0..100) -> B(100..300) [FS] -> D(300..300 milestone)
+        // A(0..100) -> C(40..120) [SS+40] -> D [FS] (slack = 180)
+        let a = g.add_task(r0, "A", 0i64, 100i64, 1.0, false, Recurrence.None)?
+        let b = g.add_task(r0, "B", 0i64, 200i64, 0.5, false, Recurrence.None)?
+        let c = g.add_task(r1, "C", 0i64, 80i64, 0.0, false, Recurrence.None)?
+        let d = g.add_task(r0, "M", 0i64, 999i64, 0.0, true, Recurrence.None)?
+        g.add_dep(a, b, DepKind.FinishToStart, 0i64)?
+        g.add_dep(a, c, DepKind.StartToStart, 40i64)?
+        g.add_dep(b, d, DepKind.FinishToStart, 0i64)?
+        g.add_dep(c, d, DepKind.FinishToStart, 0i64)?
+
+        let sched = g.schedule()?
+        let ea = sched.entries[a.to_u64()]
+        let eb = sched.entries[b.to_u64()]
+        let ec = sched.entries[c.to_u64()]
+        let ed = sched.entries[d.to_u64()]
+        sched.makespan_start_s == 0i64
+            && sched.makespan_end_s == 300i64
+            && ea.is_critical && ea.slack_s == 0i64
+            && eb.early_start_s == 100i64 && eb.early_finish_s == 300i64 && eb.is_critical && eb.slack_s == 0i64
+            && ec.early_start_s == 40i64 && ec.early_finish_s == 120i64 && !ec.is_critical && ec.slack_s == 180i64
+            && ed.early_start_s == 300i64 && ed.early_finish_s == 300i64 && ed.is_critical && ed.slack_s == 0i64
+            && sched.critical_tasks.len() == 3u64
+    } catch {
+        e => err_to_false(e)
+    }
+    assert ok
+}
+
+test "drag shift and resize snap to grid and clamp min duration" {
+    let ok = try {
+        let g = CalendarGantt.new(bm_theme.theme_obsidian_dark())
+        let r0 = g.add_resource("worker", 1u32)
+        let t0 = g.add_task(r0, "task", 3600i64, 7200i64, 0.0, false, Recurrence.None)?
+        let ms = g.add_task(r0, "ship", 3600i64, 0i64, 0.0, true, Recurrence.None)?
+        let s1 = g.drag_shift_task(t0, 1100i64, 1800i64)?
+        let s2 = g.drag_shift_task(t0, -9000i64, 1800i64)?
+        let d1 = g.drag_resize_task(t0, 1000i64, 1800i64, 900i64)?
+        let d2 = g.drag_resize_task(t0, -20000i64, 1800i64, 900i64)?
+        let dm = g.drag_resize_task(ms, 3600i64, 1800i64, 900i64)?
+        s1 == 5400i64 && s2 == -3600i64 && d1 == 9000i64 && d2 == 900i64 && dm == 0i64
+    } catch {
+        e => err_to_false(e)
+    }
+    assert ok
+}
+
+test "resource double-booking conflict detection ignores milestones and separate lanes" {
+    let ok = try {
+        let g = CalendarGantt.new(bm_theme.theme_obsidian_dark())
+        let r0 = g.add_resource("alice", 1u32)
+        let r1 = g.add_resource("bob", 1u32)
+        let a = g.add_task(r0, "A", 0i64, 100i64, 0.0, false, Recurrence.None)?
+        let b = g.add_task(r0, "B", 60i64, 80i64, 0.0, false, Recurrence.None)?
+        let _adj = g.add_task(r0, "C", 140i64, 60i64, 0.0, false, Recurrence.None)?
+        let _other = g.add_task(r1, "D", 20i64, 100i64, 0.0, false, Recurrence.None)?
+        let _ms = g.add_task(r0, "M", 75i64, 0i64, 0.0, true, Recurrence.None)?
+
+        let sched = g.schedule()?
+        let confs = g.detect_conflicts(sched)
+        confs.len() == 1u64
+            && confs[0u64].resource_id == r0
+            && confs[0u64].task_a == a
+            && confs[0u64].task_b == b
+            && confs[0u64].overlap_start_s == 60i64
+            && confs[0u64].overlap_end_s == 100i64
+            && confs[0u64].overlap_s == 40i64
+    } catch {
+        e => err_to_false(e)
+    }
+    assert ok
+}
+
+test "recurrence expansion handles None, Daily, Weekly, and Monthly month-end clamping" {
+    let ok = try {
+        let tz = utc_zone()
+        let g = CalendarGantt.new(bm_theme.theme_obsidian_dark())
+        let r0 = g.add_resource("cal", 1u32)
+        let jan31 = utc_epoch(2026, 1u8, 31u8, 9, 0, 0)
+        let end_may = utc_epoch(2026, 5u8, 1u8, 0, 0, 0)
+        let t_none = g.add_task(r0, "one", jan31, 3600i64, 0.0, false, Recurrence.None)?
+        let t_daily = g.add_task(r0, "day", jan31, 3600i64, 0.0, false, Recurrence.Daily)?
+        let t_weekly = g.add_task(r0, "wk", jan31, 3600i64, 0.0, false, Recurrence.Weekly)?
+        let t_monthly = g.add_task(r0, "mo", jan31, 3600i64, 0.0, false, Recurrence.Monthly)?
+
+        let o_none = expand_recurrence(g.tasks[t_none.to_u64()], jan31, jan31 + 86_400i64 * 10i64, tz)
+        let o_daily = expand_recurrence(g.tasks[t_daily.to_u64()], jan31, jan31 + 86_400i64 * 4i64, tz)
+        let o_weekly = expand_recurrence(g.tasks[t_weekly.to_u64()], jan31, jan31 + 86_400i64 * 22i64, tz)
+        let o_monthly = expand_recurrence(g.tasks[t_monthly.to_u64()], jan31, end_may, tz)
+
+        let feb28 = utc_epoch(2026, 2u8, 28u8, 9, 0, 0)
+        let mar31 = utc_epoch(2026, 3u8, 31u8, 9, 0, 0)
+        let apr30 = utc_epoch(2026, 4u8, 30u8, 9, 0, 0)
+        o_none.len() == 1u64
+            && o_daily.len() == 4u64
+            && o_weekly.len() == 4u64
+            && o_monthly.len() == 4u64
+            && o_monthly[0u64].start_s == jan31
+            && o_monthly[1u64].start_s == feb28
+            && o_monthly[2u64].start_s == mar31
+            && o_monthly[3u64].start_s == apr30
+    } catch {
+        e => err_to_false(e)
+    }
+    assert ok
+}
+
+test "native time timezone conversion, DST snapping, offset formatting, and zone validation" {
+    let ok = try {
+        let ny_bytes = build_synthetic_ny_tzif()
+        let ny = parse_tzif(ny_bytes.view_of())?
+        let utc = utc_zone()
+        let jst = fixed_zone(32_400i32, "JST")
+
+        let winter = utc_epoch(2026, 1u8, 15u8, 17, 30, 0)
+        let summer = utc_epoch(2026, 7u8, 15u8, 17, 30, 0)
+        let winter_iso = format_local_iso(ny, winter)
+        let summer_iso = format_local_iso(ny, summer)
+        let utc_iso = format_utc_iso(winter)
+        let jst_lbl = zone_offset_label(jst, winter)
+        let ny_lbl_w = zone_offset_label(ny, winter)
+        let ny_lbl_s = zone_offset_label(ny, summer)
+
+        let day_start_w = snap_to_local_day_start(ny, winter)
+        let day_end_w = snap_to_local_day_end(ny, winter)
+        let day_start_s = snap_to_local_day_start(ny, summer)
+        // Spring-forward day (2026-03-08) in America/New_York is 23 hours long.
+        let dst_day_mid = utc_epoch(2026, 3u8, 8u8, 12, 0, 0)
+        let dst_len = snap_to_local_day_end(ny, dst_day_mid) - snap_to_local_day_start(ny, dst_day_mid)
+
+        winter_iso == "2026-01-15T12:30:00-05:00"
+            && summer_iso == "2026-07-15T13:30:00-04:00"
+            && utc_iso == "2026-01-15T17:30:00Z"
+            && jst_lbl == "UTC+09:00 (JST)"
+            && ny_lbl_w == "UTC-05:00 (EST)"
+            && ny_lbl_s == "UTC-04:00 (EDT)"
+            && !is_local_dst(ny, winter)
+            && is_local_dst(ny, summer)
+            && !is_local_dst(utc, winter)
+            && day_start_w == utc_epoch(2026, 1u8, 15u8, 5, 0, 0)
+            && day_end_w == utc_epoch(2026, 1u8, 16u8, 5, 0, 0)
+            && day_start_s == utc_epoch(2026, 7u8, 15u8, 4, 0, 0)
+            && dst_len == 82_800i64
+            && is_valid_tz_name("America/New_York")
+            && !is_valid_tz_name("../etc/passwd")
+    } catch {
+        e => err_to_false(e)
+    }
+    assert ok
+}
+
+test "gantt bar layout bounds, semantic theme colors, and calendar week projection" {
+    let ok = try {
+        let theme = bm_theme.theme_obsidian_dark()
+        let g = CalendarGantt.new(theme)
+        let r0 = g.add_resource("design", 1u32)
+        let r1 = g.add_resource("eng", 1u32)
+        let base = utc_epoch(2026, 6u8, 1u8, 0, 0, 0)
+        let a = g.add_task(r0, "A", base, 86_400i64 * 2i64, 0.5, false, Recurrence.None)?
+        let b = g.add_task(r1, "B", base + 86_400i64 * 2i64, 86_400i64 * 3i64, 0.25, false, Recurrence.None)?
+        let c = g.add_task(r1, "C", base + 86_400i64, 86_400i64, 0.0, false, Recurrence.None)?
+        g.add_dep(a, b, DepKind.FinishToStart, 0i64)?
+
+        let sched = g.schedule()?
+        let confs = g.detect_conflicts(sched)
+        let bounds = bm_layout.Rect.new(10.0, 20.0, 700.0, 120.0)
+        let view = g.project_gantt(sched, confs, bounds, 40.0, 6.0, base, base + 86_400i64 * 7i64)
+        let week = g.project_calendar_week(sched, confs, bounds, base, utc_zone())
+
+        let bar_a = view.bars[a.to_u64()]
+        let bar_b = view.bars[b.to_u64()]
+        let bar_c = view.bars[c.to_u64()]
+        let in_bounds = bar_a.rect.x >= bounds.x && bar_a.rect.right() <= bounds.right() + 0.01
+            && bar_b.rect.x >= bounds.x && bar_b.rect.right() <= bounds.right() + 0.01
+            && bar_a.rect.y >= bounds.y && bar_b.rect.bottom() <= bounds.bottom() + 0.01
+            && bar_a.rect.w > 0.0 && bar_b.rect.w > 0.0 && bar_c.rect.w > 0.0
+        in_bounds
+            && bar_a.fill == theme.danger
+            && bar_b.fill == theme.danger
+            && bar_c.fill == theme.accent
+            && view.dep_routes.len() == 1u64
+            && view.dep_routes[0u64].is_critical
+            && view.lane_rects.len() == 2u64
+            && week.cells.len() == 7u64
+            && week.cells[0u64].task_ids.len() == 1u64
+            && week.cells[1u64].task_ids.len() == 2u64
+            && week.cells[4u64].task_ids.len() == 1u64
+    } catch {
+        e => err_to_false(e)
+    }
+    assert ok
+}
+
+test "property: all gantt bars non-negative width and critical-path tasks have zero slack" {
+    verify.property(seed: 10_901u64, trials: 120u64, name: "bm_calendar_gantt_invariants") { mut t =>
+        let ok = try {
+            let n_lanes = t.uint_span(1u64, 4u64)
+            let n_tasks = t.uint_span(1u64, 18u64)
+            let g = CalendarGantt.with_capacity(n_lanes, n_tasks, n_tasks * 2u64, bm_theme.theme_obsidian_dark())
+            for _ in 0u64..n_lanes {
+                let _ = g.add_resource("lane", 1u32)
+            }
+            for i in 0u64..n_tasks {
+                let rid = t.pick(n_lanes).to_u32()
+                let start = t.uint_span(0u64, 1000u64).to_i64()
+                let dur = t.uint_span(0u64, 240u64).to_i64()
+                let prog = t.uint_span(0u64, 100u64).to_f32() * 0.01
+                let ms = t.bool() && dur == 0i64
+                let id = g.add_task(rid, "t", start, dur, prog, ms, Recurrence.None)?
+                if i > 0u64 && t.bool() {
+                    let pred = t.pick(i).to_u32()
+                    let kind = if t.bool() { DepKind.FinishToStart } else { DepKind.StartToStart }
+                    let lag = t.uint_span(0u64, 30u64).to_i64()
+                    g.add_dep(pred, id, kind, lag)?
+                }
+            }
+            let sched = g.schedule()?
+            for i in 0u64..sched.entries.len() {
+                let e = sched.entries[i]
+                if e.slack_s < 0i64 { return false }
+                if e.is_critical && e.slack_s != 0i64 { return false }
+                if !e.is_critical && e.slack_s == 0i64 { return false }
+            }
+            for k in 0u64..sched.critical_tasks.len() {
+                let tid = sched.critical_tasks[k].to_u64()
+                if sched.entries[tid].slack_s != 0i64 { return false }
+            }
+            for d in 0u64..g.deps.len() {
+                let link = g.deps[d]
+                let eu = sched.entries[link.from_task.to_u64()]
+                let ev = sched.entries[link.to_task.to_u64()]
+                match link.kind {
+                    DepKind.FinishToStart => if ev.early_start_s < eu.early_finish_s + link.lag_s { return false }
+                    DepKind.StartToStart => if ev.early_start_s < eu.early_start_s + link.lag_s { return false }
+                }
+            }
+            let confs = g.detect_conflicts(sched)
+            let bounds = bm_layout.Rect.new(0.0, 0.0, 800.0, 200.0)
+            let view = g.project_gantt(sched, confs, bounds, 32.0, 4.0, sched.makespan_start_s, sched.makespan_end_s + 1i64)
+            for i in 0u64..view.bars.len() {
+                let r = view.bars[i].rect
+                if r.w < 0.0 || r.h < 0.0 { return false }
+                if view.bars[i].progress_rect.w < 0.0 { return false }
+                if view.bars[i].is_critical && view.bars[i].slack_s != 0i64 { return false }
+            }
+            true
+        } catch {
+            e => err_to_false(e)
+        }
+        ok
+    }
+}

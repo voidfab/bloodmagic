@@ -2,7 +2,7 @@
 
 **Live Browser Playground (21 Zero-Import Blood WASM + WebGPU Apps + Interactive [Storybook](https://voidfab.github.io/bloodmagic/storybook/)): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
 
-Modular, zero-realloc **Blood `0.0.19` Core UI/UX Primitive Suite (Waves A–L: `bm_dock`, `bm_forms`, `bm_overlay`, `bm_timeline`, `bm_app`, `bm_vector`, `bm_wgsl`, `bm_wgsl_suite`, `bm_devtools`, `bm_cabi` v2, `bm_effects`, `bm_verify`, `bm_parallel`, `bm_signals`, `bm_anim`, `bm_a11y`, `bm_text_shaper`, `bm_canvas_pro`, `bm_markdown`, `bm_tree`, `bm_toast_sheet`, `bm_storybook`, `bm_ime_input`, `bm_clipboard_dnd`, `bm_multiwindow`, `bm_platform_gpu`, `bm_chat_stream`, `bm_diff_viewer`, `bm_data_inspector`, `bm_agent_canvas` + `rust/bloodmagic-gpui` v2 + `examples/gpui_host_demo`) + Cross-Platform Zero-CoreText Typography (`bm_font` / `bm_type` `PureBlood` mode) + Single-Source WGSL Shader Pipeline (`bm_optics`/`bm_wgsl`/`bm_wgsl_suite`/`bnaga`) + Live 21-App Blood WASM & WebGPU Playground + 31-Primitive Storybook (`docs/`) + Apple Silicon Metal GPU Compute + 3D Split-Flap Mechanical Boards + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + 2D Raymarched SDF Lighting + Verlet Switchboard Physics + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
+Modular, zero-realloc **Blood `0.0.19` Core UI/UX Primitive Suite (Waves A–M: `bm_dock`, `bm_forms`, `bm_overlay`, `bm_timeline`, `bm_app`, `bm_vector`, `bm_wgsl`, `bm_wgsl_suite`, `bm_devtools`, `bm_cabi` v2, `bm_effects`, `bm_verify`, `bm_parallel`, `bm_signals`, `bm_anim`, `bm_a11y`, `bm_text_shaper`, `bm_canvas_pro`, `bm_markdown`, `bm_tree`, `bm_toast_sheet`, `bm_storybook`, `bm_ime_input`, `bm_clipboard_dnd`, `bm_multiwindow`, `bm_platform_gpu`, `bm_chat_stream`, `bm_diff_viewer`, `bm_data_inspector`, `bm_agent_canvas`, `bm_grid_sheet`, `bm_calendar_gantt`, `bm_chart_3d_geo`, `bm_scene3d_gltf` + `rust/bloodmagic-gpui` v2 + `examples/gpui_host_demo`) + Cross-Platform Zero-CoreText Typography (`bm_font` / `bm_type` `PureBlood` mode) + Single-Source WGSL Shader Pipeline (`bm_optics`/`bm_wgsl`/`bm_wgsl_suite`/`bnaga`) + Live 21-App Blood WASM & WebGPU Playground + 31-Primitive Storybook (`docs/`) + Apple Silicon Metal GPU Compute + 3D Split-Flap Mechanical Boards + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + 2D Raymarched SDF Lighting + Verlet Switchboard Physics + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
 
 ## Live Blood WASM + WebGPU Browser Playground (`docs/`)
 
@@ -32,11 +32,11 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | **Toast & Sheet Studio** | `docs/web_toast_studio/` | `bm_toast_sheet` | `15.5 KB` | Physics-stacked swipe-to-dismiss toasts, `CancelToken` progress queue, 4-edge snap-detent drawers/sheets & `linear` guards |
 | **Prism Canvas** | `docs/web_prism_canvas/` | 10 core libraries | `8.3 KB` | Flagship spatial workspace: `bm_canvas_pro`, `bm_markdown`, `bm_tree`, `bm_toast_sheet`, `bm_signals`, `bm_anim`, `bm_a11y`, `bm_effects`, `bm_devtools`, `bm_charts` |
 
-## Workspace Packages (`115` Members) + `rust/bloodmagic-gpui` + `examples/gpui_host_demo` + Live Web Playground (`docs/`)
+## Workspace Packages (`119` Members) + `rust/bloodmagic-gpui` + `examples/gpui_host_demo` + Live Web Playground (`docs/`)
 
-### 72 Core MIT Libraries
+### 76 Core MIT Libraries
 
-#### Core UI/UX Primitives, Plugin Architecture, Zero-CoreText Fonts, Single-Source WGSL, GPUI C-ABI v2 & Blood-Native Waves F–L (`40` Packages + Rust Crate)
+#### Core UI/UX Primitives, Plugin Architecture, Zero-CoreText Fonts, Single-Source WGSL, GPUI C-ABI v2 & Blood-Native Waves F–M (`44` Packages + Rust Crate)
 
 | Package | Role | Dependencies |
 | --- | --- | --- |
@@ -81,6 +81,10 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | `bm_diff_viewer/` | **Code diff & review viewer over native `diff` + `syntax` + `fuzzy`**: unified/side-by-side hunks, staging, patch roundtrip, inline comments & `3.47 ns` virtual slice | `bm_theme`, `bm_layout`, `diff`, `syntax`, `fuzzy`, `verify` |
 | `bm_data_inspector/` | Pure-Blood (`caps: []`) **structured data & binary header inspector over native `std.json` + `toml` + `yaml` + `binfmt` + `fuzzy`**: breadcrumbs, Mach-O/ELF/PE summaries, hex dump (`282 ns/row`) & 180-trial `verify.property` | `bm_theme`, `bm_layout`, `toml`, `yaml`, `binfmt`, `fuzzy`, `verify` |
 | `bm_agent_canvas/` | **Multi-agent workflow DAG & Gantt trace board over native `graph` + `fuzzy` + `bm_signals`**: toposort, cycle rejection, Tarjan SCC, critical-path ms (`1.32 µs`), token/cost rollups & `verify.property` | `bm_theme`, `bm_layout`, `bm_signals`, `graph`, `fuzzy`, `verify` |
+| `bm_grid_sheet/` | Pure-Blood (`caps: []`) **formula spreadsheet & pivot grid over native `decimal` + `csv` + `graph` + `bm_signals`**: A1 refs, `SUM`/`AVG`/`MIN`/`MAX`/`COUNT`/`IF`, cycle rejection, fill handle, freeze panes (`5.0 µs` 64-cell recalc) | `bm_theme`, `bm_layout`, `bm_signals`, `decimal`, `csv`, `graph`, `verify` |
+| `bm_calendar_gantt/` | **Resource scheduler & Gantt dependency planner over native `graph` + `time`**: FS/SS CPM slack & critical path (`2.14 µs`), conflict scan (`4.32 µs`), recurrences & TZif v3 DST day snapping | `bm_theme`, `bm_layout`, `graph`, `time`, `verify` |
+| `bm_chart_3d_geo/` | **Data-viz v2 over native `math` + `color` (Oklab/P3) + `kmeans`**: axial hexbin (`154.6 µs`/16K), 3D orbit projection, clustering & Viridis/Plasma/Turbo choropleth ramps | `bm_theme`, `bm_layout`, `math`, `color`, `kmeans`, `verify` |
+| `bm_scene3d_gltf/` | Pure-Blood (`caps: []`) **ready-asset glTF 2.0 / GLB viewer core over native `math` + `materials` (OpenPBR) + `color` + `std.json`**: world transforms (`5.87 µs`/64 nodes), clips & ray-AABB pick (`364 ns`) | `bm_theme`, `bm_layout`, `math`, `materials`, `color`, `verify` |
 
 #### GPU Compute, Typography, Tactile Controls, Optics, VFX, LIDAR, Physics & Anthology Libraries (`32` Packages)
 
