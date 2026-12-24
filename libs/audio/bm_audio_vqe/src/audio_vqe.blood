@@ -1,0 +1,949 @@
+namespace bm_audio_vqe
+
+priv const PI_F32: f32 = 3.141592653589793f32
+priv const PI_F64: f64 = 3.14159265358979323846f64
+priv const TAU_F32: f32 = 6.283185307179586f32
+priv const TAU_F64: f64 = 6.28318530717958647692f64
+priv const DEFAULT_SOUND_SPEED: f32 = 343.0f32
+priv const MIN_DB_F32: f32 = -120.0f32
+priv const EPS_PWR_F64: f64 = 1.0e-18f64
+priv const EPS_MAG_F64: f64 = 1.0e-12f64
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) { return lo }
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+priv fn sanitize_f32(v: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { 0.0f32 }
+}
+
+priv fn sanitize_f64(v: f64) -> f64 {
+    if std.f64.is_finite(v) { v } else { 0.0f64 }
+}
+
+priv fn db_to_lin_f32(db: f32) -> f32 {
+    let c = clamp_f32(db, MIN_DB_F32, 60.0f32).to_f64()
+    std.f64.pow(10.0f64, c / 20.0f64).to_f32()
+}
+
+priv fn lin_to_db_f32(lin: f32) -> f32 {
+    let v = lin.to_f64()
+    if !std.f64.is_finite(v) || v <= 1.0e-6f64 { return MIN_DB_F32 }
+    clamp_f32((20.0f64 * std.f64.log10(v)).to_f32(), MIN_DB_F32, 60.0f32)
+}
+
+priv fn pwr_to_db_f32(pwr: f64) -> f32 {
+    if !std.f64.is_finite(pwr) || pwr <= 1.0e-12f64 { return MIN_DB_F32 }
+    clamp_f32((10.0f64 * std.f64.log10(pwr)).to_f32(), MIN_DB_F32, 60.0f32)
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn is_power_of_two(n: u64) -> bool {
+    n > 0u64 && (n & (n - 1u64)) == 0u64
+}
+
+priv fn next_pow2(n: u64) -> u64 {
+    let p: u64 = 1u64
+    while p < n && p < 65536u64 {
+        p = p << 1u64
+    }
+    p
+}
+
+priv fn fft_inplace(mut re: [f64], mut im: [f64], inverse: bool) -> bool {
+    let n = re.len()
+    if n != im.len() || !is_power_of_two(n) { return false }
+    if n == 1u64 {
+        re[0u64] = sanitize_f64(re[0u64])
+        im[0u64] = sanitize_f64(im[0u64])
+        return true
+    }
+
+    for k in 0u64..n {
+        re[k] = sanitize_f64(re[k])
+        im[k] = sanitize_f64(im[k])
+    }
+
+    let j: u64 = 0u64
+    for i in 1u64..n {
+        let bit = n >> 1u64
+        while (j & bit) != 0u64 {
+            j = j ^ bit
+            bit = bit >> 1u64
+        }
+        j = j ^ bit
+        if i < j {
+            let tr = re[i]
+            let ti = im[i]
+            re[i] = re[j]
+            im[i] = im[j]
+            re[j] = tr
+            im[j] = ti
+        }
+    }
+
+    let sign = if inverse { 1.0f64 } else { -1.0f64 }
+    let size: u64 = 2u64
+    while size <= n {
+        let half = size >> 1u64
+        let step = sign * TAU_F64 / size.to_f64()
+        let start: u64 = 0u64
+        while start < n {
+            for k in 0u64..half {
+                let angle = step * k.to_f64()
+                let wr = std.f64.cos(angle)
+                let wi = std.f64.sin(angle)
+                let even = start + k
+                let odd = even + half
+                let or = re[odd]
+                let oi = im[odd]
+                let tr = wr * or - wi * oi
+                let ti = wr * oi + wi * or
+                let er = re[even]
+                let ei = im[even]
+                re[even] = er + tr
+                im[even] = ei + ti
+                re[odd] = er - tr
+                im[odd] = ei - ti
+            }
+            start = start + size
+        }
+        size = size << 1u64
+    }
+
+    if inverse {
+        let inv_n = 1.0f64 / n.to_f64()
+        for k in 0u64..n {
+            re[k] = re[k] * inv_n
+            im[k] = im[k] * inv_n
+        }
+    }
+    true
+}
+
+@derive(Copy)
+pub struct AecConfig {
+    pub filter_len: u64
+    pub step_size: f32
+    pub eps: f32
+    pub double_talk_ratio: f32
+    pub dt_hangover_frames: u32
+}
+
+pub fn AecConfig.default() -> AecConfig {
+    AecConfig {
+        filter_len: 128u64
+        step_size: 0.4f32
+        eps: 1.0e-4f32
+        double_talk_ratio: 0.65f32
+        dt_hangover_frames: 64u32
+    }
+}
+
+@derive(Copy)
+pub struct AecMetrics {
+    pub erle_db: f32
+    pub double_talk: bool
+    pub filter_energy: f32
+    pub ref_rms_db: f32
+    pub err_rms_db: f32
+}
+
+pub struct AecNlms {
+    cfg: AecConfig
+    weights: Vec<f32>
+    ref_buf: Vec<f32>
+    write_pos: u64
+    hangover_left: u32
+    p_mic: f64
+    p_ref: f64
+    p_err: f64
+    p_y: f64
+    p_mic_y: f64
+    last_metrics: AecMetrics
+}
+
+pub fn AecNlms.new(cfg: AecConfig) -> AecNlms {
+    let flen = if cfg.filter_len == 0u64 { 64u64 } else if cfg.filter_len > 4096u64 { 4096u64 } else { cfg.filter_len }
+    let clean_cfg = AecConfig {
+        filter_len: flen
+        step_size: clamp_f32(cfg.step_size, 0.0f32, 1.99f32)
+        eps: clamp_f32(cfg.eps, 1.0e-8f32, 1.0f32)
+        double_talk_ratio: clamp_f32(cfg.double_talk_ratio, 0.05f32, 10.0f32)
+        dt_hangover_frames: cfg.dt_hangover_frames
+    }
+    AecNlms {
+        cfg: clean_cfg
+        weights: Vec.filled<f32>(flen, 0.0f32)
+        ref_buf: Vec.filled<f32>(flen, 0.0f32)
+        write_pos: 0u64
+        hangover_left: 0u32
+        p_mic: 0.0f64
+        p_ref: 0.0f64
+        p_err: 0.0f64
+        p_y: 0.0f64
+        p_mic_y: 0.0f64
+        last_metrics: AecMetrics {
+            erle_db: 0.0f32
+            double_talk: false
+            filter_energy: 0.0f32
+            ref_rms_db: MIN_DB_F32
+            err_rms_db: MIN_DB_F32
+        }
+    }
+}
+
+priv fn aec_filter_energy(weights: [f32]) -> f32 {
+    let acc: f64 = 0.0f64
+    for i in 0u64..weights.len() {
+        let w = weights[i].to_f64()
+        acc = acc + w * w
+    }
+    sanitize_f32(acc.to_f32())
+}
+
+pub fn AecNlms.process_sample(mut aec: AecNlms, mic: f32, ref_spk: f32) -> f32 {
+    let m = sanitize_f32(mic)
+    let r = sanitize_f32(ref_spk)
+    let flen = aec.cfg.filter_len
+    let wpos = aec.write_pos
+    aec.ref_buf[wpos] = r
+
+    let y_acc: f64 = 0.0f64
+    let ref_e_acc: f64 = 0.0f64
+    let ref_peak: f32 = 0.0f32
+    let idx = wpos
+    for k in 0u64..flen {
+        let x = aec.ref_buf[idx]
+        let xf = x.to_f64()
+        y_acc = y_acc + aec.weights[k].to_f64() * xf
+        ref_e_acc = ref_e_acc + xf * xf
+        let ax = std.f32.abs(x)
+        if ax > ref_peak { ref_peak = ax }
+        if idx == 0u64 {
+            idx = flen - 1u64
+        } else {
+            idx = idx - 1u64
+        }
+    }
+
+    let y = sanitize_f32(y_acc.to_f32())
+    let err = sanitize_f32(m - y)
+
+    let alpha: f64 = 0.02f64
+    let one_m: f64 = 1.0f64 - alpha
+    let mf = m.to_f64()
+    let rf = r.to_f64()
+    let ef = err.to_f64()
+    let yf = y.to_f64()
+    aec.p_mic = one_m * aec.p_mic + alpha * mf * mf
+    aec.p_ref = one_m * aec.p_ref + alpha * rf * rf
+    aec.p_err = one_m * aec.p_err + alpha * ef * ef
+    aec.p_y = one_m * aec.p_y + alpha * yf * yf
+    aec.p_mic_y = one_m * aec.p_mic_y + alpha * mf * yf
+
+    let geigel_hit = ref_peak > 1.0e-4f32 && std.f32.abs(m) > aec.cfg.double_talk_ratio * ref_peak
+    let ncc_denom = std.f64.sqrt(aec.p_mic * aec.p_y + EPS_PWR_F64)
+    let ncc = aec.p_mic_y / ncc_denom
+    let xcorr_hit = aec.p_y > 1.0e-5f64
+        && aec.p_mic > 1.0e-4f64
+        && ncc < 0.45f64
+        && std.f32.abs(err) > 0.65f32 * std.f32.abs(m)
+
+    if geigel_hit || xcorr_hit {
+        aec.hangover_left = aec.cfg.dt_hangover_frames
+    } else if aec.hangover_left > 0u32 {
+        aec.hangover_left = aec.hangover_left - 1u32
+    }
+
+    let dt = geigel_hit || xcorr_hit || aec.hangover_left > 0u32
+    let eps_f64 = aec.cfg.eps.to_f64()
+    if !dt && ref_e_acc > eps_f64 && ref_peak > 1.0e-6f32 {
+        let step = aec.cfg.step_size.to_f64() * ef / (eps_f64 + ref_e_acc)
+        let uidx = wpos
+        for k in 0u64..flen {
+            let x = aec.ref_buf[uidx].to_f64()
+            let nw = aec.weights[k].to_f64() + step * x
+            aec.weights[k] = clamp_f32(nw.to_f32(), -16.0f32, 16.0f32)
+            if uidx == 0u64 {
+                uidx = flen - 1u64
+            } else {
+                uidx = uidx - 1u64
+            }
+        }
+    }
+
+    aec.write_pos = if wpos + 1u64 >= flen { 0u64 } else { wpos + 1u64 }
+    let erle = if aec.p_mic > 1.0e-12f64 {
+        let e_den = if aec.p_err > 1.0e-12f64 { aec.p_err } else { 1.0e-12f64 }
+        clamp_f32((10.0f64 * std.f64.log10(aec.p_mic / e_den)).to_f32(), -60.0f32, 60.0f32)
+    } else {
+        0.0f32
+    }
+    aec.last_metrics = AecMetrics {
+        erle_db: erle
+        double_talk: dt
+        filter_energy: aec_filter_energy(aec.weights)
+        ref_rms_db: pwr_to_db_f32(aec.p_ref)
+        err_rms_db: pwr_to_db_f32(aec.p_err)
+    }
+    err
+}
+
+pub fn AecNlms.process_block(mut aec: AecNlms, mic: [f32], ref_spk: [f32], mut out: [f32]) -> AecMetrics {
+    let n = min_u64(mic.len(), min_u64(ref_spk.len(), out.len()))
+    if n == 0u64 {
+        return aec.last_metrics
+    }
+    let mic_p: f64 = 0.0f64
+    let ref_p: f64 = 0.0f64
+    let err_p: f64 = 0.0f64
+    let dt_any = false
+    for i in 0u64..n {
+        let m = sanitize_f32(mic[i])
+        let r = sanitize_f32(ref_spk[i])
+        let e = aec.process_sample(m, r)
+        out[i] = e
+        let mf = m.to_f64()
+        let rf = r.to_f64()
+        let ef = e.to_f64()
+        mic_p = mic_p + mf * mf
+        ref_p = ref_p + rf * rf
+        err_p = err_p + ef * ef
+        if aec.last_metrics.double_talk {
+            dt_any = true
+        }
+    }
+    let inv_n = 1.0f64 / n.to_f64()
+    let b_mic = mic_p * inv_n
+    let b_ref = ref_p * inv_n
+    let b_err = err_p * inv_n
+    let erle = if b_mic > 1.0e-12f64 {
+        let den = if b_err > 1.0e-12f64 { b_err } else { 1.0e-12f64 }
+        clamp_f32((10.0f64 * std.f64.log10(b_mic / den)).to_f32(), -60.0f32, 60.0f32)
+    } else {
+        0.0f32
+    }
+    let m_out = AecMetrics {
+        erle_db: erle
+        double_talk: dt_any
+        filter_energy: aec_filter_energy(aec.weights)
+        ref_rms_db: pwr_to_db_f32(b_ref)
+        err_rms_db: pwr_to_db_f32(b_err)
+    }
+    aec.last_metrics = m_out
+    m_out
+}
+
+pub fn AecNlms.metrics(aec: AecNlms) -> AecMetrics {
+    aec.last_metrics
+}
+
+pub fn AecNlms.reset(mut aec: AecNlms) {
+    let flen = aec.cfg.filter_len
+    for i in 0u64..flen {
+        aec.weights[i] = 0.0f32
+        aec.ref_buf[i] = 0.0f32
+    }
+    aec.write_pos = 0u64
+    aec.hangover_left = 0u32
+    aec.p_mic = 0.0f64
+    aec.p_ref = 0.0f64
+    aec.p_err = 0.0f64
+    aec.p_y = 0.0f64
+    aec.p_mic_y = 0.0f64
+    aec.last_metrics = AecMetrics {
+        erle_db: 0.0f32
+        double_talk: false
+        filter_energy: 0.0f32
+        ref_rms_db: MIN_DB_F32
+        err_rms_db: MIN_DB_F32
+    }
+}
+
+pub struct MicArrayGeometry {
+    pub positions_x: Vec<f32>
+    pub positions_y: Vec<f32>
+}
+
+pub fn MicArrayGeometry.new_linear(num_mics: u64, spacing_m: f32) -> MicArrayGeometry {
+    let d = clamp_f32(spacing_m, 0.0f32, 100.0f32)
+    let xs: Vec<f32> = Vec.with_capacity<f32>(num_mics)
+    let ys: Vec<f32> = Vec.with_capacity<f32>(num_mics)
+    if num_mics > 0u64 {
+        let half = (num_mics - 1u64).to_f32() * 0.5f32
+        for i in 0u64..num_mics {
+            xs.push((i.to_f32() - half) * d)
+            ys.push(0.0f32)
+        }
+    }
+    MicArrayGeometry { positions_x: xs, positions_y: ys }
+}
+
+pub fn MicArrayGeometry.new_circular(num_mics: u64, radius_m: f32) -> MicArrayGeometry {
+    let r = clamp_f32(radius_m, 0.0f32, 100.0f32)
+    let xs: Vec<f32> = Vec.with_capacity<f32>(num_mics)
+    let ys: Vec<f32> = Vec.with_capacity<f32>(num_mics)
+    if num_mics > 0u64 {
+        let step = TAU_F32 / num_mics.to_f32()
+        for i in 0u64..num_mics {
+            let ang = step * i.to_f32()
+            xs.push(r * std.f32.cos(ang))
+            ys.push(r * std.f32.sin(ang))
+        }
+    }
+    MicArrayGeometry { positions_x: xs, positions_y: ys }
+}
+
+pub fn MicArrayGeometry.num_mics(geom: MicArrayGeometry) -> u64 {
+    min_u64(geom.positions_x.len(), geom.positions_y.len())
+}
+
+pub fn MicArrayGeometry.delays_samples(
+    geom: MicArrayGeometry
+    azimuth_deg: f32
+    sample_rate: f32
+    sound_speed: f32
+) -> Vec<f32> {
+    let n = geom.num_mics()
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    if n == 0u64 { return out }
+    let c = if std.f32.is_finite(sound_speed) && sound_speed > 1.0f32 { sound_speed } else { DEFAULT_SOUND_SPEED }
+    let sr = if std.f32.is_finite(sample_rate) && sample_rate > 0.0f32 { sample_rate } else { 48000.0f32 }
+    let az_rad = sanitize_f32(azimuth_deg) * (PI_F32 / 180.0f32)
+    let sx = std.f32.sin(az_rad)
+    let cy = std.f32.cos(az_rad)
+    let scale = sr / c
+    for i in 0u64..n {
+        let proj = geom.positions_x[i] * sx + geom.positions_y[i] * cy
+        out.push(-proj * scale)
+    }
+    out
+}
+
+priv fn geom_diameter(geom: MicArrayGeometry) -> f32 {
+    let n = geom.num_mics()
+    let max_d: f32 = 0.0f32
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            let dx = geom.positions_x[i] - geom.positions_x[j]
+            let dy = geom.positions_y[i] - geom.positions_y[j]
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            if d > max_d { max_d = d }
+        }
+    }
+    max_d
+}
+
+pub struct DelaySumBeamformer {
+    geom: MicArrayGeometry
+    sample_rate: f32
+    sound_speed: f32
+    steer_deg: f32
+    delays: Vec<f32>
+    ring_len: u64
+    ring: Vec<f32>
+    write_pos: u64
+}
+
+priv fn compute_causal_delays(
+    geom: MicArrayGeometry
+    steer_deg: f32
+    sample_rate: f32
+    sound_speed: f32
+    ring_len: u64
+) -> Vec<f32> {
+    let raw = geom.delays_samples(steer_deg, sample_rate, sound_speed)
+    let n = raw.len()
+    if n == 0u64 { return raw }
+    let min_d = raw[0u64]
+    for i in 1u64..n {
+        if raw[i] < min_d { min_d = raw[i] }
+    }
+    let max_allowed = if ring_len > 2u64 { (ring_len - 2u64).to_f32() } else { 0.0f32 }
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        out.push(clamp_f32(raw[i] - min_d, 0.0f32, max_allowed))
+    }
+    out
+}
+
+pub fn DelaySumBeamformer.new(
+    geom: MicArrayGeometry
+    sample_rate: f32
+    steer_deg: f32
+) -> DelaySumBeamformer {
+    let sr = if std.f32.is_finite(sample_rate) && sample_rate > 100.0f32 { sample_rate } else { 48000.0f32 }
+    let c = DEFAULT_SOUND_SPEED
+    let n = geom.num_mics()
+    let diam = geom_diameter(geom)
+    let max_samp = (diam / c * sr) + 8.0f32
+    let rlen_raw = max_samp.to_u64()
+    let ring_len = if rlen_raw < 16u64 { 16u64 } else if rlen_raw > 8192u64 { 8192u64 } else { rlen_raw }
+    let delays = compute_causal_delays(geom, steer_deg, sr, c, ring_len)
+    let gx: Vec<f32> = Vec.with_capacity<f32>(n)
+    let gy: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        gx.push(geom.positions_x[i])
+        gy.push(geom.positions_y[i])
+    }
+    DelaySumBeamformer {
+        geom: MicArrayGeometry { positions_x: gx, positions_y: gy }
+        sample_rate: sr
+        sound_speed: c
+        steer_deg: sanitize_f32(steer_deg)
+        delays: delays
+        ring_len: ring_len
+        ring: Vec.filled<f32>(n * ring_len, 0.0f32)
+        write_pos: 0u64
+    }
+}
+
+pub fn DelaySumBeamformer.set_steer_deg(mut bf: DelaySumBeamformer, steer_deg: f32) {
+    let deg = sanitize_f32(steer_deg)
+    bf.steer_deg = deg
+    bf.delays = compute_causal_delays(bf.geom, deg, bf.sample_rate, bf.sound_speed, bf.ring_len)
+}
+
+pub fn DelaySumBeamformer.process_frame(mut bf: DelaySumBeamformer, mic_samples: [f32]) -> f32 {
+    let n = bf.geom.num_mics()
+    if n == 0u64 { return 0.0f32 }
+    let avail = min_u64(n, mic_samples.len())
+    let rlen = bf.ring_len
+    let wpos = bf.write_pos
+    let rlen_f = rlen.to_f32()
+    let acc: f32 = 0.0f32
+
+    for m in 0u64..avail {
+        let base = m * rlen
+        bf.ring[base + wpos] = sanitize_f32(mic_samples[m])
+        let d = bf.delays[m]
+        let rd = wpos.to_f32() - d
+        while rd < 0.0f32 { rd = rd + rlen_f }
+        let idx0 = std.f32.floor(rd).to_u64() % rlen
+        let idx1 = if idx0 + 1u64 >= rlen { 0u64 } else { idx0 + 1u64 }
+        let frac = rd - std.f32.floor(rd)
+        let s0 = bf.ring[base + idx0]
+        let s1 = bf.ring[base + idx1]
+        acc = acc + s0 + (s1 - s0) * frac
+    }
+
+    bf.write_pos = if wpos + 1u64 >= rlen { 0u64 } else { wpos + 1u64 }
+    if avail == 0u64 { 0.0f32 } else { acc / avail.to_f32() }
+}
+
+pub fn DelaySumBeamformer.process_block(
+    mut bf: DelaySumBeamformer
+    interleaved: [f32]
+    mut out: [f32]
+) -> u64 {
+    let n = bf.geom.num_mics()
+    if n == 0u64 { return 0u64 }
+    let max_frames = interleaved.len() / n
+    let frames = min_u64(max_frames, out.len())
+    let frame_buf: Vec<f32> = Vec.filled<f32>(n, 0.0f32)
+    for f in 0u64..frames {
+        let base = f * n
+        for m in 0u64..n {
+            frame_buf[m] = interleaved[base + m]
+        }
+        out[f] = bf.process_frame(frame_buf)
+    }
+    frames
+}
+
+@derive(Copy)
+pub struct DoaEstimator {
+    pub sound_speed: f32
+}
+
+pub fn DoaEstimator.estimate_gcc_phat_deg(
+    ch0: [f32]
+    ch1: [f32]
+    spacing_m: f32
+    sample_rate: u32
+) -> (f32, f32) {
+    let len = min_u64(ch0.len(), ch1.len())
+    if len < 4u64 || !std.f32.is_finite(spacing_m) || spacing_m <= 1.0e-4f32 || sample_rate == 0u32 {
+        return (0.0f32, 0.0f32)
+    }
+
+    let n_fft = next_pow2(len * 2u64)
+    if n_fft < 64u64 { n_fft = 64u64 }
+    if n_fft > 16384u64 { n_fft = 16384u64 }
+    let use_len = min_u64(len, n_fft / 2u64)
+
+    let re0: Vec<f64> = Vec.filled<f64>(n_fft, 0.0f64)
+    let im0: Vec<f64> = Vec.filled<f64>(n_fft, 0.0f64)
+    let re1: Vec<f64> = Vec.filled<f64>(n_fft, 0.0f64)
+    let im1: Vec<f64> = Vec.filled<f64>(n_fft, 0.0f64)
+
+    let denom_w = if use_len > 1u64 { (use_len - 1u64).to_f64() } else { 1.0f64 }
+    for i in 0u64..use_len {
+        let w = 0.5f64 - 0.5f64 * std.f64.cos(TAU_F64 * i.to_f64() / denom_w)
+        re0[i] = sanitize_f64(ch0[i].to_f64()) * w
+        re1[i] = sanitize_f64(ch1[i].to_f64()) * w
+    }
+
+    let _ok0 = fft_inplace(mut re0, mut im0, false)
+    let _ok1 = fft_inplace(mut re1, mut im1, false)
+
+    let cr_buf: Vec<f64> = Vec.filled<f64>(n_fft, 0.0f64)
+    let ci_buf: Vec<f64> = Vec.filled<f64>(n_fft, 0.0f64)
+    let mag_buf: Vec<f64> = Vec.filled<f64>(n_fft, 0.0f64)
+    let max_mag: f64 = 0.0f64
+    for k in 0u64..n_fft {
+        let cr = re1[k] * re0[k] + im1[k] * im0[k]
+        let ci = im1[k] * re0[k] - re1[k] * im0[k]
+        let mag = std.f64.sqrt(cr * cr + ci * ci)
+        cr_buf[k] = cr
+        ci_buf[k] = ci
+        mag_buf[k] = mag
+        if mag > max_mag { max_mag = mag }
+    }
+
+    if max_mag <= EPS_MAG_F64 {
+        return (0.0f32, 0.0f32)
+    }
+
+    let phat_eps = max_mag * 1.0e-4f64
+    for k in 0u64..n_fft {
+        let scale = 1.0f64 / (mag_buf[k] + phat_eps)
+        cr_buf[k] = cr_buf[k] * scale
+        ci_buf[k] = ci_buf[k] * scale
+    }
+
+    let _ok_inv = fft_inplace(mut cr_buf, mut ci_buf, true)
+
+    let sr_f = sample_rate.to_f32()
+    let max_lag_f = (spacing_m / DEFAULT_SOUND_SPEED) * sr_f
+    let max_lag_u = max_lag_f.to_u64() + 1u64
+    let half_fft = n_fft / 2u64
+    let max_lag = if max_lag_u < 1u64 {
+        1u64
+    } else if max_lag_u >= half_fft {
+        half_fft - 1u64
+    } else {
+        max_lag_u
+    }
+
+    let best_lag_i: i64 = 0i64
+    let best_val: f64 = -1.0e30f64
+    let sum_sq: f64 = 0.0f64
+    let count: u64 = 0u64
+    let max_lag_i = max_lag.to_i64()
+
+    let lag: i64 = -max_lag_i
+    while lag <= max_lag_i {
+        let idx = if lag >= 0i64 { lag.to_u64() } else { n_fft - (-lag).to_u64() }
+        let v = cr_buf[idx]
+        if v > best_val {
+            best_val = v
+            best_lag_i = lag
+        }
+        sum_sq = sum_sq + v * v
+        count = count + 1u64
+        lag = lag + 1i64
+    }
+
+    if best_val <= 0.0f64 || count == 0u64 {
+        return (0.0f32, 0.0f32)
+    }
+
+    let prev_i = best_lag_i - 1i64
+    let next_i = best_lag_i + 1i64
+    let prev_idx = if prev_i >= 0i64 { prev_i.to_u64() } else { n_fft - (-prev_i).to_u64() }
+    let next_idx = if next_i >= 0i64 { next_i.to_u64() } else { n_fft - (-next_i).to_u64() }
+    let v_prev = cr_buf[prev_idx]
+    let v_next = cr_buf[next_idx]
+    let denom = v_prev - 2.0f64 * best_val + v_next
+    let delta: f64 = if std.f64.abs(denom) > 1.0e-12f64 {
+        let d = 0.5f64 * (v_prev - v_next) / denom
+        if d < -0.5f64 { -0.5f64 } else if d > 0.5f64 { 0.5f64 } else { d }
+    } else {
+        0.0f64
+    }
+
+    let refined_lag = best_lag_i.to_f64() + delta
+    let tau = refined_lag / sr_f.to_f64()
+    let sin_az = clamp_f32((tau * DEFAULT_SOUND_SPEED.to_f64() / spacing_m.to_f64()).to_f32(), -1.0f32, 1.0f32)
+    let az_deg = std.f32.asin(sin_az) * (180.0f32 / PI_F32)
+
+    let rms_other_sq = (sum_sq - best_val * best_val) / (if count > 1u64 { (count - 1u64).to_f64() } else { 1.0f64 })
+    let rms_other = std.f64.sqrt(if rms_other_sq > 0.0f64 { rms_other_sq } else { 0.0f64 })
+    let conf_raw = if best_val + 2.0f64 * rms_other > 1.0e-12f64 {
+        best_val / (best_val + 2.0f64 * rms_other)
+    } else {
+        0.0f64
+    }
+    let conf = clamp_f32(conf_raw.to_f32(), 0.0f32, 1.0f32)
+    (sanitize_f32(az_deg), conf)
+}
+
+@derive(Copy)
+pub struct Agc2Config {
+    pub target_dbfs: f32
+    pub max_gain_db: f32
+    pub min_gain_db: f32
+    pub attack_ms: f32
+    pub release_ms: f32
+    pub noise_floor_dbfs: f32
+}
+
+pub fn Agc2Config.default() -> Agc2Config {
+    Agc2Config {
+        target_dbfs: -16.0f32
+        max_gain_db: 24.0f32
+        min_gain_db: -18.0f32
+        attack_ms: 15.0f32
+        release_ms: 80.0f32
+        noise_floor_dbfs: -55.0f32
+    }
+}
+
+@derive(Copy)
+pub struct Agc2 {
+    sample_rate: f32
+    cfg: Agc2Config
+    slow_gain_db: f32
+    applied_gain_db: f32
+    fast_env: f32
+    fast_atk: f32
+    fast_rel: f32
+}
+
+pub fn Agc2.new(sample_rate: f32, cfg: Agc2Config) -> Agc2 {
+    let sr = if std.f32.is_finite(sample_rate) && sample_rate > 100.0f32 { sample_rate } else { 48000.0f32 }
+    let min_g = clamp_f32(cfg.min_gain_db, -60.0f32, 24.0f32)
+    let max_g = clamp_f32(cfg.max_gain_db, min_g, 60.0f32)
+    let clean_cfg = Agc2Config {
+        target_dbfs: clamp_f32(cfg.target_dbfs, -60.0f32, 0.0f32)
+        max_gain_db: max_g
+        min_gain_db: min_g
+        attack_ms: clamp_f32(cfg.attack_ms, 0.5f32, 5000.0f32)
+        release_ms: clamp_f32(cfg.release_ms, 0.5f32, 5000.0f32)
+        noise_floor_dbfs: clamp_f32(cfg.noise_floor_dbfs, -120.0f32, 0.0f32)
+    }
+    let fast_atk = 1.0f32 - std.f32.exp(-1.0f32 / (0.001f32 * sr))
+    let fast_rel = 1.0f32 - std.f32.exp(-1.0f32 / (0.040f32 * sr))
+    Agc2 {
+        sample_rate: sr
+        cfg: clean_cfg
+        slow_gain_db: clamp_f32(0.0f32, min_g, max_g)
+        applied_gain_db: clamp_f32(0.0f32, min_g, max_g)
+        fast_env: 0.0f32
+        fast_atk: fast_atk
+        fast_rel: fast_rel
+    }
+}
+
+pub fn Agc2.process_block(mut agc: Agc2, mut samples: [f32]) {
+    let n = samples.len()
+    if n == 0u64 { return }
+
+    let sum_sq: f64 = 0.0f64
+    for i in 0u64..n {
+        let s = sanitize_f32(samples[i]).to_f64()
+        sum_sq = sum_sq + s * s
+    }
+    let rms_db = pwr_to_db_f32(sum_sq / n.to_f64())
+
+    let prev_gain_lin = db_to_lin_f32(agc.slow_gain_db)
+    if rms_db > agc.cfg.noise_floor_dbfs {
+        let desired_db = clamp_f32(agc.cfg.target_dbfs - rms_db, agc.cfg.min_gain_db, agc.cfg.max_gain_db)
+        let dt_ms = (n.to_f32() / agc.sample_rate) * 1000.0f32
+        let tc = if desired_db < agc.slow_gain_db { agc.cfg.attack_ms } else { agc.cfg.release_ms }
+        let alpha = 1.0f32 - std.f32.exp(-dt_ms / tc)
+        agc.slow_gain_db = clamp_f32(
+            agc.slow_gain_db + alpha * (desired_db - agc.slow_gain_db)
+            agc.cfg.min_gain_db
+            agc.cfg.max_gain_db
+        )
+    }
+
+    let next_gain_lin = db_to_lin_f32(agc.slow_gain_db)
+    let gain_step = (next_gain_lin - prev_gain_lin) / n.to_f32()
+    let ceiling: f32 = 0.95f32
+    let min_fast_g: f32 = 1.0f32
+
+    for i in 0u64..n {
+        let g = prev_gain_lin + gain_step * i.to_f32()
+        let x = sanitize_f32(samples[i]) * g
+        let ax = std.f32.abs(x)
+        let env_a = if ax > agc.fast_env { agc.fast_atk } else { agc.fast_rel }
+        agc.fast_env = agc.fast_env + env_a * (ax - agc.fast_env)
+        let lim_g = if agc.fast_env > ceiling { ceiling / agc.fast_env } else { 1.0f32 }
+        if lim_g < min_fast_g { min_fast_g = lim_g }
+        samples[i] = clamp_f32(x * lim_g, -1.0f32, 1.0f32)
+    }
+
+    let fast_gr_db = lin_to_db_f32(min_fast_g)
+    agc.applied_gain_db = clamp_f32(agc.slow_gain_db + fast_gr_db, agc.cfg.min_gain_db, agc.cfg.max_gain_db)
+}
+
+pub fn Agc2.current_gain_db(agc: Agc2) -> f32 {
+    agc.applied_gain_db
+}
+
+@derive(Copy)
+pub struct DeEsser {
+    sample_rate: f32
+    thresh_db: f32
+    max_reduction_db: f32
+    b0: f32
+    b1: f32
+    b2: f32
+    a1: f32
+    a2: f32
+    z1: f32
+    z2: f32
+    env: f32
+    atk_alpha: f32
+    rel_alpha: f32
+    last_gr: f32
+}
+
+pub fn DeEsser.new(
+    sample_rate: f32
+    freq_hz: f32
+    thresh_db: f32
+    max_reduction_db: f32
+) -> DeEsser {
+    let sr = if std.f32.is_finite(sample_rate) && sample_rate > 100.0f32 { sample_rate } else { 48000.0f32 }
+    let nyq = sr * 0.45f32
+    let fc = clamp_f32(freq_hz, 500.0f32, nyq)
+    let q: f32 = 2.0f32
+    let w0 = TAU_F32 * fc / sr
+    let cw = std.f32.cos(w0)
+    let sw = std.f32.sin(w0)
+    let alpha = sw / (2.0f32 * q)
+    let a0 = 1.0f32 + alpha
+    let inv_a0 = 1.0f32 / a0
+
+    DeEsser {
+        sample_rate: sr
+        thresh_db: clamp_f32(thresh_db, -80.0f32, 0.0f32)
+        max_reduction_db: clamp_f32(max_reduction_db, 0.0f32, 48.0f32)
+        b0: alpha * inv_a0
+        b1: 0.0f32
+        b2: -alpha * inv_a0
+        a1: -2.0f32 * cw * inv_a0
+        a2: (1.0f32 - alpha) * inv_a0
+        z1: 0.0f32
+        z2: 0.0f32
+        env: 0.0f32
+        atk_alpha: 1.0f32 - std.f32.exp(-1.0f32 / (0.0005f32 * sr))
+        rel_alpha: 1.0f32 - std.f32.exp(-1.0f32 / (0.025f32 * sr))
+        last_gr: 0.0f32
+    }
+}
+
+pub fn DeEsser.process_block(mut de: DeEsser, mut samples: [f32]) {
+    let n = samples.len()
+    if n == 0u64 { return }
+    let max_gr: f32 = 0.0f32
+
+    for i in 0u64..n {
+        let x = sanitize_f32(samples[i])
+        let bp = de.b0 * x + de.z1
+        de.z1 = de.b1 * x - de.a1 * bp + de.z2
+        de.z2 = de.b2 * x - de.a2 * bp
+
+        let abp = std.f32.abs(bp)
+        let ea = if abp > de.env { de.atk_alpha } else { de.rel_alpha }
+        de.env = de.env + ea * (abp - de.env)
+
+        let env_db = lin_to_db_f32(de.env)
+        let over_db = env_db - de.thresh_db
+        let gr_db = if over_db > 0.0f32 {
+            clamp_f32(over_db, 0.0f32, de.max_reduction_db)
+        } else {
+            0.0f32
+        }
+        if gr_db > max_gr { max_gr = gr_db }
+
+        let gain_lin = db_to_lin_f32(-gr_db)
+        samples[i] = sanitize_f32(x - (1.0f32 - gain_lin) * bp)
+    }
+
+    de.last_gr = max_gr
+}
+
+pub fn DeEsser.last_gr_db(de: DeEsser) -> f32 {
+    de.last_gr
+}
+
+pub struct DereverbSuppressor {
+    strength: f32
+    floor_gain: f32
+    p_alpha: f64
+    decay_gamma: f64
+    p_inst: f64
+    p_late: f64
+    delay_ring: Vec<f64>
+    delay_pos: u64
+    gain_smooth: f32
+    gain_atk: f32
+    gain_rel: f32
+}
+
+pub fn DereverbSuppressor.new(
+    sample_rate: f32
+    decay_s: f32
+    strength: f32
+) -> DereverbSuppressor {
+    let sr = if std.f32.is_finite(sample_rate) && sample_rate > 100.0f32 { sample_rate } else { 48000.0f32 }
+    let rt = clamp_f32(decay_s, 0.02f32, 10.0f32)
+    let str_c = clamp_f32(strength, 0.0f32, 1.0f32)
+    let delay_len_raw = (0.020f32 * sr).to_u64()
+    let delay_len = if delay_len_raw < 4u64 { 4u64 } else if delay_len_raw > 4096u64 { 4096u64 } else { delay_len_raw }
+    let decay_gamma = std.f64.exp(-6.907755278982137f64 / (rt.to_f64() * sr.to_f64()))
+    let p_alpha = 1.0f64 - std.f64.exp(-1.0f64 / (0.004f64 * sr.to_f64()))
+    DereverbSuppressor {
+        strength: str_c
+        floor_gain: 1.0f32 - 0.85f32 * str_c
+        p_alpha: p_alpha
+        decay_gamma: decay_gamma
+        p_inst: 0.0f64
+        p_late: 0.0f64
+        delay_ring: Vec.filled<f64>(delay_len, 0.0f64)
+        delay_pos: 0u64
+        gain_smooth: 1.0f32
+        gain_atk: 1.0f32 - std.f32.exp(-1.0f32 / (0.002f32 * sr))
+        gain_rel: 1.0f32 - std.f32.exp(-1.0f32 / (0.015f32 * sr))
+    }
+}
+
+pub fn DereverbSuppressor.process_block(mut dr: DereverbSuppressor, mut samples: [f32]) {
+    let n = samples.len()
+    let dlen = dr.delay_ring.len()
+    if n == 0u64 || dlen == 0u64 { return }
+
+    let str_f64 = dr.strength.to_f64()
+    for i in 0u64..n {
+        let x = sanitize_f32(samples[i])
+        let xf = x.to_f64()
+        let p_x = xf * xf
+        dr.p_inst = dr.p_inst + dr.p_alpha * (p_x - dr.p_inst)
+
+        let delayed_p = dr.delay_ring[dr.delay_pos]
+        dr.delay_ring[dr.delay_pos] = dr.p_inst
+        dr.delay_pos = if dr.delay_pos + 1u64 >= dlen { 0u64 } else { dr.delay_pos + 1u64 }
+
+        let decayed = dr.decay_gamma * dr.p_late
+        dr.p_late = if delayed_p > decayed { delayed_p } else { decayed }
+
+        let num = dr.p_inst - str_f64 * dr.p_late
+        let den = dr.p_inst + EPS_PWR_F64
+        let target_g = clamp_f32((num / den).to_f32(), dr.floor_gain, 1.0f32)
+        let ga = if target_g > dr.gain_smooth { dr.gain_atk } else { dr.gain_rel }
+        dr.gain_smooth = dr.gain_smooth + ga * (target_g - dr.gain_smooth)
+        samples[i] = sanitize_f32(x * dr.gain_smooth)
+    }
+}

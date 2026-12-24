@@ -1,0 +1,797 @@
+namespace bm_audio_spectral
+
+priv const PI_F64: f64 = 3.14159265358979323846f64
+priv const TAU_F64: f64 = 6.28318530717958647692f64
+priv const SLANEY_F_SP: f64 = 66.66666666666667f64
+priv const SLANEY_MIN_LOG_HZ: f64 = 1000.0f64
+priv const SLANEY_MIN_LOG_MEL: f64 = 15.0f64
+priv const SLANEY_LOGSTEP: f64 = 0.06875177742094912f64
+priv const HTK_SCALE: f64 = 2595.0f64
+priv const HTK_CORNER: f64 = 700.0f64
+priv const EPS_F64: f64 = 1.0e-18f64
+priv const DEFAULT_FLOOR_F64: f64 = 1.0e-10f64
+priv const SILENCE_RMS_F64: f64 = 1.0e-5f64
+priv const MAX_LPC_ORDER: u64 = 64u64
+priv const PRE_EMPHASIS: f64 = 0.97f64
+priv const LPC_SCAN_POINTS: u64 = 1024u64
+priv const MIN_FORMANT_HZ: f64 = 90.0f64
+priv const MAX_FORMANT_HZ: f64 = 5500.0f64
+priv const MIN_FORMANT_SEP_HZ: f64 = 120.0f64
+priv const MAX_FORMANT_BW_HZ: f64 = 1200.0f64
+
+@derive(Copy, Eq, Show)
+pub enum MelScale {
+    Slaney
+    Htk
+}
+
+pub struct MelFilterbank {
+    pub sample_rate: f64
+    pub fft_size: u64
+    pub n_bins: u64
+    pub n_mels: u64
+    pub f_min: f64
+    pub f_max: f64
+    pub scale: MelScale
+    start_bins: Vec<u64>
+    end_bins: Vec<u64>
+    offsets: Vec<u64>
+    weights: Vec<f64>
+}
+
+@derive(Copy, Show)
+pub struct PitchFrame {
+    pub f0_hz: f32
+    pub confidence: f32
+    pub voiced: bool
+    pub hnr_db: f32
+}
+
+@derive(Copy, Show)
+pub struct FormantSet {
+    pub f1_hz: f32
+    pub f2_hz: f32
+    pub f3_hz: f32
+    pub f4_hz: f32
+    pub count: u32
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if !std.f64.is_finite(v) { return lo }
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) { return lo }
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+priv fn sanitize_f64(v: f64) -> f64 {
+    if std.f64.is_finite(v) { v } else { 0.0f64 }
+}
+
+priv fn sanitize_nonneg_f64(v: f64) -> f64 {
+    if !std.f64.is_finite(v) || v <= 0.0f64 { 0.0f64 } else { v }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+pub fn hz_to_mel(hz: f64, scale: MelScale) -> f64 {
+    if !std.f64.is_finite(hz) || hz <= 0.0f64 { return 0.0f64 }
+    match scale {
+        MelScale.Htk => HTK_SCALE * std.f64.log10(1.0f64 + hz / HTK_CORNER)
+        MelScale.Slaney => {
+            if hz >= SLANEY_MIN_LOG_HZ {
+                SLANEY_MIN_LOG_MEL + std.f64.ln(hz / SLANEY_MIN_LOG_HZ) / SLANEY_LOGSTEP
+            } else {
+                hz / SLANEY_F_SP
+            }
+        }
+    }
+}
+
+pub fn mel_to_hz(mel: f64, scale: MelScale) -> f64 {
+    if !std.f64.is_finite(mel) || mel <= 0.0f64 { return 0.0f64 }
+    match scale {
+        MelScale.Htk => HTK_CORNER * (std.f64.pow(10.0f64, mel / HTK_SCALE) - 1.0f64)
+        MelScale.Slaney => {
+            if mel >= SLANEY_MIN_LOG_MEL {
+                SLANEY_MIN_LOG_HZ * std.f64.exp(SLANEY_LOGSTEP * (mel - SLANEY_MIN_LOG_MEL))
+            } else {
+                SLANEY_F_SP * mel
+            }
+        }
+    }
+}
+
+pub fn MelFilterbank.new(
+    sample_rate: f64,
+    fft_size: u64,
+    n_mels: u64,
+    f_min: f64,
+    f_max: f64,
+    scale: MelScale
+) -> MelFilterbank {
+    let start_bins: Vec<u64> = Vec.new<u64>()
+    let end_bins: Vec<u64> = Vec.new<u64>()
+    let offsets: Vec<u64> = Vec.new<u64>()
+    let weights: Vec<f64> = Vec.new<f64>()
+    if !std.f64.is_finite(sample_rate) || sample_rate <= 0.0f64 || fft_size < 2u64 || n_mels == 0u64 {
+        return MelFilterbank {
+            sample_rate: 0.0f64
+            fft_size: fft_size
+            n_bins: 0u64
+            n_mels: 0u64
+            f_min: 0.0f64
+            f_max: 0.0f64
+            scale: scale
+            start_bins: start_bins
+            end_bins: end_bins
+            offsets: offsets
+            weights: weights
+        }
+    }
+    let nyquist = sample_rate * 0.5f64
+    let lo = clamp_f64(f_min, 0.0f64, nyquist)
+    let hi_in = if std.f64.is_finite(f_max) && f_max > lo { f_max } else { nyquist }
+    let hi = clamp_f64(hi_in, lo, nyquist)
+    let n_bins = fft_size / 2u64 + 1u64
+    if hi <= lo {
+        return MelFilterbank {
+            sample_rate: sample_rate
+            fft_size: fft_size
+            n_bins: n_bins
+            n_mels: 0u64
+            f_min: lo
+            f_max: hi
+            scale: scale
+            start_bins: start_bins
+            end_bins: end_bins
+            offsets: offsets
+            weights: weights
+        }
+    }
+
+    let mel_lo = hz_to_mel(lo, scale)
+    let mel_hi = hz_to_mel(hi, scale)
+    let n_pts = n_mels + 2u64
+    let hz_pts: Vec<f64> = Vec.with_capacity<f64>(n_pts)
+    let denom = (n_mels + 1u64).to_f64()
+    for i in 0u64..n_pts {
+        let m = mel_lo + (mel_hi - mel_lo) * i.to_f64() / denom
+        hz_pts.push(mel_to_hz(m, scale))
+    }
+
+    let bin_hz_step = sample_rate / fft_size.to_f64()
+    let is_slaney = match scale {
+        MelScale.Slaney => true
+        MelScale.Htk => false
+    }
+
+    for band in 0u64..n_mels {
+        let f_left = hz_pts[band]
+        let f_center = hz_pts[band + 1u64]
+        let f_right = hz_pts[band + 2u64]
+        let up_span = f_center - f_left
+        let dn_span = f_right - f_center
+        let enorm = if is_slaney && (f_right - f_left) > EPS_F64 {
+            2.0f64 / (f_right - f_left)
+        } else {
+            1.0f64
+        }
+        let off = weights.len()
+        offsets.push(off)
+        let first_bin: u64 = n_bins
+        let last_bin: u64 = 0u64
+        if up_span > EPS_F64 && dn_span > EPS_F64 {
+            let k_lo_f = std.f64.floor(f_left / bin_hz_step)
+            let k_hi_f = std.f64.ceil(f_right / bin_hz_step)
+            let k_lo = if k_lo_f > 0.0f64 { min_u64(k_lo_f.to_u64(), n_bins) } else { 0u64 }
+            let k_hi = if k_hi_f > 0.0f64 { min_u64(k_hi_f.to_u64() + 1u64, n_bins) } else { 0u64 }
+            for k in k_lo..k_hi {
+                let fk = k.to_f64() * bin_hz_step
+                let w_up = (fk - f_left) / up_span
+                let w_dn = (f_right - fk) / dn_span
+                let w_tri = std.f64.min(w_up, w_dn)
+                if w_tri > 0.0f64 {
+                    if first_bin == n_bins { first_bin = k }
+                    last_bin = k + 1u64
+                    weights.push(w_tri * enorm)
+                }
+            }
+        }
+        if first_bin == n_bins {
+            start_bins.push(0u64)
+            end_bins.push(0u64)
+        } else {
+            start_bins.push(first_bin)
+            end_bins.push(last_bin)
+        }
+    }
+
+    MelFilterbank {
+        sample_rate: sample_rate
+        fft_size: fft_size
+        n_bins: n_bins
+        n_mels: n_mels
+        f_min: lo
+        f_max: hi
+        scale: scale
+        start_bins: start_bins
+        end_bins: end_bins
+        offsets: offsets
+        weights: weights
+    }
+}
+
+pub fn MelFilterbank.bin_count(fb: MelFilterbank) -> u64 {
+    fb.n_bins
+}
+
+pub fn MelFilterbank.apply_power_spectrum(fb: MelFilterbank, power: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(fb.n_mels)
+    let p_len = power.len()
+    for m in 0u64..fb.n_mels {
+        let s = fb.start_bins[m]
+        let e = fb.end_bins[m]
+        let off = fb.offsets[m]
+        let acc: f64 = 0.0f64
+        if s < e {
+            let e_clamped = min_u64(e, p_len)
+            let w_idx = off
+            for k in s..e_clamped {
+                acc = acc + fb.weights[w_idx] * sanitize_nonneg_f64(power[k])
+                w_idx = w_idx + 1u64
+            }
+        }
+        out.push(acc)
+    }
+    out
+}
+
+pub fn MelFilterbank.apply_log_mel(fb: MelFilterbank, power: [f64], floor: f64) -> Vec<f64> {
+    let safe_floor = if std.f64.is_finite(floor) && floor > 0.0f64 { floor } else { DEFAULT_FLOOR_F64 }
+    let mel = fb.apply_power_spectrum(power)
+    let out: Vec<f64> = Vec.with_capacity<f64>(mel.len())
+    for i in 0u64..mel.len() {
+        let e = if mel[i] > safe_floor { mel[i] } else { safe_floor }
+        out.push(std.f64.ln(e))
+    }
+    out
+}
+
+pub fn compute_mfcc(log_mel: [f64], n_coeffs: u64) -> Vec<f64> {
+    let n = log_mel.len()
+    let out: Vec<f64> = Vec.new<f64>()
+    if n == 0u64 || n_coeffs == 0u64 { return out }
+    let count = min_u64(n_coeffs, n)
+    let n_f = n.to_f64()
+    let s0 = std.f64.sqrt(1.0f64 / n_f)
+    let sk = std.f64.sqrt(2.0f64 / n_f)
+    for k in 0u64..count {
+        let k_f = k.to_f64()
+        let sum: f64 = 0.0f64
+        for idx in 0u64..n {
+            let x = sanitize_f64(log_mel[idx])
+            let angle = PI_F64 * k_f * (idx.to_f64() + 0.5f64) / n_f
+            sum = sum + x * std.f64.cos(angle)
+        }
+        let scale = if k == 0u64 { s0 } else { sk }
+        out.push(scale * sum)
+    }
+    out
+}
+
+pub fn compute_deltas(frames: [Vec<f64>], width: u64) -> Vec<Vec<f64>> {
+    let n_frames = frames.len()
+    let out: Vec<Vec<f64>> = Vec.with_capacity<Vec<f64>>(n_frames)
+    if n_frames == 0u64 { return out }
+    if width == 0u64 {
+        for t in 0u64..n_frames {
+            out.push(Vec.filled<f64>(frames[t].len(), 0.0f64))
+        }
+        return out
+    }
+    let denom_u: u64 = 0u64
+    for step in 1u64..(width + 1u64) {
+        denom_u = denom_u + step * step
+    }
+    let denom = 2.0f64 * denom_u.to_f64()
+    let last_t = n_frames - 1u64
+    for t in 0u64..n_frames {
+        let dims = frames[t].len()
+        let row: Vec<f64> = Vec.with_capacity<f64>(dims)
+        for d in 0u64..dims {
+            let num: f64 = 0.0f64
+            for step in 1u64..(width + 1u64) {
+                let t_pos = if t + step <= last_t { t + step } else { last_t }
+                let t_neg = if t >= step { t - step } else { 0u64 }
+                let v_pos = if d < frames[t_pos].len() { sanitize_f64(frames[t_pos][d]) } else { 0.0f64 }
+                let v_neg = if d < frames[t_neg].len() { sanitize_f64(frames[t_neg][d]) } else { 0.0f64 }
+                num = num + step.to_f64() * (v_pos - v_neg)
+            }
+            row.push(num / denom)
+        }
+        out.push(row)
+    }
+    out
+}
+
+priv fn find_yin_dip(cmndf: [f64], tau_min: u64, tau_max: u64, threshold: f64) -> (bool, u64) {
+    let tau = tau_min
+    while tau <= tau_max {
+        if cmndf[tau] < threshold {
+            let cur = tau
+            while cur + 1u64 <= tau_max && cmndf[cur + 1u64] < cmndf[cur] {
+                cur = cur + 1u64
+            }
+            return (true, cur)
+        }
+        tau = tau + 1u64
+    }
+    let best = tau_min
+    let best_val = cmndf[tau_min]
+    for i in (tau_min + 1u64)..(tau_max + 1u64) {
+        if cmndf[i] < best_val {
+            best_val = cmndf[i]
+            best = i
+        }
+    }
+    (false, best)
+}
+
+priv fn compute_hnr_db(frame: [f32], window_len: u64, lag: f64) -> f32 {
+    let lag_int = std.f64.floor(lag).to_u64()
+    let frac = lag - lag_int.to_f64()
+    let n = frame.len()
+    if lag_int == 0u64 || lag_int + 1u64 >= n { return -60.0f32 }
+    let limit = min_u64(window_len, n - lag_int - 1u64)
+    if limit == 0u64 { return -60.0f32 }
+    let cross: f64 = 0.0f64
+    let e0: f64 = 0.0f64
+    let e1: f64 = 0.0f64
+    for j in 0u64..limit {
+        let a = sanitize_f64(frame[j].to_f64())
+        let b0 = sanitize_f64(frame[j + lag_int].to_f64())
+        let b1 = sanitize_f64(frame[j + lag_int + 1u64].to_f64())
+        let b = b0 + frac * (b1 - b0)
+        cross = cross + a * b
+        e0 = e0 + a * a
+        e1 = e1 + b * b
+    }
+    let den = std.f64.sqrt(e0 * e1)
+    if den <= EPS_F64 { return -60.0f32 }
+    let r = clamp_f64(cross / den, 0.0f64, 0.999999f64)
+    if r <= 1.0e-6f64 { return -60.0f32 }
+    clamp_f32((10.0f64 * std.f64.log10(r / (1.0f64 - r))).to_f32(), -60.0f32, 60.0f32)
+}
+
+pub fn yin_estimate_pitch(
+    frame: [f32],
+    sample_rate: u32,
+    f_min: f32,
+    f_max: f32,
+    threshold: f32
+) -> PitchFrame {
+    let unvoiced = PitchFrame { f0_hz: 0.0f32, confidence: 0.0f32, voiced: false, hnr_db: -60.0f32 }
+    let n = frame.len()
+    if sample_rate == 0u32 || n < 8u64 { return unvoiced }
+    let sr = sample_rate.to_f64()
+    let fmin = f_min.to_f64()
+    let fmax = f_max.to_f64()
+    if !std.f64.is_finite(fmin) || !std.f64.is_finite(fmax) || fmin <= 0.0f64 || fmax <= fmin {
+        return unvoiced
+    }
+    let fmax_clamped = std.f64.min(fmax, sr * 0.5f64)
+    if fmax_clamped <= fmin { return unvoiced }
+
+    let energy: f64 = 0.0f64
+    for i in 0u64..n {
+        let s = sanitize_f64(frame[i].to_f64())
+        energy = energy + s * s
+    }
+    let rms = std.f64.sqrt(energy / n.to_f64())
+    if rms < SILENCE_RMS_F64 { return unvoiced }
+
+    let half_n = n / 2u64
+    let tau_min_raw = std.f64.floor(sr / fmax_clamped)
+    let tau_max_raw = std.f64.ceil(sr / fmin)
+    let tau_min = max_u64(2u64, if tau_min_raw > 2.0f64 { tau_min_raw.to_u64() } else { 2u64 })
+    let tau_max = min_u64(half_n, if tau_max_raw > 2.0f64 { tau_max_raw.to_u64() } else { 2u64 })
+    if tau_max <= tau_min + 1u64 || tau_max >= n { return unvoiced }
+    let w_len = n - tau_max
+    if w_len < 4u64 { return unvoiced }
+
+    let diff_len = tau_max + 1u64
+    let cmndf: Vec<f64> = Vec.filled<f64>(diff_len, 1.0f64)
+    let running_sum: f64 = 0.0f64
+    for tau in 1u64..diff_len {
+        let d_sum: f64 = 0.0f64
+        for j in 0u64..w_len {
+            let a = sanitize_f64(frame[j].to_f64())
+            let b = sanitize_f64(frame[j + tau].to_f64())
+            let delta = a - b
+            d_sum = d_sum + delta * delta
+        }
+        running_sum = running_sum + d_sum
+        if running_sum > 1.0e-24f64 {
+            cmndf[tau] = d_sum * tau.to_f64() / running_sum
+        } else {
+            cmndf[tau] = 1.0f64
+        }
+    }
+
+    let thresh = clamp_f64(threshold.to_f64(), 0.01f64, 0.99f64)
+    let (below, best_tau) = find_yin_dip(cmndf, tau_min, tau_max, thresh)
+    let tau_interp = best_tau.to_f64()
+    let d_min = clamp_f64(cmndf[best_tau], 0.0f64, 1.0f64)
+    if best_tau > 1u64 && best_tau < tau_max {
+        let s0 = cmndf[best_tau - 1u64]
+        let s1 = cmndf[best_tau]
+        let s2 = cmndf[best_tau + 1u64]
+        let denom = s0 - 2.0f64 * s1 + s2
+        if std.f64.abs(denom) > 1.0e-12f64 {
+            let shift = clamp_f64(0.5f64 * (s0 - s2) / denom, -1.0f64, 1.0f64)
+            tau_interp = tau_interp + shift
+            d_min = clamp_f64(s1 - 0.25f64 * (s0 - s2) * shift, 0.0f64, 1.0f64)
+        }
+    }
+    if tau_interp <= 1.0f64 { return unvoiced }
+    let f0 = sr / tau_interp
+    let confidence = clamp_f32((1.0f64 - d_min).to_f32(), 0.0f32, 1.0f32)
+    let hnr = compute_hnr_db(frame, w_len, tau_interp)
+    let in_range = f0 >= fmin * 0.99f64 && f0 <= fmax_clamped * 1.01f64
+    let voiced = below && in_range
+    if !voiced {
+        return PitchFrame { f0_hz: 0.0f32, confidence: confidence, voiced: false, hnr_db: hnr }
+    }
+    PitchFrame {
+        f0_hz: f0.to_f32()
+        confidence: confidence
+        voiced: true
+        hnr_db: hnr
+    }
+}
+
+priv fn local_perturbation_pct(values: [f32]) -> f32 {
+    let n = values.len()
+    if n < 2u64 { return 0.0f32 }
+    let sum: f64 = 0.0f64
+    let diff_sum: f64 = 0.0f64
+    for i in 0u64..n {
+        let v = sanitize_f64(values[i].to_f64())
+        if v <= 0.0f64 { return 0.0f32 }
+        sum = sum + v
+        if i > 0u64 {
+            let prev = sanitize_f64(values[i - 1u64].to_f64())
+            diff_sum = diff_sum + std.f64.abs(v - prev)
+        }
+    }
+    let mean = sum / n.to_f64()
+    if mean <= EPS_F64 { return 0.0f32 }
+    let mean_diff = diff_sum / (n - 1u64).to_f64()
+    (100.0f64 * mean_diff / mean).to_f32()
+}
+
+pub fn voice_perturbation(period_samples: [f32], period_amps: [f32]) -> (f32, f32) {
+    (local_perturbation_pct(period_samples), local_perturbation_pct(period_amps))
+}
+
+priv fn lpc_mag_sq(coeffs: [f64], order: u64, omega: f64) -> f64 {
+    let re: f64 = 1.0f64
+    let im: f64 = 0.0f64
+    for k in 1u64..(order + 1u64) {
+        let ang = k.to_f64() * omega
+        re = re + coeffs[k] * std.f64.cos(ang)
+        im = im - coeffs[k] * std.f64.sin(ang)
+    }
+    re * re + im * im
+}
+
+priv fn insert_formant(
+    mut freqs: Vec<f64>,
+    mut scores: Vec<f64>,
+    cand_freq: f64,
+    cand_score: f64
+) {
+    let n = freqs.len()
+    for i in 0u64..n {
+        if std.f64.abs(cand_freq - freqs[i]) < MIN_FORMANT_SEP_HZ {
+            if cand_score > scores[i] {
+                freqs[i] = cand_freq
+                scores[i] = cand_score
+            }
+            return
+        }
+    }
+    freqs.push(cand_freq)
+    scores.push(cand_score)
+}
+
+pub fn estimate_formants_lpc(frame: [f32], sample_rate: u32, lpc_order: u64) -> FormantSet {
+    let empty = FormantSet { f1_hz: 0.0f32, f2_hz: 0.0f32, f3_hz: 0.0f32, f4_hz: 0.0f32, count: 0u32 }
+    let n = frame.len()
+    if sample_rate == 0u32 || lpc_order < 2u64 { return empty }
+    let order = min_u64(lpc_order, MAX_LPC_ORDER)
+    if n <= order + 4u64 { return empty }
+
+    let sr = sample_rate.to_f64()
+    let nyquist = sr * 0.5f64
+    let f_high = std.f64.min(nyquist - 50.0f64, MAX_FORMANT_HZ)
+    if f_high <= MIN_FORMANT_HZ { return empty }
+
+    let pre: Vec<f64> = Vec.with_capacity<f64>(n)
+    let denom_win = (n - 1u64).to_f64()
+    for i in 0u64..n {
+        let cur = sanitize_f64(frame[i].to_f64())
+        let prev = if i > 0u64 { sanitize_f64(frame[i - 1u64].to_f64()) } else { 0.0f64 }
+        let em = if i > 0u64 { cur - PRE_EMPHASIS * prev } else { cur }
+        let win = 0.5f64 * (1.0f64 - std.f64.cos(TAU_F64 * i.to_f64() / denom_win))
+        pre.push(em * win)
+    }
+
+    let r: Vec<f64> = Vec.filled<f64>(order + 1u64, 0.0f64)
+    for lag in 0u64..(order + 1u64) {
+        let acc: f64 = 0.0f64
+        for i in lag..n {
+            acc = acc + pre[i] * pre[i - lag]
+        }
+        r[lag] = acc
+    }
+    if r[0u64] <= EPS_F64 { return empty }
+    r[0u64] = r[0u64] * (1.0f64 + 1.0e-6f64)
+
+    let a: Vec<f64> = Vec.filled<f64>(order + 1u64, 0.0f64)
+    let a_next: Vec<f64> = Vec.filled<f64>(order + 1u64, 0.0f64)
+    a[0u64] = 1.0f64
+    let err = r[0u64]
+    let actual_order: u64 = 0u64
+    for m in 1u64..(order + 1u64) {
+        let acc = r[m]
+        for j in 1u64..m {
+            acc = acc + a[j] * r[m - j]
+        }
+        let k_refl = -acc / err
+        if !std.f64.is_finite(k_refl) || std.f64.abs(k_refl) >= 0.999999f64 {
+            break
+        }
+        a_next[0u64] = 1.0f64
+        for j in 1u64..m {
+            a_next[j] = a[j] + k_refl * a[m - j]
+        }
+        a_next[m] = k_refl
+        for j in 0u64..(m + 1u64) {
+            a[j] = a_next[j]
+        }
+        err = err * (1.0f64 - k_refl * k_refl)
+        actual_order = m
+        if err <= 1.0e-20f64 { break }
+    }
+    if actual_order < 2u64 { return empty }
+
+    let mag_sq: Vec<f64> = Vec.with_capacity<f64>(LPC_SCAN_POINTS)
+    let df = (f_high - MIN_FORMANT_HZ) / (LPC_SCAN_POINTS - 1u64).to_f64()
+    let d_omega = TAU_F64 * df / sr
+    for i in 0u64..LPC_SCAN_POINTS {
+        let f = MIN_FORMANT_HZ + df * i.to_f64()
+        let omega = TAU_F64 * f / sr
+        mag_sq.push(lpc_mag_sq(a, actual_order, omega))
+    }
+
+    let cand_freqs: Vec<f64> = Vec.new<f64>()
+    let cand_scores: Vec<f64> = Vec.new<f64>()
+    for i in 1u64..(LPC_SCAN_POINTS - 1u64) {
+        let m0 = mag_sq[i - 1u64]
+        let m1 = mag_sq[i]
+        let m2 = mag_sq[i + 1u64]
+        if m1 < m0 && m1 <= m2 && m1 > 1.0e-24f64 {
+            let denom = m0 - 2.0f64 * m1 + m2
+            if denom > 1.0e-24f64 {
+                let shift = clamp_f64(0.5f64 * (m0 - m2) / denom, -0.5f64, 0.5f64)
+                let f_peak = MIN_FORMANT_HZ + df * (i.to_f64() + shift)
+                let m_min = std.f64.max(1.0e-24f64, m1 - 0.25f64 * (m0 - m2) * shift)
+                let d2 = denom / (d_omega * d_omega)
+                let bw_omega = std.f64.sqrt(2.0f64 * m_min / d2)
+                let bw_hz = bw_omega * sr / PI_F64
+                if bw_hz > 0.0f64 && bw_hz < MAX_FORMANT_BW_HZ {
+                    let score = 1.0f64 / m_min
+                    insert_formant(mut cand_freqs, mut cand_scores, f_peak, score)
+                }
+            }
+        }
+    }
+
+    let n_found = cand_freqs.len()
+    if n_found == 0u64 { return empty }
+    for i in 0u64..n_found {
+        for j in (i + 1u64)..n_found {
+            if cand_freqs[j] < cand_freqs[i] {
+                let tf = cand_freqs[i]
+                cand_freqs[i] = cand_freqs[j]
+                cand_freqs[j] = tf
+                let ts = cand_scores[i]
+                cand_scores[i] = cand_scores[j]
+                cand_scores[j] = ts
+            }
+        }
+    }
+
+    let f1 = if n_found >= 1u64 { cand_freqs[0u64].to_f32() } else { 0.0f32 }
+    let f2 = if n_found >= 2u64 { cand_freqs[1u64].to_f32() } else { 0.0f32 }
+    let f3 = if n_found >= 3u64 { cand_freqs[2u64].to_f32() } else { 0.0f32 }
+    let f4 = if n_found >= 4u64 { cand_freqs[3u64].to_f32() } else { 0.0f32 }
+    let count = min_u64(n_found, 4u64).to_u32()
+    FormantSet { f1_hz: f1, f2_hz: f2, f3_hz: f3, f4_hz: f4, count: count }
+}
+
+pub const MSL_SPECTRAL_LIB: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct SpecParams {
+    uint width;
+    uint height;
+    uint write_col;
+    uint n_bins;
+    float f_min_hz;
+    float f_max_hz;
+    float db_min;
+    float db_max;
+    float f0_hz;
+    float f0_conf;
+    float f1_hz;
+    float f2_hz;
+    float f3_hz;
+    float f4_hz;
+    float overlay_width;
+    float scroll_offset;
+};
+
+struct SpecQuadOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+static inline float3 spec_ramp_industrial(float t) {
+    float x = clamp(t, 0.0f, 1.0f);
+    constexpr float3 c0 = float3(0.019608f, 0.023529f, 0.027451f); // #050607
+    constexpr float3 c1 = float3(0.188235f, 0.207843f, 0.223529f); // #303539
+    constexpr float3 c2 = float3(0.611765f, 0.796078f, 0.858824f); // #9ccbdb
+    constexpr float3 c3 = float3(0.964706f, 0.796078f, 0.450980f); // #f6cb73
+    constexpr float3 c4 = float3(1.000000f, 0.443137f, 0.239216f); // #ff713d
+    constexpr float3 c5 = float3(0.952941f, 0.949020f, 0.921569f); // #f3f2eb
+    if (x < 0.20f) { return mix(c0, c1, x / 0.20f); }
+    if (x < 0.42f) { return mix(c1, c2, (x - 0.20f) / 0.22f); }
+    if (x < 0.65f) { return mix(c2, c3, (x - 0.42f) / 0.23f); }
+    if (x < 0.85f) { return mix(c3, c4, (x - 0.65f) / 0.20f); }
+    return mix(c4, c5, (x - 0.85f) / 0.15f);
+}
+
+static inline float spec_sample_log_db(
+    texture2d<float, access::sample> spec_tex,
+    float2 uv,
+    constant SpecParams& p
+) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float fmin = max(p.f_min_hz, 1.0f);
+    float fmax = max(p.f_max_hz, fmin + 1.0f);
+    float log_ratio = log(fmax / fmin);
+    float freq = fmin * exp(clamp(uv.y, 0.0f, 1.0f) * log_ratio);
+    float lin_v = clamp((freq - fmin) / (fmax - fmin), 0.0f, 1.0f);
+    float scroll_u = fract(uv.x + p.scroll_offset);
+    float db = spec_tex.sample(s, float2(scroll_u, lin_v)).r;
+    float span = max(p.db_max - p.db_min, 1.0e-3f);
+    return clamp((db - p.db_min) / span, 0.0f, 1.0f);
+}
+
+static inline float spec_freq_to_log_y(float freq_hz, constant SpecParams& p) {
+    float fmin = max(p.f_min_hz, 1.0f);
+    float fmax = max(p.f_max_hz, fmin + 1.0f);
+    float f = clamp(freq_hz, fmin, fmax);
+    return log(f / fmin) / max(log(fmax / fmin), 1.0e-4f);
+}
+
+static inline float spec_line_mask(float y, float target_y, float width) {
+    float d = abs(y - target_y);
+    return 1.0f - smoothstep(width * 0.35f, max(width, 1.0e-4f), d);
+}
+
+static inline float3 spec_overlay_curves(float3 base_rgb, float y, constant SpecParams& p) {
+    float w = max(p.overlay_width, 0.002f);
+    float3 col = base_rgb;
+    if (p.f0_hz > 0.0f && p.f0_conf > 0.0f) {
+        float y0 = spec_freq_to_log_y(p.f0_hz, p);
+        float m0 = spec_line_mask(y, y0, w * 1.4f) * clamp(p.f0_conf, 0.0f, 1.0f);
+        col = mix(col, float3(0.952941f, 0.949020f, 0.921569f), m0 * 0.92f);
+    }
+    constexpr float3 formant_col = float3(0.611765f, 0.796078f, 0.858824f);
+    constexpr float3 formant_hi = float3(1.000000f, 0.443137f, 0.239216f);
+    float f_arr[4] = { p.f1_hz, p.f2_hz, p.f3_hz, p.f4_hz };
+    for (uint i = 0u; i < 4u; ++i) {
+        if (f_arr[i] > 0.0f) {
+            float yi = spec_freq_to_log_y(f_arr[i], p);
+            float mi = spec_line_mask(y, yi, w);
+            float3 fc = (i == 0u || i == 1u) ? formant_hi : formant_col;
+            col = mix(col, fc, mi * 0.65f);
+        }
+    }
+    return col;
+}
+
+kernel void spec_waterfall_kernel(
+    device const float* frame_db [[buffer(0)]],
+    constant SpecParams& p [[buffer(1)]],
+    texture2d<float, access::write> spec_tex [[texture(0)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.height || p.width == 0u || p.n_bins == 0u) { return; }
+    uint col = p.write_col % p.width;
+    float y_norm = float(gid) / max(float(p.height - 1u), 1.0f);
+    float fmin = max(p.f_min_hz, 1.0f);
+    float fmax = max(p.f_max_hz, fmin + 1.0f);
+    float freq = fmin * exp(y_norm * log(fmax / fmin));
+    float lin_pos = clamp(freq / fmax, 0.0f, 1.0f) * float(p.n_bins - 1u);
+    uint b0 = min(uint(floor(lin_pos)), p.n_bins - 1u);
+    uint b1 = min(b0 + 1u, p.n_bins - 1u);
+    float frac = lin_pos - float(b0);
+    float db = mix(frame_db[b0], frame_db[b1], frac);
+    spec_tex.write(float4(db, db, db, 1.0f), uint2(col, gid));
+}
+
+kernel void spec_spectrogram_kernel(
+    texture2d<float, access::sample> spec_tex [[texture(0)]],
+    texture2d<float, access::write> out_tex [[texture(1)]],
+    constant SpecParams& p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) { return; }
+    float2 uv = float2(
+        float(gid.x) / max(float(p.width - 1u), 1.0f),
+        float(gid.y) / max(float(p.height - 1u), 1.0f)
+    );
+    float norm_db = spec_sample_log_db(spec_tex, uv, p);
+    float3 rgb = spec_ramp_industrial(norm_db);
+    rgb = spec_overlay_curves(rgb, uv.y, p);
+    out_tex.write(float4(rgb, 1.0f), gid);
+}
+
+vertex SpecQuadOut spec_quad_vertex(uint vid [[vertex_id]]) {
+    float2 pos[4] = {
+        float2(-1.0f, -1.0f),
+        float2( 1.0f, -1.0f),
+        float2(-1.0f,  1.0f),
+        float2( 1.0f,  1.0f)
+    };
+    float2 uv[4] = {
+        float2(0.0f, 0.0f),
+        float2(1.0f, 0.0f),
+        float2(0.0f, 1.0f),
+        float2(1.0f, 1.0f)
+    };
+    SpecQuadOut o;
+    o.position = float4(pos[vid], 0.0f, 1.0f);
+    o.uv = uv[vid];
+    return o;
+}
+
+fragment float4 spec_quad_fragment(
+    SpecQuadOut in [[stage_in]],
+    texture2d<float, access::sample> spec_tex [[texture(0)]],
+    constant SpecParams& p [[buffer(0)]]
+) {
+    float norm_db = spec_sample_log_db(spec_tex, in.uv, p);
+    float3 rgb = spec_ramp_industrial(norm_db);
+    rgb = spec_overlay_curves(rgb, in.uv.y, p);
+    return float4(rgb, 1.0f);
+}
+"""
