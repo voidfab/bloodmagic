@@ -964,6 +964,21 @@ set_mode(2); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 34 exports · 0.86 ms Metal",
     code: `// web_data_query — zero-import fulltext + B+Tree + SQL + JSON
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "vault_cas",
+    cmdId: 39,
+    name: "Vault CAS Studio",
+    primitive: "bm_crypto_hash + bm_compress_lz + bm_merkle_cas + bm_patch_diff",
+    wasmSize: "23.9 KB",
+    wasmBytes: "24,474 B",
+    gpuMs: "0.81 ms",
+    wgslLines: "SHA-256/HKDF + LZ4F/Huffman + Merkle CAS + BPD1/Diff3",
+    href: "./web_vault_cas/",
+    tagline: "SHA-256/BLAKE2s/HKDF ladder, LZ4F/Delta/Huffman codecs w/ entropy, domain-separated Merkle CAS proofs & GC, BPD1 delta & 3-way merge.",
+    guarantees: "caps: [] · 0 WASM imports · 37 exports · 0.81 ms Metal",
+    code: `// web_vault_cas — zero-import crypto + LZ + Merkle + patch
+set_mode(2); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

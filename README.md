@@ -71,6 +71,7 @@ Open the [Playground](https://voidfab.github.io/bloodmagic/) or run `python3 -m 
 | **GPUI Agent Studio** | `docs/web_gpui_agent/` | `bm_gpui_bridge` + `bm_ui_inspector_mcp` + `bm_dock_layout_v2` + `bm_perf_profiler` | `17.7 KB` | ABI v5 swapchain/rings, semantic tree diff + NDJSON replay, tear-off Dock v2, CPU/GPU flamegraph & `window.__bloodmagic` (`0.83 ms` native Metal) |
 | **Sync Telemetry Studio** | `docs/web_sync_telemetry/` | `bm_wire_rpc` + `bm_crdt_state` + `bm_timeseries_db` + `bm_event_replay` | `25.4 KB` | 19B CRC32C wire RPC w/ backpressure, 3-node CRDT convergence, Gorilla DoD+XOR LTTB TSDB, branching event replay DAG & `window.__bloodmagic` (`0.69 ms` native Metal) |
 | **Data Query Studio** | `docs/web_data_query/` | `bm_fulltext_index` + `bm_btree_kv` + `bm_sql_lite` + `bm_json_query` | `22.4 KB` | BM25F inverted index w/ safe snippets, MVCC B+Tree range scans & CRC32C pages, embedded SQL JOIN/GROUP BY, JSONPath/jq-lite w/ redaction & `window.__bloodmagic` (`0.86 ms` native Metal) |
+| **Vault CAS Studio** | `docs/web_vault_cas/` | `bm_crypto_hash` + `bm_compress_lz` + `bm_merkle_cas` + `bm_patch_diff` | `23.9 KB` | SHA-256/BLAKE2s/HKDF ladder, LZ4F/Delta/Huffman codecs w/ entropy, domain-separated Merkle CAS proofs & GC, BPD1 delta & 3-way merge & `window.__bloodmagic` (`0.81 ms` native Metal) |
 
 ## Repository Layout
 
@@ -96,7 +97,7 @@ bloodmagic/
 
 ## Workspace packages
 
-### 159 libraries and 4 tools
+### 163 libraries and 4 tools
 
 #### UI components, typography, portable shaders and host integration
 
@@ -266,6 +267,10 @@ bloodmagic/
 | `libs/core/bm_btree_kv/` | Pure-Blood (`caps: []`) **deterministic ordered B+Tree KV store**: leaf sibling range/prefix scans, MVCC snapshots + GC & `BTKV v1` CRC32C codec (`15/15`) | `verify` |
 | `libs/core/bm_sql_lite/` | Pure-Blood (`caps: []`) **embedded relational SQL engine**: `SELECT`/`JOIN`/`GROUP BY`/`HAVING`/`ORDER`/`LIMIT`, 3-valued NULL logic, linear `LIKE`, `explain()` & CSV/JSON export (`16/16`) | `verify` |
 | `libs/core/bm_json_query/` | Pure-Blood (`caps: []`) **bounded JSONPath & jq-lite query engine**: RFC 8259 codec, pipes/`map`/`select`/`del`, sensitive-key redaction & structural `diff_json` (`16/16`) | `verify` |
+| `libs/core/bm_crypto_hash/` | Pure-Blood (`caps: []`) **cryptographic digest & KDF suite**: FIPS-180-4 SHA-256, RFC 7693 BLAKE2s-256, HMAC-SHA256, HKDF-SHA256, `ct_eq` & Base64/Hex codecs (`18/18`) | `verify` |
+| `libs/core/bm_compress_lz/` | Pure-Blood (`caps: []`) **lossless compression & entropy suite**: LZ4 block/`LZ4F` frame w/ xxHash32 + zip-bomb cap, Delta+ZigZag+Varint `i64` & canonical Huffman (`17/17`) | `verify` |
+| `libs/core/bm_merkle_cas/` | Pure-Blood (`caps: []`) **content-addressed store & Merkle tree**: domain-separated SHA-256 proofs, two-tree sync diff & pin/unpin mark-sweep GC (`17/17`) | `verify` |
+| `libs/core/bm_patch_diff/` | Pure-Blood (`caps: []`) **binary delta, unified patch & 3-way merge**: `BPD1` rolling-hash delta w/ pre/post CRC32C, Myers diff & conflict markers (`20/20`) | `verify` |
 
 #### GPU Compute, Typography, Tactile Controls, Optics, VFX, LIDAR, Physics & Anthology Libraries (`32` Packages)
 

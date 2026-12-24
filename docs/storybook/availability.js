@@ -69,7 +69,10 @@ const StudioAvailability = (() => {
     bm_event_replay: ["web_sync_telemetry", 3, "Event replay"],
     bm_btree_kv: ["web_data_query", 1, "B+Tree MVCC"],
     bm_sql_lite: ["web_data_query", 2, "SQL engine"],
-    bm_json_query: ["web_data_query", 3, "JSON query"]
+    bm_json_query: ["web_data_query", 3, "JSON query"],
+    bm_compress_lz: ["web_vault_cas", 1, "Compress LZ"],
+    bm_merkle_cas: ["web_vault_cas", 2, "Merkle CAS"],
+    bm_patch_diff: ["web_vault_cas", 3, "Patch diff"]
   };
 
   // Only describe a platform requirement when the example really needs it.

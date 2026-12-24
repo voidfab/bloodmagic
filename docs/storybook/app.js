@@ -120,6 +120,7 @@
     { slug: "web_timeline_studio", title: "Timeline Studio", pkg: "bm_timeline", desc: "Multi-track keyframe sequencer and easing curves." },
     { slug: "web_toast_studio", title: "Toast & Sheet Studio", pkg: "bm_toast_sheet", desc: "Physics toasts and 4-edge snap-detent drawers." },
     { slug: "web_tree_studio", title: "Tree Studio", pkg: "bm_tree", desc: "100K-node outliner with fuzzy filter and DnD." },
+    { slug: "web_vault_cas", title: "Vault CAS Studio", pkg: "bm_crypto_hash", desc: "SHA-256/BLAKE2s/HKDF, LZ4F/Huffman codecs, domain-separated Merkle CAS & GC, BPD1 delta & 3-way merge." },
     { slug: "web_vector_studio", title: "Vector Studio", pkg: "bm_vector", desc: "Earcut polygon triangulation, gradients and icons." },
     { slug: "web_voice_vqe", title: "Voice VQE Lab", pkg: "bm_audio_vqe", desc: "Compare voice quality, track pitch and formants, and test a simulated microphone array and routing matrix." },
     { slug: "web_vfx_icons", title: "Materials & VFX Studio", pkg: "bm_materials", desc: "Procedural PBR materials, GPU particle/ribbon swarm, rubber-band spring lab & analytical SDF vector icons." },

@@ -516,6 +516,28 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
     }
     rect(214, 138, 170, 14, bg, accent2);
     label("3-VAL NULL  ·  CRC32C", 224, 145, accent2, 9);
+  } else if (id === "vault_cas") {
+    pane(6, 8, 198, 158, "MERKLE PROOF");
+    rect(82, 42, 46, 14, bg, ok);
+    path([[105,56],[60,78]], accent, 1.8);
+    path([[105,56],[150,78]], muted);
+    rect(38, 78, 44, 14, bg, accent);
+    rect(128, 78, 44, 14, bg, accent2);
+    path([[60,92],[34,116]], muted);
+    path([[60,92],[84,116]], accent, 1.8);
+    path([[150,92],[128,116]], muted);
+    path([[150,92],[174,116]], muted);
+    for (const [x,ink] of [[18,muted],[68,accent],[112,ok],[158,accent]]) rect(x, 116, 32, 14, ink);
+    label("0x00 / 0x01  ·  SHA-256", 24, 148, muted, 9);
+    pane(212, 8, 182, 76, "LZ4F / ENTROPY");
+    for (const [i,[w,ink]] of [[160,muted],[102,accent2],[32,ok]].entries()) {
+      rect(222, 40+i*12, 162, 7, bg);
+      rect(222, 40+i*12, Math.max(16, w-Math.round(8*Math.sin(t+i))), 7, ink);
+    }
+    pane(212, 92, 182, 74, "BPD1 / DIFF3");
+    rect(222, 120, 110, 10, ok);
+    rect(334, 120, 50, 10, accent);
+    label("-raw  +lz4f  ·  CRC32C", 222, 146, text, 9);
   } else if (id === "cad_nurbs") {
     grid();
     const project = (u,v) => {
