@@ -1,3 +1,4 @@
+import {FieldSurvey} from "./field.js";
 (() => {
   "use strict";
   const colors = StudioUI.palette;
@@ -64,6 +65,10 @@
   };
 
   let wasm = null;
+  let survey = null;
+  function fieldActive() {
+    return state.mode === 5 || (state.mode <= 2 && $("scene").value !== "island");
+  }
   let memory = null;
   let gridSize = 96;
   let imageData = null;
@@ -72,7 +77,7 @@
   let exportCount = 0;
 
   const state = {
-    mode: StudioUI.initialMode(5),
+    mode: StudioUI.initialMode(6),
     seed: 1337,
     sunAz: 315,
     sunEl: 42,
@@ -138,8 +143,14 @@
   }
 
   function updateUI() {
+    const external=$("scene").value==="local" && survey?.sources.local;
+    if(external && !external.values && state.mode<=1)state.mode=2;
+    if(external?.values && state.mode===2 && !external.overlay)state.mode=0;
     document.querySelectorAll(".mode-btn").forEach((b) => {
-      b.classList.toggle("active", Number(b.dataset.mode) === state.mode);
+      b.disabled=!!(external && !external.values && Number(b.dataset.mode)<=1);
+      const selected=Number(b.dataset.mode) === state.mode;
+      b.classList.toggle("active", selected);
+      b.setAttribute("aria-pressed",String(selected));
     });
     document.querySelectorAll(".seed-btn").forEach((b) => {
       b.classList.toggle("active", Number(b.dataset.seed) === state.seed);
@@ -151,6 +162,14 @@
       b.classList.toggle("active", Number(b.dataset.band) === state.satBand);
     });
 
+    const field=fieldActive();
+    $("simulation").hidden=field;
+    $("field").hidden=$("field-footer").hidden=$("export-btn").hidden=!field;
+    $("scene").hidden=state.mode>2;
+    $("bdg-wasm").parentElement.classList.toggle("hidden",field);
+    if(survey && (survey.active!==field || survey.mode!==state.mode || (field && state.mode!==5 && (survey.sources.current===survey.sources.sample)===!!external)))survey.show(field,state.mode);
+    if(field)return;
+    resize();
     const isSun = state.mode <= 3;
     $("grp-az").classList.toggle("hidden", !isSun);
     $("grp-el").classList.toggle("hidden", !isSun);
@@ -184,7 +203,7 @@
   }
 
   function syncWasmAndRender() {
-    if (!wasm) return;
+    if (!wasm || fieldActive()) return;
     wasm.set_sun(state.sunAz, state.sunEl);
     wasm.set_contour_step(state.contourStep);
     wasm.set_show_contours(state.showContours);
@@ -656,7 +675,15 @@
     ctx.fillText(`BARRED SPIRAL · ${starCount} STARS · 8 VORONOI SECTORS · A* H${state.routeFrom}→H${state.routeTo}`, 16, 24);
   }
 
+  let framePending=false;
+  function scheduleFrame(){
+    if(framePending || fieldActive())return;
+    framePending=true;
+    requestAnimationFrame(frame);
+  }
   function frame(ts) {
+    framePending=false;
+    if(fieldActive()){ lastTs=0; return; }
     if (!lastTs) lastTs = ts;
     const dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) * 0.001));
     lastTs = ts;
@@ -689,7 +716,7 @@
 
       $("hud-pill").innerHTML = state.hoverText || `<b>${MODE_META[state.mode].name}</b> · drag to pan/rotate · scroll to zoom`;
     }
-    requestAnimationFrame(frame);
+    scheduleFrame();
   }
 
   function bindEvents() {
@@ -698,9 +725,19 @@
       if (StudioUI.reduced) { state.autoSpin = false; updateUI(); }
     });
 
+    $("scene").onchange=()=>{
+      state.dirty=true;
+      updateUI();
+      if(!fieldActive())scheduleFrame();
+    };
     document.querySelectorAll(".mode-btn").forEach((b) => {
       b.addEventListener("click", () => {
+        if(Number(b.dataset.mode)===2 && $("scene").value==="local" && survey?.sources.local?.values && !survey.sources.local.overlay){
+          survey.sources.open(true);return;
+        }
+        const wasField=fieldActive();
         state.mode = Number(b.dataset.mode);
+        if (wasField && !fieldActive()) scheduleFrame();
         state.panX = 0;
         state.panY = 0;
         state.viewZoom = 1.0;
@@ -726,6 +763,7 @@
     });
 
     $("btn-reset").addEventListener("click", () => {
+      if (fieldActive()) { survey?.reset(); return; }
       Object.assign(state, {
         sunAz: 315, sunEl: 42, contourStep: 0.06, showContours: 1,
         normalStyle: 0, satBand: 0, clon: -40, clat: 24, tilt: 0, yaw: 0,
@@ -881,12 +919,9 @@
     }, { passive: false });
 
     window.addEventListener("keydown", (e) => {
-      if (e.key >= "1" && e.key <= "5") {
-        state.mode = Number(e.key) - 1;
-        state.panX = 0;
-        state.panY = 0;
-        state.dirty = true;
-        updateUI();
+      if (e.metaKey || e.altKey || e.ctrlKey || e.target.matches("input,select,textarea") || document.querySelector("dialog[open]"))return;
+      if (e.key >= "1" && e.key <= "6") {
+        document.querySelector('.mode-btn[data-mode="' + (Number(e.key)-1) + '"]').click();
       } else if (e.key === "r" || e.key === "R") {
         $("btn-reset").click();
       }
@@ -915,32 +950,41 @@
       gridSize = wasm.get_grid_size();
 
       wasm.init_atlas(state.seed);
+      survey=new FieldSurvey(wasm,mod,(scene,mode)=>{
+        $("scene").value=scene;
+        state.mode=mode;
+        state.dirty=true;
+        updateUI();
+      });
+      updateUI();
       syncWasmAndRender();
 
       $("bdg-wasm").textContent = `${(wasmBytes / 1024).toFixed(1)} KB · ${importCount} imports`;
-      $("bdg-wasm").classList.toggle("warn", importCount !== 0 || wasmBytes > 32768);
+      $("bdg-wasm").classList.toggle("warn", importCount !== 0);
       $("bdg-exports").textContent = `${exportCount} exports`;
       $("tel-size").textContent = `${wasmBytes.toLocaleString()} B`;
       $("tel-imps").textContent = String(importCount);
       $("tel-exps").textContent = String(exportCount);
       $("tel-grid").textContent = `${gridSize}×${gridSize}`;
-      requestAnimationFrame(frame);
+      scheduleFrame();
     } catch (err) {
       $("bdg-wasm").textContent = `WASM error: ${err.message}`;
       $("bdg-wasm").classList.remove("ok");
       $("bdg-wasm").classList.add("warn");
+      $("map-notice").textContent="Could not load the map. " + err.message;
+      $("map-notice").hidden=false;
       console.error(err);
     }
   }
 
-  const MAP_MODES = ["topo", "normal", "satellite", "globe", "galaxy"];
+  const MAP_MODES = ["topo", "normal", "satellite", "globe", "galaxy", "lidar"];
   function bmSnapshot() {
     const controls = Array.from(document.querySelectorAll("button, input, select")).map((el, i) => ({
       ref: `@e${i + 1}`,
       id: el.id || null,
       tag: el.tagName.toLowerCase(),
       label: (el.textContent || el.getAttribute("aria-label") || el.id || "").trim().slice(0, 32),
-      value: el.tagName === "INPUT" ? el.value : (el.classList.contains("active") ? 1 : 0),
+      value: el.matches("input,select") ? el.value : (el.classList.contains("active") ? 1 : 0),
       active: el.classList.contains("active"),
     }));
     return {
@@ -950,10 +994,11 @@
       route: MAP_MODES[state.mode] || String(state.mode),
       seed: state.seed,
       wasmLoaded: Boolean(wasm),
+      survey: fieldActive() ? survey?.snapshot() : null,
       telemetry: {
         land: ($("tel-land") && $("tel-land").textContent) || "",
         contours: ($("tel-contours") && $("tel-contours").textContent) || "",
-        tile: ($("tel-zxy") && $("tel-zxy").textContent) || "",
+        tile: fieldActive() ? $("tile-detail").textContent : $("tel-zxy").textContent,
         stars: ($("tel-stars") && $("tel-stars").textContent) || "",
         hops: ($("tel-hops") && $("tel-hops").textContent) || "",
       },
@@ -990,7 +1035,8 @@
       return { ok: true, status: "OK", value: el.value };
     },
     navigate(mode) {
-      const idx = typeof mode === "number" ? mode : MAP_MODES.indexOf(String(mode || "").toLowerCase());
+      const slug=String(mode || "").toLowerCase();
+      const idx = typeof mode === "number" ? mode : ({terrain:0,analysis:1,imagery:2}[slug] ?? MAP_MODES.indexOf(slug));
       const btn = document.querySelector(`.mode-btn[data-mode="${idx >= 0 ? idx : mode}"]`);
       if (!btn) return { ok: false, status: "ERR_BAD_ROUTE" };
       btn.click();
@@ -1004,7 +1050,7 @@
       if (sel === "seed") return { ok: String(state.seed) === String(expected), actual: state.seed, expected };
       const el = bmResolve(sel);
       if (!el) return { ok: false, status: "ERR_NOT_FOUND" };
-      const actual = el.tagName === "INPUT" ? el.value : (el.classList.contains("active") ? 1 : 0);
+      const actual = el.matches("input,select") ? el.value : (el.classList.contains("active") ? 1 : 0);
       return { ok: String(actual) === String(expected), actual, expected };
     },
     mcpTools() {
