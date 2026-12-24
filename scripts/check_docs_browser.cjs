@@ -92,10 +92,23 @@ async function main() {
     await checkGuides(page);
     const { studios, count } = await checkCatalog(page);
     assert.equal(studios.length, cards, "Playground and Storybook studio counts differ");
+    // Probe any early driver before releasing the WASM request. A snapshot
+    // may report that it is still loading, but must not read uninitialized memory.
+    await page.route("**/*.wasm", async route => {
+      try {
+        await page.evaluate(() => { window.__bloodmagic?.snapshot?.(); });
+      } catch (error) {
+        errors.push(page.url() + " " + error.message);
+      } finally {
+        await route.continue();
+      }
+    });
     let workspaces = 0;
     for (const url of new Set(studios)) {
       try {
-        await page.goto(url);
+        const [module] = await Promise.all([page.waitForResponse("**/*.wasm"), page.goto(url)]);
+        assert(module.ok(), module.url());
+        await module.finished();
         if (await page.locator('script[src$="/workspace.js"]').count()) {
           await checkWorkspace(page);
           workspaces++;

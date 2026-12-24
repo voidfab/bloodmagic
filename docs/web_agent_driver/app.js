@@ -264,6 +264,7 @@
     version: "1.0",
     app: "agent_driver_studio",
     snapshot() {
+      if (!wasm) return { ready: false };
       wasm.cmd_snapshot();
       const s = buildSnapshot();
       syncDom();

@@ -216,6 +216,7 @@
     version: "1.0",
     app: "synth_rig_studio",
     snapshot() {
+      if (!wasm) return { ready: false };
       const s = buildSnapshot();
       syncDom();
       return s;
