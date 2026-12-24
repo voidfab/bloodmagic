@@ -68,6 +68,7 @@ Open the [Playground](https://voidfab.github.io/bloodmagic/) or run `python3 -m 
 | **Voice VQE Lab** | `docs/web_voice_vqe/` | `bm_audio_vqe` + `bm_audio_spectral` + `bm_audio_ab_compare` + `bm_audio_capture_ui` | `22.9 KB` | NLMS AEC w/ double-talk freeze, GCC-PHAT DOA, Mel/F0/formant waterfall, MCD/SI-SDR/ABX, routing DAG, latency budget & `window.__bloodmagic` (`0.71 ms` native Metal) |
 | **Motion Comp Studio** | `docs/web_motion_comp/` | `bm_compositor_nodes` + `bm_kinetic_type` + `bm_optical_flow` + `bm_video_scopes` | `27.4 KB` | Node DAG compositor, CbCr chroma key + spill, 6 kinetic type presets, Harris/LK/RANSAC flow, broadcast scopes & `window.__bloodmagic` (`0.79 ms` native Metal) |
 | **CAD NURBS Studio** | `docs/web_cad_nurbs/` | `bm_nurbs_surf` + `bm_vector_path` + `bm_cad_constraints` + `bm_mesh_io` | `23.9 KB` | Bicubic NURBS dome/saddle w/ zebra & Gaussian K, 2D Boolean/offset paths, LM constraint solver, fuzz-safe OBJ/STL/PLY/SVG & `window.__bloodmagic` (`0.62 ms` native Metal) |
+| **GPUI Agent Studio** | `docs/web_gpui_agent/` | `bm_gpui_bridge` + `bm_ui_inspector_mcp` + `bm_dock_layout_v2` + `bm_perf_profiler` | `17.7 KB` | ABI v5 swapchain/rings, semantic tree diff + NDJSON replay, tear-off Dock v2, CPU/GPU flamegraph & `window.__bloodmagic` (`0.83 ms` native Metal) |
 
 ## Repository Layout
 
@@ -251,6 +252,10 @@ bloodmagic/
 | `libs/gpu/bm_vector_path/` | Pure-Blood (`caps: []`) **precision 2D vector path engine**: adaptive cubic flatten, polygon Booleans (U/I/D/X), miter/bevel/round offsets & strokes (`13/13`) | `verify` |
 | `libs/ui/bm_cad_constraints/` | Pure-Blood (`caps: []`) **2D parametric sketch constraint solver**: damped Levenberg-Marquardt over 9 constraint kinds + DOF report (`14/14`) | `verify` |
 | `libs/core/bm_mesh_io/` | Pure-Blood (`caps: []`) **zero-dep 3D/2D geometry interchange codecs**: fuzz-safe OBJ, binary/ASCII STL (overflow guard), PLY, volume/area & XSS-safe SVG (`14/14`) | `verify` |
+| `libs/ffi/bm_gpui_bridge/` | Pure-Blood (`caps: []`) **GPUI ABI v5 interop protocol**: triple-buffer swapchain w/ monotonic fences, SPSC input/command rings, `ThemeSyncPacket` & C11 header (`16/16`, `C11 OK`) | `verify` |
+| `libs/core/bm_ui_inspector_mcp/` | Pure-Blood (`caps: []`) **AI semantic widget-tree differ & MCP**: locator queries, `diff_trees`, NDJSON `ActionScript` replay & tool manifest (`14/14`) | `verify` |
+| `libs/ui/bm_dock_layout_v2/` | Pure-Blood (`caps: []`) **binary split-tree & tabbed leaf workspace**: 5-zone snap hit-test, tear-off/redock floating wins & lossless `DOCKV2 1` codec (`14/14`) | `verify` |
+| `libs/core/bm_perf_profiler/` | Pure-Blood (`caps: []`) **multi-track CPU/GPU flamegraph profiler**: p50/p95/p99 stats, budget audit, regression verdicts & Chrome Trace/CSV export (`14/14`) | `verify` |
 
 #### GPU Compute, Typography, Tactile Controls, Optics, VFX, LIDAR, Physics & Anthology Libraries (`32` Packages)
 

@@ -60,7 +60,10 @@ const StudioAvailability = (() => {
     bm_video_scopes: ["web_motion_comp", 3, "Video scopes"],
     bm_vector_path: ["web_cad_nurbs", 1, "Vector paths"],
     bm_cad_constraints: ["web_cad_nurbs", 2, "Sketch CAD"],
-    bm_mesh_io: ["web_cad_nurbs", 3, "Mesh I/O"]
+    bm_mesh_io: ["web_cad_nurbs", 3, "Mesh I/O"],
+    bm_ui_inspector_mcp: ["web_gpui_agent", 1, "AI inspector"],
+    bm_dock_layout_v2: ["web_gpui_agent", 2, "Dock v2"],
+    bm_perf_profiler: ["web_gpui_agent", 3, "Flamegraph"]
   };
 
   // Only describe a platform requirement when the example really needs it.

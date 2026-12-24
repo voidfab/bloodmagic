@@ -94,6 +94,7 @@
     { slug: "web_form_studio", title: "Form Studio", pkg: "bm_forms", desc: "Validated controls, OKLCH picker and tag combobox." },
     { slug: "web_audio_pro", title: "Audio Pro Studio", pkg: "bm_audio_input", desc: "Inspect waveforms, codecs, loudness and a six-band equalizer." },
     { slug: "web_cad_nurbs", title: "CAD NURBS Studio", pkg: "bm_nurbs_surf", desc: "Inspect surface curvature, combine paths, constrain a sketch and compare mesh formats." },
+    { slug: "web_gpui_agent", title: "GPUI Agent Studio", pkg: "bm_gpui_bridge", desc: "Step the ABI v5 swapchain, diff semantic trees, tear off panes and inspect CPU/GPU flamegraphs." },
     { slug: "web_fluid_sheet", title: "Fluid & Sheet Studio", pkg: "bm_fluid_3d", desc: "PostIndustrial 3D smoke plume, procedural PBR tiles, reactive formula DAG & Thompson NFA regex." },
     { slug: "web_kinetic_board", title: "Kinetic Board", pkg: "bm_splitflap", desc: "144-drum Solari split-flap, VFD and Nixie showcase." },
     { slug: "web_lidar_scan", title: "LIDAR Scan", pkg: "bm_lidar", desc: "Spatial point-cloud and depth scan showcase." },

@@ -919,6 +919,21 @@ step(); toggle_false_color();`
     guarantees: "caps: [] · 0 WASM imports · 39 exports · 0.62 ms Metal",
     code: `// web_cad_nurbs — zero-import NURBS + Booleans + LM CAD + Mesh IO
 set_mode("mesh"); step();`
+  },
+  {
+    id: "gpui_agent",
+    cmdId: 36,
+    name: "GPUI Agent Studio",
+    primitive: "bm_gpui_bridge + bm_ui_inspector_mcp + bm_dock_layout_v2 + bm_perf_profiler",
+    wasmSize: "17.7 KB",
+    wasmBytes: "18,122 B",
+    gpuMs: "0.83 ms",
+    wgslLines: "ABI v5 Swapchain + AI Tree Diff/MCP + Dock v2 + Flamegraph",
+    href: "./web_gpui_agent/",
+    tagline: "Step the ABI v5 swapchain, diff semantic widget trees, tear off panes and inspect CPU/GPU flamegraphs.",
+    guarantees: "caps: [] · 0 WASM imports · 27 exports · 0.83 ms Metal",
+    code: `// web_gpui_agent — zero-import bridge + inspector + dock + flamegraph
+set_mode("bridge"); step();`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
