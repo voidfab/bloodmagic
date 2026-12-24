@@ -1,0 +1,659 @@
+namespace bm_perf_profiler
+
+pub const MAX_STACK_DEPTH: u64 = 64u64
+pub const DEFAULT_MAX_SPANS: u64 = 16384u64
+
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_APOS: u8 = 39u8
+priv const B_PLUS: u8 = 43u8
+priv const B_COMMA: u8 = 44u8
+priv const B_MINUS: u8 = 45u8
+priv const B_EQUALS: u8 = 61u8
+priv const B_AT: u8 = 64u8
+
+@derive(Copy, Eq, Show)
+pub enum TrackKind {
+    CpuMain,
+    CpuAudio,
+    GpuCompute,
+    GpuCompose,
+}
+
+pub fn TrackKind.label(t: TrackKind) -> str {
+    match t {
+        .CpuMain => "cpu_main",
+        .CpuAudio => "cpu_audio",
+        .GpuCompute => "gpu_compute",
+        .GpuCompose => "gpu_compose",
+    }
+}
+
+pub fn TrackKind.tid(t: TrackKind) -> u32 {
+    match t {
+        .CpuMain => 1u32,
+        .CpuAudio => 2u32,
+        .GpuCompute => 3u32,
+        .GpuCompose => 4u32,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProfilerError {
+    UnmatchedEnd,
+    StackOverflow,
+    CapacityExceeded,
+    InvalidDuration,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegressionStatus {
+    Improved,
+    WithinNoise,
+    Regressed,
+}
+
+pub struct ProfileSpan {
+    pub name: str,
+    pub track: TrackKind,
+    pub depth: u32,
+    pub frame_idx: u64,
+    pub start_us: u64,
+    pub end_us: u64,
+    pub dur_us: u64,
+}
+
+pub struct PassStats {
+    pub name: str,
+    pub samples: u64,
+    pub min_us: u64,
+    pub mean_us: f64,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub p99_us: u64,
+    pub max_us: u64,
+}
+
+pub struct BudgetRule {
+    pub name: str,
+    pub max_p95_us: u64,
+    pub max_p99_us: u64,
+}
+
+pub struct BudgetAudit {
+    pub name: str,
+    pub p95_us: u64,
+    pub p99_us: u64,
+    pub p95_ok: bool,
+    pub p99_ok: bool,
+    pub passed: bool,
+}
+
+pub struct RegressionVerdict {
+    pub name: str,
+    pub base_p95_us: u64,
+    pub curr_p95_us: u64,
+    pub delta_pct: f64,
+    pub status: RegressionStatus,
+}
+
+priv struct OpenSpan {
+    token: u64,
+    name: str,
+    track: TrackKind,
+    depth: u32,
+    frame_idx: u64,
+    start_us: u64,
+}
+
+pub struct FrameProfiler {
+    max_spans: u64,
+    next_token: u64,
+    open_stack: Vec<OpenSpan>,
+    completed: Vec<ProfileSpan>,
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn str_lt(a: str, b: str) -> bool {
+    let al = a.len()
+    let bl = b.len()
+    let n = if al < bl { al } else { bl }
+    for i in 0u64..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb {
+            return ab < bb
+        }
+    }
+    al < bl
+}
+
+priv fn sift_down(mut vals: Vec<u64>, root: u64, heap_len: u64) {
+    let curr = root
+    let half = heap_len / 2u64
+    while curr < half {
+        let left = curr * 2u64 + 1u64
+        let right = left + 1u64
+        let best = left
+        if right < heap_len && vals[right] > vals[left] {
+            best = right
+        }
+        if vals[curr] >= vals[best] {
+            break
+        }
+        let tmp = vals[curr]
+        vals[curr] = vals[best]
+        vals[best] = tmp
+        curr = best
+    }
+}
+
+priv fn sort_u64(mut vals: Vec<u64>) {
+    let n = vals.len()
+    if n < 2u64 {
+        return
+    }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down(mut vals, start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = vals[0u64]
+        vals[0u64] = vals[end]
+        vals[end] = tmp
+        sift_down(mut vals, 0u64, end)
+    }
+}
+
+priv fn percentile_sorted(sorted: [u64], pct: u64) -> u64 {
+    let n = sorted.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let q = n / 100u64
+    let r = n % 100u64
+    let rank = q * pct + (r * pct + 99u64) / 100u64
+    let idx = if rank == 0u64 {
+        0u64
+    } else if rank > n {
+        n - 1u64
+    } else {
+        rank - 1u64
+    }
+    sorted[idx]
+}
+
+priv fn sort_names(mut names: Vec<str>) {
+    let n = names.len()
+    if n < 2u64 {
+        return
+    }
+    for i in 1u64..n {
+        let key = names[i].clone()
+        let j = i
+        while j > 0u64 && str_lt(key, names[j - 1u64]) {
+            names[j] = names[j - 1u64].clone()
+            j -= 1u64
+        }
+        names[j] = key
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn is_formula_lead(b: u8) -> bool {
+    b == B_EQUALS || b == B_PLUS || b == B_MINUS || b == B_AT || b == B_TAB || b == B_CR
+}
+
+priv fn needs_csv_prefix(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    if is_formula_lead(s.byte(0u64)) {
+        return true
+    }
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b != B_SPACE {
+            return b == B_EQUALS || b == B_PLUS || b == B_MINUS || b == B_AT
+        }
+    }
+    false
+}
+
+priv fn needs_csv_quote(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_COMMA || b == B_QUOTE || b == B_LF || b == B_CR {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_csv_safe_field(mut out: std.bytes.Bytes, s: str) {
+    let prefix = needs_csv_prefix(s)
+    let quoted = needs_csv_quote(s)
+    if quoted {
+        out.push_byte(B_QUOTE)
+    }
+    if prefix {
+        out.push_byte(B_APOS)
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_byte(B_QUOTE)
+            out.push_byte(B_QUOTE)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    if quoted {
+        out.push_byte(B_QUOTE)
+    }
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0f64 { -x } else { x }
+}
+
+priv fn has_capacity(p: FrameProfiler) -> bool {
+    let open_n = p.open_stack.len()
+    if open_n >= p.max_spans {
+        return false
+    }
+    p.completed.len() < p.max_spans - open_n
+}
+
+priv fn remove_open_span(mut stack: Vec<OpenSpan>, idx: u64) -> Vec<OpenSpan> {
+    let out = Vec.new<OpenSpan>()
+    for i in 0u64..stack.len() {
+        if i != idx {
+            let item = stack[i]
+            out.push(OpenSpan {
+                token: item.token,
+                name: item.name.clone(),
+                track: item.track,
+                depth: item.depth,
+                frame_idx: item.frame_idx,
+                start_us: item.start_us,
+            })
+        }
+    }
+    move out
+}
+
+pub fn FrameProfiler.new(max_spans: u64) -> FrameProfiler {
+    FrameProfiler {
+        max_spans: max_spans,
+        next_token: 1u64,
+        open_stack: Vec.new<OpenSpan>(),
+        completed: Vec.new<ProfileSpan>(),
+    }
+}
+
+pub fn FrameProfiler.begin_span(
+    mut p: FrameProfiler,
+    name: str,
+    track: TrackKind,
+    frame_idx: u64,
+    start_us: u64,
+) -> Result<u64, ProfilerError> {
+    let depth = 0u64
+    for i in 0u64..p.open_stack.len() {
+        if p.open_stack[i].track == track {
+            depth += 1u64
+        }
+    }
+    if depth >= MAX_STACK_DEPTH {
+        return .Err(ProfilerError.StackOverflow)
+    }
+    if !has_capacity(p) {
+        return .Err(ProfilerError.CapacityExceeded)
+    }
+    let token = if p.next_token == 0u64 { 1u64 } else { p.next_token }
+    p.next_token = token.wrapping_add(1u64)
+    p.open_stack.push(OpenSpan {
+        token: token,
+        name: name.clone(),
+        track: track,
+        depth: depth.to_u32(),
+        frame_idx: frame_idx,
+        start_us: start_us,
+    })
+    .Ok(token)
+}
+
+pub fn FrameProfiler.end_span(
+    mut p: FrameProfiler,
+    token: u64,
+    end_us: u64,
+) -> Result<u64, ProfilerError> {
+    let found: Option<u64> = for i in 0u64..p.open_stack.len() {
+        if p.open_stack[i].token == token {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let idx = match found {
+        .Some(i) => i,
+        .None => return .Err(ProfilerError.UnmatchedEnd),
+    }
+    let track = p.open_stack[idx].track
+    let has_nested_open = for i in (idx + 1u64)..p.open_stack.len() {
+        if p.open_stack[i].track == track {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_nested_open {
+        return .Err(ProfilerError.UnmatchedEnd)
+    }
+    let start_us = p.open_stack[idx].start_us
+    if end_us < start_us {
+        return .Err(ProfilerError.InvalidDuration)
+    }
+    let dur_us = end_us - start_us
+    let span = ProfileSpan {
+        name: p.open_stack[idx].name.clone(),
+        track: track,
+        depth: p.open_stack[idx].depth,
+        frame_idx: p.open_stack[idx].frame_idx,
+        start_us: start_us,
+        end_us: end_us,
+        dur_us: dur_us,
+    }
+    p.open_stack = remove_open_span(mut p.open_stack, idx)
+    p.completed.push(span)
+    .Ok(dur_us)
+}
+
+pub fn FrameProfiler.record_complete_span(
+    mut p: FrameProfiler,
+    name: str,
+    track: TrackKind,
+    depth: u32,
+    frame_idx: u64,
+    start_us: u64,
+    end_us: u64,
+) -> Result<u64, ProfilerError> {
+    if depth.to_u64() >= MAX_STACK_DEPTH {
+        return .Err(ProfilerError.StackOverflow)
+    }
+    if !has_capacity(p) {
+        return .Err(ProfilerError.CapacityExceeded)
+    }
+    if end_us < start_us {
+        return .Err(ProfilerError.InvalidDuration)
+    }
+    let dur_us = end_us - start_us
+    p.completed.push(ProfileSpan {
+        name: name.clone(),
+        track: track,
+        depth: depth,
+        frame_idx: frame_idx,
+        start_us: start_us,
+        end_us: end_us,
+        dur_us: dur_us,
+    })
+    .Ok(dur_us)
+}
+
+pub fn FrameProfiler.open_span_count(p: FrameProfiler) -> u64 {
+    p.open_stack.len()
+}
+
+pub fn FrameProfiler.spans(p: FrameProfiler) -> Vec<ProfileSpan> {
+    let out = Vec.new<ProfileSpan>()
+    for i in 0u64..p.completed.len() {
+        let s = p.completed[i]
+        out.push(ProfileSpan {
+            name: s.name.clone(),
+            track: s.track,
+            depth: s.depth,
+            frame_idx: s.frame_idx,
+            start_us: s.start_us,
+            end_us: s.end_us,
+            dur_us: s.dur_us,
+        })
+    }
+    move out
+}
+
+pub fn FrameProfiler.frame_total_us(p: FrameProfiler, frame_idx: u64) -> u64 {
+    let seen = false
+    let min_start = 0u64
+    let max_end = 0u64
+    for i in 0u64..p.completed.len() {
+        let s = p.completed[i]
+        if s.frame_idx == frame_idx {
+            if !seen {
+                min_start = s.start_us
+                max_end = s.end_us
+                seen = true
+            } else {
+                if s.start_us < min_start {
+                    min_start = s.start_us
+                }
+                if s.end_us > max_end {
+                    max_end = s.end_us
+                }
+            }
+        }
+    }
+    if !seen || max_end < min_start {
+        0u64
+    } else {
+        max_end - min_start
+    }
+}
+
+pub fn FrameProfiler.compute_pass_stats(p: FrameProfiler, name: str) -> Option<PassStats> {
+    let durs = Vec.new<u64>()
+    let sum = 0.0f64
+    for i in 0u64..p.completed.len() {
+        let s = p.completed[i]
+        if s.name == name {
+            durs.push(s.dur_us)
+            sum = sum + s.dur_us.to_f64()
+        }
+    }
+    let n = durs.len()
+    if n == 0u64 {
+        return .None
+    }
+    sort_u64(mut durs)
+    let view = durs.view_of()
+    .Some(PassStats {
+        name: name.clone(),
+        samples: n,
+        min_us: view[0u64],
+        mean_us: sum / n.to_f64(),
+        p50_us: percentile_sorted(view, 50u64),
+        p95_us: percentile_sorted(view, 95u64),
+        p99_us: percentile_sorted(view, 99u64),
+        max_us: view[n - 1u64],
+    })
+}
+
+pub fn FrameProfiler.all_pass_stats(p: FrameProfiler) -> Vec<PassStats> {
+    let names = Vec.new<str>()
+    for i in 0u64..p.completed.len() {
+        let nm = p.completed[i].name
+        let exists = for j in 0u64..names.len() {
+            if names[j] == nm {
+                break true
+            }
+        } else {
+            false
+        }
+        if !exists {
+            names.push(nm.clone())
+        }
+    }
+    sort_names(mut names)
+    let out = Vec.new<PassStats>()
+    for i in 0u64..names.len() {
+        match p.compute_pass_stats(names[i]) {
+            .Some(st) => out.push(st),
+            .None => {},
+        }
+    }
+    move out
+}
+
+pub fn FrameProfiler.audit_budgets(p: FrameProfiler, rules: Vec<BudgetRule>) -> Vec<BudgetAudit> {
+    let out = Vec.new<BudgetAudit>()
+    for i in 0u64..rules.len() {
+        let rule = rules[i]
+        match p.compute_pass_stats(rule.name) {
+            .Some(st) => {
+                let p95_ok = st.p95_us <= rule.max_p95_us
+                let p99_ok = st.p99_us <= rule.max_p99_us
+                out.push(BudgetAudit {
+                    name: rule.name.clone(),
+                    p95_us: st.p95_us,
+                    p99_us: st.p99_us,
+                    p95_ok: p95_ok,
+                    p99_ok: p99_ok,
+                    passed: p95_ok && p99_ok,
+                })
+            },
+            .None => {
+                out.push(BudgetAudit {
+                    name: rule.name.clone(),
+                    p95_us: 0u64,
+                    p99_us: 0u64,
+                    p95_ok: false,
+                    p99_ok: false,
+                    passed: false,
+                })
+            },
+        }
+    }
+    move out
+}
+
+pub fn FrameProfiler.compare_baseline(
+    p: FrameProfiler,
+    baseline_stats: Vec<PassStats>,
+    regress_pct_thresh: f64,
+    noise_floor_us: u64,
+) -> Vec<RegressionVerdict> {
+    let thresh = if std.f64.is_finite(regress_pct_thresh) {
+        abs_f64(regress_pct_thresh)
+    } else {
+        0.0f64
+    }
+    let out = Vec.new<RegressionVerdict>()
+    for i in 0u64..baseline_stats.len() {
+        let base = baseline_stats[i]
+        let curr_opt = p.compute_pass_stats(base.name)
+        match curr_opt {
+            .Some(curr) => {
+                let abs_delta = if curr.p95_us >= base.p95_us {
+                    curr.p95_us - base.p95_us
+                } else {
+                    base.p95_us - curr.p95_us
+                }
+                let delta_pct = if base.p95_us == 0u64 {
+                    if curr.p95_us == 0u64 { 0.0f64 } else { 100.0f64 }
+                } else {
+                    ((curr.p95_us.to_f64() - base.p95_us.to_f64()) / base.p95_us.to_f64()) * 100.0f64
+                }
+                let status = if abs_delta <= noise_floor_us {
+                    RegressionStatus.WithinNoise
+                } else if delta_pct >= thresh {
+                    RegressionStatus.Regressed
+                } else if delta_pct <= -thresh {
+                    RegressionStatus.Improved
+                } else {
+                    RegressionStatus.WithinNoise
+                }
+                out.push(RegressionVerdict {
+                    name: base.name.clone(),
+                    base_p95_us: base.p95_us,
+                    curr_p95_us: curr.p95_us,
+                    delta_pct: delta_pct,
+                    status: status,
+                })
+            },
+            .None => {},
+        }
+    }
+    move out
+}
+
+pub fn FrameProfiler.export_chrome_trace_json(p: FrameProfiler) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + p.completed.len() * 128u64)
+    out.push_str("{\"traceEvents\":[")
+    for i in 0u64..p.completed.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        let s = p.completed[i]
+        out.push_str("{\"name\":")
+        push_json_str(mut out, s.name)
+        out.push_str(",\"cat\":")
+        push_json_str(mut out, s.track.label())
+        out.push_str(",\"ph\":\"X\",\"ts\":")
+        out.push_u64(s.start_us)
+        out.push_str(",\"dur\":")
+        out.push_u64(s.dur_us)
+        out.push_str(",\"pid\":1,\"tid\":")
+        out.push_u64(s.track.tid().to_u64())
+        out.push_str(",\"args\":{\"frame\":")
+        out.push_u64(s.frame_idx)
+        out.push_str(",\"depth\":")
+        out.push_u64(s.depth.to_u64())
+        out.push_str("}}")
+    }
+    out.push_str("]}")
+    bytes_to_str(out)
+}
+
+pub fn FrameProfiler.export_csv(p: FrameProfiler) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + p.completed.len() * 80u64)
+    out.push_str("name,track,depth,frame_idx,start_us,end_us,dur_us\n")
+    for i in 0u64..p.completed.len() {
+        let s = p.completed[i]
+        push_csv_safe_field(mut out, s.name)
+        out.push_byte(B_COMMA)
+        out.push_str(s.track.label())
+        out.push_byte(B_COMMA)
+        out.push_u64(s.depth.to_u64())
+        out.push_byte(B_COMMA)
+        out.push_u64(s.frame_idx)
+        out.push_byte(B_COMMA)
+        out.push_u64(s.start_us)
+        out.push_byte(B_COMMA)
+        out.push_u64(s.end_us)
+        out.push_byte(B_COMMA)
+        out.push_u64(s.dur_us)
+        out.push_byte(B_LF)
+    }
+    bytes_to_str(out)
+}
