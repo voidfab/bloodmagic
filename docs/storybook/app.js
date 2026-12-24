@@ -77,6 +77,7 @@
 
   const ALL_STUDIOS = [
     { slug: "web_agent_driver", title: "Agent Driver Studio", pkg: "bm_ui_driver", desc: "AI-native @eN control console, NDJSON protocol, MCP tools and a live component inspector." },
+    { slug: "web_ai_sandbox", title: "AI Sandbox Studio", pkg: "bm_tensor_ops", desc: "F32/int8 tensor ops & RoPE, lossless byte-level BPE, IVF-Flat vector ANN & fuel-bounded BXVM v1 bytecode VM." },
     { slug: "web_atmos_cmd", title: "Atmos & Cmd Studio", pkg: "bm_sky_atmos", desc: "Rayleigh/Mie sky, 3D OBB decals, fuzzy command palette & branching undo DAG." },
     { slug: "web_avatar_voxel", title: "Avatar & Voxel GI Studio", pkg: "bm_voxel_gi", desc: "3D DDA voxel room, gaze/viseme avatar, shader graph sphere & window.__bloodmagic." },
     { slug: "web_canvas_pro", title: "Canvas Pro", pkg: "bm_canvas_pro", desc: "Infinite pan/zoom spatial canvas with SIMD frustum culling." },

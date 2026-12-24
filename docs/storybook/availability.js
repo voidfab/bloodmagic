@@ -79,7 +79,10 @@ const StudioAvailability = (() => {
     bm_net_sim: ["web_net_proto", 3, "Net simulator"],
     bm_quic_frame: ["web_transport_raft", 1, "QUIC framing"],
     bm_tls_record: ["web_transport_raft", 2, "TLS 1.3 framing"],
-    bm_sdp_rtp: ["web_transport_raft", 3, "SDP & RTP/RTCP"]
+    bm_sdp_rtp: ["web_transport_raft", 3, "SDP & RTP/RTCP"],
+    bm_bpe_token: ["web_ai_sandbox", 1, "BPE tokenizer"],
+    bm_vector_ann: ["web_ai_sandbox", 2, "Vector ANN"],
+    bm_expr_vm: ["web_ai_sandbox", 3, "Expr VM"]
   };
 
   // Only describe a platform requirement when the example really needs it.

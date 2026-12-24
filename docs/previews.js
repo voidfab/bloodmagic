@@ -586,6 +586,31 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
     }
     path(jt, ok, 1.8);
     label("SEQ WRAP · SSRC", 224, 154, muted, 9);
+  } else if (id === "ai_sandbox") {
+    pane(6, 8, 198, 76, "TENSOR / ROPE");
+    for (let r=0; r<4; r++) for (let c=0; c<8; c++) {
+      const v = Math.sin(t + r*0.8 + c*0.5);
+      rect(16+c*22, 32+r*11, 18, 8, v > 0.2 ? accent : (v < -0.2 ? accent2 : ok));
+    }
+    pane(6, 92, 198, 74, "BPE / EXPR VM");
+    for (const [i,[x,w,ink]] of [[16,42,accent],[62,56,ok],[122,36,accent2],[162,32,muted]].entries()) {
+      rect(x, 118, w, 14, bg, ink);
+      label(i===0 ? "BOS" : (i===1 ? "tok" : (i===2 ? "xF0" : "EOS")), x+6, 125, ink, 9);
+    }
+    rect(16, 140, 178, 10, bg);
+    rect(16, 140, 122, 10, ok);
+    label("BXVM · FUEL OK", 22, 158, muted, 9);
+    pane(212, 8, 182, 158, "IVF-FLAT ANN");
+    const cpts = [[256,56,accent],[342,58,accent2],[260,124,ok],[344,126,muted]];
+    path([[302,90],[256,56]], accent, 1.6);
+    path([[302,90],[342,58]], accent2, 1.6);
+    for (const [cx,cy,ink] of cpts) {
+      rect(cx-5, cy-5, 10, 10, bg, ink);
+      rect(cx-16, cy-12, 4, 4, ink);
+      rect(cx+12, cy+8, 4, 4, ink);
+    }
+    rect(298, 86, 8, 8, accent);
+    label("RECALL@5 · 100%", 224, 154, muted, 9);
   } else if (id === "cad_nurbs") {
     grid();
     const project = (u,v) => {

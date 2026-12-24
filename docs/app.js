@@ -1011,6 +1011,21 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 46 exports · 0.79 ms Metal",
     code: `// web_transport_raft — zero-import Raft + QUIC + TLS + RTP
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "ai_sandbox",
+    cmdId: 42,
+    name: "AI Sandbox Studio",
+    primitive: "bm_tensor_ops + bm_bpe_token + bm_vector_ann + bm_expr_vm",
+    wasmSize: "27.8 KB",
+    wasmBytes: "28,417 B",
+    gpuMs: "0.82 ms",
+    wgslLines: "Tensor/RoPE + BPE + IVF-Flat ANN + BXVM v1",
+    href: "./web_ai_sandbox/",
+    tagline: "F32/int8 tensor ops & RoPE, lossless byte-level BPE w/ UTF-8 & CRC32C, IVF-Flat vector ANN w/ recall@5, and fuel-bounded BXVM v1 bytecode VM.",
+    guarantees: "caps: [] · 0 WASM imports · 42 exports · 0.82 ms Metal",
+    code: `// web_ai_sandbox — zero-import Tensor + BPE + ANN + VM
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

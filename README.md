@@ -74,6 +74,7 @@ Open the [Playground](https://voidfab.github.io/bloodmagic/) or run `python3 -m 
 | **Vault CAS Studio** | `docs/web_vault_cas/` | `bm_crypto_hash` + `bm_compress_lz` + `bm_merkle_cas` + `bm_patch_diff` | `23.9 KB` | SHA-256/BLAKE2s/HKDF ladder, LZ4F/Delta/Huffman codecs w/ entropy, domain-separated Merkle CAS proofs & GC, BPD1 delta & 3-way merge & `window.__bloodmagic` (`0.81 ms` native Metal) |
 | **Net Proto Studio** | `docs/web_net_proto/` | `bm_http_codec` + `bm_dns_wire` + `bm_pcap_inspect` + `bm_net_sim` | `25.6 KB` | HTTP/1.1 & RFC 6455 WS framing w/ smuggling guards, DNS/mDNS compression DoS guards, PCAP/BPF-lite flows, 3-hop AIMD/Gilbert-Elliott net sim & `window.__bloodmagic` (`0.78 ms` native Metal) |
 | **Transport Raft Studio** | `docs/web_transport_raft/` | `bm_raft_core` + `bm_quic_frame` + `bm_tls_record` + `bm_sdp_rtp` | `24.8 KB` | 5-node Raft consensus w/ split-brain safety, RFC 9000 QUIC varint/frame codec, TLS 1.3 wire framing (not crypto), SDP/RTP/RTCP jitter & `window.__bloodmagic` (`0.79 ms` native Metal) |
+| **AI Sandbox Studio** | `docs/web_ai_sandbox/` | `bm_tensor_ops` + `bm_bpe_token` + `bm_vector_ann` + `bm_expr_vm` | `27.8 KB` | F32/int8 tensor ops & RoPE, lossless byte-level BPE w/ UTF-8 & CRC32C, IVF-Flat vector ANN w/ recall@5, fuel-bounded BXVM v1 bytecode VM & `window.__bloodmagic` (`0.82 ms` native Metal) |
 
 ## Repository Layout
 
