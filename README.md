@@ -47,7 +47,8 @@ bloodmagic/
 │   ├── audio/          4 real-time DSP & sound crates (bm_audio, bm_sound, bm_drone, bm_voice_fx)
 │   ├── instruments/   15 tactile hardware & anthology crates (bm_splitflap, bm_patchbay, bm_lidar, bm_controls, bm_terminal, ...)
 │   ├── magic/          5 kinetic Magic Page crates (bm_magic_motion, bm_magic_instruments, bm_magic_looks, bm_magic_map, bm_magic_world)
-│   └── maps/           3 vast multi-domain map crates (bm_map_tiles, bm_map_topo, bm_map_galaxy)
+│   ├── maps/           3 vast multi-domain map crates (bm_map_tiles, bm_map_topo, bm_map_galaxy)
+│   └── cinema/         3 programmatic video, motion-design & 3D cinema crates (bm_cinema_core, bm_motion_script, bm_scene_dsl)
 ├── tools/             bm_cli_scaffold starter generator CLI
 ├── examples/          45 flagship Blood apps + gpui_host_demo (Rust/GPUI)
 ├── rust/              bloodmagic-gpui safe Rust & GPUI integration crate
@@ -129,6 +130,9 @@ bloodmagic/
 | `libs/maps/bm_map_tiles/` | Pure-Blood (`caps: []`) **PMTiles v3 Hilbert-curve tile index & header codec**: `z in 0..=26`, 127B header/directory codec, 4 cartographic projections (`WebMercator`, `Equirectangular`, `AzimuthalEquidistant`, `OrthographicGlobe`), quadtree LOD culling & byte-budgeted `gpu.LruIndex` `TileCache` (`9/9`) | `gpu`, `math`, `verify` |
 | `libs/maps/bm_map_topo/` | Pure-Blood (`caps: []`) **topographic, normal-map & multispectral satellite engine**: `TopoField` regional/island/planetary DEM, Horn 3×3 normals + tangent-space RGB, Sobel slope/aspect, Laplacian AO, single & Swiss hillshade, Oklab hypsometric ramps, marching-squares contours, 6 `CompositeMode`s & `MSL_MAP_TOPO_LIB` (`7/7`) | `noise`, `color`, `math`, `verify` |
 | `libs/maps/bm_map_galaxy/` | Pure-Blood (`caps: []`) **100K-star SoA+SIMD spiral galaxy & hyperlane engine**: `@derive(Copy, std.SoA)` barred 4-arm spiral catalog, `SpectralClass`/blackbody, nebulae/dust, `std.simd.f32x4` projection, Voronoi `SectorMap`, `graph.DiGraph` A* `HyperlaneNetwork`, star systems & `MSL_MAP_GALAXY_LIB` (`9/9`) | `graph`, `color`, `math`, `noise`, `verify` |
+| `libs/cinema/bm_cinema_core/` | Pure-Blood (`caps: []`) **deterministic frame-exact video timeline engine**: rational `FrameRate` (`23.976`–`120` fps), `Timecode` round-trip, multi-track `Composition` w/ speed ramps & transitions, `BeatGrid` onset envelope, linear `RenderSessionGuard` & SRT/WebVTT export (`8/8`) | `timeline`, `motion`, `verify` |
+| `libs/cinema/bm_motion_script/` | Pure-Blood (`caps: []`) **agent-writable shot-choreography & motion-design TOML DSL**: `CameraMove` rigs, `TitleCard`/`LowerThird`/`CalloutSpec`, pre-render `validate_script` diagnostics (safe-area, WCAG contrast, cadence, cues) & deterministic `eval_script_frame` (`8/8`, `173.8 ns`) | `toml`, `motion`, `math`, `color`, `verify` |
+| `libs/cinema/bm_scene_dsl/` | Pure-Blood (`caps: []`) **agentic procedural 3D modeling, lighting & shot self-check DSL**: 7 indexed `MeshSoA` primitives, TRS scene graph, PBR `MaterialSpec`, 3-point `LightRig`, `CameraRig`, `audit_scene_frame` & `MSL_CINEMA_3D_LIB` (`7/7`) | `math`, `color`, `toml`, `verify` |
 
 #### GPU Compute, Typography, Tactile Controls, Optics, VFX, LIDAR, Physics & Anthology Libraries (`32` Packages)
 
