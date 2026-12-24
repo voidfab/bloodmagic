@@ -1,0 +1,545 @@
+namespace bm_binary_pack
+
+pub const TLV_MAGIC: u32 = 0x424d504bu32
+pub const TLV_VERSION_V1: u8 = 1u8
+pub const TLV_HEADER_SIZE: u64 = 12u64
+pub const TLV_TRAILER_SIZE: u64 = 4u64
+pub const TLV_OVERHEAD_SIZE: u64 = 16u64
+pub const DEFAULT_MAX_BYTES: u64 = 16777216u64
+pub const DEFAULT_MAX_DEPTH: u64 = 64u64
+pub const MAX_VARINT_BYTES: u64 = 10u64
+priv const CRC32C_POLY: u64 = 0x82f63b78u64
+priv const U32_MASK: u64 = 0xffffffffu64
+priv const MAX_U32_U64: u64 = 0xffffffffu64
+
+@derive(Copy)
+pub enum CodecError {
+    UnexpectedEof,
+    VarintOverflow,
+    MaxAllocExceeded,
+    MaxDepthExceeded,
+    InvalidUtf8,
+    InvalidMagic,
+    InvalidFlags,
+    ChecksumMismatch,
+    TrailingBytes,
+}
+
+@derive(Copy)
+pub struct VarintDecoded {
+    pub value: u64,
+    pub next_offset: u64,
+}
+
+@derive(Copy)
+pub struct SignedVarintDecoded {
+    pub value: i64,
+    pub next_offset: u64,
+}
+
+pub struct TlvFrame {
+    pub tag: u16,
+    pub version: u8,
+    pub flags: u8,
+    pub payload: std.bytes.Bytes,
+}
+
+pub struct BinWriter {
+    pub buf: std.bytes.Bytes,
+    pub max_bytes: u64,
+    pub depth: u64,
+    pub max_depth: u64,
+}
+
+pub struct BinReader {
+    pub buf: std.bytes.Bytes,
+    pub pos: u64,
+    pub max_alloc: u64,
+    pub depth: u64,
+    pub max_depth: u64,
+}
+
+pub fn bytes_eq(a: std.bytes.Bytes, b: std.bytes.Bytes) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0u64..n {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn clone_bytes_range(src: std.bytes.Bytes, start: u64, len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        out.push_byte(src.byte(start + i))
+    }
+    move out
+}
+
+pub fn crc32c_slice(bytes: std.bytes.Bytes, start: u64, end: u64) -> u32 {
+    let n = bytes.len()
+    let hi = if end <= n { end } else { n }
+    let lo = if start <= hi { start } else { hi }
+    let crc = U32_MASK
+    let i = lo
+    while i < hi {
+        crc = (crc ^ bytes.byte(i).to_u64()) & U32_MASK
+        for _bit in 0u64..8u64 {
+            let mask = 0u64.wrapping_sub(crc & 1u64) & U32_MASK
+            crc = ((crc >> 1u64) ^ (CRC32C_POLY & mask)) & U32_MASK
+        }
+        i += 1u64
+    }
+    ((crc ^ U32_MASK) & U32_MASK).to_u32()
+}
+
+pub fn crc32c(bytes: std.bytes.Bytes) -> u32 {
+    crc32c_slice(bytes, 0u64, bytes.len())
+}
+
+pub fn zigzag_encode(value: i64) -> u64 {
+    if value >= 0i64 {
+        value.to_u64() << 1u64
+    } else {
+        let mag = (-(value + 1i64)).to_u64()
+        (mag << 1u64) | 1u64
+    }
+}
+
+pub fn zigzag_decode(value: u64) -> i64 {
+    let half = (value >> 1u64).to_i64()
+    if (value & 1u64) == 0u64 {
+        half
+    } else {
+        (-half) - 1i64
+    }
+}
+
+priv fn push_uleb128_into(mut out: std.bytes.Bytes, value_in: u64) {
+    let v = value_in
+    while true {
+        let low = (v & 0x7fu64).to_u8()
+        let rest = v >> 7u64
+        if rest == 0u64 {
+            out.push_byte(low)
+            break
+        }
+        out.push_byte(low | 0x80u8)
+        v = rest
+    }
+}
+
+pub fn encode_uleb128(value: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(MAX_VARINT_BYTES)
+    push_uleb128_into(mut out, value)
+    move out
+}
+
+pub fn decode_uleb128(bytes: std.bytes.Bytes, offset: u64) -> Result<VarintDecoded, CodecError> {
+    let n = bytes.len()
+    if offset >= n {
+        return .Err(.UnexpectedEof)
+    }
+    let acc = 0u64
+    let shift = 0u64
+    let idx = offset
+    for _step in 0u64..MAX_VARINT_BYTES {
+        if idx >= n {
+            return .Err(.UnexpectedEof)
+        }
+        let b = bytes.byte(idx)
+        idx += 1u64
+        let payload = (b & 0x7fu8).to_u64()
+        if shift == 63u64 && payload > 1u64 {
+            return .Err(.VarintOverflow)
+        }
+        acc = acc | (payload << shift)
+        if (b & 0x80u8) == 0u8 {
+            return .Ok(VarintDecoded { value: acc, next_offset: idx })
+        }
+        if shift == 63u64 {
+            return .Err(.VarintOverflow)
+        }
+        shift += 7u64
+    }
+    .Err(.VarintOverflow)
+}
+
+pub fn encode_sleb128(value: i64) -> std.bytes.Bytes {
+    encode_uleb128(zigzag_encode(value))
+}
+
+pub fn decode_sleb128(bytes: std.bytes.Bytes, offset: u64) -> Result<SignedVarintDecoded, CodecError> {
+    let dec = decode_uleb128(bytes, offset)?
+    .Ok(SignedVarintDecoded {
+        value: zigzag_decode(dec.value),
+        next_offset: dec.next_offset,
+    })
+}
+
+priv fn push_u16_le_into(mut out: std.bytes.Bytes, value: u16) {
+    let v = value.to_u64()
+    out.push_byte((v & 0xffu64).to_u8())
+    out.push_byte(((v >> 8u64) & 0xffu64).to_u8())
+}
+
+priv fn push_u32_le_into(mut out: std.bytes.Bytes, value: u32) {
+    let v = value.to_u64()
+    out.push_byte((v & 0xffu64).to_u8())
+    out.push_byte(((v >> 8u64) & 0xffu64).to_u8())
+    out.push_byte(((v >> 16u64) & 0xffu64).to_u8())
+    out.push_byte(((v >> 24u64) & 0xffu64).to_u8())
+}
+
+priv fn push_u64_le_into(mut out: std.bytes.Bytes, value: u64) {
+    for i in 0u64..8u64 {
+        out.push_byte(((value >> (i * 8u64)) & 0xffu64).to_u8())
+    }
+}
+
+priv fn read_u16_le_at(bytes: std.bytes.Bytes, offset: u64) -> u16 {
+    let b0 = bytes.byte(offset).to_u64()
+    let b1 = bytes.byte(offset + 1u64).to_u64()
+    (b0 | (b1 << 8u64)).to_u16()
+}
+
+priv fn read_u32_le_at(bytes: std.bytes.Bytes, offset: u64) -> u32 {
+    let b0 = bytes.byte(offset).to_u64()
+    let b1 = bytes.byte(offset + 1u64).to_u64()
+    let b2 = bytes.byte(offset + 2u64).to_u64()
+    let b3 = bytes.byte(offset + 3u64).to_u64()
+    (b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)).to_u32()
+}
+
+priv fn read_u64_le_at(bytes: std.bytes.Bytes, offset: u64) -> u64 {
+    let acc = 0u64
+    for i in 0u64..8u64 {
+        acc = acc | (bytes.byte(offset + i).to_u64() << (i * 8u64))
+    }
+    acc
+}
+
+pub fn BinWriter.new() -> BinWriter {
+    BinWriter.with_limits(64u64, DEFAULT_MAX_BYTES, DEFAULT_MAX_DEPTH)
+}
+
+pub fn BinWriter.with_limits(capacity: u64, max_bytes: u64, max_depth: u64) -> BinWriter {
+    let cap = if capacity <= max_bytes { capacity } else { max_bytes }
+    BinWriter {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        max_bytes: max_bytes,
+        depth: 0u64,
+        max_depth: max_depth,
+    }
+}
+
+pub fn BinWriter.len(w: BinWriter) -> u64 {
+    w.buf.len()
+}
+
+pub fn BinWriter.is_empty(w: BinWriter) -> bool {
+    w.buf.len() == 0u64
+}
+
+pub fn BinWriter.to_bytes(w: BinWriter) -> std.bytes.Bytes {
+    clone_bytes_range(w.buf, 0u64, w.buf.len())
+}
+
+pub fn BinWriter.enter_depth(mut w: BinWriter) -> Result<(), CodecError> {
+    if w.depth >= w.max_depth {
+        return .Err(.MaxDepthExceeded)
+    }
+    w.depth += 1u64
+    .Ok(())
+}
+
+pub fn BinWriter.exit_depth(mut w: BinWriter) {
+    if w.depth > 0u64 {
+        w.depth -= 1u64
+    }
+}
+
+priv fn ensure_write_space(w: BinWriter, add: u64) -> Result<(), CodecError> {
+    if add > w.max_bytes || w.buf.len() > w.max_bytes - add {
+        return .Err(.MaxAllocExceeded)
+    }
+    .Ok(())
+}
+
+pub fn BinWriter.write_u8(mut w: BinWriter, value: u8) -> Result<(), CodecError> {
+    ensure_write_space(w, 1u64)?
+    w.buf.push_byte(value)
+    .Ok(())
+}
+
+pub fn BinWriter.write_u16_le(mut w: BinWriter, value: u16) -> Result<(), CodecError> {
+    ensure_write_space(w, 2u64)?
+    push_u16_le_into(mut w.buf, value)
+    .Ok(())
+}
+
+pub fn BinWriter.write_u32_le(mut w: BinWriter, value: u32) -> Result<(), CodecError> {
+    ensure_write_space(w, 4u64)?
+    push_u32_le_into(mut w.buf, value)
+    .Ok(())
+}
+
+pub fn BinWriter.write_u64_le(mut w: BinWriter, value: u64) -> Result<(), CodecError> {
+    ensure_write_space(w, 8u64)?
+    push_u64_le_into(mut w.buf, value)
+    .Ok(())
+}
+
+pub fn BinWriter.write_f32_le(mut w: BinWriter, value: f32) -> Result<(), CodecError> {
+    w.write_u32_le(value.to_bits())
+}
+
+pub fn BinWriter.write_f64_le(mut w: BinWriter, value: f64) -> Result<(), CodecError> {
+    w.write_u64_le(value.to_bits())
+}
+
+pub fn BinWriter.write_uleb128(mut w: BinWriter, value: u64) -> Result<(), CodecError> {
+    let encoded = encode_uleb128(value)
+    ensure_write_space(w, encoded.len())?
+    for i in 0u64..encoded.len() {
+        w.buf.push_byte(encoded.byte(i))
+    }
+    .Ok(())
+}
+
+pub fn BinWriter.write_sleb128(mut w: BinWriter, value: i64) -> Result<(), CodecError> {
+    w.write_uleb128(zigzag_encode(value))
+}
+
+pub fn BinWriter.write_raw_bytes(mut w: BinWriter, data: std.bytes.Bytes) -> Result<(), CodecError> {
+    let n = data.len()
+    ensure_write_space(w, n)?
+    for i in 0u64..n {
+        w.buf.push_byte(data.byte(i))
+    }
+    .Ok(())
+}
+
+pub fn BinWriter.write_bytes(mut w: BinWriter, data: std.bytes.Bytes) -> Result<(), CodecError> {
+    let n = data.len()
+    let prefix = encode_uleb128(n)
+    ensure_write_space(w, prefix.len())?
+    if n > w.max_bytes || w.buf.len() + prefix.len() > w.max_bytes - n {
+        return .Err(.MaxAllocExceeded)
+    }
+    for i in 0u64..prefix.len() {
+        w.buf.push_byte(prefix.byte(i))
+    }
+    for i in 0u64..n {
+        w.buf.push_byte(data.byte(i))
+    }
+    .Ok(())
+}
+
+pub fn BinWriter.write_str(mut w: BinWriter, text: str) -> Result<(), CodecError> {
+    let n = text.len()
+    let prefix = encode_uleb128(n)
+    ensure_write_space(w, prefix.len())?
+    if n > w.max_bytes || w.buf.len() + prefix.len() > w.max_bytes - n {
+        return .Err(.MaxAllocExceeded)
+    }
+    for i in 0u64..prefix.len() {
+        w.buf.push_byte(prefix.byte(i))
+    }
+    w.buf.push_str(text)
+    .Ok(())
+}
+
+pub fn BinReader.new(bytes: std.bytes.Bytes) -> BinReader {
+    BinReader.with_limits(bytes, DEFAULT_MAX_BYTES, DEFAULT_MAX_DEPTH)
+}
+
+pub fn BinReader.with_limits(bytes: std.bytes.Bytes, max_alloc: u64, max_depth: u64) -> BinReader {
+    BinReader {
+        buf: clone_bytes_range(bytes, 0u64, bytes.len()),
+        pos: 0u64,
+        max_alloc: max_alloc,
+        depth: 0u64,
+        max_depth: max_depth,
+    }
+}
+
+pub fn BinReader.position(r: BinReader) -> u64 {
+    r.pos
+}
+
+pub fn BinReader.remaining(r: BinReader) -> u64 {
+    let n = r.buf.len()
+    if r.pos <= n { n - r.pos } else { 0u64 }
+}
+
+pub fn BinReader.is_eof(r: BinReader) -> bool {
+    r.pos >= r.buf.len()
+}
+
+pub fn BinReader.ensure_eof(r: BinReader) -> Result<(), CodecError> {
+    if r.pos != r.buf.len() {
+        return .Err(.TrailingBytes)
+    }
+    .Ok(())
+}
+
+pub fn BinReader.enter_depth(mut r: BinReader) -> Result<(), CodecError> {
+    if r.depth >= r.max_depth {
+        return .Err(.MaxDepthExceeded)
+    }
+    r.depth += 1u64
+    .Ok(())
+}
+
+pub fn BinReader.exit_depth(mut r: BinReader) {
+    if r.depth > 0u64 {
+        r.depth -= 1u64
+    }
+}
+
+priv fn ensure_readable(r: BinReader, need: u64) -> Result<(), CodecError> {
+    if need > r.remaining() {
+        return .Err(.UnexpectedEof)
+    }
+    .Ok(())
+}
+
+pub fn BinReader.read_u8(mut r: BinReader) -> Result<u8, CodecError> {
+    ensure_readable(r, 1u64)?
+    let v = r.buf.byte(r.pos)
+    r.pos += 1u64
+    .Ok(v)
+}
+
+pub fn BinReader.read_u16_le(mut r: BinReader) -> Result<u16, CodecError> {
+    ensure_readable(r, 2u64)?
+    let v = read_u16_le_at(r.buf, r.pos)
+    r.pos += 2u64
+    .Ok(v)
+}
+
+pub fn BinReader.read_u32_le(mut r: BinReader) -> Result<u32, CodecError> {
+    ensure_readable(r, 4u64)?
+    let v = read_u32_le_at(r.buf, r.pos)
+    r.pos += 4u64
+    .Ok(v)
+}
+
+pub fn BinReader.read_u64_le(mut r: BinReader) -> Result<u64, CodecError> {
+    ensure_readable(r, 8u64)?
+    let v = read_u64_le_at(r.buf, r.pos)
+    r.pos += 8u64
+    .Ok(v)
+}
+
+pub fn BinReader.read_f32_le(mut r: BinReader) -> Result<f32, CodecError> {
+    let bits = r.read_u32_le()?
+    .Ok(std.f32.from_bits(bits))
+}
+
+pub fn BinReader.read_f64_le(mut r: BinReader) -> Result<f64, CodecError> {
+    let bits = r.read_u64_le()?
+    .Ok(std.f64.from_bits(bits))
+}
+
+pub fn BinReader.read_uleb128(mut r: BinReader) -> Result<u64, CodecError> {
+    let dec = decode_uleb128(r.buf, r.pos)?
+    r.pos = dec.next_offset
+    .Ok(dec.value)
+}
+
+pub fn BinReader.read_sleb128(mut r: BinReader) -> Result<i64, CodecError> {
+    let dec = decode_sleb128(r.buf, r.pos)?
+    r.pos = dec.next_offset
+    .Ok(dec.value)
+}
+
+pub fn BinReader.read_raw_bytes(mut r: BinReader, len: u64) -> Result<std.bytes.Bytes, CodecError> {
+    if len > r.max_alloc {
+        return .Err(.MaxAllocExceeded)
+    }
+    ensure_readable(r, len)?
+    let out = clone_bytes_range(r.buf, r.pos, len)
+    r.pos += len
+    .Ok(out)
+}
+
+pub fn BinReader.read_bytes(mut r: BinReader) -> Result<std.bytes.Bytes, CodecError> {
+    let len = r.read_uleb128()?
+    r.read_raw_bytes(len)
+}
+
+pub fn BinReader.read_str(mut r: BinReader) -> Result<str, CodecError> {
+    let raw = r.read_bytes()?
+    try {
+        .Ok(raw.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8)
+    }
+}
+
+pub fn encode_tlv_frame(tag: u16, version: u8, payload: std.bytes.Bytes) -> Result<std.bytes.Bytes, CodecError> {
+    let payload_len = payload.len()
+    if payload_len > MAX_U32_U64 || payload_len > DEFAULT_MAX_BYTES {
+        return .Err(.MaxAllocExceeded)
+    }
+    let total = TLV_HEADER_SIZE + payload_len + TLV_TRAILER_SIZE
+    let out = std.bytes.Bytes.with_capacity(total)
+    push_u32_le_into(mut out, TLV_MAGIC)
+    out.push_byte(version)
+    out.push_byte(0u8)
+    push_u16_le_into(mut out, tag)
+    push_u32_le_into(mut out, payload_len.to_u32())
+    for i in 0u64..payload_len {
+        out.push_byte(payload.byte(i))
+    }
+    let checksum = crc32c_slice(out, 0u64, TLV_HEADER_SIZE + payload_len)
+    push_u32_le_into(mut out, checksum)
+    .Ok(out)
+}
+
+pub fn decode_tlv_frame(bytes: std.bytes.Bytes, max_payload: u64) -> Result<TlvFrame, CodecError> {
+    let n = bytes.len()
+    if n < TLV_OVERHEAD_SIZE {
+        return .Err(.UnexpectedEof)
+    }
+    let magic = read_u32_le_at(bytes, 0u64)
+    if magic != TLV_MAGIC {
+        return .Err(.InvalidMagic)
+    }
+    let version = bytes.byte(4u64)
+    let flags = bytes.byte(5u64)
+    if flags != 0u8 {
+        return .Err(.InvalidFlags)
+    }
+    let tag = read_u16_le_at(bytes, 6u64)
+    let payload_len = read_u32_le_at(bytes, 8u64).to_u64()
+    if payload_len > max_payload {
+        return .Err(.MaxAllocExceeded)
+    }
+    let expected_total = TLV_HEADER_SIZE + payload_len + TLV_TRAILER_SIZE
+    if n < expected_total {
+        return .Err(.UnexpectedEof)
+    }
+    if n > expected_total {
+        return .Err(.TrailingBytes)
+    }
+    let body_end = TLV_HEADER_SIZE + payload_len
+    let expected_crc = read_u32_le_at(bytes, body_end)
+    let actual_crc = crc32c_slice(bytes, 0u64, body_end)
+    if actual_crc != expected_crc {
+        return .Err(.ChecksumMismatch)
+    }
+    let payload = clone_bytes_range(bytes, TLV_HEADER_SIZE, payload_len)
+    .Ok(TlvFrame {
+        tag: tag,
+        version: version,
+        flags: flags,
+        payload: payload,
+    })
+}
