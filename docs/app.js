@@ -904,6 +904,21 @@ step(); rt_toggle(5, 1);`
     guarantees: "caps: [] · 0 WASM imports · 40 exports · 0.79 ms Metal",
     code: `// web_motion_comp — zero-import compositor + type + flow + scopes
 step(); toggle_false_color();`
+  },
+  {
+    id: "cad_nurbs",
+    cmdId: 35,
+    name: "CAD NURBS Studio",
+    primitive: "bm_nurbs_surf + bm_vector_path + bm_cad_constraints + bm_mesh_io",
+    wasmSize: "23.9 KB",
+    wasmBytes: "24,509 B",
+    gpuMs: "0.62 ms",
+    wgslLines: "NURBS Curvature/Zebra + Vector Booleans + LM Sketch CAD + OBJ/STL/PLY",
+    href: "./web_cad_nurbs/",
+    tagline: "PostIndustrial precision CAD lab: bicubic NURBS dome/saddle w/ zebra & K shading, 2D Boolean/offset paths, LM constraint solver & fuzz-safe OBJ/STL/PLY/SVG.",
+    guarantees: "caps: [] · 0 WASM imports · 39 exports · 0.62 ms Metal",
+    code: `// web_cad_nurbs — zero-import NURBS + Booleans + LM CAD + Mesh IO
+set_mode("mesh"); step();`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
