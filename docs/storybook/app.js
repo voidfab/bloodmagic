@@ -113,6 +113,7 @@
     { slug: "web_shadow_midi", title: "Shadow & MIDI Studio", pkg: "bm_soft_shadows", desc: "CSM/PCSS soft shadows, SDF bevel FX, rich block editor & 16-step MIDI arpeggiator." },
     { slug: "web_sigint_feed", title: "SIGINT Feed Studio", pkg: "bm_media_ingest", desc: "1+5 multiview YUV/NV12 mosaic, SRTLA/HLS ingest, MQTT sensor bus & UPnP/DB discovery." },
     { slug: "web_strand_hsm", title: "Strand & HSM Studio", pkg: "bm_spline_mesh", desc: "Bishop spline sweeper, XPBD hair strands, CSV pivot lab & hierarchical statechart." },
+    { slug: "web_sync_telemetry", title: "Sync Telemetry Studio", pkg: "bm_wire_rpc", desc: "Multiplexed CRC32C wire RPC, 3-node CRDT convergence, Gorilla DoD+XOR LTTB time-series & event replay DAG." },
     { slug: "web_synth_rig", title: "Synth & Rig Studio", pkg: "bm_synth_dsp", desc: "FABRIK IK puppet, PolyBLEP/FFT synth & 3D L-System growth with window.__bloodmagic." },
     { slug: "web_terrain_audio", title: "Terrain & Audio Studio", pkg: "bm_terrain_erosion", desc: "Hydraulic/thermal terrain erosion, SAH BVH raycast, modular audio DAG & Flexbox solver." },
     { slug: "web_timeline_studio", title: "Timeline Studio", pkg: "bm_timeline", desc: "Multi-track keyframe sequencer and easing curves." },

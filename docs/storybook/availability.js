@@ -63,7 +63,10 @@ const StudioAvailability = (() => {
     bm_mesh_io: ["web_cad_nurbs", 3, "Mesh I/O"],
     bm_ui_inspector_mcp: ["web_gpui_agent", 1, "AI inspector"],
     bm_dock_layout_v2: ["web_gpui_agent", 2, "Dock v2"],
-    bm_perf_profiler: ["web_gpui_agent", 3, "Flamegraph"]
+    bm_perf_profiler: ["web_gpui_agent", 3, "Flamegraph"],
+    bm_crdt_state: ["web_sync_telemetry", 1, "CRDT state"],
+    bm_timeseries_db: ["web_sync_telemetry", 2, "TSDB Gorilla"],
+    bm_event_replay: ["web_sync_telemetry", 3, "Event replay"]
   };
 
   // Only describe a platform requirement when the example really needs it.

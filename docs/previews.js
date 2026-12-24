@@ -469,6 +469,29 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
     label("CPU",205,58,muted);
     label("GPU",315,58,muted);
     rect(205,71,180,1,border);
+  } else if (id === "sync_telemetry") {
+    pane(6, 8, 194, 80, "WIRE RPC");
+    const blocks = [[14,44,accent],[62,22,muted],[88,78,accent2],[170,22,ok]];
+    for (const [x,w,ink] of blocks) rect(x, 42, w, 18, ink);
+    rect(14, 68, 178, 8, bg);
+    rect(14, 68, 70+45*Math.sin(t*.9), 8, ok);
+    pane(6, 96, 194, 70, "CRDT 3-NODE");
+    const pts = [[38,140],[102,126],[168,140]];
+    path([pts[0],pts[1],pts[2],pts[0]], accent2);
+    for (const [i,[x,y]] of pts.entries()) rect(x-7, y-7, 14, 14, i===2 ? accent : ok);
+    pane(208, 8, 186, 158, "TSDB GORILLA");
+    for (let k=0; k<4; k++) rect(216, 46+k*28, 170, 1, border);
+    const trace = [];
+    for (let i=0; i<34; i++) {
+      const spike = (i===9 || i===24) ? -34 : 0;
+      const y = 112 + 12*Math.sin(i*.45+t*1.1) + spike;
+      trace.push([216+i*5, y]);
+    }
+    path(trace, accent, 1.5);
+    rect(259, 64, 5, 5, text);
+    rect(334, 64, 5, 5, text);
+    rect(216, 146, 170, 6, border);
+    rect(216, 146, 118, 6, ok);
   } else if (id === "cad_nurbs") {
     grid();
     const project = (u,v) => {

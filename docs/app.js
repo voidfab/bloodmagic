@@ -934,6 +934,21 @@ set_mode("mesh"); step();`
     guarantees: "caps: [] · 0 WASM imports · 27 exports · 0.83 ms Metal",
     code: `// web_gpui_agent — zero-import bridge + inspector + dock + flamegraph
 set_mode("bridge"); step();`
+  },
+  {
+    id: "sync_telemetry",
+    cmdId: 37,
+    name: "Sync Telemetry Studio",
+    primitive: "bm_wire_rpc + bm_crdt_state + bm_timeseries_db + bm_event_replay",
+    wasmSize: "25.4 KB",
+    wasmBytes: "25,972 B",
+    gpuMs: "0.69 ms",
+    wgslLines: "19B Wire RPC + CRDTs + Gorilla TSDB + Event Replay DAG",
+    href: "./web_sync_telemetry/",
+    tagline: "Multiplexed CRC32C wire RPC with backpressure, 3-node CRDT convergence, Gorilla DoD+XOR LTTB time-series & branching event replay DAG.",
+    guarantees: "caps: [] · 0 WASM imports · 47 exports · 0.69 ms Metal",
+    code: `// web_sync_telemetry — zero-import RPC + CRDT + TSDB + replay
+set_mode(2); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

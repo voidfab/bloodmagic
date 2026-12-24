@@ -69,6 +69,7 @@ Open the [Playground](https://voidfab.github.io/bloodmagic/) or run `python3 -m 
 | **Motion Comp Studio** | `docs/web_motion_comp/` | `bm_compositor_nodes` + `bm_kinetic_type` + `bm_optical_flow` + `bm_video_scopes` | `27.4 KB` | Node DAG compositor, CbCr chroma key + spill, 6 kinetic type presets, Harris/LK/RANSAC flow, broadcast scopes & `window.__bloodmagic` (`0.79 ms` native Metal) |
 | **CAD NURBS Studio** | `docs/web_cad_nurbs/` | `bm_nurbs_surf` + `bm_vector_path` + `bm_cad_constraints` + `bm_mesh_io` | `23.9 KB` | Bicubic NURBS dome/saddle w/ zebra & Gaussian K, 2D Boolean/offset paths, LM constraint solver, fuzz-safe OBJ/STL/PLY/SVG & `window.__bloodmagic` (`0.62 ms` native Metal) |
 | **GPUI Agent Studio** | `docs/web_gpui_agent/` | `bm_gpui_bridge` + `bm_ui_inspector_mcp` + `bm_dock_layout_v2` + `bm_perf_profiler` | `17.7 KB` | ABI v5 swapchain/rings, semantic tree diff + NDJSON replay, tear-off Dock v2, CPU/GPU flamegraph & `window.__bloodmagic` (`0.83 ms` native Metal) |
+| **Sync Telemetry Studio** | `docs/web_sync_telemetry/` | `bm_wire_rpc` + `bm_crdt_state` + `bm_timeseries_db` + `bm_event_replay` | `25.4 KB` | 19B CRC32C wire RPC w/ backpressure, 3-node CRDT convergence, Gorilla DoD+XOR LTTB TSDB, branching event replay DAG & `window.__bloodmagic` (`0.69 ms` native Metal) |
 
 ## Repository Layout
 
@@ -94,7 +95,7 @@ bloodmagic/
 
 ## Workspace packages
 
-### 151 libraries and 4 tools
+### 155 libraries and 4 tools
 
 #### UI components, typography, portable shaders and host integration
 
@@ -256,6 +257,10 @@ bloodmagic/
 | `libs/core/bm_ui_inspector_mcp/` | Pure-Blood (`caps: []`) **AI semantic widget-tree differ & MCP**: locator queries, `diff_trees`, NDJSON `ActionScript` replay & tool manifest (`14/14`) | `verify` |
 | `libs/ui/bm_dock_layout_v2/` | Pure-Blood (`caps: []`) **binary split-tree & tabbed leaf workspace**: 5-zone snap hit-test, tear-off/redock floating wins & lossless `DOCKV2 1` codec (`14/14`) | `verify` |
 | `libs/core/bm_perf_profiler/` | Pure-Blood (`caps: []`) **multi-track CPU/GPU flamegraph profiler**: p50/p95/p99 stats, budget audit, regression verdicts & Chrome Trace/CSV export (`14/14`) | `verify` |
+| `libs/core/bm_wire_rpc/` | Pure-Blood (`caps: []`) **hardened 19B framed wire RPC & JSON-RPC 2.0 mux**: Castagnoli CRC32C, sequence correlation, RTT EWMA & backpressure watermarks (`15/15`) | `verify` |
+| `libs/core/bm_crdt_state/` | Pure-Blood (`caps: []`) **convergent replicated state primitives**: `VectorClock`, PN-Counter, add-wins OR-Set & LWW-Map w/ tombstones & JSON snapshot (`15/15`) | `verify` |
+| `libs/core/bm_timeseries_db/` | Pure-Blood (`caps: []`) **time-series store & anomaly engine**: Gorilla DoD+XOR bit-exact f64 codec, LTTB downsampling, buckets & Welford z-score anomalies (`15/15`) | `verify` |
+| `libs/core/bm_event_replay/` | Pure-Blood (`caps: []`) **branching time-travel event replay DAG**: periodic checkpoints, ADD/MOD/DEL diff, EVRP v1 codec & CRC32C tamper guards (`14/14`) | `verify` |
 
 #### GPU Compute, Typography, Tactile Controls, Optics, VFX, LIDAR, Physics & Anthology Libraries (`32` Packages)
 
