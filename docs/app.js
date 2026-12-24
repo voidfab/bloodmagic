@@ -683,6 +683,21 @@ step_studio(dt_ms);`
     code: `// web_avatar_voxel — zero-import voxel + avatar + shader
 set_mode(1); avatar_set_emotion(1);
 step_studio(dt_ms);`
+  },
+  {
+    cmdId: 22,
+    name: "Ocean & Volumetric Studio",
+    primitive: "bm_water_fft + bm_mesh_ops + bm_volumetrics + bm_mcp_server",
+    wasmSize: "17.1 KB",
+    wasmBytes: "17,499 B",
+    gpuMs: "1.01 ms",
+    wgslLines: "FFT Ocean + God-Rays + Loop/QEM Arch + MCP 2024-11-05",
+    href: "./web_ocean_vol/",
+    tagline: "Dark Aero abyssal FFT storm ocean & Jacobian foam, twilight volumetric god-rays, subdivided sculptural arch & live MCP JSON-RPC 2.0 console.",
+    guarantees: "caps: [] · 0 WASM imports · 35 exports · 1.01 ms Metal",
+    code: `// web_ocean_vol — zero-import ocean + volumetrics + MCP
+set_wind(16.5); set_cloud_cov(0.56);
+mcp_exec("tools/list");`
   }
 ];
 

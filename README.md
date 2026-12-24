@@ -1,12 +1,12 @@
 # bloodmagic
 
-**`v2.0.0` · Live Browser Playground (31 Zero-Import Blood WASM + WebGPU Apps + Interactive [Storybook](https://voidfab.github.io/bloodmagic/storybook/) + [API Reference (122 pkgs)](https://voidfab.github.io/bloodmagic/api/) + [Architecture Guides](https://voidfab.github.io/bloodmagic/guides/)): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
+**`v2.0.0` · Live Browser Playground (32 Zero-Import Blood WASM + WebGPU Apps + Interactive [Storybook](https://voidfab.github.io/bloodmagic/storybook/) + [API Reference (126 pkgs)](https://voidfab.github.io/bloodmagic/api/) + [Architecture Guides](https://voidfab.github.io/bloodmagic/guides/)): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
 
 Modular, zero-realloc **Blood `0.0.19` Core UI/UX Primitive Suite (Waves A–P: `bm_dock`, `bm_forms`, `bm_overlay`, `bm_timeline`, `bm_app`, `bm_vector`, `bm_wgsl`, `bm_wgsl_suite`, `bm_devtools`, `bm_cabi` v3, `bm_effects`, `bm_verify`, `bm_parallel`, `bm_signals`, `bm_anim`, `bm_a11y`, `bm_text_shaper`, `bm_canvas_pro`, `bm_markdown`, `bm_tree`, `bm_toast_sheet`, `bm_storybook`, `bm_ime_input`, `bm_clipboard_dnd`, `bm_multiwindow`, `bm_platform_gpu`, `bm_chat_stream`, `bm_diff_viewer`, `bm_data_inspector`, `bm_agent_canvas`, `bm_grid_sheet`, `bm_calendar_gantt`, `bm_chart_3d_geo`, `bm_scene3d_gltf`, `bm_crdt_text`, `bm_state_persist`, `bm_query`, `bm_render_graph`, `bm_atlas_pack`, `bm_plugin_wasm`, `bm_perf_lab`, `bm_cli_scaffold`, `bm_magic_{motion,instruments,looks,map,world}` + `rust/bloodmagic-gpui` v3 + `examples/gpui_host_demo`) + Cross-Platform Zero-CoreText Typography (`bm_font` / `bm_type` `PureBlood` mode) + Single-Source WGSL Shader Pipeline (`bm_optics`/`bm_wgsl`/`bm_wgsl_suite`/`bnaga`) + Live 23-App Blood WASM & WebGPU Playground + 55-Primitive Storybook + 4 Architecture Guides (`docs/`) + Apple Silicon Metal GPU Compute + 3D Split-Flap Mechanical Boards + CoreText/JFA SDF Typography + 3D PBR Tactile Controls + 16,384-Particle Metal VFX + 65,536-Point Volumetric Metal LIDAR + 2D Raymarched SDF Lighting + Verlet Switchboard Physics + Stateful Ping-Pong PDE Physics + Spatial Liquid Glass Compositor + `ui 0.1.0`** visual library (`voidfab/bloodmagic`, MIT).
 
 ## Live Blood WASM + WebGPU Browser Playground (`docs/`)
 
-Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/bloodmagic/) (or run `python3 -m http.server 8080 --directory docs` locally — zero build step, zero external CDNs, zero JS host imports) to interact with the live Blood `0.0.19` WASM workbench (`playground_core.wasm`, `22.1 KB`), the [**85-primitive Storybook**](https://voidfab.github.io/bloodmagic/storybook/) (`docs/storybook/`), the [**zero-CDN API Portal**](https://voidfab.github.io/bloodmagic/api/) (`122` packages), the [**4 architecture guides**](https://voidfab.github.io/bloodmagic/guides/) (`docs/guides/`), and **31** standalone freestanding Blood WASM + WebGPU WGSL showcases:
+Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/bloodmagic/) (or run `python3 -m http.server 8080 --directory docs` locally — zero build step, zero external CDNs, zero JS host imports) to interact with the live Blood `0.0.19` WASM workbench (`playground_core.wasm`, `22.1 KB`), the [**89-primitive Storybook**](https://voidfab.github.io/bloodmagic/storybook/) (`docs/storybook/`), the [**zero-CDN API Portal**](https://voidfab.github.io/bloodmagic/api/) (`126` packages), the [**4 architecture guides**](https://voidfab.github.io/bloodmagic/guides/) (`docs/guides/`), and **32** standalone freestanding Blood WASM + WebGPU WGSL showcases:
 
 | App | Path | Primitive | WASM Core (0 Imports) | Highlights |
 | --- | --- | --- | --- | --- |
@@ -41,6 +41,7 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | **Synth & Rig Studio** | `docs/web_synth_rig/` | `bm_synth_dsp` + `bm_postfx` + `bm_rig_ik` + `bm_lsystem` | `20.5 KB` | Dark Aero FABRIK IK puppet w/ spring tail, PolyBLEP/FFT synth (WebAudio on click), 3D L-System growth & `window.__bloodmagic` (`0.59 ms` native Metal) |
 | **Physics & Motion Studio** | `docs/web_xpbd_motion/` | `bm_xpbd` + `bm_motion_machine` + `bm_spatial_audio` + `bm_reaction_fx` | `20.2 KB` | Dark Aero XPBD cloth/collider, Motion FSM, Gray-Scott reaction-diffusion brush, binaural 3D AAC & `window.__bloodmagic` (`0.63 ms` native Metal) |
 | **Avatar & Voxel GI Studio** | `docs/web_avatar_voxel/` | `bm_voxel_gi` + `bm_avatar_director` + `bm_shader_graph` + `bm_driver_suite` | `21.9 KB` | Dark Aero 3D DDA voxel room w/ AO & lanterns, gaze/viseme avatar, shader graph sphere, E2E suite dashboard & `window.__bloodmagic` (`0.67 ms` native Metal) |
+| **Ocean & Volumetric Studio** | `docs/web_ocean_vol/` | `bm_water_fft` + `bm_mesh_ops` + `bm_volumetrics` + `bm_mcp_server` | `17.1 KB` | Dark Aero FFT storm ocean & Jacobian foam, twilight volumetric god-rays, subdivided sculptural arch, live MCP `2024-11-05` console & `window.__bloodmagic` (`1.01 ms` native Metal) |
 
 ## Repository Layout
 
@@ -59,7 +60,7 @@ bloodmagic/
 ├── tools/             bm_cli_scaffold starter generator, bm_docgen_cli API portal generator
 ├── examples/          52 flagship Blood apps + gpui_host_demo (Rust/GPUI)
 ├── rust/              bloodmagic-gpui safe Rust & GPUI integration crate
-├── docs/              31 zero-import WASM apps, 85-primitive Storybook, 122-pkg API portal & 4 architecture guides
+├── docs/              32 zero-import WASM apps, 89-primitive Storybook, 126-pkg API portal & 4 architecture guides
 ├── scripts/           compile_wgsl.sh, package_app.sh, bake_entity.py
 └── web/               freestanding WASM build harness
 ```
@@ -164,6 +165,10 @@ bloodmagic/
 | `libs/gpu/bm_avatar_director/` | Pure-Blood (`caps: []`) **52-channel ARKit blendshape, viseme lip-sync & saccadic gaze director**: spring-damped `AvatarDirector`, 7 emotion presets, idle blink/breath & atomic JSON puppet parser (`8/8`, `830 ns` step) | `math`, `motion`, `verify` |
 | `libs/ui/bm_shader_graph/` | Pure-Blood (`caps: []`) **visual DAG PBR/VFX shader node-graph compiler**: 22 typed nodes over `pkg/graph`, cycle/type rejection, dead-node pruning & deterministic WGSL + Metal MSL codegen (`8/8`, `METAL_OK`, `3.25 µs` WGSL) | `graph`, `verify` |
 | `libs/core/bm_driver_suite/` | Pure-Blood (`caps: []`) **automated AI-driven E2E test runner & MCP workspace bundler**: NDJSON scenarios, flaky-hash detector, escaped JUnit XML/Markdown reports & MCP manifest JSON (`8/8`, `218 ns` bundle) | `verify` |
+| `libs/gpu/bm_water_fft/` | Pure-Blood (`caps: []`) **Tessendorf Phillips/JONSWAP FFT ocean heightfield & Jacobian foam**: Cooley-Tukey 1D/2D IFFT (`SIMD f32x4`), choppy displacement, Schlick Fresnel, Beer-Lambert absorption & `MSL_WATER_LIB` (`9/9`, `METAL_OK`) | `math`, `noise`, `color`, `verify` |
+| `libs/gpu/bm_mesh_ops/` | Pure-Blood (`caps: []`) **procedural TriMesh/QuadMesh geometry ops**: Loop & Catmull-Clark subdivision, Laplacian/Taubin smoothing, QEM spatial-grid decimation, manifold/Euler check & tangents (`10/10`) | `math`, `verify` |
+| `libs/gpu/bm_volumetrics/` | Pure-Blood (`caps: []`) **participating media & volumetric twilight clouds**: Beer-Lambert transmittance, dual-lobe HG phase, powder effect, radial god-rays, IGN blue-noise dither & `MSL_VOLUMETRICS_LIB` (`10/10`, `METAL_OK`) | `math`, `noise`, `color`, `verify` |
+| `libs/core/bm_mcp_server/` | Pure-Blood (`caps: []`) **MCP `2024-11-05` JSON-RPC 2.0 protocol server core**: fuzz-safe line parser, capability/URI traversal guards, progress notifications & NDJSON/Content-Length framing (`14/14`) | `verify` |
 
 #### GPU Compute, Typography, Tactile Controls, Optics, VFX, LIDAR, Physics & Anthology Libraries (`32` Packages)
 

@@ -1,0 +1,1057 @@
+namespace ocean_vol_studio
+
+pub const MSL_STORM_VP: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct StormUniforms {
+    uint vp_w;
+    uint vp_h;
+    uint grid_n;
+    uint frame;
+    float4 time_meta;   // time_s, patch_len, choppiness, foam_threshold
+    float4 cam_pos;     // xyz, fov_tan
+    float4 cam_fwd;     // xyz, water_depth
+    float4 cam_right;   // xyz, coverage
+    float4 cam_up;      // xyz, sun_intensity
+    float4 sun_dir;     // xyz, arch_visible
+    float4 sun_color;   // rgb, exposure
+    float4 sigma_abs;   // rgb, wind_speed
+};
+
+static inline float ov_hash21(float2 p) {
+    p = fract(p * float2(123.34f, 456.21f));
+    p += dot(p, p + 45.32f);
+    return fract(p.x * p.y);
+}
+
+static inline float ov_noise2(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    f = f * f * (3.0f - 2.0f * f);
+    float a = ov_hash21(i);
+    float b = ov_hash21(i + float2(1.0f, 0.0f));
+    float c = ov_hash21(i + float2(0.0f, 1.0f));
+    float d = ov_hash21(i + float2(1.0f, 1.0f));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+static inline float ov_fbm2(float2 p, uint oct) {
+    float s = 0.0f, a = 0.5f, n = 0.0f;
+    float2x2 rot = float2x2(0.80f, -0.60f, 0.60f, 0.80f);
+    for (uint i = 0u; i < oct; ++i) {
+        s += ov_noise2(p) * a;
+        n += a;
+        p = rot * p * 2.04f + float2(13.7f, 7.3f);
+        a *= 0.5f;
+    }
+    return s / max(n, 1.0e-5f);
+}
+
+static inline float ov_ign(float2 px, uint frame) {
+    float2 p = px + float(frame & 63u) * 5.588238f;
+    return fract(52.9829189f * fract(dot(p, float2(0.06711056f, 0.00583715f))));
+}
+
+static inline float ov_fresnel_schlick(float cos_theta, float f0) {
+    float c = clamp(cos_theta, 0.0f, 1.0f);
+    float m = 1.0f - c;
+    float m2 = m * m;
+    return clamp(f0 + (1.0f - f0) * m2 * m2 * m, 0.0f, 1.0f);
+}
+
+static inline float3 ov_aces(float3 c) {
+    float3 x = clamp(c, float3(0.0f), float3(64.0f));
+    return clamp((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), float3(0.0f), float3(1.0f));
+}
+
+static inline float ov_hg_dual(float cos_theta, float gf, float gb, float w) {
+    float g2f = gf * gf, g2b = gb * gb;
+    float df = max(1.0f + g2f - 2.0f * gf * cos_theta, 1.0e-4f);
+    float db = max(1.0f + g2b - 2.0f * gb * cos_theta, 1.0e-4f);
+    float pf = (1.0f - g2f) / (12.5663706f * df * sqrt(df));
+    float pb = (1.0f - g2b) / (12.5663706f * db * sqrt(db));
+    return pf * w + pb * (1.0f - w);
+}
+
+static inline float4 ov_sample_fft_bilerp(
+    device const float4* field_a, // height, disp_x, disp_z, jacobian
+    uint n,
+    float2 uv
+) {
+    float2 w = fract(uv) * float(n);
+    uint x0 = uint(floor(w.x)) % n;
+    uint z0 = uint(floor(w.y)) % n;
+    uint x1 = (x0 + 1u) % n;
+    uint z1 = (z0 + 1u) % n;
+    float fx = fract(w.x);
+    float fz = fract(w.y);
+    float4 s00 = field_a[z0 * n + x0];
+    float4 s10 = field_a[z0 * n + x1];
+    float4 s01 = field_a[z1 * n + x0];
+    float4 s11 = field_a[z1 * n + x1];
+    return mix(mix(s00, s10, fx), mix(s01, s11, fx), fz);
+}
+
+static inline float4 ov_sample_fft_b(
+    device const float4* field_b, // normal_x, normal_y, normal_z, foam
+    uint n,
+    float2 uv
+) {
+    float2 w = fract(uv) * float(n);
+    uint x0 = uint(floor(w.x)) % n;
+    uint z0 = uint(floor(w.y)) % n;
+    uint x1 = (x0 + 1u) % n;
+    uint z1 = (z0 + 1u) % n;
+    float fx = fract(w.x);
+    float fz = fract(w.y);
+    float4 s00 = field_b[z0 * n + x0];
+    float4 s10 = field_b[z0 * n + x1];
+    float4 s01 = field_b[z1 * n + x0];
+    float4 s11 = field_b[z1 * n + x1];
+    return mix(mix(s00, s10, fx), mix(s01, s11, fx), fz);
+}
+
+// Blended FFT wave field + high-frequency capillary ripples for crisp close-up detail
+static inline float ov_ocean_height(
+    float2 xz,
+    device const float4* field_a,
+    uint n,
+    float patch_len,
+    float time_s,
+    float chop,
+    thread float& out_jac
+) {
+    float inv_p = 1.0f / max(patch_len, 8.0f);
+    float2 uv0 = xz * inv_p;
+    float2 uv1 = xz * (inv_p * 2.13f) + float2(0.17f, 0.43f) + float2(time_s * 0.018f, -time_s * 0.012f);
+    float4 a0 = ov_sample_fft_bilerp(field_a, n, uv0);
+    float4 a1 = ov_sample_fft_bilerp(field_a, n, uv1);
+
+    // Blended FFT wave field + capillary ripples scaled for dramatic open-sea swells
+    float2 p = xz * 0.22f + float2(time_s * 0.42f, time_s * 0.21f);
+    float g1 = sin(xz.x * 0.26f + xz.y * 0.14f - time_s * 1.45f) * 0.34f;
+    float g2 = sin(xz.x * -0.17f + xz.y * 0.35f - time_s * 1.85f) * 0.22f;
+    float g3 = cos(xz.x * 0.42f - xz.y * 0.28f + time_s * 2.15f) * 0.12f;
+    float cap = (ov_fbm2(p, 3u) - 0.48f) * 0.36f;
+    float h = (a0.x * 0.36f + a1.x * 0.16f) * (0.65f + 0.35f * chop) + g1 + g2 + g3 + cap;
+    out_jac = min(a0.w, 0.5f * (a0.w + a1.w)) - clamp((g1 + g2) * 0.35f, 0.0f, 0.45f);
+    return h;
+}
+
+static inline float3 ov_ocean_normal(
+    float2 xz,
+    float dist,
+    device const float4* field_a,
+    device const float4* field_b,
+    uint n,
+    float patch_len,
+    float time_s,
+    float chop
+) {
+    float eps = max(0.08f, dist * 0.0045f);
+    float j0, j1, j2;
+    float hc = ov_ocean_height(xz, field_a, n, patch_len, time_s, chop, j0);
+    float hx = ov_ocean_height(xz + float2(eps, 0.0f), field_a, n, patch_len, time_s, chop, j1);
+    float hz = ov_ocean_height(xz + float2(0.0f, eps), field_a, n, patch_len, time_s, chop, j2);
+    float3 gn = normalize(float3(hc - hx, eps, hc - hz));
+
+    float2 uv0 = xz / max(patch_len, 8.0f);
+    float3 fn = normalize(ov_sample_fft_b(field_b, n, uv0).xyz);
+    // Detail ripple micro-normal fades cleanly with distance to eliminate aliasing
+    float fade = exp(-dist * 0.011f);
+    float2 dp = xz * 1.45f + float2(time_s * 0.65f, -time_s * 0.48f);
+    float r0 = ov_fbm2(dp, 3u);
+    float rx = ov_fbm2(dp + float2(0.08f, 0.0f), 3u);
+    float rz = ov_fbm2(dp + float2(0.0f, 0.08f), 3u);
+    float3 rn = float3((r0 - rx) * 1.5f * fade, 1.0f, (r0 - rz) * 1.5f * fade);
+    return normalize(gn * 0.72f + fn * 0.28f + float3(rn.x, 0.0f, rn.z));
+}
+
+// Distant sculptural arch silhouette rising cleanly from the storm sea
+static inline float ov_sd_arch(float3 p) {
+    float3 q = p - float3(10.5f, -0.6f, 58.0f);
+    float c = cos(-0.34f), s = sin(-0.34f);
+    q = float3(c * q.x + s * q.z, q.y, -s * q.x + c * q.z);
+    if (q.y < -3.0f) return 100.0f;
+    float ang = clamp(atan2(max(q.y, 0.0001f), q.x), 0.0f, 3.14159265f);
+    float2 center = float2(cos(ang) * 9.5f, sin(ang) * 11.2f);
+    float d_sec = max(abs(q.z) - 2.2f, length(q.xy - center) - 2.0f);
+    return max(d_sec, -q.y - 2.5f);
+}
+
+static inline float3 ov_storm_sky(float3 rd, float3 sun_dir, float3 sun_col, float time_s) {
+    float h = clamp(rd.y, 0.0f, 1.0f);
+    float3 zenith = float3(0.008f, 0.015f, 0.036f);
+    float3 mid = float3(0.020f, 0.044f, 0.088f);
+    float3 horizon = float3(0.064f, 0.116f, 0.178f);
+    float3 col = mix(horizon, mid, smoothstep(0.0f, 0.26f, h));
+    col = mix(col, zenith, smoothstep(0.16f, 0.80f, h));
+
+    float align = max(dot(rd, sun_dir), 0.0f);
+    float band = 1.0f - clamp(abs(rd.y) * 3.8f, 0.0f, 1.0f);
+    col += float3(0.58f, 0.34f, 0.16f) * pow(align, 8.0f) * band * 0.72f;
+    col += float3(0.12f, 0.36f, 0.50f) * pow(align, 3.0f) * (1.0f - h) * 0.28f;
+    col += sun_col * smoothstep(0.9982f, 0.9996f, align) * 1.9f;
+
+    // Storm cloud deck using planar projected fBM
+    if (rd.y > 0.012f) {
+        float t = 18.0f / (rd.y + 0.065f);
+        float2 cuv = rd.xz * t * 0.032f + float2(time_s * 0.022f, time_s * 0.010f);
+        float base = ov_fbm2(cuv, 4u);
+        float det = ov_fbm2(cuv * 2.6f - float2(time_s * 0.028f, 0.0f), 3u);
+        float dens = smoothstep(0.36f, 0.78f, base * 0.84f + det * 0.26f);
+        float lit = smoothstep(0.28f, 0.84f, ov_fbm2(cuv + sun_dir.xz * 0.16f, 3u));
+        float silver = ov_hg_dual(align, 0.74f, -0.26f, 0.78f) * 0.85f;
+        float3 c_dark = float3(0.014f, 0.024f, 0.044f);
+        float3 c_rim = mix(float3(0.14f, 0.28f, 0.38f), sun_col * 0.72f, clamp(align * 1.4f, 0.0f, 1.0f));
+        float3 c_col = mix(c_dark, c_rim, clamp((1.0f - lit) * 0.58f + silver * 0.38f, 0.0f, 1.0f));
+        float horizon_fade = smoothstep(0.012f, 0.16f, rd.y);
+        col = mix(col, c_col, dens * horizon_fade * 0.92f);
+    }
+    return col;
+}
+
+kernel void ovs_storm_render(
+    constant StormUniforms& u [[buffer(0)]],
+    device const float4* field_a [[buffer(1)]],
+    device const float4* field_b [[buffer(2)]],
+    device float4* out_rgba [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.vp_w || gid.y >= u.vp_h) return;
+    float2 px = float2(gid) + 0.5f;
+    float aspect = float(u.vp_w) / float(u.vp_h);
+    float sx = (2.0f * px.x / float(u.vp_w) - 1.0f) * u.cam_pos.w * aspect;
+    float sy = (1.0f - 2.0f * px.y / float(u.vp_h)) * u.cam_pos.w;
+
+    float3 ro = u.cam_pos.xyz;
+    float3 rd = normalize(u.cam_fwd.xyz + u.cam_right.xyz * sx + u.cam_up.xyz * sy);
+    float3 sun_dir = normalize(u.sun_dir.xyz);
+    float3 sun_col = u.sun_color.xyz;
+    float time_s = u.time_meta.x;
+    float patch_len = u.time_meta.y;
+    float chop = u.time_meta.z;
+    float foam_thr = u.time_meta.w;
+
+    float3 sky = ov_storm_sky(rd, sun_dir, sun_col, time_s);
+    float3 col = sky;
+
+    // Optional distant sculptural arch hit
+    float arch_t = 1e9f;
+    float3 arch_col = float3(0.0f);
+    if (u.sun_dir.w > 0.5f && rd.y > -0.15f) {
+        float t = 18.0f;
+        for (int i = 0; i < 42; ++i) {
+            float d = ov_sd_arch(ro + rd * t);
+            if (d < 0.06f) {
+                arch_t = t;
+                float3 hp = ro + rd * t;
+                float e = 0.08f;
+                float3 n = normalize(float3(
+                    ov_sd_arch(hp + float3(e,0,0)) - ov_sd_arch(hp - float3(e,0,0)),
+                    ov_sd_arch(hp + float3(0,e,0)) - ov_sd_arch(hp - float3(0,e,0)),
+                    ov_sd_arch(hp + float3(0,0,e)) - ov_sd_arch(hp - float3(0,0,e))
+                ));
+                float ndl = max(dot(n, sun_dir), 0.0f);
+                float fres = ov_fresnel_schlick(max(dot(n, -rd), 0.0f), 0.08f);
+                float3 base = float3(0.055f, 0.082f, 0.118f);
+                float3 rim = float3(0.32f, 0.68f, 0.80f) * fres * 1.15f;
+                arch_col = base * (0.28f + 0.85f * ndl) + sun_col * pow(ndl, 3.0f) * 0.42f + rim;
+                float fog = 1.0f - exp(-t * 0.0115f);
+                arch_col = mix(arch_col, sky * 0.92f, clamp(fog, 0.0f, 0.72f));
+                break;
+            }
+            t += max(d * 0.9f, 0.35f);
+            if (t > 120.0f) break;
+        }
+    }
+
+    // Raymarch displaced ocean heightfield
+    if (rd.y < 0.09f) {
+        float t = 1.0f + ov_ign(px, u.frame) * 0.20f;
+        float prev_t = t;
+        float prev_diff = 100.0f;
+        bool hit = false;
+        float hit_t = t;
+        float hit_jac = 1.0f;
+        for (int i = 0; i < 72; ++i) {
+            float3 p = ro + rd * t;
+            float jac = 1.0f;
+            float h = ov_ocean_height(p.xz, field_a, u.grid_n, patch_len, time_s, chop, jac);
+            float diff = p.y - h;
+            if (diff <= 0.0f) {
+                float frac = clamp(prev_diff / max(prev_diff - diff, 1.0e-4f), 0.0f, 1.0f);
+                hit_t = mix(prev_t, t, frac);
+                float3 hp = ro + rd * hit_t;
+                float _unused = ov_ocean_height(hp.xz, field_a, u.grid_n, patch_len, time_s, chop, hit_jac);
+                hit = true;
+                break;
+            }
+            prev_t = t;
+            prev_diff = diff;
+            t += clamp(diff * 0.52f + t * 0.025f, 0.12f, 4.8f);
+            if (t > 210.0f) break;
+        }
+        if (hit && hit_t < arch_t) {
+            float3 hp = ro + rd * hit_t;
+            float3 n = ov_ocean_normal(hp.xz, hit_t, field_a, field_b, u.grid_n, patch_len, time_s, chop);
+            float3 v = -rd;
+            float ndv = clamp(dot(n, v), 0.0f, 1.0f);
+            float fres = ov_fresnel_schlick(ndv, 0.03f);
+
+            float3 refl_dir = reflect(rd, n);
+            refl_dir.y = max(refl_dir.y, 0.008f);
+            float3 refl_col = ov_storm_sky(normalize(refl_dir), sun_dir, sun_col, time_s);
+
+            // Deep abyssal Beer-Lambert absorption + subtle subsurface slate-cyan scatter
+            float3 trough = float3(0.012f, 0.022f, 0.042f);
+            float3 scatter = float3(0.145f, 0.455f, 0.585f);
+            float3 trans = exp(-u.sigma_abs.xyz * clamp(u.cam_fwd.w, 1.0f, 20.0f));
+            float3 body = mix(trough, scatter, trans * float3(0.18f, 0.36f, 0.52f));
+
+            float crest = clamp((hp.y + 0.18f) * 0.72f, 0.0f, 1.0f);
+            float3 half_s = normalize(sun_dir + n * 0.42f);
+            float sss_back = pow(clamp(dot(v, -half_s), 0.0f, 1.0f), 3.0f);
+            float3 sss = scatter * (0.20f * crest + sss_back * (0.42f + 0.75f * crest)) * (0.35f + 0.65f * (1.0f - ndv));
+
+            // Crisp amber-white horizon sun glint
+            float3 hvec = normalize(sun_dir + v);
+            float ndh = clamp(dot(n, hvec), 0.0f, 1.0f);
+            float spec = pow(ndh, 240.0f) * (0.55f + 0.85f * fres) * 3.2f;
+            float spec_wide = pow(ndh, 28.0f) * 0.24f * fres;
+            float3 glint = mix(float3(0.72f, 0.84f, 0.96f), sun_col, 0.62f) * (spec + spec_wide);
+
+            // Jacobian crest foam + textured lacy breakup
+            float2 fuv = hp.xz / max(patch_len, 8.0f);
+            float fft_foam = ov_sample_fft_b(field_b, u.grid_n, fuv).w;
+            float lace = ov_fbm2(hp.xz * 2.2f + float2(time_s * 0.35f, -time_s * 0.25f), 3u);
+            float foam_raw = max(fft_foam * 0.75f, clamp((foam_thr - hit_jac) * 1.15f, 0.0f, 1.0f));
+            float foam = smoothstep(0.28f, 0.78f, foam_raw * (0.55f + 0.75f * lace) + crest * 0.30f * smoothstep(0.54f, 0.86f, lace));
+            float3 foam_col = float3(0.68f, 0.82f, 0.90f) * (0.65f + 0.35f * max(dot(n, sun_dir), 0.0f));
+
+            float3 wcol = mix(body + sss, refl_col * 1.15f, clamp(fres * 0.92f, 0.08f, 0.94f)) + glint;
+            wcol = mix(wcol, foam_col, foam * 0.78f);
+
+            // Smooth horizon mist matching sky glow
+            float fog = 1.0f - exp(-hit_t * 0.0125f);
+            col = mix(wcol, sky * 0.94f, clamp(fog, 0.0f, 0.94f));
+        } else if (arch_t < 1e8f) {
+            col = arch_col;
+        }
+    } else if (arch_t < 1e8f) {
+        col = arch_col;
+    }
+
+    // Subtle filmic vignette & ACES tone curve
+    float2 q = px / float2(u.vp_w, u.vp_h) - 0.5f;
+    float vig = 1.0f - dot(q, q) * 0.42f;
+    col = ov_aces(col * u.sun_color.w * vig);
+    out_rgba[gid.y * u.vp_w + gid.x] = float4(col, 1.0f);
+}
+"""
+
+pub const MSL_RAYS_VP: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct RaysUniforms {
+    uint vp_w;
+    uint vp_h;
+    uint frame;
+    uint steps;
+    float4 time_meta;   // time_s, coverage, density, anvil
+    float4 sun_dir;     // xyz, sun_intensity
+    float4 sun_color;   // rgb, exposure
+    float4 phase_meta;  // g_fwd, g_back, lobe_blend, powder
+    float4 ray_meta;    // sun_uv_x, sun_uv_y, god_ray_intensity, god_ray_decay
+};
+
+static inline float ry_ign(float2 px, uint frame) {
+    float2 p = px + float(frame & 63u) * 5.588238f;
+    return fract(52.9829189f * fract(dot(p, float2(0.06711056f, 0.00583715f))));
+}
+
+static inline float ry_hash3(float3 p) {
+    p = fract(p * 0.1031f);
+    p += dot(p, p.zyx + 31.32f);
+    return fract((p.x + p.y) * p.z);
+}
+
+static inline float ry_vnoise3(float3 p) {
+    float3 i = floor(p);
+    float3 f = fract(p);
+    f = f * f * (3.0f - 2.0f * f);
+    float n000 = ry_hash3(i + float3(0,0,0));
+    float n100 = ry_hash3(i + float3(1,0,0));
+    float n010 = ry_hash3(i + float3(0,1,0));
+    float n110 = ry_hash3(i + float3(1,1,0));
+    float n001 = ry_hash3(i + float3(0,0,1));
+    float n101 = ry_hash3(i + float3(1,0,1));
+    float n011 = ry_hash3(i + float3(0,1,1));
+    float n111 = ry_hash3(i + float3(1,1,1));
+    return mix(
+        mix(mix(n000, n100, f.x), mix(n010, n110, f.x), f.y),
+        mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y),
+        f.z
+    );
+}
+
+static inline float ry_fbm3(float3 p, uint oct) {
+    float s = 0.0f, a = 0.5f, n = 0.0f, freq = 1.0f;
+    for (uint i = 0u; i < oct; ++i) {
+        s += ry_vnoise3(p * freq) * a;
+        n += a;
+        freq *= 2.04f;
+        a *= 0.5f;
+    }
+    return s / max(n, 1.0e-5f);
+}
+
+static inline float ry_hg_dual(float cos_theta, float gf, float gb, float w) {
+    float g2f = gf * gf, g2b = gb * gb;
+    float df = max(1.0f + g2f - 2.0f * gf * cos_theta, 1.0e-4f);
+    float db = max(1.0f + g2b - 2.0f * gb * cos_theta, 1.0e-4f);
+    return ((1.0f - g2f) / (12.5663706f * df * sqrt(df))) * w
+         + ((1.0f - g2b) / (12.5663706f * db * sqrt(db))) * (1.0f - w);
+}
+
+static inline float ry_powder(float od, float k) {
+    return mix(1.0f, 2.0f * (1.0f - exp(-max(od, 0.0f) * 2.0f)), clamp(k, 0.0f, 1.0f));
+}
+
+static inline float ry_cloud_dens(float3 p, float cov, float dens_scale, float anvil, float time_s) {
+    const float base_alt = 18.0f;
+    const float top_alt = 84.0f;
+    if (p.y <= base_alt || p.y >= top_alt) return 0.0f;
+    float h = (p.y - base_alt) / (top_alt - base_alt);
+    float bot = smoothstep(0.0f, 0.16f, h);
+    float top = 1.0f - smoothstep(mix(0.68f, 0.90f, anvil), 1.0f, h);
+    float h_grad = clamp(bot * top, 0.0f, 1.0f);
+    float3 q = float3(p.x * 0.022f - time_s * 0.045f, p.y * 0.028f, p.z * 0.022f - time_s * 0.018f);
+    float b = ry_fbm3(q, 4u);
+    float thresh = (1.0f - clamp(cov, 0.0f, 1.0f)) * 0.62f;
+    float shaped = clamp((b * h_grad - thresh) / max(1.0f - thresh, 1.0e-4f), 0.0f, 1.0f);
+    float det = ry_fbm3(q * 3.1f + float3(time_s * 0.05f, 0.0f, -time_s * 0.03f), 2u);
+    return clamp(shaped - (1.0f - det) * 0.28f * (1.0f - shaped), 0.0f, 1.0f) * dens_scale;
+}
+
+static inline float3 ry_sky(float3 rd, float3 sdir, float3 scol) {
+    float h = max(rd.y, 0.0f);
+    float3 zenith = float3(0.008f, 0.016f, 0.045f);
+    float3 mid = float3(0.022f, 0.052f, 0.118f);
+    float3 horizon = float3(0.068f, 0.128f, 0.205f);
+    float3 dusk = float3(0.62f, 0.30f, 0.14f);
+    float3 base = mix(horizon, mid, smoothstep(0.0f, 0.30f, h));
+    base = mix(base, zenith, smoothstep(0.18f, 0.84f, h));
+    float align = max(dot(rd, sdir), 0.0f);
+    float band = 1.0f - clamp(abs(rd.y) * 3.2f, 0.0f, 1.0f);
+    return base + dusk * pow(align, 6.0f) * band * 0.78f + scol * smoothstep(0.9978f, 0.9996f, align) * 2.6f;
+}
+
+static inline float3 ry_aces(float3 c) {
+    float3 x = clamp(c, float3(0.0f), float3(64.0f));
+    return clamp((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), float3(0.0f), float3(1.0f));
+}
+
+kernel void ovs_rays_render(
+    constant RaysUniforms& u [[buffer(0)]],
+    device float4* out_rgba [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.vp_w || gid.y >= u.vp_h) return;
+    float2 px = float2(gid) + 0.5f;
+    float2 uv = px / float2(u.vp_w, u.vp_h);
+    float aspect = float(u.vp_w) / float(u.vp_h);
+    float sx = (2.0f * uv.x - 1.0f) * 0.62f * aspect;
+    float sy = (1.0f - 2.0f * uv.y) * 0.62f;
+
+    float3 sdir = normalize(u.sun_dir.xyz);
+    float3 scol = u.sun_color.xyz;
+    float time_s = u.time_meta.x;
+    float cov = clamp(u.time_meta.y + 0.08f, 0.35f, 0.82f);
+    float dens_scale = 0.068f;
+    float anvil = u.time_meta.w;
+
+    float3 fwd = normalize(float3(0.18f, 0.17f, 1.0f));
+    float3 right = normalize(cross(fwd, float3(0.0f, 1.0f, 0.0f)));
+    float3 up = cross(right, fwd);
+    float3 rd = normalize(fwd + right * sx + up * sy);
+
+    bool is_sea = rd.y < -0.02f;
+    float3 march_rd = is_sea ? normalize(float3(rd.x, abs(rd.y + 0.02f) * 0.88f + 0.015f, rd.z)) : rd;
+    float3 sky = ry_sky(march_rd, sdir, scol);
+
+    // Volumetric cloud slab raymarch
+    float trans = 1.0f;
+    float3 scatter = float3(0.0f);
+    if (march_rd.y > 0.01f) {
+        float t0 = (18.0f) / max(march_rd.y, 0.05f);
+        float t1 = (84.0f) / max(march_rd.y, 0.05f);
+        t0 = clamp(t0, 14.0f, 300.0f);
+        t1 = clamp(t1, t0 + 26.0f, 440.0f);
+        uint n = 18u;
+        float dt = (t1 - t0) / float(n);
+        float jit = ry_ign(px, u.frame);
+        float phase = ry_hg_dual(dot(march_rd, sdir), u.phase_meta.x, u.phase_meta.y, u.phase_meta.z);
+        float3 amb = mix(float3(0.020f, 0.044f, 0.085f), float3(0.055f, 0.095f, 0.148f), march_rd.y) * 0.55f;
+        float sigma_t = 0.088f;
+        for (uint i = 0u; i < n; ++i) {
+            if (trans < 0.02f) break;
+            float t = t0 + (float(i) + jit) * dt;
+            float3 p = march_rd * t;
+            float d = ry_cloud_dens(p, cov, dens_scale, anvil, time_s);
+            if (d > 0.001f) {
+                float step_od = d * sigma_t * dt * 2.2f;
+                float step_t = exp(-step_od);
+                float lod = 0.0f;
+                for (uint j = 0u; j < 3u; ++j) {
+                    lod += ry_cloud_dens(p + sdir * (float(j + 1u) * 18.0f), cov, dens_scale, anvil, time_s) * sigma_t * 38.0f;
+                }
+                float lt = exp(-lod);
+                float pw = ry_powder(step_od, u.phase_meta.w);
+                float3 rad = scol * (lt * phase * pw * 2.15f) + amb * (0.45f + 0.55f * lt);
+                scatter += rad * trans * (1.0f - step_t);
+                trans *= step_t;
+            }
+        }
+    }
+
+    float3 col = sky * trans + scatter;
+
+    // Project real sun_dir into screen UV so crepuscular rays originate EXACTLY at the sun disk
+    float sun_z = max(dot(sdir, fwd), 0.15f);
+    float sun_sx = dot(sdir, right) / sun_z;
+    float sun_sy = dot(sdir, up) / sun_z;
+    float2 sun_uv = float2(
+        0.5f + sun_sx / (1.24f * aspect),
+        0.5f - sun_sy / 1.24f
+    );
+    // Natural cloud-occluded crepuscular shafts breaking strictly from the real sun position
+    float2 delta = (sun_uv - uv) * (0.90f / 28.0f);
+    float2 cur = uv + delta * ry_ign(px, u.frame);
+    float illum = 1.0f;
+    float acc = 0.0f;
+    for (uint i = 0u; i < 28u; ++i) {
+        float2 cs = clamp(cur, 0.0f, 1.0f);
+        float rx = (2.0f * cs.x - 1.0f) * 0.62f * aspect;
+        float ry = (1.0f - 2.0f * cs.y) * 0.62f;
+        float3 crd = normalize(fwd + right * rx + up * ry);
+        float dist_s = length(cs - sun_uv);
+        float sun_mask = exp(-dist_s * 3.8f);
+        float gap = 0.85f;
+        if (crd.y > 0.008f) {
+            float3 sample_p = crd * clamp(42.0f / max(crd.y, 0.08f), 28.0f, 200.0f);
+            float cd = ry_cloud_dens(sample_p, cov, 1.0f, anvil, time_s);
+            gap = smoothstep(0.62f, 0.06f, cd);
+        }
+        acc += sun_mask * gap * illum * 0.18f;
+        illum *= 0.93f;
+        cur += delta;
+    }
+    float falloff = exp(-length(sun_uv - uv) * 1.45f);
+    col += mix(scol, float3(0.42f, 0.72f, 0.88f), 0.22f) * (acc * falloff * 0.92f * u.ray_meta.z);
+
+    if (is_sea) {
+        float depth_y = abs(rd.y + 0.02f);
+        float persp = 1.0f / max(depth_y + 0.03f, 0.03f);
+        float rip = ry_fbm3(float3(rd.x * 11.0f, persp * 0.65f + time_s * 0.18f, time_s * 0.12f), 3u);
+        float w = exp(-depth_y * 6.8f);
+        float3 deep = float3(0.010f, 0.020f, 0.038f);
+        col = mix(deep, col * (0.42f + 0.24f * rip), clamp(0.18f + 0.68f * w, 0.0f, 0.86f));
+        float sun_x = abs(uv.x - sun_uv.x);
+        col += scol * exp(-sun_x * (14.0f + depth_y * 55.0f)) * (0.16f + 0.58f * smoothstep(0.32f, 0.78f, rip)) * (0.28f + 0.72f * w);
+    }
+
+    float2 q = uv - 0.5f;
+    float vig = 1.0f - dot(q, q) * 0.44f;
+    col = ry_aces(col * 0.92f * vig);
+    out_rgba[gid.y * u.vp_w + gid.x] = float4(col, 1.0f);
+}
+"""
+
+pub const MSL_MESH_VP: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct MeshUniforms {
+    uint vp_w;
+    uint vp_h;
+    uint active_stage; // 0=base, 1=loop, 2=taubin, 3=qem
+    uint frame;
+    float4 time_meta;  // time_s, cam_yaw, cam_pitch, cam_dist
+    float4 mat_meta;   // roughness, rim_power, spec_gain, exposure
+};
+
+static inline float3 ms_rot_y(float3 p, float a) {
+    float c = cos(a), s = sin(a);
+    return float3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);
+}
+
+static inline float ms_sd_arch(float3 p) {
+    float3 q = p - float3(0.0f, -0.35f, 0.0f);
+    float rx = 2.7f, ry = 3.1f, thick = 0.72f, hz = 0.72f;
+    float ang = clamp(atan2(max(q.y, 0.0001f), q.x), 0.0f, 3.14159265f);
+    float2 center = float2(cos(ang) * (rx - thick * 0.5f), sin(ang) * (ry - thick * 0.5f));
+    float d_sec = max(abs(q.z) - hz, length(q.xy - center) - thick * 0.48f);
+    float d_cap = max(d_sec, -q.y - 0.05f);
+    // Smooth architectural bevel
+    float d_base = d_cap - 0.06f;
+    return d_base;
+}
+
+static inline float ms_sd_hull_rib(float3 p, float offset_x, float phase) {
+    float3 q = p - float3(offset_x, -0.95f, -0.35f);
+    float zt = clamp(q.z / 2.2f, -1.0f, 1.0f);
+    float env = pow(max(cos(zt * 1.48f), 0.05f), 0.65f);
+    float d_body = length(float2(q.x / max(0.55f * env, 0.08f), (q.y + 0.15f) / max(0.45f * env, 0.08f))) - 1.0f;
+    d_body = max(d_body * 0.38f, abs(q.z) - 2.1f);
+    float rib = abs(sin((q.z + phase) * 4.5f)) * 0.015f;
+    return d_body + rib;
+}
+
+static inline float2 ms_map(float3 p) {
+    float d_floor = p.y + 0.42f;
+    float d_arch = ms_sd_arch(p);
+    float d_rib_l = ms_sd_hull_rib(p, -3.5f, 0.0f);
+    float d_rib_r = ms_sd_hull_rib(p, 3.5f, 0.4f);
+    float2 res = float2(d_floor, 0.0f);
+    if (d_arch < res.x) res = float2(d_arch, 1.0f);
+    if (d_rib_l < res.x) res = float2(d_rib_l, 2.0f);
+    if (d_rib_r < res.x) res = float2(d_rib_r, 2.0f);
+    return res;
+}
+
+static inline float3 ms_normal(float3 p) {
+    float e = 0.008f;
+    float2 k = float2(1.0f, -1.0f);
+    return normalize(
+        k.xyy * ms_map(p + k.xyy * e).x +
+        k.yyx * ms_map(p + k.yyx * e).x +
+        k.yxy * ms_map(p + k.yxy * e).x +
+        k.xxx * ms_map(p + k.xxx * e).x
+    );
+}
+
+static inline float3 ms_aces(float3 c) {
+    float3 x = clamp(c, float3(0.0f), float3(64.0f));
+    return clamp((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), float3(0.0f), float3(1.0f));
+}
+
+kernel void ovs_mesh_render(
+    constant MeshUniforms& u [[buffer(0)]],
+    device float4* out_rgba [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.vp_w || gid.y >= u.vp_h) return;
+    float2 px = float2(gid) + 0.5f;
+    float2 uv = px / float2(u.vp_w, u.vp_h);
+    float aspect = float(u.vp_w) / float(u.vp_h);
+    float sx = (2.0f * uv.x - 1.0f) * 0.56f * aspect;
+    float sy = (1.0f - 2.0f * uv.y) * 0.56f;
+
+    float yaw = u.time_meta.y;
+    float pitch = u.time_meta.z;
+    float dist = u.time_meta.w;
+    float3 tgt = float3(0.0f, 1.05f, 0.0f);
+    float3 ro = tgt + float3(sin(yaw) * cos(pitch) * dist, sin(pitch) * dist, cos(yaw) * cos(pitch) * dist);
+    float3 fwd = normalize(tgt - ro);
+    float3 right = normalize(cross(fwd, float3(0.0f, 1.0f, 0.0f)));
+    float3 up = cross(right, fwd);
+    float3 rd = normalize(fwd + right * sx + up * sy);
+
+    float3 bg = mix(float3(0.022f, 0.034f, 0.056f), float3(0.048f, 0.072f, 0.112f), 1.0f - uv.y);
+    float glow = exp(-length(uv - float2(0.5f, 0.44f)) * 2.4f);
+    bg += float3(0.032f, 0.078f, 0.105f) * glow;
+    float3 col = bg;
+
+    float t = 0.2f;
+    float mat = -1.0f;
+    for (int i = 0; i < 84; ++i) {
+        float2 h = ms_map(ro + rd * t);
+        if (h.x < 0.004f) { mat = h.y; break; }
+        t += h.x;
+        if (t > 45.0f) break;
+    }
+
+    if (mat >= 0.0f) {
+        float3 hp = ro + rd * t;
+        float3 n = ms_normal(hp);
+        float3 v = -rd;
+        float3 key_l = normalize(float3(0.62f, 0.74f, 0.48f));
+        float3 rim_l = normalize(float3(-0.76f, 0.42f, -0.52f));
+        float ndl = max(dot(n, key_l), 0.0f);
+        float rim_ndl = max(dot(n, rim_l), 0.0f);
+        float fres = pow(1.0f - clamp(dot(n, v), 0.0f, 1.0f), u.mat_meta.y);
+
+        if (mat < 0.5f) {
+            // Dark Aero studio floor with crisp radial grid & soft arch reflection
+            float gx = abs(fract(hp.x * 0.5f + 0.5f) - 0.5f);
+            float gz = abs(fract(hp.z * 0.5f + 0.5f) - 0.5f);
+            float grid = smoothstep(0.018f, 0.0f, min(gx, gz));
+            float3 floor_c = float3(0.024f, 0.036f, 0.058f) + float3(0.08f, 0.22f, 0.29f) * grid * 0.42f;
+            float fade = exp(-length(hp.xz) * 0.14f);
+            // Soft shadow under arch legs
+            float ao_l = exp(-length(hp.xz - float2(-2.3f, 0.0f)) * 1.1f);
+            float ao_r = exp(-length(hp.xz - float2(2.3f, 0.0f)) * 1.1f);
+            floor_c *= 1.0f - 0.48f * max(ao_l, ao_r);
+            col = mix(bg, floor_c + float3(0.05f, 0.14f, 0.18f) * fres * 0.35f, fade);
+        } else {
+            // Sleek Dark Aero anodized titanium / sea-glass architectural finish
+            float3 base = (mat < 1.5f) ? float3(0.026f, 0.044f, 0.068f) : float3(0.022f, 0.040f, 0.052f);
+            float3 accent = (u.active_stage == 0u) ? float3(0.45f, 0.56f, 0.68f)
+                          : (u.active_stage == 1u) ? float3(0.32f, 0.70f, 0.81f)
+                          : (u.active_stage == 2u) ? float3(0.24f, 0.61f, 0.52f)
+                          : float3(0.72f, 0.55f, 0.29f);
+            float3 hvec = normalize(key_l + v);
+            float spec = pow(max(dot(n, hvec), 0.0f), 110.0f) * u.mat_meta.z * 1.15f;
+            float spec_soft = pow(max(dot(n, hvec), 0.0f), 18.0f) * 0.12f;
+            float3 rim = accent * (fres * 1.55f + rim_ndl * 0.36f);
+            float3 key_c = float3(0.88f, 0.76f, 0.60f) * (ndl * 0.16f + spec + spec_soft);
+            float3 sky_fill = float3(0.06f, 0.14f, 0.22f) * (0.5f + 0.5f * n.y) * 0.32f;
+            col = base * (0.34f + 0.66f * ndl) + key_c + sky_fill + rim;
+        }
+    }
+
+    float2 q = uv - 0.5f;
+    col = ms_aces(col * u.mat_meta.w * (1.0f - dot(q, q) * 0.36f));
+    out_rgba[gid.y * u.vp_w + gid.x] = float4(col, 1.0f);
+}
+"""
+
+pub const MSL_MCP_VP: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct McpUniforms {
+    uint vp_w;
+    uint vp_h;
+    uint frame;
+    float time_s;
+};
+
+static inline float3 mp_aces(float3 c) {
+    float3 x = clamp(c, float3(0.0f), float3(64.0f));
+    return clamp((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), float3(0.0f), float3(1.0f));
+}
+
+kernel void ovs_mcp_render(
+    constant McpUniforms& u [[buffer(0)]],
+    device float4* out_rgba [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.vp_w || gid.y >= u.vp_h) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(u.vp_w, u.vp_h);
+    float3 col = mix(float3(0.018f, 0.028f, 0.048f), float3(0.032f, 0.048f, 0.078f), uv.y);
+
+    // Subtle deep-sea wave telemetry lines behind MCP glass cards
+    float t = u.time_s;
+    for (int i = 0; i < 4; ++i) {
+        float fi = float(i);
+        float y_wave = 0.72f + fi * 0.055f + sin(uv.x * (5.2f + fi * 1.4f) + t * (0.9f + fi * 0.2f)) * 0.018f;
+        float d = abs(uv.y - y_wave);
+        col += float3(0.05f, 0.18f, 0.24f) * exp(-d * 140.0f) * 0.55f;
+    }
+
+    float g = exp(-length(uv - float2(0.28f, 0.30f)) * 2.1f);
+    float g2 = exp(-length(uv - float2(0.76f, 0.72f)) * 2.4f);
+    col += float3(0.024f, 0.072f, 0.098f) * g + float3(0.022f, 0.068f, 0.058f) * g2;
+    out_rgba[gid.y * u.vp_w + gid.x] = float4(mp_aces(col * 1.15f), 1.0f);
+}
+"""
+
+pub const MSL_COMPOSE_STUDIO: str = """
+struct StudioUniforms {
+    uint px_w;
+    uint px_h;
+    uint mode_id;
+    float time_s;
+    uint rect_count;
+    uint line_count;
+    uint dot_count;
+    uint pad0;
+    uint vp_w;
+    uint vp_h;
+    uint pad1;
+    uint pad2;
+    float4 transition;
+    float4 vp_rect;
+    float4 bg_color;
+    float4 grid_color;
+};
+
+struct RectCmd {
+    float x;
+    float y;
+    float w;
+    float h;
+    float radius;
+    float border_w;
+    uint fill_rgba;
+    uint border_rgba;
+    uint flags;
+    uint pad;
+};
+
+struct LineCmd {
+    float x0;
+    float y0;
+    float x1;
+    float y1;
+    float width;
+    uint rgba;
+    uint flags;
+    float dash_period;
+};
+
+struct DotCmd {
+    float x;
+    float y;
+    float r;
+    uint rgba;
+    uint flags;
+    float glow;
+};
+
+constant uint OVS_TILE_RECT_CAP = 96u;
+constant uint OVS_TILE_LINE_CAP = 384u;
+constant uint OVS_TILE_DOT_CAP = 64u;
+
+static inline float4 ovs_unpack(uint p) {
+    return float4(
+        float(p & 255u) / 255.0f,
+        float((p >> 8u) & 255u) / 255.0f,
+        float((p >> 16u) & 255u) / 255.0f,
+        float((p >> 24u) & 255u) / 255.0f
+    );
+}
+
+static inline float3 ovs_over(float3 dst, float3 src, float a) {
+    float c = clamp(a, 0.0f, 1.0f);
+    return dst * (1.0f - c) + src * c;
+}
+
+static inline float ovs_sd_rrect(float2 p, float2 b, float r) {
+    float rr = min(r, min(b.x, b.y));
+    float2 q = abs(p) - b + float2(rr);
+    return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - rr;
+}
+
+static inline float ovs_sd_seg(float2 p, float2 a, float2 b) {
+    float2 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1.0e-5f), 0.0f, 1.0f);
+    return length(pa - ba * h);
+}
+
+static inline float3 ovs_apply_rect(float3 col, float2 p, RectCmd rc, float aa) {
+    float2 half_s = float2(rc.w, rc.h) * 0.5f;
+    float2 center = float2(rc.x, rc.y) + half_s;
+    float d = ovs_sd_rrect(p - center, half_s, rc.radius);
+    if ((rc.flags & 1u) != 0u && d > 0.0f && d < 22.0f) {
+        col = ovs_over(col, float3(0.0f), exp(-d * 0.19f) * 0.36f);
+    }
+    if ((rc.flags & 4u) != 0u && d > -1.0f && d < 16.0f) {
+        float4 bc = ovs_unpack(rc.border_rgba);
+        col = ovs_over(col, bc.rgb, exp(-max(d, 0.0f) * 0.24f) * bc.a * 0.32f);
+    }
+    float4 fc = ovs_unpack(rc.fill_rgba);
+    if (fc.a > 0.001f && d < aa + 0.5f) {
+        col = ovs_over(col, fc.rgb, fc.a * smoothstep(aa, -aa, d));
+    }
+    if (rc.border_w > 0.01f) {
+        float4 bc = ovs_unpack(rc.border_rgba);
+        if (bc.a > 0.001f) {
+            float bd = abs(d + rc.border_w * 0.5f) - rc.border_w * 0.5f;
+            if (bd < aa + 0.5f) {
+                float mask = 1.0f;
+                if ((rc.flags & 16u) != 0u && p.y < rc.y + rc.h * 0.18f) {
+                    mask = 1.18f;
+                }
+                col = ovs_over(col, bc.rgb, min(bc.a * mask, 1.0f) * smoothstep(aa, -aa, bd));
+            }
+        }
+    }
+    return col;
+}
+
+static inline float3 ovs_apply_line(float3 col, float2 p, LineCmd ln, float aa) {
+    float2 a = float2(ln.x0, ln.y0), b = float2(ln.x1, ln.y1);
+    float d = ovs_sd_seg(p, a, b) - ln.width * 0.5f;
+    float4 c = ovs_unpack(ln.rgba);
+    if ((ln.flags & 8u) != 0u && d < 9.0f) {
+        col = ovs_over(col, c.rgb, exp(-max(d, 0.0f) * 0.42f) * c.a * 0.32f);
+    }
+    if (d < aa + 1.0f) {
+        float mask = 1.0f;
+        if ((ln.flags & 1u) != 0u && ln.dash_period > 1.0f) {
+            float2 ba = b - a;
+            float along = dot(p - a, normalize(ba));
+            mask = (fmod(max(along, 0.0f), ln.dash_period) < ln.dash_period * 0.56f) ? 1.0f : 0.0f;
+        }
+        col = ovs_over(col, c.rgb, c.a * mask * smoothstep(aa, -aa, d));
+    }
+    return col;
+}
+
+static inline float3 ovs_apply_dot(float3 col, float2 p, DotCmd dt, float aa) {
+    float d = length(p - float2(dt.x, dt.y)) - dt.r;
+    float4 c = ovs_unpack(dt.rgba);
+    if (dt.glow > 0.01f && d < dt.r * 2.5f + 8.0f) {
+        col = ovs_over(col, c.rgb, exp(-max(d, 0.0f) / max(dt.glow, 0.5f)) * c.a * 0.38f);
+    }
+    if ((dt.flags & 2u) != 0u) {
+        float rd = abs(d) - 1.1f;
+        if (rd < aa + 1.0f) col = ovs_over(col, c.rgb, c.a * smoothstep(aa, -aa, rd));
+    } else if (d < aa + 1.0f) {
+        col = ovs_over(col, c.rgb, c.a * smoothstep(aa, -aa, d));
+    }
+    return col;
+}
+
+kernel void ovs_compose(
+    constant StudioUniforms& u [[buffer(0)]],
+    device const RectCmd* rects [[buffer(1)]],
+    device const LineCmd* lines [[buffer(2)]],
+    device const DotCmd* dots [[buffer(3)]],
+    device const float4* storm_rgba [[buffer(4)]],
+    device const float4* rays_rgba [[buffer(5)]],
+    device const float4* mesh_rgba [[buffer(6)]],
+    device const float4* mcp_rgba [[buffer(7)]],
+    device uchar4* out_bgra [[buffer(8)]],
+    constant BmtgParams& tp [[buffer(9)]],
+    device const uchar* atlas [[buffer(10)]],
+    device const BmtgGlyphQuad* quads [[buffer(11)]],
+    device const uint* tile_counts [[buffer(12)]],
+    device const uint* tile_indices [[buffer(13)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    threadgroup uint t_rects[OVS_TILE_RECT_CAP];
+    threadgroup uint t_lines[OVS_TILE_LINE_CAP];
+    threadgroup uint t_dots[OVS_TILE_DOT_CAP];
+    threadgroup uint t_rcnt;
+    threadgroup uint t_lcnt;
+    threadgroup uint t_dcnt;
+
+    float tx0 = float(tgid.x * 16u);
+    float ty0 = float(tgid.y * 16u);
+    float tx1 = tx0 + 16.0f;
+    float ty1 = ty0 + 16.0f;
+    uint lidx = tid.y * 16u + tid.x;
+    if (lidx == 0u) { t_rcnt = 0u; t_lcnt = 0u; t_dcnt = 0u; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = lidx; i < u.rect_count; i += 256u) {
+        RectCmd rc = rects[i];
+        float pad = ((rc.flags & 1u) != 0u) ? 24.0f : 16.0f;
+        if (rc.x + rc.w + pad >= tx0 && rc.x - pad <= tx1 &&
+            rc.y + rc.h + pad >= ty0 && rc.y - pad <= ty1) {
+            uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_rcnt, 1u, memory_order_relaxed);
+            if (slot < OVS_TILE_RECT_CAP) t_rects[slot] = i;
+        }
+    }
+    for (uint i = lidx; i < u.line_count; i += 256u) {
+        LineCmd ln = lines[i];
+        float pad = ln.width + (((ln.flags & 8u) != 0u) ? 9.0f : 4.0f);
+        if (max(ln.x0, ln.x1) + pad >= tx0 && min(ln.x0, ln.x1) - pad <= tx1 &&
+            max(ln.y0, ln.y1) + pad >= ty0 && min(ln.y0, ln.y1) - pad <= ty1) {
+            uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_lcnt, 1u, memory_order_relaxed);
+            if (slot < OVS_TILE_LINE_CAP) t_lines[slot] = i;
+        }
+    }
+    for (uint i = lidx; i < u.dot_count; i += 256u) {
+        DotCmd dt = dots[i];
+        float pad = dt.r + dt.glow * 2.5f + 8.0f;
+        if (dt.x + pad >= tx0 && dt.x - pad <= tx1 &&
+            dt.y + pad >= ty0 && dt.y - pad <= ty1) {
+            uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_dcnt, 1u, memory_order_relaxed);
+            if (slot < OVS_TILE_DOT_CAP) t_dots[slot] = i;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid.x >= u.px_w || gid.y >= u.px_h) return;
+
+    uint rcnt = min(t_rcnt, OVS_TILE_RECT_CAP);
+    uint lcnt = min(t_lcnt, OVS_TILE_LINE_CAP);
+    uint dcnt = min(t_dcnt, OVS_TILE_DOT_CAP);
+    if (lidx == 0u) {
+        for (uint a = 1u; a < rcnt; ++a) {
+            uint key = t_rects[a]; uint b = a;
+            while (b > 0u && t_rects[b - 1u] > key) { t_rects[b] = t_rects[b - 1u]; --b; }
+            t_rects[b] = key;
+        }
+        for (uint a = 1u; a < lcnt; ++a) {
+            uint key = t_lines[a]; uint b = a;
+            while (b > 0u && t_lines[b - 1u] > key) { t_lines[b] = t_lines[b - 1u]; --b; }
+            t_lines[b] = key;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float2 p = float2(float(gid.x) + 0.5f, float(gid.y) + 0.5f);
+    float aa = 0.78f;
+
+    float3 col = mix(float3(0.027f, 0.039f, 0.063f), float3(0.047f, 0.068f, 0.106f), p.y / float(u.px_h));
+    float d_mid = length(p - float2(580.0f, 360.0f));
+    col += float3(0.015f, 0.042f, 0.062f) * exp(-d_mid * 0.0022f);
+    float gx = abs(fmod(p.x + 28.0f, 28.0f) - 14.0f);
+    float gy = abs(fmod(p.y + 28.0f, 28.0f) - 14.0f);
+    col = ovs_over(col, u.grid_color.rgb, smoothstep(1.0f, 0.2f, length(float2(gx, gy))) * u.grid_color.a);
+
+    for (uint i = 0u; i < rcnt; ++i) {
+        RectCmd rc = rects[t_rects[i]];
+        if ((rc.flags & 8u) == 0u) col = ovs_apply_rect(col, p, rc, aa);
+    }
+
+    float4 vr = u.vp_rect;
+    if (p.x >= vr.x && p.x < vr.x + vr.z && p.y >= vr.y && p.y < vr.y + vr.w) {
+        uint px = min(uint(p.x - vr.x), u.vp_w - 1u);
+        uint py = min(uint(p.y - vr.y), u.vp_h - 1u);
+        uint vi = py * u.vp_w + px;
+        if (u.mode_id == 0u) col = storm_rgba[vi].rgb;
+        else if (u.mode_id == 1u) col = rays_rgba[vi].rgb;
+        else if (u.mode_id == 2u) col = mesh_rgba[vi].rgb;
+        else col = mcp_rgba[vi].rgb;
+    }
+
+    for (uint i = 0u; i < lcnt; ++i) {
+        LineCmd ln = lines[t_lines[i]];
+        if ((ln.flags & 4u) == 0u) col = ovs_apply_line(col, p, ln, aa);
+    }
+    for (uint i = 0u; i < dcnt; ++i) {
+        DotCmd dt = dots[t_dots[i]];
+        if ((dt.flags & 1u) == 0u) col = ovs_apply_dot(col, p, dt, aa);
+    }
+
+    col = bmtg_lin_to_srgb(bmtg_apply_tile_glyphs(
+        bmtg_srgb_to_lin(col), gid.x, gid.y, 0u, tp, atlas, quads, tile_counts, tile_indices
+    ));
+
+    for (uint i = 0u; i < rcnt; ++i) {
+        RectCmd rc = rects[t_rects[i]];
+        if ((rc.flags & 8u) != 0u) col = ovs_apply_rect(col, p, rc, aa);
+    }
+    for (uint i = 0u; i < lcnt; ++i) {
+        LineCmd ln = lines[t_lines[i]];
+        if ((ln.flags & 4u) != 0u) col = ovs_apply_line(col, p, ln, aa);
+    }
+    for (uint i = 0u; i < dcnt; ++i) {
+        DotCmd dt = dots[t_dots[i]];
+        if ((dt.flags & 1u) != 0u) col = ovs_apply_dot(col, p, dt, aa);
+    }
+
+    col = bmtg_lin_to_srgb(bmtg_apply_tile_glyphs(
+        bmtg_srgb_to_lin(col), gid.x, gid.y, 1u, tp, atlas, quads, tile_counts, tile_indices
+    ));
+
+    float fade = clamp(u.transition.x, 0.0f, 1.0f);
+    if (fade < 0.999f) col *= fade;
+
+    uint out_idx = gid.y * u.px_w + gid.x;
+    uchar r8 = uchar(clamp(int(col.r * 255.0f + 0.5f), 0, 255));
+    uchar g8 = uchar(clamp(int(col.g * 255.0f + 0.5f), 0, 255));
+    uchar b8 = uchar(clamp(int(col.b * 255.0f + 0.5f), 0, 255));
+    out_bgra[out_idx] = uchar4(b8, g8, r8, 255u);
+}
+"""
