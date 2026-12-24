@@ -15,7 +15,7 @@ export BLOODMAGIC_CABI_DIR=/path/to/bm_cabi
 cargo test
 ```
 
-If `BLOODMAGIC_CABI_DIR` is unset, `build.rs` searches standard sibling relative paths (`../../bm_cabi`, `../bm_cabi`, `../../cabi`).
+If `BLOODMAGIC_CABI_DIR` is unset, `build.rs` searches standard sibling relative paths (`../../libs/ffi/bm_cabi`, `../../bm_cabi`, `../bm_cabi`, `../../cabi`).
 
 ## Architecture
 

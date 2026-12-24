@@ -2,11 +2,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT_DIR="$ROOT/bm_optics/generated"
+OUT_DIR="$ROOT/libs/gpu/bm_optics/generated"
 TMP_BUILD="${TMPDIR:-/tmp}/bloodmagic-wgsl"
 mkdir -p "$OUT_DIR" "$TMP_BUILD"
 
-WGSL="$ROOT/bm_optics/shaders/bm_optics.wgsl"
+WGSL="$ROOT/libs/gpu/bm_optics/shaders/bm_optics.wgsl"
 OUT_METAL="$OUT_DIR/bm_optics.metal"
 OUT_AIR="$TMP_BUILD/bm_optics.air"
 OUT_METALLIB="$TMP_BUILD/bm_optics.metallib"

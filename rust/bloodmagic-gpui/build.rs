@@ -20,6 +20,7 @@ fn main() {
         PathBuf::from(trimmed)
     } else {
         let candidates = [
+            manifest_dir.join("../../libs/ffi/bm_cabi"),
             manifest_dir.join("../../bm_cabi"),
             manifest_dir.join("../bm_cabi"),
             manifest_dir.join("../../cabi"),

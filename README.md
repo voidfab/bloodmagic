@@ -33,6 +33,25 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | **Prism Canvas** | `docs/web_prism_canvas/` | 10 core libraries | `8.3 KB` | Flagship spatial workspace: `bm_canvas_pro`, `bm_markdown`, `bm_tree`, `bm_toast_sheet`, `bm_signals`, `bm_anim`, `bm_a11y`, `bm_effects`, `bm_devtools`, `bm_charts` |
 | **Collab Studio** | `docs/web_collab_studio/` | `bm_crdt_text` + RGA/LWW | `23.4 KB` | Offline-first 2-peer RGA collaborative text & LWW whiteboard with latency, out-of-order, duplicate & partition toggles (200-op chaos verified) |
 
+## Repository Layout
+
+```text
+bloodmagic/
+├── libs/
+│   ├── core/          13 foundational crates (bm_core, bm_theme, bm_layout, bm_plugin, bm_effects, bm_signals, bm_anim, bm_a11y, bm_verify, bm_parallel, bm_app, bm_storybook, bm_perf_lab)
+│   ├── gpu/           22 GPU, WGSL, font, optics, vector & 3D crates (metal, bm_gpu, bm_platform_gpu, bm_render_graph, bm_atlas_pack, bm_wgsl*, bm_optics, bm_font, bm_type, bm_text_shaper, ...)
+│   ├── ui/            27 interactive UI, data-viz, editor & local-first crates (bm_chrome, bm_dock, bm_forms, bm_charts, bm_nodegraph, bm_table, bm_richtext, bm_crdt_text, bm_query, ...)
+│   ├── ffi/            2 host ABI & sandbox crates (bm_cabi v3, bm_plugin_wasm)
+│   ├── audio/          4 real-time DSP & sound crates (bm_audio, bm_sound, bm_drone, bm_voice_fx)
+│   └── instruments/   15 tactile hardware & anthology crates (bm_splitflap, bm_patchbay, bm_lidar, bm_controls, bm_terminal, ...)
+├── tools/             bm_cli_scaffold starter generator CLI
+├── examples/          43 flagship Blood apps + gpui_host_demo (Rust/GPUI)
+├── rust/              bloodmagic-gpui safe Rust & GPUI integration crate
+├── docs/              22 zero-import WASM apps, 50-primitive Storybook & 4 architecture guides
+├── scripts/           compile_wgsl.sh, package_app.sh, bake_entity.py
+└── web/               freestanding WASM build harness
+```
+
 ## Workspace Packages (`127` Members) + `rust/bloodmagic-gpui` + `examples/gpui_host_demo` + Live Web Playground (`docs/`)
 
 ### 84 Core MIT Libraries & Tooling
