@@ -1,0 +1,1006 @@
+namespace bm_audio_graph
+
+pub const DEFAULT_SAMPLE_RATE: f32 = 48000.0f32
+pub const DEFAULT_BLOCK_SIZE: u64 = 128u64
+pub const MAX_BLOCK_SIZE: u64 = 4096u64
+pub const MAX_DELAY_MS: f32 = 2000.0f32
+pub const MAX_INPUT_SLOTS: u32 = 2u32
+
+priv const NO_NODE: u32 = 4_294_967_295u32
+priv const PI_F32: f32 = 3.141592653589793f32
+priv const TAU_F32: f32 = 6.283185307179586f32
+priv const DB_SCALE_AMP: f32 = 8.685889638065037f32
+priv const DENORMAL_EPS: f32 = 1.0e-18f32
+priv const MIN_DB: f32 = -120.0f32
+priv const MAX_DB: f32 = 24.0f32
+
+priv const ENV_IDLE: u8 = 0u8
+priv const ENV_ATTACK: u8 = 1u8
+priv const ENV_DECAY: u8 = 2u8
+priv const ENV_SUSTAIN: u8 = 3u8
+priv const ENV_RELEASE: u8 = 4u8
+
+priv const REV_COMB1_REF: u64 = 1116u64
+priv const REV_COMB2_REF: u64 = 1356u64
+priv const REV_AP1_REF: u64 = 225u64
+priv const REV_AP2_REF: u64 = 556u64
+priv const REV_AP_GAIN: f32 = 0.5f32
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct AudioNodeId {
+    pub raw: u32
+}
+
+@derive(Copy)
+pub enum NodeKind {
+    OscSine { freq_hz: f32, amp: f32 }
+    OscSaw { freq_hz: f32, amp: f32 }
+    Noise { seed: u64, amp: f32 }
+    Gain { gain: f32 }
+    BiquadLowpass { cutoff_hz: f32, q: f32 }
+    BiquadHighpass { cutoff_hz: f32, q: f32 }
+    Adsr { attack_s: f32, decay_s: f32, sustain: f32, release_s: f32, gate: bool }
+    DelayLine { delay_ms: f32, feedback: f32, mix: f32 }
+    SchroederReverb { room_size: f32, damping: f32, mix: f32 }
+    WaveShaper { drive: f32 }
+    Mixer2 { gain_a: f32, gain_b: f32 }
+    Output { pan: f32, gain: f32 }
+}
+
+pub struct AudioNode {
+    pub id: AudioNodeId
+    pub name: str
+    pub kind: NodeKind
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioEdge {
+    pub from: AudioNodeId
+    pub to: AudioNodeId
+    pub to_slot: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum GraphError {
+    InvalidNode { id: u32 }
+    InvalidSlot { node: u32, slot: u32, max_slots: u32 }
+    DuplicateSlotConnection { node: u32, slot: u32 }
+    MissingRequiredInput { node: u32, slot: u32 }
+    CycleDetected { node: u32 }
+    MissingOutput
+    MultipleOutputs { first: u32, second: u32 }
+    NonFiniteParam { node: u32 }
+    InvalidSampleRate
+    InvalidBlockSize
+    GraphFailure
+    Overflow
+}
+
+@derive(Copy)
+pub struct MeterReport {
+    pub peak: f32
+    pub rms: f32
+    pub peak_db: f32
+    pub rms_db: f32
+    pub clipped_samples: u64
+}
+
+pub struct AudioGraph {
+    pub nodes: Vec<AudioNode>
+    pub edges: Vec<AudioEdge>
+}
+
+pub struct CompiledGraph {
+    pub sample_rate: f32
+    pub block_size: u64
+    pub total_nodes: u64
+    pub live_nodes: u64
+    pub pruned_nodes: u64
+    pub edge_count: u64
+    output_node: u32
+    order: Vec<u32>
+    kinds: Vec<NodeKind>
+    input_a: Vec<u32>
+    input_b: Vec<u32>
+    scratch: Vec<f32>
+    phases: Vec<f32>
+    rng_states: Vec<u64>
+    bq_b0: Vec<f32>
+    bq_b1: Vec<f32>
+    bq_b2: Vec<f32>
+    bq_a1: Vec<f32>
+    bq_a2: Vec<f32>
+    bq_z1: Vec<f32>
+    bq_z2: Vec<f32>
+    env_stage: Vec<u8>
+    env_level: Vec<f32>
+    env_gate: Vec<u8>
+    delay_buf: Vec<f32>
+    delay_off: Vec<u64>
+    delay_len: Vec<u64>
+    delay_pos: Vec<u64>
+    rev_buf: Vec<f32>
+    rev_c1_off: Vec<u64>
+    rev_c1_len: Vec<u64>
+    rev_c1_pos: Vec<u64>
+    rev_c2_off: Vec<u64>
+    rev_c2_len: Vec<u64>
+    rev_c2_pos: Vec<u64>
+    rev_a1_off: Vec<u64>
+    rev_a1_len: Vec<u64>
+    rev_a1_pos: Vec<u64>
+    rev_a2_off: Vec<u64>
+    rev_a2_len: Vec<u64>
+    rev_a2_pos: Vec<u64>
+    rev_lp1: Vec<f32>
+    rev_lp2: Vec<f32>
+}
+
+priv fn finite_or(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    let v = finite_or(x, lo)
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn flush_denormal(x: f32) -> f32 {
+    let v = finite_or(x, 0.0f32)
+    if std.f32.abs(v) < DENORMAL_EPS { 0.0f32 } else { v }
+}
+
+pub fn linear_to_db(amp: f32) -> f32 {
+    let a = max_f32(finite_or(amp, 0.0f32), 1.0e-6f32)
+    clamp_f32(std.f32.ln(a) * DB_SCALE_AMP, MIN_DB, MAX_DB)
+}
+
+pub fn soft_limit(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { return 0.0f32 }
+    clamp_f32(std.f32.tanh(clamp_f32(x, -12.0f32, 12.0f32)), -1.0f32, 1.0f32)
+}
+
+pub fn node_input_count(kind: NodeKind) -> u32 {
+    match kind {
+        NodeKind.OscSine { .. } => 0u32
+        NodeKind.OscSaw { .. } => 0u32
+        NodeKind.Noise { .. } => 0u32
+        NodeKind.Mixer2 { .. } => 2u32
+        _ => 1u32
+    }
+}
+
+priv fn check_node_params_finite(kind: NodeKind) -> bool {
+    match kind {
+        NodeKind.OscSine { freq_hz, amp } => std.f32.is_finite(freq_hz) && std.f32.is_finite(amp)
+        NodeKind.OscSaw { freq_hz, amp } => std.f32.is_finite(freq_hz) && std.f32.is_finite(amp)
+        NodeKind.Noise { amp, .. } => std.f32.is_finite(amp)
+        NodeKind.Gain { gain } => std.f32.is_finite(gain)
+        NodeKind.BiquadLowpass { cutoff_hz, q } => std.f32.is_finite(cutoff_hz) && std.f32.is_finite(q)
+        NodeKind.BiquadHighpass { cutoff_hz, q } => std.f32.is_finite(cutoff_hz) && std.f32.is_finite(q)
+        NodeKind.Adsr { attack_s, decay_s, sustain, release_s, .. } => {
+            std.f32.is_finite(attack_s)
+                && std.f32.is_finite(decay_s)
+                && std.f32.is_finite(sustain)
+                && std.f32.is_finite(release_s)
+        }
+        NodeKind.DelayLine { delay_ms, feedback, mix } => {
+            std.f32.is_finite(delay_ms) && std.f32.is_finite(feedback) && std.f32.is_finite(mix)
+        }
+        NodeKind.SchroederReverb { room_size, damping, mix } => {
+            std.f32.is_finite(room_size) && std.f32.is_finite(damping) && std.f32.is_finite(mix)
+        }
+        NodeKind.WaveShaper { drive } => std.f32.is_finite(drive)
+        NodeKind.Mixer2 { gain_a, gain_b } => std.f32.is_finite(gain_a) && std.f32.is_finite(gain_b)
+        NodeKind.Output { pan, gain } => std.f32.is_finite(pan) && std.f32.is_finite(gain)
+    }
+}
+
+priv fn validate_edge(g: AudioGraph, from: u32, to: u32, to_slot: u32) -> Result<(), GraphError> {
+    let n = g.nodes.len()
+    if from.to_u64() >= n {
+        return .Err(GraphError.InvalidNode { id: from })
+    }
+    if to.to_u64() >= n {
+        return .Err(GraphError.InvalidNode { id: to })
+    }
+    let max_slots = node_input_count(g.nodes[to.to_u64()].kind)
+    if to_slot >= max_slots {
+        return .Err(GraphError.InvalidSlot { node: to, slot: to_slot, max_slots: max_slots })
+    }
+    .Ok(())
+}
+
+priv fn map_graph_err(e: graph.Error) -> GraphError {
+    match e {
+        graph.Error.Cycle { node } => GraphError.CycleDetected { node: node.raw }
+        graph.Error.CapacityExceeded => GraphError.Overflow
+        graph.Error.DistanceOverflow => GraphError.Overflow
+        _ => GraphError.GraphFailure
+    }
+}
+
+priv fn scale_delay_len(ref_samples: u64, sample_rate: f32) -> u64 {
+    let scaled = (ref_samples.to_f32() * sample_rate / 44100.0f32).to_u64()
+    if scaled < 1u64 { 1u64 } else { scaled }
+}
+
+priv fn biquad_coeffs(cutoff_hz: f32, q: f32, sample_rate: f32, highpass: bool) -> (f32, f32, f32, f32, f32) {
+    let nyquist = sample_rate * 0.45f32
+    let fc = clamp_f32(cutoff_hz, 10.0f32, nyquist)
+    let q_safe = clamp_f32(q, 0.1f32, 20.0f32)
+    let omega = TAU_F32 * fc / sample_rate
+    let sin_w = std.f32.sin(omega)
+    let cos_w = std.f32.cos(omega)
+    let alpha = sin_w / (2.0f32 * q_safe)
+    let a0 = 1.0f32 + alpha
+    let inv_a0 = if std.f32.abs(a0) > 1.0e-9f32 { 1.0f32 / a0 } else { 1.0f32 }
+    let a1 = (-2.0f32 * cos_w) * inv_a0
+    let a2 = (1.0f32 - alpha) * inv_a0
+    if highpass {
+        let hp = (1.0f32 + cos_w) * 0.5f32 * inv_a0
+        (hp, -2.0f32 * hp, hp, a1, a2)
+    } else {
+        let lp = (1.0f32 - cos_w) * 0.5f32 * inv_a0
+        (lp, 2.0f32 * lp, lp, a1, a2)
+    }
+}
+
+priv fn xorshift64(state: u64) -> (u64, f32) {
+    let x = if state == 0u64 { 0x9e3779b97f4a7c15u64 } else { state }
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 7u32)
+    x = x ^ (x << 17u32)
+    let unit = (x & 0x00ffffffu64).to_f32() / 16777216.0f32
+    (x, unit * 2.0f32 - 1.0f32)
+}
+
+pub fn AudioGraph.new() -> AudioGraph {
+    AudioGraph {
+        nodes: Vec.new<AudioNode>()
+        edges: Vec.new<AudioEdge>()
+    }
+}
+
+pub fn AudioGraph.add_node(mut g: AudioGraph, name: str, kind: NodeKind) -> AudioNodeId {
+    let id = AudioNodeId { raw: g.nodes.len().to_u32() }
+    g.nodes.push(AudioNode { id: id, name: name.clone(), kind: kind })
+    id
+}
+
+pub fn AudioGraph.connect(mut g: AudioGraph, from: AudioNodeId, to: AudioNodeId, to_slot: u32) -> Result<(), GraphError> {
+    match validate_edge(g, from.raw, to.raw, to_slot) {
+        .Ok(_) => ()
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..g.edges.len() {
+        let e = g.edges[i]
+        if e.to.raw == to.raw && e.to_slot == to_slot {
+            return .Err(GraphError.DuplicateSlotConnection { node: to.raw, slot: to_slot })
+        }
+    }
+    g.edges.push(AudioEdge { from: from, to: to, to_slot: to_slot })
+    .Ok(())
+}
+
+pub fn AudioGraph.connect_raw(mut g: AudioGraph, from: AudioNodeId, to: AudioNodeId, to_slot: u32) {
+    g.edges.push(AudioEdge { from: from, to: to, to_slot: to_slot })
+}
+
+pub fn compile_graph(g: AudioGraph, sample_rate: f32, block_size: u64) -> Result<CompiledGraph, GraphError> {
+    if !std.f32.is_finite(sample_rate) || sample_rate < 8000.0f32 || sample_rate > 192000.0f32 {
+        return .Err(GraphError.InvalidSampleRate)
+    }
+    if block_size == 0u64 || block_size > MAX_BLOCK_SIZE {
+        return .Err(GraphError.InvalidBlockSize)
+    }
+
+    let n_nodes = g.nodes.len()
+    let n_edges = g.edges.len()
+    let output_idx: u32 = NO_NODE
+
+    for i in 0u64..n_nodes {
+        let node = g.nodes[i]
+        if !check_node_params_finite(node.kind) {
+            return .Err(GraphError.NonFiniteParam { node: i.to_u32() })
+        }
+        if node.kind is NodeKind.Output {
+            if output_idx != NO_NODE {
+                return .Err(GraphError.MultipleOutputs { first: output_idx, second: i.to_u32() })
+            }
+            output_idx = i.to_u32()
+        }
+    }
+    if output_idx == NO_NODE {
+        return .Err(GraphError.MissingOutput)
+    }
+
+    let input_a: Vec<u32> = Vec.filled<u32>(n_nodes, NO_NODE)
+    let input_b: Vec<u32> = Vec.filled<u32>(n_nodes, NO_NODE)
+    for i in 0u64..n_edges {
+        let e = g.edges[i]
+        match validate_edge(g, e.from.raw, e.to.raw, e.to_slot) {
+            .Ok(_) => ()
+            .Err(err) => return .Err(err)
+        }
+        let dst = e.to.raw.to_u64()
+        if e.to_slot == 0u32 {
+            if input_a[dst] != NO_NODE {
+                return .Err(GraphError.DuplicateSlotConnection { node: e.to.raw, slot: 0u32 })
+            }
+            input_a[dst] = e.from.raw
+        } else {
+            if input_b[dst] != NO_NODE {
+                return .Err(GraphError.DuplicateSlotConnection { node: e.to.raw, slot: 1u32 })
+            }
+            input_b[dst] = e.from.raw
+        }
+    }
+
+    let dg: graph.DiGraph<u32, u8> = graph.DiGraph.with_capacity<u32, u8>(n_nodes, n_edges)
+    let dg_nodes: Vec<graph.NodeId> = Vec.with_capacity<graph.NodeId>(n_nodes)
+    let build_res = try {
+        for i in 0u64..n_nodes {
+            let nid = dg.add_node(i.to_u32())?
+            dg_nodes.push(nid)
+        }
+        for i in 0u64..n_edges {
+            let e = g.edges[i]
+            let _ = dg.add_edge(dg_nodes[e.from.raw.to_u64()], dg_nodes[e.to.raw.to_u64()], 0u8)?
+        }
+    }
+    match build_res {
+        .Ok(_) => ()
+        .Err(e) => return .Err(map_graph_err(e))
+    }
+
+    let topo_res = try { dg.toposort()? }
+    let topo = match topo_res {
+        .Ok(t) => t
+        .Err(e) => return .Err(map_graph_err(e))
+    }
+
+    let out_dg_node = dg_nodes[output_idx.to_u64()]
+    let is_live: Vec<u8> = Vec.filled<u8>(n_nodes, 0u8)
+    is_live[output_idx.to_u64()] = 1u8
+    for i in 0u64..n_nodes {
+        if i == output_idx.to_u64() { continue }
+        let reach_res = try { dg.has_path(dg_nodes[i], out_dg_node)? }
+        match reach_res {
+            .Ok(true) => is_live[i] = 1u8
+            .Ok(false) => ()
+            .Err(e) => return .Err(map_graph_err(e))
+        }
+    }
+
+    let order: Vec<u32> = Vec.with_capacity<u32>(n_nodes)
+    for i in 0u64..topo.len() {
+        let idx = topo[i].raw
+        if is_live[idx.to_u64()] == 0u8 { continue }
+        let needed = node_input_count(g.nodes[idx.to_u64()].kind)
+        if needed >= 1u32 && input_a[idx.to_u64()] == NO_NODE {
+            return .Err(GraphError.MissingRequiredInput { node: idx, slot: 0u32 })
+        }
+        if needed >= 2u32 && input_b[idx.to_u64()] == NO_NODE {
+            return .Err(GraphError.MissingRequiredInput { node: idx, slot: 1u32 })
+        }
+        order.push(idx)
+    }
+
+    let kinds: Vec<NodeKind> = Vec.with_capacity<NodeKind>(n_nodes)
+    let phases: Vec<f32> = Vec.filled<f32>(n_nodes, 0.0f32)
+    let rng_states: Vec<u64> = Vec.filled<u64>(n_nodes, 0u64)
+    let bq_b0: Vec<f32> = Vec.filled<f32>(n_nodes, 1.0f32)
+    let bq_b1: Vec<f32> = Vec.filled<f32>(n_nodes, 0.0f32)
+    let bq_b2: Vec<f32> = Vec.filled<f32>(n_nodes, 0.0f32)
+    let bq_a1: Vec<f32> = Vec.filled<f32>(n_nodes, 0.0f32)
+    let bq_a2: Vec<f32> = Vec.filled<f32>(n_nodes, 0.0f32)
+    let bq_z1: Vec<f32> = Vec.filled<f32>(n_nodes, 0.0f32)
+    let bq_z2: Vec<f32> = Vec.filled<f32>(n_nodes, 0.0f32)
+    let env_stage: Vec<u8> = Vec.filled<u8>(n_nodes, ENV_IDLE)
+    let env_level: Vec<f32> = Vec.filled<f32>(n_nodes, 0.0f32)
+    let env_gate: Vec<u8> = Vec.filled<u8>(n_nodes, 0u8)
+
+    let delay_off: Vec<u64> = Vec.filled<u64>(n_nodes, 0u64)
+    let delay_len: Vec<u64> = Vec.filled<u64>(n_nodes, 0u64)
+    let delay_pos: Vec<u64> = Vec.filled<u64>(n_nodes, 0u64)
+    let total_delay_samples: u64 = 0u64
+
+    let rev_c1_off: Vec<u64> = Vec.filled<u64>(n_nodes, 0u64)
+    let rev_c1_len: Vec<u64> = Vec.filled<u64>(n_nodes, 0u64)
+    let rev_c1_pos: Vec<u64> = Vec.filled<u64>(n_nodes, 0u64)
+    let rev_c2_off: Vec<u64> = Vec.filled<u64>(n_nodes, 0u64)
+    let rev_c2_len: Vec<u64> = Vec.filled<u64>(n_nodes, 0u64)
+    let rev_c2_pos: Vec<u64> = Vec.filled<u64>(n_nodes, 0u64)
+    let rev_a1_off: Vec<u64> = Vec.filled<u64>(n_nodes, 0u64)
+    let rev_a1_len: Vec<u64> = Vec.filled<u64>(n_nodes, 0u64)
+    let rev_a1_pos: Vec<u64> = Vec.filled<u64>(n_nodes, 0u64)
+    let rev_a2_off: Vec<u64> = Vec.filled<u64>(n_nodes, 0u64)
+    let rev_a2_len: Vec<u64> = Vec.filled<u64>(n_nodes, 0u64)
+    let rev_a2_pos: Vec<u64> = Vec.filled<u64>(n_nodes, 0u64)
+    let rev_lp1: Vec<f32> = Vec.filled<f32>(n_nodes, 0.0f32)
+    let rev_lp2: Vec<f32> = Vec.filled<f32>(n_nodes, 0.0f32)
+    let total_rev_samples: u64 = 0u64
+
+    for i in 0u64..n_nodes {
+        let kind = g.nodes[i].kind
+        kinds.push(kind)
+        match kind {
+            NodeKind.Noise { seed, .. } => {
+                rng_states[i] = if seed == 0u64 { 0x9e3779b97f4a7c15u64 } else { seed }
+            }
+            NodeKind.BiquadLowpass { cutoff_hz, q } => {
+                let (b0, b1, b2, a1, a2) = biquad_coeffs(cutoff_hz, q, sample_rate, false)
+                bq_b0[i] = b0
+                bq_b1[i] = b1
+                bq_b2[i] = b2
+                bq_a1[i] = a1
+                bq_a2[i] = a2
+            }
+            NodeKind.BiquadHighpass { cutoff_hz, q } => {
+                let (b0, b1, b2, a1, a2) = biquad_coeffs(cutoff_hz, q, sample_rate, true)
+                bq_b0[i] = b0
+                bq_b1[i] = b1
+                bq_b2[i] = b2
+                bq_a1[i] = a1
+                bq_a2[i] = a2
+            }
+            NodeKind.Adsr { gate, .. } => {
+                if gate {
+                    env_gate[i] = 1u8
+                    env_stage[i] = ENV_ATTACK
+                }
+            }
+            NodeKind.DelayLine { delay_ms, .. } => {
+                let d_ms = clamp_f32(delay_ms, 0.1f32, MAX_DELAY_MS)
+                let len = (d_ms * sample_rate * 0.001f32).to_u64()
+                let safe_len = if len < 1u64 { 1u64 } else { len }
+                delay_off[i] = total_delay_samples
+                delay_len[i] = safe_len
+                total_delay_samples = total_delay_samples + safe_len
+            }
+            NodeKind.SchroederReverb { .. } => {
+                let c1 = scale_delay_len(REV_COMB1_REF, sample_rate)
+                let c2 = scale_delay_len(REV_COMB2_REF, sample_rate)
+                let a1 = scale_delay_len(REV_AP1_REF, sample_rate)
+                let a2 = scale_delay_len(REV_AP2_REF, sample_rate)
+                rev_c1_off[i] = total_rev_samples
+                rev_c1_len[i] = c1
+                total_rev_samples = total_rev_samples + c1
+                rev_c2_off[i] = total_rev_samples
+                rev_c2_len[i] = c2
+                total_rev_samples = total_rev_samples + c2
+                rev_a1_off[i] = total_rev_samples
+                rev_a1_len[i] = a1
+                total_rev_samples = total_rev_samples + a1
+                rev_a2_off[i] = total_rev_samples
+                rev_a2_len[i] = a2
+                total_rev_samples = total_rev_samples + a2
+            }
+            _ => ()
+        }
+    }
+
+    let pruned = n_nodes - order.len()
+    .Ok(CompiledGraph {
+        sample_rate: sample_rate
+        block_size: block_size
+        total_nodes: n_nodes
+        live_nodes: order.len()
+        pruned_nodes: pruned
+        edge_count: n_edges
+        output_node: output_idx
+        order: order
+        kinds: kinds
+        input_a: input_a
+        input_b: input_b
+        scratch: Vec.filled<f32>(n_nodes * block_size, 0.0f32)
+        phases: phases
+        rng_states: rng_states
+        bq_b0: bq_b0
+        bq_b1: bq_b1
+        bq_b2: bq_b2
+        bq_a1: bq_a1
+        bq_a2: bq_a2
+        bq_z1: bq_z1
+        bq_z2: bq_z2
+        env_stage: env_stage
+        env_level: env_level
+        env_gate: env_gate
+        delay_buf: Vec.filled<f32>(total_delay_samples, 0.0f32)
+        delay_off: delay_off
+        delay_len: delay_len
+        delay_pos: delay_pos
+        rev_buf: Vec.filled<f32>(total_rev_samples, 0.0f32)
+        rev_c1_off: rev_c1_off
+        rev_c1_len: rev_c1_len
+        rev_c1_pos: rev_c1_pos
+        rev_c2_off: rev_c2_off
+        rev_c2_len: rev_c2_len
+        rev_c2_pos: rev_c2_pos
+        rev_a1_off: rev_a1_off
+        rev_a1_len: rev_a1_len
+        rev_a1_pos: rev_a1_pos
+        rev_a2_off: rev_a2_off
+        rev_a2_len: rev_a2_len
+        rev_a2_pos: rev_a2_pos
+        rev_lp1: rev_lp1
+        rev_lp2: rev_lp2
+    })
+}
+
+pub fn CompiledGraph.topo_order(c: CompiledGraph) -> Vec<AudioNodeId> {
+    let out: Vec<AudioNodeId> = Vec.with_capacity<AudioNodeId>(c.order.len())
+    for i in 0u64..c.order.len() {
+        out.push(AudioNodeId { raw: c.order[i] })
+    }
+    out
+}
+
+pub fn CompiledGraph.set_gate(mut c: CompiledGraph, node: AudioNodeId, gate: bool) -> Result<(), GraphError> {
+    let idx = node.raw.to_u64()
+    if idx >= c.kinds.len() {
+        return .Err(GraphError.InvalidNode { id: node.raw })
+    }
+    if !(c.kinds[idx] is NodeKind.Adsr) {
+        return .Err(GraphError.InvalidNode { id: node.raw })
+    }
+    if gate {
+        if c.env_gate[idx] == 0u8 {
+            c.env_stage[idx] = ENV_ATTACK
+        }
+        c.env_gate[idx] = 1u8
+    } else {
+        if c.env_gate[idx] != 0u8 {
+            c.env_stage[idx] = ENV_RELEASE
+        }
+        c.env_gate[idx] = 0u8
+    }
+    .Ok(())
+}
+
+pub fn CompiledGraph.reset(mut c: CompiledGraph) {
+    let n = c.kinds.len()
+    for i in 0u64..n {
+        c.phases[i] = 0.0f32
+        c.bq_z1[i] = 0.0f32
+        c.bq_z2[i] = 0.0f32
+        c.delay_pos[i] = 0u64
+        c.rev_c1_pos[i] = 0u64
+        c.rev_c2_pos[i] = 0u64
+        c.rev_a1_pos[i] = 0u64
+        c.rev_a2_pos[i] = 0u64
+        c.rev_lp1[i] = 0.0f32
+        c.rev_lp2[i] = 0.0f32
+        c.env_level[i] = 0.0f32
+        match c.kinds[i] {
+            NodeKind.Noise { seed, .. } => {
+                c.rng_states[i] = if seed == 0u64 { 0x9e3779b97f4a7c15u64 } else { seed }
+            }
+            NodeKind.Adsr { gate, .. } => {
+                c.env_gate[i] = if gate { 1u8 } else { 0u8 }
+                c.env_stage[i] = if gate { ENV_ATTACK } else { ENV_IDLE }
+            }
+            _ => {
+                c.env_gate[i] = 0u8
+                c.env_stage[i] = ENV_IDLE
+            }
+        }
+    }
+    for elem in mut c.delay_buf {
+        elem = 0.0f32
+    }
+    for elem in mut c.rev_buf {
+        elem = 0.0f32
+    }
+    for elem in mut c.scratch {
+        elem = 0.0f32
+    }
+}
+
+priv fn step_adsr(
+    stage: u8,
+    level: f32,
+    attack_s: f32,
+    decay_s: f32,
+    sustain: f32,
+    release_s: f32,
+    sample_rate: f32
+) -> (u8, f32) {
+    let sus = clamp_f32(sustain, 0.0f32, 1.0f32)
+    if stage == ENV_ATTACK {
+        let a_samp = max_f32(attack_s * sample_rate, 1.0f32)
+        let next = level + 1.0f32 / a_samp
+        if next >= 1.0f32 {
+            (ENV_DECAY, 1.0f32)
+        } else {
+            (ENV_ATTACK, next)
+        }
+    } else if stage == ENV_DECAY {
+        let d_samp = max_f32(decay_s * sample_rate, 1.0f32)
+        let next = level - (1.0f32 - sus) / d_samp
+        if next <= sus {
+            (ENV_SUSTAIN, sus)
+        } else {
+            (ENV_DECAY, next)
+        }
+    } else if stage == ENV_SUSTAIN {
+        (ENV_SUSTAIN, sus)
+    } else if stage == ENV_RELEASE {
+        let r_samp = max_f32(release_s * sample_rate, 1.0f32)
+        let step = if level > 0.0f32 { max_f32(1.0f32 / r_samp, 1.0e-6f32) } else { 1.0f32 }
+        let next = level - step
+        if next <= 0.0f32 {
+            (ENV_IDLE, 0.0f32)
+        } else {
+            (ENV_RELEASE, next)
+        }
+    } else {
+        (ENV_IDLE, 0.0f32)
+    }
+}
+
+pub fn CompiledGraph.process_block(mut c: CompiledGraph, mut out_l: Vec<f32>, mut out_r: Vec<f32>) -> MeterReport {
+    let frames_raw = c.block_size
+    let frames_l = out_l.len()
+    let frames_r = out_r.len()
+    let frames = if frames_l < frames_raw { frames_l } else { frames_raw }
+    if frames_r < frames { frames = frames_r }
+    if frames == 0u64 {
+        return MeterReport {
+            peak: 0.0f32
+            rms: 0.0f32
+            peak_db: MIN_DB
+            rms_db: MIN_DB
+            clipped_samples: 0u64
+        }
+    }
+
+    let sr = c.sample_rate
+    let bsz = c.block_size
+    let order_len = c.order.len()
+
+    for k in 0u64..order_len {
+        let idx = c.order[k].to_u64()
+        let out_off = idx * bsz
+        let in_a_idx = c.input_a[idx]
+        let in_b_idx = c.input_b[idx]
+        let in_a_off = if in_a_idx != NO_NODE { in_a_idx.to_u64() * bsz } else { 0u64 }
+        let in_b_off = if in_b_idx != NO_NODE { in_b_idx.to_u64() * bsz } else { 0u64 }
+        let kind = c.kinds[idx]
+
+        match kind {
+            NodeKind.OscSine { freq_hz, amp } => {
+                let inc = clamp_f32(freq_hz, 0.0f32, sr * 0.49f32) / sr
+                let a = finite_or(amp, 0.0f32)
+                let p = c.phases[idx]
+                for s in 0u64..frames {
+                    c.scratch[out_off + s] = finite_or(std.f32.sin(p * TAU_F32) * a, 0.0f32)
+                    p = p + inc
+                    if p >= 1.0f32 { p = p - std.f32.floor(p) }
+                }
+                c.phases[idx] = p
+            }
+            NodeKind.OscSaw { freq_hz, amp } => {
+                let inc = clamp_f32(freq_hz, 0.0f32, sr * 0.49f32) / sr
+                let a = finite_or(amp, 0.0f32)
+                let p = c.phases[idx]
+                for s in 0u64..frames {
+                    c.scratch[out_off + s] = finite_or((2.0f32 * p - 1.0f32) * a, 0.0f32)
+                    p = p + inc
+                    if p >= 1.0f32 { p = p - std.f32.floor(p) }
+                }
+                c.phases[idx] = p
+            }
+            NodeKind.Noise { amp, .. } => {
+                let a = finite_or(amp, 0.0f32)
+                let st = c.rng_states[idx]
+                for s in 0u64..frames {
+                    let (nst, v) = xorshift64(st)
+                    st = nst
+                    c.scratch[out_off + s] = finite_or(v * a, 0.0f32)
+                }
+                c.rng_states[idx] = st
+            }
+            NodeKind.Gain { gain } => {
+                let g = finite_or(gain, 0.0f32)
+                for s in 0u64..frames {
+                    c.scratch[out_off + s] = finite_or(c.scratch[in_a_off + s] * g, 0.0f32)
+                }
+            }
+            NodeKind.BiquadLowpass { .. } => {
+                let b0 = c.bq_b0[idx]
+                let b1 = c.bq_b1[idx]
+                let b2 = c.bq_b2[idx]
+                let a1 = c.bq_a1[idx]
+                let a2 = c.bq_a2[idx]
+                let z1 = c.bq_z1[idx]
+                let z2 = c.bq_z2[idx]
+                for s in 0u64..frames {
+                    let x = finite_or(c.scratch[in_a_off + s], 0.0f32)
+                    let y = finite_or(b0 * x + z1, 0.0f32)
+                    z1 = flush_denormal(b1 * x - a1 * y + z2)
+                    z2 = flush_denormal(b2 * x - a2 * y)
+                    c.scratch[out_off + s] = y
+                }
+                c.bq_z1[idx] = z1
+                c.bq_z2[idx] = z2
+            }
+            NodeKind.BiquadHighpass { .. } => {
+                let b0 = c.bq_b0[idx]
+                let b1 = c.bq_b1[idx]
+                let b2 = c.bq_b2[idx]
+                let a1 = c.bq_a1[idx]
+                let a2 = c.bq_a2[idx]
+                let z1 = c.bq_z1[idx]
+                let z2 = c.bq_z2[idx]
+                for s in 0u64..frames {
+                    let x = finite_or(c.scratch[in_a_off + s], 0.0f32)
+                    let y = finite_or(b0 * x + z1, 0.0f32)
+                    z1 = flush_denormal(b1 * x - a1 * y + z2)
+                    z2 = flush_denormal(b2 * x - a2 * y)
+                    c.scratch[out_off + s] = y
+                }
+                c.bq_z1[idx] = z1
+                c.bq_z2[idx] = z2
+            }
+            NodeKind.Adsr { attack_s, decay_s, sustain, release_s, .. } => {
+                let stage = c.env_stage[idx]
+                let level = c.env_level[idx]
+                for s in 0u64..frames {
+                    let (n_stage, n_level) = step_adsr(stage, level, attack_s, decay_s, sustain, release_s, sr)
+                    stage = n_stage
+                    level = n_level
+                    c.scratch[out_off + s] = finite_or(c.scratch[in_a_off + s] * level, 0.0f32)
+                }
+                c.env_stage[idx] = stage
+                c.env_level[idx] = level
+            }
+            NodeKind.DelayLine { feedback, mix, .. } => {
+                let fb = clamp_f32(feedback, -0.95f32, 0.95f32)
+                let wet = clamp_f32(mix, 0.0f32, 1.0f32)
+                let dry = 1.0f32 - wet
+                let off = c.delay_off[idx]
+                let len = c.delay_len[idx]
+                let pos = c.delay_pos[idx]
+                for s in 0u64..frames {
+                    let x = finite_or(c.scratch[in_a_off + s], 0.0f32)
+                    let d = finite_or(c.delay_buf[off + pos], 0.0f32)
+                    c.delay_buf[off + pos] = flush_denormal(x + d * fb)
+                    pos = pos + 1u64
+                    if pos >= len { pos = 0u64 }
+                    c.scratch[out_off + s] = finite_or(x * dry + d * wet, 0.0f32)
+                }
+                c.delay_pos[idx] = pos
+            }
+            NodeKind.SchroederReverb { room_size, damping, mix } => {
+                let fb = clamp_f32(room_size, 0.1f32, 0.92f32)
+                let damp = clamp_f32(damping, 0.0f32, 0.95f32)
+                let damp_inv = 1.0f32 - damp
+                let wet = clamp_f32(mix, 0.0f32, 1.0f32)
+                let dry = 1.0f32 - wet
+                let c1_off = c.rev_c1_off[idx]
+                let c1_len = c.rev_c1_len[idx]
+                let c1_pos = c.rev_c1_pos[idx]
+                let c2_off = c.rev_c2_off[idx]
+                let c2_len = c.rev_c2_len[idx]
+                let c2_pos = c.rev_c2_pos[idx]
+                let a1_off = c.rev_a1_off[idx]
+                let a1_len = c.rev_a1_len[idx]
+                let a1_pos = c.rev_a1_pos[idx]
+                let a2_off = c.rev_a2_off[idx]
+                let a2_len = c.rev_a2_len[idx]
+                let a2_pos = c.rev_a2_pos[idx]
+                let lp1 = c.rev_lp1[idx]
+                let lp2 = c.rev_lp2[idx]
+                for s in 0u64..frames {
+                    let x = finite_or(c.scratch[in_a_off + s], 0.0f32)
+                    let d1 = c.rev_buf[c1_off + c1_pos]
+                    lp1 = flush_denormal(d1 * damp_inv + lp1 * damp)
+                    c.rev_buf[c1_off + c1_pos] = flush_denormal(x + lp1 * fb)
+                    c1_pos = c1_pos + 1u64
+                    if c1_pos >= c1_len { c1_pos = 0u64 }
+
+                    let d2 = c.rev_buf[c2_off + c2_pos]
+                    lp2 = flush_denormal(d2 * damp_inv + lp2 * damp)
+                    c.rev_buf[c2_off + c2_pos] = flush_denormal(x + lp2 * fb)
+                    c2_pos = c2_pos + 1u64
+                    if c2_pos >= c2_len { c2_pos = 0u64 }
+
+                    let ap_in = 0.5f32 * (d1 + d2)
+                    let ap1_d = c.rev_buf[a1_off + a1_pos]
+                    let ap1_out = -ap_in * REV_AP_GAIN + ap1_d
+                    c.rev_buf[a1_off + a1_pos] = flush_denormal(ap_in + ap1_d * REV_AP_GAIN)
+                    a1_pos = a1_pos + 1u64
+                    if a1_pos >= a1_len { a1_pos = 0u64 }
+
+                    let ap2_d = c.rev_buf[a2_off + a2_pos]
+                    let ap2_out = -ap1_out * REV_AP_GAIN + ap2_d
+                    c.rev_buf[a2_off + a2_pos] = flush_denormal(ap1_out + ap2_d * REV_AP_GAIN)
+                    a2_pos = a2_pos + 1u64
+                    if a2_pos >= a2_len { a2_pos = 0u64 }
+
+                    c.scratch[out_off + s] = finite_or(x * dry + ap2_out * wet, 0.0f32)
+                }
+                c.rev_c1_pos[idx] = c1_pos
+                c.rev_c2_pos[idx] = c2_pos
+                c.rev_a1_pos[idx] = a1_pos
+                c.rev_a2_pos[idx] = a2_pos
+                c.rev_lp1[idx] = lp1
+                c.rev_lp2[idx] = lp2
+            }
+            NodeKind.WaveShaper { drive } => {
+                let d = clamp_f32(drive, 0.05f32, 24.0f32)
+                let norm = std.f32.tanh(d)
+                let inv_norm = if std.f32.abs(norm) > 1.0e-6f32 { 1.0f32 / norm } else { 1.0f32 }
+                for s in 0u64..frames {
+                    let x = finite_or(c.scratch[in_a_off + s], 0.0f32)
+                    c.scratch[out_off + s] = finite_or(std.f32.tanh(clamp_f32(x * d, -12.0f32, 12.0f32)) * inv_norm, 0.0f32)
+                }
+            }
+            NodeKind.Mixer2 { gain_a, gain_b } => {
+                let ga = finite_or(gain_a, 0.0f32)
+                let gb = finite_or(gain_b, 0.0f32)
+                for s in 0u64..frames {
+                    let a = c.scratch[in_a_off + s]
+                    let b = c.scratch[in_b_off + s]
+                    c.scratch[out_off + s] = finite_or(a * ga + b * gb, 0.0f32)
+                }
+            }
+            NodeKind.Output { .. } => {
+                for s in 0u64..frames {
+                    c.scratch[out_off + s] = finite_or(c.scratch[in_a_off + s], 0.0f32)
+                }
+            }
+        }
+    }
+
+    let out_idx = c.output_node.to_u64()
+    let (pan, gain) = match c.kinds[out_idx] {
+        NodeKind.Output { pan, gain } => (clamp_f32(pan, -1.0f32, 1.0f32), finite_or(gain, 1.0f32))
+        _ => (0.0f32, 1.0f32)
+    }
+    let angle = (pan + 1.0f32) * (PI_F32 * 0.25f32)
+    let pan_gains = math.Vec2.new(std.f32.cos(angle) * gain, std.f32.sin(angle) * gain)
+    let out_off = out_idx * bsz
+
+    let peak: f32 = 0.0f32
+    let sum_sq: f64 = 0.0f64
+    let clipped: u64 = 0u64
+    for s in 0u64..frames {
+        let m = c.scratch[out_off + s]
+        let raw_l = finite_or(m * pan_gains.x, 0.0f32)
+        let raw_r = finite_or(m * pan_gains.y, 0.0f32)
+        if std.f32.abs(raw_l) > 1.0f32 || std.f32.abs(raw_r) > 1.0f32 {
+            clipped = clipped + 1u64
+        }
+        let sl = soft_limit(raw_l)
+        let sr_v = soft_limit(raw_r)
+        out_l[s] = sl
+        out_r[s] = sr_v
+        let al = std.f32.abs(sl)
+        let ar = std.f32.abs(sr_v)
+        if al > peak { peak = al }
+        if ar > peak { peak = ar }
+        let dl = sl.to_f64()
+        let dr = sr_v.to_f64()
+        sum_sq = sum_sq + dl * dl + dr * dr
+    }
+
+    let rms = finite_or(std.f32.sqrt((sum_sq / (2.0f64 * frames.to_f64())).to_f32()), 0.0f32)
+    MeterReport {
+        peak: peak
+        rms: rms
+        peak_db: linear_to_db(peak)
+        rms_db: linear_to_db(rms)
+        clipped_samples: clipped
+    }
+}
+
+pub fn CompiledGraph.process_block_mono(mut c: CompiledGraph, mut out_mono: Vec<f32>) -> MeterReport {
+    let frames_raw = c.block_size
+    let frames_m = out_mono.len()
+    let frames = if frames_m < frames_raw { frames_m } else { frames_raw }
+    if frames == 0u64 {
+        return MeterReport {
+            peak: 0.0f32
+            rms: 0.0f32
+            peak_db: MIN_DB
+            rms_db: MIN_DB
+            clipped_samples: 0u64
+        }
+    }
+    let sr = c.sample_rate
+    let bsz = c.block_size
+    let tmp_l: Vec<f32> = Vec.filled<f32>(frames, 0.0f32)
+    let tmp_r: Vec<f32> = Vec.filled<f32>(frames, 0.0f32)
+    let _ = sr
+    let _ = bsz
+    let report = c.process_block(mut tmp_l, mut tmp_r)
+    for s in 0u64..frames {
+        out_mono[s] = clamp_f32(0.5f32 * (tmp_l[s] + tmp_r[s]), -1.0f32, 1.0f32)
+    }
+    report
+}
+
+pub fn ambient_pad_graph() -> AudioGraph {
+    let g = AudioGraph.new()
+    let osc_a = g.add_node("osc_a", NodeKind.OscSine { freq_hz: 220.0f32, amp: 0.55f32 })
+    let osc_b = g.add_node("osc_b", NodeKind.OscSaw { freq_hz: 221.2f32, amp: 0.35f32 })
+    let mix = g.add_node("mix", NodeKind.Mixer2 { gain_a: 0.6f32, gain_b: 0.4f32 })
+    let lp = g.add_node("lp", NodeKind.BiquadLowpass { cutoff_hz: 900.0f32, q: 0.8f32 })
+    let env = g.add_node("env", NodeKind.Adsr {
+        attack_s: 0.04f32
+        decay_s: 0.12f32
+        sustain: 0.72f32
+        release_s: 0.25f32
+        gate: true
+    })
+    let rev = g.add_node("rev", NodeKind.SchroederReverb {
+        room_size: 0.78f32
+        damping: 0.35f32
+        mix: 0.45f32
+    })
+    let dly = g.add_node("dly", NodeKind.DelayLine {
+        delay_ms: 85.0f32
+        feedback: 0.32f32
+        mix: 0.25f32
+    })
+    let out = g.add_node("out", NodeKind.Output { pan: 0.0f32, gain: 0.9f32 })
+    let _ = g.connect(osc_a, mix, 0u32)
+    let _ = g.connect(osc_b, mix, 1u32)
+    let _ = g.connect(mix, lp, 0u32)
+    let _ = g.connect(lp, env, 0u32)
+    let _ = g.connect(env, rev, 0u32)
+    let _ = g.connect(rev, dly, 0u32)
+    let _ = g.connect(dly, out, 0u32)
+    g
+}
+
+pub fn percussive_pluck_graph() -> AudioGraph {
+    let g = AudioGraph.new()
+    let osc = g.add_node("osc", NodeKind.OscSaw { freq_hz: 330.0f32, amp: 0.8f32 })
+    let noise = g.add_node("noise", NodeKind.Noise { seed: 0x517cc1b727220a95u64, amp: 0.25f32 })
+    let mix = g.add_node("mix", NodeKind.Mixer2 { gain_a: 0.85f32, gain_b: 0.25f32 })
+    let env = g.add_node("env", NodeKind.Adsr {
+        attack_s: 0.002f32
+        decay_s: 0.06f32
+        sustain: 0.12f32
+        release_s: 0.08f32
+        gate: true
+    })
+    let lp = g.add_node("lp", NodeKind.BiquadLowpass { cutoff_hz: 1800.0f32, q: 1.4f32 })
+    let shaper = g.add_node("shaper", NodeKind.WaveShaper { drive: 2.5f32 })
+    let dly = g.add_node("dly", NodeKind.DelayLine {
+        delay_ms: 40.0f32
+        feedback: 0.25f32
+        mix: 0.2f32
+    })
+    let out = g.add_node("out", NodeKind.Output { pan: 0.15f32, gain: 0.85f32 })
+    let _ = g.connect(osc, mix, 0u32)
+    let _ = g.connect(noise, mix, 1u32)
+    let _ = g.connect(mix, env, 0u32)
+    let _ = g.connect(env, lp, 0u32)
+    let _ = g.connect(lp, shaper, 0u32)
+    let _ = g.connect(shaper, dly, 0u32)
+    let _ = g.connect(dly, out, 0u32)
+    g
+}
+
+pub fn filtered_tone_graph(freq_hz: f32, cutoff_hz: f32, lowpass: bool) -> AudioGraph {
+    let g = AudioGraph.new()
+    let osc = g.add_node("osc", NodeKind.OscSine { freq_hz: freq_hz, amp: 0.8f32 })
+    let flt = if lowpass {
+        g.add_node("lp", NodeKind.BiquadLowpass { cutoff_hz: cutoff_hz, q: 0.707f32 })
+    } else {
+        g.add_node("hp", NodeKind.BiquadHighpass { cutoff_hz: cutoff_hz, q: 0.707f32 })
+    }
+    let out = g.add_node("out", NodeKind.Output { pan: 0.0f32, gain: 1.0f32 })
+    let _ = g.connect(osc, flt, 0u32)
+    let _ = g.connect(flt, out, 0u32)
+    g
+}
