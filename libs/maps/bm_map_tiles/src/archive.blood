@@ -1,0 +1,196 @@
+namespace bm_map_tiles
+
+// PMTiles v3 range resolution. The first 16 KiB contain both header and
+// root. The index owns the decoded root and borrows subsequent payloads,
+// so file, HTTP range and in-memory callers use the same lookup path.
+
+/// Absolute, half-open byte interval in the original archive.
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub offset: u64
+    pub length: u64
+}
+
+pub fn ByteRange.within(r: ByteRange, size: u64) -> bool {
+    r.offset <= size && r.length <= size - r.offset
+}
+
+priv fn overlaps(a: ByteRange, b: ByteRange) -> bool {
+    if a.length == 0u64 || b.length == 0u64 { return false }
+    if a.offset <= b.offset { return b.offset - a.offset < a.length }
+    a.offset - b.offset < b.length
+}
+
+/// Check the layout against the size of the complete archive before
+/// issuing any requests. Section order is arbitrary and gaps are legal.
+pub fn PMTilesHeader.validate(h: PMTilesHeader, size: u64) fails { Error } {
+    let areas: [ByteRange; 4] = [
+        ByteRange { offset: h.root_dir_offset, length: h.root_dir_length },
+        ByteRange { offset: h.metadata_offset, length: h.metadata_length },
+        ByteRange { offset: h.leaf_dirs_offset, length: h.leaf_dirs_length },
+        ByteRange { offset: h.tile_data_offset, length: h.tile_data_length },
+    ]
+    if h.spec_version != 3u8 || h.min_zoom > h.max_zoom || h.max_zoom > MAX_ZOOM {
+        fail .InvalidHeader { message: "unsupported version or zoom range" }
+    }
+    if h.min_lon_e7 < -1800000000i32 || h.max_lon_e7 > 1800000000i32 ||
+        h.min_lat_e7 < -900000000i32 || h.max_lat_e7 > 900000000i32 ||
+        h.min_lon_e7 > h.max_lon_e7 || h.min_lat_e7 > h.max_lat_e7 ||
+        h.center_lat_e7 < -900000000i32 || h.center_lat_e7 > 900000000i32 ||
+        h.center_lon_e7 < -1800000000i32 || h.center_lon_e7 > 1800000000i32 {
+        fail .InvalidHeader { message: "invalid geographic bounds or centre" }
+    }
+    if areas[0u64].length == 0u64 || !areas[0u64].within(16384u64) {
+        fail .InvalidHeader { message: "root directory must fit in the first 16 KiB" }
+    }
+    for i in 0u64..4u64 {
+        let r = areas[i]
+        if r.length == 0u64 { continue }
+        if r.offset < PMTILES_HEADER_SIZE || !r.within(size) {
+            fail .InvalidHeader { message: "section $i is outside the archive" }
+        }
+        for j in 0u64..i {
+            if overlaps(r, areas[j]) {
+                fail .InvalidHeader { message: "sections $i and $j overlap" }
+            }
+        }
+    }
+}
+
+/// Resolve one step, then fetch the next absolute byte range only when needed.
+@derive(Copy, Eq, Show)
+pub enum Lookup {
+    Missing
+    Data { span: ByteRange }
+    Leaf { span: ByteRange }
+}
+
+/// An in-memory root directory for block-oriented or memory-mapped reads.
+pub struct ArchiveIndex {
+    pub header: PMTilesHeader
+    priv root: Vec<DirEntry>
+}
+
+const DIRECTORY_LIMIT: u64 = 8388608u64
+const ENTRY_LIMIT: u64 = 262144u64
+
+/// Bounded decompression for directory blocks, metadata and tile payloads.
+/// Image formats use None when their own codec is sufficient.
+pub fn decode_block(bytes: [u8], codec: Compression, max_bytes: u64) -> Vec<u8> fails { Error } {
+    match codec {
+        .None => {
+            if bytes.len() > max_bytes {
+                fail .InvalidDirectory { message: "block exceeds output limit" }
+            }
+            let out: Vec<u8> = Vec.with_capacity(bytes.len())
+            for b in bytes { out.push(b) }
+            out
+        }
+        .Gzip => try { std.compress.gzip.decompress(bytes, max_bytes)? } catch {
+            _ => fail .InvalidDirectory { message: "invalid or oversized gzip block" }
+        }
+        .Zstd => try { std.compress.zstd.decompress(bytes, max_bytes)? } catch {
+            _ => fail .InvalidDirectory { message: "invalid or oversized Zstandard block" }
+        }
+        .Brotli => fail .InvalidDirectory { message: "Brotli requires a host decoder" }
+        .Unknown => fail .InvalidDirectory { message: "unknown compression" }
+    }
+}
+
+priv fn validated_directory(h: PMTilesHeader, data: [u8]) -> Vec<DirEntry> fails { Error } {
+    if data.is_empty() || data.len() > DIRECTORY_LIMIT {
+        fail .InvalidDirectory { message: "empty or oversized directory block" }
+    }
+    let raw = decode_block(data, h.internal_compression, DIRECTORY_LIMIT)?
+    let cursor: u64 = 0u64
+    let count = read_varint(raw.view_of(), mut cursor)?
+    if count == 0u64 || count > ENTRY_LIMIT {
+        fail .InvalidDirectory { message: "directory entry count out of bounds" }
+    }
+    let entries = decode_directory(raw.view_of())?
+    let next_id: u64 = 0u64
+    for e in entries.view_of() {
+        let run = if e.run_length == 0u32 { 1u64 } else { e.run_length.to_u64() }
+        if e.tile_id < next_id || run > std.u64.MAX - e.tile_id {
+            fail .InvalidDirectory { message: "overlapping, unordered or overflowing tile runs" }
+        }
+        next_id = e.tile_id + run
+        let size = if e.run_length == 0u32 { h.leaf_dirs_length } else { h.tile_data_length }
+        let relative = ByteRange { offset: e.offset, length: e.length.to_u64() }
+        if relative.length == 0u64 || !relative.within(size) {
+            fail .InvalidDirectory { message: "entry points outside its section" }
+        }
+    }
+    entries
+}
+
+/// Open a complete archive or its prefix. Only the bytes through the end
+/// of the compressed root are required. The file size must be known.
+pub fn ArchiveIndex.open(prefix: [u8], file_size: u64) -> ArchiveIndex fails { Error } {
+    let h = PMTilesHeader.decode(prefix)?
+    h.validate(file_size)?
+    let end = h.root_dir_offset + h.root_dir_length
+    if end > prefix.len() {
+        fail .InvalidHeader { message: "prefix ends before the root directory" }
+    }
+    let root = validated_directory(h, prefix[h.root_dir_offset..end])?
+    ArchiveIndex { header: h, root }
+}
+
+priv fn resolve(h: PMTilesHeader, entries: [DirEntry], c: TileCoord) -> Lookup fails { Error } {
+    if !c.is_valid() { fail .InvalidTile { message: "coordinate outside XYZ grid" } }
+    if c.z < h.min_zoom || c.z > h.max_zoom { return .Missing }
+    let .Some(e) = find_dir_entry(entries, c.tile_id()) else { return .Missing }
+    let base = if e.run_length == 0u32 { h.leaf_dirs_offset } else { h.tile_data_offset }
+    let span = ByteRange { offset: checked_add_u64(base, e.offset, "entry offset")?, length: e.length.to_u64() }
+    if e.run_length == 0u32 { .Leaf { span } } else { .Data { span } }
+}
+
+pub fn ArchiveIndex.lookup(index: ArchiveIndex, coord: TileCoord) -> Lookup fails { Error } {
+    resolve(index.header, index.root.view_of(), coord)?
+}
+
+/// Resolve a compressed leaf fetched using a previous Leaf result.
+pub fn ArchiveIndex.lookup_leaf(index: ArchiveIndex, coord: TileCoord, block: [u8]) -> Lookup fails { Error } {
+    let entries = validated_directory(index.header, block)?
+    resolve(index.header, entries.view_of(), coord)?
+}
+
+/// Absolute range of a compressed tile from a complete archive. Limit
+/// recursion to four directory levels, even for cyclic leaf references.
+pub fn ArchiveIndex.tile_range(index: ArchiveIndex, file: [u8], coord: TileCoord) -> Option<ByteRange> fails { Error } {
+    let result = index.lookup(coord)?
+    for depth in 0u64..4u64 {
+        match result {
+            .Missing => { return .None }
+            .Data { span } => {
+                if !span.within(file.len()) { fail .InvalidTile { message: "truncated tile" } }
+                return .Some(span)
+            }
+            .Leaf { span } => {
+                if depth == 3u64 || !span.within(file.len()) {
+                    fail .InvalidDirectory { message: "truncated or excessively nested leaf" }
+                }
+                result = index.lookup_leaf(coord, file[span.offset..span.offset + span.length])?
+            }
+        }
+    }
+    .None
+}
+
+/// Read and decompress one tile. Missing coverage is distinct from a
+/// malformed archive. PNG, JPEG and other encoded images remain encoded.
+pub fn ArchiveIndex.tile(index: ArchiveIndex, file: [u8], coord: TileCoord, max_bytes: u64) -> Option<Vec<u8>> fails { Error } {
+    let .Some(span) = index.tile_range(file, coord)? else { return .None }
+    let bytes = file[span.offset..span.offset + span.length]
+    .Some(decode_block(bytes, index.header.tile_compression, max_bytes)?)
+}
+
+/// Read the decoded TileJSON metadata bytes, if present.
+pub fn ArchiveIndex.metadata(index: ArchiveIndex, file: [u8], max_bytes: u64) -> Vec<u8> fails { Error } {
+    let h = index.header
+    if h.metadata_length == 0u64 { return [] }
+    let span = ByteRange { offset: h.metadata_offset, length: h.metadata_length }
+    if !span.within(file.len()) { fail .InvalidHeader { message: "truncated metadata" } }
+    decode_block(file[span.offset..span.offset + span.length], h.internal_compression, max_bytes)?
+}

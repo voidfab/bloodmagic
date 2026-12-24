@@ -52,6 +52,13 @@ async function checkGuides(page) {
     await page.goto(url);
     await page.waitForSelector(".guide-content h1");
     assert.equal(await page.locator(".guide-content .badge-open").count(), 0, url + " unclosed code block");
+    if (url.includes("read=field-survey")) {
+      await page.waitForSelector("#rebuild-and-verify");
+      for (const pkg of ["bm_geo", "bm_map_tiles", "bm_map_topo", "bm_map_galaxy"]) {
+        const links = page.locator(`.guide-content a[href$="/api/${pkg}.html"]`);
+        assert.deepEqual(await links.allTextContents(), [pkg], "Package name changed in the guide");
+      }
+    }
     if (url.includes("read=industrial-components")) {
       await page.waitForSelector("#try-it-locally");
     }
@@ -119,7 +126,9 @@ async function main() {
         if (mode !== null) {
           await page.waitForFunction(index => {
             const tabs = document.querySelectorAll('.tabs [role="tab"], .mode-btn, .page-btn');
-            const tab = tabs[index];
+            // IDs are stable across layouts. Map Atlas places its newer
+            // LiDAR tab before Globe and Galaxy in the visual order.
+            const tab = [...tabs].find(t => t.dataset.mode === String(index)) || tabs[index];
             if (tab) return tab.matches('[aria-selected="true"], .active');
             return index === 1 && document.querySelector("#btn-pt-stage")?.classList.contains("active");
           }, Number(mode));

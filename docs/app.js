@@ -575,17 +575,19 @@ magic_set_look(2);          // LIT | BONE | HALFTONE | CRT | ASCII`
     id: "map_studio",
     cmdId: 14,
     name: "Map Atlas Studio",
-    primitive: "bm_map_tiles + bm_map_topo + bm_map_galaxy",
-    wasmSize: "31.0 KB",
-    wasmBytes: "31,753 B",
-    gpuMs: "1.87 ms",
-    wgslLines: "Topo + Normal + Satellite + Globe + 100K Galaxy",
+    primitive: "bm_geo + bm_map_tiles + bm_map_topo + bm_map_galaxy",
+    wasmSize: "51.5 KB",
+    wasmBytes: "52,740 B",
+    preview: "./web_map_studio/data/terrain.jpg",
+    summary: "Terrain · Imagery · LiDAR",
+    metrics: [["Renderer", "Blood + Canvas"], ["Tiles", "PMTiles v3"]],
+    wgslLines: "Mount St. Helens · USGS 3DEP",
     href: "./web_map_studio/",
-    tagline: "5-domain cartographic engine: Oklab Topo/Contours, Horn-Sobel Normal/Relief, Multispectral Satellite/NDVI/TIR/SAR, Orthographic 3D Globe + PMTiles Hilbert Quadtree & Spiral Galaxy A*.",
-    guarantees: "caps: [] · 0 WASM imports · 59 exports · 1.87 ms Metal",
-    code: `// web_map_studio — zero-import multi-domain atlas engine
-set_mode(4);                // 0:TOPO 1:NORMAL 2:SAT 3:GLOBE 4:GALAXY
-compute_hyperlane_route(2, 17);`
+    tagline: "Measure a transect, compare satellite imagery and pick LiDAR returns. Open GeoTIFF, PMTiles, LAS or LAZ files. Explore Globe and Galaxy.",
+    guarantees: "0 WASM imports · 71 exports · local file support",
+    code: `// Locate the crater probe within a 256 px elevation tile
+let tile = bm_map_tiles.TileCoord.new(13u8, 1315u32, 2908u32)?
+let raster = tile.raster(1u32, 1u32, 256u32)`
   },
   {
     id: "cinema_studio",
@@ -1335,7 +1337,8 @@ function updateStudioLinks() {
 
 function studioPlaceholder(sc) {
   return `
-    <canvas class="preview-canvas" id="preview-${sc.id}" aria-hidden="true"></canvas>
+    ${sc.preview ? `<img class="preview-canvas" loading="lazy" alt="" src="${sc.preview}">` :
+      `<canvas class="preview-canvas" id="preview-${sc.id}" aria-hidden="true"></canvas>`}
     <div class="preview-overlay">
       <div class="overlay-top">
         <span>${sc.wgslLines}</span>
@@ -1352,12 +1355,13 @@ function buildShowcaseCards() {
   const grid = document.getElementById("showcase-grid");
   grid.innerHTML = SHOWCASES.map((sc) => {
     const cmd = COMMANDS[sc.cmdId];
+    const metrics = sc.metrics ?? [["GPU Pass", sc.gpuMs], ["Heap Allocs", "0 / frame"]];
     return `
       <article class="showcase-card" data-showcase="${sc.id}">
         <div class="card-head">
           <div class="card-title-wrap">
             <div class="card-title">${sc.name}</div>
-            <div class="card-spec"><strong>${sc.primitive}</strong> &middot; ${sc.wasmSize} WASM &middot; ${sc.gpuMs} GPU</div>
+            <div class="card-spec"><strong>${sc.primitive}</strong> &middot; ${sc.wasmSize} WASM &middot; ${sc.summary ?? sc.gpuMs + " GPU"}</div>
           </div>
           <button class="mini-btn btn-card-flip" data-showcase="${sc.id}">View code</button>
         </div>
@@ -1370,8 +1374,9 @@ function buildShowcaseCards() {
           <div class="stage-inspect">
             <div class="inspect-metrics">
               <div class="inspect-cell"><div class="k">WASM Core</div><div class="v">${sc.wasmSize}</div></div>
-              <div class="inspect-cell"><div class="k">GPU Pass</div><div class="v">${sc.gpuMs}</div></div>
-              <div class="inspect-cell"><div class="k">Heap Allocs</div><div class="v">0 / frame</div></div>
+              ${metrics.map(([label, value]) => `
+                <div class="inspect-cell"><div class="k">${label}</div><div class="v">${value}</div></div>
+              `).join("")}
             </div>
             <pre class="code-block">${highlightBlood(sc.code || cmd.code)}</pre>
           </div>
