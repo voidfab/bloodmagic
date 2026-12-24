@@ -994,6 +994,21 @@ set_mode(2); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 36 exports · 0.78 ms Metal",
     code: `// web_net_proto — zero-import HTTP/WS + DNS + PCAP + Net Sim
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "transport_raft",
+    cmdId: 41,
+    name: "Transport Raft Studio",
+    primitive: "bm_raft_core + bm_quic_frame + bm_tls_record + bm_sdp_rtp",
+    wasmSize: "24.8 KB",
+    wasmBytes: "25,424 B",
+    gpuMs: "0.79 ms",
+    wgslLines: "5-Node Raft + QUIC v1 + TLS 1.3 Framing + SDP/RTP",
+    href: "./web_transport_raft/",
+    tagline: "5-node Raft consensus w/ split-brain safety, RFC 9000 QUIC varint/frame codec, TLS 1.3 wire framing (not crypto) & SDP/RTP/RTCP jitter.",
+    guarantees: "caps: [] · 0 WASM imports · 46 exports · 0.79 ms Metal",
+    code: `// web_transport_raft — zero-import Raft + QUIC + TLS + RTP
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

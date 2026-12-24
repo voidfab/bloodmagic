@@ -120,6 +120,7 @@
     { slug: "web_terrain_audio", title: "Terrain & Audio Studio", pkg: "bm_terrain_erosion", desc: "Hydraulic/thermal terrain erosion, SAH BVH raycast, modular audio DAG & Flexbox solver." },
     { slug: "web_timeline_studio", title: "Timeline Studio", pkg: "bm_timeline", desc: "Multi-track keyframe sequencer and easing curves." },
     { slug: "web_toast_studio", title: "Toast & Sheet Studio", pkg: "bm_toast_sheet", desc: "Physics toasts and 4-edge snap-detent drawers." },
+    { slug: "web_transport_raft", title: "Transport Raft Studio", pkg: "bm_raft_core", desc: "5-node Raft consensus w/ partitions, RFC 9000 QUIC varint/frame codec, TLS 1.3 wire framing (not crypto) & SDP/RTP/RTCP jitter." },
     { slug: "web_tree_studio", title: "Tree Studio", pkg: "bm_tree", desc: "100K-node outliner with fuzzy filter and DnD." },
     { slug: "web_vault_cas", title: "Vault CAS Studio", pkg: "bm_crypto_hash", desc: "SHA-256/BLAKE2s/HKDF, LZ4F/Huffman codecs, domain-separated Merkle CAS & GC, BPD1 delta & 3-way merge." },
     { slug: "web_vector_studio", title: "Vector Studio", pkg: "bm_vector", desc: "Earcut polygon triangulation, gradients and icons." },

@@ -562,6 +562,30 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
       rect(222+i*10, 134, 8, 10, (i===5||i===6||i===11) ? accent : ok);
     }
     label("AIMD · RFC 6298", 224, 154, muted, 9);
+  } else if (id === "transport_raft") {
+    pane(6, 8, 198, 158, "RAFT 5-NODE SPLIT");
+    path([[46,56],[46,118]], accent, 1.8);
+    path([[132,48],[172,88]], ok, 1.5);
+    path([[172,88],[132,126]], ok, 1.5);
+    path([[132,48],[132,126]], accent, 1.8);
+    path([[86,34],[86,144]], "#ff4d4d", 1.5);
+    for (const [x,y,ink] of [[46,56,accent],[46,118,"#ff4d4d"],[132,48,ok],[172,88,ok],[132,126,accent]]) {
+      rect(x-12, y-12, 24, 24, bg, ink);
+      rect(x-5, y-5, 10, 10, ink);
+    }
+    label("MIN 2/5  |  MAJ 3/5", 22, 152, muted, 9);
+    pane(212, 8, 182, 76, "QUIC / TLS 1.3 WIRE");
+    for (const [i,[w,ink]] of [[44,accent2],[76,accent],[124,ok],[158,muted]].entries()) {
+      rect(222, 34+i*11, 162, 6, bg);
+      rect(222, 34+i*11, w, 6, ink);
+    }
+    pane(212, 92, 182, 74, "SDP / RTP JITTER");
+    const jt = [];
+    for (let i=0; i<=15; i++) {
+      jt.push([222+i*10, 142-Math.round(i*1.8+6*Math.sin(t+i*0.7))]);
+    }
+    path(jt, ok, 1.8);
+    label("SEQ WRAP · SSRC", 224, 154, muted, 9);
   } else if (id === "cad_nurbs") {
     grid();
     const project = (u,v) => {
