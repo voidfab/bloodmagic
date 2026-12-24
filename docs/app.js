@@ -638,6 +638,21 @@ step_studio(dt_ms);`
     code: `// window.__bloodmagic — universal automation bridge
 window.__bloodmagic.click("@e3");
 window.__bloodmagic.assertState("#route", "2");`
+  },
+  {
+    cmdId: 19,
+    name: "Synth & Rig Studio",
+    primitive: "bm_synth_dsp + bm_postfx + bm_rig_ik + bm_lsystem",
+    wasmSize: "20.5 KB",
+    wasmBytes: "20,981 B",
+    gpuMs: "0.59 ms",
+    wgslLines: "Dark Aero FABRIK IK + PolyBLEP/FFT + 3D L-System",
+    href: "./web_synth_rig/",
+    tagline: "Dark Aero FABRIK IK puppet w/ spring tail, PolyBLEP synth + 128-pt FFT spectrum (WebAudio on click), 3D L-System growth & window.__bloodmagic automation.",
+    guarantees: "caps: [] · 0 WASM imports · 28 exports · 0.59 ms Metal",
+    code: `// web_synth_rig — zero-import synth + IK + L-system
+set_mode(0); ik_set_target(0.6, 0.7);
+step_studio(dt_ms);`
   }
 ];
 
