@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use bloodmagic_gpui::{
-    abi_version, HeadlessHost, Modifiers, PointerKind, SurfaceHost, WidgetKind,
+    abi_version, HeadlessHost, Modifiers, PointerKind, SignalBinding, SignalId, SurfaceHost,
+    WidgetKind,
 };
 use image::{ImageBuffer, Rgba, RgbaImage};
 
@@ -27,6 +28,12 @@ pub struct WidgetProofCapture {
     pub max_us: u32,
     pub max_allocs: u64,
     pub iosurface_id: u32,
+    pub zero_copy: bool,
+    pub param_scalar: i64,
+    pub dirty_epoch: i64,
+    pub selected_index: i64,
+    pub derived_summary: i64,
+    pub signal_events: usize,
     pub rgba: Vec<u8>,
 }
 
@@ -58,9 +65,19 @@ pub fn capture_widget(
     let logical_h = phys_h as f32 / SCALE;
     let mut host = HeadlessHost::new(kind, logical_w, logical_h, SCALE)
         .map_err(|e| format!("create {kind:?}: {e}"))?;
+    let zero_copy = host
+        .surface()
+        .zero_copy_active()
+        .map_err(|e| format!("zero_copy_active {kind:?}: {e}"))?;
     host.surface_mut()
         .set_theme(theme.to_bm_theme())
         .map_err(|e| format!("set_theme {kind:?}: {e}"))?;
+    let mut binding = SignalBinding::from_surface(host.surface())
+        .map_err(|e| format!("signal_binding {kind:?}: {e}"))?;
+    let target_param = 100 + (kind.as_raw() as i64) * 5;
+    binding
+        .push_host(host.surface_mut(), SignalId::ParamScalar, target_param)
+        .map_err(|e| format!("push param signal {kind:?}: {e}"))?;
 
     for _ in 0..WARMUP_FRAMES {
         host.render_frame(16.6667, |_| ())
@@ -73,6 +90,7 @@ pub fn capture_widget(
     let mut max_allocs = 0u64;
     let mut iosurface_id = 0u32;
     let mut last_rgba = Vec::new();
+    let mut signal_events = 0usize;
 
     for frame in 0..MEASURED_FRAMES {
         let t = frame as f32 / MEASURED_FRAMES as f32;
@@ -114,6 +132,23 @@ pub fn capture_widget(
         if is_last {
             last_rgba = frame_rgba;
         }
+        signal_events += binding
+            .pull_events(host.surface_mut())
+            .map_err(|e| format!("poll signals {kind:?}: {e}"))?
+            .len();
+    }
+
+    let theme_v = binding.value(SignalId::ThemeId);
+    let param_scalar = binding.value(SignalId::ParamScalar);
+    let dirty_epoch = binding.value(SignalId::DirtyEpoch);
+    let selected_index = binding.value(SignalId::SelectedIndex);
+    let derived_summary = binding.value(SignalId::DerivedSummary);
+    let expected_derived = theme_v * 1000 + param_scalar + dirty_epoch + selected_index;
+    if derived_summary != expected_derived {
+        return Err(format!(
+            "{} derived signal mismatch: expected {expected_derived}, got {derived_summary}",
+            kind.name()
+        ));
     }
 
     if max_allocs != 0 {
@@ -140,6 +175,12 @@ pub fn capture_widget(
         max_us,
         max_allocs,
         iosurface_id,
+        zero_copy,
+        param_scalar,
+        dirty_epoch,
+        selected_index,
+        derived_summary,
+        signal_events,
         rgba: last_rgba,
     })
 }
@@ -456,23 +497,32 @@ pub fn generate_proof_png(out_path: &Path) -> Result<Vec<WidgetProofCapture>, St
     let body_h = PROOF_H as i32 - body_y - status_h - pad;
     let body_w = PROOF_W as i32 - pad * 2;
 
-    let top_h = (body_h as f32 * 0.54).round() as i32;
-    let bot_h = body_h - top_h - gap;
-    let top_w = (body_w - gap) / 2;
-    let top_w_r = body_w - gap - top_w;
-    let bot_w = (body_w - gap * 2) / 3;
-    let bot_w_r = body_w - gap * 2 - bot_w * 2;
+    let row_h = (body_h - gap * 2) / 3;
+    let row_h_last = body_h - gap * 2 - row_h * 2;
+    let w3 = (body_w - gap * 2) / 3;
+    let w3_r = body_w - gap * 2 - w3 * 2;
+    let w4 = (body_w - gap * 3) / 4;
+    let w4_r = body_w - gap * 3 - w4 * 3;
+
+    let y0 = body_y;
+    let y1 = body_y + row_h + gap;
+    let y2 = body_y + (row_h + gap) * 2;
 
     let inner_inset = 2 * s;
     let pane_specs = [
-        (WidgetKind::Charts, HostThemeId::Obsidian, pad, body_y, top_w, top_h, true),
-        (WidgetKind::NodeGraph, HostThemeId::Obsidian, pad + top_w + gap, body_y, top_w_r, top_h, false),
-        (WidgetKind::Optics, HostThemeId::Phosphor, pad, body_y + top_h + gap, bot_w, bot_h, false),
-        (WidgetKind::Dock, HostThemeId::Paper, pad + bot_w + gap, body_y + top_h + gap, bot_w, bot_h, false),
-        (WidgetKind::Timeline, HostThemeId::Obsidian, pad + (bot_w + gap) * 2, body_y + top_h + gap, bot_w_r, bot_h, false),
+        (WidgetKind::Charts, HostThemeId::Obsidian, pad, y0, w3, row_h, true),
+        (WidgetKind::NodeGraph, HostThemeId::Obsidian, pad + w3 + gap, y0, w3, row_h, false),
+        (WidgetKind::Optics, HostThemeId::Phosphor, pad + (w3 + gap) * 2, y0, w3_r, row_h, false),
+        (WidgetKind::Dock, HostThemeId::Paper, pad, y1, w3, row_h, false),
+        (WidgetKind::Timeline, HostThemeId::Obsidian, pad + w3 + gap, y1, w3, row_h, false),
+        (WidgetKind::DevTools, HostThemeId::Obsidian, pad + (w3 + gap) * 2, y1, w3_r, row_h, false),
+        (WidgetKind::CanvasPro, HostThemeId::Obsidian, pad, y2, w4, row_h_last, false),
+        (WidgetKind::Markdown, HostThemeId::Paper, pad + w4 + gap, y2, w4, row_h_last, false),
+        (WidgetKind::Tree, HostThemeId::Obsidian, pad + (w4 + gap) * 2, y2, w4, row_h_last, false),
+        (WidgetKind::EffectsSummary, HostThemeId::Phosphor, pad + (w4 + gap) * 3, y2, w4_r, row_h_last, false),
     ];
 
-    let mut captures = Vec::with_capacity(5);
+    let mut captures = Vec::with_capacity(WidgetKind::ALL.len());
     for (kind, th, _, _, pw, ph, _) in pane_specs {
         let cap_w = (pw - inner_inset * 2) as u32;
         let cap_h = (ph - inner_inset * 2) as u32;
@@ -511,10 +561,10 @@ pub fn generate_proof_png(out_path: &Path) -> Result<Vec<WidgetProofCapture>, St
     let title_x = (pad + 142) as f64;
     overlay.draw("BloodMagic Host", title_x, 62.0, FONT_BOLD, 34.0, fg);
     let subtitle = format!(
-        "GPUI 0.2 Flex Chrome  ·  bm_cabi v{}  ·  Metal IOSurface  ·  2560x1440 Retina 2x",
+        "GPUI 0.2  ·  bm_cabi v{}  ·  10 Metal Widgets  ·  bm_signals Bridge  ·  2560x1440 Retina",
         abi_version()
     );
-    overlay.draw(&subtitle, title_x + 300.0, 60.0, FONT_UI, 22.0, muted);
+    overlay.draw(&subtitle, title_x + 295.0, 60.0, FONT_UI, 20.0, muted);
 
     let total_avg_us: f64 = captures.iter().map(|c| c.avg_us).sum::<f64>() / captures.len() as f64;
     let hero = &captures[0];
@@ -561,12 +611,16 @@ pub fn generate_proof_png(out_path: &Path) -> Result<Vec<WidgetProofCapture>, St
     );
 
     let mut tab_x = pad;
-    let tab_h = 52;
+    let tab_h = 48;
     let tab_y = header_h + (toolbar_h - tab_h) / 2;
     for (idx, kind) in WidgetKind::ALL.into_iter().enumerate() {
-        let label = format!("{}  {}", idx + 1, kind.name());
-        let tw = overlay.measure(&label, FONT_UI, 22.0);
-        let tab_w = tw as i32 + 54;
+        let short_name = match kind {
+            WidgetKind::EffectsSummary => "Effects",
+            _ => kind.name(),
+        };
+        let label = format!("{} {}", (idx + 1) % 10, short_name);
+        let tw = overlay.measure(&label, FONT_UI, 18.0);
+        let tab_w = tw as i32 + 34;
         let is_active = kind == WidgetKind::Charts;
         draw_rounded_box(
             &mut canvas,
@@ -574,19 +628,19 @@ pub fn generate_proof_png(out_path: &Path) -> Result<Vec<WidgetProofCapture>, St
             tab_y,
             tab_w,
             tab_h,
-            12.0,
+            10.0,
             if is_active { active_bg } else { pill },
             Some((2.0, if is_active { border_act } else { border })),
         );
         overlay.draw(
             &label,
-            (tab_x + 27) as f64,
-            (tab_y + 34) as f64,
+            (tab_x + 17) as f64,
+            (tab_y + 31) as f64,
             if is_active { FONT_BOLD } else { FONT_UI },
-            22.0,
+            18.0,
             if is_active { fg } else { muted },
         );
-        tab_x += tab_w + 14;
+        tab_x += tab_w + 10;
     }
 
     let mut rx = PROOF_W as i32 - pad;
@@ -658,40 +712,41 @@ pub fn generate_proof_png(out_path: &Path) -> Result<Vec<WidgetProofCapture>, St
         );
 
         let badge = format!(
-            "{} · {} · {:.0} us · {} allocs · #{}",
+            "{} · {:.0}us · {}a · #{} · sig={} (p={})",
             kind.name(),
-            th.name(),
             cap.avg_us,
             cap.max_allocs,
-            cap.iosurface_id
+            cap.iosurface_id,
+            cap.derived_summary,
+            cap.param_scalar,
         );
-        let bw = overlay.measure(&badge, FONT_MONO, 18.0) as i32 + 44;
-        let bh = 38;
-        let bx = px + 18;
-        let by = py + 18;
+        let bw = overlay.measure(&badge, FONT_MONO, 15.0) as i32 + 38;
+        let bh = 32;
+        let bx = px + 14;
+        let by = py + 14;
         draw_rounded_box(
             &mut canvas,
             bx,
             by,
             bw,
             bh,
-            10.0,
-            [11, 14, 20, 212],
-            Some((1.5, HostPalette::rgba_u8(th.palette().border_active, 190))),
+            8.0,
+            [11, 14, 20, 218],
+            Some((1.5, HostPalette::rgba_u8(th.palette().border_active, 195))),
         );
         draw_circle(
             &mut canvas,
-            (bx + 20) as f32,
+            (bx + 16) as f32,
             (by + bh / 2) as f32,
-            5.5,
-            HostPalette::rgba_u8(th.palette().accent, 255),
+            5.0,
+            HostPalette::rgba_u8(if cap.zero_copy { th.palette().ok } else { th.palette().accent }, 255),
         );
         overlay.draw(
             &badge,
-            (bx + 34) as f64,
-            (by + 25) as f64,
+            (bx + 28) as f64,
+            (by + 21) as f64,
             FONT_MONO,
-            18.0,
+            15.0,
             [230, 237, 243, 255],
         );
     }
@@ -700,26 +755,31 @@ pub fn generate_proof_png(out_path: &Path) -> Result<Vec<WidgetProofCapture>, St
     let status_y = PROOF_H as i32 - status_h;
     fill_rect(&mut canvas, 0, status_y, PROOF_W as i32, status_h, chrome);
     fill_rect(&mut canvas, 0, status_y, PROOF_W as i32, 2, border);
-    let left_status = "Events: Pointer · Scroll · Key -> BloodMagicView   |   Shortcuts: [1-5] Widget  [T] Theme";
+    let total_events: usize = captures.iter().map(|c| c.signal_events).sum();
+    let zc_count = captures.iter().filter(|c| c.zero_copy).count();
+    let left_status = format!(
+        "bm_signals: hero[param={}, epoch={}, sel={}, derived={}]  ·  {} events drained",
+        hero.param_scalar, hero.dirty_epoch, hero.selected_index, hero.derived_summary, total_events
+    );
     overlay.draw(
-        left_status,
+        &left_status,
         pad as f64,
         (status_y + 42) as f64,
         FONT_MONO,
-        19.0,
+        18.0,
         muted,
     );
 
     let right_status = format!(
-        "5/5 widgets verified  ·  3/3 themes synced  ·  steady-state heap allocs: 0  ·  avg {total_avg_us:.1} us/widget"
+        "10/10 widgets · zero-copy {zc_count}/10 · 0 steady allocs · avg {total_avg_us:.1} us/widget"
     );
-    let rsw = overlay.measure(&right_status, FONT_MONO, 19.0);
+    let rsw = overlay.measure(&right_status, FONT_MONO, 18.0);
     overlay.draw(
         &right_status,
         PROOF_W as f64 - pad as f64 - rsw,
         (status_y + 42) as f64,
         FONT_MONO,
-        19.0,
+        18.0,
         accent,
     );
 

@@ -13,6 +13,7 @@
 #define BMC_MAX_SURFACES 64u
 #define BMC_MAX_BUFS 10u
 #define BMC_MAX_DIM 8192u
+#define BMC_SIGNAL_EVENT_CAP 64u
 
 /* Buffer slot conventions shared with src/cabi.blood:
  * Charts:         0=uniform(640), 1=data(20480), 2=badge(245760)
@@ -53,6 +54,11 @@ typedef struct BmcSurface {
     uint8_t skip_readback;
     uint32_t num_bufs;
     uint32_t iosurface_id;
+    int64_t signal_vals[BM_SIGNAL_COUNT];
+    uint64_t signal_epoch;
+    uint32_t event_head;
+    uint32_t event_count;
+    BmSignalEvent event_ring[BMC_SIGNAL_EVENT_CAP];
     uint32_t buf_sizes[BMC_MAX_BUFS];
     void *buf_ptrs[BMC_MAX_BUFS];
     __strong id<MTLBuffer> bufs[BMC_MAX_BUFS];
@@ -104,6 +110,80 @@ __attribute__((weak)) int32_t bm_cabi_blood_pack(
 }
 __attribute__((weak)) uint64_t bm_cabi_blood_heap_allocs(void) {
     return 0u;
+}
+__attribute__((weak)) int64_t bm_cabi_blood_eval_signals(
+    int64_t theme_id,
+    int64_t param_scalar,
+    int64_t dirty_epoch,
+    int64_t selected_index) {
+    int64_t th = theme_id < 0 ? 0 : (theme_id > 2 ? 2 : theme_id);
+    int64_t ps = param_scalar < 25 ? 25 : (param_scalar > 400 ? 400 : param_scalar);
+    int64_t ep = dirty_epoch < 0 ? 0 : dirty_epoch;
+    return th * 1000 + ps + ep + selected_index;
+}
+
+static void bmc_push_signal_event(
+    BmcSurface *s,
+    uint32_t signal_id,
+    uint32_t source,
+    int64_t value,
+    uint64_t epoch) {
+    uint32_t idx = (s->event_head + s->event_count) % BMC_SIGNAL_EVENT_CAP;
+    if (s->event_count == BMC_SIGNAL_EVENT_CAP) {
+        idx = s->event_head;
+        s->event_head = (s->event_head + 1u) % BMC_SIGNAL_EVENT_CAP;
+    } else {
+        s->event_count += 1u;
+    }
+    s->event_ring[idx].signal_id = signal_id;
+    s->event_ring[idx].source = source;
+    s->event_ring[idx].value = value;
+    s->event_ring[idx].epoch = epoch;
+}
+
+static int32_t bmc_set_signal_internal(
+    BmcSurface *s,
+    uint32_t signal_id,
+    int64_t raw_value,
+    uint32_t source,
+    uint8_t mark_dirty) {
+    int64_t val = raw_value;
+    switch (signal_id) {
+    case BM_SIGNAL_THEME_ID:
+        if (val < 0) val = 0;
+        else if (val > 2) val = 2;
+        break;
+    case BM_SIGNAL_PARAM_SCALAR:
+        if (val < 25) val = 25;
+        else if (val > 400) val = 400;
+        break;
+    case BM_SIGNAL_DIRTY_EPOCH:
+        if (val < 0) val = 0;
+        break;
+    case BM_SIGNAL_SELECTED_INDEX:
+        break;
+    default:
+        return BM_ERR_INVALID_ARG;
+    }
+    if (s->signal_vals[signal_id] == val) {
+        return BM_OK;
+    }
+    s->signal_vals[signal_id] = val;
+    s->signal_epoch += 1u;
+    bmc_push_signal_event(s, signal_id, source, val, s->signal_epoch);
+    if (mark_dirty) {
+        s->dirty = 1u;
+    }
+    int64_t derived = bm_cabi_blood_eval_signals(
+        s->signal_vals[BM_SIGNAL_THEME_ID],
+        s->signal_vals[BM_SIGNAL_PARAM_SCALAR],
+        s->signal_vals[BM_SIGNAL_DIRTY_EPOCH],
+        s->signal_vals[BM_SIGNAL_SELECTED_INDEX]);
+    if (derived != s->signal_vals[BM_SIGNAL_DERIVED_SUMMARY]) {
+        s->signal_vals[BM_SIGNAL_DERIVED_SUMMARY] = derived;
+        bmc_push_signal_event(s, BM_SIGNAL_DERIVED_SUMMARY, BM_SIGNAL_SRC_DERIVED, derived, s->signal_epoch);
+    }
+    return BM_OK;
 }
 
 static uint64_t bmc_now_ns(void) {
@@ -222,6 +302,11 @@ static void bmc_free_slot(BmcSurface *s) {
     memset(&s->active, 0, sizeof(s->active));
     s->generation = 0u;
     s->num_bufs = 0u;
+    memset(s->signal_vals, 0, sizeof(s->signal_vals));
+    s->signal_epoch = 0u;
+    s->event_head = 0u;
+    s->event_count = 0u;
+    memset(s->event_ring, 0, sizeof(s->event_ring));
 }
 
 static int32_t bmc_alloc_buf(BmcSurface *s, uint32_t idx, uint32_t bytes) {
@@ -539,6 +624,15 @@ uint64_t bmc_surface_create(uint32_t widget_kind, uint32_t width, uint32_t heigh
         s->dirty = 1u;
         s->last_gpu_us = 0u;
         s->skip_readback = 0u;
+        s->signal_vals[BM_SIGNAL_THEME_ID] = 0;
+        s->signal_vals[BM_SIGNAL_PARAM_SCALAR] = 100;
+        s->signal_vals[BM_SIGNAL_DIRTY_EPOCH] = 0;
+        s->signal_vals[BM_SIGNAL_SELECTED_INDEX] = 0;
+        s->signal_vals[BM_SIGNAL_DERIVED_SUMMARY] = bm_cabi_blood_eval_signals(0, 100, 0, 0);
+        s->signal_epoch = 0u;
+        s->event_head = 0u;
+        s->event_count = 0u;
+        memset(s->event_ring, 0, sizeof(s->event_ring));
         s->dev = dev;
         s->queue = queue;
 
@@ -582,8 +676,10 @@ int32_t bmc_surface_pointer(uint64_t handle, uint32_t kind, float x, float y, ui
     s->ptr_x = x;
     s->ptr_y = y;
     s->ptr_mods = mods;
-    if (kind == BM_POINTER_DOWN) s->ptr_down = 1u;
-    else if (kind == BM_POINTER_UP) s->ptr_down = 0u;
+    if (kind == BM_POINTER_DOWN) {
+        s->ptr_down = 1u;
+        (void)bmc_set_signal_internal(s, BM_SIGNAL_SELECTED_INDEX, (int64_t)(x / 64.0f), BM_SIGNAL_SRC_BLOOD, 0u);
+    } else if (kind == BM_POINTER_UP) s->ptr_down = 0u;
     s->dirty = 1u;
     return BM_OK;
 }
@@ -608,7 +704,9 @@ int32_t bmc_surface_key(uint64_t handle, uint32_t keycode, uint32_t mods) {
     if (keycode == 32u) {
         s->paused = s->paused ? 0u : 1u;
     } else if (keycode == 116u || keycode == 84u) {
-        s->theme_id = (s->theme_id + 1u) % 4u;
+        uint32_t next_theme = (s->theme_id + 1u) % 3u;
+        s->theme_id = next_theme;
+        (void)bmc_set_signal_internal(s, BM_SIGNAL_THEME_ID, (int64_t)next_theme, BM_SIGNAL_SRC_BLOOD, 0u);
     } else if (keycode == 114u || keycode == 82u) {
         s->scroll_x = 0.0f;
         s->scroll_y = 0.0f;
@@ -622,6 +720,7 @@ int32_t bmc_surface_set_theme(uint64_t handle, uint32_t theme_id) {
     BmcSurface *s = bmc_resolve(handle, NULL);
     if (!s) return BM_ERR_INVALID_HANDLE;
     s->theme_id = theme_id;
+    (void)bmc_set_signal_internal(s, BM_SIGNAL_THEME_ID, (int64_t)(theme_id % 3u), BM_SIGNAL_SRC_HOST, 0u);
     s->dirty = 1u;
     return BM_OK;
 }
@@ -644,6 +743,72 @@ int32_t bmc_surface_iosurface_info(uint64_t handle, BmIOSurfaceInfo *out_info) {
     out_info->height = s->height;
     out_info->skip_readback = s->skip_readback;
     memset(out_info->reserved, 0, sizeof(out_info->reserved));
+    return BM_OK;
+}
+
+int32_t bmc_surface_get_mtl_texture(uint64_t handle, const void **out_ptr) {
+    if (!out_ptr) return BM_ERR_NULL_OUT;
+    *out_ptr = NULL;
+    BmcSurface *s = bmc_resolve(handle, NULL);
+    if (!s) return BM_ERR_INVALID_HANDLE;
+    if (s->mtl_texture != nil) {
+        *out_ptr = (__bridge const void *)s->mtl_texture;
+    }
+    return BM_OK;
+}
+
+int32_t bmc_surface_get_iosurface_ref(uint64_t handle, const void **out_ptr) {
+    if (!out_ptr) return BM_ERR_NULL_OUT;
+    *out_ptr = NULL;
+    BmcSurface *s = bmc_resolve(handle, NULL);
+    if (!s) return BM_ERR_INVALID_HANDLE;
+    if (s->iosurface != NULL) {
+        *out_ptr = (const void *)s->iosurface;
+    }
+    return BM_OK;
+}
+
+int32_t bmc_surface_sync_signal(uint64_t handle, uint32_t signal_id, int64_t value) {
+    BmcSurface *s = bmc_resolve(handle, NULL);
+    if (!s) return BM_ERR_INVALID_HANDLE;
+    if (signal_id >= BM_SIGNAL_DERIVED_SUMMARY) return BM_ERR_INVALID_ARG;
+    int32_t rc = bmc_set_signal_internal(s, signal_id, value, BM_SIGNAL_SRC_HOST, 1u);
+    if (rc == BM_OK && signal_id == BM_SIGNAL_THEME_ID) {
+        s->theme_id = (uint32_t)s->signal_vals[BM_SIGNAL_THEME_ID];
+    }
+    return rc;
+}
+
+int32_t bmc_surface_get_signal(uint64_t handle, uint32_t signal_id, int64_t *out_value) {
+    if (!out_value) return BM_ERR_NULL_OUT;
+    BmcSurface *s = bmc_resolve(handle, NULL);
+    if (!s) return BM_ERR_INVALID_HANDLE;
+    if (signal_id >= BM_SIGNAL_COUNT) return BM_ERR_INVALID_ARG;
+    *out_value = s->signal_vals[signal_id];
+    return BM_OK;
+}
+
+int32_t bmc_surface_poll_signal_events(
+    uint64_t handle,
+    BmSignalEvent *out_events,
+    uint32_t max_events,
+    uint32_t *out_count) {
+    if (!out_count) return BM_ERR_NULL_OUT;
+    if (max_events > 0u && !out_events) return BM_ERR_NULL_OUT;
+    BmcSurface *s = bmc_resolve(handle, NULL);
+    if (!s) return BM_ERR_INVALID_HANDLE;
+    if (max_events == 0u) {
+        *out_count = s->event_count;
+        return BM_OK;
+    }
+    uint32_t n = s->event_count < max_events ? s->event_count : max_events;
+    for (uint32_t i = 0u; i < n; ++i) {
+        uint32_t idx = (s->event_head + i) % BMC_SIGNAL_EVENT_CAP;
+        out_events[i] = s->event_ring[idx];
+    }
+    s->event_head = (s->event_head + n) % BMC_SIGNAL_EVENT_CAP;
+    s->event_count -= n;
+    *out_count = n;
     return BM_OK;
 }
 
@@ -781,6 +946,13 @@ int32_t bmc_surface_step_and_render(uint64_t handle, float dt_ms, BmFrameView *o
     uint32_t gpu_us = s->last_gpu_us;
 
     if (was_dirty) {
+        (void)bmc_set_signal_internal(
+            s,
+            BM_SIGNAL_DIRTY_EPOCH,
+            s->signal_vals[BM_SIGNAL_DIRTY_EPOCH] + 1,
+            BM_SIGNAL_SRC_BLOOD,
+            0u);
+        float param_scroll = (float)(s->signal_vals[BM_SIGNAL_PARAM_SCALAR] - 100) * 0.05f;
         int32_t prc = bm_cabi_blood_pack(
             (uint64_t)slot_idx,
             s->widget_kind,
@@ -792,8 +964,8 @@ int32_t bmc_surface_step_and_render(uint64_t handle, float dt_ms, BmFrameView *o
             s->ptr_x,
             s->ptr_y,
             (uint32_t)s->ptr_down,
-            s->scroll_x,
-            s->scroll_y,
+            s->scroll_x + param_scroll,
+            s->scroll_y + param_scroll,
             s->last_key,
             s->key_seq,
             (uint32_t)s->paused);

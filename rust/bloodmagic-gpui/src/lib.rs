@@ -8,7 +8,7 @@ pub mod gpui_element;
 pub use host::{FrameTelemetry, HeadlessHost, HostViewport, SurfaceHost};
 pub use surface::{
     abi_version, BloodSurface, BmError, FrameSnapshot, IOSurfaceFrame, IOSurfaceInfo, Modifiers,
-    PointerKind, ThemeId, WidgetKind,
+    PointerKind, SignalBinding, SignalEvent, SignalId, SignalSource, ThemeId, WidgetKind,
 };
 
 #[cfg(feature = "gpui")]
@@ -80,6 +80,85 @@ mod tests {
         assert_eq!(offset_of!(sys::BmIOSurfaceInfo, width), 16);
         assert_eq!(offset_of!(sys::BmIOSurfaceInfo, height), 20);
         assert_eq!(offset_of!(sys::BmIOSurfaceInfo, skip_readback), 24);
+    }
+
+    #[test]
+    fn ffi_signal_event_layout_parity() {
+        assert_eq!(size_of::<sys::BmSignalEvent>(), 24);
+        assert_eq!(align_of::<sys::BmSignalEvent>(), 8);
+        assert_eq!(offset_of!(sys::BmSignalEvent, signal_id), 0);
+        assert_eq!(offset_of!(sys::BmSignalEvent, source), 4);
+        assert_eq!(offset_of!(sys::BmSignalEvent, value), 8);
+        assert_eq!(offset_of!(sys::BmSignalEvent, epoch), 16);
+    }
+
+    #[test]
+    fn zero_copy_handles_exported_for_all_widgets() {
+        for kind in WidgetKind::ALL {
+            let surface = BloodSurface::new(kind, 240, 135, 1.0).expect("create");
+            let info = surface.iosurface_info().expect("info");
+            let tex = surface.mtl_texture_ptr().expect("mtl_texture_ptr");
+            let io_ref = surface.iosurface_ref().expect("iosurface_ref");
+            assert_eq!(tex, info.mtl_texture_ptr);
+            assert!(!tex.is_null());
+            assert!(!io_ref.is_null());
+            assert!(surface.zero_copy_active().expect("zero_copy_active"));
+        }
+    }
+
+    #[test]
+    fn bidirectional_signal_bridge_and_derived_summary() {
+        let mut s = BloodSurface::new(WidgetKind::Charts, 320, 180, 1.0).expect("create");
+        let mut binding = SignalBinding::from_surface(&s).expect("binding");
+        assert_eq!(binding.value(SignalId::ThemeId), 0);
+        assert_eq!(binding.value(SignalId::ParamScalar), 100);
+        assert_eq!(binding.value(SignalId::DirtyEpoch), 0);
+        assert_eq!(binding.value(SignalId::SelectedIndex), 0);
+        assert_eq!(binding.value(SignalId::DerivedSummary), 100);
+
+        assert_eq!(
+            s.set_signal(SignalId::DerivedSummary, 999),
+            Err(BmError::InvalidArg)
+        );
+
+        binding.push_host(&mut s, SignalId::ThemeId, 2).expect("theme");
+        assert_eq!(s.theme(), ThemeId::HighContrast);
+        binding
+            .push_host(&mut s, SignalId::ParamScalar, 180)
+            .expect("param");
+        binding
+            .push_host(&mut s, SignalId::SelectedIndex, 4)
+            .expect("sel");
+        assert_eq!(binding.value(SignalId::DerivedSummary), 2184);
+
+        let host_events = binding.pull_events(&mut s).expect("pull host events");
+        assert!(host_events
+            .iter()
+            .any(|e| e.signal_id == SignalId::ThemeId && e.source == SignalSource::Host));
+        assert!(host_events
+            .iter()
+            .any(|e| e.signal_id == SignalId::DerivedSummary && e.source == SignalSource::Derived));
+
+        // Same-value write is a glitch-free no-op.
+        binding.push_host(&mut s, SignalId::ParamScalar, 180).expect("noop");
+        assert!(binding.pull_events(&mut s).expect("empty").is_empty());
+
+        // Blood/surface interactions emit Blood + Derived events back to host.
+        s.key(b't' as u32, Modifiers::NONE).expect("cycle theme key");
+        s.pointer(PointerKind::Down, 192.0, 64.0, Modifiers::NONE)
+            .expect("pointer down");
+        let _ = s.step_and_render(16.67).expect("render");
+        let blood_events = binding.pull_events(&mut s).expect("pull blood events");
+        assert!(blood_events
+            .iter()
+            .any(|e| e.signal_id == SignalId::ThemeId && e.source == SignalSource::Blood && e.value == 0));
+        assert!(blood_events
+            .iter()
+            .any(|e| e.signal_id == SignalId::SelectedIndex && e.source == SignalSource::Blood && e.value == 3));
+        assert!(blood_events
+            .iter()
+            .any(|e| e.signal_id == SignalId::DirtyEpoch && e.source == SignalSource::Blood && e.value == 1));
+        assert_eq!(binding.value(SignalId::DerivedSummary), 184);
     }
 
     #[test]

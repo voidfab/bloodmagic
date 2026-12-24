@@ -4,7 +4,9 @@ mod theme;
 use std::env;
 use std::path::PathBuf;
 
-use bloodmagic_gpui::{abi_version, BloodMagicView, SurfaceHost, WidgetKind};
+use bloodmagic_gpui::{
+    abi_version, BloodMagicView, SignalBinding, SignalId, SurfaceHost, WidgetKind,
+};
 use gpui::{
     div, prelude::*, px, rgb, size, App, Application, Bounds, Context, Entity, FocusHandle,
     KeyDownEvent, Window, WindowBounds, WindowOptions,
@@ -17,6 +19,7 @@ use crate::theme::{
 struct BloodMagicHostApp {
     active_widget: WidgetKind,
     active_theme: HostThemeId,
+    signals: SignalBinding,
     view: Entity<BloodMagicView>,
     focus_handle: FocusHandle,
     last_event: String,
@@ -33,9 +36,11 @@ impl BloodMagicHostApp {
             v.set_needs_redraw(true);
             v
         });
+        let signals = SignalBinding::from_surface(view.read(cx).surface()).unwrap_or_default();
         Self {
             active_widget,
             active_theme,
+            signals,
             view,
             focus_handle: cx.focus_handle(),
             last_event: "ready".to_string(),
@@ -59,18 +64,38 @@ impl BloodMagicHostApp {
             v.set_needs_redraw(true);
             v
         });
+        self.signals = SignalBinding::from_surface(self.view.read(cx).surface()).unwrap_or_default();
         self.last_event = format!("widget -> {}", kind.name());
         cx.notify();
     }
 
     fn select_theme(&mut self, theme: HostThemeId, cx: &mut Context<Self>) {
         self.active_theme = theme;
+        let mut signals = self.signals;
         self.view.update(cx, |v, cx| {
-            let _ = v.surface_mut().set_theme(theme.to_bm_theme());
+            let _ = signals.push_host(
+                v.surface_mut(),
+                SignalId::ThemeId,
+                i64::from(theme.to_bm_theme().as_raw()),
+            );
             v.set_needs_redraw(true);
             cx.notify();
         });
+        self.signals = signals;
         self.last_event = format!("theme -> {}", theme.name());
+        cx.notify();
+    }
+
+    fn adjust_param(&mut self, delta: i64, cx: &mut Context<Self>) {
+        let next = (self.signals.value(SignalId::ParamScalar) + delta).clamp(25, 400);
+        let mut signals = self.signals;
+        self.view.update(cx, |v, cx| {
+            let _ = signals.push_host(v.surface_mut(), SignalId::ParamScalar, next);
+            v.set_needs_redraw(true);
+            cx.notify();
+        });
+        self.signals = signals;
+        self.last_event = format!("param -> {next}");
         cx.notify();
     }
 
@@ -81,14 +106,25 @@ impl BloodMagicHostApp {
             "3" => self.select_widget(WidgetKind::Optics, window, cx),
             "4" => self.select_widget(WidgetKind::Dock, window, cx),
             "5" => self.select_widget(WidgetKind::Timeline, window, cx),
+            "6" => self.select_widget(WidgetKind::DevTools, window, cx),
+            "7" => self.select_widget(WidgetKind::CanvasPro, window, cx),
+            "8" => self.select_widget(WidgetKind::Markdown, window, cx),
+            "9" => self.select_widget(WidgetKind::Tree, window, cx),
+            "0" => self.select_widget(WidgetKind::EffectsSummary, window, cx),
+            "+" | "=" => self.adjust_param(10, cx),
+            "-" | "_" => self.adjust_param(-10, cx),
             "t" | "T" => self.select_theme(self.active_theme.next(), cx),
             other => {
                 let code = other.bytes().next().map(u32::from).unwrap_or(0);
+                let mut signals = self.signals;
                 self.view.update(cx, |v, cx| {
                     let mods = bloodmagic_gpui::gpui_element::gpui_modifiers(ev.keystroke.modifiers);
                     let _ = v.dispatch_key(code, mods);
+                    let _ = signals.pull_events(v.surface_mut());
                     cx.notify();
                 });
+                self.signals = signals;
+                self.active_theme = HostThemeId::from_bm_theme(self.view.read(cx).surface().theme());
                 self.last_event = format!("key -> {other}");
                 cx.notify();
             }
@@ -98,6 +134,12 @@ impl BloodMagicHostApp {
 
 impl Render for BloodMagicHostApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut signals = self.signals;
+        self.view.update(cx, |v, _| {
+            let _ = signals.pull_events(v.surface_mut());
+        });
+        self.signals = signals;
+        self.active_theme = HostThemeId::from_bm_theme(self.view.read(cx).surface().theme());
         let pal = self.active_theme.palette();
         let telemetry = self.view.read(cx).last_telemetry().unwrap_or_default();
         let scale = window.scale_factor();
@@ -295,7 +337,7 @@ impl Render for BloodMagicHostApp {
                 div()
                     .text_color(HostPalette::gpui_color(pal.text_muted))
                     .child(format!(
-                        "Events -> BloodMagicView ({})  |  [1-5] Widget  [T] Theme",
+                        "Events -> BloodMagicView ({})  |  [1-9,0] Widget  [T] Theme  [+/-] Param",
                         self.last_event
                     )),
             )
@@ -303,9 +345,12 @@ impl Render for BloodMagicHostApp {
                 div()
                     .text_color(HostPalette::gpui_color(pal.accent))
                     .child(format!(
-                        "Active: {} · {} · {}x{} px · zero-alloc: {}",
+                        "bm_signals[p={} ep={} sel={} sum={}] · {} · {}x{} · 0-alloc: {}",
+                        self.signals.value(SignalId::ParamScalar),
+                        self.signals.value(SignalId::DirtyEpoch),
+                        self.signals.value(SignalId::SelectedIndex),
+                        self.signals.value(SignalId::DerivedSummary),
                         self.active_widget.name(),
-                        self.active_theme.name(),
                         telemetry.width,
                         telemetry.height,
                         telemetry.heap_allocs == 0
@@ -347,19 +392,22 @@ fn main() {
             let captures = proof::generate_proof_png(&out_path)
                 .unwrap_or_else(|e| panic!("headless proof failed: {e}"));
             println!(
-                "{:<12} {:<10} {:>9} {:>9} {:>9} {:>7} {:>10}",
-                "Widget", "Theme", "Min(us)", "Avg(us)", "Max(us)", "Allocs", "IOSurface"
+                "{:<15} {:<9} {:>7} {:>7} {:>7} {:>6} {:>9} {:>6} {:>8} {:>6}",
+                "Widget", "Theme", "Min(us)", "Avg(us)", "Max(us)", "Allocs", "IOSurface", "ZC", "Derived", "Events"
             );
             for c in &captures {
                 println!(
-                    "{:<12} {:<10} {:>9} {:>9.1} {:>9} {:>7} {:>10}",
+                    "{:<15} {:<9} {:>7} {:>7.1} {:>7} {:>6} {:>9} {:>6} {:>8} {:>6}",
                     c.kind.name(),
                     c.theme.name(),
                     c.min_us,
                     c.avg_us,
                     c.max_us,
                     c.max_allocs,
-                    c.iosurface_id
+                    c.iosurface_id,
+                    if c.zero_copy { "yes" } else { "no" },
+                    c.derived_summary,
+                    c.signal_events
                 );
             }
             println!(
@@ -409,16 +457,13 @@ mod tests {
 
     #[test]
     fn headless_capture_all_widgets_zero_alloc() {
-        for (kind, th) in [
-            (WidgetKind::Charts, HostThemeId::Obsidian),
-            (WidgetKind::NodeGraph, HostThemeId::Obsidian),
-            (WidgetKind::Optics, HostThemeId::Phosphor),
-            (WidgetKind::Dock, HostThemeId::Paper),
-            (WidgetKind::Timeline, HostThemeId::Obsidian),
-        ] {
-            let cap = proof::capture_widget(kind, th, 640, 360).expect("capture widget");
+        for kind in WidgetKind::ALL {
+            let cap = proof::capture_widget(kind, HostThemeId::Obsidian, 640, 360)
+                .expect("capture widget");
             assert_eq!(cap.max_allocs, 0);
             assert!(cap.iosurface_id > 0);
+            assert!(cap.zero_copy);
+            assert!(cap.signal_events > 0);
             assert_eq!(cap.rgba.len(), 640 * 360 * 4);
         }
     }
@@ -427,7 +472,7 @@ mod tests {
     fn proof_png_generates_2560x1440_retina() {
         let out = env::temp_dir().join(format!("bm-gpui-host-test-{}.png", std::process::id()));
         let captures = proof::generate_proof_png(&out).expect("generate proof png");
-        assert_eq!(captures.len(), 5);
+        assert_eq!(captures.len(), 10);
         let img = image::open(&out).expect("open proof png");
         assert_eq!(img.width(), 2560);
         assert_eq!(img.height(), 1440);

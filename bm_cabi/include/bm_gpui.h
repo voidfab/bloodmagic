@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define BM_ABI_VERSION 2u
+#define BM_ABI_VERSION 3u
 
 #define BM_WIDGET_CHARTS          0u
 #define BM_WIDGET_NODEGRAPH       1u
@@ -39,6 +39,17 @@ extern "C" {
 #define BM_ERR_CAPACITY       -4
 #define BM_ERR_NULL_OUT       -5
 
+#define BM_SIGNAL_THEME_ID        0u
+#define BM_SIGNAL_PARAM_SCALAR    1u
+#define BM_SIGNAL_DIRTY_EPOCH     2u
+#define BM_SIGNAL_SELECTED_INDEX  3u
+#define BM_SIGNAL_DERIVED_SUMMARY 4u
+#define BM_SIGNAL_COUNT           5u
+
+#define BM_SIGNAL_SRC_HOST    0u
+#define BM_SIGNAL_SRC_BLOOD   1u
+#define BM_SIGNAL_SRC_DERIVED 2u
+
 typedef struct BmFrameView {
     const uint8_t *pixels_bgra;
     uint32_t width;
@@ -61,6 +72,13 @@ typedef struct BmIOSurfaceInfo {
     uint8_t reserved[7];
 } BmIOSurfaceInfo;
 
+typedef struct BmSignalEvent {
+    uint32_t signal_id;
+    uint32_t source;
+    int64_t value;
+    uint64_t epoch;
+} BmSignalEvent;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(BmFrameView) == 56, "BmFrameView size must be 56 bytes");
 _Static_assert(offsetof(BmFrameView, pixels_bgra) == 0, "pixels_bgra offset");
@@ -80,6 +98,12 @@ _Static_assert(offsetof(BmIOSurfaceInfo, mtl_texture_ptr) == 8, "mtl_texture_ptr
 _Static_assert(offsetof(BmIOSurfaceInfo, width) == 16, "width offset");
 _Static_assert(offsetof(BmIOSurfaceInfo, height) == 20, "height offset");
 _Static_assert(offsetof(BmIOSurfaceInfo, skip_readback) == 24, "skip_readback offset");
+
+_Static_assert(sizeof(BmSignalEvent) == 24, "BmSignalEvent size must be 24 bytes");
+_Static_assert(offsetof(BmSignalEvent, signal_id) == 0, "signal_id offset");
+_Static_assert(offsetof(BmSignalEvent, source) == 4, "source offset");
+_Static_assert(offsetof(BmSignalEvent, value) == 8, "value offset");
+_Static_assert(offsetof(BmSignalEvent, epoch) == 16, "epoch offset");
 #endif
 
 uint32_t bm_abi_version(void);
@@ -91,6 +115,11 @@ int32_t  bm_surface_key(uint64_t handle, uint32_t keycode, uint32_t mods);
 int32_t  bm_surface_set_theme(uint64_t handle, uint32_t theme_id);
 int32_t  bm_surface_set_skip_readback(uint64_t handle, uint32_t skip);
 int32_t  bm_surface_iosurface_info(uint64_t handle, BmIOSurfaceInfo *out_info);
+int32_t  bm_surface_get_mtl_texture(uint64_t handle, const void **out_ptr);
+int32_t  bm_surface_get_iosurface_ref(uint64_t handle, const void **out_ptr);
+int32_t  bm_surface_sync_signal(uint64_t handle, uint32_t signal_id, int64_t value);
+int32_t  bm_surface_get_signal(uint64_t handle, uint32_t signal_id, int64_t *out_value);
+int32_t  bm_surface_poll_signal_events(uint64_t handle, BmSignalEvent *out_events, uint32_t max_events, uint32_t *out_count);
 int32_t  bm_surface_step_and_render(uint64_t handle, float dt_ms, BmFrameView *out_frame);
 int32_t  bm_surface_destroy(uint64_t handle);
 

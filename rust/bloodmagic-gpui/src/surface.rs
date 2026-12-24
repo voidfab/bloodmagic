@@ -171,6 +171,133 @@ impl BitAnd for Modifiers {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum SignalId {
+    ThemeId = sys::BM_SIGNAL_THEME_ID,
+    ParamScalar = sys::BM_SIGNAL_PARAM_SCALAR,
+    DirtyEpoch = sys::BM_SIGNAL_DIRTY_EPOCH,
+    SelectedIndex = sys::BM_SIGNAL_SELECTED_INDEX,
+    DerivedSummary = sys::BM_SIGNAL_DERIVED_SUMMARY,
+}
+
+impl SignalId {
+    pub const ALL: [SignalId; 5] = [
+        Self::ThemeId,
+        Self::ParamScalar,
+        Self::DirtyEpoch,
+        Self::SelectedIndex,
+        Self::DerivedSummary,
+    ];
+
+    pub const fn as_raw(self) -> u32 {
+        self as u32
+    }
+
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            sys::BM_SIGNAL_THEME_ID => Some(Self::ThemeId),
+            sys::BM_SIGNAL_PARAM_SCALAR => Some(Self::ParamScalar),
+            sys::BM_SIGNAL_DIRTY_EPOCH => Some(Self::DirtyEpoch),
+            sys::BM_SIGNAL_SELECTED_INDEX => Some(Self::SelectedIndex),
+            sys::BM_SIGNAL_DERIVED_SUMMARY => Some(Self::DerivedSummary),
+            _ => None,
+        }
+    }
+
+    pub const fn is_read_only(self) -> bool {
+        matches!(self, Self::DerivedSummary)
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ThemeId => "theme_id",
+            Self::ParamScalar => "param_scalar",
+            Self::DirtyEpoch => "dirty_epoch",
+            Self::SelectedIndex => "selected_index",
+            Self::DerivedSummary => "derived_summary",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum SignalSource {
+    Host = sys::BM_SIGNAL_SRC_HOST,
+    Blood = sys::BM_SIGNAL_SRC_BLOOD,
+    Derived = sys::BM_SIGNAL_SRC_DERIVED,
+}
+
+impl SignalSource {
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            sys::BM_SIGNAL_SRC_HOST => Some(Self::Host),
+            sys::BM_SIGNAL_SRC_BLOOD => Some(Self::Blood),
+            sys::BM_SIGNAL_SRC_DERIVED => Some(Self::Derived),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignalEvent {
+    pub signal_id: SignalId,
+    pub source: SignalSource,
+    pub value: i64,
+    pub epoch: u64,
+}
+
+/// Host-side cache mirroring a surface's `bm_signals` reactive graph for bidirectional sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignalBinding {
+    values: [i64; sys::BM_SIGNAL_COUNT as usize],
+    last_epoch: u64,
+}
+
+impl Default for SignalBinding {
+    fn default() -> Self {
+        Self {
+            values: [0, 100, 0, 0, 100],
+            last_epoch: 0,
+        }
+    }
+}
+
+impl SignalBinding {
+    pub fn from_surface(surface: &BloodSurface) -> Result<Self, BmError> {
+        let mut binding = Self::default();
+        for id in SignalId::ALL {
+            binding.values[id.as_raw() as usize] = surface.get_signal(id)?;
+        }
+        Ok(binding)
+    }
+
+    pub const fn value(&self, id: SignalId) -> i64 {
+        self.values[id.as_raw() as usize]
+    }
+
+    pub const fn last_epoch(&self) -> u64 {
+        self.last_epoch
+    }
+
+    pub fn push_host(&mut self, surface: &mut BloodSurface, id: SignalId, value: i64) -> Result<(), BmError> {
+        surface.set_signal(id, value)?;
+        self.values[id.as_raw() as usize] = surface.get_signal(id)?;
+        self.values[SignalId::DerivedSummary.as_raw() as usize] =
+            surface.get_signal(SignalId::DerivedSummary)?;
+        Ok(())
+    }
+
+    pub fn pull_events(&mut self, surface: &mut BloodSurface) -> Result<Vec<SignalEvent>, BmError> {
+        let events = surface.poll_signal_events()?;
+        for ev in &events {
+            self.values[ev.signal_id.as_raw() as usize] = ev.value;
+            self.last_epoch = self.last_epoch.max(ev.epoch);
+        }
+        Ok(events)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BmError {
     AbiMismatch { expected: u32, actual: u32 },
@@ -200,7 +327,10 @@ impl fmt::Display for BmError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::AbiMismatch { expected, actual } => {
-                write!(f, "bm_cabi ABI mismatch: expected {expected}, got {actual}")
+                write!(
+                    f,
+                    "bm_cabi ABI mismatch: v{expected} required by bloodmagic-gpui, got v{actual} from libbm_cabi"
+                )
             }
             Self::InvalidHandle => write!(f, "invalid surface handle"),
             Self::InvalidArg => write!(f, "invalid argument"),
@@ -505,6 +635,113 @@ impl BloodSurface {
             height: info.height,
             skip_readback: info.skip_readback != 0,
         })
+    }
+
+    pub fn mtl_texture_ptr(&self) -> Result<*const c_void, BmError> {
+        let mut ptr: *const c_void = core::ptr::null();
+        let _g = lock_ffi();
+        let rc = unsafe { sys::bm_surface_get_mtl_texture(self.handle, &mut ptr) };
+        if rc == sys::BM_OK {
+            Ok(ptr)
+        } else {
+            Err(BmError::from_code(rc))
+        }
+    }
+
+    pub fn iosurface_ref(&self) -> Result<*const c_void, BmError> {
+        let mut ptr: *const c_void = core::ptr::null();
+        let _g = lock_ffi();
+        let rc = unsafe { sys::bm_surface_get_iosurface_ref(self.handle, &mut ptr) };
+        if rc == sys::BM_OK {
+            Ok(ptr)
+        } else {
+            Err(BmError::from_code(rc))
+        }
+    }
+
+    pub fn zero_copy_active(&self) -> Result<bool, BmError> {
+        let mut tex: *const c_void = core::ptr::null();
+        let mut surf: *const c_void = core::ptr::null();
+        let _g = lock_ffi();
+        let rc_t = unsafe { sys::bm_surface_get_mtl_texture(self.handle, &mut tex) };
+        if rc_t != sys::BM_OK {
+            return Err(BmError::from_code(rc_t));
+        }
+        let rc_s = unsafe { sys::bm_surface_get_iosurface_ref(self.handle, &mut surf) };
+        if rc_s != sys::BM_OK {
+            return Err(BmError::from_code(rc_s));
+        }
+        Ok(!tex.is_null() && !surf.is_null())
+    }
+
+    pub fn set_signal(&mut self, id: SignalId, val: i64) -> Result<(), BmError> {
+        let _g = lock_ffi();
+        let rc = unsafe { sys::bm_surface_sync_signal(self.handle, id.as_raw(), val) };
+        if rc != sys::BM_OK {
+            return Err(BmError::from_code(rc));
+        }
+        if id == SignalId::ThemeId {
+            self.theme = match val.clamp(0, 2) {
+                1 => ThemeId::PaperLight,
+                2 => ThemeId::HighContrast,
+                _ => ThemeId::Obsidian,
+            };
+        }
+        Ok(())
+    }
+
+    pub fn get_signal(&self, id: SignalId) -> Result<i64, BmError> {
+        let mut val: i64 = 0;
+        let _g = lock_ffi();
+        let rc = unsafe { sys::bm_surface_get_signal(self.handle, id.as_raw(), &mut val) };
+        if rc == sys::BM_OK {
+            Ok(val)
+        } else {
+            Err(BmError::from_code(rc))
+        }
+    }
+
+    pub fn poll_signal_events(&mut self) -> Result<Vec<SignalEvent>, BmError> {
+        let _g = lock_ffi();
+        let mut pending: u32 = 0;
+        let peek_rc = unsafe {
+            sys::bm_surface_poll_signal_events(self.handle, core::ptr::null_mut(), 0, &mut pending)
+        };
+        if peek_rc != sys::BM_OK {
+            return Err(BmError::from_code(peek_rc));
+        }
+        if pending == 0 {
+            return Ok(Vec::new());
+        }
+        let mut raw = vec![sys::BmSignalEvent::default(); pending as usize];
+        let mut drained: u32 = 0;
+        let rc = unsafe {
+            sys::bm_surface_poll_signal_events(
+                self.handle,
+                raw.as_mut_ptr(),
+                pending,
+                &mut drained,
+            )
+        };
+        if rc != sys::BM_OK {
+            return Err(BmError::from_code(rc));
+        }
+        raw.truncate(drained as usize);
+        let mut out = Vec::with_capacity(raw.len());
+        for ev in raw {
+            if let (Some(signal_id), Some(source)) = (
+                SignalId::from_raw(ev.signal_id),
+                SignalSource::from_raw(ev.source),
+            ) {
+                out.push(SignalEvent {
+                    signal_id,
+                    source,
+                    value: ev.value,
+                    epoch: ev.epoch,
+                });
+            }
+        }
+        Ok(out)
     }
 
     pub fn render_iosurface_only(&mut self, dt_ms: f32) -> Result<IOSurfaceFrame, BmError> {

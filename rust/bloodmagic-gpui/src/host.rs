@@ -1,6 +1,6 @@
 use crate::surface::{
-    BloodSurface, BmError, FrameSnapshot, Modifiers, PointerKind, ThemeId, WidgetKind,
-    MAX_SURFACE_DIM, MAX_SURFACE_SCALE,
+    BloodSurface, BmError, FrameSnapshot, Modifiers, PointerKind, SignalEvent, SignalId, ThemeId,
+    WidgetKind, MAX_SURFACE_DIM, MAX_SURFACE_SCALE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -117,6 +117,20 @@ pub trait SurfaceHost {
             self.set_needs_redraw(true);
         }
         Ok(target)
+    }
+
+    fn set_signal(&mut self, id: SignalId, value: i64) -> Result<(), BmError> {
+        self.surface_mut().set_signal(id, value)?;
+        self.set_needs_redraw(true);
+        Ok(())
+    }
+
+    fn get_signal(&self, id: SignalId) -> Result<i64, BmError> {
+        self.surface().get_signal(id)
+    }
+
+    fn poll_signal_events(&mut self) -> Result<Vec<SignalEvent>, BmError> {
+        self.surface_mut().poll_signal_events()
     }
 
     fn render_frame<R>(

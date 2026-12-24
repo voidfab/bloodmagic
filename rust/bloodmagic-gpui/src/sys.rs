@@ -1,6 +1,6 @@
 use core::ffi::c_void;
 
-pub const BM_ABI_VERSION: u32 = 2;
+pub const BM_ABI_VERSION: u32 = 3;
 
 pub const BM_WIDGET_CHARTS: u32 = 0;
 pub const BM_WIDGET_NODEGRAPH: u32 = 1;
@@ -29,6 +29,17 @@ pub const BM_ERR_INVALID_ARG: i32 = -2;
 pub const BM_ERR_GPU: i32 = -3;
 pub const BM_ERR_CAPACITY: i32 = -4;
 pub const BM_ERR_NULL_OUT: i32 = -5;
+
+pub const BM_SIGNAL_THEME_ID: u32 = 0;
+pub const BM_SIGNAL_PARAM_SCALAR: u32 = 1;
+pub const BM_SIGNAL_DIRTY_EPOCH: u32 = 2;
+pub const BM_SIGNAL_SELECTED_INDEX: u32 = 3;
+pub const BM_SIGNAL_DERIVED_SUMMARY: u32 = 4;
+pub const BM_SIGNAL_COUNT: u32 = 5;
+
+pub const BM_SIGNAL_SRC_HOST: u32 = 0;
+pub const BM_SIGNAL_SRC_BLOOD: u32 = 1;
+pub const BM_SIGNAL_SRC_DERIVED: u32 = 2;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -86,6 +97,15 @@ impl Default for BmIOSurfaceInfo {
     }
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BmSignalEvent {
+    pub signal_id: u32,
+    pub source: u32,
+    pub value: i64,
+    pub epoch: u64,
+}
+
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(core::mem::size_of::<BmFrameView>() == 56);
@@ -108,6 +128,13 @@ const _: () = {
     assert!(core::mem::offset_of!(BmIOSurfaceInfo, width) == 16);
     assert!(core::mem::offset_of!(BmIOSurfaceInfo, height) == 20);
     assert!(core::mem::offset_of!(BmIOSurfaceInfo, skip_readback) == 24);
+
+    assert!(core::mem::size_of::<BmSignalEvent>() == 24);
+    assert!(core::mem::align_of::<BmSignalEvent>() == 8);
+    assert!(core::mem::offset_of!(BmSignalEvent, signal_id) == 0);
+    assert!(core::mem::offset_of!(BmSignalEvent, source) == 4);
+    assert!(core::mem::offset_of!(BmSignalEvent, value) == 8);
+    assert!(core::mem::offset_of!(BmSignalEvent, epoch) == 16);
 };
 
 extern "C" {
@@ -120,6 +147,16 @@ extern "C" {
     pub fn bm_surface_set_theme(handle: u64, theme_id: u32) -> i32;
     pub fn bm_surface_set_skip_readback(handle: u64, skip: u32) -> i32;
     pub fn bm_surface_iosurface_info(handle: u64, out_info: *mut BmIOSurfaceInfo) -> i32;
+    pub fn bm_surface_get_mtl_texture(handle: u64, out_ptr: *mut *const c_void) -> i32;
+    pub fn bm_surface_get_iosurface_ref(handle: u64, out_ptr: *mut *const c_void) -> i32;
+    pub fn bm_surface_sync_signal(handle: u64, signal_id: u32, value: i64) -> i32;
+    pub fn bm_surface_get_signal(handle: u64, signal_id: u32, out_value: *mut i64) -> i32;
+    pub fn bm_surface_poll_signal_events(
+        handle: u64,
+        out_events: *mut BmSignalEvent,
+        max_events: u32,
+        out_count: *mut u32,
+    ) -> i32;
     pub fn bm_surface_step_and_render(
         handle: u64,
         dt_ms: f32,

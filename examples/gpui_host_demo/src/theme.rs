@@ -41,6 +41,14 @@ impl HostThemeId {
         }
     }
 
+    pub const fn from_bm_theme(theme: ThemeId) -> Self {
+        match theme {
+            ThemeId::Obsidian => Self::Obsidian,
+            ThemeId::PaperLight => Self::Paper,
+            ThemeId::HighContrast => Self::Phosphor,
+        }
+    }
+
     pub const fn palette(self) -> HostPalette {
         match self {
             Self::Obsidian => HostPalette {
