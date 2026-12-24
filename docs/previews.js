@@ -538,6 +538,30 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
     rect(222, 120, 110, 10, ok);
     rect(334, 120, 50, 10, accent);
     label("-raw  +lz4f  ·  CRC32C", 222, 146, text, 9);
+  } else if (id === "net_proto") {
+    pane(6, 8, 198, 76, "HTTP / WS + DNS");
+    panel(16, 36, 86, 16, bg, accent);
+    label("101 UPGRADE", 24, 44, accent, 9);
+    panel(108, 36, 86, 16, bg, ok);
+    label("0xC0 PTR", 118, 44, ok, 9);
+    rect(16, 60, 178, 8, bg);
+    rect(16, 60, 118, 8, accent2);
+    pane(6, 92, 198, 74, "PCAP / BPF-LITE");
+    for (let i=0; i<4; i++) {
+      const y = 114+i*12;
+      rect(16, y, i===0 ? 156 : (i===1 ? 112 : (i===2 ? 128 : 88)), 6, i===0 ? accent : (i===2 ? ok : accent2));
+    }
+    pane(212, 8, 182, 158, "3-HOP NET SIM");
+    const cw = [];
+    for (let i=0; i<=16; i++) {
+      const v = i < 6 ? 120-i*11 : (i < 12 ? 98-(i-6)*6 : 86-(i-12)*7);
+      cw.push([222+i*10, v+Math.round(3*Math.sin(t+i*0.6))]);
+    }
+    path(cw, accent, 1.8);
+    for (let i=0; i<16; i++) {
+      rect(222+i*10, 134, 8, 10, (i===5||i===6||i===11) ? accent : ok);
+    }
+    label("AIMD · RFC 6298", 224, 154, muted, 9);
   } else if (id === "cad_nurbs") {
     grid();
     const project = (u,v) => {

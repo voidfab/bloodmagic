@@ -979,6 +979,21 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 37 exports · 0.81 ms Metal",
     code: `// web_vault_cas — zero-import crypto + LZ + Merkle + patch
 set_mode(2); step_studio(0.016);`
+  },
+  {
+    id: "net_proto",
+    cmdId: 40,
+    name: "Net Proto Studio",
+    primitive: "bm_http_codec + bm_dns_wire + bm_pcap_inspect + bm_net_sim",
+    wasmSize: "25.6 KB",
+    wasmBytes: "26,200 B",
+    gpuMs: "0.78 ms",
+    wgslLines: "HTTP/WS + DNS Wire + PCAP/BPF-lite + 3-Hop Net Sim",
+    href: "./web_net_proto/",
+    tagline: "HTTP/1.1 & RFC 6455 WS framing w/ smuggling guards, DNS/mDNS compression DoS guards, PCAP/BPF-lite flows & deterministic 3-hop AIMD/GE net sim.",
+    guarantees: "caps: [] · 0 WASM imports · 36 exports · 0.78 ms Metal",
+    code: `// web_net_proto — zero-import HTTP/WS + DNS + PCAP + Net Sim
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
