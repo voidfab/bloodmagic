@@ -99,6 +99,7 @@
     { slug: "web_magic_page", title: "Magic Page", pkg: "bm_magic_motion", desc: "4-page kinetic console: ARM wavefront, Swarm, Meridian Island & HALFTONE FanDial." },
     { slug: "web_map_studio", title: "Map Atlas Studio", pkg: "bm_map_tiles", desc: "5-domain cartographic engine: Topo/Contours, Normal/Relief, Satellite/NDVI/SAR, 3D Globe/PMTiles & Spiral Galaxy A*." },
     { slug: "web_markdown_studio", title: "Markdown Studio", pkg: "bm_markdown", desc: "Streaming CommonMark/GFM rich-document engine." },
+    { slug: "web_motion_comp", title: "Motion Comp Studio", pkg: "bm_compositor_nodes", desc: "PostIndustrial node DAG compositor, kinetic type, Harris/LK optical flow & broadcast grading scopes." },
     { slug: "web_nodegraph_studio", title: "NodeGraph Studio", pkg: "bm_nodegraph", desc: "Bezier DAG graph with magnetic port snapping." },
     { slug: "web_ocean_vol", title: "Ocean & Volumetric Studio", pkg: "bm_water_fft", desc: "Dark Aero FFT storm ocean, twilight god-rays, subdivided sculptural arch & MCP 2024-11-05 console." },
     { slug: "web_optics_glass", title: "Optics Glass", pkg: "bm_optics", desc: "WGSL liquid glass refraction and Fresnel dispersion." },

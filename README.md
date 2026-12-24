@@ -1,6 +1,6 @@
 # bloodmagic
 
-**`v2.0.0` · Live Browser Playground (43 Zero-Import Blood WASM + WebGPU Apps + Interactive [Storybook](https://voidfab.github.io/bloodmagic/storybook/) + [API Reference (171 packages)](https://voidfab.github.io/bloodmagic/api/) + [Architecture Guides](https://voidfab.github.io/bloodmagic/guides/)): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
+**`v2.0.0` · Live Browser Playground (44 Zero-Import Blood WASM + WebGPU Apps + Interactive [Storybook](https://voidfab.github.io/bloodmagic/storybook/) + [API Reference (175 packages)](https://voidfab.github.io/bloodmagic/api/) + [Architecture Guides](https://voidfab.github.io/bloodmagic/guides/)): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
 
 BloodMagic is a modular UI, graphics and audio toolkit written in **Blood 0.0.19**. It includes native Metal components, portable WGSL shaders, a Rust/GPUI host and freestanding browser studios.
 
@@ -17,7 +17,7 @@ Try `--edges square`, `--edges chamfered` or `--edges rounded` in the [29 native
 
 ## Live Blood WASM + WebGPU Browser Playground (`docs/`)
 
-Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/bloodmagic/) (or run `python3 -m http.server 8080 --directory docs` locally — zero build step, zero external CDNs, zero JS host imports) to interact with the live Blood `0.0.19` WASM workbench (`playground_core.wasm`, `22.1 KB`), the [**142-component Storybook**](https://voidfab.github.io/bloodmagic/storybook/) (`docs/storybook/`), the [**zero-CDN API Portal**](https://voidfab.github.io/bloodmagic/api/) (`171` packages), the [**5 architecture guides**](https://voidfab.github.io/bloodmagic/guides/) (`docs/guides/`), and **43** standalone freestanding Blood WASM + WebGPU WGSL showcases:
+Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/bloodmagic/) (or run `python3 -m http.server 8080 --directory docs` locally — zero build step, zero external CDNs, zero JS host imports) to interact with the live Blood `0.0.19` WASM workbench (`playground_core.wasm`, `22.1 KB`), the [**146-component Storybook**](https://voidfab.github.io/bloodmagic/storybook/) (`docs/storybook/`), the [**zero-CDN API Portal**](https://voidfab.github.io/bloodmagic/api/) (`175` packages), the [**5 architecture guides**](https://voidfab.github.io/bloodmagic/guides/) (`docs/guides/`), and **44** standalone freestanding Blood WASM + WebGPU WGSL showcases:
 
 | App | Path | Primitive | WASM Core (0 Imports) | Highlights |
 | --- | --- | --- | --- | --- |
@@ -64,6 +64,7 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | **SIGINT Feed Studio** | `docs/web_sigint_feed/` | `bm_media_ingest` + `bm_video_surface` + `bm_sensor_bus` + `bm_device_discovery` | `31.3 KB` | PostIndustrial 1+5 multiview YUV/NV12/UYVY/P010 mosaic, SRTLA bonding, HLS ladder, MQTT sensor bus, XXE-proof UPnP/DB discovery w/ URI redaction & `window.__bloodmagic` (`0.63 ms` native Metal) |
 | **Audio Pro Studio** | `docs/web_audio_pro/` | `bm_audio_input` + `bm_audio_io` + `bm_audio_meter` + `bm_audio_dsp_pro` | `24.8 KB` | PostIndustrial multi-res waveform/VAD/ring, WAV/RF64/BWF/AIFF-80b/FLAC/Sinc/TPDF, BS.1770-4 LUFS/4x True Peak, 6-band RBJ EQ, STFT denoiser & `window.__bloodmagic` (`1.38 ms` native Metal) |
 | **Voice VQE Lab** | `docs/web_voice_vqe/` | `bm_audio_vqe` + `bm_audio_spectral` + `bm_audio_ab_compare` + `bm_audio_capture_ui` | `22.9 KB` | PostIndustrial NLMS AEC w/ double-talk freeze, GCC-PHAT DOA, Mel/F0/formant waterfall, MCD/SI-SDR/ABX, routing DAG, latency budget & `window.__bloodmagic` (`0.71 ms` native Metal) |
+| **Motion Comp Studio** | `docs/web_motion_comp/` | `bm_compositor_nodes` + `bm_kinetic_type` + `bm_optical_flow` + `bm_video_scopes` | `27.4 KB` | PostIndustrial node DAG compositor, CbCr chroma key + spill, 6 kinetic type presets, Harris/LK/RANSAC flow, broadcast scopes & `window.__bloodmagic` (`0.79 ms` native Metal) |
 
 ## Repository Layout
 
@@ -82,7 +83,7 @@ bloodmagic/
 ├── tools/             Project scaffolding, shader compilation, Storybook and API generation
 ├── examples/          58 Blood examples + gpui_host_demo (Rust/GPUI)
 ├── rust/              bloodmagic-gpui safe Rust & GPUI integration crate
-├── docs/              43 zero-import WASM apps, 142-component Storybook, 171-package API portal & 5 guides
+├── docs/              44 zero-import WASM apps, 146-component Storybook, 175-package API portal & 5 guides
 ├── scripts/           compile_wgsl.sh, package_app.sh, bake_entity.py
 └── web/               freestanding WASM build harness
 ```
@@ -239,6 +240,10 @@ bloodmagic/
 | `libs/audio/bm_audio_spectral/` | Pure-Blood (`caps: []`) **voice/acoustic spectral analysis**: Slaney/HTK Mel/MFCC, YIN F0/HNR/jitter/shimmer, LPC formants & `MSL_SPECTRAL_LIB` (`13/13`, `METAL_OK`) | `verify` |
 | `libs/audio/bm_audio_ab_compare/` | Pure-Blood (`caps: []`) **objective A/B audio quality & defect suite**: lag align, SI-SDR, SegSNR, LSD, MCD, click/truncation detector, ABX & JSON/MD receipts (`13/13`) | `verify` |
 | `libs/audio/bm_audio_capture_ui/` | Pure-Blood (`caps: []`) **capture & mastering UI models**: zoom/pan viewport, zero-crossing snap, marker tiers, routing matrix, latency waterfall & EQ nodes (`14/14`) | `verify` |
+| `libs/gpu/bm_compositor_nodes/` | Pure-Blood (`caps: []`) **multi-pass node compositor over `pkg/graph`**: 7 blend modes, CbCr chroma key + spill, track mattes, blur/glow & `MSL_COMPOSITOR_LIB` (`16/16`, `METAL_OK`) | `graph`, `verify` |
+| `libs/ui/bm_kinetic_type/` | Pure-Blood (`caps: []`) **per-glyph kinetic typography**: char/word/line split, 6 presets, `CubicBezier2D` path-tangent placement & `reduced_motion` snap (`18/18`) | `verify` |
+| `libs/gpu/bm_optical_flow/` | Pure-Blood (`caps: []`) **2D optical flow & stabilization**: Harris corners, pyramidal Lucas-Kanade, dense SAD block-match, RANSAC fit & path smoothing (`13/13`) | `verify` |
+| `libs/gpu/bm_video_scopes/` | Pure-Blood (`caps: []`) **broadcast grading scopes**: luma waveform, RGB parade, Rec.709 CbCr vectorscope, false-color IRE, CDL/LGG & `MSL_SCOPES_LIB` (`14/14`, `METAL_OK`) | `verify` |
 
 #### GPU Compute, Typography, Tactile Controls, Optics, VFX, LIDAR, Physics & Anthology Libraries (`32` Packages)
 
@@ -394,7 +399,7 @@ blood check
 ./scripts/compile_wgsl.sh
 BLOOD_NO_VERDICT_CACHE=1 blood test --timeout 180 --show-output
 
-# Serve the playground, Storybook and 43 browser studios. Stop the server with Ctrl+C.
+# Serve the playground, Storybook and 44 browser studios. Stop the server with Ctrl+C.
 python3 -m http.server 8080 --directory docs
 
 # Build selected native examples.

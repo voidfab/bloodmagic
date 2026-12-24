@@ -889,6 +889,21 @@ step();`
     guarantees: "caps: [] · 0 WASM imports · 40 exports · 0.71 ms Metal",
     code: `// web_voice_vqe — zero-import AEC + Mel/formant + A/B + routing
 step(); rt_toggle(5, 1);`
+  },
+  {
+    id: "motion_comp",
+    cmdId: 34,
+    name: "Motion Comp Studio",
+    primitive: "bm_compositor_nodes + bm_kinetic_type + bm_optical_flow + bm_video_scopes",
+    wasmSize: "27.4 KB",
+    wasmBytes: "28,020 B",
+    gpuMs: "0.79 ms",
+    wgslLines: "Node DAG + Chroma/Glow + Kinetic Type + Optical Flow + Video Scopes",
+    href: "./web_motion_comp/",
+    tagline: "PostIndustrial cinema compositor: 7 blend modes, CbCr chroma key + spill, 6 kinetic type presets, Harris/LK/RANSAC flow & LGG/CDL broadcast scopes.",
+    guarantees: "caps: [] · 0 WASM imports · 40 exports · 0.79 ms Metal",
+    code: `// web_motion_comp — zero-import compositor + type + flow + scopes
+step(); toggle_false_color();`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
