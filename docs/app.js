@@ -728,6 +728,21 @@ solve_flex();`
     code: `// web_csg_nav — zero-import CSG + NavMesh + SVG + LUT
 csg_set_op(1); nav_toggle_cell(4, 8);
 lut_set_preset(1);`
+  },
+  {
+    cmdId: 25,
+    name: "Atmos & Cmd Studio",
+    primitive: "bm_sky_atmos + bm_decals + bm_command_palette + bm_undo_tree",
+    wasmSize: "26.8 KB",
+    wasmBytes: "27,455 B",
+    gpuMs: "0.63 ms",
+    wgslLines: "Rayleigh/Mie Sky + OBB Decals + Fuzzy Cmd + Undo DAG",
+    href: "./web_atmos_cmd/",
+    tagline: "Dark Aero Rayleigh/Mie/Ozone atmospheric scattering, 3D OBB decal projector, live DP fuzzy command palette & branching undo/redo DAG tree.",
+    guarantees: "caps: [] · 0 WASM imports · 49 exports · 0.63 ms Metal",
+    code: `// web_atmos_cmd — zero-import sky + decals + cmd + undo
+sky_set_preset(0); cmd_eval_query();
+dag_fork();`
   }
 ];
 

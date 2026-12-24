@@ -155,6 +155,10 @@
     { name: "bm_navmesh", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "Convex polygon NavMesh, portal linking, obstacle inflation, A* corridor & Simple Stupid Funnel smoothing.", code: "let path = mesh.find_path(start, goal)\nlet len = path.length" },
     { name: "bm_svg_dom", cat: "Data & Canvas", pure: true, verify: true, wasmKb: null, studio: null, desc: "Fuzz-safe SVG path (M/L/H/V/C/Q/Z) & DOM parser/serializer, Mat2D transform stack & Bezier flattening.", code: "let doc = parse_svg_doc(xml)?\nlet polys = flatten_doc_polylines(doc, 0.25)" },
     { name: "bm_color_lut", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "3D/1D cinema color grading LUT: .cube parser/writer, trilinear/tetrahedral, ASC CDL & MSL_COLOR_LUT_LIB.", code: "let lut = dark_aero_abyssal_lut(17)\nlet c = lut.sample_tetrahedral(rgb)" },
+    { name: "bm_sky_atmos", cat: "Blood-Native", pure: true, verify: true, wasmKb: 26.8, studio: "web_atmos_cmd", desc: "Physical Rayleigh + Mie + Ozone sky scattering, transmittance LUT, sun disk, aerial fog & MSL_SKY_ATMOS_LIB.", code: "let sky = twilight_dark_aero_sky()\nlet c = integrate_sky_luminance(sky, dir)" },
+    { name: "bm_decals", cat: "Blood-Native", pure: true, verify: true, wasmKb: null, studio: null, desc: "3D OBB decal projector: normal-angle fade, edge feather, atlas UV remap, priority batch & MSL_DECALS_LIB.", code: "let s = project_decal_point(decal, pos, n)\nlet out = batch.evaluate(pos, n, base)" },
+    { name: "bm_command_palette", cat: "Layout & Chrome", pure: true, verify: true, wasmKb: null, studio: null, desc: "Optimal DP fuzzy matcher, 2-stroke keybinding chord parser, MRU ranker & escaped JSON snapshot.", code: "let hits = palette.query(\"sp\", \"\", 10)\nlet chord = parse_key_chord(\"Cmd+K Cmd+S\")?" },
+    { name: "bm_undo_tree", cat: "Core", pure: true, verify: true, wasmKb: null, studio: null, desc: "Branching non-linear undo/redo DAG tree: coalescing, checkpoints, diff_transition & bounded pruning.", code: "let diff = tree.diff_transition(6u32, 11u32)\nlet json = tree.snapshot_json()" },
 
     { name: "bm_font", cat: "Portability & FFI", pure: true, verify: false, wasmKb: null, studio: null, desc: "Zero-CoreText pure-Blood TrueType/WOFF2 loader, shaper, analytic Bezier R8 rasterizer and shelf atlas.", code: "let atlas = bm_font.FontAtlas.new(1024u32, 1024u32)\nlet _ = atlas.rasterize_glyph(gid, 16.0)" },
     { name: "bm_text_shaper", cat: "Portability & FFI", pure: true, verify: true, wasmKb: null, studio: null, desc: "UTF-8 grapheme cluster segmenter, UAX #14 line breaker, kerning/ligatures and LRU shelf glyph atlas.", code: "let lines = shaper.layout_text(text, max_w)\nlet g = atlas.lookup(key)" },
@@ -170,6 +174,7 @@
 
   const ALL_STUDIOS = [
     { slug: "web_agent_driver", title: "Agent Driver Studio", pkg: "bm_ui_driver", desc: "AI-native @eN control console, NDJSON protocol, MCP tools & Dark Aero studio." },
+    { slug: "web_atmos_cmd", title: "Atmos & Cmd Studio", pkg: "bm_sky_atmos", desc: "Dark Aero Rayleigh/Mie sky, 3D OBB decals, fuzzy command palette & branching undo DAG." },
     { slug: "web_avatar_voxel", title: "Avatar & Voxel GI Studio", pkg: "bm_voxel_gi", desc: "Dark Aero 3D DDA voxel room, gaze/viseme avatar, shader graph sphere & window.__bloodmagic." },
     { slug: "web_canvas_pro", title: "Canvas Pro", pkg: "bm_canvas_pro", desc: "Infinite pan/zoom spatial canvas with SIMD frustum culling." },
     { slug: "web_chart_studio", title: "Chart Studio", pkg: "bm_charts", desc: "4-pane EMA splines, OHLCV candles, bars and heatmap." },

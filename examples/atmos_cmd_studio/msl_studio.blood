@@ -1,0 +1,838 @@
+namespace atmos_cmd_studio
+
+pub const MSL_SKY_SCENE: str = """
+static_assert(sizeof(SkyAtmosParams) == 256, "SkyAtmosParams must be 256 bytes");
+
+struct SkyExtraUniforms {
+    float4 time_meta;   // time_s, sun_az_offset, ridge_seed, star_strength
+    float4 cam_meta;    // fov_tan, pitch_rad, haze_gain, water_level
+};
+
+static inline float acs_hash21(float2 p) {
+    p = fract(p * float2(123.34f, 456.21f));
+    p += dot(p, p + 45.32f);
+    return fract(p.x * p.y);
+}
+
+static inline float acs_noise1(float x) {
+    float i = floor(x);
+    float f = fract(x);
+    float u = f * f * (3.0f - 2.0f * f);
+    float a = fract(sin(i * 127.1f) * 43758.5453f);
+    float b = fract(sin((i + 1.0f) * 127.1f) * 43758.5453f);
+    return mix(a, b, u);
+}
+
+static inline float acs_fbm1(float x, uint octs) {
+    float s = 0.0f;
+    float a = 0.5f;
+    float f = 1.0f;
+    for (uint i = 0u; i < octs; ++i) {
+        s += a * acs_noise1(x * f);
+        f *= 2.07f;
+        a *= 0.48f;
+    }
+    return s;
+}
+
+static inline float acs_ridge_height(float az, float freq, float phase, float base_h, float amp) {
+    float n0 = abs(acs_fbm1(az * freq + phase, 5u) * 2.0f - 1.0f);
+    float crag = pow(clamp(1.0f - n0, 0.0f, 1.0f), 1.45f);
+    float broad = acs_fbm1(az * (freq * 0.42f) + phase * 1.7f + 4.1f, 3u);
+    return base_h + amp * (0.58f * crag + 0.42f * broad);
+}
+
+static inline float3 acs_sky_shade(float3 view_dir, float time_s, float star_str, constant SkyAtmosParams& p) {
+    float3 d = normalize(view_dir);
+    float3 sky = sky_integrate_luminance_msl(d, p);
+    float3 sun = sky_evaluate_sun_disk_msl(d, p);
+    float3 sun_dir = normalize(p.sun_dir);
+
+    // Subtle deep-aero twilight zenith + warm amber Mie horizon aureole
+    float mu = clamp(dot(d, sun_dir), -1.0f, 1.0f);
+    float hor = exp(-abs(d.y) * 8.5f);
+    float zen = smoothstep(0.06f, 0.55f, max(d.y, 0.0f));
+    sky = mix(sky, sky * float3(0.42f, 0.68f, 1.08f) + float3(0.008f, 0.022f, 0.056f), zen * 0.62f);
+    float aureole = pow(max(mu, 0.0f), 16.0f) * exp(-max(d.y, 0.0f) * 4.2f);
+    sky += float3(0.95f, 0.46f, 0.19f) * aureole * 0.72f * max(sun_dir.y * 5.0f + 0.65f, 0.0f);
+    sky += float3(0.025f, 0.088f, 0.135f) * hor * 0.62f;
+
+    // Wispy high-altitude cirrus veil lit from below by sun transmittance
+    if (d.y > 0.03f) {
+        float2 cuv = d.xz / (d.y + 0.22f);
+        float c1 = acs_fbm1(cuv.x * 1.8f + time_s * 0.025f + cuv.y * 0.9f, 4u);
+        float c2 = acs_fbm1(cuv.x * 3.1f - cuv.y * 1.4f + time_s * 0.018f + 9.2f, 3u);
+        float mask = smoothstep(0.56f, 0.88f, c1 * 0.65f + c2 * 0.35f) * smoothstep(0.03f, 0.22f, d.y) * (1.0f - smoothstep(0.45f, 0.90f, d.y));
+        float3 c_tint = mix(float3(0.11f, 0.24f, 0.38f), float3(1.05f, 0.56f, 0.30f), pow(max(mu, 0.0f), 3.0f) * clamp(sun_dir.y * 5.0f + 0.6f, 0.0f, 1.0f));
+        sky += c_tint * mask * 0.32f;
+    }
+
+    // Fine circular pinpoint stars fading gently near horizon and bright sun
+    if (d.y > 0.08f && star_str > 0.01f) {
+        float2 sco = float2(atan2(d.x, d.z) * 420.0f, asin(clamp(d.y, -1.0f, 1.0f)) * 420.0f);
+        float2 scell = floor(sco);
+        float2 sloc = fract(sco) - 0.5f;
+        float h = acs_hash21(scell);
+        if (h > 0.992f) {
+            float rad = 1.0f - smoothstep(0.06f, 0.28f, length(sloc));
+            float tw = 0.65f + 0.35f * sin(time_s * 2.1f + h * 900.0f);
+            float vis = smoothstep(0.08f, 0.32f, d.y) * star_str * (1.0f - clamp(length(sky) * 1.1f, 0.0f, 0.88f));
+            sky += float3(0.72f, 0.88f, 1.0f) * rad * tw * vis * 1.15f;
+        }
+    }
+
+    return max(sky + sun * 0.65f, float3(0.0f));
+}
+
+kernel void acs_sky_render(
+    constant SkyAtmosParams& p [[buffer(0)]],
+    constant SkyExtraUniforms& ex [[buffer(1)]],
+    device float4* out_rgba [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(float(p.width), float(p.height));
+    float aspect = float(p.width) / float(p.height);
+
+    // Wide cinematic camera framing the sun just above the layered alpine ridge
+    float sx = (uv.x * 2.0f - 1.0f) * aspect * ex.cam_meta.x;
+    float sy = (1.0f - uv.y * 2.0f) * ex.cam_meta.x + ex.cam_meta.y;
+    float az = atan2(sx, 1.0f) + ex.time_meta.y;
+    float el = atan2(sy, sqrt(sx * sx + 1.0f));
+    float ce = cos(el);
+    float3 d = normalize(float3(sin(az) * ce, sin(el), cos(az) * ce));
+
+    float3 sun_dir = normalize(p.sun_dir);
+    float3 hdr = acs_sky_shade(d, ex.time_meta.x, ex.time_meta.w, p);
+    float3 origin = float3(0.0f, p.planet_radius + max(p.viewer_height, 0.0f), 0.0f);
+
+    // Reflective alpine tarn below water horizon
+    float water_el = ex.cam_meta.w;
+    bool in_water = (el < water_el);
+    if (in_water) {
+        float depth = clamp((water_el - el) / 0.24f, 0.0f, 1.0f);
+        float w1 = sin((1.0f / (depth + 0.08f)) * 2.2f + ex.time_meta.x * 1.6f + sin(az * 24.0f) * 0.8f);
+        float w2 = sin((1.0f / (depth + 0.05f)) * 3.1f - ex.time_meta.x * 1.2f + cos(az * 42.0f) * 0.6f);
+        float rip = (w1 * 0.6f + w2 * 0.4f) * (0.0012f + 0.0028f * depth);
+        float refl_el = max(water_el + (water_el - el) * 0.92f + rip, 0.002f);
+        float rce = cos(refl_el);
+        float3 rd_refl = normalize(float3(sin(az) * rce, sin(refl_el), cos(az) * rce));
+        float3 refl_col = min(acs_sky_shade(rd_refl, ex.time_meta.x, ex.time_meta.w * 0.4f, p), float3(2.8f));
+        float fres = mix(0.28f, 0.72f, pow(1.0f - depth, 2.2f));
+        float3 water_base = float3(0.008f, 0.018f, 0.036f);
+        float az_diff = az - atan2(sun_dir.x, sun_dir.z);
+        float col_mask = exp(-az_diff * az_diff * 46.0f);
+        float shimmer = smoothstep(0.25f, 0.95f, w1 * 0.65f + w2 * 0.35f);
+        float3 sun_glint = float3(1.15f, 0.68f, 0.32f) * col_mask * shimmer * (0.35f + 0.65f * (1.0f - depth)) * 0.58f;
+        hdr = mix(water_base, refl_col, fres) + sun_glint * max(sun_dir.y * 6.0f + 0.4f, 0.0f);
+    }
+
+    // 4 layered distant mountain ridges with real aerial perspective transmittance & haze
+    float r_dist[4] = { 42000.0f, 24000.0f, 12500.0f, 5800.0f };
+    float r_freq[4] = { 2.4f, 3.1f, 4.2f, 5.4f };
+    float r_phase[4] = { 1.3f, 5.8f, 11.4f, 19.2f };
+    float r_base[4] = { 0.028f, 0.004f, -0.022f, -0.048f };
+    float r_amp[4] = { 0.145f, 0.125f, 0.105f, 0.088f };
+    float3 r_albedo[4] = {
+        float3(0.055f, 0.085f, 0.125f),
+        float3(0.036f, 0.058f, 0.090f),
+        float3(0.022f, 0.036f, 0.060f),
+        float3(0.012f, 0.020f, 0.036f),
+    };
+
+    float test_el = in_water ? (water_el + (water_el - el) * 0.92f) : el;
+    float fade_water = in_water ? 0.56f : 1.0f;
+
+    for (uint li = 0u; li < 4u; ++li) {
+        float h = acs_ridge_height(az, r_freq[li], r_phase[li] + ex.time_meta.z, r_base[li], r_amp[li]);
+        if (test_el < h) {
+            float3 hd = normalize(float3(sin(az), max(h, 0.01f), cos(az)));
+            float3 tr = sky_sample_transmittance_msl(origin, hd, r_dist[li], 8u, p);
+            float3 haze = sky_integrate_luminance_msl(hd, p) * ex.cam_meta.z;
+            float crest = smoothstep(0.007f, 0.0f, h - test_el);
+            float sun_align = pow(max(dot(hd, sun_dir), 0.0f), 7.0f);
+            float3 rim = float3(0.96f, 0.56f, 0.28f) * crest * sun_align * (0.28f + 0.14f * float(li));
+            float3 cool_rim = float3(0.14f, 0.36f, 0.50f) * crest * 0.16f;
+            float3 mtn = r_albedo[li] + rim + cool_rim;
+            float3 aerial = mtn * tr + haze * (float3(1.0f) - tr) * (0.68f - 0.12f * float(li));
+            if (in_water) {
+                hdr = mix(hdr, aerial * 0.72f, fade_water);
+            } else {
+                hdr = aerial;
+            }
+        }
+    }
+
+    // Gentle crisp vignette keeping deep-aero mood
+    float vig = 1.0f - dot(uv - 0.5f, uv - 0.5f) * 0.42f;
+    float3 mapped = sky_aces_tonemap_msl(hdr * max(vig, 0.68f), p.exposure);
+    out_rgba[gid.y * p.width + gid.x] = float4(mapped, 1.0f);
+}
+"""
+
+pub const MSL_DECALS_SCENE: str = """
+static_assert(sizeof(DecalGpu) == 224, "DecalGpu must be 224 bytes");
+
+struct DecalsSceneUniforms {
+    uint vp_w;
+    uint vp_h;
+    uint decal_count;
+    float time_s;
+    float4 cam_pos;     // xyz, fov_tan
+    float4 cam_fwd;     // xyz, pad
+    float4 cam_right;   // xyz, pad
+    float4 cam_up;      // xyz, pad
+};
+
+static inline float3 acd_aces(float3 c) {
+    float3 x = clamp(c, float3(0.0f), float3(64.0f));
+    return clamp((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), float3(0.0f), float3(1.0f));
+}
+
+static inline bool acd_ray_box(
+    float3 ro,
+    float3 rd,
+    float3 bmin,
+    float3 bmax,
+    thread float& out_t,
+    thread float3& out_n
+) {
+    float3 inv_d = 1.0f / float3(
+        abs(rd.x) > 1.0e-6f ? rd.x : (rd.x >= 0.0f ? 1.0e-6f : -1.0e-6f),
+        abs(rd.y) > 1.0e-6f ? rd.y : (rd.y >= 0.0f ? 1.0e-6f : -1.0e-6f),
+        abs(rd.z) > 1.0e-6f ? rd.z : (rd.z >= 0.0f ? 1.0e-6f : -1.0e-6f)
+    );
+    float3 t0 = (bmin - ro) * inv_d;
+    float3 t1 = (bmax - ro) * inv_d;
+    float3 tmin_v = min(t0, t1);
+    float3 tmax_v = max(t0, t1);
+    float tn = max(max(tmin_v.x, tmin_v.y), tmin_v.z);
+    float tf = min(min(tmax_v.x, tmax_v.y), tmax_v.z);
+    if (tf < max(tn, 0.05f)) return false;
+    float t = (tn > 0.05f) ? tn : tf;
+    float3 n = float3(0.0f);
+    if (tn == tmin_v.x) n = float3(rd.x > 0.0f ? -1.0f : 1.0f, 0.0f, 0.0f);
+    else if (tn == tmin_v.y) n = float3(0.0f, rd.y > 0.0f ? -1.0f : 1.0f, 0.0f);
+    else n = float3(0.0f, 0.0f, rd.z > 0.0f ? -1.0f : 1.0f);
+    out_t = t;
+    out_n = n;
+    return true;
+}
+
+static inline bool acd_ray_cylinder(
+    float3 ro,
+    float3 rd,
+    float3 base_c,
+    float radius,
+    float height,
+    thread float& out_t,
+    thread float3& out_n
+) {
+    float2 oc = ro.xz - base_c.xz;
+    float a = dot(rd.xz, rd.xz);
+    bool hit = false;
+    float best_t = 1.0e6f;
+    float3 best_n = float3(0.0f, 1.0f, 0.0f);
+    if (a > 1.0e-6f) {
+        float b = dot(oc, rd.xz);
+        float c = dot(oc, oc) - radius * radius;
+        float disc = b * b - a * c;
+        if (disc >= 0.0f) {
+            float s = sqrt(disc);
+            float t0 = (-b - s) / a;
+            float t1 = (-b + s) / a;
+            for (int k = 0; k < 2; ++k) {
+                float tk = (k == 0) ? t0 : t1;
+                if (tk > 0.05f && tk < best_t) {
+                    float y = ro.y + rd.y * tk;
+                    if (y >= base_c.y && y <= base_c.y + height) {
+                        best_t = tk;
+                        float2 np = (ro.xz + rd.xz * tk - base_c.xz) / radius;
+                        best_n = float3(np.x, 0.0f, np.y);
+                        hit = true;
+                    }
+                }
+            }
+        }
+    }
+    if (abs(rd.y) > 1.0e-6f) {
+        float tc = (base_c.y + height - ro.y) / rd.y;
+        if (tc > 0.05f && tc < best_t) {
+            float2 dp = ro.xz + rd.xz * tc - base_c.xz;
+            if (dot(dp, dp) <= radius * radius) {
+                best_t = tc;
+                best_n = float3(0.0f, 1.0f, 0.0f);
+                hit = true;
+            }
+        }
+    }
+    if (hit) {
+        out_t = best_t;
+        out_n = best_n;
+    }
+    return hit;
+}
+
+// Procedural 2x2 Decal Atlas sampled with real atlas_uv remapped by bm_decals
+static inline float4 acd_sample_atlas(float2 atlas_uv, float time_s) {
+    float2 u = clamp(atlas_uv, float2(0.0f), float2(1.0f));
+    bool right = u.x >= 0.5f;
+    bool bottom = u.y >= 0.5f;
+    float2 tuv = float2(right ? (u.x - 0.5f) * 2.0f : u.x * 2.0f,
+                        bottom ? (u.y - 0.5f) * 2.0f : u.y * 2.0f);
+    float2 p = tuv * 2.0f - 1.0f;
+
+    if (!right && !bottom) {
+        // Tile 0 (0,0): Cyan Calibration Reticle
+        float r = length(p);
+        float ring1 = 1.0f - smoothstep(0.025f, 0.055f, abs(r - 0.72f));
+        float ring2 = 1.0f - smoothstep(0.018f, 0.042f, abs(r - 0.42f));
+        float ring3 = 1.0f - smoothstep(0.015f, 0.036f, abs(r - 0.12f));
+        float ch_h = (1.0f - smoothstep(0.012f, 0.032f, abs(p.y))) * step(0.18f, abs(p.x)) * step(abs(p.x), 0.88f);
+        float ch_v = (1.0f - smoothstep(0.012f, 0.032f, abs(p.x))) * step(0.18f, abs(p.y)) * step(abs(p.y), 0.88f);
+        float2 ap = abs(p);
+        float corner = step(0.68f, max(ap.x, ap.y)) * (1.0f - smoothstep(0.02f, 0.045f, abs(max(ap.x, ap.y) - 0.88f))) * step(0.45f, min(ap.x, ap.y));
+        float mask = clamp(max(max(ring1, ring2), max(ring3, max(max(ch_h, ch_v), corner))), 0.0f, 1.0f);
+        float3 col = mix(float3(0.24f, 0.62f, 0.76f), float3(0.62f, 0.92f, 0.98f), ring3 + corner * 0.5f);
+        return float4(col, mask);
+    }
+    if (right && !bottom) {
+        // Tile 1 (1,0): Amber Hazard Chevron Plate
+        float2 ap = abs(p);
+        float in_box = step(max(ap.x, ap.y), 0.92f);
+        float frame = in_box * step(0.76f, max(ap.x, ap.y));
+        float stripe = smoothstep(-0.08f, 0.08f, sin((p.x + p.y * 0.95f) * 16.0f));
+        float mask = clamp(max(frame, in_box * stripe * 0.92f), 0.0f, 1.0f);
+        float3 col = mix(float3(0.68f, 0.49f, 0.22f), float3(0.92f, 0.72f, 0.34f), frame + 0.35f * (1.0f - ap.y));
+        return float4(col, mask);
+    }
+    if (!right && bottom) {
+        // Tile 2 (0,1): Multiply Scorch / Weathering Patina
+        float r = length(p);
+        float ang = atan2(p.y, p.x);
+        float wobble = 0.08f * sin(ang * 7.0f) + 0.05f * cos(ang * 13.0f);
+        float dens = 1.0f - smoothstep(0.18f, 0.88f, r + wobble);
+        float ring = 0.30f * (1.0f - smoothstep(0.08f, 0.26f, abs(r - 0.58f + wobble * 0.5f)));
+        float mask = clamp(dens * 0.85f + ring, 0.0f, 1.0f);
+        float3 col = mix(float3(0.85f, 0.87f, 0.90f), float3(0.16f, 0.20f, 0.26f), mask);
+        return float4(col, mask);
+    }
+    // Tile 3 (1,1): Sea-glass Additive Energy Glyph
+    float r = length(p);
+    float ang = atan2(p.y, p.x);
+    float pulse = 0.82f + 0.18f * sin(time_s * 2.4f + r * 6.0f);
+    float hex = max(abs(p.x) * 0.866025f + abs(p.y) * 0.5f, abs(p.y));
+    float h_ring1 = 1.0f - smoothstep(0.025f, 0.06f, abs(hex - 0.68f));
+    float h_ring2 = 1.0f - smoothstep(0.02f, 0.05f, abs(hex - 0.38f));
+    float spokes = (1.0f - smoothstep(0.04f, 0.11f, abs(sin(ang * 3.0f)))) * smoothstep(0.15f, 0.35f, r) * (1.0f - smoothstep(0.65f, 0.78f, r));
+    float core = exp(-r * r * 14.0f);
+    float mask = clamp((h_ring1 + h_ring2 * 0.85f + spokes * 0.75f + core) * pulse, 0.0f, 1.0f);
+    float3 col = mix(float3(0.18f, 0.66f, 0.58f), float3(0.45f, 0.96f, 0.86f), core + h_ring1 * 0.4f);
+    return float4(col, mask);
+}
+
+static inline bool acd_trace_scene(float3 ro, float3 rd, thread float& best_t, thread float3& best_n, thread uint& mat_id) {
+    best_t = 1.0e6f;
+    best_n = float3(0.0f, 1.0f, 0.0f);
+    mat_id = 0u;
+    bool hit = false;
+
+    // 1. Floor plane y = 0
+    if (rd.y < -0.001f) {
+        float ft = -ro.y / rd.y;
+        if (ft > 0.05f && ft < 28.0f) {
+            best_t = ft;
+            best_n = float3(0.0f, 1.0f, 0.0f);
+            mat_id = 1u;
+            hit = true;
+        }
+    }
+
+    float t; float3 n;
+    // 2. Primary monolith wall (center 0, 1.35, 0.35)
+    if (acd_ray_box(ro, rd, float3(-2.15f, 0.0f, 0.05f), float3(1.10f, 2.75f, 0.65f), t, n) && t < best_t) {
+        best_t = t; best_n = n; mat_id = 2u; hit = true;
+    }
+    // 3. Stepped right buttress block
+    if (acd_ray_box(ro, rd, float3(1.15f, 0.0f, -0.45f), float3(2.35f, 1.45f, 0.65f), t, n) && t < best_t) {
+        best_t = t; best_n = n; mat_id = 3u; hit = true;
+    }
+    // 4. Low plinth slab across foreground
+    if (acd_ray_box(ro, rd, float3(-2.65f, 0.0f, -1.85f), float3(2.45f, 0.24f, 0.05f), t, n) && t < best_t) {
+        best_t = t; best_n = n; mat_id = 4u; hit = true;
+    }
+    // 5. Cylindrical pillar showing curved normal-angle fade!
+    if (acd_ray_cylinder(ro, rd, float3(-1.35f, 0.0f, -0.95f), 0.62f, 2.45f, t, n) && t < best_t) {
+        best_t = t; best_n = n; mat_id = 5u; hit = true;
+    }
+    return hit;
+}
+
+kernel void acs_decals_render(
+    constant DecalsSceneUniforms& u [[buffer(0)]],
+    device const DecalGpu* decals [[buffer(1)]],
+    device float4* out_rgba [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.vp_w || gid.y >= u.vp_h) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(float(u.vp_w), float(u.vp_h));
+    float aspect = float(u.vp_w) / float(u.vp_h);
+    float sx = (2.0f * uv.x - 1.0f) * u.cam_pos.w * aspect;
+    float sy = (1.0f - 2.0f * uv.y) * u.cam_pos.w;
+    float3 ro = u.cam_pos.xyz;
+    float3 rd = normalize(u.cam_fwd.xyz + u.cam_right.xyz * sx + u.cam_up.xyz * sy);
+
+    // Studio deep-sea background
+    float3 bg = mix(float3(0.018f, 0.028f, 0.048f), float3(0.036f, 0.056f, 0.092f), clamp(uv.y, 0.0f, 1.0f));
+    float2 q = uv - float2(0.48f, 0.44f);
+    bg += float3(0.018f, 0.056f, 0.078f) * exp(-dot(q, q) * 3.4f);
+    float3 col = bg;
+
+    float best_t; float3 base_n; uint mat_id;
+    if (acd_trace_scene(ro, rd, best_t, base_n, mat_id)) {
+        float3 wp = ro + rd * best_t;
+        float3 albedo = float3(0.11f, 0.145f, 0.195f);
+        float roughness = 0.65f;
+        float metalness = 0.15f;
+
+        if (mat_id == 1u) {
+            float2 g = abs(fract(wp.xz * 1.0f + 0.5f) - 0.5f);
+            float gl = 1.0f - smoothstep(0.015f, 0.04f, min(g.x, g.y));
+            float atten = exp(-dot(wp.xz, wp.xz) * 0.045f);
+            albedo = float3(0.055f, 0.078f, 0.115f) + float3(0.07f, 0.18f, 0.24f) * gl * atten * 0.65f;
+            roughness = 0.72f;
+        } else if (mat_id == 2u) {
+            float panel = step(0.965f, fract(wp.x * 1.6f)) + step(0.975f, fract(wp.y * 1.1f));
+            albedo = float3(0.16f, 0.21f, 0.27f) - float3(0.04f) * clamp(panel, 0.0f, 1.0f);
+            roughness = 0.52f;
+            metalness = 0.28f;
+        } else if (mat_id == 3u) {
+            albedo = float3(0.14f, 0.185f, 0.24f);
+            roughness = 0.56f;
+            metalness = 0.34f;
+        } else if (mat_id == 4u) {
+            albedo = float3(0.13f, 0.165f, 0.215f);
+            roughness = 0.62f;
+            metalness = 0.20f;
+        } else if (mat_id == 5u) {
+            float brush = sin(wp.y * 55.0f) * 0.004f;
+            albedo = float3(0.19f + brush, 0.245f + brush, 0.305f + brush);
+            roughness = 0.36f;
+            metalness = 0.58f;
+        }
+
+        // Priority-sorted OBB decal projection using bm_decals MSL library
+        float3 nrm = base_n;
+        float3 emissive = float3(0.0f);
+        for (uint i = 0u; i < u.decal_count; ++i) {
+            DecalGpu d = decals[i];
+            DecalSampleGpu s = decal_project_obb_msl(d, wp, base_n);
+            if (!s.hit || s.weight <= 0.001f) continue;
+            float4 tex = acd_sample_atlas(s.atlas_uv, u.time_s);
+            float w = clamp(s.weight * tex.a, 0.0f, 1.0f);
+            if (w <= 0.001f) continue;
+            float3 src = clamp(tex.rgb * d.tint, float3(0.0f), float3(1.0f));
+            albedo = decal_blend_albedo_msl(albedo, src, w, d.blend_mode);
+            roughness = mix(roughness, clamp(d.roughness_override, 0.0f, 1.0f), clamp(w * d.roughness_blend, 0.0f, 1.0f));
+            metalness = mix(metalness, clamp(d.metalness_override, 0.0f, 1.0f), clamp(w * d.metalness_blend, 0.0f, 1.0f));
+            nrm = decal_blend_normal_msl(nrm, d.axis_z, w * 0.32f);
+            if (d.blend_mode == 2u) {
+                emissive += src * w * 0.65f;
+            }
+        }
+
+        // Studio lighting + soft shadow check
+        float3 key_dir = normalize(float3(0.54f, 0.72f, -0.44f));
+        float3 rim_dir = normalize(float3(-0.74f, 0.40f, -0.54f));
+        float3 v = -rd;
+        float shadow = 1.0f;
+        float st; float3 sn; uint sm;
+        if (acd_trace_scene(wp + base_n * 0.025f, key_dir, st, sn, sm) && st < 8.0f) {
+            shadow = 0.36f;
+        }
+        float ndl = max(dot(nrm, key_dir), 0.0f);
+        float ndr = max(dot(nrm, rim_dir), 0.0f);
+        float fres = pow(1.0f - max(dot(nrm, v), 0.0f), 3.4f);
+        float3 h_key = normalize(key_dir + v);
+        float spec_pow = mix(128.0f, 14.0f, roughness);
+        float spec = pow(max(dot(nrm, h_key), 0.0f), spec_pow) * mix(0.85f, 0.16f, roughness);
+        float ao = clamp(0.55f + 0.45f * clamp(wp.y / 0.8f, 0.0f, 1.0f), 0.45f, 1.0f);
+
+        float3 lit = albedo * (float3(0.96f, 0.90f, 0.80f) * ndl * shadow * 1.65f
+                             + float3(0.28f, 0.72f, 0.86f) * ndr * 0.65f
+                             + float3(0.16f, 0.24f, 0.34f) * ao);
+        float3 spec_col = mix(float3(0.85f, 0.92f, 0.98f), albedo * 2.2f, metalness);
+        lit += spec_col * spec * shadow + float3(0.28f, 0.70f, 0.84f) * fres * 0.36f + emissive;
+
+        // Atmospheric depth fade into studio backdrop
+        float fog = 1.0f - exp(-best_t * 0.032f);
+        col = mix(lit, bg, clamp(fog, 0.0f, 0.65f));
+    }
+
+    float vig = 1.0f - dot(uv - 0.5f, uv - 0.5f) * 0.45f;
+    out_rgba[gid.y * u.vp_w + gid.x] = float4(acd_aces(col * max(vig, 0.68f) * 1.16f), 1.0f);
+}
+"""
+
+pub const MSL_BACKDROP_VP: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct BdUniforms {
+    uint vp_w;
+    uint vp_h;
+    uint mode_kind; // 0 = palette, 1 = undo dag
+    float time_s;
+};
+
+kernel void acs_backdrop_render(
+    constant BdUniforms& u [[buffer(0)]],
+    device float4* out_rgba [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.vp_w || gid.y >= u.vp_h) return;
+    float2 p = float2(gid) + 0.5f;
+    float2 uv = p / float2(float(u.vp_w), float(u.vp_h));
+
+    float3 top_c = float3(0.024f, 0.035f, 0.060f);
+    float3 bot_c = float3(0.015f, 0.022f, 0.039f);
+    float3 col = mix(top_c, bot_c, uv.y);
+
+    // Subtle animated Deep-Aero radial ambient pools behind frosted glass panels
+    float drift = sin(u.time_s * 0.35f) * 0.04f;
+    if (u.mode_kind == 0u) {
+        float2 q1 = uv - float2(0.32f + drift, 0.28f);
+        float2 q2 = uv - float2(0.72f - drift, 0.68f);
+        col += float3(0.022f, 0.072f, 0.098f) * exp(-dot(q1, q1) * 4.4f);
+        col += float3(0.016f, 0.056f, 0.068f) * exp(-dot(q2, q2) * 5.0f);
+        col += float3(0.020f, 0.016f, 0.010f) * exp(-dot(uv - float2(0.55f, 0.42f), uv - float2(0.55f, 0.42f)) * 7.5f);
+    } else {
+        float2 q1 = uv - float2(0.24f, 0.48f + drift * 0.5f);
+        float2 q2 = uv - float2(0.76f, 0.36f - drift * 0.5f);
+        col += float3(0.018f, 0.062f, 0.088f) * exp(-dot(q1, q1) * 4.8f);
+        col += float3(0.018f, 0.054f, 0.058f) * exp(-dot(q2, q2) * 4.6f);
+        col += float3(0.026f, 0.018f, 0.008f) * exp(-dot(uv - float2(0.50f, 0.58f), uv - float2(0.50f, 0.58f)) * 6.5f);
+    }
+
+    // Crisp hairline dot/coordinate grid
+    float m0 = 28.0f;
+    float m1 = 140.0f;
+    float2 g0 = abs(fract(p / m0 + 0.5f) - 0.5f) * m0;
+    float2 g1 = abs(fract(p / m1 + 0.5f) - 0.5f) * m1;
+    float l0 = 1.0f - smoothstep(0.0f, 1.0f, min(g0.x, g0.y));
+    float l1 = 1.0f - smoothstep(0.0f, 1.1f, min(g1.x, g1.y));
+    col += float3(0.045f, 0.105f, 0.135f) * (l0 * 0.18f + l1 * 0.32f);
+
+    float vig = 1.0f - dot(uv - 0.5f, uv - 0.5f) * 0.45f;
+    out_rgba[gid.y * u.vp_w + gid.x] = float4(clamp(col * max(vig, 0.68f), 0.0f, 1.0f), 1.0f);
+}
+"""
+
+pub const MSL_COMPOSE_STUDIO: str = """
+struct StudioUniforms {
+    uint px_w;
+    uint px_h;
+    uint mode_id;
+    float time_s;
+    uint rect_count;
+    uint line_count;
+    uint dot_count;
+    uint pad0;
+    uint vp_w;
+    uint vp_h;
+    uint pad1;
+    uint pad2;
+    float4 transition;
+    float4 vp_rect;
+    float4 bg_color;
+    float4 grid_color;
+};
+
+struct RectCmd {
+    float x;
+    float y;
+    float w;
+    float h;
+    float radius;
+    float border_w;
+    uint fill_rgba;
+    uint border_rgba;
+    uint flags;
+    uint pad;
+};
+
+struct LineCmd {
+    float x0;
+    float y0;
+    float x1;
+    float y1;
+    float width;
+    uint rgba;
+    uint flags;
+    float dash_period;
+};
+
+struct DotCmd {
+    float x;
+    float y;
+    float r;
+    uint rgba;
+    uint flags;
+    float glow;
+};
+
+constant uint ACS_TILE_RECT_CAP = 128u;
+constant uint ACS_TILE_LINE_CAP = 512u;
+constant uint ACS_TILE_DOT_CAP = 128u;
+
+static inline float4 acs_unpack(uint p) {
+    return float4(
+        float(p & 255u) / 255.0f,
+        float((p >> 8u) & 255u) / 255.0f,
+        float((p >> 16u) & 255u) / 255.0f,
+        float((p >> 24u) & 255u) / 255.0f
+    );
+}
+
+static inline float3 acs_over(float3 dst, float3 src, float a) {
+    float c = clamp(a, 0.0f, 1.0f);
+    return dst * (1.0f - c) + src * c;
+}
+
+static inline float acs_sd_rrect(float2 p, float2 b, float r) {
+    float rr = min(r, min(b.x, b.y));
+    float2 q = abs(p) - b + float2(rr);
+    return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - rr;
+}
+
+static inline float acs_sd_seg(float2 p, float2 a, float2 b) {
+    float2 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1.0e-5f), 0.0f, 1.0f);
+    return length(pa - ba * h);
+}
+
+static inline float3 acs_apply_rect(float3 col, float2 p, RectCmd rc, float aa) {
+    float2 half_s = float2(rc.w, rc.h) * 0.5f;
+    float2 center = float2(rc.x, rc.y) + half_s;
+    float d = acs_sd_rrect(p - center, half_s, rc.radius);
+    if ((rc.flags & 1u) != 0u && d > 0.0f && d < 24.0f) {
+        col = acs_over(col, float3(0.0f), exp(-d * 0.18f) * 0.42f);
+    }
+    if ((rc.flags & 4u) != 0u && d > -1.0f && d < 18.0f) {
+        float4 bc = acs_unpack(rc.border_rgba);
+        col = acs_over(col, bc.rgb, exp(-max(d, 0.0f) * 0.22f) * bc.a * 0.36f);
+    }
+    float4 fc = acs_unpack(rc.fill_rgba);
+    if (fc.a > 0.001f && d < aa + 0.5f) {
+        float3 f_rgb = fc.rgb;
+        if ((rc.flags & 32u) != 0u) {
+            // Top-edge subtle Aero refractive glass sheen
+            float sheen = smoothstep(0.45f, 0.0f, clamp((p.y - rc.y) / max(rc.h, 1.0f), 0.0f, 1.0f));
+            f_rgb += float3(0.045f, 0.088f, 0.115f) * sheen * 0.48f;
+        }
+        col = acs_over(col, f_rgb, fc.a * smoothstep(aa, -aa, d));
+    }
+    if (rc.border_w > 0.01f) {
+        float4 bc = acs_unpack(rc.border_rgba);
+        if (bc.a > 0.001f) {
+            float bd = abs(d + rc.border_w * 0.5f) - rc.border_w * 0.5f;
+            if (bd < aa + 0.5f) {
+                float mask = 1.0f;
+                if ((rc.flags & 2u) != 0u) {
+                    float perim = (p.x - rc.x) + (p.y - rc.y);
+                    mask = (fmod(abs(perim), 10.0f) < 5.5f) ? 1.0f : 0.0f;
+                }
+                if ((rc.flags & 16u) != 0u && p.y < rc.y + rc.h * 0.16f) {
+                    mask *= 1.24f;
+                }
+                col = acs_over(col, bc.rgb, min(bc.a * mask, 1.0f) * smoothstep(aa, -aa, bd));
+            }
+        }
+    }
+    return col;
+}
+
+static inline float3 acs_apply_line(float3 col, float2 p, LineCmd ln, float aa) {
+    float2 a = float2(ln.x0, ln.y0), b = float2(ln.x1, ln.y1);
+    float d = acs_sd_seg(p, a, b) - ln.width * 0.5f;
+    float4 c = acs_unpack(ln.rgba);
+    if ((ln.flags & 8u) != 0u && d < 10.0f) {
+        col = acs_over(col, c.rgb, exp(-max(d, 0.0f) * 0.36f) * c.a * 0.40f);
+    }
+    if (d < aa + 1.0f) {
+        float mask = 1.0f;
+        if ((ln.flags & 1u) != 0u && ln.dash_period > 1.0f) {
+            float2 ba = b - a;
+            float along = dot(p - a, normalize(ba));
+            mask = (fmod(max(along, 0.0f), ln.dash_period) < ln.dash_period * 0.56f) ? 1.0f : 0.0f;
+        }
+        col = acs_over(col, c.rgb, c.a * mask * smoothstep(aa, -aa, d));
+    }
+    return col;
+}
+
+static inline float3 acs_apply_dot(float3 col, float2 p, DotCmd dt, float aa) {
+    float d = length(p - float2(dt.x, dt.y)) - dt.r;
+    float4 c = acs_unpack(dt.rgba);
+    if (dt.glow > 0.01f && d < dt.r * 2.8f + 10.0f) {
+        col = acs_over(col, c.rgb, exp(-max(d, 0.0f) / max(dt.glow, 0.5f)) * c.a * 0.42f);
+    }
+    if ((dt.flags & 2u) != 0u) {
+        float rd = abs(d) - 1.3f;
+        if (rd < aa + 1.0f) col = acs_over(col, c.rgb, c.a * smoothstep(aa, -aa, rd));
+    } else if (d < aa + 1.0f) {
+        col = acs_over(col, c.rgb, c.a * smoothstep(aa, -aa, d));
+    }
+    return col;
+}
+
+kernel void acs_compose(
+    constant StudioUniforms& u [[buffer(0)]],
+    device const RectCmd* rects [[buffer(1)]],
+    device const LineCmd* lines [[buffer(2)]],
+    device const DotCmd* dots [[buffer(3)]],
+    device const float4* sky_rgba [[buffer(4)]],
+    device const float4* decal_rgba [[buffer(5)]],
+    device const float4* bd_rgba [[buffer(6)]],
+    device uchar4* out_bgra [[buffer(7)]],
+    constant BmtgParams& tp [[buffer(8)]],
+    device const uchar* atlas [[buffer(9)]],
+    device const BmtgGlyphQuad* quads [[buffer(10)]],
+    device const uint* tile_counts [[buffer(11)]],
+    device const uint* tile_indices [[buffer(12)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]
+) {
+    threadgroup uint t_rects[ACS_TILE_RECT_CAP];
+    threadgroup uint t_lines[ACS_TILE_LINE_CAP];
+    threadgroup uint t_dots[ACS_TILE_DOT_CAP];
+    threadgroup uint t_rcnt;
+    threadgroup uint t_lcnt;
+    threadgroup uint t_dcnt;
+
+    float tx0 = float(tgid.x * 16u);
+    float ty0 = float(tgid.y * 16u);
+    float tx1 = tx0 + 16.0f;
+    float ty1 = ty0 + 16.0f;
+    uint lidx = tid.y * 16u + tid.x;
+    if (lidx == 0u) { t_rcnt = 0u; t_lcnt = 0u; t_dcnt = 0u; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = lidx; i < u.rect_count; i += 256u) {
+        RectCmd rc = rects[i];
+        float pad = ((rc.flags & 1u) != 0u) ? 26.0f : 18.0f;
+        if (rc.x + rc.w + pad >= tx0 && rc.x - pad <= tx1 &&
+            rc.y + rc.h + pad >= ty0 && rc.y - pad <= ty1) {
+            uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_rcnt, 1u, memory_order_relaxed);
+            if (slot < ACS_TILE_RECT_CAP) t_rects[slot] = i;
+        }
+    }
+    for (uint i = lidx; i < u.line_count; i += 256u) {
+        LineCmd ln = lines[i];
+        float pad = ln.width + (((ln.flags & 8u) != 0u) ? 10.0f : 4.0f);
+        if (max(ln.x0, ln.x1) + pad >= tx0 && min(ln.x0, ln.x1) - pad <= tx1 &&
+            max(ln.y0, ln.y1) + pad >= ty0 && min(ln.y0, ln.y1) - pad <= ty1) {
+            uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_lcnt, 1u, memory_order_relaxed);
+            if (slot < ACS_TILE_LINE_CAP) t_lines[slot] = i;
+        }
+    }
+    for (uint i = lidx; i < u.dot_count; i += 256u) {
+        DotCmd dt = dots[i];
+        float pad = dt.r + dt.glow * 2.8f + 10.0f;
+        if (dt.x + pad >= tx0 && dt.x - pad <= tx1 &&
+            dt.y + pad >= ty0 && dt.y - pad <= ty1) {
+            uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_dcnt, 1u, memory_order_relaxed);
+            if (slot < ACS_TILE_DOT_CAP) t_dots[slot] = i;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid.x >= u.px_w || gid.y >= u.px_h) return;
+
+    uint rcnt = min(t_rcnt, ACS_TILE_RECT_CAP);
+    uint lcnt = min(t_lcnt, ACS_TILE_LINE_CAP);
+    uint dcnt = min(t_dcnt, ACS_TILE_DOT_CAP);
+    if (lidx == 0u) {
+        for (uint a = 1u; a < rcnt; ++a) {
+            uint key = t_rects[a]; uint b = a;
+            while (b > 0u && t_rects[b - 1u] > key) { t_rects[b] = t_rects[b - 1u]; --b; }
+            t_rects[b] = key;
+        }
+        for (uint a = 1u; a < lcnt; ++a) {
+            uint key = t_lines[a]; uint b = a;
+            while (b > 0u && t_lines[b - 1u] > key) { t_lines[b] = t_lines[b - 1u]; --b; }
+            t_lines[b] = key;
+        }
+        for (uint a = 1u; a < dcnt; ++a) {
+            uint key = t_dots[a]; uint b = a;
+            while (b > 0u && t_dots[b - 1u] > key) { t_dots[b] = t_dots[b - 1u]; --b; }
+            t_dots[b] = key;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float2 p = float2(float(gid.x) + 0.5f, float(gid.y) + 0.5f);
+    float aa = 0.78f;
+
+    float3 col = mix(float3(0.027f, 0.039f, 0.063f), float3(0.047f, 0.068f, 0.106f), p.y / float(u.px_h));
+    float d_mid = length(p - float2(580.0f, 360.0f));
+    col += float3(0.015f, 0.042f, 0.062f) * exp(-d_mid * 0.0022f);
+    float gx = abs(fmod(p.x + 28.0f, 28.0f) - 14.0f);
+    float gy = abs(fmod(p.y + 28.0f, 28.0f) - 14.0f);
+    col = acs_over(col, u.grid_color.rgb, smoothstep(1.0f, 0.2f, length(float2(gx, gy))) * u.grid_color.a);
+
+    for (uint i = 0u; i < rcnt; ++i) {
+        RectCmd rc = rects[t_rects[i]];
+        if ((rc.flags & 8u) == 0u) col = acs_apply_rect(col, p, rc, aa);
+    }
+
+    float4 vr = u.vp_rect;
+    if (p.x >= vr.x && p.x < vr.x + vr.z && p.y >= vr.y && p.y < vr.y + vr.w) {
+        uint px = min(uint(p.x - vr.x), u.vp_w - 1u);
+        uint py = min(uint(p.y - vr.y), u.vp_h - 1u);
+        uint vi = py * u.vp_w + px;
+        if (u.mode_id == 0u) col = sky_rgba[vi].rgb;
+        else if (u.mode_id == 1u) col = decal_rgba[vi].rgb;
+        else col = bd_rgba[vi].rgb;
+    }
+
+    for (uint i = 0u; i < lcnt; ++i) {
+        LineCmd ln = lines[t_lines[i]];
+        if ((ln.flags & 4u) == 0u) col = acs_apply_line(col, p, ln, aa);
+    }
+    for (uint i = 0u; i < dcnt; ++i) {
+        DotCmd dt = dots[t_dots[i]];
+        if ((dt.flags & 1u) == 0u) col = acs_apply_dot(col, p, dt, aa);
+    }
+
+    col = bmtg_lin_to_srgb(bmtg_apply_tile_glyphs(
+        bmtg_srgb_to_lin(col), gid.x, gid.y, 0u, tp, atlas, quads, tile_counts, tile_indices
+    ));
+
+    for (uint i = 0u; i < rcnt; ++i) {
+        RectCmd rc = rects[t_rects[i]];
+        if ((rc.flags & 8u) != 0u) col = acs_apply_rect(col, p, rc, aa);
+    }
+    for (uint i = 0u; i < lcnt; ++i) {
+        LineCmd ln = lines[t_lines[i]];
+        if ((ln.flags & 4u) != 0u) col = acs_apply_line(col, p, ln, aa);
+    }
+    for (uint i = 0u; i < dcnt; ++i) {
+        DotCmd dt = dots[t_dots[i]];
+        if ((dt.flags & 1u) != 0u) col = acs_apply_dot(col, p, dt, aa);
+    }
+
+    col = bmtg_lin_to_srgb(bmtg_apply_tile_glyphs(
+        bmtg_srgb_to_lin(col), gid.x, gid.y, 1u, tp, atlas, quads, tile_counts, tile_indices
+    ));
+
+    float fade = clamp(u.transition.x, 0.0f, 1.0f);
+    if (fade < 0.999f) col *= fade;
+
+    uint out_idx = gid.y * u.px_w + gid.x;
+    uchar r8 = uchar(clamp(int(col.r * 255.0f + 0.5f), 0, 255));
+    uchar g8 = uchar(clamp(int(col.g * 255.0f + 0.5f), 0, 255));
+    uchar b8 = uchar(clamp(int(col.b * 255.0f + 0.5f), 0, 255));
+    out_bgra[out_idx] = uchar4(b8, g8, r8, 255u);
+}
+"""
