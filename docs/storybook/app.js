@@ -112,6 +112,7 @@
     { slug: "web_patch_bay", title: "Patch Bay", pkg: "bm_patchbay", desc: "Modular analog patch-cable routing showcase." },
     { slug: "web_prism_canvas", title: "Prism Canvas", pkg: "bm_studio", desc: "Spatial workspace with shared headers, tabs and a live inspector." },
     { slug: "web_probe_graph", title: "Probe & Graph Studio", pkg: "bm_gi_probes", desc: "L2 SH9 GI probes, Barnes-Hut/DAG graph, scoped hotkey router & TLV/CRC32C inspector." },
+    { slug: "web_robotics_slam", title: "Robotics SLAM Studio", pkg: "bm_pid_mpc", desc: "Anti-windup PID/Kalman/MPC-lite, inflated A*/Dijkstra/Theta* LOS planner, 6-DOF DH DLS-IK & 2D ICP/pose-graph SLAM." },
     { slug: "web_signature_showcase", title: "Signature Showcase", pkg: "bm_app", desc: "Unified multi-primitive BloodMagic showcase." },
     { slug: "web_shadow_midi", title: "Shadow & MIDI Studio", pkg: "bm_soft_shadows", desc: "CSM/PCSS soft shadows, SDF bevel FX, rich block editor & 16-step MIDI arpeggiator." },
     { slug: "web_sigint_feed", title: "SIGINT Feed Studio", pkg: "bm_media_ingest", desc: "1+5 multiview YUV/NV12 mosaic, SRTLA/HLS ingest, MQTT sensor bus & UPnP/DB discovery." },

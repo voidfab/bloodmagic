@@ -611,6 +611,24 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
     }
     rect(298, 86, 8, 8, accent);
     label("RECALL@5 · 100%", 224, 154, muted, 9);
+  } else if (id === "robotics_slam") {
+    pane(6, 8, 198, 76, "PID / MPC");
+    const sp = [];
+    for (let i=0; i<=18; i++) {
+      const y = 72 - Math.round(32*(1 - Math.exp(-i*0.32)*Math.cos(i*0.45)));
+      sp.push([16+i*9, y]);
+    }
+    path(sp, accent, 1.8);
+    pane(6, 92, 198, 74, "A* COSTMAP");
+    for (const [rx,ry,rw,rh] of [[52,116,12,26],[104,122,12,30],[146,112,14,18]]) rect(rx, ry, rw, rh, "#5a2424", "#ff4d4d");
+    path([[18,122],[44,148],[94,158],[136,154],[186,144]], ok, 1.8);
+    rect(16, 120, 5, 5, ok); rect(184, 142, 5, 5, accent);
+    pane(212, 8, 182, 158, "6-DOF + 2D SLAM");
+    path([[252,120],[262,82],[298,64],[318,76]], text, 2.2);
+    for (const [jx,jy,ink] of [[252,120,ok],[262,82,accent],[298,64,accent2],[318,76,accent]]) rect(jx-3, jy-3, 6, 6, ink);
+    rect(330, 102, 48, 42, bg, ok);
+    path([[324,108],[372,96],[384,140],[334,148],[326,102]], "#ff4d4d", 1.2);
+    label("ICP · LOOP CLOSED", 224, 154, muted, 9);
   } else if (id === "cad_nurbs") {
     grid();
     const project = (u,v) => {

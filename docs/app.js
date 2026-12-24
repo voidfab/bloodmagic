@@ -1026,6 +1026,21 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 42 exports · 0.82 ms Metal",
     code: `// web_ai_sandbox — zero-import Tensor + BPE + ANN + VM
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "robotics_slam",
+    cmdId: 43,
+    name: "Robotics SLAM Studio",
+    primitive: "bm_pid_mpc + bm_astar_grid + bm_kinematics_6dof + bm_lidar_slam",
+    wasmSize: "29.0 KB",
+    wasmBytes: "29,700 B",
+    gpuMs: "1.01 ms",
+    wgslLines: "PID/MPC + A* Costmap + 6-DOF IK + 2D SLAM",
+    href: "./web_robotics_slam/",
+    tagline: "Anti-windup PID/Kalman/MPC-lite, inflated A*/Dijkstra/Theta* LOS planner, 6-DOF DH DLS-IK manipulator & 2D ICP/LogOdds/pose-graph SLAM.",
+    guarantees: "caps: [] · 0 WASM imports · 42 exports · 1.01 ms Metal",
+    code: `// web_robotics_slam — zero-import PID + A* + IK + SLAM
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
