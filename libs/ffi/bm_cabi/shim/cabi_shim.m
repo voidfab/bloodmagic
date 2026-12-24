@@ -69,9 +69,24 @@ typedef struct BmcSurface {
     __strong id<MTLCommandQueue> queue;
     __strong id<MTLLibrary> lib;
     __strong id<MTLComputePipelineState> pipe;
-    __strong id<MTLComputePipelineState> pipe_jfa_seed;
-    __strong id<MTLComputePipelineState> pipe_jfa_step;
-    __strong id<MTLComputePipelineState> pipe_jfa_pack;
+    __strong id<MTLLibrary> bmtg_lib;
+    __strong id<MTLComputePipelineState> pipe_bmtg_clear;
+    __strong id<MTLComputePipelineState> pipe_bmtg_bin;
+    __strong id<MTLComputePipelineState> pipe_bmtg_comp;
+    __strong id<MTLBuffer> bmtg_params_buf;
+    __strong id<MTLBuffer> bmtg_atlas_buf;
+    __strong id<MTLBuffer> bmtg_quad_buf;
+    __strong id<MTLBuffer> bmtg_tile_counts_buf;
+    __strong id<MTLBuffer> bmtg_tile_indices_buf;
+    uint32_t bmtg_atlas_w;
+    uint32_t bmtg_atlas_h;
+    uint32_t bmtg_tile_cols;
+    uint32_t bmtg_tile_rows;
+    uint32_t bmtg_quad_count;
+    uint32_t bmtg_max_quads;
+    uint32_t bmtg_max_per_tile;
+    uint64_t bmtg_text_key;
+    uint8_t bmtg_text_ready;
 } BmcSurface;
 
 static BmcSurface g_slots[BMC_MAX_SURFACES];
@@ -82,6 +97,23 @@ static uint32_t g_next_gen = 1u;
 __attribute__((weak)) int32_t bm_cabi_blood_compile(uint64_t slot, uint32_t widget_kind) {
     (void)slot; (void)widget_kind;
     return BM_ERR_GPU;
+}
+__attribute__((weak)) int32_t bm_cabi_blood_compile_text(uint64_t slot) {
+    (void)slot;
+    return BM_OK;
+}
+__attribute__((weak)) int32_t bm_cabi_blood_emit_text(
+    uint64_t slot,
+    uint32_t widget_kind,
+    uint32_t width,
+    uint32_t height,
+    float scale,
+    uint32_t theme_id,
+    uint32_t mode_u,
+    uint32_t paused) {
+    (void)slot; (void)widget_kind; (void)width; (void)height;
+    (void)scale; (void)theme_id; (void)mode_u; (void)paused;
+    return BM_OK;
 }
 __attribute__((weak)) int32_t bm_cabi_blood_bake_atlas(uint64_t slot, uint32_t widget_kind) {
     (void)slot; (void)widget_kind;
@@ -285,6 +317,53 @@ static int32_t bmc_alloc_surface_targets(BmcSurface *s, uint32_t width, uint32_t
     return BM_OK;
 }
 
+static uint64_t bmc_fnv_u64(uint64_t h, uint64_t v) {
+    return (h ^ v) * 1099511628211ULL;
+}
+
+static int32_t bmc_alloc_bmtg_tiles(BmcSurface *s, uint32_t width, uint32_t height) {
+    uint32_t tc = (width + 15u) / 16u;
+    uint32_t tr = (height + 15u) / 16u;
+    uint64_t total = (uint64_t)tc * (uint64_t)tr;
+    if (total == 0u) return BM_ERR_INVALID_ARG;
+    if (tc * tr <= s->bmtg_tile_cols * s->bmtg_tile_rows && s->bmtg_tile_counts_buf && s->bmtg_tile_indices_buf) {
+        s->bmtg_tile_cols = tc;
+        s->bmtg_tile_rows = tr;
+        return BM_OK;
+    }
+    id<MTLBuffer> counts = [s->dev newBufferWithLength:(NSUInteger)(total * 4u)
+                                               options:MTLResourceStorageModeShared];
+    id<MTLBuffer> indices = [s->dev newBufferWithLength:(NSUInteger)(total * (uint64_t)s->bmtg_max_per_tile * 4u)
+                                                options:MTLResourceStorageModeShared];
+    if (!counts || !indices) return BM_ERR_GPU;
+    memset([counts contents], 0, (size_t)(total * 4u));
+    s->bmtg_tile_counts_buf = counts;
+    s->bmtg_tile_indices_buf = indices;
+    s->bmtg_tile_cols = tc;
+    s->bmtg_tile_rows = tr;
+    return BM_OK;
+}
+
+static int32_t bmc_alloc_bmtg_bufs(BmcSurface *s, uint32_t width, uint32_t height) {
+    s->bmtg_atlas_w = 1024u;
+    s->bmtg_atlas_h = 512u;
+    s->bmtg_max_quads = 4096u;
+    s->bmtg_max_per_tile = 128u;
+    s->bmtg_quad_count = 0u;
+    s->bmtg_text_ready = 0u;
+    s->bmtg_text_key = 0u;
+    s->bmtg_params_buf = [s->dev newBufferWithLength:64u options:MTLResourceStorageModeShared];
+    s->bmtg_atlas_buf = [s->dev newBufferWithLength:(NSUInteger)(s->bmtg_atlas_w * s->bmtg_atlas_h)
+                                             options:MTLResourceStorageModeShared];
+    s->bmtg_quad_buf = [s->dev newBufferWithLength:(NSUInteger)(s->bmtg_max_quads * 32u)
+                                            options:MTLResourceStorageModeShared];
+    if (!s->bmtg_params_buf || !s->bmtg_atlas_buf || !s->bmtg_quad_buf) return BM_ERR_GPU;
+    memset([s->bmtg_params_buf contents], 0, 64u);
+    memset([s->bmtg_atlas_buf contents], 0, (size_t)(s->bmtg_atlas_w * s->bmtg_atlas_h));
+    memset([s->bmtg_quad_buf contents], 0, (size_t)(s->bmtg_max_quads * 32u));
+    return bmc_alloc_bmtg_tiles(s, width, height);
+}
+
 static void bmc_free_slot(BmcSurface *s) {
     bmc_release_surface_targets(s);
     for (uint32_t i = 0u; i < BMC_MAX_BUFS; ++i) {
@@ -293,9 +372,24 @@ static void bmc_free_slot(BmcSurface *s) {
         s->buf_sizes[i] = 0u;
     }
     s->pipe = nil;
-    s->pipe_jfa_seed = nil;
-    s->pipe_jfa_step = nil;
-    s->pipe_jfa_pack = nil;
+    s->bmtg_lib = nil;
+    s->pipe_bmtg_clear = nil;
+    s->pipe_bmtg_bin = nil;
+    s->pipe_bmtg_comp = nil;
+    s->bmtg_params_buf = nil;
+    s->bmtg_atlas_buf = nil;
+    s->bmtg_quad_buf = nil;
+    s->bmtg_tile_counts_buf = nil;
+    s->bmtg_tile_indices_buf = nil;
+    s->bmtg_atlas_w = 0u;
+    s->bmtg_atlas_h = 0u;
+    s->bmtg_tile_cols = 0u;
+    s->bmtg_tile_rows = 0u;
+    s->bmtg_quad_count = 0u;
+    s->bmtg_max_quads = 0u;
+    s->bmtg_max_per_tile = 0u;
+    s->bmtg_text_key = 0u;
+    s->bmtg_text_ready = 0u;
     s->lib = nil;
     s->queue = nil;
     s->dev = nil;
@@ -344,7 +438,7 @@ static int32_t bmc_alloc_widget_bufs(BmcSurface *s, uint32_t kind) {
         if (bmc_alloc_buf(s, 2, 1024u) != BM_OK) return BM_ERR_GPU;
         if (bmc_alloc_buf(s, 3, 512u) != BM_OK) return BM_ERR_GPU;
         if (bmc_alloc_buf(s, 4, 1024u) != BM_OK) return BM_ERR_GPU;
-        if (bmc_alloc_buf(s, 5, 196608u) != BM_OK) return BM_ERR_GPU;
+        if (bmc_alloc_buf(s, 5, 64u) != BM_OK) return BM_ERR_GPU;
         return BM_OK;
     case BM_WIDGET_TIMELINE:
         if (bmc_alloc_buf(s, 0, 512u) != BM_OK) return BM_ERR_GPU;
@@ -353,7 +447,7 @@ static int32_t bmc_alloc_widget_bufs(BmcSurface *s, uint32_t kind) {
         if (bmc_alloc_buf(s, 3, 4096u) != BM_OK) return BM_ERR_GPU;
         if (bmc_alloc_buf(s, 4, 5120u) != BM_OK) return BM_ERR_GPU;
         if (bmc_alloc_buf(s, 5, 4096u) != BM_OK) return BM_ERR_GPU;
-        if (bmc_alloc_buf(s, 6, 196608u) != BM_OK) return BM_ERR_GPU;
+        if (bmc_alloc_buf(s, 6, 64u) != BM_OK) return BM_ERR_GPU;
         if (bmc_alloc_buf(s, 8, 4096u) != BM_OK) return BM_ERR_GPU;
         return BM_OK;
     case BM_WIDGET_DEVTOOLS:
@@ -363,7 +457,7 @@ static int32_t bmc_alloc_widget_bufs(BmcSurface *s, uint32_t kind) {
         if (bmc_alloc_buf(s, 3, 1920u) != BM_OK) return BM_ERR_GPU;
         if (bmc_alloc_buf(s, 4, 7168u) != BM_OK) return BM_ERR_GPU;
         if (bmc_alloc_buf(s, 5, 8192u) != BM_OK) return BM_ERR_GPU;
-        if (bmc_alloc_buf(s, 6, 196608u) != BM_OK) return BM_ERR_GPU;
+        if (bmc_alloc_buf(s, 6, 64u) != BM_OK) return BM_ERR_GPU;
         return BM_OK;
     case BM_WIDGET_CANVAS_PRO:
     case BM_WIDGET_MARKDOWN:
@@ -415,37 +509,84 @@ int32_t bmc_compile_widget_pipeline(
         if (!pso) return BM_ERR_GPU;
         s->lib = lib;
         s->pipe = pso;
-
-        if (s->widget_kind == BM_WIDGET_DOCK) {
-            id<MTLFunction> f0 = [lib newFunctionWithName:@"dk_jfa_seed"];
-            id<MTLFunction> f1 = [lib newFunctionWithName:@"dk_jfa_step"];
-            id<MTLFunction> f2 = [lib newFunctionWithName:@"dk_jfa_pack"];
-            if (f0 && f1 && f2) {
-                s->pipe_jfa_seed = [s->dev newComputePipelineStateWithFunction:f0 error:nil];
-                s->pipe_jfa_step = [s->dev newComputePipelineStateWithFunction:f1 error:nil];
-                s->pipe_jfa_pack = [s->dev newComputePipelineStateWithFunction:f2 error:nil];
-            }
-        } else if (s->widget_kind == BM_WIDGET_TIMELINE) {
-            id<MTLFunction> f0 = [lib newFunctionWithName:@"tl_jfa_seed"];
-            id<MTLFunction> f1 = [lib newFunctionWithName:@"tl_jfa_step"];
-            id<MTLFunction> f2 = [lib newFunctionWithName:@"tl_jfa_pack"];
-            if (f0 && f1 && f2) {
-                s->pipe_jfa_seed = [s->dev newComputePipelineStateWithFunction:f0 error:nil];
-                s->pipe_jfa_step = [s->dev newComputePipelineStateWithFunction:f1 error:nil];
-                s->pipe_jfa_pack = [s->dev newComputePipelineStateWithFunction:f2 error:nil];
-            }
-        } else if (s->widget_kind == BM_WIDGET_DEVTOOLS) {
-            id<MTLFunction> f0 = [lib newFunctionWithName:@"dt_jfa_seed"];
-            id<MTLFunction> f1 = [lib newFunctionWithName:@"dt_jfa_step"];
-            id<MTLFunction> f2 = [lib newFunctionWithName:@"dt_jfa_pack"];
-            if (f0 && f1 && f2) {
-                s->pipe_jfa_seed = [s->dev newComputePipelineStateWithFunction:f0 error:nil];
-                s->pipe_jfa_step = [s->dev newComputePipelineStateWithFunction:f1 error:nil];
-                s->pipe_jfa_pack = [s->dev newComputePipelineStateWithFunction:f2 error:nil];
-            }
-        }
         return BM_OK;
     }
+}
+
+int32_t bmc_compile_text_pipeline(uint64_t slot, const uint8_t *msl_ptr, size_t msl_len) {
+    if (slot >= BMC_MAX_SURFACES || !msl_ptr || msl_len == 0u) {
+        return BM_ERR_INVALID_ARG;
+    }
+    BmcSurface *s = &g_slots[slot];
+    if (!s->active || !s->dev) return BM_ERR_INVALID_HANDLE;
+    @autoreleasepool {
+        NSString *src = [[NSString alloc] initWithBytes:msl_ptr
+                                                 length:msl_len
+                                               encoding:NSUTF8StringEncoding];
+        if (!src) return BM_ERR_INVALID_ARG;
+        NSError *err = nil;
+        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+        opts.fastMathEnabled = YES;
+        id<MTLLibrary> lib = [s->dev newLibraryWithSource:src options:opts error:&err];
+        if (!lib) return BM_ERR_GPU;
+        id<MTLFunction> f0 = [lib newFunctionWithName:@"bmtg_clear_tiles"];
+        id<MTLFunction> f1 = [lib newFunctionWithName:@"bmtg_bin_glyphs"];
+        id<MTLFunction> f2 = [lib newFunctionWithName:@"bmtg_composite_layer"];
+        if (!f0 || !f1 || !f2) return BM_ERR_GPU;
+        id<MTLComputePipelineState> p0 = [s->dev newComputePipelineStateWithFunction:f0 error:&err];
+        id<MTLComputePipelineState> p1 = [s->dev newComputePipelineStateWithFunction:f1 error:&err];
+        id<MTLComputePipelineState> p2 = [s->dev newComputePipelineStateWithFunction:f2 error:&err];
+        if (!p0 || !p1 || !p2) return BM_ERR_GPU;
+        s->bmtg_lib = lib;
+        s->pipe_bmtg_clear = p0;
+        s->pipe_bmtg_bin = p1;
+        s->pipe_bmtg_comp = p2;
+        return BM_OK;
+    }
+}
+
+void bmc_bmtg_upload_atlas(uint64_t slot, uint32_t byte_off, const uint8_t *data, size_t len) {
+    if (slot >= BMC_MAX_SURFACES || !data || len == 0u) return;
+    BmcSurface *s = &g_slots[slot];
+    if (!s->bmtg_atlas_buf) return;
+    uint64_t cap = (uint64_t)s->bmtg_atlas_w * (uint64_t)s->bmtg_atlas_h;
+    if ((uint64_t)byte_off + (uint64_t)len > cap) return;
+    memcpy((uint8_t *)[s->bmtg_atlas_buf contents] + byte_off, data, len);
+}
+
+void bmc_bmtg_upload_quads(uint64_t slot, const uint8_t *data, size_t len, uint32_t quad_count) {
+    if (slot >= BMC_MAX_SURFACES) return;
+    BmcSurface *s = &g_slots[slot];
+    if (!s->bmtg_quad_buf) return;
+    if (!data || len == 0u || quad_count == 0u) {
+        s->bmtg_quad_count = 0u;
+        return;
+    }
+    uint32_t capped = quad_count > s->bmtg_max_quads ? s->bmtg_max_quads : quad_count;
+    size_t copy_len = (size_t)capped * 32u;
+    if (copy_len > len) copy_len = len;
+    memcpy([s->bmtg_quad_buf contents], data, copy_len);
+    s->bmtg_quad_count = capped;
+}
+
+void bmc_bmtg_set_params(
+    uint64_t slot,
+    uint32_t width,
+    uint32_t height,
+    uint32_t atlas_w,
+    uint32_t atlas_h,
+    uint32_t quad_count,
+    uint32_t tile_cols,
+    uint32_t tile_rows,
+    uint32_t max_per_tile) {
+    if (slot >= BMC_MAX_SURFACES) return;
+    BmcSurface *s = &g_slots[slot];
+    if (!s->bmtg_params_buf) return;
+    uint32_t p[8] = {
+        width, height, atlas_w, atlas_h,
+        quad_count, tile_cols, tile_rows, max_per_tile
+    };
+    memcpy([s->bmtg_params_buf contents], p, sizeof(p));
 }
 
 void bmc_write_f32(uint64_t slot, uint32_t buf_idx, uint32_t byte_off, float val) {
@@ -489,96 +630,8 @@ void bmc_zero_buf(uint64_t slot, uint32_t buf_idx) {
 }
 
 int32_t bmc_bake_jfa_atlas(uint64_t slot, const uint8_t *alpha_ptr, size_t alpha_len) {
-    if (slot >= BMC_MAX_SURFACES || !alpha_ptr || alpha_len != 196608u) return BM_ERR_INVALID_ARG;
-    BmcSurface *s = &g_slots[slot];
-    if (!s->active || !s->pipe_jfa_seed || !s->pipe_jfa_step || !s->pipe_jfa_pack) {
-        return BM_OK;
-    }
-    const uint32_t W = 512u;
-    const uint32_t H = 384u;
-    const uint32_t N = W * H;
-    const uint32_t is_tl = (s->widget_kind == BM_WIDGET_TIMELINE || s->widget_kind == BM_WIDGET_DEVTOOLS) ? 1u : 0u;
-    const uint32_t sdf_idx = is_tl ? 6u : 5u;
-    id<MTLBuffer> sdf_buf = s->bufs[sdf_idx];
-    if (!sdf_buf) return BM_ERR_GPU;
-
-    @autoreleasepool {
-        id<MTLBuffer> alpha_buf = [s->dev newBufferWithBytes:alpha_ptr
-                                                      length:alpha_len
-                                                     options:MTLResourceStorageModeShared];
-        id<MTLBuffer> jfa_a = [s->dev newBufferWithLength:N * 8u options:MTLResourceStorageModeShared];
-        id<MTLBuffer> jfa_b = [s->dev newBufferWithLength:N * 8u options:MTLResourceStorageModeShared];
-        if (!alpha_buf || !jfa_a || !jfa_b) return BM_ERR_GPU;
-
-        struct { uint32_t width; uint32_t height; uint32_t step; float max_dist; } p;
-        p.width = W;
-        p.height = H;
-        p.max_dist = 8.0f;
-
-        id<MTLCommandBuffer> cb = [s->queue commandBuffer];
-        MTLSize grid = MTLSizeMake(W, H, 1);
-        MTLSize tg = MTLSizeMake(16, 16, 1);
-
-        {
-            p.step = 0u;
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:s->pipe_jfa_seed];
-            if (is_tl) {
-                [enc setBuffer:alpha_buf offset:0 atIndex:0];
-                [enc setBuffer:jfa_a offset:0 atIndex:1];
-                [enc setBytes:&p length:sizeof(p) atIndex:2];
-            } else {
-                [enc setBytes:&p length:sizeof(p) atIndex:0];
-                [enc setBuffer:alpha_buf offset:0 atIndex:1];
-                [enc setBuffer:jfa_a offset:0 atIndex:2];
-            }
-            [enc dispatchThreads:grid threadsPerThreadgroup:tg];
-            [enc endEncoding];
-        }
-
-        id<MTLBuffer> src = jfa_a;
-        id<MTLBuffer> dst = jfa_b;
-        for (uint32_t step = 16u; step >= 1u; step >>= 1u) {
-            p.step = step;
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:s->pipe_jfa_step];
-            if (is_tl) {
-                [enc setBuffer:src offset:0 atIndex:0];
-                [enc setBuffer:dst offset:0 atIndex:1];
-                [enc setBytes:&p length:sizeof(p) atIndex:2];
-            } else {
-                [enc setBytes:&p length:sizeof(p) atIndex:0];
-                [enc setBuffer:src offset:0 atIndex:1];
-                [enc setBuffer:dst offset:0 atIndex:2];
-            }
-            [enc dispatchThreads:grid threadsPerThreadgroup:tg];
-            [enc endEncoding];
-            id<MTLBuffer> tmp = src; src = dst; dst = tmp;
-        }
-
-        {
-            p.step = 0u;
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:s->pipe_jfa_pack];
-            if (is_tl) {
-                [enc setBuffer:alpha_buf offset:0 atIndex:0];
-                [enc setBuffer:src offset:0 atIndex:1];
-                [enc setBuffer:sdf_buf offset:0 atIndex:2];
-                [enc setBytes:&p length:sizeof(p) atIndex:3];
-            } else {
-                [enc setBytes:&p length:sizeof(p) atIndex:0];
-                [enc setBuffer:alpha_buf offset:0 atIndex:1];
-                [enc setBuffer:src offset:0 atIndex:2];
-                [enc setBuffer:sdf_buf offset:0 atIndex:3];
-            }
-            [enc dispatchThreads:grid threadsPerThreadgroup:tg];
-            [enc endEncoding];
-        }
-
-        [cb commit];
-        [cb waitUntilCompleted];
-        return ([cb status] == MTLCommandBufferStatusCompleted) ? BM_OK : BM_ERR_GPU;
-    }
+    (void)slot; (void)alpha_ptr; (void)alpha_len;
+    return BM_OK;
 }
 
 /* ---- Public C ABI (declared in include/bm_gpui.h) ---- */
@@ -644,10 +697,15 @@ uint64_t bmc_surface_create(uint32_t widget_kind, uint32_t width, uint32_t heigh
             bmc_free_slot(s);
             return 0u;
         }
+        if (bmc_alloc_bmtg_bufs(s, width, height) != BM_OK) {
+            bmc_free_slot(s);
+            return 0u;
+        }
         if (bm_cabi_blood_compile((uint64_t)slot_idx, widget_kind) != BM_OK) {
             bmc_free_slot(s);
             return 0u;
         }
+        (void)bm_cabi_blood_compile_text((uint64_t)slot_idx);
         (void)bm_cabi_blood_bake_atlas((uint64_t)slot_idx, widget_kind);
     }
     return ((uint64_t)s->generation << 32u) | (uint64_t)(slot_idx + 1u);
@@ -663,8 +721,11 @@ int32_t bmc_surface_resize(uint64_t handle, uint32_t width, uint32_t height, flo
     @autoreleasepool {
         int32_t rc = bmc_alloc_surface_targets(s, width, height);
         if (rc != BM_OK) return rc;
+        rc = bmc_alloc_bmtg_tiles(s, width, height);
+        if (rc != BM_OK) return rc;
     }
     s->scale = scale;
+    s->bmtg_text_ready = 0u;
     s->dirty = 1u;
     return BM_OK;
 }
@@ -887,6 +948,34 @@ static int32_t bmc_dispatch_widget(BmcSurface *s, uint32_t *out_gpu_us) {
         NSUInteger ty = s->height < 16u ? s->height : 16u;
         [enc dispatchThreads:MTLSizeMake(s->width, s->height, 1)
        threadsPerThreadgroup:MTLSizeMake(tx, ty, 1)];
+
+        if (s->bmtg_quad_count > 0u && s->pipe_bmtg_clear && s->pipe_bmtg_bin && s->pipe_bmtg_comp) {
+            uint32_t tile_total = s->bmtg_tile_cols * s->bmtg_tile_rows;
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:s->pipe_bmtg_clear];
+            [enc setBuffer:s->bmtg_params_buf offset:0 atIndex:0];
+            [enc setBuffer:s->bmtg_tile_counts_buf offset:0 atIndex:1];
+            [enc dispatchThreads:MTLSizeMake(tile_total, 1, 1)
+           threadsPerThreadgroup:MTLSizeMake(tile_total < 64u ? tile_total : 64u, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:s->pipe_bmtg_bin];
+            [enc setBuffer:s->bmtg_params_buf offset:0 atIndex:0];
+            [enc setBuffer:s->bmtg_quad_buf offset:0 atIndex:1];
+            [enc setBuffer:s->bmtg_tile_counts_buf offset:0 atIndex:2];
+            [enc setBuffer:s->bmtg_tile_indices_buf offset:0 atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(s->bmtg_quad_count, 1, 1)
+           threadsPerThreadgroup:MTLSizeMake(s->bmtg_quad_count < 64u ? s->bmtg_quad_count : 64u, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:s->pipe_bmtg_comp];
+            [enc setBuffer:s->bmtg_params_buf offset:0 atIndex:0];
+            [enc setBuffer:s->bmtg_atlas_buf offset:0 atIndex:1];
+            [enc setBuffer:s->bmtg_quad_buf offset:0 atIndex:2];
+            [enc setBuffer:s->bmtg_tile_counts_buf offset:0 atIndex:3];
+            [enc setBuffer:s->bmtg_tile_indices_buf offset:0 atIndex:4];
+            [enc setBuffer:s->output_buf offset:0 atIndex:5];
+            [enc dispatchThreads:MTLSizeMake(s->width, s->height, 1)
+           threadsPerThreadgroup:MTLSizeMake(tx, ty, 1)];
+        }
         [enc endEncoding];
 
         if (s->mtl_texture != nil) {
@@ -953,6 +1042,26 @@ int32_t bmc_surface_step_and_render(uint64_t handle, float dt_ms, BmFrameView *o
             BM_SIGNAL_SRC_BLOOD,
             0u);
         float param_scroll = (float)(s->signal_vals[BM_SIGNAL_PARAM_SCALAR] - 100) * 0.05f;
+        uint32_t th_eff = s->theme_id % 3u;
+        uint64_t tkey = 14695981039346656037ULL;
+        tkey = bmc_fnv_u64(tkey, s->widget_kind);
+        tkey = bmc_fnv_u64(tkey, s->width);
+        tkey = bmc_fnv_u64(tkey, s->height);
+        tkey = bmc_fnv_u64(tkey, th_eff);
+        if (!s->bmtg_text_ready || tkey != s->bmtg_text_key) {
+            uint32_t mode_u = (uint32_t)((((int32_t)(s->scroll_y + param_scroll)) % 4 + 4) % 4);
+            (void)bm_cabi_blood_emit_text(
+                (uint64_t)slot_idx,
+                s->widget_kind,
+                s->width,
+                s->height,
+                s->scale,
+                th_eff,
+                mode_u,
+                (uint32_t)s->paused);
+            s->bmtg_text_key = tkey;
+            s->bmtg_text_ready = 1u;
+        }
         int32_t prc = bm_cabi_blood_pack(
             (uint64_t)slot_idx,
             s->widget_kind,

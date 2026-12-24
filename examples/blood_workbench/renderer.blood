@@ -1,11 +1,6 @@
 namespace blood_workbench
 
-pub const ATLAS_W: u64 = 512u64
-pub const ATLAS_H: u64 = 384u64
-pub const ATLAS_CELL_W: u64 = 32u64
-pub const ATLAS_CELL_H: u64 = 64u64
-pub const ATLAS_COLS: u64 = 16u64
-pub const ATLAS_BYTES: u64 = 196_608u64
+pub const MAX_QUADS: u32 = 8192u32
 
 pub const UNIFORMS_FLOATS: u64 = 64u64
 pub const UNIFORMS_BYTES: u64 = 256u64
@@ -252,153 +247,237 @@ priv fn push_span_str(
 // STARTUP CORETEXT MENLO SDF ATLAS BAKER
 // ============================================================================
 
-priv fn make_anchor_str(ch: u8) -> str {
-    let b = std.bytes.Bytes.with_capacity(12u64)
-    b.push_str("|Hg ")
-    b.push_byte(ch)
-    b.push_str(" gH|")
+priv fn build_msl_source(lib_src: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(bm_text_gpu.MSL_TEXT_GPU_LIB.len() + lib_src.len() + 4u64)
+    b.push_str(bm_text_gpu.MSL_TEXT_GPU_LIB)
+    b.push_byte(10u8)
+    b.push_str(lib_src)
     try { b.to_str()? } catch {
-        std.Malformed { .. } => "|Hg ? gH|"
+        std.Malformed { .. } => lib_src
     }
 }
 
-priv fn bake_coretext_menlo_alpha() -> std.bytes.Bytes needs { bm_type.CoreTextSys } fails { metal.Error } {
-    let atlas = std.bytes.Bytes.zeroed(ATLAS_BYTES)
-    let strip_w: u64 = 320u64
-    let strip_h: u64 = 80u64
-    let strip = std.bytes.Bytes.zeroed(strip_w * strip_h)
+@budget(max_heap_allocs: 0)
+priv fn rd_u32_le(src: [u8], off: u64) -> u32 {
+    src[off].to_u32()
+        | (src[off + 1u64].to_u32() << 8u32)
+        | (src[off + 2u64].to_u32() << 16u32)
+        | (src[off + 3u64].to_u32() << 24u32)
+}
 
-    for ch_u in 33u64..127u64 {
-        let sample = make_anchor_str(ch_u.to_u8())
-        let strip_sl: [u8] = strip.slice_mut(0u64, strip_w * strip_h)
-        let _ = bm_type.rasterize_text_rect(
-            "Menlo-Regular",
-            sample,
-            42.0,
-            0.0,
-            strip_w.to_u32(),
-            strip_h.to_u32(),
-            0,
-            0,
-            strip_w.to_u32(),
-            strip_h.to_u32(),
-            bm_type.ALIGN_CENTER,
-            true,
-            mut strip_sl,
-        )?
-        let gi = ch_u - 32u64
-        let gx = gi % ATLAS_COLS
-        let gy = gi / ATLAS_COLS
-        let dst_x0 = gx * ATLAS_CELL_W
-        let dst_y0 = gy * ATLAS_CELL_H
-        let src_x0: u64 = (strip_w - ATLAS_CELL_W) / 2u64
-        let src_y0: u64 = (strip_h - ATLAS_CELL_H) / 2u64
-        let sv = strip.view_of()
-        let dst_sl: [u8] = atlas.slice_mut(0u64, ATLAS_BYTES)
-        for ry in 0u64..ATLAS_CELL_H {
-            for rx in 0u64..ATLAS_CELL_W {
-                let s_idx = (src_y0 + ry) * strip_w + (src_x0 + rx)
-                let d_idx = (dst_y0 + ry) * ATLAS_W + (dst_x0 + rx)
-                dst_sl[d_idx] = sv[s_idx]
+@budget(max_heap_allocs: 0)
+priv fn rd_f32_le(src: [u8], off: u64) -> f32 {
+    f32.from_bits(rd_u32_le(src, off))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn span_rgba_to_bmtg(c: u32) -> u32 {
+    let r = ((c >> 24u32) & 255u32).to_u8()
+    let g = ((c >> 16u32) & 255u32).to_u8()
+    let b = ((c >> 8u32) & 255u32).to_u8()
+    let a = (c & 255u32).to_u8()
+    bm_text_gpu.pack_rgba(r, g, b, a)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bmtg_ink_flags(is_light: bool, bmtg_rgba: u32, layer: u32) -> u32 {
+    let r = (bmtg_rgba & 255u32).to_f32()
+    let g = ((bmtg_rgba >> 8u32) & 255u32).to_f32()
+    let b = ((bmtg_rgba >> 16u32) & 255u32).to_f32()
+    let luma = r * 0.299 + g * 0.587 + b * 0.114
+    let dark_on_light = if is_light { luma < 175.0 } else { luma < 110.0 }
+    let base = if dark_on_light { bm_text_gpu.TF_DARK_ON_LIGHT } else { 0u32 }
+    base | ((layer & 3u32) << 4u32)
+}
+
+priv fn pick_span_font(tb: [u8], start: u64, len: u64, bold: bool, sy: f32) -> bm_text_gpu.FontSlot {
+    let mono_hits: u32 = 0u32
+    let has_slash_eq = false
+    for i in 0u64..len {
+        let ch = tb[start + i]
+        if (ch >= 48u8 && ch <= 57u8) || ch == 58u8 || ch == 37u8 || ch == 61u8 || ch == 35u8 {
+            mono_hits += 1u32
+        }
+        if ch == 61u8 || ch == 95u8 || ch == 46u8 || ch == 45u8 || ch == 91u8 || ch == 93u8 {
+            has_slash_eq = true
+        }
+    }
+    let is_status = sy >= 694.0
+    let is_mono = is_status || mono_hits >= 2u32 || (mono_hits >= 1u32 && has_slash_eq)
+    if is_mono {
+        if bold { bm_text_gpu.FontSlot.MonoSemiBold } else { bm_text_gpu.FontSlot.MonoRegular }
+    } else if bold {
+        bm_text_gpu.FontSlot.SansSemiBold
+    } else {
+        bm_text_gpu.FontSlot.SansRegular
+    }
+}
+
+priv fn hash_step(h: u64, v: u64) -> u64 {
+    let x = h ^ v
+    x ^ (x << 13u64) ^ (x >> 7u64) ^ (x << 17u64)
+}
+
+priv fn hash_bytes_slice(h_in: u64, data: [u8], count: u64) -> u64 {
+    let h = h_in
+    let n = if count < data.len { count } else { data.len }
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        h = hash_step(h, rd_u32_le(data, i).to_u64())
+        i += 4u64
+    }
+    while i < n {
+        h = hash_step(h, data[i].to_u64())
+        i += 1u64
+    }
+    h
+}
+
+priv fn span_to_str(tb: [u8], start: u64, len: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        let ch = tb[start + i]
+        if ch >= 32u8 && ch < 127u8 {
+            b.push_byte(ch)
+        } else {
+            b.push_byte(32u8)
+        }
+    }
+    try { b.to_str()? } catch {
+        std.Malformed { .. } => "?"
+    }
+}
+
+priv fn compile_spans_to_bmtg(
+    mut eng: bm_text_gpu.TextEngine,
+    mut batch: bm_text_gpu.TextBatch,
+    spans: [u8],
+    tb: [u8],
+    span_cap: u64,
+    scale: f32,
+    is_light: bool,
+) {
+    for i in 0u64..span_cap {
+        let b = i * 32u64
+        let slen = rd_u32_le(spans, b + 20u64).to_u64()
+        if slen == 0u64 { continue }
+        let start = rd_u32_le(spans, b + 16u64).to_u64()
+        if start + slen > tb.len { continue }
+        let x = rd_f32_le(spans, b)
+        let y = rd_f32_le(spans, b + 4u64)
+        let ch_h = rd_f32_le(spans, b + 12u64)
+        let raw_c = rd_u32_le(spans, b + 24u64)
+        let flags_raw = rd_u32_le(spans, b + 28u64)
+        let layer = flags_raw & 255u32
+        let bold = (flags_raw & 256u32) != 0u32
+        let rgba = span_rgba_to_bmtg(raw_c)
+        let fl = bmtg_ink_flags(is_light, rgba, layer)
+        let face = pick_span_font(tb, start, slen, bold, y)
+        let px_sz = ch_h * 0.90 * scale
+        let txt = span_to_str(tb, start, slen)
+        let _ = batch.push_text_top(mut eng, face, px_sz, x * scale, y * scale, txt, rgba, fl)
+    }
+}
+
+priv fn wb_token_bmtg_rgba(tk: u8, is_paper: bool, acc_rgba: u32) -> u32 {
+    if is_paper {
+        match tk {
+            1u8 => bm_text_gpu.pack_rgb(140u8, 41u8, 158u8)
+            2u8 => bm_text_gpu.pack_rgb(15u8, 107u8, 148u8)
+            3u8 => bm_text_gpu.pack_rgb(26u8, 122u8, 61u8)
+            4u8 => bm_text_gpu.pack_rgb(184u8, 87u8, 10u8)
+            5u8 => bm_text_gpu.pack_rgb(120u8, 128u8, 140u8)
+            6u8 => bm_text_gpu.pack_rgb(82u8, 92u8, 107u8)
+            7u8 => bm_text_gpu.pack_rgb(199u8, 36u8, 41u8)
+            8u8 => bm_text_gpu.pack_rgb(184u8, 115u8, 5u8)
+            9u8 => acc_rgba
+            _ => bm_text_gpu.pack_rgb(33u8, 38u8, 48u8)
+        }
+    } else {
+        match tk {
+            1u8 => bm_text_gpu.pack_rgb(199u8, 143u8, 255u8)
+            2u8 => bm_text_gpu.pack_rgb(115u8, 214u8, 250u8)
+            3u8 => bm_text_gpu.pack_rgb(133u8, 219u8, 148u8)
+            4u8 => bm_text_gpu.pack_rgb(245u8, 189u8, 112u8)
+            5u8 => bm_text_gpu.pack_rgb(120u8, 133u8, 153u8)
+            6u8 => bm_text_gpu.pack_rgb(184u8, 194u8, 212u8)
+            7u8 => bm_text_gpu.pack_rgb(252u8, 110u8, 115u8)
+            8u8 => bm_text_gpu.pack_rgb(247u8, 199u8, 97u8)
+            9u8 => acc_rgba
+            _ => bm_text_gpu.pack_rgb(227u8, 232u8, 240u8)
+        }
+    }
+}
+
+priv fn compile_wb_editor_to_bmtg(
+    mut eng: bm_text_gpu.TextEngine,
+    mut batch: bm_text_gpu.TextBatch,
+    ed_chars: [u8],
+    ed_tokens: [u8],
+    p0x: f32,
+    p0y: f32,
+    p0h: f32,
+    tab_h: f32,
+    vis_lines: u64,
+    scale: f32,
+    is_paper: bool,
+    acc_rgba: u32,
+) {
+    let ed_x0 = p0x + 48.0
+    let ed_y0 = p0y + tab_h + 6.0
+    let row_h: f32 = 15.6
+    let cw: f32 = 6.95
+    let fit_h = p0h - tab_h - 20.0
+    let fit_rows = if fit_h > 0.0 { (fit_h / row_h).to_u64() } else { 0u64 }
+    let cap_rows = if vis_lines < ED_ROWS { vis_lines } else { ED_ROWS }
+    let rows = if fit_rows < cap_rows { fit_rows } else { cap_rows }
+    let px_sz = 11.4 * scale
+    let b = std.bytes.Bytes.with_capacity(ED_COLS)
+    for ri in 0u64..rows {
+        let base = ri * ED_COLS
+        let ci: u64 = 0u64
+        while ci < ED_COLS {
+            let ch = ed_chars[base + ci]
+            if ch <= 32u8 || ch >= 127u8 {
+                ci += 1u64
+                continue
+            }
+            let tk = ed_tokens[base + ci]
+            let run_start = ci
+            b.clear()
+            while ci < ED_COLS {
+                let c2 = ed_chars[base + ci]
+                let t2 = ed_tokens[base + ci]
+                if c2 < 32u8 || c2 >= 127u8 || (c2 > 32u8 && t2 != tk) {
+                    break
+                }
+                if c2 == 32u8 && (ci + 1u64 >= ED_COLS || ed_chars[base + ci + 1u64] <= 32u8 || ed_tokens[base + ci + 1u64] != tk) {
+                    break
+                }
+                b.push_byte(c2)
+                ci += 1u64
+            }
+            let txt = try { b.to_str()? } catch {
+                std.Malformed { .. } => "?"
+            }
+            if txt.len() > 0u64 {
+                let face = if tk == 1u8 { bm_text_gpu.FontSlot.MonoSemiBold } else { bm_text_gpu.FontSlot.MonoRegular }
+                let rgba = wb_token_bmtg_rgba(tk, is_paper, acc_rgba)
+                let fl = bmtg_ink_flags(is_paper, rgba, 0u32)
+                let _ = batch.push_text_top(
+                    mut eng,
+                    face,
+                    px_sz,
+                    (ed_x0 + run_start.to_f32() * cw) * scale,
+                    (ed_y0 + ri.to_f32() * row_h + 1.2) * scale,
+                    txt,
+                    rgba,
+                    fl,
+                )
             }
         }
     }
-    atlas
 }
-
-priv fn write_jfa_params(buf: metal.Buffer, w: u32, h: u32, step: u32, max_dist: f32) needs { metal.MetalSys } fails { metal.Error } {
-    let b = std.bytes.Bytes.zeroed(16u64)
-    let sl: [u8] = b.slice_mut(0u64, 16u64)
-    put_u32_le(mut sl, 0u64, w)
-    put_u32_le(mut sl, 4u64, h)
-    put_u32_le(mut sl, 8u64, step)
-    put_f32_le(mut sl, 12u64, max_dist)
-    buf.write(0u64, b.view_of())?
-}
-
-priv fn bake_atlas_sdf_gpu(
-    dev: metal.Device,
-    queue: metal.Queue,
-    cache: metal.PipelineCache,
-    alpha_host: std.bytes.Bytes,
-    sdf_out_buf: metal.Buffer,
-) needs { metal.MetalSys } fails { metal.Error } {
-    let p_seed = cache.get("wb_jfa_seed")?
-    let p_step = cache.get("wb_jfa_step")?
-    let p_pack = cache.get("wb_jfa_pack")?
-
-    let alpha_buf = dev.new_buffer(ATLAS_BYTES)?
-    defer alpha_buf.close()
-    alpha_buf.write(0u64, alpha_host.view_of())?
-
-    let jfa_a = dev.new_buffer(ATLAS_W * ATLAS_H * 8u64)?
-    defer jfa_a.close()
-    let jfa_b = dev.new_buffer(ATLAS_W * ATLAS_H * 8u64)?
-    defer jfa_b.close()
-    let params_buf = dev.new_buffer(64u64)?
-    defer params_buf.close()
-
-    write_jfa_params(params_buf, ATLAS_W.to_u32(), ATLAS_H.to_u32(), 1u32, 6.0)?
-    let cb0 = queue.new_command_buffer()?
-    defer cb0.close()
-    let e0 = cb0.compute_encoder()?
-    defer e0.close()
-    e0.set_pipeline(p_seed)?
-    e0.set_buffer(0u64, params_buf, 0u64)?
-    e0.set_buffer(1u64, alpha_buf, 0u64)?
-    e0.set_buffer(2u64, jfa_a, 0u64)?
-    e0.dispatch_threads(ATLAS_W, ATLAS_H, 1u64, 16u64, 16u64, 1u64)?
-    e0.end()?
-    cb0.commit()?
-    cb0.wait()?
-
-    let ping_a = true
-    let steps: [u32; 4] = [8u32, 4u32, 2u32, 1u32]
-    for si in 0u64..4u64 {
-        write_jfa_params(params_buf, ATLAS_W.to_u32(), ATLAS_H.to_u32(), steps[si], 6.0)?
-        let cbs = queue.new_command_buffer()?
-        defer cbs.close()
-        let es = cbs.compute_encoder()?
-        defer es.close()
-        es.set_pipeline(p_step)?
-        es.set_buffer(0u64, params_buf, 0u64)?
-        if ping_a {
-            es.set_buffer(1u64, jfa_a, 0u64)?
-            es.set_buffer(2u64, jfa_b, 0u64)?
-        } else {
-            es.set_buffer(1u64, jfa_b, 0u64)?
-            es.set_buffer(2u64, jfa_a, 0u64)?
-        }
-        es.dispatch_threads(ATLAS_W, ATLAS_H, 1u64, 16u64, 16u64, 1u64)?
-        es.end()?
-        cbs.commit()?
-        cbs.wait()?
-        ping_a = !ping_a
-    }
-
-    write_jfa_params(params_buf, ATLAS_W.to_u32(), ATLAS_H.to_u32(), 1u32, 6.0)?
-    let cbp = queue.new_command_buffer()?
-    defer cbp.close()
-    let ep = cbp.compute_encoder()?
-    defer ep.close()
-    ep.set_pipeline(p_pack)?
-    ep.set_buffer(0u64, params_buf, 0u64)?
-    ep.set_buffer(1u64, alpha_buf, 0u64)?
-    if ping_a {
-        ep.set_buffer(2u64, jfa_a, 0u64)?
-    } else {
-        ep.set_buffer(2u64, jfa_b, 0u64)?
-    }
-    ep.set_buffer(3u64, sdf_out_buf, 0u64)?
-    ep.dispatch_threads(ATLAS_W, ATLAS_H, 1u64, 16u64, 16u64, 1u64)?
-    ep.end()?
-    cbp.commit()?
-    cbp.wait()?
-}
-
-// ============================================================================
-// BM_VECTOR REAL ICON GEOMETRY FLATTENER
-// ============================================================================
 
 priv fn emit_vector_icon(
     mut segs: [u8],
@@ -492,11 +571,12 @@ pub struct WorkbenchRenderer {
     swatches_buf: metal.Buffer
     segs_buf: metal.Buffer
     icons_buf: metal.Buffer
-    spans_buf: metal.Buffer
-    text_buf: metal.Buffer
-    atlas_buf: metal.Buffer
+    pub text_eng: bm_text_gpu.TextEngine
+    pub text_batch: bm_text_gpu.TextBatch
+    pub text_state: bm_text_gpu.MetalTextState
     out_buf: metal.Buffer
-    band_buf: metal.Buffer
+    last_text_sig: u64
+    text_valid: bool
     u_bytes: std.bytes.Bytes
     rects_bytes: std.bytes.Bytes
     charts_bytes: std.bytes.Bytes
@@ -526,11 +606,12 @@ pub struct WorkbenchRenderer {
     pub device_name: str
 }
 
-pub fn WorkbenchRenderer.create(logical_w: u64, logical_h: u64, scale_factor: f32) -> WorkbenchRenderer needs { metal.MetalSys, bm_type.CoreTextSys } fails { metal.Error } {
+pub fn WorkbenchRenderer.create(logical_w: u64, logical_h: u64, scale_factor: f32) -> WorkbenchRenderer needs { metal.MetalSys, std.sys.Fs } fails { metal.Error, bm_text_gpu.TextError } {
     let dev = metal.Device.system_default()?
     let dev_name = dev.name()
     let queue = dev.new_queue()?
-    let lib = dev.new_library(MSL_WORKBENCH_SHADER)?
+    let msl_src = build_msl_source(MSL_WORKBENCH_SHADER)
+    let lib = dev.new_library(msl_src)?
     let cache = lib.new_pipeline_cache()?
     let pipe_render = cache.get("wb_render")?
 
@@ -538,9 +619,18 @@ pub fn WorkbenchRenderer.create(logical_w: u64, logical_h: u64, scale_factor: f3
     let px_h = (logical_h.to_f32() * scale_factor + 0.5).to_u64()
     let out_bytes_len = px_w * px_h * 4u64
 
-    let atlas_buf = dev.new_buffer(ATLAS_BYTES)?
-    let alpha_host = bake_coretext_menlo_alpha()?
-    bake_atlas_sdf_gpu(dev, queue, cache, alpha_host, atlas_buf)?
+    let text_eng = bm_text_gpu.TextEngine.load_default_engine()?
+    let text_batch = bm_text_gpu.TextBatch.new(MAX_QUADS.to_u64())
+    let text_state = bm_text_gpu.MetalTextState.new(
+        dev,
+        cache,
+        text_eng.atlas_w,
+        text_eng.atlas_h,
+        px_w.to_u32(),
+        px_h.to_u32(),
+        MAX_QUADS,
+        bm_text_gpu.DEFAULT_MAX_PER_TILE,
+    )?
 
     let segs_bytes = std.bytes.Bytes.zeroed(SEGS_BYTES)
     let icons_bytes = std.bytes.Bytes.zeroed(ICONS_BYTES)
@@ -563,11 +653,12 @@ pub fn WorkbenchRenderer.create(logical_w: u64, logical_h: u64, scale_factor: f3
         swatches_buf: dev.new_buffer(SWATCH_BYTES)?,
         segs_buf: dev.new_buffer(SEGS_BYTES)?,
         icons_buf: dev.new_buffer(ICONS_BYTES)?,
-        spans_buf: dev.new_buffer(SPANS_BYTES)?,
-        text_buf: dev.new_buffer(MAX_TEXT)?,
-        atlas_buf,
+        text_eng,
+        text_batch,
+        text_state,
         out_buf: dev.new_buffer(out_bytes_len)?,
-        band_buf: dev.new_buffer(BANDS_BYTES)?,
+        last_text_sig: 0u64,
+        text_valid: false,
         u_bytes: std.bytes.Bytes.zeroed(UNIFORMS_BYTES),
         rects_bytes: std.bytes.Bytes.zeroed(RECTS_BYTES),
         charts_bytes: std.bytes.Bytes.zeroed(CHARTS_BYTES),
@@ -603,11 +694,8 @@ pub fn WorkbenchRenderer.staging_view(me: WorkbenchRenderer) -> [u8] {
 }
 
 pub fn WorkbenchRenderer.close(move me: WorkbenchRenderer) needs { metal.MetalSys } {
-    me.band_buf.close()
     me.out_buf.close()
-    me.atlas_buf.close()
-    me.text_buf.close()
-    me.spans_buf.close()
+    me.text_state.close()
     me.icons_buf.close()
     me.segs_buf.close()
     me.swatches_buf.close()
@@ -917,7 +1005,7 @@ pub fn WorkbenchRenderer.dispatch(
     // --- TOP BAR (layer 0) ---
     let q1 = push_span_str(mut sp, mut tb, si, tp, 46.0, 12.5, 7.6, 15.0, "BLOOD WORKBENCH", c_tx, 0u32, true)
     si = q1.0; tp = q1.1
-    let q2 = push_span_str(mut sp, mut tb, si, tp, 170.0, 14.0, 6.4, 12.5, "BM_APP / DOCK / GPU STUDIO", c_mu, 0u32, false)
+    let q2 = push_span_str(mut sp, mut tb, si, tp, 202.0, 14.0, 6.4, 12.5, "BM_APP / DOCK / GPU STUDIO", c_mu, 0u32, false)
     si = q2.0; tp = q2.1
 
     // Theme switcher labels
@@ -1214,42 +1302,38 @@ pub fn WorkbenchRenderer.dispatch(
     for zi3 in si..MAX_SPANS { put_u32_le(mut sp, zi3 * 32u64 + 20u64, 0u32) }
     for zi0 in si_l0..440u64 { put_u32_le(mut sp, zi0 * 32u64 + 20u64, 0u32) }
 
-    // Build 16x16 2D spatial tile acceleration table for layer-0 spans (0 allocs)
-    let bi: [u8] = me.band_bytes.slice_mut(0u64, BANDS_BYTES)
-    let tile_cnts: [u32; 256] = [0u32; 256]
-    for sidx in 0u64..si_l0 {
-        let sb = sidx * 32u64
-        let sx_bits = (sp[sb + 0u64].to_u32()) | (sp[sb + 1u64].to_u32() << 8u32) | (sp[sb + 2u64].to_u32() << 16u32) | (sp[sb + 3u64].to_u32() << 24u32)
-        let sy_bits = (sp[sb + 4u64].to_u32()) | (sp[sb + 5u64].to_u32() << 8u32) | (sp[sb + 6u64].to_u32() << 16u32) | (sp[sb + 7u64].to_u32() << 24u32)
-        let cw_bits = (sp[sb + 8u64].to_u32()) | (sp[sb + 9u64].to_u32() << 8u32) | (sp[sb + 10u64].to_u32() << 16u32) | (sp[sb + 11u64].to_u32() << 24u32)
-        let ch_bits = (sp[sb + 12u64].to_u32()) | (sp[sb + 13u64].to_u32() << 8u32) | (sp[sb + 14u64].to_u32() << 16u32) | (sp[sb + 15u64].to_u32() << 24u32)
-        let len_u = (sp[sb + 20u64].to_u32()) | (sp[sb + 21u64].to_u32() << 8u32) | (sp[sb + 22u64].to_u32() << 16u32) | (sp[sb + 23u64].to_u32() << 24u32)
-        if len_u == 0u32 { continue }
-        let sx_f = f32.from_bits(sx_bits)
-        let sy_f = f32.from_bits(sy_bits)
-        let tw_f = f32.from_bits(cw_bits) * len_u.to_f32()
-        let ch_f = f32.from_bits(ch_bits)
-        let x0_i = (clampf(sx_f, 0.0, 1279.0) / 80.0).to_u64()
-        let x1_i = (clampf(sx_f + tw_f, 0.0, 1279.0) / 80.0).to_u64()
-        let y0_i = (clampf(sy_f, 0.0, 719.0) / 45.0).to_u64()
-        let y1_i = (clampf(sy_f + ch_f, 0.0, 719.0) / 45.0).to_u64()
-        let tx0 = if x0_i >= WB_TX { WB_TX - 1u64 } else { x0_i }
-        let tx1 = if x1_i >= WB_TX { WB_TX - 1u64 } else { x1_i }
-        let ty0 = if y0_i >= WB_TY { WB_TY - 1u64 } else { y0_i }
-        let ty1 = if y1_i >= WB_TY { WB_TY - 1u64 } else { y1_i }
-        for ty in ty0..(ty1 + 1u64) {
-            for tx in tx0..(tx1 + 1u64) {
-                let tidx = ty * WB_TX + tx
-                let c = tile_cnts[tidx]
-                if c < 16u32 {
-                    put_u32_le(mut bi, (tidx * WB_TILE_STRIDE + 1u64 + c.to_u64()) * 4u64, sidx.to_u32())
-                    tile_cnts[tidx] = c + 1u32
-                }
-            }
-        }
-    }
-    for tidx in 0u64..256u64 {
-        put_u32_le(mut bi, tidx * WB_TILE_STRIDE * 4u64, tile_cnts[tidx])
+    // Compile spans + syntax-highlighted editor text into bm_text_gpu (dirty-checked!)
+    let sp_v = me.spans_bytes.view_of()
+    let tb_v = me.text_bytes.view_of()
+    let ec_v = me.ed_chars_bytes.view_of()
+    let et_v = me.ed_tokens_bytes.view_of()
+    let vis_lines_u = wb.doc.line_count()
+    let tsig = hash_step(hash_bytes_slice(14695981039346656037u64, sp_v, MAX_SPANS * 32u64), if is_paper { 1u64 } else { 0u64 })
+    tsig = hash_bytes_slice(tsig, tb_v, tp)
+    tsig = hash_step(tsig, vis_lines_u)
+    tsig = hash_step(tsig, c_acc.to_u64())
+    if !me.text_valid || me.last_text_sig != tsig {
+        me.text_batch.clear()
+        compile_spans_to_bmtg(mut me.text_eng, mut me.text_batch, sp_v, tb_v, MAX_SPANS, me.scale_factor, is_paper)
+        compile_wb_editor_to_bmtg(
+            mut me.text_eng,
+            mut me.text_batch,
+            ec_v,
+            et_v,
+            p0x,
+            p0y,
+            p0h,
+            tab_h,
+            vis_lines_u,
+            me.scale_factor,
+            is_paper,
+            span_rgba_to_bmtg(c_acc),
+        )
+        let _ = me.text_state.upload_if_dirty(mut me.text_eng, mut me.text_batch)?
+        me.last_text_sig = tsig
+        me.text_valid = true
+    } else {
+        me.text_state.last_atlas_bytes_uploaded = 0u64
     }
 
     // Upload buffers
@@ -1260,15 +1344,13 @@ pub fn WorkbenchRenderer.dispatch(
     me.status_buf.write(0u64, me.status_bytes.view_of())?
     me.cpu_buf.write(0u64, me.cpu_bytes.view_of())?
     me.swatches_buf.write(0u64, me.swatches_bytes.view_of())?
-    me.spans_buf.write(0u64, me.spans_bytes.view_of())?
-    me.text_buf.write(0u64, me.text_bytes.view_of())?
-    me.band_buf.write(0u64, me.band_bytes.view_of())?
 
     // Dispatch single-pass Metal compute kernel
     let cb = me.queue.new_command_buffer()?
     defer cb.close()
     let enc = cb.compute_encoder()?
     defer enc.close()
+    me.text_state.encode_bin(enc)?
     enc.set_pipeline(me.pipe_render)?
     enc.set_buffer(0u64, me.u_buf, 0u64)?
     enc.set_buffer(1u64, me.rects_buf, 0u64)?
@@ -1282,11 +1364,8 @@ pub fn WorkbenchRenderer.dispatch(
     enc.set_buffer(9u64, me.swatches_buf, 0u64)?
     enc.set_buffer(10u64, me.segs_buf, 0u64)?
     enc.set_buffer(11u64, me.icons_buf, 0u64)?
-    enc.set_buffer(12u64, me.spans_buf, 0u64)?
-    enc.set_buffer(13u64, me.text_buf, 0u64)?
-    enc.set_buffer(14u64, me.atlas_buf, 0u64)?
-    enc.set_buffer(15u64, me.out_buf, 0u64)?
-    enc.set_buffer(16u64, me.band_buf, 0u64)?
+    me.text_state.bind(enc, 12u64)?
+    enc.set_buffer(17u64, me.out_buf, 0u64)?
     enc.dispatch_threads(me.width, me.height, 1u64, 16u64, 16u64, 1u64)?
     enc.end()?
     cb.commit()?
