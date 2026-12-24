@@ -59,7 +59,6 @@
   let W = 960;
   let H = 600;
   let dpr = 1;
-  let lastTs = 0;
   let dragging = false;
   let lastPx = 0;
   let lastPy = 0;
@@ -428,7 +427,7 @@
       if (tab && tab.setAttribute) tab.setAttribute("aria-selected", i === mode ? "true" : "false");
     }
     const running = t[TEL.RUN] > 0.5;
-    setText("btn-run", running ? "Pause" : "Resume");
+    setText("btn-run", running ? "Pause" : "Play");
     toggleClass("btn-run", "active", running);
     setText("btn-audio-play", audioPlaying ? "Stop WebAudio" : "Play WebAudio");
     toggleClass("btn-audio-play", "accent", !audioPlaying);
@@ -469,14 +468,7 @@
   }
 
   function resize() {
-    if (!stage || !stage.parentElement) return;
-    const rect = stage.parentElement.getBoundingClientRect();
-    dpr = Math.min(2, window.devicePixelRatio || 1);
-    W = Math.max(320, Math.round(rect.width));
-    H = Math.max(240, Math.round(rect.height));
-    stage.width = Math.round(W * dpr);
-    stage.height = Math.round(H * dpr);
-    if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ({ W, H, dpr } = StudioWorkspace.resize(stage, ctx));
   }
 
   function project3(wx, wy, wz, yaw, pitch, scale) {
@@ -488,18 +480,6 @@
     const rz = wy * sp + rz0 * cp + 12.5;
     const inv = 1 / Math.max(2.0, rz);
     return { x: W * 0.5 + rx * inv * scale, y: H * 0.58 - ry * inv * scale, z: rz };
-  }
-
-  function drawBg() {
-    const g = ctx.createLinearGradient(0, 0, 0, H);
-    g.addColorStop(0, "#070c14");
-    g.addColorStop(1, "#0b1320");
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, W, H);
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.06)";
-    ctx.lineWidth = 1;
-    for (let x = 0; x < W; x += 48) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
-    for (let y = 0; y < H; y += 48) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
   }
 
   function drawTerrain() {
@@ -548,7 +528,7 @@
         b = b * (1 - s) + 245 * s;
       }
       ctx.fillStyle = `rgba(${Math.round(r)},${Math.round(g)},${Math.round(b)},0.90)`;
-      ctx.strokeStyle = q.flow > 0.45 ? "rgba(82, 198, 232, 0.58)" : "rgba(140, 205, 225, 0.18)";
+      ctx.strokeStyle = q.flow > 0.45 ? "rgba(82, 198, 232, 0.58)" : "rgba(157, 167, 170, 0.18)";
       ctx.lineWidth = q.flow > 0.45 ? 1.1 : 0.6;
       ctx.beginPath();
       ctx.moveTo(q.a.x, q.a.y); ctx.lineTo(q.b.x, q.b.y); ctx.lineTo(q.c.x, q.c.y); ctx.lineTo(q.d.x, q.d.y);
@@ -579,7 +559,7 @@
         project3(mnx, mny, mxz, yaw, pitch, scale), project3(mxx, mny, mxz, yaw, pitch, scale),
         project3(mnx, mxy, mxz, yaw, pitch, scale), project3(mxx, mxy, mxz, yaw, pitch, scale),
       ];
-      ctx.strokeStyle = i === 0 ? "rgba(82, 178, 207, 0.55)" : "rgba(94, 199, 157, 0.22)";
+      ctx.strokeStyle = i === 0 ? "rgba(255, 113, 61, 0.55)" : "rgba(155, 216, 178, 0.22)";
       ctx.lineWidth = i === 0 ? 1.2 : 0.7;
       for (let e = 0; e < edges.length; e++) {
         const a = corners[edges[e][0]], b = corners[edges[e][1]];
@@ -614,7 +594,7 @@
       ctx.lineWidth = ht > 0 ? 1.4 : 0.8;
       ctx.beginPath(); ctx.moveTo(p0.x, p0.y); ctx.lineTo(p1.x, p1.y); ctx.stroke();
       if (ht > 0) {
-        ctx.fillStyle = "#5ec79d";
+        ctx.fillStyle = "#9bd8b2";
         ctx.beginPath(); ctx.arc(p1.x, p1.y, 4.0, 0, Math.PI * 2); ctx.fill();
       }
     }
@@ -630,7 +610,7 @@
     const envH = H - envY - 46;
 
     // Waveform frame
-    ctx.strokeStyle = "rgba(140, 205, 225, 0.16)";
+    ctx.strokeStyle = "rgba(157, 167, 170, 0.16)";
     ctx.strokeRect(pad, 44, W - pad * 2, topH - 44);
     const midY = 44 + (topH - 44) * 0.5;
     ctx.beginPath(); ctx.moveTo(pad, midY); ctx.lineTo(W - pad, midY); ctx.stroke();
@@ -647,7 +627,7 @@
     ctx.stroke();
 
     // Filtered trace
-    ctx.strokeStyle = "#52b2cf";
+    ctx.strokeStyle = "#ff713d";
     ctx.lineWidth = 2.4;
     ctx.beginPath();
     for (let i = 0; i < WAVE_N; i++) {
@@ -658,10 +638,10 @@
     ctx.stroke();
 
     // ADSR Envelope curve
-    ctx.strokeStyle = "rgba(140, 205, 225, 0.16)";
+    ctx.strokeStyle = "rgba(157, 167, 170, 0.16)";
     ctx.strokeRect(pad, envY, W - pad * 2, envH);
-    ctx.fillStyle = "rgba(94, 199, 157, 0.14)";
-    ctx.strokeStyle = "#5ec79d";
+    ctx.fillStyle = "rgba(155, 216, 178, 0.14)";
+    ctx.strokeStyle = "#9bd8b2";
     ctx.lineWidth = 2.1;
     ctx.beginPath();
     ctx.moveTo(pad, envY + envH);
@@ -676,7 +656,7 @@
     ctx.stroke();
 
     // Live meters
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
     ctx.fillStyle = "rgba(232, 241, 246, 0.80)";
     ctx.fillText(`OSC: ${WAVE_NAMES[Math.round(t[TEL.WF])]} ${Math.round(t[TEL.FREQ])} Hz  ·  SVF LP ${Math.round(t[TEL.CUTOFF])} Hz (Q=${t[TEL.RES].toFixed(2)})  ·  WEBAUDIO: ${audioPlaying ? "ON" : "IDLE"}`, pad, 36);
     ctx.fillText(`ADSR ENVELOPE  ·  RMS ${t[TEL.AUDIO_RMS].toFixed(3)}  ·  PEAK ${t[TEL.AUDIO_PEAK].toFixed(3)}  ·  ENV ${t[TEL.AUDIO_ENV].toFixed(3)}`, pad, envY - 8);
@@ -692,13 +672,13 @@
 
     // Outer flex container
     ctx.fillStyle = "rgba(10, 17, 28, 0.90)";
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.55)";
+    ctx.strokeStyle = "rgba(255, 113, 61, 0.55)";
     ctx.lineWidth = 1.5;
     ctx.fillRect(ox, oy, cW * scale, cH * scale);
     ctx.strokeRect(ox, oy, cW * scale, cH * scale);
 
-    const palette = ["#3c99b8", "#5ec79d", "#d99b52", "#7d8fe6", "#d96c7b", "#52b2cf", "#8fd19e", "#c99ee6"];
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    const palette = ["#9ccbdb", "#9bd8b2", "#f6cb73", "#7d8fe6", "#ff8176", "#ff713d", "#8fd19e", "#c99ee6"];
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
     for (let i = 0; i < rects.length; i++) {
       const r = rects[i];
       const x = ox + r.x * scale;
@@ -711,7 +691,7 @@
       ctx.lineWidth = 1.6;
       ctx.fillRect(x, y, w, h);
       ctx.strokeRect(x, y, w, h);
-      ctx.fillStyle = "#e8f1f6";
+      ctx.fillStyle = "#f3f2eb";
       ctx.fillText(`#${r.id} L${r.line}`, x + 6, y + 16);
       ctx.fillStyle = "rgba(232,241,246,0.70)";
       ctx.fillText(`${Math.round(r.w)}×${Math.round(r.h)}`, x + 6, y + 30);
@@ -727,7 +707,7 @@
   function render() {
     if (!ctx || !wasm) return;
     const mode = wasm.get_mode();
-    drawBg();
+    StudioWorkspace.grid(ctx, W, H);
     if (mode === 0) drawTerrain();
     else if (mode === 1) drawBvh();
     else if (mode === 2) drawAudio();
@@ -735,7 +715,7 @@
 
     const t = tel();
     ctx.save();
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
     ctx.fillStyle = "rgba(142, 167, 184, 0.80)";
     ctx.fillText(
       `mode=${MODES[mode]}  erode=${Math.round(t[TEL.ERODE_STEPS])}  bvh=${Math.round(t[TEL.BVH_HITS])}/${RAY_N} (${Math.round(t[TEL.BVH_AABB])} aabb, ${Math.round(t[TEL.BVH_TRIS_T])} tri)  hash=${hexHash(wasm.get_hash())}`,
@@ -807,19 +787,8 @@
     });
   }
 
-  function frame(ts) {
-    const dt = lastTs ? Math.min(0.04, Math.max(0.004, (ts - lastTs) / 1000)) : 1 / 60;
-    lastTs = ts;
-    if (wasm) {
-      wasm.step_studio(dt);
-      syncAudioNodes();
-      render();
-      if ((Math.round(tel()[TEL.FRAME]) % 8) === 0) syncDom();
-    }
-    requestAnimationFrame(frame);
-  }
-
   async function boot() {
+    await StudioUI.loadFonts();
     resize();
     bindEvents();
     try {
@@ -842,10 +811,9 @@
       setText("b-imports", String(importCount));
       setText("b-bytes", `${(wasmBytes / 1024).toFixed(1)} KB`);
       setText("b-exports", String(exportCount));
-      syncDom();
       const out = $("mcp-out");
       if (out) out.textContent = JSON.stringify({ ready: true, protocolVersion: "2024-11-05", tools: TOOLS.map((x) => x.name) }, null, 2);
-      requestAnimationFrame(frame);
+      StudioWorkspace.start({ wasm, running: () => tel()[TEL.RUN] > .5, render, syncDom, beforeRender: syncAudioNodes });
     } catch (err) {
       const el = $("err");
       if (el) {

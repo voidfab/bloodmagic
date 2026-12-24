@@ -41,7 +41,6 @@
   let W = 960;
   let H = 600;
   let dpr = 1;
-  let lastTs = 0;
   let dragging = false;
   let hoverX = -1;
   let hoverY = -1;
@@ -299,11 +298,11 @@
     toggleClass("panel-motion", "active", m === 1);
     toggleClass("panel-gs", "active", m === 2);
 
-    setText("btn-run", snap.running ? "Pause" : "Resume");
+    setText("btn-run", snap.running ? "Pause" : "Play");
     toggleClass("btn-run", "active", snap.running);
 
     if (m === 0) {
-      setText("stage-hint", "Drag on canvas to move the glass sphere collider through the XPBD cloth.");
+      setText("stage-hint", "Drag on canvas to move the sphere collider through the XPBD cloth.");
       setText("panel-badge", "12×10 · 416 constraints");
       setText("m0-k", "Max Stretch"); setText("m0-v", `${(snap.cloth.maxStretch * 100).toFixed(1)}%`);
       setText("m1-k", "Sphere Hits"); setText("m1-v", String(snap.cloth.hits));
@@ -362,52 +361,24 @@
   }
 
   function resize() {
-    if (!stage.getBoundingClientRect) return;
-    const rect = stage.getBoundingClientRect();
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
-    W = Math.max(320, Math.round(rect.width));
-    H = Math.max(240, Math.round(rect.height));
-    stage.width = Math.round(W * dpr);
-    stage.height = Math.round(H * dpr);
-    if (ctx && ctx.setTransform) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  }
-
-  function drawBackdrop() {
-    const bg = ctx.createRadialGradient(W * 0.5, H * 0.44, 16, W * 0.5, H * 0.5, Math.max(W, H) * 0.72);
-    bg.addColorStop(0, "#101b2c");
-    bg.addColorStop(0.55, "#080d16");
-    bg.addColorStop(1, "#05070c");
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, W, H);
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.05)";
-    ctx.lineWidth = 1;
-    const step = 44;
-    for (let x = (W % step) * 0.5; x < W; x += step) {
-      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
-    }
-    for (let y = (H % step) * 0.5; y < H; y += step) {
-      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
-    }
+    ({ W, H, dpr } = StudioWorkspace.resize(stage, ctx));
   }
 
   function drawSphere(sx, sy, sr) {
     const g = ctx.createRadialGradient(sx - sr * 0.34, sy - sr * 0.36, sr * 0.08, sx, sy, sr);
-    g.addColorStop(0, "rgba(210, 248, 255, 0.85)");
-    g.addColorStop(0.28, "rgba(82, 178, 207, 0.72)");
-    g.addColorStop(0.75, "rgba(20, 48, 68, 0.88)");
-    g.addColorStop(1, "rgba(7, 14, 24, 0.94)");
+    g.addColorStop(0, "#fff3df");
+    g.addColorStop(.24, "#ff9761");
+    g.addColorStop(.58, "#c94d22");
+    g.addColorStop(.88, "#421d13");
+    g.addColorStop(1, "#6a301d");
     ctx.beginPath();
     ctx.arc(sx, sy, sr, 0, Math.PI * 2);
     ctx.fillStyle = g;
     ctx.fill();
     ctx.lineWidth = 1.4;
-    ctx.strokeStyle = "rgba(130, 224, 248, 0.65)";
+    ctx.strokeStyle = "rgba(255, 190, 145, 0.75)";
     ctx.stroke();
 
-    ctx.beginPath();
-    ctx.ellipse(sx - sr * 0.3, sy - sr * 0.35, sr * 0.28, sr * 0.14, -0.65, 0, Math.PI * 2);
-    ctx.fillStyle = "rgba(235, 252, 255, 0.42)";
-    ctx.fill();
   }
 
   function renderCloth() {
@@ -470,16 +441,14 @@
         const nl = Math.hypot(nx, ny, nz) || 1;
         nx /= nl; ny /= nl; nz /= nl;
         const dot = Math.abs(nx * 0.35 + ny * 0.45 + nz * 0.82);
-        const checker = (x + y) & 1;
-        const lit = 0.24 + dot * 0.72;
-        const r = Math.round((checker ? 24 : 38) + lit * 56);
-        const g = Math.round((checker ? 76 : 98) + lit * 102);
-        const b = Math.round((checker ? 104 : 124) + lit * 110);
-        ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${rmode === 1 ? 0.94 : 0.78})`;
+        // A narrow selvedge and alternating strands reveal the curvature.
+        const light = Math.round(30 + dot * 149 + ((x + y) & 1) * 12);
+        const edge = x === 0 || x === CW - 2 || y === CH - 2;
+        ctx.fillStyle = edge ? "rgb(215, 214, 203)" : "rgb(" + light + ", " + (light + 5) + ", " + (light + 7) + ")";
         ctx.fill();
       }
       if (rmode === 0 || rmode === 2) {
-        ctx.strokeStyle = rmode === 0 ? "rgba(104, 212, 240, 0.82)" : "rgba(196, 244, 255, 0.22)";
+        ctx.strokeStyle = rmode === 0 ? "rgba(216, 218, 217, 0.87)" : "rgba(20, 22, 24, 0.57)";
         ctx.lineWidth = rmode === 0 ? 1.25 : 0.8;
         ctx.stroke();
       }
@@ -491,10 +460,10 @@
         const px = cx + proj[x * 4] * scale;
         const py = cy - proj[x * 4 + 1] * scale;
         ctx.beginPath(); ctx.arc(px, py, 6, 0, Math.PI * 2);
-        ctx.fillStyle = "#0e1b28"; ctx.fill();
-        ctx.lineWidth = 2; ctx.strokeStyle = "#5ec79d"; ctx.stroke();
+        ctx.fillStyle = "#0e1012"; ctx.fill();
+        ctx.lineWidth = 2; ctx.strokeStyle = "#ff713d"; ctx.stroke();
         ctx.beginPath(); ctx.arc(px, py, 2.2, 0, Math.PI * 2);
-        ctx.fillStyle = "#d9fff0"; ctx.fill();
+        ctx.fillStyle = "#f3f2eb"; ctx.fill();
       }
     }
   }
@@ -516,10 +485,10 @@
     const floorY = charY + 0.48 * scale;
     const spd = t[TEL.MSPEED];
     const scroll = (t[TEL.FRAME] * (1 + spd * 8)) % 40;
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.28)";
+    ctx.strokeStyle = "rgba(255, 113, 61, 0.28)";
     ctx.lineWidth = 2;
     ctx.beginPath(); ctx.moveTo(28, floorY); ctx.lineTo(W * 0.54, floorY); ctx.stroke();
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.14)";
+    ctx.strokeStyle = "rgba(255, 113, 61, 0.14)";
     ctx.lineWidth = 1;
     for (let x = 28 + 40 - scroll; x < W * 0.54; x += 40) {
       ctx.beginPath(); ctx.moveTo(x, floorY); ctx.lineTo(x - 16, floorY + 22); ctx.stroke();
@@ -531,7 +500,7 @@
       const [x0, y0] = toS(trail[i * 2], trail[i * 2 + 1]);
       const [x1, y1] = toS(trail[(i + 1) * 2], trail[(i + 1) * 2 + 1]);
       const f = 1 - i / 11;
-      ctx.strokeStyle = active === 4 ? `rgba(94,199,157,${(f * 0.72).toFixed(2)})` : `rgba(82,178,207,${(f * 0.45).toFixed(2)})`;
+      ctx.strokeStyle = active === 4 ? `rgba(155, 216, 178,${(f * 0.72).toFixed(2)})` : `rgba(255, 113, 61,${(f * 0.45).toFixed(2)})`;
       ctx.lineWidth = 2 + f * 5;
       ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
     }
@@ -539,17 +508,17 @@
     // Scarf ribbon
     const [chx, chy] = toS(pose[2], pose[3]);
     const [scx, scy] = toS(pose[22], pose[23]);
-    ctx.strokeStyle = "#5ec79d";
+    ctx.strokeStyle = "#9bd8b2";
     ctx.lineWidth = 7;
     ctx.beginPath(); ctx.moveTo(chx, chy); ctx.lineTo(scx, scy); ctx.stroke();
 
     // Limbs
     const bones = [
-      [0, 1, 10, "#3c99b8"], [1, 2, 5, "#66cae6"],
-      [1, 3, 7, "#316e87"], [3, 4, 6, "#52b2cf"],
-      [1, 5, 7, "#3c99b8"], [5, 6, 6, "#88e0f6"],
-      [0, 7, 8, "#316e87"], [7, 8, 7, "#52b2cf"],
-      [0, 9, 8, "#3c99b8"], [9, 10, 7, "#88e0f6"],
+      [0, 1, 10, "#9ccbdb"], [1, 2, 5, "#ff713d"],
+      [1, 3, 7, "#9da7aa"], [3, 4, 6, "#ff713d"],
+      [1, 5, 7, "#9ccbdb"], [5, 6, 6, "#f3f2eb"],
+      [0, 7, 8, "#9da7aa"], [7, 8, 7, "#ff713d"],
+      [0, 9, 8, "#9ccbdb"], [9, 10, 7, "#f3f2eb"],
     ];
     for (let i = 0; i < bones.length; i++) {
       const [a, b, lw, col] = bones[i];
@@ -566,23 +535,23 @@
     // Head visor + joint rivets
     const [hx, hy] = toS(pose[4], pose[5]);
     ctx.beginPath(); ctx.arc(hx, hy, 18, 0, Math.PI * 2);
-    ctx.fillStyle = "#122436"; ctx.fill();
-    ctx.lineWidth = 2.5; ctx.strokeStyle = active === 4 ? "#5ec79d" : "#66cae6"; ctx.stroke();
-    ctx.beginPath(); ctx.roundRect(hx + 2, hy - 5, 13, 7, 3);
-    ctx.fillStyle = "#baf4ff"; ctx.fill();
+    ctx.fillStyle = "#1b1e21"; ctx.fill();
+    ctx.lineWidth = 2.5; ctx.strokeStyle = active === 4 ? "#9bd8b2" : "#ff713d"; ctx.stroke();
+    ctx.beginPath(); StudioUI.panelPath(ctx, hx + 2, hy - 5, 13, 7, 3);
+    ctx.fillStyle = "#f3f2eb"; ctx.fill();
 
     for (let j = 0; j < 11; j++) {
       if (j === 2) continue;
       const [jx, jy] = toS(pose[j * 2], pose[j * 2 + 1]);
       ctx.beginPath(); ctx.arc(jx, jy, 4.5, 0, Math.PI * 2);
-      ctx.fillStyle = "#e4f9ff"; ctx.fill();
+      ctx.fillStyle = "#f3f2eb"; ctx.fill();
     }
 
     // State badge under floor
-    ctx.font = "700 12px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "#5ec79d";
+    ctx.font = "400 12px 'JetBrains Mono', monospace";
+    ctx.fillStyle = "#9bd8b2";
     ctx.fillText(`STATE: ${MLABELS[active].toUpperCase()}`, 32, floorY + 42);
-    ctx.fillStyle = "#8ea7b8";
+    ctx.fillStyle = "#9da7aa";
     ctx.fillText(`PREV: ${MLABELS[prev].toUpperCase()}  ·  PROG: ${Math.round(t[TEL.MPROG] * 100)}%`, 32, floorY + 60);
 
     // Right side: Live Motion State Graph
@@ -593,10 +562,10 @@
     ctx.fillStyle = "rgba(6, 10, 16, 0.72)";
     ctx.strokeStyle = "rgba(170, 218, 236, 0.14)";
     ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.roundRect(gx, gy, gw, gh, 12); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); StudioUI.panelPath(ctx, gx, gy, gw, gh, 12); ctx.fill(); ctx.stroke();
 
-    ctx.font = "600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "#7693a6";
+    ctx.font = "400 10.5px 'JetBrains Mono', monospace";
+    ctx.fillStyle = "#9da7aa";
     ctx.fillText("MOTION STATE GRAPH · CROSSFADE WEIGHTS", gx + 14, gy + 22);
 
     const nodes = [
@@ -610,7 +579,7 @@
     for (let e = 0; e < edges.length; e++) {
       const [u, v] = edges[e];
       const hot = (u === prev && v === active) || (v === prev && u === active);
-      ctx.strokeStyle = hot ? "#5ec79d" : "rgba(82, 178, 207, 0.24)";
+      ctx.strokeStyle = hot ? "#9bd8b2" : "rgba(255, 113, 61, 0.24)";
       ctx.lineWidth = hot ? 2.6 : 1.2;
       ctx.beginPath(); ctx.moveTo(nodes[u][0], nodes[u][1]); ctx.lineTo(nodes[v][0], nodes[v][1]); ctx.stroke();
     }
@@ -622,21 +591,21 @@
       const bw = 96;
       const bh = 42;
       ctx.fillStyle = isAct ? "rgba(32, 86, 102, 0.88)" : "rgba(14, 22, 34, 0.92)";
-      ctx.strokeStyle = isAct ? "#5ec79d" : (w > 0.02 ? "#52b2cf" : "rgba(170,218,236,0.22)");
+      ctx.strokeStyle = isAct ? "#9bd8b2" : (w > 0.02 ? "#ff713d" : "rgba(170,218,236,0.22)");
       ctx.lineWidth = isAct ? 2 : 1;
-      ctx.beginPath(); ctx.roundRect(nx - bw * 0.5, ny - bh * 0.5, bw, bh, 9); ctx.fill(); ctx.stroke();
+      ctx.beginPath(); StudioUI.panelPath(ctx, nx - bw * 0.5, ny - bh * 0.5, bw, bh, 9); ctx.fill(); ctx.stroke();
 
-      ctx.fillStyle = isAct ? "#eafff7" : "#c6dde8";
-      ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = isAct ? "#f3f2eb" : "#c5cbcb";
+      ctx.font = "400 11px 'JetBrains Mono', monospace";
       ctx.fillText(MLABELS[i], nx - bw * 0.5 + 10, ny - 2);
-      ctx.fillStyle = isAct ? "#7de3bf" : "#8ea7b8";
-      ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = isAct ? "#9bd8b2" : "#9da7aa";
+      ctx.font = "400 10px 'JetBrains Mono', monospace";
       ctx.fillText(w.toFixed(2), nx + bw * 0.5 - 32, ny - 2);
 
       // Weight bar inside node
       ctx.fillStyle = "rgba(5, 9, 14, 0.85)";
       ctx.fillRect(nx - bw * 0.5 + 10, ny + 8, bw - 20, 5);
-      ctx.fillStyle = isAct ? "#5ec79d" : "#52b2cf";
+      ctx.fillStyle = isAct ? "#9bd8b2" : "#ff713d";
       ctx.fillRect(nx - bw * 0.5 + 10, ny + 8, (bw - 20) * Math.min(1, w), 5);
     }
   }
@@ -652,19 +621,19 @@
       ctx.drawImage(gsOff, 0, 0, W, H);
     }
 
-    // Subtle Dark Aero frame vignette + preset HUD
+    // Preset and diffusion coefficients
     const vig = ctx.createRadialGradient(W * 0.5, H * 0.5, Math.min(W, H) * 0.34, W * 0.5, H * 0.5, Math.max(W, H) * 0.72);
     vig.addColorStop(0, "rgba(0,0,0,0)");
     vig.addColorStop(1, "rgba(4, 7, 12, 0.55)");
     ctx.fillStyle = vig;
     ctx.fillRect(0, 0, W, H);
 
-    ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
     ctx.fillStyle = "rgba(6, 10, 16, 0.68)";
-    ctx.beginPath(); ctx.roundRect(14, 14, 286, 26, 7); ctx.fill();
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.3)";
+    ctx.beginPath(); StudioUI.panelPath(ctx, 14, 14, 286, 26, 7); ctx.fill();
+    ctx.strokeStyle = "rgba(255, 113, 61, 0.3)";
     ctx.stroke();
-    ctx.fillStyle = "#cdeef8";
+    ctx.fillStyle = "#f3f2eb";
     ctx.fillText(`GRAY-SCOTT  ${GS_LABELS[Math.round(t[TEL.GS_PRESET])].toUpperCase()}  F=${t[TEL.GS_F].toFixed(4)}  k=${t[TEL.GS_K].toFixed(4)}`, 24, 31);
 
     if (hoverX >= 0 && hoverY >= 0) {
@@ -679,7 +648,7 @@
 
   function render() {
     if (!wasm || !ctx) return;
-    drawBackdrop();
+    StudioWorkspace.grid(ctx, W, H);
     const m = wasm.get_mode();
     if (m === 0) renderCloth();
     else if (m === 1) renderMotion();
@@ -688,7 +657,7 @@
 
   function pointerToCanvas(e) {
     const r = stage.getBoundingClientRect();
-    return [e.clientX - r.left, e.clientY - r.top];
+    return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height];
   }
 
   function handlePointer(e) {
@@ -781,18 +750,8 @@
     stage.addEventListener("pointerleave", () => { hoverX = -1; hoverY = -1; });
   }
 
-  function frame(ts) {
-    const dt = lastTs ? Math.min(0.04, Math.max(0.004, (ts - lastTs) / 1000)) : 1 / 60;
-    lastTs = ts;
-    if (wasm) {
-      wasm.step_studio(dt);
-      render();
-      if ((Math.round(tel()[TEL.FRAME]) % 8) === 0) syncDom();
-    }
-    requestAnimationFrame(frame);
-  }
-
   async function boot() {
+    await StudioUI.loadFonts();
     resize();
     bindEvents();
     try {
@@ -810,8 +769,7 @@
       setText("b-imports", String(importCount));
       setText("b-bytes", `${(wasmBytes / 1024).toFixed(1)} KB`);
       setText("b-exports", String(exportCount));
-      syncDom();
-      requestAnimationFrame(frame);
+      StudioWorkspace.start({ wasm, running: () => tel()[TEL.RUN] > .5, render, syncDom });
     } catch (err) {
       const el = $("err");
       if (el) {

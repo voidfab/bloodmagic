@@ -922,17 +922,17 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
     stage.innerHTML = `
       <section class="specimen">
         <header class="sample-head">
-          <h2>Component source</h2>
+          <h2>Blood example</h2>
           <button class="ghost-btn" data-size>Zoom +</button>
         </header>
         <div class="sample-split">
           <aside><span class="channel">MODULE</span><strong></strong><span class="channel">CATEGORY</span><span></span></aside>
-          <div class="source-pane"><div class="source-file">main.blood</div><pre></pre></div>
+          <div class="source-pane"><div class="source-file">Snippet</div><pre></pre></div>
         </div>
         <div class="source-actions">
           <label>Inspector width <input aria-label="Inspector width" type="range" min="18" max="46" value="28"></label>
           <button class="ghost-btn" data-copy>Copy</button>
-          ${story.studio ? '<button class="primary-btn" data-open>Live studio ↗</button>' : ""}
+          ${story.studio ? '<button class="primary-btn" data-open>Run in Storybook</button>' : ""}
         </div>
       </section>`;
     const split = stage.querySelector(".sample-split");
@@ -961,7 +961,7 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
     slider.oninput = () => split.style.setProperty("--split", slider.value + "%");
     stage.querySelector("[data-copy]").onclick = () => copyText(story.code);
     if (story.studio) stage.querySelector("[data-open]").onclick = open;
-    return "Blood snippet   /   Resize the inspector";
+    return "Code preview   /   Blood snippet";
   }
 
   function unmount() {
@@ -969,28 +969,53 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
     cleanup = undefined;
   }
 
-  function mount(stage, story, res, { open, copyText, contrastRatio, onChange }) {
-    unmount();
+  function renderer(story) {
     switch (story.name) {
-      case "bm_font": case "bm_text_gpu": case "bm_text_shaper": return typography(stage, onChange);
-      case "bm_wm": case "bm_glass": case "bm_multiwindow": return workspace(stage, res, onChange);
-      case "bm_ui_draw": case "bm_anim": return responsePanel(stage, res, onChange);
-      case "bm_icon_pack": return iconLibrary(stage, copyText, onChange);
+      case "bm_font": case "bm_text_gpu": case "bm_text_shaper": return typography;
+      case "bm_wm": case "bm_glass": case "bm_multiwindow": return workspace;
+      case "bm_ui_draw": case "bm_anim": return responsePanel;
+      case "bm_icon_pack": return iconLibrary;
       case "bm_theme": case "bm_chrome": case "bm_charts": case "bm_plot":
       case "bm_signals": case "bm_timeline": case "bm_synth_dsp":
       case "bm_canvas": case "bm_studio":
       case "bm_magic_instruments": case "bm_motion_script":
-        return scope(stage, res);
+        return scope;
       case "bm_patchbay": case "bm_nodegraph": case "bm_agent_canvas": case "bm_render_graph":
-        return routing(stage, res);
+        return routing;
       case "bm_forms": case "bm_overlay": case "bm_toast_sheet": case "bm_ime_input":
-        return parameters(stage, story);
+        return parameters;
       case "bm_table": case "bm_data_inspector": case "bm_grid_sheet": case "bm_a11y":
       case "bm_devtools": case "bm_tokens": case "bm_query": case "bm_verify":
-        return tokenTable(stage, res, contrastRatio);
+        return tokenTable;
       default:
-        return source(stage, story, open, copyText);
+        return story.code?.trim() ? source : null;
     }
   }
-  return { mount, unmount, iconSnippet, responseSnippet, workspaceSnippet, typeSnippet };
+
+  function label(story) {
+    const draw = renderer(story);
+    return !draw ? "Overview" : draw === source ? "Code preview" : "Design preview";
+  }
+
+  function mount(stage, story, res, { open, copyText, contrastRatio, onChange }) {
+    unmount();
+    const draw = renderer(story);
+    switch (draw) {
+      case typography: return draw(stage, onChange);
+      case workspace: case responsePanel: return draw(stage, res, onChange);
+      case iconLibrary: return draw(stage, copyText, onChange);
+      case parameters: return draw(stage, story);
+      case tokenTable: return draw(stage, res, contrastRatio);
+      case source: return draw(stage, story, open, copyText);
+      case null: {
+        const info = document.createElement("p");
+        info.className = "no-example";
+        info.textContent = "No example is published for this component. See the API reference for its public declarations.";
+        stage.append(info);
+        return "Component overview";
+      }
+      default: return draw(stage, res);
+    }
+  }
+  return { mount, label, unmount, iconSnippet, responseSnippet, workspaceSnippet, typeSnippet };
 })();

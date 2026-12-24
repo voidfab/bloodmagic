@@ -947,7 +947,7 @@
 
       resizeCanvas();
       bindEvents();
-      setMode(0);
+      setMode(StudioUI.initialMode(4));
       if (StudioUI.reduced) {
         for (let i = 0; i < 48; i++) state.frame = state.wasm.step_studio(1 / 60);
       }

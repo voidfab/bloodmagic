@@ -48,7 +48,6 @@
   let W = 960;
   let H = 600;
   let dpr = 1;
-  let lastTs = 0;
   let dragging = false;
   let lastPx = 0;
   let lastPy = 0;
@@ -386,7 +385,7 @@
     setText("m3-v", h);
     setText("panel-title", MODE_TITLES[mode]);
     setText("panel-badge", MODE_BADGES[mode]);
-    setText("btn-run", t[TEL.RUN] > 0.5 ? "Pause" : "Resume");
+    setText("btn-run", t[TEL.RUN] > 0.5 ? "Pause" : "Play");
     toggleClass("btn-run", "active", t[TEL.RUN] > 0.5);
 
     MODES.forEach((m, i) => {
@@ -480,14 +479,7 @@
   }
 
   function resize() {
-    if (!stage || !ctx) return;
-    const rect = stage.parentElement.getBoundingClientRect();
-    W = Math.max(320, Math.round(rect.width));
-    H = Math.max(240, Math.round(rect.height));
-    dpr = Math.min(2, window.devicePixelRatio || 1);
-    stage.width = Math.round(W * dpr);
-    stage.height = Math.round(H * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ({ W, H, dpr } = StudioWorkspace.resize(stage, ctx));
   }
 
   function renderVoxel() {
@@ -497,7 +489,7 @@
     voxImg.data.set(pixels);
     voxOffCtx.putImageData(voxImg, 0, 0);
 
-    ctx.fillStyle = "#070a10";
+    ctx.fillStyle = "#050607";
     ctx.fillRect(0, 0, W, H);
     const scale = Math.min(W / VW, H / VH);
     const dw = Math.round(VW * scale);
@@ -508,14 +500,14 @@
     ctx.save();
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(voxOff, dx, dy, dw, dh);
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.22)";
+    ctx.strokeStyle = "rgba(255, 113, 61, 0.22)";
     ctx.lineWidth = 1;
     ctx.strokeRect(dx + 0.5, dy + 0.5, dw - 1, dh - 1);
     ctx.restore();
 
     const t = tel();
     ctx.save();
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
     ctx.fillStyle = "rgba(232, 241, 246, 0.80)";
     ctx.fillText(`DDA 80×60 · ${VPRESETS[Math.round(t[TEL.VPRESET]) % 3].toUpperCase()}`, dx + 12, dy + 22);
     ctx.fillStyle = "rgba(142, 167, 184, 0.78)";
@@ -546,7 +538,7 @@
     const bg = ctx.createRadialGradient(W * 0.5, H * 0.44, 24, W * 0.5, H * 0.5, Math.max(W, H) * 0.65);
     bg.addColorStop(0, "#102033");
     bg.addColorStop(0.55, "#090f19");
-    bg.addColorStop(1, "#06090f");
+    bg.addColorStop(1, "#050607");
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, W, H);
 
@@ -555,7 +547,7 @@
     const cy = H * 0.52;
     const r = Math.min(W, H) * 0.255;
     ctx.save();
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.14)";
+    ctx.strokeStyle = "rgba(255, 113, 61, 0.14)";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.arc(cx, cy, r * 1.48, 0, Math.PI * 2);
@@ -569,7 +561,7 @@
     // Gaze target reticle
     const tx = cx + t[TEL.AGTX] * r * 1.5;
     const ty = cy - t[TEL.AGTY] * r * 1.1;
-    ctx.strokeStyle = "rgba(94, 199, 157, 0.52)";
+    ctx.strokeStyle = "rgba(155, 216, 178, 0.52)";
     ctx.beginPath();
     ctx.arc(tx, ty, 7, 0, Math.PI * 2);
     ctx.moveTo(tx - 12, ty); ctx.lineTo(tx - 4, ty);
@@ -583,7 +575,7 @@
     ctx.save();
     ctx.translate(cx + yaw * 18, cy + pitch * 8);
     ctx.fillStyle = "#0e1726";
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.26)";
+    ctx.strokeStyle = "rgba(255, 113, 61, 0.26)";
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.moveTo(-r * 0.95, r * 1.75);
@@ -622,7 +614,7 @@
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
-      ctx.fillStyle = `rgba(82, 178, 207, ${0.22 + Math.max(0, ear) * 0.35})`;
+      ctx.fillStyle = `rgba(255, 113, 61, ${0.22 + Math.max(0, ear) * 0.35})`;
       ctx.beginPath();
       ctx.moveTo(-s * r * 0.08, r * 0.10);
       ctx.lineTo(s * r * 0.22, -r * 0.56);
@@ -636,8 +628,8 @@
 
     // Outer halo glow
     const halo = ctx.createRadialGradient(0, 0, r * 0.55, 0, 0, r * 1.28);
-    halo.addColorStop(0, "rgba(82, 178, 207, 0.20)");
-    halo.addColorStop(1, "rgba(82, 178, 207, 0)");
+    halo.addColorStop(0, "rgba(255, 113, 61, 0.20)");
+    halo.addColorStop(1, "rgba(255, 113, 61, 0)");
     ctx.fillStyle = halo;
     ctx.beginPath();
     ctx.arc(0, 0, r * 1.28, 0, Math.PI * 2);
@@ -657,7 +649,7 @@
     ctx.stroke();
 
     // Inner glass visor arc
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.18)";
+    ctx.strokeStyle = "rgba(255, 113, 61, 0.18)";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.ellipse(yaw * 10, -r * 0.08 - pitch * 8, r * 0.80, r * 0.72, 0, Math.PI * 1.12, Math.PI * 1.88);
@@ -710,7 +702,7 @@
         const py = -gy * r * 0.08;
         const ig = ctx.createRadialGradient(px, py, 2, px, py, ew * 0.62);
         ig.addColorStop(0, "#d4f8ff");
-        ig.addColorStop(0.38, "#52b2cf");
+        ig.addColorStop(0.38, "#ff713d");
         ig.addColorStop(0.75, "#1f5f78");
         ig.addColorStop(1, "#09212e");
         ctx.fillStyle = ig;
@@ -803,7 +795,7 @@
     ctx.restore();
 
     ctx.save();
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
     ctx.fillStyle = "rgba(232, 241, 246, 0.80)";
     ctx.fillText(`EMO: ${EMOTIONS[Math.round(t[TEL.AEMO]) % 6].toUpperCase()} · VISEME: ${VISEMES[Math.round(t[TEL.AVIS]) % 6]}`, 14, 24);
     ctx.fillStyle = "rgba(142, 167, 184, 0.78)";
@@ -818,12 +810,12 @@
     shImg.data.set(pixels);
     shOffCtx.putImageData(shImg, 0, 0);
 
-    ctx.fillStyle = "#070a10";
+    ctx.fillStyle = "#050607";
     ctx.fillRect(0, 0, W, H);
 
     // Subtle blueprint grid
     ctx.save();
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.06)";
+    ctx.strokeStyle = "rgba(255, 113, 61, 0.06)";
     ctx.lineWidth = 1;
     const step = 36;
     for (let x = 0; x < W; x += step) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
@@ -843,14 +835,14 @@
     const ly = H * 0.5 - Math.sin(t[TEL.SLPIT]) * size * 0.48;
     ctx.save();
     ctx.fillStyle = "rgba(232, 248, 255, 0.92)";
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.8)";
+    ctx.strokeStyle = "rgba(255, 113, 61, 0.8)";
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.arc(lx, ly, 5, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
 
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
     ctx.fillStyle = "rgba(232, 241, 246, 0.82)";
     ctx.fillText(`RAMP: ${RAMPS[Math.round(t[TEL.SRAMP]) % 4].toUpperCase()} · 96×96 WASM SPHERE`, 14, 24);
     ctx.fillStyle = "rgba(142, 167, 184, 0.78)";
@@ -870,7 +862,7 @@
     const r = stage.getBoundingClientRect();
     const x = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
     const y = Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height)));
-    return [x * 2 - 1, 1 - y * 2, e.clientX - r.left, e.clientY - r.top];
+    return [x * 2 - 1, 1 - y * 2, (e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height];
   }
 
   function bindEvents() {
@@ -967,18 +959,8 @@
     }, { passive: false });
   }
 
-  function frame(ts) {
-    const dt = lastTs ? Math.min(0.04, Math.max(0.004, (ts - lastTs) / 1000)) : 1 / 60;
-    lastTs = ts;
-    if (wasm) {
-      wasm.step_studio(dt);
-      render();
-      if ((Math.round(tel()[TEL.FRAME]) % 8) === 0) syncDom();
-    }
-    requestAnimationFrame(frame);
-  }
-
   async function boot() {
+    await StudioUI.loadFonts();
     resize();
     bindEvents();
     try {
@@ -996,8 +978,7 @@
       setText("b-imports", String(importCount));
       setText("b-bytes", `${(wasmBytes / 1024).toFixed(1)} KB`);
       setText("b-exports", String(exportCount));
-      syncDom();
-      requestAnimationFrame(frame);
+      StudioWorkspace.start({ wasm, running: () => tel()[TEL.RUN] > .5, render, syncDom });
     } catch (err) {
       const el = $("err");
       if (el) {

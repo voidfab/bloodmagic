@@ -19,6 +19,7 @@ const graph = document.getElementById("open-graph");
 
 function updateNavigation() {
   document.getElementById("nav-playground").href = StudioUI.catalogURL("../index.html", preset, reduced);
+  document.getElementById("nav-api").href = StudioUI.catalogURL("../api/", preset, reduced);
   document.getElementById("nav-storybook").href = StudioUI.catalogURL("../storybook/", preset, reduced);
 }
 
@@ -63,6 +64,43 @@ if (guides.has(selected)) {
   StudioUI.loadFonts().then(updatePreview);
 }
 
+// The streaming editor has a fixed source buffer. A guide can be longer.
+// Render complete blocks in batches so tables, code and UTF-8 stay intact.
+function renderGuide(markdown, text) {
+  const encoder = new TextEncoder();
+  markdown.append(text);
+  const capacity = markdown.wasm.md_get_src_len();
+  if (capacity === encoder.encode(text).length) return markdown.render();
+
+  const fragment = document.createDocumentFragment();
+  let batch = "", size = 0, block = "", fence = "";
+  function flush() {
+    markdown.wasm.md_reset();
+    markdown.append(batch);
+    if (markdown.wasm.md_get_src_len() !== size) throw new Error("Incomplete guide");
+    fragment.append(markdown.render());
+    batch = "";
+    size = 0;
+  }
+  function addBlock() {
+    const bytes = encoder.encode(block).length;
+    if (size && size + bytes > capacity) flush();
+    batch += block;
+    size += bytes;
+    block = "";
+  }
+  for (const line of text.split(/(?<=\n)/)) {
+    const marker = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (marker && !fence) fence = marker[1];
+    else if (fence && marker?.[1].startsWith(fence) && line.trim() === marker[1]) fence = "";
+    block += line;
+    if (!fence && !line.trim()) addBlock();
+  }
+  if (block) addBlock();
+  flush();
+  return fragment;
+}
+
 async function showGuide(source) {
   const nav = document.createElement("nav");
   nav.className = "guide-nav";
@@ -83,10 +121,7 @@ async function showGuide(source) {
     const [markdown, response] = await Promise.all([openMarkdown(), fetch(source)]);
     if (!response.ok) throw new Error("Missing guide");
     const text = await response.text();
-    markdown.append(text);
-    if (markdown.wasm.md_get_src_len() !== new TextEncoder().encode(text).length)
-      throw new Error("Incomplete guide");
-    article.replaceChildren(markdown.render());
+    article.replaceChildren(renderGuide(markdown, text));
     document.title = article.querySelector("h1").textContent + " — BloodMagic";
     for (const heading of article.querySelectorAll("h2")) {
       heading.id = heading.textContent.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/-$/, "");

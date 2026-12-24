@@ -1,0 +1,119 @@
+// Optional interaction checks for a local docs server or the Pages deployment.
+// See docs/guides/industrial-components.md for a temporary Playwright install.
+const assert = require("node:assert/strict");
+const { chromium } = require("playwright-core");
+
+const base = new URL(process.argv[2] || "http://localhost:8080/");
+if (!base.pathname.endsWith("/")) base.pathname += "/";
+
+async function checkCatalog(page) {
+  await page.goto(new URL("storybook/", base).href);
+  await page.waitForSelector("#compact-catalog option[value^=bm_]", { state: "attached" });
+  const results = await page.evaluate(() => {
+    const get = id => document.getElementById(id);
+    const select = get("compact-catalog");
+    const stories = [...select.options].map(o => o.value).filter(Boolean);
+    const studios = [], failures = [];
+    for (const name of stories) {
+      select.value = name;
+      select.dispatchEvent(new Event("change"));
+      const code = Boolean(get("mini-stage").querySelector(".sample-split"));
+      const label = get("tab-preview").textContent;
+      if ((label === "Code preview") !== code || !["Design preview", "Code preview", "Overview"].includes(label)) {
+        failures.push(name + " preview label");
+      }
+      if (!get("tab-studio").getClientRects().length) failures.push(name + " studio tab");
+      if (get("btn-open-studio").hidden) {
+        get("tab-studio").click();
+        if (!get("no-studio").getClientRects().length || !get("availability-detail").textContent.trim()
+            || get("studio-iframe").hasAttribute("src")) failures.push(name + " missing explanation");
+        get("tab-preview").click();
+      } else {
+        studios.push(get("btn-open-studio").href);
+      }
+    }
+    return { studios, failures, count: stories.length };
+  });
+  assert.deepEqual(results.failures, []);
+  assert(results.studios.length > 0);
+  return results;
+}
+
+async function checkGuides(page) {
+  await page.goto(new URL("guides/", base).href);
+  await page.waitForSelector('main a[href*="?read="]');
+  const guides = await page.locator('main a[href*="?read="]').evaluateAll(links => links.map(a => a.href));
+  for (const url of new Set(guides)) {
+    await page.goto(url);
+    await page.waitForSelector(".guide-content h1");
+    assert.equal(await page.locator(".guide-content .badge-open").count(), 0, url + " unclosed code block");
+    if (url.includes("read=industrial-components")) {
+      await page.waitForSelector("#try-it-locally");
+    }
+  }
+}
+
+async function checkWorkspace(page) {
+  await page.waitForFunction(() => window.__bloodmagic?.snapshot && window.__bloodmagic.snapshot().ready !== false
+    && document.querySelector("#btn-run")?.textContent.trim());
+  const state = () => page.evaluate(() => {
+    const { running, frame } = window.__bloodmagic.snapshot();
+    return { running, frame };
+  });
+  const start = await state();
+  assert.equal(start.running, false, "Should start paused with reduced motion");
+  if (await page.locator("#btn-step").count()) {
+    await page.click("#btn-step");
+    assert.deepEqual(await state(), { running: false, frame: start.frame + 1 });
+  }
+  await page.click("#btn-reset");
+  await page.locator('.tabs [role="tab"]').first().press("ArrowRight");
+  await page.waitForSelector('.tabs [role="tab"]:nth-child(2)[aria-selected="true"]');
+  assert.equal((await state()).running, false, "Reset or tab selection resumed motion");
+}
+
+async function main() {
+  const browser = await chromium.launch({ channel: "chrome" });
+  try {
+    const page = await browser.newPage({ reducedMotion: "reduce", viewport: { width: 1440, height: 900 } });
+    const errors = [];
+    page.setDefaultTimeout(15000);
+    page.on("pageerror", e => errors.push(page.url() + " " + e.message));
+    page.on("response", r => { if (r.status() >= 400) errors.push(r.status() + " " + r.url()); });
+    await page.goto(base.href);
+    await page.waitForSelector(".showcase-card");
+    const cards = await page.locator(".showcase-card").count();
+    await page.goto(new URL("api/", base).href);
+    await page.fill("#q", "bm_nodegraph create_styled");
+    await page.locator(".symbol-link").filter({ hasText: "bm_nodegraph" }).first().click();
+    await page.waitForSelector(".item:target .source");
+    assert.match(page.url(), /bm_nodegraph\.html#.*create-styled/);
+    await checkGuides(page);
+    const { studios, count } = await checkCatalog(page);
+    assert.equal(studios.length, cards, "Playground and Storybook studio counts differ");
+    let workspaces = 0;
+    for (const url of new Set(studios)) {
+      try {
+        await page.goto(url);
+        if (await page.locator('script[src$="/workspace.js"]').count()) {
+          await checkWorkspace(page);
+          workspaces++;
+        }
+        await page.setViewportSize({ width: 390, height: 844 });
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Page overflows");
+        await page.setViewportSize({ width: 1440, height: 900 });
+      } catch (error) {
+        throw new Error(url + " " + error.message, { cause: error });
+      }
+    }
+    assert.deepEqual(errors, []);
+    console.log("Checked API search, guides, %d stories, %d studios and playback in %d studios.", count, cards, workspaces);
+  } finally {
+    await browser.close();
+  }
+}
+
+main().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

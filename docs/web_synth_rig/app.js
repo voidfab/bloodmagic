@@ -821,6 +821,8 @@
       $("b-imports").textContent = String(importCount);
       $("b-bytes").textContent = `${(wasmBytes / 1024).toFixed(1)} KB`;
       $("b-exports").textContent = String(exportCount);
+      const mode = StudioUI.initialMode(3);
+      if (mode) api.navigate(mode);
       pauseForReducedMotion();
       window.addEventListener("studio-motion", pauseForReducedMotion);
       syncDom();

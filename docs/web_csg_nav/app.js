@@ -67,7 +67,6 @@
   let W = 960;
   let H = 600;
   let dpr = 1;
-  let lastTs = 0;
   let navRect = { x: 0, y: 0, s: 1 };
 
   function hexHash(h) {
@@ -443,7 +442,7 @@
     ];
     setText("stage-hint", hints[mode] || hints[0]);
     const running = t[TEL.RUN] > 0.5;
-    setText("btn-run", running ? "Pause" : "Resume");
+    setText("btn-run", running ? "Pause" : "Play");
     toggleClass("btn-run", "active", running);
 
     const op = Math.round(t[TEL.CSG_OP]) % 3;
@@ -511,25 +510,7 @@
   }
 
   function resize() {
-    if (!stage || typeof window === "undefined") return;
-    const rect = stage.getBoundingClientRect();
-    dpr = Math.min(2, window.devicePixelRatio || 1);
-    W = Math.max(320, Math.floor(rect.width));
-    H = Math.max(240, Math.floor(rect.height));
-    stage.width = Math.floor(W * dpr);
-    stage.height = Math.floor(H * dpr);
-  }
-
-  function drawBg() {
-    const g = ctx.createLinearGradient(0, 0, 0, H);
-    g.addColorStop(0, "#0b1220");
-    g.addColorStop(1, "#06090f");
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, W, H);
-    ctx.strokeStyle = "rgba(140, 205, 225, 0.05)";
-    ctx.lineWidth = 1;
-    for (let x = 40; x < W; x += 40) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
-    for (let y = 40; y < H; y += 40) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+    ({ W, H, dpr } = StudioWorkspace.resize(stage, ctx));
   }
 
   function projIso(x, y, z, yaw) {
@@ -586,24 +567,24 @@
     const op = Math.round(t[TEL.CSG_OP]) % 3;
     const shp = Math.round(t[TEL.CSG_SHAPE]) % 2;
 
-    drawBoxWire(b[0], b[1], b[2], b[3], b[4], b[5], yaw, "#52b2cf", "rgba(60, 153, 184, 0.08)");
+    drawBoxWire(b[0], b[1], b[2], b[3], b[4], b[5], yaw, "#ff713d", "rgba(60, 153, 184, 0.08)");
     if (shp === 0) {
-      drawBoxWire(b[6], b[7], b[8], b[9], b[10], b[11], yaw, "#d99b52", "rgba(217, 155, 82, 0.09)");
+      drawBoxWire(b[6], b[7], b[8], b[9], b[10], b[11], yaw, "#f6cb73", "rgba(217, 155, 82, 0.09)");
     } else {
-      drawOctWire(b[28], b[29], b[30], b[31], yaw, "#d99b52");
+      drawOctWire(b[28], b[29], b[30], b[31], yaw, "#f6cb73");
     }
     if (b[18] > 0.5) {
-      drawBoxWire(b[12], b[13], b[14], b[15], b[16], b[17], yaw, "#5ec79d", "rgba(94, 199, 157, 0.14)", [5, 4]);
+      drawBoxWire(b[12], b[13], b[14], b[15], b[16], b[17], yaw, "#9bd8b2", "rgba(155, 216, 178, 0.14)", [5, 4]);
     }
     const cp = projIso(b[19], b[20], b[21], yaw);
-    ctx.fillStyle = "#5ec79d";
+    ctx.fillStyle = "#9bd8b2";
     ctx.beginPath(); ctx.arc(cp[0], cp[1], 6, 0, Math.PI * 2); ctx.fill();
-    ctx.strokeStyle = "#e8f1f6"; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.strokeStyle = "#f3f2eb"; ctx.lineWidth = 1.5; ctx.stroke();
 
-    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "#e8f1f6";
+    ctx.font = "400 12px 'JetBrains Mono', monospace";
+    ctx.fillStyle = "#f3f2eb";
     ctx.fillText(`OP: ${CSG_OPS[op]}  |  A=Box (${b[22].toFixed(2)} u³)  B=${CSG_SHAPES[shp]} (${b[23].toFixed(2)} u³)  Result=${b[24].toFixed(3)} u³  Tris=${Math.round(b[25])}`, 18, 28);
-    ctx.fillStyle = "#8ea7b8";
+    ctx.fillStyle = "#9da7aa";
     ctx.fillText(`Centroid: (${b[19].toFixed(3)}, ${b[20].toFixed(3)}, ${b[21].toFixed(3)})`, 18, 48);
   }
 
@@ -624,7 +605,7 @@
         const py = oy + y * cell;
         ctx.fillStyle = blk ? "rgba(217, 108, 123, 0.34)" : "rgba(16, 26, 40, 0.72)";
         ctx.fillRect(px + 1, py + 1, cell - 2, cell - 2);
-        ctx.strokeStyle = blk ? "rgba(217, 108, 123, 0.65)" : "rgba(140, 205, 225, 0.14)";
+        ctx.strokeStyle = blk ? "rgba(217, 108, 123, 0.65)" : "rgba(157, 167, 170, 0.14)";
         ctx.lineWidth = 1;
         ctx.strokeRect(px + 1, py + 1, cell - 2, cell - 2);
       }
@@ -634,7 +615,7 @@
     if (rawLen > 1) {
       const rb = new Float32Array(memory.buffer, wasm.get_nav_raw_ptr(), rawLen * 2);
       ctx.save();
-      ctx.strokeStyle = "rgba(82, 178, 207, 0.58)";
+      ctx.strokeStyle = "rgba(255, 113, 61, 0.58)";
       ctx.lineWidth = 2;
       ctx.setLineDash([5, 4]);
       ctx.beginPath();
@@ -651,7 +632,7 @@
     if (funLen > 1) {
       const fb = new Float32Array(memory.buffer, wasm.get_nav_funnel_ptr(), funLen * 2);
       ctx.save();
-      ctx.strokeStyle = "#5ec79d";
+      ctx.strokeStyle = "#9bd8b2";
       ctx.lineWidth = 3;
       ctx.beginPath();
       for (let i = 0; i < funLen; i++) {
@@ -663,18 +644,18 @@
       for (let i = 0; i < funLen; i++) {
         const px = ox + fb[i * 2] * cell;
         const py = oy + fb[i * 2 + 1] * cell;
-        ctx.fillStyle = i === 0 ? "#52b2cf" : i === funLen - 1 ? "#d99b52" : "#5ec79d";
+        ctx.fillStyle = i === 0 ? "#ff713d" : i === funLen - 1 ? "#f6cb73" : "#9bd8b2";
         ctx.beginPath(); ctx.arc(px, py, i === 0 || i === funLen - 1 ? 7 : 4.2, 0, Math.PI * 2); ctx.fill();
       }
       ctx.restore();
     } else {
-      ctx.fillStyle = "#d96c7b";
-      ctx.font = "bold 14px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = "#ff8176";
+      ctx.font = "400 14px 'JetBrains Mono', monospace";
       ctx.fillText("PATH BLOCKED — click an obstacle cell to reopen corridor", ox, oy - 12);
     }
 
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "#8ea7b8";
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
+    ctx.fillStyle = "#9da7aa";
     ctx.fillText(`Cyan dashed = A* (${t[TEL.NAV_RAW_DIST].toFixed(2)} u)  ·  Mint solid = Simple Stupid Funnel (${t[TEL.NAV_FUN_DIST].toFixed(2)} u)`, 18, 24);
   }
 
@@ -700,7 +681,7 @@
 
     if (n > 1) {
       ctx.save();
-      ctx.strokeStyle = "#52b2cf";
+      ctx.strokeStyle = "#ff713d";
       ctx.lineWidth = 2.4;
       ctx.fillStyle = "rgba(60, 153, 184, 0.14)";
       ctx.beginPath();
@@ -711,7 +692,7 @@
       }
       ctx.fill();
       ctx.stroke();
-      ctx.fillStyle = "#5ec79d";
+      ctx.fillStyle = "#9bd8b2";
       for (let i = 0; i < n; i++) {
         const px = cx + pts[i * 2] * scale;
         const py = cy + pts[i * 2 + 1] * scale;
@@ -719,8 +700,8 @@
       }
       ctx.restore();
     }
-    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "#e8f1f6";
+    ctx.font = "400 12px 'JetBrains Mono', monospace";
+    ctx.fillStyle = "#f3f2eb";
     ctx.fillText(`Preset: ${SVG_NAMES[Math.round(t[TEL.SVG_PRESET]) % 4]}  |  tol=${t[TEL.SVG_TOL].toFixed(3)}  verts=${n}  perim=${t[TEL.SVG_PERIM].toFixed(3)}`, 18, 28);
   }
 
@@ -743,7 +724,7 @@
       ctx.fillRect(x, y, swW * 0.5, swH);
       ctx.fillStyle = rgbCss(dst[o], dst[o + 1], dst[o + 2]);
       ctx.fillRect(x + swW * 0.5, y, swW * 0.5, swH);
-      ctx.strokeStyle = "rgba(140, 205, 225, 0.25)";
+      ctx.strokeStyle = "rgba(157, 167, 170, 0.25)";
       ctx.strokeRect(x, y, swW, swH);
     }
 
@@ -752,22 +733,22 @@
     const pw = W - px - 24;
     ctx.fillStyle = "rgba(13, 19, 30, 0.85)";
     ctx.fillRect(px, 62, pw, 148);
-    ctx.strokeStyle = "rgba(140, 205, 225, 0.22)";
+    ctx.strokeStyle = "rgba(157, 167, 170, 0.22)";
     ctx.strokeRect(px, 62, pw, 148);
     ctx.fillStyle = rgbCss(t[TEL.PROBE_R], t[TEL.PROBE_G], t[TEL.PROBE_B]);
     ctx.fillRect(px + 14, 86, pw * 0.43, 86);
     ctx.fillStyle = rgbCss(t[TEL.OUT_R], t[TEL.OUT_G], t[TEL.OUT_B]);
     ctx.fillRect(px + pw * 0.50 + 2, 86, pw * 0.43, 86);
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "#e8f1f6";
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
+    ctx.fillStyle = "#f3f2eb";
     ctx.fillText("LIVE PROBE (IN -> GRADED)", px + 14, 79);
-    ctx.fillStyle = "#8ea7b8";
+    ctx.fillStyle = "#9da7aa";
     ctx.fillText(`in (${t[TEL.PROBE_R].toFixed(2)}, ${t[TEL.PROBE_G].toFixed(2)}, ${t[TEL.PROBE_B].toFixed(2)}) -> (${t[TEL.OUT_R].toFixed(2)}, ${t[TEL.OUT_G].toFixed(2)}, ${t[TEL.OUT_B].toFixed(2)})`, px + 14, 194);
 
     // 4x4 LUT cube slice (blue = 0.67)
     const sliceY = 236;
     const cell = Math.min(pw / 4.4, (H - sliceY - 56) / 4);
-    ctx.fillStyle = "#e8f1f6";
+    ctx.fillStyle = "#f3f2eb";
     ctx.fillText("3D LUT 4×4 SLICE (B=0.67)", px + 2, sliceY - 8);
     for (let ig = 0; ig < 4; ig++) {
       for (let ir = 0; ir < 4; ir++) {
@@ -777,24 +758,24 @@
       }
     }
 
-    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "#e8f1f6";
+    ctx.font = "400 12px 'JetBrains Mono', monospace";
+    ctx.fillStyle = "#f3f2eb";
     ctx.fillText(`LUT: ${LUT_NAMES[Math.round(t[TEL.LUT_PRESET]) % 4]}  |  CDL slope=${t[TEL.CDL_SLOPE].toFixed(2)} off=${t[TEL.CDL_OFFSET].toFixed(2)} pow=${t[TEL.CDL_POWER].toFixed(2)} sat=${t[TEL.CDL_SAT].toFixed(2)}`, 22, 30);
-    ctx.fillStyle = "#8ea7b8";
+    ctx.fillStyle = "#9da7aa";
     ctx.fillText("Left half = Source RGB   ·   Right half = Graded RGB", 22, 48);
   }
 
   function render() {
     if (!ctx || !wasm) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    drawBg();
+    StudioWorkspace.grid(ctx, W, H);
     const mode = wasm.get_mode();
     if (mode === 0) drawCsg();
     else if (mode === 1) drawNav();
     else if (mode === 2) drawSvg();
     else drawLut();
 
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
     ctx.fillStyle = "rgba(142, 167, 184, 0.80)";
     ctx.fillText(`mode=${MODES[mode]}  hash=${hexHash(wasm.get_hash())}`, 14, H - 12);
   }
@@ -829,8 +810,8 @@
     stage.addEventListener("pointerdown", (e) => {
       if (!wasm || wasm.get_mode() !== 1) return;
       const r = stage.getBoundingClientRect();
-      const x = e.clientX - r.left;
-      const y = e.clientY - r.top;
+      const x = (e.clientX - r.left) * W / r.width;
+      const y = (e.clientY - r.top) * H / r.height;
       const gx = Math.floor((x - navRect.x) / navRect.s);
       const gy = Math.floor((y - navRect.y) / navRect.s);
       if (gx >= 0 && gx < NW && gy >= 0 && gy < NH) {
@@ -839,18 +820,8 @@
     });
   }
 
-  function frame(ts) {
-    const dt = lastTs ? Math.min(0.04, Math.max(0.004, (ts - lastTs) / 1000)) : 1 / 60;
-    lastTs = ts;
-    if (wasm) {
-      wasm.step_studio(dt);
-      render();
-      if ((Math.round(tel()[TEL.FRAME]) % 16) === 0) syncDom();
-    }
-    requestAnimationFrame(frame);
-  }
-
   async function boot() {
+    await StudioUI.loadFonts();
     resize();
     bindEvents();
     try {
@@ -861,10 +832,9 @@
       setText("b-imports", String(importCount));
       setText("b-bytes", `${(wasmBytes / 1024).toFixed(1)} KB`);
       setText("b-exports", String(exportCount));
-      syncDom();
       const out = $("mcp-out");
       if (out) out.textContent = JSON.stringify({ ready: true, protocolVersion: "2024-11-05", tools: TOOLS.map((x) => x.name) }, null, 2);
-      requestAnimationFrame(frame);
+      StudioWorkspace.start({ wasm, running: () => tel()[TEL.RUN] > .5, render, syncDom });
     } catch (err) {
       const el = $("err");
       if (el) {

@@ -87,7 +87,6 @@
   let W = 960;
   let H = 600;
   let dpr = 1;
-  let lastTs = 0;
   let audioCtx = null;
   let audioOn = false;
   let lastPlayedOnCount = 0;
@@ -400,7 +399,7 @@
         return { ok: true, status: "OK", mode: m, modeName: MODES[m], hash: hexHash(wasm.get_hash()) };
       }
       if (a === "toggle_run") { wasm.set_running(tel()[TEL.RUN] > 0.5 ? 0 : 1); syncDom(); return { ok: true, status: "OK", running: tel()[TEL.RUN] > 0.5 }; }
-      if (a === "step") { wasm.step_studio(Number.isFinite(Number(payload)) ? Number(payload) : 0.04); syncDom(); return { ok: true, status: "OK", hash: hexHash(wasm.get_hash()) }; }
+      if (a === "step") { StudioWorkspace.step(wasm, tel()[TEL.RUN] > .5, Number.isFinite(Number(payload)) ? Number(payload) : 0.04); syncDom(); return { ok: true, status: "OK", hash: hexHash(wasm.get_hash()) }; }
       if (a === "reset") { wasm.init_studio(42); lastPlayedOnCount = 0; syncDom(); return { ok: true, status: "OK", hash: hexHash(wasm.get_hash()) }; }
       if (a === "doc_toggle_check") { const ch = wasm.doc_toggle_check(Number(payload) | 0); syncDom(); return { ok: true, status: "OK", checked: ch, hash: hexHash(wasm.get_hash()) }; }
       if (a === "doc_toggle_mark") {
@@ -459,13 +458,7 @@
   }
 
   function resize() {
-    if (!stage || typeof window === "undefined") return;
-    const r = stage.getBoundingClientRect();
-    W = Math.max(320, Math.round(r.width));
-    H = Math.max(240, Math.round(r.height));
-    dpr = Math.min(2, window.devicePixelRatio || 1);
-    stage.width = Math.round(W * dpr);
-    stage.height = Math.round(H * dpr);
+    ({ W, H, dpr } = StudioWorkspace.resize(stage, ctx));
   }
 
   function buildStepPads() {
@@ -488,7 +481,7 @@
     setText("b-hash", hexHash(wasm.get_hash()));
     setText("ctl-title", MODE_TITLES[mode]);
     setText("ctl-sub", `mode=${MODES[mode]}`);
-    setText("btn-run", t[TEL.RUN] > 0.5 ? "Pause" : "Run");
+    setText("btn-run", t[TEL.RUN] > 0.5 ? "Pause" : "Play");
     for (let i = 0; i < 4; i++) {
       toggleClass(`mode-${i}`, "active", i === mode);
       toggleClass(`grp-${i}`, "hidden", i !== mode);
@@ -562,17 +555,6 @@
   const MONO_SM = '10px "JetBrains Mono", ui-monospace, monospace';
   const MONO_XS = '9.5px "JetBrains Mono", ui-monospace, monospace';
   const DISPLAY = '600 13px "IBM Plex Sans Condensed", "Arial Narrow", sans-serif';
-
-  function drawBg() {
-    ctx.fillStyle = C.bed;
-    ctx.fillRect(0, 0, W, H);
-    ctx.strokeStyle = "#121518";
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (let x = 32; x < W; x += 32) { ctx.moveTo(x + 0.5, 0); ctx.lineTo(x + 0.5, H); }
-    for (let y = 32; y < H; y += 32) { ctx.moveTo(0, y + 0.5); ctx.lineTo(W, y + 0.5); }
-    ctx.stroke();
-  }
 
   function drawShadow() {
     const sh = readShadow();
@@ -836,7 +818,7 @@
   function render() {
     if (!ctx || !wasm) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    drawBg();
+    StudioWorkspace.grid(ctx, W, H);
     const mode = wasm.get_mode();
     if (mode === 0) drawShadow();
     else if (mode === 1) drawEmblem();
@@ -888,7 +870,7 @@
     stage.addEventListener("click", (e) => {
       if (!wasm || wasm.get_mode() !== 3) return;
       const r = stage.getBoundingClientRect();
-      const x = e.clientX - r.left, y = e.clientY - r.top;
+      const x = (e.clientX - r.left) * W / r.width, y = (e.clientY - r.top) * H / r.height;
       if (y >= 100 && y <= 200 && x >= 36 && x <= W - 36) {
         const idx = Math.floor(((x - 36) / (W - 72)) * 16);
         if (idx >= 0 && idx < 16) api.dispatch("seq_toggle_step", idx);
@@ -900,24 +882,17 @@
     $("mcp-list").addEventListener("click", () => api.callMcp({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }));
   }
 
-  function frame(ts) {
-    const dt = lastTs ? Math.min(0.04, Math.max(0.004, (ts - lastTs) / 1000)) : 1 / 60;
-    lastTs = ts;
-    if (wasm) {
-      wasm.step_studio(dt);
-      const t = tel();
-      const onCnt = Math.round(t[TEL.SEQ_ON_CNT]);
-      if (audioOn && wasm.get_mode() === 3 && onCnt > lastPlayedOnCount) {
-        playNote(t[TEL.SEQ_LAST_HZ], t[TEL.SEQ_LAST_VEL], (15 / Math.max(60, t[TEL.SEQ_BPM])) * (t[TEL.SEQ_GATE] / 100));
-      }
-      lastPlayedOnCount = onCnt;
-      render();
-      if ((Math.round(t[TEL.FRAME]) % 8) === 0) syncDom();
+  function playPendingNote() {
+    const t = tel();
+    const onCnt = Math.round(t[TEL.SEQ_ON_CNT]);
+    if (audioOn && wasm.get_mode() === 3 && onCnt > lastPlayedOnCount) {
+      playNote(t[TEL.SEQ_LAST_HZ], t[TEL.SEQ_LAST_VEL], (15 / Math.max(60, t[TEL.SEQ_BPM])) * (t[TEL.SEQ_GATE] / 100));
     }
-    requestAnimationFrame(frame);
+    lastPlayedOnCount = onCnt;
   }
 
   async function boot() {
+    await StudioUI.loadFonts();
     resize();
     bindEvents();
     try {
@@ -928,10 +903,9 @@
       setText("b-imports", String(importCount));
       setText("b-bytes", `${(wasmBytes / 1024).toFixed(1)} KB`);
       setText("b-exports", String(exportCount));
-      syncDom();
       const out = $("mcp-out");
       if (out) out.textContent = JSON.stringify({ ready: true, protocolVersion: "2024-11-05", tools: TOOLS.map((x) => x.name) }, null, 2);
-      requestAnimationFrame(frame);
+      StudioWorkspace.start({ wasm, running: () => tel()[TEL.RUN] > .5, render, syncDom, beforeRender: playPendingNote });
     } catch (err) {
       const el = $("err");
       if (el) { el.style.display = "block"; el.textContent = `WASM boot failed: ${err && err.message ? err.message : String(err)}`; }

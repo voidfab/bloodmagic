@@ -166,23 +166,46 @@ Square ends and miter joins are the default. The miter limit is 2.5. Chamfered s
 
 ## Inspect a component
 
-Open the [node graph](../storybook/?story=bm_nodegraph), [type specimen](../storybook/?story=bm_text_gpu), [motion controls](../storybook/?story=bm_ui_draw) or [window layouts](../storybook/?story=bm_wm). Preview runs an interactive browser example. Blood API shows the source for the current settings. Where available, Live studio opens the matching Blood WASM app.
+Open the [node graph](../storybook/?story=bm_nodegraph), [type specimen](../storybook/?story=bm_text_gpu), [motion controls](../storybook/?story=bm_ui_draw) or [window layouts](../storybook/?story=bm_wm). The first tab names what it shows. **Design preview** displays the component or an interactive specimen. **Code preview** shows a Blood snippet. **Integration** includes the setup for the current theme and edge settings.
 
-[Visual diff](../storybook/?story=bm_ui_draw&view=diff) compares the same 256 × 160 Signal Probe panel across six themes and three edge profiles. Blood draws the reference images with `bm_ui_draw` geometry and `bm_font` glyphs. Select the corner view for 4× magnification. The tolerance applies to individual color channels. The area limit applies to the percentage of pixels that exceed that tolerance. Changing the zoom leaves the result unchanged.
+**Live studio** always appears. A dedicated studio runs in the tab. A [shared studio](../storybook/?story=bm_map_galaxy&view=studio) links to the relevant mode. A [native example](../storybook/?story=bm_cabi&view=studio) or [library component](../storybook/?story=bm_plugin&view=studio) explains what it needs to run. Use **All studios** to browse the full gallery.
 
-From the repository root, check that the static catalog, SVG sheet and reference images match the Blood sources.
+Open [API reference](../api/) to filter packages or search declarations. Enter two or more characters to include symbol results. On a package page, filter by declaration kind, copy a signature or follow its line number to the implementation. Press `/` to focus the search field and `Escape` to clear it.
+
+[Compare panels](../storybook/?story=bm_ui_draw&view=diff) compares the same 256 × 160 Signal Probe panel across six themes and three edge profiles. Blood draws the reference images with `bm_ui_draw` geometry and `bm_font` glyphs. Select the corner view for 4× magnification. The tolerance applies to individual color channels. The area limit applies to the percentage of pixels that exceed that tolerance. Changing the zoom leaves the result unchanged.
+
+## Check the hosted docs
+
+Run the generators from the repository root. The catalog check covers the story data, icons and reference images. The API check compares the generated pages and search index against the current library sources. The Python check follows local links, checks studio registrations and verifies declaration anchors and source line numbers. It needs only the Python standard library.
 
 ```sh
 out="$(mktemp -d)"
 blood build bm_storybook_codegen.main --dev -o "$out/catalog"
 "$out/catalog" --check
+blood build bm_docgen_cli.main --dev -o "$out/reference"
+"$out/reference" --check
+python3 scripts/check_docs.py
 ```
 
-Run `"$out/catalog"` without arguments to regenerate `catalog.js`, `icons.svg` and `panels.rgba.gz` in `docs/storybook/`.
+Run either generator without `--check` to refresh its output. Keep the shared styles in `docs/api.css`, browser behavior in `docs/api.js` and page markup in `tools/bm_docgen_cli/src/reference.blood`. The generator replaces files in `docs/api/`.
+
+For an optional browser check, serve `docs/` on port 8080 and run these commands in another shell with Node.js and Chrome installed. The temporary Playwright install stays outside the repo.
+
+```sh
+out="$(mktemp -d)"
+npm install --prefix "$out" playwright-core
+NODE_PATH="$out/node_modules" node scripts/check_docs_browser.cjs http://localhost:8080/
+```
+
+The same script accepts `https://voidfab.github.io/bloodmagic/`. It checks symbol search, preview labels, missing studio explanations, phone layouts and single-frame stepping with reduced motion.
+
+For a new multi-mode studio, use the table of modes in `docs/web_terrain_audio/index.html` as a starting point. Load `components.css`, `workspace.css` and `solver.css` in that order. Load `studio.js` and `workspace.js` before the app. After WebAssembly initialization, call `StudioWorkspace.start` with the exports, a playback predicate, a render function and a control update function. It handles keyboard navigation, reduced motion, slider fills and the initial zero-based `?mode=` parameter.
+
+Register the studio in the Playground and Storybook galleries. For a package demonstrated by another studio, add its slug, mode number and visible mode name in `docs/storybook/availability.js`. Describe a native requirement only when the example actually depends on it. Cards list their modules until a custom diagram is added in `docs/previews.js`.
 
 ## Try it locally
 
-All 29 native studios below accept `--edges square`, `--edges chamfered` or `--edges rounded`. Add `--reduced-motion` to skip decorative motion. Direct input, state changes and signal data remain available. Effects Studio lets you toggle motion with `M`.
+The native studios below accept `--edges square`, `--edges chamfered` or `--edges rounded`. Add `--reduced-motion` to skip decorative motion. Direct input, state changes and signal data remain available. Effects Studio lets you toggle motion with `M`.
 
 | Capture option | Native examples |
 | --- | --- |
@@ -190,6 +213,9 @@ All 29 native studios below accept `--edges square`, `--edges chamfered` or `--e
 | `--screenshot FILE` with a native overlay | `aetherium_os`, `avatar_studio`, `hyperfluid_console`, `nexus_desktop`, `photonic_fluid_os`, `prism_studio` |
 | `--capture-frames DIR` | `chrome_workbench`, `nodegraph_studio`, `patch_bay` |
 | `--proof-dir DIR` | `fluid_sdf_studio`, `magic_page`, `map_atlas_studio`, `materials_vfx_studio`, `pathtrace_studio`, `synth_rig_studio` |
+| `--proof DIR` | `physics_motion_studio`, `avatar_voxel_studio`, `ocean_vol_studio`, `terrain_audio_studio`, `csg_nav_studio`, `atmos_cmd_studio`, `cine_lod_studio`, `strand_hsm_studio`, `shadow_midi_studio`, `probe_graph_studio`, `fluid_sheet_studio`, `sigint_feed_studio`, `audio_pro_studio`, `voice_vqe_lab`, `motion_comp_studio`, `cad_nurbs_studio` |
+
+For the examples with `--proof DIR`, `--export-mp4 FILE` records the four views. The reduced-motion flag removes tab travel and fades while retaining the simulation and audio.
 
 The six native overlays start paused with `--reduced-motion`. Press Space to resume the scene. Use `--glass` to restore the translucent styling. A screenshot includes the controls. The existing video exporters for Avatar, Aetherium, Hyperfluid and Photonic Fluid capture the scene alone.
 

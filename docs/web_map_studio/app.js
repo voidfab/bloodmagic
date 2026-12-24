@@ -72,7 +72,7 @@
   let exportCount = 0;
 
   const state = {
-    mode: 0,
+    mode: StudioUI.initialMode(5),
     seed: 1337,
     sunAz: 315,
     sunEl: 42,

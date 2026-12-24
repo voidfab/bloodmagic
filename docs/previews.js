@@ -1,6 +1,6 @@
 // Lightweight gallery diagrams. These use the active playground theme.
 // Real modules are loaded on demand in each card's iframe.
-export function drawDiagram(ctx, id, width, height, c, t) {
+export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
   const {bg, surface, text, muted, border, accent, accent2} = c;
   const dark = StudioUI.rgb(bg)[0] < .5;
   const ok = dark ? StudioUI.palette.ok : "#206647";
@@ -390,6 +390,187 @@ export function drawDiagram(ctx, id, width, height, c, t) {
       const life = (i*.013+t*.27)%1;
       const angle = life*4+i*2.399;
       rect(200+life*172*Math.cos(angle),86+life*78*Math.sin(angle),2,2,colors[i%5]);
+    }
+  } else if (id === "shadow_midi") {
+    pane(10, 8, 380, 158, "MIDI SEQUENCER");
+    const step = Math.floor(t * 4) % 16;
+    const sequence = [3,1,2,4,2,1,0,2,5,4,1,0,3,4,2,4];
+    label("16 STEPS", 313, 23, muted);
+    for (let i=0; i<16; i++) {
+      const x = 22 + i*22.4;
+      if (i === step) rect(x-1, 42, 21, 115, accent+"35");
+      for (let lane=0; lane<6; lane++) {
+        const hit = sequence[i] === lane;
+        rect(x, 46+lane*14, 19, 11, hit ? (step===i ? accent : text) : border+"8a");
+      }
+      const v = 5 + 16*Math.abs(Math.sin(i*.78+.52));
+      rect(x, 154-v, 19, v, i===step ? accent : i%4 ? muted : accent2);
+    }
+  } else if (id === "probe_graph") {
+    grid();
+    const cx = 178 + Math.sin(.83*t)*62, cy = 82 + Math.cos(t)*42;
+    for (let j=0; j<5; j++) for (let i=0; i<8; i++) {
+      const x = 18+i*36, y = 19+j*34;
+      const weight = Math.max(0, 1-Math.hypot(x-cx, y-cy)/154);
+      if (i<7) path([[x,y],[x+36,y]],border);
+      if (j<4) path([[x,y],[x,y+34]],border);
+      ctx.beginPath();
+      ctx.arc(x,y,2+8*weight,0,TAU);
+      ctx.fillStyle = weight>.7 ? accent : weight>.3 ? text : muted;
+      ctx.fill();
+    }
+    pane(294, 9, 98, 156, "SH / L2");
+    for (let i=0; i<9; i++) {
+      rect(306, 48+i*12, 73, 4, border);
+      rect(306, 48+i*12, 36+30*Math.cos(t*.8+i*2.4), 4, i===0 ? accent : accent2);
+    }
+  } else if (id === "fluid_sheet") {
+    panel(8, 8, 156, 156);
+    for (let j=0; j<16; j++) for (let i=0; i<16; i++) {
+      const y = j/16, x = i-7.5-2.1*Math.sin(5*y-t*1.4)*(1-y);
+      const density = Math.exp(-x*x/(6+12*(1-y)))*(.56+.43*y);
+      rect(15+i*9, 15+j*9, 8, 8, border+"66");
+      ctx.globalAlpha = density;
+      rect(15+i*9, 15+j*9, 8, 8, density>.79 ? text : accent);
+      ctx.globalAlpha = 1;
+    }
+    pane(179, 8, 212, 156, "SHEET / FORMULAS");
+    for (let row=0; row<4; row++) {
+      const y = 44+row*29, a = 41+row*16+Math.round(4*Math.sin(t+row)), b = 24-row*3;
+      for (const [col,v] of [a,b,a+b].entries()) {
+        const x = 190+col*65;
+        panel(x, y, 60, 24, bg, row===1 && col===2 ? accent : border);
+        label(String(v), x+10, y+12, col===2 ? accent : text);
+      }
+    }
+  } else if (id === "cad_nurbs") {
+    grid();
+    const project = (u,v) => {
+      const z = 56*(u*u-v*v) + 9*Math.cos(t+u*2.4)*Math.cos(v*1.8);
+      return [132+73*u-46*v, 88+24*u+24*v-.78*z];
+    };
+    for (let i=0; i<=12; i++) {
+      const u = i/6-1, rows = [], cols = [];
+      for (let j=0; j<=24; j++) {
+        const v = j/12-1;
+        rows.push(project(u,v));
+        cols.push(project(v,u));
+      }
+      path(rows, i===6 ? accent : muted);
+      path(cols, i===6 ? accent : accent2);
+    }
+    for (let i=0; i<=3; i++) for (let j=0; j<=3; j++) {
+      const [x,y] = project(i*2/3-1,j*2/3-1);
+      rect(x-2,y-2,4,4,text);
+    }
+    pane(267, 10, 126, 154, "CONSTRAINTS");
+    path([[286,112],[286,66],[350,66],[374,112],[286,112]],text,1.4);
+    path([[286,103],[295,103],[295,112]],ok);
+    for (const x of [286,374]) rect(x,120,1,24,muted);
+    path([[286,132],[374,132]],muted);
+    rect(311,124,38,16,surface);
+    label("88.0",317,132,accent);
+    for (const [x,y] of [[286,112],[286,66],[350,66],[374,112]]) rect(x-2,y-2,5,5,accent);
+  } else if (id === "motion_comp") {
+    grid();
+    node(5, 17, "KEY", accent, .2);
+    node(5, 100, "PLATE", accent2, 2);
+    pane(133, 17, 136, 140, "COMPOSITE");
+    const phase = .5 + .5*Math.sin(t*1.2);
+    for (let j=0; j<8; j++) for (let i=0; i<10; i++) {
+      rect(141+i*12,55+j*11,12,11,(i+j)%2 ? border : bg);
+    }
+    rect(154, 79, 63, 50, accent2);
+    ctx.globalAlpha = .55 + .45*phase;
+    rect(178+17*phase, 63, 50, 50, accent);
+    ctx.globalAlpha = 1;
+    label("Aa", 160, 106, bg, 34);
+    pane(295, 17, 100, 140, "WAVEFORM");
+    for (let k=0; k<5; k++) rect(303, 57+k*21, 84, 1, border);
+    for (let i=0; i<3; i++) {
+      const trace = [];
+      for (let j=0; j<84; j++) {
+        const signal = .43*Math.sin(.16*j+t+.2*i) + .18*Math.cos(.46*j-t+i);
+        const gain = j>26+12*phase && j<61+12*phase ? 1 : .36;
+        trace.push([303+j, 103 + 54*signal*gain + 5*(i-1)]);
+      }
+      path(trace, [accent,ok,accent2][i]);
+    }
+    patch(107,46,133,75,accent);
+    patch(107,129,133,119,accent2);
+    patch(269,97,295,97,muted);
+  } else if (id === "voice_vqe") {
+    pane(8, 8, 240, 158, "MEL SPECTRUM");
+    for (let x=0; x<46; x++) for (let y=0; y<15; y++) {
+      const sample = x*.17+t;
+      const f = y + 2*Math.sin(sample) + .53*Math.sin(6*sample);
+      const band = Math.max(0, Math.cos(f*1.4))**4;
+      const strength = (.09+.88*band)*(.5+.5*Math.cos(sample*2))+.034*y;
+      ctx.globalAlpha = Math.min(strength,1);
+      rect(14+x*5, 44+y*7.5, 4, 6.5, strength>.87 ? text : accent);
+    }
+    ctx.globalAlpha = 1;
+    pane(258, 8, 132, 158, "MIC ARRAY");
+    const theta = -.7+.6*Math.sin(.9*t);
+    for (let r=15; r<=45; r+=15) {
+      ctx.beginPath();
+      ctx.arc(324, 101, r, 0, TAU);
+      ctx.strokeStyle = border;
+      ctx.stroke();
+    }
+    for (let i=0; i<8; i++) {
+      const a = i*TAU/8;
+      rect(321+45*Math.cos(a), 98+45*Math.sin(a), 6, 6, muted);
+    }
+    path([[324,101],[324+52*Math.cos(theta),101+52*Math.sin(theta)]],accent,2);
+    rect(321,98,6,6,text);
+  } else if (id === "audio_pro") {
+    pane(8, 8, 278, 158, "STEREO INPUT");
+    const x = 18 + 256 * ((.32+t*.13)%1);
+    for (let ch=0; ch<2; ch++) {
+      const y = 68 + 57*ch;
+      rect(18, y, 256, 1, border);
+      for (let i=0; i<128; i++) {
+        const envelope = .5+.31*Math.sin(i*.15+ch)+.19*Math.sin(i*.49);
+        const peak = 2+23*envelope*Math.abs(Math.cos(i*27.26+ch*.67));
+        rect(18+2*i, y-peak, 1, peak*2, 18+2*i<x ? accent : muted);
+      }
+    }
+    rect(x, 39, 1, 121, text);
+    pane(296, 8, 96, 158, "LUFS");
+    for (let i=0; i<14; i++) {
+      const level = Math.round(9+2*Math.sin(1.7*t+i*.23));
+      for (let k=0; k<2; k++) {
+        rect(310+k*36, 143-i*7.5, 31, 5, i<level+k ? (i<9 ? ok : accent) : border);
+      }
+    }
+    label("L", 322, 156, muted, 10);
+    label("R", 358, 156, muted, 10);
+  } else if (id === "sigint_feed") {
+    const bars = [text, "#d6b856", "#58aec3", "#5e997b", "#98639c", "#b35244", "#455f9d"];
+    panel(8, 8, 239, 158, surface, accent);
+    for (const [i,ink] of bars.entries()) rect(15+i*32, 15, 32, 105, ink);
+    for (let i=0; i<7; i++) rect(15+i*32, 120, 32, 13, i%2 ? bg : bars[6-i]);
+    rect(17, 145, 6, 6, accent);
+    label("PROGRAM   01", 33, 148);
+    for (let j=0; j<3; j++) {
+      const y = 8+j*54;
+      panel(258, y, 134, 50);
+      label(["RSSI","TEMP","LINK"][j], 267, y+25, muted);
+      const points = Array.from({length:36}, (_,i) => [311+i*2, y+25+8*Math.sin(i*.52+t*2+j)+4*Math.cos(i*.87-t*4)]);
+      path(points, [ok, accent2, text][j], 1.4);
+    }
+  } else {
+    // Newly registered studios can describe their modules before a custom
+    // diagram is drawn. Only Run here loads the executable.
+    grid();
+    const packages = modules.split(" + ").filter(Boolean).slice(0, 4);
+    const lines = packages.length ? packages : [id];
+    const y = (174 - lines.length*32)/2;
+    for (const [i, name] of lines.entries()) {
+      panel(64, y+i*32, 272, 28);
+      rect(76, y+i*32+11, 6, 6, i ? muted : accent);
+      label(name, 93, y+i*32+14);
     }
   }
   ctx.restore();

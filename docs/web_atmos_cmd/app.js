@@ -10,7 +10,7 @@
   const SKY_PRESETS = ["Twilight", "Noon", "Dusk", "Night"];
   const SURF_NAMES = ["Curved Arch", "Planar Wall", "Sphere Dome"];
   const DAG_OPS = ["Init", "Sky", "Decal", "Cmd", "Edit", "Fork", "Ckpt"];
-  const LANE_COLORS = ["#52b2cf", "#5ec79d", "#d99b52", "#9e86e8", "#d96c7b", "#6ecde6"];
+  const LANE_COLORS = ["#ff713d", "#9bd8b2", "#f6cb73", "#b7a3da", "#ff8176", "#9ccbdb"];
 
   const PARAM_IDS = {
     sky_preset: 0, preset: 0,
@@ -50,7 +50,6 @@
   let W = 960;
   let H = 600;
   let dpr = 1;
-  let lastTs = 0;
   let dagNodeHits = [];
   let cmdRowHits = [];
   let currentQuery = "";
@@ -582,7 +581,7 @@
     ];
     setText("stage-hint", hints[mode] || hints[0]);
     const running = t[TEL.RUN] > 0.5;
-    setText("btn-run", running ? "Pause" : "Resume");
+    setText("btn-run", running ? "Pause" : "Play");
     toggleClass("btn-run", "active", running);
 
     const sp = Math.round(t[TEL.SKY_PRESET]) % 4;
@@ -642,25 +641,7 @@
   }
 
   function resize() {
-    if (!stage || typeof window === "undefined") return;
-    const rect = stage.getBoundingClientRect();
-    dpr = Math.min(2, window.devicePixelRatio || 1);
-    W = Math.max(320, Math.floor(rect.width));
-    H = Math.max(240, Math.floor(rect.height));
-    stage.width = Math.floor(W * dpr);
-    stage.height = Math.floor(H * dpr);
-  }
-
-  function drawBg() {
-    const g = ctx.createLinearGradient(0, 0, 0, H);
-    g.addColorStop(0, "#0b1220");
-    g.addColorStop(1, "#06090f");
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, W, H);
-    ctx.strokeStyle = "rgba(140, 205, 225, 0.05)";
-    ctx.lineWidth = 1;
-    for (let x = 40; x < W; x += 40) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
-    for (let y = 40; y < H; y += 40) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+    ({ W, H, dpr } = StudioWorkspace.resize(stage, ctx));
   }
 
   function drawSky() {
@@ -699,14 +680,14 @@
     ctx.fillRect(sx, sy, skyW, skyH);
     ctx.restore();
 
-    ctx.strokeStyle = "rgba(140, 205, 225, 0.28)";
+    ctx.strokeStyle = "rgba(157, 167, 170, 0.28)";
     ctx.lineWidth = 1.2;
     ctx.strokeRect(sx, sy, skyW, skyH);
 
     // Horizon ground silhouette line
     ctx.fillStyle = "rgba(7, 10, 16, 0.72)";
     ctx.fillRect(sx, sy + skyH, skyW, 24);
-    ctx.strokeStyle = "#52b2cf";
+    ctx.strokeStyle = "#ff713d";
     ctx.beginPath(); ctx.moveTo(sx, sy + skyH); ctx.lineTo(sx + skyW, sy + skyH); ctx.stroke();
 
     // Right panel: Transmittance & Optical Depth bars
@@ -714,17 +695,17 @@
     const pw = W - px - pad;
     ctx.fillStyle = "rgba(11, 16, 26, 0.86)";
     ctx.fillRect(px, sy, pw, skyH + 24);
-    ctx.strokeStyle = "rgba(140, 205, 225, 0.18)";
+    ctx.strokeStyle = "rgba(157, 167, 170, 0.18)";
     ctx.strokeRect(px, sy, pw, skyH + 24);
 
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "#e8f1f6";
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
+    ctx.fillStyle = "#f3f2eb";
     ctx.fillText("DIRECT TRANSMITTANCE", px + 14, sy + 24);
     const chNames = ["R 680nm", "G 550nm", "B 440nm"];
     const chCols = ["#e87b70", "#65cc9a", "#58b4e3"];
     for (let i = 0; i < 3; i++) {
       const y = sy + 42 + i * 32;
-      ctx.fillStyle = "#8ea7b8";
+      ctx.fillStyle = "#9da7aa";
       ctx.fillText(`${chNames[i]}  ${tr[i].toFixed(3)}`, px + 14, y);
       ctx.fillStyle = "rgba(6, 10, 16, 0.9)";
       ctx.fillRect(px + 14, y + 6, pw - 28, 10);
@@ -732,17 +713,17 @@
       ctx.fillRect(px + 14, y + 6, (pw - 28) * tr[i], 10);
     }
 
-    ctx.fillStyle = "#e8f1f6";
+    ctx.fillStyle = "#f3f2eb";
     ctx.fillText("OPTICAL DEPTH (τ)", px + 14, sy + 162);
     const od = [
-      ["Rayleigh", sky.opticalDepth.rayleigh, "#52b2cf"],
-      ["Mie", sky.opticalDepth.mie, "#d99b52"],
-      ["Ozone", sky.opticalDepth.ozone, "#9e86e8"],
+      ["Rayleigh", sky.opticalDepth.rayleigh, "#ff713d"],
+      ["Mie", sky.opticalDepth.mie, "#f6cb73"],
+      ["Ozone", sky.opticalDepth.ozone, "#b7a3da"],
     ];
     for (let i = 0; i < 3; i++) {
       const y = sy + 182 + i * 32;
       const frac = Math.min(1, od[i][1] / 3.0);
-      ctx.fillStyle = "#8ea7b8";
+      ctx.fillStyle = "#9da7aa";
       ctx.fillText(`${od[i][0].padEnd(8)} ${od[i][1].toFixed(3)}`, px + 14, y);
       ctx.fillStyle = "rgba(6, 10, 16, 0.9)";
       ctx.fillRect(px + 14, y + 6, pw - 28, 10);
@@ -751,12 +732,12 @@
     }
 
     // Altitude band transmittance curve
-    ctx.fillStyle = "#e8f1f6";
+    ctx.fillStyle = "#f3f2eb";
     ctx.fillText("VIEW T(θ) 0°→90°", px + 14, sy + 298);
     const gx = px + 14, gy = sy + 310, gw = pw - 28, gh = Math.max(48, skyH - 304);
     ctx.fillStyle = "rgba(6, 10, 16, 0.85)";
     ctx.fillRect(gx, gy, gw, gh);
-    ctx.strokeStyle = "#5ec79d";
+    ctx.strokeStyle = "#9bd8b2";
     ctx.lineWidth = 2;
     ctx.beginPath();
     for (let i = 0; i < SKY_BANDS; i++) {
@@ -766,8 +747,8 @@
     }
     ctx.stroke();
 
-    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "#e8f1f6";
+    ctx.font = "400 12px 'JetBrains Mono', monospace";
+    ctx.fillStyle = "#f3f2eb";
     ctx.fillText(`Preset: ${SKY_PRESETS[Math.round(t[TEL.SKY_PRESET]) % 4]}  |  elev=${elev.toFixed(1)}°  turb=${t[TEL.SKY_TURB].toFixed(1)}  O₃=${t[TEL.SKY_OZONE].toFixed(2)}  exp=${t[TEL.SKY_EXP].toFixed(2)}`, sx, 30);
   }
 
@@ -787,7 +768,7 @@
     const orbit = 0.42 + Math.sin(t[TEL.TIME] * 0.35) * 0.14;
 
     // Draw target surface wireframe grid
-    ctx.strokeStyle = "rgba(140, 205, 225, 0.22)";
+    ctx.strokeStyle = "rgba(157, 167, 170, 0.22)";
     ctx.lineWidth = 1;
     for (let iy = 0; iy < DECAL_RES; iy++) {
       ctx.beginPath();
@@ -826,7 +807,7 @@
     ].map((c) => proj3d(c[0], c[1], c[2], orbit));
     const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
     ctx.save();
-    ctx.strokeStyle = "#d99b52";
+    ctx.strokeStyle = "#f6cb73";
     ctx.setLineDash([5, 4]);
     ctx.lineWidth = 1.5;
     ctx.beginPath();
@@ -854,10 +835,10 @@
       }
     }
 
-    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "#e8f1f6";
+    ctx.font = "400 12px 'JetBrains Mono', monospace";
+    ctx.fillStyle = "#f3f2eb";
     ctx.fillText(`Surface: ${SURF_NAMES[Math.round(t[TEL.DEC_SURF]) % 3]}  |  hits=${Math.round(t[TEL.DEC_HITS])}/64 (${(t[TEL.DEC_COV] * 100).toFixed(0)}%)  centerUV=(${t[TEL.DEC_CU].toFixed(2)},${t[TEL.DEC_CV].toFixed(2)})  alpha=${t[TEL.DEC_CA].toFixed(3)}`, 18, 28);
-    ctx.fillStyle = "#8ea7b8";
+    ctx.fillStyle = "#9da7aa";
     ctx.fillText(`Amber dashed = 3D OBB projector  ·  UV-tinted discs = hit samples scaled by edge feather × normal fade`, 18, 48);
   }
 
@@ -866,8 +847,8 @@
     cmdRowHits = [];
     const pad = 26;
     const cw = W - pad * 2;
-    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "#e8f1f6";
+    ctx.font = "400 12px 'JetBrains Mono', monospace";
+    ctx.fillStyle = "#f3f2eb";
     ctx.fillText(`LIVE FUZZY PALETTE  |  query="${currentQuery}"  |  matches=${items.length} / ${CMD_COUNT}`, pad, 30);
 
     const topY = 52;
@@ -878,20 +859,20 @@
       const it = items[r];
       const y = topY + r * rowH;
       const isTop = r === 0;
-      ctx.fillStyle = isTop ? "rgba(82, 178, 207, 0.22)" : (r % 2 === 0 ? "rgba(13, 19, 30, 0.72)" : "rgba(10, 15, 24, 0.72)");
+      ctx.fillStyle = isTop ? "rgba(255, 113, 61, 0.22)" : (r % 2 === 0 ? "rgba(13, 19, 30, 0.72)" : "rgba(10, 15, 24, 0.72)");
       ctx.fillRect(pad, y, cw, rowH - 3);
-      ctx.strokeStyle = isTop ? "rgba(82, 178, 207, 0.65)" : "rgba(140, 205, 225, 0.12)";
+      ctx.strokeStyle = isTop ? "rgba(255, 113, 61, 0.65)" : "rgba(157, 167, 170, 0.12)";
       ctx.strokeRect(pad, y, cw, rowH - 3);
 
       // Draw command label highlighting exact matched character positions
       let cx = pad + 14;
       const cy = y + rowH * 0.64;
       const posSet = new Set(it.positions);
-      ctx.font = "bold 12px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "400 12px 'JetBrains Mono', monospace";
       for (let i = 0; i < it.label.length; i++) {
         const ch = it.label[i];
         const hit = posSet.has(i);
-        ctx.fillStyle = hit ? "#5ec79d" : (isTop ? "#eef9fd" : "#a3bac9");
+        ctx.fillStyle = hit ? "#9bd8b2" : (isTop ? "#f3f2eb" : "#c5cbcb");
         ctx.fillText(ch, cx, cy);
         if (hit) {
           ctx.fillRect(cx, cy + 3, 7.2, 1.8);
@@ -900,8 +881,8 @@
       }
 
       // Bonus tags
-      ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-      ctx.fillStyle = "#8ea7b8";
+      ctx.font = "400 10.5px 'JetBrains Mono', monospace";
+      ctx.fillStyle = "#9da7aa";
       ctx.fillText(`b:${it.boundaryHits} c:${it.camelHits} mru:${it.mru}`, pad + 265, cy);
 
       // Score bar
@@ -909,16 +890,16 @@
       const bw = Math.max(80, cw - 475);
       ctx.fillStyle = "rgba(6, 10, 16, 0.85)";
       ctx.fillRect(bx, y + 7, bw, rowH - 17);
-      ctx.fillStyle = isTop ? "#5ec79d" : "#52b2cf";
+      ctx.fillStyle = isTop ? "#9bd8b2" : "#ff713d";
       ctx.fillRect(bx, y + 7, bw * Math.max(0.03, it.score / maxScore), rowH - 17);
 
-      ctx.fillStyle = "#e8f1f6";
+      ctx.fillStyle = "#f3f2eb";
       ctx.fillText(`${it.score}`, bx + bw + 12, cy);
       cmdRowHits.push({ id: it.id, x: pad, y, w: cw, h: rowH - 3 });
     }
     if (!items.length) {
-      ctx.fillStyle = "#d96c7b";
-      ctx.font = "bold 14px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = "#ff8176";
+      ctx.font = "400 14px 'JetBrains Mono', monospace";
       ctx.fillText("No commands match subsequence query.", pad + 18, topY + 42);
     }
   }
@@ -950,7 +931,7 @@
       const pa = coords[a], pb = coords[b];
       const onPath = activeSet.has(a) && activeSet.has(b);
       ctx.save();
-      ctx.strokeStyle = onPath ? "#5ec79d" : LANE_COLORS[dag.nodes[b].lane % LANE_COLORS.length];
+      ctx.strokeStyle = onPath ? "#9bd8b2" : LANE_COLORS[dag.nodes[b].lane % LANE_COLORS.length];
       ctx.globalAlpha = onPath ? 0.95 : 0.48;
       ctx.lineWidth = onPath ? 3.2 : 1.8;
       const mx = (pa[0] + pb[0]) * 0.5;
@@ -969,49 +950,49 @@
       const col = LANE_COLORS[n.lane % LANE_COLORS.length];
       if (isCur) {
         const pulse = 20 + Math.sin(t[TEL.TIME] * 4) * 3;
-        ctx.fillStyle = "rgba(94, 199, 157, 0.22)";
+        ctx.fillStyle = "rgba(155, 216, 178, 0.22)";
         ctx.beginPath(); ctx.arc(x, y, pulse, 0, Math.PI * 2); ctx.fill();
       }
-      ctx.fillStyle = isCur ? "#5ec79d" : (n.checkpoint ? "#1b2838" : "#0e1622");
-      ctx.strokeStyle = isCur ? "#e8f1f6" : col;
+      ctx.fillStyle = isCur ? "#9bd8b2" : (n.checkpoint ? "#1b1e21" : "#0e1012");
+      ctx.strokeStyle = isCur ? "#f3f2eb" : col;
       ctx.lineWidth = n.checkpoint ? 2.8 : 2;
       ctx.beginPath(); ctx.arc(x, y, isCur ? 14 : 11.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
 
       if (n.checkpoint) {
-        ctx.strokeStyle = "#d99b52";
+        ctx.strokeStyle = "#f6cb73";
         ctx.lineWidth = 1.4;
         ctx.beginPath();
         ctx.moveTo(x, y - 18); ctx.lineTo(x + 18, y); ctx.lineTo(x, y + 18); ctx.lineTo(x - 18, y); ctx.closePath();
         ctx.stroke();
       }
-      ctx.font = "bold 11px ui-monospace, SFMono-Regular, Menlo, monospace";
-      ctx.fillStyle = isCur ? "#061018" : "#e8f1f6";
+      ctx.font = "400 11px 'JetBrains Mono', monospace";
+      ctx.fillStyle = isCur ? "#050607" : "#f3f2eb";
       ctx.fillText(String(n.id), x - (n.id >= 10 ? 7 : 3.5), y + 4);
 
-      ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
-      ctx.fillStyle = "#8ea7b8";
+      ctx.font = "400 10px 'JetBrains Mono', monospace";
+      ctx.fillStyle = "#9da7aa";
       ctx.fillText(n.op, x - 11, y + 29);
       dagNodeHits.push({ id: n.id, x, y, r: 19 });
     }
 
-    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "#e8f1f6";
+    ctx.font = "400 12px 'JetBrains Mono', monospace";
+    ctx.fillStyle = "#f3f2eb";
     ctx.fillText(`Branching Undo/Redo DAG  |  nodes=${dag.count}  edges=${dag.edgeCount}  cursor=#${dag.cursor}  branches=${Math.round(t[TEL.DAG_BRANCHES])}`, 18, 28);
-    ctx.fillStyle = "#8ea7b8";
+    ctx.fillStyle = "#9da7aa";
     ctx.fillText(`Mint path = active history  ·  Amber diamond = checkpoint  ·  Click any node to switch branch`, 18, 48);
   }
 
   function render() {
     if (!ctx || !wasm) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    drawBg();
+    StudioWorkspace.grid(ctx, W, H);
     const mode = wasm.get_mode();
     if (mode === 0) drawSky();
     else if (mode === 1) drawDecal();
     else if (mode === 2) drawCmd();
     else drawDag();
 
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
     ctx.fillStyle = "rgba(142, 167, 184, 0.80)";
     ctx.fillText(`mode=${MODES[mode]}  hash=${hexHash(wasm.get_hash())}`, 14, H - 12);
   }
@@ -1053,8 +1034,8 @@
     stage.addEventListener("pointerdown", (e) => {
       if (!wasm) return;
       const r = stage.getBoundingClientRect();
-      const x = e.clientX - r.left;
-      const y = e.clientY - r.top;
+      const x = (e.clientX - r.left) * W / r.width;
+      const y = (e.clientY - r.top) * H / r.height;
       const mode = wasm.get_mode();
       if (mode === 3) {
         for (const h of dagNodeHits) {
@@ -1069,18 +1050,8 @@
     });
   }
 
-  function frame(ts) {
-    const dt = lastTs ? Math.min(0.04, Math.max(0.004, (ts - lastTs) / 1000)) : 1 / 60;
-    lastTs = ts;
-    if (wasm) {
-      wasm.step_studio(dt);
-      render();
-      if ((Math.round(tel()[TEL.FRAME]) % 16) === 0) syncDom();
-    }
-    requestAnimationFrame(frame);
-  }
-
   async function boot() {
+    await StudioUI.loadFonts();
     resize();
     bindEvents();
     try {
@@ -1091,10 +1062,9 @@
       setText("b-imports", String(importCount));
       setText("b-bytes", `${(wasmBytes / 1024).toFixed(1)} KB`);
       setText("b-exports", String(exportCount));
-      syncDom();
       const out = $("mcp-out");
       if (out) out.textContent = JSON.stringify({ ready: true, protocolVersion: "2024-11-05", tools: TOOLS.map((x) => x.name) }, null, 2);
-      requestAnimationFrame(frame);
+      StudioWorkspace.start({ wasm, running: () => tel()[TEL.RUN] > .5, render, syncDom });
     } catch (err) {
       const el = $("err");
       if (el) {

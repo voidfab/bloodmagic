@@ -37,6 +37,12 @@ const StudioUI = (() => {
     return url.href;
   }
 
+  // Shared studio links open a specific tab without changing the default launch.
+  function initialMode(count) {
+    const value = query.get("mode");
+    return /^[0-9]+$/.test(value) && Number(value) < count ? Number(value) : 0;
+  }
+
   function rgb(hex) {
     return [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
   }
@@ -172,7 +178,7 @@ const StudioUI = (() => {
   }
 
   return {
-    palette, chrome, rgb, contrast, catalogURL, loadFonts, panelPath, damped, simulation, plotGrid,
+    palette, chrome, rgb, contrast, initialMode, catalogURL, loadFonts, panelPath, damped, simulation, plotGrid,
     get edges() { return root.dataset.edges; },
     get prefersReducedMotion() { return preference.matches; },
     get reduced() { return root.dataset.reducedMotion === "true"; }

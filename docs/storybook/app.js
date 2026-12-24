@@ -77,50 +77,50 @@
 
   const ALL_STUDIOS = [
     { slug: "web_agent_driver", title: "Agent Driver Studio", pkg: "bm_ui_driver", desc: "AI-native @eN control console, NDJSON protocol, MCP tools and a live component inspector." },
-    { slug: "web_atmos_cmd", title: "Atmos & Cmd Studio", pkg: "bm_sky_atmos", desc: "Dark Aero Rayleigh/Mie sky, 3D OBB decals, fuzzy command palette & branching undo DAG." },
-    { slug: "web_avatar_voxel", title: "Avatar & Voxel GI Studio", pkg: "bm_voxel_gi", desc: "Dark Aero 3D DDA voxel room, gaze/viseme avatar, shader graph sphere & window.__bloodmagic." },
+    { slug: "web_atmos_cmd", title: "Atmos & Cmd Studio", pkg: "bm_sky_atmos", desc: "Rayleigh/Mie sky, 3D OBB decals, fuzzy command palette & branching undo DAG." },
+    { slug: "web_avatar_voxel", title: "Avatar & Voxel GI Studio", pkg: "bm_voxel_gi", desc: "3D DDA voxel room, gaze/viseme avatar, shader graph sphere & window.__bloodmagic." },
     { slug: "web_canvas_pro", title: "Canvas Pro", pkg: "bm_canvas_pro", desc: "Infinite pan/zoom spatial canvas with SIMD frustum culling." },
     { slug: "web_chart_studio", title: "Chart Studio", pkg: "bm_charts", desc: "4-pane EMA splines, OHLCV candles, bars and heatmap." },
-    { slug: "web_cine_lod", title: "Cine & LOD Studio", pkg: "bm_camera_rig", desc: "Dark Aero Catmull-Rom camera rail, LOD hysteresis, OKLCH harmony/CVD & DAG task Gantt." },
+    { slug: "web_cine_lod", title: "Cine & LOD Studio", pkg: "bm_camera_rig", desc: "Catmull-Rom camera rail, LOD hysteresis, OKLCH harmony/CVD & DAG task Gantt." },
     { slug: "web_cinema_studio", title: "Cinema Studio", pkg: "bm_cinema_core", desc: "5-shot PBR/wireframe cinema rig, BeatGrid, SRT, Cornell path tracer & OKLCH audit." },
     { slug: "web_code_canvas", title: "Code Canvas", pkg: "bm_richtext", desc: "100K-line virtualized editor with 11-kind tokenizer." },
     { slug: "web_collab_studio", title: "Collab Studio", pkg: "bm_crdt_text", desc: "Offline-first 2-peer RGA collaborative text & LWW whiteboard." },
-    { slug: "web_csg_nav", title: "CSG & NavMesh Studio", pkg: "bm_csg_solid", desc: "Dark Aero CSG booleans, NavMesh A*+Funnel, SVG flattener & 3D LUT color grading." },
+    { slug: "web_csg_nav", title: "CSG & NavMesh Studio", pkg: "bm_csg_solid", desc: "CSG booleans, NavMesh A*+Funnel, SVG flattener & 3D LUT color grading." },
     { slug: "web_datagrid_studio", title: "DataGrid Studio", pkg: "bm_table", desc: "100K-row sortable, filterable virtualized grid." },
     { slug: "web_devtools_studio", title: "DevTools Studio", pkg: "bm_devtools", desc: "Box-model inspector, WCAG audit and GPU waterfall." },
     { slug: "web_dock_studio", title: "Dock Studio", pkg: "bm_dock", desc: "Binary split-tree docking window manager." },
     { slug: "web_effects_studio", title: "Effects Studio", pkg: "bm_effects", desc: "Interactive service/layer/bundle middleware playground." },
     { slug: "web_fluid_sdf", title: "Fluid + SDF Studio", pkg: "bm_fluid_fx", desc: "2D Navier-Stokes Stable Fluids, CSG 3D SDF raymarcher & 2D CSS-Grid auto-fit/dense/RTL solver." },
     { slug: "web_form_studio", title: "Form Studio", pkg: "bm_forms", desc: "Validated controls, OKLCH picker and tag combobox." },
-    { slug: "web_audio_pro", title: "Audio Pro Studio", pkg: "bm_audio_input", desc: "PostIndustrial multi-res waveform, VAD, FLAC/Sinc/TPDF, BS.1770-4 LUFS/4x True Peak, STFT & RBJ EQ6." },
-    { slug: "web_cad_nurbs", title: "CAD NURBS Studio", pkg: "bm_nurbs_surf", desc: "PostIndustrial bicubic NURBS dome/saddle, 2D Boolean/offset paths, LM sketch solver & OBJ/STL/PLY/SVG." },
+    { slug: "web_audio_pro", title: "Audio Pro Studio", pkg: "bm_audio_input", desc: "Inspect waveforms, codecs, loudness and a six-band equalizer." },
+    { slug: "web_cad_nurbs", title: "CAD NURBS Studio", pkg: "bm_nurbs_surf", desc: "Inspect surface curvature, combine paths, constrain a sketch and compare mesh formats." },
     { slug: "web_fluid_sheet", title: "Fluid & Sheet Studio", pkg: "bm_fluid_3d", desc: "PostIndustrial 3D smoke plume, procedural PBR tiles, reactive formula DAG & Thompson NFA regex." },
     { slug: "web_kinetic_board", title: "Kinetic Board", pkg: "bm_splitflap", desc: "144-drum Solari split-flap, VFD and Nixie showcase." },
     { slug: "web_lidar_scan", title: "LIDAR Scan", pkg: "bm_lidar", desc: "Spatial point-cloud and depth scan showcase." },
     { slug: "web_magic_page", title: "Magic Page", pkg: "bm_magic_motion", desc: "4-page kinetic console: ARM wavefront, Swarm, Meridian Island & HALFTONE FanDial." },
     { slug: "web_map_studio", title: "Map Atlas Studio", pkg: "bm_map_tiles", desc: "5-domain cartographic engine: Topo/Contours, Normal/Relief, Satellite/NDVI/SAR, 3D Globe/PMTiles & Spiral Galaxy A*." },
     { slug: "web_markdown_studio", title: "Markdown Studio", pkg: "bm_markdown", desc: "Streaming CommonMark/GFM rich-document engine." },
-    { slug: "web_motion_comp", title: "Motion Comp Studio", pkg: "bm_compositor_nodes", desc: "PostIndustrial node DAG compositor, kinetic type, Harris/LK optical flow & broadcast grading scopes." },
+    { slug: "web_motion_comp", title: "Motion Comp Studio", pkg: "bm_compositor_nodes", desc: "Blend layers, animate type, inspect motion vectors and read the waveform and vectorscope." },
     { slug: "web_nodegraph_studio", title: "NodeGraph Studio", pkg: "bm_nodegraph", desc: "Bezier DAG graph with magnetic port snapping." },
-    { slug: "web_ocean_vol", title: "Ocean & Volumetric Studio", pkg: "bm_water_fft", desc: "Dark Aero FFT storm ocean, twilight god-rays, subdivided sculptural arch & MCP 2024-11-05 console." },
+    { slug: "web_ocean_vol", title: "Ocean & Volumetric Studio", pkg: "bm_water_fft", desc: "FFT storm ocean, twilight god-rays, subdivided sculptural arch & MCP 2024-11-05 console." },
     { slug: "web_optics_glass", title: "Optics Glass", pkg: "bm_optics", desc: "WGSL liquid glass refraction and Fresnel dispersion." },
     { slug: "web_overlay_studio", title: "Overlay Studio", pkg: "bm_overlay", desc: "Menus, popovers, focus-trapped modals and tooltips." },
     { slug: "web_patch_bay", title: "Patch Bay", pkg: "bm_patchbay", desc: "Modular analog patch-cable routing showcase." },
     { slug: "web_prism_canvas", title: "Prism Canvas", pkg: "bm_studio", desc: "Spatial workspace with shared headers, tabs and a live inspector." },
-    { slug: "web_probe_graph", title: "Probe & Graph Studio", pkg: "bm_gi_probes", desc: "PostIndustrial L2 SH9 GI probes, Barnes-Hut/DAG graph, scoped hotkey router & TLV/CRC32C inspector." },
+    { slug: "web_probe_graph", title: "Probe & Graph Studio", pkg: "bm_gi_probes", desc: "L2 SH9 GI probes, Barnes-Hut/DAG graph, scoped hotkey router & TLV/CRC32C inspector." },
     { slug: "web_signature_showcase", title: "Signature Showcase", pkg: "bm_app", desc: "Unified multi-primitive BloodMagic showcase." },
-    { slug: "web_shadow_midi", title: "Shadow & MIDI Studio", pkg: "bm_soft_shadows", desc: "PostIndustrial CSM/PCSS soft shadows, SDF bevel FX, rich block editor & 16-step MIDI arpeggiator." },
-    { slug: "web_sigint_feed", title: "SIGINT Feed Studio", pkg: "bm_media_ingest", desc: "PostIndustrial 1+5 multiview YUV/NV12 mosaic, SRTLA/HLS ingest, MQTT sensor bus & UPnP/DB discovery." },
-    { slug: "web_strand_hsm", title: "Strand & HSM Studio", pkg: "bm_spline_mesh", desc: "Dark Aero Bishop spline sweeper, XPBD hair strands, CSV pivot lab & hierarchical statechart." },
-    { slug: "web_synth_rig", title: "Synth & Rig Studio", pkg: "bm_synth_dsp", desc: "Dark Aero FABRIK IK puppet, PolyBLEP/FFT synth & 3D L-System growth with window.__bloodmagic." },
-    { slug: "web_terrain_audio", title: "Terrain & Audio Studio", pkg: "bm_terrain_erosion", desc: "Dark Aero hydraulic/thermal terrain erosion, SAH BVH raycast, modular audio DAG & Flexbox solver." },
+    { slug: "web_shadow_midi", title: "Shadow & MIDI Studio", pkg: "bm_soft_shadows", desc: "CSM/PCSS soft shadows, SDF bevel FX, rich block editor & 16-step MIDI arpeggiator." },
+    { slug: "web_sigint_feed", title: "SIGINT Feed Studio", pkg: "bm_media_ingest", desc: "1+5 multiview YUV/NV12 mosaic, SRTLA/HLS ingest, MQTT sensor bus & UPnP/DB discovery." },
+    { slug: "web_strand_hsm", title: "Strand & HSM Studio", pkg: "bm_spline_mesh", desc: "Bishop spline sweeper, XPBD hair strands, CSV pivot lab & hierarchical statechart." },
+    { slug: "web_synth_rig", title: "Synth & Rig Studio", pkg: "bm_synth_dsp", desc: "FABRIK IK puppet, PolyBLEP/FFT synth & 3D L-System growth with window.__bloodmagic." },
+    { slug: "web_terrain_audio", title: "Terrain & Audio Studio", pkg: "bm_terrain_erosion", desc: "Hydraulic/thermal terrain erosion, SAH BVH raycast, modular audio DAG & Flexbox solver." },
     { slug: "web_timeline_studio", title: "Timeline Studio", pkg: "bm_timeline", desc: "Multi-track keyframe sequencer and easing curves." },
     { slug: "web_toast_studio", title: "Toast & Sheet Studio", pkg: "bm_toast_sheet", desc: "Physics toasts and 4-edge snap-detent drawers." },
     { slug: "web_tree_studio", title: "Tree Studio", pkg: "bm_tree", desc: "100K-node outliner with fuzzy filter and DnD." },
     { slug: "web_vector_studio", title: "Vector Studio", pkg: "bm_vector", desc: "Earcut polygon triangulation, gradients and icons." },
-    { slug: "web_voice_vqe", title: "Voice VQE Lab", pkg: "bm_audio_vqe", desc: "PostIndustrial NLMS AEC, GCC-PHAT DOA, Mel/F0/formant waterfall, MCD/SI-SDR/ABX & routing DAG." },
+    { slug: "web_voice_vqe", title: "Voice VQE Lab", pkg: "bm_audio_vqe", desc: "Compare voice quality, track pitch and formants, and test a simulated microphone array and routing matrix." },
     { slug: "web_vfx_icons", title: "Materials & VFX Studio", pkg: "bm_materials", desc: "Procedural PBR materials, GPU particle/ribbon swarm, rubber-band spring lab & analytical SDF vector icons." },
-    { slug: "web_xpbd_motion", title: "Physics & Motion Studio", pkg: "bm_xpbd", desc: "Dark Aero XPBD cloth/collider, Motion FSM, Gray-Scott reaction-diffusion & window.__bloodmagic." }
+    { slug: "web_xpbd_motion", title: "Physics & Motion Studio", pkg: "bm_xpbd", desc: "XPBD cloth/collider, Motion FSM, Gray-Scott reaction-diffusion & window.__bloodmagic." }
   ];
 
   const params = new URLSearchParams(location.search);
@@ -201,8 +201,9 @@
     return [...start, indent(layers.length) + "let contrast = bm_effects.check_theme_contrast()?", ...end].join("\n");
   }
 
-  function studioUrl(slug) {
+  function studioUrl(slug, mode) {
     const query = new URLSearchParams();
+    if (Number.isInteger(mode)) query.set("mode", mode);
     if (state.edges !== "square") query.set("edges", state.edges);
     if (resolvedTheme().reduced) query.set("reduced", "1");
     return `../${slug}/index.html${query.size ? "?" + query : ""}`;
@@ -346,6 +347,7 @@
     });
     el("compact-theme").value = state.theme;
     el("nav-playground").href = StudioUI.catalogURL("../index.html", state.theme, state.reducedMotion);
+    el("nav-api").href = StudioUI.catalogURL("../api/", state.theme, state.reducedMotion);
     el("nav-guides").href = StudioUI.catalogURL("../guides/", state.theme, state.reducedMotion);
     const rmBtn = el("btn-reduced-motion");
     rmBtn.setAttribute("aria-pressed", String(res.reduced));
@@ -382,10 +384,8 @@
     state.selected = name;
     state.studioOverride = null;
     renderStoryList();
-    renderStory();
-    if (state.view === "studios" || (state.view === "studio" && !STORIES.find(s => s.name === name)?.studio)) {
-      setView("preview");
-    }
+    if (state.view === "studios") setView("preview");
+    else renderStory();
   }
 
   function filteredStories() {
@@ -411,7 +411,7 @@
       const empty = document.createElement("div");
       empty.style.padding = "12px";
       empty.style.color = "var(--muted)";
-      empty.textContent = "No matching primitives.";
+      empty.textContent = "No matching components.";
       list.appendChild(empty);
       return;
     }
@@ -488,18 +488,23 @@
       wasm.hidden = true;
     }
     el("story-desc").textContent = override ? override.desc : story.desc;
+    el("tab-preview").textContent = StoryPreview.label(story);
+    el("story-reference").href = StudioUI.catalogURL("../api/" + story.name + ".html", state.theme, state.reducedMotion);
+    updateLocation(story);
 
     const openBtn = el("btn-open-studio");
     if (state.studioOverride || story.studio) {
       openBtn.hidden = false;
-      openBtn.href = studioUrl(state.studioOverride || story.studio);
+      openBtn.href = studioUrl(state.studioOverride || story.studio, StudioAvailability.entryMode(story.name));
     } else {
       openBtn.hidden = true;
     }
 
-    el("api-title").textContent = `${story.name} — Blood API`;
+    el("api-title").textContent = story.name + " / Example";
     const code = snippetFor(story, res);
-    el("api-code").textContent = code;
+    el("api-code").textContent = code || "No code example is published for this component.";
+    el("btn-copy-head").hidden = el("btn-copy-api").hidden = !code;
+    el("provide-section").hidden = code === wrapper(res);
     el("provide-code").textContent = wrapper(res);
 
     renderEmbed();
@@ -507,6 +512,7 @@
   }
 
   function snippetFor(story, res) {
+    if (!story.code?.trim()) return "";
     if (story.name === "bm_icon_pack") return StoryPreview.iconSnippet();
     if (story.name === "bm_effects") return wrapper(res);
     if (story.name === "bm_tokens") {
@@ -530,22 +536,51 @@
     return code;
   }
 
+  function updateLocation(story) {
+    const url = new URL(location.href);
+    const sync = (key, value) => value ? url.searchParams.set(key, value) : url.searchParams.delete(key);
+    sync("story", story.name);
+    sync("view", state.view === "preview" ? null : state.view);
+    sync("theme", state.theme === "PostIndustrial" ? null : state.theme);
+    sync("edges", state.edges === "square" ? null : state.edges);
+    sync("reduced", state.reducedMotion ? "1" : null);
+    if (url.href !== location.href) history.replaceState(null, "", url);
+  }
+
   function renderEmbed() {
     const story = STORIES.find(s => s.name === state.selected);
     const slug = state.studioOverride || story.studio;
     const frame = el("studio-iframe");
-    const direct = el("studio-direct-link");
-    direct.hidden = frame.hidden = !slug;
+    el("studio-bar").hidden = el("iframe-wrap").hidden = !slug;
     el("no-studio").hidden = Boolean(slug);
-    el("tab-studio").disabled = !slug;
-    el("studio-bar-label").textContent = ALL_STUDIOS.find(s => s.slug === slug)?.title || "No standalone studio";
     if (!slug || state.view !== "studio") {
       frame.removeAttribute("src");
+      el("studio-direct-link").removeAttribute("href");
+    }
+    if (state.view !== "studio") return;
+    if (!slug) {
+      const preview = StoryPreview.label(story);
+      const info = StudioAvailability.forStory(story, ALL_STUDIOS, preview);
+      el("availability-title").textContent = info.title;
+      el("availability-label").textContent = story.name;
+      el("availability-detail").textContent = info.detail;
+      el("return-preview").textContent = preview;
+      const shared = el("shared-studio");
+      shared.hidden = !info.host;
+      if (info.host) {
+        shared.href = studioUrl(info.host.slug, info.mode);
+        shared.textContent = "Open " + info.label + " ↗";
+      } else {
+        shared.removeAttribute("href");
+        shared.textContent = "";
+      }
       return;
     }
-    const url = studioUrl(slug);
+    const title = ALL_STUDIOS.find(s => s.slug === slug)?.title || story.name;
+    el("studio-bar-label").textContent = frame.title = title;
+    const url = studioUrl(slug, StudioAvailability.entryMode(story.name));
     if (frame.getAttribute("src") !== url) frame.setAttribute("src", url);
-    direct.href = url;
+    el("studio-direct-link").href = url;
   }
 
   function setView(view) {
@@ -555,6 +590,7 @@
       const active = b.dataset.view === view;
       b.classList.toggle("active", active);
       b.setAttribute("aria-selected", String(active));
+      b.tabIndex = active ? 0 : -1;
     });
     document.querySelectorAll(".view-panel").forEach((p) => {
       p.classList.toggle("active", p.id === `view-${view}`);
@@ -633,8 +669,8 @@
         <div class="studio-card-pkg">${s.pkg} &middot; ../${s.slug}/</div>
         <div class="studio-card-desc">${s.desc}</div>
         <div class="studio-card-actions">
-          <button class="ghost-btn" data-embed="${s.slug}" data-pkg="${s.pkg}">Preview</button>
-          <a class="primary-btn" href="${studioUrl(s.slug)}" target="_blank" rel="noopener noreferrer">Launch &#8599;</a>
+          <button class="ghost-btn" data-embed="${s.slug}" data-pkg="${s.pkg}">Run here</button>
+          <a class="primary-btn" href="${studioUrl(s.slug)}" target="_blank" rel="noopener noreferrer">Open studio &#8599;</a>
         </div>
       </article>
     `).join("");
@@ -711,9 +747,31 @@
     el("search-input").focus();
   });
 
-  document.querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => setView(btn.dataset.view));
+  const tabs = [...document.querySelectorAll(".tab-btn")];
+  tabs.forEach((btn, index) => {
+    const view = btn.dataset.view;
+    if (!btn.id) btn.id = "tab-" + view;
+    const panel = el("view-" + view);
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-labelledby", btn.id);
+    btn.setAttribute("aria-controls", panel.id);
+    btn.tabIndex = btn.classList.contains("active") ? 0 : -1;
+    btn.addEventListener("click", () => setView(view));
+    btn.addEventListener("keydown", event => {
+      const next = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: tabs.length - 1 }[event.key];
+      if (next == null) return;
+      event.preventDefault();
+      const target = tabs[(next + tabs.length) % tabs.length];
+      target.focus();
+      target.click();
+    });
   });
+  for (const [button, view] of [["return-preview", "preview"], ["browse-studios", "studios"]]) {
+    el(button).addEventListener("click", () => {
+      setView(view);
+      el("tab-" + view).focus({ preventScroll: true });
+    });
+  }
 
   el("btn-show-studios").addEventListener("click", () => setView("studios"));
   el("btn-copy-head").addEventListener("click", () => copyText(el("api-code").textContent));
@@ -744,5 +802,5 @@
   applyTheme();
   el("story-list").querySelector(".active")?.scrollIntoView({ block: "nearest" });
   const view = params.get("view");
-  if (["api", "diff", "studios"].includes(view) || (view === "studio" && initialStory.studio)) setView(view);
+  if (["api", "diff", "studios", "studio"].includes(view)) setView(view);
 })();

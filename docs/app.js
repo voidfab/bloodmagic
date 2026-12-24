@@ -3,7 +3,7 @@ import { drawDiagram } from "./previews.js";
 const THEME_NAMES = ["Obsidian Dark", "Paper Light", "Swiss Minimal", "High Contrast", "Industrial", "Dark Aero"];
 const PRESETS = ["Obsidian", "Paper", "Swiss", "HighContrast", "PostIndustrial", "DarkAero"];
 const TOKEN_LABELS = ["bg", "surface", "surface-hi", "border", "text", "muted", "accent", "accent2"];
-const CAT_NAMES = ["Core UI", "Viz & Showcase", "GPU & Type", "Action"];
+const CAT_NAMES = ["Core UI", "Viz & Showcase", "GPU & Type", "Action", "Studio"];
 const SIGNAL_UNITS = ["ms", "kops/s", "ms"];
 
 const COMMANDS = [
@@ -183,7 +183,7 @@ pub fn step_detent(angle: f32, steps: u32, stiffness: f32) -> f32 {
 }`
   },
   { id: 14, title: "Toggle Theme", cat: 3, desc: "Cycle Industrial, Dark Aero, Obsidian, Paper, Swiss and High Contrast [T]" },
-  { id: 15, title: "Switch Inspect Mode", cat: 3, desc: "Flip all showcase cards between Live WebGPU Preview and Blood API [I]" },
+  { id: 15, title: "Switch Inspect Mode", cat: 3, desc: "Switch all studio cards between diagrams and code [I]" },
   { id: 16, title: "Inject Telemetry Spike", cat: 3, desc: "Inject synthetic GPU frame burst into live Blood WASM ring buffer" },
   { id: 17, title: "Open Architecture Map", cat: 3, desc: "Switch to Tab 02: Primitive Catalog, bnaga WGSL & Pure-Blood Font Stack" }
 ];
@@ -427,7 +427,7 @@ pub fn run_audit(tree: InspectTree, focus: FocusTree) -> AuditReport {
     id: "signature_showcase",
     cmdId: 7,
     name: "Aetheria Optics Compositor",
-    primitive: "bm_optics + bm_nodegraph + bm_timeline",
+    primitive: "bm_app + bm_optics + bm_nodegraph + bm_timeline",
     wasmSize: "11.2 KB",
     wasmBytes: "11,484 B",
     gpuMs: "3.89 ms",
@@ -527,7 +527,7 @@ stack.dismiss(move g);`
     id: "prism_canvas",
     cmdId: 13,
     name: "Prism Canvas",
-    primitive: "10-Library Spatial Workspace",
+    primitive: "bm_studio · Spatial workspace",
     wasmSize: "8.3 KB",
     wasmBytes: "8,499 B",
     gpuMs: "0.42 ms",
@@ -559,7 +559,7 @@ peer_b.apply_delta(delta); // SEC-convergent`
     id: "magic_page",
     cmdId: 13,
     name: "Magic Page",
-    primitive: "libs/magic/* (5 crates)",
+    primitive: "bm_magic_motion + bm_magic_world + bm_magic_instruments + bm_magic_looks + bm_magic_map",
     wasmSize: "26.0 KB",
     wasmBytes: "26,585 B",
     gpuMs: "1.53 ms",
@@ -575,7 +575,7 @@ magic_set_look(2);          // LIT | BONE | HALFTONE | CRT | ASCII`
     id: "map_studio",
     cmdId: 14,
     name: "Map Atlas Studio",
-    primitive: "libs/maps/* (3 crates)",
+    primitive: "bm_map_tiles + bm_map_topo + bm_map_galaxy",
     wasmSize: "31.0 KB",
     wasmBytes: "31,753 B",
     gpuMs: "1.87 ms",
@@ -591,7 +591,7 @@ compute_hyperlane_route(2, 17);`
     id: "cinema_studio",
     cmdId: 15,
     name: "Cinema Studio",
-    primitive: "libs/cinema/* + bm_pathtrace",
+    primitive: "bm_cinema_core + bm_motion_script + bm_scene_dsl + bm_pathtrace",
     wasmSize: "27.0 KB",
     wasmBytes: "27,667 B",
     gpuMs: "1.14 ms",
@@ -645,7 +645,7 @@ step_studio(dt_ms);`
     gpuMs: "1.12 ms",
     wgslLines: "@eN Tree + NDJSON Protocol + MCP Manifest",
     href: "./web_agent_driver/",
-    tagline: "AI-native app control console in Dark Aero: semantic @eN snapshots, NDJSON click/type/navigate/assert_state, trace replay, MCP tool manifest & window.__bloodmagic API.",
+    tagline: "App control console with semantic @eN snapshots, NDJSON click/type/navigate/assert_state, trace replay, MCP tool manifest & window.__bloodmagic API.",
     guarantees: "caps: [] · 0 WASM imports · 34 exports · MCP + trace",
     code: `// window.__bloodmagic — universal automation bridge
 window.__bloodmagic.click("@e3");
@@ -677,7 +677,7 @@ step_studio(dt_ms);`
     gpuMs: "0.63 ms",
     wgslLines: "XPBD Cloth + Motion FSM + Gray-Scott + Binaural 3D",
     href: "./web_xpbd_motion/",
-    tagline: "Dark Aero XPBD cloth & sphere collider, Rive-style motion state machine, Gray-Scott reaction-diffusion brush & window.__bloodmagic automation (15/15).",
+    tagline: "XPBD cloth & sphere collider, Rive-style motion state machine, Gray-Scott reaction-diffusion brush & window.__bloodmagic automation (15/15).",
     guarantees: "caps: [] · 0 WASM imports · 28 exports · 0.63 ms Metal",
     code: `// web_xpbd_motion — zero-import physics + motion + RD
 set_mode(2); gs_brush(0.5, 0.5, 1);
@@ -693,7 +693,7 @@ step_studio(dt_ms);`
     gpuMs: "0.67 ms",
     wgslLines: "Voxel DDA + 52-Ch Gaze/Visemes + Shader Graph",
     href: "./web_avatar_voxel/",
-    tagline: "Dark Aero 3D DDA voxel room w/ AO & lanterns, spring-damped gaze/emotion/viseme avatar, procedural shader graph sphere + WGSL & window.__bloodmagic.",
+    tagline: "3D DDA voxel room w/ AO & lanterns, spring-damped gaze/emotion/viseme avatar, procedural shader graph sphere + WGSL & window.__bloodmagic.",
     guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.67 ms Metal",
     code: `// web_avatar_voxel — zero-import voxel + avatar + shader
 set_mode(1); avatar_set_emotion(1);
@@ -709,7 +709,7 @@ step_studio(dt_ms);`
     gpuMs: "1.01 ms",
     wgslLines: "FFT Ocean + God-Rays + Loop/QEM Arch + MCP 2024-11-05",
     href: "./web_ocean_vol/",
-    tagline: "Dark Aero abyssal FFT storm ocean & Jacobian foam, twilight volumetric god-rays, subdivided sculptural arch & live MCP JSON-RPC 2.0 console.",
+    tagline: "Abyssal FFT storm ocean & Jacobian foam, twilight volumetric god-rays, subdivided sculptural arch & live MCP JSON-RPC 2.0 console.",
     guarantees: "caps: [] · 0 WASM imports · 35 exports · 1.01 ms Metal",
     code: `// web_ocean_vol — zero-import ocean + volumetrics + MCP
 set_wind(16.5); set_cloud_cov(0.56);
@@ -725,7 +725,7 @@ mcp_exec("tools/list");`
     gpuMs: "0.81 ms",
     wgslLines: "Erosion + SAH BVH + Audio DAG + Flexbox Solver",
     href: "./web_terrain_audio/",
-    tagline: "Dark Aero hydraulic/thermal eroded alpine terrain, 8-bucket SAH BVH raycast, modular DSP audio graph (WebAudio on click) & live CSS Flexbox solver.",
+    tagline: "Hydraulic/thermal eroded alpine terrain, 8-bucket SAH BVH raycast, modular DSP audio graph (WebAudio on click) & live CSS Flexbox solver.",
     guarantees: "caps: [] · 0 WASM imports · 38 exports · 0.81 ms Metal",
     code: `// web_terrain_audio — zero-import terrain + BVH + DSP + Flex
 erode_step(); rebuild_bvh();
@@ -741,7 +741,7 @@ solve_flex();`
     gpuMs: "0.80 ms",
     wgslLines: "CSG BSP + NavMesh A*/Funnel + SVG + 3D LUT",
     href: "./web_csg_nav/",
-    tagline: "Dark Aero BSP CSG booleans, clickable NavMesh A* + Simple Stupid Funnel, SVG Bezier flattener & 3D LUT + ASC CDL color grading.",
+    tagline: "BSP CSG booleans, clickable NavMesh A* + Simple Stupid Funnel, SVG Bezier flattener & 3D LUT + ASC CDL color grading.",
     guarantees: "caps: [] · 0 WASM imports · 41 exports · 0.80 ms Metal",
     code: `// web_csg_nav — zero-import CSG + NavMesh + SVG + LUT
 csg_set_op(1); nav_toggle_cell(4, 8);
@@ -757,7 +757,7 @@ lut_set_preset(1);`
     gpuMs: "0.63 ms",
     wgslLines: "Rayleigh/Mie Sky + OBB Decals + Fuzzy Cmd + Undo DAG",
     href: "./web_atmos_cmd/",
-    tagline: "Dark Aero Rayleigh/Mie/Ozone atmospheric scattering, 3D OBB decal projector, live DP fuzzy command palette & branching undo/redo DAG tree.",
+    tagline: "Rayleigh/Mie/Ozone atmospheric scattering, 3D OBB decal projector, live DP fuzzy command palette & branching undo/redo DAG tree.",
     guarantees: "caps: [] · 0 WASM imports · 49 exports · 0.63 ms Metal",
     code: `// web_atmos_cmd — zero-import sky + decals + cmd + undo
 sky_set_preset(0); cmd_eval_query();
@@ -773,7 +773,7 @@ dag_fork();`
     gpuMs: "1.15 ms",
     wgslLines: "Camera Rail + LOD Geomorph + OKLCH/CVD + DAG Gantt",
     href: "./web_cine_lod/",
-    tagline: "Dark Aero Catmull-Rom camera rail & trauma shake, LOD hysteresis/geomorph ladder, OKLCH harmony + WCAG/CVD lab & DAG task critical-path Gantt.",
+    tagline: "Catmull-Rom camera rail & trauma shake, LOD hysteresis/geomorph ladder, OKLCH harmony + WCAG/CVD lab & DAG task critical-path Gantt.",
     guarantees: "caps: [] · 0 WASM imports · 31 exports · 1.15 ms Metal",
     code: `// web_cine_lod — zero-import camera + LOD + OKLCH + Gantt
 cam_add_trauma(0.45); lod_set_dist(21.5);
@@ -789,7 +789,7 @@ color_set_scheme(1);`
     gpuMs: "0.73 ms",
     wgslLines: "Bishop Spline + XPBD Hair + CSV Pivot + HSM Statechart",
     href: "./web_strand_hsm/",
-    tagline: "Dark Aero Bishop parallel-transport spline sweeper, XPBD hair strands w/ Kajiya-Kay shading, live CSV pivot aggregator & hierarchical statechart.",
+    tagline: "Bishop parallel-transport spline sweeper, XPBD hair strands w/ Kajiya-Kay shading, live CSV pivot aggregator & hierarchical statechart.",
     guarantees: "caps: [] · 0 WASM imports · 35 exports · 0.73 ms Metal",
     code: `// web_strand_hsm — zero-import spline + hair + pivot + HSM
 spl_set_preset(1); hair_gust(1.2);
@@ -805,7 +805,7 @@ hsm_send("pause");`
     gpuMs: "0.60 ms",
     wgslLines: "CSM/PCSS Shadows + SDF Emblem FX + Rich Editor + MIDI Arp",
     href: "./web_shadow_midi/",
-    tagline: "PostIndustrial CSM/PCSS soft shadows, SDF bevel/glow emblems, XSS-safe block editor & 16-step MIDI sequencer/arpeggiator (WebAudio on click).",
+    tagline: "CSM/PCSS soft shadows, SDF bevel/glow emblems, XSS-safe block editor & 16-step MIDI sequencer/arpeggiator (WebAudio on click).",
     guarantees: "caps: [] · 0 WASM imports · 35 exports · 0.60 ms Metal",
     code: `// web_shadow_midi — zero-import shadows + SDF FX + editor + MIDI
 doc_toggle_check(0); seq_toggle_step(4);
@@ -821,7 +821,7 @@ seq_step_once();`
     gpuMs: "0.68 ms",
     wgslLines: "L2 SH9 Probes + Barnes-Hut Graph + Hotkey Router + TLV/CRC32C",
     href: "./web_probe_graph/",
-    tagline: "PostIndustrial L2 SH9 GI probe grid w/ Chebyshev leak guard, Barnes-Hut/DAG graph layout, scoped modal hotkey router & TLV/CRC32C packet inspector.",
+    tagline: "L2 SH9 GI probe grid w/ Chebyshev leak guard, Barnes-Hut/DAG graph layout, scoped modal hotkey router & TLV/CRC32C packet inspector.",
     guarantees: "caps: [] · 0 WASM imports · 42 exports · 0.68 ms Metal",
     code: `// web_probe_graph — zero-import GI + graph + hotkeys + TLV
 sh_sample(); gr_step();
@@ -837,7 +837,7 @@ pk_encode();`
     gpuMs: "0.64 ms",
     wgslLines: "3D Fluid Smoke + Procedural PBR + Formula DAG + Thompson NFA",
     href: "./web_fluid_sheet/",
-    tagline: "PostIndustrial 3D Eulerian smoke plume, seamless Worley/Warp/Hex/Carbon PBR tiles, reactive spreadsheet DAG w/ cycle guard & linear-time Thompson NFA.",
+    tagline: "3D Eulerian smoke plume, seamless Worley/Warp/Hex/Carbon PBR tiles, reactive spreadsheet DAG w/ cycle guard & linear-time Thompson NFA.",
     guarantees: "caps: [] · 0 WASM imports · 41 exports · 0.64 ms Metal",
     code: `// web_fluid_sheet — zero-import fluid + PBR + DAG + NFA
 fluid_step(); sheet_recalc();
@@ -853,7 +853,7 @@ rx_match();`
     gpuMs: "0.63 ms",
     wgslLines: "Multiview YUV/NV12 + SRTLA/HLS + Sensor Bus + UPnP/DB Discovery",
     href: "./web_sigint_feed/",
-    tagline: "PostIndustrial 1+5 multiview YUV/NV12/UYVY/P010 mosaic, SRTLA bonding, HLS ladder, MQTT sensor bus & XXE-proof UPnP/DB discovery w/ URI redaction.",
+    tagline: "1+5 multiview YUV/NV12/UYVY/P010 mosaic, SRTLA bonding, HLS ladder, MQTT sensor bus & XXE-proof UPnP/DB discovery w/ URI redaction.",
     guarantees: "caps: [] · 0 WASM imports · 58 exports · 0.63 ms Metal",
     code: `// web_sigint_feed — zero-import multiview + ingest + sensors + discovery
 mv_step(); in_set_uri();
@@ -869,7 +869,7 @@ dd_sweep_ttl();`
     gpuMs: "1.38 ms",
     wgslLines: "PeakCache + BS.1770 LUFS + FLAC/Sinc/TPDF + STFT/RBJ EQ6",
     href: "./web_audio_pro/",
-    tagline: "PostIndustrial sound-engineering console: multi-res waveform, ring/drift/VAD, WAV/FLAC/Sinc/TPDF, BS.1770-4 LUFS/4x True Peak, 6-band EQ & limiter.",
+    tagline: "Inspect a waveform, compare audio formats and resampling, measure loudness and tune a six-band equalizer.",
     guarantees: "caps: [] · 0 WASM imports · 40 exports · 1.38 ms Metal",
     code: `// web_audio_pro — zero-import capture + LUFS + EQ + limiter
 eq_set_band(2, 6);
@@ -885,7 +885,7 @@ step();`
     gpuMs: "0.71 ms",
     wgslLines: "NLMS AEC + DOA Beamformer + Mel/YIN/LPC + A/B Quality + Routing DAG",
     href: "./web_voice_vqe/",
-    tagline: "PostIndustrial room-array voice lab: NLMS AEC w/ double-talk freeze, GCC-PHAT DOA, Mel/F0/formant waterfall, MCD/SI-SDR/ABX & latency routing.",
+    tagline: "Compare voice quality, track pitch and formants, and test a simulated microphone array and routing matrix.",
     guarantees: "caps: [] · 0 WASM imports · 40 exports · 0.71 ms Metal",
     code: `// web_voice_vqe — zero-import AEC + Mel/formant + A/B + routing
 step(); rt_toggle(5, 1);`
@@ -900,7 +900,7 @@ step(); rt_toggle(5, 1);`
     gpuMs: "0.79 ms",
     wgslLines: "Node DAG + Chroma/Glow + Kinetic Type + Optical Flow + Video Scopes",
     href: "./web_motion_comp/",
-    tagline: "PostIndustrial cinema compositor: 7 blend modes, CbCr chroma key + spill, 6 kinetic type presets, Harris/LK/RANSAC flow & LGG/CDL broadcast scopes.",
+    tagline: "Blend layers, animate type, inspect motion vectors and read the waveform and vectorscope.",
     guarantees: "caps: [] · 0 WASM imports · 40 exports · 0.79 ms Metal",
     code: `// web_motion_comp — zero-import compositor + type + flow + scopes
 step(); toggle_false_color();`
@@ -915,7 +915,7 @@ step(); toggle_false_color();`
     gpuMs: "0.62 ms",
     wgslLines: "NURBS Curvature/Zebra + Vector Booleans + LM Sketch CAD + OBJ/STL/PLY",
     href: "./web_cad_nurbs/",
-    tagline: "PostIndustrial precision CAD lab: bicubic NURBS dome/saddle w/ zebra & K shading, 2D Boolean/offset paths, LM constraint solver & fuzz-safe OBJ/STL/PLY/SVG.",
+    tagline: "Inspect surface curvature, combine paths, constrain a sketch and compare mesh formats.",
     guarantees: "caps: [] · 0 WASM imports · 39 exports · 0.62 ms Metal",
     code: `// web_cad_nurbs — zero-import NURBS + Booleans + LM CAD + Mesh IO
 set_mode("mesh"); step();`
@@ -925,6 +925,17 @@ set_mode("mesh"); step();`
 const priority = ["nodegraph_studio", "optics_glass", "timeline_studio"];
 const rank = sc => priority.includes(sc.id) ? priority.indexOf(sc.id) : priority.length;
 SHOWCASES.sort((a, b) => rank(a) - rank(b));
+
+// The compiled fuzzy index owns the first 18 IDs. Derive studio navigation
+// from the gallery so a new entry is searchable without rebuilding WASM.
+function searchWords(value) {
+  return value.toLowerCase().replace(/[_+&./-]+/g, " ").trim();
+}
+const studioCommands = SHOWCASES.map((sc, i) => ({
+  id: COMMANDS.length + i, title: sc.name, cat: 4, showcaseId: sc.id,
+  desc: sc.primitive, search: searchWords([sc.name, sc.id, sc.primitive, sc.tagline].join(" "))
+}));
+const paletteCommands = [...COMMANDS, ...studioCommands];
 
 function escapeHtml(s) {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -1002,10 +1013,10 @@ function runWasmFuzzy(query) {
   const ex = state.wasm;
   const qPtr = ex.pg_get_query_ptr();
   const resPtr = ex.pg_get_results_ptr();
-  const enc = new TextEncoder().encode(query.slice(0, 96));
   const qBuf = new Uint8Array(state.mem.buffer, qPtr, 96);
-  qBuf.set(enc);
-  const count = ex.pg_fuzzy_search(enc.length);
+  // The WASM slot holds 96 bytes, including for pasted multi-byte text.
+  const { written } = new TextEncoder().encodeInto(query, qBuf);
+  const count = ex.pg_fuzzy_search(written);
   const view = new Uint32Array(state.mem.buffer, resPtr, count * 4);
   const out = [];
   for (let i = 0; i < count; i++) {
@@ -1019,8 +1030,22 @@ function runWasmFuzzy(query) {
   return out;
 }
 
+function commandResults(query) {
+  const ranked = runWasmFuzzy(query);
+  const words = searchWords(query).split(/\s+/);
+  const studios = studioCommands.filter(s => words.every(word => s.search.includes(word)));
+  if (!query.trim()) return [...ranked, ...studios];
+  // Surface a full studio name or module match ahead of a loose fuzzy hit.
+  const direct = [], related = [];
+  for (const studio of studios) {
+    const name = searchWords(studio.title + " " + studio.desc);
+    (words.every(word => name.includes(word)) ? direct : related).push(studio);
+  }
+  return [...direct, ...ranked, ...related];
+}
+
 function executeCommand(cmdId) {
-  const cmd = COMMANDS[cmdId];
+  const cmd = paletteCommands[cmdId];
   if (!cmd) return;
   closePalette();
   if (cmdId === 14) {
@@ -1050,7 +1075,7 @@ function executeCommand(cmdId) {
       card.classList.add("highlight");
       setTimeout(() => card.classList.remove("highlight"), 1500);
     }
-    setStatus(`JUMPED TO <strong>${cmd.title}</strong> LIVE WEBGPU SHOWCASE`);
+    setStatus(`Showing <strong>${escapeHtml(cmd.title)}</strong> in the studio gallery`);
     return;
   }
   if (cmdId === 4) {
@@ -1101,19 +1126,19 @@ function closePalette() {
 }
 
 function renderPaletteResults(query) {
-  const results = runWasmFuzzy(query);
+  const results = commandResults(query);
   state.paletteResults = results;
   if (state.paletteIdx >= results.length) state.paletteIdx = Math.max(0, results.length - 1);
   const list = document.getElementById("palette-list");
   const input = document.getElementById("palette-input");
-  document.getElementById("palette-count").textContent = `${results.length} / ${COMMANDS.length} matches (Blood WASM ranked)`;
+  document.getElementById("palette-count").textContent = `${results.length} of ${paletteCommands.length} commands and studios`;
   if (results.length === 0) {
     input.removeAttribute("aria-activedescendant");
-    list.innerHTML = `<div class="fuzzy-row"><span>No matching primitive or command</span><span class="fuzzy-meta">0 hits</span></div>`;
+    list.innerHTML = `<div class="fuzzy-row"><span>No matching command or studio</span><span class="fuzzy-meta">0 hits</span></div>`;
     return;
   }
   list.innerHTML = results.map((r, idx) => {
-    const cmd = COMMANDS[r.id];
+    const cmd = paletteCommands[r.id];
     const sel = idx === state.paletteIdx ? " selected" : "";
     return `<div class="fuzzy-row${sel}" role="option" id="command-${r.id}" aria-selected="${!!sel}" data-cmd="${r.id}" data-idx="${idx}">
       <div>
@@ -1122,7 +1147,7 @@ function renderPaletteResults(query) {
       </div>
       <div class="fuzzy-meta">
         <span>${CAT_NAMES[r.cat]}</span>
-        <span class="fuzzy-score">S:${r.score}</span>
+        <span class="fuzzy-score">${r.score == null ? "Jump" : "S:" + r.score}</span>
       </div>
     </div>`;
   }).join("");
@@ -1132,17 +1157,17 @@ function renderPaletteResults(query) {
 }
 
 function renderInlineFuzzy(query) {
-  const results = runWasmFuzzy(query).slice(0, 5);
+  const results = commandResults(query).slice(0, 5);
   const list = document.getElementById("inline-fuzzy-list");
   if (results.length === 0) {
-    list.innerHTML = `<div class="fuzzy-row"><span>No matches in Blood WASM index</span></div>`;
+    list.innerHTML = `<div class="fuzzy-row"><span>No matching command or studio</span></div>`;
     return;
   }
   list.innerHTML = results.map((r) => {
-    const cmd = COMMANDS[r.id];
+    const cmd = paletteCommands[r.id];
     return `<button class="fuzzy-row" data-cmd="${r.id}">
       <span>${renderHighlightedTitle(cmd.title, r.mask)}</span>
-      <span class="fuzzy-meta"><span>${CAT_NAMES[r.cat]}</span><span class="fuzzy-score">${r.score}</span></span>
+      <span class="fuzzy-meta"><span>${CAT_NAMES[r.cat]}</span><span class="fuzzy-score">${r.score ?? "Jump"}</span></span>
     </button>`;
   }).join("");
 }
@@ -1165,16 +1190,24 @@ function switchTab(tabName) {
   });
 }
 
+function updateCardAction(card) {
+  const button = card.querySelector(".btn-card-flip");
+  const hasStudio = state.mountedFrames.has(card.dataset.showcase);
+  const visual = hasStudio ? "Show studio" : "Show diagram";
+  button.textContent = card.classList.contains("inspecting") ? visual : "View code";
+}
+
 function toggleGlobalInspect() {
   const next = state.wasm.pg_toggle_inspect() === 1;
   state.inspectGlobal = next;
-  document.getElementById("btn-inspect-global").classList.toggle("active", next);
+  const button = document.getElementById("btn-inspect-global");
+  button.classList.toggle("active", next);
+  button.querySelector("span").textContent = next ? "Show visuals" : "View code";
   document.querySelectorAll(".showcase-card").forEach((card) => {
     card.classList.toggle("inspecting", next);
-    const btn = card.querySelector(".btn-card-flip");
-    if (btn) btn.textContent = next ? "Preview" : "Inspect";
+    updateCardAction(card);
   });
-  setStatus(next ? `INSPECT MODE <strong>ON</strong> &middot; SHOWING BLOOD 0.0.19 APIs` : `LIVE SHOWCASE MODE <strong>ACTIVE</strong>`);
+  setStatus(next ? "Showing Blood code examples" : "Showing studio diagrams and running demos");
 }
 
 function buildSwatches() {
@@ -1197,6 +1230,9 @@ function studioURL(sc) {
 function updateStudioLinks() {
   document.getElementById("nav-storybook").href = StudioUI.catalogURL(
     "./storybook/", PRESETS[state.themePreset], state.reduce
+  );
+  document.getElementById("nav-api").href = StudioUI.catalogURL(
+    "./api/", PRESETS[state.themePreset], state.reduce
   );
   document.getElementById("nav-guides").href = StudioUI.catalogURL(
     "./guides/", PRESETS[state.themePreset], state.reduce
@@ -1233,7 +1269,7 @@ function buildShowcaseCards() {
             <div class="card-title">${sc.name}</div>
             <div class="card-spec"><strong>${sc.primitive}</strong> &middot; ${sc.wasmSize} WASM &middot; ${sc.gpuMs} GPU</div>
           </div>
-          <button class="mini-btn btn-card-flip" data-showcase="${sc.id}">Inspect</button>
+          <button class="mini-btn btn-card-flip" data-showcase="${sc.id}">View code</button>
         </div>
 
         <div class="card-stage">
@@ -1268,6 +1304,7 @@ function mountShowcaseFrame(scId) {
   const host = document.getElementById(`stage-live-${scId}`);
   if (!host) return;
   state.mountedFrames.add(scId);
+  updateCardAction(host.closest(".showcase-card"));
   host.innerHTML = `<iframe class="live-iframe" src="${studioURL(sc)}" title="${sc.name} Live Blood WASM" loading="lazy"></iframe>`;
   setStatus(`Running <strong>${sc.name}</strong> &middot; ${sc.wasmSize} WASM`);
 }
@@ -1277,14 +1314,24 @@ function unmountAllFrames() {
     if (!state.mountedFrames.has(sc.id)) continue;
     const host = document.getElementById("stage-live-" + sc.id);
     host.innerHTML = studioPlaceholder(sc);
+    state.mountedFrames.delete(sc.id);
+    updateCardAction(host.closest(".showcase-card"));
   }
-  state.mountedFrames.clear();
   setStatus("Embedded studios unloaded");
 }
 
 function renderArchitectureTable() {
   const tbody = document.getElementById("catalog-tbody");
-  const primitives = COMMANDS.filter((c) => c.cat <= 2 && (state.archFilter === "all" || String(c.cat) === state.archFilter));
+  const all = COMMANDS.filter(c => c.cat <= 2);
+  const inCategory = (cat, c) => cat === "all" || String(c.cat) === cat;
+  for (const button of document.querySelectorAll("#arch-filter-group [data-cat]")) {
+    const category = button.dataset.cat;
+    const name = category === "all" ? "All" : CAT_NAMES[category];
+    const count = all.filter(c => inCategory(category, c)).length;
+    button.textContent = name + " (" + count + ")";
+    button.setAttribute("aria-pressed", String(category === state.archFilter));
+  }
+  const primitives = all.filter(c => inCategory(state.archFilter, c));
   tbody.innerHTML = primitives.map((p) => `
     <tr data-cmd="${p.id}">
       <td class="prim-name">${p.title}</td>
@@ -1959,7 +2006,7 @@ function drawMiniPreviews(t) {
         ctx.fillRect(cx + Math.cos(ang) * rr - 1.5, cy + Math.sin(ang) * rr - 1.5, 3, 3);
       }
     } else {
-      drawDiagram(ctx, sc.id, w, h, state.themeColors, t);
+      drawDiagram(ctx, sc.id, w, h, state.themeColors, t, sc.primitive);
     }
     ctx.restore();
   }
@@ -2101,8 +2148,8 @@ function bindEvents() {
     const flip = e.target.closest(".btn-card-flip");
     if (flip) {
       const card = flip.closest(".showcase-card");
-      const nowInspect = card.classList.toggle("inspecting");
-      flip.textContent = nowInspect ? "Preview" : "Inspect";
+      card.classList.toggle("inspecting");
+      updateCardAction(card);
       return;
     }
     const mount = e.target.closest(".btn-mount-frame");

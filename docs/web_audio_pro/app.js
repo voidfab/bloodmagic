@@ -94,7 +94,6 @@
   let W = 960;
   let H = 600;
   let dpr = 1;
-  let lastTs = 0;
 
   let audioCtx = null;
   let audMaster = null;
@@ -377,7 +376,7 @@
     if (action === "mode") wasm.set_mode(Number(payload) || 0);
     else if (action === "toggle_run") wasm.set_run(t[TEL.RUN] > 0.5 ? 0 : 1);
     else if (action === "run") wasm.set_run(payload ? 1 : 0);
-    else if (action === "step") wasm.step_studio(Number(payload) || 0.04);
+    else if (action === "step") StudioWorkspace.step(wasm, tel()[TEL.RUN] > .5, Number(payload) || 0.04);
     else if (action === "reset") { wasm.init_studio(4201); syncWebAudio(); }
     else if (action === "toggle_dither") wasm.set_param(6, t[TEL.CD_DITHER] > 0.5 ? 0 : 1);
     else if (action === "toggle_inv_r") wasm.set_param(11, t[TEL.LU_INV_R] > 0.5 ? 0 : 1);
@@ -468,8 +467,7 @@
     setText("b-hash", hex32(wasm.get_hash()));
     setText("btn-run", t[TEL.RUN] > 0.5 ? "Pause" : "Play");
     setText("ctl-sub", `mode=${MODES[mode]}`);
-    const titleEl = $("ctl-title");
-    if (titleEl && titleEl.firstChild) titleEl.firstChild.nodeValue = `${MODE_TITLES[mode]} `;
+    setText("ctl-title", MODE_TITLES[mode]);
     for (let i = 0; i < 4; i++) {
       toggleClass(`mode-${i}`, "active", i === mode);
       const tab = $(`mode-${i}`);
@@ -557,13 +555,7 @@
   if (typeof globalThis !== "undefined") globalThis.__bloodmagic = api;
 
   function resize() {
-    if (!stage) return;
-    const rect = stage.parentElement.getBoundingClientRect();
-    W = Math.max(320, Math.floor(rect.width));
-    H = Math.max(260, Math.floor(rect.height));
-    dpr = Math.min(2, window.devicePixelRatio || 1);
-    stage.width = Math.floor(W * dpr);
-    stage.height = Math.floor(H * dpr);
+    ({ W, H, dpr } = StudioWorkspace.resize(stage, ctx));
   }
 
   function panelBox(x, y, w, h, title) {
@@ -575,17 +567,6 @@
       ctx.fillStyle = C.muted; ctx.font = MONO_SM;
       ctx.fillText(title, x + 10, y + 17);
     }
-  }
-
-  function drawGridBg() {
-    ctx.fillStyle = C.bed;
-    ctx.fillRect(0, 0, W, H);
-    ctx.strokeStyle = "#121518";
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (let x = 0; x < W; x += 32) { ctx.moveTo(x + 0.5, 0); ctx.lineTo(x + 0.5, H); }
-    for (let y = 0; y < H; y += 32) { ctx.moveTo(0, y + 0.5); ctx.lineTo(W, y + 0.5); }
-    ctx.stroke();
   }
 
   function drawInput() {
@@ -911,7 +892,7 @@
   function render() {
     if (!ctx || !wasm) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    drawGridBg();
+    StudioWorkspace.grid(ctx, W, H);
     const mode = wasm.get_mode();
     if (mode === 0) drawInput();
     else if (mode === 1) drawCodecs();
@@ -925,8 +906,8 @@
   function handleCanvasClick(e) {
     if (!wasm || !stage) return;
     const rect = stage.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
+    const x = (e.clientX - rect.left) * W / rect.width;
+    const y = (e.clientY - rect.top) * H / rect.height;
     const m = wasm.get_mode();
     if (m === 1) {
       const fa = cdFmtArea();
@@ -1007,18 +988,8 @@
     $("mcp-list").addEventListener("click", () => callMcp({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }));
   }
 
-  function frame(ts) {
-    const dt = lastTs ? Math.min(0.04, Math.max(0.008, (ts - lastTs) / 1000)) : 1 / 60;
-    lastTs = ts;
-    if (wasm) {
-      wasm.step_studio(dt);
-      render();
-      if ((Math.round(tel()[TEL.FRAME]) % 8) === 0) syncDom();
-    }
-    requestAnimationFrame(frame);
-  }
-
   async function boot() {
+    await StudioUI.loadFonts();
     resize();
     bindEvents();
     try {
@@ -1029,10 +1000,9 @@
       setText("b-imports", String(importCount));
       setText("b-bytes", `${(wasmBytes / 1024).toFixed(1)} KB`);
       setText("b-exports", String(exportCount));
-      syncDom();
       const out = $("mcp-out");
       if (out) out.textContent = JSON.stringify({ ready: true, protocolVersion: "2024-11-05", tools: TOOLS.map((x) => x.name) }, null, 2);
-      requestAnimationFrame(frame);
+      StudioWorkspace.start({ wasm, running: () => tel()[TEL.RUN] > .5, render, syncDom, minStep: .008 });
     } catch (err) {
       const el = $("err");
       if (el) { el.style.display = "block"; el.textContent = `WASM boot failed: ${err && err.message ? err.message : String(err)}`; }

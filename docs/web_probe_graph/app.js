@@ -95,7 +95,6 @@
   let W = 960;
   let H = 600;
   let dpr = 1;
-  let lastTs = 0;
   let draggingSh = false;
 
   const MONO = '11px "JetBrains Mono", ui-monospace, monospace';
@@ -315,7 +314,7 @@
     setText("b-hash", s.hash);
     setText("ctl-title", MODE_TITLES[s.mode]);
     setText("ctl-sub", `mode=${s.modeName}`);
-    setText("btn-run", s.running ? "Pause" : "Resume");
+    setText("btn-run", s.running ? "Pause" : "Play");
     for (let i = 0; i < 4; i++) {
       toggleClass(`mode-${i}`, "active", s.mode === i);
       const tab = $(`mode-${i}`);
@@ -386,7 +385,7 @@
     } else if (a === "run") {
       wasm.set_run(arg ? 1 : 0);
     } else if (a === "step") {
-      wasm.step_studio(Number(arg || 0.04));
+      StudioWorkspace.step(wasm, tel()[TEL.RUN] > .5, Number(arg || 0.04));
     } else if (a === "reset") {
       wasm.init_studio(1337);
     } else if (a === "sh_barrier") {
@@ -536,25 +535,7 @@
   }
 
   function resize() {
-    if (!stage) return;
-    const rect = stage.parentElement.getBoundingClientRect();
-    W = Math.max(320, Math.floor(rect.width));
-    H = Math.max(260, Math.floor(rect.height));
-    dpr = Math.min(2, window.devicePixelRatio || 1);
-    stage.width = Math.floor(W * dpr);
-    stage.height = Math.floor(H * dpr);
-  }
-
-  function drawGridBg() {
-    ctx.fillStyle = C.bed;
-    ctx.fillRect(0, 0, W, H);
-    ctx.strokeStyle = "#121518";
-    ctx.lineWidth = 1;
-    const step = 32;
-    ctx.beginPath();
-    for (let x = 0; x < W; x += step) { ctx.moveTo(x + 0.5, 0); ctx.lineTo(x + 0.5, H); }
-    for (let y = 0; y < H; y += step) { ctx.moveTo(0, y + 0.5); ctx.lineTo(W, y + 0.5); }
-    ctx.stroke();
+    ({ W, H, dpr } = StudioWorkspace.resize(stage, ctx));
   }
 
   function shBounds() {
@@ -918,7 +899,7 @@
   function render() {
     if (!ctx || !wasm) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    drawGridBg();
+    StudioWorkspace.grid(ctx, W, H);
     const mode = wasm.get_mode();
     if (mode === 0) drawSh();
     else if (mode === 1) drawGraph();
@@ -931,8 +912,8 @@
 
   function pointerToSh(e) {
     const rect = stage.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
+    const x = (e.clientX - rect.left) * W / rect.width;
+    const y = (e.clientY - rect.top) * H / rect.height;
     const b = shBounds();
     const wx = ((x - b.x) / b.w) * 4.0 - 2.0;
     const wy = 2.0 - ((y - b.y) / b.h) * 4.0;
@@ -983,18 +964,8 @@
     $("mcp-list").addEventListener("click", () => callMcp({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }));
   }
 
-  function frame(ts) {
-    const dt = lastTs ? Math.min(0.04, Math.max(0.004, (ts - lastTs) / 1000)) : 1 / 60;
-    lastTs = ts;
-    if (wasm) {
-      wasm.step_studio(dt);
-      render();
-      if ((Math.round(tel()[TEL.FRAME]) % 10) === 0) syncDom();
-    }
-    requestAnimationFrame(frame);
-  }
-
   async function boot() {
+    await StudioUI.loadFonts();
     resize();
     bindEvents();
     try {
@@ -1005,10 +976,9 @@
       setText("b-imports", String(importCount));
       setText("b-bytes", `${(wasmBytes / 1024).toFixed(1)} KB`);
       setText("b-exports", String(exportCount));
-      syncDom();
       const out = $("mcp-out");
       if (out) out.textContent = JSON.stringify({ ready: true, protocolVersion: "2024-11-05", tools: TOOLS.map((x) => x.name) }, null, 2);
-      requestAnimationFrame(frame);
+      StudioWorkspace.start({ wasm, running: () => tel()[TEL.RUN] > .5, render, syncDom });
     } catch (err) {
       const el = $("err");
       if (el) { el.style.display = "block"; el.textContent = `WASM boot failed: ${err && err.message ? err.message : String(err)}`; }

@@ -79,7 +79,7 @@
     keyEl: 44,
     fillRatio: 0.34,
     wireMode: 1,
-    ptStage: false,
+    ptStage: StudioUI.initialMode(2) === 1,
     ptInspector: true,
     orbitYaw: 0,
     orbitPitch: 0,

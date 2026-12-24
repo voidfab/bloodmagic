@@ -1,6 +1,6 @@
 # bloodmagic
 
-**`v2.0.0` · Live Browser Playground (45 Zero-Import Blood WASM + WebGPU Apps + Interactive [Storybook](https://voidfab.github.io/bloodmagic/storybook/) + [API Reference (179 packages)](https://voidfab.github.io/bloodmagic/api/) + [Architecture Guides](https://voidfab.github.io/bloodmagic/guides/)): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
+**`v2.0.0`** · [Playground](https://voidfab.github.io/bloodmagic/) · [Storybook](https://voidfab.github.io/bloodmagic/storybook/) · [API reference](https://voidfab.github.io/bloodmagic/api/) · [Guides](https://voidfab.github.io/bloodmagic/guides/)
 
 BloodMagic is a modular UI, graphics and audio toolkit written in **Blood 0.0.19**. It includes native Metal components, portable WGSL shaders, a Rust/GPUI host and freestanding browser studios.
 
@@ -8,16 +8,18 @@ BloodMagic is a modular UI, graphics and audio toolkit written in **Blood 0.0.19
 
 The default PostIndustrial theme pairs a near-black canvas with square graphite panels. Choose square, chamfered or rounded edges independently of motion settings. Headings and large readings use IBM Plex Sans Condensed SemiBold. Controls use Inter, and code and measurements use JetBrains Mono.
 
-Try `--edges square`, `--edges chamfered` or `--edges rounded` in the [29 native studio examples](docs/guides/industrial-components.md#try-it-locally). Add `--reduced-motion` for instant transitions or a paused start in the simulation studios. The browser studios also follow the system motion preference.
+Try `--edges square`, `--edges chamfered` or `--edges rounded` in the [native studio examples](docs/guides/industrial-components.md#try-it-locally). Add `--reduced-motion` for instant transitions or a paused start in the simulation studios. The browser studios also follow the system motion preference.
 
 - [Start with a panel or a node graph](docs/guides/industrial-components.md) and see how to switch edge profiles, load the heading face and respect reduced motion.
-- [Try the Nodegraph preview](https://voidfab.github.io/bloodmagic/storybook/?story=bm_nodegraph) or [compare the native reference panels](https://voidfab.github.io/bloodmagic/storybook/?story=bm_ui_draw&view=diff).
+- [Try the Nodegraph design preview](https://voidfab.github.io/bloodmagic/storybook/?story=bm_nodegraph) or [compare the native reference panels](https://voidfab.github.io/bloodmagic/storybook/?story=bm_ui_draw&view=diff).
 - [Generate a starter project](tools/bm_cli_scaffold/README.md) for desktop, GPUI or the web.
 - [Embed a Metal surface in GPUI](docs/guides/gpui-embedding.md) or [build the portable shaders](docs/guides/single-source-wgsl-bnaga.md).
 
 ## Live Blood WASM + WebGPU Browser Playground (`docs/`)
 
-Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/bloodmagic/) (or run `python3 -m http.server 8080 --directory docs` locally — zero build step, zero external CDNs, zero JS host imports) to interact with the live Blood `0.0.19` WASM workbench (`playground_core.wasm`, `22.1 KB`), the [**150-component Storybook**](https://voidfab.github.io/bloodmagic/storybook/) (`docs/storybook/`), the [**zero-CDN API Portal**](https://voidfab.github.io/bloodmagic/api/) (`179` packages), the [**5 architecture guides**](https://voidfab.github.io/bloodmagic/guides/) (`docs/guides/`), and **45** standalone freestanding Blood WASM + WebGPU WGSL showcases:
+Open the [Playground](https://voidfab.github.io/bloodmagic/) or run `python3 -m http.server 8080 --directory docs` locally. Use the command palette to find a studio by name or package. **View code** shows its Blood example. **Run here** starts the WebAssembly module on the page.
+
+[Storybook](https://voidfab.github.io/bloodmagic/storybook/) labels each example **Design preview** or **Code preview**. **Live studio** opens the demo, links to the relevant mode in a shared studio or explains what the component requires. The [API reference](https://voidfab.github.io/bloodmagic/api/) links declarations to their source lines. See [Check the hosted docs](docs/guides/industrial-components.md#check-the-hosted-docs) for regeneration and validation commands.
 
 | App | Path | Primitive | WASM Core (0 Imports) | Highlights |
 | --- | --- | --- | --- | --- |
@@ -50,22 +52,22 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | **Materials & VFX Studio** | `docs/web_vfx_icons/` | `bm_materials` + `bm_particles_gpu` + `bm_gestures` + `bm_icon_pack` | `24.0 KB` | Tileable procedural PBR materials, swirl/curl particle & ribbon VFX, iOS rubber-band spring physics & analytical SDF R8 vector icons (`0.73 ms` native Metal) |
 | **Agent Driver Studio** | `docs/web_agent_driver/` | `bm_ui_driver` | `15.6 KB` | AI-native app control console: `@eN` semantic tree, NDJSON click/type/navigate/assert, replay trace, MCP manifest & `window.__bloodmagic` API |
 | **Synth & Rig Studio** | `docs/web_synth_rig/` | `bm_synth_dsp` + `bm_postfx` + `bm_rig_ik` + `bm_lsystem` | `20.5 KB` | FABRIK IK puppet w/ spring tail, PolyBLEP/FFT synth (WebAudio on click), 3D L-System growth & `window.__bloodmagic` (`0.59 ms` native Metal) |
-| **Physics & Motion Studio** | `docs/web_xpbd_motion/` | `bm_xpbd` + `bm_motion_machine` + `bm_spatial_audio` + `bm_reaction_fx` | `20.2 KB` | Dark Aero XPBD cloth/collider, Motion FSM, Gray-Scott reaction-diffusion brush, binaural 3D AAC & `window.__bloodmagic` (`0.63 ms` native Metal) |
-| **Avatar & Voxel GI Studio** | `docs/web_avatar_voxel/` | `bm_voxel_gi` + `bm_avatar_director` + `bm_shader_graph` + `bm_driver_suite` | `21.9 KB` | Dark Aero 3D DDA voxel room w/ AO & lanterns, gaze/viseme avatar, shader graph sphere, E2E suite dashboard & `window.__bloodmagic` (`0.67 ms` native Metal) |
-| **Ocean & Volumetric Studio** | `docs/web_ocean_vol/` | `bm_water_fft` + `bm_mesh_ops` + `bm_volumetrics` + `bm_mcp_server` | `17.1 KB` | Dark Aero FFT storm ocean & Jacobian foam, twilight volumetric god-rays, subdivided sculptural arch, live MCP `2024-11-05` console & `window.__bloodmagic` (`1.01 ms` native Metal) |
-| **Terrain & Audio Studio** | `docs/web_terrain_audio/` | `bm_terrain_erosion` + `bm_bvh_accel` + `bm_audio_graph` + `bm_layout_flex` | `23.7 KB` | Dark Aero hydraulic/thermal alpine terrain, SAH BVH raycast, modular DSP audio graph (WebAudio on click), live CSS Flexbox solver & `window.__bloodmagic` (`0.81 ms` native Metal) |
-| **CSG & NavMesh Studio** | `docs/web_csg_nav/` | `bm_csg_solid` + `bm_navmesh` + `bm_svg_dom` + `bm_color_lut` | `27.1 KB` | Dark Aero BSP CSG booleans, clickable NavMesh A*+Funnel, SVG Bezier flattener, 3D LUT + ASC CDL grading & `window.__bloodmagic` (`0.80 ms` native Metal) |
-| **Atmos & Cmd Studio** | `docs/web_atmos_cmd/` | `bm_sky_atmos` + `bm_decals` + `bm_command_palette` + `bm_undo_tree` | `26.8 KB` | Dark Aero Rayleigh/Mie/Ozone sky dome, 3D OBB decal projector, live DP fuzzy command palette, branching undo/redo DAG & `window.__bloodmagic` (`0.63 ms` native Metal) |
-| **Cine & LOD Studio** | `docs/web_cine_lod/` | `bm_camera_rig` + `bm_lod_mesh` + `bm_color_harmony` + `bm_task_graph` | `24.0 KB` | Dark Aero Catmull-Rom camera rail & trauma shake, LOD hysteresis/geomorph ladder, OKLCH harmony + WCAG/CVD lab, DAG task critical-path Gantt & `window.__bloodmagic` (`1.15 ms` native Metal) |
-| **Strand & HSM Studio** | `docs/web_strand_hsm/` | `bm_spline_mesh` + `bm_cloth_hair` + `bm_table_pivot` + `bm_state_machine` | `25.6 KB` | Dark Aero Bishop spline sweeper, XPBD hair strands w/ Kajiya-Kay shading, live CSV pivot aggregator, hierarchical statechart & `window.__bloodmagic` (`0.73 ms` native Metal) |
-| **Shadow & MIDI Studio** | `docs/web_shadow_midi/` | `bm_soft_shadows` + `bm_sdf_font_fx` + `bm_rich_editor` + `bm_midi_seq` | `27.7 KB` | PostIndustrial CSM/PCSS soft shadows, SDF bevel/glow emblems, XSS-safe block editor, 16-step MIDI sequencer/arpeggiator & `window.__bloodmagic` (`0.68 ms` native Metal) |
-| **Probe & Graph Studio** | `docs/web_probe_graph/` | `bm_gi_probes` + `bm_chart_network` + `bm_hotkey_router` + `bm_binary_pack` | `27.5 KB` | PostIndustrial L2 SH9 GI probes w/ Chebyshev leak guard, Barnes-Hut/DAG graph, scoped modal hotkey router, TLV/CRC32C inspector & `window.__bloodmagic` (`0.68 ms` native Metal) |
-| **Fluid & Sheet Studio** | `docs/web_fluid_sheet/` | `bm_fluid_3d` + `bm_procedural_tex` + `bm_spreadsheet_eval` + `bm_regex_lite` | `31.7 KB` | PostIndustrial 3D Eulerian smoke plume, seamless Worley/Warp/Hex/Carbon PBR tiles, reactive formula DAG w/ cycle guard, Thompson NFA regex & `window.__bloodmagic` (`0.64 ms` native Metal) |
-| **SIGINT Feed Studio** | `docs/web_sigint_feed/` | `bm_media_ingest` + `bm_video_surface` + `bm_sensor_bus` + `bm_device_discovery` | `31.3 KB` | PostIndustrial 1+5 multiview YUV/NV12/UYVY/P010 mosaic, SRTLA bonding, HLS ladder, MQTT sensor bus, XXE-proof UPnP/DB discovery w/ URI redaction & `window.__bloodmagic` (`0.63 ms` native Metal) |
-| **Audio Pro Studio** | `docs/web_audio_pro/` | `bm_audio_input` + `bm_audio_io` + `bm_audio_meter` + `bm_audio_dsp_pro` | `24.8 KB` | PostIndustrial multi-res waveform/VAD/ring, WAV/RF64/BWF/AIFF-80b/FLAC/Sinc/TPDF, BS.1770-4 LUFS/4x True Peak, 6-band RBJ EQ, STFT denoiser & `window.__bloodmagic` (`1.38 ms` native Metal) |
-| **Voice VQE Lab** | `docs/web_voice_vqe/` | `bm_audio_vqe` + `bm_audio_spectral` + `bm_audio_ab_compare` + `bm_audio_capture_ui` | `22.9 KB` | PostIndustrial NLMS AEC w/ double-talk freeze, GCC-PHAT DOA, Mel/F0/formant waterfall, MCD/SI-SDR/ABX, routing DAG, latency budget & `window.__bloodmagic` (`0.71 ms` native Metal) |
-| **Motion Comp Studio** | `docs/web_motion_comp/` | `bm_compositor_nodes` + `bm_kinetic_type` + `bm_optical_flow` + `bm_video_scopes` | `27.4 KB` | PostIndustrial node DAG compositor, CbCr chroma key + spill, 6 kinetic type presets, Harris/LK/RANSAC flow, broadcast scopes & `window.__bloodmagic` (`0.79 ms` native Metal) |
-| **CAD NURBS Studio** | `docs/web_cad_nurbs/` | `bm_nurbs_surf` + `bm_vector_path` + `bm_cad_constraints` + `bm_mesh_io` | `23.9 KB` | PostIndustrial bicubic NURBS dome/saddle w/ zebra & Gaussian K, 2D Boolean/offset paths, LM constraint solver, fuzz-safe OBJ/STL/PLY/SVG & `window.__bloodmagic` (`0.62 ms` native Metal) |
+| **Physics & Motion Studio** | `docs/web_xpbd_motion/` | `bm_xpbd` + `bm_motion_machine` + `bm_spatial_audio` + `bm_reaction_fx` | `20.2 KB` | XPBD cloth/collider, Motion FSM, Gray-Scott reaction-diffusion brush, binaural 3D AAC & `window.__bloodmagic` (`0.63 ms` native Metal) |
+| **Avatar & Voxel GI Studio** | `docs/web_avatar_voxel/` | `bm_voxel_gi` + `bm_avatar_director` + `bm_shader_graph` + `bm_driver_suite` | `21.9 KB` | 3D DDA voxel room w/ AO & lanterns, gaze/viseme avatar, shader graph sphere, E2E suite dashboard & `window.__bloodmagic` (`0.67 ms` native Metal) |
+| **Ocean & Volumetric Studio** | `docs/web_ocean_vol/` | `bm_water_fft` + `bm_mesh_ops` + `bm_volumetrics` + `bm_mcp_server` | `17.1 KB` | FFT storm ocean & Jacobian foam, twilight volumetric god-rays, subdivided sculptural arch, live MCP `2024-11-05` console & `window.__bloodmagic` (`1.01 ms` native Metal) |
+| **Terrain & Audio Studio** | `docs/web_terrain_audio/` | `bm_terrain_erosion` + `bm_bvh_accel` + `bm_audio_graph` + `bm_layout_flex` | `23.7 KB` | Hydraulic/thermal alpine terrain, SAH BVH raycast, modular DSP audio graph (WebAudio on click), live CSS Flexbox solver & `window.__bloodmagic` (`0.81 ms` native Metal) |
+| **CSG & NavMesh Studio** | `docs/web_csg_nav/` | `bm_csg_solid` + `bm_navmesh` + `bm_svg_dom` + `bm_color_lut` | `27.1 KB` | BSP CSG booleans, clickable NavMesh A*+Funnel, SVG Bezier flattener, 3D LUT + ASC CDL grading & `window.__bloodmagic` (`0.80 ms` native Metal) |
+| **Atmos & Cmd Studio** | `docs/web_atmos_cmd/` | `bm_sky_atmos` + `bm_decals` + `bm_command_palette` + `bm_undo_tree` | `26.8 KB` | Rayleigh/Mie/Ozone sky dome, 3D OBB decal projector, live DP fuzzy command palette, branching undo/redo DAG & `window.__bloodmagic` (`0.63 ms` native Metal) |
+| **Cine & LOD Studio** | `docs/web_cine_lod/` | `bm_camera_rig` + `bm_lod_mesh` + `bm_color_harmony` + `bm_task_graph` | `24.0 KB` | Catmull-Rom camera rail & trauma shake, LOD hysteresis/geomorph ladder, OKLCH harmony + WCAG/CVD lab, DAG task critical-path Gantt & `window.__bloodmagic` (`1.15 ms` native Metal) |
+| **Strand & HSM Studio** | `docs/web_strand_hsm/` | `bm_spline_mesh` + `bm_cloth_hair` + `bm_table_pivot` + `bm_state_machine` | `25.6 KB` | Bishop spline sweeper, XPBD hair strands w/ Kajiya-Kay shading, live CSV pivot aggregator, hierarchical statechart & `window.__bloodmagic` (`0.73 ms` native Metal) |
+| **Shadow & MIDI Studio** | `docs/web_shadow_midi/` | `bm_soft_shadows` + `bm_sdf_font_fx` + `bm_rich_editor` + `bm_midi_seq` | `27.7 KB` | CSM/PCSS soft shadows, SDF bevel/glow emblems, XSS-safe block editor, 16-step MIDI sequencer/arpeggiator & `window.__bloodmagic` (`0.68 ms` native Metal) |
+| **Probe & Graph Studio** | `docs/web_probe_graph/` | `bm_gi_probes` + `bm_chart_network` + `bm_hotkey_router` + `bm_binary_pack` | `27.5 KB` | L2 SH9 GI probes w/ Chebyshev leak guard, Barnes-Hut/DAG graph, scoped modal hotkey router, TLV/CRC32C inspector & `window.__bloodmagic` (`0.68 ms` native Metal) |
+| **Fluid & Sheet Studio** | `docs/web_fluid_sheet/` | `bm_fluid_3d` + `bm_procedural_tex` + `bm_spreadsheet_eval` + `bm_regex_lite` | `31.7 KB` | 3D Eulerian smoke plume, seamless Worley/Warp/Hex/Carbon PBR tiles, reactive formula DAG w/ cycle guard, Thompson NFA regex & `window.__bloodmagic` (`0.64 ms` native Metal) |
+| **SIGINT Feed Studio** | `docs/web_sigint_feed/` | `bm_media_ingest` + `bm_video_surface` + `bm_sensor_bus` + `bm_device_discovery` | `31.3 KB` | 1+5 multiview YUV/NV12/UYVY/P010 mosaic, SRTLA bonding, HLS ladder, MQTT sensor bus, XXE-proof UPnP/DB discovery w/ URI redaction & `window.__bloodmagic` (`0.63 ms` native Metal) |
+| **Audio Pro Studio** | `docs/web_audio_pro/` | `bm_audio_input` + `bm_audio_io` + `bm_audio_meter` + `bm_audio_dsp_pro` | `24.8 KB` | Multi-res waveform/VAD/ring, WAV/RF64/BWF/AIFF-80b/FLAC/Sinc/TPDF, BS.1770-4 LUFS/4x True Peak, 6-band RBJ EQ, STFT denoiser & `window.__bloodmagic` (`1.38 ms` native Metal) |
+| **Voice VQE Lab** | `docs/web_voice_vqe/` | `bm_audio_vqe` + `bm_audio_spectral` + `bm_audio_ab_compare` + `bm_audio_capture_ui` | `22.9 KB` | NLMS AEC w/ double-talk freeze, GCC-PHAT DOA, Mel/F0/formant waterfall, MCD/SI-SDR/ABX, routing DAG, latency budget & `window.__bloodmagic` (`0.71 ms` native Metal) |
+| **Motion Comp Studio** | `docs/web_motion_comp/` | `bm_compositor_nodes` + `bm_kinetic_type` + `bm_optical_flow` + `bm_video_scopes` | `27.4 KB` | Node DAG compositor, CbCr chroma key + spill, 6 kinetic type presets, Harris/LK/RANSAC flow, broadcast scopes & `window.__bloodmagic` (`0.79 ms` native Metal) |
+| **CAD NURBS Studio** | `docs/web_cad_nurbs/` | `bm_nurbs_surf` + `bm_vector_path` + `bm_cad_constraints` + `bm_mesh_io` | `23.9 KB` | Bicubic NURBS dome/saddle w/ zebra & Gaussian K, 2D Boolean/offset paths, LM constraint solver, fuzz-safe OBJ/STL/PLY/SVG & `window.__bloodmagic` (`0.62 ms` native Metal) |
 
 ## Repository Layout
 
@@ -84,12 +86,12 @@ bloodmagic/
 ├── tools/             Project scaffolding, shader compilation, Storybook and API generation
 ├── examples/          58 Blood examples + gpui_host_demo (Rust/GPUI)
 ├── rust/              bloodmagic-gpui safe Rust & GPUI integration crate
-├── docs/              45 zero-import WASM apps, 150-component Storybook, 179-package API portal & 5 guides
+├── docs/              Browser studios, Storybook, generated API reference and guides
 ├── scripts/           compile_wgsl.sh, package_app.sh, bake_entity.py
 └── web/               freestanding WASM build harness
 ```
 
-## Workspace packages (213 Blood members)
+## Workspace packages
 
 ### 151 libraries and 4 tools
 
@@ -134,7 +136,7 @@ bloodmagic/
 | `libs/gpu/bm_ui_draw/` | Pure-Blood (`caps: []`) **unified single-WGSL UI renderer** (square, chamfered and rounded panels, `Quad` with analytic `erf()` shadows, `Tri`, cubic `Stroke`, `Picture`, `Glyph`, linear premul alpha) compiled via `bnaga` to MSL/SPIR-V/HLSL/WGSL (`425.4 ns` 256-quad encode; inspired by CC0 `angiogram`) | `bm_theme`, `bnaga`, `abi`, `verify` |
 | `libs/gpu/bm_typeset/` | Pure-Blood (`caps: []`) **multi-run styled paragraph typesetter** with bidi levels, tabular-figure locking, hanging indents, orphan fill & role slicing feeding `bm_text_gpu` (`11/11`, `9.49 µs` 1KB; inspired by CC0 `blood-note`) | `verify` |
 | `libs/gpu/bm_stage_fx/` | Pure-Blood (`caps: []`) **auto-zoom camera, spring pointer trail, callout bubbles & astronomical sky/sun/moon-phase parallax shader prelude** (`8/8`, `126.8 ns` zoom, `747.9 ns` sky; inspired by MIT `bloodshot` + `lull`) | `math`, `motion`, `color`, `verify` |
-| `bm_storybook/` | Pure-Blood (`caps: []`) **118-component story registry, edge previews, live `provide` theme and motion audit & RGBA visual diff gate** (FNV-1a hash, max channel delta, `verify.property` proofs) + static zero-CDN `docs/storybook/` | `bm_theme`, `bm_layout`, `bm_plugin`, `bm_effects`, `verify` |
+| `bm_storybook/` | Pure-Blood (`caps: []`) **component story registry, edge previews, live `provide` theme and motion audit & RGBA visual diff gate** (FNV-1a hash, max channel delta, `verify.property` proofs) + static zero-CDN `docs/storybook/` | `bm_theme`, `bm_layout`, `bm_plugin`, `bm_effects`, `verify` |
 | `bm_ime_input/` | Pure-Blood (`caps: []`) **IME composition state machine, dead keys, multi-touch gestures & chorded keymap trie** (`27.3 ns` chord lookup, `29.9 ns` gesture step, 2 `verify.property` proofs) | `bm_layout`, `bm_text_shaper`, `verify` |
 | `bm_clipboard_dnd/` | Pure-Blood (`caps: []`) **typed MIME clipboard (`ClipboardService` + layers), spring drag ghosts & `linear` `DragSessionGuard`**, C11 `include/bm_clipboard_dnd.h` header (`2.05 ns` negotiate, `88.3 ns` 64-target drag step) | `bm_theme`, `bm_layout`, `bm_plugin`, `bm_effects`, `bm_anim`, `verify` |
 | `bm_multiwindow/` | **DPI-aware multi-monitor topology, ProMotion pacing, tear-off `bm_dock` pane -> OS window -> re-dock & FNV-1a session restore** (`579.3 ns` tear-off/re-dock, `Model` + `verify.breaks` proofs) | `bm_theme`, `bm_layout`, `bm_dock`, `verify` |
@@ -155,9 +157,9 @@ bloodmagic/
 | `bm_plugin_wasm/` | Pure-Blood (`caps: []`) **capability-gated WASM plugin host contract & fuel/step-budget ABI over native `abi` (`@derive(abi.C)`) + `bm_plugin` + `bm_effects`**: 0-import enforcement, cap ceiling, trap quarantine, hot-reload rollback, `linear WasmInvokeGuard` & C11 header (`1.75 ns` cap check) | `bm_theme`, `bm_plugin`, `bm_effects`, `abi`, `verify` |
 | `bm_perf_lab/` | Pure-Blood (`caps: []`) **automated regression & quality gate suite over `bm_storybook` + `std.simd` `f32x4`**: WASM 0-import & tier-size validator, frame/memory micro-budgets, SIMD RMSE/PSNR visual diff, noise-floor hysteresis & coverage checker (`19.88 ns` WASM audit) | `bm_theme`, `bm_layout`, `bm_plugin`, `bm_effects`, `bm_storybook`, `verify` |
 | `bm_cli_scaffold/` | [Starter generator](tools/bm_cli_scaffold/README.md) for desktop, WASM and GPUI projects. Use `--out` with a fresh directory. | Pure Blood (`caps: [.Env, .Fs, .Stdio]`) |
-| `bm_docgen_cli/` | Generates the searchable [API reference](https://voidfab.github.io/bloodmagic/api/) from the libraries in `libs/`. | `bm_docgen` |
+| `bm_docgen_cli/` | Generates the searchable [API reference](https://voidfab.github.io/bloodmagic/api/) from the libraries in `libs/`. | `bm_docgen`, `bm_storybook` |
 | `bm_wgsl_codegen/` | Compiles nine registry shaders to WGSL, Metal, SPIR-V and HLSL. Run `./scripts/compile_wgsl.sh` before the full native suite. | `bm_wgsl`, `bm_wgsl_suite` |
-| `bm_storybook_codegen/` | [Build or check the browser catalog](docs/guides/industrial-components.md#inspect-a-component), the SVG sprite sheet and 18 reference panels from the Blood libraries. | `bm_storybook`, `bm_theme`, `bm_ui_draw`, `bm_font`, `bm_wm`, `bm_icon_pack` |
+| `bm_storybook_codegen/` | [Build or check the browser catalog](docs/guides/industrial-components.md#check-the-hosted-docs), the SVG sprite sheet and 18 reference panels from the Blood libraries. | `bm_storybook`, `bm_theme`, `bm_ui_draw`, `bm_font`, `bm_wm`, `bm_icon_pack` |
 | `libs/magic/bm_magic_motion/` | Pure-Blood (`caps: []`) **Magic Page motion primitives over native `motion` + `verify`**: CRT `Boot`, circular `Arm` wavefront skin-flip w/ continuous mid-flight reversal, `FlingDeck`/`Coast`, 4-corner `FocusBracket`/`ValueKeys` & `.cues` `CueSheet`/`Flow` (`10/10`, `373.6 ns` wavefront) | `motion`, `verify` |
 | `libs/magic/bm_magic_instruments/` | Pure-Blood (`caps: []`) **Magic Page kinetic instruments over native `math` + `motion` + `std.simd`**: `RingInstrument`/`RingStack`, `TrackPlot`/`Callout`, woven `Iris`, **2,000-dot SoA+SIMD `f32x4` `Swarm` (`7.15 µs`)**, `Skein`, 7-piece `Reticle`, `WireRoute`, `Well`, `ReadingBand`, `WaitingLine` & `Alarm` (`9/9`) | `math`, `motion`, `verify` |
 | `libs/magic/bm_magic_looks/` | Pure-Blood (`caps: []`) **Magic Page visual looks & hand-overs over native `color` + `math`**: dual `Skins`/`Crossing`, `FanDial`, `Bone` & `Halftone` dot screens, 5×7 `DotType` & `SliceCut`, `LayerTilt`, `MacroCam` 3×3 homography (`484.5 ns`), `Relief`/`GlassSlab`, `RainMask`, `SwitchOff`/`Shatter` & `RiseChart` (`9/9`) | `color`, `math`, `verify` |
@@ -404,7 +406,7 @@ blood check
 ./scripts/compile_wgsl.sh
 BLOOD_NO_VERDICT_CACHE=1 blood test --timeout 180 --show-output
 
-# Serve the playground, Storybook and 45 browser studios. Stop the server with Ctrl+C.
+# Serve the playground, Storybook and browser studios. Stop the server with Ctrl+C.
 python3 -m http.server 8080 --directory docs
 
 # Build selected native examples.

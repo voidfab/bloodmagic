@@ -15,7 +15,7 @@
     ["Scan", "Parse", "MeshOpt", "Atlas", "LightBake", "Compress", "LODGen", "Hash", "Pack", "Manifest"],
     ["Fetch", "CompileA", "CompileB", "Lint", "Codegen", "LinkA", "UnitTest", "LinkB", "Bundle", "Sign"],
   ];
-  const LANE_COLORS = ["#52b2cf", "#5ec79d", "#d99b52", "#9e86e8", "#d96c7b", "#6ecde6"];
+  const LANE_COLORS = ["#ff713d", "#9bd8b2", "#f6cb73", "#b7a3da", "#ff8176", "#9ccbdb"];
 
   const PARAM_IDS = {
     cam_t: 0, t: 0,
@@ -76,7 +76,6 @@
   let W = 960;
   let H = 600;
   let dpr = 1;
-  let lastTs = 0;
   let ganttHits = [];
 
   function hexHash(h) {
@@ -419,7 +418,7 @@
         return { ok: true, status: "OK", running: tel()[TEL.RUN] > 0.5 };
       }
       if (a === "step") {
-        wasm.step_studio(Number.isFinite(Number(payload)) ? Number(payload) : 0.05); syncDom();
+        StudioWorkspace.step(wasm, tel()[TEL.RUN] > .5, Number.isFinite(Number(payload)) ? Number(payload) : 0.05); syncDom();
         return { ok: true, status: "OK", hash: hexHash(wasm.get_hash()) };
       }
       if (a === "reset") {
@@ -485,7 +484,7 @@
     const t = tel();
     const mode = wasm.get_mode();
     setText("b-hash", hexHash(wasm.get_hash()));
-    setText("btn-run", t[TEL.RUN] > 0.5 ? "Pause" : "Run");
+    setText("btn-run", t[TEL.RUN] > 0.5 ? "Pause" : "Play");
     setText("ctl-title", MODE_TITLES[mode]);
     setText("ctl-sub", `mode=${MODES[mode]}`);
     for (let i = 0; i < 4; i++) {
@@ -526,25 +525,7 @@
   }
 
   function resize() {
-    if (!stage || typeof window === "undefined") return;
-    const r = stage.parentElement.getBoundingClientRect();
-    W = Math.max(360, Math.floor(r.width));
-    H = Math.max(320, Math.floor(r.height));
-    dpr = Math.min(2, window.devicePixelRatio || 1);
-    stage.width = Math.floor(W * dpr);
-    stage.height = Math.floor(H * dpr);
-  }
-
-  function drawBg() {
-    const g = ctx.createLinearGradient(0, 0, 0, H);
-    g.addColorStop(0, "#0c1320");
-    g.addColorStop(1, "#070b12");
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, W, H);
-    ctx.strokeStyle = "rgba(140, 205, 225, 0.045)";
-    ctx.lineWidth = 1;
-    for (let x = 0; x < W; x += 48) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
-    for (let y = 0; y < H; y += 48) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+    ({ W, H, dpr } = StudioWorkspace.resize(stage, ctx));
   }
 
   function drawCamera() {
@@ -556,12 +537,12 @@
     const toMap = (x, z) => [cx + x * sc, cy + z * sc];
 
     ctx.save();
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.25)";
+    ctx.strokeStyle = "rgba(255, 113, 61, 0.25)";
     ctx.lineWidth = 1;
     ctx.strokeRect(14, 56, splitX - 24, H - 84);
 
     // Rail curve
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.72)";
+    ctx.strokeStyle = "rgba(255, 113, 61, 0.72)";
     ctx.lineWidth = 2.2;
     ctx.beginPath();
     cam.rail.forEach((p, i) => {
@@ -574,8 +555,8 @@
     // Control points
     for (const p of cam.ctrl) {
       const [x, y] = toMap(p[0], p[2]);
-      ctx.fillStyle = "#132333";
-      ctx.strokeStyle = "#52b2cf";
+      ctx.fillStyle = "#1b1e21";
+      ctx.strokeStyle = "#ff713d";
       ctx.lineWidth = 1.4;
       ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
     }
@@ -588,8 +569,8 @@
     const halfFov = ((cam.fov * 1.6 * 0.5) * Math.PI) / 180;
     const nearR = cam.near * sc;
     const farR = Math.min(cam.far, 28) * sc;
-    ctx.fillStyle = "rgba(82, 178, 207, 0.10)";
-    ctx.strokeStyle = "rgba(94, 199, 157, 0.65)";
+    ctx.fillStyle = "rgba(255, 113, 61, 0.10)";
+    ctx.strokeStyle = "rgba(155, 216, 178, 0.65)";
     ctx.lineWidth = 1.3;
     ctx.beginPath();
     ctx.moveTo(mx + Math.cos(baseAng - halfFov) * nearR, my + Math.sin(baseAng - halfFov) * nearR);
@@ -603,62 +584,62 @@
     // Targets
     for (const tg of cam.targets) {
       const [x, y] = toMap(tg.pos[0], tg.pos[2]);
-      const col = tg.status === "visible" ? "#5ec79d" : tg.status === "clipped" ? "#d96c7b" : "#587082";
+      const col = tg.status === "visible" ? "#9bd8b2" : tg.status === "clipped" ? "#ff8176" : "#687175";
       ctx.fillStyle = col;
       ctx.beginPath(); ctx.arc(x, y, 3.5 + tg.r * 2, 0, Math.PI * 2); ctx.fill();
     }
-    ctx.fillStyle = "#e8f1f6";
+    ctx.fillStyle = "#f3f2eb";
     ctx.beginPath(); ctx.arc(mx, my, 6.5, 0, Math.PI * 2); ctx.fill();
-    ctx.strokeStyle = "#52b2cf"; ctx.lineWidth = 2; ctx.stroke();
+    ctx.strokeStyle = "#ff713d"; ctx.lineWidth = 2; ctx.stroke();
 
     // Perspective viewport preview (right)
     const vx = splitX + 6;
     const vy = 56;
     const vw = W - vx - 14;
     const vh = H - 150;
-    ctx.fillStyle = "#080e18";
+    ctx.fillStyle = "#090b0c";
     ctx.fillRect(vx, vy, vw, vh);
-    ctx.strokeStyle = "rgba(140, 205, 225, 0.28)";
+    ctx.strokeStyle = "rgba(157, 167, 170, 0.28)";
     ctx.strokeRect(vx, vy, vw, vh);
     ctx.save();
     ctx.beginPath(); ctx.rect(vx, vy, vw, vh); ctx.clip();
     const horizon = vy + vh * 0.5 + cam.shakeDeg[0] * 3.5;
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.24)";
+    ctx.strokeStyle = "rgba(255, 113, 61, 0.24)";
     ctx.beginPath(); ctx.moveTo(vx, horizon); ctx.lineTo(vx + vw, horizon); ctx.stroke();
     for (const tg of cam.targets) {
       if (tg.status !== "visible") continue;
       const sx = vx + (tg.ndc[0] * 0.5 + 0.5) * vw;
       const sy = vy + (0.5 - tg.ndc[1] * 0.5) * vh;
       const rad = Math.max(4, Math.min(34, (tg.r * vh * 0.45) / Math.max(2, tg.depth)));
-      ctx.fillStyle = "rgba(94, 199, 157, 0.26)";
-      ctx.strokeStyle = "#5ec79d";
+      ctx.fillStyle = "rgba(155, 216, 178, 0.26)";
+      ctx.strokeStyle = "#9bd8b2";
       ctx.lineWidth = 1.6;
       ctx.beginPath(); ctx.arc(sx, sy, rad, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-      ctx.fillStyle = "#e8f1f6";
-      ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = "#f3f2eb";
+      ctx.font = "400 10px 'JetBrains Mono', monospace";
       ctx.fillText(`#${tg.id}`, sx - 6, sy + 3);
     }
     ctx.restore();
 
     // Trauma^2 meter
     const my2 = vy + vh + 14;
-    ctx.fillStyle = "#0c1320";
+    ctx.fillStyle = "#0e1012";
     ctx.fillRect(vx, my2, vw, 44);
-    ctx.strokeStyle = "rgba(140, 205, 225, 0.16)";
+    ctx.strokeStyle = "rgba(157, 167, 170, 0.16)";
     ctx.strokeRect(vx, my2, vw, 44);
-    ctx.fillStyle = "#d99b52";
+    ctx.fillStyle = "#f6cb73";
     ctx.fillRect(vx + 10, my2 + 24, (vw - 20) * cam.trauma, 6);
-    ctx.fillStyle = "#52b2cf";
+    ctx.fillStyle = "#ff713d";
     ctx.fillRect(vx + 10, my2 + 33, (vw - 20) * cam.shake, 6);
-    ctx.fillStyle = "#8ea7b8";
-    ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#9da7aa";
+    ctx.font = "400 10.5px 'JetBrains Mono', monospace";
     ctx.fillText(`trauma=${cam.trauma.toFixed(2)}  trauma²=${cam.shake.toFixed(2)}  p/y/r=(${cam.shakeDeg.map((v) => v.toFixed(1)).join("°,")}°)`, vx + 10, my2 + 16);
 
-    ctx.fillStyle = "#e8f1f6";
-    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#f3f2eb";
+    ctx.font = "400 12px 'JetBrains Mono', monospace";
     ctx.fillText(`Catmull-Rom 3D Rail & Frustum  |  t=${cam.t.toFixed(3)}  pos=(${cam.pos.join(", ")})  vis=${cam.visible}/12`, 16, 30);
-    ctx.fillStyle = "#8ea7b8";
-    ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#9da7aa";
+    ctx.font = "400 10.5px 'JetBrains Mono', monospace";
     ctx.fillText(`Mint = visible  ·  Rose = near/far clipped  ·  Slate = frustum culled  ·  FOV=${cam.fov}°`, 16, 46);
     ctx.restore();
   }
@@ -668,7 +649,7 @@
     const px = 62, py = 72, pw = W - 260, ph = H - 148;
     ctx.fillStyle = "rgba(11, 16, 26, 0.85)";
     ctx.fillRect(px, py, pw, ph);
-    ctx.strokeStyle = "rgba(140, 205, 225, 0.22)";
+    ctx.strokeStyle = "rgba(157, 167, 170, 0.22)";
     ctx.strokeRect(px, py, pw, ph);
 
     const maxSse = 42;
@@ -685,7 +666,7 @@
     }
 
     // Active LOD step band
-    ctx.strokeStyle = "#9e86e8";
+    ctx.strokeStyle = "#b7a3da";
     ctx.lineWidth = 2;
     ctx.beginPath();
     lod.profile.forEach((p, i) => {
@@ -696,7 +677,7 @@
     ctx.stroke();
 
     // Geomorph curve
-    ctx.strokeStyle = "#5ec79d";
+    ctx.strokeStyle = "#9bd8b2";
     ctx.lineWidth = 2;
     ctx.beginPath();
     lod.profile.forEach((p, i) => {
@@ -707,7 +688,7 @@
     ctx.stroke();
 
     // SSE curve
-    ctx.strokeStyle = "#52b2cf";
+    ctx.strokeStyle = "#ff713d";
     ctx.lineWidth = 2.6;
     ctx.beginPath();
     lod.profile.forEach((p, i) => {
@@ -722,14 +703,14 @@
     ctx.setLineDash([4, 4]);
     ctx.beginPath(); ctx.moveTo(curX, py); ctx.lineTo(curX, py + ph); ctx.stroke();
     ctx.setLineDash([]);
-    ctx.fillStyle = "#e8f1f6";
+    ctx.fillStyle = "#f3f2eb";
     ctx.beginPath(); ctx.arc(curX, curY, 6, 0, Math.PI * 2); ctx.fill();
 
     // Mesh density morph preview card
     const rx = px + pw + 18, ry = py, rw = 166, rh = 200;
     ctx.fillStyle = "rgba(11, 16, 26, 0.9)";
     ctx.fillRect(rx, ry, rw, rh);
-    ctx.strokeStyle = "rgba(140, 205, 225, 0.25)";
+    ctx.strokeStyle = "rgba(157, 167, 170, 0.25)";
     ctx.strokeRect(rx, ry, rw, rh);
     const segs = [24, 14, 8, 5][lod.currentLod];
     const nextSegs = [14, 8, 5, 5][lod.currentLod];
@@ -748,18 +729,18 @@
       const a = (i / effSegs) * Math.PI * 2;
       ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(a) * rr, cy + Math.sin(a) * rr); ctx.stroke();
     }
-    ctx.fillStyle = "#e8f1f6";
-    ctx.font = "bold 12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#f3f2eb";
+    ctx.font = "400 12px 'JetBrains Mono', monospace";
     ctx.fillText(`LOD ${lod.currentLod}  (${effSegs} seg)`, rx + 18, ry + 174);
-    ctx.fillStyle = "#5ec79d";
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#9bd8b2";
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
     ctx.fillText(`geomorph t = ${lod.morph.toFixed(2)}`, rx + 18, ry + 190);
 
-    ctx.fillStyle = "#e8f1f6";
-    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#f3f2eb";
+    ctx.font = "400 12px 'JetBrains Mono', monospace";
     ctx.fillText(`LOD Screen-Space Error & Geomorph  |  dist=${lod.dist}m  sse=${lod.sse.toFixed(1)}px  LOD${lod.currentLod}  switches=${lod.switches}`, 16, 30);
-    ctx.fillStyle = "#8ea7b8";
-    ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#9da7aa";
+    ctx.font = "400 10.5px 'JetBrains Mono', monospace";
     ctx.fillText(`Cyan = SSE px  ·  Amber bands = hysteresis ±${Math.round(lod.band * 100)}%  ·  Mint = geomorph t ∈ [0,1]  ·  Violet = LOD step`, 16, 48);
   }
 
@@ -777,7 +758,7 @@
     }
     ctx.fillStyle = col.bgHex;
     ctx.beginPath(); ctx.arc(wx, wy, wr - 16, 0, Math.PI * 2); ctx.fill();
-    ctx.strokeStyle = "rgba(140,205,225,0.22)"; ctx.lineWidth = 1; ctx.stroke();
+    ctx.strokeStyle = "rgba(157, 167, 170,0.22)"; ctx.lineWidth = 1; ctx.stroke();
 
     // Harmony markers
     for (const sw of col.swatches) {
@@ -787,11 +768,11 @@
       ctx.strokeStyle = "rgba(232,241,246,0.45)";
       ctx.beginPath(); ctx.moveTo(wx, wy); ctx.lineTo(mx, my); ctx.stroke();
       ctx.fillStyle = sw.hex;
-      ctx.strokeStyle = "#070a10"; ctx.lineWidth = 2;
+      ctx.strokeStyle = "#050607"; ctx.lineWidth = 2;
       ctx.beginPath(); ctx.arc(mx, my, 9, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
     }
-    ctx.fillStyle = "#e8f1f6";
-    ctx.font = "bold 12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#f3f2eb";
+    ctx.font = "400 12px 'JetBrains Mono', monospace";
     ctx.fillText(col.schemeName, wx - 42, wy + 4);
 
     // Swatch cards (original vs CVD)
@@ -802,7 +783,7 @@
       const y = sy0;
       ctx.fillStyle = "rgba(11, 16, 26, 0.9)";
       ctx.fillRect(x, y, cw, H - 140);
-      ctx.strokeStyle = "rgba(140, 205, 225, 0.22)";
+      ctx.strokeStyle = "rgba(157, 167, 170, 0.22)";
       ctx.lineWidth = 1;
       ctx.strokeRect(x, y, cw, H - 140);
 
@@ -812,7 +793,7 @@
       ctx.fillStyle = col.bgHex;
       ctx.fillRect(x + 12, y + 92, cw - 24, 24);
       ctx.fillStyle = sw.hex;
-      ctx.font = "bold 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "400 11px 'JetBrains Mono', monospace";
       ctx.fillText(`Aa ${sw.contrastBg}:1`, x + 18, y + 108);
 
       // CVD swatch
@@ -824,21 +805,21 @@
       ctx.fillText(`CVD ${sw.contrastCvd}:1`, x + 16, y + 238);
 
       const grade = sw.contrastBg >= 7 ? "AAA" : sw.contrastBg >= 4.5 ? "AA" : sw.contrastBg >= 3 ? "AA+" : "FAIL";
-      ctx.fillStyle = sw.contrastBg >= 4.5 ? "#5ec79d" : "#d96c7b";
+      ctx.fillStyle = sw.contrastBg >= 4.5 ? "#9bd8b2" : "#ff8176";
       ctx.fillText(grade, x + 10, y + 278);
-      ctx.fillStyle = "#e8f1f6";
-      ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = "#f3f2eb";
+      ctx.font = "400 10.5px 'JetBrains Mono', monospace";
       ctx.fillText(sw.hex, x + 10, y + 298);
-      ctx.fillStyle = "#8ea7b8";
+      ctx.fillStyle = "#9da7aa";
       ctx.fillText(`L${sw.oklch[0].toFixed(2)} C${sw.oklch[1].toFixed(2)}`, x + 10, y + 316);
       ctx.fillText(`H${Math.round(sw.oklch[2])}°${sw.clipped ? " clip" : ""}`, x + 10, y + 334);
     });
 
-    ctx.fillStyle = "#e8f1f6";
-    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#f3f2eb";
+    ctx.font = "400 12px 'JetBrains Mono', monospace";
     ctx.fillText(`OKLCH Harmony & CVD Lab  |  ${col.schemeName} (${col.count})  CVD=${col.cvdName}  AA=${col.passAA}/${col.count}  min=${col.minContrast}:1`, 16, 30);
-    ctx.fillStyle = "#8ea7b8";
-    ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#9da7aa";
+    ctx.font = "400 10.5px 'JetBrains Mono', monospace";
     ctx.fillText(`Top = sRGB output vs BG ${col.bgHex}  ·  Bottom = simulated ${col.cvdName} vision  ·  WCAG 2.1 contrast`, 16, 48);
   }
 
@@ -852,10 +833,10 @@
     // Grid & ticks
     for (let t = 0; t <= maxT; t += Math.max(1, Math.ceil(maxT / 12))) {
       const x = xOf(t);
-      ctx.strokeStyle = "rgba(140, 205, 225, 0.10)";
+      ctx.strokeStyle = "rgba(157, 167, 170, 0.10)";
       ctx.beginPath(); ctx.moveTo(x, py); ctx.lineTo(x, py + dag.workers * laneH); ctx.stroke();
-      ctx.fillStyle = "#587082";
-      ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = "#687175";
+      ctx.font = "400 10px 'JetBrains Mono', monospace";
       ctx.fillText(`${t}t`, x - 6, py - 8);
     }
 
@@ -864,10 +845,10 @@
       const y = py + w * laneH;
       ctx.fillStyle = w % 2 === 0 ? "rgba(15, 22, 34, 0.65)" : "rgba(11, 16, 26, 0.55)";
       ctx.fillRect(px, y, pw, laneH - 4);
-      ctx.strokeStyle = "rgba(140, 205, 225, 0.12)";
+      ctx.strokeStyle = "rgba(157, 167, 170, 0.12)";
       ctx.strokeRect(px, y, pw, laneH - 4);
-      ctx.fillStyle = "#8ea7b8";
-      ctx.font = "bold 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = "#9da7aa";
+      ctx.font = "400 11px 'JetBrains Mono', monospace";
       ctx.fillText(`W${w}`, 32, y + laneH * 0.5 + 3);
     }
 
@@ -879,7 +860,7 @@
         const p = dag.tasks[dep];
         const x1 = xOf(p.end), y1 = py + p.lane * laneH + (laneH - 4) * 0.5;
         const x2 = xOf(tk.start), y2 = py + tk.lane * laneH + (laneH - 4) * 0.5;
-        ctx.strokeStyle = tk.critical && p.critical ? "rgba(217, 108, 123, 0.72)" : "rgba(140, 205, 225, 0.18)";
+        ctx.strokeStyle = tk.critical && p.critical ? "rgba(217, 108, 123, 0.72)" : "rgba(157, 167, 170, 0.18)";
         ctx.beginPath();
         ctx.moveTo(x1, y1);
         ctx.bezierCurveTo((x1 + x2) * 0.5, y1, (x1 + x2) * 0.5, y2, x2, y2);
@@ -894,13 +875,13 @@
       const y = py + tk.lane * laneH + 7;
       const h = laneH - 18;
       const isSel = tk.id === dag.selected;
-      ctx.fillStyle = tk.critical ? "rgba(217, 108, 123, 0.34)" : "rgba(82, 178, 207, 0.28)";
-      ctx.strokeStyle = isSel ? "#e8f1f6" : tk.critical ? "#d96c7b" : LANE_COLORS[tk.lane % LANE_COLORS.length];
+      ctx.fillStyle = tk.critical ? "rgba(217, 108, 123, 0.34)" : "rgba(255, 113, 61, 0.28)";
+      ctx.strokeStyle = isSel ? "#f3f2eb" : tk.critical ? "#ff8176" : LANE_COLORS[tk.lane % LANE_COLORS.length];
       ctx.lineWidth = isSel ? 2.4 : 1.6;
       ctx.fillRect(x, y, w, h);
       ctx.strokeRect(x, y, w, h);
-      ctx.fillStyle = "#e8f1f6";
-      ctx.font = "bold 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = "#f3f2eb";
+      ctx.font = "400 10.5px 'JetBrains Mono', monospace";
       ctx.fillText(`${tk.name}`, x + 6, y + h * 0.5 + 3);
       ganttHits.push({ id: tk.id, x, y, w, h });
     }
@@ -910,33 +891,33 @@
     const dy = H - 86;
     ctx.fillStyle = "rgba(11, 16, 26, 0.9)";
     ctx.fillRect(18, dy, W - 36, 48);
-    ctx.strokeStyle = "rgba(140, 205, 225, 0.22)";
+    ctx.strokeStyle = "rgba(157, 167, 170, 0.22)";
     ctx.strokeRect(18, dy, W - 36, 48);
-    ctx.fillStyle = sel.critical ? "#d96c7b" : "#5ec79d";
-    ctx.font = "bold 12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = sel.critical ? "#ff8176" : "#9bd8b2";
+    ctx.font = "400 12px 'JetBrains Mono', monospace";
     ctx.fillText(`#${sel.id} ${sel.name}  [${sel.critical ? "CRITICAL" : "SLACK=" + sel.slack + "t"}]`, 32, dy + 20);
-    ctx.fillStyle = "#8ea7b8";
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#9da7aa";
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
     ctx.fillText(`dur=${sel.dur}t  EST=${sel.est}  EFT=${sel.eft}  LST=${sel.lst}  LFT=${sel.lft}  lane=W${sel.lane} [${sel.start}..${sel.end}]  deps=[${sel.deps.join(",")}]`, 32, dy + 38);
 
-    ctx.fillStyle = "#e8f1f6";
-    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#f3f2eb";
+    ctx.font = "400 12px 'JetBrains Mono', monospace";
     ctx.fillText(`DAG Task Scheduler & Gantt  |  ${dag.presetName}  workers=${dag.workers}  makespan=${dag.makespan}t  crit=${dag.criticalLength}t (${dag.criticalCount})  util=${(dag.utilization * 100).toFixed(1)}%`, 16, 30);
-    ctx.fillStyle = "#8ea7b8";
-    ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#9da7aa";
+    ctx.font = "400 10.5px 'JetBrains Mono', monospace";
     ctx.fillText(`Rose = zero-slack critical path  ·  Click any bar to inspect EST/EFT/LST/LFT`, 16, 48);
   }
 
   function render() {
     if (!ctx || !wasm) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    drawBg();
+    StudioWorkspace.grid(ctx, W, H);
     const mode = wasm.get_mode();
     if (mode === 0) drawCamera();
     else if (mode === 1) drawLod();
     else if (mode === 2) drawColor();
     else drawDag();
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
     ctx.fillStyle = "rgba(142, 167, 184, 0.80)";
     ctx.fillText(`mode=${MODES[mode]}  hash=${hexHash(wasm.get_hash())}`, 14, H - 12);
   }
@@ -971,25 +952,15 @@
     stage.addEventListener("pointerdown", (e) => {
       if (!wasm || wasm.get_mode() !== 3) return;
       const r = stage.getBoundingClientRect();
-      const x = e.clientX - r.left, y = e.clientY - r.top;
+      const x = (e.clientX - r.left) * W / r.width, y = (e.clientY - r.top) * H / r.height;
       for (const h of ganttHits) {
         if (x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h) { api.dispatch("dag_select", h.id); return; }
       }
     });
   }
 
-  function frame(ts) {
-    const dt = lastTs ? Math.min(0.04, Math.max(0.004, (ts - lastTs) / 1000)) : 1 / 60;
-    lastTs = ts;
-    if (wasm) {
-      wasm.step_studio(dt);
-      render();
-      if ((Math.round(tel()[TEL.FRAME]) % 10) === 0) syncDom();
-    }
-    requestAnimationFrame(frame);
-  }
-
   async function boot() {
+    await StudioUI.loadFonts();
     resize();
     bindEvents();
     try {
@@ -1000,10 +971,9 @@
       setText("b-imports", String(importCount));
       setText("b-bytes", `${(wasmBytes / 1024).toFixed(1)} KB`);
       setText("b-exports", String(exportCount));
-      syncDom();
       const out = $("mcp-out");
       if (out) out.textContent = JSON.stringify({ ready: true, protocolVersion: "2024-11-05", tools: TOOLS.map((x) => x.name) }, null, 2);
-      requestAnimationFrame(frame);
+      StudioWorkspace.start({ wasm, running: () => tel()[TEL.RUN] > .5, render, syncDom });
     } catch (err) {
       const el = $("err");
       if (el) { el.style.display = "block"; el.textContent = `WASM boot failed: ${err && err.message ? err.message : String(err)}`; }

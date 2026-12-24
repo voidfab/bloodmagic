@@ -41,7 +41,6 @@
   let W = 960;
   let H = 600;
   let dpr = 1;
-  let lastTs = 0;
   let dragging = false;
   let lastPx = 0;
   let lastPy = 0;
@@ -302,7 +301,7 @@
       if (tab && tab.setAttribute) tab.setAttribute("aria-selected", i === mode ? "true" : "false");
     }
     const running = t[TEL.RUN] > 0.5;
-    setText("btn-run", running ? "Pause" : "Resume");
+    setText("btn-run", running ? "Pause" : "Play");
     toggleClass("btn-run", "active", running);
 
     setText("val-wind", `${t[TEL.WIND].toFixed(1)} m/s`); setVal("ctl-wind", t[TEL.WIND]);
@@ -322,14 +321,7 @@
   }
 
   function resize() {
-    if (!stage || !stage.parentElement) return;
-    const rect = stage.parentElement.getBoundingClientRect();
-    dpr = Math.min(2, window.devicePixelRatio || 1);
-    W = Math.max(320, Math.round(rect.width));
-    H = Math.max(240, Math.round(rect.height));
-    stage.width = Math.round(W * dpr);
-    stage.height = Math.round(H * dpr);
-    if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ({ W, H, dpr } = StudioWorkspace.resize(stage, ctx));
   }
 
   function drawSkyAndClouds(horizonY, mode) {
@@ -396,7 +388,7 @@
         const alpha = Math.min(0.26, beam * 0.14);
         const rg = ctx.createLinearGradient(sunX, sunY, bx + dx * 0.35, horizonY + dy * 0.45);
         rg.addColorStop(0, `rgba(194, 232, 245, ${alpha})`);
-        rg.addColorStop(0.6, `rgba(82, 178, 207, ${alpha * 0.55})`);
+        rg.addColorStop(0.6, `rgba(255, 113, 61, ${alpha * 0.55})`);
         rg.addColorStop(1, "rgba(60, 153, 184, 0)");
         ctx.fillStyle = rg;
         ctx.beginPath();
@@ -489,7 +481,7 @@
         if (mode === 1 || avgF > 0.16) {
           ctx.strokeStyle = avgF > 0.16
             ? `rgba(196, 240, 250, ${Math.min(0.85, avgF * 0.9)})`
-            : "rgba(82, 178, 207, 0.26)";
+            : "rgba(255, 113, 61, 0.26)";
           ctx.lineWidth = avgF > 0.24 ? 1.25 : 0.7;
           ctx.stroke();
         }
@@ -538,7 +530,7 @@
       const g = Math.round(30 + sh * 116);
       const b = Math.round(44 + sh * 134);
       ctx.fillStyle = mode === 3 ? `rgba(${r},${g},${b},0.64)` : `rgba(${r},${g},${b},0.84)`;
-      ctx.strokeStyle = mode === 3 ? "rgba(130, 218, 240, 0.55)" : "rgba(140, 205, 225, 0.24)";
+      ctx.strokeStyle = mode === 3 ? "rgba(130, 218, 240, 0.55)" : "rgba(157, 167, 170, 0.24)";
       ctx.lineWidth = mode === 3 ? 1.0 : 0.7;
       ctx.beginPath();
       ctx.moveTo(q.a.x, q.a.y);
@@ -565,14 +557,14 @@
     } else if (mode === 2) {
       drawSkyAndClouds(horizonY, 2);
     } else {
-      ctx.fillStyle = "#070b12";
+      ctx.fillStyle = "#050607";
       ctx.fillRect(0, 0, W, H);
       drawArch(horizonY, 3);
     }
 
     const t = tel();
     ctx.save();
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
     ctx.fillStyle = "rgba(232, 241, 246, 0.84)";
     ctx.fillText(`MODE: ${MODE_LABELS[mode].toUpperCase()} · WIND ${t[TEL.WIND].toFixed(1)} m/s · SWELL ${t[TEL.SWELL].toFixed(2)} m`, 14, 24);
     ctx.fillStyle = "rgba(142, 167, 184, 0.78)";
@@ -631,18 +623,8 @@
     }, { passive: false });
   }
 
-  function frame(ts) {
-    const dt = lastTs ? Math.min(0.04, Math.max(0.004, (ts - lastTs) / 1000)) : 1 / 60;
-    lastTs = ts;
-    if (wasm) {
-      wasm.step_studio(dt);
-      render();
-      if ((Math.round(tel()[TEL.FRAME]) % 8) === 0) syncDom();
-    }
-    requestAnimationFrame(frame);
-  }
-
   async function boot() {
+    await StudioUI.loadFonts();
     resize();
     bindEvents();
     try {
@@ -665,10 +647,9 @@
       setText("b-imports", String(importCount));
       setText("b-bytes", `${(wasmBytes / 1024).toFixed(1)} KB`);
       setText("b-exports", String(exportCount));
-      syncDom();
       const out = $("mcp-out");
       if (out) out.textContent = JSON.stringify({ ready: true, protocolVersion: "2024-11-05", tools: TOOLS.map((x) => x.name) }, null, 2);
-      requestAnimationFrame(frame);
+      StudioWorkspace.start({ wasm, running: () => tel()[TEL.RUN] > .5, render, syncDom });
     } catch (err) {
       const el = $("err");
       if (el) {

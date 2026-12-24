@@ -1639,6 +1639,8 @@
     const inst = await WebAssembly.instantiate(mod, {});
     wasm = inst.exports;
     wasm.init_magic(0);
+    const page = StudioUI.initialMode(4);
+    if (page) wasm.set_page(page);
     globals = new Uint32Array(wasm.memory.buffer, wasm.get_globals_ptr(), 50);
     $("bdg-wasm").textContent = `${(wasmBytes / 1024).toFixed(1)} KB · ${importCount} imports`;
     bindEvents();

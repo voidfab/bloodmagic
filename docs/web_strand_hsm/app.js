@@ -78,7 +78,6 @@
   let W = 960;
   let H = 600;
   let dpr = 1;
-  let lastTs = 0;
 
   function hexHash(h) { return "0x" + (h >>> 0).toString(16).padStart(8, "0"); }
   function tel() { return new Float32Array(memory.buffer, wasm.get_tel_ptr(), 64); }
@@ -371,7 +370,7 @@
         return { ok: true, status: "OK", mode: m, modeName: MODES[m], hash: hexHash(wasm.get_hash()) };
       }
       if (a === "toggle_run") { wasm.set_running(tel()[TEL.RUN] > 0.5 ? 0 : 1); syncDom(); return { ok: true, status: "OK", running: tel()[TEL.RUN] > 0.5 }; }
-      if (a === "step") { wasm.step_studio(Number.isFinite(Number(payload)) ? Number(payload) : 0.04); syncDom(); return { ok: true, status: "OK", hash: hexHash(wasm.get_hash()) }; }
+      if (a === "step") { StudioWorkspace.step(wasm, tel()[TEL.RUN] > .5, Number.isFinite(Number(payload)) ? Number(payload) : 0.04); syncDom(); return { ok: true, status: "OK", hash: hexHash(wasm.get_hash()) }; }
       if (a === "reset") { wasm.init_studio(42); syncDom(); return { ok: true, status: "OK", hash: hexHash(wasm.get_hash()) }; }
       if (a === "spl_preset") { const fl = wasm.spl_set_preset(Number(payload) | 0); syncDom(); return { ok: true, status: "OK", flips: fl, hash: hexHash(wasm.get_hash()) }; }
       if (a === "spl_shape") { wasm.set_param(4, Number(payload) | 0); syncDom(); return { ok: true, status: "OK", shape: Number(payload) | 0 }; }
@@ -414,13 +413,7 @@
   }
 
   function resize() {
-    if (!stage || typeof window === "undefined") return;
-    const r = stage.getBoundingClientRect();
-    W = Math.max(320, Math.round(r.width));
-    H = Math.max(240, Math.round(r.height));
-    dpr = Math.min(2, window.devicePixelRatio || 1);
-    stage.width = Math.round(W * dpr);
-    stage.height = Math.round(H * dpr);
+    ({ W, H, dpr } = StudioWorkspace.resize(stage, ctx));
   }
 
   function syncDom() {
@@ -430,7 +423,7 @@
     setText("b-hash", hexHash(wasm.get_hash()));
     setText("ctl-title", MODE_TITLES[mode]);
     setText("ctl-sub", `mode=${MODES[mode]}`);
-    setText("btn-run", t[TEL.RUN] > 0.5 ? "Pause" : "Run");
+    setText("btn-run", t[TEL.RUN] > 0.5 ? "Pause" : "Play");
     for (let i = 0; i < 4; i++) {
       toggleClass(`mode-${i}`, "active", i === mode);
       toggleClass(`grp-${i}`, "hidden", i !== mode);
@@ -463,16 +456,6 @@
     for (let i = 0; i <= 4; i++) toggleClass(`btn-pf-${i}`, "active", i === pf);
   }
 
-  function drawBg() {
-    ctx.fillStyle = "#070b12";
-    ctx.fillRect(0, 0, W, H);
-    ctx.strokeStyle = "rgba(140, 205, 225, 0.055)";
-    ctx.lineWidth = 1;
-    const step = 36;
-    for (let x = step; x < W; x += step) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
-    for (let y = step; y < H; y += step) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
-  }
-
   function proj3(p, cx, cy, scale, yawDeg) {
     const yaw = (yawDeg * Math.PI) / 180;
     const pit = 0.36;
@@ -491,7 +474,7 @@
     const frames = isBishop ? spl.bishop : spl.frenet;
     const rad = spl.radius;
 
-    ctx.strokeStyle = isBishop ? "rgba(82, 178, 207, 0.55)" : "rgba(217, 108, 123, 0.55)";
+    ctx.strokeStyle = isBishop ? "rgba(255, 113, 61, 0.55)" : "rgba(217, 108, 123, 0.55)";
     ctx.lineWidth = 1.1;
     const closed = spl.preset !== 1;
     const segs = closed ? n : n - 1;
@@ -505,7 +488,7 @@
         const b0 = proj3([p0[0] + f0[0] * rad, p0[1] + f0[1] * rad, p0[2] + f0[2] * rad], cx, cy, scale, spl.yaw);
         const a1 = proj3([p1[0] - f1[0] * rad, p1[1] - f1[1] * rad, p1[2] - f1[2] * rad], cx, cy, scale, spl.yaw);
         const b1 = proj3([p1[0] + f1[0] * rad, p1[1] + f1[1] * rad, p1[2] + f1[2] * rad], cx, cy, scale, spl.yaw);
-        ctx.fillStyle = isBishop ? "rgba(82, 178, 207, 0.14)" : (spl.twist[i].flip ? "rgba(217, 108, 123, 0.34)" : "rgba(217, 108, 123, 0.13)");
+        ctx.fillStyle = isBishop ? "rgba(255, 113, 61, 0.14)" : (spl.twist[i].flip ? "rgba(217, 108, 123, 0.34)" : "rgba(217, 108, 123, 0.13)");
         ctx.beginPath(); ctx.moveTo(a0[0], a0[1]); ctx.lineTo(b0[0], b0[1]); ctx.lineTo(b1[0], b1[1]); ctx.lineTo(a1[0], a1[1]); ctx.closePath(); ctx.fill();
         ctx.stroke();
       } else {
@@ -520,7 +503,7 @@
     }
 
     // Centerline & probe triad
-    ctx.strokeStyle = "#e8f1f6";
+    ctx.strokeStyle = "#f3f2eb";
     ctx.lineWidth = 1.6;
     ctx.beginPath();
     for (let i = 0; i < n; i++) {
@@ -535,11 +518,11 @@
     const o = proj3(pp, cx, cy, scale, spl.yaw);
     const pn = proj3([pp[0] + pf[0] * 0.72, pp[1] + pf[1] * 0.72, pp[2] + pf[2] * 0.72], cx, cy, scale, spl.yaw);
     const pb = proj3([pp[0] + pf[3] * 0.72, pp[1] + pf[4] * 0.72, pp[2] + pf[5] * 0.72], cx, cy, scale, spl.yaw);
-    ctx.strokeStyle = "#5ec79d"; ctx.lineWidth = 2.4; ctx.beginPath(); ctx.moveTo(o[0], o[1]); ctx.lineTo(pn[0], pn[1]); ctx.stroke();
-    ctx.strokeStyle = "#d99b52"; ctx.lineWidth = 2.4; ctx.beginPath(); ctx.moveTo(o[0], o[1]); ctx.lineTo(pb[0], pb[1]); ctx.stroke();
+    ctx.strokeStyle = "#9bd8b2"; ctx.lineWidth = 2.4; ctx.beginPath(); ctx.moveTo(o[0], o[1]); ctx.lineTo(pn[0], pn[1]); ctx.stroke();
+    ctx.strokeStyle = "#f6cb73"; ctx.lineWidth = 2.4; ctx.beginPath(); ctx.moveTo(o[0], o[1]); ctx.lineTo(pb[0], pb[1]); ctx.stroke();
 
     ctx.fillStyle = color;
-    ctx.font = "bold 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
     ctx.fillText(title, cx - 108, 72);
   }
 
@@ -547,14 +530,14 @@
     const spl = readSpline();
     const scale = Math.min(W * 0.50, H * 0.76);
     const midY = H * 0.42;
-    drawSweepPanel(spl, W * 0.27, midY, scale, true, "#52b2cf", `BISHOP  max=${spl.bishopMaxDeg}°  sum=${spl.bishopTotalDeg}°`);
-    drawSweepPanel(spl, W * 0.73, midY, scale, false, "#d96c7b", `FRENET  max=${spl.frenetMaxDeg}°  flips=${spl.frenetFlips}`);
+    drawSweepPanel(spl, W * 0.27, midY, scale, true, "#ff713d", `BISHOP  max=${spl.bishopMaxDeg}°  sum=${spl.bishopTotalDeg}°`);
+    drawSweepPanel(spl, W * 0.73, midY, scale, false, "#ff8176", `FRENET  max=${spl.frenetMaxDeg}°  flips=${spl.frenetFlips}`);
 
     // Twist stability chart along bottom
     const gx = 32, gy = H - 152, gw = W - 64, gh = 112;
     ctx.fillStyle = "rgba(11, 16, 26, 0.86)";
     ctx.fillRect(gx, gy, gw, gh);
-    ctx.strokeStyle = "rgba(140, 205, 225, 0.20)";
+    ctx.strokeStyle = "rgba(157, 167, 170, 0.20)";
     ctx.strokeRect(gx, gy, gw, gh);
     const maxA = Math.max(20, spl.frenetMaxDeg * 1.15, spl.bishopMaxDeg * 1.4);
 
@@ -577,14 +560,14 @@
       }
       ctx.stroke();
     };
-    plot("frenetDeg", "#d96c7b");
-    plot("bishopDeg", "#52b2cf");
+    plot("frenetDeg", "#ff8176");
+    plot("bishopDeg", "#ff713d");
 
-    ctx.fillStyle = "#e8f1f6";
-    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#f3f2eb";
+    ctx.font = "400 12px 'JetBrains Mono', monospace";
     ctx.fillText(`Bishop Parallel-Transport vs Frenet  |  ${spl.presetName}  ${spl.shape}  r=${spl.radius}  amp=${spl.twistAmp}`, 16, 28);
-    ctx.fillStyle = "#8ea7b8";
-    ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#9da7aa";
+    ctx.font = "400 10.5px 'JetBrains Mono', monospace";
     ctx.fillText(`Step-to-step normal twist (deg) — Cyan=Bishop (smooth)  Rose=Frenet (flips>45°=${spl.frenetFlips})`, gx + 8, gy + 15);
   }
 
@@ -596,12 +579,12 @@
     // Head collision sphere
     const hr = hair.headRadius * scale;
     const grad = ctx.createRadialGradient(cx - hr * 0.28, cy - hr * 0.32, hr * 0.08, cx, cy, hr);
-    grad.addColorStop(0, "rgba(82, 178, 207, 0.32)");
+    grad.addColorStop(0, "rgba(255, 113, 61, 0.32)");
     grad.addColorStop(0.65, "rgba(19, 26, 40, 0.90)");
     grad.addColorStop(1, "rgba(7, 10, 16, 0.96)");
     ctx.fillStyle = grad;
     ctx.beginPath(); ctx.arc(cx, cy, hr, 0, Math.PI * 2); ctx.fill();
-    ctx.strokeStyle = "rgba(140, 205, 225, 0.35)";
+    ctx.strokeStyle = "rgba(157, 167, 170, 0.35)";
     ctx.lineWidth = 1.6;
     ctx.stroke();
 
@@ -626,7 +609,7 @@
         ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
 
         if (b.col && n > 0) {
-          ctx.fillStyle = "#d99b52";
+          ctx.fillStyle = "#f6cb73";
           ctx.beginPath(); ctx.arc(x2, y2, 3.2, 0, Math.PI * 2); ctx.fill();
         }
       }
@@ -636,40 +619,40 @@
     const px = W - 268, py = 74, pw = 242, ph = H - 130;
     ctx.fillStyle = "rgba(11, 16, 26, 0.88)";
     ctx.fillRect(px, py, pw, ph);
-    ctx.strokeStyle = "rgba(140, 205, 225, 0.22)";
+    ctx.strokeStyle = "rgba(157, 167, 170, 0.22)";
     ctx.strokeRect(px, py, pw, ph);
-    ctx.fillStyle = "#e8f1f6";
-    ctx.font = "bold 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#f3f2eb";
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
     ctx.fillText("Kajiya-Kay Dual-Lobe Specular", px + 14, py + 22);
-    ctx.fillStyle = "#8ea7b8";
-    ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#9da7aa";
+    ctx.font = "400 10px 'JetBrains Mono', monospace";
     ctx.fillText(`shift1=${hair.shift1}  shift2=${hair.shift2}`, px + 14, py + 40);
     ctx.fillText(`light=${hair.lightDeg}°  wind=${hair.wind}`, px + 14, py + 56);
 
     const gy = py + 76, gh = ph - 120;
     for (let s = 0; s < hair.strands.length; s++) {
       const y = gy + s * (gh / hair.strands.length) + 12;
-      ctx.fillStyle = "#587082";
+      ctx.fillStyle = "#687175";
       ctx.fillText(`S${s}`, px + 12, y + 4);
       const nodes = hair.strands[s];
       for (let n = 0; n < nodes.length; n++) {
         const bx = px + 36 + n * 19;
         const v1 = Math.min(1, nodes[n].spec1 * 1.4);
         const v2 = Math.min(1, nodes[n].spec2 * 1.2);
-        ctx.fillStyle = `rgba(82, 178, 207, ${(0.12 + v1 * 0.88).toFixed(2)})`;
+        ctx.fillStyle = `rgba(255, 113, 61, ${(0.12 + v1 * 0.88).toFixed(2)})`;
         ctx.fillRect(bx, y - 6, 15, 7);
         ctx.fillStyle = `rgba(217, 155, 82, ${(0.12 + v2 * 0.88).toFixed(2)})`;
         ctx.fillRect(bx, y + 2, 15, 7);
       }
     }
-    ctx.fillStyle = "#52b2cf"; ctx.fillText("■ primary white-cyan lobe", px + 14, py + ph - 26);
-    ctx.fillStyle = "#d99b52"; ctx.fillText("■ secondary warm shift lobe", px + 14, py + ph - 12);
+    ctx.fillStyle = "#ff713d"; ctx.fillText("■ primary white-cyan lobe", px + 14, py + ph - 26);
+    ctx.fillStyle = "#f6cb73"; ctx.fillText("■ secondary warm shift lobe", px + 14, py + ph - 12);
 
-    ctx.fillStyle = "#e8f1f6";
-    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#f3f2eb";
+    ctx.font = "400 12px 'JetBrains Mono', monospace";
     ctx.fillText(`XPBD Hair Strands & Head-Sphere Collision  |  wind=${hair.wind}  gust=${hair.gust}  colls=${hair.collisions}  peakSpec=${hair.maxSpec}`, 16, 28);
-    ctx.fillStyle = "#8ea7b8";
-    ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#9da7aa";
+    ctx.font = "400 10.5px 'JetBrains Mono', monospace";
     ctx.fillText(`8 strands × 10 nodes (3 XPBD distance/collision iters)  ·  Amber dots = sphere contact projection`, 16, 46);
   }
 
@@ -682,10 +665,10 @@
     // Header
     ctx.fillStyle = "rgba(22, 34, 52, 0.90)";
     ctx.fillRect(tx, ty, tw, 30);
-    ctx.strokeStyle = "rgba(140, 205, 225, 0.25)";
+    ctx.strokeStyle = "rgba(157, 167, 170, 0.25)";
     ctx.strokeRect(tx, ty, tw, 30);
-    ctx.fillStyle = "#52b2cf";
-    ctx.font = "bold 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#ff713d";
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
     let cx = tx + 10;
     for (let i = 0; i < cols.length; i++) {
       ctx.fillText(cols[i], cx, ty + 19);
@@ -700,13 +683,13 @@
       const ry = ty + 32 + r * 36;
       ctx.fillStyle = r % 2 === 0 ? "rgba(13, 19, 30, 0.80)" : "rgba(10, 15, 24, 0.72)";
       ctx.fillRect(tx, ry, tw, 34);
-      ctx.strokeStyle = "rgba(140, 205, 225, 0.12)";
+      ctx.strokeStyle = "rgba(157, 167, 170, 0.12)";
       ctx.strokeRect(tx, ry, tw, 34);
       const vals = [g.label, String(g.count), g.sum.toFixed(1), g.mean.toFixed(1), g.min.toFixed(1), g.max.toFixed(1), g.p50.toFixed(1), g.p95.toFixed(1), `${g.sharePct.toFixed(1)}%`];
       cx = tx + 10;
       for (let i = 0; i < vals.length; i++) {
-        ctx.fillStyle = i === 0 ? "#e8f1f6" : (i === 7 ? "#d99b52" : "#9ed9ec");
-        ctx.font = i === 0 ? "bold 11px ui-monospace, SFMono-Regular, Menlo, monospace" : "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.fillStyle = i === 0 ? "#f3f2eb" : (i === 7 ? "#f6cb73" : "#9ccbdb");
+        ctx.font = i === 0 ? "400 11px 'JetBrains Mono', monospace" : "400 11px 'JetBrains Mono', monospace";
         ctx.fillText(vals[i], cx, ry + 21);
         cx += (cw[i] / 768) * (tw - 20);
       }
@@ -716,14 +699,14 @@
     const gty = ty + 32 + 4 * 36 + 4;
     ctx.fillStyle = "rgba(32, 68, 86, 0.42)";
     ctx.fillRect(tx, gty, tw, 34);
-    ctx.strokeStyle = "rgba(82, 178, 207, 0.45)";
+    ctx.strokeStyle = "rgba(255, 113, 61, 0.45)";
     ctx.strokeRect(tx, gty, tw, 34);
     const gt = piv.total;
     const gvals = ["TOTAL", String(gt.count), gt.sum.toFixed(1), gt.mean.toFixed(1), gt.min.toFixed(1), gt.max.toFixed(1), gt.p50.toFixed(1), gt.p95.toFixed(1), "100.0%"];
     cx = tx + 10;
     for (let i = 0; i < gvals.length; i++) {
-      ctx.fillStyle = "#e8f1f6";
-      ctx.font = "bold 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = "#f3f2eb";
+      ctx.font = "400 11px 'JetBrains Mono', monospace";
       ctx.fillText(gvals[i], cx, gty + 21);
       cx += (cw[i] / 768) * (tw - 20);
     }
@@ -736,53 +719,53 @@
       const bx = tx + 6 + i * (bw + 6);
       ctx.fillStyle = "rgba(11, 16, 26, 0.85)";
       ctx.fillRect(bx, by, bw, bh);
-      ctx.strokeStyle = "rgba(140, 205, 225, 0.16)";
+      ctx.strokeStyle = "rgba(157, 167, 170, 0.16)";
       ctx.strokeRect(bx, by, bw, bh);
 
       const sh = (g.sum / maxSum) * (bh - 52);
-      ctx.fillStyle = "rgba(82, 178, 207, 0.34)";
+      ctx.fillStyle = "rgba(255, 113, 61, 0.34)";
       ctx.fillRect(bx + 18, by + bh - 26 - sh, bw * 0.34, sh);
-      ctx.strokeStyle = "#52b2cf";
+      ctx.strokeStyle = "#ff713d";
       ctx.strokeRect(bx + 18, by + bh - 26 - sh, bw * 0.34, sh);
 
       const ph95 = (g.p95 / maxP95) * (bh - 52);
       const ph50 = (g.p50 / maxP95) * (bh - 52);
       ctx.fillStyle = "rgba(217, 155, 82, 0.34)";
       ctx.fillRect(bx + 26 + bw * 0.38, by + bh - 26 - ph95, bw * 0.34, ph95);
-      ctx.strokeStyle = "#d99b52";
+      ctx.strokeStyle = "#f6cb73";
       ctx.strokeRect(bx + 26 + bw * 0.38, by + bh - 26 - ph95, bw * 0.34, ph95);
-      ctx.strokeStyle = "#5ec79d"; ctx.lineWidth = 2.4;
+      ctx.strokeStyle = "#9bd8b2"; ctx.lineWidth = 2.4;
       ctx.beginPath(); ctx.moveTo(bx + 24 + bw * 0.38, by + bh - 26 - ph50); ctx.lineTo(bx + 28 + bw * 0.72, by + bh - 26 - ph50); ctx.stroke();
       ctx.lineWidth = 1;
 
-      ctx.fillStyle = "#e8f1f6";
-      ctx.font = "bold 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = "#f3f2eb";
+      ctx.font = "400 11px 'JetBrains Mono', monospace";
       ctx.fillText(g.label, bx + 12, by + bh - 8);
-      ctx.fillStyle = "#8ea7b8";
-      ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = "#9da7aa";
+      ctx.font = "400 10px 'JetBrains Mono', monospace";
       ctx.fillText(`sum / p95+p50`, bx + 12, by + 18);
     }
 
-    ctx.fillStyle = "#e8f1f6";
-    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#f3f2eb";
+    ctx.font = "400 12px 'JetBrains Mono', monospace";
     ctx.fillText(`Analytical Pivot Aggregator  |  ${piv.presetName}  group=${piv.groupName}  metric=${piv.metricName}  filter=${piv.filter >= 4 ? "ALL" : "F" + piv.filter}`, 16, 28);
-    ctx.fillStyle = "#8ea7b8";
-    ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#9da7aa";
+    ctx.font = "400 10.5px 'JetBrains Mono', monospace";
     ctx.fillText(`Cyan bar = Sum · Amber bar = P95 · Mint line = P50 median · ${gt.count} matched rows`, 16, 46);
   }
 
   function drawStateBox(x, y, w, h, label, active, extra, borderColor) {
-    ctx.fillStyle = active ? "rgba(82, 178, 207, 0.24)" : "rgba(13, 19, 30, 0.78)";
-    ctx.strokeStyle = active ? "#5ec79d" : (borderColor || "rgba(140, 205, 225, 0.26)");
+    ctx.fillStyle = active ? "rgba(255, 113, 61, 0.24)" : "rgba(13, 19, 30, 0.78)";
+    ctx.strokeStyle = active ? "#9bd8b2" : (borderColor || "rgba(157, 167, 170, 0.26)");
     ctx.lineWidth = active ? 2.4 : 1.2;
     ctx.fillRect(x, y, w, h);
     ctx.strokeRect(x, y, w, h);
-    ctx.fillStyle = active ? "#e9f9fe" : "#8ea7b8";
-    ctx.font = active ? "bold 11px ui-monospace, SFMono-Regular, Menlo, monospace" : "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = active ? "#f3f2eb" : "#9da7aa";
+    ctx.font = active ? "400 11px 'JetBrains Mono', monospace" : "400 11px 'JetBrains Mono', monospace";
     ctx.fillText(label, x + 8, y + 17);
     if (extra) {
-      ctx.fillStyle = "#5ec79d";
-      ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = "#9bd8b2";
+      ctx.font = "400 10px 'JetBrains Mono', monospace";
       ctx.fillText(extra, x + 8, y + h - 7);
     }
     ctx.lineWidth = 1;
@@ -795,7 +778,7 @@
     const inRunning = cur === 4 || cur === 5 || cur === 6 || cur === 7;
 
     // ROOT container
-    drawStateBox(22, 66, W - 306, H - 110, "ROOT", cur === 0, null, "rgba(140, 205, 225, 0.16)");
+    drawStateBox(22, 66, W - 306, H - 110, "ROOT", cur === 0, null, "rgba(157, 167, 170, 0.16)");
     // OFF
     drawStateBox(40, 108, 106, 62, "OFF (1)", cur === 1, `v=${hsm.visits[1]}`, null);
     // FAULT
@@ -803,62 +786,62 @@
 
     // ACTIVE composite
     const ax = 170, ay = 98, aw = W - 472, ah = H - 166;
-    drawStateBox(ax, ay, aw, ah, `ACTIVE (2)  ${hsm.history ? "[H=" + hsm.history + "]" : "[H=none]"}`, inActive, null, "rgba(82, 178, 207, 0.36)");
+    drawStateBox(ax, ay, aw, ah, `ACTIVE (2)  ${hsm.history ? "[H=" + hsm.history + "]" : "[H=none]"}`, inActive, null, "rgba(255, 113, 61, 0.36)");
     // IDLE & PAUSED
     drawStateBox(ax + 18, ay + 40, 132, 62, "IDLE (3)", cur === 3, `v=${hsm.visits[3]}`, null);
     drawStateBox(ax + 18, ay + 124, 132, 62, "PAUSED (8)", cur === 8, `v=${hsm.visits[8]}`, "rgba(217, 155, 82, 0.42)");
 
     // RUNNING composite
     const rx = ax + 170, ry = ay + 36, rw = aw - 188, rh = ah - 58;
-    drawStateBox(rx, ry, rw, rh, `RUNNING (4) ${hsm.deferred ? "[DEFER:" + hsm.deferred + "]" : ""}`, inRunning, null, "rgba(94, 199, 157, 0.42)");
+    drawStateBox(rx, ry, rw, rh, `RUNNING (4) ${hsm.deferred ? "[DEFER:" + hsm.deferred + "]" : ""}`, inRunning, null, "rgba(155, 216, 178, 0.42)");
     const sh = Math.min(58, (rh - 56) / 3);
     drawStateBox(rx + 16, ry + 34, rw - 32, sh, "FETCH (5)", cur === 5, `v=${hsm.visits[5]}`, null);
     drawStateBox(rx + 16, ry + 42 + sh, rw - 32, sh, "COMPUTE (6)", cur === 6, `v=${hsm.visits[6]}`, null);
     drawStateBox(rx + 16, ry + 50 + sh * 2, rw - 32, sh, "COMMIT (7)", cur === 7, `v=${hsm.visits[7]}`, null);
 
     // Status line inside ROOT bottom
-    ctx.fillStyle = "#8ea7b8";
-    ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#9da7aa";
+    ctx.font = "400 10.5px 'JetBrains Mono', monospace";
     ctx.fillText(`LCA=${hsm.lastLca}  exits=${hsm.exits} (${hsm.lastExits})  entries=${hsm.entries} (${hsm.lastEntries})  histRest=${hsm.historyRestores}  replays=${hsm.replays}`, 38, H - 56);
 
     // Trace panel on right
     const lx = W - 266, ly = 66, lw = 244, lh = H - 110;
     ctx.fillStyle = "rgba(11, 16, 26, 0.90)";
     ctx.fillRect(lx, ly, lw, lh);
-    ctx.strokeStyle = "rgba(140, 205, 225, 0.24)";
+    ctx.strokeStyle = "rgba(157, 167, 170, 0.24)";
     ctx.strokeRect(lx, ly, lw, lh);
-    ctx.fillStyle = "#52b2cf";
-    ctx.font = "bold 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#ff713d";
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
     ctx.fillText(`LCA Exit / Entry Trace (${hsm.traceCount})`, lx + 12, ly + 22);
 
     const visible = Math.min(hsm.trace.length, Math.floor((lh - 40) / 17));
     const start = Math.max(0, hsm.trace.length - visible);
-    ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "400 10px 'JetBrains Mono', monospace";
     for (let i = 0; i < visible; i++) {
       const tr = hsm.trace[start + i];
       const ty = ly + 42 + i * 17;
-      ctx.fillStyle = tr.kind === "EXIT" ? "#d96c7b" : tr.kind === "ENTRY" ? "#5ec79d" : tr.kind === "DEFER" ? "#d99b52" : tr.kind === "H_SAVE" || tr.kind === "H_REST" ? "#9e86e8" : "#9ed9ec";
+      ctx.fillStyle = tr.kind === "EXIT" ? "#ff8176" : tr.kind === "ENTRY" ? "#9bd8b2" : tr.kind === "DEFER" ? "#f6cb73" : tr.kind === "H_SAVE" || tr.kind === "H_REST" ? "#b7a3da" : "#9ccbdb";
       ctx.fillText(`${tr.kind.padEnd(6)} ${tr.a}→${tr.b} [${tr.ev}]`, lx + 10, ty);
     }
 
-    ctx.fillStyle = "#e8f1f6";
-    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#f3f2eb";
+    ctx.font = "400 12px 'JetBrains Mono', monospace";
     ctx.fillText(`Hierarchical Statechart  |  state=${hsm.currentName}  history=${hsm.history || "none"}  deferred=${hsm.deferred || "none"}`, 16, 28);
-    ctx.fillStyle = "#8ea7b8";
-    ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#9da7aa";
+    ctx.font = "400 10.5px 'JetBrains Mono', monospace";
     ctx.fillText(`events=${hsm.events}  last=${hsm.lastEvent || "none"}  lastLCA=${hsm.lastLca}  ·  SYNC deferred in RUNNING, auto-replayed on exit`, 16, 46);
   }
 
   function render() {
     if (!ctx || !wasm) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    drawBg();
+    StudioWorkspace.grid(ctx, W, H);
     const mode = wasm.get_mode();
     if (mode === 0) drawSpline();
     else if (mode === 1) drawHair();
     else if (mode === 2) drawPivot();
     else drawHsm();
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "400 11px 'JetBrains Mono', monospace";
     ctx.fillStyle = "rgba(142, 167, 184, 0.80)";
     ctx.fillText(`mode=${MODES[mode]}  hash=${hexHash(wasm.get_hash())}`, 14, H - 12);
   }
@@ -897,18 +880,8 @@
     $("mcp-list").addEventListener("click", () => api.callMcp({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }));
   }
 
-  function frame(ts) {
-    const dt = lastTs ? Math.min(0.04, Math.max(0.004, (ts - lastTs) / 1000)) : 1 / 60;
-    lastTs = ts;
-    if (wasm) {
-      wasm.step_studio(dt);
-      render();
-      if ((Math.round(tel()[TEL.FRAME]) % 10) === 0) syncDom();
-    }
-    requestAnimationFrame(frame);
-  }
-
   async function boot() {
+    await StudioUI.loadFonts();
     resize();
     bindEvents();
     try {
@@ -919,10 +892,9 @@
       setText("b-imports", String(importCount));
       setText("b-bytes", `${(wasmBytes / 1024).toFixed(1)} KB`);
       setText("b-exports", String(exportCount));
-      syncDom();
       const out = $("mcp-out");
       if (out) out.textContent = JSON.stringify({ ready: true, protocolVersion: "2024-11-05", tools: TOOLS.map((x) => x.name) }, null, 2);
-      requestAnimationFrame(frame);
+      StudioWorkspace.start({ wasm, running: () => tel()[TEL.RUN] > .5, render, syncDom });
     } catch (err) {
       const el = $("err");
       if (el) { el.style.display = "block"; el.textContent = `WASM boot failed: ${err && err.message ? err.message : String(err)}`; }

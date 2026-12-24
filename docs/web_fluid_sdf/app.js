@@ -618,7 +618,7 @@
 
       resizeCanvas();
       bindEvents();
-      setMode(0);
+      setMode(StudioUI.initialMode(3));
       // Prepare a still of the actual flow when autoplay is disabled.
       if (StudioUI.reduced) {
         for (let i = 0; i < 36; i++) state.wasm.step_studio(1 / 60);
