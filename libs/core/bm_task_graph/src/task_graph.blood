@@ -1,0 +1,515 @@
+namespace bm_task_graph
+
+pub const DEFAULT_WORKER_COUNT: u32 = 4u32
+pub const DEFAULT_FRAME_BUDGET_US: u64 = 16667u64
+
+priv const MAX_U64: u64 = 18_446_744_073_709_551_615u64
+priv const NO_TASK: u64 = 18_446_744_073_709_551_615u64
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TaskId {
+    pub raw: u32
+}
+
+pub struct TaskNode {
+    pub id: TaskId
+    pub name: str
+    pub duration_us: u64
+    pub lane_hint: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct TaskDep {
+    pub from: TaskId
+    pub to: TaskId
+}
+
+@derive(Copy, Eq, Show)
+pub enum TaskError {
+    InvalidTask { id: u32 }
+    SelfDependency { task: u32 }
+    DuplicateDependency { from: u32, to: u32 }
+    CycleDetected { task: u32 }
+    InvalidWorkerCount
+    Overflow
+    GraphFailure
+}
+
+pub struct TaskGraph {
+    pub tasks: Vec<TaskNode>
+    pub deps: Vec<TaskDep>
+}
+
+pub struct ScheduledTask {
+    pub id: TaskId
+    pub name: str
+    pub duration_us: u64
+    pub lane_hint: u32
+    pub wave: u32
+    pub es_us: u64
+    pub ef_us: u64
+    pub ls_us: u64
+    pub lf_us: u64
+    pub slack_us: u64
+    pub on_critical_path: bool
+    pub worker_lane: u32
+    pub start_us: u64
+    pub end_us: u64
+}
+
+pub struct TaskSchedule {
+    pub worker_count: u32
+    pub frame_budget_us: u64
+    pub makespan_us: u64
+    pub cpm_makespan_us: u64
+    pub total_work_us: u64
+    pub wave_count: u32
+    pub budget_overrun: bool
+    pub overrun_us: u64
+    pub critical_path: Vec<TaskId>
+    pub topo_order: Vec<TaskId>
+    pub tasks: Vec<ScheduledTask>
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if a > MAX_U64 - b { .None } else { .Some(a + b) }
+}
+
+priv fn map_graph_err(e: graph.Error) -> TaskError {
+    match e {
+        graph.Error.Cycle { node } => TaskError.CycleDetected { task: node.raw }
+        graph.Error.InvalidNode { node, .. } => TaskError.InvalidTask { id: node.raw }
+        graph.Error.CapacityExceeded => TaskError.Overflow
+        graph.Error.DistanceOverflow => TaskError.Overflow
+        _ => TaskError.GraphFailure
+    }
+}
+
+priv fn validate_dep(task_count: u64, from: u32, to: u32) -> Result<(), TaskError> {
+    if from.to_u64() >= task_count {
+        return .Err(TaskError.InvalidTask { id: from })
+    }
+    if to.to_u64() >= task_count {
+        return .Err(TaskError.InvalidTask { id: to })
+    }
+    if from == to {
+        return .Err(TaskError.SelfDependency { task: from })
+    }
+    .Ok(())
+}
+
+priv fn has_higher_priority(cand: u64, best: u64, slack: [u64], ls: [u64]) -> bool {
+    if slack[cand] != slack[best] {
+        return slack[cand] < slack[best]
+    }
+    if ls[cand] != ls[best] {
+        return ls[cand] < ls[best]
+    }
+    cand < best
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(34u8)
+}
+
+pub fn TaskGraph.new() -> TaskGraph {
+    TaskGraph {
+        tasks: Vec.new<TaskNode>()
+        deps: Vec.new<TaskDep>()
+    }
+}
+
+pub fn TaskGraph.add_task(mut tg: TaskGraph, name: str, duration_us: u64, lane_hint: u32) -> TaskId {
+    let id = TaskId { raw: tg.tasks.len().to_u32() }
+    tg.tasks.push(TaskNode {
+        id: id
+        name: name.clone()
+        duration_us: duration_us
+        lane_hint: lane_hint
+    })
+    id
+}
+
+pub fn TaskGraph.add_dep(mut tg: TaskGraph, from: TaskId, to: TaskId) -> Result<(), TaskError> {
+    match validate_dep(tg.tasks.len(), from.raw, to.raw) {
+        .Ok(_) => ()
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..tg.deps.len() {
+        let d = tg.deps[i]
+        if d.from.raw == from.raw && d.to.raw == to.raw {
+            return .Err(TaskError.DuplicateDependency { from: from.raw, to: to.raw })
+        }
+    }
+    tg.deps.push(TaskDep { from: from, to: to })
+    .Ok(())
+}
+
+pub fn TaskGraph.add_dep_raw(mut tg: TaskGraph, from: TaskId, to: TaskId) {
+    tg.deps.push(TaskDep { from: from, to: to })
+}
+
+pub fn TaskGraph.task_count(tg: TaskGraph) -> u64 {
+    tg.tasks.len()
+}
+
+pub fn TaskGraph.dep_count(tg: TaskGraph) -> u64 {
+    tg.deps.len()
+}
+
+pub fn TaskSchedule.task_by_id(sched: TaskSchedule, id: TaskId) -> Option<ScheduledTask> {
+    let idx = id.raw.to_u64()
+    if idx >= sched.tasks.len() {
+        return .None
+    }
+    .Some(sched.tasks[idx].clone())
+}
+
+pub fn compile_schedule(tg: TaskGraph, worker_count: u32, frame_budget_us: u64) -> Result<TaskSchedule, TaskError> {
+    if worker_count == 0u32 {
+        return .Err(TaskError.InvalidWorkerCount)
+    }
+
+    let n = tg.tasks.len()
+    if n == 0u64 {
+        return .Ok(TaskSchedule {
+            worker_count: worker_count
+            frame_budget_us: frame_budget_us
+            makespan_us: 0u64
+            cpm_makespan_us: 0u64
+            total_work_us: 0u64
+            wave_count: 0u32
+            budget_overrun: false
+            overrun_us: 0u64
+            critical_path: Vec.new<TaskId>()
+            topo_order: Vec.new<TaskId>()
+            tasks: Vec.new<ScheduledTask>()
+        })
+    }
+
+    let m = tg.deps.len()
+    let total_work_us: u64 = 0u64
+    for i in 0u64..n {
+        match checked_add_u64(total_work_us, tg.tasks[i].duration_us) {
+            .Some(v) => total_work_us = v
+            .None => return .Err(TaskError.Overflow)
+        }
+    }
+
+    let dg: graph.DiGraph<u32, u8> = graph.DiGraph.with_capacity<u32, u8>(n, m)
+    let dg_nodes: Vec<graph.NodeId> = Vec.with_capacity<graph.NodeId>(n)
+    let add_nodes_res = try {
+        for i in 0u64..n {
+            let nid = dg.add_node(i.to_u32())?
+            dg_nodes.push(nid)
+        }
+    }
+    match add_nodes_res {
+        .Ok(_) => ()
+        .Err(e) => return .Err(map_graph_err(e))
+    }
+
+    let in_deg_vec: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let in_deg: [u32] = in_deg_vec.slice_mut(0u64, n)
+    for i in 0u64..m {
+        let d = tg.deps[i]
+        match validate_dep(n, d.from.raw, d.to.raw) {
+            .Ok(_) => ()
+            .Err(e) => return .Err(e)
+        }
+        let u_node = dg_nodes[d.from.raw.to_u64()]
+        let v_node = dg_nodes[d.to.raw.to_u64()]
+        if dg.contains_edge(u_node, v_node) {
+            return .Err(TaskError.DuplicateDependency { from: d.from.raw, to: d.to.raw })
+        }
+        let add_edge_res = try {
+            let _ = dg.add_edge(u_node, v_node, 0u8)?
+        }
+        match add_edge_res {
+            .Ok(_) => ()
+            .Err(e) => return .Err(map_graph_err(e))
+        }
+        in_deg[d.to.raw.to_u64()] = in_deg[d.to.raw.to_u64()] + 1u32
+    }
+
+    let topo_res = try { dg.toposort()? }
+    let topo_nodes = match topo_res {
+        .Ok(t) => t
+        .Err(e) => return .Err(map_graph_err(e))
+    }
+
+    let wave_vec: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let es_vec: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let ef_vec: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let ls_vec: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let lf_vec: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let slack_vec: Vec<u64> = Vec.filled<u64>(n, 0u64)
+
+    let wave: [u32] = wave_vec.slice_mut(0u64, n)
+    let es: [u64] = es_vec.slice_mut(0u64, n)
+    let ef: [u64] = ef_vec.slice_mut(0u64, n)
+    let ls: [u64] = ls_vec.slice_mut(0u64, n)
+    let lf: [u64] = lf_vec.slice_mut(0u64, n)
+    let slack: [u64] = slack_vec.slice_mut(0u64, n)
+
+    let topo_order: Vec<TaskId> = Vec.with_capacity<TaskId>(n)
+    let cpm_makespan: u64 = 0u64
+    let max_wave: u32 = 0u32
+
+    for k in 0u64..topo_nodes.len() {
+        let u_node = topo_nodes[k]
+        let u = u_node.raw.to_u64()
+        topo_order.push(TaskId { raw: u_node.raw })
+        let u_ef = match checked_add_u64(es[u], tg.tasks[u].duration_us) {
+            .Some(v) => v
+            .None => return .Err(TaskError.Overflow)
+        }
+        ef[u] = u_ef
+        if u_ef > cpm_makespan {
+            cpm_makespan = u_ef
+        }
+        let u_wave = wave[u]
+        if u_wave > max_wave {
+            max_wave = u_wave
+        }
+        let next_wave = u_wave + 1u32
+        let fwd_res = try {
+            dg.for_each_out_edge(u_node) { _eid, v_node =>
+                let v = v_node.raw.to_u64()
+                if u_ef > es[v] {
+                    es[v] = u_ef
+                }
+                if next_wave > wave[v] {
+                    wave[v] = next_wave
+                }
+            }?
+        }
+        match fwd_res {
+            .Ok(_) => ()
+            .Err(e) => return .Err(map_graph_err(e))
+        }
+    }
+
+    for i in 0u64..n {
+        lf[i] = cpm_makespan
+        ls[i] = cpm_makespan - tg.tasks[i].duration_us
+    }
+
+    let r = topo_nodes.len()
+    while r > 0u64 {
+        r = r - 1u64
+        let u_node = topo_nodes[r]
+        let u = u_node.raw.to_u64()
+        let u_dur = tg.tasks[u].duration_us
+        let u_lf = lf[u]
+        let u_ls = ls[u]
+        let bwd_res = try {
+            dg.for_each_out_edge(u_node) { _eid, v_node =>
+                let v = v_node.raw.to_u64()
+                let cand_lf = ls[v]
+                if cand_lf < u_lf {
+                    u_lf = cand_lf
+                    u_ls = cand_lf - u_dur
+                }
+            }?
+        }
+        match bwd_res {
+            .Ok(_) => ()
+            .Err(e) => return .Err(map_graph_err(e))
+        }
+        lf[u] = u_lf
+        ls[u] = u_ls
+    }
+
+    let critical_path: Vec<TaskId> = Vec.new<TaskId>()
+    for i in 0u64..n {
+        slack[i] = ls[i] - es[i]
+    }
+    for k in 0u64..topo_order.len() {
+        let tid = topo_order[k]
+        if slack[tid.raw.to_u64()] == 0u64 {
+            critical_path.push(tid)
+        }
+    }
+
+    let workers = worker_count.to_u64()
+    let worker_free_vec: Vec<u64> = Vec.filled<u64>(workers, 0u64)
+    let in_rem_vec: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let ready_time_vec: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let done_vec: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let lane_vec: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let start_vec: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let end_vec: Vec<u64> = Vec.filled<u64>(n, 0u64)
+
+    let worker_free: [u64] = worker_free_vec.slice_mut(0u64, workers)
+    let in_rem: [u32] = in_rem_vec.slice_mut(0u64, n)
+    let ready_time: [u64] = ready_time_vec.slice_mut(0u64, n)
+    let done: [u8] = done_vec.slice_mut(0u64, n)
+    let assigned_lane: [u32] = lane_vec.slice_mut(0u64, n)
+    let start_us: [u64] = start_vec.slice_mut(0u64, n)
+    let end_us: [u64] = end_vec.slice_mut(0u64, n)
+
+    for i in 0u64..n {
+        in_rem[i] = in_deg[i]
+    }
+
+    let makespan_us: u64 = 0u64
+    let scheduled_count: u64 = 0u64
+    while scheduled_count < n {
+        let min_wf = worker_free[0u64]
+        for w in 1u64..workers {
+            if worker_free[w] < min_wf {
+                min_wf = worker_free[w]
+            }
+        }
+
+        let min_rt = MAX_U64
+        for i in 0u64..n {
+            if done[i] == 0u8 && in_rem[i] == 0u32 && ready_time[i] < min_rt {
+                min_rt = ready_time[i]
+            }
+        }
+        let dispatch_t = if min_rt > min_wf { min_rt } else { min_wf }
+
+        let pick: u64 = NO_TASK
+        for i in 0u64..n {
+            if done[i] == 0u8 && in_rem[i] == 0u32 && ready_time[i] <= dispatch_t {
+                if pick == NO_TASK || has_higher_priority(i, pick, slack, ls) {
+                    pick = i
+                }
+            }
+        }
+
+        let rt = ready_time[pick]
+        let hint = tg.tasks[pick].lane_hint
+        let best_w: u64 = 0u64
+        let best_start = if rt > worker_free[0u64] { rt } else { worker_free[0u64] }
+        for w in 1u64..workers {
+            let sw = if rt > worker_free[w] { rt } else { worker_free[w] }
+            if sw < best_start {
+                best_start = sw
+                best_w = w
+            } else if sw == best_start && w.to_u32() == hint {
+                best_w = w
+            }
+        }
+
+        let e_u = match checked_add_u64(best_start, tg.tasks[pick].duration_us) {
+            .Some(v) => v
+            .None => return .Err(TaskError.Overflow)
+        }
+        assigned_lane[pick] = best_w.to_u32()
+        start_us[pick] = best_start
+        end_us[pick] = e_u
+        worker_free[best_w] = e_u
+        done[pick] = 1u8
+        scheduled_count = scheduled_count + 1u64
+        if e_u > makespan_us {
+            makespan_us = e_u
+        }
+
+        let upd_res = try {
+            dg.for_each_out_edge(dg_nodes[pick]) { _eid, v_node =>
+                let v = v_node.raw.to_u64()
+                if e_u > ready_time[v] {
+                    ready_time[v] = e_u
+                }
+                in_rem[v] = in_rem[v] - 1u32
+            }?
+        }
+        match upd_res {
+            .Ok(_) => ()
+            .Err(e) => return .Err(map_graph_err(e))
+        }
+    }
+
+    let out_tasks: Vec<ScheduledTask> = Vec.with_capacity<ScheduledTask>(n)
+    for i in 0u64..n {
+        let src = tg.tasks[i]
+        out_tasks.push(ScheduledTask {
+            id: src.id
+            name: src.name.clone()
+            duration_us: src.duration_us
+            lane_hint: src.lane_hint
+            wave: wave[i]
+            es_us: es[i]
+            ef_us: ef[i]
+            ls_us: ls[i]
+            lf_us: lf[i]
+            slack_us: slack[i]
+            on_critical_path: slack[i] == 0u64
+            worker_lane: assigned_lane[i]
+            start_us: start_us[i]
+            end_us: end_us[i]
+        })
+    }
+
+    let budget_overrun = makespan_us > frame_budget_us
+    let overrun_us = if budget_overrun { makespan_us - frame_budget_us } else { 0u64 }
+
+    .Ok(TaskSchedule {
+        worker_count: worker_count
+        frame_budget_us: frame_budget_us
+        makespan_us: makespan_us
+        cpm_makespan_us: cpm_makespan
+        total_work_us: total_work_us
+        wave_count: max_wave + 1u32
+        budget_overrun: budget_overrun
+        overrun_us: overrun_us
+        critical_path: critical_path
+        topo_order: topo_order
+        tasks: out_tasks
+    })
+}
+
+pub fn emit_chrome_trace_json(sched: TaskSchedule) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + sched.tasks.len() * 192u64)
+    out.push_str("{\"traceEvents\":[")
+    for i in 0u64..sched.tasks.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let t = sched.tasks[i]
+        out.push_str("{\"name\":")
+        push_json_str(mut out, t.name)
+        out.push_str(",\"cat\":\"task\",\"ph\":\"X\",\"ts\":")
+        out.push_u64(t.start_us)
+        out.push_str(",\"dur\":")
+        out.push_u64(t.duration_us)
+        out.push_str(",\"pid\":1,\"tid\":")
+        out.push_u64(t.worker_lane.to_u64())
+        out.push_str(",\"args\":{\"id\":")
+        out.push_u64(t.id.raw.to_u64())
+        out.push_str(",\"wave\":")
+        out.push_u64(t.wave.to_u64())
+        out.push_str(",\"slack_us\":")
+        out.push_u64(t.slack_us)
+        out.push_str(",\"critical\":")
+        out.push_str(if t.on_critical_path { "true" } else { "false" })
+        out.push_str(",\"lane_hint\":")
+        out.push_u64(t.lane_hint.to_u64())
+        out.push_str("}}")
+    }
+    out.push_str("],\"displayTimeUnit\":\"ms\",\"otherData\":{\"worker_count\":")
+    out.push_u64(sched.worker_count.to_u64())
+    out.push_str(",\"frame_budget_us\":")
+    out.push_u64(sched.frame_budget_us)
+    out.push_str(",\"makespan_us\":")
+    out.push_u64(sched.makespan_us)
+    out.push_str(",\"cpm_makespan_us\":")
+    out.push_u64(sched.cpm_makespan_us)
+    out.push_str(",\"budget_overrun\":")
+    out.push_str(if sched.budget_overrun { "true" } else { "false" })
+    out.push_str(",\"overrun_us\":")
+    out.push_u64(sched.overrun_us)
+    out.push_str(",\"wave_count\":")
+    out.push_u64(sched.wave_count.to_u64())
+    out.push_str(",\"total_work_us\":")
+    out.push_u64(sched.total_work_us)
+    out.push_str("}}")
+    out.into_str_lossy()
+}
