@@ -159,6 +159,10 @@ bloodmagic/
 | `libs/ui/bm_motion_machine/` | Pure-Blood (`caps: []`) **Rive-style interactive animation state machine**: typed `Bool`/`Number`/`Trigger` inputs, interruptible crossfades, 1D blend trees, event log, cycle guard & `bm_ui_driver` `snapshot_json()` (`8/8`, `22 ns` blend tree) | `motion`, `verify` |
 | `libs/audio/bm_spatial_audio/` | Pure-Blood (`caps: []`) **binaural 3D spatial audio & room acoustics engine**: Woodworth ITD/ILD HRTF, inverse-square attenuation, Doppler shift, 6-wall shoebox early reflections, occlusion LPF & zero-alloc mixer (`11/11`, `106 ns` HRTF) | `math`, `verify` |
 | `libs/gpu/bm_reaction_fx/` | Pure-Blood (`caps: []`) **GPU Gray-Scott reaction-diffusion, CA & Voronoi growth**: double-buffered 9-point Laplacian stencil, 6 presets (`Coral`..`Solitons`), 4 palettes (incl. `DarkAeroAbyssal`) & `MSL_REACTION_LIB` (`5/5`, `METAL_OK`) | `math`, `color`, `noise`, `verify` |
+| `libs/gpu/bm_voxel_gi/` | Pure-Blood (`caps: []`) **3D Amanatides-Woo DDA voxel raycaster, greedy quad mesher & 6-cone GI**: `Chunk32` cathedral/terrain/arch generators, corner AO & `MSL_VOXEL_GI_LIB` (`9/9`, `METAL_OK`, `101.9 ns` DDA) | `math`, `noise`, `color`, `verify` |
+| `libs/gpu/bm_avatar_director/` | Pure-Blood (`caps: []`) **52-channel ARKit blendshape, viseme lip-sync & saccadic gaze director**: spring-damped `AvatarDirector`, 7 emotion presets, idle blink/breath & atomic JSON puppet parser (`8/8`, `830 ns` step) | `math`, `motion`, `verify` |
+| `libs/ui/bm_shader_graph/` | Pure-Blood (`caps: []`) **visual DAG PBR/VFX shader node-graph compiler**: 22 typed nodes over `pkg/graph`, cycle/type rejection, dead-node pruning & deterministic WGSL + Metal MSL codegen (`8/8`, `METAL_OK`, `3.25 µs` WGSL) | `graph`, `verify` |
+| `libs/core/bm_driver_suite/` | Pure-Blood (`caps: []`) **automated AI-driven E2E test runner & MCP workspace bundler**: NDJSON scenarios, flaky-hash detector, escaped JUnit XML/Markdown reports & MCP manifest JSON (`8/8`, `218 ns` bundle) | `verify` |
 
 #### GPU Compute, Typography, Tactile Controls, Optics, VFX, LIDAR, Physics & Anthology Libraries (`32` Packages)
 
