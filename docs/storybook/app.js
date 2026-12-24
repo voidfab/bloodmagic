@@ -100,7 +100,7 @@
     { slug: "web_kinetic_board", title: "Kinetic Board", pkg: "bm_splitflap", desc: "144-drum Solari split-flap, VFD and Nixie showcase." },
     { slug: "web_lidar_scan", title: "LIDAR Scan", pkg: "bm_lidar", desc: "Spatial point-cloud and depth scan showcase." },
     { slug: "web_magic_page", title: "Magic Page", pkg: "bm_magic_motion", desc: "4-page kinetic console: ARM wavefront, Swarm, Meridian Island & HALFTONE FanDial." },
-    { slug: "web_map_studio", title: "Map Atlas Studio", pkg: "bm_map_tiles", desc: "5-domain cartographic engine: Topo/Contours, Normal/Relief, Satellite/NDVI/SAR, 3D Globe/PMTiles & Spiral Galaxy A*." },
+    { slug: "web_map_studio", title: "Map Atlas Studio", pkg: "bm_map_tiles", desc: "Measure terrain profiles, compare Sentinel-2 imagery and inspect LiDAR returns. Load a survey or explore Globe and Galaxy." },
     { slug: "web_markdown_studio", title: "Markdown Studio", pkg: "bm_markdown", desc: "Streaming CommonMark/GFM rich-document engine." },
     { slug: "web_motion_comp", title: "Motion Comp Studio", pkg: "bm_compositor_nodes", desc: "Blend layers, animate type, inspect motion vectors and read the waveform and vectorscope." },
     { slug: "web_nodegraph_studio", title: "NodeGraph Studio", pkg: "bm_nodegraph", desc: "Bezier DAG graph with magnetic port snapping." },

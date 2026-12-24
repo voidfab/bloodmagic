@@ -5,12 +5,28 @@
 ## Trace a section
 
 1. In Terrain, drag the map to pan. Scroll or pinch to zoom. Fit shows the complete raster. Click a location to pin the inspector. The coordinate readout includes latitude, longitude and the local UTM zone.
-2. Drag either orange endpoint, or choose Measure and click A and B. Move along the chart to find a ridge on the map. The gradient reads the terrain in metres. The Relief controls only change the lighting.
+2. Drag either orange endpoint, or choose Measure and click A and B. Move along the chart to find a ridge on the map. The length follows the line on the ground. Bearing is the initial direction at A, clockwise from true north. The Relief controls only change the lighting.
 3. In Analysis, choose Slope angle, Hillshade or Surface normals. The legend for slope spans 0° to 90°. Aspect points downhill, clockwise from true north. Flat ground has no aspect.
 4. Click Compare and move the divider to check terrain against imagery. In Imagery, try near infrared or the vegetation index. The index uses (B08 − B04) / (B08 + B04). A zero denominator or a scene class outside 4–7 leaves a gap.
 5. In LiDAR, drag to orbit, hold Shift to pan and scroll to zoom. Pick a return in the scene or cross-section. Filter by class, change the strip width and select Isolate strip to remove points outside it. Show on terrain locates the sample on the elevation map.
 
 With the map focused, arrow keys pan, plus and minus zoom, Home fits the survey and Enter chooses the centre. Escape cancels a measurement or releases a pin. On the profile use Left, Right, Home and End. Press R to reset the view.
+
+## Record field points
+
+Pin a location and open **Field points**, or press P with the map focused. Keep the cursor coordinates or enter a latitude and longitude. For a UTM position, select UTM, enter a zone such as 10N or 56S, then enter easting and northing in metres. The suffix specifies the hemisphere. Go to checks the location before you save it.
+
+Give the point a name and an optional observation. Save point records the elevation from the current terrain where available. Choose A or B next to a saved point to use it as a transect endpoint. The saved height and reference stay with the observation when the map changes. The new profile samples the active terrain.
+
+The list holds up to 256 points in the current tab. **Export GeoJSON before closing or reloading.** Import accepts WGS 84 Point features up to 2 MiB. Points outside the active map remain listed. Remove and Undo remove work on individual entries.
+
+## Compare LiDAR with a map
+
+Open [LiDAR](../web_map_studio/?mode=5) and select Draw on map. Choose two locations inside the outline. The section opens with the new A–B line. Set its width to include nearby returns or choose Isolate strip for a view of just the section. The colour options include intensity, classification and recorded RGB when the file has colour channels.
+
+A thin terrain trace appears when the cloud and the elevation grid both declare NAVD88 heights in metres. Pick a return to see its distance from A and signed offset from the line. The cross-section uses the projected coordinates of the cloud. Positive offsets are to the left looking from A towards B. A section through the same area on the map can differ slightly in length because it uses ground distances.
+
+Load a georeferenced image or height raster first and then open a local cloud to compare them. An overlapping WGS 84 UTM or Web Mercator cloud can be shown over the map. A standalone orthophoto supports horizontal measurements and linked LiDAR sections. A cloud with no usable projection stays in source coordinates. Only ordinary projection records within the first 288 KiB of the LAS header area are read for automatic alignment.
 
 ## Bring a survey
 
@@ -21,11 +37,21 @@ Select Open data. Choose New survey to replace the local dataset, or Imagery ove
 | GeoTIFF or BigTIFF | One elevation band or 8-bit RGB/RGBA. Top-left, interleaved strips or tiles. Uncompressed, LZW or Deflate. Integer heights at 8, 16 or 32 bits, floating point at 32 or 64 bits. |
 | Orthophoto | Select the orthorectified JPEG, PNG or WebP and its world file together. Enter the horizontal EPSG code first. A photograph with only a camera GPS position needs orthorectification before use. |
 | Raster PMTiles v3 | PNG, JPEG, WebP or AVIF if the browser can decode it. Use Terrarium or Terrain RGB for lossless elevation PNGs. The automatic choice reads the encoding metadata and otherwise displays an image. |
-| LiDAR | LAS 1.2–1.4, point formats 0–10. Plain LAS or a gzip wrapper. Decompress LAZ or COPC to LAS before opening. |
+| LiDAR | LAS 1.2–1.4, point formats 0–10, with optional gzip. Local LAZ files can be up to 96 MiB, 25 million points and 128 bytes per record. |
 
 Open Coordinates, units and remote tiles to set a world-file EPSG code, override height units or enter an HTTPS PMTiles URL. The remote server needs CORS permission and byte ranges with Content-Range exposed. A complete response is accepted up to 16 MiB. Use uncompressed or gzip directories and payloads in the browser. Vector data needs a separate style and renderer.
 
-The browser limits images to 16 megapixels. It reads a PMTiles overview of at most 8 × 8 tiles and warps the result to a north-up display up to 2048 pixels on the long side. For local elevation data, probe heights and profile samples use the decoded source raster. A profile can have up to 16,385 samples. Crop larger surveys to the area of interest. LAS files above 240,000 points use a systematic sample. The point count and sampling interval appear in Source.
+The browser limits images to 16 megapixels. It reads a PMTiles overview of at most 8 × 8 tiles and warps the result to a north-up display up to 2048 pixels on the long side. For local elevation data, probe heights and profile samples use the decoded source raster. A profile can have up to 16,385 samples. Crop larger surveys to the area of interest. LAS and LAZ files above 240,000 points use a systematic sample. Withheld returns are excluded. The point count and sampling interval appear in Source. Closing the import dialog cancels a pending import.
+
+## Prepare a large point cloud
+
+The optional [laspy](https://laspy.readthedocs.io/en/latest/basic.html) tool streams a LAS or LAZ file into a new uncompressed LAS on your computer. Run it from a checkout with uv. For example, download the USGS crater tile linked below, name it `rim.laz` and extract every fourth ground return inside a 550 × 500 m rectangle.
+
+```sh
+uv run scripts/prepare_map_las.py rim.laz rim-crop.las --bounds 562250 5115300 562800 5115800 --class-code 2 --every 4
+```
+
+Bounds are inclusive, in the source grid, ordered by minimum X, minimum Y, maximum X and maximum Y. Omit the bounds to keep the full extent and repeat `--class-code` for additional classes. Sampling starts at the first matching record. The tool keeps source coordinates, point attributes and projection records. It discards vendor and index metadata, skips no classes by default, and rejects waveform formats 4, 5, 9 and 10. An existing destination is never overwritten.
 
 ## Coordinate and height conventions
 
@@ -37,18 +63,22 @@ The browser limits images to 16 megapixels. It reads a PMTiles overview of at mo
 
 ## Export
 
-Export saves a PNG of the current view, GeoJSON with a point and the visible transect, or a profile CSV. A map PNG includes labels and attribution. Use GeoJSON or CSV to retain coordinates. Orthometric heights are named properties on 2D GeoJSON features. The optional third coordinate in [GeoJSON](https://www.rfc-editor.org/rfc/rfc7946#section-4) denotes ellipsoidal height.
+- **Map image** saves a PNG with the visible overlays and attribution.
+- **Georeferenced map** exports the map layers in view as a Web Mercator colour GeoTIFF. It trims margins and leaves out the cursor, field points and measurement handles.
+- **Elevation grid in metres** exports the entire loaded height grid as a single-band Float32 GeoTIFF. It retains the original raster dimensions, projection, rotation and shear. The sample and PMTiles imports export the loaded tile level. Missing cells are marked with [GDAL no-data metadata](https://gdal.org/en/stable/drivers/raster/gtiff.html). NAVD88 is declared when known.
+- **Point and transect** saves the inspector point and visible line as GeoJSON. Orthometric heights are named properties on 2D features. The optional third coordinate in [GeoJSON](https://www.rfc-editor.org/rfc/rfc7946#section-4) denotes ellipsoidal height. Export Saved field points for the complete observation list.
+- **Elevation profile** saves distance, longitude, latitude and height as CSV. Rows with missing elevations keep their position and an empty height field.
 
-In LiDAR the cross-section CSV contains the displayed returns in the active strip with source X, Y, Z, intensity, classification, return number and return count. Filtering and sampling apply before export.
+In LiDAR the cross-section CSV contains the displayed returns in the active strip with source X, Y, Z, intensity, classification, return number and return count. The A–B section adds station and offset in grid metres. If recorded RGB is available the CSV also includes the original red, green and blue values. Filtering and sampling apply before export.
 
 ## Use the Blood packages
 
 The four map libraries keep the measurement model separate from rendering.
 
-- [bm_geo](../api/bm_geo.html) supplies geographic, Earth-centred and [local tangent](https://proj.org/en/stable/operations/conversions/topocentric.html) coordinates, [UTM](https://proj.org/en/stable/operations/projections/tmerc.html), raster registration and [LAS](https://lasformat.org/) record decoding.
-- [bm_map_tiles](../api/bm_map_tiles.html) resolves [PMTiles v3](https://github.com/protomaps/PMTiles/blob/main/spec/v3/spec.md) ranges. Open an archive prefix and file size with `ArchiveIndex.open`, then fetch the spans returned by `lookup` and `lookup_leaf`. The native reader supports raw, gzip and Zstandard blocks. Tile payloads retain their image format.
-- [bm_map_topo](../api/bm_map_topo.html) decodes [Terrarium](https://github.com/tilezen/joerd/blob/master/docs/formats.md) and [Terrain RGB](https://docs.mapbox.com/data/tilesets/guides/access-elevation-data/) from straight RGBA. `SurveyGrid` samples elevation, computes the Horn gradient on oriented pixels and follows a line in the raster CRS.
-- [bm_map_galaxy](../api/bm_map_galaxy.html) handles procedural star fields and route finding. Globe, Galaxy and the generated island remain available separately from measured terrain.
+- [`bm_geo`](../api/bm_geo.html) supplies geographic, Earth-centred and [local tangent](https://proj.org/en/stable/operations/conversions/topocentric.html) coordinates, [UTM](https://proj.org/en/stable/operations/projections/tmerc.html), raster registration, directed alignments and [LAS](https://lasformat.org/) record decoding.
+- [`bm_map_tiles`](../api/bm_map_tiles.html) resolves [PMTiles v3](https://github.com/protomaps/PMTiles/blob/main/spec/v3/spec.md) ranges. Open an archive prefix and file size with `ArchiveIndex.open`, then fetch the spans returned by `lookup` and `lookup_leaf`. The native reader supports raw, gzip and Zstandard blocks. Tile payloads retain their image format.
+- [`bm_map_topo`](../api/bm_map_topo.html) decodes [Terrarium](https://github.com/tilezen/joerd/blob/master/docs/formats.md) and [Terrain RGB](https://docs.mapbox.com/data/tilesets/guides/access-elevation-data/) from straight RGBA. `SurveyGrid` samples elevation, computes the Horn gradient on oriented pixels and follows a line in the raster CRS.
+- [`bm_map_galaxy`](../api/bm_map_galaxy.html) handles procedural star fields and route finding. Globe, Galaxy and the generated island remain available separately from measured terrain.
 
 A 256-pixel XYZ tile and its 512-pixel variant cover the same geographic area. Ask for the decoded pixel size when constructing a raster.
 
@@ -73,6 +103,19 @@ blood build field_survey.main --dev -o /tmp/field_survey
 
 - The terrain uses the [USGS 3DEP](https://www.usgs.gov/3d-elevation-program/about-3dep-products-services) ⅓ arc-second DEM tiles n47w123 and n47w122. The elevation archive is resampled to XYZ zooms 12 and 13 and rounded to metres. The [vertical reference](https://www.usgs.gov/faqs/what-projection-horizontal-datum-vertical-datum-and-resolution-a-usgs-digital-elevation-model) is NAVD88. Place names come from [USGS geographic names](https://cartowfs.nationalmap.gov/arcgis/rest/services/geonames/FeatureServer).
 - Contains modified Copernicus Sentinel data 2024. [Sentinel-2A L2A, 6 September 2024, 19:21 UTC](https://earth-search.aws.element84.com/v1/collections/sentinel-2-l2a/items/S2A_10TES_20240906_0_L2A). The visible layer is a display stretch of B04, B03 and B02. The analysis archive stores B08 and B04 in reflectance steps of 0.004 and a nearest-neighbour scene classification. NDVI is an approximate visualization.
-- The one-kilometre crater extract comes from [USGS WA_FEMAHQ_2018_D18, tile 10TES6215](https://rockyweb.usgs.gov/vdelivery/Datasets/Staged/Elevation/LPC/Projects/WA_FEMAHQ_2018_D18/WA_FEMAHQ_B2A_2018/LAZ/USGS_LPC_WA_FEMAHQ_2018_D18_10TES6215.laz). It retains 111,554 original returns, selecting the nearest valid return to each 3 m cell centre after excluding withheld and noise records. It preserves the LAS coordinate scales and source classes.
+- The one-kilometre crater extract comes from [USGS tile 10TES6215](https://rockyweb.usgs.gov/vdelivery/Datasets/Staged/Elevation/LPC/Projects/WA_FEMAHQ_2018_D18/WA_FEMAHQ_B2A_2018/LAZ/USGS_LPC_WA_FEMAHQ_2018_D18_10TES6215.laz). The project identifier is `WA_FEMAHQ_2018_D18`. The extract retains 111,554 original returns, selecting the nearest valid return to each 3 m cell centre after excluding withheld and noise records. It preserves the LAS coordinate scales and source classes.
 
-Rebuild the standalone browser module with `sh scripts/build_map_wasm.sh`. To regenerate the sample, run `uv run scripts/build_map_sample.py /path/to/cache`. Keep that download cache outside the repository. The upstream USGS current DEM can change, so keep your source windows to reproduce a particular survey.
+## Rebuild and verify
+
+Rebuild the Blood module with `sh scripts/build_map_wasm.sh`. The separate [laz-rs](https://docs.rs/laz/0.14.0/laz/) decoder loads only for LAZ. To rebuild it, install Rust with the `wasm32-unknown-unknown` target and run `sh scripts/build_map_laz.sh`. See the [decoder notices](../web_map_studio/laz-notices.txt).
+
+To regenerate the sample, run `uv run scripts/build_map_sample.py /path/to/cache`. Keep that download cache outside the repository. The upstream USGS current DEM can change, so keep your source windows to reproduce a particular survey.
+
+Run the map checks from the repository root with Node 22.7 or newer. For the browser check, use a running local docs server, Chrome and the [temporary Playwright setup](?read=industrial-components).
+
+```sh
+blood test bm_geo bm_map_tiles bm_map_topo bm_map_galaxy field_survey map_atlas_studio
+node --test scripts/check_map_studio.mjs
+uv run scripts/check_map_las.py
+NODE_PATH="$out/node_modules" node scripts/check_map_browser.cjs http://localhost:8080/
+```
