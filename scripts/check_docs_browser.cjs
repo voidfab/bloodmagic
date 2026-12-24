@@ -54,8 +54,9 @@ async function checkGuides(page) {
 }
 
 async function checkWorkspace(page) {
-  await page.waitForFunction(() => window.__bloodmagic?.snapshot && window.__bloodmagic.snapshot().ready !== false
-    && document.querySelector("#btn-run")?.textContent.trim());
+  // The driver is registered before the WASM fetch. The first UI update
+  // assigns the keyboard focus target only after the solver is initialized.
+  await page.waitForSelector('.tabs [role="tab"][tabindex="0"]');
   const state = () => page.evaluate(() => {
     const { running, frame } = window.__bloodmagic.snapshot();
     return { running, frame };

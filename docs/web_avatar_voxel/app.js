@@ -217,6 +217,7 @@
     version: "1.0",
     app: "avatar_voxel_studio",
     snapshot() {
+      if (!wasm) return { ready: false };
       const s = buildSnapshot();
       syncDom();
       return s;

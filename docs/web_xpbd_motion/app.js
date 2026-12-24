@@ -172,6 +172,7 @@
     version: "1.0",
     app: "xpbd_motion_studio",
     snapshot() {
+      if (!wasm) return { ready: false };
       const s = buildSnapshot();
       syncDom();
       return s;

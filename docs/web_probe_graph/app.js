@@ -286,6 +286,7 @@
   }
 
   function snapshot() {
+    if (!wasm) return { ready: false };
     const t = tel();
     const mode = wasm.get_mode();
     return {
