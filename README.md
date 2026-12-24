@@ -1,6 +1,6 @@
 # bloodmagic
 
-**`v2.0.0` · Live Browser Playground (37 Zero-Import Blood WASM + WebGPU Apps + Interactive [Storybook](https://voidfab.github.io/bloodmagic/storybook/) + [API Reference (151 packages)](https://voidfab.github.io/bloodmagic/api/) + [Architecture Guides](https://voidfab.github.io/bloodmagic/guides/)): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
+**`v2.0.0` · Live Browser Playground (38 Zero-Import Blood WASM + WebGPU Apps + Interactive [Storybook](https://voidfab.github.io/bloodmagic/storybook/) + [API Reference (151 packages)](https://voidfab.github.io/bloodmagic/api/) + [Architecture Guides](https://voidfab.github.io/bloodmagic/guides/)): [`https://voidfab.github.io/bloodmagic/`](https://voidfab.github.io/bloodmagic/)**
 
 BloodMagic is a modular UI, graphics and audio toolkit written in **Blood 0.0.19**. It includes native Metal components, portable WGSL shaders, a Rust/GPUI host and freestanding browser studios.
 
@@ -17,7 +17,7 @@ Try `--edges square`, `--edges chamfered` or `--edges rounded` in the [29 native
 
 ## Live Blood WASM + WebGPU Browser Playground (`docs/`)
 
-Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/bloodmagic/) (or run `python3 -m http.server 8080 --directory docs` locally — zero build step, zero external CDNs, zero JS host imports) to interact with the live Blood `0.0.19` WASM workbench (`playground_core.wasm`, `22.1 KB`), the [**118-component Storybook**](https://voidfab.github.io/bloodmagic/storybook/) (`docs/storybook/`), the [**zero-CDN API Portal**](https://voidfab.github.io/bloodmagic/api/) (`151` packages), the [**5 architecture guides**](https://voidfab.github.io/bloodmagic/guides/) (`docs/guides/`), and **37** standalone freestanding Blood WASM + WebGPU WGSL showcases:
+Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/bloodmagic/) (or run `python3 -m http.server 8080 --directory docs` locally — zero build step, zero external CDNs, zero JS host imports) to interact with the live Blood `0.0.19` WASM workbench (`playground_core.wasm`, `22.1 KB`), the [**122-component Storybook**](https://voidfab.github.io/bloodmagic/storybook/) (`docs/storybook/`), the [**zero-CDN API Portal**](https://voidfab.github.io/bloodmagic/api/) (`151` packages), the [**5 architecture guides**](https://voidfab.github.io/bloodmagic/guides/) (`docs/guides/`), and **38** standalone freestanding Blood WASM + WebGPU WGSL showcases:
 
 | App | Path | Primitive | WASM Core (0 Imports) | Highlights |
 | --- | --- | --- | --- | --- |
@@ -58,6 +58,7 @@ Open [**`https://voidfab.github.io/bloodmagic/`**](https://voidfab.github.io/blo
 | **Atmos & Cmd Studio** | `docs/web_atmos_cmd/` | `bm_sky_atmos` + `bm_decals` + `bm_command_palette` + `bm_undo_tree` | `26.8 KB` | Dark Aero Rayleigh/Mie/Ozone sky dome, 3D OBB decal projector, live DP fuzzy command palette, branching undo/redo DAG & `window.__bloodmagic` (`0.63 ms` native Metal) |
 | **Cine & LOD Studio** | `docs/web_cine_lod/` | `bm_camera_rig` + `bm_lod_mesh` + `bm_color_harmony` + `bm_task_graph` | `24.0 KB` | Dark Aero Catmull-Rom camera rail & trauma shake, LOD hysteresis/geomorph ladder, OKLCH harmony + WCAG/CVD lab, DAG task critical-path Gantt & `window.__bloodmagic` (`1.15 ms` native Metal) |
 | **Strand & HSM Studio** | `docs/web_strand_hsm/` | `bm_spline_mesh` + `bm_cloth_hair` + `bm_table_pivot` + `bm_state_machine` | `25.6 KB` | Dark Aero Bishop spline sweeper, XPBD hair strands w/ Kajiya-Kay shading, live CSV pivot aggregator, hierarchical statechart & `window.__bloodmagic` (`0.73 ms` native Metal) |
+| **Shadow & MIDI Studio** | `docs/web_shadow_midi/` | `bm_soft_shadows` + `bm_sdf_font_fx` + `bm_rich_editor` + `bm_midi_seq` | `27.7 KB` | Dark Aero CSM/PCSS soft shadows, SDF bevel/glow emblems, XSS-safe block editor, 16-step MIDI sequencer/arpeggiator & `window.__bloodmagic` (`0.60 ms` native Metal) |
 
 ## Repository Layout
 
@@ -76,7 +77,7 @@ bloodmagic/
 ├── tools/             Project scaffolding, shader compilation, Storybook and API generation
 ├── examples/          58 Blood examples + gpui_host_demo (Rust/GPUI)
 ├── rust/              bloodmagic-gpui safe Rust & GPUI integration crate
-├── docs/              37 zero-import WASM apps, 118-component Storybook, 151-package API portal & 5 guides
+├── docs/              38 zero-import WASM apps, 122-component Storybook, 151-package API portal & 5 guides
 ├── scripts/           compile_wgsl.sh, package_app.sh, bake_entity.py
 └── web/               freestanding WASM build harness
 ```
@@ -209,6 +210,10 @@ bloodmagic/
 | `libs/gpu/bm_cloth_hair/` | Pure-Blood (`caps: []`) **XPBD hair/strand solver & shader**: curl wind, sphere/capsule collision, ribbon mesh & Kajiya-Kay/Marschner `MSL_HAIR_LIB` (`11/11`, `METAL_OK`) | `math`, `noise`, `color`, `verify` |
 | `libs/ui/bm_table_pivot/` | Pure-Blood (`caps: []`) **RFC 4180 CSV/TSV & analytical pivot engine**: multi-key grouping, 8 aggs (`sum`/`mean`/`min`/`max`/`p50`/`p95`/`count`/`distinct`), stable sort & slice (`12/12`) | `verify` |
 | `libs/core/bm_state_machine/` | Pure-Blood (`caps: []`) **hierarchical statecharts (HSM)**: nested substates, LCA exit/entry, shallow history, deferred queue & Mermaid v2 (`12/12`) | `verify` |
+| `libs/gpu/bm_soft_shadows/` | Pure-Blood (`caps: []`) **CSM/PSSM soft shadow engine**: texel-snapped ortho bounds, 16-tap Poisson PCF, PCSS penumbra, VSM Chebyshev & `MSL_SHADOWS_LIB` (`10/10`, `METAL_OK`) | `math`, `color`, `verify` |
+| `libs/gpu/bm_sdf_font_fx/` | Pure-Blood (`caps: []`) **SDF emblem/banner FX**: bevel lighting, multi-stop glow, contour rings, metallic sheen & `MSL_SDF_FX_LIB` (`11/11`, `METAL_OK`) | `math`, `color`, `verify` |
+| `libs/ui/bm_rich_editor/` | Pure-Blood (`caps: []`) **structured block rich-text editor**: inline spans, checklists, XSS link guard, escaped HTML/MD/JSON export (`11/11`) | `verify` |
+| `libs/audio/bm_midi_seq/` | Pure-Blood (`caps: []`) **MIDI sequencer & arpeggiator**: BPM tempo map, swing/groove, 4 arp modes & fuzz-safe SMF Format 0 codec (`12/12`) | `math`, `verify` |
 
 #### GPU Compute, Typography, Tactile Controls, Optics, VFX, LIDAR, Physics & Anthology Libraries (`32` Packages)
 
@@ -364,7 +369,7 @@ blood check
 ./scripts/compile_wgsl.sh
 BLOOD_NO_VERDICT_CACHE=1 blood test --timeout 180 --show-output
 
-# Serve the playground, Storybook and 37 browser studios. Stop the server with Ctrl+C.
+# Serve the playground, Storybook and 38 browser studios. Stop the server with Ctrl+C.
 python3 -m http.server 8080 --directory docs
 
 # Build selected native examples.

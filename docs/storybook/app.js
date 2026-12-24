@@ -104,6 +104,7 @@
     { slug: "web_patch_bay", title: "Patch Bay", pkg: "bm_patchbay", desc: "Modular analog patch-cable routing showcase." },
     { slug: "web_prism_canvas", title: "Prism Canvas", pkg: "bm_studio", desc: "Spatial workspace with shared headers, tabs and a live inspector." },
     { slug: "web_signature_showcase", title: "Signature Showcase", pkg: "bm_app", desc: "Unified multi-primitive BloodMagic showcase." },
+    { slug: "web_shadow_midi", title: "Shadow & MIDI Studio", pkg: "bm_soft_shadows", desc: "Dark Aero CSM/PCSS soft shadows, SDF bevel FX, rich block editor & 16-step MIDI arpeggiator." },
     { slug: "web_strand_hsm", title: "Strand & HSM Studio", pkg: "bm_spline_mesh", desc: "Dark Aero Bishop spline sweeper, XPBD hair strands, CSV pivot lab & hierarchical statechart." },
     { slug: "web_synth_rig", title: "Synth & Rig Studio", pkg: "bm_synth_dsp", desc: "Dark Aero FABRIK IK puppet, PolyBLEP/FFT synth & 3D L-System growth with window.__bloodmagic." },
     { slug: "web_terrain_audio", title: "Terrain & Audio Studio", pkg: "bm_terrain_erosion", desc: "Dark Aero hydraulic/thermal terrain erosion, SAH BVH raycast, modular audio DAG & Flexbox solver." },

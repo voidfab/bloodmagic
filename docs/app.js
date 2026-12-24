@@ -794,6 +794,22 @@ color_set_scheme(1);`
     code: `// web_strand_hsm — zero-import spline + hair + pivot + HSM
 spl_set_preset(1); hair_gust(1.2);
 hsm_send("pause");`
+  },
+  {
+    id: "shadow_midi",
+    cmdId: 28,
+    name: "Shadow & MIDI Studio",
+    primitive: "bm_soft_shadows + bm_sdf_font_fx + bm_rich_editor + bm_midi_seq",
+    wasmSize: "27.7 KB",
+    wasmBytes: "28,344 B",
+    gpuMs: "0.60 ms",
+    wgslLines: "CSM/PCSS Shadows + SDF Emblem FX + Rich Editor + MIDI Arp",
+    href: "./web_shadow_midi/",
+    tagline: "Dark Aero CSM/PCSS soft shadows, SDF bevel/glow emblems, XSS-safe block editor & 16-step MIDI sequencer/arpeggiator (WebAudio on click).",
+    guarantees: "caps: [] · 0 WASM imports · 35 exports · 0.60 ms Metal",
+    code: `// web_shadow_midi — zero-import shadows + SDF FX + editor + MIDI
+doc_toggle_check(0); seq_toggle_step(4);
+seq_step_once();`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
