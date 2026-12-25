@@ -312,9 +312,14 @@ class MapSheet extends Chart{
     const list=[["Map image","PNG",()=>this.image(this.id,this.credit),!!this.pending||!!this.errors],
       ...(this.inspector?this.inspector.files():this.editor.files())];
     if(src)list.push(["Offline archive","PMTiles",async()=>{
-      const r=await fetch(src[1]);
-      if(!r.ok)throw Error("Archive unavailable");
-      download(src[1].split("/").pop(),await r.blob());
+      // Some browsers reuse a cached prefix from the index and tile reads
+      // for a subsequent whole-file GET. Keep the download cache key separate.
+      const size=this.archive.pm.source.size;
+      const r=await fetch(src[1]+"?download=1",{cache:"no-store"});
+      if(r.status!==200)throw Error("Archive unavailable");
+      const blob=await r.blob();
+      if(blob.size!==size)throw Error("Incomplete archive. Reload the map and try again.");
+      download(src[1].split("/").pop(),blob);
     }]);
     return list;
   }

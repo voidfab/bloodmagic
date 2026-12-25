@@ -65,7 +65,8 @@ async function run(browser){
   const initial=await snap();
   assert.ok(initial.plan.network>80000&&initial.plan.metres>2000&&initial.plan.vertices>160);
   const stored=await file("Offline archive");
-  assert.equal(stored.subarray(0,7).toString(),"PMTiles");
+  const sample=fs.readFileSync(require("node:path").join(__dirname,"../docs/web_map_studio/data/streets/seattle.pmtiles"));
+  assert.ok(stored.equals(sample),"Offline export must match the complete PMTiles archive after range reads");
   const drawn=JSON.parse(await file("All features"));
   assert.equal(drawn.features[0].geometry.type,"LineString");
   assert.match(drawn.attribution,/OpenStreetMap/);

@@ -267,7 +267,7 @@ async function check(page){
     assert.ok(await page.locator(".map-frame").isVisible());
   }
   const regional=[];
-  page.on("request",r=>{if(r.url().endsWith(".pmtiles"))regional.push(r.url());});
+  page.on("request",r=>{if(new URL(r.url()).pathname.endsWith(".pmtiles"))regional.push(r.url());});
   await page.setViewportSize({width:393,height:852});
   await page.goto(site.href+"?scene=rim&mode=2");await ready();
   assert.equal((await state()).dataset,"rim");assert.equal((await state()).layer,"orthophoto");

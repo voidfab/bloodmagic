@@ -48,7 +48,8 @@ export function projection(wasm) {
 // Every file is a small local excerpt. Read it once instead of making up to
 // 48 HTTP requests. Use the same index and byte ranges as user-opened files.
 export async function mosaic(name, z = SAMPLE.z) {
-  const response = await fetch(new URL(`data/${name}.pmtiles`, import.meta.url));
+  // Mosaic reads also need an independent cache key after range-based inspection.
+  const response = await fetch(new URL(`data/${name}.pmtiles?mosaic=1`, import.meta.url));
   if (!response.ok) throw new Error(`${name}.pmtiles • HTTP ${response.status}`);
   const archive = await PMTiles.open(await response.blob());
   const scale = 2 ** (SAMPLE.z - z);
