@@ -1,0 +1,1685 @@
+// SPDX-License-Identifier: MIT
+namespace bm_cv_morph
+
+/// Maximum supported image width or height in pixels.
+pub const MAX_IMAGE_DIM: u64 = 4096u64
+/// Maximum supported pixel count (`width * height`, 4 megapixels).
+pub const MAX_IMAGE_PIXELS: u64 = 4194304u64
+/// Number of 8-bit grayscale histogram bins.
+pub const HISTOGRAM_BINS: u64 = 256u64
+/// Sentinel squared distance returned by `compute_edt_sq_into` when no background pixel exists.
+pub const EDT_INF_U32: u32 = 0xFFFFFFFFu32
+/// Mathematical constant pi in IEEE-754 f64.
+pub const PI_F64: f64 = 3.14159265358979323846f64
+
+priv const DEFAULT_MAX_BLOBS: u64 = 4096u64
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+
+/// Fail-closed error returned by `bm_cv_morph` validation and kernel APIs.
+@derive(Copy, Eq, Show)
+pub enum MorphError {
+    ZeroDimension,
+    ImageTooLarge,
+    DimensionMismatch,
+    ScratchTooSmall,
+    InvalidParameter,
+    NonFiniteParameter,
+    MaxLabelsExceeded,
+}
+
+/// Returns a stable lowercase snake_case label for `err`.
+pub fn MorphError.label(err: MorphError) -> str {
+    match err {
+        .ZeroDimension => "zero_dimension",
+        .ImageTooLarge => "image_too_large",
+        .DimensionMismatch => "dimension_mismatch",
+        .ScratchTooSmall => "scratch_too_small",
+        .InvalidParameter => "invalid_parameter",
+        .NonFiniteParameter => "non_finite_parameter",
+        .MaxLabelsExceeded => "max_labels_exceeded",
+    }
+}
+
+/// Symmetric flat structuring elements supported by binary and grayscale morphology kernels.
+@derive(Copy, Eq, Show)
+pub enum StructElem {
+    Box3,
+    Cross3,
+    Disk5,
+    Box5,
+}
+
+/// Returns a stable lowercase label for `se`.
+pub fn StructElem.label(se: StructElem) -> str {
+    match se {
+        .Box3 => "box3",
+        .Cross3 => "cross3",
+        .Disk5 => "disk5",
+        .Box5 => "box5",
+    }
+}
+
+/// Returns the half-width radius in pixels of structuring element `se`.
+@budget(max_heap_allocs: 0)
+pub fn StructElem.radius(se: StructElem) -> u64 {
+    match se {
+        .Box3 => 1u64,
+        .Cross3 => 1u64,
+        .Disk5 => 2u64,
+        .Box5 => 2u64,
+    }
+}
+
+/// Returns the exact number of taps in structuring element `se`.
+@budget(max_heap_allocs: 0)
+pub fn StructElem.support_count(se: StructElem) -> u64 {
+    match se {
+        .Box3 => 9u64,
+        .Cross3 => 5u64,
+        .Disk5 => 13u64,
+        .Box5 => 25u64,
+    }
+}
+
+/// Pixel neighborhood connectivity for connected-component labeling.
+@derive(Copy, Eq, Show)
+pub enum Connectivity {
+    Four,
+    Eight,
+}
+
+/// Returns a stable lowercase label for `conn`.
+pub fn Connectivity.label(conn: Connectivity) -> str {
+    match conn {
+        .Four => "four",
+        .Eight => "eight",
+    }
+}
+
+/// Result of Otsu optimal between-class variance thresholding over a 256-bin histogram.
+@derive(Copy)
+pub struct OtsuResult {
+    pub threshold: u8,
+    pub separability: f64,
+    pub between_variance: f64,
+    pub total_variance: f64,
+    pub foreground_count: u64,
+}
+
+/// Geometric and Hu-moment descriptor for a single labeled connected component.
+pub struct BlobDescriptor {
+    pub label: u32,
+    pub area: u64,
+    pub bbox_x: u64,
+    pub bbox_y: u64,
+    pub bbox_w: u64,
+    pub bbox_h: u64,
+    pub centroid_x: f64,
+    pub centroid_y: f64,
+    pub perimeter: f64,
+    pub circularity: f64,
+    pub hu1: f64,
+    pub hu2: f64,
+}
+
+/// Constructs a zero-initialized `BlobDescriptor` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn BlobDescriptor.zero() -> BlobDescriptor {
+    BlobDescriptor {
+        label: 0u32,
+        area: 0u64,
+        bbox_x: 0u64,
+        bbox_y: 0u64,
+        bbox_w: 0u64,
+        bbox_h: 0u64,
+        centroid_x: 0.0f64,
+        centroid_y: 0.0f64,
+        perimeter: 0.0f64,
+        circularity: 0.0f64,
+        hu1: 0.0f64,
+        hu2: 0.0f64,
+    }
+}
+
+/// Owned result returned by the convenience `label_components` API.
+pub struct LabelResult {
+    pub num_components: u64,
+    pub labels: Vec<u32>,
+    pub blobs: Vec<BlobDescriptor>,
+}
+
+/// Fixed-slab pre-allocated workspace for zero-alloc steady-state CV morphology, CCL, and EDT kernels.
+pub struct MorphScratch {
+    pub max_width: u64,
+    pub max_height: u64,
+    pub max_blobs: u64,
+    pub hist_buf: Vec<u64>,
+    pub sat_sum: Vec<u64>,
+    pub sat_sq: Vec<u64>,
+    pub morph_tmp: Vec<u8>,
+    pub uf_parent: Vec<u32>,
+    pub uf_remap: Vec<u32>,
+    pub edt_g: Vec<u64>,
+    pub edt_s: Vec<i64>,
+    pub edt_t: Vec<i64>,
+    pub blob_sum_x: Vec<u64>,
+    pub blob_sum_y: Vec<u64>,
+    pub blob_mu20: Vec<f64>,
+    pub blob_mu02: Vec<f64>,
+    pub blob_mu11: Vec<f64>,
+    pub ops_executed: u64,
+    pub last_otsu_threshold: u8,
+    pub last_component_count: u64,
+    pub last_max_edt_sq: u64,
+}
+
+@derive(Copy, Eq)
+priv enum MorphOp {
+    Erode,
+    Dilate,
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a <= b { a } else { b }
+}
+
+priv fn validate_dims(width: u64, height: u64) -> Result<u64, MorphError> {
+    if width == 0u64 || height == 0u64 {
+        return .Err(.ZeroDimension)
+    }
+    if width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+        return .Err(.ImageTooLarge)
+    }
+    let total = width * height
+    if total > MAX_IMAGE_PIXELS {
+        return .Err(.ImageTooLarge)
+    }
+    .Ok(total)
+}
+
+priv fn validate_scratch_dims(scratch: MorphScratch, width: u64, height: u64) -> Result<u64, MorphError> {
+    let total = validate_dims(width, height)?
+    if width > scratch.max_width || height > scratch.max_height {
+        return .Err(.ScratchTooSmall)
+    }
+    let sat_needed = (width + 1u64) * (height + 1u64)
+    if scratch.hist_buf.len() < HISTOGRAM_BINS
+        || scratch.sat_sum.len() < sat_needed
+        || scratch.sat_sq.len() < sat_needed
+        || scratch.morph_tmp.len() < total
+        || scratch.uf_parent.len() < total + 1u64
+        || scratch.uf_remap.len() < total + 1u64
+        || scratch.edt_g.len() < total
+        || scratch.edt_s.len() < width
+        || scratch.edt_t.len() < width
+    {
+        return .Err(.ScratchTooSmall)
+    }
+    .Ok(total)
+}
+
+/// Allocates a fixed-slab `MorphScratch` workspace once with default `max_blobs = min(max_width * max_height, 4096)`.
+pub fn MorphScratch.new(max_width: u64, max_height: u64) -> Result<MorphScratch, MorphError> {
+    let total = validate_dims(max_width, max_height)?
+    let max_blobs = min_u64(total, DEFAULT_MAX_BLOBS)
+    MorphScratch.with_max_blobs(max_width, max_height, max_blobs)
+}
+
+/// Allocates a fixed-slab `MorphScratch` workspace once with explicit `max_blobs` capacity.
+pub fn MorphScratch.with_max_blobs(
+    max_width: u64,
+    max_height: u64,
+    max_blobs: u64,
+) -> Result<MorphScratch, MorphError> {
+    let total = validate_dims(max_width, max_height)?
+    if max_blobs == 0u64 {
+        return .Err(.ZeroDimension)
+    }
+    if max_blobs > total {
+        return .Err(.InvalidParameter)
+    }
+    let sat_len = (max_width + 1u64) * (max_height + 1u64)
+    let uf_len = total + 1u64
+
+    let hist_buf: Vec<u64> = Vec.with_capacity<u64>(HISTOGRAM_BINS)
+    for _i in 0u64..HISTOGRAM_BINS {
+        hist_buf.push(0u64)
+    }
+    let sat_sum: Vec<u64> = Vec.with_capacity<u64>(sat_len)
+    let sat_sq: Vec<u64> = Vec.with_capacity<u64>(sat_len)
+    for _i in 0u64..sat_len {
+        sat_sum.push(0u64)
+        sat_sq.push(0u64)
+    }
+    let morph_tmp: Vec<u8> = Vec.with_capacity<u8>(total)
+    let edt_g: Vec<u64> = Vec.with_capacity<u64>(total)
+    for _i in 0u64..total {
+        morph_tmp.push(0u8)
+        edt_g.push(0u64)
+    }
+    let uf_parent: Vec<u32> = Vec.with_capacity<u32>(uf_len)
+    let uf_remap: Vec<u32> = Vec.with_capacity<u32>(uf_len)
+    for _i in 0u64..uf_len {
+        uf_parent.push(0u32)
+        uf_remap.push(0u32)
+    }
+    let edt_s: Vec<i64> = Vec.with_capacity<i64>(max_width)
+    let edt_t: Vec<i64> = Vec.with_capacity<i64>(max_width)
+    for _i in 0u64..max_width {
+        edt_s.push(0i64)
+        edt_t.push(0i64)
+    }
+    let blob_sum_x: Vec<u64> = Vec.with_capacity<u64>(max_blobs)
+    let blob_sum_y: Vec<u64> = Vec.with_capacity<u64>(max_blobs)
+    let blob_mu20: Vec<f64> = Vec.with_capacity<f64>(max_blobs)
+    let blob_mu02: Vec<f64> = Vec.with_capacity<f64>(max_blobs)
+    let blob_mu11: Vec<f64> = Vec.with_capacity<f64>(max_blobs)
+    for _i in 0u64..max_blobs {
+        blob_sum_x.push(0u64)
+        blob_sum_y.push(0u64)
+        blob_mu20.push(0.0f64)
+        blob_mu02.push(0.0f64)
+        blob_mu11.push(0.0f64)
+    }
+
+    .Ok(MorphScratch {
+        max_width: max_width,
+        max_height: max_height,
+        max_blobs: max_blobs,
+        hist_buf: hist_buf,
+        sat_sum: sat_sum,
+        sat_sq: sat_sq,
+        morph_tmp: morph_tmp,
+        uf_parent: uf_parent,
+        uf_remap: uf_remap,
+        edt_g: edt_g,
+        edt_s: edt_s,
+        edt_t: edt_t,
+        blob_sum_x: blob_sum_x,
+        blob_sum_y: blob_sum_y,
+        blob_mu20: blob_mu20,
+        blob_mu02: blob_mu02,
+        blob_mu11: blob_mu11,
+        ops_executed: 0u64,
+        last_otsu_threshold: 0u8,
+        last_component_count: 0u64,
+        last_max_edt_sq: 0u64,
+    })
+}
+
+/// Zeroes all slab buffers and resets telemetry fields in `scratch` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn MorphScratch.clear(mut scratch: MorphScratch) {
+    for v in mut scratch.hist_buf {
+        v = 0u64
+    }
+    for v in mut scratch.sat_sum {
+        v = 0u64
+    }
+    for v in mut scratch.sat_sq {
+        v = 0u64
+    }
+    for v in mut scratch.morph_tmp {
+        v = 0u8
+    }
+    for v in mut scratch.uf_parent {
+        v = 0u32
+    }
+    for v in mut scratch.uf_remap {
+        v = 0u32
+    }
+    for v in mut scratch.edt_g {
+        v = 0u64
+    }
+    for v in mut scratch.edt_s {
+        v = 0i64
+    }
+    for v in mut scratch.edt_t {
+        v = 0i64
+    }
+    for v in mut scratch.blob_sum_x {
+        v = 0u64
+    }
+    for v in mut scratch.blob_sum_y {
+        v = 0u64
+    }
+    for v in mut scratch.blob_mu20 {
+        v = 0.0f64
+    }
+    for v in mut scratch.blob_mu02 {
+        v = 0.0f64
+    }
+    for v in mut scratch.blob_mu11 {
+        v = 0.0f64
+    }
+    scratch.last_otsu_threshold = 0u8
+    scratch.last_component_count = 0u64
+    scratch.last_max_edt_sq = 0u64
+}
+
+// ============================================================================
+// 1. Thresholding: Otsu Optimal Between-Class Variance & O(W*H) Sauvola
+// ============================================================================
+
+/// Computes the exact Otsu optimal threshold over the 256-bin histogram of `src`,
+/// returning threshold `t`, separability `eta`, between-class variance, total variance,
+/// and foreground pixel count (`src[i] > t`). Executes with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn otsu_threshold(
+    src: Vec<u8>,
+    width: u64,
+    height: u64,
+    mut scratch: MorphScratch,
+) -> Result<OtsuResult, MorphError> {
+    let total = validate_dims(width, height)?
+    if src.len() != total {
+        return .Err(.DimensionMismatch)
+    }
+    if scratch.hist_buf.len() < HISTOGRAM_BINS {
+        return .Err(.ScratchTooSmall)
+    }
+
+    for b in 0u64..HISTOGRAM_BINS {
+        scratch.hist_buf[b] = 0u64
+    }
+    for i in 0u64..total {
+        let bin = src[i].to_u64()
+        scratch.hist_buf[bin] = scratch.hist_buf[bin] + 1u64
+    }
+
+    let n_f = total.to_f64()
+    let sum_total_u64 = 0u64
+    for b in 0u64..HISTOGRAM_BINS {
+        sum_total_u64 += b * scratch.hist_buf[b]
+    }
+    let sum_total = sum_total_u64.to_f64()
+    let mu_t = sum_total / n_f
+
+    let var_total = 0.0f64
+    for b in 0u64..HISTOGRAM_BINS {
+        let c = scratch.hist_buf[b]
+        if c != 0u64 {
+            let d = b.to_f64() - mu_t
+            var_total += c.to_f64() * d * d
+        }
+    }
+    var_total = var_total / n_f
+
+    if var_total <= 0.0f64 {
+        let t_const = src[0u64]
+        scratch.last_otsu_threshold = t_const
+        scratch.ops_executed += 1u64
+        return .Ok(OtsuResult {
+            threshold: t_const,
+            separability: 0.0f64,
+            between_variance: 0.0f64,
+            total_variance: 0.0f64,
+            foreground_count: 0u64,
+        })
+    }
+
+    let w0 = 0u64
+    let sum0_u64 = 0u64
+    let best_var = -1.0f64
+    let best_first_t = 0u64
+    let best_last_t = 0u64
+
+    for t in 0u64..255u64 {
+        let c = scratch.hist_buf[t]
+        w0 += c
+        sum0_u64 += t * c
+        if w0 == 0u64 || w0 == total {
+            continue
+        }
+        let w1 = total - w0
+        let w0_f = w0.to_f64()
+        let w1_f = w1.to_f64()
+        let mu0 = sum0_u64.to_f64() / w0_f
+        let mu1 = (sum_total - sum0_u64.to_f64()) / w1_f
+        let diff = mu0 - mu1
+        let between_var = (w0_f / n_f) * (w1_f / n_f) * diff * diff
+        let tie_tol = if best_var > 0.0f64 { best_var * 1.0e-12f64 } else { 0.0f64 }
+        if between_var > best_var + tie_tol {
+            best_var = between_var
+            best_first_t = t
+            best_last_t = t
+        } else if best_var >= 0.0f64 && std.f64.abs(between_var - best_var) <= tie_tol {
+            best_last_t = t
+        }
+    }
+
+    let best_t = (best_first_t + best_last_t) / 2u64
+    let fg_count = 0u64
+    for b in (best_t + 1u64)..HISTOGRAM_BINS {
+        fg_count += scratch.hist_buf[b]
+    }
+    let raw_eta = best_var / var_total
+    let eta = if raw_eta < 0.0f64 {
+        0.0f64
+    } else if raw_eta > 1.0f64 {
+        1.0f64
+    } else {
+        raw_eta
+    }
+
+    scratch.last_otsu_threshold = best_t.to_u8()
+    scratch.ops_executed += 1u64
+    .Ok(OtsuResult {
+        threshold: best_t.to_u8(),
+        separability: eta,
+        between_variance: best_var,
+        total_variance: var_total,
+        foreground_count: fg_count,
+    })
+}
+
+/// Applies global threshold `threshold` to `src`, writing `255u8` where `src[i] > threshold`
+/// and `0u8` otherwise. Returns the foreground pixel count with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn apply_threshold_into(
+    src: Vec<u8>,
+    width: u64,
+    height: u64,
+    threshold: u8,
+    mut out: Vec<u8>,
+) -> Result<u64, MorphError> {
+    let total = validate_dims(width, height)?
+    if src.len() != total || out.len() != total {
+        return .Err(.DimensionMismatch)
+    }
+    let fg = 0u64
+    for i in 0u64..total {
+        if src[i] > threshold {
+            out[i] = 255u8
+            fg += 1u64
+        } else {
+            out[i] = 0u8
+        }
+    }
+    .Ok(fg)
+}
+
+/// Adaptive Sauvola local thresholding via exact 2D integral image (`sat_sum`) and
+/// squared integral image (`sat_sq`) in `O(W * H)` time independent of `radius`.
+/// Writes `255u8` where `src(x, y) > mean * (1 + k * (std / r_dyn - 1))` else `0u8`.
+/// Returns foreground pixel count with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn sauvola_threshold_into(
+    src: Vec<u8>,
+    width: u64,
+    height: u64,
+    radius: u64,
+    k: f64,
+    r_dyn: f64,
+    mut scratch: MorphScratch,
+    mut out: Vec<u8>,
+) -> Result<u64, MorphError> {
+    let total = validate_scratch_dims(scratch, width, height)?
+    if src.len() != total || out.len() != total {
+        return .Err(.DimensionMismatch)
+    }
+    if radius == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    if !std.f64.is_finite(k) || !std.f64.is_finite(r_dyn) {
+        return .Err(.NonFiniteParameter)
+    }
+    if k < 0.0f64 || r_dyn <= 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+
+    let stride = width + 1u64
+    for x in 0u64..stride {
+        scratch.sat_sum[x] = 0u64
+        scratch.sat_sq[x] = 0u64
+    }
+    for y in 0u64..height {
+        let row_prev = y * stride
+        let row_curr = (y + 1u64) * stride
+        let src_row = y * width
+        scratch.sat_sum[row_curr] = 0u64
+        scratch.sat_sq[row_curr] = 0u64
+        let run_sum = 0u64
+        let run_sq = 0u64
+        for x in 0u64..width {
+            let v = src[src_row + x].to_u64()
+            run_sum += v
+            run_sq += v * v
+            scratch.sat_sum[row_curr + x + 1u64] = scratch.sat_sum[row_prev + x + 1u64] + run_sum
+            scratch.sat_sq[row_curr + x + 1u64] = scratch.sat_sq[row_prev + x + 1u64] + run_sq
+        }
+    }
+
+    let fg = 0u64
+    for y in 0u64..height {
+        let y0 = if y > radius { y - radius } else { 0u64 }
+        let y1 = min_u64(y + radius, height - 1u64)
+        let r0 = y0 * stride
+        let r1 = (y1 + 1u64) * stride
+        let src_row = y * width
+        for x in 0u64..width {
+            let x0 = if x > radius { x - radius } else { 0u64 }
+            let x1 = min_u64(x + radius, width - 1u64)
+            let c1 = x1 + 1u64
+
+            let win_sum = scratch.sat_sum[r1 + c1] + scratch.sat_sum[r0 + x0]
+                - scratch.sat_sum[r0 + c1] - scratch.sat_sum[r1 + x0]
+            let win_sq = scratch.sat_sq[r1 + c1] + scratch.sat_sq[r0 + x0]
+                - scratch.sat_sq[r0 + c1] - scratch.sat_sq[r1 + x0]
+
+            let count = (x1 - x0 + 1u64) * (y1 - y0 + 1u64)
+            let count_f = count.to_f64()
+            let mean = win_sum.to_f64() / count_f
+            let prod_sq = count * win_sq
+            let sum_sq = win_sum * win_sum
+            let var_num = if prod_sq > sum_sq { prod_sq - sum_sq } else { 0u64 }
+            let variance = var_num.to_f64() / (count_f * count_f)
+            let std_dev = std.f64.sqrt(variance)
+            let thresh = mean * (1.0f64 + k * (std_dev / r_dyn - 1.0f64))
+
+            let idx = src_row + x
+            if src[idx].to_f64() > thresh {
+                out[idx] = 255u8
+                fg += 1u64
+            } else {
+                out[idx] = 0u8
+            }
+        }
+    }
+
+    scratch.ops_executed += 1u64
+    .Ok(fg)
+}
+
+// ============================================================================
+// 2. Binary & Grayscale Morphology (Symmetric Truncated-Domain Galois Adjunction)
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn morph_combine(acc: u8, v: u8, op: MorphOp) -> u8 {
+    match op {
+        .Erode => if v < acc { v } else { acc },
+        .Dilate => if v > acc { v } else { acc },
+    }
+}
+
+// Truncated symmetric neighborhood N(p) = {p + b in D : b in S} forms a symmetric
+// relation on D, making (dilate, erode) an exact Galois adjunction with exact duality
+// and idempotence on all binary/grayscale images and borders.
+@budget(max_heap_allocs: 0)
+priv fn morph_filter_buf(
+    src: Vec<u8>,
+    width: u64,
+    height: u64,
+    se: StructElem,
+    op: MorphOp,
+    mut out: Vec<u8>,
+) {
+    let init_acc = match op {
+        .Erode => 255u8,
+        .Dilate => 0u8,
+    }
+    let w_i = width.to_i64()
+    let h_i = height.to_i64()
+
+    match se {
+        .Box3 => {
+            for y in 0u64..height {
+                let y_i = y.to_i64()
+                let y0 = if y_i > 0i64 { y_i - 1i64 } else { 0i64 }
+                let y1 = if y_i + 1i64 < h_i { y_i + 1i64 } else { h_i - 1i64 }
+                let dst_row = y * width
+                for x in 0u64..width {
+                    let x_i = x.to_i64()
+                    let x0 = if x_i > 0i64 { x_i - 1i64 } else { 0i64 }
+                    let x1 = if x_i + 1i64 < w_i { x_i + 1i64 } else { w_i - 1i64 }
+                    let acc = init_acc
+                    let ny = y0
+                    while ny <= y1 {
+                        let nrow = ny.to_u64() * width
+                        let nx = x0
+                        while nx <= x1 {
+                            acc = morph_combine(acc, src[nrow + nx.to_u64()], op)
+                            nx += 1i64
+                        }
+                        ny += 1i64
+                    }
+                    out[dst_row + x] = acc
+                }
+            }
+        }
+        .Cross3 => {
+            for y in 0u64..height {
+                let dst_row = y * width
+                for x in 0u64..width {
+                    let idx = dst_row + x
+                    let acc = src[idx]
+                    if x > 0u64 {
+                        acc = morph_combine(acc, src[idx - 1u64], op)
+                    }
+                    if x + 1u64 < width {
+                        acc = morph_combine(acc, src[idx + 1u64], op)
+                    }
+                    if y > 0u64 {
+                        acc = morph_combine(acc, src[idx - width], op)
+                    }
+                    if y + 1u64 < height {
+                        acc = morph_combine(acc, src[idx + width], op)
+                    }
+                    out[idx] = acc
+                }
+            }
+        }
+        .Disk5 => {
+            for y in 0u64..height {
+                let y_i = y.to_i64()
+                let dst_row = y * width
+                for x in 0u64..width {
+                    let x_i = x.to_i64()
+                    let acc = init_acc
+                    let dy = -2i64
+                    while dy <= 2i64 {
+                        let ny = y_i + dy
+                        if ny >= 0i64 && ny < h_i {
+                            let max_dx = if dy == -2i64 || dy == 2i64 {
+                                0i64
+                            } else if dy == -1i64 || dy == 1i64 {
+                                1i64
+                            } else {
+                                2i64
+                            }
+                            let nrow = ny.to_u64() * width
+                            let dx = 0i64 - max_dx
+                            while dx <= max_dx {
+                                let nx = x_i + dx
+                                if nx >= 0i64 && nx < w_i {
+                                    acc = morph_combine(acc, src[nrow + nx.to_u64()], op)
+                                }
+                                dx += 1i64
+                            }
+                        }
+                        dy += 1i64
+                    }
+                    out[dst_row + x] = acc
+                }
+            }
+        }
+        .Box5 => {
+            for y in 0u64..height {
+                let y_i = y.to_i64()
+                let y0 = if y_i > 2i64 { y_i - 2i64 } else { 0i64 }
+                let y1 = if y_i + 2i64 < h_i { y_i + 2i64 } else { h_i - 1i64 }
+                let dst_row = y * width
+                for x in 0u64..width {
+                    let x_i = x.to_i64()
+                    let x0 = if x_i > 2i64 { x_i - 2i64 } else { 0i64 }
+                    let x1 = if x_i + 2i64 < w_i { x_i + 2i64 } else { w_i - 1i64 }
+                    let acc = init_acc
+                    let ny = y0
+                    while ny <= y1 {
+                        let nrow = ny.to_u64() * width
+                        let nx = x0
+                        while nx <= x1 {
+                            acc = morph_combine(acc, src[nrow + nx.to_u64()], op)
+                            nx += 1i64
+                        }
+                        ny += 1i64
+                    }
+                    out[dst_row + x] = acc
+                }
+            }
+        }
+    }
+}
+
+/// Binary and grayscale morphological erosion with structuring element `se` (`0` heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn erode_into(
+    src: Vec<u8>,
+    width: u64,
+    height: u64,
+    se: StructElem,
+    mut out: Vec<u8>,
+) -> Result<u64, MorphError> {
+    let total = validate_dims(width, height)?
+    if src.len() != total || out.len() != total {
+        return .Err(.DimensionMismatch)
+    }
+    morph_filter_buf(src, width, height, se, .Erode, mut out)
+    .Ok(total)
+}
+
+/// Binary and grayscale morphological dilation with structuring element `se` (`0` heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn dilate_into(
+    src: Vec<u8>,
+    width: u64,
+    height: u64,
+    se: StructElem,
+    mut out: Vec<u8>,
+) -> Result<u64, MorphError> {
+    let total = validate_dims(width, height)?
+    if src.len() != total || out.len() != total {
+        return .Err(.DimensionMismatch)
+    }
+    morph_filter_buf(src, width, height, se, .Dilate, mut out)
+    .Ok(total)
+}
+
+/// Morphological opening `dilate(erode(src, se), se)` using `scratch.morph_tmp` (`0` heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn morph_open_into(
+    src: Vec<u8>,
+    width: u64,
+    height: u64,
+    se: StructElem,
+    mut scratch: MorphScratch,
+    mut out: Vec<u8>,
+) -> Result<u64, MorphError> {
+    let total = validate_scratch_dims(scratch, width, height)?
+    if src.len() != total || out.len() != total {
+        return .Err(.DimensionMismatch)
+    }
+    morph_filter_buf(src, width, height, se, .Erode, mut scratch.morph_tmp)
+    morph_filter_buf(scratch.morph_tmp, width, height, se, .Dilate, mut out)
+    scratch.ops_executed += 1u64
+    .Ok(total)
+}
+
+/// Morphological closing `erode(dilate(src, se), se)` using `scratch.morph_tmp` (`0` heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn morph_close_into(
+    src: Vec<u8>,
+    width: u64,
+    height: u64,
+    se: StructElem,
+    mut scratch: MorphScratch,
+    mut out: Vec<u8>,
+) -> Result<u64, MorphError> {
+    let total = validate_scratch_dims(scratch, width, height)?
+    if src.len() != total || out.len() != total {
+        return .Err(.DimensionMismatch)
+    }
+    morph_filter_buf(src, width, height, se, .Dilate, mut scratch.morph_tmp)
+    morph_filter_buf(scratch.morph_tmp, width, height, se, .Erode, mut out)
+    scratch.ops_executed += 1u64
+    .Ok(total)
+}
+
+/// Morphological gradient `dilate(src, se) - erode(src, se)` (`0` heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn morph_gradient_into(
+    src: Vec<u8>,
+    width: u64,
+    height: u64,
+    se: StructElem,
+    mut scratch: MorphScratch,
+    mut out: Vec<u8>,
+) -> Result<u64, MorphError> {
+    let total = validate_scratch_dims(scratch, width, height)?
+    if src.len() != total || out.len() != total {
+        return .Err(.DimensionMismatch)
+    }
+    morph_filter_buf(src, width, height, se, .Dilate, mut scratch.morph_tmp)
+    morph_filter_buf(src, width, height, se, .Erode, mut out)
+    for i in 0u64..total {
+        out[i] = scratch.morph_tmp[i] - out[i]
+    }
+    scratch.ops_executed += 1u64
+    .Ok(total)
+}
+
+/// White top-hat transform `src - open(src, se)` (`0` heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn morph_tophat_into(
+    src: Vec<u8>,
+    width: u64,
+    height: u64,
+    se: StructElem,
+    mut scratch: MorphScratch,
+    mut out: Vec<u8>,
+) -> Result<u64, MorphError> {
+    let total = validate_scratch_dims(scratch, width, height)?
+    if src.len() != total || out.len() != total {
+        return .Err(.DimensionMismatch)
+    }
+    morph_filter_buf(src, width, height, se, .Erode, mut scratch.morph_tmp)
+    morph_filter_buf(scratch.morph_tmp, width, height, se, .Dilate, mut out)
+    for i in 0u64..total {
+        out[i] = src[i] - out[i]
+    }
+    scratch.ops_executed += 1u64
+    .Ok(total)
+}
+
+/// Black top-hat transform `close(src, se) - src` (`0` heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn morph_blackhat_into(
+    src: Vec<u8>,
+    width: u64,
+    height: u64,
+    se: StructElem,
+    mut scratch: MorphScratch,
+    mut out: Vec<u8>,
+) -> Result<u64, MorphError> {
+    let total = validate_scratch_dims(scratch, width, height)?
+    if src.len() != total || out.len() != total {
+        return .Err(.DimensionMismatch)
+    }
+    morph_filter_buf(src, width, height, se, .Dilate, mut scratch.morph_tmp)
+    morph_filter_buf(scratch.morph_tmp, width, height, se, .Erode, mut out)
+    for i in 0u64..total {
+        out[i] = out[i] - src[i]
+    }
+    scratch.ops_executed += 1u64
+    .Ok(total)
+}
+
+// ============================================================================
+// 3. Two-Pass Union-Find Connected Components & Per-Component Blob Descriptors
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn uf_find(mut parent: Vec<u32>, x: u32) -> u32 {
+    let r = x
+    while parent[r.to_u64()] != r {
+        r = parent[r.to_u64()]
+    }
+    let cur = x
+    while parent[cur.to_u64()] != r {
+        let nxt = parent[cur.to_u64()]
+        parent[cur.to_u64()] = r
+        cur = nxt
+    }
+    r
+}
+
+@budget(max_heap_allocs: 0)
+priv fn uf_union(mut parent: Vec<u32>, a: u32, b: u32) -> u32 {
+    let ra = uf_find(mut parent, a)
+    let rb = uf_find(mut parent, b)
+    if ra == rb {
+        return ra
+    }
+    if ra < rb {
+        parent[rb.to_u64()] = ra
+        ra
+    } else {
+        parent[ra.to_u64()] = rb
+        rb
+    }
+}
+
+/// Exact two-pass Union-Find connected-component labeling with path compression
+/// and consecutive label relabeling (`1..=num_components`, background = `0u32`).
+/// Returns `num_components` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn label_components_into(
+    mask: Vec<u8>,
+    width: u64,
+    height: u64,
+    conn: Connectivity,
+    mut scratch: MorphScratch,
+    mut labels_out: Vec<u32>,
+) -> Result<u64, MorphError> {
+    let total = validate_scratch_dims(scratch, width, height)?
+    if mask.len() != total || labels_out.len() != total {
+        return .Err(.DimensionMismatch)
+    }
+
+    let next_label = 1u32
+    scratch.uf_parent[0u64] = 0u32
+
+    for y in 0u64..height {
+        let row = y * width
+        for x in 0u64..width {
+            let idx = row + x
+            if mask[idx] == 0u8 {
+                labels_out[idx] = 0u32
+                continue
+            }
+
+            let rep = 0u32
+            if x > 0u64 {
+                let w_lbl = labels_out[idx - 1u64]
+                if w_lbl != 0u32 {
+                    rep = w_lbl
+                }
+            }
+            if y > 0u64 {
+                let n_lbl = labels_out[idx - width]
+                if n_lbl != 0u32 {
+                    rep = if rep == 0u32 { n_lbl } else { uf_union(mut scratch.uf_parent, rep, n_lbl) }
+                }
+            }
+            match conn {
+                .Eight => {
+                    if y > 0u64 && x > 0u64 {
+                        let nw_lbl = labels_out[idx - width - 1u64]
+                        if nw_lbl != 0u32 {
+                            rep = if rep == 0u32 { nw_lbl } else { uf_union(mut scratch.uf_parent, rep, nw_lbl) }
+                        }
+                    }
+                    if y > 0u64 && x + 1u64 < width {
+                        let ne_lbl = labels_out[idx - width + 1u64]
+                        if ne_lbl != 0u32 {
+                            rep = if rep == 0u32 { ne_lbl } else { uf_union(mut scratch.uf_parent, rep, ne_lbl) }
+                        }
+                    }
+                }
+                .Four => {}
+            }
+
+            if rep == 0u32 {
+                let lbl = next_label
+                scratch.uf_parent[lbl.to_u64()] = lbl
+                labels_out[idx] = lbl
+                next_label += 1u32
+            } else {
+                labels_out[idx] = rep
+            }
+        }
+    }
+
+    let prov_end = next_label.to_u64()
+    for lbl_u in 0u64..prov_end {
+        scratch.uf_remap[lbl_u] = 0u32
+    }
+    let num_comp = 0u32
+    for lbl_u in 1u64..prov_end {
+        let root = uf_find(mut scratch.uf_parent, lbl_u.to_u32()).to_u64()
+        if scratch.uf_remap[root] == 0u32 {
+            num_comp += 1u32
+            scratch.uf_remap[root] = num_comp
+        }
+        scratch.uf_remap[lbl_u] = scratch.uf_remap[root]
+    }
+
+    for i in 0u64..total {
+        let v = labels_out[i]
+        if v != 0u32 {
+            labels_out[i] = scratch.uf_remap[v.to_u64()]
+        }
+    }
+
+    let count_u64 = num_comp.to_u64()
+    scratch.last_component_count = count_u64
+    scratch.ops_executed += 1u64
+    .Ok(count_u64)
+}
+
+/// Computes per-component geometric descriptors (`area`, bounding box, centroid, 4-edge
+/// perimeter, circularity, and scale/translation/reflection-invariant Hu moments `hu1`, `hu2`)
+/// into pre-allocated `blobs_out[0..num_components]` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn extract_blobs_into(
+    labels: Vec<u32>,
+    width: u64,
+    height: u64,
+    num_components: u64,
+    mut scratch: MorphScratch,
+    mut blobs_out: Vec<BlobDescriptor>,
+) -> Result<u64, MorphError> {
+    let total = validate_dims(width, height)?
+    if labels.len() != total {
+        return .Err(.DimensionMismatch)
+    }
+    if num_components > scratch.max_blobs {
+        return .Err(.MaxLabelsExceeded)
+    }
+    if blobs_out.len() < num_components {
+        return .Err(.DimensionMismatch)
+    }
+    if scratch.blob_sum_x.len() < num_components
+        || scratch.blob_sum_y.len() < num_components
+        || scratch.blob_mu20.len() < num_components
+        || scratch.blob_mu02.len() < num_components
+        || scratch.blob_mu11.len() < num_components
+    {
+        return .Err(.ScratchTooSmall)
+    }
+
+    if num_components == 0u64 {
+        return .Ok(0u64)
+    }
+
+    for bi in 0u64..num_components {
+        blobs_out[bi] = BlobDescriptor {
+            label: (bi + 1u64).to_u32(),
+            area: 0u64,
+            bbox_x: width,
+            bbox_y: height,
+            bbox_w: 0u64,
+            bbox_h: 0u64,
+            centroid_x: 0.0f64,
+            centroid_y: 0.0f64,
+            perimeter: 0.0f64,
+            circularity: 0.0f64,
+            hu1: 0.0f64,
+            hu2: 0.0f64,
+        }
+        scratch.blob_sum_x[bi] = 0u64
+        scratch.blob_sum_y[bi] = 0u64
+        scratch.blob_mu20[bi] = 0.0f64
+        scratch.blob_mu02[bi] = 0.0f64
+        scratch.blob_mu11[bi] = 0.0f64
+    }
+
+    // Pass 1: area, bbox (max_x/max_y stored temporarily in bbox_w/bbox_h), centroid sums, 4-edge perimeter
+    for y in 0u64..height {
+        let row = y * width
+        for x in 0u64..width {
+            let idx = row + x
+            let lbl = labels[idx]
+            if lbl == 0u32 {
+                continue
+            }
+            let bi = lbl.to_u64() - 1u64
+            if bi >= num_components {
+                return .Err(.InvalidParameter)
+            }
+            blobs_out[bi].area += 1u64
+            if x < blobs_out[bi].bbox_x {
+                blobs_out[bi].bbox_x = x
+            }
+            if y < blobs_out[bi].bbox_y {
+                blobs_out[bi].bbox_y = y
+            }
+            if x > blobs_out[bi].bbox_w {
+                blobs_out[bi].bbox_w = x
+            }
+            if y > blobs_out[bi].bbox_h {
+                blobs_out[bi].bbox_h = y
+            }
+            let edges = 0u64
+            if x == 0u64 || labels[idx - 1u64] != lbl {
+                edges += 1u64
+            }
+            if x + 1u64 == width || labels[idx + 1u64] != lbl {
+                edges += 1u64
+            }
+            if y == 0u64 || labels[idx - width] != lbl {
+                edges += 1u64
+            }
+            if y + 1u64 == height || labels[idx + width] != lbl {
+                edges += 1u64
+            }
+            blobs_out[bi].perimeter += edges.to_f64()
+            scratch.blob_sum_x[bi] = scratch.blob_sum_x[bi] + x
+            scratch.blob_sum_y[bi] = scratch.blob_sum_y[bi] + y
+        }
+    }
+
+    for bi in 0u64..num_components {
+        let area_u = blobs_out[bi].area
+        if area_u > 0u64 {
+            let a_f = area_u.to_f64()
+            blobs_out[bi].bbox_w = blobs_out[bi].bbox_w - blobs_out[bi].bbox_x + 1u64
+            blobs_out[bi].bbox_h = blobs_out[bi].bbox_h - blobs_out[bi].bbox_y + 1u64
+            blobs_out[bi].centroid_x = scratch.blob_sum_x[bi].to_f64() / a_f
+            blobs_out[bi].centroid_y = scratch.blob_sum_y[bi].to_f64() / a_f
+            let perim = blobs_out[bi].perimeter
+            if perim > 0.0f64 {
+                blobs_out[bi].circularity = (4.0f64 * PI_F64 * a_f) / (perim * perim)
+            }
+        } else {
+            blobs_out[bi].bbox_x = 0u64
+            blobs_out[bi].bbox_y = 0u64
+            blobs_out[bi].bbox_w = 0u64
+            blobs_out[bi].bbox_h = 0u64
+        }
+    }
+
+    // Pass 2: exact central second moments (mu20, mu02, mu11) -> normalized eta -> Hu1, Hu2
+    for y in 0u64..height {
+        let row = y * width
+        let y_f = y.to_f64()
+        for x in 0u64..width {
+            let lbl = labels[row + x]
+            if lbl == 0u32 {
+                continue
+            }
+            let bi = lbl.to_u64() - 1u64
+            let dx = x.to_f64() - blobs_out[bi].centroid_x
+            let dy = y_f - blobs_out[bi].centroid_y
+            scratch.blob_mu20[bi] = scratch.blob_mu20[bi] + dx * dx
+            scratch.blob_mu02[bi] = scratch.blob_mu02[bi] + dy * dy
+            scratch.blob_mu11[bi] = scratch.blob_mu11[bi] + dx * dy
+        }
+    }
+
+    for bi in 0u64..num_components {
+        let area_u = blobs_out[bi].area
+        if area_u > 0u64 {
+            let a_f = area_u.to_f64()
+            let inv_a2 = 1.0f64 / (a_f * a_f)
+            let eta20 = scratch.blob_mu20[bi] * inv_a2
+            let eta02 = scratch.blob_mu02[bi] * inv_a2
+            let eta11 = scratch.blob_mu11[bi] * inv_a2
+            let diff = eta20 - eta02
+            blobs_out[bi].hu1 = eta20 + eta02
+            blobs_out[bi].hu2 = diff * diff + 4.0f64 * eta11 * eta11
+        }
+    }
+
+    scratch.ops_executed += 1u64
+    .Ok(num_components)
+}
+
+/// Convenience connected-component labeling returning owned `labels` and `blobs`.
+/// For zero-alloc steady-state frames, call `label_components_into` + `extract_blobs_into`.
+pub fn label_components(
+    mask: Vec<u8>,
+    width: u64,
+    height: u64,
+    conn: Connectivity,
+    mut scratch: MorphScratch,
+) -> Result<LabelResult, MorphError> {
+    let total = validate_scratch_dims(scratch, width, height)?
+    if mask.len() != total {
+        return .Err(.DimensionMismatch)
+    }
+    let labels: Vec<u32> = Vec.with_capacity<u32>(total)
+    for _i in 0u64..total {
+        labels.push(0u32)
+    }
+    let num_comp = label_components_into(mask, width, height, conn, mut scratch, mut labels)?
+    let blobs: Vec<BlobDescriptor> = Vec.with_capacity<BlobDescriptor>(num_comp)
+    for _j in 0u64..num_comp {
+        blobs.push(BlobDescriptor.zero())
+    }
+    let _ = extract_blobs_into(labels, width, height, num_comp, mut scratch, mut blobs)?
+    .Ok(LabelResult {
+        num_components: num_comp,
+        labels: labels,
+        blobs: blobs,
+    })
+}
+
+// ============================================================================
+// 4. Exact Meijster-Roerdink O(W * H) Euclidean Distance Transform
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn floor_div_pos_i64(num: i64, den: i64) -> i64 {
+    if num >= 0i64 {
+        num / den
+    } else {
+        let pos = 0i64 - num
+        let q = (pos + den - 1i64) / den
+        0i64 - q
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn meijster_sep(i: i64, u: i64, g_i: i64, g_u: i64) -> i64 {
+    let num = u * u - i * i + g_u * g_u - g_i * g_i
+    let den = 2i64 * (u - i)
+    floor_div_pos_i64(num, den)
+}
+
+// Populates `scratch.edt_g` with Phase 1 vertical 1D distances (using `inf_1d = width + height`
+// for columns with no background pixel). Returns total count of background pixels in `mask`.
+@budget(max_heap_allocs: 0)
+priv fn meijster_phase1(
+    mask: Vec<u8>,
+    width: u64,
+    height: u64,
+    mut scratch: MorphScratch,
+) -> u64 {
+    let inf_1d = width + height
+    let bg_count = 0u64
+    for x in 0u64..width {
+        if mask[x] == 0u8 {
+            scratch.edt_g[x] = 0u64
+            bg_count += 1u64
+        } else {
+            scratch.edt_g[x] = inf_1d
+        }
+        for y in 1u64..height {
+            let idx = y * width + x
+            if mask[idx] == 0u8 {
+                scratch.edt_g[idx] = 0u64
+                bg_count += 1u64
+            } else {
+                let prev = scratch.edt_g[idx - width]
+                scratch.edt_g[idx] = if prev < inf_1d { prev + 1u64 } else { inf_1d }
+            }
+        }
+        if height > 1u64 {
+            let y = height - 1u64
+            while y > 0u64 {
+                y -= 1u64
+                let idx = y * width + x
+                let below = scratch.edt_g[idx + width]
+                if below < inf_1d {
+                    let cand = below + 1u64
+                    if cand < scratch.edt_g[idx] {
+                        scratch.edt_g[idx] = cand
+                    }
+                }
+            }
+        }
+    }
+    bg_count
+}
+
+/// Exact Meijster-Roerdink `O(W * H)` squared-Euclidean distance transform into `Vec<u32>`.
+/// Background pixels (`mask[i] == 0`) have squared distance `0u32`; if no background pixel
+/// exists, writes `EDT_INF_U32`. Returns the maximum finite squared distance (`0` heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn compute_edt_sq_into(
+    mask: Vec<u8>,
+    width: u64,
+    height: u64,
+    mut scratch: MorphScratch,
+    mut out_sq: Vec<u32>,
+) -> Result<u64, MorphError> {
+    let total = validate_scratch_dims(scratch, width, height)?
+    if mask.len() != total || out_sq.len() != total {
+        return .Err(.DimensionMismatch)
+    }
+
+    let bg_count = meijster_phase1(mask, width, height, mut scratch)
+    if bg_count == 0u64 {
+        for i in 0u64..total {
+            out_sq[i] = EDT_INF_U32
+        }
+        scratch.last_max_edt_sq = 0u64
+        scratch.ops_executed += 1u64
+        return .Ok(0u64)
+    }
+
+    let inf_1d = width + height
+    let w_i = width.to_i64()
+    let max_d2 = 0u64
+
+    for y in 0u64..height {
+        let row = y * width
+        let count = 0u64
+
+        for u in 0u64..width {
+            let gu_u = scratch.edt_g[row + u]
+            if gu_u >= inf_1d {
+                continue
+            }
+            let u_i = u.to_i64()
+            let gu_i = gu_u.to_i64()
+
+            while count > 0u64 {
+                let top = count - 1u64
+                let s_top = scratch.edt_s[top]
+                let t_top = scratch.edt_t[top]
+                let g_top = scratch.edt_g[row + s_top.to_u64()].to_i64()
+                let dx_top = t_top - s_top
+                let dx_u = t_top - u_i
+                let f_top = dx_top * dx_top + g_top * g_top
+                let f_u = dx_u * dx_u + gu_i * gu_i
+                if f_top > f_u {
+                    count -= 1u64
+                } else {
+                    break
+                }
+            }
+
+            if count == 0u64 {
+                scratch.edt_s[0u64] = u_i
+                scratch.edt_t[0u64] = 0i64
+                count = 1u64
+            } else {
+                let s_prev = scratch.edt_s[count - 1u64]
+                let g_prev = scratch.edt_g[row + s_prev.to_u64()].to_i64()
+                let w = 1i64 + meijster_sep(s_prev, u_i, g_prev, gu_i)
+                if w < w_i {
+                    scratch.edt_s[count] = u_i
+                    scratch.edt_t[count] = w
+                    count += 1u64
+                }
+            }
+        }
+
+        let env_idx = count - 1u64
+        let x = width
+        while x > 0u64 {
+            x -= 1u64
+            let x_i = x.to_i64()
+            while env_idx > 0u64 && x_i < scratch.edt_t[env_idx] {
+                env_idx -= 1u64
+            }
+            let si = scratch.edt_s[env_idx]
+            let dx = x_i - si
+            let gy = scratch.edt_g[row + si.to_u64()].to_i64()
+            let d2 = (dx * dx + gy * gy).to_u64()
+            out_sq[row + x] = d2.to_u32()
+            if d2 > max_d2 {
+                max_d2 = d2
+            }
+        }
+    }
+
+    scratch.last_max_edt_sq = max_d2
+    scratch.ops_executed += 1u64
+    .Ok(max_d2)
+}
+
+/// Exact Meijster-Roerdink `O(W * H)` squared-Euclidean distance transform into `Vec<f64>`.
+/// All valid squared distances `<= 2 * (4095)^2` are represented bit-for-bit identically
+/// in IEEE-754 `f64` (exact 0.0 error vs brute-force oracle). Writes `+Inf` if no background
+/// pixel exists. Returns maximum finite squared distance (`0` heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn compute_edt_into(
+    mask: Vec<u8>,
+    width: u64,
+    height: u64,
+    mut scratch: MorphScratch,
+    mut out_sq: Vec<f64>,
+) -> Result<u64, MorphError> {
+    let total = validate_scratch_dims(scratch, width, height)?
+    if mask.len() != total || out_sq.len() != total {
+        return .Err(.DimensionMismatch)
+    }
+
+    let bg_count = meijster_phase1(mask, width, height, mut scratch)
+    if bg_count == 0u64 {
+        for i in 0u64..total {
+            out_sq[i] = std.f64.INFINITY
+        }
+        scratch.last_max_edt_sq = 0u64
+        scratch.ops_executed += 1u64
+        return .Ok(0u64)
+    }
+
+    let inf_1d = width + height
+    let w_i = width.to_i64()
+    let max_d2 = 0u64
+
+    for y in 0u64..height {
+        let row = y * width
+        let count = 0u64
+
+        for u in 0u64..width {
+            let gu_u = scratch.edt_g[row + u]
+            if gu_u >= inf_1d {
+                continue
+            }
+            let u_i = u.to_i64()
+            let gu_i = gu_u.to_i64()
+
+            while count > 0u64 {
+                let top = count - 1u64
+                let s_top = scratch.edt_s[top]
+                let t_top = scratch.edt_t[top]
+                let g_top = scratch.edt_g[row + s_top.to_u64()].to_i64()
+                let dx_top = t_top - s_top
+                let dx_u = t_top - u_i
+                let f_top = dx_top * dx_top + g_top * g_top
+                let f_u = dx_u * dx_u + gu_i * gu_i
+                if f_top > f_u {
+                    count -= 1u64
+                } else {
+                    break
+                }
+            }
+
+            if count == 0u64 {
+                scratch.edt_s[0u64] = u_i
+                scratch.edt_t[0u64] = 0i64
+                count = 1u64
+            } else {
+                let s_prev = scratch.edt_s[count - 1u64]
+                let g_prev = scratch.edt_g[row + s_prev.to_u64()].to_i64()
+                let w = 1i64 + meijster_sep(s_prev, u_i, g_prev, gu_i)
+                if w < w_i {
+                    scratch.edt_s[count] = u_i
+                    scratch.edt_t[count] = w
+                    count += 1u64
+                }
+            }
+        }
+
+        let env_idx = count - 1u64
+        let x = width
+        while x > 0u64 {
+            x -= 1u64
+            let x_i = x.to_i64()
+            while env_idx > 0u64 && x_i < scratch.edt_t[env_idx] {
+                env_idx -= 1u64
+            }
+            let si = scratch.edt_s[env_idx]
+            let dx = x_i - si
+            let gy = scratch.edt_g[row + si.to_u64()].to_i64()
+            let d2 = (dx * dx + gy * gy).to_u64()
+            out_sq[row + x] = d2.to_f64()
+            if d2 > max_d2 {
+                max_d2 = d2
+            }
+        }
+    }
+
+    scratch.last_max_edt_sq = max_d2
+    scratch.ops_executed += 1u64
+    .Ok(max_d2)
+}
+
+/// Computes exact Euclidean distance (`sqrt` of exact Meijster squared distance) into `Vec<f64>` (`0` heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn compute_edt_euclidean_into(
+    mask: Vec<u8>,
+    width: u64,
+    height: u64,
+    mut scratch: MorphScratch,
+    mut out_dist: Vec<f64>,
+) -> Result<f64, MorphError> {
+    let max_d2 = compute_edt_into(mask, width, height, mut scratch, mut out_dist)?
+    let total = width * height
+    for i in 0u64..total {
+        let v = out_dist[i]
+        if std.f64.is_finite(v) {
+            out_dist[i] = std.f64.sqrt(v)
+        }
+    }
+    .Ok(std.f64.sqrt(max_d2.to_f64()))
+}
+
+// ============================================================================
+// 5. Fixed-Slab Footprint, Deterministic FNV-1a State Hash, and snapshot_json
+// ============================================================================
+
+/// Returns the exact fixed-slab byte footprint of `scratch` (`0` heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn footprint_bytes(scratch: MorphScratch) -> u64 {
+    let b_u8 = scratch.morph_tmp.cap()
+    let b_u32 = (scratch.uf_parent.cap() + scratch.uf_remap.cap()) * 4u64
+    let b_u64 = (scratch.hist_buf.cap()
+        + scratch.sat_sum.cap()
+        + scratch.sat_sq.cap()
+        + scratch.edt_g.cap()
+        + scratch.edt_s.cap()
+        + scratch.edt_t.cap()
+        + scratch.blob_sum_x.cap()
+        + scratch.blob_sum_y.cap()
+        + scratch.blob_mu20.cap()
+        + scratch.blob_mu02.cap()
+        + scratch.blob_mu11.cap()) * 8u64
+    b_u8 + b_u32 + b_u64
+}
+
+/// Method alias for `bm_cv_morph.footprint_bytes(scratch)`.
+@budget(max_heap_allocs: 0)
+pub fn MorphScratch.footprint_bytes(scratch: MorphScratch) -> u64 {
+    bm_cv_morph.footprint_bytes(scratch)
+}
+
+@overflow(wrap)
+priv fn fnv_mix_u8(h: u64, x: u8) -> u64 {
+    let acc = h ^ x.to_u64()
+    acc * FNV64_PRIME
+}
+
+@overflow(wrap)
+priv fn fnv_mix_u32(h: u64, x: u32) -> u64 {
+    let acc = h
+    let v = x.to_u64()
+    acc ^= v & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (v >> 8u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (v >> 16u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (v >> 24u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+@overflow(wrap)
+priv fn fnv_mix_u64(h: u64, x: u64) -> u64 {
+    let acc = h
+    acc ^= x & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 8u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 16u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 24u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 32u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 40u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 48u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 56u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+priv fn canonical_f64_bits(v: f64) -> u64 {
+    if !std.f64.is_finite(v) {
+        0x7FF8000000000000u64
+    } else if v == 0.0f64 {
+        0u64
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Computes the deterministic 64-bit FNV-1a hash of string `s` (`0` heap allocs).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn fnv1a_64_str(s: str) -> u64 {
+    let h = FNV64_OFFSET
+    for i in 0u64..s.len() {
+        h ^= s.byte(i).to_u64()
+        h *= FNV64_PRIME
+    }
+    h
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash over `scratch` geometry, counters, and all slab buffers.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn state_hash(scratch: MorphScratch) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, scratch.max_width)
+    h = fnv_mix_u64(h, scratch.max_height)
+    h = fnv_mix_u64(h, scratch.max_blobs)
+    h = fnv_mix_u64(h, scratch.ops_executed)
+    h = fnv_mix_u8(h, scratch.last_otsu_threshold)
+    h = fnv_mix_u64(h, scratch.last_component_count)
+    h = fnv_mix_u64(h, scratch.last_max_edt_sq)
+
+    for i in 0u64..scratch.hist_buf.len() {
+        h = fnv_mix_u64(h, scratch.hist_buf[i])
+    }
+    for i in 0u64..scratch.sat_sum.len() {
+        h = fnv_mix_u64(h, scratch.sat_sum[i])
+    }
+    for i in 0u64..scratch.sat_sq.len() {
+        h = fnv_mix_u64(h, scratch.sat_sq[i])
+    }
+    for i in 0u64..scratch.morph_tmp.len() {
+        h = fnv_mix_u8(h, scratch.morph_tmp[i])
+    }
+    for i in 0u64..scratch.uf_parent.len() {
+        h = fnv_mix_u32(h, scratch.uf_parent[i])
+    }
+    for i in 0u64..scratch.uf_remap.len() {
+        h = fnv_mix_u32(h, scratch.uf_remap[i])
+    }
+    for i in 0u64..scratch.edt_g.len() {
+        h = fnv_mix_u64(h, scratch.edt_g[i])
+    }
+    for i in 0u64..scratch.edt_s.len() {
+        h = fnv_mix_u64(h, scratch.edt_s[i].to_u64())
+    }
+    for i in 0u64..scratch.edt_t.len() {
+        h = fnv_mix_u64(h, scratch.edt_t[i].to_u64())
+    }
+    for i in 0u64..scratch.blob_sum_x.len() {
+        h = fnv_mix_u64(h, scratch.blob_sum_x[i])
+    }
+    for i in 0u64..scratch.blob_sum_y.len() {
+        h = fnv_mix_u64(h, scratch.blob_sum_y[i])
+    }
+    for i in 0u64..scratch.blob_mu20.len() {
+        h = fnv_mix_u64(h, canonical_f64_bits(scratch.blob_mu20[i]))
+    }
+    for i in 0u64..scratch.blob_mu02.len() {
+        h = fnv_mix_u64(h, canonical_f64_bits(scratch.blob_mu02[i]))
+    }
+    for i in 0u64..scratch.blob_mu11.len() {
+        h = fnv_mix_u64(h, canonical_f64_bits(scratch.blob_mu11[i]))
+    }
+    h
+}
+
+/// Method alias for `bm_cv_morph.state_hash(scratch)`.
+@budget(max_heap_allocs: 0)
+pub fn MorphScratch.state_hash(scratch: MorphScratch) -> u64 {
+    bm_cv_morph.state_hash(scratch)
+}
+
+priv fn bytes_to_str_safe(move out: std.bytes.Bytes) -> str {
+    out.into_str_lossy()
+}
+
+/// Serializes `scratch` dimensions, telemetry, `footprint_bytes`, and `state_hash`
+/// into canonical JSON with trailing `fnv1a64`.
+pub fn snapshot_json(scratch: MorphScratch) -> str {
+    let sh = bm_cv_morph.state_hash(scratch)
+    let fp = bm_cv_morph.footprint_bytes(scratch)
+    let body = std.bytes.Bytes.with_capacity(320u64)
+    body.push_str("{\"max_width\":")
+    body.push_u64(scratch.max_width)
+    body.push_str(",\"max_height\":")
+    body.push_u64(scratch.max_height)
+    body.push_str(",\"max_blobs\":")
+    body.push_u64(scratch.max_blobs)
+    body.push_str(",\"ops_executed\":")
+    body.push_u64(scratch.ops_executed)
+    body.push_str(",\"last_otsu_threshold\":")
+    body.push_u64(scratch.last_otsu_threshold.to_u64())
+    body.push_str(",\"last_component_count\":")
+    body.push_u64(scratch.last_component_count)
+    body.push_str(",\"last_max_edt_sq\":")
+    body.push_u64(scratch.last_max_edt_sq)
+    body.push_str(",\"footprint_bytes\":")
+    body.push_u64(fp)
+    body.push_str(",\"state_hash\":")
+    body.push_u64(sh)
+    let payload = bytes_to_str_safe(move body)
+    let sum = bm_cv_morph.fnv1a_64_str(payload)
+
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 36u64)
+    out.push_str(payload)
+    out.push_str(",\"fnv1a64\":")
+    out.push_u64(sum)
+    out.push_str("}")
+    bytes_to_str_safe(move out)
+}
+
+/// Method alias for `bm_cv_morph.snapshot_json(scratch)`.
+pub fn MorphScratch.snapshot_json(scratch: MorphScratch) -> str {
+    bm_cv_morph.snapshot_json(scratch)
+}
