@@ -107,7 +107,10 @@ const StudioAvailability = (() => {
     bm_ode_sim: ["web_sci_compute", 3, "ODE & symplectic"],
     bm_reach_kit: ["web_reach_mesh", 1, "Conformance kit"],
     bm_reach_media: ["web_reach_mesh", 2, "Reach media"],
-    bm_reach_client: ["web_reach_mesh", 3, "Client race"]
+    bm_reach_client: ["web_reach_mesh", 3, "Client race"],
+    bm_reach_doors: ["web_reach_doors", 1, "Doors & seats"],
+    bm_reach_wake: ["web_reach_doors", 2, "Wake & presence"],
+    bm_reach_blobs: ["web_reach_doors", 3, "Merkle blobs"]
   };
 
   // Only describe a platform requirement when the example really needs it.

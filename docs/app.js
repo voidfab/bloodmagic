@@ -1161,6 +1161,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.66 ms Metal",
     code: `// web_reach_mesh — zero-import Reach Core + Kit + Media + Client
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "reach_doors",
+    cmdId: 52,
+    name: "Reach Doors Studio",
+    tag: "PAIRING / DOORS / WAKE / BLOBS",
+    primitive: "bm_reach_pairing + bm_reach_doors + bm_reach_wake + bm_reach_blobs",
+    gpuMs: "0.71 ms",
+    wgslLines: "One-Use Invites + DoorSeatPool + 102B WoL/Presence + Merkle Blobs",
+    href: "./web_reach_doors/",
+    tagline: "Reach pairing & redacted key custody, DoorSeatPool & WebTransport/WebRTC framing (redacted, framing-only), 102B WoL/replay guard & Presence FSM, and resumable SHA-256 Merkle asset packs.",
+    guarantees: "caps: [] · 0 WASM imports · 24 exports · 0.71 ms Metal",
+    code: `// web_reach_doors — zero-import Pairing + Doors + Wake + Blobs
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

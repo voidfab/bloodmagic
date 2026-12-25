@@ -84,6 +84,7 @@ Open the [Playground](https://voidfab.github.io/bloodmagic/) or run `python3 -m 
 | **Vision & Doc Studio** | `docs/web_vision_doc/` | `bm_image_cv` + `bm_qr_barcode` + `bm_pdf_mini` + `bm_color_profile` | `31.7 KB` | Canny/Otsu/FAST CV, ISO 18004 V1–V4 QR + EAN-13/Code-128B, %PDF-1.4 xref verifier, P3/Rec.2020 OKLCH/HDR/WCAG & `window.__bloodmagic` (`0.82 ms` native Metal) |
 | **Sci Compute Studio** | `docs/web_sci_compute/` | `bm_stats_prob` + `bm_linalg_dense` + `bm_opt_solver` + `bm_ode_sim` | `26.9 KB` | Statistical inference/OLS/bootstrap, LU/Cholesky/QR/Eig/SVD/pinv, BFGS/Nelder-Mead/2-phase Simplex LP, Lorenz/Kepler RK45/Verlet/stiff ODEs & `window.__bloodmagic` (`0.89 ms` native Metal) |
 | **Reach Mesh Studio** | `docs/web_reach_mesh/` | `bm_reach_core` + `bm_reach_kit` + `bm_reach_media` + `bm_reach_client` | `15.1 KB` | Carrier-neutral Reach wire contract (13 ALPNs, AcceptGate `4001..4009`, stand-alone Door, framing-only), 7-rule conformance kit, AES67/video RTP, ConnectRace & `window.__bloodmagic` (`0.66 ms` native Metal) |
+| **Reach Doors Studio** | `docs/web_reach_doors/` | `bm_reach_pairing` + `bm_reach_doors` + `bm_reach_wake` + `bm_reach_blobs` | `23.9 KB` | One-use invites & redacted key custody (framing-only), DoorSeatPool & WebTransport/WebRTC door framing + backpressure, 102B WoL/64-slot replay guard/Presence FSM, SHA-256 Merkle blobs & `window.__bloodmagic` (`0.71 ms` native Metal) |
 
 ## Repository Layout
 
