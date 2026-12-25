@@ -26,7 +26,8 @@ in vec3 pt;
 in vec4 datum;
 uniform vec4 slice;
 uniform float strength,stepM;
-uniform bool ortho,cloud,contours,bare;
+uniform bool ortho,cloud,contours,bare,textured;
+uniform sampler2D aerial;
 out vec4 ink;
 float isoline(float a){
   float d=abs(fract(a-.5)-.5);
@@ -46,7 +47,14 @@ void main(){
   if(n.z<0.)n=-n;
   float light=clamp(dot(n,normalize(vec3(-.67,.55,.46))),0.,1.);
   vec3 color=mix(vec3(.049,.084,.109),vec3(.183,.246,.273),light);
-  if(ortho&&datum.a>.3)color=mix(color,datum.rgb*(.36+.27*light),.83);
+  if(ortho){
+    vec4 photo=datum;
+    if(textured){
+      photo=texture(aerial,datum.xy);
+      if(any(lessThan(datum.xy,vec2(0.)))||any(greaterThan(datum.xy,vec2(1.))))photo.a=0.;
+    }
+    if(photo.a>.3)color=mix(color,photo.rgb*(.36+.27*light),.83);
+  }
   if(contours){
     float k=pt.z/stepM;
     float h=isoline(k);
@@ -63,7 +71,9 @@ function vertices(grid){
   for(let j=0;j<h;j++)for(let i=0;i<w;i++){
     const k=j*w+i,u=k*7;
     data[u]=cell*(i-(w-1)/2);data[u+1]=cell*(j-(h-1)/2);data[u+2]=heights[k];
-    if(color)for(let m=0;m<4;m++)data[u+3+m]=color[4*k+m]/255;
+    if(grid.photo){
+      data[u+3]=grid.photo.map[2*k];data[u+4]=grid.photo.map[2*k+1];
+    }else if(color)for(let m=0;m<4;m++)data[u+3+m]=color[4*k+m]/255;
     if(i===0||j===0)continue;
     const a=k-w-1,b=k-w,c=k-1;
     if(Number.isFinite(heights[a]+heights[b]+heights[k]))ids.push(a,b,k);
@@ -118,9 +128,18 @@ function gpu(canvas,gl,grid){
   const cloud=grid.cloud?upload(gl,points(grid)):null;
   const cx=grid.x+(grid.w-1)*grid.cell/2,cy=grid.y+(grid.h-1)*grid.cell/2;
   const pointLimit=gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)[1];
+  const texture=gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D,texture);
+  const photo=grid.photo;
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,photo?.width??1,photo?.height??1,0,
+    gl.RGBA,gl.UNSIGNED_BYTE,photo?.rgba??new Uint8Array(4));
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
+  gl.generateMipmap(gl.TEXTURE_2D);
   return {
     release(){
-      mesh?.release();cloud?.release();gl.deleteProgram(shader.prog);
+      mesh?.release();cloud?.release();gl.deleteTexture(texture);gl.deleteProgram(shader.prog);
     },
     draw(c,fm,s){
       const {matrix:v,screen,planes,w,h}=fm;
@@ -144,6 +163,9 @@ function gpu(canvas,gl,grid){
       gl.uniform1i(loc("contours"),+s.contours);
       gl.uniform1i(loc("bare"),+s.bare);
       gl.uniform1i(loc("ortho"),+s.imagery);
+      gl.bindTexture(gl.TEXTURE_2D,texture);
+      gl.uniform1i(loc("textured"),photo?1:0);
+      gl.uniform1i(loc("aerial"),0);
       gl.uniform1i(loc("cloud"),0);
       if(s.terrain)mesh?.draw();
       if(s.points&&cloud){

@@ -61,6 +61,13 @@ export class Facility{
   async exampleView(query){
     const value=query.get("view"),i=Number(query.get("level"))-1;
     if(Number.isInteger(i)&&this.scene.doc.levels[i])this.level(i);
+    if(value==="window"){
+      await this.surveyReady;
+      if(!this.visible)return;
+      if(query.get("tag"))this.choose(query.get("tag"));
+      await this.survey?.openWindow();
+      return;
+    }
     if(value==="drawings"){
       try{
         const {publish}=await import("./publish.js");

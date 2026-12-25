@@ -36,6 +36,7 @@ export class SiteSurvey{
       <p id="fac-origin"></p>
       <div id="fac-data"></div>
       <button id="fac-load" class="primary">Open survey files</button>
+      <button id="fac-window-open" aria-haspopup="dialog">Survey window · COG and COPC</button>
       <div class="row"><button id="fac-reset">Example survey</button><button id="fac-clear">Clear</button></div>
       <p id="fac-reading" aria-live="polite"></p>
       <p id="fac-survey-error" role="alert" hidden></p>
@@ -61,6 +62,7 @@ export class SiteSurvey{
     };
     $("site").onclick=()=>{host.close();host.ui.$("site").click();};
     $("load").onclick=()=>this.open();
+    $("window-open").onclick=()=>this.openWindow();
     $("add-ground").onclick=()=>{s.pane="survey";host.sync();};
     $("reset").onclick=()=>this.example();
     $("clear").onclick=()=>this.clear();
@@ -77,9 +79,10 @@ export class SiteSurvey{
     return {busy:this.working?.kind??null,sources:this.names,codes:this.codes,loaded:g?.valid??0,count:g?.cloud?.ids.length??0,
       zero:this.zero,mode:this.ground.pass?"webgl":"wire",terrain:s.terrain,imagery:s.imagery,points:s.points,
       routes:this.host.scene.doc.context?.length??0,parcel:s.parcel,services:s.services,
-      ground:s.bare,contours:s.contours,error:this.error||null};
+      ground:s.bare,contours:s.contours,error:this.error||null,window:this.browser?.snapshot()};
   }
   clear(){
+    this.browser?.dispose();this.browser=null;
     this.working?.abort();this.working=null;this.error=null;
     this.names={};this.codes={};this.zero=null;this.spec=null;this.ground.install(null);
     Object.assign(this.host.state,{points:false,imagery:false,terrain:false});
@@ -109,13 +112,13 @@ export class SiteSurvey{
       item.style.paddingLeft="9px";return item;
     }));
     if(!routes.length)set("routes","Open parcel rings or service lines in WGS 84.");
-    $("load").disabled=!ready||!!this.working;
+    $("window-open").disabled=$("load").disabled=!ready||!!this.working;
     $("reset").hidden=!this.sample;$("reset").disabled=!!this.working;
-    $("clear").disabled=!g&&!this.working&&!this.error;
+    $("clear").disabled=!g&&!this.working&&!this.error&&!this.browser;
     $("sources").hidden=s.view!=="model"||(!g&&!this.sample);
     for(const ctl of root.querySelectorAll("[data-ground]")){
       const key=ctl.dataset.ground;
-      const available=this.sample||!!this.names[key];
+      const available=this.sample&&!this.spec?.indexed||!!this.names[key];
       ctl.disabled=sources.includes(key)?!ready||!!this.working||!available:
         key==="bare"?!g?.cloud:key==="contours"?!g?.heights:!routes.some(r=>(r.kind==="boundary")===(key==="parcel"));
       if(ctl.tagName==="BUTTON")ctl.setAttribute("aria-pressed",String(!!s[key]));
@@ -132,7 +135,7 @@ export class SiteSurvey{
     $("survey-error").hidden=!this.error;set("survey-error",this.error||"");
     $("data").replaceChildren(...sources.filter(k=>this.names[k]).map(k=>{
       const p=document.createElement("p"),cloud=k==="points"?g?.cloud?.source:null;
-      const note=cloud?.stride>1?" · 1 in "+cloud.stride+" source records":"";
+      const note=this.spec?.notes?.[k]??(cloud?.stride>1?" · 1 in "+cloud.stride+" source records":"");
       p.textContent=sourceNames[k]+" · "+this.names[k]+" · EPSG "+this.codes[k]+note;return p;
     }));
     let probe="Choose a device to read the ground beneath it.";
@@ -148,7 +151,7 @@ export class SiteSurvey{
   credit(){
     const s=this.host.state;
     if(!this.ground.grid||(!s.terrain&&!s.points))return "";
-    if(!this.spec?.sample)return "Local survey  /  Project zero "+this.zero+" m";
+    if(!this.spec?.sample&&!this.spec?.example)return (this.spec?.indexed?"Survey window":"Local survey")+"  /  Project zero "+this.zero+" m";
     return "USGS 3DEP · 2018"+(s.imagery&&s.view==="model"?"  /  USDA NAIP":"")+"  /  NAVD88 · GEOID12B";
   }
   async example(){
@@ -173,17 +176,30 @@ export class SiteSurvey{
     if(key==="bare"&&s[key])s.points=true;
     this.refresh();
   }
+  async atlas(signal){
+    this.module??=await WebAssembly.compile(await (await load(fieldBase+"map_atlas_studio.wasm",signal)).arrayBuffer());
+    signal.throwIfAborted();
+    return new WebAssembly.Instance(this.module,{}).exports;
+  }
+  async openWindow(incoming){
+    const key=this.key;
+    try{
+      const {SurveyWindow}=await import("./survey-window.js");
+      if(!this.host.visible||key!==this.key||this.working)return;
+      this.browser??=new SurveyWindow(this);
+      this.browser.open(incoming);
+    }catch(e){this.host.fail(e.message);}
+  }
   async openSource(kind,files,spec){
     if(this.working)return;
     const {scene,state:s,$}=this.host;
     const request=new AbortController(),{signal}=request;
     request.kind=kind;this.working=request;this.error=null;this.refresh();
     try{
-      this.module??=await WebAssembly.compile(await (await load(fieldBase+"map_atlas_studio.wasm",signal)).arrayBuffer());
-      const wasm=new WebAssembly.Instance(this.module,{}).exports;
+      const wasm=await this.atlas(signal);
       const list=files??await Promise.all(sample[kind].map(path=>load(path,signal)));
       signal.throwIfAborted();
-      const reuse=spec.sample===this.spec?.sample&&spec.zero===this.zero&&spec.epoch===this.spec?.epoch&&spec.assume===this.spec?.assume;
+      const reuse=!this.spec?.indexed&&spec.sample===this.spec?.sample&&spec.zero===this.zero&&spec.epoch===this.spec?.epoch&&spec.assume===this.spec?.assume;
       const grid=reuse?{...this.ground.grid}:footprint(s.bounds);
       let code;
       const opts={...spec,grid,kernel:scene.kernel,site:scene.doc.site,wasm,signal};
@@ -271,8 +287,10 @@ export class SiteSurvey{
       <div class="pair"><label>NAD83(2011) epoch<input type="number" id="fac-epoch" min="1900" max="2200" step="any" placeholder="If applicable"></label>
         <label><span><input type="checkbox" id="fac-assume"> Survey records confirm generic NAD83 is NAD83(2011)</span></label>
       </div>
-      <p>Open a DEM first to drape an orthophoto. A new zero, epoch or datum declaration starts a new stack. Local files replace the example. Files stay in this tab.</p>
-      <button class="primary" type="submit">Load survey layer</button></form>`);
+      <p>Open a DEM first to drape an orthophoto. A new zero, epoch or datum starts a new stack. Files named .cog.tif or .copc.laz open in the survey window. Local files stay in this tab.</p>
+      <button class="primary" type="submit">Load survey layer</button></form>
+      <button id="fac-window-files">Browse a large COG or COPC file</button>`);
+    $("window-files").onclick=()=>this.openWindow({sources:true});
     if(this.spec&&!this.spec.sample){
       $("zero").value=this.zero;
       $("epoch").value=this.spec.epoch??"";
@@ -282,9 +300,12 @@ export class SiteSurvey{
     $("import").onsubmit=e=>{
       e.preventDefault();
       const files=[...$("files").files],kind=$("input").value;
-      if(files.length!==1&&!(files.length===2&&kind==="imagery"))return host.fail("Choose one file or a photo and world file together.");
       const spec={zero:$("zero").valueAsNumber,epoch:$("epoch").valueAsNumber||null,epsg:$("epsg").valueAsNumber||null,
         assume:$("assume").checked,sample:false};
+      if(files.some(f=>/\.(copc\.laz|cog\.tiff?)$/i.test(f.name))){
+        this.openWindow({files,spec:{...spec,cap:240000,clean:true}});return;
+      }
+      if(files.length!==1&&!(files.length===2&&kind==="imagery"))return host.fail("Choose one file or a photo and world file together.");
       $("dialog").close();this.openSource(kind,files,spec);
     };
   }

@@ -34,18 +34,20 @@ export function gridNodes(grid){
   }
   return nodes;
 }
-export function registeredRaster({kernel,site,wasm,grid,source,zero,epoch,assume}){
+export function registeredRaster({kernel,site,wasm,grid,source,zero,epoch,assume,texture=false,allowEmpty=false}){
   if(!Number.isFinite(zero))throw Error("Enter the elevation of project zero in survey metres.");
   const llh=kernel.locate(gridNodes(grid),site);
   const map=sourceFrame(wasm,source.epsg,epoch,assume),pixel=rasterPixel(source);
   const scale=({9001:1,9002:.3048,9003:1200/3937})[source.verticalUnit??9001];
   if(!scale&&source.values)throw Error("Use an elevation grid with metre or foot height units.");
   const {w,h}=grid,heights=new Float32Array(w*h).fill(NaN),color=new Uint8Array(w*h*4);
+  const uvMap=texture&&!source.values?new Float32Array(w*h*2).fill(-1):null;
   let valid=0;
   for(let j=0;j<w*h;j++){
     const uv=map.projected(llh[3*j],llh[3*j+1]);
     if(!uv)continue;
     const [x,y]=pixel(...uv);
+    if(uvMap){uvMap[2*j]=x/source.width;uvMap[2*j+1]=y/source.height;}
     if(!(x>=0&&x<source.width&&y>=0&&y<source.height))continue;
     if(source.values){
       const value=heightAt(source.values,x,y,source.width,source.height);
@@ -58,11 +60,12 @@ export function registeredRaster({kernel,site,wasm,grid,source,zero,epoch,assume
     }
     valid++;
   }
-  if(!valid)throw Error("This raster does not cover the site. Check the CRS and site location.");
+  if(!valid&&!allowEmpty)throw Error("This raster does not cover the site. Check the CRS and site location.");
+  if(uvMap)return {color,valid,photo:{map:uvMap,width:source.width,height:source.height,rgba:source.rgba}};
   return source.values?{heights,valid}:{color,valid};
 }
 
-export async function registeredCloud({kernel,site,wasm,grid,cloud,zero,epoch,assume,epsg,signal}){
+export async function registeredCloud({kernel,site,wasm,grid,cloud,zero,epoch,assume,epsg,signal,allowEmpty=false}){
   if(!Number.isFinite(zero))throw Error("Enter project zero in the point cloud's vertical datum.");
   const map=sourceFrame(wasm,cloud.epsg||epsg,epoch,assume);
   const {x,y,w,h,cell}=grid;
@@ -90,7 +93,7 @@ export async function registeredCloud({kernel,site,wasm,grid,cloud,zero,epoch,as
     }
     if(start+8192<cloud.count)await new Promise(r=>setTimeout(r,0));
   }
-  if(!used)throw Error("No retained returns overlap this site. Check the projection and site placement.");
+  if(!used&&!allowEmpty)throw Error("No retained returns overlap this site. Check the projection and site placement.");
   return {xyz:xyz.subarray(0,used*3),ids:ids.subarray(0,used),source:cloud};
 }
 
