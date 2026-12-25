@@ -120,3 +120,44 @@ test("Range-limited 3D A* respects gaps and matches an independent all-pairs sol
     }
   }
 });
+
+import {sampleAt,gridData,raster,asciiGrid,transect as islandLine} from "../docs/web_map_studio/island-grid.js";
+import {terrainView} from "../docs/web_map_studio/terrain-mesh.js";
+
+test("Island raster, spectral bands, cross-section and ASCII elevations share one grid",()=>{
+  const mod=new WebAssembly.Module(file("atlas_island.wasm"));
+  assert.deepEqual(WebAssembly.Module.imports(mod),[]);
+  const w=new WebAssembly.Instance(mod).exports;
+  assert.equal(w.coast(10,1025,50,40),0);
+  const coast=gridData(w,1337,240,160,40);
+  assert.ok(coast.min<-1000&&coast.max>1000);
+  const line=islandLine(coast,[[30.5,20.5],[230.5,20.5]]);
+  assert.equal(line.length,8000);
+  assert.equal(line.rows.at(-1).n,5580);
+  const p=sampleAt(coast,130.5,20.5);assert.equal(p.z,line.rows[100].z);
+  assert.equal(sampleAt(coast,240,0),null);
+  const data=asciiGrid(coast).split("\n");
+  assert.equal(data[0],"ncols 240");assert.equal(data[1],"nrows 160");
+  close(+data[26].split(" ")[130],p.z,.001);
+  const settings={mode:0,band:0,azimuth:315,elevation:40,sea:0};
+  const normal=raster(coast,settings);
+  assert.ok(normal.land>raster(coast,{...settings,sea:900}).land);
+  for(const [mode,count] of [2,4,6].entries())for(let band=0;band<count;band++){
+    const image=raster(coast,{...settings,mode,band}).data;
+    assert.equal(image.byteLength,240*160*4);
+    assert.equal(image[3],255);
+    assert.ok(new Set(image).size>12);
+  }
+});
+
+test("Terrain picking projects a visible surface back into the same cell across camera angles",()=>{
+  const g={w:180,h:140,cell:40,min:-42,max:105,z:new Float32Array(180*140).fill(105)};
+  for(const tilted of [true,false])for(const yaw of [0,32,111,-130])for(const pitch of [15,57,90]){
+    const v=terrainView(g,940,620,{tilted,yaw,pitch,gain:2,pan:[-19,87],scale:1.7,water:null});
+    for(const [x,y] of [[72.5,14.5],[88.5,79.5],[111.5,87.5]]){
+      const p=v.hit(...v.screen(x,y,105));
+      close(x,p[0]);close(y,p[1]);
+    }
+    assert.equal(v.hit(9000,10000),null);
+  }
+});

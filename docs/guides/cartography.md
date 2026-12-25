@@ -49,4 +49,20 @@ Use `sh scripts/build_map_wasm.sh` to rebuild the standalone Blood module. Run `
 - Select a jump in the sequence, then open **Star system**. Click a planet or use the arrow keys on the planetary strip. **Run orbits** advances model time. Each orbit solves Kepler’s equation using its own eccentricity and period. **Compress AU** uses a square-root radius so inner planets remain visible. Switch it off for linear spacing. The planet symbols and star are enlarged. The shaded band is a simple luminosity-based temperature zone.
 - Export the plotted view as PNG, the relay network or current star system as JSON, or the jump sequence as CSV. Interstellar distances use kly. System distances use astronomical units, periods use years, temperature uses kelvin and planetary radii use Earth radii.
 
-For a strict jump range, call `bm_map_galaxy.HyperlaneNetwork.in_range` with 3D positions. Use `HyperlaneNetwork.build` when a connected backbone is required. The browser loads a separate catalog module on demand. Rebuild it with `sh scripts/build_galaxy_wasm.sh`.
+For a strict jump range, call `bm_map_galaxy.HyperlaneNetwork.in_range` with 3D positions. Use `HyperlaneNetwork.build` when a connected backbone is required. The browser loads a separate catalog module on demand. Rebuild it with `sh scripts/build_map_wasm.sh atlas_galaxy`.
+
+## Explore terrain in three dimensions
+
+[Open the generated island](../web_map_studio/?mode=0&scene=island). Use **3D terrain** to orbit the surface and **Plan** to look straight down. Drag to rotate, Shift-drag to pan, scroll or pinch to zoom and press Home to fit. Move A or B to change the profile. You can also click **Place endpoints** and choose two points. Use the graph to inspect a station.
+
+The island has a local 40 m grid with 1,024 columns and 704 rows. All its terrain and bands are simulated. Each seed reproduces one surface. The lower-left corner is the origin in metres. This grid has no real-world CRS. Export it as an ASCII grid for local analysis or download the section as CSV. Vertical exaggeration affects only the view.
+
+- **Terrain** draws a shoreline relative to the selected sea level. **Level water** flattens the sea surface visually. Switch it off to inspect bathymetry. The cross-section and height readout always refer to the underlying ground.
+- **Analysis** shows slope, hillshade, surface normals and aspect. The angle controls change the light. Aspect indicates the downhill direction clockwise from local north.
+- **Imagery** uses the red, green, blue, near-infrared, shortwave infrared, thermal and radar bands from `bm_map_topo`. The spectral model uses the seed's reference water level at zero metres. Selecting analysis or imagery resets the terrain water adjustment.
+
+### Survey surfaces
+
+The **3D** button in a [measured survey](../web_map_studio/?mode=2&scene=rim) opens the active elevation surface. Use **Surface** to switch between loaded textures, then pick a point and choose **Pin on map** to carry the selection back to the field inspector. A standalone photo without an elevation grid has no terrain model.
+
+3D rendering requires WebGL 2. The mesh reduces triangle density on large surfaces. Heights in the inspector come from the source sampler. Scale uses the ground spacing near the display centre, so this view is most appropriate for local extents. Use the registered survey tools for measurements.

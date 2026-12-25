@@ -106,6 +106,49 @@ async function run(browser){
   await open(4,"galaxy","&renderer=canvas");
   assert.equal((await snap()).distance,first.distance);
 
+  await open(0,"island","&scene=island");
+  const island=id=>`#island [data-id="${id}"]`;
+  const old=await snap();
+  assert.ok(old.land>0&&old.contours>0);
+  await p.focus(island("sea"));await p.keyboard.press("End");await ready("island");
+  assert.ok((await snap()).land<old.land);
+  await click("#btn-reset");await ready("island");
+  const webgl=await p.evaluate(()=>!!document.createElement("canvas").getContext("webgl2"));
+  if(webgl){
+    await click(island("mesh"));await ready("island");assert.equal((await snap()).tilted,true);
+    const b=await p.locator("#stage").boundingBox();
+    await p.mouse.click(b.x+b.width/2,b.y+b.height*.55);
+    const picked=(await snap()).point;
+    assert.notDeepEqual(picked,old.point);
+    await click(island("flat"));assert.deepEqual((await snap()).point,picked);
+  }
+  await tab(1,"island");await p.selectOption(island("layer"),"2");
+  assert.equal((await snap()).band,"Surface normals");
+  await tab(2,"island");await p.selectOption(island("layer"),"4");
+  assert.equal((await snap()).band,"Radar SAR");
+  assert.ok((await file("Cross-section")).toString().includes("thermal_c,sar"));
+  await widths("island");
+  await p.fill(island("seed"),"4099");await p.press(island("seed"),"Enter");
+  await p.waitForFunction(()=>window.__bloodmagic.snapshot().atlas?.seed===4099);
+  if(webgl){
+    for(const params of ["?mode=0","?mode=2&scene=rim"]){
+      await p.goto(site.href+params);
+      await p.waitForFunction(()=>window.__bloodmagic?.snapshot().survey?.ready&&!window.__bloodmagic.snapshot().survey.rendering);
+      await click("#open-terrain");await p.waitForSelector("#terrain-dialog[open]");
+      const b=await p.locator("#terrain-hit").boundingBox();
+      await p.mouse.click(b.x+b.width/2,b.y+b.height*.53);
+      await p.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>r())));
+      const probe=await p.textContent("#terrain-probe");
+      const [y,x,z]=probe.replace(/,(?=\d{3}\.)/g,"").match(/-?\d+\.\d+/g).map(Number);
+      assert.ok(Number.isFinite(z));
+      await click("#terrain-pin");
+      await p.waitForFunction(([x,y,z])=>{
+        const s=window.__bloodmagic.snapshot().survey;
+        return s.pinned&&Math.abs(s.coordinates[0]-x)<1e-6&&Math.abs(s.coordinates[1]-y)<1e-6&&Math.abs(s.elevation-z)<.01;
+      },[x,y,z]);
+    }
+  }
+
   assert.deepEqual(errors,[]);
   console.log("Atlas browser checks passed ("+(usingWK?"WebKit":"Chrome")+")");
 }

@@ -1,3 +1,4 @@
+import {SurveyMesh} from "./survey-mesh.js";
 import {GRID, pixel, position, projection, heightAt} from "./survey.js";
 import {displayGrid,nadZoneNumber,fromGrid} from "./reference.js";
 import {tileId} from "./pmtiles.js";
@@ -250,6 +251,7 @@ export class FieldSurvey {
     text("credit",this.mode===2 || this.comparing?layers[2].credit:layer.credit);
     text("map-hint",this.photoOnly?"Drag to pan · Scroll to zoom · Click to pin":mapHint);
     for (const id of ["lines","compare"])$(id).disabled=this.photoOnly;
+    visible("open-terrain",!this.photoOnly);
     visible("compare",!this.onPhoto || GRID.rim);
     visible("orientation",!this.photoOnly);
     $("height").parentElement.hidden=this.photoOnly;
@@ -556,6 +558,10 @@ export class FieldSurvey {
 
   bind(){
     mapGestures(this,$("field-overlay"));
+    $("open-terrain").onclick=()=>{
+      this.model??=new SurveyMesh(this);
+      this.model.open();
+    };
     for(const {control} of layers)$(control).onchange=()=>{
       this.failure=null;this.controls();this.request();this.invalidate(true);
     };
