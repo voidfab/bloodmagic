@@ -1,0 +1,1861 @@
+namespace bm_qr_barcode
+
+/// Minimum supported QR Code Model 2 version.
+pub const QR_MIN_VERSION: u8 = 1u8
+/// Maximum supported QR Code Model 2 version.
+pub const QR_MAX_VERSION: u8 = 4u8
+/// GF(2^8) primitive polynomial (x^8 + x^4 + x^3 + x^2 + 1) used by ISO/IEC 18004.
+pub const QR_GF_POLY: u16 = 0x11du16
+/// BCH(15,5) generator polynomial for QR format information.
+pub const QR_FORMAT_POLY: u16 = 0x537u16
+/// XOR mask applied to 15-bit QR format information.
+pub const QR_FORMAT_MASK: u16 = 0x5412u16
+/// Exact module width of an EAN-13 barcode symbol.
+pub const EAN13_MODULES: u64 = 95u64
+/// Code-128 Subset B start symbol value.
+pub const CODE128_START_B: u8 = 104u8
+/// Code-128 stop symbol value.
+pub const CODE128_STOP: u8 = 106u8
+
+priv const QR_MODE_BYTE: u8 = 0x04u8
+priv const QR_PAD_0: u8 = 0xecu8
+priv const QR_PAD_1: u8 = 0x11u8
+
+/// Error categories returned by QR Code and 1D barcode encoding, decoding, and verification.
+@derive(Copy, Eq)
+pub enum QrBarcodeError {
+    InvalidVersion,
+    PayloadTooLong,
+    InvalidMatrix,
+    InvalidFinderPattern,
+    InvalidTimingPattern,
+    InvalidAlignmentPattern,
+    InvalidDarkModule,
+    InvalidFormatInfo,
+    ReedSolomonUncorrectable,
+    InvalidModeIndicator,
+    InvalidBitstream,
+    InvalidLength,
+    InvalidCharacter,
+    InvalidCheckDigit,
+    InvalidGuard,
+    InvalidParity,
+    InvalidPattern,
+    InvalidChecksum,
+    EmptyInput,
+}
+
+/// QR Code error correction levels defined by ISO/IEC 18004.
+@derive(Copy, Eq)
+pub enum QrEcLevel {
+    L,
+    M,
+    Q,
+    H,
+}
+
+/// Capacity and Reed-Solomon block geometry for a QR Code `(version, ec_level)` pair.
+@derive(Copy, Eq)
+pub struct QrVersionInfo {
+    pub version: u8,
+    pub size: u64,
+    pub total_codewords: u64,
+    pub data_codewords: u64,
+    pub ec_per_block: u64,
+    pub num_blocks: u64,
+    pub max_byte_payload: u64,
+}
+
+/// Decoded 15-bit QR Code format information and BCH bit-error count.
+@derive(Copy, Eq)
+pub struct QrFormatInfo {
+    pub ec_level: QrEcLevel,
+    pub mask: u8,
+    pub bits: u16,
+    pub bit_errors: u32,
+}
+
+/// Encoded 2D QR Code module matrix with metadata and all 8 mask penalty scores.
+pub struct QrMatrix {
+    pub version: u8,
+    pub size: u64,
+    pub ec_level: QrEcLevel,
+    pub mask: u8,
+    pub penalty: u64,
+    pub mask_penalties: Vec<u64>,
+    pub modules: Vec<u8>,
+}
+
+/// Decoded QR Code payload and error-recovery statistics.
+pub struct QrDecodeResult {
+    pub version: u8,
+    pub ec_level: QrEcLevel,
+    pub mask: u8,
+    pub payload: std.bytes.Bytes,
+    pub format_bit_errors: u32,
+    pub rs_errors_corrected: u64,
+}
+
+/// Supported 1D barcode symbologies.
+@derive(Copy, Eq)
+pub enum BarcodeKind {
+    Ean13,
+    Code128B,
+}
+
+/// Encoded 1D barcode symbol as a deterministic module strip (`0` = space, `1` = bar).
+pub struct Barcode1D {
+    pub kind: BarcodeKind,
+    pub text: str,
+    pub checksum: u8,
+    pub modules: Vec<u8>,
+}
+
+priv struct GfTables {
+    exp: Vec<u8>,
+    log: Vec<u16>,
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn zero_u8_vec(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _i in 0u64..len {
+        out.push(0u8)
+    }
+    move out
+}
+
+priv fn copy_u8_vec(src: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn copy_u64_vec(src: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn str_to_bytes(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    out.push_str(s)
+    move out
+}
+
+priv fn popcount16(x: u16) -> u32 {
+    let v = x
+    let c = 0u32
+    while v != 0u16 {
+        v = v & (v - 1u16)
+        c = c + 1u32
+    }
+    c
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+@overflow(wrap)
+priv fn fnv1a_modules(mods: Vec<u8>) -> u64 {
+    let h = 14695981039346656037u64
+    for i in 0u64..mods.len() {
+        h = h ^ mods[i].to_u64()
+        h = h * 1099511628211u64
+    }
+    h
+}
+
+priv fn push_hex_u64(mut out: std.bytes.Bytes, v: u64) {
+    let hex = "0123456789abcdef"
+    let shift = 60u32
+    for _i in 0u64..16u64 {
+        let nib = ((v >> shift) & 0xfu64)
+        out.push_byte(hex.byte(nib))
+        if shift >= 4u32 {
+            shift = shift - 4u32
+        }
+    }
+}
+
+priv fn ec_label(ec: QrEcLevel) -> str {
+    match ec {
+        .L => "L",
+        .M => "M",
+        .Q => "Q",
+        .H => "H",
+    }
+}
+
+priv fn ec_format_bits(ec: QrEcLevel) -> u16 {
+    match ec {
+        .L => 1u16,
+        .M => 0u16,
+        .Q => 3u16,
+        .H => 2u16,
+    }
+}
+
+priv fn ec_from_format_bits(bits: u16) -> QrEcLevel {
+    if bits == 1u16 {
+        .L
+    } else if bits == 0u16 {
+        .M
+    } else if bits == 3u16 {
+        .Q
+    } else {
+        .H
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GF(2^8) & Reed-Solomon (ISO/IEC 18004: poly 0x11d, FCR = 0)
+// ---------------------------------------------------------------------------
+
+priv fn gf_init() -> GfTables {
+    let exp = zero_u8_vec(510u64)
+    let log: Vec<u16> = []
+    for _i in 0u64..256u64 {
+        log.push(0u16)
+    }
+    let x = 1u16
+    for i in 0u64..255u64 {
+        let xb = (x & 0xffu16).to_u8()
+        exp[i] = xb
+        exp[i + 255u64] = xb
+        log[x.to_u64()] = i.to_u16()
+        x = x << 1u16
+        if (x & 0x100u16) != 0u16 {
+            x = x ^ QR_GF_POLY
+        }
+    }
+    GfTables { exp: exp, log: log }
+}
+
+priv fn gf_mul(t: GfTables, a: u8, b: u8) -> u8 {
+    if a == 0u8 || b == 0u8 {
+        return 0u8
+    }
+    t.exp[t.log[a.to_u64()].to_u64() + t.log[b.to_u64()].to_u64()]
+}
+
+priv fn gf_div(t: GfTables, a: u8, b: u8) -> Result<u8, QrBarcodeError> {
+    if b == 0u8 {
+        return .Err(.ReedSolomonUncorrectable)
+    }
+    if a == 0u8 {
+        return .Ok(0u8)
+    }
+    .Ok(t.exp[t.log[a.to_u64()].to_u64() + 255u64 - t.log[b.to_u64()].to_u64()])
+}
+
+priv fn rs_gen_poly(t: GfTables, ec_len: u64) -> Vec<u8> {
+    let g: Vec<u8> = [1u8]
+    for i in 0u64..ec_len {
+        let root = t.exp[i % 255u64]
+        let next = zero_u8_vec(g.len() + 1u64)
+        for j in 0u64..g.len() {
+            next[j] = next[j] ^ g[j]
+            next[j + 1u64] = next[j + 1u64] ^ gf_mul(t, g[j], root)
+        }
+        g = next
+    }
+    move g
+}
+
+priv fn rs_encode_block(t: GfTables, data: Vec<u8>, ec_len: u64) -> Vec<u8> {
+    let gen = rs_gen_poly(t, ec_len)
+    let rem = zero_u8_vec(ec_len)
+    for i in 0u64..data.len() {
+        let factor = data[i] ^ rem[0u64]
+        for j in 0u64..(ec_len - 1u64) {
+            rem[j] = rem[j + 1u64] ^ gf_mul(t, gen[j + 1u64], factor)
+        }
+        rem[ec_len - 1u64] = gf_mul(t, gen[ec_len], factor)
+    }
+    move rem
+}
+
+priv fn rs_syndromes(t: GfTables, cw: Vec<u8>, ec_len: u64) -> Vec<u8> {
+    let synd = zero_u8_vec(ec_len)
+    for j in 0u64..ec_len {
+        let x = t.exp[j % 255u64]
+        let acc = 0u8
+        for i in 0u64..cw.len() {
+            acc = gf_mul(t, acc, x) ^ cw[i]
+        }
+        synd[j] = acc
+    }
+    move synd
+}
+
+priv fn has_nonzero(v: Vec<u8>) -> bool {
+    for i in 0u64..v.len() {
+        if v[i] != 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+// Corrects up to ec_len/2 byte errors in-place on `cw` (FCR = 0) and returns error count.
+priv fn rs_decode_block_in_place(t: GfTables, mut cw: Vec<u8>, ec_len: u64) -> Result<u64, QrBarcodeError> {
+    let synd = rs_syndromes(t, cw, ec_len)
+    if !has_nonzero(synd) {
+        return .Ok(0u64)
+    }
+    let max_err = ec_len / 2u64
+    let c = zero_u8_vec(ec_len + 1u64)
+    let b = zero_u8_vec(ec_len + 1u64)
+    c[0u64] = 1u8
+    b[0u64] = 1u8
+    let l = 0u64
+    let m = 1u64
+    let b_scalar = 1u8
+    for n in 0u64..ec_len {
+        let d = synd[n]
+        for i in 1u64..(l + 1u64) {
+            d = d ^ gf_mul(t, c[i], synd[n - i])
+        }
+        if d == 0u8 {
+            m = m + 1u64
+        } else {
+            let tmp = copy_u8_vec(c)
+            let coef = gf_div(t, d, b_scalar)?
+            for i in 0u64..(ec_len + 1u64 - m) {
+                if b[i] != 0u8 {
+                    c[i + m] = c[i + m] ^ gf_mul(t, coef, b[i])
+                }
+            }
+            if 2u64 * l <= n {
+                l = n + 1u64 - l
+                b = tmp
+                b_scalar = d
+                m = 1u64
+            } else {
+                m = m + 1u64
+            }
+        }
+    }
+    if l == 0u64 || l > max_err {
+        return .Err(.ReedSolomonUncorrectable)
+    }
+    let deg = 0u64
+    for i in 0u64..(ec_len + 1u64) {
+        if c[i] != 0u8 {
+            deg = i
+        }
+    }
+    if deg != l {
+        return .Err(.ReedSolomonUncorrectable)
+    }
+    let cw_len = cw.len()
+    let err_pos: Vec<u64> = []
+    let err_x: Vec<u8> = []
+    let err_xinv: Vec<u8> = []
+    for pos in 0u64..cw_len {
+        let x_val = t.exp[pos % 255u64]
+        let x_inv = if pos == 0u64 { 1u8 } else { t.exp[255u64 - pos] }
+        let acc = 0u8
+        let xp = 1u8
+        for i in 0u64..(l + 1u64) {
+            if c[i] != 0u8 {
+                acc = acc ^ gf_mul(t, c[i], xp)
+            }
+            xp = gf_mul(t, xp, x_inv)
+        }
+        if acc == 0u8 {
+            err_pos.push(pos)
+            err_x.push(x_val)
+            err_xinv.push(x_inv)
+        }
+    }
+    if err_pos.len() != l {
+        return .Err(.ReedSolomonUncorrectable)
+    }
+    let omega = zero_u8_vec(ec_len)
+    for i in 0u64..ec_len {
+        let lim = if l < i { l } else { i }
+        let sum = 0u8
+        for j in 0u64..(lim + 1u64) {
+            sum = sum ^ gf_mul(t, c[j], synd[i - j])
+        }
+        omega[i] = sum
+    }
+    // Forney for FCR = 0: Y_k = X_k * Omega(X_k^-1) / Lambda'(X_k^-1).
+    for k in 0u64..err_pos.len() {
+        let x_val = err_x[k]
+        let x_inv = err_xinv[k]
+        let omega_val = 0u8
+        let xp = 1u8
+        for i in 0u64..ec_len {
+            if omega[i] != 0u8 {
+                omega_val = omega_val ^ gf_mul(t, omega[i], xp)
+            }
+            xp = gf_mul(t, xp, x_inv)
+        }
+        let deriv_val = 0u8
+        let xp2 = 1u8
+        let x_inv2 = gf_mul(t, x_inv, x_inv)
+        let idx = 1u64
+        while idx <= l {
+            if c[idx] != 0u8 {
+                deriv_val = deriv_val ^ gf_mul(t, c[idx], xp2)
+            }
+            xp2 = gf_mul(t, xp2, x_inv2)
+            idx = idx + 2u64
+        }
+        if deriv_val == 0u8 {
+            return .Err(.ReedSolomonUncorrectable)
+        }
+        let num = gf_mul(t, x_val, omega_val)
+        let mag = gf_div(t, num, deriv_val)?
+        let byte_idx = (cw_len - 1u64) - err_pos[k]
+        cw[byte_idx] = cw[byte_idx] ^ mag
+    }
+    let check_synd = rs_syndromes(t, cw, ec_len)
+    if has_nonzero(check_synd) {
+        return .Err(.ReedSolomonUncorrectable)
+    }
+    .Ok(err_pos.len())
+}
+
+// ---------------------------------------------------------------------------
+// QR Code Version Table, Format BCH(15,5), Matrix & Masking
+// ---------------------------------------------------------------------------
+
+/// Returns ISO/IEC 18004 capacity and RS block geometry for QR version 1..4 and EC level.
+pub fn qr_version_info(version: u8, ec: QrEcLevel) -> Result<QrVersionInfo, QrBarcodeError> {
+    if version < QR_MIN_VERSION || version > QR_MAX_VERSION {
+        return .Err(.InvalidVersion)
+    }
+    let size = 17u64 + 4u64 * version.to_u64()
+    let total = 0u64
+    let data = 0u64
+    let ec_pb = 0u64
+    let blocks = 1u64
+    if version == 1u8 {
+        total = 26u64
+        match ec {
+            .L => { data = 19u64; ec_pb = 7u64; blocks = 1u64 },
+            .M => { data = 16u64; ec_pb = 10u64; blocks = 1u64 },
+            .Q => { data = 13u64; ec_pb = 13u64; blocks = 1u64 },
+            .H => { data = 9u64; ec_pb = 17u64; blocks = 1u64 },
+        }
+    } else if version == 2u8 {
+        total = 44u64
+        match ec {
+            .L => { data = 34u64; ec_pb = 10u64; blocks = 1u64 },
+            .M => { data = 28u64; ec_pb = 16u64; blocks = 1u64 },
+            .Q => { data = 22u64; ec_pb = 22u64; blocks = 1u64 },
+            .H => { data = 16u64; ec_pb = 28u64; blocks = 1u64 },
+        }
+    } else if version == 3u8 {
+        total = 70u64
+        match ec {
+            .L => { data = 55u64; ec_pb = 15u64; blocks = 1u64 },
+            .M => { data = 44u64; ec_pb = 26u64; blocks = 1u64 },
+            .Q => { data = 34u64; ec_pb = 18u64; blocks = 2u64 },
+            .H => { data = 26u64; ec_pb = 22u64; blocks = 2u64 },
+        }
+    } else {
+        total = 100u64
+        match ec {
+            .L => { data = 80u64; ec_pb = 20u64; blocks = 1u64 },
+            .M => { data = 64u64; ec_pb = 18u64; blocks = 2u64 },
+            .Q => { data = 48u64; ec_pb = 26u64; blocks = 2u64 },
+            .H => { data = 36u64; ec_pb = 16u64; blocks = 4u64 },
+        }
+    }
+    .Ok(QrVersionInfo {
+        version: version,
+        size: size,
+        total_codewords: total,
+        data_codewords: data,
+        ec_per_block: ec_pb,
+        num_blocks: blocks,
+        max_byte_payload: data - 2u64,
+    })
+}
+
+/// Selects the smallest QR Code version (1..4) capable of holding `payload_len` bytes at `ec`.
+pub fn qr_select_version(payload_len: u64, ec: QrEcLevel) -> Result<u8, QrBarcodeError> {
+    for v in 1u8..5u8 {
+        let info = qr_version_info(v, ec)?
+        if payload_len <= info.max_byte_payload {
+            return .Ok(v)
+        }
+    }
+    .Err(.PayloadTooLong)
+}
+
+priv fn format_codeword_from_data5(data5: u16) -> u16 {
+    let rem = data5 << 10u16
+    let bit = 14u16
+    while bit >= 10u16 {
+        if (rem & (1u16 << bit)) != 0u16 {
+            rem = rem ^ (QR_FORMAT_POLY << (bit - 10u16))
+        }
+        bit = bit - 1u16
+    }
+    ((data5 << 10u16) | rem) ^ QR_FORMAT_MASK
+}
+
+/// Computes the 15-bit BCH(15,5) + `0x5412`-masked QR format information word.
+pub fn qr_encode_format_bits(ec: QrEcLevel, mask: u8) -> Result<u16, QrBarcodeError> {
+    if mask > 7u8 {
+        return .Err(.InvalidFormatInfo)
+    }
+    let data5 = (ec_format_bits(ec) << 3u16) | mask.to_u16()
+    .Ok(format_codeword_from_data5(data5))
+}
+
+/// Decodes a 15-bit QR format information word using BCH(15,5), tolerating up to 3 bit errors.
+pub fn qr_decode_format_bits(bits: u16) -> Result<QrFormatInfo, QrBarcodeError> {
+    let masked = bits & 0x7fffu16
+    let best_d = 0u16
+    let best_dist = 99u32
+    let best_cw = 0u16
+    for d in 0u16..32u16 {
+        let cw = format_codeword_from_data5(d)
+        let dist = popcount16(masked ^ cw)
+        if dist < best_dist {
+            best_dist = dist
+            best_d = d
+            best_cw = cw
+        }
+    }
+    if best_dist > 3u32 {
+        return .Err(.InvalidFormatInfo)
+    }
+    let ec = ec_from_format_bits((best_d >> 3u16) & 3u16)
+    let mask = (best_d & 7u16).to_u8()
+    .Ok(QrFormatInfo { ec_level: ec, mask: mask, bits: best_cw, bit_errors: best_dist })
+}
+
+priv fn push_bits(mut bits: Vec<u8>, val: u64, count: u64) {
+    let i = count
+    while i > 0u64 {
+        i = i - 1u64
+        bits.push(((val >> i.to_u32()) & 1u64).to_u8())
+    }
+}
+
+priv fn encode_byte_mode_data(payload: std.bytes.Bytes, data_cw: u64) -> Result<Vec<u8>, QrBarcodeError> {
+    if payload.len() + 2u64 > data_cw {
+        return .Err(.PayloadTooLong)
+    }
+    let cap_bits = data_cw * 8u64
+    let bits: Vec<u8> = []
+    push_bits(mut bits, QR_MODE_BYTE.to_u64(), 4u64)
+    push_bits(mut bits, payload.len(), 8u64)
+    for i in 0u64..payload.len() {
+        push_bits(mut bits, payload.byte(i).to_u64(), 8u64)
+    }
+    let rem_bits = cap_bits - bits.len()
+    let term_bits = if rem_bits < 4u64 { rem_bits } else { 4u64 }
+    push_bits(mut bits, 0u64, term_bits)
+    while (bits.len() % 8u64) != 0u64 {
+        bits.push(0u8)
+    }
+    let out: Vec<u8> = []
+    let num_bytes = bits.len() / 8u64
+    for bi in 0u64..num_bytes {
+        let v = 0u8
+        for k in 0u64..8u64 {
+            v = (v << 1u8) | bits[bi * 8u64 + k]
+        }
+        out.push(v)
+    }
+    let pad_toggle = 0u64
+    while out.len() < data_cw {
+        out.push(if (pad_toggle & 1u64) == 0u64 { QR_PAD_0 } else { QR_PAD_1 })
+        pad_toggle = pad_toggle + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn interleave_blocks(info: QrVersionInfo, data_cw: Vec<u8>) -> Vec<u8> {
+    let t = gf_init()
+    let data_pb = info.data_codewords / info.num_blocks
+    let ec_pb = info.ec_per_block
+    let nb = info.num_blocks
+    let ec_all = zero_u8_vec(nb * ec_pb)
+    for b in 0u64..nb {
+        let blk: Vec<u8> = []
+        let start = b * data_pb
+        for i in 0u64..data_pb {
+            blk.push(data_cw[start + i])
+        }
+        let ec = rs_encode_block(t, blk, ec_pb)
+        for i in 0u64..ec_pb {
+            ec_all[b * ec_pb + i] = ec[i]
+        }
+    }
+    let stream: Vec<u8> = []
+    for i in 0u64..data_pb {
+        for b in 0u64..nb {
+            stream.push(data_cw[b * data_pb + i])
+        }
+    }
+    for i in 0u64..ec_pb {
+        for b in 0u64..nb {
+            stream.push(ec_all[b * ec_pb + i])
+        }
+    }
+    move stream
+}
+
+priv fn finder_module(dr: u64, dc: u64) -> u8 {
+    if dr == 0u64 || dr == 6u64 || dc == 0u64 || dc == 6u64 {
+        return 1u8
+    }
+    if dr >= 2u64 && dr <= 4u64 && dc >= 2u64 && dc <= 4u64 {
+        return 1u8
+    }
+    0u8
+}
+
+priv fn alignment_module(dr: u64, dc: u64) -> u8 {
+    if dr == 0u64 || dr == 4u64 || dc == 0u64 || dc == 4u64 {
+        return 1u8
+    }
+    if dr == 2u64 && dc == 2u64 {
+        return 1u8
+    }
+    0u8
+}
+
+priv fn place_finder_with_sep(mut mods: Vec<u8>, mut func: Vec<u8>, size: u64, top: u64, left: u64) {
+    let r_start = if top > 0u64 { top - 1u64 } else { 0u64 }
+    let r_end = if top + 8u64 < size { top + 8u64 } else { size }
+    let c_start = if left > 0u64 { left - 1u64 } else { 0u64 }
+    let c_end = if left + 8u64 < size { left + 8u64 } else { size }
+    for r in r_start..r_end {
+        for c in c_start..c_end {
+            let idx = r * size + c
+            func[idx] = 1u8
+            if r >= top && r < top + 7u64 && c >= left && c < left + 7u64 {
+                mods[idx] = finder_module(r - top, c - left)
+            } else {
+                mods[idx] = 0u8
+            }
+        }
+    }
+}
+
+priv fn reserve_format_areas(mut func: Vec<u8>, size: u64) {
+    for c in 0u64..9u64 {
+        func[8u64 * size + c] = 1u8
+    }
+    for r in 0u64..8u64 {
+        func[r * size + 8u64] = 1u8
+    }
+    for r in (size - 8u64)..size {
+        func[r * size + 8u64] = 1u8
+    }
+    for c in (size - 8u64)..size {
+        func[8u64 * size + c] = 1u8
+    }
+}
+
+priv fn build_function_matrix(version: u8, size: u64, mut mods: Vec<u8>, mut func: Vec<u8>) {
+    place_finder_with_sep(mut mods, mut func, size, 0u64, 0u64)
+    place_finder_with_sep(mut mods, mut func, size, 0u64, size - 7u64)
+    place_finder_with_sep(mut mods, mut func, size, size - 7u64, 0u64)
+    for i in 8u64..(size - 8u64) {
+        let bit = if (i % 2u64) == 0u64 { 1u8 } else { 0u8 }
+        mods[6u64 * size + i] = bit
+        func[6u64 * size + i] = 1u8
+        mods[i * size + 6u64] = bit
+        func[i * size + 6u64] = 1u8
+    }
+    if version >= 2u8 {
+        let center = size - 7u64
+        for dr in 0u64..5u64 {
+            for dc in 0u64..5u64 {
+                let r = center - 2u64 + dr
+                let c = center - 2u64 + dc
+                mods[r * size + c] = alignment_module(dr, dc)
+                func[r * size + c] = 1u8
+            }
+        }
+    }
+    reserve_format_areas(mut func, size)
+    let dark_r = size - 8u64
+    mods[dark_r * size + 8u64] = 1u8
+    func[dark_r * size + 8u64] = 1u8
+}
+
+priv fn write_format_bits(mut mods: Vec<u8>, size: u64, fmt: u16) {
+    // Copy 1 (top-left): bits 14..7 along row 8, bits 6..0 up col 8.
+    let cols1: Vec<u64> = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 7u64, 8u64]
+    for i in 0u64..8u64 {
+        let bit = ((fmt >> (14u64 - i).to_u16()) & 1u16).to_u8()
+        mods[8u64 * size + cols1[i]] = bit
+    }
+    let rows1: Vec<u64> = [7u64, 5u64, 4u64, 3u64, 2u64, 1u64, 0u64]
+    for i in 0u64..7u64 {
+        let bit = ((fmt >> (6u64 - i).to_u16()) & 1u16).to_u8()
+        mods[rows1[i] * size + 8u64] = bit
+    }
+    // Copy 2 (bottom-left + top-right): bits 14..8 up col 8 from bottom, bits 7..0 right along row 8.
+    for i in 0u64..7u64 {
+        let bit = ((fmt >> (14u64 - i).to_u16()) & 1u16).to_u8()
+        mods[(size - 1u64 - i) * size + 8u64] = bit
+    }
+    for i in 0u64..8u64 {
+        let bit = ((fmt >> (7u64 - i).to_u16()) & 1u16).to_u8()
+        mods[8u64 * size + (size - 8u64 + i)] = bit
+    }
+}
+
+priv fn read_format_copy1(mods: Vec<u8>, size: u64) -> u16 {
+    let cols1: Vec<u64> = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 7u64, 8u64]
+    let v = 0u16
+    for i in 0u64..8u64 {
+        v = (v << 1u16) | (mods[8u64 * size + cols1[i]] & 1u8).to_u16()
+    }
+    let rows1: Vec<u64> = [7u64, 5u64, 4u64, 3u64, 2u64, 1u64, 0u64]
+    for i in 0u64..7u64 {
+        v = (v << 1u16) | (mods[rows1[i] * size + 8u64] & 1u8).to_u16()
+    }
+    v
+}
+
+priv fn read_format_copy2(mods: Vec<u8>, size: u64) -> u16 {
+    let v = 0u16
+    for i in 0u64..7u64 {
+        v = (v << 1u16) | (mods[(size - 1u64 - i) * size + 8u64] & 1u8).to_u16()
+    }
+    for i in 0u64..8u64 {
+        v = (v << 1u16) | (mods[8u64 * size + (size - 8u64 + i)] & 1u8).to_u16()
+    }
+    v
+}
+
+priv fn mask_bit(mask: u8, r: u64, c: u64) -> u8 {
+    let hit = if mask == 0u8 {
+        ((r + c) % 2u64) == 0u64
+    } else if mask == 1u8 {
+        (r % 2u64) == 0u64
+    } else if mask == 2u8 {
+        (c % 3u64) == 0u64
+    } else if mask == 3u8 {
+        ((r + c) % 3u64) == 0u64
+    } else if mask == 4u8 {
+        (((r / 2u64) + (c / 3u64)) % 2u64) == 0u64
+    } else if mask == 5u8 {
+        (((r * c) % 2u64) + ((r * c) % 3u64)) == 0u64
+    } else if mask == 6u8 {
+        ((((r * c) % 2u64) + ((r * c) % 3u64)) % 2u64) == 0u64
+    } else {
+        ((((r + c) % 2u64) + ((r * c) % 3u64)) % 2u64) == 0u64
+    }
+    if hit { 1u8 } else { 0u8 }
+}
+
+priv fn place_zigzag_bits(mut mods: Vec<u8>, func: Vec<u8>, size: u64, codewords: Vec<u8>) {
+    let total_bits = codewords.len() * 8u64
+    let bit_idx = 0u64
+    let right_col = size - 1u64
+    let upward = true
+    let done = false
+    while !done {
+        for step in 0u64..size {
+            let r = if upward { size - 1u64 - step } else { step }
+            for dx in 0u64..2u64 {
+                let c = right_col - dx
+                let idx = r * size + c
+                if func[idx] == 0u8 {
+                    let b = if bit_idx < total_bits {
+                        let byte_val = codewords[bit_idx / 8u64]
+                        let shift = (7u64 - (bit_idx % 8u64)).to_u8()
+                        (byte_val >> shift) & 1u8
+                    } else {
+                        0u8
+                    }
+                    mods[idx] = b
+                    bit_idx = bit_idx + 1u64
+                }
+            }
+        }
+        upward = !upward
+        if right_col <= 1u64 {
+            done = true
+        } else {
+            right_col = right_col - 2u64
+            if right_col == 6u64 {
+                right_col = 5u64
+            }
+        }
+    }
+}
+
+priv fn extract_zigzag_codewords(
+    mods: Vec<u8>,
+    func: Vec<u8>,
+    size: u64,
+    mask: u8,
+    total_cw: u64,
+) -> Vec<u8> {
+    let total_bits = total_cw * 8u64
+    let out = zero_u8_vec(total_cw)
+    let bit_idx = 0u64
+    let right_col = size - 1u64
+    let upward = true
+    let done = false
+    while !done {
+        for step in 0u64..size {
+            let r = if upward { size - 1u64 - step } else { step }
+            for dx in 0u64..2u64 {
+                let c = right_col - dx
+                let idx = r * size + c
+                if func[idx] == 0u8 && bit_idx < total_bits {
+                    let bit = (mods[idx] & 1u8) ^ mask_bit(mask, r, c)
+                    if bit != 0u8 {
+                        let shift = (7u64 - (bit_idx % 8u64)).to_u8()
+                        out[bit_idx / 8u64] = out[bit_idx / 8u64] | (1u8 << shift)
+                    }
+                    bit_idx = bit_idx + 1u64
+                }
+            }
+        }
+        upward = !upward
+        if right_col <= 1u64 {
+            done = true
+        } else {
+            right_col = right_col - 2u64
+            if right_col == 6u64 {
+                right_col = 5u64
+            }
+        }
+    }
+    move out
+}
+
+priv fn match_finder_11(line: Vec<u8>, start: u64) -> bool {
+    let a = line[start] == 1u8
+        && line[start + 1u64] == 0u8
+        && line[start + 2u64] == 1u8
+        && line[start + 3u64] == 1u8
+        && line[start + 4u64] == 1u8
+        && line[start + 5u64] == 0u8
+        && line[start + 6u64] == 1u8
+        && line[start + 7u64] == 0u8
+        && line[start + 8u64] == 0u8
+        && line[start + 9u64] == 0u8
+        && line[start + 10u64] == 0u8
+    if a {
+        return true
+    }
+    line[start] == 0u8
+        && line[start + 1u64] == 0u8
+        && line[start + 2u64] == 0u8
+        && line[start + 3u64] == 0u8
+        && line[start + 4u64] == 1u8
+        && line[start + 5u64] == 0u8
+        && line[start + 6u64] == 1u8
+        && line[start + 7u64] == 1u8
+        && line[start + 8u64] == 1u8
+        && line[start + 9u64] == 0u8
+        && line[start + 10u64] == 1u8
+}
+
+priv fn line_rule1_and_rule3(line: Vec<u8>) -> u64 {
+    let n = line.len()
+    let score = 0u64
+    let run_len = 1u64
+    for i in 1u64..n {
+        if line[i] == line[i - 1u64] {
+            run_len = run_len + 1u64
+        } else {
+            if run_len >= 5u64 {
+                score = score + (run_len - 2u64)
+            }
+            run_len = 1u64
+        }
+    }
+    if run_len >= 5u64 {
+        score = score + (run_len - 2u64)
+    }
+    if n >= 11u64 {
+        for s in 0u64..(n - 10u64) {
+            if match_finder_11(line, s) {
+                score = score + 40u64
+            }
+        }
+    }
+    score
+}
+
+/// Evaluates all 4 ISO/IEC 18004 mask penalty rules on a `size x size` QR module matrix.
+pub fn qr_penalty_score(modules: Vec<u8>, size: u64) -> u64 {
+    if size == 0u64 || modules.len() != size * size {
+        return 0u64
+    }
+    let penalty = 0u64
+    // Rules 1 & 3 over rows and columns.
+    for r in 0u64..size {
+        let row: Vec<u8> = []
+        for c in 0u64..size {
+            row.push(modules[r * size + c] & 1u8)
+        }
+        penalty = penalty + line_rule1_and_rule3(row)
+    }
+    for c in 0u64..size {
+        let col: Vec<u8> = []
+        for r in 0u64..size {
+            col.push(modules[r * size + c] & 1u8)
+        }
+        penalty = penalty + line_rule1_and_rule3(col)
+    }
+    // Rule 2: 2x2 same-color blocks.
+    for r in 0u64..(size - 1u64) {
+        for c in 0u64..(size - 1u64) {
+            let v = modules[r * size + c] & 1u8
+            if (modules[r * size + c + 1u64] & 1u8) == v
+                && (modules[(r + 1u64) * size + c] & 1u8) == v
+                && (modules[(r + 1u64) * size + c + 1u64] & 1u8) == v
+            {
+                penalty = penalty + 3u64
+            }
+        }
+    }
+    // Rule 4: dark/light proportion balance.
+    let dark = 0u64
+    let total = size * size
+    for i in 0u64..total {
+        if (modules[i] & 1u8) != 0u8 {
+            dark = dark + 1u64
+        }
+    }
+    let twice_dark = dark * 2u64
+    let diff = if twice_dark >= total { twice_dark - total } else { total - twice_dark }
+    let steps = (diff * 10u64) / total
+    penalty + steps * 10u64
+}
+
+/// Returns whether the module at `(row, col)` is dark (`false` if out of bounds).
+pub fn QrMatrix.get(m: QrMatrix, row: u64, col: u64) -> bool {
+    if row >= m.size || col >= m.size {
+        return false
+    }
+    (m.modules[row * m.size + col] & 1u8) != 0u8
+}
+
+/// Sets the module at `(row, col)` to dark (`true`) or light (`false`) if in bounds.
+pub fn QrMatrix.set(mut m: QrMatrix, row: u64, col: u64, dark: bool) {
+    if row < m.size && col < m.size {
+        m.modules[row * m.size + col] = if dark { 1u8 } else { 0u8 }
+    }
+}
+
+/// Inverts the module at `(row, col)` if in bounds.
+pub fn QrMatrix.flip(mut m: QrMatrix, row: u64, col: u64) {
+    if row < m.size && col < m.size {
+        let idx = row * m.size + col
+        m.modules[idx] = (m.modules[idx] & 1u8) ^ 1u8
+    }
+}
+
+/// Returns a deep copy of a `QrMatrix`.
+pub fn QrMatrix.duplicate(m: QrMatrix) -> QrMatrix {
+    QrMatrix {
+        version: m.version,
+        size: m.size,
+        ec_level: m.ec_level,
+        mask: m.mask,
+        penalty: m.penalty,
+        mask_penalties: copy_u64_vec(m.mask_penalties),
+        modules: copy_u8_vec(m.modules),
+    }
+}
+
+/// Encodes `payload` bytes into a QR Code Model 2 symbol at an explicit version (`1..4`) and EC level.
+pub fn encode_qr_version(
+    payload: std.bytes.Bytes,
+    version: u8,
+    ec: QrEcLevel,
+) -> Result<QrMatrix, QrBarcodeError> {
+    let info = qr_version_info(version, ec)?
+    let data_cw = encode_byte_mode_data(payload, info.data_codewords)?
+    let stream = interleave_blocks(info, data_cw)
+    let size = info.size
+    let base_mods = zero_u8_vec(size * size)
+    let func = zero_u8_vec(size * size)
+    build_function_matrix(version, size, mut base_mods, mut func)
+    place_zigzag_bits(mut base_mods, func, size, stream)
+
+    let penalties: Vec<u64> = []
+    let best_mask = 0u8
+    let best_penalty = 0xffffffffffffffffu64
+    let best_mods = zero_u8_vec(size * size)
+
+    for m in 0u8..8u8 {
+        let cand = copy_u8_vec(base_mods)
+        for r in 0u64..size {
+            for c in 0u64..size {
+                let idx = r * size + c
+                if func[idx] == 0u8 && mask_bit(m, r, c) != 0u8 {
+                    cand[idx] = cand[idx] ^ 1u8
+                }
+            }
+        }
+        let fmt = qr_encode_format_bits(ec, m)?
+        write_format_bits(mut cand, size, fmt)
+        let pen = qr_penalty_score(cand, size)
+        penalties.push(pen)
+        if pen < best_penalty {
+            best_penalty = pen
+            best_mask = m
+            best_mods = cand
+        }
+    }
+
+    .Ok(QrMatrix {
+        version: version,
+        size: size,
+        ec_level: ec,
+        mask: best_mask,
+        penalty: best_penalty,
+        mask_penalties: penalties,
+        modules: best_mods,
+    })
+}
+
+/// Encodes `payload` bytes into the smallest fitting QR Code Model 2 version (`1..4`) for `ec`.
+pub fn encode_qr(payload: std.bytes.Bytes, ec: QrEcLevel) -> Result<QrMatrix, QrBarcodeError> {
+    let version = qr_select_version(payload.len(), ec)?
+    encode_qr_version(payload, version, ec)
+}
+
+/// Encodes a UTF-8 string into the smallest fitting QR Code Model 2 version (`1..4`) for `ec`.
+pub fn encode_qr_str(text: str, ec: QrEcLevel) -> Result<QrMatrix, QrBarcodeError> {
+    encode_qr(str_to_bytes(text), ec)
+}
+
+priv fn check_finder_with_sep(mods: Vec<u8>, size: u64, top: u64, left: u64) -> bool {
+    let r_start = if top > 0u64 { top - 1u64 } else { 0u64 }
+    let r_end = if top + 8u64 < size { top + 8u64 } else { size }
+    let c_start = if left > 0u64 { left - 1u64 } else { 0u64 }
+    let c_end = if left + 8u64 < size { left + 8u64 } else { size }
+    for r in r_start..r_end {
+        for c in c_start..c_end {
+            let expected = if r >= top && r < top + 7u64 && c >= left && c < left + 7u64 {
+                finder_module(r - top, c - left)
+            } else {
+                0u8
+            }
+            if mods[r * size + c] != expected {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Validates QR Code matrix dimensions, binary values, finders, separators, timing, dark module, and alignment pattern.
+pub fn verify_qr_structure(modules: Vec<u8>, size: u64) -> Result<u8, QrBarcodeError> {
+    if size != 21u64 && size != 25u64 && size != 29u64 && size != 33u64 {
+        return .Err(.InvalidMatrix)
+    }
+    if modules.len() != size * size {
+        return .Err(.InvalidMatrix)
+    }
+    for i in 0u64..modules.len() {
+        if modules[i] > 1u8 {
+            return .Err(.InvalidMatrix)
+        }
+    }
+    let version = ((size - 17u64) / 4u64).to_u8()
+    if !check_finder_with_sep(modules, size, 0u64, 0u64)
+        || !check_finder_with_sep(modules, size, 0u64, size - 7u64)
+        || !check_finder_with_sep(modules, size, size - 7u64, 0u64)
+    {
+        return .Err(.InvalidFinderPattern)
+    }
+    for i in 8u64..(size - 8u64) {
+        let expected = if (i % 2u64) == 0u64 { 1u8 } else { 0u8 }
+        if modules[6u64 * size + i] != expected || modules[i * size + 6u64] != expected {
+            return .Err(.InvalidTimingPattern)
+        }
+    }
+    if modules[(size - 8u64) * size + 8u64] != 1u8 {
+        return .Err(.InvalidDarkModule)
+    }
+    if version >= 2u8 {
+        let center = size - 7u64
+        for dr in 0u64..5u64 {
+            for dc in 0u64..5u64 {
+                let r = center - 2u64 + dr
+                let c = center - 2u64 + dc
+                if modules[r * size + c] != alignment_module(dr, dc) {
+                    return .Err(.InvalidAlignmentPattern)
+                }
+            }
+        }
+    }
+    .Ok(version)
+}
+
+priv fn decode_matrix_format(mods: Vec<u8>, size: u64) -> Result<QrFormatInfo, QrBarcodeError> {
+    let raw1 = read_format_copy1(mods, size)
+    let raw2 = read_format_copy2(mods, size)
+    let r1 = qr_decode_format_bits(raw1)
+    let r2 = qr_decode_format_bits(raw2)
+    match r1 {
+        .Ok(f1) => match r2 {
+            .Ok(f2) => {
+                if f1.bit_errors <= f2.bit_errors {
+                    .Ok(f1)
+                } else {
+                    .Ok(f2)
+                }
+            },
+            .Err(_) => .Ok(f1),
+        },
+        .Err(_) => r2,
+    }
+}
+
+priv fn parse_byte_mode_data(data_cw: Vec<u8>) -> Result<std.bytes.Bytes, QrBarcodeError> {
+    if data_cw.len() < 2u64 {
+        return .Err(.InvalidBitstream)
+    }
+    let total_bits = data_cw.len() * 8u64
+    let mode = (data_cw[0u64] >> 4u8) & 0x0fu8
+    if mode != QR_MODE_BYTE {
+        return .Err(.InvalidModeIndicator)
+    }
+    let count = (((data_cw[0u64] & 0x0fu8) << 4u8) | ((data_cw[1u64] >> 4u8) & 0x0fu8)).to_u64()
+    let payload_end_bit = 12u64 + count * 8u64
+    if payload_end_bit > total_bits {
+        return .Err(.InvalidBitstream)
+    }
+    let out = std.bytes.Bytes.with_capacity(count)
+    for i in 0u64..count {
+        let hi = (data_cw[1u64 + i] & 0x0fu8) << 4u8
+        let lo = (data_cw[2u64 + i] >> 4u8) & 0x0fu8
+        out.push_byte(hi | lo)
+    }
+    // Verify terminator bits (up to 4 zero bits immediately after payload).
+    let rem_bits = total_bits - payload_end_bit
+    let term_bits = if rem_bits < 4u64 { rem_bits } else { 4u64 }
+    for ti in 0u64..term_bits {
+        let pos = payload_end_bit + ti
+        let shift = (7u64 - (pos % 8u64)).to_u8()
+        let bit = (data_cw[pos / 8u64] >> shift) & 1u8
+        if bit != 0u8 {
+            return .Err(.InvalidBitstream)
+        }
+    }
+    .Ok(out)
+}
+
+/// Verifies structure, decodes format info, unmasks, corrects RS errors, and recovers QR payload bytes.
+pub fn decode_qr_matrix(modules: Vec<u8>, size: u64) -> Result<QrDecodeResult, QrBarcodeError> {
+    let version = verify_qr_structure(modules, size)?
+    let fmt = decode_matrix_format(modules, size)?
+    let info = qr_version_info(version, fmt.ec_level)?
+
+    let dummy_mods = zero_u8_vec(size * size)
+    let func = zero_u8_vec(size * size)
+    build_function_matrix(version, size, mut dummy_mods, mut func)
+
+    let stream = extract_zigzag_codewords(modules, func, size, fmt.mask, info.total_codewords)
+
+    let t = gf_init()
+    let nb = info.num_blocks
+    let data_pb = info.data_codewords / nb
+    let ec_pb = info.ec_per_block
+    let ec_base = info.data_codewords
+    let total_rs_err = 0u64
+    let data_all = zero_u8_vec(info.data_codewords)
+
+    for b in 0u64..nb {
+        let blk = zero_u8_vec(data_pb + ec_pb)
+        for i in 0u64..data_pb {
+            blk[i] = stream[i * nb + b]
+        }
+        for i in 0u64..ec_pb {
+            blk[data_pb + i] = stream[ec_base + i * nb + b]
+        }
+        let corrected = rs_decode_block_in_place(t, mut blk, ec_pb)?
+        total_rs_err = total_rs_err + corrected
+        for i in 0u64..data_pb {
+            data_all[b * data_pb + i] = blk[i]
+        }
+    }
+
+    let payload = parse_byte_mode_data(data_all)?
+    .Ok(QrDecodeResult {
+        version: version,
+        ec_level: fmt.ec_level,
+        mask: fmt.mask,
+        payload: payload,
+        format_bit_errors: fmt.bit_errors,
+        rs_errors_corrected: total_rs_err,
+    })
+}
+
+/// Decodes and verifies an encoded `QrMatrix`.
+pub fn decode_qr(matrix: QrMatrix) -> Result<QrDecodeResult, QrBarcodeError> {
+    decode_qr_matrix(matrix.modules, matrix.size)
+}
+
+// ---------------------------------------------------------------------------
+// 1D Barcode: EAN-13 (ISO/IEC 15420)
+// ---------------------------------------------------------------------------
+
+priv fn ean13_l_code(d: u8) -> u8 {
+    if d == 0u8 { 0x0du8 }
+    else if d == 1u8 { 0x19u8 }
+    else if d == 2u8 { 0x13u8 }
+    else if d == 3u8 { 0x3du8 }
+    else if d == 4u8 { 0x23u8 }
+    else if d == 5u8 { 0x31u8 }
+    else if d == 6u8 { 0x2fu8 }
+    else if d == 7u8 { 0x3bu8 }
+    else if d == 8u8 { 0x37u8 }
+    else { 0x0bu8 }
+}
+
+priv fn reverse7(v: u8) -> u8 {
+    let out = 0u8
+    for i in 0u8..7u8 {
+        if ((v >> i) & 1u8) != 0u8 {
+            out = out | (1u8 << (6u8 - i))
+        }
+    }
+    out
+}
+
+priv fn ean13_r_code(d: u8) -> u8 {
+    (ean13_l_code(d) ^ 0x7fu8) & 0x7fu8
+}
+
+priv fn ean13_g_code(d: u8) -> u8 {
+    reverse7(ean13_r_code(d))
+}
+
+priv fn ean13_parity_mask(first_digit: u8) -> u8 {
+    if first_digit == 0u8 { 0x00u8 }
+    else if first_digit == 1u8 { 0x0bu8 }
+    else if first_digit == 2u8 { 0x0du8 }
+    else if first_digit == 3u8 { 0x0eu8 }
+    else if first_digit == 4u8 { 0x13u8 }
+    else if first_digit == 5u8 { 0x19u8 }
+    else if first_digit == 6u8 { 0x1cu8 }
+    else if first_digit == 7u8 { 0x15u8 }
+    else if first_digit == 8u8 { 0x16u8 }
+    else { 0x1au8 }
+}
+
+/// Computes the EAN-13 check digit (`0..9`) for a 12-digit numeric string.
+pub fn ean13_check_digit(digits12: str) -> Result<u8, QrBarcodeError> {
+    if digits12.len() != 12u64 {
+        return .Err(.InvalidLength)
+    }
+    let sum = 0u64
+    for i in 0u64..12u64 {
+        let b = digits12.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .Err(.InvalidCharacter)
+        }
+        let d = (b - 48u8).to_u64()
+        let w = if (i % 2u64) == 0u64 { 1u64 } else { 3u64 }
+        sum = sum + d * w
+    }
+    .Ok(((10u64 - (sum % 10u64)) % 10u64).to_u8())
+}
+
+/// Returns `true` if `digits13` is a valid 13-digit EAN-13 code with a matching check digit.
+pub fn ean13_validate(digits13: str) -> bool {
+    if digits13.len() != 13u64 {
+        return false
+    }
+    let prefix = std.bytes.Bytes.with_capacity(12u64)
+    for i in 0u64..12u64 {
+        prefix.push_byte(digits13.byte(i))
+    }
+    let last = digits13.byte(12u64)
+    if last < 48u8 || last > 57u8 {
+        return false
+    }
+    match ean13_check_digit(bytes_to_str_lossy(prefix)) {
+        .Ok(chk) => chk == (last - 48u8),
+        .Err(_) => false,
+    }
+}
+
+priv fn push_7bits(mut out: Vec<u8>, code: u8) {
+    let i = 7u8
+    while i > 0u8 {
+        i = i - 1u8
+        out.push((code >> i) & 1u8)
+    }
+}
+
+/// Encodes a 12-digit (auto-check-digit) or 13-digit (validated) EAN-13 string into 95 modules.
+pub fn encode_ean13(digits: str) -> Result<Barcode1D, QrBarcodeError> {
+    if digits.len() != 12u64 && digits.len() != 13u64 {
+        return .Err(.InvalidLength)
+    }
+    let prefix = std.bytes.Bytes.with_capacity(12u64)
+    for i in 0u64..12u64 {
+        let b = digits.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .Err(.InvalidCharacter)
+        }
+        prefix.push_byte(b)
+    }
+    let chk = ean13_check_digit(bytes_to_str_lossy(prefix))?
+    if digits.len() == 13u64 {
+        let b12 = digits.byte(12u64)
+        if b12 < 48u8 || b12 > 57u8 {
+            return .Err(.InvalidCharacter)
+        }
+        if (b12 - 48u8) != chk {
+            return .Err(.InvalidCheckDigit)
+        }
+    }
+    let full = std.bytes.Bytes.with_capacity(13u64)
+    for i in 0u64..12u64 {
+        full.push_byte(digits.byte(i))
+    }
+    full.push_byte(48u8 + chk)
+    let full_str = bytes_to_str_lossy(full)
+
+    let mods: Vec<u8> = []
+    // Start guard: 101
+    mods.push(1u8)
+    mods.push(0u8)
+    mods.push(1u8)
+    let d0 = full_str.byte(0u64) - 48u8
+    let pmask = ean13_parity_mask(d0)
+    for i in 0u64..6u64 {
+        let d = full_str.byte(1u64 + i) - 48u8
+        let is_g = ((pmask >> (5u64 - i).to_u8()) & 1u8) != 0u8
+        let code = if is_g { ean13_g_code(d) } else { ean13_l_code(d) }
+        push_7bits(mut mods, code)
+    }
+    // Center guard: 01010
+    mods.push(0u8)
+    mods.push(1u8)
+    mods.push(0u8)
+    mods.push(1u8)
+    mods.push(0u8)
+    for i in 0u64..6u64 {
+        let d = full_str.byte(7u64 + i) - 48u8
+        push_7bits(mut mods, ean13_r_code(d))
+    }
+    // End guard: 101
+    mods.push(1u8)
+    mods.push(0u8)
+    mods.push(1u8)
+
+    .Ok(Barcode1D {
+        kind: .Ean13,
+        text: full_str,
+        checksum: chk,
+        modules: mods,
+    })
+}
+
+priv fn read_7bits(mods: Vec<u8>, start: u64) -> u8 {
+    let v = 0u8
+    for i in 0u64..7u64 {
+        v = (v << 1u8) | (mods[start + i] & 1u8)
+    }
+    v
+}
+
+/// Decodes a 95-module EAN-13 bar strip, verifying guards, L/G/R parities, and check digit.
+pub fn decode_ean13(modules: Vec<u8>) -> Result<str, QrBarcodeError> {
+    if modules.len() != EAN13_MODULES {
+        return .Err(.InvalidLength)
+    }
+    for i in 0u64..EAN13_MODULES {
+        if modules[i] > 1u8 {
+            return .Err(.InvalidPattern)
+        }
+    }
+    if modules[0u64] != 1u8 || modules[1u64] != 0u8 || modules[2u64] != 1u8 {
+        return .Err(.InvalidGuard)
+    }
+    if modules[45u64] != 0u8
+        || modules[46u64] != 1u8
+        || modules[47u64] != 0u8
+        || modules[48u64] != 1u8
+        || modules[49u64] != 0u8
+    {
+        return .Err(.InvalidGuard)
+    }
+    if modules[92u64] != 1u8 || modules[93u64] != 0u8 || modules[94u64] != 1u8 {
+        return .Err(.InvalidGuard)
+    }
+
+    let left_digits = zero_u8_vec(6u64)
+    let pmask = 0u8
+    for i in 0u64..6u64 {
+        let code = read_7bits(modules, 3u64 + i * 7u64)
+        let matched = for d in 0u8..10u8 {
+            if code == ean13_l_code(d) {
+                left_digits[i] = d
+                pmask = pmask << 1u8
+                break true
+            }
+            if code == ean13_g_code(d) {
+                left_digits[i] = d
+                pmask = (pmask << 1u8) | 1u8
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched {
+            return .Err(.InvalidPattern)
+        }
+    }
+
+    let first_found = false
+    let d0 = 0u8
+    for cand in 0u8..10u8 {
+        if ean13_parity_mask(cand) == pmask {
+            d0 = cand
+            first_found = true
+            break
+        }
+    }
+    if !first_found {
+        return .Err(.InvalidParity)
+    }
+
+    let right_digits = zero_u8_vec(6u64)
+    for i in 0u64..6u64 {
+        let code = read_7bits(modules, 50u64 + i * 7u64)
+        let matched = for d in 0u8..10u8 {
+            if code == ean13_r_code(d) {
+                right_digits[i] = d
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched {
+            return .Err(.InvalidPattern)
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(13u64)
+    out.push_byte(48u8 + d0)
+    for i in 0u64..6u64 {
+        out.push_byte(48u8 + left_digits[i])
+    }
+    for i in 0u64..6u64 {
+        out.push_byte(48u8 + right_digits[i])
+    }
+    let decoded = bytes_to_str_lossy(out)
+    if !ean13_validate(decoded) {
+        return .Err(.InvalidCheckDigit)
+    }
+    .Ok(decoded)
+}
+
+// ---------------------------------------------------------------------------
+// 1D Barcode: Code-128 Subset B (ISO/IEC 15417)
+// ---------------------------------------------------------------------------
+
+priv fn code128_table() -> Vec<u32> {
+    [
+        212222u32, 222122u32, 222221u32, 121223u32, 121322u32,
+        131222u32, 122213u32, 122312u32, 132212u32, 221213u32,
+        221312u32, 231212u32, 112232u32, 122132u32, 122231u32,
+        113222u32, 123122u32, 123221u32, 223211u32, 221132u32,
+        221231u32, 213212u32, 223112u32, 312131u32, 311222u32,
+        321122u32, 321221u32, 312212u32, 322112u32, 322211u32,
+        212123u32, 212321u32, 232121u32, 111323u32, 131123u32,
+        131321u32, 112313u32, 132113u32, 132311u32, 211313u32,
+        231113u32, 231311u32, 112133u32, 112331u32, 132131u32,
+        113123u32, 113321u32, 133121u32, 313121u32, 211331u32,
+        231131u32, 213113u32, 213311u32, 213131u32, 311123u32,
+        311321u32, 331121u32, 312113u32, 312311u32, 332111u32,
+        314111u32, 221411u32, 431111u32, 111224u32, 111422u32,
+        121124u32, 121421u32, 141122u32, 141221u32, 112214u32,
+        112412u32, 122114u32, 122411u32, 142112u32, 142211u32,
+        241211u32, 221114u32, 413111u32, 241112u32, 134111u32,
+        111242u32, 121142u32, 121241u32, 114212u32, 124112u32,
+        124211u32, 411212u32, 421112u32, 421211u32, 212141u32,
+        214121u32, 412121u32, 111143u32, 111341u32, 131141u32,
+        114113u32, 114311u32, 411113u32, 411311u32, 113141u32,
+        114131u32, 311141u32, 411131u32, 211412u32, 211214u32,
+        211232u32, 2331112u32
+    ]
+}
+
+priv fn push_c128_symbol(mut mods: Vec<u8>, pattern: u32, is_stop: bool) {
+    let widths: Vec<u32> = []
+    if is_stop {
+        widths.push((pattern / 1000000u32) % 10u32)
+        widths.push((pattern / 100000u32) % 10u32)
+        widths.push((pattern / 10000u32) % 10u32)
+        widths.push((pattern / 1000u32) % 10u32)
+        widths.push((pattern / 100u32) % 10u32)
+        widths.push((pattern / 10u32) % 10u32)
+        widths.push(pattern % 10u32)
+    } else {
+        widths.push((pattern / 100000u32) % 10u32)
+        widths.push((pattern / 10000u32) % 10u32)
+        widths.push((pattern / 1000u32) % 10u32)
+        widths.push((pattern / 100u32) % 10u32)
+        widths.push((pattern / 10u32) % 10u32)
+        widths.push(pattern % 10u32)
+    }
+    for i in 0u64..widths.len() {
+        let color = if (i % 2u64) == 0u64 { 1u8 } else { 0u8 }
+        let w = widths[i].to_u64()
+        for _k in 0u64..w {
+            mods.push(color)
+        }
+    }
+}
+
+priv fn match_c128_slice(mods: Vec<u8>, start: u64, len: u64, pattern: u32, is_stop: bool) -> bool {
+    let expected: Vec<u8> = []
+    push_c128_symbol(mut expected, pattern, is_stop)
+    if expected.len() != len {
+        return false
+    }
+    for i in 0u64..len {
+        if mods[start + i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Computes the Code-128 Subset B modulo-103 checksum (`0..102`) for printable ASCII (`0x20..=0x7E`).
+pub fn code128_checksum(text: str) -> Result<u8, QrBarcodeError> {
+    if text.len() == 0u64 {
+        return .Err(.EmptyInput)
+    }
+    let sum = CODE128_START_B.to_u64()
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b < 32u8 || b > 126u8 {
+            return .Err(.InvalidCharacter)
+        }
+        let val = (b - 32u8).to_u64()
+        sum = sum + (i + 1u64) * val
+    }
+    .Ok((sum % 103u64).to_u8())
+}
+
+/// Encodes printable ASCII (`0x20..=0x7E`) into a Code-128 Subset B barcode with mod-103 checksum and Stop.
+pub fn encode_code128(text: str) -> Result<Barcode1D, QrBarcodeError> {
+    let chk = code128_checksum(text)?
+    let tbl = code128_table()
+    let mods: Vec<u8> = []
+    push_c128_symbol(mut mods, tbl[CODE128_START_B.to_u64()], false)
+    for i in 0u64..text.len() {
+        let val = (text.byte(i) - 32u8).to_u64()
+        push_c128_symbol(mut mods, tbl[val], false)
+    }
+    push_c128_symbol(mut mods, tbl[chk.to_u64()], false)
+    push_c128_symbol(mut mods, tbl[CODE128_STOP.to_u64()], true)
+    .Ok(Barcode1D {
+        kind: .Code128B,
+        text: text.clone(),
+        checksum: chk,
+        modules: mods,
+    })
+}
+
+/// Decodes a Code-128 Subset B module strip, verifying Start B, Stop, symbol widths, and mod-103 checksum.
+pub fn decode_code128(modules: Vec<u8>) -> Result<str, QrBarcodeError> {
+    if modules.len() < 46u64 {
+        return .Err(.InvalidLength)
+    }
+    let body_len = modules.len() - 13u64
+    if (body_len % 11u64) != 0u64 {
+        return .Err(.InvalidLength)
+    }
+    for i in 0u64..modules.len() {
+        if modules[i] > 1u8 {
+            return .Err(.InvalidPattern)
+        }
+    }
+    let tbl = code128_table()
+    if !match_c128_slice(modules, 0u64, 11u64, tbl[CODE128_START_B.to_u64()], false) {
+        return .Err(.InvalidGuard)
+    }
+    if !match_c128_slice(modules, body_len, 13u64, tbl[CODE128_STOP.to_u64()], true) {
+        return .Err(.InvalidGuard)
+    }
+    let sym_count = body_len / 11u64
+    if sym_count < 3u64 {
+        return .Err(.InvalidLength)
+    }
+    let data_count = sym_count - 2u64
+    let sum = CODE128_START_B.to_u64()
+    let out = std.bytes.Bytes.with_capacity(data_count)
+    for s in 0u64..data_count {
+        let offset = (s + 1u64) * 11u64
+        let matched = false
+        let val = 0u64
+        for cand in 0u64..95u64 {
+            if match_c128_slice(modules, offset, 11u64, tbl[cand], false) {
+                val = cand
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            return .Err(.InvalidPattern)
+        }
+        sum = sum + (s + 1u64) * val
+        out.push_byte((val + 32u64).to_u8())
+    }
+    let chk_offset = (data_count + 1u64) * 11u64
+    let chk_matched = false
+    let chk_val = 0u64
+    for cand in 0u64..103u64 {
+        if match_c128_slice(modules, chk_offset, 11u64, tbl[cand], false) {
+            chk_val = cand
+            chk_matched = true
+            break
+        }
+    }
+    if !chk_matched {
+        return .Err(.InvalidPattern)
+    }
+    if chk_val != (sum % 103u64) {
+        return .Err(.InvalidChecksum)
+    }
+    .Ok(bytes_to_str_lossy(out))
+}
+
+// ---------------------------------------------------------------------------
+// ASCII / Unicode Previews & Deterministic JSON Snapshots
+// ---------------------------------------------------------------------------
+
+/// Renders a QR Code matrix as deterministic ASCII (`"##"` dark, `"  "` light) with a quiet zone.
+pub fn qr_to_ascii(matrix: QrMatrix, quiet_zone: u64) -> str {
+    let total = matrix.size + 2u64 * quiet_zone
+    let out = std.bytes.Bytes.with_capacity(total * (total * 2u64 + 1u64))
+    for r in 0u64..total {
+        for c in 0u64..total {
+            let dark = if r >= quiet_zone && r < quiet_zone + matrix.size
+                && c >= quiet_zone && c < quiet_zone + matrix.size
+            {
+                matrix.get(r - quiet_zone, c - quiet_zone)
+            } else {
+                false
+            }
+            out.push_str(if dark { "##" } else { "  " })
+        }
+        if r + 1u64 < total {
+            out.push_byte(10u8)
+        }
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn push_utf8_block(mut out: std.bytes.Bytes, top_dark: bool, bot_dark: bool) {
+    if top_dark && bot_dark {
+        // U+2588 FULL BLOCK
+        out.push_byte(0xe2u8)
+        out.push_byte(0x96u8)
+        out.push_byte(0x88u8)
+    } else if top_dark && !bot_dark {
+        // U+2580 UPPER HALF BLOCK
+        out.push_byte(0xe2u8)
+        out.push_byte(0x96u8)
+        out.push_byte(0x80u8)
+    } else if !top_dark && bot_dark {
+        // U+2584 LOWER HALF BLOCK
+        out.push_byte(0xe2u8)
+        out.push_byte(0x96u8)
+        out.push_byte(0x84u8)
+    } else {
+        out.push_byte(32u8)
+    }
+}
+
+/// Renders a QR Code matrix using compact UTF-8 half-block characters (2 rows per line).
+pub fn qr_to_unicode(matrix: QrMatrix, quiet_zone: u64) -> str {
+    let total = matrix.size + 2u64 * quiet_zone
+    let out = std.bytes.Bytes.new()
+    let r = 0u64
+    while r < total {
+        for c in 0u64..total {
+            let top = if r >= quiet_zone && r < quiet_zone + matrix.size
+                && c >= quiet_zone && c < quiet_zone + matrix.size
+            {
+                matrix.get(r - quiet_zone, c - quiet_zone)
+            } else {
+                false
+            }
+            let r2 = r + 1u64
+            let bot = if r2 < total
+                && r2 >= quiet_zone && r2 < quiet_zone + matrix.size
+                && c >= quiet_zone && c < quiet_zone + matrix.size
+            {
+                matrix.get(r2 - quiet_zone, c - quiet_zone)
+            } else {
+                false
+            }
+            push_utf8_block(mut out, top, bot)
+        }
+        r = r + 2u64
+        if r < total {
+            out.push_byte(10u8)
+        }
+    }
+    bytes_to_str_lossy(out)
+}
+
+/// Renders a 1D barcode strip as deterministic ASCII (`#` bar, ` ` space) with quiet zones.
+pub fn barcode_to_ascii(bc: Barcode1D, quiet_zone: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(bc.modules.len() + 2u64 * quiet_zone)
+    for _i in 0u64..quiet_zone {
+        out.push_byte(32u8)
+    }
+    for i in 0u64..bc.modules.len() {
+        out.push_byte(if bc.modules[i] != 0u8 { 35u8 } else { 32u8 })
+    }
+    for _i in 0u64..quiet_zone {
+        out.push_byte(32u8)
+    }
+    bytes_to_str_lossy(out)
+}
+
+/// Renders a 1D barcode strip as UTF-8 full blocks (`█` bar, ` ` space) with quiet zones.
+pub fn barcode_to_unicode(bc: Barcode1D, quiet_zone: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _i in 0u64..quiet_zone {
+        out.push_byte(32u8)
+    }
+    for i in 0u64..bc.modules.len() {
+        if bc.modules[i] != 0u8 {
+            out.push_byte(0xe2u8)
+            out.push_byte(0x96u8)
+            out.push_byte(0x88u8)
+        } else {
+            out.push_byte(32u8)
+        }
+    }
+    for _i in 0u64..quiet_zone {
+        out.push_byte(32u8)
+    }
+    bytes_to_str_lossy(out)
+}
+
+/// Returns a deterministic canonical JSON snapshot describing supported standards and codec parameters.
+pub fn snapshot_json() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"codec\":\"bm_qr_barcode\",\"version\":\"0.1.0\",\"qr\":{\"standard\":\"ISO/IEC 18004\",\"model\":2,\"min_version\":")
+    out.push_u64(QR_MIN_VERSION.to_u64())
+    out.push_str(",\"max_version\":")
+    out.push_u64(QR_MAX_VERSION.to_u64())
+    out.push_str(",\"ec_levels\":[\"L\",\"M\",\"Q\",\"H\"],\"masks\":8,\"gf_poly\":")
+    out.push_u64(QR_GF_POLY.to_u64())
+    out.push_str(",\"format_poly\":")
+    out.push_u64(QR_FORMAT_POLY.to_u64())
+    out.push_str(",\"format_mask\":")
+    out.push_u64(QR_FORMAT_MASK.to_u64())
+    out.push_str("},\"barcodes\":{\"ean13_modules\":")
+    out.push_u64(EAN13_MODULES)
+    out.push_str(",\"code128_subset\":\"B\",\"code128_start\":")
+    out.push_u64(CODE128_START_B.to_u64())
+    out.push_str(",\"code128_stop\":")
+    out.push_u64(CODE128_STOP.to_u64())
+    out.push_str("}}")
+    bytes_to_str_lossy(out)
+}
+
+/// Formats an encoded `QrMatrix` summary (version, size, EC, mask, penalty, dark count, digest) as canonical JSON.
+pub fn qr_snapshot_json(matrix: QrMatrix) -> str {
+    let dark = 0u64
+    for i in 0u64..matrix.modules.len() {
+        if (matrix.modules[i] & 1u8) != 0u8 {
+            dark = dark + 1u64
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"kind\":\"qr\",\"version\":")
+    out.push_u64(matrix.version.to_u64())
+    out.push_str(",\"size\":")
+    out.push_u64(matrix.size)
+    out.push_str(",\"ec_level\":\"")
+    out.push_str(ec_label(matrix.ec_level))
+    out.push_str("\",\"mask\":")
+    out.push_u64(matrix.mask.to_u64())
+    out.push_str(",\"penalty\":")
+    out.push_u64(matrix.penalty)
+    out.push_str(",\"dark_modules\":")
+    out.push_u64(dark)
+    out.push_str(",\"digest\":\"")
+    push_hex_u64(mut out, fnv1a_modules(matrix.modules))
+    out.push_str("\"}")
+    bytes_to_str_lossy(out)
+}
+
+/// Formats an encoded `Barcode1D` summary (kind, text, checksum, modules, bars, digest) as canonical JSON.
+pub fn barcode_snapshot_json(bc: Barcode1D) -> str {
+    let bars = 0u64
+    for i in 0u64..bc.modules.len() {
+        if (bc.modules[i] & 1u8) != 0u8 {
+            bars = bars + 1u64
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"kind\":\"")
+    out.push_str(match bc.kind { .Ean13 => "ean13", .Code128B => "code128_b" })
+    out.push_str("\",\"text\":")
+    push_json_escaped(mut out, bc.text)
+    out.push_str(",\"checksum\":")
+    out.push_u64(bc.checksum.to_u64())
+    out.push_str(",\"modules\":")
+    out.push_u64(bc.modules.len())
+    out.push_str(",\"bars\":")
+    out.push_u64(bars)
+    out.push_str(",\"digest\":\"")
+    push_hex_u64(mut out, fnv1a_modules(bc.modules))
+    out.push_str("\"}")
+    bytes_to_str_lossy(out)
+}
