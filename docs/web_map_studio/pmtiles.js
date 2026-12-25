@@ -63,7 +63,8 @@ export class HttpRangeError extends Error {}
 // A small static server may ignore Range. Accept a bounded full response on
 // the initial read only. Never start a world-sized download as a fallback.
 export class RangeSource {
-  constructor(input, signal, fallback=16*MiB, cacheMode="default") {
+  constructor(input, signal, fallback=16*MiB, cacheMode="default", {immutable=false}={}) {
+    this.immutable=immutable;
     this.fallback=fallback;
     this.cacheMode=cacheMode;
     this.file = input instanceof Blob ? input : null;
@@ -71,6 +72,39 @@ export class RangeSource {
     this.size = this.buffer?.byteLength ?? this.file?.size;
     this.url = this.file || this.buffer ? "" : input;
     this.signal = signal;
+  }
+
+  // Some immutable object stores expose Content-Length and Last-Modified
+  // over CORS but omit Content-Range. Callers must opt in for a known
+  // provider. Require a 206, a matching HEAD and an exact byte count.
+  async readImmutable(response,start,length,initial,signal) {
+    const modified=response.headers.get("Last-Modified");
+    const valid=r=>r.url===this.url&&!r.redirected&&
+      /(?:^|,)\s*immutable\s*(?:,|$)/i.test(r.headers.get("Cache-Control")||"")&&
+      r.headers.get("Last-Modified")===modified;
+    let size=this.size;
+    try {
+      if(!valid(response)||!Number.isFinite(Date.parse(modified))||(!initial&&modified!==this.tag))
+        throw new HttpRangeError("Missing or changed survey version. Reopen the source.");
+      if(initial){
+        const head=await fetch(this.url,{method:"HEAD",signal,credentials:"omit",
+          referrerPolicy:"no-referrer",cache:"no-store",redirect:"error"});
+        size=Number(head.headers.get("Content-Length"));
+        if(head.status!==200||!valid(head)||!Number.isSafeInteger(size)||size<=0)
+          throw new HttpRangeError("Unable to verify the size of this survey.");
+      }
+      const count=Math.min(length,size-start);
+      if(!Number.isSafeInteger(count)||count<=0||(!initial&&count!==length)||
+        Number(response.headers.get("Content-Length"))!==count)
+        throw new HttpRangeError("The survey returned an unexpected byte count.");
+      const bytes=await collect(response.body,count);
+      if(bytes.length!==count)throw new HttpRangeError("Truncated survey range.");
+      this.size=size;this.tag=modified;
+      return bytes;
+    } catch(e) {
+      if(!response.bodyUsed)await response.body?.cancel().catch(()=>{});
+      throw e;
+    }
   }
 
   async read(start, length, initial = false, signal = this.signal) {
@@ -102,6 +136,8 @@ export class RangeSource {
       this.size = this.buffer.length;
       return this.buffer.subarray(0, length);
     }
+    if (this.immutable && response.type==="cors" && response.status===206 && !response.headers.has("Content-Range"))
+      return this.readImmutable(response,start,length,initial,signal);
     const range = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(response.headers.get("Content-Range"));
     const tag = response.headers.get("ETag") || response.headers.get("Last-Modified");
     let problem;

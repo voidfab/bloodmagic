@@ -10,7 +10,7 @@ const ascii=s=>new TextEncoder().encode(s.replace(/[^\x20-\x7e]/g," ").slice(0,1
 
 export function writeTiff({width,height,epsg,transform,values,rgba,vertical,credit="",measurement}){
   const dem=values instanceof Float32Array;
-  if(measurement&&(!dem||!/^[a-z][a-z0-9_]{0,63}$/.test(measurement.name)||!["degree","m"].includes(measurement.unit))){
+  if(measurement&&(!dem||!/^[a-z][a-z0-9_]{0,63}$/.test(measurement.name)||!["degree","m","1"].includes(measurement.unit))){
     throw new Error("Invalid analysis band.");
   }
   const description=measurement?"BloodMagic analysis | "+measurement.name:dem?"Elevation (m)":"Rendered map";

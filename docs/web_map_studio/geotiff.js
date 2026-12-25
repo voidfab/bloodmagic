@@ -54,7 +54,7 @@ function lzw(input,size) {
   return output;
 }
 
-async function directory(file,position) {
+async function directory(file,position,bandInfo=false) {
   const head=view(await bytes(file,0,16));
   const tag=head.getUint16(0);
   check(tag===0x4949 || tag===0x4d4d,"Missing TIFF byte order");
@@ -69,12 +69,14 @@ async function directory(file,position) {
   const tags=new Map();
   const allowed=new Set([254,256,257,258,259,262,266,270,273,274,277,278,279,284,317,322,323,324,325,
     330,338,339,347,33550,33922,34264,34735,42113]);
+  if(bandInfo)allowed.add(42112);
   const sizes={1:1,2:1,3:2,4:4,7:1,12:8,13:4,16:8,18:8};
   for(let i=0; i<n*record; i+=record){
     const key=v.getUint16(i,le);if(!allowed.has(key))continue;
     const type=v.getUint16(i+2,le), width=sizes[type];
     // Read only short ASCII descriptions like those on our own analytical
     // grids. Other software can put an entire XML document here.
+    if(key===42112)check(type===2&&uint(v,i+4)<=65536,"Invalid or oversized GDAL metadata.");
     if(key===270&&(type!==2||uint(v,i+4)>1025))continue;
     check(!tags.has(key),"Duplicate TIFF tag");
     check(width,"Unsupported TIFF tag type");
@@ -188,13 +190,52 @@ function describe({tags,le},base=null) {
     tiled,bands,bps,dem,mask,method,alpha,premultiplied:get(338)===1,tables:tags.get(347)};
 }
 
+// Optional, bounded GDAL ASCII metadata for the first elevation band.
+// Only scalar, unescaped Item values have meaning here. Do not load XML
+// resources or infer height units from the projected horizontal axes.
+function elevationBand(text){
+  const out={scale:1,offset:0};
+  if(!text)return out;
+  const units=new Map([["m",9001],["metre",9001],["meter",9001],["metres",9001],["meters",9001],
+    ["ft",9002],["foot",9002],["feet",9002],["us survey foot",9003],["us survey feet",9003],
+    ["ftus",9003],["us-ft",9003],["ft_us",9003]]);
+  check(!text.includes("<!"),"Unsupported elevation metadata.");
+  const seen=new Set();
+  for(const item of text.matchAll(/<Item\s+([^<>]+)>([^<>]*)<\/Item>/g)){
+    const attrs=new Map();
+    for(const match of item[1].matchAll(/([a-z]+)\s*=\s*["']([^"']*)["']/gi))
+      attrs.set(match[1],match[2]);
+    if(attrs.get("sample")!=="0")continue;
+    const key=(attrs.get("role")||attrs.get("name")||"").toLowerCase();
+    if(!["scale","offset","unittype"].includes(key))continue;
+    const value=item[2].trim();
+    check(!seen.has(key),"Duplicate elevation band metadata.");
+    seen.add(key);
+    if(key==="unittype"){
+      if(!value)continue;
+      out.unit=units.get(value.toLowerCase());
+      check(out.unit,"Unsupported elevation units. Convert to metres or feet first.");
+    }else{
+      check(value&&Number.isFinite(+value)&&(key!=="scale"||+value!==0),"Invalid elevation scale or offset.");
+      out[key]=+value;
+    }
+  }
+  return out;
+}
+
 // Index SubIFDs and next-directory chains. Full-resolution tile tables can
 // themselves be large, so retain their offsets and fetch only selected rows.
-export async function openTiff(file){
-  const first=await directory(file),geo=registration(first.tags),base=describe(first);
+export async function openTiff(file,{bandInfo=false}={}){
+  const first=await directory(file,undefined,bandInfo),geo=registration(first.tags),base=describe(first);
   check(!first.tags.get(270)?.[0]?.startsWith("BloodMagic analysis | "),
     "This analysis grid contains measurements. Choose an elevation GeoTIFF for terrain.");
   check(!base.mask,"Expected a base image before its mask.");
+  if(bandInfo&&base.dem){
+    const band=elevationBand(first.tags.get(42112)?.[0]);
+    check(!geo.verticalUnit||!band.unit||geo.verticalUnit===band.unit,"Conflicting elevation units.");
+    geo.verticalUnit??=band.unit;
+    geo.band=band;
+  }
   const levels=[base],masks=[],visited=new Set([first.at]);
   const pending=[first.next,...(first.tags.get(330)||[])].filter(Boolean);
   check(pending.length<48,"Too many TIFF overview directories.");
@@ -375,7 +416,7 @@ async function draw(file,im,rect,output,progress){
 export async function tiffWindow(file,source,bounds,{factor=1,limit=MAX_PIXELS,progress}={}){
   check(bounds.length===4&&bounds.every(Number.isFinite)&&bounds[0]<bounds[2]&&bounds[1]<bounds[3],
     "Invalid raster window.");
-  const {transform,epsg,vertical,verticalUnit,levels}=source;
+  const {transform,epsg,vertical,verticalUnit,levels,band}=source;
   const level=levels.findLast(im=>im.factor<=factor)??levels[0];
   const sx=source.width/level.width,sy=source.height/level.height;
   const x=Math.max(0,Math.floor(bounds[0]/sx)),y=Math.max(0,Math.floor(bounds[1]/sy));
@@ -386,6 +427,12 @@ export async function tiffWindow(file,source,bounds,{factor=1,limit=MAX_PIXELS,p
   const {dem,validity}=level;
   const output=dem?new Float32Array(width*height).fill(NaN):new Uint8ClampedArray(width*height*4);
   const blocks=await draw(file,level,rect,output,progress);
+  if(dem&&band&&(band.scale!==1||band.offset!==0)){
+    for(let k=0;k<output.length;k++)if(Number.isFinite(output[k])){
+      output[k]=output[k]*band.scale+band.offset;
+      check(Number.isFinite(output[k]),"Elevation outside the supported range.");
+    }
+  }
   if(validity){
     file.signal?.throwIfAborted();
     const mask=new Uint8Array(width*height);

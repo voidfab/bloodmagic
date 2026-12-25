@@ -231,6 +231,8 @@ Choose **Export** and **Save project** before closing the tab. Reopen the JSON t
 
 One project can hold 32 levels, 80,000 paths and 120,000 spans. A vector file can be up to 16 MiB and a PDF up to 64 MiB. The project budget allows 75,497,472 pixels across unique underlays, 96 MiB of encoded images and a 128 MiB JSON file. Lower the page resolution for large stacks.
 
+Open two or more dated project exports in [Survey History](history.md#compare-plan-revisions) to see which edges and placements changed. Keep the same project origin, axes and level names across revisions.
+
 ## Shortcuts
 
 | Keys | Action |

@@ -26,6 +26,8 @@ Enable LiDAR area, then Laser returns. The opacity slider blends the returns wit
 
 Choose **Mount St. Helens** to return to the regional map. Switching datasets starts a fresh transect. Saved field points remain available across datasets.
 
+The [Survey History guide](history.md) follows a 960 m section through 27 USGS surveys of the dome. It also covers dated elevation files and orthophotos from your own site.
+
 ## Record field points
 
 Pin a location and open **Field points**, or press P with the map focused. Keep the cursor coordinates or enter a latitude and longitude. For a UTM position, select UTM, enter a zone such as 10N or 56S, then enter easting and northing in metres. The suffix specifies the hemisphere. Go to checks the location before you save it.

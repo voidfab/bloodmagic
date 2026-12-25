@@ -964,6 +964,76 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
     return "Code preview   /   Blood snippet";
   }
 
+  function historySample(stage, {tok}) {
+    const parameters = [["Earlier", 1, 26, 1, "/ 27"], ["Later", 2, 27, 27, "/ 27"], ["Probe", 0, 960, 360, "m"]];
+    stage.innerHTML = `
+      <div class="instrument">
+        <div class="signal-head">
+          <div><div class="channel">USGS &nbsp; / &nbsp; LAVA DOME</div><h2>St. Helens</h2></div>
+          <a class="ghost-btn" data-live href="../web_history_studio/" target="_blank" rel="noopener">Open section ↗</a>
+        </div>
+        <div class="signal-plot"><canvas role="img" aria-label="St. Helens elevation section"></canvas></div>
+        <div class="measurements"><span>10 m / NAVD88</span><span class="meter">Preparing…</span></div>
+        <div class="parameter-bank">
+          ${parameters.map(([label,min,max,value,unit],i) => `
+            <label class="parameter">${label}
+              <span class="reading"><output for="history-${i}">${value}</output> ${unit}</span>
+              <input type="range" id="history-${i}" aria-label="${label}" min="${min}" max="${max}" step="${i===2?10:1}" value="${value}">
+            </label>`).join("")}
+          <div class="transport"><button class="ghost-btn" data-reset>Reset</button></div>
+        </div>
+      </div>`;
+    const canvas=stage.querySelector("canvas"), ctx=canvas.getContext("2d");
+    const meter=stage.querySelector(".meter"), link=stage.querySelector("[data-live]");
+    const inputs=[...stage.querySelectorAll("input")], outputs=stage.querySelectorAll("output");
+    let disposed=false, frames, draw;
+    function paint() {
+      inputs[0].max=inputs[1].valueAsNumber-1;
+      inputs[1].min=inputs[0].valueAsNumber+1;
+      const [ia,ib,east]=inputs.map((el,i)=>{
+        outputs[i].value=el.value;
+        const span=el.max-el.min;
+        el.style.setProperty("--portion", (span ? 100*(el.valueAsNumber-el.min)/span : 0)+"%");
+        return el.valueAsNumber;
+      });
+      const w=canvas.clientWidth,h=canvas.clientHeight;
+      if (!draw || !w || !h) return;
+      const dpr=Math.min(devicePixelRatio||1,3), scale=dpr*Math.min(w/404,h/180);
+      canvas.width=Math.round(w*dpr);
+      canvas.height=Math.round(h*dpr);
+      ctx.setTransform(scale,0,0,scale,canvas.width/2-200*scale,canvas.height/2-87*scale);
+      const delta=draw(ctx,tok,ia-1,ib-1,east/10), a=frames[ia-1], b=frames[ib-1];
+      const min=b.first-a.last, max=b.last-a.first;
+      const duration=min+(max===min?"":"–"+max)+(max===1?" day":" days");
+      meter.textContent=duration+"  /  "+delta;
+      link.href="../web_history_studio/?mode=0&a="+a.date+"&b="+b.date+"&x="+east/2+"&y=264";
+      inputs[0].setAttribute("aria-valuetext",a.date);
+      inputs[1].setAttribute("aria-valuetext",b.date);
+      canvas.setAttribute("aria-label", "Height change "+a.date+" to "+b.date+" at "+east+" metres east. "+meter.textContent);
+    }
+    const observer=new ResizeObserver(paint);
+    observer.observe(canvas);
+    inputs.forEach(el=>el.oninput=paint);
+    stage.querySelector("[data-reset]").onclick=()=>{
+      inputs[0].max=26; inputs[1].min=2;
+      inputs.forEach((el,i)=>el.value=parameters[i][3]);
+      paint();
+    };
+    cleanup=()=>{ disposed=true; observer.disconnect(); };
+    Promise.all([import("../previews.js"),import("../web_history_studio/data/section.js"),import("../web_history_studio/change.js")])
+      .then(async ([mod,{section},time])=>{
+        if (disposed) return;
+        const clock=await time.timeline();
+        try {
+          if (disposed) return;
+          frames=time.chronological(section,clock);
+          draw=mod.historyDrawing;
+          paint();
+        } finally { clock.dispose(); }
+      }).catch(()=>{ meter.textContent="Section unavailable"; });
+    return "Survey section   /   Blood WASM calendar";
+  }
+
   function strataSample(stage, {tok}, open) {
     const parameters = [["Orbit", -65, 65, -34, "°"], ["Elevation", 12, 76, 31, "°"], ["Section", 0, 640, 190, "m"]];
     stage.innerHTML = `
@@ -1034,6 +1104,7 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
 
   function renderer(story) {
     switch (story.name) {
+      case "bm_map_time": return historySample;
       case "bm_strata": return strataSample;
       case "bm_font": case "bm_text_gpu": case "bm_text_shaper": return typography;
       case "bm_wm": case "bm_glass": case "bm_multiwindow": return workspace;

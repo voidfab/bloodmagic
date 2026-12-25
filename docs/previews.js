@@ -1,3 +1,5 @@
+import {section} from "./web_history_studio/data/section.js";
+
 // The playground uses a small schematic. Storybook supplies Blackpine
 // samples and an orthographic frame from the Blood module on demand.
 let sketch;
@@ -47,6 +49,67 @@ export function reliefDrawing(ctx, colors, camera, z, section) {
   for (let j=0; j<=40; j++) line(Math.round(step*j),false);
   line(cut,true);
   ctx.restore();
+}
+
+// A measured cross-section from USGS OFR 2008-1169. Leave gaps in each
+// line where a flight did not cover this part of the dome.
+export function historyDrawing(ctx, colors, a, b, probe) {
+  const {text, muted, border, accent} = colors;
+  const ice = colors.accent2 || "#66bdf2";
+  const x = i => 8 + 4*i, y = z => 143 - .39*(z-2080);
+  function line(l, v, r, w, ink, width=1) {
+    ctx.strokeStyle=ink; ctx.lineWidth=width;
+    ctx.beginPath(); ctx.moveTo(l,v); ctx.lineTo(r,w); ctx.stroke();
+  }
+  function label(str, u, v, ink, align="left", big=false) {
+    ctx.textAlign=align;
+    ctx.font=big?'600 19px "IBM Plex Sans Condensed"':'10px "JetBrains Mono"';
+    ctx.fillStyle=ink; ctx.fillText(str,u,v);
+  }
+  ctx.save();
+  ctx.textBaseline="alphabetic";
+  for (let i=0;i<=96;i+=8) line(x(i),31,x(i),145,border,.7);
+  for (let h=2100;h<=2350;h+=50) line(x(0),y(h),x(96),y(h),border,.7);
+  const first=section[a], last=section[b];
+  ctx.globalAlpha=.24;
+  for (let i=0;i<=96;i++) {
+    const s=first.z[i], t=last.z[i];
+    if (s!=null && t!=null) line(x(i),y(s),x(i),y(t),s>t?ice:accent,2.4);
+  }
+  for (let j=a;j<=b;j++) {
+    ctx.strokeStyle=j===a?ice:j===b?accent:muted;
+    ctx.globalAlpha=j===a||j===b?1:.31;
+    ctx.lineWidth=j===a||j===b?1.65:.7;
+    let gap=true;
+    ctx.beginPath();
+    section[j].z.forEach((h,i)=>{
+      if (h==null) { gap=true; return; }
+      if (gap) ctx.moveTo(x(i),y(h)); else ctx.lineTo(x(i),y(h));
+      gap=false;
+    });
+    ctx.stroke();
+  }
+  const u=x(probe);
+  line(u,28,u,148,text);
+  for (const frame of [first,last]) {
+    const h=frame.z[probe];
+    if (h!=null) {
+      ctx.fillStyle=text;
+      ctx.fillRect(u-2.5,y(h)-2.5,5,5);
+    }
+  }
+  const d=first.z[probe]==null||last.z[probe]==null?null:last.z[probe]-first.z[probe];
+  const value=d==null?"NO PAIR":(d>0?"+":"")+d.toFixed(1)+" m";
+  label("A  "+first.date,8,19,ice);
+  label("B  "+last.date,117,19,accent);
+  label(value,392,20,text,"right",true);
+  line(8,150,392,150,muted);
+  for (let i=0;i<=96;i+=2) line(x(i),150,x(i),i%8?152:155,muted);
+  label("W   /   0 m",8,169,muted);
+  label("USGS   2008–1169",200,169,muted,"center");
+  label("960 m   /   E",392,169,muted,"right");
+  ctx.restore();
+  return value;
 }
 
 // Lightweight gallery diagrams. These use the active playground theme.
@@ -312,6 +375,8 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
   } else if (id === "map_studio" || id === "fluid_sdf") {
     grid();
     contour(id === "map_studio" ? ok : accent2, id === "fluid_sdf");
+  } else if (id === "history_studio") {
+    historyDrawing(ctx,c,0,section.length-1,Math.round(43+29*Math.sin(.46*t)));
   } else if (id === "strata_studio") {
     const yaw = -.57+.15*Math.sin(.42*t);
     const a = Math.cos(yaw), b = Math.sin(yaw);

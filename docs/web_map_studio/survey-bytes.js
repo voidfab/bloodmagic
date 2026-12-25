@@ -10,7 +10,7 @@ export function check(ok,reason){
 }
 
 export class SurveySource{
-  constructor(input,{cache=8*MiB,sample=false}={}){
+  constructor(input,{cache=8*MiB,sample=false,immutable=false}={}){
     const local=input instanceof Blob||input instanceof Uint8Array;
     if(!local){
       const u=new URL(input);
@@ -21,7 +21,7 @@ export class SurveySource{
     }
     // The example has its own range cache. A new index after a Pages
     // deployment must not inherit an older partial browser response.
-    this.reader=new RangeSource(input,null,sample?4*MiB:0,sample?"no-store":"default");
+    this.reader=new RangeSource(input,null,sample?4*MiB:0,sample?"no-store":"default",{immutable});
     this.name=local?input.name||"Local file":new URL(input).pathname.split("/").pop()||"Remote file";
     this.local=local;
     this.limit=cache;

@@ -3,7 +3,7 @@ import {clamp} from "./geometry.js";
 
 // Small shaded locator. Never use a TIFF overview or its colours for the
 // geometry, the physical scale, the section or the exported vector paths.
-function shading({width:w,height:h,values:z}){
+export function shading({width:w,height:h,values:z}){
   const canvas=document.createElement("canvas");
   canvas.width=w;canvas.height=h;
   const ctx=canvas.getContext("2d"),image=ctx.createImageData(w,h);

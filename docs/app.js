@@ -1517,10 +1517,31 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 18 exports · 23.8 KB · 0.59 ms Metal",
     code: `// web_db_engine — zero-import SQL AST + System-R DP + MVCC/SSI + Vectorized Columnar
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "history_studio",
+    cmdId: 77,
+    name: "Survey History",
+    primitive: "bm_map_time + bm_map_topo",
+    wasmSize: "7.4 KB",
+    wasmBytes: "7,606 B",
+    summary: "Dated surveys · Change detection",
+    metrics: [["DEMs", "27"], ["Scenes", "7"]],
+    wgslLines: "Elevation · Imagery · Plans",
+    href: "./web_history_studio/",
+    tagline: "Measure how the St. Helens dome grew, compare a season of satellite scenes or follow a device through construction. Open dated GeoTIFFs or Blueprint projects.",
+    guarantees: "0 WASM imports · 4K plates · GeoTIFF",
+    code: `let before = bm_map_time.Acquisition {
+    year: 2000u32, month: 9u32, day: 0u32
+}
+let after = bm_map_time.Acquisition {
+    year: 2007u32, month: 7u32, day: 5u32
+}
+let days = bm_map_time.elapsed(before, after)`
   }
 ];
 // Keep a selection of interactive instruments near the front.
-const priority = ["nodegraph_studio", "strata_studio", "optics_glass", "timeline_studio"];
+const priority = ["nodegraph_studio", "strata_studio", "history_studio", "optics_glass", "timeline_studio"];
 const rank = sc => priority.includes(sc.id) ? priority.indexOf(sc.id) : priority.length;
 SHOWCASES.sort((a, b) => rank(a) - rank(b));
 

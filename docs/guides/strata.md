@@ -30,6 +30,8 @@ Open [Local terrain](../web_strata_studio/?mode=5) with the **+** control or **O
 
 Open **+** again to reframe, replace or clear the file. Reopening a saved link asks for a file again. The bundled [survey inputs and GeoTIFF formats](./field-survey.md#bring-a-survey) also work in Map Atlas, which can inspect more coordinate systems and imagery.
 
+To compare two or more surveys at the same point, open [Survey History](history.md). Its west–east section follows the probe through every acquisition.
+
 ## Trace an installation
 
 [Open CAM-202](../web_strata_studio/?mode=2&view=flow&tag=CAM-202). Each of 256 simulated placements on the six floors of Cascade 17 contributes one strand to **Flow**. Bands connect drawing levels to equipment groups. Their width follows the number of placements. Select a strand or a mark on the plan. **Locate** opens the floor and **Blueprint** opens the selected tag in [Blueprint Studio](./blueprints.md). The sample link carries only the tag, so local edits stay in their own studio.

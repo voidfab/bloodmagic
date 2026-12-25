@@ -8,22 +8,22 @@ out="$PWD/docs/web_map_studio"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/bm-atlas.XXXXXX")
 trap 'find "$tmp" -depth -delete' EXIT
 mkdir -p "$tmp/web" "$tmp/libs/maps"
-cp -R web/map_atlas_studio web/atlas_galaxy web/atlas_island web/atlas_vector web/atlas_analysis "$tmp/web/"
-cp -R libs/maps/bm_geo libs/maps/bm_map_galaxy libs/maps/bm_map_topo libs/maps/bm_map_vector "$tmp/libs/maps/"
+cp -R web/map_atlas_studio web/atlas_galaxy web/atlas_island web/atlas_vector web/atlas_analysis web/atlas_time "$tmp/web/"
+cp -R libs/maps/bm_geo libs/maps/bm_map_galaxy libs/maps/bm_map_topo libs/maps/bm_map_vector libs/maps/bm_map_time "$tmp/libs/maps/"
 cp web/atlas_modules.lock "$tmp/package.lock"
 cat > "$tmp/workspace.blood" <<'EOF'
 Workspace {
     members: [
-        "libs/maps/bm_geo", "libs/maps/bm_map_galaxy", "libs/maps/bm_map_topo", "libs/maps/bm_map_vector"
-        "web/map_atlas_studio", "web/atlas_galaxy", "web/atlas_island", "web/atlas_vector", "web/atlas_analysis"
+        "libs/maps/bm_geo", "libs/maps/bm_map_galaxy", "libs/maps/bm_map_topo", "libs/maps/bm_map_vector", "libs/maps/bm_map_time"
+        "web/map_atlas_studio", "web/atlas_galaxy", "web/atlas_island", "web/atlas_vector", "web/atlas_analysis", "web/atlas_time"
     ]
 }
 EOF
 cd "$tmp"
-if [ "$#" -eq 0 ]; then set -- map_atlas_studio atlas_galaxy atlas_island atlas_vector atlas_analysis; fi
+if [ "$#" -eq 0 ]; then set -- map_atlas_studio atlas_galaxy atlas_island atlas_vector atlas_analysis atlas_time; fi
 for name do
     case "$name" in
-        map_atlas_studio|atlas_galaxy|atlas_island|atlas_vector|atlas_analysis) ;;
+        map_atlas_studio|atlas_galaxy|atlas_island|atlas_vector|atlas_analysis|atlas_time) ;;
         *) echo "Unknown browser module $name" >&2; exit 1 ;;
     esac
     blood build "$name" --target wasm32-unknown-unknown --emit cdylib --release --opt z -o "$name.wasm"
