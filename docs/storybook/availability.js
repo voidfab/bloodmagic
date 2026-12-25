@@ -116,7 +116,10 @@ const StudioAvailability = (() => {
     bm_subtitle_caption: ["web_film_render", 3, "Karaoke captions"],
     bm_mpeg_ts: ["web_broadcast_show", 1, "MPEG-2 TS"],
     bm_dash_hls: ["web_broadcast_show", 2, "HLS & DASH ABR"],
-    bm_osc_dmx: ["web_broadcast_show", 3, "OSC & DMX512"]
+    bm_osc_dmx: ["web_broadcast_show", 3, "OSC & DMX512"],
+    bm_workflow_fsm: ["web_pipeline_ops", 1, "Saga workflow FSM"],
+    bm_config_toml: ["web_pipeline_ops", 2, "Layered TOML config"],
+    bm_template_ast: ["web_pipeline_ops", 3, "Sandboxed templates"]
   };
 
   // Only describe a platform requirement when the example really needs it.

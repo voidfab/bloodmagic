@@ -113,6 +113,7 @@
     { slug: "web_overlay_studio", title: "Overlay Studio", pkg: "bm_overlay", desc: "Menus, popovers, focus-trapped modals and tooltips." },
     { slug: "web_patch_bay", title: "Patch Bay", pkg: "bm_patchbay", desc: "Modular analog patch-cable routing showcase." },
     { slug: "web_policy_mesh", title: "Policy Mesh Studio", pkg: "bm_policy_eval", desc: "Explicit-deny RBAC/ABAC w/ CIDR, wire-only JWS claims audit (redacted), 4 rate limiters + Vegas AIMD & circuit-breaker mesh." },
+    { slug: "web_pipeline_ops", title: "Pipeline Ops Studio", pkg: "bm_build_dag", desc: "Content-addressed SHA-256 build DAG & critical path, durable LIFO Saga workflow FSM w/ CRC32C replay, layered TOML/.env provenance & sandboxed XSS-safe templates." },
     { slug: "web_prism_canvas", title: "Prism Canvas", pkg: "bm_studio", desc: "Spatial workspace with shared headers, tabs and a live inspector." },
     { slug: "web_probe_graph", title: "Probe & Graph Studio", pkg: "bm_gi_probes", desc: "L2 SH9 GI probes, Barnes-Hut/DAG graph, scoped hotkey router & TLV/CRC32C inspector." },
     { slug: "web_broadcast_show", title: "Broadcast Show Studio", pkg: "bm_mp4_isobmff", desc: "ISO BMFF/CMAF box muxer & seek, 188B MPEG-2 TS PAT/PMT/PES & 33-bit PTS wrap, BOLA+EWMA HLS/DASH ABR & OSC/DMX512/Art-Net/sACN show control." },

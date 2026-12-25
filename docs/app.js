@@ -1203,6 +1203,20 @@ set_mode(2); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.77 ms Metal",
     code: `// web_broadcast_show — zero-import ISOBMFF + MPEG-TS + ABR + OSC/DMX
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "pipeline_ops",
+    cmdId: 55,
+    name: "Pipeline Ops Studio",
+    tag: "BUILD DAG / SAGA FSM / TOML / TEMPLATES",
+    primitive: "bm_build_dag + bm_workflow_fsm + bm_config_toml + bm_template_ast",
+    gpuMs: "0.69 ms",
+    wgslLines: "SHA-256 Build DAG + LIFO Saga FSM + Layered TOML + XSS-Safe Template AST",
+    href: "./web_pipeline_ops/",
+    tagline: "Declarative pipeline & workflow engine: content-addressed SHA-256 Kahn build DAG, durable CRC32C Saga workflow FSM, 3-layer TOML/.env provenance w/ secret redaction & sandboxed template AST.",
+    guarantees: "caps: [] · 0 WASM imports · 22 exports · 0.69 ms Metal",
+    code: `// web_pipeline_ops — zero-import Build DAG + Saga FSM + TOML + Templates
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
