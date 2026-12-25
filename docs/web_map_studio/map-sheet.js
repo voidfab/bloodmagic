@@ -3,6 +3,7 @@ import {address,arc,locationInput} from "./spherical.js";
 import {Camera,TilePool,openArchive,archiveURL,sources} from "./tile-source.js";
 import {searchIndex} from "./walk.js";
 import {startPlan,PlanControls} from "./plan-controls.js";
+import {takePlacement} from "./placement-link.js";
 import {sheet} from "./sheet-panel.js";
 import {Inspector} from "./tile-inspector.js";
 import {coords,drawBase,drawPlan,gridTiles,hitFeature,markPin,scaleBar} from "./sheet-paint.js";
@@ -75,8 +76,25 @@ class MapSheet extends Chart{
   async load(){
     const transfer=this.transfer;
     this.transfer=null;
+    const incoming=this.editor&&takePlacement();
     if(transfer)await this.open(transfer.source,null,transfer);
-    else await this.open(this.initial);
+    else if(incoming){
+      const data=await incoming;
+      try{
+        if(!data)throw Error("The drawing tab did not respond. Import its GeoJSON file.");
+        const {feature,archive}=data;
+        if(archive)await this.open(archive instanceof File?"local":"seattle",archive);
+        else {
+          const response=await fetch(sources.world[1]+"?placement=1",{credentials:"omit"});
+          if(response.status!==200)throw Error("World reference unavailable. Import the plan with a local map.");
+          await this.open("world",await response.blob());
+        }
+        await this.editor.readPlan(feature,true);
+      }catch(e){
+        if(!this.archive)await this.open(this.initial);
+        this.feedback(e.message);
+      }
+    }else await this.open(this.initial);
     if(this.transfer)this.accept(this.transfer);
   }
   accept(t){
@@ -328,7 +346,7 @@ class MapSheet extends Chart{
     return {view:this.id,ready:this.ready,source:this.source,zoom:cam?.zoom,center:cam?.center,style:this.theme,
       tile:cam&&(this.inspector?.target?.key??address(...(this.pin?.pos||cam.center),cam.z)?.key),
       tiles:this.displayed,pending:this.pending,errors:this.errors,pin:this.pin?.pos,tool:this.tool,
-      trace:this.editor?.play.fraction,plan:plan&&{count:plan.items.length,kind:plan.current?.kind,points:plan.current?.points,
+      trace:this.editor?.play.fraction,plan:plan&&{count:plan.items.length,kind:plan.current?.kind,basis:plan.stats?.basis,points:plan.current?.points,
         metres:stats?.metres,area:stats?.area,vertices:stats?.path.length,network:plan.network?.n}};
   }
 }

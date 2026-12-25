@@ -38,7 +38,7 @@ export function contains(ring,[x,y]){
   return odd;
 }
 
-function validateRings(rings){
+export function validateRings(rings){
   const count=rings.reduce((n,r)=>n+r.length,0);
   if(count>2500)throw Error("Simplify this boundary to 2,500 points or fewer.");
   const segments=[];
@@ -68,6 +68,39 @@ function validateRings(rings){
   }
 }
 
+// Small engineering plans are sensitive to the difference between a sphere
+// and the WGS 84 ellipsoid. Every ring must fit on one local tangent plane.
+// Test the 3D chord too, so distant, almost antipodal points cannot qualify.
+function siteMetrics(wasm,points,holes,closed){
+  if(points.length<2||!wasm.atlas_offset)return null;
+  const [lon,lat]=points[0];
+  const q=new Float64Array(wasm.memory.buffer,wasm.survey_output(),3);
+  let metres=0,area=0;
+  const cumulative=[];
+  for(const ring of [points,...holes]){
+    let x0,y0,x,y,a=0;
+    for(let i=0;i<ring.length;i++){
+      const p=ring[i];
+      if(!wasm.atlas_offset(lon,lat,p[0],p[1])||Math.hypot(q[0],q[1],q[2])>5000)return null;
+      if(!i){x0=q[0];y0=q[1];}
+      else{
+        metres+=Math.hypot(q[0]-x,q[1]-y);
+        a+=(x-x0)*(q[1]-y0)-(y-y0)*(q[0]-x0);
+      }
+      x=q[0];y=q[1];
+      if(!closed)cumulative.push(metres);
+    }
+    if(closed){
+      metres+=Math.hypot(x-x0,y-y0);
+      area+=(ring===points?1:-1)*Math.abs(a)*.5;
+    }
+  }
+  if(closed&&!(area>0))throw Error("This boundary has no measurable area.");
+  const result={metres,area:closed?area:null,basis:"WGS 84 tangent plane",path:points,steps:[],legs:[]};
+  if(!closed)result.track={metres,cumulative,positions:points};
+  return result;
+}
+
 export function calculate(wasm,network,shape){
   const {kind,points,holes}=shape;
   if(!points.every(insideProjection))throw Error("Point outside the Web Mercator domain");
@@ -78,6 +111,8 @@ export function calculate(wasm,network,shape){
   if(kind==="line"&&points.length>25000)throw Error("A route supports up to 25,000 vertices.");
   const closed=kind==="area"&&points.length>=3;
   if(closed)validateRings([points,...holes]);
+  const local=siteMetrics(wasm,points,holes,closed);
+  if(local)return local;
   const sum=measure(wasm,points,closed);
   if(!sum)throw Error("No unique shortest arc between these points");
   if(closed){
@@ -88,7 +123,7 @@ export function calculate(wasm,network,shape){
     }
     if(!(sum.area>0))throw Error("This boundary has no measurable area.");
   }
-  return {...sum,path:points,steps:[],legs:[]};
+  return {...sum,basis:points.length>1?"Mean sphere":null,path:points,steps:[],legs:[]};
 }
 
 function ring(pts,ccw){
@@ -105,6 +140,7 @@ export function asFeature(shape,result){
   const geometry=area!=null?{type:"Polygon",coordinates:[ring(points,true),...holes.map(h=>ring(h,false))]}:
     path.length===1?{type:"Point",coordinates:path[0]}:pathGeometry(path);
   const properties={name,kind,metres,area_m2:area};
+  if(result.basis)properties.measurement=result.basis;
   if(kind==="walk"){properties.stops=points;properties.labels=shape.labels;}
   return {type:"Feature",properties,geometry};
 }
@@ -174,7 +210,7 @@ export class Plan{
     if(items.length>128)throw Error("A plan supports up to 128 features.");
     for(const s of items)if(!this.cache.has(s)){
       const result=calculate(this.wasm,this.network,s);
-      if((s.kind==="walk"||s.kind==="line")&&result.path.length>=2)result.track=track(this.wasm,result.path);
+      if(!result.track&&(s.kind==="walk"||s.kind==="line")&&result.path.length>=2)result.track=track(this.wasm,result.path);
       this.cache.set(s,result);
     }
     if(record){

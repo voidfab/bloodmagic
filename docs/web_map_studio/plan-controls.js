@@ -65,19 +65,8 @@ export class PlanControls{
       if(!f)return;
       try{
         if(f.size>4*1024*1024)throw Error("Choose a GeoJSON file up to 4 MiB.");
-        const items=importPlan(JSON.parse(await f.text()),!!plan.network);
-        if(plan!==c.plan)return;
-        const outside=items.some(s=>s.points.some(p=>!c.cam.contains(p)));
-        if(outside){
-          await c.open("world");
-          if(c.source!=="world")return;
-        }
-        const dest=c.plan;
-        if(dest.items.length===1&&!dest.current.points.length)dest.commit(items,0);
-        else dest.add(items);
-        this.changed();this.tool("inspect");
-        if(outside)c.feedback("Opened the worldwide basemap to fit the imported plan.");
-        c.cam.fit(items.flatMap(s=>s.points),Math.min(112,c.cam.w*.24));c.invalidate();
+        const data=JSON.parse(await f.text());
+        if(plan===c.plan)await this.readPlan(data);
       }catch(e){c.feedback(e.message);}
     };
     el.inspectTile.onclick=()=>{
@@ -86,6 +75,24 @@ export class PlanControls{
     };
   }
   get plan(){return this.chart.plan;}
+  async readPlan(data,fresh=false){
+    const c=this.chart,items=importPlan(data,!!c.plan.network);
+    const outside=items.some(s=>s.points.some(p=>!c.cam.contains(p)));
+    if(outside){
+      await c.open("world");
+      if(c.source!=="world")return;
+    }
+    const dest=c.plan;
+    if(fresh)dest.commit(items,0,false);
+    else if(dest.items.length===1&&!dest.current.points.length)dest.commit(items,0);
+    else dest.add(items);
+    this.changed();this.tool("inspect");
+    if(outside)c.feedback("Opened the worldwide basemap to fit the imported plan.");
+    if(fresh&&data.properties?.example_placement)c.feedback("Example placement from Blueprint Studio.");
+    if(fresh&&items.length===1&&items[0].kind==="pin")c.cam.set(items[0].points[0],18);
+    else c.cam.fit(items.flatMap(s=>s.points),Math.min(112,c.cam.w*.24));
+    c.invalidate();
+  }
   tool(mode){
     const c=this.chart;
     c.tool=mode;
@@ -95,7 +102,9 @@ export class PlanControls{
   }
   help(){
     const c=this.chart,kind=c.plan.current?.kind;
-    const note=kind==="walk"?" Walking sketch only. Access and closures may differ.":kind==="line"?" Direct segments.":"";
+    const basis=c.plan.stats?.basis;
+    const note=kind==="walk"?" Walking sketch only. Access and closures may differ.":
+      basis?" "+basis+".":kind==="line"?" Direct segments.":"";
     c.text("help",(!kind?"Add a feature to start.":c.tool==="inspect"?
       "Pick the map to inspect. Choose Draw to extend this feature.":
       "Click to add. Drag a vertex to move it. Shift-click near an edge to insert.")+note);

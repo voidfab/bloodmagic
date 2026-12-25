@@ -186,3 +186,24 @@ test("Distance trace passes through waypoints and follows a short arc across 180
   assert.deepEqual(along(t,t.metres).p,path[2]);
   assert.ok(Math.abs(Math.abs(along(t,first.metres/2).p[0])-180)<1e-6);
 });
+
+test("Local plans use the WGS 84 tangent plane for dimensions, holes and playback",()=>{
+  // At the equator these angles give 24 m east and 40 m north.
+  const x=24/6378137*180/Math.PI,y=40/6335439.32729282*180/Math.PI;
+  const ring=[[0,0],[x,0],[x,y],[0,y]];
+  const hole=ring.map(([u,v])=>[x/4+u/2,y/4+v/2]);
+  const plan=new Plan(geo,null,[item("area","Deck",ring),item("area","Cutout",ring,[hole]),
+    item("line","Path",ring),item("line","Regional",[[0,0],[1,0]]),
+    item("line","Long arc",[[0,0],[179.9999,0]])]);
+  const [deck,cutout,path,region,far]=plan.items.map(s=>plan.result(s));
+  assert.equal(deck.basis,"WGS 84 tangent plane");
+  assert.ok(Math.abs(deck.area-960)<1e-5&&Math.abs(deck.metres-128)<1e-6);
+  assert.ok(Math.abs(cutout.area-720)<1e-5&&Math.abs(cutout.metres-192)<1e-6);
+  assert.equal(path.metres,path.track.metres);
+  assert.ok(Math.abs(path.track.cumulative[2]-64)<1e-6);
+  assert.equal(region.basis,"Mean sphere");
+  assert.ok(far.metres>20000000);
+  assert.equal(plan.geojson("test").features[0].properties.measurement,deck.basis);
+  plan.put([.1,0],"",1,true);assert.equal(plan.stats.basis,"Mean sphere");
+  plan.undo();assert.equal(plan.stats.basis,deck.basis);
+});

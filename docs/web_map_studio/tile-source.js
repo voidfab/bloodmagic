@@ -118,7 +118,7 @@ export class Camera{
 
 let decoder;
 async function vectorModule(){
-  if(!decoder)decoder=fetch("atlas_vector.wasm").then(async r=>{
+  if(!decoder)decoder=fetch(new URL("atlas_vector.wasm",import.meta.url)).then(async r=>{
     if(!r.ok)throw Error("Vector decoder unavailable");
     return (await WebAssembly.instantiate(await r.arrayBuffer(),{})).instance.exports;
   }).catch(e=>{decoder=null;throw e;});
