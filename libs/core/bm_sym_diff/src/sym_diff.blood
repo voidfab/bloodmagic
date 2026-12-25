@@ -1,0 +1,2320 @@
+// SPDX-License-Identifier: MIT
+namespace bm_sym_diff
+
+/// Maximum number of expression AST nodes stored in an `ExprPool`.
+pub const MAX_NODES: u32 = 2048u32
+/// Maximum supported AST nesting depth for parsing, simplification, differentiation, formatting, and evaluation.
+pub const MAX_DEPTH: u32 = 64u32
+/// Maximum number of distinct symbolic variables interned in an `ExprPool`.
+pub const MAX_VARS: u32 = 64u32
+/// Maximum input byte length accepted by `parse_expr`.
+pub const MAX_INPUT_BYTES: u64 = 16384u64
+/// Maximum number of lexer tokens accepted by `parse_expr`.
+pub const MAX_TOKENS: u64 = 4096u64
+/// Maximum fixpoint passes performed by `simplify`.
+pub const MAX_SIMPLIFY_PASSES: u32 = 16u32
+/// Maximum Taylor polynomial expansion order supported by `taylor_series`.
+pub const MAX_TAYLOR_ORDER: u32 = 12u32
+/// Default absolute/relative tolerance used by `verify_derivative`.
+pub const DEFAULT_FD_TOL: f64 = 1.0e-5f64
+/// Canonical schema identifier emitted by `snapshot_json`.
+pub const SNAPSHOT_SCHEMA: str = "bm.sym.diff.v1"
+
+priv const FNV32_OFFSET: u64 = 2166136261u64
+priv const FNV32_PRIME: u64 = 16777619u64
+priv const U32_MASK: u64 = 0xffffffffu64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_LOWER_E: u8 = 101u8
+
+/// Typed error codes returned by parsing, AST construction, simplification, differentiation, and evaluation.
+@derive(Copy, Eq, Show)
+pub enum SymError {
+    /// Input expression string was empty or whitespace-only.
+    EmptyInput,
+    /// Input expression exceeded `MAX_INPUT_BYTES`.
+    InputTooLarge,
+    /// Lexer token count exceeded `MAX_TOKENS`.
+    TokenLimitExceeded,
+    /// Expression failed syntactic validation.
+    SyntaxError,
+    /// Unexpected token encountered during parsing.
+    UnexpectedToken,
+    /// Function call targeted an unsupported function name.
+    UnknownFunction,
+    /// Expression recursion or nesting depth exceeded `MAX_DEPTH`.
+    DepthExceeded,
+    /// Arena capacity `MAX_NODES` was exhausted.
+    NodePoolFull,
+    /// Interned variable count exceeded `MAX_VARS`.
+    VarLimitExceeded,
+    /// Referenced AST node index was out of bounds.
+    InvalidNodeId,
+    /// Referenced variable index was out of bounds.
+    InvalidVarId,
+    /// Variable required during evaluation was not bound in `VarEnv`.
+    UnboundVariable,
+    /// Division by zero occurred during evaluation.
+    DivisionByZero,
+    /// Mathematical domain constraint was violated (`ln(<=0)`, `sqrt(<0)`, invalid power).
+    DomainError,
+    /// Non-finite (`NaN` or `Inf`) value encountered in input, environment, or result.
+    NonFinite,
+    /// Invalid API parameter (such as non-positive step `h`, negative tolerance, or excessive order).
+    InvalidParam,
+}
+
+/// Returns a stable lowercase identifier string for `err`.
+pub fn SymError.as_str(err: SymError) -> str {
+    match err {
+        .EmptyInput => "empty_input",
+        .InputTooLarge => "input_too_large",
+        .TokenLimitExceeded => "token_limit_exceeded",
+        .SyntaxError => "syntax_error",
+        .UnexpectedToken => "unexpected_token",
+        .UnknownFunction => "unknown_function",
+        .DepthExceeded => "depth_exceeded",
+        .NodePoolFull => "node_pool_full",
+        .VarLimitExceeded => "var_limit_exceeded",
+        .InvalidNodeId => "invalid_node_id",
+        .InvalidVarId => "invalid_var_id",
+        .UnboundVariable => "unbound_variable",
+        .DivisionByZero => "division_by_zero",
+        .DomainError => "domain_error",
+        .NonFinite => "non_finite",
+        .InvalidParam => "invalid_param",
+    }
+}
+
+/// Flat arena-indexed symbolic expression AST node.
+@derive(Copy)
+pub enum ExprNode {
+    /// Finite floating-point constant.
+    Const(f64),
+    /// Interned variable identifier index.
+    Var(u32),
+    /// Unary arithmetic negation (`-u`).
+    Neg(u32),
+    /// Binary addition (`a + b`).
+    Add(u32, u32),
+    /// Binary subtraction (`a - b`).
+    Sub(u32, u32),
+    /// Binary multiplication (`a * b`).
+    Mul(u32, u32),
+    /// Binary division (`a / b`).
+    Div(u32, u32),
+    /// Exponentiation (`base ^ exp`).
+    Pow(u32, u32),
+    /// Sine function (`sin(u)`).
+    Sin(u32),
+    /// Cosine function (`cos(u)`).
+    Cos(u32),
+    /// Natural exponential function (`exp(u)`).
+    Exp(u32),
+    /// Natural logarithm function (`ln(u)`).
+    Ln(u32),
+    /// Principal square root function (`sqrt(u)`).
+    Sqrt(u32),
+}
+
+/// Arena storing flat symbolic AST nodes and interned variable names.
+pub struct ExprPool {
+    /// Arena of AST nodes indexed by `u32` node id.
+    pub nodes: Vec<ExprNode>,
+    /// Interned variable names indexed by `u32` variable id.
+    pub var_names: Vec<str>,
+}
+
+/// Single variable-to-value binding for numeric expression evaluation.
+@derive(Copy)
+pub struct VarBinding {
+    /// Interned variable id.
+    pub var_id: u32,
+    /// Finite numeric value bound to `var_id`.
+    pub value: f64,
+}
+
+/// Numeric evaluation environment mapping variable ids to finite `f64` values.
+pub struct VarEnv {
+    /// Ordered list of variable bindings.
+    pub bindings: Vec<VarBinding>,
+}
+
+/// Result of comparing a symbolic derivative against an independent central finite difference.
+@derive(Copy)
+pub struct DerivCheck {
+    /// Symbolic derivative evaluated at the target point.
+    pub symbolic: f64,
+    /// Central finite-difference approximation `(f(x+h) - f(x-h)) / (2*h)`.
+    pub numeric: f64,
+    /// Absolute difference `|symbolic - numeric|`.
+    pub abs_err: f64,
+    /// Relative difference `abs_err / max(1.0, |symbolic|)`.
+    pub rel_err: f64,
+    /// `true` when `abs_err <= tol * max(1.0, |symbolic|)`.
+    pub passed: bool,
+}
+
+// ===========================================================================
+// Low-Level Helpers (F64, Strings, JSON, FNV-1a)
+// ===========================================================================
+
+priv fn normalize_zero(v: f64) -> f64 {
+    if v == 0.0f64 { 0.0f64 } else { v }
+}
+
+priv fn is_exact_int(v: f64) -> bool {
+    if !std.f64.is_finite(v) {
+        return false
+    }
+    let ax = std.f64.abs(v)
+    if ax > 4503599627370496.0f64 {
+        return false
+    }
+    std.f64.floor(v) == v
+}
+
+priv fn eval_pow_safe(base: f64, exp: f64) -> Result<f64, SymError> {
+    if !std.f64.is_finite(base) || !std.f64.is_finite(exp) {
+        return .Err(.NonFinite)
+    }
+    if exp == 0.0f64 {
+        return .Ok(1.0f64)
+    }
+    if base == 0.0f64 {
+        if exp < 0.0f64 {
+            return .Err(.DomainError)
+        }
+        return .Ok(0.0f64)
+    }
+    if base < 0.0f64 {
+        if !is_exact_int(exp) {
+            return .Err(.DomainError)
+        }
+        let mag = std.f64.pow(0.0f64 - base, exp)
+        if !std.f64.is_finite(mag) {
+            return .Err(.NonFinite)
+        }
+        let ei = exp.to_i64()
+        let odd = (ei % 2i64) != 0i64
+        let out = if odd { 0.0f64 - mag } else { mag }
+        return .Ok(normalize_zero(out))
+    }
+    let out = std.f64.pow(base, exp)
+    if !std.f64.is_finite(out) {
+        return .Err(.NonFinite)
+    }
+    .Ok(normalize_zero(out))
+}
+
+priv fn bytes_to_str_safe(out: std.bytes.Bytes) -> str {
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn fnv32_mix_u64(h: u64, v: u64) -> u64 {
+    let cur = h
+    for i in 0u64..8u64 {
+        let b = (v >> (i * 8u64)) & 0xffu64
+        cur = ((cur ^ b) * FNV32_PRIME) & U32_MASK
+    }
+    cur
+}
+
+priv fn fnv32_mix_str(h: u64, s: str) -> u64 {
+    let cur = h
+    for i in 0u64..s.len() {
+        cur = ((cur ^ s.byte(i).to_u64()) * FNV32_PRIME) & U32_MASK
+    }
+    ((cur ^ 0xffu64) * FNV32_PRIME) & U32_MASK
+}
+
+priv fn hex_digit_lower(nib: u8) -> u8 {
+    if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+}
+
+priv fn push_u32_hex(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("0x")
+    let masked = v & U32_MASK
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 4u64
+        let nib = ((masked >> shift) & 15u64).to_u8()
+        out.push_byte(hex_digit_lower(nib))
+    }
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(B_MINUS)
+        let mag = (0i64 - v).to_u64()
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_frac_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let last_nonzero = 0u64
+    let tmp = frac
+    for idx in 0u64..places {
+        if (tmp % 10u64) != 0u64 {
+            last_nonzero = places - idx
+            break
+        }
+        tmp /= 10u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+}
+
+priv fn push_f64_precise(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let v = normalize_zero(val)
+    let ax = std.f64.abs(v)
+    if ax == 0.0f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if v < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    if ax < 1.0e15f64 && std.f64.floor(ax) == ax {
+        out.push_u64(ax.to_u64())
+        return
+    }
+    if ax >= 1.0e12f64 || ax < 1.0e-6f64 {
+        let exp = 0i64
+        let mant = ax
+        while mant >= 10.0f64 && exp < 310i64 {
+            mant /= 10.0f64
+            exp += 1i64
+        }
+        while mant < 1.0f64 && exp > -325i64 {
+            mant *= 10.0f64
+            exp -= 1i64
+        }
+        let whole_f = std.f64.floor(mant)
+        let whole = whole_f.to_u64()
+        let frac = std.f64.round((mant - whole_f) * 1.0e12f64).to_u64()
+        if frac >= 1000000000000u64 {
+            frac -= 1000000000000u64
+            whole += 1u64
+        }
+        if whole >= 10u64 {
+            whole = 1u64
+            frac = 0u64
+            exp += 1i64
+        }
+        out.push_u64(whole)
+        push_frac_digits(mut out, frac, 12u64)
+        out.push_byte(B_LOWER_E)
+        push_i64_dec(mut out, exp)
+        return
+    }
+    let whole_f = std.f64.floor(ax)
+    let whole = whole_f.to_u64()
+    let frac = std.f64.round((ax - whole_f) * 1.0e12f64).to_u64()
+    if frac >= 1000000000000u64 {
+        frac -= 1000000000000u64
+        whole += 1u64
+    }
+    out.push_u64(whole)
+    push_frac_digits(mut out, frac, 12u64)
+}
+
+priv fn f64_to_canonical_str(val: f64) -> str {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    push_f64_precise(mut out, val)
+    bytes_to_str_safe(out)
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_str("\"")
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_str("\"")
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_valid_ident(name: str) -> bool {
+    if name.len() == 0u64 {
+        return false
+    }
+    if !is_ascii_alpha(name.byte(0u64)) {
+        return false
+    }
+    for i in 1u64..name.len() {
+        if !is_ascii_alnum(name.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+// ===========================================================================
+// VarEnv Methods
+// ===========================================================================
+
+/// Creates an empty variable evaluation environment.
+pub fn VarEnv.new() -> VarEnv {
+    VarEnv { bindings: [] }
+}
+
+/// Builds a `VarEnv` binding variable ids `0..vals.len()` to `vals`.
+pub fn VarEnv.from_values(vals: [f64]) -> Result<VarEnv, SymError> {
+    if vals.len() > MAX_VARS.to_u64() {
+        return .Err(.VarLimitExceeded)
+    }
+    let env = VarEnv.new()
+    for i in 0u64..vals.len() {
+        env.set(i.to_u32(), vals[i])?
+    }
+    .Ok(env)
+}
+
+/// Sets `var_id` to finite numeric `value`, replacing any existing binding for `var_id`.
+pub fn VarEnv.set(mut env: VarEnv, var_id: u32, value: f64) -> Result<(), SymError> {
+    if !std.f64.is_finite(value) {
+        return .Err(.NonFinite)
+    }
+    let clean = normalize_zero(value)
+    for i in 0u64..env.bindings.len() {
+        if env.bindings[i].var_id == var_id {
+            env.bindings[i] = VarBinding { var_id: var_id, value: clean }
+            return .Ok(())
+        }
+    }
+    if env.bindings.len() >= MAX_VARS.to_u64() {
+        return .Err(.VarLimitExceeded)
+    }
+    env.bindings.push(VarBinding { var_id: var_id, value: clean })
+    .Ok(())
+}
+
+/// Looks up the numeric value bound to `var_id`.
+pub fn VarEnv.get(env: VarEnv, var_id: u32) -> Result<f64, SymError> {
+    for i in 0u64..env.bindings.len() {
+        if env.bindings[i].var_id == var_id {
+            let v = env.bindings[i].value
+            if !std.f64.is_finite(v) {
+                return .Err(.NonFinite)
+            }
+            return .Ok(v)
+        }
+    }
+    .Err(.UnboundVariable)
+}
+
+/// Returns a deep copy of `env`.
+pub fn VarEnv.duplicate(env: VarEnv) -> VarEnv {
+    let out: Vec<VarBinding> = Vec.with_capacity(env.bindings.len())
+    for i in 0u64..env.bindings.len() {
+        out.push(env.bindings[i])
+    }
+    VarEnv { bindings: move out }
+}
+
+// ===========================================================================
+// ExprPool Arena Methods
+// ===========================================================================
+
+/// Creates an empty symbolic expression arena.
+pub fn ExprPool.new() -> ExprPool {
+    ExprPool {
+        nodes: [],
+        var_names: [],
+    }
+}
+
+/// Returns the number of AST nodes currently stored in `pool`.
+pub fn ExprPool.node_count(pool: ExprPool) -> u32 {
+    pool.nodes.len().to_u32()
+}
+
+/// Returns the number of interned variables in `pool`.
+pub fn ExprPool.var_count(pool: ExprPool) -> u32 {
+    pool.var_names.len().to_u32()
+}
+
+/// Interns variable `name` in `pool`, returning its deterministic `u32` variable id.
+pub fn ExprPool.intern_var(mut pool: ExprPool, name: str) -> Result<u32, SymError> {
+    if !is_valid_ident(name) {
+        return .Err(.SyntaxError)
+    }
+    for i in 0u64..pool.var_names.len() {
+        if pool.var_names[i] == name {
+            return .Ok(i.to_u32())
+        }
+    }
+    if pool.var_names.len() >= MAX_VARS.to_u64() {
+        return .Err(.VarLimitExceeded)
+    }
+    let id = pool.var_names.len().to_u32()
+    pool.var_names.push(name.clone())
+    .Ok(id)
+}
+
+/// Looks up the interned id of variable `name`.
+pub fn ExprPool.var_id(pool: ExprPool, name: str) -> Result<u32, SymError> {
+    for i in 0u64..pool.var_names.len() {
+        if pool.var_names[i] == name {
+            return .Ok(i.to_u32())
+        }
+    }
+    .Err(.InvalidVarId)
+}
+
+/// Returns the interned variable name for `var_id`.
+pub fn ExprPool.var_name(pool: ExprPool, var_id: u32) -> Result<str, SymError> {
+    if var_id.to_u64() >= pool.var_names.len() {
+        return .Err(.InvalidVarId)
+    }
+    .Ok(pool.var_names[var_id.to_u64()].clone())
+}
+
+priv fn validate_node_id(pool: ExprPool, id: u32) -> Result<(), SymError> {
+    if id.to_u64() >= pool.nodes.len() {
+        return .Err(.InvalidNodeId)
+    }
+    .Ok(())
+}
+
+/// Fetches the `ExprNode` at arena index `id`.
+pub fn ExprPool.get_node(pool: ExprPool, id: u32) -> Result<ExprNode, SymError> {
+    validate_node_id(pool, id)?
+    .Ok(pool.nodes[id.to_u64()])
+}
+
+/// Validates and appends `node` to `pool`, enforcing `MAX_NODES` and finite constants.
+pub fn ExprPool.push_node(mut pool: ExprPool, node: ExprNode) -> Result<u32, SymError> {
+    if pool.nodes.len() >= MAX_NODES.to_u64() {
+        return .Err(.NodePoolFull)
+    }
+    let clean: ExprNode = match node {
+        .Const(c) => {
+            if !std.f64.is_finite(c) {
+                return .Err(.NonFinite)
+            }
+            .Const(normalize_zero(c))
+        },
+        .Var(v) => {
+            if v.to_u64() >= pool.var_names.len() {
+                return .Err(.InvalidVarId)
+            }
+            .Var(v)
+        },
+        .Neg(u) => { validate_node_id(pool, u)?; .Neg(u) },
+        .Add(a, b) => { validate_node_id(pool, a)?; validate_node_id(pool, b)?; .Add(a, b) },
+        .Sub(a, b) => { validate_node_id(pool, a)?; validate_node_id(pool, b)?; .Sub(a, b) },
+        .Mul(a, b) => { validate_node_id(pool, a)?; validate_node_id(pool, b)?; .Mul(a, b) },
+        .Div(a, b) => { validate_node_id(pool, a)?; validate_node_id(pool, b)?; .Div(a, b) },
+        .Pow(a, b) => { validate_node_id(pool, a)?; validate_node_id(pool, b)?; .Pow(a, b) },
+        .Sin(u) => { validate_node_id(pool, u)?; .Sin(u) },
+        .Cos(u) => { validate_node_id(pool, u)?; .Cos(u) },
+        .Exp(u) => { validate_node_id(pool, u)?; .Exp(u) },
+        .Ln(u) => { validate_node_id(pool, u)?; .Ln(u) },
+        .Sqrt(u) => { validate_node_id(pool, u)?; .Sqrt(u) },
+    }
+    let id = pool.nodes.len().to_u32()
+    pool.nodes.push(clean)
+    .Ok(id)
+}
+
+/// Allocates a `Const` node in `pool`.
+pub fn ExprPool.mk_const(mut pool: ExprPool, value: f64) -> Result<u32, SymError> {
+    pool.push_node(.Const(value))
+}
+
+/// Allocates a `Var` node in `pool` for an already interned `var_id`.
+pub fn ExprPool.mk_var(mut pool: ExprPool, var_id: u32) -> Result<u32, SymError> {
+    pool.push_node(.Var(var_id))
+}
+
+/// Allocates a `Neg` node in `pool`.
+pub fn ExprPool.mk_neg(mut pool: ExprPool, u: u32) -> Result<u32, SymError> {
+    pool.push_node(.Neg(u))
+}
+
+/// Allocates an `Add` node in `pool`.
+pub fn ExprPool.mk_add(mut pool: ExprPool, a: u32, b: u32) -> Result<u32, SymError> {
+    pool.push_node(.Add(a, b))
+}
+
+/// Allocates a `Sub` node in `pool`.
+pub fn ExprPool.mk_sub(mut pool: ExprPool, a: u32, b: u32) -> Result<u32, SymError> {
+    pool.push_node(.Sub(a, b))
+}
+
+/// Allocates a `Mul` node in `pool`.
+pub fn ExprPool.mk_mul(mut pool: ExprPool, a: u32, b: u32) -> Result<u32, SymError> {
+    pool.push_node(.Mul(a, b))
+}
+
+/// Allocates a `Div` node in `pool`.
+pub fn ExprPool.mk_div(mut pool: ExprPool, a: u32, b: u32) -> Result<u32, SymError> {
+    pool.push_node(.Div(a, b))
+}
+
+/// Allocates a `Pow` node in `pool`.
+pub fn ExprPool.mk_pow(mut pool: ExprPool, a: u32, b: u32) -> Result<u32, SymError> {
+    pool.push_node(.Pow(a, b))
+}
+
+/// Allocates a `Sin` node in `pool`.
+pub fn ExprPool.mk_sin(mut pool: ExprPool, u: u32) -> Result<u32, SymError> {
+    pool.push_node(.Sin(u))
+}
+
+/// Allocates a `Cos` node in `pool`.
+pub fn ExprPool.mk_cos(mut pool: ExprPool, u: u32) -> Result<u32, SymError> {
+    pool.push_node(.Cos(u))
+}
+
+/// Allocates an `Exp` node in `pool`.
+pub fn ExprPool.mk_exp(mut pool: ExprPool, u: u32) -> Result<u32, SymError> {
+    pool.push_node(.Exp(u))
+}
+
+/// Allocates an `Ln` node in `pool`.
+pub fn ExprPool.mk_ln(mut pool: ExprPool, u: u32) -> Result<u32, SymError> {
+    pool.push_node(.Ln(u))
+}
+
+/// Allocates a `Sqrt` node in `pool`.
+pub fn ExprPool.mk_sqrt(mut pool: ExprPool, u: u32) -> Result<u32, SymError> {
+    pool.push_node(.Sqrt(u))
+}
+
+priv fn expr_depth_inner(pool: ExprPool, id: u32, depth: u32) -> Result<u32, SymError> {
+    if depth > MAX_DEPTH {
+        return .Err(.DepthExceeded)
+    }
+    let node = pool.get_node(id)?
+    match node {
+        .Const(_) => .Ok(1u32),
+        .Var(_) => .Ok(1u32),
+        .Neg(u) => .Ok(1u32 + expr_depth_inner(pool, u, depth + 1u32)?),
+        .Sin(u) => .Ok(1u32 + expr_depth_inner(pool, u, depth + 1u32)?),
+        .Cos(u) => .Ok(1u32 + expr_depth_inner(pool, u, depth + 1u32)?),
+        .Exp(u) => .Ok(1u32 + expr_depth_inner(pool, u, depth + 1u32)?),
+        .Ln(u) => .Ok(1u32 + expr_depth_inner(pool, u, depth + 1u32)?),
+        .Sqrt(u) => .Ok(1u32 + expr_depth_inner(pool, u, depth + 1u32)?),
+        .Add(a, b) => {
+            let da = expr_depth_inner(pool, a, depth + 1u32)?
+            let db = expr_depth_inner(pool, b, depth + 1u32)?
+            .Ok(1u32 + if da > db { da } else { db })
+        },
+        .Sub(a, b) => {
+            let da = expr_depth_inner(pool, a, depth + 1u32)?
+            let db = expr_depth_inner(pool, b, depth + 1u32)?
+            .Ok(1u32 + if da > db { da } else { db })
+        },
+        .Mul(a, b) => {
+            let da = expr_depth_inner(pool, a, depth + 1u32)?
+            let db = expr_depth_inner(pool, b, depth + 1u32)?
+            .Ok(1u32 + if da > db { da } else { db })
+        },
+        .Div(a, b) => {
+            let da = expr_depth_inner(pool, a, depth + 1u32)?
+            let db = expr_depth_inner(pool, b, depth + 1u32)?
+            .Ok(1u32 + if da > db { da } else { db })
+        },
+        .Pow(a, b) => {
+            let da = expr_depth_inner(pool, a, depth + 1u32)?
+            let db = expr_depth_inner(pool, b, depth + 1u32)?
+            .Ok(1u32 + if da > db { da } else { db })
+        },
+    }
+}
+
+/// Computes the AST nesting depth of `id`, failing closed if `MAX_DEPTH` is exceeded.
+pub fn ExprPool.depth(pool: ExprPool, id: u32) -> Result<u32, SymError> {
+    let d = expr_depth_inner(pool, id, 0u32)?
+    if d > MAX_DEPTH {
+        return .Err(.DepthExceeded)
+    }
+    .Ok(d)
+}
+
+priv fn expr_eq_inner(pool: ExprPool, a: u32, b: u32, depth: u32) -> bool {
+    if a == b {
+        return true
+    }
+    if depth > MAX_DEPTH {
+        return false
+    }
+    if a.to_u64() >= pool.nodes.len() || b.to_u64() >= pool.nodes.len() {
+        return false
+    }
+    let na = pool.nodes[a.to_u64()]
+    let nb = pool.nodes[b.to_u64()]
+    match na {
+        .Const(va) => match nb { .Const(vb) => va == vb, _ => false },
+        .Var(va) => match nb { .Var(vb) => va == vb, _ => false },
+        .Neg(ua) => match nb { .Neg(ub) => expr_eq_inner(pool, ua, ub, depth + 1u32), _ => false },
+        .Sin(ua) => match nb { .Sin(ub) => expr_eq_inner(pool, ua, ub, depth + 1u32), _ => false },
+        .Cos(ua) => match nb { .Cos(ub) => expr_eq_inner(pool, ua, ub, depth + 1u32), _ => false },
+        .Exp(ua) => match nb { .Exp(ub) => expr_eq_inner(pool, ua, ub, depth + 1u32), _ => false },
+        .Ln(ua) => match nb { .Ln(ub) => expr_eq_inner(pool, ua, ub, depth + 1u32), _ => false },
+        .Sqrt(ua) => match nb { .Sqrt(ub) => expr_eq_inner(pool, ua, ub, depth + 1u32), _ => false },
+        .Add(al, ar) => match nb {
+            .Add(bl, br) => expr_eq_inner(pool, al, bl, depth + 1u32) && expr_eq_inner(pool, ar, br, depth + 1u32),
+            _ => false,
+        },
+        .Sub(al, ar) => match nb {
+            .Sub(bl, br) => expr_eq_inner(pool, al, bl, depth + 1u32) && expr_eq_inner(pool, ar, br, depth + 1u32),
+            _ => false,
+        },
+        .Mul(al, ar) => match nb {
+            .Mul(bl, br) => expr_eq_inner(pool, al, bl, depth + 1u32) && expr_eq_inner(pool, ar, br, depth + 1u32),
+            _ => false,
+        },
+        .Div(al, ar) => match nb {
+            .Div(bl, br) => expr_eq_inner(pool, al, bl, depth + 1u32) && expr_eq_inner(pool, ar, br, depth + 1u32),
+            _ => false,
+        },
+        .Pow(al, ar) => match nb {
+            .Pow(bl, br) => expr_eq_inner(pool, al, bl, depth + 1u32) && expr_eq_inner(pool, ar, br, depth + 1u32),
+            _ => false,
+        },
+    }
+}
+
+/// Checks structural equality of two AST expressions in `pool`.
+pub fn ExprPool.expr_eq(pool: ExprPool, a: u32, b: u32) -> bool {
+    expr_eq_inner(pool, a, b, 0u32)
+}
+
+priv fn depends_on_inner(pool: ExprPool, id: u32, var_id: u32, depth: u32) -> Result<bool, SymError> {
+    if depth > MAX_DEPTH {
+        return .Err(.DepthExceeded)
+    }
+    let node = pool.get_node(id)?
+    match node {
+        .Const(_) => .Ok(false),
+        .Var(v) => .Ok(v == var_id),
+        .Neg(u) => depends_on_inner(pool, u, var_id, depth + 1u32),
+        .Sin(u) => depends_on_inner(pool, u, var_id, depth + 1u32),
+        .Cos(u) => depends_on_inner(pool, u, var_id, depth + 1u32),
+        .Exp(u) => depends_on_inner(pool, u, var_id, depth + 1u32),
+        .Ln(u) => depends_on_inner(pool, u, var_id, depth + 1u32),
+        .Sqrt(u) => depends_on_inner(pool, u, var_id, depth + 1u32),
+        .Add(a, b) => .Ok(depends_on_inner(pool, a, var_id, depth + 1u32)? || depends_on_inner(pool, b, var_id, depth + 1u32)?),
+        .Sub(a, b) => .Ok(depends_on_inner(pool, a, var_id, depth + 1u32)? || depends_on_inner(pool, b, var_id, depth + 1u32)?),
+        .Mul(a, b) => .Ok(depends_on_inner(pool, a, var_id, depth + 1u32)? || depends_on_inner(pool, b, var_id, depth + 1u32)?),
+        .Div(a, b) => .Ok(depends_on_inner(pool, a, var_id, depth + 1u32)? || depends_on_inner(pool, b, var_id, depth + 1u32)?),
+        .Pow(a, b) => .Ok(depends_on_inner(pool, a, var_id, depth + 1u32)? || depends_on_inner(pool, b, var_id, depth + 1u32)?),
+    }
+}
+
+/// Returns `true` when `expr_id` syntactically references `var_id`.
+pub fn depends_on(pool: ExprPool, expr_id: u32, var_id: u32) -> Result<bool, SymError> {
+    if var_id.to_u64() >= pool.var_names.len() {
+        return .Err(.InvalidVarId)
+    }
+    depends_on_inner(pool, expr_id, var_id, 0u32)
+}
+
+// ===========================================================================
+// Infix Expression Lexer & Recursive-Descent Parser
+// ===========================================================================
+
+@derive(Copy, Eq)
+priv enum TokKind {
+    Number,
+    Ident,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Caret,
+    LParen,
+    RParen,
+    Eof,
+}
+
+priv struct Token {
+    kind: TokKind,
+    text: str,
+    num: f64,
+}
+
+priv fn parse_number_token(src: str, start: u64) -> Result<(f64, u64), SymError> {
+    let n = src.len()
+    let i = start
+    let val = 0.0f64
+    let saw_digit = false
+    while i < n && is_ascii_digit(src.byte(i)) {
+        saw_digit = true
+        val = val * 10.0f64 + (src.byte(i) - 48u8).to_f64()
+        i += 1u64
+    }
+    if i < n && src.byte(i) == 46u8 {
+        i += 1u64
+        let scale = 0.1f64
+        while i < n && is_ascii_digit(src.byte(i)) {
+            saw_digit = true
+            val = val + (src.byte(i) - 48u8).to_f64() * scale
+            scale = scale * 0.1f64
+            i += 1u64
+        }
+        if i < n && src.byte(i) == 46u8 {
+            return .Err(.SyntaxError)
+        }
+    }
+    if !saw_digit {
+        return .Err(.SyntaxError)
+    }
+    if i < n && (src.byte(i) == 101u8 || src.byte(i) == 69u8) {
+        i += 1u64
+        let exp_neg = false
+        if i < n && src.byte(i) == 45u8 {
+            exp_neg = true
+            i += 1u64
+        } else if i < n && src.byte(i) == 43u8 {
+            i += 1u64
+        }
+        let exp_val = 0i64
+        let saw_exp = false
+        while i < n && is_ascii_digit(src.byte(i)) {
+            saw_exp = true
+            if exp_val < 400i64 {
+                exp_val = exp_val * 10i64 + (src.byte(i) - 48u8).to_i64()
+            }
+            i += 1u64
+        }
+        if !saw_exp {
+            return .Err(.SyntaxError)
+        }
+        let p = 1.0f64
+        let k = 0i64
+        while k < exp_val {
+            p = p * 10.0f64
+            k += 1i64
+        }
+        if exp_neg {
+            val = val / p
+        } else {
+            val = val * p
+        }
+    }
+    if !std.f64.is_finite(val) {
+        return .Err(.NonFinite)
+    }
+    .Ok((normalize_zero(val), i))
+}
+
+priv fn tokenize_expr(src: str) -> Result<Vec<Token>, SymError> {
+    if src.len() > MAX_INPUT_BYTES {
+        return .Err(.InputTooLarge)
+    }
+    let tokens: Vec<Token> = []
+    let n = src.len()
+    let i = 0u64
+    while i < n {
+        let b = src.byte(i)
+        if is_ascii_ws(b) {
+            i += 1u64
+            continue
+        }
+        if tokens.len() >= MAX_TOKENS {
+            return .Err(.TokenLimitExceeded)
+        }
+        if is_ascii_digit(b) || b == 46u8 {
+            let (val, next_i) = parse_number_token(src, i)?
+            tokens.push(Token { kind: .Number, text: "", num: val })
+            i = next_i
+            continue
+        }
+        if is_ascii_alpha(b) {
+            let buf = std.bytes.Bytes.with_capacity(16u64)
+            while i < n && is_ascii_alnum(src.byte(i)) {
+                buf.push_byte(src.byte(i))
+                i += 1u64
+            }
+            tokens.push(Token { kind: .Ident, text: bytes_to_str_safe(buf), num: 0.0f64 })
+            continue
+        }
+        if b == 43u8 {
+            tokens.push(Token { kind: .Plus, text: "+", num: 0.0f64 })
+        } else if b == 45u8 {
+            tokens.push(Token { kind: .Minus, text: "-", num: 0.0f64 })
+        } else if b == 42u8 {
+            tokens.push(Token { kind: .Star, text: "*", num: 0.0f64 })
+        } else if b == 47u8 {
+            tokens.push(Token { kind: .Slash, text: "/", num: 0.0f64 })
+        } else if b == 94u8 {
+            tokens.push(Token { kind: .Caret, text: "^", num: 0.0f64 })
+        } else if b == 40u8 {
+            tokens.push(Token { kind: .LParen, text: "(", num: 0.0f64 })
+        } else if b == 41u8 {
+            tokens.push(Token { kind: .RParen, text: ")", num: 0.0f64 })
+        } else {
+            return .Err(.SyntaxError)
+        }
+        i += 1u64
+    }
+    if tokens.len() == 0u64 {
+        return .Err(.EmptyInput)
+    }
+    tokens.push(Token { kind: .Eof, text: "", num: 0.0f64 })
+    .Ok(tokens)
+}
+
+priv struct Parser {
+    tokens: Vec<Token>,
+    pos: u64,
+}
+
+priv fn Parser.peek_kind(p: Parser) -> TokKind {
+    if p.pos >= p.tokens.len() {
+        return .Eof
+    }
+    p.tokens[p.pos].kind
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token {
+    let tok = p.tokens[p.pos]
+    let out = Token { kind: tok.kind, text: tok.text.clone(), num: tok.num }
+    if p.pos + 1u64 < p.tokens.len() {
+        p.pos += 1u64
+    }
+    out
+}
+
+priv fn parse_add(mut p: Parser, mut pool: ExprPool, depth: u32) -> Result<u32, SymError> {
+    if depth > MAX_DEPTH {
+        return .Err(.DepthExceeded)
+    }
+    let lhs = parse_mul(mut p, mut pool, depth)?
+    while p.peek_kind() == .Plus || p.peek_kind() == .Minus {
+        let op = p.advance().kind
+        let rhs = parse_mul(mut p, mut pool, depth + 1u32)?
+        if op == .Plus {
+            lhs = pool.mk_add(lhs, rhs)?
+        } else {
+            lhs = pool.mk_sub(lhs, rhs)?
+        }
+    }
+    .Ok(lhs)
+}
+
+priv fn parse_mul(mut p: Parser, mut pool: ExprPool, depth: u32) -> Result<u32, SymError> {
+    if depth > MAX_DEPTH {
+        return .Err(.DepthExceeded)
+    }
+    let lhs = parse_unary(mut p, mut pool, depth)?
+    while p.peek_kind() == .Star || p.peek_kind() == .Slash {
+        let op = p.advance().kind
+        let rhs = parse_unary(mut p, mut pool, depth + 1u32)?
+        if op == .Star {
+            lhs = pool.mk_mul(lhs, rhs)?
+        } else {
+            lhs = pool.mk_div(lhs, rhs)?
+        }
+    }
+    .Ok(lhs)
+}
+
+priv fn parse_unary(mut p: Parser, mut pool: ExprPool, depth: u32) -> Result<u32, SymError> {
+    if depth > MAX_DEPTH {
+        return .Err(.DepthExceeded)
+    }
+    if p.peek_kind() == .Minus {
+        let _t = p.advance()
+        let inner = parse_unary(mut p, mut pool, depth + 1u32)?
+        return pool.mk_neg(inner)
+    }
+    if p.peek_kind() == .Plus {
+        let _t = p.advance()
+        return parse_unary(mut p, mut pool, depth + 1u32)
+    }
+    parse_pow(mut p, mut pool, depth)
+}
+
+priv fn parse_pow(mut p: Parser, mut pool: ExprPool, depth: u32) -> Result<u32, SymError> {
+    if depth > MAX_DEPTH {
+        return .Err(.DepthExceeded)
+    }
+    let base = parse_primary(mut p, mut pool, depth)?
+    if p.peek_kind() == .Caret {
+        let _t = p.advance()
+        let exp = parse_unary(mut p, mut pool, depth + 1u32)?
+        return pool.mk_pow(base, exp)
+    }
+    .Ok(base)
+}
+
+priv fn parse_primary(mut p: Parser, mut pool: ExprPool, depth: u32) -> Result<u32, SymError> {
+    if depth > MAX_DEPTH {
+        return .Err(.DepthExceeded)
+    }
+    let k = p.peek_kind()
+    if k == .Number {
+        let tok = p.advance()
+        return pool.mk_const(tok.num)
+    }
+    if k == .LParen {
+        let _lp = p.advance()
+        let inner = parse_add(mut p, mut pool, depth + 1u32)?
+        if p.peek_kind() != .RParen {
+            return .Err(.UnexpectedToken)
+        }
+        let _rp = p.advance()
+        return .Ok(inner)
+    }
+    if k == .Ident {
+        let tok = p.advance()
+        if p.peek_kind() == .LParen {
+            let _lp = p.advance()
+            if p.peek_kind() == .RParen {
+                return .Err(.SyntaxError)
+            }
+            let arg = parse_add(mut p, mut pool, depth + 1u32)?
+            if p.peek_kind() != .RParen {
+                return .Err(.UnexpectedToken)
+            }
+            let _rp = p.advance()
+            if tok.text == "sin" {
+                return pool.mk_sin(arg)
+            } else if tok.text == "cos" {
+                return pool.mk_cos(arg)
+            } else if tok.text == "exp" {
+                return pool.mk_exp(arg)
+            } else if tok.text == "ln" {
+                return pool.mk_ln(arg)
+            } else if tok.text == "sqrt" {
+                return pool.mk_sqrt(arg)
+            } else {
+                return .Err(.UnknownFunction)
+            }
+        }
+        let vid = pool.intern_var(tok.text)?
+        return pool.mk_var(vid)
+    }
+    .Err(.UnexpectedToken)
+}
+
+/// Parses an infix mathematical expression into `pool`, returning the root node id.
+///
+/// Precedence (lowest to highest): `+`/`-` < `*`/`/` < unary `-` < `^` (right-associative).
+/// Supports functions `sin`, `cos`, `exp`, `ln`, and `sqrt`, parentheses, and variable identifiers.
+pub fn parse_expr(mut pool: ExprPool, input: str) -> Result<u32, SymError> {
+    let tokens = tokenize_expr(input)?
+    let parser = Parser { tokens: move tokens, pos: 0u64 }
+    let root = parse_add(mut parser, mut pool, 0u32)?
+    if parser.peek_kind() != .Eof {
+        return .Err(.UnexpectedToken)
+    }
+    let _d = pool.depth(root)?
+    .Ok(root)
+}
+
+/// Method alias for `bm_sym_diff.parse_expr`.
+pub fn ExprPool.parse_expr(mut pool: ExprPool, input: str) -> Result<u32, SymError> {
+    bm_sym_diff.parse_expr(mut pool, input)
+}
+
+// ===========================================================================
+// Precedence-Aware Pretty-Printer
+// ===========================================================================
+
+priv fn node_prec(node: ExprNode) -> u32 {
+    match node {
+        .Add(_, _) => 1u32,
+        .Sub(_, _) => 1u32,
+        .Mul(_, _) => 2u32,
+        .Div(_, _) => 2u32,
+        .Neg(_) => 3u32,
+        .Const(c) => if c < 0.0f64 { 3u32 } else { 5u32 },
+        .Pow(_, _) => 4u32,
+        .Var(_) => 5u32,
+        .Sin(_) => 5u32,
+        .Cos(_) => 5u32,
+        .Exp(_) => 5u32,
+        .Ln(_) => 5u32,
+        .Sqrt(_) => 5u32,
+    }
+}
+
+priv fn format_inner(pool: ExprPool, id: u32, depth: u32, mut out: std.bytes.Bytes) -> Result<(), SymError> {
+    if depth > MAX_DEPTH {
+        return .Err(.DepthExceeded)
+    }
+    let node = pool.get_node(id)?
+    match node {
+        .Const(c) => {
+            push_f64_precise(mut out, c)
+            .Ok(())
+        },
+        .Var(v) => {
+            let name = pool.var_name(v)?
+            out.push_str(name)
+            .Ok(())
+        },
+        .Neg(u) => {
+            let un = pool.get_node(u)?
+            let up = node_prec(un)
+            out.push_str("-")
+            if up <= 3u32 {
+                out.push_str("(")
+                format_inner(pool, u, depth + 1u32, mut out)?
+                out.push_str(")")
+            } else {
+                format_inner(pool, u, depth + 1u32, mut out)?
+            }
+            .Ok(())
+        },
+        .Add(a, b) => {
+            let na = pool.get_node(a)?
+            let nb = pool.get_node(b)?
+            if node_prec(na) < 1u32 {
+                out.push_str("(")
+                format_inner(pool, a, depth + 1u32, mut out)?
+                out.push_str(")")
+            } else {
+                format_inner(pool, a, depth + 1u32, mut out)?
+            }
+            out.push_str(" + ")
+            if node_prec(nb) < 1u32 {
+                out.push_str("(")
+                format_inner(pool, b, depth + 1u32, mut out)?
+                out.push_str(")")
+            } else {
+                format_inner(pool, b, depth + 1u32, mut out)?
+            }
+            .Ok(())
+        },
+        .Sub(a, b) => {
+            let na = pool.get_node(a)?
+            let nb = pool.get_node(b)?
+            if node_prec(na) < 1u32 {
+                out.push_str("(")
+                format_inner(pool, a, depth + 1u32, mut out)?
+                out.push_str(")")
+            } else {
+                format_inner(pool, a, depth + 1u32, mut out)?
+            }
+            out.push_str(" - ")
+            if node_prec(nb) <= 1u32 {
+                out.push_str("(")
+                format_inner(pool, b, depth + 1u32, mut out)?
+                out.push_str(")")
+            } else {
+                format_inner(pool, b, depth + 1u32, mut out)?
+            }
+            .Ok(())
+        },
+        .Mul(a, b) => {
+            let na = pool.get_node(a)?
+            let nb = pool.get_node(b)?
+            if node_prec(na) < 2u32 {
+                out.push_str("(")
+                format_inner(pool, a, depth + 1u32, mut out)?
+                out.push_str(")")
+            } else {
+                format_inner(pool, a, depth + 1u32, mut out)?
+            }
+            out.push_str(" * ")
+            if node_prec(nb) < 2u32 {
+                out.push_str("(")
+                format_inner(pool, b, depth + 1u32, mut out)?
+                out.push_str(")")
+            } else {
+                format_inner(pool, b, depth + 1u32, mut out)?
+            }
+            .Ok(())
+        },
+        .Div(a, b) => {
+            let na = pool.get_node(a)?
+            let nb = pool.get_node(b)?
+            if node_prec(na) < 2u32 {
+                out.push_str("(")
+                format_inner(pool, a, depth + 1u32, mut out)?
+                out.push_str(")")
+            } else {
+                format_inner(pool, a, depth + 1u32, mut out)?
+            }
+            out.push_str(" / ")
+            if node_prec(nb) <= 2u32 {
+                out.push_str("(")
+                format_inner(pool, b, depth + 1u32, mut out)?
+                out.push_str(")")
+            } else {
+                format_inner(pool, b, depth + 1u32, mut out)?
+            }
+            .Ok(())
+        },
+        .Pow(a, b) => {
+            let na = pool.get_node(a)?
+            let nb = pool.get_node(b)?
+            if node_prec(na) <= 4u32 {
+                out.push_str("(")
+                format_inner(pool, a, depth + 1u32, mut out)?
+                out.push_str(")")
+            } else {
+                format_inner(pool, a, depth + 1u32, mut out)?
+            }
+            out.push_str("^")
+            if node_prec(nb) < 4u32 {
+                out.push_str("(")
+                format_inner(pool, b, depth + 1u32, mut out)?
+                out.push_str(")")
+            } else {
+                format_inner(pool, b, depth + 1u32, mut out)?
+            }
+            .Ok(())
+        },
+        .Sin(u) => {
+            out.push_str("sin(")
+            format_inner(pool, u, depth + 1u32, mut out)?
+            out.push_str(")")
+            .Ok(())
+        },
+        .Cos(u) => {
+            out.push_str("cos(")
+            format_inner(pool, u, depth + 1u32, mut out)?
+            out.push_str(")")
+            .Ok(())
+        },
+        .Exp(u) => {
+            out.push_str("exp(")
+            format_inner(pool, u, depth + 1u32, mut out)?
+            out.push_str(")")
+            .Ok(())
+        },
+        .Ln(u) => {
+            out.push_str("ln(")
+            format_inner(pool, u, depth + 1u32, mut out)?
+            out.push_str(")")
+            .Ok(())
+        },
+        .Sqrt(u) => {
+            out.push_str("sqrt(")
+            format_inner(pool, u, depth + 1u32, mut out)?
+            out.push_str(")")
+            .Ok(())
+        },
+    }
+}
+
+/// Formats AST node `expr_id` as a canonical infix expression string with minimal parenthesization.
+pub fn format_expr(pool: ExprPool, expr_id: u32) -> Result<str, SymError> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    format_inner(pool, expr_id, 0u32, mut out)?
+    .Ok(bytes_to_str_safe(out))
+}
+
+/// Method alias for `bm_sym_diff.format_expr`.
+pub fn ExprPool.format_expr(pool: ExprPool, expr_id: u32) -> Result<str, SymError> {
+    bm_sym_diff.format_expr(pool, expr_id)
+}
+
+// ===========================================================================
+// Algebraic Simplifier (Bottom-Up Fixpoint)
+// ===========================================================================
+
+priv fn as_const(pool: ExprPool, id: u32) -> (bool, f64) {
+    match pool.nodes[id.to_u64()] {
+        .Const(c) => (true, c),
+        _ => (false, 0.0f64),
+    }
+}
+
+priv fn is_const_zero(pool: ExprPool, id: u32) -> bool {
+    let (ok, v) = as_const(pool, id)
+    ok && v == 0.0f64
+}
+
+priv fn is_const_one(pool: ExprPool, id: u32) -> bool {
+    let (ok, v) = as_const(pool, id)
+    ok && v == 1.0f64
+}
+
+priv fn is_const_neg_one(pool: ExprPool, id: u32) -> bool {
+    let (ok, v) = as_const(pool, id)
+    ok && v == -1.0f64
+}
+
+priv fn split_coeff_term(pool: ExprPool, id: u32) -> (f64, u32) {
+    match pool.nodes[id.to_u64()] {
+        .Mul(l, r) => {
+            let (ok_l, cl) = as_const(pool, l)
+            if ok_l {
+                return (cl, r)
+            }
+            let (ok_r, cr) = as_const(pool, r)
+            if ok_r {
+                return (cr, l)
+            }
+            (1.0f64, id)
+        },
+        .Neg(u) => (-1.0f64, u),
+        _ => (1.0f64, id),
+    }
+}
+
+priv fn split_pow_const(pool: ExprPool, id: u32) -> (u32, f64, bool) {
+    match pool.nodes[id.to_u64()] {
+        .Pow(base, exp) => {
+            let (ok, c) = as_const(pool, exp)
+            if ok {
+                return (base, c, true)
+            }
+            (id, 1.0f64, false)
+        },
+        _ => (id, 1.0f64, false),
+    }
+}
+
+priv fn simplify_neg(mut pool: ExprPool, orig_id: u32, u: u32, orig_u: u32) -> Result<u32, SymError> {
+    let (ok, c) = as_const(pool, u)
+    if ok {
+        return pool.mk_const(normalize_zero(0.0f64 - c))
+    }
+    match pool.nodes[u.to_u64()] {
+        .Neg(inner) => .Ok(inner),
+        .Mul(l, r) => {
+            let (ok_l, cl) = as_const(pool, l)
+            if ok_l {
+                let nc = pool.mk_const(normalize_zero(0.0f64 - cl))?
+                return pool.mk_mul(nc, r)
+            }
+            let (ok_r, cr) = as_const(pool, r)
+            if ok_r {
+                let nc = pool.mk_const(normalize_zero(0.0f64 - cr))?
+                return pool.mk_mul(nc, l)
+            }
+            if u == orig_u { .Ok(orig_id) } else { pool.mk_neg(u) }
+        },
+        .Div(num, den) => {
+            let (ok_n, cn) = as_const(pool, num)
+            if ok_n {
+                let nc = pool.mk_const(normalize_zero(0.0f64 - cn))?
+                return pool.mk_div(nc, den)
+            }
+            if u == orig_u { .Ok(orig_id) } else { pool.mk_neg(u) }
+        },
+        _ => if u == orig_u { .Ok(orig_id) } else { pool.mk_neg(u) },
+    }
+}
+
+priv fn simplify_add(mut pool: ExprPool, orig_id: u32, a: u32, b: u32, orig_a: u32, orig_b: u32) -> Result<u32, SymError> {
+    let (ok_a, ca) = as_const(pool, a)
+    let (ok_b, cb) = as_const(pool, b)
+    if ok_a && ok_b {
+        let s = ca + cb
+        if std.f64.is_finite(s) {
+            return pool.mk_const(s)
+        }
+    }
+    if ok_a && ca == 0.0f64 {
+        return .Ok(b)
+    }
+    if ok_b && cb == 0.0f64 {
+        return .Ok(a)
+    }
+    match pool.nodes[b.to_u64()] {
+        .Neg(v) => return pool.mk_sub(a, v),
+        _ => {},
+    }
+    match pool.nodes[a.to_u64()] {
+        .Neg(u) => return pool.mk_sub(b, u),
+        _ => {},
+    }
+    let (ka, ta) = split_coeff_term(pool, a)
+    let (kb, tb) = split_coeff_term(pool, b)
+    if expr_eq_inner(pool, ta, tb, 0u32) {
+        let sum_k = ka + kb
+        if std.f64.is_finite(sum_k) {
+            if sum_k == 0.0f64 {
+                return pool.mk_const(0.0f64)
+            }
+            if sum_k == 1.0f64 {
+                return .Ok(ta)
+            }
+            if sum_k == -1.0f64 {
+                return pool.mk_neg(ta)
+            }
+            let kc = pool.mk_const(sum_k)?
+            return pool.mk_mul(kc, ta)
+        }
+    }
+    if ok_b {
+        match pool.nodes[a.to_u64()] {
+            .Add(al, ar) => {
+                let (ok_ar, car) = as_const(pool, ar)
+                if ok_ar && std.f64.is_finite(car + cb) {
+                    let cc = pool.mk_const(car + cb)?
+                    return pool.mk_add(al, cc)
+                }
+            },
+            _ => {},
+        }
+    }
+    if a == orig_a && b == orig_b { .Ok(orig_id) } else { pool.mk_add(a, b) }
+}
+
+priv fn simplify_sub(mut pool: ExprPool, orig_id: u32, a: u32, b: u32, orig_a: u32, orig_b: u32) -> Result<u32, SymError> {
+    let (ok_a, ca) = as_const(pool, a)
+    let (ok_b, cb) = as_const(pool, b)
+    if ok_a && ok_b {
+        let d = ca - cb
+        if std.f64.is_finite(d) {
+            return pool.mk_const(d)
+        }
+    }
+    if ok_b && cb == 0.0f64 {
+        return .Ok(a)
+    }
+    if ok_a && ca == 0.0f64 {
+        return pool.mk_neg(b)
+    }
+    match pool.nodes[b.to_u64()] {
+        .Neg(v) => return pool.mk_add(a, v),
+        _ => {},
+    }
+    if expr_eq_inner(pool, a, b, 0u32) {
+        return pool.mk_const(0.0f64)
+    }
+    let (ka, ta) = split_coeff_term(pool, a)
+    let (kb, tb) = split_coeff_term(pool, b)
+    if expr_eq_inner(pool, ta, tb, 0u32) {
+        let diff_k = ka - kb
+        if std.f64.is_finite(diff_k) {
+            if diff_k == 0.0f64 {
+                return pool.mk_const(0.0f64)
+            }
+            if diff_k == 1.0f64 {
+                return .Ok(ta)
+            }
+            if diff_k == -1.0f64 {
+                return pool.mk_neg(ta)
+            }
+            let kc = pool.mk_const(diff_k)?
+            return pool.mk_mul(kc, ta)
+        }
+    }
+    if a == orig_a && b == orig_b { .Ok(orig_id) } else { pool.mk_sub(a, b) }
+}
+
+priv fn simplify_mul(mut pool: ExprPool, orig_id: u32, a: u32, b: u32, orig_a: u32, orig_b: u32) -> Result<u32, SymError> {
+    let (ok_a, ca) = as_const(pool, a)
+    let (ok_b, cb) = as_const(pool, b)
+    if ok_a && ok_b {
+        let p = ca * cb
+        if std.f64.is_finite(p) {
+            return pool.mk_const(p)
+        }
+    }
+    if (ok_a && ca == 0.0f64) || (ok_b && cb == 0.0f64) {
+        return pool.mk_const(0.0f64)
+    }
+    if ok_a && ca == 1.0f64 {
+        return .Ok(b)
+    }
+    if ok_b && cb == 1.0f64 {
+        return .Ok(a)
+    }
+    if ok_a && ca == -1.0f64 {
+        return pool.mk_neg(b)
+    }
+    if ok_b && cb == -1.0f64 {
+        return pool.mk_neg(a)
+    }
+    if !ok_a && ok_b {
+        return pool.mk_mul(b, a)
+    }
+    match pool.nodes[a.to_u64()] {
+        .Neg(ua) => {
+            match pool.nodes[b.to_u64()] {
+                .Neg(ub) => return pool.mk_mul(ua, ub),
+                _ => {
+                    let m = pool.mk_mul(ua, b)?
+                    return pool.mk_neg(m)
+                },
+            }
+        },
+        _ => {},
+    }
+    match pool.nodes[b.to_u64()] {
+        .Neg(ub) => {
+            let m = pool.mk_mul(a, ub)?
+            return pool.mk_neg(m)
+        },
+        _ => {},
+    }
+    if ok_a {
+        match pool.nodes[b.to_u64()] {
+            .Mul(bl, br) => {
+                let (ok_bl, cbl) = as_const(pool, bl)
+                if ok_bl && std.f64.is_finite(ca * cbl) {
+                    let nc = pool.mk_const(ca * cbl)?
+                    return pool.mk_mul(nc, br)
+                }
+            },
+            .Div(bn, bd) => {
+                let (ok_bn, cbn) = as_const(pool, bn)
+                if ok_bn && std.f64.is_finite(ca * cbn) {
+                    let nc = pool.mk_const(ca * cbn)?
+                    return pool.mk_div(nc, bd)
+                }
+            },
+            _ => {},
+        }
+    }
+    if expr_eq_inner(pool, a, b, 0u32) {
+        let two = pool.mk_const(2.0f64)?
+        return pool.mk_pow(a, two)
+    }
+    let (base_a, exp_a, is_pow_a) = split_pow_const(pool, a)
+    let (base_b, exp_b, is_pow_b) = split_pow_const(pool, b)
+    if (is_pow_a || is_pow_b) && expr_eq_inner(pool, base_a, base_b, 0u32) {
+        let sum_e = exp_a + exp_b
+        if std.f64.is_finite(sum_e) {
+            if sum_e == 0.0f64 {
+                return pool.mk_const(1.0f64)
+            }
+            if sum_e == 1.0f64 {
+                return .Ok(base_a)
+            }
+            let ec = pool.mk_const(sum_e)?
+            return pool.mk_pow(base_a, ec)
+        }
+    }
+    match pool.nodes[a.to_u64()] {
+        .Div(an, ad) => {
+            if is_const_one(pool, an) {
+                return pool.mk_div(b, ad)
+            }
+            if expr_eq_inner(pool, ad, b, 0u32) && !is_const_zero(pool, b) {
+                return .Ok(an)
+            }
+        },
+        _ => {},
+    }
+    match pool.nodes[b.to_u64()] {
+        .Div(bn, bd) => {
+            if is_const_one(pool, bn) {
+                return pool.mk_div(a, bd)
+            }
+            if expr_eq_inner(pool, bd, a, 0u32) && !is_const_zero(pool, a) {
+                return .Ok(bn)
+            }
+        },
+        _ => {},
+    }
+    if a == orig_a && b == orig_b { .Ok(orig_id) } else { pool.mk_mul(a, b) }
+}
+
+priv fn simplify_div(mut pool: ExprPool, orig_id: u32, a: u32, b: u32, orig_a: u32, orig_b: u32) -> Result<u32, SymError> {
+    let (ok_a, ca) = as_const(pool, a)
+    let (ok_b, cb) = as_const(pool, b)
+    if ok_b && cb == 0.0f64 {
+        return if a == orig_a && b == orig_b { .Ok(orig_id) } else { pool.mk_div(a, b) }
+    }
+    if ok_a && ok_b {
+        let q = ca / cb
+        if std.f64.is_finite(q) {
+            return pool.mk_const(q)
+        }
+    }
+    if ok_a && ca == 0.0f64 {
+        return pool.mk_const(0.0f64)
+    }
+    if ok_b && cb == 1.0f64 {
+        return .Ok(a)
+    }
+    if ok_b && cb == -1.0f64 {
+        return pool.mk_neg(a)
+    }
+    if expr_eq_inner(pool, a, b, 0u32) {
+        return pool.mk_const(1.0f64)
+    }
+    match pool.nodes[a.to_u64()] {
+        .Neg(ua) => {
+            match pool.nodes[b.to_u64()] {
+                .Neg(ub) => return pool.mk_div(ua, ub),
+                _ => {},
+            }
+        },
+        .Mul(al, ar) => {
+            if expr_eq_inner(pool, ar, b, 0u32) {
+                return .Ok(al)
+            }
+            if expr_eq_inner(pool, al, b, 0u32) {
+                return .Ok(ar)
+            }
+        },
+        _ => {},
+    }
+    let (base_a, exp_a, is_pow_a) = split_pow_const(pool, a)
+    let (base_b, exp_b, is_pow_b) = split_pow_const(pool, b)
+    if (is_pow_a || is_pow_b) && expr_eq_inner(pool, base_a, base_b, 0u32) {
+        let diff_e = exp_a - exp_b
+        if std.f64.is_finite(diff_e) {
+            if diff_e == 0.0f64 {
+                return pool.mk_const(1.0f64)
+            }
+            if diff_e == 1.0f64 {
+                return .Ok(base_a)
+            }
+            if diff_e > 0.0f64 {
+                let ec = pool.mk_const(diff_e)?
+                return pool.mk_pow(base_a, ec)
+            }
+            let one = pool.mk_const(1.0f64)?
+            if diff_e == -1.0f64 {
+                return pool.mk_div(one, base_a)
+            }
+            let pe = pool.mk_const(0.0f64 - diff_e)?
+            let den = pool.mk_pow(base_a, pe)?
+            return pool.mk_div(one, den)
+        }
+    }
+    if a == orig_a && b == orig_b { .Ok(orig_id) } else { pool.mk_div(a, b) }
+}
+
+priv fn simplify_pow(mut pool: ExprPool, orig_id: u32, a: u32, b: u32, orig_a: u32, orig_b: u32) -> Result<u32, SymError> {
+    let (ok_a, ca) = as_const(pool, a)
+    let (ok_b, cb) = as_const(pool, b)
+    if ok_b && cb == 0.0f64 {
+        return pool.mk_const(1.0f64)
+    }
+    if ok_b && cb == 1.0f64 {
+        return .Ok(a)
+    }
+    if ok_a && ca == 1.0f64 {
+        return pool.mk_const(1.0f64)
+    }
+    if ok_a && ok_b {
+        match eval_pow_safe(ca, cb) {
+            .Ok(v) => return pool.mk_const(v),
+            .Err(_) => {},
+        }
+    }
+    if ok_b && is_exact_int(cb) {
+        match pool.nodes[a.to_u64()] {
+            .Pow(inner_base, inner_exp) => {
+                let (ok_ie, cie) = as_const(pool, inner_exp)
+                if ok_ie && std.f64.is_finite(cie * cb) {
+                    let prod = pool.mk_const(cie * cb)?
+                    return pool.mk_pow(inner_base, prod)
+                }
+            },
+            _ => {},
+        }
+    }
+    if a == orig_a && b == orig_b { .Ok(orig_id) } else { pool.mk_pow(a, b) }
+}
+
+priv fn simplify_pass(mut pool: ExprPool, id: u32, depth: u32) -> Result<u32, SymError> {
+    if depth > MAX_DEPTH {
+        return .Err(.DepthExceeded)
+    }
+    let node = pool.get_node(id)?
+    match node {
+        .Const(_) => .Ok(id),
+        .Var(_) => .Ok(id),
+        .Neg(u) => {
+            let su = simplify_pass(mut pool, u, depth + 1u32)?
+            simplify_neg(mut pool, id, su, u)
+        },
+        .Add(a, b) => {
+            let sa = simplify_pass(mut pool, a, depth + 1u32)?
+            let sb = simplify_pass(mut pool, b, depth + 1u32)?
+            simplify_add(mut pool, id, sa, sb, a, b)
+        },
+        .Sub(a, b) => {
+            let sa = simplify_pass(mut pool, a, depth + 1u32)?
+            let sb = simplify_pass(mut pool, b, depth + 1u32)?
+            simplify_sub(mut pool, id, sa, sb, a, b)
+        },
+        .Mul(a, b) => {
+            let sa = simplify_pass(mut pool, a, depth + 1u32)?
+            let sb = simplify_pass(mut pool, b, depth + 1u32)?
+            simplify_mul(mut pool, id, sa, sb, a, b)
+        },
+        .Div(a, b) => {
+            let sa = simplify_pass(mut pool, a, depth + 1u32)?
+            let sb = simplify_pass(mut pool, b, depth + 1u32)?
+            simplify_div(mut pool, id, sa, sb, a, b)
+        },
+        .Pow(a, b) => {
+            let sa = simplify_pass(mut pool, a, depth + 1u32)?
+            let sb = simplify_pass(mut pool, b, depth + 1u32)?
+            simplify_pow(mut pool, id, sa, sb, a, b)
+        },
+        .Sin(u) => {
+            let su = simplify_pass(mut pool, u, depth + 1u32)?
+            let (ok, c) = as_const(pool, su)
+            if ok {
+                let v = std.f64.sin(c)
+                if std.f64.is_finite(v) {
+                    return pool.mk_const(v)
+                }
+            }
+            if su == u { .Ok(id) } else { pool.mk_sin(su) }
+        },
+        .Cos(u) => {
+            let su = simplify_pass(mut pool, u, depth + 1u32)?
+            let (ok, c) = as_const(pool, su)
+            if ok {
+                let v = std.f64.cos(c)
+                if std.f64.is_finite(v) {
+                    return pool.mk_const(v)
+                }
+            }
+            if su == u { .Ok(id) } else { pool.mk_cos(su) }
+        },
+        .Exp(u) => {
+            let su = simplify_pass(mut pool, u, depth + 1u32)?
+            let (ok, c) = as_const(pool, su)
+            if ok {
+                let v = std.f64.exp(c)
+                if std.f64.is_finite(v) {
+                    return pool.mk_const(v)
+                }
+            }
+            match pool.nodes[su.to_u64()] {
+                .Ln(inner) => return .Ok(inner),
+                _ => {},
+            }
+            if su == u { .Ok(id) } else { pool.mk_exp(su) }
+        },
+        .Ln(u) => {
+            let su = simplify_pass(mut pool, u, depth + 1u32)?
+            let (ok, c) = as_const(pool, su)
+            if ok && c > 0.0f64 {
+                let v = std.f64.ln(c)
+                if std.f64.is_finite(v) {
+                    return pool.mk_const(v)
+                }
+            }
+            match pool.nodes[su.to_u64()] {
+                .Exp(inner) => return .Ok(inner),
+                _ => {},
+            }
+            if su == u { .Ok(id) } else { pool.mk_ln(su) }
+        },
+        .Sqrt(u) => {
+            let su = simplify_pass(mut pool, u, depth + 1u32)?
+            let (ok, c) = as_const(pool, su)
+            if ok && c >= 0.0f64 {
+                let v = std.f64.sqrt(c)
+                if std.f64.is_finite(v) {
+                    return pool.mk_const(v)
+                }
+            }
+            if su == u { .Ok(id) } else { pool.mk_sqrt(su) }
+        },
+    }
+}
+
+/// Simplifies `expr_id` in `pool` using bottom-up algebraic rewrite rules to a fixpoint.
+pub fn simplify(mut pool: ExprPool, expr_id: u32) -> Result<u32, SymError> {
+    validate_node_id(pool, expr_id)?
+    let cur = expr_id
+    for _pass in 0u32..MAX_SIMPLIFY_PASSES {
+        let next = simplify_pass(mut pool, cur, 0u32)?
+        if next == cur || expr_eq_inner(pool, cur, next, 0u32) {
+            return .Ok(next)
+        }
+        cur = next
+    }
+    .Ok(cur)
+}
+
+/// Method alias for `bm_sym_diff.simplify`.
+pub fn ExprPool.simplify(mut pool: ExprPool, expr_id: u32) -> Result<u32, SymError> {
+    bm_sym_diff.simplify(mut pool, expr_id)
+}
+
+// ===========================================================================
+// Exact Symbolic Differentiation
+// ===========================================================================
+
+priv fn diff_raw(mut pool: ExprPool, id: u32, var_id: u32, depth: u32) -> Result<u32, SymError> {
+    if depth > MAX_DEPTH {
+        return .Err(.DepthExceeded)
+    }
+    let dep = depends_on_inner(pool, id, var_id, depth)?
+    if !dep {
+        return pool.mk_const(0.0f64)
+    }
+    let node = pool.get_node(id)?
+    match node {
+        .Const(_) => pool.mk_const(0.0f64),
+        .Var(v) => pool.mk_const(if v == var_id { 1.0f64 } else { 0.0f64 }),
+        .Neg(u) => {
+            let du = diff_raw(mut pool, u, var_id, depth + 1u32)?
+            pool.mk_neg(du)
+        },
+        .Add(a, b) => {
+            let da = diff_raw(mut pool, a, var_id, depth + 1u32)?
+            let db = diff_raw(mut pool, b, var_id, depth + 1u32)?
+            pool.mk_add(da, db)
+        },
+        .Sub(a, b) => {
+            let da = diff_raw(mut pool, a, var_id, depth + 1u32)?
+            let db = diff_raw(mut pool, b, var_id, depth + 1u32)?
+            pool.mk_sub(da, db)
+        },
+        .Mul(a, b) => {
+            let da = diff_raw(mut pool, a, var_id, depth + 1u32)?
+            let db = diff_raw(mut pool, b, var_id, depth + 1u32)?
+            let t1 = pool.mk_mul(da, b)?
+            let t2 = pool.mk_mul(a, db)?
+            pool.mk_add(t1, t2)
+        },
+        .Div(u, v) => {
+            let u_dep = depends_on_inner(pool, u, var_id, depth + 1u32)?
+            if !u_dep {
+                // Fast exact chain rule for c / (w^n) -> (-n * c * w') / w^(n+1), keeping higher derivatives compact.
+                let (w, n, is_pow) = split_pow_const(pool, v)
+                if is_pow {
+                    let dw = diff_raw(mut pool, w, var_id, depth + 1u32)?
+                    let neg_n = pool.mk_const(0.0f64 - n)?
+                    let coeff = pool.mk_mul(neg_n, u)?
+                    let num = pool.mk_mul(coeff, dw)?
+                    let np1 = pool.mk_const(n + 1.0f64)?
+                    let den = pool.mk_pow(w, np1)?
+                    return pool.mk_div(num, den)
+                }
+                let dv = diff_raw(mut pool, v, var_id, depth + 1u32)?
+                let prod = pool.mk_mul(u, dv)?
+                let num = pool.mk_neg(prod)?
+                let two = pool.mk_const(2.0f64)?
+                let den = pool.mk_pow(v, two)?
+                return pool.mk_div(num, den)
+            }
+            let du = diff_raw(mut pool, u, var_id, depth + 1u32)?
+            let dv = diff_raw(mut pool, v, var_id, depth + 1u32)?
+            let t1 = pool.mk_mul(du, v)?
+            let t2 = pool.mk_mul(u, dv)?
+            let num = pool.mk_sub(t1, t2)?
+            let two = pool.mk_const(2.0f64)?
+            let den = pool.mk_pow(v, two)?
+            pool.mk_div(num, den)
+        },
+        .Pow(u, v) => {
+            let (v_is_const, c) = as_const(pool, v)
+            if v_is_const {
+                if c == 0.0f64 {
+                    return pool.mk_const(0.0f64)
+                }
+                let du = diff_raw(mut pool, u, var_id, depth + 1u32)?
+                if c == 1.0f64 {
+                    return .Ok(du)
+                }
+                let nc = pool.mk_const(c)?
+                let nm1 = pool.mk_const(c - 1.0f64)?
+                let p = pool.mk_pow(u, nm1)?
+                let cp = pool.mk_mul(nc, p)?
+                return pool.mk_mul(cp, du)
+            }
+            let v_dep = depends_on_inner(pool, v, var_id, depth + 1u32)?
+            if !v_dep {
+                let du = diff_raw(mut pool, u, var_id, depth + 1u32)?
+                let one = pool.mk_const(1.0f64)?
+                let vm1 = pool.mk_sub(v, one)?
+                let p = pool.mk_pow(u, vm1)?
+                let vp = pool.mk_mul(v, p)?
+                return pool.mk_mul(vp, du)
+            }
+            let u_dep = depends_on_inner(pool, u, var_id, depth + 1u32)?
+            if !u_dep {
+                let dv = diff_raw(mut pool, v, var_id, depth + 1u32)?
+                let lnu = pool.mk_ln(u)?
+                let prod = pool.mk_mul(id, lnu)?
+                return pool.mk_mul(prod, dv)
+            }
+            // Generalized power rule: d/dx(u^v) = u^v * (v' * ln(u) + v * u' / u)
+            let du = diff_raw(mut pool, u, var_id, depth + 1u32)?
+            let dv = diff_raw(mut pool, v, var_id, depth + 1u32)?
+            let lnu = pool.mk_ln(u)?
+            let t1 = pool.mk_mul(dv, lnu)?
+            let vdu = pool.mk_mul(v, du)?
+            let t2 = pool.mk_div(vdu, u)?
+            let inner = pool.mk_add(t1, t2)?
+            pool.mk_mul(id, inner)
+        },
+        .Sin(u) => {
+            let du = diff_raw(mut pool, u, var_id, depth + 1u32)?
+            let cu = pool.mk_cos(u)?
+            pool.mk_mul(cu, du)
+        },
+        .Cos(u) => {
+            let du = diff_raw(mut pool, u, var_id, depth + 1u32)?
+            let su = pool.mk_sin(u)?
+            let nsu = pool.mk_neg(su)?
+            pool.mk_mul(nsu, du)
+        },
+        .Exp(u) => {
+            let du = diff_raw(mut pool, u, var_id, depth + 1u32)?
+            pool.mk_mul(id, du)
+        },
+        .Ln(u) => {
+            let du = diff_raw(mut pool, u, var_id, depth + 1u32)?
+            pool.mk_div(du, u)
+        },
+        .Sqrt(u) => {
+            let du = diff_raw(mut pool, u, var_id, depth + 1u32)?
+            let two = pool.mk_const(2.0f64)?
+            let den = pool.mk_mul(two, id)?
+            pool.mk_div(du, den)
+        },
+    }
+}
+
+/// Computes the exact symbolic first derivative `d(expr_id)/d(var_id)` followed by algebraic simplification.
+pub fn diff(mut pool: ExprPool, expr_id: u32, var_id: u32) -> Result<u32, SymError> {
+    validate_node_id(pool, expr_id)?
+    if var_id.to_u64() >= pool.var_names.len() {
+        return .Err(.InvalidVarId)
+    }
+    let raw = diff_raw(mut pool, expr_id, var_id, 0u32)?
+    simplify(mut pool, raw)
+}
+
+/// Method alias for `bm_sym_diff.diff`.
+pub fn ExprPool.diff(mut pool: ExprPool, expr_id: u32, var_id: u32) -> Result<u32, SymError> {
+    bm_sym_diff.diff(mut pool, expr_id, var_id)
+}
+
+/// Computes the `order`-th exact symbolic derivative of `expr_id` with respect to `var_id`.
+pub fn nth_derivative(mut pool: ExprPool, expr_id: u32, var_id: u32, order: u32) -> Result<u32, SymError> {
+    validate_node_id(pool, expr_id)?
+    if var_id.to_u64() >= pool.var_names.len() {
+        return .Err(.InvalidVarId)
+    }
+    if order > MAX_DEPTH {
+        return .Err(.InvalidParam)
+    }
+    let cur = simplify(mut pool, expr_id)?
+    for _k in 0u32..order {
+        cur = diff(mut pool, cur, var_id)?
+    }
+    .Ok(cur)
+}
+
+// ===========================================================================
+// Numeric Evaluator & Central Finite-Difference Verifier
+// ===========================================================================
+
+priv fn eval_inner(pool: ExprPool, id: u32, env: VarEnv, depth: u32) -> Result<f64, SymError> {
+    if depth > MAX_DEPTH {
+        return .Err(.DepthExceeded)
+    }
+    let node = pool.get_node(id)?
+    let res = match node {
+        .Const(c) => {
+            if !std.f64.is_finite(c) {
+                return .Err(.NonFinite)
+            }
+            c
+        },
+        .Var(v) => env.get(v)?,
+        .Neg(u) => 0.0f64 - eval_inner(pool, u, env, depth + 1u32)?,
+        .Add(a, b) => eval_inner(pool, a, env, depth + 1u32)? + eval_inner(pool, b, env, depth + 1u32)?,
+        .Sub(a, b) => eval_inner(pool, a, env, depth + 1u32)? - eval_inner(pool, b, env, depth + 1u32)?,
+        .Mul(a, b) => eval_inner(pool, a, env, depth + 1u32)? * eval_inner(pool, b, env, depth + 1u32)?,
+        .Div(a, b) => {
+            let va = eval_inner(pool, a, env, depth + 1u32)?
+            let vb = eval_inner(pool, b, env, depth + 1u32)?
+            if vb == 0.0f64 {
+                return .Err(.DivisionByZero)
+            }
+            va / vb
+        },
+        .Pow(a, b) => {
+            let va = eval_inner(pool, a, env, depth + 1u32)?
+            let vb = eval_inner(pool, b, env, depth + 1u32)?
+            eval_pow_safe(va, vb)?
+        },
+        .Sin(u) => std.f64.sin(eval_inner(pool, u, env, depth + 1u32)?),
+        .Cos(u) => std.f64.cos(eval_inner(pool, u, env, depth + 1u32)?),
+        .Exp(u) => std.f64.exp(eval_inner(pool, u, env, depth + 1u32)?),
+        .Ln(u) => {
+            let vu = eval_inner(pool, u, env, depth + 1u32)?
+            if vu <= 0.0f64 {
+                return .Err(.DomainError)
+            }
+            std.f64.ln(vu)
+        },
+        .Sqrt(u) => {
+            let vu = eval_inner(pool, u, env, depth + 1u32)?
+            if vu < 0.0f64 {
+                return .Err(.DomainError)
+            }
+            std.f64.sqrt(vu)
+        },
+    }
+    if !std.f64.is_finite(res) {
+        return .Err(.NonFinite)
+    }
+    .Ok(normalize_zero(res))
+}
+
+/// Evaluates `expr_id` in `pool` under `env`, failing closed on unbound variables, domain errors, division by zero, or non-finite values.
+pub fn eval_expr(pool: ExprPool, expr_id: u32, env: VarEnv) -> Result<f64, SymError> {
+    eval_inner(pool, expr_id, env, 0u32)
+}
+
+/// Method alias for `bm_sym_diff.eval_expr`.
+pub fn ExprPool.eval_expr(pool: ExprPool, expr_id: u32, env: VarEnv) -> Result<f64, SymError> {
+    bm_sym_diff.eval_expr(pool, expr_id, env)
+}
+
+/// Independently verifies symbolic derivative `deriv_id` against central finite differences of `expr_id` with tolerance `tol`.
+pub fn verify_derivative_tol(
+    pool: ExprPool,
+    expr_id: u32,
+    deriv_id: u32,
+    var_id: u32,
+    env: VarEnv,
+    h: f64,
+    tol: f64,
+) -> Result<DerivCheck, SymError> {
+    validate_node_id(pool, expr_id)?
+    validate_node_id(pool, deriv_id)?
+    if var_id.to_u64() >= pool.var_names.len() {
+        return .Err(.InvalidVarId)
+    }
+    if !std.f64.is_finite(h) || h <= 0.0f64 || !std.f64.is_finite(tol) || tol < 0.0f64 {
+        return .Err(.InvalidParam)
+    }
+    let x0 = env.get(var_id)?
+    let sym_val = eval_expr(pool, deriv_id, env)?
+    let env_plus = env.duplicate()
+    env_plus.set(var_id, x0 + h)?
+    let env_minus = env.duplicate()
+    env_minus.set(var_id, x0 - h)?
+    let fp = eval_expr(pool, expr_id, env_plus)?
+    let fm = eval_expr(pool, expr_id, env_minus)?
+    let num_val = (fp - fm) / (2.0f64 * h)
+    if !std.f64.is_finite(num_val) {
+        return .Err(.NonFinite)
+    }
+    let abs_err = std.f64.abs(sym_val - num_val)
+    let scale = std.f64.abs(sym_val)
+    let denom = if scale > 1.0f64 { scale } else { 1.0f64 }
+    let rel_err = abs_err / denom
+    .Ok(DerivCheck {
+        symbolic: sym_val,
+        numeric: normalize_zero(num_val),
+        abs_err: abs_err,
+        rel_err: rel_err,
+        passed: abs_err <= tol * denom,
+    })
+}
+
+/// Independently verifies symbolic derivative `deriv_id` against central finite differences `(f(x+h)-f(x-h))/(2h)` using `DEFAULT_FD_TOL`.
+pub fn verify_derivative(
+    pool: ExprPool,
+    expr_id: u32,
+    deriv_id: u32,
+    var_id: u32,
+    env: VarEnv,
+    h: f64,
+) -> Result<DerivCheck, SymError> {
+    verify_derivative_tol(pool, expr_id, deriv_id, var_id, env, h, DEFAULT_FD_TOL)
+}
+
+// ===========================================================================
+// Multivariate Calculus & Taylor Series
+// ===========================================================================
+
+/// Computes the symbolic gradient vector `[df/d(vars[0]), ..., df/d(vars[n-1])]`.
+pub fn gradient(mut pool: ExprPool, expr_id: u32, vars: [u32]) -> Result<Vec<u32>, SymError> {
+    validate_node_id(pool, expr_id)?
+    let grad: Vec<u32> = Vec.with_capacity(vars.len())
+    for i in 0u64..vars.len() {
+        let d = diff(mut pool, expr_id, vars[i])?
+        grad.push(d)
+    }
+    .Ok(grad)
+}
+
+/// Computes the exact `n x n` symbolic Hessian matrix where `H[i][j] = d^2(expr) / (d(vars[i]) d(vars[j]))`.
+pub fn hessian(mut pool: ExprPool, expr_id: u32, vars: [u32]) -> Result<Vec<Vec<u32>>, SymError> {
+    validate_node_id(pool, expr_id)?
+    let first = gradient(mut pool, expr_id, vars)?
+    let n = vars.len()
+    let mat: Vec<Vec<u32>> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let row: Vec<u32> = Vec.with_capacity(n)
+        for j in 0u64..n {
+            let d2 = diff(mut pool, first[i], vars[j])?
+            row.push(d2)
+        }
+        mat.push(move row)
+    }
+    .Ok(mat)
+}
+
+/// Evaluates a symbolic gradient vector at `env`.
+pub fn eval_gradient(pool: ExprPool, grad: [u32], env: VarEnv) -> Result<Vec<f64>, SymError> {
+    let out: Vec<f64> = Vec.with_capacity(grad.len())
+    for i in 0u64..grad.len() {
+        out.push(eval_expr(pool, grad[i], env)?)
+    }
+    .Ok(out)
+}
+
+/// Evaluates a symbolic Hessian matrix at `env`.
+pub fn eval_hessian(pool: ExprPool, hess: Vec<Vec<u32>>, env: VarEnv) -> Result<Vec<Vec<f64>>, SymError> {
+    let n = hess.len()
+    let out: Vec<Vec<f64>> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let row: Vec<f64> = Vec.with_capacity(hess[i].len())
+        for j in 0u64..hess[i].len() {
+            row.push(eval_expr(pool, hess[i][j], env)?)
+        }
+        out.push(move row)
+    }
+    .Ok(out)
+}
+
+/// Numerically verifies Schwarz mixed-partial symmetry `|H[i][j] - H[j][i]| <= tol * max(1, |H[i][j]|)` at `env`.
+pub fn verify_hessian_symmetry(pool: ExprPool, hess: Vec<Vec<u32>>, env: VarEnv, tol: f64) -> Result<bool, SymError> {
+    if !std.f64.is_finite(tol) || tol < 0.0f64 {
+        return .Err(.InvalidParam)
+    }
+    let n = hess.len()
+    for i in 0u64..n {
+        if hess[i].len() != n {
+            return .Err(.InvalidParam)
+        }
+    }
+    let vals = eval_hessian(pool, hess, env)?
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            let a = vals[i][j]
+            let b = vals[j][i]
+            let scale = std.f64.abs(a)
+            let denom = if scale > 1.0f64 { scale } else { 1.0f64 }
+            if std.f64.abs(a - b) > tol * denom {
+                return .Ok(false)
+            }
+        }
+    }
+    .Ok(true)
+}
+
+/// Computes exact Taylor polynomial coefficients `[c_0, c_1, ..., c_order]` around `var_id = x0` with additional variables bound in `base_env`.
+pub fn taylor_series_with_env(
+    mut pool: ExprPool,
+    expr_id: u32,
+    var_id: u32,
+    x0: f64,
+    order: u32,
+    base_env: VarEnv,
+) -> Result<Vec<f64>, SymError> {
+    validate_node_id(pool, expr_id)?
+    if var_id.to_u64() >= pool.var_names.len() {
+        return .Err(.InvalidVarId)
+    }
+    if !std.f64.is_finite(x0) || order > MAX_TAYLOR_ORDER {
+        return .Err(.InvalidParam)
+    }
+    let env = base_env.duplicate()
+    env.set(var_id, x0)?
+    let coeffs: Vec<f64> = Vec.with_capacity(order.to_u64() + 1u64)
+    let cur = simplify(mut pool, expr_id)?
+    let fact = 1.0f64
+    for k in 0u32..(order + 1u32) {
+        if k > 0u32 {
+            fact = fact * k.to_f64()
+            cur = diff(mut pool, cur, var_id)?
+        }
+        let val = eval_expr(pool, cur, env)?
+        let ck = val / fact
+        if !std.f64.is_finite(ck) {
+            return .Err(.NonFinite)
+        }
+        coeffs.push(normalize_zero(ck))
+    }
+    .Ok(coeffs)
+}
+
+/// Computes exact Taylor polynomial coefficients `[c_0, c_1, ..., c_order]` of univariate `expr_id` around `var_id = x0`.
+pub fn taylor_series(
+    mut pool: ExprPool,
+    expr_id: u32,
+    var_id: u32,
+    x0: f64,
+    order: u32,
+) -> Result<Vec<f64>, SymError> {
+    taylor_series_with_env(mut pool, expr_id, var_id, x0, order, VarEnv.new())
+}
+
+/// Evaluates Taylor polynomial `sum_{k=0}^{n} coeffs[k] * (x - x0)^k` via Horner's method.
+pub fn eval_taylor(coeffs: [f64], x0: f64, x: f64) -> Result<f64, SymError> {
+    if !std.f64.is_finite(x0) || !std.f64.is_finite(x) {
+        return .Err(.NonFinite)
+    }
+    let n = coeffs.len()
+    if n == 0u64 {
+        return .Ok(0.0f64)
+    }
+    let dx = x - x0
+    if !std.f64.is_finite(dx) {
+        return .Err(.NonFinite)
+    }
+    let acc = 0.0f64
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let c = coeffs[i]
+        if !std.f64.is_finite(c) {
+            return .Err(.NonFinite)
+        }
+        acc = acc * dx + c
+        if !std.f64.is_finite(acc) {
+            return .Err(.NonFinite)
+        }
+    }
+    .Ok(normalize_zero(acc))
+}
+
+// ===========================================================================
+// Deterministic FNV-1a State Hash & Canonical Snapshot JSON
+// ===========================================================================
+
+priv fn hash_ast_inner(pool: ExprPool, id: u32, depth: u32, h: u64) -> Result<u64, SymError> {
+    if depth > MAX_DEPTH {
+        return .Err(.DepthExceeded)
+    }
+    let node = pool.get_node(id)?
+    match node {
+        .Const(c) => {
+            let h1 = fnv32_mix_u64(h, 1u64)
+            .Ok(fnv32_mix_str(h1, f64_to_canonical_str(c)))
+        },
+        .Var(v) => {
+            let h1 = fnv32_mix_u64(h, 2u64)
+            let name = pool.var_name(v)?
+            .Ok(fnv32_mix_str(h1, name))
+        },
+        .Neg(u) => hash_ast_inner(pool, u, depth + 1u32, fnv32_mix_u64(h, 3u64)),
+        .Add(a, b) => {
+            let ha = hash_ast_inner(pool, a, depth + 1u32, fnv32_mix_u64(h, 4u64))?
+            hash_ast_inner(pool, b, depth + 1u32, ha)
+        },
+        .Sub(a, b) => {
+            let ha = hash_ast_inner(pool, a, depth + 1u32, fnv32_mix_u64(h, 5u64))?
+            hash_ast_inner(pool, b, depth + 1u32, ha)
+        },
+        .Mul(a, b) => {
+            let ha = hash_ast_inner(pool, a, depth + 1u32, fnv32_mix_u64(h, 6u64))?
+            hash_ast_inner(pool, b, depth + 1u32, ha)
+        },
+        .Div(a, b) => {
+            let ha = hash_ast_inner(pool, a, depth + 1u32, fnv32_mix_u64(h, 7u64))?
+            hash_ast_inner(pool, b, depth + 1u32, ha)
+        },
+        .Pow(a, b) => {
+            let ha = hash_ast_inner(pool, a, depth + 1u32, fnv32_mix_u64(h, 8u64))?
+            hash_ast_inner(pool, b, depth + 1u32, ha)
+        },
+        .Sin(u) => hash_ast_inner(pool, u, depth + 1u32, fnv32_mix_u64(h, 9u64)),
+        .Cos(u) => hash_ast_inner(pool, u, depth + 1u32, fnv32_mix_u64(h, 10u64)),
+        .Exp(u) => hash_ast_inner(pool, u, depth + 1u32, fnv32_mix_u64(h, 11u64)),
+        .Ln(u) => hash_ast_inner(pool, u, depth + 1u32, fnv32_mix_u64(h, 12u64)),
+        .Sqrt(u) => hash_ast_inner(pool, u, depth + 1u32, fnv32_mix_u64(h, 13u64)),
+    }
+}
+
+/// Computes a deterministic 32-bit FNV-1a structural hash over `expr_id` in `pool`.
+pub fn state_hash(pool: ExprPool, expr_id: u32) -> Result<u32, SymError> {
+    let text = format_expr(pool, expr_id)?
+    let d = pool.depth(expr_id)?
+    let h = FNV32_OFFSET
+    h = fnv32_mix_str(h, SNAPSHOT_SCHEMA)
+    h = fnv32_mix_str(h, text)
+    h = fnv32_mix_u64(h, d.to_u64())
+    h = hash_ast_inner(pool, expr_id, 0u32, h)?
+    .Ok((h & U32_MASK).to_u32())
+}
+
+/// Serializes `expr_id` and its arena diagnostics + deterministic FNV-1a hash as canonical JSON.
+pub fn snapshot_json(pool: ExprPool, expr_id: u32) -> Result<str, SymError> {
+    let text = format_expr(pool, expr_id)?
+    let d = pool.depth(expr_id)?
+    let hash = state_hash(pool, expr_id)?.to_u64()
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"schema\":")
+    push_json_escaped(mut out, SNAPSHOT_SCHEMA)
+    out.push_str(",\"expr\":")
+    push_json_escaped(mut out, text)
+    out.push_str(",\"node_id\":")
+    out.push_u64(expr_id.to_u64())
+    out.push_str(",\"pool_nodes\":")
+    out.push_u64(pool.nodes.len())
+    out.push_str(",\"var_count\":")
+    out.push_u64(pool.var_names.len())
+    out.push_str(",\"depth\":")
+    out.push_u64(d.to_u64())
+    out.push_str(",\"state_hash\":\"")
+    push_u32_hex(mut out, hash)
+    out.push_str("\"}")
+    .Ok(bytes_to_str_safe(out))
+}
+
+/// Method alias for `bm_sym_diff.snapshot_json`.
+pub fn ExprPool.snapshot_json(pool: ExprPool, expr_id: u32) -> Result<str, SymError> {
+    bm_sym_diff.snapshot_json(pool, expr_id)
+}

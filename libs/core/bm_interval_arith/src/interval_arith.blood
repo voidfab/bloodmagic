@@ -1,0 +1,1484 @@
+// SPDX-License-Identifier: MIT
+namespace bm_interval_arith
+
+pub const MAX_ITERS_CAP: u32 = 100000u32
+pub const DEFAULT_TOL: f64 = 1.0e-10f64
+
+priv const POS_INF_BITS: u64 = 0x7ff0000000000000u64
+priv const NEG_INF_BITS: u64 = 0xfff0000000000000u64
+priv const SMALLEST_POS_SUBNORMAL_BITS: u64 = 0x0000000000000001u64
+priv const SMALLEST_NEG_SUBNORMAL_BITS: u64 = 0x8000000000000001u64
+priv const EPS_MACH: f64 = 2.220446049250313e-16f64
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+
+@derive(Copy, Eq, Show)
+pub enum IntervalError {
+    InvalidInterval,
+    NonFinite,
+    ZeroInDenominator,
+    DomainError,
+    InvalidParam,
+    CapacityExceeded,
+}
+
+pub fn IntervalError.as_str(err: IntervalError) -> str {
+    match err {
+        .InvalidInterval => "invalid_interval",
+        .NonFinite => "non_finite",
+        .ZeroInDenominator => "zero_in_denominator",
+        .DomainError => "domain_error",
+        .InvalidParam => "invalid_param",
+        .CapacityExceeded => "capacity_exceeded",
+    }
+}
+
+@derive(Copy)
+pub struct Interval {
+    pub lo: f64,
+    pub hi: f64,
+}
+
+@derive(Copy)
+pub struct Dual {
+    pub val: f64,
+    pub der: f64,
+}
+
+@derive(Copy)
+pub struct DualInterval {
+    pub val: Interval,
+    pub der: Interval,
+}
+
+@derive(Copy)
+pub struct RootEnclosure {
+    pub interval: Interval,
+    pub unique_certified: bool,
+    pub iterations: u32,
+}
+
+pub struct IntervalNewtonResult {
+    pub roots: Vec<RootEnclosure>,
+    pub boxes_evaluated: u32,
+    pub boxes_pruned: u32,
+    pub bisections: u32,
+    pub converged: bool,
+}
+
+@derive(Copy)
+pub struct Box2D {
+    pub x: Interval,
+    pub y: Interval,
+}
+
+@derive(Copy)
+pub struct ScoredBox2D {
+    pub box2d: Box2D,
+    pub f_range: Interval,
+}
+
+pub struct GlobalMin2DResult {
+    pub min_value: Interval,
+    pub best_box: Box2D,
+    pub best_x: f64,
+    pub best_y: f64,
+    pub active_boxes: Vec<ScoredBox2D>,
+    pub boxes_evaluated: u32,
+    pub boxes_pruned: u32,
+    pub iterations: u32,
+    pub converged: bool,
+}
+
+@derive(Copy)
+priv struct NewtonWorkItem {
+    box_iv: Interval,
+    unique_cert: bool,
+    steps: u32,
+}
+
+priv fn canon_zero(x: f64) -> f64 {
+    if x == 0.0f64 { 0.0f64 } else { x }
+}
+
+/// IEEE-754 1-ULP outward widening downward (`next_down`).
+pub fn widen_down(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    let bits = x.to_bits()
+    if bits == NEG_INF_BITS {
+        return x
+    }
+    if x == 0.0f64 {
+        return std.f64.from_bits(SMALLEST_NEG_SUBNORMAL_BITS)
+    }
+    if x > 0.0f64 {
+        let next = bits - 1u64
+        if next == 0u64 {
+            return 0.0f64
+        }
+        return std.f64.from_bits(next)
+    }
+    std.f64.from_bits(bits + 1u64)
+}
+
+/// IEEE-754 1-ULP outward widening upward (`next_up`).
+pub fn widen_up(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    let bits = x.to_bits()
+    if bits == POS_INF_BITS {
+        return x
+    }
+    if x == 0.0f64 {
+        return std.f64.from_bits(SMALLEST_POS_SUBNORMAL_BITS)
+    }
+    if x > 0.0f64 {
+        return std.f64.from_bits(bits + 1u64)
+    }
+    if bits == SMALLEST_NEG_SUBNORMAL_BITS {
+        return 0.0f64
+    }
+    std.f64.from_bits(bits - 1u64)
+}
+
+priv fn widen_down_n(x: f64, steps: u64) -> f64 {
+    let cur = x
+    for _i in 0u64..steps {
+        cur = widen_down(cur)
+    }
+    cur
+}
+
+priv fn widen_up_n(x: f64, steps: u64) -> f64 {
+    let cur = x
+    for _i in 0u64..steps {
+        cur = widen_up(cur)
+    }
+    cur
+}
+
+priv fn require_valid(iv: Interval) -> Result<Interval, IntervalError> {
+    if !std.f64.is_finite(iv.lo) || !std.f64.is_finite(iv.hi) {
+        return .Err(.NonFinite)
+    }
+    if iv.lo > iv.hi {
+        return .Err(.InvalidInterval)
+    }
+    .Ok(Interval { lo: canon_zero(iv.lo), hi: canon_zero(iv.hi) })
+}
+
+priv fn is_valid_iv(iv: Interval) -> bool {
+    std.f64.is_finite(iv.lo) && std.f64.is_finite(iv.hi) && iv.lo <= iv.hi
+}
+
+priv fn finish_iv(lo: f64, hi: f64) -> Result<Interval, IntervalError> {
+    if !std.f64.is_finite(lo) || !std.f64.is_finite(hi) {
+        return .Err(.NonFinite)
+    }
+    if lo > hi {
+        return .Err(.InvalidInterval)
+    }
+    .Ok(Interval { lo: canon_zero(lo), hi: canon_zero(hi) })
+}
+
+priv fn min4(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    std.f64.min(std.f64.min(a, b), std.f64.min(c, d))
+}
+
+priv fn max4(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    std.f64.max(std.f64.max(a, b), std.f64.max(c, d))
+}
+
+priv fn pi_interval() -> Interval {
+    Interval {
+        lo: widen_down(std.f64.PI),
+        hi: widen_up(std.f64.PI),
+    }
+}
+
+pub fn Interval.new(lo: f64, hi: f64) -> Result<Interval, IntervalError> {
+    finish_iv(lo, hi)
+}
+
+pub fn Interval.point(x: f64) -> Result<Interval, IntervalError> {
+    if !std.f64.is_finite(x) {
+        return .Err(.NonFinite)
+    }
+    let c = canon_zero(x)
+    .Ok(Interval { lo: c, hi: c })
+}
+
+pub fn Interval.from_center_radius(center: f64, radius: f64) -> Result<Interval, IntervalError> {
+    if !std.f64.is_finite(center) || !std.f64.is_finite(radius) {
+        return .Err(.NonFinite)
+    }
+    if radius < 0.0f64 {
+        return .Err(.InvalidInterval)
+    }
+    if radius == 0.0f64 {
+        return Interval.point(center)
+    }
+    finish_iv(widen_down(center - radius), widen_up(center + radius))
+}
+
+pub fn width(a: Interval) -> f64 {
+    if !is_valid_iv(a) {
+        return 0.0f64
+    }
+    a.hi - a.lo
+}
+
+pub fn Interval.width(a: Interval) -> f64 {
+    bm_interval_arith.width(a)
+}
+
+pub fn midpoint(a: Interval) -> f64 {
+    if !is_valid_iv(a) {
+        return std.f64.NAN
+    }
+    let diff = a.hi - a.lo
+    let m = if std.f64.is_finite(diff) {
+        a.lo + 0.5f64 * diff
+    } else {
+        0.5f64 * a.lo + 0.5f64 * a.hi
+    }
+    if m < a.lo {
+        a.lo
+    } else if m > a.hi {
+        a.hi
+    } else {
+        canon_zero(m)
+    }
+}
+
+pub fn Interval.midpoint(a: Interval) -> f64 {
+    bm_interval_arith.midpoint(a)
+}
+
+pub fn contains(a: Interval, x: f64) -> bool {
+    is_valid_iv(a) && std.f64.is_finite(x) && x >= a.lo && x <= a.hi
+}
+
+pub fn Interval.contains(a: Interval, x: f64) -> bool {
+    bm_interval_arith.contains(a, x)
+}
+
+pub fn contains_interval(outer: Interval, inner: Interval) -> bool {
+    is_valid_iv(outer) && is_valid_iv(inner) && outer.lo <= inner.lo && inner.hi <= outer.hi
+}
+
+pub fn strictly_contains_interval(outer: Interval, inner: Interval) -> bool {
+    is_valid_iv(outer) && is_valid_iv(inner) && outer.lo < inner.lo && inner.hi < outer.hi
+}
+
+pub fn overlaps(a: Interval, b: Interval) -> bool {
+    is_valid_iv(a) && is_valid_iv(b) && a.lo <= b.hi && b.lo <= a.hi
+}
+
+pub fn Interval.overlaps(a: Interval, b: Interval) -> bool {
+    bm_interval_arith.overlaps(a, b)
+}
+
+pub fn iv_intersect(a: Interval, b: Interval) -> Option<Interval> {
+    if !is_valid_iv(a) || !is_valid_iv(b) {
+        return .None
+    }
+    let lo = std.f64.max(a.lo, b.lo)
+    let hi = std.f64.min(a.hi, b.hi)
+    if lo <= hi {
+        .Some(Interval { lo: canon_zero(lo), hi: canon_zero(hi) })
+    } else {
+        .None
+    }
+}
+
+pub fn iv_hull(a: Interval, b: Interval) -> Result<Interval, IntervalError> {
+    let va = require_valid(a)?
+    let vb = require_valid(b)?
+    .Ok(Interval {
+        lo: std.f64.min(va.lo, vb.lo),
+        hi: std.f64.max(va.hi, vb.hi),
+    })
+}
+
+pub fn iv_neg(a: Interval) -> Result<Interval, IntervalError> {
+    let va = require_valid(a)?
+    .Ok(Interval { lo: canon_zero(0.0f64 - va.hi), hi: canon_zero(0.0f64 - va.lo) })
+}
+
+pub fn iv_add(a: Interval, b: Interval) -> Result<Interval, IntervalError> {
+    let va = require_valid(a)?
+    let vb = require_valid(b)?
+    finish_iv(widen_down(va.lo + vb.lo), widen_up(va.hi + vb.hi))
+}
+
+pub fn iv_sub(a: Interval, b: Interval) -> Result<Interval, IntervalError> {
+    let va = require_valid(a)?
+    let vb = require_valid(b)?
+    finish_iv(widen_down(va.lo - vb.hi), widen_up(va.hi - vb.lo))
+}
+
+pub fn iv_mul(a: Interval, b: Interval) -> Result<Interval, IntervalError> {
+    let va = require_valid(a)?
+    let vb = require_valid(b)?
+    let p1 = va.lo * vb.lo
+    let p2 = va.lo * vb.hi
+    let p3 = va.hi * vb.lo
+    let p4 = va.hi * vb.hi
+    let lo = widen_down(min4(p1, p2, p3, p4))
+    let hi = widen_up(max4(p1, p2, p3, p4))
+    if (va.lo >= 0.0f64 && vb.lo >= 0.0f64) || (va.hi <= 0.0f64 && vb.hi <= 0.0f64) {
+        lo = std.f64.max(0.0f64, lo)
+    }
+    if (va.lo >= 0.0f64 && vb.hi <= 0.0f64) || (va.hi <= 0.0f64 && vb.lo >= 0.0f64) {
+        hi = std.f64.min(0.0f64, hi)
+    }
+    finish_iv(lo, hi)
+}
+
+pub fn iv_div(a: Interval, b: Interval) -> Result<Interval, IntervalError> {
+    let va = require_valid(a)?
+    let vb = require_valid(b)?
+    if vb.lo <= 0.0f64 && vb.hi >= 0.0f64 {
+        return .Err(.ZeroInDenominator)
+    }
+    let q1 = va.lo / vb.lo
+    let q2 = va.lo / vb.hi
+    let q3 = va.hi / vb.lo
+    let q4 = va.hi / vb.hi
+    let lo = widen_down(min4(q1, q2, q3, q4))
+    let hi = widen_up(max4(q1, q2, q3, q4))
+    if (va.lo >= 0.0f64 && vb.lo > 0.0f64) || (va.hi <= 0.0f64 && vb.hi < 0.0f64) {
+        lo = std.f64.max(0.0f64, lo)
+    }
+    if (va.lo >= 0.0f64 && vb.hi < 0.0f64) || (va.hi <= 0.0f64 && vb.lo > 0.0f64) {
+        hi = std.f64.min(0.0f64, hi)
+    }
+    finish_iv(lo, hi)
+}
+
+pub fn iv_sqr(a: Interval) -> Result<Interval, IntervalError> {
+    let va = require_valid(a)?
+    if va.lo >= 0.0f64 {
+        let lo = std.f64.max(0.0f64, widen_down(va.lo * va.lo))
+        let hi = widen_up(va.hi * va.hi)
+        return finish_iv(lo, hi)
+    }
+    if va.hi <= 0.0f64 {
+        let lo = std.f64.max(0.0f64, widen_down(va.hi * va.hi))
+        let hi = widen_up(va.lo * va.lo)
+        return finish_iv(lo, hi)
+    }
+    let m = std.f64.max(std.f64.abs(va.lo), std.f64.abs(va.hi))
+    let hi = widen_up(m * m)
+    finish_iv(0.0f64, hi)
+}
+
+priv fn pow_point_iv(x: f64, n: u32) -> Result<Interval, IntervalError> {
+    let acc = Interval { lo: 1.0f64, hi: 1.0f64 }
+    let base = Interval { lo: x, hi: x }
+    let exp = n
+    while exp > 0u32 {
+        if (exp & 1u32) == 1u32 {
+            acc = iv_mul(acc, base)?
+        }
+        exp = exp >> 1u32
+        if exp > 0u32 {
+            base = iv_sqr(base)?
+        }
+    }
+    .Ok(acc)
+}
+
+pub fn iv_pow_u32(a: Interval, n: u32) -> Result<Interval, IntervalError> {
+    let va = require_valid(a)?
+    if n == 0u32 {
+        return .Ok(Interval { lo: 1.0f64, hi: 1.0f64 })
+    }
+    if n == 1u32 {
+        return .Ok(va)
+    }
+    if n == 2u32 {
+        return iv_sqr(va)
+    }
+    if (n & 1u32) == 1u32 {
+        let lo_iv = pow_point_iv(va.lo, n)?
+        let hi_iv = pow_point_iv(va.hi, n)?
+        return finish_iv(lo_iv.lo, hi_iv.hi)
+    }
+    if va.lo >= 0.0f64 {
+        let lo_iv = pow_point_iv(va.lo, n)?
+        let hi_iv = pow_point_iv(va.hi, n)?
+        return finish_iv(std.f64.max(0.0f64, lo_iv.lo), hi_iv.hi)
+    }
+    if va.hi <= 0.0f64 {
+        let lo_iv = pow_point_iv(va.hi, n)?
+        let hi_iv = pow_point_iv(va.lo, n)?
+        return finish_iv(std.f64.max(0.0f64, lo_iv.lo), hi_iv.hi)
+    }
+    let m = std.f64.max(std.f64.abs(va.lo), std.f64.abs(va.hi))
+    let hi_iv = pow_point_iv(m, n)?
+    finish_iv(0.0f64, hi_iv.hi)
+}
+
+pub fn iv_sqrt(a: Interval) -> Result<Interval, IntervalError> {
+    let va = require_valid(a)?
+    if va.lo < 0.0f64 {
+        return .Err(.DomainError)
+    }
+    let lo = if va.lo == 0.0f64 {
+        0.0f64
+    } else {
+        std.f64.max(0.0f64, widen_down(std.f64.sqrt(va.lo)))
+    }
+    let hi = if va.hi == 0.0f64 {
+        0.0f64
+    } else {
+        widen_up(std.f64.sqrt(va.hi))
+    }
+    finish_iv(lo, hi)
+}
+
+pub fn iv_exp(a: Interval) -> Result<Interval, IntervalError> {
+    let va = require_valid(a)?
+    // 2-ULP outward margin accounts for libm transcendental rounding.
+    let lo = std.f64.max(0.0f64, widen_down_n(std.f64.exp(va.lo), 2u64))
+    let hi = widen_up_n(std.f64.exp(va.hi), 2u64)
+    finish_iv(lo, hi)
+}
+
+pub fn iv_ln(a: Interval) -> Result<Interval, IntervalError> {
+    let va = require_valid(a)?
+    if va.lo <= 0.0f64 {
+        return .Err(.DomainError)
+    }
+    let lo = widen_down_n(std.f64.ln(va.lo), 2u64)
+    let hi = widen_up_n(std.f64.ln(va.hi), 2u64)
+    finish_iv(lo, hi)
+}
+
+priv fn interval_contains_integer(iv: Interval) -> bool {
+    std.f64.ceil(iv.lo) <= std.f64.floor(iv.hi)
+}
+
+pub fn iv_sin(a: Interval) -> Result<Interval, IntervalError> {
+    let va = require_valid(a)?
+    let two_pi_lo = widen_down(2.0f64 * std.f64.PI)
+    if (va.hi - va.lo) >= two_pi_lo
+        || std.f64.abs(va.lo) > 1.0e12f64
+        || std.f64.abs(va.hi) > 1.0e12f64
+    {
+        return .Ok(Interval { lo: -1.0f64, hi: 1.0f64 })
+    }
+    let s1 = std.f64.sin(va.lo)
+    let s2 = std.f64.sin(va.hi)
+    let lo = std.f64.min(widen_down_n(s1, 2u64), widen_down_n(s2, 2u64))
+    let hi = std.f64.max(widen_up_n(s1, 2u64), widen_up_n(s2, 2u64))
+    // Certified extremum test via Q = X / [pi_lo, pi_hi]:
+    // sin(x) = +1 iff (x/pi - 0.5)/2 in Z; sin(x) = -1 iff (x/pi + 0.5)/2 in Z.
+    let q = iv_div(va, pi_interval())?
+    let half = Interval { lo: 0.5f64, hi: 0.5f64 }
+    let two = Interval { lo: 2.0f64, hi: 2.0f64 }
+    let t_max = iv_div(iv_sub(q, half)?, two)?
+    if interval_contains_integer(t_max) {
+        hi = 1.0f64
+    }
+    let t_min = iv_div(iv_add(q, half)?, two)?
+    if interval_contains_integer(t_min) {
+        lo = -1.0f64
+    }
+    finish_iv(std.f64.max(-1.0f64, lo), std.f64.min(1.0f64, hi))
+}
+
+pub fn iv_cos(a: Interval) -> Result<Interval, IntervalError> {
+    let va = require_valid(a)?
+    let two_pi_lo = widen_down(2.0f64 * std.f64.PI)
+    if (va.hi - va.lo) >= two_pi_lo
+        || std.f64.abs(va.lo) > 1.0e12f64
+        || std.f64.abs(va.hi) > 1.0e12f64
+    {
+        return .Ok(Interval { lo: -1.0f64, hi: 1.0f64 })
+    }
+    let c1 = std.f64.cos(va.lo)
+    let c2 = std.f64.cos(va.hi)
+    let lo = std.f64.min(widen_down_n(c1, 2u64), widen_down_n(c2, 2u64))
+    let hi = std.f64.max(widen_up_n(c1, 2u64), widen_up_n(c2, 2u64))
+    // cos(x) = +1 iff (x/pi)/2 in Z; cos(x) = -1 iff (x/pi - 1)/2 in Z.
+    let q = iv_div(va, pi_interval())?
+    let one = Interval { lo: 1.0f64, hi: 1.0f64 }
+    let two = Interval { lo: 2.0f64, hi: 2.0f64 }
+    let t_max = iv_div(q, two)?
+    if interval_contains_integer(t_max) {
+        hi = 1.0f64
+    }
+    let t_min = iv_div(iv_sub(q, one)?, two)?
+    if interval_contains_integer(t_min) {
+        lo = -1.0f64
+    }
+    finish_iv(std.f64.max(-1.0f64, lo), std.f64.min(1.0f64, hi))
+}
+
+pub fn iv_abs(a: Interval) -> Result<Interval, IntervalError> {
+    let va = require_valid(a)?
+    if va.lo >= 0.0f64 {
+        return .Ok(va)
+    }
+    if va.hi <= 0.0f64 {
+        return .Ok(Interval { lo: canon_zero(0.0f64 - va.hi), hi: canon_zero(0.0f64 - va.lo) })
+    }
+    .Ok(Interval { lo: 0.0f64, hi: std.f64.max(0.0f64 - va.lo, va.hi) })
+}
+
+// --- Forward-Mode Automatic Differentiation: Dual ---
+
+pub fn Dual.new(val: f64, der: f64) -> Dual {
+    Dual { val: val, der: der }
+}
+
+pub fn Dual.var(x: f64) -> Dual {
+    Dual { val: x, der: 1.0f64 }
+}
+
+pub fn Dual.constant(c: f64) -> Dual {
+    Dual { val: c, der: 0.0f64 }
+}
+
+priv fn require_dual_finite(d: Dual) -> Result<Dual, IntervalError> {
+    if !std.f64.is_finite(d.val) || !std.f64.is_finite(d.der) {
+        return .Err(.NonFinite)
+    }
+    .Ok(d)
+}
+
+pub fn dual_add(a: Dual, b: Dual) -> Result<Dual, IntervalError> {
+    let _ = require_dual_finite(a)?
+    let _ = require_dual_finite(b)?
+    require_dual_finite(Dual { val: a.val + b.val, der: a.der + b.der })
+}
+
+pub fn dual_sub(a: Dual, b: Dual) -> Result<Dual, IntervalError> {
+    let _ = require_dual_finite(a)?
+    let _ = require_dual_finite(b)?
+    require_dual_finite(Dual { val: a.val - b.val, der: a.der - b.der })
+}
+
+pub fn dual_neg(a: Dual) -> Result<Dual, IntervalError> {
+    let _ = require_dual_finite(a)?
+    .Ok(Dual { val: 0.0f64 - a.val, der: 0.0f64 - a.der })
+}
+
+pub fn dual_scale(a: Dual, k: f64) -> Result<Dual, IntervalError> {
+    let _ = require_dual_finite(a)?
+    if !std.f64.is_finite(k) {
+        return .Err(.NonFinite)
+    }
+    require_dual_finite(Dual { val: a.val * k, der: a.der * k })
+}
+
+pub fn dual_mul(a: Dual, b: Dual) -> Result<Dual, IntervalError> {
+    let _ = require_dual_finite(a)?
+    let _ = require_dual_finite(b)?
+    require_dual_finite(Dual {
+        val: a.val * b.val,
+        der: a.der * b.val + a.val * b.der,
+    })
+}
+
+pub fn dual_div(a: Dual, b: Dual) -> Result<Dual, IntervalError> {
+    let _ = require_dual_finite(a)?
+    let _ = require_dual_finite(b)?
+    if b.val == 0.0f64 {
+        return .Err(.ZeroInDenominator)
+    }
+    require_dual_finite(Dual {
+        val: a.val / b.val,
+        der: (a.der * b.val - a.val * b.der) / (b.val * b.val),
+    })
+}
+
+pub fn dual_sqr(a: Dual) -> Result<Dual, IntervalError> {
+    let _ = require_dual_finite(a)?
+    require_dual_finite(Dual {
+        val: a.val * a.val,
+        der: 2.0f64 * a.val * a.der,
+    })
+}
+
+priv fn f64_pow_u32(base: f64, n: u32) -> f64 {
+    let acc = 1.0f64
+    let b = base
+    let e = n
+    while e > 0u32 {
+        if (e & 1u32) == 1u32 {
+            acc *= b
+        }
+        e = e >> 1u32
+        if e > 0u32 {
+            b *= b
+        }
+    }
+    acc
+}
+
+pub fn dual_pow_u32(a: Dual, n: u32) -> Result<Dual, IntervalError> {
+    let _ = require_dual_finite(a)?
+    if n == 0u32 {
+        return .Ok(Dual { val: 1.0f64, der: 0.0f64 })
+    }
+    if n == 1u32 {
+        return .Ok(a)
+    }
+    let pm1 = f64_pow_u32(a.val, n - 1u32)
+    require_dual_finite(Dual {
+        val: pm1 * a.val,
+        der: n.to_f64() * pm1 * a.der,
+    })
+}
+
+pub fn dual_sqrt(a: Dual) -> Result<Dual, IntervalError> {
+    let _ = require_dual_finite(a)?
+    if a.val <= 0.0f64 {
+        return .Err(.DomainError)
+    }
+    let s = std.f64.sqrt(a.val)
+    require_dual_finite(Dual {
+        val: s,
+        der: a.der / (2.0f64 * s),
+    })
+}
+
+pub fn dual_exp(a: Dual) -> Result<Dual, IntervalError> {
+    let _ = require_dual_finite(a)?
+    let e = std.f64.exp(a.val)
+    require_dual_finite(Dual { val: e, der: e * a.der })
+}
+
+pub fn dual_ln(a: Dual) -> Result<Dual, IntervalError> {
+    let _ = require_dual_finite(a)?
+    if a.val <= 0.0f64 {
+        return .Err(.DomainError)
+    }
+    require_dual_finite(Dual {
+        val: std.f64.ln(a.val),
+        der: a.der / a.val,
+    })
+}
+
+pub fn dual_sin(a: Dual) -> Result<Dual, IntervalError> {
+    let _ = require_dual_finite(a)?
+    require_dual_finite(Dual {
+        val: std.f64.sin(a.val),
+        der: std.f64.cos(a.val) * a.der,
+    })
+}
+
+pub fn dual_cos(a: Dual) -> Result<Dual, IntervalError> {
+    let _ = require_dual_finite(a)?
+    require_dual_finite(Dual {
+        val: std.f64.cos(a.val),
+        der: (0.0f64 - std.f64.sin(a.val)) * a.der,
+    })
+}
+
+// --- Forward-Mode Automatic Differentiation with Intervals: DualInterval ---
+
+pub fn DualInterval.new(val: Interval, der: Interval) -> Result<DualInterval, IntervalError> {
+    let v = require_valid(val)?
+    let d = require_valid(der)?
+    .Ok(DualInterval { val: v, der: d })
+}
+
+pub fn DualInterval.var(x: Interval) -> Result<DualInterval, IntervalError> {
+    let v = require_valid(x)?
+    .Ok(DualInterval { val: v, der: Interval { lo: 1.0f64, hi: 1.0f64 } })
+}
+
+pub fn DualInterval.constant(c: f64) -> Result<DualInterval, IntervalError> {
+    let v = Interval.point(c)?
+    .Ok(DualInterval { val: v, der: Interval { lo: 0.0f64, hi: 0.0f64 } })
+}
+
+pub fn DualInterval.constant_iv(c: Interval) -> Result<DualInterval, IntervalError> {
+    let v = require_valid(c)?
+    .Ok(DualInterval { val: v, der: Interval { lo: 0.0f64, hi: 0.0f64 } })
+}
+
+pub fn di_add(a: DualInterval, b: DualInterval) -> Result<DualInterval, IntervalError> {
+    .Ok(DualInterval {
+        val: iv_add(a.val, b.val)?,
+        der: iv_add(a.der, b.der)?,
+    })
+}
+
+pub fn di_sub(a: DualInterval, b: DualInterval) -> Result<DualInterval, IntervalError> {
+    .Ok(DualInterval {
+        val: iv_sub(a.val, b.val)?,
+        der: iv_sub(a.der, b.der)?,
+    })
+}
+
+pub fn di_neg(a: DualInterval) -> Result<DualInterval, IntervalError> {
+    .Ok(DualInterval {
+        val: iv_neg(a.val)?,
+        der: iv_neg(a.der)?,
+    })
+}
+
+pub fn di_scale(a: DualInterval, k: f64) -> Result<DualInterval, IntervalError> {
+    let kv = Interval.point(k)?
+    .Ok(DualInterval {
+        val: iv_mul(a.val, kv)?,
+        der: iv_mul(a.der, kv)?,
+    })
+}
+
+pub fn di_mul(a: DualInterval, b: DualInterval) -> Result<DualInterval, IntervalError> {
+    let v = iv_mul(a.val, b.val)?
+    let t1 = iv_mul(a.der, b.val)?
+    let t2 = iv_mul(a.val, b.der)?
+    .Ok(DualInterval { val: v, der: iv_add(t1, t2)? })
+}
+
+pub fn di_div(a: DualInterval, b: DualInterval) -> Result<DualInterval, IntervalError> {
+    let v = iv_div(a.val, b.val)?
+    let t1 = iv_mul(a.der, b.val)?
+    let t2 = iv_mul(a.val, b.der)?
+    let num = iv_sub(t1, t2)?
+    let den = iv_sqr(b.val)?
+    .Ok(DualInterval { val: v, der: iv_div(num, den)? })
+}
+
+pub fn di_sqr(a: DualInterval) -> Result<DualInterval, IntervalError> {
+    let v = iv_sqr(a.val)?
+    let two = Interval { lo: 2.0f64, hi: 2.0f64 }
+    let d = iv_mul(iv_mul(two, a.val)?, a.der)?
+    .Ok(DualInterval { val: v, der: d })
+}
+
+pub fn di_pow_u32(a: DualInterval, n: u32) -> Result<DualInterval, IntervalError> {
+    let _ = require_valid(a.val)?
+    let _ = require_valid(a.der)?
+    if n == 0u32 {
+        return .Ok(DualInterval {
+            val: Interval { lo: 1.0f64, hi: 1.0f64 },
+            der: Interval { lo: 0.0f64, hi: 0.0f64 },
+        })
+    }
+    if n == 1u32 {
+        return .Ok(a)
+    }
+    if n == 2u32 {
+        return di_sqr(a)
+    }
+    let v = iv_pow_u32(a.val, n)?
+    let pm1 = iv_pow_u32(a.val, n - 1u32)?
+    let nf = Interval { lo: n.to_f64(), hi: n.to_f64() }
+    let d = iv_mul(iv_mul(nf, pm1)?, a.der)?
+    .Ok(DualInterval { val: v, der: d })
+}
+
+pub fn di_sqrt(a: DualInterval) -> Result<DualInterval, IntervalError> {
+    let va = require_valid(a.val)?
+    let _ = require_valid(a.der)?
+    if va.lo <= 0.0f64 {
+        return .Err(.DomainError)
+    }
+    let s = iv_sqrt(va)?
+    let two_s = iv_mul(Interval { lo: 2.0f64, hi: 2.0f64 }, s)?
+    .Ok(DualInterval { val: s, der: iv_div(a.der, two_s)? })
+}
+
+pub fn di_exp(a: DualInterval) -> Result<DualInterval, IntervalError> {
+    let e = iv_exp(a.val)?
+    .Ok(DualInterval { val: e, der: iv_mul(e, a.der)? })
+}
+
+pub fn di_ln(a: DualInterval) -> Result<DualInterval, IntervalError> {
+    let l = iv_ln(a.val)?
+    .Ok(DualInterval { val: l, der: iv_div(a.der, a.val)? })
+}
+
+pub fn di_sin(a: DualInterval) -> Result<DualInterval, IntervalError> {
+    let s = iv_sin(a.val)?
+    let c = iv_cos(a.val)?
+    .Ok(DualInterval { val: s, der: iv_mul(c, a.der)? })
+}
+
+pub fn di_cos(a: DualInterval) -> Result<DualInterval, IntervalError> {
+    let c = iv_cos(a.val)?
+    let ns = iv_neg(iv_sin(a.val)?)?
+    .Ok(DualInterval { val: c, der: iv_mul(ns, a.der)? })
+}
+
+// --- Certified 1D Interval Newton Root Finder ---
+
+priv fn require_tol_iters(tol: f64, max_iters: u32) -> Result<(), IntervalError> {
+    if !std.f64.is_finite(tol) {
+        return .Err(.NonFinite)
+    }
+    if tol <= 0.0f64 || max_iters == 0u32 {
+        return .Err(.InvalidParam)
+    }
+    if max_iters > MAX_ITERS_CAP {
+        return .Err(.CapacityExceeded)
+    }
+    .Ok(())
+}
+
+priv fn sort_roots_by_lo(mut roots: Vec<RootEnclosure>) {
+    let n = roots.len()
+    for i in 1u64..n {
+        let key = roots[i]
+        let j = i
+        while j > 0u64 && roots[j - 1u64].interval.lo > key.interval.lo {
+            roots[j] = roots[j - 1u64]
+            j -= 1u64
+        }
+        roots[j] = key
+    }
+}
+
+priv fn try_certify_root(
+    f_di: fn(DualInterval) -> Result<DualInterval, IntervalError>,
+    enc: RootEnclosure,
+    domain: Interval,
+    tol: f64,
+) -> Result<Option<RootEnclosure>, IntervalError> {
+    let cur = enc.interval
+    let certified = enc.unique_certified
+    let iters = enc.iterations
+
+    let di_cur = f_di(DualInterval.var(cur)?)?
+    if !contains(di_cur.val, 0.0f64) {
+        return .Ok(.None)
+    }
+    if !certified {
+        let m = midpoint(cur)
+        let di_m = f_di(DualInterval.var(Interval { lo: m, hi: m })?)?
+        if !contains(di_cur.der, 0.0f64) {
+            let n_cur = iv_sub(Interval { lo: m, hi: m }, iv_div(di_m.val, di_cur.der)?)?
+            if strictly_contains_interval(cur, n_cur) {
+                certified = true
+                match iv_intersect(cur, n_cur) {
+                    .Some(tight) => { cur = tight },
+                    .None => return .Ok(.None),
+                }
+            }
+        }
+        // If box is very tight (e.g., root fell on exact bisection midpoint), test a tiny
+        // symmetric neighborhood inside `domain` to verify Brouwer contraction N(T) ⊂ int(T).
+        if !certified {
+            let pad = std.f64.max(0.25f64 * tol, 8.0f64 * EPS_MACH * std.f64.max(1.0f64, std.f64.abs(m)))
+            let t_lo = std.f64.max(domain.lo, cur.lo - pad)
+            let t_hi = std.f64.min(domain.hi, cur.hi + pad)
+            if t_lo < t_hi {
+                let test_box = Interval { lo: t_lo, hi: t_hi }
+                let di_t = f_di(DualInterval.var(test_box)?)?
+                if !contains(di_t.der, 0.0f64) {
+                    let tm = midpoint(test_box)
+                    let di_tm = f_di(DualInterval.var(Interval { lo: tm, hi: tm })?)?
+                    let n_t = iv_sub(Interval { lo: tm, hi: tm }, iv_div(di_tm.val, di_t.der)?)?
+                    if strictly_contains_interval(test_box, n_t) {
+                        certified = true
+                        match iv_intersect(test_box, n_t) {
+                            .Some(tight) => {
+                                if width(tight) <= tol {
+                                    cur = tight
+                                }
+                            },
+                            .None => return .Ok(.None),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(.Some(RootEnclosure {
+        interval: cur,
+        unique_certified: certified,
+        iterations: iters,
+    }))
+}
+
+pub fn interval_newton_roots(
+    f_di: fn(DualInterval) -> Result<DualInterval, IntervalError>,
+    domain: Interval,
+    tol: f64,
+    max_iters: u32,
+) -> Result<IntervalNewtonResult, IntervalError> {
+    let dom = require_valid(domain)?
+    require_tol_iters(tol, max_iters)?
+
+    let stack: Vec<NewtonWorkItem> = []
+    stack.push(NewtonWorkItem { box_iv: dom, unique_cert: false, steps: 0u32 })
+
+    let raw_roots: Vec<RootEnclosure> = []
+    let boxes_evaluated = 0u32
+    let boxes_pruned = 0u32
+    let bisections = 0u32
+
+    while stack.len() > 0u64 && boxes_evaluated < max_iters {
+        let item = try {
+            stack.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        boxes_evaluated += 1u32
+        let x_box = item.box_iv
+        let unique_cert = item.unique_cert
+        let steps = item.steps
+
+        let di_x = f_di(DualInterval.var(x_box)?)?
+        if !contains(di_x.val, 0.0f64) {
+            boxes_pruned += 1u32
+            continue
+        }
+
+        let m = midpoint(x_box)
+        let di_m = f_di(DualInterval.var(Interval { lo: m, hi: m })?)?
+
+        if !contains(di_x.der, 0.0f64) {
+            let step_iv = iv_div(di_m.val, di_x.der)?
+            let n_box = iv_sub(Interval { lo: m, hi: m }, step_iv)?
+            if strictly_contains_interval(x_box, n_box) {
+                unique_cert = true
+            }
+            match iv_intersect(x_box, n_box) {
+                .None => {
+                    boxes_pruned += 1u32
+                    continue
+                },
+                .Some(next_box) => {
+                    let next_w = width(next_box)
+                    let prev_w = width(x_box)
+                    if next_w <= tol && (unique_cert || next_w >= prev_w || steps >= 64u32) {
+                        raw_roots.push(RootEnclosure {
+                            interval: next_box,
+                            unique_certified: unique_cert,
+                            iterations: steps + 1u32,
+                        })
+                    } else if next_w <= 0.75f64 * prev_w && next_w < prev_w {
+                        stack.push(NewtonWorkItem {
+                            box_iv: next_box,
+                            unique_cert: unique_cert,
+                            steps: steps + 1u32,
+                        })
+                    } else {
+                        let nm = midpoint(next_box)
+                        if nm > next_box.lo && nm < next_box.hi {
+                            bisections += 1u32
+                            stack.push(NewtonWorkItem {
+                                box_iv: Interval { lo: nm, hi: next_box.hi },
+                                unique_cert: false,
+                                steps: steps + 1u32,
+                            })
+                            stack.push(NewtonWorkItem {
+                                box_iv: Interval { lo: next_box.lo, hi: nm },
+                                unique_cert: false,
+                                steps: steps + 1u32,
+                            })
+                        } else {
+                            raw_roots.push(RootEnclosure {
+                                interval: next_box,
+                                unique_certified: unique_cert,
+                                iterations: steps + 1u32,
+                            })
+                        }
+                    }
+                },
+            }
+        } else {
+            if width(x_box) <= tol || m <= x_box.lo || m >= x_box.hi {
+                raw_roots.push(RootEnclosure {
+                    interval: x_box,
+                    unique_certified: unique_cert,
+                    iterations: steps + 1u32,
+                })
+            } else {
+                bisections += 1u32
+                stack.push(NewtonWorkItem {
+                    box_iv: Interval { lo: m, hi: x_box.hi },
+                    unique_cert: false,
+                    steps: steps + 1u32,
+                })
+                stack.push(NewtonWorkItem {
+                    box_iv: Interval { lo: x_box.lo, hi: m },
+                    unique_cert: false,
+                    steps: steps + 1u32,
+                })
+            }
+        }
+    }
+
+    let converged = stack.len() == 0u64
+    sort_roots_by_lo(mut raw_roots)
+
+    // Merge touching/overlapping enclosures (e.g., roots landing on a bisection midpoint)
+    // and run final uniqueness certification.
+    let merged: Vec<RootEnclosure> = []
+    for i in 0u64..raw_roots.len() {
+        let r = raw_roots[i]
+        if merged.len() > 0u64 {
+            let last_idx = merged.len() - 1u64
+            let prev = merged[last_idx]
+            if overlaps(prev.interval, r.interval) {
+                let hull = iv_hull(prev.interval, r.interval)?
+                let max_it = if prev.iterations > r.iterations { prev.iterations } else { r.iterations }
+                merged[last_idx] = RootEnclosure {
+                    interval: hull,
+                    unique_certified: prev.unique_certified || r.unique_certified,
+                    iterations: max_it,
+                }
+                continue
+            }
+        }
+        merged.push(r)
+    }
+
+    let final_roots: Vec<RootEnclosure> = []
+    for i in 0u64..merged.len() {
+        match try_certify_root(f_di, merged[i], dom, tol)? {
+            .Some(verified) => final_roots.push(verified),
+            .None => { boxes_pruned += 1u32 },
+        }
+    }
+
+    .Ok(IntervalNewtonResult {
+        roots: move final_roots,
+        boxes_evaluated: boxes_evaluated,
+        boxes_pruned: boxes_pruned,
+        bisections: bisections,
+        converged: converged,
+    })
+}
+
+// --- Certified 2D Moore-Skelboe Interval Branch-and-Bound Global Optimizer ---
+
+pub fn Box2D.new(x: Interval, y: Interval) -> Result<Box2D, IntervalError> {
+    let vx = require_valid(x)?
+    let vy = require_valid(y)?
+    .Ok(Box2D { x: vx, y: vy })
+}
+
+pub fn Box2D.max_width(b: Box2D) -> f64 {
+    std.f64.max(bm_interval_arith.width(b.x), bm_interval_arith.width(b.y))
+}
+
+priv fn heap_push(mut heap: Vec<ScoredBox2D>, item: ScoredBox2D) {
+    heap.push(item)
+    let idx = heap.len() - 1u64
+    while idx > 0u64 {
+        let parent = (idx - 1u64) / 2u64
+        if heap[idx].f_range.lo < heap[parent].f_range.lo {
+            let tmp = heap[parent]
+            heap[parent] = heap[idx]
+            heap[idx] = tmp
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut heap: Vec<ScoredBox2D>) -> Option<ScoredBox2D> {
+    if heap.len() == 0u64 {
+        return .None
+    }
+    let top = heap[0u64]
+    let last = try {
+        heap.pop()?
+    } catch {
+        std.NotFound { .. } => return .Some(top),
+    }
+    if heap.len() == 0u64 {
+        return .Some(top)
+    }
+    heap[0u64] = last
+    let n = heap.len()
+    let idx = 0u64
+    while true {
+        let left = 2u64 * idx + 1u64
+        let right = left + 1u64
+        let smallest = idx
+        if left < n && heap[left].f_range.lo < heap[smallest].f_range.lo {
+            smallest = left
+        }
+        if right < n && heap[right].f_range.lo < heap[smallest].f_range.lo {
+            smallest = right
+        }
+        if smallest == idx {
+            break
+        }
+        let tmp = heap[idx]
+        heap[idx] = heap[smallest]
+        heap[smallest] = tmp
+        idx = smallest
+    }
+    .Some(top)
+}
+
+pub fn minimize_global_2d(
+    f_iv: fn(Interval, Interval) -> Result<Interval, IntervalError>,
+    domain: Box2D,
+    tol: f64,
+    max_iters: u32,
+) -> Result<GlobalMin2DResult, IntervalError> {
+    let dom = Box2D.new(domain.x, domain.y)?
+    require_tol_iters(tol, max_iters)?
+
+    let init_range = require_valid(f_iv(dom.x, dom.y)?)?
+    let best_x = midpoint(dom.x)
+    let best_y = midpoint(dom.y)
+    let init_mid = require_valid(f_iv(Interval { lo: best_x, hi: best_x }, Interval { lo: best_y, hi: best_y })?)?
+    let best_hi = std.f64.min(init_range.hi, init_mid.hi)
+    let best_box = dom
+
+    let heap: Vec<ScoredBox2D> = []
+    heap_push(mut heap, ScoredBox2D { box2d: dom, f_range: init_range })
+
+    let boxes_evaluated = 1u32
+    let boxes_pruned = 0u32
+    let iterations = 0u32
+    let converged = false
+    let active_boxes: Vec<ScoredBox2D> = []
+    let global_lo = init_range.lo
+
+    while heap.len() > 0u64 && iterations < max_iters {
+        let cur = match heap_pop(mut heap) {
+            .Some(v) => v,
+            .None => break,
+        }
+        if cur.f_range.lo > best_hi {
+            boxes_pruned += 1u32 + heap.len().to_u32()
+            while heap.len() > 0u64 {
+                let _ = heap.pop() ?? cur
+            }
+            converged = true
+            break
+        }
+
+        global_lo = cur.f_range.lo
+        let cur_w = Box2D.max_width(cur.box2d)
+        if (best_hi - cur.f_range.lo) <= tol && cur_w <= tol {
+            let cmx = midpoint(cur.box2d.x)
+            let cmy = midpoint(cur.box2d.y)
+            let cm_iv = require_valid(f_iv(Interval { lo: cmx, hi: cmx }, Interval { lo: cmy, hi: cmy })?)?
+            if cm_iv.hi <= best_hi {
+                best_hi = cm_iv.hi
+                best_x = cmx
+                best_y = cmy
+                best_box = cur.box2d
+            }
+            active_boxes.push(cur)
+            converged = true
+            break
+        }
+
+        iterations += 1u32
+        let wx = width(cur.box2d.x)
+        let wy = width(cur.box2d.y)
+        let c1 = cur.box2d
+        let c2 = cur.box2d
+        let can_split = false
+
+        if wx >= wy {
+            let mx = midpoint(cur.box2d.x)
+            if mx > cur.box2d.x.lo && mx < cur.box2d.x.hi {
+                c1 = Box2D { x: Interval { lo: cur.box2d.x.lo, hi: mx }, y: cur.box2d.y }
+                c2 = Box2D { x: Interval { lo: mx, hi: cur.box2d.x.hi }, y: cur.box2d.y }
+                can_split = true
+            }
+        } else {
+            let my = midpoint(cur.box2d.y)
+            if my > cur.box2d.y.lo && my < cur.box2d.y.hi {
+                c1 = Box2D { x: cur.box2d.x, y: Interval { lo: cur.box2d.y.lo, hi: my } }
+                c2 = Box2D { x: cur.box2d.x, y: Interval { lo: my, hi: cur.box2d.y.hi } }
+                can_split = true
+            }
+        }
+
+        if !can_split {
+            active_boxes.push(cur)
+            converged = true
+            break
+        }
+
+        let children: Vec<Box2D> = []
+        children.push(c1)
+        children.push(c2)
+        for ci in 0u64..2u64 {
+            let child = children[ci]
+            let fr = require_valid(f_iv(child.x, child.y)?)?
+            boxes_evaluated += 1u32
+            if fr.lo > best_hi {
+                boxes_pruned += 1u32
+                continue
+            }
+            let mx = midpoint(child.x)
+            let my = midpoint(child.y)
+            let fmid = require_valid(f_iv(Interval { lo: mx, hi: mx }, Interval { lo: my, hi: my })?)?
+            if fmid.hi < best_hi {
+                best_hi = fmid.hi
+                best_x = mx
+                best_y = my
+                best_box = child
+            } else if contains(child.x, best_x)
+                && contains(child.y, best_y)
+                && Box2D.max_width(child) < Box2D.max_width(best_box)
+            {
+                best_box = child
+            }
+            if fr.lo > best_hi {
+                boxes_pruned += 1u32
+            } else {
+                heap_push(mut heap, ScoredBox2D { box2d: child, f_range: fr })
+            }
+        }
+    }
+
+    while heap.len() > 0u64 {
+        match heap_pop(mut heap) {
+            .Some(b) => {
+                if b.f_range.lo > best_hi {
+                    boxes_pruned += 1u32
+                } else {
+                    active_boxes.push(b)
+                }
+            },
+            .None => break,
+        }
+    }
+
+    let final_lo = best_hi
+    if active_boxes.len() > 0u64 {
+        final_lo = active_boxes[0u64].f_range.lo
+        for i in 1u64..active_boxes.len() {
+            if active_boxes[i].f_range.lo < final_lo {
+                final_lo = active_boxes[i].f_range.lo
+            }
+        }
+    } else if global_lo < final_lo {
+        final_lo = global_lo
+    }
+    if final_lo > best_hi {
+        final_lo = best_hi
+    }
+
+    .Ok(GlobalMin2DResult {
+        min_value: Interval { lo: canon_zero(final_lo), hi: canon_zero(best_hi) },
+        best_box: best_box,
+        best_x: best_x,
+        best_y: best_y,
+        active_boxes: move active_boxes,
+        boxes_evaluated: boxes_evaluated,
+        boxes_pruned: boxes_pruned,
+        iterations: iterations,
+        converged: converged,
+    })
+}
+
+// --- Standard 2D Global Optimization Benchmarks (Interval Form) ---
+
+/// Rosenbrock function: `(1 - x)^2 + 100 * (y - x^2)^2`, global min `f(1, 1) = 0`.
+pub fn rosenbrock_iv(x: Interval, y: Interval) -> Result<Interval, IntervalError> {
+    let one = Interval { lo: 1.0f64, hi: 1.0f64 }
+    let hundred = Interval { lo: 100.0f64, hi: 100.0f64 }
+    let t1 = iv_sqr(iv_sub(one, x)?)?
+    let t2 = iv_mul(hundred, iv_sqr(iv_sub(y, iv_sqr(x)?)?)?)?
+    iv_add(t1, t2)
+}
+
+/// Himmelblau function: `(x^2 + y - 11)^2 + (x + y^2 - 7)^2`, global min `f* = 0`.
+pub fn himmelblau_iv(x: Interval, y: Interval) -> Result<Interval, IntervalError> {
+    let eleven = Interval { lo: 11.0f64, hi: 11.0f64 }
+    let seven = Interval { lo: 7.0f64, hi: 7.0f64 }
+    let a = iv_sub(iv_add(iv_sqr(x)?, y)?, eleven)?
+    let b = iv_sub(iv_add(x, iv_sqr(y)?)?, seven)?
+    iv_add(iv_sqr(a)?, iv_sqr(b)?)
+}
+
+/// Branin function on `[-5, 10] x [0, 15]`, global min `f* ≈ 0.39788735772973816`.
+pub fn branin_iv(x: Interval, y: Interval) -> Result<Interval, IntervalError> {
+    let pi = pi_interval()
+    let four_pi2 = iv_mul(Interval { lo: 4.0f64, hi: 4.0f64 }, iv_sqr(pi)?)?
+    let b = iv_div(Interval { lo: 5.1f64, hi: 5.1f64 }, four_pi2)?
+    let c = iv_div(Interval { lo: 5.0f64, hi: 5.0f64 }, pi)?
+    let r = Interval { lo: 6.0f64, hi: 6.0f64 }
+    let s = Interval { lo: 10.0f64, hi: 10.0f64 }
+    let eight_pi = iv_mul(Interval { lo: 8.0f64, hi: 8.0f64 }, pi)?
+    let t = iv_div(Interval { lo: 1.0f64, hi: 1.0f64 }, eight_pi)?
+    let one_minus_t = iv_sub(Interval { lo: 1.0f64, hi: 1.0f64 }, t)?
+    let quad_inner = iv_sub(iv_add(iv_sub(y, iv_mul(b, iv_sqr(x)?)?)?, iv_mul(c, x)?)?, r)?
+    let term1 = iv_sqr(quad_inner)?
+    let term2 = iv_mul(iv_mul(s, one_minus_t)?, iv_cos(x)?)?
+    iv_add(iv_add(term1, term2)?, s)
+}
+
+/// 2D Rastrigin function: `20 + (x^2 - 10*cos(2*pi*x)) + (y^2 - 10*cos(2*pi*y))`, global min `f(0, 0) = 0`.
+pub fn rastrigin_iv(x: Interval, y: Interval) -> Result<Interval, IntervalError> {
+    let twenty = Interval { lo: 20.0f64, hi: 20.0f64 }
+    let ten = Interval { lo: 10.0f64, hi: 10.0f64 }
+    let two_pi = iv_mul(Interval { lo: 2.0f64, hi: 2.0f64 }, pi_interval())?
+    let tx = iv_sub(iv_sqr(x)?, iv_mul(ten, iv_cos(iv_mul(two_pi, x)?)?)?)?
+    let ty = iv_sub(iv_sqr(y)?, iv_mul(ten, iv_cos(iv_mul(two_pi, y)?)?)?)?
+    iv_add(iv_add(twenty, tx)?, ty)
+}
+
+// --- Deterministic FNV-1a JSON Snapshots ---
+
+@overflow(wrap)
+pub fn fnv1a_64_str(s: str) -> u64 {
+    let h = FNV64_OFFSET
+    for i in 0u64..s.len() {
+        h ^= s.byte(i).to_u64()
+        h *= FNV64_PRIME
+    }
+    h
+}
+
+priv fn bytes_to_str_safe(out: std.bytes.Bytes) -> str {
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let last_nonzero = 0u64
+    let tmp = frac
+    for idx in 0u64..places {
+        if (tmp % 10u64) != 0u64 {
+            last_nonzero = places - idx
+            break
+        }
+        tmp /= 10u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = (rem / div) % 10u64
+        out.push_byte(B_ZERO + d.to_u8())
+        rem %= div
+        div /= 10u64
+    }
+}
+
+priv fn push_f64_fmt(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax < 1.0e-9f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    let capped = std.f64.min(ax, 1.0e12f64)
+    let scaled = std.f64.round(capped * 1.0e6f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    push_fixed_digits(mut out, frac, 6u64)
+}
+
+priv fn wrap_with_fnv1a(payload: str) -> str {
+    let hash = fnv1a_64_str(payload)
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 36u64)
+    out.push_str(payload)
+    out.push_str(",\"fnv1a64\":")
+    out.push_u64(hash)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+priv fn push_interval_json(mut out: std.bytes.Bytes, iv: Interval) {
+    out.push_str("[")
+    push_f64_fmt(mut out, iv.lo)
+    out.push_str(",")
+    push_f64_fmt(mut out, iv.hi)
+    out.push_str("]")
+}
+
+pub fn snapshot_json() -> str {
+    let payload = "{\"library\":\"bm_interval_arith\",\"version\":\"0.1.0\",\"ops\":[\"widen_down\",\"widen_up\",\"iv_add\",\"iv_sub\",\"iv_mul\",\"iv_div\",\"iv_sqr\",\"iv_pow_u32\",\"iv_sqrt\",\"iv_exp\",\"iv_ln\",\"iv_sin\",\"iv_cos\",\"iv_abs\",\"iv_intersect\",\"iv_hull\"],\"ad\":[\"Dual\",\"DualInterval\"],\"solvers\":[\"interval_newton_roots\",\"minimize_global_2d\"],\"benchmarks\":[\"rosenbrock_iv\",\"himmelblau_iv\",\"branin_iv\",\"rastrigin_iv\"],\"max_iters_cap\":100000"
+    wrap_with_fnv1a(payload)
+}
+
+pub fn Interval.snapshot_json(iv: Interval) -> str {
+    let body = std.bytes.Bytes.with_capacity(96u64)
+    body.push_str("{\"lo\":")
+    push_f64_fmt(mut body, iv.lo)
+    body.push_str(",\"hi\":")
+    push_f64_fmt(mut body, iv.hi)
+    body.push_str(",\"width\":")
+    push_f64_fmt(mut body, bm_interval_arith.width(iv))
+    body.push_str(",\"midpoint\":")
+    push_f64_fmt(mut body, bm_interval_arith.midpoint(iv))
+    wrap_with_fnv1a(bytes_to_str_safe(body))
+}
+
+pub fn IntervalNewtonResult.snapshot_json(res: IntervalNewtonResult) -> str {
+    let body = std.bytes.Bytes.with_capacity(256u64)
+    body.push_str("{\"converged\":")
+    body.push_str(if res.converged { "true" } else { "false" })
+    body.push_str(",\"root_count\":")
+    body.push_u64(res.roots.len())
+    body.push_str(",\"boxes_evaluated\":")
+    body.push_u64(res.boxes_evaluated.to_u64())
+    body.push_str(",\"boxes_pruned\":")
+    body.push_u64(res.boxes_pruned.to_u64())
+    body.push_str(",\"bisections\":")
+    body.push_u64(res.bisections.to_u64())
+    body.push_str(",\"roots\":[")
+    for i in 0u64..res.roots.len() {
+        if i > 0u64 {
+            body.push_str(",")
+        }
+        body.push_str("{\"interval\":")
+        push_interval_json(mut body, res.roots[i].interval)
+        body.push_str(",\"unique_certified\":")
+        body.push_str(if res.roots[i].unique_certified { "true" } else { "false" })
+        body.push_str("}")
+    }
+    body.push_str("]")
+    wrap_with_fnv1a(bytes_to_str_safe(body))
+}
+
+pub fn GlobalMin2DResult.snapshot_json(res: GlobalMin2DResult) -> str {
+    let body = std.bytes.Bytes.with_capacity(256u64)
+    body.push_str("{\"converged\":")
+    body.push_str(if res.converged { "true" } else { "false" })
+    body.push_str(",\"min_value\":")
+    push_interval_json(mut body, res.min_value)
+    body.push_str(",\"best_x\":")
+    push_f64_fmt(mut body, res.best_x)
+    body.push_str(",\"best_y\":")
+    push_f64_fmt(mut body, res.best_y)
+    body.push_str(",\"active_boxes\":")
+    body.push_u64(res.active_boxes.len())
+    body.push_str(",\"boxes_evaluated\":")
+    body.push_u64(res.boxes_evaluated.to_u64())
+    body.push_str(",\"boxes_pruned\":")
+    body.push_u64(res.boxes_pruned.to_u64())
+    body.push_str(",\"iterations\":")
+    body.push_u64(res.iterations.to_u64())
+    wrap_with_fnv1a(bytes_to_str_safe(body))
+}
