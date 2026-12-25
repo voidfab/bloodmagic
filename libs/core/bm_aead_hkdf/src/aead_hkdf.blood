@@ -1,0 +1,929 @@
+// SPDX-License-Identifier: MIT
+namespace bm_aead_hkdf
+
+/// Canonical algorithm identifier for RFC 8439 AEAD_CHACHA20_POLY1305.
+pub const AEAD_ALGORITHM: str = "AEAD_CHACHA20_POLY1305"
+/// Canonical JSON snapshot schema identifier.
+pub const SNAPSHOT_SCHEMA: str = "bm.aead_hkdf.snapshot.v1"
+/// Key length in bytes for ChaCha20-Poly1305 (256 bits).
+pub const KEY_SIZE: u64 = 32u64
+/// Nonce length in bytes for IETF ChaCha20-Poly1305 (96 bits).
+pub const NONCE_SIZE: u64 = 12u64
+/// Poly1305 authentication tag length in bytes (128 bits).
+pub const TAG_SIZE: u64 = 16u64
+/// Poly1305 one-time key length in bytes (256 bits).
+pub const POLY1305_KEY_SIZE: u64 = 32u64
+/// ChaCha20 keystream block length in bytes (512 bits).
+pub const CHACHA20_BLOCK_SIZE: u64 = 64u64
+/// FIPS 180-4 SHA-256 block length in bytes.
+pub const SHA256_BLOCK_SIZE: u64 = 64u64
+/// FIPS 180-4 SHA-256 digest length in bytes.
+pub const SHA256_DIGEST_SIZE: u64 = 32u64
+/// Maximum RFC 5869 HKDF-SHA256 output keying material length in bytes (`255 * 32 = 8160`).
+pub const HKDF_MAX_OKM_LEN: u64 = 8160u64
+
+priv const HMAC_IPAD_BYTE: u8 = 0x36u8
+priv const HMAC_OPAD_BYTE: u8 = 0x5cu8
+priv const MASK26: u64 = 0x3ffffffu64
+priv const MASK32: u64 = 0xffffffffu64
+priv const U64_ALL_ONES: u64 = 0xffffffffffffffffu64
+
+/// Structured fail-closed error variants for AEAD, stream cipher, MAC, and KDF operations.
+@derive(Copy, Eq)
+pub enum CryptoError {
+    /// Key length did not match the required 32 bytes.
+    InvalidKeyLength { expected: u64, actual: u64 },
+    /// Nonce length did not match the required 12 bytes.
+    InvalidNonceLength { expected: u64, actual: u64 },
+    /// Tag length did not match the required 16 bytes.
+    InvalidTagLength { expected: u64, actual: u64 },
+    /// HKDF PRK length was shorter than the SHA-256 digest length (32 bytes).
+    InvalidPrkLength { min_expected: u64, actual: u64 },
+    /// HKDF output length exceeded RFC 5869 maximum (`255 * 32 = 8160`).
+    InvalidOutputLength { requested: u64, max_allowed: u64 },
+    /// ChaCha20 32-bit block counter would overflow while encrypting or decrypting input.
+    CounterOverflow,
+    /// Poly1305 authentication tag verification failed (fail-closed).
+    AuthFailed,
+    /// Hex decoding encountered an odd-length string or non-hex character.
+    InvalidHex,
+}
+
+/// Authenticated ciphertext envelope produced by `aead_seal`.
+pub struct AeadEnvelope {
+    /// Authenticated ciphertext bytes (exact length of input plaintext).
+    pub ciphertext: Vec<u8>,
+    /// 16-byte RFC 8439 Poly1305 authentication tag.
+    pub tag: Vec<u8>,
+    /// Byte length of the associated data bound into the MAC (no raw AAD retained).
+    pub aad_len: u64,
+    /// Tag status label (`"sealed"` for envelopes produced by `aead_seal`).
+    pub tag_status: str,
+}
+
+/// Returns a deterministic diagnostic string for a `CryptoError`.
+pub fn crypto_error_message(err: CryptoError) -> str {
+    let out = std.bytes.Bytes.new()
+    match err {
+        .InvalidKeyLength { expected, actual } => {
+            out.push_str("invalid key length: expected ")
+            out.push_u64(expected)
+            out.push_str(", got ")
+            out.push_u64(actual)
+        },
+        .InvalidNonceLength { expected, actual } => {
+            out.push_str("invalid nonce length: expected ")
+            out.push_u64(expected)
+            out.push_str(", got ")
+            out.push_u64(actual)
+        },
+        .InvalidTagLength { expected, actual } => {
+            out.push_str("invalid tag length: expected ")
+            out.push_u64(expected)
+            out.push_str(", got ")
+            out.push_u64(actual)
+        },
+        .InvalidPrkLength { min_expected, actual } => {
+            out.push_str("invalid hkdf prk length: minimum ")
+            out.push_u64(min_expected)
+            out.push_str(", got ")
+            out.push_u64(actual)
+        },
+        .InvalidOutputLength { requested, max_allowed } => {
+            out.push_str("invalid hkdf output length: requested ")
+            out.push_u64(requested)
+            out.push_str(", max ")
+            out.push_u64(max_allowed)
+        },
+        .CounterOverflow => {
+            out.push_str("chacha20 32-bit block counter overflow")
+        },
+        .AuthFailed => {
+            out.push_str("aead authentication tag verification failed")
+        },
+        .InvalidHex => {
+            out.push_str("invalid hexadecimal string")
+        },
+    }
+    bytes_to_str_lossy(out)
+}
+
+// ===========================================================================
+// Constant-Time Utilities
+// ===========================================================================
+
+/// Constant-time byte-slice equality using a bitwise XOR accumulator with no early exit on mismatch.
+pub fn ct_eq(a: [u8], b: [u8]) -> bool {
+    let len_a = a.len()
+    let len_b = b.len()
+    let len_diff = len_a ^ len_b
+    let n = if len_a < len_b { len_a } else { len_b }
+    let acc: u8 = 0u8
+    for i in 0u64..n {
+        acc = acc | (a[i] ^ b[i])
+    }
+    (len_diff | acc.to_u64()) == 0u64
+}
+
+// ===========================================================================
+// FIPS 180-4 SHA-256 & RFC 2104 HMAC-SHA256
+// ===========================================================================
+
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    let s = n & 31u32
+    if s == 0u32 {
+        x
+    } else {
+        (x >> s) | (x << (32u32 - s))
+    }
+}
+
+priv fn rotl32(x: u32, n: u32) -> u32 {
+    let s = n & 31u32
+    if s == 0u32 {
+        x
+    } else {
+        (x << s) | (x >> (32u32 - s))
+    }
+}
+
+priv fn sha256_iv() -> Vec<u32> {
+    [
+        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+        0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+    ]
+}
+
+priv fn sha256_k() -> Vec<u32> {
+    [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+        0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+        0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+        0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+        0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+        0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+        0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+        0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+        0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+    ]
+}
+
+priv fn read_u32_be(bytes: [u8], off: u64) -> u32 {
+    (bytes[off].to_u32() << 24u32)
+        | (bytes[off + 1u64].to_u32() << 16u32)
+        | (bytes[off + 2u64].to_u32() << 8u32)
+        | bytes[off + 3u64].to_u32()
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, val: u32) {
+    out.push(((val >> 24u32) & 0xffu32).to_u8())
+    out.push(((val >> 16u32) & 0xffu32).to_u8())
+    out.push(((val >> 8u32) & 0xffu32).to_u8())
+    out.push((val & 0xffu32).to_u8())
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(bytes: [u8], off: u64) -> u64 {
+    bytes[off].to_u64()
+        | (bytes[off + 1u64].to_u64() << 8u64)
+        | (bytes[off + 2u64].to_u64() << 16u64)
+        | (bytes[off + 3u64].to_u64() << 24u64)
+        | (bytes[off + 4u64].to_u64() << 32u64)
+        | (bytes[off + 5u64].to_u64() << 40u64)
+        | (bytes[off + 6u64].to_u64() << 48u64)
+        | (bytes[off + 7u64].to_u64() << 56u64)
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, val: u32) {
+    out.push((val & 0xffu32).to_u8())
+    out.push(((val >> 8u32) & 0xffu32).to_u8())
+    out.push(((val >> 16u32) & 0xffu32).to_u8())
+    out.push(((val >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, val: u64) {
+    for i in 0u64..8u64 {
+        out.push(((val >> (i * 8u64)) & 0xffu64).to_u8())
+    }
+}
+
+priv fn sha256_compress(mut state: Vec<u32>, block: [u8], k: [u32]) {
+    let w: Vec<u32> = []
+    for i in 0u64..16u64 {
+        w.push(read_u32_be(block, i * 4u64))
+    }
+    for i in 16u64..64u64 {
+        let x15 = w[i - 15u64]
+        let s0 = rotr32(x15, 7u32) ^ rotr32(x15, 18u32) ^ (x15 >> 3u32)
+        let x2 = w[i - 2u64]
+        let s1 = rotr32(x2, 17u32) ^ rotr32(x2, 19u32) ^ (x2 >> 10u32)
+        let val = w[i - 16u64].wrapping_add(s0).wrapping_add(w[i - 7u64]).wrapping_add(s1)
+        w.push(val)
+    }
+    let a = state[0u64]
+    let b = state[1u64]
+    let c = state[2u64]
+    let d = state[3u64]
+    let e = state[4u64]
+    let f = state[5u64]
+    let g = state[6u64]
+    let h = state[7u64]
+    for i in 0u64..64u64 {
+        let big_s1 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+        let ch = (e & f) ^ ((e ^ 0xffffffffu32) & g)
+        let temp1 = h.wrapping_add(big_s1).wrapping_add(ch).wrapping_add(k[i]).wrapping_add(w[i])
+        let big_s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = big_s0.wrapping_add(maj)
+        h = g
+        g = f
+        f = e
+        e = d.wrapping_add(temp1)
+        d = c
+        c = b
+        b = a
+        a = temp1.wrapping_add(temp2)
+    }
+    state[0u64] = state[0u64].wrapping_add(a)
+    state[1u64] = state[1u64].wrapping_add(b)
+    state[2u64] = state[2u64].wrapping_add(c)
+    state[3u64] = state[3u64].wrapping_add(d)
+    state[4u64] = state[4u64].wrapping_add(e)
+    state[5u64] = state[5u64].wrapping_add(f)
+    state[6u64] = state[6u64].wrapping_add(g)
+    state[7u64] = state[7u64].wrapping_add(h)
+}
+
+/// Computes the 32-byte FIPS 180-4 SHA-256 digest of `data`.
+pub fn sha256(data: [u8]) -> Vec<u8> {
+    let state = sha256_iv()
+    let k = sha256_k()
+    let block: Vec<u8> = []
+    for _i in 0u64..SHA256_BLOCK_SIZE {
+        block.push(0u8)
+    }
+    let blen = 0u64
+    let n = data.len()
+    let i = 0u64
+    while i < n {
+        let space = SHA256_BLOCK_SIZE - blen
+        let rem = n - i
+        let take = if rem < space { rem } else { space }
+        for j in 0u64..take {
+            block[blen + j] = data[i + j]
+        }
+        blen = blen + take
+        i = i + take
+        if blen == SHA256_BLOCK_SIZE {
+            sha256_compress(mut state, block, k)
+            blen = 0u64
+        }
+    }
+    let total_bits = n << 3u64
+    block[blen] = 0x80u8
+    blen = blen + 1u64
+    if blen > 56u64 {
+        while blen < SHA256_BLOCK_SIZE {
+            block[blen] = 0u8
+            blen = blen + 1u64
+        }
+        sha256_compress(mut state, block, k)
+        blen = 0u64
+    }
+    while blen < 56u64 {
+        block[blen] = 0u8
+        blen = blen + 1u64
+    }
+    for b_idx in 0u64..8u64 {
+        let shift = (7u64 - b_idx) * 8u64
+        block[56u64 + b_idx] = ((total_bits >> shift) & 0xffu64).to_u8()
+    }
+    sha256_compress(mut state, block, k)
+    let out: Vec<u8> = []
+    for s_idx in 0u64..8u64 {
+        push_u32_be(mut out, state[s_idx])
+    }
+    out
+}
+
+/// Computes the 32-byte RFC 2104 / RFC 4231 HMAC-SHA256 MAC for `key` and `msg`.
+pub fn hmac_sha256(key: [u8], msg: [u8]) -> Vec<u8> {
+    let key_block: Vec<u8> = []
+    if key.len() > SHA256_BLOCK_SIZE {
+        let hashed = sha256(key)
+        for i in 0u64..SHA256_DIGEST_SIZE {
+            key_block.push(hashed[i])
+        }
+        for _i in SHA256_DIGEST_SIZE..SHA256_BLOCK_SIZE {
+            key_block.push(0u8)
+        }
+    } else {
+        for i in 0u64..key.len() {
+            key_block.push(key[i])
+        }
+        for _i in key.len()..SHA256_BLOCK_SIZE {
+            key_block.push(0u8)
+        }
+    }
+
+    let inner: Vec<u8> = []
+    for i in 0u64..SHA256_BLOCK_SIZE {
+        inner.push(key_block[i] ^ HMAC_IPAD_BYTE)
+    }
+    for i in 0u64..msg.len() {
+        inner.push(msg[i])
+    }
+    let inner_hash = sha256(inner)
+
+    let outer: Vec<u8> = []
+    for i in 0u64..SHA256_BLOCK_SIZE {
+        outer.push(key_block[i] ^ HMAC_OPAD_BYTE)
+    }
+    for i in 0u64..SHA256_DIGEST_SIZE {
+        outer.push(inner_hash[i])
+    }
+    sha256(outer)
+}
+
+/// Verifies an HMAC-SHA256 tag in constant time via `ct_eq`.
+pub fn hmac_sha256_verify(key: [u8], msg: [u8], tag: [u8]) -> bool {
+    let expected = hmac_sha256(key, msg)
+    ct_eq(expected, tag)
+}
+
+// ===========================================================================
+// RFC 5869 HKDF-SHA256
+// ===========================================================================
+
+/// Computes the 32-byte pseudorandom key (PRK) per RFC 5869 §2.2 (`HKDF-Extract`).
+pub fn hkdf_extract(salt: [u8], ikm: [u8]) -> Vec<u8> {
+    if salt.len() == 0u64 {
+        let zero_salt: Vec<u8> = []
+        for _i in 0u64..SHA256_DIGEST_SIZE {
+            zero_salt.push(0u8)
+        }
+        hmac_sha256(zero_salt, ikm)
+    } else {
+        hmac_sha256(salt, ikm)
+    }
+}
+
+/// Expands `prk` and `info` into `okm_len` bytes per RFC 5869 §2.3 (`HKDF-Expand`).
+/// Enforces `prk.len() >= 32` and `okm_len <= 255 * 32 = 8160`.
+pub fn hkdf_expand(prk: [u8], info: [u8], okm_len: u64) -> Result<Vec<u8>, CryptoError> {
+    if prk.len() < SHA256_DIGEST_SIZE {
+        return .Err(.InvalidPrkLength {
+            min_expected: SHA256_DIGEST_SIZE,
+            actual: prk.len(),
+        })
+    }
+    if okm_len > HKDF_MAX_OKM_LEN {
+        return .Err(.InvalidOutputLength {
+            requested: okm_len,
+            max_allowed: HKDF_MAX_OKM_LEN,
+        })
+    }
+    if okm_len == 0u64 {
+        return .Ok([])
+    }
+    let blocks = (okm_len + SHA256_DIGEST_SIZE - 1u64) / SHA256_DIGEST_SIZE
+    let okm: Vec<u8> = []
+    let prev: Vec<u8> = []
+    for counter in 1u64..(blocks + 1u64) {
+        let input: Vec<u8> = []
+        for i in 0u64..prev.len() {
+            input.push(prev[i])
+        }
+        for i in 0u64..info.len() {
+            input.push(info[i])
+        }
+        input.push((counter & 0xffu64).to_u8())
+        let t = hmac_sha256(prk, input)
+        let rem = okm_len - okm.len()
+        let take = if rem < SHA256_DIGEST_SIZE { rem } else { SHA256_DIGEST_SIZE }
+        for i in 0u64..take {
+            okm.push(t[i])
+        }
+        prev = t
+    }
+    .Ok(okm)
+}
+
+/// One-shot RFC 5869 HKDF-SHA256 (`hkdf_extract` followed by `hkdf_expand`).
+pub fn hkdf_derive(salt: [u8], ikm: [u8], info: [u8], okm_len: u64) -> Result<Vec<u8>, CryptoError> {
+    let prk = hkdf_extract(salt, ikm)
+    hkdf_expand(prk, info, okm_len)
+}
+
+// ===========================================================================
+// RFC 8439 ChaCha20 Stream Cipher
+// ===========================================================================
+
+priv fn chacha20_quarter_round(mut s: Vec<u32>, a: u64, b: u64, c: u64, d: u64) {
+    s[a] = s[a].wrapping_add(s[b])
+    s[d] = rotl32(s[d] ^ s[a], 16u32)
+    s[c] = s[c].wrapping_add(s[d])
+    s[b] = rotl32(s[b] ^ s[c], 12u32)
+    s[a] = s[a].wrapping_add(s[b])
+    s[d] = rotl32(s[d] ^ s[a], 8u32)
+    s[c] = s[c].wrapping_add(s[d])
+    s[b] = rotl32(s[b] ^ s[c], 7u32)
+}
+
+/// Generates one 64-byte RFC 8439 §2.3 ChaCha20 keystream block (20 rounds).
+pub fn chacha20_block(key32: [u8], counter: u32, nonce12: [u8]) -> Result<Vec<u8>, CryptoError> {
+    if key32.len() != KEY_SIZE {
+        return .Err(.InvalidKeyLength { expected: KEY_SIZE, actual: key32.len() })
+    }
+    if nonce12.len() != NONCE_SIZE {
+        return .Err(.InvalidNonceLength { expected: NONCE_SIZE, actual: nonce12.len() })
+    }
+    let init: Vec<u32> = [
+        0x61707865u32,
+        0x3320646eu32,
+        0x79622d32u32,
+        0x6b206574u32,
+        read_u32_le(key32, 0u64),
+        read_u32_le(key32, 4u64),
+        read_u32_le(key32, 8u64),
+        read_u32_le(key32, 12u64),
+        read_u32_le(key32, 16u64),
+        read_u32_le(key32, 20u64),
+        read_u32_le(key32, 24u64),
+        read_u32_le(key32, 28u64),
+        counter,
+        read_u32_le(nonce12, 0u64),
+        read_u32_le(nonce12, 4u64),
+        read_u32_le(nonce12, 8u64),
+    ]
+    let work: Vec<u32> = []
+    for i in 0u64..16u64 {
+        work.push(init[i])
+    }
+    for _r in 0u64..10u64 {
+        chacha20_quarter_round(mut work, 0u64, 4u64, 8u64, 12u64)
+        chacha20_quarter_round(mut work, 1u64, 5u64, 9u64, 13u64)
+        chacha20_quarter_round(mut work, 2u64, 6u64, 10u64, 14u64)
+        chacha20_quarter_round(mut work, 3u64, 7u64, 11u64, 15u64)
+        chacha20_quarter_round(mut work, 0u64, 5u64, 10u64, 15u64)
+        chacha20_quarter_round(mut work, 1u64, 6u64, 11u64, 12u64)
+        chacha20_quarter_round(mut work, 2u64, 7u64, 8u64, 13u64)
+        chacha20_quarter_round(mut work, 3u64, 4u64, 9u64, 14u64)
+    }
+    let out: Vec<u8> = []
+    for i in 0u64..16u64 {
+        push_u32_le(mut out, work[i].wrapping_add(init[i]))
+    }
+    .Ok(out)
+}
+
+/// Encrypts or decrypts `data` with RFC 8439 §2.4 ChaCha20 starting at `counter`.
+pub fn chacha20_xor(
+    key32: [u8],
+    counter: u32,
+    nonce12: [u8],
+    data: [u8],
+) -> Result<Vec<u8>, CryptoError> {
+    if key32.len() != KEY_SIZE {
+        return .Err(.InvalidKeyLength { expected: KEY_SIZE, actual: key32.len() })
+    }
+    if nonce12.len() != NONCE_SIZE {
+        return .Err(.InvalidNonceLength { expected: NONCE_SIZE, actual: nonce12.len() })
+    }
+    let n = data.len()
+    if n == 0u64 {
+        return .Ok([])
+    }
+    let blocks = (n + CHACHA20_BLOCK_SIZE - 1u64) / CHACHA20_BLOCK_SIZE
+    let last_counter = counter.to_u64() + (blocks - 1u64)
+    if last_counter > MASK32 {
+        return .Err(.CounterOverflow)
+    }
+    let out: Vec<u8> = []
+    let off = 0u64
+    let blk_idx = 0u64
+    while off < n {
+        let cur_counter = (counter.to_u64() + blk_idx).to_u32()
+        let ks = chacha20_block(key32, cur_counter, nonce12)?
+        let rem = n - off
+        let take = if rem < CHACHA20_BLOCK_SIZE { rem } else { CHACHA20_BLOCK_SIZE }
+        for j in 0u64..take {
+            out.push(data[off + j] ^ ks[j])
+        }
+        off = off + take
+        blk_idx = blk_idx + 1u64
+    }
+    .Ok(out)
+}
+
+// ===========================================================================
+// RFC 8439 Poly1305 One-Time MAC (Exact 5x26-Bit Limbs in u64, Mod 2^130 - 5)
+// ===========================================================================
+
+/// Computes the 16-byte RFC 8439 §2.5 Poly1305 one-time MAC using overflow-free 5x26-bit limbs.
+pub fn poly1305_mac(otk32: [u8], msg: [u8]) -> Result<Vec<u8>, CryptoError> {
+    if otk32.len() != POLY1305_KEY_SIZE {
+        return .Err(.InvalidKeyLength { expected: POLY1305_KEY_SIZE, actual: otk32.len() })
+    }
+
+    // RFC 8439 §2.5 clamping on r = otk32[0..16].
+    let rc: Vec<u8> = []
+    for i in 0u64..16u64 {
+        rc.push(otk32[i])
+    }
+    rc[3u64] = rc[3u64] & 0x0fu8
+    rc[7u64] = rc[7u64] & 0x0fu8
+    rc[11u64] = rc[11u64] & 0x0fu8
+    rc[15u64] = rc[15u64] & 0x0fu8
+    rc[4u64] = rc[4u64] & 0xfcu8
+    rc[8u64] = rc[8u64] & 0xfcu8
+    rc[12u64] = rc[12u64] & 0xfcu8
+
+    let r_lo = read_u64_le(rc, 0u64)
+    let r_hi = read_u64_le(rc, 8u64)
+    let r0 = r_lo & MASK26
+    let r1 = (r_lo >> 26u64) & MASK26
+    let r2 = ((r_lo >> 52u64) | (r_hi << 12u64)) & MASK26
+    let r3 = (r_hi >> 14u64) & MASK26
+    let r4 = (r_hi >> 40u64) & MASK26
+
+    // Precomputed 5*r_i factors for reduction modulo 2^130 - 5 (2^130 == 5 mod p).
+    let s1 = r1 * 5u64
+    let s2 = r2 * 5u64
+    let s3 = r3 * 5u64
+    let s4 = r4 * 5u64
+
+    let pad0 = read_u32_le(otk32, 16u64).to_u64()
+    let pad1 = read_u32_le(otk32, 20u64).to_u64()
+    let pad2 = read_u32_le(otk32, 24u64).to_u64()
+    let pad3 = read_u32_le(otk32, 28u64).to_u64()
+
+    let h0 = 0u64
+    let h1 = 0u64
+    let h2 = 0u64
+    let h3 = 0u64
+    let h4 = 0u64
+
+    let buf: Vec<u8> = []
+    for _i in 0u64..17u64 {
+        buf.push(0u8)
+    }
+
+    let n = msg.len()
+    let off = 0u64
+    while off < n {
+        let rem = n - off
+        let take = if rem < 16u64 { rem } else { 16u64 }
+        for i in 0u64..17u64 {
+            buf[i] = 0u8
+        }
+        for i in 0u64..take {
+            buf[i] = msg[off + i]
+        }
+        // RFC 8439 §2.5: append 0x01 byte immediately after block bytes.
+        buf[take] = 1u8
+
+        let blo = read_u64_le(buf, 0u64)
+        let bhi = read_u64_le(buf, 8u64)
+        let btop = buf[16u64].to_u64()
+
+        h0 = h0 + (blo & MASK26)
+        h1 = h1 + ((blo >> 26u64) & MASK26)
+        h2 = h2 + (((blo >> 52u64) | (bhi << 12u64)) & MASK26)
+        h3 = h3 + ((bhi >> 14u64) & MASK26)
+        h4 = h4 + ((bhi >> 40u64) | (btop << 24u64))
+
+        // Schoolbook multiplication mod 2^130 - 5: each sum < 2^58, strictly overflow-free in u64.
+        let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
+        let d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
+        let d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
+        let d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
+        let d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
+
+        let c = d0 >> 26u64
+        h0 = d0 & MASK26
+        d1 = d1 + c
+        c = d1 >> 26u64
+        h1 = d1 & MASK26
+        d2 = d2 + c
+        c = d2 >> 26u64
+        h2 = d2 & MASK26
+        d3 = d3 + c
+        c = d3 >> 26u64
+        h3 = d3 & MASK26
+        d4 = d4 + c
+        c = d4 >> 26u64
+        h4 = d4 & MASK26
+        h0 = h0 + c * 5u64
+        c = h0 >> 26u64
+        h0 = h0 & MASK26
+        h1 = h1 + c
+
+        off = off + take
+    }
+
+    // Complete carry propagation so all five limbs are strictly < 2^26.
+    let c = h1 >> 26u64
+    h1 = h1 & MASK26
+    h2 = h2 + c
+    c = h2 >> 26u64
+    h2 = h2 & MASK26
+    h3 = h3 + c
+    c = h3 >> 26u64
+    h3 = h3 & MASK26
+    h4 = h4 + c
+    c = h4 >> 26u64
+    h4 = h4 & MASK26
+    h0 = h0 + c * 5u64
+    c = h0 >> 26u64
+    h0 = h0 & MASK26
+    h1 = h1 + c
+    c = h1 >> 26u64
+    h1 = h1 & MASK26
+    h2 = h2 + c
+    c = h2 >> 26u64
+    h2 = h2 & MASK26
+    h3 = h3 + c
+    c = h3 >> 26u64
+    h3 = h3 & MASK26
+    h4 = h4 + c
+
+    // Constant-time conditional subtraction of p = 2^130 - 5 via g = h + 5 - 2^130.
+    let g0 = h0 + 5u64
+    let cg = g0 >> 26u64
+    g0 = g0 & MASK26
+    let g1 = h1 + cg
+    cg = g1 >> 26u64
+    g1 = g1 & MASK26
+    let g2 = h2 + cg
+    cg = g2 >> 26u64
+    g2 = g2 & MASK26
+    let g3 = h3 + cg
+    cg = g3 >> 26u64
+    g3 = g3 & MASK26
+    let g4 = h4.wrapping_add(cg).wrapping_sub(1u64 << 26u64)
+
+    let mask = (g4 >> 63u64).wrapping_sub(1u64)
+    let nmask = mask ^ U64_ALL_ONES
+    h0 = (h0 & nmask) | (g0 & mask)
+    h1 = (h1 & nmask) | (g1 & mask)
+    h2 = (h2 & nmask) | (g2 & mask)
+    h3 = (h3 & nmask) | (g3 & mask)
+    h4 = (h4 & nmask) | (g4 & mask)
+
+    // Repack 5x26-bit limbs into 4x32-bit words (mod 2^128) and add pad s.
+    let w0 = (h0 | (h1 << 26u64)) & MASK32
+    let w1 = ((h1 >> 6u64) | (h2 << 20u64)) & MASK32
+    let w2 = ((h2 >> 12u64) | (h3 << 14u64)) & MASK32
+    let w3 = ((h3 >> 18u64) | (h4 << 8u64)) & MASK32
+
+    let f0 = w0 + pad0
+    let f1 = w1 + pad1 + (f0 >> 32u64)
+    let f2 = w2 + pad2 + (f1 >> 32u64)
+    let f3 = w3 + pad3 + (f2 >> 32u64)
+
+    let tag: Vec<u8> = []
+    push_u32_le(mut tag, (f0 & MASK32).to_u32())
+    push_u32_le(mut tag, (f1 & MASK32).to_u32())
+    push_u32_le(mut tag, (f2 & MASK32).to_u32())
+    push_u32_le(mut tag, (f3 & MASK32).to_u32())
+    .Ok(tag)
+}
+
+// ===========================================================================
+// RFC 8439 §2.8 AEAD_CHACHA20_POLY1305
+// ===========================================================================
+
+priv fn poly1305_key_gen(key32: [u8], nonce12: [u8]) -> Result<Vec<u8>, CryptoError> {
+    let block0 = chacha20_block(key32, 0u32, nonce12)?
+    let otk: Vec<u8> = []
+    for i in 0u64..POLY1305_KEY_SIZE {
+        otk.push(block0[i])
+    }
+    .Ok(otk)
+}
+
+priv fn push_pad16(mut buf: Vec<u8>, len: u64) {
+    let rem = len % 16u64
+    if rem != 0u64 {
+        let pad = 16u64 - rem
+        for _i in 0u64..pad {
+            buf.push(0u8)
+        }
+    }
+}
+
+priv fn build_aead_mac_data(aad: [u8], ciphertext: [u8]) -> Vec<u8> {
+    let mac_data: Vec<u8> = []
+    for i in 0u64..aad.len() {
+        mac_data.push(aad[i])
+    }
+    push_pad16(mut mac_data, aad.len())
+    for i in 0u64..ciphertext.len() {
+        mac_data.push(ciphertext[i])
+    }
+    push_pad16(mut mac_data, ciphertext.len())
+    push_u64_le(mut mac_data, aad.len())
+    push_u64_le(mut mac_data, ciphertext.len())
+    mac_data
+}
+
+/// Seals `plaintext` and authenticates `aad` using RFC 8439 AEAD_CHACHA20_POLY1305.
+pub fn aead_seal(
+    key32: [u8],
+    nonce12: [u8],
+    aad: [u8],
+    plaintext: [u8],
+) -> Result<AeadEnvelope, CryptoError> {
+    if key32.len() != KEY_SIZE {
+        return .Err(.InvalidKeyLength { expected: KEY_SIZE, actual: key32.len() })
+    }
+    if nonce12.len() != NONCE_SIZE {
+        return .Err(.InvalidNonceLength { expected: NONCE_SIZE, actual: nonce12.len() })
+    }
+    let otk = poly1305_key_gen(key32, nonce12)?
+    let ct = chacha20_xor(key32, 1u32, nonce12, plaintext)?
+    let mac_data = build_aead_mac_data(aad, ct)
+    let tag = poly1305_mac(otk, mac_data)?
+    .Ok(AeadEnvelope {
+        ciphertext: ct,
+        tag: tag,
+        aad_len: aad.len(),
+        tag_status: "sealed",
+    })
+}
+
+/// Opens and authenticates `ciphertext` with `aad` and `tag16` per RFC 8439 §2.8.
+/// Verifies the Poly1305 tag via `ct_eq` BEFORE decrypting; fails closed with `AuthFailed` on any mismatch.
+pub fn aead_open(
+    key32: [u8],
+    nonce12: [u8],
+    aad: [u8],
+    ciphertext: [u8],
+    tag16: [u8],
+) -> Result<Vec<u8>, CryptoError> {
+    if key32.len() != KEY_SIZE {
+        return .Err(.InvalidKeyLength { expected: KEY_SIZE, actual: key32.len() })
+    }
+    if nonce12.len() != NONCE_SIZE {
+        return .Err(.InvalidNonceLength { expected: NONCE_SIZE, actual: nonce12.len() })
+    }
+    if tag16.len() != TAG_SIZE {
+        return .Err(.InvalidTagLength { expected: TAG_SIZE, actual: tag16.len() })
+    }
+    let otk = poly1305_key_gen(key32, nonce12)?
+    let mac_data = build_aead_mac_data(aad, ciphertext)
+    let expected_tag = poly1305_mac(otk, mac_data)?
+    if !ct_eq(expected_tag, tag16) {
+        return .Err(.AuthFailed)
+    }
+    chacha20_xor(key32, 1u32, nonce12, ciphertext)
+}
+
+/// Convenience wrapper opening an `AeadEnvelope` via `aead_open`.
+pub fn aead_open_envelope(
+    key32: [u8],
+    nonce12: [u8],
+    aad: [u8],
+    env: AeadEnvelope,
+) -> Result<Vec<u8>, CryptoError> {
+    bm_aead_hkdf.aead_open(key32, nonce12, aad, env.ciphertext, env.tag)
+}
+
+// ===========================================================================
+// Zero-Secret Canonical Snapshot
+// ===========================================================================
+
+/// Emits a deterministic canonical JSON metadata snapshot for `env`.
+/// Never prints raw keys, nonces, plaintext, AAD bytes, ciphertext bytes, or tag bytes.
+pub fn snapshot_json(env: AeadEnvelope) -> str {
+    let out = std.bytes.Bytes.new()
+    let status = if env.tag.len() != TAG_SIZE {
+        "invalid_tag_length"
+    } else if env.tag_status.len() == 0u64 {
+        "present"
+    } else {
+        env.tag_status
+    }
+    out.push_str("{\"schema\":")
+    push_json_escaped(mut out, SNAPSHOT_SCHEMA)
+    out.push_str(",\"algorithm\":")
+    push_json_escaped(mut out, AEAD_ALGORITHM)
+    out.push_str(",\"aad_len\":")
+    out.push_u64(env.aad_len)
+    out.push_str(",\"ciphertext_len\":")
+    out.push_u64(env.ciphertext.len())
+    out.push_str(",\"tag_len\":")
+    out.push_u64(env.tag.len())
+    out.push_str(",\"tag_status\":")
+    push_json_escaped(mut out, status)
+    out.push_str(",\"secrets_redacted\":true}")
+    bytes_to_str_lossy(out)
+}
+
+/// Convenience method delegating to `bm_aead_hkdf.snapshot_json`.
+pub fn AeadEnvelope.snapshot_json(env: AeadEnvelope) -> str {
+    bm_aead_hkdf.snapshot_json(env)
+}
+
+// ===========================================================================
+// Hexadecimal Encoding & Decoding Helpers
+// ===========================================================================
+
+/// Encodes `bytes` as lowercase hexadecimal ASCII.
+pub fn bytes_to_hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        push_hex_nibble(mut out, (b >> 4u8) & 0x0fu8)
+        push_hex_nibble(mut out, b & 0x0fu8)
+    }
+    bytes_to_str_lossy(out)
+}
+
+/// Decodes a hexadecimal ASCII string (upper or lower case) into bytes.
+pub fn hex_to_bytes(hex: str) -> Result<Vec<u8>, CryptoError> {
+    let n = hex.len()
+    if (n & 1u64) != 0u64 {
+        return .Err(.InvalidHex)
+    }
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < n {
+        let hi = decode_hex_nibble(hex.byte(i))?
+        let lo = decode_hex_nibble(hex.byte(i + 1u64))?
+        out.push((hi << 4u8) | lo)
+        i = i + 2u64
+    }
+    .Ok(out)
+}
+
+priv fn decode_hex_nibble(b: u8) -> Result<u8, CryptoError> {
+    if b >= 48u8 && b <= 57u8 {
+        .Ok(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Ok(b - 87u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Ok(b - 55u8)
+    } else {
+        .Err(.InvalidHex)
+    }
+}
+
+priv fn push_hex_nibble(mut out: std.bytes.Bytes, n: u8) {
+    if n < 10u8 {
+        out.push_byte(48u8 + n)
+    } else {
+        out.push_byte(87u8 + n)
+    }
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            push_hex_nibble(mut out, (b >> 4u8) & 0x0fu8)
+            push_hex_nibble(mut out, b & 0x0fu8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
