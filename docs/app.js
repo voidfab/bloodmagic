@@ -1400,6 +1400,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 256 KiB static slab · 0 B/frame churn",
     code: `// web_term_gfx — zero-import 3D Terminal Rasterizer + Braille Charts + ANSI Diff
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "quantum_sim",
+    cmdId: 69,
+    name: "Quantum Sim Studio",
+    tag: "QASM-STATEVEC / GROVER-QPE / SURFACE-QEC / LINDBLAD",
+    primitive: "bm_qubit_sim + bm_quantum_algos + bm_stabilizer_qec + bm_density_matrix",
+    gpuMs: "0.84 ms",
+    wgslLines: "OpenQASM 2.0 + Grover/QPE/Teleport + d=5 Surface Code MWPM + 3D Bloch Lindblad RK4",
+    href: "./web_quantum_sim/",
+    tagline: "Quantum computing & QEC workbench: 12Q statevector & CHSH Bell violation, Grover/QPE/Teleportation, 256Q CHP stabilizer & d=5 Surface Code MWPM, and RK4 Lindblad Bloch-sphere dynamics.",
+    guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.84 ms Metal",
+    code: `// web_quantum_sim — zero-import Statevector + Grover/QPE + Surface QEC + Lindblad
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

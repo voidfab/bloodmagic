@@ -158,7 +158,10 @@ const StudioAvailability = (() => {
     bm_interval_arith: ["web_algebra_compute", 3, "Interval Newton & 2D Global B&B"],
     bm_term_mesh_gen: ["web_term_gfx", 0, "Complex 3D Meshes & .OBJ"],
     bm_term_chart: ["web_term_gfx", 1, "Braille Scope, OHLCV & Spectrogram"],
-    bm_term_diff: ["web_term_gfx", 3, "Double-Buffered ANSI Diff & Bandwidth"]
+    bm_term_diff: ["web_term_gfx", 3, "Double-Buffered ANSI Diff & Bandwidth"],
+    bm_quantum_algos: ["web_quantum_sim", 1, "Grover, QPE & Teleportation"],
+    bm_stabilizer_qec: ["web_quantum_sim", 2, "Surface Code d=5, Steane & 5Q QEC"],
+    bm_density_matrix: ["web_quantum_sim", 3, "Bloch Sphere, Lindblad & Kraus Noise"]
   };
 
   // Only describe a platform requirement when the example really needs it.
