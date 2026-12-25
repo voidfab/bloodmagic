@@ -164,7 +164,10 @@ const StudioAvailability = (() => {
     bm_density_matrix: ["web_quantum_sim", 3, "Bloch Sphere, Lindblad & Kraus Noise"],
     bm_glyphfit_charsets: ["web_glyphfit", 1, "11 Analytical 6D Charsets (Sextant64 / Braille256)"],
     bm_glyphfit_color: ["web_glyphfit", 2, "2-Cluster K-Means RGBA & 8 Perceptual Palettes"],
-    bm_glyphfit_sticky: ["web_glyphfit", 3, "Temporal Stickiness Anti-Flicker (9 B/cell)"]
+    bm_glyphfit_sticky: ["web_glyphfit", 3, "Temporal Stickiness Anti-Flicker (9 B/cell)"],
+    bm_attn_kv: ["web_edge_ml", 1, "RoPE (Std/NTK/YaRN), GQA & SlidingWindow KV-Cache"],
+    bm_mel_vad: ["web_edge_ml", 2, "Streaming 80-Bin Log-Mel, MFCC & Endpointing VAD"],
+    bm_lora_adapt: ["web_edge_ml", 3, "LoRA Bank, Temperature Calibration & PR Floors"]
   };
 
   // Only describe a platform requirement when the example really needs it.

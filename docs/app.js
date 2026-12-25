@@ -1428,6 +1428,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 24 exports · 0.71 ms Metal",
     code: `// web_glyphfit — zero-import 6D ShapeVector + 2-Means Color + Sticky Anti-Flicker
 set_mode(0); set_charset(2); set_sticky_tol(0.05); step_studio(0.016);`
+  },
+  {
+    id: "edge_ml",
+    cmdId: 71,
+    name: "Edge ML Studio",
+    tag: "Q8-Q4K-QUANT / ROPE-GQA-KV / LOG-MEL-VAD / LORA-CALIB",
+    primitive: "bm_tensor_quant + bm_attn_kv + bm_mel_vad + bm_lora_adapt",
+    gpuMs: "0.60 ms",
+    wgslLines: "Q8_0/Q4_0/Q4_K + RoPE/GQA KV-Cache + 80-bin Log-Mel/VAD + LoRA/TempScale PR-Floors",
+    href: "./web_edge_ml/",
+    tagline: "20,000+ API Links Milestone: Zero-alloc on-device neural inference workbench — Q8_0/Q4_0/Q4_K quantization & RMSNorm/SwiGLU, Standard/NTK/YaRN RoPE + 8:2 GQA SlidingWindow KV-cache, 63.2 KiB 80-bin Log-Mel/MFCC/VAD, and multi-rank LoRA + Temperature Scaling ECE & Recall@PrecisionFloor.",
+    guarantees: "caps: [] · 0 WASM imports · 31 exports · 0.60 ms Metal",
+    code: `// web_edge_ml — zero-import Quant + RoPE/KV + Log-Mel/VAD + LoRA/Calib
+set_mode(0); set_quant_scheme(2); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
