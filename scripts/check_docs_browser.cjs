@@ -60,6 +60,11 @@ async function checkGuides(page) {
         assert.deepEqual(await links.allTextContents(), [pkg], "Package name changed in the guide");
       }
     }
+    if (url.includes("read=blueprints")) {
+      await page.waitForSelector("#export-and-reopen");
+      assert.equal(await page.locator('.guide-content a[href$="/api/bm_map_plans.html"]').count(), 1);
+      assert.ok(await page.locator('.guide-content a[href*="web_blueprint_studio/"]').count());
+    }
     if (url.includes("read=cartography")) {
       const modes = await page.locator('.guide-content a[href*="web_map_studio/"]').evaluateAll(links =>
         links.map(a => new URL(a.href).searchParams.get("mode")));

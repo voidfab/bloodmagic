@@ -1,0 +1,95 @@
+# Blueprints and multilevel wireframes
+
+[Open Blueprint Studio](../web_blueprint_studio/) · [Plan](../web_blueprint_studio/?mode=1) · [Wireframe](../web_blueprint_studio/?mode=2) · [API](../api/bm_map_plans.html)
+
+Pick **Transfer deck** in the Pier 09 sample. The orange lines in the wireframe belong to that sheet. Choose a member in 3D to select its path in the plan. Drag a square handle in the plan to move a vertex. **Undo** restores the original.
+
+Use **Separate** to pull the levels apart for inspection. **Isolate level** limits the wireframe to the current floor. The eye beside a floor controls its 3D visibility. Plan editing remains available on hidden floors. Choose **Start orbit** for a slow turntable view. Drag in the wireframe to take over the orbit, Shift-drag to pan, and scroll or pinch to zoom. **Fit** frames both views.
+
+## Trace a practice sheet
+
+The [pump annex PDF](../web_blueprint_studio/samples/pump-annex.pdf) has three schematic sheets. Each has a 20,000 mm dimension and the same grid. The [practice DXF](../web_blueprint_studio/samples/pump-annex.dxf) provides separate CAD linework. Both files are also available from **Open**.
+
+1. Choose **Open**, **Start a new project**, then **Trace a PDF**. Select page 1 and choose **Use page**. The drawing appears as an underlay. **Blueprint ink** brings dark paper lines onto the blue grid. **Original scan** restores the paper colours.
+2. **Scale** starts automatically. Zoom in and pick the two slashed ticks on the 20,000 mm dimension near the bottom. Enter **20** if your display unit is metres. The new scale applies to the sheet and every trace on that level.
+3. Choose **Align**. Pick the column centre at grid A1 for the origin, then E1 to set the positive X direction. **Measure** between A1 and A6 to check the perpendicular span of 30 m. Pick the same marks on later sheets.
+4. Choose **Trace** and select **Frame** in Linework. Follow the outer perimeter, including the steps on either side. Each pick previews the next span in the wireframe. **Close loop** joins the last point to the first. For a single span or open path use **Finish**.
+5. Set the floor elevation to 0 m and height to 6 m. Choose **Open**, **Add a level above**, **Trace a PDF** and page 2. Repeat the scale and alignment steps. Enable **Level below** to see the lower outline and snap to its registered points.
+6. Trace the two side platforms with **Deck**. Close each loop. On page 3, try **Beam** for the cross members. Select **Front** to check elevations, then orbit to inspect the joints.
+
+On a phone, use the level menu in the plan header and the profile menu above the drawing. A scan supplies pixels. Only the lines you trace become structure. A two-point scale assumes uniform dimensions in X and Y. Rectify camera perspective or stretched scans before import. Check a second known distance after registration.
+
+## Bring your own drawings
+
+Use **Open** or drop a local file on the workspace. Choose a new project, a new level above the stack or a replacement for the active sheet. Replacing a sheet keeps its elevation and height. A saved project restores its own levels. **Copy** duplicates an existing floor with its registration.
+
+- **SVG** accepts paths, lines, polylines, polygons, rectangles, circles, ellipses, nested groups and local symbol references. The reader follows [SVG path commands](https://www.w3.org/TR/SVG2/paths.html) and [transform attributes](https://developer.mozilla.org/en-US/docs/Web/SVG/Reference/Attribute/transform). It extracts linework without inserting the SVG into the page. External assets, styling, clipping, text and scripts do not become geometry. Check the physical size against a known dimension, especially for drawings laid out at a print scale.
+- **ASCII DXF** reads XY model space. It uses [drawing units](https://help.autodesk.com/cloudhelp/2026/ENU/AutoCAD-DXF/files/GUID-A85E8E67-27CD-4C59-BE61-4DC9FADBE74A.htm) and preserves layers. Supported entities include lines, points, [polylines with bulges](https://ezdxf.readthedocs.io/en/stable/dxfentities/lwpolyline.html), circles, arcs, ellipses, planar solids, splines and [block inserts](https://help.autodesk.com/cloudhelp/2024/ENU/AutoCAD-DXF/files/GUID-28FA4CFB-9D5E-4880-9F11-36C97578252F.htm). Curves become straight segments. The reader approximates [splines defined only by fit points](https://ezdxf.readthedocs.io/en/stable/tutorials/spline.html) with natural cubic interpolation. Review the import summary for skipped entities. Export complex objects to simple 2D primitives before opening them.
+- **PDF** uses a [local PDF.js reader](https://mozilla.github.io/pdf.js/getting_started/) on demand. Select one page and an output size up to 8,192 pixels on the long edge. The pixel budget can lower the actual resolution shown in the dialog. The project stores the rasterized page. Use an unlocked, flattened PDF for drawings with overlays or annotations.
+- **PNG, JPEG and still WebP** files can be up to 32 MiB, with at most 33,554,432 pixels and 16,384 pixels per side. Use the sharpest available source and zoom before picking small details.
+
+For a drawing in millimetres use **0.001** metres per source unit. For feet use **0.3048**. Leave the field blank when the units are unknown, then set a known length on the plan. Uncalibrated values are approximate.
+
+## Choose structural profiles
+
+Select **Layers** to hide annotations or apply one profile to a source layer. Choose **Source** to edit individual profiles again. Imported vector strokes default to Frame. For a dense drawing with many annotations, choose Guide at import and trace only the structural spans.
+
+| Profile | Geometry |
+| --- | --- |
+| Frame | Lower and upper rails with uprights at each vertex |
+| Deck | Lines at the floor elevation, with an optional fill for a closed loop |
+| Beam | Lines at the top of the level |
+| Brace | Sloped members between two percentages of the level height |
+| Post | A full-height upright at every picked point |
+| Guide | Plan-only linework |
+
+## Export and reopen
+
+Choose **Export** and **Save project** before closing the tab. Reopen the JSON through **Open** to continue editing. It includes hidden levels, registration, traces, layer settings and embedded underlays. Treat the file as a copy of your drawings. Local files stay in the browser session until you save or share an export.
+
+- **Plan PNG** and **Wireframe PNG** render the complete drawing at the selected resolution, independent of the current zoom. The plan includes the underlay when its opacity is above zero.
+- **Plan SVG** and **Wireframe SVG** provide printable linework at the selected ratio. Plan SVG retains the profile and layer of each visible path. The wireframe image includes the current viewing angle and level separation.
+- **3D DXF** and **3D OBJ** export line segments from visible levels in metres with Z up. Each level becomes a layer or group. The display gap is omitted. Calibrate the visible levels first. Use the project file to preserve the editable sheets. The DXF input reader projects model space onto XY.
+
+One project can hold 32 levels, 80,000 paths and 120,000 spans. A vector file can be up to 16 MiB and a PDF up to 64 MiB. The project budget allows 75,497,472 pixels across unique underlays, 96 MiB of encoded images and a 128 MiB JSON file. Lower the page resolution for large stacks.
+
+## Shortcuts
+
+| Keys | Action |
+| --- | --- |
+| 1, 2, 3 | Split, Plan, Wireframe |
+| V, T, M | Select, Trace, Measure |
+| C, A | Scale, Align |
+| S, Alt | Toggle snapping, temporarily bypass snapping |
+| Shift | Lock a horizontal or vertical trace, or pan in 3D |
+| Enter, L | Finish a trace, close a loop |
+| Backspace, Esc | Remove a draft point or selection, cancel the tool |
+| Ctrl or Cmd + Z | Undo, with Shift to redo |
+| Home, +, − | Fit and zoom |
+| ? | Open help |
+
+## Use the Blood geometry library
+
+The capability-free `bm_map_plans` package uses 64-bit coordinates. `Registration.align` takes a sheet origin, a point on its positive X axis and the number of metres per source unit. `local` applies that registration, while `sheet` maps a local point back into the source. Convert raster rows to Y-up coordinates once at the edge of the application.
+
+```blood
+let a = bm_map_plans.Point { x: 100.0, y: 128.0 }
+let b = bm_map_plans.Point { x: 340.0, y: 128.0 }
+if bm_map_plans.calibration(a, b, 20.0) is .Some(scale) {
+    if bm_map_plans.Registration.align(a, b, scale) is .Some(r) {
+        let deck = bm_map_plans.Level { elevation: 6.0, height: 4.0 }
+        let frame = deck.lift(r.local(a), r.local(b), .Frame)
+    }
+}
+```
+
+The browser uses the same geometry through a standalone WebAssembly module. The node tests exercise that binary. The browser test uses the optional Playwright setup in the [industrial component guide](./industrial-components.md).
+
+```sh
+./scripts/build_blueprint_wasm.sh
+blood test bm_map_plans bm_storybook
+node --test scripts/check_blueprint.mjs
+node scripts/check_blueprint_browser.cjs http://localhost:8080/
+```
+
+Run `scripts/build_blueprint_samples.py` to rebuild the practice sheets. The PDF distribution can be reproduced with `scripts/vendor_blueprint_pdf.sh`. It verifies the pinned package digest before extraction.

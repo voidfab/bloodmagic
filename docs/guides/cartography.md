@@ -1,6 +1,6 @@
 # Cartography in Map Atlas
 
-[Streets](../web_map_studio/?mode=7) · [Region](../web_map_studio/?mode=8) · [Tiles](../web_map_studio/?mode=9) · [Globe](../web_map_studio/?mode=3) · [Galaxy](../web_map_studio/?mode=4) · [Island](../web_map_studio/?mode=0&scene=island)
+[Streets](../web_map_studio/?mode=7) · [Region](../web_map_studio/?mode=8) · [Tiles](../web_map_studio/?mode=9) · [Globe](../web_map_studio/?mode=3) · [Galaxy](../web_map_studio/?mode=4) · [Island](../web_map_studio/?mode=0&scene=island) · [Blueprints](./blueprints.md)
 
 ## Trace a street route
 

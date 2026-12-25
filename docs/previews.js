@@ -261,6 +261,41 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
   } else if (id === "map_studio" || id === "fluid_sdf") {
     grid();
     contour(id === "map_studio" ? ok : accent2, id === "fluid_sdf");
+  } else if (id === "blueprint_studio") {
+    grid();
+    // Transfer hall sheet and an orthographic view of its three main bays.
+    const outline=[[0,0],[24,0],[24,8],[30,8],[30,24],[24,24],[24,40],[0,40],[0,0]];
+    const plan=([x,y])=>[27+x*3.45,154-y*3.45];
+    for(const x of [0,6,12,18,24])path([[x,-2],[x,42]].map(plan),muted+"7f");
+    for(let y=0;y<=40;y+=8){
+      path([[-2,y],[28,y]].map(plan),muted+"7f");
+      for(const x of [0,6,18,24]){
+        const [u,v]=plan([x,y]);rect(u-2,v-2,4,4,text);
+      }
+    }
+    path(outline.map(plan),accent2,1.4);
+    path([[6,5],[18,5],[18,35],[6,35],[6,5]].map(plan),accent,1.4);
+    for(const y of [11,28])path([[6,y],[18,y],[18,y+2],[6,y+2],[6,y]].map(plan),text);
+    const angle=.57+.12*Math.sin(t*.63),a=Math.cos(angle),b=Math.sin(angle);
+    const xyz=([x,y],z)=>{
+      x-=14;y-=20;
+      return [284+3.75*(x*a+y*b),123+1.65*(x*b-y*a)-3.18*z];
+    };
+    const gap=2.1+1.7*Math.sin(t*.95);
+    for(let j=0;j<3;j++){
+      const z=j*(5+gap),ink=j===1?accent:accent2;
+      const pts=j===2?[[0,0],[24,0],[24,40],[0,40],[0,0]]:outline;
+      path(pts.map(p=>xyz(p,z)),ink,1.5);
+      for(let y=0;y<=40;y+=8)for(const x of [0,24]){
+        path([xyz([x,y],z),xyz([x,y],z+5)],ink);
+      }
+      for(const x of [6,18])path([xyz([x,0],z),xyz([x,40],z)],ink);
+    }
+    const z=15+2*gap;
+    for(let y=0;y<=40;y+=8){
+      path(Array.from({length:7},(_,i)=>xyz([i*4,y],z+3*(i%2))),text,1.2);
+    }
+    for(let i=0;i<7;i++)path([xyz([i*4,0],z+3*(i%2)),xyz([i*4,40],z+3*(i%2))],text);
   } else if (id === "cinema_studio") {
     grid();
     panel(82,15,236,144,surface,muted);

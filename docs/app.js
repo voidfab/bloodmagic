@@ -590,6 +590,26 @@ let tile = bm_map_tiles.TileCoord.new(13u8, 1315u32, 2908u32)?
 let raster = tile.raster(1u32, 1u32, 256u32)`
   },
   {
+    id: "blueprint_studio",
+    cmdId: 50,
+    name: "Blueprint Studio",
+    primitive: "bm_map_plans",
+    wasmSize: "8.7 KB",
+    wasmBytes: "8,896 B",
+    summary: "Plans · Tracing · 3D wireframe",
+    metrics: [["Geometry", "Blood · f64"], ["Export", "SVG · DXF · OBJ"]],
+    wgslLines: "Pier 09 · Transfer hall",
+    href: "./web_blueprint_studio/",
+    tagline: "Align floor plans, calibrate a known length and trace a multilevel wireframe. Bring SVG or DXF linework, a scan or a page from a PDF.",
+    guarantees: "0 WASM imports · 10 exports · local files",
+    code: `let a = bm_map_plans.Point { x: 0.0, y: 0.0 }
+let b = bm_map_plans.Point { x: 12.0, y: 0.0 }
+let deck = bm_map_plans.Level {
+    elevation: 5.6, height: 4.2
+}
+let frame = deck.lift(a, b, .Frame)`
+  },
+  {
     id: "cinema_studio",
     cmdId: 15,
     name: "Cinema Studio",
