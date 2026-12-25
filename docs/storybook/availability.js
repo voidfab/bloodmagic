@@ -119,7 +119,10 @@ const StudioAvailability = (() => {
     bm_osc_dmx: ["web_broadcast_show", 3, "OSC & DMX512"],
     bm_workflow_fsm: ["web_pipeline_ops", 1, "Saga workflow FSM"],
     bm_config_toml: ["web_pipeline_ops", 2, "Layered TOML config"],
-    bm_template_ast: ["web_pipeline_ops", 3, "Sandboxed templates"]
+    bm_template_ast: ["web_pipeline_ops", 3, "Sandboxed templates"],
+    bm_nmea_gnss: ["web_industrial_bus", 1, "NMEA & UBX GNSS"],
+    bm_syslog_cef: ["web_industrial_bus", 2, "Trace & CEF redactor"],
+    bm_gcode_cnc: ["web_industrial_bus", 3, "CNC G-code planner"]
   };
 
   // Only describe a platform requirement when the example really needs it.

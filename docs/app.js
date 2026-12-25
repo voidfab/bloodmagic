@@ -1217,6 +1217,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 22 exports · 0.69 ms Metal",
     code: `// web_pipeline_ops — zero-import Build DAG + Saga FSM + TOML + Templates
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "industrial_bus",
+    cmdId: 56,
+    name: "Industrial Bus Studio",
+    tag: "MODBUS / GNSS / TRACE-CEF / G-CODE",
+    primitive: "bm_modbus_wire + bm_nmea_gnss + bm_syslog_cef + bm_gcode_cnc",
+    gpuMs: "0.78 ms",
+    wgslLines: "Modbus RTU/TCP + NMEA/UBX Sky-Plot + W3C Trace/PII Redactor + CNC G-Code",
+    href: "./web_industrial_bus/",
+    tagline: "Industrial telemetry & embedded protocols: framing-only Modbus RTU/TCP & NMEA/UBX GNSS sky-plot (redacted), W3C traceparent waterfall + 5-class CEF PII redactor & CNC G-code lookahead planner.",
+    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.78 ms Metal",
+    code: `// web_industrial_bus — zero-import Modbus + GNSS + Trace/CEF + G-Code
+set_mode(1); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
