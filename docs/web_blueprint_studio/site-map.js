@@ -1,6 +1,6 @@
 // Shared PMTiles rendering with Map Atlas. The example is fetched as a
 // complete archive. A site position is never used to build a network URL.
-import {Camera,TilePool,openArchive} from "../web_map_studio/tile-source.js";
+import {Camera,TilePool,openArchive,sampleArchive} from "../web_map_studio/tile-source.js";
 import {drawBase,scaleBar} from "../web_map_studio/sheet-paint.js";
 import {gestures,context,mono} from "../web_map_studio/atlas.js";
 import {clamp} from "./geometry.js";
@@ -19,13 +19,7 @@ function pixel(cam,p){
   return q;
 }
 export async function loadMap(file,signal){
-  if(!file){
-    const url=new URL("../web_map_studio/data/streets/seattle.pmtiles?placement=1",import.meta.url);
-    const r=await fetch(url,{signal,credentials:"omit"});
-    if(r.status!==200)throw Error("Seattle map unavailable. Try a local archive or the grid.");
-    file=await r.blob();
-  }
-  return openArchive(file,signal);
+  return openArchive(file||await sampleArchive("seattle",signal),signal);
 }
 
 export class SiteMap{

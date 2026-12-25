@@ -64,8 +64,42 @@ for(const name of ["seattle","sound"])test("Every addressed tile is decodable in
   for(const layer of ["water","transportation","landuse",name==="seattle"?"building":"boundary"])assert.ok(layers.has(layer));
 });
 
-import {Camera,tileCentre,tileForId,xyz,archiveURL} from "../docs/web_map_studio/tile-source.js";
+import {Camera,tileCentre,tileForId,xyz,archiveURL,sampleArchive,sources} from "../docs/web_map_studio/tile-source.js";
 import {tileId} from "../docs/web_map_studio/pmtiles.js";
+
+test("Each bundled PMTiles archive uses a single bounded response",async t=>{
+  let reads=0;
+  const signal=new AbortController().signal;
+  t.mock.method(globalThis,"fetch",async(url,opts)=>{
+    reads++;
+    assert.equal(opts.signal,signal);
+    assert.equal(opts.credentials,"omit");
+    assert.equal(new Headers(opts.headers).has("range"),false);
+    assert.ok(url.search);
+    return new Response(readFileSync(url),{headers:{etag:'"build-'+reads+'"'}});
+  });
+  for(const [name,[,path]] of Object.entries(sources)){
+    const blob=await sampleArchive(name,signal);
+    assert.ok(blob.size<5*1024*1024);
+    assert.deepEqual(Buffer.from(await blob.arrayBuffer()),file(path));
+    const pm=await PMTiles.open(blob);
+    await pm.metadata();
+  }
+  await assert.rejects(()=>sampleArchive("__proto__"),/Unknown/);
+  assert.equal(reads,Object.keys(sources).length);
+});
+
+test("Partial and oversized sample responses cannot become offline archives",async t=>{
+  for(const response of [
+    new Response(new Uint8Array(127),{status:206}),
+    new Response("tiny",{headers:{"Content-Length":9*1024*1024}}),
+    new Response(new Uint8Array(8*1024*1024+1))
+  ]){
+    const mock=t.mock.method(globalThis,"fetch",async()=>response);
+    await assert.rejects(()=>sampleArchive("world"),/unavailable|Size limit/);
+    mock.mock.restore();
+  }
+});
 
 test("Inspector Hilbert IDs round-trip every supported zoom without 32-bit truncation",()=>{
   for(let z=0;z<=26;z++){

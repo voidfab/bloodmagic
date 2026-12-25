@@ -1,6 +1,6 @@
 // The same PMTiles index serves vector basemaps, field imagery and the byte
 // inspector. Clip requests to the intersection of viewport and coverage.
-import {PMTiles,tileId} from "./pmtiles.js";
+import {PMTiles,collect,tileId} from "./pmtiles.js";
 import {mercator,geographic,HALF,WORLD} from "./survey.js";
 import {clamp} from "./cartography.js";
 import {unpackVector,vectorFeatures} from "./vector.js";
@@ -123,6 +123,23 @@ async function vectorModule(){
     return (await WebAssembly.instantiate(await r.arrayBuffer(),{})).instance.exports;
   }).catch(e=>{decoder=null;throw e;});
   return decoder;
+}
+
+// Pages may change ETags on every deployment, including for unchanged files.
+// Keep one bounded snapshot for a bundled sample, its tiles and its export.
+// Custom URLs still use PMTiles range reads and strict version checks.
+export async function sampleArchive(name,signal){
+  if(!Object.hasOwn(sources,name))throw Error("Unknown map sample");
+  const url=new URL(sources[name][1],import.meta.url);
+  url.search="?sample=1"; // Separate from cached range responses to the base URL.
+  const r=await fetch(url,{signal,credentials:"omit"});
+  const limit=8*1024*1024;
+  if(r.status!==200||!r.body||Number(r.headers.get("Content-Length"))>limit){
+    await r.body?.cancel();
+    throw Error("Map sample unavailable. Try a local archive.");
+  }
+  const bytes=await collect(r.body,limit);
+  return new Blob([bytes],{type:"application/octet-stream"});
 }
 
 export async function openArchive(source,signal){

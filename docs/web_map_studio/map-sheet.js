@@ -1,6 +1,6 @@
 import {Chart,context,number,download} from "./atlas.js";
 import {address,arc,locationInput} from "./spherical.js";
-import {Camera,TilePool,openArchive,archiveURL,sources} from "./tile-source.js";
+import {Camera,TilePool,openArchive,sampleArchive,archiveURL,sources} from "./tile-source.js";
 import {searchIndex} from "./walk.js";
 import {startPlan,PlanControls} from "./plan-controls.js";
 import {takePlacement} from "./placement-link.js";
@@ -84,11 +84,7 @@ class MapSheet extends Chart{
         if(!data)throw Error("The drawing tab did not respond. Import its GeoJSON file.");
         const {feature,archive}=data;
         if(archive)await this.open(archive instanceof File?"local":"seattle",archive);
-        else {
-          const response=await fetch(sources.world[1]+"?placement=1",{credentials:"omit"});
-          if(response.status!==200)throw Error("World reference unavailable. Import the plan with a local map.");
-          await this.open("world",await response.blob());
-        }
+        else await this.open("world");
         await this.editor.readPlan(feature,true);
       }catch(e){
         if(!this.archive)await this.open(this.initial);
@@ -111,7 +107,8 @@ class MapSheet extends Chart{
     try{
       let doc=this.documents.get(source);
       if(input||!doc||(transfer&&doc.archive!==transfer.archive)){
-        const archive=transfer?.archive||await openArchive(input||sources[source][1],controller.signal);
+        const archive=transfer?.archive||await openArchive(
+          input||await sampleArchive(source,controller.signal),controller.signal);
         controller.signal.throwIfAborted();
         archive.index=archive.index||searchIndex(archive.meta);
         if(source==="world"&&!archive.relief){
@@ -329,16 +326,10 @@ class MapSheet extends Chart{
     const src=sources[this.source];
     const list=[["Map image","PNG",()=>this.image(this.id,this.credit),!!this.pending||!!this.errors],
       ...(this.inspector?this.inspector.files():this.editor.files())];
-    if(src)list.push(["Offline archive","PMTiles",async()=>{
-      // Some browsers reuse a cached prefix from the index and tile reads
-      // for a subsequent whole-file GET. Keep the download cache key separate.
-      const size=this.archive.pm.source.size;
-      const r=await fetch(src[1]+"?download=1",{cache:"no-store"});
-      if(r.status!==200)throw Error("Archive unavailable");
-      const blob=await r.blob();
-      if(blob.size!==size)throw Error("Incomplete archive. Reload the map and try again.");
-      download(src[1].split("/").pop(),blob);
-    }]);
+    if(src){
+      const blob=this.archive.source;
+      list.push(["Offline archive","PMTiles",()=>download(src[1].split("/").pop(),blob)]);
+    }
     return list;
   }
   snapshot(){

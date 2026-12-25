@@ -64,9 +64,12 @@ async function run(browser){
   assert.ok(!requests.some(path=>/sound\.pmtiles|world\.pmtiles|relief\.pmtiles/.test(path)),"lazy sources");
   const initial=await snap();
   assert.ok(initial.plan.network>80000&&initial.plan.metres>2000&&initial.plan.vertices>160);
+  const fetches=name=>requests.filter(path=>path.endsWith("/"+name+".pmtiles")).length;
+  assert.equal(fetches("seattle"),1,"the bundled Seattle map uses one snapshot");
   const stored=await file("Offline archive");
+  assert.equal(fetches("seattle"),1,"export reuses the displayed archive without another request");
   const sample=fs.readFileSync(require("node:path").join(__dirname,"../docs/web_map_studio/data/streets/seattle.pmtiles"));
-  assert.ok(stored.equals(sample),"Offline export must match the complete PMTiles archive after range reads");
+  assert.ok(stored.equals(sample),"Offline export must match the complete PMTiles archive in the studio");
   const drawn=JSON.parse(await file("All features"));
   assert.equal(drawn.features[0].geometry.type,"LineString");
   assert.match(drawn.attribution,/OpenStreetMap/);
@@ -134,7 +137,8 @@ async function run(browser){
   assert.equal((await snap()).plan.count,2);
   await imported({type:"LineString",coordinates:[[-122.33,47.6],[-111.9,40.76],[-104.99,39.74]]});
   await p.waitForFunction(()=>window.__bloodmagic.snapshot().atlas.source==="world"&&window.__bloodmagic.snapshot().atlas.plan.metres>1e6);
-  await ready("region");assert.equal((await snap()).errors,0);
+  await ready("region");assert.equal((await snap()).errors,0,await p.textContent(d("warning")));
+  assert.equal(fetches("world"),1,"tiles and metadata must come from one version of the world sample");
   await press("relief");await press("carbon");
   await change("sound");assert.equal((await snap()).plan.count,2);
   await widths("region");

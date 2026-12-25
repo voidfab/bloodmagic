@@ -33,6 +33,8 @@ In [Blueprint Studio](../web_blueprint_studio/), open **Site**, select **Process
 
 **Export** offers the exact stored bytes, the payload after PMTiles decompression, a WGS 84 footprint and archive metadata. An image payload retains its image encoding. **Coverage** shows the archive extent. Try **St. Helens · Imagery** for JPEG tiles or **Terrarium** for packed terrain samples. The [Terrain view](../web_map_studio/?mode=0) decodes the latter as elevations.
 
+The studio loads each bundled sample on demand as one file. **Offline archive** saves the exact copy you are viewing, even if the site has been updated or your connection has dropped. The bundled samples are each under 5 MiB.
+
 Use **Open PMTiles** with a local file, an HTTPS endpoint or a local HTTP server. Local file data stays in the tab. Remote sources must allow CORS and HTTP range reads and expose `Content-Range`. If the server ignores the initial range, only files up to 16 MiB can load. The browser accepts [PMTiles v3](https://github.com/protomaps/PMTiles/blob/main/spec/v3/spec.md) with plain or gzip blocks, zooms 0–26, MVT, PNG, JPEG, WebP or AVIF. Image support depends on the browser. A vector tile can expand to 8 MiB. External vector layers use a generic style based on layer names and common properties. Custom files need their own attribution and redistribution permissions.
 
 ### Native and browser code
