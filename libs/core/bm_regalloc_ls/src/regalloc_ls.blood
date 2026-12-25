@@ -1,0 +1,2723 @@
+// SPDX-License-Identifier: MIT
+namespace bm_regalloc_ls
+
+/// Hard upper bound on live intervals accepted in a single allocation problem.
+pub const MAX_INTERVALS: u64 = 4096u64
+/// Hard upper bound on sub-ranges per live interval.
+pub const MAX_RANGES_PER_INTERVAL: u64 = 1024u64
+/// Hard upper bound on physical registers `K`.
+pub const MAX_REGS: u64 = 256u64
+/// Hard upper bound on linear IR operations accepted by `build_intervals_from_ops`.
+pub const MAX_OPS: u64 = 65536u64
+/// Hard upper bound on DAG scheduling nodes.
+pub const MAX_SCHED_NODES: u64 = 4096u64
+/// Hard upper bound on move coalescing hints.
+pub const MAX_MOVE_HINTS: u64 = 8192u64
+/// Sentinel value indicating no register, no target, or unassigned index.
+pub const NO_REG: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const SWEEP_END: u64 = 0u64
+priv const SWEEP_START: u64 = 1u64
+
+/// Fail-closed error returned by register allocation, certification, and scheduling APIs.
+@derive(Copy, Eq, Show)
+pub enum RegAllocError {
+    ZeroRegisters,
+    TooManyRegisters,
+    InvalidRange,
+    EmptyRanges,
+    DuplicateVreg,
+    FixedRegOutOfBounds,
+    FixedRegConflict,
+    InvalidSpillWeight,
+    CapacityExceeded,
+    InvalidMoveHint,
+    InvalidOp,
+    IncompleteAllocation,
+    RegOutOfBounds,
+    FixedConstraintViolated,
+    OverlapRegConflict,
+    OverlapSpillConflict,
+    DagCycleDetected,
+    InvalidDependency,
+    InvalidLatency,
+    InvalidSchedule,
+}
+
+/// Returns a stable lowercase snake_case label for `err`.
+pub fn RegAllocError.label(err: RegAllocError) -> str {
+    match err {
+        .ZeroRegisters => "zero_registers",
+        .TooManyRegisters => "too_many_registers",
+        .InvalidRange => "invalid_range",
+        .EmptyRanges => "empty_ranges",
+        .DuplicateVreg => "duplicate_vreg",
+        .FixedRegOutOfBounds => "fixed_reg_out_of_bounds",
+        .FixedRegConflict => "fixed_reg_conflict",
+        .InvalidSpillWeight => "invalid_spill_weight",
+        .CapacityExceeded => "capacity_exceeded",
+        .InvalidMoveHint => "invalid_move_hint",
+        .InvalidOp => "invalid_op",
+        .IncompleteAllocation => "incomplete_allocation",
+        .RegOutOfBounds => "reg_out_of_bounds",
+        .FixedConstraintViolated => "fixed_constraint_violated",
+        .OverlapRegConflict => "overlap_reg_conflict",
+        .OverlapSpillConflict => "overlap_spill_conflict",
+        .DagCycleDetected => "dag_cycle_detected",
+        .InvalidDependency => "invalid_dependency",
+        .InvalidLatency => "invalid_latency",
+        .InvalidSchedule => "invalid_schedule",
+    }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a <= b { a } else { b }
+}
+
+// ============================================================================
+// 1. Live Ranges, Live Intervals with Lifetime Holes, & Exact Overlap
+// ============================================================================
+
+/// Half-open live sub-range `[start, end)` with `start < end`.
+@derive(Copy, Eq, Show)
+pub struct LiveRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Constructs a validated half-open `LiveRange` requiring `start < end`.
+pub fn LiveRange.new(start: u64, end: u64) -> Result<LiveRange, RegAllocError> {
+    if start >= end {
+        return .Err(.InvalidRange)
+    }
+    .Ok(LiveRange { start: start, end: end })
+}
+
+/// Returns the length `end - start` of `r`.
+pub fn LiveRange.len(r: LiveRange) -> u64 {
+    if r.end > r.start { r.end - r.start } else { 0u64 }
+}
+
+/// Returns true iff half-open ranges `a` and `b` share at least one program point.
+pub fn ranges_overlap(a: LiveRange, b: LiveRange) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+/// Virtual register live interval supporting disjoint ranges (lifetime holes) and fixed pins.
+pub struct LiveInterval {
+    pub vreg: u64,
+    pub ranges: Vec<LiveRange>,
+    pub spill_weight: f64,
+    pub is_fixed: bool,
+    pub fixed_reg: u64,
+}
+
+priv fn range_less(a: LiveRange, b: LiveRange) -> bool {
+    if a.start != b.start {
+        a.start < b.start
+    } else {
+        a.end < b.end
+    }
+}
+
+priv fn sort_and_merge_ranges(raw: Vec<LiveRange>) -> Result<Vec<LiveRange>, RegAllocError> {
+    let n = raw.len()
+    if n == 0u64 {
+        return .Err(.EmptyRanges)
+    }
+    if n > MAX_RANGES_PER_INTERVAL {
+        return .Err(.CapacityExceeded)
+    }
+    let work: Vec<LiveRange> = Vec.with_capacity<LiveRange>(n)
+    for i in 0u64..n {
+        let r = raw[i]
+        if r.start >= r.end {
+            return .Err(.InvalidRange)
+        }
+        work.push(r)
+    }
+    // Insertion sort (small per-interval range count) or heapsort for larger counts
+    for i in 1u64..n {
+        let key = work[i]
+        let j = i
+        while j > 0u64 && range_less(key, work[j - 1u64]) {
+            work[j] = work[j - 1u64]
+            j -= 1u64
+        }
+        work[j] = key
+    }
+    let merged: Vec<LiveRange> = Vec.with_capacity<LiveRange>(n)
+    let cur = work[0u64]
+    for i in 1u64..n {
+        let nxt = work[i]
+        if nxt.start <= cur.end {
+            cur = LiveRange { start: cur.start, end: max_u64(cur.end, nxt.end) }
+        } else {
+            merged.push(cur)
+            cur = nxt
+        }
+    }
+    merged.push(cur)
+    .Ok(merged)
+}
+
+/// Constructs a validated, canonically normalized unfixed `LiveInterval`.
+pub fn LiveInterval.new(
+    vreg: u64,
+    ranges: Vec<LiveRange>,
+    spill_weight: f64,
+) -> Result<LiveInterval, RegAllocError> {
+    if !std.f64.is_finite(spill_weight) || spill_weight < 0.0f64 {
+        return .Err(.InvalidSpillWeight)
+    }
+    let merged = sort_and_merge_ranges(ranges)?
+    .Ok(LiveInterval {
+        vreg: vreg,
+        ranges: merged,
+        spill_weight: spill_weight,
+        is_fixed: false,
+        fixed_reg: NO_REG,
+    })
+}
+
+/// Constructs a single-range unfixed `LiveInterval` over `[start, end)`.
+pub fn LiveInterval.simple(
+    vreg: u64,
+    start: u64,
+    end: u64,
+    spill_weight: f64,
+) -> Result<LiveInterval, RegAllocError> {
+    let r = LiveRange.new(start, end)?
+    let rs: Vec<LiveRange> = Vec.with_capacity<LiveRange>(1u64)
+    rs.push(r)
+    LiveInterval.new(vreg, rs, spill_weight)
+}
+
+/// Constructs a validated, canonically normalized fixed pre-colored `LiveInterval`.
+pub fn LiveInterval.fixed(
+    vreg: u64,
+    ranges: Vec<LiveRange>,
+    spill_weight: f64,
+    fixed_reg: u64,
+) -> Result<LiveInterval, RegAllocError> {
+    if !std.f64.is_finite(spill_weight) || spill_weight < 0.0f64 {
+        return .Err(.InvalidSpillWeight)
+    }
+    if fixed_reg >= MAX_REGS {
+        return .Err(.FixedRegOutOfBounds)
+    }
+    let merged = sort_and_merge_ranges(ranges)?
+    .Ok(LiveInterval {
+        vreg: vreg,
+        ranges: merged,
+        spill_weight: spill_weight,
+        is_fixed: true,
+        fixed_reg: fixed_reg,
+    })
+}
+
+/// Constructs a single-range fixed pre-colored `LiveInterval` over `[start, end)`.
+pub fn LiveInterval.fixed_simple(
+    vreg: u64,
+    start: u64,
+    end: u64,
+    spill_weight: f64,
+    fixed_reg: u64,
+) -> Result<LiveInterval, RegAllocError> {
+    let r = LiveRange.new(start, end)?
+    let rs: Vec<LiveRange> = Vec.with_capacity<LiveRange>(1u64)
+    rs.push(r)
+    LiveInterval.fixed(vreg, rs, spill_weight, fixed_reg)
+}
+
+/// Returns the minimum start position across all ranges of `iv`.
+pub fn LiveInterval.start(iv: LiveInterval) -> u64 {
+    if iv.ranges.len() == 0u64 {
+        return 0u64
+    }
+    let lo = iv.ranges[0u64].start
+    for i in 1u64..iv.ranges.len() {
+        if iv.ranges[i].start < lo {
+            lo = iv.ranges[i].start
+        }
+    }
+    lo
+}
+
+/// Returns the maximum end position across all ranges of `iv`.
+pub fn LiveInterval.end(iv: LiveInterval) -> u64 {
+    if iv.ranges.len() == 0u64 {
+        return 0u64
+    }
+    let hi = iv.ranges[0u64].end
+    for i in 1u64..iv.ranges.len() {
+        if iv.ranges[i].end > hi {
+            hi = iv.ranges[i].end
+        }
+    }
+    hi
+}
+
+/// Returns the sum of lengths of all ranges in `iv` (excluding holes).
+pub fn LiveInterval.total_length(iv: LiveInterval) -> u64 {
+    let acc = 0u64
+    for i in 0u64..iv.ranges.len() {
+        acc += iv.ranges[i].len()
+    }
+    acc
+}
+
+/// Returns true iff `pos` lies inside one of `iv`'s live sub-ranges (false inside holes).
+pub fn LiveInterval.covers(iv: LiveInterval, pos: u64) -> bool {
+    for i in 0u64..iv.ranges.len() {
+        let r = iv.ranges[i]
+        if r.start <= pos && pos < r.end {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true iff `iv` contains at least one lifetime hole between disjoint ranges.
+pub fn LiveInterval.has_hole(iv: LiveInterval) -> bool {
+    iv.ranges.len() > 1u64
+}
+
+/// Returns the number of disjoint lifetime holes in `iv`.
+pub fn LiveInterval.hole_count(iv: LiveInterval) -> u64 {
+    if iv.ranges.len() > 1u64 { iv.ranges.len() - 1u64 } else { 0u64 }
+}
+
+priv fn ranges_are_sorted_disjoint(rs: Vec<LiveRange>) -> bool {
+    if rs.len() <= 1u64 {
+        return true
+    }
+    for i in 1u64..rs.len() {
+        if rs[i].start < rs[i - 1u64].end {
+            return false
+        }
+    }
+    true
+}
+
+/// Exact overlap check between two `LiveInterval`s, fully respecting lifetime holes.
+pub fn intervals_overlap(a: LiveInterval, b: LiveInterval) -> bool {
+    let na = a.ranges.len()
+    let nb = b.ranges.len()
+    if na == 0u64 || nb == 0u64 {
+        return false
+    }
+    if ranges_are_sorted_disjoint(a.ranges) && ranges_are_sorted_disjoint(b.ranges) {
+        let i = 0u64
+        let j = 0u64
+        while i < na && j < nb {
+            let ra = a.ranges[i]
+            let rb = b.ranges[j]
+            if ra.start < rb.end && rb.start < ra.end {
+                return true
+            }
+            if ra.end <= rb.start {
+                i += 1u64
+            } else {
+                j += 1u64
+            }
+        }
+        return false
+    }
+    for i in 0u64..na {
+        let ra = a.ranges[i]
+        for j in 0u64..nb {
+            if ranges_overlap(ra, b.ranges[j]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// 2. Exact Sweep-Line Register Pressure Profile
+// ============================================================================
+
+/// Summary produced by exact sweep-line register pressure analysis.
+@derive(Copy, Eq, Show)
+pub struct PressureProfile {
+    pub max_pressure: u64,
+    pub max_pressure_pos: u64,
+    pub fixed_max_pressure: u64,
+    pub event_count: u64,
+}
+
+@derive(Copy, Eq)
+priv struct SweepEvent {
+    pos: u64,
+    kind: u64,
+    fixed_tag: u64,
+}
+
+priv fn sweep_event_less(a: SweepEvent, b: SweepEvent) -> bool {
+    if a.pos != b.pos {
+        a.pos < b.pos
+    } else if a.kind != b.kind {
+        a.kind < b.kind
+    } else {
+        a.fixed_tag < b.fixed_tag
+    }
+}
+
+priv fn sift_down_sweep(mut evs: Vec<SweepEvent>, root: u64, end_idx: u64) {
+    let r = root
+    while r * 2u64 + 1u64 < end_idx {
+        let child = r * 2u64 + 1u64
+        let swap_idx = r
+        if sweep_event_less(evs[swap_idx], evs[child]) {
+            swap_idx = child
+        }
+        if child + 1u64 < end_idx && sweep_event_less(evs[swap_idx], evs[child + 1u64]) {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == r {
+            return
+        }
+        let tmp = evs[r]
+        evs[r] = evs[swap_idx]
+        evs[swap_idx] = tmp
+        r = swap_idx
+    }
+}
+
+priv fn heapsort_sweep_events(mut evs: Vec<SweepEvent>) {
+    let n = evs.len()
+    if n <= 1u64 {
+        return
+    }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_sweep(mut evs, start, n)
+    }
+    let end_idx = n
+    while end_idx > 1u64 {
+        end_idx -= 1u64
+        let tmp = evs[end_idx]
+        evs[end_idx] = evs[0u64]
+        evs[0u64] = tmp
+        sift_down_sweep(mut evs, 0u64, end_idx)
+    }
+}
+
+priv fn validate_and_normalize_intervals(
+    intervals: Vec<LiveInterval>,
+    num_regs_bound: u64,
+) -> Result<Vec<LiveInterval>, RegAllocError> {
+    let n = intervals.len()
+    if n > MAX_INTERVALS {
+        return .Err(.CapacityExceeded)
+    }
+    let out: Vec<LiveInterval> = Vec.with_capacity<LiveInterval>(n)
+    for i in 0u64..n {
+        let iv = intervals[i]
+        if !std.f64.is_finite(iv.spill_weight) || iv.spill_weight < 0.0f64 {
+            return .Err(.InvalidSpillWeight)
+        }
+        if iv.is_fixed && iv.fixed_reg >= num_regs_bound {
+            return .Err(.FixedRegOutOfBounds)
+        }
+        let merged = sort_and_merge_ranges(iv.ranges)?
+        out.push(LiveInterval {
+            vreg: iv.vreg,
+            ranges: merged,
+            spill_weight: iv.spill_weight,
+            is_fixed: iv.is_fixed,
+            fixed_reg: iv.fixed_reg,
+        })
+    }
+    // Check duplicate vregs (O(n log n) via sorted copy of vregs)
+    let vregs: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        vregs.push(out[i].vreg)
+    }
+    heapsort_u64(mut vregs)
+    for i in 1u64..n {
+        if vregs[i] == vregs[i - 1u64] {
+            return .Err(.DuplicateVreg)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn sift_down_u64(mut arr: Vec<u64>, root: u64, end_idx: u64) {
+    let r = root
+    while r * 2u64 + 1u64 < end_idx {
+        let child = r * 2u64 + 1u64
+        let swap_idx = r
+        if arr[swap_idx] < arr[child] {
+            swap_idx = child
+        }
+        if child + 1u64 < end_idx && arr[swap_idx] < arr[child + 1u64] {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == r {
+            return
+        }
+        let tmp = arr[r]
+        arr[r] = arr[swap_idx]
+        arr[swap_idx] = tmp
+        r = swap_idx
+    }
+}
+
+priv fn heapsort_u64(mut arr: Vec<u64>) {
+    let n = arr.len()
+    if n <= 1u64 {
+        return
+    }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_u64(mut arr, start, n)
+    }
+    let end_idx = n
+    while end_idx > 1u64 {
+        end_idx -= 1u64
+        let tmp = arr[end_idx]
+        arr[end_idx] = arr[0u64]
+        arr[0u64] = tmp
+        sift_down_u64(mut arr, 0u64, end_idx)
+    }
+}
+
+priv fn check_fixed_conflicts(norm: Vec<LiveInterval>) -> Result<(), RegAllocError> {
+    let n = norm.len()
+    for i in 0u64..n {
+        if !norm[i].is_fixed {
+            continue
+        }
+        for j in (i + 1u64)..n {
+            if norm[j].is_fixed && norm[i].fixed_reg == norm[j].fixed_reg {
+                if intervals_overlap(norm[i], norm[j]) {
+                    return .Err(.FixedRegConflict)
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Computes the exact sweep-line register pressure profile across all sub-ranges (hole-aware).
+pub fn compute_pressure_profile(intervals: Vec<LiveInterval>) -> Result<PressureProfile, RegAllocError> {
+    let norm = validate_and_normalize_intervals(intervals, MAX_REGS)?
+    let total_ranges = 0u64
+    for i in 0u64..norm.len() {
+        total_ranges += norm[i].ranges.len()
+    }
+    if total_ranges == 0u64 {
+        return .Ok(PressureProfile {
+            max_pressure: 0u64,
+            max_pressure_pos: 0u64,
+            fixed_max_pressure: 0u64,
+            event_count: 0u64,
+        })
+    }
+    let events: Vec<SweepEvent> = Vec.with_capacity<SweepEvent>(total_ranges * 2u64)
+    for i in 0u64..norm.len() {
+        let iv = norm[i]
+        let ftag = if iv.is_fixed { 1u64 } else { 0u64 }
+        for j in 0u64..iv.ranges.len() {
+            let r = iv.ranges[j]
+            events.push(SweepEvent { pos: r.start, kind: SWEEP_START, fixed_tag: ftag })
+            events.push(SweepEvent { pos: r.end, kind: SWEEP_END, fixed_tag: ftag })
+        }
+    }
+    heapsort_sweep_events(mut events)
+
+    let cur = 0u64
+    let max_p = 0u64
+    let max_pos = 0u64
+    let fixed_cur = 0u64
+    let fixed_max = 0u64
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        if ev.kind == SWEEP_END {
+            cur -= 1u64
+            if ev.fixed_tag == 1u64 {
+                fixed_cur -= 1u64
+            }
+        } else {
+            cur += 1u64
+            if ev.fixed_tag == 1u64 {
+                fixed_cur += 1u64
+            }
+            if cur > max_p {
+                max_p = cur
+                max_pos = ev.pos
+            }
+            if fixed_cur > fixed_max {
+                fixed_max = fixed_cur
+            }
+        }
+    }
+    .Ok(PressureProfile {
+        max_pressure: max_p,
+        max_pressure_pos: max_pos,
+        fixed_max_pressure: fixed_max,
+        event_count: events.len(),
+    })
+}
+
+/// Computes the exact maximum simultaneous register pressure via sweep-line analysis.
+pub fn compute_max_pressure(intervals: Vec<LiveInterval>) -> Result<u64, RegAllocError> {
+    let prof = compute_pressure_profile(intervals)?
+    .Ok(prof.max_pressure)
+}
+
+// ============================================================================
+// 3. Linear Virtual-Register IR & `build_intervals_from_ops`
+// ============================================================================
+
+/// Kind of linear virtual-register IR instruction.
+@derive(Copy, Eq, Show)
+pub enum OpKind {
+    Normal,
+    Move,
+    Call,
+    LoopBackedge,
+}
+
+/// Pre-colored physical register pin attached to a virtual register in IR.
+@derive(Copy, Eq, Show)
+pub struct FixedPin {
+    pub vreg: u64,
+    pub reg: u64,
+}
+
+/// Constructs a `FixedPin` binding `vreg` to physical register `reg`.
+pub fn FixedPin.new(vreg: u64, reg: u64) -> Result<FixedPin, RegAllocError> {
+    if reg >= MAX_REGS {
+        return .Err(.FixedRegOutOfBounds)
+    }
+    .Ok(FixedPin { vreg: vreg, reg: reg })
+}
+
+/// Linear virtual-register IR instruction at program slot `pos`.
+pub struct LinearOp {
+    pub pos: u64,
+    pub kind: OpKind,
+    pub defs: Vec<u64>,
+    pub uses: Vec<u64>,
+    pub loop_depth: u64,
+    pub backedge_to: u64,
+    pub fixed_pins: Vec<FixedPin>,
+}
+
+/// Constructs a standard linear IR operation.
+pub fn LinearOp.new(
+    pos: u64,
+    defs: Vec<u64>,
+    uses: Vec<u64>,
+    loop_depth: u64,
+) -> LinearOp {
+    LinearOp {
+        pos: pos,
+        kind: .Normal,
+        defs: defs.clone(),
+        uses: uses.clone(),
+        loop_depth: loop_depth,
+        backedge_to: NO_REG,
+        fixed_pins: [],
+    }
+}
+
+/// Constructs a register-to-register move IR operation `dst = src`.
+pub fn LinearOp.move_op(pos: u64, dst: u64, src: u64, loop_depth: u64) -> LinearOp {
+    let ds: Vec<u64> = Vec.with_capacity<u64>(1u64)
+    ds.push(dst)
+    let us: Vec<u64> = Vec.with_capacity<u64>(1u64)
+    us.push(src)
+    LinearOp {
+        pos: pos,
+        kind: .Move,
+        defs: ds,
+        uses: us,
+        loop_depth: loop_depth,
+        backedge_to: NO_REG,
+        fixed_pins: [],
+    }
+}
+
+/// Constructs a linear IR operation with fixed physical register pins.
+pub fn LinearOp.pinned(
+    pos: u64,
+    defs: Vec<u64>,
+    uses: Vec<u64>,
+    loop_depth: u64,
+    fixed_pins: Vec<FixedPin>,
+) -> LinearOp {
+    LinearOp {
+        pos: pos,
+        kind: .Normal,
+        defs: defs.clone(),
+        uses: uses.clone(),
+        loop_depth: loop_depth,
+        backedge_to: NO_REG,
+        fixed_pins: fixed_pins.clone(),
+    }
+}
+
+/// Constructs a loop backedge instruction at `pos` jumping back to `backedge_to <= pos`.
+pub fn LinearOp.loop_backedge(
+    pos: u64,
+    backedge_to: u64,
+    defs: Vec<u64>,
+    uses: Vec<u64>,
+    loop_depth: u64,
+) -> LinearOp {
+    LinearOp {
+        pos: pos,
+        kind: .LoopBackedge,
+        defs: defs.clone(),
+        uses: uses.clone(),
+        loop_depth: loop_depth,
+        backedge_to: backedge_to,
+        fixed_pins: [],
+    }
+}
+
+/// Move coalescing hint between `src_vreg` and `dst_vreg` with positive weight.
+@derive(Copy, Eq, Show)
+pub struct MoveHint {
+    pub src_vreg: u64,
+    pub dst_vreg: u64,
+    pub weight: f64,
+}
+
+/// Constructs a validated `MoveHint`.
+pub fn MoveHint.new(src_vreg: u64, dst_vreg: u64, weight: f64) -> Result<MoveHint, RegAllocError> {
+    if !std.f64.is_finite(weight) || weight < 0.0f64 {
+        return .Err(.InvalidMoveHint)
+    }
+    .Ok(MoveHint { src_vreg: src_vreg, dst_vreg: dst_vreg, weight: weight })
+}
+
+priv fn depth_weight(loop_depth: u64) -> f64 {
+    let d = min_u64(loop_depth, 4u64)
+    let w = 1.0f64
+    for _i in 0u64..d {
+        w = w * 10.0f64
+    }
+    w
+}
+
+priv fn vec_contains_u64(v: Vec<u64>, target: u64) -> bool {
+    for i in 0u64..v.len() {
+        if v[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn binary_search_u64(sorted: Vec<u64>, target: u64) -> u64 {
+    let lo = 0u64
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if sorted[mid] == target {
+            return mid
+        }
+        if sorted[mid] < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    NO_REG
+}
+
+/// Builds exact live intervals (with lifetime holes, loop extensions, fixed pins, and
+/// loop-weighted spill costs) from a linear virtual-register IR stream.
+pub fn build_intervals_from_ops(ops: Vec<LinearOp>) -> Result<Vec<LiveInterval>, RegAllocError> {
+    let m = ops.len()
+    if m > MAX_OPS {
+        return .Err(.CapacityExceeded)
+    }
+    if m == 0u64 {
+        return .Ok([])
+    }
+    for i in 0u64..m {
+        if i > 0u64 && ops[i].pos <= ops[i - 1u64].pos {
+            return .Err(.InvalidOp)
+        }
+        if ops[i].kind == .LoopBackedge {
+            if ops[i].backedge_to == NO_REG || ops[i].backedge_to > ops[i].pos {
+                return .Err(.InvalidOp)
+            }
+        }
+        for p in 0u64..ops[i].fixed_pins.len() {
+            if ops[i].fixed_pins[p].reg >= MAX_REGS {
+                return .Err(.FixedRegOutOfBounds)
+            }
+        }
+    }
+
+    // Collect all referenced vregs
+    let all_vregs: Vec<u64> = []
+    for i in 0u64..m {
+        let op = ops[i]
+        for j in 0u64..op.defs.len() {
+            all_vregs.push(op.defs[j])
+        }
+        for j in 0u64..op.uses.len() {
+            all_vregs.push(op.uses[j])
+        }
+        for j in 0u64..op.fixed_pins.len() {
+            all_vregs.push(op.fixed_pins[j].vreg)
+        }
+    }
+    if all_vregs.len() == 0u64 {
+        return .Ok([])
+    }
+    heapsort_u64(mut all_vregs)
+    let uniq: Vec<u64> = []
+    uniq.push(all_vregs[0u64])
+    for i in 1u64..all_vregs.len() {
+        if all_vregs[i] != all_vregs[i - 1u64] {
+            uniq.push(all_vregs[i])
+        }
+    }
+    let nv = uniq.len()
+    if nv > MAX_INTERVALS {
+        return .Err(.CapacityExceeded)
+    }
+
+    // Track per-vreg fixed pin consistency
+    let pinned_reg: Vec<u64> = Vec.with_capacity<u64>(nv)
+    let weights: Vec<f64> = Vec.with_capacity<f64>(nv)
+    let seg_active: Vec<u64> = Vec.with_capacity<u64>(nv)
+    let seg_start: Vec<u64> = Vec.with_capacity<u64>(nv)
+    let seg_end: Vec<u64> = Vec.with_capacity<u64>(nv)
+    let v_ranges: Vec<Vec<LiveRange>> = Vec.with_capacity<Vec<LiveRange>>(nv)
+    for _i in 0u64..nv {
+        pinned_reg.push(NO_REG)
+        weights.push(0.0f64)
+        seg_active.push(0u64)
+        seg_start.push(0u64)
+        seg_end.push(0u64)
+        let empty_r: Vec<LiveRange> = []
+        v_ranges.push(empty_r)
+    }
+
+    let first_pos = ops[0u64].pos
+    for i in 0u64..m {
+        let op = ops[i]
+        let w = depth_weight(op.loop_depth)
+        // Pins
+        for j in 0u64..op.fixed_pins.len() {
+            let pin = op.fixed_pins[j]
+            let idx = binary_search_u64(uniq, pin.vreg)
+            if idx != NO_REG {
+                if pinned_reg[idx] != NO_REG && pinned_reg[idx] != pin.reg {
+                    return .Err(.FixedRegConflict)
+                }
+                pinned_reg[idx] = pin.reg
+            }
+        }
+        // Uses first (reads occur before writes at op.pos)
+        for j in 0u64..op.uses.len() {
+            let idx = binary_search_u64(uniq, op.uses[j])
+            weights[idx] = weights[idx] + w
+            if seg_active[idx] == 1u64 {
+                if op.pos > seg_end[idx] {
+                    seg_end[idx] = op.pos
+                } else if seg_end[idx] == seg_start[idx] {
+                    seg_end[idx] = op.pos + 1u64
+                }
+            } else {
+                // Live-in parameter used before first definition
+                seg_active[idx] = 1u64
+                seg_start[idx] = first_pos
+                seg_end[idx] = if op.pos > first_pos { op.pos } else { first_pos + 1u64 }
+            }
+        }
+        // Defs second
+        for j in 0u64..op.defs.len() {
+            let idx = binary_search_u64(uniq, op.defs[j])
+            weights[idx] = weights[idx] + w
+            if seg_active[idx] == 1u64 {
+                let s0 = seg_start[idx]
+                let e0 = if seg_end[idx] > s0 { seg_end[idx] } else { s0 + 1u64 }
+                v_ranges[idx].push(LiveRange { start: s0, end: e0 })
+            }
+            seg_active[idx] = 1u64
+            seg_start[idx] = op.pos
+            seg_end[idx] = op.pos
+        }
+    }
+
+    // Close remaining open segments
+    for idx in 0u64..nv {
+        if seg_active[idx] == 1u64 {
+            let s0 = seg_start[idx]
+            let e0 = if seg_end[idx] > s0 { seg_end[idx] } else { s0 + 1u64 }
+            v_ranges[idx].push(LiveRange { start: s0, end: e0 })
+        }
+    }
+
+    // Loop backedge liveness extension: any vreg live at header `h` or used in `[h, b]`
+    // before being defined in `[h, b]` must remain live over `[h, b + 1)`.
+    for i in 0u64..m {
+        let op = ops[i]
+        if op.kind == .LoopBackedge {
+            let h = op.backedge_to
+            let b = op.pos
+            for idx in 0u64..nv {
+                let v = uniq[idx]
+                let live_at_header = for r_i in 0u64..v_ranges[idx].len() {
+                    let r = v_ranges[idx][r_i]
+                    if r.start <= h && h < r.end {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !live_at_header {
+                    // Check upward-exposed use inside [h, b]
+                    let defined_in_loop = false
+                    live_at_header = for k in 0u64..m {
+                        let lop = ops[k]
+                        if lop.pos < h || lop.pos > b {
+                            continue
+                        }
+                        if vec_contains_u64(lop.uses, v) && !defined_in_loop {
+                            break true
+                        }
+                        if vec_contains_u64(lop.defs, v) {
+                            defined_in_loop = true
+                        }
+                    } else {
+                        false
+                    }
+                }
+                if live_at_header {
+                    v_ranges[idx].push(LiveRange { start: h, end: b + 1u64 })
+                }
+            }
+        }
+    }
+
+    let out: Vec<LiveInterval> = Vec.with_capacity<LiveInterval>(nv)
+    for idx in 0u64..nv {
+        let rs = v_ranges[idx]
+        if rs.len() == 0u64 {
+            rs.push(LiveRange { start: first_pos, end: first_pos + 1u64 })
+        }
+        let w = if weights[idx] > 0.0f64 { weights[idx] } else { 1.0f64 }
+        if pinned_reg[idx] != NO_REG {
+            let iv = LiveInterval.fixed(uniq[idx], rs, w, pinned_reg[idx])?
+            out.push(iv)
+        } else {
+            let iv = LiveInterval.new(uniq[idx], rs, w)?
+            out.push(iv)
+        }
+    }
+    .Ok(out)
+}
+
+/// Extracts weighted `MoveHint`s from all `.Move` operations in `ops`.
+pub fn extract_move_hints(ops: Vec<LinearOp>) -> Vec<MoveHint> {
+    let hints: Vec<MoveHint> = []
+    for i in 0u64..ops.len() {
+        let op = ops[i]
+        if op.kind == .Move && op.defs.len() == 1u64 && op.uses.len() == 1u64 {
+            let dst = op.defs[0u64]
+            let src = op.uses[0u64]
+            if dst != src {
+                hints.push(MoveHint {
+                    src_vreg: src,
+                    dst_vreg: dst,
+                    weight: depth_weight(op.loop_depth),
+                })
+            }
+        }
+    }
+    hints
+}
+
+// ============================================================================
+// 4. Allocation Representation & Formal Soundness Certifier (`verify_allocation`)
+// ============================================================================
+
+/// Assigned storage location for a virtual register.
+@derive(Copy, Eq, Show)
+pub enum Location {
+    Reg(u64),
+    Spill(u64),
+}
+
+/// Mapping from a single virtual register to its assigned `Location`.
+@derive(Copy, Eq, Show)
+pub struct VregAssignment {
+    pub vreg: u64,
+    pub loc: Location,
+}
+
+/// Complete register allocation result with register, spill, and coalescing metrics.
+pub struct Allocation {
+    pub num_regs: u64,
+    pub assignments: Vec<VregAssignment>,
+    pub regs_used: u64,
+    pub spill_count: u64,
+    pub spill_slots_used: u64,
+    pub coalesced_moves: u64,
+    pub total_moves: u64,
+    pub spill_cost: f64,
+}
+
+/// Constructs an empty allocation for `num_regs`.
+pub fn Allocation.empty(num_regs: u64) -> Allocation {
+    Allocation {
+        num_regs: num_regs,
+        assignments: [],
+        regs_used: 0u64,
+        spill_count: 0u64,
+        spill_slots_used: 0u64,
+        coalesced_moves: 0u64,
+        total_moves: 0u64,
+        spill_cost: 0.0f64,
+    }
+}
+
+/// Looks up the assigned `Location` for `vreg`, if present.
+pub fn Allocation.lookup(alloc: Allocation, vreg: u64) -> Option<Location> {
+    for i in 0u64..alloc.assignments.len() {
+        if alloc.assignments[i].vreg == vreg {
+            return .Some(alloc.assignments[i].loc)
+        }
+    }
+    .None
+}
+
+/// Returns `.Some(r)` if `vreg` is assigned physical register `r`.
+pub fn Allocation.assigned_reg(alloc: Allocation, vreg: u64) -> Option<u64> {
+    match alloc.lookup(vreg) {
+        .Some(.Reg(r)) => .Some(r),
+        .Some(.Spill(_)) => .None,
+        .None => .None,
+    }
+}
+
+/// Returns `.Some(slot)` if `vreg` is assigned stack spill slot `slot`.
+pub fn Allocation.assigned_spill(alloc: Allocation, vreg: u64) -> Option<u64> {
+    match alloc.lookup(vreg) {
+        .Some(.Spill(s)) => .Some(s),
+        .Some(.Reg(_)) => .None,
+        .None => .None,
+    }
+}
+
+/// Independent certificate returned by `verify_allocation`.
+@derive(Copy, Eq, Show)
+pub struct VerificationReport {
+    pub valid: bool,
+    pub checked_pairs: u64,
+    pub interfering_pairs: u64,
+    pub regs_used: u64,
+    pub spill_slots_used: u64,
+}
+
+/// Independently certifies an allocation against every unordered pair of `LiveInterval`s
+/// (respecting lifetime holes):
+/// (a) zero overlapping vregs share a physical register,
+/// (b) zero overlapping spilled vregs share a stack slot,
+/// (c) all physical regs `< num_regs`,
+/// (d) all fixed-register constraints honored.
+pub fn verify_allocation(
+    intervals: Vec<LiveInterval>,
+    alloc: Allocation,
+    num_regs: u64,
+) -> Result<VerificationReport, RegAllocError> {
+    if num_regs == 0u64 {
+        return .Err(.ZeroRegisters)
+    }
+    if num_regs > MAX_REGS {
+        return .Err(.TooManyRegisters)
+    }
+    if alloc.num_regs != num_regs {
+        return .Err(.IncompleteAllocation)
+    }
+    let norm = validate_and_normalize_intervals(intervals, num_regs)?
+    let n = norm.len()
+    if alloc.assignments.len() != n {
+        return .Err(.IncompleteAllocation)
+    }
+
+    // Map each interval i -> its assigned Location (ensuring exact 1-to-1 match)
+    let locs: Vec<Location> = Vec.with_capacity<Location>(n)
+    let seen_assign: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _i in 0u64..n {
+        seen_assign.push(0u64)
+    }
+    let reg_used_flags: Vec<u64> = Vec.with_capacity<u64>(num_regs)
+    for _r in 0u64..num_regs {
+        reg_used_flags.push(0u64)
+    }
+    let spill_slots_seen: Vec<u64> = []
+
+    for i in 0u64..n {
+        let iv = norm[i]
+        let found_idx = NO_REG
+        for a_i in 0u64..n {
+            if alloc.assignments[a_i].vreg == iv.vreg {
+                if found_idx != NO_REG {
+                    return .Err(.IncompleteAllocation)
+                }
+                found_idx = a_i
+            }
+        }
+        if found_idx == NO_REG || seen_assign[found_idx] != 0u64 {
+            return .Err(.IncompleteAllocation)
+        }
+        seen_assign[found_idx] = 1u64
+        let loc = alloc.assignments[found_idx].loc
+        match loc {
+            .Reg(r) => {
+                if r >= num_regs {
+                    return .Err(.RegOutOfBounds)
+                }
+                if iv.is_fixed && r != iv.fixed_reg {
+                    return .Err(.FixedConstraintViolated)
+                }
+                reg_used_flags[r] = 1u64
+            },
+            .Spill(s) => {
+                if iv.is_fixed {
+                    return .Err(.FixedConstraintViolated)
+                }
+                if !vec_contains_u64(spill_slots_seen, s) {
+                    spill_slots_seen.push(s)
+                }
+            },
+        }
+        locs.push(loc)
+    }
+
+    // Independent all-pairs overlap verification (respecting lifetime holes)
+    let checked_pairs = 0u64
+    let interfering_pairs = 0u64
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            checked_pairs += 1u64
+            if intervals_overlap(norm[i], norm[j]) {
+                interfering_pairs += 1u64
+                match locs[i] {
+                    .Reg(r1) => {
+                        match locs[j] {
+                            .Reg(r2) => {
+                                if r1 == r2 {
+                                    return .Err(.OverlapRegConflict)
+                                }
+                            },
+                            .Spill(_) => {},
+                        }
+                    },
+                    .Spill(s1) => {
+                        match locs[j] {
+                            .Spill(s2) => {
+                                if s1 == s2 {
+                                    return .Err(.OverlapSpillConflict)
+                                }
+                            },
+                            .Reg(_) => {},
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    let regs_used = 0u64
+    for r in 0u64..num_regs {
+        regs_used += reg_used_flags[r]
+    }
+    .Ok(VerificationReport {
+        valid: true,
+        checked_pairs: checked_pairs,
+        interfering_pairs: interfering_pairs,
+        regs_used: regs_used,
+        spill_slots_used: spill_slots_seen.len(),
+    })
+}
+
+// ============================================================================
+// 5. Poletto-Sarkar Linear Scan Register Allocator (`allocate_linear_scan`)
+// ============================================================================
+
+priv fn interval_order_less(norm: Vec<LiveInterval>, a: u64, b: u64) -> bool {
+    let sa = norm[a].start()
+    let sb = norm[b].start()
+    if sa != sb {
+        return sa < sb
+    }
+    let ea = norm[a].end()
+    let eb = norm[b].end()
+    if ea != eb {
+        return ea < eb
+    }
+    norm[a].vreg < norm[b].vreg
+}
+
+priv fn sort_interval_indices(norm: Vec<LiveInterval>, mut idxs: Vec<u64>) {
+    let n = idxs.len()
+    for i in 1u64..n {
+        let key = idxs[i]
+        let j = i
+        while j > 0u64 && interval_order_less(norm, key, idxs[j - 1u64]) {
+            idxs[j] = idxs[j - 1u64]
+            j -= 1u64
+        }
+        idxs[j] = key
+    }
+}
+
+priv fn keep_priority(iv: LiveInterval, now: u64) -> f64 {
+    let e = iv.end()
+    let rem = if e > now { e - now } else { 1u64 }
+    iv.spill_weight / rem.to_f64()
+}
+
+priv fn remove_u64_once(mut v: Vec<u64>, target: u64) {
+    let n = v.len()
+    for i in 0u64..n {
+        if v[i] == target {
+            let last = n - 1u64
+            v[i] = v[last]
+            let _ = v.pop() ?? 0u64
+            return
+        }
+    }
+}
+
+priv fn assign_spill_slots_by_overlap(
+    norm: Vec<LiveInterval>,
+    spilled: Vec<u64>,
+) -> Vec<u64> {
+    let k = spilled.len()
+    let slots: Vec<u64> = Vec.with_capacity<u64>(k)
+    let slot_holders: Vec<Vec<u64>> = []
+    for _i in 0u64..k {
+        slots.push(0u64)
+    }
+    for i in 0u64..k {
+        let idx = spilled[i]
+        let chosen = NO_REG
+        for s in 0u64..slot_holders.len() {
+            let conflict = for h in 0u64..slot_holders[s].len() {
+                if intervals_overlap(norm[idx], norm[slot_holders[s][h]]) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !conflict {
+                chosen = s
+                break
+            }
+        }
+        if chosen == NO_REG {
+            chosen = slot_holders.len()
+            let bucket: Vec<u64> = Vec.with_capacity<u64>(1u64)
+            bucket.push(idx)
+            slot_holders.push(bucket)
+        } else {
+            slot_holders[chosen].push(idx)
+        }
+        slots[i] = chosen
+    }
+    slots
+}
+
+/// Poletto-Sarkar Linear Scan Register Allocator supporting `num_regs` physical registers,
+/// fixed pre-colored registers, lifetime-hole reuse, and furthest-end / lowest-spill-weight
+/// spill selection with non-overlapping stack slot coloring.
+pub fn allocate_linear_scan(
+    intervals: Vec<LiveInterval>,
+    num_regs: u64,
+) -> Result<Allocation, RegAllocError> {
+    if num_regs == 0u64 {
+        return .Err(.ZeroRegisters)
+    }
+    if num_regs > MAX_REGS {
+        return .Err(.TooManyRegisters)
+    }
+    let norm = validate_and_normalize_intervals(intervals, num_regs)?
+    let _ = check_fixed_conflicts(norm)?
+    let n = norm.len()
+    if n == 0u64 {
+        return .Ok(Allocation.empty(num_regs))
+    }
+
+    // Track assigned physical register per interval index (NO_REG if spilled)
+    let assigned: Vec<u64> = Vec.with_capacity<u64>(n)
+    let reg_fixed_holders: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(num_regs)
+    let reg_active_holders: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(num_regs)
+    for _i in 0u64..n {
+        assigned.push(NO_REG)
+    }
+    for _r in 0u64..num_regs {
+        let fh: Vec<u64> = []
+        let ah: Vec<u64> = []
+        reg_fixed_holders.push(fh)
+        reg_active_holders.push(ah)
+    }
+
+    let unfixed: Vec<u64> = []
+    for i in 0u64..n {
+        if norm[i].is_fixed {
+            let r = norm[i].fixed_reg
+            assigned[i] = r
+            reg_fixed_holders[r].push(i)
+        } else {
+            unfixed.push(i)
+        }
+    }
+
+    sort_interval_indices(norm, mut unfixed)
+    let active: Vec<u64> = []
+    let spilled: Vec<u64> = []
+
+    for u_i in 0u64..unfixed.len() {
+        let cur_idx = unfixed[u_i]
+        let cur_iv = norm[cur_idx]
+        let cur_start = cur_iv.start()
+        let cur_end = cur_iv.end()
+
+        // 1. Expire old active intervals with end <= cur_start
+        let kept_active: Vec<u64> = Vec.with_capacity<u64>(active.len())
+        for a_i in 0u64..active.len() {
+            let a_idx = active[a_i]
+            if norm[a_idx].end() <= cur_start {
+                let ar = assigned[a_idx]
+                if ar != NO_REG {
+                    remove_u64_once(mut reg_active_holders[ar], a_idx)
+                }
+            } else {
+                kept_active.push(a_idx)
+            }
+        }
+        active = kept_active
+
+        // 2. Find lowest physical register free across all fixed + active holders (hole-aware!)
+        let free_reg = NO_REG
+        for r in 0u64..num_regs {
+            let blocked = for fi in 0u64..reg_fixed_holders[r].len() {
+                if intervals_overlap(cur_iv, norm[reg_fixed_holders[r][fi]]) {
+                    break true
+                }
+            } else {
+                false
+            }
+            let any_blocked = if blocked {
+                true
+            } else {
+                for ai in 0u64..reg_active_holders[r].len() {
+                    if intervals_overlap(cur_iv, norm[reg_active_holders[r][ai]]) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            }
+            if !any_blocked {
+                free_reg = r
+                break
+            }
+        }
+
+        if free_reg != NO_REG {
+            assigned[cur_idx] = free_reg
+            reg_active_holders[free_reg].push(cur_idx)
+            active.push(cur_idx)
+        } else {
+            // 3. Spill-at-interval: select lowest keep_priority / furthest-end victim
+            let cur_prio = keep_priority(cur_iv, cur_start)
+            let best_reg = NO_REG
+            let best_evict_prio = cur_prio
+            let best_evict_end = cur_end
+
+            for r in 0u64..num_regs {
+                let fixed_blocked = for fi in 0u64..reg_fixed_holders[r].len() {
+                    if intervals_overlap(cur_iv, norm[reg_fixed_holders[r][fi]]) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if fixed_blocked {
+                    continue
+                }
+                // Sum keep_priority over active holders on `r` that overlap `cur_iv`
+                let sum_prio = 0.0f64
+                let max_v_end = 0u64
+                let overlap_cnt = 0u64
+                for ai in 0u64..reg_active_holders[r].len() {
+                    let v_idx = reg_active_holders[r][ai]
+                    if intervals_overlap(cur_iv, norm[v_idx]) {
+                        sum_prio = sum_prio + keep_priority(norm[v_idx], cur_start)
+                        let ve = norm[v_idx].end()
+                        if ve > max_v_end {
+                            max_v_end = ve
+                        }
+                        overlap_cnt += 1u64
+                    }
+                }
+                if overlap_cnt == 0u64 {
+                    continue
+                }
+                let strictly_better = if best_reg == NO_REG {
+                    sum_prio < cur_prio || (sum_prio == cur_prio && max_v_end > cur_end)
+                } else {
+                    sum_prio < best_evict_prio || (sum_prio == best_evict_prio && max_v_end > best_evict_end)
+                }
+                if strictly_better {
+                    best_reg = r
+                    best_evict_prio = sum_prio
+                    best_evict_end = max_v_end
+                }
+            }
+
+            if best_reg != NO_REG {
+                // Evict overlapping active holders on best_reg
+                let victims: Vec<u64> = []
+                for ai in 0u64..reg_active_holders[best_reg].len() {
+                    let v_idx = reg_active_holders[best_reg][ai]
+                    if intervals_overlap(cur_iv, norm[v_idx]) {
+                        victims.push(v_idx)
+                    }
+                }
+                for vi in 0u64..victims.len() {
+                    let v_idx = victims[vi]
+                    remove_u64_once(mut reg_active_holders[best_reg], v_idx)
+                    remove_u64_once(mut active, v_idx)
+                    assigned[v_idx] = NO_REG
+                    spilled.push(v_idx)
+                }
+                assigned[cur_idx] = best_reg
+                reg_active_holders[best_reg].push(cur_idx)
+                active.push(cur_idx)
+            } else {
+                assigned[cur_idx] = NO_REG
+                spilled.push(cur_idx)
+            }
+        }
+    }
+
+    // Assign non-overlapping stack slots to spilled intervals
+    sort_interval_indices(norm, mut spilled)
+    let spill_slot_for_spilled = assign_spill_slots_by_overlap(norm, spilled)
+    let spill_slot_by_idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _i in 0u64..n {
+        spill_slot_by_idx.push(NO_REG)
+    }
+    let max_slot_plus1 = 0u64
+    let total_spill_cost = 0.0f64
+    for i in 0u64..spilled.len() {
+        let idx = spilled[i]
+        let sl = spill_slot_for_spilled[i]
+        spill_slot_by_idx[idx] = sl
+        if sl + 1u64 > max_slot_plus1 {
+            max_slot_plus1 = sl + 1u64
+        }
+        total_spill_cost = total_spill_cost + norm[idx].spill_weight
+    }
+
+    let reg_used_flags: Vec<u64> = Vec.with_capacity<u64>(num_regs)
+    for _r in 0u64..num_regs {
+        reg_used_flags.push(0u64)
+    }
+    let assignments: Vec<VregAssignment> = Vec.with_capacity<VregAssignment>(n)
+    for i in 0u64..n {
+        if assigned[i] != NO_REG {
+            reg_used_flags[assigned[i]] = 1u64
+            assignments.push(VregAssignment { vreg: norm[i].vreg, loc: .Reg(assigned[i]) })
+        } else {
+            assignments.push(VregAssignment { vreg: norm[i].vreg, loc: .Spill(spill_slot_by_idx[i]) })
+        }
+    }
+    let regs_used = 0u64
+    for r in 0u64..num_regs {
+        regs_used += reg_used_flags[r]
+    }
+
+    .Ok(Allocation {
+        num_regs: num_regs,
+        assignments: assignments,
+        regs_used: regs_used,
+        spill_count: spilled.len(),
+        spill_slots_used: max_slot_plus1,
+        coalesced_moves: 0u64,
+        total_moves: 0u64,
+        spill_cost: total_spill_cost,
+    })
+}
+
+// ============================================================================
+// 6. Chaitin-Briggs Graph-Coloring Register Allocator (`allocate_graph_coloring`)
+// ============================================================================
+
+/// Undirected exact interference graph over `LiveInterval`s (respecting lifetime holes).
+pub struct InterferenceGraph {
+    pub num_nodes: u64,
+    pub vregs: Vec<u64>,
+    pub adj: Vec<Vec<u64>>,
+    pub edge_count: u64,
+}
+
+/// Builds the exact undirected `InterferenceGraph` over `intervals`.
+pub fn build_interference_graph(
+    intervals: Vec<LiveInterval>,
+) -> Result<InterferenceGraph, RegAllocError> {
+    let norm = validate_and_normalize_intervals(intervals, MAX_REGS)?
+    let n = norm.len()
+    let vregs: Vec<u64> = Vec.with_capacity<u64>(n)
+    let adj: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+    for i in 0u64..n {
+        vregs.push(norm[i].vreg)
+        let row: Vec<u64> = []
+        adj.push(row)
+    }
+    let edges = 0u64
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            if intervals_overlap(norm[i], norm[j]) {
+                adj[i].push(j)
+                adj[j].push(i)
+                edges += 1u64
+            }
+        }
+    }
+    .Ok(InterferenceGraph {
+        num_nodes: n,
+        vregs: vregs,
+        adj: adj,
+        edge_count: edges,
+    })
+}
+
+/// Returns the interference degree of node `idx`.
+pub fn InterferenceGraph.degree(g: InterferenceGraph, idx: u64) -> u64 {
+    if idx >= g.num_nodes { 0u64 } else { g.adj[idx].len() }
+}
+
+/// Returns true iff nodes `u` and `v` interfere in `g`.
+pub fn InterferenceGraph.interferes(g: InterferenceGraph, u: u64, v: u64) -> bool {
+    if u >= g.num_nodes || v >= g.num_nodes || u == v {
+        return false
+    }
+    vec_contains_u64(g.adj[u], v)
+}
+
+/// Returns the maximum vertex degree in `g`.
+pub fn InterferenceGraph.max_degree(g: InterferenceGraph) -> u64 {
+    let best = 0u64
+    for i in 0u64..g.num_nodes {
+        let d = g.adj[i].len()
+        if d > best {
+            best = d
+        }
+    }
+    best
+}
+
+priv fn uf_find(mut parent: Vec<u64>, x: u64) -> u64 {
+    let cur = x
+    while parent[cur] != cur {
+        cur = parent[cur]
+    }
+    let root = cur
+    let p = x
+    while parent[p] != root {
+        let nxt = parent[p]
+        parent[p] = root
+        p = nxt
+    }
+    root
+}
+
+priv fn find_vreg_index(norm: Vec<LiveInterval>, vreg: u64) -> u64 {
+    for i in 0u64..norm.len() {
+        if norm[i].vreg == vreg {
+            return i
+        }
+    }
+    NO_REG
+}
+
+priv fn sort_move_indices_desc(moves: Vec<MoveHint>, mut order: Vec<u64>) {
+    let m = order.len()
+    for i in 1u64..m {
+        let key = order[i]
+        let kw = moves[key].weight
+        let j = i
+        while j > 0u64 && moves[order[j - 1u64]].weight < kw {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key
+    }
+}
+
+/// Chaitin-Briggs Graph-Coloring Register Allocator with:
+/// - exact hole-aware `InterferenceGraph`,
+/// - Briggs conservative move coalescing,
+/// - iterative simplify (`degree < K`) / potential-spill (`spill_weight / degree`) stack,
+/// - Briggs optimistic select with biased move-partner coloring,
+/// - non-overlapping stack-slot coloring for actual spills.
+pub fn allocate_graph_coloring(
+    intervals: Vec<LiveInterval>,
+    moves: Vec<MoveHint>,
+    num_regs: u64,
+) -> Result<Allocation, RegAllocError> {
+    if num_regs == 0u64 {
+        return .Err(.ZeroRegisters)
+    }
+    if num_regs > MAX_REGS {
+        return .Err(.TooManyRegisters)
+    }
+    if moves.len() > MAX_MOVE_HINTS {
+        return .Err(.CapacityExceeded)
+    }
+    let norm = validate_and_normalize_intervals(intervals, num_regs)?
+    let _ = check_fixed_conflicts(norm)?
+    let n = norm.len()
+    if n == 0u64 {
+        if moves.len() > 0u64 {
+            return .Err(.InvalidMoveHint)
+        }
+        return .Ok(Allocation.empty(num_regs))
+    }
+
+    // Validate move hints and resolve node indices
+    let m = moves.len()
+    let move_u: Vec<u64> = Vec.with_capacity<u64>(m)
+    let move_v: Vec<u64> = Vec.with_capacity<u64>(m)
+    for i in 0u64..m {
+        let mv = moves[i]
+        if !std.f64.is_finite(mv.weight) || mv.weight < 0.0f64 {
+            return .Err(.InvalidMoveHint)
+        }
+        let ui = find_vreg_index(norm, mv.src_vreg)
+        let vi = find_vreg_index(norm, mv.dst_vreg)
+        if ui == NO_REG || vi == NO_REG {
+            return .Err(.InvalidMoveHint)
+        }
+        move_u.push(ui)
+        move_v.push(vi)
+    }
+
+    let g = build_interference_graph(norm)?
+
+    // Working representative state for Briggs conservative coalescing
+    let parent: Vec<u64> = Vec.with_capacity<u64>(n)
+    let is_rep: Vec<u64> = Vec.with_capacity<u64>(n)
+    let rep_fixed: Vec<u64> = Vec.with_capacity<u64>(n)
+    let rep_fixed_reg: Vec<u64> = Vec.with_capacity<u64>(n)
+    let rep_weight: Vec<f64> = Vec.with_capacity<f64>(n)
+    let work_adj: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+    for i in 0u64..n {
+        parent.push(i)
+        is_rep.push(1u64)
+        rep_fixed.push(if norm[i].is_fixed { 1u64 } else { 0u64 })
+        rep_fixed_reg.push(norm[i].fixed_reg)
+        rep_weight.push(norm[i].spill_weight)
+        let row: Vec<u64> = Vec.with_capacity<u64>(g.adj[i].len())
+        for k in 0u64..g.adj[i].len() {
+            row.push(g.adj[i][k])
+        }
+        work_adj.push(row)
+    }
+
+    // Phase A: Briggs conservative coalescing (highest-weight moves first)
+    let move_order: Vec<u64> = Vec.with_capacity<u64>(m)
+    for i in 0u64..m {
+        move_order.push(i)
+    }
+    sort_move_indices_desc(moves, mut move_order)
+
+    for mi in 0u64..m {
+        let midx = move_order[mi]
+        let ru = uf_find(mut parent, move_u[midx])
+        let rv = uf_find(mut parent, move_v[midx])
+        if ru == rv {
+            continue
+        }
+        if vec_contains_u64(work_adj[ru], rv) {
+            continue
+        }
+        // Cannot coalesce two fixed nodes with distinct physical regs
+        if rep_fixed[ru] == 1u64 && rep_fixed[rv] == 1u64 {
+            continue
+        }
+        // Choose survivor: fixed node stays survivor if one is fixed
+        let keep = if rep_fixed[rv] == 1u64 { rv } else { ru }
+        let drop = if keep == ru { rv } else { ru }
+
+        // If `keep` is fixed, ensure `drop` has no fixed neighbor pinned to `keep`'s reg
+        if rep_fixed[keep] == 1u64 {
+            let kr = rep_fixed_reg[keep]
+            let fixed_clash = for k in 0u64..work_adj[drop].len() {
+                let nb = work_adj[drop][k]
+                if is_rep[nb] == 1u64 && rep_fixed[nb] == 1u64 && rep_fixed_reg[nb] == kr {
+                    break true
+                }
+            } else {
+                false
+            }
+            if fixed_clash {
+                continue
+            }
+        }
+
+        // Briggs criterion: combined distinct neighbors with degree >= num_regs (or fixed) < num_regs
+        let union_nb: Vec<u64> = []
+        for k in 0u64..work_adj[keep].len() {
+            let nb = work_adj[keep][k]
+            if is_rep[nb] == 1u64 && nb != drop && !vec_contains_u64(union_nb, nb) {
+                union_nb.push(nb)
+            }
+        }
+        for k in 0u64..work_adj[drop].len() {
+            let nb = work_adj[drop][k]
+            if is_rep[nb] == 1u64 && nb != keep && !vec_contains_u64(union_nb, nb) {
+                union_nb.push(nb)
+            }
+        }
+        let sig_count = 0u64
+        for k in 0u64..union_nb.len() {
+            let nb = union_nb[k]
+            // Neighbor's post-merge degree drops by 1 if it was adjacent to BOTH keep and drop
+            let in_both = vec_contains_u64(work_adj[keep], nb) && vec_contains_u64(work_adj[drop], nb)
+            let d = if in_both && work_adj[nb].len() > 0u64 {
+                work_adj[nb].len() - 1u64
+            } else {
+                work_adj[nb].len()
+            }
+            if rep_fixed[nb] == 1u64 || d >= num_regs {
+                sig_count += 1u64
+            }
+        }
+        if sig_count >= num_regs {
+            continue
+        }
+
+        // Perform merge: drop -> keep
+        parent[drop] = keep
+        is_rep[drop] = 0u64
+        rep_weight[keep] = rep_weight[keep] + rep_weight[drop]
+        for k in 0u64..work_adj[drop].len() {
+            let nb = work_adj[drop][k]
+            if is_rep[nb] == 1u64 && nb != keep {
+                remove_u64_once(mut work_adj[nb], drop)
+                if !vec_contains_u64(work_adj[keep], nb) {
+                    work_adj[keep].push(nb)
+                    work_adj[nb].push(keep)
+                }
+            }
+        }
+        work_adj[drop] = []
+    }
+
+    // Track remaining non-interfering move-related reps for simplify ordering & biased select
+    let is_move_related: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _i in 0u64..n {
+        is_move_related.push(0u64)
+    }
+    for i in 0u64..m {
+        let ru = uf_find(mut parent, move_u[i])
+        let rv = uf_find(mut parent, move_v[i])
+        if ru != rv && !vec_contains_u64(work_adj[ru], rv) {
+            is_move_related[ru] = 1u64
+            is_move_related[rv] = 1u64
+        }
+    }
+
+    // Phase B: Iterative Simplify & Potential-Spill Stack
+    let removed: Vec<u64> = Vec.with_capacity<u64>(n)
+    let rem_degree: Vec<u64> = Vec.with_capacity<u64>(n)
+    let remaining_unfixed = 0u64
+    for i in 0u64..n {
+        removed.push(0u64)
+        rem_degree.push(work_adj[i].len())
+        if is_rep[i] == 1u64 && rep_fixed[i] == 0u64 {
+            remaining_unfixed += 1u64
+        }
+    }
+
+    let select_stack: Vec<u64> = Vec.with_capacity<u64>(remaining_unfixed)
+    while remaining_unfixed > 0u64 {
+        // 1. Simplify: pick non-fixed active rep with rem_degree < num_regs
+        //    (prefer non-move-related reps first so move partners color earlier during Select)
+        let pick = NO_REG
+        for i in 0u64..n {
+            if is_rep[i] == 1u64 && rep_fixed[i] == 0u64 && removed[i] == 0u64 {
+                if rem_degree[i] < num_regs {
+                    if pick == NO_REG {
+                        pick = i
+                    } else if is_move_related[pick] == 1u64 && is_move_related[i] == 0u64 {
+                        pick = i
+                    }
+                }
+            }
+        }
+        // 2. Potential Spill: pick non-fixed active rep minimizing spill_weight / degree
+        if pick == NO_REG {
+            let best_score = 0.0f64
+            for i in 0u64..n {
+                if is_rep[i] == 1u64 && rep_fixed[i] == 0u64 && removed[i] == 0u64 {
+                    let deg = max_u64(rem_degree[i], 1u64)
+                    let score = rep_weight[i] / deg.to_f64()
+                    if pick == NO_REG || score < best_score {
+                        pick = i
+                        best_score = score
+                    }
+                }
+            }
+        }
+        removed[pick] = 1u64
+        select_stack.push(pick)
+        remaining_unfixed -= 1u64
+        for k in 0u64..work_adj[pick].len() {
+            let nb = work_adj[pick][k]
+            if is_rep[nb] == 1u64 && removed[nb] == 0u64 && rem_degree[nb] > 0u64 {
+                rem_degree[nb] -= 1u64
+            }
+        }
+    }
+
+    // Phase C: Select / Briggs Optimistic Coloring + Biased Move-Partner Coloring
+    let rep_color: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        if is_rep[i] == 1u64 && rep_fixed[i] == 1u64 {
+            rep_color.push(rep_fixed_reg[i])
+        } else {
+            rep_color.push(NO_REG)
+        }
+    }
+
+    let used_color: Vec<u64> = Vec.with_capacity<u64>(num_regs)
+    let color_pref: Vec<f64> = Vec.with_capacity<f64>(num_regs)
+    for _r in 0u64..num_regs {
+        used_color.push(0u64)
+        color_pref.push(0.0f64)
+    }
+
+    let sp = select_stack.len()
+    while sp > 0u64 {
+        sp -= 1u64
+        let u = select_stack[sp]
+        for r in 0u64..num_regs {
+            used_color[r] = 0u64
+            color_pref[r] = 0.0f64
+        }
+        for k in 0u64..work_adj[u].len() {
+            let nb = work_adj[u][k]
+            let c = rep_color[nb]
+            if c != NO_REG && c < num_regs {
+                used_color[c] = 1u64
+            }
+        }
+        // Accumulate move-partner color preferences
+        for i in 0u64..m {
+            let ru = uf_find(mut parent, move_u[i])
+            let rv = uf_find(mut parent, move_v[i])
+            if ru == u && rv != u {
+                let pc = rep_color[rv]
+                if pc != NO_REG && pc < num_regs && used_color[pc] == 0u64 {
+                    color_pref[pc] = color_pref[pc] + moves[i].weight + 1.0f64
+                }
+            } else if rv == u && ru != u {
+                let pc = rep_color[ru]
+                if pc != NO_REG && pc < num_regs && used_color[pc] == 0u64 {
+                    color_pref[pc] = color_pref[pc] + moves[i].weight + 1.0f64
+                }
+            }
+        }
+        // Pick available color maximizing biased move preference (tie-break lowest reg)
+        let chosen = NO_REG
+        let best_pref = -1.0f64
+        for r in 0u64..num_regs {
+            if used_color[r] == 0u64 {
+                if chosen == NO_REG || color_pref[r] > best_pref {
+                    chosen = r
+                    best_pref = color_pref[r]
+                }
+            }
+        }
+        rep_color[u] = chosen
+    }
+
+    // Expand colors back to original nodes; collect actual spills
+    let node_reg: Vec<u64> = Vec.with_capacity<u64>(n)
+    let spilled: Vec<u64> = []
+    for i in 0u64..n {
+        let rep = uf_find(mut parent, i)
+        let c = rep_color[rep]
+        node_reg.push(c)
+        if c == NO_REG {
+            spilled.push(i)
+        }
+    }
+
+    // Phase D: Exact non-overlapping stack-slot coloring for spilled nodes
+    sort_interval_indices(norm, mut spilled)
+    let spill_slot_for_spilled = assign_spill_slots_by_overlap(norm, spilled)
+    let node_spill: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _i in 0u64..n {
+        node_spill.push(NO_REG)
+    }
+    let max_slot_plus1 = 0u64
+    let total_spill_cost = 0.0f64
+    for i in 0u64..spilled.len() {
+        let idx = spilled[i]
+        let sl = spill_slot_for_spilled[i]
+        node_spill[idx] = sl
+        if sl + 1u64 > max_slot_plus1 {
+            max_slot_plus1 = sl + 1u64
+        }
+        total_spill_cost = total_spill_cost + norm[idx].spill_weight
+    }
+
+    // Count exact coalesced moves (both endpoints in same physical register)
+    let coalesced = 0u64
+    for i in 0u64..m {
+        let cu = node_reg[move_u[i]]
+        let cv = node_reg[move_v[i]]
+        if cu != NO_REG && cu == cv {
+            coalesced += 1u64
+        }
+    }
+
+    let reg_used_flags: Vec<u64> = Vec.with_capacity<u64>(num_regs)
+    for _r in 0u64..num_regs {
+        reg_used_flags.push(0u64)
+    }
+    let assignments: Vec<VregAssignment> = Vec.with_capacity<VregAssignment>(n)
+    for i in 0u64..n {
+        if node_reg[i] != NO_REG {
+            reg_used_flags[node_reg[i]] = 1u64
+            assignments.push(VregAssignment { vreg: norm[i].vreg, loc: .Reg(node_reg[i]) })
+        } else {
+            assignments.push(VregAssignment { vreg: norm[i].vreg, loc: .Spill(node_spill[i]) })
+        }
+    }
+    let regs_used = 0u64
+    for r in 0u64..num_regs {
+        regs_used += reg_used_flags[r]
+    }
+
+    .Ok(Allocation {
+        num_regs: num_regs,
+        assignments: assignments,
+        regs_used: regs_used,
+        spill_count: spilled.len(),
+        spill_slots_used: max_slot_plus1,
+        coalesced_moves: coalesced,
+        total_moves: m,
+        spill_cost: total_spill_cost,
+    })
+}
+
+// ============================================================================
+// 7. DAG List Instruction Scheduler (`schedule_list_dag`, `verify_schedule`)
+// ============================================================================
+
+/// Weighted instruction dependency DAG node.
+pub struct SchedNode {
+    pub id: u64,
+    pub latency: u64,
+    pub deps: Vec<u64>,
+}
+
+/// Constructs a validated `SchedNode` requiring `latency >= 1`.
+pub fn SchedNode.new(
+    id: u64,
+    latency: u64,
+    deps: Vec<u64>,
+) -> Result<SchedNode, RegAllocError> {
+    if latency == 0u64 {
+        return .Err(.InvalidLatency)
+    }
+    .Ok(SchedNode { id: id, latency: latency, deps: deps.clone() })
+}
+
+/// Output of critical-path DAG list scheduling.
+pub struct ScheduleResult {
+    pub order: Vec<u64>,
+    pub issue_cycles: Vec<u64>,
+    pub critical_path: Vec<u64>,
+    pub makespan: u64,
+    pub original_makespan: u64,
+    pub speedup: f64,
+    pub critical_path_len: u64,
+}
+
+/// Constructs an empty `ScheduleResult`.
+pub fn ScheduleResult.empty() -> ScheduleResult {
+    ScheduleResult {
+        order: [],
+        issue_cycles: [],
+        critical_path: [],
+        makespan: 0u64,
+        original_makespan: 0u64,
+        speedup: 1.0f64,
+        critical_path_len: 0u64,
+    }
+}
+
+priv struct ValidatedDag {
+    succ: Vec<Vec<u64>>,
+    preds: Vec<Vec<u64>>,
+    topo: Vec<u64>,
+}
+
+priv fn validate_dag(nodes: Vec<SchedNode>) -> Result<ValidatedDag, RegAllocError> {
+    let n = nodes.len()
+    if n > MAX_SCHED_NODES {
+        return .Err(.CapacityExceeded)
+    }
+    let succ: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+    let preds: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+    let indeg: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        if nodes[i].id != i {
+            return .Err(.InvalidDependency)
+        }
+        if nodes[i].latency == 0u64 {
+            return .Err(.InvalidLatency)
+        }
+        let srow: Vec<u64> = []
+        let prow: Vec<u64> = []
+        succ.push(srow)
+        preds.push(prow)
+        indeg.push(0u64)
+    }
+    for i in 0u64..n {
+        for j in 0u64..nodes[i].deps.len() {
+            let d = nodes[i].deps[j]
+            if d >= n || d == i {
+                return .Err(.InvalidDependency)
+            }
+            if !vec_contains_u64(preds[i], d) {
+                preds[i].push(d)
+                succ[d].push(i)
+                indeg[i] += 1u64
+            }
+        }
+    }
+
+    // Kahn's algorithm for deterministic topological ordering & cycle detection
+    let queue: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        if indeg[i] == 0u64 {
+            queue.push(i)
+        }
+    }
+    let topo: Vec<u64> = Vec.with_capacity<u64>(n)
+    let head = 0u64
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1u64
+        topo.push(u)
+        for k in 0u64..succ[u].len() {
+            let v = succ[u][k]
+            indeg[v] -= 1u64
+            if indeg[v] == 0u64 {
+                queue.push(v)
+            }
+        }
+    }
+    if topo.len() != n {
+        return .Err(.DagCycleDetected)
+    }
+    .Ok(ValidatedDag { succ: succ, preds: preds, topo: topo })
+}
+
+priv fn simulate_inorder_makespan(
+    nodes: Vec<SchedNode>,
+    preds: Vec<Vec<u64>>,
+    order: Vec<u64>,
+) -> u64 {
+    let n = order.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let start_cyc: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _i in 0u64..n {
+        start_cyc.push(0u64)
+    }
+    let cur_cycle = 0u64
+    let makespan = 0u64
+    for pos in 0u64..n {
+        let u = order[pos]
+        let earliest = cur_cycle
+        for k in 0u64..preds[u].len() {
+            let p = preds[u][k]
+            let ready_t = start_cyc[p] + nodes[p].latency
+            if ready_t > earliest {
+                earliest = ready_t
+            }
+        }
+        start_cyc[u] = earliest
+        let finish = earliest + nodes[u].latency
+        if finish > makespan {
+            makespan = finish
+        }
+        cur_cycle = earliest + 1u64
+    }
+    makespan
+}
+
+priv fn is_natural_order_topological(preds: Vec<Vec<u64>>) -> bool {
+    for i in 0u64..preds.len() {
+        for k in 0u64..preds[i].len() {
+            if preds[i][k] >= i {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Schedules a weighted dependency DAG using critical-path list scheduling (single-issue
+/// pipelined latency model), returning issue order, exact issue cycles, critical-path
+/// priorities, makespan, and speedup over original order.
+pub fn schedule_list_dag(nodes: Vec<SchedNode>) -> Result<ScheduleResult, RegAllocError> {
+    let n = nodes.len()
+    if n == 0u64 {
+        return .Ok(ScheduleResult.empty())
+    }
+    let dag = validate_dag(nodes)?
+
+    // Compute exact critical-path priority (longest latency to sink) in reverse topo order
+    let cp: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _i in 0u64..n {
+        cp.push(0u64)
+    }
+    let idx = n
+    let cp_max = 0u64
+    while idx > 0u64 {
+        idx -= 1u64
+        let u = dag.topo[idx]
+        let max_succ = 0u64
+        for k in 0u64..dag.succ[u].len() {
+            let v = dag.succ[u][k]
+            if cp[v] > max_succ {
+                max_succ = cp[v]
+            }
+        }
+        cp[u] = nodes[u].latency + max_succ
+        if cp[u] > cp_max {
+            cp_max = cp[u]
+        }
+    }
+
+    // Baseline makespan: original index order if topological, else Kahn topological order
+    let orig_order: Vec<u64> = Vec.with_capacity<u64>(n)
+    if is_natural_order_topological(dag.preds) {
+        for i in 0u64..n {
+            orig_order.push(i)
+        }
+    } else {
+        for i in 0u64..n {
+            orig_order.push(dag.topo[i])
+        }
+    }
+    let orig_makespan = simulate_inorder_makespan(nodes, dag.preds, orig_order)
+
+    // Critical-path list scheduling
+    let unsched_preds: Vec<u64> = Vec.with_capacity<u64>(n)
+    let earliest: Vec<u64> = Vec.with_capacity<u64>(n)
+    let issue_cycles: Vec<u64> = Vec.with_capacity<u64>(n)
+    let ready: Vec<u64> = []
+    for i in 0u64..n {
+        let pc = dag.preds[i].len()
+        unsched_preds.push(pc)
+        earliest.push(0u64)
+        issue_cycles.push(0u64)
+        if pc == 0u64 {
+            ready.push(i)
+        }
+    }
+
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let cur_cycle = 0u64
+    let makespan = 0u64
+
+    while order.len() < n {
+        // Pick highest critical-path priority node among ready nodes with earliest <= cur_cycle
+        let best_r_idx = NO_REG
+        for ri in 0u64..ready.len() {
+            let u = ready[ri]
+            if earliest[u] <= cur_cycle {
+                if best_r_idx == NO_REG {
+                    best_r_idx = ri
+                } else {
+                    let b = ready[best_r_idx]
+                    let better = if cp[u] != cp[b] {
+                        cp[u] > cp[b]
+                    } else if nodes[u].latency != nodes[b].latency {
+                        nodes[u].latency > nodes[b].latency
+                    } else if dag.succ[u].len() != dag.succ[b].len() {
+                        dag.succ[u].len() > dag.succ[b].len()
+                    } else {
+                        u < b
+                    }
+                    if better {
+                        best_r_idx = ri
+                    }
+                }
+            }
+        }
+
+        // If no ready node is available at cur_cycle, advance clock to min earliest ready time
+        if best_r_idx == NO_REG {
+            let next_t = earliest[ready[0u64]]
+            for ri in 1u64..ready.len() {
+                if earliest[ready[ri]] < next_t {
+                    next_t = earliest[ready[ri]]
+                }
+            }
+            cur_cycle = next_t
+            for ri in 0u64..ready.len() {
+                let u = ready[ri]
+                if earliest[u] <= cur_cycle {
+                    if best_r_idx == NO_REG {
+                        best_r_idx = ri
+                    } else {
+                        let b = ready[best_r_idx]
+                        let better = if cp[u] != cp[b] {
+                            cp[u] > cp[b]
+                        } else if nodes[u].latency != nodes[b].latency {
+                            nodes[u].latency > nodes[b].latency
+                        } else if dag.succ[u].len() != dag.succ[b].len() {
+                            dag.succ[u].len() > dag.succ[b].len()
+                        } else {
+                            u < b
+                        }
+                        if better {
+                            best_r_idx = ri
+                        }
+                    }
+                }
+            }
+        }
+
+        let chosen = ready[best_r_idx]
+        let last_ri = ready.len() - 1u64
+        ready[best_r_idx] = ready[last_ri]
+        let _ = ready.pop() ?? 0u64
+
+        issue_cycles[chosen] = cur_cycle
+        order.push(chosen)
+        let finish = cur_cycle + nodes[chosen].latency
+        if finish > makespan {
+            makespan = finish
+        }
+        for k in 0u64..dag.succ[chosen].len() {
+            let v = dag.succ[chosen][k]
+            if finish > earliest[v] {
+                earliest[v] = finish
+            }
+            unsched_preds[v] -= 1u64
+            if unsched_preds[v] == 0u64 {
+                ready.push(v)
+            }
+        }
+        cur_cycle += 1u64
+    }
+
+    let speedup = if makespan > 0u64 {
+        orig_makespan.to_f64() / makespan.to_f64()
+    } else {
+        1.0f64
+    }
+
+    .Ok(ScheduleResult {
+        order: order,
+        issue_cycles: issue_cycles,
+        critical_path: cp,
+        makespan: makespan,
+        original_makespan: orig_makespan,
+        speedup: speedup,
+        critical_path_len: cp_max,
+    })
+}
+
+/// Independently certifies that `sched` is a valid single-issue topological schedule of `nodes`
+/// honoring every precedence edge, latency constraint, and reported makespan.
+pub fn verify_schedule(
+    nodes: Vec<SchedNode>,
+    sched: ScheduleResult,
+) -> Result<u64, RegAllocError> {
+    let n = nodes.len()
+    if n == 0u64 {
+        if sched.order.len() != 0u64 || sched.issue_cycles.len() != 0u64 || sched.makespan != 0u64 {
+            return .Err(.InvalidSchedule)
+        }
+        return .Ok(0u64)
+    }
+    let dag = validate_dag(nodes)?
+    if sched.order.len() != n || sched.issue_cycles.len() != n {
+        return .Err(.InvalidSchedule)
+    }
+
+    // Every node 0..n-1 must appear exactly once, and issue cycles must strictly increase
+    let pos_in_order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _i in 0u64..n {
+        pos_in_order.push(NO_REG)
+    }
+    let computed_makespan = 0u64
+    for pos in 0u64..n {
+        let u = sched.order[pos]
+        if u >= n || pos_in_order[u] != NO_REG {
+            return .Err(.InvalidSchedule)
+        }
+        pos_in_order[u] = pos
+        if pos > 0u64 {
+            let prev = sched.order[pos - 1u64]
+            if sched.issue_cycles[u] <= sched.issue_cycles[prev] {
+                return .Err(.InvalidSchedule)
+            }
+        }
+        let finish = sched.issue_cycles[u] + nodes[u].latency
+        if finish > computed_makespan {
+            computed_makespan = finish
+        }
+    }
+
+    // Verify all precedence & latency edges
+    for v in 0u64..n {
+        for k in 0u64..dag.preds[v].len() {
+            let u = dag.preds[v][k]
+            if pos_in_order[u] >= pos_in_order[v] {
+                return .Err(.InvalidSchedule)
+            }
+            if sched.issue_cycles[u] + nodes[u].latency > sched.issue_cycles[v] {
+                return .Err(.InvalidSchedule)
+            }
+        }
+    }
+
+    if computed_makespan != sched.makespan {
+        return .Err(.InvalidSchedule)
+    }
+    .Ok(computed_makespan)
+}
+
+// ============================================================================
+// 8. RegAllocEngine, `footprint_bytes()`, Deterministic FNV-1a Hash, `snapshot_json`
+// ============================================================================
+
+/// Stateful register allocation and DAG scheduling engine carrying verified metrics and snapshots.
+pub struct RegAllocEngine {
+    pub num_regs: u64,
+    pub last_max_pressure: u64,
+    pub last_alloc: Allocation,
+    pub last_sched: ScheduleResult,
+    pub alloc_runs: u64,
+    pub sched_runs: u64,
+    pub verified_runs: u64,
+}
+
+/// Constructs a `RegAllocEngine` configured for `num_regs` physical registers.
+pub fn RegAllocEngine.new(num_regs: u64) -> Result<RegAllocEngine, RegAllocError> {
+    if num_regs == 0u64 {
+        return .Err(.ZeroRegisters)
+    }
+    if num_regs > MAX_REGS {
+        return .Err(.TooManyRegisters)
+    }
+    .Ok(RegAllocEngine {
+        num_regs: num_regs,
+        last_max_pressure: 0u64,
+        last_alloc: Allocation.empty(num_regs),
+        last_sched: ScheduleResult.empty(),
+        alloc_runs: 0u64,
+        sched_runs: 0u64,
+        verified_runs: 0u64,
+    })
+}
+
+priv fn clone_allocation(alloc: Allocation) -> Allocation {
+    Allocation {
+        num_regs: alloc.num_regs,
+        assignments: alloc.assignments.clone(),
+        regs_used: alloc.regs_used,
+        spill_count: alloc.spill_count,
+        spill_slots_used: alloc.spill_slots_used,
+        coalesced_moves: alloc.coalesced_moves,
+        total_moves: alloc.total_moves,
+        spill_cost: alloc.spill_cost,
+    }
+}
+
+priv fn clone_schedule(sched: ScheduleResult) -> ScheduleResult {
+    ScheduleResult {
+        order: sched.order.clone(),
+        issue_cycles: sched.issue_cycles.clone(),
+        critical_path: sched.critical_path.clone(),
+        makespan: sched.makespan,
+        original_makespan: sched.original_makespan,
+        speedup: sched.speedup,
+        critical_path_len: sched.critical_path_len,
+    }
+}
+
+/// Runs Poletto-Sarkar linear scan allocation, certifies via `verify_allocation`, and records state.
+pub fn RegAllocEngine.run_linear_scan(
+    mut engine: RegAllocEngine,
+    intervals: Vec<LiveInterval>,
+) -> Result<Allocation, RegAllocError> {
+    let mp = compute_max_pressure(intervals)?
+    let alloc = allocate_linear_scan(intervals, engine.num_regs)?
+    let _ = verify_allocation(intervals, alloc, engine.num_regs)?
+    engine.last_max_pressure = mp
+    engine.last_alloc = clone_allocation(alloc)
+    engine.alloc_runs += 1u64
+    engine.verified_runs += 1u64
+    .Ok(alloc)
+}
+
+/// Runs Chaitin-Briggs graph coloring allocation, certifies via `verify_allocation`, and records state.
+pub fn RegAllocEngine.run_graph_coloring(
+    mut engine: RegAllocEngine,
+    intervals: Vec<LiveInterval>,
+    moves: Vec<MoveHint>,
+) -> Result<Allocation, RegAllocError> {
+    let mp = compute_max_pressure(intervals)?
+    let alloc = allocate_graph_coloring(intervals, moves, engine.num_regs)?
+    let _ = verify_allocation(intervals, alloc, engine.num_regs)?
+    engine.last_max_pressure = mp
+    engine.last_alloc = clone_allocation(alloc)
+    engine.alloc_runs += 1u64
+    engine.verified_runs += 1u64
+    .Ok(alloc)
+}
+
+/// Runs DAG list scheduling, certifies via `verify_schedule`, and records state.
+pub fn RegAllocEngine.run_schedule(
+    mut engine: RegAllocEngine,
+    nodes: Vec<SchedNode>,
+) -> Result<ScheduleResult, RegAllocError> {
+    let sched = schedule_list_dag(nodes)?
+    let _ = verify_schedule(nodes, sched)?
+    engine.last_sched = clone_schedule(sched)
+    engine.sched_runs += 1u64
+    engine.verified_runs += 1u64
+    .Ok(sched)
+}
+
+/// Returns the byte footprint of `alloc` (header + assignment backing capacity).
+pub fn allocation_footprint_bytes(alloc: Allocation) -> u64 {
+    64u64 + alloc.assignments.cap() * 24u64
+}
+
+/// Method alias for `bm_regalloc_ls.allocation_footprint_bytes(alloc)`.
+pub fn Allocation.footprint_bytes(alloc: Allocation) -> u64 {
+    bm_regalloc_ls.allocation_footprint_bytes(alloc)
+}
+
+/// Returns the byte footprint of `sched` (header + order/cycle/critical-path capacities).
+pub fn schedule_footprint_bytes(sched: ScheduleResult) -> u64 {
+    48u64 + (sched.order.cap() + sched.issue_cycles.cap() + sched.critical_path.cap()) * 8u64
+}
+
+/// Method alias for `bm_regalloc_ls.schedule_footprint_bytes(sched)`.
+pub fn ScheduleResult.footprint_bytes(sched: ScheduleResult) -> u64 {
+    bm_regalloc_ls.schedule_footprint_bytes(sched)
+}
+
+/// Returns the total byte footprint of `engine` and its cached allocation/schedule state.
+pub fn footprint_bytes(engine: RegAllocEngine) -> u64 {
+    40u64
+        + bm_regalloc_ls.allocation_footprint_bytes(engine.last_alloc)
+        + bm_regalloc_ls.schedule_footprint_bytes(engine.last_sched)
+}
+
+/// Method alias for `bm_regalloc_ls.footprint_bytes(engine)`.
+pub fn RegAllocEngine.footprint_bytes(engine: RegAllocEngine) -> u64 {
+    bm_regalloc_ls.footprint_bytes(engine)
+}
+
+@overflow(wrap)
+priv fn fnv_mix_u64(h: u64, x: u64) -> u64 {
+    let acc = h
+    acc ^= x & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 8u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 16u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 24u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 32u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 40u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 48u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 56u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+priv fn canonical_f64_bits(v: f64) -> u64 {
+    if !std.f64.is_finite(v) {
+        0x7FF8000000000000u64
+    } else if v == 0.0f64 {
+        0u64
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Computes the deterministic 64-bit FNV-1a hash of string `s`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn fnv1a_64_str(s: str) -> u64 {
+    let h = FNV64_OFFSET
+    for i in 0u64..s.len() {
+        h ^= s.byte(i).to_u64()
+        h *= FNV64_PRIME
+    }
+    h
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash over `alloc`.
+@overflow(wrap)
+pub fn allocation_state_hash(alloc: Allocation) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, alloc.num_regs)
+    h = fnv_mix_u64(h, alloc.regs_used)
+    h = fnv_mix_u64(h, alloc.spill_count)
+    h = fnv_mix_u64(h, alloc.spill_slots_used)
+    h = fnv_mix_u64(h, alloc.coalesced_moves)
+    h = fnv_mix_u64(h, alloc.total_moves)
+    h = fnv_mix_u64(h, canonical_f64_bits(alloc.spill_cost))
+    h = fnv_mix_u64(h, alloc.assignments.len())
+    for i in 0u64..alloc.assignments.len() {
+        let a = alloc.assignments[i]
+        h = fnv_mix_u64(h, a.vreg)
+        match a.loc {
+            .Reg(r) => {
+                h = fnv_mix_u64(h, 1u64)
+                h = fnv_mix_u64(h, r)
+            },
+            .Spill(s) => {
+                h = fnv_mix_u64(h, 2u64)
+                h = fnv_mix_u64(h, s)
+            },
+        }
+    }
+    h
+}
+
+/// Method alias for `bm_regalloc_ls.allocation_state_hash(alloc)`.
+pub fn Allocation.state_hash(alloc: Allocation) -> u64 {
+    bm_regalloc_ls.allocation_state_hash(alloc)
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash over `sched`.
+@overflow(wrap)
+pub fn schedule_state_hash(sched: ScheduleResult) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, sched.makespan)
+    h = fnv_mix_u64(h, sched.original_makespan)
+    h = fnv_mix_u64(h, sched.critical_path_len)
+    h = fnv_mix_u64(h, canonical_f64_bits(sched.speedup))
+    h = fnv_mix_u64(h, sched.order.len())
+    for i in 0u64..sched.order.len() {
+        h = fnv_mix_u64(h, sched.order[i])
+    }
+    for i in 0u64..sched.issue_cycles.len() {
+        h = fnv_mix_u64(h, sched.issue_cycles[i])
+    }
+    for i in 0u64..sched.critical_path.len() {
+        h = fnv_mix_u64(h, sched.critical_path[i])
+    }
+    h
+}
+
+/// Method alias for `bm_regalloc_ls.schedule_state_hash(sched)`.
+pub fn ScheduleResult.state_hash(sched: ScheduleResult) -> u64 {
+    bm_regalloc_ls.schedule_state_hash(sched)
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash over `engine`.
+pub fn state_hash(engine: RegAllocEngine) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, engine.num_regs)
+    h = fnv_mix_u64(h, engine.last_max_pressure)
+    h = fnv_mix_u64(h, engine.alloc_runs)
+    h = fnv_mix_u64(h, engine.sched_runs)
+    h = fnv_mix_u64(h, engine.verified_runs)
+    h = fnv_mix_u64(h, bm_regalloc_ls.allocation_state_hash(engine.last_alloc))
+    h = fnv_mix_u64(h, bm_regalloc_ls.schedule_state_hash(engine.last_sched))
+    h
+}
+
+/// Method alias for `bm_regalloc_ls.state_hash(engine)`.
+pub fn RegAllocEngine.state_hash(engine: RegAllocEngine) -> u64 {
+    bm_regalloc_ls.state_hash(engine)
+}
+
+priv fn push_fixed4_f64(mut out: std.bytes.Bytes, val: f64) {
+    let v = if !std.f64.is_finite(val) { 0.0f64 } else { val }
+    let mag = if v < 0.0f64 {
+        out.push_str("-")
+        0.0f64 - v
+    } else {
+        v
+    }
+    let scaled = std.f64.round(mag * 10000.0f64).to_u64()
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    out.push_u64(whole)
+    out.push_str(".")
+    let div = 1000u64
+    for _i in 0u64..4u64 {
+        let digit = (frac / div) % 10u64
+        out.push_u64(digit)
+        div = div / 10u64
+    }
+}
+
+priv fn bytes_to_str_safe(move out: std.bytes.Bytes) -> str {
+    out.into_str_lossy()
+}
+
+/// Serializes `alloc` into canonical JSON with trailing `fnv1a64`.
+pub fn allocation_snapshot_json(alloc: Allocation) -> str {
+    let sh = bm_regalloc_ls.allocation_state_hash(alloc)
+    let fp = bm_regalloc_ls.allocation_footprint_bytes(alloc)
+    let body = std.bytes.Bytes.with_capacity(256u64)
+    body.push_str("{\"num_regs\":")
+    body.push_u64(alloc.num_regs)
+    body.push_str(",\"vregs\":")
+    body.push_u64(alloc.assignments.len())
+    body.push_str(",\"regs_used\":")
+    body.push_u64(alloc.regs_used)
+    body.push_str(",\"spill_count\":")
+    body.push_u64(alloc.spill_count)
+    body.push_str(",\"spill_slots_used\":")
+    body.push_u64(alloc.spill_slots_used)
+    body.push_str(",\"coalesced_moves\":")
+    body.push_u64(alloc.coalesced_moves)
+    body.push_str(",\"total_moves\":")
+    body.push_u64(alloc.total_moves)
+    body.push_str(",\"spill_cost\":")
+    push_fixed4_f64(mut body, alloc.spill_cost)
+    body.push_str(",\"footprint_bytes\":")
+    body.push_u64(fp)
+    body.push_str(",\"state_hash\":")
+    body.push_u64(sh)
+    let payload = bytes_to_str_safe(move body)
+    let sum = bm_regalloc_ls.fnv1a_64_str(payload)
+
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 36u64)
+    out.push_str(payload)
+    out.push_str(",\"fnv1a64\":")
+    out.push_u64(sum)
+    out.push_str("}")
+    bytes_to_str_safe(move out)
+}
+
+/// Method alias for `bm_regalloc_ls.allocation_snapshot_json(alloc)`.
+pub fn Allocation.snapshot_json(alloc: Allocation) -> str {
+    bm_regalloc_ls.allocation_snapshot_json(alloc)
+}
+
+/// Serializes `sched` into canonical JSON with trailing `fnv1a64`.
+pub fn schedule_snapshot_json(sched: ScheduleResult) -> str {
+    let sh = bm_regalloc_ls.schedule_state_hash(sched)
+    let fp = bm_regalloc_ls.schedule_footprint_bytes(sched)
+    let body = std.bytes.Bytes.with_capacity(256u64)
+    body.push_str("{\"nodes\":")
+    body.push_u64(sched.order.len())
+    body.push_str(",\"makespan\":")
+    body.push_u64(sched.makespan)
+    body.push_str(",\"original_makespan\":")
+    body.push_u64(sched.original_makespan)
+    body.push_str(",\"critical_path_len\":")
+    body.push_u64(sched.critical_path_len)
+    body.push_str(",\"speedup\":")
+    push_fixed4_f64(mut body, sched.speedup)
+    body.push_str(",\"footprint_bytes\":")
+    body.push_u64(fp)
+    body.push_str(",\"state_hash\":")
+    body.push_u64(sh)
+    let payload = bytes_to_str_safe(move body)
+    let sum = bm_regalloc_ls.fnv1a_64_str(payload)
+
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 36u64)
+    out.push_str(payload)
+    out.push_str(",\"fnv1a64\":")
+    out.push_u64(sum)
+    out.push_str("}")
+    bytes_to_str_safe(move out)
+}
+
+/// Method alias for `bm_regalloc_ls.schedule_snapshot_json(sched)`.
+pub fn ScheduleResult.snapshot_json(sched: ScheduleResult) -> str {
+    bm_regalloc_ls.schedule_snapshot_json(sched)
+}
+
+/// Serializes `engine` metrics, `footprint_bytes`, and `state_hash` into canonical JSON with trailing `fnv1a64`.
+pub fn snapshot_json(engine: RegAllocEngine) -> str {
+    let sh = bm_regalloc_ls.state_hash(engine)
+    let fp = bm_regalloc_ls.footprint_bytes(engine)
+    let body = std.bytes.Bytes.with_capacity(384u64)
+    body.push_str("{\"num_regs\":")
+    body.push_u64(engine.num_regs)
+    body.push_str(",\"last_max_pressure\":")
+    body.push_u64(engine.last_max_pressure)
+    body.push_str(",\"alloc_runs\":")
+    body.push_u64(engine.alloc_runs)
+    body.push_str(",\"sched_runs\":")
+    body.push_u64(engine.sched_runs)
+    body.push_str(",\"verified_runs\":")
+    body.push_u64(engine.verified_runs)
+    body.push_str(",\"last_regs_used\":")
+    body.push_u64(engine.last_alloc.regs_used)
+    body.push_str(",\"last_spill_count\":")
+    body.push_u64(engine.last_alloc.spill_count)
+    body.push_str(",\"last_coalesced_moves\":")
+    body.push_u64(engine.last_alloc.coalesced_moves)
+    body.push_str(",\"last_makespan\":")
+    body.push_u64(engine.last_sched.makespan)
+    body.push_str(",\"last_speedup\":")
+    push_fixed4_f64(mut body, engine.last_sched.speedup)
+    body.push_str(",\"footprint_bytes\":")
+    body.push_u64(fp)
+    body.push_str(",\"state_hash\":")
+    body.push_u64(sh)
+    let payload = bytes_to_str_safe(move body)
+    let sum = bm_regalloc_ls.fnv1a_64_str(payload)
+
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 36u64)
+    out.push_str(payload)
+    out.push_str(",\"fnv1a64\":")
+    out.push_u64(sum)
+    out.push_str("}")
+    bytes_to_str_safe(move out)
+}
+
+/// Method alias for `bm_regalloc_ls.snapshot_json(engine)`.
+pub fn RegAllocEngine.snapshot_json(engine: RegAllocEngine) -> str {
+    bm_regalloc_ls.snapshot_json(engine)
+}
