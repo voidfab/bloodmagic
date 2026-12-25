@@ -85,6 +85,7 @@ Open the [Playground](https://voidfab.github.io/bloodmagic/) or run `python3 -m 
 | **Sci Compute Studio** | `docs/web_sci_compute/` | `bm_stats_prob` + `bm_linalg_dense` + `bm_opt_solver` + `bm_ode_sim` | `26.9 KB` | Statistical inference/OLS/bootstrap, LU/Cholesky/QR/Eig/SVD/pinv, BFGS/Nelder-Mead/2-phase Simplex LP, Lorenz/Kepler RK45/Verlet/stiff ODEs & `window.__bloodmagic` (`0.89 ms` native Metal) |
 | **Reach Mesh Studio** | `docs/web_reach_mesh/` | `bm_reach_core` + `bm_reach_kit` + `bm_reach_media` + `bm_reach_client` | `15.1 KB` | Carrier-neutral Reach wire contract (13 ALPNs, AcceptGate `4001..4009`, stand-alone Door, framing-only), 7-rule conformance kit, AES67/video RTP, ConnectRace & `window.__bloodmagic` (`0.66 ms` native Metal) |
 | **Reach Doors Studio** | `docs/web_reach_doors/` | `bm_reach_pairing` + `bm_reach_doors` + `bm_reach_wake` + `bm_reach_blobs` | `23.9 KB` | One-use invites & redacted key custody (framing-only), DoorSeatPool & WebTransport/WebRTC door framing + backpressure, 102B WoL/64-slot replay guard/Presence FSM, SHA-256 Merkle blobs & `window.__bloodmagic` (`0.71 ms` native Metal) |
+| **Film Render Studio** | `docs/web_film_render/` | `bm_film_timeline` + `bm_motion_spring` + `bm_frame_render` + `bm_subtitle_caption` | `24.8 KB` | Programmable motion-film NLE (29.97 DF/60fps, precomps, CMX EDL/OTIO), closed-form springs & Catmull-Rom stagger, live 160x100 RGBA8 SDF rasterizer w/ FNV-1a locks, SRT/VTT karaoke captions & `window.__bloodmagic` (`0.72 ms` native Metal) |
 
 ## Repository Layout
 

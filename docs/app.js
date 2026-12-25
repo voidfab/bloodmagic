@@ -1175,6 +1175,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 24 exports · 0.71 ms Metal",
     code: `// web_reach_doors — zero-import Pairing + Doors + Wake + Blobs
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "film_render",
+    cmdId: 53,
+    name: "Film Render Studio",
+    tag: "NLE / SPRINGS / RASTER / CAPTIONS",
+    primitive: "bm_film_timeline + bm_motion_spring + bm_frame_render + bm_subtitle_caption",
+    gpuMs: "0.72 ms",
+    wgslLines: "29.97 DF NLE + Closed-Form Springs + Live 160x100 RGBA8 Raster + Karaoke VTT",
+    href: "./web_film_render/",
+    tagline: "Programmable motion-film engine: SMPTE 29.97 DF/60fps NLE & precomps, analytical springs & Catmull-Rom choreography, live 2D SDF RGBA8 rasterizer w/ FNV-1a locks & broadcast karaoke captions.",
+    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.72 ms Metal",
+    code: `// web_film_render — zero-import NLE + Springs + Raster + Captions
+set_mode(2); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

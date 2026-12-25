@@ -110,7 +110,10 @@ const StudioAvailability = (() => {
     bm_reach_client: ["web_reach_mesh", 3, "Client race"],
     bm_reach_doors: ["web_reach_doors", 1, "Doors & seats"],
     bm_reach_wake: ["web_reach_doors", 2, "Wake & presence"],
-    bm_reach_blobs: ["web_reach_doors", 3, "Merkle blobs"]
+    bm_reach_blobs: ["web_reach_doors", 3, "Merkle blobs"],
+    bm_motion_spring: ["web_film_render", 1, "Motion springs"],
+    bm_frame_render: ["web_film_render", 2, "Frame rasterizer"],
+    bm_subtitle_caption: ["web_film_render", 3, "Karaoke captions"]
   };
 
   // Only describe a platform requirement when the example really needs it.
