@@ -1,6 +1,6 @@
 # Blueprints and multilevel wireframes
 
-[Open Blueprint Studio](../web_blueprint_studio/) · [Plan](../web_blueprint_studio/?mode=1) · [Wireframe](../web_blueprint_studio/?mode=2) · [3D site](../web_blueprint_studio/?site=3d) · [API](../api/bm_map_plans.html)
+[Open Blueprint Studio](../web_blueprint_studio/) · [Plan](../web_blueprint_studio/?mode=1) · [Wireframe](../web_blueprint_studio/?mode=2) · [3D site](../web_blueprint_studio/?site=3d) · [Match two points](../web_blueprint_studio/?site=match) · [API](../api/bm_map_plans.html)
 
 Pick **Transfer deck** in the Pier 09 sample. The orange lines in the wireframe belong to that sheet. Choose a member in 3D to select its path in the plan. Drag a square handle in the plan to move a vertex. **Undo** restores the original.
 
@@ -53,6 +53,17 @@ Open **Site** or press **G**. The example places the fictitious transfer hall on
 4. Use the **Coordinate grid** for a site anywhere within the Web Mercator latitude limits. **Open PMTiles** reads a local vector or raster archive, including tiled orthophotos. Use **Extent** to see the archive and **Fit** to return to the sheet. Map coverage and accuracy depend on your source.
 5. Choose **Apply to project** to keep the placement on every level. Use **Undo** or **Remove** to reverse it. The original plan geometry, calibrations and elevations stay in their local coordinates. **Export → Save project** includes the coordinates but leaves the basemap out. Reopen a local archive when you need it again.
 
+### Find the bearing from two points
+
+Use **Site → Match two points** when you can identify the same pair on the drawing and the map. [Try the example](../web_blueprint_studio/?site=match). The sample uses opposite column intersections on a fictitious hall. Drag B on the map to see how the bearing and distance change.
+
+1. Calibrate the sheet. If you know the ellipsoid height at the first mark for project zero, enter it under **Site coordinates**. Use **Open PMTiles** for your own coverage.
+2. Choose **Clear marks** to begin again. For **A**, click a point on the plan and the same place on the map. Repeat for **B**. Choose points far apart to reduce the effect of picking error. Use **Plan** and **Map** to switch on smaller screens. Drag either cross to correct it. **Snap** prefers plan vertices and edges. Hold Alt to bypass it.
+3. For surveyed marks, enter the two sets of grid X/Y in metres and WGS 84 latitude/longitude in degrees. **Map − plan** compares the distance projected onto the horizontal plane at A with the calibrated plan distance. A positive value means the map span is longer. The orange square marks the predicted position of B at the current scale.
+4. **Use placement** anchors A and sets the direction from A to B. The scale stays fixed. Review the result and choose **Apply to project**. **Back** discards the proposed match. Save a project to retain both marks. Editing the origin or bearing manually clears the second mark.
+
+A distance match alone cannot establish accuracy. Check a third independent mark. If lengths disagree, check the control coordinates and the calibration on the original sheet.
+
 ### Inspect the structure on the map
 
 [Open the Pier 09 site in 3D](../web_blueprint_studio/?site=3d). In your own project, place the plan and choose **3D**. Calibrate each visible structural level first. Visibility and **Isolate level** determine which levels appear. The map is a flat reference at project Z = 0. The model uses actual level elevations with no display gap. Terrain relief stays in the field survey view.
@@ -97,6 +108,8 @@ One project can hold 32 levels, 80,000 paths and 120,000 spans. A vector file ca
 
 ## Use the Blood geometry library
 
+The `bm_geo.SiteBaseline.between` function takes two local XY marks, a geodetic origin and the second longitude/latitude. It intersects the second mark’s ellipsoid normal with the origin’s tangent plane. Use `bearing_deg` with `bm_geo.SiteGrid.new`. Check `difference_m` against your own tolerances before accepting the placement.
+
 The capability-free `bm_map_plans` package uses 64-bit coordinates. `Registration.align` takes a sheet origin, a point on its positive X axis and the number of metres per source unit. `local` applies that registration, while `sheet` maps a local point back into the source. Convert raster rows to Y-up coordinates once at the edge of the application.
 
 ```blood
@@ -116,6 +129,7 @@ The browser uses the same geometry through a standalone WebAssembly module. The 
 ./scripts/build_blueprint_wasm.sh
 blood test bm_geo bm_map_plans bm_storybook
 node --test scripts/check_blueprint.mjs
+uv run scripts/check_blueprint_control.py
 node scripts/check_blueprint_browser.cjs http://localhost:8080/
 ```
 

@@ -40,7 +40,17 @@ export function siteControl(value){
   if(bearing<0||bearing>360)throw Error("Use a bearing from 0° to 360°.");
   if(height!==null&&(!Number.isFinite(height)||height< -12000||height>100000))
     throw Error("Use a WGS 84 ellipsoid height between −12,000 and 100,000 m or leave it blank.");
-  return {x,y,lon,lat,height,bearing:bearing===360?0:bearing,sample:sample===true};
+  const result={x,y,lon,lat,height,bearing:bearing===360?0:bearing,sample:sample===true};
+  // The orientation is authoritative. Preserve the second observation for
+  // later review, accepting only plain numeric fields from project files.
+  if(value.second!==undefined){
+    const p=value.second;
+    if(!p||![p.x,p.y,p.lon,p.lat].every(Number.isFinite)||Math.abs(p.x)>1e10||Math.abs(p.y)>1e10||
+        Math.abs(p.lon)>180||Math.abs(p.lat)>85.0511287798066||(p.x===x&&p.y===y)||
+        (p.lat===lat&&(p.lon===lon||Math.abs(p.lon-lon)===360)))throw Error("Use two distinct control points.");
+    result.second={x:p.x,y:p.y,lon:p.lon,lat:p.lat};
+  }
+  return result;
 }
 
 export function project(title="Untitled"){
@@ -104,6 +114,13 @@ export function geometry(wasm){
     }
     return out;
   }
+  function baseline(a,b,height=null,sample=false){
+    const p=siteControl({...a,second:b,bearing:0,height,sample});
+    if(!p.second||!wasm.plans_baseline(p.x,p.y,b.x,b.y,p.lon,p.lat,height??0,b.lon,b.lat))
+      throw Error("Pick two distinct control points on the same site.");
+    const [bearing,plan,map,difference]=data;
+    return {site:{...p,bearing},plan,map,difference};
+  }
   function locate(points,control){
     const {x,y,lon,lat,height,bearing}=siteControl(control);
     const out=new Float64Array(points.length);
@@ -165,7 +182,7 @@ export function geometry(wasm){
     flush();
     return {paths,bounds,xyz:xyz.subarray(0,n*6),owners:owners.subarray(0,n),edges:n};
   }
-  return {scale,align,lift,project3d,locate};
+  return {scale,align,lift,project3d,locate,baseline};
 }
 
 function extendPoint(bounds,p){

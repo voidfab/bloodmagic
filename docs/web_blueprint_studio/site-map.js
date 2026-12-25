@@ -169,6 +169,7 @@ export class SiteMap{
     this.refresh();
   }
   fit(){
+    if(this.match)return this.match.fitMap();
     if(this.in3D){fitSite(this.model,this.cam);this.refresh();return;}
     if(!this.site)return this.coverage();
     const {lon,lat}=this.site;
@@ -203,6 +204,10 @@ export class SiteMap{
     return !!d;
   }
   start(x,y,e){
+    if(this.match){
+      this.dragging="pan";this.match.startMap(x,y,e);
+      return;
+    }
     if(this.in3D){this.dragging=e.shiftKey?"pan":"orbit";return;}
     const r=e.pointerType==="touch"?26:15;
     const hit=p=>p&&Math.hypot(p[0]-x,p[1]-y)<=r;
@@ -210,6 +215,7 @@ export class SiteMap{
   }
   drag(dx,dy,[x,y],e,pinch){
     if(pinch)this.dragging="pan";
+    if(this.match&&this.match.dragMap(x,y,e,pinch))return;
     if(this.in3D){
       if(this.dragging==="orbit")this.turn(dx,dy);
       else if(this.pose){this.cam.pan(...this.pose.inverse(dx,dy));this.refresh();}
@@ -221,11 +227,12 @@ export class SiteMap{
     }else if(this.dragging==="move"&&this.origin)this.place(x,y);
     else {this.cam.pan(dx,dy);this.refresh();}
   }
-  end(){this.dragging=null;}
+  end(){this.dragging=null;this.match?.endMap();}
   place(x,y){
     let [lon,lat]=this.cam.coordinate(x,y);
     lon=((lon+540)%360)-180;
-    this.onEdit({lon,lat:clamp(lat,-cap,cap)});
+    const point={lon,lat:clamp(lat,-cap,cap)};
+    if(this.match)this.match.pickMap(point);else this.onEdit(point);
   }
   pick(x,y,e){
     if(this.in3D){
@@ -252,7 +259,7 @@ export class SiteMap{
     }else if(this.site){
       const pos=this.site;
       renderSite(c,this,output);
-      if(!output){
+      if(!output&&!this.match){
         this.origin=pixel(cam,[pos.lon,pos.lat]);
         const [x,y]=this.origin;
         const rad=pos.bearing*radians,len=clamp(Math.min(w,h)*.31,59,180);
@@ -260,6 +267,7 @@ export class SiteMap{
         indicator(c,this.origin,this.handle);
       }
     }
+    if(this.match)this.match.paintMap(c,p=>pixel(cam,p));
     north(c,w-34,38,f);
     scaleBar(c,cam,w,h,f?1/f.k:undefined);
   }

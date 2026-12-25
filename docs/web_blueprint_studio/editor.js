@@ -10,7 +10,7 @@ const hints={
   align:"Pick the common origin for this level."
 };
 
-function nearest(paths,p,radius,skip=-1){
+export function nearest(paths,p,radius,skip=-1){
   let vertex=null,edge=null,best=radius,second=radius;
   for(const {points,id} of paths){
     if(id===skip)continue;

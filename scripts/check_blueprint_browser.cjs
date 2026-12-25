@@ -8,6 +8,15 @@ const usingWK=process.env.ATLAS_WEBKIT==="1";
 async function run(browser){
   const p=await browser.newPage({viewport:{width:1540,height:960},reducedMotion:"reduce",hasTouch:true});
   p.setDefaultTimeout(25000);
+  const tileReady=async()=>{
+    try{
+      await p.waitForFunction(()=>document.querySelector("#siteMap")?.getAttribute("aria-busy")==="false",
+        null,{timeout:base.hostname==="localhost"||base.hostname==="127.0.0.1"?15000:60000});
+    }catch(e){
+      console.error("Site map",await p.textContent("#siteStatus"),await p.textContent("#siteNote"),errors);
+      throw e;
+    }
+  };
   const errors=[],requests=[];
   p.on("pageerror",e=>errors.push(e.message));
   p.on("response",r=>{if(r.status()>=400)errors.push([r.url(),r.status()]);});
@@ -58,10 +67,73 @@ async function run(browser){
     }
   }
 
+  async function controlCheck(){
+    await p.goto(base+"?site=match");await tileReady();await delay();
+    const get=async id=>+await p.inputValue("#"+id);
+    const diff=async()=>parseFloat(await p.textContent("#matchDifference"));
+    const b=await get("matchBLAT");
+    assert.equal(await diff(),0);
+    assert.match(await p.textContent("#matchPlanM"),/46.648 m/);
+    assert.match(await p.textContent("#matchBearing"),/^270\.000/);
+    const original=await state();
+    await trigger("matchBLAT",b+.00005);
+    assert.ok(Math.abs(await diff()-3.089)<.002);
+    await trigger("matchBLAT",100);
+    assert.ok(await p.isDisabled("#matchUse"));
+    await trigger("matchBLAT",b);
+    assert.equal(await diff(),0);
+    await click("#matchReset");
+    assert.ok(await p.isDisabled("#matchUse"));
+    await click("#matchSnap");assert.equal(await p.getAttribute("#matchSnap","aria-pressed"),"false");
+    await click("#matchSnap");
+    // Exercise both canvases and correct a geographic mark by dragging.
+    const plan=await p.locator("#matchPlan").boundingBox(),map=await p.locator("#siteMap").boundingBox();
+    const pick=async(r,x,y)=>{await p.mouse.click(r.x+r.width*x,r.y+r.height*y);await delay();};
+    await pick(plan,.27,.8);await pick(map,.77,.6);
+    assert.equal(await p.getAttribute("#pickB","aria-pressed"),"true");
+    await pick(plan,.71,.23);await pick(map,.21,.32);
+    assert.ok(await p.isEnabled("#matchUse"));
+    const before=await get("matchBLON");
+    await p.mouse.move(map.x+map.width*.21,map.y+map.height*.32);await p.mouse.down();
+    await p.mouse.move(map.x+map.width*.24,map.y+map.height*.31,{steps:4});await p.mouse.up();await delay();
+    assert.ok(await get("matchBLON")>before);
+    await click("#matchBack");await tileReady();
+    assert.equal(await get("siteAngle"),270);
+    await click("#sitePair");await tileReady();assert.equal(await diff(),0);
+    for(const width of [320,393,450,610,805,812,960,1150,1151,1280,1540]){
+      await p.setViewportSize({width,height:width<1200?828:960});await delay();
+      if(width<=1150){
+        await click("#pickMap");
+        assert.ok(await p.isVisible("#siteMap")&&!await p.isVisible("#matchPlan"));
+        await click("#pickPlan");assert.ok(await p.isVisible("#matchPlan"));
+      }else assert.ok(await p.isVisible("#siteMap")&&await p.isVisible("#matchPlan"));
+      const overflow=await p.evaluate(()=>[...document.querySelectorAll("#dialog,#dialogBody,.site-source,.match-panel,.match-mark,.match-data,#matchCaption,.site-head,.match-mark .pair")]
+        .filter(n=>n.scrollWidth>n.clientWidth+2).map(n=>n.id||n.className));
+      assert.deepEqual(overflow,[],"Two points at "+width);
+    }
+    await click("#matchUse");await tileReady();
+    await trigger("siteH",21.35);await click("#siteApply");await valid();
+    const projected=await state();
+    assert.equal(projected.site.height,21.35);
+    assert.equal(projected.site.second.x,24);assert.equal(projected.site.second.y,40);
+    assert.ok(projected.site.sample);
+    assert.deepEqual(projected.levels,original.levels);
+    const doc=await download("project");assert.deepEqual(JSON.parse(doc).site,projected.site);
+    await importFile("paired.blueprint.json",doc);await valid();
+    assert.deepEqual((await state()).site,projected.site);
+    await click("#site");await tileReady();
+    await click("#sitePair");await tileReady();
+    assert.equal(await get("matchBX"),24);
+    await click("#matchBack");
+    await trigger("siteAngle",50);await click("#siteApply");await valid();
+    assert.equal((await state()).site.second,undefined);
+    await click("#undo");assert.deepEqual((await state()).site,projected.site);
+  }
+
   async function siteCheck(){
     const ready=async()=>{
       await delay();
-      await p.waitForFunction(()=>document.querySelector("#siteMap")?.getAttribute("aria-busy")==="false");
+      await tileReady();
       await delay();
     };
     const read=async id=>{
@@ -150,8 +222,10 @@ async function run(browser){
     await p.setViewportSize({width:1540,height:960});await delay();
   }
 
+  await controlCheck();
   await p.goto(base+"?site=3d");
   await p.waitForFunction(()=>document.getElementById("siteWire")?.getAttribute("aria-pressed")==="true");
+  await tileReady();
   assert.match(await p.textContent("#siteMode"),/Example site/);
   await open();await siteCheck();
   await open();
@@ -241,6 +315,9 @@ async function run(browser){
   assert.deepEqual(page.levels[0].image,[3277,4096]);
   assert.match(page.levels[0].source,/PDF .*2/);
   assert.ok(await p.isVisible("#empty"));
+  await click("#site");await p.waitForSelector("#sitePair");
+  assert.ok(await p.isDisabled("#sitePair"));
+  await click("#dismiss");await valid();
   await click("#paper");assert.equal(await p.isChecked("#ink"),false);
   await click("#ink");
   await mark(5,5);await mark(17,5);await p.fill("#known","20");await click("#dialogBody button.primary");
@@ -292,7 +369,7 @@ async function run(browser){
   await click("#help");await p.keyboard.press("Escape");
   assert.equal(await p.isVisible("#dialog"),false);
   assert.deepEqual(errors,[]);
-  console.log("Blueprint Studio passed ("+(usingWK?"WebKit":"Chrome")+"). Local imports, tracing, 3D site placement, Map Atlas handoff, history, ten exports and responsive views.");
+  console.log("Blueprint Studio passed ("+(usingWK?"WebKit":"Chrome")+"). Local imports, tracing, matched control, 3D site placement, Map Atlas handoff, history, ten exports and responsive views.");
 }
 
 (async()=>{

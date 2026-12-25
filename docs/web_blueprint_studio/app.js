@@ -381,7 +381,7 @@ function installAPI(){
   };
 }
 async function boot(){
-  const [response]=await Promise.all([fetch("atlas_plans.wasm?site=1"),StudioUI.loadFonts()]);
+  const [response]=await Promise.all([fetch("atlas_plans.wasm?site=2"),StudioUI.loadFonts()]);
   if(!response.ok)throw Error("Blueprint geometry unavailable. Reload the studio.");
   const {instance}=await WebAssembly.instantiate(await response.arrayBuffer(),{});
   scene=new Drawing(geometry(instance.exports),example());
@@ -397,6 +397,7 @@ async function boot(){
   window.addEventListener("resize",redraw);
   switchView(view);
   ready=true;sync();paint();installAPI();
-  if(new URLSearchParams(location.search).get("site")==="3d")await dialogs.site(true);
+  const site=new URLSearchParams(location.search).get("site");
+  if(site==="3d"||site==="match")await dialogs.site(site);
 }
 boot().catch(err=>{set("prompt",err.message);console.error(err);});

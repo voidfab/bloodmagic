@@ -375,3 +375,40 @@ test("The site viewer rejects unscaled levels and clipped polar geometry",()=>{
   rows[1].l.calibrated=false;
   assert.throws(()=>siteModel(kernel,rows,tie),/calibrated/);
 });
+
+test("Matched marks recover the +Y bearing and signed difference without rescaling",()=>{
+  const a={x:405104.375,y:5028931.25};
+  const b={x:a.x+12,y:a.y+34};
+  for(const shift of [tie,{...tie,bearing:285,lon:179.99999,lat:-68,height:1635.2},
+      {...tie,lon:30,lat:80,bearing:0,height:null},{...tie,bearing:90,height:0}]){
+    const control={...shift,...a};
+    const [lon,lat]=kernel.locate(Float64Array.of(b.x,b.y,0),control);
+    const target={...b,lon,lat};
+    const result=kernel.baseline(control,target,control.height);
+    near(result.map,Math.hypot(12,34),1e-6);
+    near(result.plan,result.map,1e-6);
+    near((result.site.bearing-shift.bearing+540)%360,180,1e-6);
+    const long=kernel.baseline(control,{...target,x:a.x+24,y:a.y+68},control.height);
+    near(long.difference,-Math.hypot(12,34),1e-6);
+    near(long.site.bearing,result.site.bearing,1e-7);
+    const s=drawing(),reg=s.floor.reg;
+    s.commit({...s.doc,site:result.site});
+    assert.deepEqual(unpack(pack(s.doc)).site,result.site);
+    assert.equal(s.floor.reg,reg);
+  }
+});
+
+test("Paired control refuses invalid or coincident marks and keeps example provenance",()=>{
+  const b={x:tie.x,y:tie.y+40,lon:tie.lon,lat:tie.lat+.00036};
+  const draft=kernel.baseline(tie,b,null,true);
+  assert.ok(draft.site.sample);assert.equal(draft.site.height,null);
+  near(draft.plan,40);
+  for(const bad of [{...b,x:NaN},{...b,lon:181},{...b,lat:86},{...b,y:tie.y},{...b,lat:tie.lat}]){
+    assert.throws(()=>kernel.baseline(tie,bad));
+    assert.throws(()=>unpack(pack({...example(),site:{...tie,second:bad}})));
+  }
+  assert.equal(wasm.plans_baseline(0,0,0,1,180,0,0,-180,0),0);
+  assert.equal(wasm.plans_baseline(0,0,0,1,0,0,0,180,0),0);
+  assert.equal(wasm.plans_baseline(0,0,0,0,0,0,0,2,3),0);
+  assert.equal(wasm.plans_baseline(0,0,0,2,0,0,NaN,2,3),0);
+});

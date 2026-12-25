@@ -4,6 +4,7 @@ import {download} from "../web_map_studio/atlas.js";
 import {mapPath,siteFeature,siteWire} from "./site-data.js";
 import {sitePNG} from "./site-print.js";
 import {openInAtlas} from "../web_map_studio/placement-link.js";
+import {matchPanel,matchPlan,matchCaption,matchControls} from "./site-match.js";
 import {SiteMap,loadMap,sample} from "./site-map.js";
 
 const panel=`<section class="site-left">
@@ -17,7 +18,9 @@ const panel=`<section class="site-left">
     <span id="siteStatus"></span>
     <button id="siteExtent" title="Fit the archive">Extent</button>
   </div>
-  <div class="site-stage">
+  <div class="site-viewscreen" id="siteViews">
+  ${matchPlan}
+  <div class="site-stage" id="siteMapView">
     <canvas id="siteBase" aria-hidden="true"></canvas>
     <canvas id="siteMap" tabindex="0" aria-label="Placement map. Click to position, drag the cross to move, drag Y to rotate. Arrow keys pan."></canvas>
     <div class="site-hud"><b id="siteMode"></b><span id="siteReadout"></span></div>
@@ -28,7 +31,9 @@ const panel=`<section class="site-left">
     </div>
     <div id="siteCredit" hidden><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap contributors</a></div>
   </div>
-  <div class="site-caption">
+  </div>
+  ${matchCaption}
+  <div class="site-caption" id="siteCaption">
     <div class="site-views" role="group" aria-label="Site view">
       <button id="sitePlan" aria-pressed="true">Plan</button>
       <button id="siteWire" aria-pressed="false">3D</button>
@@ -39,7 +44,8 @@ const panel=`<section class="site-left">
     <button id="siteImage" title="Save a 4K image with map credit">Site PNG</button>
   </div>
 </section>
-<div class="site-panel">
+${matchPanel}
+<div class="site-panel" id="sitePanel">
   <section>
     <div class="site-head"><h2>Plan reference</h2><span class="spring"></span><button class="link" id="siteSample">Try example</button></div>
     <select id="siteLevel" aria-label="Level to map"></select>
@@ -48,6 +54,7 @@ const panel=`<section class="site-left">
       <label>Grid Y (m)<input id="siteY" type="number" step="any"></label>
     </div>
     <div class="row"><button id="siteZero">Origin</button><button id="siteCentre">Centre</button><button id="siteVertex">First vertex</button></div>
+    <button id="sitePair">Match two points</button>
   </section>
   <section>
     <div class="site-head"><h2>Site coordinates</h2><span class="spring"></span><span>WGS 84</span></div>
@@ -77,18 +84,19 @@ const panel=`<section class="site-left">
 const num=(a,n)=>String(+a.toFixed(n));
 const fields={x:"siteX",y:"siteY",lon:"siteLon",lat:"siteLat",height:"siteH",bearing:"siteAngle"};
 
-export function placement(dialog,orbit=false){
+export function placement(dialog,view="plan"){
   const {scene,opts,show,set,$}=dialog.ui,{doc}=scene;
   dialog.dialog.classList.add("site-box");
   dialog.show("Site placement",panel);
   const rows=visible(scene,opts.solo);
   const shown=new Set(rows.map(r=>r.i));
-  let localFile,controller,active,path,location,problem,example=false;
+  let localFile,controller,active,path,location,problem,second=doc.site?.second,example=false;
   const map=new SiteMap($("siteBase"),$("siteMap"),edit,(status,failed,busy)=>{
     if(controller)return;
     set("siteStatus",status);
     $("siteStatus").classList.toggle("bad",failed);
     $("siteMap").setAttribute("aria-busy",String(busy));
+    if(failed)map.match?.notice("Some map tiles could not be opened.");
     $("siteImage").disabled=!location||busy||failed;
   });
   map.rows=rows;
@@ -112,7 +120,7 @@ export function placement(dialog,orbit=false){
       "Placement map. Click to position, drag the cross to move, drag Y to rotate. Arrow keys pan.");
     set("siteInstructions",on?"Drag to orbit · Shift-drag to pan · Map at Z = 0":"Click to place · Drag the cross to move · Drag +Y to rotate");
     guidance();
-    if(active)set("siteMode",(location?.sample?"Example site":location?"Site preview":"Set a location")+
+    if(active&&!map.match)set("siteMode",(location?.sample?"Example site":location?"Site preview":"Set a location")+
       (on?"  /  "+code(active.doc.active):""));
   };
   $("siteImage").onclick=async()=>{
@@ -136,7 +144,7 @@ export function placement(dialog,orbit=false){
   $("sitePlan").onclick=()=>map.to3D(false);
   $("sitePlay").onclick=()=>map.spin?map.interrupt():map.play();
   dialog.afterClose=()=>{
-    controller?.abort();map.close();
+    controller?.abort();map.match?.dispose();map.close();
     dialog.dialog.classList.remove("site-box");
   };
 
@@ -144,6 +152,8 @@ export function placement(dialog,orbit=false){
     active={kernel:scene.kernel,doc:{...doc,active:i},floor:doc.levels[i],current:scene.parts[i]};
     path=mapPath(active,i===doc.active?opts.selected:-1);
     $("siteVertex").disabled=!path;
+    $("sitePair").disabled=!active.floor.calibrated;
+    $("sitePair").title=active.floor.calibrated?"Find the bearing from two marks":"Calibrate the sheet first";
     const label=!path?"No path":path.role==="post"?"Post":closed(path.points)?
       num(area(path.points),2)+" m²":path.points.length+" points";
     set("siteMark",code(i)+" / "+label);
@@ -154,16 +164,22 @@ export function placement(dialog,orbit=false){
     }
   }
   function validate(){
-    const q={sample:example};
+    const q={sample:example,second};
     for(const [k,id] of Object.entries(fields)){
       const field=$(id);
       q[k]=k==="height"&&field.value===""&&!field.validity.badInput?null:field.valueAsNumber;
     }
     return siteControl(q);
   }
-  function update(fit=false){
+  function update(fit=false,solve=false){
     problem="";
-    try{location=validate();}
+    try{
+      location=validate();
+      if(solve&&second){
+        location=scene.kernel.baseline(location,second,location.height,example).site;
+        $("siteAngle").value=location.bearing;
+      }
+    }
     catch(e){problem=e.message;location=null;}
     const ok=!!location;
     if(ok)$("siteTurn").value=location.bearing;
@@ -194,18 +210,21 @@ export function placement(dialog,orbit=false){
     $("siteNote").classList.toggle("bad",!!problem);
   }
   function edit(p){
+    second=undefined;
     if(p.lon!==undefined){
       example=false;p.lon=+p.lon.toFixed(9);p.lat=+p.lat.toFixed(9);
     }
     write(p);update();
   }
   function demo(){
+    second=undefined;
     const [x,y]=centre(active.current.bounds);
     write({x:+x.toFixed(6),y:+y.toFixed(6),...sample,height:null});
     example=true;update(true);
     if(map.cam.w>560&&!map.in3D)map.zoom(.60);
   }
   function recenter(xy){
+    second=undefined;
     write({x:xy[0],y:xy[1]});update(true);
   }
   function save(site){
@@ -245,7 +264,7 @@ export function placement(dialog,orbit=false){
       controller=null;$("siteSource").value="grid";
       $("siteMap").setAttribute("aria-busy","false");
       $("siteImage").disabled=!location;
-      set("siteStatus","Grid");set("siteNote",e.message);$("siteNote").classList.add("bad");
+      set("siteStatus","Grid");map.match?.notice(e.message);set("siteNote",e.message);$("siteNote").classList.add("bad");
     }finally{
       if(map.ready&&!controller)$("siteAtlas").disabled=$("site2d").disabled;
     }
@@ -262,13 +281,32 @@ export function placement(dialog,orbit=false){
   $("siteLevel").value=doc.active;
   level(doc.active);
   $("siteLevel").onchange=()=>{level(+$("siteLevel").value);update(!map.in3D);};
+  $("sitePair").onclick=()=>{
+    const backToOrbit=map.in3D;
+    map.to3D(false);
+    const prior=[map.cam.center,map.cam.zoom];
+    matchControls(dialog,map,active,path,location,result=>{
+      if(result){
+        example=result.sample;second=result.second;
+        write(result);
+      }
+      update(!!result);
+      if(!result)map.cam.set(...prior);
+      if(backToOrbit)inspect();
+      $("sitePair").focus({preventScroll:true});
+    });
+  };
   $("siteSample").onclick=()=>{demo();source("seattle");};
   $("siteZero").onclick=()=>recenter([0,0]);
   $("siteCentre").onclick=()=>recenter(centre(active.current.bounds));
   $("siteVertex").onclick=()=>recenter(path.points[0]);
   for(const [k,id] of Object.entries(fields)){
     const position=k==="lon"||k==="lat";
-    $(id).oninput=()=>{if(position)example=false;update();};
+    $(id).oninput=()=>{
+      if(position)example=false;
+      if(k!=="height")second=undefined;
+      update(false,k==="height");
+    };
     $(id).onchange=()=>update(position||k==="x"||k==="y");
   }
   $("siteTurn").oninput=()=>edit({bearing:+$("siteTurn").value});
@@ -309,5 +347,6 @@ export function placement(dialog,orbit=false){
     if(!active.current.bounds.every(n=>Math.abs(n)<10000))recenter(centre(active.current.bounds));
   }
   source(location&&!example?"grid":"seattle");
-  if(orbit)inspect();
+  if(view==="3d")inspect();
+  if(view==="match")$("sitePair").click();
 }
