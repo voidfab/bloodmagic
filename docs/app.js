@@ -1099,6 +1099,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.76 ms Metal",
     code: `// web_rf_bus — zero-import RF + FEC + BLE + CAN-FD
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "vision_doc",
+    cmdId: 48,
+    name: "Vision & Doc Studio",
+    tag: "CV / QR / PDF / COLOR",
+    primitive: "bm_image_cv + bm_qr_barcode + bm_pdf_mini + bm_color_profile",
+    gpuMs: "0.82 ms",
+    wgslLines: "Canny/Otsu CV + ISO QR/1D + %PDF-1.4 Xref + OKLCH/HDR",
+    href: "./web_vision_doc/",
+    tagline: "Canny/Otsu/FAST computer vision, ISO 18004 QR + EAN-13/Code-128 barcodes, %PDF-1.4 xref verifier & P3/Rec.2020 OKLCH/HDR/WCAG color science.",
+    guarantees: "caps: [] · 0 WASM imports · 10 exports · 0.82 ms Metal",
+    code: `// web_vision_doc — zero-import CV + QR + PDF + Color
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

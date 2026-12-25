@@ -97,7 +97,10 @@ const StudioAvailability = (() => {
     bm_schema_valid: ["web_compiler_graph", 3, "JSON Schema"],
     bm_fec_codec: ["web_rf_bus", 1, "FEC codec"],
     bm_ble_gatt: ["web_rf_bus", 2, "BLE GATT framing"],
-    bm_can_bus: ["web_rf_bus", 3, "CAN-FD & DBC"]
+    bm_can_bus: ["web_rf_bus", 3, "CAN-FD & DBC"],
+    bm_qr_barcode: ["web_vision_doc", 1, "QR & barcodes"],
+    bm_pdf_mini: ["web_vision_doc", 2, "Mini PDF"],
+    bm_color_profile: ["web_vision_doc", 3, "Color science"]
   };
 
   // Only describe a platform requirement when the example really needs it.
