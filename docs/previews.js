@@ -649,6 +649,22 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
     path(lim, ok, 1.8);
     for (const [gx,gy,ink] of [[248,122,accent],[288,136,accent2],[334,120,ok],[362,138,accent]]) rect(gx-3, gy-3, 6, 6, ink);
     label("CEIL -1.0 dBTP", 224, 154, muted, 9);
+  } else if (id === "policy_mesh") {
+    pane(6, 8, 198, 76, "POLICY / TOKEN");
+    for (const [i,[w,ink]] of [[148,ok],[96,"#ff4d4d"],[124,accent2]].entries()) rect(16, 36+i*12, w, 7, ink);
+    label("DENY WINS · REDACTED", 16, 74, muted, 9);
+    pane(6, 92, 198, 74, "RATE GOVERNOR");
+    for (let i=0; i<16; i++) rect(16+i*11, 118, 8, 22, (i===4||i===5||i===11) ? "#ff4d4d" : ok);
+    label("TB · LB · SW · GCRA", 16, 154, muted, 9);
+    pane(212, 8, 182, 158, "CIRCUIT MESH");
+    panel(222, 66, 46, 36, bg, accent);
+    label("MESH", 232, 84, accent, 9);
+    for (const [y,lbl,ink] of [[34,"OK",ok],[74,"OPEN","#ff4d4d"],[114,"HALF",accent2]]) {
+      path([[268,84],[312,y+12]], ink, 1.5);
+      panel(312, y, 70, 24, bg, ink);
+      label(lbl, 330, y+12, ink, 9);
+    }
+    label("RETRY BUDGET · 4 LB", 224, 154, muted, 9);
   } else if (id === "cad_nurbs") {
     grid();
     const project = (u,v) => {

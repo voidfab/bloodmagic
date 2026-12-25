@@ -1056,6 +1056,21 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 40 exports · 0.94 ms Metal",
     code: `// web_spatial_master — zero-import HRTF + Dyn + Pitch + Gran
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "policy_mesh",
+    cmdId: 45,
+    name: "Policy Mesh Studio",
+    primitive: "bm_policy_eval + bm_token_claims + bm_rate_governor + bm_circuit_mesh",
+    wasmSize: "25.3 KB",
+    wasmBytes: "25,952 B",
+    gpuMs: "0.83 ms",
+    wgslLines: "RBAC/ABAC + JWT Claims + Rate Gov + Circuit Mesh",
+    href: "./web_policy_mesh/",
+    tagline: "Explicit-deny RBAC/ABAC w/ CIDR & BMPE v1, wire-only JWS claims audit (redacted, no crypto), 4 rate limiters + Vegas AIMD & circuit-breaker mesh.",
+    guarantees: "caps: [] · 0 WASM imports · 41 exports · 0.83 ms Metal",
+    code: `// web_policy_mesh — zero-import Policy + Claims + Rate + Mesh
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

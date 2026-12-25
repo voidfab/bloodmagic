@@ -77,6 +77,7 @@ Open the [Playground](https://voidfab.github.io/bloodmagic/) or run `python3 -m 
 | **AI Sandbox Studio** | `docs/web_ai_sandbox/` | `bm_tensor_ops` + `bm_bpe_token` + `bm_vector_ann` + `bm_expr_vm` | `27.8 KB` | F32/int8 tensor ops & RoPE, lossless byte-level BPE w/ UTF-8 & CRC32C, IVF-Flat vector ANN w/ recall@5, fuel-bounded BXVM v1 bytecode VM & `window.__bloodmagic` (`0.82 ms` native Metal) |
 | **Robotics SLAM Studio** | `docs/web_robotics_slam/` | `bm_pid_mpc` + `bm_astar_grid` + `bm_kinematics_6dof` + `bm_lidar_slam` | `29.0 KB` | Anti-windup PID/Kalman/MPC-lite, inflated A*/Dijkstra/Theta* LOS planner, 6-DOF DH DLS-IK manipulator, 2D ICP/LogOdds/pose-graph SLAM & `window.__bloodmagic` (`1.01 ms` native Metal) |
 | **Spatial Master Studio** | `docs/web_spatial_master/` | `bm_spatial_hrtf` + `bm_dynamics_master` + `bm_pitch_time` + `bm_granular_synth` | `23.6 KB` | Woodworth ITD/ILD HRTF & FOA ACN/SN3D, LR4 3-band dynamics & 4x true-peak limiter, phase-vocoder/WSOLA pitch-time, granular shimmer synth & `window.__bloodmagic` (`0.94 ms` native Metal) |
+| **Policy Mesh Studio** | `docs/web_policy_mesh/` | `bm_policy_eval` + `bm_token_claims` + `bm_rate_governor` + `bm_circuit_mesh` | `25.3 KB` | Explicit-deny RBAC/ABAC w/ CIDR & BMPE v1, wire-only JWS claims audit (redacted, caller supplies crypto), 4 rate limiters + Vegas AIMD, circuit-breaker mesh & `window.__bloodmagic` (`0.83 ms` native Metal) |
 
 ## Repository Layout
 
