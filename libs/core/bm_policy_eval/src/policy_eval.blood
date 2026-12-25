@@ -1,0 +1,1658 @@
+namespace bm_policy_eval
+
+/// Sentinel index indicating an absent condition node reference.
+pub const NONE_U32: u32 = 0xffffffffu32
+/// Default maximum number of rules permitted in a policy set.
+pub const DEFAULT_MAX_RULES: u64 = 1024u64
+/// Default maximum condition AST nesting depth.
+pub const DEFAULT_MAX_DEPTH: u64 = 16u64
+/// Default maximum condition node count across a policy set.
+pub const DEFAULT_MAX_CONDITIONS: u64 = 4096u64
+/// Default maximum byte length of identifiers, patterns, keys, and values.
+pub const DEFAULT_MAX_STRING_BYTES: u64 = 4096u64
+/// Default maximum number of entries in an `In` condition list.
+pub const DEFAULT_MAX_IN_VALUES: u64 = 256u64
+/// Default maximum number of entries in a rule list (subjects, roles, actions, resources, children).
+pub const DEFAULT_MAX_LIST_ITEMS: u64 = 256u64
+/// Default maximum serialized BMPE frame size in bytes (1 MiB).
+pub const DEFAULT_MAX_FRAME_BYTES: u64 = 1048576u64
+/// Binary format version for canonical BMPE policy frames.
+pub const FRAME_VERSION: u16 = 1u16
+
+priv const CRC32C_POLY: u64 = 0x82f63b78u64
+priv const U32_MASK: u64 = 0xffffffffu64
+priv const MAGIC_0: u8 = 0x42u8 // 'B'
+priv const MAGIC_1: u8 = 0x4du8 // 'M'
+priv const MAGIC_2: u8 = 0x50u8 // 'P'
+priv const MAGIC_3: u8 = 0x45u8 // 'E'
+priv const HEADER_LEN: u64 = 8u64
+priv const TRAILER_LEN: u64 = 4u64
+
+priv const TAG_EQ: u8 = 1u8
+priv const TAG_NEQ: u8 = 2u8
+priv const TAG_IN: u8 = 3u8
+priv const TAG_PREFIX: u8 = 4u8
+priv const TAG_CIDR: u8 = 5u8
+priv const TAG_AND: u8 = 6u8
+priv const TAG_OR: u8 = 7u8
+priv const TAG_NOT: u8 = 8u8
+
+priv const STATE_UNVISITED: u8 = 0u8
+priv const STATE_VISITING: u8 = 1u8
+priv const STATE_DONE: u8 = 2u8
+
+/// Explicit safety limits enforced during policy validation, evaluation, and decoding.
+@derive(Copy)
+pub struct PolicyLimits {
+    pub max_rules: u64,
+    pub max_depth: u64,
+    pub max_conditions: u64,
+    pub max_string_bytes: u64,
+    pub max_in_values: u64,
+    pub max_list_items: u64,
+    pub max_frame_bytes: u64,
+}
+
+/// Returns the default deterministic sandbox limits for policy evaluation.
+pub fn PolicyLimits.default() -> PolicyLimits {
+    PolicyLimits {
+        max_rules: DEFAULT_MAX_RULES,
+        max_depth: DEFAULT_MAX_DEPTH,
+        max_conditions: DEFAULT_MAX_CONDITIONS,
+        max_string_bytes: DEFAULT_MAX_STRING_BYTES,
+        max_in_values: DEFAULT_MAX_IN_VALUES,
+        max_list_items: DEFAULT_MAX_LIST_ITEMS,
+        max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+    }
+}
+
+/// Error categories returned by validation, evaluation, CIDR parsing, and codec routines.
+@derive(Copy, Eq)
+pub enum PolicyErrorKind {
+    DuplicateRuleId,
+    EmptyRuleId,
+    EmptyAction,
+    EmptyResource,
+    EmptyEntry,
+    EmptyKey,
+    MaxRulesExceeded,
+    MaxConditionsExceeded,
+    MaxDepthExceeded,
+    StringTooLong,
+    TooManyValues,
+    InvalidConditionRef,
+    ConditionCycle,
+    InvalidConditionShape,
+    MalformedCidr,
+    MalformedIp,
+    InvalidFrame,
+    ChecksumMismatch,
+    UnsupportedVersion,
+    FrameTooLarge,
+}
+
+/// Structured error returned by policy operations.
+pub struct PolicyError {
+    pub kind: PolicyErrorKind,
+    pub message: str,
+    pub rule_id: str,
+}
+
+/// Constructs a `PolicyError` with the given kind, diagnostic message, and optional rule id.
+pub fn PolicyError.new(kind: PolicyErrorKind, message: str, rule_id: str) -> PolicyError {
+    PolicyError {
+        kind: kind,
+        message: message.clone(),
+        rule_id: rule_id.clone(),
+    }
+}
+
+/// Authorization effect of a rule or final decision.
+@derive(Copy, Eq)
+pub enum Effect {
+    Allow,
+    Deny,
+}
+
+/// Single string key/value attribute attached to a subject or request context.
+pub struct Attr {
+    pub key: str,
+    pub value: str,
+}
+
+/// Constructs a key/value attribute pair.
+pub fn Attr.new(key: str, value: str) -> Attr {
+    Attr { key: key.clone(), value: value.clone() }
+}
+
+/// Requesting principal with an identifier, role list, and string attributes.
+pub struct Subject {
+    pub id: str,
+    pub roles: Vec<str>,
+    pub attrs: Vec<Attr>,
+}
+
+/// Constructs a subject with no roles or attributes.
+pub fn Subject.new(id: str) -> Subject {
+    Subject { id: id.clone(), roles: [], attrs: [] }
+}
+
+/// Appends a role name to the subject.
+pub fn Subject.add_role(mut s: Subject, role: str) {
+    s.roles.push(role.clone())
+}
+
+/// Sets or updates a subject attribute by key.
+pub fn Subject.set_attr(mut s: Subject, key: str, value: str) {
+    for i in 0u64..s.attrs.len() {
+        if str_eq(s.attrs[i].key, key) {
+            s.attrs[i].value = value.clone()
+            return
+        }
+    }
+    s.attrs.push(Attr.new(key, value))
+}
+
+/// Returns true if the subject carries the given role name.
+pub fn Subject.has_role(s: Subject, role: str) -> bool {
+    for i in 0u64..s.roles.len() {
+        if str_eq(s.roles[i], role) {
+            return true
+        }
+    }
+    false
+}
+
+/// Looks up a subject attribute value by key.
+pub fn Subject.get_attr(s: Subject, key: str) -> Option<str> {
+    for i in 0u64..s.attrs.len() {
+        if str_eq(s.attrs[i].key, key) {
+            return .Some(s.attrs[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Authorization query evaluated against a `PolicySet`.
+pub struct Request {
+    pub subject: Subject,
+    pub action: str,
+    pub resource: str,
+    pub context: Vec<Attr>,
+    pub source_ip: str,
+}
+
+/// Constructs a request with empty context and no source IP.
+pub fn Request.new(move subject: Subject, action: str, resource: str) -> Request {
+    Request {
+        subject: subject,
+        action: action.clone(),
+        resource: resource.clone(),
+        context: [],
+        source_ip: "",
+    }
+}
+
+/// Sets or updates a request context attribute by key.
+pub fn Request.set_context(mut req: Request, key: str, value: str) {
+    for i in 0u64..req.context.len() {
+        if str_eq(req.context[i].key, key) {
+            req.context[i].value = value.clone()
+            return
+        }
+    }
+    req.context.push(Attr.new(key, value))
+}
+
+/// Sets the request source IPv4 string used for CIDR checks.
+pub fn Request.set_source_ip(mut req: Request, ip: str) {
+    req.source_ip = ip.clone()
+}
+
+/// Kind of boolean attribute condition node.
+@derive(Copy, Eq)
+pub enum CondKind {
+    Eq,
+    Neq,
+    In,
+    Prefix,
+    CidrMatch,
+    And,
+    Or,
+    Not,
+}
+
+/// Flat arena node representing an ABAC condition expression.
+pub struct CondNode {
+    pub kind: CondKind,
+    pub key: str,
+    pub value: str,
+    pub values: Vec<str>,
+    pub children: Vec<u32>,
+}
+
+/// Constructs an equality condition (`attr == value`).
+pub fn cond_eq(key: str, value: str) -> CondNode {
+    CondNode { kind: .Eq, key: key.clone(), value: value.clone(), values: [], children: [] }
+}
+
+/// Constructs an inequality condition (`attr != value`). Missing attributes evaluate false.
+pub fn cond_neq(key: str, value: str) -> CondNode {
+    CondNode { kind: .Neq, key: key.clone(), value: value.clone(), values: [], children: [] }
+}
+
+/// Constructs a set-membership condition (`attr in values`).
+pub fn cond_in(key: str, values: Vec<str>) -> CondNode {
+    CondNode { kind: .In, key: key.clone(), value: "", values: clone_str_vec(values), children: [] }
+}
+
+/// Constructs a prefix match condition (`attr.starts_with(prefix)`).
+pub fn cond_prefix(key: str, prefix: str) -> CondNode {
+    CondNode { kind: .Prefix, key: key.clone(), value: prefix.clone(), values: [], children: [] }
+}
+
+/// Constructs an IPv4 CIDR containment condition (`attr in cidr`).
+pub fn cond_cidr(key: str, cidr: str) -> CondNode {
+    CondNode { kind: .CidrMatch, key: key.clone(), value: cidr.clone(), values: [], children: [] }
+}
+
+/// Constructs a logical conjunction over child condition node indices.
+pub fn cond_and(children: Vec<u32>) -> CondNode {
+    CondNode { kind: .And, key: "", value: "", values: [], children: clone_u32_vec(children) }
+}
+
+/// Constructs a logical disjunction over child condition node indices.
+pub fn cond_or(children: Vec<u32>) -> CondNode {
+    CondNode { kind: .Or, key: "", value: "", values: [], children: clone_u32_vec(children) }
+}
+
+/// Constructs a logical negation of a single child condition node index.
+pub fn cond_not(child: u32) -> CondNode {
+    let ch: Vec<u32> = []
+    ch.push(child)
+    CondNode { kind: .Not, key: "", value: "", values: [], children: ch }
+}
+
+/// Single RBAC/ABAC policy rule.
+pub struct Rule {
+    pub id: str,
+    pub effect: Effect,
+    pub subjects: Vec<str>,
+    pub roles: Vec<str>,
+    pub actions: Vec<str>,
+    pub resources: Vec<str>,
+    pub cond_root: u32,
+}
+
+/// Constructs a rule with empty subject/role filters and no condition expression.
+pub fn Rule.new(id: str, effect: Effect, actions: Vec<str>, resources: Vec<str>) -> Rule {
+    Rule {
+        id: id.clone(),
+        effect: effect,
+        subjects: [],
+        roles: [],
+        actions: clone_str_vec(actions),
+        resources: clone_str_vec(resources),
+        cond_root: NONE_U32,
+    }
+}
+
+/// Collection of rules and their shared flat condition arena.
+pub struct PolicySet {
+    pub id: str,
+    pub version: u32,
+    pub rules: Vec<Rule>,
+    pub conds: Vec<CondNode>,
+}
+
+/// Constructs an empty policy set with the given identifier and schema version.
+pub fn PolicySet.new(id: str, version: u32) -> PolicySet {
+    PolicySet { id: id.clone(), version: version, rules: [], conds: [] }
+}
+
+/// Appends a condition node to the arena and returns its index.
+pub fn PolicySet.add_cond(mut ps: PolicySet, move node: CondNode) -> u32 {
+    let idx = ps.conds.len().to_u32()
+    ps.conds.push(node)
+    idx
+}
+
+/// Appends a rule to the policy set without running full validation.
+pub fn PolicySet.push_rule(mut ps: PolicySet, move rule: Rule) {
+    ps.rules.push(rule)
+}
+
+/// Appends a rule after validating rule id uniqueness and non-empty actions/resources.
+pub fn PolicySet.add_rule(mut ps: PolicySet, move rule: Rule) -> Result<(), PolicyError> {
+    let limits = PolicyLimits.default()
+    if ps.rules.len() >= limits.max_rules {
+        return .Err(PolicyError.new(.MaxRulesExceeded, "max rules exceeded", rule.id))
+    }
+    if rule.id.len() == 0u64 {
+        return .Err(PolicyError.new(.EmptyRuleId, "rule id must not be empty", ""))
+    }
+    if rule.actions.len() == 0u64 {
+        return .Err(PolicyError.new(.EmptyAction, "rule must declare at least one action", rule.id))
+    }
+    if rule.resources.len() == 0u64 {
+        return .Err(PolicyError.new(.EmptyResource, "rule must declare at least one resource", rule.id))
+    }
+    for i in 0u64..ps.rules.len() {
+        if str_eq(ps.rules[i].id, rule.id) {
+            return .Err(PolicyError.new(.DuplicateRuleId, "duplicate rule id", rule.id))
+        }
+    }
+    ps.rules.push(rule)
+    .Ok(())
+}
+
+/// Parsed IPv4 CIDR block stored in host byte order.
+@derive(Copy, Eq)
+pub struct CidrV4 {
+    pub network: u32,
+    pub mask: u32,
+    pub prefix_len: u8,
+}
+
+/// Full auditable explanation produced by evaluating a `Request` against a `PolicySet`.
+pub struct DecisionTrace {
+    pub allowed: bool,
+    pub effect: Effect,
+    pub matched_allow: Vec<str>,
+    pub matched_deny: Vec<str>,
+    pub winning_rule_id: str,
+    pub reason: str,
+    pub evaluated_count: u64,
+    pub matched_count: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Low-level deterministic helpers
+// ---------------------------------------------------------------------------
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_cmp(a: str, b: str) -> i64 {
+    let na = a.len()
+    let nb = b.len()
+    let m = if na < nb { na } else { nb }
+    for i in 0u64..m {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return -1i64
+        }
+        if ba > bb {
+            return 1i64
+        }
+    }
+    if na < nb { -1i64 } else if na > nb { 1i64 } else { 0i64 }
+}
+
+priv fn str_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_has_byte(s: str, target: u8) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn str_slice(src: str, start: u64, end: u64) -> str {
+    let n = src.len()
+    let lo = if start <= n { start } else { n }
+    let hi = if end <= n { end } else { n }
+    if hi <= lo {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    let i = lo
+    while i < hi {
+        out.push_byte(src.byte(i))
+        i += 1u64
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn str_concat2(a: str, b: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    out.push_str(a)
+    out.push_str(b)
+    bytes_to_str_lossy(out)
+}
+
+priv fn clone_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..xs.len() {
+        out.push(xs[i].clone())
+    }
+    move out
+}
+
+priv fn clone_u32_vec(xs: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u64..xs.len() {
+        out.push(xs[i])
+    }
+    move out
+}
+
+priv fn sort_str_vec(mut xs: Vec<str>) {
+    let n = xs.len()
+    let i = 1u64
+    while i < n {
+        let key = xs[i].clone()
+        let j = i
+        while j > 0u64 && str_cmp(xs[j - 1u64], key) > 0i64 {
+            xs[j] = xs[j - 1u64].clone()
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn sorted_rule_indices(rules: Vec<Rule>) -> Vec<u64> {
+    let idx: Vec<u64> = []
+    for i in 0u64..rules.len() {
+        idx.push(i)
+    }
+    let i = 1u64
+    while i < idx.len() {
+        let cur = idx[i]
+        let j = i
+        while j > 0u64 && str_cmp(rules[idx[j - 1u64]].id, rules[cur].id) > 0i64 {
+            idx[j] = idx[j - 1u64]
+            j -= 1u64
+        }
+        idx[j] = cur
+        i += 1u64
+    }
+    move idx
+}
+
+priv fn cond_kind_tag(k: CondKind) -> u8 {
+    match k {
+        .Eq => TAG_EQ,
+        .Neq => TAG_NEQ,
+        .In => TAG_IN,
+        .Prefix => TAG_PREFIX,
+        .CidrMatch => TAG_CIDR,
+        .And => TAG_AND,
+        .Or => TAG_OR,
+        .Not => TAG_NOT,
+    }
+}
+
+priv fn tag_to_cond_kind(tag: u8) -> Result<CondKind, PolicyError> {
+    if tag == TAG_EQ { .Ok(.Eq) }
+    else if tag == TAG_NEQ { .Ok(.Neq) }
+    else if tag == TAG_IN { .Ok(.In) }
+    else if tag == TAG_PREFIX { .Ok(.Prefix) }
+    else if tag == TAG_CIDR { .Ok(.CidrMatch) }
+    else if tag == TAG_AND { .Ok(.And) }
+    else if tag == TAG_OR { .Ok(.Or) }
+    else if tag == TAG_NOT { .Ok(.Not) }
+    else { .Err(PolicyError.new(.InvalidFrame, "unknown condition tag", "")) }
+}
+
+priv fn push_hex_digit(mut out: std.bytes.Bytes, n: u8) {
+    if n < 10u8 {
+        out.push_byte(48u8 + n)
+    } else {
+        out.push_byte(87u8 + n)
+    }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            push_hex_digit(mut out, (b >> 4u8) & 0x0fu8)
+            push_hex_digit(mut out, b & 0x0fu8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_json_str_array(mut out: std.bytes.Bytes, xs: Vec<str>) {
+    out.push_byte(91u8)
+    for i in 0u64..xs.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_json_escaped(mut out, xs[i])
+    }
+    out.push_byte(93u8)
+}
+
+priv fn write_u16_le(mut out: std.bytes.Bytes, v: u16) {
+    let x = v.to_u64()
+    out.push_byte((x & 0xffu64).to_u8())
+    out.push_byte(((x >> 8u64) & 0xffu64).to_u8())
+}
+
+priv fn write_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    let x = v.to_u64()
+    out.push_byte((x & 0xffu64).to_u8())
+    out.push_byte(((x >> 8u64) & 0xffu64).to_u8())
+    out.push_byte(((x >> 16u64) & 0xffu64).to_u8())
+    out.push_byte(((x >> 24u64) & 0xffu64).to_u8())
+}
+
+priv fn read_u16_le(bytes: std.bytes.Bytes, off: u64) -> u16 {
+    (bytes.byte(off).to_u64() | (bytes.byte(off + 1u64).to_u64() << 8u64)).to_u16()
+}
+
+priv fn read_u32_le(bytes: std.bytes.Bytes, off: u64) -> u32 {
+    (bytes.byte(off).to_u64()
+        | (bytes.byte(off + 1u64).to_u64() << 8u64)
+        | (bytes.byte(off + 2u64).to_u64() << 16u64)
+        | (bytes.byte(off + 3u64).to_u64() << 24u64)).to_u32()
+}
+
+/// Computes Castagnoli CRC32C over `bytes[start..end]`.
+pub fn crc32c_slice(bytes: std.bytes.Bytes, start: u64, end: u64) -> u32 {
+    let n = bytes.len()
+    let hi = if end <= n { end } else { n }
+    let lo = if start <= hi { start } else { hi }
+    let crc = U32_MASK
+    let i = lo
+    while i < hi {
+        crc = (crc ^ bytes.byte(i).to_u64()) & U32_MASK
+        for _bit in 0u64..8u64 {
+            let mask = 0u64.wrapping_sub(crc & 1u64) & U32_MASK
+            crc = ((crc >> 1u64) ^ (CRC32C_POLY & mask)) & U32_MASK
+        }
+        i += 1u64
+    }
+    ((crc ^ U32_MASK) & U32_MASK).to_u32()
+}
+
+/// Computes Castagnoli CRC32C over the entire byte buffer.
+pub fn crc32c(bytes: std.bytes.Bytes) -> u32 {
+    crc32c_slice(bytes, 0u64, bytes.len())
+}
+
+// ---------------------------------------------------------------------------
+// IPv4 / CIDR-lite parsing and matching
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn parse_u8_strict(s: str) -> Option<u8> {
+    let n = s.len()
+    if n == 0u64 || n > 3u64 {
+        return .None
+    }
+    if n > 1u64 && s.byte(0u64) == 48u8 {
+        return .None
+    }
+    let acc = 0u64
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    if acc > 255u64 {
+        return .None
+    }
+    .Some(acc.to_u8())
+}
+
+/// Strictly parses a dotted-quad IPv4 address with no leading zeros or whitespace.
+pub fn parse_ipv4(s: str) -> Result<u32, PolicyError> {
+    let n = s.len()
+    if n < 7u64 || n > 15u64 {
+        return .Err(PolicyError.new(.MalformedIp, "invalid IPv4 length", ""))
+    }
+    let acc = 0u64
+    let start = 0u64
+    let dots = 0u64
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == 46u8 {
+            if dots >= 3u64 {
+                return .Err(PolicyError.new(.MalformedIp, "too many dots in IPv4 address", ""))
+            }
+            let part = str_slice(s, start, i)
+            match parse_u8_strict(part) {
+                .Some(oct) => {
+                    acc = (acc << 8u64) | oct.to_u64()
+                },
+                .None => {
+                    return .Err(PolicyError.new(.MalformedIp, "invalid IPv4 octet", ""))
+                },
+            }
+            dots += 1u64
+            start = i + 1u64
+        } else if !is_ascii_digit(b) {
+            return .Err(PolicyError.new(.MalformedIp, "invalid character in IPv4 address", ""))
+        }
+    }
+    if dots != 3u64 {
+        return .Err(PolicyError.new(.MalformedIp, "IPv4 address must have four octets", ""))
+    }
+    let last = str_slice(s, start, n)
+    match parse_u8_strict(last) {
+        .Some(oct) => {
+            acc = (acc << 8u64) | oct.to_u64()
+        },
+        .None => {
+            return .Err(PolicyError.new(.MalformedIp, "invalid IPv4 octet", ""))
+        },
+    }
+    .Ok(acc.to_u32())
+}
+
+/// Strictly parses an IPv4 CIDR block (`a.b.c.d/p`, `0 <= p <= 32`).
+pub fn parse_cidr_v4(s: str) -> Result<CidrV4, PolicyError> {
+    let slash_pos = s.len()
+    let found = false
+    for i in 0u64..s.len() {
+        if s.byte(i) == 47u8 {
+            if found {
+                return .Err(PolicyError.new(.MalformedCidr, "multiple slashes in CIDR", ""))
+            }
+            slash_pos = i
+            found = true
+        }
+    }
+    if !found {
+        return .Err(PolicyError.new(.MalformedCidr, "CIDR missing prefix length slash", ""))
+    }
+    let ip_part = str_slice(s, 0u64, slash_pos)
+    let pfx_part = str_slice(s, slash_pos + 1u64, s.len())
+    let ip = match parse_ipv4(ip_part) {
+        .Ok(v) => v,
+        .Err(_) => {
+            return .Err(PolicyError.new(.MalformedCidr, "invalid IPv4 address in CIDR", ""))
+        },
+    }
+    let pfx_len = match parse_u8_strict(pfx_part) {
+        .Some(v) => v,
+        .None => {
+            return .Err(PolicyError.new(.MalformedCidr, "invalid CIDR prefix length", ""))
+        },
+    }
+    if pfx_len > 32u8 {
+        return .Err(PolicyError.new(.MalformedCidr, "CIDR prefix length exceeds 32", ""))
+    }
+    let mask_u64 = if pfx_len == 0u8 {
+        0u64
+    } else {
+        (U32_MASK << (32u64 - pfx_len.to_u64())) & U32_MASK
+    }
+    let mask = mask_u64.to_u32()
+    let net = ((ip.to_u64()) & mask_u64).to_u32()
+    .Ok(CidrV4 { network: net, mask: mask, prefix_len: pfx_len })
+}
+
+/// Returns true when the IPv4 address string falls within the IPv4 CIDR block.
+pub fn cidr_v4_contains(cidr: str, ip: str) -> Result<bool, PolicyError> {
+    let parsed_cidr = parse_cidr_v4(cidr)?
+    let parsed_ip = parse_ipv4(ip)?
+    let masked = (parsed_ip.to_u64() & parsed_cidr.mask.to_u64()).to_u32()
+    .Ok(masked == parsed_cidr.network)
+}
+
+// ---------------------------------------------------------------------------
+// Glob matching (linear two-pointer / segment-aware, zero backtracking)
+// ---------------------------------------------------------------------------
+
+priv fn match_glob_linear(pattern: str, text: str) -> bool {
+    let pi = 0u64
+    let ti = 0u64
+    let star_pi = pattern.len() + 1u64
+    let star_ti = 0u64
+    let pn = pattern.len()
+    let tn = text.len()
+    while ti < tn {
+        if pi < pn && pattern.byte(pi) == text.byte(ti) {
+            pi += 1u64
+            ti += 1u64
+        } else if pi < pn && pattern.byte(pi) == 42u8 {
+            star_pi = pi
+            star_ti = ti
+            pi += 1u64
+        } else if star_pi <= pn {
+            pi = star_pi + 1u64
+            star_ti += 1u64
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pattern.byte(pi) == 42u8 {
+        pi += 1u64
+    }
+    pi == pn
+}
+
+priv fn split_segments(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0u64
+    for i in 0u64..s.len() {
+        if s.byte(i) == sep {
+            out.push(str_slice(s, start, i))
+            start = i + 1u64
+        }
+    }
+    out.push(str_slice(s, start, s.len()))
+    move out
+}
+
+priv fn match_action_pattern(pattern: str, action: str) -> bool {
+    if str_eq(pattern, "*") {
+        return true
+    }
+    if !str_has_byte(pattern, 42u8) {
+        return str_eq(pattern, action)
+    }
+    match_glob_linear(pattern, action)
+}
+
+priv fn match_resource_with_sep(pattern: str, resource: str, sep: u8) -> bool {
+    let p_segs = split_segments(pattern, sep)
+    let r_segs = split_segments(resource, sep)
+    let pn = p_segs.len()
+    let rn = r_segs.len()
+    let pi = 0u64
+    while pi < pn {
+        let ps = p_segs[pi]
+        if pi == pn - 1u64 && str_eq(ps, "*") {
+            return rn >= pn
+        }
+        if pi >= rn {
+            return false
+        }
+        if str_eq(ps, "*") {
+            if r_segs[pi].len() == 0u64 {
+                return false
+            }
+        } else if str_has_byte(ps, 42u8) {
+            if !match_glob_linear(ps, r_segs[pi]) {
+                return false
+            }
+        } else if !str_eq(ps, r_segs[pi]) {
+            return false
+        }
+        pi += 1u64
+    }
+    pi == rn
+}
+
+priv fn match_resource_pattern(pattern: str, resource: str) -> bool {
+    if str_eq(pattern, "*") {
+        return true
+    }
+    if !str_has_byte(pattern, 42u8) {
+        return str_eq(pattern, resource)
+    }
+    if str_has_byte(pattern, 47u8) {
+        if !str_has_byte(resource, 47u8) {
+            return false
+        }
+        return match_resource_with_sep(pattern, resource, 47u8)
+    }
+    if str_has_byte(pattern, 58u8) {
+        if !str_has_byte(resource, 58u8) {
+            return false
+        }
+        return match_resource_with_sep(pattern, resource, 58u8)
+    }
+    match_glob_linear(pattern, resource)
+}
+
+/// Checks whether `pattern` matches `action` (exact or `*` glob).
+pub fn match_action(pattern: str, action: str) -> bool {
+    match_action_pattern(pattern, action)
+}
+
+/// Checks whether `pattern` matches `resource` (exact, prefix `*`, or `/` / `:` segment `*` glob).
+pub fn match_resource(pattern: str, resource: str) -> bool {
+    match_resource_pattern(pattern, resource)
+}
+
+// ---------------------------------------------------------------------------
+// Policy validation (caps, duplicates, cycles, depth, CIDR syntax)
+// ---------------------------------------------------------------------------
+
+priv fn check_str_limit(s: str, limits: PolicyLimits, rule_id: str, allow_empty: bool, err_kind: PolicyErrorKind) -> Result<(), PolicyError> {
+    if !allow_empty && s.len() == 0u64 {
+        return .Err(PolicyError.new(err_kind, "required string is empty", rule_id))
+    }
+    if s.len() > limits.max_string_bytes {
+        return .Err(PolicyError.new(.StringTooLong, "string exceeds max_string_bytes", rule_id))
+    }
+    .Ok(())
+}
+
+priv fn validate_cond_node(
+    conds: Vec<CondNode>,
+    idx: u32,
+    depth: u64,
+    limits: PolicyLimits,
+    rule_id: str,
+    mut states: Vec<u8>,
+) -> Result<(), PolicyError> {
+    let iu = idx.to_u64()
+    if iu >= conds.len() {
+        return .Err(PolicyError.new(.InvalidConditionRef, "condition index out of range", rule_id))
+    }
+    if depth > limits.max_depth {
+        return .Err(PolicyError.new(.MaxDepthExceeded, "condition nesting exceeds max_depth", rule_id))
+    }
+    if states[iu] == STATE_VISITING {
+        return .Err(PolicyError.new(.ConditionCycle, "cycle detected in condition graph", rule_id))
+    }
+    if states[iu] == STATE_DONE {
+        return .Ok(())
+    }
+    states[iu] = STATE_VISITING
+    let node = conds[iu]
+    match node.kind {
+        .Eq => {
+            check_str_limit(node.key, limits, rule_id, false, .EmptyKey)?
+            check_str_limit(node.value, limits, rule_id, true, .EmptyEntry)?
+            if node.children.len() != 0u64 {
+                return .Err(PolicyError.new(.InvalidConditionShape, "leaf condition must not have children", rule_id))
+            }
+        },
+        .Neq => {
+            check_str_limit(node.key, limits, rule_id, false, .EmptyKey)?
+            check_str_limit(node.value, limits, rule_id, true, .EmptyEntry)?
+            if node.children.len() != 0u64 {
+                return .Err(PolicyError.new(.InvalidConditionShape, "leaf condition must not have children", rule_id))
+            }
+        },
+        .Prefix => {
+            check_str_limit(node.key, limits, rule_id, false, .EmptyKey)?
+            check_str_limit(node.value, limits, rule_id, true, .EmptyEntry)?
+            if node.children.len() != 0u64 {
+                return .Err(PolicyError.new(.InvalidConditionShape, "leaf condition must not have children", rule_id))
+            }
+        },
+        .In => {
+            check_str_limit(node.key, limits, rule_id, false, .EmptyKey)?
+            if node.values.len() == 0u64 {
+                return .Err(PolicyError.new(.InvalidConditionShape, "In condition requires at least one value", rule_id))
+            }
+            if node.values.len() > limits.max_in_values {
+                return .Err(PolicyError.new(.TooManyValues, "In condition exceeds max_in_values", rule_id))
+            }
+            for vi in 0u64..node.values.len() {
+                check_str_limit(node.values[vi], limits, rule_id, true, .EmptyEntry)?
+            }
+            if node.children.len() != 0u64 {
+                return .Err(PolicyError.new(.InvalidConditionShape, "leaf condition must not have children", rule_id))
+            }
+        },
+        .CidrMatch => {
+            check_str_limit(node.key, limits, rule_id, false, .EmptyKey)?
+            check_str_limit(node.value, limits, rule_id, false, .MalformedCidr)?
+            match parse_cidr_v4(node.value) {
+                .Ok(_) => {},
+                .Err(e) => {
+                    return .Err(PolicyError.new(.MalformedCidr, e.message, rule_id))
+                },
+            }
+            if node.children.len() != 0u64 {
+                return .Err(PolicyError.new(.InvalidConditionShape, "leaf condition must not have children", rule_id))
+            }
+        },
+        .And => {
+            if node.children.len() == 0u64 {
+                return .Err(PolicyError.new(.InvalidConditionShape, "And condition requires at least one child", rule_id))
+            }
+            if node.children.len() > limits.max_list_items {
+                return .Err(PolicyError.new(.TooManyValues, "And condition exceeds max_list_items", rule_id))
+            }
+            for ci in 0u64..node.children.len() {
+                validate_cond_node(conds, node.children[ci], depth + 1u64, limits, rule_id, mut states)?
+            }
+        },
+        .Or => {
+            if node.children.len() == 0u64 {
+                return .Err(PolicyError.new(.InvalidConditionShape, "Or condition requires at least one child", rule_id))
+            }
+            if node.children.len() > limits.max_list_items {
+                return .Err(PolicyError.new(.TooManyValues, "Or condition exceeds max_list_items", rule_id))
+            }
+            for ci in 0u64..node.children.len() {
+                validate_cond_node(conds, node.children[ci], depth + 1u64, limits, rule_id, mut states)?
+            }
+        },
+        .Not => {
+            if node.children.len() != 1u64 {
+                return .Err(PolicyError.new(.InvalidConditionShape, "Not condition requires exactly one child", rule_id))
+            }
+            validate_cond_node(conds, node.children[0u64], depth + 1u64, limits, rule_id, mut states)?
+        },
+    }
+    states[iu] = STATE_DONE
+    .Ok(())
+}
+
+/// Validates a policy set against explicit `PolicyLimits`.
+pub fn validate_policy_with_limits(ps: PolicySet, limits: PolicyLimits) -> Result<(), PolicyError> {
+    check_str_limit(ps.id, limits, "", true, .EmptyEntry)?
+    if ps.rules.len() > limits.max_rules {
+        return .Err(PolicyError.new(.MaxRulesExceeded, "policy exceeds max_rules", ""))
+    }
+    if ps.conds.len() > limits.max_conditions {
+        return .Err(PolicyError.new(.MaxConditionsExceeded, "policy exceeds max_conditions", ""))
+    }
+    let seen_ids: Vec<str> = []
+    for ri in 0u64..ps.rules.len() {
+        let r = ps.rules[ri]
+        check_str_limit(r.id, limits, "", false, .EmptyRuleId)?
+        for si in 0u64..seen_ids.len() {
+            if str_eq(seen_ids[si], r.id) {
+                return .Err(PolicyError.new(.DuplicateRuleId, "duplicate rule id", r.id))
+            }
+        }
+        seen_ids.push(r.id.clone())
+        if r.subjects.len() > limits.max_list_items {
+            return .Err(PolicyError.new(.TooManyValues, "subjects list exceeds max_list_items", r.id))
+        }
+        for i in 0u64..r.subjects.len() {
+            check_str_limit(r.subjects[i], limits, r.id, false, .EmptyEntry)?
+        }
+        if r.roles.len() > limits.max_list_items {
+            return .Err(PolicyError.new(.TooManyValues, "roles list exceeds max_list_items", r.id))
+        }
+        for i in 0u64..r.roles.len() {
+            check_str_limit(r.roles[i], limits, r.id, false, .EmptyEntry)?
+        }
+        if r.actions.len() == 0u64 {
+            return .Err(PolicyError.new(.EmptyAction, "rule has no actions", r.id))
+        }
+        if r.actions.len() > limits.max_list_items {
+            return .Err(PolicyError.new(.TooManyValues, "actions list exceeds max_list_items", r.id))
+        }
+        for i in 0u64..r.actions.len() {
+            check_str_limit(r.actions[i], limits, r.id, false, .EmptyAction)?
+        }
+        if r.resources.len() == 0u64 {
+            return .Err(PolicyError.new(.EmptyResource, "rule has no resources", r.id))
+        }
+        if r.resources.len() > limits.max_list_items {
+            return .Err(PolicyError.new(.TooManyValues, "resources list exceeds max_list_items", r.id))
+        }
+        for i in 0u64..r.resources.len() {
+            check_str_limit(r.resources[i], limits, r.id, false, .EmptyResource)?
+        }
+        if r.cond_root != NONE_U32 {
+            let states: Vec<u8> = []
+            for _j in 0u64..ps.conds.len() {
+                states.push(STATE_UNVISITED)
+            }
+            validate_cond_node(ps.conds, r.cond_root, 1u64, limits, r.id, mut states)?
+        }
+    }
+    .Ok(())
+}
+
+/// Validates a policy set using `PolicyLimits.default()`.
+pub fn validate_policy(ps: PolicySet) -> Result<(), PolicyError> {
+    validate_policy_with_limits(ps, PolicyLimits.default())
+}
+
+// ---------------------------------------------------------------------------
+// Attribute lookup & condition evaluation
+// ---------------------------------------------------------------------------
+
+priv fn lookup_attr_list(attrs: Vec<Attr>, key: str) -> Option<str> {
+    for i in 0u64..attrs.len() {
+        if str_eq(attrs[i].key, key) {
+            return .Some(attrs[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn resolve_attr(req: Request, key: str) -> Option<str> {
+    if str_eq(key, "subject.id") {
+        return .Some(req.subject.id.clone())
+    }
+    if str_eq(key, "action") {
+        return .Some(req.action.clone())
+    }
+    if str_eq(key, "resource") {
+        return .Some(req.resource.clone())
+    }
+    if str_eq(key, "source_ip") || str_eq(key, "context.source_ip") {
+        if req.source_ip.len() > 0u64 {
+            return .Some(req.source_ip.clone())
+        }
+        return lookup_attr_list(req.context, key)
+    }
+    if str_starts_with(key, "subject.") {
+        return lookup_attr_list(req.subject.attrs, str_slice(key, 8u64, key.len()))
+    }
+    if str_starts_with(key, "context.") {
+        return lookup_attr_list(req.context, str_slice(key, 8u64, key.len()))
+    }
+    if str_starts_with(key, "env.") {
+        return lookup_attr_list(req.context, str_slice(key, 4u64, key.len()))
+    }
+    match lookup_attr_list(req.context, key) {
+        .Some(v) => .Some(v),
+        .None => lookup_attr_list(req.subject.attrs, key),
+    }
+}
+
+priv fn eval_cond(conds: Vec<CondNode>, idx: u32, req: Request, depth: u64, limits: PolicyLimits) -> bool {
+    if depth > limits.max_depth || idx.to_u64() >= conds.len() {
+        return false
+    }
+    let node = conds[idx.to_u64()]
+    match node.kind {
+        .Eq => match resolve_attr(req, node.key) {
+            .Some(v) => str_eq(v, node.value),
+            .None => false,
+        },
+        .Neq => match resolve_attr(req, node.key) {
+            .Some(v) => !str_eq(v, node.value),
+            .None => false,
+        },
+        .In => match resolve_attr(req, node.key) {
+            .Some(v) => {
+                for i in 0u64..node.values.len() {
+                    if str_eq(v, node.values[i]) {
+                        return true
+                    }
+                }
+                false
+            },
+            .None => false,
+        },
+        .Prefix => match resolve_attr(req, node.key) {
+            .Some(v) => str_starts_with(v, node.value),
+            .None => false,
+        },
+        .CidrMatch => match resolve_attr(req, node.key) {
+            .Some(v) => match cidr_v4_contains(node.value, v) {
+                .Ok(hit) => hit,
+                .Err(_) => false,
+            },
+            .None => false,
+        },
+        .And => {
+            for i in 0u64..node.children.len() {
+                if !eval_cond(conds, node.children[i], req, depth + 1u64, limits) {
+                    return false
+                }
+            }
+            node.children.len() > 0u64
+        },
+        .Or => {
+            for i in 0u64..node.children.len() {
+                if eval_cond(conds, node.children[i], req, depth + 1u64, limits) {
+                    return true
+                }
+            }
+            false
+        },
+        .Not => {
+            if node.children.len() != 1u64 {
+                return false
+            }
+            !eval_cond(conds, node.children[0u64], req, depth + 1u64, limits)
+        },
+    }
+}
+
+priv fn rule_matches(rule: Rule, conds: Vec<CondNode>, req: Request, limits: PolicyLimits) -> bool {
+    if rule.subjects.len() > 0u64 {
+        let subj_hit = for i in 0u64..rule.subjects.len() {
+            if str_eq(rule.subjects[i], "*") || str_eq(rule.subjects[i], req.subject.id) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !subj_hit {
+            return false
+        }
+    }
+    if rule.roles.len() > 0u64 {
+        let role_hit = for i in 0u64..rule.roles.len() {
+            let pat = rule.roles[i]
+            if str_eq(pat, "*") && req.subject.roles.len() > 0u64 {
+                break true
+            }
+            if req.subject.has_role(pat) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !role_hit {
+            return false
+        }
+    }
+    let act_hit = for i in 0u64..rule.actions.len() {
+        if match_action_pattern(rule.actions[i], req.action) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !act_hit {
+        return false
+    }
+    let res_hit = for i in 0u64..rule.resources.len() {
+        if match_resource_pattern(rule.resources[i], req.resource) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !res_hit {
+        return false
+    }
+    if rule.cond_root != NONE_U32 {
+        return eval_cond(conds, rule.cond_root, req, 1u64, limits)
+    }
+    true
+}
+
+/// Evaluates `req` against `ps` with explicit limits using default-deny and explicit-deny-wins semantics.
+pub fn evaluate_with_limits(ps: PolicySet, req: Request, limits: PolicyLimits) -> Result<DecisionTrace, PolicyError> {
+    validate_policy_with_limits(ps, limits)?
+    let order = sorted_rule_indices(ps.rules)
+    let matched_allow: Vec<str> = []
+    let matched_deny: Vec<str> = []
+    let evaluated = 0u64
+    for oi in 0u64..order.len() {
+        let r = ps.rules[order[oi]]
+        evaluated += 1u64
+        if rule_matches(r, ps.conds, req, limits) {
+            match r.effect {
+                .Allow => matched_allow.push(r.id.clone()),
+                .Deny => matched_deny.push(r.id.clone()),
+            }
+        }
+    }
+    let matched_count = matched_allow.len() + matched_deny.len()
+    if matched_deny.len() > 0u64 {
+        let win = matched_deny[0u64].clone()
+        return .Ok(DecisionTrace {
+            allowed: false,
+            effect: .Deny,
+            matched_allow: matched_allow,
+            matched_deny: matched_deny,
+            winning_rule_id: win.clone(),
+            reason: str_concat2("explicit deny by rule ", win),
+            evaluated_count: evaluated,
+            matched_count: matched_count,
+        })
+    }
+    if matched_allow.len() > 0u64 {
+        let win = matched_allow[0u64].clone()
+        return .Ok(DecisionTrace {
+            allowed: true,
+            effect: .Allow,
+            matched_allow: matched_allow,
+            matched_deny: matched_deny,
+            winning_rule_id: win.clone(),
+            reason: str_concat2("allowed by rule ", win),
+            evaluated_count: evaluated,
+            matched_count: matched_count,
+        })
+    }
+    .Ok(DecisionTrace {
+        allowed: false,
+        effect: .Deny,
+        matched_allow: matched_allow,
+        matched_deny: matched_deny,
+        winning_rule_id: "",
+        reason: "default deny: no matching rule",
+        evaluated_count: evaluated,
+        matched_count: 0u64,
+    })
+}
+
+/// Evaluates `req` against `ps` using `PolicyLimits.default()`.
+pub fn evaluate(ps: PolicySet, req: Request) -> Result<DecisionTrace, PolicyError> {
+    evaluate_with_limits(ps, req, PolicyLimits.default())
+}
+
+// ---------------------------------------------------------------------------
+// Canonical compact binary codec (BMPE v1) with CRC32C tamper check
+// ---------------------------------------------------------------------------
+
+priv fn encode_str(mut out: std.bytes.Bytes, s: str) {
+    write_u32_le(mut out, s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn encode_sorted_str_vec(mut out: std.bytes.Bytes, xs: Vec<str>) {
+    let copy = clone_str_vec(xs)
+    sort_str_vec(mut copy)
+    write_u32_le(mut out, copy.len().to_u32())
+    for i in 0u64..copy.len() {
+        encode_str(mut out, copy[i])
+    }
+}
+
+priv fn encode_cond_canon(mut out: std.bytes.Bytes, conds: Vec<CondNode>, idx: u32, depth: u64, limits: PolicyLimits) -> Result<(), PolicyError> {
+    if depth > limits.max_depth {
+        return .Err(PolicyError.new(.MaxDepthExceeded, "condition nesting exceeds max_depth", ""))
+    }
+    let node = conds[idx.to_u64()]
+    out.push_byte(cond_kind_tag(node.kind))
+    match node.kind {
+        .Eq => {
+            encode_str(mut out, node.key)
+            encode_str(mut out, node.value)
+        },
+        .Neq => {
+            encode_str(mut out, node.key)
+            encode_str(mut out, node.value)
+        },
+        .Prefix => {
+            encode_str(mut out, node.key)
+            encode_str(mut out, node.value)
+        },
+        .CidrMatch => {
+            encode_str(mut out, node.key)
+            encode_str(mut out, node.value)
+        },
+        .In => {
+            encode_str(mut out, node.key)
+            encode_sorted_str_vec(mut out, node.values)
+        },
+        .And => {
+            write_u32_le(mut out, node.children.len().to_u32())
+            for i in 0u64..node.children.len() {
+                encode_cond_canon(mut out, conds, node.children[i], depth + 1u64, limits)?
+            }
+        },
+        .Or => {
+            write_u32_le(mut out, node.children.len().to_u32())
+            for i in 0u64..node.children.len() {
+                encode_cond_canon(mut out, conds, node.children[i], depth + 1u64, limits)?
+            }
+        },
+        .Not => {
+            encode_cond_canon(mut out, conds, node.children[0u64], depth + 1u64, limits)?
+        },
+    }
+    .Ok(())
+}
+
+/// Encodes a validated `PolicySet` into canonical BMPE v1 binary format protected by CRC32C.
+pub fn encode_policy_with_limits(ps: PolicySet, limits: PolicyLimits) -> Result<std.bytes.Bytes, PolicyError> {
+    validate_policy_with_limits(ps, limits)?
+    let out = std.bytes.Bytes.new()
+    out.push_byte(MAGIC_0)
+    out.push_byte(MAGIC_1)
+    out.push_byte(MAGIC_2)
+    out.push_byte(MAGIC_3)
+    write_u16_le(mut out, FRAME_VERSION)
+    write_u16_le(mut out, 0u16)
+    encode_str(mut out, ps.id)
+    write_u32_le(mut out, ps.version)
+    let order = sorted_rule_indices(ps.rules)
+    write_u32_le(mut out, order.len().to_u32())
+    for oi in 0u64..order.len() {
+        let r = ps.rules[order[oi]]
+        encode_str(mut out, r.id)
+        let eff_b = match r.effect { .Allow => 1u8, .Deny => 0u8 }
+        out.push_byte(eff_b)
+        encode_sorted_str_vec(mut out, r.subjects)
+        encode_sorted_str_vec(mut out, r.roles)
+        encode_sorted_str_vec(mut out, r.actions)
+        encode_sorted_str_vec(mut out, r.resources)
+        if r.cond_root == NONE_U32 {
+            out.push_byte(0u8)
+        } else {
+            out.push_byte(1u8)
+            encode_cond_canon(mut out, ps.conds, r.cond_root, 1u64, limits)?
+        }
+        if out.len() + TRAILER_LEN > limits.max_frame_bytes {
+            return .Err(PolicyError.new(.FrameTooLarge, "encoded policy exceeds max_frame_bytes", r.id))
+        }
+    }
+    let sum = crc32c(out)
+    write_u32_le(mut out, sum)
+    if out.len() > limits.max_frame_bytes {
+        return .Err(PolicyError.new(.FrameTooLarge, "encoded policy exceeds max_frame_bytes", ""))
+    }
+    .Ok(out)
+}
+
+/// Encodes a validated `PolicySet` into canonical BMPE v1 binary format using default limits.
+pub fn encode_policy(ps: PolicySet) -> Result<std.bytes.Bytes, PolicyError> {
+    encode_policy_with_limits(ps, PolicyLimits.default())
+}
+
+/// Verifies BMPE header, version, size bounds, and trailing CRC32C, returning the checksum.
+pub fn verify_policy_frame_with_limits(bytes: std.bytes.Bytes, limits: PolicyLimits) -> Result<u32, PolicyError> {
+    let n = bytes.len()
+    if n < HEADER_LEN + TRAILER_LEN {
+        return .Err(PolicyError.new(.InvalidFrame, "frame shorter than header and trailer", ""))
+    }
+    if n > limits.max_frame_bytes {
+        return .Err(PolicyError.new(.FrameTooLarge, "frame exceeds max_frame_bytes", ""))
+    }
+    if bytes.byte(0u64) != MAGIC_0
+        || bytes.byte(1u64) != MAGIC_1
+        || bytes.byte(2u64) != MAGIC_2
+        || bytes.byte(3u64) != MAGIC_3 {
+        return .Err(PolicyError.new(.InvalidFrame, "bad BMPE magic bytes", ""))
+    }
+    let ver = read_u16_le(bytes, 4u64)
+    if ver != FRAME_VERSION {
+        return .Err(PolicyError.new(.UnsupportedVersion, "unsupported BMPE version", ""))
+    }
+    let flags = read_u16_le(bytes, 6u64)
+    if flags != 0u16 {
+        return .Err(PolicyError.new(.InvalidFrame, "unexpected BMPE header flags", ""))
+    }
+    let payload_end = n - TRAILER_LEN
+    let expected = read_u32_le(bytes, payload_end)
+    let actual = crc32c_slice(bytes, 0u64, payload_end)
+    if expected != actual {
+        return .Err(PolicyError.new(.ChecksumMismatch, "BMPE CRC32C checksum mismatch", ""))
+    }
+    .Ok(actual)
+}
+
+/// Verifies a BMPE v1 frame using `PolicyLimits.default()`.
+pub fn verify_policy_frame(bytes: std.bytes.Bytes) -> Result<u32, PolicyError> {
+    verify_policy_frame_with_limits(bytes, PolicyLimits.default())
+}
+
+priv struct Cursor {
+    bytes: std.bytes.Bytes,
+    pos: u64,
+    end: u64,
+}
+
+priv fn cursor_read_u8(mut c: Cursor) -> Result<u8, PolicyError> {
+    if c.pos >= c.end {
+        return .Err(PolicyError.new(.InvalidFrame, "truncated frame", ""))
+    }
+    let b = c.bytes.byte(c.pos)
+    c.pos += 1u64
+    .Ok(b)
+}
+
+priv fn cursor_read_u32(mut c: Cursor) -> Result<u32, PolicyError> {
+    if c.pos + 4u64 > c.end {
+        return .Err(PolicyError.new(.InvalidFrame, "truncated u32 in frame", ""))
+    }
+    let v = read_u32_le(c.bytes, c.pos)
+    c.pos += 4u64
+    .Ok(v)
+}
+
+priv fn cursor_read_str(mut c: Cursor, max_len: u64) -> Result<str, PolicyError> {
+    let n = cursor_read_u32(mut c)?.to_u64()
+    if n > max_len {
+        return .Err(PolicyError.new(.StringTooLong, "frame string exceeds max_string_bytes", ""))
+    }
+    if c.pos + n > c.end {
+        return .Err(PolicyError.new(.InvalidFrame, "truncated string in frame", ""))
+    }
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for _i in 0u64..n {
+        buf.push_byte(c.bytes.byte(c.pos))
+        c.pos += 1u64
+    }
+    try {
+        .Ok(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(PolicyError.new(.InvalidFrame, "invalid UTF-8 string in frame", ""))
+    }
+}
+
+priv fn cursor_read_str_vec(mut c: Cursor, max_items: u64, max_len: u64) -> Result<Vec<str>, PolicyError> {
+    let count = cursor_read_u32(mut c)?.to_u64()
+    if count > max_items {
+        return .Err(PolicyError.new(.TooManyValues, "frame list exceeds limit", ""))
+    }
+    let out: Vec<str> = []
+    for _i in 0u64..count {
+        out.push(cursor_read_str(mut c, max_len)?)
+    }
+    .Ok(out)
+}
+
+priv fn decode_cond_canon(
+    mut c: Cursor,
+    mut ps: PolicySet,
+    depth: u64,
+    limits: PolicyLimits,
+) -> Result<u32, PolicyError> {
+    if depth > limits.max_depth {
+        return .Err(PolicyError.new(.MaxDepthExceeded, "decoded condition exceeds max_depth", ""))
+    }
+    if ps.conds.len() >= limits.max_conditions {
+        return .Err(PolicyError.new(.MaxConditionsExceeded, "decoded policy exceeds max_conditions", ""))
+    }
+    let tag = cursor_read_u8(mut c)?
+    let kind = tag_to_cond_kind(tag)?
+    let node = match kind {
+        .Eq => {
+            let k = cursor_read_str(mut c, limits.max_string_bytes)?
+            let v = cursor_read_str(mut c, limits.max_string_bytes)?
+            cond_eq(k, v)
+        },
+        .Neq => {
+            let k = cursor_read_str(mut c, limits.max_string_bytes)?
+            let v = cursor_read_str(mut c, limits.max_string_bytes)?
+            cond_neq(k, v)
+        },
+        .Prefix => {
+            let k = cursor_read_str(mut c, limits.max_string_bytes)?
+            let v = cursor_read_str(mut c, limits.max_string_bytes)?
+            cond_prefix(k, v)
+        },
+        .CidrMatch => {
+            let k = cursor_read_str(mut c, limits.max_string_bytes)?
+            let v = cursor_read_str(mut c, limits.max_string_bytes)?
+            cond_cidr(k, v)
+        },
+        .In => {
+            let k = cursor_read_str(mut c, limits.max_string_bytes)?
+            let vs = cursor_read_str_vec(mut c, limits.max_in_values, limits.max_string_bytes)?
+            cond_in(k, vs)
+        },
+        .And => {
+            let cnt = cursor_read_u32(mut c)?.to_u64()
+            if cnt == 0u64 || cnt > limits.max_list_items {
+                return .Err(PolicyError.new(.InvalidConditionShape, "invalid And child count in frame", ""))
+            }
+            let ch: Vec<u32> = []
+            for _i in 0u64..cnt {
+                ch.push(decode_cond_canon(mut c, mut ps, depth + 1u64, limits)?)
+            }
+            cond_and(ch)
+        },
+        .Or => {
+            let cnt = cursor_read_u32(mut c)?.to_u64()
+            if cnt == 0u64 || cnt > limits.max_list_items {
+                return .Err(PolicyError.new(.InvalidConditionShape, "invalid Or child count in frame", ""))
+            }
+            let ch: Vec<u32> = []
+            for _i in 0u64..cnt {
+                ch.push(decode_cond_canon(mut c, mut ps, depth + 1u64, limits)?)
+            }
+            cond_or(ch)
+        },
+        .Not => {
+            let child = decode_cond_canon(mut c, mut ps, depth + 1u64, limits)?
+            cond_not(child)
+        },
+    }
+    .Ok(ps.add_cond(node))
+}
+
+/// Decodes and validates a BMPE v1 binary frame with explicit safety limits.
+pub fn decode_policy_with_limits(bytes: std.bytes.Bytes, limits: PolicyLimits) -> Result<PolicySet, PolicyError> {
+    let _sum = verify_policy_frame_with_limits(bytes, limits)?
+    let cur = Cursor { bytes: bytes.clone(), pos: HEADER_LEN, end: bytes.len() - TRAILER_LEN }
+    let id = cursor_read_str(mut cur, limits.max_string_bytes)?
+    let ver = cursor_read_u32(mut cur)?
+    let ps = PolicySet.new(id, ver)
+    let rule_count = cursor_read_u32(mut cur)?.to_u64()
+    if rule_count > limits.max_rules {
+        return .Err(PolicyError.new(.MaxRulesExceeded, "decoded policy exceeds max_rules", ""))
+    }
+    for _ri in 0u64..rule_count {
+        let rid = cursor_read_str(mut cur, limits.max_string_bytes)?
+        let eff_b = cursor_read_u8(mut cur)?
+        let effect = if eff_b == 1u8 {
+            Effect.Allow
+        } else if eff_b == 0u8 {
+            Effect.Deny
+        } else {
+            return .Err(PolicyError.new(.InvalidFrame, "invalid rule effect byte", rid))
+        }
+        let subjects = cursor_read_str_vec(mut cur, limits.max_list_items, limits.max_string_bytes)?
+        let roles = cursor_read_str_vec(mut cur, limits.max_list_items, limits.max_string_bytes)?
+        let actions = cursor_read_str_vec(mut cur, limits.max_list_items, limits.max_string_bytes)?
+        let resources = cursor_read_str_vec(mut cur, limits.max_list_items, limits.max_string_bytes)?
+        let has_cond = cursor_read_u8(mut cur)?
+        let cond_root = if has_cond == 0u8 {
+            NONE_U32
+        } else if has_cond == 1u8 {
+            decode_cond_canon(mut cur, mut ps, 1u64, limits)?
+        } else {
+            return .Err(PolicyError.new(.InvalidFrame, "invalid condition presence byte", rid))
+        }
+        ps.push_rule(Rule {
+            id: rid,
+            effect: effect,
+            subjects: subjects,
+            roles: roles,
+            actions: actions,
+            resources: resources,
+            cond_root: cond_root,
+        })
+    }
+    if cur.pos != cur.end {
+        return .Err(PolicyError.new(.InvalidFrame, "trailing bytes in BMPE payload", ""))
+    }
+    validate_policy_with_limits(ps, limits)?
+    .Ok(ps)
+}
+
+/// Decodes and validates a BMPE v1 binary frame using `PolicyLimits.default()`.
+pub fn decode_policy(bytes: std.bytes.Bytes) -> Result<PolicySet, PolicyError> {
+    decode_policy_with_limits(bytes, PolicyLimits.default())
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic JSON snapshots
+// ---------------------------------------------------------------------------
+
+priv fn format_trace_json(trace: DecisionTrace) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"allowed\":")
+    out.push_str(if trace.allowed { "true" } else { "false" })
+    out.push_str(",\"effect\":")
+    out.push_str(match trace.effect { .Allow => "\"allow\"", .Deny => "\"deny\"" })
+    out.push_str(",\"winning_rule_id\":")
+    push_json_escaped(mut out, trace.winning_rule_id)
+    out.push_str(",\"reason\":")
+    push_json_escaped(mut out, trace.reason)
+    out.push_str(",\"matched_allow\":")
+    push_json_str_array(mut out, trace.matched_allow)
+    out.push_str(",\"matched_deny\":")
+    push_json_str_array(mut out, trace.matched_deny)
+    out.push_str(",\"evaluated_count\":")
+    out.push_u64(trace.evaluated_count)
+    out.push_str(",\"matched_count\":")
+    out.push_u64(trace.matched_count)
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}
+
+/// Formats a `DecisionTrace` as deterministic canonical JSON.
+pub fn snapshot_json(trace: DecisionTrace) -> str {
+    format_trace_json(trace)
+}
+
+/// Method alias formatting a `DecisionTrace` as deterministic canonical JSON.
+pub fn DecisionTrace.snapshot_json(trace: DecisionTrace) -> str {
+    format_trace_json(trace)
+}
+
+/// Formats a summary of a `PolicySet` (id, version, rule count, condition count, canonical CRC32C) as JSON.
+pub fn policy_snapshot_json(ps: PolicySet) -> Result<str, PolicyError> {
+    let frame = encode_policy(ps)?
+    let crc = crc32c_slice(frame, 0u64, frame.len() - TRAILER_LEN)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    push_json_escaped(mut out, ps.id)
+    out.push_str(",\"version\":")
+    out.push_u64(ps.version.to_u64())
+    out.push_str(",\"rules\":")
+    out.push_u64(ps.rules.len())
+    out.push_str(",\"conditions\":")
+    out.push_u64(ps.conds.len())
+    out.push_str(",\"frame_bytes\":")
+    out.push_u64(frame.len())
+    out.push_str(",\"crc32c\":")
+    out.push_u64(crc.to_u64())
+    out.push_byte(125u8)
+    .Ok(bytes_to_str_lossy(out))
+}
