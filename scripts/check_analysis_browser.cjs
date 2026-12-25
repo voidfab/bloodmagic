@@ -47,9 +47,16 @@ async function run(browser){
   };
   const layout=async(width,height)=>{
     await p.setViewportSize({width,height});await frame();
-    const items=await p.evaluate(()=>["#fac-dialog","#fac-analysis",".an-panel",".an-bar",".an-rail",".an-read"]
+    const items=await p.evaluate(()=>["#fac-dialog","#fac-analysis",".an-panel",".an-bar",".an-rail",".an-footer",".an-read"]
       .map(id=>{const e=document.querySelector(id);return [id,e.clientWidth,e.scrollWidth];}));
     for(const [id,w,actual] of items)assert.ok(w>0&&actual<=w+2,id+" overflows "+width+" ("+w+" → "+actual+")");
+    if(width>900){
+      const hidden=await p.locator(".an-footer button,.an-footer select").evaluateAll(els=>els.filter(el=>{
+        const b=el.getBoundingClientRect();
+        return b.bottom>innerHeight||b.top<0||!el.contains(document.elementFromPoint(b.x+b.width/2,b.y+b.height/2));
+      }).map(el=>el.id));
+      assert.deepEqual(hidden,[],"Hidden analysis actions at "+width+" × "+height);
+    }
   };
   const first=await opening("");
   assert.equal(first.region,"Parcel 17");
@@ -160,6 +167,15 @@ async function run(browser){
   await fac("win-analyze").click();
   const device=await ready();
   assert.equal(device.tag,"CAM-202");assert.equal(device.tool,"viewshed");
+  await layout(1366,768);
+  const settings=ctl("settings");
+  await settings.evaluate(el=>el.scrollTop=el.scrollHeight);
+  assert.ok(await settings.evaluate(el=>el.scrollTop>0));
+  await layout(1366,768);
+  await tool("clearance");
+  assert.equal(await settings.evaluate(el=>el.scrollTop),0);
+  await layout(1440,900);
+  await layout(1600,1000);
   await click("return");await win();
   const after=(await facility()).survey.window;
   assert.equal(after.tag,spot.tag);near(after.width,spot.width);

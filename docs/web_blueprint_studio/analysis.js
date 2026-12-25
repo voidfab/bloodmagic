@@ -191,12 +191,13 @@ export class TerrainAnalysis{
     if(this.options.fromWindow){
       const back=document.createElement("button");
       back.textContent="Back to survey window";back.id="fac-an-return";
+      back.prepend(icon("back"));
       back.onclick=()=>{
         const dialog=this.host.$("dialog");
         const {level,device}=this.options;
         dialog.addEventListener("close",()=>this.survey.openWindow({resume:{level,device}}),{once:true});dialog.close();
       };
-      $("source").parentElement.append(back);
+      $("footer").prepend(back);
     }
   }
   async compare(){
@@ -265,6 +266,7 @@ export class TerrainAnalysis{
     const next=this.positions[tool]??d;
     Object.assign(s,{tool,a:next.a,b:next.b,region:next.region,level:next.level,building:next.building,
       focus:next.focus,device:next.device,cone:next.cone});
+    this.$("settings").scrollTop=0;
     this.controls();this.run();
   }
   region(index){

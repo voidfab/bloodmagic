@@ -39,7 +39,7 @@ export const shell=()=>`<div id="fac-analysis">
         <canvas id="fac-an-profile" tabindex="0" aria-label="Elevation against horizontal distance. Use left and right arrows to inspect the section."></canvas>
       </div>
     </div>
-    <div class="an-rail">
+    <div class="an-rail" id="fac-an-settings" role="region" aria-label="Measurements and settings" tabindex="0">
       <div class="an-spread"><h2 id="fac-an-caption"></h2><span id="fac-an-badge"></span></div>
       <div id="fac-an-results" aria-live="polite"></div>
       <div id="fac-an-problem" role="alert" hidden></div>
@@ -96,7 +96,9 @@ export const shell=()=>`<div id="fac-analysis">
         <p id="fac-an-source"></p><p id="fac-an-compare" hidden></p>
         <p id="fac-an-ref"></p><p id="fac-an-missing" hidden>Hatching marks missing measurements.</p>
       </div>
-      <div class="an-row an-export"><select id="fac-an-format" aria-label="Analysis export">
+    </div>
+    <div class="an-footer" id="fac-an-footer">
+      <div class="an-row"><select id="fac-an-format" aria-label="Analysis export">
         <option value="png">4K analysis sheet</option>
         <option value="json">Measurements · JSON</option>
         <option value="profile">Section · CSV</option>
