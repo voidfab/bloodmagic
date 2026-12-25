@@ -1330,6 +1330,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.76 ms Metal",
     code: `// web_physics_sim — zero-import Orbit J2 + 2D FDTD + SPICE MNA + Thermal FEM
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "formal_verify",
+    cmdId: 64,
+    name: "Formal Verify Studio",
+    tag: "CDCL-SAT / DATALOG / EXACT-Q-SMT / WASM-VM",
+    primitive: "bm_sat_cdcl + bm_datalog_fixpoint + bm_smt_simplex + bm_wasm_validate",
+    gpuMs: "0.60 ms",
+    wgslLines: "CDCL 2WL+RUP SAT + Stratified Datalog + Exact Rational Simplex/Farkas + WASM 1.0 Fuel VM",
+    href: "./web_formal_verify/",
+    tagline: "Formal verification & symbolic compute: CDCL SAT w/ RUP refutation proofs, stratified Datalog provenance, exact-rational Simplex/Diff-Logic & zero-import WASM 1.0 validator + fuel VM.",
+    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.60 ms Metal",
+    code: `// web_formal_verify — zero-import CDCL SAT + Datalog + Exact-Q SMT + WASM Fuel VM
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

@@ -143,7 +143,10 @@ const StudioAvailability = (() => {
     bm_ssh_wire: ["web_crypto_wire", 3, "OpenSSH SSHSIG & cert-v01"],
     bm_fdtd_wave: ["web_physics_sim", 1, "2D Yee FDTD Maxwell waves"],
     bm_spice_mna: ["web_physics_sim", 2, "SPICE MNA Bode & diode tran"],
-    bm_thermal_fem: ["web_physics_sim", 3, "2D Triangular Thermal FEM"]
+    bm_thermal_fem: ["web_physics_sim", 3, "2D Triangular Thermal FEM"],
+    bm_datalog_fixpoint: ["web_formal_verify", 1, "Stratified Datalog & provenance"],
+    bm_smt_simplex: ["web_formal_verify", 2, "Exact-Q Simplex & Diff-Logic"],
+    bm_wasm_validate: ["web_formal_verify", 3, "WASM 1.0 Validator & Fuel VM"]
   };
 
   // Only describe a platform requirement when the example really needs it.

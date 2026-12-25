@@ -96,6 +96,7 @@ Open the [Playground](https://voidfab.github.io/bloodmagic/) or run `python3 -m 
 | **Flight Control Studio** | `docs/web_flight_control/` | `bm_ekf_fusion` + `bm_lqr_dare` + `bm_mavlink_wire` + `bm_motion_traj` | `31.2 KB` | 250+ Primitives Milestone (`253/71`): Mahony AHRS + 9-state Joseph EKF w/ Mahalanobis GPS spoof gate, SDA DARE/LQR/LQG stabilization, MAVLink v2 (`framing_only:true`, redacted), 6-word Dubins + 7-seg S-curve (`0.75 ms` native Metal) |
 | **Crypto Wire Studio** | `docs/web_crypto_wire/` | `bm_asn1_x509` + `bm_cbor_cose` + `bm_aead_hkdf` + `bm_ssh_wire` | `31.3 KB` | Strict ASN.1 DER/X.509v3 (`framing_only:true`, redacted), RFC 8949 CDE CBOR & COSE_Sign1/Mac0, RFC 8439 ChaCha20-Poly1305 + HKDF-SHA256 (`secrets_redacted:true`), OpenSSH `SSHSIG` & `cert-v01` (`0.76 ms` native Metal) |
 | **Physics Sim Studio** | `docs/web_physics_sim/` | `bm_orbit_sgp4` + `bm_fdtd_wave` + `bm_spice_mna` + `bm_thermal_fem` | `30.2 KB` | NORAD TLE RK4+J2 ground-track & pass radar (redacted observer), 2D Yee FDTD Maxwell double-slit & dielectric waves, SPICE MNA AC Bode + Shockley diode transient, 2D Triangular P1 Thermal FEM (`0.76 ms` native Metal) |
+| **Formal Verify Studio** | `docs/web_formal_verify/` | `bm_sat_cdcl` + `bm_datalog_fixpoint` + `bm_smt_simplex` + `bm_wasm_validate` | `30.7 KB` | CDCL SAT 8-Queens/Petersen/PHP(5,4) w/ RUP proofs, stratified Datalog semi-naive fixpoint & provenance, exact-rational Simplex/Diff-Logic w/ Farkas UNSAT, zero-import WASM 1.0 validator + fuel VM (`0.60 ms` native Metal) |
 
 ## Repository Layout
 
