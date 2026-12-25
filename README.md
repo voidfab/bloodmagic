@@ -98,6 +98,7 @@ Open the [Playground](https://voidfab.github.io/bloodmagic/) or run `python3 -m 
 | **Physics Sim Studio** | `docs/web_physics_sim/` | `bm_orbit_sgp4` + `bm_fdtd_wave` + `bm_spice_mna` + `bm_thermal_fem` | `30.2 KB` | NORAD TLE RK4+J2 ground-track & pass radar (redacted observer), 2D Yee FDTD Maxwell double-slit & dielectric waves, SPICE MNA AC Bode + Shockley diode transient, 2D Triangular P1 Thermal FEM (`0.76 ms` native Metal) |
 | **Formal Verify Studio** | `docs/web_formal_verify/` | `bm_sat_cdcl` + `bm_datalog_fixpoint` + `bm_smt_simplex` + `bm_wasm_validate` | `30.7 KB` | CDCL SAT 8-Queens/Petersen/PHP(5,4) w/ RUP proofs, stratified Datalog semi-naive fixpoint & provenance, exact-rational Simplex/Diff-Logic w/ Farkas UNSAT, zero-import WASM 1.0 validator + fuel VM (`0.60 ms` native Metal) |
 | **Genomics Bio Studio** | `docs/web_genomics_bio/` | `bm_seq_align` + `bm_phylo_tree` + `bm_rna_fold` + `bm_protein_chem` | `32.0 KB` | Studio #75 Milestone: Gotoh affine SW/NW + BLOSUM62 & FM-Index BWT, JC69/K2P NJ & UPGMA phylogeny w/ RF distance, Zuker MFE + McCaskill BPP RNA arcs/mountain, 6-frame ORFs + Kyte-Doolittle TM + Henderson-Hasselbalch pI (`0.77 ms` native Metal) |
+| **Mech Aero Studio** | `docs/web_mech_aero/` | `bm_truss_fea` + `bm_airfoil_panel` + `bm_lbm_cfd` + `bm_gjk_epa` | `32.0 KB` | 300+ API Packages Milestone (`302` pkgs): 2D Pratt/Warren/Cantilever FEA w/ Euler buckling, NACA 4-digit Hess-Smith panel Cp & RK2 streamlines, D2Q9 LBM CFD Karman wake & lid cavity, 2D/3D GJK/EPA/TOI (`1.22 ms` native Metal) |
 
 ## Repository Layout
 

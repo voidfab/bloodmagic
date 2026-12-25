@@ -149,7 +149,10 @@ const StudioAvailability = (() => {
     bm_wasm_validate: ["web_formal_verify", 3, "WASM 1.0 Validator & Fuel VM"],
     bm_phylo_tree: ["web_genomics_bio", 1, "JC69/K2P NJ & UPGMA Phylogeny"],
     bm_rna_fold: ["web_genomics_bio", 2, "Zuker MFE & McCaskill RNA Fold"],
-    bm_protein_chem: ["web_genomics_bio", 3, "ORF, pI Titration & TM Helices"]
+    bm_protein_chem: ["web_genomics_bio", 3, "ORF, pI Titration & TM Helices"],
+    bm_airfoil_panel: ["web_mech_aero", 1, "NACA 4-Digit & Hess-Smith Cp"],
+    bm_lbm_cfd: ["web_mech_aero", 2, "2D D2Q9 LBM CFD Vorticity"],
+    bm_gjk_epa: ["web_mech_aero", 3, "2D/3D GJK Distance, EPA & TOI"]
   };
 
   // Only describe a platform requirement when the example really needs it.

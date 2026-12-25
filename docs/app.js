@@ -1358,6 +1358,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.77 ms Metal",
     code: `// web_genomics_bio — zero-import Align/FM + Phylo NJ + RNA Zuker + Protein Chem
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "mech_aero",
+    cmdId: 66,
+    name: "Mech Aero Studio",
+    tag: "TRUSS-FEA / NACA-PANEL / D2Q9-LBM / GJK-EPA-TOI",
+    primitive: "bm_truss_fea + bm_airfoil_panel + bm_lbm_cfd + bm_gjk_epa",
+    gpuMs: "1.22 ms",
+    wgslLines: "Pratt/Warren/Cantilever FEA + Hess-Smith NACA Streamlines + D2Q9 CFD + 2D/3D GJK-EPA",
+    href: "./web_mech_aero/",
+    tagline: "300+ API Packages Milestone — Engineering & continuum mechanics: direct-stiffness truss/beam FEA, Hess-Smith NACA airfoil panel Cp/streamlines, D2Q9 LBM CFD vorticity & 2D/3D GJK/EPA/TOI.",
+    guarantees: "caps: [] · 0 WASM imports · 20 exports · 1.22 ms Metal",
+    code: `// web_mech_aero — zero-import Truss FEA + NACA Panel + D2Q9 LBM CFD + GJK/EPA
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
