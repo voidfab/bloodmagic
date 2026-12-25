@@ -1316,6 +1316,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.76 ms Metal",
     code: `// web_crypto_wire — zero-import DER/X.509 + CBOR/COSE + ChaCha20-Poly1305/HKDF + SSHSIG
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "physics_sim",
+    cmdId: 63,
+    name: "Physics Sim Studio",
+    tag: "ORBIT-J2 / 2D-FDTD / SPICE-MNA / THERMAL-FEM",
+    primitive: "bm_orbit_sgp4 + bm_fdtd_wave + bm_spice_mna + bm_thermal_fem",
+    gpuMs: "0.76 ms",
+    wgslLines: "RK4+J2 TLE Orbits + 2D Yee FDTD Double-Slit + SPICE Bode/Diode + 2D P1 Thermal FEM",
+    href: "./web_physics_sim/",
+    tagline: "Scientific physics & PDE engine: NORAD TLE RK4+J2 orbital ground-track & pass radar (redacted observer), 2D Yee FDTD Maxwell waves, SPICE MNA Bode/rectifier & 2D Triangular Thermal FEM.",
+    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.76 ms Metal",
+    code: `// web_physics_sim — zero-import Orbit J2 + 2D FDTD + SPICE MNA + Thermal FEM
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

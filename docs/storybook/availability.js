@@ -140,7 +140,10 @@ const StudioAvailability = (() => {
     bm_motion_traj: ["web_flight_control", 3, "Dubins & 7-seg S-curve traj"],
     bm_cbor_cose: ["web_crypto_wire", 1, "RFC 8949 CDE CBOR & COSE"],
     bm_aead_hkdf: ["web_crypto_wire", 2, "RFC 8439 ChaCha20-Poly1305 & HKDF"],
-    bm_ssh_wire: ["web_crypto_wire", 3, "OpenSSH SSHSIG & cert-v01"]
+    bm_ssh_wire: ["web_crypto_wire", 3, "OpenSSH SSHSIG & cert-v01"],
+    bm_fdtd_wave: ["web_physics_sim", 1, "2D Yee FDTD Maxwell waves"],
+    bm_spice_mna: ["web_physics_sim", 2, "SPICE MNA Bode & diode tran"],
+    bm_thermal_fem: ["web_physics_sim", 3, "2D Triangular Thermal FEM"]
   };
 
   // Only describe a platform requirement when the example really needs it.
