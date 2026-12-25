@@ -167,7 +167,10 @@ const StudioAvailability = (() => {
     bm_glyphfit_sticky: ["web_glyphfit", 3, "Temporal Stickiness Anti-Flicker (9 B/cell)"],
     bm_attn_kv: ["web_edge_ml", 1, "RoPE (Std/NTK/YaRN), GQA & SlidingWindow KV-Cache"],
     bm_mel_vad: ["web_edge_ml", 2, "Streaming 80-Bin Log-Mel, MFCC & Endpointing VAD"],
-    bm_lora_adapt: ["web_edge_ml", 3, "LoRA Bank, Temperature Calibration & PR Floors"]
+    bm_lora_adapt: ["web_edge_ml", 3, "LoRA Bank, Temperature Calibration & PR Floors"],
+    bm_delaunay_voronoi: ["web_cad_geom", 1, "Exact Delaunay/CDT, Clipped Voronoi & Lloyd CVT"],
+    bm_csg_bsp: ["web_cad_geom", 2, "3D BSP CSG Booleans & SAH BVH Raycasting"],
+    bm_nurbs_cad: ["web_cad_geom", 3, "Rational NURBS Curves, Boehm Knots & Surfaces"]
   };
 
   // Only describe a platform requirement when the example really needs it.

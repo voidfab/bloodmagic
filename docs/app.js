@@ -1438,10 +1438,24 @@ set_mode(0); set_charset(2); set_sticky_tol(0.05); step_studio(0.016);`
     gpuMs: "0.60 ms",
     wgslLines: "Q8_0/Q4_0/Q4_K + RoPE/GQA KV-Cache + 80-bin Log-Mel/VAD + LoRA/TempScale PR-Floors",
     href: "./web_edge_ml/",
-    tagline: "20,000+ API Links Milestone: Zero-alloc on-device neural inference workbench — Q8_0/Q4_0/Q4_K quantization & RMSNorm/SwiGLU, Standard/NTK/YaRN RoPE + 8:2 GQA SlidingWindow KV-cache, 63.2 KiB 80-bin Log-Mel/MFCC/VAD, and multi-rank LoRA + Temperature Scaling ECE & Recall@PrecisionFloor.",
+    tagline: "Zero-alloc on-device neural inference workbench — Q8_0/Q4_0/Q4_K quantization & RMSNorm/SwiGLU, Standard/NTK/YaRN RoPE + 8:2 GQA SlidingWindow KV-cache, 63.2 KiB 80-bin Log-Mel/MFCC/VAD, and multi-rank LoRA + Temperature Scaling ECE & Recall@PrecisionFloor.",
     guarantees: "caps: [] · 0 WASM imports · 31 exports · 0.60 ms Metal",
     code: `// web_edge_ml — zero-import Quant + RoPE/KV + Log-Mel/VAD + LoRA/Calib
 set_mode(0); set_quant_scheme(2); step_studio(0.016);`
+  },
+  {
+    id: "cad_geom",
+    cmdId: 72,
+    name: "CAD Geom Studio",
+    tag: "HALF-EDGE-QEM / DELAUNAY-CVT / 3D-CSG-BVH / NURBS-CAD",
+    primitive: "bm_halfedge_mesh + bm_delaunay_voronoi + bm_csg_bsp + bm_nurbs_cad",
+    gpuMs: "1.15 ms",
+    wgslLines: "Loop/QEM/Gauss-Bonnet + Shewchuk CDT/Voronoi CVT + BSP CSG/SAH BVH + Rational NURBS",
+    href: "./web_cad_geom/",
+    tagline: "20,000+ API Links Milestone: Computational geometry & CAD workbench — Loop/Catmull-Clark/QEM half-edge meshes (Gauss-Bonnet <1e-10), Shewchuk exact Delaunay/CDT + clipped Voronoi CVT (100% PoU), 3D BSP CSG booleans + SAH BVH (13.4x speedup), and rational NURBS curves/surfaces (rad err <1e-12).",
+    guarantees: "caps: [] · 0 WASM imports · 26 exports · 1.15 ms Metal",
+    code: `// web_cad_geom — zero-import Half-Edge + Delaunay/CVT + 3D CSG/BVH + NURBS CAD
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
