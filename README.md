@@ -79,6 +79,7 @@ Open the [Playground](https://voidfab.github.io/bloodmagic/) or run `python3 -m 
 | **Spatial Master Studio** | `docs/web_spatial_master/` | `bm_spatial_hrtf` + `bm_dynamics_master` + `bm_pitch_time` + `bm_granular_synth` | `23.6 KB` | Woodworth ITD/ILD HRTF & FOA ACN/SN3D, LR4 3-band dynamics & 4x true-peak limiter, phase-vocoder/WSOLA pitch-time, granular shimmer synth & `window.__bloodmagic` (`0.94 ms` native Metal) |
 | **Policy Mesh Studio** | `docs/web_policy_mesh/` | `bm_policy_eval` + `bm_token_claims` + `bm_rate_governor` + `bm_circuit_mesh` | `25.3 KB` | Explicit-deny RBAC/ABAC w/ CIDR & BMPE v1, wire-only JWS claims audit (redacted, caller supplies crypto), 4 rate limiters + Vegas AIMD, circuit-breaker mesh & `window.__bloodmagic` (`0.83 ms` native Metal) |
 | **Compiler Graph Studio** | `docs/web_compiler_graph/` | `bm_peg_parser` + `bm_graph_algos` + `bm_cron_sched` + `bm_schema_valid` | `26.9 KB` | Packrat PEG AST w/ left-rec & fuel guards, Tarjan SCC/Dijkstra/MST/Dinic graphs, 5-/6-field cron bitmasks, JSON Schema draft-2020-12 & `window.__bloodmagic` (`0.76 ms` native Metal) |
+| **RF & Bus Studio** | `docs/web_rf_bus/` | `bm_rf_dsp` + `bm_fec_codec` + `bm_ble_gatt` + `bm_can_bus` | `29.3 KB` | Welch PSD/NCO/FIR IQ DSP, RS(255,223)/SECDED/Viterbi FEC, framing-only BLE 5.x GATT (no radio/crypto), CAN-FD/DBC/ISO-TP & `window.__bloodmagic` (`0.76 ms` native Metal) |
 
 ## Repository Layout
 

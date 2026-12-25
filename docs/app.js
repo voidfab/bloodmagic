@@ -1085,6 +1085,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.76 ms Metal",
     code: `// web_compiler_graph — zero-import PEG + Graph + Cron + Schema
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "rf_bus",
+    cmdId: 47,
+    name: "RF & Bus Studio",
+    tag: "RF / FEC / BLE / CAN-FD",
+    primitive: "bm_rf_dsp + bm_fec_codec + bm_ble_gatt + bm_can_bus",
+    gpuMs: "0.76 ms",
+    wgslLines: "Welch PSD + RS/Viterbi FEC + BLE GATT + CAN-FD DBC",
+    href: "./web_rf_bus/",
+    tagline: "Complex IQ Welch PSD/NCO/FIR DSP, RS(255,223)/SECDED/Viterbi FEC, framing-only BLE 5.x GATT (no radio/crypto) & CAN-FD/DBC/ISO-TP.",
+    guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.76 ms Metal",
+    code: `// web_rf_bus — zero-import RF + FEC + BLE + CAN-FD
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

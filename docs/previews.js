@@ -686,6 +686,25 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
       rect(x-7, y-7, 14, 14, ink);
     }
     label("SCC · MST · MAX-FLOW", 224, 154, muted, 9);
+  } else if (id === "rf_bus") {
+    pane(6, 8, 198, 76, "RF WELCH PSD");
+    const pts = [];
+    for (let i=0; i<=24; i++) {
+      const x = 16 + i*7.4;
+      const pk = Math.exp(-Math.pow((i-12)/2.2, 2)) * 34 + Math.exp(-Math.pow((i-19)/1.8, 2)) * 22;
+      pts.push([x, 70 - pk - 4*Math.sin(i*1.3)]);
+    }
+    path(pts, accent, 1.8);
+    label("NCO DDC · -98 dB LPF", 16, 74, muted, 9);
+    pane(6, 92, 198, 74, "RS(255,223) / BLE");
+    for (const [i,[w,ink]] of [[152,ok],[118,accent2],[168,"#ff4d4d"]].entries()) rect(16, 118+i*11, w, 6, ink);
+    label("t=16 FIX · FRAMING ONLY", 16, 154, muted, 9);
+    pane(212, 8, 182, 158, "CAN-FD / ISO-TP");
+    for (const [i,[lbl,val,ink]] of [["RPM","3420",accent],["NM","245.5",accent2],["BUS","32.4%",ok]].entries()) {
+      panel(222, 34+i*36, 162, 28, bg, ink);
+      label(lbl + " " + val, 232, 48+i*36, ink, 9);
+    }
+    label("64B BRS · DBC · SF/FF/CF", 224, 154, muted, 9);
   } else if (id === "cad_nurbs") {
     grid();
     const project = (u,v) => {
