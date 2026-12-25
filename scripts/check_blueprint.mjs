@@ -1,0 +1,216 @@
+// node --test scripts/check_blueprint.mjs
+import assert from "node:assert/strict";
+import {test} from "node:test";
+import {readFileSync} from "node:fs";
+import {geometry,local,sheet,rect,level,project,area,limit,closest} from "../docs/web_blueprint_studio/geometry.js";
+import {Drawing} from "../docs/web_blueprint_studio/drawing.js";
+import {example} from "../docs/web_blueprint_studio/example.js";
+import {pack,unpack} from "../docs/web_blueprint_studio/project.js";
+import {dxfModel,objModel,visible,planSVG,wireSVG} from "../docs/web_blueprint_studio/linework.js";
+import {readDXF} from "../docs/web_blueprint_studio/dxf.js";
+import {svgPath,transformList} from "../docs/web_blueprint_studio/svg-path.js";
+import {transform} from "../docs/web_blueprint_studio/vector.js";
+import {imageSize} from "../docs/web_blueprint_studio/raster.js";
+import {viewport} from "../docs/web_blueprint_studio/render.js";
+
+const file=name=>readFileSync(new URL("../docs/web_blueprint_studio/"+name,import.meta.url));
+const mod=new WebAssembly.Module(file("atlas_plans.wasm"));
+const wasm=new WebAssembly.Instance(mod).exports;
+const kernel=geometry(wasm);
+const near=(a,b,e=1e-8)=>assert.ok(Math.abs(a-b)<e,`${a} differs from ${b}`);
+const frame=points=>({points,role:"frame"});
+const drawing=()=>new Drawing(kernel,example());
+
+test("The standalone kernel rejects oversized reads and invalid registrations",()=>{
+  assert.deepEqual(WebAssembly.Module.imports(mod),[]);
+  assert.equal(wasm.plans_lift(4097,0,0,1,0,1,0,4),0);
+  assert.equal(wasm.plans_lift(1,0,0,3,4,1,0,4),0);
+  assert.equal(wasm.plans_lift(1,0,0,1,0,1,0,-1),0);
+  assert.equal(wasm.plans_project(32769,0,0),0);
+  assert.equal(wasm.plans_project(1,Infinity,0),0);
+  assert.throws(()=>kernel.align([1,1],[1,1]));
+  for(const m of [0,-1,NaN,Infinity])assert.throws(()=>kernel.scale([0,0],[3,4],m));
+});
+
+test("Oblique, scaled sheets share local coordinates even at a large offset",()=>{
+  for(let i=0;i<100;i++){
+    const w=i*.173,r=[441112,-500043],q=[r[0]+300*Math.cos(w),r[1]+300*Math.sin(w)];
+    const reg={origin:r,axis:kernel.align(r,q),scale:kernel.scale(r,q,5)};
+    const [x,y]=local(reg,q);
+    near(x,5);near(y,0);
+    const p=[34.523,-13.426];
+    const src=sheet(reg,p);
+    const f={...level("U",2,8),reg,strokes:[frame([r,src])]};
+    const {xyz}=kernel.lift(f);
+    near(xyz[3],p[0]);near(xyz[4],p[1]);near(xyz[5],2);near(xyz[11],10);
+    const v=kernel.project3d(xyz,0,Math.PI/2);
+    near(v[3],p[0]);near(v[4],-p[1]);near(v[5],2);
+  }
+});
+
+test("All profiles emit physical heights and a loop has one post per corner",()=>{
+  const p=[[2,3],[6,9]],f=level("Lower",-2,8);
+  f.strokes=[frame(rect(0,0,6,5)),{role:"guide",points:p},{role:"beam",points:p},
+    {role:"deck",points:p},{role:"post",points:p},{role:"brace",points:p,start:.25,end:.875}];
+  const g=kernel.lift(f);
+  assert.equal(g.edges,17);
+  assert.equal(g.paths.length,6);
+  assert.equal(g.owners.includes(1),false);
+  assert.deepEqual([...g.xyz.slice(-6)],[2,3,0,6,9,5]);
+  assert.deepEqual([...g.xyz.slice(-30,-18)],[2,3,6,6,9,6,2,3,-2,6,9,-2]);
+  assert.equal(area(f.strokes[0].points),30);
+  assert.deepEqual(closest([3,7],[0,6],[5,6]),[3,6]);
+});
+
+test("A high-detail drawing crosses both WASM batch boundaries without retaining scratch data",()=>{
+  const f=level();
+  f.strokes=[frame(Array.from({length:17000},(_,i)=>[i,2*i]))];
+  const {xyz,edges}=kernel.lift(f);
+  assert.equal(edges,16999*2+17000);
+  const out=kernel.project3d(xyz,0,0);
+  kernel.lift(example().levels[1]);
+  for(const i of [0,1,32767,32768,65536,edges*2-1]){
+    near(out[3*i],xyz[3*i]);near(out[3*i+1],-xyz[3*i+2]);near(out[3*i+2],-xyz[3*i+1]);
+  }
+  assert.deepEqual([...xyz.slice(-3)],[16999,33998,4]);
+});
+
+test("Undo, redo and copying preserve independent paths, source coordinates and layer overrides",()=>{
+  const s=drawing(),n=s.current.edges;
+  s.insert(null,"duplicate");
+  assert.equal(s.floor.z,17.6);assert.equal(s.current.edges,n);
+  s.update({layers:s.floor.layers.map(l=>({...l,role:"guide"}))});
+  assert.equal(s.current.edges,0);assert.equal(s.parts[1].edges,n);
+  assert.ok(s.travel());assert.equal(s.current.edges,n);
+  assert.ok(s.travel(true));assert.equal(s.current.edges,0);
+  s.remove();assert.equal(s.doc.levels.length,4);
+  assert.ok(s.travel());assert.equal(s.doc.levels.length,5);
+  s.update({name:"Roof 2"});assert.equal(s.travel(true),false);
+  assert.equal(s.doc.levels[1].name,"Transfer deck");
+});
+
+test("Project JSON retains geometry and shares a copied underlay once",()=>{
+  const s=drawing();
+  s.update({reference:{data:"data:image/png;base64,AQID",width:1,height:1}});
+  s.insert(null,"duplicate");
+  const text=pack(s.doc),doc=unpack(text);
+  assert.equal(JSON.parse(text).references.length,1);
+  assert.equal(doc.levels[1].reference,doc.levels.at(-1).reference);
+  assert.deepEqual(doc.levels[1].strokes,s.floor.strokes);
+  doc.levels[1].reference.width=1;doc.levels[1].reference.height=1;
+  const other=new Drawing(kernel,doc);
+  assert.deepEqual(other.current.xyz,s.current.xyz);
+});
+
+test("Reject broken projects and keep the previous document after a failed operation",()=>{
+  const s=drawing(),doc=s.doc;
+  assert.throws(()=>unpack("[]"));assert.throws(()=>unpack("{"));
+  for(const patch of [
+    d=>d.levels[0].strokes[0].points[0]=[null,1],
+    d=>d.levels[0].strokes[0].role="unknown",d=>d.levels[0].height=-1,
+    d=>d.levels[0].reg.axis=[3,4],d=>d.references=["https://example.invalid/scan.png"],
+    d=>d.active=9,d=>d.units="toString",d=>d.version=2
+  ]){
+    const data=JSON.parse(pack(doc));patch(data);assert.throws(()=>unpack(JSON.stringify(data)));
+  }
+  assert.throws(()=>s.commit({...doc,levels:Array(limit.levels+1).fill(level())}));
+  assert.throws(()=>s.update({strokes:[frame([[Infinity,2],[1,6]])]}));
+  assert.equal(s.doc,doc);assert.equal(s.past.length,0);
+});
+
+test("The independent millimetre DXF example expands 14 block inserts and mixed curve types",()=>{
+  const {floor,skipped,note}=readDXF(file("samples/pump-annex.dxf").toString());
+  assert.equal(floor.reg.scale,.001);
+  assert.equal(floor.strokes.filter(s=>s.layer==="Columns").length,14);
+  assert.equal(floor.strokes.length,32);
+  assert.match(note,/fit-point/);assert.equal(skipped,"1 TEXT");
+  const g=kernel.lift(floor);
+  assert.deepEqual(g.bounds,[-3,-.25,25,30.25]);
+  assert.ok(g.edges>1300);
+});
+
+const dxf=pairList=>[0,"SECTION",2,"ENTITIES",...pairList,0,"ENDSEC",0,"EOF"].join("\n");
+test("DXF bulge preserves the end points and the sign of a semicircle",()=>{
+  for(const f of [-1,1]){
+    const {floor}=readDXF(dxf([0,"LWPOLYLINE",90,2,10,1,20,3,42,f,10,11,20,3]));
+    const p=floor.strokes[0].points;
+    assert.equal(floor.calibrated,false);
+    assert.deepEqual(p[0],[1,3]);assert.deepEqual(p.at(-1),[11,3]);
+    near(p[24][0],6);near(p[24][1],3-5*f);
+  }
+});
+
+test("Rational DXF spline weights give the expected circular quadrant",()=>{
+  const rec=[0,"SPLINE",71,2,72,6,73,3,...[0,0,0,1,1,1].flatMap(v=>[40,v]),41,1,41,Math.SQRT1_2,41,1,
+    10,1,20,0,10,1,20,1,10,0,20,1];
+  const pts=readDXF(dxf(rec)).floor.strokes[0].points;
+  assert.equal(pts.length,25);
+  for(const p of pts)near(Math.hypot(...p),1);
+});
+
+test("Malformed DXF, binary data and an oversized insert array fail cleanly",()=>{
+  assert.throws(()=>readDXF("AutoCAD Binary DXF\0"),/ASCII/);
+  assert.throws(()=>readDXF(dxf([0,"LINE",10,2,20,4,11,"x",21,7])));
+  assert.throws(()=>readDXF(dxf([0,"LWPOLYLINE",90,2,10,1,20,3])));
+  const blocks=[0,"SECTION",2,"BLOCKS",0,"BLOCK",2,"A",0,"ENDBLK",0,"ENDSEC"].join("\n");
+  assert.throws(()=>readDXF(blocks+"\n"+dxf([0,"INSERT",2,"A",10,0,20,0,70,500,71,500])),/array/);
+});
+
+test("SVG paths retain subpaths, smooth control reflections, arc flags and transforms",()=>{
+  const lines=[];
+  svgPath("m 1,1 3 0 h2 v3 L3 5z M0 0Q2 2 4 0 T8 0 C10 1 12 1 14 0s2 -1 4 0 A 3 3 0 0124 0",p=>lines.push(p));
+  assert.deepEqual(lines[0],[[1,1],[4,1],[6,1],[6,4],[3,5],[1,1]]);
+  assert.deepEqual(lines[1].at(-1),[24,0]);assert.ok(lines[1].some(([x,y])=>x>4&&x<8&&y<0));
+  const m=transformList("translate(8 3) rotate(90, 1, 1) scale(2)");
+  const [x,y]=transform(m,[3,0]);near(x,10);near(y,9);
+  for(const bad of ["H1", "M0 1L", "M0 0 A5 6 0 0 2 0 0","M0 0 Z 1 2","M0.5+5P2 2"])
+    assert.throws(()=>svgPath(bad,()=>{}));
+  assert.throws(()=>transformList("matrix(1 2)"));
+});
+
+test("Display separation and projection never enter 3D CAD exports",()=>{
+  const s=drawing(),rows=visible(s),obj=objModel(rows),dxf=dxfModel(rows);
+  assert.equal(obj.match(/^l /gm).length,1009);assert.equal(dxf.match(/^LINE$/gm).length,1009);
+  const z=obj.split("\n").filter(line=>line.startsWith("v ")).map(line=>+line.split(" ")[3]);
+  assert.equal(Math.min(...z),0);assert.equal(Math.max(...z),17.6);
+  const top=wireSVG(s,{az:0,el:Math.PI/2,gap:0},rows);
+  const exploded=wireSVG(s,{az:1.1,el:.65,gap:100},rows);
+  assert.notEqual(top,exploded);
+  assert.equal(objModel(rows),obj);assert.equal(dxfModel(rows),dxf);
+  assert.equal(visible(s,true).length,1);
+  s.update({visible:false});assert.equal(visible(s).length,3);
+  assert.equal(visible(s,true).length,0);
+});
+
+test("Printed SVG encodes metres in drawing space and escapes project text",()=>{
+  const s=new Drawing(kernel,project("<Title & Example>"));
+  s.update({strokes:[frame(rect(0,0,10,15))]});
+  const svg=planSVG(s,100);
+  assert.match(svg,/width="112mm"/);assert.match(svg,/height="162mm"/);
+  assert.match(svg,/&lt;Title &amp; Example&gt;/);
+  assert.match(svg,/data-bm-scale="0.001"/);
+});
+
+test("Cursor-centred zoom and panning round trip screen coordinates",()=>{
+  const v=viewport(),b=[-10,-5,50,30],frame=()=>v.frame(590,700,b,30,50,true);
+  frame();
+  const pt=v.world(145,300);
+  v.magnify(2,145,300);frame();
+  near(v.screen(pt)[0],145);near(v.screen(pt)[1],300);
+  v.pan(5,-7);frame();
+  near(v.screen(pt)[0],150);near(v.screen(pt)[1],293);
+  v.fit();frame();assert.equal(v.zoom,1);
+});
+
+test("Image header checks distinguish PNG, JPEG and WebP from unrelated content",()=>{
+  const png=Uint8Array.of(137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,16,0,0,0,20,0);
+  assert.deepEqual(imageSize(png),["png",4096,5120]);
+  const jpg=new Uint8Array(32);
+  jpg.set([255,216,255,224,0,4,0,0,255,192,0,16,8,4,0,8,0]);
+  assert.deepEqual(imageSize(jpg),["jpeg",2048,1024]);
+  const webp=new Uint8Array(40);
+  webp.set(new TextEncoder().encode("RIFF    WEBPVP8X"));webp[25]=4;webp[27]=99;
+  assert.deepEqual(imageSize(webp),["webp",1025,100]);
+  webp[20]=2;assert.throws(()=>imageSize(webp),/still/);
+  assert.throws(()=>imageSize(file("samples/pump-annex.pdf")));
+});
