@@ -1,0 +1,2364 @@
+namespace bm_film_timeline
+
+pub const MAX_PRECOMP_DEPTH: u64 = 16u64
+
+@derive(Eq, Show)
+pub enum TimelineError {
+    InvalidFrameRate { num: u64, den: u64, detail: str }
+    InvalidTimecode { detail: str }
+    InvalidTimeRemap { detail: str }
+    InvalidClip { clip_id: u64, detail: str }
+    ClipOverlap { track_idx: u64, clip_a: u64, clip_b: u64 }
+    CyclicPrecomp { precomp_id: str, chain: str }
+    MaxPrecompDepthExceeded { precomp_id: str, max_depth: u64 }
+    MissingPrecomp { precomp_id: str }
+    TrackNotFound { track_idx: u64 }
+}
+
+priv fn gcd_u64(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0u64 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+priv fn clamp01(x: f64) -> f64 {
+    if !std.f64.is_finite(x) || x <= 0.0 {
+        0.0
+    } else if x >= 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+priv fn clamp_nonneg(x: f64) -> f64 {
+    if !std.f64.is_finite(x) || x <= 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
+priv fn mul_div_round_u64(value: u64, mul_num: u64, div_den: u64) -> u64 {
+    if div_den == 0u64 {
+        return 0u64
+    }
+    let g = gcd_u64(mul_num, div_den)
+    let m = mul_num / g
+    let d = div_den / g
+    if m == 0u64 {
+        return 0u64
+    }
+    if value <= std.u64.MAX / m {
+        let prod = value * m
+        let half = d / 2u64
+        if prod <= std.u64.MAX - half {
+            (prod + half) / d
+        } else {
+            (prod / d) + ((prod % d) + half) / d
+        }
+    } else {
+        std.f64.round(value.to_f64() * (m.to_f64() / d.to_f64())).to_u64()
+    }
+}
+
+priv fn push_padded_u64(mut buf: std.bytes.Bytes, value: u64, width: u64) {
+    let tmp = std.bytes.Bytes.new()
+    tmp.push_u64(value)
+    let len = tmp.len()
+    if len < width {
+        for _ in 0u64..(width - len) {
+            buf.push_byte(48u8)
+        }
+    }
+    buf.push_bytes(tmp.view_of())
+}
+
+priv fn push_hex_digit(mut buf: std.bytes.Bytes, n: u8) {
+    if n < 10u8 {
+        buf.push_byte(48u8 + n)
+    } else {
+        buf.push_byte(87u8 + n)
+    }
+}
+
+priv fn push_json_str(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            buf.push_str("\\\"")
+        } else if b == 92u8 {
+            buf.push_str("\\\\")
+        } else if b == 8u8 {
+            buf.push_str("\\b")
+        } else if b == 12u8 {
+            buf.push_str("\\f")
+        } else if b == 10u8 {
+            buf.push_str("\\n")
+        } else if b == 13u8 {
+            buf.push_str("\\r")
+        } else if b == 9u8 {
+            buf.push_str("\\t")
+        } else if b < 32u8 {
+            buf.push_str("\\u00")
+            push_hex_digit(mut buf, (b >> 4u8) & 0x0fu8)
+            push_hex_digit(mut buf, b & 0x0fu8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.push_byte(34u8)
+}
+
+priv fn push_fixed_4(mut buf: std.bytes.Bytes, v: f64) {
+    if !std.f64.is_finite(v) {
+        buf.push_str("0.0000")
+        return
+    }
+    let neg = v < 0.0
+    let mag = if neg { -v } else { v }
+    let scaled = std.f64.round(mag * 10000.0).to_u64()
+    if neg && scaled > 0u64 {
+        buf.push_byte(45u8)
+    }
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    buf.push_u64(whole)
+    buf.push_byte(46u8)
+    push_padded_u64(mut buf, frac, 4u64)
+}
+
+priv fn parse_ascii_digits(s: str, start: u64, count: u64) -> Option<u64> {
+    let n = s.len()
+    if start > n || n - start < count || count == 0u64 {
+        return Option.None
+    }
+    let acc = 0u64
+    for i in 0u64..count {
+        let b = s.byte(start + i)
+        if b < 48u8 || b > 57u8 {
+            return Option.None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    Option.Some(acc)
+}
+
+priv fn str_vec_contains(xs: Vec<str>, target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_str_stack(xs: Vec<str>, item: str) -> Vec<str> {
+    let out = Vec.with_capacity<str>(xs.len() + 1u64)
+    for i in 0u64..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out.push(item.clone())
+    out
+}
+
+priv fn join_path(base: str, leaf: str) -> str {
+    if base.len() == 0u64 {
+        return leaf.clone()
+    }
+    let buf = std.bytes.Bytes.with_capacity(base.len() + 1u64 + leaf.len())
+    buf.push_str(base)
+    buf.push_byte(47u8)
+    buf.push_str(leaf)
+    buf.into_str_lossy()
+}
+
+priv fn format_cycle_chain(stack: Vec<str>, repeat_id: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..stack.len() {
+        if i > 0u64 {
+            buf.push_str("->")
+        }
+        buf.push_str(stack[i])
+    }
+    if stack.len() > 0u64 {
+        buf.push_str("->")
+    }
+    buf.push_str(repeat_id)
+    buf.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Rational Frame Rates & SMPTE Timecode
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub struct FrameRate {
+    pub num: u64
+    pub den: u64
+    pub drop_frame: bool
+}
+
+pub fn FrameRate.new(num: u64, den: u64, drop_frame: bool) -> FrameRate fails { TimelineError } {
+    if num == 0u64 || den == 0u64 {
+        fail TimelineError.InvalidFrameRate {
+            num
+            den
+            detail: "numerator and denominator must be positive"
+        }
+    }
+    let g = gcd_u64(num, den)
+    let rn = num / g
+    let rd = den / g
+    if drop_frame {
+        let valid_df = (rn == 30000u64 && rd == 1001u64) || (rn == 60000u64 && rd == 1001u64)
+        if !valid_df {
+            fail TimelineError.InvalidFrameRate {
+                num: rn
+                den: rd
+                detail: "drop-frame timecode is only valid for 29.97 (30000/1001) and 59.94 (60000/1001)"
+            }
+        }
+    }
+    FrameRate { num: rn, den: rd, drop_frame }
+}
+
+pub fn FrameRate.fps_23_976() -> FrameRate {
+    FrameRate { num: 24000u64, den: 1001u64, drop_frame: false }
+}
+
+pub fn FrameRate.fps_24() -> FrameRate {
+    FrameRate { num: 24u64, den: 1u64, drop_frame: false }
+}
+
+pub fn FrameRate.fps_25() -> FrameRate {
+    FrameRate { num: 25u64, den: 1u64, drop_frame: false }
+}
+
+pub fn FrameRate.fps_29_97_ndf() -> FrameRate {
+    FrameRate { num: 30000u64, den: 1001u64, drop_frame: false }
+}
+
+pub fn FrameRate.fps_29_97_df() -> FrameRate {
+    FrameRate { num: 30000u64, den: 1001u64, drop_frame: true }
+}
+
+pub fn FrameRate.fps_30() -> FrameRate {
+    FrameRate { num: 30u64, den: 1u64, drop_frame: false }
+}
+
+pub fn FrameRate.fps_50() -> FrameRate {
+    FrameRate { num: 50u64, den: 1u64, drop_frame: false }
+}
+
+pub fn FrameRate.fps_59_94_ndf() -> FrameRate {
+    FrameRate { num: 60000u64, den: 1001u64, drop_frame: false }
+}
+
+pub fn FrameRate.fps_59_94_df() -> FrameRate {
+    FrameRate { num: 60000u64, den: 1001u64, drop_frame: true }
+}
+
+pub fn FrameRate.fps_60() -> FrameRate {
+    FrameRate { num: 60u64, den: 1u64, drop_frame: false }
+}
+
+pub fn FrameRate.nominal_fps(rate: FrameRate) -> u64 {
+    let q = (rate.num + rate.den / 2u64) / rate.den
+    if q == 0u64 { 1u64 } else { q }
+}
+
+pub fn FrameRate.drop_frames_per_minute(rate: FrameRate) -> u64 {
+    if !rate.drop_frame {
+        return 0u64
+    }
+    if rate.num == 60000u64 && rate.den == 1001u64 {
+        4u64
+    } else if rate.num == 30000u64 && rate.den == 1001u64 {
+        2u64
+    } else {
+        0u64
+    }
+}
+
+pub fn FrameRate.fps_f64(rate: FrameRate) -> f64 {
+    rate.num.to_f64() / rate.den.to_f64()
+}
+
+pub fn FrameRate.is_drop_frame(rate: FrameRate) -> bool {
+    rate.drop_frame
+}
+
+pub fn frame_to_us(frame: u64, rate: FrameRate) -> u64 {
+    let g1 = gcd_u64(1_000_000u64, rate.num)
+    let scale = 1_000_000u64 / g1
+    let rem_num = rate.num / g1
+    let g2 = gcd_u64(rate.den, rem_num)
+    let m_den = rate.den / g2
+    let d_num = rem_num / g2
+    if m_den <= std.u64.MAX / scale {
+        mul_div_round_u64(frame, scale * m_den, d_num)
+    } else {
+        std.f64.round(frame.to_f64() * (rate.den.to_f64() * 1_000_000.0) / rate.num.to_f64()).to_u64()
+    }
+}
+
+pub fn us_to_frame(time_us: u64, rate: FrameRate) -> u64 {
+    let g1 = gcd_u64(1_000_000u64, rate.num)
+    let rem_us = 1_000_000u64 / g1
+    let m_num = rate.num / g1
+    let g2 = gcd_u64(rate.den, m_num)
+    let d_den = rate.den / g2
+    let r_num = m_num / g2
+    if d_den <= std.u64.MAX / rem_us {
+        mul_div_round_u64(time_us, r_num, rem_us * d_den)
+    } else {
+        std.f64.round((time_us.to_f64() / 1_000_000.0) * rate.fps_f64()).to_u64()
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Timecode {
+    pub hours: u32
+    pub minutes: u8
+    pub seconds: u8
+    pub frames: u8
+    pub drop_frame: bool
+    pub rate: FrameRate
+}
+
+priv fn validate_timecode_fields(
+    minutes: u8,
+    seconds: u8,
+    frames: u8,
+    drop_frame: bool,
+    rate: FrameRate
+) fails { TimelineError } {
+    if drop_frame != rate.drop_frame {
+        fail TimelineError.InvalidTimecode { detail: "drop_frame flag does not match rate" }
+    }
+    if minutes >= 60u8 {
+        fail TimelineError.InvalidTimecode { detail: "minutes must be in 0..60" }
+    }
+    if seconds >= 60u8 {
+        fail TimelineError.InvalidTimecode { detail: "seconds must be in 0..60" }
+    }
+    let nom = rate.nominal_fps()
+    if frames.to_u64() >= nom {
+        fail TimelineError.InvalidTimecode { detail: "frames must be less than nominal fps" }
+    }
+    let drop_n = rate.drop_frames_per_minute()
+    if drop_n > 0u64 && seconds == 0u8 && (minutes % 10u8) != 0u8 && frames.to_u64() < drop_n {
+        fail TimelineError.InvalidTimecode { detail: "dropped frame label is invalid on non-10th minute" }
+    }
+}
+
+pub fn Timecode.new(
+    hours: u32,
+    minutes: u8,
+    seconds: u8,
+    frames: u8,
+    rate: FrameRate
+) -> Timecode fails { TimelineError } {
+    validate_timecode_fields(minutes, seconds, frames, rate.drop_frame, rate)?
+    Timecode {
+        hours
+        minutes
+        seconds
+        frames
+        drop_frame: rate.drop_frame
+        rate
+    }
+}
+
+pub fn frame_to_timecode(frame: u64, rate: FrameRate) -> Timecode {
+    let nom = rate.nominal_fps()
+    let drop_n = rate.drop_frames_per_minute()
+    let display_frames = if drop_n > 0u64 {
+        let frames_per_10min = 10u64 * 60u64 * nom - 9u64 * drop_n
+        let frames_per_min_dropped = 60u64 * nom - drop_n
+        let ten_min_blocks = frame / frames_per_10min
+        let rem = frame % frames_per_10min
+        let extra_mins = if rem >= drop_n {
+            (rem - drop_n) / frames_per_min_dropped
+        } else {
+            0u64
+        }
+        frame + drop_n * (9u64 * ten_min_blocks + extra_mins)
+    } else {
+        frame
+    }
+    let ff = display_frames % nom
+    let total_secs = display_frames / nom
+    let ss = total_secs % 60u64
+    let total_mins = total_secs / 60u64
+    let mm = total_mins % 60u64
+    let hh = total_mins / 60u64
+    Timecode {
+        hours: hh.to_u32()
+        minutes: mm.to_u8()
+        seconds: ss.to_u8()
+        frames: ff.to_u8()
+        drop_frame: rate.drop_frame
+        rate
+    }
+}
+
+pub fn timecode_to_frame(tc: Timecode) -> u64 fails { TimelineError } {
+    validate_timecode_fields(tc.minutes, tc.seconds, tc.frames, tc.drop_frame, tc.rate)?
+    let nom = tc.rate.nominal_fps()
+    let h = tc.hours.to_u64()
+    let m = tc.minutes.to_u64()
+    let s = tc.seconds.to_u64()
+    let f = tc.frames.to_u64()
+    let display_frames = ((h * 3600u64 + m * 60u64 + s) * nom) + f
+    let drop_n = tc.rate.drop_frames_per_minute()
+    if drop_n > 0u64 {
+        let total_minutes = h * 60u64 + m
+        let dropped = drop_n * (total_minutes - (total_minutes / 10u64))
+        display_frames - dropped
+    } else {
+        display_frames
+    }
+}
+
+pub fn Timecode.format(tc: Timecode) -> str {
+    let buf = std.bytes.Bytes.with_capacity(16u64)
+    push_padded_u64(mut buf, tc.hours.to_u64(), 2u64)
+    buf.push_byte(58u8)
+    push_padded_u64(mut buf, tc.minutes.to_u64(), 2u64)
+    buf.push_byte(58u8)
+    push_padded_u64(mut buf, tc.seconds.to_u64(), 2u64)
+    buf.push_byte(if tc.drop_frame { 59u8 } else { 58u8 })
+    let f_width = if tc.rate.nominal_fps() >= 100u64 { 3u64 } else { 2u64 }
+    push_padded_u64(mut buf, tc.frames.to_u64(), f_width)
+    buf.into_str_lossy()
+}
+
+pub fn Timecode.parse(s: str, rate: FrameRate) -> Timecode fails { TimelineError } {
+    let n = s.len()
+    let f_width = if rate.nominal_fps() >= 100u64 { 3u64 } else { 2u64 }
+    let tail_len = 7u64 + f_width
+    if n < 2u64 + tail_len {
+        fail TimelineError.InvalidTimecode { detail: "timecode string too short" }
+    }
+    let h_len = n - tail_len
+    let sep1 = s.byte(h_len)
+    let sep2 = s.byte(h_len + 3u64)
+    let sep3 = s.byte(h_len + 6u64)
+    let expected_sep3 = if rate.drop_frame { 59u8 } else { 58u8 }
+    if sep1 != 58u8 || sep2 != 58u8 || sep3 != expected_sep3 {
+        fail TimelineError.InvalidTimecode { detail: "invalid timecode separator" }
+    }
+    let hh = match parse_ascii_digits(s, 0u64, h_len) {
+        .Some(v) => v
+        .None => fail TimelineError.InvalidTimecode { detail: "invalid hours digits" }
+    }
+    let mm = match parse_ascii_digits(s, h_len + 1u64, 2u64) {
+        .Some(v) => v
+        .None => fail TimelineError.InvalidTimecode { detail: "invalid minutes digits" }
+    }
+    let ss = match parse_ascii_digits(s, h_len + 4u64, 2u64) {
+        .Some(v) => v
+        .None => fail TimelineError.InvalidTimecode { detail: "invalid seconds digits" }
+    }
+    let ff = match parse_ascii_digits(s, h_len + 7u64, f_width) {
+        .Some(v) => v
+        .None => fail TimelineError.InvalidTimecode { detail: "invalid frames digits" }
+    }
+    Timecode.new(hh.to_u32(), mm.to_u8(), ss.to_u8(), ff.to_u8(), rate)?
+}
+
+// ---------------------------------------------------------------------------
+// 2. Clips, Speed Ramps, Transitions & Time Remapping
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TransitionKind {
+    None
+    CrossDissolve
+    DipToBlack
+    DipToWhite
+    WipeLeft
+    WipeRight
+}
+
+pub fn TransitionKind.as_str(kind: TransitionKind) -> str {
+    match kind {
+        .None => "none"
+        .CrossDissolve => "cross_dissolve"
+        .DipToBlack => "dip_to_black"
+        .DipToWhite => "dip_to_white"
+        .WipeLeft => "wipe_left"
+        .WipeRight => "wipe_right"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Transition {
+    pub kind: TransitionKind
+    pub duration_frames: u64
+}
+
+pub fn Transition.none() -> Transition {
+    Transition { kind: TransitionKind.None, duration_frames: 0u64 }
+}
+
+pub fn Transition.new(kind: TransitionKind, duration_frames: u64) -> Transition {
+    if kind == TransitionKind.None || duration_frames == 0u64 {
+        Transition.none()
+    } else {
+        Transition { kind, duration_frames }
+    }
+}
+
+pub fn Transition.cross_dissolve(duration_frames: u64) -> Transition {
+    Transition.new(TransitionKind.CrossDissolve, duration_frames)
+}
+
+pub fn Transition.dip_to_black(duration_frames: u64) -> Transition {
+    Transition.new(TransitionKind.DipToBlack, duration_frames)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OutOfRangeMode {
+    Clamp
+    FreezeFrame
+    Loop
+}
+
+pub fn OutOfRangeMode.as_str(mode: OutOfRangeMode) -> str {
+    match mode {
+        .Clamp => "clamp"
+        .FreezeFrame => "freeze_frame"
+        .Loop => "loop"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EaseKind {
+    Linear
+    EaseIn
+    EaseOut
+    EaseInOut
+    Hold
+}
+
+pub fn EaseKind.as_str(ease: EaseKind) -> str {
+    match ease {
+        .Linear => "linear"
+        .EaseIn => "ease_in"
+        .EaseOut => "ease_out"
+        .EaseInOut => "ease_in_out"
+        .Hold => "hold"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SpeedSegment {
+    pub start_local_frame: u64
+    pub duration_frames: u64
+    pub start_speed_x1000: u64
+    pub end_speed_x1000: u64
+    pub ease: EaseKind
+}
+
+pub fn SpeedSegment.new(
+    start_local_frame: u64,
+    duration_frames: u64,
+    start_speed_x1000: u64,
+    end_speed_x1000: u64,
+    ease: EaseKind
+) -> SpeedSegment {
+    SpeedSegment {
+        start_local_frame
+        duration_frames
+        start_speed_x1000
+        end_speed_x1000
+        ease
+    }
+}
+
+priv fn eval_segment_integral(seg: SpeedSegment, dt: u64) -> f64 {
+    if dt == 0u64 || seg.duration_frames == 0u64 {
+        return 0.0
+    }
+    let clamped_dt = if dt > seg.duration_frames { seg.duration_frames } else { dt }
+    let d_f = seg.duration_frames.to_f64()
+    let u = clamped_dt.to_f64() / d_f
+    let s0 = seg.start_speed_x1000.to_f64() / 1000.0
+    let s1 = seg.end_speed_x1000.to_f64() / 1000.0
+    if seg.start_speed_x1000 == seg.end_speed_x1000 || seg.ease == EaseKind.Hold {
+        return clamped_dt.to_f64() * s0
+    }
+    // Convex-combination integral D * (s0 * F(u) + s1 * E(u)) guarantees monotonicity for s0, s1 >= 0.
+    let e_u = match seg.ease {
+        .Hold => 0.0
+        .Linear => 0.5 * u * u
+        .EaseIn => (u * u * u) / 3.0
+        .EaseOut => (u * u) * (1.0 - u / 3.0)
+        .EaseInOut => (u * u * u) * (1.0 - 0.5 * u)
+    }
+    let f_u = match seg.ease {
+        .Hold => u
+        .Linear => u * (1.0 - 0.5 * u)
+        .EaseIn => u * (1.0 - (u * u) / 3.0)
+        .EaseOut => {
+            let om = 1.0 - u
+            (1.0 - om * om * om) / 3.0
+        }
+        .EaseInOut => u - e_u
+    }
+    d_f * (s0 * f_u + s1 * e_u)
+}
+
+pub struct TimeRemapCurve {
+    pub segments: Vec<SpeedSegment>
+}
+
+pub fn TimeRemapCurve.empty() -> TimeRemapCurve {
+    TimeRemapCurve { segments: Vec.new<SpeedSegment>() }
+}
+
+pub fn TimeRemapCurve.is_empty(curve: TimeRemapCurve) -> bool {
+    curve.segments.len() == 0u64
+}
+
+pub fn TimeRemapCurve.constant(duration_frames: u64, speed_x1000: u64) -> TimeRemapCurve {
+    let segs = Vec.new<SpeedSegment>()
+    if duration_frames > 0u64 {
+        segs.push(SpeedSegment.new(0u64, duration_frames, speed_x1000, speed_x1000, EaseKind.Hold))
+    }
+    TimeRemapCurve { segments: move segs }
+}
+
+pub fn TimeRemapCurve.linear_ramp(
+    duration_frames: u64,
+    start_speed_x1000: u64,
+    end_speed_x1000: u64
+) -> TimeRemapCurve {
+    TimeRemapCurve.eased_ramp(duration_frames, start_speed_x1000, end_speed_x1000, EaseKind.Linear)
+}
+
+pub fn TimeRemapCurve.eased_ramp(
+    duration_frames: u64,
+    start_speed_x1000: u64,
+    end_speed_x1000: u64,
+    ease: EaseKind
+) -> TimeRemapCurve {
+    let segs = Vec.new<SpeedSegment>()
+    if duration_frames > 0u64 {
+        segs.push(SpeedSegment.new(0u64, duration_frames, start_speed_x1000, end_speed_x1000, ease))
+    }
+    TimeRemapCurve { segments: move segs }
+}
+
+pub fn TimeRemapCurve.from_segments(move segments: Vec<SpeedSegment>) -> TimeRemapCurve fails { TimelineError } {
+    if segments.len() == 0u64 {
+        fail TimelineError.InvalidTimeRemap { detail: "speed ramp must have at least one segment" }
+    }
+    let prev_end = 0u64
+    for i in 0u64..segments.len() {
+        let seg = segments[i]
+        if seg.duration_frames == 0u64 {
+            fail TimelineError.InvalidTimeRemap { detail: "speed segment duration must be positive" }
+        }
+        if i > 0u64 && seg.start_local_frame < prev_end {
+            fail TimelineError.InvalidTimeRemap { detail: "speed segments must be sorted and non-overlapping" }
+        }
+        prev_end = seg.start_local_frame + seg.duration_frames
+    }
+    TimeRemapCurve { segments: move segments }
+}
+
+pub fn TimeRemapCurve.duplicate(curve: TimeRemapCurve) -> TimeRemapCurve {
+    let out = Vec.with_capacity<SpeedSegment>(curve.segments.len())
+    for i in 0u64..curve.segments.len() {
+        out.push(curve.segments[i])
+    }
+    TimeRemapCurve { segments: move out }
+}
+
+pub fn TimeRemapCurve.eval_offset(
+    curve: TimeRemapCurve,
+    fallback_speed_x1000: u64,
+    local_frame: u64
+) -> u64 {
+    if curve.segments.len() == 0u64 {
+        return (local_frame * fallback_speed_x1000) / 1000u64
+    }
+    let acc = 0.0
+    let cursor = 0u64
+    let fallback_s = fallback_speed_x1000.to_f64() / 1000.0
+    for i in 0u64..curve.segments.len() {
+        if cursor >= local_frame {
+            break ()
+        }
+        let seg = curve.segments[i]
+        if seg.start_local_frame > cursor {
+            let gap_end = if seg.start_local_frame < local_frame {
+                seg.start_local_frame
+            } else {
+                local_frame
+            }
+            acc = acc + (gap_end - cursor).to_f64() * fallback_s
+            cursor = gap_end
+        }
+        if cursor >= local_frame {
+            break ()
+        }
+        let seg_end = seg.start_local_frame + seg.duration_frames
+        if local_frame <= seg_end {
+            acc = acc + eval_segment_integral(seg, local_frame - seg.start_local_frame)
+            cursor = local_frame
+            break ()
+        } else {
+            acc = acc + eval_segment_integral(seg, seg.duration_frames)
+            cursor = seg_end
+        }
+    }
+    if cursor < local_frame {
+        acc = acc + (local_frame - cursor).to_f64() * fallback_s
+    }
+    if acc <= 0.0 {
+        0u64
+    } else {
+        std.f64.floor(acc + 1e-9).to_u64()
+    }
+}
+
+pub struct Clip {
+    pub id: u64
+    pub name: str
+    pub source_id: str
+    pub track_idx: u64
+    pub timeline_start: u64
+    pub duration_frames: u64
+    pub source_in: u64
+    pub source_duration_frames: u64
+    pub speed_x1000: u64
+    pub time_remap: TimeRemapCurve
+    pub out_of_range: OutOfRangeMode
+    pub in_transition: Transition
+    pub out_transition: Transition
+    pub opacity: f64
+    pub gain: f64
+    pub muted: bool
+    pub text: str
+    pub precomp_id: Option<str>
+}
+
+pub fn Clip.new(
+    id: u64,
+    source_id: str,
+    track_idx: u64,
+    timeline_start: u64,
+    duration_frames: u64,
+    source_in: u64
+) -> Clip {
+    let label = source_id.clone()
+    Clip {
+        id
+        name: label
+        source_id: source_id.clone()
+        track_idx
+        timeline_start
+        duration_frames
+        source_in
+        source_duration_frames: 0u64
+        speed_x1000: 1000u64
+        time_remap: TimeRemapCurve.empty()
+        out_of_range: OutOfRangeMode.Clamp
+        in_transition: Transition.none()
+        out_transition: Transition.none()
+        opacity: 1.0
+        gain: 1.0
+        muted: false
+        text: ""
+        precomp_id: Option.None
+    }
+}
+
+pub fn Clip.precomp(
+    id: u64,
+    precomp_id: str,
+    track_idx: u64,
+    timeline_start: u64,
+    duration_frames: u64,
+    source_in: u64
+) -> Clip {
+    let label = precomp_id.clone()
+    let src = precomp_id.clone()
+    Clip {
+        id
+        name: label
+        source_id: src
+        track_idx
+        timeline_start
+        duration_frames
+        source_in
+        source_duration_frames: 0u64
+        speed_x1000: 1000u64
+        time_remap: TimeRemapCurve.empty()
+        out_of_range: OutOfRangeMode.Clamp
+        in_transition: Transition.none()
+        out_transition: Transition.none()
+        opacity: 1.0
+        gain: 1.0
+        muted: false
+        text: ""
+        precomp_id: Option.Some(precomp_id.clone())
+    }
+}
+
+pub fn Clip.caption(
+    id: u64,
+    track_idx: u64,
+    timeline_start: u64,
+    duration_frames: u64,
+    text: str
+) -> Clip {
+    Clip {
+        id
+        name: "caption"
+        source_id: "caption"
+        track_idx
+        timeline_start
+        duration_frames
+        source_in: 0u64
+        source_duration_frames: 0u64
+        speed_x1000: 1000u64
+        time_remap: TimeRemapCurve.empty()
+        out_of_range: OutOfRangeMode.Clamp
+        in_transition: Transition.none()
+        out_transition: Transition.none()
+        opacity: 1.0
+        gain: 1.0
+        muted: false
+        text: text.clone()
+        precomp_id: Option.None
+    }
+}
+
+pub fn Clip.data(
+    id: u64,
+    source_id: str,
+    track_idx: u64,
+    timeline_start: u64,
+    duration_frames: u64,
+    payload: str
+) -> Clip {
+    let label = source_id.clone()
+    Clip {
+        id
+        name: label
+        source_id: source_id.clone()
+        track_idx
+        timeline_start
+        duration_frames
+        source_in: 0u64
+        source_duration_frames: 0u64
+        speed_x1000: 1000u64
+        time_remap: TimeRemapCurve.empty()
+        out_of_range: OutOfRangeMode.Clamp
+        in_transition: Transition.none()
+        out_transition: Transition.none()
+        opacity: 1.0
+        gain: 1.0
+        muted: false
+        text: payload.clone()
+        precomp_id: Option.None
+    }
+}
+
+pub fn Clip.timeline_end(clip: Clip) -> u64 {
+    clip.timeline_start + clip.duration_frames
+}
+
+pub fn Clip.overlaps(a: Clip, b: Clip) -> bool {
+    if a.duration_frames == 0u64 || b.duration_frames == 0u64 {
+        return false
+    }
+    a.timeline_start < b.timeline_end() && b.timeline_start < a.timeline_end()
+}
+
+pub fn Clip.duplicate(clip: Clip) -> Clip {
+    let pid: Option<str> = match clip.precomp_id {
+        .Some(s) => Option.Some(s.clone())
+        .None => Option.None<str>
+    }
+    Clip {
+        id: clip.id
+        name: clip.name.clone()
+        source_id: clip.source_id.clone()
+        track_idx: clip.track_idx
+        timeline_start: clip.timeline_start
+        duration_frames: clip.duration_frames
+        source_in: clip.source_in
+        source_duration_frames: clip.source_duration_frames
+        speed_x1000: clip.speed_x1000
+        time_remap: clip.time_remap.duplicate()
+        out_of_range: clip.out_of_range
+        in_transition: clip.in_transition
+        out_transition: clip.out_transition
+        opacity: clip.opacity
+        gain: clip.gain
+        muted: clip.muted
+        text: clip.text.clone()
+        precomp_id: pid
+    }
+}
+
+priv fn apply_source_bounds(
+    source_in: u64,
+    source_duration_frames: u64,
+    raw_offset: u64,
+    mode: OutOfRangeMode
+) -> u64 {
+    if source_duration_frames == 0u64 {
+        return source_in + raw_offset
+    }
+    if raw_offset < source_duration_frames {
+        return source_in + raw_offset
+    }
+    match mode {
+        .Clamp => source_in + (source_duration_frames - 1u64)
+        .FreezeFrame => source_in + (source_duration_frames - 1u64)
+        .Loop => source_in + (raw_offset % source_duration_frames)
+    }
+}
+
+pub fn sample_source_frame(clip: Clip, timeline_frame: u64) -> Option<u64> {
+    if clip.duration_frames == 0u64 {
+        return Option.None
+    }
+    let end_frame = clip.timeline_end()
+    if timeline_frame < clip.timeline_start {
+        match clip.out_of_range {
+            .Clamp => return Option.None
+            .FreezeFrame => return Option.Some(clip.source_in)
+            .Loop => {
+                let dist = clip.timeline_start - timeline_frame
+                let rem = dist % clip.duration_frames
+                let wrapped_local = if rem == 0u64 { 0u64 } else { clip.duration_frames - rem }
+                let raw_off = clip.time_remap.eval_offset(clip.speed_x1000, wrapped_local)
+                return Option.Some(apply_source_bounds(
+                    clip.source_in,
+                    clip.source_duration_frames,
+                    raw_off,
+                    OutOfRangeMode.Loop
+                ))
+            }
+        }
+    }
+    if timeline_frame >= end_frame {
+        match clip.out_of_range {
+            .Clamp => return Option.None
+            .FreezeFrame => {
+                let last_local = clip.duration_frames - 1u64
+                let raw_off = clip.time_remap.eval_offset(clip.speed_x1000, last_local)
+                return Option.Some(apply_source_bounds(
+                    clip.source_in,
+                    clip.source_duration_frames,
+                    raw_off,
+                    OutOfRangeMode.FreezeFrame
+                ))
+            }
+            .Loop => {
+                let wrapped_local = (timeline_frame - clip.timeline_start) % clip.duration_frames
+                let raw_off = clip.time_remap.eval_offset(clip.speed_x1000, wrapped_local)
+                return Option.Some(apply_source_bounds(
+                    clip.source_in,
+                    clip.source_duration_frames,
+                    raw_off,
+                    OutOfRangeMode.Loop
+                ))
+            }
+        }
+    }
+    let local_frame = timeline_frame - clip.timeline_start
+    let raw_offset = clip.time_remap.eval_offset(clip.speed_x1000, local_frame)
+    Option.Some(apply_source_bounds(
+        clip.source_in,
+        clip.source_duration_frames,
+        raw_offset,
+        clip.out_of_range
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// 3. Tracks, Markers, Nested Precomps & Composition Evaluation
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TrackKind {
+    Video
+    Audio
+    Caption
+    Data
+}
+
+pub fn TrackKind.as_str(kind: TrackKind) -> str {
+    match kind {
+        .Video => "Video"
+        .Audio => "Audio"
+        .Caption => "Caption"
+        .Data => "Data"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OverlapPolicy {
+    Reject
+    Allow
+    AutoRipple
+}
+
+pub struct Track {
+    pub index: u64
+    pub name: str
+    pub kind: TrackKind
+    pub clips: Vec<Clip>
+    pub muted: bool
+    pub solo: bool
+    pub allow_overlap: bool
+    pub opacity: f64
+    pub gain: f64
+}
+
+pub fn Track.new(index: u64, name: str, kind: TrackKind) -> Track {
+    Track {
+        index
+        name: name.clone()
+        kind
+        clips: Vec.new<Clip>()
+        muted: false
+        solo: false
+        allow_overlap: false
+        opacity: 1.0
+        gain: 1.0
+    }
+}
+
+priv fn sort_clips_deterministic(mut clips: Vec<Clip>) {
+    let n = clips.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 {
+            let cur = clips[j]
+            let prev = clips[j - 1u64]
+            let before = if cur.timeline_start != prev.timeline_start {
+                cur.timeline_start < prev.timeline_start
+            } else {
+                cur.id < prev.id
+            }
+            if !before {
+                break ()
+            }
+            clips.swap(j, j - 1u64)
+            j = j - 1u64
+        }
+    }
+}
+
+pub fn Track.validate_overlaps(track: Track) fails { TimelineError } {
+    if track.allow_overlap || track.clips.len() < 2u64 {
+        return
+    }
+    let sorted = Vec.with_capacity<Clip>(track.clips.len())
+    for i in 0u64..track.clips.len() {
+        sorted.push(track.clips[i].duplicate())
+    }
+    sort_clips_deterministic(mut sorted)
+    for i in 1u64..sorted.len() {
+        let prev = sorted[i - 1u64]
+        let cur = sorted[i]
+        if Clip.overlaps(prev, cur) {
+            fail TimelineError.ClipOverlap {
+                track_idx: track.index
+                clip_a: prev.id
+                clip_b: cur.id
+            }
+        }
+    }
+}
+
+pub fn Track.add_clip(mut track: Track, move clip: Clip) fails { TimelineError } {
+    let policy = if track.allow_overlap {
+        OverlapPolicy.Allow
+    } else {
+        OverlapPolicy.Reject
+    }
+    track.add_clip_with_policy(move clip, policy)?
+}
+
+pub fn Track.add_clip_with_policy(
+    mut track: Track,
+    move clip: Clip,
+    policy: OverlapPolicy
+) fails { TimelineError } {
+    if clip.duration_frames == 0u64 {
+        fail TimelineError.InvalidClip {
+            clip_id: clip.id
+            detail: "clip duration_frames must be positive"
+        }
+    }
+    match policy {
+        .Allow => {
+            track.clips.push(move clip)
+            sort_clips_deterministic(mut track.clips)
+        }
+        .Reject => {
+            for i in 0u64..track.clips.len() {
+                let existing = track.clips[i]
+                if Clip.overlaps(existing, clip) {
+                    fail TimelineError.ClipOverlap {
+                        track_idx: track.index
+                        clip_a: existing.id
+                        clip_b: clip.id
+                    }
+                }
+            }
+            track.clips.push(move clip)
+            sort_clips_deterministic(mut track.clips)
+        }
+        .AutoRipple => {
+            track.insert_clip_ripple(move clip)?
+        }
+    }
+}
+
+pub fn Track.insert_clip_ripple(mut track: Track, move clip: Clip) fails { TimelineError } {
+    if clip.duration_frames == 0u64 {
+        fail TimelineError.InvalidClip {
+            clip_id: clip.id
+            detail: "clip duration_frames must be positive"
+        }
+    }
+    let insert_at = clip.timeline_start
+    let insert_dur = clip.duration_frames
+    let staged = Vec.with_capacity<Clip>(track.clips.len() + 1u64)
+    for i in 0u64..track.clips.len() {
+        let c = track.clips[i].duplicate()
+        if c.timeline_start >= insert_at {
+            c.timeline_start = c.timeline_start + insert_dur
+        }
+        staged.push(move c)
+    }
+    staged.push(move clip)
+    sort_clips_deterministic(mut staged)
+    let resolved = Vec.with_capacity<Clip>(staged.len())
+    let prev_end = 0u64
+    for i in 0u64..staged.len() {
+        let c = staged[i].duplicate()
+        if i > 0u64 && c.timeline_start < prev_end {
+            c.timeline_start = prev_end
+        }
+        prev_end = c.timeline_end()
+        resolved.push(move c)
+    }
+    track.clips = move resolved
+}
+
+pub fn Track.ripple_delete_clip(mut track: Track, clip_id: u64) -> bool {
+    let found = false
+    let removed_start = 0u64
+    let removed_dur = 0u64
+    for i in 0u64..track.clips.len() {
+        if track.clips[i].id == clip_id {
+            found = true
+            removed_start = track.clips[i].timeline_start
+            removed_dur = track.clips[i].duration_frames
+            break ()
+        }
+    }
+    if !found {
+        return false
+    }
+    let next = Vec.with_capacity<Clip>(track.clips.len() - 1u64)
+    for i in 0u64..track.clips.len() {
+        let c = track.clips[i].duplicate()
+        if c.id == clip_id {
+            continue
+        }
+        if c.timeline_start > removed_start {
+            if c.timeline_start >= removed_dur {
+                c.timeline_start = c.timeline_start - removed_dur
+            } else {
+                c.timeline_start = 0u64
+            }
+        }
+        next.push(move c)
+    }
+    sort_clips_deterministic(mut next)
+    track.clips = move next
+    true
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MarkerKind {
+    Beat
+    Chapter
+    Cue
+    Comment
+}
+
+pub fn MarkerKind.as_str(kind: MarkerKind) -> str {
+    match kind {
+        .Beat => "beat"
+        .Chapter => "chapter"
+        .Cue => "cue"
+        .Comment => "comment"
+    }
+}
+
+pub struct Marker {
+    pub id: u64
+    pub frame: u64
+    pub duration_frames: u64
+    pub kind: MarkerKind
+    pub label: str
+    pub color_hex: str
+}
+
+pub fn Marker.new(
+    id: u64,
+    frame: u64,
+    duration_frames: u64,
+    kind: MarkerKind,
+    label: str,
+    color_hex: str
+) -> Marker {
+    Marker {
+        id
+        frame
+        duration_frames
+        kind
+        label: label.clone()
+        color_hex: color_hex.clone()
+    }
+}
+
+pub fn Marker.beat(id: u64, frame: u64, label: str) -> Marker {
+    Marker.new(id, frame, 0u64, MarkerKind.Beat, label, "#F59E0B")
+}
+
+pub fn Marker.chapter(id: u64, frame: u64, duration_frames: u64, label: str) -> Marker {
+    Marker.new(id, frame, duration_frames, MarkerKind.Chapter, label, "#3B82F6")
+}
+
+pub fn Marker.is_active_at(m: Marker, frame: u64) -> bool {
+    if m.duration_frames == 0u64 {
+        frame == m.frame
+    } else {
+        frame >= m.frame && frame < m.frame + m.duration_frames
+    }
+}
+
+pub fn Marker.duplicate(m: Marker) -> Marker {
+    Marker {
+        id: m.id
+        frame: m.frame
+        duration_frames: m.duration_frames
+        kind: m.kind
+        label: m.label.clone()
+        color_hex: m.color_hex.clone()
+    }
+}
+
+priv fn sort_markers_deterministic(mut markers: Vec<Marker>) {
+    let n = markers.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 {
+            let cur = markers[j]
+            let prev = markers[j - 1u64]
+            let before = if cur.frame != prev.frame {
+                cur.frame < prev.frame
+            } else {
+                cur.id < prev.id
+            }
+            if !before {
+                break ()
+            }
+            markers.swap(j, j - 1u64)
+            j = j - 1u64
+        }
+    }
+}
+
+pub struct Precomp {
+    pub id: str
+    pub name: str
+    pub rate: FrameRate
+    pub duration_frames: u64
+    pub tracks: Vec<Track>
+    pub markers: Vec<Marker>
+}
+
+pub fn Precomp.new(id: str, name: str, rate: FrameRate, duration_frames: u64) -> Precomp {
+    Precomp {
+        id: id.clone()
+        name: name.clone()
+        rate
+        duration_frames
+        tracks: Vec.new<Track>()
+        markers: Vec.new<Marker>()
+    }
+}
+
+pub fn Precomp.add_track(mut precomp: Precomp, move track: Track) {
+    precomp.tracks.push(move track)
+}
+
+pub fn Precomp.add_marker(mut precomp: Precomp, move marker: Marker) {
+    precomp.markers.push(move marker)
+    sort_markers_deterministic(mut precomp.markers)
+}
+
+pub struct Composition {
+    pub id: str
+    pub name: str
+    pub rate: FrameRate
+    pub width: u32
+    pub height: u32
+    pub duration_frames: u64
+    pub tracks: Vec<Track>
+    pub precomps: Vec<Precomp>
+    pub markers: Vec<Marker>
+    pub allow_overlap: bool
+}
+
+pub fn Composition.new(
+    id: str,
+    name: str,
+    width: u32,
+    height: u32,
+    rate: FrameRate,
+    duration_frames: u64
+) -> Composition {
+    Composition {
+        id: id.clone()
+        name: name.clone()
+        rate
+        width
+        height
+        duration_frames
+        tracks: Vec.new<Track>()
+        precomps: Vec.new<Precomp>()
+        markers: Vec.new<Marker>()
+        allow_overlap: false
+    }
+}
+
+pub fn Composition.add_track(mut comp: Composition, move track: Track) {
+    comp.tracks.push(move track)
+}
+
+pub fn Composition.add_precomp(mut comp: Composition, move precomp: Precomp) {
+    comp.precomps.push(move precomp)
+}
+
+pub fn Composition.add_marker(mut comp: Composition, move marker: Marker) {
+    comp.markers.push(move marker)
+    sort_markers_deterministic(mut comp.markers)
+}
+
+pub fn Composition.add_clip(
+    mut comp: Composition,
+    track_idx: u64,
+    move clip: Clip,
+    policy: OverlapPolicy
+) fails { TimelineError } {
+    for i in 0u64..comp.tracks.len() {
+        if comp.tracks[i].index == track_idx {
+            comp.tracks[i].add_clip_with_policy(move clip, policy)?
+            return
+        }
+    }
+    fail TimelineError.TrackNotFound { track_idx }
+}
+
+pub fn Composition.markers_in_range(
+    comp: Composition,
+    start_frame: u64,
+    end_frame: u64
+) -> Vec<Marker> {
+    let out = Vec.new<Marker>()
+    for i in 0u64..comp.markers.len() {
+        let m = comp.markers[i]
+        let m_end = if m.duration_frames == 0u64 {
+            m.frame + 1u64
+        } else {
+            m.frame + m.duration_frames
+        }
+        if m.frame < end_frame && m_end > start_frame {
+            out.push(m.duplicate())
+        }
+    }
+    sort_markers_deterministic(mut out)
+    out
+}
+
+priv fn find_precomp_index(comp: Composition, precomp_id: str) -> Option<u64> {
+    for i in 0u64..comp.precomps.len() {
+        if comp.precomps[i].id == precomp_id {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn validate_tracks_precomp_refs(
+    comp: Composition,
+    tracks: Vec<Track>,
+    stack: Vec<str>,
+    depth: u64
+) fails { TimelineError } {
+    for ti in 0u64..tracks.len() {
+        let track = tracks[ti]
+        for ci in 0u64..track.clips.len() {
+            let clip = track.clips[ci]
+            match clip.precomp_id {
+                .None => {}
+                .Some(pid) => {
+                    if str_vec_contains(stack, pid) {
+                        fail TimelineError.CyclicPrecomp {
+                            precomp_id: pid.clone()
+                            chain: format_cycle_chain(stack, pid)
+                        }
+                    }
+                    if depth >= MAX_PRECOMP_DEPTH {
+                        fail TimelineError.MaxPrecompDepthExceeded {
+                            precomp_id: pid.clone()
+                            max_depth: MAX_PRECOMP_DEPTH
+                        }
+                    }
+                    let idx = match find_precomp_index(comp, pid) {
+                        .Some(i) => i
+                        .None => fail TimelineError.MissingPrecomp { precomp_id: pid.clone() }
+                    }
+                    let next_stack = push_str_stack(stack, pid)
+                    validate_tracks_precomp_refs(comp, comp.precomps[idx].tracks, next_stack, depth + 1u64)?
+                }
+            }
+        }
+    }
+}
+
+pub fn validate_precomps(comp: Composition) fails { TimelineError } {
+    let stack = Vec.new<str>()
+    stack.push(comp.id.clone())
+    validate_tracks_precomp_refs(comp, comp.tracks, stack, 0u64)?
+    for i in 0u64..comp.precomps.len() {
+        let p = comp.precomps[i]
+        let p_stack = Vec.new<str>()
+        p_stack.push(p.id.clone())
+        validate_tracks_precomp_refs(comp, p.tracks, p_stack, 1u64)?
+    }
+}
+
+pub fn validate_composition(comp: Composition) fails { TimelineError } {
+    for i in 0u64..comp.tracks.len() {
+        comp.tracks[i].validate_overlaps()?
+    }
+    for pi in 0u64..comp.precomps.len() {
+        let p = comp.precomps[pi]
+        for ti in 0u64..p.tracks.len() {
+            p.tracks[ti].validate_overlaps()?
+        }
+    }
+    validate_precomps(comp)?
+}
+
+pub struct RenderLayer {
+    pub track_idx: u64
+    pub clip_id: u64
+    pub source_id: str
+    pub source_frame: u64
+    pub opacity: f64
+    pub in_transition_kind: TransitionKind
+    pub in_transition_weight: f64
+    pub out_transition_kind: TransitionKind
+    pub out_transition_weight: f64
+    pub crossfade_weight: f64
+    pub nest_depth: u64
+    pub precomp_path: str
+}
+
+pub struct ActiveAudioClip {
+    pub track_idx: u64
+    pub clip_id: u64
+    pub source_id: str
+    pub source_frame: u64
+    pub gain: f64
+    pub crossfade_weight: f64
+    pub nest_depth: u64
+    pub precomp_path: str
+}
+
+pub struct ActiveCaptionClip {
+    pub track_idx: u64
+    pub clip_id: u64
+    pub text: str
+    pub opacity: f64
+    pub crossfade_weight: f64
+    pub nest_depth: u64
+}
+
+pub struct ActiveDataClip {
+    pub track_idx: u64
+    pub clip_id: u64
+    pub source_id: str
+    pub payload: str
+    pub source_frame: u64
+    pub nest_depth: u64
+}
+
+pub struct FrameEvalPlan {
+    pub frame: u64
+    pub timecode: Timecode
+    pub in_bounds: bool
+    pub video_layers: Vec<RenderLayer>
+    pub audio_clips: Vec<ActiveAudioClip>
+    pub caption_clips: Vec<ActiveCaptionClip>
+    pub data_clips: Vec<ActiveDataClip>
+    pub active_markers: Vec<Marker>
+}
+
+priv fn compute_in_weight(tr: Transition, local_frame: u64) -> f64 {
+    if tr.kind == TransitionKind.None || tr.duration_frames == 0u64 {
+        return 1.0
+    }
+    if local_frame >= tr.duration_frames {
+        1.0
+    } else {
+        clamp01(local_frame.to_f64() / tr.duration_frames.to_f64())
+    }
+}
+
+priv fn compute_out_weight(tr: Transition, local_frame: u64, clip_duration: u64) -> f64 {
+    if tr.kind == TransitionKind.None || tr.duration_frames == 0u64 || clip_duration == 0u64 {
+        return 1.0
+    }
+    let rem = if clip_duration > local_frame + 1u64 {
+        clip_duration - 1u64 - local_frame
+    } else {
+        0u64
+    }
+    if rem >= tr.duration_frames {
+        1.0
+    } else {
+        clamp01(rem.to_f64() / tr.duration_frames.to_f64())
+    }
+}
+
+priv fn any_solo_for_kind(tracks: Vec<Track>, kind: TrackKind) -> bool {
+    for i in 0u64..tracks.len() {
+        let t = tracks[i]
+        if t.kind == kind && !t.muted && t.solo {
+            return true
+        }
+    }
+    false
+}
+
+priv fn track_indices_sorted(tracks: Vec<Track>) -> Vec<u64> {
+    let order = Vec.with_capacity<u64>(tracks.len())
+    for i in 0u64..tracks.len() {
+        order.push(i)
+    }
+    for i in 1u64..order.len() {
+        let j = i
+        while j > 0u64 {
+            let cur_t = tracks[order[j]]
+            let prev_t = tracks[order[j - 1u64]]
+            if cur_t.index >= prev_t.index {
+                break ()
+            }
+            order.swap(j, j - 1u64)
+            j = j - 1u64
+        }
+    }
+    order
+}
+
+priv fn eval_tracks_into_plan(
+    comp: Composition,
+    tracks: Vec<Track>,
+    frame: u64,
+    parent_opacity: f64,
+    parent_gain: f64,
+    depth: u64,
+    path: str,
+    stack: Vec<str>,
+    mut video_layers: Vec<RenderLayer>,
+    mut audio_clips: Vec<ActiveAudioClip>,
+    mut caption_clips: Vec<ActiveCaptionClip>,
+    mut data_clips: Vec<ActiveDataClip>
+) fails { TimelineError } {
+    let solo_video = any_solo_for_kind(tracks, TrackKind.Video)
+    let solo_audio = any_solo_for_kind(tracks, TrackKind.Audio)
+    let solo_caption = any_solo_for_kind(tracks, TrackKind.Caption)
+    let solo_data = any_solo_for_kind(tracks, TrackKind.Data)
+    let order = track_indices_sorted(tracks)
+
+    for oi in 0u64..order.len() {
+        let track = tracks[order[oi]]
+        if track.muted {
+            continue
+        }
+        let kind_solo = match track.kind {
+            .Video => solo_video
+            .Audio => solo_audio
+            .Caption => solo_caption
+            .Data => solo_data
+        }
+        if kind_solo && !track.solo {
+            continue
+        }
+        let t_opacity = clamp01(track.opacity)
+        let t_gain = clamp_nonneg(track.gain)
+
+        for ci in 0u64..track.clips.len() {
+            let clip = track.clips[ci]
+            if clip.muted || clip.duration_frames == 0u64 {
+                continue
+            }
+            if frame < clip.timeline_start || frame >= clip.timeline_end() {
+                continue
+            }
+            let src_frame = match sample_source_frame(clip, frame) {
+                .Some(sf) => sf
+                .None => continue
+            }
+            let local_frame = frame - clip.timeline_start
+            let w_in = compute_in_weight(clip.in_transition, local_frame)
+            let w_out = compute_out_weight(clip.out_transition, local_frame, clip.duration_frames)
+            let xfade = clamp01(w_in * w_out)
+            let clip_op = clamp01(clip.opacity)
+            let clip_gain = clamp_nonneg(clip.gain)
+            let eff_opacity = clamp01(parent_opacity * t_opacity * clip_op * xfade)
+            let eff_gain = clamp_nonneg(parent_gain * t_gain * clip_gain * xfade)
+
+            match clip.precomp_id {
+                .Some(pid) => {
+                    if str_vec_contains(stack, pid) {
+                        fail TimelineError.CyclicPrecomp {
+                            precomp_id: pid.clone()
+                            chain: format_cycle_chain(stack, pid)
+                        }
+                    }
+                    if depth >= MAX_PRECOMP_DEPTH {
+                        fail TimelineError.MaxPrecompDepthExceeded {
+                            precomp_id: pid.clone()
+                            max_depth: MAX_PRECOMP_DEPTH
+                        }
+                    }
+                    let idx = match find_precomp_index(comp, pid) {
+                        .Some(i) => i
+                        .None => fail TimelineError.MissingPrecomp { precomp_id: pid.clone() }
+                    }
+                    let child = comp.precomps[idx]
+                    let child_path = join_path(path, pid)
+                    let next_stack = push_str_stack(stack, pid)
+                    eval_tracks_into_plan(
+                        comp,
+                        child.tracks,
+                        src_frame,
+                        eff_opacity,
+                        eff_gain,
+                        depth + 1u64,
+                        child_path,
+                        next_stack,
+                        mut video_layers,
+                        mut audio_clips,
+                        mut caption_clips,
+                        mut data_clips
+                    )?
+                }
+                .None => {
+                    match track.kind {
+                        .Video => {
+                            video_layers.push(RenderLayer {
+                                track_idx: track.index
+                                clip_id: clip.id
+                                source_id: clip.source_id.clone()
+                                source_frame: src_frame
+                                opacity: eff_opacity
+                                in_transition_kind: clip.in_transition.kind
+                                in_transition_weight: w_in
+                                out_transition_kind: clip.out_transition.kind
+                                out_transition_weight: w_out
+                                crossfade_weight: xfade
+                                nest_depth: depth
+                                precomp_path: path.clone()
+                            })
+                        }
+                        .Audio => {
+                            audio_clips.push(ActiveAudioClip {
+                                track_idx: track.index
+                                clip_id: clip.id
+                                source_id: clip.source_id.clone()
+                                source_frame: src_frame
+                                gain: eff_gain
+                                crossfade_weight: xfade
+                                nest_depth: depth
+                                precomp_path: path.clone()
+                            })
+                        }
+                        .Caption => {
+                            caption_clips.push(ActiveCaptionClip {
+                                track_idx: track.index
+                                clip_id: clip.id
+                                text: clip.text.clone()
+                                opacity: eff_opacity
+                                crossfade_weight: xfade
+                                nest_depth: depth
+                            })
+                        }
+                        .Data => {
+                            data_clips.push(ActiveDataClip {
+                                track_idx: track.index
+                                clip_id: clip.id
+                                source_id: clip.source_id.clone()
+                                payload: clip.text.clone()
+                                source_frame: src_frame
+                                nest_depth: depth
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn evaluate_frame(comp: Composition, frame: u64) -> FrameEvalPlan fails { TimelineError } {
+    let tc = frame_to_timecode(frame, comp.rate)
+    let in_bounds = frame < comp.duration_frames
+    let video_layers = Vec.new<RenderLayer>()
+    let audio_clips = Vec.new<ActiveAudioClip>()
+    let caption_clips = Vec.new<ActiveCaptionClip>()
+    let data_clips = Vec.new<ActiveDataClip>()
+    let stack = Vec.new<str>()
+    stack.push(comp.id.clone())
+
+    eval_tracks_into_plan(
+        comp,
+        comp.tracks,
+        frame,
+        1.0,
+        1.0,
+        0u64,
+        "",
+        stack,
+        mut video_layers,
+        mut audio_clips,
+        mut caption_clips,
+        mut data_clips
+    )?
+
+    let active_markers = Vec.new<Marker>()
+    for i in 0u64..comp.markers.len() {
+        let m = comp.markers[i]
+        if m.is_active_at(frame) {
+            active_markers.push(m.duplicate())
+        }
+    }
+    sort_markers_deterministic(mut active_markers)
+
+    FrameEvalPlan {
+        frame
+        timecode: tc
+        in_bounds
+        video_layers: move video_layers
+        audio_clips: move audio_clips
+        caption_clips: move caption_clips
+        data_clips: move data_clips
+        active_markers: move active_markers
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Deterministic CMX 3600 EDL, OTIO-Lite JSON & Canonical Snapshots
+// ---------------------------------------------------------------------------
+
+priv fn push_edl_reel(mut buf: std.bytes.Bytes, source_id: str) {
+    let written = 0u64
+    for i in 0u64..source_id.len() {
+        if written >= 8u64 {
+            break ()
+        }
+        let b = source_id.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            buf.push_byte(b - 32u8)
+            written = written + 1u64
+        } else if (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 {
+            buf.push_byte(b)
+            written = written + 1u64
+        }
+    }
+    if written == 0u64 {
+        buf.push_str("AX")
+        written = 2u64
+    }
+    while written < 8u64 {
+        buf.push_byte(32u8)
+        written = written + 1u64
+    }
+}
+
+priv struct EdlEvent {
+    pub track_idx: u64
+    pub kind: TrackKind
+    pub clip: Clip
+}
+
+priv fn sort_edl_events(mut events: Vec<EdlEvent>) {
+    let n = events.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 {
+            let cur = events[j]
+            let prev = events[j - 1u64]
+            let before = if cur.clip.timeline_start != prev.clip.timeline_start {
+                cur.clip.timeline_start < prev.clip.timeline_start
+            } else if cur.track_idx != prev.track_idx {
+                cur.track_idx < prev.track_idx
+            } else {
+                cur.clip.id < prev.clip.id
+            }
+            if !before {
+                break ()
+            }
+            events.swap(j, j - 1u64)
+            j = j - 1u64
+        }
+    }
+}
+
+pub fn export_edl(comp: Composition) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("TITLE: ")
+    buf.push_str(comp.name)
+    buf.push_byte(10u8)
+    buf.push_str("FCM: ")
+    if comp.rate.drop_frame {
+        buf.push_str("DROP FRAME\n")
+    } else {
+        buf.push_str("NON-DROP FRAME\n")
+    }
+
+    let events = Vec.new<EdlEvent>()
+    for ti in 0u64..comp.tracks.len() {
+        let track = comp.tracks[ti]
+        if track.muted {
+            continue
+        }
+        if track.kind != TrackKind.Video && track.kind != TrackKind.Audio {
+            continue
+        }
+        for ci in 0u64..track.clips.len() {
+            let clip = track.clips[ci]
+            if clip.muted || clip.duration_frames == 0u64 {
+                continue
+            }
+            events.push(EdlEvent {
+                track_idx: track.index
+                kind: track.kind
+                clip: clip.duplicate()
+            })
+        }
+    }
+    sort_edl_events(mut events)
+
+    for ei in 0u64..events.len() {
+        let ev = events[ei]
+        let clip = ev.clip
+        buf.push_byte(10u8)
+        push_padded_u64(mut buf, ei + 1u64, 3u64)
+        buf.push_str("  ")
+        push_edl_reel(mut buf, clip.source_id)
+        buf.push_byte(32u8)
+        match ev.kind {
+            .Video => buf.push_str("V     ")
+            .Audio => buf.push_str("AA    ")
+            .Caption => buf.push_str("NONE  ")
+            .Data => buf.push_str("NONE  ")
+        }
+        if clip.in_transition.kind == TransitionKind.CrossDissolve
+            && clip.in_transition.duration_frames > 0u64
+        {
+            buf.push_str("D    ")
+            push_padded_u64(mut buf, clip.in_transition.duration_frames, 3u64)
+            buf.push_byte(32u8)
+        } else if (clip.in_transition.kind == TransitionKind.WipeLeft
+            || clip.in_transition.kind == TransitionKind.WipeRight)
+            && clip.in_transition.duration_frames > 0u64
+        {
+            buf.push_str("W001 ")
+            push_padded_u64(mut buf, clip.in_transition.duration_frames, 3u64)
+            buf.push_byte(32u8)
+        } else {
+            buf.push_str("C        ")
+        }
+        let src_in = clip.source_in
+        let src_span = clip.time_remap.eval_offset(clip.speed_x1000, clip.duration_frames)
+        let src_out = src_in + src_span
+        let rec_in = clip.timeline_start
+        let rec_out = clip.timeline_end()
+
+        buf.push_str(frame_to_timecode(src_in, comp.rate).format())
+        buf.push_byte(32u8)
+        buf.push_str(frame_to_timecode(src_out, comp.rate).format())
+        buf.push_byte(32u8)
+        buf.push_str(frame_to_timecode(rec_in, comp.rate).format())
+        buf.push_byte(32u8)
+        buf.push_str(frame_to_timecode(rec_out, comp.rate).format())
+        buf.push_byte(10u8)
+        buf.push_str("* FROM CLIP NAME: ")
+        buf.push_str(clip.name)
+        buf.push_byte(10u8)
+        if clip.speed_x1000 != 1000u64 || !clip.time_remap.is_empty() {
+            buf.push_str("M2   ")
+            push_edl_reel(mut buf, clip.source_id)
+            buf.push_byte(32u8)
+            let eff_fps = (comp.rate.fps_f64() * clip.speed_x1000.to_f64()) / 1000.0
+            push_fixed_4(mut buf, eff_fps)
+            buf.push_byte(32u8)
+            buf.push_str(frame_to_timecode(src_in, comp.rate).format())
+            buf.push_byte(10u8)
+        }
+    }
+
+    if comp.markers.len() > 0u64 {
+        let sorted_m = Vec.with_capacity<Marker>(comp.markers.len())
+        for i in 0u64..comp.markers.len() {
+            sorted_m.push(comp.markers[i].duplicate())
+        }
+        sort_markers_deterministic(mut sorted_m)
+        buf.push_byte(10u8)
+        for i in 0u64..sorted_m.len() {
+            let m = sorted_m[i]
+            buf.push_str("* LOC: ")
+            buf.push_str(frame_to_timecode(m.frame, comp.rate).format())
+            buf.push_byte(32u8)
+            buf.push_str(m.kind.as_str())
+            buf.push_byte(32u8)
+            buf.push_str(m.label)
+            buf.push_byte(10u8)
+        }
+    }
+
+    buf.into_str_lossy()
+}
+
+priv fn push_otio_rational_time(mut buf: std.bytes.Bytes, value: u64, rate: FrameRate) {
+    buf.push_str("{\"OTIO_SCHEMA\":\"RationalTime.1\",\"rate\":")
+    push_fixed_4(mut buf, rate.fps_f64())
+    buf.push_str(",\"value\":")
+    buf.push_u64(value)
+    buf.push_byte(125u8)
+}
+
+priv fn push_otio_time_range(mut buf: std.bytes.Bytes, start: u64, duration: u64, rate: FrameRate) {
+    buf.push_str("{\"OTIO_SCHEMA\":\"TimeRange.1\",\"duration\":")
+    push_otio_rational_time(mut buf, duration, rate)
+    buf.push_str(",\"start_time\":")
+    push_otio_rational_time(mut buf, start, rate)
+    buf.push_byte(125u8)
+}
+
+priv fn push_otio_markers(mut buf: std.bytes.Bytes, markers: Vec<Marker>, rate: FrameRate) {
+    let sorted = Vec.with_capacity<Marker>(markers.len())
+    for i in 0u64..markers.len() {
+        sorted.push(markers[i].duplicate())
+    }
+    sort_markers_deterministic(mut sorted)
+    buf.push_byte(91u8)
+    for i in 0u64..sorted.len() {
+        if i > 0u64 {
+            buf.push_byte(44u8)
+        }
+        let m = sorted[i]
+        buf.push_str("{\"OTIO_SCHEMA\":\"Marker.2\",\"color\":")
+        push_json_str(mut buf, m.color_hex)
+        buf.push_str(",\"marked_range\":")
+        push_otio_time_range(mut buf, m.frame, m.duration_frames, rate)
+        buf.push_str(",\"metadata\":{\"id\":")
+        buf.push_u64(m.id)
+        buf.push_str(",\"kind\":")
+        push_json_str(mut buf, m.kind.as_str())
+        buf.push_str("},\"name\":")
+        push_json_str(mut buf, m.label)
+        buf.push_byte(125u8)
+    }
+    buf.push_byte(93u8)
+}
+
+priv fn push_otio_track(mut buf: std.bytes.Bytes, track: Track, rate: FrameRate) {
+    let sorted = Vec.with_capacity<Clip>(track.clips.len())
+    for i in 0u64..track.clips.len() {
+        sorted.push(track.clips[i].duplicate())
+    }
+    sort_clips_deterministic(mut sorted)
+
+    buf.push_str("{\"OTIO_SCHEMA\":\"Track.1\",\"children\":[")
+    let cursor = 0u64
+    let emitted = 0u64
+    for ci in 0u64..sorted.len() {
+        let clip = sorted[ci]
+        if clip.timeline_start > cursor {
+            if emitted > 0u64 {
+                buf.push_byte(44u8)
+            }
+            let gap_dur = clip.timeline_start - cursor
+            buf.push_str("{\"OTIO_SCHEMA\":\"Gap.1\",\"name\":\"gap\",\"source_range\":")
+            push_otio_time_range(mut buf, 0u64, gap_dur, rate)
+            buf.push_byte(125u8)
+            emitted = emitted + 1u64
+        }
+        if emitted > 0u64 {
+            buf.push_byte(44u8)
+        }
+        buf.push_str("{\"OTIO_SCHEMA\":\"Clip.1\",\"effects\":[")
+        if clip.speed_x1000 != 1000u64 || !clip.time_remap.is_empty() {
+            buf.push_str("{\"OTIO_SCHEMA\":\"LinearTimeWarp.1\",\"name\":\"time_remap\",\"time_scalar\":")
+            push_fixed_4(mut buf, clip.speed_x1000.to_f64() / 1000.0)
+            buf.push_byte(125u8)
+        }
+        buf.push_str("],\"media_reference\":{\"OTIO_SCHEMA\":\"ExternalReference.1\",\"target_url\":")
+        push_json_str(mut buf, clip.source_id)
+        buf.push_str("},\"metadata\":{\"clip_id\":")
+        buf.push_u64(clip.id)
+        buf.push_str(",\"in_transition\":")
+        push_json_str(mut buf, clip.in_transition.kind.as_str())
+        buf.push_str(",\"muted\":")
+        buf.push_str(if clip.muted { "true" } else { "false" })
+        buf.push_str(",\"opacity\":")
+        push_fixed_4(mut buf, clamp01(clip.opacity))
+        buf.push_str(",\"out_of_range\":")
+        push_json_str(mut buf, clip.out_of_range.as_str())
+        buf.push_str(",\"out_transition\":")
+        push_json_str(mut buf, clip.out_transition.kind.as_str())
+        buf.push_str(",\"timeline_start\":")
+        buf.push_u64(clip.timeline_start)
+        match clip.precomp_id {
+            .Some(pid) => {
+                buf.push_str(",\"precomp_id\":")
+                push_json_str(mut buf, pid)
+            }
+            .None => {}
+        }
+        buf.push_str("},\"name\":")
+        push_json_str(mut buf, clip.name)
+        buf.push_str(",\"source_range\":")
+        push_otio_time_range(mut buf, clip.source_in, clip.duration_frames, rate)
+        buf.push_byte(125u8)
+        emitted = emitted + 1u64
+        let c_end = clip.timeline_end()
+        if c_end > cursor {
+            cursor = c_end
+        }
+    }
+    buf.push_str("],\"kind\":")
+    push_json_str(mut buf, track.kind.as_str())
+    buf.push_str(",\"metadata\":{\"index\":")
+    buf.push_u64(track.index)
+    buf.push_str(",\"muted\":")
+    buf.push_str(if track.muted { "true" } else { "false" })
+    buf.push_str(",\"solo\":")
+    buf.push_str(if track.solo { "true" } else { "false" })
+    buf.push_str("},\"name\":")
+    push_json_str(mut buf, track.name)
+    buf.push_byte(125u8)
+}
+
+pub fn export_otio_json(comp: Composition) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"OTIO_SCHEMA\":\"Timeline.1\",\"global_start_time\":")
+    push_otio_rational_time(mut buf, 0u64, comp.rate)
+    buf.push_str(",\"markers\":")
+    push_otio_markers(mut buf, comp.markers, comp.rate)
+    buf.push_str(",\"metadata\":{\"drop_frame\":")
+    buf.push_str(if comp.rate.drop_frame { "true" } else { "false" })
+    buf.push_str(",\"duration_frames\":")
+    buf.push_u64(comp.duration_frames)
+    buf.push_str(",\"height\":")
+    buf.push_u64(comp.height.to_u64())
+    buf.push_str(",\"id\":")
+    push_json_str(mut buf, comp.id)
+    buf.push_str(",\"rate_den\":")
+    buf.push_u64(comp.rate.den)
+    buf.push_str(",\"rate_num\":")
+    buf.push_u64(comp.rate.num)
+    buf.push_str(",\"width\":")
+    buf.push_u64(comp.width.to_u64())
+    buf.push_str("},\"name\":")
+    push_json_str(mut buf, comp.name)
+    buf.push_str(",\"tracks\":{\"OTIO_SCHEMA\":\"Stack.1\",\"children\":[")
+    let order = track_indices_sorted(comp.tracks)
+    for i in 0u64..order.len() {
+        if i > 0u64 {
+            buf.push_byte(44u8)
+        }
+        push_otio_track(mut buf, comp.tracks[order[i]], comp.rate)
+    }
+    buf.push_str("],\"name\":\"tracks\"}}")
+    buf.into_str_lossy()
+}
+
+priv fn push_rate_json(mut buf: std.bytes.Bytes, rate: FrameRate) {
+    buf.push_str("{\"den\":")
+    buf.push_u64(rate.den)
+    buf.push_str(",\"drop_frame\":")
+    buf.push_str(if rate.drop_frame { "true" } else { "false" })
+    buf.push_str(",\"num\":")
+    buf.push_u64(rate.num)
+    buf.push_byte(125u8)
+}
+
+priv fn push_track_snapshot_json(mut buf: std.bytes.Bytes, track: Track) {
+    let sorted = Vec.with_capacity<Clip>(track.clips.len())
+    for i in 0u64..track.clips.len() {
+        sorted.push(track.clips[i].duplicate())
+    }
+    sort_clips_deterministic(mut sorted)
+    buf.push_str("{\"allow_overlap\":")
+    buf.push_str(if track.allow_overlap { "true" } else { "false" })
+    buf.push_str(",\"clips\":[")
+    for ci in 0u64..sorted.len() {
+        if ci > 0u64 {
+            buf.push_byte(44u8)
+        }
+        let c = sorted[ci]
+        buf.push_str("{\"duration_frames\":")
+        buf.push_u64(c.duration_frames)
+        buf.push_str(",\"gain\":")
+        push_fixed_4(mut buf, clamp_nonneg(c.gain))
+        buf.push_str(",\"id\":")
+        buf.push_u64(c.id)
+        buf.push_str(",\"in_transition\":{\"duration_frames\":")
+        buf.push_u64(c.in_transition.duration_frames)
+        buf.push_str(",\"kind\":")
+        push_json_str(mut buf, c.in_transition.kind.as_str())
+        buf.push_str("},\"muted\":")
+        buf.push_str(if c.muted { "true" } else { "false" })
+        buf.push_str(",\"name\":")
+        push_json_str(mut buf, c.name)
+        buf.push_str(",\"opacity\":")
+        push_fixed_4(mut buf, clamp01(c.opacity))
+        buf.push_str(",\"out_of_range\":")
+        push_json_str(mut buf, c.out_of_range.as_str())
+        buf.push_str(",\"out_transition\":{\"duration_frames\":")
+        buf.push_u64(c.out_transition.duration_frames)
+        buf.push_str(",\"kind\":")
+        push_json_str(mut buf, c.out_transition.kind.as_str())
+        buf.push_str("},\"precomp_id\":")
+        match c.precomp_id {
+            .Some(pid) => push_json_str(mut buf, pid)
+            .None => buf.push_str("null")
+        }
+        buf.push_str(",\"remap_segments\":")
+        buf.push_u64(c.time_remap.segments.len())
+        buf.push_str(",\"source_duration_frames\":")
+        buf.push_u64(c.source_duration_frames)
+        buf.push_str(",\"source_id\":")
+        push_json_str(mut buf, c.source_id)
+        buf.push_str(",\"source_in\":")
+        buf.push_u64(c.source_in)
+        buf.push_str(",\"speed_x1000\":")
+        buf.push_u64(c.speed_x1000)
+        buf.push_str(",\"timeline_start\":")
+        buf.push_u64(c.timeline_start)
+        buf.push_str(",\"track_idx\":")
+        buf.push_u64(c.track_idx)
+        buf.push_byte(125u8)
+    }
+    buf.push_str("],\"gain\":")
+    push_fixed_4(mut buf, clamp_nonneg(track.gain))
+    buf.push_str(",\"index\":")
+    buf.push_u64(track.index)
+    buf.push_str(",\"kind\":")
+    push_json_str(mut buf, track.kind.as_str())
+    buf.push_str(",\"muted\":")
+    buf.push_str(if track.muted { "true" } else { "false" })
+    buf.push_str(",\"name\":")
+    push_json_str(mut buf, track.name)
+    buf.push_str(",\"opacity\":")
+    push_fixed_4(mut buf, clamp01(track.opacity))
+    buf.push_str(",\"solo\":")
+    buf.push_str(if track.solo { "true" } else { "false" })
+    buf.push_byte(125u8)
+}
+
+pub fn snapshot_json(comp: Composition) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"allow_overlap\":")
+    buf.push_str(if comp.allow_overlap { "true" } else { "false" })
+    buf.push_str(",\"duration_frames\":")
+    buf.push_u64(comp.duration_frames)
+    buf.push_str(",\"height\":")
+    buf.push_u64(comp.height.to_u64())
+    buf.push_str(",\"id\":")
+    push_json_str(mut buf, comp.id)
+    buf.push_str(",\"markers\":")
+    push_otio_markers(mut buf, comp.markers, comp.rate)
+    buf.push_str(",\"name\":")
+    push_json_str(mut buf, comp.name)
+    buf.push_str(",\"precomps\":[")
+    for pi in 0u64..comp.precomps.len() {
+        if pi > 0u64 {
+            buf.push_byte(44u8)
+        }
+        let p = comp.precomps[pi]
+        buf.push_str("{\"duration_frames\":")
+        buf.push_u64(p.duration_frames)
+        buf.push_str(",\"id\":")
+        push_json_str(mut buf, p.id)
+        buf.push_str(",\"name\":")
+        push_json_str(mut buf, p.name)
+        buf.push_str(",\"rate\":")
+        push_rate_json(mut buf, p.rate)
+        buf.push_str(",\"tracks\":[")
+        let po = track_indices_sorted(p.tracks)
+        for ti in 0u64..po.len() {
+            if ti > 0u64 {
+                buf.push_byte(44u8)
+            }
+            push_track_snapshot_json(mut buf, p.tracks[po[ti]])
+        }
+        buf.push_str("]}")
+    }
+    buf.push_str("],\"rate\":")
+    push_rate_json(mut buf, comp.rate)
+    buf.push_str(",\"tracks\":[")
+    let order = track_indices_sorted(comp.tracks)
+    for ti in 0u64..order.len() {
+        if ti > 0u64 {
+            buf.push_byte(44u8)
+        }
+        push_track_snapshot_json(mut buf, comp.tracks[order[ti]])
+    }
+    buf.push_str("],\"width\":")
+    buf.push_u64(comp.width.to_u64())
+    buf.push_byte(125u8)
+    buf.into_str_lossy()
+}
+
+pub fn plan_snapshot_json(plan: FrameEvalPlan) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"active_markers\":")
+    push_otio_markers(mut buf, plan.active_markers, plan.timecode.rate)
+    buf.push_str(",\"audio_clips\":[")
+    for i in 0u64..plan.audio_clips.len() {
+        if i > 0u64 {
+            buf.push_byte(44u8)
+        }
+        let a = plan.audio_clips[i]
+        buf.push_str("{\"clip_id\":")
+        buf.push_u64(a.clip_id)
+        buf.push_str(",\"crossfade_weight\":")
+        push_fixed_4(mut buf, a.crossfade_weight)
+        buf.push_str(",\"gain\":")
+        push_fixed_4(mut buf, a.gain)
+        buf.push_str(",\"nest_depth\":")
+        buf.push_u64(a.nest_depth)
+        buf.push_str(",\"precomp_path\":")
+        push_json_str(mut buf, a.precomp_path)
+        buf.push_str(",\"source_frame\":")
+        buf.push_u64(a.source_frame)
+        buf.push_str(",\"source_id\":")
+        push_json_str(mut buf, a.source_id)
+        buf.push_str(",\"track_idx\":")
+        buf.push_u64(a.track_idx)
+        buf.push_byte(125u8)
+    }
+    buf.push_str("],\"caption_clips\":[")
+    for i in 0u64..plan.caption_clips.len() {
+        if i > 0u64 {
+            buf.push_byte(44u8)
+        }
+        let c = plan.caption_clips[i]
+        buf.push_str("{\"clip_id\":")
+        buf.push_u64(c.clip_id)
+        buf.push_str(",\"crossfade_weight\":")
+        push_fixed_4(mut buf, c.crossfade_weight)
+        buf.push_str(",\"nest_depth\":")
+        buf.push_u64(c.nest_depth)
+        buf.push_str(",\"opacity\":")
+        push_fixed_4(mut buf, c.opacity)
+        buf.push_str(",\"text\":")
+        push_json_str(mut buf, c.text)
+        buf.push_str(",\"track_idx\":")
+        buf.push_u64(c.track_idx)
+        buf.push_byte(125u8)
+    }
+    buf.push_str("],\"data_clips\":[")
+    for i in 0u64..plan.data_clips.len() {
+        if i > 0u64 {
+            buf.push_byte(44u8)
+        }
+        let d = plan.data_clips[i]
+        buf.push_str("{\"clip_id\":")
+        buf.push_u64(d.clip_id)
+        buf.push_str(",\"nest_depth\":")
+        buf.push_u64(d.nest_depth)
+        buf.push_str(",\"payload\":")
+        push_json_str(mut buf, d.payload)
+        buf.push_str(",\"source_frame\":")
+        buf.push_u64(d.source_frame)
+        buf.push_str(",\"source_id\":")
+        push_json_str(mut buf, d.source_id)
+        buf.push_str(",\"track_idx\":")
+        buf.push_u64(d.track_idx)
+        buf.push_byte(125u8)
+    }
+    buf.push_str("],\"frame\":")
+    buf.push_u64(plan.frame)
+    buf.push_str(",\"in_bounds\":")
+    buf.push_str(if plan.in_bounds { "true" } else { "false" })
+    buf.push_str(",\"timecode\":")
+    push_json_str(mut buf, plan.timecode.format())
+    buf.push_str(",\"video_layers\":[")
+    for i in 0u64..plan.video_layers.len() {
+        if i > 0u64 {
+            buf.push_byte(44u8)
+        }
+        let v = plan.video_layers[i]
+        buf.push_str("{\"clip_id\":")
+        buf.push_u64(v.clip_id)
+        buf.push_str(",\"crossfade_weight\":")
+        push_fixed_4(mut buf, v.crossfade_weight)
+        buf.push_str(",\"in_transition_kind\":")
+        push_json_str(mut buf, v.in_transition_kind.as_str())
+        buf.push_str(",\"in_transition_weight\":")
+        push_fixed_4(mut buf, v.in_transition_weight)
+        buf.push_str(",\"nest_depth\":")
+        buf.push_u64(v.nest_depth)
+        buf.push_str(",\"opacity\":")
+        push_fixed_4(mut buf, v.opacity)
+        buf.push_str(",\"out_transition_kind\":")
+        push_json_str(mut buf, v.out_transition_kind.as_str())
+        buf.push_str(",\"out_transition_weight\":")
+        push_fixed_4(mut buf, v.out_transition_weight)
+        buf.push_str(",\"precomp_path\":")
+        push_json_str(mut buf, v.precomp_path)
+        buf.push_str(",\"source_frame\":")
+        buf.push_u64(v.source_frame)
+        buf.push_str(",\"source_id\":")
+        push_json_str(mut buf, v.source_id)
+        buf.push_str(",\"track_idx\":")
+        buf.push_u64(v.track_idx)
+        buf.push_byte(125u8)
+    }
+    buf.push_str("]}")
+    buf.into_str_lossy()
+}
