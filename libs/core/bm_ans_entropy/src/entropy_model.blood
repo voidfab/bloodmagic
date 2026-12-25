@@ -1,0 +1,544 @@
+namespace bm_ans_entropy
+
+/// Minimum probability scale exponent (`M = 256`).
+pub const MIN_SCALE_BITS: u32 = 8u32
+/// Maximum probability scale exponent (`M = 16384`).
+pub const MAX_SCALE_BITS: u32 = 14u32
+/// Default probability scale exponent (`M = 4096`).
+pub const DEFAULT_SCALE_BITS: u32 = 12u32
+/// Lower renormalization bound `L = 1 << 23` for 32-bit byte-aligned rANS.
+pub const RANS_L: u32 = 8388608u32
+/// Upper exclusive state bound `L << 8 = 1 << 31` for 32-bit byte-aligned rANS.
+pub const RANS_UPPER: u32 = 2147483648u32
+/// Minimum tANS/FSE table log (`256` states).
+pub const MIN_TANS_TABLE_LOG: u32 = 8u32
+/// Maximum tANS/FSE table log (`4096` states).
+pub const MAX_TANS_TABLE_LOG: u32 = 12u32
+/// Default tANS/FSE table log (`2048` states).
+pub const DEFAULT_TANS_TABLE_LOG: u32 = 11u32
+/// Maximum canonical Huffman code length in bits.
+pub const MAX_HUFFMAN_BITS: u32 = 15u32
+/// Hard ceiling on decoded output size in bytes (64 MiB).
+pub const HARD_MAX_OUTPUT_BYTES: u64 = 67108864u64
+/// Stream format version.
+pub const STREAM_VERSION: u8 = 1u8
+
+/// Magic header `RAN1` (`0x52414E31`) for single-stream 32-bit rANS.
+pub const RANS1_MAGIC: u32 = 0x52414E31u32
+/// Magic header `RAN4` (`0x52414E34`) for 4-way interleaved 32-bit rANS.
+pub const RANS4_MAGIC: u32 = 0x52414E34u32
+/// Magic header `TANS` (`0x54414E53`) for tANS/FSE streams.
+pub const TANS_MAGIC: u32 = 0x54414E53u32
+/// Magic header `O1AN` (`0x4F31414E`) for Order-1 context rANS streams.
+pub const ORD1_MAGIC: u32 = 0x4F31414Eu32
+/// Magic header `HUFF` (`0x48554646`) for canonical Huffman streams.
+pub const HUFF_MAGIC: u32 = 0x48554646u32
+
+priv const MAX_U32_U64: u64 = 0xffffffffu64
+priv const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325u64
+priv const FNV_PRIME: u64 = 0x00000100000001b3u64
+
+/// Errors returned by entropy modeling, rANS, tANS/FSE, Order-1, and Huffman codecs.
+@derive(Copy)
+pub enum AnsError {
+    Truncated,
+    BadMagic,
+    BadVersion,
+    CorruptStream,
+    InvalidScaleBits,
+    InvalidTableLog,
+    InvalidFrequencies,
+    EmptyAlphabet,
+    OutputTooLarge,
+    BufferTooSmall,
+    Overflow,
+    KraftViolation,
+}
+
+/// 256-symbol byte histogram summary.
+pub struct SymbolHistogram {
+    pub counts: Vec<u64>,
+    pub total: u64,
+    pub active_symbols: u32,
+}
+
+/// Power-of-two normalized frequency distribution with exact mass `M = 1 << scale_bits`.
+pub struct NormalizedModel {
+    pub scale_bits: u32,
+    pub total_mass: u32,
+    pub freqs: Vec<u32>,
+    pub cumul: Vec<u32>,
+    pub active_symbols: u32,
+}
+
+priv fn clamp_max_output(max_output_bytes: u64) -> u64 {
+    if max_output_bytes > HARD_MAX_OUTPUT_BYTES {
+        HARD_MAX_OUTPUT_BYTES
+    } else {
+        max_output_bytes
+    }
+}
+
+priv fn high_bit_u32(val: u32) -> u32 {
+    let v = val
+    let b = 0u32
+    while v > 1u32 {
+        v = v >> 1u32
+        b += 1u32
+    }
+    b
+}
+
+priv fn read_u16_le(bytes: [u8], offset: u64) -> u16 {
+    let b0 = bytes[offset].to_u32()
+    let b1 = bytes[offset + 1u64].to_u32()
+    (b0 | (b1 << 8u32)).to_u16()
+}
+
+priv fn read_u32_le(bytes: [u8], offset: u64) -> u32 {
+    let b0 = bytes[offset].to_u32()
+    let b1 = bytes[offset + 1u64].to_u32()
+    let b2 = bytes[offset + 2u64].to_u32()
+    let b3 = bytes[offset + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn read_u32_be(bytes: [u8], offset: u64) -> u32 {
+    let b0 = bytes[offset].to_u32()
+    let b1 = bytes[offset + 1u64].to_u32()
+    let b2 = bytes[offset + 2u64].to_u32()
+    let b3 = bytes[offset + 3u64].to_u32()
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, value: u16) {
+    let v = value.to_u32()
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, value: u32) {
+    out.push((value & 0xffu32).to_u8())
+    out.push(((value >> 8u32) & 0xffu32).to_u8())
+    out.push(((value >> 16u32) & 0xffu32).to_u8())
+    out.push(((value >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, value: u32) {
+    out.push(((value >> 24u32) & 0xffu32).to_u8())
+    out.push(((value >> 16u32) & 0xffu32).to_u8())
+    out.push(((value >> 8u32) & 0xffu32).to_u8())
+    out.push((value & 0xffu32).to_u8())
+}
+
+priv fn push_varint_u32(mut out: Vec<u8>, value: u32) {
+    let v = value
+    while v >= 0x80u32 {
+        out.push(((v & 0x7fu32) | 0x80u32).to_u8())
+        v = v >> 7u32
+    }
+    out.push(v.to_u8())
+}
+
+priv fn read_varint_u32(bytes: [u8], cursor: u64) -> Result<(u32, u64), AnsError> {
+    let pos = cursor
+    let n = bytes.len()
+    let result = 0u32
+    let shift = 0u32
+    while shift < 35u32 {
+        if pos >= n {
+            return .Err(.Truncated)
+        }
+        let b = bytes[pos].to_u32()
+        pos += 1u64
+        result = result | ((b & 0x7fu32) << shift)
+        if (b & 0x80u32) == 0u32 {
+            return .Ok((result, pos))
+        }
+        shift += 7u32
+    }
+    .Err(.CorruptStream)
+}
+
+priv fn fnv1a_step(h: u64, byte: u8) -> u64 {
+    (h ^ byte.to_u64()).wrapping_mul(FNV_PRIME)
+}
+
+priv fn fnv1a_u64(h: u64, val: u64) -> u64 {
+    let acc = h
+    acc = fnv1a_step(acc, (val & 0xffu64).to_u8())
+    acc = fnv1a_step(acc, ((val >> 8u64) & 0xffu64).to_u8())
+    acc = fnv1a_step(acc, ((val >> 16u64) & 0xffu64).to_u8())
+    acc = fnv1a_step(acc, ((val >> 24u64) & 0xffu64).to_u8())
+    acc = fnv1a_step(acc, ((val >> 32u64) & 0xffu64).to_u8())
+    acc = fnv1a_step(acc, ((val >> 40u64) & 0xffu64).to_u8())
+    acc = fnv1a_step(acc, ((val >> 48u64) & 0xffu64).to_u8())
+    acc = fnv1a_step(acc, ((val >> 56u64) & 0xffu64).to_u8())
+    acc
+}
+
+priv fn fnv1a_str(s: str) -> u64 {
+    let h = FNV_OFFSET_BASIS
+    for i in 0u64..s.len() {
+        h = fnv1a_step(h, s.byte(i))
+    }
+    h
+}
+
+/// Computes the 256-symbol byte histogram of `data`.
+pub fn symbol_histogram(data: [u8]) -> SymbolHistogram {
+    let counts: Vec<u64> = Vec.filled(256u64, 0u64)
+    let n = data.len()
+    for i in 0u64..n {
+        let idx = data[i].to_u64()
+        counts[idx] = counts[idx] + 1u64
+    }
+    let active = 0u32
+    for s in 0u64..256u64 {
+        if counts[s] > 0u64 {
+            active += 1u32
+        }
+    }
+    SymbolHistogram {
+        counts: counts,
+        total: n,
+        active_symbols: active,
+    }
+}
+
+/// Computes exact zero-order Shannon entropy `H(X)` in bits per symbol from `counts`.
+pub fn histogram_entropy_bits(counts: [u64]) -> f64 {
+    let total = 0u64
+    for i in 0u64..counts.len() {
+        total += counts[i]
+    }
+    if total == 0u64 {
+        return 0.0f64
+    }
+    let tf = total.to_f64()
+    let h = 0.0f64
+    for i in 0u64..counts.len() {
+        let c = counts[i]
+        if c > 0u64 {
+            let p = c.to_f64() / tf
+            h -= p * std.f64.log2(p)
+        }
+    }
+    if h < 0.0f64 {
+        0.0f64
+    } else if h > 8.0f64 {
+        8.0f64
+    } else {
+        h
+    }
+}
+
+/// Computes exact zero-order Shannon entropy `H(X)` in bits per symbol of `data`.
+pub fn shannon_entropy_bits(data: [u8]) -> f64 {
+    let hist = symbol_histogram(data)
+    histogram_entropy_bits(hist.counts)
+}
+
+/// Computes exact Order-1 conditional entropy `H(X_t | X_{t-1})` in bits per symbol.
+pub fn conditional_entropy_order1_bits(data: [u8]) -> f64 {
+    let n = data.len()
+    if n <= 1u64 {
+        return 0.0f64
+    }
+    let bigrams: Vec<u64> = Vec.filled(65536u64, 0u64)
+    let ctx_totals: Vec<u64> = Vec.filled(256u64, 0u64)
+    for i in 1u64..n {
+        let prev = data[i - 1u64].to_u64()
+        let curr = data[i].to_u64()
+        let idx = (prev << 8u64) | curr
+        bigrams[idx] = bigrams[idx] + 1u64
+        ctx_totals[prev] = ctx_totals[prev] + 1u64
+    }
+    let total_pairs = (n - 1u64).to_f64()
+    let cond_h = 0.0f64
+    for prev in 0u64..256u64 {
+        let ct = ctx_totals[prev]
+        if ct > 0u64 {
+            let ctf = ct.to_f64()
+            let row_h = 0.0f64
+            let base = prev << 8u64
+            for curr in 0u64..256u64 {
+                let bc = bigrams[base + curr]
+                if bc > 0u64 {
+                    let p = bc.to_f64() / ctf
+                    row_h -= p * std.f64.log2(p)
+                }
+            }
+            cond_h += (ctf / total_pairs) * row_h
+        }
+    }
+    if cond_h < 0.0f64 {
+        0.0f64
+    } else if cond_h > 8.0f64 {
+        8.0f64
+    } else {
+        cond_h
+    }
+}
+
+/// Computes exact Kullback-Leibler divergence `D_KL(P || Q)` in bits per symbol.
+pub fn kl_divergence_bits(p_counts: [u64], q_freqs: [u32]) -> Result<f64, AnsError> {
+    if p_counts.len() != q_freqs.len() || p_counts.is_empty() {
+        return .Err(.InvalidFrequencies)
+    }
+    let p_total = 0u64
+    let q_total = 0u64
+    for i in 0u64..p_counts.len() {
+        p_total += p_counts[i]
+        q_total += q_freqs[i].to_u64()
+    }
+    if p_total == 0u64 || q_total == 0u64 {
+        return .Err(.EmptyAlphabet)
+    }
+    let pf = p_total.to_f64()
+    let qf = q_total.to_f64()
+    let dkl = 0.0f64
+    for i in 0u64..p_counts.len() {
+        let pc = p_counts[i]
+        if pc > 0u64 {
+            let qc = q_freqs[i]
+            if qc == 0u32 {
+                return .Err(.InvalidFrequencies)
+            }
+            let p = pc.to_f64() / pf
+            let q = qc.to_f64() / qf
+            dkl += p * std.f64.log2(p / q)
+        }
+    }
+    if dkl < 0.0f64 {
+        .Ok(0.0f64)
+    } else {
+        .Ok(dkl)
+    }
+}
+
+/// Computes exact KL-divergence redundancy `D_KL(P_data || Q_model)` in bits per symbol.
+pub fn model_redundancy_bits(data: [u8], model: NormalizedModel) -> Result<f64, AnsError> {
+    let hist = symbol_histogram(data)
+    kl_divergence_bits(hist.counts, model.freqs)
+}
+
+/// Validates a normalized 256-entry frequency table sums to `1 << scale_bits`.
+pub fn validate_normalized_freqs(freqs: [u32], scale_bits: u32) -> Result<u32, AnsError> {
+    if scale_bits < MIN_SCALE_BITS || scale_bits > MAX_SCALE_BITS {
+        return .Err(.InvalidScaleBits)
+    }
+    if freqs.len() != 256u64 {
+        return .Err(.InvalidFrequencies)
+    }
+    let target = 1u64 << scale_bits.to_u64()
+    let sum = 0u64
+    let active = 0u32
+    for s in 0u64..256u64 {
+        let f = freqs[s]
+        if f > 0u32 {
+            sum += f.to_u64()
+            active += 1u32
+        }
+    }
+    if active == 0u32 {
+        return .Err(.EmptyAlphabet)
+    }
+    if sum != target {
+        return .Err(.InvalidFrequencies)
+    }
+    .Ok(active)
+}
+
+/// Normalizes 256 symbol counts into preallocated `freqs_out` (len 256) and `cumul_out` (len 257)
+/// with exact sum `1 << scale_bits` and `freq >= 1` for every active symbol, minimizing KL divergence.
+pub fn normalize_frequencies_into(
+    counts: [u64],
+    scale_bits: u32,
+    mut freqs_out: Vec<u32>,
+    mut cumul_out: Vec<u32>,
+) -> Result<u32, AnsError> {
+    if scale_bits < MIN_SCALE_BITS || scale_bits > MAX_SCALE_BITS {
+        return .Err(.InvalidScaleBits)
+    }
+    if counts.len() != 256u64 {
+        return .Err(.InvalidFrequencies)
+    }
+    if freqs_out.len() < 256u64 || cumul_out.len() < 257u64 {
+        return .Err(.BufferTooSmall)
+    }
+    let total = 0u64
+    let active = 0u32
+    let last_active = 0u64
+    for s in 0u64..256u64 {
+        let c = counts[s]
+        if c > 0u64 {
+            total += c
+            active += 1u32
+            last_active = s
+        }
+        freqs_out[s] = 0u32
+    }
+    if active == 0u32 || total == 0u64 {
+        return .Err(.EmptyAlphabet)
+    }
+    let mass = 1u32 << scale_bits
+    if active == 1u32 {
+        freqs_out[last_active] = mass
+        let acc = 0u32
+        for s in 0u64..256u64 {
+            cumul_out[s] = acc
+            acc += freqs_out[s]
+        }
+        cumul_out[256u64] = acc
+        return .Ok(1u32)
+    }
+
+    let tf = total.to_f64()
+    let mf = mass.to_f64()
+    let sum = 0u32
+    for s in 0u64..256u64 {
+        let c = counts[s]
+        if c > 0u64 {
+            let scaled = (c.to_f64() * mf) / tf
+            let f = std.f64.floor(scaled).to_u32()
+            let clamped = if f == 0u32 { 1u32 } else { f }
+            freqs_out[s] = clamped
+            sum += clamped
+        }
+    }
+
+    // Greedy convex KL-minimization: adjust sum to exact `mass` while keeping every active `f >= 1`.
+    while sum < mass {
+        let best_s = 256u64
+        let best_gain = -1.0f64
+        for s in 0u64..256u64 {
+            let c = counts[s]
+            if c > 0u64 {
+                let f = freqs_out[s].to_f64()
+                let gain = c.to_f64() * std.f64.log2((f + 1.0f64) / f)
+                if best_s == 256u64 || gain > best_gain {
+                    best_gain = gain
+                    best_s = s
+                }
+            }
+        }
+        if best_s == 256u64 {
+            return .Err(.InvalidFrequencies)
+        }
+        freqs_out[best_s] = freqs_out[best_s] + 1u32
+        sum += 1u32
+    }
+
+    while sum > mass {
+        let best_s = 256u64
+        let best_cost = 1.0e300f64
+        for s in 0u64..256u64 {
+            let f_u = freqs_out[s]
+            if f_u > 1u32 {
+                let f = f_u.to_f64()
+                let cost = counts[s].to_f64() * std.f64.log2(f / (f - 1.0f64))
+                if best_s == 256u64 || cost < best_cost {
+                    best_cost = cost
+                    best_s = s
+                }
+            }
+        }
+        if best_s == 256u64 {
+            return .Err(.InvalidFrequencies)
+        }
+        freqs_out[best_s] = freqs_out[best_s] - 1u32
+        sum -= 1u32
+    }
+
+    let acc = 0u32
+    for s in 0u64..256u64 {
+        cumul_out[s] = acc
+        acc += freqs_out[s]
+    }
+    cumul_out[256u64] = acc
+    .Ok(active)
+}
+
+/// Normalizes 256 symbol counts into a `NormalizedModel` with exact mass `1 << scale_bits`.
+pub fn normalize_frequencies(counts: [u64], scale_bits: u32) -> Result<NormalizedModel, AnsError> {
+    let freqs: Vec<u32> = Vec.filled(256u64, 0u32)
+    let cumul: Vec<u32> = Vec.filled(257u64, 0u32)
+    let active = match normalize_frequencies_into(counts, scale_bits, mut freqs, mut cumul) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(NormalizedModel {
+        scale_bits: scale_bits,
+        total_mass: 1u32 << scale_bits,
+        freqs: freqs,
+        cumul: cumul,
+        active_symbols: active,
+    })
+}
+
+priv fn write_sparse_freqs(mut out: Vec<u8>, freqs: [u32], active_symbols: u32) {
+    push_u16_le(mut out, active_symbols.to_u16())
+    for s in 0u64..256u64 {
+        let f = freqs[s]
+        if f > 0u32 {
+            out.push(s.to_u8())
+            push_varint_u32(mut out, f)
+        }
+    }
+}
+
+priv fn read_sparse_freqs_into(
+    bytes: [u8],
+    cursor: u64,
+    scale_bits: u32,
+    mut freqs_out: Vec<u32>,
+    mut cumul_out: Vec<u32>,
+) -> Result<(u64, u32), AnsError> {
+    let n = bytes.len()
+    if cursor + 2u64 > n {
+        return .Err(.Truncated)
+    }
+    let active = read_u16_le(bytes, cursor).to_u32()
+    let pos = cursor + 2u64
+    if active == 0u32 || active > 256u32 {
+        return .Err(.InvalidFrequencies)
+    }
+    for s in 0u64..256u64 {
+        freqs_out[s] = 0u32
+    }
+    let prev_sym = 0u32
+    let sum = 0u64
+    let target = 1u64 << scale_bits.to_u64()
+    for i in 0u32..active {
+        if pos >= n {
+            return .Err(.Truncated)
+        }
+        let sym = bytes[pos].to_u32()
+        pos += 1u64
+        if i > 0u32 && sym <= prev_sym {
+            return .Err(.CorruptStream)
+        }
+        prev_sym = sym
+        let (f, next_pos) = match read_varint_u32(bytes, pos) {
+            .Ok(pair) => pair,
+            .Err(e) => return .Err(e),
+        }
+        pos = next_pos
+        if f == 0u32 || f.to_u64() > target {
+            return .Err(.InvalidFrequencies)
+        }
+        freqs_out[sym.to_u64()] = f
+        sum += f.to_u64()
+    }
+    if sum != target {
+        return .Err(.InvalidFrequencies)
+    }
+    let acc = 0u32
+    for s in 0u64..256u64 {
+        cumul_out[s] = acc
+        acc += freqs_out[s]
+    }
+    cumul_out[256u64] = acc
+    .Ok((pos, active))
+}

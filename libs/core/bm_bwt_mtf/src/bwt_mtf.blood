@@ -1,0 +1,1749 @@
+// SPDX-License-Identifier: MIT
+namespace bm_bwt_mtf
+
+/// Framed stream format version for `BMBW1`.
+pub const BMBW1_VERSION: u8 = 1u8
+/// Byte length of the `BMBW1` stream header (5-byte magic, version, mode, reserved, block_size, block_count).
+pub const BMBW1_HEADER_SIZE: u64 = 16u64
+/// Byte length of each `BMBW1` per-block header (raw_len, primary_index, encoded_len, block_crc32c).
+pub const BMBW1_BLOCK_HEADER_SIZE: u64 = 16u64
+/// Byte length of the trailing Castagnoli CRC32C checksum.
+pub const BMBW1_TRAILER_SIZE: u64 = 4u64
+/// Default block size in bytes for multi-block `BMBW1` encoding (64 KiB).
+pub const DEFAULT_BLOCK_SIZE: u64 = 65536u64
+/// Maximum supported single-block size in bytes (4 MiB).
+pub const MAX_BLOCK_SIZE: u64 = 4194304u64
+/// Hard ceiling on decoded output size in bytes (64 MiB).
+pub const HARD_MAX_OUTPUT_BYTES: u64 = 67108864u64
+/// Bijective base-2 RLE-0 symbol representing digit 1 (`RUNA`).
+pub const RLE0_RUNA: u16 = 0u16
+/// Bijective base-2 RLE-0 symbol representing digit 2 (`RUNB`).
+pub const RLE0_RUNB: u16 = 1u16
+/// Highest valid symbol in the 257-symbol RLE-0 alphabet (`255 + 1`).
+pub const RLE0_MAX_SYM: u16 = 256u16
+/// Number of symbols in a full byte alphabet.
+pub const ALPHABET_SIZE: u64 = 256u64
+
+priv const SAIS_EMPTY: u32 = 0xFFFFFFFFu32
+priv const CRC32C_POLY: u32 = 0x82F63B78u32
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const RLE0_ESC_BYTE: u8 = 0xFFu8
+priv const RLE0_ESC_255: u8 = 0x00u8
+priv const RLE0_ESC_256: u8 = 0x01u8
+priv const MAX_RLE0_SHIFT: u32 = 62u32
+
+/// Fail-closed error variants for BWT, MTF, RLE-0, workspace, and `BMBW1` framing operations.
+@derive(Copy, Eq, Show)
+pub enum BwtError {
+    InvalidPrimaryIndex,
+    Truncated,
+    BadMagic,
+    BadVersion,
+    BadChecksum,
+    CorruptStream,
+    OutputTooLarge,
+    RunLengthOverflow,
+    InvalidConfig,
+    WorkspaceTooSmall,
+    BufferTooSmall,
+}
+
+/// Returns a canonical lowercase snake_case label for `err`.
+pub fn BwtError.label(err: BwtError) -> str {
+    match err {
+        .InvalidPrimaryIndex => "invalid_primary_index",
+        .Truncated => "truncated",
+        .BadMagic => "bad_magic",
+        .BadVersion => "bad_version",
+        .BadChecksum => "bad_checksum",
+        .CorruptStream => "corrupt_stream",
+        .OutputTooLarge => "output_too_large",
+        .RunLengthOverflow => "run_length_overflow",
+        .InvalidConfig => "invalid_config",
+        .WorkspaceTooSmall => "workspace_too_small",
+        .BufferTooSmall => "buffer_too_small",
+    }
+}
+
+/// Recency transform strategy applied between BWT and RLE-0.
+@derive(Copy, Eq, Show)
+pub enum RecencyMode {
+    MoveToFront,
+    Timestamp,
+}
+
+/// Returns a canonical lowercase label for `mode`.
+pub fn RecencyMode.label(mode: RecencyMode) -> str {
+    match mode {
+        .MoveToFront => "move_to_front",
+        .Timestamp => "timestamp",
+    }
+}
+
+/// Encodes `mode` as its wire byte in the `BMBW1` stream header.
+@budget(max_heap_allocs: 0)
+pub fn RecencyMode.wire_byte(mode: RecencyMode) -> u8 {
+    match mode {
+        .MoveToFront => 0u8,
+        .Timestamp => 1u8,
+    }
+}
+
+/// Configuration for the `BMBW1` multi-block framed codec.
+@derive(Copy, Eq)
+pub struct BwtConfig {
+    pub block_size: u64,
+    pub recency_mode: RecencyMode,
+}
+
+/// Returns the default `BMBW1` configuration (64 KiB blocks, Move-To-Front).
+pub fn BwtConfig.default_config() -> BwtConfig {
+    BwtConfig {
+        block_size: DEFAULT_BLOCK_SIZE,
+        recency_mode: .MoveToFront,
+    }
+}
+
+/// Returns a `BMBW1` configuration with custom `block_size` and `recency_mode`.
+pub fn BwtConfig.create(block_size: u64, recency_mode: RecencyMode) -> BwtConfig {
+    BwtConfig {
+        block_size: block_size,
+        recency_mode: recency_mode,
+    }
+}
+
+/// Output of the forward Burrows-Wheeler Transform.
+pub struct BwtOutput {
+    pub transformed: buf<u8>,
+    pub primary_index: u64,
+}
+
+/// Run-clustering summary comparing raw input runs to BWT-transformed runs.
+@derive(Copy)
+pub struct BwtMetrics {
+    pub length: u64,
+    pub raw_runs: u64,
+    pub bwt_runs: u64,
+    pub run_collapse_ratio: f64,
+    pub avg_run_length: f64,
+    pub compression_potential: f64,
+    pub distinct_symbols: u64,
+}
+
+/// Per-block entropy and run-clustering telemetry captured during `BMBW1` encoding.
+pub struct BlockTelemetry {
+    pub block_index: u64,
+    pub raw_bytes: u64,
+    pub primary_index: u64,
+    pub raw_runs: u64,
+    pub bwt_runs: u64,
+    pub zero_density: f64,
+    pub rle0_symbols: u64,
+    pub encoded_bytes: u64,
+    pub raw_entropy_bits: f64,
+    pub mtf_entropy_bits: f64,
+    pub rle0_symbol_entropy_bits: f64,
+    pub rle0_bits_per_raw_byte: f64,
+}
+
+/// Aggregate multi-block telemetry across an entire `BMBW1` framed stream.
+pub struct PipelineTelemetry {
+    pub block_count: u64,
+    pub raw_bytes: u64,
+    pub encoded_bytes: u64,
+    pub total_raw_runs: u64,
+    pub total_bwt_runs: u64,
+    pub total_rle0_symbols: u64,
+    pub avg_zero_density: f64,
+    pub raw_entropy_bits: f64,
+    pub mtf_entropy_bits: f64,
+    pub rle0_symbol_entropy_bits: f64,
+    pub rle0_bits_per_raw_byte: f64,
+    pub compression_ratio: f64,
+    pub blocks: Vec<BlockTelemetry>,
+}
+
+/// Result of `bmbw1_encode_with_telemetry` containing both wire bytes and stage telemetry.
+pub struct Bmbw1Encoded {
+    pub frame: buf<u8>,
+    pub telemetry: PipelineTelemetry,
+}
+
+/// Pre-allocated reusable workspace for zero-allocation steady-state MTF, RLE-0, and BWT inverse passes.
+pub struct BwtWorkspace {
+    pub max_block_size: u64,
+    pub ops_executed: u64,
+    pub last_block_len: u64,
+    pub last_primary_index: u64,
+    pub last_run_count: u64,
+    pub last_rle0_len: u64,
+    pub last_zero_density_bps: u64,
+    pub last_raw_entropy_milli: u64,
+    pub last_mtf_entropy_milli: u64,
+    pub last_rle0_entropy_milli: u64,
+    pub counts: buf<u32>,
+    pub lf: buf<u32>,
+    pub mtf_table: buf<u8>,
+    pub ts_seen: buf<u64>,
+    pub scratch_u8: buf<u8>,
+    pub scratch_u16: buf<u16>,
+}
+
+/// Allocates a reusable `BwtWorkspace` sized for blocks up to `max_block_size` bytes.
+pub fn BwtWorkspace.new(max_block_size: u64) -> Result<BwtWorkspace, BwtError> {
+    if max_block_size == 0u64 || max_block_size > MAX_BLOCK_SIZE {
+        return .Err(.InvalidConfig)
+    }
+    .Ok(BwtWorkspace {
+        max_block_size: max_block_size,
+        ops_executed: 0u64,
+        last_block_len: 0u64,
+        last_primary_index: 0u64,
+        last_run_count: 0u64,
+        last_rle0_len: 0u64,
+        last_zero_density_bps: 0u64,
+        last_raw_entropy_milli: 0u64,
+        last_mtf_entropy_milli: 0u64,
+        last_rle0_entropy_milli: 0u64,
+        counts: std.buf.filled<u32>(ALPHABET_SIZE, 0u32),
+        lf: std.buf.filled<u32>(max_block_size, 0u32),
+        mtf_table: std.buf.filled<u8>(ALPHABET_SIZE, 0u8),
+        ts_seen: std.buf.filled<u64>(ALPHABET_SIZE, 0u64),
+        scratch_u8: std.buf.filled<u8>(max_block_size, 0u8),
+        scratch_u16: std.buf.filled<u16>(max_block_size, 0u16),
+    })
+}
+
+/// Resets workspace counters and scratch buffers in place without freeing or allocating memory.
+@budget(max_heap_allocs: 0)
+pub fn BwtWorkspace.clear(mut ws: BwtWorkspace) {
+    ws.ops_executed = 0u64
+    ws.last_block_len = 0u64
+    ws.last_primary_index = 0u64
+    ws.last_run_count = 0u64
+    ws.last_rle0_len = 0u64
+    ws.last_zero_density_bps = 0u64
+    ws.last_raw_entropy_milli = 0u64
+    ws.last_mtf_entropy_milli = 0u64
+    ws.last_rle0_entropy_milli = 0u64
+    for i in 0u64..ALPHABET_SIZE {
+        ws.counts[i] = 0u32
+        ws.mtf_table[i] = 0u8
+        ws.ts_seen[i] = 0u64
+    }
+    for i in 0u64..ws.max_block_size {
+        ws.lf[i] = 0u32
+        ws.scratch_u8[i] = 0u8
+        ws.scratch_u16[i] = 0u16
+    }
+}
+
+/// Returns the total byte footprint of all slab buffers owned by `ws`.
+@budget(max_heap_allocs: 0)
+pub fn BwtWorkspace.footprint_bytes(ws: BwtWorkspace) -> u64 {
+    ws.counts.len() * 4u64
+        + ws.lf.len() * 4u64
+        + ws.mtf_table.len()
+        + ws.ts_seen.len() * 8u64
+        + ws.scratch_u8.len()
+        + ws.scratch_u16.len() * 2u64
+}
+
+// ============================================================================
+// CRC32C (Castagnoli 0x82F63B78) & Byte Helpers
+// ============================================================================
+
+/// Computes the Castagnoli CRC32C checksum over `bytes[start..end]` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn crc32c_slice(bytes: [u8], start: u64, end: u64) -> u32 {
+    let limit = if end > bytes.len() { bytes.len() } else { end }
+    let crc = 0xFFFFFFFFu32
+    let i = start
+    while i < limit {
+        crc = crc ^ bytes[i].to_u32()
+        for _bit in 0u64..8u64 {
+            let mask = if (crc & 1u32) != 0u32 { 0xFFFFFFFFu32 } else { 0u32 }
+            crc = (crc >> 1u32) ^ (CRC32C_POLY & mask)
+        }
+        i += 1u64
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+/// Computes the Castagnoli CRC32C checksum over all bytes in `bytes`.
+@budget(max_heap_allocs: 0)
+pub fn crc32c(bytes: [u8]) -> u32 {
+    crc32c_slice(bytes, 0u64, bytes.len())
+}
+
+priv fn push_u32_le(mut out: buf<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn read_u32_le(bytes: [u8], offset: u64) -> u32 {
+    let b0 = bytes[offset].to_u32()
+    let b1 = bytes[offset + 1u64].to_u32()
+    let b2 = bytes[offset + 2u64].to_u32()
+    let b3 = bytes[offset + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn clamp_max_output(limit: u64) -> u64 {
+    if limit > HARD_MAX_OUTPUT_BYTES {
+        HARD_MAX_OUTPUT_BYTES
+    } else {
+        limit
+    }
+}
+
+// ============================================================================
+// Linear-Time Suffix Array (SA-IS, Nong-Zhang-Chan) & KMP Minimal Period
+// ============================================================================
+
+priv fn is_lms_pos(is_s: buf<u8>, i: u64) -> bool {
+    i > 0u64 && is_s[i] == 1u8 && is_s[i - 1u64] == 0u8
+}
+
+priv fn compute_bucket_heads(bkt_size: buf<u64>, mut heads: buf<u64>) {
+    let sum = 0u64
+    for c in 0u64..bkt_size.len() {
+        heads[c] = sum
+        sum += bkt_size[c]
+    }
+}
+
+priv fn compute_bucket_tails(bkt_size: buf<u64>, mut tails: buf<u64>) {
+    let sum = 0u64
+    for c in 0u64..bkt_size.len() {
+        sum += bkt_size[c]
+        tails[c] = sum
+    }
+}
+
+priv fn sais_induce_sort(
+    s: [u32],
+    mut sa: buf<u32>,
+    is_s: buf<u8>,
+    bkt_size: buf<u64>,
+    mut bkt_ptr: buf<u64>,
+) {
+    let n = s.len()
+    compute_bucket_heads(bkt_size, mut bkt_ptr)
+    for i in 0u64..n {
+        let v = sa[i]
+        if v != SAIS_EMPTY && v > 0u32 {
+            let j = v - 1u32
+            let ju = j.to_u64()
+            if is_s[ju] == 0u8 {
+                let c = s[ju].to_u64()
+                sa[bkt_ptr[c]] = j
+                bkt_ptr[c] = bkt_ptr[c] + 1u64
+            }
+        }
+    }
+
+    compute_bucket_tails(bkt_size, mut bkt_ptr)
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let v = sa[i]
+        if v != SAIS_EMPTY && v > 0u32 {
+            let j = v - 1u32
+            let ju = j.to_u64()
+            if is_s[ju] == 1u8 {
+                let c = s[ju].to_u64()
+                bkt_ptr[c] = bkt_ptr[c] - 1u64
+                sa[bkt_ptr[c]] = j
+            }
+        }
+    }
+}
+
+priv fn lms_substrings_equal(s: [u32], is_s: buf<u8>, a: u64, b: u64) -> bool {
+    let d = 0u64
+    loop {
+        if s[a + d] != s[b + d] || is_s[a + d] != is_s[b + d] {
+            return false
+        }
+        if d > 0u64 && (is_lms_pos(is_s, a + d) || is_lms_pos(is_s, b + d)) {
+            return is_lms_pos(is_s, a + d) && is_lms_pos(is_s, b + d)
+        }
+        d += 1u64
+    }
+}
+
+priv fn sais_u32(s: [u32], alpha_size: u64) -> buf<u32> {
+    let n = s.len()
+    if n == 0u64 {
+        return std.buf.new<u32>()
+    }
+    if n == 1u64 {
+        let sa = std.buf.filled<u32>(1u64, 0u32)
+        return sa
+    }
+    if n == 2u64 {
+        let sa = std.buf.filled<u32>(2u64, 0u32)
+        sa[0u64] = 1u32
+        sa[1u64] = 0u32
+        return sa
+    }
+
+    let is_s = std.buf.filled<u8>(n, 0u8)
+    is_s[n - 1u64] = 1u8
+    let idx = n - 1u64
+    while idx > 0u64 {
+        idx -= 1u64
+        if s[idx] < s[idx + 1u64] {
+            is_s[idx] = 1u8
+        } else if s[idx] > s[idx + 1u64] {
+            is_s[idx] = 0u8
+        } else {
+            is_s[idx] = is_s[idx + 1u64]
+        }
+    }
+
+    let bkt_size = std.buf.filled<u64>(alpha_size, 0u64)
+    for i in 0u64..n {
+        let c = s[i].to_u64()
+        bkt_size[c] = bkt_size[c] + 1u64
+    }
+    let bkt_ptr = std.buf.filled<u64>(alpha_size, 0u64)
+
+    let sa = std.buf.filled<u32>(n, SAIS_EMPTY)
+    compute_bucket_tails(bkt_size, mut bkt_ptr)
+    for i in 1u64..n {
+        if is_lms_pos(is_s, i) {
+            let c = s[i].to_u64()
+            bkt_ptr[c] = bkt_ptr[c] - 1u64
+            sa[bkt_ptr[c]] = i.to_u32()
+        }
+    }
+    sais_induce_sort(s, mut sa, is_s, bkt_size, mut bkt_ptr)
+
+    let lms_sorted = std.buf.new<u32>()
+    for i in 0u64..n {
+        let p = sa[i]
+        if is_lms_pos(is_s, p.to_u64()) {
+            lms_sorted.push(p)
+        }
+    }
+
+    let m = lms_sorted.len()
+    let names = std.buf.filled<u32>(n, SAIS_EMPTY)
+    let cur_name = 0u32
+    let prev = lms_sorted[0u64]
+    names[prev.to_u64()] = 0u32
+    for k in 1u64..m {
+        let cur = lms_sorted[k]
+        if !lms_substrings_equal(s, is_s, prev.to_u64(), cur.to_u64()) {
+            cur_name += 1u32
+        }
+        names[cur.to_u64()] = cur_name
+        prev = cur
+    }
+
+    let s1 = std.buf.filled<u32>(m, 0u32)
+    let lms_pos = std.buf.filled<u32>(m, 0u32)
+    let w = 0u64
+    for i in 0u64..n {
+        let nm = names[i]
+        if nm != SAIS_EMPTY {
+            s1[w] = nm
+            lms_pos[w] = i.to_u32()
+            w += 1u64
+        }
+    }
+
+    let num_names = cur_name.to_u64() + 1u64
+    let sa1 = if num_names < m {
+        sais_u32(std.buf.view_of(s1), num_names)
+    } else {
+        let direct = std.buf.filled<u32>(m, 0u32)
+        for i in 0u64..m {
+            direct[s1[i].to_u64()] = i.to_u32()
+        }
+        direct
+    }
+
+    for i in 0u64..n {
+        sa[i] = SAIS_EMPTY
+    }
+    compute_bucket_tails(bkt_size, mut bkt_ptr)
+    let k = m
+    while k > 0u64 {
+        k -= 1u64
+        let pos = lms_pos[sa1[k].to_u64()]
+        let c = s[pos.to_u64()].to_u64()
+        bkt_ptr[c] = bkt_ptr[c] - 1u64
+        sa[bkt_ptr[c]] = pos
+    }
+    sais_induce_sort(s, mut sa, is_s, bkt_size, mut bkt_ptr)
+    sa
+}
+
+priv fn minimal_period(input: [u8]) -> u64 {
+    let n = input.len()
+    if n <= 1u64 {
+        return n
+    }
+    let pi = std.buf.filled<u64>(n, 0u64)
+    let j = 0u64
+    for i in 1u64..n {
+        while j > 0u64 && input[i] != input[j] {
+            j = pi[j - 1u64]
+        }
+        if input[i] == input[j] {
+            j += 1u64
+        }
+        pi[i] = j
+    }
+    let cand = n - pi[n - 1u64]
+    if cand > 0u64 && n % cand == 0u64 {
+        cand
+    } else {
+        n
+    }
+}
+
+/// Builds the exact suffix array of `input` in `O(n)` time via SA-IS induced sorting.
+/// Entry `sa[r]` is the starting byte offset in `input` of the `r`-th lexicographically smallest suffix.
+pub fn build_suffix_array(input: [u8]) -> buf<u32> {
+    let n = input.len()
+    if n == 0u64 {
+        return std.buf.new<u32>()
+    }
+    if n == 1u64 {
+        return std.buf.filled<u32>(1u64, 0u32)
+    }
+    let s = std.buf.filled<u32>(n + 1u64, 0u32)
+    for i in 0u64..n {
+        s[i] = input[i].to_u32() + 1u32
+    }
+    s[n] = 0u32
+    let full = sais_u32(std.buf.view_of(s), ALPHABET_SIZE + 1u64)
+    let out = std.buf.filled<u32>(n, 0u32)
+    for i in 0u64..n {
+        out[i] = full[i + 1u64]
+    }
+    out
+}
+
+/// Builds the exact cyclic rotation array of `input` in `O(n)` time via KMP period reduction and SA-IS.
+/// Equal cyclic rotations on periodic inputs break ties in ascending starting index order.
+pub fn build_rotation_array(input: [u8]) -> buf<u32> {
+    let n = input.len()
+    if n == 0u64 {
+        return std.buf.new<u32>()
+    }
+    if n == 1u64 {
+        return std.buf.filled<u32>(1u64, 0u32)
+    }
+    let p = minimal_period(input)
+    if p == 1u64 {
+        let out = std.buf.filled<u32>(n, 0u32)
+        for i in 0u64..n {
+            out[i] = i.to_u32()
+        }
+        return out
+    }
+    let doubled_len = p * 2u64
+    let s = std.buf.filled<u32>(doubled_len + 1u64, 0u32)
+    for i in 0u64..p {
+        let sym = input[i].to_u32() + 1u32
+        s[i] = sym
+        s[i + p] = sym
+    }
+    s[doubled_len] = 0u32
+    let full = sais_u32(std.buf.view_of(s), ALPHABET_SIZE + 1u64)
+    let reps = n / p
+    let p_u32 = p.to_u32()
+    let out = std.buf.filled<u32>(n, 0u32)
+    let w = 0u64
+    for i in 1u64..(doubled_len + 1u64) {
+        let v = full[i]
+        if v < p_u32 {
+            for r in 0u64..reps {
+                out[w] = v + (r * p).to_u32()
+                w += 1u64
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Burrows-Wheeler Transform Forward, Inverse (LF-Mapping), and Run Metrics
+// ============================================================================
+
+/// Computes the exact forward Burrows-Wheeler Transform of `input` in `O(n)` time.
+/// Returns `BwtOutput { transformed, primary_index }` over the full 256-byte alphabet.
+pub fn bwt_forward(input: [u8]) -> BwtOutput {
+    let n = input.len()
+    if n == 0u64 {
+        return BwtOutput {
+            transformed: std.buf.new<u8>(),
+            primary_index: 0u64,
+        }
+    }
+    if n == 1u64 {
+        return BwtOutput {
+            transformed: std.buf.filled<u8>(1u64, input[0u64]),
+            primary_index: 0u64,
+        }
+    }
+    let rot_sa = build_rotation_array(input)
+    let transformed = std.buf.filled<u8>(n, 0u8)
+    let primary_index = 0u64
+    for i in 0u64..n {
+        let pos = rot_sa[i].to_u64()
+        if pos == 0u64 {
+            transformed[i] = input[n - 1u64]
+            primary_index = i
+        } else {
+            transformed[i] = input[pos - 1u64]
+        }
+    }
+    BwtOutput {
+        transformed: transformed,
+        primary_index: primary_index,
+    }
+}
+
+/// Inverts a Burrows-Wheeler Transform in `O(n)` time using LF-mapping into pre-allocated `out`
+/// with zero heap allocations. Returns the exact byte length written.
+@budget(max_heap_allocs: 0)
+pub fn bwt_inverse_into(
+    transformed: [u8],
+    primary_index: u64,
+    mut ws: BwtWorkspace,
+    mut out: buf<u8>,
+) -> Result<u64, BwtError> {
+    let n = transformed.len()
+    if n == 0u64 {
+        if primary_index != 0u64 {
+            return .Err(.InvalidPrimaryIndex)
+        }
+        ws.ops_executed += 1u64
+        ws.last_block_len = 0u64
+        ws.last_primary_index = 0u64
+        ws.last_run_count = 0u64
+        return .Ok(0u64)
+    }
+    if primary_index >= n {
+        return .Err(.InvalidPrimaryIndex)
+    }
+    if n > ws.max_block_size {
+        return .Err(.WorkspaceTooSmall)
+    }
+    if out.len() < n {
+        return .Err(.BufferTooSmall)
+    }
+
+    for c in 0u64..ALPHABET_SIZE {
+        ws.counts[c] = 0u32
+    }
+    for i in 0u64..n {
+        let c = transformed[i].to_u64()
+        ws.counts[c] = ws.counts[c] + 1u32
+    }
+    let sum = 0u32
+    for c in 0u64..ALPHABET_SIZE {
+        let cnt = ws.counts[c]
+        ws.counts[c] = sum
+        sum += cnt
+    }
+    for i in 0u64..n {
+        let c = transformed[i].to_u64()
+        let pos = ws.counts[c]
+        ws.lf[i] = pos
+        ws.counts[c] = pos + 1u32
+    }
+
+    let idx = primary_index
+    let k = n
+    while k > 0u64 {
+        k -= 1u64
+        out[k] = transformed[idx]
+        idx = ws.lf[idx].to_u64()
+    }
+
+    ws.ops_executed += 1u64
+    ws.last_block_len = n
+    ws.last_primary_index = primary_index
+    ws.last_run_count = bwt_run_count(transformed)
+    .Ok(n)
+}
+
+/// Inverts a Burrows-Wheeler Transform in `O(n)` time via LF-mapping, rejecting invalid `primary_index`.
+pub fn bwt_inverse(transformed: [u8], primary_index: u64) -> Result<buf<u8>, BwtError> {
+    let n = transformed.len()
+    if n == 0u64 {
+        if primary_index != 0u64 {
+            return .Err(.InvalidPrimaryIndex)
+        }
+        return .Ok(std.buf.new<u8>())
+    }
+    if primary_index >= n {
+        return .Err(.InvalidPrimaryIndex)
+    }
+    if n > HARD_MAX_OUTPUT_BYTES {
+        return .Err(.OutputTooLarge)
+    }
+    let counts = std.buf.filled<u32>(ALPHABET_SIZE, 0u32)
+    for i in 0u64..n {
+        let c = transformed[i].to_u64()
+        counts[c] = counts[c] + 1u32
+    }
+    let sum = 0u32
+    for c in 0u64..ALPHABET_SIZE {
+        let cnt = counts[c]
+        counts[c] = sum
+        sum += cnt
+    }
+    let lf = std.buf.filled<u32>(n, 0u32)
+    for i in 0u64..n {
+        let c = transformed[i].to_u64()
+        let pos = counts[c]
+        lf[i] = pos
+        counts[c] = pos + 1u32
+    }
+    let out = std.buf.filled<u8>(n, 0u8)
+    let idx = primary_index
+    let k = n
+    while k > 0u64 {
+        k -= 1u64
+        out[k] = transformed[idx]
+        idx = lf[idx].to_u64()
+    }
+    .Ok(out)
+}
+
+/// Counts the exact number of equal-byte runs `r` in `data` (`0` for empty input).
+@budget(max_heap_allocs: 0)
+pub fn bwt_run_count(data: [u8]) -> u64 {
+    let n = data.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let runs = 1u64
+    for i in 1u64..n {
+        if data[i] != data[i - 1u64] {
+            runs += 1u64
+        }
+    }
+    runs
+}
+
+/// Computes the normalized run-clustering potential in `[0.0, 1.0]` (`1 - r / n`), measuring
+/// the fraction of positions that extend an equal-byte run in `transformed`.
+@budget(max_heap_allocs: 0)
+pub fn bwt_compression_potential(input: [u8], transformed: [u8]) -> f64 {
+    let n = transformed.len()
+    if n <= 1u64 || input.len() != n {
+        return 0.0f64
+    }
+    let runs = bwt_run_count(transformed)
+    let potential = 1.0f64 - runs.to_f64() / n.to_f64()
+    if potential < 0.0f64 {
+        0.0f64
+    } else if potential > 1.0f64 {
+        1.0f64
+    } else {
+        potential
+    }
+}
+
+/// Computes full run-clustering metrics comparing `input` against its BWT `transformed` bytes.
+pub fn bwt_analyze(input: [u8], transformed: [u8]) -> BwtMetrics {
+    let n = transformed.len()
+    let raw_runs = bwt_run_count(input)
+    let bwt_runs = bwt_run_count(transformed)
+    let seen = std.buf.filled<u8>(ALPHABET_SIZE, 0u8)
+    let distinct = 0u64
+    for i in 0u64..n {
+        let idx = transformed[i].to_u64()
+        if seen[idx] == 0u8 {
+            seen[idx] = 1u8
+            distinct += 1u64
+        }
+    }
+    let collapse = if bwt_runs == 0u64 {
+        0.0f64
+    } else {
+        raw_runs.to_f64() / bwt_runs.to_f64()
+    }
+    let avg_run = if bwt_runs == 0u64 {
+        0.0f64
+    } else {
+        n.to_f64() / bwt_runs.to_f64()
+    }
+    BwtMetrics {
+        length: n,
+        raw_runs: raw_runs,
+        bwt_runs: bwt_runs,
+        run_collapse_ratio: collapse,
+        avg_run_length: avg_run,
+        compression_potential: bwt_compression_potential(input, transformed),
+        distinct_symbols: distinct,
+    }
+}
+
+// ============================================================================
+// Move-To-Front (MTF) & Timestamp(0) Invertible Recency Transforms
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn init_mtf_table(mut table: buf<u8>) {
+    for i in 0u64..ALPHABET_SIZE {
+        table[i] = i.to_u8()
+    }
+}
+
+/// Encodes `input` with Move-To-Front over the full 256-byte alphabet into pre-allocated `out`
+/// with zero heap allocations. Returns the exact byte length written.
+@budget(max_heap_allocs: 0)
+pub fn mtf_encode_into(
+    input: [u8],
+    mut ws: BwtWorkspace,
+    mut out: buf<u8>,
+) -> Result<u64, BwtError> {
+    let n = input.len()
+    if n > ws.max_block_size {
+        return .Err(.WorkspaceTooSmall)
+    }
+    if out.len() < n {
+        return .Err(.BufferTooSmall)
+    }
+    init_mtf_table(mut ws.mtf_table)
+    let zeros = 0u64
+    for i in 0u64..n {
+        let target = input[i]
+        let pos = 0u64
+        while ws.mtf_table[pos] != target {
+            pos += 1u64
+        }
+        out[i] = pos.to_u8()
+        if pos == 0u64 {
+            zeros += 1u64
+        } else {
+            let k = pos
+            while k > 0u64 {
+                ws.mtf_table[k] = ws.mtf_table[k - 1u64]
+                k -= 1u64
+            }
+            ws.mtf_table[0u64] = target
+        }
+    }
+    ws.ops_executed += 1u64
+    ws.last_block_len = n
+    ws.last_zero_density_bps = if n == 0u64 { 0u64 } else { (zeros * 10000u64) / n }
+    .Ok(n)
+}
+
+/// Decodes Move-To-Front `encoded` bytes over the full 256-byte alphabet into pre-allocated `out`
+/// with zero heap allocations. Returns the exact byte length written.
+@budget(max_heap_allocs: 0)
+pub fn mtf_decode_into(
+    encoded: [u8],
+    mut ws: BwtWorkspace,
+    mut out: buf<u8>,
+) -> Result<u64, BwtError> {
+    let n = encoded.len()
+    if n > ws.max_block_size {
+        return .Err(.WorkspaceTooSmall)
+    }
+    if out.len() < n {
+        return .Err(.BufferTooSmall)
+    }
+    init_mtf_table(mut ws.mtf_table)
+    for i in 0u64..n {
+        let pos = encoded[i].to_u64()
+        let sym = ws.mtf_table[pos]
+        out[i] = sym
+        if pos > 0u64 {
+            let k = pos
+            while k > 0u64 {
+                ws.mtf_table[k] = ws.mtf_table[k - 1u64]
+                k -= 1u64
+            }
+            ws.mtf_table[0u64] = sym
+        }
+    }
+    ws.ops_executed += 1u64
+    ws.last_block_len = n
+    .Ok(n)
+}
+
+/// Encodes `input` using exact Move-To-Front over the full 256-byte alphabet.
+pub fn mtf_encode(input: [u8]) -> buf<u8> {
+    let n = input.len()
+    let out = std.buf.filled<u8>(n, 0u8)
+    let table = std.buf.filled<u8>(ALPHABET_SIZE, 0u8)
+    init_mtf_table(mut table)
+    for i in 0u64..n {
+        let target = input[i]
+        let pos = 0u64
+        while table[pos] != target {
+            pos += 1u64
+        }
+        out[i] = pos.to_u8()
+        if pos > 0u64 {
+            let k = pos
+            while k > 0u64 {
+                table[k] = table[k - 1u64]
+                k -= 1u64
+            }
+            table[0u64] = target
+        }
+    }
+    out
+}
+
+/// Decodes Move-To-Front `encoded` bytes back to the exact original byte sequence.
+pub fn mtf_decode(encoded: [u8]) -> buf<u8> {
+    let n = encoded.len()
+    let out = std.buf.filled<u8>(n, 0u8)
+    let table = std.buf.filled<u8>(ALPHABET_SIZE, 0u8)
+    init_mtf_table(mut table)
+    for i in 0u64..n {
+        let pos = encoded[i].to_u64()
+        let sym = table[pos]
+        out[i] = sym
+        if pos > 0u64 {
+            let k = pos
+            while k > 0u64 {
+                table[k] = table[k - 1u64]
+                k -= 1u64
+            }
+            table[0u64] = sym
+        }
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn timestamp_update(
+    mut table: buf<u8>,
+    mut last_seen: buf<u64>,
+    pos: u64,
+    sym: u8,
+    step: u64,
+) {
+    let prev_t = last_seen[sym.to_u64()]
+    if prev_t > 0u64 && pos > 0u64 {
+        let target = pos
+        for j in 0u64..pos {
+            if last_seen[table[j].to_u64()] < prev_t {
+                target = j
+                break
+            }
+        }
+        if target < pos {
+            let k = pos
+            while k > target {
+                table[k] = table[k - 1u64]
+                k -= 1u64
+            }
+            table[target] = sym
+        }
+    }
+    last_seen[sym.to_u64()] = step
+}
+
+/// Encodes `input` using the invertible Albers-Mitzenmacher Timestamp(0) recency transform.
+pub fn timestamp_encode(input: [u8]) -> buf<u8> {
+    let n = input.len()
+    let out = std.buf.filled<u8>(n, 0u8)
+    let table = std.buf.filled<u8>(ALPHABET_SIZE, 0u8)
+    let last_seen = std.buf.filled<u64>(ALPHABET_SIZE, 0u64)
+    init_mtf_table(mut table)
+    for i in 0u64..n {
+        let sym = input[i]
+        let pos = 0u64
+        while table[pos] != sym {
+            pos += 1u64
+        }
+        out[i] = pos.to_u8()
+        timestamp_update(mut table, mut last_seen, pos, sym, i + 1u64)
+    }
+    out
+}
+
+/// Decodes Timestamp(0) `encoded` bytes back to the exact original byte sequence.
+pub fn timestamp_decode(encoded: [u8]) -> buf<u8> {
+    let n = encoded.len()
+    let out = std.buf.filled<u8>(n, 0u8)
+    let table = std.buf.filled<u8>(ALPHABET_SIZE, 0u8)
+    let last_seen = std.buf.filled<u64>(ALPHABET_SIZE, 0u64)
+    init_mtf_table(mut table)
+    for i in 0u64..n {
+        let pos = encoded[i].to_u64()
+        let sym = table[pos]
+        out[i] = sym
+        timestamp_update(mut table, mut last_seen, pos, sym, i + 1u64)
+    }
+    out
+}
+
+/// Measures the fraction of `0u8` bytes in `data` (`[0.0, 1.0]`, `0.0` for empty).
+@budget(max_heap_allocs: 0)
+pub fn mtf_zero_density(data: [u8]) -> f64 {
+    let n = data.len()
+    if n == 0u64 {
+        return 0.0f64
+    }
+    let zeros = 0u64
+    for i in 0u64..n {
+        if data[i] == 0u8 {
+            zeros += 1u64
+        }
+    }
+    zeros.to_f64() / n.to_f64()
+}
+
+/// Measures the fraction of bytes `<= max_rank` in `data` (`[0.0, 1.0]`, `0.0` for empty).
+@budget(max_heap_allocs: 0)
+pub fn mtf_small_symbol_density(data: [u8], max_rank: u8) -> f64 {
+    let n = data.len()
+    if n == 0u64 {
+        return 0.0f64
+    }
+    let hits = 0u64
+    for i in 0u64..n {
+        if data[i] <= max_rank {
+            hits += 1u64
+        }
+    }
+    hits.to_f64() / n.to_f64()
+}
+
+// ============================================================================
+// Bijective Base-2 Zero-Run-Length Encoding (RLE-0: RUNA=0, RUNB=1, sym+1)
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn rle0_emit_run_into(run_len: u64, mut out: buf<u16>, written_start: u64) -> u64 {
+    let rem = run_len
+    let w = written_start
+    while rem > 0u64 {
+        let rem_m1 = rem - 1u64
+        if (rem_m1 & 1u64) == 0u64 {
+            out[w] = RLE0_RUNA
+        } else {
+            out[w] = RLE0_RUNB
+        }
+        w += 1u64
+        rem = rem_m1 >> 1u64
+    }
+    w
+}
+
+/// Encodes `input` using bijective base-2 zero-run-length encoding (`RUNA=0`, `RUNB=1`,
+/// nonzero `v -> v + 1`) into pre-allocated `out` with zero heap allocations.
+/// Returns the exact symbol count written (`<= input.len()`).
+@budget(max_heap_allocs: 0)
+pub fn rle0_encode_into(
+    input: [u8],
+    mut ws: BwtWorkspace,
+    mut out: buf<u16>,
+) -> Result<u64, BwtError> {
+    let n = input.len()
+    if n > ws.max_block_size {
+        return .Err(.WorkspaceTooSmall)
+    }
+    if out.len() < n {
+        return .Err(.BufferTooSmall)
+    }
+    let w = 0u64
+    let run = 0u64
+    for i in 0u64..n {
+        let b = input[i]
+        if b == 0u8 {
+            run += 1u64
+        } else {
+            if run > 0u64 {
+                w = rle0_emit_run_into(run, mut out, w)
+                run = 0u64
+            }
+            out[w] = b.to_u16() + 1u16
+            w += 1u64
+        }
+    }
+    if run > 0u64 {
+        w = rle0_emit_run_into(run, mut out, w)
+    }
+    ws.ops_executed += 1u64
+    ws.last_rle0_len = w
+    .Ok(w)
+}
+
+/// Decodes a bijective base-2 RLE-0 symbol slice into pre-allocated `out` with zero heap allocations
+/// and overflow-safe bounds checks. Returns the exact byte count written.
+@budget(max_heap_allocs: 0)
+pub fn rle0_decode_into(
+    encoded: [u16],
+    max_output_bytes: u64,
+    mut ws: BwtWorkspace,
+    mut out: buf<u8>,
+) -> Result<u64, BwtError> {
+    let cap_limit = clamp_max_output(max_output_bytes)
+    let w = 0u64
+    let run = 0u64
+    let shift = 0u32
+    for i in 0u64..encoded.len() {
+        let sym = encoded[i]
+        if sym == RLE0_RUNA || sym == RLE0_RUNB {
+            if shift >= MAX_RLE0_SHIFT {
+                return .Err(.RunLengthOverflow)
+            }
+            let digit = if sym == RLE0_RUNA { 1u64 } else { 2u64 }
+            let term = digit << shift
+            if w > cap_limit || term > cap_limit - w || run > (cap_limit - w) - term {
+                return .Err(.OutputTooLarge)
+            }
+            run += term
+            shift += 1u32
+        } else {
+            if sym > RLE0_MAX_SYM {
+                return .Err(.CorruptStream)
+            }
+            if run > 0u64 {
+                if run > out.len() || w > out.len() - run {
+                    return .Err(.BufferTooSmall)
+                }
+                for _z in 0u64..run {
+                    out[w] = 0u8
+                    w += 1u64
+                }
+                run = 0u64
+                shift = 0u32
+            }
+            if w >= cap_limit {
+                return .Err(.OutputTooLarge)
+            }
+            if w >= out.len() {
+                return .Err(.BufferTooSmall)
+            }
+            out[w] = (sym - 1u16).to_u8()
+            w += 1u64
+        }
+    }
+    if run > 0u64 {
+        if w > cap_limit || run > cap_limit - w {
+            return .Err(.OutputTooLarge)
+        }
+        if run > out.len() || w > out.len() - run {
+            return .Err(.BufferTooSmall)
+        }
+        for _z in 0u64..run {
+            out[w] = 0u8
+            w += 1u64
+        }
+    }
+    ws.ops_executed += 1u64
+    ws.last_block_len = w
+    .Ok(w)
+}
+
+/// Encodes `input` using bijective base-2 zero-run-length encoding (`RUNA=0`, `RUNB=1`, nonzero `+1`).
+pub fn rle0_encode(input: [u8]) -> buf<u16> {
+    let n = input.len()
+    let out = std.buf.new<u16>()
+    let run = 0u64
+    for i in 0u64..n {
+        let b = input[i]
+        if b == 0u8 {
+            run += 1u64
+        } else {
+            if run > 0u64 {
+                let rem = run
+                while rem > 0u64 {
+                    let rem_m1 = rem - 1u64
+                    if (rem_m1 & 1u64) == 0u64 {
+                        out.push(RLE0_RUNA)
+                    } else {
+                        out.push(RLE0_RUNB)
+                    }
+                    rem = rem_m1 >> 1u64
+                }
+                run = 0u64
+            }
+            out.push(b.to_u16() + 1u16)
+        }
+    }
+    if run > 0u64 {
+        let rem = run
+        while rem > 0u64 {
+            let rem_m1 = rem - 1u64
+            if (rem_m1 & 1u64) == 0u64 {
+                out.push(RLE0_RUNA)
+            } else {
+                out.push(RLE0_RUNB)
+            }
+            rem = rem_m1 >> 1u64
+        }
+    }
+    out
+}
+
+/// Decodes a bijective base-2 RLE-0 symbol stream with overflow-safe bounds checks.
+pub fn rle0_decode(encoded: [u16], max_output_bytes: u64) -> Result<buf<u8>, BwtError> {
+    let cap_limit = clamp_max_output(max_output_bytes)
+    let out = std.buf.new<u8>()
+    let run = 0u64
+    let shift = 0u32
+    for i in 0u64..encoded.len() {
+        let sym = encoded[i]
+        if sym == RLE0_RUNA || sym == RLE0_RUNB {
+            if shift >= MAX_RLE0_SHIFT {
+                return .Err(.RunLengthOverflow)
+            }
+            let digit = if sym == RLE0_RUNA { 1u64 } else { 2u64 }
+            let term = digit << shift
+            let cur_len = out.len()
+            if cur_len > cap_limit || term > cap_limit - cur_len || run > (cap_limit - cur_len) - term {
+                return .Err(.OutputTooLarge)
+            }
+            run += term
+            shift += 1u32
+        } else {
+            if sym > RLE0_MAX_SYM {
+                return .Err(.CorruptStream)
+            }
+            if run > 0u64 {
+                for _z in 0u64..run {
+                    out.push(0u8)
+                }
+                run = 0u64
+                shift = 0u32
+            }
+            if out.len() >= cap_limit {
+                return .Err(.OutputTooLarge)
+            }
+            out.push((sym - 1u16).to_u8())
+        }
+    }
+    if run > 0u64 {
+        let cur_len = out.len()
+        if cur_len > cap_limit || run > cap_limit - cur_len {
+            return .Err(.OutputTooLarge)
+        }
+        for _z in 0u64..run {
+            out.push(0u8)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn pack_rle0_bytes(syms: [u16]) -> buf<u8> {
+    let out = std.buf.new<u8>()
+    for i in 0u64..syms.len() {
+        let s = syms[i]
+        if s < 255u16 {
+            out.push(s.to_u8())
+        } else if s == 255u16 {
+            out.push(RLE0_ESC_BYTE)
+            out.push(RLE0_ESC_255)
+        } else {
+            out.push(RLE0_ESC_BYTE)
+            out.push(RLE0_ESC_256)
+        }
+    }
+    out
+}
+
+priv fn unpack_rle0_bytes(bytes: [u8], start: u64, end: u64) -> Result<buf<u16>, BwtError> {
+    let out = std.buf.new<u16>()
+    let i = start
+    while i < end {
+        let b = bytes[i]
+        if b < RLE0_ESC_BYTE {
+            out.push(b.to_u16())
+            i += 1u64
+        } else {
+            if i + 1u64 >= end {
+                return .Err(.CorruptStream)
+            }
+            let esc = bytes[i + 1u64]
+            if esc == RLE0_ESC_255 {
+                out.push(255u16)
+            } else if esc == RLE0_ESC_256 {
+                out.push(256u16)
+            } else {
+                return .Err(.CorruptStream)
+            }
+            i += 2u64
+        }
+    }
+    .Ok(out)
+}
+
+// ============================================================================
+// Shannon Entropy Telemetry
+// ============================================================================
+
+/// Computes zero-order Shannon entropy of `bytes` in bits per byte, clamped to `[0.0, 8.0]`.
+pub fn shannon_entropy_bits(bytes: [u8]) -> f64 {
+    let n = bytes.len()
+    if n == 0u64 {
+        return 0.0f64
+    }
+    let freqs = std.buf.filled<u64>(ALPHABET_SIZE, 0u64)
+    for i in 0u64..n {
+        let idx = bytes[i].to_u64()
+        freqs[idx] = freqs[idx] + 1u64
+    }
+    let nf = n.to_f64()
+    let entropy = 0.0f64
+    for i in 0u64..ALPHABET_SIZE {
+        let c = freqs[i]
+        if c > 0u64 {
+            let p = c.to_f64() / nf
+            entropy -= p * std.f64.log2(p)
+        }
+    }
+    if entropy < 0.0f64 {
+        0.0f64
+    } else if entropy > 8.0f64 {
+        8.0f64
+    } else {
+        entropy
+    }
+}
+
+/// Computes zero-order Shannon entropy of a 257-symbol RLE-0 stream in bits per symbol.
+pub fn shannon_entropy_u16(syms: [u16]) -> f64 {
+    let n = syms.len()
+    if n == 0u64 {
+        return 0.0f64
+    }
+    let freqs = std.buf.filled<u64>(ALPHABET_SIZE + 1u64, 0u64)
+    for i in 0u64..n {
+        let s = syms[i].to_u64()
+        if s <= ALPHABET_SIZE {
+            freqs[s] = freqs[s] + 1u64
+        }
+    }
+    let nf = n.to_f64()
+    let entropy = 0.0f64
+    for i in 0u64..(ALPHABET_SIZE + 1u64) {
+        let c = freqs[i]
+        if c > 0u64 {
+            let p = c.to_f64() / nf
+            entropy -= p * std.f64.log2(p)
+        }
+    }
+    if entropy < 0.0f64 {
+        0.0f64
+    } else {
+        entropy
+    }
+}
+
+// ============================================================================
+// Framed Multi-Block BMBW1 Codec (BWT -> MTF/Timestamp -> RLE-0 + CRC32C)
+// ============================================================================
+
+priv fn push_bmbw1_magic(mut out: buf<u8>) {
+    out.push(0x42u8) // 'B'
+    out.push(0x4Du8) // 'M'
+    out.push(0x42u8) // 'B'
+    out.push(0x57u8) // 'W'
+    out.push(0x31u8) // '1'
+}
+
+priv fn check_bmbw1_magic(frame: [u8]) -> bool {
+    frame.len() >= 5u64
+        && frame[0u64] == 0x42u8
+        && frame[1u64] == 0x4Du8
+        && frame[2u64] == 0x42u8
+        && frame[3u64] == 0x57u8
+        && frame[4u64] == 0x31u8
+}
+
+/// Encodes `input` into a `BMBW1` multi-block framed stream with CRC32C protection and
+/// per-stage Shannon entropy telemetry (Raw -> BWT+MTF -> RLE-0).
+pub fn bmbw1_encode_with_telemetry(
+    input: [u8],
+    config: BwtConfig,
+) -> Result<Bmbw1Encoded, BwtError> {
+    if config.block_size == 0u64 || config.block_size > MAX_BLOCK_SIZE {
+        return .Err(.InvalidConfig)
+    }
+    let n = input.len()
+    let block_count = if n == 0u64 {
+        0u64
+    } else {
+        (n + config.block_size - 1u64) / config.block_size
+    }
+
+    let frame = std.buf.new<u8>()
+    push_bmbw1_magic(mut frame)
+    frame.push(BMBW1_VERSION)
+    frame.push(config.recency_mode.wire_byte())
+    frame.push(0u8)
+    push_u32_le(mut frame, config.block_size.to_u32())
+    push_u32_le(mut frame, block_count.to_u32())
+
+    let blocks: Vec<BlockTelemetry> = Vec.with_capacity(block_count)
+    let total_raw_runs = 0u64
+    let total_bwt_runs = 0u64
+    let total_rle0_symbols = 0u64
+    let weighted_zero_density = 0.0f64
+    let weighted_raw_entropy = 0.0f64
+    let weighted_mtf_entropy = 0.0f64
+    let weighted_rle0_sym_entropy = 0.0f64
+    let weighted_rle0_raw_bits = 0.0f64
+
+    let offset = 0u64
+    let bidx = 0u64
+    while offset < n {
+        let end = if offset + config.block_size > n { n } else { offset + config.block_size }
+        let block_len = end - offset
+        let chunk = std.buf.filled<u8>(block_len, 0u8)
+        for i in 0u64..block_len {
+            chunk[i] = input[offset + i]
+        }
+        let chunk_view = std.buf.view_of(chunk)
+        let block_crc = crc32c(chunk_view)
+        let raw_runs = bwt_run_count(chunk_view)
+        let raw_ent = shannon_entropy_bits(chunk_view)
+
+        let bwt = bwt_forward(chunk_view)
+        let bwt_view = std.buf.view_of(bwt.transformed)
+        let bwt_runs = bwt_run_count(bwt_view)
+
+        let mtf = match config.recency_mode {
+            .MoveToFront => mtf_encode(bwt_view),
+            .Timestamp => timestamp_encode(bwt_view),
+        }
+        let mtf_view = std.buf.view_of(mtf)
+        let z_dens = mtf_zero_density(mtf_view)
+        let mtf_ent = shannon_entropy_bits(mtf_view)
+
+        let rle0 = rle0_encode(mtf_view)
+        let rle0_view = std.buf.view_of(rle0)
+        let rle0_sym_ent = shannon_entropy_u16(rle0_view)
+        let rle0_bits_per_raw = (rle0_sym_ent * rle0.len().to_f64()) / block_len.to_f64()
+
+        let packed = pack_rle0_bytes(rle0_view)
+        push_u32_le(mut frame, block_len.to_u32())
+        push_u32_le(mut frame, bwt.primary_index.to_u32())
+        push_u32_le(mut frame, packed.len().to_u32())
+        push_u32_le(mut frame, block_crc)
+        for i in 0u64..packed.len() {
+            frame.push(packed[i])
+        }
+
+        let bt = BlockTelemetry {
+            block_index: bidx,
+            raw_bytes: block_len,
+            primary_index: bwt.primary_index,
+            raw_runs: raw_runs,
+            bwt_runs: bwt_runs,
+            zero_density: z_dens,
+            rle0_symbols: rle0.len(),
+            encoded_bytes: packed.len(),
+            raw_entropy_bits: raw_ent,
+            mtf_entropy_bits: mtf_ent,
+            rle0_symbol_entropy_bits: rle0_sym_ent,
+            rle0_bits_per_raw_byte: rle0_bits_per_raw,
+        }
+        blocks.push(bt)
+
+        total_raw_runs += raw_runs
+        total_bwt_runs += bwt_runs
+        total_rle0_symbols += rle0.len()
+        weighted_zero_density += z_dens * block_len.to_f64()
+        weighted_raw_entropy += raw_ent * block_len.to_f64()
+        weighted_mtf_entropy += mtf_ent * block_len.to_f64()
+        weighted_rle0_sym_entropy += rle0_sym_ent * rle0.len().to_f64()
+        weighted_rle0_raw_bits += rle0_sym_ent * rle0.len().to_f64()
+
+        offset = end
+        bidx += 1u64
+    }
+
+    let frame_crc = crc32c(std.buf.view_of(frame))
+    push_u32_le(mut frame, frame_crc)
+
+    let encoded_len = frame.len()
+    let avg_z = if n == 0u64 { 0.0f64 } else { weighted_zero_density / n.to_f64() }
+    let avg_raw_ent = if n == 0u64 { 0.0f64 } else { weighted_raw_entropy / n.to_f64() }
+    let avg_mtf_ent = if n == 0u64 { 0.0f64 } else { weighted_mtf_entropy / n.to_f64() }
+    let avg_rle0_sym = if total_rle0_symbols == 0u64 {
+        0.0f64
+    } else {
+        weighted_rle0_sym_entropy / total_rle0_symbols.to_f64()
+    }
+    let avg_rle0_raw = if n == 0u64 { 0.0f64 } else { weighted_rle0_raw_bits / n.to_f64() }
+    let ratio = if n == 0u64 { 0.0f64 } else { encoded_len.to_f64() / n.to_f64() }
+
+    .Ok(Bmbw1Encoded {
+        frame: frame,
+        telemetry: PipelineTelemetry {
+            block_count: block_count,
+            raw_bytes: n,
+            encoded_bytes: encoded_len,
+            total_raw_runs: total_raw_runs,
+            total_bwt_runs: total_bwt_runs,
+            total_rle0_symbols: total_rle0_symbols,
+            avg_zero_density: avg_z,
+            raw_entropy_bits: avg_raw_ent,
+            mtf_entropy_bits: avg_mtf_ent,
+            rle0_symbol_entropy_bits: avg_rle0_sym,
+            rle0_bits_per_raw_byte: avg_rle0_raw,
+            compression_ratio: ratio,
+            blocks: blocks,
+        },
+    })
+}
+
+/// Encodes `input` into a `BMBW1` multi-block framed stream with CRC32C verification.
+pub fn bmbw1_encode(input: [u8], config: BwtConfig) -> Result<buf<u8>, BwtError> {
+    let encoded = bmbw1_encode_with_telemetry(input, config)?
+    .Ok(encoded.frame)
+}
+
+/// Decodes and validates a `BMBW1` multi-block framed stream, verifying magic, version,
+/// frame CRC32C, per-block CRC32C, primary indices, and strict output bounds.
+pub fn bmbw1_decode(frame: [u8], max_output_bytes: u64) -> Result<buf<u8>, BwtError> {
+    let total_len = frame.len()
+    if total_len < BMBW1_HEADER_SIZE + BMBW1_TRAILER_SIZE {
+        return .Err(.Truncated)
+    }
+    if !check_bmbw1_magic(frame) {
+        return .Err(.BadMagic)
+    }
+    if frame[5u64] != BMBW1_VERSION {
+        return .Err(.BadVersion)
+    }
+    let mode_byte = frame[6u64]
+    let recency_mode: RecencyMode = if mode_byte == 0u8 {
+        .MoveToFront
+    } else if mode_byte == 1u8 {
+        .Timestamp
+    } else {
+        return .Err(.CorruptStream)
+    }
+    if frame[7u64] != 0u8 {
+        return .Err(.CorruptStream)
+    }
+
+    let payload_end = total_len - BMBW1_TRAILER_SIZE
+    let expected_frame_crc = read_u32_le(frame, payload_end)
+    let actual_frame_crc = crc32c_slice(frame, 0u64, payload_end)
+    if actual_frame_crc != expected_frame_crc {
+        return .Err(.BadChecksum)
+    }
+
+    let block_size = read_u32_le(frame, 8u64).to_u64()
+    let block_count = read_u32_le(frame, 12u64).to_u64()
+    if block_size == 0u64 || block_size > MAX_BLOCK_SIZE {
+        return .Err(.CorruptStream)
+    }
+
+    let cap_limit = clamp_max_output(max_output_bytes)
+    let out = std.buf.new<u8>()
+    let pos = BMBW1_HEADER_SIZE
+
+    for _b in 0u64..block_count {
+        if pos > payload_end || payload_end - pos < BMBW1_BLOCK_HEADER_SIZE {
+            return .Err(.Truncated)
+        }
+        let raw_len = read_u32_le(frame, pos).to_u64()
+        let primary_index = read_u32_le(frame, pos + 4u64).to_u64()
+        let encoded_len = read_u32_le(frame, pos + 8u64).to_u64()
+        let expected_block_crc = read_u32_le(frame, pos + 12u64)
+        pos += BMBW1_BLOCK_HEADER_SIZE
+
+        if raw_len == 0u64 || raw_len > block_size {
+            return .Err(.CorruptStream)
+        }
+        if primary_index >= raw_len {
+            return .Err(.InvalidPrimaryIndex)
+        }
+        if out.len() > cap_limit || raw_len > cap_limit - out.len() {
+            return .Err(.OutputTooLarge)
+        }
+        if encoded_len > payload_end - pos {
+            return .Err(.Truncated)
+        }
+
+        let rle0_syms = unpack_rle0_bytes(frame, pos, pos + encoded_len)?
+        pos += encoded_len
+
+        let mtf_bytes = rle0_decode(std.buf.view_of(rle0_syms), raw_len)?
+        if mtf_bytes.len() != raw_len {
+            return .Err(.CorruptStream)
+        }
+        let bwt_bytes = match recency_mode {
+            .MoveToFront => mtf_decode(std.buf.view_of(mtf_bytes)),
+            .Timestamp => timestamp_decode(std.buf.view_of(mtf_bytes)),
+        }
+        let raw_block = bwt_inverse(std.buf.view_of(bwt_bytes), primary_index)?
+        if raw_block.len() != raw_len {
+            return .Err(.CorruptStream)
+        }
+        let actual_block_crc = crc32c(std.buf.view_of(raw_block))
+        if actual_block_crc != expected_block_crc {
+            return .Err(.BadChecksum)
+        }
+        for i in 0u64..raw_len {
+            out.push(raw_block[i])
+        }
+    }
+
+    if pos != payload_end {
+        return .Err(.CorruptStream)
+    }
+    .Ok(out)
+}
+
+// ============================================================================
+// Deterministic FNV-1a State Hash & JSON Snapshot for Studio/WASM Visualization
+// ============================================================================
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u8(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * FNV64_PRIME
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u16(h: u64, x: u16) -> u64 {
+    let acc = fnv_mix_u8(h, (x & 0xFFu16).to_u8())
+    fnv_mix_u8(acc, ((x >> 8u16) & 0xFFu16).to_u8())
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u32(h: u64, x: u32) -> u64 {
+    let acc = fnv_mix_u8(h, (x & 0xFFu32).to_u8())
+    acc = fnv_mix_u8(acc, ((x >> 8u32) & 0xFFu32).to_u8())
+    acc = fnv_mix_u8(acc, ((x >> 16u32) & 0xFFu32).to_u8())
+    fnv_mix_u8(acc, ((x >> 24u32) & 0xFFu32).to_u8())
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u64(h: u64, x: u64) -> u64 {
+    let acc = fnv_mix_u8(h, (x & 0xFFu64).to_u8())
+    acc = fnv_mix_u8(acc, ((x >> 8u64) & 0xFFu64).to_u8())
+    acc = fnv_mix_u8(acc, ((x >> 16u64) & 0xFFu64).to_u8())
+    acc = fnv_mix_u8(acc, ((x >> 24u64) & 0xFFu64).to_u8())
+    acc = fnv_mix_u8(acc, ((x >> 32u64) & 0xFFu64).to_u8())
+    acc = fnv_mix_u8(acc, ((x >> 40u64) & 0xFFu64).to_u8())
+    acc = fnv_mix_u8(acc, ((x >> 48u64) & 0xFFu64).to_u8())
+    fnv_mix_u8(acc, ((x >> 56u64) & 0xFFu64).to_u8())
+}
+
+/// Computes the deterministic 64-bit FNV-1a hash of `s` with zero heap allocations.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn fnv1a_64_str(s: str) -> u64 {
+    let h = FNV64_OFFSET
+    for i in 0u64..s.len() {
+        h ^= s.byte(i).to_u64()
+        h *= FNV64_PRIME
+    }
+    h
+}
+
+/// Records quantized entropy metrics (in millibits/byte) from `tel` onto `ws` for visualization snapshots.
+@budget(max_heap_allocs: 0)
+pub fn record_telemetry_snapshot(mut ws: BwtWorkspace, tel: PipelineTelemetry) {
+    ws.last_block_len = tel.raw_bytes
+    ws.last_run_count = tel.total_bwt_runs
+    ws.last_rle0_len = tel.total_rle0_symbols
+    ws.last_zero_density_bps = (tel.avg_zero_density * 10000.0f64).to_u64()
+    ws.last_raw_entropy_milli = (tel.raw_entropy_bits * 1000.0f64).to_u64()
+    ws.last_mtf_entropy_milli = (tel.mtf_entropy_bits * 1000.0f64).to_u64()
+    ws.last_rle0_entropy_milli = (tel.rle0_bits_per_raw_byte * 1000.0f64).to_u64()
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash over `ws` counters and all workspace buffers (`0` heap allocs).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn bwt_state_hash(ws: BwtWorkspace) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, ws.max_block_size)
+    h = fnv_mix_u64(h, ws.ops_executed)
+    h = fnv_mix_u64(h, ws.last_block_len)
+    h = fnv_mix_u64(h, ws.last_primary_index)
+    h = fnv_mix_u64(h, ws.last_run_count)
+    h = fnv_mix_u64(h, ws.last_rle0_len)
+    h = fnv_mix_u64(h, ws.last_zero_density_bps)
+    h = fnv_mix_u64(h, ws.last_raw_entropy_milli)
+    h = fnv_mix_u64(h, ws.last_mtf_entropy_milli)
+    h = fnv_mix_u64(h, ws.last_rle0_entropy_milli)
+    for i in 0u64..ws.counts.len() {
+        h = fnv_mix_u32(h, ws.counts[i])
+    }
+    for i in 0u64..ws.lf.len() {
+        h = fnv_mix_u32(h, ws.lf[i])
+    }
+    for i in 0u64..ws.mtf_table.len() {
+        h = fnv_mix_u8(h, ws.mtf_table[i])
+    }
+    for i in 0u64..ws.ts_seen.len() {
+        h = fnv_mix_u64(h, ws.ts_seen[i])
+    }
+    for i in 0u64..ws.scratch_u8.len() {
+        h = fnv_mix_u8(h, ws.scratch_u8[i])
+    }
+    for i in 0u64..ws.scratch_u16.len() {
+        h = fnv_mix_u16(h, ws.scratch_u16[i])
+    }
+    h
+}
+
+priv fn bytes_to_str_safe(move out: std.bytes.Bytes) -> str {
+    out.into_str_lossy()
+}
+
+/// Serializes `ws` dimensions, telemetry, footprint, and deterministic `state_hash`
+/// into canonical JSON with trailing `fnv1a64` for Studio/WASM visualization.
+pub fn bwt_snapshot_json(ws: BwtWorkspace) -> str {
+    let sh = bwt_state_hash(ws)
+    let fp = ws.footprint_bytes()
+    let body = std.bytes.Bytes.with_capacity(384u64)
+    body.push_str("{\"max_block_size\":")
+    body.push_u64(ws.max_block_size)
+    body.push_str(",\"ops_executed\":")
+    body.push_u64(ws.ops_executed)
+    body.push_str(",\"last_block_len\":")
+    body.push_u64(ws.last_block_len)
+    body.push_str(",\"last_primary_index\":")
+    body.push_u64(ws.last_primary_index)
+    body.push_str(",\"last_run_count\":")
+    body.push_u64(ws.last_run_count)
+    body.push_str(",\"last_rle0_len\":")
+    body.push_u64(ws.last_rle0_len)
+    body.push_str(",\"last_zero_density_bps\":")
+    body.push_u64(ws.last_zero_density_bps)
+    body.push_str(",\"last_raw_entropy_milli\":")
+    body.push_u64(ws.last_raw_entropy_milli)
+    body.push_str(",\"last_mtf_entropy_milli\":")
+    body.push_u64(ws.last_mtf_entropy_milli)
+    body.push_str(",\"last_rle0_entropy_milli\":")
+    body.push_u64(ws.last_rle0_entropy_milli)
+    body.push_str(",\"footprint_bytes\":")
+    body.push_u64(fp)
+    body.push_str(",\"state_hash\":")
+    body.push_u64(sh)
+    let payload = bytes_to_str_safe(move body)
+    let sum = fnv1a_64_str(payload)
+
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 36u64)
+    out.push_str(payload)
+    out.push_str(",\"fnv1a64\":")
+    out.push_u64(sum)
+    out.push_str("}")
+    bytes_to_str_safe(move out)
+}

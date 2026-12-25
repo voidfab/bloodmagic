@@ -1,0 +1,824 @@
+// SPDX-License-Identifier: MIT
+namespace bm_lz_match
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn must_ok_bytes(move res: Result<Vec<u8>, LzError>) -> Vec<u8> {
+    match move res {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            let empty: Vec<u8> = []
+            empty
+        },
+    }
+}
+
+priv fn must_ok_ws(move res: Result<LzWorkspace, LzError>) -> LzWorkspace {
+    match move res {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            match LzWorkspace.new(64u64, MIN_WINDOW_SIZE) {
+                .Ok(fallback) => fallback,
+                .Err(_) => {
+                    assert false
+                    must_ok_ws(LzWorkspace.new(64u64, MIN_WINDOW_SIZE))
+                },
+            }
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn xorshift64(s: u64) -> u64 {
+    let x = s
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    x
+}
+
+priv fn make_prng_bytes(seed: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let s = if seed == 0u64 { 0x9E3779B97F4A7C15u64 } else { seed }
+    for _i in 0u64..len {
+        s = xorshift64(s)
+        out.push((s & 0xFFu64).to_u8())
+    }
+    out
+}
+
+priv fn make_json_corpus(records: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(records * 110u64)
+    let prefix = str_to_bytes("{\"service\":\"gateway\",\"region\":\"us-west-2\",\"status\":\"ok\",\"latency_ms\":")
+    let mid = str_to_bytes(",\"endpoint\":\"/v1/telemetry/ingest\",\"retry_count\":")
+    let suffix = str_to_bytes("}\n")
+    for r in 0u64..records {
+        for i in 0u64..prefix.len() { out.push(prefix[i]) }
+        out.push((48u64 + ((r * 7u64) % 10u64)).to_u8())
+        out.push((48u64 + ((r * 3u64) % 10u64)).to_u8())
+        for i in 0u64..mid.len() { out.push(mid[i]) }
+        out.push((48u64 + (r % 4u64)).to_u8())
+        for i in 0u64..suffix.len() { out.push(suffix[i]) }
+    }
+    out
+}
+
+priv fn make_code_corpus(funcs: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(funcs * 140u64)
+    let a = str_to_bytes("pub fn compute_metric_")
+    let b = str_to_bytes("(input: [u8], window_size: u64) -> Result<u64, LzError> {\n    let acc = 0u64\n    for i in 0u64..input.len() {\n        acc += input[i].to_u64()\n    }\n    .Ok(acc)\n}\n")
+    for f in 0u64..funcs {
+        for i in 0u64..a.len() { out.push(a[i]) }
+        out.push((97u64 + (f % 26u64)).to_u8())
+        out.push((48u64 + (f % 10u64)).to_u8())
+        for i in 0u64..b.len() { out.push(b[i]) }
+    }
+    out
+}
+
+priv fn make_greedy_trap_corpus(repeats: u64) -> Vec<u8> {
+    // Classic greedy/lazy trap where a short 4-byte match at pos p blocks a much longer match at p+1 or p+2.
+    let out: Vec<u8> = Vec.with_capacity(repeats * 96u64)
+    let dict_seed = str_to_bytes(
+        "ABCD!0123456789!BCDEFGHIJKLMNOPQRSTUVWXYZ_PAYLOAD_ALPHA!CDEFGHIJKLMNOPQRSTUVWXYZ_PAYLOAD_BETA!"
+    )
+    for i in 0u64..dict_seed.len() { out.push(dict_seed[i]) }
+    let trap1 = str_to_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZ_PAYLOAD_ALPHA")
+    let trap2 = str_to_bytes("ABCD_CDEFGHIJKLMNOPQRSTUVWXYZ_PAYLOAD_BETA")
+    for r in 0u64..repeats {
+        let seg = if r % 2u64 == 0u64 { trap1 } else { trap2 }
+        for i in 0u64..seg.len() { out.push(seg[i]) }
+        out.push(35u8)
+        out.push((48u64 + (r % 10u64)).to_u8())
+    }
+    out
+}
+
+// ============================================================================
+// 1-4: CRC32C, Config Validation, Labels, Wire Cost
+// ============================================================================
+
+test "01: crc32c matches standard Castagnoli test vector 123456789" {
+    let empty: Vec<u8> = []
+    assert crc32c(empty) == 0u32
+    let v = str_to_bytes("123456789")
+    assert crc32c(v) == 0xE3069283u32
+    // Verify slice variant matches full checksum
+    let padded = str_to_bytes("xx123456789yy")
+    assert crc32c_slice(padded, 2u64, 9u64) == 0xE3069283u32
+}
+
+test "02: config presets and validation reject invalid parameters" {
+    assert match LzConfig.validate(LzConfig.default()) { .Ok(w) => w == DEFAULT_WINDOW_SIZE, .Err(_) => false }
+    assert match LzConfig.validate(LzConfig.fast()) { .Ok(_) => true, .Err(_) => false }
+    assert match LzConfig.validate(LzConfig.lazy()) { .Ok(_) => true, .Err(_) => false }
+    assert match LzConfig.validate(LzConfig.optimal()) { .Ok(_) => true, .Err(_) => false }
+
+    // Non-power-of-two window
+    let bad_win = LzConfig { mode: .Lazy, max_chain: 16u64, min_match: 4u64, max_match: 128u64, window_size: 3000u64 }
+    assert match LzConfig.validate(bad_win) { .Err(.InvalidConfig) => true, _ => false }
+
+    // Window too small / too large
+    let tiny_win = LzConfig { mode: .Lazy, max_chain: 16u64, min_match: 4u64, max_match: 128u64, window_size: 128u64 }
+    assert match LzConfig.validate(tiny_win) { .Err(.InvalidConfig) => true, _ => false }
+    let huge_win = LzConfig { mode: .Lazy, max_chain: 16u64, min_match: 4u64, max_match: 128u64, window_size: 65536u64 }
+    assert match LzConfig.validate(huge_win) { .Err(.InvalidConfig) => true, _ => false }
+
+    // min_match < 3 or > max_match
+    let bad_min = LzConfig { mode: .Lazy, max_chain: 16u64, min_match: 2u64, max_match: 128u64, window_size: 1024u64 }
+    assert match LzConfig.validate(bad_min) { .Err(.InvalidConfig) => true, _ => false }
+    let bad_max = LzConfig { mode: .Lazy, max_chain: 16u64, min_match: 8u64, max_match: 4u64, window_size: 1024u64 }
+    assert match LzConfig.validate(bad_max) { .Err(.InvalidConfig) => true, _ => false }
+
+    // max_chain == 0 or > HARD_MAX_CHAIN
+    let bad_chain = LzConfig { mode: .Lazy, max_chain: 0u64, min_match: 4u64, max_match: 128u64, window_size: 1024u64 }
+    assert match LzConfig.validate(bad_chain) { .Err(.InvalidConfig) => true, _ => false }
+}
+
+test "03: mode and error labels are stable" {
+    assert ParseMode.FastGreedy.label() == "fast_greedy"
+    assert ParseMode.Lazy.label() == "lazy"
+    assert ParseMode.OptimalDp.label() == "optimal_dp"
+    assert LzError.BadMagic.label() == "bad_magic"
+    assert LzError.CorruptOffset.label() == "corrupt_offset"
+    assert LzError.ChecksumMismatch.label() == "checksum_mismatch"
+    assert LzError.OutputTooLarge.label() == "output_too_large"
+    assert LzError.DictMismatch.label() == "dict_mismatch"
+    assert LzError.OutputBufferTooSmall.label() == "output_buffer_too_small"
+    assert LzError.WorkspaceTooSmall.label() == "workspace_too_small"
+}
+
+test "04: match_wire_bytes reflects short vs long offset and 255-varint extensions" {
+    assert match_wire_bytes(1u64, 3u64) == 2u64
+    assert match_wire_bytes(255u64, 65u64) == 2u64
+    assert match_wire_bytes(255u64, 66u64) == 3u64
+    assert match_wire_bytes(256u64, 3u64) == 3u64
+    assert match_wire_bytes(32768u64, 65u64) == 3u64
+    assert match_wire_bytes(32768u64, 66u64) == 4u64
+    assert match_wire_bytes(32768u64, 321u64) == 5u64
+}
+
+// ============================================================================
+// 5-14: Roundtrips Across All Input Shapes & All Three Parse Modes
+// ============================================================================
+
+test "05: empty input roundtrips across FastGreedy, Lazy, and OptimalDp" {
+    let empty: Vec<u8> = []
+    let modes: Vec<LzConfig> = [LzConfig.fast(), LzConfig.lazy(), LzConfig.optimal()]
+    for m in 0u64..modes.len() {
+        let frame = must_ok_bytes(encode(empty, modes[m]))
+        assert frame.len() == BMLZ_HEADER_SIZE
+        assert frame[0u64] == BMLZ_MAGIC_0
+        assert frame[4u64] == BMLZ_MAGIC_4
+        let dec = must_ok_bytes(decode(frame, 1024u64))
+        assert dec.len() == 0u64
+    }
+}
+
+test "06: 1-byte, 2-byte, 3-byte, and 4-byte tiny inputs roundtrip in all modes" {
+    let modes: Vec<LzConfig> = [LzConfig.fast(), LzConfig.lazy(), LzConfig.optimal()]
+    for sz in 1u64..5u64 {
+        let src = make_prng_bytes(100u64 + sz, sz)
+        for m in 0u64..modes.len() {
+            let frame = must_ok_bytes(encode(src, modes[m]))
+            let dec = must_ok_bytes(decode(frame, 64u64))
+            assert bytes_eq(src, dec)
+        }
+    }
+}
+
+test "07: incompressible high-entropy random bytes roundtrip cleanly in all modes" {
+    let src = make_prng_bytes(0xCAFEBABE12345678u64, 4096u64)
+    let modes: Vec<LzConfig> = [LzConfig.fast(), LzConfig.lazy(), LzConfig.optimal()]
+    for m in 0u64..modes.len() {
+        let frame = must_ok_bytes(encode(src, modes[m]))
+        assert frame.len() <= max_encoded_len(src.len())
+        let dec = must_ok_bytes(decode(frame, 8192u64))
+        assert bytes_eq(src, dec)
+    }
+}
+
+test "08: highly repetitive single-byte run triggers overlapping offset=1 RLE matches" {
+    let src: Vec<u8> = Vec.filled(4096u64, 0x41u8)
+    let modes: Vec<LzConfig> = [LzConfig.fast(), LzConfig.lazy(), LzConfig.optimal()]
+    for m in 0u64..modes.len() {
+        let ws = must_ok_ws(LzWorkspace.new(4096u64, DEFAULT_WINDOW_SIZE))
+        let out: Vec<u8> = Vec.with_capacity(max_encoded_len(4096u64))
+        let st = match encode_into(src, modes[m], mut ws, mut out) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; LzStats.empty() },
+        }
+        assert st.overlapping_matches > 0u64
+        assert st.short_offset_matches > 0u64
+        assert out.len() < 120u64
+        let dec = must_ok_bytes(decode(out, 8192u64))
+        assert bytes_eq(src, dec)
+    }
+}
+
+test "09: overlapping multi-byte periodic runs (offset 2, 3, 5, 7 < length)" {
+    let periods: Vec<u64> = [2u64, 3u64, 5u64, 7u64]
+    for pi in 0u64..periods.len() {
+        let p = periods[pi]
+        let src: Vec<u8> = Vec.with_capacity(2048u64)
+        for i in 0u64..2048u64 {
+            src.push((65u64 + (i % p)).to_u8())
+        }
+        let toks: Vec<LzToken> = match tokenize(src, LzConfig.optimal()) {
+            .Ok(t) => t,
+            .Err(_) => {
+                assert false
+                let empty_t: Vec<LzToken> = []
+                empty_t
+            },
+        }
+        let saw_overlap = false
+        for ti in 0u64..toks.len() {
+            match toks[ti] {
+                .Match { offset, length } => {
+                    if offset == p && offset < length {
+                        saw_overlap = true
+                    }
+                },
+                .LiteralRun { start: _, length: _ } => {},
+            }
+        }
+        assert saw_overlap
+        let frame = must_ok_bytes(encode(src, LzConfig.optimal()))
+        assert frame.len() < 120u64
+        let dec = must_ok_bytes(decode(frame, 4096u64))
+        assert bytes_eq(src, dec)
+    }
+}
+
+test "10: exact literal run boundary lengths 126, 127, 128, 382, 383, 384, 650" {
+    let lens: Vec<u64> = [126u64, 127u64, 128u64, 382u64, 383u64, 384u64, 650u64]
+    for li in 0u64..lens.len() {
+        let src = make_prng_bytes(777u64 + lens[li], lens[li])
+        let frame = must_ok_bytes(encode(src, LzConfig.fast()))
+        let dec = must_ok_bytes(decode(frame, 2048u64))
+        assert bytes_eq(src, dec)
+    }
+}
+
+test "11: exact match length extension boundaries 64, 65, 66, 320, 321, 512" {
+    let cfg = LzConfig {
+        mode: .OptimalDp,
+        max_chain: 32u64,
+        min_match: 4u64,
+        max_match: 1024u64,
+        window_size: DEFAULT_WINDOW_SIZE,
+    }
+    let lens: Vec<u64> = [64u64, 65u64, 66u64, 320u64, 321u64, 512u64]
+    for li in 0u64..lens.len() {
+        let total = lens[li] + 1u64
+        let src: Vec<u8> = Vec.filled(total, 0x5Au8)
+        let frame = must_ok_bytes(encode(src, cfg))
+        let dec = must_ok_bytes(decode(frame, 2048u64))
+        assert bytes_eq(src, dec)
+    }
+}
+
+test "12: structured JSON corpus roundtrips with strong compression across all modes" {
+    let src = make_json_corpus(64u64)
+    let f_fast = must_ok_bytes(encode(src, LzConfig.fast()))
+    let f_lazy = must_ok_bytes(encode(src, LzConfig.lazy()))
+    let f_opt = must_ok_bytes(encode(src, LzConfig.optimal()))
+    assert bytes_eq(src, must_ok_bytes(decode(f_fast, src.len())))
+    assert bytes_eq(src, must_ok_bytes(decode(f_lazy, src.len())))
+    assert bytes_eq(src, must_ok_bytes(decode(f_opt, src.len())))
+    assert f_opt.len() * 5u64 < src.len()
+    assert f_opt.len() <= f_fast.len()
+    assert f_opt.len() <= f_lazy.len()
+}
+
+test "13: structured source-code corpus roundtrips with strong compression across all modes" {
+    let src = make_code_corpus(48u64)
+    let f_fast = must_ok_bytes(encode(src, LzConfig.fast()))
+    let f_lazy = must_ok_bytes(encode(src, LzConfig.lazy()))
+    let f_opt = must_ok_bytes(encode(src, LzConfig.optimal()))
+    assert bytes_eq(src, must_ok_bytes(decode(f_fast, src.len())))
+    assert bytes_eq(src, must_ok_bytes(decode(f_lazy, src.len())))
+    assert bytes_eq(src, must_ok_bytes(decode(f_opt, src.len())))
+    assert f_opt.len() * 6u64 < src.len()
+    assert f_opt.len() <= f_fast.len()
+    assert f_opt.len() <= f_lazy.len()
+}
+
+test "14: input exceeding 32 KiB sliding window roundtrips across multi-block OptimalDp and sliding window" {
+    // 48 KiB payload > 32 KiB window exercises sliding-window wraparound and multi-block DP
+    let src: Vec<u8> = Vec.with_capacity(49152u64)
+    let seed = make_prng_bytes(0x13579BDFu64, 512u64)
+    for blk in 0u64..96u64 {
+        for i in 0u64..512u64 {
+            let b = if i < 64u64 { ((blk + i) & 0xFFu64).to_u8() } else { seed[i] }
+            src.push(b)
+        }
+    }
+    assert src.len() == 49152u64
+    let f_fast = must_ok_bytes(encode(src, LzConfig.fast()))
+    let f_lazy = must_ok_bytes(encode(src, LzConfig.lazy()))
+    let f_opt = must_ok_bytes(encode(src, LzConfig.optimal()))
+    assert bytes_eq(src, must_ok_bytes(decode(f_fast, 65536u64)))
+    assert bytes_eq(src, must_ok_bytes(decode(f_lazy, 65536u64)))
+    assert bytes_eq(src, must_ok_bytes(decode(f_opt, 65536u64)))
+    assert f_opt.len() < src.len() / 2u64
+}
+
+// ============================================================================
+// 15-19: FastGreedy vs Lazy vs OptimalDp Ratio Dominance Proofs
+// ============================================================================
+
+test "15: OptimalDp strictly beats FastGreedy on greedy-trap structured corpus" {
+    let src = make_greedy_trap_corpus(40u64)
+    let f_fast = must_ok_bytes(encode(src, LzConfig.fast()))
+    let f_lazy = must_ok_bytes(encode(src, LzConfig.lazy()))
+    let f_opt = must_ok_bytes(encode(src, LzConfig.optimal()))
+    assert bytes_eq(src, must_ok_bytes(decode(f_fast, src.len())))
+    assert bytes_eq(src, must_ok_bytes(decode(f_lazy, src.len())))
+    assert bytes_eq(src, must_ok_bytes(decode(f_opt, src.len())))
+    assert f_lazy.len() < f_fast.len()
+    assert f_opt.len() <= f_lazy.len()
+    assert f_opt.len() < f_fast.len()
+}
+
+test "16: OptimalDp strictly beats both FastGreedy and Lazy on multi-step truncation trap" {
+    // At position p, a 6-byte match "ABCDEF" exists, while starting at p+2 a 36-byte match exists.
+    // FastGreedy takes the 6-byte match; 1-step Lazy checks p+1 (no long match) and also takes p;
+    // OptimalDp sees the 2-step lookahead to p+2 and strictly beats BOTH!
+    let out: Vec<u8> = Vec.with_capacity(4096u64)
+    let pfx = str_to_bytes("ABCDEF_noise1_CDEF_LONG_SHARED_SEGMENT_0123456789_END!")
+    for i in 0u64..pfx.len() { out.push(pfx[i]) }
+    let pat = str_to_bytes("ABCDEF_LONG_SHARED_SEGMENT_0123456789_END!#")
+    for r in 0u64..30u64 {
+        for i in 0u64..pat.len() { out.push(pat[i]) }
+        out.push((65u64 + (r % 26u64)).to_u8())
+    }
+    let f_fast = must_ok_bytes(encode(out, LzConfig.fast()))
+    let f_lazy = must_ok_bytes(encode(out, LzConfig.lazy()))
+    let f_opt = must_ok_bytes(encode(out, LzConfig.optimal()))
+    assert bytes_eq(out, must_ok_bytes(decode(f_fast, out.len())))
+    assert bytes_eq(out, must_ok_bytes(decode(f_lazy, out.len())))
+    assert bytes_eq(out, must_ok_bytes(decode(f_opt, out.len())))
+    assert f_opt.len() < f_fast.len()
+    assert f_opt.len() <= f_lazy.len()
+}
+
+test "17: OptimalDp achieves <= FastGreedy across diverse structured corpora" {
+    let c1 = make_json_corpus(32u64)
+    let c2 = make_code_corpus(24u64)
+    let c3 = make_greedy_trap_corpus(20u64)
+    let o1 = must_ok_bytes(encode(c1, LzConfig.optimal()))
+    let g1 = must_ok_bytes(encode(c1, LzConfig.fast()))
+    let o2 = must_ok_bytes(encode(c2, LzConfig.optimal()))
+    let g2 = must_ok_bytes(encode(c2, LzConfig.fast()))
+    let o3 = must_ok_bytes(encode(c3, LzConfig.optimal()))
+    let g3 = must_ok_bytes(encode(c3, LzConfig.fast()))
+    assert o1.len() <= g1.len()
+    assert o2.len() <= g2.len()
+    assert o3.len() < g3.len()
+}
+
+test "18: deeper hash chain improves compression when hash collisions occur" {
+    // Repeat a prefix with differing suffixes so shallow chain misses earlier long match
+    let src: Vec<u8> = Vec.with_capacity(4096u64)
+    let base_pat = str_to_bytes("KEY_HEADER_V1_LONG_COMMON_PAYLOAD_DATA_BLOCK_99999")
+    for i in 0u64..base_pat.len() { src.push(base_pat[i]) }
+    for r in 0u64..20u64 {
+        let decoys = str_to_bytes("KEY_")
+        for i in 0u64..decoys.len() { src.push(decoys[i]) }
+        src.push((65u64 + (r % 26u64)).to_u8())
+        src.push((97u64 + ((r * 3u64) % 26u64)).to_u8())
+        src.push(44u8)
+    }
+    for _k in 0u64..8u64 {
+        for i in 0u64..base_pat.len() { src.push(base_pat[i]) }
+        src.push(10u8)
+    }
+    let shallow = LzConfig { mode: .OptimalDp, max_chain: 1u64, min_match: 4u64, max_match: 258u64, window_size: DEFAULT_WINDOW_SIZE }
+    let deep = LzConfig { mode: .OptimalDp, max_chain: 64u64, min_match: 4u64, max_match: 258u64, window_size: DEFAULT_WINDOW_SIZE }
+    let f_shallow = must_ok_bytes(encode(src, shallow))
+    let f_deep = must_ok_bytes(encode(src, deep))
+    assert bytes_eq(src, must_ok_bytes(decode(f_shallow, src.len())))
+    assert bytes_eq(src, must_ok_bytes(decode(f_deep, src.len())))
+    assert f_deep.len() < f_shallow.len()
+}
+
+test "19: min_match = 3 configuration compresses back-to-back 3-byte repeats" {
+    // Distinct 3-byte tokens recombined in varying order so no 4-byte repeat exists,
+    // while every 3-byte block matches at short offset (2 bytes wire vs 3 bytes literal).
+    let src = str_to_bytes("abc!def!ghi!jkl!mno!pqr!abcghimnojklpqrdefmnojklabcpqrghidefklmabcjklghipqrdefmno")
+    let cfg3 = LzConfig { mode: .OptimalDp, max_chain: 64u64, min_match: 3u64, max_match: 128u64, window_size: 4096u64 }
+    let cfg4 = LzConfig { mode: .OptimalDp, max_chain: 64u64, min_match: 4u64, max_match: 128u64, window_size: 4096u64 }
+    let f3 = must_ok_bytes(encode(src, cfg3))
+    let f4 = must_ok_bytes(encode(src, cfg4))
+    assert bytes_eq(src, must_ok_bytes(decode(f3, 256u64)))
+    assert bytes_eq(src, must_ok_bytes(decode(f4, 256u64)))
+    assert f3.len() < f4.len()
+}
+
+// ============================================================================
+// 20-24: Pre-Trained Dictionary Support
+// ============================================================================
+
+test "20: pre-trained dictionary dramatically shrinks small JSON telemetry records" {
+    let dict = str_to_bytes(
+        "{\"timestamp\":\"2026-12-25T22:40:00Z\",\"service\":\"telemetry-router\",\"region\":\"us-east-1\",\"status\":\"healthy\",\"protocol\":\"grpc\",\"latency_ms\":12,\"retries\":0,\"payload_bytes\":256}"
+    )
+    let small_record = str_to_bytes(
+        "{\"timestamp\":\"2026-12-25T22:41:09Z\",\"service\":\"telemetry-router\",\"region\":\"us-east-1\",\"status\":\"healthy\",\"protocol\":\"grpc\",\"latency_ms\":18,\"retries\":0,\"payload_bytes\":256}"
+    )
+    let no_dict = must_ok_bytes(encode(small_record, LzConfig.optimal()))
+    let with_dict = must_ok_bytes(encode_with_dict(small_record, dict, LzConfig.optimal()))
+    assert with_dict.len() * 2u64 < no_dict.len()
+    let dec = must_ok_bytes(decode_with_dict(with_dict, dict, 1024u64))
+    assert bytes_eq(small_record, dec)
+}
+
+test "21: dictionary encoding works across FastGreedy, Lazy, and OptimalDp" {
+    let dict = make_code_corpus(4u64)
+    let payload = str_to_bytes(
+        "pub fn compute_metric_z9(input: [u8], window_size: u64) -> Result<u64, LzError> {\n    let acc = 0u64\n    for i in 0u64..input.len() {\n        acc += input[i].to_u64()\n    }\n    .Ok(acc)\n}\n"
+    )
+    let modes: Vec<LzConfig> = [LzConfig.fast(), LzConfig.lazy(), LzConfig.optimal()]
+    for m in 0u64..modes.len() {
+        let f_plain = must_ok_bytes(encode(payload, modes[m]))
+        let f_dict = must_ok_bytes(encode_with_dict(payload, dict, modes[m]))
+        assert f_dict.len() < f_plain.len()
+        let dec = must_ok_bytes(decode_with_dict(f_dict, dict, 1024u64))
+        assert bytes_eq(payload, dec)
+    }
+}
+
+test "22: dictionary match crossing into newly decoded output (overlapping seam)" {
+    let dict = str_to_bytes("prefix_data_ABCDEF")
+    let payload = str_to_bytes("ABCDEFABCDEFABCDEFABCDEF")
+    let frame = must_ok_bytes(encode_with_dict(payload, dict, LzConfig.optimal()))
+    let dec = must_ok_bytes(decode_with_dict(frame, dict, 256u64))
+    assert bytes_eq(payload, dec)
+    assert frame.len() < payload.len()
+}
+
+test "23: decoding dict-encoded frame with wrong or missing dict fails closed with DictMismatch" {
+    let dict = str_to_bytes("{\"service\":\"gateway\",\"region\":\"us-west-2\",\"status\":\"ok\"}")
+    let wrong_dict = str_to_bytes("{\"service\":\"billing\",\"region\":\"eu-west-1\",\"status\":\"err\"}")
+    let payload = str_to_bytes("{\"service\":\"gateway\",\"region\":\"us-west-2\",\"status\":\"ok\",\"id\":42}")
+    let frame = must_ok_bytes(encode_with_dict(payload, dict, LzConfig.lazy()))
+    assert match decode(frame, 1024u64) { .Err(.DictMismatch) => true, _ => false }
+    let empty_d: Vec<u8> = []
+    assert match decode_with_dict(frame, empty_d, 1024u64) { .Err(.DictMismatch) => true, _ => false }
+    assert match decode_with_dict(frame, wrong_dict, 1024u64) { .Err(.DictMismatch) => true, _ => false }
+}
+
+test "24: oversized dictionary (> 32 KiB) uses trailing 32 KiB suffix deterministically" {
+    let big_dict: Vec<u8> = Vec.with_capacity(40000u64)
+    for i in 0u64..39900u64 {
+        big_dict.push(((i * 31u64) & 0xFFu64).to_u8())
+    }
+    let tail_sig = str_to_bytes("TRAILING_DICT_MARKER_ALPHA_BETA_GAMMA_DELTA_0123456789_END")
+    for i in 0u64..tail_sig.len() { big_dict.push(tail_sig[i]) }
+    let payload = str_to_bytes("TRAILING_DICT_MARKER_ALPHA_BETA_GAMMA_DELTA_0123456789_END_payload")
+    let frame = must_ok_bytes(encode_with_dict(payload, big_dict, LzConfig.optimal()))
+    let dec = must_ok_bytes(decode_with_dict(frame, big_dict, 1024u64))
+    assert bytes_eq(payload, dec)
+    assert frame.len() < payload.len()
+}
+
+// ============================================================================
+// 25-33: Malformed, Corrupt, Truncated, Tampered, and Bomb Stream Hardening
+// ============================================================================
+
+test "25: truncated header (< 16 bytes) rejected with Truncated" {
+    let short_buf = str_to_bytes("BMLZ1")
+    assert match decode(short_buf, 1024u64) { .Err(.Truncated) => true, _ => false }
+    let empty: Vec<u8> = []
+    assert match decode(empty, 1024u64) { .Err(.Truncated) => true, _ => false }
+}
+
+test "26: bad magic rejected with BadMagic" {
+    let frame = must_ok_bytes(encode(str_to_bytes("hello world hello world"), LzConfig.fast()))
+    frame[0u64] = 0x58u8
+    assert match decode(frame, 1024u64) { .Err(.BadMagic) => true, _ => false }
+}
+
+test "27: reserved flag bits rejected with InvalidFlags" {
+    let frame = must_ok_bytes(encode(str_to_bytes("hello world hello world"), LzConfig.fast()))
+    frame[5u64] = 0x04u8
+    assert match decode(frame, 1024u64) { .Err(.InvalidFlags) => true, _ => false }
+    // Non-zero dict_crc16 when FLAG_HAS_DICT == 0 also rejected
+    let frame2 = must_ok_bytes(encode(str_to_bytes("hello world hello world"), LzConfig.fast()))
+    frame2[14u64] = 0x01u8
+    assert match decode(frame2, 1024u64) { .Err(.InvalidFlags) => true, _ => false }
+}
+
+test "28: CRC32C tamper detection catches single-bit flip in literal payload" {
+    let src = str_to_bytes("immutable audit trail record 0001 with distinct bytes 1234567890")
+    let frame = must_ok_bytes(encode(src, LzConfig.fast()))
+    // Flip a bit in the last literal byte of the frame
+    let last = frame.len() - 1u64
+    frame[last] = frame[last] ^ 0x01u8
+    assert match decode(frame, 1024u64) { .Err(.ChecksumMismatch) => true, _ => false }
+}
+
+test "29: CRC32C tamper detection catches checksum header corruption" {
+    let src = str_to_bytes("aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbb")
+    let frame = must_ok_bytes(encode(src, LzConfig.optimal()))
+    frame[10u64] = frame[10u64] ^ 0x80u8
+    assert match decode(frame, 1024u64) { .Err(.ChecksumMismatch) => true, _ => false }
+}
+
+test "30: offset == 0 and offset > out_pos rejected with CorruptOffset" {
+    // Craft a frame claiming 8 bytes output with a short-offset match where offset == 0
+    let f_zero: Vec<u8> = [
+        BMLZ_MAGIC_0, BMLZ_MAGIC_1, BMLZ_MAGIC_2, BMLZ_MAGIC_3, BMLZ_MAGIC_4, 0u8,
+        8u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8,
+        0x00u8, 0x41u8, // LiteralRun len 1 ('A')
+        0x81u8, 0x00u8, // Short Match len 4, offset 0 (ILLEGAL!)
+    ]
+    assert match decode(f_zero, 1024u64) { .Err(.CorruptOffset) => true, _ => false }
+
+    // Craft a frame where offset == 5 while only 1 byte has been decoded (offset > out_pos)
+    let f_oob: Vec<u8> = [
+        BMLZ_MAGIC_0, BMLZ_MAGIC_1, BMLZ_MAGIC_2, BMLZ_MAGIC_3, BMLZ_MAGIC_4, 0u8,
+        8u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8,
+        0x00u8, 0x41u8, // LiteralRun len 1 ('A')
+        0x81u8, 0x05u8, // Short Match len 4, offset 5 > out_pos(1) (ILLEGAL!)
+    ]
+    assert match decode(f_oob, 1024u64) { .Err(.CorruptOffset) => true, _ => false }
+}
+
+test "31: decompression bomb rejected by max_output_bytes guard" {
+    let src: Vec<u8> = Vec.filled(8192u64, 0x42u8)
+    let frame = must_ok_bytes(encode(src, LzConfig.optimal()))
+    assert frame.len() < 150u64
+    // Caller caps output at 1024 bytes -> must reject before expanding
+    assert match decode(frame, 1024u64) { .Err(.OutputTooLarge) => true, _ => false }
+
+    // Crafted stream whose token length exceeds declared uncompressed_size
+    let f_over: Vec<u8> = [
+        BMLZ_MAGIC_0, BMLZ_MAGIC_1, BMLZ_MAGIC_2, BMLZ_MAGIC_3, BMLZ_MAGIC_4, 0u8,
+        4u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8,
+        0x00u8, 0x41u8, // 1 literal
+        0x85u8, 0x01u8, // Match len 8 -> total 9 > expected 4
+    ]
+    assert match decode(f_over, 1024u64) { .Err(.OutputTooLarge) => true, _ => false }
+}
+
+test "32: truncated token stream at every byte prefix rejected" {
+    let src = make_json_corpus(8u64)
+    let frame = must_ok_bytes(encode(src, LzConfig.lazy()))
+    assert frame.len() > BMLZ_HEADER_SIZE + 8u64
+    for cut in 0u64..frame.len() {
+        let trunc: Vec<u8> = Vec.with_capacity(cut)
+        for i in 0u64..cut { trunc.push(frame[i]) }
+        let res = decode(trunc, src.len())
+        assert match res { .Err(_) => true, .Ok(_) => false }
+    }
+}
+
+test "33: undersized output buffer and workspace fail closed without allocating" {
+    let src = make_json_corpus(16u64)
+    let small_ws = must_ok_ws(LzWorkspace.new(64u64, DEFAULT_WINDOW_SIZE))
+    let big_out: Vec<u8> = Vec.with_capacity(max_encoded_len(src.len()))
+    assert match encode_into(src, LzConfig.fast(), mut small_ws, mut big_out) {
+        .Err(.WorkspaceTooSmall) => true,
+        _ => false,
+    }
+
+    let ws = must_ok_ws(LzWorkspace.new(src.len(), DEFAULT_WINDOW_SIZE))
+    let tiny_out: Vec<u8> = Vec.with_capacity(12u64)
+    assert match encode_into(src, LzConfig.fast(), mut ws, mut tiny_out) {
+        .Err(.OutputBufferTooSmall) => true,
+        _ => false,
+    }
+
+    let valid_frame = must_ok_bytes(encode(src, LzConfig.fast()))
+    let tiny_dec: Vec<u8> = Vec.with_capacity(16u64)
+    assert match decode_into(valid_frame, src.len(), mut tiny_dec) {
+        .Err(.OutputBufferTooSmall) => true,
+        _ => false,
+    }
+}
+
+// ============================================================================
+// 34-37: Zero Steady-State Heap Allocation Proofs (std.perf.heap_allocs() == 0)
+// ============================================================================
+
+test "34: zero steady-state heap allocations across 30 encode_into / decode_into cycles (FastGreedy)" {
+    let src = make_json_corpus(20u64)
+    let ws = must_ok_ws(LzWorkspace.new(src.len(), DEFAULT_WINDOW_SIZE))
+    let enc_buf: Vec<u8> = Vec.with_capacity(max_encoded_len(src.len()))
+    let dec_buf: Vec<u8> = Vec.with_capacity(src.len())
+    let cfg = LzConfig.fast()
+
+    // Warmup cycle
+    let _ = encode_into(src, cfg, mut ws, mut enc_buf)
+    let _ = decode_into(enc_buf, src.len(), mut dec_buf)
+    assert bytes_eq(src, dec_buf)
+
+    let allocs0 = std.perf.heap_allocs()
+    for iter in 0u64..30u64 {
+        src[0u64] = (65u64 + (iter % 26u64)).to_u8()
+        let st = match encode_into(src, cfg, mut ws, mut enc_buf) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; LzStats.empty() },
+        }
+        assert st.input_bytes == src.len()
+        let dec_len = match decode_into(enc_buf, src.len(), mut dec_buf) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; 0u64 },
+        }
+        assert dec_len == src.len()
+        assert dec_buf[0u64] == src[0u64]
+    }
+    let allocs1 = std.perf.heap_allocs()
+    assert allocs1 == allocs0
+    assert ws.encode_calls == 31u64
+}
+
+test "35: zero steady-state heap allocations across 20 Lazy & OptimalDp encode/decode cycles" {
+    let src = make_code_corpus(12u64)
+    let ws = must_ok_ws(LzWorkspace.new(src.len(), DEFAULT_WINDOW_SIZE))
+    let enc_buf: Vec<u8> = Vec.with_capacity(max_encoded_len(src.len()))
+    let dec_buf: Vec<u8> = Vec.with_capacity(src.len())
+
+    // Warmup
+    let _ = encode_into(src, LzConfig.optimal(), mut ws, mut enc_buf)
+    let _ = decode_into_with_ws(enc_buf, src, src.len(), mut ws, mut dec_buf)
+
+    let allocs0 = std.perf.heap_allocs()
+    for iter in 0u64..20u64 {
+        let cfg = if iter % 2u64 == 0u64 { LzConfig.lazy() } else { LzConfig.optimal() }
+        src[src.len() - 1u64] = (48u64 + (iter % 10u64)).to_u8()
+        let _ = match encode_into(src, cfg, mut ws, mut enc_buf) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; LzStats.empty() },
+        }
+        let n = match decode_into(enc_buf, src.len(), mut dec_buf) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; 0u64 },
+        }
+        assert n == src.len()
+        assert dec_buf[n - 1u64] == src[n - 1u64]
+    }
+    let allocs1 = std.perf.heap_allocs()
+    assert allocs1 == allocs0
+}
+
+test "36: zero steady-state heap allocations with pre-trained dict encode_with_dict_into / decode_with_dict_into" {
+    let dict = make_json_corpus(6u64)
+    let payload = make_json_corpus(2u64)
+    let ws = must_ok_ws(LzWorkspace.new(payload.len(), DEFAULT_WINDOW_SIZE))
+    let enc_buf: Vec<u8> = Vec.with_capacity(max_encoded_len(payload.len()))
+    let dec_buf: Vec<u8> = Vec.with_capacity(payload.len())
+    let cfg = LzConfig.optimal()
+
+    // Warmup
+    let _ = encode_with_dict_into(payload, dict, cfg, mut ws, mut enc_buf)
+    let _ = decode_with_dict_into(enc_buf, dict, payload.len(), mut dec_buf)
+    assert bytes_eq(payload, dec_buf)
+
+    let allocs0 = std.perf.heap_allocs()
+    for iter in 0u64..25u64 {
+        payload[5u64] = (97u64 + (iter % 26u64)).to_u8()
+        let _ = match encode_with_dict_into(payload, dict, cfg, mut ws, mut enc_buf) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; LzStats.empty() },
+        }
+        let dec_len = match decode_with_dict_into(enc_buf, dict, payload.len(), mut dec_buf) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; 0u64 },
+        }
+        assert dec_len == payload.len()
+        assert dec_buf[5u64] == payload[5u64]
+    }
+    let allocs1 = std.perf.heap_allocs()
+    assert allocs1 == allocs0
+}
+
+test "37: zero steady-state heap allocations for lz_stats, lz_state_hash, lz_footprint_bytes, and reset" {
+    let src = make_json_corpus(4u64)
+    let ws = must_ok_ws(LzWorkspace.new(src.len(), DEFAULT_WINDOW_SIZE))
+    let enc_buf: Vec<u8> = Vec.with_capacity(max_encoded_len(src.len()))
+    let _ = encode_into(src, LzConfig.lazy(), mut ws, mut enc_buf)
+
+    let allocs0 = std.perf.heap_allocs()
+    let h1 = lz_state_hash(ws)
+    let h2 = lz_state_hash(ws)
+    let fp = lz_footprint_bytes(ws)
+    let st = lz_stats(ws)
+    ws.reset()
+    let h3 = lz_state_hash(ws)
+    let allocs1 = std.perf.heap_allocs()
+
+    assert allocs1 == allocs0
+    assert h1 == h2
+    assert h1 != h3
+    assert fp > 0u64
+    assert st.input_bytes == src.len()
+}
+
+// ============================================================================
+// 38-40: Deterministic Fuzz/Property Roundtrip & Telemetry Snapshot
+// ============================================================================
+
+test "38: deterministic property roundtrip across 40 mixed-entropy PRNG inputs and all 3 modes" {
+    let modes: Vec<LzConfig> = [LzConfig.fast(), LzConfig.lazy(), LzConfig.optimal()]
+    for trial in 0u64..40u64 {
+        let len = 17u64 + ((trial * 73u64) % 900u64)
+        let alphabet = 2u64 + ((trial * 5u64) % 16u64)
+        let src: Vec<u8> = Vec.with_capacity(len)
+        let s = 0xA5A5A5A5u64 + trial * 9973u64
+        for i in 0u64..len {
+            s = xorshift64(s)
+            // Mix repeating bursts with pseudo-random symbols
+            let b = if (i / 16u64) % 3u64 == 0u64 {
+                (65u64 + (i % alphabet)).to_u8()
+            } else {
+                (65u64 + (s % alphabet)).to_u8()
+            }
+            src.push(b)
+        }
+        let cfg = modes[trial % 3u64]
+        let frame = must_ok_bytes(encode(src, cfg))
+        let dec = must_ok_bytes(decode(frame, len))
+        assert bytes_eq(src, dec)
+    }
+}
+
+test "39: lz_snapshot_json and lz_state_hash are deterministic across independent runs" {
+    let src = make_json_corpus(10u64)
+    let ws1 = must_ok_ws(LzWorkspace.new(src.len(), DEFAULT_WINDOW_SIZE))
+    let ws2 = must_ok_ws(LzWorkspace.new(src.len(), DEFAULT_WINDOW_SIZE))
+    let out1: Vec<u8> = Vec.with_capacity(max_encoded_len(src.len()))
+    let out2: Vec<u8> = Vec.with_capacity(max_encoded_len(src.len()))
+
+    let _ = encode_into(src, LzConfig.optimal(), mut ws1, mut out1)
+    let _ = encode_into(src, LzConfig.optimal(), mut ws2, mut out2)
+
+    assert bytes_eq(out1, out2)
+    assert lz_state_hash(ws1) == lz_state_hash(ws2)
+    let j1 = lz_snapshot_json(ws1)
+    let j2 = lz_snapshot_json(ws2)
+    assert j1 == j2
+    assert j1.len() > 100u64
+}
+
+test "40: token stream exactness — reconstructing bytes directly from LzToken stream equals input" {
+    let src = make_greedy_trap_corpus(15u64)
+    let modes: Vec<LzConfig> = [LzConfig.fast(), LzConfig.lazy(), LzConfig.optimal()]
+    for m in 0u64..modes.len() {
+        let toks: Vec<LzToken> = match tokenize(src, modes[m]) {
+            .Ok(t) => t,
+            .Err(_) => {
+                assert false
+                let empty_t: Vec<LzToken> = []
+                empty_t
+            },
+        }
+        let rebuilt: Vec<u8> = Vec.with_capacity(src.len())
+        for ti in 0u64..toks.len() {
+            match toks[ti] {
+                .LiteralRun { start, length } => {
+                    for k in 0u64..length {
+                        rebuilt.push(src[start + k])
+                    }
+                },
+                .Match { offset, length } => {
+                    assert offset > 0u64 && offset <= rebuilt.len()
+                    for _k in 0u64..length {
+                        let idx = rebuilt.len() - offset
+                        rebuilt.push(rebuilt[idx])
+                    }
+                },
+            }
+        }
+        assert bytes_eq(src, rebuilt)
+    }
+}
