@@ -362,6 +362,7 @@ export class FieldSurvey {
     } else {
       this.images.get(key)?.close();
       this.images.set(key,image);
+      if(this.control?.active)this.control.map.invalidate(true);
     }
     this.status();
     this.invalidate(true);

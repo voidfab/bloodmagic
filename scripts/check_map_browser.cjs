@@ -452,6 +452,46 @@ async function check(page){
   await click("#check-inspect");await click("#control-locate");await ready();
   assert.equal((await state()).dataset,"local");
   assert.ok(Math.abs((await state()).elevation-2318.9491243)<.00001);
+  // The local file is a copy of the packaged DEM. Switching the check
+  // to the packaged source must also switch the subsequent terrain pick.
+  await tab(6);await click("#open-height-check");
+  await page.selectOption("#check-grid","rim");
+  await page.selectOption("#check-points","rim");
+  await page.waitForFunction(()=>document.querySelector("#check-status").textContent.includes("23,187 of 23,187"));
+  await click("#check-inspect");await click("#control-locate");
+  await page.waitForFunction(()=>window.__bloodmagic.snapshot().survey?.dataset==="rim");
+  await ready();assert.ok((await state()).pinned);
+  // Deep links and the in-app example use the same registration, CSV
+  // importer, photograph and terrain as a locally loaded observation list.
+  await page.goto(site.href+"?mode=6&scene=rim");
+  await page.waitForFunction(()=>window.__bloodmagic?.snapshot().survey?.layer==="orthophoto");
+  await ready();
+  const demo=await state();
+  assert.equal(demo.points,26);assert.equal(demo.grid,6339);assert.ok(demo.imagery);
+  assert.equal(await page.textContent("#control-place"),"Crater rim");
+  await click("#control-lines");await ready();
+  assert.equal((await state()).grid,null);
+  await click("#control-lines");await ready();
+  await click("#control-in");assert.ok((await state()).zoom>demo.zoom);
+  await page.focus("#control-map");await page.keyboard.press("Home");await ready();
+  assert.equal((await state()).zoom,demo.zoom);
+  await click("#open-height-check");
+  await page.locator("#check-content").waitFor({state:"visible"});
+  assert.match(await page.textContent("#check-status"),/26 of 26/);
+  assert.match(await page.textContent("#check-note"),/known outlier/);
+  await click("#check-inspect");await ready();
+  assert.equal(await page.inputValue("#control-site"),"1");
+  assert.equal(await page.inputValue("#control-x"),"562292.51");
+  await page.setViewportSize({width:320,height:826});await ready();
+  assert.ok(await page.evaluate(()=>{
+    const bar=document.querySelector(".control-layers").getBoundingClientRect();
+    return bar.right<=innerWidth && document.documentElement.scrollWidth===innerWidth;
+  }));
+  await click("#control-project");await ready();
+  assert.equal((await state()).points,5);
+  await click("#control-batch");await click("#example-utm");
+  await page.waitForFunction(()=>window.__bloodmagic.snapshot().survey?.layer==="orthophoto");
+  await ready();assert.equal((await state()).grid,6339);
   assert.deepEqual(errors,[]);
   console.log("Map Atlas passed. Verified field analysis, profiles, exports, linked LiDAR sections, imports, survey control, residuals, mobile layouts and legacy scenes.");
 }

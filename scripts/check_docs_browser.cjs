@@ -62,8 +62,11 @@ async function checkGuides(page) {
     }
     if (url.includes("read=survey-control")) {
       await page.waitForSelector("#independent-checks");
-      const control = page.locator('.guide-content a[href*="web_map_studio"]').first();
-      assert.equal(new URL(await control.evaluate(a => a.href)).searchParams.get("mode"), "6");
+      const control = await page.locator('.guide-content a[href*="web_map_studio/"]').evaluateAll(links =>
+        links.map(a => new URL(a.href)).filter(url => url.searchParams.has("mode")).map(url => Object.fromEntries(url.searchParams)));
+      assert(control.some(link => link.mode === "6" && link.scene === "rim"), "Missing imagery example");
+      assert(control.some(link => link.mode === "6" && link.check === "ground"), "Missing full elevation check");
+      assert.equal(await page.locator('.guide-content a[href$="/data/rim-utm.csv"]').count(), 1);
       assert.equal(await page.locator('.guide-content a[href$="/api/bm_geo.html"]').count(), 1);
     }
     if (url.includes("read=industrial-components")) {

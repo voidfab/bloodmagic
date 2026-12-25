@@ -45,6 +45,16 @@ The studio loads two small grid windows from 124° W to 120° W and 45° N to 48
 
 Interpolation is bilinear on the surrounding four nodes, as in a [PROJ vertical grid shift](https://proj.org/en/stable/operations/transformations/vgridshift.html). Values beyond the grid are unavailable. Other interpolation methods can produce different results.
 
+## Inspect a projected survey
+
+[Open the crater observations](../web_map_studio/?mode=6&scene=rim) or choose **Import CSV → Open crater example**. The [UTM example file](../web_map_studio/data/rim-utm.csv) contains 26 real class 2 returns from the same LAS extract as the LiDAR view. The point numbers start at 1. The sample includes the crater rim return, the largest elevation difference and a point near the centre of each occupied 200 m cell. It deliberately includes an extreme value.
+
+- **Imagery** places the observations over the registered NAIP photograph. Switch to **Terrain** for shaded relief or **Height change** to see both geoid models compared. The photograph and laser survey were acquired separately.
+- Click a marker or use the point selector. **Home** fits the list after panning or zooming. The grid button toggles projected coordinates. The heading identifies the grid EPSG code and coordinate epoch.
+- **Check elevations** starts with the observation list. Select **Crater LiDAR · Ground returns** to compare the full retained ground set. **Inspect in Control** selects the corresponding observation. **Show on terrain** returns to the grid used for that comparison, including when a local grid overlaps the project area.
+
+For your own imagery, open an orthophoto or a registered image overlay in the field view, then switch to Control and import your list. The Imagery option appears when a registered image is available. Match the grid and epoch across the list to show its projected lines. Otherwise Control uses the loaded survey grid when available.
+
 ## Import a survey list
 
 **Import CSV** offers a template with the four monuments and the crater return. Import up to 5,000 rows or 2 MiB. Use one header and one point per line. A row error leaves the previous list intact.

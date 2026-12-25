@@ -47,7 +47,7 @@ export class ElevationCheck {
       new Option("Observation list · "+count(this.control.sites.length),"list"));
     if(this.control.result)$("points").add(new Option("Selected · "+this.control.result.input.name,"single"));
     if(local)$("points").add(new Option("Local LiDAR · Ground returns","local"));
-    $("grid").value=valid&&!ground?"local":"rim";
+    $("grid").value=valid&&!ground&&this.control.terrainScene!=="rim"?"local":"rim";
     $("points").value=ground?"rim":this.control.index<0 && this.control.result?"single":
       this.control.imported?"list":local && valid?"local":"rim";
     $("range").value="0";
@@ -88,14 +88,16 @@ export class ElevationCheck {
       const n=stats?.n||0;
       const reason=[...reasons].map(([cause,k])=>count(k)+" "+cause.toLowerCase()).join(" · ");
       const origin=$("grid").value==="rim" && $("points").value==="rim";
-      const info=origin?"Same USGS survey. These values describe internal agreement.":"Use independent checkpoints to assess accuracy.";
+      const sample=$("grid").value==="rim" && $("points").value==="list" && this.control.example;
+      const info=sample?"Selected ground returns include a known outlier. Use the full cloud for internal agreement.":
+        origin?"Same USGS survey. These values describe internal agreement.":"Use independent checkpoints to assess accuracy.";
       const note="NAVD88 · "+modelNames[surface.g.model]+" · NAD83(2011) at 2010.00. ";
       set("note",note+info+(n?" Edge bars include values beyond the scale.":""));
       set("status",!rows.length?"No ground returns (class 2) in this cloud.":
         count(n)+" of "+count(rows.length)+" matched"+(reason?" · "+reason:""));
       $("export").disabled=!rows.length;
       if(!n)return;
-      set("n",count(n)+" points");
+      set("n",count(n)+(n===1?" point":" points"));
       set("corners","EPSG:"+surface.g.epsg+"  /  "+modelNames[surface.g.model]);
       set("mean",sign(stats.mean,3)+" m");
       for(const key of ["mae","rmse","p95"])set(key,fmt(stats[key]));
@@ -129,7 +131,7 @@ export class ElevationCheck {
     }
     this.dialog.close();
     const index=this.control.sites.indexOf(p);
-    if(index>=0)this.control.select(index);
-    else this.control.inspect(p);
+    if(index>=0)this.control.select(index,$("grid").value);
+    else this.control.inspect(p,$("grid").value);
   }
 }

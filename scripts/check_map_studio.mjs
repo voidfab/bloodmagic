@@ -22,6 +22,7 @@ import {GeoidModel,frames,monuments,rimReturn,frameTransform,sourceGrid,fromGrid
 import {readControlCSV,template,controlCSV,report} from "../docs/web_map_studio/reference-csv.js";
 import {assessmentSurface,residualStats,groundPoints,assess,differenceCSV} from "../docs/web_map_studio/height-check.js";
 import {transect} from "../docs/web_map_studio/control-plots.js";
+import {ControlViewport,observationBounds} from "../docs/web_map_studio/control-map.js";
 
 const file=name=>readFileSync(new URL("../docs/web_map_studio/"+name,import.meta.url));
 const module=new WebAssembly.Module(file("map_atlas_studio.wasm"));
@@ -449,6 +450,25 @@ test("control CSV validates complete files, geographic and projected forms, and 
   assert.throws(()=>read(template(Array(5001).fill(monuments[0]))),/5,000/);
 });
 
+test("fit the registered UTM example and regional observation lists on desktop and phones",()=>{
+  const rim=readControlCSV(file("data/rim-utm.csv").toString(),wasm,models,7912);
+  assert.equal(rim.length,26);
+  const map=new ControlViewport();
+  assert.equal(observationBounds([]),null);
+  for(const sites of [rim,[rim[0]],monuments,[{lon:-77,lat:39},{lon:-122,lat:47}]]){
+    map.extent=observationBounds(sites);
+    map.home();
+    for(const [w,h] of [[1260,708],[304,364],[900,460]]){
+      map.resize(w,h);
+      const fit=map.scale;
+      assert.ok(fit>0 && Number.isFinite(fit));
+      for(const p of sites)assert.ok(map.within(...map.at(p.lon,p.lat),20),p.name);
+      map.zoom(2);map.pan(20,60);map.home();
+      close(map.scale,fit);
+    }
+  }
+});
+
 test("compare DEM against all ground returns on the original grid, independently sampled with rasterio and SciPy",async()=>{
   const registration={epsg:6339,epoch:2010,model:"geoid12b"};
   const src=await readTiff(new Blob([file("data/rim-elevation.tif")]));
@@ -460,6 +480,14 @@ test("compare DEM against all ground returns on the original grid, independently
   close(stats.rmse,.1766122435300875);close(stats.p95,.24369396403153587);
   close(stats.max,5.3908756858986635);
   close(worst.east,562292.51);close(worst.north,5115754.5);close(worst.delta,-stats.max);
+  const observations=readControlCSV(file("data/rim-utm.csv").toString(),wasm,models,7912);
+  const subset=await assess(wasm,models,grid,observations);
+  assert.equal(subset.stats.n,26);close(subset.worst.delta,worst.delta);
+  for(const p of observations){
+    const i=4*(Number(p.name.split(" ")[1])-1);
+    assert.equal((cloud.points[i+3]>>>16)&255,2);
+    close(p.grid.east,cloud.points[i]);close(p.grid.north,cloud.points[i+1]);close(p.h,cloud.points[i+2]);
+  }
   assert.equal(residualStats(wasm,[]),null);
   const all=residualStats(wasm,Array.from({length:74000},(_,i)=>({delta:i%2?-.5:1.25})));
   close(all.mean,.375);close(all.mae,.875);close(all.rmse,Math.sqrt(.90625));

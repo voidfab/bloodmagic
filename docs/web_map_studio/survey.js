@@ -26,10 +26,10 @@ export function position(x,y,frame=GRID) {
 
 // Metric length of the Web Mercator pixel along each local WGS 84 axis.
 // Use the ellipsoid's prime vertical and meridional radii independently.
-export function spacing(y) {
-  const lat = position(0,y)[1] * Math.PI / 180;
+export function spacing(y,frame=GRID) {
+  const lat = position(0,y,frame)[1] * Math.PI / 180;
   const e2 = 0.0066943799901413165, d = 1 - e2 * Math.sin(lat) ** 2;
-  const east = GRID.step * Math.cos(lat) / Math.sqrt(d);
+  const east = frame.step * Math.cos(lat) / Math.sqrt(d);
   return [east, east * (1 - e2) / d];
 }
 

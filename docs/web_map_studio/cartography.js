@@ -89,18 +89,18 @@ function tag(c,text,x,y,align="center",color=ink) {
 }
 
 // Project the actual fixed-zone grid, including grid convergence.
-function drawGrid(c,v,proj) {
-  const zone=proj.utm(...position(v.x,v.y))?.[2];
+export function drawGrid(c,v,proj,frame=GRID,clip=true) {
+  const zone=proj.utm(...position(v.x,v.y,frame))?.[2];
   if(!zone)return;
   // Fit can leave margins on any side of the image. Label the visible
   // edge of the raster, inside its clipping rectangle.
-  const [xMin,yMin]=v.screen(0,0),[xMax,yMax]=v.screen(GRID.width,GRID.height);
+  const [xMin,yMin]=clip?v.screen(0,0):[0,0],[xMax,yMax]=clip?v.screen(frame.width,frame.height):[v.w,v.h];
   const l=Math.max(0,xMin),r=Math.min(v.w,xMax),t=Math.max(0,yMin),b=Math.min(v.h,yMax);
   if(r<=l || b<=t)return;
   const corners=[[l,t],[l,b],[r,t],[r,b]].map(p =>
-    proj.utm(...position(...v.world(...p)),zone));
+    proj.utm(...position(...v.world(...p),frame),zone));
   if(corners.some(pt => !pt)) return;
-  const ideal=94*spacing(v.y)[0]/v.scale;
+  const ideal=94*spacing(v.y,frame)[0]/v.scale;
   const factor=10**Math.floor(Math.log10(ideal));
   const step=[1,2,5,10].find(n=>n*factor>=ideal)*factor;
   if(!Number.isFinite(step) || step<1e-6)return;
@@ -112,7 +112,7 @@ function drawGrid(c,v,proj) {
       (x1-x0)/step>80 || (y1-y0)/step>80)return;
   const pt=(x,y)=>{
     const ll=proj.lonlat(x,y,zone);
-    return ll ? v.screen(...pixel(...ll)) : [NaN,NaN];
+    return ll ? v.screen(...pixel(...ll,frame)) : [NaN,NaN];
   };
   const cols=Math.round((x1-x0)/step)+1,rows=Math.round((y1-y0)/step)+1;
   const nodes=Array.from({length:rows},(_,j)=>Array.from({length:cols},(_,i)=>pt(x0+i*step,y0+j*step)));
@@ -129,7 +129,7 @@ function drawGrid(c,v,proj) {
       if(!(k>=0 && k<1))continue;
       const at=a[axis]+k*(z[axis]-a[axis]);
       const label=step<1000?Number(value.toFixed(3)):value/1000+" km";
-      if(axis===0 && at>Math.max(l+50,255) && at<Math.min(r-50,v.w-95) && b-t>24)
+      if(axis===0 && at>Math.max(l+50,255) && at<Math.min(r-50,v.w-(clip?95:340)) && b-t>24)
         tags.push([label+" E",at,edge]);
       if(axis===1 && at>Math.max(t+24,112) && at<Math.min(b-12,v.h-80) && r-l>122)
         tags.push([label+" N",edge,at,"left"]);
@@ -144,6 +144,7 @@ function drawGrid(c,v,proj) {
   }
   for(const args of tags)tag(c,...args);
   c.restore();
+  return zone;
 }
 
 function placeNames(c,v) {

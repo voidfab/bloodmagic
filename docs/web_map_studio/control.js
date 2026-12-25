@@ -36,6 +36,7 @@ export class SurveyControl{
     this.active=this.map.active=active;
     if(!active)return;
     this.map.camera.resize($("map").clientWidth,$("map").clientHeight);
+    this.map.syncLayers();
     this.map.loadTerrain();
     this.map.invalidate(true);
     this.refresh();
@@ -47,8 +48,12 @@ export class SurveyControl{
     for(const item of entries)if(item.status==="fulfilled")this.bundled[item.value.id]=item.value;
     this.models={...this.bundled,...this.models};
     this.ready=true;this.loading=false;
+    document.getElementById("example-utm").disabled=false;
     this.markers();this.refresh();
-    if(this.active && new URLSearchParams(location.search).get("check")==="ground" && !document.querySelector("dialog[open]"))this.check.open(true);
+    if(!this.active || document.querySelector("dialog[open]"))return;
+    const params=new URLSearchParams(location.search);
+    if(params.get("check")==="ground")this.check.open(true);
+    else if(params.get("mode")==="6" && params.get("scene")==="rim")this.openExample();
   }
   list(){
     $("site").replaceChildren(...this.sites.map((p,i)=>new Option(p.name,i)),new Option("Manual position",-1));
@@ -56,11 +61,46 @@ export class SurveyControl{
     this.markers();
   }
   get imported(){return this.sites!==bundled;}
+  get example(){return this.sites===this.rimSites;}
+  useList(sites){
+    this.sites=sites;this.list();this.map.camera.home();this.select(0);
+    message("feedback",sites.length+" observations loaded. Export saves the full list.");
+  }
+  async openExample(){
+    const dialog=$("list"),pick=document.getElementById("choose-control-csv");
+    const open=document.getElementById("example-utm");
+    const note=document.getElementById("list-status");
+    if(!dialog.open)dialog.showModal();
+    pick.disabled=open.disabled=true;
+    note.textContent="Reading crater points…";
+    const controller=new AbortController(),close=()=>controller.abort();
+    dialog.addEventListener("close",close,{once:true});
+    try{
+      const response=await fetch(new URL("data/rim-utm.csv",import.meta.url),{signal:controller.signal});
+      if(!response.ok)throw new Error("Could not load the crater observations.");
+      const sites=readControlCSV(await response.text(),this.wasm,this.models,+$("to").value);
+      if(!dialog.open || controller.signal.aborted)return;
+      dialog.close();
+      // Use the normal survey loader so the same DEM and registered photo
+      // remain available in Terrain, Imagery and Check elevations.
+      this.survey.sources.openRim(0,()=>{
+        this.survey.selectScene("rim",6);
+        this.rimSites=sites;
+        this.useList(sites);
+        this.map.setLayer("orthophoto");
+      });
+    }catch(e){
+      if(!controller.signal.aborted)note.textContent=e.message;
+    }finally{
+      dialog.removeEventListener("close",close);
+      pick.disabled=open.disabled=false;
+    }
+  }
   get point(){
     return this.index===-2?this.pick:this.sites[this.index];
   }
-  inspect(point){
-    this.pick=point;
+  inspect(point,scene=this.survey.sources.name){
+    this.pick=point;this.pickScene=scene;
     this.list();
     this.survey.selectScene(this.survey.sources.name,6);
     this.select(-2);
@@ -70,7 +110,11 @@ export class SurveyControl{
   terrain(r){
     if(!r?.map)return null;
     const {local,rim}=this.survey.sources;
-    for(const [scene,f] of [["local",local?.values&&local.frame],["rim",rim?.frame],["field",SAMPLE]]){
+    // When datasets overlap, return to the surface that was checked.
+    const layers={local:local?.values&&local.frame,rim:rim?.frame,field:SAMPLE};
+    const order=this.terrainScene==="rim"?["rim","local","field"]:["local","rim","field"];
+    for(const scene of order){
+      const f=layers[scene];
       if(scene==="rim" && !f && r.nad?.epoch===2010){
         const grid=this.survey.proj.utm(r.nad.lon,r.nad.lat,6339);
         if(grid && grid[0]>=561900 && grid[0]<563100 && grid[1]>5114900 && grid[1]<=5116100)
@@ -92,9 +136,13 @@ export class SurveyControl{
       try{return {...solve(this.wasm,this.models,p,9754).map,index,name:p.name};}
       catch{return null;}
     }).filter(Boolean);
+    const first=this.sites[0];
+    const sameGrid=first.grid && this.sites.every(p=>p.grid?.epsg===first.grid.epsg && p.epoch===first.epoch);
+    this.map.setList(this.imported?this.solved:[],sameGrid?{epsg:first.grid.epsg,epoch:first.epoch}:null);
   }
-  select(index){
+  select(index,scene){
     this.index=index;
+    this.terrainScene=scene??(index===-2?this.pickScene:index>=0 && this.example?"rim":null);
     $("site").value=String(index);
     const p=this.point;
     if(p){
@@ -136,11 +184,21 @@ export class SurveyControl{
     if(this.projected)form.grid={epsg:+$("zone").value,east:$("x").valueAsNumber,north:$("y").valueAsNumber};
     return p||{...form,model:$("input-model").value};
   }
+  origin(p){
+    if(!p)return "Manual coordinates";
+    if(this.index===-2){
+      if(p.source==="Terrain")return "Native elevation grid";
+      if(p.source==="LiDAR")return "LiDAR return · Class "+p.classification;
+      return "Selected observation";
+    }
+    if(!this.imported)return p===rimReturn?"Ground return · Washington 3DEP":"Washington 3DEP · Survey monument";
+    const label=this.example?"Crater ground return":"Local observation";
+    return label+" · "+(this.index+1)+" of "+this.sites.length;
+  }
   refresh(center=false){
     let result=null,error="";
     const p=this.point,model=$("model").value;
-    const source=this.index===-2?(p.source==="Terrain"?"Native elevation grid":p.source==="LiDAR"?"LiDAR return · Class "+p.classification:"Selected observation"):p && bundled.includes(p)?p===rimReturn?"Ground return · Washington 3DEP":"Washington 3DEP · Survey monument":p?"Local observation":"Manual coordinates";
-    set("origin",source+(this.index>=0 && this.sites!==bundled?" · "+(this.index+1)+" of "+this.sites.length:""));
+    set("origin",this.origin(p));
     $("input-row").hidden=$("kind").value!=="navd88";
     $("project").hidden=this.sites===bundled;
     $("format").hidden=+$("from").value!==6319;
@@ -197,7 +255,7 @@ export class SurveyControl{
           $("x").value=decimal(ll?.[0],11);$("y").value=decimal(ll?.[1],11);
           this.setGrid(false);
         }
-        this.index=-1;$("site").value="-1";
+        this.index=-1;this.terrainScene=null;$("site").value="-1";
         this.refresh(id==="x" || id==="y" || id==="zone");
       };
     }
@@ -213,7 +271,7 @@ export class SurveyControl{
       }else{
         // Incomplete inputs must not trap a user in one format or
         // cause metres to be interpreted as degrees.
-        this.index=-1;$("site").value="-1";
+        this.index=-1;this.terrainScene=null;$("site").value="-1";
         $("x").value="";$("y").value="";
       }
       this.setGrid(next);
@@ -240,6 +298,7 @@ export class SurveyControl{
   bindFiles(){
     const byId=id=>document.getElementById(id);
     $("batch").onclick=()=>{
+      byId("example-utm").disabled=!this.ready;
       byId("list-status").textContent="";
       $("list").showModal();
     };
@@ -268,11 +327,9 @@ export class SurveyControl{
     };
     attach("choose-control-csv","control-csv",$("list"),"list-status",2,async file=>{
       const sites=readControlCSV(await file.text(),this.wasm,this.models,+$("to").value);
-      return ()=>{
-        this.sites=sites;this.list();this.select(0);
-        message("feedback",sites.length+" observations loaded. Export saves the full list.");
-      };
+      return ()=>this.useList(sites);
     });
+    byId("example-utm").onclick=()=>this.openExample();
     byId("example-csv").onclick=()=>download("survey-template.csv",template(bundled),"text/csv");
     attach("choose-grid","ngs-file",$("file"),"grid-status",96,async file=>{
       const id=byId("load-model").value;
@@ -322,6 +379,7 @@ export class SurveyControl{
     const r=this.result;
     return {ready:!!this.ready,error:$("error").hidden?null:$("error").textContent,rendering:!!this.loading,terrain:!!this.map.image,layer:this.map.layer,points:this.sites.length,
       source:r?.input.frame,target:r?.out.frame,epoch:r?.out.epoch,shift:r?.horizontal,delta:r?.difference,
-      model:this.map.model,navd88:r?.heights?.[this.map.model]?.H};
+      model:this.map.model,navd88:r?.heights?.[this.map.model]?.H,zoom:this.map.camera.scale,
+      imagery:!!this.map.photo,grid:this.map.zone||null};
   }
 }

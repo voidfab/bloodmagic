@@ -15,6 +15,7 @@ outside the repository. The studio never contacts a data provider.
 
 import argparse
 import contextlib
+import csv
 import gzip
 import json
 import math
@@ -206,6 +207,31 @@ def aerial(cache, directory):
     (directory / "rim-aerial.jgw").write_text("0.6\n0\n0\n-0.6\n561900.3\n5116099.7\n")
 
 
+def observation_list(las, directory):
+    """An inspectable projected CSV, with IDs from the retained LAS records."""
+    ground = np.flatnonzero(np.asarray(las.classification) == 2)
+    x, y, z = map(np.asarray, (las.x, las.y, las.z))
+
+    def closest(ids, east, north):
+        return ids[np.argmin(np.hypot(x[ids] - east, y[ids] - north))]
+
+    # Include the control example and the steep-wall outlier, then the
+    # ground return nearest each non-empty 200 m cell centre. The sample
+    # intentionally includes an extreme and is not an accuracy estimate.
+    selected = [closest(ground, 562499.48, 5115502.53), closest(ground, 562292.51, 5115754.50)]
+    for n in range(5115900, 5114900, -200):
+        for e in range(562100, 563100, 200):
+            cell = ground[(abs(x[ground] - e) < 100) & (abs(y[ground] - n) < 100)]
+            if cell.size:
+                selected.append(closest(cell, e, n))
+
+    with (directory / "rim-utm.csv").open("w", encoding="utf-8", newline="") as stream:
+        rows = csv.writer(stream, lineterminator="\n")
+        rows.writerow(["name", "epsg", "epoch", "easting_m", "northing_m", "height_m", "height_type", "model"])
+        for i in dict.fromkeys(selected):
+            rows.writerow([f"LiDAR {i+1}", 6339, 2010, f"{x[i]:.2f}", f"{y[i]:.2f}", f"{z[i]:.2f}", "navd88", "geoid12b"])
+
+
 def cloud(cache, directory):
     path = cache / "rim.laz"
     if not path.exists():
@@ -237,6 +263,7 @@ def cloud(cache, directory):
 
         las = laspy.LasData(h.copy(), laspy.PackedPointRecord(points[np.isfinite(distance)], h.point_format))
         las.update_header()
+        observation_list(las, directory)
         with (directory / "rim.las.gz").open("wb") as file:
             # LAS writers seek to update header counts before finalization.
             import io

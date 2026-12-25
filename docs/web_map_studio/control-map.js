@@ -1,6 +1,7 @@
 import {SAMPLE, pixel, position} from "./survey.js";
 import {resizeCanvas} from "./profile.js";
-import {frameTransform,modelNames} from "./reference.js";
+import {frameTransform,modelNames,displayGrid} from "./reference.js";
+import {drawGrid} from "./cartography.js";
 import {contours,ramp} from "./terrain.js";
 import {mapGestures} from "./gestures.js";
 import {sign} from "./control-plots.js";
@@ -15,7 +16,24 @@ const locations=[
   [-122.1887,46.272,"Johnston Ridge"],[-122.292,46.267,"Coldwater Lake"]
 ];
 
-class Viewport {
+// A list can cover a few metres or span multiple UTM zones. Fit in
+// the same projected space used for drawing and picking markers.
+export function observationBounds(points){
+  let west=Infinity,north=Infinity,east=-Infinity,south=-Infinity;
+  for(const p of points){
+    if(!Number.isFinite(p.lon)||!Number.isFinite(p.lat)||Math.abs(p.lat)>85.05112878)continue;
+    const [x,y]=pixel(p.lon,p.lat,SAMPLE);
+    west=Math.min(west,x);east=Math.max(east,x);north=Math.min(north,y);south=Math.max(south,y);
+  }
+  return west<=east?[west,north,east,south]:null;
+}
+
+function imageBounds(f){
+  const left=(f.left-SAMPLE.left)/SAMPLE.step,top=(SAMPLE.top-f.top)/SAMPLE.step;
+  return [left,top,left+f.width*f.step/SAMPLE.step,top+f.height*f.step/SAMPLE.step];
+}
+
+export class ControlViewport {
   constructor(){
     this.w=this.h=0;
     this.x=1024;this.y=768;this.scale=1;
@@ -26,9 +44,26 @@ class Viewport {
     this.fit=Math.max(w/SAMPLE.width,h/SAMPLE.height);
     if(first || this.initial)this.home();
   }
+  fitBounds([left,top,right,bottom]){
+    const head=Math.min(this.h*.21,95),foot=Math.min(this.h*.32,this.w<=710?126:96);
+    const width=Math.max(this.w*.62,this.w-134),height=this.h-head-foot;
+    const single=right===left && top===bottom;
+    this.scale=single?this.fit*10:Math.min(this.fit*128,width/(right-left),height/(bottom-top));
+    this.x=(left+right)*.5;
+    this.y=(top+bottom)*.5+(foot-head)*.5/this.scale;
+    this.initial=false;
+    this.limit();
+  }
   home(){
+    if(this.extent && this.w && this.h){
+      this.fitBounds(this.extent);
+      this.minScale=Math.min(this.scale,this.fit/12);
+      this.initial=true;
+      return;
+    }
     this.initial=true;
     this.scale=this.fit;
+    this.minScale=this.fit/12;
     this.x=this.w<670?860:1024;
     // Keep FEMAWA_02 visible above the cone on a wide display.
     this.y=this.h?Math.min(768,330+(this.h/2-65)/this.scale):768;
@@ -40,7 +75,7 @@ class Viewport {
   }
   zoom(r,x=this.w/2,y=this.h/2){
     const [a,b]=this.world(x,y);
-    this.scale=clamp(this.scale*r,this.fit/12,this.fit*32);
+    this.scale=clamp(this.scale*r,this.minScale,this.fit*512);
     const [c,d]=this.world(x,y);
     this.x+=a-c;this.y+=b-d;
     this.initial=false;this.limit();
@@ -62,7 +97,7 @@ class Viewport {
     if(!point || Math.abs(point.lat)>85)return;
     if(this.within(...this.at(point.lon,point.lat),Math.min(this.h*.16,52)))return;
     const target=pixel(point.lon,point.lat,SAMPLE);
-    if(target[0]>450 && target[0]<1480 && target[1]>290 && target[1]<1190){
+    if(!this.extent && target[0]>450 && target[0]<1480 && target[1]>290 && target[1]<1190){
       this.home();
       if(this.within(...this.at(point.lon,point.lat),28))return;
     }
@@ -133,7 +168,7 @@ function isolines(c,layer,v){
       const x=(s[i]-.5)*dx,y=(s[i+1]-.5)*dy;
       if(!v.within(x,y,85)||used.some(([a,b])=>Math.hypot(x-a,y-b)<140))continue;
       used.push([x,y]);
-      const caption=level.toFixed(step>=.5?0:1).replace("-","−");
+      const caption=level.toFixed(Number.isInteger(step)?0:Number.isInteger(step*10)?1:2).replace("-","−");
       c.textAlign="center";c.fillStyle="#171f24bb";
       const length=c.measureText(caption).width+9;
       c.fillRect(x-length/2,y-8,length,16);
@@ -146,8 +181,9 @@ function isolines(c,layer,v){
 
 export class ControlMap {
   constructor(survey,onChoose,redraw){
+    this.survey=survey;
     this.wasm=survey.wasm;this.module=survey.module;
-    this.camera=new Viewport();this.grid=true;this.markers=[];
+    this.camera=new ControlViewport();this.grid=true;this.markers=[];
     this.layer="change";this.model="geoid12b";this.models={};
     this.choose=at=>{
       const [x,y]=this.camera.screen(...at);
@@ -161,11 +197,40 @@ export class ControlMap {
     mapGestures(this,$("map"));
     $("in").onclick=()=>{this.camera.zoom(1.6);this.invalidate(true);};
     $("out").onclick=()=>{this.camera.zoom(1/1.6);this.invalidate(true);};
+    $("lines").onclick=()=>{
+      $("lines").setAttribute("aria-pressed",String($("lines").getAttribute("aria-pressed")!=="true"));
+      this.invalidate(true);
+    };
     $("home").onclick=()=>{this.camera.home();this.invalidate(true);};
     for(const b of document.querySelectorAll("[data-geoid]"))b.onclick=()=>this.setLayer(b.dataset.geoid);
     new ResizeObserver(()=>{if(this.active){this.invalidate(true);redraw();}}).observe(document.getElementById("control"));
   }
+  setList(points,registration){
+    this.listGrid=registration;
+    this.camera.extent=observationBounds(points);
+    const fit=this.camera.extent?"Fit observations":"View survey area";
+    $("home").title=fit;
+    $("home").setAttribute("aria-label",fit);
+  }
+  // Borrow the same registered bitmap as the field view. The field
+  // owns it, including when the user replaces a layer.
+  get photo(){
+    const {current,photo}=this.survey.sources;
+    return photo || (current.image?current:null);
+  }
+  syncLayers(){
+    const data=this.photo;
+    $("ortho").hidden=!data;
+    if(!data && this.layer==="orthophoto")this.setLayer("change");
+  }
   setLayer(name){
+    if(name==="orthophoto"){
+      const data=this.photo;
+      if(!data)return;
+      const v=this.camera,bounds=imageBounds(data.frame);
+      const [x,y]=v.screen(bounds[0],bounds[1]),[r,b]=v.screen(bounds[2],bounds[3]);
+      if(x>v.w || r<0 || y>v.h || b<0 || (r-x<v.w*.28 && b-y<v.h*.28))v.fitBounds(bounds);
+    }
     this.layer=name;
     for(const b of document.querySelectorAll("[data-geoid]"))b.setAttribute("aria-pressed",String(name===b.dataset.geoid));
     this.invalidate(true);
@@ -208,14 +273,15 @@ export class ControlMap {
     });
   }
   sample(lon,lat){
-    return gridValue(this.wasm,this.models,this.layer,this.model,lon,lat);
+    return this.themed?gridValue(this.wasm,this.models,this.layer,this.model,lon,lat):null;
   }
+  get themed(){return this.layer==="model" || this.layer==="change";}
   background(){
     this.baseDirty=false;
     const canvas=resizeCanvas($("base"));
     if(!canvas)return;
     const {ctx:c,w,h}=canvas,v=this.camera;
-    const change=this.layer==="change",show=this.layer!=="terrain";
+    const change=this.layer==="change",show=this.themed;
     const layer=show?shade(v,(lon,lat)=>this.sample(lon,lat),change):null;
     const [x,y]=v.screen(0,0),W=SAMPLE.width*v.scale,H=SAMPLE.height*v.scale;
     const inside=x<w && y<h && x+W>0 && y+H>0;
@@ -229,29 +295,74 @@ export class ControlMap {
       }));
     }
     $("legend").hidden=!layer;
+    const ortho=this.layer==="orthophoto";
+    const {sources,images}=this.survey;
+    const local=ortho?this.photo:sources.current;
+    const tile=ortho?local?.image:local?.values && (images.get("slate")||images.get("terrain")||images.get("hillshade"));
+    let detail=false;
     if(this.image && inside){
       c.save();
-      if(layer){c.globalCompositeOperation="luminosity";c.globalAlpha=.68;}
+      // Keep the surrounding regional relief subdued when the 1 m
+      // survey or a higher-resolution ortho is the visual reference.
+      if(layer)c.globalCompositeOperation="luminosity";
+      if(ortho)c.globalAlpha=.16;
+      else if(layer)c.globalAlpha=Math.min(.68,1.65/v.scale);
+      else if(tile)c.globalAlpha=.25;
       c.drawImage(this.image,x,y,W,H);
       c.restore();
     }
-    if(!inside || !this.image){
+    if(tile?.width && (ortho || local.frame.custom)){
+      const [a,b,d,e]=imageBounds(local.frame);
+      const [u,t]=v.screen(a,b),[r,s]=v.screen(d,e);
+      if(u<w && t<h && r>0 && s>0){
+        c.save();
+        // Do not infer observation heights from display pixels.
+        if(layer){c.globalCompositeOperation="luminosity";c.globalAlpha=.82;}
+        c.drawImage(tile,u,t,r-u,s-t);
+        c.restore();
+        detail=ortho || r-u>Math.min(w,h)*.25;
+      }
+    }
+    if(!detail && (!inside || !this.image)){
       c.strokeStyle="#a1c0d325";c.lineWidth=1;c.beginPath();
       for(let i=x%100;i<w;i+=100){c.moveTo(i,0);c.lineTo(i,h);}
       for(let i=y%100;i<h;i+=100){c.moveTo(0,i);c.lineTo(w,i);}
       c.stroke();
     }
     if(layer)isolines(c,layer,v);
+    const registration=this.listGrid || sources.current.frame.registration;
+    $("lines").hidden=!registration;
+    this.zone=registration && $("lines").getAttribute("aria-pressed")==="true" &&
+      drawGrid(c,v,displayGrid(this.survey.proj,registration),SAMPLE,false);
     const [lon,lat]=v.coords(w/2,h/2);
     const metres=SAMPLE.step*Math.cos(lat*Math.PI/180)/v.scale;
     const max=metres*Math.min(w*.21,122),base=10**Math.floor(Math.log10(max));
     const length=base*(max/base>=5?5:max/base>=2?2:1);
     $("distance").style.width=length/metres+"px";
     $("distance").textContent=length>=1000?(length/1000)+" km":length+" m";
-    $("place").textContent=inside?"Mount St. Helens":"Survey area";
-    $("area").textContent=inside?"Washington · UTM 10N":Math.abs(lat).toFixed(4)+"°"+(lat<0?"S":"N")+"  "+Math.abs(lon).toFixed(4)+"°"+(lon<0?"W":"E");
-    const msg=show&&!layer?"Outside loaded geoid coverage":!show&&!inside?"No terrain in this area":
-      inside&&!this.image?this.worker?"Loading terrain…":"Terrain unavailable":"";
+    const coord=Math.abs(lat).toFixed(4)+"°"+(lat<0?"S":"N")+"  "+Math.abs(lon).toFixed(4)+"°"+(lon<0?"W":"E");
+    let place=inside?"Mount St. Helens":"Survey area";
+    let area=inside?"Washington · UTM 10N":coord;
+    this.credit=inside?"USGS 3DEP":"";
+    if(detail){
+      if(local.frame.rim || local.frame.aerial){
+        place="Crater rim";
+        area=ortho?"USDA NAIP · UTM 10N":"USGS 3DEP · 1 m";
+        if(ortho)this.credit="USDA NAIP";
+      }else{
+        place=ortho?"Local imagery":"Local terrain";
+        area=coord;
+        this.credit=place;
+      }
+    }
+    $("place").textContent=place;
+    $("area").textContent=this.zone?"EPSG:"+this.zone+" · "+registration.epoch.toFixed(2):area;
+    $("credit").textContent=[this.credit,"NOAA NGS"].filter(Boolean).join(" · ");
+    let msg="";
+    if(show && !layer)msg="Outside loaded geoid coverage";
+    else if(ortho && !detail)msg="Outside image footprint";
+    else if(!detail && !show && !inside)msg="No terrain in this area";
+    else if(!detail && inside && !this.image)msg=this.worker?"Loading terrain…":"Terrain unavailable";
     $("notice").textContent=msg;$("notice").hidden=!msg;
   }
   png(){
@@ -279,20 +390,21 @@ export class ControlMap {
       });
     }
     c.textAlign="left";c.fillStyle="#a5aeb2";
-    const model=this.layer==="change"?"GEOID12B → GEOID18":this.layer==="model"?modelNames[this.model]:"Terrain";
-    c.fillText(model+" · "+(this.solution?.input.name??"Survey control")+" · USGS 3DEP / NOAA NGS",14,legend?94:44,w-28);
+    const labels={change:"GEOID12B → GEOID18",model:modelNames[this.model],orthophoto:"Orthophoto",terrain:"Terrain"};
+    const credits=[this.credit,legend?"NOAA NGS":""].filter(Boolean).join(" / ");
+    c.fillText([labels[this.layer],this.solution?.input.name||"Survey control",credits].filter(Boolean).join(" · "),14,legend?94:44,w-28);
     return new Promise(resolve=>canvas.toBlob(resolve,"image/png"));
   }
   foreground(c){
     const v=this.camera;
     c.font=font;
-    if(v.scale>=v.fit*.8 && v.w>=530)for(const [lon,lat,name] of locations){
+    if(v.scale>=v.fit*.8 && v.scale<v.fit*6 && v.w>=530)for(const [lon,lat,name] of locations){
       const [x,y]=v.at(lon,lat);
       if(!v.within(x,y,70))continue;
       c.save();c.textAlign="center";c.lineWidth=3;c.fillStyle="#f3f1e6";c.strokeStyle="#17232bb0";
       c.strokeText(name,x,y-7);c.fillText(name,x,y-7);c.restore();
     }
-    if(this.solution?.difference!=null && this.track?.length){
+    if(this.themed && this.solution?.difference!=null && this.track?.length){
       const a=this.solution.map;
       const [mx,my]=v.at(a.lon,a.lat);
       const width=(this.track[120].lon-this.track[0].lon)*v.scale*2**(SAMPLE.z+8)/360;
@@ -319,7 +431,7 @@ export class ControlMap {
     const probe=$("probe");
     probe.hidden=!this.hover || !this.probe;
     if(!probe.hidden){
-      const [lon,lat]=position(...this.probe,SAMPLE),n=this.layer==="terrain"?null:this.sample(lon,lat);
+      const [lon,lat]=position(...this.probe,SAMPLE),n=this.sample(lon,lat);
       probe.textContent=lat.toFixed(5)+"°  "+lon.toFixed(5)+"°"+
         (n===null?"":"  ·  "+sign(n,this.layer==="model"?3:2)+(this.layer==="model"?" m":" cm"));
     }
@@ -335,9 +447,11 @@ export class ControlMap {
       c.fillStyle="#151a1c";c.fillRect(-5,-1,10,2);c.fillRect(-1,-5,2,10);
     }
     if(active || this.markers.length<15){
-      const name=p.name.slice(0,26),w=c.measureText(name).width+14;
+      const name=p.name.length>26?p.name.slice(0,25)+"…":p.name;
+      const w=c.measureText(name).width+14;
       const left=x+w+20>v.w?-w-16:16;
-      label(c,name,left,active?20:0,active);
+      const offset=clamp(x+left,4,v.w-w-4)-x;
+      label(c,name,offset,clamp(y+(active?20:0),14,v.h-14)-y,active);
     }
     c.restore();
   }
