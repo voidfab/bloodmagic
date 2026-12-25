@@ -1,0 +1,1538 @@
+namespace bm_reach_wake
+
+/// Protocol wire version for Reach wake framing packets (`reach/wake/1`).
+pub const WAKE_WIRE_VERSION: u8 = 1u8
+/// Canonical Reach wake protocol identifier.
+pub const WAKE_ALPN: str = "reach/wake/1"
+/// Domain separator prefix for canonical `WakePacket` signing-input bytes.
+pub const WAKE_SIGNING_DOMAIN: str = "reach.wake.v1"
+/// Four-byte wire magic for `WakePacket` (`"RWKP"`).
+pub const WAKE_PACKET_MAGIC: [u8; 4] = [0x52u8, 0x57u8, 0x4bu8, 0x50u8]
+/// Fixed byte length of a `WakePacket` nonce.
+pub const WAKE_NONCE_LEN: u64 = 16u64
+/// Fixed byte length of an Ethernet MAC address.
+pub const MAC_ADDR_LEN: u64 = 6u64
+/// Fixed byte length of a Wake-on-LAN Magic Packet (`6x 0xFF` + `16x MAC`).
+pub const WOL_MAGIC_PACKET_LEN: u64 = 102u64
+/// Maximum ASCII length of a peer or target tag identifier.
+pub const MAX_TAG_LEN: u64 = 64u64
+/// Maximum ASCII length of a symbolic wake route word.
+pub const MAX_ROUTE_WORD_LEN: u64 = 64u64
+/// Maximum length of a stored relay endpoint string (always redacted in snapshots).
+pub const MAX_RELAY_ENDPOINT_LEN: u64 = 256u64
+/// Maximum framing-only declared signature tag length in bytes.
+pub const MAX_SIG_TAG_LEN: u16 = 128u16
+/// Size of the 64-bit sliding replay window in sequence numbers.
+pub const REPLAY_WINDOW_SIZE: u64 = 64u64
+/// Default future clock-skew tolerance in milliseconds (30 seconds).
+pub const DEFAULT_MAX_CLOCK_SKEW_MS: u64 = 30000u64
+/// Default capacity for `WakeRegistry`.
+pub const DEFAULT_MAX_BINDINGS: u64 = 256u64
+/// Default capacity for `PresenceTable`.
+pub const DEFAULT_MAX_PRESENCE_PEERS: u64 = 256u64
+/// Default idle threshold in milliseconds (30 seconds).
+pub const DEFAULT_IDLE_AFTER_MS: u64 = 30000u64
+/// Default sleeping threshold in milliseconds (2 minutes).
+pub const DEFAULT_SLEEP_AFTER_MS: u64 = 120000u64
+/// Default offline threshold in milliseconds (5 minutes).
+pub const DEFAULT_OFFLINE_AFTER_MS: u64 = 300000u64
+
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const MIN_WAKE_FRAME_BYTES: u64 = 4u64 + 1u64 + 1u64 + 1u64 + 1u64 + 1u64 + 8u64 + 8u64 + 8u64 + 16u64 + 2u64
+priv const MAX_WAKE_FRAME_BYTES: u64 = 4u64 + 1u64 + 1u64 + MAX_TAG_LEN + 1u64 + MAX_TAG_LEN + 8u64 + 8u64 + 8u64 + 16u64 + 2u64
+
+/// Error categories returned by wake framing, replay guard, registry, and presence FSM operations.
+@derive(Copy, Eq)
+pub enum WakeErrorKind {
+    InvalidMagic,
+    UnsupportedVersion,
+    TruncatedFrame,
+    TrailingBytes,
+    InvalidTag,
+    InvalidRouteWord,
+    InvalidRelayEndpoint,
+    InvalidTimestamp,
+    InvalidSigTagLen,
+    InvalidMac,
+    InvalidTtl,
+    InvalidThreshold,
+    InvalidCapacity,
+    ClockMovedBackwards,
+    ReplayDuplicate,
+    ReplayTooOld,
+    PacketExpired,
+    PacketFutureSkew,
+    BindingNotFound,
+    BindingExpired,
+    CooldownActive,
+    CapacityExceeded,
+}
+
+/// Returns the stable lowercase diagnostic identifier for a `WakeErrorKind`.
+pub fn WakeErrorKind.as_str(k: WakeErrorKind) -> str {
+    match k {
+        .InvalidMagic => "invalid_magic",
+        .UnsupportedVersion => "unsupported_version",
+        .TruncatedFrame => "truncated_frame",
+        .TrailingBytes => "trailing_bytes",
+        .InvalidTag => "invalid_tag",
+        .InvalidRouteWord => "invalid_route_word",
+        .InvalidRelayEndpoint => "invalid_relay_endpoint",
+        .InvalidTimestamp => "invalid_timestamp",
+        .InvalidSigTagLen => "invalid_sig_tag_len",
+        .InvalidMac => "invalid_mac",
+        .InvalidTtl => "invalid_ttl",
+        .InvalidThreshold => "invalid_threshold",
+        .InvalidCapacity => "invalid_capacity",
+        .ClockMovedBackwards => "clock_moved_backwards",
+        .ReplayDuplicate => "replay_duplicate",
+        .ReplayTooOld => "replay_too_old",
+        .PacketExpired => "packet_expired",
+        .PacketFutureSkew => "packet_future_skew",
+        .BindingNotFound => "binding_not_found",
+        .BindingExpired => "binding_expired",
+        .CooldownActive => "cooldown_active",
+        .CapacityExceeded => "capacity_exceeded",
+    }
+}
+
+/// Structured error returned by `bm_reach_wake` framing and state-machine routines.
+pub struct WakeError {
+    pub kind: WakeErrorKind,
+    pub message: str,
+}
+
+/// Constructs a `WakeError`.
+pub fn WakeError.new(kind: WakeErrorKind, message: str) -> WakeError {
+    WakeError {
+        kind: kind,
+        message: message.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Wake Packet Wire Codec & Replay Guard (framing-only)
+// ---------------------------------------------------------------------------
+
+/// Carrier-neutral Reach v1 wake request header.
+/// Framing-only: cryptographic signature verification and UDP/WoL transport belong to the caller.
+pub struct WakePacket {
+    pub version: u8,
+    pub target_tag: str,
+    pub sender_tag: str,
+    pub seq: u64,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub nonce: [u8; 16],
+    pub sig_tag_len: u16,
+}
+
+/// Constructs and validates a v1 `WakePacket`.
+pub fn WakePacket.new(
+    target_tag: str,
+    sender_tag: str,
+    seq: u64,
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+    nonce: [u8; 16],
+    sig_tag_len: u16,
+) -> Result<WakePacket, WakeError> {
+    let pkt = WakePacket {
+        version: WAKE_WIRE_VERSION,
+        target_tag: target_tag.clone(),
+        sender_tag: sender_tag.clone(),
+        seq: seq,
+        issued_at_ms: issued_at_ms,
+        expires_at_ms: expires_at_ms,
+        nonce: nonce,
+        sig_tag_len: sig_tag_len,
+    }
+    pkt.validate()?
+    .Ok(pkt)
+}
+
+/// Returns a deep copy of a `WakePacket`.
+pub fn WakePacket.clone_packet(p: WakePacket) -> WakePacket {
+    WakePacket {
+        version: p.version,
+        target_tag: p.target_tag.clone(),
+        sender_tag: p.sender_tag.clone(),
+        seq: p.seq,
+        issued_at_ms: p.issued_at_ms,
+        expires_at_ms: p.expires_at_ms,
+        nonce: p.nonce,
+        sig_tag_len: p.sig_tag_len,
+    }
+}
+
+/// Validates all structural invariants of a `WakePacket`.
+pub fn WakePacket.validate(p: WakePacket) -> Result<(), WakeError> {
+    if p.version != WAKE_WIRE_VERSION {
+        return .Err(WakeError.new(.UnsupportedVersion, "unsupported wake wire version"))
+    }
+    if !is_valid_ascii_ident(p.target_tag, MAX_TAG_LEN) {
+        return .Err(WakeError.new(.InvalidTag, "invalid wake target_tag"))
+    }
+    if !is_valid_ascii_ident(p.sender_tag, MAX_TAG_LEN) {
+        return .Err(WakeError.new(.InvalidTag, "invalid wake sender_tag"))
+    }
+    if p.expires_at_ms <= p.issued_at_ms {
+        return .Err(WakeError.new(.InvalidTimestamp, "expires_at_ms must be greater than issued_at_ms"))
+    }
+    if p.sig_tag_len > MAX_SIG_TAG_LEN {
+        return .Err(WakeError.new(.InvalidSigTagLen, "sig_tag_len exceeds maximum framing bound"))
+    }
+    .Ok(())
+}
+
+/// Encodes a validated `WakePacket` into canonical big-endian wire bytes (framing-only).
+pub fn WakePacket.encode(p: WakePacket) -> Result<std.bytes.Bytes, WakeError> {
+    p.validate()?
+    let total = 4u64 + 1u64 + 1u64 + p.target_tag.len() + 1u64 + p.sender_tag.len() + 8u64 + 8u64 + 8u64 + WAKE_NONCE_LEN + 2u64
+    let out = std.bytes.Bytes.with_capacity(total)
+    push_magic(mut out, WAKE_PACKET_MAGIC)
+    out.push_byte(p.version)
+    out.push_byte(p.target_tag.len().to_u8())
+    out.push_str(p.target_tag)
+    out.push_byte(p.sender_tag.len().to_u8())
+    out.push_str(p.sender_tag)
+    write_u64_be(mut out, p.seq)
+    write_u64_be(mut out, p.issued_at_ms)
+    write_u64_be(mut out, p.expires_at_ms)
+    for i in 0u64..WAKE_NONCE_LEN {
+        out.push_byte(p.nonce[i])
+    }
+    write_u16_be(mut out, p.sig_tag_len)
+    .Ok(out)
+}
+
+/// Decodes wire bytes into a validated `WakePacket`, rejecting bad magic, bad version, truncation, or trailing bytes.
+pub fn WakePacket.decode(bytes: std.bytes.Bytes) -> Result<WakePacket, WakeError> {
+    if bytes.len() < 4u64 {
+        return .Err(WakeError.new(.TruncatedFrame, "wake frame shorter than 4-byte magic"))
+    }
+    if !bytes_has_magic(bytes, WAKE_PACKET_MAGIC) {
+        return .Err(WakeError.new(.InvalidMagic, "invalid wake packet magic"))
+    }
+    if bytes.len() < 5u64 {
+        return .Err(WakeError.new(.TruncatedFrame, "wake frame missing version byte"))
+    }
+    let version = bytes.byte(4u64)
+    if version != WAKE_WIRE_VERSION {
+        return .Err(WakeError.new(.UnsupportedVersion, "unsupported wake packet version"))
+    }
+    if bytes.len() < MIN_WAKE_FRAME_BYTES || bytes.len() > MAX_WAKE_FRAME_BYTES {
+        if bytes.len() < MIN_WAKE_FRAME_BYTES {
+            return .Err(WakeError.new(.TruncatedFrame, "wake frame shorter than minimum header size"))
+        }
+        return .Err(WakeError.new(.TrailingBytes, "wake frame exceeds maximum valid wire length"))
+    }
+    let off = 5u64
+    let target_len = bytes.byte(off).to_u64()
+    off += 1u64
+    if target_len == 0u64 || target_len > MAX_TAG_LEN {
+        return .Err(WakeError.new(.InvalidTag, "invalid target_tag length in wake frame"))
+    }
+    if off + target_len + 1u64 > bytes.len() {
+        return .Err(WakeError.new(.TruncatedFrame, "wake frame truncated inside target_tag"))
+    }
+    let target_tag = read_ascii_slice(bytes, off, target_len)?
+    off += target_len
+
+    let sender_len = bytes.byte(off).to_u64()
+    off += 1u64
+    if sender_len == 0u64 || sender_len > MAX_TAG_LEN {
+        return .Err(WakeError.new(.InvalidTag, "invalid sender_tag length in wake frame"))
+    }
+    let fixed_tail = 8u64 + 8u64 + 8u64 + WAKE_NONCE_LEN + 2u64
+    if off + sender_len + fixed_tail > bytes.len() {
+        return .Err(WakeError.new(.TruncatedFrame, "wake frame truncated before fixed trailer"))
+    }
+    let sender_tag = read_ascii_slice(bytes, off, sender_len)?
+    off += sender_len
+
+    let seq = read_u64_be(bytes, off)
+    off += 8u64
+    let issued_at_ms = read_u64_be(bytes, off)
+    off += 8u64
+    let expires_at_ms = read_u64_be(bytes, off)
+    off += 8u64
+    let nonce: [u8; 16] = [0u8; 16]
+    for i in 0u64..WAKE_NONCE_LEN {
+        nonce[i] = bytes.byte(off + i)
+    }
+    off += WAKE_NONCE_LEN
+    let sig_tag_len = read_u16_be(bytes, off)
+    off += 2u64
+    if off != bytes.len() {
+        return .Err(WakeError.new(.TrailingBytes, "unexpected trailing bytes after wake packet"))
+    }
+    WakePacket.new(target_tag, sender_tag, seq, issued_at_ms, expires_at_ms, nonce, sig_tag_len)
+}
+
+/// Builds deterministic canonical signing-input bytes prefixed with the `"reach.wake.v1"` domain separator.
+/// Framing-only: callers pass these bytes into their own cryptographic signer or verifier.
+pub fn WakePacket.signing_input(p: WakePacket) -> Result<std.bytes.Bytes, WakeError> {
+    p.validate()?
+    let cap = WAKE_SIGNING_DOMAIN.len() + 1u64 + 1u64 + 2u64 + p.target_tag.len() + 2u64 + p.sender_tag.len() + 8u64 + 8u64 + 8u64 + WAKE_NONCE_LEN + 2u64
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_str(WAKE_SIGNING_DOMAIN)
+    out.push_byte(0u8)
+    out.push_byte(p.version)
+    write_u16_be(mut out, p.target_tag.len().to_u16())
+    out.push_str(p.target_tag)
+    write_u16_be(mut out, p.sender_tag.len().to_u16())
+    out.push_str(p.sender_tag)
+    write_u64_be(mut out, p.seq)
+    write_u64_be(mut out, p.issued_at_ms)
+    write_u64_be(mut out, p.expires_at_ms)
+    for i in 0u64..WAKE_NONCE_LEN {
+        out.push_byte(p.nonce[i])
+    }
+    write_u16_be(mut out, p.sig_tag_len)
+    .Ok(out)
+}
+
+/// Formats a `WakePacket` as deterministic JSON with `"framing_only":true` (nonce omitted for safety).
+pub fn WakePacket.snapshot_json(p: WakePacket) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"framing_only\":true,\"version\":")
+    out.push_u64(p.version.to_u64())
+    out.push_str(",\"target_tag\":")
+    push_json_str(mut out, p.target_tag)
+    out.push_str(",\"sender_tag\":")
+    push_json_str(mut out, p.sender_tag)
+    out.push_str(",\"seq\":")
+    out.push_u64(p.seq)
+    out.push_str(",\"issued_at_ms\":")
+    out.push_u64(p.issued_at_ms)
+    out.push_str(",\"expires_at_ms\":")
+    out.push_u64(p.expires_at_ms)
+    out.push_str(",\"sig_tag_len\":")
+    out.push_u64(p.sig_tag_len.to_u64())
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}
+
+/// 64-bit sliding-window replay guard with monotonic sequence floor and timestamp expiry/skew enforcement.
+/// Framing-only: assumes the caller verifies the packet's cryptographic signature before or alongside admission.
+@derive(Copy)
+pub struct WakeReplayGuard {
+    pub initialized: bool,
+    pub highest_seq: u64,
+    pub window_bits: u64,
+    pub min_seq_floor: u64,
+    pub max_clock_skew_ms: u64,
+    pub accepted_count: u64,
+    pub rejected_count: u64,
+}
+
+/// Creates a `WakeReplayGuard` with floor `0` and the specified future clock-skew tolerance.
+pub fn WakeReplayGuard.new(max_clock_skew_ms: u64) -> WakeReplayGuard {
+    WakeReplayGuard {
+        initialized: false,
+        highest_seq: 0u64,
+        window_bits: 0u64,
+        min_seq_floor: 0u64,
+        max_clock_skew_ms: max_clock_skew_ms,
+        accepted_count: 0u64,
+        rejected_count: 0u64,
+    }
+}
+
+/// Creates a `WakeReplayGuard` pre-seeded with a minimum acceptable sequence floor.
+pub fn WakeReplayGuard.with_floor(max_clock_skew_ms: u64, min_seq_floor: u64) -> WakeReplayGuard {
+    WakeReplayGuard {
+        initialized: false,
+        highest_seq: 0u64,
+        window_bits: 0u64,
+        min_seq_floor: min_seq_floor,
+        max_clock_skew_ms: max_clock_skew_ms,
+        accepted_count: 0u64,
+        rejected_count: 0u64,
+    }
+}
+
+/// Monotonically raises `min_seq_floor` to `new_floor` if `new_floor` is greater than the current floor.
+pub fn WakeReplayGuard.advance_floor(mut g: WakeReplayGuard, new_floor: u64) {
+    if new_floor > g.min_seq_floor {
+        g.min_seq_floor = new_floor
+    }
+}
+
+/// Returns the current effective minimum sequence accepted (accounting for both explicit floor and the 64-bit window).
+pub fn WakeReplayGuard.effective_floor(g: WakeReplayGuard) -> u64 {
+    if !g.initialized {
+        return g.min_seq_floor
+    }
+    let win_floor = if g.highest_seq >= REPLAY_WINDOW_SIZE {
+        g.highest_seq - (REPLAY_WINDOW_SIZE - 1u64)
+    } else {
+        0u64
+    }
+    if win_floor > g.min_seq_floor { win_floor } else { g.min_seq_floor }
+}
+
+/// Returns true if `seq` is currently marked as seen inside the active 64-bit sliding window.
+pub fn WakeReplayGuard.is_seen(g: WakeReplayGuard, seq: u64) -> bool {
+    if !g.initialized || seq > g.highest_seq {
+        return false
+    }
+    let diff = g.highest_seq - seq
+    if diff >= REPLAY_WINDOW_SIZE {
+        return false
+    }
+    (g.window_bits & (1u64 << diff)) != 0u64
+}
+
+/// Validates packet framing, expiry, future clock skew, monotonic floor, and sliding replay window.
+/// Fail-closed: rejected packets never mutate `highest_seq` or `window_bits`.
+pub fn WakeReplayGuard.check_and_record(
+    mut g: WakeReplayGuard,
+    p: WakePacket,
+    now_ms: u64,
+) -> Result<(), WakeError> {
+    let v = p.validate()
+    match v {
+        .Err(e) => {
+            g.rejected_count += 1u64
+            return .Err(e)
+        }
+        .Ok(_) => {}
+    }
+    if now_ms >= p.expires_at_ms {
+        g.rejected_count += 1u64
+        return .Err(WakeError.new(.PacketExpired, "wake packet has expired"))
+    }
+    let max_allowed_issued = sat_add_u64(now_ms, g.max_clock_skew_ms)
+    if p.issued_at_ms > max_allowed_issued {
+        g.rejected_count += 1u64
+        return .Err(WakeError.new(.PacketFutureSkew, "wake packet issued_at_ms exceeds clock skew tolerance"))
+    }
+    if p.seq < g.min_seq_floor {
+        g.rejected_count += 1u64
+        return .Err(WakeError.new(.ReplayTooOld, "wake sequence below monotonic floor"))
+    }
+    if !g.initialized {
+        g.initialized = true
+        g.highest_seq = p.seq
+        g.window_bits = 1u64
+        g.accepted_count += 1u64
+        return .Ok(())
+    }
+    if p.seq > g.highest_seq {
+        let shift = p.seq - g.highest_seq
+        if shift >= REPLAY_WINDOW_SIZE {
+            g.window_bits = 1u64
+        } else {
+            g.window_bits = (g.window_bits << shift) | 1u64
+        }
+        g.highest_seq = p.seq
+        g.accepted_count += 1u64
+        return .Ok(())
+    }
+    let diff = g.highest_seq - p.seq
+    if diff >= REPLAY_WINDOW_SIZE {
+        g.rejected_count += 1u64
+        return .Err(WakeError.new(.ReplayTooOld, "wake sequence falls outside 64-bit replay window"))
+    }
+    let mask = 1u64 << diff
+    if (g.window_bits & mask) != 0u64 {
+        g.rejected_count += 1u64
+        return .Err(WakeError.new(.ReplayDuplicate, "duplicate wake sequence replayed"))
+    }
+    g.window_bits = g.window_bits | mask
+    g.accepted_count += 1u64
+    .Ok(())
+}
+
+/// Formats `WakeReplayGuard` state as deterministic JSON with `"framing_only":true`.
+pub fn WakeReplayGuard.snapshot_json(g: WakeReplayGuard) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"framing_only\":true,\"initialized\":")
+    push_bool(mut out, g.initialized)
+    out.push_str(",\"highest_seq\":")
+    out.push_u64(g.highest_seq)
+    out.push_str(",\"effective_floor\":")
+    out.push_u64(g.effective_floor())
+    out.push_str(",\"window_size\":")
+    out.push_u64(REPLAY_WINDOW_SIZE)
+    out.push_str(",\"max_clock_skew_ms\":")
+    out.push_u64(g.max_clock_skew_ms)
+    out.push_str(",\"accepted_count\":")
+    out.push_u64(g.accepted_count)
+    out.push_str(",\"rejected_count\":")
+    out.push_u64(g.rejected_count)
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Wake Binding Registry & Wake-on-LAN Magic Packet Helper
+// ---------------------------------------------------------------------------
+
+/// 6-byte Ethernet MAC address container; rejects all-zero and broadcast addresses.
+@derive(Copy)
+pub struct MacAddr {
+    pub bytes: [u8; 6],
+}
+
+/// Returns true if all 6 MAC bytes are `0x00`.
+pub fn MacAddr.is_zero(m: MacAddr) -> bool {
+    m.bytes[0u64] == 0u8
+        && m.bytes[1u64] == 0u8
+        && m.bytes[2u64] == 0u8
+        && m.bytes[3u64] == 0u8
+        && m.bytes[4u64] == 0u8
+        && m.bytes[5u64] == 0u8
+}
+
+/// Returns true if all 6 MAC bytes are `0xFF`.
+pub fn MacAddr.is_broadcast(m: MacAddr) -> bool {
+    m.bytes[0u64] == 0xffu8
+        && m.bytes[1u64] == 0xffu8
+        && m.bytes[2u64] == 0xffu8
+        && m.bytes[3u64] == 0xffu8
+        && m.bytes[4u64] == 0xffu8
+        && m.bytes[5u64] == 0xffu8
+}
+
+/// Returns true if `m` is neither all-zero nor broadcast.
+pub fn MacAddr.is_valid(m: MacAddr) -> bool {
+    !m.is_zero() && !m.is_broadcast()
+}
+
+/// Returns true if two `MacAddr` values have identical bytes.
+pub fn MacAddr.equals(a: MacAddr, b: MacAddr) -> bool {
+    a.bytes[0u64] == b.bytes[0u64]
+        && a.bytes[1u64] == b.bytes[1u64]
+        && a.bytes[2u64] == b.bytes[2u64]
+        && a.bytes[3u64] == b.bytes[3u64]
+        && a.bytes[4u64] == b.bytes[4u64]
+        && a.bytes[5u64] == b.bytes[5u64]
+}
+
+/// Constructs a validated `MacAddr`, rejecting `00:00:00:00:00:00` and `FF:FF:FF:FF:FF:FF`.
+pub fn MacAddr.from_bytes(bytes: [u8; 6]) -> Result<MacAddr, WakeError> {
+    let m = MacAddr { bytes: bytes }
+    if !m.is_valid() {
+        return .Err(WakeError.new(.InvalidMac, "MAC address must not be all-zero or broadcast"))
+    }
+    .Ok(m)
+}
+
+/// Parses a colon-separated MAC string (`aa:bb:cc:dd:ee:ff`) and rejects all-zero or broadcast addresses.
+pub fn MacAddr.parse_colon_hex(s: str) -> Result<MacAddr, WakeError> {
+    if s.len() != 17u64 {
+        return .Err(WakeError.new(.InvalidMac, "MAC address must be 17 characters (xx:xx:xx:xx:xx:xx)"))
+    }
+    let out: [u8; 6] = [0u8; 6]
+    for i in 0u64..6u64 {
+        let base = i * 3u64
+        if i > 0u64 && s.byte(base - 1u64) != 58u8 {
+            return .Err(WakeError.new(.InvalidMac, "MAC address octets must be colon-separated"))
+        }
+        let hi = hex_nibble(s.byte(base))
+        let lo = hex_nibble(s.byte(base + 1u64))
+        if hi < 0i32 || lo < 0i32 {
+            return .Err(WakeError.new(.InvalidMac, "invalid hex character in MAC address"))
+        }
+        out[i] = ((hi.to_u8() << 4u8) | lo.to_u8())
+    }
+    MacAddr.from_bytes(out)
+}
+
+/// Returns a safe redacted placeholder for logging and snapshots; never leaks raw MAC bytes.
+pub fn MacAddr.redacted_str(m: MacAddr) -> str {
+    let _ = m
+    "<redacted>"
+}
+
+/// Builds a standard 102-byte Wake-on-LAN Magic Packet (`6x 0xFF` followed by `16x MAC`).
+/// Framing-only: caller handles UDP broadcast or relay transmission.
+pub fn MacAddr.magic_packet(m: MacAddr) -> Result<std.bytes.Bytes, WakeError> {
+    if !m.is_valid() {
+        return .Err(WakeError.new(.InvalidMac, "cannot build Magic Packet for zero or broadcast MAC"))
+    }
+    let pkt = std.bytes.Bytes.with_capacity(WOL_MAGIC_PACKET_LEN)
+    for _ in 0u64..6u64 {
+        pkt.push_byte(0xffu8)
+    }
+    for _ in 0u64..16u64 {
+        for j in 0u64..MAC_ADDR_LEN {
+            pkt.push_byte(m.bytes[j])
+        }
+    }
+    .Ok(pkt)
+}
+
+/// Top-level helper building a standard 102-byte Wake-on-LAN Magic Packet (`6x 0xFF` + `16x MAC`).
+pub fn build_wol_magic_packet(mac: MacAddr) -> Result<std.bytes.Bytes, WakeError> {
+    mac.magic_packet()
+}
+
+/// Wake binding mapping a `target_tag` to a route word, validated MAC, TTL, and flood-guard cooldown.
+pub struct WakeBinding {
+    pub target_tag: str,
+    pub route_word: str,
+    pub relay_endpoint: str,
+    pub mac: MacAddr,
+    pub registered_at_ms: u64,
+    pub ttl_ms: u64,
+    pub expires_at_ms: u64,
+    pub min_wake_interval_ms: u64,
+    pub last_wake_at_ms: Option<u64>,
+    pub wake_count: u64,
+}
+
+/// Constructs a validated `WakeBinding` without a relay endpoint.
+pub fn WakeBinding.new(
+    target_tag: str,
+    route_word: str,
+    mac: MacAddr,
+    now_ms: u64,
+    ttl_ms: u64,
+    min_wake_interval_ms: u64,
+) -> Result<WakeBinding, WakeError> {
+    WakeBinding.with_relay_endpoint(
+        target_tag,
+        route_word,
+        "",
+        mac,
+        now_ms,
+        ttl_ms,
+        min_wake_interval_ms,
+    )
+}
+
+/// Constructs a validated `WakeBinding` with an explicit relay endpoint (redacted in `snapshot_json()`).
+pub fn WakeBinding.with_relay_endpoint(
+    target_tag: str,
+    route_word: str,
+    relay_endpoint: str,
+    mac: MacAddr,
+    now_ms: u64,
+    ttl_ms: u64,
+    min_wake_interval_ms: u64,
+) -> Result<WakeBinding, WakeError> {
+    if !is_valid_ascii_ident(target_tag, MAX_TAG_LEN) {
+        return .Err(WakeError.new(.InvalidTag, "invalid binding target_tag"))
+    }
+    if !is_valid_ascii_ident(route_word, MAX_ROUTE_WORD_LEN) {
+        return .Err(WakeError.new(.InvalidRouteWord, "invalid wake route_word"))
+    }
+    if relay_endpoint.len() > MAX_RELAY_ENDPOINT_LEN {
+        return .Err(WakeError.new(.InvalidRelayEndpoint, "relay_endpoint exceeds maximum length"))
+    }
+    if !mac.is_valid() {
+        return .Err(WakeError.new(.InvalidMac, "MAC address must not be all-zero or broadcast"))
+    }
+    if ttl_ms == 0u64 {
+        return .Err(WakeError.new(.InvalidTtl, "binding ttl_ms must be positive"))
+    }
+    let expires_at_ms = sat_add_u64(now_ms, ttl_ms)
+    if expires_at_ms <= now_ms {
+        return .Err(WakeError.new(.InvalidTtl, "binding expiry overflowed u64"))
+    }
+    .Ok(WakeBinding {
+        target_tag: target_tag.clone(),
+        route_word: route_word.clone(),
+        relay_endpoint: relay_endpoint.clone(),
+        mac: mac,
+        registered_at_ms: now_ms,
+        ttl_ms: ttl_ms,
+        expires_at_ms: expires_at_ms,
+        min_wake_interval_ms: min_wake_interval_ms,
+        last_wake_at_ms: .None,
+        wake_count: 0u64,
+    })
+}
+
+/// Returns a deep copy of a `WakeBinding`.
+pub fn WakeBinding.clone_binding(b: WakeBinding) -> WakeBinding {
+    WakeBinding {
+        target_tag: b.target_tag.clone(),
+        route_word: b.route_word.clone(),
+        relay_endpoint: b.relay_endpoint.clone(),
+        mac: b.mac,
+        registered_at_ms: b.registered_at_ms,
+        ttl_ms: b.ttl_ms,
+        expires_at_ms: b.expires_at_ms,
+        min_wake_interval_ms: b.min_wake_interval_ms,
+        last_wake_at_ms: b.last_wake_at_ms,
+        wake_count: b.wake_count,
+    }
+}
+
+/// Returns true if the binding is expired at `now_ms`.
+pub fn WakeBinding.is_expired(b: WakeBinding, now_ms: u64) -> bool {
+    now_ms >= b.expires_at_ms
+}
+
+/// Bounded registry of wake bindings enforcing TTL expiry, MAC validation, and per-target cooldown flood protection.
+pub struct WakeRegistry {
+    pub bindings: Vec<WakeBinding>,
+    pub max_bindings: u64,
+    pub wakes_issued: u64,
+    pub wakes_throttled: u64,
+    pub expired_pruned: u64,
+}
+
+/// Creates a `WakeRegistry` with an explicit positive capacity bound.
+pub fn WakeRegistry.new(max_bindings: u64) -> Result<WakeRegistry, WakeError> {
+    if max_bindings == 0u64 {
+        return .Err(WakeError.new(.InvalidCapacity, "max_bindings must be positive"))
+    }
+    .Ok(WakeRegistry {
+        bindings: [],
+        max_bindings: max_bindings,
+        wakes_issued: 0u64,
+        wakes_throttled: 0u64,
+        expired_pruned: 0u64,
+    })
+}
+
+/// Creates a `WakeRegistry` with `DEFAULT_MAX_BINDINGS`.
+pub fn WakeRegistry.with_default_cap() -> WakeRegistry {
+    WakeRegistry {
+        bindings: [],
+        max_bindings: DEFAULT_MAX_BINDINGS,
+        wakes_issued: 0u64,
+        wakes_throttled: 0u64,
+        expired_pruned: 0u64,
+    }
+}
+
+/// Removes all bindings whose TTL has expired at `now_ms`, returning the count pruned.
+pub fn WakeRegistry.prune_expired(mut reg: WakeRegistry, now_ms: u64) -> u64 {
+    let kept: Vec<WakeBinding> = []
+    let removed = 0u64
+    for i in 0u64..reg.bindings.len() {
+        if reg.bindings[i].is_expired(now_ms) {
+            removed += 1u64
+        } else {
+            kept.push(reg.bindings[i].clone_binding())
+        }
+    }
+    reg.bindings = kept
+    reg.expired_pruned += removed
+    removed
+}
+
+/// Inserts or updates a validated `WakeBinding`, preserving prior cooldown state on rebind so rebinding cannot bypass rate limits.
+pub fn WakeRegistry.bind(
+    mut reg: WakeRegistry,
+    move binding: WakeBinding,
+    now_ms: u64,
+) -> Result<(), WakeError> {
+    if !is_valid_ascii_ident(binding.target_tag, MAX_TAG_LEN) {
+        return .Err(WakeError.new(.InvalidTag, "invalid binding target_tag"))
+    }
+    if !is_valid_ascii_ident(binding.route_word, MAX_ROUTE_WORD_LEN) {
+        return .Err(WakeError.new(.InvalidRouteWord, "invalid wake route_word"))
+    }
+    if binding.relay_endpoint.len() > MAX_RELAY_ENDPOINT_LEN {
+        return .Err(WakeError.new(.InvalidRelayEndpoint, "relay_endpoint exceeds maximum length"))
+    }
+    if !binding.mac.is_valid() {
+        return .Err(WakeError.new(.InvalidMac, "MAC address must not be all-zero or broadcast"))
+    }
+    if binding.ttl_ms == 0u64 || binding.expires_at_ms <= now_ms {
+        return .Err(WakeError.new(.InvalidTtl, "binding must have positive remaining TTL"))
+    }
+    let _ = reg.prune_expired(now_ms)
+    for i in 0u64..reg.bindings.len() {
+        if str_eq(reg.bindings[i].target_tag, binding.target_tag) {
+            let prev_last = reg.bindings[i].last_wake_at_ms
+            let prev_count = reg.bindings[i].wake_count
+            let updated = WakeBinding {
+                target_tag: binding.target_tag.clone(),
+                route_word: binding.route_word.clone(),
+                relay_endpoint: binding.relay_endpoint.clone(),
+                mac: binding.mac,
+                registered_at_ms: binding.registered_at_ms,
+                ttl_ms: binding.ttl_ms,
+                expires_at_ms: binding.expires_at_ms,
+                min_wake_interval_ms: binding.min_wake_interval_ms,
+                last_wake_at_ms: prev_last,
+                wake_count: prev_count,
+            }
+            reg.bindings[i] = updated
+            return .Ok(())
+        }
+    }
+    if reg.bindings.len() >= reg.max_bindings {
+        return .Err(WakeError.new(.CapacityExceeded, "wake binding registry capacity exceeded"))
+    }
+    reg.bindings.push(binding)
+    .Ok(())
+}
+
+/// Removes a wake binding by `target_tag`, returning true if an entry existed.
+pub fn WakeRegistry.unbind(mut reg: WakeRegistry, target_tag: str) -> bool {
+    let kept: Vec<WakeBinding> = []
+    let found = false
+    for i in 0u64..reg.bindings.len() {
+        if str_eq(reg.bindings[i].target_tag, target_tag) {
+            found = true
+        } else {
+            kept.push(reg.bindings[i].clone_binding())
+        }
+    }
+    if found {
+        reg.bindings = kept
+    }
+    found
+}
+
+/// Looks up an active (non-expired) wake binding by `target_tag` at `now_ms`.
+pub fn WakeRegistry.lookup(
+    reg: WakeRegistry,
+    target_tag: str,
+    now_ms: u64,
+) -> Result<WakeBinding, WakeError> {
+    for i in 0u64..reg.bindings.len() {
+        if str_eq(reg.bindings[i].target_tag, target_tag) {
+            if reg.bindings[i].is_expired(now_ms) {
+                return .Err(WakeError.new(.BindingExpired, "wake binding has expired"))
+            }
+            return .Ok(reg.bindings[i].clone_binding())
+        }
+    }
+    .Err(WakeError.new(.BindingNotFound, "wake binding not found"))
+}
+
+/// Enforces TTL and per-target cooldown rate limiting, then builds the 102-byte WoL Magic Packet.
+/// Framing-only: caller transmits the returned 102 bytes over UDP or its chosen transport.
+pub fn WakeRegistry.request_wake(
+    mut reg: WakeRegistry,
+    target_tag: str,
+    now_ms: u64,
+) -> Result<std.bytes.Bytes, WakeError> {
+    for i in 0u64..reg.bindings.len() {
+        if str_eq(reg.bindings[i].target_tag, target_tag) {
+            if reg.bindings[i].is_expired(now_ms) {
+                return .Err(WakeError.new(.BindingExpired, "wake binding has expired"))
+            }
+            match reg.bindings[i].last_wake_at_ms {
+                .Some(last_ms) => {
+                    if now_ms < last_ms {
+                        return .Err(WakeError.new(.ClockMovedBackwards, "clock moved backwards before last wake"))
+                    }
+                    if now_ms - last_ms < reg.bindings[i].min_wake_interval_ms {
+                        reg.wakes_throttled += 1u64
+                        return .Err(WakeError.new(.CooldownActive, "wake cooldown interval active"))
+                    }
+                }
+                .None => {}
+            }
+            let magic = reg.bindings[i].mac.magic_packet()?
+            reg.bindings[i].last_wake_at_ms = .Some(now_ms)
+            reg.bindings[i].wake_count += 1u64
+            reg.wakes_issued += 1u64
+            return .Ok(magic)
+        }
+    }
+    .Err(WakeError.new(.BindingNotFound, "wake binding not found"))
+}
+
+/// Returns the number of currently stored bindings (including any not yet pruned).
+pub fn WakeRegistry.len(reg: WakeRegistry) -> u64 {
+    reg.bindings.len()
+}
+
+/// Formats `WakeRegistry` as deterministic JSON with `"framing_only":true` and redacted MACs and relay endpoints.
+pub fn WakeRegistry.snapshot_json(reg: WakeRegistry) -> str {
+    let out = std.bytes.Bytes.new()
+    push_registry_json(mut out, reg)
+    bytes_to_str_lossy(out)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Presence Heartbeat FSM
+// ---------------------------------------------------------------------------
+
+/// Peer liveness states driven by heartbeat recency.
+@derive(Copy, Eq)
+pub enum PresenceState {
+    Online,
+    Idle,
+    Sleeping,
+    Offline,
+}
+
+/// Returns the canonical lowercase string for a `PresenceState`.
+pub fn PresenceState.as_str(s: PresenceState) -> str {
+    match s {
+        .Online => "online",
+        .Idle => "idle",
+        .Sleeping => "sleeping",
+        .Offline => "offline",
+    }
+}
+
+/// Strictly ordered timeout thresholds governing `Online -> Idle -> Sleeping -> Offline` transitions.
+@derive(Copy, Eq)
+pub struct PresencePolicy {
+    pub idle_after_ms: u64,
+    pub sleep_after_ms: u64,
+    pub offline_after_ms: u64,
+}
+
+/// Constructs and validates a `PresencePolicy` (`0 < idle_after_ms < sleep_after_ms < offline_after_ms`).
+pub fn PresencePolicy.new(
+    idle_after_ms: u64,
+    sleep_after_ms: u64,
+    offline_after_ms: u64,
+) -> Result<PresencePolicy, WakeError> {
+    if idle_after_ms == 0u64
+        || sleep_after_ms <= idle_after_ms
+        || offline_after_ms <= sleep_after_ms
+    {
+        return .Err(WakeError.new(
+            .InvalidThreshold,
+            "presence thresholds must satisfy 0 < idle_after_ms < sleep_after_ms < offline_after_ms",
+        ))
+    }
+    .Ok(PresencePolicy {
+        idle_after_ms: idle_after_ms,
+        sleep_after_ms: sleep_after_ms,
+        offline_after_ms: offline_after_ms,
+    })
+}
+
+/// Returns the default `PresencePolicy` (30s idle, 120s sleeping, 300s offline).
+pub fn PresencePolicy.default_policy() -> PresencePolicy {
+    PresencePolicy {
+        idle_after_ms: DEFAULT_IDLE_AFTER_MS,
+        sleep_after_ms: DEFAULT_SLEEP_AFTER_MS,
+        offline_after_ms: DEFAULT_OFFLINE_AFTER_MS,
+    }
+}
+
+/// Validates a `PresencePolicy`.
+pub fn PresencePolicy.validate(p: PresencePolicy) -> Result<(), WakeError> {
+    if p.idle_after_ms == 0u64
+        || p.sleep_after_ms <= p.idle_after_ms
+        || p.offline_after_ms <= p.sleep_after_ms
+    {
+        return .Err(WakeError.new(
+            .InvalidThreshold,
+            "presence thresholds must satisfy 0 < idle_after_ms < sleep_after_ms < offline_after_ms",
+        ))
+    }
+    .Ok(())
+}
+
+/// Computes the exact `PresenceState` for a peer whose last heartbeat was `elapsed_ms` ago.
+pub fn PresencePolicy.classify(p: PresencePolicy, elapsed_ms: u64) -> PresenceState {
+    if elapsed_ms >= p.offline_after_ms {
+        .Offline
+    } else if elapsed_ms >= p.sleep_after_ms {
+        .Sleeping
+    } else if elapsed_ms >= p.idle_after_ms {
+        .Idle
+    } else {
+        .Online
+    }
+}
+
+/// Per-peer presence record stored in `PresenceTable`.
+pub struct PresenceEntry {
+    pub peer_tag: str,
+    pub state: PresenceState,
+    pub last_heartbeat_ms: u64,
+    pub last_transition_ms: u64,
+    pub heartbeat_count: u64,
+    pub idle_after_ms: u64,
+    pub sleep_after_ms: u64,
+    pub offline_after_ms: u64,
+}
+
+/// Returns a deep copy of a `PresenceEntry`.
+pub fn PresenceEntry.clone_entry(e: PresenceEntry) -> PresenceEntry {
+    PresenceEntry {
+        peer_tag: e.peer_tag.clone(),
+        state: e.state,
+        last_heartbeat_ms: e.last_heartbeat_ms,
+        last_transition_ms: e.last_transition_ms,
+        heartbeat_count: e.heartbeat_count,
+        idle_after_ms: e.idle_after_ms,
+        sleep_after_ms: e.sleep_after_ms,
+        offline_after_ms: e.offline_after_ms,
+    }
+}
+
+/// State-transition event emitted by `PresenceTable` for fanout subscribers.
+pub struct PresenceDelta {
+    pub peer_tag: str,
+    pub from_state: PresenceState,
+    pub to_state: PresenceState,
+    pub at_ms: u64,
+    pub joined: bool,
+}
+
+/// Returns a deep copy of a `PresenceDelta`.
+pub fn PresenceDelta.clone_delta(d: PresenceDelta) -> PresenceDelta {
+    PresenceDelta {
+        peer_tag: d.peer_tag.clone(),
+        from_state: d.from_state,
+        to_state: d.to_state,
+        at_ms: d.at_ms,
+        joined: d.joined,
+    }
+}
+
+/// Formats a `PresenceDelta` as deterministic JSON with `"framing_only":true`.
+pub fn PresenceDelta.snapshot_json(d: PresenceDelta) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"framing_only\":true,\"peer_tag\":")
+    push_json_str(mut out, d.peer_tag)
+    out.push_str(",\"from\":")
+    push_json_str(mut out, d.from_state.as_str())
+    out.push_str(",\"to\":")
+    push_json_str(mut out, d.to_state.as_str())
+    out.push_str(",\"at_ms\":")
+    out.push_u64(d.at_ms)
+    out.push_str(",\"joined\":")
+    push_bool(mut out, d.joined)
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}
+
+/// Bounded peer presence table computing `Online -> Idle -> Sleeping -> Offline` transitions on `tick(now_ms)`.
+pub struct PresenceTable {
+    pub entries: Vec<PresenceEntry>,
+    pub max_peers: u64,
+    pub default_policy: PresencePolicy,
+    pub last_tick_ms: Option<u64>,
+    pub total_transitions: u64,
+}
+
+/// Creates a bounded `PresenceTable` with the given default timeout policy.
+pub fn PresenceTable.new(max_peers: u64, default_policy: PresencePolicy) -> Result<PresenceTable, WakeError> {
+    if max_peers == 0u64 {
+        return .Err(WakeError.new(.InvalidCapacity, "max_peers must be positive"))
+    }
+    default_policy.validate()?
+    .Ok(PresenceTable {
+        entries: [],
+        max_peers: max_peers,
+        default_policy: default_policy,
+        last_tick_ms: .None,
+        total_transitions: 0u64,
+    })
+}
+
+/// Creates a `PresenceTable` using `DEFAULT_MAX_PRESENCE_PEERS` and `PresencePolicy.default_policy()`.
+pub fn PresenceTable.with_defaults() -> PresenceTable {
+    PresenceTable {
+        entries: [],
+        max_peers: DEFAULT_MAX_PRESENCE_PEERS,
+        default_policy: PresencePolicy.default_policy(),
+        last_tick_ms: .None,
+        total_transitions: 0u64,
+    }
+}
+
+/// Records a peer heartbeat using the table's default policy, returning a `PresenceDelta` on join or revival.
+pub fn PresenceTable.record_heartbeat(
+    mut t: PresenceTable,
+    peer_tag: str,
+    now_ms: u64,
+) -> Result<Option<PresenceDelta>, WakeError> {
+    t.record_heartbeat_with_policy(peer_tag, now_ms, t.default_policy)
+}
+
+/// Records a peer heartbeat with an explicit per-peer `PresencePolicy`, returning a `PresenceDelta` on join or revival.
+pub fn PresenceTable.record_heartbeat_with_policy(
+    mut t: PresenceTable,
+    peer_tag: str,
+    now_ms: u64,
+    policy: PresencePolicy,
+) -> Result<Option<PresenceDelta>, WakeError> {
+    if !is_valid_ascii_ident(peer_tag, MAX_TAG_LEN) {
+        return .Err(WakeError.new(.InvalidTag, "invalid presence peer_tag"))
+    }
+    policy.validate()?
+    for i in 0u64..t.entries.len() {
+        if str_eq(t.entries[i].peer_tag, peer_tag) {
+            if now_ms < t.entries[i].last_heartbeat_ms {
+                return .Err(WakeError.new(.ClockMovedBackwards, "heartbeat timestamp predates last heartbeat"))
+            }
+            let prev = t.entries[i].state
+            t.entries[i].last_heartbeat_ms = now_ms
+            t.entries[i].heartbeat_count += 1u64
+            t.entries[i].idle_after_ms = policy.idle_after_ms
+            t.entries[i].sleep_after_ms = policy.sleep_after_ms
+            t.entries[i].offline_after_ms = policy.offline_after_ms
+            if prev != .Online {
+                t.entries[i].state = .Online
+                t.entries[i].last_transition_ms = now_ms
+                t.total_transitions += 1u64
+                return .Ok(.Some(PresenceDelta {
+                    peer_tag: peer_tag.clone(),
+                    from_state: prev,
+                    to_state: .Online,
+                    at_ms: now_ms,
+                    joined: false,
+                }))
+            }
+            return .Ok(.None)
+        }
+    }
+    if t.entries.len() >= t.max_peers {
+        return .Err(WakeError.new(.CapacityExceeded, "presence table peer capacity exceeded"))
+    }
+    t.entries.push(PresenceEntry {
+        peer_tag: peer_tag.clone(),
+        state: .Online,
+        last_heartbeat_ms: now_ms,
+        last_transition_ms: now_ms,
+        heartbeat_count: 1u64,
+        idle_after_ms: policy.idle_after_ms,
+        sleep_after_ms: policy.sleep_after_ms,
+        offline_after_ms: policy.offline_after_ms,
+    })
+    t.total_transitions += 1u64
+    .Ok(.Some(PresenceDelta {
+        peer_tag: peer_tag.clone(),
+        from_state: .Offline,
+        to_state: .Online,
+        at_ms: now_ms,
+        joined: true,
+    }))
+}
+
+/// Evaluates all tracked peers at `now_ms`, advancing states and emitting sorted `PresenceDelta` change events.
+pub fn PresenceTable.tick(mut t: PresenceTable, now_ms: u64) -> Result<Vec<PresenceDelta>, WakeError> {
+    match t.last_tick_ms {
+        .Some(prev) => {
+            if now_ms < prev {
+                return .Err(WakeError.new(.ClockMovedBackwards, "presence tick clock moved backwards"))
+            }
+        }
+        .None => {}
+    }
+    t.last_tick_ms = .Some(now_ms)
+    let order = sorted_presence_indices(t.entries)
+    let deltas: Vec<PresenceDelta> = []
+    for k in 0u64..order.len() {
+        let idx = order[k]
+        let last_hb = t.entries[idx].last_heartbeat_ms
+        if now_ms >= last_hb {
+            let elapsed = now_ms - last_hb
+            let pol = PresencePolicy {
+                idle_after_ms: t.entries[idx].idle_after_ms,
+                sleep_after_ms: t.entries[idx].sleep_after_ms,
+                offline_after_ms: t.entries[idx].offline_after_ms,
+            }
+            let next = pol.classify(elapsed)
+            let prev = t.entries[idx].state
+            if next != prev {
+                t.entries[idx].state = next
+                t.entries[idx].last_transition_ms = now_ms
+                t.total_transitions += 1u64
+                deltas.push(PresenceDelta {
+                    peer_tag: t.entries[idx].peer_tag.clone(),
+                    from_state: prev,
+                    to_state: next,
+                    at_ms: now_ms,
+                    joined: false,
+                })
+            }
+        }
+    }
+    .Ok(deltas)
+}
+
+/// Returns the current `PresenceState` for `peer_tag`, or `.None` if untracked.
+pub fn PresenceTable.state_of(t: PresenceTable, peer_tag: str) -> Option<PresenceState> {
+    for i in 0u64..t.entries.len() {
+        if str_eq(t.entries[i].peer_tag, peer_tag) {
+            return .Some(t.entries[i].state)
+        }
+    }
+    .None
+}
+
+/// Looks up a copy of the `PresenceEntry` for `peer_tag`, or `.None` if untracked.
+pub fn PresenceTable.lookup(t: PresenceTable, peer_tag: str) -> Option<PresenceEntry> {
+    for i in 0u64..t.entries.len() {
+        if str_eq(t.entries[i].peer_tag, peer_tag) {
+            return .Some(t.entries[i].clone_entry())
+        }
+    }
+    .None
+}
+
+/// Removes a tracked peer by `peer_tag`, returning true if present.
+pub fn PresenceTable.remove(mut t: PresenceTable, peer_tag: str) -> bool {
+    let kept: Vec<PresenceEntry> = []
+    let found = false
+    for i in 0u64..t.entries.len() {
+        if str_eq(t.entries[i].peer_tag, peer_tag) {
+            found = true
+        } else {
+            kept.push(t.entries[i].clone_entry())
+        }
+    }
+    if found {
+        t.entries = kept
+    }
+    found
+}
+
+/// Counts how many tracked peers are currently in `state`.
+pub fn PresenceTable.count_in_state(t: PresenceTable, state: PresenceState) -> u64 {
+    let n = 0u64
+    for i in 0u64..t.entries.len() {
+        if t.entries[i].state == state {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Returns the number of tracked peers in the presence table.
+pub fn PresenceTable.len(t: PresenceTable) -> u64 {
+    t.entries.len()
+}
+
+/// Formats `PresenceTable` as deterministic canonical JSON with `"framing_only":true`.
+pub fn PresenceTable.snapshot_json(t: PresenceTable) -> str {
+    let out = std.bytes.Bytes.new()
+    push_presence_json(mut out, t)
+    bytes_to_str_lossy(out)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Unified Deterministic Snapshot JSON
+// ---------------------------------------------------------------------------
+
+/// Formats combined replay guard, wake registry, and presence table state as deterministic canonical JSON.
+/// Always emits `"framing_only":true` and redacts all raw MAC addresses and relay endpoints.
+pub fn snapshot_json(
+    guard: WakeReplayGuard,
+    reg: WakeRegistry,
+    presence: PresenceTable,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"framing_only\":true,\"protocol\":")
+    push_json_str(mut out, WAKE_ALPN)
+    out.push_str(",\"replay_guard\":")
+    out.push_str(guard.snapshot_json())
+    out.push_str(",\"wake_registry\":")
+    push_registry_json(mut out, reg)
+    out.push_str(",\"presence\":")
+    push_presence_json(mut out, presence)
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn push_registry_json(mut out: std.bytes.Bytes, reg: WakeRegistry) {
+    out.push_str("{\"framing_only\":true,\"max_bindings\":")
+    out.push_u64(reg.max_bindings)
+    out.push_str(",\"wakes_issued\":")
+    out.push_u64(reg.wakes_issued)
+    out.push_str(",\"wakes_throttled\":")
+    out.push_u64(reg.wakes_throttled)
+    out.push_str(",\"expired_pruned\":")
+    out.push_u64(reg.expired_pruned)
+    out.push_str(",\"bindings\":[")
+    let order = sorted_binding_indices(reg.bindings)
+    for k in 0u64..order.len() {
+        if k > 0u64 {
+            out.push_byte(44u8)
+        }
+        let b = reg.bindings[order[k]]
+        out.push_str("{\"target_tag\":")
+        push_json_str(mut out, b.target_tag)
+        out.push_str(",\"route_word\":")
+        push_json_str(mut out, b.route_word)
+        out.push_str(",\"mac\":\"<redacted>\",\"relay_endpoint\":")
+        if b.relay_endpoint.len() > 0u64 {
+            out.push_str("\"<redacted>\"")
+        } else {
+            out.push_str("null")
+        }
+        out.push_str(",\"expires_at_ms\":")
+        out.push_u64(b.expires_at_ms)
+        out.push_str(",\"min_wake_interval_ms\":")
+        out.push_u64(b.min_wake_interval_ms)
+        out.push_str(",\"last_wake_at_ms\":")
+        push_opt_u64(mut out, b.last_wake_at_ms)
+        out.push_str(",\"wake_count\":")
+        out.push_u64(b.wake_count)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+}
+
+priv fn push_presence_json(mut out: std.bytes.Bytes, t: PresenceTable) {
+    out.push_str("{\"framing_only\":true,\"max_peers\":")
+    out.push_u64(t.max_peers)
+    out.push_str(",\"last_tick_ms\":")
+    push_opt_u64(mut out, t.last_tick_ms)
+    out.push_str(",\"total_transitions\":")
+    out.push_u64(t.total_transitions)
+    out.push_str(",\"counts\":{\"online\":")
+    out.push_u64(t.count_in_state(.Online))
+    out.push_str(",\"idle\":")
+    out.push_u64(t.count_in_state(.Idle))
+    out.push_str(",\"sleeping\":")
+    out.push_u64(t.count_in_state(.Sleeping))
+    out.push_str(",\"offline\":")
+    out.push_u64(t.count_in_state(.Offline))
+    out.push_str("},\"peers\":[")
+    let order = sorted_presence_indices(t.entries)
+    for k in 0u64..order.len() {
+        if k > 0u64 {
+            out.push_byte(44u8)
+        }
+        let e = t.entries[order[k]]
+        out.push_str("{\"peer_tag\":")
+        push_json_str(mut out, e.peer_tag)
+        out.push_str(",\"state\":")
+        push_json_str(mut out, e.state.as_str())
+        out.push_str(",\"last_heartbeat_ms\":")
+        out.push_u64(e.last_heartbeat_ms)
+        out.push_str(",\"last_transition_ms\":")
+        out.push_u64(e.last_transition_ms)
+        out.push_str(",\"heartbeat_count\":")
+        out.push_u64(e.heartbeat_count)
+        out.push_str(",\"idle_after_ms\":")
+        out.push_u64(e.idle_after_ms)
+        out.push_str(",\"sleep_after_ms\":")
+        out.push_u64(e.sleep_after_ms)
+        out.push_str(",\"offline_after_ms\":")
+        out.push_u64(e.offline_after_ms)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > MAX_U64 - b { MAX_U64 } else { a + b }
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_cmp(a: str, b: str) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb {
+            return -1i64
+        }
+        if ca > cb {
+            return 1i64
+        }
+    }
+    if a.len() < b.len() {
+        -1i64
+    } else if a.len() > b.len() {
+        1i64
+    } else {
+        0i64
+    }
+}
+
+priv fn sorted_binding_indices(rows: Vec<WakeBinding>) -> Vec<u64> {
+    let idx: Vec<u64> = []
+    for i in 0u64..rows.len() {
+        idx.push(i)
+    }
+    let i = 1u64
+    while i < idx.len() {
+        let cur = idx[i]
+        let j = i
+        while j > 0u64 && str_cmp(rows[idx[j - 1u64]].target_tag, rows[cur].target_tag) > 0i64 {
+            idx[j] = idx[j - 1u64]
+            j -= 1u64
+        }
+        idx[j] = cur
+        i += 1u64
+    }
+    move idx
+}
+
+priv fn sorted_presence_indices(rows: Vec<PresenceEntry>) -> Vec<u64> {
+    let idx: Vec<u64> = []
+    for i in 0u64..rows.len() {
+        idx.push(i)
+    }
+    let i = 1u64
+    while i < idx.len() {
+        let cur = idx[i]
+        let j = i
+        while j > 0u64 && str_cmp(rows[idx[j - 1u64]].peer_tag, rows[cur].peer_tag) > 0i64 {
+            idx[j] = idx[j - 1u64]
+            j -= 1u64
+        }
+        idx[j] = cur
+        i += 1u64
+    }
+    move idx
+}
+
+priv fn is_valid_ascii_ident(s: str, max_len: u64) -> bool {
+    if s.len() == 0u64 || s.len() > max_len {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_punct = b == 46u8 || b == 95u8 || b == 45u8
+        if !is_lower && !is_digit && !is_punct {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hex_nibble(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_i32()
+    } else if b >= 97u8 && b <= 102u8 {
+        (b - 87u8).to_i32()
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 55u8).to_i32()
+    } else {
+        -1i32
+    }
+}
+
+priv fn hex_digit_lower(nib: u8) -> u8 {
+    if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+}
+
+priv fn bytes_has_magic(bytes: std.bytes.Bytes, expected: [u8; 4]) -> bool {
+    bytes.len() >= 4u64
+        && bytes.byte(0u64) == expected[0u64]
+        && bytes.byte(1u64) == expected[1u64]
+        && bytes.byte(2u64) == expected[2u64]
+        && bytes.byte(3u64) == expected[3u64]
+}
+
+priv fn push_magic(mut out: std.bytes.Bytes, m: [u8; 4]) {
+    out.push_byte(m[0u64])
+    out.push_byte(m[1u64])
+    out.push_byte(m[2u64])
+    out.push_byte(m[3u64])
+}
+
+priv fn write_u16_be(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+    out.push_byte((v & 0xffu16).to_u8())
+}
+
+priv fn read_u16_be(bytes: std.bytes.Bytes, off: u64) -> u16 {
+    (bytes.byte(off).to_u16() << 8u16) | bytes.byte(off + 1u64).to_u16()
+}
+
+priv fn write_u64_be(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte(((v >> 56u64) & 0xffu64).to_u8())
+    out.push_byte(((v >> 48u64) & 0xffu64).to_u8())
+    out.push_byte(((v >> 40u64) & 0xffu64).to_u8())
+    out.push_byte(((v >> 32u64) & 0xffu64).to_u8())
+    out.push_byte(((v >> 24u64) & 0xffu64).to_u8())
+    out.push_byte(((v >> 16u64) & 0xffu64).to_u8())
+    out.push_byte(((v >> 8u64) & 0xffu64).to_u8())
+    out.push_byte((v & 0xffu64).to_u8())
+}
+
+priv fn read_u64_be(bytes: std.bytes.Bytes, off: u64) -> u64 {
+    (bytes.byte(off).to_u64() << 56u64)
+        | (bytes.byte(off + 1u64).to_u64() << 48u64)
+        | (bytes.byte(off + 2u64).to_u64() << 40u64)
+        | (bytes.byte(off + 3u64).to_u64() << 32u64)
+        | (bytes.byte(off + 4u64).to_u64() << 24u64)
+        | (bytes.byte(off + 5u64).to_u64() << 16u64)
+        | (bytes.byte(off + 6u64).to_u64() << 8u64)
+        | bytes.byte(off + 7u64).to_u64()
+}
+
+priv fn read_ascii_slice(bytes: std.bytes.Bytes, off: u64, len: u64) -> Result<str, WakeError> {
+    let buf = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        let b = bytes.byte(off + i)
+        if b > 127u8 {
+            return .Err(WakeError.new(.InvalidTag, "non-ASCII byte in wire identifier"))
+        }
+        buf.push_byte(b)
+    }
+    try {
+        .Ok(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(WakeError.new(.InvalidTag, "invalid UTF-8 in wire identifier"))
+    }
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, b: bool) {
+    if b {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn push_opt_u64(mut out: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(n) => out.push_u64(n),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(b >> 4u8))
+            out.push_byte(hex_digit_lower(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
