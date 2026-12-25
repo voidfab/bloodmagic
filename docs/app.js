@@ -1503,6 +1503,20 @@ let screen = camera.project(point)`
     guarantees: "caps: [] · 0 WASM imports · 18 exports · 1.74 ms Metal",
     code: `// web_vision_cv — zero-import Canny/Harris + Morph/EDT + RANSAC/Warp + HDR/CIEDE2000
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "db_engine",
+    cmdId: 76,
+    name: "DB Engine Studio",
+    tag: "SQL-AST / SYSTEM-R-DP / MVCC-SSI / COLUMNAR-VEC",
+    primitive: "bm_sql_parse + bm_rel_plan + bm_mvcc_txn + bm_columnar_vec",
+    gpuMs: "0.59 ms",
+    wgslLines: "Pratt SQL+Checker + Bitmask DP Join Opt (89.8x-118kx) + SSI Write-Skew Abort + 0-Alloc Columnar Vec",
+    href: "./web_db_engine/",
+    tagline: "Studio #86: Full vectorized columnar SQL & transactional engine workbench — Pratt SQL parser/type-checker with idempotent roundtrip, System-R bitmask DP join optimizer & equi-depth histograms, true PostgreSQL-style MVCC/SSI catching Write Skew & Phantom anomalies, and zero-alloc 1024-row vectorized HashAgg/RadixJoin with 59x-264x RLE/Dict/Delta-BitPack codecs.",
+    guarantees: "caps: [] · 0 WASM imports · 18 exports · 23.8 KB · 0.59 ms Metal",
+    code: `// web_db_engine — zero-import SQL AST + System-R DP + MVCC/SSI + Vectorized Columnar
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Keep a selection of interactive instruments near the front.

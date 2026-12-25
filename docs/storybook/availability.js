@@ -176,7 +176,10 @@ const StudioAvailability = (() => {
     bm_bytecode_jit: ["web_compiler_ssa", 3, "4.5 KiB Fixed-Slab Metered TCO Bytecode VM"],
     bm_cv_morph: ["web_vision_cv", 1, "Otsu/Sauvola, Morphology, Union-Find CCL & Meijster EDT"],
     bm_cv_homography: ["web_vision_cv", 2, "Hartley-DLT RANSAC, Bicubic Warp & 2D Phase Correlation"],
-    bm_cv_color_hdr: ["web_vision_cv", 3, "5-Op HDR Tone Map, CLAHE, Bilateral & CIEDE2000"]
+    bm_cv_color_hdr: ["web_vision_cv", 3, "5-Op HDR Tone Map, CLAHE, Bilateral & CIEDE2000"],
+    bm_rel_plan: ["web_db_engine", 1, "System-R Bitmask DP Join Optimizer & Equi-Depth Histograms"],
+    bm_mvcc_txn: ["web_db_engine", 2, "MVCC Version Chains & SSI Write-Skew/Phantom Conflict Detector"],
+    bm_columnar_vec: ["web_db_engine", 3, "Zero-Alloc 1024-Row Vectorized Columnar Pipeline & RLE/Dict/Delta Codecs"]
   };
 
   // Only describe a platform requirement when the example really needs it.
