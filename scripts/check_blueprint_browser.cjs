@@ -156,6 +156,13 @@ async function run(browser){
   for(const xy of [[0,0],[10,0],[10,8],[0,8]])await mark(...xy);
   assert.ok(await p.isVisible("#draftTag"));assert.equal(await p.isVisible("#empty"),false);
   assert.equal((await state()).levels[0].edges,0);
+  await view("wire");
+  assert.equal((await state()).points,4);
+  assert.ok(await p.isVisible("#draftTag"));
+  await tool("trace");assert.equal((await state()).route,"split");
+  await view("plan");await view("split");
+  assert.equal((await state()).points,4);
+  assert.equal((await state()).levels[0].edges,0);
   await click("#closePath");assert.equal(await p.isVisible("#draftTag"),false);
   const traced=await state();assert.equal(traced.selected,0);assert.equal(traced.levels[0].edges,12);
   const a=await screen(10,8),q=await screen(14,11);
@@ -179,7 +186,7 @@ async function run(browser){
 
   await open(1);assert.equal((await state()).route,"plan");
   await checkWidths();await view("split");await checkWidths();
-  await p.setViewportSize({width:393,height:820});
+  await p.setViewportSize({width:393,height:820});await delay();
   await p.touchscreen.tap(...await screen(6,0));await delay();
   assert.ok((await state()).selected>=0);
   await trigger("quickLevel",2);assert.equal((await state()).active,2);

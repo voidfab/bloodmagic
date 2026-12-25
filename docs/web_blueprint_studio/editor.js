@@ -51,12 +51,12 @@ export class Editor{
     const {all,$,press,set,show,scene,opts,profile}=this.ui;
     const n=this.draft.length,t=this.tool;
     const tracing=t==="trace";
-    for(const b of all("[data-tool]"))press(b,b.dataset.tool===t);
+    for(const b of all("button[data-tool]"))press(b,b.dataset.tool===t);
     $("plan").toggleAttribute("data-draw",t!=="select");
     show("traceActions",tracing&&n>0);
     show("cancel",t!=="select");
     show("quickRole",tracing);
-    document.body.dataset.tool=t;
+    document.body.dataset.drawingTool=t;
     show("counts",t==="select");
     $("finish").disabled=n<(profile==="post"?1:2);
     $("closePath").disabled=n<3||profile==="post";

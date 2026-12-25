@@ -213,7 +213,10 @@ function switchView(next){
   if(!views.includes(next))return false;
   view=next;
   if(view==="plan")interrupt();
-  if(view==="wire"&&editor.tool!=="select")editor.reset();
+  // A view change must not cancel a trace, measurement or registration pick.
+  editor.preview=null;
+  set("pointer","");
+  if(view==="wire"&&!editor.draft.length&&editor.tool!=="select")editor.reset();
   document.querySelector(".panes").dataset.view=view;
   for(const b of all("[data-view]:is(button)"))press(b,b.dataset.view===view);
   for(const b of all("[data-single]")){
@@ -228,6 +231,7 @@ function select(id){
 }
 function drawTool(tool){
   if(tool!=="select"&&view==="wire")switchView("split");
+  if(tool===editor.tool&&editor.draft.length)return;
   editor.startTool(tool);
   selection();redraw();
 }
@@ -241,7 +245,7 @@ function configure(){
   for(const b of all("[data-icon]"))b.prepend(icon(b.dataset.icon));
   for(const b of all("button[data-view]"))b.onclick=()=>switchView(b.dataset.view);
   for(const b of all("button[data-single]"))b.onclick=()=>switchView(view==="split"?b.dataset.single:"split");
-  for(const b of all("[data-tool]"))b.onclick=()=>drawTool(b.dataset.tool);
+  for(const b of all("button[data-tool]"))b.onclick=()=>drawTool(b.dataset.tool);
   for(const z of all(".zoom")){
     const v=z.dataset.for==="plan"?plan:wire;
     for(const [id,iconName,label,f] of [["in","add","Zoom in",1.3],["out","minus","Zoom out",1/1.3],["home","fit","Fit view",0]]){
