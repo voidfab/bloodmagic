@@ -783,6 +783,18 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
     path(orb, accent2, 1.6);
     rect(299, 82, 8, 8, accent);
     label("RK45 · KEPLER · STIFF", 224, 154, muted, 9);
+  } else if (id === "reach_mesh") {
+    pane(6, 8, 198, 76, "REACH CORE / 4001..4009");
+    for (const [i,[w,ink]] of [[152,ok],[118,accent],[138,accent2]].entries()) rect(16, 36+i*12, w, 7, ink);
+    label("13 ALPN · DOOR · REDACTED", 16, 74, muted, 9);
+    pane(6, 92, 198, 74, "CONFORMANCE / FAULT");
+    for (let i=0; i<16; i++) rect(16+i*11, 118, 8, 22, (i>=7&&i<=10) ? "#ff4d4d" : (i%4===0 ? accent2 : ok));
+    label("7/7 PASS · OUTAGE SIM", 16, 154, muted, 9);
+    pane(212, 8, 182, 158, "CONNECTRACE / MEDIA");
+    for (const [i,[x1,w,ink]] of [[226,48,"#ff4d4d"],[246,72,ok],[266,34,accent2],[286,24,muted]].entries()) {
+      rect(x1, 36+i*24, w, 12, ink);
+    }
+    label("VERIFIED · AES67 · RTP", 224, 154, muted, 9);
   } else if (id === "cad_nurbs") {
     grid();
     const project = (u,v) => {

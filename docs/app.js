@@ -1147,6 +1147,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.89 ms Metal",
     code: `// web_sci_compute — zero-import Stats + LinAlg + Opt + ODE
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "reach_mesh",
+    cmdId: 51,
+    name: "Reach Mesh Studio",
+    tag: "REACH / KIT / MEDIA / RACE",
+    primitive: "bm_reach_core + bm_reach_kit + bm_reach_media + bm_reach_client",
+    gpuMs: "0.66 ms",
+    wgslLines: "13-ALPN AcceptGate + Conformance Kit + AES67 Media + ConnectRace",
+    href: "./web_reach_mesh/",
+    tagline: "Carrier-neutral Reach wire contract (13 ALPNs, fail-closed AcceptGate 4001..4009, stand-alone Door, framing-only), conformance fault kit, AES67/video RTP & ConnectRace.",
+    guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.66 ms Metal",
+    code: `// web_reach_mesh — zero-import Reach Core + Kit + Media + Client
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

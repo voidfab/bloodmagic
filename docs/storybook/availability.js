@@ -104,7 +104,10 @@ const StudioAvailability = (() => {
     bm_color_profile: ["web_vision_doc", 3, "Color science"],
     bm_linalg_dense: ["web_sci_compute", 1, "Dense linear algebra"],
     bm_opt_solver: ["web_sci_compute", 2, "Optimization & LP"],
-    bm_ode_sim: ["web_sci_compute", 3, "ODE & symplectic"]
+    bm_ode_sim: ["web_sci_compute", 3, "ODE & symplectic"],
+    bm_reach_kit: ["web_reach_mesh", 1, "Conformance kit"],
+    bm_reach_media: ["web_reach_mesh", 2, "Reach media"],
+    bm_reach_client: ["web_reach_mesh", 3, "Client race"]
   };
 
   // Only describe a platform requirement when the example really needs it.

@@ -115,6 +115,7 @@
     { slug: "web_policy_mesh", title: "Policy Mesh Studio", pkg: "bm_policy_eval", desc: "Explicit-deny RBAC/ABAC w/ CIDR, wire-only JWS claims audit (redacted), 4 rate limiters + Vegas AIMD & circuit-breaker mesh." },
     { slug: "web_prism_canvas", title: "Prism Canvas", pkg: "bm_studio", desc: "Spatial workspace with shared headers, tabs and a live inspector." },
     { slug: "web_probe_graph", title: "Probe & Graph Studio", pkg: "bm_gi_probes", desc: "L2 SH9 GI probes, Barnes-Hut/DAG graph, scoped hotkey router & TLV/CRC32C inspector." },
+    { slug: "web_reach_mesh", title: "Reach Mesh Studio", pkg: "bm_reach_core", desc: "Carrier-neutral Reach wire contract (13 ALPNs, AcceptGate 4001..4009, stand-alone Door), conformance kit, AES67/video media & ConnectRace." },
     { slug: "web_rf_bus", title: "RF & Bus Studio", pkg: "bm_rf_dsp", desc: "Welch PSD/NCO IQ DSP, RS(255,223)/SECDED/Viterbi FEC, framing-only BLE 5.x GATT & CAN-FD/DBC/ISO-TP telemetry." },
     { slug: "web_robotics_slam", title: "Robotics SLAM Studio", pkg: "bm_pid_mpc", desc: "Anti-windup PID/Kalman/MPC-lite, inflated A*/Dijkstra/Theta* LOS planner, 6-DOF DH DLS-IK & 2D ICP/pose-graph SLAM." },
     { slug: "web_sci_compute", title: "Sci Compute Studio", pkg: "bm_stats_prob", desc: "Stats/probability & OLS/bootstrap, dense LU/Cholesky/QR/Eig/SVD, BFGS/Nelder-Mead/Simplex LP & RK45/Velocity-Verlet/stiff ODEs." },
