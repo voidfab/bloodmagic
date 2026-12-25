@@ -1,0 +1,1219 @@
+// SPDX-License-Identifier: MIT
+namespace bm_glyphfit_core
+
+/// Maximum permitted destination surface column count.
+pub const MAX_SURFACE_COLS: u64 = 1024u64
+/// Maximum permitted destination surface row count.
+pub const MAX_SURFACE_ROWS: u64 = 512u64
+/// Maximum permitted entries in a compiled charset.
+pub const MAX_CHARSET_LEN: u64 = 65536u64
+/// Unicode codepoint for SPACE `' '`.
+pub const CP_SPACE: u32 = 0x0020u32
+
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const EDGE_VARIANCE_THRESHOLD: f32 = 0.01f32
+priv const MSE_EPS: f32 = 1.0e-5f32
+priv const EXACT_MSE_TOL: f32 = 1.0e-6f32
+priv const GLYPH_CELL_BYTES: u64 = 12u64
+
+/// Errors returned by `bm_glyphfit_core` validation and rendering APIs.
+@derive(Copy, Eq, Show)
+pub enum GlyphFitError {
+    InvalidDimensions,
+    DimensionsTooLarge,
+    EmptyCharset,
+    CharsetTooLarge,
+    InvalidCodepoint,
+    NonFiniteComponent,
+    ComponentOutOfRange,
+    InvalidParameter,
+    BufferLengthMismatch,
+    EmptyRamp,
+    IndexOutOfBounds,
+}
+
+/// Returns a stable lowercase snake_case label for `err`.
+pub fn GlyphFitError.label(err: GlyphFitError) -> str {
+    match err {
+        .InvalidDimensions => "invalid_dimensions",
+        .DimensionsTooLarge => "dimensions_too_large",
+        .EmptyCharset => "empty_charset",
+        .CharsetTooLarge => "charset_too_large",
+        .InvalidCodepoint => "invalid_codepoint",
+        .NonFiniteComponent => "non_finite_component",
+        .ComponentOutOfRange => "component_out_of_range",
+        .InvalidParameter => "invalid_parameter",
+        .BufferLengthMismatch => "buffer_length_mismatch",
+        .EmptyRamp => "empty_ramp",
+        .IndexOutOfBounds => "index_out_of_bounds",
+    }
+}
+
+priv fn clamp01_f32(x: f32) -> f32 {
+    if !std.f32.is_finite(x) || x <= 0.0f32 {
+        0.0f32
+    } else if x >= 1.0f32 {
+        1.0f32
+    } else {
+        x
+    }
+}
+
+priv fn is_valid_scalar(cp: u32) -> bool {
+    cp <= 0x10FFFFu32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32)
+}
+
+priv fn is_unit_f32(x: f32) -> bool {
+    std.f32.is_finite(x) && x >= 0.0f32 && x <= 1.0f32
+}
+
+// ============================================================================
+// 1. 6D ShapeVector (2 cols x 3 rows: [tl, tr, ml, mr, bl, br])
+// ============================================================================
+
+/// 6-dimensional ink-coverage vector over a 2x3 terminal cell grid `[tl, tr, ml, mr, bl, br]`.
+@derive(Copy)
+pub struct ShapeVector {
+    pub v0: f32,
+    pub v1: f32,
+    pub v2: f32,
+    pub v3: f32,
+    pub v4: f32,
+    pub v5: f32,
+}
+
+/// Constructs a `ShapeVector` from 6 sub-region coverage values `[tl, tr, ml, mr, bl, br]`.
+pub fn ShapeVector.new(v0: f32, v1: f32, v2: f32, v3: f32, v4: f32, v5: f32) -> ShapeVector {
+    ShapeVector { v0: v0, v1: v1, v2: v2, v3: v3, v4: v4, v5: v5 }
+}
+
+/// Returns the all-zero `ShapeVector`.
+pub fn ShapeVector.zero() -> ShapeVector {
+    ShapeVector { v0: 0.0f32, v1: 0.0f32, v2: 0.0f32, v3: 0.0f32, v4: 0.0f32, v5: 0.0f32 }
+}
+
+/// Returns a uniform `ShapeVector` with all 6 sub-regions set to `v`.
+pub fn ShapeVector.uniform(v: f32) -> ShapeVector {
+    ShapeVector { v0: v, v1: v, v2: v, v3: v, v4: v, v5: v }
+}
+
+/// Returns true iff all 6 components are finite IEEE-754 floats.
+pub fn ShapeVector.is_finite(sv: ShapeVector) -> bool {
+    std.f32.is_finite(sv.v0) && std.f32.is_finite(sv.v1)
+        && std.f32.is_finite(sv.v2) && std.f32.is_finite(sv.v3)
+        && std.f32.is_finite(sv.v4) && std.f32.is_finite(sv.v5)
+}
+
+/// Returns true iff all 6 components are finite and within `[0.0, 1.0]`.
+pub fn ShapeVector.is_unit_range(sv: ShapeVector) -> bool {
+    is_unit_f32(sv.v0) && is_unit_f32(sv.v1)
+        && is_unit_f32(sv.v2) && is_unit_f32(sv.v3)
+        && is_unit_f32(sv.v4) && is_unit_f32(sv.v5)
+}
+
+/// Sanitizes non-finite components to `0.0` and clamps all 6 components to `[0.0, 1.0]`.
+pub fn sv_clamp01(sv: ShapeVector) -> ShapeVector {
+    ShapeVector {
+        v0: clamp01_f32(sv.v0),
+        v1: clamp01_f32(sv.v1),
+        v2: clamp01_f32(sv.v2),
+        v3: clamp01_f32(sv.v3),
+        v4: clamp01_f32(sv.v4),
+        v5: clamp01_f32(sv.v5),
+    }
+}
+
+/// Method alias for `bm_glyphfit_core.sv_clamp01(sv)`.
+pub fn ShapeVector.clamp01(sv: ShapeVector) -> ShapeVector {
+    bm_glyphfit_core.sv_clamp01(sv)
+}
+
+/// Unrolled R^6 squared Euclidean distance between `a` and `b` (no `sqrt` on hot path).
+pub fn sv_distance_sq(a: ShapeVector, b: ShapeVector) -> f32 {
+    let d0 = a.v0 - b.v0
+    let d1 = a.v1 - b.v1
+    let d2 = a.v2 - b.v2
+    let d3 = a.v3 - b.v3
+    let d4 = a.v4 - b.v4
+    let d5 = a.v5 - b.v5
+    d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5
+}
+
+/// Method alias for `bm_glyphfit_core.sv_distance_sq(a, b)`.
+pub fn ShapeVector.distance_sq(a: ShapeVector, b: ShapeVector) -> f32 {
+    bm_glyphfit_core.sv_distance_sq(a, b)
+}
+
+/// Arithmetic mean across all 6 sub-regions of `sv`.
+pub fn sv_mean(sv: ShapeVector) -> f32 {
+    (sv.v0 + sv.v1 + sv.v2 + sv.v3 + sv.v4 + sv.v5) / 6.0f32
+}
+
+/// Method alias for `bm_glyphfit_core.sv_mean(sv)`.
+pub fn ShapeVector.mean(sv: ShapeVector) -> f32 {
+    bm_glyphfit_core.sv_mean(sv)
+}
+
+/// Population variance across all 6 sub-regions of `sv`.
+pub fn sv_variance(sv: ShapeVector) -> f32 {
+    let m = bm_glyphfit_core.sv_mean(sv)
+    let d0 = sv.v0 - m
+    let d1 = sv.v1 - m
+    let d2 = sv.v2 - m
+    let d3 = sv.v3 - m
+    let d4 = sv.v4 - m
+    let d5 = sv.v5 - m
+    (d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5) / 6.0f32
+}
+
+/// Method alias for `bm_glyphfit_core.sv_variance(sv)`.
+pub fn ShapeVector.variance(sv: ShapeVector) -> f32 {
+    bm_glyphfit_core.sv_variance(sv)
+}
+
+/// Local directional contrast enhancement around the cell mean.
+/// Preserves flat uniform cells (`sv_variance == 0`) and acts as identity for `strength <= 0.0`.
+pub fn sv_contrast_enhance(sv: ShapeVector, strength: f32) -> ShapeVector {
+    let c = bm_glyphfit_core.sv_clamp01(sv)
+    if !std.f32.is_finite(strength) || strength <= 0.0f32 {
+        return c
+    }
+    let m = bm_glyphfit_core.sv_mean(c)
+    let scale = 1.0f32 + strength
+    ShapeVector {
+        v0: clamp01_f32(m + (c.v0 - m) * scale),
+        v1: clamp01_f32(m + (c.v1 - m) * scale),
+        v2: clamp01_f32(m + (c.v2 - m) * scale),
+        v3: clamp01_f32(m + (c.v3 - m) * scale),
+        v4: clamp01_f32(m + (c.v4 - m) * scale),
+        v5: clamp01_f32(m + (c.v5 - m) * scale),
+    }
+}
+
+/// Method alias for `bm_glyphfit_core.sv_contrast_enhance(sv, strength)`.
+pub fn ShapeVector.contrast_enhance(sv: ShapeVector, strength: f32) -> ShapeVector {
+    bm_glyphfit_core.sv_contrast_enhance(sv, strength)
+}
+
+priv fn apply_gamma_scalar(c: f32, gamma: f32) -> f32 {
+    if c <= 0.0f32 {
+        0.0f32
+    } else if c >= 1.0f32 {
+        1.0f32
+    } else {
+        clamp01_f32(std.f32.pow(c, gamma))
+    }
+}
+
+/// Applies power-law gamma response (`v^gamma`) to each clamped sub-region component.
+/// Uses an identity fast-path for `gamma == 1.0` and clamps invalid/non-positive gamma safely.
+pub fn sv_apply_gamma(sv: ShapeVector, gamma: f32) -> ShapeVector {
+    let c = bm_glyphfit_core.sv_clamp01(sv)
+    if !std.f32.is_finite(gamma) || gamma <= 0.0f32 || gamma == 1.0f32 {
+        return c
+    }
+    ShapeVector {
+        v0: apply_gamma_scalar(c.v0, gamma),
+        v1: apply_gamma_scalar(c.v1, gamma),
+        v2: apply_gamma_scalar(c.v2, gamma),
+        v3: apply_gamma_scalar(c.v3, gamma),
+        v4: apply_gamma_scalar(c.v4, gamma),
+        v5: apply_gamma_scalar(c.v5, gamma),
+    }
+}
+
+/// Method alias for `bm_glyphfit_core.sv_apply_gamma(sv, gamma)`.
+pub fn ShapeVector.apply_gamma(sv: ShapeVector, gamma: f32) -> ShapeVector {
+    bm_glyphfit_core.sv_apply_gamma(sv, gamma)
+}
+
+// ============================================================================
+// 2. Exact Area-Overlap Sub-Region Sampler
+// ============================================================================
+
+/// Computes exact fractional area-overlap coverage across the 2x3 sub-regions of cell `(dest_col, dest_row)`
+/// inside a `dest_w x dest_h` grid over a `src_w x src_h` intensity field.
+/// Handles arbitrary integer and non-integer aspect ratios; treats non-finite source pixels as `0.0`.
+pub fn sample_shape_vector(
+    intensities: Vec<f32>,
+    src_w: u64,
+    src_h: u64,
+    dest_col: u64,
+    dest_row: u64,
+    dest_w: u64,
+    dest_h: u64,
+) -> ShapeVector {
+    if src_w == 0u64 || src_h == 0u64 || dest_w == 0u64 || dest_h == 0u64 {
+        return ShapeVector.zero()
+    }
+    if dest_col >= dest_w || dest_row >= dest_h {
+        return ShapeVector.zero()
+    }
+    let expected = src_w * src_h
+    if intensities.len() < expected {
+        return ShapeVector.zero()
+    }
+
+    let sw_f = src_w.to_f64()
+    let sh_f = src_h.to_f64()
+    let dw_f = dest_w.to_f64()
+    let dh_f = dest_h.to_f64()
+
+    let px_left = dest_col.to_f64() * sw_f / dw_f
+    let px_right = (dest_col + 1u64).to_f64() * sw_f / dw_f
+    let px_mid = 0.5f64 * (px_left + px_right)
+
+    let py_top = dest_row.to_f64() * sh_f / dh_f
+    let py_bottom = (dest_row + 1u64).to_f64() * sh_f / dh_f
+    let cell_h = py_bottom - py_top
+    let py_b1 = py_top + cell_h / 3.0f64
+    let py_b2 = py_top + (2.0f64 * cell_h) / 3.0f64
+
+    let ix_start_f = std.f64.floor(px_left)
+    let ix_start = if ix_start_f <= 0.0f64 {
+        0u64
+    } else {
+        let idx = ix_start_f.to_u64()
+        if idx >= src_w { src_w - 1u64 } else { idx }
+    }
+    let ix_end_f = std.f64.ceil(px_right)
+    let ix_end_raw = if ix_end_f <= 0.0f64 { 0u64 } else { ix_end_f.to_u64() }
+    let ix_end = if ix_end_raw > src_w {
+        src_w
+    } else if ix_end_raw <= ix_start {
+        if ix_start + 1u64 <= src_w { ix_start + 1u64 } else { src_w }
+    } else {
+        ix_end_raw
+    }
+
+    let iy_start_f = std.f64.floor(py_top)
+    let iy_start = if iy_start_f <= 0.0f64 {
+        0u64
+    } else {
+        let idx = iy_start_f.to_u64()
+        if idx >= src_h { src_h - 1u64 } else { idx }
+    }
+    let iy_end_f = std.f64.ceil(py_bottom)
+    let iy_end_raw = if iy_end_f <= 0.0f64 { 0u64 } else { iy_end_f.to_u64() }
+    let iy_end = if iy_end_raw > src_h {
+        src_h
+    } else if iy_end_raw <= iy_start {
+        if iy_start + 1u64 <= src_h { iy_start + 1u64 } else { src_h }
+    } else {
+        iy_end_raw
+    }
+
+    let s0 = 0.0f64
+    let s1 = 0.0f64
+    let s2 = 0.0f64
+    let s3 = 0.0f64
+    let s4 = 0.0f64
+    let s5 = 0.0f64
+    let w0 = 0.0f64
+    let w1 = 0.0f64
+    let w2 = 0.0f64
+    let w3 = 0.0f64
+    let w4 = 0.0f64
+    let w5 = 0.0f64
+
+    for iy in iy_start..iy_end {
+        let y0 = iy.to_f64()
+        let y1 = y0 + 1.0f64
+        let wy0 = std.f64.max(0.0f64, std.f64.min(y1, py_b1) - std.f64.max(y0, py_top))
+        let wy1 = std.f64.max(0.0f64, std.f64.min(y1, py_b2) - std.f64.max(y0, py_b1))
+        let wy2 = std.f64.max(0.0f64, std.f64.min(y1, py_bottom) - std.f64.max(y0, py_b2))
+        if wy0 + wy1 + wy2 <= 0.0f64 {
+            continue
+        }
+        let row_off = iy * src_w
+        for ix in ix_start..ix_end {
+            let x0 = ix.to_f64()
+            let x1 = x0 + 1.0f64
+            let wx0 = std.f64.max(0.0f64, std.f64.min(x1, px_mid) - std.f64.max(x0, px_left))
+            let wx1 = std.f64.max(0.0f64, std.f64.min(x1, px_right) - std.f64.max(x0, px_mid))
+            if wx0 + wx1 <= 0.0f64 {
+                continue
+            }
+            let raw = intensities[row_off + ix]
+            let val = clamp01_f32(raw).to_f64()
+
+            let a0 = wx0 * wy0
+            let a1 = wx1 * wy0
+            let a2 = wx0 * wy1
+            let a3 = wx1 * wy1
+            let a4 = wx0 * wy2
+            let a5 = wx1 * wy2
+
+            s0 += val * a0
+            w0 += a0
+            s1 += val * a1
+            w1 += a1
+            s2 += val * a2
+            w2 += a2
+            s3 += val * a3
+            w3 += a3
+            s4 += val * a4
+            w4 += a4
+            s5 += val * a5
+            w5 += a5
+        }
+    }
+
+    ShapeVector {
+        v0: if w0 > 0.0f64 { clamp01_f32((s0 / w0).to_f32()) } else { 0.0f32 },
+        v1: if w1 > 0.0f64 { clamp01_f32((s1 / w1).to_f32()) } else { 0.0f32 },
+        v2: if w2 > 0.0f64 { clamp01_f32((s2 / w2).to_f32()) } else { 0.0f32 },
+        v3: if w3 > 0.0f64 { clamp01_f32((s3 / w3).to_f32()) } else { 0.0f32 },
+        v4: if w4 > 0.0f64 { clamp01_f32((s4 / w4).to_f32()) } else { 0.0f32 },
+        v5: if w5 > 0.0f64 { clamp01_f32((s5 / w5).to_f32()) } else { 0.0f32 },
+    }
+}
+
+// ============================================================================
+// 3. Cache-Friendly Flat SoA CompiledCharset & R^6 Nearest-Neighbor Matching
+// ============================================================================
+
+/// Single character entry pairing a Unicode scalar with its 6D `ShapeVector`.
+@derive(Copy)
+pub struct CharsetEntry {
+    pub codepoint: u32,
+    pub sv: ShapeVector,
+}
+
+/// Constructs a `CharsetEntry`.
+pub fn CharsetEntry.new(codepoint: u32, sv: ShapeVector) -> CharsetEntry {
+    CharsetEntry { codepoint: codepoint, sv: sv }
+}
+
+/// Validated flat Structure-of-Arrays charset table for cache-friendly R^6 nearest-neighbor lookup.
+pub struct CompiledCharset {
+    pub codepoints: Vec<u32>,
+    pub vectors: Vec<f32>,
+    pub len: u64,
+}
+
+/// Result of a nearest-neighbor glyph match in `CompiledCharset`.
+@derive(Copy)
+pub struct MatchResult {
+    pub idx: u64,
+    pub codepoint: u32,
+    pub dist_sq: f32,
+}
+
+/// Compiles and validates `entries` into a flat SoA `CompiledCharset`.
+/// Fails closed if empty, over `MAX_CHARSET_LEN`, containing invalid Unicode scalars, or non-finite/out-of-range components.
+pub fn compile_charset(entries: Vec<CharsetEntry>) -> Result<CompiledCharset, GlyphFitError> {
+    let n = entries.len()
+    if n == 0u64 {
+        return .Err(.EmptyCharset)
+    }
+    if n > MAX_CHARSET_LEN {
+        return .Err(.CharsetTooLarge)
+    }
+
+    let cps: Vec<u32> = Vec.with_capacity<u32>(n)
+    let vecs: Vec<f32> = Vec.with_capacity<f32>(n * 6u64)
+
+    for i in 0u64..n {
+        let e = entries[i]
+        if !is_valid_scalar(e.codepoint) {
+            return .Err(.InvalidCodepoint)
+        }
+        if !ShapeVector.is_finite(e.sv) {
+            return .Err(.NonFiniteComponent)
+        }
+        if !ShapeVector.is_unit_range(e.sv) {
+            return .Err(.ComponentOutOfRange)
+        }
+        cps.push(e.codepoint)
+        vecs.push(e.sv.v0)
+        vecs.push(e.sv.v1)
+        vecs.push(e.sv.v2)
+        vecs.push(e.sv.v3)
+        vecs.push(e.sv.v4)
+        vecs.push(e.sv.v5)
+    }
+
+    .Ok(CompiledCharset {
+        codepoints: cps,
+        vectors: vecs,
+        len: n,
+    })
+}
+
+/// Method alias for `bm_glyphfit_core.compile_charset(entries)`.
+pub fn CompiledCharset.compile(entries: Vec<CharsetEntry>) -> Result<CompiledCharset, GlyphFitError> {
+    bm_glyphfit_core.compile_charset(entries)
+}
+
+/// Returns the `ShapeVector` at index `idx` in `compiled`, or `.None` if out of bounds.
+pub fn CompiledCharset.shape_at(compiled: CompiledCharset, idx: u64) -> Option<ShapeVector> {
+    if idx >= compiled.len {
+        return .None
+    }
+    let base = idx * 6u64
+    .Some(ShapeVector {
+        v0: compiled.vectors[base],
+        v1: compiled.vectors[base + 1u64],
+        v2: compiled.vectors[base + 2u64],
+        v3: compiled.vectors[base + 3u64],
+        v4: compiled.vectors[base + 4u64],
+        v5: compiled.vectors[base + 5u64],
+    })
+}
+
+/// Returns the Unicode codepoint at index `idx` in `compiled`, or `.None` if out of bounds.
+pub fn CompiledCharset.codepoint_at(compiled: CompiledCharset, idx: u64) -> Option<u32> {
+    if idx >= compiled.len {
+        return .None
+    }
+    .Some(compiled.codepoints[idx])
+}
+
+/// Returns the heap slab footprint in bytes of `compiled`'s flat SoA tables.
+pub fn CompiledCharset.footprint_bytes(compiled: CompiledCharset) -> u64 {
+    compiled.codepoints.cap() * 4u64 + compiled.vectors.cap() * 4u64
+}
+
+/// Finds the nearest-neighbor glyph in `compiled` for `query` using unrolled R^6 squared Euclidean distance.
+/// Exits immediately on an exact match (`dist_sq == 0.0`). Zero heap allocations.
+pub fn find_best_char_dist(query: ShapeVector, compiled: CompiledCharset) -> MatchResult {
+    let n = compiled.len
+    if n == 0u64 {
+        return MatchResult { idx: 0u64, codepoint: CP_SPACE, dist_sq: 0.0f32 }
+    }
+    let q0 = clamp01_f32(query.v0)
+    let q1 = clamp01_f32(query.v1)
+    let q2 = clamp01_f32(query.v2)
+    let q3 = clamp01_f32(query.v3)
+    let q4 = clamp01_f32(query.v4)
+    let q5 = clamp01_f32(query.v5)
+
+    let best_idx = 0u64
+    let best_dist = 1.0e30f32
+    let base = 0u64
+    for i in 0u64..n {
+        let d0 = q0 - compiled.vectors[base]
+        let d1 = q1 - compiled.vectors[base + 1u64]
+        let d2 = q2 - compiled.vectors[base + 2u64]
+        let d3 = q3 - compiled.vectors[base + 3u64]
+        let d4 = q4 - compiled.vectors[base + 4u64]
+        let d5 = q5 - compiled.vectors[base + 5u64]
+        let d = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5
+        if d < best_dist {
+            best_dist = d
+            best_idx = i
+            if d == 0.0f32 {
+                break
+            }
+        }
+        base += 6u64
+    }
+    MatchResult {
+        idx: best_idx,
+        codepoint: compiled.codepoints[best_idx],
+        dist_sq: best_dist,
+    }
+}
+
+/// Finds the index of the nearest-neighbor glyph in `compiled` for `query` (unrolled R^6 scan with exact-match early exit).
+pub fn find_best_char_in(query: ShapeVector, compiled: CompiledCharset) -> u64 {
+    bm_glyphfit_core.find_best_char_dist(query, compiled).idx
+}
+
+/// Method alias for `bm_glyphfit_core.find_best_char_in(query, compiled)`.
+pub fn CompiledCharset.find_best_char_in(compiled: CompiledCharset, query: ShapeVector) -> u64 {
+    bm_glyphfit_core.find_best_char_in(query, compiled)
+}
+
+/// Method alias for `bm_glyphfit_core.find_best_char_dist(query, compiled)`.
+pub fn CompiledCharset.find_best_char_dist(compiled: CompiledCharset, query: ShapeVector) -> MatchResult {
+    bm_glyphfit_core.find_best_char_dist(query, compiled)
+}
+
+priv fn push_entry(mut entries: Vec<CharsetEntry>, cp: u32, v0: f32, v1: f32, v2: f32, v3: f32, v4: f32, v5: f32) {
+    entries.push(CharsetEntry {
+        codepoint: cp,
+        sv: ShapeVector { v0: v0, v1: v1, v2: v2, v3: v3, v4: v4, v5: v5 },
+    })
+}
+
+/// Returns a calibrated pure-ASCII directional charset (space, punctuation, slashes, bars, crosses, dense fills).
+pub fn CompiledCharset.ascii_directional() -> CompiledCharset {
+    let entries: Vec<CharsetEntry> = Vec.with_capacity<CharsetEntry>(28u64)
+    push_entry(mut entries, 0x0020u32, 0.00f32, 0.00f32, 0.00f32, 0.00f32, 0.00f32, 0.00f32) // ' '
+    push_entry(mut entries, 0x002Eu32, 0.00f32, 0.00f32, 0.00f32, 0.00f32, 0.25f32, 0.25f32) // '.'
+    push_entry(mut entries, 0x0027u32, 0.30f32, 0.30f32, 0.00f32, 0.00f32, 0.00f32, 0.00f32) // '\''
+    push_entry(mut entries, 0x0060u32, 0.45f32, 0.05f32, 0.00f32, 0.00f32, 0.00f32, 0.00f32) // '`'
+    push_entry(mut entries, 0x002Cu32, 0.00f32, 0.00f32, 0.00f32, 0.00f32, 0.45f32, 0.15f32) // ','
+    push_entry(mut entries, 0x005Fu32, 0.00f32, 0.00f32, 0.00f32, 0.00f32, 0.90f32, 0.90f32) // '_'
+    push_entry(mut entries, 0x002Du32, 0.00f32, 0.00f32, 0.70f32, 0.70f32, 0.00f32, 0.00f32) // '-'
+    push_entry(mut entries, 0x005Eu32, 0.85f32, 0.85f32, 0.10f32, 0.10f32, 0.00f32, 0.00f32) // '^'
+    push_entry(mut entries, 0x003Du32, 0.10f32, 0.10f32, 0.80f32, 0.80f32, 0.55f32, 0.55f32) // '='
+    push_entry(mut entries, 0x002Fu32, 0.05f32, 0.95f32, 0.45f32, 0.55f32, 0.95f32, 0.05f32) // '/'
+    push_entry(mut entries, 0x005Cu32, 0.95f32, 0.05f32, 0.55f32, 0.45f32, 0.05f32, 0.95f32) // '\\'
+    push_entry(mut entries, 0x007Cu32, 0.85f32, 0.15f32, 0.85f32, 0.15f32, 0.85f32, 0.15f32) // '|'
+    push_entry(mut entries, 0x0021u32, 0.15f32, 0.85f32, 0.15f32, 0.85f32, 0.15f32, 0.85f32) // '!'
+    push_entry(mut entries, 0x003Au32, 0.25f32, 0.25f32, 0.30f32, 0.30f32, 0.25f32, 0.25f32) // ':'
+    push_entry(mut entries, 0x002Bu32, 0.25f32, 0.25f32, 0.75f32, 0.75f32, 0.25f32, 0.25f32) // '+'
+    push_entry(mut entries, 0x003Cu32, 0.15f32, 0.75f32, 0.80f32, 0.20f32, 0.15f32, 0.75f32) // '<'
+    push_entry(mut entries, 0x003Eu32, 0.75f32, 0.15f32, 0.20f32, 0.80f32, 0.75f32, 0.15f32) // '>'
+    push_entry(mut entries, 0x004Cu32, 0.75f32, 0.05f32, 0.75f32, 0.05f32, 0.90f32, 0.85f32) // 'L'
+    push_entry(mut entries, 0x0037u32, 0.90f32, 0.90f32, 0.10f32, 0.70f32, 0.35f32, 0.30f32) // '7'
+    push_entry(mut entries, 0x0072u32, 0.85f32, 0.75f32, 0.75f32, 0.05f32, 0.75f32, 0.05f32) // 'r'
+    push_entry(mut entries, 0x004Au32, 0.05f32, 0.75f32, 0.05f32, 0.75f32, 0.85f32, 0.90f32) // 'J'
+    push_entry(mut entries, 0x0054u32, 0.90f32, 0.90f32, 0.45f32, 0.45f32, 0.45f32, 0.45f32) // 'T'
+    push_entry(mut entries, 0x002Au32, 0.55f32, 0.55f32, 0.60f32, 0.60f32, 0.15f32, 0.15f32) // '*'
+    push_entry(mut entries, 0x0078u32, 0.20f32, 0.20f32, 0.65f32, 0.65f32, 0.60f32, 0.60f32) // 'x'
+    push_entry(mut entries, 0x0058u32, 0.75f32, 0.75f32, 0.65f32, 0.65f32, 0.75f32, 0.75f32) // 'X'
+    push_entry(mut entries, 0x0025u32, 0.70f32, 0.55f32, 0.60f32, 0.60f32, 0.55f32, 0.70f32) // '%'
+    push_entry(mut entries, 0x0023u32, 0.80f32, 0.80f32, 0.85f32, 0.85f32, 0.80f32, 0.80f32) // '#'
+    push_entry(mut entries, 0x0040u32, 0.95f32, 0.95f32, 0.98f32, 0.98f32, 0.95f32, 0.95f32) // '@'
+    match bm_glyphfit_core.compile_charset(entries) {
+        .Ok(c) => c,
+        .Err(_) => CompiledCharset { codepoints: [], vectors: [], len: 0u64 },
+    }
+}
+
+/// Returns a calibrated ASCII + Unicode block/quadrant/diagonal charset for high-fidelity 6D glyph fitting.
+pub fn CompiledCharset.standard_ascii() -> CompiledCharset {
+    let entries: Vec<CharsetEntry> = Vec.with_capacity<CharsetEntry>(36u64)
+    push_entry(mut entries, 0x0020u32, 0.00f32, 0.00f32, 0.00f32, 0.00f32, 0.00f32, 0.00f32) // ' '
+    push_entry(mut entries, 0x002Eu32, 0.00f32, 0.00f32, 0.00f32, 0.00f32, 0.25f32, 0.25f32) // '.'
+    push_entry(mut entries, 0x0027u32, 0.30f32, 0.30f32, 0.00f32, 0.00f32, 0.00f32, 0.00f32) // '\''
+    push_entry(mut entries, 0x005Fu32, 0.00f32, 0.00f32, 0.00f32, 0.00f32, 0.95f32, 0.95f32) // '_'
+    push_entry(mut entries, 0x002Du32, 0.00f32, 0.00f32, 0.75f32, 0.75f32, 0.00f32, 0.00f32) // '-'
+    push_entry(mut entries, 0x005Eu32, 0.90f32, 0.90f32, 0.05f32, 0.05f32, 0.00f32, 0.00f32) // '^'
+    push_entry(mut entries, 0x003Du32, 0.05f32, 0.05f32, 0.75f32, 0.75f32, 0.65f32, 0.65f32) // '='
+    push_entry(mut entries, 0x002Fu32, 0.00f32, 0.95f32, 0.45f32, 0.55f32, 0.95f32, 0.00f32) // '/'
+    push_entry(mut entries, 0x005Cu32, 0.95f32, 0.00f32, 0.55f32, 0.45f32, 0.00f32, 0.95f32) // '\\'
+    push_entry(mut entries, 0x007Cu32, 0.85f32, 0.15f32, 0.85f32, 0.15f32, 0.85f32, 0.15f32) // '|'
+    push_entry(mut entries, 0x003Au32, 0.25f32, 0.25f32, 0.25f32, 0.25f32, 0.25f32, 0.25f32) // ':'
+    push_entry(mut entries, 0x002Bu32, 0.25f32, 0.25f32, 0.75f32, 0.75f32, 0.25f32, 0.25f32) // '+'
+    push_entry(mut entries, 0x002Au32, 0.55f32, 0.55f32, 0.55f32, 0.55f32, 0.15f32, 0.15f32) // '*'
+    push_entry(mut entries, 0x0023u32, 0.75f32, 0.75f32, 0.75f32, 0.75f32, 0.75f32, 0.75f32) // '#'
+    push_entry(mut entries, 0x0040u32, 0.90f32, 0.90f32, 0.90f32, 0.90f32, 0.90f32, 0.90f32) // '@'
+    push_entry(mut entries, 0x2591u32, 0.25f32, 0.25f32, 0.25f32, 0.25f32, 0.25f32, 0.25f32) // '░'
+    push_entry(mut entries, 0x2592u32, 0.50f32, 0.50f32, 0.50f32, 0.50f32, 0.50f32, 0.50f32) // '▒'
+    push_entry(mut entries, 0x2593u32, 0.75f32, 0.75f32, 0.75f32, 0.75f32, 0.75f32, 0.75f32) // '▓'
+    push_entry(mut entries, 0x2588u32, 1.00f32, 1.00f32, 1.00f32, 1.00f32, 1.00f32, 1.00f32) // '█'
+    push_entry(mut entries, 0x2580u32, 1.00f32, 1.00f32, 0.50f32, 0.50f32, 0.00f32, 0.00f32) // '▀'
+    push_entry(mut entries, 0x2584u32, 0.00f32, 0.00f32, 0.50f32, 0.50f32, 1.00f32, 1.00f32) // '▄'
+    push_entry(mut entries, 0x258Cu32, 1.00f32, 0.00f32, 1.00f32, 0.00f32, 1.00f32, 0.00f32) // '▌'
+    push_entry(mut entries, 0x2590u32, 0.00f32, 1.00f32, 0.00f32, 1.00f32, 0.00f32, 1.00f32) // '▐'
+    push_entry(mut entries, 0x2598u32, 1.00f32, 0.00f32, 0.50f32, 0.00f32, 0.00f32, 0.00f32) // '▘'
+    push_entry(mut entries, 0x259Du32, 0.00f32, 1.00f32, 0.00f32, 0.50f32, 0.00f32, 0.00f32) // '▝'
+    push_entry(mut entries, 0x2596u32, 0.00f32, 0.00f32, 0.50f32, 0.00f32, 1.00f32, 0.00f32) // '▖'
+    push_entry(mut entries, 0x2597u32, 0.00f32, 0.00f32, 0.00f32, 0.50f32, 0.00f32, 1.00f32) // '▗'
+    push_entry(mut entries, 0x259Au32, 1.00f32, 0.00f32, 0.50f32, 0.50f32, 0.00f32, 1.00f32) // '▚'
+    push_entry(mut entries, 0x259Eu32, 0.00f32, 1.00f32, 0.50f32, 0.50f32, 1.00f32, 0.00f32) // '▞'
+    push_entry(mut entries, 0x2599u32, 1.00f32, 0.00f32, 1.00f32, 0.50f32, 1.00f32, 1.00f32) // '▙'
+    push_entry(mut entries, 0x259Bu32, 1.00f32, 1.00f32, 1.00f32, 0.50f32, 1.00f32, 0.00f32) // '▛'
+    push_entry(mut entries, 0x259Cu32, 1.00f32, 1.00f32, 0.50f32, 1.00f32, 0.00f32, 1.00f32) // '▜'
+    push_entry(mut entries, 0x259Fu32, 0.00f32, 1.00f32, 0.50f32, 1.00f32, 1.00f32, 1.00f32) // '▟'
+    push_entry(mut entries, 0x2582u32, 0.00f32, 0.00f32, 0.00f32, 0.00f32, 0.75f32, 0.75f32) // '▂'
+    push_entry(mut entries, 0x2586u32, 0.25f32, 0.25f32, 1.00f32, 1.00f32, 1.00f32, 1.00f32) // '▆'
+    push_entry(mut entries, 0x2594u32, 0.75f32, 0.75f32, 0.00f32, 0.00f32, 0.00f32, 0.00f32) // '▔'
+    match bm_glyphfit_core.compile_charset(entries) {
+        .Ok(c) => c,
+        .Err(_) => CompiledCharset { codepoints: [], vectors: [], len: 0u64 },
+    }
+}
+
+/// Returns a canonical 10-level isotropic ASCII density ramp (`" .:-=+*#%@"`) for 1D baseline comparison.
+pub fn default_density_ramp() -> Vec<u32> {
+    [
+        0x0020u32, // ' '
+        0x002Eu32, // '.'
+        0x003Au32, // ':'
+        0x002Du32, // '-'
+        0x003Du32, // '='
+        0x002Bu32, // '+'
+        0x002Au32, // '*'
+        0x0023u32, // '#'
+        0x0025u32, // '%'
+        0x0040u32, // '@'
+    ]
+}
+
+// ============================================================================
+// 4. Fixed-Slab Zero-Alloc GlyphFitSurface & Fidelity Metrics
+// ============================================================================
+
+/// Single resolved terminal cell (12 bytes).
+@derive(Copy)
+pub struct GlyphCell {
+    pub codepoint: u32,
+    pub mean_intensity: f32,
+    pub dist_sq: f32,
+}
+
+/// Fixed-slab destination surface pre-allocating `dest_w * dest_h` cells once.
+pub struct GlyphFitSurface {
+    pub dest_w: u64,
+    pub dest_h: u64,
+    pub cells: Vec<GlyphCell>,
+    pub frames_rendered: u64,
+    pub last_exact_matches: u64,
+    pub last_total_dist_sq: f32,
+}
+
+/// Quantitative 6D reconstruction fidelity metrics comparing rendered cells against the 1D density lower bound.
+@derive(Copy)
+pub struct FidelityMetrics {
+    pub mean_sv_mse: f32,
+    pub edge_sv_mse: f32,
+    pub exact_match_pct: f32,
+    pub directional_gain_x: f32,
+    pub baseline_mean_sv_mse: f32,
+    pub baseline_edge_sv_mse: f32,
+    pub edge_cell_count: u64,
+    pub cell_count: u64,
+}
+
+/// Allocates a fixed-slab `GlyphFitSurface` of `dest_w x dest_h` cells once.
+pub fn GlyphFitSurface.new(dest_w: u64, dest_h: u64) -> Result<GlyphFitSurface, GlyphFitError> {
+    if dest_w == 0u64 || dest_h == 0u64 {
+        return .Err(.InvalidDimensions)
+    }
+    if dest_w > MAX_SURFACE_COLS || dest_h > MAX_SURFACE_ROWS {
+        return .Err(.DimensionsTooLarge)
+    }
+    let count = dest_w * dest_h
+    let cells: Vec<GlyphCell> = Vec.with_capacity<GlyphCell>(count)
+    let empty_cell = GlyphCell { codepoint: CP_SPACE, mean_intensity: 0.0f32, dist_sq: 0.0f32 }
+    for _ in 0u64..count {
+        cells.push(empty_cell)
+    }
+    .Ok(GlyphFitSurface {
+        dest_w: dest_w,
+        dest_h: dest_h,
+        cells: cells,
+        frames_rendered: 0u64,
+        last_exact_matches: 0u64,
+        last_total_dist_sq: 0.0f32,
+    })
+}
+
+/// Clears all cells in `surface` to space with zero allocations.
+pub fn GlyphFitSurface.clear(mut surface: GlyphFitSurface) {
+    let n = surface.cells.len()
+    let empty_cell = GlyphCell { codepoint: CP_SPACE, mean_intensity: 0.0f32, dist_sq: 0.0f32 }
+    for i in 0u64..n {
+        surface.cells[i] = empty_cell
+    }
+    surface.last_exact_matches = 0u64
+    surface.last_total_dist_sq = 0.0f32
+}
+
+/// Returns the `GlyphCell` at `(col, row)`, or `.None` if out of bounds.
+pub fn GlyphFitSurface.cell_at(surface: GlyphFitSurface, col: u64, row: u64) -> Option<GlyphCell> {
+    if col >= surface.dest_w || row >= surface.dest_h {
+        return .None
+    }
+    .Some(surface.cells[row * surface.dest_w + col])
+}
+
+/// Returns the exact fixed slab byte size of `surface`.
+pub fn footprint_bytes(surface: GlyphFitSurface) -> u64 {
+    surface.cells.cap() * GLYPH_CELL_BYTES
+}
+
+/// Method alias for `bm_glyphfit_core.footprint_bytes(surface)`.
+pub fn GlyphFitSurface.footprint_bytes(surface: GlyphFitSurface) -> u64 {
+    bm_glyphfit_core.footprint_bytes(surface)
+}
+
+/// Renders a `src_w x src_h` intensity field into `surface` via 6D area-overlap sampling + R^6 nearest-neighbor matching.
+/// Performs ZERO steady-state heap allocations.
+pub fn render_intensity_field(
+    mut surface: GlyphFitSurface,
+    intensities: Vec<f32>,
+    src_w: u64,
+    src_h: u64,
+    compiled: CompiledCharset,
+    gamma: f32,
+    contrast: f32,
+) -> Result<u64, GlyphFitError> {
+    if src_w == 0u64 || src_h == 0u64 {
+        return .Err(.InvalidDimensions)
+    }
+    if intensities.len() != src_w * src_h {
+        return .Err(.BufferLengthMismatch)
+    }
+    if compiled.len == 0u64 {
+        return .Err(.EmptyCharset)
+    }
+    if !std.f32.is_finite(gamma) || gamma <= 0.0f32 || !std.f32.is_finite(contrast) || contrast < 0.0f32 {
+        return .Err(.InvalidParameter)
+    }
+
+    let dw = surface.dest_w
+    let dh = surface.dest_h
+    let exact_matches = 0u64
+    let total_dist_sq = 0.0f32
+    let idx = 0u64
+
+    for row in 0u64..dh {
+        for col in 0u64..dw {
+            let raw_sv = bm_glyphfit_core.sample_shape_vector(intensities, src_w, src_h, col, row, dw, dh)
+            let g_sv = bm_glyphfit_core.sv_apply_gamma(raw_sv, gamma)
+            let q_sv = bm_glyphfit_core.sv_contrast_enhance(g_sv, contrast)
+            let m = bm_glyphfit_core.find_best_char_dist(q_sv, compiled)
+            let mean_i = bm_glyphfit_core.sv_mean(q_sv)
+            surface.cells[idx] = GlyphCell {
+                codepoint: m.codepoint,
+                mean_intensity: mean_i,
+                dist_sq: m.dist_sq,
+            }
+            if m.dist_sq <= EXACT_MSE_TOL {
+                exact_matches += 1u64
+            }
+            total_dist_sq += m.dist_sq
+            idx += 1u64
+        }
+    }
+
+    surface.frames_rendered += 1u64
+    surface.last_exact_matches = exact_matches
+    surface.last_total_dist_sq = total_dist_sq
+    .Ok(dw * dh)
+}
+
+/// Method alias for `bm_glyphfit_core.render_intensity_field(...)`.
+pub fn GlyphFitSurface.render_intensity_field(
+    mut surface: GlyphFitSurface,
+    intensities: Vec<f32>,
+    src_w: u64,
+    src_h: u64,
+    compiled: CompiledCharset,
+    gamma: f32,
+    contrast: f32,
+) -> Result<u64, GlyphFitError> {
+    bm_glyphfit_core.render_intensity_field(mut surface, intensities, src_w, src_h, compiled, gamma, contrast)
+}
+
+/// Renders a `src_w x src_h` intensity field into `surface` using a naive 1D scalar density ramp.
+/// Performs ZERO steady-state heap allocations.
+pub fn render_density_baseline(
+    mut surface: GlyphFitSurface,
+    intensities: Vec<f32>,
+    src_w: u64,
+    src_h: u64,
+    ramp: Vec<u32>,
+) -> Result<u64, GlyphFitError> {
+    if src_w == 0u64 || src_h == 0u64 {
+        return .Err(.InvalidDimensions)
+    }
+    if intensities.len() != src_w * src_h {
+        return .Err(.BufferLengthMismatch)
+    }
+    let rlen = ramp.len()
+    if rlen == 0u64 {
+        return .Err(.EmptyRamp)
+    }
+    for i in 0u64..rlen {
+        if !is_valid_scalar(ramp[i]) {
+            return .Err(.InvalidCodepoint)
+        }
+    }
+
+    let dw = surface.dest_w
+    let dh = surface.dest_h
+    let max_idx_f = (rlen - 1u64).to_f32()
+    let idx = 0u64
+    let total_dist_sq = 0.0f32
+
+    for row in 0u64..dh {
+        for col in 0u64..dw {
+            let sv = bm_glyphfit_core.sample_shape_vector(intensities, src_w, src_h, col, row, dw, dh)
+            let mean_i = clamp01_f32(bm_glyphfit_core.sv_mean(sv))
+            let r_idx_raw = std.f32.round(mean_i * max_idx_f).to_u64()
+            let r_idx = if r_idx_raw >= rlen { rlen - 1u64 } else { r_idx_raw }
+            let iso_sv = ShapeVector.uniform(mean_i)
+            let d_sq = bm_glyphfit_core.sv_distance_sq(sv, iso_sv)
+            surface.cells[idx] = GlyphCell {
+                codepoint: ramp[r_idx],
+                mean_intensity: mean_i,
+                dist_sq: d_sq,
+            }
+            total_dist_sq += d_sq
+            idx += 1u64
+        }
+    }
+
+    surface.frames_rendered += 1u64
+    surface.last_exact_matches = 0u64
+    surface.last_total_dist_sq = total_dist_sq
+    .Ok(dw * dh)
+}
+
+/// Method alias for `bm_glyphfit_core.render_density_baseline(...)`.
+pub fn GlyphFitSurface.render_density_baseline(
+    mut surface: GlyphFitSurface,
+    intensities: Vec<f32>,
+    src_w: u64,
+    src_h: u64,
+    ramp: Vec<u32>,
+) -> Result<u64, GlyphFitError> {
+    bm_glyphfit_core.render_density_baseline(mut surface, intensities, src_w, src_h, ramp)
+}
+
+priv fn lookup_codepoint_sv(cp: u32, fallback_mean: f32, compiled: CompiledCharset) -> ShapeVector {
+    let n = compiled.len
+    let base = 0u64
+    for i in 0u64..n {
+        if compiled.codepoints[i] == cp {
+            return ShapeVector {
+                v0: compiled.vectors[base],
+                v1: compiled.vectors[base + 1u64],
+                v2: compiled.vectors[base + 2u64],
+                v3: compiled.vectors[base + 3u64],
+                v4: compiled.vectors[base + 4u64],
+                v5: compiled.vectors[base + 5u64],
+            }
+        }
+        base += 6u64
+    }
+    ShapeVector.uniform(clamp01_f32(fallback_mean))
+}
+
+/// Computes 6D reconstruction fidelity metrics of `surface` against the ground-truth `intensities` field
+/// and compares edge MSE against the theoretical optimal 1D isotropic scalar density lower bound (`sv_variance`).
+/// Performs ZERO heap allocations.
+pub fn compute_reconstruction_error(
+    surface: GlyphFitSurface,
+    intensities: Vec<f32>,
+    src_w: u64,
+    src_h: u64,
+    compiled: CompiledCharset,
+) -> Result<FidelityMetrics, GlyphFitError> {
+    if src_w == 0u64 || src_h == 0u64 {
+        return .Err(.InvalidDimensions)
+    }
+    if intensities.len() != src_w * src_h {
+        return .Err(.BufferLengthMismatch)
+    }
+    if compiled.len == 0u64 {
+        return .Err(.EmptyCharset)
+    }
+
+    let dw = surface.dest_w
+    let dh = surface.dest_h
+    let cell_count = dw * dh
+    let sum_mse = 0.0f64
+    let sum_base_mse = 0.0f64
+    let edge_sum_mse = 0.0f64
+    let edge_sum_base_mse = 0.0f64
+    let edge_count = 0u64
+    let exact_count = 0u64
+    let idx = 0u64
+
+    for row in 0u64..dh {
+        for col in 0u64..dw {
+            let target_sv = bm_glyphfit_core.sample_shape_vector(intensities, src_w, src_h, col, row, dw, dh)
+            let cell = surface.cells[idx]
+            let rendered_sv = lookup_codepoint_sv(cell.codepoint, cell.mean_intensity, compiled)
+            let cell_mse = bm_glyphfit_core.sv_distance_sq(target_sv, rendered_sv).to_f64() / 6.0f64
+            let target_var = bm_glyphfit_core.sv_variance(target_sv)
+            // Theoretical best possible 1D scalar density MSE is the cell's own 6D variance around its mean.
+            let base_mse = target_var.to_f64()
+
+            sum_mse += cell_mse
+            sum_base_mse += base_mse
+            if cell_mse <= EXACT_MSE_TOL.to_f64() {
+                exact_count += 1u64
+            }
+            if target_var > EDGE_VARIANCE_THRESHOLD {
+                edge_sum_mse += cell_mse
+                edge_sum_base_mse += base_mse
+                edge_count += 1u64
+            }
+            idx += 1u64
+        }
+    }
+
+    let n_f = cell_count.to_f64()
+    let mean_sv_mse = (sum_mse / n_f).to_f32()
+    let baseline_mean_sv_mse = (sum_base_mse / n_f).to_f32()
+    let edge_sv_mse = if edge_count > 0u64 { (edge_sum_mse / edge_count.to_f64()).to_f32() } else { 0.0f32 }
+    let baseline_edge_sv_mse = if edge_count > 0u64 { (edge_sum_base_mse / edge_count.to_f64()).to_f32() } else { 0.0f32 }
+    let exact_match_pct = ((exact_count.to_f64() * 100.0f64) / n_f).to_f32()
+    let directional_gain_x = if edge_count > 0u64 {
+        let denom = std.f32.max(edge_sv_mse, MSE_EPS)
+        baseline_edge_sv_mse / denom
+    } else if baseline_mean_sv_mse > MSE_EPS {
+        baseline_mean_sv_mse / std.f32.max(mean_sv_mse, MSE_EPS)
+    } else {
+        1.0f32
+    }
+
+    .Ok(FidelityMetrics {
+        mean_sv_mse: mean_sv_mse,
+        edge_sv_mse: edge_sv_mse,
+        exact_match_pct: exact_match_pct,
+        directional_gain_x: directional_gain_x,
+        baseline_mean_sv_mse: baseline_mean_sv_mse,
+        baseline_edge_sv_mse: baseline_edge_sv_mse,
+        edge_cell_count: edge_count,
+        cell_count: cell_count,
+    })
+}
+
+/// Method alias for `bm_glyphfit_core.compute_reconstruction_error(...)`.
+pub fn GlyphFitSurface.compute_reconstruction_error(
+    surface: GlyphFitSurface,
+    intensities: Vec<f32>,
+    src_w: u64,
+    src_h: u64,
+    compiled: CompiledCharset,
+) -> Result<FidelityMetrics, GlyphFitError> {
+    bm_glyphfit_core.compute_reconstruction_error(surface, intensities, src_w, src_h, compiled)
+}
+
+/// Compares a 6D rendered `glyphfit_surface` directly against a concrete 1D `baseline_surface` over the same `intensities` field.
+/// Performs ZERO heap allocations.
+pub fn compute_reconstruction_error_vs_baseline(
+    glyphfit_surface: GlyphFitSurface,
+    baseline_surface: GlyphFitSurface,
+    intensities: Vec<f32>,
+    src_w: u64,
+    src_h: u64,
+    compiled: CompiledCharset,
+) -> Result<FidelityMetrics, GlyphFitError> {
+    if glyphfit_surface.dest_w != baseline_surface.dest_w || glyphfit_surface.dest_h != baseline_surface.dest_h {
+        return .Err(.InvalidDimensions)
+    }
+    if src_w == 0u64 || src_h == 0u64 {
+        return .Err(.InvalidDimensions)
+    }
+    if intensities.len() != src_w * src_h {
+        return .Err(.BufferLengthMismatch)
+    }
+    if compiled.len == 0u64 {
+        return .Err(.EmptyCharset)
+    }
+
+    let dw = glyphfit_surface.dest_w
+    let dh = glyphfit_surface.dest_h
+    let cell_count = dw * dh
+    let sum_mse = 0.0f64
+    let sum_base_mse = 0.0f64
+    let edge_sum_mse = 0.0f64
+    let edge_sum_base_mse = 0.0f64
+    let edge_count = 0u64
+    let exact_count = 0u64
+    let idx = 0u64
+
+    for row in 0u64..dh {
+        for col in 0u64..dw {
+            let target_sv = bm_glyphfit_core.sample_shape_vector(intensities, src_w, src_h, col, row, dw, dh)
+            let gf_cell = glyphfit_surface.cells[idx]
+            let b_cell = baseline_surface.cells[idx]
+            let gf_sv = lookup_codepoint_sv(gf_cell.codepoint, gf_cell.mean_intensity, compiled)
+            let base_sv = lookup_codepoint_sv(b_cell.codepoint, b_cell.mean_intensity, compiled)
+            let cell_mse = bm_glyphfit_core.sv_distance_sq(target_sv, gf_sv).to_f64() / 6.0f64
+            let base_mse = bm_glyphfit_core.sv_distance_sq(target_sv, base_sv).to_f64() / 6.0f64
+            let target_var = bm_glyphfit_core.sv_variance(target_sv)
+
+            sum_mse += cell_mse
+            sum_base_mse += base_mse
+            if cell_mse <= EXACT_MSE_TOL.to_f64() {
+                exact_count += 1u64
+            }
+            if target_var > EDGE_VARIANCE_THRESHOLD {
+                edge_sum_mse += cell_mse
+                edge_sum_base_mse += base_mse
+                edge_count += 1u64
+            }
+            idx += 1u64
+        }
+    }
+
+    let n_f = cell_count.to_f64()
+    let mean_sv_mse = (sum_mse / n_f).to_f32()
+    let baseline_mean_sv_mse = (sum_base_mse / n_f).to_f32()
+    let edge_sv_mse = if edge_count > 0u64 { (edge_sum_mse / edge_count.to_f64()).to_f32() } else { 0.0f32 }
+    let baseline_edge_sv_mse = if edge_count > 0u64 { (edge_sum_base_mse / edge_count.to_f64()).to_f32() } else { 0.0f32 }
+    let exact_match_pct = ((exact_count.to_f64() * 100.0f64) / n_f).to_f32()
+    let directional_gain_x = if edge_count > 0u64 {
+        baseline_edge_sv_mse / std.f32.max(edge_sv_mse, MSE_EPS)
+    } else if baseline_mean_sv_mse > MSE_EPS {
+        baseline_mean_sv_mse / std.f32.max(mean_sv_mse, MSE_EPS)
+    } else {
+        1.0f32
+    }
+
+    .Ok(FidelityMetrics {
+        mean_sv_mse: mean_sv_mse,
+        edge_sv_mse: edge_sv_mse,
+        exact_match_pct: exact_match_pct,
+        directional_gain_x: directional_gain_x,
+        baseline_mean_sv_mse: baseline_mean_sv_mse,
+        baseline_edge_sv_mse: baseline_edge_sv_mse,
+        edge_cell_count: edge_count,
+        cell_count: cell_count,
+    })
+}
+
+// ============================================================================
+// 5. Text Projection, Deterministic FNV-1a Hash, and Canonical snapshot_json
+// ============================================================================
+
+priv fn bytes_to_str_safe(move out: std.bytes.Bytes) -> str {
+    out.into_str_lossy()
+}
+
+/// Renders `surface` codepoints into a newline-delimited UTF-8 grid string.
+pub fn render_text_grid(surface: GlyphFitSurface) -> str {
+    let dw = surface.dest_w
+    let dh = surface.dest_h
+    let out = std.bytes.Bytes.with_capacity(dw * dh * 4u64 + dh)
+    let idx = 0u64
+    for _row in 0u64..dh {
+        for _col in 0u64..dw {
+            let _ = out.push_scalar(surface.cells[idx].codepoint)
+            idx += 1u64
+        }
+        out.push_str("\n")
+    }
+    bytes_to_str_safe(move out)
+}
+
+/// Method alias for `bm_glyphfit_core.render_text_grid(surface)`.
+pub fn GlyphFitSurface.render_text_grid(surface: GlyphFitSurface) -> str {
+    bm_glyphfit_core.render_text_grid(surface)
+}
+
+@overflow(wrap)
+priv fn fnv_mix_u64(h: u64, x: u64) -> u64 {
+    let acc = h
+    acc ^= x & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 8u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 16u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 24u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 32u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 40u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 48u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 56u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+@overflow(wrap)
+priv fn fnv_mix_u32(h: u64, x: u32) -> u64 {
+    let acc = h
+    let v = x.to_u64()
+    acc ^= v & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (v >> 8u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (v >> 16u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (v >> 24u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+priv fn quantize_f32_u32(v: f32) -> u32 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 {
+        0u32
+    } else if v >= 1000.0f32 {
+        1000000000u32
+    } else {
+        std.f32.round(v * 1000000.0f32).to_u32()
+    }
+}
+
+/// Computes the deterministic 64-bit FNV-1a hash of string `s`.
+@overflow(wrap)
+pub fn fnv1a_64_str(s: str) -> u64 {
+    let h = FNV64_OFFSET
+    for i in 0u64..s.len() {
+        h ^= s.byte(i).to_u64()
+        h *= FNV64_PRIME
+    }
+    h
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash over `surface` dimensions, frame counter, and every `GlyphCell`.
+@overflow(wrap)
+pub fn surface_hash(surface: GlyphFitSurface) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, surface.dest_w)
+    h = fnv_mix_u64(h, surface.dest_h)
+    h = fnv_mix_u64(h, surface.frames_rendered)
+    let n = surface.cells.len()
+    for i in 0u64..n {
+        let c = surface.cells[i]
+        h = fnv_mix_u32(h, c.codepoint)
+        h = fnv_mix_u32(h, quantize_f32_u32(c.mean_intensity))
+        h = fnv_mix_u32(h, quantize_f32_u32(c.dist_sq))
+    }
+    h
+}
+
+/// Method alias for `bm_glyphfit_core.surface_hash(surface)`.
+pub fn GlyphFitSurface.surface_hash(surface: GlyphFitSurface) -> u64 {
+    bm_glyphfit_core.surface_hash(surface)
+}
+
+priv fn push_fixed6_u64(mut out: std.bytes.Bytes, val: f32) {
+    let clamped = if !std.f32.is_finite(val) || val < 0.0f32 { 0.0f64 } else { val.to_f64() }
+    let scaled = std.f64.round(clamped * 1000000.0f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    out.push_str(".")
+    let div = 100000u64
+    for _ in 0u64..6u64 {
+        let digit = (frac / div) % 10u64
+        out.push_u64(digit)
+        div = div / 10u64
+    }
+}
+
+/// Serializes `surface` dimensions, counters, `footprint_bytes`, and `surface_hash` into canonical JSON with trailing `fnv1a64`.
+pub fn snapshot_json(surface: GlyphFitSurface) -> str {
+    let sh = bm_glyphfit_core.surface_hash(surface)
+    let fp = bm_glyphfit_core.footprint_bytes(surface)
+    let body = std.bytes.Bytes.with_capacity(256u64)
+    body.push_str("{\"dest_w\":")
+    body.push_u64(surface.dest_w)
+    body.push_str(",\"dest_h\":")
+    body.push_u64(surface.dest_h)
+    body.push_str(",\"cell_count\":")
+    body.push_u64(surface.cells.len())
+    body.push_str(",\"frames_rendered\":")
+    body.push_u64(surface.frames_rendered)
+    body.push_str(",\"last_exact_matches\":")
+    body.push_u64(surface.last_exact_matches)
+    body.push_str(",\"last_total_dist_sq\":")
+    push_fixed6_u64(mut body, surface.last_total_dist_sq)
+    body.push_str(",\"footprint_bytes\":")
+    body.push_u64(fp)
+    body.push_str(",\"surface_hash\":")
+    body.push_u64(sh)
+    let payload = bytes_to_str_safe(move body)
+    let sum = bm_glyphfit_core.fnv1a_64_str(payload)
+
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 36u64)
+    out.push_str(payload)
+    out.push_str(",\"fnv1a64\":")
+    out.push_u64(sum)
+    out.push_str("}")
+    bytes_to_str_safe(move out)
+}
+
+/// Method alias for `bm_glyphfit_core.snapshot_json(surface)`.
+pub fn GlyphFitSurface.snapshot_json(surface: GlyphFitSurface) -> str {
+    bm_glyphfit_core.snapshot_json(surface)
+}
