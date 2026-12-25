@@ -240,14 +240,14 @@ export const campusTie=Object.freeze({x:30,y:16,lon:-122.1891350192367,lat:46.19
 // Saved eye positions in the same sheet coordinates as device anchors.
 // Directions turn counterclockwise from sheet +X.
 const views=[
-  [["Gallery main",7.4,16,0,0]],
+  [["Gallery main",7.48,14.72,359,-7]],
   [["Hall approach",25.5,5.78,58,6],["Tank aisle",20.94,17.14,1,5],
     ["Entrance",8.34,-2.93,82,6],["West spine",9.6,1.48,94,4],
     ["Wet lab",5.45,9.34,139,0],["Loading bay",51.8,-2.9,96,7],
-    ["Test benches",50.24,8.43,80,0],["Switchgear",42.94,17.69,9,0],["Pump row",19.84,5.59,28,5]],
+    ["Test benches",58.64,11.85,172,-9],["Switchgear",58.9,17.31,159,-4],["Pump row",19.84,5.59,28,5]],
   [["South catwalk",20.8,5.14,27,0],["North bridge",46.1,26.81,182,0],
     ["Cold aisle",45.66,7.46,86,4],["Operations",.87,17.62,32,0]],
-  [["Cooling deck",52.24,.97,87,2],["Roof lights",19.74,4.31,43,12,3.9]],
+  [["Cooling deck",52.24,.97,87,2],["Roof lights",19.74,4.31,43,-16,4.66]],
   [["Solar terrace",16.3,24.72,196,-4],["Dish",4.25,23.63,36,12]],
   [["Mast base",58.4,24.66,151,24]]
 ];
