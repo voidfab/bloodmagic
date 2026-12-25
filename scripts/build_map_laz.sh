@@ -22,6 +22,10 @@ for (const dir of [process.cwd(), process.env.HOME, process.env.CARGO_HOME]) {
 }
 const mod = new WebAssembly.Module(bytes);
 if (WebAssembly.Module.imports(mod).length) throw Error("LAZ codec must be standalone");
+const api = WebAssembly.Module.exports(mod);
+for (const name of ["reserve", "decode", "decode_node"]) {
+  if (!api.some(e => e.kind === "function" && e.name === name)) throw Error("Missing LAZ export " + name);
+}
 console.log(bytes.length + " bytes / no imports");
 ' "$module"
 cp "$module" docs/web_map_studio/map_laz.wasm

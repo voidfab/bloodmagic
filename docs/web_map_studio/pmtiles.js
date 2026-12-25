@@ -58,8 +58,9 @@ export async function unpack(data, codec, limit) {
 
 // A small static server may ignore Range. Accept a bounded full response on
 // the initial read only. Never start a world-sized download as a fallback.
-class Source {
-  constructor(input, signal) {
+export class RangeSource {
+  constructor(input, signal, fallback=16*MiB) {
+    this.fallback=fallback;
     this.file = input instanceof Blob ? input : null;
     this.buffer = input instanceof Uint8Array ? input : null;
     this.size = this.buffer?.byteLength ?? this.file?.size;
@@ -67,8 +68,8 @@ class Source {
     this.signal = signal;
   }
 
-  async read(start, length, initial = false) {
-    this.signal?.throwIfAborted();
+  async read(start, length, initial = false, signal = this.signal) {
+    signal?.throwIfAborted();
     if (this.file) {
       const bytes = new Uint8Array(await this.file.slice(start, start + length).arrayBuffer());
       check(initial || bytes.length === length, "Short file read");
@@ -80,10 +81,14 @@ class Source {
       return bytes;
     }
     const end = start + length - 1;
-    const response = await fetch(this.url, {signal: this.signal, credentials: "omit",
+    const response = await fetch(this.url, {signal, credentials: "omit", referrerPolicy:"no-referrer",
       headers: {Range: `bytes=${start}-${end}`}});
     if (initial && response.status === 200) {
-      const max = 16 * MiB;
+      const max = this.fallback;
+      if(!max){
+        await response.body?.cancel();
+        throw new Error("This server must support HTTP byte ranges. Try a local file.");
+      }
       if (Number(response.headers.get("Content-Length")) > max) {
         await response.body.cancel();
         throw new Error("Large files require HTTP byte ranges");
@@ -93,7 +98,7 @@ class Source {
       return this.buffer.subarray(0, length);
     }
     const range = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(response.headers.get("Content-Range"));
-    const tag = response.headers.get("ETag");
+    const tag = response.headers.get("ETag") || response.headers.get("Last-Modified");
     if (response.status !== 206 || !range || +range[1] !== start ||
         +range[2] !== Math.min(end, +range[3] - 1) || !Number.isSafeInteger(+range[3]) ||
         (!initial && (+range[3] !== this.size || (this.tag && this.tag !== tag)))) {
@@ -186,7 +191,7 @@ function find(entries, id) {
 
 export class PMTiles {
   static async open(input, signal) {
-    const source = new Source(input, signal);
+    const source = new RangeSource(input, signal);
     const first = await source.read(0, 16384, true);
     const h = readHeader(first, source.size);
     const root = first.subarray(h.root.offset, h.root.offset + h.root.length);
