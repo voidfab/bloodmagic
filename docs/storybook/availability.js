@@ -152,7 +152,10 @@ const StudioAvailability = (() => {
     bm_protein_chem: ["web_genomics_bio", 3, "ORF, pI Titration & TM Helices"],
     bm_airfoil_panel: ["web_mech_aero", 1, "NACA 4-Digit & Hess-Smith Cp"],
     bm_lbm_cfd: ["web_mech_aero", 2, "2D D2Q9 LBM CFD Vorticity"],
-    bm_gjk_epa: ["web_mech_aero", 3, "2D/3D GJK Distance, EPA & TOI"]
+    bm_gjk_epa: ["web_mech_aero", 3, "2D/3D GJK Distance, EPA & TOI"],
+    bm_poly_ntt: ["web_algebra_compute", 1, "Radix-2 NTT, GF(p) & Shamir"],
+    bm_sym_diff: ["web_algebra_compute", 2, "Symbolic Diff, Taylor & Hessian"],
+    bm_interval_arith: ["web_algebra_compute", 3, "Interval Newton & 2D Global B&B"]
   };
 
   // Only describe a platform requirement when the example really needs it.

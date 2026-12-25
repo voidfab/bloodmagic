@@ -1372,6 +1372,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 20 exports · 1.22 ms Metal",
     code: `// web_mech_aero — zero-import Truss FEA + NACA Panel + D2Q9 LBM CFD + GJK/EPA
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "algebra_compute",
+    cmdId: 67,
+    name: "Algebra Compute Studio",
+    tag: "BIGINT-NT / NTT-GF(p) / SYM-DIFF / INTERVAL-BB",
+    primitive: "bm_bigint_nt + bm_poly_ntt + bm_sym_diff + bm_interval_arith",
+    gpuMs: "0.67 ms",
+    wgslLines: "Karatsuba/CRT/Pollard-Rho + Radix-2 NTT/Shamir + Symbolic Taylor + Interval Newton/2D B&B",
+    href: "./web_algebra_compute/",
+    tagline: "Computer algebra & verified compute: 8192-bit BigInt/NT, exact radix-2 NTT & redacted Shamir over GF(p), symbolic AST diff/Taylor/Hessian & certified Interval Newton + 2D Moore-Skelboe B&B.",
+    guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.67 ms Metal",
+    code: `// web_algebra_compute — zero-import BigInt NT + NTT + SymDiff + Interval B&B
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
