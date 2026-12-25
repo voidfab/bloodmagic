@@ -1,3 +1,4 @@
+import {Galaxy} from "./galaxy.js";
 import {Globe} from "./globe.js";
 import {SurveyControl} from "./control.js";
 import {FieldSurvey} from "./field.js";
@@ -70,9 +71,9 @@ import {FieldSurvey} from "./field.js";
   let survey = null, control = null;
   const charts=new Map();
   let chart=null;
-  function atlasMode(){return state.mode===3;}
+  function atlasMode(){return state.mode===3||state.mode===4;}
   function activateChart(){
-    const View=state.mode===3?Globe:null;
+    const View=state.mode===3?Globe:state.mode===4?Galaxy:null;
     if(!wasm || chart?.constructor===View)return;
     chart?.show(false);
     chart=null;

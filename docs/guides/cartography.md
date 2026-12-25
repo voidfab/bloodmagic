@@ -38,3 +38,15 @@ The elevation readout uses a separate global grid of 10 arc minute cells, about 
 The sources load from the documentation site only when Globe opens. The CPU renderer is available with [renderer=canvas](../web_map_studio/?mode=3&renderer=canvas). To regenerate data, install the Python dependencies listed in `scripts/build_globe_sample.py` and pass that script an external cache directory. It checks the source hashes before using them.
 
 Use `sh scripts/build_map_wasm.sh` to rebuild the standalone Blood module. Run `node --test scripts/check_atlas.mjs` for coordinate, archive and geometry tests. With the guide server running and Playwright Core available, use `node scripts/check_atlas_browser.cjs http://localhost:8080/` for browser checks. Set `ATLAS_WEBKIT=1` to exercise WebKit instead of Chrome.
+
+## Explore a simulated galaxy
+
+[Open Galaxy](../web_map_studio/?mode=4). This view uses the native `bm_map_galaxy` library to generate a barred spiral, a catalog of 120,000 stars, and a planetary system for any selected record. The sky and all of the names are simulated. Re-enter a catalog seed to reproduce the same stars.
+
+- Drag to orbit. Shift-drag to move sideways. Scroll or pinch to zoom. Use **Top view** to look straight down on the disk and turn on **Sectors** to see the ten Voronoi regions. **Hide overlays** isolates the stellar distribution.
+- Pick a star or select a relay system. Longitude and latitude are relative to the simulated galactic core. The XZ plane contains the disk and Y measures height. One kly is a thousand light-years.
+- Use **Pick route**, then click two hubs, or choose the start and end in the panel. **Max jump** limits each individual leg in 3D. A* minimizes the sum of the lengths rounded up to whole light-years per edge. The readout shows the unrounded 3D distance. If a hub becomes unreachable, increase the limit or choose different endpoints.
+- Select a jump in the sequence, then open **Star system**. Click a planet or use the arrow keys on the planetary strip. **Run orbits** advances model time. Each orbit solves Kepler’s equation using its own eccentricity and period. **Compress AU** uses a square-root radius so inner planets remain visible. Switch it off for linear spacing. The planet symbols and star are enlarged. The shaded band is a simple luminosity-based temperature zone.
+- Export the plotted view as PNG, the relay network or current star system as JSON, or the jump sequence as CSV. Interstellar distances use kly. System distances use astronomical units, periods use years, temperature uses kelvin and planetary radii use Earth radii.
+
+For a strict jump range, call `bm_map_galaxy.HyperlaneNetwork.in_range` with 3D positions. Use `HyperlaneNetwork.build` when a connected backbone is required. The browser loads a separate catalog module on demand. Rebuild it with `sh scripts/build_galaxy_wasm.sh`.

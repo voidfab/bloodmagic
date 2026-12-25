@@ -78,6 +78,34 @@ async function run(browser){
   assert.equal((await snap()).renderer,"canvas");
   assert.ok((await file("Earth view")).length>25000);
 
+  await tab(4,"galaxy");
+  const d=id=>`#galaxy [data-id="${id}"]`;
+  assert.equal((await snap()).stars,120000);
+  assert.equal((await snap()).route.length,6);
+  const first=await snap();
+  await click(d("reverse"));assert.deepEqual((await snap()).route,first.route.toReversed());
+  await p.focus(d("jump"));await p.keyboard.press("Home");
+  assert.equal((await snap()).distance,null);
+  await click("#export-btn");
+  assert.equal(await p.locator("#chart-export div button").filter({hasText:"Jump sequence"}).isDisabled(),true);
+  await p.keyboard.press("Escape");await click("#btn-reset");
+  assert.equal((await file("Jump sequence")).toString().trim().split("\n").length,7);
+  await click(d("regions"));await click(d("face"));assert.equal((await snap()).pitch,90);
+  await click(d("system"));
+  const system=JSON.parse(await file("Selected system"));
+  assert.equal(system.planets.length,8);assert.equal(system.spectral,"G");
+  await p.focus(d("plot"));await p.keyboard.press("ArrowRight");assert.equal((await snap()).planet,1);
+  await click(d("compress"));await click(d("spin"));await click(d("spin"));
+  await p.selectOption(d("hub"),"2");assert.equal((await snap()).hub,2);
+  await widths("galaxy");await click(d("galaxy"));
+  await p.fill(d("seed"),"4099");await p.press(d("seed"),"Enter");
+  assert.equal((await snap()).seed,4099);
+  assert.ok((await file("Current view")).length>24000);
+  await tab(3,"globe");await tab(4,"galaxy");assert.equal((await snap()).seed,4099);
+  await widths("galaxy");
+  await open(4,"galaxy","&renderer=canvas");
+  assert.equal((await snap()).distance,first.distance);
+
   assert.deepEqual(errors,[]);
   console.log("Atlas browser checks passed ("+(usingWK?"WebKit":"Chrome")+")");
 }

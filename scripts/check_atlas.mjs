@@ -68,3 +68,55 @@ test("Bundled 10 minute global heights use cell centres and join at the date lin
   assert.ok(world.places.length>1200 && world.borders.length>300);
   for(const [,,lon,lat] of world.places)assert.ok(Math.abs(lon)<=180&&Math.abs(lat)<=90);
 });
+
+import {stellarCatalog,lanes,system,planetOrbit,voronoi} from "../docs/web_map_studio/stellar.js";
+
+const starModule=new WebAssembly.Module(file("atlas_galaxy.wasm"));
+const galaxy=new WebAssembly.Instance(starModule).exports;
+
+test("Blood star catalogs reproduce 120,000 positions, named hubs, sectors and systems",()=>{
+  assert.deepEqual(WebAssembly.Module.imports(starModule),[]);
+  assert.equal(galaxy.stars(0,120001),0);
+  assert.equal(galaxy.star_system(1,120000),0);
+  const cat=stellarCatalog(galaxy,1337),one=system(galaxy,cat,cat.hubs[20].index);
+  assert.equal(cat.count,120000);
+  assert.ok(cat.stars.every(Number.isFinite));
+  assert.equal(new Set(cat.hubs.map(h=>h.index)).size,cat.hubs.length);
+  assert.equal(one.planets.length,8);assert.equal(one.spectral,"G");
+  close(one.distance,Math.hypot(...one.xyz),1e-5);
+  assert.equal(voronoi(cat.cells).length,10);
+  for(const [i,cell] of voronoi(cat.cells).entries())for(const [x,y] of cell){
+    const d=([a,b])=>Math.hypot(x-a,y-b);
+    for(const c of cat.cells)assert.ok(d(cat.cells[i])<=d(c)+1e-6);
+  }
+  for(const p of one.planets){
+    close(Math.hypot(...planetOrbit(p,0)),p.au*(1-p.eccentricity));
+    close(Math.hypot(...planetOrbit(p,Math.PI)),p.au*(1+p.eccentricity));
+    close(planetOrbit(p,.28)[0],planetOrbit(p,.28+8*Math.PI)[0]);
+    assert.ok(p.period>0&&p.temperature>0&&p.type);
+  }
+  const other=stellarCatalog(galaxy,4099);
+  assert.notEqual(other.stars[0],cat.stars[0]);
+  assert.deepEqual(stellarCatalog(galaxy,1337).stars,cat.stars);
+  assert.deepEqual(system(galaxy,cat,cat.hubs[20].index),one);
+});
+
+test("Range-limited 3D A* respects gaps and matches an independent all-pairs solution",()=>{
+  const {hubs}=stellarCatalog(galaxy,494);
+  for(const limit of [8,15,21,33]){
+    const matrix=hubs.map(a=>hubs.map(b=>{
+      const length=Math.hypot(...a.xyz.map((v,i)=>v-b.xyz[i]));
+      return length<=limit?Math.ceil(length*1000):Infinity;
+    }));
+    for(let k=0;k<hubs.length;k++)for(let i=0;i<hubs.length;i++)for(let j=0;j<hubs.length;j++)
+      matrix[i][j]=Math.min(matrix[i][j],matrix[i][k]+matrix[k][j]);
+    for(const a of [0,8,19,29])for(const b of [0,2,20,24,29]){
+      const path=lanes(galaxy,hubs,a,b,limit),cost=matrix[a][b];
+      if(cost===Infinity){assert.equal(path.length,null);assert.deepEqual(path.hops,[]);continue;}
+      assert.equal(path.hops[0],a);assert.equal(path.hops.at(-1),b);
+      for(const leg of path.legs)assert.ok(leg.distance<=limit);
+      close(path.length,path.legs.at(-1).total,2e-5);
+      assert.ok(Math.abs(path.legs.reduce((t,leg)=>t+Math.ceil(leg.distance*1000),0)-cost)<=1);
+    }
+  }
+});

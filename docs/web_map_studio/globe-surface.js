@@ -1,5 +1,6 @@
 // Orthographic projection in the same east / north / forward basis as
 // bm_geo.GlobePoint. Keep one matrix for the texture, lines and hit tests.
+import {program} from "./gl.js";
 import {clamp} from "./cartography.js";
 export const rad=Math.PI/180;
 export const wrap=x=>((x+180)%360+360)%360-180;
@@ -71,20 +72,6 @@ void main(){
   color=vec4(mix(lit,bg+atm*.52*shine,smoothstep(-.4,1.,px)),1.);
 }`;
 
-function program(gl){
-  const prog=gl.createProgram();
-  for(const [type,source] of [[gl.VERTEX_SHADER,vertex],[gl.FRAGMENT_SHADER,fragment]]){
-    const shader=gl.createShader(type);
-    gl.shaderSource(shader,source);gl.compileShader(shader);
-    if(!gl.getShaderParameter(shader,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(shader));
-    gl.attachShader(prog,shader);gl.deleteShader(shader);
-  }
-  gl.linkProgram(prog);
-  if(!gl.getProgramParameter(prog,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(prog));
-  gl.useProgram(prog);
-  return key=>gl.getUniformLocation(prog,key);
-}
-
 // The CPU fallback also works in embedded/headless browsers with no GPU.
 export class EarthSurface {
   constructor(canvas,images,repaint,software=false){
@@ -107,7 +94,7 @@ export class EarthSurface {
   }
   setup(gl){
     this.gl=gl;
-    const loc=this.loc=program(gl);
+    const loc=this.loc=program(gl,vertex,fragment).loc;
     const limit=gl.getParameter(gl.MAX_TEXTURE_SIZE);
     for(const [i,img] of this.images.entries()){
       const source=img.width<=limit?img:document.createElement("canvas");
