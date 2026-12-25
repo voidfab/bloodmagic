@@ -155,7 +155,10 @@ const StudioAvailability = (() => {
     bm_gjk_epa: ["web_mech_aero", 3, "2D/3D GJK Distance, EPA & TOI"],
     bm_poly_ntt: ["web_algebra_compute", 1, "Radix-2 NTT, GF(p) & Shamir"],
     bm_sym_diff: ["web_algebra_compute", 2, "Symbolic Diff, Taylor & Hessian"],
-    bm_interval_arith: ["web_algebra_compute", 3, "Interval Newton & 2D Global B&B"]
+    bm_interval_arith: ["web_algebra_compute", 3, "Interval Newton & 2D Global B&B"],
+    bm_term_mesh_gen: ["web_term_gfx", 0, "Complex 3D Meshes & .OBJ"],
+    bm_term_chart: ["web_term_gfx", 1, "Braille Scope, OHLCV & Spectrogram"],
+    bm_term_diff: ["web_term_gfx", 3, "Double-Buffered ANSI Diff & Bandwidth"]
   };
 
   // Only describe a platform requirement when the example really needs it.

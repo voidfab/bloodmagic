@@ -1386,6 +1386,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.67 ms Metal",
     code: `// web_algebra_compute — zero-import BigInt NT + NTT + SymDiff + Interval B&B
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "term_gfx",
+    cmdId: 68,
+    name: "Terminal Graphics Studio",
+    tag: "TERM-3D / BRAILLE-CHART / HALFBLOCK-SPEC / ANSI-DIFF",
+    primitive: "bm_term_3d + bm_term_mesh_gen + bm_term_chart + bm_term_diff",
+    gpuMs: "1.82 ms",
+    wgslLines: "Zero-Alloc ASCII/HalfBlock/Sextant/Braille 3D + Realtime Charts + Double-Buffered ANSI Diff",
+    href: "./web_term_gfx/",
+    tagline: "Zero-alloc fixed-slab terminal graphics: 8K-tri 3D meshes in ASCII/HalfBlock/Sextant/Braille (489–5,320 FPS, 4.9 MiB RSS), realtime Braille/OHLCV/Spectrogram charts & DEC ?2026h ANSI diff.",
+    guarantees: "caps: [] · 0 WASM imports · 256 KiB static slab · 0 B/frame churn",
+    code: `// web_term_gfx — zero-import 3D Terminal Rasterizer + Braille Charts + ANSI Diff
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
