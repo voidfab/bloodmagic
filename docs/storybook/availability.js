@@ -85,7 +85,13 @@ const StudioAvailability = (() => {
     bm_expr_vm: ["web_ai_sandbox", 3, "Expr VM"],
     bm_astar_grid: ["web_robotics_slam", 1, "A* & costmap"],
     bm_kinematics_6dof: ["web_robotics_slam", 2, "6-DOF kinematics"],
-    bm_lidar_slam: ["web_robotics_slam", 3, "2D LiDAR SLAM"]
+    bm_lidar_slam: ["web_robotics_slam", 3, "2D LiDAR SLAM"],
+    bm_dynamics_master: ["web_spatial_master", 1, "Mastering dynamics"],
+    bm_pitch_time: ["web_spatial_master", 2, "Pitch & time"],
+    bm_granular_synth: ["web_spatial_master", 3, "Granular synth"],
+    bm_token_claims: ["web_policy_mesh", 1, "Token claims"],
+    bm_rate_governor: ["web_policy_mesh", 2, "Rate governor"],
+    bm_circuit_mesh: ["web_policy_mesh", 3, "Circuit mesh"]
   };
 
   // Only describe a platform requirement when the example really needs it.

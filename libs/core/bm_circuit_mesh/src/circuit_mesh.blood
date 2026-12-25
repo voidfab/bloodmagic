@@ -1,0 +1,1815 @@
+namespace bm_circuit_mesh
+
+/// Hard upper bound on configured `max_retries` to prevent runaway retry loops.
+pub const MAX_ALLOWED_RETRIES: u64 = 32u64
+/// Default maximum transition records retained in a circuit breaker audit log.
+pub const DEFAULT_MAX_AUDIT_ENTRIES: u64 = 128u64
+
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const SM_INC: u64 = 0x9e3779b97f4a7c15u64
+priv const SM_MUL1: u64 = 0xbf58476d1ce4e5b9u64
+priv const SM_MUL2: u64 = 0x94d049bb133111ebu64
+priv const XS_MUL: u64 = 0x2545f4914f6cdd1du64
+priv const FALLBACK_SEED: u64 = 0x6a09e667f3bcc909u64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_LOWER_E: u8 = 101u8
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > MAX_U64 - b { MAX_U64 } else { a + b }
+}
+
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > MAX_U64 / b { MAX_U64 } else { a * b }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a <= b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hex_digit_lower(nib: u8) -> u8 {
+    if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 8u8 {
+            out.push_byte(92u8)
+            out.push_byte(98u8)
+        } else if b == 12u8 {
+            out.push_byte(92u8)
+            out.push_byte(102u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(b >> 4u8))
+            out.push_byte(hex_digit_lower(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    push_json_escaped(mut out, s)
+    out.push_byte(34u8)
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, b: bool) {
+    if b {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(B_MINUS)
+        let mag = (0i64 - v).to_u64()
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let last_nonzero = 0u64
+    let tmp = frac
+    for idx in 0u64..places {
+        if (tmp % 10u64) != 0u64 {
+            last_nonzero = places - idx
+            break
+        }
+        tmp /= 10u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+}
+
+priv fn push_f64_fmt(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax == 0.0f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    if ax >= 1.0e9f64 || ax < 1.0e-6f64 {
+        let exp = 0i64
+        let mant = ax
+        while mant >= 10.0f64 && exp < 310i64 {
+            mant /= 10.0f64
+            exp += 1i64
+        }
+        while mant < 1.0f64 && exp > -325i64 {
+            mant *= 10.0f64
+            exp -= 1i64
+        }
+        let scaled = std.f64.round(mant * 1.0e6f64).to_u64()
+        let whole = scaled / 1000000u64
+        let frac = scaled % 1000000u64
+        if whole >= 10u64 {
+            whole = 1u64
+            frac = 0u64
+            exp += 1i64
+        }
+        out.push_u64(whole)
+        push_fixed_digits(mut out, frac, 6u64)
+        out.push_byte(B_LOWER_E)
+        push_i64_dec(mut out, exp)
+        return
+    }
+    let scaled = std.f64.round(ax * 1.0e6f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    push_fixed_digits(mut out, frac, 6u64)
+}
+
+priv fn bytes_to_str_safe(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+/// Errors returned by configuration validation, clock guards, and mesh operations.
+@derive(Copy)
+pub enum MeshError {
+    InvalidTimeout,
+    InvalidThreshold,
+    InvalidConfig,
+    EmptyBackendPool,
+    ClockMovedBackwards,
+    RetryLimitExceeded,
+    RetryBudgetExhausted,
+    CircuitOpen,
+    ProbeLimitReached,
+    BulkheadFull,
+    AllEndpointsOpen,
+    EndpointNotFound,
+    ServiceNotFound,
+    InvalidRelease,
+}
+
+/// Converts a `MeshError` variant to its stable lowercase identifier string.
+pub fn MeshError.as_str(e: MeshError) -> str {
+    match e {
+        .InvalidTimeout => "invalid_timeout",
+        .InvalidThreshold => "invalid_threshold",
+        .InvalidConfig => "invalid_config",
+        .EmptyBackendPool => "empty_backend_pool",
+        .ClockMovedBackwards => "clock_moved_backwards",
+        .RetryLimitExceeded => "retry_limit_exceeded",
+        .RetryBudgetExhausted => "retry_budget_exhausted",
+        .CircuitOpen => "circuit_open",
+        .ProbeLimitReached => "probe_limit_reached",
+        .BulkheadFull => "bulkhead_full",
+        .AllEndpointsOpen => "all_endpoints_open",
+        .EndpointNotFound => "endpoint_not_found",
+        .ServiceNotFound => "service_not_found",
+        .InvalidRelease => "invalid_release",
+    }
+}
+
+/// Mixes a 64-bit integer with SplitMix64 finalizer arithmetic.
+pub fn splitmix64(x: u64) -> u64 {
+    let z = x.wrapping_add(SM_INC)
+    z = (z ^ (z >> 30u64)).wrapping_mul(SM_MUL1)
+    z = (z ^ (z >> 27u64)).wrapping_mul(SM_MUL2)
+    z ^ (z >> 31u64)
+}
+
+/// Deterministic xorshift64* PRNG seeded through SplitMix64.
+@derive(Copy)
+pub struct MeshRng {
+    pub state: u64,
+}
+
+/// Creates a deterministic PRNG initialized from `seed`.
+pub fn MeshRng.new(seed: u64) -> MeshRng {
+    let mixed = splitmix64(seed)
+    MeshRng { state: if mixed == 0u64 { FALLBACK_SEED } else { mixed } }
+}
+
+/// Advances the generator and returns the next 64-bit pseudorandom integer.
+pub fn MeshRng.next_u64(mut rng: MeshRng) -> u64 {
+    let x = if rng.state == 0u64 { FALLBACK_SEED } else { rng.state }
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    rng.state = x
+    x.wrapping_mul(XS_MUL)
+}
+
+/// Returns a deterministic value uniformly reduced into `[lo, hi]` inclusive.
+pub fn MeshRng.next_u64_inclusive(mut rng: MeshRng, lo: u64, hi: u64) -> u64 {
+    if hi <= lo {
+        return lo
+    }
+    let span = hi - lo
+    if span == MAX_U64 {
+        return rng.next_u64()
+    }
+    lo + (rng.next_u64() % (span + 1u64))
+}
+
+/// Operational state of a `CircuitBreaker`.
+@derive(Copy)
+pub enum CircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+/// Converts a `CircuitState` to a stable numeric tag (`0`, `1`, `2`).
+pub fn CircuitState.to_u8(s: CircuitState) -> u8 {
+    match s {
+        .Closed => 0u8,
+        .Open => 1u8,
+        .HalfOpen => 2u8,
+    }
+}
+
+/// Returns the lowercase JSON name of a `CircuitState`.
+pub fn CircuitState.as_str(s: CircuitState) -> str {
+    match s {
+        .Closed => "closed",
+        .Open => "open",
+        .HalfOpen => "half_open",
+    }
+}
+
+/// Reason recorded for a `CircuitBreaker` state transition.
+@derive(Copy)
+pub enum TransitionReason {
+    ConsecutiveFailures,
+    FailureRateExceeded,
+    CooldownElapsed,
+    ProbeSucceeded,
+    ProbeFailed,
+    ManualReset,
+}
+
+/// Returns the lowercase JSON name of a `TransitionReason`.
+pub fn TransitionReason.as_str(r: TransitionReason) -> str {
+    match r {
+        .ConsecutiveFailures => "consecutive_failures",
+        .FailureRateExceeded => "failure_rate_exceeded",
+        .CooldownElapsed => "cooldown_elapsed",
+        .ProbeSucceeded => "probe_succeeded",
+        .ProbeFailed => "probe_failed",
+        .ManualReset => "manual_reset",
+    }
+}
+
+/// Audit log record emitted whenever a `CircuitBreaker` changes state.
+@derive(Copy)
+pub struct TransitionRecord {
+    pub timestamp_ms: u64,
+    pub from_state: CircuitState,
+    pub to_state: CircuitState,
+    pub reason: TransitionReason,
+    pub consecutive_failures: u64,
+    pub window_failure_rate: f64,
+}
+
+priv fn push_transition_json(mut out: std.bytes.Bytes, rec: TransitionRecord) {
+    out.push_str("{\"timestamp_ms\":")
+    out.push_u64(rec.timestamp_ms)
+    out.push_str(",\"from\":")
+    push_json_str(mut out, rec.from_state.as_str())
+    out.push_str(",\"to\":")
+    push_json_str(mut out, rec.to_state.as_str())
+    out.push_str(",\"reason\":")
+    push_json_str(mut out, rec.reason.as_str())
+    out.push_str(",\"consecutive_failures\":")
+    out.push_u64(rec.consecutive_failures)
+    out.push_str(",\"window_failure_rate\":")
+    push_f64_fmt(mut out, rec.window_failure_rate)
+    out.push_str("}")
+}
+
+/// Configuration parameters for a `CircuitBreaker`.
+@derive(Copy)
+pub struct CircuitBreakerConfig {
+    pub failure_rate_threshold: f64,
+    pub window_size: u64,
+    pub min_calls_in_window: u64,
+    pub consecutive_failure_threshold: u64,
+    pub cooldown_ms: u64,
+    pub half_open_max_probes: u64,
+    pub half_open_success_threshold: u64,
+    pub max_audit_entries: u64,
+}
+
+/// Returns a balanced default `CircuitBreakerConfig`.
+pub fn CircuitBreakerConfig.default() -> CircuitBreakerConfig {
+    CircuitBreakerConfig {
+        failure_rate_threshold: 0.5f64,
+        window_size: 10u64,
+        min_calls_in_window: 4u64,
+        consecutive_failure_threshold: 3u64,
+        cooldown_ms: 5000u64,
+        half_open_max_probes: 2u64,
+        half_open_success_threshold: 2u64,
+        max_audit_entries: DEFAULT_MAX_AUDIT_ENTRIES,
+    }
+}
+
+/// Validates a `CircuitBreakerConfig` against strict threshold and timeout bounds.
+pub fn CircuitBreakerConfig.validate(cfg: CircuitBreakerConfig) -> Result<(), MeshError> {
+    if cfg.cooldown_ms == 0u64 {
+        return .Err(.InvalidTimeout)
+    }
+    if !std.f64.is_finite(cfg.failure_rate_threshold) ||
+        cfg.failure_rate_threshold <= 0.0f64 ||
+        cfg.failure_rate_threshold > 1.0f64 {
+        return .Err(.InvalidThreshold)
+    }
+    if cfg.window_size == 0u64 ||
+        cfg.min_calls_in_window == 0u64 ||
+        cfg.min_calls_in_window > cfg.window_size ||
+        cfg.consecutive_failure_threshold == 0u64 ||
+        cfg.half_open_max_probes == 0u64 ||
+        cfg.half_open_success_threshold == 0u64 ||
+        cfg.max_audit_entries == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+    .Ok(())
+}
+
+/// Pure deterministic circuit breaker with sliding failure-rate and consecutive-failure triggers.
+pub struct CircuitBreaker {
+    pub config: CircuitBreakerConfig,
+    pub state: CircuitState,
+    pub opened_at_ms: u64,
+    pub has_clock: bool,
+    pub last_ms: u64,
+    pub consecutive_failures: u64,
+    pub half_open_in_flight: u64,
+    pub half_open_successes: u64,
+    pub total_allowed: u64,
+    pub total_rejected: u64,
+    pub total_successes: u64,
+    pub total_failures: u64,
+    pub transition_count: u64,
+    pub window: Vec<bool>,
+    pub window_pos: u64,
+    pub window_count: u64,
+    pub window_failures: u64,
+    pub audit: Vec<TransitionRecord>,
+}
+
+/// Constructs a closed `CircuitBreaker` after validating `cfg`.
+pub fn CircuitBreaker.new(cfg: CircuitBreakerConfig) -> Result<CircuitBreaker, MeshError> {
+    cfg.validate()?
+    let win: Vec<bool> = []
+    for _i in 0u64..cfg.window_size {
+        win.push(true)
+    }
+    .Ok(CircuitBreaker {
+        config: cfg,
+        state: .Closed,
+        opened_at_ms: 0u64,
+        has_clock: false,
+        last_ms: 0u64,
+        consecutive_failures: 0u64,
+        half_open_in_flight: 0u64,
+        half_open_successes: 0u64,
+        total_allowed: 0u64,
+        total_rejected: 0u64,
+        total_successes: 0u64,
+        total_failures: 0u64,
+        transition_count: 0u64,
+        window: win,
+        window_pos: 0u64,
+        window_count: 0u64,
+        window_failures: 0u64,
+        audit: [],
+    })
+}
+
+/// Returns the current `CircuitState`.
+pub fn CircuitBreaker.current_state(cb: CircuitBreaker) -> CircuitState {
+    cb.state
+}
+
+/// Computes the failure rate in `[0.0, 1.0]` over the active sliding window.
+pub fn CircuitBreaker.failure_rate(cb: CircuitBreaker) -> f64 {
+    if cb.window_count == 0u64 {
+        return 0.0f64
+    }
+    cb.window_failures.to_f64() / cb.window_count.to_f64()
+}
+
+/// Returns a cloned copy of the retained transition audit log.
+pub fn CircuitBreaker.audit_log(cb: CircuitBreaker) -> Vec<TransitionRecord> {
+    let out: Vec<TransitionRecord> = []
+    for i in 0u64..cb.audit.len() {
+        out.push(cb.audit[i])
+    }
+    out
+}
+
+priv fn cb_clear_window(mut cb: CircuitBreaker) {
+    cb.window_pos = 0u64
+    cb.window_count = 0u64
+    cb.window_failures = 0u64
+    for elem in mut cb.window {
+        elem = true
+    }
+}
+
+priv fn cb_push_window(mut cb: CircuitBreaker, ok: bool) {
+    let cap = cb.config.window_size
+    if cap == 0u64 {
+        return
+    }
+    if cb.window_count == cap {
+        let old_ok = cb.window[cb.window_pos]
+        if !old_ok && cb.window_failures > 0u64 {
+            cb.window_failures -= 1u64
+        }
+    } else {
+        cb.window_count += 1u64
+    }
+    cb.window[cb.window_pos] = ok
+    if !ok {
+        cb.window_failures += 1u64
+    }
+    cb.window_pos = (cb.window_pos + 1u64) % cap
+}
+
+priv fn cb_record_transition(
+    mut cb: CircuitBreaker,
+    now_ms: u64,
+    next_state: CircuitState,
+    reason: TransitionReason,
+) {
+    let from = cb.state
+    let rec = TransitionRecord {
+        timestamp_ms: now_ms,
+        from_state: from,
+        to_state: next_state,
+        reason: reason,
+        consecutive_failures: cb.consecutive_failures,
+        window_failure_rate: cb.failure_rate(),
+    }
+    cb.state = next_state
+    cb.transition_count = sat_add_u64(cb.transition_count, 1u64)
+    if cb.audit.len() >= cb.config.max_audit_entries {
+        let trimmed: Vec<TransitionRecord> = []
+        for i in 1u64..cb.audit.len() {
+            trimmed.push(cb.audit[i])
+        }
+        cb.audit = trimmed
+    }
+    cb.audit.push(rec)
+}
+
+priv fn cb_check_clock(mut cb: CircuitBreaker, now_ms: u64) -> Result<(), MeshError> {
+    if cb.has_clock && now_ms < cb.last_ms {
+        return .Err(.ClockMovedBackwards)
+    }
+    cb.has_clock = true
+    cb.last_ms = now_ms
+    .Ok(())
+}
+
+/// Checks whether the breaker can accept a request without consuming a half-open probe slot.
+pub fn CircuitBreaker.can_accept_peek(mut cb: CircuitBreaker, now_ms: u64) -> Result<bool, MeshError> {
+    cb_check_clock(mut cb, now_ms)?
+    match cb.state {
+        .Closed => .Ok(true),
+        .Open => {
+            if now_ms - cb.opened_at_ms >= cb.config.cooldown_ms {
+                cb.half_open_in_flight = 0u64
+                cb.half_open_successes = 0u64
+                cb_record_transition(mut cb, now_ms, .HalfOpen, .CooldownElapsed)
+                return .Ok(true)
+            }
+            .Ok(false)
+        }
+        .HalfOpen => .Ok(cb.half_open_in_flight < cb.config.half_open_max_probes),
+    }
+}
+
+/// Evaluates whether a request is admitted at `now_ms`, advancing `Open -> HalfOpen` after cooldown.
+pub fn CircuitBreaker.allow_request(mut cb: CircuitBreaker, now_ms: u64) -> Result<bool, MeshError> {
+    let eligible = cb.can_accept_peek(now_ms)?
+    if !eligible {
+        cb.total_rejected = sat_add_u64(cb.total_rejected, 1u64)
+        return .Ok(false)
+    }
+    match cb.state {
+        .HalfOpen => {
+            cb.half_open_in_flight = sat_add_u64(cb.half_open_in_flight, 1u64)
+        }
+        _ => {}
+    }
+    cb.total_allowed = sat_add_u64(cb.total_allowed, 1u64)
+    .Ok(true)
+}
+
+/// Records a successful call at `now_ms` and returns the resulting `CircuitState`.
+pub fn CircuitBreaker.record_success(mut cb: CircuitBreaker, now_ms: u64) -> Result<CircuitState, MeshError> {
+    cb_check_clock(mut cb, now_ms)?
+    cb.total_successes = sat_add_u64(cb.total_successes, 1u64)
+    match cb.state {
+        .Closed => {
+            cb_push_window(mut cb, true)
+            cb.consecutive_failures = 0u64
+        }
+        .HalfOpen => {
+            if cb.half_open_in_flight > 0u64 {
+                cb.half_open_in_flight -= 1u64
+            }
+            cb.half_open_successes = sat_add_u64(cb.half_open_successes, 1u64)
+            if cb.half_open_successes >= cb.config.half_open_success_threshold {
+                cb.consecutive_failures = 0u64
+                cb.half_open_in_flight = 0u64
+                cb.half_open_successes = 0u64
+                cb_clear_window(mut cb)
+                cb_record_transition(mut cb, now_ms, .Closed, .ProbeSucceeded)
+            }
+        }
+        .Open => {}
+    }
+    .Ok(cb.state)
+}
+
+/// Records a failed call at `now_ms`, tripping or re-opening the breaker when thresholds fire.
+pub fn CircuitBreaker.record_failure(mut cb: CircuitBreaker, now_ms: u64) -> Result<CircuitState, MeshError> {
+    cb_check_clock(mut cb, now_ms)?
+    cb.total_failures = sat_add_u64(cb.total_failures, 1u64)
+    match cb.state {
+        .Closed => {
+            cb_push_window(mut cb, false)
+            cb.consecutive_failures = sat_add_u64(cb.consecutive_failures, 1u64)
+            if cb.consecutive_failures >= cb.config.consecutive_failure_threshold {
+                cb.opened_at_ms = now_ms
+                cb.half_open_in_flight = 0u64
+                cb.half_open_successes = 0u64
+                cb_record_transition(mut cb, now_ms, .Open, .ConsecutiveFailures)
+            } else if cb.window_count >= cb.config.min_calls_in_window &&
+                cb.failure_rate() >= cb.config.failure_rate_threshold {
+                cb.opened_at_ms = now_ms
+                cb.half_open_in_flight = 0u64
+                cb.half_open_successes = 0u64
+                cb_record_transition(mut cb, now_ms, .Open, .FailureRateExceeded)
+            }
+        }
+        .HalfOpen => {
+            cb.consecutive_failures = sat_add_u64(cb.consecutive_failures, 1u64)
+            cb.opened_at_ms = now_ms
+            cb.half_open_in_flight = 0u64
+            cb.half_open_successes = 0u64
+            cb_record_transition(mut cb, now_ms, .Open, .ProbeFailed)
+        }
+        .Open => {}
+    }
+    .Ok(cb.state)
+}
+
+/// Resets the breaker to `Closed`, clearing failure counters and sliding window state.
+pub fn CircuitBreaker.reset(mut cb: CircuitBreaker, now_ms: u64) -> Result<(), MeshError> {
+    cb_check_clock(mut cb, now_ms)?
+    cb.consecutive_failures = 0u64
+    cb.half_open_in_flight = 0u64
+    cb.half_open_successes = 0u64
+    cb.opened_at_ms = 0u64
+    cb_clear_window(mut cb)
+    match cb.state {
+        .Closed => {}
+        _ => cb_record_transition(mut cb, now_ms, .Closed, .ManualReset),
+    }
+    .Ok(())
+}
+
+/// Renders a deterministic JSON snapshot of the circuit breaker state and transition log.
+pub fn CircuitBreaker.snapshot_json(cb: CircuitBreaker) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + cb.audit.len() * 128u64)
+    out.push_str("{\"state\":")
+    push_json_str(mut out, cb.state.as_str())
+    out.push_str(",\"consecutive_failures\":")
+    out.push_u64(cb.consecutive_failures)
+    out.push_str(",\"window_count\":")
+    out.push_u64(cb.window_count)
+    out.push_str(",\"window_failures\":")
+    out.push_u64(cb.window_failures)
+    out.push_str(",\"failure_rate\":")
+    push_f64_fmt(mut out, cb.failure_rate())
+    out.push_str(",\"half_open_in_flight\":")
+    out.push_u64(cb.half_open_in_flight)
+    out.push_str(",\"half_open_successes\":")
+    out.push_u64(cb.half_open_successes)
+    out.push_str(",\"total_allowed\":")
+    out.push_u64(cb.total_allowed)
+    out.push_str(",\"total_rejected\":")
+    out.push_u64(cb.total_rejected)
+    out.push_str(",\"total_successes\":")
+    out.push_u64(cb.total_successes)
+    out.push_str(",\"total_failures\":")
+    out.push_u64(cb.total_failures)
+    out.push_str(",\"transition_count\":")
+    out.push_u64(cb.transition_count)
+    out.push_str(",\"audit\":[")
+    for i in 0u64..cb.audit.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_transition_json(mut out, cb.audit[i])
+    }
+    out.push_str("]}")
+    bytes_to_str_safe(out)
+}
+
+/// Configuration for a concurrency-limiting `Bulkhead`.
+@derive(Copy)
+pub struct BulkheadConfig {
+    pub max_concurrent: u64,
+    pub max_queue: u64,
+    pub max_queue_wait_ms: u64,
+}
+
+/// Returns a default `BulkheadConfig`.
+pub fn BulkheadConfig.default() -> BulkheadConfig {
+    BulkheadConfig {
+        max_concurrent: 4u64,
+        max_queue: 8u64,
+        max_queue_wait_ms: 1000u64,
+    }
+}
+
+/// Validates a `BulkheadConfig` against zero concurrency or zero queue wait timeout.
+pub fn BulkheadConfig.validate(cfg: BulkheadConfig) -> Result<(), MeshError> {
+    if cfg.max_queue_wait_ms == 0u64 {
+        return .Err(.InvalidTimeout)
+    }
+    if cfg.max_concurrent == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+    .Ok(())
+}
+
+/// Decision returned by `Bulkhead.try_acquire`.
+@derive(Copy)
+pub enum BulkheadDecision {
+    Admitted,
+    Queued(u64),
+    RejectedFull,
+}
+
+/// Queued waiter entry guarded by `deadline_ms`.
+@derive(Copy)
+pub struct WaiterEntry {
+    pub ticket: u64,
+    pub enqueued_at_ms: u64,
+    pub deadline_ms: u64,
+}
+
+/// Per-service permit pool with bounded wait queue and expiration guard.
+pub struct Bulkhead {
+    pub config: BulkheadConfig,
+    pub active: u64,
+    pub peak_active: u64,
+    pub next_ticket: u64,
+    pub has_clock: bool,
+    pub last_ms: u64,
+    pub waiters: Vec<WaiterEntry>,
+    pub accepted_total: u64,
+    pub queued_total: u64,
+    pub rejected_total: u64,
+    pub queue_timeouts_total: u64,
+    pub released_total: u64,
+}
+
+/// Creates a validated `Bulkhead`.
+pub fn Bulkhead.new(cfg: BulkheadConfig) -> Result<Bulkhead, MeshError> {
+    cfg.validate()?
+    .Ok(Bulkhead {
+        config: cfg,
+        active: 0u64,
+        peak_active: 0u64,
+        next_ticket: 1u64,
+        has_clock: false,
+        last_ms: 0u64,
+        waiters: [],
+        accepted_total: 0u64,
+        queued_total: 0u64,
+        rejected_total: 0u64,
+        queue_timeouts_total: 0u64,
+        released_total: 0u64,
+    })
+}
+
+priv fn bh_check_clock(mut bh: Bulkhead, now_ms: u64) -> Result<(), MeshError> {
+    if bh.has_clock && now_ms < bh.last_ms {
+        return .Err(.ClockMovedBackwards)
+    }
+    bh.has_clock = true
+    bh.last_ms = now_ms
+    .Ok(())
+}
+
+/// Evicts queued waiters whose wait deadline elapsed prior to `now_ms`.
+pub fn Bulkhead.prune_expired_waiters(mut bh: Bulkhead, now_ms: u64) -> Result<u64, MeshError> {
+    bh_check_clock(mut bh, now_ms)?
+    if bh.waiters.len() == 0u64 {
+        return .Ok(0u64)
+    }
+    let kept: Vec<WaiterEntry> = []
+    let expired = 0u64
+    for i in 0u64..bh.waiters.len() {
+        let w = bh.waiters[i]
+        if now_ms > w.deadline_ms {
+            expired = sat_add_u64(expired, 1u64)
+        } else {
+            kept.push(w)
+        }
+    }
+    bh.waiters = kept
+    bh.queue_timeouts_total = sat_add_u64(bh.queue_timeouts_total, expired)
+    .Ok(expired)
+}
+
+/// Returns `true` if a caller can acquire a permit immediately without queueing.
+pub fn Bulkhead.can_admit_immediate(mut bh: Bulkhead, now_ms: u64) -> Result<bool, MeshError> {
+    let _ = bh.prune_expired_waiters(now_ms)?
+    .Ok(bh.active < bh.config.max_concurrent && bh.waiters.len() == 0u64)
+}
+
+/// Attempts to acquire a permit or enqueue a bounded waiter at `now_ms`.
+pub fn Bulkhead.try_acquire(mut bh: Bulkhead, now_ms: u64) -> Result<BulkheadDecision, MeshError> {
+    let _ = bh.prune_expired_waiters(now_ms)?
+    if bh.active < bh.config.max_concurrent && bh.waiters.len() == 0u64 {
+        bh.active += 1u64
+        if bh.active > bh.peak_active {
+            bh.peak_active = bh.active
+        }
+        bh.accepted_total = sat_add_u64(bh.accepted_total, 1u64)
+        return .Ok(.Admitted)
+    }
+    if bh.waiters.len() < bh.config.max_queue {
+        let ticket = bh.next_ticket
+        bh.next_ticket = sat_add_u64(bh.next_ticket, 1u64)
+        let entry = WaiterEntry {
+            ticket: ticket,
+            enqueued_at_ms: now_ms,
+            deadline_ms: sat_add_u64(now_ms, bh.config.max_queue_wait_ms),
+        }
+        bh.waiters.push(entry)
+        bh.queued_total = sat_add_u64(bh.queued_total, 1u64)
+        return .Ok(.Queued(ticket))
+    }
+    bh.rejected_total = sat_add_u64(bh.rejected_total, 1u64)
+    .Ok(.RejectedFull)
+}
+
+/// Releases an active permit and promotes the oldest non-expired waiter if one exists.
+pub fn Bulkhead.release(mut bh: Bulkhead, now_ms: u64) -> Result<Option<u64>, MeshError> {
+    let _ = bh.prune_expired_waiters(now_ms)?
+    if bh.active == 0u64 {
+        return .Err(.InvalidRelease)
+    }
+    bh.active -= 1u64
+    bh.released_total = sat_add_u64(bh.released_total, 1u64)
+    if bh.waiters.len() > 0u64 {
+        let promoted = bh.waiters[0u64]
+        let rest: Vec<WaiterEntry> = []
+        for i in 1u64..bh.waiters.len() {
+            rest.push(bh.waiters[i])
+        }
+        bh.waiters = rest
+        bh.active += 1u64
+        if bh.active > bh.peak_active {
+            bh.peak_active = bh.active
+        }
+        bh.accepted_total = sat_add_u64(bh.accepted_total, 1u64)
+        return .Ok(.Some(promoted.ticket))
+    }
+    .Ok(.None)
+}
+
+/// Cancels a queued waiter ticket if still waiting; returns whether it was removed.
+pub fn Bulkhead.cancel_waiter(mut bh: Bulkhead, ticket: u64, now_ms: u64) -> Result<bool, MeshError> {
+    let _ = bh.prune_expired_waiters(now_ms)?
+    let kept: Vec<WaiterEntry> = []
+    let removed = false
+    for i in 0u64..bh.waiters.len() {
+        let w = bh.waiters[i]
+        if w.ticket == ticket {
+            removed = true
+        } else {
+            kept.push(w)
+        }
+    }
+    bh.waiters = kept
+    .Ok(removed)
+}
+
+/// Returns the number of currently queued waiters.
+pub fn Bulkhead.queued_count(bh: Bulkhead) -> u64 {
+    bh.waiters.len()
+}
+
+/// Renders a deterministic JSON snapshot of bulkhead utilization and counters.
+pub fn Bulkhead.snapshot_json(bh: Bulkhead) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"max_concurrent\":")
+    out.push_u64(bh.config.max_concurrent)
+    out.push_str(",\"max_queue\":")
+    out.push_u64(bh.config.max_queue)
+    out.push_str(",\"max_queue_wait_ms\":")
+    out.push_u64(bh.config.max_queue_wait_ms)
+    out.push_str(",\"active\":")
+    out.push_u64(bh.active)
+    out.push_str(",\"queued\":")
+    out.push_u64(bh.waiters.len())
+    out.push_str(",\"peak_active\":")
+    out.push_u64(bh.peak_active)
+    out.push_str(",\"accepted_total\":")
+    out.push_u64(bh.accepted_total)
+    out.push_str(",\"queued_total\":")
+    out.push_u64(bh.queued_total)
+    out.push_str(",\"rejected_total\":")
+    out.push_u64(bh.rejected_total)
+    out.push_str(",\"queue_timeouts_total\":")
+    out.push_u64(bh.queue_timeouts_total)
+    out.push_str(",\"released_total\":")
+    out.push_u64(bh.released_total)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+/// Named bulkhead entry stored inside a `BulkheadPool`.
+pub struct ServiceBulkhead {
+    pub service: str,
+    pub bulkhead: Bulkhead,
+}
+
+/// Registry managing independent per-service `Bulkhead` permit pools.
+pub struct BulkheadPool {
+    pub services: Vec<ServiceBulkhead>,
+}
+
+/// Creates an empty `BulkheadPool`.
+pub fn BulkheadPool.new() -> BulkheadPool {
+    BulkheadPool { services: [] }
+}
+
+priv fn find_service_idx(pool: BulkheadPool, service: str) -> Option<u64> {
+    for i in 0u64..pool.services.len() {
+        if str_eq(pool.services[i].service, service) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Registers a service permit pool; rejects empty or duplicate service names.
+pub fn BulkheadPool.register_service(
+    mut pool: BulkheadPool,
+    service: str,
+    cfg: BulkheadConfig,
+) -> Result<(), MeshError> {
+    if service.len() == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+    match find_service_idx(pool, service) {
+        .Some(_) => return .Err(.InvalidConfig),
+        .None => {}
+    }
+    let bh = Bulkhead.new(cfg)?
+    pool.services.push(ServiceBulkhead { service: service.clone(), bulkhead: bh })
+    .Ok(())
+}
+
+/// Attempts to acquire a permit from the named service bulkhead.
+pub fn BulkheadPool.try_acquire(
+    mut pool: BulkheadPool,
+    service: str,
+    now_ms: u64,
+) -> Result<BulkheadDecision, MeshError> {
+    match find_service_idx(pool, service) {
+        .Some(idx) => pool.services[idx].bulkhead.try_acquire(now_ms),
+        .None => .Err(.ServiceNotFound),
+    }
+}
+
+/// Releases an active permit back to the named service bulkhead.
+pub fn BulkheadPool.release(
+    mut pool: BulkheadPool,
+    service: str,
+    now_ms: u64,
+) -> Result<Option<u64>, MeshError> {
+    match find_service_idx(pool, service) {
+        .Some(idx) => pool.services[idx].bulkhead.release(now_ms),
+        .None => .Err(.ServiceNotFound),
+    }
+}
+
+/// Prunes expired waiters across all registered service pools and returns total evicted.
+pub fn BulkheadPool.prune_all(mut pool: BulkheadPool, now_ms: u64) -> Result<u64, MeshError> {
+    let total = 0u64
+    for i in 0u64..pool.services.len() {
+        let evicted = pool.services[i].bulkhead.prune_expired_waiters(now_ms)?
+        total = sat_add_u64(total, evicted)
+    }
+    .Ok(total)
+}
+
+/// Renders a deterministic JSON snapshot of every registered service bulkhead.
+pub fn BulkheadPool.snapshot_json(pool: BulkheadPool) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + pool.services.len() * 256u64)
+    out.push_str("{\"services\":[")
+    for i in 0u64..pool.services.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("{\"service\":")
+        push_json_str(mut out, pool.services[i].service)
+        out.push_str(",\"bulkhead\":")
+        out.push_str(pool.services[i].bulkhead.snapshot_json())
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    bytes_to_str_safe(out)
+}
+
+/// Backoff schedule mode used by `RetryPolicy`.
+@derive(Copy)
+pub enum BackoffMode {
+    Fixed,
+    Exponential,
+    FullJitter,
+    DecorrelatedJitter,
+}
+
+/// Returns the lowercase JSON name of a `BackoffMode`.
+pub fn BackoffMode.as_str(m: BackoffMode) -> str {
+    match m {
+        .Fixed => "fixed",
+        .Exponential => "exponential",
+        .FullJitter => "full_jitter",
+        .DecorrelatedJitter => "decorrelated_jitter",
+    }
+}
+
+/// Reason a retry attempt was allowed or suppressed.
+@derive(Copy)
+pub enum RetryReason {
+    Allowed,
+    MaxRetriesReached,
+    BudgetExhausted,
+}
+
+/// Returns the lowercase JSON name of a `RetryReason`.
+pub fn RetryReason.as_str(r: RetryReason) -> str {
+    match r {
+        .Allowed => "allowed",
+        .MaxRetriesReached => "max_retries_reached",
+        .BudgetExhausted => "budget_exhausted",
+    }
+}
+
+/// Result returned by `RetryPolicy.decide_retry`.
+@derive(Copy)
+pub struct RetryDecision {
+    pub allowed: bool,
+    pub delay_ms: u64,
+    pub attempt: u64,
+    pub reason: RetryReason,
+}
+
+/// Configuration for a sliding-window retry budget capping retry amplification.
+@derive(Copy)
+pub struct RetryBudgetConfig {
+    pub window_ms: u64,
+    pub max_retry_ratio: f64,
+    pub min_retries_per_window: u64,
+    pub hard_cap_per_window: u64,
+}
+
+/// Returns a balanced default `RetryBudgetConfig` (20% ratio, min 2, hard cap 50 per 10s).
+pub fn RetryBudgetConfig.default() -> RetryBudgetConfig {
+    RetryBudgetConfig {
+        window_ms: 10000u64,
+        max_retry_ratio: 0.2f64,
+        min_retries_per_window: 2u64,
+        hard_cap_per_window: 50u64,
+    }
+}
+
+/// Validates a `RetryBudgetConfig` against zero timeouts, bad ratios, and inconsistent caps.
+pub fn RetryBudgetConfig.validate(cfg: RetryBudgetConfig) -> Result<(), MeshError> {
+    if cfg.window_ms == 0u64 {
+        return .Err(.InvalidTimeout)
+    }
+    if !std.f64.is_finite(cfg.max_retry_ratio) ||
+        cfg.max_retry_ratio <= 0.0f64 ||
+        cfg.max_retry_ratio > 1.0f64 {
+        return .Err(.InvalidThreshold)
+    }
+    if cfg.hard_cap_per_window == 0u64 || cfg.min_retries_per_window > cfg.hard_cap_per_window {
+        return .Err(.InvalidConfig)
+    }
+    .Ok(())
+}
+
+/// Windowed retry budget preventing retries from amplifying overload storms.
+pub struct RetryBudget {
+    pub config: RetryBudgetConfig,
+    pub has_clock: bool,
+    pub last_ms: u64,
+    pub window_start_ms: u64,
+    pub requests_in_window: u64,
+    pub retries_in_window: u64,
+    pub total_requests: u64,
+    pub total_retries_granted: u64,
+    pub total_retries_denied: u64,
+}
+
+/// Creates a validated `RetryBudget`.
+pub fn RetryBudget.new(cfg: RetryBudgetConfig) -> Result<RetryBudget, MeshError> {
+    cfg.validate()?
+    .Ok(RetryBudget {
+        config: cfg,
+        has_clock: false,
+        last_ms: 0u64,
+        window_start_ms: 0u64,
+        requests_in_window: 0u64,
+        retries_in_window: 0u64,
+        total_requests: 0u64,
+        total_retries_granted: 0u64,
+        total_retries_denied: 0u64,
+    })
+}
+
+priv fn rb_advance_clock(mut rb: RetryBudget, now_ms: u64) -> Result<(), MeshError> {
+    if rb.has_clock && now_ms < rb.last_ms {
+        return .Err(.ClockMovedBackwards)
+    }
+    if !rb.has_clock {
+        rb.has_clock = true
+        rb.last_ms = now_ms
+        rb.window_start_ms = now_ms
+        return .Ok(())
+    }
+    rb.last_ms = now_ms
+    if now_ms - rb.window_start_ms >= rb.config.window_ms {
+        rb.window_start_ms = now_ms
+        rb.requests_in_window = 0u64
+        rb.retries_in_window = 0u64
+    }
+    .Ok(())
+}
+
+priv fn rb_effective_cap(rb: RetryBudget) -> u64 {
+    let ratio_f = rb.requests_in_window.to_f64() * rb.config.max_retry_ratio
+    let ratio_cap = if !std.f64.is_finite(ratio_f) || ratio_f <= 0.0f64 {
+        0u64
+    } else if ratio_f >= rb.config.hard_cap_per_window.to_f64() {
+        rb.config.hard_cap_per_window
+    } else {
+        ratio_f.to_u64()
+    }
+    min_u64(rb.config.hard_cap_per_window, max_u64(rb.config.min_retries_per_window, ratio_cap))
+}
+
+/// Records one original outbound request into the current retry-budget window.
+pub fn RetryBudget.record_request(mut rb: RetryBudget, now_ms: u64) -> Result<(), MeshError> {
+    rb_advance_clock(mut rb, now_ms)?
+    rb.requests_in_window = sat_add_u64(rb.requests_in_window, 1u64)
+    rb.total_requests = sat_add_u64(rb.total_requests, 1u64)
+    .Ok(())
+}
+
+/// Returns the number of retry tokens remaining in the current window.
+pub fn RetryBudget.remaining_retries(mut rb: RetryBudget, now_ms: u64) -> Result<u64, MeshError> {
+    rb_advance_clock(mut rb, now_ms)?
+    let cap = rb_effective_cap(rb)
+    if rb.retries_in_window >= cap {
+        .Ok(0u64)
+    } else {
+        .Ok(cap - rb.retries_in_window)
+    }
+}
+
+/// Attempts to consume one retry token from the current budget window.
+pub fn RetryBudget.try_consume_retry(mut rb: RetryBudget, now_ms: u64) -> Result<bool, MeshError> {
+    rb_advance_clock(mut rb, now_ms)?
+    let cap = rb_effective_cap(rb)
+    if rb.retries_in_window < cap {
+        rb.retries_in_window = sat_add_u64(rb.retries_in_window, 1u64)
+        rb.total_retries_granted = sat_add_u64(rb.total_retries_granted, 1u64)
+        return .Ok(true)
+    }
+    rb.total_retries_denied = sat_add_u64(rb.total_retries_denied, 1u64)
+    .Ok(false)
+}
+
+/// Renders a deterministic JSON snapshot of retry budget state.
+pub fn RetryBudget.snapshot_json(rb: RetryBudget) -> str {
+    let out = std.bytes.Bytes.with_capacity(224u64)
+    out.push_str("{\"window_ms\":")
+    out.push_u64(rb.config.window_ms)
+    out.push_str(",\"max_retry_ratio\":")
+    push_f64_fmt(mut out, rb.config.max_retry_ratio)
+    out.push_str(",\"min_retries_per_window\":")
+    out.push_u64(rb.config.min_retries_per_window)
+    out.push_str(",\"hard_cap_per_window\":")
+    out.push_u64(rb.config.hard_cap_per_window)
+    out.push_str(",\"requests_in_window\":")
+    out.push_u64(rb.requests_in_window)
+    out.push_str(",\"retries_in_window\":")
+    out.push_u64(rb.retries_in_window)
+    out.push_str(",\"total_requests\":")
+    out.push_u64(rb.total_requests)
+    out.push_str(",\"total_retries_granted\":")
+    out.push_u64(rb.total_retries_granted)
+    out.push_str(",\"total_retries_denied\":")
+    out.push_u64(rb.total_retries_denied)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+/// Deterministic retry backoff policy with fixed, exponential, and seeded jitter modes.
+@derive(Copy)
+pub struct RetryPolicy {
+    pub mode: BackoffMode,
+    pub base_delay_ms: u64,
+    pub max_delay_ms: u64,
+    pub multiplier: f64,
+    pub max_retries: u64,
+}
+
+/// Returns a default exponential full-jitter retry policy.
+pub fn RetryPolicy.default() -> RetryPolicy {
+    RetryPolicy {
+        mode: .FullJitter,
+        base_delay_ms: 50u64,
+        max_delay_ms: 2000u64,
+        multiplier: 2.0f64,
+        max_retries: 4u64,
+    }
+}
+
+/// Validates a `RetryPolicy` against zero delays, bad multiplier, or excessive retry cap.
+pub fn RetryPolicy.validate(p: RetryPolicy) -> Result<(), MeshError> {
+    if p.base_delay_ms == 0u64 || p.max_delay_ms == 0u64 {
+        return .Err(.InvalidTimeout)
+    }
+    if p.base_delay_ms > p.max_delay_ms {
+        return .Err(.InvalidConfig)
+    }
+    if !std.f64.is_finite(p.multiplier) || p.multiplier < 1.0f64 {
+        return .Err(.InvalidThreshold)
+    }
+    if p.max_retries > MAX_ALLOWED_RETRIES {
+        return .Err(.InvalidConfig)
+    }
+    .Ok(())
+}
+
+/// Constructs a validated `RetryPolicy`.
+pub fn RetryPolicy.new(
+    mode: BackoffMode,
+    base_delay_ms: u64,
+    max_delay_ms: u64,
+    multiplier: f64,
+    max_retries: u64,
+) -> Result<RetryPolicy, MeshError> {
+    let p = RetryPolicy {
+        mode: mode,
+        base_delay_ms: base_delay_ms,
+        max_delay_ms: max_delay_ms,
+        multiplier: multiplier,
+        max_retries: max_retries,
+    }
+    p.validate()?
+    .Ok(p)
+}
+
+priv fn exp_capped_delay_ms(base_ms: u64, max_ms: u64, multiplier: f64, attempt: u64) -> u64 {
+    let cap_f = max_ms.to_f64()
+    let val = base_ms.to_f64()
+    if !std.f64.is_finite(val) || val >= cap_f {
+        return max_ms
+    }
+    for _i in 0u64..attempt {
+        val *= multiplier
+        if !std.f64.is_finite(val) || val >= cap_f {
+            return max_ms
+        }
+    }
+    let rounded = std.f64.round(val)
+    if !std.f64.is_finite(rounded) || rounded >= cap_f {
+        max_ms
+    } else if rounded < 1.0f64 {
+        1u64
+    } else {
+        rounded.to_u64()
+    }
+}
+
+/// Computes the backoff delay in milliseconds for 0-based retry `attempt`.
+pub fn RetryPolicy.compute_delay_ms(
+    p: RetryPolicy,
+    attempt: u64,
+    prev_delay_ms: u64,
+    mut rng: MeshRng,
+) -> Result<u64, MeshError> {
+    p.validate()?
+    if attempt >= p.max_retries {
+        return .Err(.RetryLimitExceeded)
+    }
+    let delay = match p.mode {
+        .Fixed => min_u64(p.base_delay_ms, p.max_delay_ms),
+        .Exponential => exp_capped_delay_ms(p.base_delay_ms, p.max_delay_ms, p.multiplier, attempt),
+        .FullJitter => {
+            let cap = exp_capped_delay_ms(p.base_delay_ms, p.max_delay_ms, p.multiplier, attempt)
+            rng.next_u64_inclusive(0u64, cap)
+        }
+        .DecorrelatedJitter => {
+            let prev = if prev_delay_ms < p.base_delay_ms { p.base_delay_ms } else { prev_delay_ms }
+            let upper = min_u64(p.max_delay_ms, sat_mul_u64(prev, 3u64))
+            rng.next_u64_inclusive(p.base_delay_ms, upper)
+        }
+    }
+    .Ok(delay)
+}
+
+/// Decides whether to retry, enforcing both `max_retries` and the sliding `RetryBudget`.
+pub fn RetryPolicy.decide_retry(
+    p: RetryPolicy,
+    attempt: u64,
+    prev_delay_ms: u64,
+    now_ms: u64,
+    mut budget: RetryBudget,
+    mut rng: MeshRng,
+) -> Result<RetryDecision, MeshError> {
+    p.validate()?
+    rb_advance_clock(mut budget, now_ms)?
+    if attempt >= p.max_retries {
+        return .Ok(RetryDecision {
+            allowed: false,
+            delay_ms: 0u64,
+            attempt: attempt,
+            reason: .MaxRetriesReached,
+        })
+    }
+    let permitted = budget.try_consume_retry(now_ms)?
+    if !permitted {
+        return .Ok(RetryDecision {
+            allowed: false,
+            delay_ms: 0u64,
+            attempt: attempt,
+            reason: .BudgetExhausted,
+        })
+    }
+    let delay = p.compute_delay_ms(attempt, prev_delay_ms, mut rng)?
+    .Ok(RetryDecision {
+        allowed: true,
+        delay_ms: delay,
+        attempt: attempt,
+        reason: .Allowed,
+    })
+}
+
+/// Renders a deterministic JSON snapshot of a `RetryPolicy`.
+pub fn RetryPolicy.snapshot_json(p: RetryPolicy) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"mode\":")
+    push_json_str(mut out, p.mode.as_str())
+    out.push_str(",\"base_delay_ms\":")
+    out.push_u64(p.base_delay_ms)
+    out.push_str(",\"max_delay_ms\":")
+    out.push_u64(p.max_delay_ms)
+    out.push_str(",\"multiplier\":")
+    push_f64_fmt(mut out, p.multiplier)
+    out.push_str(",\"max_retries\":")
+    out.push_u64(p.max_retries)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+/// Load-balancing algorithm used by `MeshRouter`.
+@derive(Copy)
+pub enum LoadBalanceStrategy {
+    RoundRobin,
+    WeightedRoundRobin,
+    LeastInflight,
+    EwmaLatency,
+}
+
+/// Returns the lowercase JSON name of a `LoadBalanceStrategy`.
+pub fn LoadBalanceStrategy.as_str(s: LoadBalanceStrategy) -> str {
+    match s {
+        .RoundRobin => "round_robin",
+        .WeightedRoundRobin => "weighted_round_robin",
+        .LeastInflight => "least_inflight",
+        .EwmaLatency => "ewma_latency",
+    }
+}
+
+/// Static configuration for one backend endpoint inside a `MeshRouter`.
+pub struct EndpointConfig {
+    pub id: str,
+    pub weight: u64,
+    pub is_fallback: bool,
+    pub initial_ewma_ms: f64,
+}
+
+/// Constructs an `EndpointConfig`.
+pub fn EndpointConfig.new(
+    id: str,
+    weight: u64,
+    is_fallback: bool,
+    initial_ewma_ms: f64,
+) -> EndpointConfig {
+    EndpointConfig {
+        id: id.clone(),
+        weight: weight,
+        is_fallback: is_fallback,
+        initial_ewma_ms: initial_ewma_ms,
+    }
+}
+
+/// Runtime health, concurrency, latency, and resilience state for one endpoint.
+pub struct EndpointState {
+    pub id: str,
+    pub weight: u64,
+    pub current_weight: i64,
+    pub is_fallback: bool,
+    pub inflight: u64,
+    pub ewma_latency_ms: f64,
+    pub ewma_initialized: bool,
+    pub total_requests: u64,
+    pub total_successes: u64,
+    pub total_failures: u64,
+    pub circuit: CircuitBreaker,
+    pub bulkhead: Bulkhead,
+}
+
+/// Configuration for constructing a `MeshRouter`.
+pub struct MeshConfig {
+    pub strategy: LoadBalanceStrategy,
+    pub ewma_alpha: f64,
+    pub circuit: CircuitBreakerConfig,
+    pub bulkhead: BulkheadConfig,
+    pub retry_policy: RetryPolicy,
+    pub retry_budget: RetryBudgetConfig,
+    pub allow_fallback: bool,
+    pub rng_seed: u64,
+}
+
+/// Returns a balanced default `MeshConfig` for the given strategy.
+pub fn MeshConfig.default(strategy: LoadBalanceStrategy) -> MeshConfig {
+    MeshConfig {
+        strategy: strategy,
+        ewma_alpha: 0.3f64,
+        circuit: CircuitBreakerConfig.default(),
+        bulkhead: BulkheadConfig.default(),
+        retry_policy: RetryPolicy.default(),
+        retry_budget: RetryBudgetConfig.default(),
+        allow_fallback: true,
+        rng_seed: 1u64,
+    }
+}
+
+/// Validates a `MeshConfig` and all nested resilience configs.
+pub fn MeshConfig.validate(cfg: MeshConfig) -> Result<(), MeshError> {
+    if !std.f64.is_finite(cfg.ewma_alpha) || cfg.ewma_alpha <= 0.0f64 || cfg.ewma_alpha > 1.0f64 {
+        return .Err(.InvalidThreshold)
+    }
+    cfg.circuit.validate()?
+    cfg.bulkhead.validate()?
+    cfg.retry_policy.validate()?
+    cfg.retry_budget.validate()?
+    .Ok(())
+}
+
+/// Result returned when `MeshRouter.select_endpoint` dispatches a request.
+pub struct RouteDecision {
+    pub endpoint_id: str,
+    pub endpoint_index: u64,
+    pub used_fallback: bool,
+    pub is_half_open_probe: bool,
+    pub inflight_after: u64,
+}
+
+/// Health-aware load balancer combining circuits, bulkheads, retry budgets, and fallback tiers.
+pub struct MeshRouter {
+    pub config: MeshConfig,
+    pub endpoints: Vec<EndpointState>,
+    pub rr_cursor: u64,
+    pub has_clock: bool,
+    pub last_ms: u64,
+    pub total_routed: u64,
+    pub total_fallback_routed: u64,
+    pub total_rejected: u64,
+    pub retry_budget: RetryBudget,
+    pub rng: MeshRng,
+}
+
+/// Constructs a validated `MeshRouter` from a non-empty endpoint pool and `MeshConfig`.
+pub fn MeshRouter.new(
+    endpoints: Vec<EndpointConfig>,
+    cfg: MeshConfig,
+) -> Result<MeshRouter, MeshError> {
+    cfg.validate()?
+    if endpoints.len() == 0u64 {
+        return .Err(.EmptyBackendPool)
+    }
+    let states: Vec<EndpointState> = []
+    for i in 0u64..endpoints.len() {
+        let ep = endpoints[i]
+        if ep.id.len() == 0u64 || ep.weight == 0u64 {
+            return .Err(.InvalidConfig)
+        }
+        if !std.f64.is_finite(ep.initial_ewma_ms) || ep.initial_ewma_ms < 0.0f64 {
+            return .Err(.InvalidThreshold)
+        }
+        for j in 0u64..states.len() {
+            if str_eq(states[j].id, ep.id) {
+                return .Err(.InvalidConfig)
+            }
+        }
+        let cb = CircuitBreaker.new(cfg.circuit)?
+        let bh = Bulkhead.new(cfg.bulkhead)?
+        states.push(EndpointState {
+            id: ep.id.clone(),
+            weight: ep.weight,
+            current_weight: 0i64,
+            is_fallback: ep.is_fallback,
+            inflight: 0u64,
+            ewma_latency_ms: ep.initial_ewma_ms,
+            ewma_initialized: ep.initial_ewma_ms > 0.0f64,
+            total_requests: 0u64,
+            total_successes: 0u64,
+            total_failures: 0u64,
+            circuit: cb,
+            bulkhead: bh,
+        })
+    }
+    let rb = RetryBudget.new(cfg.retry_budget)?
+    .Ok(MeshRouter {
+        config: MeshConfig {
+            strategy: cfg.strategy,
+            ewma_alpha: cfg.ewma_alpha,
+            circuit: cfg.circuit,
+            bulkhead: cfg.bulkhead,
+            retry_policy: cfg.retry_policy,
+            retry_budget: cfg.retry_budget,
+            allow_fallback: cfg.allow_fallback,
+            rng_seed: cfg.rng_seed,
+        },
+        endpoints: states,
+        rr_cursor: 0u64,
+        has_clock: false,
+        last_ms: 0u64,
+        total_routed: 0u64,
+        total_fallback_routed: 0u64,
+        total_rejected: 0u64,
+        retry_budget: rb,
+        rng: MeshRng.new(cfg.rng_seed),
+    })
+}
+
+priv fn mr_check_clock(mut router: MeshRouter, now_ms: u64) -> Result<(), MeshError> {
+    if router.has_clock && now_ms < router.last_ms {
+        return .Err(.ClockMovedBackwards)
+    }
+    router.has_clock = true
+    router.last_ms = now_ms
+    .Ok(())
+}
+
+priv fn find_endpoint_idx(router: MeshRouter, endpoint_id: str) -> Option<u64> {
+    for i in 0u64..router.endpoints.len() {
+        if str_eq(router.endpoints[i].id, endpoint_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn collect_eligible(
+    mut router: MeshRouter,
+    want_fallback: bool,
+    now_ms: u64,
+) -> Result<Vec<u64>, MeshError> {
+    let out: Vec<u64> = []
+    for i in 0u64..router.endpoints.len() {
+        if router.endpoints[i].is_fallback != want_fallback {
+            continue
+        }
+        let cb_ok = router.endpoints[i].circuit.can_accept_peek(now_ms)?
+        if !cb_ok {
+            continue
+        }
+        let bh_ok = router.endpoints[i].bulkhead.can_admit_immediate(now_ms)?
+        if bh_ok {
+            out.push(i)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn pick_from_candidates(mut router: MeshRouter, candidates: Vec<u64>) -> u64 {
+    let n = router.endpoints.len()
+    let c_len = candidates.len()
+    match router.config.strategy {
+        .RoundRobin => {
+            let chosen = candidates[0u64]
+            for i in 0u64..c_len {
+                let idx = candidates[i]
+                if idx >= router.rr_cursor {
+                    chosen = idx
+                    break
+                }
+            }
+            router.rr_cursor = (chosen + 1u64) % n
+            chosen
+        }
+        .WeightedRoundRobin => {
+            let total_weight = 0i64
+            let best_idx = candidates[0u64]
+            let best_cw = 0i64
+            let has_best = false
+            for i in 0u64..c_len {
+                let idx = candidates[i]
+                let w = router.endpoints[idx].weight.to_i64()
+                router.endpoints[idx].current_weight += w
+                total_weight += w
+                let cw = router.endpoints[idx].current_weight
+                if !has_best || cw > best_cw {
+                    has_best = true
+                    best_cw = cw
+                    best_idx = idx
+                }
+            }
+            router.endpoints[best_idx].current_weight -= total_weight
+            best_idx
+        }
+        .LeastInflight => {
+            let best_idx = candidates[0u64]
+            let best_dist = n + 1u64
+            let best_inf = MAX_U64
+            for i in 0u64..c_len {
+                let idx = candidates[i]
+                let inf = router.endpoints[idx].inflight
+                let dist = (idx + n - (router.rr_cursor % n)) % n
+                if inf < best_inf || (inf == best_inf && dist < best_dist) {
+                    best_inf = inf
+                    best_dist = dist
+                    best_idx = idx
+                }
+            }
+            router.rr_cursor = (best_idx + 1u64) % n
+            best_idx
+        }
+        .EwmaLatency => {
+            let best_idx = candidates[0u64]
+            let best_dist = n + 1u64
+            let best_lat = router.endpoints[best_idx].ewma_latency_ms
+            let best_inf = router.endpoints[best_idx].inflight
+            for i in 0u64..c_len {
+                let idx = candidates[i]
+                let lat = router.endpoints[idx].ewma_latency_ms
+                let inf = router.endpoints[idx].inflight
+                let dist = (idx + n - (router.rr_cursor % n)) % n
+                if i == 0u64 ||
+                    lat < best_lat ||
+                    (lat == best_lat && inf < best_inf) ||
+                    (lat == best_lat && inf == best_inf && dist < best_dist) {
+                    best_lat = lat
+                    best_inf = inf
+                    best_dist = dist
+                    best_idx = idx
+                }
+            }
+            router.rr_cursor = (best_idx + 1u64) % n
+            best_idx
+        }
+    }
+}
+
+/// Selects a healthy endpoint, skipping open circuits and falling back if configured.
+pub fn MeshRouter.select_endpoint(mut router: MeshRouter, now_ms: u64) -> Result<RouteDecision, MeshError> {
+    mr_check_clock(mut router, now_ms)?
+    let used_fallback = false
+    let candidates = collect_eligible(mut router, false, now_ms)?
+    if candidates.len() == 0u64 && router.config.allow_fallback {
+        used_fallback = true
+        candidates = collect_eligible(mut router, true, now_ms)?
+    }
+    if candidates.len() == 0u64 {
+        router.total_rejected = sat_add_u64(router.total_rejected, 1u64)
+        return .Err(.AllEndpointsOpen)
+    }
+    let chosen = pick_from_candidates(mut router, candidates)
+    let is_probe = match router.endpoints[chosen].circuit.state {
+        .HalfOpen => true,
+        _ => false,
+    }
+    let cb_ok = router.endpoints[chosen].circuit.allow_request(now_ms)?
+    if !cb_ok {
+        router.total_rejected = sat_add_u64(router.total_rejected, 1u64)
+        return .Err(.ProbeLimitReached)
+    }
+    let bh_dec = router.endpoints[chosen].bulkhead.try_acquire(now_ms)?
+    match bh_dec {
+        .Admitted => {}
+        _ => {
+            router.total_rejected = sat_add_u64(router.total_rejected, 1u64)
+            return .Err(.BulkheadFull)
+        }
+    }
+    router.endpoints[chosen].inflight = sat_add_u64(router.endpoints[chosen].inflight, 1u64)
+    router.endpoints[chosen].total_requests = sat_add_u64(router.endpoints[chosen].total_requests, 1u64)
+    router.total_routed = sat_add_u64(router.total_routed, 1u64)
+    if used_fallback {
+        router.total_fallback_routed = sat_add_u64(router.total_fallback_routed, 1u64)
+    }
+    router.retry_budget.record_request(now_ms)?
+    let id = router.endpoints[chosen].id.clone()
+    let inflight_after = router.endpoints[chosen].inflight
+    .Ok(RouteDecision {
+        endpoint_id: id,
+        endpoint_index: chosen,
+        used_fallback: used_fallback,
+        is_half_open_probe: is_probe,
+        inflight_after: inflight_after,
+    })
+}
+
+/// Completes an in-flight request, updating EWMA latency, bulkhead permits, and circuit state.
+pub fn MeshRouter.record_outcome(
+    mut router: MeshRouter,
+    endpoint_id: str,
+    now_ms: u64,
+    latency_ms: f64,
+    success: bool,
+) -> Result<CircuitState, MeshError> {
+    if !std.f64.is_finite(latency_ms) || latency_ms < 0.0f64 {
+        return .Err(.InvalidThreshold)
+    }
+    mr_check_clock(mut router, now_ms)?
+    let idx = match find_endpoint_idx(router, endpoint_id) {
+        .Some(i) => i,
+        .None => return .Err(.EndpointNotFound),
+    }
+    if router.endpoints[idx].inflight > 0u64 {
+        router.endpoints[idx].inflight -= 1u64
+    }
+    if !router.endpoints[idx].ewma_initialized {
+        router.endpoints[idx].ewma_latency_ms = latency_ms
+        router.endpoints[idx].ewma_initialized = true
+    } else {
+        let a = router.config.ewma_alpha
+        router.endpoints[idx].ewma_latency_ms =
+            a * latency_ms + (1.0f64 - a) * router.endpoints[idx].ewma_latency_ms
+    }
+    if router.endpoints[idx].bulkhead.active > 0u64 {
+        let _ = router.endpoints[idx].bulkhead.release(now_ms)?
+    }
+    if success {
+        router.endpoints[idx].total_successes = sat_add_u64(router.endpoints[idx].total_successes, 1u64)
+        router.endpoints[idx].circuit.record_success(now_ms)
+    } else {
+        router.endpoints[idx].total_failures = sat_add_u64(router.endpoints[idx].total_failures, 1u64)
+        router.endpoints[idx].circuit.record_failure(now_ms)
+    }
+}
+
+/// Evaluates whether a failed request may be retried using the router's policy, budget, and PRNG.
+pub fn MeshRouter.decide_retry(
+    mut router: MeshRouter,
+    attempt: u64,
+    prev_delay_ms: u64,
+    now_ms: u64,
+) -> Result<RetryDecision, MeshError> {
+    mr_check_clock(mut router, now_ms)?
+    router.config.retry_policy.decide_retry(
+        attempt,
+        prev_delay_ms,
+        now_ms,
+        mut router.retry_budget,
+        mut router.rng,
+    )
+}
+
+/// Renders a deterministic JSON snapshot of the entire `MeshRouter` state.
+pub fn MeshRouter.snapshot_json(router: MeshRouter) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64 + router.endpoints.len() * 384u64)
+    out.push_str("{\"strategy\":")
+    push_json_str(mut out, router.config.strategy.as_str())
+    out.push_str(",\"ewma_alpha\":")
+    push_f64_fmt(mut out, router.config.ewma_alpha)
+    out.push_str(",\"allow_fallback\":")
+    push_bool(mut out, router.config.allow_fallback)
+    out.push_str(",\"last_ms\":")
+    out.push_u64(router.last_ms)
+    out.push_str(",\"total_routed\":")
+    out.push_u64(router.total_routed)
+    out.push_str(",\"total_fallback_routed\":")
+    out.push_u64(router.total_fallback_routed)
+    out.push_str(",\"total_rejected\":")
+    out.push_u64(router.total_rejected)
+    out.push_str(",\"retry_policy\":")
+    out.push_str(router.config.retry_policy.snapshot_json())
+    out.push_str(",\"retry_budget\":")
+    out.push_str(router.retry_budget.snapshot_json())
+    out.push_str(",\"endpoints\":[")
+    for i in 0u64..router.endpoints.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let ep = router.endpoints[i]
+        out.push_str("{\"id\":")
+        push_json_str(mut out, ep.id)
+        out.push_str(",\"weight\":")
+        out.push_u64(ep.weight)
+        out.push_str(",\"is_fallback\":")
+        push_bool(mut out, ep.is_fallback)
+        out.push_str(",\"inflight\":")
+        out.push_u64(ep.inflight)
+        out.push_str(",\"ewma_latency_ms\":")
+        push_f64_fmt(mut out, ep.ewma_latency_ms)
+        out.push_str(",\"total_requests\":")
+        out.push_u64(ep.total_requests)
+        out.push_str(",\"total_successes\":")
+        out.push_u64(ep.total_successes)
+        out.push_str(",\"total_failures\":")
+        out.push_u64(ep.total_failures)
+        out.push_str(",\"circuit\":")
+        out.push_str(ep.circuit.snapshot_json())
+        out.push_str(",\"bulkhead\":")
+        out.push_str(ep.bulkhead.snapshot_json())
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    bytes_to_str_safe(out)
+}

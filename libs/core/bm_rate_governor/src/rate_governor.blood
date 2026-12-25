@@ -1,0 +1,1678 @@
+namespace bm_rate_governor
+
+pub const DEFAULT_MAX_LOG_ENTRIES: u64 = 1024u64
+pub const DEFAULT_RTT_ALPHA: f64 = 0.2f64
+pub const DEFAULT_VEGAS_ALPHA: f64 = 2.0f64
+pub const DEFAULT_VEGAS_BETA: f64 = 6.0f64
+pub const DEFAULT_ERROR_THRESHOLD: f64 = 0.05f64
+pub const DEFAULT_BACKOFF_FACTOR: f64 = 0.75f64
+
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const MAX_U64_F64: f64 = 1.844674407370955e19f64
+priv const REBASE_THRESHOLD_MS: f64 = 1.0e12f64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_LOWER_E: u8 = 101u8
+priv const B_QUOTE: u8 = 34u8
+
+@derive(Copy, Eq, Show)
+pub enum RateError {
+    InvalidRate,
+    InvalidCapacity,
+    InvalidWindow,
+    InvalidCost,
+    InvalidParameter,
+    NonFiniteInput,
+    EmptyKey,
+}
+
+pub fn RateError.as_str(err: RateError) -> str {
+    match err {
+        .InvalidRate => "invalid_rate",
+        .InvalidCapacity => "invalid_capacity",
+        .InvalidWindow => "invalid_window",
+        .InvalidCost => "invalid_cost",
+        .InvalidParameter => "invalid_parameter",
+        .NonFiniteInput => "non_finite_input",
+        .EmptyKey => "empty_key",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LimitKind {
+    TokenBucket,
+    LeakyBucket,
+    SlidingWindowCounter,
+    SlidingWindowLog,
+    Gcra,
+}
+
+pub fn LimitKind.as_str(kind: LimitKind) -> str {
+    match kind {
+        .TokenBucket => "token_bucket",
+        .LeakyBucket => "leaky_bucket",
+        .SlidingWindowCounter => "sliding_window_counter",
+        .SlidingWindowLog => "sliding_window_log",
+        .Gcra => "gcra",
+    }
+}
+
+@derive(Copy)
+pub struct Decision {
+    pub allowed: bool,
+    pub retry_after_ms: u64,
+    pub remaining: f64,
+    pub limit: f64,
+    pub oversized: bool,
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > MAX_U64 - b { MAX_U64 } else { a + b }
+}
+
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > MAX_U64 / b { MAX_U64 } else { a * b }
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a <= b { a } else { b }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a >= b { a } else { b }
+}
+
+priv fn require_finite(v: f64) -> Result<f64, RateError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFiniteInput)
+    }
+    .Ok(v)
+}
+
+priv fn require_pos_f64(v: f64, err: RateError) -> Result<f64, RateError> {
+    let x = require_finite(v)?
+    if x <= 0.0f64 {
+        return .Err(err)
+    }
+    .Ok(x)
+}
+
+priv fn require_nonneg_f64(v: f64, err: RateError) -> Result<f64, RateError> {
+    let x = require_finite(v)?
+    if x < 0.0f64 {
+        return .Err(err)
+    }
+    .Ok(x)
+}
+
+priv fn ceil_ms(ms_f: f64) -> u64 {
+    if !std.f64.is_finite(ms_f) {
+        return MAX_U64
+    }
+    if ms_f <= 0.0f64 {
+        return 0u64
+    }
+    let c = std.f64.ceil(ms_f)
+    if c >= MAX_U64_F64 {
+        MAX_U64
+    } else {
+        c.to_u64()
+    }
+}
+
+priv fn retry_for_amount_ms(amount: f64, rate_per_sec: f64) -> u64 {
+    if amount <= 0.0f64 {
+        return 0u64
+    }
+    ceil_ms((amount * 1000.0f64) / rate_per_sec)
+}
+
+priv fn str_cmp(a: str, b: str) -> i32 {
+    let al = a.len()
+    let bl = b.len()
+    let min_len = if al < bl { al } else { bl }
+    for i in 0u64..min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb {
+            return -1i32
+        }
+        if ab > bb {
+            return 1i32
+        }
+    }
+    if al < bl {
+        -1i32
+    } else if al > bl {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    str_cmp(a, b) == 0i32
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(B_MINUS)
+        let mag = (0i64 - v).to_u64()
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let last_nonzero = 0u64
+    let tmp = frac
+    for idx in 0u64..places {
+        if (tmp % 10u64) != 0u64 {
+            last_nonzero = places - idx
+            break
+        }
+        tmp /= 10u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+}
+
+priv fn push_f64_fmt(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax == 0.0f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    if ax >= 1.0e9f64 || ax < 1.0e-6f64 {
+        let exp = 0i64
+        let mant = ax
+        while mant >= 10.0f64 && exp < 310i64 {
+            mant /= 10.0f64
+            exp += 1i64
+        }
+        while mant < 1.0f64 && exp > -325i64 {
+            mant *= 10.0f64
+            exp -= 1i64
+        }
+        let scaled = std.f64.round(mant * 1.0e6f64).to_u64()
+        let whole = scaled / 1000000u64
+        let frac = scaled % 1000000u64
+        if whole >= 10u64 {
+            whole = 1u64
+            frac = 0u64
+            exp += 1i64
+        }
+        out.push_u64(whole)
+        push_fixed_digits(mut out, frac, 6u64)
+        out.push_byte(B_LOWER_E)
+        push_i64_dec(mut out, exp)
+        return
+    }
+    let scaled = std.f64.round(ax * 1.0e6f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    push_fixed_digits(mut out, frac, 6u64)
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, b: bool) {
+    if b {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn bytes_to_str_safe(out: std.bytes.Bytes) -> str {
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+pub fn Decision.snapshot_json(d: Decision) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"allowed\":")
+    push_bool(mut out, d.allowed)
+    out.push_str(",\"retry_after_ms\":")
+    out.push_u64(d.retry_after_ms)
+    out.push_str(",\"remaining\":")
+    push_f64_fmt(mut out, d.remaining)
+    out.push_str(",\"limit\":")
+    push_f64_fmt(mut out, d.limit)
+    out.push_str(",\"oversized\":")
+    push_bool(mut out, d.oversized)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+@derive(Copy)
+pub struct TokenBucket {
+    pub rate_per_sec: f64,
+    pub burst: f64,
+    pub tokens: f64,
+    pub last_ms: u64,
+    pub allowed_count: u64,
+    pub rejected_count: u64,
+    pub oversized_count: u64,
+    pub clock_backwards_count: u64,
+}
+
+pub fn TokenBucket.new(
+    rate_per_sec: f64,
+    burst: f64,
+    start_ms: u64
+) -> Result<TokenBucket, RateError> {
+    let r = require_pos_f64(rate_per_sec, .InvalidRate)?
+    let b = require_pos_f64(burst, .InvalidCapacity)?
+    .Ok(TokenBucket {
+        rate_per_sec: r,
+        burst: b,
+        tokens: b,
+        last_ms: start_ms,
+        allowed_count: 0u64,
+        rejected_count: 0u64,
+        oversized_count: 0u64,
+        clock_backwards_count: 0u64,
+    })
+}
+
+pub fn TokenBucket.refill_to(mut tb: TokenBucket, now_ms: u64) {
+    if now_ms < tb.last_ms {
+        tb.clock_backwards_count = sat_add_u64(tb.clock_backwards_count, 1u64)
+        return
+    }
+    if now_ms == tb.last_ms {
+        return
+    }
+    let elapsed_ms = now_ms - tb.last_ms
+    tb.last_ms = now_ms
+    if tb.tokens >= tb.burst {
+        tb.tokens = tb.burst
+        return
+    }
+    let added = (elapsed_ms.to_f64() * tb.rate_per_sec) / 1000.0f64
+    if !std.f64.is_finite(added) {
+        tb.tokens = tb.burst
+        return
+    }
+    tb.tokens = min_f64(tb.burst, tb.tokens + added)
+}
+
+pub fn TokenBucket.try_acquire(
+    mut tb: TokenBucket,
+    cost: f64,
+    now_ms: u64
+) -> Result<Decision, RateError> {
+    let c = require_nonneg_f64(cost, .InvalidCost)?
+    if c > tb.burst {
+        tb.rejected_count = sat_add_u64(tb.rejected_count, 1u64)
+        tb.oversized_count = sat_add_u64(tb.oversized_count, 1u64)
+        return .Ok(Decision {
+            allowed: false,
+            retry_after_ms: 0u64,
+            remaining: tb.tokens,
+            limit: tb.burst,
+            oversized: true,
+        })
+    }
+    tb.refill_to(now_ms)
+    if c == 0.0f64 {
+        tb.allowed_count = sat_add_u64(tb.allowed_count, 1u64)
+        return .Ok(Decision {
+            allowed: true,
+            retry_after_ms: 0u64,
+            remaining: tb.tokens,
+            limit: tb.burst,
+            oversized: false,
+        })
+    }
+    if tb.tokens >= c {
+        tb.tokens = tb.tokens - c
+        tb.allowed_count = sat_add_u64(tb.allowed_count, 1u64)
+        return .Ok(Decision {
+            allowed: true,
+            retry_after_ms: 0u64,
+            remaining: tb.tokens,
+            limit: tb.burst,
+            oversized: false,
+        })
+    }
+    let retry = retry_for_amount_ms(c - tb.tokens, tb.rate_per_sec)
+    tb.rejected_count = sat_add_u64(tb.rejected_count, 1u64)
+    .Ok(Decision {
+        allowed: false,
+        retry_after_ms: retry,
+        remaining: tb.tokens,
+        limit: tb.burst,
+        oversized: false,
+    })
+}
+
+pub fn TokenBucket.available(tb: TokenBucket) -> f64 {
+    tb.tokens
+}
+
+pub fn TokenBucket.snapshot_json(tb: TokenBucket) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"kind\":\"token_bucket\",\"rate_per_sec\":")
+    push_f64_fmt(mut out, tb.rate_per_sec)
+    out.push_str(",\"burst\":")
+    push_f64_fmt(mut out, tb.burst)
+    out.push_str(",\"tokens\":")
+    push_f64_fmt(mut out, tb.tokens)
+    out.push_str(",\"last_ms\":")
+    out.push_u64(tb.last_ms)
+    out.push_str(",\"allowed_count\":")
+    out.push_u64(tb.allowed_count)
+    out.push_str(",\"rejected_count\":")
+    out.push_u64(tb.rejected_count)
+    out.push_str(",\"oversized_count\":")
+    out.push_u64(tb.oversized_count)
+    out.push_str(",\"clock_backwards_count\":")
+    out.push_u64(tb.clock_backwards_count)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+@derive(Copy)
+pub struct LeakyBucket {
+    pub drain_rate_per_sec: f64,
+    pub capacity: f64,
+    pub level: f64,
+    pub last_ms: u64,
+    pub allowed_count: u64,
+    pub rejected_count: u64,
+    pub oversized_count: u64,
+    pub clock_backwards_count: u64,
+}
+
+pub fn LeakyBucket.new(
+    drain_rate_per_sec: f64,
+    capacity: f64,
+    start_ms: u64
+) -> Result<LeakyBucket, RateError> {
+    let r = require_pos_f64(drain_rate_per_sec, .InvalidRate)?
+    let cap = require_pos_f64(capacity, .InvalidCapacity)?
+    .Ok(LeakyBucket {
+        drain_rate_per_sec: r,
+        capacity: cap,
+        level: 0.0f64,
+        last_ms: start_ms,
+        allowed_count: 0u64,
+        rejected_count: 0u64,
+        oversized_count: 0u64,
+        clock_backwards_count: 0u64,
+    })
+}
+
+pub fn LeakyBucket.drain_to(mut lb: LeakyBucket, now_ms: u64) {
+    if now_ms < lb.last_ms {
+        lb.clock_backwards_count = sat_add_u64(lb.clock_backwards_count, 1u64)
+        return
+    }
+    if now_ms == lb.last_ms {
+        return
+    }
+    let elapsed_ms = now_ms - lb.last_ms
+    lb.last_ms = now_ms
+    if lb.level <= 0.0f64 {
+        lb.level = 0.0f64
+        return
+    }
+    let drained = (elapsed_ms.to_f64() * lb.drain_rate_per_sec) / 1000.0f64
+    if !std.f64.is_finite(drained) || drained >= lb.level {
+        lb.level = 0.0f64
+    } else {
+        lb.level = lb.level - drained
+    }
+}
+
+pub fn LeakyBucket.try_acquire(
+    mut lb: LeakyBucket,
+    cost: f64,
+    now_ms: u64
+) -> Result<Decision, RateError> {
+    let c = require_nonneg_f64(cost, .InvalidCost)?
+    if c > lb.capacity {
+        lb.rejected_count = sat_add_u64(lb.rejected_count, 1u64)
+        lb.oversized_count = sat_add_u64(lb.oversized_count, 1u64)
+        return .Ok(Decision {
+            allowed: false,
+            retry_after_ms: 0u64,
+            remaining: max_f64(0.0f64, lb.capacity - lb.level),
+            limit: lb.capacity,
+            oversized: true,
+        })
+    }
+    lb.drain_to(now_ms)
+    if c == 0.0f64 {
+        lb.allowed_count = sat_add_u64(lb.allowed_count, 1u64)
+        return .Ok(Decision {
+            allowed: true,
+            retry_after_ms: 0u64,
+            remaining: max_f64(0.0f64, lb.capacity - lb.level),
+            limit: lb.capacity,
+            oversized: false,
+        })
+    }
+    let next_level = lb.level + c
+    if next_level <= lb.capacity {
+        lb.level = next_level
+        lb.allowed_count = sat_add_u64(lb.allowed_count, 1u64)
+        return .Ok(Decision {
+            allowed: true,
+            retry_after_ms: 0u64,
+            remaining: max_f64(0.0f64, lb.capacity - lb.level),
+            limit: lb.capacity,
+            oversized: false,
+        })
+    }
+    let retry = retry_for_amount_ms(next_level - lb.capacity, lb.drain_rate_per_sec)
+    lb.rejected_count = sat_add_u64(lb.rejected_count, 1u64)
+    .Ok(Decision {
+        allowed: false,
+        retry_after_ms: retry,
+        remaining: max_f64(0.0f64, lb.capacity - lb.level),
+        limit: lb.capacity,
+        oversized: false,
+    })
+}
+
+pub fn LeakyBucket.queue_level(lb: LeakyBucket) -> f64 {
+    lb.level
+}
+
+pub fn LeakyBucket.snapshot_json(lb: LeakyBucket) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"kind\":\"leaky_bucket\",\"drain_rate_per_sec\":")
+    push_f64_fmt(mut out, lb.drain_rate_per_sec)
+    out.push_str(",\"capacity\":")
+    push_f64_fmt(mut out, lb.capacity)
+    out.push_str(",\"level\":")
+    push_f64_fmt(mut out, lb.level)
+    out.push_str(",\"last_ms\":")
+    out.push_u64(lb.last_ms)
+    out.push_str(",\"allowed_count\":")
+    out.push_u64(lb.allowed_count)
+    out.push_str(",\"rejected_count\":")
+    out.push_u64(lb.rejected_count)
+    out.push_str(",\"oversized_count\":")
+    out.push_u64(lb.oversized_count)
+    out.push_str(",\"clock_backwards_count\":")
+    out.push_u64(lb.clock_backwards_count)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+pub struct SlidingWindowCounter {
+    pub limit: f64,
+    pub window_ms: u64,
+    pub prev_count: f64,
+    pub curr_count: f64,
+    pub window_start_ms: u64,
+    pub last_ms: u64,
+    pub allowed_count: u64,
+    pub rejected_count: u64,
+    pub oversized_count: u64,
+    pub clock_backwards_count: u64,
+}
+
+pub fn SlidingWindowCounter.new(
+    limit: f64,
+    window_ms: u64,
+    start_ms: u64
+) -> Result<SlidingWindowCounter, RateError> {
+    let lim = require_pos_f64(limit, .InvalidCapacity)?
+    if window_ms == 0u64 {
+        return .Err(.InvalidWindow)
+    }
+    .Ok(SlidingWindowCounter {
+        limit: lim,
+        window_ms: window_ms,
+        prev_count: 0.0f64,
+        curr_count: 0.0f64,
+        window_start_ms: start_ms,
+        last_ms: start_ms,
+        allowed_count: 0u64,
+        rejected_count: 0u64,
+        oversized_count: 0u64,
+        clock_backwards_count: 0u64,
+    })
+}
+
+priv fn swc_advance(mut sw: SlidingWindowCounter, now_ms: u64) -> u64 {
+    if now_ms < sw.last_ms {
+        sw.clock_backwards_count = sat_add_u64(sw.clock_backwards_count, 1u64)
+        return sw.last_ms
+    }
+    sw.last_ms = now_ms
+    if now_ms >= sw.window_start_ms {
+        let elapsed = now_ms - sw.window_start_ms
+        let passed = elapsed / sw.window_ms
+        if passed == 1u64 {
+            sw.prev_count = sw.curr_count
+            sw.curr_count = 0.0f64
+            sw.window_start_ms = sat_add_u64(sw.window_start_ms, sw.window_ms)
+        } else if passed >= 2u64 {
+            sw.prev_count = 0.0f64
+            sw.curr_count = 0.0f64
+            sw.window_start_ms = sat_add_u64(
+                sw.window_start_ms,
+                sat_mul_u64(passed, sw.window_ms)
+            )
+        }
+    }
+    now_ms
+}
+
+priv fn swc_estimate(sw: SlidingWindowCounter, eff_ms: u64) -> f64 {
+    let pos = if eff_ms >= sw.window_start_ms {
+        eff_ms - sw.window_start_ms
+    } else {
+        0u64
+    }
+    let clamped_pos = if pos >= sw.window_ms { sw.window_ms } else { pos }
+    let w_prev = (sw.window_ms - clamped_pos).to_f64() / sw.window_ms.to_f64()
+    sw.prev_count * w_prev + sw.curr_count
+}
+
+priv fn swc_retry_ms(
+    sw: SlidingWindowCounter,
+    eff_ms: u64,
+    est: f64,
+    cost: f64
+) -> u64 {
+    let pos = if eff_ms >= sw.window_start_ms {
+        eff_ms - sw.window_start_ms
+    } else {
+        0u64
+    }
+    let clamped_pos = if pos >= sw.window_ms { sw.window_ms } else { pos }
+    let win_f = sw.window_ms.to_f64()
+    if sw.curr_count + cost > sw.limit {
+        let t0 = (sw.window_ms - clamped_pos).to_f64()
+        let overflow = (sw.curr_count + cost) - sw.limit
+        let t1 = (overflow * win_f) / sw.curr_count
+        return ceil_ms(t0 + t1)
+    }
+    if sw.prev_count <= 0.0f64 {
+        return sw.window_ms - clamped_pos
+    }
+    let needed = (est + cost) - sw.limit
+    ceil_ms((needed * win_f) / sw.prev_count)
+}
+
+pub fn SlidingWindowCounter.estimated_count(
+    mut sw: SlidingWindowCounter,
+    now_ms: u64
+) -> f64 {
+    let eff = swc_advance(mut sw, now_ms)
+    swc_estimate(sw, eff)
+}
+
+pub fn SlidingWindowCounter.try_acquire(
+    mut sw: SlidingWindowCounter,
+    cost: f64,
+    now_ms: u64
+) -> Result<Decision, RateError> {
+    let c = require_nonneg_f64(cost, .InvalidCost)?
+    if c > sw.limit {
+        sw.rejected_count = sat_add_u64(sw.rejected_count, 1u64)
+        sw.oversized_count = sat_add_u64(sw.oversized_count, 1u64)
+        let rem = max_f64(0.0f64, sw.limit - swc_estimate(sw, sw.last_ms))
+        return .Ok(Decision {
+            allowed: false,
+            retry_after_ms: 0u64,
+            remaining: rem,
+            limit: sw.limit,
+            oversized: true,
+        })
+    }
+    let eff = swc_advance(mut sw, now_ms)
+    let est = swc_estimate(sw, eff)
+    if c == 0.0f64 {
+        sw.allowed_count = sat_add_u64(sw.allowed_count, 1u64)
+        return .Ok(Decision {
+            allowed: true,
+            retry_after_ms: 0u64,
+            remaining: max_f64(0.0f64, sw.limit - est),
+            limit: sw.limit,
+            oversized: false,
+        })
+    }
+    if est + c <= sw.limit {
+        sw.curr_count = sw.curr_count + c
+        sw.allowed_count = sat_add_u64(sw.allowed_count, 1u64)
+        let rem = max_f64(0.0f64, sw.limit - (est + c))
+        return .Ok(Decision {
+            allowed: true,
+            retry_after_ms: 0u64,
+            remaining: rem,
+            limit: sw.limit,
+            oversized: false,
+        })
+    }
+    let retry = swc_retry_ms(sw, eff, est, c)
+    sw.rejected_count = sat_add_u64(sw.rejected_count, 1u64)
+    .Ok(Decision {
+        allowed: false,
+        retry_after_ms: retry,
+        remaining: max_f64(0.0f64, sw.limit - est),
+        limit: sw.limit,
+        oversized: false,
+    })
+}
+
+pub fn SlidingWindowCounter.snapshot_json(sw: SlidingWindowCounter) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"kind\":\"sliding_window_counter\",\"limit\":")
+    push_f64_fmt(mut out, sw.limit)
+    out.push_str(",\"window_ms\":")
+    out.push_u64(sw.window_ms)
+    out.push_str(",\"prev_count\":")
+    push_f64_fmt(mut out, sw.prev_count)
+    out.push_str(",\"curr_count\":")
+    push_f64_fmt(mut out, sw.curr_count)
+    out.push_str(",\"window_start_ms\":")
+    out.push_u64(sw.window_start_ms)
+    out.push_str(",\"last_ms\":")
+    out.push_u64(sw.last_ms)
+    out.push_str(",\"allowed_count\":")
+    out.push_u64(sw.allowed_count)
+    out.push_str(",\"rejected_count\":")
+    out.push_u64(sw.rejected_count)
+    out.push_str(",\"oversized_count\":")
+    out.push_u64(sw.oversized_count)
+    out.push_str(",\"clock_backwards_count\":")
+    out.push_u64(sw.clock_backwards_count)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+@derive(Copy)
+pub struct LogEntry {
+    pub ts_ms: u64,
+    pub cost: f64,
+}
+
+pub struct SlidingWindowLog {
+    pub limit: f64,
+    pub window_ms: u64,
+    pub max_entries: u64,
+    pub entries: Vec<LogEntry>,
+    pub last_ms: u64,
+    pub allowed_count: u64,
+    pub rejected_count: u64,
+    pub oversized_count: u64,
+    pub clock_backwards_count: u64,
+}
+
+pub fn SlidingWindowLog.new(
+    limit: f64,
+    window_ms: u64,
+    max_entries: u64,
+    start_ms: u64
+) -> Result<SlidingWindowLog, RateError> {
+    let lim = require_pos_f64(limit, .InvalidCapacity)?
+    if window_ms == 0u64 {
+        return .Err(.InvalidWindow)
+    }
+    if max_entries == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(SlidingWindowLog {
+        limit: lim,
+        window_ms: window_ms,
+        max_entries: max_entries,
+        entries: [],
+        last_ms: start_ms,
+        allowed_count: 0u64,
+        rejected_count: 0u64,
+        oversized_count: 0u64,
+        clock_backwards_count: 0u64,
+    })
+}
+
+priv fn swl_prune(mut sw: SlidingWindowLog, eff_ms: u64) -> f64 {
+    let kept: Vec<LogEntry> = []
+    let used = 0.0f64
+    for i in 0u64..sw.entries.len() {
+        let e = sw.entries[i]
+        let expired = eff_ms >= e.ts_ms && (eff_ms - e.ts_ms) >= sw.window_ms
+        if !expired {
+            kept.push(e)
+            used = used + e.cost
+        }
+    }
+    sw.entries = kept
+    used
+}
+
+priv fn swl_retry_ms(
+    entries: Vec<LogEntry>,
+    window_ms: u64,
+    eff_ms: u64,
+    used: f64,
+    cost: f64,
+    limit: f64
+) -> u64 {
+    let freed = 0.0f64
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        freed = freed + e.cost
+        if (used - freed) + cost <= limit {
+            let expiry = sat_add_u64(e.ts_ms, window_ms)
+            return if expiry > eff_ms { expiry - eff_ms } else { 0u64 }
+        }
+    }
+    window_ms
+}
+
+pub fn SlidingWindowLog.try_acquire(
+    mut sw: SlidingWindowLog,
+    cost: f64,
+    now_ms: u64
+) -> Result<Decision, RateError> {
+    let c = require_nonneg_f64(cost, .InvalidCost)?
+    if c > sw.limit {
+        sw.rejected_count = sat_add_u64(sw.rejected_count, 1u64)
+        sw.oversized_count = sat_add_u64(sw.oversized_count, 1u64)
+        let used_now = 0.0f64
+        for i in 0u64..sw.entries.len() {
+            used_now = used_now + sw.entries[i].cost
+        }
+        return .Ok(Decision {
+            allowed: false,
+            retry_after_ms: 0u64,
+            remaining: max_f64(0.0f64, sw.limit - used_now),
+            limit: sw.limit,
+            oversized: true,
+        })
+    }
+    let eff = now_ms
+    if now_ms < sw.last_ms {
+        sw.clock_backwards_count = sat_add_u64(sw.clock_backwards_count, 1u64)
+        eff = sw.last_ms
+    } else {
+        sw.last_ms = now_ms
+    }
+    let used = swl_prune(mut sw, eff)
+    if c == 0.0f64 {
+        sw.allowed_count = sat_add_u64(sw.allowed_count, 1u64)
+        return .Ok(Decision {
+            allowed: true,
+            retry_after_ms: 0u64,
+            remaining: max_f64(0.0f64, sw.limit - used),
+            limit: sw.limit,
+            oversized: false,
+        })
+    }
+    if used + c <= sw.limit {
+        if sw.entries.len() >= sw.max_entries {
+            let expiry = sat_add_u64(sw.entries[0u64].ts_ms, sw.window_ms)
+            let retry = if expiry > eff { expiry - eff } else { 1u64 }
+            sw.rejected_count = sat_add_u64(sw.rejected_count, 1u64)
+            return .Ok(Decision {
+                allowed: false,
+                retry_after_ms: retry,
+                remaining: max_f64(0.0f64, sw.limit - used),
+                limit: sw.limit,
+                oversized: false,
+            })
+        }
+        sw.entries.push(LogEntry { ts_ms: eff, cost: c })
+        sw.allowed_count = sat_add_u64(sw.allowed_count, 1u64)
+        return .Ok(Decision {
+            allowed: true,
+            retry_after_ms: 0u64,
+            remaining: max_f64(0.0f64, sw.limit - (used + c)),
+            limit: sw.limit,
+            oversized: false,
+        })
+    }
+    let retry = swl_retry_ms(sw.entries, sw.window_ms, eff, used, c, sw.limit)
+    sw.rejected_count = sat_add_u64(sw.rejected_count, 1u64)
+    .Ok(Decision {
+        allowed: false,
+        retry_after_ms: retry,
+        remaining: max_f64(0.0f64, sw.limit - used),
+        limit: sw.limit,
+        oversized: false,
+    })
+}
+
+pub fn SlidingWindowLog.entry_count(sw: SlidingWindowLog) -> u64 {
+    sw.entries.len()
+}
+
+pub fn SlidingWindowLog.snapshot_json(sw: SlidingWindowLog) -> str {
+    let used = 0.0f64
+    for i in 0u64..sw.entries.len() {
+        used = used + sw.entries[i].cost
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"kind\":\"sliding_window_log\",\"limit\":")
+    push_f64_fmt(mut out, sw.limit)
+    out.push_str(",\"window_ms\":")
+    out.push_u64(sw.window_ms)
+    out.push_str(",\"max_entries\":")
+    out.push_u64(sw.max_entries)
+    out.push_str(",\"entry_count\":")
+    out.push_u64(sw.entries.len())
+    out.push_str(",\"used\":")
+    push_f64_fmt(mut out, used)
+    out.push_str(",\"last_ms\":")
+    out.push_u64(sw.last_ms)
+    out.push_str(",\"allowed_count\":")
+    out.push_u64(sw.allowed_count)
+    out.push_str(",\"rejected_count\":")
+    out.push_u64(sw.rejected_count)
+    out.push_str(",\"oversized_count\":")
+    out.push_u64(sw.oversized_count)
+    out.push_str(",\"clock_backwards_count\":")
+    out.push_u64(sw.clock_backwards_count)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+pub struct GcraLimiter {
+    pub rate_per_sec: f64,
+    pub burst: f64,
+    pub origin_ms: u64,
+    pub tat_rel_ms: f64,
+    pub last_ms: u64,
+    pub allowed_count: u64,
+    pub rejected_count: u64,
+    pub oversized_count: u64,
+    pub clock_backwards_count: u64,
+}
+
+pub fn GcraLimiter.new(
+    rate_per_sec: f64,
+    burst: f64,
+    start_ms: u64
+) -> Result<GcraLimiter, RateError> {
+    let r = require_pos_f64(rate_per_sec, .InvalidRate)?
+    let b = require_pos_f64(burst, .InvalidCapacity)?
+    .Ok(GcraLimiter {
+        rate_per_sec: r,
+        burst: b,
+        origin_ms: start_ms,
+        tat_rel_ms: 0.0f64,
+        last_ms: start_ms,
+        allowed_count: 0u64,
+        rejected_count: 0u64,
+        oversized_count: 0u64,
+        clock_backwards_count: 0u64,
+    })
+}
+
+priv fn gcra_remaining(gc: GcraLimiter, now_rel_ms: f64) -> f64 {
+    let dvt_ms = (gc.burst * 1000.0f64) / gc.rate_per_sec
+    let base_tat = max_f64(gc.tat_rel_ms, now_rel_ms)
+    let rem_ms = max_f64(0.0f64, dvt_ms - (base_tat - now_rel_ms))
+    min_f64(gc.burst, (rem_ms * gc.rate_per_sec) / 1000.0f64)
+}
+
+pub fn GcraLimiter.try_acquire(
+    mut gc: GcraLimiter,
+    cost: f64,
+    now_ms: u64
+) -> Result<Decision, RateError> {
+    let c = require_nonneg_f64(cost, .InvalidCost)?
+    if c > gc.burst {
+        gc.rejected_count = sat_add_u64(gc.rejected_count, 1u64)
+        gc.oversized_count = sat_add_u64(gc.oversized_count, 1u64)
+        let last_rel = (gc.last_ms - gc.origin_ms).to_f64()
+        return .Ok(Decision {
+            allowed: false,
+            retry_after_ms: 0u64,
+            remaining: gcra_remaining(gc, last_rel),
+            limit: gc.burst,
+            oversized: true,
+        })
+    }
+    let eff = now_ms
+    if now_ms < gc.last_ms {
+        gc.clock_backwards_count = sat_add_u64(gc.clock_backwards_count, 1u64)
+        eff = gc.last_ms
+    } else {
+        gc.last_ms = now_ms
+    }
+    let now_rel = (eff - gc.origin_ms).to_f64()
+    if now_rel >= REBASE_THRESHOLD_MS && gc.tat_rel_ms <= now_rel {
+        gc.origin_ms = eff
+        gc.tat_rel_ms = 0.0f64
+        now_rel = 0.0f64
+    }
+    let dvt_ms = (gc.burst * 1000.0f64) / gc.rate_per_sec
+    let base_tat = max_f64(gc.tat_rel_ms, now_rel)
+    if c == 0.0f64 {
+        gc.allowed_count = sat_add_u64(gc.allowed_count, 1u64)
+        return .Ok(Decision {
+            allowed: true,
+            retry_after_ms: 0u64,
+            remaining: gcra_remaining(gc, now_rel),
+            limit: gc.burst,
+            oversized: false,
+        })
+    }
+    let inc_ms = (c * 1000.0f64) / gc.rate_per_sec
+    let new_tat = base_tat + inc_ms
+    let allow_at = new_tat - dvt_ms
+    if allow_at <= now_rel {
+        gc.tat_rel_ms = new_tat
+        gc.allowed_count = sat_add_u64(gc.allowed_count, 1u64)
+        return .Ok(Decision {
+            allowed: true,
+            retry_after_ms: 0u64,
+            remaining: gcra_remaining(gc, now_rel),
+            limit: gc.burst,
+            oversized: false,
+        })
+    }
+    let retry = ceil_ms(allow_at - now_rel)
+    gc.rejected_count = sat_add_u64(gc.rejected_count, 1u64)
+    .Ok(Decision {
+        allowed: false,
+        retry_after_ms: retry,
+        remaining: gcra_remaining(gc, now_rel),
+        limit: gc.burst,
+        oversized: false,
+    })
+}
+
+pub fn GcraLimiter.tat_ms(gc: GcraLimiter) -> f64 {
+    gc.origin_ms.to_f64() + gc.tat_rel_ms
+}
+
+pub fn GcraLimiter.snapshot_json(gc: GcraLimiter) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"kind\":\"gcra\",\"rate_per_sec\":")
+    push_f64_fmt(mut out, gc.rate_per_sec)
+    out.push_str(",\"burst\":")
+    push_f64_fmt(mut out, gc.burst)
+    out.push_str(",\"origin_ms\":")
+    out.push_u64(gc.origin_ms)
+    out.push_str(",\"tat_rel_ms\":")
+    push_f64_fmt(mut out, gc.tat_rel_ms)
+    out.push_str(",\"last_ms\":")
+    out.push_u64(gc.last_ms)
+    out.push_str(",\"allowed_count\":")
+    out.push_u64(gc.allowed_count)
+    out.push_str(",\"rejected_count\":")
+    out.push_u64(gc.rejected_count)
+    out.push_str(",\"oversized_count\":")
+    out.push_u64(gc.oversized_count)
+    out.push_str(",\"clock_backwards_count\":")
+    out.push_u64(gc.clock_backwards_count)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+pub struct AdaptiveConcurrency {
+    pub min_limit: u64,
+    pub max_limit: u64,
+    pub limit: f64,
+    pub inflight: u64,
+    pub min_rtt_ms: f64,
+    pub ewma_rtt_ms: f64,
+    pub rtt_alpha: f64,
+    pub vegas_alpha: f64,
+    pub vegas_beta: f64,
+    pub error_threshold: f64,
+    pub backoff_factor: f64,
+    pub window_success: u64,
+    pub window_error: u64,
+    pub window_samples: u64,
+    pub accepted_count: u64,
+    pub rejected_count: u64,
+    pub backoff_count: u64,
+}
+
+pub fn AdaptiveConcurrency.new(
+    min_limit: u64,
+    max_limit: u64,
+    initial_limit: u64,
+    rtt_alpha: f64,
+    vegas_alpha: f64,
+    vegas_beta: f64,
+    error_threshold: f64,
+    backoff_factor: f64
+) -> Result<AdaptiveConcurrency, RateError> {
+    if min_limit == 0u64 || max_limit < min_limit {
+        return .Err(.InvalidCapacity)
+    }
+    if initial_limit < min_limit || initial_limit > max_limit {
+        return .Err(.InvalidParameter)
+    }
+    let ra = require_pos_f64(rtt_alpha, .InvalidParameter)?
+    if ra > 1.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    let va = require_nonneg_f64(vegas_alpha, .InvalidParameter)?
+    let vb = require_nonneg_f64(vegas_beta, .InvalidParameter)?
+    if vb < va {
+        return .Err(.InvalidParameter)
+    }
+    let et = require_pos_f64(error_threshold, .InvalidParameter)?
+    if et > 1.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    let bf = require_pos_f64(backoff_factor, .InvalidParameter)?
+    if bf >= 1.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(AdaptiveConcurrency {
+        min_limit: min_limit,
+        max_limit: max_limit,
+        limit: initial_limit.to_f64(),
+        inflight: 0u64,
+        min_rtt_ms: 0.0f64,
+        ewma_rtt_ms: 0.0f64,
+        rtt_alpha: ra,
+        vegas_alpha: va,
+        vegas_beta: vb,
+        error_threshold: et,
+        backoff_factor: bf,
+        window_success: 0u64,
+        window_error: 0u64,
+        window_samples: 0u64,
+        accepted_count: 0u64,
+        rejected_count: 0u64,
+        backoff_count: 0u64,
+    })
+}
+
+pub fn AdaptiveConcurrency.default_with_bounds(
+    min_limit: u64,
+    max_limit: u64,
+    initial_limit: u64
+) -> Result<AdaptiveConcurrency, RateError> {
+    AdaptiveConcurrency.new(
+        min_limit,
+        max_limit,
+        initial_limit,
+        DEFAULT_RTT_ALPHA,
+        DEFAULT_VEGAS_ALPHA,
+        DEFAULT_VEGAS_BETA,
+        DEFAULT_ERROR_THRESHOLD,
+        DEFAULT_BACKOFF_FACTOR
+    )
+}
+
+pub fn AdaptiveConcurrency.current_limit(ac: AdaptiveConcurrency) -> u64 {
+    let lim = std.f64.floor(ac.limit).to_u64()
+    if lim < ac.min_limit {
+        ac.min_limit
+    } else if lim > ac.max_limit {
+        ac.max_limit
+    } else {
+        lim
+    }
+}
+
+pub fn AdaptiveConcurrency.try_acquire(mut ac: AdaptiveConcurrency) -> bool {
+    if ac.inflight < ac.current_limit() {
+        ac.inflight = sat_add_u64(ac.inflight, 1u64)
+        ac.accepted_count = sat_add_u64(ac.accepted_count, 1u64)
+        true
+    } else {
+        ac.rejected_count = sat_add_u64(ac.rejected_count, 1u64)
+        false
+    }
+}
+
+pub fn AdaptiveConcurrency.on_complete(
+    mut ac: AdaptiveConcurrency,
+    rtt_ms: f64,
+    is_error: bool
+) -> Result<u64, RateError> {
+    let rtt = require_nonneg_f64(rtt_ms, .InvalidParameter)?
+    if ac.inflight > 0u64 {
+        ac.inflight = ac.inflight - 1u64
+    }
+    ac.window_samples = sat_add_u64(ac.window_samples, 1u64)
+    if is_error {
+        ac.window_error = sat_add_u64(ac.window_error, 1u64)
+    } else {
+        ac.window_success = sat_add_u64(ac.window_success, 1u64)
+    }
+    if rtt > 0.0f64 {
+        if ac.min_rtt_ms == 0.0f64 || rtt < ac.min_rtt_ms {
+            ac.min_rtt_ms = rtt
+        }
+        if ac.ewma_rtt_ms == 0.0f64 {
+            ac.ewma_rtt_ms = rtt
+        } else {
+            ac.ewma_rtt_ms = ac.ewma_rtt_ms + ac.rtt_alpha * (rtt - ac.ewma_rtt_ms)
+        }
+    }
+    let err_rate = ac.window_error.to_f64() / ac.window_samples.to_f64()
+    if is_error && err_rate >= ac.error_threshold {
+        ac.limit = max_f64(ac.min_limit.to_f64(), ac.limit * ac.backoff_factor)
+        ac.backoff_count = sat_add_u64(ac.backoff_count, 1u64)
+    } else if ac.min_rtt_ms > 0.0f64 && rtt > 0.0f64 {
+        let queue_est = ac.limit * (1.0f64 - (ac.min_rtt_ms / rtt))
+        if queue_est > ac.vegas_beta {
+            ac.limit = max_f64(ac.min_limit.to_f64(), ac.limit * ac.backoff_factor)
+            ac.backoff_count = sat_add_u64(ac.backoff_count, 1u64)
+        } else if queue_est < ac.vegas_alpha && !is_error {
+            ac.limit = min_f64(ac.max_limit.to_f64(), ac.limit + 1.0f64)
+        }
+    } else if !is_error {
+        ac.limit = min_f64(ac.max_limit.to_f64(), ac.limit + 1.0f64)
+    }
+    .Ok(ac.current_limit())
+}
+
+pub fn AdaptiveConcurrency.reset_window(mut ac: AdaptiveConcurrency) {
+    ac.window_success = 0u64
+    ac.window_error = 0u64
+    ac.window_samples = 0u64
+}
+
+pub fn AdaptiveConcurrency.snapshot_json(ac: AdaptiveConcurrency) -> str {
+    let out = std.bytes.Bytes.with_capacity(320u64)
+    out.push_str("{\"kind\":\"adaptive_concurrency\",\"min_limit\":")
+    out.push_u64(ac.min_limit)
+    out.push_str(",\"max_limit\":")
+    out.push_u64(ac.max_limit)
+    out.push_str(",\"limit\":")
+    push_f64_fmt(mut out, ac.limit)
+    out.push_str(",\"current_limit\":")
+    out.push_u64(ac.current_limit())
+    out.push_str(",\"inflight\":")
+    out.push_u64(ac.inflight)
+    out.push_str(",\"min_rtt_ms\":")
+    push_f64_fmt(mut out, ac.min_rtt_ms)
+    out.push_str(",\"ewma_rtt_ms\":")
+    push_f64_fmt(mut out, ac.ewma_rtt_ms)
+    out.push_str(",\"window_success\":")
+    out.push_u64(ac.window_success)
+    out.push_str(",\"window_error\":")
+    out.push_u64(ac.window_error)
+    out.push_str(",\"window_samples\":")
+    out.push_u64(ac.window_samples)
+    out.push_str(",\"accepted_count\":")
+    out.push_u64(ac.accepted_count)
+    out.push_str(",\"rejected_count\":")
+    out.push_u64(ac.rejected_count)
+    out.push_str(",\"backoff_count\":")
+    out.push_u64(ac.backoff_count)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+pub enum TenantLimiter {
+    Tb(TokenBucket),
+    Lb(LeakyBucket),
+    Swc(SlidingWindowCounter),
+    Swl(SlidingWindowLog),
+    Gcra(GcraLimiter),
+}
+
+pub struct TenantEntry {
+    pub key: str,
+    pub last_access_seq: u64,
+    pub last_ms: u64,
+    pub limiter: TenantLimiter,
+}
+
+pub struct TenantGovernor {
+    pub kind: LimitKind,
+    pub rate_per_sec: f64,
+    pub burst_or_limit: f64,
+    pub window_ms: u64,
+    pub max_log_entries: u64,
+    pub max_tenants: u64,
+    pub access_seq: u64,
+    pub evicted_count: u64,
+    pub rejected_oversized_count: u64,
+    pub clock_backwards_count: u64,
+    pub last_ms: u64,
+    pub entries: Vec<TenantEntry>,
+}
+
+priv fn make_tenant_limiter(
+    kind: LimitKind,
+    rate_per_sec: f64,
+    burst_or_limit: f64,
+    window_ms: u64,
+    max_log_entries: u64,
+    start_ms: u64
+) -> Result<TenantLimiter, RateError> {
+    match kind {
+        .TokenBucket => .Ok(.Tb(TokenBucket.new(rate_per_sec, burst_or_limit, start_ms)?)),
+        .LeakyBucket => .Ok(.Lb(LeakyBucket.new(rate_per_sec, burst_or_limit, start_ms)?)),
+        .SlidingWindowCounter => .Ok(.Swc(SlidingWindowCounter.new(burst_or_limit, window_ms, start_ms)?)),
+        .SlidingWindowLog => .Ok(.Swl(SlidingWindowLog.new(burst_or_limit, window_ms, max_log_entries, start_ms)?)),
+        .Gcra => .Ok(.Gcra(GcraLimiter.new(rate_per_sec, burst_or_limit, start_ms)?)),
+    }
+}
+
+pub fn TenantGovernor.new_token_bucket(
+    rate_per_sec: f64,
+    burst: f64,
+    max_tenants: u64,
+    start_ms: u64
+) -> Result<TenantGovernor, RateError> {
+    let r = require_pos_f64(rate_per_sec, .InvalidRate)?
+    let b = require_pos_f64(burst, .InvalidCapacity)?
+    if max_tenants == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(TenantGovernor {
+        kind: .TokenBucket,
+        rate_per_sec: r,
+        burst_or_limit: b,
+        window_ms: 0u64,
+        max_log_entries: 0u64,
+        max_tenants: max_tenants,
+        access_seq: 0u64,
+        evicted_count: 0u64,
+        rejected_oversized_count: 0u64,
+        clock_backwards_count: 0u64,
+        last_ms: start_ms,
+        entries: [],
+    })
+}
+
+pub fn TenantGovernor.new_leaky_bucket(
+    drain_rate_per_sec: f64,
+    capacity: f64,
+    max_tenants: u64,
+    start_ms: u64
+) -> Result<TenantGovernor, RateError> {
+    let r = require_pos_f64(drain_rate_per_sec, .InvalidRate)?
+    let cap = require_pos_f64(capacity, .InvalidCapacity)?
+    if max_tenants == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(TenantGovernor {
+        kind: .LeakyBucket,
+        rate_per_sec: r,
+        burst_or_limit: cap,
+        window_ms: 0u64,
+        max_log_entries: 0u64,
+        max_tenants: max_tenants,
+        access_seq: 0u64,
+        evicted_count: 0u64,
+        rejected_oversized_count: 0u64,
+        clock_backwards_count: 0u64,
+        last_ms: start_ms,
+        entries: [],
+    })
+}
+
+pub fn TenantGovernor.new_sliding_window(
+    limit: f64,
+    window_ms: u64,
+    max_tenants: u64,
+    start_ms: u64
+) -> Result<TenantGovernor, RateError> {
+    let lim = require_pos_f64(limit, .InvalidCapacity)?
+    if window_ms == 0u64 {
+        return .Err(.InvalidWindow)
+    }
+    if max_tenants == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(TenantGovernor {
+        kind: .SlidingWindowCounter,
+        rate_per_sec: 0.0f64,
+        burst_or_limit: lim,
+        window_ms: window_ms,
+        max_log_entries: 0u64,
+        max_tenants: max_tenants,
+        access_seq: 0u64,
+        evicted_count: 0u64,
+        rejected_oversized_count: 0u64,
+        clock_backwards_count: 0u64,
+        last_ms: start_ms,
+        entries: [],
+    })
+}
+
+pub fn TenantGovernor.new_sliding_window_log(
+    limit: f64,
+    window_ms: u64,
+    max_log_entries: u64,
+    max_tenants: u64,
+    start_ms: u64
+) -> Result<TenantGovernor, RateError> {
+    let lim = require_pos_f64(limit, .InvalidCapacity)?
+    if window_ms == 0u64 {
+        return .Err(.InvalidWindow)
+    }
+    if max_log_entries == 0u64 || max_tenants == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(TenantGovernor {
+        kind: .SlidingWindowLog,
+        rate_per_sec: 0.0f64,
+        burst_or_limit: lim,
+        window_ms: window_ms,
+        max_log_entries: max_log_entries,
+        max_tenants: max_tenants,
+        access_seq: 0u64,
+        evicted_count: 0u64,
+        rejected_oversized_count: 0u64,
+        clock_backwards_count: 0u64,
+        last_ms: start_ms,
+        entries: [],
+    })
+}
+
+pub fn TenantGovernor.new_gcra(
+    rate_per_sec: f64,
+    burst: f64,
+    max_tenants: u64,
+    start_ms: u64
+) -> Result<TenantGovernor, RateError> {
+    let r = require_pos_f64(rate_per_sec, .InvalidRate)?
+    let b = require_pos_f64(burst, .InvalidCapacity)?
+    if max_tenants == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(TenantGovernor {
+        kind: .Gcra,
+        rate_per_sec: r,
+        burst_or_limit: b,
+        window_ms: 0u64,
+        max_log_entries: 0u64,
+        max_tenants: max_tenants,
+        access_seq: 0u64,
+        evicted_count: 0u64,
+        rejected_oversized_count: 0u64,
+        clock_backwards_count: 0u64,
+        last_ms: start_ms,
+        entries: [],
+    })
+}
+
+priv fn find_tenant_idx(entries: Vec<TenantEntry>, key: str) -> Option<u64> {
+    for i in 0u64..entries.len() {
+        if str_eq(entries[i].key, key) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_lru_victim(entries: Vec<TenantEntry>) -> u64 {
+    let victim = 0u64
+    let oldest_seq = entries[0u64].last_access_seq
+    for i in 1u64..entries.len() {
+        if entries[i].last_access_seq < oldest_seq {
+            oldest_seq = entries[i].last_access_seq
+            victim = i
+        }
+    }
+    victim
+}
+
+priv fn clone_tenant_limiter(lim: TenantLimiter) -> TenantLimiter {
+    match lim {
+        .Tb(tb) => .Tb(tb),
+        .Lb(lb) => .Lb(lb),
+        .Swc(swc) => .Swc(swc),
+        .Swl(swl) => {
+            let copied_entries: Vec<LogEntry> = []
+            for i in 0u64..swl.entries.len() {
+                copied_entries.push(swl.entries[i])
+            }
+            .Swl(SlidingWindowLog {
+                limit: swl.limit,
+                window_ms: swl.window_ms,
+                max_entries: swl.max_entries,
+                entries: copied_entries,
+                last_ms: swl.last_ms,
+                allowed_count: swl.allowed_count,
+                rejected_count: swl.rejected_count,
+                oversized_count: swl.oversized_count,
+                clock_backwards_count: swl.clock_backwards_count,
+            })
+        }
+        .Gcra(gc) => .Gcra(gc),
+    }
+}
+
+priv fn tenant_limiter_try_acquire(
+    mut entry: TenantEntry,
+    cost: f64,
+    now_ms: u64
+) -> Result<Decision, RateError> {
+    match entry.limiter {
+        .Tb(tb) => {
+            let local_tb = tb
+            let d = local_tb.try_acquire(cost, now_ms)?
+            entry.limiter = .Tb(local_tb)
+            .Ok(d)
+        }
+        .Lb(lb) => {
+            let local_lb = lb
+            let d = local_lb.try_acquire(cost, now_ms)?
+            entry.limiter = .Lb(local_lb)
+            .Ok(d)
+        }
+        .Swc(swc) => {
+            let local_swc = swc
+            let d = local_swc.try_acquire(cost, now_ms)?
+            entry.limiter = .Swc(local_swc)
+            .Ok(d)
+        }
+        .Swl(swl) => {
+            let copied_entries: Vec<LogEntry> = []
+            for i in 0u64..swl.entries.len() {
+                copied_entries.push(swl.entries[i])
+            }
+            let local_swl = SlidingWindowLog {
+                limit: swl.limit,
+                window_ms: swl.window_ms,
+                max_entries: swl.max_entries,
+                entries: copied_entries,
+                last_ms: swl.last_ms,
+                allowed_count: swl.allowed_count,
+                rejected_count: swl.rejected_count,
+                oversized_count: swl.oversized_count,
+                clock_backwards_count: swl.clock_backwards_count,
+            }
+            let d = local_swl.try_acquire(cost, now_ms)?
+            entry.limiter = .Swl(local_swl)
+            .Ok(d)
+        }
+        .Gcra(gc) => {
+            let local_gc = gc
+            let d = local_gc.try_acquire(cost, now_ms)?
+            entry.limiter = .Gcra(local_gc)
+            .Ok(d)
+        }
+    }
+}
+
+priv fn tenant_limiter_snapshot_json(lim: TenantLimiter) -> str {
+    match lim {
+        .Tb(tb) => tb.snapshot_json(),
+        .Lb(lb) => lb.snapshot_json(),
+        .Swc(swc) => swc.snapshot_json(),
+        .Swl(swl) => swl.snapshot_json(),
+        .Gcra(gc) => gc.snapshot_json(),
+    }
+}
+
+pub fn TenantGovernor.try_acquire(
+    mut gov: TenantGovernor,
+    key: str,
+    cost: f64,
+    now_ms: u64
+) -> Result<Decision, RateError> {
+    if key.len() == 0u64 {
+        return .Err(.EmptyKey)
+    }
+    let c = require_nonneg_f64(cost, .InvalidCost)?
+    let eff_ms = now_ms
+    if now_ms < gov.last_ms {
+        gov.clock_backwards_count = sat_add_u64(gov.clock_backwards_count, 1u64)
+        eff_ms = gov.last_ms
+    } else {
+        gov.last_ms = now_ms
+    }
+    match find_tenant_idx(gov.entries, key) {
+        .Some(idx) => {
+            gov.access_seq = sat_add_u64(gov.access_seq, 1u64)
+            let entry = TenantEntry {
+                key: gov.entries[idx].key.clone(),
+                last_access_seq: gov.access_seq,
+                last_ms: eff_ms,
+                limiter: clone_tenant_limiter(gov.entries[idx].limiter),
+            }
+            let d = tenant_limiter_try_acquire(mut entry, c, now_ms)?
+            gov.entries[idx] = entry
+            if d.oversized {
+                gov.rejected_oversized_count = sat_add_u64(gov.rejected_oversized_count, 1u64)
+            }
+            .Ok(d)
+        }
+        .None => {
+            if c > gov.burst_or_limit {
+                gov.rejected_oversized_count = sat_add_u64(gov.rejected_oversized_count, 1u64)
+                return .Ok(Decision {
+                    allowed: false,
+                    retry_after_ms: 0u64,
+                    remaining: gov.burst_or_limit,
+                    limit: gov.burst_or_limit,
+                    oversized: true,
+                })
+            }
+            let lim = make_tenant_limiter(
+                gov.kind,
+                gov.rate_per_sec,
+                gov.burst_or_limit,
+                gov.window_ms,
+                gov.max_log_entries,
+                eff_ms
+            )?
+            gov.access_seq = sat_add_u64(gov.access_seq, 1u64)
+            let entry = TenantEntry {
+                key: key.clone(),
+                last_access_seq: gov.access_seq,
+                last_ms: eff_ms,
+                limiter: lim,
+            }
+            let d = tenant_limiter_try_acquire(mut entry, c, eff_ms)?
+            if gov.entries.len() >= gov.max_tenants {
+                let victim = find_lru_victim(gov.entries)
+                gov.entries[victim] = entry
+                gov.evicted_count = sat_add_u64(gov.evicted_count, 1u64)
+            } else {
+                gov.entries.push(entry)
+            }
+            .Ok(d)
+        }
+    }
+}
+
+pub fn TenantGovernor.contains(gov: TenantGovernor, key: str) -> bool {
+    match find_tenant_idx(gov.entries, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn TenantGovernor.tenant_count(gov: TenantGovernor) -> u64 {
+    gov.entries.len()
+}
+
+pub fn TenantGovernor.evicted_count(gov: TenantGovernor) -> u64 {
+    gov.evicted_count
+}
+
+pub fn TenantGovernor.snapshot_json(gov: TenantGovernor) -> str {
+    let order: Vec<u64> = []
+    for i in 0u64..gov.entries.len() {
+        order.push(i)
+    }
+    for i in 0u64..order.len() {
+        let best = i
+        for j in (i + 1u64)..order.len() {
+            if str_cmp(gov.entries[order[j]].key, gov.entries[order[best]].key) < 0i32 {
+                best = j
+            }
+        }
+        if best != i {
+            let tmp = order[i]
+            order[i] = order[best]
+            order[best] = tmp
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"kind\":")
+    push_json_str(mut out, LimitKind.as_str(gov.kind))
+    out.push_str(",\"max_tenants\":")
+    out.push_u64(gov.max_tenants)
+    out.push_str(",\"tenant_count\":")
+    out.push_u64(gov.entries.len())
+    out.push_str(",\"evicted_count\":")
+    out.push_u64(gov.evicted_count)
+    out.push_str(",\"rejected_oversized_count\":")
+    out.push_u64(gov.rejected_oversized_count)
+    out.push_str(",\"clock_backwards_count\":")
+    out.push_u64(gov.clock_backwards_count)
+    out.push_str(",\"last_ms\":")
+    out.push_u64(gov.last_ms)
+    out.push_str(",\"tenants\":[")
+    for k in 0u64..order.len() {
+        if k > 0u64 {
+            out.push_str(",")
+        }
+        let e = gov.entries[order[k]]
+        out.push_str("{\"key\":")
+        push_json_str(mut out, e.key)
+        out.push_str(",\"last_access_seq\":")
+        out.push_u64(e.last_access_seq)
+        out.push_str(",\"limiter\":")
+        out.push_str(tenant_limiter_snapshot_json(e.limiter))
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    bytes_to_str_safe(out)
+}
