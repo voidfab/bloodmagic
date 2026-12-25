@@ -1,3 +1,4 @@
+import {Globe} from "./globe.js";
 import {SurveyControl} from "./control.js";
 import {FieldSurvey} from "./field.js";
 (() => {
@@ -67,6 +68,20 @@ import {FieldSurvey} from "./field.js";
 
   let wasm = null;
   let survey = null, control = null;
+  const charts=new Map();
+  let chart=null;
+  function atlasMode(){return state.mode===3;}
+  function activateChart(){
+    const View=state.mode===3?Globe:null;
+    if(!wasm || chart?.constructor===View)return;
+    chart?.show(false);
+    chart=null;
+    if(View){
+      if(!charts.has(View))charts.set(View,new View(wasm));
+      chart=charts.get(View);
+      chart.show(true);
+    }
+  }
   function fieldActive() {
     return state.mode === 6 || state.mode === 5 || (state.mode <= 2 && $("scene").value !== "island");
   }
@@ -164,17 +179,18 @@ import {FieldSurvey} from "./field.js";
     });
 
     const field=fieldActive(),reference=state.mode===6,mapping=field&&!reference;
-    $("simulation").hidden=field;
+    activateChart();
+    $("simulation").hidden=field||atlasMode();
     $("field").hidden=$("field-footer").hidden=!mapping;
     $("control").hidden=$("control-footer").hidden=!reference;
-    $("export-btn").hidden=!field;
+    $("export-btn").hidden=!field&&!atlasMode();
     $("open-height-check").hidden=!reference;
     $("scene").hidden=state.mode>2;
     $("bdg-wasm").parentElement.classList.toggle("hidden",field);
     if(survey && (survey.active!==mapping || (mapping && (survey.mode!==state.mode ||
       (state.mode!==5 && survey.sources.current!==survey.sources.selected)))))survey.show(mapping,state.mode);
     if(control && control.active!==reference)control.show(reference);
-    if(field)return;
+    if(field || atlasMode())return;
     resize();
     const isSun = state.mode <= 3;
     $("grp-az").classList.toggle("hidden", !isSun);
@@ -209,7 +225,7 @@ import {FieldSurvey} from "./field.js";
   }
 
   function syncWasmAndRender() {
-    if (!wasm || fieldActive()) return;
+    if (!wasm || fieldActive() || atlasMode()) return;
     wasm.set_sun(state.sunAz, state.sunEl);
     wasm.set_contour_step(state.contourStep);
     wasm.set_show_contours(state.showContours);
@@ -683,13 +699,13 @@ import {FieldSurvey} from "./field.js";
 
   let framePending=false;
   function scheduleFrame(){
-    if(framePending || fieldActive())return;
+    if(framePending || fieldActive() || atlasMode())return;
     framePending=true;
     requestAnimationFrame(frame);
   }
   function frame(ts) {
     framePending=false;
-    if(fieldActive()){ lastTs=0; return; }
+    if(fieldActive() || atlasMode()){ lastTs=0; return; }
     if (!lastTs) lastTs = ts;
     const dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) * 0.001));
     lastTs = ts;
@@ -746,7 +762,7 @@ import {FieldSurvey} from "./field.js";
         if(Number(b.dataset.mode)===2 && $("scene").value==="local" && survey?.sources.local?.values && !survey.sources.local.overlay){
           survey.sources.open(true);return;
         }
-        const wasField=fieldActive();
+        const wasField=fieldActive()||atlasMode();
         state.mode = Number(b.dataset.mode);
         if (wasField && !fieldActive()) scheduleFrame();
         state.panX = 0;
@@ -774,6 +790,7 @@ import {FieldSurvey} from "./field.js";
     });
 
     $("btn-reset").addEventListener("click", () => {
+      if(chart){chart.reset();return;}
       if (state.mode===6) { control?.reset(); return; }
       if (fieldActive()) { survey?.reset(); return; }
       Object.assign(state, {
@@ -969,6 +986,8 @@ import {FieldSurvey} from "./field.js";
         updateUI();
       });
       control=new SurveyControl(survey);
+      const fieldExport=$("export-btn").onclick;
+      $("export-btn").onclick=()=>chart?chart.exportDialog():fieldExport();
       $("scene").disabled=false;
       const scene=new URLSearchParams(location.search).get("scene");
       if(state.mode<=2 && scene==="rim"){
@@ -1018,10 +1037,11 @@ import {FieldSurvey} from "./field.js";
       seed: state.seed,
       wasmLoaded: Boolean(wasm),
       survey: state.mode===6 ? control?.snapshot() : fieldActive() ? survey?.snapshot() : null,
+      atlas: chart?.snapshot() ?? null,
       telemetry: {
         land: ($("tel-land") && $("tel-land").textContent) || "",
         contours: ($("tel-contours") && $("tel-contours").textContent) || "",
-        tile: state.mode===6 ? $("control-key").textContent : fieldActive() ? $("tile-detail").textContent : $("tel-zxy").textContent,
+        tile: state.mode===6 ? $("control-key").textContent : fieldActive() ? $("tile-detail").textContent : chart?.snapshot().tile ?? $("tel-zxy").textContent,
         stars: ($("tel-stars") && $("tel-stars").textContent) || "",
         hops: ($("tel-hops") && $("tel-hops").textContent) || "",
       },
