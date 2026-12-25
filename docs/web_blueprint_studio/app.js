@@ -23,7 +23,7 @@ const hints={
   guide:"Show in the plan only. Useful for notes and axes."
 };
 
-let scene,editor,dialogs,frame=0,motion=0,toast=0,ready=false;
+let scene,editor,dialogs,workspace,frame=0,motion=0,toast=0,ready=false;
 const opts={ink:true,dim:true,under:false,plates:true,solo:false,selected:-1,opacity:.86,datum:false};
 const plan=viewport(),wire=viewport(),cam=camera();
 let view=views[StudioUI.initialMode(3)],profile="frame",angle="orbit",slope=[0,1];
@@ -324,10 +324,11 @@ function configure(){
   $("open").onclick=()=>dialogs.open();
   $("export").onclick=()=>dialogs.exports();
   $("site").onclick=()=>dialogs.site();
+  $("facility").onclick=()=>openFacility();
   $("layers").onclick=()=>dialogs.layers();
   $("help").onclick=()=>dialogs.help();
   document.addEventListener("keydown",e=>{
-    if(!ready||$("dialog").open||e.target.matches("input,textarea,select")||e.defaultPrevented)return;
+    if(!ready||workspace?.visible||$("dialog").open||e.target.matches("input,textarea,select")||e.defaultPrevented)return;
     const key=e.key.toLowerCase(),cmd=e.ctrlKey||e.metaKey;
     if(cmd&&key==="z"){if(editor.draft.length&&!e.shiftKey)editor.back();else history(e.shiftKey);}
     else if(cmd&&key==="y")history(true);
@@ -335,6 +336,7 @@ function configure(){
     else if(key==="escape")drawTool("select");
     else if(key==="home")$("fit").click();
     else if(key==="s")$("snap").click();
+    else if(key==="b")openFacility();
     else if(key==="g")dialogs.site();
     else if(key==="?")dialogs.help();
     else if(["delete","backspace"].includes(key)){if(editor.draft.length)editor.back();else erase();}
@@ -347,12 +349,20 @@ function configure(){
   });
 }
 
+async function openFacility(tag){
+  if(editor.draft.length){warn("Finish or cancel the current drawing before entering the site.");return;}
+  try{
+    const {Facility}=await import("./facility.js");
+    workspace??=new Facility(dialogs.ui);
+    workspace.open(tag);
+  }catch(e){warn(e.message);console.error(e);}
+}
 function snapshot(){
   if(!ready)return {ready:false};
   const {doc,floor,parts}=scene;
-  return {ready:true,route:view,mode:views.indexOf(view),site:doc.site??null,title:doc.title,units:doc.units,active:doc.active,
+  return {ready:true,facility:workspace?.visible?workspace.snapshot():null,route:view,mode:views.indexOf(view),site:doc.site??null,title:doc.title,units:doc.units,active:doc.active,
     levels:doc.levels.map((l,i)=>({name:l.name,z:l.z,height:l.height,visible:l.visible,calibrated:l.calibrated,
-      source:l.source,paths:parts[i].paths.length,edges:parts[i].edges,bounds:parts[i].bounds,registration:l.reg,
+      source:l.source,devices:parts[i].devices.length,paths:parts[i].paths.length,edges:parts[i].edges,bounds:parts[i].bounds,registration:l.reg,
       image:l.reference&&[l.reference.width,l.reference.height],layers:l.layers.length})),
     camera:{...cam,angle,zoom:wire.zoom},plan:{x:plan.x,y:plan.y,k:plan.k,zoom:plan.zoom},
     tool:editor.tool,profile,snap:editor.snap,points:editor.draft.length,measurement:editor.measurement,
@@ -381,11 +391,14 @@ function installAPI(){
   };
 }
 async function boot(){
-  const [response]=await Promise.all([fetch("atlas_plans.wasm?site=2"),StudioUI.loadFonts()]);
+  const [response]=await Promise.all([fetch("atlas_plans.wasm?site=4"),StudioUI.loadFonts()]);
   if(!response.ok)throw Error("Blueprint geometry unavailable. Reload the studio.");
   const {instance}=await WebAssembly.instantiate(await response.arrayBuffer(),{});
-  scene=new Drawing(geometry(instance.exports),example());
-  const ui={$,all,set,show,press,scene,opts,plan,wire,cam,change,redraw,sync,activate,select,drawTool,switchView,warn,
+  const site=new URLSearchParams(location.search).get("site");
+  const facility=["station","campus"].includes(site);
+  const initial=facility?(await import("./station.js")).station():example();
+  scene=new Drawing(geometry(instance.exports),initial);
+  const ui={$,all,openFacility,set,show,press,scene,opts,plan,wire,cam,change,redraw,sync,activate,select,drawTool,switchView,warn,
     overlay,get profile(){return profile;},get slope(){return slope;},get view(){return view;},
     scale:(a,b)=>dialogs.scale(a,b),interrupt,rotate:()=>{angle="orbit";$("angle").value=angle;}};
   editor=new Editor(ui);dialogs=new Dialogs(ui);
@@ -397,8 +410,11 @@ async function boot(){
   window.addEventListener("resize",redraw);
   switchView(view);
   ready=true;sync();paint();installAPI();
-  const site=new URLSearchParams(location.search).get("site");
-  if(site==="sheet")await dialogs.annex(true);
+  if(site==="campus"){
+    await openFacility();
+    if(workspace?.visible)await workspace.exampleView(new URLSearchParams(location.search));
+  }
+  else if(site==="sheet")await dialogs.annex(true);
   else if(site==="3d"||site==="match")await dialogs.site(site);
 }
 boot().catch(err=>{set("prompt",err.message);console.error(err);});

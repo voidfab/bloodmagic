@@ -1,6 +1,8 @@
 // Versioned projects have no file handles or remote URLs. A copied level
 // refers to the same underlay. Validate all records before replacing a drawing.
 import {capacity,roles,units,limit,level,project,siteControl} from "./geometry.js";
+import {checkFixture,maxFixtures} from "./fixtures.js";
+import {validateRoutes} from "./routes.js";
 import {check} from "./vector.js";
 export const maxDocument=128*1024*1024;
 const signature="bloodmagic-blueprint";
@@ -34,9 +36,17 @@ function point(a){
 function list(a,n){
   valid(Array.isArray(a)&&a.length<=n);return a;
 }
+function cameraPose(v){
+  return {point:point(v.point),turn:number(v.turn,0,360),
+    height:number(v.height,.05,1000),pitch:number(v.pitch,-85,85)};
+}
 function parseLevel(src,refs){
   const f=level(string(src?.name,60),number(src.z,-1e7,1e7),number(src.height,.000001,1e6));
   f.source=string(src.source);
+  if(src.views!==undefined)f.views=list(src.views,64).map(v=>({
+    name:string(v.name,64),...cameraPose(v),...(v.end===undefined?{}:{end:cameraPose(v.end)})
+  }));
+  if(src.fixtures!==undefined)f.fixtures=list(src.fixtures,maxFixtures).map(checkFixture);
   valid(typeof src.visible==="boolean"&&typeof src.calibrated==="boolean");
   f.visible=src.visible;f.calibrated=src.calibrated;
   f.reg={origin:point(src.reg?.origin),axis:point(src.reg?.axis),scale:number(src.reg.scale,1e-10,1e8)};
@@ -52,6 +62,7 @@ function parseLevel(src,refs){
     const out={points:list(s.points,limit.segments+1).map(point),role:s.role};
     if(s.layer!==undefined){valid(names.has(s.layer));out.layer=s.layer;}
     if(s.detail!==undefined){valid(typeof s.detail==="boolean");out.detail=s.detail;}
+    if(s.overhead!==undefined){valid(typeof s.overhead==="boolean");out.overhead=s.overhead;}
     for(const k of ["start","end"])if(s[k]!=null)out[k]=number(s[k],0,1);
     return out;
   });
@@ -76,6 +87,7 @@ export function unpack(text){
   valid(Object.hasOwn(units,data.units));
   doc.units=data.units;
   if(data.site!=null)doc.site=siteControl(data.site);
+  if(data.context!=null)doc.context=validateRoutes(data.context);
   const refs=list(data.references,limit.levels).map(value=>{
     valid(typeof value==="string"&&/^data:image\/(jpeg|png|webp);base64,/.test(value));
     return {data:value};

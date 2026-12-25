@@ -1,3 +1,4 @@
+import {nearestMark} from "./marks.js";
 import {distance,closest,closed,local,sheet,clamp} from "./geometry.js";
 import {dimension,format} from "./render.js";
 import {mono} from "../web_map_studio/atlas.js";
@@ -71,7 +72,7 @@ export class Editor{
   }
   hit(x,y,onlySelected=false){
     const {scene,plan,opts}=this.ui;
-    const items=onlySelected?scene.current.paths.filter(s=>s.id===opts.selected):scene.current.paths;
+    const items=scene.current.paths.filter(s=>s.id===opts.selected||(!onlySelected&&!s.overhead));
     return nearest(items,plan.world(x,y),8/plan.k);
   }
   location(x,y,e={}){
@@ -111,7 +112,12 @@ export class Editor{
   }
   pick(x,y,e){
     const {select,scene,change,scale,warn,redraw}=this.ui;
-    if(this.tool==="select"){select(this.hit(x,y)?.id??-1);return;}
+    if(this.tool==="select"){
+      const d=nearestMark(this.ui.plan.hits,x,y);
+      if(d&&!e.altKey)this.ui.openFacility(d.item.tag);
+      else select(this.hit(x,y)?.id??-1);
+      return;
+    }
     if(this.tool==="measure"&&this.draft.length===2){this.draft=[];this.measurement=null;}
     const {point,kind}=this.location(x,y,e);
     if(this.tool==="trace"&&kind==="Close"){this.finish(true);return;}
@@ -273,7 +279,12 @@ export class Editor{
             if(d<=best){best=d;hit=[i,g.owners[j]];}
           }
         }
-        if(hit)activate(...hit);
+        if(hit){
+          const l=this.ui.scene.doc.levels[hit[0]];
+          const d=l.fixtures?.[hit[1]-l.strokes.length];
+          activate(hit[0],d?-1:hit[1]);
+          if(d)this.ui.openFacility(d.tag);
+        }
       }
     };
   }

@@ -11,6 +11,23 @@ export function visible(scene,solo=false){
     .filter(({l,g,i})=>l.visible&&g.edges&&(!solo||i===scene.doc.active));
 }
 
+// Keep each placement independently selectable in both CAD formats. DXF
+// compares layer names without case, and distinct tags may sanitize alike.
+function* groups(rows){
+  const taken=new Set();
+  function name(raw){
+    let id=raw;
+    for(let n=2;taken.has(id.toUpperCase());n++)id=raw+"_"+n;
+    taken.add(id.toUpperCase());
+    return id;
+  }
+  for(const {l,g,i} of rows){
+    const prefix=code(i)+"_";
+    if(g.structure)yield {name:name(prefix+label(l.name)),xyz:g.xyz.subarray(0,6*g.structure)};
+    for(const d of g.devices)yield {name:name(prefix+"FIX_"+label(d.item.tag)),xyz:d.xyz};
+  }
+}
+
 export function objModel(rows){
   const lines=["# BloodMagic Blueprint Studio, metres, Z up"];
   const indices=new Map();
@@ -23,13 +40,13 @@ export function objModel(rows){
     }
     return id;
   }
-  for(const {l,g,i} of rows){
+  for(const {name,xyz} of groups(rows)){
     const wires=[];
-    for(let j=0;j<g.xyz.length;j+=6){
-      const a=vertex(g.xyz,j),b=vertex(g.xyz,j+3);
+    for(let j=0;j<xyz.length;j+=6){
+      const a=vertex(xyz,j),b=vertex(xyz,j+3);
       if(a!==b)wires.push("l "+a+" "+b);
     }
-    lines.push("g "+code(i)+"_"+label(l.name));
+    lines.push("g "+name);
     for(const w of wires)lines.push(w);
   }
   return lines.join("\n")+"\n";
@@ -40,18 +57,17 @@ export function dxfModel(rows){
   const id=()=>(handle++).toString(16).toUpperCase();
   const lines=[],group=(...args)=>lines.push(args.join("\n"));
   group(0,"SECTION",2,"HEADER",9,"$ACADVER",1,"AC1015",9,"$INSUNITS",70,6,9,"$MEASUREMENT",70,1,0,"ENDSEC");
-  group(0,"SECTION",2,"TABLES",0,"TABLE",2,"LAYER",5,"10",100,"AcDbSymbolTable",70,rows.length+1);
-  const names=new Map(rows.map(({i,l})=>[i,code(i)+"_"+label(l.name)]));
-  for(const name of ["0",...names.values()]){
+  const layers=[...groups(rows)];
+  group(0,"SECTION",2,"TABLES",0,"TABLE",2,"LAYER",5,"10",100,"AcDbSymbolTable",70,layers.length+1);
+  for(const name of ["0",...layers.map(l=>l.name)]){
     group(0,"LAYER",5,id(),330,"10",100,"AcDbSymbolTableRecord",100,"AcDbLayerTableRecord",
       2,name,70,0,62,7,6,"CONTINUOUS");
   }
   group(0,"ENDTAB",0,"ENDSEC",0,"SECTION",2,"ENTITIES");
-  for(const {g,i} of rows){
-    const name=names.get(i);
-    for(let j=0;j<g.xyz.length;j+=6){
+  for(const {name,xyz} of layers){
+    for(let j=0;j<xyz.length;j+=6){
       const coords=[];
-      for(let k=0;k<6;k++)coords.push(10+(k%3)*10+(k>=3?1:0),decimal(g.xyz[j+k]));
+      for(let k=0;k<6;k++)coords.push(10+(k%3)*10+(k>=3?1:0),decimal(xyz[j+k]));
       group(0,"LINE",5,id(),100,"AcDbEntity",8,name,100,"AcDbLine",...coords);
     }
   }
@@ -77,12 +93,18 @@ export function planSVG({doc,current,floor},denominator=100){
   return svg(doc.title+" / "+floor.name,current.bounds,denominator,(lines,weight)=>{
     for(const {id,points,role,layer,detail} of current.paths){
       const s=floor.strokes[id];
+      if(s.overhead)continue;
       let attrs=`data-profile="${role}" data-layer="${esc(layer||"Trace")}"`;
       if(role==="brace")attrs+=` data-start="${s.start??0}" data-end="${s.end??1}"`;
       if(detail||role==="guide")attrs+=` stroke-width="${decimal(weight*.62)}"`;
       if(role==="post"){
         for(const [x,y] of points)lines.push(`<circle ${attrs} cx="${decimal(x*1000)}" cy="${decimal(-y*1000)}" r="${decimal(weight*2)}" fill="#163647"/>`);
       }else lines.push(`<polyline ${attrs} points="${points.map(([x,y])=>pair(x,y)).join(" ")}"/>`);
+    }
+    for(const d of current.devices){
+      lines.push(`<g data-layer="${esc(d.type.name)}" data-tag="${esc(d.item.tag)}"><title>${esc(d.item.tag)} · ${esc(d.type.name)}</title>`);
+      for(const points of d.plan)lines.push(`<polyline data-profile="guide" stroke-width="${decimal(weight*.8)}" points="${points.map(p=>pair(...p)).join(" ")}"/>`);
+      lines.push("</g>");
     }
     for(const s of floor.labels){
       const [x,y]=local(floor.reg,[s.x,s.y]);

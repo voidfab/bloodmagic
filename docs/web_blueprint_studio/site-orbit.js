@@ -117,7 +117,7 @@ function prepare(model,f){
     const main=l.main=new Path2D(),detail=l.detail=new Path2D();
     l.fill=deckPath(l,p);
     for(let i=0;i<l.g.edges;i++){
-      const j=i*6,pen=l.l.strokes[l.g.owners[i]].detail?detail:main;
+      const j=i*6,pen=(l.l.strokes[l.g.owners[i]]?.detail??true)?detail:main;
       pen.moveTo(p[j],p[j+1]);pen.lineTo(p[j+3],p[j+4]);
     }
   }

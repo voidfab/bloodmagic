@@ -1,3 +1,6 @@
+import {symbol} from "./symbols.js";
+import {catalogue,tags} from "./fixtures.js";
+
 // Source points are always Y-up. Keep them intact so recalibration and
 // registration are reversible, including all hand traces on a scanned sheet.
 export const roles=["frame","deck","beam","brace","post","guide"];
@@ -62,6 +65,7 @@ export function segments(strokes){
 }
 
 export function capacity(doc){
+  tags(doc);
   if(doc.levels.length>limit.levels)throw Error("Use up to "+limit.levels+" levels.");
   if(doc.levels.reduce((n,l)=>n+segments(l.strokes),0)>limit.segments||
      doc.levels.reduce((n,l)=>n+l.strokes.length,0)>limit.strokes)
@@ -121,17 +125,57 @@ export function geometry(wasm){
     const [bearing,plan,map,difference]=data;
     return {site:{...p,bearing},plan,map,difference};
   }
-  function locate(points,control){
+  function locate(points,control,inverse=false){
     const {x,y,lon,lat,height,bearing}=siteControl(control);
+    const convert=inverse?wasm.plans_local:wasm.plans_site;
     const out=new Float64Array(points.length);
     for(let i=0;i<points.length;i+=32768*3){
       const part=points.subarray(i,i+32768*3);
       data.set(part);
-      if(part.length%3||!wasm.plans_site(part.length/3,x,y,lon,lat,height??0,bearing))
+      if(part.length%3||!convert(part.length/3,x,y,lon,lat,height??0,bearing))
         throw Error("Unable to place these coordinates on the site.");
       out.set(data.subarray(0,part.length),i);
     }
     return out;
+  }
+  function clip(points,planes){
+    return segmentsInView(points,planes,wasm.plans_clip);
+  }
+  function perspective(points,eye,bearing,pitch,horizontal,vertical,near=.075,far=150){
+    return segmentsInView(points,[[...eye,bearing,pitch,horizontal,vertical,near,far]],wasm.plans_perspective);
+  }
+  function segmentsInView(points,planes,transform){
+    const edges=points.length/6;
+    if(!Number.isInteger(edges))throw Error("Expected pairs of XYZ endpoints.");
+    const out=points.slice(),mask=new Uint8Array(edges).fill(1);
+    for(let i=0;i<edges;i+=16384){
+      const n=Math.min(edges-i,16384),chunk=out.subarray(i*6,(i+n)*6);
+      data.set(chunk);
+      for(const parameters of planes){
+        if(!transform(n,...parameters))throw Error("Invalid camera or cutting plane.");
+        for(let j=0;j<n;j++)mask[i+j]&=data[n*6+j];
+      }
+      chunk.set(data.subarray(0,n*6));
+    }
+    return {xyz:out,mask};
+  }
+  function mount(floor,item){
+    const {reg}=floor,{edges,plan}=symbol(item),rad=item.turn*Math.PI/180;
+    // Transform insertion point, 3D edges and plan symbol in one bounded call.
+    let offset=3+edges.length;
+    data.set([0,0,0]);data.set(edges,3);
+    for(const line of plan)for(const p of line){data.set(p,offset);offset+=3;}
+    if(!wasm.plans_mount(offset/3,...reg.origin,...reg.axis,reg.scale,...item.point,rad,floor.z,item.mount))
+      throw Error("Invalid fixture position.");
+    const anchor=[...data.subarray(0,3)];
+    if(!anchor.every(x=>Number.isFinite(x)&&Math.abs(x)<=1e10))throw Error("Fixture exceeds the drawing range.");
+    offset=3+edges.length;
+    for(const line of plan)for(let i=0;i<line.length;i++){
+      line[i]=[data[offset],data[offset+1]];offset+=3;
+    }
+    return {item,anchor,plan,xyz:data.slice(3,3+edges.length),type:catalogue.get(item.kind),
+      heading:rad-Math.atan2(reg.axis[1],reg.axis[0]),
+      aim:rad+(item.pan??0)*Math.PI/180-Math.atan2(reg.axis[1],reg.axis[0])};
   }
   function lift(floor){
     const {reg,strokes,layers,reference}=floor,paths=[],bounds=box();
@@ -142,8 +186,14 @@ export function geometry(wasm){
       if(layer?.visible===false)continue;
       const points=s.points.map(p=>extendPoint(bounds,local(reg,p)));
       const role=style(s,layer);
-      paths.push({id,points,role,detail:!!s.detail,layer:s.layer});
+      paths.push({id,points,role,detail:!!s.detail,overhead:!!s.overhead,layer:s.layer});
       if(role!=="guide")total+=role==="post"?s.points.length:(s.points.length-1)*(role==="frame"?4:1);
+    }
+    const devices=(floor.fixtures||[]).map(x=>mount(floor,x));
+    for(const d of devices){
+      extend(bounds,d.anchor);
+      for(const line of d.plan)for(const p of line)extend(bounds,p);
+      total+=d.xyz.length/6;
     }
     if(reference)for(const p of rect(0,0,reference.width,reference.height))extend(bounds,local(reg,p));
     if(!Number.isFinite(bounds[0]))bounds.splice(0,4,-10,-15,10,15);
@@ -180,9 +230,16 @@ export function geometry(wasm){
       }
     }
     flush();
-    return {paths,bounds,xyz:xyz.subarray(0,n*6),owners:owners.subarray(0,n),edges:n};
+    const structure=n;
+    for(const [j,d] of devices.entries()){
+      d.first=n;d.count=d.xyz.length/6;
+      xyz.set(d.xyz,n*6);
+      owners.fill(strokes.length+j,n,n+d.count);
+      n+=d.count;
+    }
+    return {paths,bounds,xyz:xyz.subarray(0,n*6),owners:owners.subarray(0,n),edges:n,structure,devices};
   }
-  return {scale,align,lift,project3d,locate,baseline};
+  return {scale,align,lift,project3d,locate,baseline,mount,clip,perspective};
 }
 
 function extendPoint(bounds,p){

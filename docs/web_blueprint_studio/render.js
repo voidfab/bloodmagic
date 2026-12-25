@@ -1,6 +1,8 @@
 import {box,extend,centre,local,sheet,clamp,code,closed,rect,units} from "./geometry.js";
 import {mono,display} from "../web_map_studio/atlas.js";
 
+import {floorMarks} from "./marks.js";
+
 const orange="#ff824d",ice="#c6ecfa",muted="#87b4c6",white="#fcfbef",tau=2*Math.PI;
 export const norm=v=>Number(v.toFixed(6));
 export const format=(x,u,d=2)=>Number((x/units[u]).toFixed(u==="mm"?1:d)).toLocaleString("en-US",{maximumFractionDigits:5});
@@ -10,7 +12,7 @@ export const camera=()=>({az:rad(34),el:rad(29),gap:1.5});
 export function viewport(){
   return {
     zoom:1,dx:0,dy:0,k:1,x:0,y:0,
-    fit(){this.dx=0;this.dy=0;this.zoom=1;this.base=null;this.stable=false;},
+    fit(){this.dx=0;this.dy=0;this.zoom=1;this.base=null;this.focus=null;this.stable=false;},
     pan(dx,dy){this.dx+=dx;this.dy+=dy;this.x+=dx;this.y+=dy;},
     magnify(amount,x=this.w/2,y=this.h/2){
       const f=clamp(amount*this.zoom,.15,500)/this.zoom;
@@ -109,6 +111,7 @@ function drawPaths(c,v,paths,selected,ghost=false,traced=false){
   // Work in metres, including when the original is a millimetre CAD drawing.
   c.save();c.translate(x,y);c.scale(k,-k);
   for(const path of paths){
+    if(path.overhead&&path.id!==selected)continue;
     const {id,role,points,detail}=path;
     const chosen=!ghost&&selected===id;
     const ink=chosen?orange:ghost?"#a0c7e563":traced?orange:role==="guide"?"#8bb4cc":role==="brace"?"#82cce6":ice;
@@ -195,7 +198,7 @@ export function drawPlan(c,w,h,scene,v,opts){
     }
     v.base=b;
   }
-  v.frame(w,h,v.base,Math.min(68,w*.145),Math.min(85,h*.167),true);
+  v.frame(w,h,v.base,opts.compact?12:Math.min(68,w*.145),opts.compact?11:Math.min(85,h*.167),true);
   v.step=grid(c,v,u);
   if(floor.reference&&opts.opacity>0){
     const img=images?.get(floor.reference);
@@ -208,13 +211,14 @@ export function drawPlan(c,w,h,scene,v,opts){
     const [a,b]=v.screen(local(floor.reg,[x,y]));
     text(c,s,a,b,small?"#99c7dc":ice,small?10:13,"#0b2130","center",!small);
   }
+  v.hits=floorMarks(c,v,g.devices||[],opts.systems);
   if(opts.datum){
     const [x,y]=v.screen([0,0]);
     c.strokeStyle=orange;c.lineWidth=1.5;
     line(c,[x-7,y],[x+28,y]);line(c,[x,y+7],[x,y-28]);
     text(c,"X",x+35,y,orange);text(c,"Y",x,y-35,orange);
   }
-  if(floor.calibrated)planBar(c,v,u);
+  if(floor.calibrated&&!opts.compact)planBar(c,v,u);
 }
 
 function map3(kernel,cam){
@@ -298,7 +302,7 @@ export function drawWire(c,w,h,scene,v,cam,opts){
     }
     for(const detail of [true,false]){
       c.beginPath();
-      for(let k=0;k<g.edges;k++){
+      for(let k=0;k<g.structure;k++){
         const id=g.owners[k];
         if(!!level.strokes[id].detail!==detail)continue;
         const j=k*6;
@@ -307,6 +311,13 @@ export function drawWire(c,w,h,scene,v,cam,opts){
       }
       c.strokeStyle=on?(detail?"#ff994fc7":"#ff8145"):(detail?"#8bb4c780":"#b4ced9b8");
       c.lineWidth=(on?(detail?.93:1.4):(detail?.71:1.07))/v.k;
+      c.stroke();
+    }
+    for(const d of g.devices){
+      c.strokeStyle=on?d.type.color:"#86aebdaa";c.lineWidth=(on?1.18:.7)/v.k;c.beginPath();
+      for(let k=d.first*6;k<(d.first+d.count)*6;k+=6){
+        c.moveTo(coords[k],coords[k+1]);c.lineTo(coords[k+3],coords[k+4]);
+      }
       c.stroke();
     }
     c.restore();

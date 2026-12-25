@@ -1,5 +1,7 @@
 import {level,capacity} from "./geometry.js";
 
+import {nextTag,tags,checkFixture} from "./fixtures.js";
+
 const historyLimit=48;
 // Keep undo for vector edits cheap. Images and paths are shared until edited.
 export class Drawing{
@@ -59,6 +61,12 @@ export class Drawing{
     else strokes.splice(id,1);
     this.update({strokes});
   }
+  changeFixture(index,item){
+    const fixtures=(this.floor.fixtures||[]).slice();
+    if(!Number.isInteger(index)||index<0||index>fixtures.length)throw Error("Choose an item on the active level.");
+    if(item)fixtures[index]=checkFixture(item);else fixtures.splice(index,1);
+    this.update({fixtures});
+  }
   insert(item=null,mode="add"){
     const l=this.floor;
     const levels=this.doc.levels.slice();
@@ -68,7 +76,11 @@ export class Drawing{
       this.commit({...this.doc,levels});
       return;
     }
-    if(mode==="duplicate")item={...l,name:(l.name+" copy").slice(0,60)};
+    if(mode==="duplicate"){
+      item={...l,name:(l.name+" copy").slice(0,60)};
+      const seen=tags(this.doc);
+      if(l.fixtures)item.fixtures=l.fixtures.map(f=>({...f,tag:nextTag(seen,f.kind)}));
+    }
     const z=levels.reduce((max,f)=>Math.max(max,f.z+f.height),-Infinity);
     if(Math.abs(z)>1e7)throw Error("The next elevation exceeds the project limit.");
     levels.push({...(item||blank),z,visible:true});

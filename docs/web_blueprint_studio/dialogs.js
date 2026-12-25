@@ -27,7 +27,7 @@ export class Dialogs{
     window.addEventListener("drop",e=>{
       if(!e.dataTransfer.files.length)return;
       e.preventDefault();
-      if(this.dialog.open)return;
+      if(this.dialog.open||document.body.hasAttribute("data-facility"))return;
       this.open();this.read(e.dataTransfer.files[0]);
     });
   }
@@ -91,6 +91,7 @@ export class Dialogs{
       <button id="browse" class="choice primary">Choose file<span>SVG · DXF · PDF · Image · JSON</span></button>
       <label>Plan destination<select id="destination"><option value="project">Start a new project</option><option value="add">Add a level above</option><option value="replace">Replace active sheet</option></select></label>
       <p>Opening a saved project restores its full stack. Undo returns to the previous drawing.</p>
+      <button id="station" class="choice">Cascade 17<span>3D site · Doors and devices</span></button>
       <p class="rule"><strong>Pump annex</strong> · Practice sheets</p>
       <div class="row"><button id="samplePDF">Trace a PDF</button><button id="sampleDXF">Import DXF</button></div>
       <button class="choice" id="placedPDF">Open placed example<span>3 PDF sheets · Map</span></button>
@@ -105,6 +106,16 @@ export class Dialogs{
         const file=new File([await r.blob()],name);
         if(this.dialog.open&&generation===this.generation)await this.read(file);
       }catch(e){if(this.dialog.open&&generation===this.generation)this.ui.warn(e.message);}
+    };
+    $("station").onclick=async()=>{
+      const version=this.generation;
+      try{
+        const {station}=await import("./station.js");
+        if(version!==this.generation||!this.dialog.open)return;
+        if(this.ui.change(()=>scene.commit(station()),true,true)){
+          this.dialog.close();this.ui.openFacility();
+        }
+      }catch(e){this.ui.warn(e.message);}
     };
     $("placedPDF").onclick=()=>this.annex();
     $("blank").onclick=()=>this.confirm(()=>scene.commit(project()));

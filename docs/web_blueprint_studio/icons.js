@@ -1,4 +1,10 @@
 const paths={
+  cube:"M12 1 2 6.5v11L12 23l10-5.5v-11L12 1Zm0 22V12L2 6.5M12 12l10-5.5M7 4l10 5.5v4",
+  plane:"M4 3h16v18H4zM4 11h6V3m0 8h4m4 0h2M10 16v5",
+  section:"M2 12h20M4 9V4h16v5m0 6v5H4v-5m4-2v7m4-7v7m4-7v7",
+  locate:"M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5m4-3a4 4 0 1 0 8 0 4 4 0 1 0-8 0",
+  pencil:"m4 15-1 6 6-1 12-12-5-5L4 15Zm9-9 5 5M4 15l5 5",
+  back:"M10 5l-7 7 7 7M3 12h18",
   play:"M7 4v16l13-8Z",pause:"M7 4h3v16H7ZM14 4h3v16h-3Z",
   undo:"M8 4 3 9l5 5M3 9h10a5 5 0 0 1 0 10H8",
   redo:"m16 4 5 5-5 5m5-5H11a5 5 0 0 0 0 10h5",

@@ -15,7 +15,7 @@ function affine(wasm,list,worldFile=false){
   return worldFile?[x,list[0],list[2],y,list[1],list[3]]:list;
 }
 
-async function imageFile(wasm,files,epsg){
+export async function imageFile(wasm,files,epsg){
   const image=files.find(f=>/\.(png|jpe?g|webp)$/i.test(f.name));
   const world=files.find(f=>/\.(jgw|jpgw|jpe?gw|pgw|pngw|wld|webpw)$/i.test(f.name));
   check(image && world && files.length===2,"Choose an orthophoto and its world file together.");
