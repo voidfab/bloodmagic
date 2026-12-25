@@ -97,6 +97,7 @@ Open the [Playground](https://voidfab.github.io/bloodmagic/) or run `python3 -m 
 | **Crypto Wire Studio** | `docs/web_crypto_wire/` | `bm_asn1_x509` + `bm_cbor_cose` + `bm_aead_hkdf` + `bm_ssh_wire` | `31.3 KB` | Strict ASN.1 DER/X.509v3 (`framing_only:true`, redacted), RFC 8949 CDE CBOR & COSE_Sign1/Mac0, RFC 8439 ChaCha20-Poly1305 + HKDF-SHA256 (`secrets_redacted:true`), OpenSSH `SSHSIG` & `cert-v01` (`0.76 ms` native Metal) |
 | **Physics Sim Studio** | `docs/web_physics_sim/` | `bm_orbit_sgp4` + `bm_fdtd_wave` + `bm_spice_mna` + `bm_thermal_fem` | `30.2 KB` | NORAD TLE RK4+J2 ground-track & pass radar (redacted observer), 2D Yee FDTD Maxwell double-slit & dielectric waves, SPICE MNA AC Bode + Shockley diode transient, 2D Triangular P1 Thermal FEM (`0.76 ms` native Metal) |
 | **Formal Verify Studio** | `docs/web_formal_verify/` | `bm_sat_cdcl` + `bm_datalog_fixpoint` + `bm_smt_simplex` + `bm_wasm_validate` | `30.7 KB` | CDCL SAT 8-Queens/Petersen/PHP(5,4) w/ RUP proofs, stratified Datalog semi-naive fixpoint & provenance, exact-rational Simplex/Diff-Logic w/ Farkas UNSAT, zero-import WASM 1.0 validator + fuel VM (`0.60 ms` native Metal) |
+| **Genomics Bio Studio** | `docs/web_genomics_bio/` | `bm_seq_align` + `bm_phylo_tree` + `bm_rna_fold` + `bm_protein_chem` | `32.0 KB` | Studio #75 Milestone: Gotoh affine SW/NW + BLOSUM62 & FM-Index BWT, JC69/K2P NJ & UPGMA phylogeny w/ RF distance, Zuker MFE + McCaskill BPP RNA arcs/mountain, 6-frame ORFs + Kyte-Doolittle TM + Henderson-Hasselbalch pI (`0.77 ms` native Metal) |
 
 ## Repository Layout
 

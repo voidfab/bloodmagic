@@ -146,7 +146,10 @@ const StudioAvailability = (() => {
     bm_thermal_fem: ["web_physics_sim", 3, "2D Triangular Thermal FEM"],
     bm_datalog_fixpoint: ["web_formal_verify", 1, "Stratified Datalog & provenance"],
     bm_smt_simplex: ["web_formal_verify", 2, "Exact-Q Simplex & Diff-Logic"],
-    bm_wasm_validate: ["web_formal_verify", 3, "WASM 1.0 Validator & Fuel VM"]
+    bm_wasm_validate: ["web_formal_verify", 3, "WASM 1.0 Validator & Fuel VM"],
+    bm_phylo_tree: ["web_genomics_bio", 1, "JC69/K2P NJ & UPGMA Phylogeny"],
+    bm_rna_fold: ["web_genomics_bio", 2, "Zuker MFE & McCaskill RNA Fold"],
+    bm_protein_chem: ["web_genomics_bio", 3, "ORF, pI Titration & TM Helices"]
   };
 
   // Only describe a platform requirement when the example really needs it.

@@ -1344,6 +1344,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.60 ms Metal",
     code: `// web_formal_verify — zero-import CDCL SAT + Datalog + Exact-Q SMT + WASM Fuel VM
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "genomics_bio",
+    cmdId: 65,
+    name: "Genomics Bio Studio",
+    tag: "BLOSUM62-FM / NJ-PHYLO / ZUKER-RNA / PROTEIN-BIOPHYS",
+    primitive: "bm_seq_align + bm_phylo_tree + bm_rna_fold + bm_protein_chem",
+    gpuMs: "0.77 ms",
+    wgslLines: "Gotoh SW/NW + FM-Index + NJ/UPGMA Tree + Zuker/McCaskill RNA + Kyte-Doolittle/pI",
+    href: "./web_genomics_bio/",
+    tagline: "Studio #75 Milestone — Bioinformatics & computational genomics: BLOSUM62/DNA Gotoh alignment & FM-Index, NJ/UPGMA phylogenetics, Zuker MFE + McCaskill RNA arcs & protein pI/TM-helix biophysics.",
+    guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.77 ms Metal",
+    code: `// web_genomics_bio — zero-import Align/FM + Phylo NJ + RNA Zuker + Protein Chem
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
