@@ -397,5 +397,6 @@ async function boot(){
   window.addEventListener("resize",redraw);
   switchView(view);
   ready=true;sync();paint();installAPI();
+  if(new URLSearchParams(location.search).get("site")==="3d")await dialogs.site(true);
 }
 boot().catch(err=>{set("prompt",err.message);console.error(err);});

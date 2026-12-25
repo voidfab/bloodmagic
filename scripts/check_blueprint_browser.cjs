@@ -88,6 +88,31 @@ async function run(browser){
     assert.equal(await p.textContent("#siteMode"),"Example site");
     assert.ok(await p.isDisabled("#site3d"));
     await trigger("siteLevel",0);await ready();
+    const bearing=await p.inputValue("#siteAngle");
+    await click("#siteWire");await ready();
+    assert.equal(await p.getAttribute("#siteWire","aria-pressed"),"true");
+    const box=await p.locator("#siteMap").boundingBox();
+    const angles=()=>p.textContent("#siteAngles");
+    const initial=await angles();
+    await p.mouse.move(box.x+112,box.y+160);await p.mouse.down();
+    await p.mouse.move(box.x+228,box.y+130,{steps:6});await p.mouse.up();
+    await ready();assert.notEqual(await angles(),initial);
+    const after=await angles();
+    await p.focus("#siteMap");await p.keyboard.press("ArrowLeft");await ready();
+    assert.notEqual(await angles(),after);
+    const turned=await angles();
+    await click("#sitePlay");
+    await p.waitForFunction(a=>document.querySelector("#siteAngles").textContent!==a,turned);
+    await click("#sitePlay");await ready();
+    assert.equal(await p.getAttribute("#sitePlay","aria-pressed"),"false");
+    assert.equal(await p.inputValue("#siteAngle"),bearing);
+    const [out]=await Promise.all([p.waitForEvent("download"),p.click("#siteImage")]);
+    const png=fs.readFileSync(await out.path());
+    assert.equal(png.toString("ascii",1,4),"PNG");
+    assert.equal(Math.max(png.readUInt32BE(16),png.readUInt32BE(20)),4096);
+    await click("#sitePlan");await ready();
+    assert.equal(await p.getAttribute("#sitePlan","aria-pressed"),"true");
+    await p.focus("#siteMap");await p.keyboard.press("ArrowRight");await ready();
     const feature=await read("site2d");
     assert.equal(feature.geometry.type,"Polygon");assert.equal(feature.properties.plan_area_m2,960);
     assert.equal(feature.geometry.coordinates[0][0].length,2);
@@ -114,9 +139,10 @@ async function run(browser){
     await trigger("siteLevel",0);await trigger("siteLat",46.193);await trigger("siteLon",-122.19);
     await ready();await openMap("local");
     await trigger("siteSource","grid");await ready();
-    for(const width of [320,393,610,805,840,960,1280]){
+    await click("#siteWire");await ready();
+    for(const width of [320,393,451,610,805,811,840,960,1081,1120,1211,1280]){
       await p.setViewportSize({width,height:813});await delay();
-      const overflow=await p.evaluate(()=>[...document.querySelectorAll("#dialog,#dialogBody,.site-source,.site-panel,.site-head,.site-commit,.site-panel .row")]
+      const overflow=await p.evaluate(()=>[...document.querySelectorAll("#dialog,#dialogBody,.site-source,.site-caption,.site-views,.site-panel,.site-head,.site-commit,.site-panel .row")]
         .filter(n=>n.scrollWidth>n.clientWidth+2).map(n=>n.id||n.className));
       assert.deepEqual(overflow,[],"Site dialog at "+width);
     }
@@ -124,6 +150,9 @@ async function run(browser){
     await p.setViewportSize({width:1540,height:960});await delay();
   }
 
+  await p.goto(base+"?site=3d");
+  await p.waitForFunction(()=>document.getElementById("siteWire")?.getAttribute("aria-pressed")==="true");
+  assert.match(await p.textContent("#siteMode"),/Example site/);
   await open();await siteCheck();
   await open();
   const first=await state();
@@ -263,7 +292,7 @@ async function run(browser){
   await click("#help");await p.keyboard.press("Escape");
   assert.equal(await p.isVisible("#dialog"),false);
   assert.deepEqual(errors,[]);
-  console.log("Blueprint Studio passed ("+(usingWK?"WebKit":"Chrome")+"). Local imports, tracing, site placement, Map Atlas handoff, history, nine exports and responsive views.");
+  console.log("Blueprint Studio passed ("+(usingWK?"WebKit":"Chrome")+"). Local imports, tracing, 3D site placement, Map Atlas handoff, history, ten exports and responsive views.");
 }
 
 (async()=>{

@@ -5,6 +5,7 @@ import {drawBase,scaleBar} from "../web_map_studio/sheet-paint.js";
 import {gestures,context,mono} from "../web_map_studio/atlas.js";
 import {clamp} from "./geometry.js";
 import {planPoints} from "./site-data.js";
+import {drawStructure,fitSite,orbitFrame,orbitText,pickStructure,siteModel} from "./site-orbit.js";
 
 const cap=85.0511287798066;
 export const sample={lon:-122.34108,lat:47.60546,bearing:270};
@@ -30,6 +31,8 @@ export class SiteMap{
   constructor(base,overlay,onEdit,onStatus){
     this.ready=true;this.base=base;this.overlay=overlay;this.onEdit=onEdit;this.onStatus=onStatus;
     this.cam=new Camera(world);
+    this.grid=new Camera(world);
+    this.in3D=false;this.az=32*radians;this.el=35*radians;
     this.cam.maxZoom=24;
     this.cam.resize(base.clientWidth,base.clientHeight);
     this.observer=new ResizeObserver(()=>this.refresh());
@@ -37,44 +40,109 @@ export class SiteMap{
     this.refresh();
   }
   close(){
-    this.ready=false;this.pool?.close();this.observer.disconnect();
+    this.interrupt();this.ready=false;this.pool?.close();this.observer.disconnect();
     cancelAnimationFrame(this.frame);
   }
   use(archive){
     this.pool?.close();
     this.archive=archive;
-    this.pool=archive?new TilePool(archive,()=>{this.key=null;this.refresh();},48*1024*1024):null;
+    this.pool=archive?new TilePool(archive,()=>{this.drawKey=null;this.refresh();},48*1024*1024):null;
     this.tileCam=archive?new Camera(archive.h):null;
-    this.key=null;
+    this.drawKey=null;
     this.refresh();
   }
   refresh(){
     if(!this.ready||this.frame)return;
     this.frame=requestAnimationFrame(()=>{this.frame=0;this.paint();});
   }
-  background(w,h){
+  background(w,h,f,target=null){
     const {cam,tileCam,pool,archive}=this;
-    const key=[w,h,cam.x,cam.y,cam.zoom,window.devicePixelRatio].join("/");
-    if(key===this.key)return;
-    this.key=key;
+    const key=[w,h,cam.x,cam.y,cam.zoom,f?.az,f?.el,f?.cy,f?.c,window.devicePixelRatio].join("/");
+    if(!target&&key===this.drawKey)return;
+    if(!target)this.drawKey=key;
+    const c=target||context(this.base).c;
+    const source=tileCam||this.grid;
+    const [x,y]=f?f.origin:[cam.x,cam.y];
+    const W=f?f.width:w,H=f?f.height:h;
+    Object.assign(source,{x,y,zoom:cam.zoom,w:W,h:H});
     let tiles=[];
     if(pool){
-      Object.assign(tileCam,{x:cam.x,y:cam.y,zoom:cam.zoom,w,h});
-      if(cam.zoom>=archive.h.minZoom-1)tiles=tileCam.visible();
-      pool.request(tiles);
+      if(cam.zoom>=archive.h.minZoom-1)tiles=source.visible();
+      if(!target)pool.request(tiles);
     }
-    const {c}=context(this.base);
     const view={theme:"graphite",zoom:cam.zoom,ocean:!!archive?.meta.bm_ocean,
-      roads:true,buildings:true,places:true,limits:false,paths:false,
+      roads:true,buildings:true,places:!f,limits:false,paths:false,
       obstacles:[{x:w/2,y:h/2,a:95,b:100}],hiddenNames:new Set()};
-    drawBase(c,w,h,tileCam||cam,tiles,pool,view);
+    c.save();
+    if(f){
+      c.translate(w/2,h/2);
+      c.transform(f.a,f.b,f.c,f.d,0,0);
+      c.translate(-W/2,-H/2);
+    }
+    drawBase(c,W,H,source,tiles,pool,view);
+    c.restore();
     const rows=tiles.map(t=>pool.cache.get(t.key));
     const loading=rows.some(r=>!r),failed=rows.find(r=>r?.error);
     const grid=!tiles.length||rows.every(r=>r?.missing);
+    if(target){
+      if(loading)throw Error("Wait for all visible tiles to load before exporting.");
+      if(failed)throw Error("The map is missing a tile. Reopen the archive before exporting.");
+      return;
+    }
     this.onStatus(!pool?"Grid":loading?"Loading tiles…":failed?"Tile error":grid?"Grid · outside tile coverage":"Z "+cam.zoom.toFixed(2),!!failed,loading);
   }
+  modelReady(){
+    return !!this.site&&this.rows?.length>0&&this.rows.every(row=>row.l.calibrated);
+  }
+  to3D(on){
+    this.interrupt();
+    if(on&&!this.modelReady())return;
+    if(on===this.in3D)return;
+    if(on){
+      const model=siteModel(this.scene.kernel,this.rows,this.site);
+      this.in3D=true;
+      this.model=model;
+      this.planView=[this.cam.center,this.cam.zoom];
+      this.fit();
+    }else{
+      this.in3D=false;
+      this.model=this.pose=null;
+      if(this.planView)this.cam.set(...this.planView);
+      else if(this.site)this.fit();
+      this.planView=null;this.refresh();
+    }
+    this.viewChanged?.();
+  }
+  turn(dx,dy){
+    this.az+=dx*.008;
+    this.el=clamp(this.el+dy*.006,24*radians,84*radians);
+    this.refresh();
+  }
+  play(){
+    if(!this.in3D||this.spin)return;
+    let last=0;
+    const frame=now=>{
+      if(!this.ready||!this.in3D)return;
+      if(now-last>=32){
+        if(last)this.az+=Math.min(66,now-last)*.00021;
+        this.refresh();last=now;
+      }
+      this.spin=requestAnimationFrame(frame);
+    };
+    this.spin=requestAnimationFrame(frame);
+    this.viewChanged?.();
+  }
+  interrupt(){
+    if(!this.spin)return;
+    cancelAnimationFrame(this.spin);this.spin=0;
+    this.viewChanged?.();
+  }
   set(scene,pos,path){
+    const sameOrigin=pos&&this.site&&["x","y","lon","lat"].every(k=>this.site[k]===pos[k]);
+    const same=sameOrigin&&pos.bearing===this.site.bearing&&pos.height===this.site.height;
     this.site=pos;
+    this.scene=scene;
+    if(this.in3D&&!sameOrigin)this.planView=null;
     this.selected=path?.id;
     this.paths=[];this.features=[];this.framePoints=[];
     if(pos&&scene.floor.calibrated){
@@ -83,14 +151,25 @@ export class SiteMap{
       for(const line of scene.current.paths){
         if(line.role==="guide"&&line.id!==this.selected)continue;
         this.paths.push({line,offset:points.length});
-        for(const p of line.points)points.push(p);
+        for(const p of line.points) points.push(p);
       }
-      this.features=planPoints(scene.kernel,points,pos);
+      try{this.features=planPoints(scene.kernel,points,pos);}
+      catch(e){
+        this.paths=[];
+        if(this.in3D)this.to3D(false);
+        this.refresh();throw e;
+      }
       this.framePoints=this.features;
+    }
+    if(this.in3D&&!this.modelReady())this.to3D(false);
+    if(this.in3D&&!same){
+      try{this.model=siteModel(scene.kernel,this.rows,pos);}
+      catch(e){this.to3D(false);throw e;}
     }
     this.refresh();
   }
   fit(){
+    if(this.in3D){fitSite(this.model,this.cam);this.refresh();return;}
     if(!this.site)return this.coverage();
     const {lon,lat}=this.site;
     this.cam.set([lon,lat],18.4);
@@ -107,19 +186,35 @@ export class SiteMap{
     }else this.cam.set(world.center,world.center[2]);
     this.refresh();
   }
-  zoom(factor,x,y){this.cam.magnify(factor,x,y);this.refresh();}
+  zoom(factor,x,y){
+    if(this.in3D&&this.pose&&x!=null){
+      const dx=this.cam.w/2,dy=this.cam.h/2;
+      const [u,v]=this.pose.inverse(x-dx,y-dy);
+      x=u+dx;y=v+dy;
+    }
+    this.cam.magnify(factor,x,y);this.refresh();
+  }
   key(e){
     const d={ArrowUp:[0,30],ArrowDown:[0,-30],ArrowLeft:[30,0],ArrowRight:[-30,0]}[e.key];
-    if(d){this.cam.pan(...d);this.refresh();}
+    if(d){
+      if(this.in3D)this.turn(-d[0],d[1]);
+      else {this.cam.pan(...d);this.refresh();}
+    }
     return !!d;
   }
   start(x,y,e){
+    if(this.in3D){this.dragging=e.shiftKey?"pan":"orbit";return;}
     const r=e.pointerType==="touch"?26:15;
     const hit=p=>p&&Math.hypot(p[0]-x,p[1]-y)<=r;
     this.dragging=hit(this.handle)?"turn":hit(this.origin)?"move":"pan";
   }
   drag(dx,dy,[x,y],e,pinch){
     if(pinch)this.dragging="pan";
+    if(this.in3D){
+      if(this.dragging==="orbit")this.turn(dx,dy);
+      else if(this.pose){this.cam.pan(...this.pose.inverse(dx,dy));this.refresh();}
+      return;
+    }
     if(this.dragging==="turn"&&this.origin){
       const a=Math.atan2(x-this.origin[0],this.origin[1]-y)/radians;
       this.onEdit({bearing:Math.round((a+360)*100)/100%360});
@@ -132,30 +227,45 @@ export class SiteMap{
     lon=((lon+540)%360)-180;
     this.onEdit({lon,lat:clamp(lat,-cap,cap)});
   }
-  pick(x,y){
-    if(this.dragging==="pan")this.place(x,y);
+  pick(x,y,e){
+    if(this.in3D){
+      if(!this.pose)return;
+      const i=pickStructure(this.model,this.pose,x,y,e.pointerType==="touch"?14:8);
+      if(i>=0)this.onLevel(i);
+    }else if(this.dragging==="pan")this.place(x,y);
   }
   paint(){
     const {c,w,h}=context(this.overlay);
     if(!w||!h)return;
     const cam=this.cam;
-    cam.resize(w,h);this.background(w,h);
-    this.origin=null;this.handle=null;
-    if(this.site){
+    cam.resize(w,h);
+    const f=this.pose=this.in3D?orbitFrame(this.model,cam,this.az,this.el):null;
+    this.background(w,h,f);
+    this.foreground(c,w,h,f,false);
+  }
+  foreground(c,w,h,f,output){
+    const {cam}=this;
+    if(!output){this.origin=null;this.handle=null;}
+    if(f){
+      drawStructure(c,w,h,this.model,f,this.scene.doc.active);
+      if(!output)this.onAngles(orbitText(f));
+    }else if(this.site){
       const pos=this.site;
-      this.origin=pixel(cam,[pos.lon,pos.lat]);
-      renderSite(c,this);
-      const [x,y]=this.origin;
-      const rad=pos.bearing*radians,len=clamp(Math.min(w,h)*.31,59,180);
-      this.handle=[x+len*Math.sin(rad),y-len*Math.cos(rad)];
-      indicator(c,this.origin,this.handle);
+      renderSite(c,this,output);
+      if(!output){
+        this.origin=pixel(cam,[pos.lon,pos.lat]);
+        const [x,y]=this.origin;
+        const rad=pos.bearing*radians,len=clamp(Math.min(w,h)*.31,59,180);
+        this.handle=[x+len*Math.sin(rad),y-len*Math.cos(rad)];
+        indicator(c,this.origin,this.handle);
+      }
     }
-    north(c,w-34,38);
-    scaleBar(c,cam,w,h);
+    north(c,w-34,38,f);
+    scaleBar(c,cam,w,h,f?1/f.k:undefined);
   }
 }
 
-function renderSite(c,{paths,features,cam,selected}){
+function renderSite(c,{paths,features,cam,selected},output){
   const fine=new Path2D(),picked=new Path2D(),marks=new Path2D();
   let fill=false;
   for(const {line,offset} of paths){
@@ -169,7 +279,7 @@ function renderSite(c,{paths,features,cam,selected}){
         shape.rect(x-2,y-2,4,4);
       }else if(!i)shape.moveTo(x,y);
       else shape.lineTo(x,y);
-      if(active&&line.points.length<100)marks.rect(x-2.5,y-2.5,5,5);
+      if(!output&&active&&line.points.length<100)marks.rect(x-2.5,y-2.5,5,5);
       if(active&&i>2&&i===line.points.length-1&&Math.hypot(x-first[0],y-first[1])<.01)fill=true;
     }
   }
@@ -197,9 +307,10 @@ function indicator(c,[x,y],[u,v]){
   c.restore();
 }
 
-function north(c,x,y){
+function north(c,x,y,f){
   c.save();c.translate(x,y);c.fillStyle="#0c1013d8";c.fillRect(-15,-22,30,51);
   c.font="11px "+mono;c.textAlign="center";c.fillStyle="#edf3f6";c.fillText("N",0,-7);
-  c.beginPath();c.moveTo(0,-4);c.lineTo(-7,22);c.lineTo(0,17);c.lineTo(7,22);c.closePath();c.fill();
+  if(f){c.translate(0,9);c.rotate(Math.atan2(-f.c,f.d));c.translate(0,-9);}
+  c.beginPath();c.moveTo(0,-4);c.lineTo(-6,21);c.lineTo(0,17);c.lineTo(6,21);c.closePath();c.fill();
   c.restore();
 }

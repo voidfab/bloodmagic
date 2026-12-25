@@ -1,7 +1,7 @@
 import {mono,number} from "./atlas.js";
 import {colors,paintTile,labelMap} from "./basemap.js";
 import {contains} from "./planning.js";
-import {WORLD} from "./survey.js";
+import {spacing,WORLD} from "./survey.js";
 
 export function distance(v){
   return v>=1000?number(v/1000,v>=100000?1:2)+" km":number(v,v<10?1:0)+" m";
@@ -99,9 +99,9 @@ export function gridTiles(c,cam,tiles,target){
   c.restore();
 }
 
-export function scaleBar(c,cam,w,h){
-  // Local distance along a parallel at the view centre.
-  const mpp=WORLD*Math.cos(cam.center[1]*Math.PI/180)/cam.scale;
+// A tilted camera supplies its horizontal metric scale. In a north-up view
+// use distance along the WGS 84 parallel through the map centre.
+export function scaleBar(c,cam,w,h,mpp=spacing(cam.y,{left:0,top:WORLD/2,step:WORLD})[0]/cam.scale){
   const goal=mpp*Math.min(145,w*.24),unit=10**Math.floor(Math.log10(goal));
   const metres=(goal/unit>=5?5:goal/unit>=2?2:1)*unit,len=metres/mpp;
   c.save();

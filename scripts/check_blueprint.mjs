@@ -6,6 +6,8 @@ import {geometry,local,sheet,rect,level,project,area,limit,closest} from "../doc
 import {Drawing} from "../docs/web_blueprint_studio/drawing.js";
 import {mapPath,siteFeature,siteWire} from "../docs/web_blueprint_studio/site-data.js";
 import {importPlan} from "../docs/web_map_studio/planning.js";
+import {fitSite,mapBasis,orbitFrame,pickStructure,siteModel} from "../docs/web_blueprint_studio/site-orbit.js";
+import {Camera,world} from "../docs/web_map_studio/tile-source.js";
 import {siteControl} from "../docs/web_blueprint_studio/geometry.js";
 import {example} from "../docs/web_blueprint_studio/example.js";
 import {pack,unpack} from "../docs/web_blueprint_studio/project.js";
@@ -294,4 +296,82 @@ test("A 3D span crossing the date line is split into short segments with a share
   const lines=siteWire(kernel,mark,[row]).features[0].geometry.coordinates;
   assert.equal(lines.length,2);assert.equal(lines[0][1][0],180);assert.equal(lines[1][0][0],-180);
   near(lines[0][1][2],4,.00001);near(lines[0][1][2],lines[1][0][2]);
+});
+
+function mappedModel(control=tie){
+  const model=siteModel(kernel,visible(drawing()),control);
+  const cam=new Camera({bounds:[-180,-85.05112878,180,85.05112878],
+    center:[control.lon,control.lat,18],minZoom:3,maxZoom:21});
+  cam.resize(970,612);
+  fitSite(model,cam);
+  return {model,cam};
+}
+
+test("Map pixels and the projected bases of 3D members stay aligned at any bearing",()=>{
+  for(const mark of [tie,{...tie,lon:143.2,lat:-46.7,bearing:275,height:null},
+    {...tie,lon:23.1,lat:82.7,height:925,bearing:123},{...tie,lon:180,lat:0,bearing:0}]){
+    const {model,cam}=mappedModel(mark);
+    cam.pan(36,-25);
+    for(const [az,el] of [[.76,.54],[3,1.39],[-2.6,.42]]){
+      const f=orbitFrame(model,cam,az,el);
+      for(const row of model.layers){
+        const projected=kernel.project3d(row.xyz,az,el);
+        // Sample points in CAD space, then convert directly through the
+        // WGS 84 path and through the orbit camera independently.
+        for(let j=0;j<row.xyz.length;j+=57){
+          const p=kernel.locate(Float64Array.of(row.g.xyz[j],row.g.xyz[j+1],0),mark);
+          const [x,y]=world(p);
+          const dx=(x-f.origin[0]-Math.round(x-f.origin[0]))*cam.scale;
+          const dy=(y-f.origin[1])*cam.scale;
+          const u=f.a*dx+f.c*dy,v=f.b*dx+f.d*dy;
+          near(cam.w/2+u,f.x+f.k*projected[j],1e-5);
+          near(cam.h/2+v,f.y+f.k*(projected[j+1]-row.xyz[j+2]*f.m[7]),1e-5);
+          const [i,k]=f.inverse(u,v);
+          near(i,dx);near(k,dy);
+        }
+      }
+      for(const x of [-cam.w/2,cam.w/2])for(const y of [-cam.h/2,cam.h/2]){
+        const [u,v]=f.inverse(x,y);
+        assert.ok(Math.abs(u)<f.width/2&&Math.abs(v)<f.height/2);
+      }
+    }
+  }
+});
+
+test("The orbit fit includes every level, preserves verticals and picks projected edges",()=>{
+  const {model,cam}=mappedModel();
+  assert.equal(model.layers.length,4);
+  const f=orbitFrame(model,cam,.57,.65);
+  let verticals=0;
+  for(const row of model.layers){
+    const p=row.projected=kernel.project3d(row.xyz,f.az,f.el);
+    for(let i=0;i<p.length;i+=3){
+      const x=f.x+f.k*p[i],y=f.y+f.k*p[i+1];
+      assert.ok(x>0&&x<cam.w&&y>0&&y<cam.h);
+      if(i%6!==0||row.g.xyz[i]!==row.g.xyz[i+3]||row.g.xyz[i+1]!==row.g.xyz[i+4])continue;
+      near(p[i],p[i+3]);near((p[i+4]-p[i+1]),f.m[7]*(row.g.xyz[i+5]-row.g.xyz[i+2]));
+      verticals++;
+    }
+  }
+  assert.ok(verticals>0);
+  const top=model.layers.at(-1),p=top.projected;
+  assert.equal(pickStructure(model,f,f.x+f.k*(p[0]+p[3])/2,f.y+f.k*(p[1]+p[4])/2,4),top.i);
+  assert.equal(pickStructure(model,f,0,0,4),-1);
+  const edge=depth=>Float64Array.of(-1,0,depth,1,0,depth);
+  const layers=[{i:4,projected:edge(1)},{i:2,projected:edge(-2)}];
+  assert.equal(pickStructure({layers},f,f.x,f.y,2),4);
+});
+
+test("The site viewer rejects unscaled levels and clipped polar geometry",()=>{
+  const rows=visible(drawing());
+  assert.throws(()=>siteModel(kernel,[],tie),/calibrated/);
+  const cap=85.0511287798066;
+  for(const sign of [1,-1]){
+    const edge={...tie,lat:sign*cap};
+    const basis=mapBasis(kernel,edge);
+    near(basis.east/basis.north,1,.001);
+    assert.throws(()=>siteModel(kernel,rows,edge),/latitude limit/);
+  }
+  rows[1].l.calibrated=false;
+  assert.throws(()=>siteModel(kernel,rows,tie),/calibrated/);
 });

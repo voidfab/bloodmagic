@@ -1,6 +1,6 @@
 # Blueprints and multilevel wireframes
 
-[Open Blueprint Studio](../web_blueprint_studio/) · [Plan](../web_blueprint_studio/?mode=1) · [Wireframe](../web_blueprint_studio/?mode=2) · [API](../api/bm_map_plans.html)
+[Open Blueprint Studio](../web_blueprint_studio/) · [Plan](../web_blueprint_studio/?mode=1) · [Wireframe](../web_blueprint_studio/?mode=2) · [3D site](../web_blueprint_studio/?site=3d) · [API](../api/bm_map_plans.html)
 
 Pick **Transfer deck** in the Pier 09 sample. The orange lines in the wireframe belong to that sheet. Choose a member in 3D to select its path in the plan. Drag a square handle in the plan to move a vertex. **Undo** restores the original.
 
@@ -52,6 +52,14 @@ Open **Site** or press **G**. The example places the fictitious transfer hall on
 3. Pick the geographic position of that same mark or enter its WGS 84 latitude and longitude in degrees. Drag the cross to refine the placement. Drag **+Y** to rotate around the cross or enter the bearing of grid Y clockwise from true north. A bearing of 0° points grid Y north and grid X east.
 4. Use the **Coordinate grid** for a site anywhere within the Web Mercator latitude limits. **Open PMTiles** reads a local vector or raster archive, including tiled orthophotos. Use **Extent** to see the archive and **Fit** to return to the sheet. Map coverage and accuracy depend on your source.
 5. Choose **Apply to project** to keep the placement on every level. Use **Undo** or **Remove** to reverse it. The original plan geometry, calibrations and elevations stay in their local coordinates. **Export → Save project** includes the coordinates but leaves the basemap out. Reopen a local archive when you need it again.
+
+### Inspect the structure on the map
+
+[Open the Pier 09 site in 3D](../web_blueprint_studio/?site=3d). In your own project, place the plan and choose **3D**. Calibrate each visible structural level first. Visibility and **Isolate level** determine which levels appear. The map is a flat reference at project Z = 0. The model uses actual level elevations with no display gap. Terrain relief stays in the field survey view.
+
+Drag or use the arrow keys to rotate the view. Shift-drag to pan, scroll or pinch to zoom, and choose **Fit** to centre the structure. **Orbit** starts a slow rotation. Select a member or choose a level from the list to highlight it in orange. Camera motion leaves the grid bearing and site coordinates unchanged. Switch back to **Plan** to move the cross.
+
+**Site PNG** redraws the current plan or 3D view at 4,096 pixels on the long edge. It includes a north arrow, horizontal scale, level name and map credit when available. Wait for the visible tiles to load before exporting. The source imagery sets the limit on ground detail.
 
 ### Share a feature or the wireframe
 
