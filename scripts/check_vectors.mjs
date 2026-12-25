@@ -79,14 +79,31 @@ test("Each bundled PMTiles archive uses a single bounded response",async t=>{
     return new Response(readFileSync(url),{headers:{etag:'"build-'+reads+'"'}});
   });
   for(const [name,[,path]] of Object.entries(sources)){
-    const blob=await sampleArchive(name,signal);
-    assert.ok(blob.size<5*1024*1024);
-    assert.deepEqual(Buffer.from(await blob.arrayBuffer()),file(path));
-    const pm=await PMTiles.open(blob);
+    const bytes=await sampleArchive(name,signal);
+    assert.ok(bytes instanceof Uint8Array&&bytes.byteLength<5*1024*1024);
+    assert.deepEqual(Buffer.from(bytes),file(path));
+    const pm=await PMTiles.open(bytes);
+    assert.equal(pm.source.size,bytes.byteLength);
+    await assert.rejects(()=>pm.source.read(bytes.byteLength-3,4),/Short buffer read/);
     await pm.metadata();
   }
   await assert.rejects(()=>sampleArchive("__proto__"),/Unknown/);
   assert.equal(reads,Object.keys(sources).length);
+});
+
+test("A sliced memory view reads the same Seattle tile as a local file without copying the archive",async()=>{
+  const bytes=file("data/streets/seattle.pmtiles");
+  const padded=new Uint8Array(bytes.byteLength+40);
+  padded.set(bytes,17);
+  const memory=await PMTiles.open(padded.subarray(17,bytes.byteLength+17));
+  const disk=await source("seattle");
+  assert.deepEqual(memory.header,disk.header);
+  const key=[15,5248,11443];
+  const span=await memory.locate(...key);
+  assert.ok(span);
+  const stored=await memory.source.read(span.offset,span.length);
+  assert.equal(stored.buffer,padded.buffer);
+  assert.deepEqual(await memory.tile(...key),await disk.tile(...key));
 });
 
 test("Partial and oversized sample responses cannot become offline archives",async t=>{

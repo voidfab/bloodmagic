@@ -66,6 +66,9 @@ async function run(browser){
   assert.ok(initial.plan.network>80000&&initial.plan.metres>2000&&initial.plan.vertices>160);
   const fetches=name=>requests.filter(path=>path.endsWith("/"+name+".pmtiles")).length;
   assert.equal(fetches("seattle"),1,"the bundled Seattle map uses one snapshot");
+  // Disconnect after initial load. A search, new viewport, inspection and
+  // exports must work without a tile server or further Blob reads.
+  await p.context().setOffline(true);
   const stored=await file("Offline archive");
   assert.equal(fetches("seattle"),1,"export reuses the displayed archive without another request");
   const sample=fs.readFileSync(require("node:path").join(__dirname,"../docs/web_map_studio/data/streets/seattle.pmtiles"));
@@ -87,6 +90,7 @@ async function run(browser){
   await press("inspectTile");await ready("tiles");
   const match=await snap();
   assert.equal(match.source,"seattle");assert.equal(match.tile,extended.tile);
+  assert.equal(match.errors,0,await p.textContent(d("warning")));
   const xyz=await p.inputValue(d("xyz"));
   const id=await p.textContent(d("hilbert"));
   const footprint=JSON.parse(await file("Tile footprint"));
@@ -99,9 +103,19 @@ async function run(browser){
   assert.equal((await snap()).tile,xyz);
   await p.fill(d("xyz"),"2/43/88");await p.press(d("xyz"),"Enter");
   assert.match(await p.textContent(d("status")),/tile ID/);
+  assert.equal(fetches("seattle"),1);
+  await p.context().setOffline(false);
   await change("visible");
   assert.match(await p.textContent(d("progress")),/12 \/ 12 tiles/);
+  const parent=(await snap()).tile;
+  await p.context().setOffline(true);
+  await press("child1");await ready("tiles");
+  assert.notEqual((await snap()).tile,parent);
+  await p.waitForFunction(()=>window.__bloodmagic.snapshot().atlas.pending===0);
+  assert.equal((await snap()).errors,0,await p.textContent(d("warning")));
   assert.equal((await file("Tile payload")).readUInt16BE(0),0xffd8);
+  assert.equal(fetches("visible"),1);
+  await p.context().setOffline(false);
   await change("relief");
   assert.equal((await file("Tile payload")).readUInt32BE(0),0x89504e47);
   await change("bands");await press("rasterGrid");await press("bounds");

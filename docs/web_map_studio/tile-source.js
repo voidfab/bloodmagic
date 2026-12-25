@@ -138,8 +138,7 @@ export async function sampleArchive(name,signal){
     await r.body?.cancel();
     throw Error("Map sample unavailable. Try a local archive.");
   }
-  const bytes=await collect(r.body,limit);
-  return new Blob([bytes],{type:"application/octet-stream"});
+  return collect(r.body,limit);
 }
 
 export async function openArchive(source,signal){
@@ -161,6 +160,23 @@ export function archiveURL(raw){
   return u.href;
 }
 
+async function rasterBitmap(bytes,type){
+  if(navigator.onLine!==false)return createImageBitmap(new Blob([bytes],{type}));
+  // In offline WebKit even a memory-backed Blob may be unreadable. Decode
+  // the tile from the available bytes, using only the archive's known MIME.
+  let encoded;
+  if(bytes.toBase64)encoded=bytes.toBase64();
+  else{
+    const chunks=[];
+    for(let i=0;i<bytes.length;i+=16384)chunks.push(String.fromCharCode(...bytes.subarray(i,i+16384)));
+    encoded=btoa(chunks.join(""));
+  }
+  const image=new Image();
+  image.src="data:"+type+";base64,"+encoded;
+  await image.decode();
+  return createImageBitmap(image);
+}
+
 async function fetchTile(archive,t){
   const {pm,h,wasm}=archive;
   const span=await pm.locate(t.z,t.x,t.y);
@@ -173,7 +189,7 @@ async function fetchTile(archive,t){
     const content=prepareVector(features);
     return {span,raw,layers,content,cost:raw+words.byteLength*3+features.length*425};
   }
-  const bitmap=await createImageBitmap(new Blob([bytes],{type:formats[h.type][2]}));
+  const bitmap=await rasterBitmap(bytes,formats[h.type][2]);
   const cost=4*bitmap.width*bitmap.height;
   if(cost>32*1024*1024){bitmap.close();throw Error("Raster tile exceeds pixel budget");}
   return {span,raw,bitmap,cost};

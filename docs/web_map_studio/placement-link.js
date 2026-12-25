@@ -32,7 +32,9 @@ export function takePlacement(){
     const finish=data=>{clearTimeout(timer);channel.close();resolve(data);};
     const timer=setTimeout(()=>finish(null),4000);
     channel.onmessage=({data})=>{
-      if(data?.feature?.type!=="Feature"||!(data.archive==null||data.archive instanceof Blob))return;
+      if(data?.feature?.type!=="Feature")return;
+      const {archive}=data;
+      if(archive!=null&&!(archive instanceof Blob||archive instanceof Uint8Array))return;
       channel.postMessage("received");finish(data);
     };
     channel.postMessage("ready");

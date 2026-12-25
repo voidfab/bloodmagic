@@ -49,7 +49,11 @@ export async function unpack(data, codec, limit) {
     return data;
   }
   check(codec === 2, "Use gzip or uncompressed PMTiles data");
-  return collect(new Blob([data]).stream().pipeThrough(new DecompressionStream("gzip")), limit);
+  // Keep decoded input in memory. WebKit can disable Blob reads when offline.
+  const input = new ReadableStream({
+    start(controller) { controller.enqueue(data); controller.close(); }
+  });
+  return collect(input.pipeThrough(new DecompressionStream("gzip")), limit);
 }
 
 // A small static server may ignore Range. Accept a bounded full response on
@@ -57,8 +61,9 @@ export async function unpack(data, codec, limit) {
 class Source {
   constructor(input, signal) {
     this.file = input instanceof Blob ? input : null;
-    this.size = this.file?.size;
-    this.url = this.file ? "" : input;
+    this.buffer = input instanceof Uint8Array ? input : null;
+    this.size = this.buffer?.byteLength ?? this.file?.size;
+    this.url = this.file || this.buffer ? "" : input;
     this.signal = signal;
   }
 
@@ -69,7 +74,11 @@ class Source {
       check(initial || bytes.length === length, "Short file read");
       return bytes;
     }
-    if (this.buffer) return this.buffer.subarray(start, start + length);
+    if (this.buffer) {
+      const bytes = this.buffer.subarray(start, start + length);
+      check(initial || bytes.length === length, "Short buffer read");
+      return bytes;
+    }
     const end = start + length - 1;
     const response = await fetch(this.url, {signal: this.signal, credentials: "omit",
       headers: {Range: `bytes=${start}-${end}`}});

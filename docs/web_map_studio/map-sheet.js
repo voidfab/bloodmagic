@@ -327,8 +327,8 @@ class MapSheet extends Chart{
     const list=[["Map image","PNG",()=>this.image(this.id,this.credit),!!this.pending||!!this.errors],
       ...(this.inspector?this.inspector.files():this.editor.files())];
     if(src){
-      const blob=this.archive.source;
-      list.push(["Offline archive","PMTiles",()=>download(src[1].split("/").pop(),blob)]);
+      const bytes=this.archive.source;
+      list.push(["Offline archive","PMTiles",()=>download(src[1].split("/").pop(),bytes)]);
     }
     return list;
   }
