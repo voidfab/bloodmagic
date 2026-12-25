@@ -1,0 +1,1408 @@
+namespace bm_reach_client
+
+/// Maximum number of candidate routes accepted in a single connect race.
+pub const DEFAULT_MAX_ROUTES: u64 = 64u64
+/// Default capacity for the bounded remembered-route LRU cache.
+pub const DEFAULT_ROUTE_MEMORY_CAP: u64 = 64u64
+/// Default time-to-live for remembered-route entries in milliseconds (5 minutes).
+pub const DEFAULT_ROUTE_MEMORY_TTL_MS: u64 = 300000u64
+/// Default connected stability window before resetting reconnect backoff (30 seconds).
+pub const DEFAULT_STABLE_RESET_MS: u64 = 30000u64
+
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const SM_INC: u64 = 0x9e3779b97f4a7c15u64
+priv const SM_MUL1: u64 = 0xbf58476d1ce4e5b9u64
+priv const SM_MUL2: u64 = 0x94d049bb133111ebu64
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > MAX_U64 - b { MAX_U64 } else { a + b }
+}
+
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > MAX_U64 / b { MAX_U64 } else { a * b }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a <= b { a } else { b }
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hex_digit_lower(nib: u8) -> u8 {
+    if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 8u8 {
+            out.push_byte(92u8)
+            out.push_byte(98u8)
+        } else if b == 12u8 {
+            out.push_byte(92u8)
+            out.push_byte(102u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(b >> 4u8))
+            out.push_byte(hex_digit_lower(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    push_json_escaped(mut out, s)
+    out.push_byte(34u8)
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, b: bool) {
+    if b {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn push_opt_u64(mut out: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(n) => out.push_u64(n),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn bytes_to_str_safe(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+/// Mixes a 64-bit integer with SplitMix64 finalizer arithmetic.
+pub fn splitmix64(x: u64) -> u64 {
+    let z = x.wrapping_add(SM_INC)
+    z = (z ^ (z >> 30u64)).wrapping_mul(SM_MUL1)
+    z = (z ^ (z >> 27u64)).wrapping_mul(SM_MUL2)
+    z ^ (z >> 31u64)
+}
+
+/// Errors returned by configuration validation, clock guards, and Reach client operations.
+@derive(Copy, Eq)
+pub enum ClientError {
+    EmptyRoutes,
+    TooManyRoutes,
+    DuplicateRouteId,
+    EmptyRouteId,
+    EmptyRouteWord,
+    InvalidTimeout,
+    InvalidBackoff,
+    InvalidCapacity,
+    EmptyNetId,
+    ClockMovedBackwards,
+    UnknownRoute,
+    RaceAlreadySettled,
+    InvalidRouteState,
+    EmptyPeerTag,
+    EmptyAddress,
+}
+
+/// Converts a `ClientError` variant to its stable lowercase identifier string.
+pub fn ClientError.as_str(e: ClientError) -> str {
+    match e {
+        .EmptyRoutes => "empty_routes",
+        .TooManyRoutes => "too_many_routes",
+        .DuplicateRouteId => "duplicate_route_id",
+        .EmptyRouteId => "empty_route_id",
+        .EmptyRouteWord => "empty_route_word",
+        .InvalidTimeout => "invalid_timeout",
+        .InvalidBackoff => "invalid_backoff",
+        .InvalidCapacity => "invalid_capacity",
+        .EmptyNetId => "empty_net_id",
+        .ClockMovedBackwards => "clock_moved_backwards",
+        .UnknownRoute => "unknown_route",
+        .RaceAlreadySettled => "race_already_settled",
+        .InvalidRouteState => "invalid_route_state",
+        .EmptyPeerTag => "empty_peer_tag",
+        .EmptyAddress => "empty_address",
+    }
+}
+
+/// Ordered candidate route descriptor used in a staggered connect race.
+pub struct RouteSpec {
+    pub id: str,
+    pub route_word: str,
+    pub stagger_ms: u64,
+    pub priority: u32,
+}
+
+/// Constructs a `RouteSpec` with explicit identifier, route word, stagger delay, and priority.
+pub fn RouteSpec.new(id: str, route_word: str, stagger_ms: u64, priority: u32) -> RouteSpec {
+    RouteSpec {
+        id: id.clone(),
+        route_word: route_word.clone(),
+        stagger_ms: stagger_ms,
+        priority: priority,
+    }
+}
+
+/// Returns a deep copy of a `RouteSpec`.
+pub fn RouteSpec.clone_spec(s: RouteSpec) -> RouteSpec {
+    RouteSpec {
+        id: s.id.clone(),
+        route_word: s.route_word.clone(),
+        stagger_ms: s.stagger_ms,
+        priority: s.priority,
+    }
+}
+
+priv fn validate_routes(routes: Vec<RouteSpec>) -> Result<(), ClientError> {
+    let n = routes.len()
+    if n == 0u64 {
+        return .Err(.EmptyRoutes)
+    }
+    if n > DEFAULT_MAX_ROUTES {
+        return .Err(.TooManyRoutes)
+    }
+    for i in 0u64..n {
+        if routes[i].id.len() == 0u64 {
+            return .Err(.EmptyRouteId)
+        }
+        if routes[i].route_word.len() == 0u64 {
+            return .Err(.EmptyRouteWord)
+        }
+        for j in 0u64..i {
+            if str_eq(routes[i].id, routes[j].id) {
+                return .Err(.DuplicateRouteId)
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Lifecycle state of an individual route attempt inside a `ConnectRace`.
+@derive(Copy, Eq)
+pub enum RouteAttemptState {
+    Pending,
+    Connecting,
+    TransportOpen,
+    ExchangeVerified,
+    Failed,
+    TimedOut,
+    Cancelled,
+}
+
+/// Converts a `RouteAttemptState` to its stable lowercase string representation.
+pub fn RouteAttemptState.as_str(st: RouteAttemptState) -> str {
+    match st {
+        .Pending => "pending",
+        .Connecting => "connecting",
+        .TransportOpen => "transport_open",
+        .ExchangeVerified => "exchange_verified",
+        .Failed => "failed",
+        .TimedOut => "timed_out",
+        .Cancelled => "cancelled",
+    }
+}
+
+/// Per-route runtime state tracked inside a `ConnectRace`.
+pub struct RouteAttempt {
+    pub spec: RouteSpec,
+    pub state: RouteAttemptState,
+    pub launch_at_ms: u64,
+    pub launched_at_ms: Option<u64>,
+    pub connected_at_ms: Option<u64>,
+    pub finished_at_ms: Option<u64>,
+    pub fail_reason: str,
+}
+
+/// Settlement outcome of a staggered multi-route connect race.
+pub enum RaceOutcome {
+    InProgress,
+    Connected { route_id: str, elapsed_ms: u64 },
+    AllFailed,
+}
+
+/// Returns true once the race has settled with either a verified winner or total failure.
+pub fn RaceOutcome.is_settled(o: RaceOutcome) -> bool {
+    match o {
+        .InProgress => false,
+        .Connected { .. } => true,
+        .AllFailed => true,
+    }
+}
+
+/// Returns true when the race settled with a verified winning route.
+pub fn RaceOutcome.is_connected(o: RaceOutcome) -> bool {
+    match o {
+        .Connected { .. } => true,
+        .InProgress => false,
+        .AllFailed => false,
+    }
+}
+
+/// Pure virtual-clock state machine for staggered multi-route connection racing.
+pub struct ConnectRace {
+    pub start_ms: u64,
+    pub last_ts_ms: u64,
+    pub global_timeout_ms: u64,
+    pub attempts: Vec<RouteAttempt>,
+    pub outcome: RaceOutcome,
+    pub winning_route_word: str,
+    pub timed_out: bool,
+}
+
+/// Creates a new staggered `ConnectRace` over the ordered candidate routes.
+pub fn ConnectRace.new(
+    routes: Vec<RouteSpec>,
+    start_ms: u64,
+    global_timeout_ms: u64,
+) -> Result<ConnectRace, ClientError> {
+    match validate_routes(routes) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    if global_timeout_ms == 0u64 {
+        return .Err(.InvalidTimeout)
+    }
+    let attempts: Vec<RouteAttempt> = []
+    for i in 0u64..routes.len() {
+        let spec = routes[i].clone_spec()
+        let launch_at = sat_add_u64(start_ms, spec.stagger_ms)
+        attempts.push(RouteAttempt {
+            spec: move spec,
+            state: .Pending,
+            launch_at_ms: launch_at,
+            launched_at_ms: .None,
+            connected_at_ms: .None,
+            finished_at_ms: .None,
+            fail_reason: "",
+        })
+    }
+    .Ok(ConnectRace {
+        start_ms: start_ms,
+        last_ts_ms: start_ms,
+        global_timeout_ms: global_timeout_ms,
+        attempts: move attempts,
+        outcome: .InProgress,
+        winning_route_word: "",
+        timed_out: false,
+    })
+}
+
+priv fn find_attempt_idx(r: ConnectRace, route_id: str) -> Option<u64> {
+    for i in 0u64..r.attempts.len() {
+        if str_eq(r.attempts[i].spec.id, route_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn check_race_clock(mut r: ConnectRace, now_ms: u64) -> Result<(), ClientError> {
+    if now_ms < r.last_ts_ms {
+        return .Err(.ClockMovedBackwards)
+    }
+    r.last_ts_ms = now_ms
+    .Ok(())
+}
+
+priv fn apply_global_timeout(mut r: ConnectRace, now_ms: u64) -> bool {
+    let deadline = sat_add_u64(r.start_ms, r.global_timeout_ms)
+    if now_ms < deadline {
+        return false
+    }
+    for i in 0u64..r.attempts.len() {
+        let st = r.attempts[i].state
+        if st == .Pending || st == .Connecting || st == .TransportOpen {
+            r.attempts[i].state = .TimedOut
+            r.attempts[i].finished_at_ms = .Some(now_ms)
+        }
+    }
+    r.timed_out = true
+    r.outcome = .AllFailed
+    true
+}
+
+priv fn has_remaining_route(r: ConnectRace) -> bool {
+    for i in 0u64..r.attempts.len() {
+        let st = r.attempts[i].state
+        if st == .Pending || st == .Connecting || st == .TransportOpen {
+            return true
+        }
+    }
+    false
+}
+
+/// Advances the race to `now_ms`, enforcing global timeout and returning route IDs newly due to launch.
+pub fn ConnectRace.tick(mut r: ConnectRace, now_ms: u64) -> Result<Vec<str>, ClientError> {
+    match check_race_clock(mut r, now_ms) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    let launched: Vec<str> = []
+    if r.outcome.is_settled() {
+        return .Ok(move launched)
+    }
+    if apply_global_timeout(mut r, now_ms) {
+        return .Ok(move launched)
+    }
+    for i in 0u64..r.attempts.len() {
+        if r.attempts[i].state == .Pending && now_ms >= r.attempts[i].launch_at_ms {
+            r.attempts[i].state = .Connecting
+            r.attempts[i].launched_at_ms = .Some(now_ms)
+            launched.push(r.attempts[i].spec.id.clone())
+        }
+    }
+    .Ok(move launched)
+}
+
+/// Records raw transport connect for `route_id`. Does NOT win the race until protocol first-exchange succeeds.
+pub fn ConnectRace.on_transport_connected(
+    mut r: ConnectRace,
+    route_id: str,
+    now_ms: u64,
+) -> Result<(), ClientError> {
+    match check_race_clock(mut r, now_ms) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    if r.outcome.is_settled() {
+        return .Err(.RaceAlreadySettled)
+    }
+    if apply_global_timeout(mut r, now_ms) {
+        return .Err(.RaceAlreadySettled)
+    }
+    let idx = match find_attempt_idx(r, route_id) {
+        .Some(i) => i,
+        .None => return .Err(.UnknownRoute),
+    }
+    if r.attempts[idx].state != .Connecting {
+        return .Err(.InvalidRouteState)
+    }
+    r.attempts[idx].state = .TransportOpen
+    r.attempts[idx].connected_at_ms = .Some(now_ms)
+    .Ok(())
+}
+
+/// Records successful protocol first-exchange for `route_id`, settling the winner and cancelling sibling routes.
+pub fn ConnectRace.on_exchange_verified(
+    mut r: ConnectRace,
+    route_id: str,
+    now_ms: u64,
+) -> Result<RaceOutcome, ClientError> {
+    match check_race_clock(mut r, now_ms) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    if r.outcome.is_settled() {
+        return .Err(.RaceAlreadySettled)
+    }
+    if apply_global_timeout(mut r, now_ms) {
+        return .Ok(.AllFailed)
+    }
+    let idx = match find_attempt_idx(r, route_id) {
+        .Some(i) => i,
+        .None => return .Err(.UnknownRoute),
+    }
+    if r.attempts[idx].state != .TransportOpen {
+        return .Err(.InvalidRouteState)
+    }
+    r.attempts[idx].state = .ExchangeVerified
+    r.attempts[idx].finished_at_ms = .Some(now_ms)
+    for i in 0u64..r.attempts.len() {
+        if i != idx {
+            let st = r.attempts[i].state
+            if st == .Pending || st == .Connecting || st == .TransportOpen {
+                r.attempts[i].state = .Cancelled
+                r.attempts[i].finished_at_ms = .Some(now_ms)
+            }
+        }
+    }
+    let elapsed = now_ms - r.start_ms
+    let winner_id = r.attempts[idx].spec.id.clone()
+    r.winning_route_word = r.attempts[idx].spec.route_word.clone()
+    r.outcome = .Connected { route_id: winner_id.clone(), elapsed_ms: elapsed }
+    .Ok(.Connected { route_id: move winner_id, elapsed_ms: elapsed })
+}
+
+priv fn fail_attempt_at(
+    mut r: ConnectRace,
+    idx: u64,
+    now_ms: u64,
+    reason: str,
+) -> Option<str> {
+    r.attempts[idx].state = .Failed
+    r.attempts[idx].finished_at_ms = .Some(now_ms)
+    r.attempts[idx].fail_reason = reason.clone()
+    for j in 0u64..r.attempts.len() {
+        if r.attempts[j].state == .Pending {
+            r.attempts[j].launch_at_ms = now_ms
+            r.attempts[j].state = .Connecting
+            r.attempts[j].launched_at_ms = .Some(now_ms)
+            return .Some(r.attempts[j].spec.id.clone())
+        }
+    }
+    if !has_remaining_route(r) {
+        r.outcome = .AllFailed
+    }
+    .None
+}
+
+/// Records failure of an in-flight route, immediately launching the next pending route if available.
+pub fn ConnectRace.on_route_failed(
+    mut r: ConnectRace,
+    route_id: str,
+    now_ms: u64,
+    reason: str,
+) -> Result<Option<str>, ClientError> {
+    match check_race_clock(mut r, now_ms) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    if r.outcome.is_settled() {
+        return .Err(.RaceAlreadySettled)
+    }
+    if apply_global_timeout(mut r, now_ms) {
+        return .Ok(.None)
+    }
+    let idx = match find_attempt_idx(r, route_id) {
+        .Some(i) => i,
+        .None => return .Err(.UnknownRoute),
+    }
+    let st = r.attempts[idx].state
+    if st != .Connecting && st != .TransportOpen {
+        return .Err(.InvalidRouteState)
+    }
+    .Ok(fail_attempt_at(mut r, idx, now_ms, reason))
+}
+
+/// Records protocol first-exchange/auth failure on a transport-open route, keeping sibling routes racing.
+pub fn ConnectRace.on_exchange_failed(
+    mut r: ConnectRace,
+    route_id: str,
+    now_ms: u64,
+    reason: str,
+) -> Result<Option<str>, ClientError> {
+    match check_race_clock(mut r, now_ms) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    if r.outcome.is_settled() {
+        return .Err(.RaceAlreadySettled)
+    }
+    if apply_global_timeout(mut r, now_ms) {
+        return .Ok(.None)
+    }
+    let idx = match find_attempt_idx(r, route_id) {
+        .Some(i) => i,
+        .None => return .Err(.UnknownRoute),
+    }
+    if r.attempts[idx].state != .TransportOpen {
+        return .Err(.InvalidRouteState)
+    }
+    .Ok(fail_attempt_at(mut r, idx, now_ms, reason))
+}
+
+/// Returns the current lifecycle state of `route_id` if present in the race.
+pub fn ConnectRace.attempt_state(r: ConnectRace, route_id: str) -> Option<RouteAttemptState> {
+    match find_attempt_idx(r, route_id) {
+        .Some(i) => .Some(r.attempts[i].state),
+        .None => .None,
+    }
+}
+
+/// Returns the number of currently active (connecting or transport-open) route attempts.
+pub fn ConnectRace.active_count(r: ConnectRace) -> u64 {
+    let count = 0u64
+    for i in 0u64..r.attempts.len() {
+        let st = r.attempts[i].state
+        if st == .Connecting || st == .TransportOpen {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Serializes the `ConnectRace` state into deterministic JSON.
+pub fn ConnectRace.snapshot_json(r: ConnectRace) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"start_ms\":")
+    out.push_u64(r.start_ms)
+    out.push_str(",\"last_ts_ms\":")
+    out.push_u64(r.last_ts_ms)
+    out.push_str(",\"global_timeout_ms\":")
+    out.push_u64(r.global_timeout_ms)
+    out.push_str(",\"timed_out\":")
+    push_bool(mut out, r.timed_out)
+    out.push_str(",\"outcome\":")
+    match r.outcome {
+        .InProgress => out.push_str("{\"kind\":\"in_progress\"}"),
+        .AllFailed => out.push_str("{\"kind\":\"all_failed\"}"),
+        .Connected { route_id, elapsed_ms } => {
+            out.push_str("{\"kind\":\"connected\",\"route_id\":")
+            push_json_str(mut out, route_id)
+            out.push_str(",\"route_word\":")
+            push_json_str(mut out, r.winning_route_word)
+            out.push_str(",\"elapsed_ms\":")
+            out.push_u64(elapsed_ms)
+            out.push_byte(125u8)
+        },
+    }
+    out.push_str(",\"attempts\":[")
+    for i in 0u64..r.attempts.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let a = r.attempts[i]
+        out.push_str("{\"id\":")
+        push_json_str(mut out, a.spec.id)
+        out.push_str(",\"route_word\":")
+        push_json_str(mut out, a.spec.route_word)
+        out.push_str(",\"stagger_ms\":")
+        out.push_u64(a.spec.stagger_ms)
+        out.push_str(",\"priority\":")
+        out.push_u64(a.spec.priority.to_u64())
+        out.push_str(",\"state\":")
+        push_json_str(mut out, a.state.as_str())
+        out.push_str(",\"launch_at_ms\":")
+        out.push_u64(a.launch_at_ms)
+        out.push_str(",\"launched_at_ms\":")
+        push_opt_u64(mut out, a.launched_at_ms)
+        out.push_str(",\"connected_at_ms\":")
+        push_opt_u64(mut out, a.connected_at_ms)
+        out.push_str(",\"finished_at_ms\":")
+        push_opt_u64(mut out, a.finished_at_ms)
+        out.push_str(",\"fail_reason\":")
+        push_json_str(mut out, a.fail_reason)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    bytes_to_str_safe(out)
+}
+
+/// Cached winning route entry keyed by network fingerprint (`net_id`).
+pub struct RouteMemoryEntry {
+    pub net_id: str,
+    pub route_word: str,
+    pub stored_at_ms: u64,
+    pub last_used_ms: u64,
+    pub use_seq: u64,
+}
+
+priv fn clone_mem_entry(e: RouteMemoryEntry) -> RouteMemoryEntry {
+    RouteMemoryEntry {
+        net_id: e.net_id.clone(),
+        route_word: e.route_word.clone(),
+        stored_at_ms: e.stored_at_ms,
+        last_used_ms: e.last_used_ms,
+        use_seq: e.use_seq,
+    }
+}
+
+/// Bounded per-network-fingerprint cache of winning `route_word` values with TTL and LRU eviction.
+pub struct RouteMemory {
+    pub max_entries: u64,
+    pub ttl_ms: u64,
+    pub entries: Vec<RouteMemoryEntry>,
+    pub seq: u64,
+}
+
+/// Constructs a bounded `RouteMemory` with explicit entry capacity and TTL in milliseconds.
+pub fn RouteMemory.new(max_entries: u64, ttl_ms: u64) -> Result<RouteMemory, ClientError> {
+    if max_entries == 0u64 {
+        return .Err(.InvalidCapacity)
+    }
+    if ttl_ms == 0u64 {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(RouteMemory {
+        max_entries: max_entries,
+        ttl_ms: ttl_ms,
+        entries: [],
+        seq: 0u64,
+    })
+}
+
+priv fn is_entry_expired(e: RouteMemoryEntry, ttl_ms: u64, now_ms: u64) -> bool {
+    if now_ms < e.stored_at_ms {
+        return false
+    }
+    (now_ms - e.stored_at_ms) >= ttl_ms
+}
+
+/// Removes all entries whose TTL has elapsed at `now_ms` and returns the number removed.
+pub fn RouteMemory.purge_expired(mut m: RouteMemory, now_ms: u64) -> u64 {
+    let kept: Vec<RouteMemoryEntry> = []
+    let removed = 0u64
+    for i in 0u64..m.entries.len() {
+        if is_entry_expired(m.entries[i], m.ttl_ms, now_ms) {
+            removed += 1u64
+        } else {
+            kept.push(clone_mem_entry(m.entries[i]))
+        }
+    }
+    m.entries = move kept
+    removed
+}
+
+priv fn remove_entry_at(mut m: RouteMemory, drop_idx: u64) {
+    let kept: Vec<RouteMemoryEntry> = []
+    for i in 0u64..m.entries.len() {
+        if i != drop_idx {
+            kept.push(clone_mem_entry(m.entries[i]))
+        }
+    }
+    m.entries = move kept
+}
+
+priv fn find_lru_idx(m: RouteMemory) -> u64 {
+    let best = 0u64
+    for i in 1u64..m.entries.len() {
+        let cur = m.entries[i]
+        let prev = m.entries[best]
+        if cur.last_used_ms < prev.last_used_ms
+            || (cur.last_used_ms == prev.last_used_ms && cur.use_seq < prev.use_seq)
+        {
+            best = i
+        }
+    }
+    best
+}
+
+/// Stores or refreshes the winning `route_word` for `net_id`, evicting the LRU entry when full.
+pub fn RouteMemory.remember(
+    mut m: RouteMemory,
+    net_id: str,
+    route_word: str,
+    now_ms: u64,
+) -> Result<(), ClientError> {
+    if net_id.len() == 0u64 {
+        return .Err(.EmptyNetId)
+    }
+    if route_word.len() == 0u64 {
+        return .Err(.EmptyRouteWord)
+    }
+    let _ = m.purge_expired(now_ms)
+    m.seq = sat_add_u64(m.seq, 1u64)
+    let next_seq = m.seq
+    for i in 0u64..m.entries.len() {
+        if str_eq(m.entries[i].net_id, net_id) {
+            m.entries[i].route_word = route_word.clone()
+            m.entries[i].stored_at_ms = now_ms
+            m.entries[i].last_used_ms = now_ms
+            m.entries[i].use_seq = next_seq
+            return .Ok(())
+        }
+    }
+    if m.entries.len() >= m.max_entries {
+        let victim = find_lru_idx(m)
+        remove_entry_at(mut m, victim)
+    }
+    m.entries.push(RouteMemoryEntry {
+        net_id: net_id.clone(),
+        route_word: route_word.clone(),
+        stored_at_ms: now_ms,
+        last_used_ms: now_ms,
+        use_seq: next_seq,
+    })
+    .Ok(())
+}
+
+/// Looks up the remembered `route_word` for `net_id` at `now_ms`, purging if expired and touching LRU on hit.
+pub fn RouteMemory.lookup(mut m: RouteMemory, net_id: str, now_ms: u64) -> Option<str> {
+    for i in 0u64..m.entries.len() {
+        if str_eq(m.entries[i].net_id, net_id) {
+            if is_entry_expired(m.entries[i], m.ttl_ms, now_ms) {
+                remove_entry_at(mut m, i)
+                return .None
+            }
+            m.seq = sat_add_u64(m.seq, 1u64)
+            m.entries[i].last_used_ms = now_ms
+            m.entries[i].use_seq = m.seq
+            return .Some(m.entries[i].route_word.clone())
+        }
+    }
+    .None
+}
+
+/// Read-only lookup of the remembered `route_word` for `net_id` at `now_ms` without updating LRU recency.
+pub fn RouteMemory.peek(m: RouteMemory, net_id: str, now_ms: u64) -> Option<str> {
+    for i in 0u64..m.entries.len() {
+        if str_eq(m.entries[i].net_id, net_id) {
+            if is_entry_expired(m.entries[i], m.ttl_ms, now_ms) {
+                return .None
+            }
+            return .Some(m.entries[i].route_word.clone())
+        }
+    }
+    .None
+}
+
+/// Invalidates any remembered entry for `net_id`, returning true if an entry was removed.
+pub fn RouteMemory.invalidate(mut m: RouteMemory, net_id: str) -> bool {
+    for i in 0u64..m.entries.len() {
+        if str_eq(m.entries[i].net_id, net_id) {
+            remove_entry_at(mut m, i)
+            return true
+        }
+    }
+    false
+}
+
+/// Invalidates the remembered entry for `net_id` only if its stored `route_word` matches.
+pub fn RouteMemory.invalidate_route(mut m: RouteMemory, net_id: str, route_word: str) -> bool {
+    for i in 0u64..m.entries.len() {
+        if str_eq(m.entries[i].net_id, net_id) && str_eq(m.entries[i].route_word, route_word) {
+            remove_entry_at(mut m, i)
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the current number of entries held in `RouteMemory`.
+pub fn RouteMemory.len(m: RouteMemory) -> u64 {
+    m.entries.len()
+}
+
+/// Serializes `RouteMemory` into deterministic JSON.
+pub fn RouteMemory.snapshot_json(m: RouteMemory) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"max_entries\":")
+    out.push_u64(m.max_entries)
+    out.push_str(",\"ttl_ms\":")
+    out.push_u64(m.ttl_ms)
+    out.push_str(",\"entries\":[")
+    for i in 0u64..m.entries.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let e = m.entries[i]
+        out.push_str("{\"net_id\":")
+        push_json_str(mut out, e.net_id)
+        out.push_str(",\"route_word\":")
+        push_json_str(mut out, e.route_word)
+        out.push_str(",\"stored_at_ms\":")
+        out.push_u64(e.stored_at_ms)
+        out.push_str(",\"last_used_ms\":")
+        out.push_u64(e.last_used_ms)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    bytes_to_str_safe(out)
+}
+
+/// Plans candidate route order for `net_id`, promoting a valid remembered route to index 0 (0 ms stagger) while keeping remaining routes staggered as fallbacks.
+pub fn plan_remembered_race(
+    routes: Vec<RouteSpec>,
+    mut memory: RouteMemory,
+    net_id: str,
+    now_ms: u64,
+) -> Result<Vec<RouteSpec>, ClientError> {
+    match validate_routes(routes) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    if net_id.len() == 0u64 {
+        return .Err(.EmptyNetId)
+    }
+    let promoted_idx: Option<u64> = match memory.lookup(net_id, now_ms) {
+        .None => .None,
+        .Some(word) => {
+            let found: Option<u64> = .None
+            for i in 0u64..routes.len() {
+                if str_eq(routes[i].route_word, word) {
+                    found = .Some(i)
+                    break
+                }
+            }
+            found
+        },
+    }
+    let out: Vec<RouteSpec> = []
+    match promoted_idx {
+        .None => {
+            for i in 0u64..routes.len() {
+                out.push(routes[i].clone_spec())
+            }
+        },
+        .Some(pidx) => {
+            let first = routes[pidx].clone_spec()
+            first.stagger_ms = 0u64
+            out.push(move first)
+            let slot = 1u64
+            for i in 0u64..routes.len() {
+                if i != pidx {
+                    let fb = routes[i].clone_spec()
+                    fb.stagger_ms = routes[slot].stagger_ms
+                    out.push(move fb)
+                    slot += 1u64
+                }
+            }
+        },
+    }
+    .Ok(move out)
+}
+
+/// Fails a route in `ConnectRace` and invalidates any matching remembered entry in `RouteMemory` while falling back to remaining routes.
+pub fn ConnectRace.on_route_failed_with_memory(
+    mut r: ConnectRace,
+    route_id: str,
+    now_ms: u64,
+    reason: str,
+    mut memory: RouteMemory,
+    net_id: str,
+) -> Result<Option<str>, ClientError> {
+    let failed_word = match find_attempt_idx(r, route_id) {
+        .Some(i) => r.attempts[i].spec.route_word.clone(),
+        .None => return .Err(.UnknownRoute),
+    }
+    let next_launched = match r.on_route_failed(route_id, now_ms, reason) {
+        .Ok(opt) => opt,
+        .Err(e) => return .Err(e),
+    }
+    if net_id.len() > 0u64 {
+        let _ = memory.invalidate_route(net_id, failed_word)
+    }
+    .Ok(move next_launched)
+}
+
+/// Records the settled winning route of `ConnectRace` into `RouteMemory` for `net_id`.
+pub fn ConnectRace.record_winner_in_memory(
+    r: ConnectRace,
+    mut memory: RouteMemory,
+    net_id: str,
+    now_ms: u64,
+) -> Result<bool, ClientError> {
+    if !r.outcome.is_connected() {
+        return .Ok(false)
+    }
+    match memory.remember(net_id, r.winning_route_word, now_ms) {
+        .Ok(_) => .Ok(true),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Configuration for exponential backoff with deterministic SplitMix64 jitter and stability-window reset.
+@derive(Copy)
+pub struct ReconnectPolicy {
+    pub initial_ms: u64,
+    pub max_ms: u64,
+    pub multiplier_x100: u64,
+    pub jitter_pct: u64,
+    pub max_attempts: Option<u64>,
+    pub stable_reset_ms: u64,
+}
+
+/// Validates and constructs a `ReconnectPolicy`.
+pub fn ReconnectPolicy.new(
+    initial_ms: u64,
+    max_ms: u64,
+    multiplier_x100: u64,
+    jitter_pct: u64,
+    max_attempts: Option<u64>,
+    stable_reset_ms: u64,
+) -> Result<ReconnectPolicy, ClientError> {
+    if initial_ms == 0u64 || max_ms < initial_ms || multiplier_x100 < 100u64 || jitter_pct > 100u64 {
+        return .Err(.InvalidBackoff)
+    }
+    .Ok(ReconnectPolicy {
+        initial_ms: initial_ms,
+        max_ms: max_ms,
+        multiplier_x100: multiplier_x100,
+        jitter_pct: jitter_pct,
+        max_attempts: max_attempts,
+        stable_reset_ms: stable_reset_ms,
+    })
+}
+
+/// Next-step reconnect decision produced by `ReconnectState`.
+@derive(Copy, Eq)
+pub enum ReconnectDecision {
+    Wait { delay_ms: u64, next_at_ms: u64, attempt: u64 },
+    Exhausted { attempts: u64 },
+}
+
+/// Stateful virtual-clock reconnect scheduler with deterministic SplitMix64 jitter.
+pub struct ReconnectState {
+    pub policy: ReconnectPolicy,
+    pub seed: u64,
+    pub attempt: u64,
+    pub connected_since_ms: Option<u64>,
+    pub last_delay_ms: u64,
+    pub next_attempt_at_ms: Option<u64>,
+    pub last_ts_ms: u64,
+    pub total_connects: u64,
+    pub total_disconnects: u64,
+    pub total_resets: u64,
+}
+
+/// Initializes a `ReconnectState` with the given policy, deterministic jitter seed, and starting clock.
+pub fn ReconnectState.new(
+    policy: ReconnectPolicy,
+    seed: u64,
+    now_ms: u64,
+) -> Result<ReconnectState, ClientError> {
+    if policy.initial_ms == 0u64
+        || policy.max_ms < policy.initial_ms
+        || policy.multiplier_x100 < 100u64
+        || policy.jitter_pct > 100u64
+    {
+        return .Err(.InvalidBackoff)
+    }
+    .Ok(ReconnectState {
+        policy: policy,
+        seed: seed,
+        attempt: 0u64,
+        connected_since_ms: .None,
+        last_delay_ms: 0u64,
+        next_attempt_at_ms: .None,
+        last_ts_ms: now_ms,
+        total_connects: 0u64,
+        total_disconnects: 0u64,
+        total_resets: 0u64,
+    })
+}
+
+/// Computes the uncapped-jitter exponential base delay for zero-based `attempt_idx`, capped at `policy.max_ms`.
+pub fn ReconnectPolicy.base_delay_ms(p: ReconnectPolicy, attempt_idx: u64) -> u64 {
+    let cur = p.initial_ms
+    let i = 0u64
+    while i < attempt_idx && cur < p.max_ms {
+        let scaled = sat_mul_u64(cur, p.multiplier_x100) / 100u64
+        if scaled <= cur {
+            cur = min_u64(sat_add_u64(cur, 1u64), p.max_ms)
+        } else {
+            cur = min_u64(scaled, p.max_ms)
+        }
+        i += 1u64
+    }
+    min_u64(cur, p.max_ms)
+}
+
+priv fn compute_jittered_delay(p: ReconnectPolicy, seed: u64, attempt_idx: u64) -> u64 {
+    let base = p.base_delay_ms(attempt_idx)
+    if p.jitter_pct == 0u64 {
+        return base
+    }
+    let span = sat_mul_u64(base, p.jitter_pct) / 100u64
+    if span == 0u64 {
+        return base
+    }
+    let lo = if base > span { base - span } else { 1u64 }
+    let hi = min_u64(sat_add_u64(base, span), p.max_ms)
+    if hi <= lo {
+        return lo
+    }
+    let width = (hi - lo) + 1u64
+    let mixed = splitmix64(seed ^ attempt_idx.wrapping_mul(SM_INC))
+    lo + (mixed % width)
+}
+
+priv fn check_reconnect_clock(mut s: ReconnectState, now_ms: u64) -> Result<(), ClientError> {
+    if now_ms < s.last_ts_ms {
+        return .Err(.ClockMovedBackwards)
+    }
+    s.last_ts_ms = now_ms
+    .Ok(())
+}
+
+/// Advances the backoff schedule after a failed connection attempt at `now_ms`.
+pub fn ReconnectState.next_backoff(
+    mut s: ReconnectState,
+    now_ms: u64,
+) -> Result<ReconnectDecision, ClientError> {
+    match check_reconnect_clock(mut s, now_ms) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    match s.policy.max_attempts {
+        .Some(cap) => {
+            if s.attempt >= cap {
+                s.next_attempt_at_ms = .None
+                return .Ok(.Exhausted { attempts: s.attempt })
+            }
+        },
+        .None => {},
+    }
+    let delay = compute_jittered_delay(s.policy, s.seed, s.attempt)
+    s.attempt = sat_add_u64(s.attempt, 1u64)
+    s.last_delay_ms = delay
+    let next_at = sat_add_u64(now_ms, delay)
+    s.next_attempt_at_ms = .Some(next_at)
+    .Ok(.Wait { delay_ms: delay, next_at_ms: next_at, attempt: s.attempt })
+}
+
+/// Records that the client established a verified connection at `now_ms`. Resets immediately only if `stable_reset_ms == 0`.
+pub fn ReconnectState.on_connected(mut s: ReconnectState, now_ms: u64) -> Result<(), ClientError> {
+    match check_reconnect_clock(mut s, now_ms) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    s.connected_since_ms = .Some(now_ms)
+    s.next_attempt_at_ms = .None
+    s.total_connects = sat_add_u64(s.total_connects, 1u64)
+    if s.policy.stable_reset_ms == 0u64 && s.attempt > 0u64 {
+        s.attempt = 0u64
+        s.last_delay_ms = 0u64
+        s.total_resets = sat_add_u64(s.total_resets, 1u64)
+    }
+    .Ok(())
+}
+
+/// Evaluates whether an active connection has stayed healthy across `stable_reset_ms`, resetting attempt count once stable.
+pub fn ReconnectState.tick_connected(
+    mut s: ReconnectState,
+    now_ms: u64,
+) -> Result<bool, ClientError> {
+    match check_reconnect_clock(mut s, now_ms) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    match s.connected_since_ms {
+        .None => .Ok(false),
+        .Some(since) => {
+            let uptime = now_ms - since
+            if uptime >= s.policy.stable_reset_ms && s.attempt > 0u64 {
+                s.attempt = 0u64
+                s.last_delay_ms = 0u64
+                s.total_resets = sat_add_u64(s.total_resets, 1u64)
+                return .Ok(true)
+            }
+            .Ok(false)
+        },
+    }
+}
+
+/// Records disconnect at `now_ms`, resetting backoff only if the session exceeded `stable_reset_ms`, then computes the next delay.
+pub fn ReconnectState.on_disconnected(
+    mut s: ReconnectState,
+    now_ms: u64,
+) -> Result<ReconnectDecision, ClientError> {
+    match check_reconnect_clock(mut s, now_ms) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    match s.connected_since_ms {
+        .Some(since) => {
+            let uptime = now_ms - since
+            if uptime >= s.policy.stable_reset_ms && s.attempt > 0u64 {
+                s.attempt = 0u64
+                s.last_delay_ms = 0u64
+                s.total_resets = sat_add_u64(s.total_resets, 1u64)
+            }
+            s.connected_since_ms = .None
+        },
+        .None => {},
+    }
+    s.total_disconnects = sat_add_u64(s.total_disconnects, 1u64)
+    s.next_backoff(now_ms)
+}
+
+/// Serializes `ReconnectState` into deterministic JSON.
+pub fn ReconnectState.snapshot_json(s: ReconnectState) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"attempt\":")
+    out.push_u64(s.attempt)
+    out.push_str(",\"last_delay_ms\":")
+    out.push_u64(s.last_delay_ms)
+    out.push_str(",\"connected_since_ms\":")
+    push_opt_u64(mut out, s.connected_since_ms)
+    out.push_str(",\"next_attempt_at_ms\":")
+    push_opt_u64(mut out, s.next_attempt_at_ms)
+    out.push_str(",\"last_ts_ms\":")
+    out.push_u64(s.last_ts_ms)
+    out.push_str(",\"total_connects\":")
+    out.push_u64(s.total_connects)
+    out.push_str(",\"total_disconnects\":")
+    out.push_u64(s.total_disconnects)
+    out.push_str(",\"total_resets\":")
+    out.push_u64(s.total_resets)
+    out.push_str(",\"policy\":{\"initial_ms\":")
+    out.push_u64(s.policy.initial_ms)
+    out.push_str(",\"max_ms\":")
+    out.push_u64(s.policy.max_ms)
+    out.push_str(",\"multiplier_x100\":")
+    out.push_u64(s.policy.multiplier_x100)
+    out.push_str(",\"jitter_pct\":")
+    out.push_u64(s.policy.jitter_pct)
+    out.push_str(",\"max_attempts\":")
+    push_opt_u64(mut out, s.policy.max_attempts)
+    out.push_str(",\"stable_reset_ms\":")
+    out.push_u64(s.policy.stable_reset_ms)
+    out.push_str("}}")
+    bytes_to_str_safe(out)
+}
+
+/// Discovery-provided candidate route hint pairing a route word with a sensitive address string.
+pub struct RouteHint {
+    pub route_word: str,
+    pub address: str,
+}
+
+/// Validates and constructs a `RouteHint`.
+pub fn RouteHint.new(route_word: str, address: str) -> Result<RouteHint, ClientError> {
+    if route_word.len() == 0u64 {
+        return .Err(.EmptyRouteWord)
+    }
+    if address.len() == 0u64 {
+        return .Err(.EmptyAddress)
+    }
+    .Ok(RouteHint {
+        route_word: route_word.clone(),
+        address: address.clone(),
+    })
+}
+
+/// Returns a deep copy of a `RouteHint`.
+pub fn RouteHint.clone_hint(h: RouteHint) -> RouteHint {
+    RouteHint {
+        route_word: h.route_word.clone(),
+        address: h.address.clone(),
+    }
+}
+
+/// Formats `RouteHint` under the Reach redaction invariant: prints ONLY `route_word` and never reveals `address`.
+pub fn RouteHint.format_redacted(h: RouteHint) -> str {
+    h.route_word.clone()
+}
+
+/// Serializes `RouteHint` into deterministic JSON with `address` strictly redacted.
+pub fn RouteHint.snapshot_json(h: RouteHint) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"route_word\":")
+    push_json_str(mut out, h.format_redacted())
+    out.push_str(",\"redacted\":true}")
+    bytes_to_str_safe(out)
+}
+
+/// Unsigned discovery browse hit advertising a gateway label, peer tag, and candidate route hints.
+pub struct FoundGateway {
+    pub label: str,
+    pub peer_tag: str,
+    pub hints: Vec<RouteHint>,
+}
+
+/// Constructs a `FoundGateway` discovery browse entry.
+pub fn FoundGateway.new(label: str, peer_tag: str, move hints: Vec<RouteHint>) -> FoundGateway {
+    FoundGateway {
+        label: label.clone(),
+        peer_tag: peer_tag.clone(),
+        hints: hints,
+    }
+}
+
+/// Serializes `FoundGateway` into deterministic JSON with every hint address redacted.
+pub fn FoundGateway.snapshot_json(g: FoundGateway) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"label\":")
+    push_json_str(mut out, g.label)
+    out.push_str(",\"peer_tag\":")
+    push_json_str(mut out, g.peer_tag)
+    out.push_str(",\"hints\":[")
+    for i in 0u64..g.hints.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str(g.hints[i].snapshot_json())
+    }
+    out.push_str("]}")
+    bytes_to_str_safe(out)
+}
+
+/// Filtered discovery hint matched to a target `peer_tag`, strictly marked fallback-only.
+pub struct MatchedHint {
+    pub label: str,
+    pub peer_tag: str,
+    pub hint: RouteHint,
+    pub fallback_only: bool,
+}
+
+/// Returns the redacted display string (`route_word` only) for a `MatchedHint`.
+pub fn MatchedHint.format_redacted(m: MatchedHint) -> str {
+    m.hint.format_redacted()
+}
+
+/// Serializes `MatchedHint` into deterministic JSON with the underlying address strictly redacted.
+pub fn MatchedHint.snapshot_json(m: MatchedHint) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"label\":")
+    push_json_str(mut out, m.label)
+    out.push_str(",\"peer_tag\":")
+    push_json_str(mut out, m.peer_tag)
+    out.push_str(",\"route_word\":")
+    push_json_str(mut out, m.hint.format_redacted())
+    out.push_str(",\"fallback_only\":")
+    push_bool(mut out, m.fallback_only)
+    out.push_str(",\"redacted\":true}")
+    bytes_to_str_safe(out)
+}
+
+priv fn str_in_vec(haystack: Vec<str>, needle: str) -> bool {
+    for i in 0u64..haystack.len() {
+        if str_eq(haystack[i], needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_matched_pair(matched: Vec<MatchedHint>, route_word: str, address: str) -> bool {
+    for i in 0u64..matched.len() {
+        if str_eq(matched[i].hint.route_word, route_word)
+            && str_eq(matched[i].hint.address, address)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Matches unsigned discovery hits against an exact `target_peer_tag` and optional `allowed_route_words`, returning secondary fallback-only hints.
+pub fn match_discovery_hints(
+    found: Vec<FoundGateway>,
+    target_peer_tag: str,
+    allowed_route_words: Vec<str>,
+) -> Result<Vec<MatchedHint>, ClientError> {
+    if target_peer_tag.len() == 0u64 {
+        return .Err(.EmptyPeerTag)
+    }
+    let out: Vec<MatchedHint> = []
+    let filter_words = allowed_route_words.len() > 0u64
+    for i in 0u64..found.len() {
+        let gw = found[i]
+        if !str_eq(gw.peer_tag, target_peer_tag) {
+            continue
+        }
+        for j in 0u64..gw.hints.len() {
+            let h = gw.hints[j]
+            if h.route_word.len() == 0u64 || h.address.len() == 0u64 {
+                continue
+            }
+            if filter_words && !str_in_vec(allowed_route_words, h.route_word) {
+                continue
+            }
+            if has_matched_pair(out, h.route_word, h.address) {
+                continue
+            }
+            out.push(MatchedHint {
+                label: gw.label.clone(),
+                peer_tag: gw.peer_tag.clone(),
+                hint: h.clone_hint(),
+                fallback_only: true,
+            })
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn format_hint_route_id(route_word: str, index: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("hint:")
+    b.push_str(route_word)
+    b.push_byte(58u8)
+    b.push_u64(index)
+    bytes_to_str_safe(b)
+}
+
+/// Appends matched discovery hints strictly after static record routes as secondary staggered fallbacks without embedding raw addresses.
+pub fn append_fallback_hints(
+    static_routes: Vec<RouteSpec>,
+    hints: Vec<MatchedHint>,
+    fallback_stagger_step_ms: u64,
+) -> Result<Vec<RouteSpec>, ClientError> {
+    match validate_routes(static_routes) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    if fallback_stagger_step_ms == 0u64 {
+        return .Err(.InvalidTimeout)
+    }
+    let out: Vec<RouteSpec> = []
+    let max_stagger = 0u64
+    let max_prio = 0u32
+    for i in 0u64..static_routes.len() {
+        let s = static_routes[i].clone_spec()
+        if s.stagger_ms > max_stagger {
+            max_stagger = s.stagger_ms
+        }
+        if s.priority > max_prio {
+            max_prio = s.priority
+        }
+        out.push(move s)
+    }
+    let cur_stagger = max_stagger
+    let cur_prio = max_prio
+    for j in 0u64..hints.len() {
+        if out.len() >= DEFAULT_MAX_ROUTES {
+            break
+        }
+        cur_stagger = sat_add_u64(cur_stagger, fallback_stagger_step_ms)
+        if cur_prio < 0xffffffffu32 {
+            cur_prio += 1u32
+        }
+        let id = format_hint_route_id(hints[j].hint.route_word, j)
+        out.push(RouteSpec {
+            id: move id,
+            route_word: hints[j].hint.route_word.clone(),
+            stagger_ms: cur_stagger,
+            priority: cur_prio,
+        })
+    }
+    .Ok(move out)
+}
+
+/// Serializes combined Reach client state (race, route memory, reconnect state, and redacted discovery hints) to deterministic JSON.
+pub fn snapshot_json(
+    race: ConnectRace,
+    memory: RouteMemory,
+    reconnect: ReconnectState,
+    hints: Vec<MatchedHint>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"race\":")
+    out.push_str(race.snapshot_json())
+    out.push_str(",\"route_memory\":")
+    out.push_str(memory.snapshot_json())
+    out.push_str(",\"reconnect\":")
+    out.push_str(reconnect.snapshot_json())
+    out.push_str(",\"discovery_hints\":[")
+    for i in 0u64..hints.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str(hints[i].snapshot_json())
+    }
+    out.push_str("]}")
+    bytes_to_str_safe(out)
+}

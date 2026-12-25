@@ -686,6 +686,68 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
       rect(x-7, y-7, 14, 14, ink);
     }
     label("SCC · MST · MAX-FLOW", 224, 154, muted, 9);
+  } else if (id === "rf_bus") {
+    pane(6, 8, 198, 76, "RF WELCH PSD");
+    const pts = [];
+    for (let i=0; i<=24; i++) {
+      const x = 16 + i*7.4;
+      const pk = Math.exp(-Math.pow((i-12)/2.2, 2)) * 34 + Math.exp(-Math.pow((i-19)/1.8, 2)) * 22;
+      pts.push([x, 70 - pk - 4*Math.sin(i*1.3)]);
+    }
+    path(pts, accent, 1.8);
+    label("NCO DDC · -98 dB LPF", 16, 74, muted, 9);
+    pane(6, 92, 198, 74, "RS(255,223) / BLE");
+    for (const [i,[w,ink]] of [[152,ok],[118,accent2],[168,"#ff4d4d"]].entries()) rect(16, 118+i*11, w, 6, ink);
+    label("t=16 FIX · FRAMING ONLY", 16, 154, muted, 9);
+    pane(212, 8, 182, 158, "CAN-FD / ISO-TP");
+    for (const [i,[lbl,val,ink]] of [["RPM","3420",accent],["NM","245.5",accent2],["BUS","32.4%",ok]].entries()) {
+      panel(222, 34+i*36, 162, 28, bg, ink);
+      label(lbl + " " + val, 232, 48+i*36, ink, 9);
+    }
+    label("64B BRS · DBC · SF/FF/CF", 224, 154, muted, 9);
+  } else if (id === "vision_doc") {
+    pane(6, 8, 198, 76, "CANNY / OTSU / FAST");
+    panel(18, 28, 36, 30, bg, accent);
+    panel(68, 30, 32, 26, bg, ok);
+    panel(114, 28, 34, 30, bg, accent2);
+    for (const [cx,cy] of [[18,28],[54,58],[68,30],[100,56],[114,28],[148,58]]) rect(cx-2, cy-2, 4, 4, accent);
+    label("4 BLOBS · 19 CORNERS", 16, 74, muted, 9);
+    pane(6, 92, 198, 74, "QR V3 / %PDF-1.4");
+    for (let r=0; r<5; r++) for (let c=0; c<5; c++) if (((r*7+c*3)%2===0) || (r<2&&c<2)) rect(18+c*7, 114+r*7, 5, 5, "#f3f2eb");
+    for (let i=0; i<12; i++) rect(66+i*10, 116, (i%3===0?4:2), 28, "#f3f2eb");
+    label("RS/BCH · 9 XREF OK", 16, 154, muted, 9);
+    pane(212, 8, 182, 158, "OKLCH / HDR CURVES");
+    const c1 = [], c2 = [];
+    for (let i=0; i<=16; i++) {
+      const x = 224 + i*9.5, u = i/16;
+      c1.push([x, 134 - (u/(u+0.35))*92]);
+      c2.push([x, 134 - Math.tanh(u*2.2)*92]);
+    }
+    path(c1, accent, 1.8);
+    path(c2, accent2, 1.5);
+    label("ACES · AgX · WCAG AAA", 224, 154, muted, 9);
+  } else if (id === "sci_compute") {
+    pane(6, 8, 198, 76, "STATS / LINALG");
+    const bell = [];
+    for (let i=0; i<=20; i++) {
+      const u = (i-10)/3.5;
+      bell.push([18+i*8.6, 68 - Math.exp(-0.5*u*u)*36]);
+    }
+    path(bell, accent, 1.8);
+    label("OLS · CHOL · SVD · PINV", 16, 74, muted, 9);
+    pane(6, 92, 198, 74, "BFGS / SIMPLEX LP");
+    path([[20,146],[48,136],[86,120],[132,126],[172,112]], accent2, 1.8);
+    rect(169, 109, 6, 6, ok);
+    label("ROSENBROCK · OPT (2,6)", 16, 154, muted, 9);
+    pane(212, 8, 182, 158, "LORENZ / VERLET");
+    const orb = [];
+    for (let i=0; i<=36; i++) {
+      const a = (i/36)*Math.PI*2;
+      orb.push([303 + Math.cos(a)*48, 86 + Math.sin(a)*40]);
+    }
+    path(orb, accent2, 1.6);
+    rect(299, 82, 8, 8, accent);
+    label("RK45 · KEPLER · STIFF", 224, 154, muted, 9);
   } else if (id === "cad_nurbs") {
     grid();
     const project = (u,v) => {

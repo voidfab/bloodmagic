@@ -1,0 +1,841 @@
+namespace bm_fec_codec
+
+/// Total codeword length in bytes for Reed-Solomon RS(255,223).
+pub const RS_N: u64 = 255u64
+/// Data payload length in bytes for Reed-Solomon RS(255,223).
+pub const RS_K: u64 = 223u64
+/// Parity length in bytes for Reed-Solomon RS(255,223).
+pub const RS_PARITY: u64 = 32u64
+/// Maximum correctable byte errors for Reed-Solomon RS(255,223).
+pub const RS_MAX_ERRORS: u64 = 16u64
+/// Primitive polynomial x^8 + x^4 + x^3 + x^2 + 1 for GF(2^8).
+pub const RS_PRIM_POLY: u16 = 0x11du16
+/// First consecutive root exponent for Reed-Solomon generator polynomial.
+pub const RS_FCR: u64 = 1u64
+/// Standard NASA/CCSDS constraint length K=7 convolutional generator G1 (octal 0171).
+pub const CONV_G1: u8 = 0x79u8
+/// Standard NASA/CCSDS constraint length K=7 convolutional generator G2 (octal 0133).
+pub const CONV_G2: u8 = 0x5bu8
+/// CRC-16-CCITT polynomial.
+pub const CRC16_POLY: u16 = 0x1021u16
+/// CRC-16-CCITT initial register value.
+pub const CRC16_INIT: u16 = 0xffffu16
+/// Default CCSDS 8-bit additive LFSR scrambler seed.
+pub const CCSDS_LFSR_SEED: u8 = 0xffu8
+
+priv const CONV_STATES: u64 = 64u64
+priv const CONV_FLUSH_BITS: u64 = 6u64
+priv const VITERBI_INF: u32 = 0x3fffffffu32
+
+/// Error kinds returned by FEC encoding, decoding, and framing routines.
+@derive(Copy, Eq)
+pub enum FecError {
+    InvalidLength,
+    TooManyErrors,
+    DoubleBitError,
+    InvalidPoly,
+    InvalidInput,
+}
+
+/// Decoded Reed-Solomon payload and number of corrected symbol errors.
+pub struct RsDecodeResult {
+    pub payload: std.bytes.Bytes,
+    pub errors_corrected: u64,
+}
+
+/// Decoded Hamming(7,4) or SECDED(72,64) value and error status flags.
+@derive(Copy, Eq)
+pub struct HammingResult {
+    pub value: u64,
+    pub corrected: bool,
+    pub double_error: bool,
+}
+
+/// Encoded SECDED(72,64) word holding 64 data bits and 8 check bits (bits 0..6 Hamming, bit 7 overall parity).
+@derive(Copy, Eq)
+pub struct SecdedWord {
+    pub data: u64,
+    pub check: u8,
+}
+
+/// Decoded Viterbi payload along with final zero-state path metric and flipped bit count.
+pub struct ViterbiResult {
+    pub bytes: std.bytes.Bytes,
+    pub path_metric: u32,
+    pub bit_flips: u32,
+}
+
+/// Sync-word match offset in bits and Hamming distance from target word.
+@derive(Copy, Eq)
+pub struct SyncMatch {
+    pub bit_offset: u64,
+    pub distance: u32,
+}
+
+/// Precomputed GF(2^8) exponential and logarithm lookup tables.
+pub struct GfTables {
+    pub poly: u16,
+    pub exp: Vec<u8>,
+    pub log: Vec<u16>,
+}
+
+priv fn zero_u8_vec(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _i in 0u64..len {
+        out.push(0u8)
+    }
+    move out
+}
+
+priv fn zero_u16_vec(len: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for _i in 0u64..len {
+        out.push(0u16)
+    }
+    move out
+}
+
+priv fn fill_u32_vec(len: u64, val: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for _i in 0u64..len {
+        out.push(val)
+    }
+    move out
+}
+
+priv fn copy_u8_vec(src: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn bytes_from_u8_vec(src: Vec<u8>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push_byte(src[i])
+    }
+    move out
+}
+
+priv fn bytes_to_u8_vec(src: std.bytes.Bytes) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..src.len() {
+        out.push(src.byte(i))
+    }
+    move out
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn parity7(x: u8) -> u8 {
+    let v = x & 0x7fu8
+    let p = v ^ (v >> 4u8)
+    let p2 = p ^ (p >> 2u8)
+    (p2 ^ (p2 >> 1u8)) & 1u8
+}
+
+priv fn popcount64(x: u64) -> u32 {
+    let v = x
+    let c = 0u32
+    while v != 0u64 {
+        v = v & (v - 1u64)
+        c = c + 1u32
+    }
+    c
+}
+
+/// Validates a GF(2^8) primitive polynomial and constructs exp/log tables.
+pub fn gf_build_tables(poly: u16) -> Result<GfTables, FecError> {
+    if poly < 0x101u16 || poly > 0x1ffu16 || (poly & 1u16) == 0u16 {
+        return .Err(.InvalidPoly)
+    }
+    let exp = zero_u8_vec(510u64)
+    let log = zero_u16_vec(256u64)
+    let seen = zero_u8_vec(256u64)
+    let x = 1u16
+    for i in 0u64..255u64 {
+        if seen[x.to_u64()] != 0u8 {
+            return .Err(.InvalidPoly)
+        }
+        seen[x.to_u64()] = 1u8
+        let xb = (x & 0xffu16).to_u8()
+        exp[i] = xb
+        exp[i + 255u64] = xb
+        log[x.to_u64()] = i.to_u16()
+        x = x << 1u16
+        if (x & 0x100u16) != 0u16 {
+            x = x ^ poly
+        }
+    }
+    if x != 1u16 {
+        return .Err(.InvalidPoly)
+    }
+    .Ok(GfTables { poly: poly, exp: exp, log: log })
+}
+
+priv fn default_gf() -> GfTables {
+    match gf_build_tables(RS_PRIM_POLY) {
+        .Ok(t) => t,
+        .Err(_) => GfTables { poly: RS_PRIM_POLY, exp: zero_u8_vec(510u64), log: zero_u16_vec(256u64) },
+    }
+}
+
+/// Adds (XORs) two GF(2^8) elements.
+pub fn gf_add(a: u8, b: u8) -> u8 {
+    a ^ b
+}
+
+/// Multiplies two GF(2^8) elements using an explicit degree-8 reducing polynomial.
+pub fn gf_mul_with_poly(a: u8, b: u8, poly: u16) -> Result<u8, FecError> {
+    if poly < 0x101u16 || poly > 0x1ffu16 || (poly & 1u16) == 0u16 {
+        return .Err(.InvalidPoly)
+    }
+    let aa = a.to_u16()
+    let bb = b.to_u16()
+    let p = 0u16
+    for _i in 0u64..8u64 {
+        if (bb & 1u16) != 0u16 {
+            p = p ^ aa
+        }
+        let hi = aa & 0x80u16
+        aa = (aa << 1u16) & 0xffu16
+        if hi != 0u16 {
+            aa = aa ^ (poly & 0xffu16)
+        }
+        bb = bb >> 1u16
+    }
+    .Ok(p.to_u8())
+}
+
+priv fn gf_tbl_mul(t: GfTables, a: u8, b: u8) -> u8 {
+    if a == 0u8 || b == 0u8 {
+        return 0u8
+    }
+    let idx = t.log[a.to_u64()].to_u64() + t.log[b.to_u64()].to_u64()
+    t.exp[idx]
+}
+
+priv fn gf_tbl_div(t: GfTables, a: u8, b: u8) -> Result<u8, FecError> {
+    if b == 0u8 {
+        return .Err(.InvalidInput)
+    }
+    if a == 0u8 {
+        return .Ok(0u8)
+    }
+    let idx = t.log[a.to_u64()].to_u64() + 255u64 - t.log[b.to_u64()].to_u64()
+    .Ok(t.exp[idx])
+}
+
+/// Multiplies two GF(2^8) elements under primitive polynomial `0x11d`.
+pub fn gf_mul(a: u8, b: u8) -> u8 {
+    let t = default_gf()
+    gf_tbl_mul(t, a, b)
+}
+
+/// Divides two GF(2^8) elements under primitive polynomial `0x11d`.
+pub fn gf_div(a: u8, b: u8) -> Result<u8, FecError> {
+    let t = default_gf()
+    gf_tbl_div(t, a, b)
+}
+
+/// Returns the multiplicative inverse of a nonzero GF(2^8) element under `0x11d`.
+pub fn gf_inv(a: u8) -> Result<u8, FecError> {
+    if a == 0u8 {
+        return .Err(.InvalidInput)
+    }
+    let t = default_gf()
+    .Ok(t.exp[255u64 - t.log[a.to_u64()].to_u64()])
+}
+
+/// Raises a GF(2^8) element to an integer power under `0x11d`.
+pub fn gf_pow(a: u8, exp: u64) -> u8 {
+    if exp == 0u64 {
+        return 1u8
+    }
+    if a == 0u8 {
+        return 0u8
+    }
+    let t = default_gf()
+    let idx = (t.log[a.to_u64()].to_u64() * (exp % 255u64)) % 255u64
+    t.exp[idx]
+}
+
+/// Evaluates a GF(2^8) polynomial (coefficients high-to-low) at `x` under `0x11d`.
+pub fn gf_poly_eval(poly: Vec<u8>, x: u8) -> u8 {
+    let t = default_gf()
+    let acc = 0u8
+    for i in 0u64..poly.len() {
+        acc = gf_tbl_mul(t, acc, x) ^ poly[i]
+    }
+    acc
+}
+
+priv fn rs_generator_poly(t: GfTables) -> Vec<u8> {
+    let g: Vec<u8> = [1u8]
+    for i in 0u64..RS_PARITY {
+        let root = t.exp[(RS_FCR + i) % 255u64]
+        let next = zero_u8_vec(g.len() + 1u64)
+        for j in 0u64..g.len() {
+            next[j] = next[j] ^ g[j]
+            next[j + 1u64] = next[j + 1u64] ^ gf_tbl_mul(t, g[j], root)
+        }
+        g = next
+    }
+    move g
+}
+
+priv fn rs_compute_syndromes(t: GfTables, cw: Vec<u8>) -> Vec<u8> {
+    let synd = zero_u8_vec(RS_PARITY)
+    for j in 0u64..RS_PARITY {
+        let x = t.exp[(RS_FCR + j) % 255u64]
+        let acc = 0u8
+        for i in 0u64..cw.len() {
+            acc = gf_tbl_mul(t, acc, x) ^ cw[i]
+        }
+        synd[j] = acc
+    }
+    move synd
+}
+
+priv fn rs_has_nonzero(v: Vec<u8>) -> bool {
+    for i in 0u64..v.len() {
+        if v[i] != 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Encodes a 223-byte payload into a 255-byte Reed-Solomon RS(255,223) codeword.
+pub fn rs_encode(payload: std.bytes.Bytes) -> Result<std.bytes.Bytes, FecError> {
+    if payload.len() != RS_K {
+        return .Err(.InvalidLength)
+    }
+    let t = default_gf()
+    let gen = rs_generator_poly(t)
+    let rem = zero_u8_vec(RS_PARITY)
+    let out = std.bytes.Bytes.with_capacity(RS_N)
+    for i in 0u64..RS_K {
+        let data_byte = payload.byte(i)
+        out.push_byte(data_byte)
+        let factor = data_byte ^ rem[0u64]
+        for j in 0u64..(RS_PARITY - 1u64) {
+            rem[j] = rem[j + 1u64] ^ gf_tbl_mul(t, gen[j + 1u64], factor)
+        }
+        rem[RS_PARITY - 1u64] = gf_tbl_mul(t, gen[RS_PARITY], factor)
+    }
+    for j in 0u64..RS_PARITY {
+        out.push_byte(rem[j])
+    }
+    .Ok(out)
+}
+
+/// Decodes a 255-byte Reed-Solomon RS(255,223) codeword, correcting up to 16 arbitrary byte errors.
+pub fn rs_decode(codeword: std.bytes.Bytes) -> Result<RsDecodeResult, FecError> {
+    if codeword.len() != RS_N {
+        return .Err(.InvalidLength)
+    }
+    let t = default_gf()
+    let cw = bytes_to_u8_vec(codeword)
+    let synd = rs_compute_syndromes(t, cw)
+    if !rs_has_nonzero(synd) {
+        let payload = std.bytes.Bytes.with_capacity(RS_K)
+        for i in 0u64..RS_K {
+            payload.push_byte(cw[i])
+        }
+        return .Ok(RsDecodeResult { payload: payload, errors_corrected: 0u64 })
+    }
+
+    // Berlekamp-Massey for error locator polynomial Lambda(x) (low-to-high).
+    let c = zero_u8_vec(RS_PARITY + 1u64)
+    let b = zero_u8_vec(RS_PARITY + 1u64)
+    c[0u64] = 1u8
+    b[0u64] = 1u8
+    let l = 0u64
+    let m = 1u64
+    let b_scalar = 1u8
+    for n in 0u64..RS_PARITY {
+        let d = synd[n]
+        for i in 1u64..(l + 1u64) {
+            d = d ^ gf_tbl_mul(t, c[i], synd[n - i])
+        }
+        if d == 0u8 {
+            m = m + 1u64
+        } else {
+            let tmp = copy_u8_vec(c)
+            let coef = gf_tbl_div(t, d, b_scalar)?
+            for i in 0u64..(RS_PARITY + 1u64 - m) {
+                if b[i] != 0u8 {
+                    c[i + m] = c[i + m] ^ gf_tbl_mul(t, coef, b[i])
+                }
+            }
+            if 2u64 * l <= n {
+                l = n + 1u64 - l
+                b = tmp
+                b_scalar = d
+                m = 1u64
+            } else {
+                m = m + 1u64
+            }
+        }
+    }
+
+    if l == 0u64 || l > RS_MAX_ERRORS {
+        return .Err(.TooManyErrors)
+    }
+    let deg = 0u64
+    for i in 0u64..(RS_PARITY + 1u64) {
+        if c[i] != 0u8 {
+            deg = i
+        }
+    }
+    if deg != l {
+        return .Err(.TooManyErrors)
+    }
+
+    // Chien search for error positions.
+    let err_pos: Vec<u64> = []
+    let err_xinv: Vec<u8> = []
+    for pos in 0u64..RS_N {
+        let x_inv = if pos == 0u64 { 1u8 } else { t.exp[255u64 - pos] }
+        let acc = 0u8
+        let xp = 1u8
+        for i in 0u64..(l + 1u64) {
+            if c[i] != 0u8 {
+                acc = acc ^ gf_tbl_mul(t, c[i], xp)
+            }
+            xp = gf_tbl_mul(t, xp, x_inv)
+        }
+        if acc == 0u8 {
+            err_pos.push(pos)
+            err_xinv.push(x_inv)
+        }
+    }
+    if err_pos.len() != l {
+        return .Err(.TooManyErrors)
+    }
+
+    // Error evaluator polynomial Omega(x) = S(x) * Lambda(x) mod x^(2t).
+    let omega = zero_u8_vec(RS_PARITY)
+    for i in 0u64..RS_PARITY {
+        let lim = if l < i { l } else { i }
+        let sum = 0u8
+        for j in 0u64..(lim + 1u64) {
+            sum = sum ^ gf_tbl_mul(t, c[j], synd[i - j])
+        }
+        omega[i] = sum
+    }
+
+    // Forney's algorithm (with RS_FCR == 1, X_k^(1 - fcr) == 1).
+    for k in 0u64..err_pos.len() {
+        let x_inv = err_xinv[k]
+        let omega_val = 0u8
+        let xp = 1u8
+        for i in 0u64..RS_PARITY {
+            if omega[i] != 0u8 {
+                omega_val = omega_val ^ gf_tbl_mul(t, omega[i], xp)
+            }
+            xp = gf_tbl_mul(t, xp, x_inv)
+        }
+        let deriv_val = 0u8
+        let xp2 = 1u8
+        let idx = 1u64
+        while idx <= l {
+            if c[idx] != 0u8 {
+                deriv_val = deriv_val ^ gf_tbl_mul(t, c[idx], xp2)
+            }
+            xp2 = gf_tbl_mul(t, xp2, gf_tbl_mul(t, x_inv, x_inv))
+            idx = idx + 2u64
+        }
+        if deriv_val == 0u8 {
+            return .Err(.TooManyErrors)
+        }
+        let mag = gf_tbl_div(t, omega_val, deriv_val)?
+        let byte_idx = (RS_N - 1u64) - err_pos[k]
+        cw[byte_idx] = cw[byte_idx] ^ mag
+    }
+
+    // Verify all syndromes vanish after correction.
+    let verify_synd = rs_compute_syndromes(t, cw)
+    if rs_has_nonzero(verify_synd) {
+        return .Err(.TooManyErrors)
+    }
+
+    let payload = std.bytes.Bytes.with_capacity(RS_K)
+    for i in 0u64..RS_K {
+        payload.push_byte(cw[i])
+    }
+    .Ok(RsDecodeResult { payload: payload, errors_corrected: err_pos.len() })
+}
+
+/// Encodes a 4-bit nibble into a 7-bit Hamming(7,4) codeword stored in bits 0..6.
+pub fn hamming74_encode(nibble: u8) -> u8 {
+    let d0 = nibble & 1u8
+    let d1 = (nibble >> 1u8) & 1u8
+    let d2 = (nibble >> 2u8) & 1u8
+    let d3 = (nibble >> 3u8) & 1u8
+    let p1 = d0 ^ d1 ^ d3
+    let p2 = d0 ^ d2 ^ d3
+    let p4 = d1 ^ d2 ^ d3
+    p1 | (p2 << 1u8) | (d0 << 2u8) | (p4 << 3u8) | (d1 << 4u8) | (d2 << 5u8) | (d3 << 6u8)
+}
+
+/// Decodes a 7-bit Hamming(7,4) codeword, correcting any single-bit flip in bits 0..6.
+pub fn hamming74_decode(codeword: u8) -> HammingResult {
+    let cw = codeword & 0x7fu8
+    let b1 = cw & 1u8
+    let b2 = (cw >> 1u8) & 1u8
+    let b3 = (cw >> 2u8) & 1u8
+    let b4 = (cw >> 3u8) & 1u8
+    let b5 = (cw >> 4u8) & 1u8
+    let b6 = (cw >> 5u8) & 1u8
+    let b7 = (cw >> 6u8) & 1u8
+    let s1 = b1 ^ b3 ^ b5 ^ b7
+    let s2 = b2 ^ b3 ^ b6 ^ b7
+    let s4 = b4 ^ b5 ^ b6 ^ b7
+    let synd = s1 | (s2 << 1u8) | (s4 << 2u8)
+    let corrected = false
+    if synd != 0u8 {
+        cw = cw ^ (1u8 << (synd - 1u8))
+        corrected = true
+    }
+    let d0 = (cw >> 2u8) & 1u8
+    let d1 = (cw >> 4u8) & 1u8
+    let d2 = (cw >> 5u8) & 1u8
+    let d3 = (cw >> 6u8) & 1u8
+    let val = (d0 | (d1 << 1u8) | (d2 << 2u8) | (d3 << 3u8)).to_u64()
+    HammingResult { value: val, corrected: corrected, double_error: false }
+}
+
+priv fn secded_data_positions() -> Vec<u64> {
+    let pos: Vec<u64> = []
+    for p in 1u64..72u64 {
+        if (p & (p - 1u64)) != 0u64 {
+            pos.push(p)
+        }
+    }
+    move pos
+}
+
+/// Encodes a 64-bit word into an extended Hamming SECDED(72,64) codeword.
+pub fn secded_encode(data: u64) -> SecdedWord {
+    let pos = secded_data_positions()
+    let synd = 0u8
+    let parity = 0u8
+    for i in 0u64..64u64 {
+        let bit = ((data >> i.to_u32()) & 1u64).to_u8()
+        if bit != 0u8 {
+            synd = synd ^ pos[i].to_u8()
+            parity = parity ^ 1u8
+        }
+    }
+    let check_bits = synd & 0x7fu8
+    for j in 0u64..7u64 {
+        parity = parity ^ ((check_bits >> j.to_u8()) & 1u8)
+    }
+    SecdedWord { data: data, check: check_bits | (parity << 7u8) }
+}
+
+/// Decodes a SECDED(72,64) codeword, correcting any 1-bit error and rejecting any 2-bit error.
+pub fn secded_decode(word: SecdedWord) -> Result<HammingResult, FecError> {
+    let pos = secded_data_positions()
+    let synd = 0u8
+    let parity = 0u8
+    for i in 0u64..64u64 {
+        let bit = ((word.data >> i.to_u32()) & 1u64).to_u8()
+        if bit != 0u8 {
+            synd = synd ^ pos[i].to_u8()
+            parity = parity ^ 1u8
+        }
+    }
+    for j in 0u64..7u64 {
+        let pbit = (word.check >> j.to_u8()) & 1u8
+        if pbit != 0u8 {
+            synd = synd ^ (1u8 << j.to_u8())
+            parity = parity ^ 1u8
+        }
+    }
+    let overall_bit = (word.check >> 7u8) & 1u8
+    parity = parity ^ overall_bit
+
+    if synd == 0u8 && parity == 0u8 {
+        return .Ok(HammingResult { value: word.data, corrected: false, double_error: false })
+    }
+    if synd == 0u8 && parity == 1u8 {
+        return .Ok(HammingResult { value: word.data, corrected: true, double_error: false })
+    }
+    if synd != 0u8 && parity == 0u8 {
+        return .Err(.DoubleBitError)
+    }
+    // synd != 0 && parity == 1: single-bit error in positions 1..71.
+    let err_pos = synd.to_u64()
+    if err_pos >= 72u64 {
+        return .Err(.DoubleBitError)
+    }
+    if (err_pos & (err_pos - 1u64)) == 0u64 {
+        return .Ok(HammingResult { value: word.data, corrected: true, double_error: false })
+    }
+    let out_data = word.data
+    for i in 0u64..64u64 {
+        if pos[i] == err_pos {
+            out_data = out_data ^ (1u64 << i.to_u32())
+            return .Ok(HammingResult { value: out_data, corrected: true, double_error: false })
+        }
+    }
+    .Err(.DoubleBitError)
+}
+
+/// Encodes bytes using a rate-1/2 K=7 zero-terminated convolutional code (0o171, 0o133).
+pub fn conv_encode(data: std.bytes.Bytes) -> std.bytes.Bytes {
+    if data.len() == 0u64 {
+        return std.bytes.Bytes.new()
+    }
+    let total_steps = data.len() * 8u64 + CONV_FLUSH_BITS
+    let total_bits = total_steps * 2u64
+    let out_len = (total_bits + 7u64) / 8u64
+    let out = zero_u8_vec(out_len)
+    let state = 0u8
+    let out_bit_idx = 0u64
+    for step in 0u64..total_steps {
+        let in_bit = if step < data.len() * 8u64 {
+            let b = data.byte(step / 8u64)
+            let shift = (7u64 - (step % 8u64)).to_u8()
+            (b >> shift) & 1u8
+        } else {
+            0u8
+        }
+        let reg = ((in_bit << 6u8) | state) & 0x7fu8
+        let c1 = parity7(reg & CONV_G1)
+        let c2 = parity7(reg & CONV_G2)
+        if c1 != 0u8 {
+            let shift1 = (7u64 - (out_bit_idx % 8u64)).to_u8()
+            out[out_bit_idx / 8u64] = out[out_bit_idx / 8u64] | (1u8 << shift1)
+        }
+        out_bit_idx = out_bit_idx + 1u64
+        if c2 != 0u8 {
+            let shift2 = (7u64 - (out_bit_idx % 8u64)).to_u8()
+            out[out_bit_idx / 8u64] = out[out_bit_idx / 8u64] | (1u8 << shift2)
+        }
+        out_bit_idx = out_bit_idx + 1u64
+        state = (reg >> 1u8) & 0x3fu8
+    }
+    bytes_from_u8_vec(out)
+}
+
+/// Decodes a rate-1/2 K=7 zero-terminated convolutional stream using hard-decision Viterbi.
+pub fn viterbi_decode(encoded: std.bytes.Bytes, expected_bytes: u64) -> Result<ViterbiResult, FecError> {
+    if expected_bytes == 0u64 {
+        if encoded.len() != 0u64 {
+            return .Err(.InvalidLength)
+        }
+        return .Ok(ViterbiResult { bytes: std.bytes.Bytes.new(), path_metric: 0u32, bit_flips: 0u32 })
+    }
+    let total_steps = expected_bytes * 8u64 + CONV_FLUSH_BITS
+    let expected_len = (total_steps * 2u64 + 7u64) / 8u64
+    if encoded.len() != expected_len {
+        return .Err(.InvalidLength)
+    }
+    let pm = fill_u32_vec(CONV_STATES, VITERBI_INF)
+    pm[0u64] = 0u32
+    let prev_tbl = zero_u8_vec(total_steps * CONV_STATES)
+    let bit_tbl = zero_u8_vec(total_steps * CONV_STATES)
+
+    for step in 0u64..total_steps {
+        let bi0 = step * 2u64
+        let bi1 = bi0 + 1u64
+        let r1 = (encoded.byte(bi0 / 8u64) >> (7u64 - (bi0 % 8u64)).to_u8()) & 1u8
+        let r2 = (encoded.byte(bi1 / 8u64) >> (7u64 - (bi1 % 8u64)).to_u8()) & 1u8
+        let next_pm = fill_u32_vec(CONV_STATES, VITERBI_INF)
+        let row = step * CONV_STATES
+        for s in 0u64..CONV_STATES {
+            let cur = pm[s]
+            if cur >= VITERBI_INF {
+                continue
+            }
+            let sb = s.to_u8()
+            for in_bit in 0u8..2u8 {
+                let reg = ((in_bit << 6u8) | sb) & 0x7fu8
+                let ns = (reg >> 1u8).to_u64()
+                let e1 = parity7(reg & CONV_G1)
+                let e2 = parity7(reg & CONV_G2)
+                let bm = ((e1 ^ r1) + (e2 ^ r2)).to_u32()
+                let cand = cur + bm
+                if cand < next_pm[ns] {
+                    next_pm[ns] = cand
+                    prev_tbl[row + ns] = sb
+                    bit_tbl[row + ns] = in_bit
+                }
+            }
+        }
+        pm = next_pm
+    }
+
+    let final_metric = pm[0u64]
+    let decoded_bits = zero_u8_vec(total_steps)
+    let state = 0u64
+    let step_idx = total_steps
+    while step_idx > 0u64 {
+        step_idx = step_idx - 1u64
+        let row = step_idx * CONV_STATES
+        decoded_bits[step_idx] = bit_tbl[row + state]
+        state = prev_tbl[row + state].to_u64()
+    }
+
+    let out = std.bytes.Bytes.with_capacity(expected_bytes)
+    for bidx in 0u64..expected_bytes {
+        let val = 0u8
+        for k in 0u64..8u64 {
+            val = (val << 1u8) | decoded_bits[bidx * 8u64 + k]
+        }
+        out.push_byte(val)
+    }
+    .Ok(ViterbiResult { bytes: out, path_metric: final_metric, bit_flips: final_metric })
+}
+
+/// Computes CRC-16-CCITT (polynomial 0x1021, initial value 0xFFFF, non-reflected).
+pub fn crc16_ccitt(data: std.bytes.Bytes) -> u16 {
+    let crc = CRC16_INIT
+    for i in 0u64..data.len() {
+        crc = crc ^ (data.byte(i).to_u16() << 8u16)
+        for _b in 0u64..8u64 {
+            if (crc & 0x8000u16) != 0u16 {
+                crc = (crc << 1u16) ^ CRC16_POLY
+            } else {
+                crc = crc << 1u16
+            }
+        }
+    }
+    crc
+}
+
+/// Verifies that `data` matches an expected CRC-16-CCITT checksum.
+pub fn crc16_ccitt_verify(data: std.bytes.Bytes, expected: u16) -> bool {
+    crc16_ccitt(data) == expected
+}
+
+/// Applies the self-inverse CCSDS 8-bit additive LFSR scrambler with a nonzero seed.
+pub fn lfsr_scramble(data: std.bytes.Bytes, seed: u8) -> Result<std.bytes.Bytes, FecError> {
+    if seed == 0u8 {
+        return .Err(.InvalidInput)
+    }
+    let s = seed
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    for i in 0u64..data.len() {
+        let mask = 0u8
+        for _b in 0u64..8u64 {
+            let out_bit = s & 1u8
+            let fb = ((s & 1u8) ^ ((s >> 3u8) & 1u8) ^ ((s >> 5u8) & 1u8) ^ ((s >> 7u8) & 1u8)) & 1u8
+            s = (s >> 1u8) | (fb << 7u8)
+            mask = (mask << 1u8) | out_bit
+        }
+        out.push_byte(data.byte(i) ^ mask)
+    }
+    .Ok(out)
+}
+
+/// Applies the self-inverse CCSDS additive LFSR scrambler using the standard 0xFF seed.
+pub fn lfsr_scramble_ccsds(data: std.bytes.Bytes) -> std.bytes.Bytes {
+    match lfsr_scramble(data, CCSDS_LFSR_SEED) {
+        .Ok(b) => b,
+        .Err(_) => std.bytes.Bytes.new(),
+    }
+}
+
+/// Scans a byte stream at every bit offset for sync-word matches within `max_distance` Hamming distance.
+pub fn sync_correlate(
+    stream: std.bytes.Bytes,
+    sync_word: u64,
+    sync_bits: u32,
+    max_distance: u32,
+) -> Result<Vec<SyncMatch>, FecError> {
+    if sync_bits == 0u32 || sync_bits > 64u32 {
+        return .Err(.InvalidInput)
+    }
+    let total_bits = stream.len() * 8u64
+    let width = sync_bits.to_u64()
+    let matches: Vec<SyncMatch> = []
+    if total_bits < width {
+        return .Ok(matches)
+    }
+    let mask = if sync_bits == 64u32 {
+        0xffffffffffffffffu64
+    } else {
+        (1u64 << sync_bits) - 1u64
+    }
+    let target = sync_word & mask
+    let limit = total_bits - width
+    let win = 0u64
+    for i in 0u64..width {
+        let bit = ((stream.byte(i / 8u64) >> (7u64 - (i % 8u64)).to_u8()) & 1u8).to_u64()
+        win = ((win << 1u32) | bit) & mask
+    }
+    for offset in 0u64..(limit + 1u64) {
+        let dist = popcount64((win ^ target) & mask)
+        if dist <= max_distance {
+            matches.push(SyncMatch { bit_offset: offset, distance: dist })
+        }
+        if offset < limit {
+            let next_pos = offset + width
+            let next_bit = ((stream.byte(next_pos / 8u64) >> (7u64 - (next_pos % 8u64)).to_u8()) & 1u8).to_u64()
+            win = ((win << 1u32) | next_bit) & mask
+        }
+    }
+    .Ok(matches)
+}
+
+/// Returns the lowest-distance (earliest on tie) sync-word match within `max_distance`.
+pub fn sync_find_best(
+    stream: std.bytes.Bytes,
+    sync_word: u64,
+    sync_bits: u32,
+    max_distance: u32,
+) -> Result<Option<SyncMatch>, FecError> {
+    let all = sync_correlate(stream, sync_word, sync_bits, max_distance)?
+    if all.len() == 0u64 {
+        return .Ok(.None)
+    }
+    let best = all[0u64]
+    for i in 1u64..all.len() {
+        if all[i].distance < best.distance {
+            best = all[i]
+        }
+    }
+    .Ok(.Some(best))
+}
+
+/// Returns a deterministic canonical JSON snapshot describing codec parameters.
+pub fn snapshot_json() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"codec\":\"bm_fec_codec\",\"version\":\"0.1.0\",\"gf_poly\":")
+    out.push_u64(RS_PRIM_POLY.to_u64())
+    out.push_str(",\"rs_n\":")
+    out.push_u64(RS_N)
+    out.push_str(",\"rs_k\":")
+    out.push_u64(RS_K)
+    out.push_str(",\"rs_parity\":")
+    out.push_u64(RS_PARITY)
+    out.push_str(",\"rs_max_errors\":")
+    out.push_u64(RS_MAX_ERRORS)
+    out.push_str(",\"rs_fcr\":")
+    out.push_u64(RS_FCR)
+    out.push_str(",\"hamming_n\":7,\"hamming_k\":4,\"secded_n\":72,\"secded_k\":64,\"conv_k\":7,\"conv_g1\":")
+    out.push_u64(CONV_G1.to_u64())
+    out.push_str(",\"conv_g2\":")
+    out.push_u64(CONV_G2.to_u64())
+    out.push_str(",\"crc16_poly\":")
+    out.push_u64(CRC16_POLY.to_u64())
+    out.push_str(",\"crc16_init\":")
+    out.push_u64(CRC16_INIT.to_u64())
+    out.push_str(",\"lfsr_seed\":")
+    out.push_u64(CCSDS_LFSR_SEED.to_u64())
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}

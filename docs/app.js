@@ -1085,6 +1085,48 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.76 ms Metal",
     code: `// web_compiler_graph — zero-import PEG + Graph + Cron + Schema
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "rf_bus",
+    cmdId: 47,
+    name: "RF & Bus Studio",
+    tag: "RF / FEC / BLE / CAN-FD",
+    primitive: "bm_rf_dsp + bm_fec_codec + bm_ble_gatt + bm_can_bus",
+    gpuMs: "0.76 ms",
+    wgslLines: "Welch PSD + RS/Viterbi FEC + BLE GATT + CAN-FD DBC",
+    href: "./web_rf_bus/",
+    tagline: "Complex IQ Welch PSD/NCO/FIR DSP, RS(255,223)/SECDED/Viterbi FEC, framing-only BLE 5.x GATT (no radio/crypto) & CAN-FD/DBC/ISO-TP.",
+    guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.76 ms Metal",
+    code: `// web_rf_bus — zero-import RF + FEC + BLE + CAN-FD
+set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "vision_doc",
+    cmdId: 48,
+    name: "Vision & Doc Studio",
+    tag: "CV / QR / PDF / COLOR",
+    primitive: "bm_image_cv + bm_qr_barcode + bm_pdf_mini + bm_color_profile",
+    gpuMs: "0.82 ms",
+    wgslLines: "Canny/Otsu CV + ISO QR/1D + %PDF-1.4 Xref + OKLCH/HDR",
+    href: "./web_vision_doc/",
+    tagline: "Canny/Otsu/FAST computer vision, ISO 18004 QR + EAN-13/Code-128 barcodes, %PDF-1.4 xref verifier & P3/Rec.2020 OKLCH/HDR/WCAG color science.",
+    guarantees: "caps: [] · 0 WASM imports · 10 exports · 0.82 ms Metal",
+    code: `// web_vision_doc — zero-import CV + QR + PDF + Color
+set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "sci_compute",
+    cmdId: 49,
+    name: "Sci Compute Studio",
+    tag: "STATS / LINALG / OPT / ODE",
+    primitive: "bm_stats_prob + bm_linalg_dense + bm_opt_solver + bm_ode_sim",
+    gpuMs: "0.89 ms",
+    wgslLines: "Stats/OLS + LU/Cholesky/SVD + BFGS/LP + Lorenz/Verlet ODE",
+    href: "./web_sci_compute/",
+    tagline: "Statistical inference & bootstrap CIs, dense LU/Cholesky/QR/Eig/SVD, BFGS/Nelder-Mead/2-phase Simplex LP & RK45/Velocity-Verlet/stiff ODEs.",
+    guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.89 ms Metal",
+    code: `// web_sci_compute — zero-import Stats + LinAlg + Opt + ODE
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
