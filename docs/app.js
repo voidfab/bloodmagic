@@ -1288,6 +1288,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.79 ms Metal",
     code: `// web_sigint_sdr — zero-import SDR I/Q + Costas + ADS-B/AIS (framing-only) + RF Link
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "flight_control",
+    cmdId: 61,
+    name: "Flight Control Studio",
+    tag: "AHRS-EKF / DARE-LQG / MAVLINK v2 / DUBINS",
+    primitive: "bm_ekf_fusion + bm_lqr_dare + bm_mavlink_wire + bm_motion_traj",
+    gpuMs: "0.75 ms",
+    wgslLines: "Mahony AHRS + 9-State Joseph EKF + SDA DARE/LQG + Redacted MAVLink v2 + Dubins/S-Curve",
+    href: "./web_flight_control/",
+    tagline: "250+ Primitives Milestone — Robotics & flight control: 9-DoF AHRS + Joseph-form EKF w/ Mahalanobis GPS spoof gate, DARE/LQR/LQG optimal stabilization, redacted MAVLink v2 framing (framing-only) & 6-word Dubins + S-curve tracking.",
+    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.75 ms Metal",
+    code: `// web_flight_control — zero-import EKF + DARE/LQG + MAVLink v2 (framing-only) + Dubins
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
