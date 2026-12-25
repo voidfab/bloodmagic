@@ -1302,6 +1302,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.75 ms Metal",
     code: `// web_flight_control — zero-import EKF + DARE/LQG + MAVLink v2 (framing-only) + Dubins
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "crypto_wire",
+    cmdId: 62,
+    name: "Crypto Wire Studio",
+    tag: "DER-X509 / CDE-COSE / AEAD-HKDF / SSHSIG",
+    primitive: "bm_asn1_x509 + bm_cbor_cose + bm_aead_hkdf + bm_ssh_wire",
+    gpuMs: "0.76 ms",
+    wgslLines: "Strict DER/X.509v3 + RFC 8949 CDE/COSE + RFC 8439 ChaCha20-Poly1305/HKDF + OpenSSH SSHSIG",
+    href: "./web_crypto_wire/",
+    tagline: "Cryptographic wire framing & RFC-verified primitives: strict ASN.1 DER/X.509v3 (framing-only, redacted), RFC 8949 CDE CBOR/COSE, RFC 8439 ChaCha20-Poly1305 + HKDF-SHA256 & OpenSSH SSHSIG/cert-v01.",
+    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.76 ms Metal",
+    code: `// web_crypto_wire — zero-import DER/X.509 + CBOR/COSE + ChaCha20-Poly1305/HKDF + SSHSIG
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
