@@ -1,0 +1,2111 @@
+// SPDX-License-Identifier: MIT
+namespace bm_seq_align
+
+/// Maximum supported length of a single biological sequence (16 KiB).
+pub const MAX_SEQ_LEN: u64 = 16384u64
+/// Maximum supported number of FASTA or FASTQ records in a single document.
+pub const MAX_RECORDS: u64 = 4096u64
+/// Maximum supported byte size of a FASTA or FASTQ input document (8 MiB).
+pub const MAX_INPUT_BYTES: u64 = 8388608u64
+/// Maximum supported DP table cells `(query.len() + 1) * (target.len() + 1)`.
+pub const MAX_DP_CELLS: u64 = 4194304u64
+/// Maximum supported k-mer length for `count_kmers`.
+pub const MAX_KMER_K: u64 = 32u64
+/// Checkpoint interval for FM-Index `Occ` rank tables.
+pub const FM_OCC_INTERVAL: u64 = 16u64
+/// Printable sentinel character appended during BWT and FM-Index construction.
+pub const BWT_SENTINEL: u8 = 36u8
+/// Canonical schema identifier emitted by `snapshot_json`.
+pub const SNAPSHOT_SCHEMA: str = "bm.seq.align.v1"
+
+priv const NEG_INF: i32 = -1000000000i32
+priv const NEG_INF_HALF: i32 = -500000000i32
+priv const STATE_STOP: u8 = 0u8
+priv const STATE_M: u8 = 1u8
+priv const STATE_IX: u8 = 2u8
+priv const STATE_IY: u8 = 3u8
+priv const NO_ALPHA: u64 = 0xffffffffffffffffu64
+
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_TAB: u8 = 9u8
+priv const B_BANG: u8 = 33u8
+priv const B_PLUS: u8 = 43u8
+priv const B_DASH: u8 = 45u8
+priv const B_GT: u8 = 62u8
+priv const B_AT: u8 = 64u8
+priv const B_TILDE: u8 = 126u8
+
+priv const FNV32_OFFSET: u64 = 2166136261u64
+priv const FNV32_PRIME: u64 = 16777619u64
+priv const U32_MASK: u64 = 0xffffffffu64
+
+/// Typed error codes returned by sequence parsing, validation, alignment, BWT, and FM-Index APIs.
+@derive(Copy, Eq, Show)
+pub enum SeqError {
+    /// Input document or required sequence was empty.
+    EmptyInput,
+    /// Input document exceeded `MAX_INPUT_BYTES`.
+    InputTooLarge,
+    /// Single sequence exceeded `MAX_SEQ_LEN`.
+    SeqTooLong,
+    /// Number of records exceeded `MAX_RECORDS`.
+    TooManyRecords,
+    /// Sequence contained a byte outside the allowed alphabet or a reserved sentinel.
+    InvalidAlphabet,
+    /// FASTA document syntax was malformed.
+    MalformedFasta,
+    /// FASTQ document syntax was malformed or truncated.
+    MalformedFastq,
+    /// FASTQ quality string length did not match sequence length.
+    QualityLengthMismatch,
+    /// FASTQ quality string contained a byte outside Phred+33 ASCII `[33..=126]`.
+    InvalidQualityChar,
+    /// Alignment scoring scheme violated affine penalty constraints.
+    InvalidScoreScheme,
+    /// Function argument was out of valid bounds.
+    InvalidParam,
+    /// Alignment DP matrix `(n + 1) * (m + 1)` exceeded `MAX_DP_CELLS`.
+    DpLimitExceeded,
+    /// Input BWT string was empty, missing/duplicating sentinel, or not a valid single LF-cycle.
+    InvalidBwt,
+}
+
+/// Returns a stable lowercase identifier for `err`.
+pub fn SeqError.as_str(err: SeqError) -> str {
+    match err {
+        .EmptyInput => "empty_input",
+        .InputTooLarge => "input_too_large",
+        .SeqTooLong => "seq_too_long",
+        .TooManyRecords => "too_many_records",
+        .InvalidAlphabet => "invalid_alphabet",
+        .MalformedFasta => "malformed_fasta",
+        .MalformedFastq => "malformed_fastq",
+        .QualityLengthMismatch => "quality_length_mismatch",
+        .InvalidQualityChar => "invalid_quality_char",
+        .InvalidScoreScheme => "invalid_score_scheme",
+        .InvalidParam => "invalid_param",
+        .DpLimitExceeded => "dp_limit_exceeded",
+        .InvalidBwt => "invalid_bwt",
+    }
+}
+
+/// Biological sequence alphabet selector.
+@derive(Copy, Eq, Show)
+pub enum Alphabet {
+    /// DNA alphabet (`A, C, G, T, N`, case-insensitive).
+    Dna,
+    /// RNA alphabet (`A, C, G, U, N`, case-insensitive).
+    Rna,
+    /// Standard 20-amino-acid protein alphabet (`ARNDCQEGHILKMFPSTWYV`, case-insensitive).
+    Protein,
+}
+
+/// Returns a stable lowercase name for `alpha`.
+pub fn Alphabet.as_str(alpha: Alphabet) -> str {
+    match alpha {
+        .Dna => "dna",
+        .Rna => "rna",
+        .Protein => "protein",
+    }
+}
+
+/// Substitution scoring matrix kind used by `ScoreScheme`.
+@derive(Copy, Eq, Show)
+pub enum ScoreMatrixKind {
+    /// Configurable match/mismatch scoring (typical for DNA/RNA).
+    Simple,
+    /// Embedded authentic NCBI BLOSUM62 20x20 amino-acid substitution matrix.
+    Blosum62,
+}
+
+/// Returns a stable lowercase name for `kind`.
+pub fn ScoreMatrixKind.as_str(kind: ScoreMatrixKind) -> str {
+    match kind {
+        .Simple => "simple",
+        .Blosum62 => "blosum62",
+    }
+}
+
+/// Pairwise alignment mode.
+@derive(Copy, Eq, Show)
+pub enum AlignMode {
+    /// Needleman-Wunsch end-to-end global alignment with Gotoh affine gaps.
+    Global,
+    /// Smith-Waterman optimal local alignment with Gotoh affine gaps.
+    Local,
+}
+
+/// Returns a stable lowercase name for `mode`.
+pub fn AlignMode.as_str(mode: AlignMode) -> str {
+    match mode {
+        .Global => "global",
+        .Local => "local",
+    }
+}
+
+/// Affine gap alignment scoring scheme where a gap of length `k >= 1` costs `gap_open + (k - 1) * gap_extend`.
+@derive(Copy, Eq)
+pub struct ScoreScheme {
+    /// Substitution matrix selector (`Simple` or `Blosum62`).
+    pub matrix_kind: ScoreMatrixKind,
+    /// Score awarded for an exact match under `Simple` matrix mode.
+    pub match_score: i32,
+    /// Score awarded for a mismatch under `Simple` matrix mode.
+    pub mismatch_score: i32,
+    /// Penalty for opening the first character of a gap (`<= 0`).
+    pub gap_open: i32,
+    /// Penalty for each additional character extending an open gap (`< 0`).
+    pub gap_extend: i32,
+}
+
+/// K-mer frequency entry returned by `count_kmers`.
+pub struct KmerCount {
+    /// Uppercase k-mer sequence string.
+    pub kmer: str,
+    /// Exact number of occurrences of `kmer` in the source sequence.
+    pub count: u64,
+}
+
+/// Parsed FASTA sequence record.
+pub struct FastaRecord {
+    /// Primary record identifier (first whitespace-delimited token after `>`).
+    pub id: str,
+    /// Optional trailing description text after `id`.
+    pub description: str,
+    /// Concatenated sequence payload.
+    pub sequence: str,
+}
+
+/// Parsed FASTQ Phred+33 sequence record with per-read quality statistics.
+pub struct FastqRecord {
+    /// Primary read identifier (first whitespace-delimited token after `@`).
+    pub id: str,
+    /// Optional trailing description text after `id`.
+    pub description: str,
+    /// Read sequence payload.
+    pub sequence: str,
+    /// Raw Phred+33 ASCII quality string matching `sequence.len()`.
+    pub quality: str,
+    /// Mean Phred quality score across all bases in this read.
+    pub mean_phred: f64,
+    /// Percentage (`0.0..=100.0`) of bases with Phred quality `>= 30`.
+    pub q30_percent: f64,
+}
+
+/// Aggregate quality summary over a slice of `FastqRecord` entries.
+@derive(Copy)
+pub struct FastqSummary {
+    /// Total number of FASTQ records summarized.
+    pub record_count: u64,
+    /// Total number of bases across all records.
+    pub total_bases: u64,
+    /// Base-weighted mean Phred score across all records.
+    pub mean_phred: f64,
+    /// Base-weighted percentage (`0.0..=100.0`) of bases with Phred `>= 30`.
+    pub q30_percent: f64,
+}
+
+/// Complete pairwise alignment result including aligned strings, coordinates, stats, and SAM CIGAR strings.
+pub struct AlignResult {
+    /// Alignment mode (`Global` or `Local`).
+    pub mode: AlignMode,
+    /// Optimal affine alignment score.
+    pub score: i32,
+    /// Gapped query alignment string (gaps encoded as `'-'`).
+    pub aligned_query: str,
+    /// Gapped target alignment string (gaps encoded as `'-'`).
+    pub aligned_target: str,
+    /// Standard SAM CIGAR string using `M`, `I`, `D`.
+    pub cigar: str,
+    /// Extended SAM CIGAR string using `=`, `X`, `I`, `D`.
+    pub cigar_extended: str,
+    /// 0-based inclusive start coordinate in `query`.
+    pub query_start: u64,
+    /// 0-based exclusive end coordinate in `query`.
+    pub query_end: u64,
+    /// 0-based inclusive start coordinate in `target`.
+    pub target_start: u64,
+    /// 0-based exclusive end coordinate in `target`.
+    pub target_end: u64,
+    /// Number of exact aligned matches.
+    pub matches: u64,
+    /// Number of aligned non-gap mismatches.
+    pub mismatches: u64,
+    /// Total number of gap characters (`I` + `D`).
+    pub gaps: u64,
+    /// Total number of distinct contiguous gap runs.
+    pub gap_opens: u64,
+    /// Alignment identity fraction (`matches / aligned_len`, `0.0` when empty).
+    pub identity: f64,
+}
+
+/// Compressed FM-Index built over a text's suffix array and Burrows-Wheeler Transform.
+pub struct FmIndex {
+    /// Original un-terminated text length.
+    pub text_len: u64,
+    /// Burrows-Wheeler Transform string of length `text_len + 1` including sentinel `'$'`.
+    pub bwt: str,
+    /// Full suffix array of length `text_len + 1`.
+    pub sa: Vec<u64>,
+    /// Cumulative frequency table `C[rank]` of length 256 in sentinel-first symbol order.
+    pub c_table: Vec<u64>,
+    /// Stride between consecutive `Occ` checkpoints.
+    pub occ_stride: u64,
+    /// Distinct symbols present in `bwt` ordered by sentinel-first rank.
+    pub alphabet: Vec<u8>,
+    /// Map from sentinel-first symbol rank (`0..256`) to dense index in `alphabet` (or `NO_ALPHA`).
+    pub rank_to_alpha: Vec<u64>,
+    /// Flattened `Occ` checkpoints of shape `(num_checkpoints) * alphabet.len()`.
+    pub occ_checkpoints: Vec<u64>,
+}
+
+// ===========================================================================
+// Low-Level Byte, String, Hash & JSON Formatting Helpers
+// ===========================================================================
+
+priv fn to_upper_ascii(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 {
+        b - 32u8
+    } else {
+        b
+    }
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    let hi = if end <= s.len() { end } else { s.len() }
+    let lo = if start <= hi { start } else { hi }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    let i = lo
+    while i < hi {
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn push_i32(mut out: std.bytes.Bytes, v: i32) {
+    if v < 0i32 {
+        out.push_byte(B_DASH)
+        let mag = (-v.to_i64()).to_u64()
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn fnv32_mix_u64(h: u64, v: u64) -> u64 {
+    let cur = h
+    for i in 0u64..8u64 {
+        let b = (v >> (i * 8u64)) & 0xffu64
+        cur = ((cur ^ b) * FNV32_PRIME) & U32_MASK
+    }
+    cur
+}
+
+priv fn fnv32_mix_i32(h: u64, v: i32) -> u64 {
+    let bits = v.to_i64().to_u64() & U32_MASK
+    fnv32_mix_u64(h, bits)
+}
+
+priv fn fnv32_mix_str(h: u64, s: str) -> u64 {
+    let cur = h
+    for i in 0u64..s.len() {
+        cur = ((cur ^ s.byte(i).to_u64()) * FNV32_PRIME) & U32_MASK
+    }
+    ((cur ^ 0xffu64) * FNV32_PRIME) & U32_MASK
+}
+
+priv fn hex_digit_lower(nib: u8) -> u8 {
+    if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+}
+
+priv fn push_u32_hex(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("0x")
+    let masked = v & U32_MASK
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 4u64
+        let nib = ((masked >> shift) & 15u64).to_u8()
+        out.push_byte(hex_digit_lower(nib))
+    }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn kmer_cmp(s: str, a: u64, b: u64, k: u64) -> i32 {
+    for i in 0u64..k {
+        let ba = s.byte(a + i)
+        let bb = s.byte(b + i)
+        if ba < bb {
+            return -1i32
+        }
+        if ba > bb {
+            return 1i32
+        }
+    }
+    0i32
+}
+
+priv fn sort_kmer_starts(s: str, k: u64, mut starts: Vec<u64>) {
+    let n = starts.len()
+    if n <= 1u64 {
+        return
+    }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let temp = starts[i]
+            let j = i
+            while j >= gap && kmer_cmp(s, starts[j - gap], temp, k) > 0i32 {
+                starts[j] = starts[j - gap]
+                j -= gap
+            }
+            starts[j] = temp
+            i += 1u64
+        }
+        gap = gap / 2u64
+    }
+}
+
+priv fn sort_u64_asc(mut xs: Vec<u64>) {
+    let n = xs.len()
+    if n <= 1u64 {
+        return
+    }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let temp = xs[i]
+            let j = i
+            while j >= gap && xs[j - gap] > temp {
+                xs[j] = xs[j - gap]
+                j -= gap
+            }
+            xs[j] = temp
+            i += 1u64
+        }
+        gap = gap / 2u64
+    }
+}
+
+// ===========================================================================
+// Sequence Validation & Utilities
+// ===========================================================================
+
+/// Returns `true` if `b` is a valid DNA symbol (`A, C, G, T, N`, case-insensitive).
+pub fn is_valid_dna_byte(b: u8) -> bool {
+    let u = to_upper_ascii(b)
+    u == 65u8 || u == 67u8 || u == 71u8 || u == 84u8 || u == 78u8
+}
+
+/// Returns `true` if `b` is a valid RNA symbol (`A, C, G, U, N`, case-insensitive).
+pub fn is_valid_rna_byte(b: u8) -> bool {
+    let u = to_upper_ascii(b)
+    u == 65u8 || u == 67u8 || u == 71u8 || u == 85u8 || u == 78u8
+}
+
+/// Maps an ASCII amino-acid letter to its canonical NCBI BLOSUM62 index (`0..20`), or `20` if invalid.
+pub fn amino_acid_index(b: u8) -> u64 {
+    let u = to_upper_ascii(b)
+    if u == 65u8 { return 0u64 } // A
+    if u == 82u8 { return 1u64 } // R
+    if u == 78u8 { return 2u64 } // N
+    if u == 68u8 { return 3u64 } // D
+    if u == 67u8 { return 4u64 } // C
+    if u == 81u8 { return 5u64 } // Q
+    if u == 69u8 { return 6u64 } // E
+    if u == 71u8 { return 7u64 } // G
+    if u == 72u8 { return 8u64 } // H
+    if u == 73u8 { return 9u64 } // I
+    if u == 76u8 { return 10u64 } // L
+    if u == 75u8 { return 11u64 } // K
+    if u == 77u8 { return 12u64 } // M
+    if u == 70u8 { return 13u64 } // F
+    if u == 80u8 { return 14u64 } // P
+    if u == 83u8 { return 15u64 } // S
+    if u == 84u8 { return 16u64 } // T
+    if u == 87u8 { return 17u64 } // W
+    if u == 89u8 { return 18u64 } // Y
+    if u == 86u8 { return 19u64 } // V
+    20u64
+}
+
+/// Returns `true` if `b` is one of the 20 standard amino acids (`ARNDCQEGHILKMFPSTWYV`, case-insensitive).
+pub fn is_valid_protein_byte(b: u8) -> bool {
+    amino_acid_index(b) < 20u64
+}
+
+/// Validates that `seq` fits within `MAX_SEQ_LEN` and contains only characters allowed by `alpha`.
+pub fn validate_sequence(seq: str, alpha: Alphabet) -> Result<(), SeqError> {
+    if seq.len() > MAX_SEQ_LEN {
+        return .Err(.SeqTooLong)
+    }
+    for i in 0u64..seq.len() {
+        let b = seq.byte(i)
+        let ok = match alpha {
+            .Dna => is_valid_dna_byte(b),
+            .Rna => is_valid_rna_byte(b),
+            .Protein => is_valid_protein_byte(b),
+        }
+        if !ok {
+            return .Err(.InvalidAlphabet)
+        }
+    }
+    .Ok(())
+}
+
+/// Computes the uppercase Watson-Crick reverse complement of a DNA sequence (`A<->T`, `C<->G`, `N<->N`).
+pub fn reverse_complement_dna(seq: str) -> Result<str, SeqError> {
+    let n = seq.len()
+    if n > MAX_SEQ_LEN {
+        return .Err(.SeqTooLong)
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let u = to_upper_ascii(seq.byte(i))
+        let comp = if u == 65u8 {
+            84u8
+        } else if u == 84u8 {
+            65u8
+        } else if u == 67u8 {
+            71u8
+        } else if u == 71u8 {
+            67u8
+        } else if u == 78u8 {
+            78u8
+        } else {
+            return .Err(.InvalidAlphabet)
+        }
+        out.push_byte(comp)
+    }
+    .Ok(bytes_to_str_lossy(out))
+}
+
+/// Computes the GC fraction (`(G + C) / len` in `[0.0, 1.0]`) of a DNA or RNA sequence.
+pub fn gc_content(seq: str) -> Result<f64, SeqError> {
+    let n = seq.len()
+    if n > MAX_SEQ_LEN {
+        return .Err(.SeqTooLong)
+    }
+    if n == 0u64 {
+        return .Ok(0.0f64)
+    }
+    let gc = 0u64
+    for i in 0u64..n {
+        let u = to_upper_ascii(seq.byte(i))
+        if u == 67u8 || u == 71u8 {
+            gc += 1u64
+        } else if u != 65u8 && u != 84u8 && u != 85u8 && u != 78u8 {
+            return .Err(.InvalidAlphabet)
+        }
+    }
+    .Ok(gc.to_f64() / n.to_f64())
+}
+
+/// Counts uppercase k-mer frequencies in `seq` for `1 <= k <= MAX_KMER_K`, returning lexicographically sorted entries.
+pub fn count_kmers(seq: str, k: u64) -> Result<Vec<KmerCount>, SeqError> {
+    if k == 0u64 || k > MAX_KMER_K {
+        return .Err(.InvalidParam)
+    }
+    let n = seq.len()
+    if n > MAX_SEQ_LEN {
+        return .Err(.SeqTooLong)
+    }
+    if n < k {
+        let empty: Vec<KmerCount> = []
+        return .Ok(move empty)
+    }
+    let upper_bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        upper_bytes.push_byte(to_upper_ascii(seq.byte(i)))
+    }
+    let upper = bytes_to_str_lossy(upper_bytes)
+    let total = n - k + 1u64
+    let starts: Vec<u64> = Vec.with_capacity(total)
+    for i in 0u64..total {
+        starts.push(i)
+    }
+    sort_kmer_starts(upper, k, mut starts)
+    let out: Vec<KmerCount> = []
+    let i = 0u64
+    while i < total {
+        let base_pos = starts[i]
+        let cnt = 1u64
+        while i + cnt < total && kmer_cmp(upper, starts[i + cnt], base_pos, k) == 0i32 {
+            cnt += 1u64
+        }
+        out.push(KmerCount { kmer: slice_str(upper, base_pos, base_pos + k), count: cnt })
+        i += cnt
+    }
+    .Ok(move out)
+}
+
+// ===========================================================================
+// FASTA & FASTQ Phred+33 Parsers & Formatters
+// ===========================================================================
+
+priv fn trim_line_end(text: str, start: u64, end: u64) -> u64 {
+    let e = end
+    while e > start && text.byte(e - 1u64) == B_CR {
+        e -= 1u64
+    }
+    e
+}
+
+priv fn split_header_id_desc(line: str, start: u64, end: u64) -> (str, str) {
+    let i = start
+    while i < end && line.byte(i) != B_SPACE && line.byte(i) != B_TAB {
+        i += 1u64
+    }
+    let id = slice_str(line, start, i)
+    let d_start = i
+    while d_start < end && (line.byte(d_start) == B_SPACE || line.byte(d_start) == B_TAB) {
+        d_start += 1u64
+    }
+    let desc = slice_str(line, d_start, end)
+    (id, desc)
+}
+
+/// Parses a multi-record FASTA document with strict bounds (`MAX_INPUT_BYTES`, `MAX_RECORDS`, `MAX_SEQ_LEN`).
+pub fn parse_fasta(text: str) -> Result<Vec<FastaRecord>, SeqError> {
+    let n = text.len()
+    if n == 0u64 {
+        return .Err(.EmptyInput)
+    }
+    if n > MAX_INPUT_BYTES {
+        return .Err(.InputTooLarge)
+    }
+    let records: Vec<FastaRecord> = []
+    let in_record = false
+    let cur_id = ""
+    let cur_desc = ""
+    let cur_seq = std.bytes.Bytes.with_capacity(128u64)
+    let cur_seq_len = 0u64
+    let pos = 0u64
+    while pos < n {
+        let line_start = pos
+        while pos < n && text.byte(pos) != B_LF {
+            pos += 1u64
+        }
+        let line_end = trim_line_end(text, line_start, pos)
+        if pos < n && text.byte(pos) == B_LF {
+            pos += 1u64
+        }
+        if line_end == line_start {
+            continue
+        }
+        let first = text.byte(line_start)
+        if first == B_GT {
+            if in_record {
+                if cur_seq_len == 0u64 {
+                    return .Err(.MalformedFasta)
+                }
+                records.push(FastaRecord {
+                    id: cur_id,
+                    description: cur_desc,
+                    sequence: bytes_to_str_lossy(cur_seq),
+                })
+                cur_seq = std.bytes.Bytes.with_capacity(128u64)
+                cur_seq_len = 0u64
+            }
+            if records.len() >= MAX_RECORDS {
+                return .Err(.TooManyRecords)
+            }
+            let (id, desc) = split_header_id_desc(text, line_start + 1u64, line_end)
+            if id.len() == 0u64 {
+                return .Err(.MalformedFasta)
+            }
+            cur_id = id
+            cur_desc = desc
+            in_record = true
+        } else {
+            if !in_record {
+                return .Err(.MalformedFasta)
+            }
+            let i = line_start
+            while i < line_end {
+                let b = text.byte(i)
+                if b == B_SPACE || b == B_TAB {
+                    return .Err(.MalformedFasta)
+                }
+                if cur_seq_len >= MAX_SEQ_LEN {
+                    return .Err(.SeqTooLong)
+                }
+                cur_seq.push_byte(b)
+                cur_seq_len += 1u64
+                i += 1u64
+            }
+        }
+    }
+    if !in_record {
+        return .Err(.EmptyInput)
+    }
+    if cur_seq_len == 0u64 {
+        return .Err(.MalformedFasta)
+    }
+    records.push(FastaRecord {
+        id: cur_id,
+        description: cur_desc,
+        sequence: bytes_to_str_lossy(cur_seq),
+    })
+    .Ok(move records)
+}
+
+/// Formats FASTA records into canonical text, wrapping sequence lines at `line_width` (`0` = unwrapped).
+pub fn format_fasta(records: [FastaRecord], line_width: u64) -> Result<str, SeqError> {
+    if records.len() > MAX_RECORDS {
+        return .Err(.TooManyRecords)
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    for r in 0u64..records.len() {
+        let rec = records[r]
+        if rec.id.len() == 0u64 || rec.sequence.len() == 0u64 {
+            return .Err(.MalformedFasta)
+        }
+        if rec.sequence.len() > MAX_SEQ_LEN {
+            return .Err(.SeqTooLong)
+        }
+        out.push_byte(B_GT)
+        out.push_str(rec.id)
+        if rec.description.len() > 0u64 {
+            out.push_byte(B_SPACE)
+            out.push_str(rec.description)
+        }
+        out.push_byte(B_LF)
+        let slen = rec.sequence.len()
+        if line_width == 0u64 {
+            out.push_str(rec.sequence)
+            out.push_byte(B_LF)
+        } else {
+            let off = 0u64
+            while off < slen {
+                let end = if off + line_width < slen { off + line_width } else { slen }
+                let k = off
+                while k < end {
+                    out.push_byte(rec.sequence.byte(k))
+                    k += 1u64
+                }
+                out.push_byte(B_LF)
+                off = end
+            }
+        }
+    }
+    .Ok(bytes_to_str_lossy(out))
+}
+
+/// Parses a Phred+33 FASTQ document and computes per-read mean Phred and Q30 percentage.
+pub fn parse_fastq(text: str) -> Result<Vec<FastqRecord>, SeqError> {
+    let n = text.len()
+    if n == 0u64 {
+        return .Err(.EmptyInput)
+    }
+    if n > MAX_INPUT_BYTES {
+        return .Err(.InputTooLarge)
+    }
+    let records: Vec<FastqRecord> = []
+    let pos = 0u64
+    while pos < n {
+        // Skip empty lines between or after complete records.
+        let h_start = pos
+        while pos < n && text.byte(pos) != B_LF {
+            pos += 1u64
+        }
+        let h_end = trim_line_end(text, h_start, pos)
+        if pos < n && text.byte(pos) == B_LF {
+            pos += 1u64
+        }
+        if h_end == h_start {
+            continue
+        }
+        if records.len() >= MAX_RECORDS {
+            return .Err(.TooManyRecords)
+        }
+        if text.byte(h_start) != B_AT {
+            return .Err(.MalformedFastq)
+        }
+        let (id, desc) = split_header_id_desc(text, h_start + 1u64, h_end)
+        if id.len() == 0u64 {
+            return .Err(.MalformedFastq)
+        }
+        // Line 2: sequence
+        if pos >= n {
+            return .Err(.MalformedFastq)
+        }
+        let s_start = pos
+        while pos < n && text.byte(pos) != B_LF {
+            pos += 1u64
+        }
+        let s_end = trim_line_end(text, s_start, pos)
+        if pos < n && text.byte(pos) == B_LF {
+            pos += 1u64
+        }
+        let slen = s_end - s_start
+        if slen == 0u64 {
+            return .Err(.MalformedFastq)
+        }
+        if slen > MAX_SEQ_LEN {
+            return .Err(.SeqTooLong)
+        }
+        // Line 3: '+' separator
+        if pos >= n {
+            return .Err(.MalformedFastq)
+        }
+        let p_start = pos
+        while pos < n && text.byte(pos) != B_LF {
+            pos += 1u64
+        }
+        let p_end = trim_line_end(text, p_start, pos)
+        if pos < n && text.byte(pos) == B_LF {
+            pos += 1u64
+        }
+        if p_end == p_start || text.byte(p_start) != B_PLUS {
+            return .Err(.MalformedFastq)
+        }
+        // Line 4: quality string (Phred+33 ASCII 33..=126)
+        if pos >= n {
+            return .Err(.MalformedFastq)
+        }
+        let q_start = pos
+        while pos < n && text.byte(pos) != B_LF {
+            pos += 1u64
+        }
+        let q_end = trim_line_end(text, q_start, pos)
+        if pos < n && text.byte(pos) == B_LF {
+            pos += 1u64
+        }
+        let qlen = q_end - q_start
+        if qlen != slen {
+            return .Err(.QualityLengthMismatch)
+        }
+        let q_sum = 0u64
+        let q30_cnt = 0u64
+        let qi = q_start
+        while qi < q_end {
+            let qb = text.byte(qi)
+            if qb < B_BANG || qb > B_TILDE {
+                return .Err(.InvalidQualityChar)
+            }
+            let phred = (qb - B_BANG).to_u64()
+            q_sum += phred
+            if phred >= 30u64 {
+                q30_cnt += 1u64
+            }
+            qi += 1u64
+        }
+        let mean_q = q_sum.to_f64() / slen.to_f64()
+        let q30_pct = (q30_cnt.to_f64() * 100.0f64) / slen.to_f64()
+        records.push(FastqRecord {
+            id: id,
+            description: desc,
+            sequence: slice_str(text, s_start, s_end),
+            quality: slice_str(text, q_start, q_end),
+            mean_phred: mean_q,
+            q30_percent: q30_pct,
+        })
+    }
+    if records.is_empty() {
+        return .Err(.EmptyInput)
+    }
+    .Ok(move records)
+}
+
+/// Computes aggregate base-weighted quality metrics over `records`.
+pub fn summarize_fastq(records: [FastqRecord]) -> FastqSummary {
+    let total_bases = 0u64
+    let q_sum = 0u64
+    let q30_cnt = 0u64
+    for r in 0u64..records.len() {
+        let qual = records[r].quality
+        let qlen = qual.len()
+        total_bases += qlen
+        for i in 0u64..qlen {
+            let qb = qual.byte(i)
+            if qb >= B_BANG && qb <= B_TILDE {
+                let phred = (qb - B_BANG).to_u64()
+                q_sum += phred
+                if phred >= 30u64 {
+                    q30_cnt += 1u64
+                }
+            }
+        }
+    }
+    if total_bases == 0u64 {
+        return FastqSummary {
+            record_count: records.len(),
+            total_bases: 0u64,
+            mean_phred: 0.0f64,
+            q30_percent: 0.0f64,
+        }
+    }
+    FastqSummary {
+        record_count: records.len(),
+        total_bases: total_bases,
+        mean_phred: q_sum.to_f64() / total_bases.to_f64(),
+        q30_percent: (q30_cnt.to_f64() * 100.0f64) / total_bases.to_f64(),
+    }
+}
+
+// ===========================================================================
+// Scoring Matrices & Authentic NCBI BLOSUM62 (20x20)
+// ===========================================================================
+
+priv fn blosum62_table() -> Vec<i32> {
+    // Canonical NCBI BLOSUM62 order:
+    // A, R, N, D, C, Q, E, G, H, I, L, K, M, F, P, S, T, W, Y, V
+    [
+        // A
+         4i32, -1i32, -2i32, -2i32,  0i32, -1i32, -1i32,  0i32, -2i32, -1i32, -1i32, -1i32, -1i32, -2i32, -1i32,  1i32,  0i32, -3i32, -2i32,  0i32,
+        // R
+        -1i32,  5i32,  0i32, -2i32, -3i32,  1i32,  0i32, -2i32,  0i32, -3i32, -2i32,  2i32, -1i32, -3i32, -2i32, -1i32, -1i32, -3i32, -2i32, -3i32,
+        // N
+        -2i32,  0i32,  6i32,  1i32, -3i32,  0i32,  0i32,  0i32,  1i32, -3i32, -3i32,  0i32, -2i32, -3i32, -2i32,  1i32,  0i32, -4i32, -2i32, -3i32,
+        // D
+        -2i32, -2i32,  1i32,  6i32, -3i32,  0i32,  2i32, -1i32, -1i32, -3i32, -4i32, -1i32, -3i32, -3i32, -1i32,  0i32, -1i32, -4i32, -3i32, -3i32,
+        // C
+         0i32, -3i32, -3i32, -3i32,  9i32, -3i32, -4i32, -3i32, -3i32, -1i32, -1i32, -3i32, -1i32, -2i32, -3i32, -1i32, -1i32, -2i32, -2i32, -1i32,
+        // Q
+        -1i32,  1i32,  0i32,  0i32, -3i32,  5i32,  2i32, -2i32,  0i32, -3i32, -2i32,  1i32,  0i32, -3i32, -1i32,  0i32, -1i32, -2i32, -1i32, -2i32,
+        // E
+        -1i32,  0i32,  0i32,  2i32, -4i32,  2i32,  5i32, -2i32,  0i32, -3i32, -3i32,  1i32, -2i32, -3i32, -1i32,  0i32, -1i32, -3i32, -2i32, -2i32,
+        // G
+         0i32, -2i32,  0i32, -1i32, -3i32, -2i32, -2i32,  6i32, -2i32, -4i32, -4i32, -2i32, -3i32, -3i32, -2i32,  0i32, -2i32, -2i32, -3i32, -3i32,
+        // H
+        -2i32,  0i32,  1i32, -1i32, -3i32,  0i32,  0i32, -2i32,  8i32, -3i32, -3i32, -1i32, -2i32, -1i32, -2i32, -1i32, -2i32, -2i32,  2i32, -3i32,
+        // I
+        -1i32, -3i32, -3i32, -3i32, -1i32, -3i32, -3i32, -4i32, -3i32,  4i32,  2i32, -3i32,  1i32,  0i32, -3i32, -2i32, -1i32, -3i32, -1i32,  3i32,
+        // L
+        -1i32, -2i32, -3i32, -4i32, -1i32, -2i32, -3i32, -4i32, -3i32,  2i32,  4i32, -2i32,  2i32,  0i32, -3i32, -2i32, -1i32, -2i32, -1i32,  1i32,
+        // K
+        -1i32,  2i32,  0i32, -1i32, -3i32,  1i32,  1i32, -2i32, -1i32, -3i32, -2i32,  5i32, -1i32, -3i32, -1i32,  0i32, -1i32, -3i32, -2i32, -2i32,
+        // M
+        -1i32, -1i32, -2i32, -3i32, -1i32,  0i32, -2i32, -3i32, -2i32,  1i32,  2i32, -1i32,  5i32,  0i32, -2i32, -1i32, -1i32, -1i32, -1i32,  1i32,
+        // F
+        -2i32, -3i32, -3i32, -3i32, -2i32, -3i32, -3i32, -3i32, -1i32,  0i32,  0i32, -3i32,  0i32,  6i32, -4i32, -2i32, -2i32,  1i32,  3i32, -1i32,
+        // P
+        -1i32, -2i32, -2i32, -1i32, -3i32, -1i32, -1i32, -2i32, -2i32, -3i32, -3i32, -1i32, -2i32, -4i32,  7i32, -1i32, -1i32, -4i32, -3i32, -2i32,
+        // S
+         1i32, -1i32,  1i32,  0i32, -1i32,  0i32,  0i32,  0i32, -1i32, -2i32, -2i32,  0i32, -1i32, -2i32, -1i32,  4i32,  1i32, -3i32, -2i32, -2i32,
+        // T
+         0i32, -1i32,  0i32, -1i32, -1i32, -1i32, -1i32, -2i32, -2i32, -1i32, -1i32, -1i32, -1i32, -2i32, -1i32,  1i32,  5i32, -2i32, -2i32,  0i32,
+        // W
+        -3i32, -3i32, -4i32, -4i32, -2i32, -2i32, -3i32, -2i32, -2i32, -3i32, -2i32, -3i32, -1i32,  1i32, -4i32, -3i32, -2i32, 11i32,  2i32, -3i32,
+        // Y
+        -2i32, -2i32, -2i32, -3i32, -2i32, -1i32, -2i32, -3i32,  2i32, -1i32, -1i32, -2i32, -1i32,  3i32, -3i32, -2i32, -2i32,  2i32,  7i32, -1i32,
+        // V
+         0i32, -3i32, -3i32, -3i32, -1i32, -2i32, -2i32, -3i32, -3i32,  3i32,  1i32, -2i32,  1i32, -1i32, -2i32, -2i32,  0i32, -3i32, -1i32,  4i32,
+    ]
+}
+
+/// Returns the authentic NCBI BLOSUM62 substitution score for amino acids `a` and `b` (`-4` for non-standard residues).
+pub fn blosum62_score(a: u8, b: u8) -> i32 {
+    let ia = amino_acid_index(a)
+    let ib = amino_acid_index(b)
+    if ia >= 20u64 || ib >= 20u64 {
+        return -4i32
+    }
+    let tbl = blosum62_table()
+    tbl[ia * 20u64 + ib]
+}
+
+priv fn score_pair_with_tbl(scheme: ScoreScheme, a: u8, b: u8, b62: [i32]) -> i32 {
+    match scheme.matrix_kind {
+        .Simple => {
+            if to_upper_ascii(a) == to_upper_ascii(b) {
+                scheme.match_score
+            } else {
+                scheme.mismatch_score
+            }
+        },
+        .Blosum62 => {
+            let ia = amino_acid_index(a)
+            let ib = amino_acid_index(b)
+            if ia >= 20u64 || ib >= 20u64 {
+                -4i32
+            } else {
+                b62[ia * 20u64 + ib]
+            }
+        },
+    }
+}
+
+/// Returns the substitution score of bytes `a` and `b` under `scheme`.
+pub fn score_pair(scheme: ScoreScheme, a: u8, b: u8) -> i32 {
+    match scheme.matrix_kind {
+        .Simple => {
+            if to_upper_ascii(a) == to_upper_ascii(b) {
+                scheme.match_score
+            } else {
+                scheme.mismatch_score
+            }
+        },
+        .Blosum62 => blosum62_score(a, b),
+    }
+}
+
+/// Validates that `scheme` has legal affine gap penalties (`gap_open <= 0`, `gap_extend < 0`).
+pub fn ScoreScheme.validate(scheme: ScoreScheme) -> Result<(), SeqError> {
+    if scheme.gap_open > 0i32 || scheme.gap_extend >= 0i32 {
+        return .Err(.InvalidScoreScheme)
+    }
+    if scheme.gap_open < -100000i32 || scheme.gap_extend < -100000i32 {
+        return .Err(.InvalidScoreScheme)
+    }
+    .Ok(())
+}
+
+/// Default DNA scoring scheme (`match: +2, mismatch: -1, gap_open: -3, gap_extend: -1`).
+pub fn ScoreScheme.dna_default() -> ScoreScheme {
+    ScoreScheme {
+        matrix_kind: .Simple,
+        match_score: 2i32,
+        mismatch_score: -1i32,
+        gap_open: -3i32,
+        gap_extend: -1i32,
+    }
+}
+
+/// Default protein BLOSUM62 scoring scheme (`gap_open: -11, gap_extend: -1`).
+pub fn ScoreScheme.blosum62_default() -> ScoreScheme {
+    ScoreScheme {
+        matrix_kind: .Blosum62,
+        match_score: 0i32,
+        mismatch_score: 0i32,
+        gap_open: -11i32,
+        gap_extend: -1i32,
+    }
+}
+
+/// Constructs and validates a custom DNA/RNA simple match/mismatch scoring scheme.
+pub fn ScoreScheme.dna(
+    match_score: i32,
+    mismatch_score: i32,
+    gap_open: i32,
+    gap_extend: i32,
+) -> Result<ScoreScheme, SeqError> {
+    let s = ScoreScheme {
+        matrix_kind: .Simple,
+        match_score: match_score,
+        mismatch_score: mismatch_score,
+        gap_open: gap_open,
+        gap_extend: gap_extend,
+    }
+    s.validate()?
+    .Ok(s)
+}
+
+/// Constructs and validates a BLOSUM62 protein scoring scheme with custom affine gap penalties.
+pub fn ScoreScheme.blosum62(gap_open: i32, gap_extend: i32) -> Result<ScoreScheme, SeqError> {
+    let s = ScoreScheme {
+        matrix_kind: .Blosum62,
+        match_score: 0i32,
+        mismatch_score: 0i32,
+        gap_open: gap_open,
+        gap_extend: gap_extend,
+    }
+    s.validate()?
+    .Ok(s)
+}
+
+// ===========================================================================
+// CIGAR Formatting, Gotoh Global/Local Alignment & Independent Verifier
+// ===========================================================================
+
+/// Formats a SAM CIGAR string from gapped aligned sequences (`extended = false` -> `M/I/D`, `true` -> `=/X/I/D`).
+pub fn format_cigar(aligned_query: str, aligned_target: str, extended: bool) -> Result<str, SeqError> {
+    let n = aligned_query.len()
+    if n != aligned_target.len() {
+        return .Err(.InvalidParam)
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let cur_op = 0u8
+    let cur_len = 0u64
+    for i in 0u64..n {
+        let qc = aligned_query.byte(i)
+        let tc = aligned_target.byte(i)
+        if qc == B_DASH && tc == B_DASH {
+            return .Err(.InvalidParam)
+        }
+        let op = if tc == B_DASH {
+            73u8 // 'I'
+        } else if qc == B_DASH {
+            68u8 // 'D'
+        } else if extended {
+            if to_upper_ascii(qc) == to_upper_ascii(tc) {
+                61u8 // '='
+            } else {
+                88u8 // 'X'
+            }
+        } else {
+            77u8 // 'M'
+        }
+        if op == cur_op {
+            cur_len += 1u64
+        } else {
+            if cur_len > 0u64 {
+                out.push_u64(cur_len)
+                out.push_byte(cur_op)
+            }
+            cur_op = op
+            cur_len = 1u64
+        }
+    }
+    if cur_len > 0u64 {
+        out.push_u64(cur_len)
+        out.push_byte(cur_op)
+    }
+    .Ok(bytes_to_str_lossy(out))
+}
+
+priv fn build_align_result(
+    mode: AlignMode,
+    score: i32,
+    aq_rev: Vec<u8>,
+    at_rev: Vec<u8>,
+    query_start: u64,
+    query_end: u64,
+    target_start: u64,
+    target_end: u64,
+) -> Result<AlignResult, SeqError> {
+    let alen = aq_rev.len()
+    let aq_b = std.bytes.Bytes.with_capacity(alen)
+    let at_b = std.bytes.Bytes.with_capacity(alen)
+    let matches = 0u64
+    let mismatches = 0u64
+    let gaps = 0u64
+    let gap_opens = 0u64
+    let prev_gap_kind = 0u8 // 0=none, 1=I(target gap), 2=D(query gap)
+    let k = alen
+    while k > 0u64 {
+        k -= 1u64
+        let qc = aq_rev[k]
+        let tc = at_rev[k]
+        aq_b.push_byte(qc)
+        at_b.push_byte(tc)
+        if tc == B_DASH {
+            gaps += 1u64
+            if prev_gap_kind != 1u8 {
+                gap_opens += 1u64
+            }
+            prev_gap_kind = 1u8
+        } else if qc == B_DASH {
+            gaps += 1u64
+            if prev_gap_kind != 2u8 {
+                gap_opens += 1u64
+            }
+            prev_gap_kind = 2u8
+        } else {
+            if to_upper_ascii(qc) == to_upper_ascii(tc) {
+                matches += 1u64
+            } else {
+                mismatches += 1u64
+            }
+            prev_gap_kind = 0u8
+        }
+    }
+    let aq = bytes_to_str_lossy(aq_b)
+    let at = bytes_to_str_lossy(at_b)
+    let cigar = format_cigar(aq, at, false)?
+    let cigar_ext = format_cigar(aq, at, true)?
+    let identity = if alen == 0u64 { 0.0f64 } else { matches.to_f64() / alen.to_f64() }
+    .Ok(AlignResult {
+        mode: mode,
+        score: score,
+        aligned_query: aq,
+        aligned_target: at,
+        cigar: cigar,
+        cigar_extended: cigar_ext,
+        query_start: query_start,
+        query_end: query_end,
+        target_start: target_start,
+        target_end: target_end,
+        matches: matches,
+        mismatches: mismatches,
+        gaps: gaps,
+        gap_opens: gap_opens,
+        identity: identity,
+    })
+}
+
+priv fn check_align_bounds(query: str, target: str, scheme: ScoreScheme) -> Result<(), SeqError> {
+    scheme.validate()?
+    let n = query.len()
+    let m = target.len()
+    if n > MAX_SEQ_LEN || m > MAX_SEQ_LEN {
+        return .Err(.SeqTooLong)
+    }
+    let rows = n + 1u64
+    let cols = m + 1u64
+    if rows > MAX_DP_CELLS / cols {
+        return .Err(.DpLimitExceeded)
+    }
+    .Ok(())
+}
+
+/// Computes optimal Needleman-Wunsch global alignment with Gotoh 3-table affine gap penalties.
+pub fn align_global(query: str, target: str, scheme: ScoreScheme) -> Result<AlignResult, SeqError> {
+    check_align_bounds(query, target, scheme)?
+    let n = query.len()
+    let m = target.len()
+    if n == 0u64 && m == 0u64 {
+        let empty_q: Vec<u8> = []
+        let empty_t: Vec<u8> = []
+        return build_align_result(.Global, 0i32, empty_q, empty_t, 0u64, 0u64, 0u64, 0u64)
+    }
+    let w = m + 1u64
+    let total = (n + 1u64) * w
+    let dp_m: Vec<i32> = Vec.with_capacity(total)
+    let dp_ix: Vec<i32> = Vec.with_capacity(total)
+    let dp_iy: Vec<i32> = Vec.with_capacity(total)
+    let tb_m: Vec<u8> = Vec.with_capacity(total)
+    let tb_ix: Vec<u8> = Vec.with_capacity(total)
+    let tb_iy: Vec<u8> = Vec.with_capacity(total)
+    for _idx in 0u64..total {
+        dp_m.push(NEG_INF)
+        dp_ix.push(NEG_INF)
+        dp_iy.push(NEG_INF)
+        tb_m.push(STATE_STOP)
+        tb_ix.push(STATE_STOP)
+        tb_iy.push(STATE_STOP)
+    }
+    let go = scheme.gap_open
+    let ge = scheme.gap_extend
+    dp_m[0u64] = 0i32
+    for i in 1u64..(n + 1u64) {
+        let idx = i * w
+        dp_ix[idx] = go + (i - 1u64).to_i32() * ge
+        tb_ix[idx] = if i == 1u64 { STATE_M } else { STATE_IX }
+    }
+    for j in 1u64..(m + 1u64) {
+        dp_iy[j] = go + (j - 1u64).to_i32() * ge
+        tb_iy[j] = if j == 1u64 { STATE_M } else { STATE_IY }
+    }
+    let b62 = blosum62_table()
+    let b62_view = b62.view_of()
+    for i in 1u64..(n + 1u64) {
+        let qb = query.byte(i - 1u64)
+        let row = i * w
+        let prev_row = (i - 1u64) * w
+        for j in 1u64..(m + 1u64) {
+            let tb = target.byte(j - 1u64)
+            let s = score_pair_with_tbl(scheme, qb, tb, b62_view)
+            let diag = prev_row + (j - 1u64)
+            let up = prev_row + j
+            let left = row + (j - 1u64)
+            let cur = row + j
+
+            // M[i, j]
+            let best_m = dp_m[diag]
+            let pred_m = STATE_M
+            if dp_ix[diag] > best_m {
+                best_m = dp_ix[diag]
+                pred_m = STATE_IX
+            }
+            if dp_iy[diag] > best_m {
+                best_m = dp_iy[diag]
+                pred_m = STATE_IY
+            }
+            if best_m > NEG_INF_HALF {
+                dp_m[cur] = best_m + s
+                tb_m[cur] = pred_m
+            }
+
+            // Ix[i, j]: gap in target (query char aligned with '-'), from (i - 1, j)
+            let ix_m = if dp_m[up] > NEG_INF_HALF { dp_m[up] + go } else { NEG_INF }
+            let ix_x = if dp_ix[up] > NEG_INF_HALF { dp_ix[up] + ge } else { NEG_INF }
+            let ix_y = if dp_iy[up] > NEG_INF_HALF { dp_iy[up] + go } else { NEG_INF }
+            let best_ix = ix_m
+            let pred_ix = STATE_M
+            if ix_x > best_ix {
+                best_ix = ix_x
+                pred_ix = STATE_IX
+            }
+            if ix_y > best_ix {
+                best_ix = ix_y
+                pred_ix = STATE_IY
+            }
+            dp_ix[cur] = best_ix
+            tb_ix[cur] = pred_ix
+
+            // Iy[i, j]: gap in query ('-' aligned with target char), from (i, j - 1)
+            let iy_m = if dp_m[left] > NEG_INF_HALF { dp_m[left] + go } else { NEG_INF }
+            let iy_y = if dp_iy[left] > NEG_INF_HALF { dp_iy[left] + ge } else { NEG_INF }
+            let iy_x = if dp_ix[left] > NEG_INF_HALF { dp_ix[left] + go } else { NEG_INF }
+            let best_iy = iy_m
+            let pred_iy = STATE_M
+            if iy_y > best_iy {
+                best_iy = iy_y
+                pred_iy = STATE_IY
+            }
+            if iy_x > best_iy {
+                best_iy = iy_x
+                pred_iy = STATE_IX
+            }
+            dp_iy[cur] = best_iy
+            tb_iy[cur] = pred_iy
+        }
+    }
+
+    let end_idx = n * w + m
+    let best_score = dp_m[end_idx]
+    let state = STATE_M
+    if dp_ix[end_idx] > best_score {
+        best_score = dp_ix[end_idx]
+        state = STATE_IX
+    }
+    if dp_iy[end_idx] > best_score {
+        best_score = dp_iy[end_idx]
+        state = STATE_IY
+    }
+
+    let aq_rev: Vec<u8> = Vec.with_capacity(n + m)
+    let at_rev: Vec<u8> = Vec.with_capacity(n + m)
+    let ci = n
+    let cj = m
+    while ci > 0u64 || cj > 0u64 {
+        let idx = ci * w + cj
+        if state == STATE_M {
+            aq_rev.push(query.byte(ci - 1u64))
+            at_rev.push(target.byte(cj - 1u64))
+            state = tb_m[idx]
+            ci -= 1u64
+            cj -= 1u64
+        } else if state == STATE_IX {
+            aq_rev.push(query.byte(ci - 1u64))
+            at_rev.push(B_DASH)
+            state = tb_ix[idx]
+            ci -= 1u64
+        } else {
+            aq_rev.push(B_DASH)
+            at_rev.push(target.byte(cj - 1u64))
+            state = tb_iy[idx]
+            cj -= 1u64
+        }
+    }
+    build_align_result(.Global, best_score, aq_rev, at_rev, 0u64, n, 0u64, m)
+}
+
+/// Computes optimal Smith-Waterman local alignment with Gotoh 3-table affine gap penalties.
+pub fn align_local(query: str, target: str, scheme: ScoreScheme) -> Result<AlignResult, SeqError> {
+    check_align_bounds(query, target, scheme)?
+    let n = query.len()
+    let m = target.len()
+    if n == 0u64 || m == 0u64 {
+        let empty_q: Vec<u8> = []
+        let empty_t: Vec<u8> = []
+        return build_align_result(.Local, 0i32, empty_q, empty_t, 0u64, 0u64, 0u64, 0u64)
+    }
+    let w = m + 1u64
+    let total = (n + 1u64) * w
+    let dp_m: Vec<i32> = Vec.with_capacity(total)
+    let dp_ix: Vec<i32> = Vec.with_capacity(total)
+    let dp_iy: Vec<i32> = Vec.with_capacity(total)
+    let tb_m: Vec<u8> = Vec.with_capacity(total)
+    let tb_ix: Vec<u8> = Vec.with_capacity(total)
+    let tb_iy: Vec<u8> = Vec.with_capacity(total)
+    for _idx in 0u64..total {
+        dp_m.push(0i32)
+        dp_ix.push(NEG_INF)
+        dp_iy.push(NEG_INF)
+        tb_m.push(STATE_STOP)
+        tb_ix.push(STATE_STOP)
+        tb_iy.push(STATE_STOP)
+    }
+    let go = scheme.gap_open
+    let ge = scheme.gap_extend
+    let b62 = blosum62_table()
+    let b62_view = b62.view_of()
+
+    let best_score = 0i32
+    let best_i = 0u64
+    let best_j = 0u64
+
+    for i in 1u64..(n + 1u64) {
+        let qb = query.byte(i - 1u64)
+        let row = i * w
+        let prev_row = (i - 1u64) * w
+        for j in 1u64..(m + 1u64) {
+            let tb = target.byte(j - 1u64)
+            let s = score_pair_with_tbl(scheme, qb, tb, b62_view)
+            let diag = prev_row + (j - 1u64)
+            let up = prev_row + j
+            let left = row + (j - 1u64)
+            let cur = row + j
+
+            // M[i, j]: max(0, M[i-1,j-1]+s, Ix[i-1,j-1]+s, Iy[i-1,j-1]+s)
+            let cur_m = 0i32
+            let pred_m = STATE_STOP
+            let from_m = dp_m[diag] + s
+            if from_m > cur_m {
+                cur_m = from_m
+                pred_m = STATE_M
+            }
+            if dp_ix[diag] > NEG_INF_HALF {
+                let from_ix = dp_ix[diag] + s
+                if from_ix > cur_m {
+                    cur_m = from_ix
+                    pred_m = STATE_IX
+                }
+            }
+            if dp_iy[diag] > NEG_INF_HALF {
+                let from_iy = dp_iy[diag] + s
+                if from_iy > cur_m {
+                    cur_m = from_iy
+                    pred_m = STATE_IY
+                }
+            }
+            dp_m[cur] = cur_m
+            tb_m[cur] = pred_m
+
+            // Ix[i, j]: gap in target, must remain strictly positive to continue local alignment
+            let ix_m = if dp_m[up] > 0i32 { dp_m[up] + go } else { NEG_INF }
+            let ix_x = if dp_ix[up] > 0i32 { dp_ix[up] + ge } else { NEG_INF }
+            let ix_y = if dp_iy[up] > 0i32 { dp_iy[up] + go } else { NEG_INF }
+            let cur_ix = 0i32
+            let pred_ix = STATE_STOP
+            if ix_m > cur_ix {
+                cur_ix = ix_m
+                pred_ix = STATE_M
+            }
+            if ix_x > cur_ix {
+                cur_ix = ix_x
+                pred_ix = STATE_IX
+            }
+            if ix_y > cur_ix {
+                cur_ix = ix_y
+                pred_ix = STATE_IY
+            }
+            if cur_ix > 0i32 {
+                dp_ix[cur] = cur_ix
+                tb_ix[cur] = pred_ix
+            }
+
+            // Iy[i, j]: gap in query, must remain strictly positive to continue local alignment
+            let iy_m = if dp_m[left] > 0i32 { dp_m[left] + go } else { NEG_INF }
+            let iy_y = if dp_iy[left] > 0i32 { dp_iy[left] + ge } else { NEG_INF }
+            let iy_x = if dp_ix[left] > 0i32 { dp_ix[left] + go } else { NEG_INF }
+            let cur_iy = 0i32
+            let pred_iy = STATE_STOP
+            if iy_m > cur_iy {
+                cur_iy = iy_m
+                pred_iy = STATE_M
+            }
+            if iy_y > cur_iy {
+                cur_iy = iy_y
+                pred_iy = STATE_IY
+            }
+            if iy_x > cur_iy {
+                cur_iy = iy_x
+                pred_iy = STATE_IX
+            }
+            if cur_iy > 0i32 {
+                dp_iy[cur] = cur_iy
+                tb_iy[cur] = pred_iy
+            }
+
+            if cur_m > best_score {
+                best_score = cur_m
+                best_i = i
+                best_j = j
+            }
+        }
+    }
+
+    if best_score == 0i32 {
+        let empty_q: Vec<u8> = []
+        let empty_t: Vec<u8> = []
+        return build_align_result(.Local, 0i32, empty_q, empty_t, 0u64, 0u64, 0u64, 0u64)
+    }
+
+    let aq_rev: Vec<u8> = Vec.with_capacity(best_i + best_j)
+    let at_rev: Vec<u8> = Vec.with_capacity(best_i + best_j)
+    let ci = best_i
+    let cj = best_j
+    let state = STATE_M
+    while state != STATE_STOP {
+        let idx = ci * w + cj
+        if state == STATE_M {
+            if dp_m[idx] == 0i32 || ci == 0u64 || cj == 0u64 {
+                break
+            }
+            aq_rev.push(query.byte(ci - 1u64))
+            at_rev.push(target.byte(cj - 1u64))
+            state = tb_m[idx]
+            ci -= 1u64
+            cj -= 1u64
+        } else if state == STATE_IX {
+            if ci == 0u64 {
+                break
+            }
+            aq_rev.push(query.byte(ci - 1u64))
+            at_rev.push(B_DASH)
+            state = tb_ix[idx]
+            ci -= 1u64
+        } else {
+            if cj == 0u64 {
+                break
+            }
+            aq_rev.push(B_DASH)
+            at_rev.push(target.byte(cj - 1u64))
+            state = tb_iy[idx]
+            cj -= 1u64
+        }
+    }
+    build_align_result(.Local, best_score, aq_rev, at_rev, ci, best_i, cj, best_j)
+}
+
+priv fn cigar_consumes_ok(cigar: str, expected_q: u64, expected_t: u64) -> bool {
+    let q_cons = 0u64
+    let t_cons = 0u64
+    let n = cigar.len()
+    let i = 0u64
+    while i < n {
+        let num = 0u64
+        let digits = 0u64
+        while i < n && cigar.byte(i) >= 48u8 && cigar.byte(i) <= 57u8 {
+            num = num * 10u64 + (cigar.byte(i) - 48u8).to_u64()
+            digits += 1u64
+            i += 1u64
+        }
+        if digits == 0u64 || num == 0u64 || i >= n {
+            return false
+        }
+        let op = cigar.byte(i)
+        i += 1u64
+        if op == 77u8 || op == 61u8 || op == 88u8 {
+            q_cons += num
+            t_cons += num
+        } else if op == 73u8 {
+            q_cons += num
+        } else if op == 68u8 {
+            t_cons += num
+        } else {
+            return false
+        }
+    }
+    q_cons == expected_q && t_cons == expected_t
+}
+
+/// Independently verifies alignment reconstruction, coordinates, affine score, counts, and SAM CIGAR strings.
+pub fn verify_alignment(query: str, target: str, result: AlignResult, scheme: ScoreScheme) -> bool {
+    match scheme.validate() {
+        .Ok(_) => {},
+        .Err(_) => return false,
+    }
+    let alen = result.aligned_query.len()
+    if alen != result.aligned_target.len() {
+        return false
+    }
+    if result.query_start > result.query_end || result.query_end > query.len() {
+        return false
+    }
+    if result.target_start > result.target_end || result.target_end > target.len() {
+        return false
+    }
+    match result.mode {
+        .Global => {
+            if result.query_start != 0u64 || result.query_end != query.len() {
+                return false
+            }
+            if result.target_start != 0u64 || result.target_end != target.len() {
+                return false
+            }
+        },
+        .Local => {
+            if result.score < 0i32 {
+                return false
+            }
+        },
+    }
+
+    let b62 = blosum62_table()
+    let b62_view = b62.view_of()
+    let qi = result.query_start
+    let ti = result.target_start
+    let score = 0i32
+    let matches = 0u64
+    let mismatches = 0u64
+    let gaps = 0u64
+    let gap_opens = 0u64
+    let prev_gap = 0u8 // 0=none, 1=I, 2=D
+
+    for k in 0u64..alen {
+        let qc = result.aligned_query.byte(k)
+        let tc = result.aligned_target.byte(k)
+        if qc == B_DASH && tc == B_DASH {
+            return false
+        }
+        if tc == B_DASH {
+            if qi >= result.query_end || query.byte(qi) != qc {
+                return false
+            }
+            qi += 1u64
+            gaps += 1u64
+            if prev_gap == 1u8 {
+                score += scheme.gap_extend
+            } else {
+                score += scheme.gap_open
+                gap_opens += 1u64
+            }
+            prev_gap = 1u8
+        } else if qc == B_DASH {
+            if ti >= result.target_end || target.byte(ti) != tc {
+                return false
+            }
+            ti += 1u64
+            gaps += 1u64
+            if prev_gap == 2u8 {
+                score += scheme.gap_extend
+            } else {
+                score += scheme.gap_open
+                gap_opens += 1u64
+            }
+            prev_gap = 2u8
+        } else {
+            if qi >= result.query_end || ti >= result.target_end {
+                return false
+            }
+            if query.byte(qi) != qc || target.byte(ti) != tc {
+                return false
+            }
+            qi += 1u64
+            ti += 1u64
+            score += score_pair_with_tbl(scheme, qc, tc, b62_view)
+            if to_upper_ascii(qc) == to_upper_ascii(tc) {
+                matches += 1u64
+            } else {
+                mismatches += 1u64
+            }
+            prev_gap = 0u8
+        }
+    }
+
+    if qi != result.query_end || ti != result.target_end {
+        return false
+    }
+    if score != result.score {
+        return false
+    }
+    if matches != result.matches || mismatches != result.mismatches {
+        return false
+    }
+    if gaps != result.gaps || gap_opens != result.gap_opens {
+        return false
+    }
+    let expected_cigar = match format_cigar(result.aligned_query, result.aligned_target, false) {
+        .Ok(c) => c,
+        .Err(_) => return false,
+    }
+    let expected_ext = match format_cigar(result.aligned_query, result.aligned_target, true) {
+        .Ok(c) => c,
+        .Err(_) => return false,
+    }
+    if expected_cigar != result.cigar || expected_ext != result.cigar_extended {
+        return false
+    }
+    let q_span = result.query_end - result.query_start
+    let t_span = result.target_end - result.target_start
+    if !cigar_consumes_ok(result.cigar, q_span, t_span) {
+        return false
+    }
+    if !cigar_consumes_ok(result.cigar_extended, q_span, t_span) {
+        return false
+    }
+    true
+}
+
+// ===========================================================================
+// Suffix Array, Burrows-Wheeler Transform (BWT) & FM-Index
+// ===========================================================================
+
+/// Bijection on `0..256` placing `BWT_SENTINEL` (`'$'`) at rank `0` strictly below all other bytes.
+priv fn sym_rank(b: u8) -> u64 {
+    if b == BWT_SENTINEL {
+        0u64
+    } else if b < BWT_SENTINEL {
+        b.to_u64() + 1u64
+    } else {
+        b.to_u64()
+    }
+}
+
+priv fn validate_bwt_source(text: str) -> Result<(), SeqError> {
+    let n = text.len()
+    if n > MAX_SEQ_LEN {
+        return .Err(.SeqTooLong)
+    }
+    for i in 0u64..n {
+        if text.byte(i) == BWT_SENTINEL {
+            return .Err(.InvalidAlphabet)
+        }
+    }
+    .Ok(())
+}
+
+/// Builds the full suffix array of `text + '$'` in `O(n log n)` time via prefix doubling with counting sort.
+pub fn build_suffix_array(text: str) -> Result<Vec<u64>, SeqError> {
+    validate_bwt_source(text)?
+    let n = text.len()
+    let m = n + 1u64
+    let s: Vec<u64> = Vec.with_capacity(m)
+    for i in 0u64..n {
+        s.push(sym_rank(text.byte(i)))
+    }
+    s.push(0u64)
+
+    let sa: Vec<u64> = Vec.with_capacity(m)
+    let rank: Vec<u64> = Vec.with_capacity(m)
+    let p: Vec<u64> = Vec.with_capacity(m)
+    let new_rank: Vec<u64> = Vec.with_capacity(m)
+    for _i in 0u64..m {
+        sa.push(0u64)
+        rank.push(0u64)
+        p.push(0u64)
+        new_rank.push(0u64)
+    }
+
+    let bucket_cap = if m > 256u64 { m } else { 256u64 }
+    let cnt: Vec<u64> = Vec.with_capacity(bucket_cap)
+    for _i in 0u64..bucket_cap {
+        cnt.push(0u64)
+    }
+
+    // Initial counting sort on single-character sentinel-first ranks (0..256).
+    for i in 0u64..m {
+        cnt[s[i]] += 1u64
+    }
+    for i in 1u64..256u64 {
+        cnt[i] += cnt[i - 1u64]
+    }
+    let idx = m
+    while idx > 0u64 {
+        idx -= 1u64
+        let c = s[idx]
+        cnt[c] -= 1u64
+        sa[cnt[c]] = idx
+    }
+    rank[sa[0u64]] = 0u64
+    let classes = 1u64
+    for i in 1u64..m {
+        if s[sa[i]] != s[sa[i - 1u64]] {
+            classes += 1u64
+        }
+        rank[sa[i]] = classes - 1u64
+    }
+
+    // Prefix doubling passes.
+    let step = 1u64
+    while step < m && classes < m {
+        for i in 0u64..m {
+            let shifted = if sa[i] >= step { sa[i] - step } else { sa[i] + m - step }
+            p[i] = shifted
+        }
+        for i in 0u64..classes {
+            cnt[i] = 0u64
+        }
+        for i in 0u64..m {
+            cnt[rank[p[i]]] += 1u64
+        }
+        for i in 1u64..classes {
+            cnt[i] += cnt[i - 1u64]
+        }
+        let j = m
+        while j > 0u64 {
+            j -= 1u64
+            let pos = p[j]
+            let r = rank[pos]
+            cnt[r] -= 1u64
+            sa[cnt[r]] = pos
+        }
+        new_rank[sa[0u64]] = 0u64
+        let next_classes = 1u64
+        for i in 1u64..m {
+            let a = sa[i]
+            let b = sa[i - 1u64]
+            let a2 = (a + step) % m
+            let b2 = (b + step) % m
+            if rank[a] != rank[b] || rank[a2] != rank[b2] {
+                next_classes += 1u64
+            }
+            new_rank[a] = next_classes - 1u64
+        }
+        for i in 0u64..m {
+            rank[i] = new_rank[i]
+        }
+        classes = next_classes
+        step = step * 2u64
+    }
+    .Ok(move sa)
+}
+
+/// Computes the Burrows-Wheeler Transform of `text` with trailing printable sentinel `'$'`.
+pub fn bwt_encode(text: str) -> Result<str, SeqError> {
+    let sa = build_suffix_array(text)?
+    let n = text.len()
+    let m = n + 1u64
+    let out = std.bytes.Bytes.with_capacity(m)
+    for i in 0u64..m {
+        let pos = sa[i]
+        if pos == 0u64 {
+            out.push_byte(BWT_SENTINEL)
+        } else {
+            out.push_byte(text.byte(pos - 1u64))
+        }
+    }
+    .Ok(bytes_to_str_lossy(out))
+}
+
+/// Inverts a sentinel-terminated Burrows-Wheeler Transform via LF-mapping, failing closed on invalid BWTs.
+pub fn bwt_decode(bwt: str) -> Result<str, SeqError> {
+    let m = bwt.len()
+    if m == 0u64 {
+        return .Err(.InvalidBwt)
+    }
+    if m > MAX_SEQ_LEN + 1u64 {
+        return .Err(.SeqTooLong)
+    }
+    let counts: Vec<u64> = Vec.with_capacity(256u64)
+    for _i in 0u64..256u64 {
+        counts.push(0u64)
+    }
+    let sentinel_row = m
+    let sentinel_cnt = 0u64
+    let rank_before: Vec<u64> = Vec.with_capacity(m)
+    for i in 0u64..m {
+        let b = bwt.byte(i)
+        if b == BWT_SENTINEL {
+            sentinel_row = i
+            sentinel_cnt += 1u64
+        }
+        let r = sym_rank(b)
+        rank_before.push(counts[r])
+        counts[r] += 1u64
+    }
+    if sentinel_cnt != 1u64 {
+        return .Err(.InvalidBwt)
+    }
+    let c_table: Vec<u64> = Vec.with_capacity(256u64)
+    let acc = 0u64
+    for i in 0u64..256u64 {
+        c_table.push(acc)
+        acc += counts[i]
+    }
+    let n = m - 1u64
+    let rev: Vec<u8> = Vec.with_capacity(n)
+    let visited: Vec<bool> = Vec.with_capacity(m)
+    for _i in 0u64..m {
+        visited.push(false)
+    }
+    // Start at row 0, which corresponds to F[0] == '$' and L[0] == last char of original text.
+    let row = 0u64
+    for _step in 0u64..n {
+        if visited[row] {
+            return .Err(.InvalidBwt)
+        }
+        visited[row] = true
+        let ch = bwt.byte(row)
+        if ch == BWT_SENTINEL {
+            return .Err(.InvalidBwt)
+        }
+        rev.push(ch)
+        row = c_table[sym_rank(ch)] + rank_before[row]
+    }
+    if row != sentinel_row || bwt.byte(row) != BWT_SENTINEL {
+        return .Err(.InvalidBwt)
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let k = n
+    while k > 0u64 {
+        k -= 1u64
+        out.push_byte(rev[k])
+    }
+    .Ok(bytes_to_str_lossy(out))
+}
+
+/// Constructs an FM-Index (`C` table + checkpointed `Occ` table + suffix array) for `text`.
+pub fn build_fm_index(text: str) -> Result<FmIndex, SeqError> {
+    let sa = build_suffix_array(text)?
+    let n = text.len()
+    let m = n + 1u64
+    let bwt_bytes = std.bytes.Bytes.with_capacity(m)
+    let counts: Vec<u64> = Vec.with_capacity(256u64)
+    for _i in 0u64..256u64 {
+        counts.push(0u64)
+    }
+    for i in 0u64..m {
+        let pos = sa[i]
+        let b = if pos == 0u64 { BWT_SENTINEL } else { text.byte(pos - 1u64) }
+        bwt_bytes.push_byte(b)
+        counts[sym_rank(b)] += 1u64
+    }
+    let bwt = bytes_to_str_lossy(bwt_bytes)
+
+    let c_table: Vec<u64> = Vec.with_capacity(256u64)
+    let rank_to_alpha: Vec<u64> = Vec.with_capacity(256u64)
+    let alphabet: Vec<u8> = []
+    let acc = 0u64
+    for r in 0u64..256u64 {
+        c_table.push(acc)
+        if counts[r] > 0u64 {
+            let sym = if r == 0u64 {
+                BWT_SENTINEL
+            } else if r <= BWT_SENTINEL.to_u64() {
+                (r - 1u64).to_u8()
+            } else {
+                r.to_u8()
+            }
+            rank_to_alpha.push(alphabet.len())
+            alphabet.push(sym)
+        } else {
+            rank_to_alpha.push(NO_ALPHA)
+        }
+        acc += counts[r]
+    }
+
+    let stride = FM_OCC_INTERVAL
+    let alpha_len = alphabet.len()
+    let num_cps = (m / stride) + 1u64
+    let occ_checkpoints: Vec<u64> = Vec.with_capacity(num_cps * alpha_len)
+    let running: Vec<u64> = Vec.with_capacity(alpha_len)
+    for _a in 0u64..alpha_len {
+        running.push(0u64)
+    }
+    // Checkpoint 0 stores all zeros (prefix bwt[0..0]).
+    for a in 0u64..alpha_len {
+        occ_checkpoints.push(running[a])
+    }
+    for i in 0u64..m {
+        let ai = rank_to_alpha[sym_rank(bwt.byte(i))]
+        running[ai] += 1u64
+        if ((i + 1u64) % stride) == 0u64 {
+            for a in 0u64..alpha_len {
+                occ_checkpoints.push(running[a])
+            }
+        }
+    }
+
+    .Ok(FmIndex {
+        text_len: n,
+        bwt: bwt,
+        sa: move sa,
+        c_table: move c_table,
+        occ_stride: stride,
+        alphabet: move alphabet,
+        rank_to_alpha: move rank_to_alpha,
+        occ_checkpoints: move occ_checkpoints,
+    })
+}
+
+/// Method constructor delegating to `bm_seq_align.build_fm_index`.
+pub fn FmIndex.build(text: str) -> Result<FmIndex, SeqError> {
+    bm_seq_align.build_fm_index(text)
+}
+
+/// Returns `Occ(sym, pos)`: exact count of `sym` in `idx.bwt[0..pos]` in `O(FM_OCC_INTERVAL)` time.
+pub fn fm_occ(idx: FmIndex, sym: u8, pos: u64) -> u64 {
+    let r = sym_rank(sym)
+    let ai = idx.rank_to_alpha[r]
+    if ai == NO_ALPHA {
+        return 0u64
+    }
+    let m = idx.bwt.len()
+    let p = if pos > m { m } else { pos }
+    let cp = p / idx.occ_stride
+    let base = cp * idx.occ_stride
+    let alpha_len = idx.alphabet.len()
+    let cnt = idx.occ_checkpoints[cp * alpha_len + ai]
+    let i = base
+    while i < p {
+        if idx.bwt.byte(i) == sym {
+            cnt += 1u64
+        }
+        i += 1u64
+    }
+    cnt
+}
+
+priv fn fm_backward_range(idx: FmIndex, pattern: str) -> (u64, u64) {
+    let plen = pattern.len()
+    if plen == 0u64 {
+        return (0u64, 0u64)
+    }
+    let lo = 0u64
+    let hi = idx.bwt.len()
+    let k = plen
+    while k > 0u64 {
+        k -= 1u64
+        let c = pattern.byte(k)
+        if c == BWT_SENTINEL {
+            return (0u64, 0u64)
+        }
+        let r = sym_rank(c)
+        if idx.rank_to_alpha[r] == NO_ALPHA {
+            return (0u64, 0u64)
+        }
+        let c_base = idx.c_table[r]
+        lo = c_base + fm_occ(idx, c, lo)
+        hi = c_base + fm_occ(idx, c, hi)
+        if lo >= hi {
+            return (0u64, 0u64)
+        }
+    }
+    (lo, hi)
+}
+
+/// Counts exact occurrences of `pattern` in the indexed text in `O(|pattern|)` backward-search steps.
+pub fn fm_count(idx: FmIndex, pattern: str) -> u64 {
+    let (lo, hi) = fm_backward_range(idx, pattern)
+    hi - lo
+}
+
+/// Returns all 0-based start positions of exact occurrences of `pattern` in ascending sorted order.
+pub fn fm_locate(idx: FmIndex, pattern: str) -> Vec<u64> {
+    let (lo, hi) = fm_backward_range(idx, pattern)
+    let out: Vec<u64> = Vec.with_capacity(hi - lo)
+    let i = lo
+    while i < hi {
+        out.push(idx.sa[i])
+        i += 1u64
+    }
+    sort_u64_asc(mut out)
+    move out
+}
+
+/// Method alias delegating to `bm_seq_align.fm_count`.
+pub fn FmIndex.count(idx: FmIndex, pattern: str) -> u64 {
+    bm_seq_align.fm_count(idx, pattern)
+}
+
+/// Method alias delegating to `bm_seq_align.fm_locate`.
+pub fn FmIndex.locate(idx: FmIndex, pattern: str) -> Vec<u64> {
+    bm_seq_align.fm_locate(idx, pattern)
+}
+
+// ===========================================================================
+// Deterministic FNV-1a State Hash & Canonical JSON Snapshots
+// ===========================================================================
+
+/// Computes a deterministic 32-bit FNV-1a hash over `result`.
+pub fn AlignResult.state_hash(result: AlignResult) -> u32 {
+    let h = FNV32_OFFSET
+    h = fnv32_mix_str(h, SNAPSHOT_SCHEMA)
+    h = fnv32_mix_str(h, result.mode.as_str())
+    h = fnv32_mix_i32(h, result.score)
+    h = fnv32_mix_u64(h, result.query_start)
+    h = fnv32_mix_u64(h, result.query_end)
+    h = fnv32_mix_u64(h, result.target_start)
+    h = fnv32_mix_u64(h, result.target_end)
+    h = fnv32_mix_u64(h, result.matches)
+    h = fnv32_mix_u64(h, result.mismatches)
+    h = fnv32_mix_u64(h, result.gaps)
+    h = fnv32_mix_u64(h, result.gap_opens)
+    h = fnv32_mix_str(h, result.cigar)
+    h = fnv32_mix_str(h, result.cigar_extended)
+    h = fnv32_mix_str(h, result.aligned_query)
+    h = fnv32_mix_str(h, result.aligned_target)
+    (h & U32_MASK).to_u32()
+}
+
+/// Serializes `result` to deterministic canonical JSON with FNV-1a `state_hash` and `"framing_only":false`.
+pub fn AlignResult.snapshot_json(result: AlignResult) -> str {
+    let hash = result.state_hash().to_u64()
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"schema\":\"")
+    out.push_str(SNAPSHOT_SCHEMA)
+    out.push_str("\",\"framing_only\":false,\"mode\":\"")
+    out.push_str(result.mode.as_str())
+    out.push_str("\",\"score\":")
+    push_i32(mut out, result.score)
+    out.push_str(",\"query_start\":")
+    out.push_u64(result.query_start)
+    out.push_str(",\"query_end\":")
+    out.push_u64(result.query_end)
+    out.push_str(",\"target_start\":")
+    out.push_u64(result.target_start)
+    out.push_str(",\"target_end\":")
+    out.push_u64(result.target_end)
+    out.push_str(",\"matches\":")
+    out.push_u64(result.matches)
+    out.push_str(",\"mismatches\":")
+    out.push_u64(result.mismatches)
+    out.push_str(",\"gaps\":")
+    out.push_u64(result.gaps)
+    out.push_str(",\"gap_opens\":")
+    out.push_u64(result.gap_opens)
+    out.push_str(",\"cigar\":\"")
+    push_json_escaped(mut out, result.cigar)
+    out.push_str("\",\"cigar_extended\":\"")
+    push_json_escaped(mut out, result.cigar_extended)
+    out.push_str("\",\"state_hash\":\"")
+    push_u32_hex(mut out, hash)
+    out.push_str("\"}")
+    bytes_to_str_lossy(out)
+}
+
+/// Free-function alias for `AlignResult.snapshot_json`.
+pub fn snapshot_json(result: AlignResult) -> str {
+    result.snapshot_json()
+}
+
+/// Computes a deterministic 32-bit FNV-1a hash over `idx`.
+pub fn FmIndex.state_hash(idx: FmIndex) -> u32 {
+    let h = FNV32_OFFSET
+    h = fnv32_mix_str(h, SNAPSHOT_SCHEMA)
+    h = fnv32_mix_u64(h, idx.text_len)
+    h = fnv32_mix_u64(h, idx.occ_stride)
+    h = fnv32_mix_u64(h, idx.alphabet.len())
+    h = fnv32_mix_str(h, idx.bwt)
+    for i in 0u64..idx.sa.len() {
+        h = fnv32_mix_u64(h, idx.sa[i])
+    }
+    (h & U32_MASK).to_u32()
+}
+
+/// Serializes `idx` metadata and FNV-1a `state_hash` to canonical JSON with `"framing_only":false`.
+pub fn FmIndex.snapshot_json(idx: FmIndex) -> str {
+    let hash = idx.state_hash().to_u64()
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"schema\":\"")
+    out.push_str(SNAPSHOT_SCHEMA)
+    out.push_str("\",\"framing_only\":false,\"kind\":\"fm_index\",\"text_len\":")
+    out.push_u64(idx.text_len)
+    out.push_str(",\"bwt_len\":")
+    out.push_u64(idx.bwt.len())
+    out.push_str(",\"alphabet_size\":")
+    out.push_u64(idx.alphabet.len())
+    out.push_str(",\"occ_stride\":")
+    out.push_u64(idx.occ_stride)
+    out.push_str(",\"state_hash\":\"")
+    push_u32_hex(mut out, hash)
+    out.push_str("\"}")
+    bytes_to_str_lossy(out)
+}
