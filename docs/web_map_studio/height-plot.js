@@ -40,7 +40,7 @@ export function reliefImage(surface){
   return canvas;
 }
 
-export function drawResiduals(surface,image,checked,chosen,range){
+export function drawResiduals(surface,image,rows,chosen,range){
   const result=resizeCanvas($("spatial"));
   if(!result)return;
   const {ctx:c,w,h}=result;
@@ -51,18 +51,21 @@ export function drawResiduals(surface,image,checked,chosen,range){
   c.save();
   c.transform(k*a,-k*u,k*b,-k*v,X(x),Y(y));
   c.drawImage(image,0,0,width,height);c.restore();
-  const size=checked.stats.n>60000?1.3:checked.stats.n>4000?1.95:checked.stats.n>150?3:6;
+  const size=rows.length>60000?1.3:rows.length>4000?1.95:rows.length>150?3:6;
   c.save();c.globalAlpha=.95;
-  for(const r of checked.rows){
-    if(!Number.isFinite(r.delta))continue;
+  // Paint the largest differences last so smaller points cannot hide them.
+  for(let i=rows.length-1;i>=0;i--){
+    const r=rows[i];
     c.fillStyle=color(r.delta,range);
     c.fillRect(X(r.east)-size/2,Y(r.north)-size/2,size,size);
   }
   c.restore();
-  const px=X(chosen.east),py=Y(chosen.north);
-  c.beginPath();c.arc(px,py,10,0,Math.PI*2);c.strokeStyle="#091016";c.lineWidth=4;c.stroke();
-  c.strokeStyle="#fff";c.lineWidth=1.6;c.stroke();
-  c.fillStyle=color(chosen.delta,range);c.fillRect(px-2,py-2,4,4);
+  if(chosen){
+    const px=X(chosen.east),py=Y(chosen.north);
+    c.beginPath();c.arc(px,py,10,0,Math.PI*2);c.strokeStyle="#091016";c.lineWidth=4;c.stroke();
+    c.strokeStyle="#fff";c.lineWidth=1.6;c.stroke();
+    c.fillStyle=color(chosen.delta,range);c.fillRect(px-2,py-2,4,4);
+  }
   // North is grid north. The scale is in projected grid metres.
   const unit=10**Math.floor(Math.log10(w*.2/k)),ideal=w*.2/(k*unit);
   const dist=unit*(ideal>=5?5:ideal>=2?2:1);
@@ -80,8 +83,7 @@ export function drawResiduals(surface,image,checked,chosen,range){
   $("max").textContent="≥ +"+metres(range);
   return (px,py)=>{
     let nearest=null,min=23;
-    for(const r of checked.rows){
-      if(!Number.isFinite(r.delta))continue;
+    for(const r of rows){
       const d=Math.hypot(X(r.east)-px,Y(r.north)-py);
       if(d<min){min=d;nearest=r;}
     }
@@ -89,7 +91,7 @@ export function drawResiduals(surface,image,checked,chosen,range){
   };
 }
 
-export function drawHistogram(checked,range){
+export function drawHistogram(checked,range,limit){
   const result=resizeCanvas($("bins"));
   if(!result)return;
   const {ctx:c,w,h}=result,n=41;
@@ -106,6 +108,13 @@ export function drawHistogram(checked,range){
     const bar=bins[i]*(B-17)/peak;
     c.fillStyle=color((2*i/(n-1)-1)*range,range);
     if(bins[i])c.fillRect(i*w/n,B-Math.max(1,bar),w/n-1,Math.max(1,bar));
+  }
+  if(limit>0 && limit<range){
+    const x=w*.5*(1-limit/range);
+    c.fillStyle="#05090c88";c.fillRect(x,16,w-2*x,B-16);
+    c.strokeStyle="#fff";c.lineWidth=1;c.setLineDash([3,3]);c.beginPath();
+    for(const at of [x,w-x]){c.moveTo(at,14);c.lineTo(at,B);}
+    c.stroke();c.setLineDash([]);
   }
   c.fillStyle="#a6afb2";
   c.fillText("≤ −"+metres(range),0,h-10);

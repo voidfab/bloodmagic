@@ -24,25 +24,44 @@ export function assessmentSurface(original,unit){
   return {g,bounds,pixel,heightAtPoint,original};
 }
 
-export function residualStats(wasm,rows){
+// Keep original order for the complete CSV. Stable absolute ordering gives
+// ties a predictable order and also supplies the nearest-rank percentile.
+function rankedRows(rows){
+  return rows.filter(row=>Number.isFinite(row.delta)).sort((a,b)=>Math.abs(b.delta)-Math.abs(a.delta));
+}
+
+function statistics(wasm,ranked){
+  const n=ranked.length;
+  if(!n)return null;
   const input=new Float64Array(wasm.memory.buffer,wasm.survey_input(),32768);
   const output=new Float64Array(wasm.memory.buffer,wasm.survey_output(),4);
   let sum=0,abs=0,squares=0,max=0;
-  const sorted=[];
-  for(const row of rows){
-    if(Number.isFinite(row.delta))sorted.push(row.delta);
-  }
-  const n=sorted.length;
-  if(!n)return null;
   for(let i=0;i<n;i+=input.length){
     const count=Math.min(input.length,n-i);
-    input.set(sorted.slice(i,i+count));
+    for(let k=0;k<count;k++)input[k]=ranked[i+k].delta;
     if(wasm.survey_residuals(wasm.survey_input(),count)!==count)throw new Error("Height difference out of range.");
     sum+=output[0]*count;abs+=output[1]*count;squares+=output[2]**2*count;max=Math.max(max,output[3]);
   }
-  for(let i=0;i<n;i++)sorted[i]=Math.abs(sorted[i]);
-  sorted.sort((a,b)=>a-b);
-  return {n,mean:sum/n,mae:abs/n,rmse:Math.sqrt(squares/n),p95:sorted[Math.ceil(n*.95)-1],max};
+  const p95=Math.abs(ranked[n-Math.ceil(n*.95)].delta);
+  return {n,mean:sum/n,mae:abs/n,rmse:Math.sqrt(squares/n),p95,max};
+}
+
+export function residualStats(wasm,rows){
+  return statistics(wasm,rankedRows(rows));
+}
+
+// A blank limit shows all matched points. A numeric limit is strict,
+// in metres, applied to unrounded signed differences of either sign.
+export function aboveLimit(ranked,limit){
+  if(limit===null)return ranked;
+  if(!Number.isFinite(limit) || limit<0)return [];
+  let lo=0,hi=ranked.length;
+  while(lo<hi){
+    const mid=(lo+hi)>>>1;
+    if(Math.abs(ranked[mid].delta)>limit)lo=mid+1;
+    else hi=mid;
+  }
+  return ranked.slice(0,lo);
 }
 
 // Do not require a geoid lookup when both heights are already NAVD88
@@ -89,28 +108,30 @@ export function* groundPoints(cloud){
 export async function assess(wasm,models,surface,points,signal){
   signal?.throwIfAborted();
   const rows=[],reasons=new Map(),proj=projection(wasm);
-  let worst=null;
   for(const p of points){
     const row={point:p,...compare(wasm,proj,models,surface,p)};
     rows.push(row);
     if(row.reason)reasons.set(row.reason,(reasons.get(row.reason)||0)+1);
-    else if(!worst || Math.abs(row.delta)>Math.abs(worst.delta))worst=row;
     if(rows.length%4096===0){
       await new Promise(resolve=>setTimeout(resolve,0));
       signal?.throwIfAborted();
     }
   }
-  return {rows,reasons,worst,stats:residualStats(wasm,rows)};
+  const ranked=rankedRows(rows);
+  return {rows,reasons,ranked,worst:ranked[0]??null,stats:statistics(wasm,ranked)};
 }
 
-export function differenceCSV(surface,rows){
+export function differenceCSV(surface,rows,limit=null){
   const out=["name,source_frame_epsg,source_epoch,source_height_m,height_type,source_model,grid_epsg,grid_epoch,grid_model,easting_m,northing_m,point_navd88_m,terrain_navd88_m,terrain_minus_point_m,reason,source_grid_epsg,source_easting_m,source_northing_m,source_longitude_deg,source_latitude_deg"];
+  if(limit!==null)out[0]+=",limit_m,absolute_difference_rank";
   const {g}=surface;
   const quote=s=>'"'+s.replaceAll('"','""')+'"';
   for(const row of rows){
     const {point:p,east,north,H,z,delta,reason}=row;
-    out.push([quote(p.name),p.frame,p.epoch,p.h,p.kind,p.kind==="navd88"?p.model:"",g.epsg,g.epoch,g.model,
-              east,north,H,z,delta,quote(reason||""),p.grid?.epsg,p.grid?.east,p.grid?.north,p.lon,p.lat].join(","));
+    const cells=[quote(p.name),p.frame,p.epoch,p.h,p.kind,p.kind==="navd88"?p.model:"",g.epsg,g.epoch,g.model,
+                 east,north,H,z,delta,quote(reason||""),p.grid?.epsg,p.grid?.east,p.grid?.north,p.lon,p.lat];
+    if(limit!==null)cells.push(limit,out.length);
+    out.push(cells.join(","));
   }
   return out.join("\r\n")+"\r\n";
 }

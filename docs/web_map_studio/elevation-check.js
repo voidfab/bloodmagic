@@ -1,7 +1,7 @@
 import {readTiff} from "./geotiff.js";
 import {readCloud} from "./lidar.js";
 import {fromGrid,modelNames} from "./reference.js";
-import {assessmentSurface,compatible,assess,groundPoints,differenceCSV} from "./height-check.js";
+import {assessmentSurface,compatible,assess,groundPoints,differenceCSV,aboveLimit} from "./height-check.js";
 import {automaticRange,drawResiduals,drawHistogram,reliefImage} from "./height-plot.js";
 import {sign,fmt} from "./control-plots.js";
 import {download} from "./field.js";
@@ -24,16 +24,32 @@ export class ElevationCheck {
     this.dialog=document.getElementById("elevation-check");
     this.dialog.onclose=()=>{
       this.controller?.abort();
-      this.result=this.surface=this.image=this.pick=this.selected=null;
+      this.result=this.surface=this.image=this.pick=this.selected=this.shown=null;
     };
     $("points").onchange=$("grid").onchange=()=>this.calculate();
     $("range").onchange=()=>this.draw();
     $("export").onclick=()=>download("terrain-check.csv",differenceCSV(this.surface,this.result.rows),"text/csv");
+    $("limit").oninput=()=>this.filter();
+    $("prev").onclick=()=>this.select(this.rank-1);
+    $("next").onclick=()=>this.select(this.rank+1);
+    $("flagged").onclick=()=>download("flagged-heights.csv",differenceCSV(this.surface,this.shown,this.limit),"text/csv");
+    $("spatial").onkeydown=e=>{
+      if(!this.selected || e.altKey || e.ctrlKey || e.metaKey)return;
+      switch(e.key){
+        case "ArrowLeft":this.select(this.rank-1);break;
+        case "ArrowRight":this.select(this.rank+1);break;
+        case "Home":this.select(0);break;
+        case "End":this.select(this.shown.length-1);break;
+        case "Enter":this.inspect();break;
+        default:return;
+      }
+      e.preventDefault();e.stopPropagation();
+    };
     $("spatial").onclick=e=>{
       const r=$("spatial").getBoundingClientRect(),hit=this.pick?.(e.clientX-r.left,e.clientY-r.top);
-      if(hit){this.selected=hit;this.draw();}
+      if(hit)this.select(this.shown.indexOf(hit));
     };
-    $("worst").onclick=()=>{this.selected=this.result.worst;this.draw();};
+    $("worst").onclick=()=>this.select(0);
     $("inspect").onclick=()=>this.inspect();
     new ResizeObserver(()=>{if(this.dialog.open)this.draw();}).observe($("spatial"));
   }
@@ -50,7 +66,7 @@ export class ElevationCheck {
     $("grid").value=valid&&!ground&&this.control.terrainScene!=="rim"?"local":"rim";
     $("points").value=ground?"rim":this.control.index<0 && this.control.result?"single":
       this.control.imported?"list":local && valid?"local":"rim";
-    $("range").value="0";
+    $("range").value="0";$("limit").value="";
     this.dialog.showModal();
     this.calculate();
   }
@@ -75,7 +91,7 @@ export class ElevationCheck {
   async calculate(){
     this.controller?.abort();
     const {signal}=this.controller=new AbortController();
-    this.result=null;this.pick=null;
+    this.result=this.pick=this.selected=this.shown=null;
     $("content").hidden=true;$("export").disabled=true;
     set("status","Reading survey…");set("note","");
     try{
@@ -93,8 +109,9 @@ export class ElevationCheck {
         origin?"Same USGS survey. These values describe internal agreement.":"Use independent checkpoints to assess accuracy.";
       const note="NAVD88 · "+modelNames[surface.g.model]+" · NAD83(2011) at 2010.00. ";
       set("note",note+info+(n?" Edge bars include values beyond the scale.":""));
-      set("status",!rows.length?"No ground returns (class 2) in this cloud.":
-        count(n)+" of "+count(rows.length)+" matched"+(reason?" · "+reason:""));
+      this.status=!rows.length?"No ground returns (class 2) in this cloud.":
+        count(n)+" of "+count(rows.length)+" matched"+(reason?" · "+reason:"");
+      set("status",this.status);
       $("export").disabled=!rows.length;
       if(!n)return;
       set("n",count(n)+(n===1?" point":" points"));
@@ -103,17 +120,50 @@ export class ElevationCheck {
       for(const key of ["mae","rmse","p95"])set(key,fmt(stats[key]));
       this.image=reliefImage(surface);
       $("content").hidden=false;
-      this.draw();
+      this.filter();
     }catch(e){
       if(!signal.aborted)set("status",e.message);
     }
   }
+  filter(){
+    if(!this.result?.stats)return;
+    const input=$("limit");
+    this.limit=input.validity.badInput?NaN:input.value===""?null:input.valueAsNumber;
+    this.shown=aboveLimit(this.result.ranked,this.limit);
+    const n=this.shown.length;
+    let status=this.status;
+    if(!input.validity.valid)status+=" · Enter a non-negative limit in metres";
+    else if(this.limit!==null)status+=" · "+count(n)+" flagged · Statistics include all matched points";
+    set("status",status);
+    $("flagged").disabled=!n || this.limit===null;
+    this.select(Math.max(0,this.shown.indexOf(this.selected)));
+  }
+  select(i){
+    this.rank=Math.max(0,Math.min(this.shown.length-1,i));
+    this.selected=this.shown[this.rank]??null;
+    this.draw();
+  }
   draw(){
-    if(!this.result?.stats || !this.selected || $("content").hidden)return;
-    const range=Number($("range").value)||automaticRange(this.result.stats.p95);
+    if(!this.result?.stats || !this.shown || $("content").hidden)return;
+    // A narrow full-survey range can saturate every flagged return.
+    // Give the limit room on both sides unless a fixed scale was chosen.
+    const span=this.shown.length && this.limit>0?1.5*this.limit:0;
+    const range=Number($("range").value)||automaticRange(Math.max(this.result.stats.p95,span));
     const r=this.selected;
-    this.pick=drawResiduals(this.surface,this.image,this.result,r,range);
-    drawHistogram(this.result,range);
+    this.pick=drawResiduals(this.surface,this.image,this.shown,r,range);
+    drawHistogram(this.result,range,this.limit);
+    $("prev").disabled=!this.rank;
+    $("next").disabled=this.rank>=this.shown.length-1;
+    $("inspect").disabled=!r;
+    set("rank",r?count(this.rank+1)+" / "+count(this.shown.length):"0 / 0");
+    if(!r){
+      $("worst").hidden=true;
+      set("selection","No flagged points");
+      for(const id of ["name","delta","height","reference","position"])set(id,"—");
+      $("delta").style.color="";
+      set("zone","UTM · m");
+      return;
+    }
     set("selection",r===this.result.worst?"Largest difference":"Selected point");
     $("worst").hidden=r===this.result.worst;
     set("name",r.point.name);set("delta",sign(r.delta,3)+" m");

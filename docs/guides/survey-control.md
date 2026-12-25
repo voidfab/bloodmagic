@@ -82,6 +82,12 @@ NAVD88 input requires NAD83(2011), epoch 2010.00 and a source model of `geoid12b
 - Select a point on the shaded grid or use **Select largest**. Adjust the range to see smaller differences. The end bars include the tails. Changing the scale leaves all statistics unchanged.
 - Choose **Observation list** or **Selected** as the reference source to check your own points. The four bundled monuments lie outside the small crater grid. **Export CSV** preserves the original coordinates as well as the comparison grid location. Excluded points get a reason and do not contribute to the statistics.
 
+### Review large differences
+
+Enter a limit in **Flag |Δ| above**, in metres. The check uses the absolute difference before rounding and excludes values equal to the limit. For example, entering `1` shows 152 of the 23,187 example returns. Choose a limit appropriate to your own work. Clear the box to see all matched points again.
+
+The arrows step from the largest absolute difference to the smallest. With the map focused, use Left, Right, Home or End to move through the results and Enter to inspect a return. The map and **Export flagged** follow the limit. The statistics, histogram and **Export all CSV** keep the complete comparison. The flagged CSV records the limit and rank. The automatic colour range expands to show larger differences, and you can select a fixed scale to compare views.
+
 For local data, open **Terrain → Open data → Coordinates, units and remote tiles**. Set the documented NAD83(2011) epoch and NAVD88 geoid before loading the elevation GeoTIFF. Repeat for the LAS or LAZ cloud. Declare a generic NAD83 UTM grid as NAD83(2011) only if its survey record supports that choice. The elevation check requires epoch 2010.00, a registered metre UTM grid and NAVD88 metadata. Raster height units are converted to metres. Laser heights must be in metres. Ground checks use the retained class 2 sample of a large file.
 
 The LiDAR cross-section hides the terrain trace when the declared coordinate epochs or geoids differ. Use **Check elevations** to reconcile supported geoid models. Bring both surveys to the same epoch before comparing them.

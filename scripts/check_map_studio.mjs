@@ -20,7 +20,7 @@ import {clipLine,stations,cloudFrame,traceConflict} from "../docs/web_map_studio
 
 import {GeoidModel,frames,monuments,rimReturn,frameTransform,sourceGrid,fromGrid,solve,mapGrid,nadZone} from "../docs/web_map_studio/reference.js";
 import {readControlCSV,template,controlCSV,report} from "../docs/web_map_studio/reference-csv.js";
-import {assessmentSurface,residualStats,groundPoints,assess,differenceCSV} from "../docs/web_map_studio/height-check.js";
+import {assessmentSurface,residualStats,groundPoints,assess,differenceCSV,aboveLimit} from "../docs/web_map_studio/height-check.js";
 import {transect} from "../docs/web_map_studio/control-plots.js";
 import {ControlViewport,observationBounds} from "../docs/web_map_studio/control-map.js";
 
@@ -474,7 +474,16 @@ test("compare DEM against all ground returns on the original grid, independently
   const src=await readTiff(new Blob([file("data/rim-elevation.tif")]));
   const cloud=await readCloud(wasm,new Blob([file("data/rim.las.gz")]));
   const grid=assessmentSurface({...src,registration},"NAVD88");
-  const {stats,worst,reasons}=await assess(wasm,models,grid,groundPoints({...cloud,registration}));
+  const {stats,worst,reasons,ranked}=await assess(wasm,models,grid,groundPoints({...cloud,registration}));
+  assert.equal(aboveLimit(ranked,1).length,152);
+  assert.equal(aboveLimit(ranked,2).length,17);
+  assert.equal(aboveLimit(ranked,stats.max).length,0);
+  assert.equal(ranked[0],worst);
+  assert.equal(ranked[1].point.name,"LiDAR 84198");
+  const flagged=differenceCSV(grid,aboveLimit(ranked,3),3).trim().split(/\r?\n/);
+  assert.equal(flagged.length,5);
+  assert.match(flagged[0],/limit_m,absolute_difference_rank$/);
+  assert.match(flagged[4],/,3,4$/);
   assert.equal(stats.n,23187);assert.equal(reasons.size,0);
   close(stats.mean,.009867621649273302);close(stats.mae,.07794972875858712);
   close(stats.rmse,.1766122435300875);close(stats.p95,.24369396403153587);
@@ -502,6 +511,15 @@ test("compare DEM against all ground returns on the original grid, independently
   assert.throws(()=>assessmentSurface(src,"NAVD88"),/NAD83/);
   assert.throws(()=>assessmentSurface({...src,registration},"Datum unknown"),/NAVD88/);
   assert.throws(()=>[...groundPoints(cloud)],/NAVD88/);
+});
+
+test("review thresholds compare absolute values before display rounding and exclude ties at the limit",()=>{
+  const ranked=[-1, .201, -.20009, .2, -.2, 0].map(delta=>({delta}));
+  assert.equal(aboveLimit(ranked,null),ranked);
+  assert.deepEqual(aboveLimit(ranked,.2),ranked.slice(0,3));
+  assert.deepEqual(aboveLimit(ranked,0),ranked.slice(0,5));
+  for(const invalid of [NaN,Infinity,-1])assert.deepEqual(aboveLimit(ranked,invalid),[]);
+  assert.equal(ranked.length,6);
 });
 
 test("height checks reconcile geoid models, respect rotated rasters and leave no-data rows blank",async()=>{
