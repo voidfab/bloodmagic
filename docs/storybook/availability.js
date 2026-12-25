@@ -137,7 +137,10 @@ const StudioAvailability = (() => {
     bm_rf_channel: ["web_sigint_sdr", 3, "Fresnel & RF Link Budget"],
     bm_lqr_dare: ["web_flight_control", 1, "DARE LQR / LQG optimal control"],
     bm_mavlink_wire: ["web_flight_control", 2, "MAVLink v2 framing (redacted)"],
-    bm_motion_traj: ["web_flight_control", 3, "Dubins & 7-seg S-curve traj"]
+    bm_motion_traj: ["web_flight_control", 3, "Dubins & 7-seg S-curve traj"],
+    bm_cbor_cose: ["web_crypto_wire", 1, "RFC 8949 CDE CBOR & COSE"],
+    bm_aead_hkdf: ["web_crypto_wire", 2, "RFC 8439 ChaCha20-Poly1305 & HKDF"],
+    bm_ssh_wire: ["web_crypto_wire", 3, "OpenSSH SSHSIG & cert-v01"]
   };
 
   // Only describe a platform requirement when the example really needs it.

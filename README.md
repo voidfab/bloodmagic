@@ -94,6 +94,7 @@ Open the [Playground](https://voidfab.github.io/bloodmagic/) or run `python3 -m 
 | **Storage Engine Studio** | `docs/web_storage_engine/` | `bm_lsm_memtable` + `bm_prob_sketch` + `bm_consistent_ring` + `bm_wal_frames` | `31.2 KB` | LSM-Tree SSTable CRC32C & leveled compaction w/ tombstone GC, Blocked Bloom/HLL++/Count-Min/Quantile/MinHash, zone-aware Hash Ring + Maglev O(1) & 4KB slotted-page S3-FIFO cache (`0.70 ms` native Metal) |
 | **SIGINT SDR Studio** | `docs/web_sigint_sdr/` | `bm_sdr_iq` + `bm_rf_demod` + `bm_adsb_ais` + `bm_rf_channel` | `30.4 KB` | Studio #70 Milestone: Complex I/Q DDC/CIC/IRR/Welch waterfall, BPSK/QPSK/16-QAM/CPFSK + Costas CFO lock, Mode-S ADS-B CRC-24 1-bit repair & AIS `!AIVDM` (`framing_only:true`, redacted), Friis/Two-Ray/Fresnel/ITU-R link budget (`0.79 ms` native Metal) |
 | **Flight Control Studio** | `docs/web_flight_control/` | `bm_ekf_fusion` + `bm_lqr_dare` + `bm_mavlink_wire` + `bm_motion_traj` | `31.2 KB` | 250+ Primitives Milestone (`253/71`): Mahony AHRS + 9-state Joseph EKF w/ Mahalanobis GPS spoof gate, SDA DARE/LQR/LQG stabilization, MAVLink v2 (`framing_only:true`, redacted), 6-word Dubins + 7-seg S-curve (`0.75 ms` native Metal) |
+| **Crypto Wire Studio** | `docs/web_crypto_wire/` | `bm_asn1_x509` + `bm_cbor_cose` + `bm_aead_hkdf` + `bm_ssh_wire` | `31.3 KB` | Strict ASN.1 DER/X.509v3 (`framing_only:true`, redacted), RFC 8949 CDE CBOR & COSE_Sign1/Mac0, RFC 8439 ChaCha20-Poly1305 + HKDF-SHA256 (`secrets_redacted:true`), OpenSSH `SSHSIG` & `cert-v01` (`0.76 ms` native Metal) |
 
 ## Repository Layout
 
