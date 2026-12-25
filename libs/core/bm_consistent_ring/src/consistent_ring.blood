@@ -1,0 +1,1786 @@
+// MIT License - Copyright (c) 2026 VoidFab Contributors
+// Pure deterministic Consistent Hashing, Maglev & Fault-Domain Shard Placement Engine.
+
+namespace bm_consistent_ring
+
+/// Canonical schema version emitted by `HashRing.snapshot_json`.
+pub const SNAPSHOT_SCHEMA: str = "bm.consistent_ring.v1"
+/// Canonical schema version emitted by `MaglevTable.snapshot_json`.
+pub const MAGLEV_SNAPSHOT_SCHEMA: str = "bm.consistent_ring.maglev.v1"
+/// Maximum number of nodes supported in a single ring or Maglev table.
+pub const MAX_NODES: u64 = 1024u64
+/// Maximum weight allowed per node.
+pub const MAX_WEIGHT: u32 = 1000u32
+/// Maximum effective virtual nodes (`vnodes * weight`) allowed per node.
+pub const MAX_VNODES_PER_NODE: u32 = 16384u32
+/// Maximum total virtual points allowed across the entire ring.
+pub const MAX_TOTAL_RING_POINTS: u64 = 131072u64
+/// Default base virtual node count per unit weight.
+pub const DEFAULT_VNODES: u32 = 128u32
+/// Maximum prime table size permitted for `MaglevTable`.
+pub const MAX_MAGLEV_TABLE_SIZE: u32 = 65537u32
+/// Standard Maglev prime table size: 251.
+pub const MAGLEV_SIZE_251: u32 = 251u32
+/// Standard Maglev prime table size: 1021.
+pub const MAGLEV_SIZE_1021: u32 = 1021u32
+/// Standard Maglev prime table size: 4093.
+pub const MAGLEV_SIZE_4093: u32 = 4093u32
+/// Standard Maglev prime table size: 65521.
+pub const MAGLEV_SIZE_65521: u32 = 65521u32
+
+priv const HASH_SEED_DEFAULT: u64 = 0x243f6a8885a308d3u64
+priv const HASH_SEED_VNODE: u64 = 0x564e4f44455f5631u64
+priv const HASH_SEED_MAGLEV_OFFSET: u64 = 0x4d41474c45565f31u64
+priv const HASH_SEED_MAGLEV_SKIP: u64 = 0x4d41474c45565f32u64
+priv const HASH_SEED_HRW: u64 = 0x4852575f52454e44u64
+priv const EMPTY_SLOT: u32 = 0xffffffffu32
+priv const TWO_POW_53_PLUS_1: f64 = 9007199254740993.0f64
+priv const JUMP_MULT: u64 = 2862933555777941757u64
+priv const JUMP_SCALE: f64 = 2147483648.0f64
+
+/// Deterministic error codes returned by ring, Maglev, HRW, and audit operations.
+@derive(Copy)
+pub enum RingError {
+    EmptyRing,
+    NoHealthyNodes,
+    DuplicateNode,
+    NodeNotFound,
+    InvalidNodeId,
+    InvalidWeight,
+    InvalidVnodeCount,
+    InvalidReplicationFactor,
+    InvalidMaglevSize,
+    InvalidBucketCount,
+    LengthMismatch,
+    CapacityExceeded,
+}
+
+/// Physical or logical cluster node with fault-domain and weighting metadata.
+pub struct RingNode {
+    pub id: str,
+    pub zone: str,
+    pub rack: str,
+    pub weight: u32,
+    pub vnodes: u32,
+    pub healthy: bool,
+}
+
+/// Constructs a healthy `RingNode` whose rack defaults to `zone`.
+pub fn RingNode.new(id: str, zone: str, weight: u32, vnodes: u32) -> RingNode {
+    RingNode {
+        id: id.clone(),
+        zone: zone.clone(),
+        rack: zone.clone(),
+        weight: weight,
+        vnodes: vnodes,
+        healthy: true,
+    }
+}
+
+/// Constructs a `RingNode` with explicit `zone`, `rack`, and `healthy` flags.
+pub fn RingNode.with_rack(
+    id: str,
+    zone: str,
+    rack: str,
+    weight: u32,
+    vnodes: u32,
+    healthy: bool,
+) -> RingNode {
+    RingNode {
+        id: id.clone(),
+        zone: zone.clone(),
+        rack: rack.clone(),
+        weight: weight,
+        vnodes: vnodes,
+        healthy: healthy,
+    }
+}
+
+priv fn clone_node(nd: RingNode) -> RingNode {
+    RingNode {
+        id: nd.id.clone(),
+        zone: nd.zone.clone(),
+        rack: nd.rack.clone(),
+        weight: nd.weight,
+        vnodes: nd.vnodes,
+        healthy: nd.healthy,
+    }
+}
+
+/// A single 64-bit sorted virtual point on the consistent hash ring.
+@derive(Copy)
+pub struct RingPoint {
+    pub hash: u64,
+    pub node_idx: u64,
+    pub vnode_idx: u32,
+}
+
+/// Deterministic Virtual-Node Consistent Hash Ring with fault-domain replica placement.
+pub struct HashRing {
+    nodes: Vec<RingNode>,
+    points: Vec<RingPoint>,
+}
+
+/// Google Maglev O(1) consistent-hashing lookup table over a prime slot count `M`.
+pub struct MaglevTable {
+    table_size: u32,
+    backends: Vec<str>,
+    lookup_table: Vec<u32>,
+}
+
+/// Per-node load summary inside a `DistributionReport`.
+pub struct NodeLoad {
+    pub node_id: str,
+    pub count: u64,
+    pub share: f64,
+}
+
+/// Placement balance statistics across a set of routed keys or table slots.
+pub struct DistributionReport {
+    pub total_keys: u64,
+    pub node_count: u64,
+    pub counts: Vec<NodeLoad>,
+    pub min_count: u64,
+    pub max_count: u64,
+    pub mean_count: f64,
+    pub std_dev: f64,
+    pub cv: f64,
+    pub gini: f64,
+    pub max_to_mean_skew: f64,
+}
+
+/// Key movement report comparing before and after placement assignments.
+@derive(Copy)
+pub struct ChurnReport {
+    pub total_keys: u64,
+    pub moved_keys: u64,
+    pub retained_keys: u64,
+    pub churn_fraction: f64,
+    pub retained_fraction: f64,
+}
+
+@derive(Copy)
+priv struct HrwEntry {
+    node_idx: u64,
+    score: f64,
+}
+
+// ===========================================================================
+// Deterministic 64-Bit Hashing & String Ordering Helpers
+// ===========================================================================
+
+priv fn rotl64(x: u64, r: u64) -> u64 {
+    (x << r) | (x >> (64u64 - r))
+}
+
+priv fn mix64(v: u64) -> u64 {
+    let x = v
+    x = (x ^ (x >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    x = (x ^ (x >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
+    x ^ (x >> 31u64)
+}
+
+/// Computes a deterministic, high-avalanche 64-bit hash of `data` mixed with `seed`.
+pub fn hash64_seeded(data: str, seed: u64) -> u64 {
+    let len = data.len()
+    let h = mix64(seed ^ len.wrapping_mul(0x9e3779b97f4a7c15u64))
+    let blocks = len / 8u64
+    for bi in 0u64..blocks {
+        let base = bi * 8u64
+        let k = data.byte(base).to_u64()
+            | (data.byte(base + 1u64).to_u64() << 8u64)
+            | (data.byte(base + 2u64).to_u64() << 16u64)
+            | (data.byte(base + 3u64).to_u64() << 24u64)
+            | (data.byte(base + 4u64).to_u64() << 32u64)
+            | (data.byte(base + 5u64).to_u64() << 40u64)
+            | (data.byte(base + 6u64).to_u64() << 48u64)
+            | (data.byte(base + 7u64).to_u64() << 56u64)
+        k = k.wrapping_mul(0x87c37b91114253d5u64)
+        k = rotl64(k, 31u64)
+        k = k.wrapping_mul(0x4cf5ad432745937fu64)
+        h = h ^ k
+        h = rotl64(h, 27u64)
+        h = h.wrapping_mul(5u64).wrapping_add(0x52dce729u64)
+    }
+    let tail_start = blocks * 8u64
+    let rem = len - tail_start
+    if rem > 0u64 {
+        let tail = 0u64
+        for ti in 0u64..rem {
+            tail = tail | (data.byte(tail_start + ti).to_u64() << (ti * 8u64))
+        }
+        tail = tail.wrapping_mul(0x87c37b91114253d5u64)
+        tail = rotl64(tail, 31u64)
+        tail = tail.wrapping_mul(0x4cf5ad432745937fu64)
+        h = h ^ tail
+    }
+    mix64(h ^ len)
+}
+
+/// Computes the default deterministic 64-bit hash of `data`.
+pub fn hash64(data: str) -> u64 {
+    hash64_seeded(data, HASH_SEED_DEFAULT)
+}
+
+priv fn hash_vnode(node_id: str, vnode_idx: u32) -> u64 {
+    let idx_mix = mix64(vnode_idx.to_u64().wrapping_add(1u64).wrapping_mul(0x9e3779b97f4a7c15u64))
+    let seed = HASH_SEED_VNODE ^ idx_mix
+    mix64(hash64_seeded(node_id, seed) ^ rotl64(idx_mix, 17u64))
+}
+
+priv fn hash_pair(a: str, b: str, seed: u64) -> u64 {
+    let ha = hash64_seeded(a, seed)
+    let hb = hash64_seeded(b, seed ^ 0xd6e8feb86659fd93u64)
+    mix64(ha ^ rotl64(hb, 23u64) ^ a.len().wrapping_mul(0x9e3779b97f4a7c15u64))
+}
+
+priv fn str_cmp(a: str, b: str) -> i32 {
+    let la = a.len()
+    let lb = b.len()
+    let min_len = if la < lb { la } else { lb }
+    for i in 0u64..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return -1i32
+        }
+        if ba > bb {
+            return 1i32
+        }
+    }
+    if la < lb {
+        -1i32
+    } else if la > lb {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn str_vec_contains(items: [str], target: str) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn u64_vec_contains(items: [u64], target: u64) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sort_str_vec(mut items: Vec<str>) {
+    let n = items.len()
+    if n <= 1u64 {
+        return
+    }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift_down_str(mut items, i, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let first = items[0u64].clone()
+        let last = items[end].clone()
+        items[0u64] = last
+        items[end] = first
+        sift_down_str(mut items, 0u64, end)
+    }
+}
+
+priv fn sift_down_str(mut items: Vec<str>, start: u64, end: u64) {
+    let root = start
+    while true {
+        let left = root * 2u64 + 1u64
+        if left >= end {
+            break
+        }
+        let swap_idx = root
+        if str_cmp(items[swap_idx], items[left]) < 0i32 {
+            swap_idx = left
+        }
+        let right = left + 1u64
+        if right < end && str_cmp(items[swap_idx], items[right]) < 0i32 {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let a = items[root].clone()
+        let b = items[swap_idx].clone()
+        items[root] = b
+        items[swap_idx] = a
+        root = swap_idx
+    }
+}
+
+priv fn sort_u64_vec(mut items: Vec<u64>) {
+    let n = items.len()
+    if n <= 1u64 {
+        return
+    }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift_down_u64(mut items, i, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = items[0u64]
+        items[0u64] = items[end]
+        items[end] = tmp
+        sift_down_u64(mut items, 0u64, end)
+    }
+}
+
+priv fn sift_down_u64(mut items: Vec<u64>, start: u64, end: u64) {
+    let root = start
+    while true {
+        let left = root * 2u64 + 1u64
+        if left >= end {
+            break
+        }
+        let swap_idx = root
+        if items[swap_idx] < items[left] {
+            swap_idx = left
+        }
+        let right = left + 1u64
+        if right < end && items[swap_idx] < items[right] {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tmp = items[root]
+        items[root] = items[swap_idx]
+        items[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+// ===========================================================================
+// HashRing Internal Ordering & Rebuild
+// ===========================================================================
+
+priv fn validate_node_params(id: str, weight: u32, vnodes: u32) -> Result<u32, RingError> {
+    if id.len() == 0u64 {
+        return .Err(.InvalidNodeId)
+    }
+    if weight == 0u32 || weight > MAX_WEIGHT {
+        return .Err(.InvalidWeight)
+    }
+    if vnodes == 0u32 || vnodes > MAX_VNODES_PER_NODE {
+        return .Err(.InvalidVnodeCount)
+    }
+    let eff = weight.to_u64() * vnodes.to_u64()
+    if eff > MAX_VNODES_PER_NODE.to_u64() {
+        return .Err(.CapacityExceeded)
+    }
+    .Ok(eff.to_u32())
+}
+
+priv fn find_node_idx(nodes: [RingNode], node_id: str) -> Option<u64> {
+    let lo = 0u64
+    let hi = nodes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let cmp = str_cmp(nodes[mid].id, node_id)
+        if cmp == 0i32 {
+            return .Some(mid)
+        }
+        if cmp < 0i32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn point_less(a: RingPoint, b: RingPoint) -> bool {
+    if a.hash != b.hash {
+        a.hash < b.hash
+    } else if a.node_idx != b.node_idx {
+        // `nodes` is sorted canonically by `id`, so `node_idx` ordering matches `id` ordering.
+        a.node_idx < b.node_idx
+    } else {
+        a.vnode_idx < b.vnode_idx
+    }
+}
+
+priv fn sift_down_points(mut pts: Vec<RingPoint>, start: u64, end: u64) {
+    let root = start
+    while true {
+        let left = root * 2u64 + 1u64
+        if left >= end {
+            break
+        }
+        let swap_idx = root
+        if point_less(pts[swap_idx], pts[left]) {
+            swap_idx = left
+        }
+        let right = left + 1u64
+        if right < end && point_less(pts[swap_idx], pts[right]) {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tmp = pts[root]
+        pts[root] = pts[swap_idx]
+        pts[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_points(mut pts: Vec<RingPoint>) {
+    let n = pts.len()
+    if n <= 1u64 {
+        return
+    }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift_down_points(mut pts, i, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = pts[0u64]
+        pts[0u64] = pts[end]
+        pts[end] = tmp
+        sift_down_points(mut pts, 0u64, end)
+    }
+}
+
+priv fn rebuild_ring_points(nodes: [RingNode]) -> Result<Vec<RingPoint>, RingError> {
+    let total_pts = 0u64
+    for i in 0u64..nodes.len() {
+        let eff = nodes[i].weight.to_u64() * nodes[i].vnodes.to_u64()
+        if eff > MAX_TOTAL_RING_POINTS || total_pts > MAX_TOTAL_RING_POINTS - eff {
+            return .Err(.CapacityExceeded)
+        }
+        total_pts += eff
+    }
+    let pts: Vec<RingPoint> = []
+    for ni in 0u64..nodes.len() {
+        let eff = nodes[ni].weight.to_u64() * nodes[ni].vnodes.to_u64()
+        let nid = nodes[ni].id
+        for vi in 0u64..eff {
+            let vidx = vi.to_u32()
+            pts.push(RingPoint {
+                hash: hash_vnode(nid, vidx),
+                node_idx: ni,
+                vnode_idx: vidx,
+            })
+        }
+    }
+    sort_points(mut pts)
+    .Ok(pts)
+}
+
+priv fn insert_node_sorted(mut nodes: Vec<RingNode>, node: RingNode) {
+    let lo = 0u64
+    let hi = nodes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if str_cmp(nodes[mid].id, node.id) < 0i32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    nodes.push(clone_node(node))
+    let idx = nodes.len() - 1u64
+    while idx > lo {
+        let prev = clone_node(nodes[idx - 1u64])
+        nodes[idx] = prev
+        idx -= 1u64
+    }
+    nodes[lo] = clone_node(node)
+}
+
+priv fn remove_node_at(mut nodes: Vec<RingNode>, pos: u64) -> RingNode {
+    let removed = clone_node(nodes[pos])
+    let last = nodes.len() - 1u64
+    let i = pos
+    while i < last {
+        let nxt = clone_node(nodes[i + 1u64])
+        nodes[i] = nxt
+        i += 1u64
+    }
+    let _ = try { nodes.pop()? } catch { std.NotFound { .. } => clone_node(removed) }
+    removed
+}
+
+priv fn clockwise_start_idx(points: [RingPoint], key_hash: u64) -> u64 {
+    let lo = 0u64
+    let hi = points.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if points[mid].hash < key_hash {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == points.len() { 0u64 } else { lo }
+}
+
+priv fn has_zone_rack_pair(zones: [str], racks: [str], zone: str, rack: str) -> bool {
+    for i in 0u64..zones.len() {
+        if zones[i] == zone && racks[i] == rack {
+            return true
+        }
+    }
+    false
+}
+
+// ===========================================================================
+// HashRing Public API
+// ===========================================================================
+
+/// Creates an empty `HashRing`.
+pub fn HashRing.new() -> HashRing {
+    HashRing {
+        nodes: [],
+        points: [],
+    }
+}
+
+/// Returns the total number of registered nodes (healthy and unhealthy).
+pub fn HashRing.node_count(ring: HashRing) -> u64 {
+    ring.nodes.len()
+}
+
+/// Returns the number of currently healthy nodes on the ring.
+pub fn HashRing.healthy_node_count(ring: HashRing) -> u64 {
+    let count = 0u64
+    for i in 0u64..ring.nodes.len() {
+        if ring.nodes[i].healthy {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Returns the total number of virtual points on the ring.
+pub fn HashRing.point_count(ring: HashRing) -> u64 {
+    ring.points.len()
+}
+
+/// Looks up a node by `node_id`.
+pub fn HashRing.get_node(ring: HashRing, node_id: str) -> Option<RingNode> {
+    match find_node_idx(ring.nodes.view_of(), node_id) {
+        .Some(idx) => .Some(clone_node(ring.nodes[idx])),
+        .None => .None,
+    }
+}
+
+/// Returns all registered nodes in canonical sorted `id` order.
+pub fn HashRing.nodes(ring: HashRing) -> Vec<RingNode> {
+    let out: Vec<RingNode> = []
+    for i in 0u64..ring.nodes.len() {
+        out.push(clone_node(ring.nodes[i]))
+    }
+    out
+}
+
+/// Returns all sorted virtual ring points.
+pub fn HashRing.points(ring: HashRing) -> Vec<RingPoint> {
+    let out: Vec<RingPoint> = []
+    for i in 0u64..ring.points.len() {
+        out.push(ring.points[i])
+    }
+    out
+}
+
+/// Adds a validated node to the ring and updates the sorted virtual-node points.
+pub fn HashRing.add_node(mut ring: HashRing, node: RingNode) -> Result<(), RingError> {
+    if ring.nodes.len() >= MAX_NODES {
+        return .Err(.CapacityExceeded)
+    }
+    let eff = match validate_node_params(node.id, node.weight, node.vnodes) {
+        .Ok(v) => v,
+        .Err(e) => {
+            return .Err(e)
+        },
+    }
+    if find_node_idx(ring.nodes.view_of(), node.id).is_some() {
+        return .Err(.DuplicateNode)
+    }
+    if ring.points.len() > MAX_TOTAL_RING_POINTS - eff.to_u64() {
+        return .Err(.CapacityExceeded)
+    }
+    insert_node_sorted(mut ring.nodes, node)
+    match rebuild_ring_points(ring.nodes.view_of()) {
+        .Ok(pts) => {
+            ring.points = pts
+            .Ok(())
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Removes a node by `node_id` and updates the sorted virtual-node points.
+pub fn HashRing.remove_node(mut ring: HashRing, node_id: str) -> Result<RingNode, RingError> {
+    let idx = match find_node_idx(ring.nodes.view_of(), node_id) {
+        .Some(i) => i,
+        .None => {
+            return .Err(.NodeNotFound)
+        },
+    }
+    let removed = remove_node_at(mut ring.nodes, idx)
+    match rebuild_ring_points(ring.nodes.view_of()) {
+        .Ok(pts) => {
+            ring.points = pts
+            .Ok(removed)
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Marks an existing node healthy or unhealthy without removing its configuration.
+pub fn HashRing.set_node_health(
+    mut ring: HashRing,
+    node_id: str,
+    healthy: bool,
+) -> Result<(), RingError> {
+    let idx = match find_node_idx(ring.nodes.view_of(), node_id) {
+        .Some(i) => i,
+        .None => {
+            return .Err(.NodeNotFound)
+        },
+    }
+    let cur = clone_node(ring.nodes[idx])
+    ring.nodes[idx] = RingNode {
+        id: cur.id,
+        zone: cur.zone,
+        rack: cur.rack,
+        weight: cur.weight,
+        vnodes: cur.vnodes,
+        healthy: healthy,
+    }
+    .Ok(())
+}
+
+/// Updates an existing node's weight and rebuilds the ring points deterministically.
+pub fn HashRing.set_node_weight(
+    mut ring: HashRing,
+    node_id: str,
+    weight: u32,
+) -> Result<(), RingError> {
+    let idx = match find_node_idx(ring.nodes.view_of(), node_id) {
+        .Some(i) => i,
+        .None => {
+            return .Err(.NodeNotFound)
+        },
+    }
+    let cur = clone_node(ring.nodes[idx])
+    let new_eff = match validate_node_params(cur.id, weight, cur.vnodes) {
+        .Ok(v) => v,
+        .Err(e) => {
+            return .Err(e)
+        },
+    }
+    let old_eff = cur.weight.to_u64() * cur.vnodes.to_u64()
+    let other_pts = ring.points.len() - old_eff
+    if other_pts > MAX_TOTAL_RING_POINTS - new_eff.to_u64() {
+        return .Err(.CapacityExceeded)
+    }
+    ring.nodes[idx] = RingNode {
+        id: cur.id,
+        zone: cur.zone,
+        rack: cur.rack,
+        weight: weight,
+        vnodes: cur.vnodes,
+        healthy: cur.healthy,
+    }
+    match rebuild_ring_points(ring.nodes.view_of()) {
+        .Ok(pts) => {
+            ring.points = pts
+            .Ok(())
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Routes a pre-hashed 64-bit key clockwise to the first healthy node on the ring.
+pub fn HashRing.route_hash(ring: HashRing, key_hash: u64) -> Result<str, RingError> {
+    if ring.nodes.is_empty() {
+        return .Err(.EmptyRing)
+    }
+    let total_pts = ring.points.len()
+    let start = clockwise_start_idx(ring.points.view_of(), key_hash)
+    for step in 0u64..total_pts {
+        let idx = (start + step) % total_pts
+        let ni = ring.points[idx].node_idx
+        if ring.nodes[ni].healthy {
+            return .Ok(ring.nodes[ni].id.clone())
+        }
+    }
+    .Err(.NoHealthyNodes)
+}
+
+/// Routes a string key clockwise to the first healthy node on the ring.
+pub fn HashRing.route_key(ring: HashRing, key: str) -> Result<str, RingError> {
+    ring.route_hash(hash64(key))
+}
+
+/// Routes a pre-hashed 64-bit key to up to `rf` distinct healthy replicas.
+/// When `distinct_zones` is `true`, prefers distinct zones first, then distinct `(zone, rack)`
+/// domains, before falling back to additional healthy nodes if fewer domains exist than `rf`.
+pub fn HashRing.route_replicas_hash(
+    ring: HashRing,
+    key_hash: u64,
+    rf: u64,
+    distinct_zones: bool,
+) -> Result<Vec<str>, RingError> {
+    if rf == 0u64 {
+        return .Err(.InvalidReplicationFactor)
+    }
+    if ring.nodes.is_empty() {
+        return .Err(.EmptyRing)
+    }
+    let healthy_total = ring.healthy_node_count()
+    if healthy_total == 0u64 {
+        return .Err(.NoHealthyNodes)
+    }
+    let want = if rf < healthy_total { rf } else { healthy_total }
+    let total_pts = ring.points.len()
+    let start = clockwise_start_idx(ring.points.view_of(), key_hash)
+
+    let chosen_idxs: Vec<u64> = []
+    let chosen_ids: Vec<str> = []
+    let chosen_zones: Vec<str> = []
+    let chosen_racks: Vec<str> = []
+
+    if !distinct_zones {
+        for step in 0u64..total_pts {
+            if chosen_ids.len() >= want {
+                break
+            }
+            let ni = ring.points[(start + step) % total_pts].node_idx
+            if ring.nodes[ni].healthy && !u64_vec_contains(chosen_idxs.view_of(), ni) {
+                chosen_idxs.push(ni)
+                chosen_ids.push(ring.nodes[ni].id.clone())
+            }
+        }
+        return .Ok(chosen_ids)
+    }
+
+    // Pass 1: strictly distinct zones.
+    for step in 0u64..total_pts {
+        if chosen_ids.len() >= want {
+            break
+        }
+        let ni = ring.points[(start + step) % total_pts].node_idx
+        if ring.nodes[ni].healthy
+            && !u64_vec_contains(chosen_idxs.view_of(), ni)
+            && !str_vec_contains(chosen_zones.view_of(), ring.nodes[ni].zone)
+        {
+            chosen_idxs.push(ni)
+            chosen_ids.push(ring.nodes[ni].id.clone())
+            chosen_zones.push(ring.nodes[ni].zone.clone())
+            chosen_racks.push(ring.nodes[ni].rack.clone())
+        }
+    }
+
+    // Pass 2: distinct (zone, rack) pairs if fewer zones exist than `want`.
+    if chosen_ids.len() < want {
+        for step in 0u64..total_pts {
+            if chosen_ids.len() >= want {
+                break
+            }
+            let ni = ring.points[(start + step) % total_pts].node_idx
+            if ring.nodes[ni].healthy
+                && !u64_vec_contains(chosen_idxs.view_of(), ni)
+                && !has_zone_rack_pair(
+                    chosen_zones.view_of(),
+                    chosen_racks.view_of(),
+                    ring.nodes[ni].zone,
+                    ring.nodes[ni].rack,
+                )
+            {
+                chosen_idxs.push(ni)
+                chosen_ids.push(ring.nodes[ni].id.clone())
+                chosen_zones.push(ring.nodes[ni].zone.clone())
+                chosen_racks.push(ring.nodes[ni].rack.clone())
+            }
+        }
+    }
+
+    // Pass 3: fill any remaining slots with distinct healthy nodes.
+    if chosen_ids.len() < want {
+        for step in 0u64..total_pts {
+            if chosen_ids.len() >= want {
+                break
+            }
+            let ni = ring.points[(start + step) % total_pts].node_idx
+            if ring.nodes[ni].healthy && !u64_vec_contains(chosen_idxs.view_of(), ni) {
+                chosen_idxs.push(ni)
+                chosen_ids.push(ring.nodes[ni].id.clone())
+            }
+        }
+    }
+
+    .Ok(chosen_ids)
+}
+
+/// Routes a string key to up to `rf` distinct healthy replicas with optional zone awareness.
+pub fn HashRing.route_replicas(
+    ring: HashRing,
+    key: str,
+    rf: u64,
+    distinct_zones: bool,
+) -> Result<Vec<str>, RingError> {
+    ring.route_replicas_hash(hash64(key), rf, distinct_zones)
+}
+
+/// Routes every key in `keys` through the ring, returning parallel node assignments.
+pub fn HashRing.route_keys(ring: HashRing, keys: [str]) -> Result<Vec<str>, RingError> {
+    if ring.nodes.is_empty() {
+        return .Err(.EmptyRing)
+    }
+    if ring.healthy_node_count() == 0u64 {
+        return .Err(.NoHealthyNodes)
+    }
+    let out: Vec<str> = []
+    for i in 0u64..keys.len() {
+        match ring.route_key(keys[i]) {
+            .Ok(node_id) => out.push(node_id),
+            .Err(e) => {
+                return .Err(e)
+            },
+        }
+    }
+    .Ok(out)
+}
+
+// ===========================================================================
+// Google Maglev O(1) Lookup Table
+// ===========================================================================
+
+/// Returns `true` iff `n` is a prime number (`n >= 2`).
+pub fn is_prime_u32(n: u32) -> bool {
+    if n < 2u32 {
+        return false
+    }
+    if n == 2u32 || n == 3u32 {
+        return true
+    }
+    if n % 2u32 == 0u32 || n % 3u32 == 0u32 {
+        return false
+    }
+    let d = 5u64
+    let n64 = n.to_u64()
+    while d * d <= n64 {
+        if n64 % d == 0u64 || n64 % (d + 2u64) == 0u64 {
+            return false
+        }
+        d += 6u64
+    }
+    true
+}
+
+/// Builds a canonical Google Maglev lookup table with prime size `table_size <= 65537`.
+/// Backends are canonically sorted so insertion order never alters the resulting table.
+pub fn MaglevTable.build(backends: [str], table_size: u32) -> Result<MaglevTable, RingError> {
+    if table_size < 2u32 || table_size > MAX_MAGLEV_TABLE_SIZE || !is_prime_u32(table_size) {
+        return .Err(.InvalidMaglevSize)
+    }
+    if backends.len() == 0u64 {
+        return .Err(.EmptyRing)
+    }
+    if backends.len() > MAX_NODES {
+        return .Err(.CapacityExceeded)
+    }
+    let sorted: Vec<str> = []
+    for i in 0u64..backends.len() {
+        if backends[i].len() == 0u64 {
+            return .Err(.InvalidNodeId)
+        }
+        sorted.push(backends[i].clone())
+    }
+    sort_str_vec(mut sorted)
+    for i in 1u64..sorted.len() {
+        if sorted[i - 1u64] == sorted[i] {
+            return .Err(.DuplicateNode)
+        }
+    }
+
+    let m = table_size.to_u64()
+    let m_minus_1 = m - 1u64
+    let n_backends = sorted.len()
+
+    let offsets: Vec<u64> = []
+    let skips: Vec<u64> = []
+    let next_idx: Vec<u64> = []
+    for i in 0u64..n_backends {
+        let name = sorted[i]
+        let off = hash64_seeded(name, HASH_SEED_MAGLEV_OFFSET) % m
+        let skip = (hash64_seeded(name, HASH_SEED_MAGLEV_SKIP) % m_minus_1) + 1u64
+        offsets.push(off)
+        skips.push(skip)
+        next_idx.push(0u64)
+    }
+
+    let entry: Vec<u32> = []
+    for _s in 0u64..m {
+        entry.push(EMPTY_SLOT)
+    }
+
+    let filled = 0u64
+    while filled < m {
+        for i in 0u64..n_backends {
+            let step = next_idx[i]
+            let c = (offsets[i] + step * skips[i]) % m
+            while entry[c] != EMPTY_SLOT {
+                step += 1u64
+                c = (offsets[i] + step * skips[i]) % m
+            }
+            entry[c] = i.to_u32()
+            next_idx[i] = step + 1u64
+            filled += 1u64
+            if filled == m {
+                break
+            }
+        }
+    }
+
+    .Ok(MaglevTable {
+        table_size: table_size,
+        backends: sorted,
+        lookup_table: entry,
+    })
+}
+
+/// Builds a `MaglevTable` from all currently healthy nodes of `ring`.
+pub fn MaglevTable.from_ring(ring: HashRing, table_size: u32) -> Result<MaglevTable, RingError> {
+    if ring.nodes.is_empty() {
+        return .Err(.EmptyRing)
+    }
+    let healthy: Vec<str> = []
+    for i in 0u64..ring.nodes.len() {
+        if ring.nodes[i].healthy {
+            healthy.push(ring.nodes[i].id.clone())
+        }
+    }
+    if healthy.is_empty() {
+        return .Err(.NoHealthyNodes)
+    }
+    MaglevTable.build(healthy.view_of(), table_size)
+}
+
+/// Returns the prime table size `M`.
+pub fn MaglevTable.table_size(table: MaglevTable) -> u32 {
+    table.table_size
+}
+
+/// Returns the number of backends in the Maglev table.
+pub fn MaglevTable.backend_count(table: MaglevTable) -> u64 {
+    table.backends.len()
+}
+
+/// Returns the canonical sorted list of backend names.
+pub fn MaglevTable.backends(table: MaglevTable) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..table.backends.len() {
+        out.push(table.backends[i].clone())
+    }
+    out
+}
+
+/// Returns the count of unassigned slots (always `0` for a valid constructed table).
+pub fn MaglevTable.unassigned_slot_count(table: MaglevTable) -> u64 {
+    let unassigned = 0u64
+    for i in 0u64..table.lookup_table.len() {
+        if table.lookup_table[i] == EMPTY_SLOT {
+            unassigned += 1u64
+        }
+    }
+    unassigned
+}
+
+/// Performs an `O(1)` lookup using a pre-hashed 64-bit key.
+pub fn MaglevTable.lookup_hash(table: MaglevTable, key_hash: u64) -> str {
+    let slot = key_hash % table.table_size.to_u64()
+    let bi = table.lookup_table[slot].to_u64()
+    table.backends[bi].clone()
+}
+
+/// Performs an `O(1)` lookup for a string key.
+pub fn MaglevTable.lookup(table: MaglevTable, key: str) -> str {
+    table.lookup_hash(hash64(key))
+}
+
+/// Looks up every key in `keys`, returning parallel backend assignments.
+pub fn MaglevTable.lookup_keys(table: MaglevTable, keys: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..keys.len() {
+        out.push(table.lookup(keys[i]))
+    }
+    out
+}
+
+/// Returns a new `MaglevTable` with `backend_id` added.
+pub fn MaglevTable.with_backend_added(
+    table: MaglevTable,
+    backend_id: str,
+) -> Result<MaglevTable, RingError> {
+    let next: Vec<str> = []
+    for i in 0u64..table.backends.len() {
+        next.push(table.backends[i].clone())
+    }
+    next.push(backend_id.clone())
+    MaglevTable.build(next.view_of(), table.table_size)
+}
+
+/// Returns a new `MaglevTable` with `backend_id` removed.
+pub fn MaglevTable.with_backend_removed(
+    table: MaglevTable,
+    backend_id: str,
+) -> Result<MaglevTable, RingError> {
+    let next: Vec<str> = []
+    let found = false
+    for i in 0u64..table.backends.len() {
+        if table.backends[i] == backend_id {
+            found = true
+        } else {
+            next.push(table.backends[i].clone())
+        }
+    }
+    if !found {
+        return .Err(.NodeNotFound)
+    }
+    MaglevTable.build(next.view_of(), table.table_size)
+}
+
+// ===========================================================================
+// Rendezvous (Highest Random Weight / HRW) & Jump Consistent Hash
+// ===========================================================================
+
+/// Computes the deterministic weighted HRW score for `(key, node_id, weight)`.
+/// Higher score wins; for positive weights, selection probability is proportional to `weight`.
+pub fn hrw_score(key: str, node_id: str, weight: u32) -> f64 {
+    if weight == 0u32 {
+        return 0.0f64
+    }
+    let h = hash_pair(key, node_id, HASH_SEED_HRW)
+    let u53 = (h >> 11u64) + 1u64
+    let u = u53.to_f64() / TWO_POW_53_PLUS_1
+    let ln_u = std.f64.ln(u)
+    -(weight.to_f64()) / ln_u
+}
+
+priv fn hrw_entry_better(a: HrwEntry, b: HrwEntry, nodes: [RingNode]) -> bool {
+    if a.score > b.score {
+        true
+    } else if a.score < b.score {
+        false
+    } else {
+        str_cmp(nodes[a.node_idx].id, nodes[b.node_idx].id) < 0i32
+    }
+}
+
+priv fn validate_hrw_nodes(nodes: [RingNode]) -> Result<u64, RingError> {
+    if nodes.len() == 0u64 {
+        return .Err(.EmptyRing)
+    }
+    if nodes.len() > MAX_NODES {
+        return .Err(.CapacityExceeded)
+    }
+    let seen: Vec<str> = []
+    let healthy_count = 0u64
+    for i in 0u64..nodes.len() {
+        if nodes[i].id.len() == 0u64 {
+            return .Err(.InvalidNodeId)
+        }
+        if nodes[i].weight == 0u32 || nodes[i].weight > MAX_WEIGHT {
+            return .Err(.InvalidWeight)
+        }
+        if str_vec_contains(seen.view_of(), nodes[i].id) {
+            return .Err(.DuplicateNode)
+        }
+        seen.push(nodes[i].id.clone())
+        if nodes[i].healthy {
+            healthy_count += 1u64
+        }
+    }
+    if healthy_count == 0u64 {
+        return .Err(.NoHealthyNodes)
+    }
+    .Ok(healthy_count)
+}
+
+/// Selects the single highest-random-weight healthy node for `key` (insertion-order invariant).
+pub fn hrw_select(key: str, nodes: [RingNode]) -> Result<str, RingError> {
+    let _ = match validate_hrw_nodes(nodes) {
+        .Ok(c) => c,
+        .Err(e) => {
+            return .Err(e)
+        },
+    }
+    let has_best = false
+    let best = HrwEntry { node_idx: 0u64, score: 0.0f64 }
+    for i in 0u64..nodes.len() {
+        if !nodes[i].healthy {
+            continue
+        }
+        let cand = HrwEntry {
+            node_idx: i,
+            score: hrw_score(key, nodes[i].id, nodes[i].weight),
+        }
+        if !has_best || hrw_entry_better(cand, best, nodes) {
+            best = cand
+            has_best = true
+        }
+    }
+    .Ok(nodes[best.node_idx].id.clone())
+}
+
+/// Selects the top `k` healthy nodes by HRW score, with optional distinct-zone preference.
+pub fn hrw_top_k(
+    key: str,
+    nodes: [RingNode],
+    k: u64,
+    distinct_zones: bool,
+) -> Result<Vec<str>, RingError> {
+    if k == 0u64 {
+        return .Err(.InvalidReplicationFactor)
+    }
+    let healthy_count = match validate_hrw_nodes(nodes) {
+        .Ok(c) => c,
+        .Err(e) => {
+            return .Err(e)
+        },
+    }
+    let ranked: Vec<HrwEntry> = []
+    for i in 0u64..nodes.len() {
+        if nodes[i].healthy {
+            ranked.push(HrwEntry {
+                node_idx: i,
+                score: hrw_score(key, nodes[i].id, nodes[i].weight),
+            })
+        }
+    }
+    // Insertion sort over healthy entries (<= MAX_NODES), deterministic descending score + id tie-break.
+    for i in 1u64..ranked.len() {
+        let cur = ranked[i]
+        let j = i
+        while j > 0u64 && hrw_entry_better(cur, ranked[j - 1u64], nodes) {
+            ranked[j] = ranked[j - 1u64]
+            j -= 1u64
+        }
+        ranked[j] = cur
+    }
+
+    let want = if k < healthy_count { k } else { healthy_count }
+    let chosen_idxs: Vec<u64> = []
+    let chosen_ids: Vec<str> = []
+    let chosen_zones: Vec<str> = []
+    let chosen_racks: Vec<str> = []
+
+    if !distinct_zones {
+        for i in 0u64..want {
+            chosen_ids.push(nodes[ranked[i].node_idx].id.clone())
+        }
+        return .Ok(chosen_ids)
+    }
+
+    for i in 0u64..ranked.len() {
+        if chosen_ids.len() >= want {
+            break
+        }
+        let ni = ranked[i].node_idx
+        if !str_vec_contains(chosen_zones.view_of(), nodes[ni].zone) {
+            chosen_idxs.push(ni)
+            chosen_ids.push(nodes[ni].id.clone())
+            chosen_zones.push(nodes[ni].zone.clone())
+            chosen_racks.push(nodes[ni].rack.clone())
+        }
+    }
+
+    if chosen_ids.len() < want {
+        for i in 0u64..ranked.len() {
+            if chosen_ids.len() >= want {
+                break
+            }
+            let ni = ranked[i].node_idx
+            if !u64_vec_contains(chosen_idxs.view_of(), ni)
+                && !has_zone_rack_pair(
+                    chosen_zones.view_of(),
+                    chosen_racks.view_of(),
+                    nodes[ni].zone,
+                    nodes[ni].rack,
+                )
+            {
+                chosen_idxs.push(ni)
+                chosen_ids.push(nodes[ni].id.clone())
+                chosen_zones.push(nodes[ni].zone.clone())
+                chosen_racks.push(nodes[ni].rack.clone())
+            }
+        }
+    }
+
+    if chosen_ids.len() < want {
+        for i in 0u64..ranked.len() {
+            if chosen_ids.len() >= want {
+                break
+            }
+            let ni = ranked[i].node_idx
+            if !u64_vec_contains(chosen_idxs.view_of(), ni) {
+                chosen_idxs.push(ni)
+                chosen_ids.push(nodes[ni].id.clone())
+            }
+        }
+    }
+
+    .Ok(chosen_ids)
+}
+
+/// Lamping & Veach (2014) Jump Consistent Hash mapping `key` into `[0, num_buckets)`.
+/// Returns `0` if `num_buckets <= 1`.
+pub fn jump_consistent_hash(key: u64, num_buckets: u32) -> u32 {
+    if num_buckets <= 1u32 {
+        return 0u32
+    }
+    let k = key
+    let b = -1i64
+    let j = 0i64
+    let nb = num_buckets.to_i64()
+    let nb_f = nb.to_f64()
+    while j < nb {
+        b = j
+        k = k.wrapping_mul(JUMP_MULT).wrapping_add(1u64)
+        let denom = ((k >> 33u64) + 1u64).to_f64()
+        let next_f = (b + 1i64).to_f64() * (JUMP_SCALE / denom)
+        if next_f >= nb_f {
+            break
+        }
+        j = next_f.to_i64()
+    }
+    b.to_u32()
+}
+
+/// Checked Jump Consistent Hash rejecting `num_buckets == 0` with `RingError.InvalidBucketCount`.
+pub fn jump_consistent_hash_checked(key: u64, num_buckets: u32) -> Result<u32, RingError> {
+    if num_buckets == 0u32 {
+        return .Err(.InvalidBucketCount)
+    }
+    .Ok(jump_consistent_hash(key, num_buckets))
+}
+
+/// Convenience Jump Consistent Hash over a string key.
+pub fn jump_consistent_hash_str(key: str, num_buckets: u32) -> u32 {
+    jump_consistent_hash(hash64(key), num_buckets)
+}
+
+// ===========================================================================
+// Placement Analytics & Churn Auditor
+// ===========================================================================
+
+priv fn build_distribution_report(
+    assignments: [str],
+    expected_nodes: [str],
+) -> DistributionReport {
+    let unique_nodes: Vec<str> = []
+    for i in 0u64..expected_nodes.len() {
+        if !str_vec_contains(unique_nodes.view_of(), expected_nodes[i]) {
+            unique_nodes.push(expected_nodes[i].clone())
+        }
+    }
+    for i in 0u64..assignments.len() {
+        if !str_vec_contains(unique_nodes.view_of(), assignments[i]) {
+            unique_nodes.push(assignments[i].clone())
+        }
+    }
+    sort_str_vec(mut unique_nodes)
+
+    let n = unique_nodes.len()
+    let raw_counts: Vec<u64> = []
+    for _i in 0u64..n {
+        raw_counts.push(0u64)
+    }
+
+    let total = assignments.len()
+    for i in 0u64..total {
+        let a = assignments[i]
+        let lo = 0u64
+        let hi = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let cmp = str_cmp(unique_nodes[mid], a)
+            if cmp == 0i32 {
+                raw_counts[mid] += 1u64
+                break
+            }
+            if cmp < 0i32 {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+    }
+
+    if n == 0u64 {
+        return DistributionReport {
+            total_keys: total,
+            node_count: 0u64,
+            counts: [],
+            min_count: 0u64,
+            max_count: 0u64,
+            mean_count: 0.0f64,
+            std_dev: 0.0f64,
+            cv: 0.0f64,
+            gini: 0.0f64,
+            max_to_mean_skew: 0.0f64,
+        }
+    }
+
+    let min_c = raw_counts[0u64]
+    let max_c = raw_counts[0u64]
+    let loads: Vec<NodeLoad> = []
+    let sorted_counts: Vec<u64> = []
+    let total_f = total.to_f64()
+
+    for i in 0u64..n {
+        let c = raw_counts[i]
+        if c < min_c {
+            min_c = c
+        }
+        if c > max_c {
+            max_c = c
+        }
+        let share = if total == 0u64 { 0.0f64 } else { c.to_f64() / total_f }
+        loads.push(NodeLoad {
+            node_id: unique_nodes[i].clone(),
+            count: c,
+            share: share,
+        })
+        sorted_counts.push(c)
+    }
+
+    let n_f = n.to_f64()
+    let mean = total_f / n_f
+    let var_sum = 0.0f64
+    for i in 0u64..n {
+        let diff = raw_counts[i].to_f64() - mean
+        var_sum += diff * diff
+    }
+    let std_dev = std.f64.sqrt(var_sum / n_f)
+    let cv = if mean > 0.0f64 { std_dev / mean } else { 0.0f64 }
+    let skew = if mean > 0.0f64 { max_c.to_f64() / mean } else { 0.0f64 }
+
+    sort_u64_vec(mut sorted_counts)
+    let gini = if total == 0u64 || n <= 1u64 {
+        0.0f64
+    } else {
+        let num = 0.0f64
+        for i in 0u64..n {
+            let coef = (2.0f64 * i.to_f64()) + 1.0f64 - n_f
+            num += coef * sorted_counts[i].to_f64()
+        }
+        let raw_g = num / (n_f * total_f)
+        if raw_g < 0.0f64 { 0.0f64 } else { raw_g }
+    }
+
+    DistributionReport {
+        total_keys: total,
+        node_count: n,
+        counts: loads,
+        min_count: min_c,
+        max_count: max_c,
+        mean_count: mean,
+        std_dev: std_dev,
+        cv: cv,
+        gini: gini,
+        max_to_mean_skew: skew,
+    }
+}
+
+/// Computes placement distribution analytics across `assignments` and `expected_nodes`.
+pub fn measure_distribution(assignments: [str], expected_nodes: [str]) -> DistributionReport {
+    build_distribution_report(assignments, expected_nodes)
+}
+
+/// Routes `keys` through `ring` and measures load distribution across all healthy nodes.
+pub fn HashRing.measure_distribution(
+    ring: HashRing,
+    keys: [str],
+) -> Result<DistributionReport, RingError> {
+    let assigned = match ring.route_keys(keys) {
+        .Ok(v) => v,
+        .Err(e) => {
+            return .Err(e)
+        },
+    }
+    let healthy_ids: Vec<str> = []
+    for i in 0u64..ring.nodes.len() {
+        if ring.nodes[i].healthy {
+            healthy_ids.push(ring.nodes[i].id.clone())
+        }
+    }
+    .Ok(build_distribution_report(assigned.view_of(), healthy_ids.view_of()))
+}
+
+/// Looks up `keys` in `table` and measures load distribution across all backends.
+pub fn MaglevTable.measure_distribution(
+    table: MaglevTable,
+    keys: [str],
+) -> DistributionReport {
+    let assigned = table.lookup_keys(keys)
+    build_distribution_report(assigned.view_of(), table.backends.view_of())
+}
+
+/// Measures the exact distribution of the `M` internal slots of `table` across backends.
+pub fn MaglevTable.slot_distribution(table: MaglevTable) -> DistributionReport {
+    let slot_owners: Vec<str> = []
+    for i in 0u64..table.lookup_table.len() {
+        let bi = table.lookup_table[i].to_u64()
+        slot_owners.push(table.backends[bi].clone())
+    }
+    build_distribution_report(slot_owners.view_of(), table.backends.view_of())
+}
+
+/// Compares parallel before/after placement assignments and computes key movement churn.
+pub fn measure_churn(
+    before_assignments: [str],
+    after_assignments: [str],
+) -> Result<ChurnReport, RingError> {
+    if before_assignments.len() != after_assignments.len() {
+        return .Err(.LengthMismatch)
+    }
+    let total = before_assignments.len()
+    if total == 0u64 {
+        return .Ok(ChurnReport {
+            total_keys: 0u64,
+            moved_keys: 0u64,
+            retained_keys: 0u64,
+            churn_fraction: 0.0f64,
+            retained_fraction: 1.0f64,
+        })
+    }
+    let moved = 0u64
+    for i in 0u64..total {
+        if before_assignments[i] != after_assignments[i] {
+            moved += 1u64
+        }
+    }
+    let retained = total - moved
+    let total_f = total.to_f64()
+    .Ok(ChurnReport {
+        total_keys: total,
+        moved_keys: moved,
+        retained_keys: retained,
+        churn_fraction: moved.to_f64() / total_f,
+        retained_fraction: retained.to_f64() / total_f,
+    })
+}
+
+// ===========================================================================
+// Canonical Deterministic JSON Snapshots (with Safe Escaping & Redaction)
+// ===========================================================================
+
+priv fn bytes_to_str_safe(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+priv fn hex_digit_lower(nibble: u8) -> u8 {
+    if nibble < 10u8 { 48u8 + nibble } else { 87u8 + nibble }
+}
+
+priv fn push_json_escaped_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 || b == 127u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower((b >> 4u8) & 0x0fu8))
+            out.push_byte(hex_digit_lower(b & 0x0fu8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_bool_json(mut out: std.bytes.Bytes, v: bool) {
+    if v {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn push_6dp_digits(mut out: std.bytes.Bytes, frac6: u64) {
+    out.push_byte((48u64 + ((frac6 / 100000u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + ((frac6 / 10000u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + ((frac6 / 1000u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + ((frac6 / 100u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + ((frac6 / 10u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + (frac6 % 10u64)).to_u8())
+}
+
+priv fn push_f64_6dp(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_str("0.000000")
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax < 5.0e-7f64 {
+        out.push_str("0.000000")
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(45u8)
+    }
+    let scaled = std.f64.round(ax * 1000000.0f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    out.push_byte(46u8)
+    push_6dp_digits(mut out, frac)
+}
+
+priv fn push_u64_hex16(mut out: std.bytes.Bytes, val: u64) {
+    out.push_byte(34u8)
+    for i in 0u64..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = ((val >> shift) & 0x0fu64).to_u8()
+        out.push_byte(hex_digit_lower(nib))
+    }
+    out.push_byte(34u8)
+}
+
+priv fn find_str_idx(items: [str], target: str) -> u64 {
+    for i in 0u64..items.len() {
+        if items[i] == target {
+            return i
+        }
+    }
+    0u64
+}
+
+priv fn ring_fingerprint(ring: HashRing) -> u64 {
+    let h = 0x52494e475f465031u64
+    for i in 0u64..ring.points.len() {
+        let pt = ring.points[i]
+        h = mix64(h ^ pt.hash ^ rotl64(pt.node_idx.wrapping_add(1u64), 13u64) ^ pt.vnode_idx.to_u64())
+    }
+    h
+}
+
+priv fn maglev_fingerprint(table: MaglevTable) -> u64 {
+    let h = mix64(0x4d41475f46503130u64 ^ table.table_size.to_u64())
+    for i in 0u64..table.lookup_table.len() {
+        h = mix64(h ^ (table.lookup_table[i].to_u64().wrapping_mul(0x9e3779b97f4a7c15u64) ^ i))
+    }
+    h
+}
+
+/// Serializes `ring` to canonical deterministic JSON.
+/// When `redact_names` is `true`, raw node IDs, zones, and racks are replaced by canonical
+/// deterministic indices (`node_0`, `zone_0`, `rack_0`) to prevent host/topology leakage.
+pub fn HashRing.snapshot_json(ring: HashRing, redact_names: bool) -> str {
+    let unique_zones: Vec<str> = []
+    let unique_racks: Vec<str> = []
+    if redact_names {
+        for i in 0u64..ring.nodes.len() {
+            if !str_vec_contains(unique_zones.view_of(), ring.nodes[i].zone) {
+                unique_zones.push(ring.nodes[i].zone.clone())
+            }
+            if !str_vec_contains(unique_racks.view_of(), ring.nodes[i].rack) {
+                unique_racks.push(ring.nodes[i].rack.clone())
+            }
+        }
+        sort_str_vec(mut unique_zones)
+        sort_str_vec(mut unique_racks)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"schema\":\"")
+    out.push_str(SNAPSHOT_SCHEMA)
+    out.push_str("\",\"redacted\":")
+    push_bool_json(mut out, redact_names)
+    out.push_str(",\"node_count\":")
+    out.push_u64(ring.nodes.len())
+    out.push_str(",\"healthy_nodes\":")
+    out.push_u64(ring.healthy_node_count())
+    out.push_str(",\"point_count\":")
+    out.push_u64(ring.points.len())
+    out.push_str(",\"ring_fingerprint\":")
+    push_u64_hex16(mut out, ring_fingerprint(ring))
+    out.push_str(",\"nodes\":[")
+    for i in 0u64..ring.nodes.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let nd = ring.nodes[i]
+        out.push_str("{\"id\":")
+        if redact_names {
+            out.push_str("\"node_")
+            out.push_u64(i)
+            out.push_byte(34u8)
+        } else {
+            push_json_escaped_str(mut out, nd.id)
+        }
+        out.push_str(",\"zone\":")
+        if redact_names {
+            out.push_str("\"zone_")
+            out.push_u64(find_str_idx(unique_zones.view_of(), nd.zone))
+            out.push_byte(34u8)
+        } else {
+            push_json_escaped_str(mut out, nd.zone)
+        }
+        out.push_str(",\"rack\":")
+        if redact_names {
+            out.push_str("\"rack_")
+            out.push_u64(find_str_idx(unique_racks.view_of(), nd.rack))
+            out.push_byte(34u8)
+        } else {
+            push_json_escaped_str(mut out, nd.rack)
+        }
+        out.push_str(",\"weight\":")
+        out.push_u64(nd.weight.to_u64())
+        out.push_str(",\"vnodes\":")
+        out.push_u64(nd.vnodes.to_u64())
+        out.push_str(",\"healthy\":")
+        push_bool_json(mut out, nd.healthy)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    bytes_to_str_safe(out)
+}
+
+/// Serializes `table` to canonical deterministic JSON with optional backend name redaction.
+pub fn MaglevTable.snapshot_json(table: MaglevTable, redact_names: bool) -> str {
+    let dist = table.slot_distribution()
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"schema\":\"")
+    out.push_str(MAGLEV_SNAPSHOT_SCHEMA)
+    out.push_str("\",\"redacted\":")
+    push_bool_json(mut out, redact_names)
+    out.push_str(",\"table_size\":")
+    out.push_u64(table.table_size.to_u64())
+    out.push_str(",\"backend_count\":")
+    out.push_u64(table.backends.len())
+    out.push_str(",\"unassigned_slots\":")
+    out.push_u64(table.unassigned_slot_count())
+    out.push_str(",\"table_fingerprint\":")
+    push_u64_hex16(mut out, maglev_fingerprint(table))
+    out.push_str(",\"max_to_mean_skew\":")
+    push_f64_6dp(mut out, dist.max_to_mean_skew)
+    out.push_str(",\"backends\":[")
+    for i in 0u64..dist.counts.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("{\"id\":")
+        if redact_names {
+            out.push_str("\"node_")
+            out.push_u64(i)
+            out.push_byte(34u8)
+        } else {
+            push_json_escaped_str(mut out, dist.counts[i].node_id)
+        }
+        out.push_str(",\"slots\":")
+        out.push_u64(dist.counts[i].count)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    bytes_to_str_safe(out)
+}
+
+/// Serializes `report` to canonical deterministic JSON with optional node name redaction.
+pub fn DistributionReport.snapshot_json(report: DistributionReport, redact_names: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"total_keys\":")
+    out.push_u64(report.total_keys)
+    out.push_str(",\"node_count\":")
+    out.push_u64(report.node_count)
+    out.push_str(",\"min_count\":")
+    out.push_u64(report.min_count)
+    out.push_str(",\"max_count\":")
+    out.push_u64(report.max_count)
+    out.push_str(",\"mean_count\":")
+    push_f64_6dp(mut out, report.mean_count)
+    out.push_str(",\"std_dev\":")
+    push_f64_6dp(mut out, report.std_dev)
+    out.push_str(",\"cv\":")
+    push_f64_6dp(mut out, report.cv)
+    out.push_str(",\"gini\":")
+    push_f64_6dp(mut out, report.gini)
+    out.push_str(",\"max_to_mean_skew\":")
+    push_f64_6dp(mut out, report.max_to_mean_skew)
+    out.push_str(",\"counts\":[")
+    for i in 0u64..report.counts.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("{\"id\":")
+        if redact_names {
+            out.push_str("\"node_")
+            out.push_u64(i)
+            out.push_byte(34u8)
+        } else {
+            push_json_escaped_str(mut out, report.counts[i].node_id)
+        }
+        out.push_str(",\"count\":")
+        out.push_u64(report.counts[i].count)
+        out.push_str(",\"share\":")
+        push_f64_6dp(mut out, report.counts[i].share)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    bytes_to_str_safe(out)
+}
+
+/// Serializes `report` to canonical deterministic JSON.
+pub fn ChurnReport.snapshot_json(report: ChurnReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"total_keys\":")
+    out.push_u64(report.total_keys)
+    out.push_str(",\"moved_keys\":")
+    out.push_u64(report.moved_keys)
+    out.push_str(",\"retained_keys\":")
+    out.push_u64(report.retained_keys)
+    out.push_str(",\"churn_fraction\":")
+    push_f64_6dp(mut out, report.churn_fraction)
+    out.push_str(",\"retained_fraction\":")
+    push_f64_6dp(mut out, report.retained_fraction)
+    out.push_byte(125u8)
+    bytes_to_str_safe(out)
+}
+
+/// Free-function alias for `HashRing.snapshot_json`.
+pub fn snapshot_json(ring: HashRing, redact_names: bool) -> str {
+    ring.snapshot_json(redact_names)
+}

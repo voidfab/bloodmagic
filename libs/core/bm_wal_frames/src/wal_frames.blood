@@ -1,0 +1,1801 @@
+// SPDX-License-Identifier: MIT
+namespace bm_wal_frames
+
+/// Maximum encoded byte length of an unsigned 64-bit LEB128 varint.
+pub const MAX_VARINT_BYTES: u64 = 10u64
+/// Maximum signed 64-bit integer value (`2^63 - 1`).
+pub const I64_MAX: i64 = 9223372036854775807i64
+/// Minimum signed 64-bit integer value (`-2^63`).
+pub const I64_MIN: i64 = -9223372036854775807i64 - 1i64
+/// Maximum unsigned 64-bit integer value (`2^64 - 1`).
+pub const U64_MAX: u64 = 0xffffffffffffffffu64
+
+/// Castagnoli reflected CRC32C polynomial (`0x82F63B78`).
+pub const CRC32C_POLY: u32 = 0x82f63b78u32
+
+/// Fixed WAL physical frame header size in bytes (4B CRC + 1B type + 1B flags + 4B len + 8B LSN).
+pub const WAL_HEADER_SIZE: u64 = 18u64
+/// Maximum permitted single WAL frame payload length in bytes (1 MiB fail-closed ceiling).
+pub const WAL_MAX_RECORD_PAYLOAD: u64 = 1048576u64
+/// Default maximum payload bytes per WAL physical chunk before fragmenting.
+pub const WAL_DEFAULT_CHUNK_SIZE: u64 = 1024u64
+
+/// Fixed slotted database storage page size in bytes (4 KiB).
+pub const PAGE_SIZE: u64 = 4096u64
+/// ASCII magic identifier `"WALP"` stored at bytes `[0..4]` of every `SlottedPage`.
+pub const PAGE_MAGIC: u32 = 0x57414c50u32
+/// Fixed slotted page header size in bytes (`[0..32]`).
+pub const PAGE_HEADER_SIZE: u64 = 32u64
+/// Fixed slot directory entry size in bytes (2B offset + 2B length).
+pub const SLOT_ENTRY_SIZE: u64 = 4u64
+
+/// Maximum cache capacity permitted by `PageCacheSim`.
+pub const MAX_CACHE_CAPACITY: u64 = 16384u64
+/// Canonical schema identifier emitted in `PageCacheSim` JSON snapshots.
+pub const CACHE_SNAPSHOT_SCHEMA: str = "bm.wal_frames.cache.v1"
+/// Canonical schema identifier emitted in `RecoveryPlan` JSON snapshots.
+pub const RECOVERY_SNAPSHOT_SCHEMA: str = "bm.wal_frames.recovery.v1"
+/// Canonical schema identifier emitted in `SlottedPage` JSON snapshots.
+pub const PAGE_SNAPSHOT_SCHEMA: str = "bm.wal_frames.page.v1"
+
+priv const CRC32C_POLY_U64: u64 = 0x82f63b78u64
+priv const U32_MASK: u64 = 0xffffffffu64
+priv const MAX_U32_U64: u64 = 0xffffffffu64
+priv const NONE_IDX: u64 = 0xffffffffffffffffu64
+priv const B_ZERO: u8 = 48u8
+priv const S3_QUEUE_SMALL: u8 = 0u8
+priv const S3_QUEUE_MAIN: u8 = 1u8
+priv const S3_MAX_FREQ: u8 = 3u8
+
+// ===========================================================================
+// Error Types
+// ===========================================================================
+
+/// Structured error returned by WAL framing, slotted page, varint codec, and page-cache operations.
+@derive(Copy, Eq)
+pub enum WalFrameError {
+    UnexpectedEof,
+    VarintOverflow,
+    InvalidChunkSize,
+    InvalidRecordType { raw_type: u8, offset: u64 },
+    NonMonotonicLsn { prev_lsn: u64, got_lsn: u64, offset: u64 },
+    InvalidFragmentSequence { lsn: u64, offset: u64 },
+    PayloadTooLarge { length: u64, max_length: u64 },
+    TornTail { valid_lsn: u64, truncated_offset: u64 },
+    CorruptCrc { lsn: u64, offset: u64 },
+    InvalidPageSize { got: u64 },
+    InvalidPageMagic { got: u32 },
+    InvalidPageLayout,
+    PageCrcMismatch { expected: u32, actual: u32 },
+    PageFull { needed: u64, available: u64 },
+    InvalidSlot { slot_id: u16, slot_count: u16 },
+    SlotDeleted { slot_id: u16 },
+    InvalidCacheCapacity,
+    PageNotFound { page_id: u64 },
+    PageNotPinned { page_id: u64 },
+    AllPagesPinned,
+}
+
+/// Returns a stable snake_case diagnostic label for `err`.
+pub fn WalFrameError.label(err: WalFrameError) -> str {
+    match err {
+        .UnexpectedEof => "unexpected_eof",
+        .VarintOverflow => "varint_overflow",
+        .InvalidChunkSize => "invalid_chunk_size",
+        .InvalidRecordType { .. } => "invalid_record_type",
+        .NonMonotonicLsn { .. } => "non_monotonic_lsn",
+        .InvalidFragmentSequence { .. } => "invalid_fragment_sequence",
+        .PayloadTooLarge { .. } => "payload_too_large",
+        .TornTail { .. } => "torn_tail",
+        .CorruptCrc { .. } => "corrupt_crc",
+        .InvalidPageSize { .. } => "invalid_page_size",
+        .InvalidPageMagic { .. } => "invalid_page_magic",
+        .InvalidPageLayout => "invalid_page_layout",
+        .PageCrcMismatch { .. } => "page_crc_mismatch",
+        .PageFull { .. } => "page_full",
+        .InvalidSlot { .. } => "invalid_slot",
+        .SlotDeleted { .. } => "slot_deleted",
+        .InvalidCacheCapacity => "invalid_cache_capacity",
+        .PageNotFound { .. } => "page_not_found",
+        .PageNotPinned { .. } => "page_not_pinned",
+        .AllPagesPinned => "all_pages_pinned",
+    }
+}
+
+// ===========================================================================
+// CRC32C (Castagnoli 0x82F63B78) & Byte Helpers
+// ===========================================================================
+
+/// Returns `true` if `a` and `b` have identical length and byte contents.
+pub fn bytes_eq(a: std.bytes.Bytes, b: std.bytes.Bytes) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0u64..n {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn clone_bytes(src: std.bytes.Bytes) -> std.bytes.Bytes {
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(src.byte(i))
+    }
+    move out
+}
+
+priv fn clone_bytes_slice(src: std.bytes.Bytes, start: u64, len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        out.push_byte(src.byte(start + i))
+    }
+    move out
+}
+
+priv fn crc32c_update_byte(crc_in: u64, byte_val: u8) -> u64 {
+    let crc = (crc_in ^ byte_val.to_u64()) & U32_MASK
+    for _bit in 0u64..8u64 {
+        let mask = 0u64.wrapping_sub(crc & 1u64) & U32_MASK
+        crc = ((crc >> 1u64) ^ (CRC32C_POLY_U64 & mask)) & U32_MASK
+    }
+    crc
+}
+
+/// Computes the Castagnoli CRC32C checksum over `data[start..end]`.
+pub fn crc32c_slice(data: std.bytes.Bytes, start: u64, end: u64) -> u32 {
+    let n = data.len()
+    let hi = if end <= n { end } else { n }
+    let lo = if start <= hi { start } else { hi }
+    let crc = U32_MASK
+    let i = lo
+    while i < hi {
+        crc = crc32c_update_byte(crc, data.byte(i))
+        i += 1u64
+    }
+    ((crc ^ U32_MASK) & U32_MASK).to_u32()
+}
+
+/// Computes the Castagnoli CRC32C checksum over all bytes in `data`.
+pub fn crc32c(data: std.bytes.Bytes) -> u32 {
+    crc32c_slice(data, 0u64, data.len())
+}
+
+/// Computes the Castagnoli CRC32C checksum over `data[start..end]` in a `Vec<u8>`.
+pub fn crc32c_vec_slice(data: Vec<u8>, start: u64, end: u64) -> u32 {
+    let n = data.len()
+    let hi = if end <= n { end } else { n }
+    let lo = if start <= hi { start } else { hi }
+    let crc = U32_MASK
+    let i = lo
+    while i < hi {
+        crc = crc32c_update_byte(crc, data[i])
+        i += 1u64
+    }
+    ((crc ^ U32_MASK) & U32_MASK).to_u32()
+}
+
+priv fn push_u32_le(mut out: std.bytes.Bytes, value: u32) {
+    let v = value.to_u64()
+    out.push_byte((v & 0xffu64).to_u8())
+    out.push_byte(((v >> 8u64) & 0xffu64).to_u8())
+    out.push_byte(((v >> 16u64) & 0xffu64).to_u8())
+    out.push_byte(((v >> 24u64) & 0xffu64).to_u8())
+}
+
+priv fn push_u64_le(mut out: std.bytes.Bytes, value: u64) {
+    for i in 0u64..8u64 {
+        out.push_byte(((value >> (i * 8u64)) & 0xffu64).to_u8())
+    }
+}
+
+priv fn read_u32_le_bytes(data: std.bytes.Bytes, off: u64) -> u32 {
+    let b0 = data.byte(off).to_u64()
+    let b1 = data.byte(off + 1u64).to_u64() << 8u64
+    let b2 = data.byte(off + 2u64).to_u64() << 16u64
+    let b3 = data.byte(off + 3u64).to_u64() << 24u64
+    (b0 | b1 | b2 | b3).to_u32()
+}
+
+priv fn read_u64_le_bytes(data: std.bytes.Bytes, off: u64) -> u64 {
+    let acc = 0u64
+    for i in 0u64..8u64 {
+        acc = acc | (data.byte(off + i).to_u64() << (i * 8u64))
+    }
+    acc
+}
+
+priv fn write_u16_le_vec(mut buf: Vec<u8>, off: u64, value: u16) {
+    let v = value.to_u64()
+    buf[off] = (v & 0xffu64).to_u8()
+    buf[off + 1u64] = ((v >> 8u64) & 0xffu64).to_u8()
+}
+
+priv fn read_u16_le_vec(buf: Vec<u8>, off: u64) -> u16 {
+    let b0 = buf[off].to_u64()
+    let b1 = buf[off + 1u64].to_u64() << 8u64
+    (b0 | b1).to_u16()
+}
+
+priv fn write_u32_le_vec(mut buf: Vec<u8>, off: u64, value: u32) {
+    let v = value.to_u64()
+    buf[off] = (v & 0xffu64).to_u8()
+    buf[off + 1u64] = ((v >> 8u64) & 0xffu64).to_u8()
+    buf[off + 2u64] = ((v >> 16u64) & 0xffu64).to_u8()
+    buf[off + 3u64] = ((v >> 24u64) & 0xffu64).to_u8()
+}
+
+priv fn read_u32_le_vec(buf: Vec<u8>, off: u64) -> u32 {
+    let b0 = buf[off].to_u64()
+    let b1 = buf[off + 1u64].to_u64() << 8u64
+    let b2 = buf[off + 2u64].to_u64() << 16u64
+    let b3 = buf[off + 3u64].to_u64() << 24u64
+    (b0 | b1 | b2 | b3).to_u32()
+}
+
+priv fn write_u64_le_vec(mut buf: Vec<u8>, off: u64, value: u64) {
+    for i in 0u64..8u64 {
+        buf[off + i] = ((value >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+}
+
+priv fn read_u64_le_vec(buf: Vec<u8>, off: u64) -> u64 {
+    let acc = 0u64
+    for i in 0u64..8u64 {
+        acc = acc | (buf[off + i].to_u64() << (i * 8u64))
+    }
+    acc
+}
+
+// ===========================================================================
+// Subsystem 1: Varint (LEB128) / ZigZag / Length-Delimited Codec
+// ===========================================================================
+
+/// Decoded unsigned LEB128 varint with byte count and next stream offset.
+@derive(Copy, Eq)
+pub struct VarintDecoded {
+    /// Decoded 64-bit unsigned integer value.
+    pub value: u64,
+    /// Number of encoded bytes consumed (`1..=10`).
+    pub bytes_read: u64,
+    /// Stream offset immediately following this varint.
+    pub next_offset: u64,
+}
+
+/// Decoded ZigZag-encoded signed 64-bit varint with byte count and next stream offset.
+@derive(Copy, Eq)
+pub struct SignedVarintDecoded {
+    /// Decoded 64-bit signed integer value.
+    pub value: i64,
+    /// Number of encoded bytes consumed (`1..=10`).
+    pub bytes_read: u64,
+    /// Stream offset immediately following this varint.
+    pub next_offset: u64,
+}
+
+/// Decoded length-delimited byte slice with next stream offset.
+pub struct LengthDelimitedDecoded {
+    /// Extracted payload bytes.
+    pub payload: std.bytes.Bytes,
+    /// Stream offset immediately following the payload.
+    pub next_offset: u64,
+}
+
+/// Maps a signed 64-bit integer to an unsigned 64-bit integer using ZigZag encoding (`0->0, -1->1, 1->2, -2->3, ...`).
+pub fn zigzag_encode_i64(value: i64) -> u64 {
+    if value >= 0i64 {
+        value.to_u64() << 1u64
+    } else {
+        // Avoid overflow at I64_MIN by adding 1 before negating.
+        let mag = (-(value + 1i64)).to_u64()
+        (mag << 1u64) | 1u64
+    }
+}
+
+/// Reverses `zigzag_encode_i64` back into an exact signed 64-bit integer.
+pub fn zigzag_decode_i64(encoded: u64) -> i64 {
+    let half = (encoded >> 1u64).to_i64()
+    if (encoded & 1u64) == 0u64 {
+        half
+    } else {
+        (-half) - 1i64
+    }
+}
+
+priv fn push_varint_u64_into(mut out: std.bytes.Bytes, value_in: u64) {
+    let v = value_in
+    while true {
+        let low = (v & 0x7fu64).to_u8()
+        let rest = v >> 7u64
+        if rest == 0u64 {
+            out.push_byte(low)
+            break
+        }
+        out.push_byte(low | 0x80u8)
+        v = rest
+    }
+}
+
+/// Encodes `value` using canonical unsigned LEB128 varint framing (`1..=10` bytes).
+pub fn encode_varint_u64(value: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(MAX_VARINT_BYTES)
+    push_varint_u64_into(mut out, value)
+    move out
+}
+
+/// Decodes an unsigned LEB128 varint at `offset`, enforcing strict 10-byte and 64-bit overflow bounds.
+pub fn decode_varint_u64(data: std.bytes.Bytes, offset: u64) -> Result<VarintDecoded, WalFrameError> {
+    let n = data.len()
+    if offset >= n {
+        return .Err(.UnexpectedEof)
+    }
+    let acc = 0u64
+    let shift = 0u64
+    let idx = offset
+    for _step in 0u64..MAX_VARINT_BYTES {
+        if idx >= n {
+            return .Err(.UnexpectedEof)
+        }
+        let b = data.byte(idx)
+        idx += 1u64
+        let payload = (b & 0x7fu8).to_u64()
+        if shift == 63u64 && payload > 1u64 {
+            return .Err(.VarintOverflow)
+        }
+        acc = acc | (payload << shift)
+        if (b & 0x80u8) == 0u8 {
+            return .Ok(VarintDecoded {
+                value: acc,
+                bytes_read: idx - offset,
+                next_offset: idx,
+            })
+        }
+        if shift == 63u64 {
+            return .Err(.VarintOverflow)
+        }
+        shift += 7u64
+    }
+    .Err(.VarintOverflow)
+}
+
+/// Encodes a signed 64-bit integer using ZigZag + unsigned LEB128 varint framing.
+pub fn encode_varint_i64(value: i64) -> std.bytes.Bytes {
+    encode_varint_u64(zigzag_encode_i64(value))
+}
+
+/// Decodes a ZigZag + unsigned LEB128 varint at `offset` into an exact `i64`.
+pub fn decode_varint_i64(data: std.bytes.Bytes, offset: u64) -> Result<SignedVarintDecoded, WalFrameError> {
+    let dec = decode_varint_u64(data, offset)?
+    .Ok(SignedVarintDecoded {
+        value: zigzag_decode_i64(dec.value),
+        bytes_read: dec.bytes_read,
+        next_offset: dec.next_offset,
+    })
+}
+
+/// Encodes `payload` prefixed by its LEB128 unsigned byte length.
+pub fn encode_length_delimited(payload: std.bytes.Bytes) -> std.bytes.Bytes {
+    let plen = payload.len()
+    let out = std.bytes.Bytes.with_capacity(MAX_VARINT_BYTES + plen)
+    push_varint_u64_into(mut out, plen)
+    for i in 0u64..plen {
+        out.push_byte(payload.byte(i))
+    }
+    move out
+}
+
+/// Decodes a length-delimited byte slice at `offset`, enforcing `max_len` and bounds checks.
+pub fn decode_length_delimited(
+    data: std.bytes.Bytes,
+    offset: u64,
+    max_len: u64,
+) -> Result<LengthDelimitedDecoded, WalFrameError> {
+    let len_dec = decode_varint_u64(data, offset)?
+    let plen = len_dec.value
+    if plen > max_len {
+        return .Err(.PayloadTooLarge { length: plen, max_length: max_len })
+    }
+    let start = len_dec.next_offset
+    if plen > data.len() - start {
+        return .Err(.UnexpectedEof)
+    }
+    let payload = clone_bytes_slice(data, start, plen)
+    .Ok(LengthDelimitedDecoded {
+        payload: move payload,
+        next_offset: start + plen,
+    })
+}
+
+// ===========================================================================
+// Subsystem 2: Checksummed WAL Record Framing & Crash Recovery Planner
+// ===========================================================================
+
+/// Physical WAL record frame type (LevelDB/RocksDB-style fragmentation plus checkpoints).
+@derive(Copy, Eq)
+pub enum WalRecordType {
+    Full,
+    First,
+    Middle,
+    Last,
+    Checkpoint,
+}
+
+/// Converts a `WalRecordType` into its 1-byte wire tag (`1..=5`).
+pub fn WalRecordType.to_u8(kind: WalRecordType) -> u8 {
+    match kind {
+        .Full => 1u8,
+        .First => 2u8,
+        .Middle => 3u8,
+        .Last => 4u8,
+        .Checkpoint => 5u8,
+    }
+}
+
+/// Parses a 1-byte wire tag into a `WalRecordType`.
+pub fn WalRecordType.from_u8(raw: u8, offset: u64) -> Result<WalRecordType, WalFrameError> {
+    if raw == 1u8 {
+        .Ok(.Full)
+    } else if raw == 2u8 {
+        .Ok(.First)
+    } else if raw == 3u8 {
+        .Ok(.Middle)
+    } else if raw == 4u8 {
+        .Ok(.Last)
+    } else if raw == 5u8 {
+        .Ok(.Checkpoint)
+    } else {
+        .Err(.InvalidRecordType { raw_type: raw, offset: offset })
+    }
+}
+
+/// Returns a stable snake_case label for a `WalRecordType`.
+pub fn WalRecordType.label(kind: WalRecordType) -> str {
+    match kind {
+        .Full => "full",
+        .First => "first",
+        .Middle => "middle",
+        .Last => "last",
+        .Checkpoint => "checkpoint",
+    }
+}
+
+/// Logical WAL record representing a single atomic mutation or durability checkpoint.
+pub struct WalRecord {
+    /// Strictly monotonic Log Sequence Number (`>= 1`).
+    pub lsn: u64,
+    /// True if this record marks a durable checkpoint boundary.
+    pub is_checkpoint: bool,
+    /// Caller-defined 8-bit record flags preserved across framing.
+    pub flags: u8,
+    /// Complete logical record payload bytes.
+    pub payload: std.bytes.Bytes,
+}
+
+/// Constructs a regular (non-checkpoint) logical `WalRecord`.
+pub fn WalRecord.new(lsn: u64, flags: u8, payload: std.bytes.Bytes) -> WalRecord {
+    WalRecord {
+        lsn: lsn,
+        is_checkpoint: false,
+        flags: flags,
+        payload: clone_bytes(payload),
+    }
+}
+
+/// Constructs a checkpoint logical `WalRecord`.
+pub fn WalRecord.checkpoint(lsn: u64, flags: u8, payload: std.bytes.Bytes) -> WalRecord {
+    WalRecord {
+        lsn: lsn,
+        is_checkpoint: true,
+        flags: flags,
+        payload: clone_bytes(payload),
+    }
+}
+
+/// Single physical WAL frame on wire, carrying header metadata, CRC32C, and chunk payload.
+pub struct WalFrame {
+    /// Physical frame kind (`Full`, `First`, `Middle`, `Last`, or `Checkpoint`).
+    pub record_type: WalRecordType,
+    /// 8-bit record flags.
+    pub flags: u8,
+    /// Logical LSN associated with this physical frame.
+    pub lsn: u64,
+    /// Castagnoli CRC32C over bytes `[4..18+payload_len]` of this frame.
+    pub crc32c: u32,
+    /// Frame chunk payload bytes.
+    pub payload: std.bytes.Bytes,
+}
+
+priv fn append_wal_frame(
+    mut out: std.bytes.Bytes,
+    record_type: WalRecordType,
+    flags: u8,
+    lsn: u64,
+    payload: std.bytes.Bytes,
+    start: u64,
+    len: u64,
+) -> Result<(), WalFrameError> {
+    if len > WAL_MAX_RECORD_PAYLOAD || len > MAX_U32_U64 {
+        return .Err(.PayloadTooLarge { length: len, max_length: WAL_MAX_RECORD_PAYLOAD })
+    }
+    let body = std.bytes.Bytes.with_capacity(14u64 + len)
+    body.push_byte(record_type.to_u8())
+    body.push_byte(flags)
+    push_u32_le(mut body, len.to_u32())
+    push_u64_le(mut body, lsn)
+    for i in 0u64..len {
+        body.push_byte(payload.byte(start + i))
+    }
+    let crc = crc32c(body)
+    push_u32_le(mut out, crc)
+    for i in 0u64..body.len() {
+        out.push_byte(body.byte(i))
+    }
+    .Ok(())
+}
+
+/// Encodes a single physical `WalFrame` with freshly computed CRC32C.
+pub fn encode_wal_frame(
+    record_type: WalRecordType,
+    flags: u8,
+    lsn: u64,
+    payload: std.bytes.Bytes,
+) -> Result<std.bytes.Bytes, WalFrameError> {
+    let out = std.bytes.Bytes.with_capacity(WAL_HEADER_SIZE + payload.len())
+    let _ = append_wal_frame(mut out, record_type, flags, lsn, payload, 0u64, payload.len())?
+    .Ok(move out)
+}
+
+/// Encodes a sequence of monotonic logical `WalRecord`s into a checksummed WAL byte stream,
+/// fragmenting non-checkpoint payloads larger than `max_chunk_payload` across `First + Middle* + Last`.
+pub fn encode_wal_stream(
+    records: Vec<WalRecord>,
+    max_chunk_payload: u64,
+) -> Result<std.bytes.Bytes, WalFrameError> {
+    if max_chunk_payload == 0u64 || max_chunk_payload > WAL_MAX_RECORD_PAYLOAD {
+        return .Err(.InvalidChunkSize)
+    }
+    let out = std.bytes.Bytes.with_capacity(records.len() * (WAL_HEADER_SIZE + 32u64))
+    let prev_lsn = 0u64
+    for i in 0u64..records.len() {
+        let lsn = records[i].lsn
+        if lsn == 0u64 || lsn <= prev_lsn {
+            return .Err(.NonMonotonicLsn {
+                prev_lsn: prev_lsn,
+                got_lsn: lsn,
+                offset: out.len(),
+            })
+        }
+        let plen = records[i].payload.len()
+        let flags = records[i].flags
+        if records[i].is_checkpoint {
+            let _ = append_wal_frame(mut out, .Checkpoint, flags, lsn, records[i].payload, 0u64, plen)?
+        } else if plen <= max_chunk_payload {
+            let _ = append_wal_frame(mut out, .Full, flags, lsn, records[i].payload, 0u64, plen)?
+        } else {
+            let pos = 0u64
+            let first = true
+            while pos < plen {
+                let rem = plen - pos
+                let chunk_len = if rem > max_chunk_payload { max_chunk_payload } else { rem }
+                let is_last = pos + chunk_len >= plen
+                let rtype: WalRecordType = if first {
+                    .First
+                } else if is_last {
+                    .Last
+                } else {
+                    .Middle
+                }
+                let _ = append_wal_frame(mut out, rtype, flags, lsn, records[i].payload, pos, chunk_len)?
+                pos += chunk_len
+                first = false
+            }
+        }
+        prev_lsn = lsn
+    }
+    .Ok(move out)
+}
+
+priv struct WalScanResult {
+    records: Vec<WalRecord>,
+    valid_lsn: u64,
+    valid_bytes: u64,
+    torn_tail: bool,
+}
+
+priv fn scan_wal_stream_internal(data: std.bytes.Bytes) -> Result<WalScanResult, WalFrameError> {
+    let n = data.len()
+    let records: Vec<WalRecord> = []
+    let offset = 0u64
+    let valid_lsn = 0u64
+    let valid_bytes = 0u64
+
+    let in_fragment = false
+    let frag_lsn = 0u64
+    let frag_flags = 0u8
+    let frag_start_offset = 0u64
+    let frag_buf = std.bytes.Bytes.with_capacity(0u64)
+
+    while offset < n {
+        let logical_start = if in_fragment { frag_start_offset } else { offset }
+        if n - offset < WAL_HEADER_SIZE {
+            return .Ok(WalScanResult {
+                records: move records,
+                valid_lsn: valid_lsn,
+                valid_bytes: logical_start,
+                torn_tail: true,
+            })
+        }
+
+        let expected_crc = read_u32_le_bytes(data, offset)
+        let raw_type = data.byte(offset + 4u64)
+        let flags = data.byte(offset + 5u64)
+        let payload_len = read_u32_le_bytes(data, offset + 6u64).to_u64()
+        let lsn = read_u64_le_bytes(data, offset + 10u64)
+
+        if payload_len > WAL_MAX_RECORD_PAYLOAD {
+            return .Err(.CorruptCrc { lsn: lsn, offset: offset })
+        }
+
+        let frame_total = WAL_HEADER_SIZE + payload_len
+        if frame_total > n - offset {
+            // A valid record type tag with truncated remaining bytes is a torn tail;
+            // an invalid record type tag indicates header corruption rather than clean truncation.
+            return match WalRecordType.from_u8(raw_type, offset) {
+                .Ok(_) => .Ok(WalScanResult {
+                    records: move records,
+                    valid_lsn: valid_lsn,
+                    valid_bytes: logical_start,
+                    torn_tail: true,
+                }),
+                .Err(_) => .Err(.CorruptCrc { lsn: lsn, offset: offset }),
+            }
+        }
+
+        let frame_end = offset + frame_total
+        let actual_crc = crc32c_slice(data, offset + 4u64, frame_end)
+        if actual_crc != expected_crc {
+            return .Err(.CorruptCrc { lsn: lsn, offset: offset })
+        }
+
+        let rtype = WalRecordType.from_u8(raw_type, offset)?
+        let payload_start = offset + WAL_HEADER_SIZE
+
+        if in_fragment {
+            if lsn != frag_lsn {
+                return .Err(.InvalidFragmentSequence { lsn: lsn, offset: offset })
+            }
+            match rtype {
+                .Middle => {
+                    for i in 0u64..payload_len {
+                        frag_buf.push_byte(data.byte(payload_start + i))
+                    }
+                }
+                .Last => {
+                    for i in 0u64..payload_len {
+                        frag_buf.push_byte(data.byte(payload_start + i))
+                    }
+                    let assembled = clone_bytes(frag_buf)
+                    records.push(WalRecord {
+                        lsn: frag_lsn,
+                        is_checkpoint: false,
+                        flags: frag_flags,
+                        payload: move assembled,
+                    })
+                    valid_lsn = frag_lsn
+                    valid_bytes = frame_end
+                    in_fragment = false
+                    frag_buf = std.bytes.Bytes.with_capacity(0u64)
+                }
+                _ => return .Err(.InvalidFragmentSequence { lsn: lsn, offset: offset }),
+            }
+        } else {
+            if lsn == 0u64 || lsn <= valid_lsn {
+                return .Err(.NonMonotonicLsn {
+                    prev_lsn: valid_lsn,
+                    got_lsn: lsn,
+                    offset: offset,
+                })
+            }
+            match rtype {
+                .Full => {
+                    let payload = clone_bytes_slice(data, payload_start, payload_len)
+                    records.push(WalRecord {
+                        lsn: lsn,
+                        is_checkpoint: false,
+                        flags: flags,
+                        payload: move payload,
+                    })
+                    valid_lsn = lsn
+                    valid_bytes = frame_end
+                }
+                .Checkpoint => {
+                    let payload = clone_bytes_slice(data, payload_start, payload_len)
+                    records.push(WalRecord {
+                        lsn: lsn,
+                        is_checkpoint: true,
+                        flags: flags,
+                        payload: move payload,
+                    })
+                    valid_lsn = lsn
+                    valid_bytes = frame_end
+                }
+                .First => {
+                    in_fragment = true
+                    frag_lsn = lsn
+                    frag_flags = flags
+                    frag_start_offset = offset
+                    frag_buf = clone_bytes_slice(data, payload_start, payload_len)
+                }
+                _ => return .Err(.InvalidFragmentSequence { lsn: lsn, offset: offset }),
+            }
+        }
+
+        offset = frame_end
+    }
+
+    if in_fragment {
+        return .Ok(WalScanResult {
+            records: move records,
+            valid_lsn: valid_lsn,
+            valid_bytes: frag_start_offset,
+            torn_tail: true,
+        })
+    }
+
+    .Ok(WalScanResult {
+        records: move records,
+        valid_lsn: valid_lsn,
+        valid_bytes: valid_bytes,
+        torn_tail: false,
+    })
+}
+
+/// Decodes a complete WAL byte stream into logical `WalRecord`s, reassembling multi-chunk records.
+/// Distinguishes torn tails (`TornTail`) from middle corruption (`CorruptCrc`).
+pub fn decode_wal_stream(data: std.bytes.Bytes) -> Result<Vec<WalRecord>, WalFrameError> {
+    let scan = scan_wal_stream_internal(data)?
+    if scan.torn_tail {
+        return .Err(.TornTail {
+            valid_lsn: scan.valid_lsn,
+            truncated_offset: scan.valid_bytes,
+        })
+    }
+    .Ok(move scan.records)
+}
+
+/// Deterministic crash-recovery execution plan produced by `plan_recovery`.
+pub struct RecoveryPlan {
+    /// All complete valid records recovered from the WAL stream.
+    pub recovered_records: Vec<WalRecord>,
+    /// Ordered non-checkpoint records strictly after `checkpoint_lsn` requiring redo replay.
+    pub redo_records: Vec<WalRecord>,
+    /// LSN of the latest valid `Checkpoint` record (`0` if none present).
+    pub checkpoint_lsn: u64,
+    /// Highest valid committed LSN in the stream (`0` if none present).
+    pub last_valid_lsn: u64,
+    /// Prefix byte offset to truncate the WAL file to on recovery.
+    pub valid_bytes: u64,
+    /// True if a torn tail was detected and scheduled for truncation.
+    pub torn_tail: bool,
+    /// Number of trailing torn bytes discarded (`input.len() - valid_bytes`).
+    pub truncated_bytes: u64,
+    /// Count of valid records at or before `checkpoint_lsn` skipped from redo replay.
+    pub skipped_before_checkpoint: u64,
+}
+
+/// Inspects a raw WAL stream and produces a deterministic crash-recovery plan.
+/// Tolerates a torn tail by planning truncation to `valid_bytes`, but fails closed on middle corruption.
+pub fn plan_recovery(data: std.bytes.Bytes) -> Result<RecoveryPlan, WalFrameError> {
+    let total_len = data.len()
+    let scan = scan_wal_stream_internal(data)?
+    let checkpoint_lsn = 0u64
+    for i in 0u64..scan.records.len() {
+        if scan.records[i].is_checkpoint && scan.records[i].lsn > checkpoint_lsn {
+            checkpoint_lsn = scan.records[i].lsn
+        }
+    }
+    let redo: Vec<WalRecord> = []
+    let skipped = 0u64
+    for i in 0u64..scan.records.len() {
+        let lsn = scan.records[i].lsn
+        if lsn <= checkpoint_lsn {
+            skipped += 1u64
+        } else if !scan.records[i].is_checkpoint {
+            redo.push(WalRecord {
+                lsn: lsn,
+                is_checkpoint: false,
+                flags: scan.records[i].flags,
+                payload: clone_bytes(scan.records[i].payload),
+            })
+        }
+    }
+    let truncated_bytes = if scan.torn_tail { total_len - scan.valid_bytes } else { 0u64 }
+    .Ok(RecoveryPlan {
+        recovered_records: move scan.records,
+        redo_records: move redo,
+        checkpoint_lsn: checkpoint_lsn,
+        last_valid_lsn: scan.valid_lsn,
+        valid_bytes: scan.valid_bytes,
+        torn_tail: scan.torn_tail,
+        truncated_bytes: truncated_bytes,
+        skipped_before_checkpoint: skipped,
+    })
+}
+
+/// Emits a canonical deterministic JSON snapshot of a `RecoveryPlan`.
+pub fn recovery_snapshot_json(plan: RecoveryPlan) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"schema\":")
+    push_json_escaped(mut out, RECOVERY_SNAPSHOT_SCHEMA)
+    out.push_str(",\"checkpoint_lsn\":")
+    push_u64_dec(mut out, plan.checkpoint_lsn)
+    out.push_str(",\"last_valid_lsn\":")
+    push_u64_dec(mut out, plan.last_valid_lsn)
+    out.push_str(",\"recovered_count\":")
+    push_u64_dec(mut out, plan.recovered_records.len())
+    out.push_str(",\"redo_count\":")
+    push_u64_dec(mut out, plan.redo_records.len())
+    out.push_str(",\"skipped_before_checkpoint\":")
+    push_u64_dec(mut out, plan.skipped_before_checkpoint)
+    out.push_str(",\"valid_bytes\":")
+    push_u64_dec(mut out, plan.valid_bytes)
+    out.push_str(",\"torn_tail\":")
+    out.push_str(if plan.torn_tail { "true" } else { "false" })
+    out.push_str(",\"truncated_bytes\":")
+    push_u64_dec(mut out, plan.truncated_bytes)
+    out.push_str(",\"redo_lsns\":[")
+    for i in 0u64..plan.redo_records.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_u64_dec(mut out, plan.redo_records[i].lsn)
+    }
+    out.push_str("]}")
+    bytes_to_str_lossy(out)
+}
+
+// ===========================================================================
+// Subsystem 3: Slotted 4KB Storage Page (`SlottedPage`, `PAGE_SIZE = 4096`)
+// ===========================================================================
+
+// Page header byte offsets (32 bytes total):
+// [0..4]   magic: u32 (PAGE_MAGIC = 0x57414C50 "WALP")
+// [4..12]  page_id: u64
+// [12..20] page_lsn: u64
+// [20..22] slot_count: u16
+// [22..24] free_start: u16
+// [24..26] free_end: u16
+// [26..28] flags: u16
+// [28..32] page_crc32c: u32 (Castagnoli CRC32C over [0..28] ++ [32..4096])
+
+priv const OFF_MAGIC: u64 = 0u64
+priv const OFF_PAGE_ID: u64 = 4u64
+priv const OFF_PAGE_LSN: u64 = 12u64
+priv const OFF_SLOT_COUNT: u64 = 20u64
+priv const OFF_FREE_START: u64 = 22u64
+priv const OFF_FREE_END: u64 = 24u64
+priv const OFF_PAGE_FLAGS: u64 = 26u64
+priv const OFF_PAGE_CRC: u64 = 28u64
+
+/// Fixed 4 KiB slotted database storage page with forward-growing slot directory,
+/// backward-growing tuple heap, tombstones, compaction, and CRC32C integrity seal.
+pub struct SlottedPage {
+    /// Raw 4096-byte page image.
+    pub data: Vec<u8>,
+}
+
+priv fn compute_page_crc32c_raw(buf: Vec<u8>) -> u32 {
+    let crc = U32_MASK
+    for i in 0u64..OFF_PAGE_CRC {
+        crc = crc32c_update_byte(crc, buf[i])
+    }
+    for i in PAGE_HEADER_SIZE..PAGE_SIZE {
+        crc = crc32c_update_byte(crc, buf[i])
+    }
+    ((crc ^ U32_MASK) & U32_MASK).to_u32()
+}
+
+/// Allocates and seals an empty 4096-byte `SlottedPage` for `page_id` at `page_lsn`.
+pub fn SlottedPage.new(page_id: u64, page_lsn: u64) -> SlottedPage {
+    let buf: Vec<u8> = Vec.with_capacity(PAGE_SIZE)
+    for _i in 0u64..PAGE_SIZE {
+        buf.push(0u8)
+    }
+    write_u32_le_vec(mut buf, OFF_MAGIC, PAGE_MAGIC)
+    write_u64_le_vec(mut buf, OFF_PAGE_ID, page_id)
+    write_u64_le_vec(mut buf, OFF_PAGE_LSN, page_lsn)
+    write_u16_le_vec(mut buf, OFF_SLOT_COUNT, 0u16)
+    write_u16_le_vec(mut buf, OFF_FREE_START, PAGE_HEADER_SIZE.to_u16())
+    write_u16_le_vec(mut buf, OFF_FREE_END, PAGE_SIZE.to_u16())
+    write_u16_le_vec(mut buf, OFF_PAGE_FLAGS, 0u16)
+    let crc = compute_page_crc32c_raw(buf)
+    write_u32_le_vec(mut buf, OFF_PAGE_CRC, crc)
+    SlottedPage { data: move buf }
+}
+
+/// Returns the header magic word stored in `page`.
+pub fn SlottedPage.magic(page: SlottedPage) -> u32 {
+    read_u32_le_vec(page.data, OFF_MAGIC)
+}
+
+/// Returns the logical `page_id` stored in the page header.
+pub fn SlottedPage.page_id(page: SlottedPage) -> u64 {
+    read_u64_le_vec(page.data, OFF_PAGE_ID)
+}
+
+/// Returns the `page_lsn` stored in the page header.
+pub fn SlottedPage.page_lsn(page: SlottedPage) -> u64 {
+    read_u64_le_vec(page.data, OFF_PAGE_LSN)
+}
+
+/// Updates the `page_lsn` stored in the page header (caller seals CRC afterward).
+pub fn SlottedPage.set_page_lsn(mut page: SlottedPage, lsn: u64) {
+    write_u64_le_vec(mut page.data, OFF_PAGE_LSN, lsn)
+}
+
+/// Returns total slot directory entries (live plus tombstoned).
+pub fn SlottedPage.slot_count(page: SlottedPage) -> u16 {
+    read_u16_le_vec(page.data, OFF_SLOT_COUNT)
+}
+
+/// Returns the count of currently live (non-tombstoned) tuple slots.
+pub fn SlottedPage.live_slot_count(page: SlottedPage) -> u16 {
+    let sc = read_u16_le_vec(page.data, OFF_SLOT_COUNT).to_u64()
+    let live = 0u64
+    for s in 0u64..sc {
+        let entry_off = PAGE_HEADER_SIZE + s * SLOT_ENTRY_SIZE
+        let tup_off = read_u16_le_vec(page.data, entry_off)
+        if tup_off != 0u16 {
+            live += 1u64
+        }
+    }
+    live.to_u16()
+}
+
+/// Returns the byte offset immediately past the slot directory (`free_start`).
+pub fn SlottedPage.free_start(page: SlottedPage) -> u16 {
+    read_u16_le_vec(page.data, OFF_FREE_START)
+}
+
+/// Returns the lowest byte offset occupied by tuple payloads (`free_end`).
+pub fn SlottedPage.free_end(page: SlottedPage) -> u16 {
+    read_u16_le_vec(page.data, OFF_FREE_END)
+}
+
+/// Returns the stored header `page_crc32c` value.
+pub fn SlottedPage.page_crc32c(page: SlottedPage) -> u32 {
+    read_u32_le_vec(page.data, OFF_PAGE_CRC)
+}
+
+/// Returns contiguous unallocated bytes between `free_start` and `free_end`.
+pub fn SlottedPage.free_space_bytes(page: SlottedPage) -> u64 {
+    let fs = read_u16_le_vec(page.data, OFF_FREE_START).to_u64()
+    let fe = read_u16_le_vec(page.data, OFF_FREE_END).to_u64()
+    if fe >= fs { fe - fs } else { 0u64 }
+}
+
+/// Computes and writes the Castagnoli CRC32C over the entire page (excluding the 4-byte CRC field).
+pub fn SlottedPage.seal_crc(mut page: SlottedPage) -> u32 {
+    let crc = compute_page_crc32c_raw(page.data)
+    write_u32_le_vec(mut page.data, OFF_PAGE_CRC, crc)
+    crc
+}
+
+/// Verifies magic, layout invariants, and Castagnoli CRC32C of `page`.
+pub fn SlottedPage.verify_page_crc(page: SlottedPage) -> Result<(), WalFrameError> {
+    if page.data.len() != PAGE_SIZE {
+        return .Err(.InvalidPageSize { got: page.data.len() })
+    }
+    let m = read_u32_le_vec(page.data, OFF_MAGIC)
+    if m != PAGE_MAGIC {
+        return .Err(.InvalidPageMagic { got: m })
+    }
+    let expected = read_u32_le_vec(page.data, OFF_PAGE_CRC)
+    let actual = compute_page_crc32c_raw(page.data)
+    if expected != actual {
+        return .Err(.PageCrcMismatch { expected: expected, actual: actual })
+    }
+    .Ok(())
+}
+
+/// Exports the 4096-byte page image as an immutable `std.bytes.Bytes` buffer.
+pub fn SlottedPage.to_bytes(page: SlottedPage) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(PAGE_SIZE)
+    for i in 0u64..PAGE_SIZE {
+        out.push_byte(page.data[i])
+    }
+    move out
+}
+
+/// Deserializes and validates a 4096-byte page image, checking size, magic, layout, and CRC32C.
+pub fn SlottedPage.from_bytes(raw: std.bytes.Bytes) -> Result<SlottedPage, WalFrameError> {
+    if raw.len() != PAGE_SIZE {
+        return .Err(.InvalidPageSize { got: raw.len() })
+    }
+    let buf: Vec<u8> = Vec.with_capacity(PAGE_SIZE)
+    for i in 0u64..PAGE_SIZE {
+        buf.push(raw.byte(i))
+    }
+    let m = read_u32_le_vec(buf, OFF_MAGIC)
+    if m != PAGE_MAGIC {
+        return .Err(.InvalidPageMagic { got: m })
+    }
+    let sc = read_u16_le_vec(buf, OFF_SLOT_COUNT).to_u64()
+    let fs = read_u16_le_vec(buf, OFF_FREE_START).to_u64()
+    let fe = read_u16_le_vec(buf, OFF_FREE_END).to_u64()
+    if fs != PAGE_HEADER_SIZE + sc * SLOT_ENTRY_SIZE || fs > fe || fe > PAGE_SIZE {
+        return .Err(.InvalidPageLayout)
+    }
+    let expected = read_u32_le_vec(buf, OFF_PAGE_CRC)
+    let actual = compute_page_crc32c_raw(buf)
+    if expected != actual {
+        return .Err(.PageCrcMismatch { expected: expected, actual: actual })
+    }
+    .Ok(SlottedPage { data: move buf })
+}
+
+/// Appends a tuple payload to the backward-growing heap and allocates a new slot ID.
+pub fn SlottedPage.insert_tuple(mut page: SlottedPage, tuple: std.bytes.Bytes) -> Result<u16, WalFrameError> {
+    let tlen = tuple.len()
+    let fs = read_u16_le_vec(page.data, OFF_FREE_START).to_u64()
+    let fe = read_u16_le_vec(page.data, OFF_FREE_END).to_u64()
+    let avail = if fe >= fs { fe - fs } else { 0u64 }
+    let needed = SLOT_ENTRY_SIZE + tlen
+    if needed > avail {
+        return .Err(.PageFull { needed: needed, available: avail })
+    }
+    let sc = read_u16_le_vec(page.data, OFF_SLOT_COUNT)
+    let new_fe = fe - tlen
+    for i in 0u64..tlen {
+        page.data[new_fe + i] = tuple.byte(i)
+    }
+    write_u16_le_vec(mut page.data, fs, new_fe.to_u16())
+    write_u16_le_vec(mut page.data, fs + 2u64, tlen.to_u16())
+    write_u16_le_vec(mut page.data, OFF_SLOT_COUNT, sc + 1u16)
+    write_u16_le_vec(mut page.data, OFF_FREE_START, (fs + SLOT_ENTRY_SIZE).to_u16())
+    write_u16_le_vec(mut page.data, OFF_FREE_END, new_fe.to_u16())
+    .Ok(sc)
+}
+
+/// Reads the live tuple payload stored at `slot`.
+pub fn SlottedPage.get_tuple(page: SlottedPage, slot: u16) -> Result<std.bytes.Bytes, WalFrameError> {
+    let sc = read_u16_le_vec(page.data, OFF_SLOT_COUNT)
+    if slot >= sc {
+        return .Err(.InvalidSlot { slot_id: slot, slot_count: sc })
+    }
+    let entry_off = PAGE_HEADER_SIZE + slot.to_u64() * SLOT_ENTRY_SIZE
+    let tup_off = read_u16_le_vec(page.data, entry_off).to_u64()
+    let tup_len = read_u16_le_vec(page.data, entry_off + 2u64).to_u64()
+    if tup_off == 0u64 {
+        return .Err(.SlotDeleted { slot_id: slot })
+    }
+    if tup_off < PAGE_HEADER_SIZE || tup_off + tup_len > PAGE_SIZE {
+        return .Err(.InvalidPageLayout)
+    }
+    let out = std.bytes.Bytes.with_capacity(tup_len)
+    for i in 0u64..tup_len {
+        out.push_byte(page.data[tup_off + i])
+    }
+    .Ok(move out)
+}
+
+/// Tombstones `slot` without shifting higher slot IDs (space reclaimed by `compact_page`).
+pub fn SlottedPage.delete_tuple(mut page: SlottedPage, slot: u16) -> Result<(), WalFrameError> {
+    let sc = read_u16_le_vec(page.data, OFF_SLOT_COUNT)
+    if slot >= sc {
+        return .Err(.InvalidSlot { slot_id: slot, slot_count: sc })
+    }
+    let entry_off = PAGE_HEADER_SIZE + slot.to_u64() * SLOT_ENTRY_SIZE
+    let tup_off = read_u16_le_vec(page.data, entry_off)
+    if tup_off == 0u16 {
+        return .Err(.SlotDeleted { slot_id: slot })
+    }
+    write_u16_le_vec(mut page.data, entry_off, 0u16)
+    write_u16_le_vec(mut page.data, entry_off + 2u64, 0u16)
+    .Ok(())
+}
+
+/// Defragments `page`, reclaiming tombstoned tuple bytes while keeping every live slot ID intact.
+/// Returns the number of reclaimed bytes.
+pub fn SlottedPage.compact_page(mut page: SlottedPage) -> u64 {
+    let sc = read_u16_le_vec(page.data, OFF_SLOT_COUNT).to_u64()
+    let fs = read_u16_le_vec(page.data, OFF_FREE_START).to_u64()
+    let old_fe = read_u16_le_vec(page.data, OFF_FREE_END).to_u64()
+
+    let fresh: Vec<u8> = Vec.with_capacity(PAGE_SIZE)
+    for i in 0u64..PAGE_SIZE {
+        fresh.push(if i < fs { page.data[i] } else { 0u8 })
+    }
+
+    let new_fe = PAGE_SIZE
+    for s in 0u64..sc {
+        let entry_off = PAGE_HEADER_SIZE + s * SLOT_ENTRY_SIZE
+        let tup_off = read_u16_le_vec(page.data, entry_off).to_u64()
+        let tup_len = read_u16_le_vec(page.data, entry_off + 2u64).to_u64()
+        if tup_off != 0u64 && tup_off >= PAGE_HEADER_SIZE && tup_off + tup_len <= PAGE_SIZE {
+            new_fe -= tup_len
+            for j in 0u64..tup_len {
+                fresh[new_fe + j] = page.data[tup_off + j]
+            }
+            write_u16_le_vec(mut fresh, entry_off, new_fe.to_u16())
+            write_u16_le_vec(mut fresh, entry_off + 2u64, tup_len.to_u16())
+        }
+    }
+
+    write_u16_le_vec(mut fresh, OFF_FREE_END, new_fe.to_u16())
+    for i in 0u64..PAGE_SIZE {
+        page.data[i] = fresh[i]
+    }
+    if new_fe >= old_fe { new_fe - old_fe } else { 0u64 }
+}
+
+/// Emits a canonical deterministic JSON snapshot of `page` header and space telemetry.
+pub fn page_snapshot_json(page: SlottedPage) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"schema\":")
+    push_json_escaped(mut out, PAGE_SNAPSHOT_SCHEMA)
+    out.push_str(",\"page_id\":")
+    push_u64_dec(mut out, page.page_id())
+    out.push_str(",\"page_lsn\":")
+    push_u64_dec(mut out, page.page_lsn())
+    out.push_str(",\"slot_count\":")
+    push_u64_dec(mut out, page.slot_count().to_u64())
+    out.push_str(",\"live_slots\":")
+    push_u64_dec(mut out, page.live_slot_count().to_u64())
+    out.push_str(",\"free_start\":")
+    push_u64_dec(mut out, page.free_start().to_u64())
+    out.push_str(",\"free_end\":")
+    push_u64_dec(mut out, page.free_end().to_u64())
+    out.push_str(",\"free_space_bytes\":")
+    push_u64_dec(mut out, page.free_space_bytes())
+    out.push_str(",\"page_crc32c\":")
+    push_u64_dec(mut out, page.page_crc32c().to_u64())
+    out.push_str("}")
+    bytes_to_str_lossy(out)
+}
+
+// ===========================================================================
+// Subsystem 4: Page-Cache Eviction Engine (`PageCacheSim`: LRU, Clock, S3-FIFO)
+// ===========================================================================
+
+/// Page-cache replacement policy supported by `PageCacheSim`.
+@derive(Copy, Eq)
+pub enum EvictionPolicy {
+    Lru,
+    Clock,
+    S3Fifo,
+}
+
+/// Returns a stable snake_case label for `policy`.
+pub fn EvictionPolicy.label(policy: EvictionPolicy) -> str {
+    match policy {
+        .Lru => "lru",
+        .Clock => "clock",
+        .S3Fifo => "s3_fifo",
+    }
+}
+
+/// Resident page frame metadata tracked by `PageCacheSim`.
+@derive(Copy, Eq)
+pub struct CacheFrame {
+    /// Logical page identifier.
+    pub page_id: u64,
+    /// Active pin reference count (`> 0` forbids eviction).
+    pub pin_count: u32,
+    /// True if the frame holds unwritten modifications.
+    pub dirty: bool,
+    /// Clock second-chance reference bit.
+    pub ref_bit: bool,
+    /// S3-FIFO capped access frequency counter (`0..=3`).
+    pub freq: u8,
+    /// Monotonic tick of last access (used by LRU).
+    pub last_access_tick: u64,
+    /// S3-FIFO queue tag (`0 = Small`, `1 = Main`).
+    pub s3_queue: u8,
+    /// Monotonic FIFO insertion order within the S3-FIFO queue.
+    pub queue_order: u64,
+}
+
+/// Outcome returned by each `PageCacheSim.access` or `fetch_and_pin` call.
+@derive(Copy, Eq)
+pub struct CacheAccessOutcome {
+    /// Accessed page identifier.
+    pub page_id: u64,
+    /// True on cache hit, false on miss.
+    pub hit: bool,
+    /// Page ID evicted to make room (if any).
+    pub evicted_page: Option<u64>,
+    /// True if the evicted victim was dirty and required a flush.
+    pub flushed_dirty: bool,
+}
+
+/// Deterministic hit/miss/eviction/dirty-flush telemetry snapshot for `PageCacheSim`.
+@derive(Copy, Eq)
+pub struct CacheTelemetry {
+    /// Total cache hits.
+    pub hits: u64,
+    /// Total cache misses.
+    pub misses: u64,
+    /// Total victim evictions.
+    pub evictions: u64,
+    /// Total dirty page flushes (both on eviction and explicit `flush_dirty`).
+    pub dirty_flushes: u64,
+    /// Current resident page count.
+    pub resident_pages: u64,
+    /// Current resident pages with `pin_count > 0`.
+    pub pinned_pages: u64,
+    /// Current resident pages with `dirty == true`.
+    pub dirty_pages: u64,
+    /// Exact integer hit rate in basis points (`0..=10000`, where `10000` = 100.00%).
+    pub hit_rate_bps: u64,
+}
+
+/// Deterministic buffer-pool page-cache eviction simulator supporting LRU, Clock, and S3-FIFO
+/// with pin reference counting and dirty-page tracking.
+pub struct PageCacheSim {
+    /// Maximum number of resident page frames.
+    pub capacity: u64,
+    /// Active eviction policy.
+    pub policy: EvictionPolicy,
+    /// Resident page frame table.
+    pub frames: Vec<CacheFrame>,
+    /// S3-FIFO ghost queue storing recently evicted Small-queue page IDs.
+    pub ghost: Vec<u64>,
+    /// Target S3-FIFO Small queue capacity.
+    pub small_cap: u64,
+    /// Target S3-FIFO Main queue capacity.
+    pub main_cap: u64,
+    /// Maximum S3-FIFO ghost queue length.
+    pub ghost_cap: u64,
+    /// Clock hand cursor into `frames`.
+    pub clock_hand: u64,
+    /// Monotonic logical access counter.
+    pub tick: u64,
+    /// Monotonic FIFO queue sequence number.
+    pub order_seq: u64,
+    /// Cumulative cache hits.
+    pub hits: u64,
+    /// Cumulative cache misses.
+    pub misses: u64,
+    /// Cumulative evictions.
+    pub evictions: u64,
+    /// Cumulative dirty flushes.
+    pub dirty_flushes: u64,
+}
+
+/// Constructs a new `PageCacheSim` with the given positive frame `capacity` and `policy`.
+pub fn PageCacheSim.new(capacity: u64, policy: EvictionPolicy) -> Result<PageCacheSim, WalFrameError> {
+    if capacity == 0u64 || capacity > MAX_CACHE_CAPACITY {
+        return .Err(.InvalidCacheCapacity)
+    }
+    let small_cap = if capacity == 1u64 {
+        1u64
+    } else {
+        let tenth = (capacity + 4u64) / 5u64
+        let capped = if capacity >= 20u64 { capacity / 10u64 } else { tenth }
+        if capped == 0u64 {
+            1u64
+        } else if capped >= capacity {
+            capacity - 1u64
+        } else {
+            capped
+        }
+    }
+    let main_cap = capacity - small_cap
+    let ghost_cap = if main_cap > 0u64 { main_cap * 2u64 } else { capacity }
+    .Ok(PageCacheSim {
+        capacity: capacity,
+        policy: policy,
+        frames: Vec.with_capacity(capacity),
+        ghost: Vec.with_capacity(ghost_cap),
+        small_cap: small_cap,
+        main_cap: main_cap,
+        ghost_cap: ghost_cap,
+        clock_hand: 0u64,
+        tick: 0u64,
+        order_seq: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+        evictions: 0u64,
+        dirty_flushes: 0u64,
+    })
+}
+
+priv fn find_frame_index(frames: Vec<CacheFrame>, page_id: u64) -> u64 {
+    for i in 0u64..frames.len() {
+        if frames[i].page_id == page_id {
+            return i
+        }
+    }
+    NONE_IDX
+}
+
+priv fn ghost_take(mut ghost: Vec<u64>, page_id: u64) -> bool {
+    let found = NONE_IDX
+    for i in 0u64..ghost.len() {
+        if ghost[i] == page_id {
+            found = i
+            break
+        }
+    }
+    if found == NONE_IDX {
+        return false
+    }
+    let last = ghost.len() - 1u64
+    for i in found..last {
+        ghost[i] = ghost[i + 1u64]
+    }
+    let _ = try { ghost.pop()? } catch { std.NotFound { .. } => 0u64 }
+    true
+}
+
+priv fn ghost_push(mut ghost: Vec<u64>, page_id: u64, cap: u64) {
+    if cap == 0u64 {
+        return
+    }
+    let _ = ghost_take(mut ghost, page_id)
+    if ghost.len() >= cap {
+        let last = ghost.len() - 1u64
+        for i in 0u64..last {
+            ghost[i] = ghost[i + 1u64]
+        }
+        ghost[last] = page_id
+    } else {
+        ghost.push(page_id)
+    }
+}
+
+priv fn pick_lru_victim(frames: Vec<CacheFrame>) -> Result<u64, WalFrameError> {
+    let best = NONE_IDX
+    let best_tick = U64_MAX
+    for i in 0u64..frames.len() {
+        if frames[i].pin_count == 0u32 && frames[i].last_access_tick < best_tick {
+            best = i
+            best_tick = frames[i].last_access_tick
+        }
+    }
+    if best == NONE_IDX {
+        .Err(.AllPagesPinned)
+    } else {
+        .Ok(best)
+    }
+}
+
+priv fn pick_clock_victim(mut sim: PageCacheSim) -> Result<u64, WalFrameError> {
+    let n = sim.frames.len()
+    let has_unpinned = for i in 0u64..n {
+        if sim.frames[i].pin_count == 0u32 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_unpinned {
+        return .Err(.AllPagesPinned)
+    }
+    if sim.clock_hand >= n {
+        sim.clock_hand = 0u64
+    }
+    let limit = n * 2u64 + 1u64
+    for _step in 0u64..limit {
+        let idx = sim.clock_hand
+        sim.clock_hand = (idx + 1u64) % n
+        if sim.frames[idx].pin_count > 0u32 {
+            continue
+        }
+        if sim.frames[idx].ref_bit {
+            sim.frames[idx].ref_bit = false
+        } else {
+            return .Ok(idx)
+        }
+    }
+    .Err(.AllPagesPinned)
+}
+
+priv fn oldest_unpinned_in_queue(frames: Vec<CacheFrame>, queue: u8) -> u64 {
+    let best = NONE_IDX
+    let best_order = U64_MAX
+    for i in 0u64..frames.len() {
+        if frames[i].s3_queue == queue
+            && frames[i].pin_count == 0u32
+            && frames[i].queue_order < best_order
+        {
+            best = i
+            best_order = frames[i].queue_order
+        }
+    }
+    best
+}
+
+priv fn pick_s3fifo_victim(mut sim: PageCacheSim, incoming_to_main: bool) -> Result<u64, WalFrameError> {
+    let max_iters = sim.frames.len() * 6u64 + 8u64
+    for _iter in 0u64..max_iters {
+        let s_total = 0u64
+        let s_unpinned = 0u64
+        let m_unpinned = 0u64
+        for i in 0u64..sim.frames.len() {
+            if sim.frames[i].s3_queue == S3_QUEUE_SMALL {
+                s_total += 1u64
+                if sim.frames[i].pin_count == 0u32 {
+                    s_unpinned += 1u64
+                }
+            } else if sim.frames[i].pin_count == 0u32 {
+                m_unpinned += 1u64
+            }
+        }
+        if s_unpinned == 0u64 && m_unpinned == 0u64 {
+            return .Err(.AllPagesPinned)
+        }
+
+        let evict_from_small = if incoming_to_main {
+            (s_total > sim.small_cap && s_unpinned > 0u64) || m_unpinned == 0u64
+        } else {
+            (s_total >= sim.small_cap && s_unpinned > 0u64) || m_unpinned == 0u64
+        }
+
+        if evict_from_small {
+            let idx = oldest_unpinned_in_queue(sim.frames, S3_QUEUE_SMALL)
+            if idx == NONE_IDX {
+                return .Err(.AllPagesPinned)
+            }
+            if sim.frames[idx].freq > 0u8 && sim.main_cap > 0u64 {
+                sim.order_seq += 1u64
+                sim.frames[idx].s3_queue = S3_QUEUE_MAIN
+                sim.frames[idx].freq = 0u8
+                sim.frames[idx].queue_order = sim.order_seq
+            } else {
+                let evicted_id = sim.frames[idx].page_id
+                ghost_push(mut sim.ghost, evicted_id, sim.ghost_cap)
+                return .Ok(idx)
+            }
+        } else {
+            let idx = oldest_unpinned_in_queue(sim.frames, S3_QUEUE_MAIN)
+            if idx == NONE_IDX {
+                return .Err(.AllPagesPinned)
+            }
+            if sim.frames[idx].freq > 0u8 {
+                sim.order_seq += 1u64
+                sim.frames[idx].freq = sim.frames[idx].freq - 1u8
+                sim.frames[idx].queue_order = sim.order_seq
+            } else {
+                return .Ok(idx)
+            }
+        }
+    }
+    .Err(.AllPagesPinned)
+}
+
+/// Accesses `page_id` (read if `write == false`, write/dirty if `write == true`),
+/// invoking the configured eviction policy on a miss when at capacity.
+pub fn PageCacheSim.access(
+    mut sim: PageCacheSim,
+    page_id: u64,
+    write: bool,
+) -> Result<CacheAccessOutcome, WalFrameError> {
+    sim.tick += 1u64
+    let existing = find_frame_index(sim.frames, page_id)
+    if existing != NONE_IDX {
+        sim.hits += 1u64
+        sim.frames[existing].last_access_tick = sim.tick
+        sim.frames[existing].ref_bit = true
+        if sim.frames[existing].freq < S3_MAX_FREQ {
+            sim.frames[existing].freq = sim.frames[existing].freq + 1u8
+        }
+        if write {
+            sim.frames[existing].dirty = true
+        }
+        return .Ok(CacheAccessOutcome {
+            page_id: page_id,
+            hit: true,
+            evicted_page: .None,
+            flushed_dirty: false,
+        })
+    }
+
+    let in_ghost = match sim.policy {
+        .S3Fifo => ghost_take(mut sim.ghost, page_id),
+        _ => false,
+    }
+    let target_queue = if in_ghost && sim.main_cap > 0u64 {
+        S3_QUEUE_MAIN
+    } else {
+        S3_QUEUE_SMALL
+    }
+
+    if sim.frames.len() < sim.capacity {
+        sim.misses += 1u64
+        sim.order_seq += 1u64
+        sim.frames.push(CacheFrame {
+            page_id: page_id,
+            pin_count: 0u32,
+            dirty: write,
+            ref_bit: true,
+            freq: 0u8,
+            last_access_tick: sim.tick,
+            s3_queue: target_queue,
+            queue_order: sim.order_seq,
+        })
+        return .Ok(CacheAccessOutcome {
+            page_id: page_id,
+            hit: false,
+            evicted_page: .None,
+            flushed_dirty: false,
+        })
+    }
+
+    let victim_idx = match sim.policy {
+        .Lru => pick_lru_victim(sim.frames)?,
+        .Clock => pick_clock_victim(mut sim)?,
+        .S3Fifo => pick_s3fifo_victim(mut sim, target_queue == S3_QUEUE_MAIN)?,
+    }
+
+    let victim_id = sim.frames[victim_idx].page_id
+    let was_dirty = sim.frames[victim_idx].dirty
+    sim.misses += 1u64
+    sim.evictions += 1u64
+    if was_dirty {
+        sim.dirty_flushes += 1u64
+    }
+    sim.order_seq += 1u64
+    sim.frames[victim_idx] = CacheFrame {
+        page_id: page_id,
+        pin_count: 0u32,
+        dirty: write,
+        ref_bit: true,
+        freq: 0u8,
+        last_access_tick: sim.tick,
+        s3_queue: target_queue,
+        queue_order: sim.order_seq,
+    }
+    .Ok(CacheAccessOutcome {
+        page_id: page_id,
+        hit: false,
+        evicted_page: .Some(victim_id),
+        flushed_dirty: was_dirty,
+    })
+}
+
+/// Increments the pin reference count on resident `page_id`, protecting it from eviction.
+pub fn PageCacheSim.pin(mut sim: PageCacheSim, page_id: u64) -> Result<u32, WalFrameError> {
+    let idx = find_frame_index(sim.frames, page_id)
+    if idx == NONE_IDX {
+        return .Err(.PageNotFound { page_id: page_id })
+    }
+    sim.frames[idx].pin_count = sim.frames[idx].pin_count + 1u32
+    .Ok(sim.frames[idx].pin_count)
+}
+
+/// Accesses `page_id` and atomically pins its resident frame.
+pub fn PageCacheSim.fetch_and_pin(
+    mut sim: PageCacheSim,
+    page_id: u64,
+    write: bool,
+) -> Result<CacheAccessOutcome, WalFrameError> {
+    let outcome = sim.access(page_id, write)?
+    let _ = sim.pin(page_id)?
+    .Ok(outcome)
+}
+
+/// Decrements the pin reference count on resident `page_id`.
+pub fn PageCacheSim.unpin(mut sim: PageCacheSim, page_id: u64) -> Result<u32, WalFrameError> {
+    let idx = find_frame_index(sim.frames, page_id)
+    if idx == NONE_IDX {
+        return .Err(.PageNotFound { page_id: page_id })
+    }
+    if sim.frames[idx].pin_count == 0u32 {
+        return .Err(.PageNotPinned { page_id: page_id })
+    }
+    sim.frames[idx].pin_count = sim.frames[idx].pin_count - 1u32
+    .Ok(sim.frames[idx].pin_count)
+}
+
+/// Marks resident `page_id` as dirty.
+pub fn PageCacheSim.mark_dirty(mut sim: PageCacheSim, page_id: u64) -> Result<(), WalFrameError> {
+    let idx = find_frame_index(sim.frames, page_id)
+    if idx == NONE_IDX {
+        return .Err(.PageNotFound { page_id: page_id })
+    }
+    sim.frames[idx].dirty = true
+    .Ok(())
+}
+
+/// Flushes all currently dirty resident pages, clearing their dirty bits and returning flush count.
+pub fn PageCacheSim.flush_dirty(mut sim: PageCacheSim) -> u64 {
+    let flushed = 0u64
+    for i in 0u64..sim.frames.len() {
+        if sim.frames[i].dirty {
+            sim.frames[i].dirty = false
+            flushed += 1u64
+        }
+    }
+    sim.dirty_flushes += flushed
+    flushed
+}
+
+/// Returns `true` if `page_id` is currently resident in `sim`.
+pub fn PageCacheSim.contains(sim: PageCacheSim, page_id: u64) -> bool {
+    find_frame_index(sim.frames, page_id) != NONE_IDX
+}
+
+/// Returns the current pin reference count of `page_id` (`0` if unpinned or absent).
+pub fn PageCacheSim.pin_count(sim: PageCacheSim, page_id: u64) -> u32 {
+    let idx = find_frame_index(sim.frames, page_id)
+    if idx == NONE_IDX { 0u32 } else { sim.frames[idx].pin_count }
+}
+
+/// Returns `true` if `page_id` is resident and currently marked dirty.
+pub fn PageCacheSim.is_dirty(sim: PageCacheSim, page_id: u64) -> bool {
+    let idx = find_frame_index(sim.frames, page_id)
+    if idx == NONE_IDX { false } else { sim.frames[idx].dirty }
+}
+
+/// Computes current hit/miss/eviction/dirty-flush telemetry for `sim`.
+pub fn PageCacheSim.telemetry(sim: PageCacheSim) -> CacheTelemetry {
+    let pinned = 0u64
+    let dirty = 0u64
+    for i in 0u64..sim.frames.len() {
+        if sim.frames[i].pin_count > 0u32 {
+            pinned += 1u64
+        }
+        if sim.frames[i].dirty {
+            dirty += 1u64
+        }
+    }
+    let total = sim.hits + sim.misses
+    let hit_rate_bps = if total == 0u64 { 0u64 } else { (sim.hits * 10000u64) / total }
+    CacheTelemetry {
+        hits: sim.hits,
+        misses: sim.misses,
+        evictions: sim.evictions,
+        dirty_flushes: sim.dirty_flushes,
+        resident_pages: sim.frames.len(),
+        pinned_pages: pinned,
+        dirty_pages: dirty,
+        hit_rate_bps: hit_rate_bps,
+    }
+}
+
+priv fn sorted_resident_indices(frames: Vec<CacheFrame>) -> Vec<u64> {
+    let n = frames.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        order.push(i)
+    }
+    // Insertion sort by ascending page_id for canonical deterministic JSON output.
+    for i in 1u64..n {
+        let key_idx = order[i]
+        let key_pid = frames[key_idx].page_id
+        let j = i
+        while j > 0u64 && frames[order[j - 1u64]].page_id > key_pid {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key_idx
+    }
+    move order
+}
+
+/// Renders a canonical deterministic JSON snapshot of `sim` (frames sorted by ascending `page_id`).
+pub fn render_cache_snapshot_json(sim: PageCacheSim) -> str {
+    let t = sim.telemetry()
+    let sorted = sorted_resident_indices(sim.frames)
+    let out = std.bytes.Bytes.with_capacity(256u64 + sorted.len() * 64u64)
+    out.push_str("{\"schema\":")
+    push_json_escaped(mut out, CACHE_SNAPSHOT_SCHEMA)
+    out.push_str(",\"policy\":")
+    push_json_escaped(mut out, sim.policy.label())
+    out.push_str(",\"capacity\":")
+    push_u64_dec(mut out, sim.capacity)
+    out.push_str(",\"hits\":")
+    push_u64_dec(mut out, t.hits)
+    out.push_str(",\"misses\":")
+    push_u64_dec(mut out, t.misses)
+    out.push_str(",\"evictions\":")
+    push_u64_dec(mut out, t.evictions)
+    out.push_str(",\"dirty_flushes\":")
+    push_u64_dec(mut out, t.dirty_flushes)
+    out.push_str(",\"hit_rate_bps\":")
+    push_u64_dec(mut out, t.hit_rate_bps)
+    out.push_str(",\"resident_pages\":")
+    push_u64_dec(mut out, t.resident_pages)
+    out.push_str(",\"pinned_pages\":")
+    push_u64_dec(mut out, t.pinned_pages)
+    out.push_str(",\"dirty_pages\":")
+    push_u64_dec(mut out, t.dirty_pages)
+    out.push_str(",\"ghost_len\":")
+    push_u64_dec(mut out, sim.ghost.len())
+    out.push_str(",\"frames\":[")
+    for k in 0u64..sorted.len() {
+        if k > 0u64 {
+            out.push_byte(44u8)
+        }
+        let f = sim.frames[sorted[k]]
+        out.push_str("{\"page_id\":")
+        push_u64_dec(mut out, f.page_id)
+        out.push_str(",\"pin_count\":")
+        push_u64_dec(mut out, f.pin_count.to_u64())
+        out.push_str(",\"dirty\":")
+        out.push_str(if f.dirty { "true" } else { "false" })
+        out.push_str(",\"queue\":")
+        out.push_str(if f.s3_queue == S3_QUEUE_MAIN { "\"main\"" } else { "\"small\"" })
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    bytes_to_str_lossy(out)
+}
+
+/// Emits a canonical deterministic JSON snapshot of `sim`.
+pub fn PageCacheSim.snapshot_json(sim: PageCacheSim) -> str {
+    bm_wal_frames.render_cache_snapshot_json(sim)
+}
+
+// ===========================================================================
+// Formatting Helpers (Pure Zero-IO)
+// ===========================================================================
+
+priv fn push_u64_dec(mut out: std.bytes.Bytes, v_in: u64) {
+    if v_in == 0u64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let digits: Vec<u8> = []
+    let v = v_in
+    while v > 0u64 {
+        digits.push((B_ZERO.to_u64() + (v % 10u64)).to_u8())
+        v = v / 10u64
+    }
+    let idx = digits.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        out.push_byte(digits[idx])
+    }
+}
+
+priv fn push_hex_digit(mut out: std.bytes.Bytes, n: u8) {
+    if n < 10u8 {
+        out.push_byte(48u8 + n)
+    } else {
+        out.push_byte(87u8 + n)
+    }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            push_hex_digit(mut out, (b >> 4u8) & 0x0fu8)
+            push_hex_digit(mut out, b & 0x0fu8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}

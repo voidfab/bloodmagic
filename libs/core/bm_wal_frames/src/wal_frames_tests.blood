@@ -1,0 +1,981 @@
+// SPDX-License-Identifier: MIT
+namespace bm_wal_frames
+
+priv fn str_bytes(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    out.push_str(s)
+    move out
+}
+
+priv fn pattern_bytes(len: u64, seed: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        let b = ((seed.to_u64() + i * 31u64 + (i >> 3u64)) & 0xffu64).to_u8()
+        out.push_byte(b)
+    }
+    move out
+}
+
+priv fn flip_bit(src: std.bytes.Bytes, byte_idx: u64, bit_mask: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        let b = src.byte(i)
+        out.push_byte(if i == byte_idx { b ^ bit_mask } else { b })
+    }
+    move out
+}
+
+priv fn take_prefix(src: std.bytes.Bytes, prefix_len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(prefix_len)
+    for i in 0u64..prefix_len {
+        out.push_byte(src.byte(i))
+    }
+    move out
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+test "varint u64 exact roundtrip across boundaries (0, 127, 128, u32::MAX, u64::MAX)" {
+    let cases: Vec<u64> = [
+        0u64,
+        1u64,
+        127u64,
+        128u64,
+        255u64,
+        16383u64,
+        16384u64,
+        2097151u64,
+        2097152u64,
+        0xffffffffu64,
+        0x7fffffffffffffffu64,
+        0x8000000000000000u64,
+        U64_MAX - 1u64,
+        U64_MAX,
+    ]
+    let expected_lens: Vec<u64> = [
+        1u64, 1u64, 1u64, 2u64, 2u64, 2u64, 3u64, 3u64, 4u64, 5u64, 9u64, 10u64, 10u64, 10u64,
+    ]
+    for i in 0u64..cases.len() {
+        let enc = encode_varint_u64(cases[i])
+        assert enc.len() == expected_lens[i]
+        let dec = match decode_varint_u64(enc, 0u64) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert dec.value == cases[i]
+        assert dec.bytes_read == expected_lens[i]
+        assert dec.next_offset == enc.len()
+    }
+}
+
+test "varint u64 rejects >10-byte stream, 10th-byte overflow, and truncated input" {
+    // 11-byte continuation sequence (strict > 10 bytes)
+    let eleven = std.bytes.Bytes.with_capacity(11u64)
+    for _i in 0u64..10u64 {
+        eleven.push_byte(0x80u8)
+    }
+    eleven.push_byte(0x01u8)
+    assert match decode_varint_u64(eleven, 0u64) { .Err(.VarintOverflow) => true, _ => false }
+
+    // 10th byte with payload = 2 (> 1 overflows bit 63 of u64)
+    let over64 = std.bytes.Bytes.with_capacity(10u64)
+    for _i in 0u64..9u64 {
+        over64.push_byte(0xffu8)
+    }
+    over64.push_byte(0x02u8)
+    assert match decode_varint_u64(over64, 0u64) { .Err(.VarintOverflow) => true, _ => false }
+
+    // 10th byte with continuation bit set
+    let cont10 = std.bytes.Bytes.with_capacity(10u64)
+    for _i in 0u64..9u64 {
+        cont10.push_byte(0x80u8)
+    }
+    cont10.push_byte(0x81u8)
+    assert match decode_varint_u64(cont10, 0u64) { .Err(.VarintOverflow) => true, _ => false }
+
+    // Empty and truncated mid-varint
+    let empty = std.bytes.Bytes.with_capacity(0u64)
+    assert match decode_varint_u64(empty, 0u64) { .Err(.UnexpectedEof) => true, _ => false }
+    let trunc = std.bytes.Bytes.with_capacity(2u64)
+    trunc.push_byte(0x81u8)
+    trunc.push_byte(0x82u8)
+    assert match decode_varint_u64(trunc, 0u64) { .Err(.UnexpectedEof) => true, _ => false }
+}
+
+test "zigzag i64 exact mapping and varint roundtrip across 0, -1, i64::MIN, i64::MAX" {
+    assert zigzag_encode_i64(0i64) == 0u64
+    assert zigzag_encode_i64(-1i64) == 1u64
+    assert zigzag_encode_i64(1i64) == 2u64
+    assert zigzag_encode_i64(-2i64) == 3u64
+    assert zigzag_encode_i64(I64_MAX) == U64_MAX - 1u64
+    assert zigzag_encode_i64(I64_MIN) == U64_MAX
+
+    let signed_cases: Vec<i64> = [
+        0i64,
+        -1i64,
+        1i64,
+        -2i64,
+        2i64,
+        -64i64,
+        63i64,
+        -65i64,
+        64i64,
+        -2147483648i64,
+        2147483647i64,
+        I64_MIN + 1i64,
+        I64_MIN,
+        I64_MAX - 1i64,
+        I64_MAX,
+    ]
+    for i in 0u64..signed_cases.len() {
+        let v = signed_cases[i]
+        let zz = zigzag_encode_i64(v)
+        assert zigzag_decode_i64(zz) == v
+        let enc = encode_varint_i64(v)
+        let dec = match decode_varint_i64(enc, 0u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert dec.value == v
+        assert dec.next_offset == enc.len()
+    }
+}
+
+test "length-delimited codec roundtrips empty and binary payloads and enforces max_len and EOF" {
+    let empty = std.bytes.Bytes.with_capacity(0u64)
+    let e_enc = encode_length_delimited(empty)
+    let e_dec = match decode_length_delimited(e_enc, 0u64, 64u64) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert e_dec.payload.len() == 0u64
+    assert e_dec.next_offset == 1u64
+
+    let bin = pattern_bytes(140u64, 17u8)
+    let b_enc = encode_length_delimited(bin)
+    let b_dec = match decode_length_delimited(b_enc, 0u64, 256u64) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert bytes_eq(b_dec.payload, bin)
+    assert b_dec.next_offset == b_enc.len()
+
+    // Reject max_len breach
+    assert match decode_length_delimited(b_enc, 0u64, 64u64) {
+        .Err(.PayloadTooLarge { length, max_length }) => length == 140u64 && max_length == 64u64,
+        _ => false,
+    }
+    // Reject truncated payload
+    let short = take_prefix(b_enc, b_enc.len() - 10u64)
+    assert match decode_length_delimited(short, 0u64, 256u64) {
+        .Err(.UnexpectedEof) => true,
+        _ => false,
+    }
+}
+
+test "crc32c matches standard Castagnoli check value 0xE3069283 and detects 1-bit flip" {
+    let vec = str_bytes("123456789")
+    assert crc32c(vec) == 0xe3069283u32
+    let flipped = flip_bit(vec, 4u64, 0x04u8)
+    assert crc32c(flipped) != 0xe3069283u32
+}
+
+test "WAL Full and Checkpoint records encode and decode with exact LSN, flags, and payload" {
+    let recs: Vec<WalRecord> = [
+        WalRecord.new(1u64, 0x01u8, str_bytes("put:k1=v1")),
+        WalRecord.new(2u64, 0x02u8, str_bytes("put:k2=v2")),
+        WalRecord.checkpoint(3u64, 0x80u8, str_bytes("ckpt:lsn=2")),
+        WalRecord.new(4u64, 0x04u8, str_bytes("del:k1")),
+    ]
+    let wire = match encode_wal_stream(recs, 128u64) {
+        .Ok(w) => w,
+        .Err(_) => { assert false; return }
+    }
+    let dec = match decode_wal_stream(wire) {
+        .Ok(d) => d,
+        .Err(_) => { assert false; return }
+    }
+    assert dec.len() == 4u64
+    assert dec[0u64].lsn == 1u64 && !dec[0u64].is_checkpoint && dec[0u64].flags == 0x01u8
+    assert bytes_eq(dec[0u64].payload, str_bytes("put:k1=v1"))
+    assert dec[2u64].lsn == 3u64 && dec[2u64].is_checkpoint && dec[2u64].flags == 0x80u8
+    assert bytes_eq(dec[2u64].payload, str_bytes("ckpt:lsn=2"))
+    assert dec[3u64].lsn == 4u64 && !dec[3u64].is_checkpoint && dec[3u64].flags == 0x04u8
+    assert bytes_eq(dec[3u64].payload, str_bytes("del:k1"))
+}
+
+test "WAL multi-fragment reassembly (First + Middle* + Last) preserves exact large payload" {
+    let big = pattern_bytes(350u64, 42u8)
+    let recs: Vec<WalRecord> = [
+        WalRecord.new(10u64, 0x01u8, str_bytes("hdr")),
+        WalRecord.new(11u64, 0x07u8, big),
+        WalRecord.new(12u64, 0x02u8, str_bytes("tail")),
+    ]
+    // Chunk size 64 -> 350 bytes splits into First(64) + 4*Middle(64) + Last(30) = 6 physical frames
+    let wire = match encode_wal_stream(recs, 64u64) {
+        .Ok(w) => w,
+        .Err(_) => { assert false; return }
+    }
+    let expected_wire_len = (WAL_HEADER_SIZE + 3u64)
+        + (6u64 * WAL_HEADER_SIZE + 350u64)
+        + (WAL_HEADER_SIZE + 4u64)
+    assert wire.len() == expected_wire_len
+
+    let dec = match decode_wal_stream(wire) {
+        .Ok(d) => d,
+        .Err(_) => { assert false; return }
+    }
+    assert dec.len() == 3u64
+    assert dec[1u64].lsn == 11u64
+    assert dec[1u64].flags == 0x07u8
+    assert bytes_eq(dec[1u64].payload, big)
+}
+
+test "WAL encoder rejects zero LSN, non-monotonic LSN, and invalid chunk size" {
+    let zero_lsn: Vec<WalRecord> = [WalRecord.new(0u64, 0u8, str_bytes("x"))]
+    assert match encode_wal_stream(zero_lsn, 64u64) {
+        .Err(.NonMonotonicLsn { got_lsn, .. }) => got_lsn == 0u64,
+        _ => false,
+    }
+    let non_mono: Vec<WalRecord> = [
+        WalRecord.new(5u64, 0u8, str_bytes("a")),
+        WalRecord.new(5u64, 0u8, str_bytes("b")),
+    ]
+    assert match encode_wal_stream(non_mono, 64u64) {
+        .Err(.NonMonotonicLsn { prev_lsn, got_lsn, .. }) => prev_lsn == 5u64 && got_lsn == 5u64,
+        _ => false,
+    }
+    let ok_recs: Vec<WalRecord> = [WalRecord.new(1u64, 0u8, str_bytes("a"))]
+    assert match encode_wal_stream(ok_recs, 0u64) { .Err(.InvalidChunkSize) => true, _ => false }
+}
+
+test "WAL decoder rejects 1-bit CRC32C flip in middle record with CorruptCrc" {
+    let recs: Vec<WalRecord> = [
+        WalRecord.new(1u64, 0u8, str_bytes("alpha-record")),
+        WalRecord.new(2u64, 0u8, str_bytes("bravo-record")),
+        WalRecord.new(3u64, 0u8, str_bytes("charlie-record")),
+    ]
+    let wire = match encode_wal_stream(recs, 128u64) {
+        .Ok(w) => w,
+        .Err(_) => { assert false; return }
+    }
+    let rec2_offset = WAL_HEADER_SIZE + 12u64
+    // Flip 1 bit inside second record's payload
+    let bad_payload = flip_bit(wire, rec2_offset + WAL_HEADER_SIZE + 3u64, 0x01u8)
+    assert match decode_wal_stream(bad_payload) {
+        .Err(.CorruptCrc { lsn, offset }) => lsn == 2u64 && offset == rec2_offset,
+        _ => false,
+    }
+    // Flip 1 bit inside second record's stored CRC32C field
+    let bad_crc = flip_bit(wire, rec2_offset + 1u64, 0x10u8)
+    assert match decode_wal_stream(bad_crc) {
+        .Err(.CorruptCrc { lsn, offset }) => lsn == 2u64 && offset == rec2_offset,
+        _ => false,
+    }
+}
+
+test "WAL decoder rejects 1-bit flip in header record_type, flags, and LSN with CorruptCrc" {
+    let recs: Vec<WalRecord> = [
+        WalRecord.new(10u64, 0x03u8, str_bytes("first-entry")),
+        WalRecord.new(11u64, 0x05u8, str_bytes("second-entry")),
+    ]
+    let wire = match encode_wal_stream(recs, 128u64) {
+        .Ok(w) => w,
+        .Err(_) => { assert false; return }
+    }
+    // Flip 1 bit in record_type byte (offset 4)
+    let bad_type = flip_bit(wire, 4u64, 0x80u8)
+    assert match decode_wal_stream(bad_type) {
+        .Err(.CorruptCrc { lsn, offset }) => lsn == 10u64 && offset == 0u64,
+        _ => false,
+    }
+    // Flip 1 bit in flags byte (offset 5)
+    let bad_flags = flip_bit(wire, 5u64, 0x01u8)
+    assert match decode_wal_stream(bad_flags) {
+        .Err(.CorruptCrc { lsn, offset }) => lsn == 10u64 && offset == 0u64,
+        _ => false,
+    }
+    // Flip 1 bit in LSN byte (offset 10)
+    let bad_lsn = flip_bit(wire, 10u64, 0x01u8)
+    assert match decode_wal_stream(bad_lsn) {
+        .Err(.CorruptCrc { offset, .. }) => offset == 0u64,
+        _ => false,
+    }
+}
+
+test "WAL decoder classifies mid-header and mid-payload truncation as TornTail" {
+    let recs: Vec<WalRecord> = [
+        WalRecord.new(1u64, 0u8, str_bytes("rec-one")),
+        WalRecord.new(2u64, 0u8, str_bytes("rec-two-longer-payload")),
+    ]
+    let wire = match encode_wal_stream(recs, 128u64) {
+        .Ok(w) => w,
+        .Err(_) => { assert false; return }
+    }
+    let rec2_off = WAL_HEADER_SIZE + 7u64
+
+    // Truncated inside second record header (only 6 bytes of header written)
+    let mid_hdr = take_prefix(wire, rec2_off + 6u64)
+    assert match decode_wal_stream(mid_hdr) {
+        .Err(.TornTail { valid_lsn, truncated_offset }) =>
+            valid_lsn == 1u64 && truncated_offset == rec2_off,
+        _ => false,
+    }
+
+    // Truncated inside second record payload (header intact, payload cut short)
+    let mid_pay = take_prefix(wire, rec2_off + WAL_HEADER_SIZE + 5u64)
+    assert match decode_wal_stream(mid_pay) {
+        .Err(.TornTail { valid_lsn, truncated_offset }) =>
+            valid_lsn == 1u64 && truncated_offset == rec2_off,
+        _ => false,
+    }
+}
+
+test "WAL decoder classifies incomplete multi-fragment tail as TornTail at First offset" {
+    let recs: Vec<WalRecord> = [
+        WalRecord.new(100u64, 0u8, str_bytes("committed")),
+        WalRecord.new(101u64, 0u8, pattern_bytes(160u64, 9u8)),
+    ]
+    // Chunk size 64 -> rec 101 becomes First(64) + Middle(64) + Last(32)
+    let wire = match encode_wal_stream(recs, 64u64) {
+        .Ok(w) => w,
+        .Err(_) => { assert false; return }
+    }
+    let rec2_off = WAL_HEADER_SIZE + 9u64
+    // Cut right before the Last frame (keeps complete First + complete Middle)
+    let no_last = take_prefix(wire, rec2_off + (WAL_HEADER_SIZE + 64u64) * 2u64)
+    assert match decode_wal_stream(no_last) {
+        .Err(.TornTail { valid_lsn, truncated_offset }) =>
+            valid_lsn == 100u64 && truncated_offset == rec2_off,
+        _ => false,
+    }
+}
+
+test "WAL plan_recovery replays only records after latest Checkpoint and plans torn-tail truncation" {
+    let recs: Vec<WalRecord> = [
+        WalRecord.new(1u64, 0u8, str_bytes("old-1")),
+        WalRecord.new(2u64, 0u8, str_bytes("old-2")),
+        WalRecord.checkpoint(3u64, 0u8, str_bytes("ckpt-A")),
+        WalRecord.new(4u64, 0u8, str_bytes("redo-4")),
+        WalRecord.new(5u64, 0u8, str_bytes("redo-5")),
+        WalRecord.new(6u64, 0u8, str_bytes("torn-6-will-be-cut")),
+    ]
+    let wire = match encode_wal_stream(recs, 128u64) {
+        .Ok(w) => w,
+        .Err(_) => { assert false; return }
+    }
+    // Chop last 7 bytes off record 6
+    let torn_wire = take_prefix(wire, wire.len() - 7u64)
+    let plan = match plan_recovery(torn_wire) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; return }
+    }
+    assert plan.torn_tail
+    assert plan.checkpoint_lsn == 3u64
+    assert plan.last_valid_lsn == 5u64
+    assert plan.recovered_records.len() == 5u64
+    assert plan.skipped_before_checkpoint == 3u64
+    assert plan.redo_records.len() == 2u64
+    assert plan.redo_records[0u64].lsn == 4u64
+    assert plan.redo_records[1u64].lsn == 5u64
+    assert plan.valid_bytes + plan.truncated_bytes == torn_wire.len()
+    assert plan.truncated_bytes == WAL_HEADER_SIZE + 18u64 - 7u64
+
+    // Truncating stream to plan.valid_bytes decodes cleanly with zero errors
+    let clean_prefix = take_prefix(torn_wire, plan.valid_bytes)
+    let clean_dec = match decode_wal_stream(clean_prefix) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return }
+    }
+    assert clean_dec.len() == 5u64
+}
+
+test "WAL plan_recovery fails closed on middle corruption and emits deterministic snapshot_json" {
+    let recs: Vec<WalRecord> = [
+        WalRecord.new(1u64, 0u8, str_bytes("ok-1")),
+        WalRecord.checkpoint(2u64, 0u8, str_bytes("ckpt")),
+        WalRecord.new(3u64, 0u8, str_bytes("ok-3")),
+    ]
+    let wire = match encode_wal_stream(recs, 128u64) {
+        .Ok(w) => w,
+        .Err(_) => { assert false; return }
+    }
+    let corrupt = flip_bit(wire, WAL_HEADER_SIZE + 1u64, 0x40u8)
+    assert match plan_recovery(corrupt) {
+        .Err(.CorruptCrc { lsn, offset }) => lsn == 1u64 && offset == 0u64,
+        _ => false,
+    }
+
+    let plan = match plan_recovery(wire) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; return }
+    }
+    let j1 = recovery_snapshot_json(plan)
+    let j2 = recovery_snapshot_json(plan)
+    assert j1 == j2
+    assert str_contains(j1, RECOVERY_SNAPSHOT_SCHEMA)
+    assert str_contains(j1, "\"checkpoint_lsn\":2")
+    assert str_contains(j1, "\"redo_lsns\":[3]")
+    assert str_contains(j1, "\"torn_tail\":false")
+}
+
+test "SlottedPage initializes exact 4096-byte page with magic, header fields, free space, and CRC32C" {
+    let page = SlottedPage.new(42u64, 9001u64)
+    assert page.data.len() == PAGE_SIZE
+    assert page.magic() == PAGE_MAGIC
+    assert page.page_id() == 42u64
+    assert page.page_lsn() == 9001u64
+    assert page.slot_count() == 0u16
+    assert page.live_slot_count() == 0u16
+    assert page.free_start() == 32u16
+    assert page.free_end() == 4096u16
+    assert page.free_space_bytes() == PAGE_SIZE - PAGE_HEADER_SIZE
+    assert match page.verify_page_crc() { .Ok(_) => true, .Err(_) => false }
+
+    let snap = page_snapshot_json(page)
+    assert str_contains(snap, PAGE_SNAPSHOT_SCHEMA)
+    assert str_contains(snap, "\"page_id\":42")
+    assert str_contains(snap, "\"free_space_bytes\":4064")
+}
+
+test "SlottedPage insert_tuple, get_tuple, and delete_tuple handle empty and binary payloads" {
+    let page = SlottedPage.new(7u64, 1u64)
+    let t0 = std.bytes.Bytes.with_capacity(0u64)
+    let t1 = str_bytes("hello slotted page")
+    let t2 = pattern_bytes(200u64, 0x5au8)
+
+    let s0 = match page.insert_tuple(t0) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    let s1 = match page.insert_tuple(t1) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    let s2 = match page.insert_tuple(t2) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert s0 == 0u16 && s1 == 1u16 && s2 == 2u16
+    assert page.slot_count() == 3u16
+    assert page.live_slot_count() == 3u16
+
+    assert match page.get_tuple(s0) { .Ok(b) => b.len() == 0u64, .Err(_) => false }
+    assert match page.get_tuple(s1) { .Ok(b) => bytes_eq(b, t1), .Err(_) => false }
+    assert match page.get_tuple(s2) { .Ok(b) => bytes_eq(b, t2), .Err(_) => false }
+
+    // Delete middle slot -> tombstone, double-delete rejected, invalid slot rejected
+    assert match page.delete_tuple(s1) { .Ok(_) => true, .Err(_) => false }
+    assert page.slot_count() == 3u16
+    assert page.live_slot_count() == 2u16
+    assert match page.get_tuple(s1) { .Err(.SlotDeleted { slot_id }) => slot_id == 1u16, _ => false }
+    assert match page.delete_tuple(s1) { .Err(.SlotDeleted { slot_id }) => slot_id == 1u16, _ => false }
+    assert match page.get_tuple(9u16) { .Err(.InvalidSlot { slot_id, .. }) => slot_id == 9u16, _ => false }
+}
+
+test "SlottedPage compact_page reclaims fragmented space while keeping live slot IDs and bytes intact" {
+    let page = SlottedPage.new(10u64, 55u64)
+    let a = pattern_bytes(500u64, 1u8)
+    let b = pattern_bytes(1000u64, 2u8)
+    let c = pattern_bytes(600u64, 3u8)
+    let d = pattern_bytes(900u64, 4u8)
+
+    let s0 = match page.insert_tuple(a) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    let s1 = match page.insert_tuple(b) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    let s2 = match page.insert_tuple(c) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    let s3 = match page.insert_tuple(d) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert s0 == 0u16 && s1 == 1u16 && s2 == 2u16 && s3 == 3u16
+
+    let free_before_del = page.free_space_bytes()
+    assert match page.delete_tuple(s1) { .Ok(_) => true, .Err(_) => false }
+    assert match page.delete_tuple(s3) { .Ok(_) => true, .Err(_) => false }
+    // Deleting alone does not increase contiguous free_space_bytes yet
+    assert page.free_space_bytes() == free_before_del
+
+    let reclaimed = page.compact_page()
+    assert reclaimed == 1900u64
+    assert page.free_space_bytes() == free_before_del + 1900u64
+    // Slot IDs 0 and 2 remain live at their exact original IDs; 1 and 3 remain tombstones
+    assert page.slot_count() == 4u16
+    assert page.live_slot_count() == 2u16
+    assert match page.get_tuple(s0) { .Ok(v) => bytes_eq(v, a), .Err(_) => false }
+    assert match page.get_tuple(s1) { .Err(.SlotDeleted { slot_id }) => slot_id == 1u16, _ => false }
+    assert match page.get_tuple(s2) { .Ok(v) => bytes_eq(v, c), .Err(_) => false }
+    assert match page.get_tuple(s3) { .Err(.SlotDeleted { slot_id }) => slot_id == 3u16, _ => false }
+}
+
+test "SlottedPage rejects out-of-space insert and succeeds after delete plus compact" {
+    let page = SlottedPage.new(11u64, 1u64)
+    let big1 = pattern_bytes(2000u64, 11u8)
+    let big2 = pattern_bytes(2000u64, 22u8)
+    let s0 = match page.insert_tuple(big1) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    let _s1 = match page.insert_tuple(big2) { .Ok(s) => s, .Err(_) => { assert false; return } }
+
+    // Only ~56 bytes left; inserting 1500 bytes fails with PageFull
+    let big3 = pattern_bytes(1500u64, 33u8)
+    assert match page.insert_tuple(big3) {
+        .Err(.PageFull { needed, available }) => needed == 1504u64 && available < 1504u64,
+        _ => false,
+    }
+
+    // Delete s0 and compact -> reclaims 2000 bytes -> big3 now fits!
+    let _ = match page.delete_tuple(s0) { .Ok(_) => (), .Err(_) => { assert false; return } }
+    let reclaimed = page.compact_page()
+    assert reclaimed == 2000u64
+    let s2 = match page.insert_tuple(big3) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert s2 == 2u16
+    assert match page.get_tuple(s2) { .Ok(v) => bytes_eq(v, big3), .Err(_) => false }
+}
+
+test "SlottedPage seal_crc and verify_page_crc detect 1-bit tamper in header, slot dir, and payload" {
+    let page = SlottedPage.new(99u64, 500u64)
+    let _ = match page.insert_tuple(str_bytes("durable-tuple-bytes")) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return }
+    }
+    page.set_page_lsn(501u64)
+    let sealed = page.seal_crc()
+    assert page.page_crc32c() == sealed
+    assert match page.verify_page_crc() { .Ok(_) => true, .Err(_) => false }
+
+    // Tamper 1 bit in header page_lsn
+    page.data[12u64] = page.data[12u64] ^ 0x01u8
+    assert match page.verify_page_crc() { .Err(.PageCrcMismatch { .. }) => true, _ => false }
+    page.data[12u64] = page.data[12u64] ^ 0x01u8
+
+    // Tamper 1 bit in slot directory
+    page.data[PAGE_HEADER_SIZE] = page.data[PAGE_HEADER_SIZE] ^ 0x02u8
+    assert match page.verify_page_crc() { .Err(.PageCrcMismatch { .. }) => true, _ => false }
+    page.data[PAGE_HEADER_SIZE] = page.data[PAGE_HEADER_SIZE] ^ 0x02u8
+
+    // Tamper 1 bit in tuple payload at end of page
+    page.data[PAGE_SIZE - 1u64] = page.data[PAGE_SIZE - 1u64] ^ 0x80u8
+    assert match page.verify_page_crc() { .Err(.PageCrcMismatch { .. }) => true, _ => false }
+}
+
+test "SlottedPage to_bytes/from_bytes roundtrip rejects wrong size, bad magic, and tampered CRC" {
+    let page = SlottedPage.new(77u64, 1234u64)
+    let tup = str_bytes("roundtrip-payload")
+    let s0 = match page.insert_tuple(tup) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    let _ = page.seal_crc()
+    let raw = page.to_bytes()
+    assert raw.len() == PAGE_SIZE
+
+    let loaded = match SlottedPage.from_bytes(raw) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; return }
+    }
+    assert loaded.page_id() == 77u64
+    assert loaded.page_lsn() == 1234u64
+    assert match loaded.get_tuple(s0) { .Ok(v) => bytes_eq(v, tup), .Err(_) => false }
+
+    // Wrong size
+    assert match SlottedPage.from_bytes(take_prefix(raw, 1024u64)) {
+        .Err(.InvalidPageSize { got }) => got == 1024u64,
+        _ => false,
+    }
+    // Bad magic
+    let bad_magic = flip_bit(raw, 0u64, 0x01u8)
+    assert match SlottedPage.from_bytes(bad_magic) { .Err(.InvalidPageMagic { .. }) => true, _ => false }
+    // Bad CRC
+    let bad_crc = flip_bit(raw, PAGE_SIZE - 2u64, 0x01u8)
+    assert match SlottedPage.from_bytes(bad_crc) { .Err(.PageCrcMismatch { .. }) => true, _ => false }
+}
+
+test "PageCacheSim pin/unpin protects pinned pages and returns AllPagesPinned when saturated" {
+    let sim = match PageCacheSim.new(3u64, .Lru) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return }
+    }
+    // Fetch and pin pages 1, 2, 3 (fills cache; page 1 is oldest LRU)
+    let _ = match sim.fetch_and_pin(1u64, false) { .Ok(o) => o, .Err(_) => { assert false; return } }
+    let _ = match sim.fetch_and_pin(2u64, false) { .Ok(o) => o, .Err(_) => { assert false; return } }
+    let _ = match sim.fetch_and_pin(3u64, false) { .Ok(o) => o, .Err(_) => { assert false; return } }
+    assert sim.pin_count(1u64) == 1u32
+
+    // All 3 pages pinned -> accessing page 4 fails closed with AllPagesPinned
+    assert match sim.access(4u64, false) { .Err(.AllPagesPinned) => true, _ => false }
+    assert sim.contains(1u64) && sim.contains(2u64) && sim.contains(3u64)
+
+    // Double-pin page 1, unpin once -> still pinned (pin_count == 1)
+    assert match sim.pin(1u64) { .Ok(c) => c == 2u32, .Err(_) => false }
+    assert match sim.unpin(1u64) { .Ok(c) => c == 1u32, .Err(_) => false }
+
+    // Unpin page 2 only -> page 4 MUST evict page 2 (skipping older-but-pinned page 1)
+    assert match sim.unpin(2u64) { .Ok(c) => c == 0u32, .Err(_) => false }
+    let o4 = match sim.access(4u64, false) { .Ok(o) => o, .Err(_) => { assert false; return } }
+    assert !o4.hit
+    assert match o4.evicted_page { .Some(pid) => pid == 2u64, .None => false }
+    assert sim.contains(1u64) && !sim.contains(2u64) && sim.contains(3u64) && sim.contains(4u64)
+
+    // Unpinning already-unpinned page 4 fails with PageNotPinned
+    assert match sim.unpin(4u64) { .Err(.PageNotPinned { page_id }) => page_id == 4u64, _ => false }
+    // Invalid capacity 0 rejected
+    assert match PageCacheSim.new(0u64, .S3Fifo) { .Err(.InvalidCacheCapacity) => true, _ => false }
+}
+
+test "PageCacheSim tracks dirty pages, explicit flush_dirty, and eviction dirty flushes" {
+    let sim = match PageCacheSim.new(2u64, .Clock) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return }
+    }
+    let _ = match sim.access(10u64, true) { .Ok(o) => o, .Err(_) => { assert false; return } }
+    let _ = match sim.access(20u64, false) { .Ok(o) => o, .Err(_) => { assert false; return } }
+    assert sim.is_dirty(10u64)
+    assert !sim.is_dirty(20u64)
+    assert match sim.mark_dirty(20u64) { .Ok(_) => true, .Err(_) => false }
+    assert sim.is_dirty(20u64)
+
+    // Flush all dirty pages -> 2 flushed
+    assert sim.flush_dirty() == 2u64
+    assert !sim.is_dirty(10u64) && !sim.is_dirty(20u64)
+
+    // Dirty page 10 again, then evict it by bringing in page 30
+    let _ = match sim.mark_dirty(10u64) { .Ok(_) => (), .Err(_) => { assert false; return } }
+    let o30 = match sim.access(30u64, false) { .Ok(o) => o, .Err(_) => { assert false; return } }
+    assert match o30.evicted_page { .Some(pid) => pid == 10u64, .None => false }
+    assert o30.flushed_dirty
+    let tel = sim.telemetry()
+    assert tel.evictions == 1u64
+    assert tel.dirty_flushes == 3u64
+}
+
+priv fn run_scan_workload(policy: EvictionPolicy) -> CacheTelemetry {
+    let sim = match PageCacheSim.new(10u64, policy) {
+        .Ok(s) => s,
+        .Err(_) => return CacheTelemetry {
+            hits: 0u64,
+            misses: 0u64,
+            evictions: 0u64,
+            dirty_flushes: 0u64,
+            resident_pages: 0u64,
+            pinned_pages: 0u64,
+            dirty_pages: 0u64,
+            hit_rate_bps: 0u64,
+        },
+    }
+    // Phase 1: Warm hot working set (pages 1..=6 accessed 3 times)
+    for _round in 0u64..3u64 {
+        for p in 1u64..7u64 {
+            let _ = sim.access(p, false)
+        }
+    }
+    // Phase 2: Interleaved sequential one-hit-wonder scans + hot working set re-reads
+    let scan_base = 1000u64
+    for wave in 0u64..4u64 {
+        for k in 0u64..40u64 {
+            let _ = sim.access(scan_base + wave * 100u64 + k, false)
+        }
+        for p in 1u64..7u64 {
+            let _ = sim.access(p, false)
+        }
+    }
+    sim.telemetry()
+}
+
+test "PageCacheSim LRU vs Clock vs S3-FIFO: S3-FIFO decisively beats LRU on one-hit-wonder scan workload" {
+    let lru_t = run_scan_workload(.Lru)
+    let clock_t = run_scan_workload(.Clock)
+    let s3_t = run_scan_workload(.S3Fifo)
+
+    // Total accesses: 18 warm-up + 4*(40 scan + 6 hot) = 202 accesses.
+    assert lru_t.hits + lru_t.misses == 202u64
+    assert clock_t.hits + clock_t.misses == 202u64
+    assert s3_t.hits + s3_t.misses == 202u64
+
+    // In LRU and Clock, every 40-page scan wipes out all 6 hot pages -> only warm-up hits (12).
+    assert lru_t.hits == 12u64
+    assert clock_t.hits == 12u64
+    // In S3-FIFO, hot pages promote into Main queue and survive all 4 scans -> 12 + 24 = 36 hits!
+    assert s3_t.hits == 36u64
+    assert s3_t.hit_rate_bps > lru_t.hit_rate_bps
+    assert s3_t.hit_rate_bps > clock_t.hit_rate_bps
+    assert s3_t.evictions == lru_t.evictions - 24u64
+}
+
+test "PageCacheSim snapshot_json and WalFrameError/WalRecordType labels are deterministic" {
+    let sim = match PageCacheSim.new(4u64, .S3Fifo) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return }
+    }
+    let _ = sim.access(30u64, true)
+    let _ = sim.access(10u64, false)
+    let _ = sim.pin(10u64)
+    let _ = sim.access(10u64, false)
+
+    let j1 = sim.snapshot_json()
+    let j2 = sim.snapshot_json()
+    assert j1 == j2
+    assert str_contains(j1, CACHE_SNAPSHOT_SCHEMA)
+    assert str_contains(j1, "\"policy\":\"s3_fifo\"")
+    assert str_contains(j1, "\"hits\":1")
+    assert str_contains(j1, "\"misses\":2")
+    assert str_contains(j1, "\"pinned_pages\":1")
+    assert str_contains(j1, "\"dirty_pages\":1")
+    // Frames sorted canonically by page_id: page 10 precedes page 30
+    assert str_contains(j1, "\"frames\":[{\"page_id\":10")
+
+    assert WalRecordType.Full.label() == "full"
+    assert WalRecordType.First.label() == "first"
+    assert WalRecordType.Middle.label() == "middle"
+    assert WalRecordType.Last.label() == "last"
+    assert WalRecordType.Checkpoint.label() == "checkpoint"
+    assert EvictionPolicy.Lru.label() == "lru"
+    assert EvictionPolicy.Clock.label() == "clock"
+    assert EvictionPolicy.S3Fifo.label() == "s3_fifo"
+    assert WalFrameError.TornTail { valid_lsn: 1u64, truncated_offset: 8u64 }.label() == "torn_tail"
+    assert WalFrameError.CorruptCrc { lsn: 2u64, offset: 0u64 }.label() == "corrupt_crc"
+}
+
+test "property: varint u64 and zigzag i64 roundtrip across arbitrary 64-bit values" {
+    verify.property(seed: 20269901u64, trials: 120u64, name: "varint_zigzag_roundtrip") { mut rng =>
+        let hi = rng.pick(0x100000000u64)
+        let lo = rng.pick(0x100000000u64)
+        let u = (hi << 32u64) | lo
+        let u_enc = encode_varint_u64(u)
+        if u_enc.len() == 0u64 || u_enc.len() > MAX_VARINT_BYTES {
+            return false
+        }
+        let u_dec = match decode_varint_u64(u_enc, 0u64) {
+            .Ok(r) => r,
+            .Err(_) => return false,
+        }
+        if u_dec.value != u || u_dec.next_offset != u_enc.len() {
+            return false
+        }
+
+        // Test full signed 64-bit range via zigzag bijection
+        let s = zigzag_decode_i64(u)
+        if zigzag_encode_i64(s) != u {
+            return false
+        }
+        let s_enc = encode_varint_i64(s)
+        let s_dec = match decode_varint_i64(s_enc, 0u64) {
+            .Ok(r) => r,
+            .Err(_) => return false,
+        }
+        s_dec.value == s && s_dec.next_offset == s_enc.len()
+    }
+}
+
+test "property: multi-record fragmented WAL streams roundtrip and any 1-bit flip fails CRC" {
+    verify.property(seed: 20269902u64, trials: 60u64, name: "wal_stream_roundtrip_and_crc") { mut rng =>
+        let rec_count = rng.uint_span(1u64, 8u64)
+        let chunk_sz = rng.uint_span(16u64, 96u64)
+        let recs: Vec<WalRecord> = Vec.with_capacity(rec_count)
+        let lsn = 0u64
+        for _i in 0u64..rec_count {
+            lsn += rng.uint_span(1u64, 5u64)
+            let is_ckpt = rng.pick(5u64) == 0u64
+            let plen = if is_ckpt {
+                rng.uint_span(0u64, 32u64)
+            } else {
+                rng.uint_span(0u64, 220u64)
+            }
+            let payload = std.bytes.Bytes.with_capacity(plen)
+            for _j in 0u64..plen {
+                payload.push_byte(rng.pick(256u64).to_u8())
+            }
+            let flags = rng.pick(256u64).to_u8()
+            if is_ckpt {
+                recs.push(WalRecord.checkpoint(lsn, flags, payload))
+            } else {
+                recs.push(WalRecord.new(lsn, flags, payload))
+            }
+        }
+        let wire = match encode_wal_stream(recs, chunk_sz) {
+            .Ok(w) => w,
+            .Err(_) => return false,
+        }
+        let dec = match decode_wal_stream(wire) {
+            .Ok(d) => d,
+            .Err(_) => return false,
+        }
+        if dec.len() != recs.len() {
+            return false
+        }
+        for i in 0u64..recs.len() {
+            if dec[i].lsn != recs[i].lsn
+                || dec[i].is_checkpoint != recs[i].is_checkpoint
+                || dec[i].flags != recs[i].flags
+                || !bytes_eq(dec[i].payload, recs[i].payload)
+            {
+                return false
+            }
+        }
+        // Flip 1 random bit anywhere in the stream -> MUST be rejected
+        let bit_byte = rng.pick(wire.len())
+        let bit_pos = rng.pick(8u64)
+        let mask = (1u64 << bit_pos).to_u8()
+        let mutated = flip_bit(wire, bit_byte, mask)
+        match decode_wal_stream(mutated) {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+    }
+}
+
+test "property: truncating any encoded WAL stream at any prefix yields TornTail with recoverable prefix" {
+    verify.property(seed: 20269903u64, trials: 60u64, name: "wal_torn_tail_recovery") { mut rng =>
+        let rec_count = rng.uint_span(2u64, 6u64)
+        let recs: Vec<WalRecord> = Vec.with_capacity(rec_count)
+        for i in 0u64..rec_count {
+            let plen = rng.uint_span(4u64, 140u64)
+            let p = pattern_bytes(plen, (i * 17u64).to_u8())
+            recs.push(WalRecord.new(i + 1u64, 0u8, p))
+        }
+        let wire = match encode_wal_stream(recs, 48u64) {
+            .Ok(w) => w,
+            .Err(_) => return false,
+        }
+        let cut = rng.uint_span(1u64, wire.len() - 1u64)
+        let prefix = take_prefix(wire, cut)
+        let plan = match plan_recovery(prefix) {
+            .Ok(p) => p,
+            .Err(_) => return false,
+        }
+        if plan.valid_bytes > cut {
+            return false
+        }
+        if plan.valid_bytes + plan.truncated_bytes != cut {
+            return false
+        }
+        // Truncating to valid_bytes always yields a cleanly decodable stream matching plan
+        let clean = take_prefix(prefix, plan.valid_bytes)
+        match decode_wal_stream(clean) {
+            .Ok(d) => d.len() == plan.recovered_records.len(),
+            .Err(_) => false,
+        }
+    }
+}
+
+test "property: SlottedPage random insert/delete/compact sequences match oracle and verify CRC" {
+    verify.property(seed: 20269904u64, trials: 50u64, name: "slotted_page_oracle") { mut rng =>
+        let page = SlottedPage.new(rng.uint_span(1u64, 1000u64), 1u64)
+        let oracle_alive: Vec<bool> = []
+        let oracle_data: Vec<std.bytes.Bytes> = []
+
+        let ops = rng.uint_span(8u64, 30u64)
+        for step in 0u64..ops {
+            let act = rng.pick(4u64)
+            if act == 0u64 || act == 1u64 {
+                let len = rng.uint_span(0u64, 180u64)
+                let tup = pattern_bytes(len, (step * 13u64).to_u8())
+                match page.insert_tuple(tup) {
+                    .Ok(sid) => {
+                        if sid.to_u64() != oracle_alive.len() {
+                            return false
+                        }
+                        oracle_alive.push(true)
+                        oracle_data.push(tup)
+                    }
+                    .Err(.PageFull { .. }) => (),
+                    .Err(_) => return false,
+                }
+            } else if act == 2u64 && oracle_alive.len() > 0u64 {
+                let idx = rng.pick(oracle_alive.len())
+                if oracle_alive[idx] {
+                    match page.delete_tuple(idx.to_u16()) {
+                        .Ok(_) => { oracle_alive[idx] = false }
+                        .Err(_) => return false,
+                    }
+                }
+            } else {
+                let _ = page.compact_page()
+            }
+        }
+
+        let _ = page.seal_crc()
+        let raw = page.to_bytes()
+        let reloaded = match SlottedPage.from_bytes(raw) {
+            .Ok(p) => p,
+            .Err(_) => return false,
+        }
+        if reloaded.slot_count().to_u64() != oracle_alive.len() {
+            return false
+        }
+        for i in 0u64..oracle_alive.len() {
+            if oracle_alive[i] {
+                match reloaded.get_tuple(i.to_u16()) {
+                    .Ok(v) => {
+                        if !bytes_eq(v, oracle_data[i]) {
+                            return false
+                        }
+                    }
+                    .Err(_) => return false,
+                }
+            } else {
+                match reloaded.get_tuple(i.to_u16()) {
+                    .Err(.SlotDeleted { .. }) => (),
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+}
+
+test "property: PageCacheSim never evicts a pinned page across random workloads for LRU, Clock, and S3-FIFO" {
+    verify.property(seed: 20269905u64, trials: 60u64, name: "page_cache_pin_invariants") { mut rng =>
+        let cap = rng.uint_span(2u64, 12u64)
+        let pol_pick = rng.pick(3u64)
+        let policy: EvictionPolicy = if pol_pick == 0u64 {
+            .Lru
+        } else if pol_pick == 1u64 {
+            .Clock
+        } else {
+            .S3Fifo
+        }
+        let sim = match PageCacheSim.new(cap, policy) {
+            .Ok(s) => s,
+            .Err(_) => return false,
+        }
+        let pinned_ids: Vec<u64> = []
+        let steps = rng.uint_span(15u64, 50u64)
+        for _s in 0u64..steps {
+            let pid = rng.uint_span(1u64, cap * 3u64)
+            let act = rng.pick(4u64)
+            if act == 0u64 && pinned_ids.len() < cap - 1u64 {
+                match sim.fetch_and_pin(pid, rng.pick(2u64) == 0u64) {
+                    .Ok(_) => { pinned_ids.push(pid) }
+                    .Err(.AllPagesPinned) => (),
+                    .Err(_) => return false,
+                }
+            } else if act == 1u64 && pinned_ids.len() > 0u64 {
+                let u_pid = try { pinned_ids.pop()? } catch { std.NotFound { .. } => 0u64 }
+                match sim.unpin(u_pid) {
+                    .Ok(_) => (),
+                    .Err(_) => return false,
+                }
+            } else {
+                match sim.access(pid, rng.pick(2u64) == 0u64) {
+                    .Ok(_) => (),
+                    .Err(.AllPagesPinned) => (),
+                    .Err(_) => return false,
+                }
+            }
+            // Invariant: EVERY currently pinned page MUST remain resident with pin_count >= 1
+            for k in 0u64..pinned_ids.len() {
+                if !sim.contains(pinned_ids[k]) || sim.pin_count(pinned_ids[k]) == 0u32 {
+                    return false
+                }
+            }
+            if sim.frames.len() > cap {
+                return false
+            }
+        }
+        true
+    }
+}

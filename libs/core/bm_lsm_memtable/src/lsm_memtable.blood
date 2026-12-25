@@ -1,0 +1,2332 @@
+// SPDX-License-Identifier: MIT
+namespace bm_lsm_memtable
+
+/// Wire magic bytes for SST1 v1 tables ("SST1" in little-endian u32).
+pub const SST_MAGIC: u32 = 0x31545353u32
+/// Current SSTable binary format version.
+pub const SST_VERSION: u16 = 1u16
+/// Fixed byte length of the SSTable header.
+pub const SST_HEADER_SIZE: u64 = 24u64
+/// Fixed byte length of the SSTable footer (including footer CRC32C and whole-table CRC32C).
+pub const SST_FOOTER_SIZE: u64 = 64u64
+/// Maximum permitted key length in bytes.
+pub const MAX_KEY_BYTES: u64 = 4096u64
+/// Maximum permitted value length in bytes.
+pub const MAX_VALUE_BYTES: u64 = 65536u64
+/// Maximum permitted encoded SSTable size in bytes (16 MiB).
+pub const MAX_SST_BYTES: u64 = 16777216u64
+/// Maximum permitted number of records in a single SSTable.
+pub const MAX_SST_ENTRIES: u64 = 262144u64
+/// Maximum permitted number of data blocks in a single SSTable.
+pub const MAX_SST_BLOCKS: u64 = 4096u64
+/// Maximum permitted number of 64-bit words in a Bloom filter bitset.
+pub const MAX_BLOOM_WORDS: u64 = 1024u64
+/// Default prefix-compression restart interval within a data block.
+pub const DEFAULT_RESTART_INTERVAL: u64 = 8u64
+/// Default target encoded byte size per SSTable data block.
+pub const DEFAULT_BLOCK_TARGET_BYTES: u64 = 512u64
+/// Default MemTable byte threshold before automatic flush to L0.
+pub const DEFAULT_MEMTABLE_FLUSH_BYTES: u64 = 1024u64
+/// Default L0 SSTable count triggering L0 -> L1 compaction.
+pub const DEFAULT_L0_COMPACTION_TRIGGER: u64 = 4u64
+/// Default L1 SSTable count triggering L1 -> L2 compaction.
+pub const DEFAULT_L1_COMPACTION_TRIGGER: u64 = 4u64
+/// Default number of Bloom filter probe hashes.
+pub const DEFAULT_BLOOM_HASHES: u64 = 3u64
+/// Default minimum number of 64-bit Bloom filter words (256 bits).
+pub const DEFAULT_BLOOM_WORDS: u64 = 4u64
+/// Canonical schema identifier emitted by `snapshot_json`.
+pub const SNAPSHOT_SCHEMA: str = "bm.lsm.memtable.v1"
+
+priv const CRC32C_POLY: u64 = 0x82f63b78u64
+priv const U32_MASK: u64 = 0xffffffffu64
+priv const FNV32_OFFSET: u64 = 2166136261u64
+priv const FNV32_PRIME: u64 = 16777619u64
+priv const FNV64_OFFSET: u64 = 0xcbf29ce484222325u64
+priv const FNV64_PRIME: u64 = 0x100000001b3u64
+priv const BLOOM_SALT: u64 = 0x9e3779b97f4a7c15u64
+priv const RECORD_OVERHEAD_BYTES: u64 = 16u64
+priv const MIN_LEVELS: u64 = 2u64
+priv const MAX_LEVELS: u64 = 6u64
+
+/// Typed error codes returned by MemTable, SSTable codec, and LSM engine operations.
+@derive(Copy, Eq)
+pub enum LsmError {
+    /// Key must be non-empty.
+    EmptyKey,
+    /// Key length exceeds `MAX_KEY_BYTES`.
+    KeyTooLarge,
+    /// Value length exceeds `MAX_VALUE_BYTES`.
+    ValueTooLarge,
+    /// Encoded SSTable, block count, or entry count exceeds configured limits.
+    SstTooLarge,
+    /// Configuration parameters are invalid or out of range.
+    InvalidConfig,
+    /// SSTable magic bytes in header or footer do not match `SST_MAGIC`.
+    BadMagic,
+    /// SSTable version is unsupported or reserved flags are nonzero.
+    BadVersion,
+    /// SSTable buffer ended prematurely.
+    Truncated,
+    /// Castagnoli CRC32C checksum verification failed.
+    CrcMismatch,
+    /// Data block structure, flags, restart offsets, or index bounds are corrupt.
+    CorruptBlock,
+    /// Keys in an SSTable are not strictly ascending.
+    CorruptKeyOrder,
+    /// Key or value payload contains invalid UTF-8 bytes.
+    CorruptUtf8,
+    /// Attempted to encode an SSTable with zero records.
+    EmptyTable,
+}
+
+/// Versioned key-value record stored in MemTables and SSTables, including delete tombstones.
+pub struct LsmRecord {
+    /// Lexicographically ordered UTF-8 key.
+    pub key: str,
+    /// Associated UTF-8 value (empty for tombstones).
+    pub value: str,
+    /// Monotonically increasing write sequence number.
+    pub seq: u64,
+    /// `true` when this record marks a deletion tombstone.
+    pub is_tombstone: bool,
+}
+
+/// Live key-value pair returned by user-facing range scans.
+pub struct KvPair {
+    /// Entry key.
+    pub key: str,
+    /// Entry value.
+    pub value: str,
+    /// Sequence number of the winning write.
+    pub seq: u64,
+}
+
+/// Exact lookup result distinguishing live values, tombstones, and misses.
+pub enum LookupResult {
+    /// Key resolved to a live value at `seq`.
+    Found { value: str, seq: u64 },
+    /// Key resolved to a delete tombstone at `seq`.
+    Deleted { seq: u64 },
+    /// Key is absent in the searched structure.
+    NotFound,
+}
+
+/// Bitset Bloom filter for fast negative key lookups with zero false negatives.
+pub struct BloomFilter {
+    /// Backing 64-bit bitset words.
+    pub words: Vec<u64>,
+    /// Number of independent double-hash probe positions per key.
+    pub num_hashes: u64,
+}
+
+/// Sparse index entry describing a single prefix-compressed SSTable data block.
+pub struct SstBlockIndexEntry {
+    /// Byte offset of the block within the encoded SSTable.
+    pub offset: u64,
+    /// Total encoded byte length of the block including its CRC32C trailer.
+    pub size: u64,
+    /// Number of records stored in this block.
+    pub entry_count: u64,
+    /// First (smallest) key in this block.
+    pub first_key: str,
+    /// Last (largest) key in this block.
+    pub last_key: str,
+}
+
+/// Decoded prefix-compressed SSTable data block with restart points and CRC32C checksum.
+pub struct SstBlock {
+    /// Zero-based block index within the SSTable.
+    pub index: u64,
+    /// Byte offset of the block within the encoded SSTable.
+    pub offset: u64,
+    /// Total encoded byte length of the block including its CRC32C trailer.
+    pub size: u64,
+    /// Number of records in this block.
+    pub entry_count: u64,
+    /// Byte offsets (relative to entry stream start) of full-key restart points.
+    pub restart_offsets: Vec<u64>,
+    /// First key in this block.
+    pub first_key: str,
+    /// Last key in this block.
+    pub last_key: str,
+    /// Verified Castagnoli CRC32C checksum of this block.
+    pub crc32c: u32,
+    /// Decoded sorted records belonging to this block.
+    pub records: Vec<LsmRecord>,
+}
+
+/// Decoded and CRC32C-verified immutable SSTable with sparse block index and Bloom filter.
+pub struct SstTable {
+    /// Monotonically assigned SSTable identifier.
+    pub table_id: u64,
+    /// Storage level (`0` = L0, `1` = L1, `2` = L2, ...).
+    pub level: u64,
+    /// Prefix-compression restart interval used to encode blocks.
+    pub restart_interval: u64,
+    /// Minimum key stored in this table.
+    pub min_key: str,
+    /// Maximum key stored in this table.
+    pub max_key: str,
+    /// Minimum sequence number across all records in this table.
+    pub min_seq: u64,
+    /// Maximum sequence number across all records in this table.
+    pub max_seq: u64,
+    /// Total number of records (live + tombstones) in this table.
+    pub entry_count: u64,
+    /// Number of tombstone records in this table.
+    pub tombstone_count: u64,
+    /// Total encoded binary size in bytes.
+    pub byte_size: u64,
+    /// Embedded Bloom filter for fast negative point lookups.
+    pub bloom: BloomFilter,
+    /// Sparse block index ordered by disjoint ascending key ranges.
+    pub block_index: Vec<SstBlockIndexEntry>,
+    /// Decoded data blocks.
+    pub blocks: Vec<SstBlock>,
+    /// Canonical encoded SSTable wire bytes.
+    pub encoded_bytes: Vec<u8>,
+}
+
+/// Sorted in-memory key-value MemTable tracking monotonic sequence numbers and byte size.
+pub struct MemTable {
+    records: Vec<LsmRecord>,
+    live_count: u64,
+    approx_bytes: u64,
+    flush_threshold: u64,
+    next_seq: u64,
+}
+
+/// Configuration parameters for `LsmEngine`.
+@derive(Copy, Eq)
+pub struct LsmConfig {
+    /// Approximate MemTable byte size that triggers a flush to L0.
+    pub memtable_flush_bytes: u64,
+    /// Target encoded byte size for each SSTable data block.
+    pub block_target_bytes: u64,
+    /// Number of entries between full-key prefix-compression restart points.
+    pub restart_interval: u64,
+    /// L0 table count threshold that triggers L0 -> L1 compaction.
+    pub l0_compaction_trigger: u64,
+    /// L1 table count threshold that triggers L1 -> L2 compaction.
+    pub l1_compaction_trigger: u64,
+    /// Total number of LSM levels (default `3`: L0, L1, L2).
+    pub max_levels: u64,
+    /// Automatically flush MemTable to L0 when `approx_bytes >= memtable_flush_bytes`.
+    pub auto_flush: bool,
+    /// Automatically compact levels when triggers are exceeded.
+    pub auto_compact: bool,
+}
+
+/// Summary report emitted by a leveled compaction step.
+@derive(Copy, Eq)
+pub struct CompactionReport {
+    /// Source level compacted.
+    pub src_level: u64,
+    /// Destination level written.
+    pub dst_level: u64,
+    /// Number of input SSTables merged across source and overlapping destination levels.
+    pub input_tables: u64,
+    /// Number of output SSTables produced on `dst_level`.
+    pub output_tables: u64,
+    /// Number of records emitted into output SSTables.
+    pub records_written: u64,
+    /// Number of tombstones garbage-collected (nonzero only on bottommost level).
+    pub tombstones_dropped: u64,
+    /// Total encoded bytes written during this compaction.
+    pub bytes_written: u64,
+    /// `true` when `dst_level` is the bottommost level.
+    pub is_bottom_level: bool,
+}
+
+/// Point-in-time write amplification, space amplification, and read-path statistics.
+pub struct LsmStats {
+    /// Cumulative logical key+value bytes submitted via `put` and `delete`.
+    pub logical_bytes_written: u64,
+    /// Cumulative encoded SSTable bytes written across flushes and compactions.
+    pub sst_bytes_written: u64,
+    /// Estimated live logical key+value bytes currently visible in the engine.
+    pub live_bytes_estimate: u64,
+    /// Total encoded bytes of all currently resident SSTables across all levels.
+    pub total_sst_bytes: u64,
+    /// Number of MemTable flushes executed.
+    pub memtable_flushes: u64,
+    /// Number of leveled compactions executed.
+    pub compactions: u64,
+    /// Total tombstones garbage-collected at the bottommost level.
+    pub tombstones_gc_dropped: u64,
+    /// Total point lookup operations executed via `get`.
+    pub point_reads: u64,
+    /// Point lookups resolved directly in the active MemTable.
+    pub memtable_hits: u64,
+    /// Point lookups resolved in an SSTable (live or tombstone).
+    pub sst_hits: u64,
+    /// SSTable checks skipped by negative Bloom filter probes.
+    pub bloom_skips: u64,
+    /// SSTable checks skipped by `[min_key, max_key]` key-range bounds.
+    pub range_skips: u64,
+    /// Write amplification ratio (`sst_bytes_written / logical_bytes_written`).
+    pub write_amplification: f64,
+    /// Space amplification ratio (`(memtable_bytes + total_sst_bytes) / live_bytes_estimate`).
+    pub space_amplification: f64,
+}
+
+/// Deterministic LSM-Tree storage engine with active MemTable, L0..Ln SSTables, and leveled compaction.
+pub struct LsmEngine {
+    config: LsmConfig,
+    memtable: MemTable,
+    levels: Vec<Vec<SstTable>>,
+    next_table_id: u64,
+    logical_bytes_written: u64,
+    sst_bytes_written: u64,
+    memtable_flushes: u64,
+    compactions: u64,
+    tombstones_gc_dropped: u64,
+    point_reads: u64,
+    memtable_hits: u64,
+    sst_hits: u64,
+    bloom_skips: u64,
+    range_skips: u64,
+}
+
+priv struct MergeOutcome {
+    records: Vec<LsmRecord>,
+    tombstones_dropped: u64,
+}
+
+priv struct SstLookupDetail {
+    result: LookupResult,
+    range_skipped: bool,
+    bloom_skipped: bool,
+}
+
+// ===========================================================================
+// Low-Level Byte, String, Hash & Castagnoli CRC32C Primitives
+// ===========================================================================
+
+priv fn str_cmp(a: str, b: str) -> i64 {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    for i in 0u64..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return -1i64
+        }
+        if ba > bb {
+            return 1i64
+        }
+    }
+    if na < nb {
+        -1i64
+    } else if na > nb {
+        1i64
+    } else {
+        0i64
+    }
+}
+
+priv fn common_prefix_len(a: str, b: str) -> u64 {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    let i = 0u64
+    while i < n && a.byte(i) == b.byte(i) {
+        i += 1u64
+    }
+    i
+}
+
+/// Computes Castagnoli CRC32C (`0x82F63B78`) over `bytes[start..end]`.
+pub fn crc32c_slice(bytes: [u8], start: u64, end: u64) -> u32 {
+    let n = bytes.len()
+    let hi = if end <= n { end } else { n }
+    let lo = if start <= hi { start } else { hi }
+    let crc = U32_MASK
+    let i = lo
+    while i < hi {
+        crc = (crc ^ bytes[i].to_u64()) & U32_MASK
+        for _bit in 0u64..8u64 {
+            let mask = 0u64.wrapping_sub(crc & 1u64) & U32_MASK
+            crc = ((crc >> 1u64) ^ (CRC32C_POLY & mask)) & U32_MASK
+        }
+        i += 1u64
+    }
+    ((crc ^ U32_MASK) & U32_MASK).to_u32()
+}
+
+/// Computes Castagnoli CRC32C (`0x82F63B78`) over the entire byte slice.
+pub fn crc32c(bytes: [u8]) -> u32 {
+    bm_lsm_memtable.crc32c_slice(bytes, 0u64, bytes.len())
+}
+
+priv fn read_u16_le(bytes: [u8], offset: u64) -> u16 {
+    let b0 = bytes[offset].to_u64()
+    let b1 = bytes[offset + 1u64].to_u64()
+    (b0 | (b1 << 8u64)).to_u16()
+}
+
+priv fn read_u32_le(bytes: [u8], offset: u64) -> u32 {
+    let b0 = bytes[offset].to_u64()
+    let b1 = bytes[offset + 1u64].to_u64()
+    let b2 = bytes[offset + 2u64].to_u64()
+    let b3 = bytes[offset + 3u64].to_u64()
+    (b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)).to_u32()
+}
+
+priv fn read_u64_le(bytes: [u8], offset: u64) -> u64 {
+    let acc = 0u64
+    for i in 0u64..8u64 {
+        acc = acc | (bytes[offset + i].to_u64() << (i * 8u64))
+    }
+    acc
+}
+
+priv fn decode_utf8_slice(bytes: [u8], start: u64, len: u64) -> Result<str, LsmError> {
+    let buf = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        buf.push_byte(bytes[start + i])
+    }
+    try {
+        .Ok(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.CorruptUtf8)
+    }
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn fnv64_str(s: str, seed: u64) -> u64 {
+    let h = FNV64_OFFSET ^ seed
+    let n = s.len()
+    for i in 0u64..n {
+        h = (h ^ s.byte(i).to_u64()).wrapping_mul(FNV64_PRIME)
+    }
+    // Final avalanche mix for uniform double hashing.
+    h = h ^ (h >> 33u64)
+    h = h.wrapping_mul(0xff51afd7ed558ccdu64)
+    h = h ^ (h >> 33u64)
+    h = h.wrapping_mul(0xc4ceb9fe1a85ec53u64)
+    h ^ (h >> 33u64)
+}
+
+priv fn fnv32_mix_byte(h: u64, b: u8) -> u64 {
+    ((h ^ b.to_u64()).wrapping_mul(FNV32_PRIME)) & U32_MASK
+}
+
+priv fn fnv32_mix_str(h_in: u64, s: str) -> u64 {
+    let h = h_in
+    let n = s.len()
+    for i in 0u64..4u64 {
+        h = fnv32_mix_byte(h, ((n >> (i * 8u64)) & 255u64).to_u8())
+    }
+    for i in 0u64..n {
+        h = fnv32_mix_byte(h, s.byte(i))
+    }
+    h
+}
+
+priv fn fnv32_mix_u64(h_in: u64, v: u64) -> u64 {
+    let h = h_in
+    for i in 0u64..8u64 {
+        h = fnv32_mix_byte(h, ((v >> (i * 8u64)) & 255u64).to_u8())
+    }
+    h
+}
+
+priv fn hex_digit_lower(v: u8) -> u8 {
+    let d = v & 15u8
+    if d < 10u8 { 48u8 + d } else { 97u8 + (d - 10u8) }
+}
+
+priv fn push_u32_hex(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("0x")
+    let masked = v & U32_MASK
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 4u64
+        let nib = ((masked >> shift) & 15u64).to_u8()
+        out.push_byte(hex_digit_lower(nib))
+    }
+}
+
+priv fn push_ratio_6dp(mut out: std.bytes.Bytes, num: u64, den: u64) {
+    if den == 0u64 {
+        out.push_str("0.000000")
+        return
+    }
+    let whole = num / den
+    let rem = num % den
+    // Compute rounded 6-digit fraction using digit-by-digit long division to avoid overflow.
+    let frac6 = 0u64
+    let r = rem
+    for _step in 0u64..6u64 {
+        let num_step = r * 10u64
+        let digit = num_step / den
+        r = num_step % den
+        frac6 = frac6 * 10u64 + digit
+    }
+    let round_up = if r * 2u64 >= den { 1u64 } else { 0u64 }
+    let rounded = frac6 + round_up
+    let carry = rounded / 1000000u64
+    let f = rounded % 1000000u64
+    out.push_u64(whole + carry)
+    out.push_byte(46u8)
+    out.push_byte((48u64 + ((f / 100000u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + ((f / 10000u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + ((f / 1000u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + ((f / 100u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + ((f / 10u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + (f % 10u64)).to_u8())
+}
+
+priv fn clone_record(r: LsmRecord) -> LsmRecord {
+    LsmRecord {
+        key: r.key.clone(),
+        value: r.value.clone(),
+        seq: r.seq,
+        is_tombstone: r.is_tombstone,
+    }
+}
+
+priv fn clone_records(recs: [LsmRecord]) -> Vec<LsmRecord> {
+    let out: Vec<LsmRecord> = Vec.with_capacity(recs.len())
+    for i in 0u64..recs.len() {
+        out.push(clone_record(recs[i]))
+    }
+    move out
+}
+
+priv fn clone_u64_vec(src: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn clone_bloom(bf: BloomFilter) -> BloomFilter {
+    BloomFilter {
+        words: clone_u64_vec(bf.words.view_of()),
+        num_hashes: bf.num_hashes,
+    }
+}
+
+priv fn clone_block_index(entries: [SstBlockIndexEntry]) -> Vec<SstBlockIndexEntry> {
+    let out: Vec<SstBlockIndexEntry> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        out.push(SstBlockIndexEntry {
+            offset: e.offset,
+            size: e.size,
+            entry_count: e.entry_count,
+            first_key: e.first_key.clone(),
+            last_key: e.last_key.clone(),
+        })
+    }
+    move out
+}
+
+priv fn clone_blocks(blocks: [SstBlock]) -> Vec<SstBlock> {
+    let out: Vec<SstBlock> = Vec.with_capacity(blocks.len())
+    for i in 0u64..blocks.len() {
+        let b = blocks[i]
+        out.push(SstBlock {
+            index: b.index,
+            offset: b.offset,
+            size: b.size,
+            entry_count: b.entry_count,
+            restart_offsets: clone_u64_vec(b.restart_offsets.view_of()),
+            first_key: b.first_key.clone(),
+            last_key: b.last_key.clone(),
+            crc32c: b.crc32c,
+            records: clone_records(b.records.view_of()),
+        })
+    }
+    move out
+}
+
+priv fn clone_table(t: SstTable) -> SstTable {
+    SstTable {
+        table_id: t.table_id,
+        level: t.level,
+        restart_interval: t.restart_interval,
+        min_key: t.min_key.clone(),
+        max_key: t.max_key.clone(),
+        min_seq: t.min_seq,
+        max_seq: t.max_seq,
+        entry_count: t.entry_count,
+        tombstone_count: t.tombstone_count,
+        byte_size: t.byte_size,
+        bloom: clone_bloom(t.bloom),
+        block_index: clone_block_index(t.block_index.view_of()),
+        blocks: clone_blocks(t.blocks.view_of()),
+        encoded_bytes: clone_u8_vec(t.encoded_bytes.view_of()),
+    }
+}
+
+priv fn validate_key(key: str) -> Result<(), LsmError> {
+    if key.is_empty() {
+        return .Err(.EmptyKey)
+    }
+    if key.len() > MAX_KEY_BYTES {
+        return .Err(.KeyTooLarge)
+    }
+    .Ok(())
+}
+
+priv fn validate_value(value: str) -> Result<(), LsmError> {
+    if value.len() > MAX_VALUE_BYTES {
+        return .Err(.ValueTooLarge)
+    }
+    .Ok(())
+}
+
+priv fn record_approx_size(key: str, value: str) -> u64 {
+    key.len() + value.len() + RECORD_OVERHEAD_BYTES
+}
+
+// ===========================================================================
+// Bloom Filter
+// ===========================================================================
+
+/// Constructs an empty Bloom filter with `num_words` 64-bit words and `num_hashes` probe hashes.
+pub fn BloomFilter.new(num_words: u64, num_hashes: u64) -> BloomFilter {
+    let w = if num_words == 0u64 {
+        DEFAULT_BLOOM_WORDS
+    } else if num_words > MAX_BLOOM_WORDS {
+        MAX_BLOOM_WORDS
+    } else {
+        num_words
+    }
+    let h = if num_hashes == 0u64 {
+        DEFAULT_BLOOM_HASHES
+    } else if num_hashes > 16u64 {
+        16u64
+    } else {
+        num_hashes
+    }
+    let words: Vec<u64> = Vec.with_capacity(w)
+    for _i in 0u64..w {
+        words.push(0u64)
+    }
+    BloomFilter {
+        words: move words,
+        num_hashes: h,
+    }
+}
+
+/// Computes a right-sized Bloom filter word count (~10 bits per key, minimum `DEFAULT_BLOOM_WORDS`).
+pub fn bloom_words_for_keys(key_count: u64) -> u64 {
+    let bits = key_count * 10u64
+    let words = (bits + 63u64) / 64u64
+    if words < DEFAULT_BLOOM_WORDS {
+        DEFAULT_BLOOM_WORDS
+    } else if words > MAX_BLOOM_WORDS {
+        MAX_BLOOM_WORDS
+    } else {
+        words
+    }
+}
+
+/// Inserts `key` into the Bloom filter bitset.
+pub fn BloomFilter.insert(mut bf: BloomFilter, key: str) {
+    let n_words = bf.words.len()
+    if n_words == 0u64 {
+        return
+    }
+    let num_bits = n_words * 64u64
+    let h1 = fnv64_str(key, 0u64)
+    let h2 = fnv64_str(key, BLOOM_SALT) | 1u64
+    for i in 0u64..bf.num_hashes {
+        let bit = h1.wrapping_add(i.wrapping_mul(h2)) % num_bits
+        let word_idx = bit / 64u64
+        let bit_idx = bit % 64u64
+        bf.words[word_idx] = bf.words[word_idx] | (1u64 << bit_idx)
+    }
+}
+
+/// Returns `false` if `key` is definitely absent; `true` if `key` may be present.
+pub fn BloomFilter.may_contain(bf: BloomFilter, key: str) -> bool {
+    let n_words = bf.words.len()
+    if n_words == 0u64 {
+        return true
+    }
+    let num_bits = n_words * 64u64
+    let h1 = fnv64_str(key, 0u64)
+    let h2 = fnv64_str(key, BLOOM_SALT) | 1u64
+    for i in 0u64..bf.num_hashes {
+        let bit = h1.wrapping_add(i.wrapping_mul(h2)) % num_bits
+        let word_idx = bit / 64u64
+        let bit_idx = bit % 64u64
+        if (bf.words[word_idx] & (1u64 << bit_idx)) == 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns total bit capacity of the Bloom filter.
+pub fn BloomFilter.bit_len(bf: BloomFilter) -> u64 {
+    bf.words.len() * 64u64
+}
+
+// ===========================================================================
+// Sorted MemTable
+// ===========================================================================
+
+priv fn memtable_lower_bound(records: [LsmRecord], key: str) -> u64 {
+    let lo = 0u64
+    let hi = records.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if str_cmp(records[mid].key, key) < 0i64 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn insert_record_at(mut records: Vec<LsmRecord>, pos: u64, rec: LsmRecord) {
+    records.push(clone_record(rec))
+    let idx = records.len() - 1u64
+    while idx > pos {
+        records[idx] = clone_record(records[idx - 1u64])
+        idx -= 1u64
+    }
+    records[pos] = clone_record(rec)
+}
+
+/// Creates a new empty `MemTable` with the given flush byte threshold and starting sequence number.
+pub fn MemTable.new(flush_threshold: u64, start_seq: u64) -> MemTable {
+    let thresh = if flush_threshold == 0u64 {
+        DEFAULT_MEMTABLE_FLUSH_BYTES
+    } else {
+        flush_threshold
+    }
+    let seq0 = if start_seq == 0u64 { 1u64 } else { start_seq }
+    MemTable {
+        records: [],
+        live_count: 0u64,
+        approx_bytes: 0u64,
+        flush_threshold: thresh,
+        next_seq: seq0,
+    }
+}
+
+/// Inserts or overwrites `key` with `value`, assigning the next monotonic `seq`.
+pub fn MemTable.put(mut mt: MemTable, key: str, value: str) -> Result<u64, LsmError> {
+    validate_key(key)?
+    validate_value(value)?
+    let seq = mt.next_seq
+    mt.next_seq += 1u64
+    let pos = memtable_lower_bound(mt.records.view_of(), key)
+    let new_size = record_approx_size(key, value)
+    if pos < mt.records.len() && str_cmp(mt.records[pos].key, key) == 0i64 {
+        let old = mt.records[pos]
+        let old_size = record_approx_size(old.key, old.value)
+        if old.is_tombstone {
+            mt.live_count += 1u64
+        }
+        mt.approx_bytes = mt.approx_bytes - old_size + new_size
+        mt.records[pos] = LsmRecord {
+            key: key.clone(),
+            value: value.clone(),
+            seq: seq,
+            is_tombstone: false,
+        }
+    } else {
+        mt.live_count += 1u64
+        mt.approx_bytes += new_size
+        insert_record_at(
+            mut mt.records,
+            pos,
+            LsmRecord {
+                key: key.clone(),
+                value: value.clone(),
+                seq: seq,
+                is_tombstone: false,
+            },
+        )
+    }
+    .Ok(seq)
+}
+
+/// Writes a deletion tombstone for `key`, assigning the next monotonic `seq`.
+pub fn MemTable.delete(mut mt: MemTable, key: str) -> Result<u64, LsmError> {
+    validate_key(key)?
+    let seq = mt.next_seq
+    mt.next_seq += 1u64
+    let pos = memtable_lower_bound(mt.records.view_of(), key)
+    let new_size = record_approx_size(key, "")
+    if pos < mt.records.len() && str_cmp(mt.records[pos].key, key) == 0i64 {
+        let old = mt.records[pos]
+        let old_size = record_approx_size(old.key, old.value)
+        if !old.is_tombstone {
+            mt.live_count -= 1u64
+        }
+        mt.approx_bytes = mt.approx_bytes - old_size + new_size
+        mt.records[pos] = LsmRecord {
+            key: key.clone(),
+            value: "",
+            seq: seq,
+            is_tombstone: true,
+        }
+    } else {
+        mt.approx_bytes += new_size
+        insert_record_at(
+            mut mt.records,
+            pos,
+            LsmRecord {
+                key: key.clone(),
+                value: "",
+                seq: seq,
+                is_tombstone: true,
+            },
+        )
+    }
+    .Ok(seq)
+}
+
+/// Performs an exact lookup on `key`, distinguishing live values, tombstones, and misses.
+pub fn MemTable.lookup(mt: MemTable, key: str) -> LookupResult {
+    let pos = memtable_lower_bound(mt.records.view_of(), key)
+    if pos < mt.records.len() && str_cmp(mt.records[pos].key, key) == 0i64 {
+        let r = mt.records[pos]
+        if r.is_tombstone {
+            .Deleted { seq: r.seq }
+        } else {
+            .Found { value: r.value.clone(), seq: r.seq }
+        }
+    } else {
+        .NotFound
+    }
+}
+
+/// Looks up `key`, returning `.Some(value)` if live or `.None` if missing or deleted.
+pub fn MemTable.get(mt: MemTable, key: str) -> Option<str> {
+    match mt.lookup(key) {
+        .Found { value, .. } => .Some(value),
+        _ => .None,
+    }
+}
+
+/// Returns all live (non-tombstone) entries in inclusive sorted range `[start, end]`.
+pub fn MemTable.range_scan(mt: MemTable, start: str, end: str) -> Vec<KvPair> {
+    let out: Vec<KvPair> = []
+    if str_cmp(start, end) > 0i64 {
+        return move out
+    }
+    let idx = memtable_lower_bound(mt.records.view_of(), start)
+    let n = mt.records.len()
+    while idx < n {
+        let r = mt.records[idx]
+        if str_cmp(r.key, end) > 0i64 {
+            break
+        }
+        if !r.is_tombstone {
+            out.push(KvPair {
+                key: r.key.clone(),
+                value: r.value.clone(),
+                seq: r.seq,
+            })
+        }
+        idx += 1u64
+    }
+    move out
+}
+
+/// Returns the number of live (non-tombstone) keys in the MemTable.
+pub fn MemTable.len(mt: MemTable) -> u64 {
+    mt.live_count
+}
+
+/// Returns the total number of records (live keys + tombstones) in the MemTable.
+pub fn MemTable.entry_count(mt: MemTable) -> u64 {
+    mt.records.len()
+}
+
+/// Returns the approximate in-memory byte footprint of the MemTable.
+pub fn MemTable.approx_bytes(mt: MemTable) -> u64 {
+    mt.approx_bytes
+}
+
+/// Returns the configured flush byte threshold.
+pub fn MemTable.flush_threshold(mt: MemTable) -> u64 {
+    mt.flush_threshold
+}
+
+/// Returns `true` when the MemTable is non-empty and has reached its flush threshold.
+pub fn MemTable.should_flush(mt: MemTable) -> bool {
+    !mt.records.is_empty() && mt.approx_bytes >= mt.flush_threshold
+}
+
+/// Returns the next monotonic sequence number that will be assigned.
+pub fn MemTable.next_seq(mt: MemTable) -> u64 {
+    mt.next_seq
+}
+
+/// Returns a cloned copy of all sorted records (including tombstones) for SSTable flushing.
+pub fn MemTable.records(mt: MemTable) -> Vec<LsmRecord> {
+    clone_records(mt.records.view_of())
+}
+
+// ===========================================================================
+// SSTable Prefix-Compressed Binary Codec (CRC32C + Sparse Index + Bloom)
+// ===========================================================================
+
+priv fn encode_data_block(
+    records: [LsmRecord],
+    start_idx: u64,
+    end_idx: u64,
+    restart_interval: u64,
+) -> Vec<u8> {
+    let count = end_idx - start_idx
+    let restarts: Vec<u64> = []
+    let stream = std.bytes.Bytes.new()
+    let prev_key = ""
+
+    for i in 0u64..count {
+        let rec = records[start_idx + i]
+        let is_restart = (i % restart_interval) == 0u64
+        let shared = if is_restart {
+            restarts.push(stream.len())
+            0u64
+        } else {
+            common_prefix_len(prev_key, rec.key)
+        }
+        let unshared = rec.key.len() - shared
+        let val_len = if rec.is_tombstone { 0u64 } else { rec.value.len() }
+        stream.push_u32_le(shared.to_u32())
+        stream.push_u32_le(unshared.to_u32())
+        stream.push_u32_le(val_len.to_u32())
+        stream.push_byte(if rec.is_tombstone { 1u8 } else { 0u8 })
+        stream.push_u64_le(rec.seq)
+        for k in shared..rec.key.len() {
+            stream.push_byte(rec.key.byte(k))
+        }
+        if !rec.is_tombstone {
+            stream.push_str(rec.value)
+        }
+        prev_key = rec.key.clone()
+    }
+
+    let block_buf = std.bytes.Bytes.with_capacity(12u64 + stream.len() + restarts.len() * 4u64)
+    block_buf.push_u32_le(count.to_u32())
+    block_buf.push_u32_le(restarts.len().to_u32())
+    let sv = stream.view_of()
+    for i in 0u64..sv.len() {
+        block_buf.push_byte(sv[i])
+    }
+    for i in 0u64..restarts.len() {
+        block_buf.push_u32_le(restarts[i].to_u32())
+    }
+    let bv = block_buf.view_of()
+    let crc = bm_lsm_memtable.crc32c_slice(bv, 0u64, bv.len())
+    block_buf.push_u32_le(crc)
+
+    let out: Vec<u8> = Vec.with_capacity(block_buf.len())
+    let fv = block_buf.view_of()
+    for i in 0u64..fv.len() {
+        out.push(fv[i])
+    }
+    move out
+}
+
+/// Encodes strictly sorted `records` into a binary SSTable with prefix-compressed blocks,
+/// restart points, sparse block index, Bloom filter, and per-block + footer CRC32C checksums.
+pub fn encode_sstable(
+    records: [LsmRecord],
+    table_id: u64,
+    level: u64,
+    block_target_bytes: u64,
+    restart_interval: u64,
+) -> Result<Vec<u8>, LsmError> {
+    let n = records.len()
+    if n == 0u64 {
+        return .Err(.EmptyTable)
+    }
+    if n > MAX_SST_ENTRIES {
+        return .Err(.SstTooLarge)
+    }
+    if restart_interval == 0u64 || block_target_bytes == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+
+    let min_seq = records[0u64].seq
+    let max_seq = records[0u64].seq
+    let bloom = BloomFilter.new(bm_lsm_memtable.bloom_words_for_keys(n), DEFAULT_BLOOM_HASHES)
+
+    for i in 0u64..n {
+        let r = records[i]
+        validate_key(r.key)?
+        if !r.is_tombstone {
+            validate_value(r.value)?
+        }
+        if i > 0u64 && str_cmp(records[i - 1u64].key, r.key) >= 0i64 {
+            return .Err(.CorruptKeyOrder)
+        }
+        if r.seq < min_seq {
+            min_seq = r.seq
+        }
+        if r.seq > max_seq {
+            max_seq = r.seq
+        }
+        bloom.insert(r.key)
+    }
+
+    let out = std.bytes.Bytes.new()
+    // Header (24 bytes)
+    out.push_u32_le(SST_MAGIC)
+    out.push_u16_le(SST_VERSION)
+    out.push_u16_le(0u16)
+    out.push_u64_le(table_id)
+    out.push_u32_le(level.to_u32())
+    out.push_u32_le(restart_interval.to_u32())
+
+    // Partition sorted records into prefix-compressed data blocks.
+    let index_entries: Vec<SstBlockIndexEntry> = []
+    let idx = 0u64
+    while idx < n {
+        if index_entries.len() >= MAX_SST_BLOCKS {
+            return .Err(.SstTooLarge)
+        }
+        let b_start = idx
+        let est_bytes = 12u64
+        while idx < n {
+            let r = records[idx]
+            let v_len = if r.is_tombstone { 0u64 } else { r.value.len() }
+            let entry_est = 21u64 + r.key.len() + v_len
+            if idx > b_start && est_bytes + entry_est > block_target_bytes {
+                break
+            }
+            est_bytes += entry_est
+            idx += 1u64
+        }
+        let block_offset = out.len()
+        let block_bytes = encode_data_block(records, b_start, idx, restart_interval)
+        let block_size = block_bytes.len()
+        if MAX_SST_BYTES - out.len() < block_size {
+            return .Err(.SstTooLarge)
+        }
+        for b in 0u64..block_size {
+            out.push_byte(block_bytes[b])
+        }
+        index_entries.push(SstBlockIndexEntry {
+            offset: block_offset,
+            size: block_size,
+            entry_count: idx - b_start,
+            first_key: records[b_start].key.clone(),
+            last_key: records[idx - 1u64].key.clone(),
+        })
+    }
+
+    // Sparse block index section + index CRC32C
+    let index_offset = out.len()
+    let index_buf = std.bytes.Bytes.new()
+    index_buf.push_u32_le(index_entries.len().to_u32())
+    for i in 0u64..index_entries.len() {
+        let e = index_entries[i]
+        index_buf.push_u64_le(e.offset)
+        index_buf.push_u32_le(e.size.to_u32())
+        index_buf.push_u32_le(e.entry_count.to_u32())
+        index_buf.push_u32_le(e.first_key.len().to_u32())
+        index_buf.push_str(e.first_key)
+        index_buf.push_u32_le(e.last_key.len().to_u32())
+        index_buf.push_str(e.last_key)
+    }
+    let iv = index_buf.view_of()
+    let index_crc = bm_lsm_memtable.crc32c_slice(iv, 0u64, iv.len())
+    index_buf.push_u32_le(index_crc)
+    let index_len = index_buf.len()
+    if MAX_SST_BYTES - out.len() < index_len {
+        return .Err(.SstTooLarge)
+    }
+    let iv_full = index_buf.view_of()
+    for i in 0u64..iv_full.len() {
+        out.push_byte(iv_full[i])
+    }
+
+    // Bloom filter section + bloom CRC32C
+    let bloom_offset = out.len()
+    let bloom_buf = std.bytes.Bytes.with_capacity(12u64 + bloom.words.len() * 8u64)
+    bloom_buf.push_u32_le(bloom.num_hashes.to_u32())
+    bloom_buf.push_u32_le(bloom.words.len().to_u32())
+    for i in 0u64..bloom.words.len() {
+        bloom_buf.push_u64_le(bloom.words[i])
+    }
+    let blv = bloom_buf.view_of()
+    let bloom_crc = bm_lsm_memtable.crc32c_slice(blv, 0u64, blv.len())
+    bloom_buf.push_u32_le(bloom_crc)
+    let bloom_len = bloom_buf.len()
+    if MAX_SST_BYTES - out.len() < bloom_len + SST_FOOTER_SIZE {
+        return .Err(.SstTooLarge)
+    }
+    let blv_full = bloom_buf.view_of()
+    for i in 0u64..blv_full.len() {
+        out.push_byte(blv_full[i])
+    }
+
+    // Fixed 64-byte footer + footer CRC32C + whole-table CRC32C
+    let footer_start = out.len()
+    out.push_u64_le(index_offset)
+    out.push_u32_le(index_len.to_u32())
+    out.push_u64_le(bloom_offset)
+    out.push_u32_le(bloom_len.to_u32())
+    out.push_u64_le(n)
+    out.push_u64_le(min_seq)
+    out.push_u64_le(max_seq)
+    out.push_u32_le(index_entries.len().to_u32())
+    out.push_u32_le(SST_MAGIC)
+    let pre_footer_crc = out.view_of()
+    let footer_crc = bm_lsm_memtable.crc32c_slice(pre_footer_crc, footer_start, footer_start + 56u64)
+    out.push_u32_le(footer_crc)
+    let pre_whole_crc = out.view_of()
+    let whole_crc = bm_lsm_memtable.crc32c_slice(pre_whole_crc, 0u64, pre_whole_crc.len())
+    out.push_u32_le(whole_crc)
+
+    if out.len() > MAX_SST_BYTES {
+        return .Err(.SstTooLarge)
+    }
+    let vec_out: Vec<u8> = Vec.with_capacity(out.len())
+    let fv = out.view_of()
+    for i in 0u64..fv.len() {
+        vec_out.push(fv[i])
+    }
+    .Ok(move vec_out)
+}
+
+priv fn decode_data_block(
+    bytes: [u8],
+    block_idx: u64,
+    offset: u64,
+    size: u64,
+    restart_interval: u64,
+) -> Result<SstBlock, LsmError> {
+    if size < 12u64 || offset > bytes.len() || bytes.len() - offset < size {
+        return .Err(.Truncated)
+    }
+    let block_end = offset + size
+    let payload_end = block_end - 4u64
+    let expected_crc = read_u32_le(bytes, payload_end)
+    let actual_crc = bm_lsm_memtable.crc32c_slice(bytes, offset, payload_end)
+    if actual_crc != expected_crc {
+        return .Err(.CrcMismatch)
+    }
+
+    let entry_count = read_u32_le(bytes, offset).to_u64()
+    let restart_count = read_u32_le(bytes, offset + 4u64).to_u64()
+    if entry_count == 0u64 || entry_count > MAX_SST_ENTRIES || restart_count == 0u64 {
+        return .Err(.CorruptBlock)
+    }
+    let expected_restarts = (entry_count + restart_interval - 1u64) / restart_interval
+    if restart_count != expected_restarts {
+        return .Err(.CorruptBlock)
+    }
+    let restarts_bytes = restart_count * 4u64
+    if payload_end - (offset + 8u64) < restarts_bytes {
+        return .Err(.Truncated)
+    }
+    let stream_start = offset + 8u64
+    let stream_end = payload_end - restarts_bytes
+
+    let restart_offsets: Vec<u64> = Vec.with_capacity(restart_count)
+    for r in 0u64..restart_count {
+        let roff = read_u32_le(bytes, stream_end + r * 4u64).to_u64()
+        if roff >= stream_end - stream_start {
+            return .Err(.CorruptBlock)
+        }
+        if r == 0u64 && roff != 0u64 {
+            return .Err(.CorruptBlock)
+        }
+        if r > 0u64 && roff <= restart_offsets[r - 1u64] {
+            return .Err(.CorruptBlock)
+        }
+        restart_offsets.push(roff)
+    }
+
+    let records: Vec<LsmRecord> = Vec.with_capacity(entry_count)
+    let pos = stream_start
+    let prev_key = ""
+    let restart_cursor = 0u64
+
+    for i in 0u64..entry_count {
+        if (i % restart_interval) == 0u64 {
+            if restart_cursor >= restart_count || (pos - stream_start) != restart_offsets[restart_cursor] {
+                return .Err(.CorruptBlock)
+            }
+            restart_cursor += 1u64
+        }
+        if stream_end - pos < 21u64 {
+            return .Err(.Truncated)
+        }
+        let shared = read_u32_le(bytes, pos).to_u64()
+        let unshared = read_u32_le(bytes, pos + 4u64).to_u64()
+        let val_len = read_u32_le(bytes, pos + 8u64).to_u64()
+        let flag = bytes[pos + 12u64]
+        let seq = read_u64_le(bytes, pos + 13u64)
+        pos += 21u64
+
+        if flag != 0u8 && flag != 1u8 {
+            return .Err(.CorruptBlock)
+        }
+        let is_tomb = flag == 1u8
+        if (i % restart_interval) == 0u64 && shared != 0u64 {
+            return .Err(.CorruptBlock)
+        }
+        if shared > prev_key.len() {
+            return .Err(.CorruptBlock)
+        }
+        if shared + unshared == 0u64 {
+            return .Err(.EmptyKey)
+        }
+        if shared + unshared > MAX_KEY_BYTES {
+            return .Err(.KeyTooLarge)
+        }
+        if val_len > MAX_VALUE_BYTES {
+            return .Err(.ValueTooLarge)
+        }
+        if is_tomb && val_len != 0u64 {
+            return .Err(.CorruptBlock)
+        }
+        if stream_end - pos < unshared + val_len {
+            return .Err(.Truncated)
+        }
+
+        let key_buf = std.bytes.Bytes.with_capacity(shared + unshared)
+        for p in 0u64..shared {
+            key_buf.push_byte(prev_key.byte(p))
+        }
+        for u in 0u64..unshared {
+            key_buf.push_byte(bytes[pos + u])
+        }
+        pos += unshared
+        let key = try {
+            key_buf.to_str()?
+        } catch {
+            std.Malformed { .. } => return .Err(.CorruptUtf8)
+        }
+        let value = if val_len == 0u64 {
+            ""
+        } else {
+            let v = decode_utf8_slice(bytes, pos, val_len)?
+            pos += val_len
+            v
+        }
+        if i > 0u64 && str_cmp(prev_key, key) >= 0i64 {
+            return .Err(.CorruptKeyOrder)
+        }
+        prev_key = key.clone()
+        records.push(LsmRecord {
+            key: key,
+            value: value,
+            seq: seq,
+            is_tombstone: is_tomb,
+        })
+    }
+
+    if pos != stream_end {
+        return .Err(.CorruptBlock)
+    }
+
+    let first_key = records[0u64].key.clone()
+    let last_key = records[entry_count - 1u64].key.clone()
+    .Ok(SstBlock {
+        index: block_idx,
+        offset: offset,
+        size: size,
+        entry_count: entry_count,
+        restart_offsets: move restart_offsets,
+        first_key: first_key,
+        last_key: last_key,
+        crc32c: expected_crc,
+        records: move records,
+    })
+}
+
+/// Decodes and strictly validates an SSTable binary payload, verifying header/footer magic,
+/// version, bounds, Bloom filter, sparse index, key ordering, and every CRC32C checksum.
+pub fn decode_sstable(bytes: [u8]) -> Result<SstTable, LsmError> {
+    let total_len = bytes.len()
+    if total_len < SST_HEADER_SIZE + SST_FOOTER_SIZE {
+        return .Err(.Truncated)
+    }
+    if total_len > MAX_SST_BYTES {
+        return .Err(.SstTooLarge)
+    }
+
+    // Header validation
+    if read_u32_le(bytes, 0u64) != SST_MAGIC {
+        return .Err(.BadMagic)
+    }
+    if read_u16_le(bytes, 4u64) != SST_VERSION {
+        return .Err(.BadVersion)
+    }
+    if read_u16_le(bytes, 6u64) != 0u16 {
+        return .Err(.BadVersion)
+    }
+    let table_id = read_u64_le(bytes, 8u64)
+    let level = read_u32_le(bytes, 16u64).to_u64()
+    let restart_interval = read_u32_le(bytes, 20u64).to_u64()
+    if restart_interval == 0u64 {
+        return .Err(.CorruptBlock)
+    }
+
+    // Footer magic + footer CRC32C + whole-table CRC32C
+    let footer_start = total_len - SST_FOOTER_SIZE
+    if read_u32_le(bytes, footer_start + 52u64) != SST_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let expected_footer_crc = read_u32_le(bytes, footer_start + 56u64)
+    let actual_footer_crc = bm_lsm_memtable.crc32c_slice(bytes, footer_start, footer_start + 56u64)
+    if actual_footer_crc != expected_footer_crc {
+        return .Err(.CrcMismatch)
+    }
+    let expected_whole_crc = read_u32_le(bytes, footer_start + 60u64)
+    let actual_whole_crc = bm_lsm_memtable.crc32c_slice(bytes, 0u64, total_len - 4u64)
+    if actual_whole_crc != expected_whole_crc {
+        return .Err(.CrcMismatch)
+    }
+
+    let index_offset = read_u64_le(bytes, footer_start)
+    let index_len = read_u32_le(bytes, footer_start + 8u64).to_u64()
+    let bloom_offset = read_u64_le(bytes, footer_start + 12u64)
+    let bloom_len = read_u32_le(bytes, footer_start + 20u64).to_u64()
+    let total_entries = read_u64_le(bytes, footer_start + 24u64)
+    let min_seq = read_u64_le(bytes, footer_start + 32u64)
+    let max_seq = read_u64_le(bytes, footer_start + 40u64)
+    let block_count = read_u32_le(bytes, footer_start + 48u64).to_u64()
+
+    if total_entries == 0u64 || block_count == 0u64 {
+        return .Err(.EmptyTable)
+    }
+    if total_entries > MAX_SST_ENTRIES || block_count > MAX_SST_BLOCKS {
+        return .Err(.SstTooLarge)
+    }
+    if index_offset < SST_HEADER_SIZE || index_len < 8u64 || bloom_len < 12u64 {
+        return .Err(.CorruptBlock)
+    }
+    if index_offset > footer_start || footer_start - index_offset < index_len {
+        return .Err(.Truncated)
+    }
+    if index_offset + index_len != bloom_offset {
+        return .Err(.CorruptBlock)
+    }
+    if bloom_offset > footer_start || bloom_offset + bloom_len != footer_start {
+        return .Err(.CorruptBlock)
+    }
+
+    // Decode & verify sparse block index
+    let idx_payload_end = index_offset + index_len - 4u64
+    let expected_idx_crc = read_u32_le(bytes, idx_payload_end)
+    let actual_idx_crc = bm_lsm_memtable.crc32c_slice(bytes, index_offset, idx_payload_end)
+    if actual_idx_crc != expected_idx_crc {
+        return .Err(.CrcMismatch)
+    }
+    let idx_count = read_u32_le(bytes, index_offset).to_u64()
+    if idx_count != block_count {
+        return .Err(.CorruptBlock)
+    }
+    let pos = index_offset + 4u64
+    let block_index: Vec<SstBlockIndexEntry> = Vec.with_capacity(block_count)
+    let expected_data_cursor = SST_HEADER_SIZE
+    let sum_entries = 0u64
+    for i in 0u64..block_count {
+        if idx_payload_end - pos < 20u64 {
+            return .Err(.Truncated)
+        }
+        let b_off = read_u64_le(bytes, pos)
+        let b_size = read_u32_le(bytes, pos + 8u64).to_u64()
+        let b_entries = read_u32_le(bytes, pos + 12u64).to_u64()
+        let fk_len = read_u32_le(bytes, pos + 16u64).to_u64()
+        pos += 20u64
+        if fk_len == 0u64 || fk_len > MAX_KEY_BYTES || idx_payload_end - pos < fk_len + 4u64 {
+            return .Err(.CorruptBlock)
+        }
+        let fk = decode_utf8_slice(bytes, pos, fk_len)?
+        pos += fk_len
+        let lk_len = read_u32_le(bytes, pos).to_u64()
+        pos += 4u64
+        if lk_len == 0u64 || lk_len > MAX_KEY_BYTES || idx_payload_end - pos < lk_len {
+            return .Err(.CorruptBlock)
+        }
+        let lk = decode_utf8_slice(bytes, pos, lk_len)?
+        pos += lk_len
+
+        if b_off != expected_data_cursor || b_off + b_size > index_offset {
+            return .Err(.CorruptBlock)
+        }
+        if str_cmp(fk, lk) > 0i64 {
+            return .Err(.CorruptKeyOrder)
+        }
+        if i > 0u64 && str_cmp(block_index[i - 1u64].last_key, fk) >= 0i64 {
+            return .Err(.CorruptKeyOrder)
+        }
+        expected_data_cursor += b_size
+        sum_entries += b_entries
+        block_index.push(SstBlockIndexEntry {
+            offset: b_off,
+            size: b_size,
+            entry_count: b_entries,
+            first_key: fk,
+            last_key: lk,
+        })
+    }
+    if pos != idx_payload_end || expected_data_cursor != index_offset || sum_entries != total_entries {
+        return .Err(.CorruptBlock)
+    }
+
+    // Decode & verify Bloom filter section
+    let bloom_payload_end = bloom_offset + bloom_len - 4u64
+    let expected_bloom_crc = read_u32_le(bytes, bloom_payload_end)
+    let actual_bloom_crc = bm_lsm_memtable.crc32c_slice(bytes, bloom_offset, bloom_payload_end)
+    if actual_bloom_crc != expected_bloom_crc {
+        return .Err(.CrcMismatch)
+    }
+    let num_hashes = read_u32_le(bytes, bloom_offset).to_u64()
+    let num_words = read_u32_le(bytes, bloom_offset + 4u64).to_u64()
+    if num_hashes == 0u64 || num_hashes > 16u64 || num_words == 0u64 || num_words > MAX_BLOOM_WORDS {
+        return .Err(.CorruptBlock)
+    }
+    if bloom_payload_end - (bloom_offset + 8u64) != num_words * 8u64 {
+        return .Err(.CorruptBlock)
+    }
+    let bloom_words: Vec<u64> = Vec.with_capacity(num_words)
+    for w in 0u64..num_words {
+        bloom_words.push(read_u64_le(bytes, bloom_offset + 8u64 + w * 8u64))
+    }
+    let bloom = BloomFilter {
+        words: move bloom_words,
+        num_hashes: num_hashes,
+    }
+
+    // Decode & verify every prefix-compressed data block
+    let blocks: Vec<SstBlock> = Vec.with_capacity(block_count)
+    let tomb_count = 0u64
+    for i in 0u64..block_count {
+        let ie = block_index[i]
+        let blk = decode_data_block(bytes, i, ie.offset, ie.size, restart_interval)?
+        if blk.entry_count != ie.entry_count
+            || str_cmp(blk.first_key, ie.first_key) != 0i64
+            || str_cmp(blk.last_key, ie.last_key) != 0i64
+        {
+            return .Err(.CorruptBlock)
+        }
+        for j in 0u64..blk.records.len() {
+            if blk.records[j].is_tombstone {
+                tomb_count += 1u64
+            }
+        }
+        blocks.push(blk)
+    }
+
+    let min_key = block_index[0u64].first_key.clone()
+    let max_key = block_index[block_count - 1u64].last_key.clone()
+    .Ok(SstTable {
+        table_id: table_id,
+        level: level,
+        restart_interval: restart_interval,
+        min_key: min_key,
+        max_key: max_key,
+        min_seq: min_seq,
+        max_seq: max_seq,
+        entry_count: total_entries,
+        tombstone_count: tomb_count,
+        byte_size: total_len,
+        bloom: bloom,
+        block_index: move block_index,
+        blocks: move blocks,
+        encoded_bytes: clone_u8_vec(bytes),
+    })
+}
+
+/// Builds a verified `SstTable` directly from sorted records through the binary codec.
+pub fn SstTable.from_records(
+    records: [LsmRecord],
+    table_id: u64,
+    level: u64,
+    block_target_bytes: u64,
+    restart_interval: u64,
+) -> Result<SstTable, LsmError> {
+    let encoded = bm_lsm_memtable.encode_sstable(
+        records,
+        table_id,
+        level,
+        block_target_bytes,
+        restart_interval,
+    )?
+    bm_lsm_memtable.decode_sstable(encoded.view_of())
+}
+
+priv fn sst_lookup_detail(table: SstTable, key: str) -> SstLookupDetail {
+    if str_cmp(key, table.min_key) < 0i64 || str_cmp(key, table.max_key) > 0i64 {
+        return SstLookupDetail {
+            result: .NotFound,
+            range_skipped: true,
+            bloom_skipped: false,
+        }
+    }
+    if !table.bloom.may_contain(key) {
+        return SstLookupDetail {
+            result: .NotFound,
+            range_skipped: false,
+            bloom_skipped: true,
+        }
+    }
+
+    // Binary search sparse block index by block `last_key`.
+    let lo = 0u64
+    let hi = table.block_index.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if str_cmp(table.block_index[mid].last_key, key) < 0i64 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= table.block_index.len() {
+        return SstLookupDetail {
+            result: .NotFound,
+            range_skipped: false,
+            bloom_skipped: false,
+        }
+    }
+    let ie = table.block_index[lo]
+    if str_cmp(key, ie.first_key) < 0i64 {
+        return SstLookupDetail {
+            result: .NotFound,
+            range_skipped: false,
+            bloom_skipped: false,
+        }
+    }
+
+    // Binary search records inside the selected block.
+    let recs = table.blocks[lo].records
+    let r_lo = 0u64
+    let r_hi = recs.len()
+    while r_lo < r_hi {
+        let mid = r_lo + (r_hi - r_lo) / 2u64
+        let c = str_cmp(recs[mid].key, key)
+        if c == 0i64 {
+            let rec = recs[mid]
+            let res = if rec.is_tombstone {
+                LookupResult.Deleted { seq: rec.seq }
+            } else {
+                LookupResult.Found { value: rec.value.clone(), seq: rec.seq }
+            }
+            return SstLookupDetail {
+                result: res,
+                range_skipped: false,
+                bloom_skipped: false,
+            }
+        } else if c < 0i64 {
+            r_lo = mid + 1u64
+        } else {
+            r_hi = mid
+        }
+    }
+
+    SstLookupDetail {
+        result: .NotFound,
+        range_skipped: false,
+        bloom_skipped: false,
+    }
+}
+
+/// Performs an exact key lookup against the SSTable using key-range bounds, Bloom filter, and sparse index.
+pub fn SstTable.lookup(table: SstTable, key: str) -> LookupResult {
+    sst_lookup_detail(table, key).result
+}
+
+/// Collects all sorted records from every block in the SSTable.
+pub fn SstTable.records(table: SstTable) -> Vec<LsmRecord> {
+    let out: Vec<LsmRecord> = Vec.with_capacity(table.entry_count)
+    for b in 0u64..table.blocks.len() {
+        let recs = table.blocks[b].records
+        for i in 0u64..recs.len() {
+            out.push(clone_record(recs[i]))
+        }
+    }
+    move out
+}
+
+/// Re-verifies the binary payload and all CRC32C checksums of this SSTable.
+pub fn SstTable.verify_crc(table: SstTable) -> Result<(), LsmError> {
+    let _ = bm_lsm_memtable.decode_sstable(table.encoded_bytes.view_of())?
+    .Ok(())
+}
+
+// ===========================================================================
+// Multi-Way K-Way Merge Iterator
+// ===========================================================================
+
+/// Merges `K` sorted record runs into a single strictly sorted run, resolving duplicate keys
+/// by selecting the record with the highest `seq`. When `drop_tombstones` is `true`, winning
+/// tombstones are garbage-collected and counted in `tombstones_dropped`.
+priv fn kway_merge_runs(runs: Vec<Vec<LsmRecord>>, drop_tombstones: bool) -> MergeOutcome {
+    let k = runs.len()
+    let cursors: Vec<u64> = Vec.with_capacity(k)
+    for _i in 0u64..k {
+        cursors.push(0u64)
+    }
+    let out: Vec<LsmRecord> = []
+    let dropped = 0u64
+
+    while true {
+        let min_key_set = false
+        let min_key = ""
+        for s in 0u64..k {
+            let c = cursors[s]
+            if c < runs[s].len() {
+                let candidate = runs[s][c].key
+                if !min_key_set || str_cmp(candidate, min_key) < 0i64 {
+                    min_key = candidate.clone()
+                    min_key_set = true
+                }
+            }
+        }
+        if !min_key_set {
+            break
+        }
+
+        let has_winner = false
+        let winner = LsmRecord {
+            key: "",
+            value: "",
+            seq: 0u64,
+            is_tombstone: false,
+        }
+        for s in 0u64..k {
+            while cursors[s] < runs[s].len() && str_cmp(runs[s][cursors[s]].key, min_key) == 0i64 {
+                let rec = runs[s][cursors[s]]
+                cursors[s] += 1u64
+                if !has_winner || rec.seq > winner.seq {
+                    winner = clone_record(rec)
+                    has_winner = true
+                }
+            }
+        }
+        if has_winner {
+            if drop_tombstones && winner.is_tombstone {
+                dropped += 1u64
+            } else {
+                out.push(winner)
+            }
+        }
+    }
+
+    MergeOutcome {
+        records: move out,
+        tombstones_dropped: dropped,
+    }
+}
+
+priv struct KeyRange {
+    min_key: str,
+    max_key: str,
+}
+
+priv fn ranges_overlap(a: KeyRange, b: KeyRange) -> bool {
+    str_cmp(a.min_key, b.max_key) <= 0i64 && str_cmp(b.min_key, a.max_key) <= 0i64
+}
+
+priv fn sort_tables_by_min_key(mut tables: Vec<SstTable>) {
+    let n = tables.len()
+    for i in 1u64..n {
+        let key_tbl = clone_table(tables[i])
+        let j = i
+        while j > 0u64 && str_cmp(tables[j - 1u64].min_key, key_tbl.min_key) > 0i64 {
+            tables[j] = clone_table(tables[j - 1u64])
+            j -= 1u64
+        }
+        tables[j] = key_tbl
+    }
+}
+
+// ===========================================================================
+// LSM-Tree Leveled Compaction Engine
+// ===========================================================================
+
+/// Returns the default `LsmConfig` (3 levels: L0/L1/L2, 1 KiB flush threshold, 512 B blocks).
+pub fn LsmConfig.default() -> LsmConfig {
+    LsmConfig {
+        memtable_flush_bytes: DEFAULT_MEMTABLE_FLUSH_BYTES,
+        block_target_bytes: DEFAULT_BLOCK_TARGET_BYTES,
+        restart_interval: DEFAULT_RESTART_INTERVAL,
+        l0_compaction_trigger: DEFAULT_L0_COMPACTION_TRIGGER,
+        l1_compaction_trigger: DEFAULT_L1_COMPACTION_TRIGGER,
+        max_levels: 3u64,
+        auto_flush: true,
+        auto_compact: true,
+    }
+}
+
+priv fn validate_config(cfg: LsmConfig) -> Result<(), LsmError> {
+    if cfg.memtable_flush_bytes == 0u64
+        || cfg.block_target_bytes == 0u64
+        || cfg.restart_interval == 0u64
+        || cfg.l0_compaction_trigger == 0u64
+        || cfg.l1_compaction_trigger == 0u64
+        || cfg.max_levels < MIN_LEVELS
+        || cfg.max_levels > MAX_LEVELS
+    {
+        return .Err(.InvalidConfig)
+    }
+    .Ok(())
+}
+
+/// Constructs a new empty `LsmEngine` with validated configuration.
+pub fn LsmEngine.new(config: LsmConfig) -> Result<LsmEngine, LsmError> {
+    validate_config(config)?
+    let levels: Vec<Vec<SstTable>> = Vec.with_capacity(config.max_levels)
+    for _l in 0u64..config.max_levels {
+        let empty_level: Vec<SstTable> = []
+        levels.push(move empty_level)
+    }
+    .Ok(LsmEngine {
+        config: config,
+        memtable: MemTable.new(config.memtable_flush_bytes, 1u64),
+        levels: move levels,
+        next_table_id: 1u64,
+        logical_bytes_written: 0u64,
+        sst_bytes_written: 0u64,
+        memtable_flushes: 0u64,
+        compactions: 0u64,
+        tombstones_gc_dropped: 0u64,
+        point_reads: 0u64,
+        memtable_hits: 0u64,
+        sst_hits: 0u64,
+        bloom_skips: 0u64,
+        range_skips: 0u64,
+    })
+}
+
+/// Constructs a new empty `LsmEngine` using `LsmConfig.default()`.
+pub fn LsmEngine.default_engine() -> LsmEngine {
+    match LsmEngine.new(LsmConfig.default()) {
+        .Ok(e) => e,
+        .Err(_) => {
+            let levels: Vec<Vec<SstTable>> = []
+            LsmEngine {
+                config: LsmConfig.default(),
+                memtable: MemTable.new(DEFAULT_MEMTABLE_FLUSH_BYTES, 1u64),
+                levels: move levels,
+                next_table_id: 1u64,
+                logical_bytes_written: 0u64,
+                sst_bytes_written: 0u64,
+                memtable_flushes: 0u64,
+                compactions: 0u64,
+                tombstones_gc_dropped: 0u64,
+                point_reads: 0u64,
+                memtable_hits: 0u64,
+                sst_hits: 0u64,
+                bloom_skips: 0u64,
+                range_skips: 0u64,
+            }
+        },
+    }
+}
+
+priv fn level_trigger_for(cfg: LsmConfig, level: u64) -> u64 {
+    if level == 0u64 {
+        cfg.l0_compaction_trigger
+    } else if level == 1u64 {
+        cfg.l1_compaction_trigger
+    } else {
+        cfg.l1_compaction_trigger * (1u64 << (level - 1u64))
+    }
+}
+
+priv fn maybe_auto_compact(mut engine: LsmEngine) -> Result<(), LsmError> {
+    if !engine.config.auto_compact {
+        return .Ok(())
+    }
+    let last_src = engine.config.max_levels - 1u64
+    let lvl = 0u64
+    while lvl < last_src {
+        let trig = level_trigger_for(engine.config, lvl)
+        if engine.levels[lvl].len() >= trig {
+            let _ = engine.compact_level(lvl)?
+        }
+        lvl += 1u64
+    }
+    .Ok(())
+}
+
+/// Inserts or updates `key` with `value` in the active MemTable, triggering auto-flush/compaction if enabled.
+pub fn LsmEngine.put(mut engine: LsmEngine, key: str, value: str) -> Result<u64, LsmError> {
+    let seq = engine.memtable.put(key, value)?
+    engine.logical_bytes_written += key.len() + value.len()
+    if engine.config.auto_flush && engine.memtable.should_flush() {
+        let _ = engine.flush()?
+    }
+    .Ok(seq)
+}
+
+/// Writes a deletion tombstone for `key` into the active MemTable, triggering auto-flush/compaction if enabled.
+pub fn LsmEngine.delete(mut engine: LsmEngine, key: str) -> Result<u64, LsmError> {
+    let seq = engine.memtable.delete(key)?
+    engine.logical_bytes_written += key.len()
+    if engine.config.auto_flush && engine.memtable.should_flush() {
+        let _ = engine.flush()?
+    }
+    .Ok(seq)
+}
+
+/// Flushes the active MemTable into a new L0 SSTable and resets the MemTable while preserving `next_seq`.
+/// Returns `.Some(table_id)` when a table was flushed, or `.None` if the MemTable was empty.
+pub fn LsmEngine.flush(mut engine: LsmEngine) -> Result<Option<u64>, LsmError> {
+    if engine.memtable.entry_count() == 0u64 {
+        return .Ok(.None)
+    }
+    let recs = engine.memtable.records()
+    let tid = engine.next_table_id
+    engine.next_table_id += 1u64
+    let table = SstTable.from_records(
+        recs.view_of(),
+        tid,
+        0u64,
+        engine.config.block_target_bytes,
+        engine.config.restart_interval,
+    )?
+    let written = table.byte_size
+    engine.levels[0u64].push(table)
+    engine.sst_bytes_written += written
+    engine.memtable_flushes += 1u64
+
+    let next_seq = engine.memtable.next_seq()
+    engine.memtable = MemTable.new(engine.config.memtable_flush_bytes, next_seq)
+
+    maybe_auto_compact(mut engine)?
+    .Ok(.Some(tid))
+}
+
+/// Compacts `src_level` into `src_level + 1` via multi-way K-way merge, resolving newest `seq` wins,
+/// preserving tombstones on non-bottom levels, and GC-dropping tombstones at the bottommost level.
+pub fn LsmEngine.compact_level(mut engine: LsmEngine, src_level: u64) -> Result<CompactionReport, LsmError> {
+    let bottom_level = engine.config.max_levels - 1u64
+    if src_level >= bottom_level {
+        return .Err(.InvalidConfig)
+    }
+    let dst_level = src_level + 1u64
+    let is_bottom = dst_level == bottom_level
+
+    if engine.levels[src_level].is_empty() {
+        return .Ok(CompactionReport {
+            src_level: src_level,
+            dst_level: dst_level,
+            input_tables: 0u64,
+            output_tables: 0u64,
+            records_written: 0u64,
+            tombstones_dropped: 0u64,
+            bytes_written: 0u64,
+            is_bottom_level: is_bottom,
+        })
+    }
+
+    // Collect all source-level tables and compute their combined key range [src_min, src_max].
+    let runs: Vec<Vec<LsmRecord>> = []
+    let src_tables_len = engine.levels[src_level].len()
+    let src_min = engine.levels[src_level][0u64].min_key.clone()
+    let src_max = engine.levels[src_level][0u64].max_key.clone()
+    for i in 0u64..src_tables_len {
+        let t = engine.levels[src_level][i]
+        if str_cmp(t.min_key, src_min) < 0i64 {
+            src_min = t.min_key.clone()
+        }
+        if str_cmp(t.max_key, src_max) > 0i64 {
+            src_max = t.max_key.clone()
+        }
+        runs.push(t.records())
+    }
+
+    // Partition destination-level tables into overlapping (merged) and non-overlapping (preserved).
+    let kept_dst: Vec<SstTable> = []
+    let overlapping_dst = 0u64
+    for i in 0u64..engine.levels[dst_level].len() {
+        let dt = engine.levels[dst_level][i]
+        let src_range = KeyRange { min_key: src_min.clone(), max_key: src_max.clone() }
+        let dst_range = KeyRange { min_key: dt.min_key.clone(), max_key: dt.max_key.clone() }
+        if ranges_overlap(src_range, dst_range) {
+            runs.push(dt.records())
+            overlapping_dst += 1u64
+        } else {
+            kept_dst.push(clone_table(dt))
+        }
+    }
+
+    let input_tables = src_tables_len + overlapping_dst
+    let merged = kway_merge_runs(runs, is_bottom)
+
+    // Split merged output into non-overlapping sorted SSTables sized to `memtable_flush_bytes`.
+    let output_tables = 0u64
+    let bytes_written = 0u64
+    let target_table_bytes = engine.config.memtable_flush_bytes
+    let total_merged = merged.records.len()
+    let pos = 0u64
+    while pos < total_merged {
+        let chunk: Vec<LsmRecord> = []
+        let chunk_bytes = 0u64
+        while pos < total_merged {
+            let r = merged.records[pos]
+            let r_bytes = record_approx_size(r.key, r.value)
+            if !chunk.is_empty() && chunk_bytes + r_bytes > target_table_bytes {
+                break
+            }
+            chunk.push(clone_record(r))
+            chunk_bytes += r_bytes
+            pos += 1u64
+        }
+        let tid = engine.next_table_id
+        engine.next_table_id += 1u64
+        let out_tbl = SstTable.from_records(
+            chunk.view_of(),
+            tid,
+            dst_level,
+            engine.config.block_target_bytes,
+            engine.config.restart_interval,
+        )?
+        bytes_written += out_tbl.byte_size
+        output_tables += 1u64
+        kept_dst.push(out_tbl)
+    }
+
+    sort_tables_by_min_key(mut kept_dst)
+    let empty_src: Vec<SstTable> = []
+    engine.levels[src_level] = move empty_src
+    engine.levels[dst_level] = move kept_dst
+
+    engine.sst_bytes_written += bytes_written
+    engine.compactions += 1u64
+    engine.tombstones_gc_dropped += merged.tombstones_dropped
+
+    .Ok(CompactionReport {
+        src_level: src_level,
+        dst_level: dst_level,
+        input_tables: input_tables,
+        output_tables: output_tables,
+        records_written: total_merged,
+        tombstones_dropped: merged.tombstones_dropped,
+        bytes_written: bytes_written,
+        is_bottom_level: is_bottom,
+    })
+}
+
+/// Flushes any non-empty MemTable and compacts every level sequentially down to the bottommost level.
+pub fn LsmEngine.compact_all(mut engine: LsmEngine) -> Result<Vec<CompactionReport>, LsmError> {
+    let _ = engine.flush()?
+    let reports: Vec<CompactionReport> = []
+    let last_src = engine.config.max_levels - 1u64
+    for lvl in 0u64..last_src {
+        if !engine.levels[lvl].is_empty() {
+            let rep = engine.compact_level(lvl)?
+            reports.push(rep)
+        }
+    }
+    .Ok(move reports)
+}
+
+/// Performs a point lookup (`MemTable -> L0 newest-to-oldest -> L1+ via key-range & Bloom skip`)
+/// and updates read/hit/bloom-skip statistics.
+pub fn LsmEngine.get(mut engine: LsmEngine, key: str) -> Option<str> {
+    engine.point_reads += 1u64
+    match engine.memtable.lookup(key) {
+        .Found { value, .. } => {
+            engine.memtable_hits += 1u64
+            return .Some(value)
+        },
+        .Deleted { .. } => {
+            engine.memtable_hits += 1u64
+            return .None
+        },
+        .NotFound => {},
+    }
+
+    // L0: scan newest-to-oldest (tables may have overlapping key ranges).
+    let l0_len = engine.levels[0u64].len()
+    let rev = l0_len
+    while rev > 0u64 {
+        rev -= 1u64
+        let det = sst_lookup_detail(engine.levels[0u64][rev], key)
+        if det.range_skipped {
+            engine.range_skips += 1u64
+        } else if det.bloom_skipped {
+            engine.bloom_skips += 1u64
+        } else {
+            match det.result {
+                .Found { value, .. } => {
+                    engine.sst_hits += 1u64
+                    return .Some(value)
+                },
+                .Deleted { .. } => {
+                    engine.sst_hits += 1u64
+                    return .None
+                },
+                .NotFound => {},
+            }
+        }
+    }
+
+    // L1+: non-overlapping tables sorted ascending by `min_key`.
+    for lvl in 1u64..engine.config.max_levels {
+        let lvl_tables = engine.levels[lvl]
+        let n = lvl_tables.len()
+        if n == 0u64 {
+            continue
+        }
+        // Binary search for the unique candidate table where `max_key >= key`.
+        let lo = 0u64
+        let hi = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if str_cmp(lvl_tables[mid].max_key, key) < 0i64 {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        if lo >= n {
+            engine.range_skips += 1u64
+            continue
+        }
+        let det = sst_lookup_detail(lvl_tables[lo], key)
+        if det.range_skipped {
+            engine.range_skips += 1u64
+        } else if det.bloom_skipped {
+            engine.bloom_skips += 1u64
+        } else {
+            match det.result {
+                .Found { value, .. } => {
+                    engine.sst_hits += 1u64
+                    return .Some(value)
+                },
+                .Deleted { .. } => {
+                    engine.sst_hits += 1u64
+                    return .None
+                },
+                .NotFound => {},
+            }
+        }
+    }
+
+    .None
+}
+
+/// Performs a read-only point lookup without mutating read statistics.
+pub fn LsmEngine.peek(engine: LsmEngine, key: str) -> Option<str> {
+    match engine.memtable.lookup(key) {
+        .Found { value, .. } => return .Some(value),
+        .Deleted { .. } => return .None,
+        .NotFound => {},
+    }
+    let rev = engine.levels[0u64].len()
+    while rev > 0u64 {
+        rev -= 1u64
+        match engine.levels[0u64][rev].lookup(key) {
+            .Found { value, .. } => return .Some(value),
+            .Deleted { .. } => return .None,
+            .NotFound => {},
+        }
+    }
+    for lvl in 1u64..engine.config.max_levels {
+        let lvl_tables = engine.levels[lvl]
+        let n = lvl_tables.len()
+        let lo = 0u64
+        let hi = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if str_cmp(lvl_tables[mid].max_key, key) < 0i64 {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        if lo < n {
+            match lvl_tables[lo].lookup(key) {
+                .Found { value, .. } => return .Some(value),
+                .Deleted { .. } => return .None,
+                .NotFound => {},
+            }
+        }
+    }
+    .None
+}
+
+priv fn collect_all_live(engine: LsmEngine) -> Vec<KvPair> {
+    let runs: Vec<Vec<LsmRecord>> = []
+    if engine.memtable.entry_count() > 0u64 {
+        runs.push(engine.memtable.records())
+    }
+    for lvl in 0u64..engine.config.max_levels {
+        let lvl_tables = engine.levels[lvl]
+        for i in 0u64..lvl_tables.len() {
+            runs.push(lvl_tables[i].records())
+        }
+    }
+    let merged = kway_merge_runs(runs, true)
+    let out: Vec<KvPair> = Vec.with_capacity(merged.records.len())
+    for i in 0u64..merged.records.len() {
+        let r = merged.records[i]
+        out.push(KvPair {
+            key: r.key.clone(),
+            value: r.value.clone(),
+            seq: r.seq,
+        })
+    }
+    move out
+}
+
+/// Returns all live (non-tombstone) key-value pairs in inclusive sorted range `[start, end]`
+/// merged across active MemTable and all SSTable levels.
+pub fn LsmEngine.scan(engine: LsmEngine, start: str, end: str) -> Vec<KvPair> {
+    let out: Vec<KvPair> = []
+    if str_cmp(start, end) > 0i64 {
+        return move out
+    }
+    let runs: Vec<Vec<LsmRecord>> = []
+    if engine.memtable.entry_count() > 0u64 {
+        runs.push(engine.memtable.records())
+    }
+    for lvl in 0u64..engine.config.max_levels {
+        let lvl_tables = engine.levels[lvl]
+        for i in 0u64..lvl_tables.len() {
+            let t = lvl_tables[i]
+            let q_range = KeyRange { min_key: start.clone(), max_key: end.clone() }
+            let t_range = KeyRange { min_key: t.min_key.clone(), max_key: t.max_key.clone() }
+            if ranges_overlap(q_range, t_range) {
+                runs.push(t.records())
+            }
+        }
+    }
+    let merged = kway_merge_runs(runs, true)
+    for i in 0u64..merged.records.len() {
+        let r = merged.records[i]
+        if str_cmp(r.key, start) >= 0i64 && str_cmp(r.key, end) <= 0i64 {
+            out.push(KvPair {
+                key: r.key.clone(),
+                value: r.value.clone(),
+                seq: r.seq,
+            })
+        }
+    }
+    move out
+}
+
+/// Returns the number of SSTables currently stored at `level`.
+pub fn LsmEngine.level_table_count(engine: LsmEngine, level: u64) -> u64 {
+    if level >= engine.config.max_levels {
+        0u64
+    } else {
+        engine.levels[level].len()
+    }
+}
+
+/// Returns the total number of tombstones stored across all SSTables at `level`.
+pub fn LsmEngine.level_tombstone_count(engine: LsmEngine, level: u64) -> u64 {
+    if level >= engine.config.max_levels {
+        return 0u64
+    }
+    let total = 0u64
+    let tbls = engine.levels[level]
+    for i in 0u64..tbls.len() {
+        total += tbls[i].tombstone_count
+    }
+    total
+}
+
+/// Returns the total number of records stored across all SSTables at `level`.
+pub fn LsmEngine.level_entry_count(engine: LsmEngine, level: u64) -> u64 {
+    if level >= engine.config.max_levels {
+        return 0u64
+    }
+    let total = 0u64
+    let tbls = engine.levels[level]
+    for i in 0u64..tbls.len() {
+        total += tbls[i].entry_count
+    }
+    total
+}
+
+/// Returns the total encoded bytes stored across all SSTables at `level`.
+pub fn LsmEngine.level_bytes(engine: LsmEngine, level: u64) -> u64 {
+    if level >= engine.config.max_levels {
+        return 0u64
+    }
+    let total = 0u64
+    let tbls = engine.levels[level]
+    for i in 0u64..tbls.len() {
+        total += tbls[i].byte_size
+    }
+    total
+}
+
+/// Returns the number of live keys in the active MemTable.
+pub fn LsmEngine.memtable_len(engine: LsmEngine) -> u64 {
+    engine.memtable.len()
+}
+
+/// Returns the total record count (live + tombstones) in the active MemTable.
+pub fn LsmEngine.memtable_entry_count(engine: LsmEngine) -> u64 {
+    engine.memtable.entry_count()
+}
+
+/// Returns the approximate byte footprint of the active MemTable.
+pub fn LsmEngine.memtable_bytes(engine: LsmEngine) -> u64 {
+    engine.memtable.approx_bytes()
+}
+
+/// Returns the next monotonic sequence number.
+pub fn LsmEngine.next_seq(engine: LsmEngine) -> u64 {
+    engine.memtable.next_seq()
+}
+
+/// Computes current write amplification, space amplification, and read-path telemetry.
+pub fn LsmEngine.stats(engine: LsmEngine) -> LsmStats {
+    let total_sst_bytes = 0u64
+    for lvl in 0u64..engine.config.max_levels {
+        total_sst_bytes += engine.level_bytes(lvl)
+    }
+    let live = collect_all_live(engine)
+    let live_bytes = 0u64
+    for i in 0u64..live.len() {
+        live_bytes += live[i].key.len() + live[i].value.len()
+    }
+    let wa = if engine.logical_bytes_written == 0u64 {
+        0.0f64
+    } else {
+        engine.sst_bytes_written.to_f64() / engine.logical_bytes_written.to_f64()
+    }
+    let total_stored = engine.memtable.approx_bytes() + total_sst_bytes
+    let sa = if live_bytes == 0u64 {
+        0.0f64
+    } else {
+        total_stored.to_f64() / live_bytes.to_f64()
+    }
+    LsmStats {
+        logical_bytes_written: engine.logical_bytes_written,
+        sst_bytes_written: engine.sst_bytes_written,
+        live_bytes_estimate: live_bytes,
+        total_sst_bytes: total_sst_bytes,
+        memtable_flushes: engine.memtable_flushes,
+        compactions: engine.compactions,
+        tombstones_gc_dropped: engine.tombstones_gc_dropped,
+        point_reads: engine.point_reads,
+        memtable_hits: engine.memtable_hits,
+        sst_hits: engine.sst_hits,
+        bloom_skips: engine.bloom_skips,
+        range_skips: engine.range_skips,
+        write_amplification: wa,
+        space_amplification: sa,
+    }
+}
+
+/// Computes a deterministic 32-bit FNV-1a hash over all live visible sorted key-value pairs.
+pub fn LsmEngine.state_hash(engine: LsmEngine) -> u32 {
+    let live = collect_all_live(engine)
+    let h = FNV32_OFFSET
+    for i in 0u64..live.len() {
+        h = fnv32_mix_str(h, live[i].key)
+        h = fnv32_mix_str(h, live[i].value)
+        h = fnv32_mix_u64(h, live[i].seq)
+    }
+    (h & U32_MASK).to_u32()
+}
+
+/// Serializes the LSM engine state, level summaries, amplification stats, and state hash to canonical JSON.
+pub fn LsmEngine.snapshot_json(engine: LsmEngine) -> str {
+    let st = engine.stats()
+    let live = collect_all_live(engine)
+    let h = FNV32_OFFSET
+    for i in 0u64..live.len() {
+        h = fnv32_mix_str(h, live[i].key)
+        h = fnv32_mix_str(h, live[i].value)
+        h = fnv32_mix_u64(h, live[i].seq)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"schema\":\"")
+    out.push_str(SNAPSHOT_SCHEMA)
+    out.push_str("\",\"next_seq\":")
+    out.push_u64(engine.memtable.next_seq())
+    out.push_str(",\"live_keys\":")
+    out.push_u64(live.len())
+    out.push_str(",\"memtable\":{\"live_keys\":")
+    out.push_u64(engine.memtable.len())
+    out.push_str(",\"entry_count\":")
+    out.push_u64(engine.memtable.entry_count())
+    out.push_str(",\"approx_bytes\":")
+    out.push_u64(engine.memtable.approx_bytes())
+    out.push_str(",\"flush_threshold\":")
+    out.push_u64(engine.memtable.flush_threshold())
+    out.push_str("},\"levels\":[")
+    for lvl in 0u64..engine.config.max_levels {
+        if lvl > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str("{\"level\":")
+        out.push_u64(lvl)
+        out.push_str(",\"table_count\":")
+        out.push_u64(engine.level_table_count(lvl))
+        out.push_str(",\"entry_count\":")
+        out.push_u64(engine.level_entry_count(lvl))
+        out.push_str(",\"tombstone_count\":")
+        out.push_u64(engine.level_tombstone_count(lvl))
+        out.push_str(",\"bytes\":")
+        out.push_u64(engine.level_bytes(lvl))
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"stats\":{\"logical_bytes_written\":")
+    out.push_u64(st.logical_bytes_written)
+    out.push_str(",\"sst_bytes_written\":")
+    out.push_u64(st.sst_bytes_written)
+    out.push_str(",\"live_bytes_estimate\":")
+    out.push_u64(st.live_bytes_estimate)
+    out.push_str(",\"total_sst_bytes\":")
+    out.push_u64(st.total_sst_bytes)
+    out.push_str(",\"memtable_flushes\":")
+    out.push_u64(st.memtable_flushes)
+    out.push_str(",\"compactions\":")
+    out.push_u64(st.compactions)
+    out.push_str(",\"tombstones_gc_dropped\":")
+    out.push_u64(st.tombstones_gc_dropped)
+    out.push_str(",\"point_reads\":")
+    out.push_u64(st.point_reads)
+    out.push_str(",\"memtable_hits\":")
+    out.push_u64(st.memtable_hits)
+    out.push_str(",\"sst_hits\":")
+    out.push_u64(st.sst_hits)
+    out.push_str(",\"bloom_skips\":")
+    out.push_u64(st.bloom_skips)
+    out.push_str(",\"range_skips\":")
+    out.push_u64(st.range_skips)
+    out.push_str(",\"write_amplification\":")
+    push_ratio_6dp(mut out, st.sst_bytes_written, st.logical_bytes_written)
+    out.push_str(",\"space_amplification\":")
+    push_ratio_6dp(mut out, engine.memtable.approx_bytes() + st.total_sst_bytes, st.live_bytes_estimate)
+    out.push_str("},\"state_hash\":\"")
+    push_u32_hex(mut out, h)
+    out.push_str("\"}")
+    bytes_to_str_lossy(out)
+}
+
+/// Free-function alias for `LsmEngine.snapshot_json`.
+pub fn snapshot_json(engine: LsmEngine) -> str {
+    engine.snapshot_json()
+}

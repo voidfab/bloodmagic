@@ -1,0 +1,2326 @@
+// SPDX-License-Identifier: MIT
+namespace bm_prob_sketch
+
+/// Canonical schema identifier emitted by top-level `snapshot_json`.
+pub const SNAPSHOT_SCHEMA: str = "bm.prob_sketch.v1"
+/// Number of bits in one cache-line Bloom block (64 bytes = 8 u64 words).
+pub const BLOOM_BLOCK_BITS: u64 = 512u64
+/// Number of 64-bit words in one Bloom block.
+pub const BLOOM_BLOCK_WORDS: u64 = 8u64
+/// Number of 8-bit counters in one Counting Bloom block.
+pub const COUNTING_BLOCK_SLOTS: u64 = 256u64
+/// Maximum number of blocks allowed in a Bloom filter (32 MiB bitset cap).
+pub const MAX_BLOOM_BLOCKS: u64 = 524288u64
+/// Maximum number of hash probes per key in Bloom and Counting Bloom filters.
+pub const MAX_BLOOM_HASHES: u64 = 32u64
+/// Maximum number of blocks allowed in a Counting Bloom filter (16 MiB counter cap).
+pub const MAX_COUNTING_BLOCKS: u64 = 65536u64
+/// Minimum HyperLogLog++ precision `p` (`m = 16` registers).
+pub const HLL_MIN_PRECISION: u64 = 4u64
+/// Maximum HyperLogLog++ precision `p` (`m = 16384` registers).
+pub const HLL_MAX_PRECISION: u64 = 14u64
+/// Maximum depth (rows) allowed in a Count-Min Sketch.
+pub const MAX_CMS_DEPTH: u64 = 32u64
+/// Maximum width (columns) allowed in a Count-Min Sketch.
+pub const MAX_CMS_WIDTH: u64 = 65536u64
+/// Maximum total cell count (`depth * width`) allowed in a Count-Min Sketch.
+pub const MAX_CMS_CELLS: u64 = 524288u64
+/// Minimum compression parameter delta for `QuantileSketch`.
+pub const MIN_QUANTILE_COMPRESSION: f64 = 10.0f64
+/// Maximum compression parameter delta for `QuantileSketch`.
+pub const MAX_QUANTILE_COMPRESSION: f64 = 1000.0f64
+/// Minimum signature length `k` for `MinHashSignature`.
+pub const MIN_MINHASH_K: u64 = 16u64
+/// Maximum signature length `k` for `MinHashSignature`.
+pub const MAX_MINHASH_K: u64 = 256u64
+
+priv const U64_MAX: u64 = 0xffffffffffffffffu64
+priv const U8_MAX_U8: u8 = 255u8
+priv const LN_2: f64 = 0.6931471805599453f64
+priv const LN_2_SQ: f64 = 0.4804530139182014f64
+priv const EULER_E: f64 = 2.718281828459045f64
+priv const PI_VAL: f64 = 3.141592653589793f64
+priv const TWO_POW_64: f64 = 18446744073709551616.0f64
+
+priv const SIP_V0: u64 = 0x736f6d6570736575u64
+priv const SIP_V1: u64 = 0x646f72616e646f6du64
+priv const SIP_V2: u64 = 0x6c7967656e657261u64
+priv const SIP_V3: u64 = 0x7465646279746573u64
+
+priv const BLOOM_MAGIC_0: u8 = 0x42u8
+priv const BLOOM_MAGIC_1: u8 = 0x4du8
+priv const BLOOM_MAGIC_2: u8 = 0x42u8
+priv const BLOOM_MAGIC_3: u8 = 0x4cu8
+priv const CBLOOM_MAGIC_2: u8 = 0x43u8
+priv const CBLOOM_MAGIC_3: u8 = 0x42u8
+priv const CODEC_VERSION: u8 = 1u8
+
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_LOWER_E: u8 = 101u8
+
+/// Validation, compatibility, and decoding errors returned by `bm_prob_sketch`.
+@derive(Copy, Eq, Show)
+pub enum SketchError {
+    InvalidExpectedItems,
+    InvalidFpRate,
+    InvalidPrecision,
+    InvalidDimensions,
+    InvalidErrorBounds,
+    InvalidCompression,
+    InvalidSignatureSize,
+    InvalidQuantile,
+    InvalidThreshold,
+    NonFiniteValue,
+    IncompatibleSketches,
+    EmptySketch,
+    CapacityExceeded,
+    InvalidEncoding,
+}
+
+/// Returns a stable lowercase string identifier for `err`.
+pub fn SketchError.as_str(err: SketchError) -> str {
+    match err {
+        .InvalidExpectedItems => "invalid_expected_items",
+        .InvalidFpRate => "invalid_fp_rate",
+        .InvalidPrecision => "invalid_precision",
+        .InvalidDimensions => "invalid_dimensions",
+        .InvalidErrorBounds => "invalid_error_bounds",
+        .InvalidCompression => "invalid_compression",
+        .InvalidSignatureSize => "invalid_signature_size",
+        .InvalidQuantile => "invalid_quantile",
+        .InvalidThreshold => "invalid_threshold",
+        .NonFiniteValue => "non_finite_value",
+        .IncompatibleSketches => "incompatible_sketches",
+        .EmptySketch => "empty_sketch",
+        .CapacityExceeded => "capacity_exceeded",
+        .InvalidEncoding => "invalid_encoding",
+    }
+}
+
+// ===========================================================================
+// Deterministic 64-bit Hashing (SplitMix64 + SipHash-2-4) & Bit Helpers
+// ===========================================================================
+
+/// Deterministic 64-bit SplitMix64 mixing function with full avalanche.
+pub fn splitmix64(x: u64) -> u64 {
+    let z = x.wrapping_add(0x9e3779b97f4a7c15u64)
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
+    z ^ (z >> 31u64)
+}
+
+priv fn rotl64(x: u64, b: u64) -> u64 {
+    (x << b) | (x >> (64u64 - b))
+}
+
+priv fn sip_round(
+    v0_in: u64,
+    v1_in: u64,
+    v2_in: u64,
+    v3_in: u64,
+) -> (u64, u64, u64, u64) {
+    let v0 = v0_in.wrapping_add(v1_in)
+    let v1 = rotl64(v1_in, 13u64) ^ v0
+    v0 = rotl64(v0, 32u64)
+    let v2 = v2_in.wrapping_add(v3_in)
+    let v3 = rotl64(v3_in, 16u64) ^ v2
+    v0 = v0.wrapping_add(v3)
+    v3 = rotl64(v3, 21u64) ^ v0
+    v2 = v2.wrapping_add(v1)
+    v1 = rotl64(v1, 17u64) ^ v2
+    v2 = rotl64(v2, 32u64)
+    (v0, v1, v2, v3)
+}
+
+priv fn siphash_finish(
+    v0_in: u64,
+    v1_in: u64,
+    v2_in: u64,
+    v3_in: u64,
+    last_word: u64,
+) -> u64 {
+    let v0 = v0_in
+    let v1 = v1_in
+    let v2 = v2_in
+    let v3 = v3_in ^ last_word
+    let (a0, a1, a2, a3) = sip_round(v0, v1, v2, v3)
+    let (b0, b1, b2, b3) = sip_round(a0, a1, a2, a3)
+    v0 = b0 ^ last_word
+    v1 = b1
+    v2 = b2 ^ 0xffu64
+    v3 = b3
+    let (c0, c1, c2, c3) = sip_round(v0, v1, v2, v3)
+    let (d0, d1, d2, d3) = sip_round(c0, c1, c2, c3)
+    let (e0, e1, e2, e3) = sip_round(d0, d1, d2, d3)
+    let (f0, f1, f2, f3) = sip_round(e0, e1, e2, e3)
+    f0 ^ f1 ^ f2 ^ f3
+}
+
+/// Computes a deterministic keyed SipHash-2-4 64-bit hash over byte slice `data`.
+pub fn siphash24(data: [u8], k0: u64, k1: u64) -> u64 {
+    let v0 = SIP_V0 ^ k0
+    let v1 = SIP_V1 ^ k1
+    let v2 = SIP_V2 ^ k0
+    let v3 = SIP_V3 ^ k1
+
+    let len = data.len()
+    let blocks = len / 8u64
+    for i in 0u64..blocks {
+        let base = i * 8u64
+        let m = data[base].to_u64()
+            | (data[base + 1u64].to_u64() << 8u64)
+            | (data[base + 2u64].to_u64() << 16u64)
+            | (data[base + 3u64].to_u64() << 24u64)
+            | (data[base + 4u64].to_u64() << 32u64)
+            | (data[base + 5u64].to_u64() << 40u64)
+            | (data[base + 6u64].to_u64() << 48u64)
+            | (data[base + 7u64].to_u64() << 56u64)
+        v3 = v3 ^ m
+        let (a0, a1, a2, a3) = sip_round(v0, v1, v2, v3)
+        let (b0, b1, b2, b3) = sip_round(a0, a1, a2, a3)
+        v0 = b0 ^ m
+        v1 = b1
+        v2 = b2
+        v3 = b3
+    }
+
+    let rem = len & 7u64
+    let tail_base = blocks * 8u64
+    let b = (len & 0xffu64) << 56u64
+    for r in 0u64..rem {
+        b = b | (data[tail_base + r].to_u64() << (r * 8u64))
+    }
+    siphash_finish(v0, v1, v2, v3, b)
+}
+
+/// Computes a deterministic keyed SipHash-2-4 64-bit hash directly over UTF-8 bytes of `s`.
+pub fn siphash24_str(s: str, k0: u64, k1: u64) -> u64 {
+    let v0 = SIP_V0 ^ k0
+    let v1 = SIP_V1 ^ k1
+    let v2 = SIP_V2 ^ k0
+    let v3 = SIP_V3 ^ k1
+
+    let len = s.len()
+    let blocks = len / 8u64
+    for i in 0u64..blocks {
+        let base = i * 8u64
+        let m = s.byte(base).to_u64()
+            | (s.byte(base + 1u64).to_u64() << 8u64)
+            | (s.byte(base + 2u64).to_u64() << 16u64)
+            | (s.byte(base + 3u64).to_u64() << 24u64)
+            | (s.byte(base + 4u64).to_u64() << 32u64)
+            | (s.byte(base + 5u64).to_u64() << 40u64)
+            | (s.byte(base + 6u64).to_u64() << 48u64)
+            | (s.byte(base + 7u64).to_u64() << 56u64)
+        v3 = v3 ^ m
+        let (a0, a1, a2, a3) = sip_round(v0, v1, v2, v3)
+        let (b0, b1, b2, b3) = sip_round(a0, a1, a2, a3)
+        v0 = b0 ^ m
+        v1 = b1
+        v2 = b2
+        v3 = b3
+    }
+
+    let rem = len & 7u64
+    let tail_base = blocks * 8u64
+    let b = (len & 0xffu64) << 56u64
+    for r in 0u64..rem {
+        b = b | (s.byte(tail_base + r).to_u64() << (r * 8u64))
+    }
+    siphash_finish(v0, v1, v2, v3, b)
+}
+
+/// Computes a deterministic 64-bit SipHash-2-4 digest of `data` keyed by `seed`.
+pub fn hash_bytes(data: [u8], seed: u64) -> u64 {
+    let k0 = splitmix64(seed)
+    let k1 = splitmix64(seed ^ 0xa0761d6478bd642fu64)
+    siphash24(data, k0, k1)
+}
+
+/// Computes a deterministic 64-bit SipHash-2-4 digest of `s` keyed by `seed`.
+pub fn hash_str(s: str, seed: u64) -> u64 {
+    let k0 = splitmix64(seed)
+    let k1 = splitmix64(seed ^ 0xa0761d6478bd642fu64)
+    siphash24_str(s, k0, k1)
+}
+
+/// Computes a deterministic 64-bit SplitMix64 digest of `val` keyed by `seed`.
+pub fn hash_u64(val: u64, seed: u64) -> u64 {
+    let s = splitmix64(seed)
+    splitmix64(val ^ s)
+}
+
+priv fn hash_pair_bytes(data: [u8], seed: u64) -> (u64, u64) {
+    let k0 = splitmix64(seed)
+    let k1 = splitmix64(seed ^ 0xa0761d6478bd642fu64)
+    let h1 = siphash24(data, k0, k1)
+    let h2 = siphash24(data, k1 ^ 0xe7037ed1a0b428dbu64, k0 ^ 0x8ebc6af09c88c6e3u64)
+    (h1, h2)
+}
+
+priv fn hash_pair_str(s: str, seed: u64) -> (u64, u64) {
+    let k0 = splitmix64(seed)
+    let k1 = splitmix64(seed ^ 0xa0761d6478bd642fu64)
+    let h1 = siphash24_str(s, k0, k1)
+    let h2 = siphash24_str(s, k1 ^ 0xe7037ed1a0b428dbu64, k0 ^ 0x8ebc6af09c88c6e3u64)
+    (h1, h2)
+}
+
+priv fn hash_pair_u64(val: u64, seed: u64) -> (u64, u64) {
+    let k0 = splitmix64(seed)
+    let k1 = splitmix64(seed ^ 0xa0761d6478bd642fu64)
+    let h1 = splitmix64(val ^ k0)
+    let h2 = splitmix64(val.wrapping_add(k1) ^ 0x517cc1b727220a95u64)
+    (h1, h2)
+}
+
+priv fn popcount_u64(x: u64) -> u64 {
+    let v = x - ((x >> 1u64) & 0x5555555555555555u64)
+    v = (v & 0x3333333333333333u64) + ((v >> 2u64) & 0x3333333333333333u64)
+    v = (v + (v >> 4u64)) & 0x0f0f0f0f0f0f0f0fu64
+    v.wrapping_mul(0x0101010101010101u64) >> 56u64
+}
+
+priv fn leading_zeros_u64(x: u64) -> u64 {
+    if x == 0u64 {
+        return 64u64
+    }
+    let v = x
+    let n = 0u64
+    if (v & 0xffffffff00000000u64) == 0u64 {
+        n += 32u64
+        v = v << 32u64
+    }
+    if (v & 0xffff000000000000u64) == 0u64 {
+        n += 16u64
+        v = v << 16u64
+    }
+    if (v & 0xff00000000000000u64) == 0u64 {
+        n += 8u64
+        v = v << 8u64
+    }
+    if (v & 0xf000000000000000u64) == 0u64 {
+        n += 4u64
+        v = v << 4u64
+    }
+    if (v & 0xc000000000000000u64) == 0u64 {
+        n += 2u64
+        v = v << 2u64
+    }
+    if (v & 0x8000000000000000u64) == 0u64 {
+        n += 1u64
+    }
+    n
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b {
+        U64_MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn saturating_add_u8(a: u8, b: u8) -> u8 {
+    let sum = a.to_u64() + b.to_u64()
+    if sum >= 255u64 {
+        U8_MAX_U8
+    } else {
+        sum.to_u8()
+    }
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, val: u64) {
+    out.push((val & 0xffu64).to_u8())
+    out.push(((val >> 8u64) & 0xffu64).to_u8())
+    out.push(((val >> 16u64) & 0xffu64).to_u8())
+    out.push(((val >> 24u64) & 0xffu64).to_u8())
+    out.push(((val >> 32u64) & 0xffu64).to_u8())
+    out.push(((val >> 40u64) & 0xffu64).to_u8())
+    out.push(((val >> 48u64) & 0xffu64).to_u8())
+    out.push(((val >> 56u64) & 0xffu64).to_u8())
+}
+
+priv fn read_u64_le(bytes: [u8], off: u64) -> u64 {
+    bytes[off].to_u64()
+        | (bytes[off + 1u64].to_u64() << 8u64)
+        | (bytes[off + 2u64].to_u64() << 16u64)
+        | (bytes[off + 3u64].to_u64() << 24u64)
+        | (bytes[off + 4u64].to_u64() << 32u64)
+        | (bytes[off + 5u64].to_u64() << 40u64)
+        | (bytes[off + 6u64].to_u64() << 48u64)
+        | (bytes[off + 7u64].to_u64() << 56u64)
+}
+
+priv fn zero_u64_vec(count: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _i in 0u64..count {
+        out.push(0u64)
+    }
+    out
+}
+
+priv fn zero_u8_vec(count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _i in 0u64..count {
+        out.push(0u8)
+    }
+    out
+}
+
+// ===========================================================================
+// 1. Blocked Bloom Filter & Counting Bloom Filter
+// ===========================================================================
+
+/// Cache-line blocked Bloom filter (512-bit blocks, block-local double hashing).
+pub struct BloomFilter {
+    pub num_blocks: u64,
+    pub num_bits: u64,
+    pub num_hashes: u64,
+    pub seed: u64,
+    pub items_inserted: u64,
+    words: Vec<u64>,
+}
+
+priv fn optimal_bloom_sizing(
+    expected_items: u64,
+    fp_rate: f64,
+    block_slots: u64,
+    max_blocks: u64,
+) -> Result<(u64, u64), SketchError> {
+    if expected_items == 0u64 {
+        return .Err(.InvalidExpectedItems)
+    }
+    if !std.f64.is_finite(fp_rate) || fp_rate <= 0.0f64 || fp_rate >= 1.0f64 {
+        return .Err(.InvalidFpRate)
+    }
+    let n_f = expected_items.to_f64()
+    // 5% headroom compensates for Poisson block-load variance in cache-line blocked filters.
+    let m_f = std.f64.ceil(-1.05f64 * n_f * std.f64.ln(fp_rate) / LN_2_SQ)
+    if !std.f64.is_finite(m_f) || m_f <= 0.0f64 {
+        return .Err(.CapacityExceeded)
+    }
+    let max_slots_f = (max_blocks * block_slots).to_f64()
+    if m_f > max_slots_f {
+        return .Err(.CapacityExceeded)
+    }
+    let m_raw = m_f.to_u64()
+    let blocks_raw = (m_raw + block_slots - 1u64) / block_slots
+    let num_blocks = if blocks_raw == 0u64 { 1u64 } else { blocks_raw }
+    if num_blocks > max_blocks {
+        return .Err(.CapacityExceeded)
+    }
+    let total_slots = num_blocks * block_slots
+    let k_f = std.f64.round((total_slots.to_f64() / n_f) * LN_2)
+    let k_raw = if k_f < 1.0f64 {
+        1u64
+    } else if k_f > MAX_BLOOM_HASHES.to_f64() {
+        MAX_BLOOM_HASHES
+    } else {
+        k_f.to_u64()
+    }
+    .Ok((num_blocks, k_raw))
+}
+
+/// Constructs an optimally sized cache-line blocked `BloomFilter` for `(expected_items, fp_rate)`.
+pub fn BloomFilter.new(
+    expected_items: u64,
+    fp_rate: f64,
+    seed: u64,
+) -> Result<BloomFilter, SketchError> {
+    let (num_blocks, num_hashes) = match optimal_bloom_sizing(
+        expected_items,
+        fp_rate,
+        BLOOM_BLOCK_BITS,
+        MAX_BLOOM_BLOCKS,
+    ) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(BloomFilter {
+        num_blocks: num_blocks,
+        num_bits: num_blocks * BLOOM_BLOCK_BITS,
+        num_hashes: num_hashes,
+        seed: seed,
+        items_inserted: 0u64,
+        words: zero_u64_vec(num_blocks * BLOOM_BLOCK_WORDS),
+    })
+}
+
+/// Constructs a blocked `BloomFilter` with explicit `(num_blocks, num_hashes, seed)`.
+pub fn BloomFilter.with_params(
+    num_blocks: u64,
+    num_hashes: u64,
+    seed: u64,
+) -> Result<BloomFilter, SketchError> {
+    if num_blocks == 0u64 || num_blocks > MAX_BLOOM_BLOCKS {
+        return .Err(.InvalidDimensions)
+    }
+    if num_hashes == 0u64 || num_hashes > MAX_BLOOM_HASHES {
+        return .Err(.InvalidDimensions)
+    }
+    .Ok(BloomFilter {
+        num_blocks: num_blocks,
+        num_bits: num_blocks * BLOOM_BLOCK_BITS,
+        num_hashes: num_hashes,
+        seed: seed,
+        items_inserted: 0u64,
+        words: zero_u64_vec(num_blocks * BLOOM_BLOCK_WORDS),
+    })
+}
+
+priv fn bloom_insert_pair(mut bf: BloomFilter, h1: u64, h2: u64) {
+    let block_idx = h1 % bf.num_blocks
+    let word_base = block_idx * BLOOM_BLOCK_WORDS
+    let base = h2 & 511u64
+    let step = ((h2 >> 16u64) | 1u64) & 511u64
+    for i in 0u64..bf.num_hashes {
+        let bit = (base + i * step) & 511u64
+        let w = word_base + (bit >> 6u64)
+        let mask = 1u64 << (bit & 63u64)
+        bf.words[w] = bf.words[w] | mask
+    }
+    bf.items_inserted = saturating_add_u64(bf.items_inserted, 1u64)
+}
+
+priv fn bloom_contains_pair(bf: BloomFilter, h1: u64, h2: u64) -> bool {
+    let block_idx = h1 % bf.num_blocks
+    let word_base = block_idx * BLOOM_BLOCK_WORDS
+    let base = h2 & 511u64
+    let step = ((h2 >> 16u64) | 1u64) & 511u64
+    for i in 0u64..bf.num_hashes {
+        let bit = (base + i * step) & 511u64
+        let w = word_base + (bit >> 6u64)
+        let mask = 1u64 << (bit & 63u64)
+        if (bf.words[w] & mask) == 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// Inserts a byte slice into `bf`.
+pub fn BloomFilter.insert_bytes(mut bf: BloomFilter, key: [u8]) {
+    let (h1, h2) = hash_pair_bytes(key, bf.seed)
+    bloom_insert_pair(mut bf, h1, h2)
+}
+
+/// Inserts a string key into `bf`.
+pub fn BloomFilter.insert_str(mut bf: BloomFilter, key: str) {
+    let (h1, h2) = hash_pair_str(key, bf.seed)
+    bloom_insert_pair(mut bf, h1, h2)
+}
+
+/// Inserts a `u64` key into `bf`.
+pub fn BloomFilter.insert_u64(mut bf: BloomFilter, key: u64) {
+    let (h1, h2) = hash_pair_u64(key, bf.seed)
+    bloom_insert_pair(mut bf, h1, h2)
+}
+
+/// Tests whether `key` may be present in `bf` (zero false negatives guaranteed).
+pub fn BloomFilter.contains_bytes(bf: BloomFilter, key: [u8]) -> bool {
+    let (h1, h2) = hash_pair_bytes(key, bf.seed)
+    bloom_contains_pair(bf, h1, h2)
+}
+
+/// Tests whether string `key` may be present in `bf` (zero false negatives guaranteed).
+pub fn BloomFilter.contains_str(bf: BloomFilter, key: str) -> bool {
+    let (h1, h2) = hash_pair_str(key, bf.seed)
+    bloom_contains_pair(bf, h1, h2)
+}
+
+/// Tests whether `u64` `key` may be present in `bf` (zero false negatives guaranteed).
+pub fn BloomFilter.contains_u64(bf: BloomFilter, key: u64) -> bool {
+    let (h1, h2) = hash_pair_u64(key, bf.seed)
+    bloom_contains_pair(bf, h1, h2)
+}
+
+/// Merges two compatible Bloom filters via bitwise OR (lossless set union).
+pub fn BloomFilter.merge_or(a: BloomFilter, b: BloomFilter) -> Result<BloomFilter, SketchError> {
+    if a.num_blocks != b.num_blocks || a.num_hashes != b.num_hashes || a.seed != b.seed {
+        return .Err(.IncompatibleSketches)
+    }
+    let n_words = a.words.len()
+    let words: Vec<u64> = []
+    for i in 0u64..n_words {
+        words.push(a.words[i] | b.words[i])
+    }
+    .Ok(BloomFilter {
+        num_blocks: a.num_blocks,
+        num_bits: a.num_bits,
+        num_hashes: a.num_hashes,
+        seed: a.seed,
+        items_inserted: saturating_add_u64(a.items_inserted, b.items_inserted),
+        words: words,
+    })
+}
+
+/// Returns the total count of set bits across all blocks in `bf`.
+pub fn BloomFilter.bits_set(bf: BloomFilter) -> u64 {
+    let total = 0u64
+    for i in 0u64..bf.words.len() {
+        total += popcount_u64(bf.words[i])
+    }
+    total
+}
+
+/// Returns the fraction of bits set in `bf` in `[0.0, 1.0]`.
+pub fn BloomFilter.fill_ratio(bf: BloomFilter) -> f64 {
+    if bf.num_bits == 0u64 {
+        return 0.0f64
+    }
+    bf.bits_set().to_f64() / bf.num_bits.to_f64()
+}
+
+/// Estimates the current false positive probability of `bf` from its empirical fill ratio.
+pub fn BloomFilter.estimated_fp_rate(bf: BloomFilter) -> f64 {
+    let fill = bf.fill_ratio()
+    if fill <= 0.0f64 {
+        return 0.0f64
+    }
+    std.f64.pow(fill, bf.num_hashes.to_f64())
+}
+
+/// Encodes `bf` into a deterministic little-endian binary wire format.
+pub fn BloomFilter.encode(bf: BloomFilter) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(BLOOM_MAGIC_0)
+    out.push(BLOOM_MAGIC_1)
+    out.push(BLOOM_MAGIC_2)
+    out.push(BLOOM_MAGIC_3)
+    out.push(CODEC_VERSION)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    push_u64_le(mut out, bf.num_blocks)
+    push_u64_le(mut out, bf.num_hashes)
+    push_u64_le(mut out, bf.seed)
+    push_u64_le(mut out, bf.items_inserted)
+    for i in 0u64..bf.words.len() {
+        push_u64_le(mut out, bf.words[i])
+    }
+    out
+}
+
+/// Decodes a `BloomFilter` from its binary wire format, failing closed on corruption.
+pub fn BloomFilter.decode(bytes: [u8]) -> Result<BloomFilter, SketchError> {
+    if bytes.len() < 40u64 {
+        return .Err(.InvalidEncoding)
+    }
+    if bytes[0u64] != BLOOM_MAGIC_0
+        || bytes[1u64] != BLOOM_MAGIC_1
+        || bytes[2u64] != BLOOM_MAGIC_2
+        || bytes[3u64] != BLOOM_MAGIC_3
+        || bytes[4u64] != CODEC_VERSION
+    {
+        return .Err(.InvalidEncoding)
+    }
+    let num_blocks = read_u64_le(bytes, 8u64)
+    let num_hashes = read_u64_le(bytes, 16u64)
+    let seed = read_u64_le(bytes, 24u64)
+    let items_inserted = read_u64_le(bytes, 32u64)
+    if num_blocks == 0u64 || num_blocks > MAX_BLOOM_BLOCKS {
+        return .Err(.InvalidEncoding)
+    }
+    if num_hashes == 0u64 || num_hashes > MAX_BLOOM_HASHES {
+        return .Err(.InvalidEncoding)
+    }
+    let expected_words = num_blocks * BLOOM_BLOCK_WORDS
+    let expected_len = 40u64 + expected_words * 8u64
+    if bytes.len() != expected_len {
+        return .Err(.InvalidEncoding)
+    }
+    let words: Vec<u64> = []
+    for i in 0u64..expected_words {
+        words.push(read_u64_le(bytes, 40u64 + i * 8u64))
+    }
+    .Ok(BloomFilter {
+        num_blocks: num_blocks,
+        num_bits: num_blocks * BLOOM_BLOCK_BITS,
+        num_hashes: num_hashes,
+        seed: seed,
+        items_inserted: items_inserted,
+        words: words,
+    })
+}
+
+/// Counting Bloom filter with sticky saturating 8-bit counters and block-local double hashing.
+pub struct CountingBloom {
+    pub num_blocks: u64,
+    pub num_slots: u64,
+    pub num_hashes: u64,
+    pub seed: u64,
+    pub items_inserted: u64,
+    pub items_removed: u64,
+    counters: Vec<u8>,
+}
+
+/// Constructs an optimally sized blocked `CountingBloom` filter for `(expected_items, fp_rate)`.
+pub fn CountingBloom.new(
+    expected_items: u64,
+    fp_rate: f64,
+    seed: u64,
+) -> Result<CountingBloom, SketchError> {
+    let (num_blocks, num_hashes) = match optimal_bloom_sizing(
+        expected_items,
+        fp_rate,
+        COUNTING_BLOCK_SLOTS,
+        MAX_COUNTING_BLOCKS,
+    ) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(CountingBloom {
+        num_blocks: num_blocks,
+        num_slots: num_blocks * COUNTING_BLOCK_SLOTS,
+        num_hashes: num_hashes,
+        seed: seed,
+        items_inserted: 0u64,
+        items_removed: 0u64,
+        counters: zero_u8_vec(num_blocks * COUNTING_BLOCK_SLOTS),
+    })
+}
+
+priv fn cbloom_insert_pair(mut cb: CountingBloom, h1: u64, h2: u64) {
+    let block_idx = h1 % cb.num_blocks
+    let slot_base = block_idx * COUNTING_BLOCK_SLOTS
+    let base = h2 & 255u64
+    let step = ((h2 >> 16u64) | 1u64) & 255u64
+    for i in 0u64..cb.num_hashes {
+        let idx = slot_base + ((base + i * step) & 255u64)
+        let cur = cb.counters[idx]
+        if cur < U8_MAX_U8 {
+            cb.counters[idx] = cur + 1u8
+        }
+    }
+    cb.items_inserted = saturating_add_u64(cb.items_inserted, 1u64)
+}
+
+priv fn cbloom_contains_pair(cb: CountingBloom, h1: u64, h2: u64) -> bool {
+    let block_idx = h1 % cb.num_blocks
+    let slot_base = block_idx * COUNTING_BLOCK_SLOTS
+    let base = h2 & 255u64
+    let step = ((h2 >> 16u64) | 1u64) & 255u64
+    for i in 0u64..cb.num_hashes {
+        let idx = slot_base + ((base + i * step) & 255u64)
+        if cb.counters[idx] == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cbloom_remove_pair(mut cb: CountingBloom, h1: u64, h2: u64) -> bool {
+    if !cbloom_contains_pair(cb, h1, h2) {
+        return false
+    }
+    let block_idx = h1 % cb.num_blocks
+    let slot_base = block_idx * COUNTING_BLOCK_SLOTS
+    let base = h2 & 255u64
+    let step = ((h2 >> 16u64) | 1u64) & 255u64
+    for i in 0u64..cb.num_hashes {
+        let idx = slot_base + ((base + i * step) & 255u64)
+        let cur = cb.counters[idx]
+        // Saturated counters (255) remain sticky to guarantee zero false negatives.
+        if cur > 0u8 && cur < U8_MAX_U8 {
+            cb.counters[idx] = cur - 1u8
+        }
+    }
+    cb.items_removed = saturating_add_u64(cb.items_removed, 1u64)
+    true
+}
+
+/// Inserts a byte slice into `cb` (saturating at 255 per counter).
+pub fn CountingBloom.insert_bytes(mut cb: CountingBloom, key: [u8]) {
+    let (h1, h2) = hash_pair_bytes(key, cb.seed)
+    cbloom_insert_pair(mut cb, h1, h2)
+}
+
+/// Inserts a string key into `cb`.
+pub fn CountingBloom.insert_str(mut cb: CountingBloom, key: str) {
+    let (h1, h2) = hash_pair_str(key, cb.seed)
+    cbloom_insert_pair(mut cb, h1, h2)
+}
+
+/// Inserts a `u64` key into `cb`.
+pub fn CountingBloom.insert_u64(mut cb: CountingBloom, key: u64) {
+    let (h1, h2) = hash_pair_u64(key, cb.seed)
+    cbloom_insert_pair(mut cb, h1, h2)
+}
+
+/// Tests whether byte slice `key` may be present in `cb`.
+pub fn CountingBloom.contains_bytes(cb: CountingBloom, key: [u8]) -> bool {
+    let (h1, h2) = hash_pair_bytes(key, cb.seed)
+    cbloom_contains_pair(cb, h1, h2)
+}
+
+/// Tests whether string `key` may be present in `cb`.
+pub fn CountingBloom.contains_str(cb: CountingBloom, key: str) -> bool {
+    let (h1, h2) = hash_pair_str(key, cb.seed)
+    cbloom_contains_pair(cb, h1, h2)
+}
+
+/// Tests whether `u64` `key` may be present in `cb`.
+pub fn CountingBloom.contains_u64(cb: CountingBloom, key: u64) -> bool {
+    let (h1, h2) = hash_pair_u64(key, cb.seed)
+    cbloom_contains_pair(cb, h1, h2)
+}
+
+/// Removes one occurrence of byte slice `key` from `cb` if present; returns `true` if decremented.
+pub fn CountingBloom.remove_bytes(mut cb: CountingBloom, key: [u8]) -> bool {
+    let (h1, h2) = hash_pair_bytes(key, cb.seed)
+    cbloom_remove_pair(mut cb, h1, h2)
+}
+
+/// Removes one occurrence of string `key` from `cb` if present; returns `true` if decremented.
+pub fn CountingBloom.remove_str(mut cb: CountingBloom, key: str) -> bool {
+    let (h1, h2) = hash_pair_str(key, cb.seed)
+    cbloom_remove_pair(mut cb, h1, h2)
+}
+
+/// Removes one occurrence of `u64` `key` from `cb` if present; returns `true` if decremented.
+pub fn CountingBloom.remove_u64(mut cb: CountingBloom, key: u64) -> bool {
+    let (h1, h2) = hash_pair_u64(key, cb.seed)
+    cbloom_remove_pair(mut cb, h1, h2)
+}
+
+/// Merges two compatible Counting Bloom filters via elementwise maximum (set union).
+pub fn CountingBloom.merge_or(
+    a: CountingBloom,
+    b: CountingBloom,
+) -> Result<CountingBloom, SketchError> {
+    if a.num_blocks != b.num_blocks || a.num_hashes != b.num_hashes || a.seed != b.seed {
+        return .Err(.IncompatibleSketches)
+    }
+    let counters: Vec<u8> = []
+    for i in 0u64..a.counters.len() {
+        let ca = a.counters[i]
+        let cb_v = b.counters[i]
+        counters.push(if ca >= cb_v { ca } else { cb_v })
+    }
+    .Ok(CountingBloom {
+        num_blocks: a.num_blocks,
+        num_slots: a.num_slots,
+        num_hashes: a.num_hashes,
+        seed: a.seed,
+        items_inserted: saturating_add_u64(a.items_inserted, b.items_inserted),
+        items_removed: saturating_add_u64(a.items_removed, b.items_removed),
+        counters: counters,
+    })
+}
+
+/// Merges two compatible Counting Bloom filters via saturating elementwise addition (multiset union).
+pub fn CountingBloom.merge_add(
+    a: CountingBloom,
+    b: CountingBloom,
+) -> Result<CountingBloom, SketchError> {
+    if a.num_blocks != b.num_blocks || a.num_hashes != b.num_hashes || a.seed != b.seed {
+        return .Err(.IncompatibleSketches)
+    }
+    let counters: Vec<u8> = []
+    for i in 0u64..a.counters.len() {
+        counters.push(saturating_add_u8(a.counters[i], b.counters[i]))
+    }
+    .Ok(CountingBloom {
+        num_blocks: a.num_blocks,
+        num_slots: a.num_slots,
+        num_hashes: a.num_hashes,
+        seed: a.seed,
+        items_inserted: saturating_add_u64(a.items_inserted, b.items_inserted),
+        items_removed: saturating_add_u64(a.items_removed, b.items_removed),
+        counters: counters,
+    })
+}
+
+/// Returns the number of non-zero counter slots in `cb`.
+pub fn CountingBloom.nonzero_slots(cb: CountingBloom) -> u64 {
+    let cnt = 0u64
+    for i in 0u64..cb.counters.len() {
+        if cb.counters[i] > 0u8 {
+            cnt += 1u64
+        }
+    }
+    cnt
+}
+
+/// Returns the fraction of non-zero counter slots in `cb`.
+pub fn CountingBloom.fill_ratio(cb: CountingBloom) -> f64 {
+    if cb.num_slots == 0u64 {
+        return 0.0f64
+    }
+    cb.nonzero_slots().to_f64() / cb.num_slots.to_f64()
+}
+
+/// Estimates the current false positive probability of `cb` from its empirical fill ratio.
+pub fn CountingBloom.estimated_fp_rate(cb: CountingBloom) -> f64 {
+    let fill = cb.fill_ratio()
+    if fill <= 0.0f64 {
+        return 0.0f64
+    }
+    std.f64.pow(fill, cb.num_hashes.to_f64())
+}
+
+/// Encodes `cb` into a deterministic little-endian binary wire format.
+pub fn CountingBloom.encode(cb: CountingBloom) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(BLOOM_MAGIC_0)
+    out.push(BLOOM_MAGIC_1)
+    out.push(CBLOOM_MAGIC_2)
+    out.push(CBLOOM_MAGIC_3)
+    out.push(CODEC_VERSION)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    push_u64_le(mut out, cb.num_blocks)
+    push_u64_le(mut out, cb.num_hashes)
+    push_u64_le(mut out, cb.seed)
+    push_u64_le(mut out, cb.items_inserted)
+    push_u64_le(mut out, cb.items_removed)
+    for i in 0u64..cb.counters.len() {
+        out.push(cb.counters[i])
+    }
+    out
+}
+
+/// Decodes a `CountingBloom` from its binary wire format, failing closed on corruption.
+pub fn CountingBloom.decode(bytes: [u8]) -> Result<CountingBloom, SketchError> {
+    if bytes.len() < 48u64 {
+        return .Err(.InvalidEncoding)
+    }
+    if bytes[0u64] != BLOOM_MAGIC_0
+        || bytes[1u64] != BLOOM_MAGIC_1
+        || bytes[2u64] != CBLOOM_MAGIC_2
+        || bytes[3u64] != CBLOOM_MAGIC_3
+        || bytes[4u64] != CODEC_VERSION
+    {
+        return .Err(.InvalidEncoding)
+    }
+    let num_blocks = read_u64_le(bytes, 8u64)
+    let num_hashes = read_u64_le(bytes, 16u64)
+    let seed = read_u64_le(bytes, 24u64)
+    let items_inserted = read_u64_le(bytes, 32u64)
+    let items_removed = read_u64_le(bytes, 40u64)
+    if num_blocks == 0u64 || num_blocks > MAX_COUNTING_BLOCKS {
+        return .Err(.InvalidEncoding)
+    }
+    if num_hashes == 0u64 || num_hashes > MAX_BLOOM_HASHES {
+        return .Err(.InvalidEncoding)
+    }
+    let num_slots = num_blocks * COUNTING_BLOCK_SLOTS
+    if bytes.len() != 48u64 + num_slots {
+        return .Err(.InvalidEncoding)
+    }
+    let counters: Vec<u8> = []
+    for i in 0u64..num_slots {
+        counters.push(bytes[48u64 + i])
+    }
+    .Ok(CountingBloom {
+        num_blocks: num_blocks,
+        num_slots: num_slots,
+        num_hashes: num_hashes,
+        seed: seed,
+        items_inserted: items_inserted,
+        items_removed: items_removed,
+        counters: counters,
+    })
+}
+
+// ===========================================================================
+// 2. HyperLogLog++ Cardinality Estimator
+// ===========================================================================
+
+/// HyperLogLog++ distinct-cardinality sketch with `m = 2^p` (`p in 4..=14`) 6-bit-safe registers.
+pub struct HyperLogLog {
+    pub precision: u64,
+    pub num_registers: u64,
+    pub seed: u64,
+    pub observations: u64,
+    registers: Vec<u8>,
+}
+
+/// Constructs an empty `HyperLogLog` with precision `p in 4..=14` (`m = 2^p` registers).
+pub fn HyperLogLog.new(precision: u64, seed: u64) -> Result<HyperLogLog, SketchError> {
+    if precision < HLL_MIN_PRECISION || precision > HLL_MAX_PRECISION {
+        return .Err(.InvalidPrecision)
+    }
+    let m = 1u64 << precision
+    .Ok(HyperLogLog {
+        precision: precision,
+        num_registers: m,
+        seed: seed,
+        observations: 0u64,
+        registers: zero_u8_vec(m),
+    })
+}
+
+priv fn hll_add_hash(mut hll: HyperLogLog, h: u64) {
+    let shift = 64u64 - hll.precision
+    let idx = h >> shift
+    let w = h << hll.precision
+    let max_rho = shift + 1u64
+    let rho_raw = if w == 0u64 {
+        max_rho
+    } else {
+        let lz = leading_zeros_u64(w) + 1u64
+        if lz > max_rho { max_rho } else { lz }
+    }
+    let rho = rho_raw.to_u8()
+    if rho > hll.registers[idx] {
+        hll.registers[idx] = rho
+    }
+    hll.observations = saturating_add_u64(hll.observations, 1u64)
+}
+
+/// Observes byte slice `key` in `hll`.
+pub fn HyperLogLog.add_bytes(mut hll: HyperLogLog, key: [u8]) {
+    let h = hash_bytes(key, hll.seed)
+    hll_add_hash(mut hll, h)
+}
+
+/// Observes string `key` in `hll`.
+pub fn HyperLogLog.add_str(mut hll: HyperLogLog, key: str) {
+    let h = hash_str(key, hll.seed)
+    hll_add_hash(mut hll, h)
+}
+
+/// Observes `u64` `key` in `hll`.
+pub fn HyperLogLog.add_u64(mut hll: HyperLogLog, key: u64) {
+    let h = hash_u64(key, hll.seed)
+    hll_add_hash(mut hll, h)
+}
+
+priv fn hll_alpha(m: u64) -> f64 {
+    if m == 16u64 {
+        0.673f64
+    } else if m == 32u64 {
+        0.697f64
+    } else if m == 64u64 {
+        0.709f64
+    } else {
+        0.7213f64 / (1.0f64 + 1.079f64 / m.to_f64())
+    }
+}
+
+priv fn inv_pow2_u8(r: u8) -> f64 {
+    let ru = r.to_u64()
+    if ru < 64u64 {
+        1.0f64 / (1u64 << ru).to_f64()
+    } else {
+        std.f64.pow(2.0f64, -(ru.to_f64()))
+    }
+}
+
+/// Estimates distinct cardinality using harmonic mean with small-range Linear Counting
+/// and 64-bit large-range correction.
+pub fn HyperLogLog.estimate_cardinality(hll: HyperLogLog) -> f64 {
+    let m = hll.num_registers
+    let m_f = m.to_f64()
+    let sum = 0.0f64
+    let zeros = 0u64
+    for i in 0u64..m {
+        let r = hll.registers[i]
+        if r == 0u8 {
+            zeros += 1u64
+        }
+        sum += inv_pow2_u8(r)
+    }
+    if zeros == m {
+        return 0.0f64
+    }
+    let alpha = hll_alpha(m)
+    let raw_est = alpha * m_f * m_f / sum
+
+    // Small-range Linear Counting correction when registers are still sparse.
+    if raw_est <= 2.5f64 * m_f && zeros > 0u64 {
+        return m_f * std.f64.ln(m_f / zeros.to_f64())
+    }
+
+    // 64-bit large-range hash-collision correction.
+    let large_threshold = TWO_POW_64 / 30.0f64
+    if raw_est > large_threshold {
+        if raw_est >= TWO_POW_64 {
+            return TWO_POW_64
+        }
+        return -TWO_POW_64 * std.f64.ln(1.0f64 - raw_est / TWO_POW_64)
+    }
+    raw_est
+}
+
+/// Losslessly merges two compatible `HyperLogLog` sketches via elementwise register maximum.
+/// The merged register vector is guaranteed identical to observing `A U B` in one sketch.
+pub fn HyperLogLog.merge(a: HyperLogLog, b: HyperLogLog) -> Result<HyperLogLog, SketchError> {
+    if a.precision != b.precision || a.seed != b.seed {
+        return .Err(.IncompatibleSketches)
+    }
+    let m = a.num_registers
+    let regs: Vec<u8> = []
+    for i in 0u64..m {
+        let ra = a.registers[i]
+        let rb = b.registers[i]
+        regs.push(if ra >= rb { ra } else { rb })
+    }
+    .Ok(HyperLogLog {
+        precision: a.precision,
+        num_registers: m,
+        seed: a.seed,
+        observations: saturating_add_u64(a.observations, b.observations),
+        registers: regs,
+    })
+}
+
+/// Returns the number of non-zero registers in `hll`.
+pub fn HyperLogLog.nonzero_registers(hll: HyperLogLog) -> u64 {
+    let cnt = 0u64
+    for i in 0u64..hll.num_registers {
+        if hll.registers[i] > 0u8 {
+            cnt += 1u64
+        }
+    }
+    cnt
+}
+
+/// Returns the fraction of non-zero registers in `hll`.
+pub fn HyperLogLog.fill_ratio(hll: HyperLogLog) -> f64 {
+    hll.nonzero_registers().to_f64() / hll.num_registers.to_f64()
+}
+
+/// Returns the theoretical relative standard error `1.04 / sqrt(m)` for `hll`.
+pub fn HyperLogLog.relative_std_error(hll: HyperLogLog) -> f64 {
+    1.04f64 / std.f64.sqrt(hll.num_registers.to_f64())
+}
+
+/// Returns `true` iff `a` and `b` have identical precision, seed, and register bytes.
+pub fn HyperLogLog.registers_equal(a: HyperLogLog, b: HyperLogLog) -> bool {
+    if a.precision != b.precision || a.seed != b.seed || a.num_registers != b.num_registers {
+        return false
+    }
+    for i in 0u64..a.num_registers {
+        if a.registers[i] != b.registers[i] {
+            return false
+        }
+    }
+    true
+}
+
+// ===========================================================================
+// 3. Count-Min Sketch (Standard + Conservative Update + Heavy Hitters)
+// ===========================================================================
+
+/// Heavy-hitter report entry for string keys returned by `CountMinSketch`.
+pub struct HeavyHitter {
+    pub key: str,
+    pub estimated_count: u64,
+    pub frequency: f64,
+}
+
+/// Heavy-hitter report entry for `u64` keys returned by `CountMinSketch`.
+@derive(Copy)
+pub struct HeavyHitterU64 {
+    pub key: u64,
+    pub estimated_count: u64,
+    pub frequency: f64,
+}
+
+/// Count-Min Sketch (`depth x width`) supporting standard and Conservative Update insertions.
+pub struct CountMinSketch {
+    pub depth: u64,
+    pub width: u64,
+    pub seed: u64,
+    pub total_count: u64,
+    counters: Vec<u64>,
+}
+
+/// Constructs a `CountMinSketch` with explicit `(depth, width, seed)` dimensions.
+pub fn CountMinSketch.new(
+    depth: u64,
+    width: u64,
+    seed: u64,
+) -> Result<CountMinSketch, SketchError> {
+    if depth == 0u64 || depth > MAX_CMS_DEPTH || width == 0u64 || width > MAX_CMS_WIDTH {
+        return .Err(.InvalidDimensions)
+    }
+    let cells = depth * width
+    if cells > MAX_CMS_CELLS {
+        return .Err(.CapacityExceeded)
+    }
+    .Ok(CountMinSketch {
+        depth: depth,
+        width: width,
+        seed: seed,
+        total_count: 0u64,
+        counters: zero_u64_vec(cells),
+    })
+}
+
+/// Constructs a `CountMinSketch` sized from `(epsilon, delta)` error guarantees:
+/// `width = ceil(e / epsilon)`, `depth = ceil(ln(1 / delta))`.
+pub fn CountMinSketch.from_error_bounds(
+    epsilon: f64,
+    delta: f64,
+    seed: u64,
+) -> Result<CountMinSketch, SketchError> {
+    if !std.f64.is_finite(epsilon) || !std.f64.is_finite(delta) {
+        return .Err(.InvalidErrorBounds)
+    }
+    if epsilon <= 0.0f64 || epsilon >= 1.0f64 || delta <= 0.0f64 || delta >= 1.0f64 {
+        return .Err(.InvalidErrorBounds)
+    }
+    let w_f = std.f64.ceil(EULER_E / epsilon)
+    let d_f = std.f64.ceil(std.f64.ln(1.0f64 / delta))
+    if !std.f64.is_finite(w_f) || !std.f64.is_finite(d_f) {
+        return .Err(.CapacityExceeded)
+    }
+    if w_f > MAX_CMS_WIDTH.to_f64() || d_f > MAX_CMS_DEPTH.to_f64() {
+        return .Err(.CapacityExceeded)
+    }
+    let width = if w_f < 1.0f64 { 1u64 } else { w_f.to_u64() }
+    let depth = if d_f < 1.0f64 { 1u64 } else { d_f.to_u64() }
+    bm_prob_sketch.CountMinSketch.new(depth, width, seed)
+}
+
+priv fn cms_col(row: u64, h1: u64, h2: u64, width: u64) -> u64 {
+    let row_mix = splitmix64(row.wrapping_add(1u64).wrapping_mul(0x9e3779b97f4a7c15u64))
+    let mixed = h1.wrapping_add(row.wrapping_mul(h2)).wrapping_add(row_mix)
+    splitmix64(mixed) % width
+}
+
+priv fn cms_add_pair(mut cms: CountMinSketch, h1: u64, h2: u64, count: u64) {
+    if count == 0u64 {
+        return
+    }
+    for row in 0u64..cms.depth {
+        let col = cms_col(row, h1, h2, cms.width)
+        let idx = row * cms.width + col
+        cms.counters[idx] = saturating_add_u64(cms.counters[idx], count)
+    }
+    cms.total_count = saturating_add_u64(cms.total_count, count)
+}
+
+priv fn cms_add_conservative_pair(mut cms: CountMinSketch, h1: u64, h2: u64, count: u64) {
+    if count == 0u64 {
+        return
+    }
+    let cur_min = U64_MAX
+    for row in 0u64..cms.depth {
+        let col = cms_col(row, h1, h2, cms.width)
+        let val = cms.counters[row * cms.width + col]
+        if val < cur_min {
+            cur_min = val
+        }
+    }
+    let target = saturating_add_u64(cur_min, count)
+    for row in 0u64..cms.depth {
+        let col = cms_col(row, h1, h2, cms.width)
+        let idx = row * cms.width + col
+        if cms.counters[idx] < target {
+            cms.counters[idx] = target
+        }
+    }
+    cms.total_count = saturating_add_u64(cms.total_count, count)
+}
+
+priv fn cms_estimate_pair(cms: CountMinSketch, h1: u64, h2: u64) -> u64 {
+    let min_val = U64_MAX
+    for row in 0u64..cms.depth {
+        let col = cms_col(row, h1, h2, cms.width)
+        let val = cms.counters[row * cms.width + col]
+        if val < min_val {
+            min_val = val
+        }
+    }
+    min_val
+}
+
+/// Adds `count` to all `depth` rows for byte slice `key` (standard Count-Min update).
+pub fn CountMinSketch.add_bytes(mut cms: CountMinSketch, key: [u8], count: u64) {
+    let (h1, h2) = hash_pair_bytes(key, cms.seed)
+    cms_add_pair(mut cms, h1, h2, count)
+}
+
+/// Adds `count` to all `depth` rows for string `key` (standard Count-Min update).
+pub fn CountMinSketch.add_str(mut cms: CountMinSketch, key: str, count: u64) {
+    let (h1, h2) = hash_pair_str(key, cms.seed)
+    cms_add_pair(mut cms, h1, h2, count)
+}
+
+/// Adds `count` to all `depth` rows for `u64` `key` (standard Count-Min update).
+pub fn CountMinSketch.add_u64(mut cms: CountMinSketch, key: u64, count: u64) {
+    let (h1, h2) = hash_pair_u64(key, cms.seed)
+    cms_add_pair(mut cms, h1, h2, count)
+}
+
+/// Conservative Update for byte slice `key`: raises only minimum-level cells to `min + count`.
+pub fn CountMinSketch.add_conservative_bytes(mut cms: CountMinSketch, key: [u8], count: u64) {
+    let (h1, h2) = hash_pair_bytes(key, cms.seed)
+    cms_add_conservative_pair(mut cms, h1, h2, count)
+}
+
+/// Conservative Update for string `key`: raises only minimum-level cells to `min + count`.
+pub fn CountMinSketch.add_conservative_str(mut cms: CountMinSketch, key: str, count: u64) {
+    let (h1, h2) = hash_pair_str(key, cms.seed)
+    cms_add_conservative_pair(mut cms, h1, h2, count)
+}
+
+/// Conservative Update for `u64` `key`: raises only minimum-level cells to `min + count`.
+pub fn CountMinSketch.add_conservative_u64(mut cms: CountMinSketch, key: u64, count: u64) {
+    let (h1, h2) = hash_pair_u64(key, cms.seed)
+    cms_add_conservative_pair(mut cms, h1, h2, count)
+}
+
+/// Returns the upper-bound frequency estimate for byte slice `key` (never underestimates).
+pub fn CountMinSketch.estimate_count_bytes(cms: CountMinSketch, key: [u8]) -> u64 {
+    let (h1, h2) = hash_pair_bytes(key, cms.seed)
+    cms_estimate_pair(cms, h1, h2)
+}
+
+/// Returns the upper-bound frequency estimate for string `key` (never underestimates).
+pub fn CountMinSketch.estimate_count_str(cms: CountMinSketch, key: str) -> u64 {
+    let (h1, h2) = hash_pair_str(key, cms.seed)
+    cms_estimate_pair(cms, h1, h2)
+}
+
+/// Returns the upper-bound frequency estimate for `u64` `key` (never underestimates).
+pub fn CountMinSketch.estimate_count_u64(cms: CountMinSketch, key: u64) -> u64 {
+    let (h1, h2) = hash_pair_u64(key, cms.seed)
+    cms_estimate_pair(cms, h1, h2)
+}
+
+/// Merges two compatible Count-Min sketches via saturating elementwise counter addition.
+pub fn CountMinSketch.merge_add(
+    a: CountMinSketch,
+    b: CountMinSketch,
+) -> Result<CountMinSketch, SketchError> {
+    if a.depth != b.depth || a.width != b.width || a.seed != b.seed {
+        return .Err(.IncompatibleSketches)
+    }
+    let cells = a.depth * a.width
+    let counters: Vec<u64> = []
+    for i in 0u64..cells {
+        counters.push(saturating_add_u64(a.counters[i], b.counters[i]))
+    }
+    .Ok(CountMinSketch {
+        depth: a.depth,
+        width: a.width,
+        seed: a.seed,
+        total_count: saturating_add_u64(a.total_count, b.total_count),
+        counters: counters,
+    })
+}
+
+/// Returns `true` iff `a` and `b` have identical dimensions, seed, total count, and counters.
+pub fn CountMinSketch.counters_equal(a: CountMinSketch, b: CountMinSketch) -> bool {
+    if a.depth != b.depth || a.width != b.width || a.seed != b.seed || a.total_count != b.total_count {
+        return false
+    }
+    for i in 0u64..a.counters.len() {
+        if a.counters[i] != b.counters[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns the fraction of non-zero counter cells in `cms`.
+pub fn CountMinSketch.fill_ratio(cms: CountMinSketch) -> f64 {
+    let cells = cms.counters.len()
+    if cells == 0u64 {
+        return 0.0f64
+    }
+    let nz = 0u64
+    for i in 0u64..cells {
+        if cms.counters[i] > 0u64 {
+            nz += 1u64
+        }
+    }
+    nz.to_f64() / cells.to_f64()
+}
+
+/// Identifies distinct string candidates whose estimated frequency is `>= threshold_ratio`,
+/// sorted descending by estimated count.
+pub fn CountMinSketch.heavy_hitters_str(
+    cms: CountMinSketch,
+    candidates: Vec<str>,
+    threshold_ratio: f64,
+) -> Result<Vec<HeavyHitter>, SketchError> {
+    if !std.f64.is_finite(threshold_ratio) || threshold_ratio <= 0.0f64 || threshold_ratio > 1.0f64 {
+        return .Err(.InvalidThreshold)
+    }
+    let out: Vec<HeavyHitter> = []
+    if cms.total_count == 0u64 {
+        return .Ok(out)
+    }
+    let cand_indices: Vec<u64> = []
+    let cand_counts: Vec<u64> = []
+    let cand_freqs: Vec<f64> = []
+    let total_f = cms.total_count.to_f64()
+    for i in 0u64..candidates.len() {
+        let key = candidates[i]
+        let seen = for j in 0u64..cand_indices.len() {
+            if candidates[cand_indices[j]] == key {
+                break true
+            }
+        } else {
+            false
+        }
+        if seen {
+            continue
+        }
+        let est = cms.estimate_count_str(key)
+        let freq = est.to_f64() / total_f
+        if freq >= threshold_ratio {
+            cand_indices.push(i)
+            cand_counts.push(est)
+            cand_freqs.push(freq)
+        }
+    }
+    // Deterministic insertion sort descending by estimated_count.
+    let n = cand_indices.len()
+    for i in 1u64..n {
+        let cur_idx = cand_indices[i]
+        let cur_cnt = cand_counts[i]
+        let cur_frq = cand_freqs[i]
+        let j = i
+        while j > 0u64 && cand_counts[j - 1u64] < cur_cnt {
+            cand_indices[j] = cand_indices[j - 1u64]
+            cand_counts[j] = cand_counts[j - 1u64]
+            cand_freqs[j] = cand_freqs[j - 1u64]
+            j -= 1u64
+        }
+        cand_indices[j] = cur_idx
+        cand_counts[j] = cur_cnt
+        cand_freqs[j] = cur_frq
+    }
+    for i in 0u64..n {
+        out.push(HeavyHitter {
+            key: candidates[cand_indices[i]].clone(),
+            estimated_count: cand_counts[i],
+            frequency: cand_freqs[i],
+        })
+    }
+    .Ok(out)
+}
+
+/// Identifies distinct `u64` candidates whose estimated frequency is `>= threshold_ratio`,
+/// sorted descending by estimated count.
+pub fn CountMinSketch.heavy_hitters_u64(
+    cms: CountMinSketch,
+    candidates: Vec<u64>,
+    threshold_ratio: f64,
+) -> Result<Vec<HeavyHitterU64>, SketchError> {
+    if !std.f64.is_finite(threshold_ratio) || threshold_ratio <= 0.0f64 || threshold_ratio > 1.0f64 {
+        return .Err(.InvalidThreshold)
+    }
+    let out: Vec<HeavyHitterU64> = []
+    if cms.total_count == 0u64 {
+        return .Ok(out)
+    }
+    let total_f = cms.total_count.to_f64()
+    for i in 0u64..candidates.len() {
+        let key = candidates[i]
+        let seen = for j in 0u64..out.len() {
+            if out[j].key == key {
+                break true
+            }
+        } else {
+            false
+        }
+        if seen {
+            continue
+        }
+        let est = cms.estimate_count_u64(key)
+        let freq = est.to_f64() / total_f
+        if freq >= threshold_ratio {
+            out.push(HeavyHitterU64 {
+                key: key,
+                estimated_count: est,
+                frequency: freq,
+            })
+        }
+    }
+    let n = out.len()
+    for i in 1u64..n {
+        let cur = out[i]
+        let j = i
+        while j > 0u64 && (out[j - 1u64].estimated_count < cur.estimated_count
+            || (out[j - 1u64].estimated_count == cur.estimated_count && out[j - 1u64].key > cur.key))
+        {
+            out[j] = out[j - 1u64]
+            j -= 1u64
+        }
+        out[j] = cur
+    }
+    .Ok(out)
+}
+
+// ===========================================================================
+// 4. Streaming Quantile Sketch (Deterministic Centroid-Merging t-Digest)
+// ===========================================================================
+
+/// Weighted cluster centroid inside `QuantileSketch`.
+@derive(Copy)
+pub struct Centroid {
+    pub mean: f64,
+    pub weight: f64,
+}
+
+/// Deterministic centroid-merging t-Digest streaming quantile estimator.
+pub struct QuantileSketch {
+    pub compression: f64,
+    pub count: u64,
+    pub total_weight: f64,
+    pub sum: f64,
+    pub min_val: f64,
+    pub max_val: f64,
+    buffer_limit: u64,
+    compress_count: u64,
+    centroids: Vec<Centroid>,
+    buffer: Vec<Centroid>,
+}
+
+/// Constructs an empty `QuantileSketch` with compression parameter `delta in [10.0, 1000.0]`.
+pub fn QuantileSketch.new(compression: f64) -> Result<QuantileSketch, SketchError> {
+    if !std.f64.is_finite(compression)
+        || compression < MIN_QUANTILE_COMPRESSION
+        || compression > MAX_QUANTILE_COMPRESSION
+    {
+        return .Err(.InvalidCompression)
+    }
+    let lim_f = std.f64.ceil(compression * 5.0f64)
+    let lim = if lim_f < 64.0f64 { 64u64 } else { lim_f.to_u64() }
+    .Ok(QuantileSketch {
+        compression: compression,
+        count: 0u64,
+        total_weight: 0.0f64,
+        sum: 0.0f64,
+        min_val: 0.0f64,
+        max_val: 0.0f64,
+        buffer_limit: lim,
+        compress_count: 0u64,
+        centroids: [],
+        buffer: [],
+    })
+}
+
+priv fn centroid_sift_down(mut arr: Vec<Centroid>, root_init: u64, limit: u64) {
+    let root = root_init
+    while true {
+        let left = 2u64 * root + 1u64
+        if left >= limit {
+            break
+        }
+        let swap_idx = root
+        if arr[swap_idx].mean < arr[left].mean {
+            swap_idx = left
+        }
+        let right = left + 1u64
+        if right < limit && arr[swap_idx].mean < arr[right].mean {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tmp = arr[root]
+        arr[root] = arr[swap_idx]
+        arr[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_centroids_asc(mut arr: Vec<Centroid>) {
+    let n = arr.len()
+    if n <= 1u64 {
+        return
+    }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        centroid_sift_down(mut arr, start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = arr[0u64]
+        arr[0u64] = arr[end]
+        arr[end] = tmp
+        centroid_sift_down(mut arr, 0u64, end)
+    }
+}
+
+priv fn tdigest_weight_limit(q: f64, total_weight: f64, compression: f64) -> f64 {
+    let qc = if q < 1.0e-12f64 {
+        1.0e-12f64
+    } else if q > 1.0f64 - 1.0e-12f64 {
+        1.0f64 - 1.0e-12f64
+    } else {
+        q
+    }
+    total_weight * PI_VAL * std.f64.sqrt(qc * (1.0f64 - qc)) / compression
+}
+
+priv fn merge_sorted_centroids(
+    sorted: Vec<Centroid>,
+    total_weight: f64,
+    compression: f64,
+    reverse_sweep: bool,
+) -> Vec<Centroid> {
+    let n = sorted.len()
+    let merged: Vec<Centroid> = []
+    if n == 0u64 {
+        return merged
+    }
+    if n == 1u64 {
+        merged.push(sorted[0u64])
+        return merged
+    }
+    if !reverse_sweep {
+        let cur_mean = sorted[0u64].mean
+        let cur_weight = sorted[0u64].weight
+        let weight_so_far = 0.0f64
+        for i in 1u64..n {
+            let nxt = sorted[i]
+            let proposed = cur_weight + nxt.weight
+            let q_mid = (weight_so_far + proposed * 0.5f64) / total_weight
+            let max_w = tdigest_weight_limit(q_mid, total_weight, compression)
+            if nxt.mean == cur_mean || proposed <= max_w {
+                cur_mean = (cur_mean * cur_weight + nxt.mean * nxt.weight) / proposed
+                cur_weight = proposed
+            } else {
+                merged.push(Centroid { mean: cur_mean, weight: cur_weight })
+                weight_so_far += cur_weight
+                cur_mean = nxt.mean
+                cur_weight = nxt.weight
+            }
+        }
+        merged.push(Centroid { mean: cur_mean, weight: cur_weight })
+        merged
+    } else {
+        let rev: Vec<Centroid> = []
+        let cur_mean = sorted[n - 1u64].mean
+        let cur_weight = sorted[n - 1u64].weight
+        let weight_from_right = 0.0f64
+        let idx = n - 1u64
+        while idx > 0u64 {
+            idx -= 1u64
+            let nxt = sorted[idx]
+            let proposed = cur_weight + nxt.weight
+            let q_mid = 1.0f64 - (weight_from_right + proposed * 0.5f64) / total_weight
+            let max_w = tdigest_weight_limit(q_mid, total_weight, compression)
+            if nxt.mean == cur_mean || proposed <= max_w {
+                cur_mean = (cur_mean * cur_weight + nxt.mean * nxt.weight) / proposed
+                cur_weight = proposed
+            } else {
+                rev.push(Centroid { mean: cur_mean, weight: cur_weight })
+                weight_from_right += cur_weight
+                cur_mean = nxt.mean
+                cur_weight = nxt.weight
+            }
+        }
+        rev.push(Centroid { mean: cur_mean, weight: cur_weight })
+        let rn = rev.len()
+        for k in 0u64..rn {
+            merged.push(rev[rn - 1u64 - k])
+        }
+        merged
+    }
+}
+
+priv fn collect_and_compress_centroids(
+    centroids: Vec<Centroid>,
+    buffer: Vec<Centroid>,
+    total_weight: f64,
+    compression: f64,
+    reverse_sweep: bool,
+) -> Vec<Centroid> {
+    let all: Vec<Centroid> = []
+    for i in 0u64..centroids.len() {
+        all.push(centroids[i])
+    }
+    for i in 0u64..buffer.len() {
+        all.push(buffer[i])
+    }
+    if all.len() <= 1u64 {
+        return all
+    }
+    sort_centroids_asc(mut all)
+    merge_sorted_centroids(all, total_weight, compression, reverse_sweep)
+}
+
+/// Flushes buffered observations into compressed sorted centroids in-place.
+pub fn QuantileSketch.compress(mut qs: QuantileSketch) {
+    if qs.buffer.len() == 0u64 {
+        return
+    }
+    let reverse_sweep = (qs.compress_count & 1u64) == 1u64
+    let merged = collect_and_compress_centroids(
+        qs.centroids,
+        qs.buffer,
+        qs.total_weight,
+        qs.compression,
+        reverse_sweep,
+    )
+    qs.centroids = merged
+    qs.buffer = []
+    qs.compress_count = saturating_add_u64(qs.compress_count, 1u64)
+}
+
+/// Observes a finite numeric sample `value` into `qs`.
+pub fn QuantileSketch.observe(mut qs: QuantileSketch, value: f64) -> Result<u64, SketchError> {
+    if !std.f64.is_finite(value) {
+        return .Err(.NonFiniteValue)
+    }
+    if qs.count == 0u64 {
+        qs.min_val = value
+        qs.max_val = value
+    } else {
+        if value < qs.min_val {
+            qs.min_val = value
+        }
+        if value > qs.max_val {
+            qs.max_val = value
+        }
+    }
+    qs.count = saturating_add_u64(qs.count, 1u64)
+    qs.total_weight += 1.0f64
+    qs.sum += value
+    qs.buffer.push(Centroid { mean: value, weight: 1.0f64 })
+    if qs.buffer.len() >= qs.buffer_limit {
+        qs.compress()
+    }
+    .Ok(qs.count)
+}
+
+/// Returns the total number of observed values in `qs`.
+pub fn QuantileSketch.sample_count(qs: QuantileSketch) -> u64 {
+    qs.count
+}
+
+/// Returns the number of currently active compressed centroids in `qs`.
+pub fn QuantileSketch.centroid_count(qs: QuantileSketch) -> u64 {
+    qs.centroids.len()
+}
+
+/// Returns the exact minimum observed value, or `.Err(.EmptySketch)` when empty.
+pub fn QuantileSketch.min(qs: QuantileSketch) -> Result<f64, SketchError> {
+    if qs.count == 0u64 {
+        return .Err(.EmptySketch)
+    }
+    .Ok(qs.min_val)
+}
+
+/// Returns the exact maximum observed value, or `.Err(.EmptySketch)` when empty.
+pub fn QuantileSketch.max(qs: QuantileSketch) -> Result<f64, SketchError> {
+    if qs.count == 0u64 {
+        return .Err(.EmptySketch)
+    }
+    .Ok(qs.max_val)
+}
+
+/// Returns the arithmetic mean of all observed values, or `.Err(.EmptySketch)` when empty.
+pub fn QuantileSketch.mean(qs: QuantileSketch) -> Result<f64, SketchError> {
+    if qs.count == 0u64 {
+        return .Err(.EmptySketch)
+    }
+    .Ok(qs.sum / qs.total_weight)
+}
+
+priv fn eval_quantile_sorted(
+    centroids: Vec<Centroid>,
+    total_weight: f64,
+    min_val: f64,
+    max_val: f64,
+    q: f64,
+) -> f64 {
+    let n = centroids.len()
+    if n == 0u64 {
+        return min_val
+    }
+    if n == 1u64 {
+        return centroids[0u64].mean
+    }
+    if q <= 0.0f64 {
+        return min_val
+    }
+    if q >= 1.0f64 {
+        return max_val
+    }
+
+    let index = q * total_weight
+    let first = centroids[0u64]
+    let first_mid = first.weight * 0.5f64
+    if index <= first_mid {
+        if first.weight <= 1.0f64 {
+            return first.mean
+        }
+        let frac = index / first_mid
+        return min_val + frac * (first.mean - min_val)
+    }
+
+    let last = centroids[n - 1u64]
+    let last_mid = total_weight - last.weight * 0.5f64
+    if index >= last_mid {
+        if last.weight <= 1.0f64 {
+            return last.mean
+        }
+        let frac = (index - last_mid) / (last.weight * 0.5f64)
+        return last.mean + frac * (max_val - last.mean)
+    }
+
+    let prev_mid = first_mid
+    let prev_mean = first.mean
+    let cum = first.weight
+    for i in 1u64..n {
+        let cur = centroids[i]
+        let cur_mid = cum + cur.weight * 0.5f64
+        if index <= cur_mid {
+            let span = cur_mid - prev_mid
+            if span <= 0.0f64 {
+                return cur.mean
+            }
+            let frac = (index - prev_mid) / span
+            return prev_mean + frac * (cur.mean - prev_mean)
+        }
+        cum += cur.weight
+        prev_mid = cur_mid
+        prev_mean = cur.mean
+    }
+    max_val
+}
+
+/// Estimates the `q`-quantile (`q in [0.0, 1.0]`, e.g., `0.5`, `0.95`, `0.99`, `0.999`).
+pub fn QuantileSketch.quantile(qs: QuantileSketch, q: f64) -> Result<f64, SketchError> {
+    if !std.f64.is_finite(q) || q < 0.0f64 || q > 1.0f64 {
+        return .Err(.InvalidQuantile)
+    }
+    if qs.count == 0u64 {
+        return .Err(.EmptySketch)
+    }
+    let cs = if qs.buffer.len() == 0u64 {
+        qs.centroids
+    } else {
+        collect_and_compress_centroids(
+            qs.centroids,
+            qs.buffer,
+            qs.total_weight,
+            qs.compression,
+            (qs.compress_count & 1u64) == 1u64,
+        )
+    }
+    let val = eval_quantile_sorted(cs, qs.total_weight, qs.min_val, qs.max_val, q)
+    let clamped = if val < qs.min_val {
+        qs.min_val
+    } else if val > qs.max_val {
+        qs.max_val
+    } else {
+        val
+    }
+    .Ok(clamped)
+}
+
+/// Merges two `QuantileSketch` instances into a single compressed quantile sketch.
+pub fn QuantileSketch.merge(
+    a: QuantileSketch,
+    b: QuantileSketch,
+) -> Result<QuantileSketch, SketchError> {
+    let comp = if a.compression >= b.compression { a.compression } else { b.compression }
+    let lim_f = std.f64.ceil(comp * 5.0f64)
+    let lim = if lim_f < 64.0f64 { 64u64 } else { lim_f.to_u64() }
+
+    if a.count == 0u64 && b.count == 0u64 {
+        return bm_prob_sketch.QuantileSketch.new(comp)
+    }
+    let all: Vec<Centroid> = []
+    for i in 0u64..a.centroids.len() {
+        all.push(a.centroids[i])
+    }
+    for i in 0u64..a.buffer.len() {
+        all.push(a.buffer[i])
+    }
+    for i in 0u64..b.centroids.len() {
+        all.push(b.centroids[i])
+    }
+    for i in 0u64..b.buffer.len() {
+        all.push(b.buffer[i])
+    }
+    let total_w = a.total_weight + b.total_weight
+    sort_centroids_asc(mut all)
+    let merged = merge_sorted_centroids(all, total_w, comp, false)
+
+    let min_v = if a.count == 0u64 {
+        b.min_val
+    } else if b.count == 0u64 {
+        a.min_val
+    } else if a.min_val <= b.min_val {
+        a.min_val
+    } else {
+        b.min_val
+    }
+    let max_v = if a.count == 0u64 {
+        b.max_val
+    } else if b.count == 0u64 {
+        a.max_val
+    } else if a.max_val >= b.max_val {
+        a.max_val
+    } else {
+        b.max_val
+    }
+
+    .Ok(QuantileSketch {
+        compression: comp,
+        count: saturating_add_u64(a.count, b.count),
+        total_weight: total_w,
+        sum: a.sum + b.sum,
+        min_val: min_v,
+        max_val: max_v,
+        buffer_limit: lim,
+        compress_count: 1u64,
+        centroids: merged,
+        buffer: [],
+    })
+}
+
+// ===========================================================================
+// 5. MinHash Signature (k-Hash Jaccard Similarity Sketch)
+// ===========================================================================
+
+/// Deterministic `k`-hash MinHash signature (`k in 16..=256`) for Jaccard similarity estimation.
+pub struct MinHashSignature {
+    pub num_hashes: u64,
+    pub seed: u64,
+    pub items_seen: u64,
+    values: Vec<u64>,
+    coeff_a: Vec<u64>,
+    coeff_b: Vec<u64>,
+}
+
+/// Constructs an empty `MinHashSignature` with `num_hashes in 16..=256`.
+pub fn MinHashSignature.new(
+    num_hashes: u64,
+    seed: u64,
+) -> Result<MinHashSignature, SketchError> {
+    if num_hashes < MIN_MINHASH_K || num_hashes > MAX_MINHASH_K {
+        return .Err(.InvalidSignatureSize)
+    }
+    let values: Vec<u64> = []
+    let coeff_a: Vec<u64> = []
+    let coeff_b: Vec<u64> = []
+    let st = splitmix64(seed ^ 0x243f6a8885a308d3u64)
+    for _i in 0u64..num_hashes {
+        values.push(U64_MAX)
+        st = splitmix64(st)
+        coeff_a.push(st | 1u64)
+        st = splitmix64(st)
+        coeff_b.push(st)
+    }
+    .Ok(MinHashSignature {
+        num_hashes: num_hashes,
+        seed: seed,
+        items_seen: 0u64,
+        values: values,
+        coeff_a: coeff_a,
+        coeff_b: coeff_b,
+    })
+}
+
+priv fn minhash_update_pair(mut mh: MinHashSignature, h1: u64, h2: u64) {
+    for i in 0u64..mh.num_hashes {
+        let mixed = mh.coeff_a[i].wrapping_mul(h1).wrapping_add(mh.coeff_b[i]) ^ h2
+        let hv = splitmix64(mixed)
+        if hv < mh.values[i] {
+            mh.values[i] = hv
+        }
+    }
+    mh.items_seen = saturating_add_u64(mh.items_seen, 1u64)
+}
+
+/// Updates `mh` with byte slice `key`.
+pub fn MinHashSignature.update_bytes(mut mh: MinHashSignature, key: [u8]) {
+    let (h1, h2) = hash_pair_bytes(key, mh.seed)
+    minhash_update_pair(mut mh, h1, h2)
+}
+
+/// Updates `mh` with string `key`.
+pub fn MinHashSignature.update_str(mut mh: MinHashSignature, key: str) {
+    let (h1, h2) = hash_pair_str(key, mh.seed)
+    minhash_update_pair(mut mh, h1, h2)
+}
+
+/// Updates `mh` with `u64` `key`.
+pub fn MinHashSignature.update_u64(mut mh: MinHashSignature, key: u64) {
+    let (h1, h2) = hash_pair_u64(key, mh.seed)
+    minhash_update_pair(mut mh, h1, h2)
+}
+
+/// Estimates Jaccard similarity `|A ∩ B| / |A U B|` in `[0.0, 1.0]` between compatible signatures.
+pub fn MinHashSignature.jaccard_estimate(
+    a: MinHashSignature,
+    b: MinHashSignature,
+) -> Result<f64, SketchError> {
+    if a.num_hashes != b.num_hashes || a.seed != b.seed {
+        return .Err(.IncompatibleSketches)
+    }
+    if a.items_seen == 0u64 && b.items_seen == 0u64 {
+        return .Ok(1.0f64)
+    }
+    if a.items_seen == 0u64 || b.items_seen == 0u64 {
+        return .Ok(0.0f64)
+    }
+    let matches = 0u64
+    for i in 0u64..a.num_hashes {
+        if a.values[i] == b.values[i] {
+            matches += 1u64
+        }
+    }
+    .Ok(matches.to_f64() / a.num_hashes.to_f64())
+}
+
+/// Merges two compatible MinHash signatures via elementwise minimum (exact set union).
+pub fn MinHashSignature.merge(
+    a: MinHashSignature,
+    b: MinHashSignature,
+) -> Result<MinHashSignature, SketchError> {
+    if a.num_hashes != b.num_hashes || a.seed != b.seed {
+        return .Err(.IncompatibleSketches)
+    }
+    let vals: Vec<u64> = []
+    let ca: Vec<u64> = []
+    let cb: Vec<u64> = []
+    for i in 0u64..a.num_hashes {
+        let va = a.values[i]
+        let vb = b.values[i]
+        vals.push(if va <= vb { va } else { vb })
+        ca.push(a.coeff_a[i])
+        cb.push(a.coeff_b[i])
+    }
+    .Ok(MinHashSignature {
+        num_hashes: a.num_hashes,
+        seed: a.seed,
+        items_seen: saturating_add_u64(a.items_seen, b.items_seen),
+        values: vals,
+        coeff_a: ca,
+        coeff_b: cb,
+    })
+}
+
+/// Returns `true` iff `a` and `b` have identical size, seed, and minimum hash registers.
+pub fn MinHashSignature.signatures_equal(a: MinHashSignature, b: MinHashSignature) -> bool {
+    if a.num_hashes != b.num_hashes || a.seed != b.seed {
+        return false
+    }
+    for i in 0u64..a.num_hashes {
+        if a.values[i] != b.values[i] {
+            return false
+        }
+    }
+    true
+}
+
+// ===========================================================================
+// Canonical JSON Serialization
+// ===========================================================================
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(B_MINUS)
+        let mag = (-(v + 1i64)).to_u64() + 1u64
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, width: u64) {
+    if frac == 0u64 {
+        return
+    }
+    let scale = 1u64
+    for _i in 1u64..width {
+        scale *= 10u64
+    }
+    let last_nonzero = width
+    let probe = frac
+    while last_nonzero > 0u64 && (probe % 10u64) == 0u64 {
+        probe /= 10u64
+        last_nonzero -= 1u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+}
+
+priv fn push_f64_fmt(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax < 1.0e-12f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    if ax >= 1.0e9f64 || ax < 1.0e-6f64 {
+        let exp = 0i64
+        let mant = ax
+        while mant >= 10.0f64 && exp < 310i64 {
+            mant /= 10.0f64
+            exp += 1i64
+        }
+        while mant < 1.0f64 && exp > -325i64 {
+            mant *= 10.0f64
+            exp -= 1i64
+        }
+        let scaled = std.f64.round(mant * 1.0e6f64).to_u64()
+        let whole = scaled / 1000000u64
+        let frac = scaled % 1000000u64
+        if whole >= 10u64 {
+            whole = 1u64
+            frac = 0u64
+            exp += 1i64
+        }
+        out.push_u64(whole)
+        push_fixed_digits(mut out, frac, 6u64)
+        out.push_byte(B_LOWER_E)
+        push_i64_dec(mut out, exp)
+        return
+    }
+    let scaled = std.f64.round(ax * 1.0e6f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    push_fixed_digits(mut out, frac, 6u64)
+}
+
+priv fn bytes_to_str_safe(out: std.bytes.Bytes) -> str {
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+priv fn push_bloom_json(mut out: std.bytes.Bytes, bf: BloomFilter) {
+    let bits_set = bf.bits_set()
+    let fill = if bf.num_bits == 0u64 { 0.0f64 } else { bits_set.to_f64() / bf.num_bits.to_f64() }
+    let fp = if fill <= 0.0f64 { 0.0f64 } else { std.f64.pow(fill, bf.num_hashes.to_f64()) }
+    out.push_str("{\"num_blocks\":")
+    out.push_u64(bf.num_blocks)
+    out.push_str(",\"num_bits\":")
+    out.push_u64(bf.num_bits)
+    out.push_str(",\"num_hashes\":")
+    out.push_u64(bf.num_hashes)
+    out.push_str(",\"items_inserted\":")
+    out.push_u64(bf.items_inserted)
+    out.push_str(",\"bits_set\":")
+    out.push_u64(bits_set)
+    out.push_str(",\"fill_ratio\":")
+    push_f64_fmt(mut out, fill)
+    out.push_str(",\"estimated_fp_rate\":")
+    push_f64_fmt(mut out, fp)
+    out.push_str("}")
+}
+
+priv fn push_cbloom_json(mut out: std.bytes.Bytes, cb: CountingBloom) {
+    let nz = cb.nonzero_slots()
+    let fill = if cb.num_slots == 0u64 { 0.0f64 } else { nz.to_f64() / cb.num_slots.to_f64() }
+    let fp = if fill <= 0.0f64 { 0.0f64 } else { std.f64.pow(fill, cb.num_hashes.to_f64()) }
+    out.push_str("{\"num_blocks\":")
+    out.push_u64(cb.num_blocks)
+    out.push_str(",\"num_slots\":")
+    out.push_u64(cb.num_slots)
+    out.push_str(",\"num_hashes\":")
+    out.push_u64(cb.num_hashes)
+    out.push_str(",\"items_inserted\":")
+    out.push_u64(cb.items_inserted)
+    out.push_str(",\"items_removed\":")
+    out.push_u64(cb.items_removed)
+    out.push_str(",\"nonzero_slots\":")
+    out.push_u64(nz)
+    out.push_str(",\"fill_ratio\":")
+    push_f64_fmt(mut out, fill)
+    out.push_str(",\"estimated_fp_rate\":")
+    push_f64_fmt(mut out, fp)
+    out.push_str("}")
+}
+
+priv fn push_hll_json(mut out: std.bytes.Bytes, hll: HyperLogLog) {
+    let nz = hll.nonzero_registers()
+    let fill = nz.to_f64() / hll.num_registers.to_f64()
+    out.push_str("{\"precision\":")
+    out.push_u64(hll.precision)
+    out.push_str(",\"num_registers\":")
+    out.push_u64(hll.num_registers)
+    out.push_str(",\"observations\":")
+    out.push_u64(hll.observations)
+    out.push_str(",\"nonzero_registers\":")
+    out.push_u64(nz)
+    out.push_str(",\"fill_ratio\":")
+    push_f64_fmt(mut out, fill)
+    out.push_str(",\"estimated_cardinality\":")
+    push_f64_fmt(mut out, hll.estimate_cardinality())
+    out.push_str(",\"relative_std_error\":")
+    push_f64_fmt(mut out, hll.relative_std_error())
+    out.push_str("}")
+}
+
+priv fn push_cms_json(mut out: std.bytes.Bytes, cms: CountMinSketch) {
+    out.push_str("{\"depth\":")
+    out.push_u64(cms.depth)
+    out.push_str(",\"width\":")
+    out.push_u64(cms.width)
+    out.push_str(",\"cells\":")
+    out.push_u64(cms.depth * cms.width)
+    out.push_str(",\"total_count\":")
+    out.push_u64(cms.total_count)
+    out.push_str(",\"fill_ratio\":")
+    push_f64_fmt(mut out, cms.fill_ratio())
+    out.push_str("}")
+}
+
+priv fn push_quantile_json(mut out: std.bytes.Bytes, qs: QuantileSketch) {
+    out.push_str("{\"compression\":")
+    push_f64_fmt(mut out, qs.compression)
+    out.push_str(",\"count\":")
+    out.push_u64(qs.count)
+    out.push_str(",\"centroids\":")
+    out.push_u64(qs.centroids.len())
+    if qs.count == 0u64 {
+        out.push_str(",\"min\":null,\"max\":null,\"mean\":null,\"p50\":null,\"p90\":null,\"p95\":null,\"p99\":null,\"p999\":null}")
+        return
+    }
+    let cs = if qs.buffer.len() == 0u64 {
+        qs.centroids
+    } else {
+        collect_and_compress_centroids(
+            qs.centroids,
+            qs.buffer,
+            qs.total_weight,
+            qs.compression,
+            (qs.compress_count & 1u64) == 1u64,
+        )
+    }
+    let p50 = eval_quantile_sorted(cs, qs.total_weight, qs.min_val, qs.max_val, 0.50f64)
+    let p90 = eval_quantile_sorted(cs, qs.total_weight, qs.min_val, qs.max_val, 0.90f64)
+    let p95 = eval_quantile_sorted(cs, qs.total_weight, qs.min_val, qs.max_val, 0.95f64)
+    let p99 = eval_quantile_sorted(cs, qs.total_weight, qs.min_val, qs.max_val, 0.99f64)
+    let p999 = eval_quantile_sorted(cs, qs.total_weight, qs.min_val, qs.max_val, 0.999f64)
+    out.push_str(",\"min\":")
+    push_f64_fmt(mut out, qs.min_val)
+    out.push_str(",\"max\":")
+    push_f64_fmt(mut out, qs.max_val)
+    out.push_str(",\"mean\":")
+    push_f64_fmt(mut out, qs.sum / qs.total_weight)
+    out.push_str(",\"p50\":")
+    push_f64_fmt(mut out, p50)
+    out.push_str(",\"p90\":")
+    push_f64_fmt(mut out, p90)
+    out.push_str(",\"p95\":")
+    push_f64_fmt(mut out, p95)
+    out.push_str(",\"p99\":")
+    push_f64_fmt(mut out, p99)
+    out.push_str(",\"p999\":")
+    push_f64_fmt(mut out, p999)
+    out.push_str("}")
+}
+
+priv fn push_minhash_json(mut out: std.bytes.Bytes, mh: MinHashSignature) {
+    let filled = 0u64
+    for i in 0u64..mh.num_hashes {
+        if mh.values[i] != U64_MAX {
+            filled += 1u64
+        }
+    }
+    let fill = filled.to_f64() / mh.num_hashes.to_f64()
+    out.push_str("{\"num_hashes\":")
+    out.push_u64(mh.num_hashes)
+    out.push_str(",\"items_seen\":")
+    out.push_u64(mh.items_seen)
+    out.push_str(",\"fill_ratio\":")
+    push_f64_fmt(mut out, fill)
+    out.push_str("}")
+}
+
+/// Serializes `bf` as a deterministic canonical JSON object.
+pub fn BloomFilter.snapshot_json(bf: BloomFilter) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    push_bloom_json(mut out, bf)
+    bytes_to_str_safe(out)
+}
+
+/// Serializes `cb` as a deterministic canonical JSON object.
+pub fn CountingBloom.snapshot_json(cb: CountingBloom) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    push_cbloom_json(mut out, cb)
+    bytes_to_str_safe(out)
+}
+
+/// Serializes `hll` as a deterministic canonical JSON object.
+pub fn HyperLogLog.snapshot_json(hll: HyperLogLog) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    push_hll_json(mut out, hll)
+    bytes_to_str_safe(out)
+}
+
+/// Serializes `cms` as a deterministic canonical JSON object.
+pub fn CountMinSketch.snapshot_json(cms: CountMinSketch) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    push_cms_json(mut out, cms)
+    bytes_to_str_safe(out)
+}
+
+/// Serializes `qs` as a deterministic canonical JSON object.
+pub fn QuantileSketch.snapshot_json(qs: QuantileSketch) -> str {
+    let out = std.bytes.Bytes.with_capacity(320u64)
+    push_quantile_json(mut out, qs)
+    bytes_to_str_safe(out)
+}
+
+/// Serializes `mh` as a deterministic canonical JSON object.
+pub fn MinHashSignature.snapshot_json(mh: MinHashSignature) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    push_minhash_json(mut out, mh)
+    bytes_to_str_safe(out)
+}
+
+/// Produces a deterministic canonical JSON snapshot summarizing all five sketch families:
+/// capacities, fill ratios, cardinality, quantile summary, and false-positive estimates.
+pub fn snapshot_json(
+    bf: BloomFilter,
+    cb: CountingBloom,
+    hll: HyperLogLog,
+    cms: CountMinSketch,
+    qs: QuantileSketch,
+    mh: MinHashSignature,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"schema\":\"")
+    out.push_str(SNAPSHOT_SCHEMA)
+    out.push_str("\",\"engine\":\"bm_prob_sketch\",\"version\":\"0.1.0\",\"bloom\":")
+    push_bloom_json(mut out, bf)
+    out.push_str(",\"counting_bloom\":")
+    push_cbloom_json(mut out, cb)
+    out.push_str(",\"hyperloglog\":")
+    push_hll_json(mut out, hll)
+    out.push_str(",\"count_min\":")
+    push_cms_json(mut out, cms)
+    out.push_str(",\"quantile\":")
+    push_quantile_json(mut out, qs)
+    out.push_str(",\"minhash\":")
+    push_minhash_json(mut out, mh)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
