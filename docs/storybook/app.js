@@ -104,6 +104,7 @@
     { slug: "web_magic_page", title: "Magic Page", pkg: "bm_magic_motion", desc: "4-page kinetic console: ARM wavefront, Swarm, Meridian Island & HALFTONE FanDial." },
     { slug: "web_blueprint_studio", title: "Blueprint Studio", pkg: "bm_map_plans", desc: "Register SVG, DXF and scanned plans, trace structural profiles and inspect the levels in a 3D wireframe." },
     { slug: "web_map_studio", title: "Map Atlas Studio", pkg: "bm_map_tiles", desc: "Trace walking routes, measure boundaries and inspect offline vector tiles. Explore Earth, stars, field imagery, survey control and LiDAR." },
+    { slug: "web_audio_master", title: "Audio Master Studio", pkg: "bm_audio_lufs", desc: "ITU-R BS.1770-4 / EBU R128 loudness & 4x true-peak normalizer, STFT Wiener denoiser + de-esser + de-clicker, 8x8 Hadamard FDN reverb & BWF/RF64/Fixed-LPC lossless codecs." },
     { slug: "web_industrial_bus", title: "Industrial Bus Studio", pkg: "bm_modbus_wire", desc: "Modbus RTU/TCP register bank (framing-only), NMEA/UBX GNSS sky-plot (redacted coords), W3C trace waterfall & 5-class PII redactor, and CNC G-code lookahead planner." },
     { slug: "web_markdown_studio", title: "Markdown Studio", pkg: "bm_markdown", desc: "Streaming CommonMark/GFM rich-document engine." },
     { slug: "web_motion_comp", title: "Motion Comp Studio", pkg: "bm_compositor_nodes", desc: "Blend layers, animate type, inspect motion vectors and read the waveform and vectorscope." },

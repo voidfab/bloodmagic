@@ -1231,6 +1231,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.78 ms Metal",
     code: `// web_industrial_bus — zero-import Modbus + GNSS + Trace/CEF + G-Code
 set_mode(1); step_studio(0.016);`
+  },
+  {
+    id: "audio_master",
+    cmdId: 57,
+    name: "Audio Master Studio",
+    tag: "LUFS / DENOISE / FDN REVERB / BWF-LPC",
+    primitive: "bm_audio_lufs + bm_audio_denoise + bm_audio_reverb + bm_audio_codec_pcm",
+    gpuMs: "0.78 ms",
+    wgslLines: "ITU BS.1770-4 LUFS + STFT Wiener/De-Ess/De-Click + 8x8 Hadamard FDN + BWF/LPC",
+    href: "./web_audio_master/",
+    tagline: "Broadcast audio mastering & voice DSP: ITU-R BS.1770-4/EBU R128 loudness normalizer, STFT Wiener denoiser + split-band de-esser + Hermite de-clicker, 8x8 FDN reverb & BWF/RF64/Fixed-LPC lossless.",
+    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.78 ms Metal",
+    code: `// web_audio_master — zero-import LUFS + Restore + FDN Reverb + BWF/LPC
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

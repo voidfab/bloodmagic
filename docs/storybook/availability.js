@@ -122,7 +122,10 @@ const StudioAvailability = (() => {
     bm_template_ast: ["web_pipeline_ops", 3, "Sandboxed templates"],
     bm_nmea_gnss: ["web_industrial_bus", 1, "NMEA & UBX GNSS"],
     bm_syslog_cef: ["web_industrial_bus", 2, "Trace & CEF redactor"],
-    bm_gcode_cnc: ["web_industrial_bus", 3, "CNC G-code planner"]
+    bm_gcode_cnc: ["web_industrial_bus", 3, "CNC G-code planner"],
+    bm_audio_denoise: ["web_audio_master", 1, "Voice restoration DSP"],
+    bm_audio_reverb: ["web_audio_master", 2, "8x8 Hadamard FDN reverb"],
+    bm_audio_codec_pcm: ["web_audio_master", 3, "BWF & lossless codecs"]
   };
 
   // Only describe a platform requirement when the example really needs it.
