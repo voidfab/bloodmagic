@@ -1489,6 +1489,20 @@ let point = bm_strata.Point {
     x: 0.2f32, y: 0.1f32, z: 0.3f32
 }
 let screen = camera.project(point)`
+  },
+  {
+    id: "vision_cv",
+    cmdId: 75,
+    name: "Vision + CV Studio",
+    tag: "CANNY-HARRIS / MORPH-EDT / RANSAC-WARP / HDR-CIEDE2000",
+    primitive: "bm_cv_edges + bm_cv_morph + bm_cv_homography + bm_cv_color_hdr",
+    gpuMs: "1.74 ms",
+    wgslLines: "1px Canny/Harris/FAST-9 + Bit-Exact Meijster EDT + RANSAC/Phase-Corr + ACES/AgX/CIEDE2000",
+    href: "./web_vision_cv/",
+    tagline: "Studio #85 Milestone: Zero-alloc computer vision & HDR workbench — Scharr/Canny/Harris/Shi-Tomasi/FAST-9, Otsu/Morphology/Union-Find CCL & bit-exact Meijster EDT, Hartley-DLT RANSAC (100% recall @ 42.9% outliers) + 2D FFT Phase Correlation (<0.04 px), and 5-way HDR/CLAHE/Bilateral/CIEDE2000.",
+    guarantees: "caps: [] · 0 WASM imports · 18 exports · 1.74 ms Metal",
+    code: `// web_vision_cv — zero-import Canny/Harris + Morph/EDT + RANSAC/Warp + HDR/CIEDE2000
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Keep a selection of interactive instruments near the front.

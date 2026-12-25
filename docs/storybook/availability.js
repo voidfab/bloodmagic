@@ -173,7 +173,10 @@ const StudioAvailability = (() => {
     bm_nurbs_cad: ["web_cad_geom", 3, "Rational NURBS Curves, Boehm Knots & Surfaces"],
     bm_ssa_opt: ["web_compiler_ssa", 1, "SCCP, GVN/CSE, ADCE & LICM Optimization Passes"],
     bm_regalloc_ls: ["web_compiler_ssa", 2, "Linear Scan vs Chaitin-Briggs & DAG Scheduler"],
-    bm_bytecode_jit: ["web_compiler_ssa", 3, "4.5 KiB Fixed-Slab Metered TCO Bytecode VM"]
+    bm_bytecode_jit: ["web_compiler_ssa", 3, "4.5 KiB Fixed-Slab Metered TCO Bytecode VM"],
+    bm_cv_morph: ["web_vision_cv", 1, "Otsu/Sauvola, Morphology, Union-Find CCL & Meijster EDT"],
+    bm_cv_homography: ["web_vision_cv", 2, "Hartley-DLT RANSAC, Bicubic Warp & 2D Phase Correlation"],
+    bm_cv_color_hdr: ["web_vision_cv", 3, "5-Op HDR Tone Map, CLAHE, Bilateral & CIEDE2000"]
   };
 
   // Only describe a platform requirement when the example really needs it.
