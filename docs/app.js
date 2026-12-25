@@ -1189,6 +1189,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.72 ms Metal",
     code: `// web_film_render — zero-import NLE + Springs + Raster + Captions
 set_mode(2); step_studio(0.016);`
+  },
+  {
+    id: "broadcast_show",
+    cmdId: 54,
+    name: "Broadcast Show Studio",
+    tag: "ISOBMFF / MPEG-TS / ABR / OSC-DMX",
+    primitive: "bm_mp4_isobmff + bm_mpeg_ts + bm_dash_hls + bm_osc_dmx",
+    gpuMs: "0.77 ms",
+    wgslLines: "CMAF Box Tree + 188B MPEG-2 TS + BOLA/EWMA ABR + OSC/DMX512/Art-Net/sACN",
+    href: "./web_broadcast_show/",
+    tagline: "Broadcast packaging & show-control: ISO BMFF/CMAF muxer & seek, 188B MPEG-2 TS PAT/PMT/PES & 33-bit PTS rollover, BOLA+EWMA HLS/DASH ABR & framing-only OSC/DMX512/Art-Net 4/sACN.",
+    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.77 ms Metal",
+    code: `// web_broadcast_show — zero-import ISOBMFF + MPEG-TS + ABR + OSC/DMX
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

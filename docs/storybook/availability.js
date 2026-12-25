@@ -113,7 +113,10 @@ const StudioAvailability = (() => {
     bm_reach_blobs: ["web_reach_doors", 3, "Merkle blobs"],
     bm_motion_spring: ["web_film_render", 1, "Motion springs"],
     bm_frame_render: ["web_film_render", 2, "Frame rasterizer"],
-    bm_subtitle_caption: ["web_film_render", 3, "Karaoke captions"]
+    bm_subtitle_caption: ["web_film_render", 3, "Karaoke captions"],
+    bm_mpeg_ts: ["web_broadcast_show", 1, "MPEG-2 TS"],
+    bm_dash_hls: ["web_broadcast_show", 2, "HLS & DASH ABR"],
+    bm_osc_dmx: ["web_broadcast_show", 3, "OSC & DMX512"]
   };
 
   // Only describe a platform requirement when the example really needs it.

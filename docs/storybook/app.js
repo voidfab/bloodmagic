@@ -115,6 +115,7 @@
     { slug: "web_policy_mesh", title: "Policy Mesh Studio", pkg: "bm_policy_eval", desc: "Explicit-deny RBAC/ABAC w/ CIDR, wire-only JWS claims audit (redacted), 4 rate limiters + Vegas AIMD & circuit-breaker mesh." },
     { slug: "web_prism_canvas", title: "Prism Canvas", pkg: "bm_studio", desc: "Spatial workspace with shared headers, tabs and a live inspector." },
     { slug: "web_probe_graph", title: "Probe & Graph Studio", pkg: "bm_gi_probes", desc: "L2 SH9 GI probes, Barnes-Hut/DAG graph, scoped hotkey router & TLV/CRC32C inspector." },
+    { slug: "web_broadcast_show", title: "Broadcast Show Studio", pkg: "bm_mp4_isobmff", desc: "ISO BMFF/CMAF box muxer & seek, 188B MPEG-2 TS PAT/PMT/PES & 33-bit PTS wrap, BOLA+EWMA HLS/DASH ABR & OSC/DMX512/Art-Net/sACN show control." },
     { slug: "web_film_render", title: "Film Render Studio", pkg: "bm_film_timeline", desc: "Programmable motion-film NLE timeline (29.97 DF/60fps, precomps, EDL/OTIO), closed-form springs, live 160x100 RGBA8 SDF rasterizer & karaoke captions." },
     { slug: "web_reach_doors", title: "Reach Doors Studio", pkg: "bm_reach_pairing", desc: "Reach pairing invites & key custody, DoorSeatPool & WebTransport/WebRTC framing (redacted), 102B WoL & Presence FSM, and Merkle asset blobs." },
     { slug: "web_reach_mesh", title: "Reach Mesh Studio", pkg: "bm_reach_core", desc: "Carrier-neutral Reach wire contract (13 ALPNs, AcceptGate 4001..4009, stand-alone Door), conformance kit, AES67/video media & ConnectRace." },
