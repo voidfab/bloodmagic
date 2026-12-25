@@ -1,0 +1,2342 @@
+namespace bm_workflow_fsm
+
+/// Binary journal magic header (`"WFJ1"` in little-endian).
+pub const JOURNAL_MAGIC: u32 = 0x314a4657u32
+/// Binary checkpoint magic header (`"WFC1"` in little-endian).
+pub const CHECKPOINT_MAGIC: u32 = 0x31434657u32
+/// Binary serialization format version.
+pub const FORMAT_VERSION: u16 = 1u16
+/// Maximum events permitted in a single encoded journal.
+pub const MAX_JOURNAL_EVENTS: u64 = 1000000u64
+/// Maximum byte length permitted for an encoded journal or checkpoint.
+pub const MAX_ENCODED_BYTES: u64 = 67108864u64
+/// Maximum byte length permitted for a single string field.
+pub const MAX_STR_BYTES: u64 = 1048576u64
+/// Maximum steps permitted in a workflow definition.
+pub const MAX_WORKFLOW_STEPS: u64 = 4096u64
+
+priv const CRC32C_POLY: u64 = 0x82f63b78u64
+priv const U32_MASK: u64 = 0xffffffffu64
+priv const U64_MAX: u64 = 0xffffffffffffffffu64
+priv const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325u64
+priv const FNV_PRIME: u64 = 0x100000001b3u64
+priv const SM_INC: u64 = 0x9e3779b97f4a7c15u64
+priv const SM_MUL1: u64 = 0xbf58476d1ce4e5b9u64
+priv const SM_MUL2: u64 = 0x94d049bb133111ebu64
+
+priv const JOURNAL_HEADER_BODY_SIZE: u64 = 16u64
+priv const JOURNAL_HEADER_SIZE: u64 = 20u64
+priv const CHECKPOINT_HEADER_BODY_SIZE: u64 = 16u64
+priv const CHECKPOINT_HEADER_SIZE: u64 = 20u64
+priv const CRC_TRAILER_SIZE: u64 = 4u64
+
+/// Category of error returned by workflow validation, state reduction, or codec operations.
+@derive(Copy, Eq)
+pub enum WorkflowErrorKind {
+    EmptyWorkflow,
+    EmptyStepId,
+    DuplicateStepId,
+    MissingEntryStep,
+    UnknownStepRef,
+    UnreachableStep,
+    CycleDetected,
+    InvalidForkJoin,
+    InvalidRetryPolicy,
+    InvalidStepConfig,
+    InvalidEventSequence,
+    InvalidTransition,
+    UnknownStep,
+    WorkflowAlreadyTerminal,
+    CorruptCrc,
+    TruncatedJournal,
+    BadMagic,
+    UnsupportedVersion,
+    MalformedUtf8,
+    CapacityExceeded,
+}
+
+/// Structured error returned by `bm_workflow_fsm` APIs.
+pub struct WorkflowError {
+    pub kind: WorkflowErrorKind,
+    pub detail: str,
+}
+
+/// Constructs a `WorkflowError` with `kind` and human-readable `detail`.
+pub fn WorkflowError.new(kind: WorkflowErrorKind, detail: str) -> WorkflowError {
+    WorkflowError {
+        kind: kind,
+        detail: detail.clone(),
+    }
+}
+
+/// Retry and exponential backoff configuration for a workflow step.
+@derive(Copy, Eq)
+pub struct RetryPolicy {
+    pub base_delay_ms: u64,
+    pub max_delay_ms: u64,
+    pub max_attempts: u32,
+    pub jitter_cap_ms: u64,
+}
+
+/// Constructs a `RetryPolicy` allowing a single attempt with no retries.
+pub fn RetryPolicy.none() -> RetryPolicy {
+    RetryPolicy {
+        base_delay_ms: 0u64,
+        max_delay_ms: 0u64,
+        max_attempts: 1u32,
+        jitter_cap_ms: 0u64,
+    }
+}
+
+/// Constructs a default exponential-backoff `RetryPolicy` (3 attempts, 100ms base, 5000ms cap, 50ms jitter).
+pub fn RetryPolicy.default() -> RetryPolicy {
+    RetryPolicy {
+        base_delay_ms: 100u64,
+        max_delay_ms: 5000u64,
+        max_attempts: 3u32,
+        jitter_cap_ms: 50u64,
+    }
+}
+
+/// Constructs a custom `RetryPolicy`.
+pub fn RetryPolicy.new(
+    base_delay_ms: u64,
+    max_delay_ms: u64,
+    max_attempts: u32,
+    jitter_cap_ms: u64,
+) -> RetryPolicy {
+    RetryPolicy {
+        base_delay_ms: base_delay_ms,
+        max_delay_ms: max_delay_ms,
+        max_attempts: max_attempts,
+        jitter_cap_ms: jitter_cap_ms,
+    }
+}
+
+/// Structural kind of a step in a workflow DAG.
+@derive(Copy, Eq)
+pub enum StepKind {
+    Activity,
+    ParallelFork,
+    BarrierJoin,
+    SignalWait,
+}
+
+/// Returns the lowercase JSON tag for a `StepKind`.
+pub fn StepKind.as_str(k: StepKind) -> str {
+    match k {
+        .Activity => "activity",
+        .ParallelFork => "parallel_fork",
+        .BarrierJoin => "barrier_join",
+        .SignalWait => "signal_wait",
+    }
+}
+
+/// Definition of a single step node within a `WorkflowDef`.
+pub struct WorkflowStep {
+    pub id: str,
+    pub kind: StepKind,
+    pub action: str,
+    pub retry: RetryPolicy,
+    pub timeout_ms: u64,
+    pub compensation_action: Option<str>,
+    pub next_steps: Vec<str>,
+    pub join_from: Vec<str>,
+    pub paired_join: Option<str>,
+}
+
+/// Constructs an `Activity` workflow step.
+pub fn WorkflowStep.activity(
+    id: str,
+    action: str,
+    retry: RetryPolicy,
+    timeout_ms: u64,
+    compensation_action: Option<str>,
+    next_step: Option<str>,
+) -> WorkflowStep {
+    let nexts: Vec<str> = []
+    match next_step {
+        .Some(n) => nexts.push(n.clone()),
+        .None => {},
+    }
+    WorkflowStep {
+        id: id.clone(),
+        kind: .Activity,
+        action: action.clone(),
+        retry: retry,
+        timeout_ms: timeout_ms,
+        compensation_action: clone_opt_str(compensation_action),
+        next_steps: move nexts,
+        join_from: [],
+        paired_join: .None,
+    }
+}
+
+/// Constructs a `ParallelFork` step fanning out to `branches` and converging at `paired_join`.
+pub fn WorkflowStep.parallel_fork(
+    id: str,
+    branches: Vec<str>,
+    paired_join: str,
+) -> WorkflowStep {
+    WorkflowStep {
+        id: id.clone(),
+        kind: .ParallelFork,
+        action: "",
+        retry: RetryPolicy.none(),
+        timeout_ms: 0u64,
+        compensation_action: .None,
+        next_steps: clone_str_vec(branches),
+        join_from: [],
+        paired_join: .Some(paired_join.clone()),
+    }
+}
+
+/// Constructs a `BarrierJoin` step waiting for all `join_from` steps before advancing to `next_step`.
+pub fn WorkflowStep.barrier_join(
+    id: str,
+    join_from: Vec<str>,
+    next_step: Option<str>,
+) -> WorkflowStep {
+    let nexts: Vec<str> = []
+    match next_step {
+        .Some(n) => nexts.push(n.clone()),
+        .None => {},
+    }
+    WorkflowStep {
+        id: id.clone(),
+        kind: .BarrierJoin,
+        action: "",
+        retry: RetryPolicy.none(),
+        timeout_ms: 0u64,
+        compensation_action: .None,
+        next_steps: move nexts,
+        join_from: clone_str_vec(join_from),
+        paired_join: .None,
+    }
+}
+
+/// Constructs a `SignalWait` step waiting for external signal `signal_name`.
+pub fn WorkflowStep.signal_wait(
+    id: str,
+    signal_name: str,
+    timeout_ms: u64,
+    next_step: Option<str>,
+) -> WorkflowStep {
+    let nexts: Vec<str> = []
+    match next_step {
+        .Some(n) => nexts.push(n.clone()),
+        .None => {},
+    }
+    WorkflowStep {
+        id: id.clone(),
+        kind: .SignalWait,
+        action: signal_name.clone(),
+        retry: RetryPolicy.none(),
+        timeout_ms: timeout_ms,
+        compensation_action: .None,
+        next_steps: move nexts,
+        join_from: [],
+        paired_join: .None,
+    }
+}
+
+/// Immutable DAG specification of a durable workflow.
+pub struct WorkflowDef {
+    pub workflow_id: str,
+    pub version: u32,
+    pub entry_step: str,
+    pub steps: Vec<WorkflowStep>,
+}
+
+/// Execution lifecycle status of a single workflow step.
+@derive(Copy, Eq)
+pub enum StepStatus {
+    Pending,
+    Scheduled,
+    Running,
+    WaitingRetry,
+    WaitingSignal,
+    Succeeded,
+    Failed,
+    Compensating,
+    Compensated,
+    CompensationFailed,
+    Skipped,
+}
+
+/// Returns the stable numeric tag (`0..=10`) of a `StepStatus`.
+pub fn StepStatus.to_u8(s: StepStatus) -> u8 {
+    match s {
+        .Pending => 0u8,
+        .Scheduled => 1u8,
+        .Running => 2u8,
+        .WaitingRetry => 3u8,
+        .WaitingSignal => 4u8,
+        .Succeeded => 5u8,
+        .Failed => 6u8,
+        .Compensating => 7u8,
+        .Compensated => 8u8,
+        .CompensationFailed => 9u8,
+        .Skipped => 10u8,
+    }
+}
+
+/// Decodes a numeric tag into a `StepStatus`.
+pub fn StepStatus.from_u8(tag: u8) -> Option<StepStatus> {
+    if tag == 0u8 { .Some(.Pending) }
+    else if tag == 1u8 { .Some(.Scheduled) }
+    else if tag == 2u8 { .Some(.Running) }
+    else if tag == 3u8 { .Some(.WaitingRetry) }
+    else if tag == 4u8 { .Some(.WaitingSignal) }
+    else if tag == 5u8 { .Some(.Succeeded) }
+    else if tag == 6u8 { .Some(.Failed) }
+    else if tag == 7u8 { .Some(.Compensating) }
+    else if tag == 8u8 { .Some(.Compensated) }
+    else if tag == 9u8 { .Some(.CompensationFailed) }
+    else if tag == 10u8 { .Some(.Skipped) }
+    else { .None }
+}
+
+/// Returns the lowercase JSON name of a `StepStatus`.
+pub fn StepStatus.as_str(s: StepStatus) -> str {
+    match s {
+        .Pending => "pending",
+        .Scheduled => "scheduled",
+        .Running => "running",
+        .WaitingRetry => "waiting_retry",
+        .WaitingSignal => "waiting_signal",
+        .Succeeded => "succeeded",
+        .Failed => "failed",
+        .Compensating => "compensating",
+        .Compensated => "compensated",
+        .CompensationFailed => "compensation_failed",
+        .Skipped => "skipped",
+    }
+}
+
+/// Top-level lifecycle status of a workflow instance.
+@derive(Copy, Eq)
+pub enum WorkflowStatus {
+    Created,
+    Running,
+    Compensating,
+    Completed,
+    Compensated,
+    Failed,
+}
+
+/// Returns the stable numeric tag (`0..=5`) of a `WorkflowStatus`.
+pub fn WorkflowStatus.to_u8(s: WorkflowStatus) -> u8 {
+    match s {
+        .Created => 0u8,
+        .Running => 1u8,
+        .Compensating => 2u8,
+        .Completed => 3u8,
+        .Compensated => 4u8,
+        .Failed => 5u8,
+    }
+}
+
+/// Decodes a numeric tag into a `WorkflowStatus`.
+pub fn WorkflowStatus.from_u8(tag: u8) -> Option<WorkflowStatus> {
+    if tag == 0u8 { .Some(.Created) }
+    else if tag == 1u8 { .Some(.Running) }
+    else if tag == 2u8 { .Some(.Compensating) }
+    else if tag == 3u8 { .Some(.Completed) }
+    else if tag == 4u8 { .Some(.Compensated) }
+    else if tag == 5u8 { .Some(.Failed) }
+    else { .None }
+}
+
+/// Returns the lowercase JSON name of a `WorkflowStatus`.
+pub fn WorkflowStatus.as_str(s: WorkflowStatus) -> str {
+    match s {
+        .Created => "created",
+        .Running => "running",
+        .Compensating => "compensating",
+        .Completed => "completed",
+        .Compensated => "compensated",
+        .Failed => "failed",
+    }
+}
+
+/// Discriminant for durable workflow journal events.
+@derive(Copy, Eq)
+pub enum JournalEventKind {
+    WorkflowStarted,
+    StepDispatched,
+    StepSucceeded,
+    StepFailedTransient,
+    StepRetryScheduled,
+    StepFailedPermanent,
+    StepTimedOut,
+    SignalReceived,
+    ForkActivated,
+    BarrierSatisfied,
+    CompensationStarted,
+    CompensationDispatched,
+    CompensationSucceeded,
+    CompensationFailed,
+    WorkflowCompleted,
+    WorkflowCompensated,
+    WorkflowFailed,
+}
+
+/// Returns the stable numeric tag (`0..=16`) of a `JournalEventKind`.
+pub fn JournalEventKind.to_u8(k: JournalEventKind) -> u8 {
+    match k {
+        .WorkflowStarted => 0u8,
+        .StepDispatched => 1u8,
+        .StepSucceeded => 2u8,
+        .StepFailedTransient => 3u8,
+        .StepRetryScheduled => 4u8,
+        .StepFailedPermanent => 5u8,
+        .StepTimedOut => 6u8,
+        .SignalReceived => 7u8,
+        .ForkActivated => 8u8,
+        .BarrierSatisfied => 9u8,
+        .CompensationStarted => 10u8,
+        .CompensationDispatched => 11u8,
+        .CompensationSucceeded => 12u8,
+        .CompensationFailed => 13u8,
+        .WorkflowCompleted => 14u8,
+        .WorkflowCompensated => 15u8,
+        .WorkflowFailed => 16u8,
+    }
+}
+
+/// Decodes a numeric tag into a `JournalEventKind`.
+pub fn JournalEventKind.from_u8(tag: u8) -> Option<JournalEventKind> {
+    if tag == 0u8 { .Some(.WorkflowStarted) }
+    else if tag == 1u8 { .Some(.StepDispatched) }
+    else if tag == 2u8 { .Some(.StepSucceeded) }
+    else if tag == 3u8 { .Some(.StepFailedTransient) }
+    else if tag == 4u8 { .Some(.StepRetryScheduled) }
+    else if tag == 5u8 { .Some(.StepFailedPermanent) }
+    else if tag == 6u8 { .Some(.StepTimedOut) }
+    else if tag == 7u8 { .Some(.SignalReceived) }
+    else if tag == 8u8 { .Some(.ForkActivated) }
+    else if tag == 9u8 { .Some(.BarrierSatisfied) }
+    else if tag == 10u8 { .Some(.CompensationStarted) }
+    else if tag == 11u8 { .Some(.CompensationDispatched) }
+    else if tag == 12u8 { .Some(.CompensationSucceeded) }
+    else if tag == 13u8 { .Some(.CompensationFailed) }
+    else if tag == 14u8 { .Some(.WorkflowCompleted) }
+    else if tag == 15u8 { .Some(.WorkflowCompensated) }
+    else if tag == 16u8 { .Some(.WorkflowFailed) }
+    else { .None }
+}
+
+/// Immutable event-sourced journal record.
+pub struct JournalEvent {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub kind: JournalEventKind,
+    pub step_id: str,
+    pub attempt: u32,
+    pub payload: str,
+    pub retry_at_ms: u64,
+}
+
+/// Constructs a `JournalEvent`.
+pub fn JournalEvent.new(
+    seq: u64,
+    timestamp_ms: u64,
+    kind: JournalEventKind,
+    step_id: str,
+    attempt: u32,
+    payload: str,
+    retry_at_ms: u64,
+) -> JournalEvent {
+    JournalEvent {
+        seq: seq,
+        timestamp_ms: timestamp_ms,
+        kind: kind,
+        step_id: step_id.clone(),
+        attempt: attempt,
+        payload: payload.clone(),
+        retry_at_ms: retry_at_ms,
+    }
+}
+
+/// Per-step runtime execution state tracked inside `WorkflowState`.
+pub struct StepRuntimeState {
+    pub step_id: str,
+    pub status: StepStatus,
+    pub attempts: u32,
+    pub started_at_ms: u64,
+    pub deadline_ms: u64,
+    pub next_retry_ms: u64,
+    pub retry_scheduled: bool,
+    pub last_error: str,
+    pub output: str,
+}
+
+/// Entry on the Saga LIFO compensation stack.
+pub struct CompensationEntry {
+    pub step_id: str,
+    pub action: str,
+    pub completed_seq: u64,
+    pub status: StepStatus,
+}
+
+/// Complete deterministic runtime state of a workflow instance.
+pub struct WorkflowState {
+    pub workflow_id: str,
+    pub version: u32,
+    pub entry_step: str,
+    pub status: WorkflowStatus,
+    pub last_seq: u64,
+    pub last_timestamp_ms: u64,
+    pub steps: Vec<StepRuntimeState>,
+    pub compensation_stack: Vec<CompensationEntry>,
+    pub failure_reason: str,
+    pub failure_pending: bool,
+    pub compensation_aborted: bool,
+    pub state_hash: u64,
+    priv step_specs: Vec<WorkflowStep>,
+}
+
+/// Command emitted by `poll_commands` for the host runtime to execute.
+pub enum EngineCommand {
+    DispatchStep { step_id: str, action: str, attempt: u32, deadline_ms: u64 },
+    ScheduleRetry { step_id: str, attempt: u32, delay_ms: u64, retry_at_ms: u64 },
+    TimeoutStep { step_id: str, attempt: u32, deadline_ms: u64 },
+    DispatchCompensation { step_id: str, action: str },
+    CompleteWorkflow { workflow_id: str },
+    FailWorkflow { workflow_id: str, reason: str, compensated: bool },
+}
+
+/// Stateful durable workflow engine pairing a validated `WorkflowDef`, live `WorkflowState`, and `JournalEvent` log.
+pub struct WorkflowEngine {
+    pub def: WorkflowDef,
+    pub state: WorkflowState,
+    pub journal: Vec<JournalEvent>,
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn clone_opt_str(s: Option<str>) -> Option<str> {
+    match s {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+}
+
+priv fn clone_str_vec(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i].clone())
+    }
+    move out
+}
+
+priv fn clone_step_spec(s: WorkflowStep) -> WorkflowStep {
+    WorkflowStep {
+        id: s.id.clone(),
+        kind: s.kind,
+        action: s.action.clone(),
+        retry: s.retry,
+        timeout_ms: s.timeout_ms,
+        compensation_action: clone_opt_str(s.compensation_action),
+        next_steps: clone_str_vec(s.next_steps),
+        join_from: clone_str_vec(s.join_from),
+        paired_join: clone_opt_str(s.paired_join),
+    }
+}
+
+priv fn clone_step_specs(src: Vec<WorkflowStep>) -> Vec<WorkflowStep> {
+    let out: Vec<WorkflowStep> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(clone_step_spec(src[i]))
+    }
+    move out
+}
+
+priv fn clone_workflow_def(def: WorkflowDef) -> WorkflowDef {
+    WorkflowDef {
+        workflow_id: def.workflow_id.clone(),
+        version: def.version,
+        entry_step: def.entry_step.clone(),
+        steps: clone_step_specs(def.steps),
+    }
+}
+
+priv fn clone_step_runtime(s: StepRuntimeState) -> StepRuntimeState {
+    StepRuntimeState {
+        step_id: s.step_id.clone(),
+        status: s.status,
+        attempts: s.attempts,
+        started_at_ms: s.started_at_ms,
+        deadline_ms: s.deadline_ms,
+        next_retry_ms: s.next_retry_ms,
+        retry_scheduled: s.retry_scheduled,
+        last_error: s.last_error.clone(),
+        output: s.output.clone(),
+    }
+}
+
+priv fn clone_comp_entry(c: CompensationEntry) -> CompensationEntry {
+    CompensationEntry {
+        step_id: c.step_id.clone(),
+        action: c.action.clone(),
+        completed_seq: c.completed_seq,
+        status: c.status,
+    }
+}
+
+priv fn clone_journal_event(e: JournalEvent) -> JournalEvent {
+    JournalEvent {
+        seq: e.seq,
+        timestamp_ms: e.timestamp_ms,
+        kind: e.kind,
+        step_id: e.step_id.clone(),
+        attempt: e.attempt,
+        payload: e.payload.clone(),
+        retry_at_ms: e.retry_at_ms,
+    }
+}
+
+priv fn clone_workflow_state(st: WorkflowState) -> WorkflowState {
+    let steps_out: Vec<StepRuntimeState> = Vec.with_capacity(st.steps.len())
+    for i in 0u64..st.steps.len() {
+        steps_out.push(clone_step_runtime(st.steps[i]))
+    }
+    let comp_out: Vec<CompensationEntry> = Vec.with_capacity(st.compensation_stack.len())
+    for i in 0u64..st.compensation_stack.len() {
+        comp_out.push(clone_comp_entry(st.compensation_stack[i]))
+    }
+    WorkflowState {
+        workflow_id: st.workflow_id.clone(),
+        version: st.version,
+        entry_step: st.entry_step.clone(),
+        status: st.status,
+        last_seq: st.last_seq,
+        last_timestamp_ms: st.last_timestamp_ms,
+        steps: move steps_out,
+        compensation_stack: move comp_out,
+        failure_reason: st.failure_reason.clone(),
+        failure_pending: st.failure_pending,
+        compensation_aborted: st.compensation_aborted,
+        state_hash: st.state_hash,
+        step_specs: clone_step_specs(st.step_specs),
+    }
+}
+
+priv fn find_spec_idx(specs: Vec<WorkflowStep>, step_id: str) -> Option<u64> {
+    for i in 0u64..specs.len() {
+        if specs[i].id == step_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_runtime_idx(steps: Vec<StepRuntimeState>, step_id: str) -> Option<u64> {
+    for i in 0u64..steps.len() {
+        if steps[i].step_id == step_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn str_vec_contains(list: Vec<str>, needle: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if U64_MAX - a < b { U64_MAX } else { a + b }
+}
+
+priv fn splitmix64(x: u64) -> u64 {
+    let z = x.wrapping_add(SM_INC)
+    z = (z ^ (z >> 30u64)).wrapping_mul(SM_MUL1)
+    z = (z ^ (z >> 27u64)).wrapping_mul(SM_MUL2)
+    z ^ (z >> 31u64)
+}
+
+priv fn fnv_mix_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()).wrapping_mul(FNV_PRIME)
+}
+
+priv fn fnv_mix_u64(h_in: u64, v: u64) -> u64 {
+    let h = h_in
+    for i in 0u64..8u64 {
+        let b = ((v >> (i * 8u64)) & 0xffu64).to_u8()
+        h = fnv_mix_byte(h, b)
+    }
+    h
+}
+
+priv fn fnv_mix_str(h_in: u64, s: str) -> u64 {
+    let h = fnv_mix_u64(h_in, s.len())
+    for i in 0u64..s.len() {
+        h = fnv_mix_byte(h, s.byte(i))
+    }
+    h
+}
+
+priv fn hex_digit_lower(nib: u8) -> u8 {
+    if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+}
+
+priv fn push_u64_hex(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("0x")
+    for i in 0u64..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = ((v >> shift) & 0xfu64).to_u8()
+        out.push_byte(hex_digit_lower(nib))
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(34u8)
+}
+
+priv fn bytes_to_str_safe(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn read_u16_le(bytes: [u8], offset: u64) -> u16 {
+    let b0 = bytes[offset].to_u64()
+    let b1 = bytes[offset + 1u64].to_u64()
+    (b0 | (b1 << 8u64)).to_u16()
+}
+
+priv fn read_u32_le(bytes: [u8], offset: u64) -> u32 {
+    let b0 = bytes[offset].to_u64()
+    let b1 = bytes[offset + 1u64].to_u64()
+    let b2 = bytes[offset + 2u64].to_u64()
+    let b3 = bytes[offset + 3u64].to_u64()
+    (b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)).to_u32()
+}
+
+priv fn read_u64_le(bytes: [u8], offset: u64) -> u64 {
+    let acc = 0u64
+    for i in 0u64..8u64 {
+        acc = acc | (bytes[offset + i].to_u64() << (i * 8u64))
+    }
+    acc
+}
+
+priv fn decode_utf8_slice(bytes: [u8], offset: u64, len: u64) -> Result<str, WorkflowError> {
+    if len == 0u64 {
+        return .Ok("")
+    }
+    let buf = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        buf.push_byte(bytes[offset + i])
+    }
+    try {
+        .Ok(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(WorkflowError.new(.MalformedUtf8, "invalid UTF-8 string in binary payload"))
+    }
+}
+
+priv fn crc32c_slice(bytes: [u8], start: u64, end: u64) -> u32 {
+    let n = bytes.len()
+    let hi = if end <= n { end } else { n }
+    let lo = if start <= hi { start } else { hi }
+    let crc = U32_MASK
+    let i = lo
+    while i < hi {
+        crc = (crc ^ bytes[i].to_u64()) & U32_MASK
+        for _bit in 0u64..8u64 {
+            let mask = 0u64.wrapping_sub(crc & 1u64) & U32_MASK
+            crc = ((crc >> 1u64) ^ (CRC32C_POLY & mask)) & U32_MASK
+        }
+        i += 1u64
+    }
+    ((crc ^ U32_MASK) & U32_MASK).to_u32()
+}
+
+/// Computes the Castagnoli CRC32C checksum over `bytes`.
+pub fn crc32c(bytes: [u8]) -> u32 {
+    crc32c_slice(bytes, 0u64, bytes.len())
+}
+
+/// Computes deterministic exponential backoff plus bounded deterministic jitter in milliseconds.
+///
+/// Backoff for 1-based failed `attempt` is `min(base_delay_ms * 2^(attempt - 1), max_delay_ms)`
+/// (when `max_delay_ms > 0`), plus deterministic jitter in `[0, jitter_cap_ms]` derived from
+/// `(workflow_id, step_id, attempt)`.
+pub fn compute_retry_delay_ms(
+    policy: RetryPolicy,
+    workflow_id: str,
+    step_id: str,
+    attempt: u32,
+) -> u64 {
+    let shifts = if attempt <= 1u32 { 0u64 } else { (attempt - 1u32).to_u64() }
+    let capped_shifts = if shifts > 62u64 { 62u64 } else { shifts }
+    let delay = policy.base_delay_ms
+    let cap = policy.max_delay_ms
+    if cap > 0u64 && delay > cap {
+        delay = cap
+    }
+    for _i in 0u64..capped_shifts {
+        if cap > 0u64 {
+            if delay >= cap || cap - delay <= delay {
+                delay = cap
+                break
+            }
+            delay = delay + delay
+        } else {
+            if U64_MAX - delay <= delay {
+                delay = U64_MAX
+                break
+            }
+            delay = delay + delay
+        }
+    }
+    let jitter = if policy.jitter_cap_ms == 0u64 {
+        0u64
+    } else {
+        let h = fnv_mix_str(FNV_OFFSET_BASIS, workflow_id)
+        h = fnv_mix_str(h, step_id)
+        h = fnv_mix_u64(h, attempt.to_u64())
+        let mixed = splitmix64(h)
+        if policy.jitter_cap_ms == U64_MAX {
+            mixed
+        } else {
+            mixed % (policy.jitter_cap_ms + 1u64)
+        }
+    }
+    saturating_add_u64(delay, jitter)
+}
+
+/// Computes the deterministic 64-bit FNV-1a state digest of a `WorkflowState`.
+pub fn compute_state_hash(state: WorkflowState) -> u64 {
+    let h = fnv_mix_str(FNV_OFFSET_BASIS, state.workflow_id)
+    h = fnv_mix_u64(h, state.version.to_u64())
+    h = fnv_mix_byte(h, WorkflowStatus.to_u8(state.status))
+    h = fnv_mix_u64(h, state.last_seq)
+    h = fnv_mix_u64(h, state.last_timestamp_ms)
+    h = fnv_mix_str(h, state.failure_reason)
+    h = fnv_mix_byte(h, if state.failure_pending { 1u8 } else { 0u8 })
+    h = fnv_mix_byte(h, if state.compensation_aborted { 1u8 } else { 0u8 })
+    h = fnv_mix_u64(h, state.steps.len())
+    for i in 0u64..state.steps.len() {
+        let s = state.steps[i]
+        h = fnv_mix_str(h, s.step_id)
+        h = fnv_mix_byte(h, StepStatus.to_u8(s.status))
+        h = fnv_mix_u64(h, s.attempts.to_u64())
+        h = fnv_mix_u64(h, s.started_at_ms)
+        h = fnv_mix_u64(h, s.deadline_ms)
+        h = fnv_mix_u64(h, s.next_retry_ms)
+        h = fnv_mix_byte(h, if s.retry_scheduled { 1u8 } else { 0u8 })
+        h = fnv_mix_str(h, s.last_error)
+        h = fnv_mix_str(h, s.output)
+    }
+    h = fnv_mix_u64(h, state.compensation_stack.len())
+    for i in 0u64..state.compensation_stack.len() {
+        let c = state.compensation_stack[i]
+        h = fnv_mix_str(h, c.step_id)
+        h = fnv_mix_str(h, c.action)
+        h = fnv_mix_u64(h, c.completed_seq)
+        h = fnv_mix_byte(h, StepStatus.to_u8(c.status))
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Graph validation
+// ---------------------------------------------------------------------------
+
+priv fn can_reach(steps: Vec<WorkflowStep>, start_idx: u64, target_idx: u64) -> bool {
+    let n = steps.len()
+    let visited: Vec<bool> = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        visited.push(false)
+    }
+    let stack: Vec<u64> = [start_idx]
+    visited[start_idx] = true
+    while stack.len() > 0u64 {
+        let cur = try { stack.pop()? } catch { std.NotFound { .. } => 0u64 }
+        if cur == target_idx {
+            return true
+        }
+        let nexts = steps[cur].next_steps
+        for j in 0u64..nexts.len() {
+            match find_spec_idx(steps, nexts[j]) {
+                .Some(nidx) => {
+                    if !visited[nidx] {
+                        visited[nidx] = true
+                        stack.push(nidx)
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    false
+}
+
+priv fn has_cycle_dfs(steps: Vec<WorkflowStep>, node: u64, mut colors: Vec<u8>) -> bool {
+    colors[node] = 1u8
+    let nexts = steps[node].next_steps
+    for i in 0u64..nexts.len() {
+        match find_spec_idx(steps, nexts[i]) {
+            .Some(nidx) => {
+                if colors[nidx] == 1u8 {
+                    return true
+                }
+                if colors[nidx] == 0u8 {
+                    if has_cycle_dfs(steps, nidx, mut colors) {
+                        return true
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    colors[node] = 2u8
+    false
+}
+
+/// Validates a `WorkflowDef`: unique step IDs, valid retry policies, reachability from `entry_step`,
+/// acyclicity (DAG), and valid `ParallelFork` / `BarrierJoin` pairing.
+pub fn validate_workflow_def(def: WorkflowDef) -> Result<(), WorkflowError> {
+    if def.workflow_id.is_empty() {
+        return .Err(WorkflowError.new(.EmptyWorkflow, "workflow_id must not be empty"))
+    }
+    let n = def.steps.len()
+    if n == 0u64 {
+        return .Err(WorkflowError.new(.EmptyWorkflow, "workflow must define at least one step"))
+    }
+    if n > MAX_WORKFLOW_STEPS {
+        return .Err(WorkflowError.new(.CapacityExceeded, "workflow exceeds MAX_WORKFLOW_STEPS"))
+    }
+    if def.entry_step.is_empty() {
+        return .Err(WorkflowError.new(.MissingEntryStep, "entry_step must not be empty"))
+    }
+
+    // 1. Unique non-empty step IDs + per-step policy/config validation.
+    for i in 0u64..n {
+        let s = def.steps[i]
+        if s.id.is_empty() {
+            return .Err(WorkflowError.new(.EmptyStepId, "step id must not be empty"))
+        }
+        for j in 0u64..i {
+            if def.steps[j].id == s.id {
+                return .Err(WorkflowError.new(.DuplicateStepId, "duplicate step id"))
+            }
+        }
+        if s.retry.max_attempts == 0u32 {
+            return .Err(WorkflowError.new(.InvalidRetryPolicy, "max_attempts must be >= 1"))
+        }
+        if s.retry.max_delay_ms > 0u64 && s.retry.base_delay_ms > s.retry.max_delay_ms {
+            return .Err(WorkflowError.new(.InvalidRetryPolicy, "base_delay_ms exceeds max_delay_ms"))
+        }
+        match s.kind {
+            .Activity => {
+                if s.action.is_empty() {
+                    return .Err(WorkflowError.new(.InvalidStepConfig, "activity step requires non-empty action"))
+                }
+                if s.next_steps.len() > 1u64 {
+                    return .Err(WorkflowError.new(.InvalidStepConfig, "activity step may have at most one next_step"))
+                }
+                if s.join_from.len() > 0u64 || s.paired_join.is_some() {
+                    return .Err(WorkflowError.new(.InvalidForkJoin, "activity step must not set fork/join fields"))
+                }
+            },
+            .SignalWait => {
+                if s.action.is_empty() {
+                    return .Err(WorkflowError.new(.InvalidStepConfig, "signal_wait step requires non-empty signal name"))
+                }
+                if s.next_steps.len() > 1u64 {
+                    return .Err(WorkflowError.new(.InvalidStepConfig, "signal_wait step may have at most one next_step"))
+                }
+                if s.join_from.len() > 0u64 || s.paired_join.is_some() {
+                    return .Err(WorkflowError.new(.InvalidForkJoin, "signal_wait step must not set fork/join fields"))
+                }
+            },
+            .ParallelFork => {
+                if s.next_steps.len() < 2u64 {
+                    return .Err(WorkflowError.new(.InvalidForkJoin, "parallel_fork requires at least 2 branches"))
+                }
+                if s.join_from.len() > 0u64 {
+                    return .Err(WorkflowError.new(.InvalidForkJoin, "parallel_fork must not set join_from"))
+                }
+                if s.paired_join.is_none() {
+                    return .Err(WorkflowError.new(.InvalidForkJoin, "parallel_fork requires paired_join"))
+                }
+            },
+            .BarrierJoin => {
+                if s.join_from.len() < 2u64 {
+                    return .Err(WorkflowError.new(.InvalidForkJoin, "barrier_join requires at least 2 join_from steps"))
+                }
+                if s.next_steps.len() > 1u64 {
+                    return .Err(WorkflowError.new(.InvalidStepConfig, "barrier_join may have at most one next_step"))
+                }
+                if s.paired_join.is_some() {
+                    return .Err(WorkflowError.new(.InvalidForkJoin, "barrier_join must not set paired_join"))
+                }
+            },
+        }
+        // Check duplicate outgoing targets and unknown targets.
+        for j in 0u64..s.next_steps.len() {
+            let tgt = s.next_steps[j]
+            if tgt == s.id {
+                return .Err(WorkflowError.new(.CycleDetected, "self-loop on step"))
+            }
+            if find_spec_idx(def.steps, tgt).is_none() {
+                return .Err(WorkflowError.new(.UnknownStepRef, "next_steps references unknown step"))
+            }
+            for k in 0u64..j {
+                if s.next_steps[k] == tgt {
+                    return .Err(WorkflowError.new(.InvalidStepConfig, "duplicate target in next_steps"))
+                }
+            }
+        }
+        // Check join_from uniqueness and references.
+        for j in 0u64..s.join_from.len() {
+            let src_id = s.join_from[j]
+            if src_id == s.id {
+                return .Err(WorkflowError.new(.CycleDetected, "barrier_join cannot join from itself"))
+            }
+            if find_spec_idx(def.steps, src_id).is_none() {
+                return .Err(WorkflowError.new(.UnknownStepRef, "join_from references unknown step"))
+            }
+            for k in 0u64..j {
+                if s.join_from[k] == src_id {
+                    return .Err(WorkflowError.new(.InvalidForkJoin, "duplicate step in join_from"))
+                }
+            }
+        }
+    }
+
+    // 2. Entry step must exist.
+    let entry_idx = match find_spec_idx(def.steps, def.entry_step) {
+        .Some(idx) => idx,
+        .None => return .Err(WorkflowError.new(.MissingEntryStep, "entry_step not found in steps")),
+    }
+
+    // 3. Cycle detection (3-color DFS across all nodes).
+    let colors: Vec<u8> = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        colors.push(0u8)
+    }
+    for i in 0u64..n {
+        if colors[i] == 0u8 {
+            if has_cycle_dfs(def.steps, i, mut colors) {
+                return .Err(WorkflowError.new(.CycleDetected, "cycle detected in workflow graph"))
+            }
+        }
+    }
+
+    // 4. Reachability from entry_step.
+    let visited: Vec<bool> = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        visited.push(false)
+    }
+    let stack: Vec<u64> = [entry_idx]
+    visited[entry_idx] = true
+    while stack.len() > 0u64 {
+        let cur = try { stack.pop()? } catch { std.NotFound { .. } => 0u64 }
+        let nexts = def.steps[cur].next_steps
+        for j in 0u64..nexts.len() {
+            match find_spec_idx(def.steps, nexts[j]) {
+                .Some(nidx) => {
+                    if !visited[nidx] {
+                        visited[nidx] = true
+                        stack.push(nidx)
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    for i in 0u64..n {
+        if !visited[i] {
+            return .Err(WorkflowError.new(.UnreachableStep, "step is unreachable from entry_step"))
+        }
+    }
+
+    // 5. Fork / Join pair verification.
+    let join_paired_count: Vec<u32> = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        join_paired_count.push(0u32)
+    }
+    for i in 0u64..n {
+        let s = def.steps[i]
+        if s.kind == .ParallelFork {
+            let jid = match s.paired_join {
+                .Some(v) => v,
+                .None => return .Err(WorkflowError.new(.InvalidForkJoin, "parallel_fork missing paired_join")),
+            }
+            let jidx = match find_spec_idx(def.steps, jid) {
+                .Some(idx) => idx,
+                .None => return .Err(WorkflowError.new(.InvalidForkJoin, "paired_join does not exist")),
+            }
+            if def.steps[jidx].kind != .BarrierJoin {
+                return .Err(WorkflowError.new(.InvalidForkJoin, "paired_join must target a barrier_join step"))
+            }
+            join_paired_count[jidx] = join_paired_count[jidx] + 1u32
+            // Every fork branch must be able to reach the paired join.
+            for b in 0u64..s.next_steps.len() {
+                let bidx = match find_spec_idx(def.steps, s.next_steps[b]) {
+                    .Some(idx) => idx,
+                    .None => return .Err(WorkflowError.new(.UnknownStepRef, "fork branch not found")),
+                }
+                if !can_reach(def.steps, bidx, jidx) {
+                    return .Err(WorkflowError.new(.InvalidForkJoin, "parallel_fork branch does not converge at paired_join"))
+                }
+            }
+            // Every join_from step of the paired join must be reachable from the fork and point directly to the join.
+            let jf = def.steps[jidx].join_from
+            for k in 0u64..jf.len() {
+                let fidx = match find_spec_idx(def.steps, jf[k]) {
+                    .Some(idx) => idx,
+                    .None => return .Err(WorkflowError.new(.UnknownStepRef, "join_from step not found")),
+                }
+                if !can_reach(def.steps, i, fidx) {
+                    return .Err(WorkflowError.new(.InvalidForkJoin, "join_from step is not reachable from paired parallel_fork"))
+                }
+                if !str_vec_contains(def.steps[fidx].next_steps, jid) {
+                    return .Err(WorkflowError.new(.InvalidForkJoin, "join_from step must connect directly to barrier_join"))
+                }
+            }
+        }
+    }
+    for i in 0u64..n {
+        if def.steps[i].kind == .BarrierJoin {
+            if join_paired_count[i] != 1u32 {
+                return .Err(WorkflowError.new(.InvalidForkJoin, "barrier_join must be paired with exactly one parallel_fork"))
+            }
+        }
+    }
+
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Initial state & pure event-sourced reducer
+// ---------------------------------------------------------------------------
+
+/// Creates the initial `WorkflowState` (status `Created`, `last_seq = 0`) for a validated `WorkflowDef`.
+pub fn WorkflowState.initial(def: WorkflowDef) -> Result<WorkflowState, WorkflowError> {
+    validate_workflow_def(def)?
+    let steps_rt: Vec<StepRuntimeState> = Vec.with_capacity(def.steps.len())
+    for i in 0u64..def.steps.len() {
+        steps_rt.push(StepRuntimeState {
+            step_id: def.steps[i].id.clone(),
+            status: .Pending,
+            attempts: 0u32,
+            started_at_ms: 0u64,
+            deadline_ms: 0u64,
+            next_retry_ms: 0u64,
+            retry_scheduled: false,
+            last_error: "",
+            output: "",
+        })
+    }
+    let st = WorkflowState {
+        workflow_id: def.workflow_id.clone(),
+        version: def.version,
+        entry_step: def.entry_step.clone(),
+        status: .Created,
+        last_seq: 0u64,
+        last_timestamp_ms: 0u64,
+        steps: move steps_rt,
+        compensation_stack: [],
+        failure_reason: "",
+        failure_pending: false,
+        compensation_aborted: false,
+        state_hash: 0u64,
+        step_specs: clone_step_specs(def.steps),
+    }
+    st.state_hash = compute_state_hash(st)
+    .Ok(st)
+}
+
+/// Looks up the runtime status of `step_id` in `state`.
+pub fn WorkflowState.step_status(state: WorkflowState, step_id: str) -> Option<StepStatus> {
+    match find_runtime_idx(state.steps, step_id) {
+        .Some(idx) => .Some(state.steps[idx].status),
+        .None => .None,
+    }
+}
+
+priv fn is_terminal_workflow(status: WorkflowStatus) -> bool {
+    status == .Completed || status == .Compensated || status == .Failed
+}
+
+priv fn all_join_predecessors_succeeded(state: WorkflowState, join_idx: u64) -> bool {
+    let jf = state.step_specs[join_idx].join_from
+    for i in 0u64..jf.len() {
+        match find_runtime_idx(state.steps, jf[i]) {
+            .Some(ridx) => {
+                if state.steps[ridx].status != .Succeeded {
+                    return false
+                }
+            },
+            .None => return false,
+        }
+    }
+    true
+}
+
+priv fn activate_step_recursive(mut state: WorkflowState, step_id: str, now_ms: u64) {
+    let idx = match find_runtime_idx(state.steps, step_id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let spec = state.step_specs[idx]
+    match spec.kind {
+        .Activity => {
+            if state.steps[idx].status == .Pending {
+                state.steps[idx].status = .Scheduled
+            }
+        },
+        .SignalWait => {
+            if state.steps[idx].status == .Pending {
+                state.steps[idx].status = .WaitingSignal
+                state.steps[idx].started_at_ms = now_ms
+                state.steps[idx].deadline_ms = if spec.timeout_ms > 0u64 {
+                    saturating_add_u64(now_ms, spec.timeout_ms)
+                } else {
+                    0u64
+                }
+            }
+        },
+        .ParallelFork => {
+            if state.steps[idx].status == .Pending || state.steps[idx].status == .Scheduled {
+                state.steps[idx].status = .Succeeded
+                let branches = clone_str_vec(spec.next_steps)
+                for b in 0u64..branches.len() {
+                    activate_step_recursive(mut state, branches[b], now_ms)
+                }
+            }
+        },
+        .BarrierJoin => {
+            if state.steps[idx].status == .Pending && all_join_predecessors_succeeded(state, idx) {
+                state.steps[idx].status = .Succeeded
+                let nexts = clone_str_vec(spec.next_steps)
+                for k in 0u64..nexts.len() {
+                    activate_step_recursive(mut state, nexts[k], now_ms)
+                }
+            }
+        },
+    }
+}
+
+priv fn advance_downstream(mut state: WorkflowState, idx: u64, now_ms: u64) {
+    let nexts = clone_str_vec(state.step_specs[idx].next_steps)
+    for i in 0u64..nexts.len() {
+        activate_step_recursive(mut state, nexts[i], now_ms)
+    }
+}
+
+priv fn push_compensation_if_configured(mut state: WorkflowState, idx: u64, seq: u64) {
+    match state.step_specs[idx].compensation_action {
+        .Some(act) => {
+            if !act.is_empty() {
+                state.compensation_stack.push(CompensationEntry {
+                    step_id: state.step_specs[idx].id.clone(),
+                    action: act.clone(),
+                    completed_seq: seq,
+                    status: .Pending,
+                })
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn has_uncompensated_entries(stack: Vec<CompensationEntry>) -> bool {
+    for i in 0u64..stack.len() {
+        if stack[i].status == .Pending || stack[i].status == .Compensating {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trigger_permanent_failure(mut state: WorkflowState, reason: str) {
+    if state.failure_reason.is_empty() {
+        state.failure_reason = reason.clone()
+    }
+    for i in 0u64..state.steps.len() {
+        let st = state.steps[i].status
+        if st == .Pending || st == .Scheduled || st == .WaitingRetry || st == .WaitingSignal {
+            state.steps[i].status = .Skipped
+            state.steps[i].retry_scheduled = false
+            state.steps[i].next_retry_ms = 0u64
+        }
+    }
+    if has_uncompensated_entries(state.compensation_stack) {
+        state.status = .Compensating
+        state.failure_pending = false
+    } else {
+        state.failure_pending = true
+    }
+}
+
+priv fn find_top_comp_entry_for_step(stack: Vec<CompensationEntry>, step_id: str) -> Option<u64> {
+    let n = stack.len()
+    for offset in 0u64..n {
+        let i = n - 1u64 - offset
+        if stack[i].step_id == step_id && (stack[i].status == .Pending || stack[i].status == .Compensating) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn top_active_comp_index(stack: Vec<CompensationEntry>) -> Option<u64> {
+    let n = stack.len()
+    for offset in 0u64..n {
+        let i = n - 1u64 - offset
+        let s = stack[i].status
+        if s == .Pending || s == .Compensating {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Pure event-sourced reducer: applies `event` to `state` and returns the next deterministic `WorkflowState`.
+pub fn apply_event(state: WorkflowState, event: JournalEvent) -> Result<WorkflowState, WorkflowError> {
+    if event.seq != state.last_seq + 1u64 {
+        return .Err(WorkflowError.new(.InvalidEventSequence, "event seq must equal last_seq + 1"))
+    }
+    if event.timestamp_ms < state.last_timestamp_ms {
+        return .Err(WorkflowError.new(.InvalidEventSequence, "event timestamp_ms must be monotonic"))
+    }
+    if is_terminal_workflow(state.status) {
+        return .Err(WorkflowError.new(.WorkflowAlreadyTerminal, "cannot apply event to terminal workflow"))
+    }
+
+    let next = clone_workflow_state(state)
+    next.last_seq = event.seq
+    next.last_timestamp_ms = event.timestamp_ms
+
+    match event.kind {
+        .WorkflowStarted => {
+            if next.status != .Created {
+                return .Err(WorkflowError.new(.InvalidTransition, "workflow already started"))
+            }
+            next.status = .Running
+            activate_step_recursive(mut next, next.entry_step.clone(), event.timestamp_ms)
+        },
+        .StepDispatched => {
+            if next.status != .Running {
+                return .Err(WorkflowError.new(.InvalidTransition, "step dispatch requires Running workflow"))
+            }
+            let idx = match find_runtime_idx(next.steps, event.step_id) {
+                .Some(i) => i,
+                .None => return .Err(WorkflowError.new(.UnknownStep, "unknown step_id in StepDispatched")),
+            }
+            let cur_st = next.steps[idx].status
+            if cur_st != .Scheduled && cur_st != .WaitingRetry {
+                return .Err(WorkflowError.new(.InvalidTransition, "step must be Scheduled or WaitingRetry to dispatch"))
+            }
+            let expected_attempt = next.steps[idx].attempts + 1u32
+            if event.attempt != expected_attempt {
+                return .Err(WorkflowError.new(.InvalidTransition, "dispatch attempt must increment by 1"))
+            }
+            if event.attempt > next.step_specs[idx].retry.max_attempts {
+                return .Err(WorkflowError.new(.InvalidTransition, "dispatch attempt exceeds max_attempts"))
+            }
+            let tmo = next.step_specs[idx].timeout_ms
+            next.steps[idx].status = .Running
+            next.steps[idx].attempts = event.attempt
+            next.steps[idx].started_at_ms = event.timestamp_ms
+            next.steps[idx].deadline_ms = if tmo > 0u64 {
+                saturating_add_u64(event.timestamp_ms, tmo)
+            } else {
+                0u64
+            }
+            next.steps[idx].retry_scheduled = false
+            next.steps[idx].next_retry_ms = 0u64
+        },
+        .StepSucceeded => {
+            if next.status != .Running && next.status != .Compensating {
+                return .Err(WorkflowError.new(.InvalidTransition, "step success requires Running or Compensating workflow"))
+            }
+            let idx = match find_runtime_idx(next.steps, event.step_id) {
+                .Some(i) => i,
+                .None => return .Err(WorkflowError.new(.UnknownStep, "unknown step_id in StepSucceeded")),
+            }
+            if next.steps[idx].status != .Running {
+                return .Err(WorkflowError.new(.InvalidTransition, "step must be Running to succeed"))
+            }
+            next.steps[idx].status = .Succeeded
+            next.steps[idx].output = event.payload.clone()
+            next.steps[idx].deadline_ms = 0u64
+            push_compensation_if_configured(mut next, idx, event.seq)
+            if next.status == .Running {
+                advance_downstream(mut next, idx, event.timestamp_ms)
+            }
+        },
+        .StepFailedTransient => {
+            if next.status != .Running && next.status != .Compensating {
+                return .Err(WorkflowError.new(.InvalidTransition, "transient failure requires Running or Compensating workflow"))
+            }
+            let idx = match find_runtime_idx(next.steps, event.step_id) {
+                .Some(i) => i,
+                .None => return .Err(WorkflowError.new(.UnknownStep, "unknown step_id in StepFailedTransient")),
+            }
+            if next.steps[idx].status != .Running {
+                return .Err(WorkflowError.new(.InvalidTransition, "step must be Running to fail transiently"))
+            }
+            next.steps[idx].last_error = event.payload.clone()
+            next.steps[idx].deadline_ms = 0u64
+            if next.status == .Compensating {
+                next.steps[idx].status = .Failed
+            } else if next.steps[idx].attempts < next.step_specs[idx].retry.max_attempts {
+                next.steps[idx].status = .WaitingRetry
+                next.steps[idx].retry_scheduled = false
+                next.steps[idx].next_retry_ms = 0u64
+            } else {
+                next.steps[idx].status = .Failed
+                let reason = if event.payload.is_empty() { "retries_exhausted" } else { event.payload.clone() }
+                trigger_permanent_failure(mut next, reason)
+            }
+        },
+        .StepRetryScheduled => {
+            if next.status != .Running {
+                return .Err(WorkflowError.new(.InvalidTransition, "retry schedule requires Running workflow"))
+            }
+            let idx = match find_runtime_idx(next.steps, event.step_id) {
+                .Some(i) => i,
+                .None => return .Err(WorkflowError.new(.UnknownStep, "unknown step_id in StepRetryScheduled")),
+            }
+            if next.steps[idx].status != .WaitingRetry {
+                return .Err(WorkflowError.new(.InvalidTransition, "step must be WaitingRetry to schedule retry"))
+            }
+            next.steps[idx].retry_scheduled = true
+            next.steps[idx].next_retry_ms = event.retry_at_ms
+        },
+        .StepFailedPermanent => {
+            if next.status != .Running && next.status != .Compensating {
+                return .Err(WorkflowError.new(.InvalidTransition, "permanent failure requires Running or Compensating workflow"))
+            }
+            let idx = match find_runtime_idx(next.steps, event.step_id) {
+                .Some(i) => i,
+                .None => return .Err(WorkflowError.new(.UnknownStep, "unknown step_id in StepFailedPermanent")),
+            }
+            let st = next.steps[idx].status
+            if st != .Running && st != .Scheduled && st != .WaitingRetry && st != .WaitingSignal {
+                return .Err(WorkflowError.new(.InvalidTransition, "step is not in a failable state"))
+            }
+            next.steps[idx].status = .Failed
+            next.steps[idx].deadline_ms = 0u64
+            next.steps[idx].retry_scheduled = false
+            next.steps[idx].next_retry_ms = 0u64
+            let reason = if event.payload.is_empty() { "permanent_failure" } else { event.payload.clone() }
+            next.steps[idx].last_error = reason.clone()
+            trigger_permanent_failure(mut next, reason)
+        },
+        .StepTimedOut => {
+            if next.status != .Running && next.status != .Compensating {
+                return .Err(WorkflowError.new(.InvalidTransition, "step timeout requires Running or Compensating workflow"))
+            }
+            let idx = match find_runtime_idx(next.steps, event.step_id) {
+                .Some(i) => i,
+                .None => return .Err(WorkflowError.new(.UnknownStep, "unknown step_id in StepTimedOut")),
+            }
+            let st = next.steps[idx].status
+            if st != .Running && st != .WaitingSignal {
+                return .Err(WorkflowError.new(.InvalidTransition, "step must be Running or WaitingSignal to time out"))
+            }
+            let reason = if event.payload.is_empty() { "step_timed_out" } else { event.payload.clone() }
+            next.steps[idx].last_error = reason.clone()
+            next.steps[idx].deadline_ms = 0u64
+            if next.status == .Compensating {
+                next.steps[idx].status = .Failed
+            } else if next.step_specs[idx].kind == .Activity
+                && next.steps[idx].attempts < next.step_specs[idx].retry.max_attempts
+            {
+                next.steps[idx].status = .WaitingRetry
+                next.steps[idx].retry_scheduled = false
+                next.steps[idx].next_retry_ms = 0u64
+            } else {
+                next.steps[idx].status = .Failed
+                trigger_permanent_failure(mut next, reason)
+            }
+        },
+        .SignalReceived => {
+            if next.status != .Running {
+                return .Err(WorkflowError.new(.InvalidTransition, "signal receipt requires Running workflow"))
+            }
+            let idx = match find_runtime_idx(next.steps, event.step_id) {
+                .Some(i) => i,
+                .None => return .Err(WorkflowError.new(.UnknownStep, "unknown step_id in SignalReceived")),
+            }
+            if next.steps[idx].status != .WaitingSignal {
+                return .Err(WorkflowError.new(.InvalidTransition, "step must be WaitingSignal to receive signal"))
+            }
+            next.steps[idx].status = .Succeeded
+            next.steps[idx].output = event.payload.clone()
+            next.steps[idx].deadline_ms = 0u64
+            push_compensation_if_configured(mut next, idx, event.seq)
+            advance_downstream(mut next, idx, event.timestamp_ms)
+        },
+        .ForkActivated => {
+            if next.status != .Running {
+                return .Err(WorkflowError.new(.InvalidTransition, "fork activation requires Running workflow"))
+            }
+            let idx = match find_runtime_idx(next.steps, event.step_id) {
+                .Some(i) => i,
+                .None => return .Err(WorkflowError.new(.UnknownStep, "unknown step_id in ForkActivated")),
+            }
+            if next.step_specs[idx].kind != .ParallelFork {
+                return .Err(WorkflowError.new(.InvalidTransition, "ForkActivated target must be ParallelFork"))
+            }
+            activate_step_recursive(mut next, event.step_id, event.timestamp_ms)
+        },
+        .BarrierSatisfied => {
+            if next.status != .Running {
+                return .Err(WorkflowError.new(.InvalidTransition, "barrier satisfaction requires Running workflow"))
+            }
+            let idx = match find_runtime_idx(next.steps, event.step_id) {
+                .Some(i) => i,
+                .None => return .Err(WorkflowError.new(.UnknownStep, "unknown step_id in BarrierSatisfied")),
+            }
+            if next.step_specs[idx].kind != .BarrierJoin {
+                return .Err(WorkflowError.new(.InvalidTransition, "BarrierSatisfied target must be BarrierJoin"))
+            }
+            if !all_join_predecessors_succeeded(next, idx) {
+                return .Err(WorkflowError.new(.InvalidTransition, "barrier predecessors have not all succeeded"))
+            }
+            activate_step_recursive(mut next, event.step_id, event.timestamp_ms)
+        },
+        .CompensationStarted => {
+            if next.status != .Running && next.status != .Compensating {
+                return .Err(WorkflowError.new(.InvalidTransition, "cannot start compensation from current workflow status"))
+            }
+            let reason = if event.payload.is_empty() { "compensation_started" } else { event.payload.clone() }
+            trigger_permanent_failure(mut next, reason)
+        },
+        .CompensationDispatched => {
+            if next.status != .Compensating {
+                return .Err(WorkflowError.new(.InvalidTransition, "compensation dispatch requires Compensating workflow"))
+            }
+            let top_idx = match top_active_comp_index(next.compensation_stack) {
+                .Some(i) => i,
+                .None => return .Err(WorkflowError.new(.InvalidTransition, "no pending compensation on stack")),
+            }
+            if next.compensation_stack[top_idx].step_id != event.step_id {
+                return .Err(WorkflowError.new(.InvalidTransition, "compensation dispatch must follow strict LIFO order"))
+            }
+            if next.compensation_stack[top_idx].status != .Pending {
+                return .Err(WorkflowError.new(.InvalidTransition, "top compensation already dispatched"))
+            }
+            next.compensation_stack[top_idx].status = .Compensating
+            match find_runtime_idx(next.steps, event.step_id) {
+                .Some(ridx) => { next.steps[ridx].status = .Compensating },
+                .None => {},
+            }
+        },
+        .CompensationSucceeded => {
+            if next.status != .Compensating {
+                return .Err(WorkflowError.new(.InvalidTransition, "compensation success requires Compensating workflow"))
+            }
+            let cidx = match find_top_comp_entry_for_step(next.compensation_stack, event.step_id) {
+                .Some(i) => i,
+                .None => return .Err(WorkflowError.new(.InvalidTransition, "no active compensation entry for step")),
+            }
+            if next.compensation_stack[cidx].status != .Compensating {
+                return .Err(WorkflowError.new(.InvalidTransition, "compensation must be dispatched before succeeding"))
+            }
+            next.compensation_stack[cidx].status = .Compensated
+            match find_runtime_idx(next.steps, event.step_id) {
+                .Some(ridx) => { next.steps[ridx].status = .Compensated },
+                .None => {},
+            }
+            if !has_uncompensated_entries(next.compensation_stack) && !next.compensation_aborted {
+                next.status = .Compensated
+            }
+        },
+        .CompensationFailed => {
+            if next.status != .Compensating {
+                return .Err(WorkflowError.new(.InvalidTransition, "compensation failure requires Compensating workflow"))
+            }
+            let cidx = match find_top_comp_entry_for_step(next.compensation_stack, event.step_id) {
+                .Some(i) => i,
+                .None => return .Err(WorkflowError.new(.InvalidTransition, "no active compensation entry for step")),
+            }
+            if next.compensation_stack[cidx].status != .Compensating {
+                return .Err(WorkflowError.new(.InvalidTransition, "compensation must be dispatched before failing"))
+            }
+            next.compensation_stack[cidx].status = .CompensationFailed
+            next.compensation_aborted = true
+            next.failure_pending = true
+            if !event.payload.is_empty() {
+                next.failure_reason = event.payload.clone()
+            }
+            match find_runtime_idx(next.steps, event.step_id) {
+                .Some(ridx) => {
+                    next.steps[ridx].status = .CompensationFailed
+                    next.steps[ridx].last_error = event.payload.clone()
+                },
+                .None => {},
+            }
+        },
+        .WorkflowCompleted => {
+            if next.status != .Running {
+                return .Err(WorkflowError.new(.InvalidTransition, "WorkflowCompleted requires Running workflow"))
+            }
+            for i in 0u64..next.steps.len() {
+                if next.steps[i].status != .Succeeded {
+                    return .Err(WorkflowError.new(.InvalidTransition, "cannot complete workflow while steps remain incomplete"))
+                }
+            }
+            next.status = .Completed
+        },
+        .WorkflowCompensated => {
+            if next.status != .Compensating {
+                return .Err(WorkflowError.new(.InvalidTransition, "WorkflowCompensated requires Compensating workflow"))
+            }
+            if has_uncompensated_entries(next.compensation_stack) || next.compensation_aborted {
+                return .Err(WorkflowError.new(.InvalidTransition, "cannot mark Compensated while compensations remain pending or failed"))
+            }
+            next.status = .Compensated
+        },
+        .WorkflowFailed => {
+            if next.status != .Running && next.status != .Compensating {
+                return .Err(WorkflowError.new(.InvalidTransition, "WorkflowFailed requires Running or Compensating workflow"))
+            }
+            if !event.payload.is_empty() {
+                next.failure_reason = event.payload.clone()
+            }
+            next.failure_pending = false
+            next.status = .Failed
+        },
+    }
+
+    next.state_hash = compute_state_hash(next)
+    .Ok(next)
+}
+
+/// Deterministically replays a full `events` journal from the initial state of `def`.
+pub fn replay_journal(def: WorkflowDef, events: Vec<JournalEvent>) -> Result<WorkflowState, WorkflowError> {
+    let st = WorkflowState.initial(def)?
+    for i in 0u64..events.len() {
+        st = apply_event(st, events[i])?
+    }
+    .Ok(st)
+}
+
+/// Deterministically replays a journal `tail` starting from an existing `checkpoint` state.
+///
+/// Events with `seq <= checkpoint.last_seq` are skipped; remaining events must form a contiguous
+/// sequence beginning at `checkpoint.last_seq + 1`.
+pub fn replay_from_checkpoint(
+    checkpoint: WorkflowState,
+    tail: Vec<JournalEvent>,
+) -> Result<WorkflowState, WorkflowError> {
+    let st = clone_workflow_state(checkpoint)
+    for i in 0u64..tail.len() {
+        if tail[i].seq <= st.last_seq {
+            continue
+        }
+        st = apply_event(st, tail[i])?
+    }
+    .Ok(st)
+}
+
+// ---------------------------------------------------------------------------
+// Command polling
+// ---------------------------------------------------------------------------
+
+/// Inspects `def`, `state`, and logical clock `now_ms` to produce the exact deterministic list of
+/// `EngineCommand` actions the host runtime should execute next.
+pub fn poll_commands(def: WorkflowDef, state: WorkflowState, now_ms: u64) -> Vec<EngineCommand> {
+    let cmds: Vec<EngineCommand> = []
+    if is_terminal_workflow(state.status) || state.status == .Created {
+        return move cmds
+    }
+
+    if state.status == .Compensating {
+        if state.compensation_aborted {
+            cmds.push(.FailWorkflow {
+                workflow_id: state.workflow_id.clone(),
+                reason: state.failure_reason.clone(),
+                compensated: false,
+            })
+            return move cmds
+        }
+        match top_active_comp_index(state.compensation_stack) {
+            .Some(top_idx) => {
+                let entry = state.compensation_stack[top_idx]
+                if entry.status == .Pending {
+                    cmds.push(.DispatchCompensation {
+                        step_id: entry.step_id.clone(),
+                        action: entry.action.clone(),
+                    })
+                }
+            },
+            .None => {
+                cmds.push(.FailWorkflow {
+                    workflow_id: state.workflow_id.clone(),
+                    reason: state.failure_reason.clone(),
+                    compensated: true,
+                })
+            },
+        }
+        return move cmds
+    }
+
+    // Running state: check if permanent failure with empty compensation stack awaits FailWorkflow.
+    if state.failure_pending {
+        cmds.push(.FailWorkflow {
+            workflow_id: state.workflow_id.clone(),
+            reason: state.failure_reason.clone(),
+            compensated: false,
+        })
+        return move cmds
+    }
+
+    // Check every step in deterministic definition order.
+    let all_succeeded = true
+    for i in 0u64..state.steps.len() {
+        let rt = state.steps[i]
+        let spec_idx = match find_spec_idx(def.steps, rt.step_id) {
+            .Some(si) => si,
+            .None => continue,
+        }
+        let spec = def.steps[spec_idx]
+        if rt.status != .Succeeded {
+            all_succeeded = false
+        }
+        match rt.status {
+            .Scheduled => {
+                if spec.kind == .Activity {
+                    let next_attempt = rt.attempts + 1u32
+                    let dl = if spec.timeout_ms > 0u64 {
+                        saturating_add_u64(now_ms, spec.timeout_ms)
+                    } else {
+                        0u64
+                    }
+                    cmds.push(.DispatchStep {
+                        step_id: rt.step_id.clone(),
+                        action: spec.action.clone(),
+                        attempt: next_attempt,
+                        deadline_ms: dl,
+                    })
+                }
+            },
+            .Running => {
+                if rt.deadline_ms > 0u64 && now_ms >= rt.deadline_ms {
+                    cmds.push(.TimeoutStep {
+                        step_id: rt.step_id.clone(),
+                        attempt: rt.attempts,
+                        deadline_ms: rt.deadline_ms,
+                    })
+                }
+            },
+            .WaitingSignal => {
+                if rt.deadline_ms > 0u64 && now_ms >= rt.deadline_ms {
+                    cmds.push(.TimeoutStep {
+                        step_id: rt.step_id.clone(),
+                        attempt: rt.attempts,
+                        deadline_ms: rt.deadline_ms,
+                    })
+                }
+            },
+            .WaitingRetry => {
+                if !rt.retry_scheduled {
+                    let delay = compute_retry_delay_ms(spec.retry, state.workflow_id, rt.step_id, rt.attempts)
+                    let ready_at = saturating_add_u64(now_ms, delay)
+                    cmds.push(.ScheduleRetry {
+                        step_id: rt.step_id.clone(),
+                        attempt: rt.attempts + 1u32,
+                        delay_ms: delay,
+                        retry_at_ms: ready_at,
+                    })
+                } else if now_ms >= rt.next_retry_ms {
+                    let next_attempt = rt.attempts + 1u32
+                    let dl = if spec.timeout_ms > 0u64 {
+                        saturating_add_u64(now_ms, spec.timeout_ms)
+                    } else {
+                        0u64
+                    }
+                    cmds.push(.DispatchStep {
+                        step_id: rt.step_id.clone(),
+                        action: spec.action.clone(),
+                        attempt: next_attempt,
+                        deadline_ms: dl,
+                    })
+                }
+            },
+            _ => {},
+        }
+    }
+
+    if all_succeeded && state.steps.len() > 0u64 {
+        cmds.push(.CompleteWorkflow {
+            workflow_id: state.workflow_id.clone(),
+        })
+    }
+
+    move cmds
+}
+
+// ---------------------------------------------------------------------------
+// Binary Journal & Checkpoint codecs with CRC32C integrity checks
+// ---------------------------------------------------------------------------
+
+/// Encodes `events` into a deterministic little-endian binary frame protected by header, per-record,
+/// and whole-journal CRC32C checksums.
+pub fn encode_journal(events: Vec<JournalEvent>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(JOURNAL_HEADER_SIZE + events.len() * 48u64 + CRC_TRAILER_SIZE)
+    out.push_u32_le(JOURNAL_MAGIC)
+    out.push_u16_le(FORMAT_VERSION)
+    out.push_u16_le(0u16)
+    out.push_u64_le(events.len())
+    let hcrc = crc32c_slice(out.view_of(), 0u64, JOURNAL_HEADER_BODY_SIZE)
+    out.push_u32_le(hcrc)
+
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        let rstart = out.len()
+        out.push_u64_le(ev.seq)
+        out.push_u64_le(ev.timestamp_ms)
+        out.push_byte(JournalEventKind.to_u8(ev.kind))
+        out.push_u32_le(ev.attempt)
+        out.push_u64_le(ev.retry_at_ms)
+        out.push_u32_le(ev.step_id.len().to_u32())
+        out.push_str(ev.step_id)
+        out.push_u32_le(ev.payload.len().to_u32())
+        out.push_str(ev.payload)
+        let rcrc = crc32c_slice(out.view_of(), rstart, out.len())
+        out.push_u32_le(rcrc)
+    }
+
+    let total_crc = crc32c_slice(out.view_of(), 0u64, out.len())
+    out.push_u32_le(total_crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes and integrity-verifies a binary journal previously encoded by `encode_journal`.
+pub fn decode_journal(bytes: [u8]) -> Result<Vec<JournalEvent>, WorkflowError> {
+    let n = bytes.len()
+    if n > MAX_ENCODED_BYTES {
+        return .Err(WorkflowError.new(.CapacityExceeded, "encoded journal exceeds MAX_ENCODED_BYTES"))
+    }
+    if n < JOURNAL_HEADER_SIZE + CRC_TRAILER_SIZE {
+        return .Err(WorkflowError.new(.TruncatedJournal, "encoded journal shorter than header + trailer"))
+    }
+    let magic = read_u32_le(bytes, 0u64)
+    if magic != JOURNAL_MAGIC {
+        return .Err(WorkflowError.new(.BadMagic, "journal magic mismatch"))
+    }
+    let version = read_u16_le(bytes, 4u64)
+    let flags = read_u16_le(bytes, 6u64)
+    if version != FORMAT_VERSION || flags != 0u16 {
+        return .Err(WorkflowError.new(.UnsupportedVersion, "unsupported journal format version or flags"))
+    }
+    let expected_hcrc = read_u32_le(bytes, JOURNAL_HEADER_BODY_SIZE)
+    let actual_hcrc = crc32c_slice(bytes, 0u64, JOURNAL_HEADER_BODY_SIZE)
+    if actual_hcrc != expected_hcrc {
+        return .Err(WorkflowError.new(.CorruptCrc, "journal header CRC32C mismatch"))
+    }
+
+    let body_end = n - CRC_TRAILER_SIZE
+    let expected_tcrc = read_u32_le(bytes, body_end)
+    let actual_tcrc = crc32c_slice(bytes, 0u64, body_end)
+    if actual_tcrc != expected_tcrc {
+        return .Err(WorkflowError.new(.CorruptCrc, "journal total CRC32C mismatch"))
+    }
+
+    let count = read_u64_le(bytes, 8u64)
+    if count > MAX_JOURNAL_EVENTS {
+        return .Err(WorkflowError.new(.CapacityExceeded, "journal event count exceeds MAX_JOURNAL_EVENTS"))
+    }
+
+    let events: Vec<JournalEvent> = Vec.with_capacity(count)
+    let pos = JOURNAL_HEADER_SIZE
+    for _i in 0u64..count {
+        let rstart = pos
+        // Minimum fixed record fields: 8 + 8 + 1 + 4 + 8 + 4 + 4 + 4 (rcrc) = 41 bytes.
+        if pos > body_end || body_end - pos < 41u64 {
+            return .Err(WorkflowError.new(.TruncatedJournal, "truncated journal event record"))
+        }
+        let seq = read_u64_le(bytes, pos)
+        pos += 8u64
+        let ts = read_u64_le(bytes, pos)
+        pos += 8u64
+        let kind_byte = bytes[pos]
+        pos += 1u64
+        let kind = match JournalEventKind.from_u8(kind_byte) {
+            .Some(k) => k,
+            .None => return .Err(WorkflowError.new(.CorruptCrc, "invalid journal event kind tag")),
+        }
+        let attempt = read_u32_le(bytes, pos)
+        pos += 4u64
+        let retry_at = read_u64_le(bytes, pos)
+        pos += 8u64
+        let sid_len = read_u32_le(bytes, pos).to_u64()
+        pos += 4u64
+        if sid_len > MAX_STR_BYTES {
+            return .Err(WorkflowError.new(.CapacityExceeded, "step_id exceeds MAX_STR_BYTES"))
+        }
+        if pos > body_end || body_end - pos < sid_len + 8u64 {
+            return .Err(WorkflowError.new(.TruncatedJournal, "truncated step_id in journal event"))
+        }
+        let step_id = decode_utf8_slice(bytes, pos, sid_len)?
+        pos += sid_len
+        let pay_len = read_u32_le(bytes, pos).to_u64()
+        pos += 4u64
+        if pay_len > MAX_STR_BYTES {
+            return .Err(WorkflowError.new(.CapacityExceeded, "payload exceeds MAX_STR_BYTES"))
+        }
+        if pos > body_end || body_end - pos < pay_len + CRC_TRAILER_SIZE {
+            return .Err(WorkflowError.new(.TruncatedJournal, "truncated payload in journal event"))
+        }
+        let payload = decode_utf8_slice(bytes, pos, pay_len)?
+        pos += pay_len
+        let expected_rcrc = read_u32_le(bytes, pos)
+        let actual_rcrc = crc32c_slice(bytes, rstart, pos)
+        if actual_rcrc != expected_rcrc {
+            return .Err(WorkflowError.new(.CorruptCrc, "journal record CRC32C mismatch"))
+        }
+        pos += CRC_TRAILER_SIZE
+        events.push(JournalEvent {
+            seq: seq,
+            timestamp_ms: ts,
+            kind: kind,
+            step_id: step_id,
+            attempt: attempt,
+            payload: payload,
+            retry_at_ms: retry_at,
+        })
+    }
+
+    if pos != body_end {
+        return .Err(WorkflowError.new(.CorruptCrc, "trailing bytes in encoded journal"))
+    }
+    .Ok(move events)
+}
+
+/// Encodes a `WorkflowState` checkpoint with CRC32C integrity protection.
+pub fn encode_checkpoint(state: WorkflowState) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64 + state.steps.len() * 64u64 + state.compensation_stack.len() * 32u64)
+    out.push_u32_le(CHECKPOINT_MAGIC)
+    out.push_u16_le(FORMAT_VERSION)
+    out.push_u16_le(0u16)
+    out.push_u64_le(state.last_seq)
+    let hcrc = crc32c_slice(out.view_of(), 0u64, CHECKPOINT_HEADER_BODY_SIZE)
+    out.push_u32_le(hcrc)
+
+    out.push_u32_le(state.workflow_id.len().to_u32())
+    out.push_str(state.workflow_id)
+    out.push_u32_le(state.version)
+    out.push_byte(WorkflowStatus.to_u8(state.status))
+    out.push_u64_le(state.last_timestamp_ms)
+    out.push_byte(if state.failure_pending { 1u8 } else { 0u8 })
+    out.push_byte(if state.compensation_aborted { 1u8 } else { 0u8 })
+    out.push_u32_le(state.failure_reason.len().to_u32())
+    out.push_str(state.failure_reason)
+    out.push_u64_le(state.state_hash)
+
+    out.push_u32_le(state.steps.len().to_u32())
+    for i in 0u64..state.steps.len() {
+        let s = state.steps[i]
+        out.push_u32_le(s.step_id.len().to_u32())
+        out.push_str(s.step_id)
+        out.push_byte(StepStatus.to_u8(s.status))
+        out.push_u32_le(s.attempts)
+        out.push_u64_le(s.started_at_ms)
+        out.push_u64_le(s.deadline_ms)
+        out.push_u64_le(s.next_retry_ms)
+        out.push_byte(if s.retry_scheduled { 1u8 } else { 0u8 })
+        out.push_u32_le(s.last_error.len().to_u32())
+        out.push_str(s.last_error)
+        out.push_u32_le(s.output.len().to_u32())
+        out.push_str(s.output)
+    }
+
+    out.push_u32_le(state.compensation_stack.len().to_u32())
+    for i in 0u64..state.compensation_stack.len() {
+        let c = state.compensation_stack[i]
+        out.push_u32_le(c.step_id.len().to_u32())
+        out.push_str(c.step_id)
+        out.push_u32_le(c.action.len().to_u32())
+        out.push_str(c.action)
+        out.push_u64_le(c.completed_seq)
+        out.push_byte(StepStatus.to_u8(c.status))
+    }
+
+    let total_crc = crc32c_slice(out.view_of(), 0u64, out.len())
+    out.push_u32_le(total_crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes and integrity-verifies a binary checkpoint against `def`.
+pub fn decode_checkpoint(def: WorkflowDef, bytes: [u8]) -> Result<WorkflowState, WorkflowError> {
+    validate_workflow_def(def)?
+    let n = bytes.len()
+    if n > MAX_ENCODED_BYTES {
+        return .Err(WorkflowError.new(.CapacityExceeded, "checkpoint exceeds MAX_ENCODED_BYTES"))
+    }
+    if n < CHECKPOINT_HEADER_SIZE + CRC_TRAILER_SIZE {
+        return .Err(WorkflowError.new(.TruncatedJournal, "checkpoint shorter than header + trailer"))
+    }
+    if read_u32_le(bytes, 0u64) != CHECKPOINT_MAGIC {
+        return .Err(WorkflowError.new(.BadMagic, "checkpoint magic mismatch"))
+    }
+    let version = read_u16_le(bytes, 4u64)
+    let flags = read_u16_le(bytes, 6u64)
+    if version != FORMAT_VERSION || flags != 0u16 {
+        return .Err(WorkflowError.new(.UnsupportedVersion, "unsupported checkpoint version or flags"))
+    }
+    let hcrc_exp = read_u32_le(bytes, CHECKPOINT_HEADER_BODY_SIZE)
+    if crc32c_slice(bytes, 0u64, CHECKPOINT_HEADER_BODY_SIZE) != hcrc_exp {
+        return .Err(WorkflowError.new(.CorruptCrc, "checkpoint header CRC32C mismatch"))
+    }
+    let body_end = n - CRC_TRAILER_SIZE
+    let tcrc_exp = read_u32_le(bytes, body_end)
+    if crc32c_slice(bytes, 0u64, body_end) != tcrc_exp {
+        return .Err(WorkflowError.new(.CorruptCrc, "checkpoint total CRC32C mismatch"))
+    }
+
+    let last_seq = read_u64_le(bytes, 8u64)
+    let pos = CHECKPOINT_HEADER_SIZE
+
+    if body_end - pos < 4u64 {
+        return .Err(WorkflowError.new(.TruncatedJournal, "truncated workflow_id length"))
+    }
+    let wid_len = read_u32_le(bytes, pos).to_u64()
+    pos += 4u64
+    if wid_len > MAX_STR_BYTES || body_end - pos < wid_len + 19u64 {
+        return .Err(WorkflowError.new(.TruncatedJournal, "truncated checkpoint header fields"))
+    }
+    let wid = decode_utf8_slice(bytes, pos, wid_len)?
+    pos += wid_len
+    if wid != def.workflow_id {
+        return .Err(WorkflowError.new(.InvalidTransition, "checkpoint workflow_id does not match WorkflowDef"))
+    }
+    let wf_ver = read_u32_le(bytes, pos)
+    pos += 4u64
+    let wf_status = match WorkflowStatus.from_u8(bytes[pos]) {
+        .Some(s) => s,
+        .None => return .Err(WorkflowError.new(.CorruptCrc, "invalid workflow status tag")),
+    }
+    pos += 1u64
+    let last_ts = read_u64_le(bytes, pos)
+    pos += 8u64
+    let failure_pending = bytes[pos] != 0u8
+    pos += 1u64
+    let comp_aborted = bytes[pos] != 0u8
+    pos += 1u64
+    let fr_len = read_u32_le(bytes, pos).to_u64()
+    pos += 4u64
+    if fr_len > MAX_STR_BYTES || body_end - pos < fr_len + 12u64 {
+        return .Err(WorkflowError.new(.TruncatedJournal, "truncated failure_reason in checkpoint"))
+    }
+    let failure_reason = decode_utf8_slice(bytes, pos, fr_len)?
+    pos += fr_len
+    let stored_hash = read_u64_le(bytes, pos)
+    pos += 8u64
+    let step_count = read_u32_le(bytes, pos).to_u64()
+    pos += 4u64
+    if step_count != def.steps.len() {
+        return .Err(WorkflowError.new(.InvalidTransition, "checkpoint step count does not match WorkflowDef"))
+    }
+
+    let steps_rt: Vec<StepRuntimeState> = Vec.with_capacity(step_count)
+    for i in 0u64..step_count {
+        if body_end - pos < 4u64 {
+            return .Err(WorkflowError.new(.TruncatedJournal, "truncated step runtime entry"))
+        }
+        let sid_len = read_u32_le(bytes, pos).to_u64()
+        pos += 4u64
+        if sid_len > MAX_STR_BYTES || body_end - pos < sid_len + 34u64 {
+            return .Err(WorkflowError.new(.TruncatedJournal, "truncated step runtime fields"))
+        }
+        let sid = decode_utf8_slice(bytes, pos, sid_len)?
+        pos += sid_len
+        if sid != def.steps[i].id {
+            return .Err(WorkflowError.new(.InvalidTransition, "checkpoint step_id order does not match WorkflowDef"))
+        }
+        let st = match StepStatus.from_u8(bytes[pos]) {
+            .Some(v) => v,
+            .None => return .Err(WorkflowError.new(.CorruptCrc, "invalid step status tag")),
+        }
+        pos += 1u64
+        let attempts = read_u32_le(bytes, pos)
+        pos += 4u64
+        let started_at = read_u64_le(bytes, pos)
+        pos += 8u64
+        let deadline = read_u64_le(bytes, pos)
+        pos += 8u64
+        let next_retry = read_u64_le(bytes, pos)
+        pos += 8u64
+        let retry_sched = bytes[pos] != 0u8
+        pos += 1u64
+        let err_len = read_u32_le(bytes, pos).to_u64()
+        pos += 4u64
+        if err_len > MAX_STR_BYTES || body_end - pos < err_len + 4u64 {
+            return .Err(WorkflowError.new(.TruncatedJournal, "truncated step last_error"))
+        }
+        let last_err = decode_utf8_slice(bytes, pos, err_len)?
+        pos += err_len
+        let out_len = read_u32_le(bytes, pos).to_u64()
+        pos += 4u64
+        if out_len > MAX_STR_BYTES || body_end - pos < out_len {
+            return .Err(WorkflowError.new(.TruncatedJournal, "truncated step output"))
+        }
+        let output = decode_utf8_slice(bytes, pos, out_len)?
+        pos += out_len
+        steps_rt.push(StepRuntimeState {
+            step_id: sid,
+            status: st,
+            attempts: attempts,
+            started_at_ms: started_at,
+            deadline_ms: deadline,
+            next_retry_ms: next_retry,
+            retry_scheduled: retry_sched,
+            last_error: last_err,
+            output: output,
+        })
+    }
+
+    if body_end - pos < 4u64 {
+        return .Err(WorkflowError.new(.TruncatedJournal, "truncated compensation_stack length"))
+    }
+    let comp_count = read_u32_le(bytes, pos).to_u64()
+    pos += 4u64
+    if comp_count > MAX_WORKFLOW_STEPS {
+        return .Err(WorkflowError.new(.CapacityExceeded, "compensation_stack exceeds MAX_WORKFLOW_STEPS"))
+    }
+    let comp_stack: Vec<CompensationEntry> = Vec.with_capacity(comp_count)
+    for _i in 0u64..comp_count {
+        if body_end - pos < 4u64 {
+            return .Err(WorkflowError.new(.TruncatedJournal, "truncated compensation entry"))
+        }
+        let sid_len = read_u32_le(bytes, pos).to_u64()
+        pos += 4u64
+        if sid_len > MAX_STR_BYTES || body_end - pos < sid_len + 4u64 {
+            return .Err(WorkflowError.new(.TruncatedJournal, "truncated compensation step_id"))
+        }
+        let sid = decode_utf8_slice(bytes, pos, sid_len)?
+        pos += sid_len
+        let act_len = read_u32_le(bytes, pos).to_u64()
+        pos += 4u64
+        if act_len > MAX_STR_BYTES || body_end - pos < act_len + 9u64 {
+            return .Err(WorkflowError.new(.TruncatedJournal, "truncated compensation action"))
+        }
+        let act = decode_utf8_slice(bytes, pos, act_len)?
+        pos += act_len
+        let cseq = read_u64_le(bytes, pos)
+        pos += 8u64
+        let cst = match StepStatus.from_u8(bytes[pos]) {
+            .Some(v) => v,
+            .None => return .Err(WorkflowError.new(.CorruptCrc, "invalid compensation status tag")),
+        }
+        pos += 1u64
+        comp_stack.push(CompensationEntry {
+            step_id: sid,
+            action: act,
+            completed_seq: cseq,
+            status: cst,
+        })
+    }
+
+    if pos != body_end {
+        return .Err(WorkflowError.new(.CorruptCrc, "trailing bytes in encoded checkpoint"))
+    }
+
+    let rebuilt = WorkflowState {
+        workflow_id: wid,
+        version: wf_ver,
+        entry_step: def.entry_step.clone(),
+        status: wf_status,
+        last_seq: last_seq,
+        last_timestamp_ms: last_ts,
+        steps: move steps_rt,
+        compensation_stack: move comp_stack,
+        failure_reason: failure_reason,
+        failure_pending: failure_pending,
+        compensation_aborted: comp_aborted,
+        state_hash: 0u64,
+        step_specs: clone_step_specs(def.steps),
+    }
+    let actual_hash = compute_state_hash(rebuilt)
+    if actual_hash != stored_hash {
+        return .Err(WorkflowError.new(.CorruptCrc, "checkpoint state_hash mismatch"))
+    }
+    rebuilt.state_hash = actual_hash
+    .Ok(rebuilt)
+}
+
+/// Renders a deterministic canonical JSON snapshot of `state`.
+pub fn snapshot_json(state: WorkflowState) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + state.steps.len() * 96u64 + state.compensation_stack.len() * 48u64)
+    out.push_str("{\"workflow_id\":")
+    push_json_str(mut out, state.workflow_id)
+    out.push_str(",\"version\":")
+    out.push_u64(state.version.to_u64())
+    out.push_str(",\"status\":")
+    push_json_str(mut out, WorkflowStatus.as_str(state.status))
+    out.push_str(",\"last_seq\":")
+    out.push_u64(state.last_seq)
+    out.push_str(",\"last_timestamp_ms\":")
+    out.push_u64(state.last_timestamp_ms)
+    out.push_str(",\"state_hash\":\"")
+    push_u64_hex(mut out, state.state_hash)
+    out.push_str("\",\"failure_reason\":")
+    push_json_str(mut out, state.failure_reason)
+    out.push_str(",\"steps\":[")
+    for i in 0u64..state.steps.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let s = state.steps[i]
+        out.push_str("{\"id\":")
+        push_json_str(mut out, s.step_id)
+        out.push_str(",\"status\":")
+        push_json_str(mut out, StepStatus.as_str(s.status))
+        out.push_str(",\"attempts\":")
+        out.push_u64(s.attempts.to_u64())
+        out.push_str(",\"deadline_ms\":")
+        out.push_u64(s.deadline_ms)
+        out.push_str(",\"next_retry_ms\":")
+        out.push_u64(s.next_retry_ms)
+        out.push_str(",\"output\":")
+        push_json_str(mut out, s.output)
+        out.push_str(",\"last_error\":")
+        push_json_str(mut out, s.last_error)
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"compensation_stack\":[")
+    for i in 0u64..state.compensation_stack.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let c = state.compensation_stack[i]
+        out.push_str("{\"step_id\":")
+        push_json_str(mut out, c.step_id)
+        out.push_str(",\"action\":")
+        push_json_str(mut out, c.action)
+        out.push_str(",\"completed_seq\":")
+        out.push_u64(c.completed_seq)
+        out.push_str(",\"status\":")
+        push_json_str(mut out, StepStatus.as_str(c.status))
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    bytes_to_str_safe(out)
+}
+
+// ---------------------------------------------------------------------------
+// Stateful WorkflowEngine wrapper
+// ---------------------------------------------------------------------------
+
+/// Constructs a new `WorkflowEngine` in `Created` state after validating `def`.
+pub fn WorkflowEngine.new(def: WorkflowDef) -> Result<WorkflowEngine, WorkflowError> {
+    let initial = WorkflowState.initial(def)?
+    .Ok(WorkflowEngine {
+        def: clone_workflow_def(def),
+        state: initial,
+        journal: [],
+    })
+}
+
+/// Reconstructs a `WorkflowEngine` by replaying a full journal against `def`.
+pub fn WorkflowEngine.from_journal(
+    def: WorkflowDef,
+    events: Vec<JournalEvent>,
+) -> Result<WorkflowEngine, WorkflowError> {
+    let st = replay_journal(def, events)?
+    let log: Vec<JournalEvent> = Vec.with_capacity(events.len())
+    for i in 0u64..events.len() {
+        log.push(clone_journal_event(events[i]))
+    }
+    .Ok(WorkflowEngine {
+        def: clone_workflow_def(def),
+        state: st,
+        journal: move log,
+    })
+}
+
+/// Reconstructs a `WorkflowEngine` from a `checkpoint` and a journal `tail`.
+pub fn WorkflowEngine.from_checkpoint(
+    def: WorkflowDef,
+    checkpoint: WorkflowState,
+    tail: Vec<JournalEvent>,
+) -> Result<WorkflowEngine, WorkflowError> {
+    validate_workflow_def(def)?
+    let st = replay_from_checkpoint(checkpoint, tail)?
+    let log: Vec<JournalEvent> = []
+    for i in 0u64..tail.len() {
+        if tail[i].seq > checkpoint.last_seq {
+            log.push(clone_journal_event(tail[i]))
+        }
+    }
+    .Ok(WorkflowEngine {
+        def: clone_workflow_def(def),
+        state: st,
+        journal: move log,
+    })
+}
+
+/// Appends and applies a new journal event with automatically assigned `seq = last_seq + 1`.
+pub fn WorkflowEngine.record(
+    mut eng: WorkflowEngine,
+    timestamp_ms: u64,
+    kind: JournalEventKind,
+    step_id: str,
+    attempt: u32,
+    payload: str,
+    retry_at_ms: u64,
+) -> Result<JournalEvent, WorkflowError> {
+    let ev = JournalEvent {
+        seq: eng.state.last_seq + 1u64,
+        timestamp_ms: timestamp_ms,
+        kind: kind,
+        step_id: step_id.clone(),
+        attempt: attempt,
+        payload: payload.clone(),
+        retry_at_ms: retry_at_ms,
+    }
+    let next = apply_event(eng.state, ev)?
+    eng.state = next
+    eng.journal.push(clone_journal_event(ev))
+    .Ok(ev)
+}
+
+/// Starts the workflow at `now_ms` by recording a `WorkflowStarted` event.
+pub fn WorkflowEngine.start(mut eng: WorkflowEngine, now_ms: u64) -> Result<JournalEvent, WorkflowError> {
+    eng.record(now_ms, .WorkflowStarted, "", 0u32, "", 0u64)
+}
+
+/// Polls the next deterministic `EngineCommand` list for the engine's current state at `now_ms`.
+pub fn WorkflowEngine.poll_commands(eng: WorkflowEngine, now_ms: u64) -> Vec<EngineCommand> {
+    bm_workflow_fsm.poll_commands(eng.def, eng.state, now_ms)
+}
+
+/// Returns a cloned snapshot of the engine's current `WorkflowState`.
+pub fn WorkflowEngine.checkpoint(eng: WorkflowEngine) -> WorkflowState {
+    clone_workflow_state(eng.state)
+}
+
+/// Encodes the engine's accumulated journal to CRC32C-protected bytes.
+pub fn WorkflowEngine.encode_journal(eng: WorkflowEngine) -> Vec<u8> {
+    bm_workflow_fsm.encode_journal(eng.journal)
+}
+
+/// Renders the deterministic canonical JSON snapshot of the engine's current state.
+pub fn WorkflowEngine.snapshot_json(eng: WorkflowEngine) -> str {
+    bm_workflow_fsm.snapshot_json(eng.state)
+}
