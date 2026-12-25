@@ -665,6 +665,27 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
       label(lbl, 330, y+12, ink, 9);
     }
     label("RETRY BUDGET · 4 LB", 224, 154, muted, 9);
+  } else if (id === "compiler_graph") {
+    pane(6, 8, 198, 76, "PEG / AST");
+    panel(80, 26, 52, 16, bg, accent);
+    label("EXPR", 92, 34, accent, 8);
+    path([[96,42],[50,56]], accent2, 1.5);
+    path([[116,42],[160,56]], ok, 1.5);
+    panel(24, 56, 52, 16, bg, accent2);
+    panel(134, 56, 52, 16, bg, ok);
+    label("MEMO", 38, 64, accent2, 8);
+    label("EVAL", 148, 64, ok, 8);
+    pane(6, 92, 198, 74, "CRON / SCHEMA");
+    for (let i=0; i<16; i++) rect(16+i*11, 118, 8, 18, (i===2||i===5||i===9||i===13) ? accent : (i>10 ? ok : muted));
+    label("RFC 6901 · $REF GUARD", 16, 154, muted, 9);
+    pane(212, 8, 182, 158, "GRAPH ALGOS");
+    for (const [[x1,y1],[x2,y2],ink] of [[[238,52],[298,42],accent],[[298,42],[358,72],accent],[[238,52],[288,112],ok],[[288,112],[358,72],accent2],[[298,42],[288,112],muted]]) {
+      path([[x1,y1],[x2,y2]], ink, 1.6);
+    }
+    for (const [x,y,ink] of [[238,52,accent],[298,42,accent],[358,72,ok],[288,112,accent2]]) {
+      rect(x-7, y-7, 14, 14, ink);
+    }
+    label("SCC · MST · MAX-FLOW", 224, 154, muted, 9);
   } else if (id === "cad_nurbs") {
     grid();
     const project = (u,v) => {

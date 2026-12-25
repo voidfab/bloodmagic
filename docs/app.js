@@ -1071,6 +1071,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 41 exports · 0.83 ms Metal",
     code: `// web_policy_mesh — zero-import Policy + Claims + Rate + Mesh
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "compiler_graph",
+    cmdId: 46,
+    name: "Compiler Graph Studio",
+    tag: "PEG / GRAPH / CRON / SCHEMA",
+    primitive: "bm_peg_parser + bm_graph_algos + bm_cron_sched + bm_schema_valid",
+    gpuMs: "0.76 ms",
+    wgslLines: "Packrat AST + SCC/MST/Flow + Cron Bitmasks + JSON Schema",
+    href: "./web_compiler_graph/",
+    tagline: "Packrat PEG AST parser w/ left-rec & fuel guards, Tarjan SCC/Dijkstra/Bellman-Ford/Kruskal/Dinic graphs, 5-/6-field cron & JSON Schema draft-2020-12.",
+    guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.76 ms Metal",
+    code: `// web_compiler_graph — zero-import PEG + Graph + Cron + Schema
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
