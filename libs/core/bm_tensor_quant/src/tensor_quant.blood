@@ -1,0 +1,1476 @@
+// SPDX-License-Identifier: MIT
+namespace bm_tensor_quant
+
+/// Group size for Q8_0, Q4_0, and Q4_K sub-blocks.
+pub const BLOCK_SIZE: u64 = 32u64
+/// Packed nibble bytes per 32-weight 4-bit block.
+pub const Q4_PACKED_BYTES: u64 = 16u64
+/// Maximum number of 32-weight sub-blocks grouped in one Q4_K super-block (256 weights).
+pub const Q4_K_SUBS_PER_SUPER: u64 = 8u64
+/// Hard upper bound on dense/quantized tensor element count (16,777,216 elements).
+pub const MAX_TENSOR_ELEMENTS: u64 = 16777216u64
+/// Default square tile edge length for tiled f32 GEMM.
+pub const DEFAULT_GEMM_TILE: u64 = 16u64
+
+priv const MAX_U64: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const SQRT_2_OVER_PI: f64 = 0.7978845608028654f64
+priv const GELU_COEFF: f64 = 0.044715f64
+priv const Q8_0_BLOCK_BYTES: u64 = 34u64
+priv const Q4_0_BLOCK_BYTES: u64 = 18u64
+priv const Q4_K_SUPER_HEADER_BYTES: u64 = 4u64
+priv const Q4_K_SUB_BYTES: u64 = 18u64
+
+/// Fail-closed error returned by `bm_tensor_quant` validation and kernel APIs.
+@derive(Copy, Eq, Show)
+pub enum QuantError {
+    ZeroDimension,
+    NotMultipleOfBlockSize,
+    DimensionMismatch,
+    NonFiniteInput,
+    InvalidEpsilon,
+    TensorTooLarge,
+    InvalidParameter,
+    IndexOutOfBounds,
+    CorruptTensor,
+}
+
+/// Returns a stable lowercase snake_case label for `err`.
+pub fn QuantError.label(err: QuantError) -> str {
+    match err {
+        .ZeroDimension => "zero_dimension",
+        .NotMultipleOfBlockSize => "not_multiple_of_block_size",
+        .DimensionMismatch => "dimension_mismatch",
+        .NonFiniteInput => "non_finite_input",
+        .InvalidEpsilon => "invalid_epsilon",
+        .TensorTooLarge => "tensor_too_large",
+        .InvalidParameter => "invalid_parameter",
+        .IndexOutOfBounds => "index_out_of_bounds",
+        .CorruptTensor => "corrupt_tensor",
+    }
+}
+
+priv fn checked_mul_bounded(a: u64, b: u64) -> Result<u64, QuantError> {
+    if a == 0u64 || b == 0u64 {
+        return .Err(.ZeroDimension)
+    }
+    if a > MAX_U64 / b {
+        return .Err(.TensorTooLarge)
+    }
+    let prod = a * b
+    if prod > MAX_TENSOR_ELEMENTS {
+        return .Err(.TensorTooLarge)
+    }
+    .Ok(prod)
+}
+
+priv fn validate_finite_vec(v: Vec<f32>) -> Result<u64, QuantError> {
+    let n = v.len()
+    for i in 0u64..n {
+        if !std.f32.is_finite(v[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    .Ok(n)
+}
+
+priv fn validate_quant_dims(rows: u64, cols: u64, data_len: u64) -> Result<u64, QuantError> {
+    if rows == 0u64 || cols == 0u64 {
+        return .Err(.ZeroDimension)
+    }
+    if cols % BLOCK_SIZE != 0u64 {
+        return .Err(.NotMultipleOfBlockSize)
+    }
+    let total = checked_mul_bounded(rows, cols)?
+    if data_len != total {
+        return .Err(.DimensionMismatch)
+    }
+    .Ok(total)
+}
+
+priv fn round_clamp_i8_range(x: f64, lo: i64, hi: i64) -> i8 {
+    if !std.f64.is_finite(x) {
+        return 0i8
+    }
+    let lo_f = lo.to_f64()
+    let hi_f = hi.to_f64()
+    let clamped = if x > hi_f {
+        hi_f
+    } else if x < lo_f {
+        lo_f
+    } else {
+        std.f64.round(x)
+    }
+    if clamped < 0.0f64 {
+        let mag = (0.0f64 - clamped).to_u64()
+        let v = 0i64 - mag.to_i64()
+        v.to_i8()
+    } else {
+        clamped.to_u64().to_i8()
+    }
+}
+
+priv fn round_clamp_u8_range(x: f64, hi: u64) -> u8 {
+    if !std.f64.is_finite(x) || x <= 0.0f64 {
+        return 0u8
+    }
+    let hi_f = hi.to_f64()
+    let clamped = if x >= hi_f { hi_f } else { std.f64.round(x) }
+    clamped.to_u64().to_u8()
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a <= b { a } else { b }
+}
+
+priv fn tanh_f64(x: f64) -> f64 {
+    if x >= 20.0f64 {
+        1.0f64
+    } else if x <= -20.0f64 {
+        -1.0f64
+    } else if x >= 0.0f64 {
+        let e = std.f64.exp(0.0f64 - 2.0f64 * x)
+        (1.0f64 - e) / (1.0f64 + e)
+    } else {
+        let e = std.f64.exp(2.0f64 * x)
+        (e - 1.0f64) / (e + 1.0f64)
+    }
+}
+
+priv fn silu_scalar_f64(x: f64) -> f64 {
+    if x >= 0.0f64 {
+        let e = std.f64.exp(0.0f64 - x)
+        x / (1.0f64 + e)
+    } else {
+        let e = std.f64.exp(x)
+        (x * e) / (1.0f64 + e)
+    }
+}
+
+// ============================================================================
+// 1. Exact IEEE-754 Binary16 (FP16) & BFloat16 Bit Codecs
+// ============================================================================
+
+/// Encodes `x` to IEEE-754 binary16 bits using exact round-to-nearest-even.
+/// Preserves signed zero, subnormals, max finite (65504), ±Inf, and quiet NaN.
+@budget(max_heap_allocs: 0)
+pub fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits = x.to_bits().to_u64()
+    let sign = (bits >> 16u64) & 0x8000u64
+    let exp = (bits >> 23u64) & 0xFFu64
+    let frac = bits & 0x007FFFFFu64
+
+    if exp == 0xFFu64 {
+        if frac == 0u64 {
+            return (sign | 0x7C00u64).to_u16()
+        }
+        let payload = frac >> 13u64
+        let qnan = payload | 0x0200u64
+        return (sign | 0x7C00u64 | qnan).to_u16()
+    }
+    if exp == 0u64 {
+        return sign.to_u16()
+    }
+
+    let h_exp = exp.to_i64() - 112i64
+    if h_exp >= 31i64 {
+        return (sign | 0x7C00u64).to_u16()
+    }
+    if h_exp <= 0i64 {
+        if h_exp < -10i64 {
+            return sign.to_u16()
+        }
+        let mant = 0x00800000u64 | frac
+        let shift = (14i64 - h_exp).to_u64()
+        let half = 1u64 << (shift - 1u64)
+        let mask = (1u64 << shift) - 1u64
+        let rem = mant & mask
+        let q = mant >> shift
+        if rem > half || (rem == half && (q & 1u64) == 1u64) {
+            q += 1u64
+        }
+        return (sign | q).to_u16()
+    }
+
+    let rem = frac & 0x1FFFu64
+    let q = frac >> 13u64
+    if rem > 0x1000u64 || (rem == 0x1000u64 && (q & 1u64) == 1u64) {
+        q += 1u64
+    }
+    let out = sign | ((h_exp.to_u64() << 10u64) + q)
+    out.to_u16()
+}
+
+/// Decodes IEEE-754 binary16 `bits` to exact `f32` (including signed zero, subnormals, ±Inf, NaN).
+@budget(max_heap_allocs: 0)
+pub fn f16_bits_to_f32(bits: u16) -> f32 {
+    let b = bits.to_u64()
+    let sign = (b & 0x8000u64) << 16u64
+    let exp = (b >> 10u64) & 0x1Fu64
+    let frac = b & 0x03FFu64
+
+    if exp == 0u64 {
+        if frac == 0u64 {
+            return std.f32.from_bits(sign.to_u32())
+        }
+        let m = frac
+        let e = 113u64
+        while (m & 0x0400u64) == 0u64 {
+            m = m << 1u64
+            e -= 1u64
+        }
+        m = m & 0x03FFu64
+        let out = sign | (e << 23u64) | (m << 13u64)
+        return std.f32.from_bits(out.to_u32())
+    }
+    if exp == 31u64 {
+        if frac == 0u64 {
+            return std.f32.from_bits((sign | 0x7F800000u64).to_u32())
+        }
+        let out = sign | 0x7FC00000u64 | (frac << 13u64)
+        return std.f32.from_bits(out.to_u32())
+    }
+
+    let f_exp = exp + 112u64
+    let out = sign | (f_exp << 23u64) | (frac << 13u64)
+    std.f32.from_bits(out.to_u32())
+}
+
+/// Encodes `x` to BFloat16 bits using exact round-to-nearest-even.
+/// Preserves signed zero, subnormals, ±Inf, and quiet NaN.
+@budget(max_heap_allocs: 0)
+pub fn f32_to_bf16_bits(x: f32) -> u16 {
+    let bits = x.to_bits().to_u64()
+    if (bits & 0x7FFFFFFFu64) > 0x7F800000u64 {
+        return (((bits >> 16u64) | 0x0040u64) & 0xFFFFu64).to_u16()
+    }
+    let lsb = (bits >> 16u64) & 1u64
+    let rounding_bias = 0x7FFFu64 + lsb
+    let rounded = bits + rounding_bias
+    ((rounded >> 16u64) & 0xFFFFu64).to_u16()
+}
+
+/// Decodes BFloat16 `bits` to exact `f32`.
+@budget(max_heap_allocs: 0)
+pub fn bf16_bits_to_f32(bits: u16) -> f32 {
+    std.f32.from_bits((bits.to_u64() << 16u64).to_u32())
+}
+
+// ============================================================================
+// 2. Q8_0 Block Quantizer (group size 32: FP16 scale + 32 x i8 symmetric)
+// ============================================================================
+
+/// Row-major Q8_0 quantized matrix `[rows, cols]` (`cols % 32 == 0`).
+pub struct Q8_0Tensor {
+    pub rows: u64,
+    pub cols: u64,
+    pub num_blocks: u64,
+    pub scales_f16: Vec<u16>,
+    pub quants: Vec<i8>,
+}
+
+priv fn validate_q8_0_tensor(t: Q8_0Tensor) -> Result<u64, QuantError> {
+    if t.rows == 0u64 || t.cols == 0u64 {
+        return .Err(.ZeroDimension)
+    }
+    if t.cols % BLOCK_SIZE != 0u64 {
+        return .Err(.NotMultipleOfBlockSize)
+    }
+    let total = checked_mul_bounded(t.rows, t.cols)?
+    let expected_blocks = total / BLOCK_SIZE
+    if t.num_blocks != expected_blocks
+        || t.scales_f16.len() != expected_blocks
+        || t.quants.len() != total
+    {
+        return .Err(.CorruptTensor)
+    }
+    .Ok(total)
+}
+
+/// Returns compressed payload byte count (`34` bytes per 32-weight block).
+@budget(max_heap_allocs: 0)
+pub fn Q8_0Tensor.storage_bytes(t: Q8_0Tensor) -> u64 {
+    t.num_blocks * Q8_0_BLOCK_BYTES
+}
+
+/// Quantizes row-major `weights` of shape `[rows, cols]` into Q8_0 blocks (group size 32).
+pub fn quantize_q8_0(weights: Vec<f32>, rows: u64, cols: u64) -> Result<Q8_0Tensor, QuantError> {
+    let total = validate_quant_dims(rows, cols, weights.len())?
+    let _ = validate_finite_vec(weights)?
+    let num_blocks = total / BLOCK_SIZE
+
+    let scales: Vec<u16> = Vec.with_capacity<u16>(num_blocks)
+    let quants: Vec<i8> = Vec.with_capacity<i8>(total)
+
+    for b in 0u64..num_blocks {
+        let base = b * BLOCK_SIZE
+        let absmax = 0.0f32
+        for j in 0u64..BLOCK_SIZE {
+            let av = std.f32.abs(weights[base + j])
+            if av > absmax {
+                absmax = av
+            }
+        }
+        let scale_raw = (absmax.to_f64() / 127.0f64).to_f32()
+        let scale_bits = bm_tensor_quant.f32_to_f16_bits(scale_raw)
+        let scale_eff = bm_tensor_quant.f16_bits_to_f32(scale_bits).to_f64()
+        scales.push(scale_bits)
+
+        if scale_eff > 0.0f64 && std.f64.is_finite(scale_eff) {
+            let inv_scale = 1.0f64 / scale_eff
+            for j in 0u64..BLOCK_SIZE {
+                let q = round_clamp_i8_range(weights[base + j].to_f64() * inv_scale, -127i64, 127i64)
+                quants.push(q)
+            }
+        } else {
+            for _j in 0u64..BLOCK_SIZE {
+                quants.push(0i8)
+            }
+        }
+    }
+
+    .Ok(Q8_0Tensor {
+        rows: rows,
+        cols: cols,
+        num_blocks: num_blocks,
+        scales_f16: scales,
+        quants: quants,
+    })
+}
+
+/// Dequantizes `tensor` into pre-allocated `out` (`out.len() == rows * cols`) with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn dequantize_q8_0_into(tensor: Q8_0Tensor, mut out: Vec<f32>) -> Result<u64, QuantError> {
+    let total = validate_q8_0_tensor(tensor)?
+    if out.len() != total {
+        return .Err(.DimensionMismatch)
+    }
+    for b in 0u64..tensor.num_blocks {
+        let scale = bm_tensor_quant.f16_bits_to_f32(tensor.scales_f16[b])
+        let base = b * BLOCK_SIZE
+        for j in 0u64..BLOCK_SIZE {
+            out[base + j] = scale * tensor.quants[base + j].to_i64().to_f32()
+        }
+    }
+    .Ok(total)
+}
+
+/// Dequantizes `tensor` into a newly allocated `Vec<f32>`.
+pub fn dequantize_q8_0(tensor: Q8_0Tensor) -> Result<Vec<f32>, QuantError> {
+    let total = validate_q8_0_tensor(tensor)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(total)
+    for _i in 0u64..total {
+        out.push(0.0f32)
+    }
+    let _ = bm_tensor_quant.dequantize_q8_0_into(tensor, mut out)?
+    .Ok(out)
+}
+
+/// Computes the exact Q8_0-by-FP32 dot product for row `row` of `tensor` against `x`. Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn dot_q8_0_f32(tensor: Q8_0Tensor, row: u64, x: Vec<f32>) -> Result<f32, QuantError> {
+    let _ = validate_q8_0_tensor(tensor)?
+    if row >= tensor.rows {
+        return .Err(.IndexOutOfBounds)
+    }
+    if x.len() != tensor.cols {
+        return .Err(.DimensionMismatch)
+    }
+    let _ = validate_finite_vec(x)?
+
+    let blocks_per_row = tensor.cols / BLOCK_SIZE
+    let row_block_base = row * blocks_per_row
+    let acc = 0.0f64
+
+    for b in 0u64..blocks_per_row {
+        let block_idx = row_block_base + b
+        let scale = bm_tensor_quant.f16_bits_to_f32(tensor.scales_f16[block_idx]).to_f64()
+        let q_base = block_idx * BLOCK_SIZE
+        let x_base = b * BLOCK_SIZE
+        let block_sum = 0.0f64
+        for j in 0u64..BLOCK_SIZE {
+            block_sum += tensor.quants[q_base + j].to_i64().to_f64() * x[x_base + j].to_f64()
+        }
+        acc += scale * block_sum
+    }
+    .Ok(acc.to_f32())
+}
+
+/// Computes `out = tensor * x` into pre-allocated `out` (`out.len() == tensor.rows`). Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn matvec_q8_0_into(tensor: Q8_0Tensor, x: Vec<f32>, mut out: Vec<f32>) -> Result<u64, QuantError> {
+    let _ = validate_q8_0_tensor(tensor)?
+    if x.len() != tensor.cols || out.len() != tensor.rows {
+        return .Err(.DimensionMismatch)
+    }
+    let _ = validate_finite_vec(x)?
+
+    let blocks_per_row = tensor.cols / BLOCK_SIZE
+    for r in 0u64..tensor.rows {
+        let row_block_base = r * blocks_per_row
+        let acc = 0.0f64
+        for b in 0u64..blocks_per_row {
+            let block_idx = row_block_base + b
+            let scale = bm_tensor_quant.f16_bits_to_f32(tensor.scales_f16[block_idx]).to_f64()
+            let q_base = block_idx * BLOCK_SIZE
+            let x_base = b * BLOCK_SIZE
+            let block_sum = 0.0f64
+            for j in 0u64..BLOCK_SIZE {
+                block_sum += tensor.quants[q_base + j].to_i64().to_f64() * x[x_base + j].to_f64()
+            }
+            acc += scale * block_sum
+        }
+        out[r] = acc.to_f32()
+    }
+    .Ok(tensor.rows)
+}
+
+// ============================================================================
+// 3. Q4_0 Block Quantizer (group size 32: FP16 scale + 16 packed nibble bytes)
+// ============================================================================
+
+/// Row-major Q4_0 quantized matrix `[rows, cols]` (`cols % 32 == 0`).
+/// Each 16-byte packed block stores signed 4-bit weights `[-8..7]` biased by `+8`:
+/// low nibble = weight `j`, high nibble = weight `j + 16`.
+pub struct Q4_0Tensor {
+    pub rows: u64,
+    pub cols: u64,
+    pub num_blocks: u64,
+    pub scales_f16: Vec<u16>,
+    pub packed: Vec<u8>,
+}
+
+priv fn validate_q4_0_tensor(t: Q4_0Tensor) -> Result<u64, QuantError> {
+    if t.rows == 0u64 || t.cols == 0u64 {
+        return .Err(.ZeroDimension)
+    }
+    if t.cols % BLOCK_SIZE != 0u64 {
+        return .Err(.NotMultipleOfBlockSize)
+    }
+    let total = checked_mul_bounded(t.rows, t.cols)?
+    let expected_blocks = total / BLOCK_SIZE
+    if t.num_blocks != expected_blocks
+        || t.scales_f16.len() != expected_blocks
+        || t.packed.len() != expected_blocks * Q4_PACKED_BYTES
+    {
+        return .Err(.CorruptTensor)
+    }
+    .Ok(total)
+}
+
+/// Returns compressed payload byte count (`18` bytes per 32-weight block).
+@budget(max_heap_allocs: 0)
+pub fn Q4_0Tensor.storage_bytes(t: Q4_0Tensor) -> u64 {
+    t.num_blocks * Q4_0_BLOCK_BYTES
+}
+
+/// Quantizes row-major `weights` of shape `[rows, cols]` into Q4_0 nibble-packed blocks.
+pub fn quantize_q4_0(weights: Vec<f32>, rows: u64, cols: u64) -> Result<Q4_0Tensor, QuantError> {
+    let total = validate_quant_dims(rows, cols, weights.len())?
+    let _ = validate_finite_vec(weights)?
+    let num_blocks = total / BLOCK_SIZE
+
+    let scales: Vec<u16> = Vec.with_capacity<u16>(num_blocks)
+    let packed: Vec<u8> = Vec.with_capacity<u8>(num_blocks * Q4_PACKED_BYTES)
+
+    for b in 0u64..num_blocks {
+        let base = b * BLOCK_SIZE
+        let min_v = weights[base]
+        let max_v = weights[base]
+        for j in 1u64..BLOCK_SIZE {
+            let v = weights[base + j]
+            if v < min_v { min_v = v }
+            if v > max_v { max_v = v }
+        }
+        let neg_need = if min_v < 0.0f32 { (0.0f64 - min_v.to_f64()) / 8.0f64 } else { 0.0f64 }
+        let pos_need = if max_v > 0.0f32 { max_v.to_f64() / 7.0f64 } else { 0.0f64 }
+        let scale_raw = (if neg_need > pos_need { neg_need } else { pos_need }).to_f32()
+        let scale_bits = bm_tensor_quant.f32_to_f16_bits(scale_raw)
+        let scale_eff = bm_tensor_quant.f16_bits_to_f32(scale_bits).to_f64()
+        scales.push(scale_bits)
+
+        if scale_eff > 0.0f64 && std.f64.is_finite(scale_eff) {
+            let inv_scale = 1.0f64 / scale_eff
+            for j in 0u64..Q4_PACKED_BYTES {
+                let q0 = round_clamp_i8_range(weights[base + j].to_f64() * inv_scale, -8i64, 7i64)
+                let q1 = round_clamp_i8_range(weights[base + j + 16u64].to_f64() * inv_scale, -8i64, 7i64)
+                let n0 = (q0.to_i64() + 8i64).to_u64() & 0x0Fu64
+                let n1 = (q1.to_i64() + 8i64).to_u64() & 0x0Fu64
+                packed.push((n0 | (n1 << 4u64)).to_u8())
+            }
+        } else {
+            for _j in 0u64..Q4_PACKED_BYTES {
+                // 0 -> biased nibble 8 for both low and high halves -> 0x88
+                packed.push(0x88u8)
+            }
+        }
+    }
+
+    .Ok(Q4_0Tensor {
+        rows: rows,
+        cols: cols,
+        num_blocks: num_blocks,
+        scales_f16: scales,
+        packed: packed,
+    })
+}
+
+/// Dequantizes Q4_0 `tensor` into pre-allocated `out` (`out.len() == rows * cols`). Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn dequantize_q4_0_into(tensor: Q4_0Tensor, mut out: Vec<f32>) -> Result<u64, QuantError> {
+    let total = validate_q4_0_tensor(tensor)?
+    if out.len() != total {
+        return .Err(.DimensionMismatch)
+    }
+    for b in 0u64..tensor.num_blocks {
+        let scale = bm_tensor_quant.f16_bits_to_f32(tensor.scales_f16[b])
+        let w_base = b * BLOCK_SIZE
+        let p_base = b * Q4_PACKED_BYTES
+        for j in 0u64..Q4_PACKED_BYTES {
+            let byte = tensor.packed[p_base + j].to_u64()
+            let q0 = (byte & 0x0Fu64).to_i64() - 8i64
+            let q1 = ((byte >> 4u64) & 0x0Fu64).to_i64() - 8i64
+            out[w_base + j] = scale * q0.to_f32()
+            out[w_base + j + 16u64] = scale * q1.to_f32()
+        }
+    }
+    .Ok(total)
+}
+
+/// Dequantizes Q4_0 `tensor` into a newly allocated `Vec<f32>`.
+pub fn dequantize_q4_0(tensor: Q4_0Tensor) -> Result<Vec<f32>, QuantError> {
+    let total = validate_q4_0_tensor(tensor)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(total)
+    for _i in 0u64..total {
+        out.push(0.0f32)
+    }
+    let _ = bm_tensor_quant.dequantize_q4_0_into(tensor, mut out)?
+    .Ok(out)
+}
+
+/// Computes the exact Q4_0-by-FP32 dot product for row `row` against `x`. Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn dot_q4_0_f32(tensor: Q4_0Tensor, row: u64, x: Vec<f32>) -> Result<f32, QuantError> {
+    let _ = validate_q4_0_tensor(tensor)?
+    if row >= tensor.rows {
+        return .Err(.IndexOutOfBounds)
+    }
+    if x.len() != tensor.cols {
+        return .Err(.DimensionMismatch)
+    }
+    let _ = validate_finite_vec(x)?
+
+    let blocks_per_row = tensor.cols / BLOCK_SIZE
+    let row_block_base = row * blocks_per_row
+    let acc = 0.0f64
+
+    for b in 0u64..blocks_per_row {
+        let block_idx = row_block_base + b
+        let scale = bm_tensor_quant.f16_bits_to_f32(tensor.scales_f16[block_idx]).to_f64()
+        let p_base = block_idx * Q4_PACKED_BYTES
+        let x_base = b * BLOCK_SIZE
+        let block_sum = 0.0f64
+        for j in 0u64..Q4_PACKED_BYTES {
+            let byte = tensor.packed[p_base + j].to_u64()
+            let q0 = ((byte & 0x0Fu64).to_i64() - 8i64).to_f64()
+            let q1 = (((byte >> 4u64) & 0x0Fu64).to_i64() - 8i64).to_f64()
+            block_sum += q0 * x[x_base + j].to_f64() + q1 * x[x_base + j + 16u64].to_f64()
+        }
+        acc += scale * block_sum
+    }
+    .Ok(acc.to_f32())
+}
+
+/// Computes `out = tensor * x` into pre-allocated `out` (`out.len() == tensor.rows`). Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn matvec_q4_0_into(tensor: Q4_0Tensor, x: Vec<f32>, mut out: Vec<f32>) -> Result<u64, QuantError> {
+    let _ = validate_q4_0_tensor(tensor)?
+    if x.len() != tensor.cols || out.len() != tensor.rows {
+        return .Err(.DimensionMismatch)
+    }
+    let _ = validate_finite_vec(x)?
+
+    let blocks_per_row = tensor.cols / BLOCK_SIZE
+    for r in 0u64..tensor.rows {
+        let row_block_base = r * blocks_per_row
+        let acc = 0.0f64
+        for b in 0u64..blocks_per_row {
+            let block_idx = row_block_base + b
+            let scale = bm_tensor_quant.f16_bits_to_f32(tensor.scales_f16[block_idx]).to_f64()
+            let p_base = block_idx * Q4_PACKED_BYTES
+            let x_base = b * BLOCK_SIZE
+            let block_sum = 0.0f64
+            for j in 0u64..Q4_PACKED_BYTES {
+                let byte = tensor.packed[p_base + j].to_u64()
+                let q0 = ((byte & 0x0Fu64).to_i64() - 8i64).to_f64()
+                let q1 = (((byte >> 4u64) & 0x0Fu64).to_i64() - 8i64).to_f64()
+                block_sum += q0 * x[x_base + j].to_f64() + q1 * x[x_base + j + 16u64].to_f64()
+            }
+            acc += scale * block_sum
+        }
+        out[r] = acc.to_f32()
+    }
+    .Ok(tensor.rows)
+}
+
+// ============================================================================
+// 4. Q4_K Asymmetric Super-Block Quantizer (FP16 super d/dmin + sub-block scales/mins + 4-bit nibbles)
+// ============================================================================
+
+/// Row-major Q4_K asymmetric super-block quantized matrix `[rows, cols]` (`cols % 32 == 0`).
+/// Each super-block groups up to 8 sub-blocks of 32 weights (256 weights) with FP16 super-scale `d_f16`
+/// and FP16 super-min `dmin_f16`, per-sub-block 6-bit quantized scales `sub_scales` (`[0..63]`),
+/// signed quantized mins `sub_mins` (`[-63..63]`), and unsigned 4-bit packed nibbles (`[0..15]`).
+pub struct Q4KTensor {
+    pub rows: u64,
+    pub cols: u64,
+    pub num_sub_blocks: u64,
+    pub num_super_blocks: u64,
+    pub super_blocks_per_row: u64,
+    pub d_f16: Vec<u16>,
+    pub dmin_f16: Vec<u16>,
+    pub sub_scales: Vec<u8>,
+    pub sub_mins: Vec<i8>,
+    pub packed: Vec<u8>,
+}
+
+priv fn validate_q4_k_tensor(t: Q4KTensor) -> Result<u64, QuantError> {
+    if t.rows == 0u64 || t.cols == 0u64 {
+        return .Err(.ZeroDimension)
+    }
+    if t.cols % BLOCK_SIZE != 0u64 {
+        return .Err(.NotMultipleOfBlockSize)
+    }
+    let total = checked_mul_bounded(t.rows, t.cols)?
+    let subs_per_row = t.cols / BLOCK_SIZE
+    let expected_subs = total / BLOCK_SIZE
+    let expected_supers_per_row = (subs_per_row + Q4_K_SUBS_PER_SUPER - 1u64) / Q4_K_SUBS_PER_SUPER
+    let expected_supers = t.rows * expected_supers_per_row
+    if t.num_sub_blocks != expected_subs
+        || t.super_blocks_per_row != expected_supers_per_row
+        || t.num_super_blocks != expected_supers
+        || t.d_f16.len() != expected_supers
+        || t.dmin_f16.len() != expected_supers
+        || t.sub_scales.len() != expected_subs
+        || t.sub_mins.len() != expected_subs
+        || t.packed.len() != expected_subs * Q4_PACKED_BYTES
+    {
+        return .Err(.CorruptTensor)
+    }
+    .Ok(total)
+}
+
+/// Returns compressed payload byte count (`4` bytes per super-block + `18` bytes per 32-weight sub-block).
+@budget(max_heap_allocs: 0)
+pub fn Q4KTensor.storage_bytes(t: Q4KTensor) -> u64 {
+    t.num_super_blocks * Q4_K_SUPER_HEADER_BYTES + t.num_sub_blocks * Q4_K_SUB_BYTES
+}
+
+/// Quantizes row-major `weights` of shape `[rows, cols]` into Q4_K asymmetric super-blocks.
+pub fn quantize_q4_k(weights: Vec<f32>, rows: u64, cols: u64) -> Result<Q4KTensor, QuantError> {
+    let total = validate_quant_dims(rows, cols, weights.len())?
+    let _ = validate_finite_vec(weights)?
+
+    let subs_per_row = cols / BLOCK_SIZE
+    let num_sub_blocks = total / BLOCK_SIZE
+    let super_blocks_per_row = (subs_per_row + Q4_K_SUBS_PER_SUPER - 1u64) / Q4_K_SUBS_PER_SUPER
+    let num_super_blocks = rows * super_blocks_per_row
+
+    let d_f16: Vec<u16> = Vec.with_capacity<u16>(num_super_blocks)
+    let dmin_f16: Vec<u16> = Vec.with_capacity<u16>(num_super_blocks)
+    let sub_scales: Vec<u8> = Vec.with_capacity<u8>(num_sub_blocks)
+    let sub_mins: Vec<i8> = Vec.with_capacity<i8>(num_sub_blocks)
+    let packed: Vec<u8> = Vec.with_capacity<u8>(num_sub_blocks * Q4_PACKED_BYTES)
+
+    for r in 0u64..rows {
+        let row_w_base = r * cols
+        for sb in 0u64..super_blocks_per_row {
+            let sub_start = sb * Q4_K_SUBS_PER_SUPER
+            let sub_end = min_u64(sub_start + Q4_K_SUBS_PER_SUPER, subs_per_row)
+
+            // Pass 1: find super-block max scale and max |min| across its sub-blocks.
+            let max_sub_scale = 0.0f64
+            let max_abs_min = 0.0f64
+            for sub in sub_start..sub_end {
+                let base = row_w_base + sub * BLOCK_SIZE
+                let lo = weights[base]
+                let hi = weights[base]
+                for j in 1u64..BLOCK_SIZE {
+                    let v = weights[base + j]
+                    if v < lo { lo = v }
+                    if v > hi { hi = v }
+                }
+                let raw_scale = (hi.to_f64() - lo.to_f64()) / 15.0f64
+                if raw_scale > max_sub_scale {
+                    max_sub_scale = raw_scale
+                }
+                let abs_lo = std.f64.abs(lo.to_f64())
+                if abs_lo > max_abs_min {
+                    max_abs_min = abs_lo
+                }
+            }
+
+            let d_bits = bm_tensor_quant.f32_to_f16_bits((max_sub_scale / 63.0f64).to_f32())
+            let dmin_bits = bm_tensor_quant.f32_to_f16_bits((max_abs_min / 63.0f64).to_f32())
+            let d_eff = bm_tensor_quant.f16_bits_to_f32(d_bits).to_f64()
+            let dmin_eff = bm_tensor_quant.f16_bits_to_f32(dmin_bits).to_f64()
+            d_f16.push(d_bits)
+            dmin_f16.push(dmin_bits)
+
+            // Pass 2: quantize each sub-block's scale, min, and 32 weights into 4-bit nibbles.
+            for sub in sub_start..sub_end {
+                let base = row_w_base + sub * BLOCK_SIZE
+                let lo = weights[base]
+                let hi = weights[base]
+                for j in 1u64..BLOCK_SIZE {
+                    let v = weights[base + j]
+                    if v < lo { lo = v }
+                    if v > hi { hi = v }
+                }
+                let raw_scale = (hi.to_f64() - lo.to_f64()) / 15.0f64
+                let q_scale = if d_eff > 0.0f64 && std.f64.is_finite(d_eff) {
+                    round_clamp_u8_range(raw_scale / d_eff, 63u64)
+                } else {
+                    0u8
+                }
+                let q_min = if dmin_eff > 0.0f64 && std.f64.is_finite(dmin_eff) {
+                    round_clamp_i8_range(lo.to_f64() / dmin_eff, -63i64, 63i64)
+                } else {
+                    0i8
+                }
+                sub_scales.push(q_scale)
+                sub_mins.push(q_min)
+
+                let s_eff = d_eff * q_scale.to_u64().to_f64()
+                let m_eff = dmin_eff * q_min.to_i64().to_f64()
+                if s_eff > 0.0f64 && std.f64.is_finite(s_eff) {
+                    let inv_s = 1.0f64 / s_eff
+                    for j in 0u64..Q4_PACKED_BYTES {
+                        let q0 = round_clamp_u8_range((weights[base + j].to_f64() - m_eff) * inv_s, 15u64).to_u64()
+                        let q1 = round_clamp_u8_range((weights[base + j + 16u64].to_f64() - m_eff) * inv_s, 15u64).to_u64()
+                        packed.push(((q0 & 0x0Fu64) | ((q1 & 0x0Fu64) << 4u64)).to_u8())
+                    }
+                } else {
+                    for _j in 0u64..Q4_PACKED_BYTES {
+                        packed.push(0u8)
+                    }
+                }
+            }
+        }
+    }
+
+    .Ok(Q4KTensor {
+        rows: rows,
+        cols: cols,
+        num_sub_blocks: num_sub_blocks,
+        num_super_blocks: num_super_blocks,
+        super_blocks_per_row: super_blocks_per_row,
+        d_f16: d_f16,
+        dmin_f16: dmin_f16,
+        sub_scales: sub_scales,
+        sub_mins: sub_mins,
+        packed: packed,
+    })
+}
+
+/// Dequantizes Q4_K `tensor` into pre-allocated `out` (`out.len() == rows * cols`). Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn dequantize_q4_k_into(tensor: Q4KTensor, mut out: Vec<f32>) -> Result<u64, QuantError> {
+    let total = validate_q4_k_tensor(tensor)?
+    if out.len() != total {
+        return .Err(.DimensionMismatch)
+    }
+    let subs_per_row = tensor.cols / BLOCK_SIZE
+    for r in 0u64..tensor.rows {
+        let row_sub_base = r * subs_per_row
+        let row_super_base = r * tensor.super_blocks_per_row
+        let row_w_base = r * tensor.cols
+        for sb in 0u64..tensor.super_blocks_per_row {
+            let super_idx = row_super_base + sb
+            let d = bm_tensor_quant.f16_bits_to_f32(tensor.d_f16[super_idx]).to_f64()
+            let dmin = bm_tensor_quant.f16_bits_to_f32(tensor.dmin_f16[super_idx]).to_f64()
+            let sub_start = sb * Q4_K_SUBS_PER_SUPER
+            let sub_end = min_u64(sub_start + Q4_K_SUBS_PER_SUPER, subs_per_row)
+            for sub in sub_start..sub_end {
+                let sub_idx = row_sub_base + sub
+                let s_eff = d * tensor.sub_scales[sub_idx].to_u64().to_f64()
+                let m_eff = dmin * tensor.sub_mins[sub_idx].to_i64().to_f64()
+                let w_base = row_w_base + sub * BLOCK_SIZE
+                let p_base = sub_idx * Q4_PACKED_BYTES
+                for j in 0u64..Q4_PACKED_BYTES {
+                    let byte = tensor.packed[p_base + j].to_u64()
+                    let q0 = (byte & 0x0Fu64).to_f64()
+                    let q1 = ((byte >> 4u64) & 0x0Fu64).to_f64()
+                    out[w_base + j] = (m_eff + s_eff * q0).to_f32()
+                    out[w_base + j + 16u64] = (m_eff + s_eff * q1).to_f32()
+                }
+            }
+        }
+    }
+    .Ok(total)
+}
+
+/// Dequantizes Q4_K `tensor` into a newly allocated `Vec<f32>`.
+pub fn dequantize_q4_k(tensor: Q4KTensor) -> Result<Vec<f32>, QuantError> {
+    let total = validate_q4_k_tensor(tensor)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(total)
+    for _i in 0u64..total {
+        out.push(0.0f32)
+    }
+    let _ = bm_tensor_quant.dequantize_q4_k_into(tensor, mut out)?
+    .Ok(out)
+}
+
+/// Computes the exact Q4_K-by-FP32 dot product for row `row` against `x`. Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn dot_q4_k_f32(tensor: Q4KTensor, row: u64, x: Vec<f32>) -> Result<f32, QuantError> {
+    let _ = validate_q4_k_tensor(tensor)?
+    if row >= tensor.rows {
+        return .Err(.IndexOutOfBounds)
+    }
+    if x.len() != tensor.cols {
+        return .Err(.DimensionMismatch)
+    }
+    let _ = validate_finite_vec(x)?
+
+    let subs_per_row = tensor.cols / BLOCK_SIZE
+    let row_sub_base = row * subs_per_row
+    let row_super_base = row * tensor.super_blocks_per_row
+    let acc = 0.0f64
+
+    for sb in 0u64..tensor.super_blocks_per_row {
+        let super_idx = row_super_base + sb
+        let d = bm_tensor_quant.f16_bits_to_f32(tensor.d_f16[super_idx]).to_f64()
+        let dmin = bm_tensor_quant.f16_bits_to_f32(tensor.dmin_f16[super_idx]).to_f64()
+        let sub_start = sb * Q4_K_SUBS_PER_SUPER
+        let sub_end = min_u64(sub_start + Q4_K_SUBS_PER_SUPER, subs_per_row)
+        for sub in sub_start..sub_end {
+            let sub_idx = row_sub_base + sub
+            let s_eff = d * tensor.sub_scales[sub_idx].to_u64().to_f64()
+            let m_eff = dmin * tensor.sub_mins[sub_idx].to_i64().to_f64()
+            let p_base = sub_idx * Q4_PACKED_BYTES
+            let x_base = sub * BLOCK_SIZE
+            let sum_x = 0.0f64
+            let sum_qx = 0.0f64
+            for j in 0u64..Q4_PACKED_BYTES {
+                let byte = tensor.packed[p_base + j].to_u64()
+                let q0 = (byte & 0x0Fu64).to_f64()
+                let q1 = ((byte >> 4u64) & 0x0Fu64).to_f64()
+                let x0 = x[x_base + j].to_f64()
+                let x1 = x[x_base + j + 16u64].to_f64()
+                sum_x += x0 + x1
+                sum_qx += q0 * x0 + q1 * x1
+            }
+            acc += m_eff * sum_x + s_eff * sum_qx
+        }
+    }
+    .Ok(acc.to_f32())
+}
+
+/// Computes `out = tensor * x` into pre-allocated `out` (`out.len() == tensor.rows`). Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn matvec_q4_k_into(tensor: Q4KTensor, x: Vec<f32>, mut out: Vec<f32>) -> Result<u64, QuantError> {
+    let _ = validate_q4_k_tensor(tensor)?
+    if x.len() != tensor.cols || out.len() != tensor.rows {
+        return .Err(.DimensionMismatch)
+    }
+    let _ = validate_finite_vec(x)?
+
+    let subs_per_row = tensor.cols / BLOCK_SIZE
+    for r in 0u64..tensor.rows {
+        let row_sub_base = r * subs_per_row
+        let row_super_base = r * tensor.super_blocks_per_row
+        let acc = 0.0f64
+        for sb in 0u64..tensor.super_blocks_per_row {
+            let super_idx = row_super_base + sb
+            let d = bm_tensor_quant.f16_bits_to_f32(tensor.d_f16[super_idx]).to_f64()
+            let dmin = bm_tensor_quant.f16_bits_to_f32(tensor.dmin_f16[super_idx]).to_f64()
+            let sub_start = sb * Q4_K_SUBS_PER_SUPER
+            let sub_end = min_u64(sub_start + Q4_K_SUBS_PER_SUPER, subs_per_row)
+            for sub in sub_start..sub_end {
+                let sub_idx = row_sub_base + sub
+                let s_eff = d * tensor.sub_scales[sub_idx].to_u64().to_f64()
+                let m_eff = dmin * tensor.sub_mins[sub_idx].to_i64().to_f64()
+                let p_base = sub_idx * Q4_PACKED_BYTES
+                let x_base = sub * BLOCK_SIZE
+                let sum_x = 0.0f64
+                let sum_qx = 0.0f64
+                for j in 0u64..Q4_PACKED_BYTES {
+                    let byte = tensor.packed[p_base + j].to_u64()
+                    let q0 = (byte & 0x0Fu64).to_f64()
+                    let q1 = ((byte >> 4u64) & 0x0Fu64).to_f64()
+                    let x0 = x[x_base + j].to_f64()
+                    let x1 = x[x_base + j + 16u64].to_f64()
+                    sum_x += x0 + x1
+                    sum_qx += q0 * x0 + q1 * x1
+                }
+                acc += m_eff * sum_x + s_eff * sum_qx
+            }
+        }
+        out[r] = acc.to_f32()
+    }
+    .Ok(tensor.rows)
+}
+
+// ============================================================================
+// 5. Quantization Quality Metrics
+// ============================================================================
+
+/// Quantitative fidelity and compression metrics comparing FP32 reference vs quantized output.
+@derive(Copy)
+pub struct QuantErrorStats {
+    pub mse: f32,
+    pub rmse: f32,
+    pub max_abs_err: f32,
+    pub sqnr_db: f32,
+    pub compression_ratio: f32,
+}
+
+/// Computes `QuantErrorStats` between `reference` and `approx` for a payload of `compressed_bytes`.
+/// Performs ZERO heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn compute_quant_error_stats(
+    reference: Vec<f32>,
+    approx: Vec<f32>,
+    compressed_bytes: u64,
+) -> Result<QuantErrorStats, QuantError> {
+    let n = reference.len()
+    if n == 0u64 {
+        return .Err(.ZeroDimension)
+    }
+    if n > MAX_TENSOR_ELEMENTS {
+        return .Err(.TensorTooLarge)
+    }
+    if approx.len() != n {
+        return .Err(.DimensionMismatch)
+    }
+    if compressed_bytes == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+
+    let sig_pow = 0.0f64
+    let err_pow = 0.0f64
+    let max_err = 0.0f64
+
+    for i in 0u64..n {
+        let r = reference[i]
+        let a = approx[i]
+        if !std.f32.is_finite(r) || !std.f32.is_finite(a) {
+            return .Err(.NonFiniteInput)
+        }
+        let rf = r.to_f64()
+        let af = a.to_f64()
+        let d = rf - af
+        let ad = std.f64.abs(d)
+        sig_pow += rf * rf
+        err_pow += d * d
+        if ad > max_err {
+            max_err = ad
+        }
+    }
+
+    let mse_f64 = err_pow / n.to_f64()
+    let rmse_f64 = std.f64.sqrt(mse_f64)
+    let sqnr_f64 = if err_pow <= 1.0e-30f64 {
+        120.0f64
+    } else if sig_pow <= 1.0e-30f64 {
+        0.0f64
+    } else {
+        10.0f64 * std.f64.log10(sig_pow / err_pow)
+    }
+    let ratio_f64 = (n * 4u64).to_f64() / compressed_bytes.to_f64()
+
+    .Ok(QuantErrorStats {
+        mse: mse_f64.to_f32(),
+        rmse: rmse_f64.to_f32(),
+        max_abs_err: max_err.to_f32(),
+        sqnr_db: sqnr_f64.to_f32(),
+        compression_ratio: ratio_f64.to_f32(),
+    })
+}
+
+// ============================================================================
+// 6. Zero-Alloc Transformer Norms, Activations, and Tiled GEMM
+// ============================================================================
+
+/// Zero-alloc RMSNorm: `out[i] = (x[i] / sqrt(mean(x^2) + eps)) * weight[i]`.
+@budget(max_heap_allocs: 0)
+pub fn rmsnorm_into(
+    x: Vec<f32>,
+    weight: Vec<f32>,
+    eps: f32,
+    mut out: Vec<f32>,
+) -> Result<u64, QuantError> {
+    let n = x.len()
+    if n == 0u64 {
+        return .Err(.ZeroDimension)
+    }
+    if n > MAX_TENSOR_ELEMENTS {
+        return .Err(.TensorTooLarge)
+    }
+    if weight.len() != n || out.len() != n {
+        return .Err(.DimensionMismatch)
+    }
+    if !std.f32.is_finite(eps) || eps <= 0.0f32 {
+        return .Err(.InvalidEpsilon)
+    }
+
+    let sum_sq = 0.0f64
+    for i in 0u64..n {
+        let v = x[i]
+        let w = weight[i]
+        if !std.f32.is_finite(v) || !std.f32.is_finite(w) {
+            return .Err(.NonFiniteInput)
+        }
+        let vf = v.to_f64()
+        sum_sq += vf * vf
+    }
+    let inv_rms = 1.0f64 / std.f64.sqrt(sum_sq / n.to_f64() + eps.to_f64())
+    for i in 0u64..n {
+        out[i] = (x[i].to_f64() * inv_rms * weight[i].to_f64()).to_f32()
+    }
+    .Ok(n)
+}
+
+/// Zero-alloc LayerNorm: `out[i] = ((x[i] - mean) / sqrt(var + eps)) * weight[i] + bias[i]`.
+@budget(max_heap_allocs: 0)
+pub fn layernorm_into(
+    x: Vec<f32>,
+    weight: Vec<f32>,
+    bias: Vec<f32>,
+    eps: f32,
+    mut out: Vec<f32>,
+) -> Result<u64, QuantError> {
+    let n = x.len()
+    if n == 0u64 {
+        return .Err(.ZeroDimension)
+    }
+    if n > MAX_TENSOR_ELEMENTS {
+        return .Err(.TensorTooLarge)
+    }
+    if weight.len() != n || bias.len() != n || out.len() != n {
+        return .Err(.DimensionMismatch)
+    }
+    if !std.f32.is_finite(eps) || eps <= 0.0f32 {
+        return .Err(.InvalidEpsilon)
+    }
+
+    let sum = 0.0f64
+    for i in 0u64..n {
+        let v = x[i]
+        let w = weight[i]
+        let b = bias[i]
+        if !std.f32.is_finite(v) || !std.f32.is_finite(w) || !std.f32.is_finite(b) {
+            return .Err(.NonFiniteInput)
+        }
+        sum += v.to_f64()
+    }
+    let mean = sum / n.to_f64()
+    let var_sum = 0.0f64
+    for i in 0u64..n {
+        let d = x[i].to_f64() - mean
+        var_sum += d * d
+    }
+    let inv_std = 1.0f64 / std.f64.sqrt(var_sum / n.to_f64() + eps.to_f64())
+    for i in 0u64..n {
+        let norm = (x[i].to_f64() - mean) * inv_std
+        out[i] = (norm * weight[i].to_f64() + bias[i].to_f64()).to_f32()
+    }
+    .Ok(n)
+}
+
+/// Zero-alloc max-shifted numerically stable softmax: `sum(out) == 1.0 ± 1e-6`.
+@budget(max_heap_allocs: 0)
+pub fn softmax_stable_into(x: Vec<f32>, mut out: Vec<f32>) -> Result<u64, QuantError> {
+    let n = x.len()
+    if n == 0u64 {
+        return .Err(.ZeroDimension)
+    }
+    if n > MAX_TENSOR_ELEMENTS {
+        return .Err(.TensorTooLarge)
+    }
+    if out.len() != n {
+        return .Err(.DimensionMismatch)
+    }
+
+    let first = x[0u64]
+    if !std.f32.is_finite(first) {
+        return .Err(.NonFiniteInput)
+    }
+    let max_v = first.to_f64()
+    for i in 1u64..n {
+        let v = x[i]
+        if !std.f32.is_finite(v) {
+            return .Err(.NonFiniteInput)
+        }
+        let vf = v.to_f64()
+        if vf > max_v {
+            max_v = vf
+        }
+    }
+
+    let sum_exp = 0.0f64
+    for i in 0u64..n {
+        let e = std.f64.exp(x[i].to_f64() - max_v)
+        sum_exp += e
+    }
+    let inv_sum = 1.0f64 / sum_exp
+    for i in 0u64..n {
+        let e = std.f64.exp(x[i].to_f64() - max_v)
+        out[i] = (e * inv_sum).to_f32()
+    }
+    .Ok(n)
+}
+
+/// Zero-alloc SiLU (Swish): `out[i] = x[i] / (1 + exp(-x[i]))`.
+@budget(max_heap_allocs: 0)
+pub fn silu_into(x: Vec<f32>, mut out: Vec<f32>) -> Result<u64, QuantError> {
+    let n = x.len()
+    if n == 0u64 {
+        return .Err(.ZeroDimension)
+    }
+    if n > MAX_TENSOR_ELEMENTS {
+        return .Err(.TensorTooLarge)
+    }
+    if out.len() != n {
+        return .Err(.DimensionMismatch)
+    }
+    let _ = validate_finite_vec(x)?
+    for i in 0u64..n {
+        out[i] = silu_scalar_f64(x[i].to_f64()).to_f32()
+    }
+    .Ok(n)
+}
+
+/// Zero-alloc tanh-approximation GELU: `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`.
+@budget(max_heap_allocs: 0)
+pub fn gelu_tanh_into(x: Vec<f32>, mut out: Vec<f32>) -> Result<u64, QuantError> {
+    let n = x.len()
+    if n == 0u64 {
+        return .Err(.ZeroDimension)
+    }
+    if n > MAX_TENSOR_ELEMENTS {
+        return .Err(.TensorTooLarge)
+    }
+    if out.len() != n {
+        return .Err(.DimensionMismatch)
+    }
+    let _ = validate_finite_vec(x)?
+    for i in 0u64..n {
+        let v = x[i].to_f64()
+        let inner = SQRT_2_OVER_PI * (v + GELU_COEFF * v * v * v)
+        out[i] = (0.5f64 * v * (1.0f64 + tanh_f64(inner))).to_f32()
+    }
+    .Ok(n)
+}
+
+/// Zero-alloc SwiGLU gated activation: `out[i] = silu(gate[i]) * up[i]`.
+@budget(max_heap_allocs: 0)
+pub fn swiglu_into(gate: Vec<f32>, up: Vec<f32>, mut out: Vec<f32>) -> Result<u64, QuantError> {
+    let n = gate.len()
+    if n == 0u64 {
+        return .Err(.ZeroDimension)
+    }
+    if n > MAX_TENSOR_ELEMENTS {
+        return .Err(.TensorTooLarge)
+    }
+    if up.len() != n || out.len() != n {
+        return .Err(.DimensionMismatch)
+    }
+    for i in 0u64..n {
+        let g = gate[i]
+        let u = up[i]
+        if !std.f32.is_finite(g) || !std.f32.is_finite(u) {
+            return .Err(.NonFiniteInput)
+        }
+        out[i] = (silu_scalar_f64(g.to_f64()) * u.to_f64()).to_f32()
+    }
+    .Ok(n)
+}
+
+/// Zero-alloc cache-tiled row-major FP32 GEMM: `C[m, n] = A[m, k] * B[k, n]`.
+@budget(max_heap_allocs: 0)
+pub fn gemm_f32_into(
+    a: Vec<f32>,
+    b: Vec<f32>,
+    m: u64,
+    k: u64,
+    n: u64,
+    tile: u64,
+    mut c: Vec<f32>,
+) -> Result<u64, QuantError> {
+    if tile == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    let mk = checked_mul_bounded(m, k)?
+    let kn = checked_mul_bounded(k, n)?
+    let mn = checked_mul_bounded(m, n)?
+    if a.len() != mk || b.len() != kn || c.len() != mn {
+        return .Err(.DimensionMismatch)
+    }
+    let _ = validate_finite_vec(a)?
+    let _ = validate_finite_vec(b)?
+
+    for idx in 0u64..mn {
+        c[idx] = 0.0f32
+    }
+
+    let mi = 0u64
+    while mi < m {
+        let m_end = min_u64(mi + tile, m)
+        let ki = 0u64
+        while ki < k {
+            let k_end = min_u64(ki + tile, k)
+            let ni = 0u64
+            while ni < n {
+                let n_end = min_u64(ni + tile, n)
+                for row in mi..m_end {
+                    let a_row = row * k
+                    let c_row = row * n
+                    for p in ki..k_end {
+                        let a_val = a[a_row + p]
+                        let b_row = p * n
+                        for col in ni..n_end {
+                            c[c_row + col] = c[c_row + col] + a_val * b[b_row + col]
+                        }
+                    }
+                }
+                ni += tile
+            }
+            ki += tile
+        }
+        mi += tile
+    }
+
+    .Ok(mn)
+}
+
+// ============================================================================
+// 7. QuantScratch Fixed-Slab Workspace, Deterministic FNV-1a Hash, snapshot_json
+// ============================================================================
+
+/// Fixed-slab pre-allocated workspace for zero-alloc steady-state edge inference kernels.
+pub struct QuantScratch {
+    pub max_dim: u64,
+    pub hidden_dim: u64,
+    pub act_buf: Vec<f32>,
+    pub norm_buf: Vec<f32>,
+    pub gate_buf: Vec<f32>,
+    pub out_buf: Vec<f32>,
+    pub ops_executed: u64,
+    pub last_sqnr_db: f32,
+}
+
+/// Allocates a fixed-slab `QuantScratch` workspace once.
+pub fn QuantScratch.new(max_dim: u64, hidden_dim: u64) -> Result<QuantScratch, QuantError> {
+    if max_dim == 0u64 || hidden_dim == 0u64 {
+        return .Err(.ZeroDimension)
+    }
+    if max_dim > MAX_TENSOR_ELEMENTS || hidden_dim > MAX_TENSOR_ELEMENTS {
+        return .Err(.TensorTooLarge)
+    }
+    let act: Vec<f32> = Vec.with_capacity<f32>(max_dim)
+    let norm: Vec<f32> = Vec.with_capacity<f32>(max_dim)
+    let gate: Vec<f32> = Vec.with_capacity<f32>(hidden_dim)
+    let out: Vec<f32> = Vec.with_capacity<f32>(max_dim)
+    for _i in 0u64..max_dim {
+        act.push(0.0f32)
+        norm.push(0.0f32)
+        out.push(0.0f32)
+    }
+    for _j in 0u64..hidden_dim {
+        gate.push(0.0f32)
+    }
+    .Ok(QuantScratch {
+        max_dim: max_dim,
+        hidden_dim: hidden_dim,
+        act_buf: act,
+        norm_buf: norm,
+        gate_buf: gate,
+        out_buf: out,
+        ops_executed: 0u64,
+        last_sqnr_db: 0.0f32,
+    })
+}
+
+/// Zeroes all slab buffers in `scratch` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn QuantScratch.clear(mut scratch: QuantScratch) {
+    for elem in mut scratch.act_buf {
+        elem = 0.0f32
+    }
+    for elem in mut scratch.norm_buf {
+        elem = 0.0f32
+    }
+    for elem in mut scratch.gate_buf {
+        elem = 0.0f32
+    }
+    for elem in mut scratch.out_buf {
+        elem = 0.0f32
+    }
+    scratch.last_sqnr_db = 0.0f32
+}
+
+/// Returns the exact fixed slab byte footprint of `scratch`.
+@budget(max_heap_allocs: 0)
+pub fn footprint_bytes(scratch: QuantScratch) -> u64 {
+    let total_elems = scratch.act_buf.cap()
+        + scratch.norm_buf.cap()
+        + scratch.gate_buf.cap()
+        + scratch.out_buf.cap()
+    total_elems * 4u64
+}
+
+/// Method alias for `bm_tensor_quant.footprint_bytes(scratch)`.
+@budget(max_heap_allocs: 0)
+pub fn QuantScratch.footprint_bytes(scratch: QuantScratch) -> u64 {
+    bm_tensor_quant.footprint_bytes(scratch)
+}
+
+@overflow(wrap)
+priv fn fnv_mix_u64(h: u64, x: u64) -> u64 {
+    let acc = h
+    acc ^= x & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 8u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 16u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 24u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 32u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 40u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 48u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 56u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+@overflow(wrap)
+priv fn fnv_mix_u32(h: u64, x: u32) -> u64 {
+    let acc = h
+    let v = x.to_u64()
+    acc ^= v & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (v >> 8u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (v >> 16u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (v >> 24u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+priv fn canonical_f32_bits(v: f32) -> u32 {
+    if !std.f32.is_finite(v) {
+        0x7FC00000u32
+    } else if v == 0.0f32 {
+        0u32
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Computes the deterministic 64-bit FNV-1a hash of string `s`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn fnv1a_64_str(s: str) -> u64 {
+    let h = FNV64_OFFSET
+    for i in 0u64..s.len() {
+        h ^= s.byte(i).to_u64()
+        h *= FNV64_PRIME
+    }
+    h
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash over `scratch` geometry, counters, and all slab buffers.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn state_hash(scratch: QuantScratch) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, scratch.max_dim)
+    h = fnv_mix_u64(h, scratch.hidden_dim)
+    h = fnv_mix_u64(h, scratch.ops_executed)
+    h = fnv_mix_u32(h, canonical_f32_bits(scratch.last_sqnr_db))
+    for i in 0u64..scratch.act_buf.len() {
+        h = fnv_mix_u32(h, canonical_f32_bits(scratch.act_buf[i]))
+    }
+    for i in 0u64..scratch.norm_buf.len() {
+        h = fnv_mix_u32(h, canonical_f32_bits(scratch.norm_buf[i]))
+    }
+    for i in 0u64..scratch.gate_buf.len() {
+        h = fnv_mix_u32(h, canonical_f32_bits(scratch.gate_buf[i]))
+    }
+    for i in 0u64..scratch.out_buf.len() {
+        h = fnv_mix_u32(h, canonical_f32_bits(scratch.out_buf[i]))
+    }
+    h
+}
+
+/// Method alias for `bm_tensor_quant.state_hash(scratch)`.
+@budget(max_heap_allocs: 0)
+pub fn QuantScratch.state_hash(scratch: QuantScratch) -> u64 {
+    bm_tensor_quant.state_hash(scratch)
+}
+
+priv fn push_fixed4_f32(mut out: std.bytes.Bytes, val: f32) {
+    let v = if !std.f32.is_finite(val) { 0.0f64 } else { val.to_f64() }
+    let mag = if v < 0.0f64 {
+        out.push_str("-")
+        0.0f64 - v
+    } else {
+        v
+    }
+    let scaled = std.f64.round(mag * 10000.0f64).to_u64()
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    out.push_u64(whole)
+    out.push_str(".")
+    let div = 1000u64
+    for _i in 0u64..4u64 {
+        let digit = (frac / div) % 10u64
+        out.push_u64(digit)
+        div = div / 10u64
+    }
+}
+
+priv fn bytes_to_str_safe(move out: std.bytes.Bytes) -> str {
+    out.into_str_lossy()
+}
+
+/// Serializes `scratch` dimensions, counters, `footprint_bytes`, and `state_hash` into canonical JSON with trailing `fnv1a64`.
+pub fn snapshot_json(scratch: QuantScratch) -> str {
+    let sh = bm_tensor_quant.state_hash(scratch)
+    let fp = bm_tensor_quant.footprint_bytes(scratch)
+    let body = std.bytes.Bytes.with_capacity(256u64)
+    body.push_str("{\"max_dim\":")
+    body.push_u64(scratch.max_dim)
+    body.push_str(",\"hidden_dim\":")
+    body.push_u64(scratch.hidden_dim)
+    body.push_str(",\"ops_executed\":")
+    body.push_u64(scratch.ops_executed)
+    body.push_str(",\"last_sqnr_db\":")
+    push_fixed4_f32(mut body, scratch.last_sqnr_db)
+    body.push_str(",\"footprint_bytes\":")
+    body.push_u64(fp)
+    body.push_str(",\"state_hash\":")
+    body.push_u64(sh)
+    let payload = bytes_to_str_safe(move body)
+    let sum = bm_tensor_quant.fnv1a_64_str(payload)
+
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 36u64)
+    out.push_str(payload)
+    out.push_str(",\"fnv1a64\":")
+    out.push_u64(sum)
+    out.push_str("}")
+    bytes_to_str_safe(move out)
+}
+
+/// Method alias for `bm_tensor_quant.snapshot_json(scratch)`.
+pub fn QuantScratch.snapshot_json(scratch: QuantScratch) -> str {
+    bm_tensor_quant.snapshot_json(scratch)
+}

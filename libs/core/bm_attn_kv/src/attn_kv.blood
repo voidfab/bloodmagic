@@ -1,0 +1,1443 @@
+// SPDX-License-Identifier: MIT
+namespace bm_attn_kv
+
+pub const SNAPSHOT_SCHEMA: str = "bm.attn.kv.v1"
+pub const MAX_HEAD_DIM: u32 = 1024u32
+pub const MAX_LAYERS: u32 = 256u32
+pub const MAX_SEQ_LEN: u32 = 65536u32
+pub const MAX_HEADS: u32 = 256u32
+pub const MAX_SLAB_FLOATS: u64 = 67108864u64
+pub const MAX_VOCAB_SIZE: u64 = 262144u64
+pub const DEFAULT_ROPE_THETA: f32 = 10000.0f32
+
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const XORSHIFT_FALLBACK_SEED: u64 = 0x9e3779b97f4a7c15u64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+
+@derive(Copy, Eq, Show)
+pub enum AttnError {
+    OddHeadDim,
+    InvalidDimensions,
+    HeadGroupMismatch,
+    InvalidRopeConfig,
+    PositionOutOfRange,
+    CacheOverflow,
+    EmptyCache,
+    LayerOutOfBounds,
+    BufferSizeMismatch,
+    NonFiniteInput,
+    InvalidSamplerConfig,
+    InvalidWindowSize,
+}
+
+pub fn AttnError.as_str(err: AttnError) -> str {
+    match err {
+        .OddHeadDim => "odd_head_dim",
+        .InvalidDimensions => "invalid_dimensions",
+        .HeadGroupMismatch => "head_group_mismatch",
+        .InvalidRopeConfig => "invalid_rope_config",
+        .PositionOutOfRange => "position_out_of_range",
+        .CacheOverflow => "cache_overflow",
+        .EmptyCache => "empty_cache",
+        .LayerOutOfBounds => "layer_out_of_bounds",
+        .BufferSizeMismatch => "buffer_size_mismatch",
+        .NonFiniteInput => "non_finite_input",
+        .InvalidSamplerConfig => "invalid_sampler_config",
+        .InvalidWindowSize => "invalid_window_size",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RoPE (Rotary Position Embeddings)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RopeMode {
+    Standard,
+    Ntk,
+    Yarn,
+}
+
+pub fn RopeMode.as_str(mode: RopeMode) -> str {
+    match mode {
+        .Standard => "standard",
+        .Ntk => "ntk",
+        .Yarn => "yarn",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RopeConfig {
+    pub head_dim: u32,
+    pub theta_base: f32,
+    pub scaling_factor: f32,
+    pub mode: RopeMode,
+}
+
+pub fn RopeConfig.default(head_dim: u32) -> RopeConfig {
+    RopeConfig {
+        head_dim: head_dim,
+        theta_base: DEFAULT_ROPE_THETA,
+        scaling_factor: 1.0f32,
+        mode: .Standard,
+    }
+}
+
+pub fn RopeConfig.validate(cfg: RopeConfig) -> Result<(), AttnError> {
+    if cfg.head_dim == 0u32 || cfg.head_dim % 2u32 != 0u32 || cfg.head_dim > MAX_HEAD_DIM {
+        return .Err(.OddHeadDim)
+    }
+    if !std.f32.is_finite(cfg.theta_base) || cfg.theta_base <= 1.0f32 {
+        return .Err(.InvalidRopeConfig)
+    }
+    if !std.f32.is_finite(cfg.scaling_factor) || cfg.scaling_factor <= 0.0f32 {
+        return .Err(.InvalidRopeConfig)
+    }
+    .Ok(())
+}
+
+pub fn RopeConfig.new(
+    head_dim: u32,
+    theta_base: f32,
+    scaling_factor: f32,
+    mode: RopeMode,
+) -> Result<RopeConfig, AttnError> {
+    let cfg = RopeConfig {
+        head_dim: head_dim,
+        theta_base: theta_base,
+        scaling_factor: scaling_factor,
+        mode: mode,
+    }
+    cfg.validate()?
+    .Ok(cfg)
+}
+
+pub struct RopeTable {
+    pub config: RopeConfig,
+    pub max_positions: u32,
+    pub half_dim: u32,
+    pub attention_factor: f32,
+    pub cos_table: Vec<f32>,
+    pub sin_table: Vec<f32>,
+}
+
+priv fn compute_rope_inv_freq(cfg: RopeConfig, pair_idx: u32) -> Result<f64, AttnError> {
+    let d = cfg.head_dim.to_f64()
+    let exp_num = (pair_idx * 2u32).to_f64() / d
+    let base = cfg.theta_base.to_f64()
+    let scale = cfg.scaling_factor.to_f64()
+
+    let inv_freq = match cfg.mode {
+        .Standard => {
+            let denom = std.f64.pow(base, exp_num)
+            1.0f64 / (denom * scale)
+        },
+        .Ntk => {
+            let eff_base = if cfg.head_dim > 2u32 {
+                base * std.f64.pow(scale, d / (d - 2.0f64))
+            } else {
+                base * scale
+            }
+            let denom = std.f64.pow(eff_base, exp_num)
+            1.0f64 / denom
+        },
+        .Yarn => {
+            let extrap = 1.0f64 / std.f64.pow(base, exp_num)
+            if scale <= 1.0f64 {
+                extrap
+            } else {
+                let interp = extrap / scale
+                // Smooth YaRN wavelength ramp between high-freq (preserved) and low-freq (interpolated).
+                let t = (exp_num - 0.25f64) / 0.5f64
+                let alpha = if t <= 0.0f64 {
+                    0.0f64
+                } else if t >= 1.0f64 {
+                    1.0f64
+                } else {
+                    t
+                }
+                extrap * (1.0f64 - alpha) + interp * alpha
+            }
+        },
+    }
+    if !std.f64.is_finite(inv_freq) || inv_freq <= 0.0f64 {
+        return .Err(.InvalidRopeConfig)
+    }
+    .Ok(inv_freq)
+}
+
+pub fn RopeTable.new(config: RopeConfig, max_positions: u32) -> Result<RopeTable, AttnError> {
+    config.validate()?
+    if max_positions == 0u32 || max_positions > MAX_SEQ_LEN {
+        return .Err(.InvalidDimensions)
+    }
+    let half_dim = config.head_dim / 2u32
+    let total = max_positions.to_u64() * half_dim.to_u64()
+    if total > MAX_SLAB_FLOATS {
+        return .Err(.InvalidDimensions)
+    }
+
+    let inv_freqs: Vec<f64> = Vec.with_capacity(half_dim.to_u64())
+    for p in 0u32..half_dim {
+        let f = compute_rope_inv_freq(config, p)?
+        inv_freqs.push(f)
+    }
+
+    let cos_table: Vec<f32> = Vec.with_capacity(total)
+    let sin_table: Vec<f32> = Vec.with_capacity(total)
+    for pos in 0u32..max_positions {
+        let pos_f = pos.to_f64()
+        for p in 0u32..half_dim {
+            let angle = pos_f * inv_freqs[p.to_u64()]
+            cos_table.push(std.f64.cos(angle).to_f32())
+            sin_table.push(std.f64.sin(angle).to_f32())
+        }
+    }
+
+    let attn_factor = match config.mode {
+        .Yarn => {
+            if config.scaling_factor > 1.0f32 {
+                (0.1f64 * std.f64.ln(config.scaling_factor.to_f64()) + 1.0f64).to_f32()
+            } else {
+                1.0f32
+            }
+        },
+        .Standard => 1.0f32,
+        .Ntk => 1.0f32,
+    }
+
+    .Ok(RopeTable {
+        config: config,
+        max_positions: max_positions,
+        half_dim: half_dim,
+        attention_factor: attn_factor,
+        cos_table: move cos_table,
+        sin_table: move sin_table,
+    })
+}
+
+pub fn RopeTable.footprint_bytes(table: RopeTable) -> u64 {
+    (table.cos_table.cap() + table.sin_table.cap()) * std.mem.size_of<f32>()
+}
+
+pub fn apply_rope_into(
+    table: RopeTable,
+    input: Vec<f32>,
+    num_heads: u32,
+    pos: u32,
+    mut output: Vec<f32>,
+) -> Result<(), AttnError> {
+    if num_heads == 0u32 || num_heads > MAX_HEADS {
+        return .Err(.InvalidDimensions)
+    }
+    if pos >= table.max_positions {
+        return .Err(.PositionOutOfRange)
+    }
+    let hd = table.config.head_dim.to_u64()
+    let half = table.half_dim.to_u64()
+    let expected = num_heads.to_u64() * hd
+    if input.len() != expected || output.len() != expected {
+        return .Err(.BufferSizeMismatch)
+    }
+    for i in 0u64..expected {
+        if !std.f32.is_finite(input[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    let trig_base = pos.to_u64() * half
+    for h in 0u64..num_heads.to_u64() {
+        let base = h * hd
+        for i in 0u64..half {
+            let x0 = input[base + i].to_f64()
+            let x1 = input[base + i + half].to_f64()
+            let c = table.cos_table[trig_base + i].to_f64()
+            let s = table.sin_table[trig_base + i].to_f64()
+            output[base + i] = (x0 * c - x1 * s).to_f32()
+            output[base + i + half] = (x0 * s + x1 * c).to_f32()
+        }
+    }
+    .Ok(())
+}
+
+pub fn RopeTable.apply_rope_into(
+    table: RopeTable,
+    input: Vec<f32>,
+    num_heads: u32,
+    pos: u32,
+    mut output: Vec<f32>,
+) -> Result<(), AttnError> {
+    bm_attn_kv.apply_rope_into(table, input, num_heads, pos, mut output)
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-Slab Paged/Ring KV-Cache
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum KvEvictionMode {
+    FixedCausal,
+    SlidingWindow,
+}
+
+pub fn KvEvictionMode.as_str(mode: KvEvictionMode) -> str {
+    match mode {
+        .FixedCausal => "fixed_causal",
+        .SlidingWindow => "sliding_window",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct KvCacheConfig {
+    pub num_layers: u32,
+    pub max_seq_len: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub eviction: KvEvictionMode,
+}
+
+pub fn KvCacheConfig.validate(cfg: KvCacheConfig) -> Result<(), AttnError> {
+    if cfg.head_dim == 0u32 || cfg.head_dim % 2u32 != 0u32 || cfg.head_dim > MAX_HEAD_DIM {
+        return .Err(.OddHeadDim)
+    }
+    if cfg.num_layers == 0u32
+        || cfg.num_layers > MAX_LAYERS
+        || cfg.max_seq_len == 0u32
+        || cfg.max_seq_len > MAX_SEQ_LEN
+        || cfg.num_kv_heads == 0u32
+        || cfg.num_kv_heads > MAX_HEADS
+    {
+        return .Err(.InvalidDimensions)
+    }
+    let floats = cfg.num_layers.to_u64()
+        * cfg.max_seq_len.to_u64()
+        * cfg.num_kv_heads.to_u64()
+        * cfg.head_dim.to_u64()
+    if floats > MAX_SLAB_FLOATS {
+        return .Err(.InvalidDimensions)
+    }
+    .Ok(())
+}
+
+pub fn KvCacheConfig.new(
+    num_layers: u32,
+    max_seq_len: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    eviction: KvEvictionMode,
+) -> Result<KvCacheConfig, AttnError> {
+    let cfg = KvCacheConfig {
+        num_layers: num_layers,
+        max_seq_len: max_seq_len,
+        num_kv_heads: num_kv_heads,
+        head_dim: head_dim,
+        eviction: eviction,
+    }
+    cfg.validate()?
+    .Ok(cfg)
+}
+
+pub struct KvCache {
+    pub config: KvCacheConfig,
+    pub token_stride: u64,
+    pub layer_stride: u64,
+    pub k_slab: Vec<f32>,
+    pub v_slab: Vec<f32>,
+    pub layer_written: Vec<u64>,
+    pub total_appends: u64,
+    pub total_evictions: u64,
+}
+
+pub fn KvCache.new(config: KvCacheConfig) -> Result<KvCache, AttnError> {
+    config.validate()?
+    let token_stride = config.num_kv_heads.to_u64() * config.head_dim.to_u64()
+    let layer_stride = config.max_seq_len.to_u64() * token_stride
+    let slab_len = config.num_layers.to_u64() * layer_stride
+    let k_slab: Vec<f32> = Vec.filled(slab_len, 0.0f32)
+    let v_slab: Vec<f32> = Vec.filled(slab_len, 0.0f32)
+    let layer_written: Vec<u64> = Vec.filled(config.num_layers.to_u64(), 0u64)
+    .Ok(KvCache {
+        config: config,
+        token_stride: token_stride,
+        layer_stride: layer_stride,
+        k_slab: move k_slab,
+        v_slab: move v_slab,
+        layer_written: move layer_written,
+        total_appends: 0u64,
+        total_evictions: 0u64,
+    })
+}
+
+pub fn KvCache.slab_bytes(cache: KvCache) -> u64 {
+    (cache.k_slab.cap() + cache.v_slab.cap()) * std.mem.size_of<f32>()
+}
+
+pub fn KvCache.footprint_bytes(cache: KvCache) -> u64 {
+    cache.slab_bytes() + cache.layer_written.cap() * std.mem.size_of<u64>()
+}
+
+pub fn footprint_bytes(cache: KvCache) -> u64 {
+    cache.footprint_bytes()
+}
+
+pub fn KvCache.layer_seq_len(cache: KvCache, layer: u32) -> u32 {
+    if layer >= cache.config.num_layers {
+        return 0u32
+    }
+    let written = cache.layer_written[layer.to_u64()]
+    let cap = cache.config.max_seq_len.to_u64()
+    if written > cap { cache.config.max_seq_len } else { written.to_u32() }
+}
+
+pub fn KvCache.seq_len(cache: KvCache) -> u32 {
+    cache.layer_seq_len(0u32)
+}
+
+pub fn KvCache.total_tokens_written(cache: KvCache, layer: u32) -> u64 {
+    if layer >= cache.config.num_layers {
+        return 0u64
+    }
+    cache.layer_written[layer.to_u64()]
+}
+
+pub fn KvCache.evicted_tokens(cache: KvCache, layer: u32) -> u64 {
+    if layer >= cache.config.num_layers {
+        return 0u64
+    }
+    let written = cache.layer_written[layer.to_u64()]
+    let cap = cache.config.max_seq_len.to_u64()
+    if written > cap { written - cap } else { 0u64 }
+}
+
+priv fn physical_slot_for_age(cache: KvCache, layer: u32, age_idx: u32) -> u64 {
+    let written = cache.layer_written[layer.to_u64()]
+    let cap = cache.config.max_seq_len.to_u64()
+    if written <= cap {
+        age_idx.to_u64()
+    } else {
+        (written - cap + age_idx.to_u64()) % cap
+    }
+}
+
+priv fn slot_base_offset(cache: KvCache, layer: u32, phys_slot: u64) -> u64 {
+    layer.to_u64() * cache.layer_stride + phys_slot * cache.token_stride
+}
+
+pub fn KvCache.append_kv(
+    mut cache: KvCache,
+    layer: u32,
+    k_vec: Vec<f32>,
+    v_vec: Vec<f32>,
+) -> Result<u32, AttnError> {
+    if layer >= cache.config.num_layers {
+        return .Err(.LayerOutOfBounds)
+    }
+    let expected = cache.token_stride
+    if k_vec.len() != expected || v_vec.len() != expected {
+        return .Err(.BufferSizeMismatch)
+    }
+    for i in 0u64..expected {
+        if !std.f32.is_finite(k_vec[i]) || !std.f32.is_finite(v_vec[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    let written = cache.layer_written[layer.to_u64()]
+    let cap = cache.config.max_seq_len.to_u64()
+    if written >= cap {
+        match cache.config.eviction {
+            .FixedCausal => return .Err(.CacheOverflow),
+            .SlidingWindow => {
+                cache.total_evictions += 1u64
+            },
+        }
+    }
+    let phys_slot = written % cap
+    let base = slot_base_offset(cache, layer, phys_slot)
+    for i in 0u64..expected {
+        cache.k_slab[base + i] = k_vec[i]
+        cache.v_slab[base + i] = v_vec[i]
+    }
+    cache.layer_written[layer.to_u64()] = written + 1u64
+    cache.total_appends += 1u64
+    .Ok(phys_slot.to_u32())
+}
+
+pub fn KvCache.reset(mut cache: KvCache) {
+    let n = cache.config.num_layers.to_u64()
+    for l in 0u64..n {
+        cache.layer_written[l] = 0u64
+    }
+    cache.total_appends = 0u64
+    cache.total_evictions = 0u64
+}
+
+pub fn KvCache.read_k_at_age_into(
+    cache: KvCache,
+    layer: u32,
+    age_idx: u32,
+    mut out_k: Vec<f32>,
+) -> Result<(), AttnError> {
+    if layer >= cache.config.num_layers {
+        return .Err(.LayerOutOfBounds)
+    }
+    let active = cache.layer_seq_len(layer)
+    if age_idx >= active {
+        return .Err(.PositionOutOfRange)
+    }
+    if out_k.len() != cache.token_stride {
+        return .Err(.BufferSizeMismatch)
+    }
+    let phys = physical_slot_for_age(cache, layer, age_idx)
+    let base = slot_base_offset(cache, layer, phys)
+    for i in 0u64..cache.token_stride {
+        out_k[i] = cache.k_slab[base + i]
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// GQA / MQA / MHA Scaled Dot-Product Attention
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum WeightCapture {
+    Disabled,
+    Capture,
+}
+
+@derive(Copy, Eq, Show)
+pub struct AttnConfig {
+    pub num_q_heads: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub sliding_window: u32,
+    pub scale_override: f32,
+}
+
+pub fn AttnConfig.validate(cfg: AttnConfig) -> Result<(), AttnError> {
+    if cfg.head_dim == 0u32 || cfg.head_dim % 2u32 != 0u32 || cfg.head_dim > MAX_HEAD_DIM {
+        return .Err(.OddHeadDim)
+    }
+    if cfg.num_q_heads == 0u32
+        || cfg.num_kv_heads == 0u32
+        || cfg.num_q_heads > MAX_HEADS
+        || cfg.num_kv_heads > MAX_HEADS
+    {
+        return .Err(.InvalidDimensions)
+    }
+    if cfg.num_q_heads % cfg.num_kv_heads != 0u32 {
+        return .Err(.HeadGroupMismatch)
+    }
+    if !std.f32.is_finite(cfg.scale_override) || cfg.scale_override < 0.0f32 {
+        return .Err(.InvalidDimensions)
+    }
+    .Ok(())
+}
+
+pub fn AttnConfig.new(
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    sliding_window: u32,
+) -> Result<AttnConfig, AttnError> {
+    let cfg = AttnConfig {
+        num_q_heads: num_q_heads,
+        num_kv_heads: num_kv_heads,
+        head_dim: head_dim,
+        sliding_window: sliding_window,
+        scale_override: 0.0f32,
+    }
+    cfg.validate()?
+    .Ok(cfg)
+}
+
+pub fn AttnConfig.with_scale(
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    sliding_window: u32,
+    scale_override: f32,
+) -> Result<AttnConfig, AttnError> {
+    let cfg = AttnConfig {
+        num_q_heads: num_q_heads,
+        num_kv_heads: num_kv_heads,
+        head_dim: head_dim,
+        sliding_window: sliding_window,
+        scale_override: scale_override,
+    }
+    cfg.validate()?
+    .Ok(cfg)
+}
+
+pub fn AttnConfig.group_size(cfg: AttnConfig) -> u32 {
+    if cfg.num_kv_heads == 0u32 { 0u32 } else { cfg.num_q_heads / cfg.num_kv_heads }
+}
+
+pub fn AttnConfig.effective_scale(cfg: AttnConfig) -> f32 {
+    if cfg.scale_override > 0.0f32 {
+        cfg.scale_override
+    } else {
+        (1.0f64 / std.f64.sqrt(cfg.head_dim.to_f64())).to_f32()
+    }
+}
+
+pub struct AttnScratch {
+    pub num_q_heads: u32,
+    pub max_seq_len: u32,
+    pub scores: Vec<f32>,
+    pub probs: Vec<f32>,
+    pub weights: Vec<f32>,
+    pub last_attended_len: u32,
+}
+
+pub fn AttnScratch.new(num_q_heads: u32, max_seq_len: u32) -> Result<AttnScratch, AttnError> {
+    if num_q_heads == 0u32
+        || num_q_heads > MAX_HEADS
+        || max_seq_len == 0u32
+        || max_seq_len > MAX_SEQ_LEN
+    {
+        return .Err(.InvalidDimensions)
+    }
+    let w_len = num_q_heads.to_u64() * max_seq_len.to_u64()
+    if w_len > MAX_SLAB_FLOATS {
+        return .Err(.InvalidDimensions)
+    }
+    let scores: Vec<f32> = Vec.filled(max_seq_len.to_u64(), 0.0f32)
+    let probs: Vec<f32> = Vec.filled(max_seq_len.to_u64(), 0.0f32)
+    let weights: Vec<f32> = Vec.filled(w_len, 0.0f32)
+    .Ok(AttnScratch {
+        num_q_heads: num_q_heads,
+        max_seq_len: max_seq_len,
+        scores: move scores,
+        probs: move probs,
+        weights: move weights,
+        last_attended_len: 0u32,
+    })
+}
+
+pub fn AttnScratch.footprint_bytes(s: AttnScratch) -> u64 {
+    (s.scores.cap() + s.probs.cap() + s.weights.cap()) * std.mem.size_of<f32>()
+}
+
+pub fn AttnScratch.weight_at(s: AttnScratch, head: u32, token_idx: u32) -> Result<f32, AttnError> {
+    if head >= s.num_q_heads || token_idx >= s.last_attended_len {
+        return .Err(.PositionOutOfRange)
+    }
+    .Ok(s.weights[head.to_u64() * s.max_seq_len.to_u64() + token_idx.to_u64()])
+}
+
+pub fn gqa_attend_step_into(
+    cfg: AttnConfig,
+    cache: KvCache,
+    layer: u32,
+    q_vec: Vec<f32>,
+    capture: WeightCapture,
+    mut scratch: AttnScratch,
+    mut out_vec: Vec<f32>,
+) -> Result<u32, AttnError> {
+    cfg.validate()?
+    if layer >= cache.config.num_layers {
+        return .Err(.LayerOutOfBounds)
+    }
+    if cache.config.num_kv_heads != cfg.num_kv_heads || cache.config.head_dim != cfg.head_dim {
+        return .Err(.BufferSizeMismatch)
+    }
+    if scratch.num_q_heads < cfg.num_q_heads || scratch.max_seq_len < cache.config.max_seq_len {
+        return .Err(.BufferSizeMismatch)
+    }
+    let hd = cfg.head_dim.to_u64()
+    let q_total = cfg.num_q_heads.to_u64() * hd
+    if q_vec.len() != q_total || out_vec.len() != q_total {
+        return .Err(.BufferSizeMismatch)
+    }
+    for i in 0u64..q_total {
+        if !std.f32.is_finite(q_vec[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+
+    let active_len = cache.layer_seq_len(layer)
+    if active_len == 0u32 {
+        return .Err(.EmptyCache)
+    }
+    let start_age = if cfg.sliding_window > 0u32 && cfg.sliding_window < active_len {
+        active_len - cfg.sliding_window
+    } else {
+        0u32
+    }
+    let attended_len = active_len - start_age
+    let scale = cfg.effective_scale().to_f64()
+    let group_size = cfg.num_q_heads / cfg.num_kv_heads
+    let weight_stride = scratch.max_seq_len.to_u64()
+
+    for qh in 0u32..cfg.num_q_heads {
+        let kvh = (qh / group_size).to_u64()
+        let q_base = qh.to_u64() * hd
+        let max_score = -1.0e300f64
+
+        for i in 0u32..attended_len {
+            let phys = physical_slot_for_age(cache, layer, start_age + i)
+            let k_base = slot_base_offset(cache, layer, phys) + kvh * hd
+            let dot = 0.0f64
+            for d in 0u64..hd {
+                dot += q_vec[q_base + d].to_f64() * cache.k_slab[k_base + d].to_f64()
+            }
+            let sc = dot * scale
+            if !std.f64.is_finite(sc) {
+                return .Err(.NonFiniteInput)
+            }
+            scratch.scores[i.to_u64()] = sc.to_f32()
+            if sc > max_score {
+                max_score = sc
+            }
+        }
+
+        let sum_exp = 0.0f64
+        for i in 0u32..attended_len {
+            let e = std.f64.exp(scratch.scores[i.to_u64()].to_f64() - max_score)
+            scratch.probs[i.to_u64()] = e.to_f32()
+            sum_exp += e
+        }
+        if !std.f64.is_finite(sum_exp) || sum_exp <= 0.0f64 {
+            return .Err(.NonFiniteInput)
+        }
+        let inv_sum = 1.0f64 / sum_exp
+        for i in 0u32..attended_len {
+            let p = (scratch.probs[i.to_u64()].to_f64() * inv_sum).to_f32()
+            scratch.probs[i.to_u64()] = p
+            match capture {
+                .Capture => {
+                    scratch.weights[qh.to_u64() * weight_stride + i.to_u64()] = p
+                },
+                .Disabled => {},
+            }
+        }
+
+        for d in 0u64..hd {
+            let acc = 0.0f64
+            for i in 0u32..attended_len {
+                let phys = physical_slot_for_age(cache, layer, start_age + i)
+                let v_base = slot_base_offset(cache, layer, phys) + kvh * hd
+                acc += scratch.probs[i.to_u64()].to_f64() * cache.v_slab[v_base + d].to_f64()
+            }
+            if !std.f64.is_finite(acc) {
+                return .Err(.NonFiniteInput)
+            }
+            out_vec[q_base + d] = acc.to_f32()
+        }
+    }
+
+    scratch.last_attended_len = attended_len
+    .Ok(attended_len)
+}
+
+pub fn causal_mha_prefill_into(
+    cfg: AttnConfig,
+    seq_len: u32,
+    q_seq: Vec<f32>,
+    k_seq: Vec<f32>,
+    v_seq: Vec<f32>,
+    mut scratch: AttnScratch,
+    mut out_seq: Vec<f32>,
+) -> Result<(), AttnError> {
+    cfg.validate()?
+    if seq_len == 0u32 || seq_len > MAX_SEQ_LEN {
+        return .Err(.InvalidDimensions)
+    }
+    if scratch.max_seq_len < seq_len {
+        return .Err(.BufferSizeMismatch)
+    }
+    let hd = cfg.head_dim.to_u64()
+    let q_tok = cfg.num_q_heads.to_u64() * hd
+    let kv_tok = cfg.num_kv_heads.to_u64() * hd
+    let q_expected = seq_len.to_u64() * q_tok
+    let kv_expected = seq_len.to_u64() * kv_tok
+    if q_seq.len() != q_expected
+        || out_seq.len() != q_expected
+        || k_seq.len() != kv_expected
+        || v_seq.len() != kv_expected
+    {
+        return .Err(.BufferSizeMismatch)
+    }
+    for i in 0u64..q_expected {
+        if !std.f32.is_finite(q_seq[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    for i in 0u64..kv_expected {
+        if !std.f32.is_finite(k_seq[i]) || !std.f32.is_finite(v_seq[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+
+    let scale = cfg.effective_scale().to_f64()
+    let group_size = cfg.num_q_heads / cfg.num_kv_heads
+
+    for t in 0u32..seq_len {
+        let start = if cfg.sliding_window > 0u32 && t + 1u32 > cfg.sliding_window {
+            t + 1u32 - cfg.sliding_window
+        } else {
+            0u32
+        }
+        let span = t + 1u32 - start
+
+        for qh in 0u32..cfg.num_q_heads {
+            let kvh = (qh / group_size).to_u64()
+            let q_base = t.to_u64() * q_tok + qh.to_u64() * hd
+            let max_score = -1.0e300f64
+
+            for i in 0u32..span {
+                let k_pos = (start + i).to_u64()
+                let k_base = k_pos * kv_tok + kvh * hd
+                let dot = 0.0f64
+                for d in 0u64..hd {
+                    dot += q_seq[q_base + d].to_f64() * k_seq[k_base + d].to_f64()
+                }
+                let sc = dot * scale
+                if !std.f64.is_finite(sc) {
+                    return .Err(.NonFiniteInput)
+                }
+                scratch.scores[i.to_u64()] = sc.to_f32()
+                if sc > max_score {
+                    max_score = sc
+                }
+            }
+
+            let sum_exp = 0.0f64
+            for i in 0u32..span {
+                let e = std.f64.exp(scratch.scores[i.to_u64()].to_f64() - max_score)
+                scratch.probs[i.to_u64()] = e.to_f32()
+                sum_exp += e
+            }
+            if !std.f64.is_finite(sum_exp) || sum_exp <= 0.0f64 {
+                return .Err(.NonFiniteInput)
+            }
+            let inv_sum = 1.0f64 / sum_exp
+            for i in 0u32..span {
+                scratch.probs[i.to_u64()] = (scratch.probs[i.to_u64()].to_f64() * inv_sum).to_f32()
+            }
+
+            for d in 0u64..hd {
+                let acc = 0.0f64
+                for i in 0u32..span {
+                    let v_pos = (start + i).to_u64()
+                    let v_base = v_pos * kv_tok + kvh * hd
+                    acc += scratch.probs[i.to_u64()].to_f64() * v_seq[v_base + d].to_f64()
+                }
+                if !std.f64.is_finite(acc) {
+                    return .Err(.NonFiniteInput)
+                }
+                out_seq[q_base + d] = acc.to_f32()
+            }
+        }
+    }
+    scratch.last_attended_len = seq_len
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Sampler Engine
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct Xorshift64 {
+    pub state: u64,
+}
+
+pub fn Xorshift64.new(seed: u64) -> Xorshift64 {
+    let s = if seed == 0u64 { XORSHIFT_FALLBACK_SEED } else { seed }
+    Xorshift64 { state: s }
+}
+
+pub fn Xorshift64.next_u64(mut rng: Xorshift64) -> u64 {
+    let x = rng.state
+    x ^= x << 13u64
+    x ^= x >> 7u64
+    x ^= x << 17u64
+    rng.state = x
+    x
+}
+
+pub fn Xorshift64.next_f64_unit(mut rng: Xorshift64) -> f64 {
+    (rng.next_u64() >> 11u64).to_f64() * (1.0f64 / 9007199254740992.0f64)
+}
+
+@derive(Copy, Eq, Show)
+pub struct SamplerConfig {
+    pub temperature: f32,
+    pub top_k: u32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub repeat_penalty: f32,
+}
+
+pub fn SamplerConfig.default() -> SamplerConfig {
+    SamplerConfig {
+        temperature: 1.0f32,
+        top_k: 0u32,
+        top_p: 1.0f32,
+        min_p: 0.0f32,
+        repeat_penalty: 1.0f32,
+    }
+}
+
+pub fn SamplerConfig.greedy() -> SamplerConfig {
+    SamplerConfig {
+        temperature: 0.0f32,
+        top_k: 1u32,
+        top_p: 1.0f32,
+        min_p: 0.0f32,
+        repeat_penalty: 1.0f32,
+    }
+}
+
+pub fn SamplerConfig.validate(cfg: SamplerConfig) -> Result<(), AttnError> {
+    if !std.f32.is_finite(cfg.temperature) || cfg.temperature < 0.0f32 {
+        return .Err(.InvalidSamplerConfig)
+    }
+    if !std.f32.is_finite(cfg.top_p) || cfg.top_p <= 0.0f32 || cfg.top_p > 1.0f32 {
+        return .Err(.InvalidSamplerConfig)
+    }
+    if !std.f32.is_finite(cfg.min_p) || cfg.min_p < 0.0f32 || cfg.min_p > 1.0f32 {
+        return .Err(.InvalidSamplerConfig)
+    }
+    if !std.f32.is_finite(cfg.repeat_penalty) || cfg.repeat_penalty <= 0.0f32 {
+        return .Err(.InvalidSamplerConfig)
+    }
+    .Ok(())
+}
+
+pub fn SamplerConfig.new(
+    temperature: f32,
+    top_k: u32,
+    top_p: f32,
+    min_p: f32,
+    repeat_penalty: f32,
+) -> Result<SamplerConfig, AttnError> {
+    let cfg = SamplerConfig {
+        temperature: temperature,
+        top_k: top_k,
+        top_p: top_p,
+        min_p: min_p,
+        repeat_penalty: repeat_penalty,
+    }
+    cfg.validate()?
+    .Ok(cfg)
+}
+
+@derive(Copy, Eq, Show)
+pub struct SampleOutcome {
+    pub token_id: u32,
+    pub probability: f32,
+    pub entropy_nats: f64,
+    pub perplexity: f64,
+    pub active_candidates: u32,
+}
+
+pub struct SamplerScratch {
+    pub vocab_size: u64,
+    pub work_logits: Vec<f32>,
+    pub probs: Vec<f32>,
+    pub indices: Vec<u32>,
+    pub seen_marks: Vec<u32>,
+    pub mark_gen: u32,
+}
+
+pub fn SamplerScratch.new(vocab_size: u64) -> Result<SamplerScratch, AttnError> {
+    if vocab_size == 0u64 || vocab_size > MAX_VOCAB_SIZE {
+        return .Err(.InvalidDimensions)
+    }
+    let work_logits: Vec<f32> = Vec.filled(vocab_size, 0.0f32)
+    let probs: Vec<f32> = Vec.filled(vocab_size, 0.0f32)
+    let indices: Vec<u32> = Vec.filled(vocab_size, 0u32)
+    let seen_marks: Vec<u32> = Vec.filled(vocab_size, 0u32)
+    .Ok(SamplerScratch {
+        vocab_size: vocab_size,
+        work_logits: move work_logits,
+        probs: move probs,
+        indices: move indices,
+        seen_marks: move seen_marks,
+        mark_gen: 0u32,
+    })
+}
+
+pub fn SamplerScratch.footprint_bytes(s: SamplerScratch) -> u64 {
+    (s.work_logits.cap() + s.probs.cap()) * std.mem.size_of<f32>()
+        + (s.indices.cap() + s.seen_marks.cap()) * std.mem.size_of<u32>()
+}
+
+pub fn compute_entropy_nats(probs: Vec<f32>) -> Result<f64, AttnError> {
+    let h = 0.0f64
+    for i in 0u64..probs.len() {
+        let p = probs[i].to_f64()
+        if !std.f64.is_finite(p) || p < 0.0f64 {
+            return .Err(.NonFiniteInput)
+        }
+        if p > 0.0f64 {
+            h -= p * std.f64.ln(p)
+        }
+    }
+    if h < 0.0f64 { .Ok(0.0f64) } else { .Ok(h) }
+}
+
+pub fn compute_perplexity_from_entropy(entropy_nats: f64) -> Result<f64, AttnError> {
+    if !std.f64.is_finite(entropy_nats) || entropy_nats < 0.0f64 {
+        return .Err(.NonFiniteInput)
+    }
+    let ppl = std.f64.exp(entropy_nats)
+    if !std.f64.is_finite(ppl) {
+        return .Err(.NonFiniteInput)
+    }
+    .Ok(ppl)
+}
+
+pub fn softmax_into(
+    logits: Vec<f32>,
+    temperature: f32,
+    mut out_probs: Vec<f32>,
+) -> Result<(), AttnError> {
+    if !std.f32.is_finite(temperature) || temperature <= 0.0f32 {
+        return .Err(.InvalidSamplerConfig)
+    }
+    let n = logits.len()
+    if n == 0u64 || out_probs.len() != n {
+        return .Err(.BufferSizeMismatch)
+    }
+    let inv_t = 1.0f64 / temperature.to_f64()
+    let max_v = -1.0e300f64
+    for i in 0u64..n {
+        if !std.f32.is_finite(logits[i]) {
+            return .Err(.NonFiniteInput)
+        }
+        let s = logits[i].to_f64() * inv_t
+        if !std.f64.is_finite(s) {
+            return .Err(.NonFiniteInput)
+        }
+        if s > max_v {
+            max_v = s
+        }
+    }
+    let sum_exp = 0.0f64
+    for i in 0u64..n {
+        let e = std.f64.exp(logits[i].to_f64() * inv_t - max_v)
+        out_probs[i] = e.to_f32()
+        sum_exp += e
+    }
+    if !std.f64.is_finite(sum_exp) || sum_exp <= 0.0f64 {
+        return .Err(.NonFiniteInput)
+    }
+    let inv_sum = 1.0f64 / sum_exp
+    for i in 0u64..n {
+        out_probs[i] = (out_probs[i].to_f64() * inv_sum).to_f32()
+    }
+    .Ok(())
+}
+
+// Returns true if token `a` should appear AFTER token `b` in descending-prob order
+// (used as min-heap comparator so heapsort yields descending prob, ascending id).
+priv fn comes_after_desc(probs: Vec<f32>, a: u32, b: u32) -> bool {
+    let pa = probs[a.to_u64()]
+    let pb = probs[b.to_u64()]
+    if pa < pb {
+        true
+    } else if pa > pb {
+        false
+    } else {
+        a > b
+    }
+}
+
+priv fn sift_down_desc(probs: Vec<f32>, mut indices: Vec<u32>, start: u64, end: u64) {
+    let root = start
+    while root * 2u64 + 1u64 < end {
+        let child = root * 2u64 + 1u64
+        let swap_idx = root
+        if comes_after_desc(probs, indices[child], indices[swap_idx]) {
+            swap_idx = child
+        }
+        if child + 1u64 < end && comes_after_desc(probs, indices[child + 1u64], indices[swap_idx]) {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp = indices[root]
+        indices[root] = indices[swap_idx]
+        indices[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_indices_desc(probs: Vec<f32>, mut indices: Vec<u32>, n: u64) {
+    if n <= 1u64 {
+        return
+    }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_desc(probs, mut indices, start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = indices[end]
+        indices[end] = indices[0]
+        indices[0] = tmp
+        sift_down_desc(probs, mut indices, 0u64, end)
+    }
+}
+
+pub fn sample_token_into(
+    cfg: SamplerConfig,
+    logits: Vec<f32>,
+    recent_tokens: Vec<u32>,
+    mut rng: Xorshift64,
+    mut scratch: SamplerScratch,
+) -> Result<SampleOutcome, AttnError> {
+    cfg.validate()?
+    let n = logits.len()
+    if n == 0u64 || n > scratch.vocab_size {
+        return .Err(.BufferSizeMismatch)
+    }
+    for i in 0u64..n {
+        if !std.f32.is_finite(logits[i]) {
+            return .Err(.NonFiniteInput)
+        }
+        scratch.work_logits[i] = logits[i]
+    }
+
+    if cfg.repeat_penalty != 1.0f32 && recent_tokens.len() > 0u64 {
+        if scratch.mark_gen == 4294967295u32 {
+            for i in 0u64..scratch.vocab_size {
+                scratch.seen_marks[i] = 0u32
+            }
+            scratch.mark_gen = 1u32
+        } else {
+            scratch.mark_gen += 1u32
+        }
+        let gen = scratch.mark_gen
+        let rp = cfg.repeat_penalty.to_f64()
+        for i in 0u64..recent_tokens.len() {
+            let tid = recent_tokens[i].to_u64()
+            if tid < n && scratch.seen_marks[tid] != gen {
+                scratch.seen_marks[tid] = gen
+                let v = scratch.work_logits[tid].to_f64()
+                let adj = if v > 0.0f64 { v / rp } else { v * rp }
+                if !std.f64.is_finite(adj) {
+                    return .Err(.NonFiniteInput)
+                }
+                scratch.work_logits[tid] = adj.to_f32()
+            }
+        }
+    }
+
+    if cfg.temperature == 0.0f32 {
+        let best_id = 0u32
+        let best_val = scratch.work_logits[0]
+        for i in 1u64..n {
+            if scratch.work_logits[i] > best_val {
+                best_val = scratch.work_logits[i]
+                best_id = i.to_u32()
+            }
+        }
+        return .Ok(SampleOutcome {
+            token_id: best_id,
+            probability: 1.0f32,
+            entropy_nats: 0.0f64,
+            perplexity: 1.0f64,
+            active_candidates: 1u32,
+        })
+    }
+
+    let inv_t = 1.0f64 / cfg.temperature.to_f64()
+    let max_l = -1.0e300f64
+    for i in 0u64..n {
+        let scaled = scratch.work_logits[i].to_f64() * inv_t
+        if !std.f64.is_finite(scaled) {
+            return .Err(.NonFiniteInput)
+        }
+        if scaled > max_l {
+            max_l = scaled
+        }
+    }
+    let sum_exp = 0.0f64
+    for i in 0u64..n {
+        let e = std.f64.exp(scratch.work_logits[i].to_f64() * inv_t - max_l)
+        scratch.probs[i] = e.to_f32()
+        sum_exp += e
+        scratch.indices[i] = i.to_u32()
+    }
+    if !std.f64.is_finite(sum_exp) || sum_exp <= 0.0f64 {
+        return .Err(.NonFiniteInput)
+    }
+    let inv_sum = 1.0f64 / sum_exp
+    for i in 0u64..n {
+        scratch.probs[i] = (scratch.probs[i].to_f64() * inv_sum).to_f32()
+    }
+
+    sort_indices_desc(scratch.probs, mut scratch.indices, n)
+
+    let active = n
+    if cfg.top_k > 0u32 && cfg.top_k.to_u64() < active {
+        active = cfg.top_k.to_u64()
+    }
+
+    if cfg.min_p > 0.0f32 {
+        let max_p = scratch.probs[scratch.indices[0].to_u64()].to_f64()
+        let threshold = max_p * cfg.min_p.to_f64()
+        let keep = 1u64
+        while keep < active && scratch.probs[scratch.indices[keep].to_u64()].to_f64() >= threshold {
+            keep += 1u64
+        }
+        active = keep
+    }
+
+    if cfg.top_p < 1.0f32 {
+        let target = cfg.top_p.to_f64()
+        let cum = 0.0f64
+        let keep = 0u64
+        while keep < active {
+            cum += scratch.probs[scratch.indices[keep].to_u64()].to_f64()
+            keep += 1u64
+            if cum >= target {
+                break
+            }
+        }
+        active = if keep == 0u64 { 1u64 } else { keep }
+    }
+
+    let kept_sum = 0.0f64
+    for j in 0u64..active {
+        kept_sum += scratch.probs[scratch.indices[j].to_u64()].to_f64()
+    }
+    if !std.f64.is_finite(kept_sum) || kept_sum <= 0.0f64 {
+        return .Err(.NonFiniteInput)
+    }
+    let inv_kept = 1.0f64 / kept_sum
+    let entropy = 0.0f64
+    for j in 0u64..active {
+        let tid = scratch.indices[j].to_u64()
+        let p = scratch.probs[tid].to_f64() * inv_kept
+        scratch.probs[tid] = p.to_f32()
+        if p > 0.0f64 {
+            entropy -= p * std.f64.ln(p)
+        }
+    }
+    for j in active..n {
+        scratch.probs[scratch.indices[j].to_u64()] = 0.0f32
+    }
+    if entropy < 0.0f64 {
+        entropy = 0.0f64
+    }
+    let perplexity = std.f64.exp(entropy)
+
+    let u = rng.next_f64_unit()
+    let cdf = 0.0f64
+    let chosen_j = active - 1u64
+    for j in 0u64..active {
+        let tid = scratch.indices[j].to_u64()
+        cdf += scratch.probs[tid].to_f64()
+        if u < cdf {
+            chosen_j = j
+            break
+        }
+    }
+    let chosen_id = scratch.indices[chosen_j]
+    let chosen_p = scratch.probs[chosen_id.to_u64()]
+
+    .Ok(SampleOutcome {
+        token_id: chosen_id,
+        probability: chosen_p,
+        entropy_nats: entropy,
+        perplexity: perplexity,
+        active_candidates: active.to_u32(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic 64-bit FNV-1a Hashing & Snapshot JSON
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fnv64_mix_u64(h: u64, x: u64) -> u64 {
+    let acc = h
+    acc ^= x & 0xffu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 8u64) & 0xffu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 16u64) & 0xffu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 24u64) & 0xffu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 32u64) & 0xffu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 40u64) & 0xffu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 48u64) & 0xffu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 56u64) & 0xffu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+priv fn quant_signed_f32_u64(v: f32) -> u64 {
+    if !std.f32.is_finite(v) {
+        return 0xffffffffffffffffu64
+    }
+    let ax = std.f64.abs(v.to_f64())
+    if ax < 1.0e-7f64 {
+        return 0u64
+    }
+    let mag = std.f64.round(ax * 1000000.0f64)
+    let clamped = if mag >= 1.0e15f64 { 1000000000000000u64 } else { mag.to_u64() }
+    if v < 0.0f32 {
+        clamped | (1u64 << 63u64)
+    } else {
+        clamped
+    }
+}
+
+priv fn hex_digit_lower(nib: u8) -> u8 {
+    if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+}
+
+priv fn push_u64_hex(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("0x")
+    for i in 0u64..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = ((v >> shift) & 15u64).to_u8()
+        out.push_byte(hex_digit_lower(nib))
+    }
+}
+
+priv fn push_f64_fixed6(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax < 1.0e-12f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    let scaled = std.f64.round(ax * 1000000.0f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    if frac > 0u64 {
+        out.push_byte(B_DOT)
+        let div = 100000u64
+        for _ in 0u64..6u64 {
+            let d = (frac / div) % 10u64
+            out.push_byte(B_ZERO + d.to_u8())
+            div /= 10u64
+        }
+    }
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+pub fn state_hash(cache: KvCache) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv64_mix_u64(h, cache.config.num_layers.to_u64())
+    h = fnv64_mix_u64(h, cache.config.max_seq_len.to_u64())
+    h = fnv64_mix_u64(h, cache.config.num_kv_heads.to_u64())
+    h = fnv64_mix_u64(h, cache.config.head_dim.to_u64())
+    let ev_tag = match cache.config.eviction {
+        .FixedCausal => 1u64,
+        .SlidingWindow => 2u64,
+    }
+    h = fnv64_mix_u64(h, ev_tag)
+    h = fnv64_mix_u64(h, cache.total_appends)
+    h = fnv64_mix_u64(h, cache.total_evictions)
+    for l in 0u32..cache.config.num_layers {
+        let written = cache.layer_written[l.to_u64()]
+        h = fnv64_mix_u64(h, written)
+        let active = cache.layer_seq_len(l)
+        for age in 0u32..active {
+            let phys = physical_slot_for_age(cache, l, age)
+            let base = slot_base_offset(cache, l, phys)
+            for i in 0u64..cache.token_stride {
+                h = fnv64_mix_u64(h, quant_signed_f32_u64(cache.k_slab[base + i]))
+                h = fnv64_mix_u64(h, quant_signed_f32_u64(cache.v_slab[base + i]))
+            }
+        }
+    }
+    h
+}
+
+pub fn KvCache.state_hash(cache: KvCache) -> u64 {
+    bm_attn_kv.state_hash(cache)
+}
+
+pub fn RopeTable.state_hash(table: RopeTable) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv64_mix_u64(h, table.config.head_dim.to_u64())
+    h = fnv64_mix_u64(h, quant_signed_f32_u64(table.config.theta_base))
+    h = fnv64_mix_u64(h, quant_signed_f32_u64(table.config.scaling_factor))
+    let mtag = match table.config.mode {
+        .Standard => 1u64,
+        .Ntk => 2u64,
+        .Yarn => 3u64,
+    }
+    h = fnv64_mix_u64(h, mtag)
+    h = fnv64_mix_u64(h, table.max_positions.to_u64())
+    for i in 0u64..table.cos_table.len() {
+        h = fnv64_mix_u64(h, quant_signed_f32_u64(table.cos_table[i]))
+        h = fnv64_mix_u64(h, quant_signed_f32_u64(table.sin_table[i]))
+    }
+    h
+}
+
+priv fn format_snapshot_json(cache: KvCache) -> str {
+    let hash = cache.state_hash()
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"schema\":\"")
+    out.push_str(SNAPSHOT_SCHEMA)
+    out.push_str("\",\"num_layers\":")
+    out.push_u64(cache.config.num_layers.to_u64())
+    out.push_str(",\"max_seq_len\":")
+    out.push_u64(cache.config.max_seq_len.to_u64())
+    out.push_str(",\"num_kv_heads\":")
+    out.push_u64(cache.config.num_kv_heads.to_u64())
+    out.push_str(",\"head_dim\":")
+    out.push_u64(cache.config.head_dim.to_u64())
+    out.push_str(",\"eviction\":\"")
+    out.push_str(cache.config.eviction.as_str())
+    out.push_str("\",\"seq_len\":")
+    out.push_u64(cache.seq_len().to_u64())
+    out.push_str(",\"total_appends\":")
+    out.push_u64(cache.total_appends)
+    out.push_str(",\"total_evictions\":")
+    out.push_u64(cache.total_evictions)
+    out.push_str(",\"slab_bytes\":")
+    out.push_u64(cache.slab_bytes())
+    out.push_str(",\"footprint_bytes\":")
+    out.push_u64(cache.footprint_bytes())
+    out.push_str(",\"fill_ratio\":")
+    let ratio = cache.seq_len().to_f64() / cache.config.max_seq_len.to_f64()
+    push_f64_fixed6(mut out, ratio)
+    out.push_str(",\"state_hash\":\"")
+    push_u64_hex(mut out, hash)
+    out.push_str("\"}")
+    bytes_to_str_lossy(out)
+}
+
+pub fn KvCache.snapshot_json(cache: KvCache) -> str {
+    bm_attn_kv.format_snapshot_json(cache)
+}
+
+pub fn snapshot_json(cache: KvCache) -> str {
+    bm_attn_kv.format_snapshot_json(cache)
+}

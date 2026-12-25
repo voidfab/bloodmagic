@@ -1,0 +1,2038 @@
+// SPDX-License-Identifier: MIT
+namespace bm_mel_vad
+
+pub const MIN_SAMPLE_RATE: u64 = 8000u64
+pub const MAX_SAMPLE_RATE: u64 = 96000u64
+pub const MIN_FFT_SIZE: u64 = 64u64
+pub const MAX_FFT_SIZE: u64 = 4096u64
+pub const MIN_MELS: u64 = 1u64
+pub const MAX_MELS: u64 = 256u64
+pub const MAX_MFCC: u64 = 128u64
+pub const MAX_RING_CAPACITY: u64 = 262144u64
+pub const VOICE_BAND_MIN_HZ: f64 = 300.0f64
+pub const VOICE_BAND_MAX_HZ: f64 = 3400.0f64
+pub const DEFAULT_PRE_EMPHASIS: f64 = 0.97f64
+pub const DEFAULT_LOG_FLOOR: f64 = 1.0e-10f64
+
+priv const PI_F64: f64 = 3.14159265358979323846f64
+priv const TAU_F64: f64 = 6.28318530717958647692f64
+priv const SLANEY_F_SP: f64 = 66.66666666666667f64
+priv const SLANEY_MIN_LOG_HZ: f64 = 1000.0f64
+priv const SLANEY_MIN_LOG_MEL: f64 = 15.0f64
+priv const SLANEY_LOGSTEP: f64 = 0.06875177742094912f64
+priv const HTK_SCALE: f64 = 2595.0f64
+priv const HTK_CORNER_HZ: f64 = 700.0f64
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const SILENCE_DBFS: f64 = -120.0f64
+priv const SPEC_FLATNESS_EPS: f64 = 1.0e-20f64
+priv const CMVN_VAR_EPS: f64 = 1.0e-8f64
+priv const BYTES_PER_F64: u64 = 8u64
+priv const BYTES_PER_U64: u64 = 8u64
+
+@derive(Copy, Eq, Show)
+pub enum MelVadError {
+    InvalidSampleRate,
+    InvalidFftSize,
+    InvalidHopSize,
+    InvalidWindowLength,
+    InvalidFrequencyRange,
+    InvalidMelCount,
+    InvalidMfccCount,
+    InvalidDeltaWidth,
+    InvalidParameter,
+    InvalidVadThreshold,
+    InvalidTimingMs,
+    NonFiniteInput,
+    BufferLengthMismatch,
+    EmptyInput,
+    CapacityExceeded,
+    InsufficientSamples,
+}
+
+pub fn MelVadError.label(err: MelVadError) -> str {
+    match err {
+        .InvalidSampleRate => "invalid_sample_rate",
+        .InvalidFftSize => "invalid_fft_size",
+        .InvalidHopSize => "invalid_hop_size",
+        .InvalidWindowLength => "invalid_window_length",
+        .InvalidFrequencyRange => "invalid_frequency_range",
+        .InvalidMelCount => "invalid_mel_count",
+        .InvalidMfccCount => "invalid_mfcc_count",
+        .InvalidDeltaWidth => "invalid_delta_width",
+        .InvalidParameter => "invalid_parameter",
+        .InvalidVadThreshold => "invalid_vad_threshold",
+        .InvalidTimingMs => "invalid_timing_ms",
+        .NonFiniteInput => "non_finite_input",
+        .BufferLengthMismatch => "buffer_length_mismatch",
+        .EmptyInput => "empty_input",
+        .CapacityExceeded => "capacity_exceeded",
+        .InsufficientSamples => "insufficient_samples",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MelScale {
+    Slaney,
+    Htk,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FilterNorm {
+    SlaneyArea,
+    UnitPeak,
+}
+
+@derive(Copy, Eq, Show)
+pub enum WindowKind {
+    Hann,
+    Hamming,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CmvnMode {
+    Disabled,
+    Running,
+}
+
+@derive(Copy, Eq, Show)
+pub enum VadState {
+    Silence,
+    SpeechStart,
+    Speech,
+    Hangover,
+    Committed,
+}
+
+pub fn VadState.label(s: VadState) -> str {
+    match s {
+        .Silence => "silence",
+        .SpeechStart => "speech_start",
+        .Speech => "speech",
+        .Hangover => "hangover",
+        .Committed => "committed",
+    }
+}
+
+priv fn vad_state_code(s: VadState) -> u64 {
+    match s {
+        .Silence => 0u64,
+        .SpeechStart => 1u64,
+        .Speech => 2u64,
+        .Hangover => 3u64,
+        .Committed => 4u64,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VadEvent {
+    None,
+    UtteranceStart,
+    UtteranceCommit,
+}
+
+pub fn VadEvent.label(ev: VadEvent) -> str {
+    match ev {
+        .None => "none",
+        .UtteranceStart => "utterance_start",
+        .UtteranceCommit => "utterance_commit",
+    }
+}
+
+priv fn vad_event_code(ev: VadEvent) -> u64 {
+    match ev {
+        .None => 0u64,
+        .UtteranceStart => 1u64,
+        .UtteranceCommit => 2u64,
+    }
+}
+
+priv fn is_power_of_two(n: u64) -> bool {
+    n > 0u64 && (n & (n - 1u64)) == 0u64
+}
+
+priv fn clamp01(x: f64) -> f64 {
+    if !std.f64.is_finite(x) || x <= 0.0f64 {
+        0.0f64
+    } else if x >= 1.0f64 {
+        1.0f64
+    } else {
+        x
+    }
+}
+
+priv fn make_zeros_f64(n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    for _ in 0u64..n {
+        out.push(0.0f64)
+    }
+    out
+}
+
+priv fn require_finite_vec(buf: Vec<f64>) -> Result<(), MelVadError> {
+    let n = buf.len()
+    for i in 0u64..n {
+        if !std.f64.is_finite(buf[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    .Ok(())
+}
+
+priv fn require_finite_vec_f32(buf: Vec<f32>) -> Result<(), MelVadError> {
+    let n = buf.len()
+    for i in 0u64..n {
+        if !std.f32.is_finite(buf[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    .Ok(())
+}
+
+priv fn bit_reverse_index(x: u64, bits: u64) -> u64 {
+    let v = x
+    let r = 0u64
+    for _ in 0u64..bits {
+        r = (r << 1u64) | (v & 1u64)
+        v = v >> 1u64
+    }
+    r
+}
+
+priv fn log2_exact(n: u64) -> u64 {
+    let bits = 0u64
+    let v = n
+    while v > 1u64 {
+        v = v >> 1u64
+        bits += 1u64
+    }
+    bits
+}
+
+// ============================================================================
+// 1. Mel Scale & Sparse Triangular Mel Filterbank
+// ============================================================================
+
+pub fn hz_to_mel(hz: f64, scale: MelScale) -> f64 {
+    if !std.f64.is_finite(hz) || hz <= 0.0f64 {
+        return 0.0f64
+    }
+    match scale {
+        .Htk => HTK_SCALE * std.f64.log10(1.0f64 + hz / HTK_CORNER_HZ),
+        .Slaney => {
+            if hz < SLANEY_MIN_LOG_HZ {
+                hz / SLANEY_F_SP
+            } else {
+                SLANEY_MIN_LOG_MEL + std.f64.ln(hz / SLANEY_MIN_LOG_HZ) / SLANEY_LOGSTEP
+            }
+        }
+    }
+}
+
+pub fn mel_to_hz(mel: f64, scale: MelScale) -> f64 {
+    if !std.f64.is_finite(mel) || mel <= 0.0f64 {
+        return 0.0f64
+    }
+    match scale {
+        .Htk => HTK_CORNER_HZ * (std.f64.pow(10.0f64, mel / HTK_SCALE) - 1.0f64),
+        .Slaney => {
+            if mel < SLANEY_MIN_LOG_MEL {
+                mel * SLANEY_F_SP
+            } else {
+                SLANEY_MIN_LOG_HZ * std.f64.exp(SLANEY_LOGSTEP * (mel - SLANEY_MIN_LOG_MEL))
+            }
+        }
+    }
+}
+
+pub struct MelFilterbank {
+    pub n_fft: u64,
+    pub n_bins: u64,
+    pub n_mels: u64,
+    pub sample_rate: u64,
+    pub f_min: f64,
+    pub f_max: f64,
+    pub scale: MelScale,
+    pub norm: FilterNorm,
+    pub bin_start: Vec<u64>,
+    pub bin_end: Vec<u64>,
+    pub weight_offsets: Vec<u64>,
+    pub weights: Vec<f64>,
+    pub center_freqs_hz: Vec<f64>,
+}
+
+pub fn MelFilterbank.new(
+    sample_rate: u64,
+    n_fft: u64,
+    n_mels: u64,
+    f_min: f64,
+    f_max: f64,
+    scale: MelScale,
+    norm: FilterNorm,
+) -> Result<MelFilterbank, MelVadError> {
+    if sample_rate < MIN_SAMPLE_RATE || sample_rate > MAX_SAMPLE_RATE {
+        return .Err(.InvalidSampleRate)
+    }
+    if n_fft < MIN_FFT_SIZE || n_fft > MAX_FFT_SIZE || !is_power_of_two(n_fft) {
+        return .Err(.InvalidFftSize)
+    }
+    if n_mels < MIN_MELS || n_mels > MAX_MELS {
+        return .Err(.InvalidMelCount)
+    }
+    let nyquist = sample_rate.to_f64() * 0.5f64
+    if !std.f64.is_finite(f_min) || !std.f64.is_finite(f_max) {
+        return .Err(.NonFiniteInput)
+    }
+    if f_min < 0.0f64 || f_max <= f_min || f_max > nyquist {
+        return .Err(.InvalidFrequencyRange)
+    }
+
+    let n_bins = n_fft / 2u64 + 1u64
+    let mel_min = bm_mel_vad.hz_to_mel(f_min, scale)
+    let mel_max = bm_mel_vad.hz_to_mel(f_max, scale)
+    let n_pts = n_mels + 2u64
+    let f_pts: Vec<f64> = Vec.with_capacity<f64>(n_pts)
+    let denom_pts = (n_mels + 1u64).to_f64()
+    for i in 0u64..n_pts {
+        let m = mel_min + (mel_max - mel_min) * i.to_f64() / denom_pts
+        f_pts.push(bm_mel_vad.mel_to_hz(m, scale))
+    }
+
+    let bin_start: Vec<u64> = Vec.with_capacity<u64>(n_mels)
+    let bin_end: Vec<u64> = Vec.with_capacity<u64>(n_mels)
+    let weight_offsets: Vec<u64> = Vec.with_capacity<u64>(n_mels)
+    let center_freqs_hz: Vec<f64> = Vec.with_capacity<f64>(n_mels)
+    let weights: Vec<f64> = Vec.with_capacity<f64>(n_bins * 3u64)
+
+    let bin_hz = sample_rate.to_f64() / n_fft.to_f64()
+    for m in 0u64..n_mels {
+        let f_left = f_pts[m]
+        let f_center = f_pts[m + 1u64]
+        let f_right = f_pts[m + 2u64]
+        center_freqs_hz.push(f_center)
+
+        let left_span = f_center - f_left
+        let right_span = f_right - f_center
+        let enorm = match norm {
+            .SlaneyArea => {
+                let width = f_right - f_left
+                if width > 0.0f64 { 2.0f64 / width } else { 1.0f64 }
+            }
+            .UnitPeak => 1.0f64,
+        }
+
+        let start_k = n_bins
+        let end_k = 0u64
+        let offset = weights.len()
+        for k in 0u64..n_bins {
+            let fk = k.to_f64() * bin_hz
+            let w_rise = if left_span > 0.0f64 { (fk - f_left) / left_span } else { 0.0f64 }
+            let w_fall = if right_span > 0.0f64 { (f_right - fk) / right_span } else { 0.0f64 }
+            let w = std.f64.max(0.0f64, std.f64.min(w_rise, w_fall)) * enorm
+            if w > 0.0f64 {
+                if start_k == n_bins {
+                    start_k = k
+                }
+                end_k = k + 1u64
+                weights.push(w)
+            }
+        }
+        if start_k == n_bins {
+            bin_start.push(0u64)
+            bin_end.push(0u64)
+        } else {
+            bin_start.push(start_k)
+            bin_end.push(end_k)
+        }
+        weight_offsets.push(offset)
+    }
+
+    .Ok(MelFilterbank {
+        n_fft: n_fft,
+        n_bins: n_bins,
+        n_mels: n_mels,
+        sample_rate: sample_rate,
+        f_min: f_min,
+        f_max: f_max,
+        scale: scale,
+        norm: norm,
+        bin_start: bin_start,
+        bin_end: bin_end,
+        weight_offsets: weight_offsets,
+        weights: weights,
+        center_freqs_hz: center_freqs_hz,
+    })
+}
+
+pub fn MelFilterbank.total_nonzero_weights(fb: MelFilterbank) -> u64 {
+    fb.weights.len()
+}
+
+pub fn MelFilterbank.expected_mel_bin(fb: MelFilterbank, freq_hz: f64) -> u64 {
+    let best_idx = 0u64
+    let best_diff = 1.0e30f64
+    for m in 0u64..fb.n_mels {
+        let d = std.f64.abs(fb.center_freqs_hz[m] - freq_hz)
+        if d < best_diff {
+            best_diff = d
+            best_idx = m
+        }
+    }
+    best_idx
+}
+
+pub fn MelFilterbank.footprint_bytes(fb: MelFilterbank) -> u64 {
+    (fb.bin_start.cap() + fb.bin_end.cap() + fb.weight_offsets.cap()) * BYTES_PER_U64
+        + (fb.weights.cap() + fb.center_freqs_hz.cap()) * BYTES_PER_F64
+}
+
+pub fn project_mel_into(
+    fb: MelFilterbank,
+    power_spec: Vec<f64>,
+    mut mel_out: Vec<f64>,
+) -> Result<(), MelVadError> {
+    if power_spec.len() != fb.n_bins || mel_out.len() != fb.n_mels {
+        return .Err(.BufferLengthMismatch)
+    }
+    for m in 0u64..fb.n_mels {
+        let k0 = fb.bin_start[m]
+        let k1 = fb.bin_end[m]
+        let w_idx = fb.weight_offsets[m]
+        let acc = 0.0f64
+        for k in k0..k1 {
+            acc += power_spec[k] * fb.weights[w_idx]
+            w_idx += 1u64
+        }
+        mel_out[m] = acc
+    }
+    .Ok(())
+}
+
+pub fn MelFilterbank.project_into(
+    fb: MelFilterbank,
+    power_spec: Vec<f64>,
+    mut mel_out: Vec<f64>,
+) -> Result<(), MelVadError> {
+    bm_mel_vad.project_mel_into(fb, power_spec, mut mel_out)
+}
+
+// ============================================================================
+// 2. MelFrontend: Radix-2 Real FFT, Window, Log-Mel, CMVN, DCT-II MFCC
+// ============================================================================
+
+pub struct MelFrontendConfig {
+    pub sample_rate: u64,
+    pub n_fft: u64,
+    pub hop_length: u64,
+    pub win_length: u64,
+    pub n_mels: u64,
+    pub n_mfcc: u64,
+    pub f_min: f64,
+    pub f_max: f64,
+    pub pre_emphasis: f64,
+    pub log_floor: f64,
+    pub mel_scale: MelScale,
+    pub filter_norm: FilterNorm,
+    pub window_kind: WindowKind,
+    pub cmvn_mode: CmvnMode,
+    pub cmvn_alpha: f64,
+}
+
+pub fn MelFrontendConfig.default_16k() -> MelFrontendConfig {
+    MelFrontendConfig {
+        sample_rate: 16000u64,
+        n_fft: 512u64,
+        hop_length: 160u64,
+        win_length: 400u64,
+        n_mels: 80u64,
+        n_mfcc: 13u64,
+        f_min: 0.0f64,
+        f_max: 8000.0f64,
+        pre_emphasis: DEFAULT_PRE_EMPHASIS,
+        log_floor: DEFAULT_LOG_FLOOR,
+        mel_scale: .Slaney,
+        filter_norm: .SlaneyArea,
+        window_kind: .Hann,
+        cmvn_mode: .Disabled,
+        cmvn_alpha: 0.0f64,
+    }
+}
+
+pub fn MelFrontendConfig.validate(cfg: MelFrontendConfig) -> Result<(), MelVadError> {
+    if cfg.sample_rate < MIN_SAMPLE_RATE || cfg.sample_rate > MAX_SAMPLE_RATE {
+        return .Err(.InvalidSampleRate)
+    }
+    if cfg.n_fft < MIN_FFT_SIZE || cfg.n_fft > MAX_FFT_SIZE || !is_power_of_two(cfg.n_fft) {
+        return .Err(.InvalidFftSize)
+    }
+    if cfg.win_length == 0u64 || cfg.win_length > cfg.n_fft {
+        return .Err(.InvalidWindowLength)
+    }
+    if cfg.hop_length == 0u64 || cfg.hop_length > cfg.win_length {
+        return .Err(.InvalidHopSize)
+    }
+    if cfg.n_mels < MIN_MELS || cfg.n_mels > MAX_MELS {
+        return .Err(.InvalidMelCount)
+    }
+    if cfg.n_mfcc > cfg.n_mels || cfg.n_mfcc > MAX_MFCC {
+        return .Err(.InvalidMfccCount)
+    }
+    let nyquist = cfg.sample_rate.to_f64() * 0.5f64
+    if !std.f64.is_finite(cfg.f_min) || !std.f64.is_finite(cfg.f_max) {
+        return .Err(.NonFiniteInput)
+    }
+    if cfg.f_min < 0.0f64 || cfg.f_max <= cfg.f_min || cfg.f_max > nyquist {
+        return .Err(.InvalidFrequencyRange)
+    }
+    if !std.f64.is_finite(cfg.pre_emphasis) || cfg.pre_emphasis < 0.0f64 || cfg.pre_emphasis >= 1.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    if !std.f64.is_finite(cfg.log_floor) || cfg.log_floor <= 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    if !std.f64.is_finite(cfg.cmvn_alpha) || cfg.cmvn_alpha < 0.0f64 || cfg.cmvn_alpha > 1.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(())
+}
+
+pub struct MelFrontend {
+    pub cfg: MelFrontendConfig,
+    pub filterbank: MelFilterbank,
+    pub window: Vec<f64>,
+    pub bit_rev: Vec<u64>,
+    pub tw_cos: Vec<f64>,
+    pub tw_sin: Vec<f64>,
+    pub unpack_cos: Vec<f64>,
+    pub unpack_sin: Vec<f64>,
+    pub fft_re: Vec<f64>,
+    pub fft_im: Vec<f64>,
+    pub time_scratch: Vec<f64>,
+    pub power_scratch: Vec<f64>,
+    pub mel_scratch: Vec<f64>,
+    pub dct_matrix: Vec<f64>,
+    pub cmvn_mean: Vec<f64>,
+    pub cmvn_m2: Vec<f64>,
+    pub cmvn_count: u64,
+}
+
+pub fn MelFrontend.new(cfg: MelFrontendConfig) -> Result<MelFrontend, MelVadError> {
+    cfg.validate()?
+    let fb = MelFilterbank.new(
+        cfg.sample_rate,
+        cfg.n_fft,
+        cfg.n_mels,
+        cfg.f_min,
+        cfg.f_max,
+        cfg.mel_scale,
+        cfg.filter_norm,
+    )?
+
+    let window: Vec<f64> = Vec.with_capacity<f64>(cfg.win_length)
+    let w_denom = cfg.win_length.to_f64()
+    for i in 0u64..cfg.win_length {
+        let phase = TAU_F64 * i.to_f64() / w_denom
+        let w = match cfg.window_kind {
+            .Hann => 0.5f64 * (1.0f64 - std.f64.cos(phase)),
+            .Hamming => 0.54f64 - 0.46f64 * std.f64.cos(phase),
+        }
+        window.push(w)
+    }
+
+    let half_n = cfg.n_fft / 2u64
+    let bits = log2_exact(half_n)
+    let bit_rev: Vec<u64> = Vec.with_capacity<u64>(half_n)
+    for i in 0u64..half_n {
+        bit_rev.push(bit_reverse_index(i, bits))
+    }
+
+    let q_n = half_n / 2u64
+    let tw_cos: Vec<f64> = Vec.with_capacity<f64>(q_n)
+    let tw_sin: Vec<f64> = Vec.with_capacity<f64>(q_n)
+    let half_n_f = half_n.to_f64()
+    for k in 0u64..q_n {
+        let ang = -TAU_F64 * k.to_f64() / half_n_f
+        tw_cos.push(std.f64.cos(ang))
+        tw_sin.push(std.f64.sin(ang))
+    }
+
+    let n_bins = half_n + 1u64
+    let unpack_cos: Vec<f64> = Vec.with_capacity<f64>(n_bins)
+    let unpack_sin: Vec<f64> = Vec.with_capacity<f64>(n_bins)
+    let n_fft_f = cfg.n_fft.to_f64()
+    for k in 0u64..n_bins {
+        let ang = -TAU_F64 * k.to_f64() / n_fft_f
+        unpack_cos.push(std.f64.cos(ang))
+        unpack_sin.push(std.f64.sin(ang))
+    }
+
+    let dct_len = cfg.n_mfcc * cfg.n_mels
+    let dct_matrix: Vec<f64> = Vec.with_capacity<f64>(dct_len)
+    if cfg.n_mfcc > 0u64 {
+        let m_f = cfg.n_mels.to_f64()
+        let s0 = std.f64.sqrt(1.0f64 / m_f)
+        let sk = std.f64.sqrt(2.0f64 / m_f)
+        for k in 0u64..cfg.n_mfcc {
+            let scale = if k == 0u64 { s0 } else { sk }
+            let k_f = k.to_f64()
+            for m in 0u64..cfg.n_mels {
+                let c = scale * std.f64.cos(PI_F64 * k_f * (m.to_f64() + 0.5f64) / m_f)
+                dct_matrix.push(c)
+            }
+        }
+    }
+
+    .Ok(MelFrontend {
+        cfg: cfg.clone(),
+        filterbank: fb,
+        window: window,
+        bit_rev: bit_rev,
+        tw_cos: tw_cos,
+        tw_sin: tw_sin,
+        unpack_cos: unpack_cos,
+        unpack_sin: unpack_sin,
+        fft_re: make_zeros_f64(half_n),
+        fft_im: make_zeros_f64(half_n),
+        time_scratch: make_zeros_f64(cfg.n_fft),
+        power_scratch: make_zeros_f64(n_bins),
+        mel_scratch: make_zeros_f64(cfg.n_mels),
+        dct_matrix: dct_matrix,
+        cmvn_mean: make_zeros_f64(cfg.n_mels),
+        cmvn_m2: make_zeros_f64(cfg.n_mels),
+        cmvn_count: 0u64,
+    })
+}
+
+pub fn MelFrontend.reset_cmvn(mut fe: MelFrontend) {
+    for m in 0u64..fe.cfg.n_mels {
+        fe.cmvn_mean[m] = 0.0f64
+        fe.cmvn_m2[m] = 0.0f64
+    }
+    fe.cmvn_count = 0u64
+}
+
+pub fn MelFrontend.footprint_bytes(fe: MelFrontend) -> u64 {
+    let u64_bytes = fe.bit_rev.cap() * BYTES_PER_U64
+    let f64_caps = fe.window.cap()
+        + fe.tw_cos.cap()
+        + fe.tw_sin.cap()
+        + fe.unpack_cos.cap()
+        + fe.unpack_sin.cap()
+        + fe.fft_re.cap()
+        + fe.fft_im.cap()
+        + fe.time_scratch.cap()
+        + fe.power_scratch.cap()
+        + fe.mel_scratch.cap()
+        + fe.dct_matrix.cap()
+        + fe.cmvn_mean.cap()
+        + fe.cmvn_m2.cap()
+    fe.filterbank.footprint_bytes() + u64_bytes + f64_caps * BYTES_PER_F64
+}
+
+priv fn execute_real_fft_to_power_scratch(mut fe: MelFrontend) {
+    let half_n = fe.cfg.n_fft / 2u64
+    for k in 0u64..half_n {
+        let rev = fe.bit_rev[k]
+        fe.fft_re[rev] = fe.time_scratch[2u64 * k]
+        fe.fft_im[rev] = fe.time_scratch[2u64 * k + 1u64]
+    }
+
+    let len = 2u64
+    while len <= half_n {
+        let half_len = len / 2u64
+        let step = half_n / len
+        let base = 0u64
+        while base < half_n {
+            for j in 0u64..half_len {
+                let tw_idx = j * step
+                let wr = fe.tw_cos[tw_idx]
+                let wi = fe.tw_sin[tw_idx]
+                let u_idx = base + j
+                let v_idx = u_idx + half_len
+                let ur = fe.fft_re[u_idx]
+                let ui = fe.fft_im[u_idx]
+                let vr = fe.fft_re[v_idx]
+                let vi = fe.fft_im[v_idx]
+                let tr = vr * wr - vi * wi
+                let ti = vr * wi + vi * wr
+                fe.fft_re[u_idx] = ur + tr
+                fe.fft_im[u_idx] = ui + ti
+                fe.fft_re[v_idx] = ur - tr
+                fe.fft_im[v_idx] = ui - ti
+            }
+            base += len
+        }
+        len = len << 1u64
+    }
+
+    let z0r = fe.fft_re[0u64]
+    let z0i = fe.fft_im[0u64]
+    let dc = z0r + z0i
+    let nyq = z0r - z0i
+    fe.power_scratch[0u64] = dc * dc
+    fe.power_scratch[half_n] = nyq * nyq
+
+    let q_n = half_n / 2u64
+    for k in 1u64..q_n {
+        let mk = half_n - k
+        let zr = fe.fft_re[k]
+        let zi = fe.fft_im[k]
+        let zmr = fe.fft_re[mk]
+        let zmi = fe.fft_im[mk]
+
+        let even_r = 0.5f64 * (zr + zmr)
+        let even_i = 0.5f64 * (zi - zmi)
+        let odd_r = 0.5f64 * (zi + zmi)
+        let odd_i = -0.5f64 * (zr - zmr)
+
+        let ck = fe.unpack_cos[k]
+        let sk = fe.unpack_sin[k]
+        let tr = odd_r * ck - odd_i * sk
+        let ti = odd_r * sk + odd_i * ck
+
+        let xkr = even_r + tr
+        let xki = even_i + ti
+        fe.power_scratch[k] = xkr * xkr + xki * xki
+
+        let xmkr = even_r - tr
+        let xmki = ti - even_i
+        fe.power_scratch[mk] = xmkr * xmkr + xmki * xmki
+    }
+
+    let zqr = fe.fft_re[q_n]
+    let zqi = fe.fft_im[q_n]
+    fe.power_scratch[q_n] = zqr * zqr + zqi * zqi
+}
+
+pub fn raw_power_spectrum_into(
+    mut fe: MelFrontend,
+    frame: Vec<f64>,
+    mut power_out: Vec<f64>,
+) -> Result<(), MelVadError> {
+    if frame.len() != fe.cfg.n_fft || power_out.len() != fe.filterbank.n_bins {
+        return .Err(.BufferLengthMismatch)
+    }
+    require_finite_vec(frame)?
+    for i in 0u64..fe.cfg.n_fft {
+        fe.time_scratch[i] = frame[i]
+    }
+    execute_real_fft_to_power_scratch(mut fe)
+    for k in 0u64..fe.filterbank.n_bins {
+        power_out[k] = fe.power_scratch[k]
+    }
+    .Ok(())
+}
+
+pub fn MelFrontend.raw_power_spectrum_into(
+    mut fe: MelFrontend,
+    frame: Vec<f64>,
+    mut power_out: Vec<f64>,
+) -> Result<(), MelVadError> {
+    bm_mel_vad.raw_power_spectrum_into(mut fe, frame, mut power_out)
+}
+
+pub fn power_spectrum_into(
+    mut fe: MelFrontend,
+    frame: Vec<f64>,
+    mut power_out: Vec<f64>,
+) -> Result<(), MelVadError> {
+    if frame.len() != fe.cfg.win_length || power_out.len() != fe.filterbank.n_bins {
+        return .Err(.BufferLengthMismatch)
+    }
+    require_finite_vec(frame)?
+    for i in 0u64..fe.cfg.win_length {
+        fe.time_scratch[i] = frame[i] * fe.window[i]
+    }
+    for i in fe.cfg.win_length..fe.cfg.n_fft {
+        fe.time_scratch[i] = 0.0f64
+    }
+    execute_real_fft_to_power_scratch(mut fe)
+    for k in 0u64..fe.filterbank.n_bins {
+        power_out[k] = fe.power_scratch[k]
+    }
+    .Ok(())
+}
+
+pub fn MelFrontend.power_spectrum_into(
+    mut fe: MelFrontend,
+    frame: Vec<f64>,
+    mut power_out: Vec<f64>,
+) -> Result<(), MelVadError> {
+    bm_mel_vad.power_spectrum_into(mut fe, frame, mut power_out)
+}
+
+priv fn apply_running_cmvn_on_scratch(mut fe: MelFrontend) {
+    match fe.cfg.cmvn_mode {
+        .Disabled => {}
+        .Running => {
+            fe.cmvn_count += 1u64
+            let alpha = fe.cfg.cmvn_alpha
+            if alpha > 0.0f64 {
+                if fe.cmvn_count == 1u64 {
+                    for m in 0u64..fe.cfg.n_mels {
+                        fe.cmvn_mean[m] = fe.mel_scratch[m]
+                        fe.cmvn_m2[m] = 1.0f64
+                        fe.mel_scratch[m] = 0.0f64
+                    }
+                } else {
+                    for m in 0u64..fe.cfg.n_mels {
+                        let x = fe.mel_scratch[m]
+                        let prev_mean = fe.cmvn_mean[m]
+                        let delta = x - prev_mean
+                        let new_mean = prev_mean + alpha * delta
+                        let new_var = (1.0f64 - alpha) * (fe.cmvn_m2[m] + alpha * delta * delta)
+                        fe.cmvn_mean[m] = new_mean
+                        fe.cmvn_m2[m] = new_var
+                        fe.mel_scratch[m] = (x - new_mean) / std.f64.sqrt(new_var + CMVN_VAR_EPS)
+                    }
+                }
+            } else {
+                let inv_n = 1.0f64 / fe.cmvn_count.to_f64()
+                for m in 0u64..fe.cfg.n_mels {
+                    let x = fe.mel_scratch[m]
+                    let delta = x - fe.cmvn_mean[m]
+                    let new_mean = fe.cmvn_mean[m] + delta * inv_n
+                    let delta2 = x - new_mean
+                    fe.cmvn_mean[m] = new_mean
+                    fe.cmvn_m2[m] = fe.cmvn_m2[m] + delta * delta2
+                    if fe.cmvn_count >= 2u64 {
+                        let variance = fe.cmvn_m2[m] / fe.cmvn_count.to_f64()
+                        fe.mel_scratch[m] = (x - new_mean) / std.f64.sqrt(variance + CMVN_VAR_EPS)
+                    } else {
+                        fe.mel_scratch[m] = x - new_mean
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn extract_log_mel_to_scratch(mut fe: MelFrontend, frame: Vec<f64>) -> Result<(), MelVadError> {
+    if frame.len() != fe.cfg.win_length {
+        return .Err(.BufferLengthMismatch)
+    }
+    require_finite_vec(frame)?
+
+    let pre = fe.cfg.pre_emphasis
+    let wlen = fe.cfg.win_length
+    if pre > 0.0f64 {
+        fe.time_scratch[0u64] = frame[0u64] * fe.window[0u64]
+        for i in 1u64..wlen {
+            let emph = frame[i] - pre * frame[i - 1u64]
+            fe.time_scratch[i] = emph * fe.window[i]
+        }
+    } else {
+        for i in 0u64..wlen {
+            fe.time_scratch[i] = frame[i] * fe.window[i]
+        }
+    }
+    for i in wlen..fe.cfg.n_fft {
+        fe.time_scratch[i] = 0.0f64
+    }
+
+    execute_real_fft_to_power_scratch(mut fe)
+
+    let floor = fe.cfg.log_floor
+    for m in 0u64..fe.cfg.n_mels {
+        let k0 = fe.filterbank.bin_start[m]
+        let k1 = fe.filterbank.bin_end[m]
+        let w_idx = fe.filterbank.weight_offsets[m]
+        let acc = 0.0f64
+        for k in k0..k1 {
+            acc += fe.power_scratch[k] * fe.filterbank.weights[w_idx]
+            w_idx += 1u64
+        }
+        let e = if acc < floor { floor } else { acc }
+        fe.mel_scratch[m] = std.f64.ln(e)
+    }
+
+    apply_running_cmvn_on_scratch(mut fe)
+    .Ok(())
+}
+
+pub fn extract_log_mel_into(
+    mut fe: MelFrontend,
+    frame: Vec<f64>,
+    mut mel_out: Vec<f64>,
+) -> Result<(), MelVadError> {
+    if frame.len() != fe.cfg.win_length || mel_out.len() != fe.cfg.n_mels {
+        return .Err(.BufferLengthMismatch)
+    }
+    extract_log_mel_to_scratch(mut fe, frame)?
+    for m in 0u64..fe.cfg.n_mels {
+        mel_out[m] = fe.mel_scratch[m]
+    }
+    .Ok(())
+}
+
+pub fn MelFrontend.extract_log_mel_into(
+    mut fe: MelFrontend,
+    frame: Vec<f64>,
+    mut mel_out: Vec<f64>,
+) -> Result<(), MelVadError> {
+    bm_mel_vad.extract_log_mel_into(mut fe, frame, mut mel_out)
+}
+
+pub fn compute_mfcc_from_log_mel_into(
+    fe: MelFrontend,
+    log_mel: Vec<f64>,
+    mut mfcc_out: Vec<f64>,
+) -> Result<(), MelVadError> {
+    if fe.cfg.n_mfcc == 0u64 {
+        return .Err(.InvalidMfccCount)
+    }
+    if log_mel.len() != fe.cfg.n_mels || mfcc_out.len() != fe.cfg.n_mfcc {
+        return .Err(.BufferLengthMismatch)
+    }
+    require_finite_vec(log_mel)?
+    let n_mels = fe.cfg.n_mels
+    for k in 0u64..fe.cfg.n_mfcc {
+        let row_off = k * n_mels
+        let acc = 0.0f64
+        for m in 0u64..n_mels {
+            acc += fe.dct_matrix[row_off + m] * log_mel[m]
+        }
+        mfcc_out[k] = acc
+    }
+    .Ok(())
+}
+
+pub fn MelFrontend.compute_mfcc_from_log_mel_into(
+    fe: MelFrontend,
+    log_mel: Vec<f64>,
+    mut mfcc_out: Vec<f64>,
+) -> Result<(), MelVadError> {
+    bm_mel_vad.compute_mfcc_from_log_mel_into(fe, log_mel, mut mfcc_out)
+}
+
+pub fn extract_mfcc_into(
+    mut fe: MelFrontend,
+    frame: Vec<f64>,
+    mut mfcc_out: Vec<f64>,
+) -> Result<(), MelVadError> {
+    if fe.cfg.n_mfcc == 0u64 {
+        return .Err(.InvalidMfccCount)
+    }
+    if frame.len() != fe.cfg.win_length || mfcc_out.len() != fe.cfg.n_mfcc {
+        return .Err(.BufferLengthMismatch)
+    }
+    extract_log_mel_to_scratch(mut fe, frame)?
+    let n_mels = fe.cfg.n_mels
+    for k in 0u64..fe.cfg.n_mfcc {
+        let row_off = k * n_mels
+        let acc = 0.0f64
+        for m in 0u64..n_mels {
+            acc += fe.dct_matrix[row_off + m] * fe.mel_scratch[m]
+        }
+        mfcc_out[k] = acc
+    }
+    .Ok(())
+}
+
+pub fn MelFrontend.extract_mfcc_into(
+    mut fe: MelFrontend,
+    frame: Vec<f64>,
+    mut mfcc_out: Vec<f64>,
+) -> Result<(), MelVadError> {
+    bm_mel_vad.extract_mfcc_into(mut fe, frame, mut mfcc_out)
+}
+
+pub fn compute_deltas_into(
+    frames: Vec<f64>,
+    num_frames: u64,
+    dim: u64,
+    width: u64,
+    mut delta_out: Vec<f64>,
+) -> Result<(), MelVadError> {
+    if num_frames == 0u64 || dim == 0u64 {
+        return .Err(.EmptyInput)
+    }
+    if width == 0u64 || width > 16u64 {
+        return .Err(.InvalidDeltaWidth)
+    }
+    let total = num_frames * dim
+    if frames.len() != total || delta_out.len() != total {
+        return .Err(.BufferLengthMismatch)
+    }
+    require_finite_vec(frames)?
+
+    let denom_sum = 0.0f64
+    for n in 1u64..(width + 1u64) {
+        let nf = n.to_f64()
+        denom_sum += nf * nf
+    }
+    let inv_denom = 1.0f64 / (2.0f64 * denom_sum)
+    let last_t = num_frames - 1u64
+
+    for t in 0u64..num_frames {
+        let out_off = t * dim
+        for d in 0u64..dim {
+            let acc = 0.0f64
+            for n in 1u64..(width + 1u64) {
+                let t_plus = if t + n > last_t { last_t } else { t + n }
+                let t_minus = if t >= n { t - n } else { 0u64 }
+                acc += n.to_f64() * (frames[t_plus * dim + d] - frames[t_minus * dim + d])
+            }
+            delta_out[out_off + d] = acc * inv_denom
+        }
+    }
+    .Ok(())
+}
+
+pub fn compute_delta_delta_into(
+    frames: Vec<f64>,
+    num_frames: u64,
+    dim: u64,
+    width: u64,
+    mut delta_scratch: Vec<f64>,
+    mut delta2_out: Vec<f64>,
+) -> Result<(), MelVadError> {
+    bm_mel_vad.compute_deltas_into(frames, num_frames, dim, width, mut delta_scratch)?
+    bm_mel_vad.compute_deltas_into(delta_scratch, num_frames, dim, width, mut delta2_out)
+}
+
+// ============================================================================
+// 3. Multi-Feature Endpointing VAD
+// ============================================================================
+
+pub struct VadConfig {
+    pub sample_rate: u64,
+    pub frame_ms: f64,
+    pub min_rms_dbfs: f64,
+    pub snr_threshold_db: f64,
+    pub max_spectral_flatness: f64,
+    pub min_voice_band_ratio: f64,
+    pub min_pitch_confidence: f64,
+    pub max_zcr: f64,
+    pub speech_score_threshold: f64,
+    pub noise_floor_init_dbfs: f64,
+    pub noise_alpha_down: f64,
+    pub noise_alpha_up: f64,
+    pub speech_onset_ms: f64,
+    pub hangover_ms: f64,
+    pub min_utterance_ms: f64,
+    pub min_pitch_hz: f64,
+    pub max_pitch_hz: f64,
+}
+
+pub fn VadConfig.default_16k() -> VadConfig {
+    VadConfig {
+        sample_rate: 16000u64,
+        frame_ms: 10.0f64,
+        min_rms_dbfs: -50.0f64,
+        snr_threshold_db: 8.0f64,
+        max_spectral_flatness: 0.45f64,
+        min_voice_band_ratio: 0.35f64,
+        min_pitch_confidence: 0.35f64,
+        max_zcr: 0.45f64,
+        speech_score_threshold: 0.55f64,
+        noise_floor_init_dbfs: -60.0f64,
+        noise_alpha_down: 0.20f64,
+        noise_alpha_up: 0.02f64,
+        speech_onset_ms: 60.0f64,
+        hangover_ms: 200.0f64,
+        min_utterance_ms: 120.0f64,
+        min_pitch_hz: 75.0f64,
+        max_pitch_hz: 500.0f64,
+    }
+}
+
+pub fn VadConfig.validate(cfg: VadConfig) -> Result<(), MelVadError> {
+    if cfg.sample_rate < MIN_SAMPLE_RATE || cfg.sample_rate > MAX_SAMPLE_RATE {
+        return .Err(.InvalidSampleRate)
+    }
+    if !std.f64.is_finite(cfg.frame_ms) || cfg.frame_ms <= 0.0f64 || cfg.frame_ms > 500.0f64 {
+        return .Err(.InvalidTimingMs)
+    }
+    if !std.f64.is_finite(cfg.min_rms_dbfs) || cfg.min_rms_dbfs < -120.0f64 || cfg.min_rms_dbfs > 0.0f64 {
+        return .Err(.InvalidVadThreshold)
+    }
+    if !std.f64.is_finite(cfg.snr_threshold_db) || cfg.snr_threshold_db <= 0.0f64 || cfg.snr_threshold_db > 80.0f64 {
+        return .Err(.InvalidVadThreshold)
+    }
+    if !std.f64.is_finite(cfg.max_spectral_flatness) || cfg.max_spectral_flatness <= 0.0f64 || cfg.max_spectral_flatness > 1.0f64 {
+        return .Err(.InvalidVadThreshold)
+    }
+    if !std.f64.is_finite(cfg.min_voice_band_ratio) || cfg.min_voice_band_ratio < 0.0f64 || cfg.min_voice_band_ratio > 1.0f64 {
+        return .Err(.InvalidVadThreshold)
+    }
+    if !std.f64.is_finite(cfg.min_pitch_confidence) || cfg.min_pitch_confidence < 0.0f64 || cfg.min_pitch_confidence > 1.0f64 {
+        return .Err(.InvalidVadThreshold)
+    }
+    if !std.f64.is_finite(cfg.max_zcr) || cfg.max_zcr <= 0.0f64 || cfg.max_zcr > 1.0f64 {
+        return .Err(.InvalidVadThreshold)
+    }
+    if !std.f64.is_finite(cfg.speech_score_threshold) || cfg.speech_score_threshold <= 0.0f64 || cfg.speech_score_threshold > 1.0f64 {
+        return .Err(.InvalidVadThreshold)
+    }
+    if !std.f64.is_finite(cfg.noise_floor_init_dbfs) || cfg.noise_floor_init_dbfs < -120.0f64 || cfg.noise_floor_init_dbfs > 0.0f64 {
+        return .Err(.InvalidVadThreshold)
+    }
+    if !std.f64.is_finite(cfg.noise_alpha_down) || cfg.noise_alpha_down < 0.0f64 || cfg.noise_alpha_down > 1.0f64 {
+        return .Err(.InvalidVadThreshold)
+    }
+    if !std.f64.is_finite(cfg.noise_alpha_up) || cfg.noise_alpha_up < 0.0f64 || cfg.noise_alpha_up > 1.0f64 {
+        return .Err(.InvalidVadThreshold)
+    }
+    if !std.f64.is_finite(cfg.speech_onset_ms) || cfg.speech_onset_ms < 0.0f64 {
+        return .Err(.InvalidTimingMs)
+    }
+    if !std.f64.is_finite(cfg.hangover_ms) || cfg.hangover_ms < 0.0f64 {
+        return .Err(.InvalidTimingMs)
+    }
+    if !std.f64.is_finite(cfg.min_utterance_ms) || cfg.min_utterance_ms < 0.0f64 {
+        return .Err(.InvalidTimingMs)
+    }
+    let nyquist = cfg.sample_rate.to_f64() * 0.5f64
+    if !std.f64.is_finite(cfg.min_pitch_hz) || !std.f64.is_finite(cfg.max_pitch_hz)
+        || cfg.min_pitch_hz <= 0.0f64 || cfg.max_pitch_hz <= cfg.min_pitch_hz || cfg.max_pitch_hz >= nyquist
+    {
+        return .Err(.InvalidFrequencyRange)
+    }
+    .Ok(())
+}
+
+pub struct VadFeatures {
+    pub rms_dbfs: f64,
+    pub spectral_flatness: f64,
+    pub zcr: f64,
+    pub voice_band_ratio: f64,
+    pub pitch_confidence: f64,
+    pub pitch_hz: f64,
+    pub noise_floor_dbfs: f64,
+    pub snr_db: f64,
+    pub speech_score: f64,
+}
+
+pub fn VadFeatures.zero() -> VadFeatures {
+    VadFeatures {
+        rms_dbfs: SILENCE_DBFS,
+        spectral_flatness: 1.0f64,
+        zcr: 0.0f64,
+        voice_band_ratio: 0.0f64,
+        pitch_confidence: 0.0f64,
+        pitch_hz: 0.0f64,
+        noise_floor_dbfs: -60.0f64,
+        snr_db: -60.0f64,
+        speech_score: 0.0f64,
+    }
+}
+
+pub struct VadDecision {
+    pub state: VadState,
+    pub event: VadEvent,
+    pub is_speech_frame: bool,
+    pub timestamp_ms: f64,
+    pub utterance_start_ms: f64,
+    pub onset_latency_ms: f64,
+    pub commit_latency_ms: f64,
+    pub utterance_duration_ms: f64,
+    pub features: VadFeatures,
+}
+
+pub fn VadDecision.initial() -> VadDecision {
+    VadDecision {
+        state: .Silence,
+        event: .None,
+        is_speech_frame: false,
+        timestamp_ms: 0.0f64,
+        utterance_start_ms: 0.0f64,
+        onset_latency_ms: 0.0f64,
+        commit_latency_ms: 0.0f64,
+        utterance_duration_ms: 0.0f64,
+        features: VadFeatures.zero(),
+    }
+}
+
+pub struct VadDetector {
+    pub cfg: VadConfig,
+    pub state: VadState,
+    pub noise_floor_dbfs: f64,
+    pub frame_index: u64,
+    pub onset_frames: u64,
+    pub hangover_frames: u64,
+    pub utterance_speech_frames: u64,
+    pub utterance_start_ms: f64,
+    pub utterance_count: u64,
+    pub onset_req_frames: u64,
+    pub hangover_req_frames: u64,
+    pub min_utt_req_frames: u64,
+    pub autocorr_scratch: Vec<f64>,
+    pub last_decision: VadDecision,
+}
+
+priv fn ms_to_req_frames(ms: f64, frame_ms: f64) -> u64 {
+    if ms <= 0.0f64 {
+        return 1u64
+    }
+    let raw = std.f64.ceil(ms / frame_ms - 1.0e-9f64)
+    if raw <= 1.0f64 { 1u64 } else { raw.to_u64() }
+}
+
+pub fn VadDetector.new(cfg: VadConfig) -> Result<VadDetector, MelVadError> {
+    cfg.validate()?
+    let max_lag_raw = std.f64.ceil(cfg.sample_rate.to_f64() / cfg.min_pitch_hz).to_u64()
+    let scratch_len = max_lag_raw + 3u64
+    let init_dec = VadDecision {
+        state: .Silence,
+        event: .None,
+        is_speech_frame: false,
+        timestamp_ms: 0.0f64,
+        utterance_start_ms: 0.0f64,
+        onset_latency_ms: 0.0f64,
+        commit_latency_ms: 0.0f64,
+        utterance_duration_ms: 0.0f64,
+        features: VadFeatures {
+            rms_dbfs: SILENCE_DBFS,
+            spectral_flatness: 1.0f64,
+            zcr: 0.0f64,
+            voice_band_ratio: 0.0f64,
+            pitch_confidence: 0.0f64,
+            pitch_hz: 0.0f64,
+            noise_floor_dbfs: cfg.noise_floor_init_dbfs,
+            snr_db: SILENCE_DBFS - cfg.noise_floor_init_dbfs,
+            speech_score: 0.0f64,
+        },
+    }
+    .Ok(VadDetector {
+        cfg: cfg.clone(),
+        state: .Silence,
+        noise_floor_dbfs: cfg.noise_floor_init_dbfs,
+        frame_index: 0u64,
+        onset_frames: 0u64,
+        hangover_frames: 0u64,
+        utterance_speech_frames: 0u64,
+        utterance_start_ms: 0.0f64,
+        utterance_count: 0u64,
+        onset_req_frames: ms_to_req_frames(cfg.speech_onset_ms, cfg.frame_ms),
+        hangover_req_frames: ms_to_req_frames(cfg.hangover_ms, cfg.frame_ms),
+        min_utt_req_frames: ms_to_req_frames(cfg.min_utterance_ms, cfg.frame_ms),
+        autocorr_scratch: make_zeros_f64(scratch_len),
+        last_decision: init_dec,
+    })
+}
+
+pub fn VadDetector.reset(mut det: VadDetector) {
+    det.state = .Silence
+    det.noise_floor_dbfs = det.cfg.noise_floor_init_dbfs
+    det.frame_index = 0u64
+    det.onset_frames = 0u64
+    det.hangover_frames = 0u64
+    det.utterance_speech_frames = 0u64
+    det.utterance_start_ms = 0.0f64
+    det.utterance_count = 0u64
+    det.last_decision = VadDecision.initial()
+}
+
+pub fn VadDetector.footprint_bytes(det: VadDetector) -> u64 {
+    det.autocorr_scratch.cap() * BYTES_PER_F64
+}
+
+pub fn compute_rms_dbfs(frame: Vec<f64>) -> f64 {
+    let n = frame.len()
+    if n == 0u64 {
+        return SILENCE_DBFS
+    }
+    let sum_sq = 0.0f64
+    for i in 0u64..n {
+        let s = frame[i]
+        sum_sq += s * s
+    }
+    let rms = std.f64.sqrt(sum_sq / n.to_f64())
+    if rms <= 1.0e-6f64 {
+        SILENCE_DBFS
+    } else {
+        let db = 20.0f64 * std.f64.log10(rms)
+        if db < SILENCE_DBFS { SILENCE_DBFS } else { db }
+    }
+}
+
+pub fn compute_zcr(frame: Vec<f64>) -> f64 {
+    let n = frame.len()
+    if n < 2u64 {
+        return 0.0f64
+    }
+    let crossings = 0u64
+    for i in 1u64..n {
+        let prev = frame[i - 1u64]
+        let curr = frame[i]
+        if (prev >= 0.0f64 && curr < 0.0f64) || (prev < 0.0f64 && curr >= 0.0f64) {
+            crossings += 1u64
+        }
+    }
+    crossings.to_f64() / (n - 1u64).to_f64()
+}
+
+pub fn compute_spectral_flatness(power_spec: Vec<f64>) -> f64 {
+    let n = power_spec.len()
+    if n <= 1u64 {
+        return 1.0f64
+    }
+    // Exclude DC bin (k = 0)
+    let count = (n - 1u64).to_f64()
+    let sum_lin = 0.0f64
+    let sum_log = 0.0f64
+    for k in 1u64..n {
+        let p = power_spec[k]
+        let clamped = if p > SPEC_FLATNESS_EPS { p } else { SPEC_FLATNESS_EPS }
+        sum_lin += clamped
+        sum_log += std.f64.ln(clamped)
+    }
+    let arith = sum_lin / count
+    if arith <= SPEC_FLATNESS_EPS * 2.0f64 {
+        return 1.0f64
+    }
+    let geom = std.f64.exp(sum_log / count)
+    clamp01(geom / arith)
+}
+
+pub fn compute_voice_band_ratio(power_spec: Vec<f64>, sample_rate: u64, n_fft: u64) -> f64 {
+    let n = power_spec.len()
+    if n <= 1u64 || sample_rate == 0u64 || n_fft == 0u64 {
+        return 0.0f64
+    }
+    let bin_hz = sample_rate.to_f64() / n_fft.to_f64()
+    let total_e = 0.0f64
+    let voice_e = 0.0f64
+    for k in 1u64..n {
+        let p = power_spec[k]
+        if p > 0.0f64 {
+            total_e += p
+            let f = k.to_f64() * bin_hz
+            if f >= VOICE_BAND_MIN_HZ && f <= VOICE_BAND_MAX_HZ {
+                voice_e += p
+            }
+        }
+    }
+    if total_e <= SPEC_FLATNESS_EPS {
+        0.0f64
+    } else {
+        clamp01(voice_e / total_e)
+    }
+}
+
+@derive(Copy)
+pub struct PitchEstimate {
+    pub confidence: f64,
+    pub pitch_hz: f64,
+}
+
+priv fn compute_pitch_autocorr_det(
+    mut det: VadDetector,
+    frame: Vec<f64>,
+) -> PitchEstimate {
+    let n = frame.len()
+    let sample_rate = det.cfg.sample_rate
+    let min_pitch_hz = det.cfg.min_pitch_hz
+    let max_pitch_hz = det.cfg.max_pitch_hz
+    if n < 16u64 || sample_rate == 0u64 {
+        return PitchEstimate { confidence: 0.0f64, pitch_hz: 0.0f64 }
+    }
+    let sr_f = sample_rate.to_f64()
+    let min_lag_raw = std.f64.floor(sr_f / max_pitch_hz).to_u64()
+    let min_lag = if min_lag_raw < 2u64 { 2u64 } else { min_lag_raw }
+    let max_lag_raw = std.f64.ceil(sr_f / min_pitch_hz).to_u64()
+    let half_lim = n / 2u64
+    let scratch_len = det.autocorr_scratch.len()
+    let scratch_lim = if scratch_len >= 2u64 { scratch_len - 2u64 } else { 0u64 }
+    let max_lag = max_lag_raw
+    if max_lag > half_lim {
+        max_lag = half_lim
+    }
+    if max_lag > scratch_lim {
+        max_lag = scratch_lim
+    }
+    if min_lag >= max_lag {
+        return PitchEstimate { confidence: 0.0f64, pitch_hz: 0.0f64 }
+    }
+
+    // Remove DC mean for clean autocorrelation
+    let mean = 0.0f64
+    for i in 0u64..n {
+        mean += frame[i]
+    }
+    mean /= n.to_f64()
+
+    let max_r = 0.0f64
+    let scan_lo = if min_lag > 1u64 { min_lag - 1u64 } else { 1u64 }
+    let scan_hi = if max_lag + 1u64 < n - 1u64 && max_lag + 1u64 < scratch_len {
+        max_lag + 1u64
+    } else {
+        max_lag
+    }
+
+    for lag in scan_lo..(scan_hi + 1u64) {
+        let len_ov = n - lag
+        let num = 0.0f64
+        let e0 = 0.0f64
+        let e1 = 0.0f64
+        for i in 0u64..len_ov {
+            let a = frame[i] - mean
+            let b = frame[i + lag] - mean
+            num += a * b
+            e0 += a * a
+            e1 += b * b
+        }
+        let denom = std.f64.sqrt(e0 * e1)
+        let r = if denom > 1.0e-12f64 { num / denom } else { 0.0f64 }
+        det.autocorr_scratch[lag] = r
+        if lag >= min_lag && lag <= max_lag && r > max_r {
+            max_r = r
+        }
+    }
+
+    if max_r <= 0.05f64 {
+        return PitchEstimate { confidence: clamp01(max_r), pitch_hz: 0.0f64 }
+    }
+
+    // Prefer first strong local peak (>= 92% of global max) to avoid subharmonic octave doubling
+    let peak_thresh = max_r * 0.92f64
+    let best_lag = min_lag
+    let found_local = for lag in min_lag..(max_lag + 1u64) {
+        let r = det.autocorr_scratch[lag]
+        let left = if lag > scan_lo { det.autocorr_scratch[lag - 1u64] } else { r - 1.0f64 }
+        let right = if lag < scan_hi { det.autocorr_scratch[lag + 1u64] } else { r - 1.0f64 }
+        if r >= peak_thresh && r >= left && r >= right {
+            best_lag = lag
+            break true
+        }
+    } else {
+        false
+    }
+    if !found_local {
+        let best_val = -2.0f64
+        for lag in min_lag..(max_lag + 1u64) {
+            if det.autocorr_scratch[lag] > best_val {
+                best_val = det.autocorr_scratch[lag]
+                best_lag = lag
+            }
+        }
+    }
+
+    // Parabolic interpolation around best_lag for sub-sample frequency precision
+    let refined_lag = best_lag.to_f64()
+    if best_lag > scan_lo && best_lag < scan_hi {
+        let ym = det.autocorr_scratch[best_lag - 1u64]
+        let y0 = det.autocorr_scratch[best_lag]
+        let yp = det.autocorr_scratch[best_lag + 1u64]
+        let denom_p = ym - 2.0f64 * y0 + yp
+        if std.f64.abs(denom_p) > 1.0e-12f64 {
+            let delta = 0.5f64 * (ym - yp) / denom_p
+            if delta > -0.5f64 && delta < 0.5f64 {
+                refined_lag += delta
+            }
+        }
+    }
+
+    let hz = if refined_lag > 0.0f64 { sr_f / refined_lag } else { 0.0f64 }
+    PitchEstimate { confidence: clamp01(det.autocorr_scratch[best_lag]), pitch_hz: hz }
+}
+
+pub fn VadDetector.process_frame(
+    mut det: VadDetector,
+    frame: Vec<f64>,
+    power_spec: Vec<f64>,
+    n_fft: u64,
+) -> Result<VadDecision, MelVadError> {
+    if frame.len() == 0u64 || power_spec.len() == 0u64 {
+        return .Err(.EmptyInput)
+    }
+    if n_fft < MIN_FFT_SIZE || n_fft > MAX_FFT_SIZE || !is_power_of_two(n_fft) {
+        return .Err(.InvalidFftSize)
+    }
+    if power_spec.len() != n_fft / 2u64 + 1u64 {
+        return .Err(.BufferLengthMismatch)
+    }
+    require_finite_vec(frame)?
+
+    let rms_dbfs = bm_mel_vad.compute_rms_dbfs(frame)
+    let flatness = bm_mel_vad.compute_spectral_flatness(power_spec)
+    let zcr = bm_mel_vad.compute_zcr(frame)
+    let vbr = bm_mel_vad.compute_voice_band_ratio(power_spec, det.cfg.sample_rate, n_fft)
+    let pitch = compute_pitch_autocorr_det(mut det, frame)
+
+    let noise_before = det.noise_floor_dbfs
+    let snr_db = rms_dbfs - noise_before
+
+    let snr_score = clamp01((snr_db - (det.cfg.snr_threshold_db - 4.0f64)) / 10.0f64)
+    let flat_denom = std.f64.max(det.cfg.max_spectral_flatness, 0.05f64)
+    let tonal_score = clamp01((det.cfg.max_spectral_flatness - flatness) / flat_denom)
+    let vbr_floor = det.cfg.min_voice_band_ratio * 0.5f64
+    let vbr_denom = std.f64.max(1.0f64 - vbr_floor, 0.1f64)
+    let band_score = clamp01((vbr - vbr_floor) / vbr_denom)
+    let pitch_denom = std.f64.max(det.cfg.min_pitch_confidence, 0.05f64)
+    let pitch_score = clamp01(pitch.confidence / pitch_denom)
+    let zcr_denom = std.f64.max(det.cfg.max_zcr, 0.05f64)
+    let zcr_score = clamp01((det.cfg.max_zcr - zcr) / zcr_denom)
+
+    let raw_score = 0.30f64 * snr_score
+        + 0.25f64 * tonal_score
+        + 0.20f64 * band_score
+        + 0.15f64 * pitch_score
+        + 0.10f64 * zcr_score
+
+    let speech_score = if rms_dbfs < det.cfg.min_rms_dbfs { 0.0f64 } else { raw_score }
+    let is_speech = rms_dbfs >= det.cfg.min_rms_dbfs
+        && snr_db >= det.cfg.snr_threshold_db
+        && flatness <= det.cfg.max_spectral_flatness
+        && vbr >= det.cfg.min_voice_band_ratio
+        && speech_score >= det.cfg.speech_score_threshold
+
+    // Adaptive noise floor update (fast drop, slow rise only when non-speech)
+    if rms_dbfs < det.noise_floor_dbfs {
+        let updated = det.noise_floor_dbfs + det.cfg.noise_alpha_down * (rms_dbfs - det.noise_floor_dbfs)
+        det.noise_floor_dbfs = if updated < -100.0f64 { -100.0f64 } else { updated }
+    } else if !is_speech {
+        match det.state {
+            .Silence | .Committed => {
+                let updated = det.noise_floor_dbfs + det.cfg.noise_alpha_up * (rms_dbfs - det.noise_floor_dbfs)
+                det.noise_floor_dbfs = if updated > -20.0f64 { -20.0f64 } else { updated }
+            }
+            .SpeechStart | .Speech | .Hangover => {}
+        }
+    }
+
+    let now_ms = det.frame_index.to_f64() * det.cfg.frame_ms
+    det.frame_index += 1u64
+
+    // Clear previous Committed state into Silence before evaluating current frame
+    let cur_state = match det.state {
+        .Committed => VadState.Silence,
+        other => other,
+    }
+
+    let next_state = cur_state
+    let event = VadEvent.None
+    let onset_latency_ms = 0.0f64
+    let commit_latency_ms = 0.0f64
+    let utterance_duration_ms = 0.0f64
+
+    match cur_state {
+        .Silence => {
+            if is_speech {
+                det.onset_frames = 1u64
+                det.hangover_frames = 0u64
+                det.utterance_speech_frames = 1u64
+                det.utterance_start_ms = now_ms
+                if det.onset_frames >= det.onset_req_frames {
+                    next_state = .Speech
+                    event = .UtteranceStart
+                    onset_latency_ms = now_ms - det.utterance_start_ms
+                } else {
+                    next_state = .SpeechStart
+                }
+            } else {
+                det.onset_frames = 0u64
+                det.hangover_frames = 0u64
+                det.utterance_speech_frames = 0u64
+                next_state = .Silence
+            }
+        }
+        .SpeechStart => {
+            if is_speech {
+                det.onset_frames += 1u64
+                det.utterance_speech_frames += 1u64
+                if det.onset_frames >= det.onset_req_frames {
+                    next_state = .Speech
+                    event = .UtteranceStart
+                    onset_latency_ms = now_ms - det.utterance_start_ms
+                } else {
+                    next_state = .SpeechStart
+                }
+            } else {
+                det.onset_frames = 0u64
+                det.utterance_speech_frames = 0u64
+                next_state = .Silence
+            }
+        }
+        .Speech => {
+            if is_speech {
+                det.utterance_speech_frames += 1u64
+                det.hangover_frames = 0u64
+                next_state = .Speech
+            } else {
+                det.hangover_frames = 1u64
+                if det.hangover_frames >= det.hangover_req_frames {
+                    if det.utterance_speech_frames >= det.min_utt_req_frames {
+                        next_state = .Committed
+                        event = .UtteranceCommit
+                        det.utterance_count += 1u64
+                        commit_latency_ms = det.hangover_frames.to_f64() * det.cfg.frame_ms
+                        utterance_duration_ms = det.utterance_speech_frames.to_f64() * det.cfg.frame_ms
+                    } else {
+                        next_state = .Silence
+                    }
+                    det.onset_frames = 0u64
+                    det.hangover_frames = 0u64
+                    det.utterance_speech_frames = 0u64
+                } else {
+                    next_state = .Hangover
+                }
+            }
+        }
+        .Hangover => {
+            if is_speech {
+                det.hangover_frames = 0u64
+                det.utterance_speech_frames += 1u64
+                next_state = .Speech
+            } else {
+                det.hangover_frames += 1u64
+                if det.hangover_frames >= det.hangover_req_frames {
+                    if det.utterance_speech_frames >= det.min_utt_req_frames {
+                        next_state = .Committed
+                        event = .UtteranceCommit
+                        det.utterance_count += 1u64
+                        commit_latency_ms = det.hangover_frames.to_f64() * det.cfg.frame_ms
+                        utterance_duration_ms = det.utterance_speech_frames.to_f64() * det.cfg.frame_ms
+                    } else {
+                        next_state = .Silence
+                    }
+                    det.onset_frames = 0u64
+                    det.hangover_frames = 0u64
+                    det.utterance_speech_frames = 0u64
+                } else {
+                    next_state = .Hangover
+                }
+            }
+        }
+        .Committed => {
+            next_state = .Silence
+        }
+    }
+
+    det.state = next_state
+    let noise_now = det.noise_floor_dbfs
+    let utt_start = det.utterance_start_ms
+    det.last_decision = VadDecision {
+        state: next_state,
+        event: event,
+        is_speech_frame: is_speech,
+        timestamp_ms: now_ms,
+        utterance_start_ms: utt_start,
+        onset_latency_ms: onset_latency_ms,
+        commit_latency_ms: commit_latency_ms,
+        utterance_duration_ms: utterance_duration_ms,
+        features: VadFeatures {
+            rms_dbfs: rms_dbfs,
+            spectral_flatness: flatness,
+            zcr: zcr,
+            voice_band_ratio: vbr,
+            pitch_confidence: pitch.confidence,
+            pitch_hz: pitch.pitch_hz,
+            noise_floor_dbfs: noise_now,
+            snr_db: snr_db,
+            speech_score: speech_score,
+        },
+    }
+    .Ok(VadDecision {
+        state: next_state,
+        event: event,
+        is_speech_frame: is_speech,
+        timestamp_ms: now_ms,
+        utterance_start_ms: utt_start,
+        onset_latency_ms: onset_latency_ms,
+        commit_latency_ms: commit_latency_ms,
+        utterance_duration_ms: utterance_duration_ms,
+        features: VadFeatures {
+            rms_dbfs: rms_dbfs,
+            spectral_flatness: flatness,
+            zcr: zcr,
+            voice_band_ratio: vbr,
+            pitch_confidence: pitch.confidence,
+            pitch_hz: pitch.pitch_hz,
+            noise_floor_dbfs: noise_now,
+            snr_db: snr_db,
+            speech_score: speech_score,
+        },
+    })
+}
+
+// ============================================================================
+// 4. Streaming Ring Buffer (AudioFeatureStream) + Deterministic FNV-1a Hash
+// ============================================================================
+
+@overflow(wrap)
+priv fn fnv_mix_u64(h: u64, x: u64) -> u64 {
+    let acc = h
+    acc ^= x & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 8u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 16u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 24u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 32u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 40u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 48u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 56u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+priv fn quantize_f64_u64(v: f64) -> u64 {
+    if !std.f64.is_finite(v) {
+        return 0u64
+    }
+    let shifted = v + 10000.0f64
+    if shifted <= 0.0f64 {
+        0u64
+    } else if shifted >= 1000000.0f64 {
+        1000000000000u64
+    } else {
+        std.f64.round(shifted * 1000000.0f64).to_u64()
+    }
+}
+
+@overflow(wrap)
+pub fn fnv1a_64_str(s: str) -> u64 {
+    let h = FNV64_OFFSET
+    for i in 0u64..s.len() {
+        h ^= s.byte(i).to_u64()
+        h *= FNV64_PRIME
+    }
+    h
+}
+
+pub struct AudioFeatureStream {
+    pub frontend: MelFrontend,
+    pub vad: VadDetector,
+    pub ring: Vec<f64>,
+    pub ring_cap: u64,
+    pub ring_head: u64,
+    pub ring_count: u64,
+    pub frame_buf: Vec<f64>,
+    pub vad_power_buf: Vec<f64>,
+    pub last_mel: Vec<f64>,
+    pub last_mfcc: Vec<f64>,
+    pub frames_emitted: u64,
+    pub total_samples_pushed: u64,
+    pub rolling_hash: u64,
+}
+
+pub fn AudioFeatureStream.new(
+    mel_cfg: MelFrontendConfig,
+    vad_cfg: VadConfig,
+    ring_capacity: u64,
+) -> Result<AudioFeatureStream, MelVadError> {
+    if mel_cfg.sample_rate != vad_cfg.sample_rate {
+        return .Err(.InvalidSampleRate)
+    }
+    let wlen = mel_cfg.win_length
+    let n_bins = mel_cfg.n_fft / 2u64 + 1u64
+    let n_mels = mel_cfg.n_mels
+    let n_mfcc = mel_cfg.n_mfcc
+    if ring_capacity < wlen || ring_capacity > MAX_RING_CAPACITY {
+        return .Err(.InvalidParameter)
+    }
+    let frontend = MelFrontend.new(mel_cfg)?
+    let vad = VadDetector.new(vad_cfg)?
+
+    .Ok(AudioFeatureStream {
+        frontend: frontend,
+        vad: vad,
+        ring: make_zeros_f64(ring_capacity),
+        ring_cap: ring_capacity,
+        ring_head: 0u64,
+        ring_count: 0u64,
+        frame_buf: make_zeros_f64(wlen),
+        vad_power_buf: make_zeros_f64(n_bins),
+        last_mel: make_zeros_f64(n_mels),
+        last_mfcc: make_zeros_f64(n_mfcc),
+        frames_emitted: 0u64,
+        total_samples_pushed: 0u64,
+        rolling_hash: FNV64_OFFSET,
+    })
+}
+
+pub fn AudioFeatureStream.reset(mut stream: AudioFeatureStream) {
+    stream.frontend.reset_cmvn()
+    stream.vad.reset()
+    for elem in mut stream.ring {
+        elem = 0.0f64
+    }
+    for elem in mut stream.frame_buf {
+        elem = 0.0f64
+    }
+    for elem in mut stream.vad_power_buf {
+        elem = 0.0f64
+    }
+    for elem in mut stream.last_mel {
+        elem = 0.0f64
+    }
+    for elem in mut stream.last_mfcc {
+        elem = 0.0f64
+    }
+    stream.ring_head = 0u64
+    stream.ring_count = 0u64
+    stream.frames_emitted = 0u64
+    stream.total_samples_pushed = 0u64
+    stream.rolling_hash = FNV64_OFFSET
+}
+
+pub fn AudioFeatureStream.has_frame(stream: AudioFeatureStream) -> bool {
+    stream.ring_count >= stream.frontend.cfg.win_length
+}
+
+pub fn AudioFeatureStream.available_frames(stream: AudioFeatureStream) -> u64 {
+    let wlen = stream.frontend.cfg.win_length
+    if stream.ring_count < wlen {
+        0u64
+    } else {
+        1u64 + (stream.ring_count - wlen) / stream.frontend.cfg.hop_length
+    }
+}
+
+pub fn AudioFeatureStream.push_pcm(
+    mut stream: AudioFeatureStream,
+    pcm: Vec<f64>,
+) -> Result<u64, MelVadError> {
+    let n = pcm.len()
+    if n == 0u64 {
+        return .Ok(stream.ring_count)
+    }
+    if n > stream.ring_cap - stream.ring_count {
+        return .Err(.CapacityExceeded)
+    }
+    require_finite_vec(pcm)?
+    let cap = stream.ring_cap
+    let write_pos = (stream.ring_head + stream.ring_count) % cap
+    for i in 0u64..n {
+        stream.ring[write_pos] = pcm[i]
+        write_pos += 1u64
+        if write_pos == cap {
+            write_pos = 0u64
+        }
+    }
+    stream.ring_count += n
+    stream.total_samples_pushed += n
+    .Ok(stream.ring_count)
+}
+
+pub fn AudioFeatureStream.push_pcm_f32(
+    mut stream: AudioFeatureStream,
+    pcm: Vec<f32>,
+) -> Result<u64, MelVadError> {
+    let n = pcm.len()
+    if n == 0u64 {
+        return .Ok(stream.ring_count)
+    }
+    if n > stream.ring_cap - stream.ring_count {
+        return .Err(.CapacityExceeded)
+    }
+    require_finite_vec_f32(pcm)?
+    let cap = stream.ring_cap
+    let write_pos = (stream.ring_head + stream.ring_count) % cap
+    for i in 0u64..n {
+        stream.ring[write_pos] = pcm[i].to_f64()
+        write_pos += 1u64
+        if write_pos == cap {
+            write_pos = 0u64
+        }
+    }
+    stream.ring_count += n
+    stream.total_samples_pushed += n
+    .Ok(stream.ring_count)
+}
+
+priv fn mix_frame_into_hash(h: u64, mel: Vec<f64>, dec: VadDecision) -> u64 {
+    let acc = fnv_mix_u64(h, vad_state_code(dec.state))
+    acc = fnv_mix_u64(acc, vad_event_code(dec.event))
+    acc = fnv_mix_u64(acc, quantize_f64_u64(dec.features.rms_dbfs))
+    acc = fnv_mix_u64(acc, quantize_f64_u64(dec.features.speech_score))
+    for m in 0u64..mel.len() {
+        acc = fnv_mix_u64(acc, quantize_f64_u64(mel[m]))
+    }
+    acc
+}
+
+pub fn AudioFeatureStream.step_frame(
+    mut stream: AudioFeatureStream,
+) -> Result<VadDecision, MelVadError> {
+    let wlen = stream.frontend.cfg.win_length
+    if stream.ring_count < wlen {
+        return .Err(.InsufficientSamples)
+    }
+    let cap = stream.ring_cap
+    let read_pos = stream.ring_head
+    for i in 0u64..wlen {
+        stream.frame_buf[i] = stream.ring[read_pos]
+        read_pos += 1u64
+        if read_pos == cap {
+            read_pos = 0u64
+        }
+    }
+    let hop = stream.frontend.cfg.hop_length
+    stream.ring_head = (stream.ring_head + hop) % cap
+    stream.ring_count -= hop
+
+    // 1. Acoustic power spectrum (un-pre-emphasized) for VAD features
+    stream.frontend.power_spectrum_into(stream.frame_buf, mut stream.vad_power_buf)?
+
+    // 2. Log-Mel (+ optional CMVN)
+    stream.frontend.extract_log_mel_into(stream.frame_buf, mut stream.last_mel)?
+
+    // 3. Optional MFCC from Log-Mel
+    if stream.frontend.cfg.n_mfcc > 0u64 {
+        stream.frontend.compute_mfcc_from_log_mel_into(stream.last_mel, mut stream.last_mfcc)?
+    }
+
+    // 4. Multi-feature VAD step
+    let n_fft = stream.frontend.cfg.n_fft
+    let dec = stream.vad.process_frame(stream.frame_buf, stream.vad_power_buf, n_fft)?
+
+    stream.frames_emitted += 1u64
+    stream.rolling_hash = mix_frame_into_hash(stream.rolling_hash, stream.last_mel, dec)
+    .Ok(dec)
+}
+
+pub fn AudioFeatureStream.step_frame_into(
+    mut stream: AudioFeatureStream,
+    mut mel_out: Vec<f64>,
+) -> Result<VadDecision, MelVadError> {
+    if mel_out.len() != stream.frontend.cfg.n_mels {
+        return .Err(.BufferLengthMismatch)
+    }
+    let dec = stream.step_frame()?
+    for m in 0u64..stream.frontend.cfg.n_mels {
+        mel_out[m] = stream.last_mel[m]
+    }
+    .Ok(dec)
+}
+
+pub fn AudioFeatureStream.copy_last_mel_into(
+    stream: AudioFeatureStream,
+    mut mel_out: Vec<f64>,
+) -> Result<(), MelVadError> {
+    if mel_out.len() != stream.last_mel.len() {
+        return .Err(.BufferLengthMismatch)
+    }
+    for m in 0u64..stream.last_mel.len() {
+        mel_out[m] = stream.last_mel[m]
+    }
+    .Ok(())
+}
+
+pub fn AudioFeatureStream.copy_last_mfcc_into(
+    stream: AudioFeatureStream,
+    mut mfcc_out: Vec<f64>,
+) -> Result<(), MelVadError> {
+    if mfcc_out.len() != stream.last_mfcc.len() {
+        return .Err(.BufferLengthMismatch)
+    }
+    for k in 0u64..stream.last_mfcc.len() {
+        mfcc_out[k] = stream.last_mfcc[k]
+    }
+    .Ok(())
+}
+
+pub fn footprint_bytes(stream: AudioFeatureStream) -> u64 {
+    let stream_f64 = (stream.ring.cap()
+        + stream.frame_buf.cap()
+        + stream.vad_power_buf.cap()
+        + stream.last_mel.cap()
+        + stream.last_mfcc.cap()) * BYTES_PER_F64
+    stream.frontend.footprint_bytes() + stream.vad.footprint_bytes() + stream_f64
+}
+
+pub fn AudioFeatureStream.footprint_bytes(stream: AudioFeatureStream) -> u64 {
+    bm_mel_vad.footprint_bytes(stream)
+}
+
+pub fn state_hash(stream: AudioFeatureStream) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, stream.frontend.cfg.sample_rate)
+    h = fnv_mix_u64(h, stream.frontend.cfg.n_fft)
+    h = fnv_mix_u64(h, stream.frontend.cfg.hop_length)
+    h = fnv_mix_u64(h, stream.frontend.cfg.win_length)
+    h = fnv_mix_u64(h, stream.frontend.cfg.n_mels)
+    h = fnv_mix_u64(h, stream.frontend.cfg.n_mfcc)
+    h = fnv_mix_u64(h, stream.frames_emitted)
+    h = fnv_mix_u64(h, stream.total_samples_pushed)
+    h = fnv_mix_u64(h, stream.ring_count)
+    h = fnv_mix_u64(h, stream.vad.utterance_count)
+    h = fnv_mix_u64(h, vad_state_code(stream.vad.state))
+    h = fnv_mix_u64(h, quantize_f64_u64(stream.vad.noise_floor_dbfs))
+    h = fnv_mix_u64(h, stream.rolling_hash)
+    h
+}
+
+pub fn AudioFeatureStream.state_hash(stream: AudioFeatureStream) -> u64 {
+    bm_mel_vad.state_hash(stream)
+}
+
+priv fn bytes_to_str_safe(move out: std.bytes.Bytes) -> str {
+    out.into_str_lossy()
+}
+
+priv fn push_fixed6_signed(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_str("0.000000")
+        return
+    }
+    let mag = if val < 0.0f64 {
+        out.push_str("-")
+        -val
+    } else {
+        val
+    }
+    let scaled = std.f64.round(mag * 1000000.0f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    out.push_str(".")
+    let div = 100000u64
+    for _ in 0u64..6u64 {
+        let digit = (frac / div) % 10u64
+        out.push_u64(digit)
+        div = div / 10u64
+    }
+}
+
+pub fn snapshot_json(stream: AudioFeatureStream) -> str {
+    let sh = bm_mel_vad.state_hash(stream)
+    let fp = bm_mel_vad.footprint_bytes(stream)
+    let body = std.bytes.Bytes.with_capacity(384u64)
+    body.push_str("{\"sample_rate\":")
+    body.push_u64(stream.frontend.cfg.sample_rate)
+    body.push_str(",\"n_fft\":")
+    body.push_u64(stream.frontend.cfg.n_fft)
+    body.push_str(",\"hop_length\":")
+    body.push_u64(stream.frontend.cfg.hop_length)
+    body.push_str(",\"n_mels\":")
+    body.push_u64(stream.frontend.cfg.n_mels)
+    body.push_str(",\"n_mfcc\":")
+    body.push_u64(stream.frontend.cfg.n_mfcc)
+    body.push_str(",\"frames_emitted\":")
+    body.push_u64(stream.frames_emitted)
+    body.push_str(",\"total_samples_pushed\":")
+    body.push_u64(stream.total_samples_pushed)
+    body.push_str(",\"utterance_count\":")
+    body.push_u64(stream.vad.utterance_count)
+    body.push_str(",\"vad_state\":\"")
+    body.push_str(stream.vad.state.label())
+    body.push_str("\",\"last_rms_dbfs\":")
+    push_fixed6_signed(mut body, stream.vad.last_decision.features.rms_dbfs)
+    body.push_str(",\"noise_floor_dbfs\":")
+    push_fixed6_signed(mut body, stream.vad.noise_floor_dbfs)
+    body.push_str(",\"footprint_bytes\":")
+    body.push_u64(fp)
+    body.push_str(",\"state_hash\":")
+    body.push_u64(sh)
+    let payload = bytes_to_str_safe(move body)
+    let sum = bm_mel_vad.fnv1a_64_str(payload)
+
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 36u64)
+    out.push_str(payload)
+    out.push_str(",\"fnv1a64\":")
+    out.push_u64(sum)
+    out.push_str("}")
+    bytes_to_str_safe(move out)
+}
+
+pub fn AudioFeatureStream.snapshot_json(stream: AudioFeatureStream) -> str {
+    bm_mel_vad.snapshot_json(stream)
+}
