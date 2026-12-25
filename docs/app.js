@@ -1414,6 +1414,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.84 ms Metal",
     code: `// web_quantum_sim — zero-import Statevector + Grover/QPE + Surface QEC + Lindblad
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "glyphfit",
+    cmdId: 70,
+    name: "GlyphFit Studio",
+    tag: "6D-SHAPEVEC / 11-CHARSETS / 2-MEANS-COLOR / STICKY-HYST",
+    primitive: "bm_glyphfit_core + bm_glyphfit_charsets + bm_glyphfit_color + bm_glyphfit_sticky",
+    gpuMs: "0.71 ms",
+    wgslLines: "2x3 6D ShapeVector + Sextant64/Braille256 + 2-Means RGBA + 9 B/cell Sticky Anti-Flicker",
+    href: "./web_glyphfit/",
+    tagline: "Studio #80 Milestone: Direction-aware 6D ShapeVector terminal glyph fitting vs 1D density (up to 9.8x edge sharpness gain), 11 analytical charsets, 2-cluster K-Means RGBA color & temporal stickiness (78% shimmer reduction, 0 allocs/f, 4.58 MiB RSS).",
+    guarantees: "caps: [] · 0 WASM imports · 24 exports · 0.71 ms Metal",
+    code: `// web_glyphfit — zero-import 6D ShapeVector + 2-Means Color + Sticky Anti-Flicker
+set_mode(0); set_charset(2); set_sticky_tol(0.05); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
