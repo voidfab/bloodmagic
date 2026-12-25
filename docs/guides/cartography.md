@@ -71,6 +71,8 @@ The browser checks use the [temporary Playwright setup](?read=industrial-compone
 
 ## Follow a route around Earth
 
+The Globe opens with a small overview of the satellite, relief and night layers. You can move the globe and set a route immediately. While elevations load, the profile shows distance along that route. When the full grid arrives the same selection shows height and depth, and the GeoJSON and profile exports become available. If a download fails, **Retry heights** or **Retry full imagery** keeps the current route.
+
 The first view shows the shortest spherical route from Denver to Rome. Drag to rotate, scroll or pinch to zoom and use **Home** to fit Earth. The arrow keys rotate the focused globe and Enter selects its centre. **Rotate** runs until paused or interrupted. Use the **Roll** control to view the route at a different angle.
 
 1. Click a label, click anywhere on Earth, or find a place in the local gazetteer. Coordinate entry uses latitude first, for example `46.195, -122.189`. Use signed decimal degrees.
@@ -102,7 +104,7 @@ The elevation readout uses a separate global grid of 10 arc minute cells, about 
 - **Relief** and the profile come from [NOAA NCEI ETOPO 2022](https://doi.org/10.25921/fd45-gt74), the 60 arc second ice-surface grid. The rendered relief uses aggregated elevations, a custom colour scale and northwest light.
 - Place names, cartographic boundaries, land, lakes and rivers come from [Natural Earth](https://www.naturalearthdata.com/downloads/), 1:50 million. Boundaries are generalized. The Mount St. Helens point links the geography to the survey sample.
 
-The sources load from the documentation site only when Globe opens. The CPU renderer is available with [renderer=canvas](../web_map_studio/?mode=3&renderer=canvas). To regenerate data, install the Python dependencies listed in `scripts/build_globe_sample.py` and pass that script an external cache directory. It checks the source hashes before using them.
+The sources load from the documentation site only when Globe opens. The CPU renderer is available with [renderer=canvas](../web_map_studio/?mode=3&renderer=canvas). To regenerate data, install the Python dependencies listed in `scripts/build_globe_sample.py` and pass that script an external cache directory. It checks the source hashes before using them. Run `python3 scripts/build_globe_sample.py --overview-only` to rebuild just the 1,024-pixel overview from the bundled JPEGs.
 
 Use `sh scripts/build_map_wasm.sh` to rebuild the standalone Blood modules. Run `node --test scripts/check_atlas.mjs` for coordinate, archive and geometry tests. With the guide server running and Playwright Core available, use `node scripts/check_atlas_browser.cjs http://localhost:8080/` for browser checks. Set `ATLAS_WEBKIT=1` to exercise WebKit instead of Chrome.
 

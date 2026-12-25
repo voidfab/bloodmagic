@@ -112,6 +112,10 @@ async function main() {
     const page = await browser.newPage({ reducedMotion: "reduce", viewport: { width: 1440, height: 900 } });
     const errors = [];
     page.setDefaultTimeout(15000);
+    // Allow for a cold hosted document and module download. Keep the
+    // shorter limit for UI assertions and for the local test server.
+    const transferTime = base.protocol === "https:" ? 60000 : 15000;
+    page.setDefaultNavigationTimeout(transferTime);
     page.on("pageerror", e => errors.push(page.url() + " " + e.message));
     page.on("response", r => { if (r.status() >= 400) errors.push(r.status() + " " + r.url()); });
     await page.goto(base.href);
@@ -146,7 +150,7 @@ async function main() {
     for (const studio of new Set(studios)) {
       const url = shared[new URL(studio).pathname] || studio;
       try {
-        const [module] = await Promise.all([page.waitForResponse(wasm), page.goto(url)]);
+        const [module] = await Promise.all([page.waitForResponse(wasm, { timeout: transferTime }), page.goto(url)]);
         assert(module.ok(), module.url());
         await module.finished();
         const mode = new URL(url).searchParams.get("mode");

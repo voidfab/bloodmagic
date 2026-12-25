@@ -2,23 +2,25 @@
 """Rebuild Globe's equirectangular data from the public sources in the guide.
 
 Use a cache directory outside the repository. The NOAA source is ~466 MB.
+Use --overview-only to rebuild the startup texture from the three local JPEGs.
 Requires numpy, rasterio, scipy, pyshp, shapely and requests.
 """
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import shutil
+import warnings
+from pathlib import Path
 
 import numpy as np
 import rasterio
+import requests
+import shapefile
 from rasterio.enums import Resampling
 from rasterio.features import rasterize
 from rasterio.transform import from_bounds
-import requests
 from scipy.ndimage import gaussian_filter
-import shapefile
-from shapely.geometry import shape, mapping
+from shapely.geometry import mapping, shape
 
 SOURCES = {
     "july.jpg": "https://assets.science.nasa.gov/content/dam/science/esd/eo/images/bmng/bmng-base/july/world.200407.3x5400x2700.jpg",
@@ -122,18 +124,40 @@ def terrain(src, dst):
             output.write(np.clip(band, 0, 255).round().astype("uint8"), i)
 
 
+def overview(dst):
+    """Bundle the three Globe layers at display size for the first frame."""
+    w, h = 1024, 512
+    bands = []
+    for name in ("july.jpg", "relief.jpg", "night.jpg"):
+        with rasterio.open(dst / name) as ds:
+            if ds.count != 3 or ds.width != 2 * ds.height:
+                raise ValueError(f"Expected RGB equirectangular data in {name}")
+            bands.append(ds.read(out_shape=(3, h, w), resampling=Resampling.average))
+    with rasterio.open(dst / "overview.jpg", "w", driver="JPEG", width=w, height=h * 3,
+                       count=3, dtype="uint8", quality=84) as output:
+        output.write(np.concatenate(bands, axis=1))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("cache", type=Path)
+    parser.add_argument("cache", type=Path, nargs="?")
+    parser.add_argument("--overview-only", action="store_true", help="Use the JPEGs in the output folder")
     parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parents[1] /
                         "docs/web_map_studio/data/globe")
     args = parser.parse_args()
-    args.output.mkdir(parents=True, exist_ok=True)
-    fetch(args.cache)
-    for name in ["night.jpg", "july.jpg"]:
-        shutil.copyfile(args.cache / name, args.output / name)
-    vectors(args.cache, args.output)
-    terrain(args.cache, args.output)
+    if not args.overview_only:
+        if args.cache is None:
+            parser.error("supply an external cache folder or use --overview-only")
+        args.output.mkdir(parents=True, exist_ok=True)
+        fetch(args.cache)
+        for name in ["night.jpg", "july.jpg"]:
+            shutil.copyfile(args.cache / name, args.output / name)
+        vectors(args.cache, args.output)
+        terrain(args.cache, args.output)
+    # These equirectangular textures share pixel coordinates, not a GeoTIFF transform.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", rasterio.errors.NotGeoreferencedWarning)
+        overview(args.output)
 
 
 if __name__ == "__main__":

@@ -17,15 +17,18 @@ async function run(browser){
     requests.push(u.pathname);
   });
   p.setDefaultTimeout(16000);
+  // Cold Pages transfers can take longer than local interactions.
+  const transferTime=site.protocol==="https:"?60000:16000;
+  p.setDefaultNavigationTimeout(transferTime);
   const snap=()=>p.evaluate(()=>window.__bloodmagic.snapshot().atlas);
   const ready=async view=>{
     await p.waitForFunction(name=>{
       const a=window.__bloodmagic?.snapshot().atlas;return a?.ready&&a.view===name;
-    },view);
+    },view,{timeout:transferTime});
     await p.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r()))));
   };
   const open=async (mode,view,params="")=>{
-    await p.goto(site.href+"?mode="+mode+params);await ready(view);
+    await p.goto(site.href+"?mode="+mode+params,{waitUntil:"domcontentloaded"});await ready(view);
   };
   const click=selector=>p.click(selector);
   const tab=async(id,view)=>{await click(`[data-mode="${id}"]`);await ready(view);};
@@ -48,7 +51,15 @@ async function run(browser){
   async function locate(input){
     await p.fill(g("query"),input);await p.press(g("query"),"Enter");
   }
+  // Hold all four large assets. The overview alone must be interactive.
+  const layers=/\/globe\/(?:july\.jpg|relief\.jpg|night\.jpg|height\.i16\.gz)$/;
+  let resume;
+  const gate=new Promise(resolve=>resume=resolve);
+  await p.route(layers,async route=>{await gate;await route.continue();});
   await open(3,"globe");
+  assert.equal((await snap()).detail,false);
+  assert.equal((await snap()).elevations,false);
+  assert.ok(requests.some(path=>path.endsWith("/globe/overview.jpg")));
   assert.equal(requests.some(x=>x.endsWith(".pmtiles")),false);
   assert.ok((await snap()).metres>8900000);
   const r=await p.locator("#globe-map").boundingBox();
@@ -63,6 +74,23 @@ async function run(browser){
   const metres=(await snap()).metres;
   assert.ok(metres>1000000&&metres<1200000);
   await click(g("align"));await click(g("reverse"));assert.ok(Math.abs((await snap()).metres-metres)<.01);
+  await p.focus(g("plot"));await p.keyboard.press("ArrowRight");
+  const before=await snap();
+  assert.equal(before.station,385);
+  await click("#export-btn");
+  assert.equal(await p.locator("#chart-export div button:disabled").count(),2);
+  resume();
+  const detailed=()=>p.waitForFunction(()=>{
+    const a=window.__bloodmagic.snapshot().atlas;return a.detail&&a.elevations;
+  },null,{timeout:transferTime});
+  await detailed();
+  await p.unroute(layers);
+  assert.equal((await snap()).station,before.station);
+  assert.equal((await snap()).metres,before.metres);
+  assert.deepEqual((await snap()).center,before.center);
+  assert.equal(await p.locator("#chart-export div button:disabled").count(),0);
+  await p.keyboard.press("Escape");
+  await p.focus(g("plot"));await p.keyboard.press("Escape");
   const geo=JSON.parse(await file("Selected point"));
   assert.equal(geo.features.at(-1).geometry.type,"MultiLineString");
   assert.equal((await file("profile")).toString().trim().split("\n").length,770);
@@ -74,8 +102,21 @@ async function run(browser){
   await click(g("relief"));await locate("90,0");
   assert.equal((await snap()).tile,"Outside Mercator");
   await click("#btn-reset");await widths("globe");
+  const local=["127.0.0.1","localhost","[::1]"].includes(site.hostname);
+  // Deliberately truncate one elevation and one image response on a local
+  // fixture. Preserve the user's selection when each layer is retried.
+  if(local)await p.route(layers,route=>/height|relief/.test(route.request().url())
+    ?route.fulfill({status:200,body:"truncated"}):route.continue());
   await open(3,"globe","&renderer=canvas");
   assert.equal((await snap()).renderer,"canvas");
+  if(local){
+    await p.waitForSelector(g("retryImages"));
+    await p.waitForSelector(g("retryHeight"));
+    await click(g("night"));
+    await p.unroute(layers);
+    await click(g("retryImages"));await click(g("retryHeight"));
+    await detailed();assert.equal((await snap()).style,"night");
+  }else await detailed();
   assert.ok((await file("Earth view")).length>25000);
 
   await tab(4,"galaxy");
@@ -133,7 +174,7 @@ async function run(browser){
   if(webgl){
     for(const params of ["?mode=0","?mode=2&scene=rim"]){
       await p.goto(site.href+params);
-      await p.waitForFunction(()=>window.__bloodmagic?.snapshot().survey?.ready&&!window.__bloodmagic.snapshot().survey.rendering);
+      await p.waitForFunction(()=>window.__bloodmagic?.snapshot().survey?.ready&&!window.__bloodmagic.snapshot().survey.rendering,null,{timeout:transferTime});
       await click("#open-terrain");await p.waitForSelector("#terrain-dialog[open]");
       const b=await p.locator("#terrain-hit").boundingBox();
       await p.mouse.click(b.x+b.width/2,b.y+b.height*.53);

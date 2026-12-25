@@ -136,6 +136,27 @@ export function paintTrack(s){
   if(!route||!route.metres){
     c.fillText(route?"Choose two different locations.":"Antipodal points have no unique great circle.",w/2,h/2);return;
   }
+  if(!profile){
+    // The route already has positions and distances while ETOPO is pending.
+    const span=w-66,y=Math.round(h*.49),ticks=w<550?2:4;
+    const X=t=>54+t*span;
+    c.textAlign="left";c.fillText(s.heightError?"Elevation grid unavailable":"Loading elevation grid…",54,y-22,w-68);
+    c.strokeStyle="#6693a0";c.beginPath();c.moveTo(54,y);c.lineTo(w-12,y);
+    for(let i=0;i<=ticks*8;i++){
+      const t=i/(ticks*8),x=X(t),major=i%8===0;
+      c.moveTo(x,y);c.lineTo(x,y+(major?11:4));
+      if(major){
+        c.textAlign=t===0?"left":t===1?"right":"center";
+        c.fillText(number(route.metres*t/1000)+(t===1?" km":""),x,y+28);
+      }
+    }
+    c.stroke();
+    if(station!=null){
+      const x=X(station/(route.points.length-1));
+      c.fillStyle=signal;c.fillRect(x-3,y-5,6,10);
+    }
+    return;
+  }
   const hi=Math.max(500,Math.ceil(Math.max(...profile)/500)*500);
   const lo=Math.min(0,Math.floor(Math.min(...profile)/500)*500);
   const pad=54,n=profile.length-1,dx=w-pad-12,dy=h-34;

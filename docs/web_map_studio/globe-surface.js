@@ -47,7 +47,7 @@ void main(){
   vec2 uv=vec2(0.5+atan(v.y,v.x)*.15915494309,.5-asin(clamp(v.z,-1.,1.))*.31830988618);
   // Implicit UV derivatives explode across ±180°. Estimate the footprint
   // from the disk instead, preserving a seamless date line.
-  float lod=max(0.,log2(860./(disk.z*max(.22,z))));
+  float lod=max(0.,log2(min(860.,float(textureSize(july,0).x)*.16)/(disk.z*max(.22,z))));
   vec3 topo=textureLod(relief,uv,lod).rgb;
   vec3 day=topo;
   if(style==0){
@@ -84,17 +84,28 @@ export class EarthSurface {
     }else{
       this.ctx=canvas.getContext("2d",{alpha:false});
       this.temp=document.createElement("canvas");
-      this.maps=images.map(image=>{
-        const w=Math.min(3200,image.width),h=w/2;
-        const tmp=document.createElement("canvas");tmp.width=w;tmp.height=h;
-        const g=tmp.getContext("2d");g.drawImage(image,0,0,w,h);
-        return g.getImageData(0,0,w,h);
-      });
+      this.setImages(images);
     }
+  }
+  setImages(images){
+    this.images=images;this.cache=null;
+    if(this.lost)return; // setup() will use the latest set on restoration.
+    if(this.gl){this.upload();return;}
+    const w=Math.min(3200,...images.map(image=>image.width)),h=w/2;
+    this.maps=images.map(image=>{
+      const tmp=document.createElement("canvas");tmp.width=w;tmp.height=h;
+      const g=tmp.getContext("2d");g.drawImage(image,0,0,w,h);
+      return g.getImageData(0,0,w,h);
+    });
   }
   setup(gl){
     this.gl=gl;
-    const loc=this.loc=program(gl,vertex,fragment).loc;
+    this.loc=program(gl,vertex,fragment).loc;
+    this.textures=this.images.map(()=>gl.createTexture());
+    this.upload();
+  }
+  upload(){
+    const {gl,loc}=this;
     const limit=gl.getParameter(gl.MAX_TEXTURE_SIZE);
     for(const [i,img] of this.images.entries()){
       const source=img.width<=limit?img:document.createElement("canvas");
@@ -102,7 +113,7 @@ export class EarthSurface {
         source.width=limit;source.height=limit/2;
         source.getContext("2d").drawImage(img,0,0,limit,limit/2);
       }
-      gl.activeTexture(gl.TEXTURE0+i);gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
+      gl.activeTexture(gl.TEXTURE0+i);gl.bindTexture(gl.TEXTURE_2D,this.textures[i]);
       gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
       gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,source);
