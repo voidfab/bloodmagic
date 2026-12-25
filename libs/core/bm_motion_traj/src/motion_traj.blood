@@ -1,0 +1,1497 @@
+// SPDX-License-Identifier: MIT
+namespace bm_motion_traj
+
+/// Mathematical constant pi in IEEE-754 f64.
+pub const PI: f64 = 3.14159265358979323846f64
+/// Mathematical constant 2 * pi in IEEE-754 f64.
+pub const TWO_PI: f64 = 6.28318530717958647692f64
+/// Mathematical constant pi / 2 in IEEE-754 f64.
+pub const HALF_PI: f64 = 1.57079632679489661923f64
+/// Maximum number of waypoints accepted by path-following controllers.
+pub const MAX_WAYPOINTS: u64 = 65536u64
+/// Maximum simulation steps permitted in a single tracking simulation.
+pub const MAX_SIM_STEPS: u64 = 100000u64
+
+priv const EPS: f64 = 1.0e-12f64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+
+/// Errors returned by trajectory planning, Dubins path planning, and path-following APIs.
+@derive(Copy, Eq, Show)
+pub enum TrajError {
+    NonFiniteInput,
+    InvalidLimits,
+    InvalidDuration,
+    InvalidRadius,
+    InvalidParameter,
+    EmptyWaypoints,
+    TooManyWaypoints,
+    TooManySteps,
+    NoFeasibleDubinsPath,
+}
+
+/// Returns a stable lowercase snake_case label for `err`.
+pub fn TrajError.label(err: TrajError) -> str {
+    match err {
+        .NonFiniteInput => "non_finite_input",
+        .InvalidLimits => "invalid_limits",
+        .InvalidDuration => "invalid_duration",
+        .InvalidRadius => "invalid_radius",
+        .InvalidParameter => "invalid_parameter",
+        .EmptyWaypoints => "empty_waypoints",
+        .TooManyWaypoints => "too_many_waypoints",
+        .TooManySteps => "too_many_steps",
+        .NoFeasibleDubinsPath => "no_feasible_dubins_path",
+    }
+}
+
+priv fn check_finite(v: f64) -> Result<f64, TrajError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFiniteInput)
+    }
+    .Ok(v)
+}
+
+priv fn floor_f64(x: f64) -> f64 {
+    let c = std.f64.ceil(x)
+    if c > x {
+        c - 1.0f64
+    } else {
+        c
+    }
+}
+
+priv fn cbrt_pos(x: f64) -> f64 {
+    if x <= 0.0f64 {
+        return 0.0f64
+    }
+    let r = std.f64.pow(x, 1.0f64 / 3.0f64)
+    if r > 0.0f64 {
+        // Two Newton-Raphson iterations restore full 53-bit IEEE-754 precision.
+        r = (2.0f64 * r + x / (r * r)) / 3.0f64
+        r = (2.0f64 * r + x / (r * r)) / 3.0f64
+    }
+    r
+}
+
+priv fn safe_acos(x: f64) -> f64 {
+    let clamped = std.f64.clamp(x, -1.0f64, 1.0f64)
+    let s = std.f64.sqrt(std.f64.clamp(1.0f64 - clamped * clamped, 0.0f64, 1.0f64))
+    std.f64.atan2(s, clamped)
+}
+
+/// Normalizes an angle in radians into `[0, 2*pi)`.
+pub fn mod2pi(angle: f64) -> f64 {
+    if !std.f64.is_finite(angle) {
+        return 0.0f64
+    }
+    let r = angle - TWO_PI * floor_f64(angle / TWO_PI)
+    if r < 0.0f64 {
+        r += TWO_PI
+    }
+    if r >= TWO_PI {
+        r -= TWO_PI
+    }
+    r
+}
+
+/// Wraps an angle in radians into `(-pi, pi]`.
+pub fn wrap_angle_pi(angle: f64) -> f64 {
+    let r = mod2pi(angle)
+    if r > PI {
+        r - TWO_PI
+    } else {
+        r
+    }
+}
+
+// ============================================================================
+// 1. 7-Segment Jerk-Limited S-Curve Trajectory Planner
+// ============================================================================
+
+/// Kinematic limits for a 7-segment symmetric jerk-limited S-curve profile.
+@derive(Copy)
+pub struct SCurveLimits {
+    pub v_max: f64,
+    pub a_max: f64,
+    pub j_max: f64,
+}
+
+/// Constructs an `SCurveLimits` specification.
+pub fn SCurveLimits.new(v_max: f64, a_max: f64, j_max: f64) -> SCurveLimits {
+    SCurveLimits {
+        v_max: v_max,
+        a_max: a_max,
+        j_max: j_max,
+    }
+}
+
+/// Planned 7-segment rest-to-rest jerk-limited S-curve trajectory profile.
+pub struct SCurveProfile {
+    pub dist: f64,
+    pub direction: f64,
+    pub limits: SCurveLimits,
+    pub t_j1: f64,
+    pub t_a: f64,
+    pub t_j2: f64,
+    pub t_v: f64,
+    pub t_j3: f64,
+    pub t_d: f64,
+    pub t_j4: f64,
+    pub total_time: f64,
+    pub peak_vel: f64,
+    pub peak_acc: f64,
+    pub peak_jerk: f64,
+}
+
+/// Instantaneous kinematic state sampled from an `SCurveProfile`.
+@derive(Copy)
+pub struct SCurveSample {
+    pub t: f64,
+    pub pos: f64,
+    pub vel: f64,
+    pub acc: f64,
+    pub jerk: f64,
+}
+
+/// Plans an exact 7-segment rest-to-rest jerk-limited S-curve profile for displacement `dist`.
+pub fn plan_scurve(dist: f64, limits: SCurveLimits) -> Result<SCurveProfile, TrajError> {
+    let _ = check_finite(dist)?
+    let _ = check_finite(limits.v_max)?
+    let _ = check_finite(limits.a_max)?
+    let _ = check_finite(limits.j_max)?
+    if limits.v_max <= 0.0f64 || limits.a_max <= 0.0f64 || limits.j_max <= 0.0f64 {
+        return .Err(.InvalidLimits)
+    }
+    let abs_d = std.f64.abs(dist)
+    let dir = if dist < 0.0f64 { -1.0f64 } else { 1.0f64 }
+    if abs_d <= EPS {
+        return .Ok(SCurveProfile {
+            dist: 0.0f64,
+            direction: 1.0f64,
+            limits: limits,
+            t_j1: 0.0f64,
+            t_a: 0.0f64,
+            t_j2: 0.0f64,
+            t_v: 0.0f64,
+            t_j3: 0.0f64,
+            t_d: 0.0f64,
+            t_j4: 0.0f64,
+            total_time: 0.0f64,
+            peak_vel: 0.0f64,
+            peak_acc: 0.0f64,
+            peak_jerk: 0.0f64,
+        })
+    }
+
+    let vm = limits.v_max
+    let am = limits.a_max
+    let jm = limits.j_max
+
+    let t_j_v = 0.0f64
+    let t_a_v = 0.0f64
+    if vm * jm >= am * am {
+        t_j_v = am / jm
+        t_a_v = vm / am - t_j_v
+    } else {
+        t_j_v = std.f64.sqrt(vm / jm)
+        t_a_v = 0.0f64
+    }
+    let d_v = vm * (2.0f64 * t_j_v + t_a_v)
+
+    let t_j = 0.0f64
+    let t_a = 0.0f64
+    let t_v = 0.0f64
+    if abs_d >= d_v {
+        t_j = t_j_v
+        t_a = t_a_v
+        t_v = (abs_d - d_v) / vm
+    } else {
+        let t_j_a = am / jm
+        let d_a = 2.0f64 * jm * t_j_a * t_j_a * t_j_a
+        if abs_d >= d_a {
+            t_j = t_j_a
+            let disc = t_j * t_j + 4.0f64 * abs_d / am
+            t_a = std.f64.max(0.0f64, 0.5f64 * (std.f64.sqrt(disc) - 3.0f64 * t_j))
+            t_v = 0.0f64
+        } else {
+            t_j = cbrt_pos(abs_d / (2.0f64 * jm))
+            t_a = 0.0f64
+            t_v = 0.0f64
+        }
+    }
+
+    let total_t = 4.0f64 * t_j + 2.0f64 * t_a + t_v
+    let peak_acc = jm * t_j
+    let peak_vel = peak_acc * (t_j + t_a)
+    .Ok(SCurveProfile {
+        dist: dist,
+        direction: dir,
+        limits: limits,
+        t_j1: t_j,
+        t_a: t_a,
+        t_j2: t_j,
+        t_v: t_v,
+        t_j3: t_j,
+        t_d: t_a,
+        t_j4: t_j,
+        total_time: total_t,
+        peak_vel: peak_vel,
+        peak_acc: peak_acc,
+        peak_jerk: jm,
+    })
+}
+
+@derive(Copy)
+priv struct KinState {
+    p: f64,
+    v: f64,
+    a: f64,
+}
+
+priv fn step_const_jerk(s: KinState, j: f64, dt: f64) -> KinState {
+    let dt2 = dt * dt
+    let dt3 = dt2 * dt
+    KinState {
+        p: s.p + s.v * dt + 0.5f64 * s.a * dt2 + (1.0f64 / 6.0f64) * j * dt3,
+        v: s.v + s.a * dt + 0.5f64 * j * dt2,
+        a: s.a + j * dt,
+    }
+}
+
+/// Evaluates continuous `(pos, vel, acc, jerk)` along `profile` at time `t` clamped to `[0, total_time]`.
+pub fn sample_scurve(profile: SCurveProfile, t: f64) -> SCurveSample {
+    if profile.total_time <= 0.0f64 || !std.f64.is_finite(t) || t <= 0.0f64 {
+        return SCurveSample {
+            t: 0.0f64,
+            pos: 0.0f64,
+            vel: 0.0f64,
+            acc: 0.0f64,
+            jerk: 0.0f64,
+        }
+    }
+    if t >= profile.total_time {
+        return SCurveSample {
+            t: profile.total_time,
+            pos: profile.dist,
+            vel: 0.0f64,
+            acc: 0.0f64,
+            jerk: 0.0f64,
+        }
+    }
+
+    let jm = profile.limits.j_max
+    let durs: Vec<f64> = [
+        profile.t_j1,
+        profile.t_a,
+        profile.t_j2,
+        profile.t_v,
+        profile.t_j3,
+        profile.t_d,
+        profile.t_j4,
+    ]
+    let jerks: Vec<f64> = [
+        jm,
+        0.0f64,
+        0.0f64 - jm,
+        0.0f64,
+        0.0f64 - jm,
+        0.0f64,
+        jm,
+    ]
+
+    let state = KinState { p: 0.0f64, v: 0.0f64, a: 0.0f64 }
+    let rem = t
+    let active_j = 0.0f64
+    for i in 0u64..7u64 {
+        let seg_dt = durs[i]
+        let seg_j = jerks[i]
+        if seg_dt <= 0.0f64 {
+            continue
+        }
+        if rem <= seg_dt {
+            state = step_const_jerk(state, seg_j, rem)
+            active_j = seg_j
+            rem = 0.0f64
+            break
+        }
+        state = step_const_jerk(state, seg_j, seg_dt)
+        rem -= seg_dt
+        active_j = seg_j
+    }
+
+    let dir = profile.direction
+    SCurveSample {
+        t: t,
+        pos: dir * state.p,
+        vel: dir * state.v,
+        acc: dir * state.a,
+        jerk: dir * active_j,
+    }
+}
+
+/// Method alias for `sample_scurve(profile, t)`.
+pub fn SCurveProfile.sample(profile: SCurveProfile, t: f64) -> SCurveSample {
+    bm_motion_traj.sample_scurve(profile, t)
+}
+
+// ============================================================================
+// 2. Minimum-Jerk (5th-Order) & Minimum-Snap (7th-Order) Polynomial Splines
+// ============================================================================
+
+/// 1D polynomial trajectory of degree 5 (minimum-jerk) or 7 (minimum-snap) over `[0, duration]`.
+/// Coefficients `a0..a7` are parameterized in normalized time `u = t / duration` for conditioning.
+pub struct PolyTraj1D {
+    pub order: u64,
+    pub duration: f64,
+    pub a0: f64,
+    pub a1: f64,
+    pub a2: f64,
+    pub a3: f64,
+    pub a4: f64,
+    pub a5: f64,
+    pub a6: f64,
+    pub a7: f64,
+}
+
+/// Instantaneous kinematic derivatives sampled from a `PolyTraj1D`.
+@derive(Copy)
+pub struct PolySample {
+    pub t: f64,
+    pub pos: f64,
+    pub vel: f64,
+    pub acc: f64,
+    pub jerk: f64,
+    pub snap: f64,
+}
+
+/// Plans an exact C2-continuous 5th-order minimum-jerk polynomial matching `(p0, v0, a0) -> (p1, v1, a1)`.
+pub fn plan_min_jerk(
+    p0: f64,
+    v0: f64,
+    a0: f64,
+    p1: f64,
+    v1: f64,
+    a1: f64,
+    duration: f64,
+) -> Result<PolyTraj1D, TrajError> {
+    let _ = check_finite(p0)?
+    let _ = check_finite(v0)?
+    let _ = check_finite(a0)?
+    let _ = check_finite(p1)?
+    let _ = check_finite(v1)?
+    let _ = check_finite(a1)?
+    let _ = check_finite(duration)?
+    if duration <= 0.0f64 {
+        return .Err(.InvalidDuration)
+    }
+
+    let t = duration
+    let t2 = t * t
+    let c0 = p0
+    let c1 = v0 * t
+    let c2 = 0.5f64 * a0 * t2
+
+    let r0 = p1 - (c0 + c1 + c2)
+    let r1 = v1 * t - (c1 + 2.0f64 * c2)
+    let r2 = a1 * t2 - 2.0f64 * c2
+
+    let c3 = 10.0f64 * r0 - 4.0f64 * r1 + 0.5f64 * r2
+    let c4 = -15.0f64 * r0 + 7.0f64 * r1 - r2
+    let c5 = 6.0f64 * r0 - 3.0f64 * r1 + 0.5f64 * r2
+
+    .Ok(PolyTraj1D {
+        order: 5u64,
+        duration: duration,
+        a0: c0,
+        a1: c1,
+        a2: c2,
+        a3: c3,
+        a4: c4,
+        a5: c5,
+        a6: 0.0f64,
+        a7: 0.0f64,
+    })
+}
+
+/// Plans an exact C3-continuous 7th-order minimum-snap polynomial matching `(p0, v0, a0, j0) -> (p1, v1, a1, j1)`.
+pub fn plan_min_snap(
+    p0: f64,
+    v0: f64,
+    a0: f64,
+    j0: f64,
+    p1: f64,
+    v1: f64,
+    a1: f64,
+    j1: f64,
+    duration: f64,
+) -> Result<PolyTraj1D, TrajError> {
+    let _ = check_finite(p0)?
+    let _ = check_finite(v0)?
+    let _ = check_finite(a0)?
+    let _ = check_finite(j0)?
+    let _ = check_finite(p1)?
+    let _ = check_finite(v1)?
+    let _ = check_finite(a1)?
+    let _ = check_finite(j1)?
+    let _ = check_finite(duration)?
+    if duration <= 0.0f64 {
+        return .Err(.InvalidDuration)
+    }
+
+    let t = duration
+    let t2 = t * t
+    let t3 = t2 * t
+
+    let c0 = p0
+    let c1 = v0 * t
+    let c2 = 0.5f64 * a0 * t2
+    let c3 = (1.0f64 / 6.0f64) * j0 * t3
+
+    let r0 = p1 - (c0 + c1 + c2 + c3)
+    let r1 = v1 * t - (c1 + 2.0f64 * c2 + 3.0f64 * c3)
+    let r2 = a1 * t2 - (2.0f64 * c2 + 6.0f64 * c3)
+    let r3 = j1 * t3 - 6.0f64 * c3
+
+    let c4 = 35.0f64 * r0 - 15.0f64 * r1 + 2.5f64 * r2 - (1.0f64 / 6.0f64) * r3
+    let c5 = -84.0f64 * r0 + 39.0f64 * r1 - 7.0f64 * r2 + 0.5f64 * r3
+    let c6 = 70.0f64 * r0 - 34.0f64 * r1 + 6.5f64 * r2 - 0.5f64 * r3
+    let c7 = -20.0f64 * r0 + 10.0f64 * r1 - 2.0f64 * r2 + (1.0f64 / 6.0f64) * r3
+
+    .Ok(PolyTraj1D {
+        order: 7u64,
+        duration: duration,
+        a0: c0,
+        a1: c1,
+        a2: c2,
+        a3: c3,
+        a4: c4,
+        a5: c5,
+        a6: c6,
+        a7: c7,
+    })
+}
+
+/// Convenience wrapper for `plan_min_snap` with zero boundary jerk (`j0 = j1 = 0`).
+pub fn plan_min_snap_c2(
+    p0: f64,
+    v0: f64,
+    a0: f64,
+    p1: f64,
+    v1: f64,
+    a1: f64,
+    duration: f64,
+) -> Result<PolyTraj1D, TrajError> {
+    plan_min_snap(p0, v0, a0, 0.0f64, p1, v1, a1, 0.0f64, duration)
+}
+
+/// Evaluates position, velocity, acceleration, jerk, and snap of `traj` at time `t` clamped to `[0, duration]`.
+pub fn sample_poly(traj: PolyTraj1D, t: f64) -> PolySample {
+    let clamped_t = if !std.f64.is_finite(t) {
+        0.0f64
+    } else {
+        std.f64.clamp(t, 0.0f64, traj.duration)
+    }
+    let inv_t = 1.0f64 / traj.duration
+    let inv_t2 = inv_t * inv_t
+    let inv_t3 = inv_t2 * inv_t
+    let inv_t4 = inv_t3 * inv_t
+    let u = clamped_t * inv_t
+
+    let pos = ((((((traj.a7 * u + traj.a6) * u + traj.a5) * u + traj.a4) * u + traj.a3) * u + traj.a2) * u + traj.a1) * u + traj.a0
+    let dq = (((((7.0f64 * traj.a7 * u + 6.0f64 * traj.a6) * u + 5.0f64 * traj.a5) * u + 4.0f64 * traj.a4) * u + 3.0f64 * traj.a3) * u + 2.0f64 * traj.a2) * u + traj.a1
+    let ddq = ((((42.0f64 * traj.a7 * u + 30.0f64 * traj.a6) * u + 20.0f64 * traj.a5) * u + 12.0f64 * traj.a4) * u + 6.0f64 * traj.a3) * u + 2.0f64 * traj.a2
+    let dddq = (((210.0f64 * traj.a7 * u + 120.0f64 * traj.a6) * u + 60.0f64 * traj.a5) * u + 24.0f64 * traj.a4) * u + 6.0f64 * traj.a3
+    let ddddq = ((840.0f64 * traj.a7 * u + 360.0f64 * traj.a6) * u + 120.0f64 * traj.a5) * u + 24.0f64 * traj.a4
+
+    PolySample {
+        t: clamped_t,
+        pos: pos,
+        vel: dq * inv_t,
+        acc: ddq * inv_t2,
+        jerk: dddq * inv_t3,
+        snap: ddddq * inv_t4,
+    }
+}
+
+/// Method alias for `sample_poly(traj, t)`.
+pub fn PolyTraj1D.sample(traj: PolyTraj1D, t: f64) -> PolySample {
+    bm_motion_traj.sample_poly(traj, t)
+}
+
+// ============================================================================
+// 3. 2D Dubins Shortest-Path Planner
+// ============================================================================
+
+/// 2D Cartesian point in meters.
+@derive(Copy)
+pub struct Point2D {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Constructs a `Point2D` at `(x, y)`.
+pub fn Point2D.new(x: f64, y: f64) -> Point2D {
+    Point2D { x: x, y: y }
+}
+
+/// 2D vehicle pose `(x, y, heading)` in meters and radians.
+@derive(Copy)
+pub struct Pose2D {
+    pub x: f64,
+    pub y: f64,
+    pub heading: f64,
+}
+
+/// Constructs a `Pose2D` at `(x, y, heading)`.
+pub fn Pose2D.new(x: f64, y: f64, heading: f64) -> Pose2D {
+    Pose2D { x: x, y: y, heading: heading }
+}
+
+/// Canonical 6 Dubins path words (4 CSC + 2 CCC).
+@derive(Copy, Eq, Show)
+pub enum DubinsWord {
+    Lsl,
+    Rsr,
+    Lsr,
+    Rsl,
+    Rlr,
+    Lrl,
+}
+
+/// Returns a stable lowercase label for `word`.
+pub fn DubinsWord.label(word: DubinsWord) -> str {
+    match word {
+        .Lsl => "lsl",
+        .Rsr => "rsr",
+        .Lsr => "lsr",
+        .Rsl => "rsl",
+        .Rlr => "rlr",
+        .Lrl => "lrl",
+    }
+}
+
+/// Complete planned 2D Dubins path with world-unit segment arc-lengths.
+pub struct DubinsPath {
+    pub start: Pose2D,
+    pub goal: Pose2D,
+    pub word: DubinsWord,
+    pub min_turn_radius: f64,
+    pub seg1_len: f64,
+    pub seg2_len: f64,
+    pub seg3_len: f64,
+    pub total_length: f64,
+}
+
+/// Sampled pose and curvature along a `DubinsPath` at arc-length `s`.
+@derive(Copy)
+pub struct DubinsSample {
+    pub s: f64,
+    pub x: f64,
+    pub y: f64,
+    pub heading: f64,
+    pub curvature: f64,
+}
+
+@derive(Copy)
+priv enum TurnKind {
+    Left,
+    Straight,
+    Right,
+}
+
+priv fn word_seg_kind(word: DubinsWord, seg_idx: u64) -> TurnKind {
+    match word {
+        .Lsl => if seg_idx == 1u64 { .Straight } else { .Left },
+        .Rsr => if seg_idx == 1u64 { .Straight } else { .Right },
+        .Lsr => {
+            if seg_idx == 0u64 {
+                .Left
+            } else if seg_idx == 1u64 {
+                .Straight
+            } else {
+                .Right
+            }
+        }
+        .Rsl => {
+            if seg_idx == 0u64 {
+                .Right
+            } else if seg_idx == 1u64 {
+                .Straight
+            } else {
+                .Left
+            }
+        }
+        .Rlr => if seg_idx == 1u64 { .Left } else { .Right },
+        .Lrl => if seg_idx == 1u64 { .Right } else { .Left },
+    }
+}
+
+@derive(Copy)
+priv struct DubinsCandidate {
+    feasible: bool,
+    word: DubinsWord,
+    t: f64,
+    p: f64,
+    q: f64,
+}
+
+priv fn eval_dubins_word(
+    word: DubinsWord,
+    d: f64,
+    alpha: f64,
+    beta: f64,
+    sa: f64,
+    sb: f64,
+    ca: f64,
+    cb: f64,
+    c_ab: f64,
+) -> DubinsCandidate {
+    match word {
+        .Lsl => {
+            let tmp0 = d + sa - sb
+            let dy = cb - ca
+            let p_sq = tmp0 * tmp0 + dy * dy
+            let p = std.f64.sqrt(p_sq)
+            let tmp1 = if p > EPS { std.f64.atan2(dy, tmp0) } else { alpha }
+            let t = mod2pi(tmp1 - alpha)
+            let q = mod2pi(beta - tmp1)
+            DubinsCandidate { feasible: true, word: .Lsl, t: t, p: p, q: q }
+        }
+        .Rsr => {
+            let tmp0 = d - sa + sb
+            let dy = ca - cb
+            let p_sq = tmp0 * tmp0 + dy * dy
+            let p = std.f64.sqrt(p_sq)
+            let tmp1 = if p > EPS { std.f64.atan2(dy, tmp0) } else { alpha }
+            let t = mod2pi(alpha - tmp1)
+            let q = mod2pi(tmp1 - beta)
+            DubinsCandidate { feasible: true, word: .Rsr, t: t, p: p, q: q }
+        }
+        .Lsr => {
+            let p_sq = -2.0f64 + d * d + 2.0f64 * c_ab + 2.0f64 * d * (sa + sb)
+            if p_sq < -EPS {
+                return DubinsCandidate { feasible: false, word: .Lsr, t: 0.0f64, p: 0.0f64, q: 0.0f64 }
+            }
+            let p = std.f64.sqrt(std.f64.max(0.0f64, p_sq))
+            let tmp2 = std.f64.atan2(0.0f64 - ca - cb, d + sa + sb) - std.f64.atan2(-2.0f64, p)
+            let t = mod2pi(tmp2 - alpha)
+            let q = mod2pi(tmp2 - beta)
+            DubinsCandidate { feasible: true, word: .Lsr, t: t, p: p, q: q }
+        }
+        .Rsl => {
+            let p_sq = d * d - 2.0f64 + 2.0f64 * c_ab - 2.0f64 * d * (sa + sb)
+            if p_sq < -EPS {
+                return DubinsCandidate { feasible: false, word: .Rsl, t: 0.0f64, p: 0.0f64, q: 0.0f64 }
+            }
+            let p = std.f64.sqrt(std.f64.max(0.0f64, p_sq))
+            let tmp2 = std.f64.atan2(ca + cb, d - sa - sb) - std.f64.atan2(2.0f64, p)
+            let t = mod2pi(alpha - tmp2)
+            let q = mod2pi(beta - tmp2)
+            DubinsCandidate { feasible: true, word: .Rsl, t: t, p: p, q: q }
+        }
+        .Rlr => {
+            let tmp = (6.0f64 - d * d + 2.0f64 * c_ab + 2.0f64 * d * (sa - sb)) / 8.0f64
+            if std.f64.abs(tmp) > 1.0f64 + EPS {
+                return DubinsCandidate { feasible: false, word: .Rlr, t: 0.0f64, p: 0.0f64, q: 0.0f64 }
+            }
+            let p = mod2pi(TWO_PI - safe_acos(tmp))
+            let phi = std.f64.atan2(ca - cb, d - sa + sb)
+            let t = mod2pi(alpha - phi + 0.5f64 * p)
+            let q = mod2pi(alpha - beta - t + p)
+            DubinsCandidate { feasible: true, word: .Rlr, t: t, p: p, q: q }
+        }
+        .Lrl => {
+            let tmp = (6.0f64 - d * d + 2.0f64 * c_ab + 2.0f64 * d * (sb - sa)) / 8.0f64
+            if std.f64.abs(tmp) > 1.0f64 + EPS {
+                return DubinsCandidate { feasible: false, word: .Lrl, t: 0.0f64, p: 0.0f64, q: 0.0f64 }
+            }
+            let p = mod2pi(TWO_PI - safe_acos(tmp))
+            let phi = std.f64.atan2(cb - ca, d + sa - sb)
+            let t = mod2pi(phi + 0.5f64 * p - alpha)
+            let q = mod2pi(beta - alpha - t + p)
+            DubinsCandidate { feasible: true, word: .Lrl, t: t, p: p, q: q }
+        }
+    }
+}
+
+priv fn validate_pose(pose: Pose2D) -> Result<Pose2D, TrajError> {
+    let _ = check_finite(pose.x)?
+    let _ = check_finite(pose.y)?
+    let _ = check_finite(pose.heading)?
+    .Ok(pose)
+}
+
+/// Plans a specific Dubins word between `start` and `goal` with turning radius `min_turn_radius`.
+pub fn plan_dubins_word(
+    start: Pose2D,
+    goal: Pose2D,
+    min_turn_radius: f64,
+    word: DubinsWord,
+) -> Result<DubinsPath, TrajError> {
+    let _ = validate_pose(start)?
+    let _ = validate_pose(goal)?
+    let _ = check_finite(min_turn_radius)?
+    if min_turn_radius <= 0.0f64 {
+        return .Err(.InvalidRadius)
+    }
+
+    let dx = goal.x - start.x
+    let dy = goal.y - start.y
+    let dist = std.f64.hypot(dx, dy)
+    let dtheta = std.f64.abs(wrap_angle_pi(goal.heading - start.heading))
+    if dist <= EPS && dtheta <= EPS {
+        return .Ok(DubinsPath {
+            start: start,
+            goal: goal,
+            word: word,
+            min_turn_radius: min_turn_radius,
+            seg1_len: 0.0f64,
+            seg2_len: 0.0f64,
+            seg3_len: 0.0f64,
+            total_length: 0.0f64,
+        })
+    }
+
+    let d = dist / min_turn_radius
+    let theta = if dist > EPS { std.f64.atan2(dy, dx) } else { 0.0f64 }
+    let alpha = mod2pi(start.heading - theta)
+    let beta = mod2pi(goal.heading - theta)
+    let sa = std.f64.sin(alpha)
+    let sb = std.f64.sin(beta)
+    let ca = std.f64.cos(alpha)
+    let cb = std.f64.cos(beta)
+    let c_ab = std.f64.cos(alpha - beta)
+
+    let cand = eval_dubins_word(word, d, alpha, beta, sa, sb, ca, cb, c_ab)
+    if !cand.feasible {
+        return .Err(.NoFeasibleDubinsPath)
+    }
+
+    let s1 = cand.t * min_turn_radius
+    let s2 = cand.p * min_turn_radius
+    let s3 = cand.q * min_turn_radius
+    .Ok(DubinsPath {
+        start: start,
+        goal: goal,
+        word: word,
+        min_turn_radius: min_turn_radius,
+        seg1_len: s1,
+        seg2_len: s2,
+        seg3_len: s3,
+        total_length: s1 + s2 + s3,
+    })
+}
+
+/// Evaluates all 6 canonical Dubins words and returns the shortest feasible path.
+pub fn plan_dubins_shortest(
+    start: Pose2D,
+    goal: Pose2D,
+    min_turn_radius: f64,
+) -> Result<DubinsPath, TrajError> {
+    let _ = validate_pose(start)?
+    let _ = validate_pose(goal)?
+    let _ = check_finite(min_turn_radius)?
+    if min_turn_radius <= 0.0f64 {
+        return .Err(.InvalidRadius)
+    }
+
+    let dx = goal.x - start.x
+    let dy = goal.y - start.y
+    let dist = std.f64.hypot(dx, dy)
+    let dtheta = std.f64.abs(wrap_angle_pi(goal.heading - start.heading))
+    if dist <= EPS && dtheta <= EPS {
+        return .Ok(DubinsPath {
+            start: start,
+            goal: goal,
+            word: .Lsl,
+            min_turn_radius: min_turn_radius,
+            seg1_len: 0.0f64,
+            seg2_len: 0.0f64,
+            seg3_len: 0.0f64,
+            total_length: 0.0f64,
+        })
+    }
+
+    let d = dist / min_turn_radius
+    let theta = if dist > EPS { std.f64.atan2(dy, dx) } else { 0.0f64 }
+    let alpha = mod2pi(start.heading - theta)
+    let beta = mod2pi(goal.heading - theta)
+    let sa = std.f64.sin(alpha)
+    let sb = std.f64.sin(beta)
+    let ca = std.f64.cos(alpha)
+    let cb = std.f64.cos(beta)
+    let c_ab = std.f64.cos(alpha - beta)
+
+    let words: Vec<DubinsWord> = [.Lsl, .Rsr, .Lsr, .Rsl, .Rlr, .Lrl]
+    let found = false
+    let best = DubinsCandidate { feasible: false, word: .Lsl, t: 0.0f64, p: 0.0f64, q: 0.0f64 }
+    let best_cost = std.f64.INFINITY
+
+    for i in 0u64..6u64 {
+        let cand = eval_dubins_word(words[i], d, alpha, beta, sa, sb, ca, cb, c_ab)
+        if cand.feasible {
+            let cost = cand.t + cand.p + cand.q
+            if std.f64.is_finite(cost) && (!found || cost < best_cost) {
+                found = true
+                best = cand
+                best_cost = cost
+            }
+        }
+    }
+
+    if !found {
+        return .Err(.NoFeasibleDubinsPath)
+    }
+
+    let s1 = best.t * min_turn_radius
+    let s2 = best.p * min_turn_radius
+    let s3 = best.q * min_turn_radius
+    .Ok(DubinsPath {
+        start: start,
+        goal: goal,
+        word: best.word,
+        min_turn_radius: min_turn_radius,
+        seg1_len: s1,
+        seg2_len: s2,
+        seg3_len: s3,
+        total_length: s1 + s2 + s3,
+    })
+}
+
+priv fn advance_dubins_seg(pose: Pose2D, kind: TurnKind, ds: f64, radius: f64) -> DubinsSample {
+    let h = pose.heading
+    match kind {
+        .Straight => {
+            DubinsSample {
+                s: ds,
+                x: pose.x + ds * std.f64.cos(h),
+                y: pose.y + ds * std.f64.sin(h),
+                heading: wrap_angle_pi(h),
+                curvature: 0.0f64,
+            }
+        }
+        .Left => {
+            let dtheta = ds / radius
+            let nh = h + dtheta
+            DubinsSample {
+                s: ds,
+                x: pose.x + radius * (std.f64.sin(nh) - std.f64.sin(h)),
+                y: pose.y - radius * (std.f64.cos(nh) - std.f64.cos(h)),
+                heading: wrap_angle_pi(nh),
+                curvature: 1.0f64 / radius,
+            }
+        }
+        .Right => {
+            let dtheta = ds / radius
+            let nh = h - dtheta
+            DubinsSample {
+                s: ds,
+                x: pose.x - radius * (std.f64.sin(nh) - std.f64.sin(h)),
+                y: pose.y + radius * (std.f64.cos(nh) - std.f64.cos(h)),
+                heading: wrap_angle_pi(nh),
+                curvature: -1.0f64 / radius,
+            }
+        }
+    }
+}
+
+/// Evaluates exact `(x, y, heading, curvature)` along `path` at arc-length `s` clamped to `[0, total_length]`.
+pub fn sample_dubins(path: DubinsPath, s: f64) -> DubinsSample {
+    let clamped_s = if !std.f64.is_finite(s) {
+        0.0f64
+    } else {
+        std.f64.clamp(s, 0.0f64, path.total_length)
+    }
+    let r = path.min_turn_radius
+    let k1 = word_seg_kind(path.word, 0u64)
+    let k2 = word_seg_kind(path.word, 1u64)
+    let k3 = word_seg_kind(path.word, 2u64)
+
+    if path.total_length <= EPS {
+        return DubinsSample {
+            s: 0.0f64,
+            x: path.start.x,
+            y: path.start.y,
+            heading: wrap_angle_pi(path.start.heading),
+            curvature: 0.0f64,
+        }
+    }
+
+    if clamped_s <= path.seg1_len && path.seg1_len > 0.0f64 {
+        let st = advance_dubins_seg(path.start, k1, clamped_s, r)
+        return DubinsSample {
+            s: clamped_s,
+            x: st.x,
+            y: st.y,
+            heading: st.heading,
+            curvature: st.curvature,
+        }
+    }
+
+    let p1_s = advance_dubins_seg(path.start, k1, path.seg1_len, r)
+    let p1 = Pose2D { x: p1_s.x, y: p1_s.y, heading: p1_s.heading }
+    let rem1 = clamped_s - path.seg1_len
+
+    if rem1 <= path.seg2_len && path.seg2_len > 0.0f64 {
+        let st = advance_dubins_seg(p1, k2, rem1, r)
+        return DubinsSample {
+            s: clamped_s,
+            x: st.x,
+            y: st.y,
+            heading: st.heading,
+            curvature: st.curvature,
+        }
+    }
+
+    let p2_s = advance_dubins_seg(p1, k2, path.seg2_len, r)
+    let p2 = Pose2D { x: p2_s.x, y: p2_s.y, heading: p2_s.heading }
+    let rem2 = std.f64.max(0.0f64, rem1 - path.seg2_len)
+
+    if path.seg3_len > 0.0f64 {
+        let st = advance_dubins_seg(p2, k3, rem2, r)
+        DubinsSample {
+            s: clamped_s,
+            x: st.x,
+            y: st.y,
+            heading: st.heading,
+            curvature: st.curvature,
+        }
+    } else if path.seg2_len > 0.0f64 {
+        DubinsSample {
+            s: clamped_s,
+            x: p2_s.x,
+            y: p2_s.y,
+            heading: p2_s.heading,
+            curvature: p2_s.curvature,
+        }
+    } else {
+        DubinsSample {
+            s: clamped_s,
+            x: p1_s.x,
+            y: p1_s.y,
+            heading: p1_s.heading,
+            curvature: p1_s.curvature,
+        }
+    }
+}
+
+/// Method alias for `sample_dubins(path, s)`.
+pub fn DubinsPath.sample(path: DubinsPath, s: f64) -> DubinsSample {
+    bm_motion_traj.sample_dubins(path, s)
+}
+
+/// Discretizes a `DubinsPath` into `num_points` (>= 2) evenly spaced poses along arc-length.
+pub fn sample_dubins_poses(path: DubinsPath, num_points: u64) -> Result<Vec<Pose2D>, TrajError> {
+    if num_points < 2u64 || num_points > MAX_WAYPOINTS {
+        return .Err(.InvalidParameter)
+    }
+    let out: Vec<Pose2D> = []
+    let denom = (num_points - 1u64).to_f64()
+    for i in 0u64..num_points {
+        let s = path.total_length * (i.to_f64() / denom)
+        let samp = sample_dubins(path, s)
+        out.push(Pose2D { x: samp.x, y: samp.y, heading: samp.heading })
+    }
+    .Ok(out)
+}
+
+// ============================================================================
+// 4. Path-Following Controllers & Closed-Loop Bicycle Tracking Simulator
+// ============================================================================
+
+/// Lateral path-following controller selection.
+@derive(Copy, Eq, Show)
+pub enum ControllerKind {
+    PurePursuit,
+    Stanley,
+}
+
+/// Returns a stable lowercase label for `kind`.
+pub fn ControllerKind.label(kind: ControllerKind) -> str {
+    match kind {
+        .PurePursuit => "pure_pursuit",
+        .Stanley => "stanley",
+    }
+}
+
+/// Configuration for closed-loop bicycle-model path-tracking simulation.
+pub struct TrackingConfig {
+    pub controller: ControllerKind,
+    pub speed: f64,
+    pub wheelbase: f64,
+    pub lookahead: f64,
+    pub k_gain: f64,
+    pub max_steer: f64,
+    pub dt: f64,
+    pub max_steps: u64,
+    pub goal_tolerance: f64,
+}
+
+/// Constructs a `TrackingConfig` with default bicycle parameters for `controller`.
+pub fn TrackingConfig.default_for(controller: ControllerKind) -> TrackingConfig {
+    TrackingConfig {
+        controller: controller,
+        speed: 4.0f64,
+        wheelbase: 2.5f64,
+        lookahead: 3.0f64,
+        k_gain: 2.5f64,
+        max_steer: 0.75f64,
+        dt: 0.02f64,
+        max_steps: 4000u64,
+        goal_tolerance: 0.35f64,
+    }
+}
+
+/// Closed-loop tracking metrics and simulated vehicle trajectory.
+pub struct TrackingResult {
+    pub controller: ControllerKind,
+    pub steps: u64,
+    pub reached_goal: bool,
+    pub initial_cte: f64,
+    pub final_cte: f64,
+    pub max_cte: f64,
+    pub rms_cte: f64,
+    pub final_pose: Pose2D,
+    pub trajectory: Vec<Pose2D>,
+}
+
+priv fn seg_circle_intersection(a: Point2D, b: Point2D, center: Point2D, radius: f64) -> Option<Point2D> {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let fx = a.x - center.x
+    let fy = a.y - center.y
+    let qa = dx * dx + dy * dy
+    if qa <= EPS {
+        return .None
+    }
+    let qb = 2.0f64 * (fx * dx + fy * dy)
+    let qc = fx * fx + fy * fy - radius * radius
+    let disc = qb * qb - 4.0f64 * qa * qc
+    if disc < 0.0f64 {
+        return .None
+    }
+    let sqrt_disc = std.f64.sqrt(disc)
+    let t1 = (0.0f64 - qb + sqrt_disc) / (2.0f64 * qa)
+    if t1 >= 0.0f64 && t1 <= 1.0f64 {
+        return .Some(Point2D { x: a.x + t1 * dx, y: a.y + t1 * dy })
+    }
+    let t0 = (0.0f64 - qb - sqrt_disc) / (2.0f64 * qa)
+    if t0 >= 0.0f64 && t0 <= 1.0f64 {
+        return .Some(Point2D { x: a.x + t0 * dx, y: a.y + t0 * dy })
+    }
+    .None
+}
+
+priv fn find_pure_pursuit_target(
+    pose: Pose2D,
+    waypoints: Vec<Point2D>,
+    start_idx: u64,
+    lookahead: f64,
+) -> Point2D {
+    let n = waypoints.len()
+    let center = Point2D { x: pose.x, y: pose.y }
+
+    // First prefer exact lookahead-circle intersection forward along the polyline.
+    if n >= 2u64 {
+        for i in start_idx..(n - 1u64) {
+            match seg_circle_intersection(waypoints[i], waypoints[i + 1u64], center, lookahead) {
+                .Some(pt) => return pt,
+                .None => {}
+            }
+        }
+    }
+
+    // If vehicle is farther than `lookahead` from the path, advance `lookahead` arc-length along path from `start_idx`.
+    let accum = 0.0f64
+    let idx = start_idx
+    while idx + 1u64 < n {
+        let p0 = waypoints[idx]
+        let p1 = waypoints[idx + 1u64]
+        let seg = std.f64.hypot(p1.x - p0.x, p1.y - p0.y)
+        if accum + seg >= lookahead && seg > EPS {
+            let frac = (lookahead - accum) / seg
+            return Point2D {
+                x: p0.x + frac * (p1.x - p0.x),
+                y: p0.y + frac * (p1.y - p0.y),
+            }
+        }
+        accum += seg
+        idx += 1u64
+    }
+    waypoints[n - 1u64]
+}
+
+priv fn steer_pure_pursuit_from_index(
+    pose: Pose2D,
+    waypoints: Vec<Point2D>,
+    nearest_idx: u64,
+    lookahead: f64,
+    wheelbase: f64,
+) -> f64 {
+    let target = find_pure_pursuit_target(pose, waypoints, nearest_idx, lookahead)
+    let dx = target.x - pose.x
+    let dy = target.y - pose.y
+    let ch = std.f64.cos(pose.heading)
+    let sh = std.f64.sin(pose.heading)
+    let local_x = dx * ch + dy * sh
+    let local_y = 0.0f64 - dx * sh + dy * ch
+    let ld_sq = local_x * local_x + local_y * local_y
+    if ld_sq <= EPS {
+        return 0.0f64
+    }
+    let curvature = (2.0f64 * local_y) / ld_sq
+    std.f64.atan2(wheelbase * curvature, 1.0f64)
+}
+
+/// Computes the Pure-Pursuit steering angle (radians) from `pose` tracking `waypoints`.
+pub fn pure_pursuit_steer(
+    pose: Pose2D,
+    waypoints: Vec<Point2D>,
+    lookahead: f64,
+    wheelbase: f64,
+) -> Result<f64, TrajError> {
+    let _ = validate_pose(pose)?
+    let _ = check_finite(lookahead)?
+    let _ = check_finite(wheelbase)?
+    if lookahead <= 0.0f64 || wheelbase <= 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    if waypoints.len() == 0u64 {
+        return .Err(.EmptyWaypoints)
+    }
+    if waypoints.len() > MAX_WAYPOINTS {
+        return .Err(.TooManyWaypoints)
+    }
+
+    let nearest_idx = 0u64
+    let best_d2 = std.f64.INFINITY
+    for i in 0u64..waypoints.len() {
+        let wp = waypoints[i]
+        let _ = check_finite(wp.x)?
+        let _ = check_finite(wp.y)?
+        let dx = wp.x - pose.x
+        let dy = wp.y - pose.y
+        let d2 = dx * dx + dy * dy
+        if d2 < best_d2 {
+            best_d2 = d2
+            nearest_idx = i
+        }
+    }
+
+    .Ok(steer_pure_pursuit_from_index(pose, waypoints, nearest_idx, lookahead, wheelbase))
+}
+
+/// Computes the Stanley steering angle (radians) given vehicle `pose`, nearest path point `path_pt`,
+/// path tangent `path_heading`, forward `speed`, and cross-track gain `k_gain`.
+pub fn stanley_steer(
+    pose: Pose2D,
+    path_pt: Point2D,
+    path_heading: f64,
+    speed: f64,
+    k_gain: f64,
+) -> Result<f64, TrajError> {
+    let _ = validate_pose(pose)?
+    let _ = check_finite(path_pt.x)?
+    let _ = check_finite(path_pt.y)?
+    let _ = check_finite(path_heading)?
+    let _ = check_finite(speed)?
+    let _ = check_finite(k_gain)?
+    if speed <= 0.0f64 || k_gain < 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+
+    let heading_err = wrap_angle_pi(path_heading - pose.heading)
+    let dx = pose.x - path_pt.x
+    let dy = pose.y - path_pt.y
+    // Signed cross-track error: negative when vehicle lies left of tangent so steering pulls right.
+    let cte = dx * std.f64.sin(path_heading) - dy * std.f64.cos(path_heading)
+    let cross_term = std.f64.atan2(k_gain * cte, speed)
+    .Ok(wrap_angle_pi(heading_err + cross_term))
+}
+
+priv fn nearest_pose_index_windowed(
+    x: f64,
+    y: f64,
+    poses: Vec<Pose2D>,
+    hint_idx: u64,
+    window: u64,
+) -> u64 {
+    let n = poses.len()
+    let lo = if hint_idx > 12u64 { hint_idx - 12u64 } else { 0u64 }
+    let hi = if hint_idx + window < n { hint_idx + window } else { n }
+    let best_idx = hint_idx
+    let best_d2 = std.f64.INFINITY
+    for i in lo..hi {
+        let p = poses[i]
+        let dx = p.x - x
+        let dy = p.y - y
+        let d2 = dx * dx + dy * dy
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_idx = i
+        }
+    }
+    best_idx
+}
+
+priv fn lateral_distance(pose: Pose2D, ref_pose: Pose2D) -> f64 {
+    let dx = pose.x - ref_pose.x
+    let dy = pose.y - ref_pose.y
+    std.f64.hypot(dx, dy)
+}
+
+priv fn bicycle_rk2_step(pose: Pose2D, speed: f64, wheelbase: f64, steer: f64, dt: f64) -> Pose2D {
+    let tan_delta = std.f64.sin(steer) / std.f64.cos(steer)
+    let h_dot = (speed / wheelbase) * tan_delta
+    let mid_h = pose.heading + 0.5f64 * h_dot * dt
+    Pose2D {
+        x: pose.x + speed * std.f64.cos(mid_h) * dt,
+        y: pose.y + speed * std.f64.sin(mid_h) * dt,
+        heading: wrap_angle_pi(pose.heading + h_dot * dt),
+    }
+}
+
+/// Simulates a kinematic bicycle vehicle tracking `path` under Pure Pursuit or Stanley control.
+pub fn simulate_path_tracking(
+    initial_pose: Pose2D,
+    path: DubinsPath,
+    cfg: TrackingConfig,
+) -> Result<TrackingResult, TrajError> {
+    let _ = validate_pose(initial_pose)?
+    let _ = check_finite(cfg.speed)?
+    let _ = check_finite(cfg.wheelbase)?
+    let _ = check_finite(cfg.lookahead)?
+    let _ = check_finite(cfg.k_gain)?
+    let _ = check_finite(cfg.max_steer)?
+    let _ = check_finite(cfg.dt)?
+    let _ = check_finite(cfg.goal_tolerance)?
+
+    if cfg.speed <= 0.0f64
+        || cfg.wheelbase <= 0.0f64
+        || cfg.lookahead <= 0.0f64
+        || cfg.k_gain < 0.0f64
+        || cfg.max_steer <= 0.0f64
+        || cfg.max_steer >= HALF_PI - 0.01f64
+        || cfg.dt <= 0.0f64
+        || cfg.goal_tolerance <= 0.0f64
+    {
+        return .Err(.InvalidParameter)
+    }
+    if cfg.max_steps == 0u64 || cfg.max_steps > MAX_SIM_STEPS {
+        return .Err(.TooManySteps)
+    }
+
+    let raw_pts = std.f64.ceil(path.total_length / 0.1f64).to_u64() + 1u64
+    let num_pts = if raw_pts < 64u64 {
+        64u64
+    } else if raw_pts > 4096u64 {
+        4096u64
+    } else {
+        raw_pts
+    }
+    let ref_poses = sample_dubins_poses(path, num_pts)?
+    let ref_pts: Vec<Point2D> = []
+    for i in 0u64..ref_poses.len() {
+        ref_pts.push(Point2D { x: ref_poses[i].x, y: ref_poses[i].y })
+    }
+
+    let pose = Pose2D {
+        x: initial_pose.x,
+        y: initial_pose.y,
+        heading: wrap_angle_pi(initial_pose.heading),
+    }
+    let progress_idx = nearest_pose_index_windowed(pose.x, pose.y, ref_poses, 0u64, num_pts)
+    let init_cte = lateral_distance(pose, ref_poses[progress_idx])
+    let max_cte = init_cte
+    let sum_sq_cte = init_cte * init_cte
+    let sample_count = 1u64
+    let final_cte = init_cte
+    let reached = false
+    let steps_taken = 0u64
+    let traj: Vec<Pose2D> = [pose]
+
+    let goal_pt = ref_poses[num_pts - 1u64]
+    let search_window = num_pts / 4u64 + 64u64
+
+    for step in 0u64..cfg.max_steps {
+        let dist_to_goal = std.f64.hypot(goal_pt.x - pose.x, goal_pt.y - pose.y)
+        if dist_to_goal <= cfg.goal_tolerance && progress_idx + 16u64 >= num_pts {
+            reached = true
+            break
+        }
+
+        let raw_steer = match cfg.controller {
+            .PurePursuit => {
+                steer_pure_pursuit_from_index(pose, ref_pts, progress_idx, cfg.lookahead, cfg.wheelbase)
+            }
+            .Stanley => {
+                let fx = pose.x + cfg.wheelbase * std.f64.cos(pose.heading)
+                let fy = pose.y + cfg.wheelbase * std.f64.sin(pose.heading)
+                let front_idx = nearest_pose_index_windowed(fx, fy, ref_poses, progress_idx, search_window)
+                let ref_front = ref_poses[front_idx]
+                let front_pose = Pose2D { x: fx, y: fy, heading: pose.heading }
+                let front_pt = Point2D { x: ref_front.x, y: ref_front.y }
+                stanley_steer(front_pose, front_pt, ref_front.heading, cfg.speed, cfg.k_gain)?
+            }
+        }
+
+        let steer = std.f64.clamp(raw_steer, 0.0f64 - cfg.max_steer, cfg.max_steer)
+        pose = bicycle_rk2_step(pose, cfg.speed, cfg.wheelbase, steer, cfg.dt)
+        steps_taken = step + 1u64
+        traj.push(pose)
+
+        let next_idx = nearest_pose_index_windowed(pose.x, pose.y, ref_poses, progress_idx, search_window)
+        if next_idx > progress_idx {
+            progress_idx = next_idx
+        }
+
+        let cte = lateral_distance(pose, ref_poses[progress_idx])
+        if cte > max_cte {
+            max_cte = cte
+        }
+        sum_sq_cte += cte * cte
+        sample_count += 1u64
+        final_cte = cte
+
+        let post_goal_dist = std.f64.hypot(goal_pt.x - pose.x, goal_pt.y - pose.y)
+        if post_goal_dist <= cfg.goal_tolerance && progress_idx + 16u64 >= num_pts {
+            reached = true
+            break
+        }
+    }
+
+    let rms_cte = std.f64.sqrt(sum_sq_cte / sample_count.to_f64())
+    .Ok(TrackingResult {
+        controller: cfg.controller,
+        steps: steps_taken,
+        reached_goal: reached,
+        initial_cte: init_cte,
+        final_cte: final_cte,
+        max_cte: max_cte,
+        rms_cte: rms_cte,
+        final_pose: pose,
+        trajectory: traj,
+    })
+}
+
+// ============================================================================
+// 5. Canonical JSON Audit Snapshot
+// ============================================================================
+
+/// Combined motion-planning snapshot bundling S-curve, Dubins path, and tracking results.
+pub struct MotionSnapshot {
+    pub scurve: SCurveProfile,
+    pub dubins: DubinsPath,
+    pub tracking: TrackingResult,
+}
+
+priv fn bytes_to_str_safe(out: std.bytes.Bytes) -> str {
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let last_nonzero = 0u64
+    let tmp = frac
+    for idx in 0u64..places {
+        if (tmp % 10u64) != 0u64 {
+            last_nonzero = places - idx
+            break
+        }
+        tmp /= 10u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = (rem / div) % 10u64
+        out.push_byte(B_ZERO + d.to_u8())
+        rem %= div
+        div /= 10u64
+    }
+}
+
+priv fn push_f64_fmt(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax < 1.0e-9f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    let capped = std.f64.min(ax, 1.0e12f64)
+    let scaled = std.f64.round(capped * 1.0e6f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    push_fixed_digits(mut out, frac, 6u64)
+}
+
+/// Serializes S-curve peaks/duration, Dubins optimal word/length, and tracking RMS CTE into canonical JSON.
+pub fn snapshot_json(
+    scurve: SCurveProfile,
+    dubins: DubinsPath,
+    tracking: TrackingResult,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"scurve\":{\"dist\":")
+    push_f64_fmt(mut out, scurve.dist)
+    out.push_str(",\"total_time\":")
+    push_f64_fmt(mut out, scurve.total_time)
+    out.push_str(",\"peak_vel\":")
+    push_f64_fmt(mut out, scurve.peak_vel)
+    out.push_str(",\"peak_acc\":")
+    push_f64_fmt(mut out, scurve.peak_acc)
+    out.push_str(",\"peak_jerk\":")
+    push_f64_fmt(mut out, scurve.peak_jerk)
+    out.push_str("},\"dubins\":{\"word\":\"")
+    out.push_str(dubins.word.label())
+    out.push_str("\",\"min_turn_radius\":")
+    push_f64_fmt(mut out, dubins.min_turn_radius)
+    out.push_str(",\"total_length\":")
+    push_f64_fmt(mut out, dubins.total_length)
+    out.push_str(",\"seg1_len\":")
+    push_f64_fmt(mut out, dubins.seg1_len)
+    out.push_str(",\"seg2_len\":")
+    push_f64_fmt(mut out, dubins.seg2_len)
+    out.push_str(",\"seg3_len\":")
+    push_f64_fmt(mut out, dubins.seg3_len)
+    out.push_str("},\"tracking\":{\"controller\":\"")
+    out.push_str(tracking.controller.label())
+    out.push_str("\",\"steps\":")
+    out.push_u64(tracking.steps)
+    out.push_str(",\"reached_goal\":")
+    out.push_str(if tracking.reached_goal { "true" } else { "false" })
+    out.push_str(",\"initial_cte\":")
+    push_f64_fmt(mut out, tracking.initial_cte)
+    out.push_str(",\"final_cte\":")
+    push_f64_fmt(mut out, tracking.final_cte)
+    out.push_str(",\"max_cte\":")
+    push_f64_fmt(mut out, tracking.max_cte)
+    out.push_str(",\"rms_cte\":")
+    push_f64_fmt(mut out, tracking.rms_cte)
+    out.push_str("}}")
+    bytes_to_str_safe(out)
+}
+
+/// Method alias for `snapshot_json(snap.scurve, snap.dubins, snap.tracking)`.
+pub fn MotionSnapshot.snapshot_json(snap: MotionSnapshot) -> str {
+    bm_motion_traj.snapshot_json(snap.scurve, snap.dubins, snap.tracking)
+}

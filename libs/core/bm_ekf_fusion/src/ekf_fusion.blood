@@ -1,0 +1,1400 @@
+// SPDX-License-Identifier: MIT
+namespace bm_ekf_fusion
+
+/// Mathematical constant pi in IEEE-754 f64.
+pub const PI_F64: f64 = 3.14159265358979323846f64
+/// Mathematical constant 2 * pi in IEEE-754 f64.
+pub const TAU_F64: f64 = 6.28318530717958647692f64
+/// Mathematical constant pi / 2 in IEEE-754 f64.
+pub const HALF_PI_F64: f64 = 1.57079632679489661923f64
+/// Degrees to radians conversion factor (`pi / 180`).
+pub const DEG_TO_RAD: f64 = 0.01745329251994329577f64
+/// Radians to degrees conversion factor (`180 / pi`).
+pub const RAD_TO_DEG: f64 = 57.2957795130823208768f64
+/// Standard gravitational acceleration (m/s^2).
+pub const GRAVITY_MPS2: f64 = 9.80665f64
+/// State dimension of the 9-state INS/GNSS Extended Kalman Filter.
+pub const STATE_DIM: u64 = 9u64
+/// Element count of a fixed 9x9 row-major matrix.
+pub const MAT9_LEN: u64 = 81u64
+/// Minimum vector/quaternion norm below which normalization rejects as zero.
+pub const NORM_EPS: f64 = 1.0e-12f64
+/// Default 3-DoF chi-squared Mahalanobis gate threshold (99.9% confidence).
+pub const DEFAULT_MAHALANOBIS_GATE_3DOF: f64 = 16.266f64
+
+priv const DET_EPS: f64 = 1.0e-18f64
+priv const SLERP_DOT_LINEAR: f64 = 0.999999f64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_LOWER_E: u8 = 101u8
+
+/// Validation and numerical errors returned by `bm_ekf_fusion`.
+@derive(Copy, Eq, Show)
+pub enum EkfError {
+    NonFinite,
+    ZeroNorm,
+    InvalidDt,
+    InvalidVariance,
+    InvalidGain,
+    InvalidThreshold,
+    IndexOutOfBounds,
+    SingularInnovation,
+    InvalidDimensions,
+}
+
+/// Returns a stable lowercase identifier for `err`.
+pub fn EkfError.as_str(err: EkfError) -> str {
+    match err {
+        .NonFinite => "non_finite",
+        .ZeroNorm => "zero_norm",
+        .InvalidDt => "invalid_dt",
+        .InvalidVariance => "invalid_variance",
+        .InvalidGain => "invalid_gain",
+        .InvalidThreshold => "invalid_threshold",
+        .IndexOutOfBounds => "index_out_of_bounds",
+        .SingularInnovation => "singular_innovation",
+        .InvalidDimensions => "invalid_dimensions",
+    }
+}
+
+priv fn check_finite(v: f64) -> Result<f64, EkfError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFinite)
+    }
+    .Ok(v)
+}
+
+priv fn check_positive_finite(v: f64, err: EkfError) -> Result<f64, EkfError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFinite)
+    }
+    if v <= 0.0f64 {
+        return .Err(err)
+    }
+    .Ok(v)
+}
+
+priv fn check_nonneg_finite(v: f64, err: EkfError) -> Result<f64, EkfError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFinite)
+    }
+    if v < 0.0f64 {
+        return .Err(err)
+    }
+    .Ok(v)
+}
+
+priv fn safe_asin(x: f64) -> f64 {
+    let clamped = std.f64.clamp(x, -1.0f64, 1.0f64)
+    let c = std.f64.sqrt(std.f64.clamp(1.0f64 - clamped * clamped, 0.0f64, 1.0f64))
+    std.f64.atan2(clamped, c)
+}
+
+priv fn safe_acos(x: f64) -> f64 {
+    let clamped = std.f64.clamp(x, -1.0f64, 1.0f64)
+    let s = std.f64.sqrt(std.f64.clamp(1.0f64 - clamped * clamped, 0.0f64, 1.0f64))
+    std.f64.atan2(s, clamped)
+}
+
+priv fn zeros_f64_vec(n: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for _i in 0u64..n {
+        out.push(0.0f64)
+    }
+    out
+}
+
+priv fn clone_f64_vec(src: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(B_MINUS)
+        out.push_u64((0i64 - v).to_u64())
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let last_nonzero = 0u64
+    let tmp = frac
+    for idx in 0u64..places {
+        if (tmp % 10u64) != 0u64 {
+            last_nonzero = places - idx
+            break
+        }
+        tmp /= 10u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+}
+
+priv fn push_f64_fmt(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax < 1.0e-12f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    if ax >= 1.0e9f64 || ax < 1.0e-6f64 {
+        let exp = 0i64
+        let mant = ax
+        while mant >= 10.0f64 && exp < 310i64 {
+            mant /= 10.0f64
+            exp += 1i64
+        }
+        while mant < 1.0f64 && exp > -325i64 {
+            mant *= 10.0f64
+            exp -= 1i64
+        }
+        let scaled = std.f64.round(mant * 1.0e6f64).to_u64()
+        let whole = scaled / 1000000u64
+        let frac = scaled % 1000000u64
+        if whole >= 10u64 {
+            whole = 1u64
+            frac = 0u64
+            exp += 1i64
+        }
+        out.push_u64(whole)
+        push_fixed_digits(mut out, frac, 6u64)
+        out.push_byte(B_LOWER_E)
+        push_i64_dec(mut out, exp)
+        return
+    }
+    let scaled = std.f64.round(ax * 1.0e6f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    push_fixed_digits(mut out, frac, 6u64)
+}
+
+priv fn bytes_to_str_safe(out: std.bytes.Bytes) -> str {
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+// ===========================================================================
+// 1. 3D Vector, Euler Angles, and Unit Quaternion Attitude Math
+// ===========================================================================
+
+/// 3D Cartesian vector in IEEE-754 `f64`.
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// Constructs a validated finite `Vec3`.
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Result<Vec3, EkfError> {
+    let _ = check_finite(x)?
+    let _ = check_finite(y)?
+    let _ = check_finite(z)?
+    .Ok(Vec3 { x: x, y: y, z: z })
+}
+
+/// Returns the zero vector `(0, 0, 0)`.
+pub fn Vec3.zero() -> Vec3 {
+    Vec3 { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+}
+
+priv fn validate_vec3(v: Vec3) -> Result<Vec3, EkfError> {
+    Vec3.new(v.x, v.y, v.z)
+}
+
+/// Adds two vectors component-wise.
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Result<Vec3, EkfError> {
+    let _ = validate_vec3(a)?
+    let _ = validate_vec3(b)?
+    Vec3.new(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+/// Subtracts `b` from `a` component-wise.
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Result<Vec3, EkfError> {
+    let _ = validate_vec3(a)?
+    let _ = validate_vec3(b)?
+    Vec3.new(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+/// Scales `v` by scalar `s`.
+pub fn Vec3.scale(v: Vec3, s: f64) -> Result<Vec3, EkfError> {
+    let _ = validate_vec3(v)?
+    let _ = check_finite(s)?
+    Vec3.new(v.x * s, v.y * s, v.z * s)
+}
+
+/// Returns the dot product of `a` and `b`.
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> Result<f64, EkfError> {
+    let _ = validate_vec3(a)?
+    let _ = validate_vec3(b)?
+    check_finite(a.x * b.x + a.y * b.y + a.z * b.z)
+}
+
+/// Returns the cross product `a x b`.
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Result<Vec3, EkfError> {
+    let _ = validate_vec3(a)?
+    let _ = validate_vec3(b)?
+    Vec3.new(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    )
+}
+
+/// Returns the squared Euclidean norm of `v`.
+pub fn Vec3.norm_sq(v: Vec3) -> Result<f64, EkfError> {
+    Vec3.dot(v, v)
+}
+
+/// Returns the Euclidean norm of `v`.
+pub fn Vec3.norm(v: Vec3) -> Result<f64, EkfError> {
+    let n2 = Vec3.norm_sq(v)?
+    check_finite(std.f64.sqrt(n2))
+}
+
+/// Normalizes `v` to unit length; rejects zero-norm and non-finite vectors.
+pub fn Vec3.normalize(v: Vec3) -> Result<Vec3, EkfError> {
+    let n = Vec3.norm(v)?
+    if n <= NORM_EPS {
+        return .Err(.ZeroNorm)
+    }
+    Vec3.new(v.x / n, v.y / n, v.z / n)
+}
+
+/// Returns the Euclidean distance between `a` and `b`.
+pub fn Vec3.distance(a: Vec3, b: Vec3) -> Result<f64, EkfError> {
+    let d = Vec3.sub(a, b)?
+    Vec3.norm(d)
+}
+
+priv fn push_vec3_json(mut out: std.bytes.Bytes, v: Vec3) {
+    out.push_str("[")
+    push_f64_fmt(mut out, v.x)
+    out.push_str(",")
+    push_f64_fmt(mut out, v.y)
+    out.push_str(",")
+    push_f64_fmt(mut out, v.z)
+    out.push_str("]")
+}
+
+/// Serializes `v` as a canonical JSON 3-element array.
+pub fn Vec3.snapshot_json(v: Vec3) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    push_vec3_json(mut out, v)
+    bytes_to_str_safe(out)
+}
+
+/// Intrinsic ZYX aerospace Euler angles `(roll, pitch, yaw)` in radians.
+@derive(Copy)
+pub struct EulerAngles {
+    pub roll: f64,
+    pub pitch: f64,
+    pub yaw: f64,
+}
+
+/// Constructs validated finite `EulerAngles` in radians.
+pub fn EulerAngles.new(roll: f64, pitch: f64, yaw: f64) -> Result<EulerAngles, EkfError> {
+    let _ = check_finite(roll)?
+    let _ = check_finite(pitch)?
+    let _ = check_finite(yaw)?
+    .Ok(EulerAngles { roll: roll, pitch: pitch, yaw: yaw })
+}
+
+/// Returns zero Euler angles `(0, 0, 0)`.
+pub fn EulerAngles.zero() -> EulerAngles {
+    EulerAngles { roll: 0.0f64, pitch: 0.0f64, yaw: 0.0f64 }
+}
+
+priv fn push_euler_json(mut out: std.bytes.Bytes, e: EulerAngles) {
+    out.push_str("{\"roll\":")
+    push_f64_fmt(mut out, e.roll)
+    out.push_str(",\"pitch\":")
+    push_f64_fmt(mut out, e.pitch)
+    out.push_str(",\"yaw\":")
+    push_f64_fmt(mut out, e.yaw)
+    out.push_str("}")
+}
+
+/// Serializes `e` as a canonical JSON object.
+pub fn EulerAngles.snapshot_json(e: EulerAngles) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    push_euler_json(mut out, e)
+    bytes_to_str_safe(out)
+}
+
+/// Unit quaternion `(w, x, y, z)` representing body-to-world SO(3) attitude.
+@derive(Copy)
+pub struct Quat {
+    pub w: f64,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// Returns the identity quaternion `(1, 0, 0, 0)`.
+pub fn Quat.identity() -> Quat {
+    Quat { w: 1.0f64, x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+}
+
+/// Constructs a validated finite quaternion (not automatically normalized).
+pub fn Quat.new(w: f64, x: f64, y: f64, z: f64) -> Result<Quat, EkfError> {
+    let _ = check_finite(w)?
+    let _ = check_finite(x)?
+    let _ = check_finite(y)?
+    let _ = check_finite(z)?
+    .Ok(Quat { w: w, x: x, y: y, z: z })
+}
+
+/// Returns the squared Euclidean norm of `q`.
+pub fn Quat.norm_sq(q: Quat) -> Result<f64, EkfError> {
+    let _ = Quat.new(q.w, q.x, q.y, q.z)?
+    check_finite(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z)
+}
+
+/// Returns the Euclidean norm of `q`.
+pub fn Quat.norm(q: Quat) -> Result<f64, EkfError> {
+    let n2 = Quat.norm_sq(q)?
+    check_finite(std.f64.sqrt(n2))
+}
+
+/// Normalizes `q` to unit length; rejects zero-norm and non-finite quaternions.
+pub fn Quat.normalize(q: Quat) -> Result<Quat, EkfError> {
+    let n = Quat.norm(q)?
+    if n <= NORM_EPS {
+        return .Err(.ZeroNorm)
+    }
+    Quat.new(q.w / n, q.x / n, q.y / n, q.z / n)
+}
+
+/// Returns the conjugate `(w, -x, -y, -z)` of `q`.
+pub fn Quat.conj(q: Quat) -> Result<Quat, EkfError> {
+    let _ = Quat.new(q.w, q.x, q.y, q.z)?
+    .Ok(Quat { w: q.w, x: 0.0f64 - q.x, y: 0.0f64 - q.y, z: 0.0f64 - q.z })
+}
+
+/// Returns the 4D dot product of `a` and `b`.
+pub fn Quat.dot(a: Quat, b: Quat) -> Result<f64, EkfError> {
+    let _ = Quat.new(a.w, a.x, a.y, a.z)?
+    let _ = Quat.new(b.w, b.x, b.y, b.z)?
+    check_finite(a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z)
+}
+
+/// Returns the unit-normalized Hamilton product `a * b`.
+pub fn Quat.mul(a: Quat, b: Quat) -> Result<Quat, EkfError> {
+    let ua = Quat.normalize(a)?
+    let ub = Quat.normalize(b)?
+    let prod = Quat.new(
+        ua.w * ub.w - ua.x * ub.x - ua.y * ub.y - ua.z * ub.z,
+        ua.w * ub.x + ua.x * ub.w + ua.y * ub.z - ua.z * ub.y,
+        ua.w * ub.y - ua.x * ub.z + ua.y * ub.w + ua.z * ub.x,
+        ua.w * ub.z + ua.x * ub.y - ua.y * ub.x + ua.z * ub.w,
+    )?
+    Quat.normalize(prod)
+}
+
+/// Rotates 3D vector `v` from body frame to world frame (`q * (0, v) * conj(q)`).
+pub fn Quat.rotate_vec(q: Quat, v: Vec3) -> Result<Vec3, EkfError> {
+    let u = Quat.normalize(q)?
+    let _ = validate_vec3(v)?
+    let qv = Vec3 { x: u.x, y: u.y, z: u.z }
+    let t = Vec3.scale(Vec3.cross(qv, v)?, 2.0f64)?
+    let r1 = Vec3.add(v, Vec3.scale(t, u.w)?)?
+    Vec3.add(r1, Vec3.cross(qv, t)?)
+}
+
+/// Rotates 3D vector `v` from world frame to body frame (`conj(q) * (0, v) * q`).
+pub fn Quat.rotate_vec_inv(q: Quat, v: Vec3) -> Result<Vec3, EkfError> {
+    let u = Quat.normalize(q)?
+    let c = Quat.conj(u)?
+    Quat.rotate_vec(c, v)
+}
+
+/// Builds a unit quaternion from intrinsic ZYX `EulerAngles` (`roll`, `pitch`, `yaw`).
+pub fn Quat.from_euler(e: EulerAngles) -> Result<Quat, EkfError> {
+    let _ = EulerAngles.new(e.roll, e.pitch, e.yaw)?
+    let hr = 0.5f64 * e.roll
+    let hp = 0.5f64 * e.pitch
+    let hy = 0.5f64 * e.yaw
+    let cr = std.f64.cos(hr)
+    let sr = std.f64.sin(hr)
+    let cp = std.f64.cos(hp)
+    let sp = std.f64.sin(hp)
+    let cy = std.f64.cos(hy)
+    let sy = std.f64.sin(hy)
+    let q = Quat {
+        w: cr * cp * cy + sr * sp * sy,
+        x: sr * cp * cy - cr * sp * sy,
+        y: cr * sp * cy + sr * cp * sy,
+        z: cr * cp * sy - sr * sp * cy,
+    }
+    Quat.normalize(q)
+}
+
+/// Converts unit-normalized quaternion `q` to intrinsic ZYX `EulerAngles` in radians.
+pub fn Quat.to_euler(q: Quat) -> Result<EulerAngles, EkfError> {
+    let u = Quat.normalize(q)?
+    let sinr_cosp = 2.0f64 * (u.w * u.x + u.y * u.z)
+    let cosr_cosp = 1.0f64 - 2.0f64 * (u.x * u.x + u.y * u.y)
+    let roll = std.f64.atan2(sinr_cosp, cosr_cosp)
+
+    let sinp = 2.0f64 * (u.w * u.y - u.z * u.x)
+    let pitch = safe_asin(sinp)
+
+    let siny_cosp = 2.0f64 * (u.w * u.z + u.x * u.y)
+    let cosy_cosp = 1.0f64 - 2.0f64 * (u.y * u.y + u.z * u.z)
+    let yaw = std.f64.atan2(siny_cosp, cosy_cosp)
+    EulerAngles.new(roll, pitch, yaw)
+}
+
+/// Shortest-path spherical linear interpolation between `a` and `b` at parameter `t`.
+pub fn Quat.slerp(a: Quat, b: Quat, t: f64) -> Result<Quat, EkfError> {
+    let _ = check_finite(t)?
+    let qa = Quat.normalize(a)?
+    let qb_raw = Quat.normalize(b)?
+    let raw_dot = Quat.dot(qa, qb_raw)?
+    let qb = if raw_dot < 0.0f64 {
+        Quat {
+            w: 0.0f64 - qb_raw.w,
+            x: 0.0f64 - qb_raw.x,
+            y: 0.0f64 - qb_raw.y,
+            z: 0.0f64 - qb_raw.z,
+        }
+    } else {
+        qb_raw
+    }
+    let d = std.f64.clamp(std.f64.abs(raw_dot), 0.0f64, 1.0f64)
+    if d > SLERP_DOT_LINEAR {
+        let s0 = 1.0f64 - t
+        let q = Quat {
+            w: s0 * qa.w + t * qb.w,
+            x: s0 * qa.x + t * qb.x,
+            y: s0 * qa.y + t * qb.y,
+            z: s0 * qa.z + t * qb.z,
+        }
+        return Quat.normalize(q)
+    }
+    let theta = safe_acos(d)
+    let sin_theta = std.f64.sin(theta)
+    let s0 = std.f64.sin((1.0f64 - t) * theta) / sin_theta
+    let s1 = std.f64.sin(t * theta) / sin_theta
+    let q = Quat {
+        w: s0 * qa.w + s1 * qb.w,
+        x: s0 * qa.x + s1 * qb.x,
+        y: s0 * qa.y + s1 * qb.y,
+        z: s0 * qa.z + s1 * qb.z,
+    }
+    Quat.normalize(q)
+}
+
+/// Returns the shortest geodesic angular separation in radians `[0, pi]` between `a` and `b`.
+pub fn Quat.angular_error_rad(a: Quat, b: Quat) -> Result<f64, EkfError> {
+    let qa = Quat.normalize(a)?
+    let qb = Quat.normalize(b)?
+    let dq = Quat.mul(Quat.conj(qa)?, qb)?
+    let v_norm = std.f64.sqrt(dq.x * dq.x + dq.y * dq.y + dq.z * dq.z)
+    let w_abs = std.f64.abs(dq.w)
+    check_finite(2.0f64 * std.f64.atan2(v_norm, w_abs))
+}
+
+priv fn integrate_quat_omega(q: Quat, omega: Vec3, dt: f64) -> Result<Quat, EkfError> {
+    let half_dt = 0.5f64 * dt
+    let rx = omega.x * half_dt
+    let ry = omega.y * half_dt
+    let rz = omega.z * half_dt
+    let half_angle = std.f64.sqrt(rx * rx + ry * ry + rz * rz)
+    let dq = if half_angle < 1.0e-8f64 {
+        Quat { w: 1.0f64, x: rx, y: ry, z: rz }
+    } else {
+        let s = std.f64.sin(half_angle) / half_angle
+        Quat {
+            w: std.f64.cos(half_angle),
+            x: rx * s,
+            y: ry * s,
+            z: rz * s,
+        }
+    }
+    Quat.mul(q, dq)
+}
+
+priv fn push_quat_json(mut out: std.bytes.Bytes, q: Quat) {
+    out.push_str("{\"w\":")
+    push_f64_fmt(mut out, q.w)
+    out.push_str(",\"x\":")
+    push_f64_fmt(mut out, q.x)
+    out.push_str(",\"y\":")
+    push_f64_fmt(mut out, q.y)
+    out.push_str(",\"z\":")
+    push_f64_fmt(mut out, q.z)
+    out.push_str("}")
+}
+
+/// Serializes `q` as a canonical JSON object.
+pub fn Quat.snapshot_json(q: Quat) -> str {
+    let out = std.bytes.Bytes.with_capacity(112u64)
+    push_quat_json(mut out, q)
+    bytes_to_str_safe(out)
+}
+
+// ===========================================================================
+// 2. 6-DoF / 9-DoF Mahony Quaternion AHRS with PI Gyro-Bias Estimation
+// ===========================================================================
+
+/// Proportional-integral tuning gains for the Mahony quaternion AHRS filter.
+@derive(Copy)
+pub struct AhrsConfig {
+    pub kp: f64,
+    pub ki: f64,
+}
+
+/// Constructs a validated `AhrsConfig` with non-negative `kp` and `ki` gains.
+pub fn AhrsConfig.new(kp: f64, ki: f64) -> Result<AhrsConfig, EkfError> {
+    let _ = check_nonneg_finite(kp, .InvalidGain)?
+    let _ = check_nonneg_finite(ki, .InvalidGain)?
+    .Ok(AhrsConfig { kp: kp, ki: ki })
+}
+
+/// Returns default overdamped Mahony PI gains (`kp = 2.5`, `ki = 0.8`).
+pub fn AhrsConfig.default_config() -> AhrsConfig {
+    AhrsConfig { kp: 2.5f64, ki: 0.8f64 }
+}
+
+/// 6-DoF / 9-DoF Mahony nonlinear complementary quaternion AHRS filter.
+pub struct AhrsFilter {
+    pub quat: Quat,
+    pub gyro_bias: Vec3,
+    pub kp: f64,
+    pub ki: f64,
+    pub sample_count: u64,
+}
+
+/// Initializes an `AhrsFilter` at level identity attitude with zero gyro bias.
+pub fn AhrsFilter.new(cfg: AhrsConfig) -> Result<AhrsFilter, EkfError> {
+    let valid = AhrsConfig.new(cfg.kp, cfg.ki)?
+    .Ok(AhrsFilter {
+        quat: Quat.identity(),
+        gyro_bias: Vec3.zero(),
+        kp: valid.kp,
+        ki: valid.ki,
+        sample_count: 0u64,
+    })
+}
+
+/// Initializes an `AhrsFilter` from an explicit initial attitude quaternion `q0`.
+pub fn AhrsFilter.with_initial_attitude(cfg: AhrsConfig, q0: Quat) -> Result<AhrsFilter, EkfError> {
+    let valid = AhrsConfig.new(cfg.kp, cfg.ki)?
+    let u0 = Quat.normalize(q0)?
+    .Ok(AhrsFilter {
+        quat: u0,
+        gyro_bias: Vec3.zero(),
+        kp: valid.kp,
+        ki: valid.ki,
+        sample_count: 0u64,
+    })
+}
+
+priv fn ahrs_apply_correction(
+    mut ahrs: AhrsFilter,
+    gyro: Vec3,
+    err: Vec3,
+    dt: f64,
+) -> Result<Quat, EkfError> {
+    if ahrs.ki > 0.0f64 {
+        let delta_b = Vec3.scale(err, ahrs.ki * dt)?
+        ahrs.gyro_bias = Vec3.sub(ahrs.gyro_bias, delta_b)?
+    }
+    let unbiased = Vec3.sub(gyro, ahrs.gyro_bias)?
+    let p_corr = Vec3.scale(err, ahrs.kp)?
+    let omega_corr = Vec3.add(unbiased, p_corr)?
+    let q_next = integrate_quat_omega(ahrs.quat, omega_corr, dt)?
+    ahrs.quat = q_next
+    ahrs.sample_count += 1u64
+    .Ok(q_next)
+}
+
+/// Performs a 6-DoF Mahony IMU update fusing body gyroscope (rad/s) and accelerometer (m/s^2 or g).
+pub fn AhrsFilter.update_imu(
+    mut ahrs: AhrsFilter,
+    gyro: Vec3,
+    accel: Vec3,
+    dt: f64,
+) -> Result<Quat, EkfError> {
+    let _ = validate_vec3(gyro)?
+    let _ = validate_vec3(accel)?
+    let _ = check_positive_finite(dt, .InvalidDt)?
+    let _ = check_nonneg_finite(ahrs.kp, .InvalidGain)?
+    let _ = check_nonneg_finite(ahrs.ki, .InvalidGain)?
+
+    let a_norm = Vec3.norm(accel)?
+    let err = if a_norm > NORM_EPS {
+        let a_hat = Vec3.scale(accel, 1.0f64 / a_norm)?
+        let v_hat = Quat.rotate_vec_inv(ahrs.quat, Vec3 { x: 0.0f64, y: 0.0f64, z: 1.0f64 })?
+        Vec3.cross(a_hat, v_hat)?
+    } else {
+        Vec3.zero()
+    }
+    ahrs_apply_correction(mut ahrs, gyro, err, dt)
+}
+
+/// Performs a 9-DoF Mahony MARG update fusing gyroscope, accelerometer, and 3-axis magnetometer.
+pub fn AhrsFilter.update_marg(
+    mut ahrs: AhrsFilter,
+    gyro: Vec3,
+    accel: Vec3,
+    mag: Vec3,
+    dt: f64,
+) -> Result<Quat, EkfError> {
+    let _ = validate_vec3(gyro)?
+    let _ = validate_vec3(accel)?
+    let _ = validate_vec3(mag)?
+    let _ = check_positive_finite(dt, .InvalidDt)?
+    let _ = check_nonneg_finite(ahrs.kp, .InvalidGain)?
+    let _ = check_nonneg_finite(ahrs.ki, .InvalidGain)?
+
+    let a_norm = Vec3.norm(accel)?
+    let e_acc = if a_norm > NORM_EPS {
+        let a_hat = Vec3.scale(accel, 1.0f64 / a_norm)?
+        let v_hat = Quat.rotate_vec_inv(ahrs.quat, Vec3 { x: 0.0f64, y: 0.0f64, z: 1.0f64 })?
+        Vec3.cross(a_hat, v_hat)?
+    } else {
+        Vec3.zero()
+    }
+
+    let m_norm = Vec3.norm(mag)?
+    let e_mag = if m_norm > NORM_EPS {
+        let m_hat = Vec3.scale(mag, 1.0f64 / m_norm)?
+        let h_w = Quat.rotate_vec(ahrs.quat, m_hat)?
+        let b_horiz = std.f64.sqrt(h_w.x * h_w.x + h_w.y * h_w.y)
+        if b_horiz > NORM_EPS {
+            let yaw_err = std.f64.atan2(0.0f64 - h_w.y, h_w.x)
+            Quat.rotate_vec_inv(ahrs.quat, Vec3 { x: 0.0f64, y: 0.0f64, z: yaw_err })?
+        } else {
+            Vec3.zero()
+        }
+    } else {
+        Vec3.zero()
+    }
+
+    let err = Vec3.add(e_acc, e_mag)?
+    ahrs_apply_correction(mut ahrs, gyro, err, dt)
+}
+
+/// Returns the current unit attitude quaternion of `ahrs`.
+pub fn AhrsFilter.attitude(ahrs: AhrsFilter) -> Quat {
+    ahrs.quat
+}
+
+/// Returns the current intrinsic ZYX Euler angles of `ahrs` in radians.
+pub fn AhrsFilter.euler(ahrs: AhrsFilter) -> Result<EulerAngles, EkfError> {
+    Quat.to_euler(ahrs.quat)
+}
+
+/// Serializes `ahrs` state as a canonical JSON object.
+pub fn AhrsFilter.snapshot_json(ahrs: AhrsFilter) -> str {
+    let e = match Quat.to_euler(ahrs.quat) {
+        .Ok(v) => v,
+        .Err(_) => EulerAngles.zero(),
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"quat\":")
+    push_quat_json(mut out, ahrs.quat)
+    out.push_str(",\"euler_rad\":")
+    push_euler_json(mut out, e)
+    out.push_str(",\"gyro_bias\":")
+    push_vec3_json(mut out, ahrs.gyro_bias)
+    out.push_str(",\"kp\":")
+    push_f64_fmt(mut out, ahrs.kp)
+    out.push_str(",\"ki\":")
+    push_f64_fmt(mut out, ahrs.ki)
+    out.push_str(",\"sample_count\":")
+    out.push_u64(ahrs.sample_count)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+// ===========================================================================
+// 3. Fixed-Size 9x9 Matrix Algebra (`Mat9`)
+// ===========================================================================
+
+/// Fixed-size 9x9 row-major IEEE-754 `f64` matrix (`81` elements).
+pub struct Mat9 {
+    pub data: Vec<f64>,
+}
+
+priv fn validate_mat9(m: Mat9) -> Result<(), EkfError> {
+    if m.data.len() != MAT9_LEN {
+        return .Err(.InvalidDimensions)
+    }
+    for i in 0u64..MAT9_LEN {
+        if !std.f64.is_finite(m.data[i]) {
+            return .Err(.NonFinite)
+        }
+    }
+    .Ok(())
+}
+
+/// Constructs a 9x9 zero matrix.
+pub fn Mat9.zeros() -> Mat9 {
+    Mat9 { data: zeros_f64_vec(MAT9_LEN) }
+}
+
+/// Constructs the 9x9 identity matrix.
+pub fn Mat9.identity() -> Mat9 {
+    let d = zeros_f64_vec(MAT9_LEN)
+    for i in 0u64..STATE_DIM {
+        d[i * STATE_DIM + i] = 1.0f64
+    }
+    Mat9 { data: d }
+}
+
+/// Constructs a 9x9 diagonal matrix from a 9-element vector `diag`.
+pub fn Mat9.from_diag(diag: Vec<f64>) -> Result<Mat9, EkfError> {
+    if diag.len() != STATE_DIM {
+        return .Err(.InvalidDimensions)
+    }
+    let d = zeros_f64_vec(MAT9_LEN)
+    for i in 0u64..STATE_DIM {
+        let v = check_finite(diag[i])?
+        d[i * STATE_DIM + i] = v
+    }
+    .Ok(Mat9 { data: d })
+}
+
+/// Returns an independent copy of `m`.
+pub fn Mat9.clone_mat(m: Mat9) -> Mat9 {
+    Mat9 { data: clone_f64_vec(m.data) }
+}
+
+/// Reads element `(row, col)` of `m` with bounds validation.
+pub fn Mat9.get(m: Mat9, row: u64, col: u64) -> Result<f64, EkfError> {
+    let _ = validate_mat9(m)?
+    if row >= STATE_DIM || col >= STATE_DIM {
+        return .Err(.IndexOutOfBounds)
+    }
+    .Ok(m.data[row * STATE_DIM + col])
+}
+
+/// Writes finite `val` into element `(row, col)` of `m` with bounds validation.
+pub fn Mat9.set(mut m: Mat9, row: u64, col: u64, val: f64) -> Result<(), EkfError> {
+    let _ = validate_mat9(m)?
+    let _ = check_finite(val)?
+    if row >= STATE_DIM || col >= STATE_DIM {
+        return .Err(.IndexOutOfBounds)
+    }
+    m.data[row * STATE_DIM + col] = val
+    .Ok(())
+}
+
+/// Returns element-wise sum `a + b`.
+pub fn Mat9.add(a: Mat9, b: Mat9) -> Result<Mat9, EkfError> {
+    let _ = validate_mat9(a)?
+    let _ = validate_mat9(b)?
+    let out = zeros_f64_vec(MAT9_LEN)
+    for i in 0u64..MAT9_LEN {
+        out[i] = check_finite(a.data[i] + b.data[i])?
+    }
+    .Ok(Mat9 { data: out })
+}
+
+/// Returns element-wise difference `a - b`.
+pub fn Mat9.sub(a: Mat9, b: Mat9) -> Result<Mat9, EkfError> {
+    let _ = validate_mat9(a)?
+    let _ = validate_mat9(b)?
+    let out = zeros_f64_vec(MAT9_LEN)
+    for i in 0u64..MAT9_LEN {
+        out[i] = check_finite(a.data[i] - b.data[i])?
+    }
+    .Ok(Mat9 { data: out })
+}
+
+/// Returns the transpose `a^T`.
+pub fn Mat9.transpose(a: Mat9) -> Result<Mat9, EkfError> {
+    let _ = validate_mat9(a)?
+    let out = zeros_f64_vec(MAT9_LEN)
+    for r in 0u64..STATE_DIM {
+        for c in 0u64..STATE_DIM {
+            out[c * STATE_DIM + r] = a.data[r * STATE_DIM + c]
+        }
+    }
+    .Ok(Mat9 { data: out })
+}
+
+/// Returns the 9x9 matrix product `a * b`.
+pub fn Mat9.mul(a: Mat9, b: Mat9) -> Result<Mat9, EkfError> {
+    let _ = validate_mat9(a)?
+    let _ = validate_mat9(b)?
+    let out = zeros_f64_vec(MAT9_LEN)
+    for r in 0u64..STATE_DIM {
+        let r_off = r * STATE_DIM
+        for c in 0u64..STATE_DIM {
+            let acc = 0.0f64
+            for k in 0u64..STATE_DIM {
+                acc += a.data[r_off + k] * b.data[k * STATE_DIM + c]
+            }
+            out[r_off + c] = check_finite(acc)?
+        }
+    }
+    .Ok(Mat9 { data: out })
+}
+
+/// Returns the trace (sum of diagonal entries) of `m`.
+pub fn Mat9.trace(m: Mat9) -> Result<f64, EkfError> {
+    let _ = validate_mat9(m)?
+    let acc = 0.0f64
+    for i in 0u64..STATE_DIM {
+        acc += m.data[i * STATE_DIM + i]
+    }
+    check_finite(acc)
+}
+
+/// Returns the maximum asymmetry residual `max_{i,j} |m[i,j] - m[j,i]|`.
+pub fn Mat9.symmetry_residual(m: Mat9) -> Result<f64, EkfError> {
+    let _ = validate_mat9(m)?
+    let max_diff = 0.0f64
+    for r in 0u64..STATE_DIM {
+        for c in (r + 1u64)..STATE_DIM {
+            let diff = std.f64.abs(m.data[r * STATE_DIM + c] - m.data[c * STATE_DIM + r])
+            if diff > max_diff {
+                max_diff = diff
+            }
+        }
+    }
+    .Ok(max_diff)
+}
+
+/// Returns the minimum diagonal entry `min_i m[i,i]`.
+pub fn Mat9.min_diag(m: Mat9) -> Result<f64, EkfError> {
+    let _ = validate_mat9(m)?
+    let min_v = m.data[0u64]
+    for i in 1u64..STATE_DIM {
+        let v = m.data[i * STATE_DIM + i]
+        if v < min_v {
+            min_v = v
+        }
+    }
+    .Ok(min_v)
+}
+
+// ===========================================================================
+// 4. 9-State INS/GNSS Extended Kalman Filter (`InsEkf`)
+// ===========================================================================
+
+/// Tuning parameters for the 9-state INS/GNSS Extended Kalman Filter.
+@derive(Copy)
+pub struct EkfConfig {
+    pub pos_init_std: f64,
+    pub vel_init_std: f64,
+    pub accel_bias_init_std: f64,
+    pub accel_noise_std: f64,
+    pub accel_bias_walk_std: f64,
+    pub mahalanobis_gate: f64,
+}
+
+/// Constructs a validated `EkfConfig`.
+pub fn EkfConfig.new(
+    pos_init_std: f64,
+    vel_init_std: f64,
+    accel_bias_init_std: f64,
+    accel_noise_std: f64,
+    accel_bias_walk_std: f64,
+    mahalanobis_gate: f64,
+) -> Result<EkfConfig, EkfError> {
+    let _ = check_positive_finite(pos_init_std, .InvalidVariance)?
+    let _ = check_positive_finite(vel_init_std, .InvalidVariance)?
+    let _ = check_positive_finite(accel_bias_init_std, .InvalidVariance)?
+    let _ = check_positive_finite(accel_noise_std, .InvalidVariance)?
+    let _ = check_positive_finite(accel_bias_walk_std, .InvalidVariance)?
+    let _ = check_positive_finite(mahalanobis_gate, .InvalidThreshold)?
+    .Ok(EkfConfig {
+        pos_init_std: pos_init_std,
+        vel_init_std: vel_init_std,
+        accel_bias_init_std: accel_bias_init_std,
+        accel_noise_std: accel_noise_std,
+        accel_bias_walk_std: accel_bias_walk_std,
+        mahalanobis_gate: mahalanobis_gate,
+    })
+}
+
+/// Returns sensible default tuning parameters for INS/GNSS sensor fusion.
+pub fn EkfConfig.default_config() -> EkfConfig {
+    EkfConfig {
+        pos_init_std: 5.0f64,
+        vel_init_std: 2.0f64,
+        accel_bias_init_std: 0.5f64,
+        accel_noise_std: 0.25f64,
+        accel_bias_walk_std: 0.02f64,
+        mahalanobis_gate: DEFAULT_MAHALANOBIS_GATE_3DOF,
+    }
+}
+
+/// Outcome of a gated 3D GNSS position or velocity measurement update.
+pub struct UpdateResult {
+    pub accepted: bool,
+    pub mahalanobis_sq: f64,
+    pub innovation: Vec3,
+    pub position: Vec3,
+    pub velocity: Vec3,
+}
+
+/// 9-state INS/GNSS Extended Kalman Filter tracking 3D position, 3D velocity, and 3D accel bias.
+pub struct InsEkf {
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub accel_bias: Vec3,
+    pub cov: Mat9,
+    pub accel_noise_std: f64,
+    pub accel_bias_walk_std: f64,
+    pub mahalanobis_gate: f64,
+    pub predict_steps: u64,
+    pub accepted_updates: u64,
+    pub gated_outliers: u64,
+    pub last_mahalanobis_sq: f64,
+}
+
+/// Constructs an `InsEkf` initialized at `init_pos`, `init_vel`, and zero accelerometer bias.
+pub fn InsEkf.new(
+    init_pos: Vec3,
+    init_vel: Vec3,
+    cfg: EkfConfig,
+) -> Result<InsEkf, EkfError> {
+    let p0 = validate_vec3(init_pos)?
+    let v0 = validate_vec3(init_vel)?
+    let valid = EkfConfig.new(
+        cfg.pos_init_std,
+        cfg.vel_init_std,
+        cfg.accel_bias_init_std,
+        cfg.accel_noise_std,
+        cfg.accel_bias_walk_std,
+        cfg.mahalanobis_gate,
+    )?
+    let vp = valid.pos_init_std * valid.pos_init_std
+    let vv = valid.vel_init_std * valid.vel_init_std
+    let vb = valid.accel_bias_init_std * valid.accel_bias_init_std
+    let diag: Vec<f64> = [vp, vp, vp, vv, vv, vv, vb, vb, vb]
+    let cov = Mat9.from_diag(diag)?
+    .Ok(InsEkf {
+        position: p0,
+        velocity: v0,
+        accel_bias: Vec3.zero(),
+        cov: cov,
+        accel_noise_std: valid.accel_noise_std,
+        accel_bias_walk_std: valid.accel_bias_walk_std,
+        mahalanobis_gate: valid.mahalanobis_gate,
+        predict_steps: 0u64,
+        accepted_updates: 0u64,
+        gated_outliers: 0u64,
+        last_mahalanobis_sq: 0.0f64,
+    })
+}
+
+/// Propagates the 9-state INS kinematic estimate and covariance using world-frame `accel_world` over `dt`.
+pub fn InsEkf.predict(mut ekf: InsEkf, accel_world: Vec3, dt: f64) -> Result<(), EkfError> {
+    let a_m = validate_vec3(accel_world)?
+    let _ = check_positive_finite(dt, .InvalidDt)?
+    let _ = validate_mat9(ekf.cov)?
+
+    let a_corr = Vec3.sub(a_m, ekf.accel_bias)?
+    let half_dt2 = 0.5f64 * dt * dt
+    let dp_v = Vec3.scale(ekf.velocity, dt)?
+    let dp_a = Vec3.scale(a_corr, half_dt2)?
+    let p_next = Vec3.add(Vec3.add(ekf.position, dp_v)?, dp_a)?
+    let v_next = Vec3.add(ekf.velocity, Vec3.scale(a_corr, dt)?)?
+
+    let f_mat = Mat9.identity()
+    for axis in 0u64..3u64 {
+        let _ = Mat9.set(mut f_mat, axis, 3u64 + axis, dt)?
+        let _ = Mat9.set(mut f_mat, axis, 6u64 + axis, 0.0f64 - half_dt2)?
+        let _ = Mat9.set(mut f_mat, 3u64 + axis, 6u64 + axis, 0.0f64 - dt)?
+    }
+
+    let var_a = ekf.accel_noise_std * ekf.accel_noise_std
+    let var_ba = ekf.accel_bias_walk_std * ekf.accel_bias_walk_std
+    let q_pp = (dt * dt * dt / 3.0f64) * var_a
+    let q_pv = 0.5f64 * dt * dt * var_a
+    let q_vv = dt * var_a
+    let q_bb = dt * var_ba
+
+    let q_mat = Mat9.zeros()
+    for axis in 0u64..3u64 {
+        let _ = Mat9.set(mut q_mat, axis, axis, q_pp)?
+        let _ = Mat9.set(mut q_mat, axis, 3u64 + axis, q_pv)?
+        let _ = Mat9.set(mut q_mat, 3u64 + axis, axis, q_pv)?
+        let _ = Mat9.set(mut q_mat, 3u64 + axis, 3u64 + axis, q_vv)?
+        let _ = Mat9.set(mut q_mat, 6u64 + axis, 6u64 + axis, q_bb)?
+    }
+
+    let fp = Mat9.mul(f_mat, ekf.cov)?
+    let ft = Mat9.transpose(f_mat)?
+    let fpft = Mat9.mul(fp, ft)?
+    let p_pred = Mat9.add(fpft, q_mat)?
+
+    ekf.position = p_next
+    ekf.velocity = v_next
+    ekf.cov = p_pred
+    ekf.predict_steps += 1u64
+    .Ok(())
+}
+
+/// Rotates body-frame specific force `accel_body` by `attitude`, removes `gravity`, and runs `InsEkf.predict`.
+pub fn InsEkf.predict_body_imu(
+    mut ekf: InsEkf,
+    attitude: Quat,
+    accel_body: Vec3,
+    gravity_world: Vec3,
+    dt: f64,
+) -> Result<(), EkfError> {
+    let f_world = Quat.rotate_vec(attitude, accel_body)?
+    let a_world = Vec3.sub(f_world, gravity_world)?
+    InsEkf.predict(mut ekf, a_world, dt)
+}
+
+priv fn invert_3x3(s: Vec<f64>) -> Result<Vec<f64>, EkfError> {
+    let a00 = s[0u64]
+    let a01 = s[1u64]
+    let a02 = s[2u64]
+    let a10 = s[3u64]
+    let a11 = s[4u64]
+    let a12 = s[5u64]
+    let a20 = s[6u64]
+    let a21 = s[7u64]
+    let a22 = s[8u64]
+
+    let c00 = a11 * a22 - a12 * a21
+    let c01 = a12 * a20 - a10 * a22
+    let c02 = a10 * a21 - a11 * a20
+    let det = a00 * c00 + a01 * c01 + a02 * c02
+    if !std.f64.is_finite(det) || std.f64.abs(det) <= DET_EPS {
+        return .Err(.SingularInnovation)
+    }
+    let inv_det = 1.0f64 / det
+    let inv: Vec<f64> = [
+        c00 * inv_det,
+        (a02 * a21 - a01 * a22) * inv_det,
+        (a01 * a12 - a02 * a11) * inv_det,
+        c01 * inv_det,
+        (a00 * a22 - a02 * a20) * inv_det,
+        (a02 * a10 - a00 * a12) * inv_det,
+        c02 * inv_det,
+        (a01 * a20 - a00 * a21) * inv_det,
+        (a00 * a11 - a01 * a10) * inv_det,
+    ]
+    for i in 0u64..9u64 {
+        let _ = check_finite(inv[i])?
+    }
+    .Ok(inv)
+}
+
+priv fn ekf_update_3d(
+    mut ekf: InsEkf,
+    obs_offset: u64,
+    meas: Vec3,
+    meas_var: f64,
+) -> Result<UpdateResult, EkfError> {
+    let z = validate_vec3(meas)?
+    let r_var = check_positive_finite(meas_var, .InvalidVariance)?
+    let _ = validate_mat9(ekf.cov)?
+
+    let pred = if obs_offset == 0u64 { ekf.position } else { ekf.velocity }
+    let innov = Vec3.sub(z, pred)?
+    let y: Vec<f64> = [innov.x, innov.y, innov.z]
+
+    let s_mat = zeros_f64_vec(9u64)
+    for r in 0u64..3u64 {
+        for c in 0u64..3u64 {
+            let p_rc = ekf.cov.data[(obs_offset + r) * STATE_DIM + (obs_offset + c)]
+            s_mat[r * 3u64 + c] = if r == c { p_rc + r_var } else { p_rc }
+        }
+    }
+    let s_inv = invert_3x3(s_mat)?
+
+    let chi2 = 0.0f64
+    for r in 0u64..3u64 {
+        let sy = 0.0f64
+        for c in 0u64..3u64 {
+            sy += s_inv[r * 3u64 + c] * y[c]
+        }
+        chi2 += y[r] * sy
+    }
+    let _ = check_finite(chi2)?
+    ekf.last_mahalanobis_sq = chi2
+
+    if chi2 > ekf.mahalanobis_gate {
+        ekf.gated_outliers += 1u64
+        return .Ok(UpdateResult {
+            accepted: false,
+            mahalanobis_sq: chi2,
+            innovation: innov,
+            position: ekf.position,
+            velocity: ekf.velocity,
+        })
+    }
+
+    // Kalman gain K = P * H^T * S^-1 (9x3 row-major)
+    let k_gain = zeros_f64_vec(27u64)
+    for i in 0u64..STATE_DIM {
+        for c in 0u64..3u64 {
+            let acc = 0.0f64
+            for m in 0u64..3u64 {
+                acc += ekf.cov.data[i * STATE_DIM + (obs_offset + m)] * s_inv[m * 3u64 + c]
+            }
+            k_gain[i * 3u64 + c] = check_finite(acc)?
+        }
+    }
+
+    let dx = zeros_f64_vec(STATE_DIM)
+    for i in 0u64..STATE_DIM {
+        let d = k_gain[i * 3u64] * y[0u64]
+            + k_gain[i * 3u64 + 1u64] * y[1u64]
+            + k_gain[i * 3u64 + 2u64] * y[2u64]
+        dx[i] = check_finite(d)?
+    }
+
+    // Joseph form: P_new = (I - K*H) * P * (I - K*H)^T + K * R * K^T
+    let i_minus_kh = Mat9.identity()
+    for i in 0u64..STATE_DIM {
+        for c in 0u64..3u64 {
+            let cur = i_minus_kh.data[i * STATE_DIM + (obs_offset + c)]
+            i_minus_kh.data[i * STATE_DIM + (obs_offset + c)] = cur - k_gain[i * 3u64 + c]
+        }
+    }
+    let ap = Mat9.mul(i_minus_kh, ekf.cov)?
+    let at = Mat9.transpose(i_minus_kh)?
+    let apa = Mat9.mul(ap, at)?
+
+    let krkt = Mat9.zeros()
+    for i in 0u64..STATE_DIM {
+        for j in 0u64..STATE_DIM {
+            let dot_k = k_gain[i * 3u64] * k_gain[j * 3u64]
+                + k_gain[i * 3u64 + 1u64] * k_gain[j * 3u64 + 1u64]
+                + k_gain[i * 3u64 + 2u64] * k_gain[j * 3u64 + 2u64]
+            krkt.data[i * STATE_DIM + j] = check_finite(r_var * dot_k)?
+        }
+    }
+    let p_new = Mat9.add(apa, krkt)?
+
+    ekf.position = Vec3.new(
+        ekf.position.x + dx[0u64],
+        ekf.position.y + dx[1u64],
+        ekf.position.z + dx[2u64],
+    )?
+    ekf.velocity = Vec3.new(
+        ekf.velocity.x + dx[3u64],
+        ekf.velocity.y + dx[4u64],
+        ekf.velocity.z + dx[5u64],
+    )?
+    ekf.accel_bias = Vec3.new(
+        ekf.accel_bias.x + dx[6u64],
+        ekf.accel_bias.y + dx[7u64],
+        ekf.accel_bias.z + dx[8u64],
+    )?
+    ekf.cov = p_new
+    ekf.accepted_updates += 1u64
+
+    .Ok(UpdateResult {
+        accepted: true,
+        mahalanobis_sq: chi2,
+        innovation: innov,
+        position: ekf.position,
+        velocity: ekf.velocity,
+    })
+}
+
+/// Fuses a 3D GNSS position measurement with scalar isotropic variance `meas_var` using Joseph-form covariance and Mahalanobis gating.
+pub fn InsEkf.update_position(
+    mut ekf: InsEkf,
+    meas_pos: Vec3,
+    meas_var: f64,
+) -> Result<UpdateResult, EkfError> {
+    ekf_update_3d(mut ekf, 0u64, meas_pos, meas_var)
+}
+
+/// Fuses a 3D GNSS velocity measurement with scalar isotropic variance `meas_var` using Joseph-form covariance and Mahalanobis gating.
+pub fn InsEkf.update_velocity(
+    mut ekf: InsEkf,
+    meas_vel: Vec3,
+    meas_var: f64,
+) -> Result<UpdateResult, EkfError> {
+    ekf_update_3d(mut ekf, 3u64, meas_vel, meas_var)
+}
+
+/// Returns the trace of the 9x9 state error covariance matrix.
+pub fn InsEkf.cov_trace(ekf: InsEkf) -> Result<f64, EkfError> {
+    Mat9.trace(ekf.cov)
+}
+
+/// Returns the maximum off-diagonal asymmetry `max |P_ij - P_ji|` of the covariance matrix.
+pub fn InsEkf.symmetry_residual(ekf: InsEkf) -> Result<f64, EkfError> {
+    Mat9.symmetry_residual(ekf.cov)
+}
+
+/// Returns the minimum diagonal variance `min_i P_ii` of the covariance matrix.
+pub fn InsEkf.min_diag_variance(ekf: InsEkf) -> Result<f64, EkfError> {
+    Mat9.min_diag(ekf.cov)
+}
+
+/// Serializes `ekf` state and covariance diagnostics as a canonical JSON object.
+pub fn InsEkf.snapshot_json(ekf: InsEkf) -> str {
+    let tr = match Mat9.trace(ekf.cov) { .Ok(v) => v, .Err(_) => 0.0f64 }
+    let sym = match Mat9.symmetry_residual(ekf.cov) { .Ok(v) => v, .Err(_) => 0.0f64 }
+    let min_d = match Mat9.min_diag(ekf.cov) { .Ok(v) => v, .Err(_) => 0.0f64 }
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"position\":")
+    push_vec3_json(mut out, ekf.position)
+    out.push_str(",\"velocity\":")
+    push_vec3_json(mut out, ekf.velocity)
+    out.push_str(",\"accel_bias\":")
+    push_vec3_json(mut out, ekf.accel_bias)
+    out.push_str(",\"cov_trace\":")
+    push_f64_fmt(mut out, tr)
+    out.push_str(",\"symmetry_residual\":")
+    push_f64_fmt(mut out, sym)
+    out.push_str(",\"min_diag_variance\":")
+    push_f64_fmt(mut out, min_d)
+    out.push_str(",\"predict_steps\":")
+    out.push_u64(ekf.predict_steps)
+    out.push_str(",\"accepted_updates\":")
+    out.push_u64(ekf.accepted_updates)
+    out.push_str(",\"gated_outliers\":")
+    out.push_u64(ekf.gated_outliers)
+    out.push_str(",\"last_mahalanobis_sq\":")
+    push_f64_fmt(mut out, ekf.last_mahalanobis_sq)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
+
+// ===========================================================================
+// 5. Canonical Telemetry (`EkfMetrics` and `snapshot_json`)
+// ===========================================================================
+
+/// Combined telemetry snapshot for AHRS attitude and 9-state INS/GNSS EKF navigation state.
+pub struct EkfMetrics {
+    pub attitude_quat: Quat,
+    pub attitude_euler: EulerAngles,
+    pub gyro_bias: Vec3,
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub accel_bias: Vec3,
+    pub cov_trace: f64,
+    pub symmetry_residual: f64,
+    pub min_diag_variance: f64,
+    pub predict_steps: u64,
+    pub accepted_updates: u64,
+    pub gated_outliers: u64,
+    pub last_mahalanobis_sq: f64,
+}
+
+/// Extracts a validated `EkfMetrics` telemetry summary from `ahrs` and `ekf`.
+pub fn collect_metrics(ahrs: AhrsFilter, ekf: InsEkf) -> Result<EkfMetrics, EkfError> {
+    let euler = Quat.to_euler(ahrs.quat)?
+    let tr = Mat9.trace(ekf.cov)?
+    let sym = Mat9.symmetry_residual(ekf.cov)?
+    let min_d = Mat9.min_diag(ekf.cov)?
+    .Ok(EkfMetrics {
+        attitude_quat: ahrs.quat,
+        attitude_euler: euler,
+        gyro_bias: ahrs.gyro_bias,
+        position: ekf.position,
+        velocity: ekf.velocity,
+        accel_bias: ekf.accel_bias,
+        cov_trace: tr,
+        symmetry_residual: sym,
+        min_diag_variance: min_d,
+        predict_steps: ekf.predict_steps,
+        accepted_updates: ekf.accepted_updates,
+        gated_outliers: ekf.gated_outliers,
+        last_mahalanobis_sq: ekf.last_mahalanobis_sq,
+    })
+}
+
+priv fn push_metrics_json(mut out: std.bytes.Bytes, m: EkfMetrics) {
+    out.push_str("{\"engine\":\"bm_ekf_fusion\",\"version\":\"0.1.0\",\"attitude\":{\"quat\":")
+    push_quat_json(mut out, m.attitude_quat)
+    out.push_str(",\"euler_rad\":")
+    push_euler_json(mut out, m.attitude_euler)
+    out.push_str("},\"gyro_bias\":")
+    push_vec3_json(mut out, m.gyro_bias)
+    out.push_str(",\"position\":")
+    push_vec3_json(mut out, m.position)
+    out.push_str(",\"velocity\":")
+    push_vec3_json(mut out, m.velocity)
+    out.push_str(",\"accel_bias\":")
+    push_vec3_json(mut out, m.accel_bias)
+    out.push_str(",\"cov_trace\":")
+    push_f64_fmt(mut out, m.cov_trace)
+    out.push_str(",\"symmetry_residual\":")
+    push_f64_fmt(mut out, m.symmetry_residual)
+    out.push_str(",\"min_diag_variance\":")
+    push_f64_fmt(mut out, m.min_diag_variance)
+    out.push_str(",\"predict_steps\":")
+    out.push_u64(m.predict_steps)
+    out.push_str(",\"accepted_updates\":")
+    out.push_u64(m.accepted_updates)
+    out.push_str(",\"gated_outliers\":")
+    out.push_u64(m.gated_outliers)
+    out.push_str(",\"last_mahalanobis_sq\":")
+    push_f64_fmt(mut out, m.last_mahalanobis_sq)
+    out.push_str("}")
+}
+
+/// Serializes `m` as a deterministic canonical JSON telemetry object.
+pub fn EkfMetrics.snapshot_json(m: EkfMetrics) -> str {
+    let out = std.bytes.Bytes.with_capacity(640u64)
+    push_metrics_json(mut out, m)
+    bytes_to_str_safe(out)
+}
+
+/// Produces a deterministic canonical JSON telemetry snapshot combining `ahrs` and `ekf`.
+pub fn snapshot_json(ahrs: AhrsFilter, ekf: InsEkf) -> str {
+    let m = match collect_metrics(ahrs, ekf) {
+        .Ok(v) => v,
+        .Err(_) => EkfMetrics {
+            attitude_quat: ahrs.quat,
+            attitude_euler: EulerAngles.zero(),
+            gyro_bias: ahrs.gyro_bias,
+            position: ekf.position,
+            velocity: ekf.velocity,
+            accel_bias: ekf.accel_bias,
+            cov_trace: 0.0f64,
+            symmetry_residual: 0.0f64,
+            min_diag_variance: 0.0f64,
+            predict_steps: ekf.predict_steps,
+            accepted_updates: ekf.accepted_updates,
+            gated_outliers: ekf.gated_outliers,
+            last_mahalanobis_sq: ekf.last_mahalanobis_sq,
+        },
+    }
+    let out = std.bytes.Bytes.with_capacity(640u64)
+    push_metrics_json(mut out, m)
+    bytes_to_str_safe(out)
+}

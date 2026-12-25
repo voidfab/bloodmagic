@@ -1,0 +1,2665 @@
+// SPDX-License-Identifier: MIT
+namespace bm_adsb_ais
+
+/// Byte length of a 112-bit Mode-S Extended Squitter frame.
+pub const MODES_FRAME_BYTES: u64 = 14u64
+/// Bit length of a 112-bit Mode-S Extended Squitter frame.
+pub const MODES_FRAME_BITS: u64 = 112u64
+/// Lower 24 bits of the ICAO Mode-S CRC-24 generator polynomial (`0x1FFF409`).
+pub const MODES_CRC_POLY: u32 = 0xfff409u32
+/// Mode-S Downlink Format 17 (ADS-B Extended Squitter).
+pub const MODES_DF_ADSB: u8 = 17u8
+/// Mode-S Downlink Format 18 (TIS-B / ADS-R Extended Squitter).
+pub const MODES_DF_TISB: u8 = 18u8
+/// ICAO CPR latitude zone parameter (`NZ = 15`).
+pub const CPR_NZ: u64 = 15u64
+/// Number of bits per CPR encoded coordinate (`17`).
+pub const CPR_BITS: u32 = 17u32
+/// Maximum accepted AIS NMEA-0183 sentence length in bytes.
+pub const MAX_AIS_SENTENCE_LEN: u64 = 128u64
+/// Maximum accepted AIS fragment count per reassembled message.
+pub const MAX_AIS_FRAGMENTS: u8 = 5u8
+/// Maximum pending incomplete multi-fragment AIS slots retained by `AisReassembler`.
+pub const MAX_AIS_PENDING: u64 = 32u64
+/// Maximum deduplicated tracks per modality retained in `SigintTrackTable`.
+pub const MAX_TRACKS: u64 = 512u64
+/// Replacement token emitted in place of redacted identifiers and coordinates.
+pub const REDACTED_VALUE: str = "[REDACTED]"
+/// Framing-only disclaimer emitted in every canonical JSON snapshot.
+pub const FRAMING_DISCLAIMER: str = "ADS-B Mode-S and AIS wire codec and track table only; no RF receiver hardware IO."
+
+priv const PI_F64: f64 = 3.14159265358979323846f64
+priv const RAD_TO_DEG: f64 = 57.2957795130823208768f64
+priv const CPR_SCALE_F64: f64 = 131072.0f64
+priv const AIS_LON_NA: i32 = 108600000i32
+priv const AIS_LAT_NA: i32 = 54600000i32
+priv const AIS_MAX_LON_MIN: i32 = 108000000i32
+priv const AIS_MAX_LAT_MIN: i32 = 54000000i32
+
+/// Error category returned by ADS-B Mode-S, CPR, AIS, and track table operations.
+@derive(Copy, Eq)
+pub enum AdsbAisErrorKind {
+    EmptyInput,
+    InvalidFrameLength,
+    InvalidHex,
+    InvalidAvrFraming,
+    CrcMismatch,
+    UncorrectableError,
+    UnsupportedDownlinkFormat,
+    UnsupportedTypeCode,
+    InvalidCallsign,
+    InvalidAltitude,
+    InvalidCprInput,
+    CprZoneMismatch,
+    InvalidVelocity,
+    InvalidAisFraming,
+    InvalidChecksum,
+    ChecksumMismatch,
+    InvalidAisArmor,
+    InvalidAisFragment,
+    UnsupportedAisMessageType,
+    InvalidAisPayload,
+    OutOfRange,
+}
+
+/// Structured error returned by `bm_adsb_ais` encoders, decoders, and track helpers.
+pub struct AdsbAisError {
+    pub kind: AdsbAisErrorKind,
+    pub message: str,
+}
+
+/// Constructs an `AdsbAisError` with category and detail message.
+pub fn AdsbAisError.new(kind: AdsbAisErrorKind, message: str) -> AdsbAisError {
+    AdsbAisError {
+        kind: kind,
+        message: message.clone(),
+    }
+}
+
+/// Returns a stable snake_case label for an `AdsbAisErrorKind`.
+pub fn AdsbAisErrorKind.label(kind: AdsbAisErrorKind) -> str {
+    match kind {
+        .EmptyInput => "empty_input",
+        .InvalidFrameLength => "invalid_frame_length",
+        .InvalidHex => "invalid_hex",
+        .InvalidAvrFraming => "invalid_avr_framing",
+        .CrcMismatch => "crc_mismatch",
+        .UncorrectableError => "uncorrectable_error",
+        .UnsupportedDownlinkFormat => "unsupported_downlink_format",
+        .UnsupportedTypeCode => "unsupported_type_code",
+        .InvalidCallsign => "invalid_callsign",
+        .InvalidAltitude => "invalid_altitude",
+        .InvalidCprInput => "invalid_cpr_input",
+        .CprZoneMismatch => "cpr_zone_mismatch",
+        .InvalidVelocity => "invalid_velocity",
+        .InvalidAisFraming => "invalid_ais_framing",
+        .InvalidChecksum => "invalid_checksum",
+        .ChecksumMismatch => "checksum_mismatch",
+        .InvalidAisArmor => "invalid_ais_armor",
+        .InvalidAisFragment => "invalid_ais_fragment",
+        .UnsupportedAisMessageType => "unsupported_ais_message_type",
+        .InvalidAisPayload => "invalid_ais_payload",
+        .OutOfRange => "out_of_range",
+    }
+}
+
+/// Computes the 24-bit Mode-S CRC (`poly = 0xFFF409`, MSB-first) over `data`.
+/// On an 11-byte payload this yields the 24-bit parity; on a full 14-byte frame it yields the syndrome (`0` when valid).
+pub fn modes_crc24(data: std.bytes.Bytes) -> u32 {
+    let rem = 0u32
+    for i in 0u64..data.len() {
+        rem = rem ^ (data.byte(i).to_u32() << 16u32)
+        for _bit in 0u64..8u64 {
+            if (rem & 0x800000u32) != 0u32 {
+                rem = ((rem << 1u32) ^ MODES_CRC_POLY) & 0xffffffu32
+            } else {
+                rem = (rem << 1u32) & 0xffffffu32
+            }
+        }
+    }
+    rem
+}
+
+/// Computes the expected 24-bit parity over the first 11 bytes of a 14-byte Mode-S frame.
+pub fn modes_frame_crc(frame: std.bytes.Bytes) -> Result<u32, AdsbAisError> {
+    if frame.len() != MODES_FRAME_BYTES {
+        return .Err(AdsbAisError.new(.InvalidFrameLength, "Mode-S frame must be exactly 14 bytes"))
+    }
+    let prefix = std.bytes.Bytes.with_capacity(11u64)
+    for i in 0u64..11u64 {
+        prefix.push_byte(frame.byte(i))
+    }
+    .Ok(modes_crc24(prefix))
+}
+
+/// Computes the 24-bit CRC syndrome of a 14-byte Mode-S frame (`0` iff CRC is valid).
+pub fn modes_syndrome(frame: std.bytes.Bytes) -> Result<u32, AdsbAisError> {
+    if frame.len() != MODES_FRAME_BYTES {
+        return .Err(AdsbAisError.new(.InvalidFrameLength, "Mode-S frame must be exactly 14 bytes"))
+    }
+    .Ok(modes_crc24(frame))
+}
+
+/// Verifies that `frame` is 14 bytes long and has a zero 24-bit Mode-S CRC syndrome.
+pub fn verify_modes_crc(frame: std.bytes.Bytes) -> bool {
+    if frame.len() != MODES_FRAME_BYTES {
+        return false
+    }
+    modes_crc24(frame) == 0u32
+}
+
+/// Result of attempting single-bit Mode-S CRC syndrome error correction on a 14-byte frame.
+pub struct ModesCorrection {
+    pub frame: std.bytes.Bytes,
+    pub corrected: bool,
+    pub flipped_bit: u8,
+}
+
+/// Verifies or corrects up to one bit error in a 14-byte Mode-S frame via exact 24-bit syndrome matching.
+pub fn correct_single_bit_error(frame: std.bytes.Bytes) -> Result<ModesCorrection, AdsbAisError> {
+    if frame.len() != MODES_FRAME_BYTES {
+        return .Err(AdsbAisError.new(.InvalidFrameLength, "Mode-S frame must be exactly 14 bytes"))
+    }
+    let syn = modes_crc24(frame)
+    if syn == 0u32 {
+        let copy = clone_bytes(frame)
+        return .Ok(ModesCorrection {
+            frame: move copy,
+            corrected: false,
+            flipped_bit: 0u8,
+        })
+    }
+    // Single-bit syndrome at bit 111 (LSB of byte 13) is x^24 mod G = 0xFFF409;
+    // stepping from bit 111 down to bit 0 multiplies the syndrome by x mod G each step.
+    let bit_syn = MODES_CRC_POLY
+    let found = false
+    let found_bit = 0u64
+    let step = 0u64
+    while step < MODES_FRAME_BITS {
+        let bit_idx = (MODES_FRAME_BITS - 1u64) - step
+        if bit_syn == syn {
+            found = true
+            found_bit = bit_idx
+            break
+        }
+        if (bit_syn & 0x800000u32) != 0u32 {
+            bit_syn = ((bit_syn << 1u32) ^ MODES_CRC_POLY) & 0xffffffu32
+        } else {
+            bit_syn = (bit_syn << 1u32) & 0xffffffu32
+        }
+        step += 1u64
+    }
+    if !found {
+        return .Err(AdsbAisError.new(.UncorrectableError, "Mode-S syndrome does not match any single-bit error"))
+    }
+    let fixed = clone_bytes(frame)
+    let byte_idx = found_bit / 8u64
+    let bit_in_byte = 7u64 - (found_bit % 8u64)
+    let mask = (1u64 << bit_in_byte).to_u8()
+    let rebuilt = std.bytes.Bytes.with_capacity(MODES_FRAME_BYTES)
+    for i in 0u64..MODES_FRAME_BYTES {
+        let b = fixed.byte(i)
+        if i == byte_idx {
+            rebuilt.push_byte(b ^ mask)
+        } else {
+            rebuilt.push_byte(b)
+        }
+    }
+    if !verify_modes_crc(rebuilt) {
+        return .Err(AdsbAisError.new(.UncorrectableError, "Mode-S single-bit correction failed verification"))
+    }
+    .Ok(ModesCorrection {
+        frame: move rebuilt,
+        corrected: true,
+        flipped_bit: found_bit.to_u8(),
+    })
+}
+
+/// Parses an AVR hex Mode-S string (`*<28 hex chars>;` with optional trailing CR/LF) into 14 raw bytes.
+pub fn parse_avr_hex(raw: str) -> Result<std.bytes.Bytes, AdsbAisError> {
+    if raw.len() == 0u64 {
+        return .Err(AdsbAisError.new(.EmptyInput, "empty AVR hex input"))
+    }
+    let end = raw.len()
+    while end > 0u64 && (raw.byte(end - 1u64) == 10u8 || raw.byte(end - 1u64) == 13u8) {
+        end -= 1u64
+    }
+    if end != 30u64 {
+        return .Err(AdsbAisError.new(.InvalidAvrFraming, "AVR 112-bit frame must be 30 chars (* + 28 hex + ;)"))
+    }
+    if raw.byte(0u64) != 42u8 || raw.byte(end - 1u64) != 59u8 {
+        return .Err(AdsbAisError.new(.InvalidAvrFraming, "AVR frame must start with '*' and end with ';'"))
+    }
+    let out = std.bytes.Bytes.with_capacity(MODES_FRAME_BYTES)
+    for i in 0u64..MODES_FRAME_BYTES {
+        let hi = match parse_hex_nibble(raw.byte(1u64 + i * 2u64)) {
+            .Some(v) => v,
+            .None => return .Err(AdsbAisError.new(.InvalidHex, "invalid high hex digit in AVR frame")),
+        }
+        let lo = match parse_hex_nibble(raw.byte(2u64 + i * 2u64)) {
+            .Some(v) => v,
+            .None => return .Err(AdsbAisError.new(.InvalidHex, "invalid low hex digit in AVR frame")),
+        }
+        out.push_byte((hi << 4u8) | lo)
+    }
+    .Ok(move out)
+}
+
+/// Formats a 14-byte Mode-S frame as an uppercase AVR hex string (`*<28 HEX>;`).
+pub fn format_avr_hex(frame: std.bytes.Bytes) -> Result<str, AdsbAisError> {
+    if frame.len() != MODES_FRAME_BYTES {
+        return .Err(AdsbAisError.new(.InvalidFrameLength, "Mode-S frame must be exactly 14 bytes"))
+    }
+    let out = std.bytes.Bytes.with_capacity(30u64)
+    out.push_byte(42u8)
+    for i in 0u64..MODES_FRAME_BYTES {
+        let b = frame.byte(i)
+        push_hex_upper(mut out, (b >> 4u8) & 0x0fu8)
+        push_hex_upper(mut out, b & 0x0fu8)
+    }
+    out.push_byte(59u8)
+    .Ok(bytes_to_str_lossy(out))
+}
+
+/// Formats a 24-bit ICAO address as 6 uppercase hexadecimal characters.
+pub fn format_icao24(icao24: u32) -> str {
+    let v = icao24 & 0xffffffu32
+    let out = std.bytes.Bytes.with_capacity(6u64)
+    push_hex_upper(mut out, ((v >> 20u32) & 0x0fu32).to_u8())
+    push_hex_upper(mut out, ((v >> 16u32) & 0x0fu32).to_u8())
+    push_hex_upper(mut out, ((v >> 12u32) & 0x0fu32).to_u8())
+    push_hex_upper(mut out, ((v >> 8u32) & 0x0fu32).to_u8())
+    push_hex_upper(mut out, ((v >> 4u32) & 0x0fu32).to_u8())
+    push_hex_upper(mut out, (v & 0x0fu32).to_u8())
+    bytes_to_str_lossy(out)
+}
+
+/// Decoded 112-bit Mode-S Extended Squitter frame (DF 17 or DF 18).
+pub struct ModeSFrame {
+    pub df: u8,
+    pub ca: u8,
+    pub icao24: u32,
+    pub me: std.bytes.Bytes,
+    pub crc: u32,
+}
+
+/// Constructs a validated `ModeSFrame` for DF 17/18 and computes its exact 24-bit Mode-S CRC.
+pub fn ModeSFrame.new(
+    df: u8,
+    ca: u8,
+    icao24: u32,
+    me: std.bytes.Bytes,
+) -> Result<ModeSFrame, AdsbAisError> {
+    if df != MODES_DF_ADSB && df != MODES_DF_TISB {
+        return .Err(AdsbAisError.new(.UnsupportedDownlinkFormat, "Mode-S Extended Squitter requires DF 17 or 18"))
+    }
+    if ca > 7u8 {
+        return .Err(AdsbAisError.new(.OutOfRange, "Mode-S CA/CF field must be in 0..=7"))
+    }
+    if icao24 > 0xffffffu32 {
+        return .Err(AdsbAisError.new(.OutOfRange, "ICAO24 address must be <= 0xFFFFFF"))
+    }
+    if me.len() != 7u64 {
+        return .Err(AdsbAisError.new(.InvalidFrameLength, "Mode-S ME payload must be exactly 7 bytes"))
+    }
+    let prefix = build_modes_prefix(df, ca, icao24, me)
+    let crc = modes_crc24(prefix)
+    let me_copy = clone_bytes(me)
+    .Ok(ModeSFrame {
+        df: df,
+        ca: ca,
+        icao24: icao24,
+        me: move me_copy,
+        crc: crc,
+    })
+}
+
+/// Returns the 5-bit ADS-B Type Code (`TC`) from the ME payload.
+pub fn ModeSFrame.type_code(frame: ModeSFrame) -> u8 {
+    if frame.me.len() == 0u64 {
+        return 0u8
+    }
+    (frame.me.byte(0u64) >> 3u8) & 0x1fu8
+}
+
+/// Returns the 6-character uppercase hexadecimal ICAO24 identifier string.
+pub fn ModeSFrame.icao_hex(frame: ModeSFrame) -> str {
+    bm_adsb_ais.format_icao24(frame.icao24)
+}
+
+/// Encodes a `ModeSFrame` into 14 wire bytes including its computed 24-bit CRC parity.
+pub fn ModeSFrame.encode(frame: ModeSFrame) -> Result<std.bytes.Bytes, AdsbAisError> {
+    if frame.df != MODES_DF_ADSB && frame.df != MODES_DF_TISB {
+        return .Err(AdsbAisError.new(.UnsupportedDownlinkFormat, "Mode-S Extended Squitter requires DF 17 or 18"))
+    }
+    if frame.ca > 7u8 || frame.icao24 > 0xffffffu32 {
+        return .Err(AdsbAisError.new(.OutOfRange, "Mode-S header fields out of range"))
+    }
+    if frame.me.len() != 7u64 {
+        return .Err(AdsbAisError.new(.InvalidFrameLength, "Mode-S ME payload must be 7 bytes"))
+    }
+    let prefix = build_modes_prefix(frame.df, frame.ca, frame.icao24, frame.me)
+    let crc = modes_crc24(prefix)
+    let out = std.bytes.Bytes.with_capacity(MODES_FRAME_BYTES)
+    for i in 0u64..11u64 {
+        out.push_byte(prefix.byte(i))
+    }
+    out.push_byte(((crc >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((crc >> 8u32) & 0xffu32).to_u8())
+    out.push_byte((crc & 0xffu32).to_u8())
+    .Ok(move out)
+}
+
+/// Decodes and CRC-verifies a 14-byte Mode-S Extended Squitter (DF 17/18) wire frame.
+pub fn ModeSFrame.decode(raw: std.bytes.Bytes) -> Result<ModeSFrame, AdsbAisError> {
+    if raw.len() == 0u64 {
+        return .Err(AdsbAisError.new(.EmptyInput, "empty Mode-S frame"))
+    }
+    if raw.len() != MODES_FRAME_BYTES {
+        return .Err(AdsbAisError.new(.InvalidFrameLength, "Mode-S frame must be exactly 14 bytes"))
+    }
+    if !verify_modes_crc(raw) {
+        return .Err(AdsbAisError.new(.CrcMismatch, "Mode-S 24-bit CRC verification failed"))
+    }
+    let b0 = raw.byte(0u64)
+    let df = (b0 >> 3u8) & 0x1fu8
+    let ca = b0 & 0x07u8
+    if df != MODES_DF_ADSB && df != MODES_DF_TISB {
+        return .Err(AdsbAisError.new(.UnsupportedDownlinkFormat, "unsupported Mode-S downlink format (expected 17 or 18)"))
+    }
+    let icao24 = (raw.byte(1u64).to_u32() << 16u32)
+        | (raw.byte(2u64).to_u32() << 8u32)
+        | raw.byte(3u64).to_u32()
+    let me = std.bytes.Bytes.with_capacity(7u64)
+    for i in 4u64..11u64 {
+        me.push_byte(raw.byte(i))
+    }
+    let crc = (raw.byte(11u64).to_u32() << 16u32)
+        | (raw.byte(12u64).to_u32() << 8u32)
+        | raw.byte(13u64).to_u32()
+    .Ok(ModeSFrame {
+        df: df,
+        ca: ca,
+        icao24: icao24,
+        me: move me,
+        crc: crc,
+    })
+}
+
+/// Decodes a Mode-S Extended Squitter frame directly from an AVR hex string (`*...;`).
+pub fn ModeSFrame.decode_avr(raw: str) -> Result<ModeSFrame, AdsbAisError> {
+    let bytes = parse_avr_hex(raw)?
+    ModeSFrame.decode(bytes)
+}
+
+/// Encodes a `ModeSFrame` directly to an uppercase AVR hex string (`*...;`).
+pub fn ModeSFrame.encode_avr(frame: ModeSFrame) -> Result<str, AdsbAisError> {
+    let wire = frame.encode()?
+    format_avr_hex(wire)
+}
+
+/// Encodes an up-to-8-character aircraft callsign (`A-Z`, `0-9`, space) into 6 packed 6-bit ICAO bytes.
+pub fn encode_callsign(callsign: str) -> Result<std.bytes.Bytes, AdsbAisError> {
+    if callsign.len() > 8u64 {
+        return .Err(AdsbAisError.new(.InvalidCallsign, "ADS-B callsign cannot exceed 8 characters"))
+    }
+    let codes: [u8; 8] = [32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8]
+    for i in 0u64..callsign.len() {
+        let b = callsign.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            codes[i] = b - 64u8
+        } else if b >= 48u8 && b <= 57u8 {
+            codes[i] = b
+        } else if b == 32u8 {
+            codes[i] = 32u8
+        } else {
+            return .Err(AdsbAisError.new(.InvalidCallsign, "ADS-B callsign allows only uppercase A-Z, 0-9, and space"))
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(6u64)
+    let w0 = (codes[0u64].to_u32() << 18u32)
+        | (codes[1u64].to_u32() << 12u32)
+        | (codes[2u64].to_u32() << 6u32)
+        | codes[3u64].to_u32()
+    let w1 = (codes[4u64].to_u32() << 18u32)
+        | (codes[5u64].to_u32() << 12u32)
+        | (codes[6u64].to_u32() << 6u32)
+        | codes[7u64].to_u32()
+    out.push_byte(((w0 >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((w0 >> 8u32) & 0xffu32).to_u8())
+    out.push_byte((w0 & 0xffu32).to_u8())
+    out.push_byte(((w1 >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((w1 >> 8u32) & 0xffu32).to_u8())
+    out.push_byte((w1 & 0xffu32).to_u8())
+    .Ok(move out)
+}
+
+/// Decodes 6 packed 6-bit ICAO bytes into a right-trimmed aircraft callsign string.
+pub fn decode_callsign(bytes: std.bytes.Bytes) -> Result<str, AdsbAisError> {
+    if bytes.len() != 6u64 {
+        return .Err(AdsbAisError.new(.InvalidCallsign, "packed ADS-B callsign must be exactly 6 bytes"))
+    }
+    let w0 = (bytes.byte(0u64).to_u32() << 16u32)
+        | (bytes.byte(1u64).to_u32() << 8u32)
+        | bytes.byte(2u64).to_u32()
+    let w1 = (bytes.byte(3u64).to_u32() << 16u32)
+        | (bytes.byte(4u64).to_u32() << 8u32)
+        | bytes.byte(5u64).to_u32()
+    let codes: [u8; 8] = [
+        ((w0 >> 18u32) & 0x3fu32).to_u8(),
+        ((w0 >> 12u32) & 0x3fu32).to_u8(),
+        ((w0 >> 6u32) & 0x3fu32).to_u8(),
+        (w0 & 0x3fu32).to_u8(),
+        ((w1 >> 18u32) & 0x3fu32).to_u8(),
+        ((w1 >> 12u32) & 0x3fu32).to_u8(),
+        ((w1 >> 6u32) & 0x3fu32).to_u8(),
+        (w1 & 0x3fu32).to_u8(),
+    ]
+    let chars: [u8; 8] = [32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8]
+    for i in 0u64..8u64 {
+        let c = codes[i]
+        if c >= 1u8 && c <= 26u8 {
+            chars[i] = c + 64u8
+        } else if c == 32u8 || c == 0u8 {
+            chars[i] = 32u8
+        } else if c >= 48u8 && c <= 57u8 {
+            chars[i] = c
+        } else {
+            return .Err(AdsbAisError.new(.InvalidCallsign, "invalid 6-bit ICAO character code in callsign"))
+        }
+    }
+    let end = 8u64
+    while end > 0u64 && chars[end - 1u64] == 32u8 {
+        end -= 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0u64..end {
+        out.push_byte(chars[i])
+    }
+    .Ok(bytes_to_str_lossy(out))
+}
+
+/// Decoded ADS-B TC 1..4 Aircraft Identification and Emitter Category message.
+pub struct AdsbIdentification {
+    pub icao24: u32,
+    pub type_code: u8,
+    pub emitter_category: u8,
+    pub callsign: str,
+}
+
+/// Encodes an ADS-B TC 1..4 Aircraft Identification message into a DF 17 `ModeSFrame`.
+pub fn encode_adsb_identification(id: AdsbIdentification) -> Result<ModeSFrame, AdsbAisError> {
+    if id.type_code < 1u8 || id.type_code > 4u8 {
+        return .Err(AdsbAisError.new(.UnsupportedTypeCode, "ADS-B identification requires TC 1..=4"))
+    }
+    if id.emitter_category > 7u8 {
+        return .Err(AdsbAisError.new(.OutOfRange, "emitter category must be in 0..=7"))
+    }
+    let packed = encode_callsign(id.callsign)?
+    let me = std.bytes.Bytes.with_capacity(7u64)
+    me.push_byte(((id.type_code & 0x1fu8) << 3u8) | (id.emitter_category & 0x07u8))
+    for i in 0u64..6u64 {
+        me.push_byte(packed.byte(i))
+    }
+    ModeSFrame.new(MODES_DF_ADSB, 5u8, id.icao24, me)
+}
+
+/// Decodes an ADS-B TC 1..4 Aircraft Identification message from a verified `ModeSFrame`.
+pub fn decode_adsb_identification(frame: ModeSFrame) -> Result<AdsbIdentification, AdsbAisError> {
+    let tc = frame.type_code()
+    if tc < 1u8 || tc > 4u8 {
+        return .Err(AdsbAisError.new(.UnsupportedTypeCode, "expected ADS-B TC 1..=4 for identification"))
+    }
+    let ec = frame.me.byte(0u64) & 0x07u8
+    let cs_bytes = std.bytes.Bytes.with_capacity(6u64)
+    for i in 1u64..7u64 {
+        cs_bytes.push_byte(frame.me.byte(i))
+    }
+    let callsign = decode_callsign(cs_bytes)?
+    .Ok(AdsbIdentification {
+        icao24: frame.icao24,
+        type_code: tc,
+        emitter_category: ec,
+        callsign: callsign,
+    })
+}
+
+/// Decodes a 12-bit ADS-B barometric altitude field (`Q=1` 25 ft mode or `Q=0` Gillham 100 ft Gray code).
+pub fn decode_baro_altitude_12bit(alt12: u16) -> Result<Option<i32>, AdsbAisError> {
+    let a = alt12 & 0x0fffu16
+    if a == 0u16 {
+        return .Ok(.None)
+    }
+    let q_bit = (a & 0x0010u16) != 0u16
+    if q_bit {
+        let hi = (a >> 5u16) & 0x007fu16
+        let lo = a & 0x000fu16
+        let n = ((hi << 4u16) | lo).to_i32()
+        return .Ok(.Some(n * 25i32 - 1000i32))
+    }
+    // Q=0: Gillham 100 ft Gray code layout in 12-bit DF17 ALT:
+    // b11=C1, b10=A1, b9=C2, b8=A2, b7=C4, b6=A4, b5=B1, b4=Q(0), b3=B2, b2=D2, b1=B4, b0=D4
+    let c1 = (a >> 11u16) & 1u16
+    let a1 = (a >> 10u16) & 1u16
+    let c2 = (a >> 9u16) & 1u16
+    let a2 = (a >> 8u16) & 1u16
+    let c4 = (a >> 7u16) & 1u16
+    let a4 = (a >> 6u16) & 1u16
+    let b1 = (a >> 5u16) & 1u16
+    let b2 = (a >> 3u16) & 1u16
+    let d2 = (a >> 2u16) & 1u16
+    let b4 = (a >> 1u16) & 1u16
+    let d4 = a & 1u16
+
+    let gray_500 = (d2 << 7u16)
+        | (d4 << 6u16)
+        | (a1 << 5u16)
+        | (a2 << 4u16)
+        | (a4 << 3u16)
+        | (b1 << 2u16)
+        | (b2 << 1u16)
+        | b4
+    let five_hundreds = gray_to_bin_u16(gray_500)
+
+    let gray_100 = (c1 << 2u16) | (c2 << 1u16) | c4
+    let one_hundreds = gray_to_bin_u16(gray_100)
+    if one_hundreds == 0u16 || one_hundreds == 5u16 || one_hundreds == 6u16 {
+        return .Err(AdsbAisError.new(.InvalidAltitude, "invalid Gillham C-bits in 100 ft altitude"))
+    }
+    if one_hundreds == 7u16 {
+        one_hundreds = 5u16
+    }
+    if (five_hundreds & 1u16) != 0u16 {
+        one_hundreds = 6u16 - one_hundreds
+    }
+    let alt_ft = five_hundreds.to_i32() * 500i32 + one_hundreds.to_i32() * 100i32 - 1300i32
+    .Ok(.Some(alt_ft))
+}
+
+/// Encodes a barometric altitude in feet (`-1000..=50175`, 25 ft resolution) into a Q=1 12-bit field.
+pub fn encode_baro_altitude_25ft(alt_ft: i32) -> Result<u16, AdsbAisError> {
+    if alt_ft < -1000i32 || alt_ft > 50175i32 {
+        return .Err(AdsbAisError.new(.InvalidAltitude, "25 ft baro altitude must be in -1000..=50175 ft"))
+    }
+    let n = ((alt_ft + 1000i32 + 12i32) / 25i32).to_u16()
+    if n > 2047u16 {
+        return .Err(AdsbAisError.new(.InvalidAltitude, "25 ft altitude index overflow"))
+    }
+    let hi = (n >> 4u16) & 0x007fu16
+    let lo = n & 0x000fu16
+    .Ok((hi << 5u16) | 0x0010u16 | lo)
+}
+
+/// Encodes a barometric altitude in feet (`-1200..=126700`, 100 ft resolution) into a Q=0 Gillham 12-bit field.
+pub fn encode_baro_altitude_gillham(alt_ft: i32) -> Result<u16, AdsbAisError> {
+    if alt_ft < -1200i32 || alt_ft > 126700i32 {
+        return .Err(AdsbAisError.new(.InvalidAltitude, "Gillham 100 ft altitude out of range"))
+    }
+    let steps = (alt_ft + 1200i32) / 100i32
+    let five_hundreds = (steps / 5i32).to_u16()
+    let rem = (steps % 5i32).to_u16()
+    let one_hundreds = rem + 1u16
+    if (five_hundreds & 1u16) != 0u16 {
+        one_hundreds = 6u16 - one_hundreds
+    }
+    let c_bin = if one_hundreds == 5u16 { 7u16 } else { one_hundreds }
+    let gray_100 = c_bin ^ (c_bin >> 1u16)
+    let gray_500 = five_hundreds ^ (five_hundreds >> 1u16)
+
+    let c1 = (gray_100 >> 2u16) & 1u16
+    let c2 = (gray_100 >> 1u16) & 1u16
+    let c4 = gray_100 & 1u16
+
+    let d2 = (gray_500 >> 7u16) & 1u16
+    let d4 = (gray_500 >> 6u16) & 1u16
+    let a1 = (gray_500 >> 5u16) & 1u16
+    let a2 = (gray_500 >> 4u16) & 1u16
+    let a4 = (gray_500 >> 3u16) & 1u16
+    let b1 = (gray_500 >> 2u16) & 1u16
+    let b2 = (gray_500 >> 1u16) & 1u16
+    let b4 = gray_500 & 1u16
+
+    let alt12 = (c1 << 11u16)
+        | (a1 << 10u16)
+        | (c2 << 9u16)
+        | (a2 << 8u16)
+        | (c4 << 7u16)
+        | (a4 << 6u16)
+        | (b1 << 5u16)
+        | (b2 << 3u16)
+        | (d2 << 2u16)
+        | (b4 << 1u16)
+        | d4
+    .Ok(alt12)
+}
+
+/// Computes the ICAO RTCA DO-260B CPR longitude zone count `NL(lat)` (`1..=59`).
+pub fn cpr_nl(lat_deg: f64) -> u64 {
+    let alat = std.f64.abs(lat_deg)
+    let table: [f64; 58] = [
+        87.000000000000f64,
+        86.535369975121f64,
+        85.755416209444f64,
+        84.891661907021f64,
+        83.991735629806f64,
+        83.071994447198f64,
+        82.139569805106f64,
+        81.198013492719f64,
+        80.249232132805f64,
+        79.294282254569f64,
+        78.333740829227f64,
+        77.367894613282f64,
+        76.396843907945f64,
+        75.420562566534f64,
+        74.438934157251f64,
+        73.451774416679f64,
+        72.458845447289f64,
+        71.459864730290f64,
+        70.454510749876f64,
+        69.442426311440f64,
+        68.423220220833f64,
+        67.396467740847f64,
+        66.361710083826f64,
+        65.318453096821f64,
+        64.266165225674f64,
+        63.204274793819f64,
+        62.132166592103f64,
+        61.049177742464f64,
+        59.954592766940f64,
+        58.847637761485f64,
+        57.727473538661f64,
+        56.593187562059f64,
+        55.443784444950f64,
+        54.278174722729f64,
+        53.095161527960f64,
+        51.893424691688f64,
+        50.671501655538f64,
+        49.427764392557f64,
+        48.160391280966f64,
+        46.867332524987f64,
+        45.546267226602f64,
+        44.194549514193f64,
+        42.809140122436f64,
+        41.386518322602f64,
+        39.922566843339f64,
+        38.412418924123f64,
+        36.850251075935f64,
+        35.228995977964f64,
+        33.539934362985f64,
+        31.772097076811f64,
+        29.911356857318f64,
+        27.938987101219f64,
+        25.829247070588f64,
+        23.545044865571f64,
+        21.029394926028f64,
+        18.186263570713f64,
+        14.828174368687f64,
+        10.470471299968f64,
+    ]
+    for i in 0u64..58u64 {
+        if alat >= table[i] {
+            return i + 1u64
+        }
+    }
+    59u64
+}
+
+/// 17-bit CPR encoded latitude and longitude pair for either an even or odd airborne frame.
+@derive(Copy, Eq)
+pub struct CprEncoded {
+    pub odd: bool,
+    pub lat_cpr: u32,
+    pub lon_cpr: u32,
+}
+
+/// Decoded WGS-84 geographic latitude and longitude in signed decimal degrees.
+@derive(Copy)
+pub struct CprPosition {
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+}
+
+/// Encodes airborne latitude (`-90..=90`) and longitude (`-180..=180`) into 17-bit even or odd CPR integers.
+pub fn cpr_encode_airborne(lat_deg: f64, lon_deg: f64, odd: bool) -> Result<CprEncoded, AdsbAisError> {
+    if !std.f64.is_finite(lat_deg) || !std.f64.is_finite(lon_deg) {
+        return .Err(AdsbAisError.new(.InvalidCprInput, "CPR coordinates must be finite"))
+    }
+    if lat_deg < -90.0f64 || lat_deg > 90.0f64 || lon_deg < -180.0f64 || lon_deg > 180.0f64 {
+        return .Err(AdsbAisError.new(.OutOfRange, "CPR coordinates out of valid lat/lon bounds"))
+    }
+    let dlat = if odd { 360.0f64 / 59.0f64 } else { 360.0f64 / 60.0f64 }
+    let yz_f = std.f64.floor(CPR_SCALE_F64 * (f64_mod_pos(lat_deg, dlat) / dlat) + 0.5f64)
+    let yz = (yz_f.to_i64() & 0x1ffffi64).to_u32()
+    let rlat = dlat * ((yz.to_f64() / CPR_SCALE_F64) + std.f64.floor(lat_deg / dlat))
+    let nl = cpr_nl(rlat)
+    let ni = if odd {
+        if nl > 1u64 { nl - 1u64 } else { 1u64 }
+    } else {
+        if nl > 0u64 { nl } else { 1u64 }
+    }
+    let dlon = 360.0f64 / ni.to_f64()
+    let xz_f = std.f64.floor(CPR_SCALE_F64 * (f64_mod_pos(lon_deg, dlon) / dlon) + 0.5f64)
+    let xz = (xz_f.to_i64() & 0x1ffffi64).to_u32()
+    .Ok(CprEncoded {
+        odd: odd,
+        lat_cpr: yz,
+        lon_cpr: xz,
+    })
+}
+
+/// Decoded ADS-B TC 9..18 Airborne Position (Barometric Altitude + CPR) frame payload.
+@derive(Copy, Eq)
+pub struct AdsbAirbornePosition {
+    pub icao24: u32,
+    pub type_code: u8,
+    pub surveillance_status: u8,
+    pub single_antenna: bool,
+    pub has_altitude: bool,
+    pub altitude_ft: i32,
+    pub time_flag: bool,
+    pub cpr_odd: bool,
+    pub cpr_lat: u32,
+    pub cpr_lon: u32,
+}
+
+/// Encodes an ADS-B TC 9..18 Airborne Position message into a DF 17 `ModeSFrame`.
+pub fn encode_adsb_position(pos: AdsbAirbornePosition) -> Result<ModeSFrame, AdsbAisError> {
+    if pos.type_code < 9u8 || pos.type_code > 18u8 {
+        return .Err(AdsbAisError.new(.UnsupportedTypeCode, "ADS-B baro airborne position requires TC 9..=18"))
+    }
+    if pos.surveillance_status > 3u8 {
+        return .Err(AdsbAisError.new(.OutOfRange, "surveillance status must be in 0..=3"))
+    }
+    if pos.cpr_lat > 0x1ffffu32 || pos.cpr_lon > 0x1ffffu32 {
+        return .Err(AdsbAisError.new(.InvalidCprInput, "CPR lat/lon must fit in 17 bits"))
+    }
+    let alt12 = if !pos.has_altitude {
+        0u16
+    } else if pos.altitude_ft >= -1000i32 && pos.altitude_ft <= 50175i32 {
+        encode_baro_altitude_25ft(pos.altitude_ft)?
+    } else {
+        encode_baro_altitude_gillham(pos.altitude_ft)?
+    }
+    let me = std.bytes.Bytes.with_capacity(7u64)
+    let saf_bit = if pos.single_antenna { 1u8 } else { 0u8 }
+    me.push_byte(((pos.type_code & 0x1fu8) << 3u8) | ((pos.surveillance_status & 0x03u8) << 1u8) | saf_bit)
+    me.push_byte(((alt12 >> 4u16) & 0xffu16).to_u8())
+    let t_bit = if pos.time_flag { 1u8 } else { 0u8 }
+    let f_bit = if pos.cpr_odd { 1u8 } else { 0u8 }
+    let lat_hi2 = ((pos.cpr_lat >> 15u32) & 0x03u32).to_u8()
+    me.push_byte((((alt12 & 0x0fu16).to_u8()) << 4u8) | (t_bit << 3u8) | (f_bit << 2u8) | lat_hi2)
+    me.push_byte(((pos.cpr_lat >> 7u32) & 0xffu32).to_u8())
+    let lat_lo7 = ((pos.cpr_lat & 0x7fu32) << 1u32).to_u8()
+    let lon_hi1 = ((pos.cpr_lon >> 16u32) & 0x01u32).to_u8()
+    me.push_byte(lat_lo7 | lon_hi1)
+    me.push_byte(((pos.cpr_lon >> 8u32) & 0xffu32).to_u8())
+    me.push_byte((pos.cpr_lon & 0xffu32).to_u8())
+    ModeSFrame.new(MODES_DF_ADSB, 5u8, pos.icao24, me)
+}
+
+/// Decodes an ADS-B TC 9..18 Airborne Position message from a verified `ModeSFrame`.
+pub fn decode_adsb_position(frame: ModeSFrame) -> Result<AdsbAirbornePosition, AdsbAisError> {
+    let tc = frame.type_code()
+    if tc < 9u8 || tc > 18u8 {
+        return .Err(AdsbAisError.new(.UnsupportedTypeCode, "expected ADS-B TC 9..=18 for airborne position"))
+    }
+    let b0 = frame.me.byte(0u64)
+    let ss = (b0 >> 1u8) & 0x03u8
+    let saf = (b0 & 0x01u8) != 0u8
+    let b1 = frame.me.byte(1u64)
+    let b2 = frame.me.byte(2u64)
+    let b3 = frame.me.byte(3u64)
+    let b4 = frame.me.byte(4u64)
+    let b5 = frame.me.byte(5u64)
+    let b6 = frame.me.byte(6u64)
+    let alt12 = (b1.to_u16() << 4u16) | ((b2 >> 4u8).to_u16() & 0x0fu16)
+    let alt_opt = decode_baro_altitude_12bit(alt12)?
+    let has_alt = match alt_opt { .Some(_) => true, .None => false }
+    let alt_ft = match alt_opt { .Some(v) => v, .None => 0i32 }
+    let time_flag = (b2 & 0x08u8) != 0u8
+    let cpr_odd = (b2 & 0x04u8) != 0u8
+    let cpr_lat = ((b2 & 0x03u8).to_u32() << 15u32)
+        | (b3.to_u32() << 7u32)
+        | ((b4 >> 1u8).to_u32() & 0x7fu32)
+    let cpr_lon = ((b4 & 0x01u8).to_u32() << 16u32)
+        | (b5.to_u32() << 8u32)
+        | b6.to_u32()
+    .Ok(AdsbAirbornePosition {
+        icao24: frame.icao24,
+        type_code: tc,
+        surveillance_status: ss,
+        single_antenna: saf,
+        has_altitude: has_alt,
+        altitude_ft: alt_ft,
+        time_flag: time_flag,
+        cpr_odd: cpr_odd,
+        cpr_lat: cpr_lat,
+        cpr_lon: cpr_lon,
+    })
+}
+
+/// Performs global airborne CPR decoding from an even/odd frame pair, choosing either the even or odd frame as newer.
+pub fn cpr_decode_global_with_recency(
+    even_frame: AdsbAirbornePosition,
+    odd_frame: AdsbAirbornePosition,
+    odd_newer: bool,
+) -> Result<CprPosition, AdsbAisError> {
+    if even_frame.cpr_odd || !odd_frame.cpr_odd {
+        return .Err(AdsbAisError.new(.InvalidCprInput, "cpr_decode_global requires an even frame followed by an odd frame"))
+    }
+    if even_frame.cpr_lat > 0x1ffffu32 || even_frame.cpr_lon > 0x1ffffu32
+        || odd_frame.cpr_lat > 0x1ffffu32 || odd_frame.cpr_lon > 0x1ffffu32
+    {
+        return .Err(AdsbAisError.new(.InvalidCprInput, "CPR fields exceed 17-bit ceiling"))
+    }
+    let dlat0 = 360.0f64 / 60.0f64
+    let dlat1 = 360.0f64 / 59.0f64
+    let lat_cpr0 = even_frame.cpr_lat.to_f64() / CPR_SCALE_F64
+    let lat_cpr1 = odd_frame.cpr_lat.to_f64() / CPR_SCALE_F64
+    let j = std.f64.floor(59.0f64 * lat_cpr0 - 60.0f64 * lat_cpr1 + 0.5f64).to_i64()
+
+    let rlat0 = dlat0 * (i64_mod_pos(j, 60i64).to_f64() + lat_cpr0)
+    let rlat1 = dlat1 * (i64_mod_pos(j, 59i64).to_f64() + lat_cpr1)
+    if rlat0 >= 270.0f64 {
+        rlat0 = rlat0 - 360.0f64
+    }
+    if rlat1 >= 270.0f64 {
+        rlat1 = rlat1 - 360.0f64
+    }
+    let nl0 = cpr_nl(rlat0)
+    let nl1 = cpr_nl(rlat1)
+    if nl0 != nl1 {
+        return .Err(AdsbAisError.new(.CprZoneMismatch, "CPR even and odd frames lie in different NL latitude zones"))
+    }
+
+    let lon_cpr0 = even_frame.cpr_lon.to_f64() / CPR_SCALE_F64
+    let lon_cpr1 = odd_frame.cpr_lon.to_f64() / CPR_SCALE_F64
+    let nl_f = nl0.to_f64()
+    let m = std.f64.floor(lon_cpr0 * (nl_f - 1.0f64) - lon_cpr1 * nl_f + 0.5f64).to_i64()
+
+    let lat = if odd_newer { rlat1 } else { rlat0 }
+    let ni = if odd_newer {
+        if nl0 > 1u64 { nl0 - 1u64 } else { 1u64 }
+    } else {
+        if nl0 > 0u64 { nl0 } else { 1u64 }
+    }
+    let dlon = 360.0f64 / ni.to_f64()
+    let lon_cpr = if odd_newer { lon_cpr1 } else { lon_cpr0 }
+    let lon = dlon * (i64_mod_pos(m, ni.to_i64()).to_f64() + lon_cpr)
+    if lon >= 180.0f64 {
+        lon = lon - 360.0f64
+    }
+    if lat < -90.0f64 || lat > 90.0f64 || lon < -180.0f64 || lon > 180.0f64 {
+        return .Err(AdsbAisError.new(.OutOfRange, "decoded CPR coordinate out of WGS-84 range"))
+    }
+    .Ok(CprPosition {
+        lat_deg: lat,
+        lon_deg: lon,
+    })
+}
+
+/// Performs global airborne CPR decoding from an even/odd `AdsbAirbornePosition` pair (even frame as reference).
+pub fn cpr_decode_global(
+    even_frame: AdsbAirbornePosition,
+    odd_frame: AdsbAirbornePosition,
+) -> Result<CprPosition, AdsbAisError> {
+    cpr_decode_global_with_recency(even_frame, odd_frame, false)
+}
+
+/// Decoded ADS-B TC 19 Airborne Velocity (Ground Speed Subtypes 1 and 2) payload.
+@derive(Copy)
+pub struct AdsbVelocity {
+    pub icao24: u32,
+    pub subtype: u8,
+    pub has_velocity: bool,
+    pub ew_knots: i32,
+    pub ns_knots: i32,
+    pub ground_speed_knots: f64,
+    pub heading_deg: f64,
+    pub has_vertical_rate: bool,
+    pub vertical_rate_fpm: i32,
+    pub vertical_rate_baro: bool,
+}
+
+/// Encodes an ADS-B TC 19 Airborne Velocity (ground speed subtype 1 or 2) message into a DF 17 `ModeSFrame`.
+pub fn encode_adsb_velocity(vel: AdsbVelocity) -> Result<ModeSFrame, AdsbAisError> {
+    if vel.subtype != 1u8 && vel.subtype != 2u8 {
+        return .Err(AdsbAisError.new(.InvalidVelocity, "ADS-B ground-speed velocity requires subtype 1 or 2"))
+    }
+    let mult = if vel.subtype == 2u8 { 4i32 } else { 1i32 }
+    let max_comp = 1022i32 * mult
+    let s_ew = 0u32
+    let v_ew = 0u32
+    let s_ns = 0u32
+    let v_ns = 0u32
+    if vel.has_velocity {
+        if vel.ew_knots < -max_comp || vel.ew_knots > max_comp || vel.ns_knots < -max_comp || vel.ns_knots > max_comp {
+            return .Err(AdsbAisError.new(.OutOfRange, "velocity component exceeds 10-bit ADS-B range"))
+        }
+        let ew_abs = if vel.ew_knots < 0i32 { s_ew = 1u32; -vel.ew_knots } else { vel.ew_knots }
+        let ns_abs = if vel.ns_knots < 0i32 { s_ns = 1u32; -vel.ns_knots } else { vel.ns_knots }
+        v_ew = ((ew_abs / mult) + 1i32).to_u32() & 0x3ffu32
+        v_ns = ((ns_abs / mult) + 1i32).to_u32() & 0x3ffu32
+    }
+    let vr_src = if vel.vertical_rate_baro { 1u32 } else { 0u32 }
+    let s_vr = 0u32
+    let vr_raw = 0u32
+    if vel.has_vertical_rate {
+        let vr_abs = if vel.vertical_rate_fpm < 0i32 { s_vr = 1u32; -vel.vertical_rate_fpm } else { vel.vertical_rate_fpm }
+        let vr_steps = (vr_abs + 32i32) / 64i32
+        if vr_steps > 510i32 {
+            return .Err(AdsbAisError.new(.OutOfRange, "vertical rate exceeds 9-bit ADS-B range"))
+        }
+        vr_raw = (vr_steps + 1i32).to_u32() & 0x1ffu32
+    }
+
+    let me = std.bytes.Bytes.with_capacity(7u64)
+    me.push_byte((19u8 << 3u8) | (vel.subtype & 0x07u8))
+    // Byte 1: IC(1)=0, IFR(1)=0, NACv(3)=0, S_ew(1), V_ew[9..8](2)
+    me.push_byte(((s_ew << 2u32) | ((v_ew >> 8u32) & 0x03u32)).to_u8())
+    // Byte 2: V_ew[7..0](8)
+    me.push_byte((v_ew & 0xffu32).to_u8())
+    // Byte 3: S_ns(1), V_ns[9..3](7)
+    me.push_byte(((s_ns << 7u32) | ((v_ns >> 3u32) & 0x7fu32)).to_u8())
+    // Byte 4: V_ns[2..0](3), VrSrc(1), S_vr(1), VR[8..6](3)
+    me.push_byte((((v_ns & 0x07u32) << 5u32) | (vr_src << 4u32) | (s_vr << 3u32) | ((vr_raw >> 6u32) & 0x07u32)).to_u8())
+    // Byte 5: VR[5..0](6), RESV_B(2)=0
+    me.push_byte(((vr_raw & 0x3fu32) << 2u32).to_u8())
+    // Byte 6: S_dif(1)=0, DIF(7)=0
+    me.push_byte(0u8)
+    ModeSFrame.new(MODES_DF_ADSB, 5u8, vel.icao24, me)
+}
+
+/// Decodes an ADS-B TC 19 Airborne Velocity (ground speed subtype 1 or 2) message from a verified `ModeSFrame`.
+pub fn decode_adsb_velocity(frame: ModeSFrame) -> Result<AdsbVelocity, AdsbAisError> {
+    let tc = frame.type_code()
+    if tc != 19u8 {
+        return .Err(AdsbAisError.new(.UnsupportedTypeCode, "expected ADS-B TC 19 for airborne velocity"))
+    }
+    let st = frame.me.byte(0u64) & 0x07u8
+    if st != 1u8 && st != 2u8 {
+        return .Err(AdsbAisError.new(.InvalidVelocity, "only TC 19 ground-speed subtypes 1 and 2 are supported"))
+    }
+    let mult = if st == 2u8 { 4i32 } else { 1i32 }
+    let b1 = frame.me.byte(1u64)
+    let b2 = frame.me.byte(2u64)
+    let b3 = frame.me.byte(3u64)
+    let b4 = frame.me.byte(4u64)
+    let b5 = frame.me.byte(5u64)
+
+    let s_ew = ((b1 >> 2u8) & 1u8) != 0u8
+    let v_ew = ((b1 & 0x03u8).to_u32() << 8u32) | b2.to_u32()
+    let s_ns = ((b3 >> 7u8) & 1u8) != 0u8
+    let v_ns = ((b3 & 0x7fu8).to_u32() << 3u32) | ((b4 >> 5u8).to_u32() & 0x07u32)
+
+    let has_vel = v_ew > 0u32 && v_ns > 0u32
+    let ew = if has_vel {
+        let mag = (v_ew - 1u32).to_i32() * mult
+        if s_ew { -mag } else { mag }
+    } else {
+        0i32
+    }
+    let ns = if has_vel {
+        let mag = (v_ns - 1u32).to_i32() * mult
+        if s_ns { -mag } else { mag }
+    } else {
+        0i32
+    }
+    let gs = if has_vel {
+        let ewf = ew.to_f64()
+        let nsf = ns.to_f64()
+        std.f64.sqrt(ewf * ewf + nsf * nsf)
+    } else {
+        0.0f64
+    }
+    let hdg = if has_vel && gs > 0.0f64 {
+        normalize_deg_360(std.f64.atan2(ew.to_f64(), ns.to_f64()) * RAD_TO_DEG)
+    } else {
+        0.0f64
+    }
+
+    let vr_baro = ((b4 >> 4u8) & 1u8) != 0u8
+    let s_vr = ((b4 >> 3u8) & 1u8) != 0u8
+    let vr_raw = ((b4 & 0x07u8).to_u32() << 6u32) | ((b5 >> 2u8).to_u32() & 0x3fu32)
+    let has_vr = vr_raw > 0u32
+    let vr_fpm = if has_vr {
+        let mag = (vr_raw - 1u32).to_i32() * 64i32
+        if s_vr { -mag } else { mag }
+    } else {
+        0i32
+    }
+    .Ok(AdsbVelocity {
+        icao24: frame.icao24,
+        subtype: st,
+        has_velocity: has_vel,
+        ew_knots: ew,
+        ns_knots: ns,
+        ground_speed_knots: gs,
+        heading_deg: hdg,
+        has_vertical_rate: has_vr,
+        vertical_rate_fpm: vr_fpm,
+        vertical_rate_baro: vr_baro,
+    })
+}
+
+/// Computes the 8-bit NMEA-0183 XOR checksum across all bytes of an AIS sentence body (between `!` and `*`).
+pub fn nmea_ais_checksum(body: str) -> u8 {
+    let acc = 0u8
+    for i in 0u64..body.len() {
+        acc = acc ^ body.byte(i)
+    }
+    acc
+}
+
+/// Verifies the `!` framing and `*XX` NMEA-0183 XOR checksum of a raw AIS sentence.
+pub fn verify_ais_checksum(sentence: str) -> bool {
+    let end = trim_crlf_end(sentence)
+    if end < 10u64 || end > MAX_AIS_SENTENCE_LEN {
+        return false
+    }
+    if sentence.byte(0u64) != 33u8 {
+        return false
+    }
+    let star = end - 3u64
+    if sentence.byte(star) != 42u8 {
+        return false
+    }
+    let hi = match parse_hex_nibble(sentence.byte(star + 1u64)) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let lo = match parse_hex_nibble(sentence.byte(star + 2u64)) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let expected = (hi << 4u8) | lo
+    let acc = 0u8
+    for i in 1u64..star {
+        acc = acc ^ sentence.byte(i)
+    }
+    acc == expected
+}
+
+/// 6-bit ASCII-armored AIS payload string plus trailing fill bit count (`0..=5`).
+pub struct AisArmoredPayload {
+    pub payload: str,
+    pub fill_bits: u8,
+}
+
+/// Bit-addressed MSB-first binary payload buffer for ITU-R M.1371 AIS messages.
+pub struct AisBitBuffer {
+    pub bytes: std.bytes.Bytes,
+    pub bit_len: u64,
+}
+
+/// Allocates a zero-initialized `AisBitBuffer` of exactly `bit_len` bits.
+pub fn AisBitBuffer.new(bit_len: u64) -> AisBitBuffer {
+    let byte_len = (bit_len + 7u64) / 8u64
+    let buf = std.bytes.Bytes.with_capacity(byte_len)
+    for _i in 0u64..byte_len {
+        buf.push_byte(0u8)
+    }
+    AisBitBuffer {
+        bytes: move buf,
+        bit_len: bit_len,
+    }
+}
+
+/// Reads an unsigned big-endian bitfield (`1..=32` bits) starting at `start_bit`.
+pub fn AisBitBuffer.read_u32(buf: AisBitBuffer, start_bit: u64, width: u64) -> Result<u32, AdsbAisError> {
+    if width == 0u64 || width > 32u64 || start_bit + width > buf.bit_len {
+        return .Err(AdsbAisError.new(.InvalidAisPayload, "AIS bitfield read out of bounds"))
+    }
+    let val = 0u32
+    for i in 0u64..width {
+        let pos = start_bit + i
+        let byte_idx = pos / 8u64
+        let bit_idx = 7u64 - (pos % 8u64)
+        let bit = ((buf.bytes.byte(byte_idx) >> bit_idx.to_u8()) & 1u8).to_u32()
+        val = (val << 1u32) | bit
+    }
+    .Ok(val)
+}
+
+/// Reads a signed two's-complement bitfield (`1..=32` bits) starting at `start_bit`.
+pub fn AisBitBuffer.read_i32(buf: AisBitBuffer, start_bit: u64, width: u64) -> Result<i32, AdsbAisError> {
+    let raw = buf.read_u32(start_bit, width)?
+    if width == 32u64 {
+        return .Ok(u32_bits_to_i32(raw))
+    }
+    let sign_mask = 1u32 << (width - 1u64).to_u32()
+    if (raw & sign_mask) == 0u32 {
+        .Ok(raw.to_i32())
+    } else {
+        let full = 1u64 << width
+        let neg = full - raw.to_u64()
+        .Ok(-(neg.to_i32()))
+    }
+}
+
+/// Writes an unsigned value into a bitfield (`1..=32` bits) starting at `start_bit`.
+pub fn AisBitBuffer.write_u32(mut buf: AisBitBuffer, start_bit: u64, width: u64, value: u32) -> Result<(), AdsbAisError> {
+    if width == 0u64 || width > 32u64 || start_bit + width > buf.bit_len {
+        return .Err(AdsbAisError.new(.InvalidAisPayload, "AIS bitfield write out of bounds"))
+    }
+    let total_bytes = buf.bytes.len()
+    let raw_arr: Vec<u8> = Vec.with_capacity(total_bytes)
+    for i in 0u64..total_bytes {
+        raw_arr.push(buf.bytes.byte(i))
+    }
+    for i in 0u64..width {
+        let shift = (width - 1u64 - i).to_u32()
+        let bit = ((value >> shift) & 1u32).to_u8()
+        let pos = start_bit + i
+        let byte_idx = pos / 8u64
+        let bit_idx = (7u64 - (pos % 8u64)).to_u8()
+        let mask = 1u8 << bit_idx
+        if bit != 0u8 {
+            raw_arr[byte_idx] = raw_arr[byte_idx] | mask
+        } else {
+            raw_arr[byte_idx] = raw_arr[byte_idx] & (0xffu8 ^ mask)
+        }
+    }
+    let next = std.bytes.Bytes.with_capacity(total_bytes)
+    for i in 0u64..total_bytes {
+        next.push_byte(raw_arr[i])
+    }
+    buf.bytes = move next
+    .Ok(())
+}
+
+/// Writes a signed two's-complement value into a bitfield (`1..=32` bits) starting at `start_bit`.
+pub fn AisBitBuffer.write_i32(mut buf: AisBitBuffer, start_bit: u64, width: u64, value: i32) -> Result<(), AdsbAisError> {
+    if width == 0u64 || width > 32u64 {
+        return .Err(AdsbAisError.new(.InvalidAisPayload, "invalid signed AIS bitfield width"))
+    }
+    let bits = if value >= 0i32 {
+        value.to_u32()
+    } else if width == 32u64 {
+        i32_to_u32_bits(value)
+    } else {
+        let mod_val = 1u64 << width
+        let mag = (-value).to_u64()
+        ((mod_val - (mag % mod_val)) % mod_val).to_u32()
+    }
+    buf.write_u32(start_bit, width, bits)
+}
+
+/// Encodes `bit_len` MSB-first bits from `bits` into ITU-R M.1371 6-bit ASCII armor (`0x30..0x57`, `0x60..0x77`).
+pub fn encode_ais_armor(bits: std.bytes.Bytes, bit_len: u64) -> Result<AisArmoredPayload, AdsbAisError> {
+    if bit_len == 0u64 {
+        return .Err(AdsbAisError.new(.EmptyInput, "cannot armor zero-bit AIS payload"))
+    }
+    let min_bytes = (bit_len + 7u64) / 8u64
+    if bits.len() < min_bytes {
+        return .Err(AdsbAisError.new(.InvalidAisPayload, "AIS byte buffer shorter than declared bit_len"))
+    }
+    let rem = bit_len % 6u64
+    let fill = if rem == 0u64 { 0u8 } else { (6u64 - rem).to_u8() }
+    let padded_bits = bit_len + fill.to_u64()
+    let char_count = padded_bits / 6u64
+    let out = std.bytes.Bytes.with_capacity(char_count)
+    for c_idx in 0u64..char_count {
+        let v = 0u8
+        for k in 0u64..6u64 {
+            let pos = c_idx * 6u64 + k
+            let bit = if pos < bit_len {
+                let byte_idx = pos / 8u64
+                let bit_idx = (7u64 - (pos % 8u64)).to_u8()
+                (bits.byte(byte_idx) >> bit_idx) & 1u8
+            } else {
+                0u8
+            }
+            v = (v << 1u8) | bit
+        }
+        let ascii = if v < 40u8 { v + 48u8 } else { v + 56u8 }
+        out.push_byte(ascii)
+    }
+    .Ok(AisArmoredPayload {
+        payload: bytes_to_str_lossy(out),
+        fill_bits: fill,
+    })
+}
+
+/// Decodes an ITU-R M.1371 6-bit ASCII-armored payload string and trailing `fill_bits` (`0..=5`) into an `AisBitBuffer`.
+pub fn decode_ais_armor(payload: str, fill_bits: u8) -> Result<AisBitBuffer, AdsbAisError> {
+    if payload.len() == 0u64 {
+        return .Err(AdsbAisError.new(.EmptyInput, "empty AIS armored payload"))
+    }
+    if fill_bits > 5u8 {
+        return .Err(AdsbAisError.new(.InvalidAisArmor, "AIS fill_bits must be in 0..=5"))
+    }
+    let total_bits = payload.len() * 6u64
+    if fill_bits.to_u64() >= total_bits {
+        return .Err(AdsbAisError.new(.InvalidAisArmor, "AIS fill_bits exceeds armored payload length"))
+    }
+    let bit_len = total_bits - fill_bits.to_u64()
+    let byte_len = (bit_len + 7u64) / 8u64
+    let out_arr: Vec<u8> = Vec.with_capacity(byte_len)
+    for _i in 0u64..byte_len {
+        out_arr.push(0u8)
+    }
+    for i in 0u64..payload.len() {
+        let ch = payload.byte(i)
+        let valid = (ch >= 0x30u8 && ch <= 0x57u8) || (ch >= 0x60u8 && ch <= 0x77u8)
+        if !valid {
+            return .Err(AdsbAisError.new(.InvalidAisArmor, "invalid character in AIS 6-bit armored payload"))
+        }
+        let x = ch - 48u8
+        let six = if x > 40u8 { x - 8u8 } else { x }
+        for k in 0u64..6u64 {
+            let pos = i * 6u64 + k
+            if pos < bit_len {
+                let bit = (six >> (5u64 - k).to_u8()) & 1u8
+                if bit != 0u8 {
+                    let b_idx = pos / 8u64
+                    let bit_idx = (7u64 - (pos % 8u64)).to_u8()
+                    out_arr[b_idx] = out_arr[b_idx] | (1u8 << bit_idx)
+                }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(byte_len)
+    for i in 0u64..byte_len {
+        out.push_byte(out_arr[i])
+    }
+    .Ok(AisBitBuffer {
+        bytes: move out,
+        bit_len: bit_len,
+    })
+}
+
+/// Parsed and checksum-verified NMEA-0183 `!AIVDM` / `!AIVDO` sentence.
+pub struct AisSentence {
+    pub talker: str,
+    pub fragment_count: u8,
+    pub fragment_number: u8,
+    pub seq_id: str,
+    pub channel: str,
+    pub payload: str,
+    pub fill_bits: u8,
+    pub checksum: u8,
+}
+
+/// Constructs a validated `AisSentence` and computes its NMEA-0183 XOR checksum.
+pub fn AisSentence.new(
+    talker: str,
+    fragment_count: u8,
+    fragment_number: u8,
+    seq_id: str,
+    channel: str,
+    payload: str,
+    fill_bits: u8,
+) -> Result<AisSentence, AdsbAisError> {
+    if talker != "AIVDM" && talker != "AIVDO" {
+        return .Err(AdsbAisError.new(.InvalidAisFraming, "AIS sentence talker must be AIVDM or AIVDO"))
+    }
+    if fragment_count == 0u8 || fragment_count > MAX_AIS_FRAGMENTS {
+        return .Err(AdsbAisError.new(.InvalidAisFragment, "AIS fragment_count must be in 1..=5"))
+    }
+    if fragment_number == 0u8 || fragment_number > fragment_count {
+        return .Err(AdsbAisError.new(.InvalidAisFragment, "AIS fragment_number out of range"))
+    }
+    if fill_bits > 5u8 {
+        return .Err(AdsbAisError.new(.InvalidAisArmor, "AIS fill_bits must be in 0..=5"))
+    }
+    if payload.len() == 0u64 {
+        return .Err(AdsbAisError.new(.EmptyInput, "AIS sentence payload cannot be empty"))
+    }
+    let _ = validate_ais_armor_chars(payload)?
+    if channel.len() > 1u64 {
+        return .Err(AdsbAisError.new(.InvalidAisFraming, "AIS channel must be empty or 1 character"))
+    }
+    if seq_id.len() > 1u64 {
+        return .Err(AdsbAisError.new(.InvalidAisFragment, "AIS sequential message id must be empty or single digit"))
+    }
+    if seq_id.len() == 1u64 && (seq_id.byte(0u64) < 48u8 || seq_id.byte(0u64) > 57u8) {
+        return .Err(AdsbAisError.new(.InvalidAisFragment, "AIS sequential message id must be ASCII digit 0-9"))
+    }
+    let body = build_ais_body(talker, fragment_count, fragment_number, seq_id, channel, payload, fill_bits)
+    if body.len() + 4u64 > MAX_AIS_SENTENCE_LEN {
+        return .Err(AdsbAisError.new(.InvalidAisFraming, "AIS sentence exceeds MAX_AIS_SENTENCE_LEN"))
+    }
+    let cs = nmea_ais_checksum(body)
+    .Ok(AisSentence {
+        talker: talker.clone(),
+        fragment_count: fragment_count,
+        fragment_number: fragment_number,
+        seq_id: seq_id.clone(),
+        channel: channel.clone(),
+        payload: payload.clone(),
+        fill_bits: fill_bits,
+        checksum: cs,
+    })
+}
+
+/// Parses and checksum-verifies a raw `!AIVDM` / `!AIVDO` NMEA-0183 sentence.
+pub fn AisSentence.parse(raw: str) -> Result<AisSentence, AdsbAisError> {
+    let end = trim_crlf_end(raw)
+    if end == 0u64 {
+        return .Err(AdsbAisError.new(.EmptyInput, "empty AIS sentence"))
+    }
+    if end > MAX_AIS_SENTENCE_LEN {
+        return .Err(AdsbAisError.new(.InvalidAisFraming, "AIS sentence exceeds MAX_AIS_SENTENCE_LEN"))
+    }
+    if end < 12u64 || raw.byte(0u64) != 33u8 {
+        return .Err(AdsbAisError.new(.InvalidAisFraming, "AIS sentence must start with '!'"))
+    }
+    let star = end - 3u64
+    if raw.byte(star) != 42u8 {
+        return .Err(AdsbAisError.new(.InvalidChecksum, "AIS sentence missing '*XX' checksum"))
+    }
+    let hi = match parse_hex_nibble(raw.byte(star + 1u64)) {
+        .Some(v) => v,
+        .None => return .Err(AdsbAisError.new(.InvalidChecksum, "invalid AIS checksum hex high nibble")),
+    }
+    let lo = match parse_hex_nibble(raw.byte(star + 2u64)) {
+        .Some(v) => v,
+        .None => return .Err(AdsbAisError.new(.InvalidChecksum, "invalid AIS checksum hex low nibble")),
+    }
+    let declared_cs = (hi << 4u8) | lo
+    let body = slice_str(raw, 1u64, star)
+    let computed_cs = nmea_ais_checksum(body)
+    if computed_cs != declared_cs {
+        return .Err(AdsbAisError.new(.ChecksumMismatch, "AIS NMEA-0183 XOR checksum mismatch"))
+    }
+    let parts = split_comma(body)
+    if parts.len() != 7u64 {
+        return .Err(AdsbAisError.new(.InvalidAisFraming, "AIS sentence must contain exactly 7 comma-separated fields"))
+    }
+    let talker = parts[0u64]
+    let frag_count = parse_u8_digit(parts[1u64])?
+    let frag_num = parse_u8_digit(parts[2u64])?
+    let seq_id = parts[3u64]
+    let channel = parts[4u64]
+    let payload = parts[5u64]
+    let fill_bits = parse_u8_digit(parts[6u64])?
+    AisSentence.new(talker, frag_count, frag_num, seq_id, channel, payload, fill_bits)
+}
+
+/// Serializes an `AisSentence` into `!<talker>,...,<fill>*<HH>`.
+pub fn AisSentence.serialize(s: AisSentence) -> str {
+    let body = build_ais_body(
+        s.talker,
+        s.fragment_count,
+        s.fragment_number,
+        s.seq_id,
+        s.channel,
+        s.payload,
+        s.fill_bits,
+    )
+    let cs = nmea_ais_checksum(body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 4u64)
+    out.push_byte(33u8)
+    out.push_str(body)
+    out.push_byte(42u8)
+    push_hex_upper(mut out, (cs >> 4u8) & 0x0fu8)
+    push_hex_upper(mut out, cs & 0x0fu8)
+    bytes_to_str_lossy(out)
+}
+
+priv struct PendingAisFragment {
+    seq_id: str,
+    channel: str,
+    fragment_count: u8,
+    last_fragment: u8,
+    payload: str,
+}
+
+/// Stateful multi-fragment `!AIVDM` / `!AIVDO` sentence reassembler (supports 1- and multi-fragment payloads).
+pub struct AisReassembler {
+    pending: Vec<PendingAisFragment>,
+}
+
+/// Creates an empty `AisReassembler`.
+pub fn AisReassembler.new() -> AisReassembler {
+    AisReassembler {
+        pending: [],
+    }
+}
+
+/// Returns the number of currently incomplete multi-fragment AIS sequences buffered.
+pub fn AisReassembler.pending_count(r: AisReassembler) -> u64 {
+    r.pending.len()
+}
+
+/// Clears all incomplete multi-fragment AIS sequences from the reassembler.
+pub fn AisReassembler.clear(mut r: AisReassembler) {
+    r.pending = []
+}
+
+/// Feeds a parsed `AisSentence` into the reassembler, returning `Some(AisBitBuffer)` once all fragments arrive.
+pub fn AisReassembler.push_sentence(
+    mut r: AisReassembler,
+    s: AisSentence,
+) -> Result<Option<AisBitBuffer>, AdsbAisError> {
+    if s.fragment_count == 1u8 {
+        if s.fragment_number != 1u8 {
+            return .Err(AdsbAisError.new(.InvalidAisFragment, "single-fragment AIS sentence must have fragment_number 1"))
+        }
+        let bits = decode_ais_armor(s.payload, s.fill_bits)?
+        return .Ok(.Some(move bits))
+    }
+    if s.fragment_number == 1u8 {
+        if s.fill_bits != 0u8 {
+            return .Err(AdsbAisError.new(.InvalidAisFragment, "non-final AIS fragment must have 0 fill bits"))
+        }
+        // Replace any stale slot with the same (seq_id, channel)
+        let next: Vec<PendingAisFragment> = Vec.with_capacity(r.pending.len() + 1u64)
+        for i in 0u64..r.pending.len() {
+            if !(r.pending[i].seq_id == s.seq_id && r.pending[i].channel == s.channel) {
+                next.push(PendingAisFragment {
+                    seq_id: r.pending[i].seq_id.clone(),
+                    channel: r.pending[i].channel.clone(),
+                    fragment_count: r.pending[i].fragment_count,
+                    last_fragment: r.pending[i].last_fragment,
+                    payload: r.pending[i].payload.clone(),
+                })
+            }
+        }
+        if next.len() >= MAX_AIS_PENDING {
+            return .Err(AdsbAisError.new(.InvalidAisFragment, "AIS reassembler pending capacity exceeded"))
+        }
+        next.push(PendingAisFragment {
+            seq_id: s.seq_id.clone(),
+            channel: s.channel.clone(),
+            fragment_count: s.fragment_count,
+            last_fragment: 1u8,
+            payload: s.payload.clone(),
+        })
+        r.pending = move next
+        return .Ok(.None)
+    }
+
+    let match_idx = r.pending.len()
+    for i in 0u64..r.pending.len() {
+        if r.pending[i].seq_id == s.seq_id && r.pending[i].channel == s.channel {
+            match_idx = i
+            break
+        }
+    }
+    if match_idx >= r.pending.len() {
+        return .Err(AdsbAisError.new(.InvalidAisFragment, "unexpected AIS continuation fragment without fragment 1"))
+    }
+    let prev = r.pending[match_idx]
+    if prev.fragment_count != s.fragment_count {
+        return .Err(AdsbAisError.new(.InvalidAisFragment, "AIS fragment_count mismatch across fragments"))
+    }
+    if s.fragment_number != prev.last_fragment + 1u8 {
+        return .Err(AdsbAisError.new(.InvalidAisFragment, "out-of-order AIS fragment sequence"))
+    }
+    if s.fragment_number < s.fragment_count && s.fill_bits != 0u8 {
+        return .Err(AdsbAisError.new(.InvalidAisFragment, "intermediate AIS fragment must have 0 fill bits"))
+    }
+    let combined = concat_str(prev.payload, s.payload)
+    if s.fragment_number == s.fragment_count {
+        let next: Vec<PendingAisFragment> = Vec.with_capacity(r.pending.len())
+        for i in 0u64..r.pending.len() {
+            if i != match_idx {
+                next.push(PendingAisFragment {
+                    seq_id: r.pending[i].seq_id.clone(),
+                    channel: r.pending[i].channel.clone(),
+                    fragment_count: r.pending[i].fragment_count,
+                    last_fragment: r.pending[i].last_fragment,
+                    payload: r.pending[i].payload.clone(),
+                })
+            }
+        }
+        r.pending = move next
+        let bits = decode_ais_armor(combined, s.fill_bits)?
+        return .Ok(.Some(move bits))
+    }
+    r.pending[match_idx] = PendingAisFragment {
+        seq_id: prev.seq_id.clone(),
+        channel: prev.channel.clone(),
+        fragment_count: prev.fragment_count,
+        last_fragment: s.fragment_number,
+        payload: combined,
+    }
+    .Ok(.None)
+}
+
+/// Parses a raw `!AIVDM`/`!AIVDO` sentence and feeds it into the `AisReassembler`.
+pub fn AisReassembler.push_raw(
+    mut r: AisReassembler,
+    raw: str,
+) -> Result<Option<AisBitBuffer>, AdsbAisError> {
+    let sentence = AisSentence.parse(raw)?
+    r.push_sentence(sentence)
+}
+
+/// Decoded ITU-R M.1371 AIS Type 1/2/3 Class A Position Report.
+@derive(Copy)
+pub struct AisPositionReport {
+    pub msg_type: u8,
+    pub repeat: u8,
+    pub mmsi: u32,
+    pub nav_status: u8,
+    pub rot: i8,
+    pub has_sog: bool,
+    pub sog_knots: f64,
+    pub position_accuracy: bool,
+    pub has_position: bool,
+    pub lon_deg: f64,
+    pub lat_deg: f64,
+    pub has_cog: bool,
+    pub cog_deg: f64,
+    pub has_heading: bool,
+    pub true_heading: u16,
+    pub timestamp_sec: u8,
+    pub maneuver: u8,
+    pub raim: bool,
+    pub radio_status: u32,
+}
+
+/// Encodes an AIS Type 1/2/3 Class A Position Report into a 168-bit `AisBitBuffer`.
+pub fn encode_ais_position(r: AisPositionReport) -> Result<AisBitBuffer, AdsbAisError> {
+    if r.msg_type < 1u8 || r.msg_type > 3u8 {
+        return .Err(AdsbAisError.new(.UnsupportedAisMessageType, "AIS position report requires msg_type 1, 2, or 3"))
+    }
+    if r.repeat > 3u8 || r.mmsi > 999999999u32 || r.nav_status > 15u8 || r.timestamp_sec > 63u8 || r.maneuver > 3u8 {
+        return .Err(AdsbAisError.new(.OutOfRange, "AIS position report header field out of range"))
+    }
+    if r.radio_status > 0x7ffffu32 {
+        return .Err(AdsbAisError.new(.OutOfRange, "AIS radio_status exceeds 19-bit range"))
+    }
+    let sog_raw = if !r.has_sog {
+        1023u32
+    } else {
+        if !std.f64.is_finite(r.sog_knots) || r.sog_knots < 0.0f64 || r.sog_knots > 102.2f64 {
+            return .Err(AdsbAisError.new(.OutOfRange, "AIS SOG must be in 0.0..=102.2 knots"))
+        }
+        std.f64.round(r.sog_knots * 10.0f64).to_u32()
+    }
+    let lon_raw = if !r.has_position {
+        AIS_LON_NA
+    } else {
+        if !std.f64.is_finite(r.lon_deg) || r.lon_deg < -180.0f64 || r.lon_deg > 180.0f64 {
+            return .Err(AdsbAisError.new(.OutOfRange, "AIS longitude must be in -180..=180"))
+        }
+        std.f64.round(r.lon_deg * 600000.0f64).to_i32()
+    }
+    let lat_raw = if !r.has_position {
+        AIS_LAT_NA
+    } else {
+        if !std.f64.is_finite(r.lat_deg) || r.lat_deg < -90.0f64 || r.lat_deg > 90.0f64 {
+            return .Err(AdsbAisError.new(.OutOfRange, "AIS latitude must be in -90..=90"))
+        }
+        std.f64.round(r.lat_deg * 600000.0f64).to_i32()
+    }
+    let cog_raw = if !r.has_cog {
+        3600u32
+    } else {
+        if !std.f64.is_finite(r.cog_deg) || r.cog_deg < 0.0f64 || r.cog_deg >= 360.0f64 {
+            return .Err(AdsbAisError.new(.OutOfRange, "AIS COG must be in [0.0, 360.0)"))
+        }
+        let v = std.f64.round(r.cog_deg * 10.0f64).to_u32()
+        if v >= 3600u32 { 0u32 } else { v }
+    }
+    let hdg_raw = if !r.has_heading {
+        511u32
+    } else {
+        if r.true_heading > 359u16 {
+            return .Err(AdsbAisError.new(.OutOfRange, "AIS true_heading must be in 0..=359"))
+        }
+        r.true_heading.to_u32()
+    }
+
+    let buf = AisBitBuffer.new(168u64)
+    buf.write_u32(0u64, 6u64, r.msg_type.to_u32())?
+    buf.write_u32(6u64, 2u64, r.repeat.to_u32())?
+    buf.write_u32(8u64, 30u64, r.mmsi)?
+    buf.write_u32(38u64, 4u64, r.nav_status.to_u32())?
+    buf.write_i32(42u64, 8u64, r.rot.to_i32())?
+    buf.write_u32(50u64, 10u64, sog_raw)?
+    buf.write_u32(60u64, 1u64, if r.position_accuracy { 1u32 } else { 0u32 })?
+    buf.write_i32(61u64, 28u64, lon_raw)?
+    buf.write_i32(89u64, 27u64, lat_raw)?
+    buf.write_u32(116u64, 12u64, cog_raw)?
+    buf.write_u32(128u64, 9u64, hdg_raw)?
+    buf.write_u32(137u64, 6u64, r.timestamp_sec.to_u32())?
+    buf.write_u32(143u64, 2u64, r.maneuver.to_u32())?
+    buf.write_u32(145u64, 3u64, 0u32)?
+    buf.write_u32(148u64, 1u64, if r.raim { 1u32 } else { 0u32 })?
+    buf.write_u32(149u64, 19u64, r.radio_status)?
+    .Ok(move buf)
+}
+
+/// Decodes an AIS Type 1/2/3 Class A Position Report from a reassembled `AisBitBuffer` (`>= 168` bits).
+pub fn decode_ais_position(bits: AisBitBuffer) -> Result<AisPositionReport, AdsbAisError> {
+    if bits.bit_len < 168u64 {
+        return .Err(AdsbAisError.new(.InvalidAisPayload, "AIS Type 1/2/3 requires at least 168 bits"))
+    }
+    let msg_type = bits.read_u32(0u64, 6u64)?.to_u8()
+    if msg_type < 1u8 || msg_type > 3u8 {
+        return .Err(AdsbAisError.new(.UnsupportedAisMessageType, "expected AIS message type 1, 2, or 3"))
+    }
+    let repeat = bits.read_u32(6u64, 2u64)?.to_u8()
+    let mmsi = bits.read_u32(8u64, 30u64)?
+    let nav_status = bits.read_u32(38u64, 4u64)?.to_u8()
+    let rot = bits.read_i32(42u64, 8u64)?.to_i8()
+    let sog_raw = bits.read_u32(50u64, 10u64)?
+    let has_sog = sog_raw != 1023u32
+    let sog_knots = if has_sog { sog_raw.to_f64() * 0.1f64 } else { 0.0f64 }
+    let pos_acc = bits.read_u32(60u64, 1u64)? != 0u32
+    let lon_raw = bits.read_i32(61u64, 28u64)?
+    let lat_raw = bits.read_i32(89u64, 27u64)?
+    let lon_valid = lon_raw != AIS_LON_NA && lon_raw >= -AIS_MAX_LON_MIN && lon_raw <= AIS_MAX_LON_MIN
+    let lat_valid = lat_raw != AIS_LAT_NA && lat_raw >= -AIS_MAX_LAT_MIN && lat_raw <= AIS_MAX_LAT_MIN
+    let has_pos = lon_valid && lat_valid
+    let lon_deg = if has_pos { lon_raw.to_f64() / 600000.0f64 } else { 0.0f64 }
+    let lat_deg = if has_pos { lat_raw.to_f64() / 600000.0f64 } else { 0.0f64 }
+    let cog_raw = bits.read_u32(116u64, 12u64)?
+    let has_cog = cog_raw < 3600u32
+    let cog_deg = if has_cog { cog_raw.to_f64() * 0.1f64 } else { 0.0f64 }
+    let hdg_raw = bits.read_u32(128u64, 9u64)?
+    let has_hdg = hdg_raw <= 359u32
+    let true_heading = if has_hdg { hdg_raw.to_u16() } else { 511u16 }
+    let ts_sec = bits.read_u32(137u64, 6u64)?.to_u8()
+    let maneuver = bits.read_u32(143u64, 2u64)?.to_u8()
+    let raim = bits.read_u32(148u64, 1u64)? != 0u32
+    let radio_status = bits.read_u32(149u64, 19u64)?
+    .Ok(AisPositionReport {
+        msg_type: msg_type,
+        repeat: repeat,
+        mmsi: mmsi,
+        nav_status: nav_status,
+        rot: rot,
+        has_sog: has_sog,
+        sog_knots: sog_knots,
+        position_accuracy: pos_acc,
+        has_position: has_pos,
+        lon_deg: lon_deg,
+        lat_deg: lat_deg,
+        has_cog: has_cog,
+        cog_deg: cog_deg,
+        has_heading: has_hdg,
+        true_heading: true_heading,
+        timestamp_sec: ts_sec,
+        maneuver: maneuver,
+        raim: raim,
+        radio_status: radio_status,
+    })
+}
+
+/// Encodes an AIS Type 1/2/3 Position Report directly into a single checksummed `!AIVDM` sentence.
+pub fn encode_ais_position_sentence(report: AisPositionReport, channel: str) -> Result<str, AdsbAisError> {
+    let bits = encode_ais_position(report)?
+    let armored = encode_ais_armor(bits.bytes, bits.bit_len)?
+    let sentence = AisSentence.new("AIVDM", 1u8, 1u8, "", channel, armored.payload, armored.fill_bits)?
+    .Ok(sentence.serialize())
+}
+
+/// Decoded ITU-R M.1371 AIS Type 5 Static and Voyage Related Data message.
+pub struct AisStaticVoyage {
+    pub repeat: u8,
+    pub mmsi: u32,
+    pub ais_version: u8,
+    pub imo: u32,
+    pub callsign: str,
+    pub vessel_name: str,
+    pub ship_type: u8,
+    pub to_bow_m: u16,
+    pub to_stern_m: u16,
+    pub to_port_m: u8,
+    pub to_starboard_m: u8,
+    pub epfd_type: u8,
+    pub eta_month: u8,
+    pub eta_day: u8,
+    pub eta_hour: u8,
+    pub eta_minute: u8,
+    pub draught_m: f64,
+    pub destination: str,
+    pub dte: bool,
+}
+
+/// Encodes an AIS Type 5 Static and Voyage Related Data message into a 424-bit `AisBitBuffer`.
+pub fn encode_ais_static_voyage(d: AisStaticVoyage) -> Result<AisBitBuffer, AdsbAisError> {
+    if d.repeat > 3u8 || d.mmsi > 999999999u32 || d.ais_version > 3u8 || d.imo > 999999999u32 {
+        return .Err(AdsbAisError.new(.OutOfRange, "AIS Type 5 header field out of range"))
+    }
+    if d.to_bow_m > 511u16 || d.to_stern_m > 511u16 || d.to_port_m > 63u8 || d.to_starboard_m > 63u8 {
+        return .Err(AdsbAisError.new(.OutOfRange, "AIS Type 5 vessel dimensions out of range"))
+    }
+    if d.epfd_type > 15u8 || d.eta_month > 12u8 || d.eta_day > 31u8 || d.eta_hour > 24u8 || d.eta_minute > 60u8 {
+        return .Err(AdsbAisError.new(.OutOfRange, "AIS Type 5 EPFD or ETA out of range"))
+    }
+    if !std.f64.is_finite(d.draught_m) || d.draught_m < 0.0f64 || d.draught_m > 25.5f64 {
+        return .Err(AdsbAisError.new(.OutOfRange, "AIS Type 5 draught must be in 0.0..=25.5 m"))
+    }
+    let buf = AisBitBuffer.new(424u64)
+    buf.write_u32(0u64, 6u64, 5u32)?
+    buf.write_u32(6u64, 2u64, d.repeat.to_u32())?
+    buf.write_u32(8u64, 30u64, d.mmsi)?
+    buf.write_u32(38u64, 2u64, d.ais_version.to_u32())?
+    buf.write_u32(40u64, 30u64, d.imo)?
+    write_ais_sixbit_str(mut buf, 70u64, 7u64, d.callsign)?
+    write_ais_sixbit_str(mut buf, 112u64, 20u64, d.vessel_name)?
+    buf.write_u32(232u64, 8u64, d.ship_type.to_u32())?
+    buf.write_u32(240u64, 9u64, d.to_bow_m.to_u32())?
+    buf.write_u32(249u64, 9u64, d.to_stern_m.to_u32())?
+    buf.write_u32(258u64, 6u64, d.to_port_m.to_u32())?
+    buf.write_u32(264u64, 6u64, d.to_starboard_m.to_u32())?
+    buf.write_u32(270u64, 4u64, d.epfd_type.to_u32())?
+    buf.write_u32(274u64, 4u64, d.eta_month.to_u32())?
+    buf.write_u32(278u64, 5u64, d.eta_day.to_u32())?
+    buf.write_u32(283u64, 5u64, d.eta_hour.to_u32())?
+    buf.write_u32(288u64, 6u64, d.eta_minute.to_u32())?
+    let draught_raw = std.f64.round(d.draught_m * 10.0f64).to_u32()
+    buf.write_u32(294u64, 8u64, draught_raw)?
+    write_ais_sixbit_str(mut buf, 302u64, 20u64, d.destination)?
+    buf.write_u32(422u64, 1u64, if d.dte { 1u32 } else { 0u32 })?
+    buf.write_u32(423u64, 1u64, 0u32)?
+    .Ok(move buf)
+}
+
+/// Decodes an AIS Type 5 Static and Voyage Related Data message from a reassembled `AisBitBuffer` (`>= 424` bits).
+pub fn decode_ais_static_voyage(bits: AisBitBuffer) -> Result<AisStaticVoyage, AdsbAisError> {
+    if bits.bit_len < 424u64 {
+        return .Err(AdsbAisError.new(.InvalidAisPayload, "AIS Type 5 requires at least 424 bits"))
+    }
+    let msg_type = bits.read_u32(0u64, 6u64)?.to_u8()
+    if msg_type != 5u8 {
+        return .Err(AdsbAisError.new(.UnsupportedAisMessageType, "expected AIS message type 5"))
+    }
+    let repeat = bits.read_u32(6u64, 2u64)?.to_u8()
+    let mmsi = bits.read_u32(8u64, 30u64)?
+    let ais_version = bits.read_u32(38u64, 2u64)?.to_u8()
+    let imo = bits.read_u32(40u64, 30u64)?
+    let callsign = read_ais_sixbit_str(bits, 70u64, 7u64)?
+    let vessel_name = read_ais_sixbit_str(bits, 112u64, 20u64)?
+    let ship_type = bits.read_u32(232u64, 8u64)?.to_u8()
+    let to_bow_m = bits.read_u32(240u64, 9u64)?.to_u16()
+    let to_stern_m = bits.read_u32(249u64, 9u64)?.to_u16()
+    let to_port_m = bits.read_u32(258u64, 6u64)?.to_u8()
+    let to_starboard_m = bits.read_u32(264u64, 6u64)?.to_u8()
+    let epfd_type = bits.read_u32(270u64, 4u64)?.to_u8()
+    let eta_month = bits.read_u32(274u64, 4u64)?.to_u8()
+    let eta_day = bits.read_u32(278u64, 5u64)?.to_u8()
+    let eta_hour = bits.read_u32(283u64, 5u64)?.to_u8()
+    let eta_minute = bits.read_u32(288u64, 6u64)?.to_u8()
+    let draught_raw = bits.read_u32(294u64, 8u64)?
+    let destination = read_ais_sixbit_str(bits, 302u64, 20u64)?
+    let dte = bits.read_u32(422u64, 1u64)? != 0u32
+    .Ok(AisStaticVoyage {
+        repeat: repeat,
+        mmsi: mmsi,
+        ais_version: ais_version,
+        imo: imo,
+        callsign: callsign,
+        vessel_name: vessel_name,
+        ship_type: ship_type,
+        to_bow_m: to_bow_m,
+        to_stern_m: to_stern_m,
+        to_port_m: to_port_m,
+        to_starboard_m: to_starboard_m,
+        epfd_type: epfd_type,
+        eta_month: eta_month,
+        eta_day: eta_day,
+        eta_hour: eta_hour,
+        eta_minute: eta_minute,
+        draught_m: draught_raw.to_f64() * 0.1f64,
+        destination: destination,
+        dte: dte,
+    })
+}
+
+/// Encodes an AIS Type 5 Static and Voyage Related Data message into a standard 2-fragment `!AIVDM` sentence pair.
+pub fn encode_ais_static_voyage_sentences(
+    data: AisStaticVoyage,
+    seq_id: str,
+    channel: str,
+) -> Result<Vec<str>, AdsbAisError> {
+    let bits = encode_ais_static_voyage(data)?
+    let armored = encode_ais_armor(bits.bytes, bits.bit_len)?
+    let p1 = slice_str(armored.payload, 0u64, 60u64)
+    let p2 = slice_str(armored.payload, 60u64, armored.payload.len())
+    let s1 = AisSentence.new("AIVDM", 2u8, 1u8, seq_id, channel, p1, 0u8)?
+    let s2 = AisSentence.new("AIVDM", 2u8, 2u8, seq_id, channel, p2, armored.fill_bits)?
+    let out: Vec<str> = [s1.serialize(), s2.serialize()]
+    .Ok(move out)
+}
+
+/// Sum type of decoded maritime AIS messages supported by `bm_adsb_ais`.
+pub enum AisMessage {
+    Position(AisPositionReport),
+    StaticVoyage(AisStaticVoyage),
+}
+
+/// Decodes an AIS Type 1/2/3 or Type 5 message from a reassembled `AisBitBuffer`.
+pub fn decode_ais_message(bits: AisBitBuffer) -> Result<AisMessage, AdsbAisError> {
+    if bits.bit_len < 6u64 {
+        return .Err(AdsbAisError.new(.InvalidAisPayload, "AIS payload shorter than 6-bit message type"))
+    }
+    let mt = bits.read_u32(0u64, 6u64)?.to_u8()
+    if mt >= 1u8 && mt <= 3u8 {
+        let p = decode_ais_position(bits)?
+        .Ok(.Position(p))
+    } else if mt == 5u8 {
+        let v = decode_ais_static_voyage(bits)?
+        .Ok(.StaticVoyage(v))
+    } else {
+        .Err(AdsbAisError.new(.UnsupportedAisMessageType, "unsupported AIS message type (expected 1, 2, 3, or 5)"))
+    }
+}
+
+/// Deduplicated aviation ADS-B track maintained inside `SigintTrackTable`.
+pub struct AircraftTrack {
+    pub icao24: u32,
+    pub callsign: str,
+    pub emitter_category: u8,
+    pub has_altitude: bool,
+    pub altitude_ft: i32,
+    pub has_position: bool,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub has_velocity: bool,
+    pub ground_speed_knots: f64,
+    pub heading_deg: f64,
+    pub vertical_rate_fpm: i32,
+    pub has_even_cpr: bool,
+    pub even_cpr_lat: u32,
+    pub even_cpr_lon: u32,
+    pub even_cpr_seq: u64,
+    pub has_odd_cpr: bool,
+    pub odd_cpr_lat: u32,
+    pub odd_cpr_lon: u32,
+    pub odd_cpr_seq: u64,
+    pub frames_seen: u64,
+}
+
+/// Deduplicated maritime AIS vessel track maintained inside `SigintTrackTable`.
+pub struct VesselTrack {
+    pub mmsi: u32,
+    pub imo: u32,
+    pub callsign: str,
+    pub vessel_name: str,
+    pub ship_type: u8,
+    pub nav_status: u8,
+    pub has_position: bool,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub sog_knots: f64,
+    pub cog_deg: f64,
+    pub true_heading: u16,
+    pub length_m: u16,
+    pub beam_m: u16,
+    pub draught_m: f64,
+    pub destination: str,
+    pub messages_seen: u64,
+}
+
+/// Unified aviation ADS-B and maritime AIS deduplicated track table with built-in AIS reassembly.
+pub struct SigintTrackTable {
+    pub aircraft: Vec<AircraftTrack>,
+    pub vessels: Vec<VesselTrack>,
+    pub reassembler: AisReassembler,
+    pub adsb_frames_applied: u64,
+    pub ais_messages_applied: u64,
+    pub seq_counter: u64,
+}
+
+/// Creates an empty `SigintTrackTable`.
+pub fn SigintTrackTable.new() -> SigintTrackTable {
+    SigintTrackTable {
+        aircraft: [],
+        vessels: [],
+        reassembler: AisReassembler.new(),
+        adsb_frames_applied: 0u64,
+        ais_messages_applied: 0u64,
+        seq_counter: 0u64,
+    }
+}
+
+/// Returns the number of deduplicated aircraft tracks currently held.
+pub fn SigintTrackTable.aircraft_count(table: SigintTrackTable) -> u64 {
+    table.aircraft.len()
+}
+
+/// Returns the number of deduplicated maritime vessel tracks currently held.
+pub fn SigintTrackTable.vessel_count(table: SigintTrackTable) -> u64 {
+    table.vessels.len()
+}
+
+/// Returns the combined count of aircraft and vessel tracks currently held.
+pub fn SigintTrackTable.total_track_count(table: SigintTrackTable) -> u64 {
+    table.aircraft.len() + table.vessels.len()
+}
+
+/// Applies a verified `ModeSFrame` (TC 1..4, TC 9..18, or TC 19) into the track table, resolving CPR pairs automatically.
+pub fn SigintTrackTable.apply_modes_frame(
+    mut table: SigintTrackTable,
+    frame: ModeSFrame,
+) -> Result<(), AdsbAisError> {
+    let tc = frame.type_code()
+    let idx = find_or_insert_aircraft(mut table, frame.icao24)?
+    table.seq_counter += 1u64
+    let seq = table.seq_counter
+    if tc >= 1u8 && tc <= 4u8 {
+        let id = decode_adsb_identification(frame)?
+        table.aircraft[idx].callsign = id.callsign
+        table.aircraft[idx].emitter_category = id.emitter_category
+    } else if tc >= 9u8 && tc <= 18u8 {
+        let pos = decode_adsb_position(frame)?
+        if pos.has_altitude {
+            table.aircraft[idx].has_altitude = true
+            table.aircraft[idx].altitude_ft = pos.altitude_ft
+        }
+        if pos.cpr_odd {
+            table.aircraft[idx].has_odd_cpr = true
+            table.aircraft[idx].odd_cpr_lat = pos.cpr_lat
+            table.aircraft[idx].odd_cpr_lon = pos.cpr_lon
+            table.aircraft[idx].odd_cpr_seq = seq
+        } else {
+            table.aircraft[idx].has_even_cpr = true
+            table.aircraft[idx].even_cpr_lat = pos.cpr_lat
+            table.aircraft[idx].even_cpr_lon = pos.cpr_lon
+            table.aircraft[idx].even_cpr_seq = seq
+        }
+        if table.aircraft[idx].has_even_cpr && table.aircraft[idx].has_odd_cpr {
+            let even_p = AdsbAirbornePosition {
+                icao24: frame.icao24,
+                type_code: tc,
+                surveillance_status: 0u8,
+                single_antenna: false,
+                has_altitude: false,
+                altitude_ft: 0i32,
+                time_flag: false,
+                cpr_odd: false,
+                cpr_lat: table.aircraft[idx].even_cpr_lat,
+                cpr_lon: table.aircraft[idx].even_cpr_lon,
+            }
+            let odd_p = AdsbAirbornePosition {
+                icao24: frame.icao24,
+                type_code: tc,
+                surveillance_status: 0u8,
+                single_antenna: false,
+                has_altitude: false,
+                altitude_ft: 0i32,
+                time_flag: false,
+                cpr_odd: true,
+                cpr_lat: table.aircraft[idx].odd_cpr_lat,
+                cpr_lon: table.aircraft[idx].odd_cpr_lon,
+            }
+            let odd_newer = table.aircraft[idx].odd_cpr_seq > table.aircraft[idx].even_cpr_seq
+            match cpr_decode_global_with_recency(even_p, odd_p, odd_newer) {
+                .Ok(gp) => {
+                    table.aircraft[idx].has_position = true
+                    table.aircraft[idx].lat_deg = gp.lat_deg
+                    table.aircraft[idx].lon_deg = gp.lon_deg
+                }
+                .Err(_) => (),
+            }
+        }
+    } else if tc == 19u8 {
+        let vel = decode_adsb_velocity(frame)?
+        if vel.has_velocity {
+            table.aircraft[idx].has_velocity = true
+            table.aircraft[idx].ground_speed_knots = vel.ground_speed_knots
+            table.aircraft[idx].heading_deg = vel.heading_deg
+        }
+        if vel.has_vertical_rate {
+            table.aircraft[idx].vertical_rate_fpm = vel.vertical_rate_fpm
+        }
+    } else {
+        return .Err(AdsbAisError.new(.UnsupportedTypeCode, "unsupported ADS-B type code for track table"))
+    }
+    table.aircraft[idx].frames_seen += 1u64
+    table.adsb_frames_applied += 1u64
+    .Ok(())
+}
+
+/// Decodes an AVR hex string (`*...;`) and applies it to `SigintTrackTable`.
+pub fn SigintTrackTable.apply_avr(mut table: SigintTrackTable, raw: str) -> Result<(), AdsbAisError> {
+    let frame = ModeSFrame.decode_avr(raw)?
+    table.apply_modes_frame(frame)
+}
+
+/// Feeds a raw `!AIVDM` / `!AIVDO` sentence into the track table's reassembler and applies completed AIS messages.
+/// Returns `true` when a complete AIS message was decoded and applied, or `false` while awaiting remaining fragments.
+pub fn SigintTrackTable.apply_ais_sentence(mut table: SigintTrackTable, raw: str) -> Result<bool, AdsbAisError> {
+    let maybe_bits = table.reassembler.push_raw(raw)?
+    match maybe_bits {
+        .None => .Ok(false),
+        .Some(bits) => {
+            let msg = decode_ais_message(bits)?
+            match msg {
+                .Position(p) => {
+                    let idx = find_or_insert_vessel(mut table, p.mmsi)?
+                    table.vessels[idx].nav_status = p.nav_status
+                    if p.has_position {
+                        table.vessels[idx].has_position = true
+                        table.vessels[idx].lat_deg = p.lat_deg
+                        table.vessels[idx].lon_deg = p.lon_deg
+                    }
+                    if p.has_sog {
+                        table.vessels[idx].sog_knots = p.sog_knots
+                    }
+                    if p.has_cog {
+                        table.vessels[idx].cog_deg = p.cog_deg
+                    }
+                    if p.has_heading {
+                        table.vessels[idx].true_heading = p.true_heading
+                    }
+                    table.vessels[idx].messages_seen += 1u64
+                }
+                .StaticVoyage(v) => {
+                    let idx = find_or_insert_vessel(mut table, v.mmsi)?
+                    table.vessels[idx].imo = v.imo
+                    table.vessels[idx].callsign = v.callsign
+                    table.vessels[idx].vessel_name = v.vessel_name
+                    table.vessels[idx].ship_type = v.ship_type
+                    table.vessels[idx].length_m = v.to_bow_m + v.to_stern_m
+                    table.vessels[idx].beam_m = v.to_port_m.to_u16() + v.to_starboard_m.to_u16()
+                    table.vessels[idx].draught_m = v.draught_m
+                    table.vessels[idx].destination = v.destination
+                    table.vessels[idx].messages_seen += 1u64
+                }
+            }
+            table.ais_messages_applied += 1u64
+            .Ok(true)
+        }
+    }
+}
+
+/// Emits a deterministic canonical JSON snapshot with `"framing_only":true` and optional privacy redaction.
+/// When `redact` is `true`, masks `icao24`, `callsign`, `mmsi`, `imo`, `vessel_name`, `destination`, `lat`, and `lon`.
+pub fn snapshot_json(table: SigintTrackTable, redact: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64 + (table.aircraft.len() + table.vessels.len()) * 160u64)
+    out.push_str("{\"framing_only\":true,\"disclaimer\":")
+    push_json_escaped(mut out, FRAMING_DISCLAIMER)
+    out.push_str(",\"protocol\":\"bm_adsb_ais.v1\",\"redacted\":")
+    push_bool(mut out, redact)
+    out.push_str(",\"aircraft_count\":")
+    push_u64_dec(mut out, table.aircraft.len())
+    out.push_str(",\"vessel_count\":")
+    push_u64_dec(mut out, table.vessels.len())
+    out.push_str(",\"total_tracks\":")
+    push_u64_dec(mut out, table.aircraft.len() + table.vessels.len())
+    out.push_str(",\"adsb_frames_applied\":")
+    push_u64_dec(mut out, table.adsb_frames_applied)
+    out.push_str(",\"ais_messages_applied\":")
+    push_u64_dec(mut out, table.ais_messages_applied)
+
+    // Deterministic sorted order by icao24 for aircraft
+    let ac_order = sorted_aircraft_indices(table.aircraft)
+    out.push_str(",\"aircraft\":[")
+    for k in 0u64..ac_order.len() {
+        if k > 0u64 {
+            out.push_byte(44u8)
+        }
+        let a = table.aircraft[ac_order[k]]
+        out.push_str("{\"icao24\":")
+        if redact {
+            push_json_escaped(mut out, REDACTED_VALUE)
+        } else {
+            push_json_escaped(mut out, format_icao24(a.icao24))
+        }
+        out.push_str(",\"callsign\":")
+        if redact {
+            push_json_escaped(mut out, REDACTED_VALUE)
+        } else {
+            push_json_escaped(mut out, a.callsign)
+        }
+        out.push_str(",\"emitter_category\":")
+        push_u64_dec(mut out, a.emitter_category.to_u64())
+        out.push_str(",\"has_altitude\":")
+        push_bool(mut out, a.has_altitude)
+        out.push_str(",\"altitude_ft\":")
+        push_i64_dec(mut out, a.altitude_ft.to_i64())
+        out.push_str(",\"has_position\":")
+        push_bool(mut out, a.has_position)
+        if redact {
+            out.push_str(",\"lat\":\"[REDACTED]\",\"lon\":\"[REDACTED]\"")
+        } else {
+            out.push_str(",\"lat\":")
+            push_f64_fmt(mut out, a.lat_deg)
+            out.push_str(",\"lon\":")
+            push_f64_fmt(mut out, a.lon_deg)
+        }
+        out.push_str(",\"has_velocity\":")
+        push_bool(mut out, a.has_velocity)
+        out.push_str(",\"ground_speed_knots\":")
+        push_f64_fmt(mut out, a.ground_speed_knots)
+        out.push_str(",\"heading_deg\":")
+        push_f64_fmt(mut out, a.heading_deg)
+        out.push_str(",\"vertical_rate_fpm\":")
+        push_i64_dec(mut out, a.vertical_rate_fpm.to_i64())
+        out.push_str(",\"frames_seen\":")
+        push_u64_dec(mut out, a.frames_seen)
+        out.push_str("}")
+    }
+    out.push_str("]")
+
+    // Deterministic sorted order by mmsi for vessels
+    let vs_order = sorted_vessel_indices(table.vessels)
+    out.push_str(",\"vessels\":[")
+    for k in 0u64..vs_order.len() {
+        if k > 0u64 {
+            out.push_byte(44u8)
+        }
+        let v = table.vessels[vs_order[k]]
+        out.push_str("{\"mmsi\":")
+        if redact {
+            push_json_escaped(mut out, REDACTED_VALUE)
+        } else {
+            push_u64_dec(mut out, v.mmsi.to_u64())
+        }
+        out.push_str(",\"imo\":")
+        if redact {
+            push_json_escaped(mut out, REDACTED_VALUE)
+        } else {
+            push_u64_dec(mut out, v.imo.to_u64())
+        }
+        out.push_str(",\"callsign\":")
+        if redact {
+            push_json_escaped(mut out, REDACTED_VALUE)
+        } else {
+            push_json_escaped(mut out, v.callsign)
+        }
+        out.push_str(",\"vessel_name\":")
+        if redact {
+            push_json_escaped(mut out, REDACTED_VALUE)
+        } else {
+            push_json_escaped(mut out, v.vessel_name)
+        }
+        out.push_str(",\"ship_type\":")
+        push_u64_dec(mut out, v.ship_type.to_u64())
+        out.push_str(",\"nav_status\":")
+        push_u64_dec(mut out, v.nav_status.to_u64())
+        out.push_str(",\"has_position\":")
+        push_bool(mut out, v.has_position)
+        if redact {
+            out.push_str(",\"lat\":\"[REDACTED]\",\"lon\":\"[REDACTED]\"")
+        } else {
+            out.push_str(",\"lat\":")
+            push_f64_fmt(mut out, v.lat_deg)
+            out.push_str(",\"lon\":")
+            push_f64_fmt(mut out, v.lon_deg)
+        }
+        out.push_str(",\"sog_knots\":")
+        push_f64_fmt(mut out, v.sog_knots)
+        out.push_str(",\"cog_deg\":")
+        push_f64_fmt(mut out, v.cog_deg)
+        out.push_str(",\"true_heading\":")
+        push_u64_dec(mut out, v.true_heading.to_u64())
+        out.push_str(",\"length_m\":")
+        push_u64_dec(mut out, v.length_m.to_u64())
+        out.push_str(",\"beam_m\":")
+        push_u64_dec(mut out, v.beam_m.to_u64())
+        out.push_str(",\"draught_m\":")
+        push_f64_fmt(mut out, v.draught_m)
+        out.push_str(",\"destination\":")
+        if redact {
+            push_json_escaped(mut out, REDACTED_VALUE)
+        } else {
+            push_json_escaped(mut out, v.destination)
+        }
+        out.push_str(",\"messages_seen\":")
+        push_u64_dec(mut out, v.messages_seen)
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    bytes_to_str_lossy(out)
+}
+
+priv fn find_or_insert_aircraft(mut table: SigintTrackTable, icao24: u32) -> Result<u64, AdsbAisError> {
+    for i in 0u64..table.aircraft.len() {
+        if table.aircraft[i].icao24 == icao24 {
+            return .Ok(i)
+        }
+    }
+    if table.aircraft.len() >= MAX_TRACKS {
+        return .Err(AdsbAisError.new(.OutOfRange, "aircraft track table capacity reached"))
+    }
+    let idx = table.aircraft.len()
+    table.aircraft.push(AircraftTrack {
+        icao24: icao24,
+        callsign: "",
+        emitter_category: 0u8,
+        has_altitude: false,
+        altitude_ft: 0i32,
+        has_position: false,
+        lat_deg: 0.0f64,
+        lon_deg: 0.0f64,
+        has_velocity: false,
+        ground_speed_knots: 0.0f64,
+        heading_deg: 0.0f64,
+        vertical_rate_fpm: 0i32,
+        has_even_cpr: false,
+        even_cpr_lat: 0u32,
+        even_cpr_lon: 0u32,
+        even_cpr_seq: 0u64,
+        has_odd_cpr: false,
+        odd_cpr_lat: 0u32,
+        odd_cpr_lon: 0u32,
+        odd_cpr_seq: 0u64,
+        frames_seen: 0u64,
+    })
+    .Ok(idx)
+}
+
+priv fn find_or_insert_vessel(mut table: SigintTrackTable, mmsi: u32) -> Result<u64, AdsbAisError> {
+    for i in 0u64..table.vessels.len() {
+        if table.vessels[i].mmsi == mmsi {
+            return .Ok(i)
+        }
+    }
+    if table.vessels.len() >= MAX_TRACKS {
+        return .Err(AdsbAisError.new(.OutOfRange, "vessel track table capacity reached"))
+    }
+    let idx = table.vessels.len()
+    table.vessels.push(VesselTrack {
+        mmsi: mmsi,
+        imo: 0u32,
+        callsign: "",
+        vessel_name: "",
+        ship_type: 0u8,
+        nav_status: 15u8,
+        has_position: false,
+        lat_deg: 0.0f64,
+        lon_deg: 0.0f64,
+        sog_knots: 0.0f64,
+        cog_deg: 0.0f64,
+        true_heading: 511u16,
+        length_m: 0u16,
+        beam_m: 0u16,
+        draught_m: 0.0f64,
+        destination: "",
+        messages_seen: 0u64,
+    })
+    .Ok(idx)
+}
+
+priv fn sorted_aircraft_indices(list: Vec<AircraftTrack>) -> Vec<u64> {
+    let idx: Vec<u64> = Vec.with_capacity(list.len())
+    for i in 0u64..list.len() {
+        idx.push(i)
+    }
+    let n = idx.len()
+    if n <= 1u64 {
+        return move idx
+    }
+    for i in 1u64..n {
+        let key = idx[i]
+        let key_id = list[key].icao24
+        let j = i
+        while j > 0u64 && list[idx[j - 1u64]].icao24 > key_id {
+            idx[j] = idx[j - 1u64]
+            j -= 1u64
+        }
+        idx[j] = key
+    }
+    move idx
+}
+
+priv fn sorted_vessel_indices(list: Vec<VesselTrack>) -> Vec<u64> {
+    let idx: Vec<u64> = Vec.with_capacity(list.len())
+    for i in 0u64..list.len() {
+        idx.push(i)
+    }
+    let n = idx.len()
+    if n <= 1u64 {
+        return move idx
+    }
+    for i in 1u64..n {
+        let key = idx[i]
+        let key_id = list[key].mmsi
+        let j = i
+        while j > 0u64 && list[idx[j - 1u64]].mmsi > key_id {
+            idx[j] = idx[j - 1u64]
+            j -= 1u64
+        }
+        idx[j] = key
+    }
+    move idx
+}
+
+priv fn build_modes_prefix(df: u8, ca: u8, icao24: u32, me: std.bytes.Bytes) -> std.bytes.Bytes {
+    let prefix = std.bytes.Bytes.with_capacity(11u64)
+    prefix.push_byte(((df & 0x1fu8) << 3u8) | (ca & 0x07u8))
+    prefix.push_byte(((icao24 >> 16u32) & 0xffu32).to_u8())
+    prefix.push_byte(((icao24 >> 8u32) & 0xffu32).to_u8())
+    prefix.push_byte((icao24 & 0xffu32).to_u8())
+    for i in 0u64..7u64 {
+        prefix.push_byte(me.byte(i))
+    }
+    move prefix
+}
+
+priv fn gray_to_bin_u16(g_in: u16) -> u16 {
+    let g = g_in
+    g = g ^ (g >> 8u16)
+    g = g ^ (g >> 4u16)
+    g = g ^ (g >> 2u16)
+    g = g ^ (g >> 1u16)
+    g
+}
+
+priv fn f64_mod_pos(x: f64, y: f64) -> f64 {
+    let r = x - y * std.f64.floor(x / y)
+    if r < 0.0f64 { r + y } else if r >= y { r - y } else { r }
+}
+
+priv fn i64_mod_pos(a: i64, n: i64) -> i64 {
+    let r = a % n
+    if r < 0i64 { r + n } else { r }
+}
+
+priv fn normalize_deg_360(deg: f64) -> f64 {
+    if !std.f64.is_finite(deg) {
+        return 0.0f64
+    }
+    let m = deg - 360.0f64 * std.f64.floor(deg / 360.0f64)
+    if m >= 360.0f64 || m < 0.0f64 { 0.0f64 } else { m }
+}
+
+priv fn write_ais_sixbit_str(
+    mut buf: AisBitBuffer,
+    start_bit: u64,
+    max_chars: u64,
+    text: str,
+) -> Result<(), AdsbAisError> {
+    if text.len() > max_chars {
+        return .Err(AdsbAisError.new(.InvalidAisPayload, "AIS 6-bit string exceeds field width"))
+    }
+    for i in 0u64..max_chars {
+        let code = if i < text.len() {
+            let b = text.byte(i)
+            if b >= 64u8 && b <= 95u8 {
+                (b - 64u8).to_u32()
+            } else if b >= 32u8 && b <= 63u8 {
+                b.to_u32()
+            } else {
+                return .Err(AdsbAisError.new(.InvalidAisPayload, "character outside AIS 6-bit alphabet (ASCII 32..=95)"))
+            }
+        } else {
+            0u32
+        }
+        buf.write_u32(start_bit + i * 6u64, 6u64, code)?
+    }
+    .Ok(())
+}
+
+priv fn read_ais_sixbit_str(buf: AisBitBuffer, start_bit: u64, num_chars: u64) -> Result<str, AdsbAisError> {
+    let chars: Vec<u8> = Vec.with_capacity(num_chars)
+    for i in 0u64..num_chars {
+        let code = buf.read_u32(start_bit + i * 6u64, 6u64)?.to_u8()
+        let ascii = if code < 32u8 { code + 64u8 } else { code }
+        chars.push(ascii)
+    }
+    let end = chars.len()
+    while end > 0u64 && (chars[end - 1u64] == 64u8 || chars[end - 1u64] == 32u8) {
+        end -= 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0u64..end {
+        out.push_byte(chars[i])
+    }
+    .Ok(bytes_to_str_lossy(out))
+}
+
+priv fn validate_ais_armor_chars(payload: str) -> Result<(), AdsbAisError> {
+    for i in 0u64..payload.len() {
+        let ch = payload.byte(i)
+        let ok = (ch >= 0x30u8 && ch <= 0x57u8) || (ch >= 0x60u8 && ch <= 0x77u8)
+        if !ok {
+            return .Err(AdsbAisError.new(.InvalidAisArmor, "invalid character in AIS armored payload"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn build_ais_body(
+    talker: str,
+    frag_count: u8,
+    frag_num: u8,
+    seq_id: str,
+    channel: str,
+    payload: str,
+    fill_bits: u8,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(24u64 + payload.len())
+    out.push_str(talker)
+    out.push_byte(44u8)
+    out.push_byte(48u8 + frag_count)
+    out.push_byte(44u8)
+    out.push_byte(48u8 + frag_num)
+    out.push_byte(44u8)
+    out.push_str(seq_id)
+    out.push_byte(44u8)
+    out.push_str(channel)
+    out.push_byte(44u8)
+    out.push_str(payload)
+    out.push_byte(44u8)
+    out.push_byte(48u8 + fill_bits)
+    bytes_to_str_lossy(out)
+}
+
+priv fn trim_crlf_end(s: str) -> u64 {
+    let end = s.len()
+    while end > 0u64 && (s.byte(end - 1u64) == 10u8 || s.byte(end - 1u64) == 13u8) {
+        end -= 1u64
+    }
+    end
+}
+
+priv fn split_comma(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0u64
+    for i in 0u64..s.len() {
+        if s.byte(i) == 44u8 {
+            out.push(slice_str(s, start, i))
+            start = i + 1u64
+        }
+    }
+    out.push(slice_str(s, start, s.len()))
+    move out
+}
+
+priv fn parse_u8_digit(s: str) -> Result<u8, AdsbAisError> {
+    if s.len() != 1u64 {
+        return .Err(AdsbAisError.new(.InvalidAisFraming, "expected single ASCII digit in AIS framing field"))
+    }
+    let b = s.byte(0u64)
+    if b < 48u8 || b > 57u8 {
+        return .Err(AdsbAisError.new(.InvalidAisFraming, "non-digit in AIS framing field"))
+    }
+    .Ok(b - 48u8)
+}
+
+priv fn concat_str(a: str, b: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    out.push_str(a)
+    out.push_str(b)
+    bytes_to_str_lossy(out)
+}
+
+priv fn clone_bytes(b: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        out.push_byte(b.byte(i))
+    }
+    move out
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        buf.push_byte(s.byte(i))
+    }
+    bytes_to_str_lossy(buf)
+}
+
+priv fn parse_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
+priv fn push_hex_upper(mut out: std.bytes.Bytes, n: u8) {
+    if n < 10u8 {
+        out.push_byte(48u8 + n)
+    } else {
+        out.push_byte(55u8 + n)
+    }
+}
+
+priv fn push_hex_lower(mut out: std.bytes.Bytes, n: u8) {
+    if n < 10u8 {
+        out.push_byte(48u8 + n)
+    } else {
+        out.push_byte(87u8 + n)
+    }
+}
+
+priv fn i32_to_u32_bits(v: i32) -> u32 {
+    if v >= 0i32 {
+        v.to_u32()
+    } else {
+        0u32.wrapping_sub((-(v + 1i32)).to_u32()).wrapping_sub(1u32)
+    }
+}
+
+priv fn u32_bits_to_i32(u: u32) -> i32 {
+    if u < 0x80000000u32 {
+        u.to_i32()
+    } else {
+        let inv = 0xffffffffu32 - u
+        -(inv.to_i32()) - 1i32
+    }
+}
+
+priv fn push_u64_dec(mut out: std.bytes.Bytes, v_in: u64) {
+    if v_in == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let digits: Vec<u8> = []
+    let v = v_in
+    while v > 0u64 {
+        digits.push((48u64 + (v % 10u64)).to_u8())
+        v = v / 10u64
+    }
+    let idx = digits.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        out.push_byte(digits[idx])
+    }
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(45u8)
+        push_u64_dec(mut out, (-v).to_u64())
+    } else {
+        push_u64_dec(mut out, v.to_u64())
+    }
+}
+
+priv fn push_u64_padded(mut out: std.bytes.Bytes, v_in: u64, width: u64) {
+    let digits: Vec<u8> = []
+    let v = v_in
+    if v == 0u64 {
+        digits.push(48u8)
+    } else {
+        while v > 0u64 {
+            digits.push((48u64 + (v % 10u64)).to_u8())
+            v = v / 10u64
+        }
+    }
+    if width > digits.len() {
+        let pad = width - digits.len()
+        for _p in 0u64..pad {
+            out.push_byte(48u8)
+        }
+    }
+    let idx = digits.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        out.push_byte(digits[idx])
+    }
+}
+
+priv fn push_f64_fmt(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_str("0")
+        return
+    }
+    let neg = val < 0.0f64
+    let ax = std.f64.abs(val)
+    let scaled = std.f64.round(ax * 1.0e6f64).to_u64()
+    if scaled == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    if neg {
+        out.push_byte(45u8)
+    }
+    let ip = scaled / 1000000u64
+    let fp = scaled % 1000000u64
+    push_u64_dec(mut out, ip)
+    if fp > 0u64 {
+        out.push_byte(46u8)
+        let frac = std.bytes.Bytes.with_capacity(6u64)
+        push_u64_padded(mut frac, fp, 6u64)
+        let end = 6u64
+        while end > 1u64 && frac.byte(end - 1u64) == 48u8 {
+            end -= 1u64
+        }
+        for i in 0u64..end {
+            out.push_byte(frac.byte(i))
+        }
+    }
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, b: bool) {
+    if b {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            push_hex_lower(mut out, (b >> 4u8) & 0x0fu8)
+            push_hex_lower(mut out, b & 0x0fu8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
