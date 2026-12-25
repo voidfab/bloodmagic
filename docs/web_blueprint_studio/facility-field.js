@@ -50,7 +50,9 @@ export function registeredRaster({kernel,site,wasm,grid,source,zero,epoch,assume
     if(uvMap){uvMap[2*j]=x/source.width;uvMap[2*j+1]=y/source.height;}
     if(!(x>=0&&x<source.width&&y>=0&&y<source.height))continue;
     if(source.values){
-      const value=heightAt(source.values,x,y,source.width,source.height);
+      // Do not bridge holes by redistributing a missing neighbour's
+      // weight. Volumes and line of sight use these registered nodes.
+      const value=heightAt(source.values,x,y,source.width,source.height,true);
       if(value===null||Math.abs(value*scale-zero)>20000)continue;
       heights[j]=value*scale-zero;
     }else{
@@ -62,7 +64,13 @@ export function registeredRaster({kernel,site,wasm,grid,source,zero,epoch,assume
   }
   if(!valid&&!allowEmpty)throw Error("This raster does not cover the site. Check the CRS and site location.");
   if(uvMap)return {color,valid,photo:{map:uvMap,width:source.width,height:source.height,rgba:source.rgba}};
-  return source.values?{heights,valid}:{color,valid};
+  if(!source.values)return {color,valid};
+  const [,u,v,,a,b]=source.transform;
+  const reference={epsg:source.epsg,horizontal:nadZone(source.epsg,assume)??source.epsg,
+    epoch:epoch??null,vertical:source.vertical??null,unit:source.verticalUnit??null,
+    pitch:[Math.hypot(u,a),Math.hypot(v,b)],pitchUnit:source.epsg===4326?"°":"m",
+    overview:source.factor??1};
+  return {heights,valid,reference};
 }
 
 export async function registeredCloud({kernel,site,wasm,grid,cloud,zero,epoch,assume,epsg,signal,allowEmpty=false}){

@@ -64,7 +64,8 @@ const controls=()=>`<div id="fac-window">
       <p id="fac-win-quality"></p>
       <div class="win-export"><select id="fac-win-save" aria-label="Offline crop"></select>
         <button id="fac-win-export">Save crop</button></div>
-      <button class="primary" id="fac-win-apply">Use in 3D</button>
+      <div class="win-export"><button id="fac-win-analyze">Analyze</button>
+        <button class="primary" id="fac-win-apply">Use in 3D</button></div>
     </div>
     <div class="win-notice"><span id="fac-win-note" role="status"></span><button id="fac-win-stop">Cancel</button></div>
   </div>
@@ -105,11 +106,11 @@ export class SurveyWindow{
     this.observer=new ResizeObserver(()=>this.draw(true));
     this.observer.observe(this.map);this.observer.observe($("strip"));
     host.$("dialog").addEventListener("close",()=>this.dispose(),{once:true});
-    this.setSpots();
+    this.setSpots(incoming?.resume);
     this.bind(incoming?.spec);
     this.refresh();
     this.message("Drag to pan · Scroll to zoom · Click to centre");
-    if(incoming){
+    if(incoming&&!incoming.resume){
       this.form(true);
       if(incoming.files?.length)this.openingSet(incoming.files,incoming.spec);
       else this.message("Choose local files or enter survey URLs.");
@@ -133,10 +134,10 @@ export class SurveyWindow{
       this.result=this.last;this.pose=this.last.pose;
     }else this.result=null;
   }
-  setSpots(){
+  setSpots(resume){
     const {host,host:{scene}}=this;
-    this.level=scene.doc.active;
-    this.device=host.chosen;
+    this.level=resume?.level??scene.doc.active;
+    this.device=resume?resume.device:host.chosen;
     const select=this.$("spot");
     const groups=scene.parts.map((part,i)=>{
       const g=document.createElement("optgroup"),name=scene.doc.levels[i].name;
@@ -218,6 +219,13 @@ export class SurveyWindow{
     $("out").onclick=()=>zoom(1/1.5);
     $("fit").onclick=fit;
     $("apply").onclick=()=>this.apply();
+    $("analyze").onclick=()=>{
+      if(this.job||!this.result?.grid.valid||this.result.preview)return;
+      const options={grid:this.result.grid,level:this.level,device:this.device,
+        name:this.layers.terrain.file.name,fromWindow:true};
+      host.$("dialog").addEventListener("close",()=>this.survey.analyze(options),{once:true});
+      host.$("dialog").close();
+    };
     $("stop").onclick=()=>this.cancel();
     $("sources").onclick=()=>this.form($("form").hidden);
     $("export").onclick=()=>this.save();
@@ -375,6 +383,7 @@ export class SurveyWindow{
     $("load").disabled=$("sample").disabled=this.opening;
     $("sources").disabled=this.opening;
     $("apply").disabled=!done||!(r.grid.heights||r.grid.cloud);
+    $("analyze").disabled=!done||!r.grid.valid;
     $("export").disabled=$("save").disabled=!done||!r?.available;
     $("spot").disabled=!ready;
     const level=host.scene.doc.levels[this.level],current=host.scene.parts[this.level];

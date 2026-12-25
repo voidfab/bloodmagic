@@ -124,16 +124,20 @@ async function showGuide(source) {
     const text = await response.text();
     article.replaceChildren(renderGuide(markdown, text));
     document.title = article.querySelector("h1").textContent + " — BloodMagic";
-    for (const heading of article.querySelectorAll("h2")) {
-      heading.id = heading.textContent.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/-$/, "");
-      addLink(heading.textContent, "#" + heading.id);
+    for (const heading of article.querySelectorAll("h2, h3")) {
+      const slug = heading.textContent.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/-$/, "") || "section";
+      let id = slug;
+      for (let n = 2; document.getElementById(id); n++) id = slug + "-" + n;
+      heading.id = id;
+      if (heading.tagName === "H2") addLink(heading.textContent, "#" + heading.id);
     }
     for (const link of article.querySelectorAll("a")) {
       const path = link.getAttribute("href");
-      const name = path.slice(2, -3);
+      const file = path.split("#", 1)[0];
+      const name = file.slice(2, -3);
       const params = new URL(link.href).searchParams;
-      if (guides.get(name) === path) {
-        link.href = StudioUI.catalogURL("?read=" + name, preset, reduced);
+      if (guides.get(name) === file) {
+        link.href = StudioUI.catalogURL("?read=" + name + link.hash, preset, reduced);
       } else if (link.origin === location.origin && !params.has("edges") && !params.has("reduced")) {
         link.href = StudioUI.catalogURL(path, preset, reduced);
       }

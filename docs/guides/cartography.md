@@ -27,6 +27,8 @@
 
 [Open Cascade 17](../web_blueprint_studio/?site=campus) for a wireframe on real USGS terrain with an optional aerial image and point cloud. On **Survey**, use **Open GeoJSON** to add WGS 84 parcel rings or service lines. **Save GeoJSON** returns the routes with their depth below ground. Use the [survey window](../web_blueprint_studio/?site=campus&view=window) to select part of a larger orthophoto, elevation model or COPC cloud. The [blueprint guide](./blueprints.md) covers local survey files, range requests and the project height reference.
 
+In [Terrain analysis](../web_blueprint_studio/?site=campus&view=analysis), select a parcel or trace a boundary. Save the section and area as GeoJSON, and the measured node values as a georeferenced GeoTIFF. [Measure terrain](./blueprints.md#measure-terrain) explains the grid registration and coverage limits.
+
 ### Edit a blueprint feature
 
 In [Blueprint Studio](../web_blueprint_studio/), open **Site**, select **Process hall** and choose **Open in Map Atlas**. The practice sheet opens as a four-corner plan of approximately 960 m². Edit the vertices or add a route to the site. Changes in this tab are independent of the original drawing. See [site placement](./blueprints.md) for custom maps and 3D export.

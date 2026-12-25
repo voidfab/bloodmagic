@@ -34,6 +34,7 @@ export function createFacility(){
         <div class="fac-sources group" id="fac-sources" hidden>
           <button data-ground="terrain">Relief</button><button data-ground="imagery">Aerial</button><button data-ground="points">LiDAR</button>
         </div>
+        <button id="fac-analyze" data-icon="measure" aria-haspopup="dialog" hidden>Analyze</button>
         <button id="fac-spin" title="Orbit" aria-label="Orbit" data-icon="play"></button>
         <button id="fac-fit" title="Fit view" aria-label="Fit view" data-icon="fit">Fit</button>
         <button id="fac-new" data-icon="add">Place</button>

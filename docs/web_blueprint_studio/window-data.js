@@ -131,7 +131,7 @@ export async function readWindow(layers,options){
       if(!result.valid)return;
       output[kind]=source;
       if(kind==="terrain"){
-        grid.heights=result.heights;grid.valid=result.valid;grid.vertical=source.vertical;
+        Object.assign(grid,result,{vertical:source.vertical});
         for(const z of grid.heights)if(Number.isFinite(z))grid.peak=Math.max(grid.peak,Math.abs(z));
       }else{
         grid.color=result.color;grid.photo=result.photo;

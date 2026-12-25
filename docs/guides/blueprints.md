@@ -85,6 +85,36 @@ For your own site, choose **Sources** and select files together or paste HTTPS U
 
 Use **Save crop** on each layer for offline reuse. GeoTIFF crops preserve the selected overview's pixel grid, including rotation, masks and an interpolation margin. Elevation is exported as float32 metres. LAS preserves the retained point records, including intensity, time and available colour. These files cover an enclosing rectangle in the source grid. The rotated project window can show fewer points than the exported LAS. Sampling and level limits also apply to exports. Reopen the crops with **Open survey files**, using the same project zero and epoch. Keep the files with your project separately.
 
+### Measure terrain
+
+[Cut and fill](../web_blueprint_studio/?site=campus&view=analysis) · [Slope](../web_blueprint_studio/?site=campus&view=analysis&tool=slope) · [Elevation change](../web_blueprint_studio/?site=campus&view=analysis&tool=change&angle=plan) · [Viewshed](../web_blueprint_studio/?site=campus&view=analysis&tool=viewshed) · [CAM-202](../web_blueprint_studio/?site=campus&view=analysis&tool=viewshed&tag=CAM-202) · [Clearance](../web_blueprint_studio/?site=campus&view=analysis&tool=clearance)
+
+Open **3D site → Survey → Terrain analysis** with a registered elevation surface. **Analyze** also works in a ready survey window. Use **Back to survey window** to return to the same location and device. The analysis leaves the installed survey, project geometry and instrument placements unchanged. Controls and comparisons are local to the current grid in this tab.
+
+1. Start with **Cut and fill** on Parcel 17. The example plane is 1.4 m below project zero at the grid centre, rising 1.2% along project Y. Choose **Balance**. The centre moves to about 2,240.252 m NAVD88 and both volumes become about 1,345.5 m³ over 3,398 m². The calculation preserves the two gradients and ignores compaction, swelling and material suitability.
+2. Choose **Measurement area** to switch to the survey extent, a parcel, a single deck or the union of a level's decks. **Trace** opens a plan. Click 3–128 corners of a simple polygon and choose **Finish area**. Concave outlines are supported. Crossings need correction. Overlapping deck areas count once.
+3. Drag to orbit in **3D** or pan in **Plan**. Use **Fit** or Home to reset the view. **Set A** and **Set B** place the section ends on the terrain. For precise coordinates use **Section coordinates**, in project metres. Hover over the section or focus it and use the arrow keys to inspect distance, elevation and the current measurement.
+
+| Tool | What the colours and numbers mean |
+| --- | --- |
+| Cut and fill | Design minus ground. Orange is cut, cyan is fill. Net volume is fill minus cut. A positive result means the design needs more material. |
+| Slope | The gold line marks the selected angle. The 3 × 3 Horn filter reports slope in degrees and downslope bearing clockwise from true north. Flat terrain has no aspect. An incomplete neighbourhood leaves the result unknown, including the outermost row and column on each side. |
+| Elevation change | Second surface minus ground. The sample pad and drainage swale are a **modeled proposal**. Choose the design plane or open a second single-band elevation GeoTIFF or COG. Only common measured terrain contributes. |
+| Viewshed | A straight ray from the eye at A to the chosen height above each target. The least vertical gap includes both ends. A negative gap indicates intervening terrain. The profile tests B independently of the camera frame. A camera uses its lens pivot, pan, tilt and 16:9 field of view. Disable the frame to test every direction. The visible share uses only known rays in scope. Terrain is the only obstruction tested. The calculation omits buildings, vegetation, curvature and refraction. |
+| Clearance | Reference floor elevation minus terrain minus the required gap. Orange falls below the limit. The display marks attachments on the current level. The separate mount count and device CSV cover every level, including intentionally buried placements. These are vertical differences, with no structural thickness or collision model. |
+
+In **Viewshed**, move B beyond a ridge. **Use height** sets all targets to the lowest height above ground that reaches B with no intervening terrain above the line, rounded up to the next centimetre. Touching ground counts as visible. The calculation keeps A fixed and ignores camera framing. Check the frame status separately. A missing stretch of ground leaves the required height unknown. Gold marks the selected ray when its least gap is within the sensitivity band.
+
+**Check the grid before interpreting a result.** The panel reports source pitch, selected overview, coordinate reference, epoch when supplied, project zero, datum and node spacing. A finer display grid cannot add detail to the source. Elevations without a unit tag assume metres. A second grid needs the same vertical datum. Confirm this from survey records when either datum is unspecified. Conflicting declared datums are rejected. Use the NAD83(2011) option only when the source records support that interpretation.
+
+Each cell splits along its southwest–northeast diagonal in project coordinates. The solver clips these faces to the boundary and splits signed changes at zero before integrating over horizontal area. Incomplete faces stay out of the totals. Coverage compares measured area to requested area, including any part of the boundary outside the survey. In a viewshed it compares measured rays to all rays except known exclusions. Hatching marks missing data. A ray through a hole is unknown. The section leaves gaps in the relevant trace.
+
+**Vertical sensitivity** tests a uniform ± offset between surfaces. For a viewshed the endpoints stay fixed and the count shows how many minimum gaps fall within that distance of contact. The offset is a scenario you choose. It supplies no statistical confidence or accuracy guarantee. The fictional station and its proposals are for software evaluation.
+
+Use **Save** to export a 3,840 × 2,160 analysis sheet, measurements and inputs in JSON, the section CSV, grid nodes CSV, field GeoTIFF, line and area GeoJSON, or the device gap CSV in Clearance. The grid CSV includes WGS 84 positions, plus slope aspect or individual ray status where applicable. The GeoJSON includes the section and its endpoints. Combine any overlapping footprint polygons by union. Review location and device data before sharing.
+
+The single-band GeoTIFF holds float32 **node measurements** in degrees or metres, with NaN outside the selection or where measurements are unavailable. It uses the resolved horizontal reference and preserves project rotation. The exporter fits a pixel-centred affine transform to all projected nodes and records its largest residual in the image description. If any centre misses by more than 0.02 pixel, use the exact positions in the CSV or select a smaller window. Use the JSON for integrated quantities at boundary cuts. Summing raster cells would count whole pixels at a partial boundary.
+
 ### Issue a drawing set
 
 Choose **Export → Drawing set** to inspect the visible calibrated levels. Pan a magnified sheet by dragging and zoom with the wheel, pinch or buttons. **Paper** toggles the light palette. **Save SVG** downloads the current vector sheet. **Print sheet** and **Print set / PDF** use the browser's print dialog and paper colours. Choose A1 landscape at 100% with no margins or browser headers. Check the 100 mm scale bar on a scaled sheet before measuring.
@@ -232,17 +262,20 @@ if bm_map_plans.calibration(a, b, 20.0) is .Some(scale) {
 
 Use `Mount.new` to align a physical symbol with a registered sheet. `Mount.place` transforms a local XYZ vertex. `CutPlane.clip` returns the retained segment or `None`. `Perspective.project` clips an edge before dividing by depth. The normalized screen spans −1 to 1 with Y down and a positive distance forward. The bearing is clockwise from grid +Y, pitch is up, and both are in radians.
 
-The browser uses the same geometry through a standalone WebAssembly module. The node tests exercise that binary. The browser test uses the optional Playwright setup in the [industrial component guide](./industrial-components.md).
+The browser uses the same geometry through a standalone WebAssembly module. A second module loads on demand for analysis. In [`bm_map_topo`](../api/bm_map_topo.html), `Earthwork.add_triangle` accumulates an area and three vertex differences. `TriangulatedGrid.sightline` accepts fractional column and row coordinates and returns the least vertical clearance and its fraction along the ray. The independent control script compares the results against GEOS intersections, SciPy gradients and GDAL raster registration. The browser test uses the optional Playwright setup in the [industrial component guide](./industrial-components.md).
 
 ```sh
 ./scripts/build_blueprint_wasm.sh
-blood test bm_geo bm_map_plans bm_storybook
+blood test bm_geo bm_map_plans bm_map_topo bm_storybook
+sh scripts/build_map_wasm.sh atlas_analysis
 sh scripts/build_map_laz.sh
-node --test scripts/check_blueprint.mjs scripts/check_facility.mjs scripts/check_survey_window.mjs
+node --test scripts/check_blueprint.mjs scripts/check_facility.mjs scripts/check_survey_window.mjs scripts/check_analysis.mjs
 uv run scripts/check_blueprint_control.py
+uv run scripts/check_analysis_control.py
 node scripts/check_blueprint_browser.cjs http://localhost:8080/
 node scripts/check_facility_browser.cjs http://localhost:8080/
 node scripts/check_survey_window_browser.cjs http://localhost:8080/
+node scripts/check_analysis_browser.cjs http://localhost:8080/
 ```
 
 Use `uv run scripts/build_cascade_survey.py /path/to/map-cache` with the original `rim.laz` in the same external source cache as `scripts/build_map_sample.py` to reproduce the small terrain and return windows. Run `uv run scripts/build_survey_streams.py /path/to/map-cache` to rebuild the indexed examples. For the full 10,561,185-return tile add `--full --output /path/outside/repo`. The builder checks the site records against the original survey and compares the generated raster grids to the input pixels.

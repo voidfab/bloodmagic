@@ -6,6 +6,8 @@ Use [Survey control](./survey-control.md) to transform a point at its coordinate
 
 [Cascade 17](../web_blueprint_studio/?site=campus) places a fictional field station over a 181 × 153 pixel crop of the same 1 m elevation model. The site view loads 118,447 original USGS returns on demand, with no thinning inside its 144 × 112 m source window after excluding noise and withheld records. The [survey window](../web_blueprint_studio/?site=campus&view=window) reads indexed COPC and tiled GeoTIFF sources by area. Choose a device, compare its mount with the terrain and take the selected area into the wireframe or save it as GeoTIFF and LAS. See the [blueprint guide](./blueprints.md) for site control, reference heights and sampling limits.
 
+To compare two elevation grids, open [Terrain analysis](../web_blueprint_studio/?site=campus&view=analysis&tool=change&angle=plan). Select **Open an elevation GeoTIFF** to register a second survey. See [Measure terrain](./blueprints.md#measure-terrain) for the grading tools, coverage, vertical sensitivity and analysis exports.
+
 ## Trace a section
 
 1. In Terrain, drag the map to pan. Scroll or pinch to zoom. Fit shows the complete raster. Click a location to pin the inspector. The coordinate readout includes latitude, longitude and the local UTM zone.

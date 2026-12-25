@@ -593,7 +593,7 @@ let raster = tile.raster(1u32, 1u32, 256u32)`
     id: "blueprint_studio",
     cmdId: 50,
     name: "Blueprint Studio",
-    primitive: "bm_map_plans",
+    primitive: "bm_map_plans + bm_map_topo",
     wasmSize: "17.3 KB",
     wasmBytes: "17,667 B",
     summary: "Blueprints · 3D site · Survey",
@@ -601,7 +601,7 @@ let raster = tile.raster(1u32, 1u32, 256u32)`
     wgslLines: "Cascade 17 · Field station",
     href: "./web_blueprint_studio/",
     entry: {site: "campus"},
-    tagline: "Walk a wireframe field station, inspect doors and sensors or slice the building against real terrain. Trace your own plans and publish scaled sheets.",
+    tagline: "Walk a wireframe field station, inspect doors and sensors, and test camera viewsheds against real terrain. Measure earthwork, slope and clearance or trace your own plans and publish scaled sheets.",
     guarantees: "0 WASM imports · 16 exports · local files",
     code: `let a = bm_map_plans.Point { x: 0.0, y: 0.0 }
 let b = bm_map_plans.Point { x: 12.0, y: 0.0 }

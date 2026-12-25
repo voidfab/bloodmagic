@@ -8,10 +8,23 @@ import {download} from "../web_map_studio/atlas.js";
 import {basename} from "./linework.js";
 import {campusTie} from "./station.js";
 
-async function load(path,signal){
+async function resource(path,signal){
   const r=await fetch(new URL(path,import.meta.url),{signal});
   if(!r.ok)throw Error("Could not load "+path.split("/").pop()+". Try again or open a local file.");
-  return new File([await r.blob()],path.split("/").pop());
+  return r;
+}
+async function load(path,signal){
+  const r=await resource(path,signal),name=path.split("/").pop();
+  if(path.endsWith(".tif")){
+    // The small bundled DEM has already been fetched in full. WebKit
+    // can invalidate pending Blob slices on navigation between views.
+    const bytes=new Uint8Array(await r.arrayBuffer());
+    return {name,signal,size:bytes.length,read(at,n){
+      signal.throwIfAborted();
+      return bytes.slice(at,at+n);
+    }};
+  }
+  return new File([await r.blob()],name);
 }
 const sourceNames={terrain:"Elevation",imagery:"Orthophoto",points:"LiDAR"};
 const exampleSite=site=>site?.sample&&Object.keys(campusTie).every(k=>site[k]===campusTie[k]);
@@ -37,6 +50,7 @@ export class SiteSurvey{
       <div id="fac-data"></div>
       <button id="fac-load" class="primary">Open survey files</button>
       <button id="fac-window-open" aria-haspopup="dialog">Survey window · COG and COPC</button>
+      <button id="fac-analysis-open" aria-haspopup="dialog">Terrain analysis</button>
       <div class="row"><button id="fac-reset">Example survey</button><button id="fac-clear">Clear</button></div>
       <p id="fac-reading" aria-live="polite"></p>
       <p id="fac-survey-error" role="alert" hidden></p>
@@ -63,6 +77,7 @@ export class SiteSurvey{
     $("site").onclick=()=>{host.close();host.ui.$("site").click();};
     $("load").onclick=()=>this.open();
     $("window-open").onclick=()=>this.openWindow();
+    $("analyze").onclick=$("analysis-open").onclick=()=>this.analyze();
     $("add-ground").onclick=()=>{s.pane="survey";host.sync();};
     $("reset").onclick=()=>this.example();
     $("clear").onclick=()=>this.clear();
@@ -79,9 +94,11 @@ export class SiteSurvey{
     return {busy:this.working?.kind??null,sources:this.names,codes:this.codes,loaded:g?.valid??0,count:g?.cloud?.ids.length??0,
       zero:this.zero,mode:this.ground.pass?"webgl":"wire",terrain:s.terrain,imagery:s.imagery,points:s.points,
       routes:this.host.scene.doc.context?.length??0,parcel:s.parcel,services:s.services,
-      ground:s.bare,contours:s.contours,error:this.error||null,window:this.browser?.snapshot()};
+      ground:s.bare,contours:s.contours,error:this.error||null,window:this.browser?.snapshot(),
+      analysis:this.analysis?.snapshot()};
   }
   clear(){
+    this.analysisStates=new WeakMap();
     this.browser?.dispose();this.browser=null;
     this.working?.abort();this.working=null;this.error=null;
     this.names={};this.codes={};this.zero=null;this.spec=null;this.ground.install(null);
@@ -113,6 +130,8 @@ export class SiteSurvey{
     }));
     if(!routes.length)set("routes","Open parcel rings or service lines in WGS 84.");
     $("window-open").disabled=$("load").disabled=!ready||!!this.working;
+    $("analysis-open").disabled=!ready||!!this.working||!g?.valid;
+    $("analyze").hidden=s.view!=="model"||$("analysis-open").disabled;
     $("reset").hidden=!this.sample;$("reset").disabled=!!this.working;
     $("clear").disabled=!g&&!this.working&&!this.error&&!this.browser;
     $("sources").hidden=s.view!=="model"||(!g&&!this.sample);
@@ -177,7 +196,7 @@ export class SiteSurvey{
     this.refresh();
   }
   async atlas(signal){
-    this.module??=await WebAssembly.compile(await (await load(fieldBase+"map_atlas_studio.wasm",signal)).arrayBuffer());
+    this.module??=await WebAssembly.compile(await (await resource(fieldBase+"map_atlas_studio.wasm",signal)).arrayBuffer());
     signal.throwIfAborted();
     return new WebAssembly.Instance(this.module,{}).exports;
   }
@@ -189,6 +208,22 @@ export class SiteSurvey{
       this.browser??=new SurveyWindow(this);
       this.browser.open(incoming);
     }catch(e){this.host.fail(e.message);}
+  }
+  async analyze(options={}){
+    const {host}=this,grid=options.grid??this.ground.grid;
+    const key=this.key,doc=host.scene.doc;
+    try{
+      if(!grid?.valid)throw Error("Load an elevation grid first.");
+      const {TerrainAnalysis}=await import("./analysis.js");
+      if(!host.visible||this.key!==key||host.scene.doc!==doc||this.working||this.analysis)return;
+      if(host.$("dialog").open)return;
+      this.analysisGround??=new GroundView();
+      this.analysis=new TerrainAnalysis(this,grid,options);
+      this.analysis.open();
+    }catch(e){
+      this.analysis?.dispose();this.analysis=null;
+      host.fail(e.message);
+    }
   }
   async openSource(kind,files,spec){
     if(this.working)return;

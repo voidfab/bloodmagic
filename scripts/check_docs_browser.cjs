@@ -55,6 +55,10 @@ async function checkGuides(page) {
     assert.equal(await page.locator(".guide-content .badge-open").count(), 0, url + " unclosed code block");
     if (url.includes("read=field-survey")) {
       await page.waitForSelector("#rebuild-and-verify");
+      const terrain = page.getByRole("link", { name: "Measure terrain", exact: true });
+      const target = new URL(await terrain.getAttribute("href"), page.url());
+      assert.equal(target.searchParams.get("read"), "blueprints");
+      assert.equal(target.hash, "#measure-terrain");
       for (const pkg of ["bm_geo", "bm_map_tiles", "bm_map_topo", "bm_map_galaxy"]) {
         const links = page.locator(`.guide-content a[href$="/api/${pkg}.html"]`);
         assert.deepEqual(await links.allTextContents(), [pkg], "Package name changed in the guide");
@@ -62,6 +66,11 @@ async function checkGuides(page) {
     }
     if (url.includes("read=blueprints")) {
       await page.waitForSelector("#export-and-reopen");
+      await page.waitForSelector("#measure-terrain");
+      const viewshed = page.locator('.guide-content a[href*="view=analysis"][href*="tag=CAM-202"]');
+      const link = new URL(await viewshed.getAttribute("href"), page.url());
+      assert.equal(link.searchParams.get("site"), "campus");
+      assert.equal(link.searchParams.get("tool"), "viewshed");
       assert.equal(await page.locator('.guide-content a[href$="/api/bm_map_plans.html"]').count(), 1);
       assert.ok(await page.locator('.guide-content a[href*="web_blueprint_studio/"]').count());
     }

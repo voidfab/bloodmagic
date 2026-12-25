@@ -61,6 +61,13 @@ export class Facility{
   async exampleView(query){
     const value=query.get("view"),i=Number(query.get("level"))-1;
     if(Number.isInteger(i)&&this.scene.doc.levels[i])this.level(i);
+    if(value==="analysis"){
+      await this.surveyReady;
+      if(!this.visible)return;
+      if(query.get("tag"))this.choose(query.get("tag"));
+      await this.survey?.analyze({tool:query.get("tool"),plan:query.get("angle")==="plan"});
+      return;
+    }
     if(value==="window"){
       await this.surveyReady;
       if(!this.visible)return;

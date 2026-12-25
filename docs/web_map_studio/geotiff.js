@@ -67,13 +67,16 @@ async function directory(file,position) {
   const n=checkedLength(big?uint(countView,0):countView.getUint16(0,le),2048);
   const values=await bytes(file,at+prefix,n*record+link), v=view(values);
   const tags=new Map();
-  const allowed=new Set([254,256,257,258,259,262,266,273,274,277,278,279,284,317,322,323,324,325,
+  const allowed=new Set([254,256,257,258,259,262,266,270,273,274,277,278,279,284,317,322,323,324,325,
     330,338,339,347,33550,33922,34264,34735,42113]);
   const sizes={1:1,2:1,3:2,4:4,7:1,12:8,13:4,16:8,18:8};
   for(let i=0; i<n*record; i+=record){
     const key=v.getUint16(i,le);if(!allowed.has(key))continue;
-    check(!tags.has(key),"Duplicate TIFF tag");
     const type=v.getUint16(i+2,le), width=sizes[type];
+    // Read only short ASCII descriptions like those on our own analytical
+    // grids. Other software can put an entire XML document here.
+    if(key===270&&(type!==2||uint(v,i+4)>1025))continue;
+    check(!tags.has(key),"Duplicate TIFF tag");
     check(width,"Unsupported TIFF tag type");
     const table=[273,279,324,325].includes(key);
     const count=checkedLength(uint(v,i+4),table?2**30:key===347?262144:65536);
@@ -127,7 +130,8 @@ function registration(tags) {
     transform[0]-=.5*(transform[1]+transform[2]);
     transform[3]-=.5*(transform[4]+transform[5]);
   }
-  return {epsg,transform,vertical:geo.get(4096),verticalUnit:geo.get(4099)};
+  const vertical=geo.get(4096);
+  return {epsg,transform,vertical:vertical&&vertical!==32767?vertical:undefined,verticalUnit:geo.get(4099)};
 }
 
 function predictor(data,kind,width,height,bands,bytesPerSample,le) {
@@ -188,6 +192,8 @@ function describe({tags,le},base=null) {
 // themselves be large, so retain their offsets and fetch only selected rows.
 export async function openTiff(file){
   const first=await directory(file),geo=registration(first.tags),base=describe(first);
+  check(!first.tags.get(270)?.[0]?.startsWith("BloodMagic analysis | "),
+    "This analysis grid contains measurements. Choose an elevation GeoTIFF for terrain.");
   check(!base.mask,"Expected a base image before its mask.");
   const levels=[base],masks=[],visited=new Set([first.at]);
   const pending=[first.next,...(first.tags.get(330)||[])].filter(Boolean);
@@ -395,13 +401,11 @@ export async function tiffWindow(file,source,bounds,{factor=1,limit=MAX_PIXELS,p
     [dem?"values":"rgba"]:output};
 }
 
-// The simple import keeps its allocation limit and reads just the first IFD.
+// Read native pixels only, but inspect the index for a full-resolution
+// validity mask just as the windowed reader does.
 export async function readTiff(file){
-  const first=await directory(file),level=describe(first),{width,height}=level;
-  check(!level.mask,"Expected an image before a TIFF mask.");
+  const source=await openTiff(file),{width,height}=source;
   check(width*height<=MAX_PIXELS,"Crop this GeoTIFF to 16 megapixels or less, or use the survey window.");
-  level.factor=1;
-  const source={...registration(first.tags),width,height,levels:[level]};
   const raster=await tiffWindow(file,source,[0,0,width,height]);
   delete raster.blocks;delete raster.factor;
   return raster;

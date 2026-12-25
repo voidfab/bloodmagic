@@ -8,8 +8,12 @@ const sizes={2:1,3:2,4:4,12:8};
 const encoders={2:"setUint8",3:"setUint16",4:"setUint32",12:"setFloat64"};
 const ascii=s=>new TextEncoder().encode(s.replace(/[^\x20-\x7e]/g," ").slice(0,1024)+"\0");
 
-export function writeTiff({width,height,epsg,transform,values,rgba,vertical,credit=""}){
+export function writeTiff({width,height,epsg,transform,values,rgba,vertical,credit="",measurement}){
   const dem=values instanceof Float32Array;
+  if(measurement&&(!dem||!/^[a-z][a-z0-9_]{0,63}$/.test(measurement.name)||!["degree","m"].includes(measurement.unit))){
+    throw new Error("Invalid analysis band.");
+  }
+  const description=measurement?"BloodMagic analysis | "+measurement.name:dem?"Elevation (m)":"Rendered map";
   if(!Number.isInteger(width) || !Number.isInteger(height) || width<1 || height<1 ||
       width*height>MAX_PIXELS || (dem?values.length:rgba?.length/4)!==width*height){
     throw new Error("Invalid raster or more than 16 megapixels. Reduce the view size.");
@@ -23,15 +27,15 @@ export function writeTiff({width,height,epsg,transform,values,rgba,vertical,cred
   const n=Math.ceil(height/rows);
   const offsets=Array(n).fill(0);
   const lengths=offsets.map((_,i)=>4*width*Math.min(rows,height-i*rows));
-  // PixelIsArea. Always emit metre heights. Only attach the vertical
-  // authority when it describes that same datum and vertical unit.
+  // PixelIsArea. Only elevation bands carry a vertical datum. A signed
+  // height difference has units of length but is never an absolute Z.
   const keys=[[1024,epsg===4326?2:1],[1025,1],[epsg===4326?2048:3072,epsg]];
   // A unit key on its own makes some readers invent a compound CRS.
   // The band always carries the unit, even for an unknown vertical datum.
-  if(dem && vertical===5703)keys.push([4096,5703],[4099,9001]);
+  if(dem && !measurement && vertical===5703)keys.push([4096,5703],[4099,9001]);
   const tags=[
     [256,4,[width]],[257,4,[height]],[258,3,dem?[32]:[8,8,8,8]],
-    [259,3,[1]],[262,3,[dem?1:2]],[270,2,ascii((dem?"Elevation (m)":"Rendered map")+" | "+credit)],
+    [259,3,[1]],[262,3,[dem?1:2]],[270,2,ascii(description+" | "+credit)],
     [273,4,offsets],[277,3,[dem?1:4]],[278,4,[rows]],[279,4,lengths],[284,3,[1]],
     [305,2,ascii("BloodMagic Map Atlas")],
     [34735,3,[1,1,1,keys.length,...keys.flatMap(([id,value])=>[id,0,1,value])]],
@@ -42,8 +46,10 @@ export function writeTiff({width,height,epsg,transform,values,rgba,vertical,cred
     tags.push([34264,12,[a,b,0,x,c,d,0,y,0,0,dem?1:0,0,0,0,0,1]]);
   }
   if(dem){
+    const name=measurement?'<Item name="DESCRIPTION" sample="0" role="description">'+measurement.name+'</Item>':"";
+    const unit='<Item name="UNITTYPE" sample="0" role="unittype">'+(measurement?.unit??"m")+'</Item>';
     tags.push([339,3,[3]],[42113,2,ascii("nan")],
-      [42112,2,ascii('<GDALMetadata><Item name="UNITTYPE" sample="0" role="unittype">m</Item></GDALMetadata>')]);
+      [42112,2,ascii('<GDALMetadata>'+name+unit+'</GDALMetadata>')]);
   }else tags.push([338,3,[2]]); // straight, unassociated alpha
   tags.sort((a,b)=>a[0]-b[0]);
 

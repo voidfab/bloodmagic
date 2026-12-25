@@ -397,6 +397,7 @@ async function boot(){
     // sources behind the explicit window route or the user's action.
     const modules=["facility.js","facility-survey.js"];
     if(query.get("view")==="window")modules.push("survey-window.js");
+    if(query.get("view")==="analysis")modules.push("analysis.js");
     for(const name of modules){
       const link=document.createElement("link");
       link.rel="modulepreload";link.href=new URL(name,import.meta.url);

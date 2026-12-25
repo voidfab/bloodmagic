@@ -28,6 +28,7 @@ uniform vec4 slice;
 uniform float strength,stepM;
 uniform bool ortho,cloud,contours,bare,textured;
 uniform sampler2D aerial;
+uniform vec2 surfaceSize;
 out vec4 ink;
 float isoline(float a){
   float d=abs(fract(a-.5)-.5);
@@ -35,6 +36,11 @@ float isoline(float a){
 }
 void main(){
   if(dot(slice.xyz,pt)>slice.w)discard;
+  if(surfaceSize.x>0.){
+    vec2 uv=vec2(.5)+vec2(pt.x,-pt.y)/surfaceSize;
+    ink=vec4(texture(aerial,uv).rgb,strength);
+    return;
+  }
   if(cloud){
     if(bare&&datum.g<.5)discard;
     vec2 r=gl_PointCoord-.5;
@@ -137,6 +143,7 @@ function gpu(canvas,gl,grid){
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
   gl.generateMipmap(gl.TEXTURE_2D);
+  let revision;
   return {
     release(){
       mesh?.release();cloud?.release();gl.deleteTexture(texture);gl.deleteProgram(shader.prog);
@@ -164,6 +171,14 @@ function gpu(canvas,gl,grid){
       gl.uniform1i(loc("bare"),+s.bare);
       gl.uniform1i(loc("ortho"),+s.imagery);
       gl.bindTexture(gl.TEXTURE_2D,texture);
+      // A separate analysis pass uses a pre-lit plan texture. Never
+      // replace the active site's orthophoto while inspecting a scenario.
+      if(s.surface&&s.surface!==revision){
+        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,s.surface.canvas);
+        gl.generateMipmap(gl.TEXTURE_2D);
+        revision=s.surface;
+      }
+      gl.uniform2f(loc("surfaceSize"),s.surface?grid.cell*(grid.w-1):0,grid.cell*(grid.h-1));
       gl.uniform1i(loc("textured"),photo?1:0);
       gl.uniform1i(loc("aerial"),0);
       gl.uniform1i(loc("cloud"),0);

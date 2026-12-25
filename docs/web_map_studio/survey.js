@@ -85,7 +85,7 @@ export function elevations(ctx) {
 
 // x and y are fractional, corner-origin raster coordinates. A pixel centre
 // therefore has coordinates (i + .5, j + .5).
-export function heightAt(values, x, y, w=GRID.width, h=GRID.height) {
+export function heightAt(values, x, y, w=GRID.width, h=GRID.height, strict=false) {
   if (!(x >= 0 && y >= 0 && x < w && y < h)) return null;
   const a = Math.min(w-1, Math.max(0,x-.5)), b = Math.min(h-1, Math.max(0,y-.5));
   const i = Math.floor(a), j = Math.floor(b), k = j*w + i;
@@ -97,6 +97,7 @@ export function heightAt(values, x, y, w=GRID.width, h=GRID.height) {
   let sum=0,total=0;
   for(const [idx,value] of [p,q,r,s].entries()) {
     if(Number.isFinite(value)){sum+=weights[idx]*value;total+=weights[idx];}
+    else if(strict&&weights[idx]>1e-12)return null;
   }
   return total>0 ? sum/total : null;
 }
