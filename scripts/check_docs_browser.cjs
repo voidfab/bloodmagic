@@ -143,6 +143,10 @@ async function main() {
     assert.equal(parseInt(await page.textContent("#studio-count"), 10), cards);
     assert.equal(await page.textContent('[data-view="studios"]'), `All studios (${cards})`);
     assert.equal((await page.textContent("#catalog-totals")).replace(/\s+/g, " "), `${count} components / ${cards} studios`);
+    // A Storybook specimen can still be importing its own WASM. Finish
+    // that document before intercepting the standalone studios' modules,
+    // or a late preview request can race the first studio navigation.
+    await page.goto("about:blank");
     // Probe any early driver before releasing the WASM request. A snapshot
     // may report that it is still loading, but must not read uninitialized memory.
     const wasm = /\.wasm(?:\?.*)?$/;
