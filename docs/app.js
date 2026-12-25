@@ -1538,6 +1538,20 @@ let after = bm_map_time.Acquisition {
     year: 2007u32, month: 7u32, day: 5u32
 }
 let days = bm_map_time.elapsed(before, after)`
+  },
+  {
+    id: "codec_lab",
+    cmdId: 78,
+    name: "Codec Lab Studio",
+    tag: "LZ77-DP / rANS-tANS / SA-IS-BWT / WAVELET-CDF",
+    primitive: "bm_lz_match + bm_ans_entropy + bm_bwt_mtf + bm_wavelet_codec",
+    gpuMs: "1.18 ms",
+    wgslLines: "Optimal-DP LZ77 + rANS4/tANS (<0.05 b/sym H) + O(n) SA-IS BWT+MTF + Prefix-Truncatable CDF 5/3 & 9/7",
+    href: "./web_codec_lab/",
+    tagline: "Studio #88: Zero-alloc lossless & wavelet compression workbench — Greedy/Lazy/OptimalDp LZ77 with pre-trained dict boost (>2x), 32-bit rANS4/tANS/Order-1 within <0.05 b/sym of Shannon H(X) (>2x-3x vs Huffman), O(n) SA-IS BWT+MTF+RLE0 (Fibonacci 2-run theorem, >85-90% MTF zeros), and 2D Mallat CDF 5/3 (0-err lossless) & CDF 9/7 progressive bitplane codec.",
+    guarantees: "caps: [] · 0 WASM imports · 19 exports · 28.3 KB · 1.18 ms Metal",
+    code: `// web_codec_lab — zero-import LZ77-DP + rANS/tANS + BWT/MTF + CDF 5/3 & 9/7 Wavelet
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Keep a selection of interactive instruments near the front.

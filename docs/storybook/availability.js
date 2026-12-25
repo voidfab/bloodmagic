@@ -179,7 +179,10 @@ const StudioAvailability = (() => {
     bm_cv_color_hdr: ["web_vision_cv", 3, "5-Op HDR Tone Map, CLAHE, Bilateral & CIEDE2000"],
     bm_rel_plan: ["web_db_engine", 1, "System-R Bitmask DP Join Optimizer & Equi-Depth Histograms"],
     bm_mvcc_txn: ["web_db_engine", 2, "MVCC Version Chains & SSI Write-Skew/Phantom Conflict Detector"],
-    bm_columnar_vec: ["web_db_engine", 3, "Zero-Alloc 1024-Row Vectorized Columnar Pipeline & RLE/Dict/Delta Codecs"]
+    bm_columnar_vec: ["web_db_engine", 3, "Zero-Alloc 1024-Row Vectorized Columnar Pipeline & RLE/Dict/Delta Codecs"],
+    bm_ans_entropy: ["web_codec_lab", 1, "rANS4, Zstd-Style tANS/FSE, Order-1 Markov & Shannon Entropy Floor"],
+    bm_bwt_mtf: ["web_codec_lab", 2, "O(n) SA-IS BWT, Move-To-Front Zero Collapse & Bijective RLE-0"],
+    bm_wavelet_codec: ["web_codec_lab", 3, "2D CDF 5/3 Lossless & CDF 9/7 Progressive Bitplane Wavelet Pyramid"]
   };
 
   // Only describe a platform requirement when the example really needs it.
