@@ -4,7 +4,7 @@
 
 ## Explore Cascade 17
 
-[Open the 3D site](../web_blueprint_studio/?site=campus) · [Walkthrough](../web_blueprint_studio/?site=campus&view=walk) · [Eye level](../web_blueprint_studio/?site=campus&view=eye) · [Entrance](../web_blueprint_studio/?site=campus&view=eye&stop=3) · [Section](../web_blueprint_studio/?site=campus&view=section) · [Drawing set](../web_blueprint_studio/?site=campus&view=drawings) · [Edit the sheets](../web_blueprint_studio/?site=station&mode=1)
+[Open the 3D site](../web_blueprint_studio/?site=campus) · [Walkthrough](../web_blueprint_studio/?site=campus&view=walk) · [Eye level](../web_blueprint_studio/?site=campus&view=eye) · [Entrance](../web_blueprint_studio/?site=campus&view=eye&stop=3) · [Section](../web_blueprint_studio/?site=campus&view=section) · [Survey window](../web_blueprint_studio/?site=campus&view=window) · [Drawing set](../web_blueprint_studio/?site=campus&view=drawings) · [Edit the sheets](../web_blueprint_studio/?site=station&mode=1)
 
 Cascade 17 is a fictional field station on real survey data near Mount St. Helens. Its six editable levels run from a service gallery to a telemetry mast. There are 256 placements, including doors and 13 mounted cameras. The building, equipment, utility routes and boundary are examples. The point cloud describes the existing terrain. It contains no returns from this building. No device is connected to a live system.
 
@@ -55,6 +55,35 @@ To use your own data, place the drawing on the map and calibrate each sheet. In 
 - Supported grids include WGS 84 geographic, Web Mercator, WGS 84 UTM and NAD83(2011) UTM with a coordinate epoch. Only confirm generic NAD83 as NAD83(2011) if the survey records establish the realization.
 - The terrain preview resamples a local window to 161 × 129 nodes. Data outside the window is omitted. The wire grid fallback keeps inspection available without WebGL 2. Open the [field survey](./field-survey.md) for source-resolution profiles and data limits.
 - Use **Open GeoJSON** for up to 128 WGS 84 routes and 16,000 vertices. Add LineString utilities with `name`, `kind` (water, power, fibre or utility) and `depth_m` properties. Depth defaults to one metre below the terrain or project zero without terrain. For boundaries use Polygon features with one closed ring. Imported coordinate heights are ignored. **Save GeoJSON** exports two-dimensional coordinates with depth as a property.
+
+### Inspect part of a large survey
+
+[Open the survey window](../web_blueprint_studio/?site=campus&view=window) · [Jump to camera CAM-202](../web_blueprint_studio/?site=campus&view=window&tag=CAM-202) · [Jump to vibration sensor VB-201](../web_blueprint_studio/?site=campus&view=window&tag=VB-201)
+
+1. In **3D site → Survey**, open **Survey window**. The example starts with a 144 × 115.2 m rectangle centred on the project tie. The three indexed examples load only when you open this tool. The ordinary **LiDAR** switch uses a separate, slightly shorter 144 × 112 m crop.
+2. Drag or use the arrow keys to pan. Scroll, pinch or use **+** and **−** to zoom. Click empty ground to centre. **Fit site** or **Home** returns to the starting extent. The axes are project X and Y in metres. Positive Y points up, with the rotation defined by your site control.
+3. Toggle **Elevation**, **Aerial**, **LiDAR**, **Contours** and **Plan** independently. Cyan points are classified ground returns. Amber points belong to other retained classes. The profile follows the orange line through the cursor, or the centre when the cursor leaves the map. Z is ground elevation in the survey datum. Gaps remain empty.
+4. Click a placement on the plan or use the selector below it to choose a tag on any level. The profile reports the mount above project zero and its difference from terrain at that tag. For CAM-202 the mount is 3.35 m above zero and about 5.80 m above the example terrain. The building is fictional, so this value cannot establish as-built clearance.
+5. Wait for **Ready**, then **Use in 3D** to install the registered window with the chosen level and device. Imagery requires an elevation layer to drape in 3D. A point cloud works by itself. **Cancel** stops a pending read. Closing without applying leaves the model's existing survey intact. **Clear** releases sources and cached ranges.
+
+For your own site, choose **Sources** and select files together or paste HTTPS URLs, one per line. Use up to one elevation raster, one colour raster and one cloud. Set project zero in metres and use matching datums. Supply the coordinate epoch for NAD83(2011). The fallback horizontal code applies to a cloud with no recognized code. Filenames ending in `.cog.tif`, `.cog.tiff` or `.copc.laz` also open this tool from **Open survey files**.
+
+- **Raster** accepts [Cloud Optimized GeoTIFF](https://docs.ogc.org/is/21-026/21-026.html), classic TIFF and BigTIFF with defined georeferencing. Use one elevation band or interleaved 8-bit RGB or RGBA, including orthorectified drone mosaics. Raw blocks, LZW, Deflate and three-channel JPEG tiles are supported. Use lossless data for pixel comparisons. Browser JPEG decoders can produce slightly different colours. Aerial images and the ground surface keep separate sample densities.
+- **LiDAR** accepts [COPC 1.0](https://copc.io/) with LAS 1.4 formats 6–8, metre-based coordinates and records up to 128 bytes. The reader traverses the spatial index, decodes intersecting nodes in a worker, excludes withheld points and optionally drops noise classes 7 and 18. Use **Open survey files** for ordinary LAS or LAZ.
+- **Remote data** needs a stable URL, HTTP 206 range responses, CORS access from this site and an exposed `Content-Range` header. Expose `ETag` or `Last-Modified` for change detection. The app sends range requests without account credentials or a referrer. Source URLs and local file contents stay out of project JSON. Only the bundled examples allow a small full-file response from a basic local web server.
+
+**Data read** reports the bytes read by this selection, including its preview and initial index reads, compressed bytes resident in the session cache, and the combined source size. Repeating a cached selection can read zero new bytes. Panning cancels obsolete requests. A coarse preview gives way to the best available detail for the selected area. Zoom in if the display shows a coarser overview, a limited point level or sampled returns.
+
+| Budget | Limit |
+| --- | --- |
+| Project window | 4–9,600 m across, 5:4 aspect, 161 × 129 terrain nodes |
+| Compressed cache | 8 MiB per source, up to 512 retained ranges |
+| Each preview or detail pass | 48 MiB and 1,024 source reads per layer |
+| Raster | 4,194,304 selected pixels, up to 2,048 blocks per image or mask |
+| Point traversal | Up to 320 blocks, 32 MiB of compressed nodes and 1.6 million decoded records per pass |
+| Retained returns | 60,000, 120,000 or 240,000 after source cropping. The reader samples deterministically above the chosen limit. |
+
+Use **Save crop** on each layer for offline reuse. GeoTIFF crops preserve the selected overview's pixel grid, including rotation, masks and an interpolation margin. Elevation is exported as float32 metres. LAS preserves the retained point records, including intensity, time and available colour. These files cover an enclosing rectangle in the source grid. The rotated project window can show fewer points than the exported LAS. Sampling and level limits also apply to exports. Reopen the crops with **Open survey files**, using the same project zero and epoch. Keep the files with your project separately.
 
 ### Issue a drawing set
 
@@ -208,10 +237,14 @@ The browser uses the same geometry through a standalone WebAssembly module. The 
 ```sh
 ./scripts/build_blueprint_wasm.sh
 blood test bm_geo bm_map_plans bm_storybook
-node --test scripts/check_blueprint.mjs scripts/check_facility.mjs
+sh scripts/build_map_laz.sh
+node --test scripts/check_blueprint.mjs scripts/check_facility.mjs scripts/check_survey_window.mjs
 uv run scripts/check_blueprint_control.py
 node scripts/check_blueprint_browser.cjs http://localhost:8080/
 node scripts/check_facility_browser.cjs http://localhost:8080/
+node scripts/check_survey_window_browser.cjs http://localhost:8080/
 ```
 
-Use `uv run scripts/build_cascade_survey.py /path/to/map-cache` with the original `rim.laz` in the same external source cache as `scripts/build_map_sample.py` to reproduce the small terrain and return windows. Run `scripts/build_blueprint_samples.py` to rebuild the practice sheets. The PDF distribution can be reproduced with `scripts/vendor_blueprint_pdf.sh`. It verifies the pinned package digest before extraction.
+Use `uv run scripts/build_cascade_survey.py /path/to/map-cache` with the original `rim.laz` in the same external source cache as `scripts/build_map_sample.py` to reproduce the small terrain and return windows. Run `uv run scripts/build_survey_streams.py /path/to/map-cache` to rebuild the indexed examples. For the full 10,561,185-return tile add `--full --output /path/outside/repo`. The builder checks the site records against the original survey and compares the generated raster grids to the input pixels.
+
+Run `scripts/build_blueprint_samples.py` to rebuild the practice sheets. The PDF distribution can be reproduced with `scripts/vendor_blueprint_pdf.sh`. It verifies the pinned package digest before extraction.

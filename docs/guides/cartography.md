@@ -25,7 +25,7 @@
 
 ### Inspect a registered site
 
-[Open Cascade 17](../web_blueprint_studio/?site=campus) for a wireframe on real USGS terrain with an optional aerial image and point cloud. On **Survey**, use **Open GeoJSON** to add WGS 84 parcel rings or service lines. **Save GeoJSON** returns the routes with their depth below ground. The [blueprint guide](./blueprints.md) covers local survey files and the project height reference.
+[Open Cascade 17](../web_blueprint_studio/?site=campus) for a wireframe on real USGS terrain with an optional aerial image and point cloud. On **Survey**, use **Open GeoJSON** to add WGS 84 parcel rings or service lines. **Save GeoJSON** returns the routes with their depth below ground. Use the [survey window](../web_blueprint_studio/?site=campus&view=window) to select part of a larger orthophoto, elevation model or COPC cloud. The [blueprint guide](./blueprints.md) covers local survey files, range requests and the project height reference.
 
 ### Edit a blueprint feature
 
