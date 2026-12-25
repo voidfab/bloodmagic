@@ -16,6 +16,7 @@ import {writeTiff} from "../docs/web_map_studio/geotiff-export.js";
 import {decodeNode} from "../docs/web_map_studio/copc-codec.js";
 import {openCopc,selectNodes,pointWindow} from "../docs/web_map_studio/copc.js";
 import {SurveySource,maxRange} from "../docs/web_map_studio/survey-bytes.js";
+import {HttpRangeError} from "../docs/web_map_studio/pmtiles.js";
 
 const dir=new URL("../docs/web_map_studio/",import.meta.url);
 const instance=async p=>(await WebAssembly.instantiate(await readFile(new URL(p,dir)),{})).instance.exports;
@@ -83,14 +84,23 @@ test("HTTP partial responses require matching bounds, source size and validators
   assert.throws(()=>new SurveySource("file:///art.tif"),/HTTPS/);
   assert.throws(()=>new SurveySource("https://u:p@example.org/file"),/HTTPS/);
   assert.throws(()=>new SurveySource("http://example.org/s.tif"),/HTTPS/);
-  for(const path of ["whole","bad","short"]){
-    await assert.rejects(new SurveySource(url+"/"+path).open(),/range/);
+  await assert.rejects(new SurveySource(url+"/whole").open(),/range/);
+  for(const [path,reason] of [["bad",/different bytes/],["short",/Truncated/]]){
+    const source=new SurveySource(url+"/"+path);
+    await assert.rejects(source.open(),e=>e instanceof HttpRangeError&&reason.test(e.message));
+    assert.equal(source.size,undefined);
+    assert.equal(source.received,0);
   }
   const sample=new SurveySource(url+"/whole",{sample:true});
   await sample.open();assert.equal(sample.received,payload.length);
   for(const path of ["change","resize"]){
-    const io=await new SurveySource(url+"/"+path).open();
-    await assert.rejects(io.read(43000,1),/Invalid HTTP range/);
+    const source=new SurveySource(url+"/"+path);
+    const io=await source.open(),n=requests.length;
+    await assert.rejects(io.read(43000,1),e=>e instanceof HttpRangeError&&/source changed/.test(e.message));
+    assert.equal(requests.length,n+1,"A user URL must not be retried");
+    assert.equal(source.size,payload.length);
+    assert.equal(source.received,16384);
+    assert.equal(source.hit(43000,1),null);
   }
 });
 

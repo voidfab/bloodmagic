@@ -56,11 +56,16 @@ export async function unpack(data, codec, limit) {
   return collect(input.pipeThrough(new DecompressionStream("gzip")), limit);
 }
 
+// Callers can discard a stale index without treating a decompression or
+// geometry error as a reason to contact the server again.
+export class HttpRangeError extends Error {}
+
 // A small static server may ignore Range. Accept a bounded full response on
 // the initial read only. Never start a world-sized download as a fallback.
 export class RangeSource {
-  constructor(input, signal, fallback=16*MiB) {
+  constructor(input, signal, fallback=16*MiB, cacheMode="default") {
     this.fallback=fallback;
+    this.cacheMode=cacheMode;
     this.file = input instanceof Blob ? input : null;
     this.buffer = input instanceof Uint8Array ? input : null;
     this.size = this.buffer?.byteLength ?? this.file?.size;
@@ -81,7 +86,7 @@ export class RangeSource {
       return bytes;
     }
     const end = start + length - 1;
-    const response = await fetch(this.url, {signal, credentials: "omit", referrerPolicy:"no-referrer",
+    const response = await fetch(this.url, {signal, cache:this.cacheMode, credentials: "omit", referrerPolicy:"no-referrer",
       headers: {Range: `bytes=${start}-${end}`}});
     if (initial && response.status === 200) {
       const max = this.fallback;
@@ -99,16 +104,21 @@ export class RangeSource {
     }
     const range = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(response.headers.get("Content-Range"));
     const tag = response.headers.get("ETag") || response.headers.get("Last-Modified");
-    if (response.status !== 206 || !range || +range[1] !== start ||
-        +range[2] !== Math.min(end, +range[3] - 1) || !Number.isSafeInteger(+range[3]) ||
-        (!initial && (+range[3] !== this.size || (this.tag && this.tag !== tag)))) {
+    let problem;
+    if (response.status !== 206) problem = `Expected 206, received HTTP ${response.status}.`;
+    else if (!range) problem = "Expose Content-Range and allow CORS for remote files.";
+    else if (!initial && (+range[3] !== this.size || (this.tag && this.tag !== tag)))
+      problem = "The source changed during reading. Reopen it to refresh the index.";
+    else if (!Number.isSafeInteger(+range[3]) || +range[1] !== start || +range[2] < start ||
+        +range[2] !== Math.min(end, +range[3] - 1)) problem = "The response covers different bytes.";
+    if (problem) {
       await response.body?.cancel();
-      throw new Error("Invalid HTTP range. Expose Content-Range and allow CORS for remote files.");
+      throw new HttpRangeError("Invalid HTTP range. " + problem);
     }
+    const bytes = await collect(response.body, length);
+    if (bytes.length !== +range[2] - start + 1) throw new HttpRangeError("Truncated HTTP range");
     this.size = +range[3];
     this.tag = tag;
-    const bytes = await collect(response.body, length);
-    check(bytes.length === +range[2] - start + 1, "Truncated HTTP range");
     return bytes;
   }
 }

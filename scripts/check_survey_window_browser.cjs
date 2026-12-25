@@ -41,6 +41,56 @@ async function rangeServer(){
   }),close(){server.close();server.closeAllConnections();}};
 }
 
+// Exercise the published range path even on a plain static test server.
+// Change the sample validator after the first view and then make it fail
+// persistently. A new index must neither reset the view nor loop forever.
+async function sampleRefresh(browser){
+  const p=await browser.newPage({viewport:{width:1280,height:920},reducedMotion:"reduce"});
+  const data=new Map(files.map(f=>[path.basename(f),fs.readFileSync(f)]));
+  let generation=1,indexes=0,unavailable=false;
+  await p.route("**/samples/rim*",async route=>{
+    const req=route.request(),key=path.basename(new URL(req.url()).pathname);
+    const buf=data.get(key),match=/^bytes=(\d+)-(\d+)$/.exec(req.headers().range);
+    if(!buf||!match)return route.abort();
+    const a=+match[1],b=Math.min(+match[2],buf.length-1);
+    if(key==="rim-dem.cog.tif"&&!a){
+      indexes++;
+      if(indexes===1||unavailable)return route.fulfill({status:503,body:"Temporarily unavailable"});
+    }
+    return route.fulfill({status:206,headers:{
+      "Content-Range":`bytes ${a}-${b}/${buf.length}`,"ETag":`"sample-${generation}"`
+    },body:buf.subarray(a,b+1)});
+  });
+  const ready=async()=> (await p.waitForFunction(()=>{
+    const w=window.__bloodmagic?.snapshot().facility?.survey?.window;
+    return w?.open&&!w.busy&&w;
+  },null,{timeout:30000})).jsonValue();
+  const url=base+"?site=campus&view=window";
+  try{
+    await p.goto(url);
+    const initial=await ready();
+    assert.equal(initial.error,null);assert.equal(initial.visible,121558);
+    assert.equal(indexes,2,"A failed initial range should reopen once");
+    const aerial=p.locator("[data-window-layer=imagery]");
+    await aerial.click();generation++;
+    await p.locator("#fac-win-map").press("Shift+ArrowRight");
+    const moved=await ready();
+    assert.equal(moved.error,null);assert.equal(moved.preview,false);
+    assert.equal(indexes,3,"A changed survey must be opened from a fresh index");
+    assert.deepEqual([moved.x,moved.y,moved.width],[66,16,144]);
+    assert.ok(moved.valid>0&&moved.visible>0&&moved.bytes>0);
+    assert.equal(await aerial.getAttribute("aria-pressed"),"true");
+    assert.ok(await p.locator("#fac-win-analyze").isEnabled());
+    unavailable=true;
+    await p.reload();
+    const failed=await ready();
+    assert.match(failed.error,/HTTP 503/);assert.equal(indexes,5);
+    assert.ok(await p.locator("#fac-win-analyze").isDisabled());
+    assert.ok(await p.locator("#fac-win-apply").isDisabled());
+    console.log("Example refresh passed. Initial failure, new version mid-pan and persistent outage.");
+  }finally{await p.close();}
+}
+
 async function run(browser,remote){
   const p=await browser.newPage({viewport:{width:1500,height:960},reducedMotion:"reduce",acceptDownloads:true});
   p.setDefaultTimeout(30000);
@@ -195,5 +245,8 @@ async function run(browser,remote){
 (async()=>{
   const browser=await (usingWK?webkit:chromium).launch(usingWK?{executablePath:process.env.ATLAS_WEBKIT_BIN}:{channel:"chrome"});
   const remote=local?await rangeServer():null;
-  try{await run(browser,remote);}finally{remote?.close();await browser.close();}
+  try{
+    if(local)await sampleRefresh(browser);
+    await run(browser,remote);
+  }finally{remote?.close();await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

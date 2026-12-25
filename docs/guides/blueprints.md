@@ -74,6 +74,8 @@ For your own site, choose **Sources** and select files together or paste HTTPS U
 
 **Data read** reports the bytes read by this selection, including its preview and initial index reads, compressed bytes resident in the session cache, and the combined source size. Repeating a cached selection can read zero new bytes. Panning cancels obsolete requests. A coarse preview gives way to the best available detail for the selected area. Zoom in if the display shows a coarser overview, a limited point level or sampled returns.
 
+If a deployment interrupts a range read in the bundled example, the window reopens all three indexes once and repeats the selection at the same location. For your own URLs, reopen the sources if a file changes. The window rejects ranges that disagree with the original source size or validator.
+
 | Budget | Limit |
 | --- | --- |
 | Project window | 4–9,600 m across, 5:4 aspect, 161 × 129 terrain nodes |

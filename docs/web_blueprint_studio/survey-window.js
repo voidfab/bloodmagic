@@ -1,6 +1,7 @@
 // Browser-local working set. A pending read never mutates the active 3D
 // surface. Only "Use in 3D" installs a completed, registered selection.
 import {download,gestures} from "../web_map_studio/atlas.js";
+import {HttpRangeError} from "../web_map_studio/pmtiles.js";
 import {clamp} from "./geometry.js";
 import {footprint,heightOn} from "./facility-field.js";
 import {basename} from "./linework.js";
@@ -285,27 +286,31 @@ export class SurveyWindow{
     this.set("note",text);this.$("note").dataset.error=String(failed);
     this.error=failed?text:null;
   }
-  async openingSet(inputs,spec){
+  async openingSet(inputs,spec,retry=null){
     this.abort();
     const controller=this.job=new AbortController(),{signal}=controller;
     this.opening=true;
-    this.message("Reading file indexes…");this.refresh();
+    this.message(retry?"Refreshing example survey…":"Reading file indexes…");this.refresh();
     try{
       const wasm=await this.survey.atlas(signal);
       const layers=await openLayers(inputs,{wasm,spec,signal});
       signal.throwIfAborted();
       this.layers=layers;this.spec=spec;this.wasm=wasm;
-      this.pose=this.device?this.atDevice():this.home();this.cursor=this.last=this.result=null;
+      this.pose=retry?.pose??(this.device?this.atDevice():this.home());
+      this.cursor=this.last=this.result=null;
       this.committedBytes=0;
-      this.show.terrain=!!layers.terrain;
-      this.show.imagery=!!layers.imagery&&!layers.terrain;
-      this.show.points=!!layers.points&&!layers.terrain;
-      this.show.contours=!!layers.terrain;
+      if(!retry?.pose){
+        this.show.terrain=!!layers.terrain;
+        this.show.imagery=!!layers.imagery&&!layers.terrain;
+        this.show.points=!!layers.points&&!layers.terrain;
+        this.show.contours=!!layers.terrain;
+      }
       this.form(false);
       this.$("files").value="";this.$("urls").value="";
-      this.request(0,true);
+      this.request(0,{indexed:true,retry});
     }catch(e){
       if(signal.aborted)return;
+      if(spec.sample&&!retry&&e instanceof HttpRangeError)return this.openingSet(sampleIndex(),spec,{});
       this.abort();this.refresh();this.message(e.message,true);
     }
   }
@@ -314,14 +319,14 @@ export class SurveyWindow{
     this.pose=pose;this.cursor=null;
     this.request(130);
   }
-  request(delay=0,first=false){
+  request(delay=0,{indexed=false,retry=null}={}){
     this.abort();
     const controller=this.job=new AbortController();
-    const start=first?0:this.total("received");
+    const start=indexed?-(retry?.bytes??0):this.total("received");
     this.message("Selecting blocks…");this.refresh();
-    this.timer=setTimeout(()=>this.readView(controller,start),delay);
+    this.timer=setTimeout(()=>this.readView(controller,start,!!retry),delay);
   }
-  async readView(controller,start){
+  async readView(controller,start,retried){
     const {layers,pose,spec,wasm,host}=this;
     const {signal}=controller;
     try{
@@ -349,6 +354,13 @@ export class SurveyWindow{
       }
     }catch(e){
       if(signal.aborted)return;
+      // A redeploy can replace the bundled files between two pans.
+      // Reopen all three indexes once and repeat the same selection.
+      // User sources always require an explicit reopen after a mismatch.
+      if(spec.sample&&!retried&&e instanceof HttpRangeError){
+        this.result=null;
+        return this.openingSet(sampleIndex(),spec,{pose,bytes:this.total("received")-start});
+      }
       this.abort();this.result=null;this.read=this.total("received")-start;
       this.refresh();this.message(e.message,true);
     }

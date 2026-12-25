@@ -19,7 +19,9 @@ export class SurveySource{
       u.hash="";
       input=u.href;
     }
-    this.reader=new RangeSource(input,null,sample?4*MiB:0);
+    // The example has its own range cache. A new index after a Pages
+    // deployment must not inherit an older partial browser response.
+    this.reader=new RangeSource(input,null,sample?4*MiB:0,sample?"no-store":"default");
     this.name=local?input.name||"Local file":new URL(input).pathname.split("/").pop()||"Remote file";
     this.local=local;
     this.limit=cache;
