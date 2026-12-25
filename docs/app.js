@@ -1259,6 +1259,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.77 ms Metal",
     code: `// web_quant_ledger — zero-import Ledger + LOB + BSM/VaR + FIX 4.4 (framing-only)
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "storage_engine",
+    cmdId: 59,
+    name: "Storage Engine Studio",
+    tag: "LSM / SKETCH / MAGLEV / WAL-PAGE",
+    primitive: "bm_lsm_memtable + bm_prob_sketch + bm_consistent_ring + bm_wal_frames",
+    gpuMs: "0.70 ms",
+    wgslLines: "LSM Leveled Compaction + Bloom/HLL++/CMS/Quantile + Maglev Ring + 4KB Slotted Page/S3-FIFO",
+    href: "./web_storage_engine/",
+    tagline: "Distributed storage & streaming sketches: prefix-compressed CRC32C SSTables & tombstone GC, Blocked Bloom/HLL++/Count-Min/Quantile/MinHash, zone-aware Hash Ring + Maglev O(1) & 4KB slotted-page S3-FIFO buffer pool.",
+    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.70 ms Metal",
+    code: `// web_storage_engine — zero-import LSM + Sketches + Maglev Ring + WAL/PageCache
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

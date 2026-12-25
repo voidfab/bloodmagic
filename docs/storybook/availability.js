@@ -128,7 +128,10 @@ const StudioAvailability = (() => {
     bm_audio_codec_pcm: ["web_audio_master", 3, "BWF & lossless codecs"],
     bm_orderbook_lob: ["web_quant_ledger", 1, "L2 order book & matching"],
     bm_quant_risk: ["web_quant_ledger", 2, "BSM Greeks & VaR/MaxDD"],
-    bm_fix_wire: ["web_quant_ledger", 3, "FIX 4.4 framing (redacted)"]
+    bm_fix_wire: ["web_quant_ledger", 3, "FIX 4.4 framing (redacted)"],
+    bm_prob_sketch: ["web_storage_engine", 1, "Bloom, HLL++, CMS & Quantiles"],
+    bm_consistent_ring: ["web_storage_engine", 2, "Hash Ring, Maglev & HRW"],
+    bm_wal_frames: ["web_storage_engine", 3, "WAL CRC32C & 4KB Page Cache"]
   };
 
   // Only describe a platform requirement when the example really needs it.
