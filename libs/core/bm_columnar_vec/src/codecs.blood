@@ -1,0 +1,807 @@
+// SPDX-License-Identifier: MIT
+namespace bm_columnar_vec
+
+priv const RLE_MAGIC_0: u8 = 0x52u8
+priv const RLE_MAGIC_1: u8 = 0x4cu8
+priv const RLE_MAGIC_2: u8 = 0x45u8
+priv const RLE_MAGIC_3: u8 = 0x31u8
+
+priv const DICT_I64_MAGIC_0: u8 = 0x44u8
+priv const DICT_I64_MAGIC_1: u8 = 0x43u8
+priv const DICT_I64_MAGIC_2: u8 = 0x54u8
+priv const DICT_I64_MAGIC_3: u8 = 0x31u8
+
+priv const DICT_TAG_MAGIC_0: u8 = 0x44u8
+priv const DICT_TAG_MAGIC_1: u8 = 0x43u8
+priv const DICT_TAG_MAGIC_2: u8 = 0x53u8
+priv const DICT_TAG_MAGIC_3: u8 = 0x31u8
+
+priv const DELTA_MAGIC_0: u8 = 0x44u8
+priv const DELTA_MAGIC_1: u8 = 0x42u8
+priv const DELTA_MAGIC_2: u8 = 0x50u8
+priv const DELTA_MAGIC_3: u8 = 0x31u8
+
+priv const DELTA_MINI_BLOCK: u64 = 64u64
+priv const FLAG_HAS_NULLS: u8 = 1u8
+
+/// Error codes returned by columnar codec decoders on malformed or truncated inputs.
+@derive(Copy, Eq)
+pub enum CodecError {
+    Truncated,
+    BadMagic,
+    RowLimitExceeded,
+    InvalidDictCode,
+    InvalidBitWidth,
+    CorruptPayload,
+}
+
+/// Telemetry for columnar compression blocks.
+@derive(Copy)
+pub struct CodecStats {
+    pub raw_bytes: u64,
+    pub encoded_bytes: u64,
+    pub row_count: u64,
+    pub null_count: u64,
+}
+
+@budget(max_heap_allocs: 0)
+pub fn CodecStats.ratio(s: CodecStats) -> f64 {
+    if s.encoded_bytes == 0u64 {
+        return 0.0f64
+    }
+    s.raw_bytes.to_f64() / s.encoded_bytes.to_f64()
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn read_u16_le(bytes: [u8], pos: u64) -> Result<u16, CodecError> {
+    if pos + 2u64 > bytes.len() {
+        return .Err(.Truncated)
+    }
+    let lo = bytes[pos].to_u16()
+    let hi = bytes[pos + 1u64].to_u16()
+    .Ok(lo | (hi << 8u16))
+}
+
+priv fn push_uleb128(mut out: Vec<u8>, v_in: u64) {
+    let v = v_in
+    while true {
+        let low = (v & 0x7fu64).to_u8()
+        v = v >> 7u64
+        if v == 0u64 {
+            out.push(low)
+            return
+        }
+        out.push(low | 0x80u8)
+    }
+}
+
+@derive(Copy)
+priv struct VarintRead {
+    val: u64,
+    next_pos: u64,
+}
+
+priv fn read_uleb128(bytes: [u8], start: u64) -> Result<VarintRead, CodecError> {
+    let pos = start
+    let acc = 0u64
+    let shift = 0u64
+    let steps = 0u64
+    while steps < 10u64 {
+        if pos >= bytes.len() {
+            return .Err(.Truncated)
+        }
+        let b = bytes[pos]
+        pos = pos + 1u64
+        if steps == 9u64 && (b & 0x7fu8) > 1u8 {
+            return .Err(.CorruptPayload)
+        }
+        acc = acc | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return .Ok(VarintRead { val: acc, next_pos: pos })
+        }
+        shift = shift + 7u64
+        steps = steps + 1u64
+    }
+    .Err(.CorruptPayload)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zigzag_encode_i64(v: i64) -> u64 {
+    if v >= 0i64 {
+        v.to_u64() << 1u64
+    } else {
+        let mag = (0i64.wrapping_sub(v.wrapping_add(1i64))).to_u64()
+        (mag << 1u64) | 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zigzag_decode_u64(z: u64) -> i64 {
+    let half = (z >> 1u64).to_i64()
+    if (z & 1u64) == 0u64 {
+        half
+    } else {
+        (0i64.wrapping_sub(half)).wrapping_sub(1i64)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bit_width_u64(v_in: u64) -> u64 {
+    let v = v_in
+    let w = 0u64
+    while v != 0u64 {
+        w = w + 1u64
+        v = v >> 1u64
+    }
+    w
+}
+
+priv fn push_validity_bytes(mut out: Vec<u8>, bm: NullBitmap, row_count: u64) {
+    let nbytes = (row_count + 7u64) >> 3u64
+    for bi in 0u64..nbytes {
+        let w_idx = bi >> 3u64
+        let byte_shift = (bi & 7u64) * 8u64
+        let b = ((bm.words[w_idx] >> byte_shift) & 0xffu64).to_u8()
+        out.push(b)
+    }
+}
+
+priv fn read_validity_bytes(bytes: [u8], pos: u64, row_count: u64, mut bm: NullBitmap) -> Result<u64, CodecError> {
+    let nbytes = (row_count + 7u64) >> 3u64
+    if pos + nbytes > bytes.len() {
+        return .Err(.Truncated)
+    }
+    bm.reset_all_null(row_count)
+    for bi in 0u64..nbytes {
+        let w_idx = bi >> 3u64
+        let byte_shift = (bi & 7u64) * 8u64
+        bm.words[w_idx] = bm.words[w_idx] | (bytes[pos + bi].to_u64() << byte_shift)
+    }
+    // Mask off any trailing unused bits in the final word
+    let full_words = row_count >> 6u64
+    let rem_bits = row_count & 63u64
+    if rem_bits > 0u64 && full_words < BITMAP_WORDS {
+        bm.words[full_words] = bm.words[full_words] & ((1u64 << rem_bits) - 1u64)
+    }
+    .Ok(pos + nbytes)
+}
+
+priv fn pack_bits_u64(mut out: Vec<u8>, values: [u64], count: u64, bit_width: u64) {
+    if bit_width == 0u64 || count == 0u64 {
+        return
+    }
+    let cur = 0u64
+    let used = 0u64
+    let mask = if bit_width >= 64u64 { 0xffffffffffffffffu64 } else { (1u64 << bit_width) - 1u64 }
+    for i in 0u64..count {
+        let v = values[i] & mask
+        let rem = bit_width
+        let v_shift = 0u64
+        while rem > 0u64 {
+            let space = 8u64 - used
+            let take = if rem < space { rem } else { space }
+            let part_mask = (1u64 << take) - 1u64
+            let part = (v >> v_shift) & part_mask
+            cur = cur | (part << used)
+            used = used + take
+            v_shift = v_shift + take
+            rem = rem - take
+            if used == 8u64 {
+                out.push(cur.to_u8())
+                cur = 0u64
+                used = 0u64
+            }
+        }
+    }
+    if used > 0u64 {
+        out.push(cur.to_u8())
+    }
+}
+
+priv fn unpack_bits_u64(bytes: [u8], pos: u64, count: u64, bit_width: u64, mut dst: Vec<u64>) -> Result<u64, CodecError> {
+    if bit_width > 64u64 {
+        return .Err(.InvalidBitWidth)
+    }
+    if bit_width == 0u64 || count == 0u64 {
+        for i in 0u64..count {
+            dst[i] = 0u64
+        }
+        return .Ok(pos)
+    }
+    let total_bits = count * bit_width
+    let nbytes = (total_bits + 7u64) >> 3u64
+    if pos + nbytes > bytes.len() {
+        return .Err(.Truncated)
+    }
+    let byte_pos = pos
+    let bit_off = 0u64
+    for i in 0u64..count {
+        let acc = 0u64
+        let filled = 0u64
+        let rem = bit_width
+        while rem > 0u64 {
+            let avail = 8u64 - bit_off
+            let take = if rem < avail { rem } else { avail }
+            let part_mask = (1u64 << take) - 1u64
+            let part = ((bytes[byte_pos].to_u64()) >> bit_off) & part_mask
+            acc = acc | (part << filled)
+            bit_off = bit_off + take
+            filled = filled + take
+            rem = rem - take
+            if bit_off == 8u64 {
+                byte_pos = byte_pos + 1u64
+                bit_off = 0u64
+            }
+        }
+        dst[i] = acc
+    }
+    .Ok(pos + nbytes)
+}
+
+// ---------------------------------------------------------------------------
+// 1. RleCodec: Run-Length Encoding for low-cardinality / sorted Int64Col
+// ---------------------------------------------------------------------------
+
+pub struct RleBlock {
+    pub bytes: Vec<u8>,
+    pub stats: CodecStats,
+}
+
+@derive(Copy)
+pub struct RleCodec {}
+
+pub fn RleCodec.encode_i64_into(col: Int64Col, mut out: Vec<u8>) -> CodecStats {
+    out.clear()
+    let rows = col.len
+    let nulls = col.null_count()
+    let flags = if nulls > 0u64 { FLAG_HAS_NULLS } else { 0u8 }
+    out.push(RLE_MAGIC_0)
+    out.push(RLE_MAGIC_1)
+    out.push(RLE_MAGIC_2)
+    out.push(RLE_MAGIC_3)
+    push_u16_le(mut out, rows.to_u16())
+    out.push(flags)
+
+    let i = 0u64
+    while i < rows {
+        let is_v = col.validity.is_valid(i)
+        if !is_v {
+            let run = 1u64
+            while i + run < rows && !col.validity.is_valid(i + run) {
+                run = run + 1u64
+            }
+            push_uleb128(mut out, (run << 1u64) | 1u64)
+            i = i + run
+        } else {
+            let val = col.values[i]
+            let run = 1u64
+            while i + run < rows && col.validity.is_valid(i + run) && col.values[i + run] == val {
+                run = run + 1u64
+            }
+            push_uleb128(mut out, run << 1u64)
+            push_uleb128(mut out, zigzag_encode_i64(val))
+            i = i + run
+        }
+    }
+
+    let raw_bytes = rows * 8u64 + if nulls > 0u64 { (rows + 7u64) >> 3u64 } else { 0u64 }
+    CodecStats {
+        raw_bytes: raw_bytes,
+        encoded_bytes: out.len(),
+        row_count: rows,
+        null_count: nulls,
+    }
+}
+
+pub fn RleCodec.encode_i64(col: Int64Col) -> RleBlock {
+    let buf: Vec<u8> = Vec.with_capacity(256u64)
+    let stats = RleCodec.encode_i64_into(col, mut buf)
+    RleBlock { bytes: move buf, stats: stats }
+}
+
+pub fn RleCodec.decode_i64_bytes(bytes: [u8], mut out: Int64Col) -> Result<u64, CodecError> {
+    if bytes.len() < 7u64 {
+        return .Err(.Truncated)
+    }
+    if bytes[0u64] != RLE_MAGIC_0
+        || bytes[1u64] != RLE_MAGIC_1
+        || bytes[2u64] != RLE_MAGIC_2
+        || bytes[3u64] != RLE_MAGIC_3
+    {
+        return .Err(.BadMagic)
+    }
+    let rows = read_u16_le(bytes, 4u64)?.to_u64()
+    if rows > BATCH_CAPACITY {
+        return .Err(.RowLimitExceeded)
+    }
+    out.clear()
+    let pos = 7u64
+    let written = 0u64
+    while written < rows {
+        let hdr = read_uleb128(bytes, pos)?
+        pos = hdr.next_pos
+        let is_null = (hdr.val & 1u64) != 0u64
+        let run = hdr.val >> 1u64
+        if run == 0u64 || written + run > rows {
+            return .Err(.CorruptPayload)
+        }
+        if is_null {
+            for _ in 0u64..run {
+                let _ = out.push_null()
+            }
+        } else {
+            let vread = read_uleb128(bytes, pos)?
+            pos = vread.next_pos
+            let val = zigzag_decode_u64(vread.val)
+            for _ in 0u64..run {
+                let _ = out.push_value(val)
+            }
+        }
+        written = written + run
+    }
+    if pos != bytes.len() {
+        return .Err(.CorruptPayload)
+    }
+    .Ok(rows)
+}
+
+pub fn RleCodec.decode_i64(block: RleBlock, mut out: Int64Col) -> Result<u64, CodecError> {
+    RleCodec.decode_i64_bytes(block.bytes, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// 2. DictCodec: Dictionary Encoding + Bit-Packed Codes for Int64Col & TagCol
+// ---------------------------------------------------------------------------
+
+pub struct DictI64Block {
+    pub bytes: Vec<u8>,
+    pub dict_len: u64,
+    pub bit_width: u64,
+    pub stats: CodecStats,
+}
+
+pub struct DictTagBlock {
+    pub bytes: Vec<u8>,
+    pub dict_len: u64,
+    pub bit_width: u64,
+    pub stats: CodecStats,
+}
+
+@derive(Copy)
+pub struct DictCodec {}
+
+pub fn DictCodec.encode_i64(col: Int64Col) -> DictI64Block {
+    let rows = col.len
+    let nulls = col.null_count()
+    let dict: Vec<i64> = Vec.with_capacity(64u64)
+    let codes: Vec<u64> = Vec.with_capacity(rows)
+    for r in 0u64..rows {
+        if !col.validity.is_valid(r) {
+            codes.push(0u64)
+        } else {
+            let v = col.values[r]
+            let found = false
+            let idx = 0u64
+            for d in 0u64..dict.len() {
+                if dict[d] == v {
+                    found = true
+                    idx = d
+                    break
+                }
+            }
+            if !found {
+                idx = dict.len()
+                dict.push(v)
+            }
+            codes.push(idx)
+        }
+    }
+    let bw = if dict.len() <= 1u64 { 0u64 } else { bit_width_u64(dict.len() - 1u64) }
+    let flags = if nulls > 0u64 { FLAG_HAS_NULLS } else { 0u8 }
+    let out: Vec<u8> = Vec.with_capacity(256u64)
+    out.push(DICT_I64_MAGIC_0)
+    out.push(DICT_I64_MAGIC_1)
+    out.push(DICT_I64_MAGIC_2)
+    out.push(DICT_I64_MAGIC_3)
+    push_u16_le(mut out, rows.to_u16())
+    out.push(flags)
+    push_u16_le(mut out, dict.len().to_u16())
+    out.push(bw.to_u8())
+    for d in 0u64..dict.len() {
+        push_uleb128(mut out, zigzag_encode_i64(dict[d]))
+    }
+    if nulls > 0u64 {
+        push_validity_bytes(mut out, col.validity, rows)
+    }
+    pack_bits_u64(mut out, codes, rows, bw)
+
+    let raw_bytes = rows * 8u64 + if nulls > 0u64 { (rows + 7u64) >> 3u64 } else { 0u64 }
+    let stats = CodecStats {
+        raw_bytes: raw_bytes,
+        encoded_bytes: out.len(),
+        row_count: rows,
+        null_count: nulls,
+    }
+    DictI64Block {
+        bytes: move out,
+        dict_len: dict.len(),
+        bit_width: bw,
+        stats: stats,
+    }
+}
+
+pub fn DictCodec.decode_i64_bytes(bytes: [u8], mut out: Int64Col) -> Result<u64, CodecError> {
+    if bytes.len() < 10u64 {
+        return .Err(.Truncated)
+    }
+    if bytes[0u64] != DICT_I64_MAGIC_0
+        || bytes[1u64] != DICT_I64_MAGIC_1
+        || bytes[2u64] != DICT_I64_MAGIC_2
+        || bytes[3u64] != DICT_I64_MAGIC_3
+    {
+        return .Err(.BadMagic)
+    }
+    let rows = read_u16_le(bytes, 4u64)?.to_u64()
+    if rows > BATCH_CAPACITY {
+        return .Err(.RowLimitExceeded)
+    }
+    let flags = bytes[6u64]
+    let dlen = read_u16_le(bytes, 7u64)?.to_u64()
+    let bw = bytes[9u64].to_u64()
+    if bw > 16u64 {
+        return .Err(.InvalidBitWidth)
+    }
+    let pos = 10u64
+    let dict: Vec<i64> = Vec.with_capacity(dlen)
+    for _ in 0u64..dlen {
+        let vr = read_uleb128(bytes, pos)?
+        pos = vr.next_pos
+        dict.push(zigzag_decode_u64(vr.val))
+    }
+    out.clear()
+    out.len = rows
+    if (flags & FLAG_HAS_NULLS) != 0u8 {
+        pos = read_validity_bytes(bytes, pos, rows, mut out.validity)?
+    } else {
+        out.validity.reset_all_valid(rows)
+    }
+    let codes: Vec<u64> = Vec.with_capacity(rows)
+    for _ in 0u64..rows {
+        codes.push(0u64)
+    }
+    pos = unpack_bits_u64(bytes, pos, rows, bw, mut codes)?
+    if pos != bytes.len() {
+        return .Err(.CorruptPayload)
+    }
+    for r in 0u64..rows {
+        if out.validity.is_valid(r) {
+            let code = codes[r]
+            if code >= dlen {
+                return .Err(.InvalidDictCode)
+            }
+            out.values[r] = dict[code]
+        } else {
+            out.values[r] = 0i64
+        }
+    }
+    .Ok(rows)
+}
+
+pub fn DictCodec.decode_i64(block: DictI64Block, mut out: Int64Col) -> Result<u64, CodecError> {
+    DictCodec.decode_i64_bytes(block.bytes, mut out)
+}
+
+pub fn DictCodec.encode_tag(col: TagCol) -> DictTagBlock {
+    let rows = col.len
+    let nulls = col.null_count()
+    let dlen = col.dict.len()
+    let bw = if dlen <= 1u64 { 0u64 } else { bit_width_u64(dlen - 1u64) }
+    let flags = if nulls > 0u64 { FLAG_HAS_NULLS } else { 0u8 }
+
+    let out: Vec<u8> = Vec.with_capacity(256u64)
+    out.push(DICT_TAG_MAGIC_0)
+    out.push(DICT_TAG_MAGIC_1)
+    out.push(DICT_TAG_MAGIC_2)
+    out.push(DICT_TAG_MAGIC_3)
+    push_u16_le(mut out, rows.to_u16())
+    out.push(flags)
+    push_u16_le(mut out, dlen.to_u16())
+    out.push(bw.to_u8())
+
+    for d in 0u64..dlen {
+        let s = col.dict[d]
+        push_uleb128(mut out, s.len())
+        for bi in 0u64..s.len() {
+            out.push(s.byte(bi))
+        }
+    }
+    if nulls > 0u64 {
+        push_validity_bytes(mut out, col.validity, rows)
+    }
+    let codes: Vec<u64> = Vec.with_capacity(rows)
+    let raw_bytes = 0u64
+    for r in 0u64..rows {
+        if col.validity.is_valid(r) {
+            let c = col.codes[r].to_u64()
+            codes.push(c)
+            if c < dlen {
+                raw_bytes = raw_bytes + 4u64 + col.dict[c].len()
+            }
+        } else {
+            codes.push(0u64)
+            raw_bytes = raw_bytes + 4u64
+        }
+    }
+    pack_bits_u64(mut out, codes, rows, bw)
+
+    let stats = CodecStats {
+        raw_bytes: raw_bytes,
+        encoded_bytes: out.len(),
+        row_count: rows,
+        null_count: nulls,
+    }
+    DictTagBlock {
+        bytes: move out,
+        dict_len: dlen,
+        bit_width: bw,
+        stats: stats,
+    }
+}
+
+pub fn DictCodec.decode_tag_bytes(bytes: [u8], mut out: TagCol) -> Result<u64, CodecError> {
+    if bytes.len() < 10u64 {
+        return .Err(.Truncated)
+    }
+    if bytes[0u64] != DICT_TAG_MAGIC_0
+        || bytes[1u64] != DICT_TAG_MAGIC_1
+        || bytes[2u64] != DICT_TAG_MAGIC_2
+        || bytes[3u64] != DICT_TAG_MAGIC_3
+    {
+        return .Err(.BadMagic)
+    }
+    let rows = read_u16_le(bytes, 4u64)?.to_u64()
+    if rows > BATCH_CAPACITY {
+        return .Err(.RowLimitExceeded)
+    }
+    let flags = bytes[6u64]
+    let dlen = read_u16_le(bytes, 7u64)?.to_u64()
+    let bw = bytes[9u64].to_u64()
+    if bw > 16u64 {
+        return .Err(.InvalidBitWidth)
+    }
+    out.clear_all()
+    let pos = 10u64
+    for _ in 0u64..dlen {
+        let lr = read_uleb128(bytes, pos)?
+        pos = lr.next_pos
+        let slen = lr.val
+        if pos + slen > bytes.len() {
+            return .Err(.Truncated)
+        }
+        let sb = std.bytes.Bytes.with_capacity(slen)
+        for bi in 0u64..slen {
+            sb.push_byte(bytes[pos + bi])
+        }
+        pos = pos + slen
+        let s = try { sb.to_str()? } catch {
+            std.Malformed { .. } => { return .Err(.CorruptPayload) }
+        }
+        out.dict.push(move s)
+    }
+    out.len = rows
+    if (flags & FLAG_HAS_NULLS) != 0u8 {
+        pos = read_validity_bytes(bytes, pos, rows, mut out.validity)?
+    } else {
+        out.validity.reset_all_valid(rows)
+    }
+    let codes: Vec<u64> = Vec.with_capacity(rows)
+    for _ in 0u64..rows {
+        codes.push(0u64)
+    }
+    pos = unpack_bits_u64(bytes, pos, rows, bw, mut codes)?
+    if pos != bytes.len() {
+        return .Err(.CorruptPayload)
+    }
+    for r in 0u64..rows {
+        if out.validity.is_valid(r) {
+            let code = codes[r]
+            if code >= dlen {
+                return .Err(.InvalidDictCode)
+            }
+            out.codes[r] = code.to_u32()
+        } else {
+            out.codes[r] = 0u32
+        }
+    }
+    .Ok(rows)
+}
+
+pub fn DictCodec.decode_tag(block: DictTagBlock, mut out: TagCol) -> Result<u64, CodecError> {
+    DictCodec.decode_tag_bytes(block.bytes, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// 3. DeltaBitPackCodec: Delta-of-Delta + ZigZag Mini-Block Bit-Packing
+// ---------------------------------------------------------------------------
+
+pub struct DeltaBlock {
+    pub bytes: Vec<u8>,
+    pub stats: CodecStats,
+}
+
+@derive(Copy)
+pub struct DeltaBitPackCodec {}
+
+pub fn DeltaBitPackCodec.encode_i64_into(col: Int64Col, mut out: Vec<u8>) -> CodecStats {
+    out.clear()
+    let rows = col.len
+    let nulls = col.null_count()
+    let valid_n = rows - nulls
+    let flags = if nulls > 0u64 { FLAG_HAS_NULLS } else { 0u8 }
+
+    out.push(DELTA_MAGIC_0)
+    out.push(DELTA_MAGIC_1)
+    out.push(DELTA_MAGIC_2)
+    out.push(DELTA_MAGIC_3)
+    push_u16_le(mut out, rows.to_u16())
+    out.push(flags)
+
+    if nulls > 0u64 {
+        push_validity_bytes(mut out, col.validity, rows)
+    }
+
+    if valid_n > 0u64 {
+        let vals: Vec<i64> = Vec.with_capacity(valid_n)
+        for r in 0u64..rows {
+            if col.validity.is_valid(r) {
+                vals.push(col.values[r])
+            }
+        }
+        // First valid value
+        push_uleb128(mut out, zigzag_encode_i64(vals[0u64]))
+        if valid_n > 1u64 {
+            let prev_delta = vals[1u64].wrapping_sub(vals[0u64])
+            push_uleb128(mut out, zigzag_encode_i64(prev_delta))
+            let prev_val = vals[1u64]
+            let idx = 2u64
+            let zz_block: Vec<u64> = Vec.with_capacity(DELTA_MINI_BLOCK)
+            for _ in 0u64..DELTA_MINI_BLOCK {
+                zz_block.push(0u64)
+            }
+            while idx < valid_n {
+                let rem = valid_n - idx
+                let blen = if rem > DELTA_MINI_BLOCK { DELTA_MINI_BLOCK } else { rem }
+                let max_zz = 0u64
+                for k in 0u64..blen {
+                    let cur = vals[idx + k]
+                    let delta = cur.wrapping_sub(prev_val)
+                    let dod = delta.wrapping_sub(prev_delta)
+                    let zz = zigzag_encode_i64(dod)
+                    zz_block[k] = zz
+                    if zz > max_zz {
+                        max_zz = zz
+                    }
+                    prev_val = cur
+                    prev_delta = delta
+                }
+                let bw = bit_width_u64(max_zz)
+                out.push(bw.to_u8())
+                pack_bits_u64(mut out, zz_block, blen, bw)
+                idx = idx + blen
+            }
+        }
+    }
+
+    let raw_bytes = rows * 8u64 + if nulls > 0u64 { (rows + 7u64) >> 3u64 } else { 0u64 }
+    CodecStats {
+        raw_bytes: raw_bytes,
+        encoded_bytes: out.len(),
+        row_count: rows,
+        null_count: nulls,
+    }
+}
+
+pub fn DeltaBitPackCodec.encode_i64(col: Int64Col) -> DeltaBlock {
+    let buf: Vec<u8> = Vec.with_capacity(256u64)
+    let stats = DeltaBitPackCodec.encode_i64_into(col, mut buf)
+    DeltaBlock { bytes: move buf, stats: stats }
+}
+
+pub fn DeltaBitPackCodec.decode_i64_bytes(bytes: [u8], mut out: Int64Col) -> Result<u64, CodecError> {
+    if bytes.len() < 7u64 {
+        return .Err(.Truncated)
+    }
+    if bytes[0u64] != DELTA_MAGIC_0
+        || bytes[1u64] != DELTA_MAGIC_1
+        || bytes[2u64] != DELTA_MAGIC_2
+        || bytes[3u64] != DELTA_MAGIC_3
+    {
+        return .Err(.BadMagic)
+    }
+    let rows = read_u16_le(bytes, 4u64)?.to_u64()
+    if rows > BATCH_CAPACITY {
+        return .Err(.RowLimitExceeded)
+    }
+    let flags = bytes[6u64]
+    let pos = 7u64
+    out.clear()
+    out.len = rows
+    if (flags & FLAG_HAS_NULLS) != 0u8 {
+        pos = read_validity_bytes(bytes, pos, rows, mut out.validity)?
+    } else {
+        out.validity.reset_all_valid(rows)
+    }
+
+    let valid_n = out.validity.valid_count()
+    if valid_n == 0u64 {
+        if pos != bytes.len() {
+            return .Err(.CorruptPayload)
+        }
+        return .Ok(rows)
+    }
+
+    let vals: Vec<i64> = Vec.with_capacity(valid_n)
+    let v0_read = read_uleb128(bytes, pos)?
+    pos = v0_read.next_pos
+    let prev_val = zigzag_decode_u64(v0_read.val)
+    vals.push(prev_val)
+
+    if valid_n > 1u64 {
+        let d0_read = read_uleb128(bytes, pos)?
+        pos = d0_read.next_pos
+        let prev_delta = zigzag_decode_u64(d0_read.val)
+        prev_val = prev_val.wrapping_add(prev_delta)
+        vals.push(prev_val)
+
+        let idx = 2u64
+        let zz_block: Vec<u64> = Vec.with_capacity(DELTA_MINI_BLOCK)
+        for _ in 0u64..DELTA_MINI_BLOCK {
+            zz_block.push(0u64)
+        }
+        while idx < valid_n {
+            if pos >= bytes.len() {
+                return .Err(.Truncated)
+            }
+            let bw = bytes[pos].to_u64()
+            pos = pos + 1u64
+            if bw > 64u64 {
+                return .Err(.InvalidBitWidth)
+            }
+            let rem = valid_n - idx
+            let blen = if rem > DELTA_MINI_BLOCK { DELTA_MINI_BLOCK } else { rem }
+            pos = unpack_bits_u64(bytes, pos, blen, bw, mut zz_block)?
+            for k in 0u64..blen {
+                let dod = zigzag_decode_u64(zz_block[k])
+                let delta = prev_delta.wrapping_add(dod)
+                let cur = prev_val.wrapping_add(delta)
+                vals.push(cur)
+                prev_val = cur
+                prev_delta = delta
+            }
+            idx = idx + blen
+        }
+    }
+
+    if pos != bytes.len() {
+        return .Err(.CorruptPayload)
+    }
+
+    let vi = 0u64
+    for r in 0u64..rows {
+        if out.validity.is_valid(r) {
+            out.values[r] = vals[vi]
+            vi = vi + 1u64
+        } else {
+            out.values[r] = 0i64
+        }
+    }
+    .Ok(rows)
+}
+
+pub fn DeltaBitPackCodec.decode_i64(block: DeltaBlock, mut out: Int64Col) -> Result<u64, CodecError> {
+    DeltaBitPackCodec.decode_i64_bytes(block.bytes, mut out)
+}

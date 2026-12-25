@@ -1,0 +1,773 @@
+// SPDX-License-Identifier: MIT
+namespace bm_columnar_vec
+
+/// Standard vectorized batch capacity (1024 rows = 16 x 64-bit validity words).
+pub const BATCH_CAPACITY: u64 = 1024u64
+/// Number of `u64` words in a 1024-row null validity bitmap.
+pub const BITMAP_WORDS: u64 = 16u64
+
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const ALL_ONES_U64: u64 = 0xffffffffffffffffu64
+
+/// Typed validity flag for null bitmap updates (avoids bare boolean flag params).
+@derive(Copy, Eq)
+pub enum NullFlag {
+    Valid,
+    Null,
+}
+
+/// 1024-bit null validity bitmap backed by 16 preallocated `u64` words.
+/// Bit `i` is `1` when row `i` is non-null (valid) and `0` when row `i` is null.
+pub struct NullBitmap {
+    pub words: Vec<u64>,
+    pub len: u64,
+}
+
+pub fn NullBitmap.new_all_valid(row_count: u64) -> NullBitmap {
+    let clamped = if row_count > BATCH_CAPACITY { BATCH_CAPACITY } else { row_count }
+    let words: Vec<u64> = Vec.with_capacity(BITMAP_WORDS)
+    for _ in 0u64..BITMAP_WORDS {
+        words.push(0u64)
+    }
+    let bm = NullBitmap { words: move words, len: 0u64 }
+    bm.reset_all_valid(clamped)
+    move bm
+}
+
+pub fn NullBitmap.new_all_null(row_count: u64) -> NullBitmap {
+    let clamped = if row_count > BATCH_CAPACITY { BATCH_CAPACITY } else { row_count }
+    let words: Vec<u64> = Vec.with_capacity(BITMAP_WORDS)
+    for _ in 0u64..BITMAP_WORDS {
+        words.push(0u64)
+    }
+    NullBitmap { words: move words, len: clamped }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn NullBitmap.reset_all_valid(mut bm: NullBitmap, row_count: u64) {
+    let clamped = if row_count > BATCH_CAPACITY { BATCH_CAPACITY } else { row_count }
+    bm.len = clamped
+    let full_words = clamped >> 6u64
+    let rem_bits = clamped & 63u64
+    for w in 0u64..BITMAP_WORDS {
+        if w < full_words {
+            bm.words[w] = ALL_ONES_U64
+        } else if w == full_words && rem_bits > 0u64 {
+            bm.words[w] = (1u64 << rem_bits) - 1u64
+        } else {
+            bm.words[w] = 0u64
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn NullBitmap.reset_all_null(mut bm: NullBitmap, row_count: u64) {
+    let clamped = if row_count > BATCH_CAPACITY { BATCH_CAPACITY } else { row_count }
+    bm.len = clamped
+    for w in 0u64..BITMAP_WORDS {
+        bm.words[w] = 0u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn NullBitmap.set_flag(mut bm: NullBitmap, idx: u64, flag: NullFlag) {
+    if idx >= BATCH_CAPACITY {
+        return
+    }
+    let w = idx >> 6u64
+    let bit = 1u64 << (idx & 63u64)
+    match flag {
+        .Valid => { bm.words[w] = bm.words[w] | bit },
+        .Null => { bm.words[w] = bm.words[w] & (ALL_ONES_U64 ^ bit) },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn NullBitmap.is_valid(bm: NullBitmap, idx: u64) -> bool {
+    if idx >= bm.len || idx >= BATCH_CAPACITY {
+        return false
+    }
+    let w = idx >> 6u64
+    let bit = 1u64 << (idx & 63u64)
+    (bm.words[w] & bit) != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+pub fn NullBitmap.is_null(bm: NullBitmap, idx: u64) -> bool {
+    if idx >= bm.len || idx >= BATCH_CAPACITY {
+        return true
+    }
+    !bm.is_valid(idx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn popcount_u64(x_in: u64) -> u64 {
+    let x = x_in
+    let c = 0u64
+    while x != 0u64 {
+        x = x & (x - 1u64)
+        c = c + 1u64
+    }
+    c
+}
+
+@budget(max_heap_allocs: 0)
+pub fn NullBitmap.valid_count(bm: NullBitmap) -> u64 {
+    let total = 0u64
+    let full_words = bm.len >> 6u64
+    let rem_bits = bm.len & 63u64
+    for w in 0u64..full_words {
+        total = total + popcount_u64(bm.words[w])
+    }
+    if rem_bits > 0u64 && full_words < BITMAP_WORDS {
+        let mask = (1u64 << rem_bits) - 1u64
+        total = total + popcount_u64(bm.words[full_words] & mask)
+    }
+    total
+}
+
+@budget(max_heap_allocs: 0)
+pub fn NullBitmap.null_count(bm: NullBitmap) -> u64 {
+    let vc = bm.valid_count()
+    if vc >= bm.len { 0u64 } else { bm.len - vc }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn NullBitmap.all_valid(bm: NullBitmap) -> bool {
+    bm.null_count() == 0u64
+}
+
+/// Fixed-capacity 1024-row 64-bit signed integer column with null validity bitmap.
+pub struct Int64Col {
+    pub values: Vec<i64>,
+    pub validity: NullBitmap,
+    pub len: u64,
+}
+
+pub fn Int64Col.new() -> Int64Col {
+    let values: Vec<i64> = Vec.with_capacity(BATCH_CAPACITY)
+    for _ in 0u64..BATCH_CAPACITY {
+        values.push(0i64)
+    }
+    Int64Col {
+        values: move values,
+        validity: NullBitmap.new_all_null(0u64),
+        len: 0u64,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Int64Col.clear(mut c: Int64Col) {
+    c.len = 0u64
+    c.validity.reset_all_null(0u64)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Int64Col.resize_null(mut c: Int64Col, row_count: u64) {
+    let clamped = if row_count > BATCH_CAPACITY { BATCH_CAPACITY } else { row_count }
+    c.len = clamped
+    c.validity.reset_all_null(clamped)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Int64Col.push_value(mut c: Int64Col, val: i64) -> bool {
+    if c.len >= BATCH_CAPACITY {
+        return false
+    }
+    let idx = c.len
+    c.values[idx] = val
+    c.len = idx + 1u64
+    c.validity.len = c.len
+    c.validity.set_flag(idx, .Valid)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Int64Col.push_null(mut c: Int64Col) -> bool {
+    if c.len >= BATCH_CAPACITY {
+        return false
+    }
+    let idx = c.len
+    c.values[idx] = 0i64
+    c.len = idx + 1u64
+    c.validity.len = c.len
+    c.validity.set_flag(idx, .Null)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Int64Col.set_value(mut c: Int64Col, idx: u64, val: i64) {
+    if idx >= BATCH_CAPACITY {
+        return
+    }
+    c.values[idx] = val
+    if idx + 1u64 > c.len {
+        c.len = idx + 1u64
+        c.validity.len = c.len
+    }
+    c.validity.set_flag(idx, .Valid)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Int64Col.set_null(mut c: Int64Col, idx: u64) {
+    if idx >= BATCH_CAPACITY {
+        return
+    }
+    c.values[idx] = 0i64
+    if idx + 1u64 > c.len {
+        c.len = idx + 1u64
+        c.validity.len = c.len
+    }
+    c.validity.set_flag(idx, .Null)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Int64Col.is_valid(c: Int64Col, idx: u64) -> bool {
+    c.validity.is_valid(idx)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Int64Col.get(c: Int64Col, idx: u64) -> Option<i64> {
+    if idx >= c.len || !c.validity.is_valid(idx) {
+        return .None
+    }
+    .Some(c.values[idx])
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Int64Col.row_len(c: Int64Col) -> u64 {
+    c.len
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Int64Col.null_count(c: Int64Col) -> u64 {
+    c.validity.null_count()
+}
+
+/// Fixed-capacity 1024-row 64-bit floating-point column with null validity bitmap.
+pub struct Float64Col {
+    pub values: Vec<f64>,
+    pub validity: NullBitmap,
+    pub len: u64,
+}
+
+pub fn Float64Col.new() -> Float64Col {
+    let values: Vec<f64> = Vec.with_capacity(BATCH_CAPACITY)
+    for _ in 0u64..BATCH_CAPACITY {
+        values.push(0.0f64)
+    }
+    Float64Col {
+        values: move values,
+        validity: NullBitmap.new_all_null(0u64),
+        len: 0u64,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Float64Col.clear(mut c: Float64Col) {
+    c.len = 0u64
+    c.validity.reset_all_null(0u64)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Float64Col.resize_null(mut c: Float64Col, row_count: u64) {
+    let clamped = if row_count > BATCH_CAPACITY { BATCH_CAPACITY } else { row_count }
+    c.len = clamped
+    c.validity.reset_all_null(clamped)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Float64Col.push_value(mut c: Float64Col, val: f64) -> bool {
+    if c.len >= BATCH_CAPACITY {
+        return false
+    }
+    let idx = c.len
+    c.values[idx] = val
+    c.len = idx + 1u64
+    c.validity.len = c.len
+    c.validity.set_flag(idx, .Valid)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Float64Col.push_null(mut c: Float64Col) -> bool {
+    if c.len >= BATCH_CAPACITY {
+        return false
+    }
+    let idx = c.len
+    c.values[idx] = 0.0f64
+    c.len = idx + 1u64
+    c.validity.len = c.len
+    c.validity.set_flag(idx, .Null)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Float64Col.set_value(mut c: Float64Col, idx: u64, val: f64) {
+    if idx >= BATCH_CAPACITY {
+        return
+    }
+    c.values[idx] = val
+    if idx + 1u64 > c.len {
+        c.len = idx + 1u64
+        c.validity.len = c.len
+    }
+    c.validity.set_flag(idx, .Valid)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Float64Col.set_null(mut c: Float64Col, idx: u64) {
+    if idx >= BATCH_CAPACITY {
+        return
+    }
+    c.values[idx] = 0.0f64
+    if idx + 1u64 > c.len {
+        c.len = idx + 1u64
+        c.validity.len = c.len
+    }
+    c.validity.set_flag(idx, .Null)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Float64Col.is_valid(c: Float64Col, idx: u64) -> bool {
+    c.validity.is_valid(idx)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Float64Col.get(c: Float64Col, idx: u64) -> Option<f64> {
+    if idx >= c.len || !c.validity.is_valid(idx) {
+        return .None
+    }
+    .Some(c.values[idx])
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Float64Col.row_len(c: Float64Col) -> u64 {
+    c.len
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Float64Col.null_count(c: Float64Col) -> u64 {
+    c.validity.null_count()
+}
+
+priv fn str_bytes_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Dictionary-coded string column (`TagCol`) backed by `u32` codes and a unique string dictionary.
+pub struct TagCol {
+    pub dict: Vec<str>,
+    pub codes: Vec<u32>,
+    pub validity: NullBitmap,
+    pub len: u64,
+}
+
+pub fn TagCol.new() -> TagCol {
+    let codes: Vec<u32> = Vec.with_capacity(BATCH_CAPACITY)
+    for _ in 0u64..BATCH_CAPACITY {
+        codes.push(0u32)
+    }
+    TagCol {
+        dict: Vec.with_capacity(64u64),
+        codes: move codes,
+        validity: NullBitmap.new_all_null(0u64),
+        len: 0u64,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TagCol.clear_rows(mut c: TagCol) {
+    c.len = 0u64
+    c.validity.reset_all_null(0u64)
+}
+
+pub fn TagCol.clear_all(mut c: TagCol) {
+    c.dict.clear()
+    c.len = 0u64
+    c.validity.reset_all_null(0u64)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TagCol.lookup_code(c: TagCol, s: str) -> Option<u32> {
+    for i in 0u64..c.dict.len() {
+        if str_bytes_eq(c.dict[i], s) {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+pub fn TagCol.intern(mut c: TagCol, s: str) -> u32 {
+    if c.lookup_code(s) is .Some(existing) {
+        return existing
+    }
+    let code = c.dict.len().to_u32()
+    c.dict.push(s.clone())
+    code
+}
+
+pub fn TagCol.push_tag(mut c: TagCol, s: str) -> Option<u32> {
+    if c.len >= BATCH_CAPACITY {
+        return .None
+    }
+    let code = c.intern(s)
+    let idx = c.len
+    c.codes[idx] = code
+    c.len = idx + 1u64
+    c.validity.len = c.len
+    c.validity.set_flag(idx, .Valid)
+    .Some(code)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TagCol.push_code(mut c: TagCol, code: u32) -> bool {
+    if c.len >= BATCH_CAPACITY || code.to_u64() >= c.dict.len() {
+        return false
+    }
+    let idx = c.len
+    c.codes[idx] = code
+    c.len = idx + 1u64
+    c.validity.len = c.len
+    c.validity.set_flag(idx, .Valid)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TagCol.push_null(mut c: TagCol) -> bool {
+    if c.len >= BATCH_CAPACITY {
+        return false
+    }
+    let idx = c.len
+    c.codes[idx] = 0u32
+    c.len = idx + 1u64
+    c.validity.len = c.len
+    c.validity.set_flag(idx, .Null)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TagCol.is_valid(c: TagCol, idx: u64) -> bool {
+    c.validity.is_valid(idx)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TagCol.get_code(c: TagCol, idx: u64) -> Option<u32> {
+    if idx >= c.len || !c.validity.is_valid(idx) {
+        return .None
+    }
+    .Some(c.codes[idx])
+}
+
+pub fn TagCol.get_str(c: TagCol, idx: u64) -> Option<str> {
+    if idx >= c.len || !c.validity.is_valid(idx) {
+        return .None
+    }
+    let code = c.codes[idx].to_u64()
+    if code >= c.dict.len() {
+        return .None
+    }
+    .Some(c.dict[code].clone())
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TagCol.dict_len(c: TagCol) -> u64 {
+    c.dict.len()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TagCol.row_len(c: TagCol) -> u64 {
+    c.len
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TagCol.null_count(c: TagCol) -> u64 {
+    c.validity.null_count()
+}
+
+/// Active row index list (`u16`) enabling zero-copy late materialization across operators.
+pub struct SelectionVector {
+    pub indices: Vec<u16>,
+    pub len: u64,
+}
+
+pub fn SelectionVector.new() -> SelectionVector {
+    let indices: Vec<u16> = Vec.with_capacity(BATCH_CAPACITY)
+    for _ in 0u64..BATCH_CAPACITY {
+        indices.push(0u16)
+    }
+    SelectionVector {
+        indices: move indices,
+        len: 0u64,
+    }
+}
+
+pub fn SelectionVector.identity(row_count: u64) -> SelectionVector {
+    let sv = SelectionVector.new()
+    sv.reset_identity(row_count)
+    move sv
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SelectionVector.reset_identity(mut sv: SelectionVector, row_count: u64) {
+    let clamped = if row_count > BATCH_CAPACITY { BATCH_CAPACITY } else { row_count }
+    for i in 0u64..clamped {
+        sv.indices[i] = i.to_u16()
+    }
+    sv.len = clamped
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SelectionVector.clear(mut sv: SelectionVector) {
+    sv.len = 0u64
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SelectionVector.push(mut sv: SelectionVector, row_idx: u16) -> bool {
+    if sv.len >= BATCH_CAPACITY {
+        return false
+    }
+    sv.indices[sv.len] = row_idx
+    sv.len = sv.len + 1u64
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SelectionVector.at(sv: SelectionVector, pos: u64) -> u64 {
+    sv.indices[pos].to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SelectionVector.count(sv: SelectionVector) -> u64 {
+    sv.len
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SelectionVector.is_empty(sv: SelectionVector) -> bool {
+    sv.len == 0u64
+}
+
+/// Fixed 1024-row standard columnar batch carrying typed columns and an active selection vector.
+pub struct VectorBatch {
+    pub capacity: u64,
+    pub row_count: u64,
+    pub i64_cols: Vec<Int64Col>,
+    pub f64_cols: Vec<Float64Col>,
+    pub tag_cols: Vec<TagCol>,
+    pub sel: SelectionVector,
+}
+
+pub fn VectorBatch.new(num_i64: u64, num_f64: u64, num_tag: u64) -> VectorBatch {
+    let i64_cols: Vec<Int64Col> = Vec.with_capacity(num_i64)
+    for _ in 0u64..num_i64 {
+        i64_cols.push(Int64Col.new())
+    }
+    let f64_cols: Vec<Float64Col> = Vec.with_capacity(num_f64)
+    for _ in 0u64..num_f64 {
+        f64_cols.push(Float64Col.new())
+    }
+    let tag_cols: Vec<TagCol> = Vec.with_capacity(num_tag)
+    for _ in 0u64..num_tag {
+        tag_cols.push(TagCol.new())
+    }
+    VectorBatch {
+        capacity: BATCH_CAPACITY,
+        row_count: 0u64,
+        i64_cols: move i64_cols,
+        f64_cols: move f64_cols,
+        tag_cols: move tag_cols,
+        sel: SelectionVector.new(),
+    }
+}
+
+/// Resets row counts, column data lengths, and selection vector in-place with zero allocations.
+/// Preserves `TagCol` dictionaries for steady-state reuse across batches.
+@budget(max_heap_allocs: 0)
+pub fn VectorBatch.reset(mut b: VectorBatch) {
+    b.row_count = 0u64
+    for col in mut b.i64_cols {
+        col.clear()
+    }
+    for col in mut b.f64_cols {
+        col.clear()
+    }
+    for col in mut b.tag_cols {
+        col.clear_rows()
+    }
+    b.sel.clear()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn VectorBatch.set_row_count(mut b: VectorBatch, rows: u64) {
+    let clamped = if rows > b.capacity { b.capacity } else { rows }
+    b.row_count = clamped
+    b.sel.reset_identity(clamped)
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn fnv_mix_u64(h_in: u64, v: u64) -> u64 {
+    let h = h_in
+    for shift in 0u64..8u64 {
+        h ^= (v >> (shift * 8u64)) & 0xffu64
+        h *= FNV64_PRIME
+    }
+    h
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn fnv_mix_str(h_in: u64, s: str) -> u64 {
+    let h = fnv_mix_u64(h_in, s.len())
+    for i in 0u64..s.len() {
+        h ^= s.byte(i).to_u64()
+        h *= FNV64_PRIME
+    }
+    h
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn fnv1a_64_str(s: str) -> u64 {
+    let h = FNV64_OFFSET
+    for i in 0u64..s.len() {
+        h ^= s.byte(i).to_u64()
+        h *= FNV64_PRIME
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+pub fn vec_footprint_bytes(b: VectorBatch) -> u64 {
+    let bytes = BATCH_CAPACITY * 2u64
+    let i64_bytes = b.i64_cols.len() * (BATCH_CAPACITY * 8u64 + BITMAP_WORDS * 8u64)
+    let f64_bytes = b.f64_cols.len() * (BATCH_CAPACITY * 8u64 + BITMAP_WORDS * 8u64)
+    let tag_bytes = 0u64
+    for t in 0u64..b.tag_cols.len() {
+        tag_bytes = tag_bytes + BATCH_CAPACITY * 4u64 + BITMAP_WORDS * 8u64
+        for d in 0u64..b.tag_cols[t].dict.len() {
+            tag_bytes = tag_bytes + b.tag_cols[t].dict[d].len()
+        }
+    }
+    bytes + i64_bytes + f64_bytes + tag_bytes
+}
+
+/// Deterministic 64-bit FNV-1a state hash over a `VectorBatch` (schema, selection, validity, values).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn vec_state_hash(b: VectorBatch) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, b.capacity)
+    h = fnv_mix_u64(h, b.row_count)
+    h = fnv_mix_u64(h, b.sel.len)
+    for i in 0u64..b.sel.len {
+        h = fnv_mix_u64(h, b.sel.indices[i].to_u64())
+    }
+    h = fnv_mix_u64(h, b.i64_cols.len())
+    for c in 0u64..b.i64_cols.len() {
+        let col = b.i64_cols[c]
+        h = fnv_mix_u64(h, col.len)
+        for r in 0u64..col.len {
+            if col.validity.is_valid(r) {
+                h = fnv_mix_u64(h, 1u64)
+                h = fnv_mix_u64(h, col.values[r].to_u64())
+            } else {
+                h = fnv_mix_u64(h, 0u64)
+            }
+        }
+    }
+    h = fnv_mix_u64(h, b.f64_cols.len())
+    for c in 0u64..b.f64_cols.len() {
+        let col = b.f64_cols[c]
+        h = fnv_mix_u64(h, col.len)
+        for r in 0u64..col.len {
+            if col.validity.is_valid(r) {
+                h = fnv_mix_u64(h, 1u64)
+                h = fnv_mix_u64(h, col.values[r].to_bits())
+            } else {
+                h = fnv_mix_u64(h, 0u64)
+            }
+        }
+    }
+    h = fnv_mix_u64(h, b.tag_cols.len())
+    for c in 0u64..b.tag_cols.len() {
+        let col = b.tag_cols[c]
+        h = fnv_mix_u64(h, col.dict.len())
+        for d in 0u64..col.dict.len() {
+            h = fnv_mix_str(h, col.dict[d])
+        }
+        h = fnv_mix_u64(h, col.len)
+        for r in 0u64..col.len {
+            if col.validity.is_valid(r) {
+                h = fnv_mix_u64(h, 1u64)
+                h = fnv_mix_u64(h, col.codes[r].to_u64())
+            } else {
+                h = fnv_mix_u64(h, 0u64)
+            }
+        }
+    }
+    h
+}
+
+/// Deterministic canonical JSON snapshot of a `VectorBatch` for Studio/WASM visualization.
+pub fn vec_snapshot_json(b: VectorBatch) -> str {
+    let sh = vec_state_hash(b)
+    let fp = vec_footprint_bytes(b)
+    let body = std.bytes.Bytes.with_capacity(512u64)
+    body.push_str("{\"capacity\":")
+    body.push_u64(b.capacity)
+    body.push_str(",\"row_count\":")
+    body.push_u64(b.row_count)
+    body.push_str(",\"selected_rows\":")
+    body.push_u64(b.sel.len)
+    body.push_str(",\"i64_cols\":[")
+    for c in 0u64..b.i64_cols.len() {
+        if c > 0u64 { body.push_str(",") }
+        body.push_str("{\"len\":")
+        body.push_u64(b.i64_cols[c].len)
+        body.push_str(",\"nulls\":")
+        body.push_u64(b.i64_cols[c].null_count())
+        body.push_str("}")
+    }
+    body.push_str("],\"f64_cols\":[")
+    for c in 0u64..b.f64_cols.len() {
+        if c > 0u64 { body.push_str(",") }
+        body.push_str("{\"len\":")
+        body.push_u64(b.f64_cols[c].len)
+        body.push_str(",\"nulls\":")
+        body.push_u64(b.f64_cols[c].null_count())
+        body.push_str("}")
+    }
+    body.push_str("],\"tag_cols\":[")
+    for c in 0u64..b.tag_cols.len() {
+        if c > 0u64 { body.push_str(",") }
+        body.push_str("{\"len\":")
+        body.push_u64(b.tag_cols[c].len)
+        body.push_str(",\"dict_len\":")
+        body.push_u64(b.tag_cols[c].dict_len())
+        body.push_str(",\"nulls\":")
+        body.push_u64(b.tag_cols[c].null_count())
+        body.push_str("}")
+    }
+    body.push_str("],\"footprint_bytes\":")
+    body.push_u64(fp)
+    body.push_str(",\"state_hash\":")
+    body.push_u64(sh)
+    let payload = body.into_str_lossy()
+    let digest = fnv1a_64_str(payload)
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 36u64)
+    out.push_str(payload)
+    out.push_str(",\"fnv1a64\":")
+    out.push_u64(digest)
+    out.push_str("}")
+    out.into_str_lossy()
+}

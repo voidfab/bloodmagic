@@ -1,0 +1,1204 @@
+// SPDX-License-Identifier: MIT
+namespace bm_rel_plan
+
+priv fn approx_f64(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.is_finite(a) && std.f64.is_finite(b) && std.f64.abs(a - b) <= tol
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_op_in_plan(plan: PhysicalPlan, tag: u64) -> u64 {
+    let c = 0u64
+    for i in 0u64..plan.nodes.len() {
+        let m = match plan.nodes[i].op {
+            .SeqScan { .. } => tag == 1u64,
+            .IndexScan { .. } => tag == 2u64,
+            .HashJoin { .. } => tag == 3u64,
+            .SortMergeJoin { .. } => tag == 4u64,
+            .NestedLoopJoin { .. } => tag == 5u64,
+            .HashAgg { .. } => tag == 6u64,
+            .StreamAgg { .. } => tag == 7u64,
+            .Sort { .. } => tag == 8u64,
+            .TopNSort { .. } => tag == 9u64,
+            .Limit { .. } => tag == 10u64,
+            .Filter { .. } => tag == 11u64,
+            .Project { .. } => tag == 12u64,
+        }
+        if m {
+            c += 1u64
+        }
+    }
+    c
+}
+
+priv fn count_cartesian_joins(plan: PhysicalPlan) -> u64 {
+    let c = 0u64
+    for i in 0u64..plan.nodes.len() {
+        let is_cart = match plan.nodes[i].op {
+            .HashJoin { join_preds, .. } => join_preds.len() == 0u64,
+            .SortMergeJoin { join_preds, .. } => join_preds.len() == 0u64,
+            .NestedLoopJoin { join_preds, .. } => join_preds.len() == 0u64,
+            _ => false,
+        }
+        if is_cart {
+            c += 1u64
+        }
+    }
+    c
+}
+
+priv fn make_simple_table(
+    tid: u64,
+    name: str,
+    rows: u64,
+    row_bytes: u64,
+    pages: u64,
+    col_ndvs: Vec<u64>,
+) -> TableStats {
+    let tbl = match TableStats.new(tid, name, rows, row_bytes, pages) {
+        .Ok(t) => t,
+        .Err(_) => TableStats {
+            table_id: tid,
+            name: name.clone(),
+            row_count: rows,
+            avg_row_bytes: row_bytes,
+            page_count: pages,
+            columns: [],
+            indexes: [],
+        },
+    }
+    for i in 0u64..col_ndvs.len() {
+        let ndv = col_ndvs[i]
+        let mx = if ndv > 0u64 { ndv.to_i64() } else { 100i64 }
+        let cs = match ColumnStats.new(i, "col", ndv, 0.0f64, 1i64, mx, 8u64, Histogram.empty()) {
+            .Ok(c) => c,
+            .Err(_) => ColumnStats {
+                col_id: i,
+                name: "col",
+                ndv: ndv,
+                null_fraction: 0.0f64,
+                min_val: 1i64,
+                max_val: mx,
+                avg_width_bytes: 8u64,
+                histogram: Histogram.empty(),
+            },
+        }
+        let _ = tbl.add_column(cs)
+    }
+    tbl
+}
+
+// Builds a skewed 5-table star schema:
+// T0: orders (fact, 1,000,000 rows) — cols: 0=cust_id, 1=prod_id, 2=store_id, 3=date_id, 4=amount
+// T1: customer (dim, 200,000 rows, selective filter on region -> ~200 rows)
+// T2: product (dim, 50,000 rows, selective filter on category -> ~50 rows)
+// T3: store (dim, 5,000 rows, no filter)
+// T4: date_dim (dim, 3,650 rows, filter -> ~10 rows)
+priv fn build_star5_catalog() -> Catalog {
+    let cat = Catalog.new()
+    let orders = make_simple_table(0u64, "orders", 1000000u64, 64u64, 10000u64, [200000u64, 50000u64, 5000u64, 3650u64, 10000u64])
+    let customer = make_simple_table(1u64, "customer", 200000u64, 128u64, 4000u64, [200000u64, 1000u64])
+    let product = make_simple_table(2u64, "product", 50000u64, 96u64, 1000u64, [50000u64, 1000u64])
+    let store = make_simple_table(3u64, "store", 5000u64, 64u64, 100u64, [5000u64, 50u64])
+    let date_dim = make_simple_table(4u64, "date_dim", 3650u64, 32u64, 40u64, [3650u64, 365u64])
+    let _ = cat.add_table(orders)
+    let _ = cat.add_table(customer)
+    let _ = cat.add_table(product)
+    let _ = cat.add_table(store)
+    let _ = cat.add_table(date_dim)
+    cat
+}
+
+// ============================================================================
+// Tests 1-9: Catalog Statistics, Histograms & Cardinality Estimation
+// ============================================================================
+
+test "1. Catalog validation rejects duplicate tables, invalid stats, and bad histograms" {
+    let cat = Catalog.new()
+    let t0 = match TableStats.new(0u64, "t0", 100u64, 32u64, 2u64) { .Ok(t) => t, .Err(_) => { assert false; return } }
+    assert match cat.add_table(t0) { .Ok(_) => true, .Err(_) => false }
+    let dup = match TableStats.new(0u64, "t0_dup", 50u64, 32u64, 1u64) { .Ok(t) => t, .Err(_) => { assert false; return } }
+    assert match cat.add_table(dup) { .Err(e) => e == .DuplicateTable, .Ok(_) => false }
+    assert match TableStats.new(1u64, "bad", 10u64, 0u64, 1u64) { .Err(e) => e == .InvalidStats, .Ok(_) => false }
+    assert match ColumnStats.new(0u64, "c", 10u64, 1.5f64, 0i64, 10i64, 8u64, Histogram.empty()) {
+        .Err(e) => e == .InvalidStats,
+        .Ok(_) => false,
+    }
+    assert match HistogramBucket.new(10i64, 5i64, 0.5f64, 1u64) { .Err(e) => e == .InvalidHistogram, .Ok(_) => false }
+    assert match Histogram.from_samples([], 4u64) { .Err(e) => e == .InvalidHistogram, .Ok(_) => false }
+}
+
+test "2. Equi-depth histogram from_samples builds balanced sorted buckets" {
+    let samples: Vec<i64> = []
+    for i in 0u64..100u64 {
+        // Insert out-of-order to verify sorting
+        samples.push((99u64 - i).to_i64())
+    }
+    let h = match Histogram.from_samples(samples, 4u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    assert h.buckets.len() == 4u64
+    assert h.buckets[0u64].lower == 0i64 && h.buckets[0u64].upper == 24i64
+    assert h.buckets[1u64].lower == 25i64 && h.buckets[1u64].upper == 49i64
+    assert h.buckets[2u64].lower == 50i64 && h.buckets[2u64].upper == 74i64
+    assert h.buckets[3u64].lower == 75i64 && h.buckets[3u64].upper == 99i64
+    for b in 0u64..4u64 {
+        assert approx_f64(h.buckets[b].freq, 0.25f64, 1.0e-9f64)
+        assert h.buckets[b].distinct_count == 25u64
+    }
+}
+
+test "3. Histogram equality and inequality selectivity with heavy hitters and out-of-range" {
+    let b0 = match HistogramBucket.new(1i64, 1i64, 0.5f64, 1u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let b1 = match HistogramBucket.new(2i64, 11i64, 0.5f64, 10u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let h = match Histogram.from_buckets([b0, b1]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let s_heavy = estimate_histogram_cmp(h, .Eq, 1i64, 0.0f64)
+    assert approx_f64(s_heavy, 0.5f64, 1.0e-9f64)
+
+    let s_norm = estimate_histogram_cmp(h, .Eq, 5i64, 0.0f64)
+    assert approx_f64(s_norm, 0.05f64, 1.0e-9f64)
+
+    let s_miss = estimate_histogram_cmp(h, .Eq, 999i64, 0.0f64)
+    assert approx_f64(s_miss, 0.0f64, 1.0e-9f64)
+
+    let s_neq = estimate_histogram_cmp(h, .Neq, 1i64, 0.0f64)
+    assert approx_f64(s_neq, 0.5f64, 1.0e-9f64)
+}
+
+test "4. Histogram range selectivities satisfy complement identities" {
+    let samples: Vec<i64> = []
+    for i in 0u64..100u64 {
+        samples.push(i.to_i64())
+    }
+    let h = match Histogram.from_samples(samples, 5u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let nf = 0.1f64
+    let non_null = 1.0f64 - nf
+
+    let probes: Vec<i64> = [-5i64, 0i64, 10i64, 20i64, 53i64, 99i64, 120i64]
+    for i in 0u64..probes.len() {
+        let v = probes[i]
+        let lt = estimate_histogram_cmp(h, .Lt, v, nf)
+        let ge = estimate_histogram_cmp(h, .Ge, v, nf)
+        let le = estimate_histogram_cmp(h, .Le, v, nf)
+        let gt = estimate_histogram_cmp(h, .Gt, v, nf)
+        assert approx_f64(lt + ge, non_null, 1.0e-9f64)
+        assert approx_f64(le + gt, non_null, 1.0e-9f64)
+        assert le >= lt - 1.0e-12f64
+        assert ge >= gt - 1.0e-12f64
+    }
+    // At v = 50 on uniform [0..99], Lt(50) covers 0..49 -> 0.5 * 0.9 = 0.45
+    assert approx_f64(estimate_histogram_cmp(h, .Lt, 50i64, nf), 0.45f64, 1.0e-9f64)
+}
+
+test "5. Histogram BETWEEN selectivity and empty-range handling" {
+    let samples: Vec<i64> = []
+    for i in 0u64..100u64 {
+        samples.push(i.to_i64())
+    }
+    let h = match Histogram.from_samples(samples, 4u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    // [25, 74] spans buckets 1 and 2 exactly -> 0.5
+    let s_mid = estimate_histogram_between(h, 25i64, 74i64, 0.0f64)
+    assert approx_f64(s_mid, 0.5f64, 1.0e-9f64)
+    // [0, 99] spans full histogram -> 1.0
+    assert approx_f64(estimate_histogram_between(h, 0i64, 99i64, 0.0f64), 1.0f64, 1.0e-9f64)
+    // Inverted bounds -> 0.0
+    assert approx_f64(estimate_histogram_between(h, 80i64, 20i64, 0.0f64), 0.0f64, 1.0e-9f64)
+    // Singleton BETWEEN(40, 40) == Eq(40)
+    assert approx_f64(
+        estimate_histogram_between(h, 40i64, 40i64, 0.0f64),
+        estimate_histogram_cmp(h, .Eq, 40i64, 0.0f64),
+        1.0e-9f64,
+    )
+}
+
+test "6. Skewed equi-depth histogram beats uniform assumption on concentrated values" {
+    // 80% of values in [0..9], 20% spread across [10..999]
+    let samples: Vec<i64> = []
+    for i in 0u64..800u64 {
+        samples.push((i % 10u64).to_i64())
+    }
+    for i in 0u64..200u64 {
+        samples.push((10u64 + i * 5u64).to_i64())
+    }
+    let h = match Histogram.from_samples(samples, 10u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let s_hot = estimate_histogram_between(h, 0i64, 9i64, 0.0f64)
+    let s_cold = estimate_histogram_between(h, 500i64, 599i64, 0.0f64)
+    // True fractions are 0.80 vs ~0.02
+    assert s_hot > 0.75f64 && s_hot < 0.85f64
+    assert s_cold < 0.05f64
+    assert s_hot > s_cold * 10.0f64
+}
+
+test "7. Compound AND, OR, NOT, IS NULL, and same-column range tightening" {
+    let cat = Catalog.new()
+    let tbl = match TableStats.new(0u64, "events", 10000u64, 32u64, 100u64) { .Ok(t) => t, .Err(_) => { assert false; return } }
+    let c0 = match ColumnStats.new(0u64, "a", 100u64, 0.2f64, 0i64, 99i64, 8u64, Histogram.empty()) { .Ok(c) => c, .Err(_) => { assert false; return } }
+    let c1 = match ColumnStats.new(1u64, "b", 10u64, 0.0f64, 1i64, 10i64, 8u64, Histogram.empty()) { .Ok(c) => c, .Err(_) => { assert false; return } }
+    let _ = tbl.add_column(c0)
+    let _ = tbl.add_column(c1)
+    let _ = cat.add_table(tbl)
+
+    let lp = LogicalPlan.new()
+    let ea = match lp.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let eb = match lp.expr_col(ColRef.new(0u64, 1u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e20 = match lp.expr_int(20i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e39 = match lp.expr_int(39i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e5 = match lp.expr_int(5i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let p_null = match lp.expr_is_null(ea) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let p_nn = match lp.expr_is_not_null(ea) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    assert approx_f64(estimate_expr_selectivity(cat, lp.exprs, p_null), 0.2f64, 1.0e-9f64)
+    assert approx_f64(estimate_expr_selectivity(cat, lp.exprs, p_nn), 0.8f64, 1.0e-9f64)
+
+    // Same-column bounds: a >= 20 AND a <= 39 (20 values of 100, non_null=0.8 -> 0.16)
+    let p_ge = match lp.expr_cmp(.Ge, ea, e20) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let p_le = match lp.expr_cmp(.Le, ea, e39) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let p_and_same = match lp.expr_and(p_ge, p_le) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let p_btw = match lp.expr_between(ea, e20, e39) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let s_same = estimate_expr_selectivity(cat, lp.exprs, p_and_same)
+    let s_btw = estimate_expr_selectivity(cat, lp.exprs, p_btw)
+    assert approx_f64(s_same, 0.16f64, 1.0e-9f64)
+    assert approx_f64(s_same, s_btw, 1.0e-9f64)
+
+    // Independent OR & NOT: b = 5 has sel 0.1; OR(a BETWEEN 20..39, b = 5) = 0.16 + 0.1 - 0.016 = 0.244
+    let p_b5 = match lp.expr_cmp(.Eq, eb, e5) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let p_or = match lp.expr_or(p_btw, p_b5) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let p_not = match lp.expr_not(p_b5) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    assert approx_f64(estimate_expr_selectivity(cat, lp.exprs, p_or), 0.244f64, 1.0e-9f64)
+    assert approx_f64(estimate_expr_selectivity(cat, lp.exprs, p_not), 0.9f64, 1.0e-9f64)
+}
+
+test "8. Join selectivity uses 1/max(ndv_l, ndv_r) adjusted for null fractions" {
+    let cat = Catalog.new()
+    let t0 = match TableStats.new(0u64, "a", 10000u64, 32u64, 100u64) { .Ok(t) => t, .Err(_) => { assert false; return } }
+    let t1 = match TableStats.new(1u64, "b", 500u64, 32u64, 10u64) { .Ok(t) => t, .Err(_) => { assert false; return } }
+    let c0 = match ColumnStats.new(0u64, "k", 200u64, 0.1f64, 1i64, 200i64, 8u64, Histogram.empty()) { .Ok(c) => c, .Err(_) => { assert false; return } }
+    let c1 = match ColumnStats.new(0u64, "k", 500u64, 0.2f64, 1i64, 500i64, 8u64, Histogram.empty()) { .Ok(c) => c, .Err(_) => { assert false; return } }
+    let _ = t0.add_column(c0)
+    let _ = t1.add_column(c1)
+    let _ = cat.add_table(t0)
+    let _ = cat.add_table(t1)
+
+    let js = estimate_join_selectivity(cat, ColRef.new(0u64, 0u64), ColRef.new(1u64, 0u64))
+    // (1 - 0.1) * (1 - 0.2) / max(200, 500) = 0.72 / 500 = 0.00144
+    assert approx_f64(js, 0.00144f64, 1.0e-9f64)
+}
+
+test "9. Table cardinality estimation clamps non-zero matches and returns 0 on empty" {
+    let cat = Catalog.new()
+    let t0 = make_simple_table(0u64, "items", 1000u64, 32u64, 20u64, [100u64])
+    let _ = cat.add_table(t0)
+    let lp = LogicalPlan.new()
+    let ec = match lp.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e5 = match lp.expr_int(5i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e999 = match lp.expr_int(999i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let p_hit = match lp.expr_cmp(.Eq, ec, e5) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let p_miss = match lp.expr_cmp(.Eq, ec, e999) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let r_hit = match estimate_table_rows(cat, 0u64, lp.exprs, [p_hit]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let r_miss = match estimate_table_rows(cat, 0u64, lp.exprs, [p_miss]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    assert approx_f64(r_hit, 10.0f64, 1.0e-9f64)
+    assert approx_f64(r_miss, 0.0f64, 1.0e-9f64)
+    assert match estimate_table_rows(cat, 99u64, lp.exprs, []) { .Err(e) => e == .TableNotFound, .Ok(_) => false }
+}
+
+// ============================================================================
+// Tests 10-20: Logical Plan IR & Rule-Based Logical Rewrites
+// ============================================================================
+
+test "10. LogicalPlan IR builders cover all operators and validate cleanly" {
+    let lp = LogicalPlan.new()
+    let s0 = match lp.add_scan(0u64, "a", [ColRef.new(0u64, 0u64), ColRef.new(0u64, 1u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let s1 = match lp.add_scan(1u64, "b", [ColRef.new(1u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let ea = match lp.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let eb = match lp.expr_col(ColRef.new(1u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let eq = match lp.expr_cmp(.Eq, ea, eb) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let j = match lp.add_join(.Left, s0, s1, [eq]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let agg = match lp.add_aggregate(j, [ColRef.new(0u64, 0u64)], [AggExpr.new(.Sum, ColRef.new(0u64, 1u64), ColRef.new(0u64, 2u64))]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let prj = match lp.add_project(agg, [ColRef.new(0u64, 0u64), ColRef.new(0u64, 2u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let srt = match lp.add_sort(prj, [SortKey.new(ColRef.new(0u64, 0u64), .Asc)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp.add_limit(srt, 10u64, 0u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let cnt = match validate_logical_plan(lp) { .Ok(c) => c, .Err(_) => { assert false; return } }
+    assert cnt == 7u64
+    let empty_lp = LogicalPlan.new()
+    assert match validate_logical_plan(empty_lp) { .Err(e) => e == .InvalidRoot, .Ok(_) => false }
+}
+
+test "11. Constant folding evaluates arithmetic, comparisons, and guards division by zero" {
+    let lp = LogicalPlan.new()
+    let s0 = match lp.add_scan(0u64, "t", [ColRef.new(0u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e10 = match lp.expr_int(10i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e20 = match lp.expr_int(20i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e3 = match lp.expr_int(3i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let mul = match lp.expr_arith(.Mul, e20, e3) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let add = match lp.expr_arith(.Add, e10, mul) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let col = match lp.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let cmp = match lp.expr_cmp(.Gt, col, add) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp.add_filter(s0, cmp) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let folded = match fold_constants(lp) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    match folded.nodes[folded.root].op {
+        .Filter { input: _, predicate } => match folded.exprs[predicate] {
+            .Compare { op, lhs: _, rhs } => {
+                assert op == .Gt
+                match folded.exprs[rhs] {
+                    .IntLit { value } => assert value == 70i64,
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+
+    // Division by zero stays unfolded (no trap)
+    let lp2 = LogicalPlan.new()
+    let s2 = match lp2.add_scan(0u64, "t", [ColRef.new(0u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let z = match lp2.expr_int(0i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let one = match lp2.expr_int(1i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let div0 = match lp2.expr_arith(.Div, one, z) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let c0 = match lp2.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let eq0 = match lp2.expr_cmp(.Eq, c0, div0) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp2.add_filter(s2, eq0) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let f2 = match fold_constants(lp2) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    assert f2.nodes.len() == 2u64
+}
+
+test "12. Boolean folding and redundant TRUE filter elimination" {
+    let lp = LogicalPlan.new()
+    let s0 = match lp.add_scan(0u64, "t", [ColRef.new(0u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e5 = match lp.expr_int(5i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e10 = match lp.expr_int(10i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let taut = match lp.expr_cmp(.Lt, e5, e10) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let f1 = match lp.add_filter(s0, taut) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let c0 = match lp.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let lt5 = match lp.expr_cmp(.Lt, c0, e5) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let not_lt5 = match lp.expr_not(lt5) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let f2 = match lp.add_filter(f1, not_lt5) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let dup = match lp.add_filter(f2, not_lt5) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = lp.set_root(dup)
+
+    let folded = match fold_constants(lp) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    // Tautology eliminated, duplicate filter collapsed, NOT(c < 5) -> c >= 5
+    assert folded.nodes.len() == 2u64
+    match folded.nodes[folded.root].op {
+        .Filter { input: _, predicate } => match folded.exprs[predicate] {
+            .Compare { op, lhs: _, rhs: _ } => assert op == .Ge,
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "13. Predicate pushdown splits conjunctive filter across Inner Join to Scans" {
+    let lp = LogicalPlan.new()
+    let s0 = match lp.add_scan(0u64, "orders", [ColRef.new(0u64, 0u64), ColRef.new(0u64, 1u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let s1 = match lp.add_scan(1u64, "cust", [ColRef.new(1u64, 0u64), ColRef.new(1u64, 1u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let j = match lp.add_join(.Inner, s0, s1, []) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let prj = match lp.add_project(j, [ColRef.new(0u64, 0u64), ColRef.new(1u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let c_o_id = match lp.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let c_o_amt = match lp.expr_col(ColRef.new(0u64, 1u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let c_c_id = match lp.expr_col(ColRef.new(1u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let c_c_reg = match lp.expr_col(ColRef.new(1u64, 1u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e100 = match lp.expr_int(100i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e7 = match lp.expr_int(7i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let p_join = match lp.expr_cmp(.Eq, c_o_id, c_c_id) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let p_o = match lp.expr_cmp(.Gt, c_o_amt, e100) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let p_c = match lp.expr_cmp(.Eq, c_c_reg, e7) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let a1 = match lp.expr_and(p_join, p_o) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let a2 = match lp.expr_and(a1, p_c) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp.add_filter(prj, a2) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let pushed = match pushdown_predicates(lp) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    // Root should now be Project (filter eliminated), Join has p_join, both Scans have 1 pushed pred!
+    match pushed.nodes[pushed.root].op {
+        .Project { input: jid, cols: _ } => match pushed.nodes[jid].op {
+            .Join { join_type: _, left, right, on_preds } => {
+                assert on_preds.len() == 1u64
+                match pushed.nodes[left].op {
+                    .Scan { pushed_preds, .. } => assert pushed_preds.len() == 1u64,
+                    _ => assert false,
+                }
+                match pushed.nodes[right].op {
+                    .Scan { pushed_preds, .. } => assert pushed_preds.len() == 1u64,
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "14. Predicate pushdown preserves Left Outer Join semantics" {
+    let lp = LogicalPlan.new()
+    let s0 = match lp.add_scan(0u64, "l", [ColRef.new(0u64, 0u64), ColRef.new(0u64, 1u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let s1 = match lp.add_scan(1u64, "r", [ColRef.new(1u64, 0u64), ColRef.new(1u64, 1u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let cl0 = match lp.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let cl1 = match lp.expr_col(ColRef.new(0u64, 1u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let cr0 = match lp.expr_col(ColRef.new(1u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let cr1 = match lp.expr_col(ColRef.new(1u64, 1u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e5 = match lp.expr_int(5i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e9 = match lp.expr_int(9i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let eq = match lp.expr_cmp(.Eq, cl0, cr0) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let j = match lp.add_join(.Left, s0, s1, [eq]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    // Filter above Left Join: l.c1 = 5 (MUST push to left) AND r.c1 = 9 (MUST stay above join!)
+    let pl = match lp.expr_cmp(.Eq, cl1, e5) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let pr = match lp.expr_cmp(.Eq, cr1, e9) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let both = match lp.expr_and(pl, pr) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp.add_filter(j, both) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let pushed = match pushdown_predicates(lp) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    match pushed.nodes[pushed.root].op {
+        .Filter { input: jid, predicate: _ } => match pushed.nodes[jid].op {
+            .Join { join_type, left, right, on_preds: _ } => {
+                assert join_type == .Left
+                match pushed.nodes[left].op {
+                    .Scan { pushed_preds, .. } => assert pushed_preds.len() == 1u64,
+                    _ => assert false,
+                }
+                match pushed.nodes[right].op {
+                    .Scan { pushed_preds, .. } => assert pushed_preds.len() == 0u64,
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "15. Predicate pushdown across Aggregate pushes group-by preds and keeps HAVING preds above" {
+    let lp = LogicalPlan.new()
+    let s0 = match lp.add_scan(0u64, "sales", [ColRef.new(0u64, 0u64), ColRef.new(0u64, 1u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let agg = match lp.add_aggregate(s0, [ColRef.new(0u64, 0u64)], [AggExpr.new(.Sum, ColRef.new(0u64, 1u64), ColRef.new(0u64, 2u64))]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let cg = match lp.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let cs = match lp.expr_col(ColRef.new(0u64, 2u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e10 = match lp.expr_int(10i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e500 = match lp.expr_int(500i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let pg = match lp.expr_cmp(.Eq, cg, e10) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let ph = match lp.expr_cmp(.Gt, cs, e500) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let both = match lp.expr_and(pg, ph) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp.add_filter(agg, both) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let pushed = match pushdown_predicates(lp) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    match pushed.nodes[pushed.root].op {
+        .Filter { input: aid, predicate: _ } => match pushed.nodes[aid].op {
+            .Aggregate { input: sid, .. } => match pushed.nodes[sid].op {
+                .Scan { pushed_preds, .. } => assert pushed_preds.len() == 1u64,
+                _ => assert false,
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "16. Predicate pushdown does NOT cross Limit barrier" {
+    let lp = LogicalPlan.new()
+    let s0 = match lp.add_scan(0u64, "t", [ColRef.new(0u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let lim = match lp.add_limit(s0, 10u64, 0u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let c0 = match lp.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e5 = match lp.expr_int(5i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let p = match lp.expr_cmp(.Gt, c0, e5) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp.add_filter(lim, p) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let pushed = match pushdown_predicates(lp) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    match pushed.nodes[pushed.root].op {
+        .Filter { input: lid, .. } => match pushed.nodes[lid].op {
+            .Limit { input: sid, .. } => match pushed.nodes[sid].op {
+                .Scan { pushed_preds, .. } => assert pushed_preds.len() == 0u64,
+                _ => assert false,
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "17. Projection pruning eliminates unused scan and join columns" {
+    let lp = LogicalPlan.new()
+    // Table 0 has 5 columns, Table 1 has 4 columns; query joins on c0 and only projects t0.c1
+    let s0 = match lp.add_scan(0u64, "a", [
+        ColRef.new(0u64, 0u64), ColRef.new(0u64, 1u64), ColRef.new(0u64, 2u64),
+        ColRef.new(0u64, 3u64), ColRef.new(0u64, 4u64),
+    ]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let s1 = match lp.add_scan(1u64, "b", [
+        ColRef.new(1u64, 0u64), ColRef.new(1u64, 1u64), ColRef.new(1u64, 2u64), ColRef.new(1u64, 3u64),
+    ]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let c0 = match lp.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let c1 = match lp.expr_col(ColRef.new(1u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let eq = match lp.expr_cmp(.Eq, c0, c1) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let j = match lp.add_join(.Inner, s0, s1, [eq]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp.add_project(j, [ColRef.new(0u64, 1u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let pruned = match prune_projections(lp) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    match pruned.nodes[pruned.root].op {
+        .Project { input: jid, cols } => {
+            assert cols.len() == 1u64
+            match pruned.nodes[jid].op {
+                .Join { left, right, .. } => {
+                    match pruned.nodes[left].op {
+                        .Scan { output_cols, .. } => assert output_cols.len() == 2u64, // c0 (join) + c1 (proj)
+                        _ => assert false,
+                    }
+                    match pruned.nodes[right].op {
+                        .Scan { output_cols, .. } => assert output_cols.len() == 1u64, // c0 (join) only!
+                        _ => assert false,
+                    }
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+}
+
+test "18. Projection pruning drops unused aggregates while keeping required ones" {
+    let lp = LogicalPlan.new()
+    let s0 = match lp.add_scan(0u64, "s", [ColRef.new(0u64, 0u64), ColRef.new(0u64, 1u64), ColRef.new(0u64, 2u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let agg = match lp.add_aggregate(s0, [ColRef.new(0u64, 0u64)], [
+        AggExpr.new(.Sum, ColRef.new(0u64, 1u64), ColRef.new(0u64, 10u64)),
+        AggExpr.new(.Max, ColRef.new(0u64, 2u64), ColRef.new(0u64, 11u64)),
+    ]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp.add_project(agg, [ColRef.new(0u64, 0u64), ColRef.new(0u64, 10u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let pruned = match prune_projections(lp) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    match pruned.nodes[pruned.root].op {
+        .Project { input: aid, .. } => match pruned.nodes[aid].op {
+            .Aggregate { input: sid, aggs, .. } => {
+                assert aggs.len() == 1u64
+                assert aggs[0u64].output_col.col_id == 10u64
+                match pruned.nodes[sid].op {
+                    .Scan { output_cols, .. } => assert output_cols.len() == 2u64, // c2 pruned!
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "19. Limit pushdown folds Limit(Sort) into Top-N Sort with offset handling" {
+    let lp = LogicalPlan.new()
+    let s0 = match lp.add_scan(0u64, "t", [ColRef.new(0u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let srt = match lp.add_sort(s0, [SortKey.new(ColRef.new(0u64, 0u64), .Desc)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp.add_limit(srt, 25u64, 0u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let pushed = match pushdown_limits(lp) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    match pushed.nodes[pushed.root].op {
+        .Sort { limit_hint, .. } => assert limit_hint == 25u64,
+        _ => assert false,
+    }
+
+    // With non-zero offset, Limit stays above Sort with limit_hint = count + offset
+    let lp2 = LogicalPlan.new()
+    let s2 = match lp2.add_scan(0u64, "t", [ColRef.new(0u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let srt2 = match lp2.add_sort(s2, [SortKey.new(ColRef.new(0u64, 0u64), .Asc)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp2.add_limit(srt2, 20u64, 15u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let pushed2 = match pushdown_limits(lp2) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    match pushed2.nodes[pushed2.root].op {
+        .Limit { input: sid, count, offset } => {
+            assert count == 20u64 && offset == 15u64
+            match pushed2.nodes[sid].op {
+                .Sort { limit_hint, .. } => assert limit_hint == 35u64,
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+}
+
+test "20. Full rewrite_logical_plan combines folding, pushdown, pruning, and limit pushdown" {
+    let lp = LogicalPlan.new()
+    let s0 = match lp.add_scan(0u64, "t", [ColRef.new(0u64, 0u64), ColRef.new(0u64, 1u64), ColRef.new(0u64, 2u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let prj = match lp.add_project(s0, [ColRef.new(0u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let c0 = match lp.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e2 = match lp.expr_int(2i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e3 = match lp.expr_int(3i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let sum = match lp.expr_arith(.Add, e2, e3) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let p_real = match lp.expr_cmp(.Gt, c0, sum) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let p_true = match lp.expr_true() { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let both = match lp.expr_and(p_real, p_true) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let flt = match lp.add_filter(prj, both) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let srt = match lp.add_sort(flt, [SortKey.new(ColRef.new(0u64, 0u64), .Asc)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp.add_limit(srt, 10u64, 0u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let res = match rewrite_logical_plan(lp) { .Ok(r) => r, .Err(_) => { assert false; return } }
+    assert res.stats.constants_folded >= 2u64
+    assert res.stats.predicates_pushed >= 1u64
+    assert res.stats.columns_pruned == 2u64
+    assert res.stats.limits_pushed == 1u64
+}
+
+// ============================================================================
+// Tests 21-27: Physical Operator Selection & Interesting Orders
+// ============================================================================
+
+test "21. Physical planner picks IndexScan for selective lookup and SeqScan for full scan" {
+    let cat = Catalog.new()
+    let tbl = make_simple_table(0u64, "users", 500000u64, 64u64, 5000u64, [500000u64, 10u64])
+    let idx = match IndexStats.new(0u64, "idx_users_pk", 0u64, [0u64], .Unique, .Clustered, 3u64, 400u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = tbl.add_index(idx)
+    let _ = cat.add_table(tbl)
+
+    // Point lookup: users.c0 = 42 -> selective -> IndexScan
+    let lp_sel = LogicalPlan.new()
+    let s0 = match lp_sel.add_scan(0u64, "users", [ColRef.new(0u64, 0u64), ColRef.new(0u64, 1u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let c0 = match lp_sel.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e42 = match lp_sel.expr_int(42i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let eq = match lp_sel.expr_cmp(.Eq, c0, e42) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp_sel.add_filter(s0, eq) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let p_sel = match optimize_plan(cat, lp_sel, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    assert count_op_in_plan(p_sel, 2u64) == 1u64 // IndexScan
+    assert p_sel.total_cost < 100.0f64
+
+    // Unfiltered scan -> SeqScan (cheaper than scanning index + heap)
+    let lp_full = LogicalPlan.new()
+    let _ = match lp_full.add_scan(0u64, "users", [ColRef.new(0u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let p_full = match optimize_plan(cat, lp_full, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    assert count_op_in_plan(p_full, 1u64) == 1u64 // SeqScan
+}
+
+test "22. Clustered index scan costs less I/O than unclustered index scan on range query" {
+    let cat1 = Catalog.new()
+    let t1 = make_simple_table(0u64, "logs", 100000u64, 64u64, 1000u64, [100000u64])
+    let ic = match IndexStats.new(0u64, "idx_clust", 0u64, [0u64], .NonUnique, .Clustered, 3u64, 200u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = t1.add_index(ic)
+    let _ = cat1.add_table(t1)
+
+    let cat2 = Catalog.new()
+    let t2 = make_simple_table(0u64, "logs", 100000u64, 64u64, 1000u64, [100000u64])
+    let iu = match IndexStats.new(0u64, "idx_unclust", 0u64, [0u64], .NonUnique, .Unclustered, 3u64, 200u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = t2.add_index(iu)
+    let _ = cat2.add_table(t2)
+
+    let lp = LogicalPlan.new()
+    let s = match lp.add_scan(0u64, "logs", [ColRef.new(0u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let c0 = match lp.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let lo = match lp.expr_int(1i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let hi = match lp.expr_int(5000i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let btw = match lp.expr_between(c0, lo, hi) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp.add_filter(s, btw) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let p_clust = match optimize_plan(cat1, lp, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    let p_unclust = match optimize_plan(cat2, lp, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    assert count_op_in_plan(p_clust, 2u64) == 1u64
+    assert p_clust.total_cost < p_unclust.total_cost
+}
+
+test "23. Physical join chooses SortMergeJoin with zero Sort when both sides are indexed on join key" {
+    let cat = Catalog.new()
+    let t0 = make_simple_table(0u64, "a", 50000u64, 32u64, 400u64, [50000u64])
+    let t1 = make_simple_table(1u64, "b", 50000u64, 32u64, 400u64, [50000u64])
+    // Clustered PK indexes with very low leaf overhead -> IndexScan produces sorted stream cheaply
+    let i0 = match IndexStats.new(0u64, "pk_a", 0u64, [0u64], .Unique, .Clustered, 2u64, 10u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let i1 = match IndexStats.new(1u64, "pk_b", 1u64, [0u64], .Unique, .Clustered, 2u64, 10u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = t0.add_index(i0)
+    let _ = t1.add_index(i1)
+    let _ = cat.add_table(t0)
+    let _ = cat.add_table(t1)
+
+    let lp = LogicalPlan.new()
+    let s0 = match lp.add_scan(0u64, "a", [ColRef.new(0u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let s1 = match lp.add_scan(1u64, "b", [ColRef.new(1u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let ca = match lp.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let cb = match lp.expr_col(ColRef.new(1u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let eq = match lp.expr_cmp(.Eq, ca, cb) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp.add_join(.Inner, s0, s1, [eq]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let phys = match optimize_plan(cat, lp, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    // Merge join on pre-sorted index streams avoids hash build & avoids any Sort node!
+    assert count_op_in_plan(phys, 4u64) == 1u64 // SortMergeJoin
+    assert count_op_in_plan(phys, 8u64) == 0u64 // zero Sort nodes
+}
+
+test "24. Physical aggregate picks HashAgg on unordered input and StreamAgg (no Sort) on indexed input" {
+    let cat_no_idx = Catalog.new()
+    let t_plain = make_simple_table(0u64, "tx", 100000u64, 32u64, 800u64, [1000u64, 10000u64])
+    let _ = cat_no_idx.add_table(t_plain)
+
+    let cat_idx = Catalog.new()
+    let t_idx = make_simple_table(0u64, "tx", 100000u64, 32u64, 800u64, [1000u64, 10000u64])
+    let idx = match IndexStats.new(0u64, "idx_tx_grp", 0u64, [0u64], .NonUnique, .Clustered, 2u64, 20u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = t_idx.add_index(idx)
+    let _ = cat_idx.add_table(t_idx)
+
+    let lp = LogicalPlan.new()
+    let s0 = match lp.add_scan(0u64, "tx", [ColRef.new(0u64, 0u64), ColRef.new(0u64, 1u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp.add_aggregate(s0, [ColRef.new(0u64, 0u64)], [AggExpr.new(.Sum, ColRef.new(0u64, 1u64), ColRef.new(0u64, 2u64))]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let p_hash = match optimize_plan(cat_no_idx, lp, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    assert count_op_in_plan(p_hash, 6u64) == 1u64 // HashAgg
+
+    let p_stream = match optimize_plan(cat_idx, lp, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    assert count_op_in_plan(p_stream, 7u64) == 1u64 // StreamAgg
+    assert count_op_in_plan(p_stream, 8u64) == 0u64 // Zero Sort nodes!
+    assert p_stream.total_cost < p_hash.total_cost
+}
+
+test "25. Interesting order elides redundant Sort for ORDER BY over clustered index" {
+    let cat = Catalog.new()
+    let tbl = make_simple_table(0u64, "orders", 80000u64, 32u64, 600u64, [80000u64])
+    let idx = match IndexStats.new(0u64, "idx_ord_id", 0u64, [0u64], .Unique, .Clustered, 2u64, 15u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = tbl.add_index(idx)
+    let _ = cat.add_table(tbl)
+
+    let lp = LogicalPlan.new()
+    let s0 = match lp.add_scan(0u64, "orders", [ColRef.new(0u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp.add_sort(s0, [SortKey.new(ColRef.new(0u64, 0u64), .Asc)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let with_io = match optimize_plan(cat, lp, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    let cfg_no_io = OptimizerConfig.defaults()
+    cfg_no_io.enable_interesting_orders = .Disabled
+    let without_io = match optimize_plan(cat, lp, CostModel.defaults(), cfg_no_io) { .Ok(p) => p, .Err(_) => { assert false; return } }
+
+    assert count_op_in_plan(with_io, 2u64) == 1u64 // IndexScan
+    assert count_op_in_plan(with_io, 8u64) == 0u64 // Sort elided!
+    assert count_op_in_plan(without_io, 8u64) == 1u64 // Without interesting orders, Sort was required
+    assert with_io.total_cost < without_io.total_cost
+}
+
+test "26. Interesting order propagates from SortMergeJoin into StreamAgg with zero extra Sort" {
+    let cat = Catalog.new()
+    let t0 = make_simple_table(0u64, "a", 40000u64, 32u64, 300u64, [40000u64, 100u64])
+    let t1 = make_simple_table(1u64, "b", 40000u64, 32u64, 300u64, [40000u64])
+    let i0 = match IndexStats.new(0u64, "pk_a", 0u64, [0u64], .Unique, .Clustered, 2u64, 8u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let i1 = match IndexStats.new(1u64, "pk_b", 1u64, [0u64], .Unique, .Clustered, 2u64, 8u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = t0.add_index(i0)
+    let _ = t1.add_index(i1)
+    let _ = cat.add_table(t0)
+    let _ = cat.add_table(t1)
+
+    let lp = LogicalPlan.new()
+    let s0 = match lp.add_scan(0u64, "a", [ColRef.new(0u64, 0u64), ColRef.new(0u64, 1u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let s1 = match lp.add_scan(1u64, "b", [ColRef.new(1u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let ca = match lp.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let cb = match lp.expr_col(ColRef.new(1u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let eq = match lp.expr_cmp(.Eq, ca, cb) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let j = match lp.add_join(.Inner, s0, s1, [eq]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp.add_aggregate(j, [ColRef.new(0u64, 0u64)], [AggExpr.new(.Sum, ColRef.new(0u64, 1u64), ColRef.new(0u64, 2u64))]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let phys = match optimize_plan(cat, lp, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    assert count_op_in_plan(phys, 4u64) == 1u64 // SortMergeJoin
+    assert count_op_in_plan(phys, 7u64) == 1u64 // StreamAgg
+    assert count_op_in_plan(phys, 8u64) == 0u64 // Zero Sort nodes anywhere!
+}
+
+test "27. TopNSort is selected for Limit(Sort) and costs strictly less than full Sort" {
+    let cat = Catalog.new()
+    let tbl = make_simple_table(0u64, "events", 200000u64, 32u64, 2000u64, [200000u64])
+    let _ = cat.add_table(tbl)
+
+    let lp_topn = LogicalPlan.new()
+    let s0 = match lp_topn.add_scan(0u64, "events", [ColRef.new(0u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let srt0 = match lp_topn.add_sort(s0, [SortKey.new(ColRef.new(0u64, 0u64), .Desc)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp_topn.add_limit(srt0, 10u64, 0u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let lp_full = LogicalPlan.new()
+    let s1 = match lp_full.add_scan(0u64, "events", [ColRef.new(0u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp_full.add_sort(s1, [SortKey.new(ColRef.new(0u64, 0u64), .Desc)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let p_topn = match optimize_plan(cat, lp_topn, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    let p_full = match optimize_plan(cat, lp_full, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    assert count_op_in_plan(p_topn, 9u64) == 1u64 // TopNSort
+    assert approx_f64(p_topn.estimated_rows, 10.0f64, 1.0e-9f64)
+    assert p_topn.total_cost < p_full.total_cost * 0.4f64
+}
+
+// ============================================================================
+// Tests 28-36: System-R DP Join Ordering (3/4/5/6/10-way, Star, Chain, Bushy)
+// ============================================================================
+
+test "28. System-R DP 3-way chain join picks selective anchor first over naive order" {
+    let cat = Catalog.new()
+    // Chain: A (500k) -- B (500k, low ndv=100 -> explosive join with A!) -- C (500k, filtered to 5 rows!)
+    let ta = make_simple_table(0u64, "a", 500000u64, 32u64, 4000u64, [100u64])
+    let tb = make_simple_table(1u64, "b", 500000u64, 32u64, 4000u64, [100u64, 500000u64])
+    let tc = make_simple_table(2u64, "c", 500000u64, 32u64, 4000u64, [500000u64, 100000u64])
+    let _ = cat.add_table(ta)
+    let _ = cat.add_table(tb)
+    let _ = cat.add_table(tc)
+
+    let q = JoinQuery.new()
+    q.exprs = [
+        .Col { col: ColRef.new(2u64, 1u64) },
+        .IntLit { value: 7i64 },
+        .Compare { op: .Eq, lhs: 0u64, rhs: 1u64 },
+    ]
+    let _ = q.add_relation(JoinRelation.new(0u64, "a", [ColRef.new(0u64, 0u64)], []))
+    let _ = q.add_relation(JoinRelation.new(1u64, "b", [ColRef.new(1u64, 0u64), ColRef.new(1u64, 1u64)], []))
+    let _ = q.add_relation(JoinRelation.new(2u64, "c", [ColRef.new(2u64, 0u64)], [2u64]))
+    let _ = q.add_edge(JoinEdge.new(0u64, 1u64, ColRef.new(0u64, 0u64), ColRef.new(1u64, 0u64), NONE_ID))
+    let _ = q.add_edge(JoinEdge.new(1u64, 2u64, ColRef.new(1u64, 1u64), ColRef.new(2u64, 0u64), NONE_ID))
+
+    let naive = match build_naive_left_deep_plan(cat, q, CostModel.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    let opt = match optimize_join_order(cat, q, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(r) => r, .Err(_) => { assert false; return } }
+
+    // Naive joins A x B first (2.5 billion intermediate rows!); DP joins B x C first (~5 rows)!
+    assert opt.plan.total_cost * 1000.0f64 < naive.total_cost
+}
+
+test "29. System-R DP 4-way star join avoids cross-products and beats naive by huge factor" {
+    let cat = build_star5_catalog()
+    // Put 3 dimension tables BEFORE the fact table so naive does cross-products before touching orders!
+    let q = JoinQuery.new()
+    q.exprs = [
+        .Col { col: ColRef.new(1u64, 1u64) },
+        .IntLit { value: 3i64 },
+        .Compare { op: .Eq, lhs: 0u64, rhs: 1u64 },
+        .Col { col: ColRef.new(2u64, 1u64) },
+        .IntLit { value: 9i64 },
+        .Compare { op: .Eq, lhs: 3u64, rhs: 4u64 },
+        .Col { col: ColRef.new(0u64, 0u64) },
+        .Col { col: ColRef.new(1u64, 0u64) },
+        .Compare { op: .Eq, lhs: 6u64, rhs: 7u64 },
+        .Col { col: ColRef.new(0u64, 1u64) },
+        .Col { col: ColRef.new(2u64, 0u64) },
+        .Compare { op: .Eq, lhs: 9u64, rhs: 10u64 },
+        .Col { col: ColRef.new(0u64, 2u64) },
+        .Col { col: ColRef.new(3u64, 0u64) },
+        .Compare { op: .Eq, lhs: 12u64, rhs: 13u64 },
+    ]
+    let _ = q.add_relation(JoinRelation.new(1u64, "customer", [ColRef.new(1u64, 0u64)], [2u64]))
+    let _ = q.add_relation(JoinRelation.new(2u64, "product", [ColRef.new(2u64, 0u64)], [5u64]))
+    let _ = q.add_relation(JoinRelation.new(3u64, "store", [ColRef.new(3u64, 0u64)], []))
+    let _ = q.add_relation(JoinRelation.new(0u64, "orders", [ColRef.new(0u64, 0u64), ColRef.new(0u64, 1u64), ColRef.new(0u64, 2u64)], []))
+    let _ = q.add_edge(JoinEdge.new(3u64, 0u64, ColRef.new(0u64, 0u64), ColRef.new(1u64, 0u64), 8u64))
+    let _ = q.add_edge(JoinEdge.new(3u64, 1u64, ColRef.new(0u64, 1u64), ColRef.new(2u64, 0u64), 11u64))
+    let _ = q.add_edge(JoinEdge.new(3u64, 2u64, ColRef.new(0u64, 2u64), ColRef.new(3u64, 0u64), 14u64))
+
+    let naive = match build_naive_left_deep_plan(cat, q, CostModel.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    let opt = match optimize_join_order(cat, q, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(r) => r, .Err(_) => { assert false; return } }
+
+    assert opt.subsets_evaluated == 15u64
+    assert opt.plan.total_cost * 50.0f64 < naive.total_cost
+    assert count_cartesian_joins(naive) == 2u64
+    assert count_cartesian_joins(opt.plan) == 0u64
+}
+
+test "30. System-R DP 5-way skewed star schema beats naive even when fact table is first" {
+    let cat = build_star5_catalog()
+    // Fact table first, then UNFILTERED store (5k, keeps 1M rows), then customer (200 rows), then product (50 rows), then date_dim (10 rows)
+    let q = JoinQuery.new()
+    q.exprs = [
+        .Col { col: ColRef.new(1u64, 1u64) }, .IntLit { value: 1i64 }, .Compare { op: .Eq, lhs: 0u64, rhs: 1u64 },
+        .Col { col: ColRef.new(2u64, 1u64) }, .IntLit { value: 2i64 }, .Compare { op: .Eq, lhs: 3u64, rhs: 4u64 },
+        .Col { col: ColRef.new(4u64, 1u64) }, .IntLit { value: 3i64 }, .Compare { op: .Eq, lhs: 6u64, rhs: 7u64 },
+    ]
+    // Input order: orders, store (unselective), customer (0.1% sel), product (0.1% sel), date_dim (0.27% sel)
+    let _ = q.add_relation(JoinRelation.new(0u64, "orders", [ColRef.new(0u64, 0u64), ColRef.new(0u64, 1u64), ColRef.new(0u64, 2u64), ColRef.new(0u64, 3u64)], []))
+    let _ = q.add_relation(JoinRelation.new(3u64, "store", [ColRef.new(3u64, 0u64)], []))
+    let _ = q.add_relation(JoinRelation.new(1u64, "customer", [ColRef.new(1u64, 0u64)], [2u64]))
+    let _ = q.add_relation(JoinRelation.new(2u64, "product", [ColRef.new(2u64, 0u64)], [5u64]))
+    let _ = q.add_relation(JoinRelation.new(4u64, "date_dim", [ColRef.new(4u64, 0u64)], [8u64]))
+    let _ = q.add_edge(JoinEdge.new(0u64, 1u64, ColRef.new(0u64, 2u64), ColRef.new(3u64, 0u64), NONE_ID))
+    let _ = q.add_edge(JoinEdge.new(0u64, 2u64, ColRef.new(0u64, 0u64), ColRef.new(1u64, 0u64), NONE_ID))
+    let _ = q.add_edge(JoinEdge.new(0u64, 3u64, ColRef.new(0u64, 1u64), ColRef.new(2u64, 0u64), NONE_ID))
+    let _ = q.add_edge(JoinEdge.new(0u64, 4u64, ColRef.new(0u64, 3u64), ColRef.new(4u64, 0u64), NONE_ID))
+
+    let naive = match build_naive_left_deep_plan(cat, q, CostModel.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    let opt = match optimize_join_order(cat, q, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(r) => r, .Err(_) => { assert false; return } }
+
+    // Naive probes 1M orders against unfiltered store (still 1M rows!), then probes 1M against customer!
+    // DP probes orders against most selective filtered dimension first (collapsing 1M -> ~1k immediately)!
+    assert opt.subsets_evaluated == 31u64
+    assert opt.plan.total_cost < naive.total_cost * 0.65f64
+    assert approx_f64(opt.plan.estimated_rows, naive.estimated_rows, 1.0e-6f64)
+}
+
+test "31. System-R DP 6-way snowflake schema optimizes join order across fact, dims, and sub-dims" {
+    let cat = Catalog.new()
+    // T0: lineitem (2M) -- T1: orders (500k) -- T2: customer (100k) -- T3: nation (25, filtered to 1)
+    //                   -- T4: part (200k) -- T5: supplier (10k, filtered to 5)
+    let _ = cat.add_table(make_simple_table(0u64, "lineitem", 2000000u64, 48u64, 15000u64, [500000u64, 200000u64]))
+    let _ = cat.add_table(make_simple_table(1u64, "orders", 500000u64, 40u64, 4000u64, [500000u64, 100000u64]))
+    let _ = cat.add_table(make_simple_table(2u64, "customer", 100000u64, 64u64, 1000u64, [100000u64, 25u64]))
+    let _ = cat.add_table(make_simple_table(3u64, "nation", 25u64, 32u64, 1u64, [25u64]))
+    let _ = cat.add_table(make_simple_table(4u64, "part", 200000u64, 48u64, 2000u64, [200000u64, 10000u64]))
+    let _ = cat.add_table(make_simple_table(5u64, "supplier", 10000u64, 48u64, 120u64, [10000u64, 2000u64]))
+
+    let q = JoinQuery.new()
+    q.exprs = [
+        .Col { col: ColRef.new(3u64, 0u64) }, .IntLit { value: 5i64 }, .Compare { op: .Eq, lhs: 0u64, rhs: 1u64 },
+        .Col { col: ColRef.new(5u64, 1u64) }, .IntLit { value: 7i64 }, .Compare { op: .Eq, lhs: 3u64, rhs: 4u64 },
+    ]
+    // Naive order: lineitem -> part -> orders -> customer -> nation -> supplier (worst order!)
+    let _ = q.add_relation(JoinRelation.new(0u64, "lineitem", [ColRef.new(0u64, 0u64), ColRef.new(0u64, 1u64)], []))
+    let _ = q.add_relation(JoinRelation.new(4u64, "part", [ColRef.new(4u64, 0u64), ColRef.new(4u64, 1u64)], []))
+    let _ = q.add_relation(JoinRelation.new(1u64, "orders", [ColRef.new(1u64, 0u64), ColRef.new(1u64, 1u64)], []))
+    let _ = q.add_relation(JoinRelation.new(2u64, "customer", [ColRef.new(2u64, 0u64), ColRef.new(2u64, 1u64)], []))
+    let _ = q.add_relation(JoinRelation.new(3u64, "nation", [ColRef.new(3u64, 0u64)], [2u64]))
+    let _ = q.add_relation(JoinRelation.new(5u64, "supplier", [ColRef.new(5u64, 0u64)], [5u64]))
+    let _ = q.add_edge(JoinEdge.new(0u64, 1u64, ColRef.new(0u64, 1u64), ColRef.new(4u64, 0u64), NONE_ID))
+    let _ = q.add_edge(JoinEdge.new(0u64, 2u64, ColRef.new(0u64, 0u64), ColRef.new(1u64, 0u64), NONE_ID))
+    let _ = q.add_edge(JoinEdge.new(2u64, 3u64, ColRef.new(1u64, 1u64), ColRef.new(2u64, 0u64), NONE_ID))
+    let _ = q.add_edge(JoinEdge.new(3u64, 4u64, ColRef.new(2u64, 1u64), ColRef.new(3u64, 0u64), NONE_ID))
+    let _ = q.add_edge(JoinEdge.new(1u64, 5u64, ColRef.new(4u64, 1u64), ColRef.new(5u64, 0u64), NONE_ID))
+
+    let naive = match build_naive_left_deep_plan(cat, q, CostModel.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    let opt = match optimize_join_order(cat, q, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(r) => r, .Err(_) => { assert false; return } }
+
+    assert opt.subsets_evaluated == 63u64
+    assert opt.join_order_tables.len() == 6u64
+    assert opt.plan.total_cost * 2.0f64 < naive.total_cost
+}
+
+test "32. Bushy DP finds strictly cheaper bushy tree ((A x B) x (C x D)) than LeftDeepOnly" {
+    let cat = Catalog.new()
+    // Two independent selective pairs connected by a bridge edge between B and C:
+    // A (500k) -- B (500k), join sel 1/500000 -> (A x B) = 500k? Make A=50k (ndv 500k) x B=50k (ndv 500k) -> 5k rows!
+    // C (50k, ndv 500k) x D (50k, ndv 500k) -> 5k rows!
+    // Bridge B.c1 = C.c1 with low ndv = 50 (so joining (A x B) with C before D blows up to 5000*50000/50 = 5M rows,
+    // whereas bushy ((A x B) x (C x D)) joins 5k x 5k / 50 = 500k rows!).
+    let _ = cat.add_table(make_simple_table(0u64, "a", 50000u64, 32u64, 500u64, [500000u64]))
+    let _ = cat.add_table(make_simple_table(1u64, "b", 50000u64, 32u64, 500u64, [500000u64, 50u64]))
+    let _ = cat.add_table(make_simple_table(2u64, "c", 50000u64, 32u64, 500u64, [500000u64, 50u64]))
+    let _ = cat.add_table(make_simple_table(3u64, "d", 50000u64, 32u64, 500u64, [500000u64]))
+
+    let q = JoinQuery.new()
+    let _ = q.add_relation(JoinRelation.new(0u64, "a", [ColRef.new(0u64, 0u64)], []))
+    let _ = q.add_relation(JoinRelation.new(1u64, "b", [ColRef.new(1u64, 0u64), ColRef.new(1u64, 1u64)], []))
+    let _ = q.add_relation(JoinRelation.new(2u64, "c", [ColRef.new(2u64, 0u64), ColRef.new(2u64, 1u64)], []))
+    let _ = q.add_relation(JoinRelation.new(3u64, "d", [ColRef.new(3u64, 0u64)], []))
+    let _ = q.add_edge(JoinEdge.new(0u64, 1u64, ColRef.new(0u64, 0u64), ColRef.new(1u64, 0u64), NONE_ID))
+    let _ = q.add_edge(JoinEdge.new(2u64, 3u64, ColRef.new(2u64, 0u64), ColRef.new(3u64, 0u64), NONE_ID))
+    let _ = q.add_edge(JoinEdge.new(1u64, 2u64, ColRef.new(1u64, 1u64), ColRef.new(2u64, 1u64), NONE_ID))
+
+    let cfg_ld = OptimizerConfig.defaults()
+    cfg_ld.join_shape = .LeftDeepOnly
+    let cfg_bushy = OptimizerConfig.defaults()
+    cfg_bushy.join_shape = .Bushy
+
+    let res_ld = match optimize_join_order(cat, q, CostModel.defaults(), cfg_ld) { .Ok(r) => r, .Err(_) => { assert false; return } }
+    let res_bushy = match optimize_join_order(cat, q, CostModel.defaults(), cfg_bushy) { .Ok(r) => r, .Err(_) => { assert false; return } }
+
+    assert res_ld.has_bushy_join == 0u64
+    assert res_bushy.has_bushy_join == 1u64
+    assert res_bushy.plan.total_cost * 2.0f64 < res_ld.plan.total_cost
+}
+
+test "33. System-R DP scales cleanly to N=10 relations (1023 non-empty subsets)" {
+    let cat = Catalog.new()
+    // 10-table star/chain hybrid: center T9 (200k) + 9 dimensions with varying sizes & selectivities
+    let sizes: Vec<u64> = [50000u64, 20000u64, 10000u64, 5000u64, 2000u64, 1000u64, 500u64, 200u64, 50u64, 200000u64]
+    for i in 0u64..10u64 {
+        let rows = sizes[i]
+        let pages = if rows / 100u64 > 0u64 { rows / 100u64 } else { 1u64 }
+        let ndvs: Vec<u64> = if i == 9u64 {
+            [50000u64, 20000u64, 10000u64, 5000u64, 2000u64, 1000u64, 500u64, 200u64, 50u64]
+        } else {
+            [rows, 100u64]
+        }
+        let _ = cat.add_table(make_simple_table(i, "rel", rows, 32u64, pages, ndvs))
+    }
+
+    let q = JoinQuery.new()
+    q.exprs = [
+        .Col { col: ColRef.new(8u64, 1u64) }, .IntLit { value: 1i64 }, .Compare { op: .Eq, lhs: 0u64, rhs: 1u64 },
+    ]
+    // Put dims 0..8 first and center table 9 LAST so naive order is terrible
+    for i in 0u64..10u64 {
+        let preds: Vec<u64> = if i == 8u64 { [2u64] } else { [] }
+        let _ = q.add_relation(JoinRelation.new(i, "rel", [ColRef.new(i, 0u64)], preds))
+    }
+    for i in 0u64..9u64 {
+        let _ = q.add_edge(JoinEdge.new(9u64, i, ColRef.new(9u64, i), ColRef.new(i, 0u64), NONE_ID))
+    }
+
+    let cfg = OptimizerConfig.defaults()
+    cfg.join_shape = .LeftDeepOnly
+    let naive = match build_naive_left_deep_plan(cat, q, CostModel.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    let opt = match optimize_join_order(cat, q, CostModel.defaults(), cfg) { .Ok(r) => r, .Err(_) => { assert false; return } }
+
+    assert opt.subsets_evaluated == 1023u64
+    assert opt.join_order_tables.len() == 10u64
+    assert opt.plan.total_cost * 1000.0f64 < naive.total_cost
+}
+
+test "34. Non-inner joins (Left, Right, Semi, Anti) optimize cleanly through optimize_plan" {
+    let cat = Catalog.new()
+    let _ = cat.add_table(make_simple_table(0u64, "orders", 50000u64, 32u64, 500u64, [10000u64]))
+    let _ = cat.add_table(make_simple_table(1u64, "returns", 5000u64, 32u64, 50u64, [5000u64]))
+
+    let jtypes: Vec<JoinType> = [.Left, .Right, .Semi, .Anti]
+    for i in 0u64..jtypes.len() {
+        let lp = LogicalPlan.new()
+        let s0 = match lp.add_scan(0u64, "orders", [ColRef.new(0u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let s1 = match lp.add_scan(1u64, "returns", [ColRef.new(1u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let c0 = match lp.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let c1 = match lp.expr_col(ColRef.new(1u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let eq = match lp.expr_cmp(.Eq, c0, c1) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let _ = match lp.add_join(jtypes[i], s0, s1, [eq]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+        let phys = match optimize_plan(cat, lp, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        assert phys.total_cost > 0.0f64
+        assert phys.estimated_rows >= 1.0f64
+        // Semi/Anti output rows cannot exceed left input (50000)
+        if jtypes[i] == .Semi || jtypes[i] == .Anti {
+            assert phys.estimated_rows <= 50000.0f64
+        }
+    }
+}
+
+test "35. Disconnected join graph falls back to NestedLoopJoin cleanly" {
+    let cat = Catalog.new()
+    let _ = cat.add_table(make_simple_table(0u64, "x", 20u64, 16u64, 1u64, [20u64]))
+    let _ = cat.add_table(make_simple_table(1u64, "y", 30u64, 16u64, 1u64, [30u64]))
+
+    let q = JoinQuery.new()
+    let _ = q.add_relation(JoinRelation.new(0u64, "x", [ColRef.new(0u64, 0u64)], []))
+    let _ = q.add_relation(JoinRelation.new(1u64, "y", [ColRef.new(1u64, 0u64)], []))
+    let opt = match optimize_join_order(cat, q, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(r) => r, .Err(_) => { assert false; return } }
+    assert count_op_in_plan(opt.plan, 5u64) == 1u64 // NestedLoopJoin
+    assert approx_f64(opt.plan.estimated_rows, 600.0f64, 1.0e-9f64)
+}
+
+test "36. CostModel validation rejects non-positive costs and cost sensitivity shifts operator choice" {
+    let bad_cm = CostModel.defaults()
+    bad_cm.seq_page_cost = 0.0f64
+    assert match validate_cost_model(bad_cm) { .Err(e) => e == .InvalidCostModel, .Ok(_) => false }
+
+    let cat = Catalog.new()
+    let _ = cat.add_table(make_simple_table(0u64, "a", 5000u64, 32u64, 50u64, [5000u64]))
+    let _ = cat.add_table(make_simple_table(1u64, "b", 5000u64, 32u64, 50u64, [5000u64]))
+    let lp = LogicalPlan.new()
+    let s0 = match lp.add_scan(0u64, "a", [ColRef.new(0u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let s1 = match lp.add_scan(1u64, "b", [ColRef.new(1u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let ca = match lp.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let cb = match lp.expr_col(ColRef.new(1u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let eq = match lp.expr_cmp(.Eq, ca, cb) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp.add_join(.Inner, s0, s1, [eq]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    // With very expensive hash build and cheap sort, optimizer switches from HashJoin to SortMergeJoin!
+    let cm_hash_heavy = CostModel.defaults()
+    cm_hash_heavy.hash_build_cost = 5.0f64
+    cm_hash_heavy.sort_cost = 0.001f64
+    let p_smj = match optimize_plan(cat, lp, cm_hash_heavy, OptimizerConfig.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    let p_hj = match optimize_plan(cat, lp, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    assert count_op_in_plan(p_hj, 3u64) == 1u64 // HashJoin
+    assert count_op_in_plan(p_smj, 4u64) == 1u64 // SortMergeJoin
+}
+
+// ============================================================================
+// Tests 37-40: EXPLAIN, EXPLAIN ANALYZE, State Hash & JSON Snapshot
+// ============================================================================
+
+test "37. Deterministic EXPLAIN Standard formats operator tree, costs, rows, and predicates" {
+    let cat = build_star5_catalog()
+    let lp = LogicalPlan.new()
+    let s0 = match lp.add_scan(0u64, "orders", [ColRef.new(0u64, 0u64), ColRef.new(0u64, 4u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let s1 = match lp.add_scan(1u64, "customer", [ColRef.new(1u64, 0u64), ColRef.new(1u64, 1u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let c0 = match lp.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let c1 = match lp.expr_col(ColRef.new(1u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let cr = match lp.expr_col(ColRef.new(1u64, 1u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e7 = match lp.expr_int(7i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let eq = match lp.expr_cmp(.Eq, c0, c1) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let fpred = match lp.expr_cmp(.Eq, cr, e7) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let j = match lp.add_join(.Inner, s0, s1, [eq]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let flt = match lp.add_filter(j, fpred) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let srt = match lp.add_sort(flt, [SortKey.new(ColRef.new(0u64, 4u64), .Desc)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp.add_limit(srt, 10u64, 0u64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let phys = match optimize_plan(cat, lp, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    let txt1 = explain_plan(phys, .Standard)
+    let txt2 = explain_plan(phys, .Standard)
+    assert txt1 == txt2
+    assert str_contains(txt1, "TopNSort limit=10")
+    assert str_contains(txt1, "HashJoin[Inner]")
+    assert str_contains(txt1, "SeqScan on orders")
+    assert str_contains(txt1, "SeqScan on customer")
+    assert str_contains(txt1, "cost=")
+    assert !str_contains(txt1, "actual_rows=")
+}
+
+test "38. EXPLAIN ANALYZE prints attached runtime stats and rejects invalid node IDs" {
+    let cat = Catalog.new()
+    let _ = cat.add_table(make_simple_table(0u64, "items", 1000u64, 32u64, 10u64, [100u64]))
+    let lp = LogicalPlan.new()
+    let _ = match lp.add_scan(0u64, "items", [ColRef.new(0u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let phys = match optimize_plan(cat, lp, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    assert match attach_runtime_stats(mut phys, 999u64, 10u64, 5u64) { .Err(e) => e == .InvalidPlanNode, .Ok(_) => false }
+    assert match attach_runtime_stats(mut phys, phys.root, 987u64, 432u64) { .Ok(_) => true, .Err(_) => false }
+
+    let txt = explain_plan(phys, .Analyze)
+    assert str_contains(txt, "actual_rows=987")
+    assert str_contains(txt, "actual_time_us=432")
+}
+
+test "39. explain_logical_plan renders logical tree before and after rewrite" {
+    let lp = LogicalPlan.new()
+    let s0 = match lp.add_scan(0u64, "orders", [ColRef.new(0u64, 0u64), ColRef.new(0u64, 1u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let c0 = match lp.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let e5 = match lp.expr_int(5i64) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let p = match lp.expr_cmp(.Gt, c0, e5) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let f = match lp.add_filter(s0, p) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp.add_project(f, [ColRef.new(0u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let before = explain_logical_plan(lp)
+    let rw = match rewrite_logical_plan(lp) { .Ok(r) => r, .Err(_) => { assert false; return } }
+    let after = explain_logical_plan(rw.plan)
+    assert str_contains(before, "LogicalFilter")
+    assert !str_contains(after, "LogicalFilter")
+    assert str_contains(after, "pushed=(t0.c0 > 5)")
+    assert logical_plan_state_hash(lp) != logical_plan_state_hash(rw.plan)
+}
+
+test "40. plan_state_hash and plan_snapshot_json are deterministic and sensitive to mutations" {
+    let cat = build_star5_catalog()
+    let lp = LogicalPlan.new()
+    let s0 = match lp.add_scan(0u64, "orders", [ColRef.new(0u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let s1 = match lp.add_scan(1u64, "customer", [ColRef.new(1u64, 0u64)]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let c0 = match lp.expr_col(ColRef.new(0u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let c1 = match lp.expr_col(ColRef.new(1u64, 0u64)) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let eq = match lp.expr_cmp(.Eq, c0, c1) { .Ok(x) => x, .Err(_) => { assert false; return } }
+    let _ = match lp.add_join(.Inner, s0, s1, [eq]) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+    let p1 = match optimize_plan(cat, lp, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+    let p2 = match optimize_plan(cat, lp, CostModel.defaults(), OptimizerConfig.defaults()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+
+    let h1 = plan_state_hash(p1)
+    let h2 = plan_state_hash(p2)
+    assert h1 == h2
+    assert h1 != 0u64
+    assert plan_footprint_bytes(p1) > 0u64
+
+    let j1 = plan_snapshot_json(p1)
+    let j2 = plan_snapshot_json(p2)
+    assert j1 == j2
+    assert str_contains(j1, "\"schema\":\"bm.rel.plan.v1\"")
+    assert str_contains(j1, "\"root_op\":\"HashJoin\"")
+    assert str_contains(j1, "\"fnv1a64\":")
+
+    // Attaching runtime stats mutates state_hash and snapshot JSON
+    let _ = attach_runtime_stats(mut p2, p2.root, 1234u64, 56u64)
+    assert plan_state_hash(p2) != h1
+    assert plan_snapshot_json(p2) != j1
+}

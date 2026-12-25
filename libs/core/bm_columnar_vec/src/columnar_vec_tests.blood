@@ -1,0 +1,1441 @@
+// SPDX-License-Identifier: MIT
+namespace bm_columnar_vec
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    hay.contains(needle)
+}
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn test_i64_min() -> i64 {
+    (-9223372036854775807i64) - 1i64
+}
+
+priv fn test_i64_max() -> i64 {
+    9223372036854775807i64
+}
+
+priv fn assert_i64_col_eq(a: Int64Col, b: Int64Col) {
+    assert a.len == b.len
+    assert a.null_count() == b.null_count()
+    for r in 0u64..a.len {
+        assert a.is_valid(r) == b.is_valid(r)
+        if a.is_valid(r) {
+            assert a.values[r] == b.values[r]
+        }
+    }
+}
+
+priv fn assert_tag_col_eq(a: TagCol, b: TagCol) {
+    assert a.len == b.len
+    assert a.null_count() == b.null_count()
+    for r in 0u64..a.len {
+        assert a.is_valid(r) == b.is_valid(r)
+        if a.is_valid(r) {
+            let sa = match a.get_str(r) {
+                .Some(s) => s,
+                .None => { assert false; return },
+            }
+            let sb = match b.get_str(r) {
+                .Some(s) => s,
+                .None => { assert false; return },
+            }
+            assert str_eq(sa, sb)
+        }
+    }
+}
+
+// Deterministic xorshift64 PRNG for test data generation
+@overflow(wrap)
+priv fn lcg_next(state: u64) -> u64 {
+    let x = state
+    x ^= x << 13u64
+    x ^= x >> 7u64
+    x ^= x << 17u64
+    x
+}
+
+// ---------------------------------------------------------------------------
+// Simple Row-Oriented Reference Evaluator (for Differential Correctness)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct RefRow {
+    key_valid: bool,
+    key: i64,
+    a_valid: bool,
+    a: i64,
+    b_valid: bool,
+    b: i64,
+    f_valid: bool,
+    f: f64,
+}
+
+@derive(Copy)
+priv struct RefAgg {
+    key_is_null: bool,
+    key: i64,
+    row_count: u64,
+    val_count: u64,
+    sum_i64: i64,
+    min_i64: i64,
+    max_i64: i64,
+    has_val: bool,
+}
+
+@derive(Copy)
+priv struct RefJoinPair {
+    left_row: u16,
+    right_row: u16,
+}
+
+@derive(Copy)
+priv struct RefTopItem {
+    val: i64,
+    batch_id: u32,
+    row_id: u16,
+}
+
+priv fn ref_eval_filter_project_agg(
+    rows: [RefRow],
+    a_min: i64,
+    b_max: i64,
+    or_key: i64,
+    op: ArithOp,
+) -> Vec<RefAgg> {
+    let groups: Vec<RefAgg> = []
+    let imin = test_i64_min()
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let pred_and = r.a_valid && r.a > a_min && r.b_valid && r.b <= b_max
+        let pred_or = r.key_valid && r.key == or_key
+        if !(pred_and || pred_or) {
+            continue
+        }
+        // Projected value = a <op> b
+        let proj_valid = false
+        let proj_val = 0i64
+        if r.a_valid && r.b_valid {
+            match op {
+                .Add => { proj_val = r.a.wrapping_add(r.b); proj_valid = true },
+                .Sub => { proj_val = r.a.wrapping_sub(r.b); proj_valid = true },
+                .Mul => { proj_val = r.a.wrapping_mul(r.b); proj_valid = true },
+                .Div => {
+                    if r.b != 0i64 && !(r.a == imin && r.b == -1i64) {
+                        proj_val = r.a / r.b
+                        proj_valid = true
+                    }
+                },
+            }
+        }
+        let k_null = !r.key_valid
+        let k_val = if r.key_valid { r.key } else { 0i64 }
+        let found = false
+        for g in 0u64..groups.len() {
+            if groups[g].key_is_null == k_null && (k_null || groups[g].key == k_val) {
+                let cur = groups[g]
+                cur.row_count = cur.row_count + 1u64
+                if proj_valid {
+                    cur.val_count = cur.val_count + 1u64
+                    cur.sum_i64 = cur.sum_i64.wrapping_add(proj_val)
+                    if !cur.has_val {
+                        cur.min_i64 = proj_val
+                        cur.max_i64 = proj_val
+                        cur.has_val = true
+                    } else {
+                        if proj_val < cur.min_i64 { cur.min_i64 = proj_val }
+                        if proj_val > cur.max_i64 { cur.max_i64 = proj_val }
+                    }
+                }
+                groups[g] = cur
+                found = true
+                break
+            }
+        }
+        if !found {
+            groups.push(RefAgg {
+                key_is_null: k_null,
+                key: k_val,
+                row_count: 1u64,
+                val_count: if proj_valid { 1u64 } else { 0u64 },
+                sum_i64: if proj_valid { proj_val } else { 0i64 },
+                min_i64: if proj_valid { proj_val } else { 0i64 },
+                max_i64: if proj_valid { proj_val } else { 0i64 },
+                has_val: proj_valid,
+            })
+        }
+    }
+    move groups
+}
+
+priv fn ref_nested_loop_join(
+    left: [RefRow],
+    left_sel: SelectionVector,
+    right: [RefRow],
+    right_sel: SelectionVector,
+) -> Vec<RefJoinPair> {
+    let out: Vec<RefJoinPair> = []
+    for pi in 0u64..right_sel.len {
+        let pr = right_sel.at(pi)
+        if !right[pr].key_valid {
+            continue
+        }
+        let pk = right[pr].key
+        for bi in 0u64..left_sel.len {
+            let br = left_sel.at(bi)
+            if left[br].key_valid && left[br].key == pk {
+                out.push(RefJoinPair { left_row: br.to_u16(), right_row: pr.to_u16() })
+            }
+        }
+    }
+    move out
+}
+
+priv fn ref_item_before(a: RefTopItem, b: RefTopItem, order: SortOrder) -> bool {
+    if a.val != b.val {
+        return match order {
+            .Asc => a.val < b.val,
+            .Desc => a.val > b.val,
+        }
+    }
+    if a.batch_id != b.batch_id {
+        return a.batch_id < b.batch_id
+    }
+    a.row_id < b.row_id
+}
+
+priv fn ref_sort_topn(items: [RefTopItem], k: u64, order: SortOrder) -> Vec<RefTopItem> {
+    let copy: Vec<RefTopItem> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        copy.push(items[i])
+    }
+    // Simple insertion sort for reference oracle
+    for i in 1u64..copy.len() {
+        let cur = copy[i]
+        let j = i
+        while j > 0u64 && ref_item_before(cur, copy[j - 1u64], order) {
+            copy[j] = copy[j - 1u64]
+            j = j - 1u64
+        }
+        copy[j] = cur
+    }
+    let take = if k < copy.len() { k } else { copy.len() }
+    let res: Vec<RefTopItem> = Vec.with_capacity(take)
+    for i in 0u64..take {
+        res.push(copy[i])
+    }
+    move res
+}
+
+// ---------------------------------------------------------------------------
+// Tests 1-5: Core Data Structures (NullBitmap, Columns, SelectionVector, Batch)
+// ---------------------------------------------------------------------------
+
+test "01. NullBitmap word boundaries, set_flag, counts, and reset" {
+    let bm = NullBitmap.new_all_valid(1024u64)
+    assert bm.words.len() == BITMAP_WORDS
+    assert bm.valid_count() == 1024u64
+    assert bm.null_count() == 0u64
+    assert bm.all_valid()
+
+    bm.set_flag(0u64, .Null)
+    bm.set_flag(63u64, .Null)
+    bm.set_flag(64u64, .Null)
+    bm.set_flag(127u64, .Null)
+    bm.set_flag(128u64, .Null)
+    bm.set_flag(1023u64, .Null)
+    assert bm.null_count() == 6u64
+    assert bm.valid_count() == 1018u64
+    assert !bm.all_valid()
+    assert bm.is_null(0u64)
+    assert bm.is_valid(1u64)
+    assert bm.is_null(63u64)
+    assert bm.is_null(64u64)
+    assert bm.is_valid(65u64)
+    assert bm.is_null(1023u64)
+
+    bm.reset_all_valid(130u64)
+    assert bm.valid_count() == 130u64
+    assert bm.null_count() == 0u64
+    assert !bm.is_valid(130u64)
+
+    bm.reset_all_null(70u64)
+    assert bm.valid_count() == 0u64
+    assert bm.null_count() == 70u64
+    bm.set_flag(69u64, .Valid)
+    assert bm.valid_count() == 1u64
+    assert bm.is_valid(69u64)
+}
+
+test "02. Int64Col and Float64Col capacity, nulls, and in-place reuse" {
+    let ic = Int64Col.new()
+    for i in 0u64..BATCH_CAPACITY {
+        if (i % 4u64) == 0u64 {
+            assert ic.push_null()
+        } else {
+            assert ic.push_value((i.to_i64()) * 10i64 - 500i64)
+        }
+    }
+    assert !ic.push_value(999i64)
+    assert ic.row_len() == 1024u64
+    assert ic.null_count() == 256u64
+    assert ic.get(0u64) is .None
+    if ic.get(1u64) is .Some(v) {
+        assert v == -490i64
+    } else {
+        assert false
+    }
+
+    let fc = Float64Col.new()
+    assert fc.push_value(1.5f64)
+    assert fc.push_null()
+    assert fc.push_value(-3.25f64)
+    assert fc.row_len() == 3u64
+    assert fc.null_count() == 1u64
+    assert fc.get(1u64) is .None
+    if fc.get(2u64) is .Some(v) {
+        assert approx_eq(v, -3.25f64, 1e-12f64)
+    } else {
+        assert false
+    }
+    fc.clear()
+    assert fc.row_len() == 0u64
+}
+
+test "03. TagCol dictionary interning, deduplication, nulls, and clear_rows" {
+    let tc = TagCol.new()
+    let c0 = match tc.push_tag("us-east-1") { .Some(c) => c, .None => { assert false; return } }
+    let c1 = match tc.push_tag("eu-west-1") { .Some(c) => c, .None => { assert false; return } }
+    let c2 = match tc.push_tag("us-east-1") { .Some(c) => c, .None => { assert false; return } }
+    assert tc.push_null()
+    assert c0 == 0u32
+    assert c1 == 1u32
+    assert c2 == 0u32
+    assert tc.dict_len() == 2u64
+    assert tc.row_len() == 4u64
+    assert tc.null_count() == 1u64
+    if tc.get_str(1u64) is .Some(s) {
+        assert str_eq(s, "eu-west-1")
+    } else {
+        assert false
+    }
+    assert tc.get_str(3u64) is .None
+
+    tc.clear_rows()
+    assert tc.row_len() == 0u64
+    assert tc.dict_len() == 2u64
+    assert tc.push_code(1u32)
+    assert !tc.push_code(99u32)
+    if tc.get_str(0u64) is .Some(s) {
+        assert str_eq(s, "eu-west-1")
+    } else {
+        assert false
+    }
+}
+
+test "04. SelectionVector identity, push, bounds, and late materialization" {
+    let sv = SelectionVector.identity(512u64)
+    assert sv.count() == 512u64
+    assert !sv.is_empty()
+    assert sv.at(0u64) == 0u64
+    assert sv.at(511u64) == 511u64
+
+    sv.clear()
+    assert sv.is_empty()
+    for i in 0u64..BATCH_CAPACITY {
+        assert sv.push(i.to_u16())
+    }
+    assert !sv.push(0u16)
+    assert sv.count() == BATCH_CAPACITY
+}
+
+test "05. VectorBatch 1024-row standard schema, reset, and footprint_bytes" {
+    let batch = VectorBatch.new(2u64, 1u64, 1u64)
+    assert batch.capacity == 1024u64
+    let code_a = batch.tag_cols[0u64].intern("alpha")
+    for r in 0u64..32u64 {
+        let _ = batch.i64_cols[0u64].push_value(r.to_i64())
+        let _ = batch.i64_cols[1u64].push_value((r * 2u64).to_i64())
+        let _ = batch.f64_cols[0u64].push_value(r.to_f64() * 0.5f64)
+        let _ = batch.tag_cols[0u64].push_code(code_a)
+    }
+    batch.set_row_count(32u64)
+    assert batch.row_count == 32u64
+    assert batch.sel.count() == 32u64
+    assert vec_footprint_bytes(batch) > 20000u64
+
+    batch.reset()
+    assert batch.row_count == 0u64
+    assert batch.sel.count() == 0u64
+    assert batch.i64_cols[0u64].row_len() == 0u64
+    assert batch.tag_cols[0u64].dict_len() == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Tests 6-15: Columnar Compression Codecs (Rle, Dict, DeltaBitPack)
+// ---------------------------------------------------------------------------
+
+test "06. RleCodec exact roundtrip on empty, single, all-null, mixed, and extremes" {
+    let col = Int64Col.new()
+    let out = Int64Col.new()
+
+    // Empty
+    let b0 = RleCodec.encode_i64(col)
+    let n0 = match RleCodec.decode_i64(b0, mut out) { .Ok(n) => n, .Err(_) => { assert false; return } }
+    assert n0 == 0u64
+    assert_i64_col_eq(col, out)
+
+    // Extreme values + null runs
+    let _ = col.push_value(test_i64_min())
+    let _ = col.push_value(test_i64_min())
+    let _ = col.push_null()
+    let _ = col.push_null()
+    let _ = col.push_null()
+    let _ = col.push_value(0i64)
+    let _ = col.push_value(test_i64_max())
+    let _ = col.push_value(-1i64)
+    let _ = col.push_null()
+    let b1 = RleCodec.encode_i64(col)
+    let n1 = match RleCodec.decode_i64(b1, mut out) { .Ok(n) => n, .Err(_) => { assert false; return } }
+    assert n1 == 9u64
+    assert_i64_col_eq(col, out)
+
+    // All-null batch
+    col.clear()
+    for _ in 0u64..128u64 {
+        let _ = col.push_null()
+    }
+    let b2 = RleCodec.encode_i64(col)
+    assert b2.stats.ratio() > 50.0f64
+    let n2 = match RleCodec.decode_i64(b2, mut out) { .Ok(n) => n, .Err(_) => { assert false; return } }
+    assert n2 == 128u64
+    assert_i64_col_eq(col, out)
+}
+
+test "07. RleCodec proves >= 10x compression ratio on sorted analytical column" {
+    let col = Int64Col.new()
+    // 1024 rows sorted by status code across 8 distinct runs of 128 rows each
+    for g in 0u64..8u64 {
+        let status = (200u64 + g * 100u64).to_i64()
+        for _ in 0u64..128u64 {
+            let _ = col.push_value(status)
+        }
+    }
+    let block = RleCodec.encode_i64(col)
+    assert block.stats.row_count == 1024u64
+    assert block.stats.raw_bytes == 8192u64
+    assert block.stats.ratio() > 100.0f64
+
+    let dec = Int64Col.new()
+    let n = match RleCodec.decode_i64(block, mut dec) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert n == 1024u64
+    assert_i64_col_eq(col, dec)
+}
+
+test "08. RleCodec rejects truncated, bad-magic, and corrupt payloads" {
+    let out = Int64Col.new()
+    let tiny: Vec<u8> = [0x52u8, 0x4cu8]
+    assert match RleCodec.decode_i64_bytes(tiny, mut out) { .Err(.Truncated) => true, _ => false }
+
+    let bad: Vec<u8> = [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8]
+    assert match RleCodec.decode_i64_bytes(bad, mut out) { .Err(.BadMagic) => true, _ => false }
+
+    // Row count 2000 > BATCH_CAPACITY (1024)
+    let over: Vec<u8> = [0x52u8, 0x4cu8, 0x45u8, 0x31u8, 0xd0u8, 0x07u8, 0x00u8]
+    assert match RleCodec.decode_i64_bytes(over, mut out) { .Err(.RowLimitExceeded) => true, _ => false }
+}
+
+test "09. DictCodec Int64Col roundtrip and >= 10x compression on skewed categories" {
+    let col = Int64Col.new()
+    let dec = Int64Col.new()
+    let categories = [100001i64, 200002i64, 300003i64, 400004i64, 500005i64, 600006i64, 700007i64, 800008i64]
+    for r in 0u64..1024u64 {
+        if (r % 32u64) == 15u64 {
+            let _ = col.push_null()
+        } else {
+            // Skewed Zipf-like selection across 8 categories (3-bit packed!)
+            let idx = if (r & 1u64) == 0u64 { 0u64 } else { (r / 2u64) % 8u64 }
+            let _ = col.push_value(categories[idx])
+        }
+    }
+    let block = DictCodec.encode_i64(col)
+    assert block.dict_len == 8u64
+    assert block.bit_width == 3u64
+    assert block.stats.ratio() > 10.0f64
+
+    let n = match DictCodec.decode_i64(block, mut dec) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert n == 1024u64
+    assert_i64_col_eq(col, dec)
+
+    // Single distinct value -> 0-bit codes
+    let single = Int64Col.new()
+    for _ in 0u64..256u64 {
+        let _ = single.push_value(42i64)
+    }
+    let sb = DictCodec.encode_i64(single)
+    assert sb.bit_width == 0u64
+    assert sb.stats.ratio() > 100.0f64
+    let sn = match DictCodec.decode_i64(sb, mut dec) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert sn == 256u64
+    assert_i64_col_eq(single, dec)
+}
+
+test "10. DictCodec TagCol roundtrip and >= 15x compression on realistic strings" {
+    let tc = TagCol.new()
+    let tags = [
+        "svc-telemetry-us-east-1",
+        "svc-telemetry-us-west-2",
+        "svc-telemetry-eu-west-1",
+        "svc-telemetry-ap-east-1",
+        "svc-billing-core-prod",
+        "svc-auth-gateway-prod",
+        "svc-ingest-stream-prod",
+        "svc-analytics-vec-prod",
+    ]
+    for r in 0u64..1024u64 {
+        if (r % 64u64) == 0u64 {
+            let _ = tc.push_null()
+        } else {
+            let _ = tc.push_tag(tags[(r * 3u64) % 8u64])
+        }
+    }
+    let block = DictCodec.encode_tag(tc)
+    assert block.dict_len == 8u64
+    assert block.bit_width == 3u64
+    assert block.stats.ratio() > 20.0f64
+
+    let dec = TagCol.new()
+    let n = match DictCodec.decode_tag(block, mut dec) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert n == 1024u64
+    assert_tag_col_eq(tc, dec)
+}
+
+test "11. DictCodec rejects bad magic, invalid bit width, and out-of-range dict code" {
+    let out_i = Int64Col.new()
+    let out_t = TagCol.new()
+    let bad_bw: Vec<u8> = [0x44u8, 0x43u8, 0x54u8, 0x31u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 32u8]
+    assert match DictCodec.decode_i64_bytes(bad_bw, mut out_i) { .Err(.InvalidBitWidth) => true, _ => false }
+
+    // 1 row, dict_len=1, bw=2, code=3 (out of range for dict_len=1)
+    let bad_code: Vec<u8> = [0x44u8, 0x43u8, 0x54u8, 0x31u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 2u8, 0x00u8, 0x03u8]
+    assert match DictCodec.decode_i64_bytes(bad_code, mut out_i) { .Err(.InvalidDictCode) => true, _ => false }
+
+    let bad_magic: Vec<u8> = [0x44u8, 0x43u8, 0x54u8, 0x31u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    assert match DictCodec.decode_tag_bytes(bad_magic, mut out_t) { .Err(.BadMagic) => true, _ => false }
+}
+
+test "12. DeltaBitPackCodec exact roundtrip on empty, 1-2 rows, nulls, and i64 extremes" {
+    let col = Int64Col.new()
+    let dec = Int64Col.new()
+
+    // Empty
+    let b0 = DeltaBitPackCodec.encode_i64(col)
+    let n0 = match DeltaBitPackCodec.decode_i64(b0, mut dec) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert n0 == 0u64
+    assert_i64_col_eq(col, dec)
+
+    // 1 row
+    let _ = col.push_value(-123456789i64)
+    let b1 = DeltaBitPackCodec.encode_i64(col)
+    let n1 = match DeltaBitPackCodec.decode_i64(b1, mut dec) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert n1 == 1u64
+    assert_i64_col_eq(col, dec)
+
+    // 2 rows
+    let _ = col.push_value(987654321i64)
+    let b2 = DeltaBitPackCodec.encode_i64(col)
+    let n2 = match DeltaBitPackCodec.decode_i64(b2, mut dec) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert n2 == 2u64
+    assert_i64_col_eq(col, dec)
+
+    // Extreme alternating + nulls
+    col.clear()
+    let _ = col.push_null()
+    let _ = col.push_value(test_i64_min())
+    let _ = col.push_value(test_i64_max())
+    let _ = col.push_null()
+    let _ = col.push_value(test_i64_min())
+    let _ = col.push_value(0i64)
+    let _ = col.push_value(-1i64)
+    let _ = col.push_value(test_i64_max())
+    let b3 = DeltaBitPackCodec.encode_i64(col)
+    let n3 = match DeltaBitPackCodec.decode_i64(b3, mut dec) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert n3 == 8u64
+    assert_i64_col_eq(col, dec)
+}
+
+test "13. DeltaBitPackCodec proves >= 100x ratio on periodic monotonic timestamps" {
+    let col = Int64Col.new()
+    let base = 1700000000000i64
+    for r in 0u64..1024u64 {
+        let _ = col.push_value(base + (r.to_i64()) * 1000i64)
+    }
+    let block = DeltaBitPackCodec.encode_i64(col)
+    assert block.stats.raw_bytes == 8192u64
+    assert block.stats.ratio() > 100.0f64
+
+    let dec = Int64Col.new()
+    let n = match DeltaBitPackCodec.decode_i64(block, mut dec) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert n == 1024u64
+    assert_i64_col_eq(col, dec)
+}
+
+test "14. DeltaBitPackCodec proves >= 8x ratio on jittered telemetry timestamps" {
+    let col = Int64Col.new()
+    let ts = 1735000000000i64
+    let seed = 0x123456789abcdef1u64
+    for r in 0u64..1024u64 {
+        seed = lcg_next(seed)
+        let jitter = ((seed % 15u64).to_i64()) - 7i64
+        ts = ts + 1000i64 + jitter
+        let _ = col.push_value(ts)
+    }
+    let block = DeltaBitPackCodec.encode_i64(col)
+    assert block.stats.raw_bytes == 8192u64
+    // Mini-block DoD in [-14, +14] => zigzag <= 28 => 5 bits/val => ~660 bytes => >10x!
+    assert block.stats.ratio() > 10.0f64
+
+    let dec = Int64Col.new()
+    let n = match DeltaBitPackCodec.decode_i64(block, mut dec) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert n == 1024u64
+    assert_i64_col_eq(col, dec)
+}
+
+test "15. DeltaBitPackCodec rejects bad magic, truncated, and invalid bit width" {
+    let dec = Int64Col.new()
+    let bad: Vec<u8> = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x01u8, 0x00u8, 0x00u8]
+    assert match DeltaBitPackCodec.decode_i64_bytes(bad, mut dec) { .Err(.BadMagic) => true, _ => false }
+
+    // 3 rows, valid v0=0, d0=0, bw=65 (invalid)
+    let bad_bw: Vec<u8> = [0x44u8, 0x42u8, 0x50u8, 0x31u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 65u8]
+    assert match DeltaBitPackCodec.decode_i64_bytes(bad_bw, mut dec) { .Err(.InvalidBitWidth) => true, _ => false }
+}
+
+// ---------------------------------------------------------------------------
+// Tests 16-22: Vectorized Filters, Selection AND/OR, & Arithmetic Projection
+// ---------------------------------------------------------------------------
+
+test "16. vec_filter_i64 covers all 6 CmpOps on valid and null-heavy columns" {
+    let col = Int64Col.new()
+    let _ = col.push_value(10i64)
+    let _ = col.push_null()
+    let _ = col.push_value(20i64)
+    let _ = col.push_value(30i64)
+    let _ = col.push_value(20i64)
+    let id = SelectionVector.identity(5u64)
+    let out = SelectionVector.new()
+
+    assert vec_filter_i64(col, .Eq, 20i64, id, mut out) == 2u64
+    assert out.at(0u64) == 2u64
+    assert out.at(1u64) == 4u64
+    assert vec_filter_i64(col, .Ne, 20i64, id, mut out) == 2u64
+    assert vec_filter_i64(col, .Lt, 20i64, id, mut out) == 1u64
+    assert vec_filter_i64(col, .Le, 20i64, id, mut out) == 3u64
+    assert vec_filter_i64(col, .Gt, 20i64, id, mut out) == 1u64
+    assert vec_filter_i64(col, .Ge, 20i64, id, mut out) == 3u64
+
+    // All-valid fast path
+    let dense = Int64Col.new()
+    for i in 0u64..100u64 {
+        let _ = dense.push_value(i.to_i64())
+    }
+    let id2 = SelectionVector.identity(100u64)
+    assert vec_filter_i64(dense, .Ge, 75i64, id2, mut out) == 25u64
+}
+
+test "17. vec_filter_i64_col compares two columns with null handling" {
+    let a = Int64Col.new()
+    let b = Int64Col.new()
+    let _ = a.push_value(5i64);  let _ = b.push_value(3i64) // match
+    let _ = a.push_null();       let _ = b.push_value(3i64) // null
+    let _ = a.push_value(5i64);  let _ = b.push_null()      // null
+    let _ = a.push_value(2i64);  let _ = b.push_value(9i64) // no
+    let _ = a.push_value(10i64); let _ = b.push_value(10i64) // eq
+    let id = SelectionVector.identity(5u64)
+    let out = SelectionVector.new()
+
+    assert vec_filter_i64_col(a, .Gt, b, id, mut out) == 1u64
+    assert out.at(0u64) == 0u64
+    assert vec_filter_i64_col(a, .Ge, b, id, mut out) == 2u64
+    assert out.at(1u64) == 4u64
+}
+
+test "18. vec_filter_f64 handles negative values, nulls, and NaN exclusion" {
+    let fc = Float64Col.new()
+    let nan_val = std.f64.from_bits(0x7ff8000000000001u64)
+    let _ = fc.push_value(-1.5f64)
+    let _ = fc.push_null()
+    let _ = fc.push_value(nan_val)
+    let _ = fc.push_value(0.0f64)
+    let _ = fc.push_value(2.5f64)
+    let id = SelectionVector.identity(5u64)
+    let out = SelectionVector.new()
+
+    assert vec_filter_f64(fc, .Ge, 0.0f64, id, mut out) == 2u64
+    assert out.at(0u64) == 3u64
+    assert out.at(1u64) == 4u64
+    assert vec_filter_f64(fc, .Lt, 0.0f64, id, mut out) == 1u64
+    assert out.at(0u64) == 0u64
+}
+
+test "19. vec_filter_tag_code and vec_filter_nullity_i64" {
+    let tc = TagCol.new()
+    let c_hot = match tc.push_tag("hot") { .Some(c) => c, .None => { assert false; return } }
+    let _ = tc.push_tag("cold")
+    let _ = tc.push_null()
+    let _ = tc.push_code(c_hot)
+    let id = SelectionVector.identity(4u64)
+    let out = SelectionVector.new()
+
+    assert vec_filter_tag_code(tc, .Eq, c_hot, id, mut out) == 2u64
+    assert out.at(0u64) == 0u64
+    assert out.at(1u64) == 3u64
+
+    let ic = Int64Col.new()
+    let _ = ic.push_null()
+    let _ = ic.push_value(7i64)
+    let _ = ic.push_null()
+    let _ = ic.push_value(9i64)
+    assert vec_filter_nullity_i64(ic, .IsNull, id, mut out) == 2u64
+    assert out.at(0u64) == 0u64
+    assert out.at(1u64) == 2u64
+    assert vec_filter_nullity_i64(ic, .IsNotNull, id, mut out) == 2u64
+    assert out.at(0u64) == 1u64
+    assert out.at(1u64) == 3u64
+}
+
+test "20. vec_sel_and and vec_sel_or across multi-word 1024-row selections" {
+    let sb = ScratchBatch.new()
+    // sel_a: multiples of 3 in 0..1024
+    // sel_b: multiples of 5 in 0..1024
+    for r in 0u64..BATCH_CAPACITY {
+        if (r % 3u64) == 0u64 {
+            let _ = sb.sel_a.push(r.to_u16())
+        }
+        if (r % 5u64) == 0u64 {
+            let _ = sb.sel_b.push(r.to_u16())
+        }
+    }
+    let n_and = sb.intersect_ab()
+    // Multiples of 15 in 0..1023: 0, 15, ..., 1020 => 69 items
+    assert n_and == 69u64
+    assert sb.sel_out.at(0u64) == 0u64
+    assert sb.sel_out.at(68u64) == 1020u64
+
+    let n_or = sb.union_ab()
+    // 342 + 205 - 69 = 478 items in canonical ascending order
+    assert n_or == 478u64
+    for i in 1u64..sb.sel_out.len {
+        assert sb.sel_out.at(i - 1u64) < sb.sel_out.at(i)
+    }
+}
+
+test "21. vec_project_arith Int64Col sparse late materialization and div-by-zero safety" {
+    let lhs = Int64Col.new()
+    let rhs = Int64Col.new()
+    let _ = lhs.push_value(100i64);         let _ = rhs.push_value(4i64)  // row 0: selected
+    let _ = lhs.push_value(999i64);         let _ = rhs.push_value(1i64)  // row 1: UNSELECTED
+    let _ = lhs.push_value(50i64);          let _ = rhs.push_value(0i64)  // row 2: div by 0 -> NULL
+    let _ = lhs.push_value(test_i64_min()); let _ = rhs.push_value(-1i64) // row 3: MIN/-1 -> NULL
+    let _ = lhs.push_null();                let _ = rhs.push_value(5i64)  // row 4: NULL prop
+    let _ = lhs.push_value(-42i64);         let _ = rhs.push_value(7i64)  // row 5: selected
+
+    let sel = SelectionVector.new()
+    let _ = sel.push(0u16)
+    let _ = sel.push(2u16)
+    let _ = sel.push(3u16)
+    let _ = sel.push(4u16)
+    let _ = sel.push(5u16)
+
+    let out = Int64Col.new()
+    let computed = vec_project_arith(lhs, rhs, .Div, sel, mut out)
+    assert computed == 2u64
+    assert out.get(0u64) is .Some(25i64)
+    assert out.get(1u64) is .None
+    assert out.get(2u64) is .None
+    assert out.get(3u64) is .None
+    assert out.get(4u64) is .None
+    assert out.get(5u64) is .Some(-6i64)
+
+    let mul_c = vec_project_arith(lhs, rhs, .Mul, sel, mut out)
+    assert mul_c == 4u64
+    assert out.get(0u64) is .Some(400i64)
+    assert out.get(2u64) is .Some(0i64)
+    assert out.get(5u64) is .Some(-294i64)
+}
+
+test "22. vec_project_arith_scalar and vec_project_arith_f64" {
+    let ic = Int64Col.new()
+    let _ = ic.push_value(10i64)
+    let _ = ic.push_null()
+    let _ = ic.push_value(25i64)
+    let sel = SelectionVector.identity(3u64)
+    let out_i = Int64Col.new()
+
+    assert vec_project_arith_scalar(ic, 5i64, .Add, sel, mut out_i) == 2u64
+    assert out_i.get(0u64) is .Some(15i64)
+    assert out_i.get(1u64) is .None
+    assert out_i.get(2u64) is .Some(30i64)
+    assert vec_project_arith_scalar(ic, 0i64, .Div, sel, mut out_i) == 0u64
+
+    let fa = Float64Col.new()
+    let fb = Float64Col.new()
+    let _ = fa.push_value(9.0f64); let _ = fb.push_value(2.0f64)
+    let _ = fa.push_value(5.0f64); let _ = fb.push_value(0.0f64)
+    let _ = fa.push_value(3.5f64); let _ = fb.push_value(1.5f64)
+    let out_f = Float64Col.new()
+    assert vec_project_arith_f64(fa, fb, .Div, sel, mut out_f) == 2u64
+    if out_f.get(0u64) is .Some(v) { assert approx_eq(v, 4.5f64, 1e-12f64) } else { assert false }
+    assert out_f.get(1u64) is .None
+}
+
+// ---------------------------------------------------------------------------
+// Tests 23-29: Hash Agg, Radix Hash Join, & Top-N
+// ---------------------------------------------------------------------------
+
+test "23. vec_hash_agg COUNT/SUM/MIN/MAX with NULL key and all-NULL value group" {
+    let keys = Int64Col.new()
+    let vals = Int64Col.new()
+    // Group 10: values 5, -3, NULL, 12 => row_count=4, val_count=3, sum=14, min=-3, max=12
+    let _ = keys.push_value(10i64); let _ = vals.push_value(5i64)
+    let _ = keys.push_value(10i64); let _ = vals.push_value(-3i64)
+    let _ = keys.push_value(10i64); let _ = vals.push_null()
+    let _ = keys.push_value(10i64); let _ = vals.push_value(12i64)
+    // Group 20: all NULL values => row_count=2, val_count=0, has_val=false
+    let _ = keys.push_value(20i64); let _ = vals.push_null()
+    let _ = keys.push_value(20i64); let _ = vals.push_null()
+    // Group NULL: values 7, 8 => row_count=2, val_count=2, sum=15
+    let _ = keys.push_null();       let _ = vals.push_value(7i64)
+    let _ = keys.push_null();       let _ = vals.push_value(8i64)
+
+    let tbl = HashAggTable.new(64u64)
+    let sel = SelectionVector.identity(8u64)
+    assert vec_hash_agg(keys, vals, sel, mut tbl) == 3u64
+
+    let g10 = match tbl.find_group(10i64) { .Some(g) => g, .None => { assert false; return } }
+    assert g10.row_count == 4u64
+    assert g10.val_count == 3u64
+    assert g10.sum_i64 == 14i64
+    assert g10.min_i64 == -3i64
+    assert g10.max_i64 == 12i64
+    assert g10.has_val
+
+    let g20 = match tbl.find_group(20i64) { .Some(g) => g, .None => { assert false; return } }
+    assert g20.row_count == 2u64
+    assert g20.val_count == 0u64
+    assert !g20.has_val
+
+    let gn = match tbl.find_null_group() { .Some(g) => g, .None => { assert false; return } }
+    assert gn.key_is_null
+    assert gn.row_count == 2u64
+    assert gn.val_count == 2u64
+    assert gn.sum_i64 == 15i64
+    assert gn.min_i64 == 7i64
+    assert gn.max_i64 == 8i64
+}
+
+test "24. vec_hash_agg_f64 and vec_hash_agg_tag" {
+    let keys = Int64Col.new()
+    let fvals = Float64Col.new()
+    let _ = keys.push_value(1i64); let _ = fvals.push_value(1.5f64)
+    let _ = keys.push_value(1i64); let _ = fvals.push_value(2.5f64)
+    let _ = keys.push_value(2i64); let _ = fvals.push_value(-4.0f64)
+    let sel = SelectionVector.identity(3u64)
+    let tbl = HashAggTable.new(32u64)
+    assert vec_hash_agg_f64(keys, fvals, sel, mut tbl) == 2u64
+    let g1 = match tbl.find_group(1i64) { .Some(g) => g, .None => { assert false; return } }
+    assert approx_eq(g1.sum_f64, 4.0f64, 1e-12f64)
+    assert approx_eq(g1.min_f64, 1.5f64, 1e-12f64)
+    assert approx_eq(g1.max_f64, 2.5f64, 1e-12f64)
+
+    let tkeys = TagCol.new()
+    let ivals = Int64Col.new()
+    let c_a = match tkeys.push_tag("east") { .Some(c) => c, .None => { assert false; return } }
+    let c_b = match tkeys.push_tag("west") { .Some(c) => c, .None => { assert false; return } }
+    let _ = tkeys.push_code(c_a)
+    let _ = ivals.push_value(10i64)
+    let _ = ivals.push_value(20i64)
+    let _ = ivals.push_value(30i64)
+    tbl.reset()
+    assert vec_hash_agg_tag(tkeys, ivals, sel, mut tbl) == 2u64
+    let ga = match tbl.find_group(c_a.to_i64()) { .Some(g) => g, .None => { assert false; return } }
+    assert ga.sum_i64 == 40i64
+    let gb = match tbl.find_group(c_b.to_i64()) { .Some(g) => g, .None => { assert false; return } }
+    assert gb.sum_i64 == 20i64
+}
+
+test "25. vec_hash_agg multi-batch streaming accumulation across 4096 rows" {
+    let tbl = HashAggTable.new(256u64)
+    let keys = Int64Col.new()
+    let vals = Int64Col.new()
+    let sel = SelectionVector.identity(BATCH_CAPACITY)
+    for b in 0u64..4u64 {
+        keys.clear()
+        vals.clear()
+        for r in 0u64..BATCH_CAPACITY {
+            let gid = (r % 16u64).to_i64()
+            let _ = keys.push_value(gid)
+            let _ = vals.push_value((b + 1u64).to_i64())
+        }
+        let _ = vec_hash_agg(keys, vals, sel, mut tbl)
+    }
+    assert tbl.num_groups == 16u64
+    // Each group appears 64 times per batch: sum = 64 * (1 + 2 + 3 + 4) = 640
+    for g in 0u64..16u64 {
+        let grp = match tbl.find_group(g.to_i64()) { .Some(x) => x, .None => { assert false; return } }
+        assert grp.row_count == 256u64
+        assert grp.sum_i64 == 640i64
+        assert grp.min_i64 == 1i64
+        assert grp.max_i64 == 4i64
+    }
+}
+
+test "26. vec_radix_hash_join handles duplicates, FIFO order, all 16 partitions, and NULLs" {
+    let left = Int64Col.new()
+    let right = Int64Col.new()
+    // Build: key 10 at rows 0, 2; NULL at row 1; keys 100..163 at rows 3..66
+    let _ = left.push_value(10i64)
+    let _ = left.push_null()
+    let _ = left.push_value(10i64)
+    for i in 0u64..64u64 {
+        let _ = left.push_value((100u64 + i).to_i64())
+    }
+    // Probe: NULL, 10, 10, 105, 9999 (miss)
+    let _ = right.push_null()
+    let _ = right.push_value(10i64)
+    let _ = right.push_value(10i64)
+    let _ = right.push_value(105i64)
+    let _ = right.push_value(9999i64)
+
+    let lsel = SelectionVector.identity(left.len)
+    let rsel = SelectionVector.identity(right.len)
+    let tbl = RadixHashJoinTable.new(256u64)
+    let pairs = JoinPairs.new(256u64)
+
+    let matched = vec_radix_hash_join(left, lsel, right, rsel, mut tbl, mut pairs)
+    // 2 matches for probe row 1 + 2 matches for probe row 2 + 1 match for probe row 3 = 5
+    assert matched == 5u64
+    assert pairs.left_rows[0u64] == 0u16 && pairs.right_rows[0u64] == 1u16
+    assert pairs.left_rows[1u64] == 2u16 && pairs.right_rows[1u64] == 1u16
+    assert pairs.left_rows[2u64] == 0u16 && pairs.right_rows[2u64] == 2u16
+    assert pairs.left_rows[3u64] == 2u16 && pairs.right_rows[3u64] == 2u16
+    assert pairs.left_rows[4u64] == 8u16 && pairs.right_rows[4u64] == 3u16
+    // Verify radix distribution populated multiple partitions
+    let non_empty_parts = 0u64
+    for p in 0u64..16u64 {
+        if tbl.part_counts[p] > 0u32 {
+            non_empty_parts = non_empty_parts + 1u64
+        }
+    }
+    assert non_empty_parts >= 12u64
+}
+
+test "27. vec_radix_hash_join filtered selections, empty sides, and overflow guard" {
+    let left = Int64Col.new()
+    let right = Int64Col.new()
+    for i in 0u64..10u64 {
+        let _ = left.push_value(7i64)
+        let _ = right.push_value(7i64)
+    }
+    let lsel = SelectionVector.new()
+    let rsel = SelectionVector.new()
+    let tbl = RadixHashJoinTable.new(64u64)
+    let pairs = JoinPairs.new(8u64)
+
+    // Empty selections -> 0 matches
+    assert vec_radix_hash_join(left, lsel, right, rsel, mut tbl, mut pairs) == 0u64
+
+    // 4x4 = 16 matches into capacity-8 JoinPairs -> gracefully caps at 8 and sets overflowed
+    for i in 0u64..4u64 {
+        let _ = lsel.push(i.to_u16())
+        let _ = rsel.push((i + 2u64).to_u16())
+    }
+    let n = vec_radix_hash_join(left, lsel, right, rsel, mut tbl, mut pairs)
+    assert n == 8u64
+    assert pairs.overflowed == 1u8
+}
+
+test "28. vec_topn Asc and Desc with NULL skipping and deterministic tie breaking" {
+    let col = Int64Col.new()
+    let _ = col.push_value(30i64) // r0
+    let _ = col.push_null()       // r1
+    let _ = col.push_value(50i64) // r2
+    let _ = col.push_value(50i64) // r3 (tie with r2 -> r2 comes first)
+    let _ = col.push_value(10i64) // r4
+    let _ = col.push_value(40i64) // r5
+    let sel = SelectionVector.identity(6u64)
+
+    let h_desc = TopNHeap.new(3u64)
+    let _ = vec_topn(col, sel, 0u32, .Desc, mut h_desc)
+    vec_topn_finalize(mut h_desc, .Desc)
+    assert h_desc.len == 3u64
+    assert h_desc.entry_at(0u64).key_i64 == 50i64 && h_desc.entry_at(0u64).row_id == 2u16
+    assert h_desc.entry_at(1u64).key_i64 == 50i64 && h_desc.entry_at(1u64).row_id == 3u16
+    assert h_desc.entry_at(2u64).key_i64 == 40i64 && h_desc.entry_at(2u64).row_id == 5u16
+
+    let h_asc = TopNHeap.new(3u64)
+    let _ = vec_topn(col, sel, 0u32, .Asc, mut h_asc)
+    vec_topn_finalize(mut h_asc, .Asc)
+    assert h_asc.len == 3u64
+    assert h_asc.entry_at(0u64).key_i64 == 10i64
+    assert h_asc.entry_at(1u64).key_i64 == 30i64
+    assert h_asc.entry_at(2u64).key_i64 == 40i64
+}
+
+test "29. vec_topn_f64 multi-batch streaming skips NULLs and NaNs" {
+    let heap = TopNHeap.new(4u64)
+    let col = Float64Col.new()
+    let nan_val = std.f64.from_bits(0x7ff8000000000001u64)
+    for b in 0u64..5u64 {
+        col.clear()
+        for r in 0u64..100u64 {
+            if r == 10u64 {
+                let _ = col.push_null()
+            } else if r == 20u64 {
+                let _ = col.push_value(nan_val)
+            } else {
+                let _ = col.push_value((b * 100u64 + r).to_f64() * 0.25f64)
+            }
+        }
+        let sel = SelectionVector.identity(100u64)
+        let _ = vec_topn_f64(col, sel, b.to_u32(), .Desc, mut heap)
+    }
+    vec_topn_finalize_f64(mut heap, .Desc)
+    assert heap.len == 4u64
+    assert approx_eq(heap.entry_at(0u64).key_f64, 499.0f64 * 0.25f64, 1e-12f64)
+    assert approx_eq(heap.entry_at(1u64).key_f64, 498.0f64 * 0.25f64, 1e-12f64)
+    assert approx_eq(heap.entry_at(2u64).key_f64, 497.0f64 * 0.25f64, 1e-12f64)
+    assert approx_eq(heap.entry_at(3u64).key_f64, 496.0f64 * 0.25f64, 1e-12f64)
+}
+
+// ---------------------------------------------------------------------------
+// Tests 30-32: Zero Steady-State Heap Allocations Proofs (std.perf.heap_allocs)
+// ---------------------------------------------------------------------------
+
+test "30. ZERO steady-state heap allocations: filter -> AND/OR -> project -> hash_agg" {
+    let ws = ExecWorkspace.standard()
+    let batch = VectorBatch.new(3u64, 0u64, 0u64)
+
+    // Warm-up one query to ensure everything is initialized
+    ws.reset_query()
+    batch.reset()
+    for r in 0u64..BATCH_CAPACITY {
+        let _ = batch.i64_cols[0u64].push_value((r % 32u64).to_i64())
+        let _ = batch.i64_cols[1u64].push_value((r.to_i64()) * 3i64)
+        let _ = batch.i64_cols[2u64].push_value((r % 17u64).to_i64() + 1i64)
+    }
+    batch.set_row_count(BATCH_CAPACITY)
+
+    let allocs_before = std.perf.heap_allocs()
+    for iter in 0u64..16u64 {
+        ws.reset_query()
+        batch.reset()
+        for r in 0u64..BATCH_CAPACITY {
+            let k = ((r + iter) % 32u64).to_i64()
+            let _ = batch.i64_cols[0u64].push_value(k)
+            if (r % 11u64) == 0u64 {
+                let _ = batch.i64_cols[1u64].push_null()
+            } else {
+                let _ = batch.i64_cols[1u64].push_value((r + iter).to_i64() * 5i64)
+            }
+            let _ = batch.i64_cols[2u64].push_value((r % 9u64).to_i64() + 1i64)
+        }
+        batch.set_row_count(BATCH_CAPACITY)
+
+        // Filter 1: col1 > 500 -> sel_a
+        let _ = vec_filter_i64(batch.i64_cols[1u64], .Gt, 500i64, batch.sel, mut ws.arena.scratch.sel_a)
+        // Filter 2: col2 <= 6 -> sel_b
+        let _ = vec_filter_i64(batch.i64_cols[2u64], .Le, 6i64, batch.sel, mut ws.arena.scratch.sel_b)
+        // Compound AND -> sel_out
+        let _ = ws.arena.scratch.intersect_ab()
+        // Project: col1 * col2 -> i64_a
+        let _ = vec_project_arith(
+            batch.i64_cols[1u64],
+            batch.i64_cols[2u64],
+            .Mul,
+            ws.arena.scratch.sel_out,
+            mut ws.arena.scratch.i64_a,
+        )
+        // Hash Agg: GROUP BY col0, SUM/MIN/MAX/COUNT(i64_a)
+        let ng = vec_hash_agg(
+            batch.i64_cols[0u64],
+            ws.arena.scratch.i64_a,
+            ws.arena.scratch.sel_out,
+            mut ws.agg,
+        )
+        ws.batches_processed = ws.batches_processed + 1u64
+        ws.rows_processed = ws.rows_processed + batch.row_count
+        assert ng == 32u64
+    }
+    let allocs_after = std.perf.heap_allocs()
+    assert allocs_after == allocs_before
+}
+
+test "31. ZERO steady-state heap allocations: filter -> radix_hash_join -> topn" {
+    let ws = ExecWorkspace.standard()
+    let left_batch = VectorBatch.new(2u64, 0u64, 0u64)
+    let right_batch = VectorBatch.new(2u64, 0u64, 0u64)
+
+    let allocs_before = std.perf.heap_allocs()
+    for iter in 0u64..16u64 {
+        ws.reset_query()
+        left_batch.reset()
+        right_batch.reset()
+        for r in 0u64..512u64 {
+            let _ = left_batch.i64_cols[0u64].push_value((r % 128u64).to_i64())
+            let _ = left_batch.i64_cols[1u64].push_value((r + iter).to_i64() * 7i64)
+            let _ = right_batch.i64_cols[0u64].push_value(((r * 3u64 + iter) % 256u64).to_i64())
+            let _ = right_batch.i64_cols[1u64].push_value((r.to_i64()) * 11i64)
+        }
+        left_batch.set_row_count(512u64)
+        right_batch.set_row_count(512u64)
+
+        let _ = vec_filter_i64(left_batch.i64_cols[1u64], .Ge, 100i64, left_batch.sel, mut ws.arena.scratch.sel_a)
+        let _ = vec_filter_i64(right_batch.i64_cols[1u64], .Gt, 200i64, right_batch.sel, mut ws.arena.scratch.sel_b)
+        let pairs = vec_radix_hash_join(
+            left_batch.i64_cols[0u64],
+            ws.arena.scratch.sel_a,
+            right_batch.i64_cols[0u64],
+            ws.arena.scratch.sel_b,
+            mut ws.join_table,
+            mut ws.join_pairs,
+        )
+        assert pairs > 0u64
+        let topk = vec_topn(right_batch.i64_cols[1u64], ws.arena.scratch.sel_b, iter.to_u32(), .Desc, mut ws.topn)
+        vec_topn_finalize(mut ws.topn, .Desc)
+        assert topk == 64u64
+    }
+    let allocs_after = std.perf.heap_allocs()
+    assert allocs_after == allocs_before
+}
+
+test "32. ZERO steady-state heap allocations: RleCodec encode_into and decode_bytes" {
+    let ws = ExecWorkspace.standard()
+    let src = Int64Col.new()
+    let dst = Int64Col.new()
+    for r in 0u64..BATCH_CAPACITY {
+        let _ = src.push_value((r / 64u64).to_i64() * 100i64)
+    }
+
+    let allocs_before = std.perf.heap_allocs()
+    for _ in 0u64..16u64 {
+        let stats = RleCodec.encode_i64_into(src, mut ws.arena.byte_scratch)
+        assert stats.ratio() > 100.0f64
+        let n = match RleCodec.decode_i64_bytes(ws.arena.byte_scratch, mut dst) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert n == BATCH_CAPACITY
+    }
+    let allocs_after = std.perf.heap_allocs()
+    assert allocs_after == allocs_before
+}
+
+// ---------------------------------------------------------------------------
+// Tests 33-37: Differential Correctness vs Row-Oriented Reference Evaluator
+// ---------------------------------------------------------------------------
+
+priv fn assert_agg_matches_ref(tbl: HashAggTable, expected: [RefAgg]) {
+    assert tbl.num_groups == expected.len()
+    for i in 0u64..expected.len() {
+        let e = expected[i]
+        let actual = if e.key_is_null {
+            match tbl.find_null_group() { .Some(g) => g, .None => { assert false; return } }
+        } else {
+            match tbl.find_group(e.key) { .Some(g) => g, .None => { assert false; return } }
+        }
+        assert actual.key_is_null == e.key_is_null
+        assert actual.row_count == e.row_count
+        assert actual.val_count == e.val_count
+        assert actual.has_val == e.has_val
+        if e.has_val {
+            assert actual.sum_i64 == e.sum_i64
+            assert actual.min_i64 == e.min_i64
+            assert actual.max_i64 == e.max_i64
+        }
+    }
+}
+
+test "33. Differential parity: null-heavy compound AND/OR filter + Div project + hash_agg" {
+    let rows: Vec<RefRow> = Vec.with_capacity(BATCH_CAPACITY)
+    let batch = VectorBatch.new(3u64, 0u64, 0u64)
+    let seed = 0xfeedfacecafebeefu64
+    for r in 0u64..BATCH_CAPACITY {
+        seed = lcg_next(seed)
+        let k_valid = (r % 7u64) != 0u64
+        let k = ((seed % 19u64).to_i64()) - 9i64
+        seed = lcg_next(seed)
+        let a_valid = (r % 3u64) != 0u64
+        let a = ((seed % 200u64).to_i64()) - 50i64
+        seed = lcg_next(seed)
+        let b_valid = (r % 5u64) != 0u64
+        let b = ((seed % 11u64).to_i64()) - 3i64 // includes 0 for div-by-zero!
+
+        rows.push(RefRow {
+            key_valid: k_valid, key: k,
+            a_valid: a_valid, a: a,
+            b_valid: b_valid, b: b,
+            f_valid: false, f: 0.0f64,
+        })
+        if k_valid { let _ = batch.i64_cols[0u64].push_value(k) } else { let _ = batch.i64_cols[0u64].push_null() }
+        if a_valid { let _ = batch.i64_cols[1u64].push_value(a) } else { let _ = batch.i64_cols[1u64].push_null() }
+        if b_valid { let _ = batch.i64_cols[2u64].push_value(b) } else { let _ = batch.i64_cols[2u64].push_null() }
+    }
+    batch.set_row_count(BATCH_CAPACITY)
+
+    let ws = ExecWorkspace.standard()
+    // (a > 10 AND b <= 5) OR (key == -2)
+    let _ = vec_filter_i64(batch.i64_cols[1u64], .Gt, 10i64, batch.sel, mut ws.arena.scratch.sel_a)
+    let _ = vec_filter_i64(batch.i64_cols[2u64], .Le, 5i64, batch.sel, mut ws.arena.scratch.sel_b)
+    let _ = ws.arena.scratch.intersect_ab()
+    let _ = vec_filter_i64(batch.i64_cols[0u64], .Eq, -2i64, batch.sel, mut ws.arena.aux_sel)
+    let _ = vec_sel_or(ws.arena.scratch.sel_out, ws.arena.aux_sel, mut ws.arena.scratch.mark_words, mut ws.arena.scratch.sel_a)
+    let _ = vec_project_arith(batch.i64_cols[1u64], batch.i64_cols[2u64], .Div, ws.arena.scratch.sel_a, mut ws.arena.scratch.i64_a)
+    let _ = vec_hash_agg(batch.i64_cols[0u64], ws.arena.scratch.i64_a, ws.arena.scratch.sel_a, mut ws.agg)
+
+    let expected = ref_eval_filter_project_agg(rows, 10i64, 5i64, -2i64, .Div)
+    assert_agg_matches_ref(ws.agg, expected)
+}
+
+test "34. Differential parity: skewed multi-batch (3500 rows) pipeline vs row reference" {
+    let all_rows: Vec<RefRow> = Vec.with_capacity(3500u64)
+    let ws = ExecWorkspace.standard()
+    let batch = VectorBatch.new(3u64, 0u64, 0u64)
+    let seed = 0xabcdef1234567891u64
+
+    let batch_sizes = [1024u64, 1024u64, 1024u64, 428u64]
+    for bi in 0u64..4u64 {
+        batch.reset()
+        ws.reset_batch()
+        let n = batch_sizes[bi]
+        for r in 0u64..n {
+            seed = lcg_next(seed)
+            // Skewed keys: 60% hit keys 0..2, 40% spread across 3..49
+            let k_valid = (seed % 20u64) != 0u64
+            let k = if (seed % 10u64) < 6u64 {
+                (seed % 3u64).to_i64()
+            } else {
+                (3u64 + (seed % 47u64)).to_i64()
+            }
+            seed = lcg_next(seed)
+            let a_valid = (seed % 8u64) != 0u64
+            let a = ((seed % 500u64).to_i64()) - 100i64
+            seed = lcg_next(seed)
+            let b_valid = (seed % 9u64) != 0u64
+            let b = ((seed % 40u64).to_i64()) - 15i64
+
+            all_rows.push(RefRow {
+                key_valid: k_valid, key: k,
+                a_valid: a_valid, a: a,
+                b_valid: b_valid, b: b,
+                f_valid: false, f: 0.0f64,
+            })
+            if k_valid { let _ = batch.i64_cols[0u64].push_value(k) } else { let _ = batch.i64_cols[0u64].push_null() }
+            if a_valid { let _ = batch.i64_cols[1u64].push_value(a) } else { let _ = batch.i64_cols[1u64].push_null() }
+            if b_valid { let _ = batch.i64_cols[2u64].push_value(b) } else { let _ = batch.i64_cols[2u64].push_null() }
+        }
+        batch.set_row_count(n)
+
+        let _ = vec_filter_i64(batch.i64_cols[1u64], .Gt, 0i64, batch.sel, mut ws.arena.scratch.sel_a)
+        let _ = vec_filter_i64(batch.i64_cols[2u64], .Le, 10i64, batch.sel, mut ws.arena.scratch.sel_b)
+        let _ = ws.arena.scratch.intersect_ab()
+        let _ = vec_filter_i64(batch.i64_cols[0u64], .Eq, 1i64, batch.sel, mut ws.arena.aux_sel)
+        let _ = vec_sel_or(ws.arena.scratch.sel_out, ws.arena.aux_sel, mut ws.arena.scratch.mark_words, mut ws.arena.scratch.sel_a)
+        let _ = vec_project_arith(batch.i64_cols[1u64], batch.i64_cols[2u64], .Mul, ws.arena.scratch.sel_a, mut ws.arena.scratch.i64_a)
+        let _ = vec_hash_agg(batch.i64_cols[0u64], ws.arena.scratch.i64_a, ws.arena.scratch.sel_a, mut ws.agg)
+    }
+
+    let expected = ref_eval_filter_project_agg(all_rows, 0i64, 10i64, 1i64, .Mul)
+    assert_agg_matches_ref(ws.agg, expected)
+}
+
+test "35. Differential parity: empty, all-null, and single-row edge batches" {
+    let ws = ExecWorkspace.standard()
+
+    // Empty batch
+    let empty_rows: Vec<RefRow> = []
+    let empty_batch = VectorBatch.new(3u64, 0u64, 0u64)
+    empty_batch.set_row_count(0u64)
+    let _ = vec_filter_i64(empty_batch.i64_cols[1u64], .Gt, 0i64, empty_batch.sel, mut ws.arena.scratch.sel_a)
+    let _ = vec_hash_agg(empty_batch.i64_cols[0u64], empty_batch.i64_cols[1u64], ws.arena.scratch.sel_a, mut ws.agg)
+    assert_agg_matches_ref(ws.agg, ref_eval_filter_project_agg(empty_rows, 0i64, 0i64, 0i64, .Add))
+
+    // All-null batch (256 rows)
+    ws.reset_query()
+    let null_rows: Vec<RefRow> = []
+    let null_batch = VectorBatch.new(3u64, 0u64, 0u64)
+    for _ in 0u64..256u64 {
+        null_rows.push(RefRow {
+            key_valid: false, key: 0i64,
+            a_valid: false, a: 0i64,
+            b_valid: false, b: 0i64,
+            f_valid: false, f: 0.0f64,
+        })
+        let _ = null_batch.i64_cols[0u64].push_null()
+        let _ = null_batch.i64_cols[1u64].push_null()
+        let _ = null_batch.i64_cols[2u64].push_null()
+    }
+    null_batch.set_row_count(256u64)
+    let _ = vec_filter_i64(null_batch.i64_cols[1u64], .Gt, -1000i64, null_batch.sel, mut ws.arena.scratch.sel_a)
+    assert ws.arena.scratch.sel_a.count() == 0u64
+    let _ = vec_hash_agg(null_batch.i64_cols[0u64], null_batch.i64_cols[1u64], ws.arena.scratch.sel_a, mut ws.agg)
+    assert_agg_matches_ref(ws.agg, ref_eval_filter_project_agg(null_rows, -1000i64, 1000i64, 0i64, .Add))
+}
+
+test "36. Differential parity: vec_radix_hash_join vs nested-loop row reference" {
+    let left_rows: Vec<RefRow> = []
+    let right_rows: Vec<RefRow> = []
+    let left_keys = Int64Col.new()
+    let left_filt = Int64Col.new()
+    let right_keys = Int64Col.new()
+    let right_filt = Int64Col.new()
+
+    let seed = 0x55aa55aa11223344u64
+    for r in 0u64..200u64 {
+        seed = lcg_next(seed)
+        let kv = (r % 6u64) != 0u64
+        let k = (seed % 37u64).to_i64()
+        let fv = (seed % 100u64).to_i64()
+        left_rows.push(RefRow { key_valid: kv, key: k, a_valid: true, a: fv, b_valid: false, b: 0i64, f_valid: false, f: 0.0f64 })
+        if kv { let _ = left_keys.push_value(k) } else { let _ = left_keys.push_null() }
+        let _ = left_filt.push_value(fv)
+    }
+    for r in 0u64..180u64 {
+        seed = lcg_next(seed)
+        let kv = (r % 5u64) != 0u64
+        let k = (seed % 41u64).to_i64()
+        let fv = (seed % 100u64).to_i64()
+        right_rows.push(RefRow { key_valid: kv, key: k, a_valid: true, a: fv, b_valid: false, b: 0i64, f_valid: false, f: 0.0f64 })
+        if kv { let _ = right_keys.push_value(k) } else { let _ = right_keys.push_null() }
+        let _ = right_filt.push_value(fv)
+    }
+
+    let ws = ExecWorkspace.standard()
+    let lid = SelectionVector.identity(200u64)
+    let rid = SelectionVector.identity(180u64)
+    let _ = vec_filter_i64(left_filt, .Ge, 25i64, lid, mut ws.arena.scratch.sel_a)
+    let _ = vec_filter_i64(right_filt, .Lt, 80i64, rid, mut ws.arena.scratch.sel_b)
+
+    let n_vec = vec_radix_hash_join(
+        left_keys,
+        ws.arena.scratch.sel_a,
+        right_keys,
+        ws.arena.scratch.sel_b,
+        mut ws.join_table,
+        mut ws.join_pairs,
+    )
+    let expected = ref_nested_loop_join(left_rows, ws.arena.scratch.sel_a, right_rows, ws.arena.scratch.sel_b)
+    assert n_vec == expected.len()
+    for i in 0u64..expected.len() {
+        assert ws.join_pairs.left_rows[i] == expected[i].left_row
+        assert ws.join_pairs.right_rows[i] == expected[i].right_row
+    }
+}
+
+test "37. Differential parity: multi-batch vec_topn Asc and Desc vs reference sort" {
+    let ref_items: Vec<RefTopItem> = []
+    let h_desc = TopNHeap.new(25u64)
+    let h_asc = TopNHeap.new(25u64)
+    let col = Int64Col.new()
+    let seed = 0x9988776655443322u64
+
+    for b in 0u64..3u64 {
+        col.clear()
+        let rows = if b == 2u64 { 352u64 } else { BATCH_CAPACITY }
+        for r in 0u64..rows {
+            seed = lcg_next(seed)
+            if (r % 9u64) == 0u64 {
+                let _ = col.push_null()
+            } else {
+                // Bounded range [-40, +40] creates many ties to verify tie-breaking parity
+                let v = ((seed % 81u64).to_i64()) - 40i64
+                let _ = col.push_value(v)
+                ref_items.push(RefTopItem { val: v, batch_id: b.to_u32(), row_id: r.to_u16() })
+            }
+        }
+        let sel = SelectionVector.identity(rows)
+        let _ = vec_topn(col, sel, b.to_u32(), .Desc, mut h_desc)
+        let _ = vec_topn(col, sel, b.to_u32(), .Asc, mut h_asc)
+    }
+
+    vec_topn_finalize(mut h_desc, .Desc)
+    vec_topn_finalize(mut h_asc, .Asc)
+    let exp_desc = ref_sort_topn(ref_items, 25u64, .Desc)
+    let exp_asc = ref_sort_topn(ref_items, 25u64, .Asc)
+
+    assert h_desc.len == exp_desc.len()
+    assert h_asc.len == exp_asc.len()
+    for i in 0u64..25u64 {
+        let ed = exp_desc[i]
+        let ad = h_desc.entry_at(i)
+        assert ad.key_i64 == ed.val && ad.batch_id == ed.batch_id && ad.row_id == ed.row_id
+
+        let ea = exp_asc[i]
+        let aa = h_asc.entry_at(i)
+        assert aa.key_i64 == ea.val && aa.batch_id == ea.batch_id && aa.row_id == ea.row_id
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 38: Deterministic vec_state_hash / vec_snapshot_json & Workspace Telemetry
+// ---------------------------------------------------------------------------
+
+test "38. Deterministic vec_state_hash, vec_snapshot_json, and workspace snapshot" {
+    let b1 = VectorBatch.new(1u64, 1u64, 1u64)
+    let b2 = VectorBatch.new(1u64, 1u64, 1u64)
+    for r in 0u64..16u64 {
+        let _ = b1.i64_cols[0u64].push_value((r * 7u64).to_i64())
+        let _ = b2.i64_cols[0u64].push_value((r * 7u64).to_i64())
+        let _ = b1.f64_cols[0u64].push_value(r.to_f64() * 1.25f64)
+        let _ = b2.f64_cols[0u64].push_value(r.to_f64() * 1.25f64)
+        let _ = b1.tag_cols[0u64].push_tag("node-a")
+        let _ = b2.tag_cols[0u64].push_tag("node-a")
+    }
+    b1.set_row_count(16u64)
+    b2.set_row_count(16u64)
+
+    let a0 = std.perf.heap_allocs()
+    let h1 = vec_state_hash(b1)
+    let h2 = vec_state_hash(b2)
+    let a1 = std.perf.heap_allocs()
+    assert a1 == a0
+    assert h1 == h2
+
+    let j1 = vec_snapshot_json(b1)
+    let j2 = vec_snapshot_json(b2)
+    assert str_eq(j1, j2)
+    assert str_contains(j1, "\"capacity\":1024")
+    assert str_contains(j1, "\"row_count\":16")
+    assert str_contains(j1, "\"state_hash\":")
+    assert str_contains(j1, "\"fnv1a64\":")
+
+    // Single value mutation changes hash and JSON
+    b2.i64_cols[0u64].set_value(5u64, 999999i64)
+    assert vec_state_hash(b2) != h1
+    assert !str_eq(vec_snapshot_json(b2), j1)
+
+    // Workspace state hash and JSON snapshot
+    let ws = ExecWorkspace.standard()
+    let _ = vec_hash_agg(b1.i64_cols[0u64], b1.i64_cols[0u64], b1.sel, mut ws.agg)
+    ws.batches_processed = 1u64
+    ws.rows_processed = 16u64
+    let wh1 = vec_workspace_state_hash(ws)
+    let wj1 = vec_workspace_snapshot_json(ws)
+    assert wh1 != 0u64
+    assert str_contains(wj1, "\"agg_groups\":16")
+    assert str_contains(wj1, "\"fnv1a64\":")
+}

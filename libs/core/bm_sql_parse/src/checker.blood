@@ -1,0 +1,1272 @@
+// SPDX-License-Identifier: MIT
+namespace bm_sql_parse
+
+/// Column metadata stored in a `TableDef` inside `SchemaCatalog`.
+pub struct CatalogColumn {
+    pub name: str,
+    pub col_type: SqlType,
+    pub constraints: ColumnConstraints,
+}
+
+/// Construct a `CatalogColumn`.
+pub fn CatalogColumn.new(name: str, col_type: SqlType, constraints: ColumnConstraints) -> CatalogColumn {
+    CatalogColumn { name: name.clone(), col_type: col_type, constraints: constraints }
+}
+
+/// Registered table schema definition in `SchemaCatalog`.
+pub struct TableDef {
+    pub name: str,
+    pub columns: Vec<CatalogColumn>,
+}
+
+/// Construct a `TableDef`.
+pub fn TableDef.new(name: str, move columns: Vec<CatalogColumn>) -> TableDef {
+    TableDef { name: name.clone(), columns: move columns }
+}
+
+/// Schema catalog mapping table names to typed column definitions.
+pub struct SchemaCatalog {
+    pub tables: Vec<TableDef>,
+}
+
+/// Construct an empty `SchemaCatalog`.
+pub fn SchemaCatalog.new() -> SchemaCatalog {
+    SchemaCatalog { tables: [] }
+}
+
+/// Return the number of tables registered in the catalog.
+pub fn SchemaCatalog.table_count(cat: SchemaCatalog) -> u64 {
+    cat.tables.len()
+}
+
+/// Return true if a table with the given name (case-insensitive) exists in the catalog.
+pub fn SchemaCatalog.has_table(cat: SchemaCatalog, name: str) -> bool {
+    for i in 0u64..cat.tables.len() {
+        if str_eq_ci(cat.tables[i].name, name) {
+            return true
+        }
+    }
+    false
+}
+
+/// Register a validated `TableDef` in the catalog.
+pub fn SchemaCatalog.add_table(mut cat: SchemaCatalog, move table: TableDef) -> Result<(), SqlError> {
+    if table.name.len() == 0u64 {
+        return .Err(SqlError.new(.ParseError, "table name cannot be empty", Span.zero()))
+    }
+    if cat.has_table(table.name) {
+        return .Err(SqlError.new(.DuplicateTable, "table already exists in schema catalog", Span.zero()))
+    }
+    if table.columns.len() == 0u64 {
+        return .Err(SqlError.new(.ParseError, "table must define at least one column", Span.zero()))
+    }
+    for i in 0u64..table.columns.len() {
+        if table.columns[i].name.len() == 0u64 {
+            return .Err(SqlError.new(.ParseError, "column name cannot be empty", Span.zero()))
+        }
+        for j in (i + 1u64)..table.columns.len() {
+            if str_eq_ci(table.columns[i].name, table.columns[j].name) {
+                return .Err(SqlError.new(.DuplicateColumn, "duplicate column name in table definition", Span.zero()))
+            }
+        }
+    }
+    cat.tables.push(move table)
+    .Ok(())
+}
+
+/// Register a parsed `CREATE TABLE` statement directly into the catalog.
+pub fn SchemaCatalog.register_create_table(mut cat: SchemaCatalog, stmt: SqlStmt) -> Result<(), SqlError> {
+    match stmt.kind {
+        .CreateTable(ct) => {
+            if cat.has_table(ct.name.value) {
+                return .Err(SqlError.new(.DuplicateTable, "table already exists in schema catalog", ct.name.span))
+            }
+            let cols: Vec<CatalogColumn> = []
+            for i in 0u64..ct.columns.len() {
+                let c = ct.columns[i]
+                for j in 0u64..cols.len() {
+                    if str_eq_ci(cols[j].name, c.name.value) {
+                        return .Err(SqlError.new(.DuplicateColumn, "duplicate column name in CREATE TABLE", c.name.span))
+                    }
+                }
+                cols.push(CatalogColumn.new(c.name.value, c.col_type, c.constraints))
+            }
+            cat.tables.push(TableDef.new(ct.name.value, move cols))
+            .Ok(())
+        }
+        _ => .Err(SqlError.new(.ParseError, "expected CREATE TABLE statement", stmt.span)),
+    }
+}
+
+/// Output column name and inferred static type produced by a checked query.
+pub struct TypedColumn {
+    pub name: str,
+    pub col_type: SqlType,
+}
+
+/// Semantic type-checking report containing inferred output columns and structured span diagnostics.
+pub struct CheckReport {
+    pub result_columns: Vec<TypedColumn>,
+    pub diagnostics: Vec<SqlError>,
+}
+
+/// Return true if static semantic checking produced zero errors.
+pub fn CheckReport.is_ok(r: CheckReport) -> bool {
+    r.diagnostics.len() == 0u64
+}
+
+/// Return the number of diagnostic errors recorded in `r`.
+pub fn CheckReport.error_count(r: CheckReport) -> u64 {
+    r.diagnostics.len()
+}
+
+// ---------- Internal Type-Checker State ----------
+
+@derive(Copy, Eq)
+priv enum ExprClause {
+    SelectList,
+    WhereClause,
+    JoinOn,
+    GroupBy,
+    HavingClause,
+    OrderBy,
+    DmlValue,
+}
+
+@derive(Copy, Eq)
+priv enum AggScope {
+    OutsideAgg,
+    InsideAgg,
+}
+
+@derive(Copy, Eq)
+priv enum GroupingMode {
+    NonGrouped,
+    Grouped,
+}
+
+priv struct ScopeBinding {
+    alias: str,
+    columns: Vec<CatalogColumn>,
+}
+
+priv struct Checker {
+    catalog: SchemaCatalog,
+    ctes: Vec<TableDef>,
+    diags: Vec<SqlError>,
+}
+
+priv fn clone_catalog_cols(cols: Vec<CatalogColumn>) -> Vec<CatalogColumn> {
+    let out: Vec<CatalogColumn> = Vec.with_capacity(cols.len())
+    for i in 0u64..cols.len() {
+        out.push(CatalogColumn.new(cols[i].name, cols[i].col_type, cols[i].constraints))
+    }
+    move out
+}
+
+priv fn clone_table_def(t: TableDef) -> TableDef {
+    TableDef.new(t.name, clone_catalog_cols(t.columns))
+}
+
+priv fn clone_catalog(cat: SchemaCatalog) -> SchemaCatalog {
+    let tables: Vec<TableDef> = Vec.with_capacity(cat.tables.len())
+    for i in 0u64..cat.tables.len() {
+        tables.push(clone_table_def(cat.tables[i]))
+    }
+    SchemaCatalog { tables: move tables }
+}
+
+priv fn typed_to_catalog_cols(cols: Vec<TypedColumn>) -> Vec<CatalogColumn> {
+    let out: Vec<CatalogColumn> = Vec.with_capacity(cols.len())
+    for i in 0u64..cols.len() {
+        out.push(CatalogColumn.new(cols[i].name, cols[i].col_type, ColumnConstraints.none()))
+    }
+    move out
+}
+
+priv fn types_compatible(a: SqlType, b: SqlType) -> bool {
+    if a == b || a == .Null || b == .Null || a == .Unknown || b == .Unknown {
+        return true
+    }
+    SqlType.is_numeric(a) && SqlType.is_numeric(b)
+}
+
+priv fn unify_types(a: SqlType, b: SqlType) -> Option<SqlType> {
+    if a == .Null { return .Some(b) }
+    if b == .Null { return .Some(a) }
+    if a == .Unknown { return .Some(b) }
+    if b == .Unknown { return .Some(a) }
+    if a == b { return .Some(a) }
+    if SqlType.is_numeric(a) && SqlType.is_numeric(b) {
+        return .Some(.Float64)
+    }
+    .None
+}
+
+priv fn is_bool_compatible(t: SqlType) -> bool {
+    t == .Bool || t == .Null || t == .Unknown
+}
+
+priv fn is_numeric_compatible(t: SqlType) -> bool {
+    t == .Int64 || t == .Float64 || t == .Null || t == .Unknown
+}
+
+priv fn is_text_compatible(t: SqlType) -> bool {
+    t == .Text || t == .Null || t == .Unknown
+}
+
+priv fn is_agg_func(name: str) -> bool {
+    str_eq_ci(name, "count")
+        || str_eq_ci(name, "sum")
+        || str_eq_ci(name, "avg")
+        || str_eq_ci(name, "min")
+        || str_eq_ci(name, "max")
+}
+
+priv fn is_window_only_func(name: str) -> bool {
+    str_eq_ci(name, "row_number")
+        || str_eq_ci(name, "rank")
+        || str_eq_ci(name, "dense_rank")
+        || str_eq_ci(name, "lag")
+        || str_eq_ci(name, "lead")
+        || str_eq_ci(name, "first_value")
+        || str_eq_ci(name, "last_value")
+}
+
+priv fn Checker.emit(mut c: Checker, kind: SqlErrorKind, msg: str, span: Span) {
+    c.diags.push(SqlError.new(kind, msg, span))
+}
+
+priv fn Checker.lookup_table(c: Checker, name: str) -> Option<TableDef> {
+    // CTEs shadow catalog tables (search newest CTE first)
+    let ci = c.ctes.len()
+    while ci > 0u64 {
+        ci -= 1u64
+        if str_eq_ci(c.ctes[ci].name, name) {
+            return .Some(clone_table_def(c.ctes[ci]))
+        }
+    }
+    for i in 0u64..c.catalog.tables.len() {
+        if str_eq_ci(c.catalog.tables[i].name, name) {
+            return .Some(clone_table_def(c.catalog.tables[i]))
+        }
+    }
+    .None
+}
+
+priv fn expr_has_non_window_agg(arena: AstArena, id: u32) -> bool {
+    if id == NONE_IDX || id.to_u64() >= arena.exprs.len() {
+        return false
+    }
+    match arena.exprs[id.to_u64()].node {
+        .IntLit(_) => false,
+        .FloatLit(_) => false,
+        .StrLit(_) => false,
+        .BoolLit(_) => false,
+        .NullLit => false,
+        .Column { table: _, name: _ } => false,
+        .Subquery(_) => false,
+        .Unary { op: _, operand } => expr_has_non_window_agg(arena, operand),
+        .Binary { op: _, lhs, rhs } => expr_has_non_window_agg(arena, lhs) || expr_has_non_window_agg(arena, rhs),
+        .IsNull { expr, negated: _ } => expr_has_non_window_agg(arena, expr),
+        .InList { expr, negated: _, items } => {
+            if expr_has_non_window_agg(arena, expr) { return true }
+            for i in 0u64..items.len() {
+                if expr_has_non_window_agg(arena, items[i]) { return true }
+            }
+            false
+        }
+        .InSubquery { expr, negated: _, query: _ } => expr_has_non_window_agg(arena, expr),
+        .Between { expr, negated: _, low, high } => {
+            expr_has_non_window_agg(arena, expr)
+                || expr_has_non_window_agg(arena, low)
+                || expr_has_non_window_agg(arena, high)
+        }
+        .Like { expr, negated: _, pattern } => expr_has_non_window_agg(arena, expr) || expr_has_non_window_agg(arena, pattern),
+        .Case { operand, whens, else_expr } => {
+            if expr_has_non_window_agg(arena, operand) || expr_has_non_window_agg(arena, else_expr) {
+                return true
+            }
+            for i in 0u64..whens.len() {
+                if expr_has_non_window_agg(arena, whens[i].cond) || expr_has_non_window_agg(arena, whens[i].result) {
+                    return true
+                }
+            }
+            false
+        }
+        .Cast { expr, target_type: _ } => expr_has_non_window_agg(arena, expr),
+        .Call { name, distinct: _, wildcard: _, args, over } => {
+            match over {
+                .Some(_) => false,
+                .None => {
+                    if is_agg_func(name.value) {
+                        return true
+                    }
+                    for i in 0u64..args.len() {
+                        if expr_has_non_window_agg(arena, args[i]) {
+                            return true
+                        }
+                    }
+                    false
+                }
+            }
+        }
+    }
+}
+
+priv fn select_grouping_mode(arena: AstArena, sq: SelectQuery) -> GroupingMode {
+    if sq.group_by.len() > 0u64 || sq.having_expr != NONE_IDX {
+        return .Grouped
+    }
+    for i in 0u64..sq.items.len() {
+        match sq.items[i] {
+            .Expr { expr, alias: _, span: _ } => {
+                if expr_has_non_window_agg(arena, expr) {
+                    return .Grouped
+                }
+            }
+            _ => {}
+        }
+    }
+    .NonGrouped
+}
+
+priv fn expr_in_group_by(arena: AstArena, id: u32, group_by: Vec<u32>) -> bool {
+    for i in 0u64..group_by.len() {
+        if expr_eq(arena, id, arena, group_by[i]) {
+            return true
+        }
+    }
+    // Also match qualified vs unqualified column reference referring to the same column name
+    match arena.exprs[id.to_u64()].node {
+        .Column { table: t1, name: n1 } => {
+            for i in 0u64..group_by.len() {
+                let gid = group_by[i]
+                if gid != NONE_IDX && gid.to_u64() < arena.exprs.len() {
+                    match arena.exprs[gid.to_u64()].node {
+                        .Column { table: t2, name: n2 } => {
+                            if str_eq_ci(n1.value, n2.value) {
+                                let tbl_match = match t1 {
+                                    .None => true,
+                                    .Some(a) => match t2 {
+                                        .None => true,
+                                        .Some(b) => str_eq_ci(a.value, b.value),
+                                    },
+                                }
+                                if tbl_match {
+                                    return true
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn infer_expr_label(arena: AstArena, id: u32, ordinal: u64) -> str {
+    if id != NONE_IDX && id.to_u64() < arena.exprs.len() {
+        match arena.exprs[id.to_u64()].node {
+            .Column { table: _, name } => return name.value.clone(),
+            .Call { name, distinct: _, wildcard: _, args: _, over: _ } => return str_to_lower(name.value),
+            _ => {}
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    out.push_str("col_")
+    out.push_u64(ordinal)
+    out.into_str_lossy()
+}
+
+priv fn Checker.check_expr(
+    mut c: Checker,
+    arena: AstArena,
+    id: u32,
+    scope: Vec<ScopeBinding>,
+    aliases: Vec<TypedColumn>,
+    group_by: Vec<u32>,
+    clause: ExprClause,
+    grouping: GroupingMode,
+    agg_scope: AggScope,
+) -> SqlType {
+    if id == NONE_IDX || id.to_u64() >= arena.exprs.len() {
+        return .Unknown
+    }
+
+    // If the entire expression matches a GROUP BY key, allow it directly
+    let eff_grouping: GroupingMode = if grouping == .Grouped
+        && agg_scope == .OutsideAgg
+        && (clause == .SelectList || clause == .HavingClause || clause == .OrderBy)
+        && expr_in_group_by(arena, id, group_by)
+    {
+        .NonGrouped
+    } else {
+        grouping
+    }
+
+    let entry = arena.exprs[id.to_u64()]
+    let sp = entry.span
+
+    match entry.node {
+        .IntLit(_) => .Int64,
+        .FloatLit(_) => .Float64,
+        .StrLit(_) => .Text,
+        .BoolLit(_) => .Bool,
+        .NullLit => .Null,
+
+        .Column { table, name } => {
+            if eff_grouping == .Grouped
+                && agg_scope == .OutsideAgg
+                && (clause == .SelectList || clause == .HavingClause || clause == .OrderBy)
+            {
+                // Allow ORDER BY alias of an aggregate projection
+                let is_order_alias = if clause == .OrderBy {
+                    match table {
+                        .None => for ai in 0u64..aliases.len() {
+                            if str_eq_ci(aliases[ai].name, name.value) {
+                                break true
+                            }
+                        } else {
+                            false
+                        },
+                        .Some(_) => false,
+                    }
+                } else {
+                    false
+                }
+                if !is_order_alias && !expr_in_group_by(arena, id, group_by) {
+                    c.emit(.InvalidGrouping, "column must appear in GROUP BY or be used in an aggregate function", sp)
+                }
+            }
+
+            match table {
+                .Some(t) => {
+                    let found_tbl = false
+                    for bi in 0u64..scope.len() {
+                        if str_eq_ci(scope[bi].alias, t.value) {
+                            found_tbl = true
+                            let cols = scope[bi].columns
+                            for ci in 0u64..cols.len() {
+                                if str_eq_ci(cols[ci].name, name.value) {
+                                    return cols[ci].col_type
+                                }
+                            }
+                            c.emit(.UnknownColumn, "column not found on qualified table", name.span)
+                            return .Unknown
+                        }
+                    }
+                    if !found_tbl {
+                        c.emit(.UnknownTable, "unknown table qualifier in column reference", t.span)
+                    }
+                    .Unknown
+                }
+                .None => {
+                    let matches = 0u64
+                    let resolved: SqlType = .Unknown
+                    for bi in 0u64..scope.len() {
+                        let cols = scope[bi].columns
+                        for ci in 0u64..cols.len() {
+                            if str_eq_ci(cols[ci].name, name.value) {
+                                matches += 1u64
+                                resolved = cols[ci].col_type
+                            }
+                        }
+                    }
+                    if matches == 1u64 {
+                        return resolved
+                    }
+                    if matches > 1u64 {
+                        c.emit(.AmbiguousColumn, "unqualified column reference matches multiple tables", name.span)
+                        return .Unknown
+                    }
+                    // In ORDER BY, allow referencing a SELECT output alias
+                    if clause == .OrderBy {
+                        for ai in 0u64..aliases.len() {
+                            if str_eq_ci(aliases[ai].name, name.value) {
+                                return aliases[ai].col_type
+                            }
+                        }
+                    }
+                    c.emit(.UnknownColumn, "unknown column in query scope", name.span)
+                    .Unknown
+                }
+            }
+        }
+
+        .Unary { op, operand } => {
+            let ot = c.check_expr(arena, operand, scope, aliases, group_by, clause, eff_grouping, agg_scope)
+            match op {
+                .Not => {
+                    if !is_bool_compatible(ot) {
+                        c.emit(.TypeMismatch, "NOT requires a boolean operand", sp)
+                    }
+                    .Bool
+                }
+                .Neg => {
+                    if !is_numeric_compatible(ot) {
+                        c.emit(.TypeMismatch, "unary '-' requires a numeric operand", sp)
+                        return .Unknown
+                    }
+                    ot
+                }
+                .Plus => {
+                    if !is_numeric_compatible(ot) {
+                        c.emit(.TypeMismatch, "unary '+' requires a numeric operand", sp)
+                        return .Unknown
+                    }
+                    ot
+                }
+            }
+        }
+
+        .Binary { op, lhs, rhs } => {
+            let lt = c.check_expr(arena, lhs, scope, aliases, group_by, clause, eff_grouping, agg_scope)
+            let rt = c.check_expr(arena, rhs, scope, aliases, group_by, clause, eff_grouping, agg_scope)
+            match op {
+                .Add => {
+                    if !is_numeric_compatible(lt) || !is_numeric_compatible(rt) {
+                        c.emit(.TypeMismatch, "arithmetic operator requires numeric operands", sp)
+                        return .Unknown
+                    }
+                    match unify_types(lt, rt) { .Some(t) => t, .None => .Unknown }
+                }
+                .Sub => {
+                    if !is_numeric_compatible(lt) || !is_numeric_compatible(rt) {
+                        c.emit(.TypeMismatch, "arithmetic operator requires numeric operands", sp)
+                        return .Unknown
+                    }
+                    match unify_types(lt, rt) { .Some(t) => t, .None => .Unknown }
+                }
+                .Mul => {
+                    if !is_numeric_compatible(lt) || !is_numeric_compatible(rt) {
+                        c.emit(.TypeMismatch, "arithmetic operator requires numeric operands", sp)
+                        return .Unknown
+                    }
+                    match unify_types(lt, rt) { .Some(t) => t, .None => .Unknown }
+                }
+                .Div => {
+                    if !is_numeric_compatible(lt) || !is_numeric_compatible(rt) {
+                        c.emit(.TypeMismatch, "arithmetic operator requires numeric operands", sp)
+                        return .Unknown
+                    }
+                    match unify_types(lt, rt) { .Some(t) => t, .None => .Unknown }
+                }
+                .Mod => {
+                    if !is_numeric_compatible(lt) || !is_numeric_compatible(rt) {
+                        c.emit(.TypeMismatch, "modulo operator requires numeric operands", sp)
+                        return .Unknown
+                    }
+                    match unify_types(lt, rt) { .Some(t) => t, .None => .Unknown }
+                }
+                .Concat => {
+                    if !is_text_compatible(lt) || !is_text_compatible(rt) {
+                        c.emit(.TypeMismatch, "'||' concatenation requires text operands", sp)
+                    }
+                    .Text
+                }
+                .And => {
+                    if !is_bool_compatible(lt) || !is_bool_compatible(rt) {
+                        c.emit(.TypeMismatch, "AND requires boolean operands", sp)
+                    }
+                    .Bool
+                }
+                .Or => {
+                    if !is_bool_compatible(lt) || !is_bool_compatible(rt) {
+                        c.emit(.TypeMismatch, "OR requires boolean operands", sp)
+                    }
+                    .Bool
+                }
+                .Eq => {
+                    if !types_compatible(lt, rt) {
+                        c.emit(.TypeMismatch, "comparison operands have incompatible types", sp)
+                    }
+                    .Bool
+                }
+                .Neq => {
+                    if !types_compatible(lt, rt) {
+                        c.emit(.TypeMismatch, "comparison operands have incompatible types", sp)
+                    }
+                    .Bool
+                }
+                .Lt => {
+                    if !types_compatible(lt, rt) {
+                        c.emit(.TypeMismatch, "comparison operands have incompatible types", sp)
+                    }
+                    .Bool
+                }
+                .Le => {
+                    if !types_compatible(lt, rt) {
+                        c.emit(.TypeMismatch, "comparison operands have incompatible types", sp)
+                    }
+                    .Bool
+                }
+                .Gt => {
+                    if !types_compatible(lt, rt) {
+                        c.emit(.TypeMismatch, "comparison operands have incompatible types", sp)
+                    }
+                    .Bool
+                }
+                .Ge => {
+                    if !types_compatible(lt, rt) {
+                        c.emit(.TypeMismatch, "comparison operands have incompatible types", sp)
+                    }
+                    .Bool
+                }
+            }
+        }
+
+        .IsNull { expr, negated: _ } => {
+            let _ = c.check_expr(arena, expr, scope, aliases, group_by, clause, eff_grouping, agg_scope)
+            .Bool
+        }
+
+        .InList { expr, negated: _, items } => {
+            let lt = c.check_expr(arena, expr, scope, aliases, group_by, clause, eff_grouping, agg_scope)
+            for i in 0u64..items.len() {
+                let it = c.check_expr(arena, items[i], scope, aliases, group_by, clause, eff_grouping, agg_scope)
+                if !types_compatible(lt, it) {
+                    c.emit(.TypeMismatch, "IN list item type is incompatible with left expression", arena.exprs[items[i].to_u64()].span)
+                }
+            }
+            .Bool
+        }
+
+        .InSubquery { expr, negated: _, query } => {
+            let lt = c.check_expr(arena, expr, scope, aliases, group_by, clause, eff_grouping, agg_scope)
+            let cols = c.check_query_spec(arena, query)
+            if cols.len() != 1u64 {
+                c.emit(.ArityMismatch, "IN subquery must return exactly one column", sp)
+            } else if !types_compatible(lt, cols[0].col_type) {
+                c.emit(.TypeMismatch, "IN subquery column type is incompatible with left expression", sp)
+            }
+            .Bool
+        }
+
+        .Between { expr, negated: _, low, high } => {
+            let et = c.check_expr(arena, expr, scope, aliases, group_by, clause, eff_grouping, agg_scope)
+            let lo_t = c.check_expr(arena, low, scope, aliases, group_by, clause, eff_grouping, agg_scope)
+            let hi_t = c.check_expr(arena, high, scope, aliases, group_by, clause, eff_grouping, agg_scope)
+            if !types_compatible(et, lo_t) || !types_compatible(et, hi_t) {
+                c.emit(.TypeMismatch, "BETWEEN bounds must be compatible with tested expression", sp)
+            }
+            .Bool
+        }
+
+        .Like { expr, negated: _, pattern } => {
+            let et = c.check_expr(arena, expr, scope, aliases, group_by, clause, eff_grouping, agg_scope)
+            let pt = c.check_expr(arena, pattern, scope, aliases, group_by, clause, eff_grouping, agg_scope)
+            if !is_text_compatible(et) || !is_text_compatible(pt) {
+                c.emit(.TypeMismatch, "LIKE requires text operands", sp)
+            }
+            .Bool
+        }
+
+        .Case { operand, whens, else_expr } => {
+            let op_ty: SqlType = if operand != NONE_IDX {
+                c.check_expr(arena, operand, scope, aliases, group_by, clause, eff_grouping, agg_scope)
+            } else {
+                .Bool
+            }
+            let res_ty: SqlType = .Null
+            for i in 0u64..whens.len() {
+                let w = whens[i]
+                let ct = c.check_expr(arena, w.cond, scope, aliases, group_by, clause, eff_grouping, agg_scope)
+                if operand == NONE_IDX {
+                    if !is_bool_compatible(ct) {
+                        c.emit(.TypeMismatch, "CASE WHEN condition must be boolean", arena.exprs[w.cond.to_u64()].span)
+                    }
+                } else if !types_compatible(op_ty, ct) {
+                    c.emit(.TypeMismatch, "CASE WHEN value is incompatible with CASE operand", arena.exprs[w.cond.to_u64()].span)
+                }
+                let rt = c.check_expr(arena, w.result, scope, aliases, group_by, clause, eff_grouping, agg_scope)
+                match unify_types(res_ty, rt) {
+                    .Some(u) => { res_ty = u }
+                    .None => c.emit(.TypeMismatch, "CASE THEN branch types are incompatible", arena.exprs[w.result.to_u64()].span),
+                }
+            }
+            if else_expr != NONE_IDX {
+                let et = c.check_expr(arena, else_expr, scope, aliases, group_by, clause, eff_grouping, agg_scope)
+                match unify_types(res_ty, et) {
+                    .Some(u) => { res_ty = u }
+                    .None => c.emit(.TypeMismatch, "CASE ELSE branch type is incompatible with THEN branches", arena.exprs[else_expr.to_u64()].span),
+                }
+            }
+            res_ty
+        }
+
+        .Cast { expr, target_type } => {
+            let _ = c.check_expr(arena, expr, scope, aliases, group_by, clause, eff_grouping, agg_scope)
+            target_type
+        }
+
+        .Call { name, distinct: _, wildcard, args, over } => {
+            let has_over = match over { .Some(_) => true, .None => false }
+            let is_agg = is_agg_func(name.value)
+            let is_win_only = is_window_only_func(name.value)
+
+            if has_over {
+                if clause == .WhereClause || clause == .JoinOn || clause == .GroupBy || clause == .HavingClause {
+                    c.emit(.WindowNotAllowed, "window functions are only allowed in SELECT and ORDER BY clauses", sp)
+                }
+                match over {
+                    .Some(ws) => {
+                        for pi in 0u64..ws.partition_by.len() {
+                            let _ = c.check_expr(arena, ws.partition_by[pi], scope, aliases, group_by, clause, eff_grouping, agg_scope)
+                        }
+                        for oi in 0u64..ws.order_by.len() {
+                            let _ = c.check_expr(arena, ws.order_by[oi].expr, scope, aliases, group_by, clause, eff_grouping, agg_scope)
+                        }
+                    }
+                    .None => {}
+                }
+            } else if is_agg {
+                if clause == .WhereClause || clause == .JoinOn || clause == .GroupBy {
+                    c.emit(.AggregateNotAllowed, "aggregate function is not allowed in WHERE, JOIN ON, or GROUP BY", sp)
+                }
+                if agg_scope == .InsideAgg {
+                    c.emit(.NestedAggregate, "nested aggregate function calls are not allowed", sp)
+                }
+            } else if is_win_only {
+                c.emit(.WindowNotAllowed, "window function requires an OVER clause", sp)
+            }
+
+            let inner_agg: AggScope = if !has_over && is_agg { .InsideAgg } else { agg_scope }
+            let arg_types: Vec<SqlType> = []
+            for ai in 0u64..args.len() {
+                let at = c.check_expr(arena, args[ai], scope, aliases, group_by, clause, eff_grouping, inner_agg)
+                arg_types.push(at)
+            }
+
+            // Function-specific arity and return type checks
+            if str_eq_ci(name.value, "count") {
+                if wildcard == .Args && args.len() != 1u64 {
+                    c.emit(.ArityMismatch, "COUNT expects '*' or 1 argument", sp)
+                }
+                return .Int64
+            }
+            if str_eq_ci(name.value, "sum") {
+                if wildcard == .Star || args.len() != 1u64 {
+                    c.emit(.ArityMismatch, "SUM expects exactly 1 argument", sp)
+                    return .Unknown
+                }
+                if !is_numeric_compatible(arg_types[0]) {
+                    c.emit(.TypeMismatch, "SUM requires a numeric argument", sp)
+                    return .Unknown
+                }
+                return if arg_types[0] == .Float64 { .Float64 } else { .Int64 }
+            }
+            if str_eq_ci(name.value, "avg") {
+                if wildcard == .Star || args.len() != 1u64 {
+                    c.emit(.ArityMismatch, "AVG expects exactly 1 argument", sp)
+                    return .Unknown
+                }
+                if !is_numeric_compatible(arg_types[0]) {
+                    c.emit(.TypeMismatch, "AVG requires a numeric argument", sp)
+                    return .Unknown
+                }
+                return .Float64
+            }
+            if str_eq_ci(name.value, "min") || str_eq_ci(name.value, "max") {
+                if wildcard == .Star || args.len() != 1u64 {
+                    c.emit(.ArityMismatch, "MIN/MAX expects exactly 1 argument", sp)
+                    return .Unknown
+                }
+                return arg_types[0]
+            }
+            if str_eq_ci(name.value, "coalesce") {
+                if args.len() == 0u64 {
+                    c.emit(.ArityMismatch, "COALESCE requires at least 1 argument", sp)
+                    return .Unknown
+                }
+                let acc: SqlType = .Null
+                for ai in 0u64..arg_types.len() {
+                    match unify_types(acc, arg_types[ai]) {
+                        .Some(u) => { acc = u }
+                        .None => c.emit(.TypeMismatch, "COALESCE arguments must have compatible types", arena.exprs[args[ai].to_u64()].span),
+                    }
+                }
+                return acc
+            }
+            if str_eq_ci(name.value, "row_number") || str_eq_ci(name.value, "rank") || str_eq_ci(name.value, "dense_rank") {
+                if args.len() != 0u64 || wildcard == .Star {
+                    c.emit(.ArityMismatch, "ranking window function takes 0 arguments", sp)
+                }
+                return .Int64
+            }
+            if str_eq_ci(name.value, "lag") || str_eq_ci(name.value, "lead") {
+                if args.len() == 0u64 || args.len() > 3u64 {
+                    c.emit(.ArityMismatch, "LAG/LEAD expects 1 to 3 arguments", sp)
+                    return .Unknown
+                }
+                return arg_types[0]
+            }
+            if str_eq_ci(name.value, "first_value") || str_eq_ci(name.value, "last_value") {
+                if args.len() != 1u64 {
+                    c.emit(.ArityMismatch, "FIRST_VALUE/LAST_VALUE expects 1 argument", sp)
+                    return .Unknown
+                }
+                return arg_types[0]
+            }
+            if str_eq_ci(name.value, "upper") || str_eq_ci(name.value, "lower") || str_eq_ci(name.value, "trim") {
+                if args.len() != 1u64 {
+                    c.emit(.ArityMismatch, "string function expects 1 argument", sp)
+                } else if !is_text_compatible(arg_types[0]) {
+                    c.emit(.TypeMismatch, "string function requires text argument", sp)
+                }
+                return .Text
+            }
+            if str_eq_ci(name.value, "length") {
+                if args.len() != 1u64 {
+                    c.emit(.ArityMismatch, "LENGTH expects 1 argument", sp)
+                } else if !is_text_compatible(arg_types[0]) {
+                    c.emit(.TypeMismatch, "LENGTH requires text argument", sp)
+                }
+                return .Int64
+            }
+            if str_eq_ci(name.value, "abs") {
+                if args.len() != 1u64 {
+                    c.emit(.ArityMismatch, "ABS expects 1 argument", sp)
+                    return .Unknown
+                }
+                if !is_numeric_compatible(arg_types[0]) {
+                    c.emit(.TypeMismatch, "ABS requires a numeric argument", sp)
+                    return .Unknown
+                }
+                return arg_types[0]
+            }
+            .Unknown
+        }
+
+        .Subquery(qid) => {
+            let cols = c.check_query_spec(arena, qid)
+            if cols.len() != 1u64 {
+                c.emit(.ArityMismatch, "scalar subquery must return exactly one column", sp)
+                return .Unknown
+            }
+            cols[0].col_type
+        }
+    }
+}
+
+priv fn Checker.bind_table_ref(mut c: Checker, arena: AstArena, tr: TableRef, mut scope: Vec<ScopeBinding>) {
+    match tr {
+        .Named { name, alias, span: _ } => {
+            let bind_name = match alias {
+                .Some(a) => a.value.clone(),
+                .None => name.value.clone(),
+            }
+            let alias_span = match alias {
+                .Some(a) => a.span,
+                .None => name.span,
+            }
+            for i in 0u64..scope.len() {
+                if str_eq_ci(scope[i].alias, bind_name) {
+                    c.emit(.DuplicateAlias, "duplicate table name or alias in FROM/JOIN scope", alias_span)
+                    return
+                }
+            }
+            match c.lookup_table(name.value) {
+                .Some(td) => {
+                    scope.push(ScopeBinding { alias: bind_name, columns: td.columns })
+                }
+                .None => {
+                    c.emit(.UnknownTable, "table not found in schema catalog or CTEs", name.span)
+                }
+            }
+        }
+        .Subquery { query, alias, span } => {
+            let cols = c.check_query_spec(arena, query)
+            let bind_name = match alias {
+                .Some(a) => a.value.clone(),
+                .None => "__subquery",
+            }
+            let alias_span = match alias {
+                .Some(a) => a.span,
+                .None => span,
+            }
+            for i in 0u64..scope.len() {
+                if str_eq_ci(scope[i].alias, bind_name) {
+                    c.emit(.DuplicateAlias, "duplicate derived table alias in FROM/JOIN scope", alias_span)
+                    return
+                }
+            }
+            scope.push(ScopeBinding { alias: bind_name, columns: typed_to_catalog_cols(cols) })
+        }
+    }
+}
+
+priv fn Checker.check_select_query(mut c: Checker, arena: AstArena, sid: u32, order_by: Vec<OrderItem>) -> Vec<TypedColumn> {
+    let sq = arena.selects[sid.to_u64()]
+    let scope: Vec<ScopeBinding> = []
+    match sq.from {
+        .Some(tr) => c.bind_table_ref(arena, tr, mut scope),
+        .None => {}
+    }
+    let empty_aliases: Vec<TypedColumn> = []
+    let empty_gb: Vec<u32> = []
+    for j in 0u64..sq.joins.len() {
+        let jc = sq.joins[j]
+        c.bind_table_ref(arena, jc.table, mut scope)
+        if jc.on_expr != NONE_IDX {
+            let on_ty = c.check_expr(arena, jc.on_expr, scope, empty_aliases, empty_gb, .JoinOn, .NonGrouped, .OutsideAgg)
+            if !is_bool_compatible(on_ty) {
+                c.emit(.TypeMismatch, "JOIN ON condition must be boolean", arena.exprs[jc.on_expr.to_u64()].span)
+            }
+        }
+    }
+
+    if sq.where_expr != NONE_IDX {
+        let wt = c.check_expr(arena, sq.where_expr, scope, empty_aliases, empty_gb, .WhereClause, .NonGrouped, .OutsideAgg)
+        if !is_bool_compatible(wt) {
+            c.emit(.TypeMismatch, "WHERE predicate must be boolean", arena.exprs[sq.where_expr.to_u64()].span)
+        }
+    }
+
+    for g in 0u64..sq.group_by.len() {
+        let _ = c.check_expr(arena, sq.group_by[g], scope, empty_aliases, empty_gb, .GroupBy, .NonGrouped, .OutsideAgg)
+    }
+
+    let gmode = select_grouping_mode(arena, sq)
+
+    if sq.having_expr != NONE_IDX {
+        let ht = c.check_expr(arena, sq.having_expr, scope, empty_aliases, sq.group_by, .HavingClause, gmode, .OutsideAgg)
+        if !is_bool_compatible(ht) {
+            c.emit(.TypeMismatch, "HAVING predicate must be boolean", arena.exprs[sq.having_expr.to_u64()].span)
+        }
+    }
+
+    let out_cols: Vec<TypedColumn> = []
+    for i in 0u64..sq.items.len() {
+        match sq.items[i] {
+            .Wildcard { span } => {
+                if scope.len() == 0u64 {
+                    c.emit(.UnknownTable, "SELECT * requires a FROM table source", span)
+                } else {
+                    for bi in 0u64..scope.len() {
+                        let cols = scope[bi].columns
+                        for ci in 0u64..cols.len() {
+                            out_cols.push(TypedColumn { name: cols[ci].name.clone(), col_type: cols[ci].col_type })
+                        }
+                    }
+                }
+            }
+            .QualifiedWildcard { table, span: _ } => {
+                let found = false
+                for bi in 0u64..scope.len() {
+                    if str_eq_ci(scope[bi].alias, table.value) {
+                        found = true
+                        let cols = scope[bi].columns
+                        for ci in 0u64..cols.len() {
+                            out_cols.push(TypedColumn { name: cols[ci].name.clone(), col_type: cols[ci].col_type })
+                        }
+                        break
+                    }
+                }
+                if !found {
+                    c.emit(.UnknownTable, "unknown table qualifier in 'table.*'", table.span)
+                }
+            }
+            .Expr { expr, alias, span: _ } => {
+                let ty = c.check_expr(arena, expr, scope, empty_aliases, sq.group_by, .SelectList, gmode, .OutsideAgg)
+                let col_name = match alias {
+                    .Some(a) => a.value.clone(),
+                    .None => infer_expr_label(arena, expr, out_cols.len()),
+                }
+                out_cols.push(TypedColumn { name: col_name, col_type: ty })
+            }
+        }
+    }
+
+    for oi in 0u64..order_by.len() {
+        let _ = c.check_expr(arena, order_by[oi].expr, scope, out_cols, sq.group_by, .OrderBy, gmode, .OutsideAgg)
+    }
+
+    move out_cols
+}
+
+priv fn Checker.check_set_expr(mut c: Checker, arena: AstArena, id: u32, order_by: Vec<OrderItem>) -> Vec<TypedColumn> {
+    match arena.set_exprs[id.to_u64()] {
+        .Select(sid) => c.check_select_query(arena, sid, order_by),
+        .ParenQuery(qid) => {
+            let cols = c.check_query_spec(arena, qid)
+            if order_by.len() > 0u64 {
+                let scope: Vec<ScopeBinding> = [ScopeBinding { alias: "__set", columns: typed_to_catalog_cols(cols) }]
+                let empty_gb: Vec<u32> = []
+                for oi in 0u64..order_by.len() {
+                    let _ = c.check_expr(arena, order_by[oi].expr, scope, cols, empty_gb, .OrderBy, .NonGrouped, .OutsideAgg)
+                }
+            }
+            move cols
+        }
+        .SetOp { op: _, quantifier: _, lhs, rhs, span } => {
+            let empty_ord: Vec<OrderItem> = []
+            let lcols = c.check_set_expr(arena, lhs, empty_ord)
+            let rcols = c.check_set_expr(arena, rhs, empty_ord)
+            let out: Vec<TypedColumn> = []
+            if lcols.len() != rcols.len() {
+                c.emit(.SetOpMismatch, "set operation branches must return the same number of columns", span)
+                for i in 0u64..lcols.len() {
+                    out.push(TypedColumn { name: lcols[i].name.clone(), col_type: lcols[i].col_type })
+                }
+            } else {
+                for i in 0u64..lcols.len() {
+                    let ty: SqlType = match unify_types(lcols[i].col_type, rcols[i].col_type) {
+                        .Some(u) => u,
+                        .None => {
+                            c.emit(.SetOpMismatch, "set operation column types are incompatible", span)
+                            .Unknown
+                        }
+                    }
+                    out.push(TypedColumn { name: lcols[i].name.clone(), col_type: ty })
+                }
+            }
+            if order_by.len() > 0u64 {
+                let scope: Vec<ScopeBinding> = [ScopeBinding { alias: "__set", columns: typed_to_catalog_cols(out) }]
+                let empty_gb: Vec<u32> = []
+                for oi in 0u64..order_by.len() {
+                    let _ = c.check_expr(arena, order_by[oi].expr, scope, out, empty_gb, .OrderBy, .NonGrouped, .OutsideAgg)
+                }
+            }
+            move out
+        }
+    }
+}
+
+priv fn Checker.register_cte(mut c: Checker, arena: AstArena, cte: CteDef, recursive: RecursiveMode) {
+    let q = arena.queries[cte.query.to_u64()]
+    // For recursive CTEs with a set operation, seed CTE schema from base (LHS) term first
+    let seeded = false
+    if recursive == .Recursive {
+        match arena.set_exprs[q.body.to_u64()] {
+            .SetOp { op: _, quantifier: _, lhs, rhs, span } => {
+                let empty_ord: Vec<OrderItem> = []
+                let base_cols = c.check_set_expr(arena, lhs, empty_ord)
+                let named_cols: Vec<CatalogColumn> = []
+                if cte.columns.len() > 0u64 {
+                    if cte.columns.len() != base_cols.len() {
+                        c.emit(.ArityMismatch, "CTE column list length does not match query columns", cte.span)
+                    }
+                    for i in 0u64..cte.columns.len() {
+                        let ty: SqlType = if i < base_cols.len() { base_cols[i].col_type } else { .Unknown }
+                        named_cols.push(CatalogColumn.new(cte.columns[i].value, ty, ColumnConstraints.none()))
+                    }
+                } else {
+                    named_cols = typed_to_catalog_cols(base_cols)
+                }
+                c.ctes.push(TableDef.new(cte.name.value, move named_cols))
+                let rec_cols = c.check_set_expr(arena, rhs, empty_ord)
+                if rec_cols.len() != base_cols.len() {
+                    c.emit(.SetOpMismatch, "recursive CTE branch column count does not match base branch", span)
+                } else {
+                    for i in 0u64..base_cols.len() {
+                        if !types_compatible(base_cols[i].col_type, rec_cols[i].col_type) {
+                            c.emit(.SetOpMismatch, "recursive CTE column types are incompatible with base branch", span)
+                        }
+                    }
+                }
+                seeded = true
+            }
+            _ => {}
+        }
+    }
+    if !seeded {
+        let cols = c.check_query_spec(arena, cte.query)
+        let named_cols: Vec<CatalogColumn> = []
+        if cte.columns.len() > 0u64 {
+            if cte.columns.len() != cols.len() {
+                c.emit(.ArityMismatch, "CTE column list length does not match query columns", cte.span)
+            }
+            for i in 0u64..cte.columns.len() {
+                let ty: SqlType = if i < cols.len() { cols[i].col_type } else { .Unknown }
+                named_cols.push(CatalogColumn.new(cte.columns[i].value, ty, ColumnConstraints.none()))
+            }
+        } else {
+            named_cols = typed_to_catalog_cols(cols)
+        }
+        c.ctes.push(TableDef.new(cte.name.value, move named_cols))
+    }
+}
+
+priv fn Checker.check_query_spec(mut c: Checker, arena: AstArena, qid: u32) -> Vec<TypedColumn> {
+    let qs = arena.queries[qid.to_u64()]
+    let saved_cte_len = c.ctes.len()
+    for i in 0u64..qs.ctes.len() {
+        c.register_cte(arena, qs.ctes[i], qs.recursive)
+    }
+    let out = c.check_set_expr(arena, qs.body, qs.order_by)
+    while c.ctes.len() > saved_cte_len {
+        let _ = try { c.ctes.pop()? } catch { std.NotFound { .. } => break }
+    }
+    move out
+}
+
+priv fn Checker.check_create_table(mut c: Checker, ct: CreateTableStmt) {
+    for i in 0u64..ct.columns.len() {
+        for j in (i + 1u64)..ct.columns.len() {
+            if str_eq_ci(ct.columns[i].name.value, ct.columns[j].name.value) {
+                c.emit(.DuplicateColumn, "duplicate column name in CREATE TABLE", ct.columns[j].name.span)
+            }
+        }
+    }
+}
+
+priv fn Checker.check_insert(mut c: Checker, arena: AstArena, ins: InsertStmt) {
+    let td = match c.lookup_table(ins.table.value) {
+        .Some(t) => t,
+        .None => {
+            c.emit(.UnknownTable, "target table of INSERT not found in schema catalog", ins.table.span)
+            return
+        }
+    }
+
+    let target_cols: Vec<CatalogColumn> = []
+    if ins.columns.len() == 0u64 {
+        target_cols = clone_catalog_cols(td.columns)
+    } else {
+        for i in 0u64..ins.columns.len() {
+            let cname = ins.columns[i]
+            for j in 0u64..i {
+                if str_eq_ci(ins.columns[j].value, cname.value) {
+                    c.emit(.DuplicateColumn, "duplicate column in INSERT column list", cname.span)
+                }
+            }
+            let found = for ci in 0u64..td.columns.len() {
+                if str_eq_ci(td.columns[ci].name, cname.value) {
+                    target_cols.push(CatalogColumn.new(td.columns[ci].name, td.columns[ci].col_type, td.columns[ci].constraints))
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                c.emit(.UnknownColumn, "column in INSERT list not found on target table", cname.span)
+            }
+        }
+    }
+
+    let empty_scope: Vec<ScopeBinding> = []
+    let empty_aliases: Vec<TypedColumn> = []
+    let empty_gb: Vec<u32> = []
+    for r in 0u64..ins.rows.len() {
+        let row = ins.rows[r]
+        if row.len() != target_cols.len() {
+            let row_sp = if row.len() > 0u64 { arena.exprs[row[0].to_u64()].span } else { ins.span }
+            c.emit(.ArityMismatch, "INSERT VALUES tuple length does not match target column count", row_sp)
+        } else {
+            for i in 0u64..row.len() {
+                let eid = row[i]
+                let ety = c.check_expr(arena, eid, empty_scope, empty_aliases, empty_gb, .DmlValue, .NonGrouped, .OutsideAgg)
+                let col = target_cols[i]
+                let esp = arena.exprs[eid.to_u64()].span
+                if ety == .Null && col.constraints.not_null {
+                    c.emit(.NullConstraint, "NULL value violates NOT NULL constraint", esp)
+                } else if !types_compatible(col.col_type, ety) {
+                    c.emit(.TypeMismatch, "INSERT value type is incompatible with target column", esp)
+                }
+            }
+        }
+    }
+}
+
+priv fn Checker.check_update(mut c: Checker, arena: AstArena, upd: UpdateStmt) {
+    let td = match c.lookup_table(upd.table.value) {
+        .Some(t) => t,
+        .None => {
+            c.emit(.UnknownTable, "target table of UPDATE not found in schema catalog", upd.table.span)
+            return
+        }
+    }
+    let scope: Vec<ScopeBinding> = [ScopeBinding { alias: td.name.clone(), columns: clone_catalog_cols(td.columns) }]
+    let empty_aliases: Vec<TypedColumn> = []
+    let empty_gb: Vec<u32> = []
+
+    for i in 0u64..upd.assignments.len() {
+        let a = upd.assignments[i]
+        let val_ty = c.check_expr(arena, a.value, scope, empty_aliases, empty_gb, .DmlValue, .NonGrouped, .OutsideAgg)
+        let found = false
+        for ci in 0u64..td.columns.len() {
+            if str_eq_ci(td.columns[ci].name, a.column.value) {
+                found = true
+                let col = td.columns[ci]
+                let vsp = arena.exprs[a.value.to_u64()].span
+                if val_ty == .Null && col.constraints.not_null {
+                    c.emit(.NullConstraint, "NULL assignment violates NOT NULL constraint", vsp)
+                } else if !types_compatible(col.col_type, val_ty) {
+                    c.emit(.TypeMismatch, "UPDATE assignment type is incompatible with target column", vsp)
+                }
+                break
+            }
+        }
+        if !found {
+            c.emit(.UnknownColumn, "column in UPDATE SET not found on target table", a.column.span)
+        }
+    }
+
+    if upd.where_expr != NONE_IDX {
+        let wt = c.check_expr(arena, upd.where_expr, scope, empty_aliases, empty_gb, .WhereClause, .NonGrouped, .OutsideAgg)
+        if !is_bool_compatible(wt) {
+            c.emit(.TypeMismatch, "UPDATE WHERE predicate must be boolean", arena.exprs[upd.where_expr.to_u64()].span)
+        }
+    }
+}
+
+priv fn Checker.check_delete(mut c: Checker, arena: AstArena, del: DeleteStmt) {
+    let td = match c.lookup_table(del.table.value) {
+        .Some(t) => t,
+        .None => {
+            c.emit(.UnknownTable, "target table of DELETE not found in schema catalog", del.table.span)
+            return
+        }
+    }
+    if del.where_expr != NONE_IDX {
+        let scope: Vec<ScopeBinding> = [ScopeBinding { alias: td.name.clone(), columns: clone_catalog_cols(td.columns) }]
+        let empty_aliases: Vec<TypedColumn> = []
+        let empty_gb: Vec<u32> = []
+        let wt = c.check_expr(arena, del.where_expr, scope, empty_aliases, empty_gb, .WhereClause, .NonGrouped, .OutsideAgg)
+        if !is_bool_compatible(wt) {
+            c.emit(.TypeMismatch, "DELETE WHERE predicate must be boolean", arena.exprs[del.where_expr.to_u64()].span)
+        }
+    }
+}
+
+/// Statically type-check and resolve a parsed SQL statement against `catalog`, returning output columns and span-accurate diagnostics.
+pub fn check_query(stmt: SqlStmt, catalog: SchemaCatalog) -> CheckReport {
+    let c = Checker {
+        catalog: clone_catalog(catalog),
+        ctes: [],
+        diags: [],
+    }
+    let cols: Vec<TypedColumn> = match stmt.kind {
+        .Query(qid) => c.check_query_spec(stmt.arena, qid),
+        .CreateTable(ct) => {
+            c.check_create_table(ct)
+            []
+        }
+        .Insert(ins) => {
+            c.check_insert(stmt.arena, ins)
+            []
+        }
+        .Update(upd) => {
+            c.check_update(stmt.arena, upd)
+            []
+        }
+        .Delete(del) => {
+            c.check_delete(stmt.arena, del)
+            []
+        }
+    }
+    CheckReport {
+        result_columns: move cols,
+        diagnostics: move c.diags,
+    }
+}
+
+/// Parse and statically type-check SQL source text against `catalog` in one step.
+pub fn check_sql(sql: str, catalog: SchemaCatalog) -> Result<CheckReport, SqlError> {
+    let stmt = parse_stmt(sql)?
+    .Ok(check_query(stmt, catalog))
+}

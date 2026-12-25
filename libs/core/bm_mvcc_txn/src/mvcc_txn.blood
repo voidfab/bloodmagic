@@ -1,0 +1,1639 @@
+// SPDX-License-Identifier: MIT
+namespace bm_mvcc_txn
+
+/// Sentinel transaction ID representing no transaction.
+pub const NONE_TXN: u64 = 0u64
+/// Sentinel version index representing the end of a version chain.
+pub const NONE_VERSION: u64 = 0xFFFFFFFFFFFFFFFFu64
+/// Hard upper bound on distinct keys tracked by a single `MvccStore`.
+pub const MAX_KEYS: u64 = 65536u64
+/// Hard upper bound on tuple versions allocated in a single `MvccStore`.
+pub const MAX_VERSIONS: u64 = 262144u64
+/// Hard upper bound on transactions created in a single `MvccStore`.
+pub const MAX_TXNS: u64 = 65536u64
+/// Hard upper bound on nested savepoints per transaction.
+pub const MAX_SAVEPOINTS_PER_TXN: u64 = 128u64
+
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+
+/// Transaction isolation level supported by `MvccStore`.
+@derive(Copy, Eq, Show)
+pub enum IsolationLevel {
+    /// Each statement obtains a fresh MVCC snapshot of committed data.
+    ReadCommitted,
+    /// Fixed snapshot at transaction start with First-Committer-Wins write-write checks.
+    SnapshotIsolation,
+    /// Full Serializable Snapshot Isolation with SIREAD locks and rw-antidependency pivot detection.
+    SerializableSsi,
+}
+
+/// Lifecycle state of a transaction in the transaction status table.
+@derive(Copy, Eq, Show)
+pub enum TxnStatus {
+    Active,
+    Committed { commit_ts: u64 },
+    Aborted,
+}
+
+/// Discriminator for a multi-version tuple slot.
+@derive(Copy, Eq, Show)
+pub enum VersionKind {
+    Live,
+    Deleted,
+}
+
+/// Granularity of an SSI predicate read lock (`SIREAD`).
+@derive(Copy, Eq, Show)
+pub enum SiReadKind {
+    Key,
+    Range,
+    FullScan,
+}
+
+/// Error variants returned by MVCC transaction and verification APIs.
+@derive(Copy, Eq, Show)
+pub enum MvccError {
+    UnknownTxn,
+    TxnNotActive,
+    WriteWriteConflict,
+    SerializationFailure,
+    SavepointNotFound,
+    DuplicateSavepoint,
+    InvalidRange,
+    CapacityExceeded,
+    InvariantViolation,
+}
+
+/// PostgreSQL-style MVCC visibility snapshot.
+pub struct Snapshot {
+    /// Oldest active transaction ID at snapshot time (or `xmax` if none active).
+    pub xmin: u64,
+    /// First unassigned transaction ID at snapshot time; any `xid >= xmax` is invisible.
+    pub xmax: u64,
+    /// Sorted list of transaction IDs active when the snapshot was taken.
+    pub active_txns: Vec<u64>,
+}
+
+/// Public view of a versioned tuple in a key's MVCC version chain.
+pub struct TupleVersion {
+    pub version_id: u64,
+    pub key: str,
+    pub value: str,
+    pub kind: VersionKind,
+    pub xmin: u64,
+    pub xmax: u64,
+    pub prev_version: u64,
+}
+
+/// Owned key-value pair returned by range and full scans.
+pub struct KvPair {
+    pub key: str,
+    pub value: str,
+}
+
+/// Directed `rw`-antidependency edge `from_txn -rw-> to_txn`.
+@derive(Copy, Eq)
+pub struct RwConflictEdge {
+    pub from_txn: u64,
+    pub to_txn: u64,
+}
+
+/// Deterministic inspection snapshot of the active SSI `rw`-conflict graph.
+pub struct ConflictGraph {
+    pub edges: Vec<RwConflictEdge>,
+    pub in_conflict_txns: Vec<u64>,
+    pub out_conflict_txns: Vec<u64>,
+    pub pivot_txns: Vec<u64>,
+}
+
+/// Public view of a live `SIREAD` predicate/key/range lock.
+pub struct SiReadLockInfo {
+    pub txn_id: u64,
+    pub kind: SiReadKind,
+    pub start_key: str,
+    pub end_key: str,
+}
+
+/// Summary counters returned by `MvccStore.vacuum`.
+@derive(Copy, Eq)
+pub struct VacuumStats {
+    pub versions_reclaimed: u64,
+    pub chains_compacted: u64,
+    pub live_versions_remaining: u64,
+    pub effective_horizon_ts: u64,
+}
+
+priv struct InternalVersion {
+    version_id: u64,
+    key: str,
+    value: str,
+    kind: VersionKind,
+    xmin: u64,
+    xmax: u64,
+    xmin_cid: u64,
+    xmax_cid: u64,
+    prev_version: u64,
+    rolled_back: bool,
+    reclaimed: bool,
+}
+
+priv struct KeyChain {
+    key: str,
+    head: u64,
+}
+
+priv struct WriteRecord {
+    key: str,
+    cid: u64,
+    write_snap: Snapshot,
+    rolled_back: bool,
+}
+
+priv struct SavepointEntry {
+    name: str,
+    saved_cid: u64,
+}
+
+priv struct TxnRecord {
+    txn_id: u64,
+    level: IsolationLevel,
+    status: TxnStatus,
+    snap: Snapshot,
+    next_cid: u64,
+    writes: Vec<WriteRecord>,
+    savepoints: Vec<SavepointEntry>,
+    siread_released: bool,
+}
+
+priv struct SiReadLock {
+    txn_id: u64,
+    kind: SiReadKind,
+    start_key: str,
+    end_key: str,
+    active: bool,
+}
+
+/// Pure multi-version concurrency control store supporting RC, SI, and true SSI.
+pub struct MvccStore {
+    next_txn_id: u64,
+    commit_seq: u64,
+    txns: Vec<TxnRecord>,
+    versions: Vec<InternalVersion>,
+    chains: Vec<KeyChain>,
+    siread_locks: Vec<SiReadLock>,
+    rw_edges: Vec<RwConflictEdge>,
+}
+
+/// Returns a stable lowercase snake_case label for `err`.
+pub fn mvcc_error_label(err: MvccError) -> str {
+    match err {
+        .UnknownTxn => "unknown_txn",
+        .TxnNotActive => "txn_not_active",
+        .WriteWriteConflict => "write_write_conflict",
+        .SerializationFailure => "serialization_failure",
+        .SavepointNotFound => "savepoint_not_found",
+        .DuplicateSavepoint => "duplicate_savepoint",
+        .InvalidRange => "invalid_range",
+        .CapacityExceeded => "capacity_exceeded",
+        .InvariantViolation => "invariant_violation",
+    }
+}
+
+/// Returns a stable lowercase snake_case label for `level`.
+pub fn isolation_label(level: IsolationLevel) -> str {
+    match level {
+        .ReadCommitted => "read_committed",
+        .SnapshotIsolation => "snapshot_isolation",
+        .SerializableSsi => "serializable_ssi",
+    }
+}
+
+priv fn str_cmp(a: str, b: str) -> i64 {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    for i in 0u64..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return -1i64
+        }
+        if ba > bb {
+            return 1i64
+        }
+    }
+    if na < nb {
+        -1i64
+    } else if na > nb {
+        1i64
+    } else {
+        0i64
+    }
+}
+
+priv fn clone_u64_vec(src: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn clone_snapshot(snap: Snapshot) -> Snapshot {
+    Snapshot {
+        xmin: snap.xmin,
+        xmax: snap.xmax,
+        active_txns: clone_u64_vec(snap.active_txns),
+    }
+}
+
+priv fn vec_contains_u64(xs: Vec<u64>, target: u64) -> bool {
+    let lo = 0u64
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = xs[mid]
+        if v == target {
+            return true
+        }
+        if v < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+priv fn insert_sorted_unique_u64(mut xs: Vec<u64>, target: u64) {
+    let lo = 0u64
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = xs[mid]
+        if v == target {
+            return
+        }
+        if v < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    xs.push(target)
+    let i = xs.len() - 1u64
+    while i > lo {
+        xs[i] = xs[i - 1u64]
+        i -= 1u64
+    }
+    xs[lo] = target
+}
+
+priv fn find_chain_idx(store: MvccStore, key: str) -> Option<u64> {
+    let lo = 0u64
+    let hi = store.chains.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = str_cmp(store.chains[mid].key, key)
+        if c == 0i64 {
+            return .Some(mid)
+        }
+        if c < 0i64 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn ensure_chain_idx(mut store: MvccStore, key: str) -> Result<u64, MvccError> {
+    let lo = 0u64
+    let hi = store.chains.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = str_cmp(store.chains[mid].key, key)
+        if c == 0i64 {
+            return .Ok(mid)
+        }
+        if c < 0i64 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if store.chains.len() >= MAX_KEYS {
+        return .Err(.CapacityExceeded)
+    }
+    store.chains.push(KeyChain { key: key.clone(), head: NONE_VERSION })
+    let i = store.chains.len() - 1u64
+    while i > lo {
+        store.chains[i] = KeyChain {
+            key: store.chains[i - 1u64].key.clone(),
+            head: store.chains[i - 1u64].head,
+        }
+        i -= 1u64
+    }
+    store.chains[lo] = KeyChain { key: key.clone(), head: NONE_VERSION }
+    .Ok(lo)
+}
+
+priv fn is_valid_txn(store: MvccStore, txn_id: u64) -> bool {
+    txn_id != NONE_TXN && txn_id <= store.txns.len()
+}
+
+priv fn require_active_txn(store: MvccStore, txn_id: u64) -> Result<u64, MvccError> {
+    if !is_valid_txn(store, txn_id) {
+        return .Err(.UnknownTxn)
+    }
+    let idx = txn_id - 1u64
+    match store.txns[idx].status {
+        .Active => .Ok(idx),
+        _ => .Err(.TxnNotActive),
+    }
+}
+
+priv fn is_txn_committed(store: MvccStore, txn_id: u64) -> bool {
+    if !is_valid_txn(store, txn_id) {
+        return false
+    }
+    match store.txns[txn_id - 1u64].status {
+        .Committed { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn is_txn_aborted(store: MvccStore, txn_id: u64) -> bool {
+    if !is_valid_txn(store, txn_id) {
+        return true
+    }
+    match store.txns[txn_id - 1u64].status {
+        .Aborted => true,
+        _ => false,
+    }
+}
+
+priv fn txn_commit_ts(store: MvccStore, txn_id: u64) -> Option<u64> {
+    if !is_valid_txn(store, txn_id) {
+        return .None
+    }
+    match store.txns[txn_id - 1u64].status {
+        .Committed { commit_ts } => .Some(commit_ts),
+        _ => .None,
+    }
+}
+
+priv fn is_txn_read_only(store: MvccStore, txn_id: u64) -> bool {
+    if !is_valid_txn(store, txn_id) {
+        return true
+    }
+    let idx = txn_id - 1u64
+    for i in 0u64..store.txns[idx].writes.len() {
+        if !store.txns[idx].writes[i].rolled_back {
+            return false
+        }
+    }
+    true
+}
+
+priv fn take_snapshot(store: MvccStore) -> Snapshot {
+    let active: Vec<u64> = []
+    for i in 0u64..store.txns.len() {
+        match store.txns[i].status {
+            .Active => active.push(store.txns[i].txn_id),
+            _ => {}
+        }
+    }
+    let xmax = store.next_txn_id
+    let xmin = if active.len() > 0u64 { active[0u64] } else { xmax }
+    Snapshot { xmin: xmin, xmax: xmax, active_txns: move active }
+}
+
+priv fn xid_committed_in_snapshot(store: MvccStore, xid: u64, snap: Snapshot) -> bool {
+    if !is_txn_committed(store, xid) {
+        return false
+    }
+    if xid >= snap.xmax {
+        return false
+    }
+    if xid < snap.xmin {
+        return true
+    }
+    !vec_contains_u64(snap.active_txns, xid)
+}
+
+priv fn version_visible_to(
+    store: MvccStore,
+    vid: u64,
+    reader_txn_id: u64,
+    snap: Snapshot,
+) -> bool {
+    let v = store.versions[vid]
+    if v.reclaimed || v.rolled_back {
+        return false
+    }
+    let xmin_vis = if v.xmin == reader_txn_id {
+        true
+    } else {
+        xid_committed_in_snapshot(store, v.xmin, snap)
+    }
+    if !xmin_vis {
+        return false
+    }
+    if v.xmax == NONE_TXN {
+        return true
+    }
+    let xmax_vis = if v.xmax == reader_txn_id {
+        true
+    } else {
+        xid_committed_in_snapshot(store, v.xmax, snap)
+    }
+    !xmax_vis
+}
+
+priv fn read_visible_value_from_chain(
+    store: MvccStore,
+    chain_idx: u64,
+    reader_txn_id: u64,
+    snap: Snapshot,
+) -> Option<str> {
+    let cur = store.chains[chain_idx].head
+    while cur != NONE_VERSION {
+        if version_visible_to(store, cur, reader_txn_id, snap) {
+            return match store.versions[cur].kind {
+                .Live => .Some(store.versions[cur].value.clone()),
+                .Deleted => .None,
+            }
+        }
+        cur = store.versions[cur].prev_version
+    }
+    .None
+}
+
+priv fn lock_covers_key(lock: SiReadLock, key: str) -> bool {
+    if !lock.active {
+        return false
+    }
+    match lock.kind {
+        .Key => lock.start_key == key,
+        .Range => str_cmp(lock.start_key, key) <= 0i64 && str_cmp(key, lock.end_key) <= 0i64,
+        .FullScan => true,
+    }
+}
+
+priv fn add_siread_lock(
+    mut store: MvccStore,
+    txn_id: u64,
+    kind: SiReadKind,
+    start_key: str,
+    end_key: str,
+) {
+    for i in 0u64..store.siread_locks.len() {
+        let lk = store.siread_locks[i]
+        if lk.active && lk.txn_id == txn_id && lk.kind == kind
+            && lk.start_key == start_key && lk.end_key == end_key
+        {
+            return
+        }
+    }
+    store.siread_locks.push(SiReadLock {
+        txn_id: txn_id,
+        kind: kind,
+        start_key: start_key.clone(),
+        end_key: end_key.clone(),
+        active: true,
+    })
+}
+
+priv fn record_rw_edge(mut store: MvccStore, from_txn: u64, to_txn: u64) {
+    if from_txn == to_txn || is_txn_aborted(store, from_txn) || is_txn_aborted(store, to_txn) {
+        return
+    }
+    for i in 0u64..store.rw_edges.len() {
+        if store.rw_edges[i].from_txn == from_txn && store.rw_edges[i].to_txn == to_txn {
+            return
+        }
+    }
+    store.rw_edges.push(RwConflictEdge { from_txn: from_txn, to_txn: to_txn })
+}
+
+priv fn record_read_conflicts_on_chain(
+    mut store: MvccStore,
+    reader_txn_id: u64,
+    chain_idx: u64,
+) {
+    let reader_snap = clone_snapshot(store.txns[reader_txn_id - 1u64].snap)
+    let cur = store.chains[chain_idx].head
+    while cur != NONE_VERSION {
+        let v = store.versions[cur]
+        if !v.reclaimed && !v.rolled_back && v.xmin != reader_txn_id {
+            let writer = v.xmin
+            if !is_txn_aborted(store, writer) && !xid_committed_in_snapshot(store, writer, reader_snap) {
+                record_rw_edge(mut store, reader_txn_id, writer)
+            }
+        }
+        cur = v.prev_version
+    }
+}
+
+priv fn record_write_conflicts_for_key(
+    mut store: MvccStore,
+    writer_txn_id: u64,
+    key: str,
+) {
+    let lock_count = store.siread_locks.len()
+    for i in 0u64..lock_count {
+        let lk = store.siread_locks[i]
+        if lk.active && lk.txn_id != writer_txn_id && lock_covers_key(lk, key) {
+            let reader = lk.txn_id
+            if !is_txn_aborted(store, reader) {
+                let reader_snap = clone_snapshot(store.txns[reader - 1u64].snap)
+                if !xid_committed_in_snapshot(store, writer_txn_id, reader_snap) {
+                    record_rw_edge(mut store, reader, writer_txn_id)
+                }
+            }
+        }
+    }
+}
+
+priv fn release_txn_siread_locks(mut store: MvccStore, txn_id: u64) {
+    for i in 0u64..store.siread_locks.len() {
+        if store.siread_locks[i].txn_id == txn_id {
+            store.siread_locks[i].active = false
+        }
+    }
+    if is_valid_txn(store, txn_id) {
+        store.txns[txn_id - 1u64].siread_released = true
+    }
+}
+
+priv fn has_overlapping_active_txn(store: MvccStore, committed_txn_id: u64) -> bool {
+    for i in 0u64..store.txns.len() {
+        match store.txns[i].status {
+            .Active => {
+                if !xid_committed_in_snapshot(store, committed_txn_id, store.txns[i].snap) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn cleanup_expired_siread_locks(mut store: MvccStore) {
+    let n = store.txns.len()
+    for i in 0u64..n {
+        if !store.txns[i].siread_released {
+            let tid = store.txns[i].txn_id
+            match store.txns[i].status {
+                .Aborted => {
+                    release_txn_siread_locks(mut store, tid)
+                }
+                .Committed { .. } => {
+                    if !has_overlapping_active_txn(store, tid) {
+                        release_txn_siread_locks(mut store, tid)
+                    }
+                }
+                .Active => {}
+            }
+        }
+    }
+}
+
+priv fn abort_txn_internal(mut store: MvccStore, txn_id: u64) {
+    let idx = txn_id - 1u64
+    store.txns[idx].status = .Aborted
+    store.txns[idx].savepoints = []
+    release_txn_siread_locks(mut store, txn_id)
+    cleanup_expired_siread_locks(mut store)
+}
+
+priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_fcw_conflict(store: MvccStore, txn_id: u64) -> bool {
+    let idx = txn_id - 1u64
+    let seen_keys: Vec<str> = []
+    for i in 0u64..store.txns[idx].writes.len() {
+        let w = store.txns[idx].writes[i]
+        if w.rolled_back || vec_contains_str(seen_keys, w.key) {
+            continue
+        }
+        seen_keys.push(w.key.clone())
+        match find_chain_idx(store, w.key) {
+            .Some(cidx) => {
+                let cur = store.chains[cidx].head
+                while cur != NONE_VERSION {
+                    let v = store.versions[cur]
+                    if !v.reclaimed && !v.rolled_back && v.xmin != txn_id {
+                        if is_txn_committed(store, v.xmin)
+                            && !xid_committed_in_snapshot(store, v.xmin, w.write_snap)
+                        {
+                            return true
+                        }
+                    }
+                    cur = v.prev_version
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn check_ssi_dangerous_structure(store: MvccStore, txn_id: u64) -> bool {
+    let edge_count = store.rw_edges.len()
+    // Case 1: txn_id is the pivot T2 in T1 -rw-> txn_id -rw-> T3 where T3 is already Committed.
+    for i in 0u64..edge_count {
+        let e_in = store.rw_edges[i]
+        if e_in.to_txn != txn_id || is_txn_aborted(store, e_in.from_txn) {
+            continue
+        }
+        let t1 = e_in.from_txn
+        for j in 0u64..edge_count {
+            let e_out = store.rw_edges[j]
+            if e_out.from_txn != txn_id {
+                continue
+            }
+            let t3 = e_out.to_txn
+            match txn_commit_ts(store, t3) {
+                .Some(t3_ts) => {
+                    // Safe read-only optimization: a read-only T1 that committed strictly before T3
+                    // cannot have any path from T3 back to T1.
+                    let safe_ro = if is_txn_read_only(store, t1) {
+                        match txn_commit_ts(store, t1) {
+                            .Some(t1_ts) => t1_ts < t3_ts,
+                            .None => false,
+                        }
+                    } else {
+                        false
+                    }
+                    if !safe_ro {
+                        return true
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    // Case 2: txn_id is the near side T1 in txn_id -rw-> T2 -rw-> T3 where both T2 and T3
+    // already committed with T3 committing before T2.
+    let self_ro = is_txn_read_only(store, txn_id)
+    let self_snap = store.txns[txn_id - 1u64].snap
+    for i in 0u64..edge_count {
+        let e1 = store.rw_edges[i]
+        if e1.from_txn != txn_id {
+            continue
+        }
+        let t2 = e1.to_txn
+        match txn_commit_ts(store, t2) {
+            .Some(t2_ts) => {
+                for j in 0u64..edge_count {
+                    let e2 = store.rw_edges[j]
+                    if e2.from_txn != t2 {
+                        continue
+                    }
+                    let t3 = e2.to_txn
+                    match txn_commit_ts(store, t3) {
+                        .Some(t3_ts) => {
+                            if t3_ts < t2_ts {
+                                if self_ro && !xid_committed_in_snapshot(store, t3, self_snap) {
+                                    continue
+                                }
+                                return true
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn mark_superseded_committed_versions(mut store: MvccStore, txn_id: u64) {
+    let idx = txn_id - 1u64
+    let seen_keys: Vec<str> = []
+    for i in 0u64..store.txns[idx].writes.len() {
+        let w = store.txns[idx].writes[i]
+        if w.rolled_back || vec_contains_str(seen_keys, w.key) {
+            continue
+        }
+        seen_keys.push(w.key.clone())
+        match find_chain_idx(store, w.key) {
+            .Some(cidx) => {
+                let cur = store.chains[cidx].head
+                while cur != NONE_VERSION {
+                    let v = store.versions[cur]
+                    if !v.reclaimed && !v.rolled_back && v.xmin != txn_id
+                        && is_txn_committed(store, v.xmin) && v.xmax == NONE_TXN
+                    {
+                        store.versions[cur].xmax = txn_id
+                        break
+                    }
+                    cur = v.prev_version
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn refresh_rc_snapshot_if_needed(mut store: MvccStore, idx: u64) {
+    match store.txns[idx].level {
+        .ReadCommitted => {
+            store.txns[idx].snap = take_snapshot(store)
+        }
+        _ => {}
+    }
+}
+
+/// Constructs an empty MVCC & SSI transaction store.
+pub fn MvccStore.new() -> MvccStore {
+    MvccStore {
+        next_txn_id: 1u64,
+        commit_seq: 0u64,
+        txns: [],
+        versions: [],
+        chains: [],
+        siread_locks: [],
+        rw_edges: [],
+    }
+}
+
+/// Starts a new transaction at `level` and returns its monotonic transaction ID.
+pub fn MvccStore.begin(mut store: MvccStore, level: IsolationLevel) -> u64 {
+    let tid = store.next_txn_id
+    store.next_txn_id += 1u64
+    let placeholder_snap = Snapshot { xmin: tid, xmax: store.next_txn_id, active_txns: [] }
+    store.txns.push(TxnRecord {
+        txn_id: tid,
+        level: level,
+        status: .Active,
+        snap: placeholder_snap,
+        next_cid: 0u64,
+        writes: [],
+        savepoints: [],
+        siread_released: false,
+    })
+    let snap = take_snapshot(store)
+    store.txns[tid - 1u64].snap = snap
+    tid
+}
+
+/// Starts a new `ReadCommitted` transaction.
+pub fn MvccStore.begin_read_committed(mut store: MvccStore) -> u64 {
+    store.begin(.ReadCommitted)
+}
+
+/// Starts a new `SnapshotIsolation` transaction.
+pub fn MvccStore.begin_snapshot(mut store: MvccStore) -> u64 {
+    store.begin(.SnapshotIsolation)
+}
+
+/// Starts a new `SerializableSsi` transaction.
+pub fn MvccStore.begin_ssi(mut store: MvccStore) -> u64 {
+    store.begin(.SerializableSsi)
+}
+
+/// Reads the visible value of `key` for `txn_id`, acquiring a `SIREAD` key lock under SSI.
+pub fn MvccStore.get(
+    mut store: MvccStore,
+    txn_id: u64,
+    key: str,
+) -> Result<Option<str>, MvccError> {
+    let idx = require_active_txn(store, txn_id)?
+    refresh_rc_snapshot_if_needed(mut store, idx)
+    let is_ssi = store.txns[idx].level == .SerializableSsi
+    if is_ssi {
+        add_siread_lock(mut store, txn_id, .Key, key, key)
+    }
+    let copt = find_chain_idx(store, key)
+    match copt {
+        .Some(cidx) => {
+            if is_ssi {
+                record_read_conflicts_on_chain(mut store, txn_id, cidx)
+            }
+            let snap = clone_snapshot(store.txns[idx].snap)
+            .Ok(read_visible_value_from_chain(store, cidx, txn_id, snap))
+        }
+        .None => .Ok(.None),
+    }
+}
+
+/// Returns whether `key` currently has a visible live value for `txn_id`.
+pub fn MvccStore.exists(
+    mut store: MvccStore,
+    txn_id: u64,
+    key: str,
+) -> Result<bool, MvccError> {
+    let res = store.get(txn_id, key)?
+    match res {
+        .Some(_) => .Ok(true),
+        .None => .Ok(false),
+    }
+}
+
+/// Writes `value` for `key` within `txn_id` and records SSI write-side `rw`-antidependencies.
+pub fn MvccStore.put(
+    mut store: MvccStore,
+    txn_id: u64,
+    key: str,
+    value: str,
+) -> Result<(), MvccError> {
+    let idx = require_active_txn(store, txn_id)?
+    if store.versions.len() >= MAX_VERSIONS {
+        return .Err(.CapacityExceeded)
+    }
+    refresh_rc_snapshot_if_needed(mut store, idx)
+    let w_snap = clone_snapshot(store.txns[idx].snap)
+    let cid = store.txns[idx].next_cid + 1u64
+    store.txns[idx].next_cid = cid
+    let cidx = ensure_chain_idx(mut store, key)?
+    let old_head = store.chains[cidx].head
+    let cur = old_head
+    while cur != NONE_VERSION {
+        let v = store.versions[cur]
+        if v.xmin == txn_id && !v.rolled_back && !v.reclaimed && v.xmax == NONE_TXN {
+            store.versions[cur].xmax = txn_id
+            store.versions[cur].xmax_cid = cid
+            break
+        }
+        cur = v.prev_version
+    }
+    let new_vid = store.versions.len()
+    store.versions.push(InternalVersion {
+        version_id: new_vid,
+        key: key.clone(),
+        value: value.clone(),
+        kind: .Live,
+        xmin: txn_id,
+        xmax: NONE_TXN,
+        xmin_cid: cid,
+        xmax_cid: 0u64,
+        prev_version: old_head,
+        rolled_back: false,
+        reclaimed: false,
+    })
+    store.chains[cidx].head = new_vid
+    store.txns[idx].writes.push(WriteRecord {
+        key: key.clone(),
+        cid: cid,
+        write_snap: w_snap,
+        rolled_back: false,
+    })
+    record_write_conflicts_for_key(mut store, txn_id, key)
+    .Ok(())
+}
+
+/// Deletes `key` within `txn_id`, returning `true` if a live version was visible to delete.
+pub fn MvccStore.delete(
+    mut store: MvccStore,
+    txn_id: u64,
+    key: str,
+) -> Result<bool, MvccError> {
+    let idx = require_active_txn(store, txn_id)?
+    if store.versions.len() >= MAX_VERSIONS {
+        return .Err(.CapacityExceeded)
+    }
+    refresh_rc_snapshot_if_needed(mut store, idx)
+    let is_ssi = store.txns[idx].level == .SerializableSsi
+    let w_snap = clone_snapshot(store.txns[idx].snap)
+    let copt = find_chain_idx(store, key)
+    let existed = match copt {
+        .Some(cidx) => match read_visible_value_from_chain(store, cidx, txn_id, w_snap) {
+            .Some(_) => true,
+            .None => false,
+        },
+        .None => false,
+    }
+    if !existed {
+        if is_ssi {
+            add_siread_lock(mut store, txn_id, .Key, key, key)
+            match copt {
+                .Some(cidx) => record_read_conflicts_on_chain(mut store, txn_id, cidx),
+                .None => {}
+            }
+        }
+        return .Ok(false)
+    }
+    let cid = store.txns[idx].next_cid + 1u64
+    store.txns[idx].next_cid = cid
+    let cidx = ensure_chain_idx(mut store, key)?
+    let old_head = store.chains[cidx].head
+    let cur = old_head
+    while cur != NONE_VERSION {
+        let v = store.versions[cur]
+        if v.xmin == txn_id && !v.rolled_back && !v.reclaimed && v.xmax == NONE_TXN {
+            store.versions[cur].xmax = txn_id
+            store.versions[cur].xmax_cid = cid
+            break
+        }
+        cur = v.prev_version
+    }
+    let new_vid = store.versions.len()
+    store.versions.push(InternalVersion {
+        version_id: new_vid,
+        key: key.clone(),
+        value: "",
+        kind: .Deleted,
+        xmin: txn_id,
+        xmax: NONE_TXN,
+        xmin_cid: cid,
+        xmax_cid: 0u64,
+        prev_version: old_head,
+        rolled_back: false,
+        reclaimed: false,
+    })
+    store.chains[cidx].head = new_vid
+    store.txns[idx].writes.push(WriteRecord {
+        key: key.clone(),
+        cid: cid,
+        write_snap: w_snap,
+        rolled_back: false,
+    })
+    record_write_conflicts_for_key(mut store, txn_id, key)
+    .Ok(true)
+}
+
+/// Scans all visible live keys in inclusive lexicographic range `[start_key, end_key]`,
+/// acquiring a `SIREAD` predicate range lock under SSI.
+pub fn MvccStore.scan_range(
+    mut store: MvccStore,
+    txn_id: u64,
+    start_key: str,
+    end_key: str,
+) -> Result<Vec<KvPair>, MvccError> {
+    let idx = require_active_txn(store, txn_id)?
+    if str_cmp(start_key, end_key) > 0i64 {
+        return .Err(.InvalidRange)
+    }
+    refresh_rc_snapshot_if_needed(mut store, idx)
+    let is_ssi = store.txns[idx].level == .SerializableSsi
+    if is_ssi {
+        add_siread_lock(mut store, txn_id, .Range, start_key, end_key)
+    }
+    let snap = clone_snapshot(store.txns[idx].snap)
+    let out: Vec<KvPair> = []
+    let n_chains = store.chains.len()
+    for cidx in 0u64..n_chains {
+        let k = store.chains[cidx].key.clone()
+        if str_cmp(k, start_key) < 0i64 {
+            continue
+        }
+        if str_cmp(k, end_key) > 0i64 {
+            break
+        }
+        if is_ssi {
+            record_read_conflicts_on_chain(mut store, txn_id, cidx)
+        }
+        match read_visible_value_from_chain(store, cidx, txn_id, snap) {
+            .Some(v) => out.push(KvPair { key: k, value: v }),
+            .None => {}
+        }
+    }
+    .Ok(move out)
+}
+
+/// Scans all visible live keys in sorted order, acquiring a full-scan `SIREAD` lock under SSI.
+pub fn MvccStore.scan_all(
+    mut store: MvccStore,
+    txn_id: u64,
+) -> Result<Vec<KvPair>, MvccError> {
+    let idx = require_active_txn(store, txn_id)?
+    refresh_rc_snapshot_if_needed(mut store, idx)
+    let is_ssi = store.txns[idx].level == .SerializableSsi
+    if is_ssi {
+        add_siread_lock(mut store, txn_id, .FullScan, "", "")
+    }
+    let snap = clone_snapshot(store.txns[idx].snap)
+    let out: Vec<KvPair> = []
+    let n_chains = store.chains.len()
+    for cidx in 0u64..n_chains {
+        if is_ssi {
+            record_read_conflicts_on_chain(mut store, txn_id, cidx)
+        }
+        match read_visible_value_from_chain(store, cidx, txn_id, snap) {
+            .Some(v) => out.push(KvPair { key: store.chains[cidx].key.clone(), value: v }),
+            .None => {}
+        }
+    }
+    .Ok(move out)
+}
+
+/// Creates a named savepoint within active transaction `txn_id`.
+pub fn MvccStore.savepoint(
+    mut store: MvccStore,
+    txn_id: u64,
+    name: str,
+) -> Result<(), MvccError> {
+    let idx = require_active_txn(store, txn_id)?
+    if store.txns[idx].savepoints.len() >= MAX_SAVEPOINTS_PER_TXN {
+        return .Err(.CapacityExceeded)
+    }
+    for i in 0u64..store.txns[idx].savepoints.len() {
+        if store.txns[idx].savepoints[i].name == name {
+            return .Err(.DuplicateSavepoint)
+        }
+    }
+    let cid = store.txns[idx].next_cid
+    store.txns[idx].savepoints.push(SavepointEntry { name: name.clone(), saved_cid: cid })
+    .Ok(())
+}
+
+/// Rolls back all writes made by `txn_id` after savepoint `name`, retaining the savepoint
+/// and any `SIREAD` locks acquired prior to rollback.
+pub fn MvccStore.rollback_to_savepoint(
+    mut store: MvccStore,
+    txn_id: u64,
+    name: str,
+) -> Result<(), MvccError> {
+    let idx = require_active_txn(store, txn_id)?
+    let found = NONE_VERSION
+    for i in 0u64..store.txns[idx].savepoints.len() {
+        if store.txns[idx].savepoints[i].name == name {
+            found = i
+            break
+        }
+    }
+    if found == NONE_VERSION {
+        return .Err(.SavepointNotFound)
+    }
+    let saved_cid = store.txns[idx].savepoints[found].saved_cid
+    let kept: Vec<SavepointEntry> = []
+    for i in 0u64..(found + 1u64) {
+        kept.push(SavepointEntry {
+            name: store.txns[idx].savepoints[i].name.clone(),
+            saved_cid: store.txns[idx].savepoints[i].saved_cid,
+        })
+    }
+    store.txns[idx].savepoints = move kept
+    for i in 0u64..store.versions.len() {
+        if store.versions[i].xmin == txn_id && store.versions[i].xmin_cid > saved_cid {
+            store.versions[i].rolled_back = true
+        }
+        if store.versions[i].xmax == txn_id && store.versions[i].xmax_cid > saved_cid {
+            store.versions[i].xmax = NONE_TXN
+            store.versions[i].xmax_cid = 0u64
+        }
+    }
+    for i in 0u64..store.txns[idx].writes.len() {
+        if store.txns[idx].writes[i].cid > saved_cid {
+            store.txns[idx].writes[i].rolled_back = true
+        }
+    }
+    .Ok(())
+}
+
+/// Releases savepoint `name` (and any inner nested savepoints) without rolling back writes.
+pub fn MvccStore.release_savepoint(
+    mut store: MvccStore,
+    txn_id: u64,
+    name: str,
+) -> Result<(), MvccError> {
+    let idx = require_active_txn(store, txn_id)?
+    let found = NONE_VERSION
+    for i in 0u64..store.txns[idx].savepoints.len() {
+        if store.txns[idx].savepoints[i].name == name {
+            found = i
+            break
+        }
+    }
+    if found == NONE_VERSION {
+        return .Err(.SavepointNotFound)
+    }
+    let kept: Vec<SavepointEntry> = []
+    for i in 0u64..found {
+        kept.push(SavepointEntry {
+            name: store.txns[idx].savepoints[i].name.clone(),
+            saved_cid: store.txns[idx].savepoints[i].saved_cid,
+        })
+    }
+    store.txns[idx].savepoints = move kept
+    .Ok(())
+}
+
+/// Commits `txn_id`, enforcing First-Committer-Wins and (under SSI) serializability checks.
+/// On conflict, `txn_id` is deterministically aborted before returning the error.
+pub fn MvccStore.commit(mut store: MvccStore, txn_id: u64) -> Result<u64, MvccError> {
+    let idx = require_active_txn(store, txn_id)?
+    if check_fcw_conflict(store, txn_id) {
+        abort_txn_internal(mut store, txn_id)
+        return .Err(.WriteWriteConflict)
+    }
+    if store.txns[idx].level == .SerializableSsi {
+        if check_ssi_dangerous_structure(store, txn_id) {
+            abort_txn_internal(mut store, txn_id)
+            return .Err(.SerializationFailure)
+        }
+    }
+    store.commit_seq += 1u64
+    let cts = store.commit_seq
+    store.txns[idx].status = .Committed { commit_ts: cts }
+    store.txns[idx].savepoints = []
+    mark_superseded_committed_versions(mut store, txn_id)
+    cleanup_expired_siread_locks(mut store)
+    .Ok(cts)
+}
+
+/// Explicitly aborts `txn_id`, discarding all of its uncommitted writes and releasing its locks.
+pub fn MvccStore.rollback(mut store: MvccStore, txn_id: u64) -> Result<(), MvccError> {
+    let _ = require_active_txn(store, txn_id)?
+    abort_txn_internal(mut store, txn_id)
+    .Ok(())
+}
+
+priv fn all_active_txns_see(store: MvccStore, committed_xid: u64) -> bool {
+    for i in 0u64..store.txns.len() {
+        match store.txns[i].status {
+            .Active => {
+                if !xid_committed_in_snapshot(store, committed_xid, store.txns[i].snap) {
+                    return false
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn effective_vacuum_horizon(store: MvccStore, oldest_active_ts: u64) -> u64 {
+    let horizon = oldest_active_ts
+    for i in 0u64..store.txns.len() {
+        match store.txns[i].status {
+            .Committed { commit_ts } => {
+                if !all_active_txns_see(store, store.txns[i].txn_id) {
+                    let cap = if commit_ts > 0u64 { commit_ts - 1u64 } else { 0u64 }
+                    if cap < horizon {
+                        horizon = cap
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    horizon
+}
+
+/// Reclaims dead tuple versions (aborted, rolled-back, or superseded at `<= oldest_active_ts`)
+/// while strictly preserving every version still needed by any currently active snapshot.
+pub fn MvccStore.vacuum(mut store: MvccStore, oldest_active_ts: u64) -> VacuumStats {
+    cleanup_expired_siread_locks(mut store)
+    let eff_horizon = effective_vacuum_horizon(store, oldest_active_ts)
+    let reclaimed_count = 0u64
+    let chains_compacted = 0u64
+
+    for cidx in 0u64..store.chains.len() {
+        let orig_head = store.chains[cidx].head
+        let chain_vids: Vec<u64> = []
+        let cur = orig_head
+        while cur != NONE_VERSION {
+            chain_vids.push(cur)
+            cur = store.versions[cur].prev_version
+        }
+        // Decide liveness bottom-up so a tombstone with no older live versions can also be reclaimed.
+        let keep_flags: Vec<bool> = Vec.with_capacity(chain_vids.len())
+        for _ in 0u64..chain_vids.len() {
+            keep_flags.push(true)
+        }
+        let has_older_kept = false
+        let k = chain_vids.len()
+        while k > 0u64 {
+            k -= 1u64
+            let vid = chain_vids[k]
+            let v = store.versions[vid]
+            let dead = if v.reclaimed || v.rolled_back || is_txn_aborted(store, v.xmin) {
+                true
+            } else if v.xmax != NONE_TXN && is_txn_committed(store, v.xmax) {
+                match txn_commit_ts(store, v.xmax) {
+                    .Some(xts) => xts <= eff_horizon && all_active_txns_see(store, v.xmax),
+                    .None => false,
+                }
+            } else if v.kind == .Deleted && !has_older_kept && is_txn_committed(store, v.xmin) {
+                match txn_commit_ts(store, v.xmin) {
+                    .Some(cts) => cts <= eff_horizon && all_active_txns_see(store, v.xmin),
+                    .None => false,
+                }
+            } else {
+                false
+            }
+            if dead {
+                keep_flags[k] = false
+            } else {
+                has_older_kept = true
+            }
+        }
+
+        let chain_changed = false
+        let new_head = NONE_VERSION
+        let prev_kept = NONE_VERSION
+        for i in 0u64..chain_vids.len() {
+            let vid = chain_vids[i]
+            if keep_flags[i] {
+                if new_head == NONE_VERSION {
+                    new_head = vid
+                } else {
+                    store.versions[prev_kept].prev_version = vid
+                }
+                prev_kept = vid
+            } else {
+                chain_changed = true
+                if !store.versions[vid].reclaimed {
+                    store.versions[vid].reclaimed = true
+                    store.versions[vid].prev_version = NONE_VERSION
+                    reclaimed_count += 1u64
+                }
+            }
+        }
+        if prev_kept != NONE_VERSION {
+            store.versions[prev_kept].prev_version = NONE_VERSION
+        }
+        store.chains[cidx].head = new_head
+        if chain_changed {
+            chains_compacted += 1u64
+        }
+    }
+
+    let live_remaining = store.live_version_count()
+    VacuumStats {
+        versions_reclaimed: reclaimed_count,
+        chains_compacted: chains_compacted,
+        live_versions_remaining: live_remaining,
+        effective_horizon_ts: eff_horizon,
+    }
+}
+
+/// Returns the lifecycle status of `txn_id`, or `None` if unknown.
+pub fn MvccStore.txn_status(store: MvccStore, txn_id: u64) -> Option<TxnStatus> {
+    if !is_valid_txn(store, txn_id) {
+        return .None
+    }
+    .Some(store.txns[txn_id - 1u64].status)
+}
+
+/// Returns a copy of `txn_id`'s current MVCC snapshot, or `None` if unknown.
+pub fn MvccStore.txn_snapshot(store: MvccStore, txn_id: u64) -> Option<Snapshot> {
+    if !is_valid_txn(store, txn_id) {
+        return .None
+    }
+    .Some(clone_snapshot(store.txns[txn_id - 1u64].snap))
+}
+
+/// Returns the isolation level of `txn_id`, or `None` if unknown.
+pub fn MvccStore.txn_isolation(store: MvccStore, txn_id: u64) -> Option<IsolationLevel> {
+    if !is_valid_txn(store, txn_id) {
+        return .None
+    }
+    .Some(store.txns[txn_id - 1u64].level)
+}
+
+/// Returns the non-reclaimed MVCC version chain for `key`, ordered newest-to-oldest.
+pub fn MvccStore.version_chain(store: MvccStore, key: str) -> Vec<TupleVersion> {
+    let out: Vec<TupleVersion> = []
+    match find_chain_idx(store, key) {
+        .Some(cidx) => {
+            let cur = store.chains[cidx].head
+            while cur != NONE_VERSION {
+                let v = store.versions[cur]
+                if !v.reclaimed {
+                    out.push(TupleVersion {
+                        version_id: v.version_id,
+                        key: v.key.clone(),
+                        value: v.value.clone(),
+                        kind: v.kind,
+                        xmin: v.xmin,
+                        xmax: v.xmax,
+                        prev_version: v.prev_version,
+                    })
+                }
+                cur = v.prev_version
+            }
+        }
+        .None => {}
+    }
+    move out
+}
+
+/// Returns the number of currently active transactions.
+pub fn MvccStore.active_txn_count(store: MvccStore) -> u64 {
+    let n = 0u64
+    for i in 0u64..store.txns.len() {
+        match store.txns[i].status {
+            .Active => n += 1u64,
+            _ => {}
+        }
+    }
+    n
+}
+
+/// Returns the total number of version slots ever allocated in `store`.
+pub fn MvccStore.total_version_count(store: MvccStore) -> u64 {
+    store.versions.len()
+}
+
+/// Returns the number of un-reclaimed version slots currently retained in `store`.
+pub fn MvccStore.live_version_count(store: MvccStore) -> u64 {
+    let n = 0u64
+    for i in 0u64..store.versions.len() {
+        if !store.versions[i].reclaimed {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Returns the latest monotonic commit timestamp assigned by `store`.
+pub fn MvccStore.current_commit_ts(store: MvccStore) -> u64 {
+    store.commit_seq
+}
+
+/// Returns all currently active `SIREAD` predicate/key/range locks.
+pub fn MvccStore.siread_locks(store: MvccStore) -> Vec<SiReadLockInfo> {
+    let out: Vec<SiReadLockInfo> = []
+    for i in 0u64..store.siread_locks.len() {
+        let lk = store.siread_locks[i]
+        if lk.active {
+            out.push(SiReadLockInfo {
+                txn_id: lk.txn_id,
+                kind: lk.kind,
+                start_key: lk.start_key.clone(),
+                end_key: lk.end_key.clone(),
+            })
+        }
+    }
+    move out
+}
+
+/// Returns the count of currently active `SIREAD` locks across all transactions.
+pub fn MvccStore.siread_lock_count(store: MvccStore) -> u64 {
+    let n = 0u64
+    for i in 0u64..store.siread_locks.len() {
+        if store.siread_locks[i].active {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Returns the count of currently active `SIREAD` locks held by `txn_id`.
+pub fn MvccStore.txn_siread_lock_count(store: MvccStore, txn_id: u64) -> u64 {
+    let n = 0u64
+    for i in 0u64..store.siread_locks.len() {
+        if store.siread_locks[i].active && store.siread_locks[i].txn_id == txn_id {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Returns a deterministic snapshot of the active (non-aborted) SSI `rw`-conflict graph,
+/// including incoming-conflict txns, outgoing-conflict txns, and pivot txns.
+pub fn MvccStore.conflict_graph(store: MvccStore) -> ConflictGraph {
+    let edges: Vec<RwConflictEdge> = []
+    let in_txns: Vec<u64> = []
+    let out_txns: Vec<u64> = []
+    for i in 0u64..store.rw_edges.len() {
+        let e = store.rw_edges[i]
+        if !is_txn_aborted(store, e.from_txn) && !is_txn_aborted(store, e.to_txn) {
+            edges.push(e)
+            insert_sorted_unique_u64(mut out_txns, e.from_txn)
+            insert_sorted_unique_u64(mut in_txns, e.to_txn)
+        }
+    }
+    let pivots: Vec<u64> = []
+    for i in 0u64..in_txns.len() {
+        let tid = in_txns[i]
+        if vec_contains_u64(out_txns, tid) {
+            pivots.push(tid)
+        }
+    }
+    ConflictGraph {
+        edges: move edges,
+        in_conflict_txns: move in_txns,
+        out_conflict_txns: move out_txns,
+        pivot_txns: move pivots,
+    }
+}
+
+/// Verifies structural MVCC version-chain, snapshot, and SSI lock-cleanup invariants.
+pub fn MvccStore.verify_invariants(store: MvccStore) -> Result<(), MvccError> {
+    if store.next_txn_id != store.txns.len() + 1u64 {
+        return .Err(.InvariantViolation)
+    }
+    for i in 0u64..store.txns.len() {
+        let t = store.txns[i]
+        if t.txn_id != i + 1u64 {
+            return .Err(.InvariantViolation)
+        }
+        if t.snap.xmin > t.snap.xmax {
+            return .Err(.InvariantViolation)
+        }
+        for j in 0u64..t.snap.active_txns.len() {
+            let a = t.snap.active_txns[j]
+            if a < t.snap.xmin || a >= t.snap.xmax {
+                return .Err(.InvariantViolation)
+            }
+            if j > 0u64 && t.snap.active_txns[j - 1u64] >= a {
+                return .Err(.InvariantViolation)
+            }
+        }
+    }
+    for cidx in 0u64..store.chains.len() {
+        if cidx > 0u64 && str_cmp(store.chains[cidx - 1u64].key, store.chains[cidx].key) >= 0i64 {
+            return .Err(.InvariantViolation)
+        }
+        let cur = store.chains[cidx].head
+        let prev_seen = NONE_VERSION
+        while cur != NONE_VERSION {
+            if cur >= store.versions.len() {
+                return .Err(.InvariantViolation)
+            }
+            if prev_seen != NONE_VERSION && cur >= prev_seen {
+                return .Err(.InvariantViolation)
+            }
+            let v = store.versions[cur]
+            if v.reclaimed {
+                return .Err(.InvariantViolation)
+            }
+            if v.key != store.chains[cidx].key {
+                return .Err(.InvariantViolation)
+            }
+            prev_seen = cur
+            cur = v.prev_version
+        }
+    }
+    let active_txns = store.active_txn_count()
+    for i in 0u64..store.siread_locks.len() {
+        let lk = store.siread_locks[i]
+        if lk.active {
+            if is_txn_aborted(store, lk.txn_id) {
+                return .Err(.InvariantViolation)
+            }
+            if active_txns == 0u64 {
+                return .Err(.InvariantViolation)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn fnv64_mix_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()).wrapping_mul(FNV64_PRIME)
+}
+
+priv fn fnv64_mix_u64(h_in: u64, v: u64) -> u64 {
+    let h = h_in
+    for i in 0u64..8u64 {
+        h = fnv64_mix_byte(h, ((v >> (i * 8u64)) & 255u64).to_u8())
+    }
+    h
+}
+
+priv fn fnv64_mix_str(h_in: u64, s: str) -> u64 {
+    let h = fnv64_mix_u64(h_in, s.len())
+    for i in 0u64..s.len() {
+        h = fnv64_mix_byte(h, s.byte(i))
+    }
+    h
+}
+
+priv fn fnv64_str(s: str) -> u64 {
+    let h = FNV64_OFFSET
+    for i in 0u64..s.len() {
+        h = fnv64_mix_byte(h, s.byte(i))
+    }
+    h
+}
+
+priv fn bytes_to_str_lossy(move out: std.bytes.Bytes) -> str {
+    out.into_str_lossy()
+}
+
+/// Computes a deterministic 64-bit FNV-1a state digest over all transactions,
+/// MVCC version chains, active `SIREAD` locks, and active `rw`-conflict edges.
+pub fn mvcc_state_hash(store: MvccStore) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv64_mix_u64(h, store.next_txn_id)
+    h = fnv64_mix_u64(h, store.commit_seq)
+    h = fnv64_mix_u64(h, store.txns.len())
+    for i in 0u64..store.txns.len() {
+        let t = store.txns[i]
+        h = fnv64_mix_u64(h, t.txn_id)
+        let lvl_tag = match t.level {
+            .ReadCommitted => 1u64,
+            .SnapshotIsolation => 2u64,
+            .SerializableSsi => 3u64,
+        }
+        h = fnv64_mix_u64(h, lvl_tag)
+        match t.status {
+            .Active => h = fnv64_mix_u64(h, 10u64),
+            .Committed { commit_ts } => {
+                h = fnv64_mix_u64(h, 20u64)
+                h = fnv64_mix_u64(h, commit_ts)
+            }
+            .Aborted => h = fnv64_mix_u64(h, 30u64),
+        }
+        h = fnv64_mix_u64(h, t.snap.xmin)
+        h = fnv64_mix_u64(h, t.snap.xmax)
+        h = fnv64_mix_u64(h, t.snap.active_txns.len())
+        for j in 0u64..t.snap.active_txns.len() {
+            h = fnv64_mix_u64(h, t.snap.active_txns[j])
+        }
+    }
+    h = fnv64_mix_u64(h, store.chains.len())
+    for cidx in 0u64..store.chains.len() {
+        h = fnv64_mix_str(h, store.chains[cidx].key)
+        let cur = store.chains[cidx].head
+        while cur != NONE_VERSION {
+            let v = store.versions[cur]
+            if !v.reclaimed {
+                h = fnv64_mix_u64(h, v.version_id)
+                let ktag = match v.kind { .Live => 1u64, .Deleted => 2u64 }
+                h = fnv64_mix_u64(h, ktag)
+                h = fnv64_mix_str(h, v.value)
+                h = fnv64_mix_u64(h, v.xmin)
+                h = fnv64_mix_u64(h, v.xmax)
+                h = fnv64_mix_u64(h, if v.rolled_back { 1u64 } else { 0u64 })
+            }
+            cur = v.prev_version
+        }
+    }
+    let locks = store.siread_locks()
+    h = fnv64_mix_u64(h, locks.len())
+    for i in 0u64..locks.len() {
+        let lk = locks[i]
+        h = fnv64_mix_u64(h, lk.txn_id)
+        let ltag = match lk.kind { .Key => 1u64, .Range => 2u64, .FullScan => 3u64 }
+        h = fnv64_mix_u64(h, ltag)
+        h = fnv64_mix_str(h, lk.start_key)
+        h = fnv64_mix_str(h, lk.end_key)
+    }
+    let cg = store.conflict_graph()
+    h = fnv64_mix_u64(h, cg.edges.len())
+    for i in 0u64..cg.edges.len() {
+        h = fnv64_mix_u64(h, cg.edges[i].from_txn)
+        h = fnv64_mix_u64(h, cg.edges[i].to_txn)
+    }
+    h
+}
+
+/// Serializes deterministic `MvccStore` telemetry, conflict-graph summary, and FNV-1a hashes to JSON.
+pub fn mvcc_snapshot_json(store: MvccStore) -> str {
+    let active_n = 0u64
+    let committed_n = 0u64
+    let aborted_n = 0u64
+    for i in 0u64..store.txns.len() {
+        match store.txns[i].status {
+            .Active => active_n += 1u64,
+            .Committed { .. } => committed_n += 1u64,
+            .Aborted => aborted_n += 1u64,
+        }
+    }
+    let cg = store.conflict_graph()
+    let sh = mvcc_state_hash(store)
+
+    let body = std.bytes.Bytes.with_capacity(320u64)
+    body.push_str("{\"next_txn_id\":")
+    body.push_u64(store.next_txn_id)
+    body.push_str(",\"commit_ts\":")
+    body.push_u64(store.commit_seq)
+    body.push_str(",\"active_txns\":")
+    body.push_u64(active_n)
+    body.push_str(",\"committed_txns\":")
+    body.push_u64(committed_n)
+    body.push_str(",\"aborted_txns\":")
+    body.push_u64(aborted_n)
+    body.push_str(",\"keys\":")
+    body.push_u64(store.chains.len())
+    body.push_str(",\"total_versions\":")
+    body.push_u64(store.versions.len())
+    body.push_str(",\"live_versions\":")
+    body.push_u64(store.live_version_count())
+    body.push_str(",\"siread_locks\":")
+    body.push_u64(store.siread_lock_count())
+    body.push_str(",\"rw_edges\":")
+    body.push_u64(cg.edges.len())
+    body.push_str(",\"pivots\":")
+    body.push_u64(cg.pivot_txns.len())
+    body.push_str(",\"state_hash\":")
+    body.push_u64(sh)
+    let payload = bytes_to_str_lossy(move body)
+    let sum = fnv64_str(payload)
+
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 36u64)
+    out.push_str(payload)
+    out.push_str(",\"fnv1a64\":")
+    out.push_u64(sum)
+    out.push_str("}")
+    bytes_to_str_lossy(move out)
+}

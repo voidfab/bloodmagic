@@ -1,0 +1,1566 @@
+// SPDX-License-Identifier: MIT
+namespace bm_columnar_vec
+
+priv const RADIX_BITS: u64 = 4u64
+priv const RADIX_PARTITIONS: u64 = 16u64
+priv const RADIX_MASK: u64 = 15u64
+priv const NULL_KEY_HASH: u64 = 0x9e3779b97f4a7c15u64
+
+/// Comparison predicate operator for vectorized filters.
+@derive(Copy, Eq)
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// Arithmetic operator for vectorized projections.
+@derive(Copy, Eq)
+pub enum ArithOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+/// Nullity predicate mode (typed enum replacing bare boolean flag).
+@derive(Copy, Eq)
+pub enum NullFilterMode {
+    IsNull,
+    IsNotNull,
+}
+
+/// Sort direction for Top-N heaps (typed enum replacing bare boolean flag).
+@derive(Copy, Eq)
+pub enum SortOrder {
+    Asc,
+    Desc,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn eval_cmp_i64(a: i64, op: CmpOp, b: i64) -> bool {
+    match op {
+        .Eq => a == b,
+        .Ne => a != b,
+        .Lt => a < b,
+        .Le => a <= b,
+        .Gt => a > b,
+        .Ge => a >= b,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn eval_cmp_f64(a: f64, op: CmpOp, b: f64) -> bool {
+    match op {
+        .Eq => a == b,
+        .Ne => a != b,
+        .Lt => a < b,
+        .Le => a <= b,
+        .Gt => a > b,
+        .Ge => a >= b,
+    }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn mix_hash_i64(k: i64) -> u64 {
+    let x = k.to_u64()
+    x ^= x >> 30u64
+    x *= 0xbf58476d1ce4e5b9u64
+    x ^= x >> 27u64
+    x *= 0x94d049bb133111ebu64
+    x ^= x >> 31u64
+    x
+}
+
+@budget(max_heap_allocs: 0)
+priv fn next_pow2(n_in: u64, min_cap: u64) -> u64 {
+    let target = if n_in < min_cap { min_cap } else { n_in }
+    let p = min_cap
+    while p < target && p < (1u64 << 30u64) {
+        p = p << 1u64
+    }
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Preallocated Scratch Buffers (ScratchBatch / ExecArena)
+// ---------------------------------------------------------------------------
+
+/// Reusable per-batch scratch columns and selection vectors (0 steady-state allocations).
+pub struct ScratchBatch {
+    pub i64_a: Int64Col,
+    pub i64_b: Int64Col,
+    pub f64_a: Float64Col,
+    pub f64_b: Float64Col,
+    pub sel_a: SelectionVector,
+    pub sel_b: SelectionVector,
+    pub sel_out: SelectionVector,
+    pub mark_words: Vec<u64>,
+}
+
+pub fn ScratchBatch.new() -> ScratchBatch {
+    let mark_words: Vec<u64> = Vec.with_capacity(BITMAP_WORDS)
+    for _ in 0u64..BITMAP_WORDS {
+        mark_words.push(0u64)
+    }
+    ScratchBatch {
+        i64_a: Int64Col.new(),
+        i64_b: Int64Col.new(),
+        f64_a: Float64Col.new(),
+        f64_b: Float64Col.new(),
+        sel_a: SelectionVector.new(),
+        sel_b: SelectionVector.new(),
+        sel_out: SelectionVector.new(),
+        mark_words: move mark_words,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ScratchBatch.reset(mut s: ScratchBatch) {
+    s.i64_a.clear()
+    s.i64_b.clear()
+    s.f64_a.clear()
+    s.f64_b.clear()
+    s.sel_a.clear()
+    s.sel_b.clear()
+    s.sel_out.clear()
+    for w in 0u64..BITMAP_WORDS {
+        s.mark_words[w] = 0u64
+    }
+}
+
+/// Intersects `sel_a` and `sel_b` into `sel_out` in-place with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn ScratchBatch.intersect_ab(mut s: ScratchBatch) -> u64 {
+    vec_sel_and(s.sel_a, s.sel_b, mut s.mark_words, mut s.sel_out)
+}
+
+/// Unions `sel_a` and `sel_b` into `sel_out` in-place with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn ScratchBatch.union_ab(mut s: ScratchBatch) -> u64 {
+    vec_sel_or(s.sel_a, s.sel_b, mut s.mark_words, mut s.sel_out)
+}
+
+/// Preallocated execution arena owning `ScratchBatch` plus reusable codec/aux buffers.
+pub struct ExecArena {
+    pub scratch: ScratchBatch,
+    pub aux_sel: SelectionVector,
+    pub byte_scratch: Vec<u8>,
+}
+
+pub fn ExecArena.new() -> ExecArena {
+    ExecArena {
+        scratch: ScratchBatch.new(),
+        aux_sel: SelectionVector.new(),
+        byte_scratch: Vec.with_capacity(16384u64),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ExecArena.reset(mut a: ExecArena) {
+    a.scratch.reset()
+    a.aux_sel.clear()
+    a.byte_scratch.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Vectorized Filter & Selection-Vector Operators (Late Materialization)
+// ---------------------------------------------------------------------------
+
+/// Filters `col <op> lit` over `in_sel`, writing surviving row indices into `out_sel`.
+/// SQL NULL rows evaluate to unknown and are excluded.
+@budget(max_heap_allocs: 0)
+pub fn vec_filter_i64(
+    col: Int64Col,
+    op: CmpOp,
+    lit: i64,
+    in_sel: SelectionVector,
+    mut out_sel: SelectionVector,
+) -> u64 {
+    out_sel.clear()
+    let n = in_sel.len
+    if col.validity.all_valid() {
+        for i in 0u64..n {
+            let r = in_sel.indices[i].to_u64()
+            if r < col.len && eval_cmp_i64(col.values[r], op, lit) {
+                let _ = out_sel.push(r.to_u16())
+            }
+        }
+    } else {
+        for i in 0u64..n {
+            let r = in_sel.indices[i].to_u64()
+            if r < col.len && col.validity.is_valid(r) && eval_cmp_i64(col.values[r], op, lit) {
+                let _ = out_sel.push(r.to_u16())
+            }
+        }
+    }
+    out_sel.len
+}
+
+/// Column-to-column filter `lhs <op> rhs` over `in_sel`, writing surviving indices into `out_sel`.
+@budget(max_heap_allocs: 0)
+pub fn vec_filter_i64_col(
+    lhs: Int64Col,
+    op: CmpOp,
+    rhs: Int64Col,
+    in_sel: SelectionVector,
+    mut out_sel: SelectionVector,
+) -> u64 {
+    out_sel.clear()
+    let n = in_sel.len
+    for i in 0u64..n {
+        let r = in_sel.indices[i].to_u64()
+        if r < lhs.len
+            && r < rhs.len
+            && lhs.validity.is_valid(r)
+            && rhs.validity.is_valid(r)
+            && eval_cmp_i64(lhs.values[r], op, rhs.values[r])
+        {
+            let _ = out_sel.push(r.to_u16())
+        }
+    }
+    out_sel.len
+}
+
+/// Filters `col <op> lit` for `Float64Col` over `in_sel`. NaN comparisons follow IEEE-754.
+@budget(max_heap_allocs: 0)
+pub fn vec_filter_f64(
+    col: Float64Col,
+    op: CmpOp,
+    lit: f64,
+    in_sel: SelectionVector,
+    mut out_sel: SelectionVector,
+) -> u64 {
+    out_sel.clear()
+    let n = in_sel.len
+    if col.validity.all_valid() {
+        for i in 0u64..n {
+            let r = in_sel.indices[i].to_u64()
+            if r < col.len && eval_cmp_f64(col.values[r], op, lit) {
+                let _ = out_sel.push(r.to_u16())
+            }
+        }
+    } else {
+        for i in 0u64..n {
+            let r = in_sel.indices[i].to_u64()
+            if r < col.len && col.validity.is_valid(r) && eval_cmp_f64(col.values[r], op, lit) {
+                let _ = out_sel.push(r.to_u16())
+            }
+        }
+    }
+    out_sel.len
+}
+
+/// Filters a dictionary-coded `TagCol` directly on integer codes without touching strings.
+@budget(max_heap_allocs: 0)
+pub fn vec_filter_tag_code(
+    col: TagCol,
+    op: CmpOp,
+    target_code: u32,
+    in_sel: SelectionVector,
+    mut out_sel: SelectionVector,
+) -> u64 {
+    out_sel.clear()
+    let target = target_code.to_i64()
+    for i in 0u64..in_sel.len {
+        let r = in_sel.indices[i].to_u64()
+        if r < col.len && col.validity.is_valid(r) && eval_cmp_i64(col.codes[r].to_i64(), op, target) {
+            let _ = out_sel.push(r.to_u16())
+        }
+    }
+    out_sel.len
+}
+
+/// Filters `Int64Col` by nullity (`NullFilterMode.IsNull` or `NullFilterMode.IsNotNull`).
+@budget(max_heap_allocs: 0)
+pub fn vec_filter_nullity_i64(
+    col: Int64Col,
+    mode: NullFilterMode,
+    in_sel: SelectionVector,
+    mut out_sel: SelectionVector,
+) -> u64 {
+    out_sel.clear()
+    for i in 0u64..in_sel.len {
+        let r = in_sel.indices[i].to_u64()
+        if r < col.len {
+            let keep = match mode {
+                .IsNull => !col.validity.is_valid(r),
+                .IsNotNull => col.validity.is_valid(r),
+            }
+            if keep {
+                let _ = out_sel.push(r.to_u16())
+            }
+        }
+    }
+    out_sel.len
+}
+
+/// Compound `AND` intersection of two selection vectors using a preallocated 16-word scratch bitset.
+@budget(max_heap_allocs: 0)
+pub fn vec_sel_and(
+    a: SelectionVector,
+    b: SelectionVector,
+    mut mark_words: Vec<u64>,
+    mut out_sel: SelectionVector,
+) -> u64 {
+    out_sel.clear()
+    for w in 0u64..BITMAP_WORDS {
+        mark_words[w] = 0u64
+    }
+    for i in 0u64..a.len {
+        let r = a.indices[i].to_u64()
+        if r < BATCH_CAPACITY {
+            let w = r >> 6u64
+            mark_words[w] = mark_words[w] | (1u64 << (r & 63u64))
+        }
+    }
+    for i in 0u64..b.len {
+        let r = b.indices[i].to_u64()
+        if r < BATCH_CAPACITY {
+            let w = r >> 6u64
+            let bit = 1u64 << (r & 63u64)
+            if (mark_words[w] & bit) != 0u64 {
+                // Clear bit so duplicate indices in `b` are emitted at most once
+                mark_words[w] = mark_words[w] ^ bit
+                let _ = out_sel.push(r.to_u16())
+            }
+        }
+    }
+    out_sel.len
+}
+
+/// Compound `OR` union of two selection vectors in canonical ascending row order (zero-alloc).
+@budget(max_heap_allocs: 0)
+pub fn vec_sel_or(
+    a: SelectionVector,
+    b: SelectionVector,
+    mut mark_words: Vec<u64>,
+    mut out_sel: SelectionVector,
+) -> u64 {
+    out_sel.clear()
+    for w in 0u64..BITMAP_WORDS {
+        mark_words[w] = 0u64
+    }
+    for i in 0u64..a.len {
+        let r = a.indices[i].to_u64()
+        if r < BATCH_CAPACITY {
+            let w = r >> 6u64
+            mark_words[w] = mark_words[w] | (1u64 << (r & 63u64))
+        }
+    }
+    for i in 0u64..b.len {
+        let r = b.indices[i].to_u64()
+        if r < BATCH_CAPACITY {
+            let w = r >> 6u64
+            mark_words[w] = mark_words[w] | (1u64 << (r & 63u64))
+        }
+    }
+    for w in 0u64..BITMAP_WORDS {
+        let word = mark_words[w]
+        if word != 0u64 {
+            let base = w << 6u64
+            for bit_i in 0u64..64u64 {
+                if ((word >> bit_i) & 1u64) != 0u64 {
+                    let _ = out_sel.push((base + bit_i).to_u16())
+                }
+            }
+        }
+    }
+    out_sel.len
+}
+
+// ---------------------------------------------------------------------------
+// Vectorized Arithmetic Projection Operators
+// ---------------------------------------------------------------------------
+
+priv fn i64_min_val() -> i64 {
+    (-9223372036854775807i64) - 1i64
+}
+
+/// Vectorized `Int64Col` arithmetic (`lhs <op> rhs`) evaluated strictly on rows in `sel`.
+/// Propagates NULLs; division by zero or `i64::MIN / -1` produces NULL safely.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn vec_project_arith(
+    lhs: Int64Col,
+    rhs: Int64Col,
+    op: ArithOp,
+    sel: SelectionVector,
+    mut out: Int64Col,
+) -> u64 {
+    let rows = if lhs.len < rhs.len { lhs.len } else { rhs.len }
+    out.resize_null(rows)
+    let computed = 0u64
+    let imin = i64_min_val()
+    for i in 0u64..sel.len {
+        let r = sel.indices[i].to_u64()
+        if r < rows && lhs.validity.is_valid(r) && rhs.validity.is_valid(r) {
+            let a = lhs.values[r]
+            let b = rhs.values[r]
+            match op {
+                .Add => {
+                    out.values[r] = a.wrapping_add(b)
+                    out.validity.set_flag(r, .Valid)
+                    computed = computed + 1u64
+                },
+                .Sub => {
+                    out.values[r] = a.wrapping_sub(b)
+                    out.validity.set_flag(r, .Valid)
+                    computed = computed + 1u64
+                },
+                .Mul => {
+                    out.values[r] = a.wrapping_mul(b)
+                    out.validity.set_flag(r, .Valid)
+                    computed = computed + 1u64
+                },
+                .Div => {
+                    if b != 0i64 && !(a == imin && b == -1i64) {
+                        out.values[r] = a / b
+                        out.validity.set_flag(r, .Valid)
+                        computed = computed + 1u64
+                    }
+                },
+            }
+        }
+    }
+    computed
+}
+
+/// Vectorized `Int64Col` scalar arithmetic (`lhs <op> scalar`) over `sel`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn vec_project_arith_scalar(
+    lhs: Int64Col,
+    scalar: i64,
+    op: ArithOp,
+    sel: SelectionVector,
+    mut out: Int64Col,
+) -> u64 {
+    out.resize_null(lhs.len)
+    let computed = 0u64
+    let imin = i64_min_val()
+    for i in 0u64..sel.len {
+        let r = sel.indices[i].to_u64()
+        if r < lhs.len && lhs.validity.is_valid(r) {
+            let a = lhs.values[r]
+            match op {
+                .Add => {
+                    out.values[r] = a.wrapping_add(scalar)
+                    out.validity.set_flag(r, .Valid)
+                    computed = computed + 1u64
+                },
+                .Sub => {
+                    out.values[r] = a.wrapping_sub(scalar)
+                    out.validity.set_flag(r, .Valid)
+                    computed = computed + 1u64
+                },
+                .Mul => {
+                    out.values[r] = a.wrapping_mul(scalar)
+                    out.validity.set_flag(r, .Valid)
+                    computed = computed + 1u64
+                },
+                .Div => {
+                    if scalar != 0i64 && !(a == imin && scalar == -1i64) {
+                        out.values[r] = a / scalar
+                        out.validity.set_flag(r, .Valid)
+                        computed = computed + 1u64
+                    }
+                },
+            }
+        }
+    }
+    computed
+}
+
+/// Vectorized `Float64Col` arithmetic (`lhs <op> rhs`) evaluated strictly on rows in `sel`.
+@budget(max_heap_allocs: 0)
+pub fn vec_project_arith_f64(
+    lhs: Float64Col,
+    rhs: Float64Col,
+    op: ArithOp,
+    sel: SelectionVector,
+    mut out: Float64Col,
+) -> u64 {
+    let rows = if lhs.len < rhs.len { lhs.len } else { rhs.len }
+    out.resize_null(rows)
+    let computed = 0u64
+    for i in 0u64..sel.len {
+        let r = sel.indices[i].to_u64()
+        if r < rows && lhs.validity.is_valid(r) && rhs.validity.is_valid(r) {
+            let a = lhs.values[r]
+            let b = rhs.values[r]
+            match op {
+                .Add => {
+                    out.values[r] = a + b
+                    out.validity.set_flag(r, .Valid)
+                    computed = computed + 1u64
+                },
+                .Sub => {
+                    out.values[r] = a - b
+                    out.validity.set_flag(r, .Valid)
+                    computed = computed + 1u64
+                },
+                .Mul => {
+                    out.values[r] = a * b
+                    out.validity.set_flag(r, .Valid)
+                    computed = computed + 1u64
+                },
+                .Div => {
+                    if b != 0.0f64 {
+                        out.values[r] = a / b
+                        out.validity.set_flag(r, .Valid)
+                        computed = computed + 1u64
+                    }
+                },
+            }
+        }
+    }
+    computed
+}
+
+// ---------------------------------------------------------------------------
+// Vectorized Open-Addressed Hash Aggregation (COUNT / SUM / MIN / MAX)
+// ---------------------------------------------------------------------------
+
+/// Snapshot of a single group's accumulated aggregates.
+pub struct HashAggGroup {
+    pub key: i64,
+    pub key_is_null: bool,
+    pub row_count: u64,
+    pub val_count: u64,
+    pub sum_i64: i64,
+    pub min_i64: i64,
+    pub max_i64: i64,
+    pub sum_f64: f64,
+    pub min_f64: f64,
+    pub max_f64: f64,
+    pub has_val: bool,
+}
+
+/// Preallocated open-addressed hash table for zero-alloc grouped aggregation.
+pub struct HashAggTable {
+    pub cap: u64,
+    pub mask: u64,
+    pub occupied: Vec<u8>,
+    pub key_is_null: Vec<u8>,
+    pub keys: Vec<i64>,
+    pub row_counts: Vec<u64>,
+    pub val_counts: Vec<u64>,
+    pub sum_i64: Vec<i64>,
+    pub min_i64: Vec<i64>,
+    pub max_i64: Vec<i64>,
+    pub sum_f64: Vec<f64>,
+    pub min_f64: Vec<f64>,
+    pub max_f64: Vec<f64>,
+    pub has_val: Vec<u8>,
+    pub active_slots: Vec<u32>,
+    pub num_groups: u64,
+    pub overflowed: u8,
+}
+
+pub fn HashAggTable.new(requested_buckets: u64) -> HashAggTable {
+    let cap = next_pow2(requested_buckets, 16u64)
+    let occupied: Vec<u8> = Vec.with_capacity(cap)
+    let key_is_null: Vec<u8> = Vec.with_capacity(cap)
+    let keys: Vec<i64> = Vec.with_capacity(cap)
+    let row_counts: Vec<u64> = Vec.with_capacity(cap)
+    let val_counts: Vec<u64> = Vec.with_capacity(cap)
+    let sum_i64: Vec<i64> = Vec.with_capacity(cap)
+    let min_i64: Vec<i64> = Vec.with_capacity(cap)
+    let max_i64: Vec<i64> = Vec.with_capacity(cap)
+    let sum_f64: Vec<f64> = Vec.with_capacity(cap)
+    let min_f64: Vec<f64> = Vec.with_capacity(cap)
+    let max_f64: Vec<f64> = Vec.with_capacity(cap)
+    let has_val: Vec<u8> = Vec.with_capacity(cap)
+    let active_slots: Vec<u32> = Vec.with_capacity(cap)
+    for _ in 0u64..cap {
+        occupied.push(0u8)
+        key_is_null.push(0u8)
+        keys.push(0i64)
+        row_counts.push(0u64)
+        val_counts.push(0u64)
+        sum_i64.push(0i64)
+        min_i64.push(0i64)
+        max_i64.push(0i64)
+        sum_f64.push(0.0f64)
+        min_f64.push(0.0f64)
+        max_f64.push(0.0f64)
+        has_val.push(0u8)
+        active_slots.push(0u32)
+    }
+    HashAggTable {
+        cap: cap,
+        mask: cap - 1u64,
+        occupied: move occupied,
+        key_is_null: move key_is_null,
+        keys: move keys,
+        row_counts: move row_counts,
+        val_counts: move val_counts,
+        sum_i64: move sum_i64,
+        min_i64: move min_i64,
+        max_i64: move max_i64,
+        sum_f64: move sum_f64,
+        min_f64: move min_f64,
+        max_f64: move max_f64,
+        has_val: move has_val,
+        active_slots: move active_slots,
+        num_groups: 0u64,
+        overflowed: 0u8,
+    }
+}
+
+/// Resets only touched slots in O(num_groups) with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn HashAggTable.reset(mut t: HashAggTable) {
+    for i in 0u64..t.num_groups {
+        let s = t.active_slots[i].to_u64()
+        t.occupied[s] = 0u8
+        t.key_is_null[s] = 0u8
+        t.keys[s] = 0i64
+        t.row_counts[s] = 0u64
+        t.val_counts[s] = 0u64
+        t.sum_i64[s] = 0i64
+        t.min_i64[s] = 0i64
+        t.max_i64[s] = 0i64
+        t.sum_f64[s] = 0.0f64
+        t.min_f64[s] = 0.0f64
+        t.max_f64[s] = 0.0f64
+        t.has_val[s] = 0u8
+    }
+    t.num_groups = 0u64
+    t.overflowed = 0u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn agg_find_or_insert(mut t: HashAggTable, key: i64, key_flag: NullFlag) -> Option<u64> {
+    let want_null = match key_flag {
+        .Valid => 0u8,
+        .Null => 1u8,
+    }
+    let h = if want_null == 1u8 { NULL_KEY_HASH } else { mix_hash_i64(key) }
+    let slot = h & t.mask
+    for _ in 0u64..t.cap {
+        if t.occupied[slot] == 0u8 {
+            t.occupied[slot] = 1u8
+            t.key_is_null[slot] = want_null
+            t.keys[slot] = if want_null == 1u8 { 0i64 } else { key }
+            t.row_counts[slot] = 0u64
+            t.val_counts[slot] = 0u64
+            t.sum_i64[slot] = 0i64
+            t.min_i64[slot] = 0i64
+            t.max_i64[slot] = 0i64
+            t.sum_f64[slot] = 0.0f64
+            t.min_f64[slot] = 0.0f64
+            t.max_f64[slot] = 0.0f64
+            t.has_val[slot] = 0u8
+            t.active_slots[t.num_groups] = slot.to_u32()
+            t.num_groups = t.num_groups + 1u64
+            return .Some(slot)
+        }
+        if t.key_is_null[slot] == want_null && (want_null == 1u8 || t.keys[slot] == key) {
+            return .Some(slot)
+        }
+        slot = (slot + 1u64) & t.mask
+    }
+    t.overflowed = 1u8
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HashAggTable.group_at(t: HashAggTable, idx: u64) -> HashAggGroup {
+    let s = t.active_slots[idx].to_u64()
+    HashAggGroup {
+        key: t.keys[s],
+        key_is_null: t.key_is_null[s] != 0u8,
+        row_count: t.row_counts[s],
+        val_count: t.val_counts[s],
+        sum_i64: t.sum_i64[s],
+        min_i64: t.min_i64[s],
+        max_i64: t.max_i64[s],
+        sum_f64: t.sum_f64[s],
+        min_f64: t.min_f64[s],
+        max_f64: t.max_f64[s],
+        has_val: t.has_val[s] != 0u8,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HashAggTable.find_group(t: HashAggTable, key: i64) -> Option<HashAggGroup> {
+    let slot = mix_hash_i64(key) & t.mask
+    for _ in 0u64..t.cap {
+        if t.occupied[slot] == 0u8 {
+            return .None
+        }
+        if t.key_is_null[slot] == 0u8 && t.keys[slot] == key {
+            return .Some(HashAggGroup {
+                key: t.keys[slot],
+                key_is_null: false,
+                row_count: t.row_counts[slot],
+                val_count: t.val_counts[slot],
+                sum_i64: t.sum_i64[slot],
+                min_i64: t.min_i64[slot],
+                max_i64: t.max_i64[slot],
+                sum_f64: t.sum_f64[slot],
+                min_f64: t.min_f64[slot],
+                max_f64: t.max_f64[slot],
+                has_val: t.has_val[slot] != 0u8,
+            })
+        }
+        slot = (slot + 1u64) & t.mask
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HashAggTable.find_null_group(t: HashAggTable) -> Option<HashAggGroup> {
+    let slot = NULL_KEY_HASH & t.mask
+    for _ in 0u64..t.cap {
+        if t.occupied[slot] == 0u8 {
+            return .None
+        }
+        if t.key_is_null[slot] != 0u8 {
+            return .Some(HashAggGroup {
+                key: 0i64,
+                key_is_null: true,
+                row_count: t.row_counts[slot],
+                val_count: t.val_counts[slot],
+                sum_i64: t.sum_i64[slot],
+                min_i64: t.min_i64[slot],
+                max_i64: t.max_i64[slot],
+                sum_f64: t.sum_f64[slot],
+                min_f64: t.min_f64[slot],
+                max_f64: t.max_f64[slot],
+                has_val: t.has_val[slot] != 0u8,
+            })
+        }
+        slot = (slot + 1u64) & t.mask
+    }
+    .None
+}
+
+/// Vectorized grouped aggregation (`COUNT`, `SUM`, `MIN`, `MAX`) for `Int64Col` keys and values.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn vec_hash_agg(
+    keys: Int64Col,
+    vals: Int64Col,
+    sel: SelectionVector,
+    mut table: HashAggTable,
+) -> u64 {
+    for i in 0u64..sel.len {
+        let r = sel.indices[i].to_u64()
+        if r >= keys.len || r >= vals.len {
+            continue
+        }
+        let kflag = if keys.validity.is_valid(r) { NullFlag.Valid } else { NullFlag.Null }
+        let kval = if keys.validity.is_valid(r) { keys.values[r] } else { 0i64 }
+        if agg_find_or_insert(mut table, kval, kflag) is .Some(slot) {
+            table.row_counts[slot] = table.row_counts[slot] + 1u64
+            if vals.validity.is_valid(r) {
+                let v = vals.values[r]
+                table.val_counts[slot] = table.val_counts[slot] + 1u64
+                table.sum_i64[slot] = table.sum_i64[slot].wrapping_add(v)
+                if table.has_val[slot] == 0u8 {
+                    table.min_i64[slot] = v
+                    table.max_i64[slot] = v
+                    table.has_val[slot] = 1u8
+                } else {
+                    if v < table.min_i64[slot] { table.min_i64[slot] = v }
+                    if v > table.max_i64[slot] { table.max_i64[slot] = v }
+                }
+            }
+        }
+    }
+    table.num_groups
+}
+
+/// Vectorized grouped aggregation (`COUNT`, `SUM`, `MIN`, `MAX`) for `Int64Col` keys and `Float64Col` values.
+@budget(max_heap_allocs: 0)
+pub fn vec_hash_agg_f64(
+    keys: Int64Col,
+    vals: Float64Col,
+    sel: SelectionVector,
+    mut table: HashAggTable,
+) -> u64 {
+    for i in 0u64..sel.len {
+        let r = sel.indices[i].to_u64()
+        if r >= keys.len || r >= vals.len {
+            continue
+        }
+        let kflag = if keys.validity.is_valid(r) { NullFlag.Valid } else { NullFlag.Null }
+        let kval = if keys.validity.is_valid(r) { keys.values[r] } else { 0i64 }
+        if agg_find_or_insert(mut table, kval, kflag) is .Some(slot) {
+            table.row_counts[slot] = table.row_counts[slot] + 1u64
+            if vals.validity.is_valid(r) {
+                let v = vals.values[r]
+                table.val_counts[slot] = table.val_counts[slot] + 1u64
+                table.sum_f64[slot] = table.sum_f64[slot] + v
+                if table.has_val[slot] == 0u8 {
+                    table.min_f64[slot] = v
+                    table.max_f64[slot] = v
+                    table.has_val[slot] = 1u8
+                } else {
+                    if v < table.min_f64[slot] { table.min_f64[slot] = v }
+                    if v > table.max_f64[slot] { table.max_f64[slot] = v }
+                }
+            }
+        }
+    }
+    table.num_groups
+}
+
+/// Vectorized grouped aggregation keyed by dictionary-coded `TagCol` codes (`i64` values).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn vec_hash_agg_tag(
+    keys: TagCol,
+    vals: Int64Col,
+    sel: SelectionVector,
+    mut table: HashAggTable,
+) -> u64 {
+    for i in 0u64..sel.len {
+        let r = sel.indices[i].to_u64()
+        if r >= keys.len || r >= vals.len {
+            continue
+        }
+        let kflag = if keys.validity.is_valid(r) { NullFlag.Valid } else { NullFlag.Null }
+        let kval = if keys.validity.is_valid(r) { keys.codes[r].to_i64() } else { 0i64 }
+        if agg_find_or_insert(mut table, kval, kflag) is .Some(slot) {
+            table.row_counts[slot] = table.row_counts[slot] + 1u64
+            if vals.validity.is_valid(r) {
+                let v = vals.values[r]
+                table.val_counts[slot] = table.val_counts[slot] + 1u64
+                table.sum_i64[slot] = table.sum_i64[slot].wrapping_add(v)
+                if table.has_val[slot] == 0u8 {
+                    table.min_i64[slot] = v
+                    table.max_i64[slot] = v
+                    table.has_val[slot] = 1u8
+                } else {
+                    if v < table.min_i64[slot] { table.min_i64[slot] = v }
+                    if v > table.max_i64[slot] { table.max_i64[slot] = v }
+                }
+            }
+        }
+    }
+    table.num_groups
+}
+
+// ---------------------------------------------------------------------------
+// Vectorized Radix-Partitioned Hash Join
+// ---------------------------------------------------------------------------
+
+/// Preallocated output selection-pair buffer for vectorized equi-joins.
+pub struct JoinPairs {
+    pub left_rows: Vec<u16>,
+    pub right_rows: Vec<u16>,
+    pub cap: u64,
+    pub len: u64,
+    pub overflowed: u8,
+}
+
+pub fn JoinPairs.new(cap_in: u64) -> JoinPairs {
+    let cap = if cap_in == 0u64 { 1024u64 } else { cap_in }
+    let left_rows: Vec<u16> = Vec.with_capacity(cap)
+    let right_rows: Vec<u16> = Vec.with_capacity(cap)
+    for _ in 0u64..cap {
+        left_rows.push(0u16)
+        right_rows.push(0u16)
+    }
+    JoinPairs {
+        left_rows: move left_rows,
+        right_rows: move right_rows,
+        cap: cap,
+        len: 0u64,
+        overflowed: 0u8,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn JoinPairs.clear(mut jp: JoinPairs) {
+    jp.len = 0u64
+    jp.overflowed = 0u8
+}
+
+@budget(max_heap_allocs: 0)
+pub fn JoinPairs.push(mut jp: JoinPairs, left_row: u16, right_row: u16) -> bool {
+    if jp.len >= jp.cap {
+        jp.overflowed = 1u8
+        return false
+    }
+    jp.left_rows[jp.len] = left_row
+    jp.right_rows[jp.len] = right_row
+    jp.len = jp.len + 1u64
+    true
+}
+
+/// 16-partition radix hash join build table with preallocated flat arrays (zero steady-state allocs).
+pub struct RadixHashJoinTable {
+    pub build_cap: u64,
+    pub buckets_per_part: u64,
+    pub local_mask: u64,
+    pub total_buckets: u64,
+    pub part_counts: Vec<u32>,
+    pub part_offsets: Vec<u32>,
+    pub part_cursors: Vec<u32>,
+    pub part_keys: Vec<i64>,
+    pub part_rows: Vec<u16>,
+    pub part_hashes: Vec<u64>,
+    pub bucket_head: Vec<i32>,
+    pub bucket_tail: Vec<i32>,
+    pub next_entry: Vec<i32>,
+    pub touched_buckets: Vec<u32>,
+    pub touched_len: u64,
+    pub build_count: u64,
+    pub overflowed: u8,
+}
+
+pub fn RadixHashJoinTable.new(build_cap_in: u64) -> RadixHashJoinTable {
+    let build_cap = if build_cap_in < 16u64 { 16u64 } else { build_cap_in }
+    let target_total_buckets = next_pow2(build_cap * 2u64, RADIX_PARTITIONS * 4u64)
+    let buckets_per_part = target_total_buckets / RADIX_PARTITIONS
+    let total_buckets = buckets_per_part * RADIX_PARTITIONS
+
+    let part_counts: Vec<u32> = Vec.with_capacity(RADIX_PARTITIONS)
+    let part_offsets: Vec<u32> = Vec.with_capacity(RADIX_PARTITIONS + 1u64)
+    let part_cursors: Vec<u32> = Vec.with_capacity(RADIX_PARTITIONS)
+    for _ in 0u64..RADIX_PARTITIONS {
+        part_counts.push(0u32)
+        part_offsets.push(0u32)
+        part_cursors.push(0u32)
+    }
+    part_offsets.push(0u32)
+
+    let part_keys: Vec<i64> = Vec.with_capacity(build_cap)
+    let part_rows: Vec<u16> = Vec.with_capacity(build_cap)
+    let part_hashes: Vec<u64> = Vec.with_capacity(build_cap)
+    let next_entry: Vec<i32> = Vec.with_capacity(build_cap)
+    let touched_buckets: Vec<u32> = Vec.with_capacity(total_buckets)
+    for _ in 0u64..build_cap {
+        part_keys.push(0i64)
+        part_rows.push(0u16)
+        part_hashes.push(0u64)
+        next_entry.push(-1i32)
+    }
+
+    let bucket_head: Vec<i32> = Vec.with_capacity(total_buckets)
+    let bucket_tail: Vec<i32> = Vec.with_capacity(total_buckets)
+    for _ in 0u64..total_buckets {
+        bucket_head.push(-1i32)
+        bucket_tail.push(-1i32)
+        touched_buckets.push(0u32)
+    }
+
+    RadixHashJoinTable {
+        build_cap: build_cap,
+        buckets_per_part: buckets_per_part,
+        local_mask: buckets_per_part - 1u64,
+        total_buckets: total_buckets,
+        part_counts: move part_counts,
+        part_offsets: move part_offsets,
+        part_cursors: move part_cursors,
+        part_keys: move part_keys,
+        part_rows: move part_rows,
+        part_hashes: move part_hashes,
+        bucket_head: move bucket_head,
+        bucket_tail: move bucket_tail,
+        next_entry: move next_entry,
+        touched_buckets: move touched_buckets,
+        touched_len: 0u64,
+        build_count: 0u64,
+        overflowed: 0u8,
+    }
+}
+
+/// Resets touched radix partitions and hash buckets in O(build_count) with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn RadixHashJoinTable.reset(mut t: RadixHashJoinTable) {
+    for p in 0u64..RADIX_PARTITIONS {
+        t.part_counts[p] = 0u32
+        t.part_offsets[p] = 0u32
+        t.part_cursors[p] = 0u32
+    }
+    t.part_offsets[RADIX_PARTITIONS] = 0u32
+    for i in 0u64..t.touched_len {
+        let b = t.touched_buckets[i].to_u64()
+        t.bucket_head[b] = -1i32
+        t.bucket_tail[b] = -1i32
+    }
+    t.touched_len = 0u64
+    t.build_count = 0u64
+    t.overflowed = 0u8
+}
+
+/// Builds a 16-partition radix hash table over active non-null keys in `build_sel`.
+@budget(max_heap_allocs: 0)
+pub fn vec_radix_hash_join_build(
+    build_keys: Int64Col,
+    build_sel: SelectionVector,
+    mut table: RadixHashJoinTable,
+) -> u64 {
+    table.reset()
+    // Pass 1: Radix partition histogram
+    let valid_seen = 0u64
+    for i in 0u64..build_sel.len {
+        let r = build_sel.indices[i].to_u64()
+        if r < build_keys.len && build_keys.validity.is_valid(r) {
+            if valid_seen >= table.build_cap {
+                table.overflowed = 1u8
+                break
+            }
+            let h = mix_hash_i64(build_keys.values[r])
+            let p = h & RADIX_MASK
+            table.part_counts[p] = table.part_counts[p] + 1u32
+            valid_seen = valid_seen + 1u64
+        }
+    }
+    // Prefix sums
+    let acc = 0u32
+    for p in 0u64..RADIX_PARTITIONS {
+        table.part_offsets[p] = acc
+        table.part_cursors[p] = acc
+        acc = acc + table.part_counts[p]
+    }
+    table.part_offsets[RADIX_PARTITIONS] = acc
+    table.build_count = acc.to_u64()
+
+    // Pass 2: Radix scatter into contiguous partition slices
+    let placed = 0u64
+    for i in 0u64..build_sel.len {
+        let r = build_sel.indices[i].to_u64()
+        if r < build_keys.len && build_keys.validity.is_valid(r) {
+            if placed >= table.build_count {
+                break
+            }
+            let k = build_keys.values[r]
+            let h = mix_hash_i64(k)
+            let p = h & RADIX_MASK
+            let slot = table.part_cursors[p].to_u64()
+            table.part_cursors[p] = table.part_cursors[p] + 1u32
+            table.part_keys[slot] = k
+            table.part_rows[slot] = r.to_u16()
+            table.part_hashes[slot] = h
+            table.next_entry[slot] = -1i32
+            placed = placed + 1u64
+        }
+    }
+
+    // Pass 3: Index each radix partition into its dedicated sub-table (FIFO order)
+    for p in 0u64..RADIX_PARTITIONS {
+        let lo = table.part_offsets[p].to_u64()
+        let hi = table.part_offsets[p + 1u64].to_u64()
+        let base_bucket = p * table.buckets_per_part
+        for slot in lo..hi {
+            let local_b = (table.part_hashes[slot] >> RADIX_BITS) & table.local_mask
+            let b = base_bucket + local_b
+            let s_i32 = slot.to_i32()
+            if table.bucket_head[b] < 0i32 {
+                table.bucket_head[b] = s_i32
+                table.bucket_tail[b] = s_i32
+                table.touched_buckets[table.touched_len] = b.to_u32()
+                table.touched_len = table.touched_len + 1u64
+            } else {
+                let tail = table.bucket_tail[b].to_u64()
+                table.next_entry[tail] = s_i32
+                table.bucket_tail[b] = s_i32
+            }
+        }
+    }
+    table.build_count
+}
+
+/// Probes the radix hash table over `probe_sel`, emitting matching `(left_row, right_row)` pairs.
+@budget(max_heap_allocs: 0)
+pub fn vec_radix_hash_join_probe(
+    table: RadixHashJoinTable,
+    probe_keys: Int64Col,
+    probe_sel: SelectionVector,
+    mut out: JoinPairs,
+) -> u64 {
+    out.clear()
+    for i in 0u64..probe_sel.len {
+        let pr = probe_sel.indices[i].to_u64()
+        if pr < probe_keys.len && probe_keys.validity.is_valid(pr) {
+            let k = probe_keys.values[pr]
+            let h = mix_hash_i64(k)
+            let p = h & RADIX_MASK
+            if table.part_counts[p] == 0u32 {
+                continue
+            }
+            let b = p * table.buckets_per_part + ((h >> RADIX_BITS) & table.local_mask)
+            let cur = table.bucket_head[b]
+            while cur >= 0i32 {
+                let slot = cur.to_u64()
+                if table.part_keys[slot] == k {
+                    let _ = out.push(table.part_rows[slot], pr.to_u16())
+                }
+                cur = table.next_entry[slot]
+            }
+        }
+    }
+    out.len
+}
+
+/// Single-call vectorized radix equi-join: builds on `left_keys`/`left_sel` and probes `right_keys`/`right_sel`.
+@budget(max_heap_allocs: 0)
+pub fn vec_radix_hash_join(
+    left_keys: Int64Col,
+    left_sel: SelectionVector,
+    right_keys: Int64Col,
+    right_sel: SelectionVector,
+    mut table: RadixHashJoinTable,
+    mut out: JoinPairs,
+) -> u64 {
+    let _ = vec_radix_hash_join_build(left_keys, left_sel, mut table)
+    vec_radix_hash_join_probe(table, right_keys, right_sel, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Vectorized Fixed-Capacity Top-N Heap
+// ---------------------------------------------------------------------------
+
+/// Entry stored inside `TopNHeap`.
+@derive(Copy)
+pub struct TopNEntry {
+    pub key_i64: i64,
+    pub key_f64: f64,
+    pub batch_id: u32,
+    pub row_id: u16,
+}
+
+/// Preallocated fixed-capacity binary heap for streaming Top-N over batches.
+pub struct TopNHeap {
+    pub cap: u64,
+    pub len: u64,
+    pub keys_i64: Vec<i64>,
+    pub keys_f64: Vec<f64>,
+    pub batch_ids: Vec<u32>,
+    pub row_ids: Vec<u16>,
+}
+
+pub fn TopNHeap.new(cap_in: u64) -> TopNHeap {
+    let cap = if cap_in == 0u64 { 1u64 } else { cap_in }
+    let keys_i64: Vec<i64> = Vec.with_capacity(cap)
+    let keys_f64: Vec<f64> = Vec.with_capacity(cap)
+    let batch_ids: Vec<u32> = Vec.with_capacity(cap)
+    let row_ids: Vec<u16> = Vec.with_capacity(cap)
+    for _ in 0u64..cap {
+        keys_i64.push(0i64)
+        keys_f64.push(0.0f64)
+        batch_ids.push(0u32)
+        row_ids.push(0u16)
+    }
+    TopNHeap {
+        cap: cap,
+        len: 0u64,
+        keys_i64: move keys_i64,
+        keys_f64: move keys_f64,
+        batch_ids: move batch_ids,
+        row_ids: move row_ids,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TopNHeap.reset(mut h: TopNHeap) {
+    h.len = 0u64
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TopNHeap.entry_at(h: TopNHeap, idx: u64) -> TopNEntry {
+    TopNEntry {
+        key_i64: h.keys_i64[idx],
+        key_f64: h.keys_f64[idx],
+        batch_id: h.batch_ids[idx],
+        row_id: h.row_ids[idx],
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn topn_swap(mut h: TopNHeap, a: u64, b: u64) {
+    let ki = h.keys_i64[a]
+    h.keys_i64[a] = h.keys_i64[b]
+    h.keys_i64[b] = ki
+
+    let kf = h.keys_f64[a]
+    h.keys_f64[a] = h.keys_f64[b]
+    h.keys_f64[b] = kf
+
+    let bi = h.batch_ids[a]
+    h.batch_ids[a] = h.batch_ids[b]
+    h.batch_ids[b] = bi
+
+    let ri = h.row_ids[a]
+    h.row_ids[a] = h.row_ids[b]
+    h.row_ids[b] = ri
+}
+
+/// Returns true if candidate `a` is strictly "worse" (should sit closer to root for eviction) than `b`.
+/// For `Asc` (keep smallest N), larger keys (and later tie-breakers) are worse (max-heap).
+/// For `Desc` (keep largest N), smaller keys (and later tie-breakers) are worse (min-heap).
+@budget(max_heap_allocs: 0)
+priv fn is_worse_i64(
+    ka: i64, ba: u32, ra: u16,
+    kb: i64, bb: u32, rb: u16,
+    order: SortOrder,
+) -> bool {
+    if ka != kb {
+        return match order {
+            .Asc => ka > kb,
+            .Desc => ka < kb,
+        }
+    }
+    if ba != bb {
+        return ba > bb
+    }
+    ra > rb
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_worse_f64(
+    ka: f64, ba: u32, ra: u16,
+    kb: f64, bb: u32, rb: u16,
+    order: SortOrder,
+) -> bool {
+    if ka != kb {
+        return match order {
+            .Asc => ka > kb,
+            .Desc => ka < kb,
+        }
+    }
+    if ba != bb {
+        return ba > bb
+    }
+    ra > rb
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sift_up_i64(mut h: TopNHeap, idx_in: u64, order: SortOrder) {
+    let idx = idx_in
+    while idx > 0u64 {
+        let parent = (idx - 1u64) >> 1u64
+        if is_worse_i64(
+            h.keys_i64[idx], h.batch_ids[idx], h.row_ids[idx],
+            h.keys_i64[parent], h.batch_ids[parent], h.row_ids[parent],
+            order,
+        ) {
+            topn_swap(mut h, idx, parent)
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sift_down_i64(mut h: TopNHeap, idx_in: u64, limit: u64, order: SortOrder) {
+    let idx = idx_in
+    while true {
+        let left = (idx << 1u64) + 1u64
+        if left >= limit {
+            break
+        }
+        let worst = idx
+        if is_worse_i64(
+            h.keys_i64[left], h.batch_ids[left], h.row_ids[left],
+            h.keys_i64[worst], h.batch_ids[worst], h.row_ids[worst],
+            order,
+        ) {
+            worst = left
+        }
+        let right = left + 1u64
+        if right < limit && is_worse_i64(
+            h.keys_i64[right], h.batch_ids[right], h.row_ids[right],
+            h.keys_i64[worst], h.batch_ids[worst], h.row_ids[worst],
+            order,
+        ) {
+            worst = right
+        }
+        if worst != idx {
+            topn_swap(mut h, idx, worst)
+            idx = worst
+        } else {
+            break
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sift_up_f64(mut h: TopNHeap, idx_in: u64, order: SortOrder) {
+    let idx = idx_in
+    while idx > 0u64 {
+        let parent = (idx - 1u64) >> 1u64
+        if is_worse_f64(
+            h.keys_f64[idx], h.batch_ids[idx], h.row_ids[idx],
+            h.keys_f64[parent], h.batch_ids[parent], h.row_ids[parent],
+            order,
+        ) {
+            topn_swap(mut h, idx, parent)
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sift_down_f64(mut h: TopNHeap, idx_in: u64, limit: u64, order: SortOrder) {
+    let idx = idx_in
+    while true {
+        let left = (idx << 1u64) + 1u64
+        if left >= limit {
+            break
+        }
+        let worst = idx
+        if is_worse_f64(
+            h.keys_f64[left], h.batch_ids[left], h.row_ids[left],
+            h.keys_f64[worst], h.batch_ids[worst], h.row_ids[worst],
+            order,
+        ) {
+            worst = left
+        }
+        let right = left + 1u64
+        if right < limit && is_worse_f64(
+            h.keys_f64[right], h.batch_ids[right], h.row_ids[right],
+            h.keys_f64[worst], h.batch_ids[worst], h.row_ids[worst],
+            order,
+        ) {
+            worst = right
+        }
+        if worst != idx {
+            topn_swap(mut h, idx, worst)
+            idx = worst
+        } else {
+            break
+        }
+    }
+}
+
+/// Streams an `Int64Col` batch through a fixed-capacity `TopNHeap` (skips NULLs, zero allocations).
+@budget(max_heap_allocs: 0)
+pub fn vec_topn(
+    col: Int64Col,
+    sel: SelectionVector,
+    batch_id: u32,
+    order: SortOrder,
+    mut heap: TopNHeap,
+) -> u64 {
+    for i in 0u64..sel.len {
+        let r = sel.indices[i].to_u64()
+        if r >= col.len || !col.validity.is_valid(r) {
+            continue
+        }
+        let val = col.values[r]
+        let rid = r.to_u16()
+        if heap.len < heap.cap {
+            let pos = heap.len
+            heap.keys_i64[pos] = val
+            heap.keys_f64[pos] = 0.0f64
+            heap.batch_ids[pos] = batch_id
+            heap.row_ids[pos] = rid
+            heap.len = pos + 1u64
+            sift_up_i64(mut heap, pos, order)
+        } else if is_worse_i64(
+            heap.keys_i64[0u64], heap.batch_ids[0u64], heap.row_ids[0u64],
+            val, batch_id, rid,
+            order,
+        ) {
+            heap.keys_i64[0u64] = val
+            heap.keys_f64[0u64] = 0.0f64
+            heap.batch_ids[0u64] = batch_id
+            heap.row_ids[0u64] = rid
+            sift_down_i64(mut heap, 0u64, heap.len, order)
+        }
+    }
+    heap.len
+}
+
+/// Streams a `Float64Col` batch through a fixed-capacity `TopNHeap` (skips NULLs and NaNs).
+@budget(max_heap_allocs: 0)
+pub fn vec_topn_f64(
+    col: Float64Col,
+    sel: SelectionVector,
+    batch_id: u32,
+    order: SortOrder,
+    mut heap: TopNHeap,
+) -> u64 {
+    for i in 0u64..sel.len {
+        let r = sel.indices[i].to_u64()
+        if r >= col.len || !col.validity.is_valid(r) {
+            continue
+        }
+        let val = col.values[r]
+        if std.f64.is_nan(val) {
+            continue
+        }
+        let rid = r.to_u16()
+        if heap.len < heap.cap {
+            let pos = heap.len
+            heap.keys_i64[pos] = 0i64
+            heap.keys_f64[pos] = val
+            heap.batch_ids[pos] = batch_id
+            heap.row_ids[pos] = rid
+            heap.len = pos + 1u64
+            sift_up_f64(mut heap, pos, order)
+        } else if is_worse_f64(
+            heap.keys_f64[0u64], heap.batch_ids[0u64], heap.row_ids[0u64],
+            val, batch_id, rid,
+            order,
+        ) {
+            heap.keys_i64[0u64] = 0i64
+            heap.keys_f64[0u64] = val
+            heap.batch_ids[0u64] = batch_id
+            heap.row_ids[0u64] = rid
+            sift_down_f64(mut heap, 0u64, heap.len, order)
+        }
+    }
+    heap.len
+}
+
+/// Sorts the finalized `Int64` Top-N heap in-place into final ascending/descending order (heapsort).
+@budget(max_heap_allocs: 0)
+pub fn vec_topn_finalize(mut heap: TopNHeap, order: SortOrder) {
+    let end = heap.len
+    while end > 1u64 {
+        end = end - 1u64
+        topn_swap(mut heap, 0u64, end)
+        sift_down_i64(mut heap, 0u64, end, order)
+    }
+}
+
+/// Sorts the finalized `Float64` Top-N heap in-place into final ascending/descending order (heapsort).
+@budget(max_heap_allocs: 0)
+pub fn vec_topn_finalize_f64(mut heap: TopNHeap, order: SortOrder) {
+    let end = heap.len
+    while end > 1u64 {
+        end = end - 1u64
+        topn_swap(mut heap, 0u64, end)
+        sift_down_f64(mut heap, 0u64, end, order)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reusable Zero-Alloc ExecWorkspace & Telemetry
+// ---------------------------------------------------------------------------
+
+/// Reusable execution workspace preallocating all operator scratch, hash-agg, join, and Top-N state.
+pub struct ExecWorkspace {
+    pub arena: ExecArena,
+    pub agg: HashAggTable,
+    pub join_table: RadixHashJoinTable,
+    pub join_pairs: JoinPairs,
+    pub topn: TopNHeap,
+    pub batches_processed: u64,
+    pub rows_processed: u64,
+}
+
+pub fn ExecWorkspace.new(
+    agg_buckets: u64,
+    join_build_cap: u64,
+    join_out_cap: u64,
+    topn_cap: u64,
+) -> ExecWorkspace {
+    ExecWorkspace {
+        arena: ExecArena.new(),
+        agg: HashAggTable.new(agg_buckets),
+        join_table: RadixHashJoinTable.new(join_build_cap),
+        join_pairs: JoinPairs.new(join_out_cap),
+        topn: TopNHeap.new(topn_cap),
+        batches_processed: 0u64,
+        rows_processed: 0u64,
+    }
+}
+
+pub fn ExecWorkspace.standard() -> ExecWorkspace {
+    ExecWorkspace.new(2048u64, 2048u64, 4096u64, 64u64)
+}
+
+/// Resets per-batch scratch while preserving streaming multi-batch `agg`, `join_table`, and `topn`.
+@budget(max_heap_allocs: 0)
+pub fn ExecWorkspace.reset_batch(mut ws: ExecWorkspace) {
+    ws.arena.reset()
+}
+
+/// Resets the entire workspace between independent queries with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn ExecWorkspace.reset_query(mut ws: ExecWorkspace) {
+    ws.arena.reset()
+    ws.agg.reset()
+    ws.join_table.reset()
+    ws.join_pairs.clear()
+    ws.topn.reset()
+    ws.batches_processed = 0u64
+    ws.rows_processed = 0u64
+}
+
+/// Deterministic FNV-1a 64-bit state hash over an `ExecWorkspace`'s active operator outputs.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn vec_workspace_state_hash(ws: ExecWorkspace) -> u64 {
+    let h = 14695981039346656037u64
+    h = fnv_mix_u64(h, ws.batches_processed)
+    h = fnv_mix_u64(h, ws.rows_processed)
+    h = fnv_mix_u64(h, ws.arena.scratch.sel_out.len)
+    for i in 0u64..ws.arena.scratch.sel_out.len {
+        h = fnv_mix_u64(h, ws.arena.scratch.sel_out.indices[i].to_u64())
+    }
+    h = fnv_mix_u64(h, ws.agg.num_groups)
+    for i in 0u64..ws.agg.num_groups {
+        let g = ws.agg.group_at(i)
+        h = fnv_mix_u64(h, if g.key_is_null { 1u64 } else { 0u64 })
+        h = fnv_mix_u64(h, g.key.to_u64())
+        h = fnv_mix_u64(h, g.row_count)
+        h = fnv_mix_u64(h, g.val_count)
+        h = fnv_mix_u64(h, g.sum_i64.to_u64())
+        h = fnv_mix_u64(h, g.min_i64.to_u64())
+        h = fnv_mix_u64(h, g.max_i64.to_u64())
+        h = fnv_mix_u64(h, g.sum_f64.to_bits())
+    }
+    h = fnv_mix_u64(h, ws.join_pairs.len)
+    for i in 0u64..ws.join_pairs.len {
+        h = fnv_mix_u64(h, ws.join_pairs.left_rows[i].to_u64())
+        h = fnv_mix_u64(h, ws.join_pairs.right_rows[i].to_u64())
+    }
+    h = fnv_mix_u64(h, ws.topn.len)
+    for i in 0u64..ws.topn.len {
+        h = fnv_mix_u64(h, ws.topn.keys_i64[i].to_u64())
+        h = fnv_mix_u64(h, ws.topn.keys_f64[i].to_bits())
+        h = fnv_mix_u64(h, ws.topn.batch_ids[i].to_u64())
+        h = fnv_mix_u64(h, ws.topn.row_ids[i].to_u64())
+    }
+    h
+}
+
+/// Deterministic JSON snapshot of `ExecWorkspace` state for Studio/WASM visualization.
+pub fn vec_workspace_snapshot_json(ws: ExecWorkspace) -> str {
+    let sh = vec_workspace_state_hash(ws)
+    let body = std.bytes.Bytes.with_capacity(320u64)
+    body.push_str("{\"batches_processed\":")
+    body.push_u64(ws.batches_processed)
+    body.push_str(",\"rows_processed\":")
+    body.push_u64(ws.rows_processed)
+    body.push_str(",\"sel_out_len\":")
+    body.push_u64(ws.arena.scratch.sel_out.len)
+    body.push_str(",\"agg_groups\":")
+    body.push_u64(ws.agg.num_groups)
+    body.push_str(",\"agg_overflow\":")
+    body.push_u64(ws.agg.overflowed.to_u64())
+    body.push_str(",\"join_build_rows\":")
+    body.push_u64(ws.join_table.build_count)
+    body.push_str(",\"join_pairs\":")
+    body.push_u64(ws.join_pairs.len)
+    body.push_str(",\"topn_len\":")
+    body.push_u64(ws.topn.len)
+    body.push_str(",\"state_hash\":")
+    body.push_u64(sh)
+    let payload = body.into_str_lossy()
+    let digest = fnv1a_64_str(payload)
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 36u64)
+    out.push_str(payload)
+    out.push_str(",\"fnv1a64\":")
+    out.push_u64(digest)
+    out.push_str("}")
+    out.into_str_lossy()
+}

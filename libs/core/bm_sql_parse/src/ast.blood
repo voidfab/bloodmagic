@@ -1,0 +1,989 @@
+// SPDX-License-Identifier: MIT
+namespace bm_sql_parse
+
+/// Sentinel arena index representing an absent AST node.
+pub const NONE_IDX: u32 = 0xffffffffu32
+/// Default maximum token count accepted by the SQL lexer.
+pub const DEFAULT_MAX_TOKENS: u64 = 16384u64
+/// Default maximum recursive expression and query nesting depth.
+pub const DEFAULT_MAX_DEPTH: u64 = 64u64
+/// Default maximum AST expression nodes per statement.
+pub const DEFAULT_MAX_NODES: u64 = 16384u64
+
+priv const I64_MAX: i64 = 9223372036854775807i64
+priv const I64_MIN: i64 = -9223372036854775807i64 - 1i64
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+
+/// Byte-range and 1-based line/column source span.
+@derive(Copy, Eq)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+    pub line: u32,
+    pub col: u32,
+}
+
+/// Construct a `Span` from byte offsets and 1-based line/column coordinates.
+pub fn Span.new(start: u64, end: u64, line: u32, col: u32) -> Span {
+    Span { start: start, end: end, line: line, col: col }
+}
+
+/// Construct a zeroed synthetic span at line 1, column 1.
+pub fn Span.zero() -> Span {
+    Span { start: 0u64, end: 0u64, line: 1u32, col: 1u32 }
+}
+
+/// Merge two spans from `first.start` through `last.end`, preserving `first`'s line and column.
+pub fn Span.merge(first: Span, last: Span) -> Span {
+    let end_pos = if last.end >= first.start { last.end } else { first.end }
+    Span { start: first.start, end: end_pos, line: first.line, col: first.col }
+}
+
+/// Error category emitted by lexing, parsing, and semantic type-checking.
+@derive(Copy, Eq)
+pub enum SqlErrorKind {
+    LexError,
+    UnterminatedString,
+    UnterminatedComment,
+    UnterminatedIdent,
+    NumericOverflow,
+    TokenLimitExceeded,
+    ParseError,
+    UnexpectedToken,
+    DepthExceeded,
+    NodeLimitExceeded,
+    UnknownTable,
+    DuplicateTable,
+    DuplicateAlias,
+    UnknownColumn,
+    AmbiguousColumn,
+    DuplicateColumn,
+    TypeMismatch,
+    InvalidGrouping,
+    AggregateNotAllowed,
+    NestedAggregate,
+    WindowNotAllowed,
+    ArityMismatch,
+    NullConstraint,
+    SetOpMismatch,
+}
+
+/// Return the canonical string name of a `SqlErrorKind`.
+pub fn SqlErrorKind.name(k: SqlErrorKind) -> str {
+    match k {
+        .LexError => "LexError",
+        .UnterminatedString => "UnterminatedString",
+        .UnterminatedComment => "UnterminatedComment",
+        .UnterminatedIdent => "UnterminatedIdent",
+        .NumericOverflow => "NumericOverflow",
+        .TokenLimitExceeded => "TokenLimitExceeded",
+        .ParseError => "ParseError",
+        .UnexpectedToken => "UnexpectedToken",
+        .DepthExceeded => "DepthExceeded",
+        .NodeLimitExceeded => "NodeLimitExceeded",
+        .UnknownTable => "UnknownTable",
+        .DuplicateTable => "DuplicateTable",
+        .DuplicateAlias => "DuplicateAlias",
+        .UnknownColumn => "UnknownColumn",
+        .AmbiguousColumn => "AmbiguousColumn",
+        .DuplicateColumn => "DuplicateColumn",
+        .TypeMismatch => "TypeMismatch",
+        .InvalidGrouping => "InvalidGrouping",
+        .AggregateNotAllowed => "AggregateNotAllowed",
+        .NestedAggregate => "NestedAggregate",
+        .WindowNotAllowed => "WindowNotAllowed",
+        .ArityMismatch => "ArityMismatch",
+        .NullConstraint => "NullConstraint",
+        .SetOpMismatch => "SetOpMismatch",
+    }
+}
+
+/// Structured SQL diagnostic carrying error category, message, and exact source span.
+pub struct SqlError {
+    pub kind: SqlErrorKind,
+    pub message: str,
+    pub span: Span,
+}
+
+/// Construct a structured `SqlError`.
+pub fn SqlError.new(kind: SqlErrorKind, message: str, span: Span) -> SqlError {
+    SqlError { kind: kind, message: message.clone(), span: span }
+}
+
+/// Bounded resource limits enforced during lexing and parsing.
+@derive(Copy, Eq)
+pub struct ParseLimits {
+    pub max_tokens: u64,
+    pub max_depth: u64,
+    pub max_nodes: u64,
+}
+
+/// Return conservative default lexing and parsing bounds.
+pub fn ParseLimits.default() -> ParseLimits {
+    ParseLimits {
+        max_tokens: DEFAULT_MAX_TOKENS,
+        max_depth: DEFAULT_MAX_DEPTH,
+        max_nodes: DEFAULT_MAX_NODES,
+    }
+}
+
+/// Static SQL scalar type tracked by the schema catalog and type-checker.
+@derive(Copy, Eq)
+pub enum SqlType {
+    Int64,
+    Float64,
+    Bool,
+    Text,
+    Null,
+    Unknown,
+}
+
+/// Return the canonical uppercase SQL type keyword for `SqlType`.
+pub fn SqlType.name(t: SqlType) -> str {
+    match t {
+        .Int64 => "BIGINT",
+        .Float64 => "DOUBLE",
+        .Bool => "BOOLEAN",
+        .Text => "TEXT",
+        .Null => "NULL",
+        .Unknown => "UNKNOWN",
+    }
+}
+
+/// Return true if `t` is `Int64` or `Float64`.
+pub fn SqlType.is_numeric(t: SqlType) -> bool {
+    match t {
+        .Int64 => true,
+        .Float64 => true,
+        _ => false,
+    }
+}
+
+/// Whether a SQL identifier was written quoted (`"name"`) or unquoted (`name`).
+@derive(Copy, Eq)
+pub enum IdentQuote {
+    Unquoted,
+    Quoted,
+}
+
+/// SQL identifier with quoting style and source span.
+pub struct Ident {
+    pub value: str,
+    pub quote: IdentQuote,
+    pub span: Span,
+}
+
+/// Construct an unquoted identifier with the given span.
+pub fn Ident.unquoted(value: str, span: Span) -> Ident {
+    Ident { value: value.clone(), quote: .Unquoted, span: span }
+}
+
+/// Construct a quoted identifier with the given span.
+pub fn Ident.quoted(value: str, span: Span) -> Ident {
+    Ident { value: value.clone(), quote: .Quoted, span: span }
+}
+
+/// Duplicate-handling modifier on `SELECT` or function arguments.
+@derive(Copy, Eq)
+pub enum DistinctMode {
+    All,
+    Distinct,
+}
+
+/// Whether a `WITH` clause declares recursive CTEs.
+@derive(Copy, Eq)
+pub enum RecursiveMode {
+    NonRecursive,
+    Recursive,
+}
+
+/// Sort direction in `ORDER BY` clauses.
+@derive(Copy, Eq)
+pub enum SortDir {
+    Asc,
+    Desc,
+}
+
+/// Relational join strategy.
+@derive(Copy, Eq)
+pub enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+    Cross,
+}
+
+/// Relational set operation kind.
+@derive(Copy, Eq)
+pub enum SetOpKind {
+    Union,
+    Intersect,
+    Except,
+}
+
+/// Set operation duplicate quantifier (`ALL` vs implicit distinct).
+@derive(Copy, Eq)
+pub enum SetQuantifier {
+    Distinct,
+    All,
+}
+
+/// Unary prefix expression operator.
+@derive(Copy, Eq)
+pub enum UnaryOp {
+    Plus,
+    Neg,
+    Not,
+}
+
+/// Binary infix expression operator.
+@derive(Copy, Eq)
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Concat,
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+/// Polarity flag for `IS [NOT] NULL`, `[NOT] IN`, `[NOT] BETWEEN`, and `[NOT] LIKE`.
+@derive(Copy, Eq)
+pub enum NegateFlag {
+    Positive,
+    Negated,
+}
+
+/// Argument mode for function invocations (`COUNT(*)` vs normal argument list).
+@derive(Copy, Eq)
+pub enum WildcardArg {
+    Args,
+    Star,
+}
+
+/// Window frame unit (`ROWS` or `RANGE`).
+@derive(Copy, Eq)
+pub enum FrameUnit {
+    Rows,
+    Range,
+}
+
+/// One endpoint of a window frame specification.
+@derive(Copy, Eq)
+pub enum FrameBound {
+    UnboundedPreceding,
+    Preceding(u64),
+    CurrentRow,
+    Following(u64),
+    UnboundedFollowing,
+}
+
+/// Optional upper bound of a window frame (`BETWEEN start AND end` vs single bound).
+@derive(Copy, Eq)
+pub enum FrameEnd {
+    Single,
+    Between(FrameBound),
+}
+
+/// Window frame clause (`ROWS|RANGE ...`).
+@derive(Copy, Eq)
+pub struct WindowFrame {
+    pub unit: FrameUnit,
+    pub start: FrameBound,
+    pub end: FrameEnd,
+}
+
+/// One `ORDER BY` key expression and direction.
+@derive(Copy, Eq)
+pub struct OrderItem {
+    pub expr: u32,
+    pub dir: SortDir,
+    pub span: Span,
+}
+
+/// Window specification attached via `OVER (...)`.
+pub struct WindowSpec {
+    pub partition_by: Vec<u32>,
+    pub order_by: Vec<OrderItem>,
+    pub frame: Option<WindowFrame>,
+    pub span: Span,
+}
+
+/// One `WHEN cond THEN result` arm inside a `CASE` expression.
+@derive(Copy, Eq)
+pub struct CaseWhen {
+    pub cond: u32,
+    pub result: u32,
+    pub span: Span,
+}
+
+/// Arena-allocated SQL expression node.
+pub enum ExprNode {
+    IntLit(i64),
+    FloatLit(f64),
+    StrLit(str),
+    BoolLit(bool),
+    NullLit,
+    Column { table: Option<Ident>, name: Ident },
+    Unary { op: UnaryOp, operand: u32 },
+    Binary { op: BinOp, lhs: u32, rhs: u32 },
+    IsNull { expr: u32, negated: NegateFlag },
+    InList { expr: u32, negated: NegateFlag, items: Vec<u32> },
+    InSubquery { expr: u32, negated: NegateFlag, query: u32 },
+    Between { expr: u32, negated: NegateFlag, low: u32, high: u32 },
+    Like { expr: u32, negated: NegateFlag, pattern: u32 },
+    Case { operand: u32, whens: Vec<CaseWhen>, else_expr: u32 },
+    Cast { expr: u32, target_type: SqlType },
+    Call { name: Ident, distinct: DistinctMode, wildcard: WildcardArg, args: Vec<u32>, over: Option<WindowSpec> },
+    Subquery(u32),
+}
+
+/// Expression node paired with its exact source span.
+pub struct ExprEntry {
+    pub node: ExprNode,
+    pub span: Span,
+}
+
+/// Projection item in a `SELECT` list.
+pub enum SelectItem {
+    Wildcard { span: Span },
+    QualifiedWildcard { table: Ident, span: Span },
+    Expr { expr: u32, alias: Option<Ident>, span: Span },
+}
+
+/// Table source in a `FROM` or `JOIN` clause.
+pub enum TableRef {
+    Named { name: Ident, alias: Option<Ident>, span: Span },
+    Subquery { query: u32, alias: Option<Ident>, span: Span },
+}
+
+/// One `JOIN` clause attached to a `SELECT` query.
+pub struct JoinClause {
+    pub kind: JoinKind,
+    pub table: TableRef,
+    pub on_expr: u32,
+    pub span: Span,
+}
+
+/// Core `SELECT` block without outer CTEs or set-operation wrappers.
+pub struct SelectQuery {
+    pub distinct: DistinctMode,
+    pub items: Vec<SelectItem>,
+    pub from: Option<TableRef>,
+    pub joins: Vec<JoinClause>,
+    pub where_expr: u32,
+    pub group_by: Vec<u32>,
+    pub having_expr: u32,
+    pub span: Span,
+}
+
+/// Set-operation expression tree node (`SELECT`, `UNION`/`INTERSECT`/`EXCEPT`, or parenthesized query).
+@derive(Copy, Eq)
+pub enum SetExpr {
+    Select(u32),
+    SetOp { op: SetOpKind, quantifier: SetQuantifier, lhs: u32, rhs: u32, span: Span },
+    ParenQuery(u32),
+}
+
+/// Common Table Expression (`cte [(cols)] AS (query)`).
+pub struct CteDef {
+    pub name: Ident,
+    pub columns: Vec<Ident>,
+    pub query: u32,
+    pub span: Span,
+}
+
+/// Full query specification including optional `WITH` CTEs, set-op body, `ORDER BY`, `LIMIT`, `OFFSET`.
+pub struct QuerySpec {
+    pub recursive: RecursiveMode,
+    pub ctes: Vec<CteDef>,
+    pub body: u32,
+    pub order_by: Vec<OrderItem>,
+    pub limit: Option<u64>,
+    pub offset: Option<u64>,
+    pub span: Span,
+}
+
+/// Column-level DDL constraints (`PRIMARY KEY`, `NOT NULL`, `UNIQUE`).
+@derive(Copy, Eq)
+pub struct ColumnConstraints {
+    pub primary_key: bool,
+    pub not_null: bool,
+    pub unique: bool,
+}
+
+/// Construct empty column constraints (nullable, non-unique, non-key).
+pub fn ColumnConstraints.none() -> ColumnConstraints {
+    ColumnConstraints { primary_key: false, not_null: false, unique: false }
+}
+
+/// Construct `PRIMARY KEY` constraints (implies `NOT NULL` and `UNIQUE`).
+pub fn ColumnConstraints.primary_key() -> ColumnConstraints {
+    ColumnConstraints { primary_key: true, not_null: true, unique: true }
+}
+
+/// Construct `NOT NULL` constraints.
+pub fn ColumnConstraints.not_null() -> ColumnConstraints {
+    ColumnConstraints { primary_key: false, not_null: true, unique: false }
+}
+
+/// Construct `UNIQUE` constraints.
+pub fn ColumnConstraints.unique() -> ColumnConstraints {
+    ColumnConstraints { primary_key: false, not_null: false, unique: true }
+}
+
+/// Column definition inside a `CREATE TABLE` statement.
+pub struct ColumnSchema {
+    pub name: Ident,
+    pub col_type: SqlType,
+    pub constraints: ColumnConstraints,
+    pub span: Span,
+}
+
+/// Parsed `CREATE TABLE` DDL statement.
+pub struct CreateTableStmt {
+    pub name: Ident,
+    pub columns: Vec<ColumnSchema>,
+    pub span: Span,
+}
+
+/// Parsed `INSERT INTO ... VALUES ...` DML statement.
+pub struct InsertStmt {
+    pub table: Ident,
+    pub columns: Vec<Ident>,
+    pub rows: Vec<Vec<u32>>,
+    pub span: Span,
+}
+
+/// Single `col = expr` assignment in an `UPDATE` statement.
+pub struct AssignItem {
+    pub column: Ident,
+    pub value: u32,
+    pub span: Span,
+}
+
+/// Parsed `UPDATE ... SET ... [WHERE ...]` DML statement.
+pub struct UpdateStmt {
+    pub table: Ident,
+    pub assignments: Vec<AssignItem>,
+    pub where_expr: u32,
+    pub span: Span,
+}
+
+/// Parsed `DELETE FROM ... [WHERE ...]` DML statement.
+pub struct DeleteStmt {
+    pub table: Ident,
+    pub where_expr: u32,
+    pub span: Span,
+}
+
+/// Top-level SQL statement variant.
+pub enum StmtKind {
+    Query(u32),
+    CreateTable(CreateTableStmt),
+    Insert(InsertStmt),
+    Update(UpdateStmt),
+    Delete(DeleteStmt),
+}
+
+/// Arena owning all expressions, select blocks, set operations, and query specs for a parsed statement.
+pub struct AstArena {
+    pub exprs: Vec<ExprEntry>,
+    pub selects: Vec<SelectQuery>,
+    pub set_exprs: Vec<SetExpr>,
+    pub queries: Vec<QuerySpec>,
+}
+
+/// Construct an empty `AstArena`.
+pub fn AstArena.new() -> AstArena {
+    AstArena {
+        exprs: [],
+        selects: [],
+        set_exprs: [],
+        queries: [],
+    }
+}
+
+/// Complete parsed SQL statement paired with its owned AST arena and source span.
+pub struct SqlStmt {
+    pub arena: AstArena,
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+// ---------- Shared internal helpers ----------
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn str_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_upper(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn str_to_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_upper(s.byte(i)))
+    }
+    out.into_str_lossy()
+}
+
+priv fn str_to_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_lower(s.byte(i)))
+    }
+    out.into_str_lossy()
+}
+
+priv fn clone_ident(id: Ident) -> Ident {
+    Ident { value: id.value.clone(), quote: id.quote, span: id.span }
+}
+
+priv fn ident_eq_struct(a: Ident, b: Ident) -> bool {
+    a.quote == b.quote && a.value == b.value
+}
+
+priv fn opt_ident_eq(a: Option<Ident>, b: Option<Ident>) -> bool {
+    match a {
+        .None => match b { .None => true, .Some(_) => false },
+        .Some(x) => match b {
+            .None => false,
+            .Some(y) => ident_eq_struct(x, y),
+        },
+    }
+}
+
+priv fn opt_u64_eq(a: Option<u64>, b: Option<u64>) -> bool {
+    match a {
+        .None => match b { .None => true, .Some(_) => false },
+        .Some(x) => match b { .None => false, .Some(y) => x == y },
+    }
+}
+
+priv fn opt_frame_eq(a: Option<WindowFrame>, b: Option<WindowFrame>) -> bool {
+    match a {
+        .None => match b { .None => true, .Some(_) => false },
+        .Some(x) => match b { .None => false, .Some(y) => x == y },
+    }
+}
+
+priv fn fnv_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()).wrapping_mul(FNV64_PRIME)
+}
+
+priv fn fnv_u64(h: u64, v: u64) -> u64 {
+    let acc = h
+    for i in 0u64..8u64 {
+        acc = fnv_byte(acc, ((v >> (i * 8u64)) & 255u64).to_u8())
+    }
+    acc
+}
+
+priv fn fnv_str(h: u64, s: str) -> u64 {
+    let acc = fnv_u64(h, s.len())
+    for i in 0u64..s.len() {
+        acc = fnv_byte(acc, s.byte(i))
+    }
+    acc
+}
+
+priv fn fnv1a_64_str(s: str) -> u64 {
+    let h = FNV64_OFFSET
+    for i in 0u64..s.len() {
+        h = fnv_byte(h, s.byte(i))
+    }
+    h
+}
+
+priv fn push_f64_canonical(mut out: std.bytes.Bytes, raw: f64) {
+    if !std.f64.is_finite(raw) {
+        out.push_str("0.0")
+        return
+    }
+    let ax = std.f64.abs(raw)
+    if ax == 0.0f64 {
+        out.push_str("0.0")
+        return
+    }
+    if raw < 0.0f64 {
+        out.push_byte(45u8)
+    }
+    if ax >= 9.0e15f64 {
+        out.push_u64(ax.to_u64())
+        out.push_str(".0")
+        return
+    }
+    let whole_f = std.f64.floor(ax)
+    let frac_f = ax - whole_f
+    let scaled_frac = (frac_f * 1000000000.0f64 + 0.5f64).to_u64()
+    let whole = whole_f.to_u64()
+    if scaled_frac >= 1000000000u64 {
+        whole += 1u64
+        scaled_frac = 0u64
+    }
+    out.push_u64(whole)
+    out.push_byte(46u8)
+    if scaled_frac == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let div = 100000000u64
+    let rem = scaled_frac
+    while div > 0u64 && rem > 0u64 {
+        let d = rem / div
+        out.push_byte(48u8 + d.to_u8())
+        rem = rem % div
+        div = div / 10u64
+    }
+}
+
+priv fn push_i64_canonical(mut out: std.bytes.Bytes, v: i64) {
+    if v == I64_MIN {
+        out.push_str("-9223372036854775808")
+        return
+    }
+    out.push_i64(v)
+}
+
+// ---------- Structural AST Equality (span-independent) ----------
+
+priv fn order_list_eq(a: AstArena, b: AstArena, oa: Vec<OrderItem>, ob: Vec<OrderItem>) -> bool {
+    if oa.len() != ob.len() {
+        return false
+    }
+    for i in 0u64..oa.len() {
+        if oa[i].dir != ob[i].dir {
+            return false
+        }
+        if !expr_eq(a, oa[i].expr, b, ob[i].expr) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn expr_list_eq(a: AstArena, b: AstArena, ea: Vec<u32>, eb: Vec<u32>) -> bool {
+    if ea.len() != eb.len() {
+        return false
+    }
+    for i in 0u64..ea.len() {
+        if !expr_eq(a, ea[i], b, eb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn opt_window_eq(a: AstArena, b: AstArena, wa: Option<WindowSpec>, wb: Option<WindowSpec>) -> bool {
+    match wa {
+        .None => match wb { .None => true, .Some(_) => false },
+        .Some(x) => match wb {
+            .None => false,
+            .Some(y) => {
+                if !expr_list_eq(a, b, x.partition_by, y.partition_by) {
+                    return false
+                }
+                if !order_list_eq(a, b, x.order_by, y.order_by) {
+                    return false
+                }
+                opt_frame_eq(x.frame, y.frame)
+            }
+        },
+    }
+}
+
+/// Compare two arena-allocated expressions structurally, ignoring source spans.
+pub fn expr_eq(a: AstArena, id_a: u32, b: AstArena, id_b: u32) -> bool {
+    if id_a == NONE_IDX && id_b == NONE_IDX {
+        return true
+    }
+    if id_a == NONE_IDX || id_b == NONE_IDX {
+        return false
+    }
+    if id_a.to_u64() >= a.exprs.len() || id_b.to_u64() >= b.exprs.len() {
+        return false
+    }
+    match a.exprs[id_a.to_u64()].node {
+        .IntLit(x) => match b.exprs[id_b.to_u64()].node { .IntLit(y) => x == y, _ => false },
+        .FloatLit(x) => match b.exprs[id_b.to_u64()].node {
+            .FloatLit(y) => std.f64.abs(x - y) <= 1.0e-12f64,
+            _ => false,
+        },
+        .StrLit(x) => match b.exprs[id_b.to_u64()].node { .StrLit(y) => x == y, _ => false },
+        .BoolLit(x) => match b.exprs[id_b.to_u64()].node { .BoolLit(y) => x == y, _ => false },
+        .NullLit => match b.exprs[id_b.to_u64()].node { .NullLit => true, _ => false },
+        .Column { table, name } => match b.exprs[id_b.to_u64()].node {
+            .Column { table: tb, name: nb } => opt_ident_eq(table, tb) && ident_eq_struct(name, nb),
+            _ => false,
+        },
+        .Unary { op, operand } => match b.exprs[id_b.to_u64()].node {
+            .Unary { op: opb, operand: ob } => op == opb && expr_eq(a, operand, b, ob),
+            _ => false,
+        },
+        .Binary { op, lhs, rhs } => match b.exprs[id_b.to_u64()].node {
+            .Binary { op: opb, lhs: lb, rhs: rb } => op == opb && expr_eq(a, lhs, b, lb) && expr_eq(a, rhs, b, rb),
+            _ => false,
+        },
+        .IsNull { expr, negated } => match b.exprs[id_b.to_u64()].node {
+            .IsNull { expr: eb, negated: nb } => negated == nb && expr_eq(a, expr, b, eb),
+            _ => false,
+        },
+        .InList { expr, negated, items } => match b.exprs[id_b.to_u64()].node {
+            .InList { expr: eb, negated: nb, items: ib } => {
+                negated == nb && expr_eq(a, expr, b, eb) && expr_list_eq(a, b, items, ib)
+            }
+            _ => false,
+        },
+        .InSubquery { expr, negated, query } => match b.exprs[id_b.to_u64()].node {
+            .InSubquery { expr: eb, negated: nb, query: qb } => {
+                negated == nb && expr_eq(a, expr, b, eb) && query_spec_eq(a, query, b, qb)
+            }
+            _ => false,
+        },
+        .Between { expr, negated, low, high } => match b.exprs[id_b.to_u64()].node {
+            .Between { expr: eb, negated: nb, low: lb, high: hb } => {
+                negated == nb && expr_eq(a, expr, b, eb) && expr_eq(a, low, b, lb) && expr_eq(a, high, b, hb)
+            }
+            _ => false,
+        },
+        .Like { expr, negated, pattern } => match b.exprs[id_b.to_u64()].node {
+            .Like { expr: eb, negated: nb, pattern: pb } => {
+                negated == nb && expr_eq(a, expr, b, eb) && expr_eq(a, pattern, b, pb)
+            }
+            _ => false,
+        },
+        .Case { operand, whens, else_expr } => match b.exprs[id_b.to_u64()].node {
+            .Case { operand: ob, whens: wb, else_expr: eb } => {
+                if !expr_eq(a, operand, b, ob) || !expr_eq(a, else_expr, b, eb) {
+                    return false
+                }
+                if whens.len() != wb.len() {
+                    return false
+                }
+                for i in 0u64..whens.len() {
+                    if !expr_eq(a, whens[i].cond, b, wb[i].cond) || !expr_eq(a, whens[i].result, b, wb[i].result) {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => false,
+        },
+        .Cast { expr, target_type } => match b.exprs[id_b.to_u64()].node {
+            .Cast { expr: eb, target_type: tb } => target_type == tb && expr_eq(a, expr, b, eb),
+            _ => false,
+        },
+        .Call { name, distinct, wildcard, args, over } => match b.exprs[id_b.to_u64()].node {
+            .Call { name: nb, distinct: db, wildcard: wb, args: ab, over: ob } => {
+                ident_eq_struct(name, nb)
+                    && distinct == db
+                    && wildcard == wb
+                    && expr_list_eq(a, b, args, ab)
+                    && opt_window_eq(a, b, over, ob)
+            }
+            _ => false,
+        },
+        .Subquery(qa) => match b.exprs[id_b.to_u64()].node {
+            .Subquery(qb) => query_spec_eq(a, qa, b, qb),
+            _ => false,
+        },
+    }
+}
+
+priv fn table_ref_eq(a: AstArena, ta: TableRef, b: AstArena, tb: TableRef) -> bool {
+    match ta {
+        .Named { name, alias, span: _ } => match tb {
+            .Named { name: nb, alias: ab, span: _ } => ident_eq_struct(name, nb) && opt_ident_eq(alias, ab),
+            _ => false,
+        },
+        .Subquery { query, alias, span: _ } => match tb {
+            .Subquery { query: qb, alias: ab, span: _ } => query_spec_eq(a, query, b, qb) && opt_ident_eq(alias, ab),
+            _ => false,
+        },
+    }
+}
+
+priv fn select_query_eq(a: AstArena, id_a: u32, b: AstArena, id_b: u32) -> bool {
+    let sa = a.selects[id_a.to_u64()]
+    let sb = b.selects[id_b.to_u64()]
+    if sa.distinct != sb.distinct || sa.items.len() != sb.items.len() || sa.joins.len() != sb.joins.len() {
+        return false
+    }
+    for i in 0u64..sa.items.len() {
+        let ok = match sa.items[i] {
+            .Wildcard { span: _ } => match sb.items[i] { .Wildcard { span: _ } => true, _ => false },
+            .QualifiedWildcard { table, span: _ } => match sb.items[i] {
+                .QualifiedWildcard { table: tb, span: _ } => ident_eq_struct(table, tb),
+                _ => false,
+            },
+            .Expr { expr, alias, span: _ } => match sb.items[i] {
+                .Expr { expr: eb, alias: ab, span: _ } => expr_eq(a, expr, b, eb) && opt_ident_eq(alias, ab),
+                _ => false,
+            },
+        }
+        if !ok {
+            return false
+        }
+    }
+    let from_ok = match sa.from {
+        .None => match sb.from { .None => true, .Some(_) => false },
+        .Some(fa) => match sb.from {
+            .None => false,
+            .Some(fb) => table_ref_eq(a, fa, b, fb),
+        },
+    }
+    if !from_ok {
+        return false
+    }
+    for j in 0u64..sa.joins.len() {
+        let ja = sa.joins[j]
+        let jb = sb.joins[j]
+        if ja.kind != jb.kind {
+            return false
+        }
+        if !table_ref_eq(a, ja.table, b, jb.table) || !expr_eq(a, ja.on_expr, b, jb.on_expr) {
+            return false
+        }
+    }
+    expr_eq(a, sa.where_expr, b, sb.where_expr)
+        && expr_list_eq(a, b, sa.group_by, sb.group_by)
+        && expr_eq(a, sa.having_expr, b, sb.having_expr)
+}
+
+priv fn set_expr_eq(a: AstArena, id_a: u32, b: AstArena, id_b: u32) -> bool {
+    match a.set_exprs[id_a.to_u64()] {
+        .Select(sa) => match b.set_exprs[id_b.to_u64()] {
+            .Select(sb) => select_query_eq(a, sa, b, sb),
+            _ => false,
+        },
+        .SetOp { op, quantifier, lhs, rhs, span: _ } => match b.set_exprs[id_b.to_u64()] {
+            .SetOp { op: opb, quantifier: qb, lhs: lb, rhs: rb, span: _ } => {
+                op == opb && quantifier == qb && set_expr_eq(a, lhs, b, lb) && set_expr_eq(a, rhs, b, rb)
+            }
+            _ => false,
+        },
+        .ParenQuery(qa) => match b.set_exprs[id_b.to_u64()] {
+            .ParenQuery(qb) => query_spec_eq(a, qa, b, qb),
+            _ => false,
+        },
+    }
+}
+
+priv fn query_spec_eq(a: AstArena, id_a: u32, b: AstArena, id_b: u32) -> bool {
+    let qa = a.queries[id_a.to_u64()]
+    let qb = b.queries[id_b.to_u64()]
+    if qa.recursive != qb.recursive || qa.ctes.len() != qb.ctes.len() {
+        return false
+    }
+    for i in 0u64..qa.ctes.len() {
+        let ca = qa.ctes[i]
+        let cb = qb.ctes[i]
+        if !ident_eq_struct(ca.name, cb.name) || ca.columns.len() != cb.columns.len() {
+            return false
+        }
+        for c in 0u64..ca.columns.len() {
+            if !ident_eq_struct(ca.columns[c], cb.columns[c]) {
+                return false
+            }
+        }
+        if !query_spec_eq(a, ca.query, b, cb.query) {
+            return false
+        }
+    }
+    set_expr_eq(a, qa.body, b, qb.body)
+        && order_list_eq(a, b, qa.order_by, qb.order_by)
+        && opt_u64_eq(qa.limit, qb.limit)
+        && opt_u64_eq(qa.offset, qb.offset)
+}
+
+/// Compare two parsed SQL statements for deep structural equality, ignoring byte spans.
+pub fn stmt_eq(a: SqlStmt, b: SqlStmt) -> bool {
+    match a.kind {
+        .Query(qa) => match b.kind {
+            .Query(qb) => query_spec_eq(a.arena, qa, b.arena, qb),
+            _ => false,
+        },
+        .CreateTable(ca) => match b.kind {
+            .CreateTable(cb) => {
+                if !ident_eq_struct(ca.name, cb.name) || ca.columns.len() != cb.columns.len() {
+                    return false
+                }
+                for i in 0u64..ca.columns.len() {
+                    let xa = ca.columns[i]
+                    let xb = cb.columns[i]
+                    if !ident_eq_struct(xa.name, xb.name) || xa.col_type != xb.col_type || xa.constraints != xb.constraints {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => false,
+        },
+        .Insert(ia) => match b.kind {
+            .Insert(ib) => {
+                if !ident_eq_struct(ia.table, ib.table) || ia.columns.len() != ib.columns.len() || ia.rows.len() != ib.rows.len() {
+                    return false
+                }
+                for i in 0u64..ia.columns.len() {
+                    if !ident_eq_struct(ia.columns[i], ib.columns[i]) {
+                        return false
+                    }
+                }
+                for r in 0u64..ia.rows.len() {
+                    if !expr_list_eq(a.arena, b.arena, ia.rows[r], ib.rows[r]) {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => false,
+        },
+        .Update(ua) => match b.kind {
+            .Update(ub) => {
+                if !ident_eq_struct(ua.table, ub.table) || ua.assignments.len() != ub.assignments.len() {
+                    return false
+                }
+                for i in 0u64..ua.assignments.len() {
+                    if !ident_eq_struct(ua.assignments[i].column, ub.assignments[i].column) {
+                        return false
+                    }
+                    if !expr_eq(a.arena, ua.assignments[i].value, b.arena, ub.assignments[i].value) {
+                        return false
+                    }
+                }
+                expr_eq(a.arena, ua.where_expr, b.arena, ub.where_expr)
+            }
+            _ => false,
+        },
+        .Delete(da) => match b.kind {
+            .Delete(db) => {
+                ident_eq_struct(da.table, db.table) && expr_eq(a.arena, da.where_expr, b.arena, db.where_expr)
+            }
+            _ => false,
+        },
+    }
+}

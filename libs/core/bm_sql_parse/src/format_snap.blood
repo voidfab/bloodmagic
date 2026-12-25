@@ -1,0 +1,753 @@
+// SPDX-License-Identifier: MIT
+namespace bm_sql_parse
+
+@derive(Copy, Eq)
+priv enum ChildSide {
+    Root,
+    Left,
+    Right,
+}
+
+priv fn expr_prec(arena: AstArena, id: u32) -> u32 {
+    if id == NONE_IDX || id.to_u64() >= arena.exprs.len() {
+        return 100u32
+    }
+    match arena.exprs[id.to_u64()].node {
+        .Binary { op, lhs: _, rhs: _ } => match op {
+            .Or => BP_OR,
+            .And => BP_AND,
+            .Eq => BP_CMP,
+            .Neq => BP_CMP,
+            .Lt => BP_CMP,
+            .Le => BP_CMP,
+            .Gt => BP_CMP,
+            .Ge => BP_CMP,
+            .Add => BP_ADD,
+            .Sub => BP_ADD,
+            .Concat => BP_ADD,
+            .Mul => BP_MUL,
+            .Div => BP_MUL,
+            .Mod => BP_MUL,
+        },
+        .Unary { op, operand: _ } => match op {
+            .Not => BP_NOT,
+            .Neg => BP_UNARY,
+            .Plus => BP_UNARY,
+        },
+        .IsNull { expr: _, negated: _ } => BP_CMP,
+        .InList { expr: _, negated: _, items: _ } => BP_CMP,
+        .InSubquery { expr: _, negated: _, query: _ } => BP_CMP,
+        .Between { expr: _, negated: _, low: _, high: _ } => BP_CMP,
+        .Like { expr: _, negated: _, pattern: _ } => BP_CMP,
+        _ => 100u32,
+    }
+}
+
+priv fn is_unary_sign(arena: AstArena, id: u32) -> bool {
+    if id == NONE_IDX || id.to_u64() >= arena.exprs.len() {
+        return false
+    }
+    match arena.exprs[id.to_u64()].node {
+        .Unary { op, operand: _ } => op == .Neg || op == .Plus,
+        _ => false,
+    }
+}
+
+priv fn push_ident(mut out: std.bytes.Bytes, id: Ident) {
+    let needs_quote = id.quote == .Quoted || is_reserved_word(id.value)
+    if !needs_quote {
+        out.push_str(id.value)
+        return
+    }
+    out.push_byte(34u8)
+    for i in 0u64..id.value.len() {
+        let b = id.value.byte(i)
+        if b == 34u8 {
+            out.push_byte(34u8)
+            out.push_byte(34u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_sql_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(39u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 39u8 {
+            out.push_byte(39u8)
+            out.push_byte(39u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(39u8)
+}
+
+priv fn push_frame_bound(mut out: std.bytes.Bytes, fb: FrameBound) {
+    match fb {
+        .UnboundedPreceding => out.push_str("UNBOUNDED PRECEDING"),
+        .Preceding(n) => {
+            out.push_u64(n)
+            out.push_str(" PRECEDING")
+        }
+        .CurrentRow => out.push_str("CURRENT ROW"),
+        .Following(n) => {
+            out.push_u64(n)
+            out.push_str(" FOLLOWING")
+        }
+        .UnboundedFollowing => out.push_str("UNBOUNDED FOLLOWING"),
+    }
+}
+
+priv fn push_order_list(mut out: std.bytes.Bytes, arena: AstArena, items: Vec<OrderItem>) {
+    out.push_str("ORDER BY ")
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        push_expr_bp(mut out, arena, items[i].expr, BP_NONE, .Root)
+        match items[i].dir {
+            .Asc => out.push_str(" ASC"),
+            .Desc => out.push_str(" DESC"),
+        }
+    }
+}
+
+priv fn push_window_spec(mut out: std.bytes.Bytes, arena: AstArena, ws: WindowSpec) {
+    out.push_str(" OVER (")
+    let wrote = false
+    if ws.partition_by.len() > 0u64 {
+        out.push_str("PARTITION BY ")
+        for i in 0u64..ws.partition_by.len() {
+            if i > 0u64 { out.push_str(", ") }
+            push_expr_bp(mut out, arena, ws.partition_by[i], BP_NONE, .Root)
+        }
+        wrote = true
+    }
+    if ws.order_by.len() > 0u64 {
+        if wrote { out.push_byte(32u8) }
+        push_order_list(mut out, arena, ws.order_by)
+        wrote = true
+    }
+    match ws.frame {
+        .Some(fr) => {
+            if wrote { out.push_byte(32u8) }
+            match fr.unit {
+                .Rows => out.push_str("ROWS "),
+                .Range => out.push_str("RANGE "),
+            }
+            match fr.end {
+                .Single => push_frame_bound(mut out, fr.start),
+                .Between(end_b) => {
+                    out.push_str("BETWEEN ")
+                    push_frame_bound(mut out, fr.start)
+                    out.push_str(" AND ")
+                    push_frame_bound(mut out, end_b)
+                }
+            }
+        }
+        .None => {}
+    }
+    out.push_byte(41u8)
+}
+
+priv fn push_expr_bp(mut out: std.bytes.Bytes, arena: AstArena, id: u32, parent_bp: u32, side: ChildSide) {
+    if id == NONE_IDX || id.to_u64() >= arena.exprs.len() {
+        return
+    }
+    let my_bp = expr_prec(arena, id)
+    let wrap = (my_bp < parent_bp) || (my_bp == parent_bp && side == .Right && my_bp < 100u32)
+    if wrap {
+        out.push_byte(40u8)
+    }
+
+    match arena.exprs[id.to_u64()].node {
+        .IntLit(v) => push_i64_canonical(mut out, v),
+        .FloatLit(v) => push_f64_canonical(mut out, v),
+        .StrLit(s) => push_sql_str(mut out, s),
+        .BoolLit(b) => out.push_str(if b { "TRUE" } else { "FALSE" }),
+        .NullLit => out.push_str("NULL"),
+        .Column { table, name } => {
+            match table {
+                .Some(t) => {
+                    push_ident(mut out, t)
+                    out.push_byte(46u8)
+                }
+                .None => {}
+            }
+            push_ident(mut out, name)
+        }
+        .Unary { op, operand } => {
+            match op {
+                .Not => {
+                    out.push_str("NOT ")
+                    push_expr_bp(mut out, arena, operand, BP_NOT, .Left)
+                }
+                .Neg => {
+                    out.push_byte(45u8)
+                    if is_unary_sign(arena, operand) {
+                        out.push_byte(40u8)
+                        push_expr_bp(mut out, arena, operand, BP_NONE, .Root)
+                        out.push_byte(41u8)
+                    } else {
+                        push_expr_bp(mut out, arena, operand, BP_UNARY, .Left)
+                    }
+                }
+                .Plus => {
+                    out.push_byte(43u8)
+                    if is_unary_sign(arena, operand) {
+                        out.push_byte(40u8)
+                        push_expr_bp(mut out, arena, operand, BP_NONE, .Root)
+                        out.push_byte(41u8)
+                    } else {
+                        push_expr_bp(mut out, arena, operand, BP_UNARY, .Left)
+                    }
+                }
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            let op_bp = my_bp
+            push_expr_bp(mut out, arena, lhs, op_bp, .Left)
+            match op {
+                .Add => out.push_str(" + "),
+                .Sub => out.push_str(" - "),
+                .Mul => out.push_str(" * "),
+                .Div => out.push_str(" / "),
+                .Mod => out.push_str(" % "),
+                .Concat => out.push_str(" || "),
+                .Eq => out.push_str(" = "),
+                .Neq => out.push_str(" <> "),
+                .Lt => out.push_str(" < "),
+                .Le => out.push_str(" <= "),
+                .Gt => out.push_str(" > "),
+                .Ge => out.push_str(" >= "),
+                .And => out.push_str(" AND "),
+                .Or => out.push_str(" OR "),
+            }
+            push_expr_bp(mut out, arena, rhs, op_bp, .Right)
+        }
+        .IsNull { expr, negated } => {
+            push_expr_bp(mut out, arena, expr, BP_CMP, .Left)
+            match negated {
+                .Positive => out.push_str(" IS NULL"),
+                .Negated => out.push_str(" IS NOT NULL"),
+            }
+        }
+        .InList { expr, negated, items } => {
+            push_expr_bp(mut out, arena, expr, BP_CMP, .Left)
+            match negated {
+                .Positive => out.push_str(" IN ("),
+                .Negated => out.push_str(" NOT IN ("),
+            }
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_str(", ") }
+                push_expr_bp(mut out, arena, items[i], BP_NONE, .Root)
+            }
+            out.push_byte(41u8)
+        }
+        .InSubquery { expr, negated, query } => {
+            push_expr_bp(mut out, arena, expr, BP_CMP, .Left)
+            match negated {
+                .Positive => out.push_str(" IN ("),
+                .Negated => out.push_str(" NOT IN ("),
+            }
+            push_query_spec(mut out, arena, query)
+            out.push_byte(41u8)
+        }
+        .Between { expr, negated, low, high } => {
+            push_expr_bp(mut out, arena, expr, BP_CMP, .Left)
+            match negated {
+                .Positive => out.push_str(" BETWEEN "),
+                .Negated => out.push_str(" NOT BETWEEN "),
+            }
+            push_expr_bp(mut out, arena, low, BP_CMP, .Right)
+            out.push_str(" AND ")
+            push_expr_bp(mut out, arena, high, BP_CMP, .Right)
+        }
+        .Like { expr, negated, pattern } => {
+            push_expr_bp(mut out, arena, expr, BP_CMP, .Left)
+            match negated {
+                .Positive => out.push_str(" LIKE "),
+                .Negated => out.push_str(" NOT LIKE "),
+            }
+            push_expr_bp(mut out, arena, pattern, BP_CMP, .Right)
+        }
+        .Case { operand, whens, else_expr } => {
+            out.push_str("CASE")
+            if operand != NONE_IDX {
+                out.push_byte(32u8)
+                push_expr_bp(mut out, arena, operand, BP_NONE, .Root)
+            }
+            for i in 0u64..whens.len() {
+                out.push_str(" WHEN ")
+                push_expr_bp(mut out, arena, whens[i].cond, BP_NONE, .Root)
+                out.push_str(" THEN ")
+                push_expr_bp(mut out, arena, whens[i].result, BP_NONE, .Root)
+            }
+            if else_expr != NONE_IDX {
+                out.push_str(" ELSE ")
+                push_expr_bp(mut out, arena, else_expr, BP_NONE, .Root)
+            }
+            out.push_str(" END")
+        }
+        .Cast { expr, target_type } => {
+            out.push_str("CAST(")
+            push_expr_bp(mut out, arena, expr, BP_NONE, .Root)
+            out.push_str(" AS ")
+            out.push_str(SqlType.name(target_type))
+            out.push_byte(41u8)
+        }
+        .Call { name, distinct, wildcard, args, over } => {
+            push_ident(mut out, name)
+            out.push_byte(40u8)
+            if wildcard == .Star {
+                out.push_byte(42u8)
+            } else {
+                if distinct == .Distinct {
+                    out.push_str("DISTINCT ")
+                }
+                for i in 0u64..args.len() {
+                    if i > 0u64 { out.push_str(", ") }
+                    push_expr_bp(mut out, arena, args[i], BP_NONE, .Root)
+                }
+            }
+            out.push_byte(41u8)
+            match over {
+                .Some(ws) => push_window_spec(mut out, arena, ws),
+                .None => {}
+            }
+        }
+        .Subquery(qid) => {
+            out.push_byte(40u8)
+            push_query_spec(mut out, arena, qid)
+            out.push_byte(41u8)
+        }
+    }
+
+    if wrap {
+        out.push_byte(41u8)
+    }
+}
+
+priv fn push_table_ref(mut out: std.bytes.Bytes, arena: AstArena, tr: TableRef) {
+    match tr {
+        .Named { name, alias, span: _ } => {
+            push_ident(mut out, name)
+            match alias {
+                .Some(a) => {
+                    out.push_str(" AS ")
+                    push_ident(mut out, a)
+                }
+                .None => {}
+            }
+        }
+        .Subquery { query, alias, span: _ } => {
+            out.push_byte(40u8)
+            push_query_spec(mut out, arena, query)
+            out.push_byte(41u8)
+            match alias {
+                .Some(a) => {
+                    out.push_str(" AS ")
+                    push_ident(mut out, a)
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn push_select_query(mut out: std.bytes.Bytes, arena: AstArena, sid: u32) {
+    let sq = arena.selects[sid.to_u64()]
+    out.push_str("SELECT ")
+    if sq.distinct == .Distinct {
+        out.push_str("DISTINCT ")
+    }
+    for i in 0u64..sq.items.len() {
+        if i > 0u64 { out.push_str(", ") }
+        match sq.items[i] {
+            .Wildcard { span: _ } => out.push_byte(42u8),
+            .QualifiedWildcard { table, span: _ } => {
+                push_ident(mut out, table)
+                out.push_str(".*")
+            }
+            .Expr { expr, alias, span: _ } => {
+                push_expr_bp(mut out, arena, expr, BP_NONE, .Root)
+                match alias {
+                    .Some(a) => {
+                        out.push_str(" AS ")
+                        push_ident(mut out, a)
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    match sq.from {
+        .Some(tr) => {
+            out.push_str(" FROM ")
+            push_table_ref(mut out, arena, tr)
+        }
+        .None => {}
+    }
+    for j in 0u64..sq.joins.len() {
+        let jc = sq.joins[j]
+        match jc.kind {
+            .Inner => out.push_str(" INNER JOIN "),
+            .Left => out.push_str(" LEFT JOIN "),
+            .Right => out.push_str(" RIGHT JOIN "),
+            .Full => out.push_str(" FULL JOIN "),
+            .Cross => out.push_str(" CROSS JOIN "),
+        }
+        push_table_ref(mut out, arena, jc.table)
+        if jc.on_expr != NONE_IDX {
+            out.push_str(" ON ")
+            push_expr_bp(mut out, arena, jc.on_expr, BP_NONE, .Root)
+        }
+    }
+    if sq.where_expr != NONE_IDX {
+        out.push_str(" WHERE ")
+        push_expr_bp(mut out, arena, sq.where_expr, BP_NONE, .Root)
+    }
+    if sq.group_by.len() > 0u64 {
+        out.push_str(" GROUP BY ")
+        for g in 0u64..sq.group_by.len() {
+            if g > 0u64 { out.push_str(", ") }
+            push_expr_bp(mut out, arena, sq.group_by[g], BP_NONE, .Root)
+        }
+    }
+    if sq.having_expr != NONE_IDX {
+        out.push_str(" HAVING ")
+        push_expr_bp(mut out, arena, sq.having_expr, BP_NONE, .Root)
+    }
+}
+
+priv fn push_set_expr(mut out: std.bytes.Bytes, arena: AstArena, id: u32) {
+    match arena.set_exprs[id.to_u64()] {
+        .Select(sid) => push_select_query(mut out, arena, sid),
+        .ParenQuery(qid) => {
+            out.push_byte(40u8)
+            push_query_spec(mut out, arena, qid)
+            out.push_byte(41u8)
+        }
+        .SetOp { op, quantifier, lhs, rhs, span: _ } => {
+            push_set_expr(mut out, arena, lhs)
+            match op {
+                .Union => out.push_str(" UNION"),
+                .Intersect => out.push_str(" INTERSECT"),
+                .Except => out.push_str(" EXCEPT"),
+            }
+            if quantifier == .All {
+                out.push_str(" ALL")
+            }
+            out.push_byte(32u8)
+            push_set_expr(mut out, arena, rhs)
+        }
+    }
+}
+
+priv fn push_query_spec(mut out: std.bytes.Bytes, arena: AstArena, qid: u32) {
+    let qs = arena.queries[qid.to_u64()]
+    if qs.ctes.len() > 0u64 {
+        out.push_str("WITH ")
+        if qs.recursive == .Recursive {
+            out.push_str("RECURSIVE ")
+        }
+        for i in 0u64..qs.ctes.len() {
+            if i > 0u64 { out.push_str(", ") }
+            let cte = qs.ctes[i]
+            push_ident(mut out, cte.name)
+            if cte.columns.len() > 0u64 {
+                out.push_byte(40u8)
+                for c in 0u64..cte.columns.len() {
+                    if c > 0u64 { out.push_str(", ") }
+                    push_ident(mut out, cte.columns[c])
+                }
+                out.push_byte(41u8)
+            }
+            out.push_str(" AS (")
+            push_query_spec(mut out, arena, cte.query)
+            out.push_byte(41u8)
+        }
+        out.push_byte(32u8)
+    }
+    push_set_expr(mut out, arena, qs.body)
+    if qs.order_by.len() > 0u64 {
+        out.push_byte(32u8)
+        push_order_list(mut out, arena, qs.order_by)
+    }
+    match qs.limit {
+        .Some(n) => {
+            out.push_str(" LIMIT ")
+            out.push_u64(n)
+        }
+        .None => {}
+    }
+    match qs.offset {
+        .Some(m) => {
+            out.push_str(" OFFSET ")
+            out.push_u64(m)
+        }
+        .None => {}
+    }
+}
+
+/// Format a single arena-allocated SQL expression into canonical SQL text.
+pub fn format_expr(arena: AstArena, expr_id: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    push_expr_bp(mut out, arena, expr_id, BP_NONE, .Root)
+    out.into_str_lossy()
+}
+
+/// Format a parsed SQL statement into canonical, idempotent SQL text (`parse(format(parse(s))) == parse(s)`).
+pub fn format_stmt(stmt: SqlStmt) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    match stmt.kind {
+        .Query(qid) => push_query_spec(mut out, stmt.arena, qid),
+        .CreateTable(ct) => {
+            out.push_str("CREATE TABLE ")
+            push_ident(mut out, ct.name)
+            out.push_str(" (")
+            for i in 0u64..ct.columns.len() {
+                if i > 0u64 { out.push_str(", ") }
+                let col = ct.columns[i]
+                push_ident(mut out, col.name)
+                out.push_byte(32u8)
+                out.push_str(SqlType.name(col.col_type))
+                if col.constraints.primary_key {
+                    out.push_str(" PRIMARY KEY")
+                } else {
+                    if col.constraints.not_null {
+                        out.push_str(" NOT NULL")
+                    }
+                    if col.constraints.unique {
+                        out.push_str(" UNIQUE")
+                    }
+                }
+            }
+            out.push_byte(41u8)
+        }
+        .Insert(ins) => {
+            out.push_str("INSERT INTO ")
+            push_ident(mut out, ins.table)
+            if ins.columns.len() > 0u64 {
+                out.push_str(" (")
+                for i in 0u64..ins.columns.len() {
+                    if i > 0u64 { out.push_str(", ") }
+                    push_ident(mut out, ins.columns[i])
+                }
+                out.push_byte(41u8)
+            }
+            out.push_str(" VALUES ")
+            for r in 0u64..ins.rows.len() {
+                if r > 0u64 { out.push_str(", ") }
+                out.push_byte(40u8)
+                let row = ins.rows[r]
+                for c in 0u64..row.len() {
+                    if c > 0u64 { out.push_str(", ") }
+                    push_expr_bp(mut out, stmt.arena, row[c], BP_NONE, .Root)
+                }
+                out.push_byte(41u8)
+            }
+        }
+        .Update(upd) => {
+            out.push_str("UPDATE ")
+            push_ident(mut out, upd.table)
+            out.push_str(" SET ")
+            for i in 0u64..upd.assignments.len() {
+                if i > 0u64 { out.push_str(", ") }
+                push_ident(mut out, upd.assignments[i].column)
+                out.push_str(" = ")
+                push_expr_bp(mut out, stmt.arena, upd.assignments[i].value, BP_NONE, .Root)
+            }
+            if upd.where_expr != NONE_IDX {
+                out.push_str(" WHERE ")
+                push_expr_bp(mut out, stmt.arena, upd.where_expr, BP_NONE, .Root)
+            }
+        }
+        .Delete(del) => {
+            out.push_str("DELETE FROM ")
+            push_ident(mut out, del.table)
+            if del.where_expr != NONE_IDX {
+                out.push_str(" WHERE ")
+                push_expr_bp(mut out, stmt.arena, del.where_expr, BP_NONE, .Root)
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+// ---------- Deterministic State Hash & JSON Snapshots ----------
+
+priv fn hex_lower(d: u8) -> u8 {
+    let x = d & 15u8
+    if x < 10u8 { 48u8 + x } else { 97u8 + (x - 10u8) }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_lower(b >> 4u8))
+            out.push_byte(hex_lower(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn stmt_kind_name(k: StmtKind) -> str {
+    match k {
+        .Query(_) => "query",
+        .CreateTable(_) => "create_table",
+        .Insert(_) => "insert",
+        .Update(_) => "update",
+        .Delete(_) => "delete",
+    }
+}
+
+priv fn count_ctes(arena: AstArena) -> u64 {
+    let total = 0u64
+    for i in 0u64..arena.queries.len() {
+        total += arena.queries[i].ctes.len()
+    }
+    total
+}
+
+priv fn count_joins(arena: AstArena) -> u64 {
+    let total = 0u64
+    for i in 0u64..arena.selects.len() {
+        total += arena.selects[i].joins.len()
+    }
+    total
+}
+
+priv fn count_windows(arena: AstArena) -> u64 {
+    let total = 0u64
+    for i in 0u64..arena.exprs.len() {
+        match arena.exprs[i].node {
+            .Call { name: _, distinct: _, wildcard: _, args: _, over } => {
+                match over {
+                    .Some(_) => { total += 1u64 }
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+/// Compute a deterministic 64-bit FNV-1a state hash of a parsed SQL statement (span-independent).
+pub fn sql_state_hash(stmt: SqlStmt) -> u64 {
+    let canonical = format_stmt(stmt)
+    let h = FNV64_OFFSET
+    h = fnv_str(h, stmt_kind_name(stmt.kind))
+    h = fnv_str(h, canonical)
+    h = fnv_u64(h, stmt.arena.exprs.len())
+    h = fnv_u64(h, stmt.arena.selects.len())
+    h = fnv_u64(h, stmt.arena.set_exprs.len())
+    h = fnv_u64(h, stmt.arena.queries.len())
+    h = fnv_u64(h, count_ctes(stmt.arena))
+    h = fnv_u64(h, count_joins(stmt.arena))
+    h = fnv_u64(h, count_windows(stmt.arena))
+    h
+}
+
+/// Serialize a parsed SQL statement's canonical SQL, structural counts, and deterministic hash to JSON with trailing `fnv1a64`.
+pub fn sql_snapshot_json(stmt: SqlStmt) -> str {
+    let canonical = format_stmt(stmt)
+    let sh = sql_state_hash(stmt)
+    let body = std.bytes.Bytes.with_capacity(192u64 + canonical.len())
+    body.push_str("{\"kind\":")
+    push_json_escaped(mut body, stmt_kind_name(stmt.kind))
+    body.push_str(",\"sql\":")
+    push_json_escaped(mut body, canonical)
+    body.push_str(",\"expr_nodes\":")
+    body.push_u64(stmt.arena.exprs.len())
+    body.push_str(",\"select_blocks\":")
+    body.push_u64(stmt.arena.selects.len())
+    body.push_str(",\"set_exprs\":")
+    body.push_u64(stmt.arena.set_exprs.len())
+    body.push_str(",\"queries\":")
+    body.push_u64(stmt.arena.queries.len())
+    body.push_str(",\"ctes\":")
+    body.push_u64(count_ctes(stmt.arena))
+    body.push_str(",\"joins\":")
+    body.push_u64(count_joins(stmt.arena))
+    body.push_str(",\"windows\":")
+    body.push_u64(count_windows(stmt.arena))
+    body.push_str(",\"state_hash\":")
+    body.push_u64(sh)
+    let payload = body.into_str_lossy()
+    let sum = fnv1a_64_str(payload)
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 36u64)
+    out.push_str(payload)
+    out.push_str(",\"fnv1a64\":")
+    out.push_u64(sum)
+    out.push_byte(125u8)
+    out.into_str_lossy()
+}
+
+/// Serialize both AST summary and semantic type-checking report to canonical JSON for Studio/WASM inspection.
+pub fn check_snapshot_json(stmt: SqlStmt, catalog: SchemaCatalog) -> str {
+    let sh = sql_state_hash(stmt)
+    let canonical = format_stmt(stmt)
+    let rep = check_query(stmt, catalog)
+    let body = std.bytes.Bytes.with_capacity(256u64 + canonical.len())
+    body.push_str("{\"kind\":")
+    push_json_escaped(mut body, stmt_kind_name(stmt.kind))
+    body.push_str(",\"sql\":")
+    push_json_escaped(mut body, canonical)
+    body.push_str(",\"ok\":")
+    body.push_str(if rep.is_ok() { "true" } else { "false" })
+    body.push_str(",\"error_count\":")
+    body.push_u64(rep.error_count())
+    body.push_str(",\"columns\":[")
+    for i in 0u64..rep.result_columns.len() {
+        if i > 0u64 { body.push_byte(44u8) }
+        body.push_str("{\"name\":")
+        push_json_escaped(mut body, rep.result_columns[i].name)
+        body.push_str(",\"type\":")
+        push_json_escaped(mut body, SqlType.name(rep.result_columns[i].col_type))
+        body.push_byte(125u8)
+    }
+    body.push_str("],\"diagnostics\":[")
+    for i in 0u64..rep.diagnostics.len() {
+        if i > 0u64 { body.push_byte(44u8) }
+        let d = rep.diagnostics[i]
+        body.push_str("{\"kind\":")
+        push_json_escaped(mut body, SqlErrorKind.name(d.kind))
+        body.push_str(",\"message\":")
+        push_json_escaped(mut body, d.message)
+        body.push_str(",\"line\":")
+        body.push_u64(d.span.line.to_u64())
+        body.push_str(",\"col\":")
+        body.push_u64(d.span.col.to_u64())
+        body.push_str(",\"start\":")
+        body.push_u64(d.span.start)
+        body.push_str(",\"end\":")
+        body.push_u64(d.span.end)
+        body.push_byte(125u8)
+    }
+    body.push_str("],\"state_hash\":")
+    body.push_u64(sh)
+    let payload = body.into_str_lossy()
+    let sum = fnv1a_64_str(payload)
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 36u64)
+    out.push_str(payload)
+    out.push_str(",\"fnv1a64\":")
+    out.push_u64(sum)
+    out.push_byte(125u8)
+    out.into_str_lossy()
+}
