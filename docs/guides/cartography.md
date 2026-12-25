@@ -23,6 +23,10 @@
 - The editor works in two dimensions. Polygon holes contribute to perimeter and subtract from area. Edit the exterior in the studio. Change holes in the source file. Split date-line polygons at 180° before import. A plan import accepts up to 4 MiB, 128 features and 25,000 positions, with up to 2,500 vertices per boundary. Exported features keep names and computed metrics. The editor ignores other source properties and extra coordinate dimensions.
 - For direct routes and boundaries within 5 km of the first vertex, [`bm_geo`](../api/bm_geo.html) measures horizontal dimensions in a WGS 84 tangent plane at that vertex. This uses the ellipsoid surface. A plan at elevation can have slightly different dimensions. Larger plans use a mean sphere, as do walking distances. Measurements are estimates. Use the [field survey](./field-survey.md) and [survey control](./survey-control.md) tools for registered grids, vertical datums and local coordinates.
 
+### Inspect a registered site
+
+[Open Cascade 17](../web_blueprint_studio/?site=campus) for a wireframe on real USGS terrain with an optional aerial image and point cloud. On **Survey**, use **Open GeoJSON** to add WGS 84 parcel rings or service lines. **Save GeoJSON** returns the routes with their depth below ground. The [blueprint guide](./blueprints.md) covers local survey files and the project height reference.
+
 ### Edit a blueprint feature
 
 In [Blueprint Studio](../web_blueprint_studio/), open **Site**, select **Process hall** and choose **Open in Map Atlas**. The practice sheet opens as a four-corner plan of approximately 960 m². Edit the vertices or add a route to the site. Changes in this tab are independent of the original drawing. See [site placement](./blueprints.md) for custom maps and 3D export.

@@ -4,6 +4,8 @@
 
 Use [Survey control](./survey-control.md) to transform a point at its coordinate epoch, compare geoid heights, or [check the crater grid against laser returns](../web_map_studio/?mode=6&check=ground).
 
+[Cascade 17](../web_blueprint_studio/?site=campus) places a fictional field station over a 181 × 153 pixel crop of the same 1 m elevation model. The site view loads 118,447 original USGS returns on demand, with no thinning inside its 144 × 112 m source window after excluding noise and withheld records. See the [blueprint guide](./blueprints.md) for the site control and the distinction between survey heights and model elevations.
+
 ## Trace a section
 
 1. In Terrain, drag the map to pan. Scroll or pinch to zoom. Fit shows the complete raster. Click a location to pin the inspector. The coordinate readout includes latitude, longitude and the local UTM zone.

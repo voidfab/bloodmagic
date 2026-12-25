@@ -102,7 +102,7 @@
     { slug: "web_kinetic_board", title: "Kinetic Board", pkg: "bm_splitflap", desc: "144-drum Solari split-flap, VFD and Nixie showcase." },
     { slug: "web_lidar_scan", title: "LIDAR Scan", pkg: "bm_lidar", desc: "Spatial point-cloud and depth scan showcase." },
     { slug: "web_magic_page", title: "Magic Page", pkg: "bm_magic_motion", desc: "4-page kinetic console: ARM wavefront, Swarm, Meridian Island & HALFTONE FanDial." },
-    { slug: "web_blueprint_studio", title: "Blueprint Studio", pkg: "bm_map_plans", desc: "Register SVG, DXF and scanned plans, trace structural profiles and inspect the levels in a 3D wireframe." },
+    { slug: "web_blueprint_studio", title: "Blueprint Studio", pkg: "bm_map_plans", desc: "Explore a six-level wireframe over surveyed terrain. Inspect smart devices and doors, trace plans and export a drawing set." },
     { slug: "web_map_studio", title: "Map Atlas Studio", pkg: "bm_map_tiles", desc: "Trace walking routes, measure boundaries and inspect offline vector tiles. Explore Earth, stars, field imagery, survey control and LiDAR." },
     { slug: "web_audio_master", title: "Audio Master Studio", pkg: "bm_audio_lufs", desc: "ITU-R BS.1770-4 / EBU R128 loudness & 4x true-peak normalizer, STFT Wiener denoiser + de-esser + de-clicker, 8x8 Hadamard FDN reverb & BWF/RF64/Fixed-LPC lossless codecs." },
     { slug: "web_industrial_bus", title: "Industrial Bus Studio", pkg: "bm_modbus_wire", desc: "Modbus RTU/TCP register bank (framing-only), NMEA/UBX GNSS sky-plot (redacted coords), W3C trace waterfall & 5-class PII redactor, and CNC G-code lookahead planner." },
@@ -233,6 +233,7 @@
   function studioUrl(slug, mode) {
     const query = new URLSearchParams();
     if (Number.isInteger(mode)) query.set("mode", mode);
+    if (slug === "web_blueprint_studio") query.set("site", "campus");
     if (state.edges !== "square") query.set("edges", state.edges);
     if (resolvedTheme().reduced) query.set("reduced", "1");
     return `../${slug}/index.html${query.size ? "?" + query : ""}`;

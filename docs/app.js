@@ -594,14 +594,15 @@ let raster = tile.raster(1u32, 1u32, 256u32)`
     cmdId: 50,
     name: "Blueprint Studio",
     primitive: "bm_map_plans",
-    wasmSize: "8.7 KB",
-    wasmBytes: "8,896 B",
-    summary: "Plans · Tracing · 3D wireframe",
-    metrics: [["Geometry", "Blood · f64"], ["Export", "SVG · DXF · OBJ"]],
-    wgslLines: "Pier 09 · Transfer hall",
+    wasmSize: "17.3 KB",
+    wasmBytes: "17,667 B",
+    summary: "Blueprints · 3D site · Survey",
+    metrics: [["Levels", "6"], ["Placements", "256"]],
+    wgslLines: "Cascade 17 · Field station",
     href: "./web_blueprint_studio/",
-    tagline: "Align floor plans, calibrate a known length and trace a multilevel wireframe. Bring SVG or DXF linework, a scan or a page from a PDF.",
-    guarantees: "0 WASM imports · 10 exports · local files",
+    entry: {site: "campus"},
+    tagline: "Walk a wireframe field station, inspect doors and sensors or slice the building against real terrain. Trace your own plans and publish scaled sheets.",
+    guarantees: "0 WASM imports · 16 exports · local files",
     code: `let a = bm_map_plans.Point { x: 0.0, y: 0.0 }
 let b = bm_map_plans.Point { x: 12.0, y: 0.0 }
 let deck = bm_map_plans.Level {
@@ -1577,6 +1578,7 @@ function buildSwatches() {
 
 function studioURL(sc) {
   const url = new URL(sc.href, location.href);
+  for (const [key, value] of Object.entries(sc.entry || {})) url.searchParams.set(key, value);
   if (StudioUI.edges !== "square") url.searchParams.set("edges", StudioUI.edges);
   if (lowMotion()) url.searchParams.set("reduced", "1");
   return url.href;

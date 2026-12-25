@@ -263,39 +263,54 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
     contour(id === "map_studio" ? ok : accent2, id === "fluid_sdf");
   } else if (id === "blueprint_studio") {
     grid();
-    // Transfer hall sheet and an orthographic view of its three main bays.
-    const outline=[[0,0],[24,0],[24,8],[30,8],[30,24],[24,24],[24,40],[0,40],[0,0]];
-    const plan=([x,y])=>[27+x*3.45,154-y*3.45];
-    for(const x of [0,6,12,18,24])path([[x,-2],[x,42]].map(plan),muted+"7f");
-    for(let y=0;y<=40;y+=8){
-      path([[-2,y],[28,y]].map(plan),muted+"7f");
-      for(const x of [0,6,18,24]){
-        const [u,v]=plan([x,y]);rect(u-2,v-2,4,4,text);
-      }
+    // Cascade 17 ground plan and orbit. Keep card previews independent of the model bundle.
+    const outline=[[0,0],[18,0],[18,4],[42,4],[42,0],[60,0],[60,32],[48,32],
+      [48,24],[42,24],[42,28],[18,28],[18,32],[0,32],[0,0]];
+    const plan=([x,y])=>[12+2.56*x,125-2.56*y];
+    const trace=(pts,ink=muted,weight=1)=>path(pts.map(plan),ink,weight);
+    for(let x=0;x<=60;x+=6) trace([[x,-4],[x,36]],muted+"60");
+    for(let y=0;y<=32;y+=8) trace([[-3,y],[63,y]],muted+"60");
+    for(const x of [18,42]) trace([[x,4],[x,28]],text);
+    for(const y of [8,16,24]){
+      trace([[0,y],[18,y]]);
+      trace([[42,y],[60,y]]);
     }
-    path(outline.map(plan),accent2,1.4);
-    path([[6,5],[18,5],[18,35],[6,35],[6,5]].map(plan),accent,1.4);
-    for(const y of [11,28])path([[6,y],[18,y],[18,y+2],[6,y+2],[6,y]].map(plan),text);
-    const angle=.57+.12*Math.sin(t*.63),a=Math.cos(angle),b=Math.sin(angle);
-    const xyz=([x,y],z)=>{
-      x-=14;y-=20;
-      return [284+3.75*(x*a+y*b),123+1.65*(x*b-y*a)-3.18*z];
+    trace([[6,0],[6,16],[12,16],[12,32]]);
+    trace([[48,24],[48,8],[54,8],[54,0]]);
+    for(const x of [23,30,37])for(const y of [13,21.5]){
+      ctx.beginPath();ctx.arc(...plan([x,y]),4.75,0,TAU);
+      ctx.strokeStyle=accent;ctx.lineWidth=1.4;ctx.stroke();
+    }
+    trace(outline,accent2,1.6);
+    trace([[27,4],[27,-4],[33,-4],[33,4]],accent);
+    for(const [x,y] of [[9,0],[18,28],[42,4],[48,24],[60,32]]){
+      const [u,v]=plan([x,y]);rect(u-2,v-2,4,4,text);
+    }
+    label("A-101",12,25,text,11);
+    label("02  /  06",112,25,muted,10);
+    const angle=.53+.16*Math.sin(t*.56),a=Math.cos(angle),b=Math.sin(angle);
+    const xyz=([x,y,z])=>[289+2.99*((x-30)*a+(y-16)*b),111+1.41*((x-30)*b-(y-16)*a)-2.79*z];
+    const edge=(pts,ink=muted,w=1)=>path(pts.map(xyz),ink,w);
+    const deck=(pts,z,ink)=>edge(pts.map(([x,y])=>[x,y,z]),ink,1.25);
+    const wing=(x,y,l,d,h)=>{
+      const rim=[[x,y],[x+l,y],[x+l,y+d],[x,y+d],[x,y]];
+      for(const z of [5.4,10.2,15,19.6])if(z<=h)deck(rim,z,z===h?text:accent2+"bc");
+      for(let u=x;u<=x+l;u+=6)for(const v of [y,y+d]) edge([[u,v,0],[u,v,h]],accent2);
+      for(let v=y+8;v<y+d;v+=8)edge([[x+l,v,0],[x+l,v,h]],accent2);
     };
-    const gap=2.1+1.7*Math.sin(t*.95);
-    for(let j=0;j<3;j++){
-      const z=j*(5+gap),ink=j===1?accent:accent2;
-      const pts=j===2?[[0,0],[24,0],[24,40],[0,40],[0,0]]:outline;
-      path(pts.map(p=>xyz(p,z)),ink,1.5);
-      for(let y=0;y<=40;y+=8)for(const x of [0,24]){
-        path([xyz([x,y],z),xyz([x,y],z+5)],ink);
-      }
-      for(const x of [6,18])path([xyz([x,0],z),xyz([x,40],z)],ink);
+    for(const z of [-3.6,5.4,10.2])deck(outline,z,z<0?muted:accent2+"ac");
+    wing(48,24,12,8,19.6);
+    edge([[51,28,19.6],[52,28,30.6],[53,28,19.6]],text);
+    for(const z of [24,27])edge([[50,28,z],[54,28,z]],accent);
+    wing(0,0,18,32,15);
+    for(let y=4;y<22;y+=5)edge([[2,y,15],[2,y+3,16],[16,y+3,16],[16,y,15]],accent2);
+    for(let y=4;y<28;y+=8){
+      for(let x=18;x<=42;x+=6)edge([[x,y,10.2],[x,y+8,13.42],[x,y+8,10.2]],accent2);
+      edge([[18,y+8,13.42],[42,y+8,13.42]],text,1.3);
     }
-    const z=15+2*gap;
-    for(let y=0;y<=40;y+=8){
-      path(Array.from({length:7},(_,i)=>xyz([i*4,y],z+3*(i%2))),text,1.2);
-    }
-    for(let i=0;i<7;i++)path([xyz([i*4,0],z+3*(i%2)),xyz([i*4,40],z+3*(i%2))],text);
+    wing(42,0,18,24,10.2);
+    edge([[27,4,0],[27,4,4],[33,4,4],[33,4,0]],accent,1.4);
+    deck(outline,0,accent);
   } else if (id === "cinema_studio") {
     grid();
     panel(82,15,236,144,surface,muted);

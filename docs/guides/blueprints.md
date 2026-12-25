@@ -1,8 +1,76 @@
 # Blueprints and multilevel wireframes
 
-[Open Blueprint Studio](../web_blueprint_studio/) · [Plan](../web_blueprint_studio/?mode=1) · [Wireframe](../web_blueprint_studio/?mode=2) · [3D site](../web_blueprint_studio/?site=3d) · [Match two points](../web_blueprint_studio/?site=match) · [Placed PDF](../web_blueprint_studio/?site=sheet) · [API](../api/bm_map_plans.html)
+[Cascade 17](../web_blueprint_studio/?site=campus) · [Pier 09 editor](../web_blueprint_studio/) · [Plan](../web_blueprint_studio/?mode=1) · [Wireframe](../web_blueprint_studio/?mode=2) · [Pier 09 map](../web_blueprint_studio/?site=3d) · [Match two points](../web_blueprint_studio/?site=match) · [Placed PDF](../web_blueprint_studio/?site=sheet) · [API](../api/bm_map_plans.html)
 
-Pick **Transfer deck** in the Pier 09 sample. The orange lines in the wireframe belong to that sheet. Choose a member in 3D to select its path in the plan. Drag a square handle in the plan to move a vertex. **Undo** restores the original.
+## Explore Cascade 17
+
+[Open the 3D site](../web_blueprint_studio/?site=campus) · [Walkthrough](../web_blueprint_studio/?site=campus&view=walk) · [Eye level](../web_blueprint_studio/?site=campus&view=eye) · [Entrance](../web_blueprint_studio/?site=campus&view=eye&stop=3) · [Section](../web_blueprint_studio/?site=campus&view=section) · [Drawing set](../web_blueprint_studio/?site=campus&view=drawings) · [Edit the sheets](../web_blueprint_studio/?site=station&mode=1)
+
+Cascade 17 is a fictional field station on real survey data near Mount St. Helens. Its six editable levels run from a service gallery to a telemetry mast. There are 256 placements, including doors and 13 mounted cameras. The building, equipment, utility routes and boundary are examples. The point cloud describes the existing terrain. It contains no returns from this building. No device is connected to a live system.
+
+Start with **3D site**. Drag to orbit, Shift-drag to pan and scroll or pinch to zoom. **Isolate** focuses on the active level. **Layers** lets you show or hide systems, decks, markers and individual levels. Use **Cut** to move a plane through X, Y or Z. **Flip** keeps the other side. For X and Y, the strip shows the geometry within a band centred on that plane. Click the strip or choose **Section** to expand it. The band has its own width in metres. The exploded gap is disabled during a cut.
+
+### Move through the wireframe
+
+Open [the catwalk](../web_blueprint_studio/?site=campus&view=eye&level=3), choose a viewpoint in the top bar, or click the linked plan to move the eye. The fan on the plan shows your current direction and horizontal field of view. The level and stop numbers in these example links start at 1.
+
+- Drag or use the arrow keys to look. Press W and S to move forward and back, A and D to move sideways, Q and E to lower and raise the eye. The on-screen arrows also move the camera.
+- Shift-drag to slide or change eye height. Scroll or pinch to change the field of view. **Fit** returns to the first viewpoint on this level.
+- Use the save icon beside the viewpoint selector to name a view or enter its eye height and pitch. Each level can hold 64 views. Save the project to keep them.
+- **X-ray** reveals edges behind opaque construction. The default hides lines behind closed convex decks and matching base and cap outlines. Unpaired edges, glazing and door symbols remain wireframes. The camera can pass through geometry.
+
+### Record a walkthrough
+
+Open the [eight-move example](../web_blueprint_studio/?site=campus&view=walk) and press Play. Use the arrows to skip a move, drag the time slider to inspect a frame or take over by dragging the view. **Walk** in Eye level starts from the current move when available. The example link opens paused. With reduced motion, use the explicit playback control or the slider.
+
+To add a move, save a starting viewpoint, move to the endpoint on the same floor and choose the save icon again. Under **Walkthrough**, choose **Set as end of** and select the starting view. Save and play it to check the path. The camera travels in a straight line and turns through the shorter angle. Each move begins with a cut, so you can change floors between shots. Hidden floors are skipped. **Isolate** limits playback to one floor. To remove a move, select its starting view and choose **Remove endpoint** in the save dialog.
+
+### Place a door or instrument
+
+Open the [entrance camera](../web_blueprint_studio/?site=campus&tag=CAM-201) or search by tag, zone or device name. Choose the thumbnail marked **Detail** to rotate the part and see its dimensions. **Surroundings** clips nearby geometry around the selected mount. For a door, change **Opening** and choose **Apply opening** to update the model. The four opening types are swing, double, sliding and rolling shutter.
+
+1. Use **Place** on a calibrated level. Choose the type, unique tag, room, height above the floor in metres and rotation counterclockwise from project +X.
+2. For doors, enter the width, height and opening percentage. Leave a clear gap in the wall. Place the centre of the opening on its threshold. Door rotation specifies the wall direction. A placement leaves existing wall geometry intact.
+3. Choose **Pick on plan**. Click the insertion point. If snapping is enabled, hold Alt to bypass it. Escape cancels the placement.
+4. Use **Locate** to centre the selected item. **Move** places it again. **Edit** accepts exact grid coordinates, changes its type or mount, copies it with a new tag, or deletes it. Undo and redo include placement changes.
+
+The 28 types cover doors, security, building controls, network equipment, IoT sensors and life safety. Placements follow their sheet through registration changes. Hardware dimensions stay in metres as the reference drawing is rescaled. A project holds up to 2,000 tagged placements. The symbols show illustrative dimensions, with example states for door travel.
+
+### Look through a camera
+
+Select a directional or dome camera and choose **Lens preview**. Try the [process hall](../web_blueprint_studio/?site=campus&view=lens&tag=CAM-202) or the [receiving shutter](../web_blueprint_studio/?site=campus&view=lens&tag=PTZ-202). Drag or use the arrow keys to aim. Shift increases the key step. Scroll, pinch or move the slider to change the horizontal field of view. **Save 4K PNG** exports the current simulated 16:9 image. **Apply aim** commits the pan, tilt and lens angle to the placement. The bracket stays fixed.
+
+The guide in **3D site** outlines the image plane four metres along the lens axis. This reference distance is arbitrary. The plan fan shows the horizontal angle. Neither graphic models coverage or real lens distortion. The preview uses the visible wire model and can show edges through open linework. Device CSV and GeoJSON include `pan_deg` relative to the bracket, `tilt_deg` above horizontal and `hfov_deg` for the horizontal field of view.
+
+### Survey and utilities
+
+The **Survey** panel lists the registration, source files and horizontal EPSG codes. Switch **Relief**, **Aerial** and **LiDAR** in the orbit view. The latter two load on demand. **Layers** also controls contours, ground returns, surface opacity, the parcel and utilities. Select a device, then open **Survey** to compare the ground beneath it with its mounting elevation. This is a difference from the terrain, which may be above or below a proposed floor.
+
+The example ties local X 30, Y 16 to E 562,568.5 m, N 5,115,931.5 m in NAD83(2011) / UTM 10N, epoch 2010.00. Project zero is 2,242 m NAVD88. The WGS 84 control uses the GEOID12B conversion and an ellipsoid height of about 2,221.483 m. Grid +Y is about 0.5852° clockwise from true north. The [field survey source notes](./field-survey.md) identify the USGS 1 m elevation tile, USGS LiDAR tile 10TES6215 and USDA NAIP aerial. The 0.6 m aerial export uses its own WGS 84 / UTM 10N grid, EPSG 32610.
+
+To use your own data, place the drawing on the map and calibrate each sheet. In **3D site → Survey → Open survey files**, enter the height of project zero in the survey's vertical datum. Check the horizontal frame, epoch, vertical datum and units of each layer. The app cannot infer a missing datum. It rejects conflicting declared vertical reference codes. Use the same zero and epoch when combining local files. Changing the reference settings starts a new stack.
+
+- Load a single-band GeoTIFF for elevation. Add an RGB GeoTIFF or an orthorectified JPEG, PNG or WebP and matching world file for imagery. Supply a horizontal EPSG code for the world file. An ordinary photograph with a GPS location needs orthorectification first.
+- Use metre-based LAS, LAZ or LAS.gz records. A fallback EPSG code can supply a missing horizontal grid. The reader samples larger files at a regular interval to retain at most 240,000 records before cropping to the site. Survey lists the sampling interval when used.
+- Supported grids include WGS 84 geographic, Web Mercator, WGS 84 UTM and NAD83(2011) UTM with a coordinate epoch. Only confirm generic NAD83 as NAD83(2011) if the survey records establish the realization.
+- The terrain preview resamples a local window to 161 × 129 nodes. Data outside the window is omitted. The wire grid fallback keeps inspection available without WebGL 2. Open the [field survey](./field-survey.md) for source-resolution profiles and data limits.
+- Use **Open GeoJSON** for up to 128 WGS 84 routes and 16,000 vertices. Add LineString utilities with `name`, `kind` (water, power, fibre or utility) and `depth_m` properties. Depth defaults to one metre below the terrain or project zero without terrain. For boundaries use Polygon features with one closed ring. Imported coordinate heights are ignored. **Save GeoJSON** exports two-dimensional coordinates with depth as a property.
+
+### Issue a drawing set
+
+Choose **Export → Drawing set** to inspect the visible calibrated levels. Pan a magnified sheet by dragging and zoom with the wheel, pinch or buttons. **Paper** toggles the light palette. **Save SVG** downloads the current vector sheet. **Print sheet** and **Print set / PDF** use the browser's print dialog and paper colours. Choose A1 landscape at 100% with no margins or browser headers. Check the 100 mm scale bar on a scaled sheet before measuring.
+
+The [C-101 site plan](../web_blueprint_studio/?site=campus&view=drawings&sheet=C-101) uses the visible level nearest project zero. It includes enabled parcel and service routes, a tie point when supplied and interpolated spot heights and contours when **Relief** is on. The contour interval adapts to the survey window. Missing terrain triangles are left blank. The numbers beside each route refer to the site list. Use the GeoJSON export for the complete inventory if there are more than 15 entries.
+
+The Cascade 17 example prints 15 sheets. The set includes a general arrangement, the site plan, floor plans, a vertical section, representative equipment views and a placement schedule. An X or Y cut defines the section. A horizontal cut uses the default vertical section for printing. The set uses model elevations with no exploded gap. It omits raster underlays, aerial images and raw LiDAR returns. Dense plans can omit overlapping labels. The schedule retains every placement on the visible levels.
+
+Use **Device CSV** and **Device GeoJSON** for all placements, including hidden levels. GeoJSON uses WGS 84 longitude and latitude and adds an ellipsoid height only if the site supplies one. **Site view PNG** saves the current view at 4,096 pixels on the long side. **Drawing exports** opens the sheet editor's CAD options.
+
+**Save project** includes tags, viewpoints, underlays, site control and local route coordinates. Reopen the JSON in **Edit sheets → Open**. Survey files remain separate and need to be reopened. Check the file for sensitive site information before sharing it.
+
+## Edit a calibrated sheet
+
+Pick **Transfer deck** in the [Pier 09 sample](../web_blueprint_studio/). The orange lines in the wireframe belong to that sheet. Choose a member in 3D to select its path in the plan. Drag a square handle in the plan to move a vertex. **Undo** restores the original.
 
 Use **Separate** to pull the levels apart for inspection. **Isolate level** limits the wireframe to the current floor. The eye beside a floor controls its 3D visibility. Plan editing remains available on hidden floors. Choose **Start orbit** for a slow turntable view. Drag in the wireframe to take over the orbit, Shift-drag to pan, and scroll or pinch to zoom. **Fit** frames both views.
 
@@ -76,7 +144,7 @@ The active sheet lies on the project zero plane in both **Plan** and **3D**. Eac
 
 ### Inspect the structure on the map
 
-[Open the Pier 09 site in 3D](../web_blueprint_studio/?site=3d). In your own project, place the plan and choose **3D**. Calibrate each visible structural level first. Visibility and **Isolate level** determine which levels appear. The map is a flat reference at project Z = 0. The model uses actual level elevations with no display gap. Terrain relief stays in the field survey view.
+[Open the Pier 09 site in 3D](../web_blueprint_studio/?site=3d). In your own project, place the plan and choose **3D**. Calibrate each visible structural level first. Visibility and **Isolate level** determine which levels appear. The map is a flat reference at project Z = 0. The model uses actual level elevations with no display gap. Use **3D site** in the editor for the terrain and section workspace.
 
 Drag or use the arrow keys to rotate the view. Shift-drag to pan, scroll or pinch to zoom, and choose **Fit** to centre the structure. **Orbit** starts a slow rotation. Select a member or choose a level from the list to highlight it in orange. Camera motion leaves the grid bearing and site coordinates unchanged. Switch back to **Plan** to move the cross.
 
@@ -96,7 +164,7 @@ Choose **Export** and **Save project** before closing the tab. Reopen the JSON t
 
 - **Plan PNG** and **Wireframe PNG** render the complete drawing at the selected resolution, independent of the current zoom. The plan includes the underlay when its opacity is above zero.
 - **Plan SVG** and **Wireframe SVG** provide printable linework at the selected ratio. Plan SVG retains the profile and layer of each visible path. The wireframe image includes the current viewing angle and level separation.
-- **3D DXF** and **3D OBJ** export line segments from visible levels in metres with Z up. Each level becomes a layer or group. The display gap is omitted. Calibrate the visible levels first. Use the project file to preserve the editable sheets. The DXF input reader projects model space onto XY.
+- **3D DXF** and **3D OBJ** export line segments from visible levels in metres with Z up. Structure is grouped by level. Each placement has a separate layer or group, such as `L02_FIX_CAM-201`. Spaces and punctuation other than hyphens and underscores become underscores. Name collisions get a numeric suffix. The display gap is omitted. Calibrate the visible levels first. Use the project file to preserve the editable sheets. The DXF input reader projects model space onto XY.
 
 One project can hold 32 levels, 80,000 paths and 120,000 spans. A vector file can be up to 16 MiB and a PDF up to 64 MiB. The project budget allows 75,497,472 pixels across unique underlays, 96 MiB of encoded images and a 128 MiB JSON file. Lower the page resolution for large stacks.
 
@@ -133,14 +201,17 @@ if bm_map_plans.calibration(a, b, 20.0) is .Some(scale) {
 }
 ```
 
+Use `Mount.new` to align a physical symbol with a registered sheet. `Mount.place` transforms a local XYZ vertex. `CutPlane.clip` returns the retained segment or `None`. `Perspective.project` clips an edge before dividing by depth. The normalized screen spans −1 to 1 with Y down and a positive distance forward. The bearing is clockwise from grid +Y, pitch is up, and both are in radians.
+
 The browser uses the same geometry through a standalone WebAssembly module. The node tests exercise that binary. The browser test uses the optional Playwright setup in the [industrial component guide](./industrial-components.md).
 
 ```sh
 ./scripts/build_blueprint_wasm.sh
 blood test bm_geo bm_map_plans bm_storybook
-node --test scripts/check_blueprint.mjs
+node --test scripts/check_blueprint.mjs scripts/check_facility.mjs
 uv run scripts/check_blueprint_control.py
 node scripts/check_blueprint_browser.cjs http://localhost:8080/
+node scripts/check_facility_browser.cjs http://localhost:8080/
 ```
 
-Run `scripts/build_blueprint_samples.py` to rebuild the practice sheets. The PDF distribution can be reproduced with `scripts/vendor_blueprint_pdf.sh`. It verifies the pinned package digest before extraction.
+Use `uv run scripts/build_cascade_survey.py /path/to/map-cache` with the original `rim.laz` in the same external source cache as `scripts/build_map_sample.py` to reproduce the small terrain and return windows. Run `scripts/build_blueprint_samples.py` to rebuild the practice sheets. The PDF distribution can be reproduced with `scripts/vendor_blueprint_pdf.sh`. It verifies the pinned package digest before extraction.
