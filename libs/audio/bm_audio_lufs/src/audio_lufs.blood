@@ -1,0 +1,1110 @@
+namespace bm_audio_lufs
+
+/// ITU-R BS.1770-4 Stage 1 absolute gating threshold in LKFS/LUFS.
+pub const ABS_GATE_LUFS: f64 = -70.0f64
+/// ITU-R BS.1770-4 Stage 2 relative gating offset in LU.
+pub const REL_GATE_LU: f64 = -10.0f64
+/// EBU Tech 3342 Loudness Range (LRA) relative gating offset in LU.
+pub const LRA_REL_GATE_LU: f64 = -20.0f64
+/// ITU-R BS.1770-4 loudness scale offset in dB.
+pub const LUFS_OFFSET: f64 = -0.691f64
+/// Number of 100 ms hops in a 400 ms Momentary loudness block (75% overlap).
+pub const MOMENTARY_HOPS: u64 = 4u64
+/// Number of 100 ms hops in a 3 s Short-Term loudness window.
+pub const SHORT_TERM_HOPS: u64 = 30u64
+/// Hop duration in milliseconds.
+pub const HOP_MS: u64 = 100u64
+/// Surround channel power weight (`+1.5 dB` -> `1.41`) per ITU-R BS.1770-4.
+pub const SURROUND_WEIGHT: f64 = 1.41f64
+
+priv const PI_F64: f64 = 3.14159265358979323846f64
+priv const TAU_F64: f64 = 6.28318530717958647692f64
+priv const DENORMAL_EPS: f64 = 1.0e-24f64
+priv const ENERGY_FLOOR: f64 = 1.0e-30f64
+priv const PEAK_FLOOR: f64 = 1.0e-15f64
+priv const FIR_PHASES: u64 = 4u64
+priv const FIR_TAPS: u64 = 12u64
+priv const MAX_CHANNELS: u64 = 6u64
+
+// Exact ITU-R BS.1770-4 Table 1 (Stage 1 pre-filter) and Table 2 (Stage 2 RLB) at 48 kHz.
+priv const BS1770_48K_S1_B0: f64 = 1.53512485958697f64
+priv const BS1770_48K_S1_B1: f64 = -2.69169618940638f64
+priv const BS1770_48K_S1_B2: f64 = 1.19839281085285f64
+priv const BS1770_48K_S1_A1: f64 = -1.69065929318241f64
+priv const BS1770_48K_S1_A2: f64 = 0.73248077421585f64
+priv const BS1770_48K_S2_B0: f64 = 1.0f64
+priv const BS1770_48K_S2_B1: f64 = -2.0f64
+priv const BS1770_48K_S2_B2: f64 = 1.0f64
+priv const BS1770_48K_S2_A1: f64 = -1.99004745483398f64
+priv const BS1770_48K_S2_A2: f64 = 0.99007225036621f64
+
+// Exact analog prototype constants for bilinear frequency-warped derivation at 44.1 / 96 kHz.
+priv const KW_S1_F0: f64 = 1681.974450955533f64
+priv const KW_S1_G: f64 = 3.999843853973347f64
+priv const KW_S1_Q: f64 = 0.7071752369554196f64
+priv const KW_VB_EXP: f64 = 0.4996667741545416f64
+priv const KW_S2_F0: f64 = 38.13547087602444f64
+priv const KW_S2_Q: f64 = 0.5003270373238773f64
+
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+
+/// Errors returned by ITU-R BS.1770-4 / EBU R128 loudness metering and normalization.
+@derive(Copy, Eq, Show)
+pub enum LufsError {
+    InvalidSampleRate,
+    InvalidChannelCount,
+    EmptyBuffer,
+    MisalignedBuffer,
+    NonFiniteInput,
+    InvalidParameter,
+    SilentInput,
+}
+
+/// Returns a stable lowercase identifier for `err`.
+pub fn LufsError.as_str(err: LufsError) -> str {
+    match err {
+        .InvalidSampleRate => "invalid_sample_rate",
+        .InvalidChannelCount => "invalid_channel_count",
+        .EmptyBuffer => "empty_buffer",
+        .MisalignedBuffer => "misaligned_buffer",
+        .NonFiniteInput => "non_finite_input",
+        .InvalidParameter => "invalid_parameter",
+        .SilentInput => "silent_input",
+    }
+}
+
+/// Broadcast and streaming loudness normalization targets.
+@derive(Copy, Eq, Show)
+pub enum LoudnessTarget {
+    EbuR128,
+    AtscA85,
+    Streaming,
+    Podcast,
+    VoiceAssistant,
+}
+
+/// Target integrated loudness in LUFS for `t`.
+pub fn LoudnessTarget.target_lufs(t: LoudnessTarget) -> f64 {
+    match t {
+        .EbuR128 => -23.0f64,
+        .AtscA85 => -24.0f64,
+        .Streaming => -14.0f64,
+        .Podcast => -16.0f64,
+        .VoiceAssistant => -18.0f64,
+    }
+}
+
+/// Maximum permitted true-peak ceiling in dBTP for `t`.
+pub fn LoudnessTarget.max_true_peak_dbtp(t: LoudnessTarget) -> f64 {
+    match t {
+        .EbuR128 => -1.0f64,
+        .AtscA85 => -2.0f64,
+        .Streaming => -1.0f64,
+        .Podcast => -1.0f64,
+        .VoiceAssistant => -1.5f64,
+    }
+}
+
+/// Permitted loudness deviation tolerance in LU for `t`.
+pub fn LoudnessTarget.tolerance_lu(t: LoudnessTarget) -> f64 {
+    match t {
+        .EbuR128 => 0.5f64,
+        .AtscA85 => 2.0f64,
+        .Streaming => 1.0f64,
+        .Podcast => 1.0f64,
+        .VoiceAssistant => 1.0f64,
+    }
+}
+
+/// Returns a stable lowercase name for `t`.
+pub fn LoudnessTarget.as_str(t: LoudnessTarget) -> str {
+    match t {
+        .EbuR128 => "ebu_r128",
+        .AtscA85 => "atsc_a85",
+        .Streaming => "streaming",
+        .Podcast => "podcast",
+        .VoiceAssistant => "voice_assistant",
+    }
+}
+
+/// Second-order IIR biquad section used in the K-weighting cascade (Transposed Direct Form II).
+@derive(Copy)
+pub struct KWeightBiquad {
+    pub b0: f64
+    pub b1: f64
+    pub b2: f64
+    pub a1: f64
+    pub a2: f64
+    z1: f64
+    z2: f64
+}
+
+/// Two-stage ITU-R BS.1770-4 K-weighting filter (Stage 1 pre-filter + Stage 2 RLB high-pass).
+pub struct KWeightFilter {
+    pub sample_rate: u64
+    pub stage1: KWeightBiquad
+    pub stage2: KWeightBiquad
+}
+
+/// 4x oversampled polyphase FIR true-peak and sample-peak detector.
+pub struct TruePeakMeter {
+    history: Vec<f64>
+    write_pos: u64
+    max_true_peak: f64
+    max_sample_peak: f64
+    coeffs: Vec<f64>
+}
+
+/// Compliance status of a `LoudnessReport` against a `LoudnessTarget`.
+@derive(Copy)
+pub struct ComplianceStatus {
+    pub target: LoudnessTarget
+    pub target_lufs: f64
+    pub max_true_peak_dbtp: f64
+    pub delta_lu: f64
+    pub loudness_ok: bool
+    pub peak_ok: bool
+    pub compliant: bool
+}
+
+/// Complete ITU-R BS.1770-4 / EBU R128 measurement summary.
+pub struct LoudnessReport {
+    pub sample_rate: u64
+    pub channels: u64
+    pub frame_count: u64
+    pub integrated_lufs: f64
+    pub momentary_lufs: f64
+    pub momentary_max_lufs: f64
+    pub short_term_lufs: f64
+    pub short_term_max_lufs: f64
+    pub lra_lu: f64
+    pub sample_peak_dbfs: f64
+    pub true_peak_dbtp: f64
+    pub plr_lu: f64
+    pub gated_block_count: u64
+    pub gated_empty: bool
+}
+
+/// Deterministic gain and ceiling plan for normalizing audio to a `LoudnessTarget`.
+pub struct NormalizationPlan {
+    pub target: LoudnessTarget
+    pub source_integrated_lufs: f64
+    pub source_true_peak_dbtp: f64
+    pub target_lufs: f64
+    pub max_true_peak_dbtp: f64
+    pub requested_gain_db: f64
+    pub max_linear_gain_db: f64
+    pub applied_gain_db: f64
+    pub peak_limited: bool
+    pub headroom_shortfall_db: f64
+    pub predicted_integrated_lufs: f64
+    pub predicted_true_peak_dbtp: f64
+    pub soft_peak_trim: bool
+}
+
+/// Normalized interleaved audio samples paired with the plan and before/after loudness reports.
+pub struct NormalizationResult {
+    pub samples: Vec<f64>
+    pub plan: NormalizationPlan
+    pub before: LoudnessReport
+    pub after: LoudnessReport
+}
+
+/// Streaming ITU-R BS.1770-4 / EBU R128 loudness meter (M, S, I, LRA, sample-peak, true-peak).
+pub struct LoudnessMeter {
+    sample_rate: u64
+    channels: u64
+    hop_frames: u64
+    frame_in_hop: u64
+    total_frames: u64
+    hop_energy_acc: f64
+    weights: Vec<f64>
+    filters: Vec<KWeightFilter>
+    peak_meters: Vec<TruePeakMeter>
+    slice_ring: Vec<f64>
+    slice_pos: u64
+    slice_count: u64
+    block_energies: Vec<f64>
+    short_term_energies: Vec<f64>
+    last_momentary_energy: f64
+    max_momentary_energy: f64
+    last_short_term_energy: f64
+    max_short_term_energy: f64
+}
+
+priv fn neg_inf() -> f64 {
+    0.0f64 - std.f64.INFINITY
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0f64 { -x } else { x }
+}
+
+priv fn flush_denormal(x: f64) -> f64 {
+    if abs_f64(x) < DENORMAL_EPS { 0.0f64 } else { x }
+}
+
+priv fn db_to_lin(db: f64) -> f64 {
+    std.f64.pow(10.0f64, db / 20.0f64)
+}
+
+priv fn energy_to_lufs(mean_sq: f64) -> f64 {
+    if !std.f64.is_finite(mean_sq) || mean_sq <= ENERGY_FLOOR {
+        return neg_inf()
+    }
+    LUFS_OFFSET + 10.0f64 * std.f64.log10(mean_sq)
+}
+
+priv fn amp_to_db(amp: f64) -> f64 {
+    if !std.f64.is_finite(amp) || amp <= PEAK_FLOOR {
+        return neg_inf()
+    }
+    20.0f64 * std.f64.log10(amp)
+}
+
+priv fn validate_sample_rate(sample_rate: u64) -> Result<u64, LufsError> {
+    if sample_rate == 44100u64 || sample_rate == 48000u64 || sample_rate == 96000u64 {
+        .Ok(sample_rate)
+    } else {
+        .Err(.InvalidSampleRate)
+    }
+}
+
+priv fn validate_channels(channels: u64) -> Result<u64, LufsError> {
+    if channels >= 1u64 && channels <= MAX_CHANNELS {
+        .Ok(channels)
+    } else {
+        .Err(.InvalidChannelCount)
+    }
+}
+
+/// Returns the ITU-R BS.1770-4 channel power weight `G_i` (`1.0` for L/R/C, `1.41` for Ls/Rs, `0.0` for LFE).
+pub fn channel_weight(channels: u64, channel_index: u64) -> Result<f64, LufsError> {
+    let ch_count = validate_channels(channels)?
+    if channel_index >= ch_count {
+        return .Err(.InvalidParameter)
+    }
+    if ch_count <= 3u64 {
+        .Ok(1.0f64)
+    } else if ch_count == 4u64 {
+        .Ok(if channel_index >= 2u64 { SURROUND_WEIGHT } else { 1.0f64 })
+    } else if ch_count == 5u64 {
+        .Ok(if channel_index >= 3u64 { SURROUND_WEIGHT } else { 1.0f64 })
+    } else {
+        // 5.1 layout: L(0)=1.0, R(1)=1.0, C(2)=1.0, LFE(3)=0.0, Ls(4)=1.41, Rs(5)=1.41
+        if channel_index == 3u64 {
+            .Ok(0.0f64)
+        } else if channel_index == 4u64 || channel_index == 5u64 {
+            .Ok(SURROUND_WEIGHT)
+        } else {
+            .Ok(1.0f64)
+        }
+    }
+}
+
+/// Constructs a `KWeightBiquad` with zeroed state.
+pub fn KWeightBiquad.new(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> KWeightBiquad {
+    KWeightBiquad {
+        b0: b0
+        b1: b1
+        b2: b2
+        a1: a1
+        a2: a2
+        z1: 0.0f64
+        z2: 0.0f64
+    }
+}
+
+/// Processes a single sample through `b` using Transposed Direct Form II.
+pub fn KWeightBiquad.process_sample(mut b: KWeightBiquad, x: f64) -> f64 {
+    let y = b.b0 * x + b.z1
+    b.z1 = flush_denormal(b.b1 * x - b.a1 * y + b.z2)
+    b.z2 = flush_denormal(b.b2 * x - b.a2 * y)
+    y
+}
+
+/// Resets `b`'s internal delay registers to zero.
+pub fn KWeightBiquad.reset(mut b: KWeightBiquad) {
+    b.z1 = 0.0f64
+    b.z2 = 0.0f64
+}
+
+/// Evaluates the exact magnitude response of `b` in dB at `freq_hz` for `sample_rate`.
+pub fn KWeightBiquad.magnitude_db_at(b: KWeightBiquad, sample_rate: u64, freq_hz: f64) -> f64 {
+    let w = TAU_F64 * freq_hz / sample_rate.to_f64()
+    let c1 = std.f64.cos(w)
+    let s1 = std.f64.sin(w)
+    let c2 = std.f64.cos(2.0f64 * w)
+    let s2 = std.f64.sin(2.0f64 * w)
+    let num_re = b.b0 + b.b1 * c1 + b.b2 * c2
+    let num_im = -(b.b1 * s1 + b.b2 * s2)
+    let den_re = 1.0f64 + b.a1 * c1 + b.a2 * c2
+    let den_im = -(b.a1 * s1 + b.a2 * s2)
+    let num_sq = num_re * num_re + num_im * num_im
+    let den_sq = den_re * den_re + den_im * den_im
+    if den_sq <= ENERGY_FLOOR || num_sq <= ENERGY_FLOOR {
+        return neg_inf()
+    }
+    10.0f64 * std.f64.log10(num_sq / den_sq)
+}
+
+/// Constructs an ITU-R BS.1770-4 K-weighting filter for `44100`, `48000`, or `96000` Hz.
+pub fn KWeightFilter.new(sample_rate: u64) -> Result<KWeightFilter, LufsError> {
+    let sr = validate_sample_rate(sample_rate)?
+    if sr == 48000u64 {
+        return .Ok(KWeightFilter {
+            sample_rate: sr
+            stage1: KWeightBiquad.new(
+                BS1770_48K_S1_B0,
+                BS1770_48K_S1_B1,
+                BS1770_48K_S1_B2,
+                BS1770_48K_S1_A1,
+                BS1770_48K_S1_A2
+            )
+            stage2: KWeightBiquad.new(
+                BS1770_48K_S2_B0,
+                BS1770_48K_S2_B1,
+                BS1770_48K_S2_B2,
+                BS1770_48K_S2_A1,
+                BS1770_48K_S2_A2
+            )
+        })
+    }
+
+    let fs = sr.to_f64()
+    let k1 = std.f64.tan(PI_F64 * KW_S1_F0 / fs)
+    let vh = std.f64.pow(10.0f64, KW_S1_G / 20.0f64)
+    let vb = std.f64.pow(vh, KW_VB_EXP)
+    let k1_sq = k1 * k1
+    let a0_1 = 1.0f64 + k1 / KW_S1_Q + k1_sq
+    let s1_b0 = (vh + vb * k1 / KW_S1_Q + k1_sq) / a0_1
+    let s1_b1 = 2.0f64 * (k1_sq - vh) / a0_1
+    let s1_b2 = (vh - vb * k1 / KW_S1_Q + k1_sq) / a0_1
+    let s1_a1 = 2.0f64 * (k1_sq - 1.0f64) / a0_1
+    let s1_a2 = (1.0f64 - k1 / KW_S1_Q + k1_sq) / a0_1
+
+    let k2 = std.f64.tan(PI_F64 * KW_S2_F0 / fs)
+    let k2_sq = k2 * k2
+    let a0_2 = 1.0f64 + k2 / KW_S2_Q + k2_sq
+    let s2_a1 = 2.0f64 * (k2_sq - 1.0f64) / a0_2
+    let s2_a2 = (1.0f64 - k2 / KW_S2_Q + k2_sq) / a0_2
+
+    .Ok(KWeightFilter {
+        sample_rate: sr
+        stage1: KWeightBiquad.new(s1_b0, s1_b1, s1_b2, s1_a1, s1_a2)
+        stage2: KWeightBiquad.new(1.0f64, -2.0f64, 1.0f64, s2_a1, s2_a2)
+    })
+}
+
+/// Processes a single sample through Stage 1 (high-shelf) and Stage 2 (RLB high-pass).
+pub fn KWeightFilter.process_sample(mut f: KWeightFilter, sample: f64) -> f64 {
+    let y1 = f.stage1.process_sample(sample)
+    f.stage2.process_sample(y1)
+}
+
+/// Resets both K-weighting biquad stages to zero.
+pub fn KWeightFilter.reset(mut f: KWeightFilter) {
+    f.stage1.reset()
+    f.stage2.reset()
+}
+
+/// Returns the combined K-weighting frequency response in dB at `freq_hz`.
+pub fn KWeightFilter.magnitude_db_at(f: KWeightFilter, freq_hz: f64) -> f64 {
+    f.stage1.magnitude_db_at(f.sample_rate, freq_hz)
+        + f.stage2.magnitude_db_at(f.sample_rate, freq_hz)
+}
+
+priv fn build_polyphase_coeffs() -> Vec<f64> {
+    let coeffs: Vec<f64> = Vec.with_capacity<f64>(FIR_PHASES * FIR_TAPS)
+    // Phase 0: exact sample alignment (+0.00)
+    coeffs.push(0.0f64); coeffs.push(0.0f64); coeffs.push(0.0f64); coeffs.push(0.0f64)
+    coeffs.push(0.0f64); coeffs.push(1.0f64); coeffs.push(0.0f64); coeffs.push(0.0f64)
+    coeffs.push(0.0f64); coeffs.push(0.0f64); coeffs.push(0.0f64); coeffs.push(0.0f64)
+    // Phase 1: +0.25 sample (Blackman-windowed sinc, unity DC gain)
+    coeffs.push(-0.000627076312f64); coeffs.push(0.005025878192f64); coeffs.push(-0.019212910720f64); coeffs.push(0.055488710981f64)
+    coeffs.push(-0.150759750690f64); coeffs.push(0.893880389435f64); coeffs.push(0.281610316258f64); coeffs.push(-0.090491105271f64)
+    coeffs.push(0.033387776219f64); coeffs.push(-0.010327505047f64); coeffs.push(0.002086005593f64); coeffs.push(-0.000060728638f64)
+    // Phase 2: +0.50 sample (symmetric Blackman-windowed sinc, unity DC gain)
+    coeffs.push(-0.000365616328f64); coeffs.push(0.004698854947f64); coeffs.push(-0.020121561021f64); coeffs.push(0.061115066897f64)
+    coeffs.push(-0.164108381540f64); coeffs.push(0.618781637045f64); coeffs.push(0.618781637045f64); coeffs.push(-0.164108381540f64)
+    coeffs.push(0.061115066897f64); coeffs.push(-0.020121561021f64); coeffs.push(0.004698854947f64); coeffs.push(-0.000365616328f64)
+    // Phase 3: +0.75 sample (mirror of Phase 1, unity DC gain)
+    coeffs.push(-0.000060728638f64); coeffs.push(0.002086005593f64); coeffs.push(-0.010327505047f64); coeffs.push(0.033387776219f64)
+    coeffs.push(-0.090491105271f64); coeffs.push(0.281610316258f64); coeffs.push(0.893880389435f64); coeffs.push(-0.150759750690f64)
+    coeffs.push(0.055488710981f64); coeffs.push(-0.019212910720f64); coeffs.push(0.005025878192f64); coeffs.push(-0.000627076312f64)
+    coeffs
+}
+
+/// Constructs a 4x oversampled polyphase FIR true-peak meter.
+pub fn TruePeakMeter.new() -> TruePeakMeter {
+    TruePeakMeter {
+        history: Vec.filled<f64>(FIR_TAPS, 0.0f64)
+        write_pos: 0u64
+        max_true_peak: 0.0f64
+        max_sample_peak: 0.0f64
+        coeffs: build_polyphase_coeffs()
+    }
+}
+
+/// Feeds one finite sample into `m` and returns the local 4x oversampled linear peak.
+pub fn TruePeakMeter.process_sample(mut m: TruePeakMeter, sample: f64) -> f64 {
+    let sp = abs_f64(sample)
+    if sp > m.max_sample_peak { m.max_sample_peak = sp }
+    m.history[m.write_pos] = sample
+    let local_peak = sp
+    for p in 0u64..FIR_PHASES {
+        let base = p * FIR_TAPS
+        let acc = 0.0f64
+        let idx = m.write_pos
+        for k in 0u64..FIR_TAPS {
+            acc = acc + m.coeffs[base + k] * m.history[idx]
+            if idx == 0u64 {
+                idx = FIR_TAPS - 1u64
+            } else {
+                idx = idx - 1u64
+            }
+        }
+        let mag = abs_f64(acc)
+        if mag > local_peak { local_peak = mag }
+    }
+    if local_peak > m.max_true_peak { m.max_true_peak = local_peak }
+    m.write_pos = m.write_pos + 1u64
+    if m.write_pos >= FIR_TAPS { m.write_pos = 0u64 }
+    local_peak
+}
+
+/// Feeds a contiguous mono slice into `m` and returns the maximum linear true-peak observed.
+pub fn TruePeakMeter.process_block(mut m: TruePeakMeter, samples: [f64]) -> Result<f64, LufsError> {
+    if samples.len() == 0u64 {
+        return .Err(.EmptyBuffer)
+    }
+    let peak = 0.0f64
+    for i in 0u64..samples.len() {
+        let s = samples[i]
+        if !std.f64.is_finite(s) {
+            return .Err(.NonFiniteInput)
+        }
+        let p = m.process_sample(s)
+        if p > peak { peak = p }
+    }
+    .Ok(peak)
+}
+
+/// Maximum raw linear sample peak seen by `m`.
+pub fn TruePeakMeter.sample_peak_linear(m: TruePeakMeter) -> f64 {
+    m.max_sample_peak
+}
+
+/// Maximum 4x oversampled linear true peak seen by `m`.
+pub fn TruePeakMeter.true_peak_linear(m: TruePeakMeter) -> f64 {
+    m.max_true_peak
+}
+
+/// Maximum sample peak in dBFS (`-inf` for silence).
+pub fn TruePeakMeter.sample_peak_dbfs(m: TruePeakMeter) -> f64 {
+    amp_to_db(m.max_sample_peak)
+}
+
+/// Maximum 4x oversampled true peak in dBTP (`-inf` for silence).
+pub fn TruePeakMeter.true_peak_dbtp(m: TruePeakMeter) -> f64 {
+    amp_to_db(m.max_true_peak)
+}
+
+/// Resets `m`'s FIR history and peak registers.
+pub fn TruePeakMeter.reset(mut m: TruePeakMeter) {
+    for i in 0u64..FIR_TAPS {
+        m.history[i] = 0.0f64
+    }
+    m.write_pos = 0u64
+    m.max_true_peak = 0.0f64
+    m.max_sample_peak = 0.0f64
+}
+
+priv fn shell_sort_f64(mut vals: Vec<f64>) {
+    let n = vals.len()
+    if n <= 1u64 { return }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let tmp = vals[i]
+            let j = i
+            while j >= gap && vals[j - gap] > tmp {
+                vals[j] = vals[j - gap]
+                j = j - gap
+            }
+            vals[j] = tmp
+        }
+        gap = gap / 2u64
+    }
+}
+
+priv fn percentile_sorted(sorted: Vec<f64>, p: f64) -> f64 {
+    let n = sorted.len()
+    if n == 0u64 { return neg_inf() }
+    if n == 1u64 { return sorted[0u64] }
+    let clamped = if p < 0.0f64 { 0.0f64 } else if p > 1.0f64 { 1.0f64 } else { p }
+    let pos = clamped * (n - 1u64).to_f64()
+    let lo = std.f64.floor(pos).to_u64()
+    let hi = if lo + 1u64 < n { lo + 1u64 } else { lo }
+    let frac = pos - lo.to_f64()
+    sorted[lo] * (1.0f64 - frac) + sorted[hi] * frac
+}
+
+priv fn ring_avg_last(ring: Vec<f64>, write_pos: u64, count: u64, window: u64) -> f64 {
+    let n = if count < window { count } else { window }
+    if n == 0u64 { return 0.0f64 }
+    let ring_len = ring.len()
+    let sum = 0.0f64
+    let idx = write_pos
+    for _i in 0u64..n {
+        if idx == 0u64 {
+            idx = ring_len - 1u64
+        } else {
+            idx = idx - 1u64
+        }
+        sum = sum + ring[idx]
+    }
+    sum / n.to_f64()
+}
+
+/// Constructs a `LoudnessMeter` for `sample_rate` (`44100`, `48000`, or `96000` Hz) and `channels` (`1..=6`).
+pub fn LoudnessMeter.new(sample_rate: u64, channels: u64) -> Result<LoudnessMeter, LufsError> {
+    let sr = validate_sample_rate(sample_rate)?
+    let ch_count = validate_channels(channels)?
+    let hop_frames = sr / 10u64
+    let weights: Vec<f64> = Vec.with_capacity<f64>(ch_count)
+    let filters: Vec<KWeightFilter> = Vec.with_capacity<KWeightFilter>(ch_count)
+    let peak_meters: Vec<TruePeakMeter> = Vec.with_capacity<TruePeakMeter>(ch_count)
+    for ch in 0u64..ch_count {
+        weights.push(channel_weight(ch_count, ch)?)
+        filters.push(KWeightFilter.new(sr)?)
+        peak_meters.push(TruePeakMeter.new())
+    }
+    .Ok(LoudnessMeter {
+        sample_rate: sr
+        channels: ch_count
+        hop_frames: hop_frames
+        frame_in_hop: 0u64
+        total_frames: 0u64
+        hop_energy_acc: 0.0f64
+        weights: weights
+        filters: filters
+        peak_meters: peak_meters
+        slice_ring: Vec.filled<f64>(SHORT_TERM_HOPS, 0.0f64)
+        slice_pos: 0u64
+        slice_count: 0u64
+        block_energies: Vec.new<f64>()
+        short_term_energies: Vec.new<f64>()
+        last_momentary_energy: 0.0f64
+        max_momentary_energy: 0.0f64
+        last_short_term_energy: 0.0f64
+        max_short_term_energy: 0.0f64
+    })
+}
+
+/// Feeds interleaved `f64` audio samples into `m`, returning the number of frames processed.
+pub fn LoudnessMeter.process_interleaved(mut m: LoudnessMeter, samples: [f64]) -> Result<u64, LufsError> {
+    let total = samples.len()
+    if total == 0u64 {
+        return .Err(.EmptyBuffer)
+    }
+    let ch_count = m.channels
+    if total % ch_count != 0u64 {
+        return .Err(.MisalignedBuffer)
+    }
+    for i in 0u64..total {
+        if !std.f64.is_finite(samples[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    let frames = total / ch_count
+    let inv_hop = 1.0f64 / m.hop_frames.to_f64()
+    for f in 0u64..frames {
+        let base = f * ch_count
+        let frame_sq = 0.0f64
+        for ch in 0u64..ch_count {
+            let s = samples[base + ch]
+            let _ = m.peak_meters[ch].process_sample(s)
+            let w = m.weights[ch]
+            if w > 0.0f64 {
+                let y = m.filters[ch].process_sample(s)
+                frame_sq = frame_sq + w * y * y
+            }
+        }
+        m.hop_energy_acc = m.hop_energy_acc + frame_sq
+        m.frame_in_hop = m.frame_in_hop + 1u64
+        m.total_frames = m.total_frames + 1u64
+        if m.frame_in_hop >= m.hop_frames {
+            let slice_ms = m.hop_energy_acc * inv_hop
+            m.slice_ring[m.slice_pos] = slice_ms
+            m.slice_pos = m.slice_pos + 1u64
+            if m.slice_pos >= SHORT_TERM_HOPS { m.slice_pos = 0u64 }
+            m.slice_count = m.slice_count + 1u64
+            m.hop_energy_acc = 0.0f64
+            m.frame_in_hop = 0u64
+
+            if m.slice_count >= MOMENTARY_HOPS {
+                let mom_ms = ring_avg_last(m.slice_ring, m.slice_pos, m.slice_count, MOMENTARY_HOPS)
+                m.last_momentary_energy = mom_ms
+                if mom_ms > m.max_momentary_energy { m.max_momentary_energy = mom_ms }
+                m.block_energies.push(mom_ms)
+            }
+            if m.slice_count >= SHORT_TERM_HOPS {
+                let st_ms = ring_avg_last(m.slice_ring, m.slice_pos, m.slice_count, SHORT_TERM_HOPS)
+                m.last_short_term_energy = st_ms
+                if st_ms > m.max_short_term_energy { m.max_short_term_energy = st_ms }
+                m.short_term_energies.push(st_ms)
+            }
+        }
+    }
+    .Ok(frames)
+}
+
+/// Convenience wrapper accepting interleaved `f32` samples.
+pub fn LoudnessMeter.process_interleaved_f32(mut m: LoudnessMeter, samples: [f32]) -> Result<u64, LufsError> {
+    if samples.len() == 0u64 {
+        return .Err(.EmptyBuffer)
+    }
+    let buf: Vec<f64> = Vec.with_capacity<f64>(samples.len())
+    for i in 0u64..samples.len() {
+        let v = samples[i].to_f64()
+        if !std.f64.is_finite(v) {
+            return .Err(.NonFiniteInput)
+        }
+        buf.push(v)
+    }
+    m.process_interleaved(buf)
+}
+
+/// Latest 400 ms Momentary loudness `M` in LUFS (`-inf` if fewer than 400 ms or silent).
+pub fn LoudnessMeter.momentary_lufs(m: LoudnessMeter) -> f64 {
+    if m.slice_count < MOMENTARY_HOPS { return neg_inf() }
+    energy_to_lufs(m.last_momentary_energy)
+}
+
+/// Maximum 400 ms Momentary loudness `M_max` observed in LUFS (`-inf` if unavailable or silent).
+pub fn LoudnessMeter.momentary_max_lufs(m: LoudnessMeter) -> f64 {
+    if m.block_energies.len() == 0u64 { return neg_inf() }
+    energy_to_lufs(m.max_momentary_energy)
+}
+
+/// Latest 3 s Short-Term loudness `S` in LUFS (`-inf` if fewer than 3 s or silent).
+pub fn LoudnessMeter.short_term_lufs(m: LoudnessMeter) -> f64 {
+    if m.slice_count < SHORT_TERM_HOPS { return neg_inf() }
+    energy_to_lufs(m.last_short_term_energy)
+}
+
+/// Maximum 3 s Short-Term loudness `S_max` observed in LUFS (`-inf` if fewer than 3 s or silent).
+pub fn LoudnessMeter.short_term_max_lufs(m: LoudnessMeter) -> f64 {
+    if m.short_term_energies.len() == 0u64 { return neg_inf() }
+    energy_to_lufs(m.max_short_term_energy)
+}
+
+priv fn compute_integrated(m: LoudnessMeter) -> (f64, u64) {
+    let n = m.block_energies.len()
+    if n == 0u64 {
+        return (neg_inf(), 0u64)
+    }
+    // Stage 1: absolute gate at -70.0 LKFS
+    let abs_sum = 0.0f64
+    let abs_count = 0u64
+    for i in 0u64..n {
+        let e = m.block_energies[i]
+        if energy_to_lufs(e) > ABS_GATE_LUFS {
+            abs_sum = abs_sum + e
+            abs_count = abs_count + 1u64
+        }
+    }
+    if abs_count == 0u64 {
+        return (neg_inf(), 0u64)
+    }
+    // Stage 2: relative gate at mean_above_abs - 10.0 LU
+    let rel_thresh = energy_to_lufs(abs_sum / abs_count.to_f64()) + REL_GATE_LU
+    let rel_sum = 0.0f64
+    let rel_count = 0u64
+    for i in 0u64..n {
+        let e = m.block_energies[i]
+        let l = energy_to_lufs(e)
+        if l > ABS_GATE_LUFS && l > rel_thresh {
+            rel_sum = rel_sum + e
+            rel_count = rel_count + 1u64
+        }
+    }
+    if rel_count == 0u64 {
+        return (neg_inf(), 0u64)
+    }
+    (energy_to_lufs(rel_sum / rel_count.to_f64()), rel_count)
+}
+
+/// Dual-gated ITU-R BS.1770-4 Integrated loudness `I` in LUFS (`-inf` if gated empty).
+pub fn LoudnessMeter.integrated_lufs(m: LoudnessMeter) -> f64 {
+    let res = compute_integrated(m)
+    res.0
+}
+
+/// EBU Tech 3342 Loudness Range (`LRA`) in LU (`P95 - P10` over dual-gated 3 s blocks).
+pub fn LoudnessMeter.loudness_range_lu(m: LoudnessMeter) -> f64 {
+    let n = m.short_term_energies.len()
+    if n < 2u64 { return 0.0f64 }
+    let abs_sum = 0.0f64
+    let abs_count = 0u64
+    for i in 0u64..n {
+        let e = m.short_term_energies[i]
+        if energy_to_lufs(e) > ABS_GATE_LUFS {
+            abs_sum = abs_sum + e
+            abs_count = abs_count + 1u64
+        }
+    }
+    if abs_count < 2u64 { return 0.0f64 }
+    let rel_thresh = energy_to_lufs(abs_sum / abs_count.to_f64()) + LRA_REL_GATE_LU
+    let gated: Vec<f64> = Vec.with_capacity<f64>(abs_count)
+    for i in 0u64..n {
+        let e = m.short_term_energies[i]
+        let l = energy_to_lufs(e)
+        if l > ABS_GATE_LUFS && l > rel_thresh {
+            gated.push(l)
+        }
+    }
+    if gated.len() < 2u64 { return 0.0f64 }
+    shell_sort_f64(mut gated)
+    let p10 = percentile_sorted(gated, 0.10f64)
+    let p95 = percentile_sorted(gated, 0.95f64)
+    if p95 > p10 { p95 - p10 } else { 0.0f64 }
+}
+
+/// Maximum raw sample peak across all channels in dBFS (`-inf` for silence).
+pub fn LoudnessMeter.sample_peak_dbfs(m: LoudnessMeter) -> f64 {
+    let best = 0.0f64
+    for ch in 0u64..m.peak_meters.len() {
+        let p = m.peak_meters[ch].sample_peak_linear()
+        if p > best { best = p }
+    }
+    amp_to_db(best)
+}
+
+/// Maximum 4x oversampled true peak across all channels in dBTP (`-inf` for silence).
+pub fn LoudnessMeter.true_peak_dbtp(m: LoudnessMeter) -> f64 {
+    let best = 0.0f64
+    for ch in 0u64..m.peak_meters.len() {
+        let p = m.peak_meters[ch].true_peak_linear()
+        if p > best { best = p }
+    }
+    amp_to_db(best)
+}
+
+/// Peak-to-Loudness Ratio (`true_peak_dbtp - integrated_lufs`) in LU (`0.0` when gated empty).
+pub fn LoudnessMeter.plr_lu(m: LoudnessMeter) -> f64 {
+    let integrated = m.integrated_lufs()
+    let tp = m.true_peak_dbtp()
+    if std.f64.is_finite(integrated) && std.f64.is_finite(tp) {
+        tp - integrated
+    } else {
+        0.0f64
+    }
+}
+
+/// Produces an immutable `LoudnessReport` snapshot from `m`'s current state.
+pub fn LoudnessMeter.report(m: LoudnessMeter) -> LoudnessReport {
+    let integ = compute_integrated(m)
+    let integrated = integ.0
+    let gated_count = integ.1
+    let gated_empty = gated_count == 0u64 || !std.f64.is_finite(integrated)
+    let sp = m.sample_peak_dbfs()
+    let tp = m.true_peak_dbtp()
+    let plr = if !gated_empty && std.f64.is_finite(tp) { tp - integrated } else { 0.0f64 }
+    LoudnessReport {
+        sample_rate: m.sample_rate
+        channels: m.channels
+        frame_count: m.total_frames
+        integrated_lufs: integrated
+        momentary_lufs: m.momentary_lufs()
+        momentary_max_lufs: m.momentary_max_lufs()
+        short_term_lufs: m.short_term_lufs()
+        short_term_max_lufs: m.short_term_max_lufs()
+        lra_lu: m.loudness_range_lu()
+        sample_peak_dbfs: sp
+        true_peak_dbtp: tp
+        plr_lu: plr
+        gated_block_count: gated_count
+        gated_empty: gated_empty
+    }
+}
+
+/// Resets `m` to a freshly constructed state for reuse on a new stream.
+pub fn LoudnessMeter.reset(mut m: LoudnessMeter) {
+    m.frame_in_hop = 0u64
+    m.total_frames = 0u64
+    m.hop_energy_acc = 0.0f64
+    for ch in 0u64..m.channels {
+        m.filters[ch].reset()
+        m.peak_meters[ch].reset()
+    }
+    for i in 0u64..SHORT_TERM_HOPS {
+        m.slice_ring[i] = 0.0f64
+    }
+    m.slice_pos = 0u64
+    m.slice_count = 0u64
+    m.block_energies = Vec.new<f64>()
+    m.short_term_energies = Vec.new<f64>()
+    m.last_momentary_energy = 0.0f64
+    m.max_momentary_energy = 0.0f64
+    m.last_short_term_energy = 0.0f64
+    m.max_short_term_energy = 0.0f64
+}
+
+/// One-shot convenience measurement of an interleaved `f64` buffer.
+pub fn LoudnessMeter.measure_buffer(
+    sample_rate: u64,
+    channels: u64,
+    samples: [f64]
+) -> Result<LoudnessReport, LufsError> {
+    let meter = LoudnessMeter.new(sample_rate, channels)?
+    let _ = meter.process_interleaved(samples)?
+    .Ok(meter.report())
+}
+
+/// Evaluates `report` against `target`'s integrated loudness tolerance and true-peak ceiling.
+pub fn LoudnessReport.check_compliance(report: LoudnessReport, target: LoudnessTarget) -> ComplianceStatus {
+    let tgt_lufs = target.target_lufs()
+    let max_tp = target.max_true_peak_dbtp()
+    let tol = target.tolerance_lu()
+    let delta = if report.gated_empty { neg_inf() } else { report.integrated_lufs - tgt_lufs }
+    let loudness_ok = !report.gated_empty && abs_f64(delta) <= tol
+    let peak_ok = !std.f64.is_finite(report.true_peak_dbtp) || report.true_peak_dbtp <= max_tp
+    ComplianceStatus {
+        target: target
+        target_lufs: tgt_lufs
+        max_true_peak_dbtp: max_tp
+        delta_lu: delta
+        loudness_ok: loudness_ok
+        peak_ok: peak_ok
+        compliant: loudness_ok && peak_ok
+    }
+}
+
+/// Computes a deterministic `NormalizationPlan` from `report` for `target`.
+pub fn plan_normalization(
+    report: LoudnessReport,
+    target: LoudnessTarget,
+    soft_peak_trim: bool
+) -> Result<NormalizationPlan, LufsError> {
+    if report.gated_empty || !std.f64.is_finite(report.integrated_lufs) || !std.f64.is_finite(report.true_peak_dbtp) {
+        return .Err(.SilentInput)
+    }
+    let tgt_lufs = target.target_lufs()
+    let max_tp = target.max_true_peak_dbtp()
+    let requested_gain = tgt_lufs - report.integrated_lufs
+    let max_lin_gain = max_tp - report.true_peak_dbtp
+    let peak_limited = requested_gain > max_lin_gain
+    let shortfall = if peak_limited { requested_gain - max_lin_gain } else { 0.0f64 }
+    let applied_gain = if peak_limited && !soft_peak_trim { max_lin_gain } else { requested_gain }
+    let pred_lufs = report.integrated_lufs + applied_gain
+    let pred_tp = if peak_limited { max_tp } else { report.true_peak_dbtp + applied_gain }
+    .Ok(NormalizationPlan {
+        target: target
+        source_integrated_lufs: report.integrated_lufs
+        source_true_peak_dbtp: report.true_peak_dbtp
+        target_lufs: tgt_lufs
+        max_true_peak_dbtp: max_tp
+        requested_gain_db: requested_gain
+        max_linear_gain_db: max_lin_gain
+        applied_gain_db: applied_gain
+        peak_limited: peak_limited
+        headroom_shortfall_db: shortfall
+        predicted_integrated_lufs: pred_lufs
+        predicted_true_peak_dbtp: pred_tp
+        soft_peak_trim: soft_peak_trim
+    })
+}
+
+priv fn tanh_safe(u: f64) -> f64 {
+    if u >= 20.0f64 { return 1.0f64 }
+    if u <= -20.0f64 { return -1.0f64 }
+    let e2 = std.f64.exp(2.0f64 * u)
+    (e2 - 1.0f64) / (e2 + 1.0f64)
+}
+
+priv fn soft_trim_sample(x: f64, ceiling_lin: f64) -> f64 {
+    let ax = abs_f64(x)
+    let knee = ceiling_lin * 0.85f64
+    if ax <= knee {
+        return x
+    }
+    let cap = ceiling_lin * 0.995f64
+    let margin = cap - knee
+    let shaped = knee + margin * tanh_safe((ax - knee) / margin)
+    if x < 0.0f64 { -shaped } else { shaped }
+}
+
+priv fn measure_peak_linear_interleaved(samples: Vec<f64>, channels: u64) -> f64 {
+    let frames = samples.len() / channels
+    let meters: Vec<TruePeakMeter> = Vec.with_capacity<TruePeakMeter>(channels)
+    for _ch in 0u64..channels {
+        meters.push(TruePeakMeter.new())
+    }
+    for f in 0u64..frames {
+        let base = f * channels
+        for ch in 0u64..channels {
+            let _ = meters[ch].process_sample(samples[base + ch])
+        }
+    }
+    let best = 0.0f64
+    for ch in 0u64..channels {
+        let p = meters[ch].true_peak_linear()
+        if p > best { best = p }
+    }
+    best
+}
+
+/// Normalizes interleaved `samples` to `target` with true-peak ceiling enforcement and optional soft peak trim.
+pub fn normalize_to_target(
+    samples: [f64],
+    sample_rate: u64,
+    channels: u64,
+    target: LoudnessTarget,
+    soft_peak_trim: bool
+) -> Result<NormalizationResult, LufsError> {
+    let before = LoudnessMeter.measure_buffer(sample_rate, channels, samples)?
+    let plan = plan_normalization(before, target, soft_peak_trim)?
+    let gain_lin = db_to_lin(plan.applied_gain_db)
+    let ceiling_lin = db_to_lin(plan.max_true_peak_dbtp)
+    let n = samples.len()
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    if plan.peak_limited && soft_peak_trim {
+        for i in 0u64..n {
+            out.push(soft_trim_sample(samples[i] * gain_lin, ceiling_lin))
+        }
+    } else {
+        for i in 0u64..n {
+            out.push(samples[i] * gain_lin)
+        }
+    }
+    // Enforce exact oversampled true-peak ceiling against inter-sample overshoots or rounding.
+    let tp_lin = measure_peak_linear_interleaved(out, channels)
+    if tp_lin > ceiling_lin {
+        let scale = (ceiling_lin / tp_lin) * 0.999999f64
+        for i in 0u64..n {
+            out[i] = out[i] * scale
+        }
+    }
+    let after = LoudnessMeter.measure_buffer(sample_rate, channels, out)?
+    .Ok(NormalizationResult {
+        samples: out
+        plan: plan
+        before: before
+        after: after
+    })
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale = scale * 10u64
+    }
+    let last_nonzero = 0u64
+    let tmp = frac
+    for idx in 0u64..places {
+        if (tmp % 10u64) != 0u64 {
+            last_nonzero = places - idx
+            break
+        }
+        tmp = tmp / 10u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem = rem % div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div = div / 10u64
+        }
+    }
+}
+
+priv fn push_json_f64_or_null(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_str("null")
+        return
+    }
+    let ax = abs_f64(val)
+    if ax < 1.0e-9f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    let scaled = std.f64.round(ax * 1.0e4f64).to_u64()
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    out.push_u64(whole)
+    push_fixed_digits(mut out, frac, 4u64)
+}
+
+priv fn bytes_to_str_safe(out: std.bytes.Bytes) -> str {
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+priv fn format_report_snapshot_json(report: LoudnessReport, target: LoudnessTarget) -> str {
+    let comp = report.check_compliance(target)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"sample_rate\":")
+    out.push_u64(report.sample_rate)
+    out.push_str(",\"channels\":")
+    out.push_u64(report.channels)
+    out.push_str(",\"frame_count\":")
+    out.push_u64(report.frame_count)
+    out.push_str(",\"gated_empty\":")
+    out.push_str(if report.gated_empty { "true" } else { "false" })
+    out.push_str(",\"integrated_lufs\":")
+    push_json_f64_or_null(mut out, report.integrated_lufs)
+    out.push_str(",\"momentary_max_lufs\":")
+    push_json_f64_or_null(mut out, report.momentary_max_lufs)
+    out.push_str(",\"short_term_max_lufs\":")
+    push_json_f64_or_null(mut out, report.short_term_max_lufs)
+    out.push_str(",\"lra_lu\":")
+    push_json_f64_or_null(mut out, report.lra_lu)
+    out.push_str(",\"sample_peak_dbfs\":")
+    push_json_f64_or_null(mut out, report.sample_peak_dbfs)
+    out.push_str(",\"true_peak_dbtp\":")
+    push_json_f64_or_null(mut out, report.true_peak_dbtp)
+    out.push_str(",\"plr_lu\":")
+    push_json_f64_or_null(mut out, report.plr_lu)
+    out.push_str(",\"target\":{\"name\":\"")
+    out.push_str(target.as_str())
+    out.push_str("\",\"target_lufs\":")
+    push_json_f64_or_null(mut out, comp.target_lufs)
+    out.push_str(",\"max_true_peak_dbtp\":")
+    push_json_f64_or_null(mut out, comp.max_true_peak_dbtp)
+    out.push_str(",\"delta_lu\":")
+    push_json_f64_or_null(mut out, comp.delta_lu)
+    out.push_str(",\"loudness_ok\":")
+    out.push_str(if comp.loudness_ok { "true" } else { "false" })
+    out.push_str(",\"peak_ok\":")
+    out.push_str(if comp.peak_ok { "true" } else { "false" })
+    out.push_str(",\"compliant\":")
+    out.push_str(if comp.compliant { "true" } else { "false" })
+    out.push_str("}}")
+    bytes_to_str_safe(out)
+}
+
+/// Formats `report` and its compliance against `target` as deterministic canonical JSON.
+pub fn snapshot_json(report: LoudnessReport, target: LoudnessTarget) -> str {
+    format_report_snapshot_json(report, target)
+}
+
+/// Method alias for `snapshot_json(report, target)`.
+pub fn LoudnessReport.snapshot_json(report: LoudnessReport, target: LoudnessTarget) -> str {
+    format_report_snapshot_json(report, target)
+}
