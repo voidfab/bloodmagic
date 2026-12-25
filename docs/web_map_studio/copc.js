@@ -199,13 +199,16 @@ export async function pointWindow(io,h,bounds,{
   if(chosen.length){
     const reader=decoder(h.prefix,io.signal);
     try{
+      // Plan a whole 4 MiB batch before reading. Nodes from different
+      // depths often sit next to each other in the file. many() groups
+      // them by offset and delivers them in the original sampling order.
       for(let i=0;i<chosen.length;){
         let n=0;
         const group=[];
         do{
           const e=chosen[i++];
           group.push(e);n+=e.n;
-        }while(i<chosen.length&&group.length<12&&n+chosen[i].n<=4*MiB);
+        }while(i<chosen.length&&n+chosen[i].n<=4*MiB);
         const batch=await io.many(group);
         for(let j=0;j<batch.length;j++){
           io.signal?.throwIfAborted();

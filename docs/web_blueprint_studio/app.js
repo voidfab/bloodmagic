@@ -391,12 +391,25 @@ function installAPI(){
   };
 }
 async function boot(){
-  const [response]=await Promise.all([fetch("atlas_plans.wasm?site=4"),StudioUI.loadFonts()]);
+  const query=new URLSearchParams(location.search),site=query.get("site");
+  if(site==="campus"){
+    // Warm the requested view while the editor loads. Keep large survey
+    // sources behind the explicit window route or the user's action.
+    const modules=["facility.js","facility-survey.js"];
+    if(query.get("view")==="window")modules.push("survey-window.js");
+    for(const name of modules){
+      const link=document.createElement("link");
+      link.rel="modulepreload";link.href=new URL(name,import.meta.url);
+      document.head.append(link);
+    }
+  }
+  const facility=site==="station"||site==="campus";
+  const [response,exampleSite]=await Promise.all([
+    fetch("atlas_plans.wasm?site=4"),facility?import("./station.js"):null,StudioUI.loadFonts()
+  ]);
   if(!response.ok)throw Error("Blueprint geometry unavailable. Reload the studio.");
   const {instance}=await WebAssembly.instantiate(await response.arrayBuffer(),{});
-  const site=new URLSearchParams(location.search).get("site");
-  const facility=["station","campus"].includes(site);
-  const initial=facility?(await import("./station.js")).station():example();
+  const initial=exampleSite?exampleSite.station():example();
   scene=new Drawing(geometry(instance.exports),initial);
   const ui={$,all,openFacility,set,show,press,scene,opts,plan,wire,cam,change,redraw,sync,activate,select,drawTool,switchView,warn,
     overlay,get profile(){return profile;},get slope(){return slope;},get view(){return view;},
@@ -412,7 +425,7 @@ async function boot(){
   ready=true;sync();paint();installAPI();
   if(site==="campus"){
     await openFacility();
-    if(workspace?.visible)await workspace.exampleView(new URLSearchParams(location.search));
+    if(workspace?.visible)await workspace.exampleView(query);
   }
   else if(site==="sheet")await dialogs.annex(true);
   else if(site==="3d"||site==="match")await dialogs.site(site);

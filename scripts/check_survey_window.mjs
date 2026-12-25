@@ -221,6 +221,9 @@ test("the full site loads progressively and every final source crop reopens offl
   assert.ok(Math.abs(g.zero+g.heights[10384]-2239.1628)<.001);
   assert.equal(g.photo.width,242);assert.equal(g.photo.height,195);
   assert.equal(final.stats.points.visible,g.cloud.ids.length);
+  // These 47 uncached nodes span 14 contiguous byte ranges across levels.
+  assert.ok(final.stats.points.reads<=14);
+  assert.ok(final.stats.points.bytes<=822000);
   assert.ok(preview.stats.points.level<final.stats.points.level);
   for(const k of ["terrain","imagery"]){
     const crop=await readTiff(offlineLayer(final,k));

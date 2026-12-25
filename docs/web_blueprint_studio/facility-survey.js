@@ -196,8 +196,9 @@ export class SiteSurvey{
     const request=new AbortController(),{signal}=request;
     request.kind=kind;this.working=request;this.error=null;this.refresh();
     try{
-      const wasm=await this.atlas(signal);
-      const list=files??await Promise.all(sample[kind].map(path=>load(path,signal)));
+      const [wasm,list]=await Promise.all([
+        this.atlas(signal),files??Promise.all(sample[kind].map(path=>load(path,signal)))
+      ]);
       signal.throwIfAborted();
       const reuse=!this.spec?.indexed&&spec.sample===this.spec?.sample&&spec.zero===this.zero&&spec.epoch===this.spec?.epoch&&spec.assume===this.spec?.assume;
       const grid=reuse?{...this.ground.grid}:footprint(s.bounds);

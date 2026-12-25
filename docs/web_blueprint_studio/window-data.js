@@ -37,8 +37,9 @@ export async function openLayers(inputs,options){
   check(inputs.length>=1&&inputs.length<=3,"Open up to one elevation grid, one orthophoto and one COPC file.");
   check(Number.isFinite(options.spec.zero),"Supply the site elevation at project zero.");
   const layers={};
-  for(const input of inputs){
-    const layer=await openLayer(input,options);
+  // Up to three independent indexes. Validate duplicates in input order.
+  const opened=await Promise.all(inputs.map(input=>openLayer(input,options)));
+  for(const layer of opened){
     check(!layers[layer.kind],"Choose one source per layer.");
     layers[layer.kind]=layer;
   }
@@ -92,10 +93,11 @@ export async function readWindow(layers,options){
   const params={grid,...spec,wasm,kernel,site,signal};
   grid.zero=spec.zero;grid.peak=1;grid.sample=!!spec.sample;
   const output={},stats={};
-  let available=0;
-  for(const kind of windowKinds){
+  // Each layer has an independent range cache. Overlap network waits,
+  // keeping projection calls synchronous on the shared Blood instance.
+  await Promise.all(windowKinds.map(async kind=>{
     const layer=layers[kind];
-    if(!layer)continue;
+    if(!layer)return;
     signal?.throwIfAborted();
     const {file,meta}=layer;
     const io=file.window({signal,limit:48*1024*1024});
@@ -113,20 +115,20 @@ export async function readWindow(layers,options){
         excludeNoise:spec.clean,progress:work});
       const {file:las,...counts}=info;
       stats[kind]={...io.stats(),...counts};
-      if(!las)continue;
+      if(!las)return;
       const cloud=await readCloud(wasm,las,signal);
       const exact=await registeredCloud({...params,cloud,epsg:layer.code,allowEmpty:true});
-      if(!exact.ids.length)continue;
+      if(!exact.ids.length)return;
       grid.cloud=exact;output.points=las;
       stats[kind].visible=exact.ids.length;
     }else{
       const query=imageRequest(meta,bounds,preview);
-      if(!query){stats[kind]={...io.stats(),blocks:0};continue;}
+      if(!query){stats[kind]={...io.stats(),blocks:0};return;}
       const source=await tiffWindow(io,meta,query.rect,{factor:query.factor,limit:4194304,progress:work});
       const result=registeredRaster({...params,source,texture:true,allowEmpty:true});
       const {factor,blocks,width,height}=source;
       stats[kind]={...io.stats(),factor,blocks,width,height,valid:result.valid};
-      if(!result.valid)continue;
+      if(!result.valid)return;
       output[kind]=source;
       if(kind==="terrain"){
         grid.heights=result.heights;grid.valid=result.valid;grid.vertical=source.vertical;
@@ -135,10 +137,9 @@ export async function readWindow(layers,options){
         grid.color=result.color;grid.photo=result.photo;
       }
     }
-    available++;
-  }
+  }));
   signal?.throwIfAborted();
-  return {grid,stats,output,pose,preview,available};
+  return {grid,stats,output,pose,preview,available:Object.keys(output).length};
 }
 
 export function offlineLayer(result,kind){
