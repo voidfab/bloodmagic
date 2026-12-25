@@ -726,6 +726,28 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
     path(c1, accent, 1.8);
     path(c2, accent2, 1.5);
     label("ACES · AgX · WCAG AAA", 224, 154, muted, 9);
+  } else if (id === "sci_compute") {
+    pane(6, 8, 198, 76, "STATS / LINALG");
+    const bell = [];
+    for (let i=0; i<=20; i++) {
+      const u = (i-10)/3.5;
+      bell.push([18+i*8.6, 68 - Math.exp(-0.5*u*u)*36]);
+    }
+    path(bell, accent, 1.8);
+    label("OLS · CHOL · SVD · PINV", 16, 74, muted, 9);
+    pane(6, 92, 198, 74, "BFGS / SIMPLEX LP");
+    path([[20,146],[48,136],[86,120],[132,126],[172,112]], accent2, 1.8);
+    rect(169, 109, 6, 6, ok);
+    label("ROSENBROCK · OPT (2,6)", 16, 154, muted, 9);
+    pane(212, 8, 182, 158, "LORENZ / VERLET");
+    const orb = [];
+    for (let i=0; i<=36; i++) {
+      const a = (i/36)*Math.PI*2;
+      orb.push([303 + Math.cos(a)*48, 86 + Math.sin(a)*40]);
+    }
+    path(orb, accent2, 1.6);
+    rect(299, 82, 8, 8, accent);
+    label("RK45 · KEPLER · STIFF", 224, 154, muted, 9);
   } else if (id === "cad_nurbs") {
     grid();
     const project = (u,v) => {

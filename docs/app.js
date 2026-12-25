@@ -1113,6 +1113,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 10 exports · 0.82 ms Metal",
     code: `// web_vision_doc — zero-import CV + QR + PDF + Color
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "sci_compute",
+    cmdId: 49,
+    name: "Sci Compute Studio",
+    tag: "STATS / LINALG / OPT / ODE",
+    primitive: "bm_stats_prob + bm_linalg_dense + bm_opt_solver + bm_ode_sim",
+    gpuMs: "0.89 ms",
+    wgslLines: "Stats/OLS + LU/Cholesky/SVD + BFGS/LP + Lorenz/Verlet ODE",
+    href: "./web_sci_compute/",
+    tagline: "Statistical inference & bootstrap CIs, dense LU/Cholesky/QR/Eig/SVD, BFGS/Nelder-Mead/2-phase Simplex LP & RK45/Velocity-Verlet/stiff ODEs.",
+    guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.89 ms Metal",
+    code: `// web_sci_compute — zero-import Stats + LinAlg + Opt + ODE
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

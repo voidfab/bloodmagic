@@ -100,7 +100,10 @@ const StudioAvailability = (() => {
     bm_can_bus: ["web_rf_bus", 3, "CAN-FD & DBC"],
     bm_qr_barcode: ["web_vision_doc", 1, "QR & barcodes"],
     bm_pdf_mini: ["web_vision_doc", 2, "Mini PDF"],
-    bm_color_profile: ["web_vision_doc", 3, "Color science"]
+    bm_color_profile: ["web_vision_doc", 3, "Color science"],
+    bm_linalg_dense: ["web_sci_compute", 1, "Dense linear algebra"],
+    bm_opt_solver: ["web_sci_compute", 2, "Optimization & LP"],
+    bm_ode_sim: ["web_sci_compute", 3, "ODE & symplectic"]
   };
 
   // Only describe a platform requirement when the example really needs it.

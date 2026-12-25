@@ -81,6 +81,7 @@ Open the [Playground](https://voidfab.github.io/bloodmagic/) or run `python3 -m 
 | **Compiler Graph Studio** | `docs/web_compiler_graph/` | `bm_peg_parser` + `bm_graph_algos` + `bm_cron_sched` + `bm_schema_valid` | `26.9 KB` | Packrat PEG AST w/ left-rec & fuel guards, Tarjan SCC/Dijkstra/MST/Dinic graphs, 5-/6-field cron bitmasks, JSON Schema draft-2020-12 & `window.__bloodmagic` (`0.76 ms` native Metal) |
 | **RF & Bus Studio** | `docs/web_rf_bus/` | `bm_rf_dsp` + `bm_fec_codec` + `bm_ble_gatt` + `bm_can_bus` | `29.3 KB` | Welch PSD/NCO/FIR IQ DSP, RS(255,223)/SECDED/Viterbi FEC, framing-only BLE 5.x GATT (no radio/crypto), CAN-FD/DBC/ISO-TP & `window.__bloodmagic` (`0.76 ms` native Metal) |
 | **Vision & Doc Studio** | `docs/web_vision_doc/` | `bm_image_cv` + `bm_qr_barcode` + `bm_pdf_mini` + `bm_color_profile` | `31.7 KB` | Canny/Otsu/FAST CV, ISO 18004 V1–V4 QR + EAN-13/Code-128B, %PDF-1.4 xref verifier, P3/Rec.2020 OKLCH/HDR/WCAG & `window.__bloodmagic` (`0.82 ms` native Metal) |
+| **Sci Compute Studio** | `docs/web_sci_compute/` | `bm_stats_prob` + `bm_linalg_dense` + `bm_opt_solver` + `bm_ode_sim` | `26.9 KB` | Statistical inference/OLS/bootstrap, LU/Cholesky/QR/Eig/SVD/pinv, BFGS/Nelder-Mead/2-phase Simplex LP, Lorenz/Kepler RK45/Verlet/stiff ODEs & `window.__bloodmagic` (`0.89 ms` native Metal) |
 
 ## Repository Layout
 
