@@ -78,6 +78,7 @@ Open the [Playground](https://voidfab.github.io/bloodmagic/) or run `python3 -m 
 | **Robotics SLAM Studio** | `docs/web_robotics_slam/` | `bm_pid_mpc` + `bm_astar_grid` + `bm_kinematics_6dof` + `bm_lidar_slam` | `29.0 KB` | Anti-windup PID/Kalman/MPC-lite, inflated A*/Dijkstra/Theta* LOS planner, 6-DOF DH DLS-IK manipulator, 2D ICP/LogOdds/pose-graph SLAM & `window.__bloodmagic` (`1.01 ms` native Metal) |
 | **Spatial Master Studio** | `docs/web_spatial_master/` | `bm_spatial_hrtf` + `bm_dynamics_master` + `bm_pitch_time` + `bm_granular_synth` | `23.6 KB` | Woodworth ITD/ILD HRTF & FOA ACN/SN3D, LR4 3-band dynamics & 4x true-peak limiter, phase-vocoder/WSOLA pitch-time, granular shimmer synth & `window.__bloodmagic` (`0.94 ms` native Metal) |
 | **Policy Mesh Studio** | `docs/web_policy_mesh/` | `bm_policy_eval` + `bm_token_claims` + `bm_rate_governor` + `bm_circuit_mesh` | `25.3 KB` | Explicit-deny RBAC/ABAC w/ CIDR & BMPE v1, wire-only JWS claims audit (redacted, caller supplies crypto), 4 rate limiters + Vegas AIMD, circuit-breaker mesh & `window.__bloodmagic` (`0.83 ms` native Metal) |
+| **Compiler Graph Studio** | `docs/web_compiler_graph/` | `bm_peg_parser` + `bm_graph_algos` + `bm_cron_sched` + `bm_schema_valid` | `26.9 KB` | Packrat PEG AST w/ left-rec & fuel guards, Tarjan SCC/Dijkstra/MST/Dinic graphs, 5-/6-field cron bitmasks, JSON Schema draft-2020-12 & `window.__bloodmagic` (`0.76 ms` native Metal) |
 
 ## Repository Layout
 

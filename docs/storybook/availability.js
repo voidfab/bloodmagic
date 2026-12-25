@@ -91,7 +91,10 @@ const StudioAvailability = (() => {
     bm_granular_synth: ["web_spatial_master", 3, "Granular synth"],
     bm_token_claims: ["web_policy_mesh", 1, "Token claims"],
     bm_rate_governor: ["web_policy_mesh", 2, "Rate governor"],
-    bm_circuit_mesh: ["web_policy_mesh", 3, "Circuit mesh"]
+    bm_circuit_mesh: ["web_policy_mesh", 3, "Circuit mesh"],
+    bm_graph_algos: ["web_compiler_graph", 1, "Graph algorithms"],
+    bm_cron_sched: ["web_compiler_graph", 2, "Cron scheduler"],
+    bm_schema_valid: ["web_compiler_graph", 3, "JSON Schema"]
   };
 
   // Only describe a platform requirement when the example really needs it.
