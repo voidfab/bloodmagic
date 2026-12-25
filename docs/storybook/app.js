@@ -101,7 +101,7 @@
     { slug: "web_kinetic_board", title: "Kinetic Board", pkg: "bm_splitflap", desc: "144-drum Solari split-flap, VFD and Nixie showcase." },
     { slug: "web_lidar_scan", title: "LIDAR Scan", pkg: "bm_lidar", desc: "Spatial point-cloud and depth scan showcase." },
     { slug: "web_magic_page", title: "Magic Page", pkg: "bm_magic_motion", desc: "4-page kinetic console: ARM wavefront, Swarm, Meridian Island & HALFTONE FanDial." },
-    { slug: "web_map_studio", title: "Map Atlas Studio", pkg: "bm_map_tiles", desc: "Measure terrain profiles, compare Sentinel-2 imagery and inspect LiDAR returns. Load a survey or explore Globe and Galaxy." },
+    { slug: "web_map_studio", title: "Map Atlas Studio", pkg: "bm_map_tiles", desc: "Trace terrain and Sentinel-2 imagery, check LiDAR against a DEM and transform survey points. Load local data or explore Globe and Galaxy." },
     { slug: "web_markdown_studio", title: "Markdown Studio", pkg: "bm_markdown", desc: "Streaming CommonMark/GFM rich-document engine." },
     { slug: "web_motion_comp", title: "Motion Comp Studio", pkg: "bm_compositor_nodes", desc: "Blend layers, animate type, inspect motion vectors and read the waveform and vectorscope." },
     { slug: "web_net_proto", title: "Net Proto Studio", pkg: "bm_http_codec", desc: "HTTP/1.1 & WS framing w/ smuggling guards, DNS compression DoS guards, PCAP/BPF-lite flows & 3-hop AIMD/GE net sim." },
@@ -148,6 +148,11 @@
   };
 
   const el = (id) => document.getElementById(id);
+  const studioCount = ALL_STUDIOS.length;
+  document.title = `BloodMagic Storybook — ${STORIES.length} Components & ${studioCount} Live WASM Studios`;
+  el("catalog-totals").textContent = `${STORIES.length} components  /  ${studioCount} studios`;
+  el("studio-count").textContent = `${studioCount} ↗`;
+  document.querySelector('[data-view="studios"]').textContent = `All studios (${studioCount})`;
 
   function hexToRgb(hex) {
     const clean = hex.replace("#", "");

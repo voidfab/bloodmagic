@@ -7,7 +7,7 @@ const StudioAvailability = (() => {
     bm_magic_map: ["web_magic_page", 2, "Fleet"],
     bm_magic_world: ["web_magic_page", 3, "Signal"],
     bm_pathtrace: ["web_cinema_studio", 1, "Cornell path tracer"],
-    bm_geo: ["web_map_studio", 5, "LiDAR"],
+    bm_geo: ["web_map_studio", 6, "Survey control"],
     bm_map_topo: ["web_map_studio", 0, "Terrain"],
     bm_map_galaxy: ["web_map_studio", 4, "Galaxy"],
     bm_sdf3d: ["web_fluid_sdf", 1, "CSG SDF"],

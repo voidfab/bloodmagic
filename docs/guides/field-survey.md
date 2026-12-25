@@ -2,6 +2,8 @@
 
 [Open Map Atlas](../web_map_studio/) to inspect a 12.49 km transect across Mount St. Helens in Washington. Switch between the regional elevation model and satellite image, or zoom in with a separate crater survey that combines a 1 m elevation grid, an aerial image and laser returns. The example runs from the files served with this site. Local imports are processed in the browser.
 
+Use [Survey control](./survey-control.md) to transform a point at its coordinate epoch, compare geoid heights, or [check the crater grid against laser returns](../web_map_studio/?mode=6&check=ground).
+
 ## Trace a section
 
 1. In Terrain, drag the map to pan. Scroll or pinch to zoom. Fit shows the complete raster. Click a location to pin the inspector. The coordinate readout includes latitude, longitude and the local UTM zone.
@@ -34,7 +36,7 @@ Open [LiDAR](../web_map_studio/?mode=5) and select Draw on map. Choose two locat
 
 A thin terrain trace appears when the cloud and the elevation grid both declare NAVD88 heights in metres. Pick a return to see its distance from A and signed offset from the line. The cross-section uses the projected coordinates of the cloud. Positive offsets are to the left looking from A towards B. A section through the same area on the map can differ slightly in length because it uses ground distances.
 
-Load a georeferenced image or height raster first and then open a local cloud to compare them. An overlapping WGS 84 UTM or Web Mercator cloud can be shown over the map. A standalone orthophoto supports horizontal measurements and linked LiDAR sections. A cloud with no usable projection stays in source coordinates. Only ordinary projection records within the first 288 KiB of the LAS header area are read for automatic alignment.
+Load a georeferenced image or height raster first and then open a local cloud to compare them. An overlapping WGS 84 UTM, registered NAD83(2011) UTM or Web Mercator cloud can be shown over the map. A standalone orthophoto supports horizontal measurements and linked LiDAR sections. A cloud with no usable projection stays in source coordinates. Only ordinary projection records within the first 288 KiB of the LAS header area are read for automatic alignment.
 
 ## Bring a survey
 
@@ -63,11 +65,11 @@ Bounds are inclusive, in the source grid, ordered by minimum X, minimum Y, maxim
 
 ## Coordinate and height conventions
 
-- Geographic coordinates in Blood, CSV and GeoJSON are longitude first, then latitude. The inspector and its Copy button use latitude first. The display uses [Web Mercator](https://proj.org/en/stable/operations/projections/webmerc.html). Horizontal input can be WGS 84 (EPSG:4326), Web Mercator (3857) or WGS 84 UTM (32601–32660 north, 32701–32760 south).
+- Geographic coordinates in Blood, CSV and GeoJSON are longitude first, then latitude. The inspector and its Copy button use latitude first. The display uses [Web Mercator](https://proj.org/en/stable/operations/projections/webmerc.html). Horizontal input can be WGS 84 (EPSG:4326), Web Mercator (3857), WGS 84 UTM (32601–32660 north, 32701–32760 south) or NAD83(2011) UTM (6328–6348) with an explicit epoch.
 - A raster transform uses the upper-left pixel corner. Pixel centres add half a column and half a row. World files use centre coordinates. Both basis vectors are retained for rotation and shear. See the [GDAL geotransform guide](https://gdal.org/en/stable/tutorials/geotransforms_tut.html) and the [GeoTIFF standard](https://docs.ogc.org/is/19-008r4/19-008r4.html).
 - The interactive transect follows the straight line drawn on the map. Horizontal distance integrates the local WGS 84 scale along it. Each elevation is interpolated from neighbouring valid pixels. Missing cells interrupt the line and leave ascent and descent unknown. Gain and loss sum sample differences without smoothing.
 - Elevations default to metres if units are absent. Set international feet or US survey feet explicitly when needed. A missing vertical datum stays unknown. Ellipsoidal height, orthometric height and local project height are different references. No automatic geoid correction is applied.
-- The example cloud uses NAD83(2011) / UTM 10N, EPSG:6339. Its outline and point link use the corresponding WGS 84 zone for approximate visual alignment. Original cloud coordinates are preserved. Transform source datums and check control points before combining precise field measurements.
+- The example cloud uses NAD83(2011) / UTM 10N, EPSG:6339 at epoch 2010.00. The terrain grid labels and laser picks share this registration. For a local NAD83(2011) cloud without an epoch the link is approximate. Enter the documented epoch and source geoid under Coordinates, units and remote tiles to enable [Control](../web_map_studio/?mode=6) for eligible NAVD88 picks.
 
 ## Export
 
@@ -83,7 +85,7 @@ In LiDAR the cross-section CSV contains the displayed returns in the active stri
 
 The four map libraries keep the measurement model separate from rendering.
 
-- [`bm_geo`](../api/bm_geo.html) supplies geographic, Earth-centred and [local tangent](https://proj.org/en/stable/operations/conversions/topocentric.html) coordinates, [UTM](https://proj.org/en/stable/operations/projections/tmerc.html), raster registration, directed alignments and [LAS](https://lasformat.org/) record decoding.
+- [`bm_geo`](../api/bm_geo.html) supplies geographic, Earth-centred and [local tangent](https://proj.org/en/stable/operations/conversions/topocentric.html) coordinates, frame transformations, NGS geoid models, elevation checks, [UTM](https://proj.org/en/stable/operations/projections/tmerc.html), raster registration, directed alignments and [LAS](https://lasformat.org/) record decoding.
 - [`bm_map_tiles`](../api/bm_map_tiles.html) resolves [PMTiles v3](https://github.com/protomaps/PMTiles/blob/main/spec/v3/spec.md) ranges. Open an archive prefix and file size with `ArchiveIndex.open`, then fetch the spans returned by `lookup` and `lookup_leaf`. The native reader supports raw, gzip and Zstandard blocks. Tile payloads retain their image format.
 - [`bm_map_topo`](../api/bm_map_topo.html) decodes [Terrarium](https://github.com/tilezen/joerd/blob/master/docs/formats.md) and [Terrain RGB](https://docs.mapbox.com/data/tilesets/guides/access-elevation-data/) from straight RGBA. `SurveyGrid` samples elevation, computes the Horn gradient on oriented pixels and follows a line in the raster CRS.
 - [`bm_map_galaxy`](../api/bm_map_galaxy.html) handles procedural star fields and route finding. Globe, Galaxy and the generated island remain available separately from measured terrain.
@@ -110,8 +112,8 @@ blood build field_survey.main --dev -o /tmp/field_survey
 ## Mount St. Helens data
 
 - The terrain uses the [USGS 3DEP](https://www.usgs.gov/3d-elevation-program/about-3dep-products-services) ⅓ arc-second DEM tiles n47w123 and n47w122. The elevation archive is resampled to XYZ zooms 12 and 13 and rounded to metres. The [vertical reference](https://www.usgs.gov/faqs/what-projection-horizontal-datum-vertical-datum-and-resolution-a-usgs-digital-elevation-model) is NAVD88. Place names come from [USGS geographic names](https://cartowfs.nationalmap.gov/arcgis/rest/services/geonames/FeatureServer).
-- The close-up uses the [USGS 1 m elevation model](https://data.usgs.gov/datacatalog/data/USGS%3A77ae0551-c61e-4979-aedd-d797abdcde0e) from [tile 10 x56 y512](https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/1m/Projects/WA_FEMAHQ_2018_D18/TIFF/USGS_1M_10_x56y512_WA_FEMAHQ_2018_D18.tif). The build script uses bilinear interpolation to move the horizontal grid from NAD83 / UTM 10N (EPSG:26910) to WGS 84 / UTM 10N (EPSG:32610) and preserves the NAVD88 height reference. Grid spacing alone does not establish measurement accuracy.
-- The [USDA NAIP aerial image](https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer/) comes from The National Map. The 2,000 × 2,000 JPEG and its world file use 0.6 m output pixels in EPSG:32610. This is the requested export spacing. Both grids cover eastings 561900–563100 and northings 5114900–5116100 m.
+- The close-up uses the [USGS 1 m elevation model](https://data.usgs.gov/datacatalog/data/USGS%3A77ae0551-c61e-4979-aedd-d797abdcde0e) from [tile 10 x56 y512](https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/1m/Projects/WA_FEMAHQ_2018_D18/TIFF/USGS_1M_10_x56y512_WA_FEMAHQ_2018_D18.tif). The crop preserves all 1,440,000 source elevations, native pixel centres and the [distributed NAD83 / UTM 10N grid](https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/1m/Projects/WA_FEMAHQ_2018_D18/metadata/USGS_1M_10_x56y512_WA_FEMAHQ_2018_D18.xml), EPSG:26910. For display and checks, the studio uses the [Washington project report](https://noaa-nos-coastal-lidar-pds.s3.amazonaws.com/laz/geoid18/9211/supplemental/WA_FEMA_HQ_2018_Cumulative_LiDAR_Technical_Data_Report_FINAL.pdf) to register this tile as NAD83(2011) at epoch 2010.00, with NAVD88 heights via GEOID12B. The exported DEM retains the distributed CRS. Grid spacing alone does not establish measurement accuracy.
+- The [USDA NAIP aerial image](https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer/) comes from The National Map. The 2,000 × 2,000 JPEG and its world file use 0.6 m output pixels in EPSG:32610. This is the requested export spacing. Both grids cover nominal eastings 561900–563100 and northings 5114900–5116100 m in their own reference frames.
 - Contains modified Copernicus Sentinel data 2024. [Sentinel-2A L2A, 6 September 2024, 19:21 UTC](https://earth-search.aws.element84.com/v1/collections/sentinel-2-l2a/items/S2A_10TES_20240906_0_L2A). The visible layer is a display stretch of B04, B03 and B02. The analysis archive stores B08 and B04 in reflectance steps of 0.004 and a nearest-neighbour scene classification. NDVI is an approximate visualization.
 - The one-kilometre crater extract comes from [USGS tile 10TES6215](https://rockyweb.usgs.gov/vdelivery/Datasets/Staged/Elevation/LPC/Projects/WA_FEMAHQ_2018_D18/WA_FEMAHQ_B2A_2018/LAZ/USGS_LPC_WA_FEMAHQ_2018_D18_10TES6215.laz). The project identifier is `WA_FEMAHQ_2018_D18`. The extract retains 111,554 original returns, selecting the nearest valid return to each 3 m cell centre after excluding withheld and noise records. It preserves the LAS coordinate scales and source classes.
 

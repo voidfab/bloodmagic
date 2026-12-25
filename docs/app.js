@@ -576,15 +576,15 @@ magic_set_look(2);          // LIT | BONE | HALFTONE | CRT | ASCII`
     cmdId: 14,
     name: "Map Atlas Studio",
     primitive: "bm_geo + bm_map_tiles + bm_map_topo + bm_map_galaxy",
-    wasmSize: "51.5 KB",
-    wasmBytes: "52,740 B",
+    wasmSize: "58.2 KB",
+    wasmBytes: "59,599 B",
     preview: "./web_map_studio/data/terrain.jpg",
-    summary: "Terrain · Imagery · LiDAR",
+    summary: "Terrain · Imagery · LiDAR · Control",
     metrics: [["Renderer", "Blood + Canvas"], ["Tiles", "PMTiles v3"]],
     wgslLines: "Mount St. Helens · USGS 3DEP",
     href: "./web_map_studio/",
-    tagline: "Measure a transect, compare satellite imagery and pick LiDAR returns. Open GeoTIFF, PMTiles, LAS or LAZ files. Explore Globe and Galaxy.",
-    guarantees: "0 WASM imports · 71 exports · local file support",
+    tagline: "Trace terrain profiles, compare imagery, pick laser returns and check survey control. Load GeoTIFF, PMTiles, LAS or LAZ files. Explore Globe and Galaxy.",
+    guarantees: "0 WASM imports · 74 exports · local file support",
     code: `// Locate the crater probe within a 256 px elevation tile
 let tile = bm_map_tiles.TileCoord.new(13u8, 1315u32, 2908u32)?
 let raster = tile.raster(1u32, 1u32, 256u32)`
@@ -1383,6 +1383,7 @@ function studioPlaceholder(sc) {
 
 function buildShowcaseCards() {
   const grid = document.getElementById("showcase-grid");
+  document.getElementById("showcase-count").textContent = SHOWCASES.length;
   grid.innerHTML = SHOWCASES.map((sc) => {
     const cmd = COMMANDS[sc.cmdId];
     const metrics = sc.metrics ?? [["GPU Pass", sc.gpuMs], ["Heap Allocs", "0 / frame"]];

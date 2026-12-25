@@ -9,6 +9,7 @@ const guides = new Map(Array.from(main.querySelectorAll('a[href$=".md"]'), link 
   link.href = "?read=" + name;
   return [name, source];
 }));
+document.getElementById("guide-count").textContent = guides.size;
 const query = new URLSearchParams(location.search);
 const selected = query.get("read");
 const canvas = document.querySelector(".guide-hero canvas");

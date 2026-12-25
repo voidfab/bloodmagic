@@ -48,6 +48,7 @@ async function checkGuides(page) {
   await page.goto(new URL("guides/", base).href);
   await page.waitForSelector('main a[href*="?read="]');
   const guides = await page.locator('main a[href*="?read="]').evaluateAll(links => links.map(a => a.href));
+  assert.equal(Number(await page.textContent("#guide-count")), new Set(guides).size);
   for (const url of new Set(guides)) {
     await page.goto(url);
     await page.waitForSelector(".guide-content h1");
@@ -58,6 +59,12 @@ async function checkGuides(page) {
         const links = page.locator(`.guide-content a[href$="/api/${pkg}.html"]`);
         assert.deepEqual(await links.allTextContents(), [pkg], "Package name changed in the guide");
       }
+    }
+    if (url.includes("read=survey-control")) {
+      await page.waitForSelector("#independent-checks");
+      const control = page.locator('.guide-content a[href*="web_map_studio"]').first();
+      assert.equal(new URL(await control.evaluate(a => a.href)).searchParams.get("mode"), "6");
+      assert.equal(await page.locator('.guide-content a[href$="/api/bm_geo.html"]').count(), 1);
     }
     if (url.includes("read=industrial-components")) {
       await page.waitForSelector("#try-it-locally");
@@ -96,6 +103,7 @@ async function main() {
     await page.goto(base.href);
     await page.waitForSelector(".showcase-card");
     const cards = await page.locator(".showcase-card").count();
+    assert.equal(Number(await page.textContent("#showcase-count")), cards);
     await page.goto(new URL("api/", base).href);
     await page.fill("#q", "bm_nodegraph create_styled");
     await page.locator(".symbol-link").filter({ hasText: "bm_nodegraph" }).first().click();
@@ -104,6 +112,10 @@ async function main() {
     await checkGuides(page);
     const { studios, shared, count } = await checkCatalog(page);
     assert.equal(studios.length, cards, "Playground and Storybook studio counts differ");
+    assert.equal(Number(await page.textContent("#story-count")), count);
+    assert.equal(parseInt(await page.textContent("#studio-count"), 10), cards);
+    assert.equal(await page.textContent('[data-view="studios"]'), `All studios (${cards})`);
+    assert.equal((await page.textContent("#catalog-totals")).replace(/\s+/g, " "), `${count} components / ${cards} studios`);
     // Probe any early driver before releasing the WASM request. A snapshot
     // may report that it is still loading, but must not read uninitialized memory.
     await page.route("**/*.wasm", async route => {
@@ -127,7 +139,7 @@ async function main() {
           await page.waitForFunction(index => {
             const tabs = document.querySelectorAll('.tabs [role="tab"], .mode-btn, .page-btn');
             // IDs are stable across layouts. Map Atlas places its newer
-            // LiDAR tab before Globe and Galaxy in the visual order.
+            // LiDAR and Control tabs before Globe and Galaxy.
             const tab = [...tabs].find(t => t.dataset.mode === String(index)) || tabs[index];
             if (tab) return tab.matches('[aria-selected="true"], .active');
             return index === 1 && document.querySelector("#btn-pt-stage")?.classList.contains("active");
