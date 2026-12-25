@@ -1245,6 +1245,20 @@ set_mode(1); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.78 ms Metal",
     code: `// web_audio_master — zero-import LUFS + Restore + FDN Reverb + BWF/LPC
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "quant_ledger",
+    cmdId: 58,
+    name: "Quant Ledger Studio",
+    tag: "LEDGER / LOB / BSM-VaR / FIX 4.4",
+    primitive: "bm_ledger_double + bm_orderbook_lob + bm_quant_risk + bm_fix_wire",
+    gpuMs: "0.77 ms",
+    wgslLines: "Int128 SHA-256 Ledger + FIFO L2 Order Book + BSM/IV/VaR + Redacted FIX 4.4",
+    href: "./web_quant_ledger/",
+    tagline: "Quant finance & double-entry accounting: exact Int128 SHA-256 hash-chained ledger with FX residual sweep, FIFO L2 matching engine, BSM Greeks + IV + VaR/CVaR/MaxDD & redacted FIX 4.4 framing (framing-only).",
+    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.77 ms Metal",
+    code: `// web_quant_ledger — zero-import Ledger + LOB + BSM/VaR + FIX 4.4 (framing-only)
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

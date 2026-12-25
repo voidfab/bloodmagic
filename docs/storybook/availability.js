@@ -125,7 +125,10 @@ const StudioAvailability = (() => {
     bm_gcode_cnc: ["web_industrial_bus", 3, "CNC G-code planner"],
     bm_audio_denoise: ["web_audio_master", 1, "Voice restoration DSP"],
     bm_audio_reverb: ["web_audio_master", 2, "8x8 Hadamard FDN reverb"],
-    bm_audio_codec_pcm: ["web_audio_master", 3, "BWF & lossless codecs"]
+    bm_audio_codec_pcm: ["web_audio_master", 3, "BWF & lossless codecs"],
+    bm_orderbook_lob: ["web_quant_ledger", 1, "L2 order book & matching"],
+    bm_quant_risk: ["web_quant_ledger", 2, "BSM Greeks & VaR/MaxDD"],
+    bm_fix_wire: ["web_quant_ledger", 3, "FIX 4.4 framing (redacted)"]
   };
 
   // Only describe a platform requirement when the example really needs it.
