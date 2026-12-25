@@ -964,6 +964,69 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
     return "Code preview   /   Blood snippet";
   }
 
+  function strataSample(stage, {tok}, open) {
+    const parameters = [["Orbit", -65, 65, -34, "°"], ["Elevation", 12, 76, 31, "°"], ["Section", 0, 640, 190, "m"]];
+    stage.innerHTML = `
+      <div class="instrument">
+        <div class="signal-head">
+          <div><div class="channel">01 &nbsp; / &nbsp; RELIEF</div><h2>Blackpine</h2></div>
+          <button class="ghost-btn" data-live>Live studio</button>
+        </div>
+        <div class="signal-plot"><canvas role="img" aria-label="Blackpine relief drawing"></canvas></div>
+        <div class="measurements"><span>640 m &nbsp; / &nbsp; 129 × 129</span><span class="meter">Preparing…</span></div>
+        <div class="parameter-bank">
+          ${parameters.map(([label,min,max,value,unit],i) => `
+            <label class="parameter">${label}
+              <span class="reading"><output for="terrain-${i}">${value}</output> ${unit}</span>
+              <input type="range" id="terrain-${i}" aria-label="${label}" min="${min}" max="${max}" step="${i===2?5:1}" value="${value}">
+            </label>`).join("")}
+          <div class="transport"><button class="ghost-btn" data-reset>Reset</button></div>
+        </div>
+      </div>`;
+    const canvas = stage.querySelector("canvas"), ctx = canvas.getContext("2d");
+    const meter = stage.querySelector(".meter");
+    const inputs = [...stage.querySelectorAll("input")];
+    const outputs = stage.querySelectorAll("output");
+    let draw, kernel, field, disposed = false;
+    function paint() {
+      const [yaw, pitch, south] = inputs.map((input, i) => {
+        outputs[i].value = input.value;
+        input.style.setProperty("--portion", 100 * (input.valueAsNumber - input.min)/(input.max-input.min) + "%");
+        return input.valueAsNumber;
+      });
+      const w = canvas.clientWidth, h = canvas.clientHeight;
+      if (!kernel || !w || !h) return;
+      const dpr = Math.min(devicePixelRatio || 1, 3);
+      canvas.width = Math.round(w*dpr);
+      canvas.height = Math.round(h*dpr);
+      const scale = dpr * Math.min(w/386, h/176);
+      ctx.setTransform(scale,0,0,scale,canvas.width/2-200*scale,canvas.height/2-87*scale);
+      draw(ctx, tok, kernel.camera(yaw*Math.PI/180, pitch*Math.PI/180), field, south/640);
+      const row = south/5;
+      const high = Math.max(...field.subarray(129*row, 129*(row+1)));
+      meter.textContent = "Section high  " + (high*640).toFixed(1) + " m";
+      canvas.setAttribute("aria-label", "Blackpine relief at " + south + " metres south. " + meter.textContent);
+    }
+    const observer = new ResizeObserver(paint);
+    observer.observe(canvas);
+    inputs.forEach(input => input.oninput = paint);
+    stage.querySelector("[data-live]").onclick = open;
+    stage.querySelector("[data-reset]").onclick = () => {
+      inputs.forEach((input, i) => input.value = parameters[i][3]);
+      paint();
+    };
+    cleanup = () => { disposed = true; observer.disconnect(); kernel?.dispose(); };
+    Promise.all([import("../previews.js"), import("../web_strata_studio/kernel.js").then(m => m.strata())])
+      .then(([mod, instance]) => {
+        if (disposed) return instance.dispose();
+        draw = mod.reliefDrawing;
+        kernel = instance;
+        field = kernel.ridge(431,129);
+        paint();
+      }).catch(() => { meter.textContent = "Drawing unavailable"; });
+    return "Relief drawing   /   Blood WASM";
+  }
+
   function unmount() {
     if (cleanup) cleanup();
     cleanup = undefined;
@@ -971,6 +1034,7 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
 
   function renderer(story) {
     switch (story.name) {
+      case "bm_strata": return strataSample;
       case "bm_font": case "bm_text_gpu": case "bm_text_shaper": return typography;
       case "bm_wm": case "bm_glass": case "bm_multiwindow": return workspace;
       case "bm_ui_draw": case "bm_anim": return responsePanel;
@@ -1001,6 +1065,7 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
     unmount();
     const draw = renderer(story);
     switch (draw) {
+      case strataSample: return draw(stage, res, open);
       case typography: return draw(stage, onChange);
       case workspace: case responsePanel: return draw(stage, res, onChange);
       case iconLibrary: return draw(stage, copyText, onChange);

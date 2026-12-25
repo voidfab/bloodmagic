@@ -253,6 +253,14 @@ export class Facility{
     this.setStation(s.station);
     $("undo").disabled=!scene.past.length;$("redo").disabled=!scene.future.length;
     set("title",doc.title);
+    const flow=$("flow");
+    flow.hidden=!this.ui.stationTags||!doc.site?.sample;
+    if(!flow.hidden){
+      const path=new URL("../web_strata_studio/?mode=2&view=flow",location.href);
+      if(this.ui.stationTags.has(s.active))path.searchParams.set("tag",s.active);
+      flow.href=path.href;
+      flow.title="Inspect the example placements in Strata Studio";
+    }
     set("mode",doc.site?.sample?"Example site":doc.site?"Registered site":"Local grid");
     set("scene",code(doc.active)+"   /   "+scene.floor.name);
     set("mini-title",s.view==="plan"?"Wireframe":"Plan");

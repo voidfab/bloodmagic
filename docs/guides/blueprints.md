@@ -4,6 +4,8 @@
 
 ## Explore Cascade 17
 
+[Trace a placement in Strata](../web_strata_studio/?mode=2&view=flow&tag=CAM-202) to see how the six levels divide the equipment inventory. Pick a strand and choose **Blueprint** to open the matching tag here.
+
 [Open the 3D site](../web_blueprint_studio/?site=campus) · [Walkthrough](../web_blueprint_studio/?site=campus&view=walk) · [Eye level](../web_blueprint_studio/?site=campus&view=eye) · [Entrance](../web_blueprint_studio/?site=campus&view=eye&stop=3) · [Section](../web_blueprint_studio/?site=campus&view=section) · [Survey window](../web_blueprint_studio/?site=campus&view=window) · [Drawing set](../web_blueprint_studio/?site=campus&view=drawings) · [Edit the sheets](../web_blueprint_studio/?site=station&mode=1)
 
 Cascade 17 is a fictional field station on real survey data near Mount St. Helens. Its six editable levels run from a service gallery to a telemetry mast. There are 256 placements, including doors and 13 mounted cameras. The building, equipment, utility routes and boundary are examples. The point cloud describes the existing terrain. It contains no returns from this building. No device is connected to a live system.

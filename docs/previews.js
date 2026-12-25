@@ -1,3 +1,54 @@
+// The playground uses a small schematic. Storybook supplies Blackpine
+// samples and an orthographic frame from the Blood module on demand.
+let sketch;
+function reliefSketch() {
+  if (sketch) return sketch;
+  const n = 81;
+  const z = new Float32Array(n*n);
+  for (let j=0; j<n; ++j) for (let i=0; i<n; ++i) {
+    const u=i/(n-1), v=j/(n-1);
+    const hill=(x,y,w)=>Math.exp(-((u-x)**2+(v-y)**2)*w);
+    const crest=.2*hill(.23,.27,16)+.16*hill(.75,.55,24)+.1*hill(.25,.78,40);
+    const bank=Math.min(1,Math.abs(u-.5-.09*Math.sin(v*7))*7);
+    z[j*n+i]=bank*crest*(1+.1*Math.cos(36*u+4*Math.sin(10*v))+.035*Math.sin(69*v-104*u));
+  }
+  return sketch=z;
+}
+
+export function reliefDrawing(ctx, colors, camera, z, section) {
+  const {bg, text, accent, muted} = colors;
+  const n = Math.sqrt(z.length), d = n-1;
+  const [rx, ry, , dx, dy, dz] = camera;
+  const w = 334 / (Math.abs(rx)+Math.abs(ry));
+  const h = 161 / (Math.abs(dx)+Math.abs(dy)-.25*dz);
+  const step = d/40;
+  function line(row, selected) {
+    const y = row/d-.5;
+    const left = 200+w*(ry*y-rx*.5), right = left+w*rx;
+    const base = 87+h*(dy*y+dx*.5-.125*dz);
+    ctx.beginPath();
+    for (let i=0; i<n; i++) {
+      ctx.lineTo(left+w*rx*i/d, base+h*(dx*(i/d-1)+dz*z[row*n+i]));
+    }
+    ctx.lineTo(right,base);
+    ctx.lineTo(left,base-h*dx);
+    ctx.closePath();
+    ctx.fillStyle=bg;
+    ctx.fill();
+    ctx.strokeStyle=selected?accent:row%4?muted:text;
+    ctx.globalAlpha=selected?1:.75;
+    ctx.lineWidth=selected?1.8:.72;
+    ctx.stroke();
+    ctx.globalAlpha=1;
+  }
+  ctx.save();
+  ctx.lineJoin="round";
+  const cut = Math.round(section*d);
+  for (let j=0; j<=40; j++) line(Math.round(step*j),false);
+  line(cut,true);
+  ctx.restore();
+}
+
 // Lightweight gallery diagrams. These use the active playground theme.
 // Real modules are loaded on demand in each card's iframe.
 export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
@@ -261,6 +312,10 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
   } else if (id === "map_studio" || id === "fluid_sdf") {
     grid();
     contour(id === "map_studio" ? ok : accent2, id === "fluid_sdf");
+  } else if (id === "strata_studio") {
+    const yaw = -.57+.15*Math.sin(.42*t);
+    const a = Math.cos(yaw), b = Math.sin(yaw);
+    reliefDrawing(ctx, c, [a,-b,0,b*.41,a*.41,-.912], reliefSketch(), .49+.31*Math.sin(.65*t));
   } else if (id === "blueprint_studio") {
     grid();
     // Cascade 17 ground plan and orbit. Keep card previews independent of the model bundle.

@@ -412,7 +412,9 @@ async function boot(){
   const {instance}=await WebAssembly.instantiate(await response.arrayBuffer(),{});
   const initial=exampleSite?exampleSite.station():example();
   scene=new Drawing(geometry(instance.exports),initial);
-  const ui={$,all,openFacility,set,show,press,scene,opts,plan,wire,cam,change,redraw,sync,activate,select,drawTool,switchView,warn,
+  // Limit cross-studio links to public placements in the bundled project.
+  const stationTags=facility?new Set(scene.parts.flatMap(p=>p.devices.map(d=>d.item.tag))):null;
+  const ui={$,all,openFacility,stationTags,set,show,press,scene,opts,plan,wire,cam,change,redraw,sync,activate,select,drawTool,switchView,warn,
     overlay,get profile(){return profile;},get slope(){return slope;},get view(){return view;},
     scale:(a,b)=>dialogs.scale(a,b),interrupt,rotate:()=>{angle="orbit";$("angle").value=angle;}};
   editor=new Editor(ui);dialogs=new Dialogs(ui);

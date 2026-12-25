@@ -1470,10 +1470,29 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 37 exports · 0.85 ms Metal",
     code: `// web_compiler_ssa — zero-import CFG/SSA + 4-Pass Opt + RegAlloc + TCO Bytecode VM
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "strata_studio",
+    cmdId: 74,
+    name: "Strata Studio",
+    primitive: "bm_strata + bm_plot",
+    wasmSize: "91.6 KB",
+    wasmBytes: "93,787 B",
+    summary: "Spatial plates · Terrain · Flow",
+    metrics: [["Plates", "5"], ["Export", "PNG + SVG"]],
+    wgslLines: "Relief · Sections · Halftone",
+    href: "./web_strata_studio/",
+    tagline: "Orbit a forest of points, cut a section through a city or follow a device through six floors. Open a local GeoTIFF and print a section.",
+    guarantees: "0 WASM imports · WebGL 2 + Canvas",
+    code: `let camera = bm_strata.orbit(-0.58f32, 0.665f32)
+let point = bm_strata.Point {
+    x: 0.2f32, y: 0.1f32, z: 0.3f32
+}
+let screen = camera.project(point)`
   }
 ];
-// Pin the reference graph and optics alongside the chart controls.
-const priority = ["nodegraph_studio", "optics_glass", "timeline_studio"];
+// Keep a selection of interactive instruments near the front.
+const priority = ["nodegraph_studio", "strata_studio", "optics_glass", "timeline_studio"];
 const rank = sc => priority.includes(sc.id) ? priority.indexOf(sc.id) : priority.length;
 SHOWCASES.sort((a, b) => rank(a) - rank(b));
 

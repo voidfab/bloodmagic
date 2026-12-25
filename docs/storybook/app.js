@@ -102,6 +102,7 @@
     { slug: "web_kinetic_board", title: "Kinetic Board", pkg: "bm_splitflap", desc: "144-drum Solari split-flap, VFD and Nixie showcase." },
     { slug: "web_lidar_scan", title: "LIDAR Scan", pkg: "bm_lidar", desc: "Spatial point-cloud and depth scan showcase." },
     { slug: "web_magic_page", title: "Magic Page", pkg: "bm_magic_motion", desc: "4-page kinetic console: ARM wavefront, Swarm, Meridian Island & HALFTONE FanDial." },
+    { slug: "web_strata_studio", title: "Strata Studio", pkg: "bm_strata", desc: "Inspect terrain, towers, station devices and globe routes. Draw an elevation section and export a vector print." },
     { slug: "web_blueprint_studio", title: "Blueprint Studio", pkg: "bm_map_plans", desc: "Explore a six-level wireframe over surveyed terrain. Inspect smart devices and doors, trace plans and export a drawing set." },
     { slug: "web_map_studio", title: "Map Atlas Studio", pkg: "bm_map_tiles", desc: "Trace walking routes, measure boundaries and inspect offline vector tiles. Explore Earth, stars, field imagery, survey control and LiDAR." },
     { slug: "web_audio_master", title: "Audio Master Studio", pkg: "bm_audio_lufs", desc: "ITU-R BS.1770-4 / EBU R128 loudness & 4x true-peak normalizer, STFT Wiener denoiser + de-esser + de-clicker, 8x8 Hadamard FDN reverb & BWF/RF64/Fixed-LPC lossless codecs." },

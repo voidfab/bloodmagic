@@ -105,7 +105,7 @@ export function createFacility(){
       <div id="fac-survey" hidden></div>
     </div>
   </div>
-  <div class="fac-foot"><span id="fac-position"></span><span id="fac-credit"></span><a href="../guides/?read=blueprints" target="_blank" rel="noopener">Guide ↗</a></div>
+  <div class="fac-foot"><span id="fac-position"></span><span id="fac-credit"></span><a id="fac-flow" href="../web_strata_studio/?mode=2&amp;view=flow" hidden target="_blank" rel="noopener">Station flow ↗</a><a href="../guides/?read=blueprints" target="_blank" rel="noopener">Guide ↗</a></div>
   <dialog id="fac-dialog" aria-labelledby="fac-dialog-title"><div class="heading"><h2 id="fac-dialog-title"></h2>
     <button id="fac-dismiss" aria-label="Close" data-icon="close"></button></div><div id="fac-body"></div>
     <p class="error" id="fac-error" role="alert" hidden></p></dialog>`;
