@@ -134,7 +134,10 @@ const StudioAvailability = (() => {
     bm_wal_frames: ["web_storage_engine", 3, "WAL CRC32C & 4KB Page Cache"],
     bm_rf_demod: ["web_sigint_sdr", 1, "BPSK/QPSK/16-QAM + Costas"],
     bm_adsb_ais: ["web_sigint_sdr", 2, "ADS-B Mode-S & AIS (redacted)"],
-    bm_rf_channel: ["web_sigint_sdr", 3, "Fresnel & RF Link Budget"]
+    bm_rf_channel: ["web_sigint_sdr", 3, "Fresnel & RF Link Budget"],
+    bm_lqr_dare: ["web_flight_control", 1, "DARE LQR / LQG optimal control"],
+    bm_mavlink_wire: ["web_flight_control", 2, "MAVLink v2 framing (redacted)"],
+    bm_motion_traj: ["web_flight_control", 3, "Dubins & 7-seg S-curve traj"]
   };
 
   // Only describe a platform requirement when the example really needs it.
