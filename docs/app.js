@@ -1456,6 +1456,20 @@ set_mode(0); set_quant_scheme(2); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 26 exports · 1.15 ms Metal",
     code: `// web_cad_geom — zero-import Half-Edge + Delaunay/CVT + 3D CSG/BVH + NURBS CAD
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "compiler_ssa",
+    cmdId: 73,
+    name: "Compiler + SSA Studio",
+    tag: "CFG-DOM-SSA / SCCP-GVN-LICM / REGALLOC-DAG / ZERO-ALLOC-VM",
+    primitive: "bm_cfg_ssa + bm_ssa_opt + bm_regalloc_ls + bm_bytecode_jit",
+    gpuMs: "0.85 ms",
+    wgslLines: "CHK Dominators & Cytron SSA + 4-Pass Opt + LinearScan/Chaitin-Briggs + 4.5 KiB TCO VM",
+    href: "./web_compiler_ssa/",
+    tagline: "300+ Primitives Milestone (301/83): Full pure-Blood compiler & VM workbench — CHK dominators & Cytron-Ferrante SSA, SCCP/GVN/ADCE/LICM passes w/ 100% equivalence proof, Linear Scan vs Chaitin-Briggs regalloc + 2.0x DAG scheduler, and 4.5 KiB fixed-slab metered VM w/ O(1) 10k-deep TailCall (0 allocs / 199k ops).",
+    guarantees: "caps: [] · 0 WASM imports · 37 exports · 0.85 ms Metal",
+    code: `// web_compiler_ssa — zero-import CFG/SSA + 4-Pass Opt + RegAlloc + TCO Bytecode VM
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.

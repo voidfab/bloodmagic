@@ -170,7 +170,10 @@ const StudioAvailability = (() => {
     bm_lora_adapt: ["web_edge_ml", 3, "LoRA Bank, Temperature Calibration & PR Floors"],
     bm_delaunay_voronoi: ["web_cad_geom", 1, "Exact Delaunay/CDT, Clipped Voronoi & Lloyd CVT"],
     bm_csg_bsp: ["web_cad_geom", 2, "3D BSP CSG Booleans & SAH BVH Raycasting"],
-    bm_nurbs_cad: ["web_cad_geom", 3, "Rational NURBS Curves, Boehm Knots & Surfaces"]
+    bm_nurbs_cad: ["web_cad_geom", 3, "Rational NURBS Curves, Boehm Knots & Surfaces"],
+    bm_ssa_opt: ["web_compiler_ssa", 1, "SCCP, GVN/CSE, ADCE & LICM Optimization Passes"],
+    bm_regalloc_ls: ["web_compiler_ssa", 2, "Linear Scan vs Chaitin-Briggs & DAG Scheduler"],
+    bm_bytecode_jit: ["web_compiler_ssa", 3, "4.5 KiB Fixed-Slab Metered TCO Bytecode VM"]
   };
 
   // Only describe a platform requirement when the example really needs it.
