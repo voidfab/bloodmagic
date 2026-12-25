@@ -4,6 +4,9 @@ import {test} from "node:test";
 import {readFileSync} from "node:fs";
 import {geometry,local,sheet,rect,level,project,area,limit,closest} from "../docs/web_blueprint_studio/geometry.js";
 import {Drawing} from "../docs/web_blueprint_studio/drawing.js";
+import {mapPath,siteFeature,siteWire} from "../docs/web_blueprint_studio/site-data.js";
+import {importPlan} from "../docs/web_map_studio/planning.js";
+import {siteControl} from "../docs/web_blueprint_studio/geometry.js";
 import {example} from "../docs/web_blueprint_studio/example.js";
 import {pack,unpack} from "../docs/web_blueprint_studio/project.js";
 import {dxfModel,objModel,visible,planSVG,wireSVG} from "../docs/web_blueprint_studio/linework.js";
@@ -27,6 +30,8 @@ test("The standalone kernel rejects oversized reads and invalid registrations",(
   assert.equal(wasm.plans_lift(1,0,0,3,4,1,0,4),0);
   assert.equal(wasm.plans_lift(1,0,0,1,0,1,0,-1),0);
   assert.equal(wasm.plans_project(32769,0,0),0);
+  assert.equal(wasm.plans_site(32769,0,0,0,0,0,0),0);
+  assert.equal(wasm.plans_site(1,0,0,0,0,0,361),0);
   assert.equal(wasm.plans_project(1,Infinity,0),0);
   assert.throws(()=>kernel.align([1,1],[1,1]));
   for(const m of [0,-1,NaN,Infinity])assert.throws(()=>kernel.scale([0,0],[3,4],m));
@@ -213,4 +218,80 @@ test("Image header checks distinguish PNG, JPEG and WebP from unrelated content"
   assert.deepEqual(imageSize(webp),["webp",1025,100]);
   webp[20]=2;assert.throws(()=>imageSize(webp),/still/);
   assert.throws(()=>imageSize(file("samples/pump-annex.pdf")));
+});
+
+const tie={x:12,y:20,lon:-122.3377,lat:47.6086,bearing:35,height:27.5,sample:false};
+
+test("Site batches and an oblique grid agree with a PROJ topocentric reference",()=>{
+  const points=new Float64Array(32770*3);
+  for(let i=0;i<points.length;i+=3)points.set([24,54,6.2],i);
+  const result=kernel.locate(points,tie);
+  for(const i of [0,32767*3,32768*3,32769*3]){
+    near(result[i],-122.33730989319707,1e-10);
+    near(result[i+1],47.60878859108888,1e-10);
+    near(result[i+2],33.70010182727128,1e-6);
+  }
+  assert.throws(()=>kernel.locate(points.subarray(0,4),tie));
+  assert.throws(()=>kernel.locate(new Float64Array([NaN,1,1]),tie));
+  assert.equal(siteControl({...tie,bearing:360}).bearing,0);
+});
+
+test("Site controls survive project restore and undo without modifying sheet registration",()=>{
+  const s=drawing(),old=s.doc,parts=s.parts.slice();
+  assert.equal(unpack(pack(old)).site,undefined);
+  s.commit({...s.doc,site:tie});
+  assert.deepEqual(unpack(pack(s.doc)).site,tie);
+  assert.equal(s.parts[1],parts[1]);
+  s.travel();assert.equal(s.doc,old);
+  s.travel(true);assert.deepEqual(s.doc.site,tie);
+  for(const patch of [{lon:181},{lat:86},{x:"45"},{height:"0"},{bearing:-1},{height:120000}])
+    assert.throws(()=>unpack(pack({...old,site:{...tie,...patch}})));
+});
+
+test("Map Atlas accepts the active boundary, individual post and selected open span",()=>{
+  const s=drawing();s.focus(0);
+  const p=mapPath(s,-1);
+  const file=siteFeature(s,{...tie,height:null},p);
+  assert.equal(file.properties.plan_area_m2,960);
+  assert.equal(file.geometry.type,"Polygon");
+  const ring=file.geometry.coordinates[0];
+  assert.deepEqual(ring[0],ring.at(-1));
+  assert.equal(ring[0].length,2);
+  const [shape]=importPlan(file);
+  assert.equal(shape.kind,"area");assert.equal(shape.points.length,4);
+  const reverse=siteFeature(s,{...tie,height:null},{...p,points:p.points.slice().reverse()});
+  assert.ok(reverse.geometry.coordinates[0].every((a,i)=>ring.some(b=>b[0]===a[0]&&b[1]===a[1])));
+  const pick=points=>siteFeature(s,tie,{role:"frame",points});
+  assert.equal(importPlan(pick([[12,20]]))[0].kind,"pin");
+  assert.equal(importPlan(pick([[12,20],[12,23]]))[0].kind,"line");
+  assert.throws(()=>pick([[0,0],[10,5],[0,5],[10,0],[0,0]]),/cross/);
+  s.update({calibrated:false});
+  assert.throws(()=>siteFeature(s,tie,p),/Calibrate/);
+});
+
+test("3D GeoJSON uses the supplied ellipsoid datum and actual level heights",()=>{
+  const s=drawing(),rows=visible(s);
+  assert.throws(()=>siteWire(kernel,{...tie,height:null},rows),/ellipsoid/);
+  const wire=siteWire(kernel,tie,rows);
+  assert.equal(wire.features.length,4);
+  const lines=wire.features.flatMap(f=>f.geometry.coordinates);
+  assert.equal(lines.length,1009);
+  let n=0;
+  for(const {g} of rows)for(let i=0;i<g.xyz.length;i+=6){
+    const [a,b]=lines[n++];
+    near(a[2]-tie.height,g.xyz[i+2],.00025);
+    near(b[2]-tie.height,g.xyz[i+5],.00025);
+  }
+  const single=siteWire(kernel,{...tie,height:0},visible(s,true));
+  assert.equal(single.features.length,1);
+  assert.equal(single.features[0].properties.elevation_m,5.6);
+});
+
+test("A 3D span crossing the date line is split into short segments with a shared height",()=>{
+  const s=drawing(),row=visible(s)[0];
+  row.g={xyz:new Float64Array([-4,0,0,4,0,8])};
+  const mark={...tie,x:0,y:0,lon:180,lat:0,bearing:0,height:0};
+  const lines=siteWire(kernel,mark,[row]).features[0].geometry.coordinates;
+  assert.equal(lines.length,2);assert.equal(lines[0][1][0],180);assert.equal(lines[1][0][0],-180);
+  near(lines[0][1][2],4,.00001);near(lines[0][1][2],lines[1][0][2]);
 });

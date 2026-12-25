@@ -1,6 +1,6 @@
 // Versioned projects have no file handles or remote URLs. A copied level
 // refers to the same underlay. Validate all records before replacing a drawing.
-import {capacity,roles,units,limit,level,project} from "./geometry.js";
+import {capacity,roles,units,limit,level,project,siteControl} from "./geometry.js";
 import {check} from "./vector.js";
 export const maxDocument=128*1024*1024;
 const signature="bloodmagic-blueprint";
@@ -75,6 +75,7 @@ export function unpack(text){
   const doc=project(string(data.title,80));
   valid(Object.hasOwn(units,data.units));
   doc.units=data.units;
+  if(data.site!=null)doc.site=siteControl(data.site);
   const refs=list(data.references,limit.levels).map(value=>{
     valid(typeof value==="string"&&/^data:image\/(jpeg|png|webp);base64,/.test(value));
     return {data:value};

@@ -174,6 +174,8 @@ function sync(){
   $("add").disabled=$("copy").disabled=doc.levels.length>=limit.levels;
   $("remove").disabled=doc.levels.length===1;
   $("under").disabled=doc.active===0;
+  set("projectSpace",doc.site?(doc.site.sample?"Example site":"WGS 84 site"):"Local project");
+  $("site").classList.toggle("located",!!doc.site);
   set("sheetCode",codeName);
   set("planSource",floor.source);
   $("planSource").title=floor.source;
@@ -321,6 +323,7 @@ function configure(){
   $("registration").onclick=()=>drawTool("scale");
   $("open").onclick=()=>dialogs.open();
   $("export").onclick=()=>dialogs.exports();
+  $("site").onclick=()=>dialogs.site();
   $("layers").onclick=()=>dialogs.layers();
   $("help").onclick=()=>dialogs.help();
   document.addEventListener("keydown",e=>{
@@ -332,6 +335,7 @@ function configure(){
     else if(key==="escape")drawTool("select");
     else if(key==="home")$("fit").click();
     else if(key==="s")$("snap").click();
+    else if(key==="g")dialogs.site();
     else if(key==="?")dialogs.help();
     else if(["delete","backspace"].includes(key)){if(editor.draft.length)editor.back();else erase();}
     else if(key==="enter"&&editor.tool==="trace"&&!e.target.closest("button"))editor.finish();
@@ -346,7 +350,7 @@ function configure(){
 function snapshot(){
   if(!ready)return {ready:false};
   const {doc,floor,parts}=scene;
-  return {ready:true,route:view,mode:views.indexOf(view),title:doc.title,units:doc.units,active:doc.active,
+  return {ready:true,route:view,mode:views.indexOf(view),site:doc.site??null,title:doc.title,units:doc.units,active:doc.active,
     levels:doc.levels.map((l,i)=>({name:l.name,z:l.z,height:l.height,visible:l.visible,calibrated:l.calibrated,
       source:l.source,paths:parts[i].paths.length,edges:parts[i].edges,bounds:parts[i].bounds,registration:l.reg,
       image:l.reference&&[l.reference.width,l.reference.height],layers:l.layers.length})),
@@ -377,7 +381,7 @@ function installAPI(){
   };
 }
 async function boot(){
-  const [response]=await Promise.all([fetch("atlas_plans.wasm"),StudioUI.loadFonts()]);
+  const [response]=await Promise.all([fetch("atlas_plans.wasm?site=1"),StudioUI.loadFonts()]);
   if(!response.ok)throw Error("Blueprint geometry unavailable. Reload the studio.");
   const {instance}=await WebAssembly.instantiate(await response.arrayBuffer(),{});
   scene=new Drawing(geometry(instance.exports),example());

@@ -132,7 +132,8 @@ async function main() {
     assert.equal((await page.textContent("#catalog-totals")).replace(/\s+/g, " "), `${count} components / ${cards} studios`);
     // Probe any early driver before releasing the WASM request. A snapshot
     // may report that it is still loading, but must not read uninitialized memory.
-    await page.route("**/*.wasm", async route => {
+    const wasm = /\.wasm(?:\?.*)?$/;
+    await page.route(wasm, async route => {
       try {
         await page.evaluate(() => { window.__bloodmagic?.snapshot?.(); });
       } catch (error) {
@@ -145,7 +146,7 @@ async function main() {
     for (const studio of new Set(studios)) {
       const url = shared[new URL(studio).pathname] || studio;
       try {
-        const [module] = await Promise.all([page.waitForResponse("**/*.wasm"), page.goto(url)]);
+        const [module] = await Promise.all([page.waitForResponse(wasm), page.goto(url)]);
         assert(module.ok(), module.url());
         await module.finished();
         const mode = new URL(url).searchParams.get("mode");

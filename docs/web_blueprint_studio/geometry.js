@@ -31,6 +31,18 @@ export function level(name="Ground",z=0,height=4){
     strokes:[],layers:[],labels:[],reference:null};
 }
 
+export function siteControl(value){
+  const {x,y,lon,lat,height,bearing,sample}=value??{};
+  if(![x,y,lon,lat,bearing].every(Number.isFinite)||Math.abs(x)>1e10||Math.abs(y)>1e10)
+    throw Error("Enter the grid point and its WGS 84 coordinates.");
+  if(Math.abs(lat)>85.0511287798066||Math.abs(lon)>180)
+    throw Error("Use latitude within ±85.05112877° and longitude within ±180° for this map.");
+  if(bearing<0||bearing>360)throw Error("Use a bearing from 0° to 360°.");
+  if(height!==null&&(!Number.isFinite(height)||height< -12000||height>100000))
+    throw Error("Use a WGS 84 ellipsoid height between −12,000 and 100,000 m or leave it blank.");
+  return {x,y,lon,lat,height,bearing:bearing===360?0:bearing,sample:sample===true};
+}
+
 export function project(title="Untitled"){
   return {version:1,title,units:"m",levels:[level()],active:0};
 }
@@ -92,6 +104,18 @@ export function geometry(wasm){
     }
     return out;
   }
+  function locate(points,control){
+    const {x,y,lon,lat,height,bearing}=siteControl(control);
+    const out=new Float64Array(points.length);
+    for(let i=0;i<points.length;i+=32768*3){
+      const part=points.subarray(i,i+32768*3);
+      data.set(part);
+      if(part.length%3||!wasm.plans_site(part.length/3,x,y,lon,lat,height??0,bearing))
+        throw Error("Unable to place these coordinates on the site.");
+      out.set(data.subarray(0,part.length),i);
+    }
+    return out;
+  }
   function lift(floor){
     const {reg,strokes,layers,reference}=floor,paths=[],bounds=box();
     const roles=new Map(layers.map(l=>[l.name,l]));
@@ -141,7 +165,7 @@ export function geometry(wasm){
     flush();
     return {paths,bounds,xyz:xyz.subarray(0,n*6),owners:owners.subarray(0,n),edges:n};
   }
-  return {scale,align,lift,project3d};
+  return {scale,align,lift,project3d,locate};
 }
 
 function extendPoint(bounds,p){

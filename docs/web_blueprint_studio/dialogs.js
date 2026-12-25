@@ -80,7 +80,7 @@ export class Dialogs{
     $("applyLayers").onclick=()=>this.confirm(()=>scene.update({layers}));
   }
   help(){
-    this.show("Blueprint tools",`<p><strong>V · Select</strong><br>Pick a path in either view, then drag its square handles in plan. Drag empty space to pan. Drag the wireframe to orbit or hold Shift to pan it.</p>
+    this.show("Blueprint tools",`<p><strong>G · Site</strong><br>Place the drawing on a WGS 84 map and export GeoJSON. Select a path first to map a specific feature.</p><p><strong>V · Select</strong><br>Pick a path in either view, then drag its square handles in plan. Drag empty space to pan. Drag the wireframe to orbit or hold Shift to pan it.</p>
       <p><strong>C · Scale &nbsp; A · Align</strong><br>Pick a known length and enter its size. Set the same origin and positive X direction on each floor. The elevations are independent.</p>
       <p><strong>T · Trace &nbsp; M · Measure</strong><br>Pick a profile in Linework. Click points, then Enter to finish or L to close. Hold Shift for an axis or Alt to bypass snapping. S toggles snapping.</p>
       <p><strong>History and views</strong><br>Esc cancels a tool. Backspace removes a draft point or selected path. Ctrl or ⌘ Z undoes an edit. Add Shift to redo. Use 1, 2 or 3 for views and Home to fit.</p>
@@ -115,6 +115,13 @@ export class Dialogs{
       const {openFile}=await import("./files.js");
       if(this.dialog.open&&generation===this.generation)await openFile(this,file,destination);
     }catch(e){if(this.dialog.open&&generation===this.generation)warn(e.message);}
+  }
+  async site(){
+    const version=this.generation;
+    try{
+      const {placement}=await import("./site.js");
+      if(version===this.generation)placement(this);
+    }catch(e){this.ui.warn(e.message);}
   }
   async exports(){
     try{

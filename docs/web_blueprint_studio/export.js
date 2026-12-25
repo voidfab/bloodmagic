@@ -56,7 +56,11 @@ export function exportMenu(dialog){
     <div class="row"><button id="wirePNG">Wireframe PNG</button><button id="wireSVG">Wireframe SVG</button></div>
     <p>PNG includes the visible underlay. SVG contains vector linework. Wireframe images use the current angle and separation.</p>
     <div class="row rule"><button id="obj">3D OBJ</button><button id="dxf">3D DXF</button></div>
-    <p id="outInfo"></p>`);
+    <p id="outInfo"></p>
+    <button id="outSite" class="choice">Site placement<span>Map · GeoJSON</span></button>
+    <p id="siteInfo"></p>`);
+  $("outSite").onclick=()=>dialog.site();
+  $("siteInfo").textContent=doc.site?"The saved project includes site coordinates. Image and CAD exports use local space.":"Set a site to export geographic coordinates.";
   const rowsCount=rows.length+" visible level"+(rows.length===1?"":"s");
   let message=rowsCount+" · 3D lines in metres, Z up, at true elevation.";
   if(!calibrated)message="Set a scale on every visible level to enable 3D model export.";

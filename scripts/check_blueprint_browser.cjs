@@ -58,6 +58,73 @@ async function run(browser){
     }
   }
 
+  async function siteCheck(){
+    const ready=async()=>{
+      await delay();
+      await p.waitForFunction(()=>document.querySelector("#siteMap")?.getAttribute("aria-busy")==="false");
+      await delay();
+    };
+    const read=async id=>{
+      const [item]=await Promise.all([p.waitForEvent("download"),p.click("#"+id)]);
+      return JSON.parse(fs.readFileSync(await item.path(),"utf8"));
+    };
+    const openMap=async source=>{
+      const [q]=await Promise.all([p.context().waitForEvent("page"),p.click("#siteAtlas")]);
+      q.on("pageerror",e=>errors.push(e.message));
+      try{
+        await q.waitForFunction(()=>{
+          const a=window.__bloodmagic?.snapshot().atlas;
+          return a?.ready&&a.plan?.kind==="area"&&!a.pending;
+        },null,{timeout:30000});
+        const a=await q.evaluate(()=>window.__bloodmagic.snapshot().atlas);
+        assert.equal(a.source,source);assert.equal(a.plan.basis,"WGS 84 tangent plane");
+        assert.equal(a.plan.points.length,4);
+        assert.ok(Math.abs(a.plan.area-960)<.01&&Math.abs(a.plan.metres-128)<.001);
+        assert.equal(new URL(q.url()).hash,"");assert.match(q.url(),/\?mode=[78]$/);
+        assert.equal(a.errors,0);
+      }finally{await q.close();}
+    };
+    await click("#site");await ready();
+    assert.equal(await p.textContent("#siteMode"),"Example site");
+    assert.ok(await p.isDisabled("#site3d"));
+    await trigger("siteLevel",0);await ready();
+    const feature=await read("site2d");
+    assert.equal(feature.geometry.type,"Polygon");assert.equal(feature.properties.plan_area_m2,960);
+    assert.equal(feature.geometry.coordinates[0][0].length,2);
+    await openMap("seattle");
+    await trigger("siteH",0);const stack=await read("site3d");
+    assert.equal(stack.features.length,4);
+    assert.equal(stack.features.reduce((n,f)=>n+f.geometry.coordinates.length,0),1009);
+    await trigger("siteLat",89);
+    assert.ok(await p.isDisabled("#siteApply")&&await p.isDisabled("#siteAtlas"));
+    await trigger("siteLat",39.7504);await trigger("siteLon",-104.994);await trigger("siteAngle",285);
+    await ready();await openMap("world");
+    await click("#siteApply");await valid();
+    assert.equal((await state()).site.sample,false);
+    const bytes=await download("project");
+    assert.deepEqual(JSON.parse(bytes).site,(await state()).site);
+    await click("#undo");assert.equal((await state()).site,null);
+    await click("#redo");assert.equal((await state()).site.bearing,285);
+    await click("#export");await click("#outSite");await ready();
+    const archive=require("node:path").resolve(__dirname,"../docs/web_map_studio/data/visible.pmtiles");
+    await p.setInputFiles("#siteFile",archive);
+    await p.waitForFunction(()=>document.getElementById("siteSource").value==="local");
+    await ready();
+    assert.match(await p.textContent("#siteStatus"),/^Z /);
+    await trigger("siteLevel",0);await trigger("siteLat",46.193);await trigger("siteLon",-122.19);
+    await ready();await openMap("local");
+    await trigger("siteSource","grid");await ready();
+    for(const width of [320,393,610,805,840,960,1280]){
+      await p.setViewportSize({width,height:813});await delay();
+      const overflow=await p.evaluate(()=>[...document.querySelectorAll("#dialog,#dialogBody,.site-source,.site-panel,.site-head,.site-commit,.site-panel .row")]
+        .filter(n=>n.scrollWidth>n.clientWidth+2).map(n=>n.id||n.className));
+      assert.deepEqual(overflow,[],"Site dialog at "+width);
+    }
+    await click("#siteClear");await valid();assert.equal((await state()).site,null);
+    await p.setViewportSize({width:1540,height:960});await delay();
+  }
+
+  await open();await siteCheck();
   await open();
   const first=await state();
   assert.equal(first.route,"split");assert.equal(first.active,1);
@@ -196,7 +263,7 @@ async function run(browser){
   await click("#help");await p.keyboard.press("Escape");
   assert.equal(await p.isVisible("#dialog"),false);
   assert.deepEqual(errors,[]);
-  console.log("Blueprint Studio passed ("+(usingWK?"WebKit":"Chrome")+"). Local imports, tracing, registration, geometry, history, seven exports and responsive views.");
+  console.log("Blueprint Studio passed ("+(usingWK?"WebKit":"Chrome")+"). Local imports, tracing, site placement, Map Atlas handoff, history, nine exports and responsive views.");
 }
 
 (async()=>{

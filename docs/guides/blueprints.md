@@ -13,7 +13,7 @@ The [pump annex PDF](../web_blueprint_studio/samples/pump-annex.pdf) has three s
 1. Choose **Open**, **Start a new project**, then **Trace a PDF**. Select page 1 and choose **Use page**. The drawing appears as an underlay. **Blueprint ink** brings dark paper lines onto the blue grid. **Original scan** restores the paper colours.
 2. **Scale** starts automatically. Zoom in and pick the two slashed ticks on the 20,000 mm dimension near the bottom. Enter **20** if your display unit is metres. The new scale applies to the sheet and every trace on that level.
 3. Choose **Align**. Pick the column centre at grid A1 for the origin, then E1 to set the positive X direction. **Measure** between A1 and A6 to check the perpendicular span of 30 m. Pick the same marks on later sheets.
-4. Choose **Trace** and select **Frame** in Linework. Follow the outer perimeter, including the steps on either side. Each pick previews the next span in the wireframe. **Close loop** joins the last point to the first. For a single span or open path use **Finish**.
+4. Choose **Trace** and select **Frame** in Linework. Follow the outer perimeter, including the steps on either side. Each pick previews the next span in the wireframe. Switch views to inspect a draft, then return to the plan to continue drawing. **Close loop** joins the last point to the first. For a single span or open path use **Finish**.
 5. Set the floor elevation to 0 m and height to 6 m. Choose **Open**, **Add a level above**, **Trace a PDF** and page 2. Repeat the scale and alignment steps. Enable **Level below** to see the lower outline and snap to its registered points.
 6. Trace the two side platforms with **Deck**. Close each loop. On page 3, try **Beam** for the cross members. Select **Front** to check elevations, then orbit to inspect the joints.
 
@@ -43,6 +43,24 @@ Select **Layers** to hide annotations or apply one profile to a source layer. Ch
 | Post | A full-height upright at every picked point |
 | Guide | Plan-only linework |
 
+## Place the project on a map
+
+Open **Site** or press **G**. The example places the fictitious transfer hall on the Seattle waterfront for practice. It is labelled **Example site**. Your own drawings start with an empty location. You can continue working in local coordinates for the entire project.
+
+1. Calibrate the plan and align its levels. In **Site**, choose the sheet to inspect. The studio highlights the selected path in orange. Without a selection, it picks the largest closed structural loop by area or the first structural path. To choose another feature, close the dialog, select it in the plan and return to **Site**.
+2. Identify one control point. **Origin** uses project (0, 0), **Centre** uses the centre of the sheet bounds, and **First vertex** uses the first point on the highlighted path. You can also enter grid X and Y in metres. This point is the cross on the map.
+3. Pick the geographic position of that same mark or enter its WGS 84 latitude and longitude in degrees. Drag the cross to refine the placement. Drag **+Y** to rotate around the cross or enter the bearing of grid Y clockwise from true north. A bearing of 0° points grid Y north and grid X east.
+4. Use the **Coordinate grid** for a site anywhere within the Web Mercator latitude limits. **Open PMTiles** reads a local vector or raster archive, including tiled orthophotos. Use **Extent** to see the archive and **Fit** to return to the sheet. Map coverage and accuracy depend on your source.
+5. Choose **Apply to project** to keep the placement on every level. Use **Undo** or **Remove** to reverse it. The original plan geometry, calibrations and elevations stay in their local coordinates. **Export → Save project** includes the coordinates but leaves the basemap out. Reopen a local archive when you need it again.
+
+### Share a feature or the wireframe
+
+- **Plan feature** downloads the highlighted 2D boundary, line or point as GeoJSON in longitude, latitude order. A level can contain many structures. The highlighted path represents just that path. Check the loop before using it as a building footprint.
+- **Open in Map Atlas** opens an editable copy in a new tab. It passes the feature and, when it covers the feature, a copy of the selected map source between tabs on the same origin. The URL contains no drawing or coordinates. You can also download the feature and use **Import GeoJSON** in [Streets](../web_map_studio/?mode=7) or [Region](../web_map_studio/?mode=8).
+- **3D wireframe** produces a [GeoJSON](https://www.rfc-editor.org/rfc/rfc7946.html#section-4) MultiLineString per visible structural level. First enter the WGS 84 ellipsoid height in metres at the cross for **project Z = 0**. For a mark at a local elevation of 6 m with an ellipsoid height of 18.5 m, enter 12.5 m. Leave this blank if the vertical reference is unknown. The 3D file carries ellipsoid heights and omits the display gap. Use the 2D feature for Map Atlas.
+
+The [SiteGrid API](../api/bm_geo.html) rotates a local [tangent plane](https://proj.org/en/stable/operations/conversions/topocentric.html) about the control point. It uses the ellipsoid surface as a horizontal reference when no height is supplied. This rigid placement preserves local dimensions. Check another known mark before relying on a drawing aligned by eye. Site coordinates can reveal the location of your drawing. Remove the placement before sharing a project that should stay local.
+
 ## Export and reopen
 
 Choose **Export** and **Save project** before closing the tab. Reopen the JSON through **Open** to continue editing. It includes hidden levels, registration, traces, layer settings and embedded underlays. Treat the file as a copy of your drawings. Local files stay in the browser session until you save or share an export.
@@ -60,6 +78,7 @@ One project can hold 32 levels, 80,000 paths and 120,000 spans. A vector file ca
 | 1, 2, 3 | Split, Plan, Wireframe |
 | V, T, M | Select, Trace, Measure |
 | C, A | Scale, Align |
+| G | Place the project on a map |
 | S, Alt | Toggle snapping, temporarily bypass snapping |
 | Shift | Lock a horizontal or vertical trace, or pan in 3D |
 | Enter, L | Finish a trace, close a loop |
@@ -87,7 +106,7 @@ The browser uses the same geometry through a standalone WebAssembly module. The 
 
 ```sh
 ./scripts/build_blueprint_wasm.sh
-blood test bm_map_plans bm_storybook
+blood test bm_geo bm_map_plans bm_storybook
 node --test scripts/check_blueprint.mjs
 node scripts/check_blueprint_browser.cjs http://localhost:8080/
 ```
