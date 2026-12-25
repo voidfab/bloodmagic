@@ -131,7 +131,10 @@ const StudioAvailability = (() => {
     bm_fix_wire: ["web_quant_ledger", 3, "FIX 4.4 framing (redacted)"],
     bm_prob_sketch: ["web_storage_engine", 1, "Bloom, HLL++, CMS & Quantiles"],
     bm_consistent_ring: ["web_storage_engine", 2, "Hash Ring, Maglev & HRW"],
-    bm_wal_frames: ["web_storage_engine", 3, "WAL CRC32C & 4KB Page Cache"]
+    bm_wal_frames: ["web_storage_engine", 3, "WAL CRC32C & 4KB Page Cache"],
+    bm_rf_demod: ["web_sigint_sdr", 1, "BPSK/QPSK/16-QAM + Costas"],
+    bm_adsb_ais: ["web_sigint_sdr", 2, "ADS-B Mode-S & AIS (redacted)"],
+    bm_rf_channel: ["web_sigint_sdr", 3, "Fresnel & RF Link Budget"]
   };
 
   // Only describe a platform requirement when the example really needs it.

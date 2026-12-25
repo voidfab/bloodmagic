@@ -1273,6 +1273,20 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.70 ms Metal",
     code: `// web_storage_engine — zero-import LSM + Sketches + Maglev Ring + WAL/PageCache
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "sigint_sdr",
+    cmdId: 60,
+    name: "SIGINT SDR Studio",
+    tag: "I/Q WATERFALL / COSTAS / ADS-B-AIS / FRESNEL",
+    primitive: "bm_sdr_iq + bm_rf_demod + bm_adsb_ais + bm_rf_channel",
+    gpuMs: "0.79 ms",
+    wgslLines: "I/Q DDC/CIC/PSD Waterfall + QPSK/16-QAM Costas + Redacted ADS-B/AIS + Fresnel/Link Budget",
+    href: "./web_sigint_sdr/",
+    tagline: "Studio #70 Milestone — SIGINT & SDR baseband DSP: cu8/cs16/cf32 DDC+CIC+Welch waterfall, BPSK/QPSK/16-QAM/CPFSK + Costas lock, Mode-S CRC-24 1-bit repair + AIS !AIVDM (framing-only, redacted) & Fresnel/ITU-R rain link budget.",
+    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.79 ms Metal",
+    code: `// web_sigint_sdr — zero-import SDR I/Q + Costas + ADS-B/AIS (framing-only) + RF Link
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Pin the reference graph and optics alongside the chart controls.
