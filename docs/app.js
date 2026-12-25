@@ -575,16 +575,16 @@ magic_set_look(2);          // LIT | BONE | HALFTONE | CRT | ASCII`
     id: "map_studio",
     cmdId: 14,
     name: "Map Atlas Studio",
-    primitive: "bm_geo + bm_map_tiles + bm_map_topo + bm_map_galaxy",
-    wasmSize: "58.2 KB",
-    wasmBytes: "59,599 B",
+    primitive: "bm_geo + bm_map_tiles + bm_map_vector + bm_map_topo + bm_map_galaxy",
+    wasmSize: "60.8 KB",
+    wasmBytes: "62,213 B",
     preview: "./web_map_studio/data/terrain.jpg",
-    summary: "Terrain · Imagery · LiDAR · Control",
-    metrics: [["Renderer", "Blood + Canvas"], ["Tiles", "PMTiles v3"]],
+    summary: "Terrain · LiDAR · Routes · PMTiles",
+    metrics: [["Renderer", "Blood + WebGL"], ["Tiles", "Raster + MVT"]],
     wgslLines: "Mount St. Helens · USGS 3DEP",
     href: "./web_map_studio/",
-    tagline: "Trace terrain profiles, compare imagery, pick laser returns and check survey control. Load GeoTIFF, PMTiles, LAS or LAZ files. Explore Globe and Galaxy.",
-    guarantees: "0 WASM imports · 74 exports · local file support",
+    tagline: "Inspect terrain and laser returns in 3D, route through central Seattle or draw a regional plan. Open local PMTiles and GeoJSON, or explore Globe and Galaxy.",
+    guarantees: "0 WASM imports · 77 core exports · optional layers load on demand",
     code: `// Locate the crater probe within a 256 px elevation tile
 let tile = bm_map_tiles.TileCoord.new(13u8, 1315u32, 2908u32)?
 let raster = tile.raster(1u32, 1u32, 256u32)`

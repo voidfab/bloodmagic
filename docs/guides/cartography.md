@@ -1,6 +1,67 @@
 # Cartography in Map Atlas
 
-[Open Globe](../web_map_studio/?mode=3) · [Field surveys](./field-survey.md) · [Survey control](./survey-control.md)
+[Streets](../web_map_studio/?mode=7) · [Region](../web_map_studio/?mode=8) · [Tiles](../web_map_studio/?mode=9) · [Globe](../web_map_studio/?mode=3) · [Galaxy](../web_map_studio/?mode=4) · [Island](../web_map_studio/?mode=0&scene=island)
+
+## Trace a street route
+
+[Open Seattle](../web_map_studio/?mode=7) to follow a walking sketch from the Space Needle through Olympic Sculpture Park to Pike Place Market. The three stops are connected through the mapped street and path network. Use **Trace** or drag the distance slider to move along the route.
+
+1. Type a name such as `Seattle Art Museum`, or enter `47.60770, -122.33856`. Coordinate entry takes latitude first. Choose **Use point** to add the result as a stop.
+2. Choose **Walk** in the **Add** row for a fresh itinerary. **Draw** adds stops with a click. Drag a numbered vertex to move it. Shift-click beside a segment to insert a point. The map snaps stops to connected nodes within 200 metres.
+3. **Frame** fits the current feature. **Inspect** lets you pick a place or street without changing your plan. **Reset** restores the camera and keeps your edits.
+4. Use **Export** to save a PNG, a GeoJSON feature collection, a CSV of path vertices or the bundled PMTiles archive. The Seattle archive contains its own search index and network. Reopen it with **Open PMTiles** in a running studio to work without a tile server. Export edits separately before closing the tab or replacing a custom source.
+
+**Walk** is a planning example based on a historical snapshot. The graph follows the largest connected subset of selected ways in central Seattle. It treats links as bidirectional and does not model all access restrictions, construction, accessibility, grades or current closures. For maps without a routing graph choose **Route** to connect points directly.
+
+## Measure a region
+
+[Open Puget Sound](../web_map_studio/?mode=8). Select **Central Sound study** for a boundary or **Cross-sound transect** for a direct route. Both are illustrative sketches. Try **Carbon** to quiet the basemap or **Paper** for a light background.
+
+- **Area** starts a boundary. A third vertex closes the perimeter. Edges that cross are rejected. Drag a vertex to adjust the shape, remove one with × or restore a change with **Undo** and **Redo**.
+- **Pin** records a location. Use **Edit** to name any feature. The feature selector keeps multiple routes and sites in the same plan.
+- **Import GeoJSON** accepts WGS 84 points, lines, polygons with closed rings, multipart geometries and feature collections. GeoJSON coordinates are longitude first. A plan outside the current archive opens on **World**, a generalized Natural Earth basemap with optional NOAA relief. At close scales the backdrop becomes a reference grid. Open a higher-resolution local archive for site detail.
+- The editor works in two dimensions. Polygon holes contribute to perimeter and subtract from area. Edit the exterior in the studio. Change holes in the source file. Split date-line polygons at 180° before import. A plan import accepts up to 4 MiB, 128 features and 25,000 positions, with up to 2,500 vertices per boundary. Exported features keep names and computed metrics. The editor ignores other source properties and extra coordinate dimensions.
+- Distances and areas are spherical estimates based on [`bm_geo`](../api/bm_geo.html). Use the [field survey](./field-survey.md) and [survey control](./survey-control.md) tools for registered grids, vertical datums and local coordinates.
+
+## Inspect an archive
+
+**Inspect tile** opens the current map position in [Tiles](../web_map_studio/?mode=9). Select a cell to see its XYZ address, Hilbert ID, inclusive archive byte range, stored and unpacked sizes, and the vector layers or image dimensions. The small diagram numbers cells in local Hilbert order. Select a neighbor, a child quadrant or **Parent** to navigate. Enter a full tile ID or `15/5248/11443` in the inspector to jump directly.
+
+**Export** offers the exact stored bytes, the payload after PMTiles decompression, a WGS 84 footprint and archive metadata. An image payload retains its image encoding. **Coverage** shows the archive extent. Try **St. Helens · Imagery** for JPEG tiles or **Terrarium** for packed terrain samples. The [Terrain view](../web_map_studio/?mode=0) decodes the latter as elevations.
+
+Use **Open PMTiles** with a local file, an HTTPS endpoint or a local HTTP server. Local file data stays in the tab. Remote sources must allow CORS and HTTP range reads and expose `Content-Range`. If the server ignores the initial range, only files up to 16 MiB can load. The browser accepts [PMTiles v3](https://github.com/protomaps/PMTiles/blob/main/spec/v3/spec.md) with plain or gzip blocks, zooms 0–26, MVT, PNG, JPEG, WebP or AVIF. Image support depends on the browser. A vector tile can expand to 8 MiB. External vector layers use a generic style based on layer names and common properties. Custom files need their own attribution and redistribution permissions.
+
+### Native and browser code
+
+[`bm_map_tiles`](../api/bm_map_tiles.html) resolves a PMTiles directory entry into a byte range. Pass the **uncompressed** MVT payload to [`bm_map_vector`](../api/bm_map_vector.html). Keep the source bytes with the decoded tile. Names and string values are spans into those bytes.
+
+```blood
+let tile = bm_map_vector.decode(bytes)?
+for layer in tile.layers {
+    let name = layer.name.text(bytes)?
+    let extent = layer.extent
+    let features = layer.features.len()
+}
+```
+
+Use `Network.build` with geographic nodes and explicit directed or two-way links. `Network.route` runs A* using the straight chord as a lower bound. Two lines crossing in the drawing create no connection without a shared node. The [MVT geometry and attribute format](https://github.com/mapbox/vector-tile-spec/tree/master/2.1) uses tile-local coordinates with positive y down.
+
+### Offline sources and reproduction
+
+[Seattle](../web_map_studio/data/streets/seattle.pmtiles) and [Puget Sound](../web_map_studio/data/streets/sound.pmtiles) are derived databases. © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), available under [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/). The samples simplify and clip a [Washington extract from Geofabrik](https://download.geofabrik.de/north-america/us/washington/index.html) dated 2026-01-01. Keep attribution when reusing map images or extracted data.
+
+The [world archive](../web_map_studio/data/globe/world.pmtiles) uses the Natural Earth inputs listed under Globe. The optional terrain overlay uses the separate ETOPO relief texture. To rebuild the two OSM samples, download `washington-260101.osm.pbf` and use Python 3.13 with `osmium 4.4.0`, `shapely 2.2.0`, `numpy`, `pmtiles 3.8.2` and `mapbox-vector-tile 2.3.0`. The worldwide build also needs the Globe tools and source cache.
+
+```sh
+python scripts/build_street_samples.py washington-260101.osm.pbf /path/to/streets-cache
+python scripts/build_world_sample.py /path/to/globe-cache
+sh scripts/build_map_wasm.sh
+blood test bm_geo bm_map_vector bm_map_tiles bm_map_galaxy bm_map_topo
+node --test scripts/check_vectors.mjs scripts/check_atlas.mjs
+node scripts/check_vectors_browser.cjs http://localhost:8080/
+```
+
+The browser checks use the [temporary Playwright setup](?read=industrial-components). For the survey and laser test commands, see [Field surveys](./field-survey.md).
 
 ## Follow a route around Earth
 
@@ -37,7 +98,7 @@ The elevation readout uses a separate global grid of 10 arc minute cells, about 
 
 The sources load from the documentation site only when Globe opens. The CPU renderer is available with [renderer=canvas](../web_map_studio/?mode=3&renderer=canvas). To regenerate data, install the Python dependencies listed in `scripts/build_globe_sample.py` and pass that script an external cache directory. It checks the source hashes before using them.
 
-Use `sh scripts/build_map_wasm.sh` to rebuild the standalone Blood module. Run `node --test scripts/check_atlas.mjs` for coordinate, archive and geometry tests. With the guide server running and Playwright Core available, use `node scripts/check_atlas_browser.cjs http://localhost:8080/` for browser checks. Set `ATLAS_WEBKIT=1` to exercise WebKit instead of Chrome.
+Use `sh scripts/build_map_wasm.sh` to rebuild the standalone Blood modules. Run `node --test scripts/check_atlas.mjs` for coordinate, archive and geometry tests. With the guide server running and Playwright Core available, use `node scripts/check_atlas_browser.cjs http://localhost:8080/` for browser checks. Set `ATLAS_WEBKIT=1` to exercise WebKit instead of Chrome.
 
 ## Explore a simulated galaxy
 

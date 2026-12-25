@@ -1,3 +1,4 @@
+import {Streets,Region,TileInspector} from "./map-sheet.js";
 import {Island} from "./island.js";
 import {Galaxy} from "./galaxy.js";
 import {Globe} from "./globe.js";
@@ -8,18 +9,23 @@ import {FieldSurvey} from "./field.js";
   const $=id=>document.getElementById(id);
   let survey,control,wasm,chart;
   const charts=new Map();
-  const MAP_MODES=["topo", "normal", "satellite", "globe", "galaxy", "lidar", "control"];
+  const MAP_MODES=["topo", "normal", "satellite", "globe", "galaxy", "lidar", "control", "streets", "region", "tiles"];
   const state={mode:StudioUI.initialMode(MAP_MODES.length)};
   const fieldActive=()=>state.mode===6||state.mode===5||(state.mode<=2&&$("scene").value!=="island");
 
+  let inspection=null;
   function activateChart(){
-    const View=fieldActive()?null:state.mode===3?Globe:state.mode===4?Galaxy:Island;
+    const View=fieldActive()?null:state.mode===3?Globe:state.mode===4?Galaxy:
+      state.mode===7?Streets:state.mode===8?Region:state.mode===9?TileInspector:Island;
     if(!wasm)return;
     if(chart?.constructor!==View){
       chart?.show(false);chart=null;
       if(!View)return;
       if(!charts.has(View))charts.set(View,new View(wasm));
       chart=charts.get(View);
+    }
+    if(inspection&&chart instanceof TileInspector){
+      chart.accept(inspection);inspection=null;
     }
     chart.setMode?.(state.mode);
     if(!chart.active||!chart.ready)chart.show(true);
@@ -46,6 +52,9 @@ import {FieldSurvey} from "./field.js";
     if(control && control.active!==reference)control.show(reference);
   }
   function bindEvents(){
+    window.addEventListener("inspect-archive",e=>{
+      inspection=e.detail;state.mode=9;updateUI();
+    });
     $("scene").onchange=()=>{
       if($("scene").value==="rim" && !survey?.sources.rim){
         $("scene").value=survey?.active?survey.sources.name:"island";
@@ -70,8 +79,8 @@ import {FieldSurvey} from "./field.js";
     };
     window.addEventListener("keydown", (e) => {
       if (e.metaKey || e.altKey || e.ctrlKey || e.target.matches("input,select,textarea") || document.querySelector("dialog[open]"))return;
-      if (/^[1-9]$/.test(e.key) && +e.key<=MAP_MODES.length) {
-        document.querySelector('.mode-btn[data-mode="' + (Number(e.key)-1) + '"]').click();
+      if (/^[0-9]$/.test(e.key) && (+e.key||10)<=MAP_MODES.length) {
+        document.querySelector('.mode-btn[data-mode="' + ((Number(e.key)||10)-1) + '"]').click();
       } else if (e.key === "r" || e.key === "R") {
         $("btn-reset").click();
       }

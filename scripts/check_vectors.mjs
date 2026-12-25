@@ -63,3 +63,126 @@ for(const name of ["seattle","sound"])test("Every addressed tile is decodable in
   assert.ok(total>100000);
   for(const layer of ["water","transportation","landuse",name==="seattle"?"building":"boundary"])assert.ok(layers.has(layer));
 });
+
+import {Camera,tileCentre,tileForId,xyz,archiveURL} from "../docs/web_map_studio/tile-source.js";
+import {tileId} from "../docs/web_map_studio/pmtiles.js";
+
+test("Inspector Hilbert IDs round-trip every supported zoom without 32-bit truncation",()=>{
+  for(let z=0;z<=26;z++){
+    const n=2**z;
+    for(const x of [0,n-1,Math.floor(n*.3)])for(const y of [0,n-1,Math.floor(n*.7)]){
+      const key=z+"/"+x+"/"+y,t=tileForId(tileId(z,x,y));
+      assert.equal(t.key,key);
+      assert.deepEqual(t,xyz(key));
+      assert.deepEqual(t,xyz(String(t.id)));
+      assert.equal(address(...tileCentre(t),z).key,key);
+    }
+  }
+  for(const bad of ["", "1/4/0","27/0/0","1/1","-1","9e100",String((4**27-1)/3)])assert.equal(xyz(bad),null);
+  for(const bad of ["data:text/html,abc","http://example.org","https://user@example.org/"])assert.throws(()=>archiveURL(bad));
+});
+
+test("Viewport retains a wheel anchor, respects archive edges and only requests native levels",async()=>{
+  const pm=await source("seattle"),cam=new Camera(pm.header);
+  cam.resize(950,700);
+  const q=cam.coordinate(330,220);
+  cam.magnify(4,330,220);
+  assert.ok(Math.hypot(...cam.screen(q).map((v,i)=>v-[330,220][i]))<1e-5);
+  assert.equal(cam.z,15);
+  assert.ok(cam.visible().length<12);
+  cam.pan(1e10,1e10);
+  assert.ok(cam.contains(cam.center));
+  assert.equal(cam.contains([-1,50]),false);
+  cam.magnify(.00001);
+  assert.equal(cam.z,11);
+  cam.fit([[-122.339,47.61],[-122.336,47.616]]);
+  assert.ok(cam.zoom>15);
+});
+
+import {WalkNetwork,searchIndex} from "../docs/web_map_studio/walk.js";
+import {Plan,importPlan,item} from "../docs/web_map_studio/planning.js";
+
+const geo=module("map_atlas_studio");
+
+test("Offline walk preserves via points, follows source links and round-trips through GeoJSON",async()=>{
+  const meta=await (await source("seattle")).metadata();
+  const index=searchIndex(meta),network=new WalkNetwork(wasm,meta.bm_walk);
+  const names=["Space Needle","Olympic Sculpture Park","Pike Place Market"];
+  const stops=names.map(name=>index.find(row=>row[0]===name).slice(2,4));
+  const plan=new Plan(geo,network,[item("walk","Waterfront",stops,[],names)]);
+  const {metres,path,legs}=plan.stats;
+  assert.ok(metres>1990&&metres<2025);
+  assert.equal(legs.length,2);
+  assert.ok(path.length>130);
+  assert.deepEqual(path[0],network.point(network.snap(stops[0])));
+  for(let i=1;i<path.length;i++){
+    const a=network.snap(path[i-1]),b=network.snap(path[i]);
+    assert.ok(network.streets.has(network.edge(a,b))||network.point(a).every((v,j)=>v===network.point(b)[j]));
+  }
+  assert.throws(()=>plan.put([-122.37,47.6]),/200 m/);
+  const out=plan.geojson("© OpenStreetMap");
+  const copy=new Plan(geo,network,importPlan(out,true));
+  assert.deepEqual(copy.stats.path,path);
+  const nonRouting=importPlan(out);
+  assert.equal(nonRouting[0].kind,"line");
+  assert.equal(nonRouting[0].points.length,path.length);
+  plan.erase(1);
+  assert.ok(plan.stats.metres<metres);
+  plan.undo();assert.equal(plan.stats.metres,metres);
+  plan.undo(true);assert.ok(plan.stats.metres<metres);
+});
+
+test("Plan import preserves polygon holes, removes duplicate closure and reports net area",()=>{
+  const square=[[0,0],[1,0],[1,1],[0,1],[0,0]],hole=[[.1,.1],[.8,.1],[.8,.8],[.1,.8],[.1,.1]];
+  const items=importPlan({type:"MultiPolygon",coordinates:[[square,hole],[square]]});
+  const plan=new Plan(geo,null,items);
+  assert.equal(plan.current.points.length,4);
+  assert.ok(plan.stats.metres>755000);
+  assert.ok(Math.abs(plan.stats.area/plan.result(items[1]).area-.51)<.001);
+  const out=plan.geojson("test");
+  assert.equal(out.features[0].geometry.coordinates[0].length,5);
+  assert.equal(out.features[0].geometry.coordinates[1].length,5);
+  assert.equal(importPlan(out)[0].holes.length,1);
+  assert.throws(()=>plan.put([.1,.2],"",0,true),/inside|cross/);
+  assert.deepEqual(plan.current.points[0],[0,0]);
+  assert.throws(()=>importPlan({type:"Point",coordinates:[1,89]}),/WGS/);
+  assert.throws(()=>importPlan({type:"Polygon",coordinates:[square.slice(0,-1)]}),/closed/);
+  assert.throws(()=>new WalkNetwork(wasm,{base:[0,0],xy:[1,2],paths:[[0,0,2]],names:["test"]}),/Invalid/);
+});
+
+test("Invalid edit preserves the previous measurement and history",()=>{
+  const plan=new Plan(geo,null,[item("area","Draft",[[0,0],[1,0],[1,1]])]);
+  assert.throws(()=>plan.put([.5,-1]),/cross/);
+  assert.equal(plan.current.points.length,3);
+  assert.equal(plan.history.length,0);
+  plan.put([0,1]);plan.undo();plan.undo(true);
+  assert.equal(plan.current.points.length,4);
+});
+
+import {along} from "../docs/web_map_studio/playback.js";
+import {track} from "../docs/web_map_studio/planning.js";
+
+test("Natural Earth covers every cell at zooms 0 to 5, including empty ocean tiles",async()=>{
+  const pm=await PMTiles.open(new Blob([file("data/globe/world.pmtiles")]));
+  assert.equal(pm.header.count,1365);
+  for(let z=0;z<=5;z++)for(let x=0;x<2**z;x++)for(let y=0;y<2**z;y++){
+    const bytes=await pm.tile(z,x,y);assert.ok(bytes);
+    const {layers}=decode(bytes);if(!z)assert.ok(layers.has("land")&&layers.has("boundary"));
+  }
+});
+
+test("E7 rounding at coverage edges does not include a phantom raster row",async()=>{
+  const pm=await PMTiles.open(new Blob([file("data/visible.pmtiles")]));
+  const cam=new Camera(pm.header);cam.resize(2400,2400);
+  assert.equal(cam.visible().length,12);
+  cam.set(pm.header.center,13);
+  assert.equal(cam.visible().length,48);
+});
+
+test("Distance trace passes through waypoints and follows a short arc across 180°",()=>{
+  const path=[[178,30],[-178,30],[-175,30]],t=track(geo,path);
+  const first=track(geo,path.slice(0,2));
+  assert.deepEqual(along(t,0).p,path[0]);
+  assert.deepEqual(along(t,t.metres).p,path[2]);
+  assert.ok(Math.abs(Math.abs(along(t,first.metres/2).p[0])-180)<1e-6);
+});

@@ -9,6 +9,7 @@ const StudioAvailability = (() => {
     bm_pathtrace: ["web_cinema_studio", 1, "Cornell path tracer"],
     bm_geo: ["web_map_studio", 6, "Survey control"],
     bm_map_topo: ["web_map_studio", 0, "Terrain"],
+    bm_map_vector: ["web_map_studio", 7, "Streets"],
     bm_map_galaxy: ["web_map_studio", 4, "Galaxy"],
     bm_sdf3d: ["web_fluid_sdf", 1, "CSG SDF"],
     bm_layout_grid: ["web_fluid_sdf", 2, "Grid 2D"],
@@ -177,7 +178,7 @@ const StudioAvailability = (() => {
 
   // Some studios open on a different tool than their primary package.
   function entryMode(name) {
-    return { bm_materials: 1, bm_synth_dsp: 1, bm_media_ingest: 1 }[name];
+    return { bm_map_tiles: 9, bm_materials: 1, bm_synth_dsp: 1, bm_media_ingest: 1 }[name];
   }
 
   return { forStory, entryMode };
