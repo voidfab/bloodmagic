@@ -74,6 +74,8 @@ NAVD88 input requires NAD83(2011), epoch 2010.00 and a source model of `geoid12b
 
 For local data, open **Terrain → Open data → Coordinates, units and remote tiles**. Set the documented NAD83(2011) epoch and NAVD88 geoid before loading the elevation GeoTIFF. Repeat for the LAS or LAZ cloud. Declare a generic NAD83 UTM grid as NAD83(2011) only if its survey record supports that choice. The elevation check requires epoch 2010.00, a registered metre UTM grid and NAVD88 metadata. Raster height units are converted to metres. Laser heights must be in metres. Ground checks use the retained class 2 sample of a large file.
 
+The LiDAR cross-section hides the terrain trace when the declared coordinate epochs or geoids differ. Use **Check elevations** to reconcile supported geoid models. Bring both surveys to the same epoch before comparing them.
+
 Height checks use the original affine pixel grid. A missing cell stays missing. Different geoid models are reconciled through ellipsoid height. The web map uses WGS 84 (G2139) and zero ellipsoid height for planar registration. Inspecting a 3D observation uses its measured height. Keep the source CRS, epoch, units and model with any exported grid.
 
 ## Use Blood offline

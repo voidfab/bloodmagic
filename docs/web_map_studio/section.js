@@ -62,10 +62,17 @@ export function stations(wasm,cloud,line) {
   return xy;
 }
 
-// Only compare elevations sharing the declared vertical datum and units.
-// An unregistered or unknown height reference must not imply a DEM match.
+// The profile draws the original cloud elevations. Do not draw a second
+// surface on that axis when the two declared registrations conflict.
+export function traceConflict(terrain,cloud){
+  if(Number.isFinite(terrain?.epoch) && Number.isFinite(cloud?.epoch) && terrain.epoch!==cloud.epoch)
+    return "Terrain hidden. Coordinate epochs differ.";
+  if(terrain?.model && cloud?.model && terrain.model!==cloud.model)
+    return "Terrain hidden. Geoids differ. Use Check elevations in Control.";
+  return "";
+}
 export function groundTrace(survey,cloud,frame,line) {
-  if(!survey.grid || GRID.unit!=="NAVD88" || cloud.vertical!==5703)return null;
+  if(!survey.grid || GRID.unit!=="NAVD88" || cloud.vertical!==5703 || traceConflict(GRID.registration,cloud.registration))return null;
   const trace=[];
   for(let k=0;k<=256;k++) {
     const d=line.start+(line.end-line.start)*k/256;

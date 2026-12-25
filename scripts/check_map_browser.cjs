@@ -306,6 +306,14 @@ async function check(page){
   assert.equal(await page.inputValue("#control-zone"),"6339");
   assert.ok(Math.abs(Number(await page.inputValue("#control-x"))-559310.59904)<.0001);
   await click("#control-format");
+  await page.fill("#control-x","");
+  await click("#control-format");
+  assert.ok(await page.isVisible("#control-zone"));
+  assert.equal(await page.inputValue("#control-y"),"");
+  await click("#control-format");
+  assert.ok(await page.isHidden("#control-zone"));
+  assert.ok(await page.isDisabled("#control-save"));
+  await click("#btn-reset");await ready();
   await page.fill("#control-epoch","2023.75");
   assert.equal((await state()).delta,null);
   assert.equal(await page.textContent("#control-H"),"—");
@@ -390,6 +398,52 @@ async function check(page){
   await page.locator("#check-content").waitFor({state:"visible"});
   assert.equal(await page.textContent("#check-mae"),"0.078 m");
   await page.keyboard.press("Escape");
+  // Reimport the extracts through the same file pickers as local surveys.
+  // Generic NAD83 alone cannot identify the 2011 realization or epoch.
+  await page.setViewportSize({width:1460,height:930});
+  await page.goto(site.href);await ready();
+  const localAsset=name=>path.join(__dirname,"../docs/web_map_studio/data/",name);
+  const dem=localAsset("rim-elevation.tif"),cloud=localAsset("rim.las.gz");
+  await open("raster",dem,"survey",/lacks a realization/);
+  const registered=async(key,file,model="geoid12b",epoch="2010")=>{
+    await click("#layers-btn");
+    if(!await page.isVisible("#file-realization"))await click("#data-dialog summary");
+    await page.check("#file-realization");
+    await page.fill("#file-epoch",epoch);
+    await page.selectOption("#file-geoid",model);
+    await page.setInputFiles("#"+key+"-file",file);
+    await page.waitForFunction(()=>!document.querySelector("#data-dialog").open ||
+      document.querySelector("#file-message").hasAttribute("data-error"));
+    if(!epoch){
+      assert.match(await page.textContent("#file-message"),/coordinate epoch/);
+      await page.keyboard.press("Escape");return;
+    }
+    assert.equal(await page.isVisible("#data-dialog"),false,await page.textContent("#file-message"));
+    await ready();
+  };
+  await registered("raster",dem,"geoid12b","");
+  await registered("raster",dem);
+  assert.equal((await state()).dataset,"local");
+  await registered("las",cloud,"geoid18");
+  await page.selectOption("#slice-direction","map");await ready();
+  assert.ok(await page.isHidden("#slice-dem"));
+  assert.match(await page.textContent("#slice-note"),/Geoids differ/);
+  await tab(0);
+  await registered("las",cloud);
+  await page.selectOption("#slice-direction","map");await ready();
+  assert.ok(await page.isVisible("#slice-dem"));
+  await page.focus("#cloud-chart");await page.keyboard.press("Home");await ready();
+  await click("#cloud-control");await ready();
+  await click("#open-height-check");
+  await page.locator("#check-content").waitFor({state:"visible"});
+  assert.equal(await page.inputValue("#check-grid"),"local");
+  assert.equal(await page.inputValue("#check-points"),"single");
+  await page.selectOption("#check-points","local");
+  await page.waitForFunction(()=>document.querySelector("#check-status").textContent.includes("23,187 of 23,187"));
+  assert.equal(await page.textContent("#check-rmse"),"0.177 m");
+  await click("#check-inspect");await click("#control-locate");await ready();
+  assert.equal((await state()).dataset,"local");
+  assert.ok(Math.abs((await state()).elevation-2318.9491243)<.00001);
   assert.deepEqual(errors,[]);
   console.log("Map Atlas passed. Verified field analysis, profiles, exports, linked LiDAR sections, imports, survey control, residuals, mobile layouts and legacy scenes.");
 }

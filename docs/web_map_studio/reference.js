@@ -90,6 +90,7 @@ export function solve(wasm,models,measurement,target) {
   let ellipsoid=h;
   if(kind==="navd88"){
     if(frame!==6319 || epoch!==2010)throw new Error("NAVD88 input requires NAD83(2011) at epoch 2010.00.");
+    if(!Object.hasOwn(modelNames,model))throw new Error("Choose the source geoid model.");
     const n=models[model]?.sample(lon,lat);
     if(!Number.isFinite(n))throw new Error("No coverage in this geoid grid. Load a matching CONUS grid.");
     ellipsoid+=n;
@@ -118,7 +119,7 @@ export function fromGrid(wasm,easting,northing,epsg){
 }
 
 export function sourceGrid(wasm,lon,lat) {
-  if(lat<0 || lat>84 || !Number.isFinite(lon) || !Number.isFinite(lat))return null;
+  if(lat<0 || lat>84 || Math.abs(lon)>180 || !Number.isFinite(lon) || !Number.isFinite(lat))return null;
   const zone=Math.min(60,Math.floor((lon+180)/6)+1);
   const epsg=zone<=19?6329+zone:zone>=59?6269+zone:null;
   return epsg?projection(wasm).utm(lon,lat,epsg):null;

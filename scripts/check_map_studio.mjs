@@ -16,7 +16,7 @@ import {readTiff} from "../docs/web_map_studio/geotiff.js";
 import {warp,nativeSampler} from "../docs/web_map_studio/ingest.js";
 import {readCloud} from "../docs/web_map_studio/lidar.js";
 import {pointFile,readPoints} from "../docs/web_map_studio/points.js";
-import {clipLine,stations,cloudFrame} from "../docs/web_map_studio/section.js";
+import {clipLine,stations,cloudFrame,traceConflict} from "../docs/web_map_studio/section.js";
 
 import {GeoidModel,frames,monuments,rimReturn,frameTransform,sourceGrid,fromGrid,solve,mapGrid,nadZone} from "../docs/web_map_studio/reference.js";
 import {readControlCSV,template,controlCSV,report} from "../docs/web_map_studio/reference-csv.js";
@@ -399,12 +399,22 @@ test("geoid cells include outer edges, reject malformed grids and preserve the s
   assert.throws(()=>solve(wasm,models,{...rimReturn,frame:9754},6319),/NAD83/);
   assert.throws(()=>solve(wasm,models,{...rimReturn,epoch:2020},6319),/2010/);
   assert.throws(()=>solve(wasm,{},rimReturn,6319),/coverage/);
+  assert.throws(()=>solve(wasm,models,{...rimReturn,model:"constructor"},6319),/source geoid/);
+  assert.equal(sourceGrid(wasm,181,46),null);
   const off=solve(wasm,models,{...monuments[0],lat:40},6319);
   assert.deepEqual(off.heights,{});assert.equal(off.difference,null);
   const series=transect(models,rim.nad);
   assert.equal(series[0].east,-12000);assert.equal(series[240].east,12000);
   close(series[120].change,rim.difference*100);
   assert.equal(transect(models,{...rim.nad,epoch:2020}).length,0);
+});
+
+test("the LiDAR section does not overlay profiles with conflicting registrations",()=>{
+  const dem={epsg:6339,epoch:2010,model:"geoid12b"};
+  assert.equal(traceConflict(dem,{...dem}),"");
+  assert.equal(traceConflict(undefined,dem),"");
+  assert.match(traceConflict(dem,{...dem,epoch:2018}),/epochs differ/);
+  assert.match(traceConflict(dem,{...dem,model:"geoid18"}),/Geoids differ/);
 });
 
 test("control CSV validates complete files, geographic and projected forms, and exports auditable results",()=>{

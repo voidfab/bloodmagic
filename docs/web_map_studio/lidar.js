@@ -1,4 +1,4 @@
-import {cloudFrame,clipLine,stations,groundTrace} from "./section.js";
+import {cloudFrame,clipLine,stations,groundTrace,traceConflict} from "./section.js";
 import {GRID} from "./survey.js";
 import {nadZone,fromGrid} from "./reference.js";
 import {unpack} from "./pmtiles.js";
@@ -788,7 +788,9 @@ export class Lidar {
     set("slice-y",line?line.start.toFixed(0)+"–"+line.end.toFixed(0)+" m":y.toFixed(1));
     $("slice-dem").hidden=!(line && this.cached.trace);
     $("cloud-chart").setAttribute("aria-label",line?"Laser returns by station from A to B, in metres.":"West to east cross-section of laser returns.");
-    set("slice-note",line ? "Distance along the line in the cloud grid. "+(this.frame.approximate?"Approximate NAD83 to WGS 84 alignment.":"") : "");
+    const conflict=line && GRID.unit==="NAVD88" && this.cloud.vertical===5703 && traceConflict(GRID.registration,this.cloud.registration);
+    const alignment=line && this.frame.approximate?" Approximate NAD83 to WGS 84 alignment.":"";
+    set("slice-note",line?(conflict||"Distance along the line in the cloud grid.")+alignment:"");
     $("slice-note").hidden=!line;
     set("slice-span",(2*half).toFixed(1)+unit);
     set("slice-at-val",$("slice-at").value+"%");set("slice-width-val",(2*half).toFixed(1)+unit);

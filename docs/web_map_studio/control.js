@@ -203,19 +203,25 @@ export class SurveyControl{
     }
     $("to").onchange=$("model").onchange=()=>this.refresh();
     $("format").onclick=()=>{
-      try{
-        const {lon,lat}=this.measurement();
-        if(this.projected){
-          $("x").value=decimal(lon,11);$("y").value=decimal(lat,11);
-        }else{
-          const grid=sourceGrid(this.wasm,lon,lat);
-          if(!grid)throw new Error("No NAD83(2011) UTM zone here.");
-          $("x").value=decimal(grid[0],5);$("y").value=decimal(grid[1],5);
-          $("zone").value=grid[2];
-        }
-        this.setGrid(!this.projected);
-        this.refresh();
-      }catch(e){message("error",e.message);}
+      const x=$("x").valueAsNumber,y=$("y").valueAsNumber;
+      const next=!this.projected;
+      const xy=next?sourceGrid(this.wasm,x,y):fromGrid(this.wasm,x,y,+$("zone").value);
+      if(xy){
+        if(next)$("zone").value=xy[2];
+        $("x").value=decimal(xy[0],next?5:11);
+        $("y").value=decimal(xy[1],next?5:11);
+      }else{
+        // Incomplete inputs must not trap a user in one format or
+        // cause metres to be interpreted as degrees.
+        this.index=-1;$("site").value="-1";
+        $("x").value="";$("y").value="";
+      }
+      this.setGrid(next);
+      this.refresh();
+      if(!xy){
+        message("error","No conversion available. Enter "+(next?"easting and northing in the selected zone.":"longitude and latitude in degrees."));
+        $("y").focus();
+      }
     };
     $("locate").onclick=()=>{
       const match=this.terrain(this.result);
