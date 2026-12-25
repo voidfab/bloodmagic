@@ -194,7 +194,7 @@ export function matchControls(dialog,map,active,path,location,finish){
       metres(Math.hypot(marks[0].x-marks[1].x,marks[0].y-marks[1].y)):"—");
     set("matchMapM",solved?metres(solved.map):"—");
     set("matchBearing",solved?(+solved.site.bearing.toFixed(5)%360).toFixed(5)+"°":"—");
-    const diff=solved?+solved.difference.toFixed(3):0;
+    const diff=solved?(+solved.difference.toFixed(3)||0):0;
     const delta=(diff>0?"+":"")+metres(diff);
     set("matchDifference",solved?delta:"—");
     set("matchResidual",solved?"Map − plan   "+delta:"");

@@ -67,6 +67,69 @@ async function run(browser){
     }
   }
 
+
+  async function sheetCheck(){
+    await p.goto(base+"?site=sheet");
+    await p.waitForSelector("#siteLayer",{timeout:60000});await tileReady();await delay();
+    const initial=await state();
+    assert.equal(initial.site.sample,true);
+    assert.equal(initial.levels.length,3);assert.equal(initial.active,1);
+    assert.equal(initial.levels.reduce((n,l)=>n+l.edges,0),358);
+    for(const l of initial.levels){
+      assert.deepEqual(l.image,[2400,3000]);assert.ok(l.calibrated);
+      assert.equal(l.registration.scale,1/60);
+    }
+    assert.equal(await p.inputValue("#siteAngle"),"270");
+    const luminance=()=>p.evaluate(()=>{
+      const c=document.getElementById("siteBase");
+      // Read a copy. Repeated readback of the live canvas can switch its
+      // drawing backend and change antialiasing on the base map.
+      const sample=document.createElement("canvas");
+      sample.width=c.width;sample.height=c.height;
+      const ctx=sample.getContext("2d",{willReadFrequently:true});
+      ctx.drawImage(c,0,0);
+      const data=ctx.getImageData(0,0,c.width,c.height).data;
+      let sum=0;
+      for(let i=0;i<data.length;i+=28)sum+=data[i]+data[i+1]+data[i+2];
+      return sum;
+    });
+    const ink=await luminance();
+    await trigger("siteLayer","off");await tileReady();
+    assert.ok(await p.isDisabled("#siteFade"));
+    const off=await luminance();assert.ok(ink>off);
+    await trigger("siteLayer","paper");await trigger("siteFade",100);await tileReady();
+    assert.ok(await luminance()>ink);
+    await trigger("siteFade",0);await tileReady();
+    assert.equal(await luminance(),off);
+    await trigger("siteFade",60);await click("#siteWire");await tileReady();
+    await trigger("siteLevel",2);await tileReady();
+    const upper=await luminance();
+    await trigger("siteLayer","off");await tileReady();assert.ok(await luminance()<upper);
+    await trigger("siteLayer","paper");await tileReady();
+    const [out]=await Promise.all([p.waitForEvent("download"),p.click("#siteImage")]);
+    const png=fs.readFileSync(await out.path());
+    assert.equal(Math.max(png.readUInt32BE(16),png.readUInt32BE(20)),4096);
+    await click("#sitePair");await tileReady();
+    assert.equal(await p.textContent("#matchDifference"),"0.000 m");
+    await click("#matchBack");await tileReady();
+    assert.equal(await p.getAttribute("#siteWire","aria-pressed"),"true");
+    for(const width of [320,393,511,615,805,811,980,1050,1250,1251,1432]){
+      await p.setViewportSize({width,height:842});await delay();
+      const fit=await p.evaluate(()=>[".site-source","#siteSheetTools","#dialogBody"].every(
+        s=>{const el=document.querySelector(s);return el.scrollWidth<=el.clientWidth+2;}));
+      assert.ok(fit,"Overlay controls at "+width);
+      assert.ok((await p.locator("#siteFade").boundingBox()).width>=80);
+    }
+    await click("#dismiss");await valid();
+    const project=await download("project");
+    assert.equal(JSON.parse(project).references.length,3);
+    await importFile("sheets.blueprint.json",project);await valid();
+    assert.deepEqual((await state()).levels,initial.levels);
+    await click("#open");await click("#placedPDF");await p.waitForSelector("#siteLayer",{timeout:60000});
+    await tileReady();await click("#dismiss");await valid();
+    await click("#undo");assert.deepEqual((await state()).levels,initial.levels);
+  }
+
   async function controlCheck(){
     await p.goto(base+"?site=match");await tileReady();await delay();
     const get=async id=>+await p.inputValue("#"+id);
@@ -368,8 +431,9 @@ async function run(browser){
   await click("#cancel");
   await click("#help");await p.keyboard.press("Escape");
   assert.equal(await p.isVisible("#dialog"),false);
+  await sheetCheck();
   assert.deepEqual(errors,[]);
-  console.log("Blueprint Studio passed ("+(usingWK?"WebKit":"Chrome")+"). Local imports, tracing, matched control, 3D site placement, Map Atlas handoff, history, ten exports and responsive views.");
+  console.log("Blueprint Studio passed ("+(usingWK?"WebKit":"Chrome")+"). Local imports, tracing, matched control, registered PDF overlays, 3D site placement, Map Atlas handoff, history, ten exports and responsive views.");
 }
 
 (async()=>{

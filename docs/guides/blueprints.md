@@ -1,12 +1,14 @@
 # Blueprints and multilevel wireframes
 
-[Open Blueprint Studio](../web_blueprint_studio/) · [Plan](../web_blueprint_studio/?mode=1) · [Wireframe](../web_blueprint_studio/?mode=2) · [3D site](../web_blueprint_studio/?site=3d) · [Match two points](../web_blueprint_studio/?site=match) · [API](../api/bm_map_plans.html)
+[Open Blueprint Studio](../web_blueprint_studio/) · [Plan](../web_blueprint_studio/?mode=1) · [Wireframe](../web_blueprint_studio/?mode=2) · [3D site](../web_blueprint_studio/?site=3d) · [Match two points](../web_blueprint_studio/?site=match) · [Placed PDF](../web_blueprint_studio/?site=sheet) · [API](../api/bm_map_plans.html)
 
 Pick **Transfer deck** in the Pier 09 sample. The orange lines in the wireframe belong to that sheet. Choose a member in 3D to select its path in the plan. Drag a square handle in the plan to move a vertex. **Undo** restores the original.
 
 Use **Separate** to pull the levels apart for inspection. **Isolate level** limits the wireframe to the current floor. The eye beside a floor controls its 3D visibility. Plan editing remains available on hidden floors. Choose **Start orbit** for a slow turntable view. Drag in the wireframe to take over the orbit, Shift-drag to pan, and scroll or pinch to zoom. **Fit** frames both views.
 
 ## Trace a practice sheet
+
+[Inspect a completed example](../web_blueprint_studio/?site=sheet) or choose **Open → Open placed example**. The studio renders all three pages of the pump annex, pairs them with editable practice traces and places them on the Seattle waterfront. Change the level to see the matching sheet. Try **3D**, then select **Upper beams**. Close the site view to edit the traces. The location and structure are illustrative.
 
 The [pump annex PDF](../web_blueprint_studio/samples/pump-annex.pdf) has three schematic sheets. Each has a 20,000 mm dimension and the same grid. The [practice DXF](../web_blueprint_studio/samples/pump-annex.dxf) provides separate CAD linework. Both files are also available from **Open**.
 
@@ -63,6 +65,14 @@ Use **Site → Match two points** when you can identify the same pair on the dra
 4. **Use placement** anchors A and sets the direction from A to B. The scale stays fixed. Review the result and choose **Apply to project**. **Back** discards the proposed match. Save a project to retain both marks. Editing the origin or bearing manually clears the second mark.
 
 A distance match alone cannot establish accuracy. Check a third independent mark. If lengths disagree, check the control coordinates and the calibration on the original sheet.
+
+### Compare a sheet with the map
+
+A calibrated PDF page or image appears on the map together with its traced lines. This also works before you trace the first line. Pick **Blueprint ink** for light lines on a dark map or **Original scan** for paper colours. Reduce the opacity to check features against aerial imagery. Choose **Hide sheet** to see the traces alone.
+
+The active sheet lies on the project zero plane in both **Plan** and **3D**. Each level keeps its own registration. **Fit** in the plan view includes the bounds of the visible sheet. Hiding it before choosing **Fit** frames the traced geometry instead. The original file stays on the device.
+
+**Site PNG** includes everything visible on the sheet, including margins and title blocks. Hide the sheet before exporting if those contain sensitive details. **Save project** preserves the full embedded scans even when hidden. The GeoJSON files and the Map Atlas handoff contain vector geometry without the scanned sheets.
 
 ### Inspect the structure on the map
 

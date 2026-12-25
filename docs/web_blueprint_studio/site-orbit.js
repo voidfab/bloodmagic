@@ -168,9 +168,9 @@ function levelMarks(c,w,h,f,layers,active){
   c.restore();
 }
 
-export function drawStructure(c,w,h,model,f,active){
+export function drawStructure(c,w,h,model,f,active,sheet=false){
   prepare(model,f);
-  c.fillStyle="#030b108c";c.fillRect(0,0,w,h);
+  c.fillStyle=sheet?"#030b1055":"#030b108c";c.fillRect(0,0,w,h);
   c.save();c.translate(f.x,f.y);c.scale(f.k,f.k);
   c.lineJoin="round";c.lineCap="round";
   shadows(c,model,f);

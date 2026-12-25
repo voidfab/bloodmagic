@@ -1,5 +1,5 @@
-// Load the worker only for a local PDF. Rasterize just the selected page,
-// preserving that reference in the project even when the source is absent.
+// Only the PDF picker and the placed PDF example load this worker.
+// A saved project carries the raster references and can reopen offline.
 import * as pdfjs from "./vendor/pdfjs/pdf.min.mjs";
 import {rasterLevel} from "./raster.js";
 import {limit} from "./geometry.js";
@@ -8,13 +8,59 @@ import {check} from "./vector.js";
 const url=p=>new URL("./vendor/pdfjs/"+p,import.meta.url).href;
 pdfjs.GlobalWorkerOptions.workerSrc=url("pdf.worker.min.mjs");
 
+function openPDF(data){
+  return pdfjs.getDocument({data,enableXfa:false,stopAtErrors:true,
+    cMapUrl:url("cmaps/"),cMapPacked:true,standardFontDataUrl:url("standard_fonts/"),
+    iccUrl:url("iccs/"),wasmUrl:url("wasm/"),maxImageSize:limit.pixels,useWorkerFetch:true});
+}
+
+function paint(canvas,page,viewport){
+  canvas.width=Math.ceil(viewport.width);canvas.height=Math.ceil(viewport.height);
+  return page.render({canvasContext:canvas.getContext("2d"),viewport,annotationMode:pdfjs.AnnotationMode.DISABLE});
+}
+
+async function reference(canvas,name,images){
+  const blob=await new Promise(resolve=>canvas.toBlob(resolve,"image/png"));
+  canvas.width=canvas.height=0;
+  check(blob,"Page exceeds the browser canvas limit. Choose a smaller size.");
+  const floor=await rasterLevel(blob,name,images);
+  floor.source="PDF · "+name.slice(0,90);
+  return floor;
+}
+
+// Render one sample sheet at a time. The page coordinates below correspond
+// to the original drawing in scripts/build_blueprint_samples.py.
+export async function annexSheets(images,signal,progress){
+  const r=await fetch("samples/pump-annex.pdf",{signal});
+  check(r.ok,"Could not open the pump annex PDF.");
+  const job=openPDF(new Uint8Array(await r.arrayBuffer()));
+  const destroy=()=>job.destroy().catch(()=>{});
+  signal.addEventListener("abort",destroy,{once:true});
+  try{
+    const pdf=await job.promise;
+    const levels=[];
+    for(let i=1;i<=3;i++){
+      if(signal.aborted)return;
+      progress(i);
+      const page=await pdf.getPage(i),canvas=document.createElement("canvas");
+      const viewport=page.getViewport({scale:5});
+      check(viewport.width===2400&&viewport.height===3000,"Unexpected practice sheet dimensions.");
+      await paint(canvas,page,viewport).promise;
+      levels.push(await reference(canvas,"pump-annex · "+i,images));
+      page.cleanup();
+    }
+    return levels;
+  }finally{
+    signal.removeEventListener("abort",destroy);
+    if(!signal.aborted)await destroy();
+  }
+}
+
 export async function choosePage(file,dialog,alive,install){
   const {$,set,warn,scene}=dialog.ui;
   const data=new Uint8Array(await file.arrayBuffer());
   if(!alive())return;
-  const job=pdfjs.getDocument({data,enableXfa:false,stopAtErrors:true,
-    cMapUrl:url("cmaps/"),cMapPacked:true,standardFontDataUrl:url("standard_fonts/"),
-    iccUrl:url("iccs/"),wasmUrl:url("wasm/"),maxImageSize:limit.pixels,useWorkerFetch:true});
+  const job=openPDF(data);
   let task=null,generation=0;
   dialog.afterClose=()=>{
     generation++;task?.cancel();
@@ -54,17 +100,12 @@ export async function choosePage(file,dialog,alive,install){
       const scale=full?factor:Math.min(620/width,420/height);
       const viewport=page.getViewport({scale});
       const canvas=full?document.createElement("canvas"):$("thumbnail");
-      canvas.width=Math.ceil(viewport.width);canvas.height=Math.ceil(viewport.height);
       set("pdfSize",(full?"Rendering · ":"Output · ")+Math.ceil(width*factor)+" × "+Math.ceil(height*factor)+" px");
-      task=page.render({canvasContext:canvas.getContext("2d"),viewport,annotationMode:pdfjs.AnnotationMode.DISABLE});
+      task=paint(canvas,page,viewport);
       await task.promise;
       if(!full||id!==generation||!alive())return;
-      const blob=await new Promise(resolve=>canvas.toBlob(resolve,"image/png"));
-      check(blob,"Page exceeds the browser canvas limit. Choose a smaller size.");
-      if(!alive())return;
       const name=file.name.replace(/\.pdf$/i,"")+" · "+index;
-      const floor=await rasterLevel(blob,name,scene.images);
-      floor.source="PDF · "+name.slice(0,90);
+      const floor=await reference(canvas,name,scene.images);
       if(alive())install(floor);
     }catch(e){
       if(alive()&&id===generation)warn(e.message);

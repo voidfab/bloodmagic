@@ -4,6 +4,7 @@ import {Camera,TilePool,openArchive} from "../web_map_studio/tile-source.js";
 import {drawBase,scaleBar} from "../web_map_studio/sheet-paint.js";
 import {gestures,context,mono} from "../web_map_studio/atlas.js";
 import {clamp} from "./geometry.js";
+import {drawSheet,registerSheet} from "./site-sheet.js";
 import {planPoints} from "./site-data.js";
 import {drawStructure,fitSite,orbitFrame,orbitText,pickStructure,siteModel} from "./site-orbit.js";
 
@@ -31,6 +32,7 @@ export class SiteMap{
   constructor(base,overlay,onEdit,onStatus){
     this.ready=true;this.base=base;this.overlay=overlay;this.onEdit=onEdit;this.onStatus=onStatus;
     this.cam=new Camera(world);
+    this.sheet=null;this.layer="ink";this.opacity=.85;
     this.grid=new Camera(world);
     this.in3D=false;this.az=32*radians;this.el=35*radians;
     this.cam.maxZoom=24;
@@ -40,7 +42,7 @@ export class SiteMap{
     this.refresh();
   }
   close(){
-    this.interrupt();this.ready=false;this.pool?.close();this.observer.disconnect();
+    this.interrupt();this.sheet=null;this.ready=false;this.pool?.close();this.observer.disconnect();
     cancelAnimationFrame(this.frame);
   }
   use(archive){
@@ -81,6 +83,13 @@ export class SiteMap{
     }
     drawBase(c,W,H,source,tiles,pool,view);
     c.restore();
+    if(this.sheetVisible()){
+      try{drawSheet(c,this.sheet,cam,f,this.layer==="ink",this.opacity,!!target);}
+      catch(e){
+        if(target)throw e;
+        this.sheet=null;this.sheetIssue=e.message;this.onSheetError(e.message);
+      }
+    }
     const rows=tiles.map(t=>pool.cache.get(t.key));
     const loading=rows.some(r=>!r),failed=rows.find(r=>r?.error);
     const grid=!tiles.length||rows.every(r=>r?.missing);
@@ -90,6 +99,9 @@ export class SiteMap{
       return;
     }
     this.onStatus(!pool?"Grid":loading?"Loading tiles…":failed?"Tile error":grid?"Grid · outside tile coverage":"Z "+cam.zoom.toFixed(2),!!failed,loading);
+  }
+  sheetVisible(){
+    return this.sheet&&this.layer!=="off"&&this.opacity>0;
   }
   modelReady(){
     return !!this.site&&this.rows?.length>0&&this.rows.every(row=>row.l.calibrated);
@@ -140,8 +152,14 @@ export class SiteMap{
   set(scene,pos,path){
     const sameOrigin=pos&&this.site&&["x","y","lon","lat"].every(k=>this.site[k]===pos[k]);
     const same=sameOrigin&&pos.bearing===this.site.bearing&&pos.height===this.site.height;
+    const reload=!same||this.scene?.floor!==scene.floor;
     this.site=pos;
     this.scene=scene;
+    if(reload&&(scene.image||this.sheet||this.sheetIssue)){
+      this.drawKey=null;this.sheetIssue=null;
+      try{this.sheet=registerSheet(scene.kernel,scene.floor,pos,scene.image);}
+      catch(e){this.sheet=null;this.sheetIssue=e.message;}
+    }
     if(this.in3D&&!sameOrigin)this.planView=null;
     this.selected=path?.id;
     this.paths=[];this.features=[];this.framePoints=[];
@@ -174,8 +192,9 @@ export class SiteMap{
     if(!this.site)return this.coverage();
     const {lon,lat}=this.site;
     this.cam.set([lon,lat],18.4);
-    if(this.framePoints.length>1&&this.framePoints.every(p=>Math.abs(p[0]-lon)<180&&Math.abs(p[1])<=cap)){
-      this.cam.fit(this.framePoints,Math.max(44,Math.min(this.cam.w,this.cam.h)*.23));
+    const points=this.sheetVisible()?this.framePoints.concat(this.sheet.root.corners):this.framePoints;
+    if(points.length>1&&points.every(p=>Math.abs(p[0]-lon)<180&&Math.abs(p[1])<=cap)){
+      this.cam.fit(points,Math.max(44,Math.min(this.cam.w,this.cam.h)*(this.sheetVisible() ? .14 : .23)));
       this.cam.zoom=Math.min(this.cam.zoom,21);
     }
     this.refresh();
@@ -254,11 +273,11 @@ export class SiteMap{
     const {cam}=this;
     if(!output){this.origin=null;this.handle=null;}
     if(f){
-      drawStructure(c,w,h,this.model,f,this.scene.doc.active);
+      drawStructure(c,w,h,this.model,f,this.scene.doc.active,this.sheetVisible());
       if(!output)this.onAngles(orbitText(f));
     }else if(this.site){
       const pos=this.site;
-      renderSite(c,this,output);
+      renderSite(c,this,output,this.sheetVisible());
       if(!output&&!this.match){
         this.origin=pixel(cam,[pos.lon,pos.lat]);
         const [x,y]=this.origin;
@@ -273,7 +292,7 @@ export class SiteMap{
   }
 }
 
-function renderSite(c,{paths,features,cam,selected},output){
+function renderSite(c,{paths,features,cam,selected},output,hasSheet){
   const fine=new Path2D(),picked=new Path2D(),marks=new Path2D();
   let fill=false;
   for(const {line,offset} of paths){
@@ -294,7 +313,7 @@ function renderSite(c,{paths,features,cam,selected},output){
   c.save();c.lineJoin="round";c.lineCap="round";
   c.strokeStyle="#061114b0";c.lineWidth=3.5;c.stroke(fine);
   c.strokeStyle=cyan;c.lineWidth=1.15;c.stroke(fine);
-  if(fill){c.fillStyle="#ff713d50";c.fill(picked,"evenodd");}
+  if(fill){c.fillStyle=hasSheet?"#ff713d22":"#ff713d50";c.fill(picked,"evenodd");}
   c.lineWidth=5;c.strokeStyle="#0c0e11";c.stroke(picked);
   c.strokeStyle=orange;c.lineWidth=2.4;c.stroke(picked);
   c.lineWidth=2;c.strokeStyle=dark;c.stroke(marks);

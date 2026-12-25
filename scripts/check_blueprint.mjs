@@ -8,6 +8,8 @@ import {mapPath,siteFeature,siteWire} from "../docs/web_blueprint_studio/site-da
 import {importPlan} from "../docs/web_map_studio/planning.js";
 import {fitSite,mapBasis,orbitFrame,pickStructure,siteModel} from "../docs/web_blueprint_studio/site-orbit.js";
 import {Camera,world} from "../docs/web_map_studio/tile-source.js";
+import {annex} from "../docs/web_blueprint_studio/annex.js";
+import {registerSheet,sheetPatches} from "../docs/web_blueprint_studio/site-sheet.js";
 import {siteControl} from "../docs/web_blueprint_studio/geometry.js";
 import {example} from "../docs/web_blueprint_studio/example.js";
 import {pack,unpack} from "../docs/web_blueprint_studio/project.js";
@@ -411,4 +413,71 @@ test("Paired control refuses invalid or coincident marks and keeps example prove
   assert.equal(wasm.plans_baseline(0,0,0,1,0,0,0,180,0),0);
   assert.equal(wasm.plans_baseline(0,0,0,0,0,0,0,2,3),0);
   assert.equal(wasm.plans_baseline(0,0,0,2,0,0,NaN,2,3),0);
+});
+
+test("A scan's top row, rotated axes and traces agree on the map and in 3D",()=>{
+  const floor=level("Page");
+  floor.reference={width:3200,height:4000};
+  floor.reg={axis:[.8,.6],origin:[1600,2000],scale:.0125};
+  for(const mark of [tie,{...tie,lat:-74,lon:179.99999,bearing:211.5}]){
+    const raster=registerSheet(kernel,floor,mark,{});
+    const {cam,model}=mappedModel(mark);
+    cam.pan(13,7);
+    for(const pose of [null,orbitFrame(model,cam,.68,.45)]){
+      let n=0;
+      sheetPatches(raster,cam,pose,4,(patch,a,b,c,d,x,y)=>{
+        n++;
+        for(const [u,v] of [[0,0],[.5,.5],[1,0],[0,1],[1,1],[.7,.3]]){
+          const sx=patch.x+u*patch.w,sy=patch.y+v*patch.h;
+          const xy=local(floor.reg,[sx,raster.height-sy]);
+          const ll=kernel.locate(Float64Array.of(...xy,0),mark);
+          const [lon,lat]=world(ll),[ox,oy]=pose?.origin??[cam.x,cam.y];
+          const mx=(lon-ox-Math.round(lon-ox))*cam.scale,my=(lat-oy)*cam.scale;
+          const px=cam.w/2+(pose?pose.a*mx+pose.c*my:mx);
+          const py=cam.h/2+(pose?pose.b*mx+pose.d*my:my);
+          const dx=patch.w*(u-.5),dy=patch.h*(v-.5);
+          assert.ok(4*Math.hypot(x+a*dx+c*dy-px,y+b*dx+d*dy-py)<.26);
+        }
+      });
+      assert.ok(n>0);
+    }
+  }
+});
+
+test("High latitude sheets subdivide at print zoom and skip off-screen work",()=>{
+  const mark={...tie,lat:80};
+  const floor=level("Raster");
+  floor.reference={width:4096,height:4096};
+  floor.reg={axis:[1,0],origin:[2048,2048],scale:1};
+  const raster=registerSheet(kernel,floor,mark,{});
+  const {cam}=mappedModel(mark);
+  cam.set([mark.lon,mark.lat],13);
+  let patches=0;
+  sheetPatches(raster,cam,null,4,p=>{
+    patches++;
+    assert.ok(p.error*cam.scale*4<=.25);
+  });
+  assert.ok(patches>1);
+  cam.set([0,0],15);
+  sheetPatches(raster,cam,null,4,()=>assert.fail("off screen"));
+  assert.equal(registerSheet(kernel,floor,mark,null),null);
+  assert.equal(registerSheet(kernel,{...floor,calibrated:false},mark,{}),null);
+  assert.throws(()=>registerSheet(kernel,floor,{...mark,lat:85.05},{}),/latitude limit/);
+});
+
+test("The three-sheet practice model aligns A1 and E7 and leaves the central void open",()=>{
+  const pages=[1,2,3].map(()=>({...level(),reference:{width:2400,height:3000,data:""}}));
+  const doc=annex(kernel,pages);
+  assert.ok(doc.site.sample&&doc.site.height===null);
+  near(doc.site.bearing,270,1e-7);
+  for(const l of doc.levels){
+    assert.deepEqual(local(l.reg,[500,640]),[0,0]);
+    assert.deepEqual(local(l.reg,[1700,2440]),[20,30]);
+  }
+  const model=siteModel(kernel,visible(new Drawing(kernel,doc)),doc.site);
+  const decks=model.layers[1].g.paths.filter(p=>p.role==="deck"&&!p.detail);
+  assert.ok(decks.some(p=>area(p.points)===120));
+  assert.ok(decks.every(p=>area(p.points)<125));
+  assert.equal(model.layers[2].decks.length,0);
+  near(model.high,13.2);
 });

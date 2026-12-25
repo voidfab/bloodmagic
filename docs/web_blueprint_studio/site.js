@@ -14,6 +14,15 @@ const panel=`<section class="site-left">
     </select>
     <button id="siteLocal">Open PMTiles</button>
     <input type="file" accept=".pmtiles" id="siteFile" hidden>
+    <div id="siteSheetTools" hidden>
+      <select id="siteLayer" aria-label="Registered sheet">
+        <option value="ink">Blueprint ink</option>
+        <option value="paper">Original scan</option>
+        <option value="off">Hide sheet</option>
+      </select>
+      <input type="range" id="siteFade" min="0" max="100" step="1" aria-label="Sheet opacity">
+      <span id="sitePercent"></span>
+    </div>
     <span class="spring"></span>
     <span id="siteStatus"></span>
     <button id="siteExtent" title="Fit the archive">Extent</button>
@@ -91,15 +100,23 @@ export function placement(dialog,view="plan"){
   const rows=visible(scene,opts.solo);
   const shown=new Set(rows.map(r=>r.i));
   let localFile,controller,active,path,location,problem,second=doc.site?.second,example=false;
+  const precise={};
+  let exporting=false;
+  function imageState(){
+    const issue=map.sheetIssue&&map.layer!=="off"&&map.opacity>0;
+    $("siteImage").disabled=exporting||!location||!!controller||!!issue||!!problem||
+      $("siteMap").getAttribute("aria-busy")==="true"||$("siteStatus").classList.contains("bad");
+  }
   const map=new SiteMap($("siteBase"),$("siteMap"),edit,(status,failed,busy)=>{
     if(controller)return;
     set("siteStatus",status);
     $("siteStatus").classList.toggle("bad",failed);
     $("siteMap").setAttribute("aria-busy",String(busy));
     if(failed)map.match?.notice("Some map tiles could not be opened.");
-    $("siteImage").disabled=!location||busy||failed;
+    imageState();
   });
   map.rows=rows;
+  map.onSheetError=()=>guidance();
   map.onAngles=v=>set("siteAngles",v);
   map.onLevel=i=>{
     if(i===active.doc.active)return;
@@ -124,15 +141,15 @@ export function placement(dialog,view="plan"){
       (on?"  /  "+code(active.doc.active):""));
   };
   $("siteImage").onclick=async()=>{
-    const button=$("siteImage"),note=$("siteNote");
+    const note=$("siteNote");
     const prefix=basename(doc)+"-"+code(active.doc.active)+"-site"+(map.in3D?"-3d":"");
     const credit=$("siteCredit");
     try{
-      button.disabled=true;
+      exporting=true;imageState();
       const image=await sitePNG(map,credit.hidden?"":credit.textContent);
       if(map.ready&&dialog.dialog.open)download(prefix+".png",image);
     }catch(e){note.textContent=e.message;note.classList.add("bad");}
-    finally{button.disabled=!location;}
+    finally{exporting=false;if(map.ready)imageState();}
   };
   function inspect(){
     try{
@@ -149,7 +166,11 @@ export function placement(dialog,view="plan"){
   };
 
   function level(i){
-    active={kernel:scene.kernel,doc:{...doc,active:i},floor:doc.levels[i],current:scene.parts[i]};
+    const floor=doc.levels[i];
+    const image=floor.reference&&floor.calibrated?scene.images.get(floor.reference):null;
+    active={kernel:scene.kernel,doc:{...doc,active:i},floor,current:scene.parts[i],image};
+    show("siteSheetTools",!!image);
+    $("siteImage").title=image?"Save a 4K image including the visible sheet":"Save a 4K image with map credit";
     path=mapPath(active,i===doc.active?opts.selected:-1);
     $("siteVertex").disabled=!path;
     $("sitePair").disabled=!active.floor.calibrated;
@@ -160,14 +181,17 @@ export function placement(dialog,view="plan"){
   }
   function write(p){
     for(const [k,value] of Object.entries(p)){
-      if(fields[k])$(fields[k]).value=value??"";
+      if(!fields[k])continue;
+      precise[k]=value;
+      const places=k==="lon"||k==="lat"?9:6;
+      $(fields[k]).value=value==null?"":num(value,places);
     }
   }
   function validate(){
     const q={sample:example,second};
     for(const [k,id] of Object.entries(fields)){
       const field=$(id);
-      q[k]=k==="height"&&field.value===""&&!field.validity.badInput?null:field.valueAsNumber;
+      q[k]=k==="height"&&field.value===""&&!field.validity.badInput?null:(precise[k]??field.valueAsNumber);
     }
     return siteControl(q);
   }
@@ -177,7 +201,7 @@ export function placement(dialog,view="plan"){
       location=validate();
       if(solve&&second){
         location=scene.kernel.baseline(location,second,location.height,example).site;
-        $("siteAngle").value=location.bearing;
+        write({bearing:location.bearing});
       }
     }
     catch(e){problem=e.message;location=null;}
@@ -187,7 +211,6 @@ export function placement(dialog,view="plan"){
     set("siteMode",mark);
     set("siteReadout",ok?num(location.lat,7)+"°  /  "+num(location.lon,7)+"°":"");
     $("siteApply").disabled=!ok;
-    $("siteImage").disabled=!ok||!!controller||$("siteMap").getAttribute("aria-busy")==="true";
     $("site2d").disabled=!(ok&&active.floor.calibrated&&path);
     $("siteAtlas").disabled=!!controller||$("site2d").disabled;
     const wire=rows.length&&rows.every(r=>r.l.calibrated);
@@ -201,13 +224,17 @@ export function placement(dialog,view="plan"){
     if(!active)return;
     const wire=rows.length&&rows.every(r=>r.l.calibrated);
     const mark=map.in3D?"Orange marks the selected level.":"Orange marks the plan feature.";
-    const info=problem||(!active.floor.calibrated?"Set the scale of this sheet to map its paths.":
+    const sheet=map.layer!=="off"&&map.opacity>0;
+    const issue=problem||(sheet&&map.sheetIssue);
+    const info=issue||(!active.floor.calibrated?"Set the scale of this sheet to map its paths.":
+      !path&&map.sheetVisible()?"The sheet is at project zero. Trace a feature in the plan to export GeoJSON.":
       !path?"Select or trace a plan feature to map it.":
       !wire?"Show calibrated levels to export 3D.":
       location?.height==null?mark+" Add an ellipsoid height to export 3D GeoJSON.":
       mark+" The wireframe includes "+rows.length+" visible "+(rows.length===1?"level.":"levels."));
     set("siteNote",info);
-    $("siteNote").classList.toggle("bad",!!problem);
+    $("siteNote").classList.toggle("bad",!!issue);
+    imageState();
   }
   function edit(p){
     second=undefined;
@@ -235,6 +262,7 @@ export function placement(dialog,view="plan"){
   async function source(value,focus=false){
     controller?.abort();controller=null;
     map.use(null);show("siteCredit",false);
+    $("siteStatus").classList.remove("bad");
     $("siteSource").value=value;
     set("siteAtlas",value==="local"?"Open feature and map in Atlas ↗":"Open in Map Atlas ↗");
     $("siteExtent").disabled=true;
@@ -258,12 +286,15 @@ export function placement(dialog,view="plan"){
         a.href="https://www.openstreetmap.org/copyright";a.textContent="© OpenStreetMap contributors";
         a.target="_blank";a.rel="noopener";$("siteCredit").replaceChildren(a);
       }else set("siteCredit",String(archive.meta.attribution||file.name).replace(/<[^>]+>/g,"").slice(0,150));
-      if(focus){map.to3D(false);map.coverage();}
+      if(focus){
+        if(location&&map.tileCam.contains([location.lon,location.lat]))map.fit();
+        else{map.to3D(false);map.coverage();}
+      }
     }catch(e){
       if(request.signal.aborted||!map.ready)return;
       controller=null;$("siteSource").value="grid";
       $("siteMap").setAttribute("aria-busy","false");
-      $("siteImage").disabled=!location;
+      imageState();
       set("siteStatus","Grid");map.match?.notice(e.message);set("siteNote",e.message);$("siteNote").classList.add("bad");
     }finally{
       if(map.ready&&!controller)$("siteAtlas").disabled=$("site2d").disabled;
@@ -277,6 +308,18 @@ export function placement(dialog,view="plan"){
       download(basename(doc)+"-"+suffix+".geojson",JSON.stringify(content),"application/geo+json");
     }catch(e){set("siteNote",e.message);$("siteNote").classList.add("bad");}
   }
+  function sheetSettings(){
+    map.layer=$("siteLayer").value;
+    map.opacity=$("siteFade").valueAsNumber/100;
+    $("siteFade").disabled=map.layer==="off";
+    set("sitePercent",map.layer==="off"?"Off":$("siteFade").value+"%");
+    map.drawKey=null;map.refresh();guidance();
+  }
+  $("siteLayer").value=opts.ink?"ink":"paper";
+  $("siteFade").value=Math.round(opts.opacity*100);
+  $("siteFade").oninput=$("siteLayer").onchange=sheetSettings;
+  sheetSettings();
+
   $("siteLevel").replaceChildren(...doc.levels.map((l,i)=>new Option(code(i)+" · "+l.name,i)));
   $("siteLevel").value=doc.active;
   level(doc.active);
@@ -304,6 +347,7 @@ export function placement(dialog,view="plan"){
     const position=k==="lon"||k==="lat";
     $(id).oninput=()=>{
       if(position)example=false;
+      delete precise[k];
       if(k!=="height")second=undefined;
       update(false,k==="height");
     };

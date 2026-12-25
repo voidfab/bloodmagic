@@ -93,6 +93,7 @@ export class Dialogs{
       <p>Opening a saved project restores its full stack. Undo returns to the previous drawing.</p>
       <p class="rule"><strong>Pump annex</strong> · Practice sheets</p>
       <div class="row"><button id="samplePDF">Trace a PDF</button><button id="sampleDXF">Import DXF</button></div>
+      <button class="choice" id="placedPDF">Open placed example<span>3 PDF sheets · Map</span></button>
       <div class="row rule"><button id="blank">Blank project</button><button id="example">Pier 09 sample</button></div>`);
     const {$,scene}=this.ui;
     $("browse").onclick=()=>$("file").click();
@@ -105,6 +106,7 @@ export class Dialogs{
         if(this.dialog.open&&generation===this.generation)await this.read(file);
       }catch(e){if(this.dialog.open&&generation===this.generation)this.ui.warn(e.message);}
     };
+    $("placedPDF").onclick=()=>this.annex();
     $("blank").onclick=()=>this.confirm(()=>scene.commit(project()));
     $("example").onclick=()=>this.confirm(()=>scene.commit(example()));
   }
@@ -115,6 +117,27 @@ export class Dialogs{
       const {openFile}=await import("./files.js");
       if(this.dialog.open&&generation===this.generation)await openFile(this,file,destination);
     }catch(e){if(this.dialog.open&&generation===this.generation)warn(e.message);}
+  }
+  async annex(initial=false){
+    const {set,scene,change,warn}=this.ui;
+    const request=new AbortController(),{signal}=request;
+    this.show("Pump annex",'<p id="annexProgress" role="status">Opening the practice PDF…</p><p>The three sheets have editable example traces and a sample location on the Seattle waterfront.</p>');
+    this.afterClose=()=>request.abort();
+    const alive=()=>!signal.aborted&&this.dialog.open;
+    try{
+      const [{annexSheets},{annex},{placement}]=await Promise.all([
+        import("./pdf.js"),import("./annex.js"),import("./site.js")
+      ]);
+      if(!alive())return;
+      const levels=await annexSheets(scene.images,signal,i=>{
+        if(alive())set("annexProgress","Preparing sheet "+i+" of 3…");
+      });
+      if(!alive())return;
+      const doc=annex(scene.kernel,levels);
+      if(change(()=>initial?scene.install(doc):scene.commit(doc),true,true))placement(this,"plan");
+    }catch(e){
+      if(alive()){set("annexProgress","Unable to prepare the practice sheets.");warn(e.message);}
+    }
   }
   async site(view="plan"){
     const version=this.generation;

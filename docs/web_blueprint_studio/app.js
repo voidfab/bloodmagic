@@ -398,6 +398,7 @@ async function boot(){
   switchView(view);
   ready=true;sync();paint();installAPI();
   const site=new URLSearchParams(location.search).get("site");
-  if(site==="3d"||site==="match")await dialogs.site(site);
+  if(site==="sheet")await dialogs.annex(true);
+  else if(site==="3d"||site==="match")await dialogs.site(site);
 }
 boot().catch(err=>{set("prompt",err.message);console.error(err);});
