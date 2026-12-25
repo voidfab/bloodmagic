@@ -1,0 +1,2368 @@
+// SPDX-License-Identifier: MIT
+namespace bm_sat_cdcl
+
+/// Maximum supported number of Boolean variables in a CNF formula.
+pub const MAX_VARS: u64 = 16384u64
+/// Maximum supported number of clauses in a CNF formula.
+pub const MAX_CLAUSES: u64 = 131072u64
+/// Maximum supported number of literals in a single clause.
+pub const MAX_CLAUSE_LITS: u64 = 4096u64
+/// Maximum supported byte size of a DIMACS CNF input document (8 MiB).
+pub const MAX_DIMACS_BYTES: u64 = 8388608u64
+/// Default conflict budget for bounded CDCL solving.
+pub const DEFAULT_CONFLICT_BUDGET: u64 = 100000u64
+/// Default propagation/decision step budget for bounded CDCL solving.
+pub const DEFAULT_STEP_BUDGET: u64 = 5000000u64
+/// Default Luby restart base conflict multiplier.
+pub const DEFAULT_RESTART_BASE: u64 = 32u64
+/// Canonical schema identifier emitted by `snapshot_json`.
+pub const SNAPSHOT_SCHEMA: str = "bm.sat.cdcl.v1"
+
+priv const VAL_UNDEF: u8 = 0u8
+priv const VAL_TRUE: u8 = 1u8
+priv const VAL_FALSE: u8 = 2u8
+
+priv const NO_CLAUSE: u64 = 0xffffffffffffffffu64
+priv const NO_LIT: u64 = 0xffffffffffffffffu64
+priv const NO_VAR: u64 = 0xffffffffffffffffu64
+priv const NO_POS: u64 = 0xffffffffffffffffu64
+
+priv const VAR_DECAY: f64 = 0.95f64
+priv const RESCALE_LIMIT: f64 = 1.0e100f64
+priv const RESCALE_FACTOR: f64 = 1.0e-100f64
+
+priv const FNV32_OFFSET: u64 = 2166136261u64
+priv const FNV32_PRIME: u64 = 16777619u64
+priv const U32_MASK: u64 = 0xffffffffu64
+
+/// Typed error codes returned by DIMACS parsing, formula construction, encoders, and solver operations.
+@derive(Copy, Eq, Show)
+pub enum SatError {
+    /// Input text was empty.
+    EmptyInput,
+    /// Input text exceeded `MAX_DIMACS_BYTES`.
+    InputTooLarge,
+    /// DIMACS problem line (`p cnf <vars> <clauses>`) was missing.
+    MissingHeader,
+    /// More than one DIMACS problem line appeared.
+    DuplicateHeader,
+    /// DIMACS problem line syntax was invalid.
+    MalformedHeader,
+    /// Declared variable count exceeded `MAX_VARS`.
+    VarCountOutOfRange,
+    /// Declared or actual clause count exceeded `MAX_CLAUSES`.
+    ClauseCountOutOfRange,
+    /// Actual clause count did not match the DIMACS header declaration.
+    ClauseCountMismatch,
+    /// Literal token was not a valid signed integer.
+    MalformedLiteral,
+    /// Literal variable index was zero or exceeded `num_vars`.
+    LiteralOutOfRange,
+    /// Clause length exceeded `MAX_CLAUSE_LITS`.
+    ClauseTooLong,
+    /// Trailing literals appeared without a terminating `0`.
+    UnterminatedClause,
+    /// Invalid encoder or solver parameter.
+    InvalidParam,
+}
+
+/// Returns a stable lowercase identifier for `err`.
+pub fn SatError.as_str(err: SatError) -> str {
+    match err {
+        .EmptyInput => "empty_input",
+        .InputTooLarge => "input_too_large",
+        .MissingHeader => "missing_header",
+        .DuplicateHeader => "duplicate_header",
+        .MalformedHeader => "malformed_header",
+        .VarCountOutOfRange => "var_count_out_of_range",
+        .ClauseCountOutOfRange => "clause_count_out_of_range",
+        .ClauseCountMismatch => "clause_count_mismatch",
+        .MalformedLiteral => "malformed_literal",
+        .LiteralOutOfRange => "literal_out_of_range",
+        .ClauseTooLong => "clause_too_long",
+        .UnterminatedClause => "unterminated_clause",
+        .InvalidParam => "invalid_param",
+    }
+}
+
+/// Termination status of a CDCL solver run.
+@derive(Copy, Eq, Show)
+pub enum SatStatus {
+    /// Formula is satisfiable with a valid truth assignment.
+    Sat,
+    /// Formula is unsatisfiable (optionally certified by a RUP proof).
+    Unsat,
+    /// Conflict or step fuel budget was exhausted before convergence.
+    Unknown,
+}
+
+/// Returns the canonical uppercase status string (`SAT`, `UNSAT`, or `UNKNOWN`).
+pub fn SatStatus.as_str(status: SatStatus) -> str {
+    match status {
+        .Sat => "SAT",
+        .Unsat => "UNSAT",
+        .Unknown => "UNKNOWN",
+    }
+}
+
+/// Conjunctive Normal Form (CNF) formula using 1-based signed DIMACS literals.
+pub struct CnfFormula {
+    /// Number of declared Boolean variables (`1..=num_vars`).
+    pub num_vars: u64,
+    /// Clauses, each a list of non-zero signed literals in `[-num_vars..-1] U [1..num_vars]`.
+    pub clauses: Vec<Vec<i64>>,
+}
+
+/// Undirected graph edge with 0-based vertex indices for graph coloring encodings.
+@derive(Copy, Eq)
+pub struct GraphEdge {
+    /// First endpoint vertex index (`0..num_vertices`).
+    pub u: u64,
+    /// Second endpoint vertex index (`0..num_vertices`).
+    pub v: u64,
+}
+
+/// Single step in a DRAT / RUP clausal proof trace.
+pub enum ProofStep {
+    /// Adds a RUP-implied clause (an empty clause certifies `UNSAT`).
+    AddClause { lits: Vec<i64> },
+    /// Deletes a previously active clause from the checker database.
+    DeleteClause { lits: Vec<i64> },
+}
+
+/// Complete DRAT / RUP proof trace emitted during an `UNSAT` CDCL search.
+pub struct RupProof {
+    /// Ordered sequence of clause additions and deletions.
+    pub steps: Vec<ProofStep>,
+    /// `true` when the empty clause was derived as the final refutation.
+    pub derived_empty: bool,
+}
+
+/// Deterministic search configuration and fuel budget for CDCL solving.
+@derive(Copy, Eq)
+pub struct SolveBudget {
+    /// Maximum number of conflicts before returning `Unknown`.
+    pub max_conflicts: u64,
+    /// Maximum number of propagation/decision steps before returning `Unknown`.
+    pub max_steps: u64,
+    /// Base conflict multiplier for Luby restarts (minimum `1`).
+    pub restart_base: u64,
+    /// Enables deterministic Luby restarts.
+    pub enable_restarts: bool,
+    /// Enables recursive self-subsuming learned-clause minimization.
+    pub enable_minimization: bool,
+    /// Enables DRAT/RUP proof recording for every learned and deleted clause.
+    pub record_proof: bool,
+}
+
+/// Deterministic telemetry counters collected during CDCL search.
+@derive(Copy, Eq)
+pub struct SolveStats {
+    /// Number of branching decisions made.
+    pub decisions: u64,
+    /// Number of unit propagations executed.
+    pub propagations: u64,
+    /// Number of conflicts encountered.
+    pub conflicts: u64,
+    /// Number of conflict clauses learned.
+    pub learned_clauses: u64,
+    /// Number of low-utility learned clauses deleted by database reduction.
+    pub deleted_clauses: u64,
+    /// Number of Luby restarts executed.
+    pub restarts: u64,
+    /// Total propagation/decision fuel steps consumed.
+    pub steps: u64,
+}
+
+/// Complete result of a SAT solver execution, including verified model or RUP proof.
+pub struct SolveOutcome {
+    /// Termination status (`Sat`, `Unsat`, or `Unknown`).
+    pub status: SatStatus,
+    /// 1-indexed truth assignment (`model[v]` for `v in 1..=num_vars`) on `Sat`; empty otherwise.
+    pub model: Vec<bool>,
+    /// Recorded DRAT/RUP proof trace (certified on unconditional `Unsat`).
+    pub proof: RupProof,
+    /// Subset of conflicting assumptions when `solve_with_assumptions` returns `Unsat`.
+    pub unsat_core_assumptions: Vec<i64>,
+    /// Deterministic solver telemetry counters.
+    pub stats: SolveStats,
+    /// `true` when `status == Sat` and `verify_model` certified the assignment.
+    pub verified_model: bool,
+    /// `true` when `status == Unsat` and `verify_rup_proof` certified the proof.
+    pub verified_proof: bool,
+}
+
+priv struct Clause {
+    lits: Vec<u64>,
+    learned: bool,
+    lbd: u64,
+    deleted: bool,
+}
+
+/// Stateful incremental CDCL SAT solver supporting 2WL BCP, 1-UIP learning, VSIDS, Luby restarts,
+/// assumption solving, and DRAT/RUP proof logging.
+pub struct CdclSolver {
+    num_vars: u64,
+    original_clauses: Vec<Vec<i64>>,
+    clauses: Vec<Clause>,
+    watches: Vec<Vec<u64>>,
+    assigns: Vec<u8>,
+    level: Vec<u64>,
+    reason: Vec<u64>,
+    phase: Vec<bool>,
+    activity: Vec<f64>,
+    var_inc: f64,
+    heap: Vec<u64>,
+    heap_pos: Vec<u64>,
+    trail: Vec<u64>,
+    trail_lim: Vec<u64>,
+    qhead: u64,
+    seen: Vec<bool>,
+    level_mark: Vec<u64>,
+    level_stamp: u64,
+    ok: bool,
+    budget: SolveBudget,
+    stats: SolveStats,
+    proof_steps: Vec<ProofStep>,
+    proof_derived_empty: bool,
+    active_learnts: u64,
+    max_learnts: u64,
+    orig_clause_count: u64,
+}
+
+// ===========================================================================
+// Low-Level Literal, Hash & Formatting Helpers
+// ===========================================================================
+
+priv fn to_internal_lit(dimacs_lit: i64) -> u64 {
+    if dimacs_lit > 0i64 {
+        ((dimacs_lit - 1i64).to_u64()) << 1u64
+    } else {
+        ((((-dimacs_lit) - 1i64).to_u64()) << 1u64) | 1u64
+    }
+}
+
+priv fn to_dimacs_lit(lit: u64) -> i64 {
+    let v = ((lit >> 1u64) + 1u64).to_i64()
+    if (lit & 1u64) == 0u64 { v } else { -v }
+}
+
+priv fn lit_var(lit: u64) -> u64 {
+    lit >> 1u64
+}
+
+priv fn lit_neg(lit: u64) -> u64 {
+    lit ^ 1u64
+}
+
+priv fn eval_lit(assigns: [u8], lit: u64) -> u8 {
+    let v = assigns[lit >> 1u64]
+    if v == VAL_UNDEF {
+        return VAL_UNDEF
+    }
+    if (lit & 1u64) == 0u64 {
+        v
+    } else if v == VAL_TRUE {
+        VAL_FALSE
+    } else {
+        VAL_TRUE
+    }
+}
+
+priv fn validate_dimacs_lit(lit: i64, num_vars: u64) -> Result<(), SatError> {
+    if lit == 0i64 {
+        return .Err(.LiteralOutOfRange)
+    }
+    let abs_v = if lit > 0i64 { lit.to_u64() } else { (-lit).to_u64() }
+    if abs_v == 0u64 || abs_v > num_vars {
+        return .Err(.LiteralOutOfRange)
+    }
+    .Ok(())
+}
+
+priv fn clone_i64_vec(src: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn clone_u64_vec(src: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn clone_proof_steps(src: [ProofStep]) -> Vec<ProofStep> {
+    let out: Vec<ProofStep> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        match src[i] {
+            .AddClause { lits } => out.push(.AddClause { lits: clone_i64_vec(lits.view_of()) }),
+            .DeleteClause { lits } => out.push(.DeleteClause { lits: clone_i64_vec(lits.view_of()) }),
+        }
+    }
+    move out
+}
+
+priv fn internal_lits_to_dimacs(lits: [u64]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(lits.len())
+    for i in 0u64..lits.len() {
+        out.push(to_dimacs_lit(lits[i]))
+    }
+    move out
+}
+
+priv fn sort_u64_asc(mut xs: Vec<u64>) {
+    let n = xs.len()
+    let i = 1u64
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+/// Canonicalizes a clause: sorts internal literals, deduplicates, and returns `(is_tautology, lits)`.
+priv fn canonicalize_internal(raw: [u64]) -> (bool, Vec<u64>) {
+    let sorted = clone_u64_vec(raw)
+    sort_u64_asc(mut sorted)
+    let out: Vec<u64> = Vec.with_capacity(sorted.len())
+    for i in 0u64..sorted.len() {
+        let lit = sorted[i]
+        if !out.is_empty() {
+            let prev = out[out.len() - 1u64]
+            if prev == lit {
+                continue
+            }
+            if prev == (lit ^ 1u64) {
+                return (true, [])
+            }
+        }
+        out.push(lit)
+    }
+    (false, move out)
+}
+
+priv fn clauses_equal_u64(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn fnv32_mix_u64(h: u64, v: u64) -> u64 {
+    let cur = h
+    for i in 0u64..8u64 {
+        let b = (v >> (i * 8u64)) & 0xffu64
+        cur = ((cur ^ b) * FNV32_PRIME) & U32_MASK
+    }
+    cur
+}
+
+priv fn fnv32_mix_str(h: u64, s: str) -> u64 {
+    let cur = h
+    for i in 0u64..s.len() {
+        cur = ((cur ^ s.byte(i).to_u64()) * FNV32_PRIME) & U32_MASK
+    }
+    ((cur ^ 0xffu64) * FNV32_PRIME) & U32_MASK
+}
+
+priv fn hex_digit_lower(nib: u8) -> u8 {
+    if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+}
+
+priv fn push_u32_hex(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("0x")
+    let masked = v & U32_MASK
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 4u64
+        let nib = ((masked >> shift) & 15u64).to_u8()
+        out.push_byte(hex_digit_lower(nib))
+    }
+}
+
+priv fn push_bool_json(mut out: std.bytes.Bytes, v: bool) {
+    if v {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+// ===========================================================================
+// CnfFormula Methods & DIMACS CNF Codec
+// ===========================================================================
+
+/// Creates an empty CNF formula with `num_vars` declared Boolean variables.
+pub fn CnfFormula.new(num_vars: u64) -> Result<CnfFormula, SatError> {
+    if num_vars > MAX_VARS {
+        return .Err(.VarCountOutOfRange)
+    }
+    .Ok(CnfFormula {
+        num_vars: num_vars,
+        clauses: [],
+    })
+}
+
+/// Validates and appends a clause of signed 1-based DIMACS literals to `formula`.
+pub fn CnfFormula.add_clause(mut formula: CnfFormula, lits: [i64]) -> Result<(), SatError> {
+    if formula.clauses.len() >= MAX_CLAUSES {
+        return .Err(.ClauseCountOutOfRange)
+    }
+    if lits.len() > MAX_CLAUSE_LITS {
+        return .Err(.ClauseTooLong)
+    }
+    let copy: Vec<i64> = Vec.with_capacity(lits.len())
+    for i in 0u64..lits.len() {
+        validate_dimacs_lit(lits[i], formula.num_vars)?
+        copy.push(lits[i])
+    }
+    formula.clauses.push(move copy)
+    .Ok(())
+}
+
+/// Validates variable count, clause count, clause lengths, and all literal bounds of `formula`.
+pub fn CnfFormula.validate(formula: CnfFormula) -> Result<(), SatError> {
+    if formula.num_vars > MAX_VARS {
+        return .Err(.VarCountOutOfRange)
+    }
+    if formula.clauses.len() > MAX_CLAUSES {
+        return .Err(.ClauseCountOutOfRange)
+    }
+    for i in 0u64..formula.clauses.len() {
+        let cl = formula.clauses[i]
+        if cl.len() > MAX_CLAUSE_LITS {
+            return .Err(.ClauseTooLong)
+        }
+        for j in 0u64..cl.len() {
+            validate_dimacs_lit(cl[j], formula.num_vars)?
+        }
+    }
+    .Ok(())
+}
+
+/// Returns the number of clauses in `formula`.
+pub fn CnfFormula.clause_count(formula: CnfFormula) -> u64 {
+    formula.clauses.len()
+}
+
+priv fn is_horiz_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+priv fn is_any_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn parse_u64_span(s: str, start: u64, end: u64) -> Option<u64> {
+    if start >= end {
+        return .None
+    }
+    let acc = 0u64
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        if !is_digit(b) {
+            return .None
+        }
+        let d = (b - 48u8).to_u64()
+        if acc > 1000000000000000000u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn parse_dimacs_header_line(s: str, line_start: u64, line_end: u64) -> Result<(u64, u64), SatError> {
+    // Expects: `p` + ws + `cnf` + ws + <num_vars> + ws + <num_clauses> + optional trailing ws
+    let pos = line_start
+    while pos < line_end && is_horiz_ws(s.byte(pos)) {
+        pos += 1u64
+    }
+    if pos >= line_end || s.byte(pos) != 112u8 {
+        return .Err(.MalformedHeader)
+    }
+    pos += 1u64
+    if pos >= line_end || !is_horiz_ws(s.byte(pos)) {
+        return .Err(.MalformedHeader)
+    }
+    while pos < line_end && is_horiz_ws(s.byte(pos)) {
+        pos += 1u64
+    }
+    // Match "cnf"
+    if pos + 3u64 > line_end
+        || s.byte(pos) != 99u8
+        || s.byte(pos + 1u64) != 110u8
+        || s.byte(pos + 2u64) != 102u8
+    {
+        return .Err(.MalformedHeader)
+    }
+    pos += 3u64
+    if pos >= line_end || !is_horiz_ws(s.byte(pos)) {
+        return .Err(.MalformedHeader)
+    }
+    while pos < line_end && is_horiz_ws(s.byte(pos)) {
+        pos += 1u64
+    }
+    let v_start = pos
+    while pos < line_end && !is_horiz_ws(s.byte(pos)) {
+        pos += 1u64
+    }
+    let num_vars = match parse_u64_span(s, v_start, pos) {
+        .Some(v) => v,
+        .None => return .Err(.MalformedHeader),
+    }
+    if pos >= line_end || !is_horiz_ws(s.byte(pos)) {
+        return .Err(.MalformedHeader)
+    }
+    while pos < line_end && is_horiz_ws(s.byte(pos)) {
+        pos += 1u64
+    }
+    let c_start = pos
+    while pos < line_end && !is_horiz_ws(s.byte(pos)) {
+        pos += 1u64
+    }
+    let num_clauses = match parse_u64_span(s, c_start, pos) {
+        .Some(c) => c,
+        .None => return .Err(.MalformedHeader),
+    }
+    while pos < line_end && is_horiz_ws(s.byte(pos)) {
+        pos += 1u64
+    }
+    if pos != line_end {
+        return .Err(.MalformedHeader)
+    }
+    if num_vars > MAX_VARS {
+        return .Err(.VarCountOutOfRange)
+    }
+    if num_clauses > MAX_CLAUSES {
+        return .Err(.ClauseCountOutOfRange)
+    }
+    .Ok((num_vars, num_clauses))
+}
+
+priv fn parse_signed_lit_span(s: str, start: u64, end: u64) -> Result<i64, SatError> {
+    if start >= end {
+        return .Err(.MalformedLiteral)
+    }
+    let neg = false
+    let pos = start
+    if s.byte(pos) == 45u8 {
+        neg = true
+        pos += 1u64
+    }
+    if pos >= end {
+        return .Err(.MalformedLiteral)
+    }
+    let mag = match parse_u64_span(s, pos, end) {
+        .Some(v) => v,
+        .None => return .Err(.MalformedLiteral),
+    }
+    if mag == 0u64 {
+        if neg {
+            return .Err(.MalformedLiteral)
+        }
+        return .Ok(0i64)
+    }
+    if mag > MAX_VARS {
+        return .Err(.LiteralOutOfRange)
+    }
+    let signed = mag.to_i64()
+    .Ok(if neg { -signed } else { signed })
+}
+
+/// Parses a DIMACS CNF document (`c` comments, `p cnf <vars> <clauses>`, and `0`-terminated clauses).
+pub fn parse_dimacs_cnf(text: str) -> Result<CnfFormula, SatError> {
+    if text.is_empty() {
+        return .Err(.EmptyInput)
+    }
+    if text.len() > MAX_DIMACS_BYTES {
+        return .Err(.InputTooLarge)
+    }
+    let n = text.len()
+    let has_header = false
+    let num_vars = 0u64
+    let declared_clauses = 0u64
+    let clauses: Vec<Vec<i64>> = []
+    let cur_clause: Vec<i64> = []
+
+    let pos = 0u64
+    while pos < n {
+        let line_start = pos
+        let line_end = pos
+        while line_end < n && text.byte(line_end) != 10u8 {
+            line_end += 1u64
+        }
+        let next_pos = if line_end < n { line_end + 1u64 } else { n }
+
+        let p = line_start
+        while p < line_end && is_horiz_ws(text.byte(p)) {
+            p += 1u64
+        }
+        if p < line_end {
+            let first = text.byte(p)
+            if first == 99u8 {
+                // Comment line: `c ...` (must be `c` alone or followed by whitespace).
+                if p + 1u64 < line_end && !is_horiz_ws(text.byte(p + 1u64)) {
+                    return .Err(.MalformedLiteral)
+                }
+            } else if first == 112u8 {
+                if has_header {
+                    return .Err(.DuplicateHeader)
+                }
+                let hdr = parse_dimacs_header_line(text, p, line_end)?
+                num_vars = hdr.0
+                declared_clauses = hdr.1
+                has_header = true
+            } else {
+                if !has_header {
+                    return .Err(.MissingHeader)
+                }
+                while p < line_end {
+                    while p < line_end && is_any_ws(text.byte(p)) {
+                        p += 1u64
+                    }
+                    if p >= line_end {
+                        break
+                    }
+                    let tok_start = p
+                    while p < line_end && !is_any_ws(text.byte(p)) {
+                        p += 1u64
+                    }
+                    let lit = parse_signed_lit_span(text, tok_start, p)?
+                    if lit == 0i64 {
+                        if clauses.len() >= MAX_CLAUSES {
+                            return .Err(.ClauseCountOutOfRange)
+                        }
+                        clauses.push(clone_i64_vec(cur_clause.view_of()))
+                        cur_clause.clear()
+                    } else {
+                        validate_dimacs_lit(lit, num_vars)?
+                        if cur_clause.len() >= MAX_CLAUSE_LITS {
+                            return .Err(.ClauseTooLong)
+                        }
+                        cur_clause.push(lit)
+                    }
+                }
+            }
+        }
+        pos = next_pos
+    }
+
+    if !has_header {
+        return .Err(.MissingHeader)
+    }
+    if !cur_clause.is_empty() {
+        return .Err(.UnterminatedClause)
+    }
+    if clauses.len() != declared_clauses {
+        return .Err(.ClauseCountMismatch)
+    }
+    .Ok(CnfFormula {
+        num_vars: num_vars,
+        clauses: move clauses,
+    })
+}
+
+/// Formats `formula` into canonical DIMACS CNF text (`p cnf <vars> <clauses>\n...`).
+pub fn format_dimacs_cnf(formula: CnfFormula) -> Result<str, SatError> {
+    formula.validate()?
+    let out = std.bytes.Bytes.with_capacity(64u64 + formula.clauses.len() * 16u64)
+    out.push_str("p cnf ")
+    out.push_u64(formula.num_vars)
+    out.push_byte(32u8)
+    out.push_u64(formula.clauses.len())
+    out.push_byte(10u8)
+    for i in 0u64..formula.clauses.len() {
+        let cl = formula.clauses[i]
+        for j in 0u64..cl.len() {
+            out.push_i64(cl[j])
+            out.push_byte(32u8)
+        }
+        out.push_str("0\n")
+    }
+    .Ok(bytes_to_str_lossy(out))
+}
+
+// ===========================================================================
+// Standalone Independent Verifiers (Model & RUP/DRAT Proof)
+// ===========================================================================
+
+/// Independently verifies that 1-based `assignment` satisfies every clause of `cnf`.
+pub fn verify_model(cnf: CnfFormula, assignment: [bool]) -> bool {
+    match cnf.validate() {
+        .Ok(_) => {},
+        .Err(_) => return false,
+    }
+    if assignment.len() != cnf.num_vars + 1u64 {
+        return false
+    }
+    for i in 0u64..cnf.clauses.len() {
+        let cl = cnf.clauses[i]
+        let satisfied = for j in 0u64..cl.len() {
+            let lit = cl[j]
+            if lit > 0i64 {
+                if assignment[lit.to_u64()] {
+                    break true
+                }
+            } else {
+                if !assignment[(-lit).to_u64()] {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if !satisfied {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rup_check_clause(
+    num_vars: u64,
+    db: Vec<Vec<u64>>,
+    active: Vec<bool>,
+    candidate: [u64],
+) -> bool {
+    let assigns: Vec<u8> = Vec.with_capacity(num_vars)
+    for _i in 0u64..num_vars {
+        assigns.push(VAL_UNDEF)
+    }
+
+    // Assume the negation of every literal in `candidate`.
+    for i in 0u64..candidate.len() {
+        let neg = lit_neg(candidate[i])
+        let cur = eval_lit(assigns.view_of(), neg)
+        if cur == VAL_FALSE {
+            // Candidate contains complementary literals (tautology).
+            return true
+        }
+        if cur == VAL_UNDEF {
+            let v = lit_var(neg)
+            assigns[v] = if (neg & 1u64) == 0u64 { VAL_TRUE } else { VAL_FALSE }
+        }
+    }
+
+    // Independent fixpoint unit propagation over active clauses in `db`.
+    let changed = true
+    while changed {
+        changed = false
+        for ci in 0u64..db.len() {
+            if !active[ci] {
+                continue
+            }
+            let cl = db[ci]
+            let sat = false
+            let undef_count = 0u64
+            let unit_lit = NO_LIT
+            for j in 0u64..cl.len() {
+                let lit = cl[j]
+                let val = eval_lit(assigns.view_of(), lit)
+                if val == VAL_TRUE {
+                    sat = true
+                    break
+                }
+                if val == VAL_UNDEF {
+                    undef_count += 1u64
+                    unit_lit = lit
+                    if undef_count > 1u64 {
+                        break
+                    }
+                }
+            }
+            if sat {
+                continue
+            }
+            if undef_count == 0u64 {
+                // Reverse Unit Propagation reached a conflict!
+                return true
+            }
+            if undef_count == 1u64 {
+                let v = lit_var(unit_lit)
+                assigns[v] = if (unit_lit & 1u64) == 0u64 { VAL_TRUE } else { VAL_FALSE }
+                changed = true
+            }
+        }
+    }
+    false
+}
+
+/// Independently verifies a DRAT/RUP refutation `proof` against `cnf`.
+/// Returns `true` if and only if every `AddClause` step is RUP-implied by the currently active
+/// clause database (respecting `DeleteClause` steps) and the proof derives the empty clause.
+pub fn verify_rup_proof(cnf: CnfFormula, proof: RupProof) -> bool {
+    match cnf.validate() {
+        .Ok(_) => {},
+        .Err(_) => return false,
+    }
+    if !proof.derived_empty || proof.steps.is_empty() {
+        return false
+    }
+
+    let db: Vec<Vec<u64>> = Vec.with_capacity(cnf.clauses.len() + proof.steps.len())
+    let active: Vec<bool> = Vec.with_capacity(cnf.clauses.len() + proof.steps.len())
+    for i in 0u64..cnf.clauses.len() {
+        let cl = cnf.clauses[i]
+        let raw: Vec<u64> = Vec.with_capacity(cl.len())
+        for j in 0u64..cl.len() {
+            raw.push(to_internal_lit(cl[j]))
+        }
+        let canon = canonicalize_internal(raw.view_of())
+        if !canon.0 {
+            db.push(canon.1)
+            active.push(true)
+        }
+    }
+
+    for s in 0u64..proof.steps.len() {
+        match proof.steps[s] {
+            .AddClause { lits } => {
+                let raw: Vec<u64> = Vec.with_capacity(lits.len())
+                for j in 0u64..lits.len() {
+                    match validate_dimacs_lit(lits[j], cnf.num_vars) {
+                        .Ok(_) => raw.push(to_internal_lit(lits[j])),
+                        .Err(_) => return false,
+                    }
+                }
+                let canon = canonicalize_internal(raw.view_of())
+                if canon.0 {
+                    // Tautology is trivially RUP; no need to add to db.
+                    continue
+                }
+                if !rup_check_clause(cnf.num_vars, db, active, canon.1.view_of()) {
+                    return false
+                }
+                if canon.1.is_empty() {
+                    break true
+                }
+                db.push(canon.1)
+                active.push(true)
+            },
+            .DeleteClause { lits } => {
+                let raw: Vec<u64> = Vec.with_capacity(lits.len())
+                for j in 0u64..lits.len() {
+                    match validate_dimacs_lit(lits[j], cnf.num_vars) {
+                        .Ok(_) => raw.push(to_internal_lit(lits[j])),
+                        .Err(_) => return false,
+                    }
+                }
+                let canon = canonicalize_internal(raw.view_of())
+                if !canon.0 {
+                    for ci in 0u64..db.len() {
+                        if active[ci] && clauses_equal_u64(db[ci].view_of(), canon.1.view_of()) {
+                            active[ci] = false
+                            break
+                        }
+                    }
+                }
+            },
+        }
+    } else {
+        false
+    }
+}
+
+// ===========================================================================
+// Luby Sequence & Solver Configuration Defaults
+// ===========================================================================
+
+/// Computes the 1-based deterministic Luby restart sequence value (`1, 1, 2, 1, 1, 2, 4, ...`).
+pub fn luby_value(index: u64) -> u64 {
+    let cur = if index == 0u64 { 1u64 } else { index }
+    while true {
+        let size = 1u64
+        while (size << 1u64) - 1u64 < cur {
+            size = size << 1u64
+        }
+        let full = (size << 1u64) - 1u64
+        if cur == full {
+            return size
+        }
+        cur = cur - (size - 1u64)
+    }
+    1u64
+}
+
+/// Returns the default deterministic CDCL solver budget and feature flags.
+pub fn SolveBudget.default() -> SolveBudget {
+    SolveBudget {
+        max_conflicts: DEFAULT_CONFLICT_BUDGET,
+        max_steps: DEFAULT_STEP_BUDGET,
+        restart_base: DEFAULT_RESTART_BASE,
+        enable_restarts: true,
+        enable_minimization: true,
+        record_proof: true,
+    }
+}
+
+priv fn empty_stats() -> SolveStats {
+    SolveStats {
+        decisions: 0u64,
+        propagations: 0u64,
+        conflicts: 0u64,
+        learned_clauses: 0u64,
+        deleted_clauses: 0u64,
+        restarts: 0u64,
+        steps: 0u64,
+    }
+}
+
+// ===========================================================================
+// VSIDS Binary Max-Heap Helpers
+// ===========================================================================
+
+priv fn var_higher(solver: CdclSolver, a: u64, b: u64) -> bool {
+    let aa = solver.activity[a]
+    let ab = solver.activity[b]
+    aa > ab || (aa == ab && a < b)
+}
+
+priv fn heap_sift_up(mut solver: CdclSolver, start_pos: u64) {
+    let pos = start_pos
+    let v = solver.heap[pos]
+    while pos > 0u64 {
+        let parent = (pos - 1u64) >> 1u64
+        let pv = solver.heap[parent]
+        if !var_higher(solver, v, pv) {
+            break
+        }
+        solver.heap[pos] = pv
+        solver.heap_pos[pv] = pos
+        pos = parent
+    }
+    solver.heap[pos] = v
+    solver.heap_pos[v] = pos
+}
+
+priv fn heap_sift_down(mut solver: CdclSolver, start_pos: u64) {
+    let n = solver.heap.len()
+    let pos = start_pos
+    let v = solver.heap[pos]
+    while true {
+        let left = (pos << 1u64) + 1u64
+        if left >= n {
+            break
+        }
+        let best = left
+        let right = left + 1u64
+        if right < n && var_higher(solver, solver.heap[right], solver.heap[left]) {
+            best = right
+        }
+        let bv = solver.heap[best]
+        if !var_higher(solver, bv, v) {
+            break
+        }
+        solver.heap[pos] = bv
+        solver.heap_pos[bv] = pos
+        pos = best
+    }
+    solver.heap[pos] = v
+    solver.heap_pos[v] = pos
+}
+
+priv fn heap_insert(mut solver: CdclSolver, v: u64) {
+    if solver.heap_pos[v] != NO_POS {
+        return
+    }
+    let pos = solver.heap.len()
+    solver.heap.push(v)
+    solver.heap_pos[v] = pos
+    heap_sift_up(mut solver, pos)
+}
+
+priv fn heap_pop(mut solver: CdclSolver) -> u64 {
+    if solver.heap.is_empty() {
+        return NO_VAR
+    }
+    let top = solver.heap[0u64]
+    let last = solver.heap.pop() ?? top
+    solver.heap_pos[top] = NO_POS
+    if !solver.heap.is_empty() {
+        solver.heap[0u64] = last
+        solver.heap_pos[last] = 0u64
+        heap_sift_down(mut solver, 0u64)
+    }
+    top
+}
+
+priv fn bump_var_activity(mut solver: CdclSolver, v: u64) {
+    solver.activity[v] = solver.activity[v] + solver.var_inc
+    if solver.activity[v] > RESCALE_LIMIT {
+        for i in 0u64..solver.num_vars {
+            solver.activity[i] = solver.activity[i] * RESCALE_FACTOR
+        }
+        solver.var_inc = solver.var_inc * RESCALE_FACTOR
+    }
+    let pos = solver.heap_pos[v]
+    if pos != NO_POS {
+        heap_sift_up(mut solver, pos)
+    }
+}
+
+priv fn decay_var_activity(mut solver: CdclSolver) {
+    solver.var_inc = solver.var_inc / VAR_DECAY
+    if solver.var_inc > RESCALE_LIMIT {
+        for i in 0u64..solver.num_vars {
+            solver.activity[i] = solver.activity[i] * RESCALE_FACTOR
+        }
+        solver.var_inc = solver.var_inc * RESCALE_FACTOR
+    }
+}
+
+// ===========================================================================
+// Core CDCL Engine (2WL BCP, 1-UIP Analysis, Minimization, Backjump, ReduceDB)
+// ===========================================================================
+
+priv fn current_level(solver: CdclSolver) -> u64 {
+    solver.trail_lim.len()
+}
+
+priv fn enqueue(mut solver: CdclSolver, lit: u64, reason_cid: u64) {
+    let v = lit_var(lit)
+    let is_neg = (lit & 1u64) != 0u64
+    solver.assigns[v] = if is_neg { VAL_FALSE } else { VAL_TRUE }
+    solver.level[v] = current_level(solver)
+    solver.reason[v] = reason_cid
+    solver.phase[v] = !is_neg
+    solver.trail.push(lit)
+}
+
+priv fn backtrack(mut solver: CdclSolver, target_level: u64) {
+    if current_level(solver) <= target_level {
+        return
+    }
+    let lim = solver.trail_lim[target_level]
+    let i = solver.trail.len()
+    while i > lim {
+        i -= 1u64
+        let lit = solver.trail[i]
+        let v = lit_var(lit)
+        solver.assigns[v] = VAL_UNDEF
+        solver.level[v] = 0u64
+        solver.reason[v] = NO_CLAUSE
+        heap_insert(mut solver, v)
+    }
+    solver.trail.truncate(lim)
+    solver.trail_lim.truncate(target_level)
+    solver.qhead = lim
+}
+
+priv fn record_empty_proof(mut solver: CdclSolver) {
+    if solver.budget.record_proof && !solver.proof_derived_empty {
+        solver.proof_steps.push(.AddClause { lits: [] })
+        solver.proof_derived_empty = true
+    }
+}
+
+priv fn propagate(mut solver: CdclSolver) -> u64 {
+    while solver.qhead < solver.trail.len() {
+        let p = solver.trail[solver.qhead]
+        solver.qhead += 1u64
+        solver.stats.steps += 1u64
+        let false_lit = lit_neg(p)
+
+        let wlen = solver.watches[false_lit].len()
+        let i = 0u64
+        let j = 0u64
+        let conflict_cid = NO_CLAUSE
+
+        while i < wlen {
+            let cid = solver.watches[false_lit][i]
+            i += 1u64
+            if solver.clauses[cid].deleted {
+                continue
+            }
+
+            // Ensure watched literal `false_lit` sits at slot 1.
+            if solver.clauses[cid].lits[0u64] == false_lit {
+                let tmp = solver.clauses[cid].lits[0u64]
+                solver.clauses[cid].lits[0u64] = solver.clauses[cid].lits[1u64]
+                solver.clauses[cid].lits[1u64] = tmp
+            }
+
+            let first = solver.clauses[cid].lits[0u64]
+            let first_val = eval_lit(solver.assigns.view_of(), first)
+            if first_val == VAL_TRUE {
+                solver.watches[false_lit][j] = cid
+                j += 1u64
+                continue
+            }
+
+            // Search for a non-false replacement watched literal in `lits[2..]`.
+            let clen = solver.clauses[cid].lits.len()
+            let repl_idx = 0u64
+            let k = 2u64
+            while k < clen {
+                let lk = solver.clauses[cid].lits[k]
+                if eval_lit(solver.assigns.view_of(), lk) != VAL_FALSE {
+                    repl_idx = k
+                    break
+                }
+                k += 1u64
+            }
+
+            if repl_idx >= 2u64 {
+                let new_watch = solver.clauses[cid].lits[repl_idx]
+                solver.clauses[cid].lits[repl_idx] = solver.clauses[cid].lits[1u64]
+                solver.clauses[cid].lits[1u64] = new_watch
+                solver.watches[new_watch].push(cid)
+            } else {
+                solver.watches[false_lit][j] = cid
+                j += 1u64
+                if first_val == VAL_FALSE {
+                    conflict_cid = cid
+                    solver.qhead = solver.trail.len()
+                    while i < wlen {
+                        solver.watches[false_lit][j] = solver.watches[false_lit][i]
+                        j += 1u64
+                        i += 1u64
+                    }
+                    break
+                } else {
+                    enqueue(mut solver, first, cid)
+                    solver.stats.propagations += 1u64
+                }
+            }
+        }
+        solver.watches[false_lit].truncate(j)
+        if conflict_cid != NO_CLAUSE {
+            return conflict_cid
+        }
+    }
+    NO_CLAUSE
+}
+
+/// Checks whether literal `lit` in a learned clause is recursively redundant (self-subsuming).
+priv fn lit_is_redundant(
+    mut solver: CdclSolver,
+    lit: u64,
+    mut extra_seen: Vec<u64>,
+) -> bool {
+    let start_v = lit_var(lit)
+    if solver.reason[start_v] == NO_CLAUSE {
+        return false
+    }
+    let top_extra = extra_seen.len()
+    let stack: Vec<u64> = [start_v]
+    while !stack.is_empty() {
+        let v = stack.pop() ?? 0u64
+        let cid = solver.reason[v]
+        if cid == NO_CLAUSE {
+            // Undo temporary marks added during this failed check.
+            while extra_seen.len() > top_extra {
+                let ev = extra_seen.pop() ?? 0u64
+                solver.seen[ev] = false
+            }
+            return false
+        }
+        let cl_len = solver.clauses[cid].lits.len()
+        for j in 0u64..cl_len {
+            let q = solver.clauses[cid].lits[j]
+            let qv = lit_var(q)
+            if qv == v {
+                continue
+            }
+            if !solver.seen[qv] && solver.level[qv] > 0u64 {
+                if solver.reason[qv] == NO_CLAUSE {
+                    while extra_seen.len() > top_extra {
+                        let ev = extra_seen.pop() ?? 0u64
+                        solver.seen[ev] = false
+                    }
+                    return false
+                }
+                solver.seen[qv] = true
+                extra_seen.push(qv)
+                stack.push(qv)
+            }
+        }
+    }
+    true
+}
+
+/// Performs First-UIP conflict analysis, optional clause minimization, and returns `(bt_level, lbd, learnt)`.
+priv fn analyze_conflict(mut solver: CdclSolver, conflict_cid: u64) -> (u64, u64, Vec<u64>) {
+    let cur_dl = current_level(solver)
+    let learnt: Vec<u64> = [0u64]
+    let seen_vars: Vec<u64> = []
+    let path_c = 0u64
+    let p = NO_LIT
+    let confl = conflict_cid
+    let trail_idx = solver.trail.len()
+
+    while true {
+        let cl_len = solver.clauses[confl].lits.len()
+        for j in 0u64..cl_len {
+            let q = solver.clauses[confl].lits[j]
+            if q == p {
+                continue
+            }
+            let v = lit_var(q)
+            if !solver.seen[v] && solver.level[v] > 0u64 {
+                bump_var_activity(mut solver, v)
+                solver.seen[v] = true
+                seen_vars.push(v)
+                if solver.level[v] >= cur_dl {
+                    path_c += 1u64
+                } else {
+                    learnt.push(q)
+                }
+            }
+        }
+
+        // Walk backwards along the trail until hitting the next seen literal at `cur_dl`.
+        while trail_idx > 0u64 {
+            trail_idx -= 1u64
+            let t = solver.trail[trail_idx]
+            if solver.seen[lit_var(t)] {
+                p = t
+                break
+            }
+        }
+        let pv = lit_var(p)
+        confl = solver.reason[pv]
+        solver.seen[pv] = false
+        path_c -= 1u64
+        if path_c == 0u64 {
+            break
+        }
+    }
+    learnt[0u64] = lit_neg(p)
+
+    // Optional recursive learned-clause minimization (preserves RUP property).
+    let extra_seen: Vec<u64> = []
+    if solver.budget.enable_minimization && learnt.len() > 2u64 {
+        let write_i = 1u64
+        for read_i in 1u64..learnt.len() {
+            let q = learnt[read_i]
+            if !lit_is_redundant(mut solver, q, mut extra_seen) {
+                learnt[write_i] = q
+                write_i += 1u64
+            }
+        }
+        learnt.truncate(write_i)
+    }
+
+    // Clear all `seen` marks touched during analysis and minimization.
+    for i in 0u64..seen_vars.len() {
+        solver.seen[seen_vars[i]] = false
+    }
+    for i in 0u64..extra_seen.len() {
+        solver.seen[extra_seen[i]] = false
+    }
+
+    // Compute backjump level and place highest-level literal at `learnt[1]`.
+    let bt_level = 0u64
+    if learnt.len() > 1u64 {
+        let max_idx = 1u64
+        let max_lvl = solver.level[lit_var(learnt[1u64])]
+        for i in 2u64..learnt.len() {
+            let lv = solver.level[lit_var(learnt[i])]
+            if lv > max_lvl {
+                max_lvl = lv
+                max_idx = i
+            }
+        }
+        let tmp = learnt[1u64]
+        learnt[1u64] = learnt[max_idx]
+        learnt[max_idx] = tmp
+        bt_level = max_lvl
+    }
+
+    // Compute Literal Block Distance (LBD = number of distinct decision levels in `learnt`).
+    let need_marks = cur_dl + 1u64
+    if need_marks > solver.level_mark.len() {
+        let extra = need_marks - solver.level_mark.len()
+        solver.level_mark.reserve(extra)
+        for _k in 0u64..extra {
+            solver.level_mark.push(0u64)
+        }
+    }
+    solver.level_stamp += 1u64
+    let stamp = solver.level_stamp
+    let lbd = 0u64
+    for i in 0u64..learnt.len() {
+        let lv = solver.level[lit_var(learnt[i])]
+        if solver.level_mark[lv] != stamp {
+            solver.level_mark[lv] = stamp
+            lbd += 1u64
+        }
+    }
+
+    decay_var_activity(mut solver)
+    (bt_level, lbd, move learnt)
+}
+
+/// Extracts an unsatisfiable subset of assumptions when assumption literal `bad_assumption` is falsified.
+priv fn analyze_final_assumptions(mut solver: CdclSolver, bad_assumption: u64) -> Vec<i64> {
+    let core: Vec<i64> = [to_dimacs_lit(bad_assumption)]
+    if current_level(solver) == 0u64 {
+        return []
+    }
+    let seen_vars: Vec<u64> = []
+    let bv = lit_var(bad_assumption)
+    solver.seen[bv] = true
+    seen_vars.push(bv)
+
+    let stop = solver.trail_lim[0u64]
+    let i = solver.trail.len()
+    while i > stop {
+        i -= 1u64
+        let t = solver.trail[i]
+        let v = lit_var(t)
+        if solver.seen[v] {
+            let r = solver.reason[v]
+            if r == NO_CLAUSE {
+                core.push(to_dimacs_lit(t))
+            } else {
+                let cl_len = solver.clauses[r].lits.len()
+                for j in 0u64..cl_len {
+                    let qv = lit_var(solver.clauses[r].lits[j])
+                    if solver.level[qv] > 0u64 && !solver.seen[qv] {
+                        solver.seen[qv] = true
+                        seen_vars.push(qv)
+                    }
+                }
+            }
+            solver.seen[v] = false
+        }
+    }
+    for k in 0u64..seen_vars.len() {
+        solver.seen[seen_vars[k]] = false
+    }
+    move core
+}
+
+/// Deletes low-utility learned clauses (`lbd > 2`, `len > 2`, unlocked) and logs DRAT deletions.
+priv fn reduce_clause_db(mut solver: CdclSolver) {
+    // Identify locked clauses (currently used as `reason` for any assigned variable).
+    let locked: Vec<bool> = Vec.with_capacity(solver.clauses.len())
+    for _i in 0u64..solver.clauses.len() {
+        locked.push(false)
+    }
+    for v in 0u64..solver.num_vars {
+        if solver.assigns[v] != VAL_UNDEF {
+            let r = solver.reason[v]
+            if r != NO_CLAUSE && r < locked.len() {
+                locked[r] = true
+            }
+        }
+    }
+
+    let target_delete = solver.active_learnts / 2u64
+    let deleted_now = 0u64
+    // Prefer deleting higher-LBD learned clauses first (two passes: lbd >= 4, then lbd == 3).
+    for pass in 0u64..2u64 {
+        let min_lbd = if pass == 0u64 { 4u64 } else { 3u64 }
+        for cid in 0u64..solver.clauses.len() {
+            if deleted_now >= target_delete {
+                break
+            }
+            let cl = solver.clauses[cid]
+            if !cl.learned || cl.deleted || locked[cid] {
+                continue
+            }
+            if cl.lits.len() <= 2u64 || cl.lbd < min_lbd {
+                continue
+            }
+            solver.clauses[cid].deleted = true
+            solver.active_learnts -= 1u64
+            solver.stats.deleted_clauses += 1u64
+            deleted_now += 1u64
+            if solver.budget.record_proof {
+                let dlits = internal_lits_to_dimacs(solver.clauses[cid].lits.view_of())
+                solver.proof_steps.push(.DeleteClause { lits: move dlits })
+            }
+        }
+    }
+    solver.max_learnts = solver.max_learnts + 128u64
+}
+
+priv fn pick_branch_lit(mut solver: CdclSolver) -> u64 {
+    while true {
+        let v = heap_pop(mut solver)
+        if v == NO_VAR {
+            return NO_LIT
+        }
+        if solver.assigns[v] == VAL_UNDEF {
+            return if solver.phase[v] { v << 1u64 } else { (v << 1u64) | 1u64 }
+        }
+    }
+    NO_LIT
+}
+
+priv fn build_cnf_snapshot(solver: CdclSolver) -> CnfFormula {
+    let cls: Vec<Vec<i64>> = Vec.with_capacity(solver.original_clauses.len())
+    for i in 0u64..solver.original_clauses.len() {
+        cls.push(clone_i64_vec(solver.original_clauses[i].view_of()))
+    }
+    CnfFormula {
+        num_vars: solver.num_vars,
+        clauses: move cls,
+    }
+}
+
+priv fn extract_model(solver: CdclSolver) -> Vec<bool> {
+    let model: Vec<bool> = Vec.with_capacity(solver.num_vars + 1u64)
+    model.push(false)
+    for v in 0u64..solver.num_vars {
+        model.push(solver.assigns[v] == VAL_TRUE)
+    }
+    move model
+}
+
+// ===========================================================================
+// CdclSolver Public API
+// ===========================================================================
+
+/// Creates an empty incremental `CdclSolver` with `num_vars` variables and `budget`.
+pub fn CdclSolver.new(num_vars: u64, budget: SolveBudget) -> Result<CdclSolver, SatError> {
+    if num_vars > MAX_VARS {
+        return .Err(.VarCountOutOfRange)
+    }
+    let clean_budget = SolveBudget {
+        max_conflicts: budget.max_conflicts,
+        max_steps: budget.max_steps,
+        restart_base: if budget.restart_base == 0u64 { 1u64 } else { budget.restart_base },
+        enable_restarts: budget.enable_restarts,
+        enable_minimization: budget.enable_minimization,
+        record_proof: budget.record_proof,
+    }
+    let num_lits = num_vars << 1u64
+    let watches: Vec<Vec<u64>> = Vec.with_capacity(num_lits)
+    for _i in 0u64..num_lits {
+        watches.push([])
+    }
+    let assigns: Vec<u8> = Vec.with_capacity(num_vars)
+    let level: Vec<u64> = Vec.with_capacity(num_vars)
+    let reason: Vec<u64> = Vec.with_capacity(num_vars)
+    let phase: Vec<bool> = Vec.with_capacity(num_vars)
+    let activity: Vec<f64> = Vec.with_capacity(num_vars)
+    let heap: Vec<u64> = Vec.with_capacity(num_vars)
+    let heap_pos: Vec<u64> = Vec.with_capacity(num_vars)
+    let seen: Vec<bool> = Vec.with_capacity(num_vars)
+    for v in 0u64..num_vars {
+        assigns.push(VAL_UNDEF)
+        level.push(0u64)
+        reason.push(NO_CLAUSE)
+        phase.push(false)
+        activity.push(0.0f64)
+        heap.push(v)
+        heap_pos.push(v)
+        seen.push(false)
+    }
+    .Ok(CdclSolver {
+        num_vars: num_vars,
+        original_clauses: [],
+        clauses: [],
+        watches: move watches,
+        assigns: move assigns,
+        level: move level,
+        reason: move reason,
+        phase: move phase,
+        activity: move activity,
+        var_inc: 1.0f64,
+        heap: move heap,
+        heap_pos: move heap_pos,
+        trail: [],
+        trail_lim: [],
+        qhead: 0u64,
+        seen: move seen,
+        level_mark: [0u64],
+        level_stamp: 0u64,
+        ok: true,
+        budget: clean_budget,
+        stats: empty_stats(),
+        proof_steps: [],
+        proof_derived_empty: false,
+        active_learnts: 0u64,
+        max_learnts: 256u64,
+        orig_clause_count: 0u64,
+    })
+}
+
+/// Initializes a `CdclSolver` populated with every clause from `cnf`.
+pub fn CdclSolver.from_cnf(cnf: CnfFormula, budget: SolveBudget) -> Result<CdclSolver, SatError> {
+    cnf.validate()?
+    let solver = CdclSolver.new(cnf.num_vars, budget)?
+    for i in 0u64..cnf.clauses.len() {
+        solver.add_clause(cnf.clauses[i].view_of())?
+    }
+    let init_max = cnf.clauses.len() / 2u64
+    if init_max > solver.max_learnts {
+        solver.max_learnts = init_max
+    }
+    .Ok(move solver)
+}
+
+/// Adds a new original clause (1-based signed DIMACS literals) to an incremental `CdclSolver`.
+pub fn CdclSolver.add_clause(mut solver: CdclSolver, lits: [i64]) -> Result<(), SatError> {
+    if solver.orig_clause_count >= MAX_CLAUSES {
+        return .Err(.ClauseCountOutOfRange)
+    }
+    if lits.len() > MAX_CLAUSE_LITS {
+        return .Err(.ClauseTooLong)
+    }
+    let raw: Vec<u64> = Vec.with_capacity(lits.len())
+    for i in 0u64..lits.len() {
+        validate_dimacs_lit(lits[i], solver.num_vars)?
+        raw.push(to_internal_lit(lits[i]))
+    }
+
+    backtrack(mut solver, 0u64)
+    solver.original_clauses.push(clone_i64_vec(lits))
+    solver.orig_clause_count += 1u64
+
+    if !solver.ok {
+        return .Ok(())
+    }
+
+    let canon = canonicalize_internal(raw.view_of())
+    if canon.0 {
+        // Tautology is always satisfied.
+        return .Ok(())
+    }
+    let clean = canon.1
+
+    // Partition literals at level 0: skip if already satisfied; put UNDEF literals first.
+    let undefs: Vec<u64> = []
+    let falses: Vec<u64> = []
+    for i in 0u64..clean.len() {
+        let lit = clean[i]
+        let val = eval_lit(solver.assigns.view_of(), lit)
+        if val == VAL_TRUE {
+            return .Ok(())
+        }
+        if val == VAL_UNDEF {
+            undefs.push(lit)
+        } else {
+            falses.push(lit)
+        }
+    }
+
+    if undefs.is_empty() {
+        solver.ok = false
+        record_empty_proof(mut solver)
+        return .Ok(())
+    }
+
+    // Reassemble clause preserving full original literals (needed for level-0 consistency) with undefs first.
+    let ordered: Vec<u64> = Vec.with_capacity(undefs.len() + falses.len())
+    for i in 0u64..undefs.len() {
+        ordered.push(undefs[i])
+    }
+    for i in 0u64..falses.len() {
+        ordered.push(falses[i])
+    }
+
+    let cid = solver.clauses.len()
+    let w0 = ordered[0u64]
+    let w1 = if ordered.len() >= 2u64 { ordered[1u64] } else { NO_LIT }
+    solver.clauses.push(Clause {
+        lits: move ordered,
+        learned: false,
+        lbd: 0u64,
+        deleted: false,
+    })
+
+    if undefs.len() == 1u64 {
+        enqueue(mut solver, w0, cid)
+        solver.stats.propagations += 1u64
+        let confl = propagate(mut solver)
+        if confl != NO_CLAUSE {
+            solver.ok = false
+            record_empty_proof(mut solver)
+        }
+    } else {
+        solver.watches[w0].push(cid)
+        solver.watches[w1].push(cid)
+    }
+    .Ok(())
+}
+
+/// Returns the number of declared variables in `solver`.
+pub fn CdclSolver.num_vars(solver: CdclSolver) -> u64 {
+    solver.num_vars
+}
+
+/// Returns the number of original clauses added to `solver`.
+pub fn CdclSolver.clause_count(solver: CdclSolver) -> u64 {
+    solver.orig_clause_count
+}
+
+/// Returns the current deterministic telemetry counters of `solver`.
+pub fn CdclSolver.stats(solver: CdclSolver) -> SolveStats {
+    solver.stats
+}
+
+/// Solves the formula currently loaded in `solver` under optional signed 1-based `assumptions`.
+pub fn CdclSolver.solve_with_assumptions(
+    mut solver: CdclSolver,
+    assumptions: [i64],
+) -> Result<SolveOutcome, SatError> {
+    let assumps: Vec<u64> = Vec.with_capacity(assumptions.len())
+    for i in 0u64..assumptions.len() {
+        validate_dimacs_lit(assumptions[i], solver.num_vars)?
+        assumps.push(to_internal_lit(assumptions[i]))
+    }
+
+    backtrack(mut solver, 0u64)
+
+    if !solver.ok {
+        record_empty_proof(mut solver)
+        let proof = RupProof {
+            steps: clone_proof_steps(solver.proof_steps.view_of()),
+            derived_empty: solver.proof_derived_empty,
+        }
+        let cnf_snap = build_cnf_snapshot(solver)
+        let vp = if solver.budget.record_proof {
+            bm_sat_cdcl.verify_rup_proof(cnf_snap, RupProof {
+                steps: clone_proof_steps(proof.steps.view_of()),
+                derived_empty: proof.derived_empty,
+            })
+        } else {
+            false
+        }
+        return .Ok(SolveOutcome {
+            status: .Unsat,
+            model: [],
+            proof: move proof,
+            unsat_core_assumptions: [],
+            stats: solver.stats,
+            verified_model: false,
+            verified_proof: vp,
+        })
+    }
+
+    let conflicts_since_restart = 0u64
+    let restart_count = 0u64
+    let restart_limit = solver.budget.restart_base * luby_value(1u64)
+    let start_conflicts = solver.stats.conflicts
+    let start_steps = solver.stats.steps
+
+    while true {
+        let confl = propagate(mut solver)
+        if confl != NO_CLAUSE {
+            solver.stats.conflicts += 1u64
+            conflicts_since_restart += 1u64
+
+            if current_level(solver) == 0u64 {
+                solver.ok = false
+                record_empty_proof(mut solver)
+                let proof = RupProof {
+                    steps: clone_proof_steps(solver.proof_steps.view_of()),
+                    derived_empty: solver.proof_derived_empty,
+                }
+                let cnf_snap = build_cnf_snapshot(solver)
+                let vp = if solver.budget.record_proof {
+                    bm_sat_cdcl.verify_rup_proof(cnf_snap, RupProof {
+                        steps: clone_proof_steps(proof.steps.view_of()),
+                        derived_empty: proof.derived_empty,
+                    })
+                } else {
+                    false
+                }
+                return .Ok(SolveOutcome {
+                    status: .Unsat,
+                    model: [],
+                    proof: move proof,
+                    unsat_core_assumptions: [],
+                    stats: solver.stats,
+                    verified_model: false,
+                    verified_proof: vp,
+                })
+            }
+
+            let analysis = analyze_conflict(mut solver, confl)
+            let bt_level = analysis.0
+            let lbd = analysis.1
+            let learnt = analysis.2
+
+            if solver.budget.record_proof {
+                let dlits = internal_lits_to_dimacs(learnt.view_of())
+                solver.proof_steps.push(.AddClause { lits: move dlits })
+            }
+
+            backtrack(mut solver, bt_level)
+
+            let cid = solver.clauses.len()
+            let asserting = learnt[0u64]
+            let is_unit = learnt.len() == 1u64
+            let second = if is_unit { NO_LIT } else { learnt[1u64] }
+            solver.clauses.push(Clause {
+                lits: move learnt,
+                learned: true,
+                lbd: lbd,
+                deleted: false,
+            })
+            solver.stats.learned_clauses += 1u64
+            solver.active_learnts += 1u64
+
+            if !is_unit {
+                solver.watches[asserting].push(cid)
+                solver.watches[second].push(cid)
+            }
+            enqueue(mut solver, asserting, cid)
+            solver.stats.propagations += 1u64
+
+            if (solver.stats.conflicts - start_conflicts) >= solver.budget.max_conflicts
+                || (solver.stats.steps - start_steps) >= solver.budget.max_steps
+            {
+                backtrack(mut solver, 0u64)
+                return .Ok(SolveOutcome {
+                    status: .Unknown,
+                    model: [],
+                    proof: RupProof {
+                        steps: clone_proof_steps(solver.proof_steps.view_of()),
+                        derived_empty: solver.proof_derived_empty,
+                    },
+                    unsat_core_assumptions: [],
+                    stats: solver.stats,
+                    verified_model: false,
+                    verified_proof: false,
+                })
+            }
+        } else {
+            if (solver.stats.steps - start_steps) >= solver.budget.max_steps {
+                backtrack(mut solver, 0u64)
+                return .Ok(SolveOutcome {
+                    status: .Unknown,
+                    model: [],
+                    proof: RupProof {
+                        steps: clone_proof_steps(solver.proof_steps.view_of()),
+                        derived_empty: solver.proof_derived_empty,
+                    },
+                    unsat_core_assumptions: [],
+                    stats: solver.stats,
+                    verified_model: false,
+                    verified_proof: false,
+                })
+            }
+
+            // Periodic database reduction of low-utility learned clauses.
+            if solver.active_learnts > solver.max_learnts {
+                reduce_clause_db(mut solver)
+            }
+
+            // Deterministic Luby restart check.
+            if solver.budget.enable_restarts && conflicts_since_restart >= restart_limit {
+                backtrack(mut solver, 0u64)
+                solver.stats.restarts += 1u64
+                restart_count += 1u64
+                conflicts_since_restart = 0u64
+                restart_limit = solver.budget.restart_base * luby_value(restart_count + 1u64)
+                continue
+            }
+
+            // Decide assumptions first (decision levels 1..=assumps.len()).
+            let dl = current_level(solver)
+            if dl < assumps.len() {
+                let p = assumps[dl]
+                let val = eval_lit(solver.assigns.view_of(), p)
+                if val == VAL_TRUE {
+                    // Already implied; push a dummy level to keep assumption indices aligned.
+                    solver.trail_lim.push(solver.trail.len())
+                    continue
+                }
+                if val == VAL_FALSE {
+                    let core = analyze_final_assumptions(mut solver, p)
+                    backtrack(mut solver, 0u64)
+                    return .Ok(SolveOutcome {
+                        status: .Unsat,
+                        model: [],
+                        proof: RupProof {
+                            steps: clone_proof_steps(solver.proof_steps.view_of()),
+                            derived_empty: solver.proof_derived_empty,
+                        },
+                        unsat_core_assumptions: move core,
+                        stats: solver.stats,
+                        verified_model: false,
+                        verified_proof: false,
+                    })
+                }
+                solver.trail_lim.push(solver.trail.len())
+                enqueue(mut solver, p, NO_CLAUSE)
+                solver.stats.decisions += 1u64
+                solver.stats.steps += 1u64
+                continue
+            }
+
+            // Choose next unassigned variable via VSIDS + phase saving.
+            let next_lit = pick_branch_lit(mut solver)
+            if next_lit == NO_LIT {
+                let model = extract_model(solver)
+                let cnf_snap = build_cnf_snapshot(solver)
+                let vm = bm_sat_cdcl.verify_model(cnf_snap, model.view_of())
+                backtrack(mut solver, 0u64)
+                return .Ok(SolveOutcome {
+                    status: .Sat,
+                    model: move model,
+                    proof: RupProof { steps: [], derived_empty: false },
+                    unsat_core_assumptions: [],
+                    stats: solver.stats,
+                    verified_model: vm,
+                    verified_proof: false,
+                })
+            }
+            solver.trail_lim.push(solver.trail.len())
+            enqueue(mut solver, next_lit, NO_CLAUSE)
+            solver.stats.decisions += 1u64
+            solver.stats.steps += 1u64
+        }
+    }
+
+    // Unreachable fallback.
+    .Ok(SolveOutcome {
+        status: .Unknown,
+        model: [],
+        proof: RupProof { steps: [], derived_empty: false },
+        unsat_core_assumptions: [],
+        stats: solver.stats,
+        verified_model: false,
+        verified_proof: false,
+    })
+}
+
+/// Solves the loaded formula unconditionally with no assumptions.
+pub fn CdclSolver.solve(mut solver: CdclSolver) -> Result<SolveOutcome, SatError> {
+    let empty_assumps: Vec<i64> = []
+    solver.solve_with_assumptions(empty_assumps.view_of())
+}
+
+/// Solves `cnf` using the default deterministic CDCL budget, verifying models and RUP proofs.
+pub fn solve_cnf(cnf: CnfFormula) -> Result<SolveOutcome, SatError> {
+    solve_cnf_with_budget(cnf, SolveBudget.default())
+}
+
+/// Solves `cnf` under an explicit conflict/step `budget`, verifying models and RUP proofs.
+pub fn solve_cnf_with_budget(cnf: CnfFormula, budget: SolveBudget) -> Result<SolveOutcome, SatError> {
+    let solver = CdclSolver.from_cnf(cnf, budget)?
+    solver.solve()
+}
+
+// ===========================================================================
+// High-Level Combinatorial Encoders (N-Queens, Graph K-Coloring, PHP, Sudoku)
+// ===========================================================================
+
+/// Returns the 1-based DIMACS variable ID for a queen at `(row, col)` on an `n x n` board.
+pub fn n_queens_var(n: u64, row: u64, col: u64) -> i64 {
+    (row * n + col + 1u64).to_i64()
+}
+
+/// Encodes the `N`-Queens problem into CNF (satisfiable iff `n == 1` or `n >= 4`).
+pub fn encode_n_queens(n: u64) -> Result<CnfFormula, SatError> {
+    if n == 0u64 || n > 64u64 {
+        return .Err(.InvalidParam)
+    }
+    let f = CnfFormula.new(n * n)?
+
+    // At least one queen per row.
+    for r in 0u64..n {
+        let row_lits: Vec<i64> = Vec.with_capacity(n)
+        for c in 0u64..n {
+            row_lits.push(n_queens_var(n, r, c))
+        }
+        f.add_clause(row_lits.view_of())?
+    }
+
+    // At most one queen per row.
+    for r in 0u64..n {
+        for c1 in 0u64..n {
+            for c2 in (c1 + 1u64)..n {
+                let cl: Vec<i64> = [-n_queens_var(n, r, c1), -n_queens_var(n, r, c2)]
+                f.add_clause(cl.view_of())?
+            }
+        }
+    }
+
+    // At most one queen per column.
+    for c in 0u64..n {
+        for r1 in 0u64..n {
+            for r2 in (r1 + 1u64)..n {
+                let cl: Vec<i64> = [-n_queens_var(n, r1, c), -n_queens_var(n, r2, c)]
+                f.add_clause(cl.view_of())?
+            }
+        }
+    }
+
+    // At most one queen per diagonal.
+    for r1 in 0u64..n {
+        for r2 in (r1 + 1u64)..n {
+            let dr = r2 - r1
+            for c1 in 0u64..n {
+                if c1 + dr < n {
+                    let cl: Vec<i64> = [-n_queens_var(n, r1, c1), -n_queens_var(n, r2, c1 + dr)]
+                    f.add_clause(cl.view_of())?
+                }
+                if c1 >= dr {
+                    let cl: Vec<i64> = [-n_queens_var(n, r1, c1), -n_queens_var(n, r2, c1 - dr)]
+                    f.add_clause(cl.view_of())?
+                }
+            }
+        }
+    }
+    .Ok(move f)
+}
+
+/// Decodes an `N`-Queens truth assignment into column indices `cols[row]` (`0..n`).
+pub fn decode_n_queens(n: u64, model: [bool]) -> Vec<u64> {
+    let cols: Vec<u64> = []
+    if model.len() < n * n + 1u64 {
+        return move cols
+    }
+    for r in 0u64..n {
+        let found = n
+        for c in 0u64..n {
+            let v = n_queens_var(n, r, c).to_u64()
+            if model[v] {
+                found = c
+                break
+            }
+        }
+        cols.push(found)
+    }
+    move cols
+}
+
+/// Independently verifies that `cols` is a valid non-attacking `N`-Queens placement.
+pub fn verify_n_queens_solution(n: u64, cols: [u64]) -> bool {
+    if cols.len() != n {
+        return false
+    }
+    for r1 in 0u64..n {
+        if cols[r1] >= n {
+            return false
+        }
+        for r2 in (r1 + 1u64)..n {
+            let c1 = cols[r1]
+            let c2 = cols[r2]
+            if c1 == c2 {
+                return false
+            }
+            let dr = r2 - r1
+            let dc = if c1 > c2 { c1 - c2 } else { c2 - c1 }
+            if dr == dc {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Returns the 1-based DIMACS variable ID asserting `vertex` receives `color` (`0..num_colors`).
+pub fn graph_color_var(num_colors: u64, vertex: u64, color: u64) -> i64 {
+    (vertex * num_colors + color + 1u64).to_i64()
+}
+
+/// Encodes undirected graph K-coloring (`num_vertices` vertices, `edges`, `num_colors` colors) into CNF.
+pub fn encode_graph_coloring(
+    num_vertices: u64,
+    edges: [GraphEdge],
+    num_colors: u64,
+) -> Result<CnfFormula, SatError> {
+    if num_vertices == 0u64 || num_colors == 0u64 {
+        return .Err(.InvalidParam)
+    }
+    if num_vertices > MAX_VARS / num_colors {
+        return .Err(.VarCountOutOfRange)
+    }
+    let f = CnfFormula.new(num_vertices * num_colors)?
+
+    for v in 0u64..num_vertices {
+        // At least one color per vertex.
+        let al1: Vec<i64> = Vec.with_capacity(num_colors)
+        for c in 0u64..num_colors {
+            al1.push(graph_color_var(num_colors, v, c))
+        }
+        f.add_clause(al1.view_of())?
+        // At most one color per vertex.
+        for c1 in 0u64..num_colors {
+            for c2 in (c1 + 1u64)..num_colors {
+                let cl: Vec<i64> = [
+                    -graph_color_var(num_colors, v, c1),
+                    -graph_color_var(num_colors, v, c2),
+                ]
+                f.add_clause(cl.view_of())?
+            }
+        }
+    }
+
+    for i in 0u64..edges.len() {
+        let e = edges[i]
+        if e.u >= num_vertices || e.v >= num_vertices {
+            return .Err(.InvalidParam)
+        }
+        for c in 0u64..num_colors {
+            let cl: Vec<i64> = [
+                -graph_color_var(num_colors, e.u, c),
+                -graph_color_var(num_colors, e.v, c),
+            ]
+            f.add_clause(cl.view_of())?
+        }
+    }
+    .Ok(move f)
+}
+
+/// Decodes a graph coloring model into per-vertex color assignments (`0..num_colors`).
+pub fn decode_graph_coloring(num_vertices: u64, num_colors: u64, model: [bool]) -> Vec<u64> {
+    let colors: Vec<u64> = []
+    if model.len() < num_vertices * num_colors + 1u64 {
+        return move colors
+    }
+    for v in 0u64..num_vertices {
+        let found = num_colors
+        for c in 0u64..num_colors {
+            let vid = graph_color_var(num_colors, v, c).to_u64()
+            if model[vid] {
+                found = c
+                break
+            }
+        }
+        colors.push(found)
+    }
+    move colors
+}
+
+/// Independently verifies that `colors` is a valid proper `num_colors`-coloring for `edges`.
+pub fn verify_graph_coloring(
+    num_vertices: u64,
+    edges: [GraphEdge],
+    num_colors: u64,
+    colors: [u64],
+) -> bool {
+    if colors.len() != num_vertices {
+        return false
+    }
+    for v in 0u64..num_vertices {
+        if colors[v] >= num_colors {
+            return false
+        }
+    }
+    for i in 0u64..edges.len() {
+        let e = edges[i]
+        if e.u >= num_vertices || e.v >= num_vertices || colors[e.u] == colors[e.v] {
+            return false
+        }
+    }
+    true
+}
+
+/// Encodes the Pigeonhole Principle `PHP(pigeons, holes)` into CNF (`UNSAT` whenever `pigeons > holes`).
+pub fn encode_pigeonhole(pigeons: u64, holes: u64) -> Result<CnfFormula, SatError> {
+    if pigeons == 0u64 || holes == 0u64 {
+        return .Err(.InvalidParam)
+    }
+    if pigeons > MAX_VARS / holes {
+        return .Err(.VarCountOutOfRange)
+    }
+    let f = CnfFormula.new(pigeons * holes)?
+
+    // Every pigeon occupies at least one hole.
+    for p in 0u64..pigeons {
+        let cl: Vec<i64> = Vec.with_capacity(holes)
+        for h in 0u64..holes {
+            cl.push((p * holes + h + 1u64).to_i64())
+        }
+        f.add_clause(cl.view_of())?
+    }
+
+    // No two distinct pigeons occupy the same hole.
+    for h in 0u64..holes {
+        for p1 in 0u64..pigeons {
+            for p2 in (p1 + 1u64)..pigeons {
+                let v1 = (p1 * holes + h + 1u64).to_i64()
+                let v2 = (p2 * holes + h + 1u64).to_i64()
+                let cl: Vec<i64> = [-v1, -v2]
+                f.add_clause(cl.view_of())?
+            }
+        }
+    }
+    .Ok(move f)
+}
+
+/// Returns the 1-based DIMACS variable ID asserting cell `(row, col)` holds `digit` (`1..=size`).
+pub fn sudoku_var(size: u64, row: u64, col: u64, digit: u64) -> i64 {
+    ((row * size + col) * size + (digit - 1u64) + 1u64).to_i64()
+}
+
+/// Encodes a 4x4 or 9x9 Sudoku puzzle into CNF (`clues` has length `size * size`, `0` = blank, `1..=size` = given).
+pub fn encode_sudoku(size: u64, clues: [u64]) -> Result<CnfFormula, SatError> {
+    let box_dim = if size == 4u64 {
+        2u64
+    } else if size == 9u64 {
+        3u64
+    } else {
+        return .Err(.InvalidParam)
+    }
+    if clues.len() != size * size {
+        return .Err(.InvalidParam)
+    }
+    let f = CnfFormula.new(size * size * size)?
+
+    // Cell constraints: each cell has exactly one digit.
+    for r in 0u64..size {
+        for c in 0u64..size {
+            let al1: Vec<i64> = Vec.with_capacity(size)
+            for d in 1u64..(size + 1u64) {
+                al1.push(sudoku_var(size, r, c, d))
+            }
+            f.add_clause(al1.view_of())?
+            for d1 in 1u64..(size + 1u64) {
+                for d2 in (d1 + 1u64)..(size + 1u64) {
+                    let cl: Vec<i64> = [-sudoku_var(size, r, c, d1), -sudoku_var(size, r, c, d2)]
+                    f.add_clause(cl.view_of())?
+                }
+            }
+        }
+    }
+
+    // Row constraints: each digit appears at least once and at most once per row.
+    for r in 0u64..size {
+        for d in 1u64..(size + 1u64) {
+            let al1: Vec<i64> = Vec.with_capacity(size)
+            for c in 0u64..size {
+                al1.push(sudoku_var(size, r, c, d))
+            }
+            f.add_clause(al1.view_of())?
+            for c1 in 0u64..size {
+                for c2 in (c1 + 1u64)..size {
+                    let cl: Vec<i64> = [-sudoku_var(size, r, c1, d), -sudoku_var(size, r, c2, d)]
+                    f.add_clause(cl.view_of())?
+                }
+            }
+        }
+    }
+
+    // Column constraints: each digit appears at least once and at most once per column.
+    for c in 0u64..size {
+        for d in 1u64..(size + 1u64) {
+            let al1: Vec<i64> = Vec.with_capacity(size)
+            for r in 0u64..size {
+                al1.push(sudoku_var(size, r, c, d))
+            }
+            f.add_clause(al1.view_of())?
+            for r1 in 0u64..size {
+                for r2 in (r1 + 1u64)..size {
+                    let cl: Vec<i64> = [-sudoku_var(size, r1, c, d), -sudoku_var(size, r2, c, d)]
+                    f.add_clause(cl.view_of())?
+                }
+            }
+        }
+    }
+
+    // Box constraints: each digit appears at least once and at most once per subgrid.
+    for br in 0u64..box_dim {
+        for bc in 0u64..box_dim {
+            let cells_r: Vec<u64> = Vec.with_capacity(size)
+            let cells_c: Vec<u64> = Vec.with_capacity(size)
+            for dr in 0u64..box_dim {
+                for dc in 0u64..box_dim {
+                    cells_r.push(br * box_dim + dr)
+                    cells_c.push(bc * box_dim + dc)
+                }
+            }
+            for d in 1u64..(size + 1u64) {
+                let al1: Vec<i64> = Vec.with_capacity(size)
+                for i in 0u64..size {
+                    al1.push(sudoku_var(size, cells_r[i], cells_c[i], d))
+                }
+                f.add_clause(al1.view_of())?
+                for i in 0u64..size {
+                    for j in (i + 1u64)..size {
+                        let cl: Vec<i64> = [
+                            -sudoku_var(size, cells_r[i], cells_c[i], d),
+                            -sudoku_var(size, cells_r[j], cells_c[j], d),
+                        ]
+                        f.add_clause(cl.view_of())?
+                    }
+                }
+            }
+        }
+    }
+
+    // Given clue unit clauses.
+    for r in 0u64..size {
+        for c in 0u64..size {
+            let clue = clues[r * size + c]
+            if clue > size {
+                return .Err(.InvalidParam)
+            }
+            if clue > 0u64 {
+                let cl: Vec<i64> = [sudoku_var(size, r, c, clue)]
+                f.add_clause(cl.view_of())?
+            }
+        }
+    }
+    .Ok(move f)
+}
+
+/// Decodes a solved Sudoku model into a row-major grid of digits `1..=size`.
+pub fn decode_sudoku(size: u64, model: [bool]) -> Vec<u64> {
+    let grid: Vec<u64> = []
+    if model.len() < size * size * size + 1u64 {
+        return move grid
+    }
+    for r in 0u64..size {
+        for c in 0u64..size {
+            let val = 0u64
+            for d in 1u64..(size + 1u64) {
+                if model[sudoku_var(size, r, c, d).to_u64()] {
+                    val = d
+                    break
+                }
+            }
+            grid.push(val)
+        }
+    }
+    move grid
+}
+
+/// Independently verifies that `grid` is a complete valid Sudoku solution matching all `clues`.
+pub fn verify_sudoku_solution(size: u64, clues: [u64], grid: [u64]) -> bool {
+    let box_dim = if size == 4u64 {
+        2u64
+    } else if size == 9u64 {
+        3u64
+    } else {
+        return false
+    }
+    if clues.len() != size * size || grid.len() != size * size {
+        return false
+    }
+    let full_mask = (1u64 << size) - 1u64
+    for r in 0u64..size {
+        let rmask = 0u64
+        for c in 0u64..size {
+            let idx = r * size + c
+            let g = grid[idx]
+            if g == 0u64 || g > size {
+                return false
+            }
+            if clues[idx] != 0u64 && clues[idx] != g {
+                return false
+            }
+            rmask = rmask | (1u64 << (g - 1u64))
+        }
+        if rmask != full_mask {
+            return false
+        }
+    }
+    for c in 0u64..size {
+        let cmask = 0u64
+        for r in 0u64..size {
+            cmask = cmask | (1u64 << (grid[r * size + c] - 1u64))
+        }
+        if cmask != full_mask {
+            return false
+        }
+    }
+    for br in 0u64..box_dim {
+        for bc in 0u64..box_dim {
+            let bmask = 0u64
+            for dr in 0u64..box_dim {
+                for dc in 0u64..box_dim {
+                    let g = grid[(br * box_dim + dr) * size + (bc * box_dim + dc)]
+                    bmask = bmask | (1u64 << (g - 1u64))
+                }
+            }
+            if bmask != full_mask {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// ===========================================================================
+// Canonical Snapshot JSON & State Hash
+// ===========================================================================
+
+/// Computes a deterministic 32-bit FNV-1a hash over `outcome` status, counters, and verification state.
+pub fn SolveOutcome.state_hash(outcome: SolveOutcome) -> u32 {
+    let h = FNV32_OFFSET
+    h = fnv32_mix_str(h, outcome.status.as_str())
+    h = fnv32_mix_u64(h, outcome.stats.decisions)
+    h = fnv32_mix_u64(h, outcome.stats.propagations)
+    h = fnv32_mix_u64(h, outcome.stats.conflicts)
+    h = fnv32_mix_u64(h, outcome.stats.learned_clauses)
+    h = fnv32_mix_u64(h, outcome.stats.deleted_clauses)
+    h = fnv32_mix_u64(h, outcome.stats.restarts)
+    h = fnv32_mix_u64(h, outcome.stats.steps)
+    h = fnv32_mix_u64(h, outcome.proof.steps.len())
+    h = fnv32_mix_u64(h, if outcome.proof.derived_empty { 1u64 } else { 0u64 })
+    h = fnv32_mix_u64(h, if outcome.verified_model { 1u64 } else { 0u64 })
+    h = fnv32_mix_u64(h, if outcome.verified_proof { 1u64 } else { 0u64 })
+    for i in 0u64..outcome.model.len() {
+        h = fnv32_mix_u64(h, if outcome.model[i] { 1u64 } else { 0u64 })
+    }
+    (h & U32_MASK).to_u32()
+}
+
+/// Serializes `outcome` status, counters, proof/model verification status, and state hash to canonical JSON.
+pub fn SolveOutcome.snapshot_json(outcome: SolveOutcome) -> str {
+    let hash = outcome.state_hash().to_u64()
+    let out = std.bytes.Bytes.with_capacity(288u64)
+    out.push_str("{\"schema\":\"")
+    out.push_str(SNAPSHOT_SCHEMA)
+    out.push_str("\",\"status\":\"")
+    out.push_str(outcome.status.as_str())
+    out.push_str("\",\"decisions\":")
+    out.push_u64(outcome.stats.decisions)
+    out.push_str(",\"propagations\":")
+    out.push_u64(outcome.stats.propagations)
+    out.push_str(",\"conflicts\":")
+    out.push_u64(outcome.stats.conflicts)
+    out.push_str(",\"learned_clauses\":")
+    out.push_u64(outcome.stats.learned_clauses)
+    out.push_str(",\"deleted_clauses\":")
+    out.push_u64(outcome.stats.deleted_clauses)
+    out.push_str(",\"restarts\":")
+    out.push_u64(outcome.stats.restarts)
+    out.push_str(",\"steps\":")
+    out.push_u64(outcome.stats.steps)
+    out.push_str(",\"proof_steps\":")
+    out.push_u64(outcome.proof.steps.len())
+    out.push_str(",\"derived_empty\":")
+    push_bool_json(mut out, outcome.proof.derived_empty)
+    out.push_str(",\"verified_model\":")
+    push_bool_json(mut out, outcome.verified_model)
+    out.push_str(",\"verified_proof\":")
+    push_bool_json(mut out, outcome.verified_proof)
+    out.push_str(",\"state_hash\":\"")
+    push_u32_hex(mut out, hash)
+    out.push_str("\"}")
+    bytes_to_str_lossy(out)
+}
+
+/// Free-function alias for `SolveOutcome.snapshot_json`.
+pub fn snapshot_json(outcome: SolveOutcome) -> str {
+    outcome.snapshot_json()
+}

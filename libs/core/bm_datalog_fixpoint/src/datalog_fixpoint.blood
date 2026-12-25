@@ -1,0 +1,2220 @@
+// SPDX-License-Identifier: MIT
+namespace bm_datalog_fixpoint
+
+/// Default maximum number of fixpoint iterations permitted during evaluation.
+pub const MAX_ITERATIONS: u64 = 1024u64
+/// Default maximum total tuples (EDB + IDB) permitted during evaluation.
+pub const MAX_TUPLES: u64 = 16384u64
+/// Default maximum number of provenance edges recorded during evaluation.
+pub const MAX_PROVENANCE_EDGES: u64 = 65536u64
+/// Maximum number of rules permitted in a single Datalog program.
+pub const MAX_RULES: u64 = 512u64
+/// Maximum number of EDB ground facts permitted in a single Datalog program.
+pub const MAX_FACTS: u64 = 8192u64
+/// Maximum predicate arity permitted for any relation.
+pub const MAX_ARITY: u64 = 32u64
+/// Maximum derivation tree recursion depth during provenance explanation.
+pub const MAX_PROVENANCE_DEPTH: u64 = 256u64
+/// Canonical schema identifier emitted by `snapshot_json`.
+pub const SNAPSHOT_SCHEMA: str = "bm.datalog.fixpoint.v1"
+
+priv const NONE_U64: u64 = 0xffffffffffffffffu64
+priv const FNV32_OFFSET: u64 = 2166136261u64
+priv const FNV32_PRIME: u64 = 16777619u64
+priv const U32_MASK: u64 = 0xffffffffu64
+
+/// Typed error categories returned by parsing, safety checks, stratification, and evaluation.
+@derive(Copy, Eq)
+pub enum DatalogErrorKind {
+    /// Lexical or syntactic error in Datalog source text.
+    ParseError,
+    /// Rule violates range restriction (unbound head, negated-atom, or guard variable).
+    UnsafeRule,
+    /// Dependency graph contains a cycle through a negated literal.
+    UnstratifiableNegation,
+    /// Relation is used with inconsistent predicate arity across facts or rules.
+    ArityMismatch,
+    /// Evaluation exceeded `EvalBudget.max_iterations`.
+    MaxIterationsExceeded,
+    /// Evaluation exceeded `EvalBudget.max_tuples`.
+    MaxTuplesExceeded,
+    /// Program exceeded structural limits (`MAX_RULES`, `MAX_FACTS`, `MAX_ARITY`, provenance budget).
+    LimitExceeded,
+    /// Evaluation budget contains invalid (zero) limits.
+    InvalidBudget,
+    /// Referenced relation does not exist.
+    UnknownRelation,
+}
+
+/// Structured error returned by Datalog parser, stratifier, and fixpoint evaluator.
+pub struct DatalogError {
+    /// Machine-readable error category.
+    pub kind: DatalogErrorKind,
+    /// Human-readable diagnostic message.
+    pub message: str,
+    /// One-based source line number (or `0` when not source-located).
+    pub line: u64,
+    /// One-based source column number (or `0` when not source-located).
+    pub col: u64,
+}
+
+/// Constructs a `DatalogError`.
+pub fn DatalogError.new(kind: DatalogErrorKind, message: str, line: u64, col: u64) -> DatalogError {
+    DatalogError {
+        kind: kind,
+        message: message.clone(),
+        line: line,
+        col: col,
+    }
+}
+
+/// Deterministic evaluation fuel limits enforced by the fixpoint engine.
+@derive(Copy, Eq)
+pub struct EvalBudget {
+    /// Maximum total fixpoint iterations across all strata.
+    pub max_iterations: u64,
+    /// Maximum total unique tuples across all relations (EDB + IDB).
+    pub max_tuples: u64,
+    /// Maximum total provenance edges recorded.
+    pub max_provenance_edges: u64,
+}
+
+/// Returns default deterministic fuel bounds (`MAX_ITERATIONS`, `MAX_TUPLES`, `MAX_PROVENANCE_EDGES`).
+pub fn EvalBudget.defaults() -> EvalBudget {
+    EvalBudget {
+        max_iterations: MAX_ITERATIONS,
+        max_tuples: MAX_TUPLES,
+        max_provenance_edges: MAX_PROVENANCE_EDGES,
+    }
+}
+
+/// Kind of a Datalog term inside an atom or comparison guard.
+@derive(Copy, Eq)
+pub enum TermKind {
+    /// Logic variable (uppercase identifier).
+    Var,
+    /// Ground constant (quoted string, lowercase symbol, or integer literal).
+    Const,
+}
+
+/// Term appearing inside an atom or comparison guard.
+pub struct Term {
+    /// Distinguishes logic variables from ground constants.
+    pub kind: TermKind,
+    /// Variable name or canonical constant value.
+    pub value: str,
+}
+
+/// Constructs a variable term.
+pub fn Term.var(name: str) -> Term {
+    Term { kind: .Var, value: name.clone() }
+}
+
+/// Constructs a constant term.
+pub fn Term.constant(value: str) -> Term {
+    Term { kind: .Const, value: value.clone() }
+}
+
+/// Predicate application `relation(t_0, ..., t_{k-1})`.
+pub struct Atom {
+    /// Relation name.
+    pub relation: str,
+    /// Positional argument terms.
+    pub terms: Vec<Term>,
+}
+
+/// Kind of literal inside a Horn rule body.
+@derive(Copy, Eq)
+pub enum LiteralKind {
+    /// Positive predicate atom `rel(...)`.
+    Positive,
+    /// Stratified negated predicate atom `!rel(...)`.
+    Negated,
+    /// Inequality guard `lhs != rhs`.
+    NotEqual,
+    /// Equality guard `lhs = rhs`.
+    Equal,
+}
+
+/// Single literal inside a Horn rule body.
+pub struct BodyLiteral {
+    /// Literal classification.
+    pub kind: LiteralKind,
+    /// Predicate atom (populated for `Positive` and `Negated`).
+    pub atom: Atom,
+    /// Left-hand term (populated for `NotEqual` and `Equal`).
+    pub lhs: Term,
+    /// Right-hand term (populated for `NotEqual` and `Equal`).
+    pub rhs: Term,
+}
+
+/// Ground extensional database (EDB) fact `relation(v_0, ..., v_{k-1}).`.
+pub struct Fact {
+    /// Relation name.
+    pub relation: str,
+    /// Ground constant tuple values.
+    pub tuple: Vec<str>,
+}
+
+/// Constructs a ground EDB `Fact`.
+pub fn Fact.new(relation: str, tuple: Vec<str>) -> Fact {
+    Fact {
+        relation: relation.clone(),
+        tuple: clone_str_vec(tuple),
+    }
+}
+
+/// Horn rule `head :- body_0, body_1, ... .`.
+pub struct Rule {
+    /// Derived head predicate atom.
+    pub head: Atom,
+    /// Conjunction of body literals (positive atoms, negated atoms, and guards).
+    pub body: Vec<BodyLiteral>,
+    /// One-based source line number where this rule began.
+    pub line: u64,
+}
+
+/// Declared relation name and fixed predicate arity.
+pub struct RelationSchema {
+    /// Relation name.
+    pub name: str,
+    /// Predicate arity (number of columns).
+    pub arity: u64,
+}
+
+/// Parsed and validated Datalog program consisting of EDB facts, rules, and relation schemas.
+pub struct Program {
+    /// Extensional database ground facts.
+    pub facts: Vec<Fact>,
+    /// Intensional Horn rules.
+    pub rules: Vec<Rule>,
+    /// Canonically sorted relation schemas discovered across facts and rules.
+    pub schemas: Vec<RelationSchema>,
+}
+
+/// Directed dependency edge between relations used during stratification.
+pub struct DepEdge {
+    /// Source relation referenced in a rule body.
+    pub from_rel: str,
+    /// Target relation derived in the rule head.
+    pub to_rel: str,
+    /// `true` when the dependency crosses a negated literal (`!from_rel(...)`).
+    pub negated: bool,
+}
+
+/// Assigned stratum index for a single relation.
+pub struct RelationStratum {
+    /// Relation name.
+    pub relation: str,
+    /// Zero-based stratum index.
+    pub stratum: u64,
+}
+
+/// Single evaluation stratum containing relations and rules evaluated together to least fixpoint.
+pub struct Stratum {
+    /// Zero-based topological stratum index.
+    pub index: u64,
+    /// Sorted relation names assigned to this stratum.
+    pub relations: Vec<str>,
+    /// Indices into `Program.rules` whose head relation belongs to this stratum.
+    pub rule_indices: Vec<u64>,
+}
+
+/// Topological stratification plan produced by `stratify_program`.
+pub struct StratificationPlan {
+    /// Ordered strata `0, 1, ...` to evaluate sequentially.
+    pub strata: Vec<Stratum>,
+    /// Per-relation stratum assignments sorted by relation name.
+    pub relation_strata: Vec<RelationStratum>,
+    /// Deduplicated dependency graph edges.
+    pub edges: Vec<DepEdge>,
+}
+
+/// Ground fact reference (relation name + ground tuple) used in provenance premises and EDB records.
+pub struct GroundFact {
+    /// Relation name.
+    pub relation: str,
+    /// Ground tuple values.
+    pub tuple: Vec<str>,
+}
+
+/// Derivation provenance record for a single newly derived IDB tuple.
+pub struct ProvenanceEdge {
+    /// Zero-based index of the rule in `Program.rules` that derived this tuple.
+    pub rule_idx: u64,
+    /// Target relation of the derived tuple.
+    pub relation: str,
+    /// Derived ground tuple.
+    pub derived_tuple: Vec<str>,
+    /// Ground positive premise facts that matched the rule body.
+    pub premise_tuples: Vec<GroundFact>,
+    /// Ground negated facts verified absent during this rule firing.
+    pub negated_premises: Vec<GroundFact>,
+    /// Global fixpoint iteration index in which this tuple was first derived.
+    pub iteration: u64,
+    /// Stratum index in which this tuple was derived.
+    pub stratum: u64,
+}
+
+/// Single node in a flattened grounded derivation tree returned by `explain_fact`.
+pub struct DerivationNode {
+    /// Zero-based index within `DerivationTree.nodes`.
+    pub id: u64,
+    /// Relation name of this fact.
+    pub relation: str,
+    /// Ground tuple values.
+    pub tuple: Vec<str>,
+    /// `true` when this fact is an input EDB fact (leaf of the proof tree).
+    pub is_edb: bool,
+    /// Rule index that derived this fact (`0` when `is_edb` is `true`).
+    pub rule_idx: u64,
+    /// Stratum in which this fact was derived (`0` for EDB facts).
+    pub stratum: u64,
+    /// Iteration in which this fact was derived (`0` for EDB facts).
+    pub iteration: u64,
+    /// Child node indices in `DerivationTree.nodes` corresponding to positive premises.
+    pub premise_node_ids: Vec<u64>,
+    /// Negated ground facts verified absent when this rule fired.
+    pub negated_premises: Vec<GroundFact>,
+}
+
+/// Complete grounded derivation proof tree for a target ground fact.
+pub struct DerivationTree {
+    /// Target relation queried.
+    pub relation: str,
+    /// Target ground tuple queried.
+    pub tuple: Vec<str>,
+    /// `true` if the fact exists in the evaluated least fixpoint model.
+    pub found: bool,
+    /// Index of the root node in `nodes` (valid when `found` is `true`).
+    pub root_id: u64,
+    /// All proof tree nodes (root and transitive premises down to EDB leaves).
+    pub nodes: Vec<DerivationNode>,
+    /// Bottom-up ordered derivation steps (`ProvenanceEdge`) proving the target fact from EDB leaves.
+    pub steps: Vec<ProvenanceEdge>,
+}
+
+/// Canonically sorted relation table produced by fixpoint evaluation.
+pub struct RelationTable {
+    /// Relation name.
+    pub relation: str,
+    /// Predicate arity.
+    pub arity: u64,
+    /// Stratum index assigned to this relation.
+    pub stratum: u64,
+    /// Number of unique EDB facts seeded into this relation.
+    pub edb_count: u64,
+    /// Number of newly derived IDB facts in this relation.
+    pub idb_count: u64,
+    /// Lexicographically sorted deduplicated ground tuples.
+    pub tuples: Vec<Vec<str>>,
+}
+
+/// Complete output of stratified bottom-up Datalog evaluation.
+pub struct EvalResult {
+    /// Number of strata evaluated.
+    pub strata_count: u64,
+    /// Total fixpoint iterations executed across all strata.
+    pub iterations: u64,
+    /// Total unique EDB input facts.
+    pub edb_fact_count: u64,
+    /// Total newly derived IDB facts.
+    pub idb_fact_count: u64,
+    /// Total unique facts in the final model (`edb_fact_count + idb_fact_count`).
+    pub total_fact_count: u64,
+    /// Total derivation provenance edges recorded.
+    pub provenance_count: u64,
+    /// Deterministic 32-bit FNV-1a hash over all sorted relation tables and tuples.
+    pub relation_hash: u32,
+    /// Canonically sorted relation tables.
+    pub tables: Vec<RelationTable>,
+    /// Canonically sorted unique EDB facts.
+    pub edb_facts: Vec<GroundFact>,
+    /// Derivation provenance edges recorded for all newly derived IDB facts.
+    pub provenance: Vec<ProvenanceEdge>,
+    /// Stratification plan executed to produce this result.
+    pub plan: StratificationPlan,
+}
+
+// ===========================================================================
+// Low-Level String, Vector, Ordering, Hash & JSON Primitives
+// ===========================================================================
+
+priv fn str_cmp(a: str, b: str) -> i64 {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    for i in 0u64..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return -1i64
+        }
+        if ba > bb {
+            return 1i64
+        }
+    }
+    if na < nb {
+        -1i64
+    } else if na > nb {
+        1i64
+    } else {
+        0i64
+    }
+}
+
+priv fn tuple_cmp(a: Vec<str>, b: Vec<str>) -> i64 {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    for i in 0u64..n {
+        let c = str_cmp(a[i], b[i])
+        if c != 0i64 {
+            return c
+        }
+    }
+    if na < nb {
+        -1i64
+    } else if na > nb {
+        1i64
+    } else {
+        0i64
+    }
+}
+
+priv fn tuple_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    tuple_cmp(a, b) == 0i64
+}
+
+priv fn ground_fact_cmp(a: GroundFact, b: GroundFact) -> i64 {
+    let c = str_cmp(a.relation, b.relation)
+    if c != 0i64 {
+        return c
+    }
+    tuple_cmp(a.tuple, b.tuple)
+}
+
+priv fn clone_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+priv fn clone_u64_vec(xs: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv fn clone_term(t: Term) -> Term {
+    Term { kind: t.kind, value: t.value.clone() }
+}
+
+priv fn clone_atom(a: Atom) -> Atom {
+    let ts: Vec<Term> = Vec.with_capacity(a.terms.len())
+    for i in 0u64..a.terms.len() {
+        ts.push(clone_term(a.terms[i]))
+    }
+    Atom { relation: a.relation.clone(), terms: move ts }
+}
+
+priv fn clone_body_literal(lit: BodyLiteral) -> BodyLiteral {
+    BodyLiteral {
+        kind: lit.kind,
+        atom: clone_atom(lit.atom),
+        lhs: clone_term(lit.lhs),
+        rhs: clone_term(lit.rhs),
+    }
+}
+
+priv fn clone_fact(f: Fact) -> Fact {
+    Fact { relation: f.relation.clone(), tuple: clone_str_vec(f.tuple) }
+}
+
+priv fn clone_rule(r: Rule) -> Rule {
+    let bs: Vec<BodyLiteral> = Vec.with_capacity(r.body.len())
+    for i in 0u64..r.body.len() {
+        bs.push(clone_body_literal(r.body[i]))
+    }
+    Rule { head: clone_atom(r.head), body: move bs, line: r.line }
+}
+
+priv fn clone_ground_fact(gf: GroundFact) -> GroundFact {
+    GroundFact { relation: gf.relation.clone(), tuple: clone_str_vec(gf.tuple) }
+}
+
+priv fn clone_ground_facts(xs: Vec<GroundFact>) -> Vec<GroundFact> {
+    let out: Vec<GroundFact> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(clone_ground_fact(xs[i]))
+    }
+    out
+}
+
+priv fn clone_provenance_edge(e: ProvenanceEdge) -> ProvenanceEdge {
+    ProvenanceEdge {
+        rule_idx: e.rule_idx,
+        relation: e.relation.clone(),
+        derived_tuple: clone_str_vec(e.derived_tuple),
+        premise_tuples: clone_ground_facts(e.premise_tuples),
+        negated_premises: clone_ground_facts(e.negated_premises),
+        iteration: e.iteration,
+        stratum: e.stratum,
+    }
+}
+
+priv fn empty_atom() -> Atom {
+    let ts: Vec<Term> = []
+    Atom { relation: "", terms: move ts }
+}
+
+priv fn empty_term() -> Term {
+    Term { kind: .Const, value: "" }
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn make_wildcard_var(idx: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    b.push_str("_w")
+    b.push_u64(idx)
+    bytes_to_str_lossy(b)
+}
+
+priv fn str_vec_contains(xs: Vec<str>, target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if str_cmp(xs[i], target) == 0i64 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn str_vec_index_of(xs: Vec<str>, target: str) -> u64 {
+    for i in 0u64..xs.len() {
+        if str_cmp(xs[i], target) == 0i64 {
+            return i
+        }
+    }
+    NONE_U64
+}
+
+priv fn sort_str_vec(mut xs: Vec<str>) {
+    let n = xs.len()
+    for i in 1u64..n {
+        let key = xs[i].clone()
+        let j = i
+        while j > 0u64 && str_cmp(xs[j - 1u64], key) > 0i64 {
+            xs[j] = xs[j - 1u64].clone()
+            j -= 1u64
+        }
+        xs[j] = key
+    }
+}
+
+priv fn sort_schemas(mut xs: Vec<RelationSchema>) {
+    let n = xs.len()
+    for i in 1u64..n {
+        let key = RelationSchema { name: xs[i].name.clone(), arity: xs[i].arity }
+        let j = i
+        while j > 0u64 && str_cmp(xs[j - 1u64].name, key.name) > 0i64 {
+            xs[j] = RelationSchema { name: xs[j - 1u64].name.clone(), arity: xs[j - 1u64].arity }
+            j -= 1u64
+        }
+        xs[j] = key
+    }
+}
+
+priv fn binary_search_tuple(tuples: Vec<Vec<str>>, target: Vec<str>) -> u64 {
+    let lo = 0u64
+    let hi = tuples.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = tuple_cmp(tuples[mid], target)
+        if c == 0i64 {
+            return mid
+        } else if c < 0i64 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    NONE_U64
+}
+
+priv fn lower_bound_tuple(tuples: Vec<Vec<str>>, target: Vec<str>) -> u64 {
+    let lo = 0u64
+    let hi = tuples.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if tuple_cmp(tuples[mid], target) < 0i64 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn lower_bound_col0(tuples: Vec<Vec<str>>, key0: str) -> u64 {
+    let lo = 0u64
+    let hi = tuples.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if tuples[mid].len() == 0u64 || str_cmp(tuples[mid][0u64], key0) < 0i64 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn insert_sorted_unique_tuple(mut tuples: Vec<Vec<str>>, tup: Vec<str>) -> bool {
+    let pos = lower_bound_tuple(tuples, tup)
+    if pos < tuples.len() && tuple_eq(tuples[pos], tup) {
+        return false
+    }
+    let cloned = clone_str_vec(tup)
+    tuples.push(cloned)
+    let j = tuples.len() - 1u64
+    while j > pos {
+        tuples[j] = clone_str_vec(tuples[j - 1u64])
+        j -= 1u64
+    }
+    tuples[pos] = clone_str_vec(tup)
+    true
+}
+
+priv fn merge_sorted_unique_tuples(base: Vec<Vec<str>>, add: Vec<Vec<str>>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = Vec.with_capacity(base.len() + add.len())
+    let i = 0u64
+    let j = 0u64
+    while i < base.len() && j < add.len() {
+        let c = tuple_cmp(base[i], add[j])
+        if c < 0i64 {
+            out.push(clone_str_vec(base[i]))
+            i += 1u64
+        } else if c > 0i64 {
+            out.push(clone_str_vec(add[j]))
+            j += 1u64
+        } else {
+            out.push(clone_str_vec(base[i]))
+            i += 1u64
+            j += 1u64
+        }
+    }
+    while i < base.len() {
+        out.push(clone_str_vec(base[i]))
+        i += 1u64
+    }
+    while j < add.len() {
+        out.push(clone_str_vec(add[j]))
+        j += 1u64
+    }
+    out
+}
+
+priv fn fnv32_mix_byte(h: u64, b: u8) -> u64 {
+    ((h ^ b.to_u64()).wrapping_mul(FNV32_PRIME)) & U32_MASK
+}
+
+priv fn fnv32_mix_u64(h_in: u64, v: u64) -> u64 {
+    let h = h_in
+    for i in 0u64..8u64 {
+        h = fnv32_mix_byte(h, ((v >> (i * 8u64)) & 255u64).to_u8())
+    }
+    h
+}
+
+priv fn fnv32_mix_str(h_in: u64, s: str) -> u64 {
+    let h = fnv32_mix_u64(h_in, s.len())
+    for i in 0u64..s.len() {
+        h = fnv32_mix_byte(h, s.byte(i))
+    }
+    h
+}
+
+priv fn hex_digit_lower(v: u8) -> u8 {
+    let d = v & 15u8
+    if d < 10u8 { 48u8 + d } else { 97u8 + (d - 10u8) }
+}
+
+priv fn push_u32_hex(mut out: std.bytes.Bytes, v: u32) {
+    out.push_str("0x")
+    let val = v.to_u64()
+    for shift_idx in 0u64..8u64 {
+        let shift = (7u64 - shift_idx) * 4u64
+        let nib = ((val >> shift) & 15u64).to_u8()
+        out.push_byte(hex_digit_lower(nib))
+    }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8) // '"'
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower((b >> 4u8) & 15u8))
+            out.push_byte(hex_digit_lower(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8) // '"'
+}
+
+// ===========================================================================
+// Lexer & Recursive-Descent Datalog Parser (`parse_program`)
+// ===========================================================================
+
+priv struct ParserState {
+    src: str,
+    pos: u64,
+    line: u64,
+    col: u64,
+    wildcard_counter: u64,
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ascii_lower(b) || is_ascii_upper(b) || is_ascii_digit(b) || b == 95u8
+}
+
+priv fn parser_eof(p: ParserState) -> bool {
+    p.pos >= p.src.len()
+}
+
+priv fn parser_peek(p: ParserState) -> u8 {
+    if p.pos >= p.src.len() {
+        0u8
+    } else {
+        p.src.byte(p.pos)
+    }
+}
+
+priv fn parser_peek_at(p: ParserState, offset: u64) -> u8 {
+    let idx = p.pos + offset
+    if idx >= p.src.len() {
+        0u8
+    } else {
+        p.src.byte(idx)
+    }
+}
+
+priv fn parser_advance(mut p: ParserState) -> u8 {
+    let b = p.src.byte(p.pos)
+    p.pos += 1u64
+    if b == 10u8 {
+        p.line += 1u64
+        p.col = 1u64
+    } else {
+        p.col += 1u64
+    }
+    b
+}
+
+priv fn parser_skip_ws_and_comments(mut p: ParserState) {
+    while !parser_eof(p) {
+        let b = parser_peek(p)
+        if is_ascii_space(b) {
+            let _ = parser_advance(mut p)
+        } else if b == 37u8 {
+            // '%' comment until newline or EOF.
+            while !parser_eof(p) && parser_peek(p) != 10u8 {
+                let _ = parser_advance(mut p)
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn parser_read_ident(mut p: ParserState) -> str {
+    let buf = std.bytes.Bytes.with_capacity(16u64)
+    while !parser_eof(p) && is_ident_cont(parser_peek(p)) {
+        buf.push_byte(parser_advance(mut p))
+    }
+    bytes_to_str_lossy(buf)
+}
+
+priv fn parser_read_quoted_string(mut p: ParserState) -> Result<str, DatalogError> {
+    let start_line = p.line
+    let start_col = p.col
+    let _ = parser_advance(mut p) // consume opening '"'
+    let buf = std.bytes.Bytes.with_capacity(32u64)
+    while !parser_eof(p) {
+        let b = parser_advance(mut p)
+        if b == 34u8 {
+            return .Ok(bytes_to_str_lossy(buf))
+        }
+        if b == 92u8 {
+            if parser_eof(p) {
+                return .Err(DatalogError.new(.ParseError, "unterminated escape in string literal", start_line, start_col))
+            }
+            let esc = parser_advance(mut p)
+            if esc == 34u8 {
+                buf.push_byte(34u8)
+            } else if esc == 92u8 {
+                buf.push_byte(92u8)
+            } else if esc == 110u8 {
+                buf.push_byte(10u8)
+            } else if esc == 114u8 {
+                buf.push_byte(13u8)
+            } else if esc == 116u8 {
+                buf.push_byte(9u8)
+            } else {
+                return .Err(DatalogError.new(.ParseError, "unsupported escape sequence in string literal", p.line, p.col))
+            }
+        } else if b == 10u8 {
+            return .Err(DatalogError.new(.ParseError, "unterminated string literal before newline", start_line, start_col))
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    .Err(DatalogError.new(.ParseError, "unterminated string literal at EOF", start_line, start_col))
+}
+
+priv fn parser_read_number(mut p: ParserState) -> Result<str, DatalogError> {
+    let start_line = p.line
+    let start_col = p.col
+    let buf = std.bytes.Bytes.with_capacity(16u64)
+    if parser_peek(p) == 45u8 {
+        buf.push_byte(parser_advance(mut p))
+    }
+    let digits = 0u64
+    while !parser_eof(p) && is_ascii_digit(parser_peek(p)) {
+        buf.push_byte(parser_advance(mut p))
+        digits += 1u64
+    }
+    if digits == 0u64 {
+        return .Err(DatalogError.new(.ParseError, "expected digits in integer constant", start_line, start_col))
+    }
+    .Ok(bytes_to_str_lossy(buf))
+}
+
+priv fn parser_read_term(mut p: ParserState, allow_wildcard_fresh: bool) -> Result<Term, DatalogError> {
+    parser_skip_ws_and_comments(mut p)
+    if parser_eof(p) {
+        return .Err(DatalogError.new(.ParseError, "unexpected EOF while parsing term", p.line, p.col))
+    }
+    let b = parser_peek(p)
+    if b == 34u8 {
+        let s = parser_read_quoted_string(mut p)?
+        return .Ok(Term { kind: .Const, value: s })
+    }
+    if b == 45u8 || is_ascii_digit(b) {
+        let num = parser_read_number(mut p)?
+        return .Ok(Term { kind: .Const, value: num })
+    }
+    if b == 95u8 {
+        let ident = parser_read_ident(mut p)
+        if str_cmp(ident, "_") == 0i64 {
+            if allow_wildcard_fresh {
+                let fresh = make_wildcard_var(p.wildcard_counter)
+                p.wildcard_counter += 1u64
+                return .Ok(Term { kind: .Var, value: fresh })
+            }
+            return .Ok(Term { kind: .Var, value: "_" })
+        }
+        return .Ok(Term { kind: .Var, value: ident })
+    }
+    if is_ascii_upper(b) {
+        let name = parser_read_ident(mut p)
+        return .Ok(Term { kind: .Var, value: name })
+    }
+    if is_ascii_lower(b) {
+        let sym = parser_read_ident(mut p)
+        return .Ok(Term { kind: .Const, value: sym })
+    }
+    .Err(DatalogError.new(.ParseError, "unexpected token while parsing term", p.line, p.col))
+}
+
+priv fn parser_read_atom_args(
+    mut p: ParserState,
+    rel_name: str,
+    allow_wildcard_fresh: bool,
+) -> Result<Atom, DatalogError> {
+    parser_skip_ws_and_comments(mut p)
+    if parser_eof(p) || parser_peek(p) != 40u8 {
+        return .Err(DatalogError.new(.ParseError, "expected '(' after relation name", p.line, p.col))
+    }
+    let _ = parser_advance(mut p) // '('
+    parser_skip_ws_and_comments(mut p)
+    let terms: Vec<Term> = []
+    if !parser_eof(p) && parser_peek(p) == 41u8 {
+        let _ = parser_advance(mut p) // ')'
+        return .Ok(Atom { relation: rel_name.clone(), terms: move terms })
+    }
+    while true {
+        let t = parser_read_term(mut p, allow_wildcard_fresh)?
+        terms.push(t)
+        if terms.len() > MAX_ARITY {
+            return .Err(DatalogError.new(.LimitExceeded, "predicate arity exceeds MAX_ARITY", p.line, p.col))
+        }
+        parser_skip_ws_and_comments(mut p)
+        if parser_eof(p) {
+            return .Err(DatalogError.new(.ParseError, "unterminated argument list", p.line, p.col))
+        }
+        let next = parser_peek(p)
+        if next == 44u8 {
+            let _ = parser_advance(mut p) // ','
+        } else if next == 41u8 {
+            let _ = parser_advance(mut p) // ')'
+            break
+        } else {
+            return .Err(DatalogError.new(.ParseError, "expected ',' or ')' in argument list", p.line, p.col))
+        }
+    }
+    .Ok(Atom { relation: rel_name.clone(), terms: move terms })
+}
+
+priv fn parser_read_atom(mut p: ParserState, allow_wildcard_fresh: bool) -> Result<Atom, DatalogError> {
+    parser_skip_ws_and_comments(mut p)
+    if parser_eof(p) || !is_ascii_lower(parser_peek(p)) {
+        return .Err(DatalogError.new(.ParseError, "expected lowercase relation identifier", p.line, p.col))
+    }
+    let rel = parser_read_ident(mut p)
+    parser_read_atom_args(mut p, rel, allow_wildcard_fresh)
+}
+
+priv fn parser_read_comparison_rhs(mut p: ParserState, lhs: Term) -> Result<BodyLiteral, DatalogError> {
+    parser_skip_ws_and_comments(mut p)
+    if parser_eof(p) {
+        return .Err(DatalogError.new(.ParseError, "expected '!=' or '=' in guard", p.line, p.col))
+    }
+    let b0 = parser_peek(p)
+    let kind = LiteralKind.NotEqual
+    if b0 == 33u8 && parser_peek_at(p, 1u64) == 61u8 {
+        let _ = parser_advance(mut p)
+        let _ = parser_advance(mut p)
+        kind = .NotEqual
+    } else if b0 == 61u8 {
+        let _ = parser_advance(mut p)
+        if !parser_eof(p) && parser_peek(p) == 61u8 {
+            let _ = parser_advance(mut p)
+        }
+        kind = .Equal
+    } else {
+        return .Err(DatalogError.new(.ParseError, "expected '!=' or '=' operator", p.line, p.col))
+    }
+    let rhs = parser_read_term(mut p, false)?
+    .Ok(BodyLiteral {
+        kind: kind,
+        atom: empty_atom(),
+        lhs: clone_term(lhs),
+        rhs: rhs,
+    })
+}
+
+priv fn parser_read_body_literal(mut p: ParserState) -> Result<BodyLiteral, DatalogError> {
+    parser_skip_ws_and_comments(mut p)
+    if parser_eof(p) {
+        return .Err(DatalogError.new(.ParseError, "unexpected EOF in rule body", p.line, p.col))
+    }
+    let b = parser_peek(p)
+    // Negated atom with '!'
+    if b == 33u8 {
+        let _ = parser_advance(mut p)
+        let atom = parser_read_atom(mut p, false)?
+        return .Ok(BodyLiteral {
+            kind: .Negated,
+            atom: atom,
+            lhs: empty_term(),
+            rhs: empty_term(),
+        })
+    }
+    // Comparison guard starting with variable, string, number, or wildcard.
+    if is_ascii_upper(b) || b == 34u8 || b == 45u8 || is_ascii_digit(b) || b == 95u8 {
+        let lhs = parser_read_term(mut p, false)?
+        return parser_read_comparison_rhs(mut p, lhs)
+    }
+    // Lowercase identifier: could be `not <atom>`, `<rel>(...)`, or `<const> != <term>`.
+    if is_ascii_lower(b) {
+        let ident = parser_read_ident(mut p)
+        parser_skip_ws_and_comments(mut p)
+        if str_cmp(ident, "not") == 0i64 && !parser_eof(p) && is_ascii_lower(parser_peek(p)) {
+            let atom = parser_read_atom(mut p, false)?
+            return .Ok(BodyLiteral {
+                kind: .Negated,
+                atom: atom,
+                lhs: empty_term(),
+                rhs: empty_term(),
+            })
+        }
+        if !parser_eof(p) && parser_peek(p) == 40u8 {
+            let atom = parser_read_atom_args(mut p, ident, true)?
+            return .Ok(BodyLiteral {
+                kind: .Positive,
+                atom: atom,
+                lhs: empty_term(),
+                rhs: empty_term(),
+            })
+        }
+        let lhs = Term { kind: .Const, value: ident }
+        return parser_read_comparison_rhs(mut p, lhs)
+    }
+    .Err(DatalogError.new(.ParseError, "unexpected token in rule body", p.line, p.col))
+}
+
+priv fn register_schema(
+    mut schemas: Vec<RelationSchema>,
+    name: str,
+    arity: u64,
+    line: u64,
+) -> Result<(), DatalogError> {
+    if arity > MAX_ARITY {
+        return .Err(DatalogError.new(.LimitExceeded, "predicate arity exceeds MAX_ARITY", line, 1u64))
+    }
+    for i in 0u64..schemas.len() {
+        if str_cmp(schemas[i].name, name) == 0i64 {
+            if schemas[i].arity != arity {
+                return .Err(DatalogError.new(.ArityMismatch, "relation used with inconsistent arity", line, 1u64))
+            }
+            return .Ok(())
+        }
+    }
+    schemas.push(RelationSchema { name: name.clone(), arity: arity })
+    .Ok(())
+}
+
+priv fn validate_rule_safety(r: Rule) -> Result<(), DatalogError> {
+    if r.body.is_empty() {
+        return .Err(DatalogError.new(.ParseError, "rule body must contain at least one literal", r.line, 1u64))
+    }
+    // Collect variables bound by positive body atoms.
+    let pos_vars: Vec<str> = []
+    for i in 0u64..r.body.len() {
+        let lit = r.body[i]
+        if lit.kind == .Positive {
+            for j in 0u64..lit.atom.terms.len() {
+                let t = lit.atom.terms[j]
+                if t.kind == .Var && !str_vec_contains(pos_vars, t.value) {
+                    pos_vars.push(t.value.clone())
+                }
+            }
+        }
+    }
+    // Every head variable must be bound by a positive body atom.
+    for i in 0u64..r.head.terms.len() {
+        let t = r.head.terms[i]
+        if t.kind == .Var && !str_vec_contains(pos_vars, t.value) {
+            return .Err(DatalogError.new(.UnsafeRule, "head variable is not bound by any positive body atom", r.line, 1u64))
+        }
+    }
+    // Every variable in a negated atom or comparison guard must be bound by a positive body atom.
+    for i in 0u64..r.body.len() {
+        let lit = r.body[i]
+        if lit.kind == .Negated {
+            for j in 0u64..lit.atom.terms.len() {
+                let t = lit.atom.terms[j]
+                if t.kind == .Var && !str_vec_contains(pos_vars, t.value) {
+                    return .Err(DatalogError.new(.UnsafeRule, "negated-atom variable is not bound by any positive body atom", r.line, 1u64))
+                }
+            }
+        } else if lit.kind == .NotEqual || lit.kind == .Equal {
+            if lit.lhs.kind == .Var && !str_vec_contains(pos_vars, lit.lhs.value) {
+                return .Err(DatalogError.new(.UnsafeRule, "guard variable is not bound by any positive body atom", r.line, 1u64))
+            }
+            if lit.rhs.kind == .Var && !str_vec_contains(pos_vars, lit.rhs.value) {
+                return .Err(DatalogError.new(.UnsafeRule, "guard variable is not bound by any positive body atom", r.line, 1u64))
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Validates arity consistency, structural limits, and strict range-restriction safety of a `Program`.
+pub fn validate_program(program: Program) -> Result<Program, DatalogError> {
+    if program.facts.len() > MAX_FACTS {
+        return .Err(DatalogError.new(.LimitExceeded, "fact count exceeds MAX_FACTS", 0u64, 0u64))
+    }
+    if program.rules.len() > MAX_RULES {
+        return .Err(DatalogError.new(.LimitExceeded, "rule count exceeds MAX_RULES", 0u64, 0u64))
+    }
+    let schemas: Vec<RelationSchema> = []
+    let facts: Vec<Fact> = Vec.with_capacity(program.facts.len())
+    for i in 0u64..program.facts.len() {
+        let f = program.facts[i]
+        register_schema(mut schemas, f.relation, f.tuple.len(), 0u64)?
+        facts.push(clone_fact(f))
+    }
+    let rules: Vec<Rule> = Vec.with_capacity(program.rules.len())
+    for i in 0u64..program.rules.len() {
+        let r = program.rules[i]
+        validate_rule_safety(r)?
+        register_schema(mut schemas, r.head.relation, r.head.terms.len(), r.line)?
+        for j in 0u64..r.body.len() {
+            let lit = r.body[j]
+            if lit.kind == .Positive || lit.kind == .Negated {
+                register_schema(mut schemas, lit.atom.relation, lit.atom.terms.len(), r.line)?
+            }
+        }
+        rules.push(clone_rule(r))
+    }
+    sort_schemas(mut schemas)
+    .Ok(Program {
+        facts: move facts,
+        rules: move rules,
+        schemas: move schemas,
+    })
+}
+
+/// Parses a Datalog program (EDB facts, Horn rules, stratified negation, `!=`/`=` guards, `%` comments)
+/// and enforces strict arity consistency and range-restriction safety.
+pub fn parse_program(source: str) -> Result<Program, DatalogError> {
+    let p = ParserState {
+        src: source.clone(),
+        pos: 0u64,
+        line: 1u64,
+        col: 1u64,
+        wildcard_counter: 0u64,
+    }
+    let facts: Vec<Fact> = []
+    let rules: Vec<Rule> = []
+    let schemas: Vec<RelationSchema> = []
+
+    while true {
+        parser_skip_ws_and_comments(mut p)
+        if parser_eof(p) {
+            break
+        }
+        let stmt_line = p.line
+        let head = parser_read_atom(mut p, false)?
+        parser_skip_ws_and_comments(mut p)
+        if parser_eof(p) {
+            return .Err(DatalogError.new(.ParseError, "expected '.' or ':-' after head atom", p.line, p.col))
+        }
+        let b = parser_peek(p)
+        if b == 46u8 {
+            // Ground EDB fact: `rel(c1, c2).`
+            let _ = parser_advance(mut p)
+            let tup: Vec<str> = Vec.with_capacity(head.terms.len())
+            for i in 0u64..head.terms.len() {
+                if head.terms[i].kind == .Var {
+                    return .Err(DatalogError.new(.UnsafeRule, "ground fact cannot contain unbound variable", stmt_line, 1u64))
+                }
+                tup.push(head.terms[i].value.clone())
+            }
+            if facts.len() >= MAX_FACTS {
+                return .Err(DatalogError.new(.LimitExceeded, "fact count exceeds MAX_FACTS", stmt_line, 1u64))
+            }
+            register_schema(mut schemas, head.relation, tup.len(), stmt_line)?
+            facts.push(Fact { relation: head.relation.clone(), tuple: move tup })
+        } else if b == 58u8 && parser_peek_at(p, 1u64) == 45u8 {
+            // Horn rule: `head :- body_1, body_2.`
+            let _ = parser_advance(mut p) // ':'
+            let _ = parser_advance(mut p) // '-'
+            let body: Vec<BodyLiteral> = []
+            while true {
+                let lit = parser_read_body_literal(mut p)?
+                body.push(lit)
+                parser_skip_ws_and_comments(mut p)
+                if parser_eof(p) {
+                    return .Err(DatalogError.new(.ParseError, "expected ',' or '.' in rule body", p.line, p.col))
+                }
+                let sep = parser_peek(p)
+                if sep == 44u8 {
+                    let _ = parser_advance(mut p) // ','
+                } else if sep == 46u8 {
+                    let _ = parser_advance(mut p) // '.'
+                    break
+                } else {
+                    return .Err(DatalogError.new(.ParseError, "expected ',' or '.' after body literal", p.line, p.col))
+                }
+            }
+            if rules.len() >= MAX_RULES {
+                return .Err(DatalogError.new(.LimitExceeded, "rule count exceeds MAX_RULES", stmt_line, 1u64))
+            }
+            let rule = Rule { head: head, body: move body, line: stmt_line }
+            validate_rule_safety(rule)?
+            register_schema(mut schemas, rule.head.relation, rule.head.terms.len(), stmt_line)?
+            for i in 0u64..rule.body.len() {
+                let lit = rule.body[i]
+                if lit.kind == .Positive || lit.kind == .Negated {
+                    register_schema(mut schemas, lit.atom.relation, lit.atom.terms.len(), stmt_line)?
+                }
+            }
+            rules.push(rule)
+        } else {
+            return .Err(DatalogError.new(.ParseError, "expected '.' or ':-' after head atom", p.line, p.col))
+        }
+    }
+
+    sort_schemas(mut schemas)
+    .Ok(Program {
+        facts: move facts,
+        rules: move rules,
+        schemas: move schemas,
+    })
+}
+
+/// Returns a copy of `program` with its EDB facts replaced by `new_facts`, re-validated for arity consistency.
+pub fn Program.with_facts(program: Program, new_facts: Vec<Fact>) -> Result<Program, DatalogError> {
+    let rules: Vec<Rule> = Vec.with_capacity(program.rules.len())
+    for i in 0u64..program.rules.len() {
+        rules.push(clone_rule(program.rules[i]))
+    }
+    let facts: Vec<Fact> = Vec.with_capacity(new_facts.len())
+    for i in 0u64..new_facts.len() {
+        facts.push(clone_fact(new_facts[i]))
+    }
+    let empty_schemas: Vec<RelationSchema> = []
+    bm_datalog_fixpoint.validate_program(Program {
+        facts: move facts,
+        rules: move rules,
+        schemas: move empty_schemas,
+    })
+}
+
+// ===========================================================================
+// Dependency Graph & Stratification Analyzer (`stratify_program`)
+// ===========================================================================
+
+@derive(Copy)
+priv struct InternalEdge {
+    from_id: u64,
+    to_id: u64,
+    negated: bool,
+}
+
+priv fn add_dep_edge(mut edges: Vec<InternalEdge>, from_id: u64, to_id: u64, negated: bool) {
+    for i in 0u64..edges.len() {
+        if edges[i].from_id == from_id && edges[i].to_id == to_id && edges[i].negated == negated {
+            return
+        }
+    }
+    edges.push(InternalEdge { from_id: from_id, to_id: to_id, negated: negated })
+}
+
+priv fn schema_index_of(schemas: Vec<RelationSchema>, name: str) -> u64 {
+    let lo = 0u64
+    let hi = schemas.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = str_cmp(schemas[mid].name, name)
+        if c == 0i64 {
+            return mid
+        } else if c < 0i64 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    NONE_U64
+}
+
+/// Analyzes the predicate dependency graph, fails closed on negative cycles (`UnstratifiableNegation`),
+/// and computes the minimal topological stratum order (`0, 1, 2, ...`).
+pub fn stratify_program(program: Program) -> Result<StratificationPlan, DatalogError> {
+    let prog = validate_program(program)?
+    let n = prog.schemas.len()
+    let internal_edges: Vec<InternalEdge> = []
+
+    for r_idx in 0u64..prog.rules.len() {
+        let rule = prog.rules[r_idx]
+        let head_id = schema_index_of(prog.schemas, rule.head.relation)
+        for b_idx in 0u64..rule.body.len() {
+            let lit = rule.body[b_idx]
+            if lit.kind == .Positive {
+                let body_id = schema_index_of(prog.schemas, lit.atom.relation)
+                add_dep_edge(mut internal_edges, body_id, head_id, false)
+            } else if lit.kind == .Negated {
+                let body_id = schema_index_of(prog.schemas, lit.atom.relation)
+                add_dep_edge(mut internal_edges, body_id, head_id, true)
+            }
+        }
+    }
+
+    // Bellman-Ford / longest-negative-path relaxation to compute minimal valid strata.
+    // Every simple path has at most n - 1 edges, so convergence is guaranteed within
+    // rounds 0..(n - 1) iff no negative cycle exists; any relaxation on round n - 1
+    // proves a negative cycle.
+    let rel_stratum: Vec<u64> = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        rel_stratum.push(0u64)
+    }
+
+    if n > 0u64 {
+        for round in 0u64..n {
+            let changed = false
+            for e_idx in 0u64..internal_edges.len() {
+                let e = internal_edges[e_idx]
+                let req = if e.negated {
+                    rel_stratum[e.from_id] + 1u64
+                } else {
+                    rel_stratum[e.from_id]
+                }
+                if rel_stratum[e.to_id] < req {
+                    rel_stratum[e.to_id] = req
+                    changed = true
+                }
+            }
+            if !changed {
+                break
+            }
+            if round + 1u64 == n {
+                return .Err(DatalogError.new(
+                    .UnstratifiableNegation,
+                    "dependency graph contains a negative cycle",
+                    0u64,
+                    0u64,
+                ))
+            }
+        }
+    }
+
+    let max_stratum = 0u64
+    let has_any = n > 0u64
+    for i in 0u64..n {
+        if rel_stratum[i] > max_stratum {
+            max_stratum = rel_stratum[i]
+        }
+    }
+    let num_strata = if has_any { max_stratum + 1u64 } else { 0u64 }
+
+    let strata: Vec<Stratum> = Vec.with_capacity(num_strata)
+    for s in 0u64..num_strata {
+        let rels: Vec<str> = []
+        for i in 0u64..n {
+            if rel_stratum[i] == s {
+                rels.push(prog.schemas[i].name.clone())
+            }
+        }
+        let r_ids: Vec<u64> = []
+        for r_idx in 0u64..prog.rules.len() {
+            let h_id = schema_index_of(prog.schemas, prog.rules[r_idx].head.relation)
+            if rel_stratum[h_id] == s {
+                r_ids.push(r_idx)
+            }
+        }
+        strata.push(Stratum {
+            index: s,
+            relations: move rels,
+            rule_indices: move r_ids,
+        })
+    }
+
+    let relation_strata: Vec<RelationStratum> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        relation_strata.push(RelationStratum {
+            relation: prog.schemas[i].name.clone(),
+            stratum: rel_stratum[i],
+        })
+    }
+
+    let pub_edges: Vec<DepEdge> = Vec.with_capacity(internal_edges.len())
+    for i in 0u64..internal_edges.len() {
+        let e = internal_edges[i]
+        pub_edges.push(DepEdge {
+            from_rel: prog.schemas[e.from_id].name.clone(),
+            to_rel: prog.schemas[e.to_id].name.clone(),
+            negated: e.negated,
+        })
+    }
+
+    .Ok(StratificationPlan {
+        strata: move strata,
+        relation_strata: move relation_strata,
+        edges: move pub_edges,
+    })
+}
+
+/// Returns the assigned stratum index for `relation` in `plan`, or `.None` if absent.
+pub fn StratificationPlan.stratum_of(plan: StratificationPlan, relation: str) -> Option<u64> {
+    for i in 0u64..plan.relation_strata.len() {
+        if str_cmp(plan.relation_strata[i].relation, relation) == 0i64 {
+            return .Some(plan.relation_strata[i].stratum)
+        }
+    }
+    .None
+}
+
+// ===========================================================================
+// Compiled Rule Representation & Semi-Naive / Naive Fixpoint Evaluators
+// ===========================================================================
+
+priv struct CompiledTerm {
+    is_var: bool,
+    var_id: u64,
+    const_val: str,
+}
+
+priv struct CompiledAtom {
+    rel_id: u64,
+    rel_name: str,
+    terms: Vec<CompiledTerm>,
+}
+
+priv struct CompiledGuard {
+    is_neq: bool,
+    lhs: CompiledTerm,
+    rhs: CompiledTerm,
+}
+
+priv struct CompiledRule {
+    rule_idx: u64,
+    num_vars: u64,
+    head: CompiledAtom,
+    pos_atoms: Vec<CompiledAtom>,
+    neg_atoms: Vec<CompiledAtom>,
+    guards: Vec<CompiledGuard>,
+    uses_same_stratum_pos: bool,
+}
+
+priv struct TupleStore {
+    tuples: Vec<Vec<str>>,
+}
+
+priv struct EvalState {
+    full: Vec<TupleStore>,
+    delta: Vec<TupleStore>,
+    next_delta: Vec<TupleStore>,
+    provenance: Vec<ProvenanceEdge>,
+    total_tuples: u64,
+    budget: EvalBudget,
+}
+
+priv fn compile_term(t: Term, mut var_names: Vec<str>) -> CompiledTerm {
+    if t.kind == .Const {
+        return CompiledTerm { is_var: false, var_id: 0u64, const_val: t.value.clone() }
+    }
+    let idx = str_vec_index_of(var_names, t.value)
+    if idx == NONE_U64 {
+        let new_id = var_names.len()
+        var_names.push(t.value.clone())
+        CompiledTerm { is_var: true, var_id: new_id, const_val: "" }
+    } else {
+        CompiledTerm { is_var: true, var_id: idx, const_val: "" }
+    }
+}
+
+priv fn compile_atom(a: Atom, schemas: Vec<RelationSchema>, mut var_names: Vec<str>) -> CompiledAtom {
+    let rel_id = schema_index_of(schemas, a.relation)
+    let ts: Vec<CompiledTerm> = Vec.with_capacity(a.terms.len())
+    for i in 0u64..a.terms.len() {
+        ts.push(compile_term(a.terms[i], mut var_names))
+    }
+    CompiledAtom {
+        rel_id: rel_id,
+        rel_name: a.relation.clone(),
+        terms: move ts,
+    }
+}
+
+priv fn compile_rule(
+    rule: Rule,
+    rule_idx: u64,
+    schemas: Vec<RelationSchema>,
+    rel_stratum: Vec<u64>,
+) -> CompiledRule {
+    let var_names: Vec<str> = []
+    let pos_atoms: Vec<CompiledAtom> = []
+    let neg_atoms: Vec<CompiledAtom> = []
+    let guards: Vec<CompiledGuard> = []
+    let head_rel_id = schema_index_of(schemas, rule.head.relation)
+    let head_stratum = rel_stratum[head_rel_id]
+    let uses_same = false
+
+    for i in 0u64..rule.body.len() {
+        let lit = rule.body[i]
+        if lit.kind == .Positive {
+            let ca = compile_atom(lit.atom, schemas, mut var_names)
+            if rel_stratum[ca.rel_id] == head_stratum {
+                uses_same = true
+            }
+            pos_atoms.push(ca)
+        } else if lit.kind == .Negated {
+            let ca = compile_atom(lit.atom, schemas, mut var_names)
+            neg_atoms.push(ca)
+        } else if lit.kind == .NotEqual || lit.kind == .Equal {
+            let cl = compile_term(lit.lhs, mut var_names)
+            let cr = compile_term(lit.rhs, mut var_names)
+            guards.push(CompiledGuard {
+                is_neq: lit.kind == .NotEqual,
+                lhs: cl,
+                rhs: cr,
+            })
+        }
+    }
+    let head = compile_atom(rule.head, schemas, mut var_names)
+    CompiledRule {
+        rule_idx: rule_idx,
+        num_vars: var_names.len(),
+        head: head,
+        pos_atoms: move pos_atoms,
+        neg_atoms: move neg_atoms,
+        guards: move guards,
+        uses_same_stratum_pos: uses_same,
+    }
+}
+
+priv fn eval_compiled_term(ct: CompiledTerm, vals: Vec<str>) -> str {
+    if ct.is_var {
+        vals[ct.var_id].clone()
+    } else {
+        ct.const_val.clone()
+    }
+}
+
+priv fn instantiate_compiled_atom(ca: CompiledAtom, vals: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(ca.terms.len())
+    for i in 0u64..ca.terms.len() {
+        out.push(eval_compiled_term(ca.terms[i], vals))
+    }
+    out
+}
+
+priv fn check_all_guards(guards: Vec<CompiledGuard>, vals: Vec<str>) -> bool {
+    for i in 0u64..guards.len() {
+        let g = guards[i]
+        let lv = eval_compiled_term(g.lhs, vals)
+        let rv = eval_compiled_term(g.rhs, vals)
+        let eq = str_cmp(lv, rv) == 0i64
+        if g.is_neq && eq {
+            return false
+        }
+        if !g.is_neq && !eq {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_bound_guards_early(guards: Vec<CompiledGuard>, bound: Vec<bool>, vals: Vec<str>) -> bool {
+    for i in 0u64..guards.len() {
+        let g = guards[i]
+        let l_ready = !g.lhs.is_var || bound[g.lhs.var_id]
+        let r_ready = !g.rhs.is_var || bound[g.rhs.var_id]
+        if l_ready && r_ready {
+            let lv = eval_compiled_term(g.lhs, vals)
+            let rv = eval_compiled_term(g.rhs, vals)
+            let eq = str_cmp(lv, rv) == 0i64
+            if g.is_neq && eq {
+                return false
+            }
+            if !g.is_neq && !eq {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn match_rule_dfs(
+    rule: CompiledRule,
+    pos_idx: u64,
+    delta_pos_idx: u64,
+    stratum_idx: u64,
+    iteration: u64,
+    mut bound: Vec<bool>,
+    mut vals: Vec<str>,
+    mut premises: Vec<GroundFact>,
+    mut st: EvalState,
+) -> Result<(), DatalogError> {
+    if pos_idx >= rule.pos_atoms.len() {
+        if !check_all_guards(rule.guards, vals) {
+            return .Ok(())
+        }
+        // Check stratified negated atoms against fully materialized lower-stratum tables.
+        let neg_proof: Vec<GroundFact> = Vec.with_capacity(rule.neg_atoms.len())
+        for ni in 0u64..rule.neg_atoms.len() {
+            let na = rule.neg_atoms[ni]
+            let ntup = instantiate_compiled_atom(na, vals)
+            if binary_search_tuple(st.full[na.rel_id].tuples, ntup) != NONE_U64 {
+                return .Ok(())
+            }
+            neg_proof.push(GroundFact {
+                relation: na.rel_name.clone(),
+                tuple: move ntup,
+            })
+        }
+
+        let head_tup = instantiate_compiled_atom(rule.head, vals)
+        let h_rel = rule.head.rel_id
+        // Skip if already present in full or next_delta (preserves first-derivation acyclic provenance).
+        if binary_search_tuple(st.full[h_rel].tuples, head_tup) != NONE_U64 {
+            return .Ok(())
+        }
+        if binary_search_tuple(st.next_delta[h_rel].tuples, head_tup) != NONE_U64 {
+            return .Ok(())
+        }
+
+        if st.total_tuples + 1u64 > st.budget.max_tuples {
+            return .Err(DatalogError.new(.MaxTuplesExceeded, "evaluation exceeded max_tuples budget", 0u64, 0u64))
+        }
+        if st.provenance.len() + 1u64 > st.budget.max_provenance_edges {
+            return .Err(DatalogError.new(.LimitExceeded, "evaluation exceeded max_provenance_edges budget", 0u64, 0u64))
+        }
+
+        let inserted = insert_sorted_unique_tuple(mut st.next_delta[h_rel].tuples, head_tup)
+        if inserted {
+            st.total_tuples += 1u64
+            st.provenance.push(ProvenanceEdge {
+                rule_idx: rule.rule_idx,
+                relation: rule.head.rel_name.clone(),
+                derived_tuple: move head_tup,
+                premise_tuples: clone_ground_facts(premises),
+                negated_premises: move neg_proof,
+                iteration: iteration,
+                stratum: stratum_idx,
+            })
+        }
+        return .Ok(())
+    }
+
+    let atom = rule.pos_atoms[pos_idx]
+    let use_delta = pos_idx == delta_pos_idx
+    let source = if use_delta {
+        st.delta[atom.rel_id].tuples
+    } else {
+        st.full[atom.rel_id].tuples
+    }
+    let n_rows = source.len()
+    if n_rows == 0u64 {
+        return .Ok(())
+    }
+
+    // Fast range restriction on column 0 when term 0 is already bound or constant.
+    let start_idx = 0u64
+    let has_col0_key = false
+    let col0_key = ""
+    if atom.terms.len() > 0u64 {
+        let t0 = atom.terms[0u64]
+        if !t0.is_var {
+            has_col0_key = true
+            col0_key = t0.const_val.clone()
+            start_idx = lower_bound_col0(source, col0_key)
+        } else if bound[t0.var_id] {
+            has_col0_key = true
+            col0_key = vals[t0.var_id].clone()
+            start_idx = lower_bound_col0(source, col0_key)
+        }
+    }
+
+    let row_idx = start_idx
+    while row_idx < n_rows {
+        let tup = source[row_idx]
+        if has_col0_key && str_cmp(tup[0u64], col0_key) != 0i64 {
+            break
+        }
+        let newly_bound: Vec<u64> = []
+        let matched = for ti in 0u64..atom.terms.len() {
+            let ct = atom.terms[ti]
+            if !ct.is_var {
+                if str_cmp(tup[ti], ct.const_val) != 0i64 {
+                    break false
+                }
+            } else if bound[ct.var_id] {
+                if str_cmp(tup[ti], vals[ct.var_id]) != 0i64 {
+                    break false
+                }
+            } else {
+                bound[ct.var_id] = true
+                vals[ct.var_id] = tup[ti].clone()
+                newly_bound.push(ct.var_id)
+            }
+        } else {
+            true
+        }
+
+        if matched && check_bound_guards_early(rule.guards, bound, vals) {
+            premises.push(GroundFact {
+                relation: atom.rel_name.clone(),
+                tuple: clone_str_vec(tup),
+            })
+            let res = match_rule_dfs(
+                rule,
+                pos_idx + 1u64,
+                delta_pos_idx,
+                stratum_idx,
+                iteration,
+                mut bound,
+                mut vals,
+                mut premises,
+                mut st,
+            )
+            let _ = try {
+                premises.pop()?
+            } catch {
+                std.NotFound { .. } => {
+                    let empty_t: Vec<str> = []
+                    GroundFact { relation: "<underflow>", tuple: move empty_t }
+                },
+            }
+            for ui in 0u64..newly_bound.len() {
+                let vid = newly_bound[ui]
+                bound[vid] = false
+                vals[vid] = ""
+            }
+            res?
+        } else {
+            for ui in 0u64..newly_bound.len() {
+                let vid = newly_bound[ui]
+                bound[vid] = false
+                vals[vid] = ""
+            }
+        }
+        row_idx += 1u64
+    }
+    .Ok(())
+}
+
+priv fn fire_compiled_rule(
+    rule: CompiledRule,
+    delta_pos_idx: u64,
+    stratum_idx: u64,
+    iteration: u64,
+    mut st: EvalState,
+) -> Result<(), DatalogError> {
+    let bound: Vec<bool> = Vec.with_capacity(rule.num_vars)
+    let vals: Vec<str> = Vec.with_capacity(rule.num_vars)
+    for _i in 0u64..rule.num_vars {
+        bound.push(false)
+        vals.push("")
+    }
+    let premises: Vec<GroundFact> = Vec.with_capacity(rule.pos_atoms.len())
+    match_rule_dfs(
+        rule,
+        0u64,
+        delta_pos_idx,
+        stratum_idx,
+        iteration,
+        mut bound,
+        mut vals,
+        mut premises,
+        mut st,
+    )
+}
+
+priv fn compute_tables_hash(tables: Vec<RelationTable>) -> u32 {
+    let h = FNV32_OFFSET
+    h = fnv32_mix_u64(h, tables.len())
+    for i in 0u64..tables.len() {
+        let tbl = tables[i]
+        h = fnv32_mix_str(h, tbl.relation)
+        h = fnv32_mix_u64(h, tbl.arity)
+        h = fnv32_mix_u64(h, tbl.tuples.len())
+        for j in 0u64..tbl.tuples.len() {
+            let tup = tbl.tuples[j]
+            for k in 0u64..tup.len() {
+                h = fnv32_mix_str(h, tup[k])
+            }
+        }
+    }
+    (h & U32_MASK).to_u32()
+}
+
+priv fn eval_program_internal(
+    program: Program,
+    budget: EvalBudget,
+    use_semi_naive: bool,
+) -> Result<EvalResult, DatalogError> {
+    if budget.max_iterations == 0u64 || budget.max_tuples == 0u64 || budget.max_provenance_edges == 0u64 {
+        return .Err(DatalogError.new(.InvalidBudget, "EvalBudget fields must all be >= 1", 0u64, 0u64))
+    }
+
+    let prog = validate_program(program)?
+    let plan = stratify_program(prog)?
+    let n_rels = prog.schemas.len()
+
+    let rel_stratum: Vec<u64> = Vec.with_capacity(n_rels)
+    for i in 0u64..n_rels {
+        rel_stratum.push(plan.relation_strata[i].stratum)
+    }
+
+    // Initialize full, delta, next_delta stores per relation.
+    let full: Vec<TupleStore> = Vec.with_capacity(n_rels)
+    let delta: Vec<TupleStore> = Vec.with_capacity(n_rels)
+    let next_delta: Vec<TupleStore> = Vec.with_capacity(n_rels)
+    for _i in 0u64..n_rels {
+        let f_empty: Vec<Vec<str>> = []
+        let d_empty: Vec<Vec<str>> = []
+        let nd_empty: Vec<Vec<str>> = []
+        full.push(TupleStore { tuples: move f_empty })
+        delta.push(TupleStore { tuples: move d_empty })
+        next_delta.push(TupleStore { tuples: move nd_empty })
+    }
+
+    // Seed deduplicated EDB facts in canonical sorted order.
+    let edb_counts: Vec<u64> = Vec.with_capacity(n_rels)
+    for _i in 0u64..n_rels {
+        edb_counts.push(0u64)
+    }
+    let total_edb = 0u64
+    for i in 0u64..prog.facts.len() {
+        let f = prog.facts[i]
+        let rid = schema_index_of(prog.schemas, f.relation)
+        if binary_search_tuple(full[rid].tuples, f.tuple) == NONE_U64 {
+            if total_edb + 1u64 > budget.max_tuples {
+                return .Err(DatalogError.new(.MaxTuplesExceeded, "EDB facts exceed max_tuples budget", 0u64, 0u64))
+            }
+            let _ = insert_sorted_unique_tuple(mut full[rid].tuples, f.tuple)
+            edb_counts[rid] += 1u64
+            total_edb += 1u64
+        }
+    }
+
+    // Collect canonically sorted unique EDB facts list.
+    let edb_facts: Vec<GroundFact> = Vec.with_capacity(total_edb)
+    for rid in 0u64..n_rels {
+        let rname = prog.schemas[rid].name
+        for ti in 0u64..full[rid].tuples.len() {
+            edb_facts.push(GroundFact {
+                relation: rname.clone(),
+                tuple: clone_str_vec(full[rid].tuples[ti]),
+            })
+        }
+    }
+
+    // Pre-compile all rules.
+    let compiled_rules: Vec<CompiledRule> = Vec.with_capacity(prog.rules.len())
+    for i in 0u64..prog.rules.len() {
+        compiled_rules.push(compile_rule(prog.rules[i], i, prog.schemas, rel_stratum))
+    }
+
+    let empty_prov: Vec<ProvenanceEdge> = []
+    let st = EvalState {
+        full: move full,
+        delta: move delta,
+        next_delta: move next_delta,
+        provenance: move empty_prov,
+        total_tuples: total_edb,
+        budget: budget,
+    }
+
+    let total_iterations = 0u64
+    for s_idx in 0u64..plan.strata.len() {
+        let stratum = plan.strata[s_idx]
+        if stratum.rule_indices.is_empty() {
+            continue
+        }
+
+        // Clear delta & next_delta before entering stratum.
+        for rid in 0u64..n_rels {
+            let d0: Vec<Vec<str>> = []
+            let nd0: Vec<Vec<str>> = []
+            st.delta[rid].tuples = move d0
+            st.next_delta[rid].tuples = move nd0
+        }
+
+        let stratum_pass = 0u64
+        while true {
+            if total_iterations >= budget.max_iterations {
+                return .Err(DatalogError.new(.MaxIterationsExceeded, "evaluation exceeded max_iterations budget", 0u64, 0u64))
+            }
+            total_iterations += 1u64
+
+            for k in 0u64..stratum.rule_indices.len() {
+                let r_idx = stratum.rule_indices[k]
+                let crule = compiled_rules[r_idx]
+                if !use_semi_naive || stratum_pass == 0u64 {
+                    // Initial pass (or naive mode): evaluate against full tables.
+                    fire_compiled_rule(crule, NONE_U64, s_idx, total_iterations, mut st)?
+                } else if crule.uses_same_stratum_pos {
+                    // Semi-naive pass: fire rule once per positive atom that received new delta tuples.
+                    for p_i in 0u64..crule.pos_atoms.len() {
+                        let p_rel = crule.pos_atoms[p_i].rel_id
+                        if !st.delta[p_rel].tuples.is_empty() {
+                            fire_compiled_rule(crule, p_i, s_idx, total_iterations, mut st)?
+                        }
+                    }
+                }
+            }
+
+            // Commit next_delta into full, rotate delta = next_delta, and check fixpoint convergence.
+            let any_new = false
+            for rid in 0u64..n_rels {
+                if !st.next_delta[rid].tuples.is_empty() {
+                    any_new = true
+                    st.full[rid].tuples = merge_sorted_unique_tuples(st.full[rid].tuples, st.next_delta[rid].tuples)
+                }
+                let nd_clone: Vec<Vec<str>> = Vec.with_capacity(st.next_delta[rid].tuples.len())
+                for ti in 0u64..st.next_delta[rid].tuples.len() {
+                    nd_clone.push(clone_str_vec(st.next_delta[rid].tuples[ti]))
+                }
+                st.delta[rid].tuples = move nd_clone
+                let cleared: Vec<Vec<str>> = []
+                st.next_delta[rid].tuples = move cleared
+            }
+
+            stratum_pass += 1u64
+            if !any_new {
+                break
+            }
+        }
+    }
+
+    // Build canonically sorted RelationTables.
+    let tables: Vec<RelationTable> = Vec.with_capacity(n_rels)
+    let total_idb = 0u64
+    for rid in 0u64..n_rels {
+        let total_r = st.full[rid].tuples.len()
+        let edb_r = edb_counts[rid]
+        let idb_r = total_r - edb_r
+        total_idb += idb_r
+        let tups_copy: Vec<Vec<str>> = Vec.with_capacity(total_r)
+        for ti in 0u64..total_r {
+            tups_copy.push(clone_str_vec(st.full[rid].tuples[ti]))
+        }
+        tables.push(RelationTable {
+            relation: prog.schemas[rid].name.clone(),
+            arity: prog.schemas[rid].arity,
+            stratum: rel_stratum[rid],
+            edb_count: edb_r,
+            idb_count: idb_r,
+            tuples: move tups_copy,
+        })
+    }
+
+    let rel_hash = compute_tables_hash(tables)
+    let prov_count = st.provenance.len()
+    .Ok(EvalResult {
+        strata_count: plan.strata.len(),
+        iterations: total_iterations,
+        edb_fact_count: total_edb,
+        idb_fact_count: total_idb,
+        total_fact_count: total_edb + total_idb,
+        provenance_count: prov_count,
+        relation_hash: rel_hash,
+        tables: move tables,
+        edb_facts: move edb_facts,
+        provenance: move st.provenance,
+        plan: plan,
+    })
+}
+
+/// Evaluates a Datalog `Program` to its stratified least fixpoint using semi-naive evaluation
+/// with default fuel bounds (`EvalBudget.defaults()`).
+pub fn eval_program(program: Program) -> Result<EvalResult, DatalogError> {
+    eval_program_internal(program, EvalBudget.defaults(), true)
+}
+
+/// Evaluates a Datalog `Program` to its stratified least fixpoint using semi-naive evaluation
+/// under explicit `EvalBudget` fuel bounds.
+pub fn eval_program_with_budget(program: Program, budget: EvalBudget) -> Result<EvalResult, DatalogError> {
+    eval_program_internal(program, budget, true)
+}
+
+/// Evaluates a Datalog `Program` using classic naive bottom-up fixpoint evaluation (reference oracle).
+pub fn eval_program_naive(program: Program, budget: EvalBudget) -> Result<EvalResult, DatalogError> {
+    eval_program_internal(program, budget, false)
+}
+
+/// Parses and evaluates Datalog source text using default fuel bounds.
+pub fn eval_source(source: str) -> Result<EvalResult, DatalogError> {
+    let prog = parse_program(source)?
+    eval_program(prog)
+}
+
+/// Parses and evaluates Datalog source text under explicit `EvalBudget` fuel bounds.
+pub fn eval_source_with_budget(source: str, budget: EvalBudget) -> Result<EvalResult, DatalogError> {
+    let prog = parse_program(source)?
+    eval_program_with_budget(prog, budget)
+}
+
+// ===========================================================================
+// Result Queries & Derivation Provenance Explainer (`explain_fact`)
+// ===========================================================================
+
+priv fn find_table_index(tables: Vec<RelationTable>, relation: str) -> u64 {
+    let lo = 0u64
+    let hi = tables.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = str_cmp(tables[mid].relation, relation)
+        if c == 0i64 {
+            return mid
+        } else if c < 0i64 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    NONE_U64
+}
+
+priv fn is_edb_fact(edb_facts: Vec<GroundFact>, relation: str, tuple: Vec<str>) -> bool {
+    let target = GroundFact { relation: relation.clone(), tuple: clone_str_vec(tuple) }
+    let lo = 0u64
+    let hi = edb_facts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = ground_fact_cmp(edb_facts[mid], target)
+        if c == 0i64 {
+            return true
+        } else if c < 0i64 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+priv fn find_provenance_edge(provenance: Vec<ProvenanceEdge>, relation: str, tuple: Vec<str>) -> u64 {
+    for i in 0u64..provenance.len() {
+        let e = provenance[i]
+        if str_cmp(e.relation, relation) == 0i64 && tuple_eq(e.derived_tuple, tuple) {
+            return i
+        }
+    }
+    NONE_U64
+}
+
+priv fn steps_contains_derived(steps: Vec<ProvenanceEdge>, relation: str, tuple: Vec<str>) -> bool {
+    for i in 0u64..steps.len() {
+        let s = steps[i]
+        if str_cmp(s.relation, relation) == 0i64 && tuple_eq(s.derived_tuple, tuple) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn build_derivation_node(
+    result: EvalResult,
+    relation: str,
+    tuple: Vec<str>,
+    depth: u64,
+    mut nodes: Vec<DerivationNode>,
+    mut steps: Vec<ProvenanceEdge>,
+) -> u64 {
+    // Reuse already-expanded node for DAG sharing.
+    for i in 0u64..nodes.len() {
+        if str_cmp(nodes[i].relation, relation) == 0i64 && tuple_eq(nodes[i].tuple, tuple) {
+            return nodes[i].id
+        }
+    }
+
+    if is_edb_fact(result.edb_facts, relation, tuple) || depth >= MAX_PROVENANCE_DEPTH {
+        let nid = nodes.len()
+        let empty_kids: Vec<u64> = []
+        let empty_negs: Vec<GroundFact> = []
+        nodes.push(DerivationNode {
+            id: nid,
+            relation: relation.clone(),
+            tuple: clone_str_vec(tuple),
+            is_edb: true,
+            rule_idx: 0u64,
+            stratum: 0u64,
+            iteration: 0u64,
+            premise_node_ids: move empty_kids,
+            negated_premises: move empty_negs,
+        })
+        return nid
+    }
+
+    let edge_idx = find_provenance_edge(result.provenance, relation, tuple)
+    if edge_idx == NONE_U64 {
+        let nid = nodes.len()
+        let empty_kids: Vec<u64> = []
+        let empty_negs: Vec<GroundFact> = []
+        nodes.push(DerivationNode {
+            id: nid,
+            relation: relation.clone(),
+            tuple: clone_str_vec(tuple),
+            is_edb: true,
+            rule_idx: 0u64,
+            stratum: 0u64,
+            iteration: 0u64,
+            premise_node_ids: move empty_kids,
+            negated_premises: move empty_negs,
+        })
+        return nid
+    }
+
+    let edge = result.provenance[edge_idx]
+    // Expand children first so `steps` is emitted in valid bottom-up order.
+    let child_ids: Vec<u64> = Vec.with_capacity(edge.premise_tuples.len())
+    for i in 0u64..edge.premise_tuples.len() {
+        let prem = edge.premise_tuples[i]
+        let cid = build_derivation_node(
+            result,
+            prem.relation,
+            prem.tuple,
+            depth + 1u64,
+            mut nodes,
+            mut steps,
+        )
+        child_ids.push(cid)
+    }
+
+    if !steps_contains_derived(steps, edge.relation, edge.derived_tuple) {
+        steps.push(clone_provenance_edge(edge))
+    }
+
+    let nid = nodes.len()
+    nodes.push(DerivationNode {
+        id: nid,
+        relation: edge.relation.clone(),
+        tuple: clone_str_vec(edge.derived_tuple),
+        is_edb: false,
+        rule_idx: edge.rule_idx,
+        stratum: edge.stratum,
+        iteration: edge.iteration,
+        premise_node_ids: move child_ids,
+        negated_premises: clone_ground_facts(edge.negated_premises),
+    })
+    nid
+}
+
+/// Reconstructs the exact grounded derivation tree and bottom-up proof steps for `(relation, tuple)`.
+pub fn explain_fact(result: EvalResult, relation: str, tuple: Vec<str>) -> DerivationTree {
+    let tidx = find_table_index(result.tables, relation)
+    if tidx == NONE_U64 || binary_search_tuple(result.tables[tidx].tuples, tuple) == NONE_U64 {
+        let empty_nodes: Vec<DerivationNode> = []
+        let empty_steps: Vec<ProvenanceEdge> = []
+        return DerivationTree {
+            relation: relation.clone(),
+            tuple: clone_str_vec(tuple),
+            found: false,
+            root_id: 0u64,
+            nodes: move empty_nodes,
+            steps: move empty_steps,
+        }
+    }
+    let nodes: Vec<DerivationNode> = []
+    let steps: Vec<ProvenanceEdge> = []
+    let root_id = build_derivation_node(result, relation, tuple, 0u64, mut nodes, mut steps)
+    DerivationTree {
+        relation: relation.clone(),
+        tuple: clone_str_vec(tuple),
+        found: true,
+        root_id: root_id,
+        nodes: move nodes,
+        steps: move steps,
+    }
+}
+
+/// Method alias for `bm_datalog_fixpoint.explain_fact`.
+pub fn EvalResult.explain_fact(result: EvalResult, relation: str, tuple: Vec<str>) -> DerivationTree {
+    bm_datalog_fixpoint.explain_fact(result, relation, tuple)
+}
+
+/// Returns all canonically sorted tuples belonging to `relation` (or empty `Vec` if absent).
+pub fn EvalResult.relation_tuples(result: EvalResult, relation: str) -> Vec<Vec<str>> {
+    let tidx = find_table_index(result.tables, relation)
+    if tidx == NONE_U64 {
+        let empty: Vec<Vec<str>> = []
+        return empty
+    }
+    let src = result.tables[tidx].tuples
+    let out: Vec<Vec<str>> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(clone_str_vec(src[i]))
+    }
+    out
+}
+
+/// Returns `true` if `(relation, tuple)` is present in the evaluated least fixpoint model.
+pub fn EvalResult.contains_fact(result: EvalResult, relation: str, tuple: Vec<str>) -> bool {
+    let tidx = find_table_index(result.tables, relation)
+    if tidx == NONE_U64 {
+        return false
+    }
+    binary_search_tuple(result.tables[tidx].tuples, tuple) != NONE_U64
+}
+
+/// Returns the number of tuples in `relation` (or `0` if absent).
+pub fn EvalResult.relation_len(result: EvalResult, relation: str) -> u64 {
+    let tidx = find_table_index(result.tables, relation)
+    if tidx == NONE_U64 {
+        return 0u64
+    }
+    result.tables[tidx].tuples.len()
+}
+
+/// Returns the assigned stratum of `relation`, or `.None` if absent.
+pub fn EvalResult.stratum_of(result: EvalResult, relation: str) -> Option<u64> {
+    result.plan.stratum_of(relation)
+}
+
+// ===========================================================================
+// Canonical JSON Snapshot (`snapshot_json`)
+// ===========================================================================
+
+/// Serializes evaluation strata count, iterations, EDB/IDB fact counts, provenance count,
+/// relation breakdown, and deterministic `relation_hash` into canonical JSON.
+pub fn snapshot_json(result: EvalResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"schema\":\"")
+    out.push_str(SNAPSHOT_SCHEMA)
+    out.push_str("\",\"strata_count\":")
+    out.push_u64(result.strata_count)
+    out.push_str(",\"iterations\":")
+    out.push_u64(result.iterations)
+    out.push_str(",\"edb_fact_count\":")
+    out.push_u64(result.edb_fact_count)
+    out.push_str(",\"idb_fact_count\":")
+    out.push_u64(result.idb_fact_count)
+    out.push_str(",\"total_fact_count\":")
+    out.push_u64(result.total_fact_count)
+    out.push_str(",\"provenance_count\":")
+    out.push_u64(result.provenance_count)
+    out.push_str(",\"relation_hash\":\"")
+    push_u32_hex(mut out, result.relation_hash)
+    out.push_str("\",\"relations\":[")
+    for i in 0u64..result.tables.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let tbl = result.tables[i]
+        out.push_str("{\"name\":")
+        push_json_escaped(mut out, tbl.relation)
+        out.push_str(",\"arity\":")
+        out.push_u64(tbl.arity)
+        out.push_str(",\"stratum\":")
+        out.push_u64(tbl.stratum)
+        out.push_str(",\"edb_count\":")
+        out.push_u64(tbl.edb_count)
+        out.push_str(",\"idb_count\":")
+        out.push_u64(tbl.idb_count)
+        out.push_str(",\"tuple_count\":")
+        out.push_u64(tbl.tuples.len())
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    bytes_to_str_lossy(out)
+}
+
+/// Method alias for `bm_datalog_fixpoint.snapshot_json`.
+pub fn EvalResult.snapshot_json(result: EvalResult) -> str {
+    bm_datalog_fixpoint.snapshot_json(result)
+}

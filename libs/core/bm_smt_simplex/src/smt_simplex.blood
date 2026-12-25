@@ -1,0 +1,2257 @@
+// SPDX-License-Identifier: MIT
+namespace bm_smt_simplex
+
+/// Maximum decision variables permitted in a single `LraSolver` instance.
+pub const MAX_LRA_VARS: u64 = 256u64
+/// Maximum linear constraints permitted in a single `LraSolver` instance.
+pub const MAX_LRA_CONSTRAINTS: u64 = 512u64
+/// Maximum Simplex pivots permitted in a single feasibility or optimization solve.
+pub const MAX_PIVOTS: u64 = 100000u64
+/// Maximum variables permitted in a single `DiffLogicSolver` instance.
+pub const MAX_DIFF_VARS: u64 = 512u64
+/// Maximum difference constraints permitted in a single `DiffLogicSolver` instance.
+pub const MAX_DIFF_EDGES: u64 = 4096u64
+/// Maximum signed 64-bit integer.
+pub const I64_MAX: i64 = 9223372036854775807i64
+/// Minimum signed 64-bit integer.
+pub const I64_MIN: i64 = -9223372036854775807i64 - 1i64
+
+priv const I64_MAX_U64: u64 = 9223372036854775807u64
+priv const I64_MIN_MAG_U64: u64 = 9223372036854775808u64
+priv const U64_MAX: u64 = 0xffffffffffffffffu64
+priv const NONE_IDX: u64 = 0xffffffffffffffffu64
+priv const B_MINUS: u8 = 45u8
+priv const B_SLASH: u8 = 47u8
+
+/// Errors returned by exact rational arithmetic, LRA Simplex, and difference-logic operations.
+@derive(Copy, Eq, Show)
+pub enum SmtError {
+    DivisionByZero,
+    Overflow,
+    InvalidVariable,
+    InvalidDimensions,
+    CapacityExceeded,
+    PivotLimitExceeded,
+}
+
+/// Returns a canonical lowercase string identifier for `err`.
+pub fn SmtError.as_str(err: SmtError) -> str {
+    match err {
+        .DivisionByZero => "division_by_zero",
+        .Overflow => "overflow",
+        .InvalidVariable => "invalid_variable",
+        .InvalidDimensions => "invalid_dimensions",
+        .CapacityExceeded => "capacity_exceeded",
+        .PivotLimitExceeded => "pivot_limit_exceeded",
+    }
+}
+
+/// Comparison relation for a linear arithmetic constraint.
+@derive(Copy, Eq, Show)
+pub enum CmpOp {
+    Le,
+    Ge,
+    Eq,
+    Lt,
+    Gt,
+}
+
+/// Returns a canonical string symbol for `op`.
+pub fn CmpOp.as_str(op: CmpOp) -> str {
+    match op {
+        .Le => "<=",
+        .Ge => ">=",
+        .Eq => "==",
+        .Lt => "<",
+        .Gt => ">",
+    }
+}
+
+/// Optimization direction for Phase II exact Simplex.
+@derive(Copy, Eq, Show)
+pub enum OptDir {
+    Maximize,
+    Minimize,
+}
+
+/// Canonical solver status label for telemetry and JSON snapshots.
+@derive(Copy, Eq, Show)
+pub enum SolverStatus {
+    Unknown,
+    Sat,
+    Unsat,
+    Optimal,
+    Unbounded,
+}
+
+/// Returns a canonical lowercase string label for `status`.
+pub fn SolverStatus.as_str(status: SolverStatus) -> str {
+    match status {
+        .Unknown => "unknown",
+        .Sat => "sat",
+        .Unsat => "unsat",
+        .Optimal => "optimal",
+        .Unbounded => "unbounded",
+    }
+}
+
+// ===========================================================================
+// Exact 128-Bit Integer Intermediate Arithmetic
+// ===========================================================================
+
+@derive(Copy, Eq)
+priv struct U128 {
+    hi: u64,
+    lo: u64,
+}
+
+@derive(Copy, Eq)
+priv struct S128 {
+    neg: bool,
+    hi: u64,
+    lo: u64,
+}
+
+@derive(Copy, Eq)
+priv struct U128DivPair {
+    q: U128,
+    r: U128,
+}
+
+priv fn u128_zero() -> U128 {
+    U128 { hi: 0u64, lo: 0u64 }
+}
+
+priv fn u128_is_zero(a: U128) -> bool {
+    a.hi == 0u64 && a.lo == 0u64
+}
+
+priv fn u128_cmp(a: U128, b: U128) -> i32 {
+    if a.hi < b.hi {
+        -1i32
+    } else if a.hi > b.hi {
+        1i32
+    } else if a.lo < b.lo {
+        -1i32
+    } else if a.lo > b.lo {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn u128_add(a: U128, b: U128) -> Option<U128> {
+    let lo = a.lo.wrapping_add(b.lo)
+    let carry = if lo < a.lo { 1u64 } else { 0u64 }
+    if a.hi > U64_MAX - b.hi {
+        return .None
+    }
+    let hi_mid = a.hi + b.hi
+    if hi_mid > U64_MAX - carry {
+        return .None
+    }
+    .Some(U128 { hi: hi_mid + carry, lo: lo })
+}
+
+priv fn u128_sub(a: U128, b: U128) -> U128 {
+    let borrow = if a.lo < b.lo { 1u64 } else { 0u64 }
+    let lo = a.lo.wrapping_sub(b.lo)
+    let hi = a.hi - b.hi - borrow
+    U128 { hi: hi, lo: lo }
+}
+
+priv fn u128_mul_u64(a: u64, b: u64) -> U128 {
+    let a_lo = a & 0xffffffffu64
+    let a_hi = a >> 32u64
+    let b_lo = b & 0xffffffffu64
+    let b_hi = b >> 32u64
+
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+
+    let mid = (p0 >> 32u64) + (p1 & 0xffffffffu64) + (p2 & 0xffffffffu64)
+    let lo = (p0 & 0xffffffffu64) | (mid << 32u64)
+    let hi = p3 + (p1 >> 32u64) + (p2 >> 32u64) + (mid >> 32u64)
+    U128 { hi: hi, lo: lo }
+}
+
+priv fn u128_div_rem(n: U128, d: U128) -> Option<U128DivPair> {
+    if u128_is_zero(d) {
+        return .None
+    }
+    let c0 = u128_cmp(n, d)
+    if c0 < 0i32 {
+        return .Some(U128DivPair { q: u128_zero(), r: n })
+    }
+    if c0 == 0i32 {
+        return .Some(U128DivPair { q: U128 { hi: 0u64, lo: 1u64 }, r: u128_zero() })
+    }
+    if n.hi == 0u64 && d.hi == 0u64 {
+        return .Some(U128DivPair {
+            q: U128 { hi: 0u64, lo: n.lo / d.lo },
+            r: U128 { hi: 0u64, lo: n.lo % d.lo },
+        })
+    }
+    let q_hi = 0u64
+    let q_lo = 0u64
+    let r_hi = 0u64
+    let r_lo = 0u64
+    for i in 0u64..128u64 {
+        let bit = if i < 64u64 {
+            (n.hi >> (63u64 - i)) & 1u64
+        } else {
+            (n.lo >> (127u64 - i)) & 1u64
+        }
+        let carry_r = r_hi >> 63u64
+        r_hi = (r_hi << 1u64) | (r_lo >> 63u64)
+        r_lo = (r_lo << 1u64) | bit
+        let rem = U128 { hi: r_hi, lo: r_lo }
+        if carry_r == 1u64 || u128_cmp(rem, d) >= 0i32 {
+            let subbed = u128_sub(rem, d)
+            r_hi = subbed.hi
+            r_lo = subbed.lo
+            if i < 64u64 {
+                q_hi = q_hi | (1u64 << (63u64 - i))
+            } else {
+                q_lo = q_lo | (1u64 << (127u64 - i))
+            }
+        }
+    }
+    .Some(U128DivPair {
+        q: U128 { hi: q_hi, lo: q_lo },
+        r: U128 { hi: r_hi, lo: r_lo },
+    })
+}
+
+priv fn gcd_u64(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0u64 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+priv fn u128_gcd(a: U128, b: U128) -> U128 {
+    let x = a
+    let y = b
+    while !u128_is_zero(y) {
+        if x.hi == 0u64 && y.hi == 0u64 {
+            return U128 { hi: 0u64, lo: gcd_u64(x.lo, y.lo) }
+        }
+        match u128_div_rem(x, y) {
+            .Some(pair) => {
+                x = y
+                y = pair.r
+            },
+            .None => return U128 { hi: 0u64, lo: 1u64 },
+        }
+    }
+    x
+}
+
+priv fn i64_abs_u64(v: i64) -> u64 {
+    if v >= 0i64 {
+        v.to_u64()
+    } else if v == I64_MIN {
+        I64_MIN_MAG_U64
+    } else {
+        (-v).to_u64()
+    }
+}
+
+priv fn s128_from_mul(a: i64, b: u64) -> S128 {
+    if a == 0i64 || b == 0u64 {
+        return S128 { neg: false, hi: 0u64, lo: 0u64 }
+    }
+    let mag = u128_mul_u64(i64_abs_u64(a), b)
+    S128 { neg: a < 0i64, hi: mag.hi, lo: mag.lo }
+}
+
+priv fn s128_add(a: S128, b: S128) -> Option<S128> {
+    let ma = U128 { hi: a.hi, lo: a.lo }
+    let mb = U128 { hi: b.hi, lo: b.lo }
+    if a.neg == b.neg {
+        match u128_add(ma, mb) {
+            .Some(sum) => {
+                if u128_is_zero(sum) {
+                    .Some(S128 { neg: false, hi: 0u64, lo: 0u64 })
+                } else {
+                    .Some(S128 { neg: a.neg, hi: sum.hi, lo: sum.lo })
+                }
+            },
+            .None => .None,
+        }
+    } else {
+        let c = u128_cmp(ma, mb)
+        if c == 0i32 {
+            .Some(S128 { neg: false, hi: 0u64, lo: 0u64 })
+        } else if c > 0i32 {
+            let diff = u128_sub(ma, mb)
+            .Some(S128 { neg: a.neg, hi: diff.hi, lo: diff.lo })
+        } else {
+            let diff = u128_sub(mb, ma)
+            .Some(S128 { neg: b.neg, hi: diff.hi, lo: diff.lo })
+        }
+    }
+}
+
+priv fn normalize_u128_rat(neg: bool, num: U128, den: U128) -> Result<Rat, SmtError> {
+    if u128_is_zero(den) {
+        return .Err(.DivisionByZero)
+    }
+    if u128_is_zero(num) {
+        return .Ok(Rat { num: 0i64, den: 1i64 })
+    }
+    let g = u128_gcd(num, den)
+    let rn = match u128_div_rem(num, g) {
+        .Some(p) => p.q,
+        .None => return .Err(.DivisionByZero),
+    }
+    let rd = match u128_div_rem(den, g) {
+        .Some(p) => p.q,
+        .None => return .Err(.DivisionByZero),
+    }
+    if rn.hi != 0u64 || rd.hi != 0u64 {
+        return .Err(.Overflow)
+    }
+    if rd.lo == 0u64 || rd.lo > I64_MAX_U64 {
+        return .Err(.Overflow)
+    }
+    let final_num = if !neg {
+        if rn.lo > I64_MAX_U64 {
+            return .Err(.Overflow)
+        }
+        rn.lo.to_i64()
+    } else if rn.lo == I64_MIN_MAG_U64 {
+        I64_MIN
+    } else if rn.lo > I64_MIN_MAG_U64 {
+        return .Err(.Overflow)
+    } else {
+        -(rn.lo.to_i64())
+    }
+    .Ok(Rat { num: final_num, den: rd.lo.to_i64() })
+}
+
+// ===========================================================================
+// Exact Overflow-Checked Rational Arithmetic (Q)
+// ===========================================================================
+
+/// Canonical exact rational number `num / den` with `den > 0` and `gcd(|num|, den) == 1`.
+@derive(Copy, Eq)
+pub struct Rat {
+    pub num: i64,
+    pub den: i64,
+}
+
+/// Constructs a canonical reduced `Rat` from `num` and `den`, rejecting zero denominator or `i64` overflow.
+pub fn Rat.new(num: i64, den: i64) -> Result<Rat, SmtError> {
+    if den == 0i64 {
+        return .Err(.DivisionByZero)
+    }
+    if num == 0i64 {
+        return .Ok(Rat { num: 0i64, den: 1i64 })
+    }
+    let neg = (num < 0i64) != (den < 0i64)
+    let n_mag = U128 { hi: 0u64, lo: i64_abs_u64(num) }
+    let d_mag = U128 { hi: 0u64, lo: i64_abs_u64(den) }
+    normalize_u128_rat(neg, n_mag, d_mag)
+}
+
+/// Constructs an exact `Rat` equal to integer `n / 1`.
+pub fn Rat.from_i64(n: i64) -> Rat {
+    Rat { num: n, den: 1i64 }
+}
+
+/// Returns the additive identity `0 / 1`.
+pub fn Rat.zero() -> Rat {
+    Rat { num: 0i64, den: 1i64 }
+}
+
+/// Returns the multiplicative identity `1 / 1`.
+pub fn Rat.one() -> Rat {
+    Rat { num: 1i64, den: 1i64 }
+}
+
+/// Returns `true` if `a == 0`.
+pub fn Rat.is_zero(a: Rat) -> bool {
+    a.num == 0i64
+}
+
+/// Returns `true` if `a > 0`.
+pub fn Rat.is_pos(a: Rat) -> bool {
+    a.num > 0i64
+}
+
+/// Returns `true` if `a < 0`.
+pub fn Rat.is_neg(a: Rat) -> bool {
+    a.num < 0i64
+}
+
+/// Returns `true` if `a` and `b` represent the same rational value.
+pub fn Rat.eq(a: Rat, b: Rat) -> bool {
+    Rat.cmp(a, b) == 0i32
+}
+
+/// Compares two exact rationals without overflow using 128-bit cross-multiplication (`-1`, `0`, `1`).
+pub fn Rat.cmp(a: Rat, b: Rat) -> i32 {
+    if a.num == b.num && a.den == b.den {
+        return 0i32
+    }
+    if a.num < 0i64 && b.num >= 0i64 {
+        return -1i32
+    }
+    if a.num >= 0i64 && b.num < 0i64 {
+        return 1i32
+    }
+    if a.num == 0i64 {
+        return if b.num > 0i64 { -1i32 } else { 1i32 }
+    }
+    if b.num == 0i64 {
+        return if a.num > 0i64 { 1i32 } else { -1i32 }
+    }
+    let lhs = u128_mul_u64(i64_abs_u64(a.num), i64_abs_u64(b.den))
+    let rhs = u128_mul_u64(i64_abs_u64(b.num), i64_abs_u64(a.den))
+    let c = u128_cmp(lhs, rhs)
+    if a.num < 0i64 {
+        -c
+    } else {
+        c
+    }
+}
+
+/// Returns `-a`, failing with `.Overflow` if `a.num == I64_MIN`.
+pub fn Rat.neg(a: Rat) -> Result<Rat, SmtError> {
+    if a.num == I64_MIN {
+        return .Err(.Overflow)
+    }
+    .Ok(Rat { num: -a.num, den: a.den })
+}
+
+/// Returns `|a|`, failing with `.Overflow` if `a.num == I64_MIN`.
+pub fn Rat.abs(a: Rat) -> Result<Rat, SmtError> {
+    if a.num < 0i64 {
+        Rat.neg(a)
+    } else {
+        .Ok(a)
+    }
+}
+
+/// Exact overflow-checked rational addition with 128-bit intermediate normalization and GCD reduction.
+pub fn Rat.add(a: Rat, b: Rat) -> Result<Rat, SmtError> {
+    if a.den <= 0i64 || b.den <= 0i64 {
+        return .Err(.DivisionByZero)
+    }
+    if a.num == 0i64 {
+        return .Ok(b)
+    }
+    if b.num == 0i64 {
+        return .Ok(a)
+    }
+    let ad = a.den.to_u64()
+    let bd = b.den.to_u64()
+    let g = gcd_u64(ad, bd)
+    let a_scale = bd / g
+    let b_scale = ad / g
+    let common_den = u128_mul_u64(ad, a_scale)
+    let t1 = s128_from_mul(a.num, a_scale)
+    let t2 = s128_from_mul(b.num, b_scale)
+    let sum = match s128_add(t1, t2) {
+        .Some(v) => v,
+        .None => return .Err(.Overflow),
+    }
+    normalize_u128_rat(sum.neg, U128 { hi: sum.hi, lo: sum.lo }, common_den)
+}
+
+/// Exact overflow-checked rational subtraction `a - b`.
+pub fn Rat.sub(a: Rat, b: Rat) -> Result<Rat, SmtError> {
+    if a.den <= 0i64 || b.den <= 0i64 {
+        return .Err(.DivisionByZero)
+    }
+    if b.num == 0i64 {
+        return .Ok(a)
+    }
+    let ad = a.den.to_u64()
+    let bd = b.den.to_u64()
+    let g = gcd_u64(ad, bd)
+    let a_scale = bd / g
+    let b_scale = ad / g
+    let common_den = u128_mul_u64(ad, a_scale)
+    let t1 = s128_from_mul(a.num, a_scale)
+    let b_mag = u128_mul_u64(i64_abs_u64(b.num), b_scale)
+    let t2 = S128 { neg: b.num > 0i64, hi: b_mag.hi, lo: b_mag.lo }
+    let diff = match s128_add(t1, t2) {
+        .Some(v) => v,
+        .None => return .Err(.Overflow),
+    }
+    normalize_u128_rat(diff.neg, U128 { hi: diff.hi, lo: diff.lo }, common_den)
+}
+
+/// Exact overflow-checked rational multiplication `a * b` with pre-cancellation and 128-bit normalization.
+pub fn Rat.mul(a: Rat, b: Rat) -> Result<Rat, SmtError> {
+    if a.den <= 0i64 || b.den <= 0i64 {
+        return .Err(.DivisionByZero)
+    }
+    if a.num == 0i64 || b.num == 0i64 {
+        return .Ok(Rat.zero())
+    }
+    let neg = (a.num < 0i64) != (b.num < 0i64)
+    let an = i64_abs_u64(a.num)
+    let bn = i64_abs_u64(b.num)
+    let ad = a.den.to_u64()
+    let bd = b.den.to_u64()
+    let g1 = gcd_u64(an, bd)
+    let g2 = gcd_u64(bn, ad)
+    let num = u128_mul_u64(an / g1, bn / g2)
+    let den = u128_mul_u64(ad / g2, bd / g1)
+    normalize_u128_rat(neg, num, den)
+}
+
+/// Exact overflow-checked rational division `a / b`.
+pub fn Rat.div(a: Rat, b: Rat) -> Result<Rat, SmtError> {
+    if a.den <= 0i64 || b.den <= 0i64 || b.num == 0i64 {
+        return .Err(.DivisionByZero)
+    }
+    if a.num == 0i64 {
+        return .Ok(Rat.zero())
+    }
+    let neg = (a.num < 0i64) != (b.num < 0i64)
+    let an = i64_abs_u64(a.num)
+    let ad = a.den.to_u64()
+    let bn = b.den.to_u64()
+    let bd = i64_abs_u64(b.num)
+    let g1 = gcd_u64(an, bd)
+    let g2 = gcd_u64(bn, ad)
+    let num = u128_mul_u64(an / g1, bn / g2)
+    let den = u128_mul_u64(ad / g2, bd / g1)
+    normalize_u128_rat(neg, num, den)
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(B_MINUS)
+        out.push_u64(i64_abs_u64(v))
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_rat_str(mut out: std.bytes.Bytes, a: Rat) {
+    push_i64_dec(mut out, a.num)
+    if a.den != 1i64 {
+        out.push_byte(B_SLASH)
+        out.push_u64(a.den.to_u64())
+    }
+}
+
+priv fn bytes_to_str_safe(out: std.bytes.Bytes) -> str {
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+/// Formats `a` canonically as `"p"` when `den == 1` or `"p/q"` otherwise.
+pub fn Rat.to_str(a: Rat) -> str {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    push_rat_str(mut out, a)
+    bytes_to_str_safe(out)
+}
+
+// ===========================================================================
+// Infinitesimal Delta-Rationals (val + eps * delta, delta > 0 infinitesimal)
+// ===========================================================================
+
+/// Infinitesimal-extended rational `val + eps * delta` for strict `<` and `>` bounds in LRA Simplex.
+@derive(Copy, Eq)
+pub struct DeltaRat {
+    pub val: Rat,
+    pub eps: Rat,
+}
+
+/// Constructs a `DeltaRat` with real part `val` and infinitesimal coefficient `eps`.
+pub fn DeltaRat.new(val: Rat, eps: Rat) -> DeltaRat {
+    DeltaRat { val: val, eps: eps }
+}
+
+/// Lifts a standard `Rat` into a `DeltaRat` with zero infinitesimal part.
+pub fn DeltaRat.from_rat(val: Rat) -> DeltaRat {
+    DeltaRat { val: val, eps: Rat.zero() }
+}
+
+/// Returns `(0, 0)`.
+pub fn DeltaRat.zero() -> DeltaRat {
+    DeltaRat { val: Rat.zero(), eps: Rat.zero() }
+}
+
+/// Lexicographic comparison on `DeltaRat` (`-1`, `0`, `1`).
+pub fn DeltaRat.cmp(a: DeltaRat, b: DeltaRat) -> i32 {
+    let c = Rat.cmp(a.val, b.val)
+    if c != 0i32 {
+        c
+    } else {
+        Rat.cmp(a.eps, b.eps)
+    }
+}
+
+/// Exact addition of two `DeltaRat` values.
+pub fn DeltaRat.add(a: DeltaRat, b: DeltaRat) -> Result<DeltaRat, SmtError> {
+    let v = match Rat.add(a.val, b.val) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let ep = match Rat.add(a.eps, b.eps) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(DeltaRat { val: v, eps: ep })
+}
+
+/// Exact subtraction `a - b` of two `DeltaRat` values.
+pub fn DeltaRat.sub(a: DeltaRat, b: DeltaRat) -> Result<DeltaRat, SmtError> {
+    let v = match Rat.sub(a.val, b.val) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let ep = match Rat.sub(a.eps, b.eps) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(DeltaRat { val: v, eps: ep })
+}
+
+/// Exact scaling of `a` by rational scalar `s`.
+pub fn DeltaRat.scale(a: DeltaRat, s: Rat) -> Result<DeltaRat, SmtError> {
+    let v = match Rat.mul(a.val, s) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let ep = match Rat.mul(a.eps, s) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(DeltaRat { val: v, eps: ep })
+}
+
+// ===========================================================================
+// Dutertre-de Moura Incremental QF_LRA Simplex Solver
+// ===========================================================================
+
+/// Single linear term `coeff * x_{var_idx}`.
+@derive(Copy, Eq)
+pub struct LinearTerm {
+    pub var_idx: u64,
+    pub coeff: Rat,
+}
+
+/// Original asserted linear constraint `sum(terms) op rhs`.
+pub struct LinearConstraint {
+    pub terms: Vec<LinearTerm>,
+    pub op: CmpOp,
+    pub rhs: Rat,
+}
+
+/// Single weighted term in a Farkas infeasibility witness.
+@derive(Copy, Eq)
+pub struct FarkasTerm {
+    pub index: u64,
+    pub coeff: Rat,
+    pub use_upper: bool,
+}
+
+/// Exact Farkas lemma infeasibility certificate witnessing `0 <= rhs_sum < 0`.
+pub struct FarkasConflict {
+    pub var_terms: Vec<FarkasTerm>,
+    pub constraint_terms: Vec<FarkasTerm>,
+    pub rhs_sum: DeltaRat,
+    pub pivots: u64,
+}
+
+/// Clones a `FarkasConflict` value.
+pub fn FarkasConflict.clone_conflict(c: FarkasConflict) -> FarkasConflict {
+    let vt: Vec<FarkasTerm> = []
+    for i in 0u64..c.var_terms.len() {
+        vt.push(c.var_terms[i])
+    }
+    let ct: Vec<FarkasTerm> = []
+    for i in 0u64..c.constraint_terms.len() {
+        ct.push(c.constraint_terms[i])
+    }
+    FarkasConflict {
+        var_terms: vt,
+        constraint_terms: ct,
+        rhs_sum: c.rhs_sum,
+        pivots: c.pivots,
+    }
+}
+
+/// Satisfying exact rational assignment returned by `LraSolver.check`.
+pub struct LraModel {
+    pub values: Vec<Rat>,
+    pub pivots: u64,
+}
+
+/// Clones an `LraModel` value.
+pub fn LraModel.clone_model(m: LraModel) -> LraModel {
+    let vals: Vec<Rat> = []
+    for i in 0u64..m.values.len() {
+        vals.push(m.values[i])
+    }
+    LraModel { values: vals, pivots: m.pivots }
+}
+
+/// Result of `QF_LRA` satisfiability checking.
+pub enum LraResult {
+    Sat(LraModel),
+    Unsat(FarkasConflict),
+}
+
+/// Optimal solution returned by Phase II exact Simplex optimization.
+pub struct OptSolution {
+    pub values: Vec<Rat>,
+    pub objective: Rat,
+    pub pivots: u64,
+}
+
+/// Clones an `OptSolution` value.
+pub fn OptSolution.clone_solution(s: OptSolution) -> OptSolution {
+    let vals: Vec<Rat> = []
+    for i in 0u64..s.values.len() {
+        vals.push(s.values[i])
+    }
+    OptSolution { values: vals, objective: s.objective, pivots: s.pivots }
+}
+
+/// Result of linear objective optimization (`maximize` / `minimize`).
+pub enum OptResult {
+    Optimal(OptSolution),
+    Infeasible(FarkasConflict),
+    Unbounded { pivots: u64 },
+}
+
+/// Incremental Dutertre-de Moura exact rational `QF_LRA` Simplex solver with Bland anti-cycling.
+pub struct LraSolver {
+    pub num_vars: u64,
+    pub num_constraints: u64,
+    pub total_vars: u64,
+    pub constraints: Vec<LinearConstraint>,
+    pub var_has_lower: Vec<bool>,
+    pub var_lower: Vec<DeltaRat>,
+    pub var_has_upper: Vec<bool>,
+    pub var_upper: Vec<DeltaRat>,
+    pub has_lower: Vec<bool>,
+    pub lower: Vec<DeltaRat>,
+    pub has_upper: Vec<bool>,
+    pub upper: Vec<DeltaRat>,
+    pub val: Vec<DeltaRat>,
+    pub is_basic: Vec<bool>,
+    pub var_row: Vec<u64>,
+    pub var_col: Vec<u64>,
+    pub basic_var: Vec<u64>,
+    pub nonbasic_var: Vec<u64>,
+    pub tab: Vec<Rat>,
+    pub last_status: SolverStatus,
+    pub last_pivots: u64,
+    pub last_certified: bool,
+    pub has_last_objective: bool,
+    pub last_objective: Rat,
+}
+
+/// Creates a new `LraSolver` with `num_vars` unbounded rational variables `x_0..x_{num_vars-1}`.
+pub fn LraSolver.new(num_vars: u64) -> Result<LraSolver, SmtError> {
+    if num_vars == 0u64 || num_vars > MAX_LRA_VARS {
+        return .Err(.InvalidDimensions)
+    }
+    let var_has_lower: Vec<bool> = []
+    let var_lower: Vec<DeltaRat> = []
+    let var_has_upper: Vec<bool> = []
+    let var_upper: Vec<DeltaRat> = []
+    let has_lower: Vec<bool> = []
+    let lower: Vec<DeltaRat> = []
+    let has_upper: Vec<bool> = []
+    let upper: Vec<DeltaRat> = []
+    let val: Vec<DeltaRat> = []
+    let is_basic: Vec<bool> = []
+    let var_row: Vec<u64> = []
+    let var_col: Vec<u64> = []
+    let nonbasic_var: Vec<u64> = []
+    for i in 0u64..num_vars {
+        var_has_lower.push(false)
+        var_lower.push(DeltaRat.zero())
+        var_has_upper.push(false)
+        var_upper.push(DeltaRat.zero())
+        has_lower.push(false)
+        lower.push(DeltaRat.zero())
+        has_upper.push(false)
+        upper.push(DeltaRat.zero())
+        val.push(DeltaRat.zero())
+        is_basic.push(false)
+        var_row.push(NONE_IDX)
+        var_col.push(i)
+        nonbasic_var.push(i)
+    }
+    .Ok(LraSolver {
+        num_vars: num_vars,
+        num_constraints: 0u64,
+        total_vars: num_vars,
+        constraints: [],
+        var_has_lower: var_has_lower,
+        var_lower: var_lower,
+        var_has_upper: var_has_upper,
+        var_upper: var_upper,
+        has_lower: has_lower,
+        lower: lower,
+        has_upper: has_upper,
+        upper: upper,
+        val: val,
+        is_basic: is_basic,
+        var_row: var_row,
+        var_col: var_col,
+        basic_var: [],
+        nonbasic_var: nonbasic_var,
+        tab: [],
+        last_status: .Unknown,
+        last_pivots: 0u64,
+        last_certified: false,
+        has_last_objective: false,
+        last_objective: Rat.zero(),
+    })
+}
+
+/// Asserts a lower bound `x_{var_idx} >= bound` (or `> bound` when `strict == true`).
+pub fn LraSolver.set_lower_bound(mut s: LraSolver, var_idx: u64, bound: Rat, strict: bool) -> Result<(), SmtError> {
+    if var_idx >= s.num_vars {
+        return .Err(.InvalidVariable)
+    }
+    let eps = if strict { Rat.one() } else { Rat.zero() }
+    let db = DeltaRat.new(bound, eps)
+    if !s.var_has_lower[var_idx] || DeltaRat.cmp(db, s.var_lower[var_idx]) > 0i32 {
+        s.var_has_lower[var_idx] = true
+        s.var_lower[var_idx] = db
+    }
+    if !s.has_lower[var_idx] || DeltaRat.cmp(db, s.lower[var_idx]) > 0i32 {
+        s.has_lower[var_idx] = true
+        s.lower[var_idx] = db
+    }
+    .Ok(())
+}
+
+/// Asserts an upper bound `x_{var_idx} <= bound` (or `< bound` when `strict == true`).
+pub fn LraSolver.set_upper_bound(mut s: LraSolver, var_idx: u64, bound: Rat, strict: bool) -> Result<(), SmtError> {
+    if var_idx >= s.num_vars {
+        return .Err(.InvalidVariable)
+    }
+    let eps = if strict { Rat.from_i64(-1i64) } else { Rat.zero() }
+    let db = DeltaRat.new(bound, eps)
+    if !s.var_has_upper[var_idx] || DeltaRat.cmp(db, s.var_upper[var_idx]) < 0i32 {
+        s.var_has_upper[var_idx] = true
+        s.var_upper[var_idx] = db
+    }
+    if !s.has_upper[var_idx] || DeltaRat.cmp(db, s.upper[var_idx]) < 0i32 {
+        s.has_upper[var_idx] = true
+        s.upper[var_idx] = db
+    }
+    .Ok(())
+}
+
+/// Asserts an exact equality bound `x_{var_idx} == bound`.
+pub fn LraSolver.set_eq_bound(mut s: LraSolver, var_idx: u64, bound: Rat) -> Result<(), SmtError> {
+    match s.set_lower_bound(var_idx, bound, false) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    s.set_upper_bound(var_idx, bound, false)
+}
+
+/// Adds a linear constraint `sum(terms) op rhs`, introducing a slack variable while preserving `A * x == 0`.
+pub fn LraSolver.add_constraint(
+    mut s: LraSolver,
+    terms: Vec<LinearTerm>,
+    op: CmpOp,
+    rhs: Rat,
+) -> Result<u64, SmtError> {
+    if s.num_constraints >= MAX_LRA_CONSTRAINTS {
+        return .Err(.CapacityExceeded)
+    }
+    let combined: Vec<Rat> = []
+    for _j in 0u64..s.num_vars {
+        combined.push(Rat.zero())
+    }
+    for i in 0u64..terms.len() {
+        let t = terms[i]
+        if t.var_idx >= s.num_vars {
+            return .Err(.InvalidVariable)
+        }
+        let next_c = match Rat.add(combined[t.var_idx], t.coeff) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        combined[t.var_idx] = next_c
+    }
+    let norm_terms: Vec<LinearTerm> = []
+    for j in 0u64..s.num_vars {
+        if !Rat.is_zero(combined[j]) {
+            norm_terms.push(LinearTerm { var_idx: j, coeff: combined[j] })
+        }
+    }
+
+    let ncols = s.num_vars
+    let row: Vec<Rat> = []
+    for _c in 0u64..ncols {
+        row.push(Rat.zero())
+    }
+    for i in 0u64..norm_terms.len() {
+        let t = norm_terms[i]
+        if !s.is_basic[t.var_idx] {
+            let col = s.var_col[t.var_idx]
+            let next_v = match Rat.add(row[col], t.coeff) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            row[col] = next_v
+        } else {
+            let r_idx = s.var_row[t.var_idx]
+            let base = r_idx * ncols
+            for c in 0u64..ncols {
+                let prod = match Rat.mul(t.coeff, s.tab[base + c]) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                let next_v = match Rat.add(row[c], prod) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                row[c] = next_v
+            }
+        }
+    }
+
+    let slack_val = DeltaRat.zero()
+    for c in 0u64..ncols {
+        if !Rat.is_zero(row[c]) {
+            let nb = s.nonbasic_var[c]
+            let term_v = match DeltaRat.scale(s.val[nb], row[c]) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            slack_val = match DeltaRat.add(slack_val, term_v) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+
+    let c_idx = s.num_constraints
+    let slack_var = s.total_vars
+    let row_idx = s.basic_var.len()
+    for c in 0u64..ncols {
+        s.tab.push(row[c])
+    }
+    s.basic_var.push(slack_var)
+    s.is_basic.push(true)
+    s.var_row.push(row_idx)
+    s.var_col.push(NONE_IDX)
+    s.val.push(slack_val)
+
+    let has_lo = false
+    let lo = DeltaRat.zero()
+    let has_hi = false
+    let hi = DeltaRat.zero()
+    match op {
+        .Le => {
+            has_hi = true
+            hi = DeltaRat.from_rat(rhs)
+        },
+        .Ge => {
+            has_lo = true
+            lo = DeltaRat.from_rat(rhs)
+        },
+        .Eq => {
+            has_lo = true
+            lo = DeltaRat.from_rat(rhs)
+            has_hi = true
+            hi = DeltaRat.from_rat(rhs)
+        },
+        .Lt => {
+            has_hi = true
+            hi = DeltaRat.new(rhs, Rat.from_i64(-1i64))
+        },
+        .Gt => {
+            has_lo = true
+            lo = DeltaRat.new(rhs, Rat.one())
+        },
+    }
+    s.has_lower.push(has_lo)
+    s.lower.push(lo)
+    s.has_upper.push(has_hi)
+    s.upper.push(hi)
+
+    s.constraints.push(LinearConstraint { terms: norm_terms, op: op, rhs: rhs })
+    s.num_constraints += 1u64
+    s.total_vars += 1u64
+    .Ok(c_idx)
+}
+
+priv fn update_nonbasic_impl(mut s: LraSolver, col: u64, new_val: DeltaRat) -> Result<(), SmtError> {
+    let nb = s.nonbasic_var[col]
+    let dv = match DeltaRat.sub(new_val, s.val[nb]) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if Rat.is_zero(dv.val) && Rat.is_zero(dv.eps) {
+        return .Ok(())
+    }
+    s.val[nb] = new_val
+    let nrows = s.basic_var.len()
+    let ncols = s.num_vars
+    for r in 0u64..nrows {
+        let a = s.tab[r * ncols + col]
+        if !Rat.is_zero(a) {
+            let bv = s.basic_var[r]
+            let scaled = match DeltaRat.scale(dv, a) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let updated = match DeltaRat.add(s.val[bv], scaled) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            s.val[bv] = updated
+        }
+    }
+    .Ok(())
+}
+
+priv fn pivot_and_update_impl(
+    mut s: LraSolver,
+    row: u64,
+    col: u64,
+    new_basic_val: DeltaRat,
+) -> Result<(), SmtError> {
+    let ncols = s.num_vars
+    let nrows = s.basic_var.len()
+    let piv = s.tab[row * ncols + col]
+    if Rat.is_zero(piv) {
+        return .Err(.DivisionByZero)
+    }
+    let inv_piv = match Rat.div(Rat.one(), piv) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+
+    let bv = s.basic_var[row]
+    let nb = s.nonbasic_var[col]
+    let diff = match DeltaRat.sub(new_basic_val, s.val[bv]) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let theta = match DeltaRat.scale(diff, inv_piv) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+
+    s.val[bv] = new_basic_val
+    let nb_next = match DeltaRat.add(s.val[nb], theta) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    s.val[nb] = nb_next
+
+    for r2 in 0u64..nrows {
+        if r2 != row {
+            let q = s.tab[r2 * ncols + col]
+            if !Rat.is_zero(q) {
+                let other_bv = s.basic_var[r2]
+                let step = match DeltaRat.scale(theta, q) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                let updated = match DeltaRat.add(s.val[other_bv], step) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                s.val[other_bv] = updated
+            }
+        }
+    }
+
+    // Rewrite pivot row: x_nb = (1/piv) * x_bv + sum_{k!=col} (-tab[row,k]/piv) * x_{N[k]}
+    let neg_inv_piv = match Rat.neg(inv_piv) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let base_row = row * ncols
+    for k in 0u64..ncols {
+        if k == col {
+            s.tab[base_row + k] = inv_piv
+        } else {
+            let scaled = match Rat.mul(s.tab[base_row + k], neg_inv_piv) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            s.tab[base_row + k] = scaled
+        }
+    }
+
+    // Substitute new x_nb expression into all other rows
+    for r2 in 0u64..nrows {
+        if r2 != row {
+            let base2 = r2 * ncols
+            let q = s.tab[base2 + col]
+            if !Rat.is_zero(q) {
+                let q_inv = match Rat.mul(q, inv_piv) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                s.tab[base2 + col] = q_inv
+                for k in 0u64..ncols {
+                    if k != col {
+                        let a_rk = s.tab[base_row + k]
+                        if !Rat.is_zero(a_rk) {
+                            let prod = match Rat.mul(q, a_rk) {
+                                .Ok(v) => v,
+                                .Err(e) => return .Err(e),
+                            }
+                            let next_v = match Rat.add(s.tab[base2 + k], prod) {
+                                .Ok(v) => v,
+                                .Err(e) => return .Err(e),
+                            }
+                            s.tab[base2 + k] = next_v
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    s.basic_var[row] = nb
+    s.nonbasic_var[col] = bv
+    s.is_basic[bv] = false
+    s.var_row[bv] = NONE_IDX
+    s.var_col[bv] = col
+    s.is_basic[nb] = true
+    s.var_row[nb] = row
+    s.var_col[nb] = NONE_IDX
+    .Ok(())
+}
+
+priv fn extract_single_var_conflict(s: LraSolver, var_idx: u64, pivots: u64) -> Result<FarkasConflict, SmtError> {
+    let var_terms: Vec<FarkasTerm> = []
+    let constraint_terms: Vec<FarkasTerm> = []
+    if var_idx < s.num_vars {
+        var_terms.push(FarkasTerm { index: var_idx, coeff: Rat.one(), use_upper: true })
+        var_terms.push(FarkasTerm { index: var_idx, coeff: Rat.from_i64(-1i64), use_upper: false })
+    } else {
+        let c_idx = var_idx - s.num_vars
+        constraint_terms.push(FarkasTerm { index: c_idx, coeff: Rat.one(), use_upper: true })
+        constraint_terms.push(FarkasTerm { index: c_idx, coeff: Rat.from_i64(-1i64), use_upper: false })
+    }
+    let rhs_sum = match DeltaRat.sub(s.upper[var_idx], s.lower[var_idx]) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(FarkasConflict {
+        var_terms: var_terms,
+        constraint_terms: constraint_terms,
+        rhs_sum: rhs_sum,
+        pivots: pivots,
+    })
+}
+
+priv fn push_farkas_var(
+    num_vars: u64,
+    mut var_terms: Vec<FarkasTerm>,
+    mut constraint_terms: Vec<FarkasTerm>,
+    v: u64,
+    coeff: Rat,
+    use_upper: bool,
+) {
+    if v < num_vars {
+        var_terms.push(FarkasTerm { index: v, coeff: coeff, use_upper: use_upper })
+    } else {
+        constraint_terms.push(FarkasTerm { index: v - num_vars, coeff: coeff, use_upper: use_upper })
+    }
+}
+
+priv fn extract_row_conflict(
+    s: LraSolver,
+    row: u64,
+    violated_lower: bool,
+    pivots: u64,
+) -> Result<FarkasConflict, SmtError> {
+    let var_terms: Vec<FarkasTerm> = []
+    let constraint_terms: Vec<FarkasTerm> = []
+    let bv = s.basic_var[row]
+    let ncols = s.num_vars
+    let base = row * ncols
+    let rhs_sum = DeltaRat.zero()
+
+    if violated_lower {
+        let neg_one = Rat.from_i64(-1i64)
+        push_farkas_var(s.num_vars, mut var_terms, mut constraint_terms, bv, neg_one, false)
+        let term_bv = match DeltaRat.scale(s.lower[bv], neg_one) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        rhs_sum = match DeltaRat.add(rhs_sum, term_bv) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        for c in 0u64..ncols {
+            let a = s.tab[base + c]
+            if !Rat.is_zero(a) {
+                let nb = s.nonbasic_var[c]
+                let use_hi = Rat.is_pos(a)
+                push_farkas_var(s.num_vars, mut var_terms, mut constraint_terms, nb, a, use_hi)
+                let bnd = if use_hi { s.upper[nb] } else { s.lower[nb] }
+                let term_nb = match DeltaRat.scale(bnd, a) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                rhs_sum = match DeltaRat.add(rhs_sum, term_nb) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+            }
+        }
+    } else {
+        push_farkas_var(s.num_vars, mut var_terms, mut constraint_terms, bv, Rat.one(), true)
+        rhs_sum = match DeltaRat.add(rhs_sum, s.upper[bv]) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        for c in 0u64..ncols {
+            let a = s.tab[base + c]
+            if !Rat.is_zero(a) {
+                let w = match Rat.neg(a) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                let nb = s.nonbasic_var[c]
+                let use_hi = Rat.is_pos(w)
+                push_farkas_var(s.num_vars, mut var_terms, mut constraint_terms, nb, w, use_hi)
+                let bnd = if use_hi { s.upper[nb] } else { s.lower[nb] }
+                let term_nb = match DeltaRat.scale(bnd, w) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                rhs_sum = match DeltaRat.add(rhs_sum, term_nb) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+            }
+        }
+    }
+
+    .Ok(FarkasConflict {
+        var_terms: var_terms,
+        constraint_terms: constraint_terms,
+        rhs_sum: rhs_sum,
+        pivots: pivots,
+    })
+}
+
+priv fn materialize_model_impl(s: LraSolver) -> Result<Vec<Rat>, SmtError> {
+    let any_eps = for v in 0u64..s.total_vars {
+        if !Rat.is_zero(s.val[v].eps) {
+            break true
+        }
+    } else {
+        false
+    }
+    let delta0 = Rat.zero()
+    if any_eps {
+        let half = Rat { num: 1i64, den: 2i64 }
+        let d_max = Rat.one()
+        for v in 0u64..s.total_vars {
+            let cv = s.val[v].val
+            let kv = s.val[v].eps
+            if s.has_upper[v] && Rat.is_pos(kv) {
+                let uv = s.upper[v].val
+                if Rat.cmp(cv, uv) < 0i32 {
+                    let gap = match Rat.sub(uv, cv) {
+                        .Ok(r) => r,
+                        .Err(e) => return .Err(e),
+                    }
+                    let ratio = match Rat.div(gap, kv) {
+                        .Ok(r) => r,
+                        .Err(e) => return .Err(e),
+                    }
+                    let strict_u = Rat.is_neg(s.upper[v].eps)
+                    let lim = if strict_u {
+                        match Rat.mul(ratio, half) {
+                            .Ok(r) => r,
+                            .Err(e) => return .Err(e),
+                        }
+                    } else {
+                        ratio
+                    }
+                    if Rat.cmp(lim, d_max) < 0i32 {
+                        d_max = lim
+                    }
+                }
+            }
+            if s.has_lower[v] && Rat.is_neg(kv) {
+                let lv = s.lower[v].val
+                if Rat.cmp(cv, lv) > 0i32 {
+                    let gap = match Rat.sub(cv, lv) {
+                        .Ok(r) => r,
+                        .Err(e) => return .Err(e),
+                    }
+                    let neg_k = match Rat.neg(kv) {
+                        .Ok(r) => r,
+                        .Err(e) => return .Err(e),
+                    }
+                    let ratio = match Rat.div(gap, neg_k) {
+                        .Ok(r) => r,
+                        .Err(e) => return .Err(e),
+                    }
+                    let strict_l = Rat.is_pos(s.lower[v].eps)
+                    let lim = if strict_l {
+                        match Rat.mul(ratio, half) {
+                            .Ok(r) => r,
+                            .Err(e) => return .Err(e),
+                        }
+                    } else {
+                        ratio
+                    }
+                    if Rat.cmp(lim, d_max) < 0i32 {
+                        d_max = lim
+                    }
+                }
+            }
+        }
+        // Pick a clean power-of-2 rational 1 / 2^p <= d_max when representable to keep denominators compact
+        let chosen = d_max
+        let pow2 = 1i64
+        for _p in 0u64..40u64 {
+            let cand = Rat { num: 1i64, den: pow2 }
+            if Rat.cmp(cand, d_max) <= 0i32 {
+                chosen = cand
+                break
+            }
+            pow2 *= 2i64
+        }
+        delta0 = chosen
+    }
+
+    let values: Vec<Rat> = []
+    for j in 0u64..s.num_vars {
+        let eps_term = match Rat.mul(s.val[j].eps, delta0) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let concrete = match Rat.add(s.val[j].val, eps_term) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        values.push(concrete)
+    }
+    .Ok(values)
+}
+
+priv fn check_feasible_impl(mut s: LraSolver) -> Result<Option<FarkasConflict>, SmtError> {
+    // 1. Check direct variable bound contradictions l_v > u_v
+    for v in 0u64..s.total_vars {
+        if s.has_lower[v] && s.has_upper[v] && DeltaRat.cmp(s.lower[v], s.upper[v]) > 0i32 {
+            let conflict = match extract_single_var_conflict(s, v, 0u64) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(e),
+            }
+            s.last_pivots = 0u64
+            return .Ok(.Some(conflict))
+        }
+    }
+
+    // 2. Clamp all non-basic variables into their bounds [l_j, u_j]
+    let ncols = s.num_vars
+    for c in 0u64..ncols {
+        let nb = s.nonbasic_var[c]
+        if s.has_lower[nb] && DeltaRat.cmp(s.val[nb], s.lower[nb]) < 0i32 {
+            match update_nonbasic_impl(mut s, c, s.lower[nb]) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e),
+            }
+        } else if s.has_upper[nb] && DeltaRat.cmp(s.val[nb], s.upper[nb]) > 0i32 {
+            match update_nonbasic_impl(mut s, c, s.upper[nb]) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+
+    // 3. Dutertre-de Moura main feasibility loop with Bland's anti-cycling rule
+    let pivots = 0u64
+    let nrows = s.basic_var.len()
+    while pivots < MAX_PIVOTS {
+        // Bland's rule: select leaving basic variable with smallest variable index violating its bounds
+        let leave_var = NONE_IDX
+        let leave_row = NONE_IDX
+        let violate_lo = false
+        for r in 0u64..nrows {
+            let bv = s.basic_var[r]
+            let bad_lo = s.has_lower[bv] && DeltaRat.cmp(s.val[bv], s.lower[bv]) < 0i32
+            let bad_hi = !bad_lo && s.has_upper[bv] && DeltaRat.cmp(s.val[bv], s.upper[bv]) > 0i32
+            if bad_lo || bad_hi {
+                if leave_var == NONE_IDX || bv < leave_var {
+                    leave_var = bv
+                    leave_row = r
+                    violate_lo = bad_lo
+                }
+            }
+        }
+        if leave_row == NONE_IDX {
+            s.last_pivots = pivots
+            return .Ok(.None)
+        }
+
+        // Bland's rule: select entering non-basic variable with smallest variable index
+        let enter_var = NONE_IDX
+        let enter_col = NONE_IDX
+        let base = leave_row * ncols
+        for c in 0u64..ncols {
+            let a = s.tab[base + c]
+            if Rat.is_zero(a) {
+                continue
+            }
+            let nb = s.nonbasic_var[c]
+            let usable = if violate_lo {
+                (Rat.is_pos(a) && (!s.has_upper[nb] || DeltaRat.cmp(s.val[nb], s.upper[nb]) < 0i32))
+                    || (Rat.is_neg(a) && (!s.has_lower[nb] || DeltaRat.cmp(s.val[nb], s.lower[nb]) > 0i32))
+            } else {
+                (Rat.is_pos(a) && (!s.has_lower[nb] || DeltaRat.cmp(s.val[nb], s.lower[nb]) > 0i32))
+                    || (Rat.is_neg(a) && (!s.has_upper[nb] || DeltaRat.cmp(s.val[nb], s.upper[nb]) < 0i32))
+            }
+            if usable && (enter_var == NONE_IDX || nb < enter_var) {
+                enter_var = nb
+                enter_col = c
+            }
+        }
+
+        if enter_col == NONE_IDX {
+            let conflict = match extract_row_conflict(s, leave_row, violate_lo, pivots) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(e),
+            }
+            s.last_pivots = pivots
+            return .Ok(.Some(conflict))
+        }
+
+        let target = if violate_lo { s.lower[leave_var] } else { s.upper[leave_var] }
+        match pivot_and_update_impl(mut s, leave_row, enter_col, target) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+        pivots += 1u64
+    }
+    .Err(.PivotLimitExceeded)
+}
+
+/// Checks satisfiability of all asserted bounds and linear constraints, returning a verified model or Farkas conflict.
+pub fn LraSolver.check(mut s: LraSolver) -> Result<LraResult, SmtError> {
+    s.has_last_objective = false
+    match check_feasible_impl(mut s) {
+        .Ok(.Some(conflict)) => {
+            let cert = verify_farkas_conflict(s, conflict)
+            s.last_status = .Unsat
+            s.last_certified = cert
+            .Ok(.Unsat(conflict))
+        },
+        .Ok(.None) => {
+            let values = match materialize_model_impl(s) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let cert = verify_lra_model(s, values)
+            s.last_status = .Sat
+            s.last_certified = cert
+            .Ok(.Sat(LraModel { values: values, pivots: s.last_pivots }))
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Optimizes a linear objective `sum_j obj[j] * x_j` in direction `dir` via Phase I feasibility + Phase II exact Simplex.
+pub fn LraSolver.optimize(mut s: LraSolver, obj: Vec<Rat>, dir: OptDir) -> Result<OptResult, SmtError> {
+    if obj.len() != s.num_vars {
+        return .Err(.InvalidDimensions)
+    }
+    // Phase I: establish basic feasible solution
+    match check_feasible_impl(mut s) {
+        .Ok(.Some(conflict)) => {
+            let cert = verify_farkas_conflict(s, conflict)
+            s.last_status = .Unsat
+            s.last_certified = cert
+            s.has_last_objective = false
+            return .Ok(.Infeasible(conflict))
+        },
+        .Ok(.None) => {},
+        .Err(e) => return .Err(e),
+    }
+
+    // Internal maximization vector: negate objective if minimizing
+    let c_max: Vec<Rat> = []
+    for j in 0u64..s.num_vars {
+        let cj = match dir {
+            .Maximize => obj[j],
+            .Minimize => match Rat.neg(obj[j]) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            },
+        }
+        c_max.push(cj)
+    }
+
+    let ncols = s.num_vars
+    let nrows = s.basic_var.len()
+    let pivots = s.last_pivots
+    let rc: Vec<Rat> = []
+    for _c in 0u64..ncols {
+        rc.push(Rat.zero())
+    }
+
+    // Phase II: bounded-variable exact Simplex with Bland's anti-cycling rule
+    while pivots < MAX_PIVOTS {
+        // Compute reduced costs rc[c] in terms of current non-basic variables
+        for c in 0u64..ncols {
+            rc[c] = Rat.zero()
+        }
+        for j in 0u64..s.num_vars {
+            let cj = c_max[j]
+            if Rat.is_zero(cj) {
+                continue
+            }
+            if !s.is_basic[j] {
+                let col = s.var_col[j]
+                let next_rc = match Rat.add(rc[col], cj) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                rc[col] = next_rc
+            } else {
+                let r_idx = s.var_row[j]
+                let base = r_idx * ncols
+                for c in 0u64..ncols {
+                    let a = s.tab[base + c]
+                    if !Rat.is_zero(a) {
+                        let prod = match Rat.mul(cj, a) {
+                            .Ok(v) => v,
+                            .Err(e) => return .Err(e),
+                        }
+                        let next_rc = match Rat.add(rc[c], prod) {
+                            .Ok(v) => v,
+                            .Err(e) => return .Err(e),
+                        }
+                        rc[c] = next_rc
+                    }
+                }
+            }
+        }
+
+        // Bland's rule: pick smallest-index non-basic variable able to improve objective
+        let enter_var = NONE_IDX
+        let enter_col = NONE_IDX
+        let enter_inc = true
+        for c in 0u64..ncols {
+            let rcc = rc[c]
+            if Rat.is_zero(rcc) {
+                continue
+            }
+            let nb = s.nonbasic_var[c]
+            let can_inc = Rat.is_pos(rcc) && (!s.has_upper[nb] || DeltaRat.cmp(s.val[nb], s.upper[nb]) < 0i32)
+            let can_dec = Rat.is_neg(rcc) && (!s.has_lower[nb] || DeltaRat.cmp(s.val[nb], s.lower[nb]) > 0i32)
+            if (can_inc || can_dec) && (enter_var == NONE_IDX || nb < enter_var) {
+                enter_var = nb
+                enter_col = c
+                enter_inc = can_inc
+            }
+        }
+
+        if enter_col == NONE_IDX {
+            // Optimal basis reached
+            let values = match materialize_model_impl(s) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let obj_val = Rat.zero()
+            for j in 0u64..s.num_vars {
+                let term = match Rat.mul(obj[j], values[j]) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                obj_val = match Rat.add(obj_val, term) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+            }
+            let cert = verify_lra_model(s, values)
+            s.last_status = .Optimal
+            s.last_pivots = pivots
+            s.last_certified = cert
+            s.has_last_objective = true
+            s.last_objective = obj_val
+            return .Ok(.Optimal(OptSolution { values: values, objective: obj_val, pivots: pivots }))
+        }
+
+        // Ratio test across entering variable's opposite bound and all basic rows
+        let has_step = false
+        let best_step = DeltaRat.zero()
+        let best_is_self = false
+        let best_row = NONE_IDX
+        let best_var = NONE_IDX
+        let best_target = DeltaRat.zero()
+
+        if enter_inc && s.has_upper[enter_var] {
+            let step = match DeltaRat.sub(s.upper[enter_var], s.val[enter_var]) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            has_step = true
+            best_step = step
+            best_is_self = true
+            best_var = enter_var
+            best_target = s.upper[enter_var]
+        } else if !enter_inc && s.has_lower[enter_var] {
+            let step = match DeltaRat.sub(s.val[enter_var], s.lower[enter_var]) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            has_step = true
+            best_step = step
+            best_is_self = true
+            best_var = enter_var
+            best_target = s.lower[enter_var]
+        }
+
+        for r in 0u64..nrows {
+            let a = s.tab[r * ncols + enter_col]
+            if Rat.is_zero(a) {
+                continue
+            }
+            let slope = if enter_inc {
+                a
+            } else {
+                match Rat.neg(a) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+            }
+            let bv = s.basic_var[r]
+            if Rat.is_pos(slope) && s.has_upper[bv] {
+                let gap = match DeltaRat.sub(s.upper[bv], s.val[bv]) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                let inv_slope = match Rat.div(Rat.one(), slope) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                let step = match DeltaRat.scale(gap, inv_slope) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                let better = if !has_step {
+                    true
+                } else {
+                    let cmp_s = DeltaRat.cmp(step, best_step)
+                    cmp_s < 0i32 || (cmp_s == 0i32 && bv < best_var)
+                }
+                if better {
+                    has_step = true
+                    best_step = step
+                    best_is_self = false
+                    best_row = r
+                    best_var = bv
+                    best_target = s.upper[bv]
+                }
+            } else if Rat.is_neg(slope) && s.has_lower[bv] {
+                let gap = match DeltaRat.sub(s.val[bv], s.lower[bv]) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                let neg_slope = match Rat.neg(slope) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                let inv_slope = match Rat.div(Rat.one(), neg_slope) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                let step = match DeltaRat.scale(gap, inv_slope) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                let better = if !has_step {
+                    true
+                } else {
+                    let cmp_s = DeltaRat.cmp(step, best_step)
+                    cmp_s < 0i32 || (cmp_s == 0i32 && bv < best_var)
+                }
+                if better {
+                    has_step = true
+                    best_step = step
+                    best_is_self = false
+                    best_row = r
+                    best_var = bv
+                    best_target = s.lower[bv]
+                }
+            }
+        }
+
+        if !has_step {
+            s.last_status = .Unbounded
+            s.last_pivots = pivots
+            s.last_certified = true
+            s.has_last_objective = false
+            return .Ok(.Unbounded { pivots: pivots })
+        }
+
+        if best_is_self {
+            match update_nonbasic_impl(mut s, enter_col, best_target) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e),
+            }
+        } else {
+            match pivot_and_update_impl(mut s, best_row, enter_col, best_target) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e),
+            }
+        }
+        pivots += 1u64
+    }
+    .Err(.PivotLimitExceeded)
+}
+
+/// Maximizes `sum_j obj[j] * x_j` subject to all constraints in `s`.
+pub fn LraSolver.maximize(mut s: LraSolver, obj: Vec<Rat>) -> Result<OptResult, SmtError> {
+    s.optimize(obj, .Maximize)
+}
+
+/// Minimizes `sum_j obj[j] * x_j` subject to all constraints in `s`.
+pub fn LraSolver.minimize(mut s: LraSolver, obj: Vec<Rat>) -> Result<OptResult, SmtError> {
+    s.optimize(obj, .Minimize)
+}
+
+/// Independently verifies that `model` satisfies every original variable bound and linear constraint in `s` using exact `Rat` arithmetic.
+pub fn verify_lra_model(s: LraSolver, model: Vec<Rat>) -> bool {
+    if model.len() != s.num_vars {
+        return false
+    }
+    for j in 0u64..s.num_vars {
+        let xj = model[j]
+        if s.var_has_lower[j] {
+            let lb = s.var_lower[j]
+            let c = Rat.cmp(xj, lb.val)
+            if Rat.is_pos(lb.eps) {
+                if c <= 0i32 {
+                    return false
+                }
+            } else if c < 0i32 {
+                return false
+            }
+        }
+        if s.var_has_upper[j] {
+            let ub = s.var_upper[j]
+            let c = Rat.cmp(xj, ub.val)
+            if Rat.is_neg(ub.eps) {
+                if c >= 0i32 {
+                    return false
+                }
+            } else if c > 0i32 {
+                return false
+            }
+        }
+    }
+    for k in 0u64..s.constraints.len() {
+        let con = s.constraints[k]
+        let lhs = Rat.zero()
+        for t_idx in 0u64..con.terms.len() {
+            let t = con.terms[t_idx]
+            let prod = match Rat.mul(t.coeff, model[t.var_idx]) {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            lhs = match Rat.add(lhs, prod) {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+        }
+        let c = Rat.cmp(lhs, con.rhs)
+        let ok = match con.op {
+            .Le => c <= 0i32,
+            .Ge => c >= 0i32,
+            .Eq => c == 0i32,
+            .Lt => c < 0i32,
+            .Gt => c > 0i32,
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Independently certifies that `conflict` is a valid Farkas lemma proof of unsatisfiability against the original bounds and constraints of `s`.
+pub fn verify_farkas_conflict(s: LraSolver, conflict: FarkasConflict) -> bool {
+    if conflict.var_terms.len() == 0u64 && conflict.constraint_terms.len() == 0u64 {
+        return false
+    }
+    let coeff_sum: Vec<Rat> = []
+    for _j in 0u64..s.num_vars {
+        coeff_sum.push(Rat.zero())
+    }
+    let rhs_sum = DeltaRat.zero()
+
+    for i in 0u64..conflict.var_terms.len() {
+        let ft = conflict.var_terms[i]
+        if ft.index >= s.num_vars || Rat.is_zero(ft.coeff) {
+            return false
+        }
+        let bnd = if Rat.is_pos(ft.coeff) {
+            if !ft.use_upper || !s.var_has_upper[ft.index] {
+                return false
+            }
+            s.var_upper[ft.index]
+        } else {
+            if ft.use_upper || !s.var_has_lower[ft.index] {
+                return false
+            }
+            s.var_lower[ft.index]
+        }
+        let next_c = match Rat.add(coeff_sum[ft.index], ft.coeff) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        coeff_sum[ft.index] = next_c
+        let contrib = match DeltaRat.scale(bnd, ft.coeff) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        rhs_sum = match DeltaRat.add(rhs_sum, contrib) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+    }
+
+    for i in 0u64..conflict.constraint_terms.len() {
+        let ft = conflict.constraint_terms[i]
+        if ft.index >= s.constraints.len() || Rat.is_zero(ft.coeff) {
+            return false
+        }
+        let con = s.constraints[ft.index]
+        let bnd = if Rat.is_pos(ft.coeff) {
+            if !ft.use_upper {
+                return false
+            }
+            match con.op {
+                .Le => DeltaRat.from_rat(con.rhs),
+                .Eq => DeltaRat.from_rat(con.rhs),
+                .Lt => DeltaRat.new(con.rhs, Rat.from_i64(-1i64)),
+                .Ge => return false,
+                .Gt => return false,
+            }
+        } else {
+            if ft.use_upper {
+                return false
+            }
+            match con.op {
+                .Ge => DeltaRat.from_rat(con.rhs),
+                .Eq => DeltaRat.from_rat(con.rhs),
+                .Gt => DeltaRat.new(con.rhs, Rat.one()),
+                .Le => return false,
+                .Lt => return false,
+            }
+        }
+        for t_idx in 0u64..con.terms.len() {
+            let t = con.terms[t_idx]
+            let prod = match Rat.mul(ft.coeff, t.coeff) {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            let next_c = match Rat.add(coeff_sum[t.var_idx], prod) {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            coeff_sum[t.var_idx] = next_c
+        }
+        let contrib = match DeltaRat.scale(bnd, ft.coeff) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        rhs_sum = match DeltaRat.add(rhs_sum, contrib) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+    }
+
+    for j in 0u64..s.num_vars {
+        if !Rat.is_zero(coeff_sum[j]) {
+            return false
+        }
+    }
+    DeltaRat.cmp(rhs_sum, DeltaRat.zero()) < 0i32
+}
+
+// ===========================================================================
+// Difference-Logic (QF_RDL / QF_IDL) Bellman-Ford Negative-Cycle Solver
+// ===========================================================================
+
+/// Difference constraint `x_u - x_v <= weight` (edge `from = v -> to = u` with `weight`).
+@derive(Copy, Eq)
+pub struct DiffConstraint {
+    pub u: u64,
+    pub v: u64,
+    pub weight: Rat,
+}
+
+/// Satisfying assignment returned by `DiffLogicSolver.solve`.
+pub struct DiffModel {
+    pub values: Vec<Rat>,
+    pub relaxations: u64,
+}
+
+/// Clones a `DiffModel` value.
+pub fn DiffModel.clone_model(m: DiffModel) -> DiffModel {
+    let vals: Vec<Rat> = []
+    for i in 0u64..m.values.len() {
+        vals.push(m.values[i])
+    }
+    DiffModel { values: vals, relaxations: m.relaxations }
+}
+
+/// Negative-weight cycle certificate witnessing unsatisfiability in difference logic.
+pub struct DiffCycle {
+    pub constraint_indices: Vec<u64>,
+    pub total_weight: Rat,
+    pub relaxations: u64,
+}
+
+/// Clones a `DiffCycle` value.
+pub fn DiffCycle.clone_cycle(c: DiffCycle) -> DiffCycle {
+    let idxs: Vec<u64> = []
+    for i in 0u64..c.constraint_indices.len() {
+        idxs.push(c.constraint_indices[i])
+    }
+    DiffCycle {
+        constraint_indices: idxs,
+        total_weight: c.total_weight,
+        relaxations: c.relaxations,
+    }
+}
+
+/// Result of difference-logic solving (`QF_RDL` / `QF_IDL`).
+pub enum DiffLogicResult {
+    Sat(DiffModel),
+    Unsat(DiffCycle),
+}
+
+/// Bellman-Ford exact rational and integer difference-logic (`QF_RDL` / `QF_IDL`) solver.
+pub struct DiffLogicSolver {
+    pub num_vars: u64,
+    pub constraints: Vec<DiffConstraint>,
+    pub last_status: SolverStatus,
+    pub last_relaxations: u64,
+    pub last_certified: bool,
+}
+
+/// Creates a new `DiffLogicSolver` with `num_vars` variables (plus implicit zero reference node `num_vars`).
+pub fn DiffLogicSolver.new(num_vars: u64) -> Result<DiffLogicSolver, SmtError> {
+    if num_vars == 0u64 || num_vars > MAX_DIFF_VARS {
+        return .Err(.InvalidDimensions)
+    }
+    .Ok(DiffLogicSolver {
+        num_vars: num_vars,
+        constraints: [],
+        last_status: .Unknown,
+        last_relaxations: 0u64,
+        last_certified: false,
+    })
+}
+
+/// Adds a difference constraint `x_u - x_v <= weight`.
+pub fn DiffLogicSolver.add_diff(mut s: DiffLogicSolver, u: u64, v: u64, weight: Rat) -> Result<u64, SmtError> {
+    if u >= s.num_vars || v >= s.num_vars {
+        return .Err(.InvalidVariable)
+    }
+    if s.constraints.len() >= MAX_DIFF_EDGES {
+        return .Err(.CapacityExceeded)
+    }
+    let idx = s.constraints.len()
+    s.constraints.push(DiffConstraint { u: u, v: v, weight: weight })
+    .Ok(idx)
+}
+
+/// Adds an integer difference constraint `x_u - x_v <= weight` (`QF_IDL`).
+pub fn DiffLogicSolver.add_int_diff(mut s: DiffLogicSolver, u: u64, v: u64, weight: i64) -> Result<u64, SmtError> {
+    s.add_diff(u, v, Rat.from_i64(weight))
+}
+
+/// Adds a precedence/duration constraint `x_u - x_v >= duration` (encoded as `x_v - x_u <= -duration`).
+pub fn DiffLogicSolver.add_ge_diff(mut s: DiffLogicSolver, u: u64, v: u64, duration: Rat) -> Result<u64, SmtError> {
+    let neg_d = match Rat.neg(duration) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    s.add_diff(v, u, neg_d)
+}
+
+/// Adds an absolute upper bound `x_u <= bound` using the implicit zero anchor `x_zero == 0`.
+pub fn DiffLogicSolver.add_upper_bound(mut s: DiffLogicSolver, u: u64, bound: Rat) -> Result<u64, SmtError> {
+    if u >= s.num_vars {
+        return .Err(.InvalidVariable)
+    }
+    if s.constraints.len() >= MAX_DIFF_EDGES {
+        return .Err(.CapacityExceeded)
+    }
+    let idx = s.constraints.len()
+    s.constraints.push(DiffConstraint { u: u, v: s.num_vars, weight: bound })
+    .Ok(idx)
+}
+
+/// Adds an absolute lower bound `x_u >= bound` (encoded as `x_zero - x_u <= -bound`).
+pub fn DiffLogicSolver.add_lower_bound(mut s: DiffLogicSolver, u: u64, bound: Rat) -> Result<u64, SmtError> {
+    if u >= s.num_vars {
+        return .Err(.InvalidVariable)
+    }
+    if s.constraints.len() >= MAX_DIFF_EDGES {
+        return .Err(.CapacityExceeded)
+    }
+    let neg_b = match Rat.neg(bound) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let idx = s.constraints.len()
+    s.constraints.push(DiffConstraint { u: s.num_vars, v: u, weight: neg_b })
+    .Ok(idx)
+}
+
+/// Solves the difference-logic constraint system via Bellman-Ford, returning a verified model or negative cycle.
+pub fn DiffLogicSolver.solve(mut s: DiffLogicSolver) -> Result<DiffLogicResult, SmtError> {
+    let n_nodes = s.num_vars + 1u64
+    let dist: Vec<Rat> = []
+    let pred_edge: Vec<u64> = []
+    for _i in 0u64..n_nodes {
+        dist.push(Rat.zero())
+        pred_edge.push(NONE_IDX)
+    }
+
+    let relaxations = 0u64
+    let last_relaxed = NONE_IDX
+    let m = s.constraints.len()
+    for _iter in 0u64..n_nodes {
+        last_relaxed = NONE_IDX
+        for e in 0u64..m {
+            let con = s.constraints[e]
+            // Constraint: x_u - x_v <= weight  <=>  dist[u] <= dist[v] + weight
+            let cand = match Rat.add(dist[con.v], con.weight) {
+                .Ok(r) => r,
+                .Err(err) => return .Err(err),
+            }
+            if Rat.cmp(cand, dist[con.u]) < 0i32 {
+                dist[con.u] = cand
+                pred_edge[con.u] = e
+                last_relaxed = con.u
+                relaxations += 1u64
+            }
+        }
+        if last_relaxed == NONE_IDX {
+            break
+        }
+    }
+
+    s.last_relaxations = relaxations
+
+    if last_relaxed == NONE_IDX {
+        // Shift by zero anchor so x_{num_vars} == 0
+        let zero_ref = dist[s.num_vars]
+        let values: Vec<Rat> = []
+        for i in 0u64..s.num_vars {
+            let shifted = match Rat.sub(dist[i], zero_ref) {
+                .Ok(r) => r,
+                .Err(err) => return .Err(err),
+            }
+            values.push(shifted)
+        }
+        let cert = verify_diff_model(s, values)
+        s.last_status = .Sat
+        s.last_certified = cert
+        return .Ok(.Sat(DiffModel { values: values, relaxations: relaxations }))
+    }
+
+    // Walk backwards n_nodes steps to guarantee landing on a negative cycle
+    let cur = last_relaxed
+    for _step in 0u64..n_nodes {
+        let pe = pred_edge[cur]
+        if pe == NONE_IDX {
+            break
+        }
+        cur = s.constraints[pe].v
+    }
+
+    // Trace cycle edges backwards until returning to cur
+    let rev_edges: Vec<u64> = []
+    let start = cur
+    let node = cur
+    for _step in 0u64..(n_nodes + 1u64) {
+        let pe = pred_edge[node]
+        if pe == NONE_IDX {
+            break
+        }
+        rev_edges.push(pe)
+        node = s.constraints[pe].v
+        if node == start {
+            break
+        }
+    }
+
+    // Reverse into forward cycle order and sum exact weights
+    let cyc_edges: Vec<u64> = []
+    let total_w = Rat.zero()
+    let k = rev_edges.len()
+    for i in 0u64..k {
+        let idx = rev_edges[k - 1u64 - i]
+        cyc_edges.push(idx)
+        total_w = match Rat.add(total_w, s.constraints[idx].weight) {
+            .Ok(r) => r,
+            .Err(err) => return .Err(err),
+        }
+    }
+
+    let cyc = DiffCycle {
+        constraint_indices: cyc_edges,
+        total_weight: total_w,
+        relaxations: relaxations,
+    }
+    let cert = verify_diff_cycle(s, cyc)
+    s.last_status = .Unsat
+    s.last_certified = cert
+    .Ok(.Unsat(cyc))
+}
+
+/// Independently verifies that `model` satisfies every difference constraint in `s`.
+pub fn verify_diff_model(s: DiffLogicSolver, model: Vec<Rat>) -> bool {
+    if model.len() != s.num_vars {
+        return false
+    }
+    for e in 0u64..s.constraints.len() {
+        let con = s.constraints[e]
+        let xu = if con.u == s.num_vars { Rat.zero() } else { model[con.u] }
+        let xv = if con.v == s.num_vars { Rat.zero() } else { model[con.v] }
+        let diff = match Rat.sub(xu, xv) {
+            .Ok(r) => r,
+            .Err(_) => return false,
+        }
+        if Rat.cmp(diff, con.weight) > 0i32 {
+            return false
+        }
+    }
+    true
+}
+
+/// Independently verifies that `cycle` forms a closed strictly negative-weight cycle of constraints in `s`.
+pub fn verify_diff_cycle(s: DiffLogicSolver, cycle: DiffCycle) -> bool {
+    let k = cycle.constraint_indices.len()
+    if k == 0u64 {
+        return false
+    }
+    let sum_w = Rat.zero()
+    for i in 0u64..k {
+        let e_idx = cycle.constraint_indices[i]
+        if e_idx >= s.constraints.len() {
+            return false
+        }
+        let next_idx = cycle.constraint_indices[(i + 1u64) % k]
+        if next_idx >= s.constraints.len() {
+            return false
+        }
+        let cur = s.constraints[e_idx]
+        let nxt = s.constraints[next_idx]
+        // Forward edge order: cur is v -> u, nxt must start at cur.u (i.e. nxt.v == cur.u)
+        if cur.u != nxt.v {
+            return false
+        }
+        sum_w = match Rat.add(sum_w, cur.weight) {
+            .Ok(r) => r,
+            .Err(_) => return false,
+        }
+    }
+    Rat.is_neg(sum_w) && Rat.eq(sum_w, cycle.total_weight)
+}
+
+// ===========================================================================
+// Canonical Deterministic JSON Snapshots
+// ===========================================================================
+
+priv fn push_bool(mut out: std.bytes.Bytes, b: bool) {
+    if b {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn push_lra_json(mut out: std.bytes.Bytes, s: LraSolver) {
+    out.push_str("{\"variables\":")
+    out.push_u64(s.num_vars)
+    out.push_str(",\"constraints\":")
+    out.push_u64(s.num_constraints)
+    out.push_str(",\"pivots\":")
+    out.push_u64(s.last_pivots)
+    out.push_str(",\"status\":\"")
+    out.push_str(SolverStatus.as_str(s.last_status))
+    out.push_str("\",\"certified\":")
+    push_bool(mut out, s.last_certified)
+    out.push_str(",\"objective\":")
+    if s.has_last_objective {
+        out.push_str("\"")
+        push_rat_str(mut out, s.last_objective)
+        out.push_str("\"")
+    } else {
+        out.push_str("null")
+    }
+    out.push_str("}")
+}
+
+priv fn push_diff_json(mut out: std.bytes.Bytes, s: DiffLogicSolver) {
+    out.push_str("{\"variables\":")
+    out.push_u64(s.num_vars)
+    out.push_str(",\"constraints\":")
+    out.push_u64(s.constraints.len())
+    out.push_str(",\"relaxations\":")
+    out.push_u64(s.last_relaxations)
+    out.push_str(",\"status\":\"")
+    out.push_str(SolverStatus.as_str(s.last_status))
+    out.push_str("\",\"certified\":")
+    push_bool(mut out, s.last_certified)
+    out.push_str("}")
+}
+
+/// Serializes `s` telemetry (variables, constraints, pivots, status, certificate status, objective) to canonical JSON.
+pub fn LraSolver.snapshot_json(s: LraSolver) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    push_lra_json(mut out, s)
+    bytes_to_str_safe(out)
+}
+
+/// Serializes `s` telemetry (variables, constraints, relaxations, status, cycle/model certificate status) to canonical JSON.
+pub fn DiffLogicSolver.snapshot_json(s: DiffLogicSolver) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    push_diff_json(mut out, s)
+    bytes_to_str_safe(out)
+}
+
+/// Produces a deterministic canonical JSON snapshot combining LRA Simplex and Difference-Logic solver telemetry.
+pub fn snapshot_json(lra: LraSolver, diff: DiffLogicSolver) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"engine\":\"bm_smt_simplex\",\"version\":\"0.1.0\",\"lra\":")
+    push_lra_json(mut out, lra)
+    out.push_str(",\"diff_logic\":")
+    push_diff_json(mut out, diff)
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}
