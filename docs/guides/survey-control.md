@@ -61,7 +61,7 @@ name,epsg,epoch,easting_m,northing_m,height_m,height_type,model
 Rim,6339,2010,562499.48,5115502.53,2498.79,navd88,geoid12b
 ```
 
-NAVD88 input requires NAD83(2011), epoch 2010.00 and a source model of `geoid12b` or `geoid18`. Load the necessary grids before importing. Select a target frame, then **Export**. The list CSV includes all observations, the transformed positions, shifts and both height models where available. The selected JSON includes a manual edit or a point picked on a map. The profile CSV gives signed east distance and height change. The PNG captures the comparison map. Data loaded from disk stays in the browser tab.
+NAVD88 input requires NAD83(2011), epoch 2010.00 and a source model of `geoid12b` or `geoid18`. Load the necessary grids before importing. Select a target frame, then **Export**. The list CSV keeps the source coordinates in the input format, including the original UTM zone and metre values for projected lists. It adds the transformed positions, shifts and both height models where available. The selected JSON includes a manual edit or a point picked on a map. The profile CSV gives signed east distance and height change. The PNG captures the comparison map. Data loaded from disk stays in the browser tab.
 
 ## Check terrain heights
 
@@ -70,7 +70,7 @@ NAVD88 input requires NAD83(2011), epoch 2010.00 and a source model of `geoid12b
 - **Mean difference** measures signed bias. **Mean absolute** summarizes the typical discrepancy without cancellation. **RMSE** gives larger differences more weight. **95th percentile** uses the nearest rank of the absolute differences.
 - The example has a mean absolute difference of 0.078 m and an RMSE of 0.177 m. The largest absolute difference is about 5.391 m. Follow **Inspect in Control** and **Show on terrain** to the steep crater wall. Switch to Imagery to inspect the independently acquired photo.
 - Select a point on the shaded grid or use **Select largest**. Adjust the range to see smaller differences. The end bars include the tails. Changing the scale leaves all statistics unchanged.
-- Choose **Observation list** or **Selected** as the reference source to check your own points. The four bundled monuments lie outside the small crater grid. Excluded points get a reason in **Export CSV** and do not contribute to the statistics.
+- Choose **Observation list** or **Selected** as the reference source to check your own points. The four bundled monuments lie outside the small crater grid. **Export CSV** preserves the original coordinates as well as the comparison grid location. Excluded points get a reason and do not contribute to the statistics.
 
 For local data, open **Terrain → Open data → Coordinates, units and remote tiles**. Set the documented NAD83(2011) epoch and NAVD88 geoid before loading the elevation GeoTIFF. Repeat for the LAS or LAZ cloud. Declare a generic NAD83 UTM grid as NAD83(2011) only if its survey record supports that choice. The elevation check requires epoch 2010.00, a registered metre UTM grid and NAVD88 metadata. Raster height units are converted to metres. Laser heights must be in metres. Ground checks use the retained class 2 sample of a large file.
 

@@ -431,6 +431,11 @@ test("control CSV validates complete files, geographic and projected forms, and 
   const [p]=read(input);
   close(p.lon,rimReturn.lon,1e-9);close(p.lat,rimReturn.lat,1e-9);
   assert.equal(p.grid.epsg,6339);
+  const projected=controlCSV([p],wasm,models,7912);
+  assert.match(projected,/^name,epsg,epoch,easting_m,northing_m,/);
+  assert.deepEqual(read(projected),[p]);
+  assert.deepEqual(read(template([p])),[p]);
+  assert.throws(()=>controlCSV([p,rimReturn],wasm,models,7912),/separately/);
   for(const invalid of ["=SUM(1)","-name","@fn","+cmd",'bad"field']){
     assert.throws(()=>read(input.replace("Rim",invalid)),/Row 2/);
   }
@@ -462,7 +467,10 @@ test("compare DEM against all ground returns on the original grid, independently
   const compare=await assess(wasm,models,grid,points);
   assert.equal(compare.stats.n,1);
   assert.equal(compare.reasons.get("Epoch mismatch"),1);assert.equal(compare.reasons.get("Outside terrain"),4);
-  assert.equal(differenceCSV(grid,compare.rows).trim().split("\n").length,points.length+1);
+  const rows=differenceCSV(grid,compare.rows).trim().split(/\r?\n/);
+  assert.equal(rows.length,points.length+1);
+  assert.match(rows[0],/source_grid_epsg,source_easting_m,source_northing_m,source_longitude_deg,source_latitude_deg$/);
+  assert.ok(rows[1].endsWith(","+points[0].lon+","+points[0].lat));
   assert.throws(()=>assessmentSurface(src,"NAVD88"),/NAD83/);
   assert.throws(()=>assessmentSurface({...src,registration},"Datum unknown"),/NAVD88/);
   assert.throws(()=>[...groundPoints(cloud)],/NAVD88/);

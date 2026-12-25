@@ -1,15 +1,24 @@
 import {frames,modelNames,fromGrid,isNadGrid,solve} from "./reference.js";
 
 const header=["name","epsg","epoch","longitude_deg","latitude_deg","height_m","height_type","model"];
+const gridHeader=["name","epsg","epoch","easting_m","northing_m","height_m","height_type","model"];
+function sourceHeader(points){
+  const projected=!!points[0]?.grid;
+  if(points.some(p=>!!p.grid!==projected))throw new Error("Export geographic and projected lists separately.");
+  return projected?gridHeader:header;
+}
 const csvCell=value=>{
   const s=value==null?"":String(value);
   return /[",\r\n]/.test(s)?'"'+s.replaceAll('"','""')+'"':s;
 };
 const line=row=>row.map(csvCell).join(",")+"\r\n";
-const values=p=>[p.name,p.frame,p.epoch,p.lon,p.lat,p.h,p.kind,p.kind==="navd88"?p.model:""];
+// Keep the supplied metre coordinates and grid code when round-tripping
+// a projected list. Transforming those values through degrees loses precision.
+const values=p=>[p.name,p.grid?.epsg??p.frame,p.epoch,p.grid?.east??p.lon,p.grid?.north??p.lat,
+                 p.h,p.kind,p.kind==="navd88"?p.model:""];
 
 export function template(points){
-  return line(header)+points.map(p=>line(values(p))).join("");
+  return line(sourceHeader(points))+points.map(p=>line(values(p))).join("");
 }
 
 // Fields may be quoted. A name occupies one line and must also be safe to
@@ -47,7 +56,7 @@ export function readControlCSV(text,wasm,models,target){
   const rows=text.replace(/^\uFEFF/,"").trimEnd().split(/\r\n?|\n/);
   const keys=fields(rows[0]).map(s=>s.toLowerCase());
   const grid=keys.includes("easting_m") && keys.includes("northing_m");
-  const required=grid?["name","epsg","epoch","easting_m","northing_m","height_m","height_type","model"]:header;
+  const required=grid?gridHeader:header;
   if(!required.every(key=>keys.includes(key)) || new Set(keys).size!==keys.length)
     throw new Error("Expected unique columns including "+required.join(", ")+".");
   const points=[];
@@ -88,7 +97,7 @@ export function readControlCSV(text,wasm,models,target){
 }
 
 export function controlCSV(points,wasm,models,target){
-  const labels=[...header,"target_epsg","target_longitude_deg","target_latitude_deg","target_ellipsoid_m",
+  const labels=[...sourceHeader(points),"target_epsg","target_longitude_deg","target_latitude_deg","target_ellipsoid_m",
     "east_shift_m","north_shift_m","horizontal_shift_m","height_shift_m","closure_m",
     "nad83_2011_ellipsoid_m","geoid12b_n_m","geoid12b_navd88_m","geoid18_n_m","geoid18_navd88_m",
     "navd88_change_m","geoid12b_source","geoid18_source"];

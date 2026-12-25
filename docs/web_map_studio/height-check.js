@@ -104,13 +104,13 @@ export async function assess(wasm,models,surface,points,signal){
 }
 
 export function differenceCSV(surface,rows){
-  const out=["name,source_frame_epsg,source_epoch,source_height_m,height_type,source_model,grid_epsg,grid_epoch,grid_model,easting_m,northing_m,point_navd88_m,terrain_navd88_m,terrain_minus_point_m,reason"];
+  const out=["name,source_frame_epsg,source_epoch,source_height_m,height_type,source_model,grid_epsg,grid_epoch,grid_model,easting_m,northing_m,point_navd88_m,terrain_navd88_m,terrain_minus_point_m,reason,source_grid_epsg,source_easting_m,source_northing_m,source_longitude_deg,source_latitude_deg"];
   const {g}=surface;
   const quote=s=>'"'+s.replaceAll('"','""')+'"';
   for(const row of rows){
     const {point:p,east,north,H,z,delta,reason}=row;
     out.push([quote(p.name),p.frame,p.epoch,p.h,p.kind,p.kind==="navd88"?p.model:"",g.epsg,g.epoch,g.model,
-              east,north,H,z,delta,quote(reason||"")].join(","));
+              east,north,H,z,delta,quote(reason||""),p.grid?.epsg,p.grid?.east,p.grid?.north,p.lon,p.lat].join(","));
   }
   return out.join("\r\n")+"\r\n";
 }

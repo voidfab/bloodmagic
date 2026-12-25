@@ -18,7 +18,7 @@ export const monuments=[
   name:"FEMAWA_0"+(i+1),frame:6319,epoch:2010,lon,lat,h,kind:"ellipsoid",model:"geoid12b"
 }));
 
-// Ground return 55944 in the bundled Washington LAS excerpt.
+// Zero-based index 55944 in the bundled LAS excerpt (LiDAR 55945 in the UI).
 export const rimReturn={
   name:"Crater rim",frame:6319,epoch:2010,lon:-122.19006898298223,lat:46.190230312507516,
   h:2498.79,kind:"navd88",model:"geoid12b"

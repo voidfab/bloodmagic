@@ -102,7 +102,9 @@ def check_terrain(export):
         with export.open(newline="", encoding="utf-8-sig") as f:
             rows = list(csv.DictReader(f))
         np.testing.assert_equal(len(rows), len(d))
-        for key, ref in [("easting_m", x), ("northing_m", y), ("point_navd88_m", z),
+        np.testing.assert_equal({r["source_grid_epsg"] for r in rows}, {"6339"})
+        for key, ref in [("source_easting_m", x), ("source_northing_m", y), ("source_height_m", z),
+                         ("easting_m", x), ("northing_m", y), ("point_navd88_m", z),
                          ("terrain_navd88_m", surface), ("terrain_minus_point_m", d)]:
             np.testing.assert_allclose([float(r[key]) for r in rows], ref, rtol=0, atol=1e-7)
         print("Studio CSV matches source positions, both height columns and all signed differences.")

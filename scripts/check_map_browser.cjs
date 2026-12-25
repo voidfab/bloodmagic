@@ -342,6 +342,14 @@ async function check(page){
   await click("#export-btn");
   const result=(await dl("#control-stations")).toString().trim().split(/\r?\n/);
   assert.equal(result.length,6);assert.match(result[0],/horizontal_shift_m/);
+  await click("#control-batch");
+  const utm="name,epsg,epoch,easting_m,northing_m,height_m,height_type,model\nRim,6339,2010,562499.48,5115502.53,2498.79,navd88,geoid12b";
+  await loadCSV(Buffer.from(utm));
+  await page.locator("#control-list").waitFor({state:"hidden"});
+  assert.equal(await page.inputValue("#control-zone"),"6339");
+  await click("#export-btn");
+  const projected=(await dl("#control-stations")).toString().trim().split(/\r?\n/);
+  for(const [i,line] of utm.split("\n").entries())assert.ok(projected[i].startsWith(line+","));
   await click("#control-project");await ready();
   await click("#control-grid");
   const model=path.join(__dirname,"../docs/web_map_studio/data/geoid18.bin");
