@@ -1,0 +1,2086 @@
+// SPDX-License-Identifier: MIT
+namespace bm_des_sim
+
+/// Nanoseconds per microsecond.
+pub const NS_PER_US: u64 = 1000u64
+/// Nanoseconds per millisecond.
+pub const NS_PER_MS: u64 = 1000000u64
+/// Nanoseconds per second.
+pub const NS_PER_SEC: u64 = 1000000000u64
+/// Default event and waiter priority (midpoint of `u16`, lower values run earlier).
+pub const DEFAULT_PRIORITY: u16 = 32768u16
+/// Sentinel index denoting absence from the heap.
+pub const INVALID_INDEX: u64 = 0xFFFFFFFFFFFFFFFFu64
+/// Standard normal two-sided 95% critical value (`z_{0.975}`).
+pub const Z_CRIT_95: f64 = 1.959963984540054f64
+/// Event kind constant for customer arrivals in the built-in queueing kernel.
+pub const EVENT_KIND_ARRIVAL: u16 = 1u16
+/// Event kind constant for service departures in the built-in queueing kernel.
+pub const EVENT_KIND_DEPARTURE: u16 = 2u16
+/// Event kind constant for custom user or synthetic events.
+pub const EVENT_KIND_CUSTOM: u16 = 100u16
+
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const UNIT_SCALE_F64: f64 = 1.1102230246251565e-16f64
+priv const MAX_SECONDS_NS: f64 = 1.8e10f64
+priv const MAX_SLOT_CAPACITY: u64 = 0xFFFFFFFEu64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+
+/// Validation, capacity, and lifecycle errors returned by `bm_des_sim`.
+@derive(Copy, Eq, Show)
+pub enum DesError {
+    InvalidCapacity,
+    InvalidParam,
+    NonFinite,
+    QueueFull,
+    QueueEmpty,
+    TimeRegression,
+    InvalidHandle,
+    StaleHandle,
+    ResourceOverRelease,
+    ResourceUnitInvalid,
+    InsufficientData,
+    IndexOutOfBounds,
+}
+
+/// Returns a canonical lowercase label for `err`.
+@budget(max_heap_allocs: 0)
+pub fn DesError.label(err: DesError) -> str {
+    match err {
+        .InvalidCapacity => "invalid_capacity",
+        .InvalidParam => "invalid_param",
+        .NonFinite => "non_finite",
+        .QueueFull => "queue_full",
+        .QueueEmpty => "queue_empty",
+        .TimeRegression => "time_regression",
+        .InvalidHandle => "invalid_handle",
+        .StaleHandle => "stale_handle",
+        .ResourceOverRelease => "resource_over_release",
+        .ResourceUnitInvalid => "resource_unit_invalid",
+        .InsufficientData => "insufficient_data",
+        .IndexOutOfBounds => "index_out_of_bounds",
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_finite(v: f64) -> Result<f64, DesError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFinite)
+    }
+    .Ok(v)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_positive(v: f64) -> Result<f64, DesError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFinite)
+    }
+    if v <= 0.0f64 {
+        return .Err(.InvalidParam)
+    }
+    .Ok(v)
+}
+
+/// Converts a non-negative duration in seconds to integer nanoseconds with finite and range checks.
+@budget(max_heap_allocs: 0)
+pub fn seconds_to_ns(seconds: f64) -> Result<u64, DesError> {
+    if !std.f64.is_finite(seconds) {
+        return .Err(.NonFinite)
+    }
+    if seconds < 0.0f64 || seconds > MAX_SECONDS_NS {
+        return .Err(.InvalidParam)
+    }
+    .Ok(std.f64.round(seconds * 1.0e9f64).to_u64())
+}
+
+// ===========================================================================
+// 1. Deterministic SplitMix64 + Xoshiro256++ PRNG & Stochastic Samplers
+// ===========================================================================
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rotl64(x: u64, k: u64) -> u64 {
+    (x << k) | (x >> (64u64 - k))
+}
+
+/// Deterministic SplitMix64 generator used for seeding and stream splitting.
+@derive(Copy, Eq, Show)
+pub struct SplitMix64 {
+    pub state: u64,
+}
+
+/// Constructs a `SplitMix64` generator initialized with `seed`.
+@budget(max_heap_allocs: 0)
+pub fn SplitMix64.from_seed(seed: u64) -> SplitMix64 {
+    SplitMix64 { state: seed }
+}
+
+/// Advances `sm` and returns the next deterministic `u64`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn SplitMix64.next_u64(mut sm: SplitMix64) -> u64 {
+    sm.state += 0x9E3779B97F4A7C15u64
+    let z = sm.state
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Deterministic Xoshiro256++ PRNG stream seeded via SplitMix64.
+@derive(Copy, Eq, Show)
+pub struct DesRng {
+    pub s0: u64,
+    pub s1: u64,
+    pub s2: u64,
+    pub s3: u64,
+    pub draws: u64,
+}
+
+/// Initializes a `DesRng` stream deterministically from `seed`.
+@budget(max_heap_allocs: 0)
+pub fn DesRng.from_seed(seed: u64) -> DesRng {
+    let sm = SplitMix64.from_seed(seed)
+    let a = SplitMix64.next_u64(mut sm)
+    let b = SplitMix64.next_u64(mut sm)
+    let c = SplitMix64.next_u64(mut sm)
+    let d = SplitMix64.next_u64(mut sm)
+    let s0 = if a == 0u64 && b == 0u64 && c == 0u64 && d == 0u64 { 1u64 } else { a }
+    DesRng { s0: s0, s1: b, s2: c, s3: d, draws: 0u64 }
+}
+
+/// Derives an independent deterministic substream for `(seed, stream_id)`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn DesRng.fork_stream(seed: u64, stream_id: u64) -> DesRng {
+    let mixed = seed ^ ((stream_id + 1u64) * 0x9E3779B97F4A7C15u64)
+    let sm = SplitMix64.from_seed(mixed)
+    let derived = SplitMix64.next_u64(mut sm) ^ (stream_id * 0xBF58476D1CE4E5B9u64)
+    DesRng.from_seed(derived)
+}
+
+/// Advances `rng` with Xoshiro256++ and returns the next deterministic `u64`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn DesRng.next_u64(mut rng: DesRng) -> u64 {
+    let result = rotl64(rng.s0 + rng.s3, 23u64) + rng.s0
+    let t = rng.s1 << 17u64
+    rng.s2 ^= rng.s0
+    rng.s3 ^= rng.s1
+    rng.s1 ^= rng.s2
+    rng.s0 ^= rng.s3
+    rng.s2 ^= t
+    rng.s3 = rotl64(rng.s3, 45u64)
+    rng.draws += 1u64
+    result
+}
+
+/// Returns a uniform `f64` in `[0.0, 1.0)`.
+@budget(max_heap_allocs: 0)
+pub fn DesRng.next_unit_f64(mut rng: DesRng) -> f64 {
+    let raw = DesRng.next_u64(mut rng)
+    (raw >> 11u64).to_f64() * UNIT_SCALE_F64
+}
+
+/// Returns a uniform `f64` strictly in `(0.0, 1.0)`, safe for logarithm transforms.
+@budget(max_heap_allocs: 0)
+pub fn DesRng.next_open_unit_f64(mut rng: DesRng) -> f64 {
+    let raw = DesRng.next_u64(mut rng)
+    ((raw >> 11u64).to_f64() + 0.5f64) * UNIT_SCALE_F64
+}
+
+/// Samples `Uniform(low, high)` in `[low, high]`.
+@budget(max_heap_allocs: 0)
+pub fn DesRng.sample_uniform(mut rng: DesRng, low: f64, high: f64) -> Result<f64, DesError> {
+    let lo = check_finite(low)?
+    let hi = check_finite(high)?
+    if lo > hi {
+        return .Err(.InvalidParam)
+    }
+    if lo == hi {
+        return .Ok(lo)
+    }
+    let u = DesRng.next_unit_f64(mut rng)
+    .Ok(lo + u * (hi - lo))
+}
+
+/// Samples `Exponential(rate)` with mean `1.0 / rate`.
+@budget(max_heap_allocs: 0)
+pub fn DesRng.sample_exponential(mut rng: DesRng, rate: f64) -> Result<f64, DesError> {
+    let lam = check_positive(rate)?
+    let u = DesRng.next_open_unit_f64(mut rng)
+    .Ok((0.0f64 - std.f64.ln(u)) / lam)
+}
+
+/// Samples `Erlang(k, rate)` (sum of `k` i.i.d. `Exponential(rate)` variates, mean `k / rate`).
+@budget(max_heap_allocs: 0)
+pub fn DesRng.sample_erlang(mut rng: DesRng, k: u64, rate: f64) -> Result<f64, DesError> {
+    if k == 0u64 {
+        return .Err(.InvalidParam)
+    }
+    let lam = check_positive(rate)?
+    let acc = 0.0f64
+    for _i in 0u64..k {
+        let u = DesRng.next_open_unit_f64(mut rng)
+        acc += 0.0f64 - std.f64.ln(u)
+    }
+    .Ok(acc / lam)
+}
+
+/// Samples `Triangular(low, mode, high)` via exact inverse CDF.
+@budget(max_heap_allocs: 0)
+pub fn DesRng.sample_triangular(
+    mut rng: DesRng,
+    low: f64,
+    mode: f64,
+    high: f64,
+) -> Result<f64, DesError> {
+    let lo = check_finite(low)?
+    let md = check_finite(mode)?
+    let hi = check_finite(high)?
+    if lo > md || md > hi {
+        return .Err(.InvalidParam)
+    }
+    let span = hi - lo
+    if span == 0.0f64 {
+        return .Ok(lo)
+    }
+    let u = DesRng.next_unit_f64(mut rng)
+    let fc = (md - lo) / span
+    if u < fc {
+        .Ok(lo + std.f64.sqrt(u * span * (md - lo)))
+    } else {
+        .Ok(hi - std.f64.sqrt((1.0f64 - u) * span * (hi - md)))
+    }
+}
+
+/// Samples an `Exponential(rate_per_sec)` duration converted to nanoseconds.
+@budget(max_heap_allocs: 0)
+pub fn DesRng.sample_exponential_ns(mut rng: DesRng, rate_per_sec: f64) -> Result<u64, DesError> {
+    let sec = DesRng.sample_exponential(mut rng, rate_per_sec)?
+    seconds_to_ns(sec)
+}
+
+/// Samples an `Erlang(k, rate_per_sec)` duration converted to nanoseconds.
+@budget(max_heap_allocs: 0)
+pub fn DesRng.sample_erlang_ns(
+    mut rng: DesRng,
+    k: u64,
+    rate_per_sec: f64,
+) -> Result<u64, DesError> {
+    let sec = DesRng.sample_erlang(mut rng, k, rate_per_sec)?
+    seconds_to_ns(sec)
+}
+
+/// Samples a `Triangular(low_sec, mode_sec, high_sec)` duration converted to nanoseconds.
+@budget(max_heap_allocs: 0)
+pub fn DesRng.sample_triangular_ns(
+    mut rng: DesRng,
+    low_sec: f64,
+    mode_sec: f64,
+    high_sec: f64,
+) -> Result<u64, DesError> {
+    if low_sec < 0.0f64 {
+        return .Err(.InvalidParam)
+    }
+    let sec = DesRng.sample_triangular(mut rng, low_sec, mode_sec, high_sec)?
+    seconds_to_ns(sec)
+}
+
+/// Samples a `Uniform(low_sec, high_sec)` duration converted to nanoseconds.
+@budget(max_heap_allocs: 0)
+pub fn DesRng.sample_uniform_ns(
+    mut rng: DesRng,
+    low_sec: f64,
+    high_sec: f64,
+) -> Result<u64, DesError> {
+    if low_sec < 0.0f64 {
+        return .Err(.InvalidParam)
+    }
+    let sec = DesRng.sample_uniform(mut rng, low_sec, high_sec)?
+    seconds_to_ns(sec)
+}
+
+// ===========================================================================
+// 2. Fixed-Capacity Indexed Binary Min-Heap Future Event List (`EventQueue`)
+// ===========================================================================
+
+/// Generation-tagged handle uniquely identifying a scheduled event in `EventQueue`.
+@derive(Copy, Eq, Show)
+pub struct EventHandle {
+    pub slot: u32,
+    pub generation: u32,
+}
+
+/// Returns an invalid null handle (`generation == 0`) that is always rejected.
+@budget(max_heap_allocs: 0)
+pub fn EventHandle.invalid() -> EventHandle {
+    EventHandle { slot: 0u32, generation: 0u32 }
+}
+
+/// Scheduled simulation event ordered deterministically by `(time_ns, priority, seq)`.
+@derive(Copy, Eq, Show)
+pub struct SimEvent {
+    pub time_ns: u64,
+    pub priority: u16,
+    pub seq: u64,
+    pub kind: u16,
+    pub entity_id: u64,
+    pub resource_id: u32,
+    pub payload: u64,
+    pub handle: EventHandle,
+}
+
+/// Fixed-capacity indexed binary min-heap Future Event List with O(log N)
+/// `schedule`, `pop_next`, `cancel`, and `reschedule`, and zero steady-state heap allocations.
+pub struct EventQueue {
+    pub capacity: u64,
+    pub now_ns: u64,
+    pub next_seq: u64,
+    pub heap_len: u64,
+    pub free_top: u64,
+    pub total_scheduled: u64,
+    pub total_popped: u64,
+    pub total_cancelled: u64,
+    pub total_rescheduled: u64,
+    pub peak_len: u64,
+    pub slot_time_ns: Vec<u64>,
+    pub slot_priority: Vec<u16>,
+    pub slot_seq: Vec<u64>,
+    pub slot_kind: Vec<u16>,
+    pub slot_entity_id: Vec<u64>,
+    pub slot_resource_id: Vec<u32>,
+    pub slot_payload: Vec<u64>,
+    pub slot_gen: Vec<u32>,
+    pub slot_active: Vec<u8>,
+    pub slot_heap_pos: Vec<u64>,
+    pub heap_slots: Vec<u32>,
+    pub free_stack: Vec<u32>,
+}
+
+/// Allocates a fixed-capacity `EventQueue` supporting up to `capacity` concurrent live events.
+pub fn EventQueue.with_capacity(capacity: u64) -> Result<EventQueue, DesError> {
+    if capacity == 0u64 || capacity > MAX_SLOT_CAPACITY {
+        return .Err(.InvalidCapacity)
+    }
+    let free_stack = Vec.filled(capacity, 0u32)
+    for i in 0u64..capacity {
+        free_stack[i] = (capacity - 1u64 - i).to_u32()
+    }
+    .Ok(EventQueue {
+        capacity: capacity,
+        now_ns: 0u64,
+        next_seq: 0u64,
+        heap_len: 0u64,
+        free_top: capacity,
+        total_scheduled: 0u64,
+        total_popped: 0u64,
+        total_cancelled: 0u64,
+        total_rescheduled: 0u64,
+        peak_len: 0u64,
+        slot_time_ns: Vec.filled(capacity, 0u64),
+        slot_priority: Vec.filled(capacity, 0u16),
+        slot_seq: Vec.filled(capacity, 0u64),
+        slot_kind: Vec.filled(capacity, 0u16),
+        slot_entity_id: Vec.filled(capacity, 0u64),
+        slot_resource_id: Vec.filled(capacity, 0u32),
+        slot_payload: Vec.filled(capacity, 0u64),
+        slot_gen: Vec.filled(capacity, 1u32),
+        slot_active: Vec.filled(capacity, 0u8),
+        slot_heap_pos: Vec.filled(capacity, INVALID_INDEX),
+        heap_slots: Vec.filled(capacity, 0u32),
+        free_stack: free_stack,
+    })
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn next_generation(gen: u32) -> u32 {
+    let ng = gen + 1u32
+    if ng == 0u32 { 1u32 } else { ng }
+}
+
+/// Resets `q` to an empty initial clock state with zero allocations, invalidating all prior handles.
+@budget(max_heap_allocs: 0)
+pub fn EventQueue.reset(mut q: EventQueue) {
+    let cap = q.capacity
+    for i in 0u64..cap {
+        q.slot_gen[i] = next_generation(q.slot_gen[i])
+        q.slot_active[i] = 0u8
+        q.slot_heap_pos[i] = INVALID_INDEX
+        q.free_stack[i] = (cap - 1u64 - i).to_u32()
+    }
+    q.now_ns = 0u64
+    q.next_seq = 0u64
+    q.heap_len = 0u64
+    q.free_top = cap
+    q.total_scheduled = 0u64
+    q.total_popped = 0u64
+    q.total_cancelled = 0u64
+    q.total_rescheduled = 0u64
+    q.peak_len = 0u64
+}
+
+/// Returns the number of live events currently scheduled in `q`.
+@budget(max_heap_allocs: 0)
+pub fn EventQueue.len(q: EventQueue) -> u64 {
+    q.heap_len
+}
+
+/// Returns `true` if no live events remain in `q`.
+@budget(max_heap_allocs: 0)
+pub fn EventQueue.is_empty(q: EventQueue) -> bool {
+    q.heap_len == 0u64
+}
+
+/// Returns the current monotonic simulation clock in nanoseconds.
+@budget(max_heap_allocs: 0)
+pub fn EventQueue.now_ns(q: EventQueue) -> u64 {
+    q.now_ns
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slot_comes_before(q: EventQueue, slot_a: u32, slot_b: u32) -> bool {
+    let ia = slot_a.to_u64()
+    let ib = slot_b.to_u64()
+    let ta = q.slot_time_ns[ia]
+    let tb = q.slot_time_ns[ib]
+    if ta != tb {
+        return ta < tb
+    }
+    let pa = q.slot_priority[ia]
+    let pb = q.slot_priority[ib]
+    if pa != pb {
+        return pa < pb
+    }
+    q.slot_seq[ia] < q.slot_seq[ib]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fel_swap(mut q: EventQueue, pos_a: u64, pos_b: u64) {
+    let sa = q.heap_slots[pos_a]
+    let sb = q.heap_slots[pos_b]
+    q.heap_slots[pos_a] = sb
+    q.heap_slots[pos_b] = sa
+    q.slot_heap_pos[sb.to_u64()] = pos_a
+    q.slot_heap_pos[sa.to_u64()] = pos_b
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fel_sift_up(mut q: EventQueue, start_pos: u64) -> u64 {
+    let pos = start_pos
+    while pos > 0u64 {
+        let parent = (pos - 1u64) / 2u64
+        if slot_comes_before(q, q.heap_slots[pos], q.heap_slots[parent]) {
+            fel_swap(mut q, pos, parent)
+            pos = parent
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fel_sift_down(mut q: EventQueue, start_pos: u64) -> u64 {
+    let pos = start_pos
+    let n = q.heap_len
+    while true {
+        let left = 2u64 * pos + 1u64
+        if left >= n {
+            break
+        }
+        let best = left
+        let right = left + 1u64
+        if right < n && slot_comes_before(q, q.heap_slots[right], q.heap_slots[best]) {
+            best = right
+        }
+        if slot_comes_before(q, q.heap_slots[best], q.heap_slots[pos]) {
+            fel_swap(mut q, pos, best)
+            pos = best
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_slot_event(q: EventQueue, slot: u32) -> SimEvent {
+    let idx = slot.to_u64()
+    SimEvent {
+        time_ns: q.slot_time_ns[idx],
+        priority: q.slot_priority[idx],
+        seq: q.slot_seq[idx],
+        kind: q.slot_kind[idx],
+        entity_id: q.slot_entity_id[idx],
+        resource_id: q.slot_resource_id[idx],
+        payload: q.slot_payload[idx],
+        handle: EventHandle { slot: slot, generation: q.slot_gen[idx] },
+    }
+}
+
+/// Schedules a new event at absolute timestamp `time_ns >= q.now_ns` in O(log N) time.
+@budget(max_heap_allocs: 0)
+pub fn EventQueue.schedule(
+    mut q: EventQueue,
+    time_ns: u64,
+    priority: u16,
+    kind: u16,
+    entity_id: u64,
+    resource_id: u32,
+    payload: u64,
+) -> Result<EventHandle, DesError> {
+    if time_ns < q.now_ns {
+        return .Err(.TimeRegression)
+    }
+    if q.free_top == 0u64 {
+        return .Err(.QueueFull)
+    }
+    q.free_top -= 1u64
+    let slot = q.free_stack[q.free_top]
+    let idx = slot.to_u64()
+    let seq = q.next_seq
+    q.next_seq += 1u64
+
+    q.slot_time_ns[idx] = time_ns
+    q.slot_priority[idx] = priority
+    q.slot_seq[idx] = seq
+    q.slot_kind[idx] = kind
+    q.slot_entity_id[idx] = entity_id
+    q.slot_resource_id[idx] = resource_id
+    q.slot_payload[idx] = payload
+    q.slot_active[idx] = 1u8
+
+    let pos = q.heap_len
+    q.heap_slots[pos] = slot
+    q.slot_heap_pos[idx] = pos
+    q.heap_len += 1u64
+    let _ = fel_sift_up(mut q, pos)
+
+    q.total_scheduled += 1u64
+    if q.heap_len > q.peak_len {
+        q.peak_len = q.heap_len
+    }
+    .Ok(EventHandle { slot: slot, generation: q.slot_gen[idx] })
+}
+
+/// Schedules a new event at `q.now_ns + delay_ns` with overflow validation.
+@budget(max_heap_allocs: 0)
+pub fn EventQueue.schedule_after(
+    mut q: EventQueue,
+    delay_ns: u64,
+    priority: u16,
+    kind: u16,
+    entity_id: u64,
+    resource_id: u32,
+    payload: u64,
+) -> Result<EventHandle, DesError> {
+    if delay_ns > INVALID_INDEX - q.now_ns {
+        return .Err(.InvalidParam)
+    }
+    EventQueue.schedule(
+        mut q,
+        q.now_ns + delay_ns,
+        priority,
+        kind,
+        entity_id,
+        resource_id,
+        payload,
+    )
+}
+
+/// Returns the next earliest event in O(1) time without removing it or advancing the clock.
+@budget(max_heap_allocs: 0)
+pub fn EventQueue.peek(q: EventQueue) -> Option<SimEvent> {
+    if q.heap_len == 0u64 {
+        return .None
+    }
+    .Some(read_slot_event(q, q.heap_slots[0u64]))
+}
+
+/// Removes and returns the minimum `(time_ns, priority, seq)` event in O(log N) time,
+/// advancing `q.now_ns` to `ev.time_ns` and invalidating its `EventHandle`.
+@budget(max_heap_allocs: 0)
+pub fn EventQueue.pop_next(mut q: EventQueue) -> Option<SimEvent> {
+    if q.heap_len == 0u64 {
+        return .None
+    }
+    let root_slot = q.heap_slots[0u64]
+    let ev = read_slot_event(q, root_slot)
+    let root_idx = root_slot.to_u64()
+
+    let last = q.heap_len - 1u64
+    q.heap_len = last
+    if last > 0u64 {
+        let moved = q.heap_slots[last]
+        q.heap_slots[0u64] = moved
+        q.slot_heap_pos[moved.to_u64()] = 0u64
+        let _ = fel_sift_down(mut q, 0u64)
+    }
+
+    q.slot_active[root_idx] = 0u8
+    q.slot_heap_pos[root_idx] = INVALID_INDEX
+    q.slot_gen[root_idx] = next_generation(q.slot_gen[root_idx])
+    q.free_stack[q.free_top] = root_slot
+    q.free_top += 1u64
+
+    if ev.time_ns > q.now_ns {
+        q.now_ns = ev.time_ns
+    }
+    q.total_popped += 1u64
+    .Some(ev)
+}
+
+/// Returns `true` if `handle` currently points to a live, uncancelled event in `q`.
+@budget(max_heap_allocs: 0)
+pub fn EventQueue.is_handle_active(q: EventQueue, handle: EventHandle) -> bool {
+    if handle.generation == 0u32 {
+        return false
+    }
+    let idx = handle.slot.to_u64()
+    if idx >= q.capacity {
+        return false
+    }
+    q.slot_active[idx] == 1u8 && q.slot_gen[idx] == handle.generation
+}
+
+/// Cancels a live event by `handle` in O(log N) time, rejecting invalid or stale handles cleanly.
+@budget(max_heap_allocs: 0)
+pub fn EventQueue.cancel(mut q: EventQueue, handle: EventHandle) -> Result<SimEvent, DesError> {
+    if handle.generation == 0u32 || handle.slot.to_u64() >= q.capacity {
+        return .Err(.InvalidHandle)
+    }
+    let idx = handle.slot.to_u64()
+    if q.slot_active[idx] == 0u8 || q.slot_gen[idx] != handle.generation {
+        return .Err(.StaleHandle)
+    }
+    let ev = read_slot_event(q, handle.slot)
+    let pos = q.slot_heap_pos[idx]
+    let last = q.heap_len - 1u64
+    q.heap_len = last
+    if pos != last {
+        let moved = q.heap_slots[last]
+        q.heap_slots[pos] = moved
+        q.slot_heap_pos[moved.to_u64()] = pos
+        let after_up = fel_sift_up(mut q, pos)
+        if after_up == pos {
+            let _ = fel_sift_down(mut q, pos)
+        }
+    }
+    q.slot_active[idx] = 0u8
+    q.slot_heap_pos[idx] = INVALID_INDEX
+    q.slot_gen[idx] = next_generation(q.slot_gen[idx])
+    q.free_stack[q.free_top] = handle.slot
+    q.free_top += 1u64
+    q.total_cancelled += 1u64
+    .Ok(ev)
+}
+
+/// Reschedules a live event to `(new_time_ns, new_priority)` in O(log N) time while
+/// preserving handle validity and updating its tie-break sequence number.
+@budget(max_heap_allocs: 0)
+pub fn EventQueue.reschedule(
+    mut q: EventQueue,
+    handle: EventHandle,
+    new_time_ns: u64,
+    new_priority: u16,
+) -> Result<EventHandle, DesError> {
+    if handle.generation == 0u32 || handle.slot.to_u64() >= q.capacity {
+        return .Err(.InvalidHandle)
+    }
+    let idx = handle.slot.to_u64()
+    if q.slot_active[idx] == 0u8 || q.slot_gen[idx] != handle.generation {
+        return .Err(.StaleHandle)
+    }
+    if new_time_ns < q.now_ns {
+        return .Err(.TimeRegression)
+    }
+    let seq = q.next_seq
+    q.next_seq += 1u64
+    q.slot_time_ns[idx] = new_time_ns
+    q.slot_priority[idx] = new_priority
+    q.slot_seq[idx] = seq
+
+    let pos = q.slot_heap_pos[idx]
+    let after_up = fel_sift_up(mut q, pos)
+    if after_up == pos {
+        let _ = fel_sift_down(mut q, pos)
+    }
+    q.total_rescheduled += 1u64
+    .Ok(handle)
+}
+
+/// Verifies all binary min-heap ordering and index-bijection invariants of `q`.
+@budget(max_heap_allocs: 0)
+pub fn EventQueue.verify_invariants(q: EventQueue) -> bool {
+    if q.heap_len + q.free_top != q.capacity {
+        return false
+    }
+    for pos in 0u64..q.heap_len {
+        let slot = q.heap_slots[pos]
+        let idx = slot.to_u64()
+        if idx >= q.capacity {
+            return false
+        }
+        if q.slot_active[idx] != 1u8 || q.slot_heap_pos[idx] != pos {
+            return false
+        }
+        let left = 2u64 * pos + 1u64
+        if left < q.heap_len && slot_comes_before(q, q.heap_slots[left], slot) {
+            return false
+        }
+        let right = left + 1u64
+        if right < q.heap_len && slot_comes_before(q, q.heap_slots[right], slot) {
+            return false
+        }
+    }
+    let active_count = 0u64
+    for i in 0u64..q.capacity {
+        if q.slot_active[i] == 1u8 {
+            active_count += 1u64
+        } else if q.slot_heap_pos[i] != INVALID_INDEX {
+            return false
+        }
+    }
+    active_count == q.heap_len
+}
+
+// ===========================================================================
+// 3. Multi-Capacity `ResourcePool` (FIFO & Priority Queues + Time Integrals)
+// ===========================================================================
+
+/// Wait-queue ordering discipline for `ResourcePool`.
+@derive(Copy, Eq, Show)
+pub enum QueueDiscipline {
+    Fifo,
+    Priority,
+}
+
+/// Outcome of a `ResourcePool.seize` request.
+@derive(Copy, Eq, Show)
+pub enum SeizeOutcome {
+    Acquired,
+    Queued,
+}
+
+/// Queued entity waiting for capacity in a `ResourcePool`.
+@derive(Copy, Eq, Show)
+pub struct WaiterEntry {
+    pub entity_id: u64,
+    pub units: u32,
+    pub priority: u16,
+    pub enqueue_time_ns: u64,
+    pub seq: u64,
+}
+
+/// Result of a Little's Law (`L = lambda * W`) consistency check.
+@derive(Copy, Eq, Show)
+pub struct LittleLawCheck {
+    pub observed_l: f64,
+    pub expected_l: f64,
+    pub abs_residual: f64,
+    pub rel_residual: f64,
+    pub passed: bool,
+}
+
+/// Evaluates Little's Law (`|L - lambda * W|`) against a relative tolerance `rel_tol`.
+@budget(max_heap_allocs: 0)
+pub fn check_littles_law(
+    observed_l: f64,
+    arrival_rate: f64,
+    observed_w: f64,
+    rel_tol: f64,
+) -> LittleLawCheck {
+    let expected = arrival_rate * observed_w
+    let abs_res = std.f64.abs(observed_l - expected)
+    let denom = std.f64.max(1.0e-12f64, std.f64.max(std.f64.abs(observed_l), std.f64.abs(expected)))
+    let rel_res = abs_res / denom
+    LittleLawCheck {
+        observed_l: observed_l,
+        expected_l: expected,
+        abs_residual: abs_res,
+        rel_residual: rel_res,
+        passed: std.f64.is_finite(abs_res) && rel_res <= rel_tol,
+    }
+}
+
+/// Fixed-capacity multi-unit resource pool supporting FIFO and priority wait queues,
+/// exact time-integral utilization tracking, peak queue length, and Little's Law metrics.
+pub struct ResourcePool {
+    pub resource_id: u32,
+    pub capacity: u32,
+    pub in_use: u32,
+    pub peak_in_use: u32,
+    pub discipline: QueueDiscipline,
+    pub max_waiters: u64,
+    pub wait_len: u64,
+    pub peak_wait_len: u64,
+    pub next_wait_seq: u64,
+    pub start_ns: u64,
+    pub last_update_ns: u64,
+    pub busy_time_integral_ns: f64,
+    pub queue_time_integral_ns: f64,
+    pub system_time_integral_ns: f64,
+    pub total_seizes: u64,
+    pub total_granted: u64,
+    pub total_queued: u64,
+    pub total_releases: u64,
+    pub total_wait_ns: f64,
+    pub max_wait_ns: u64,
+    pub w_entity_id: Vec<u64>,
+    pub w_units: Vec<u32>,
+    pub w_priority: Vec<u16>,
+    pub w_enqueue_ns: Vec<u64>,
+    pub w_seq: Vec<u64>,
+}
+
+/// Allocates a fixed-capacity `ResourcePool` with `capacity` units and `max_waiters` queue slots.
+pub fn ResourcePool.create(
+    resource_id: u32,
+    capacity: u32,
+    max_waiters: u64,
+    discipline: QueueDiscipline,
+) -> Result<ResourcePool, DesError> {
+    if capacity == 0u32 || max_waiters == 0u64 {
+        return .Err(.InvalidCapacity)
+    }
+    .Ok(ResourcePool {
+        resource_id: resource_id,
+        capacity: capacity,
+        in_use: 0u32,
+        peak_in_use: 0u32,
+        discipline: discipline,
+        max_waiters: max_waiters,
+        wait_len: 0u64,
+        peak_wait_len: 0u64,
+        next_wait_seq: 0u64,
+        start_ns: 0u64,
+        last_update_ns: 0u64,
+        busy_time_integral_ns: 0.0f64,
+        queue_time_integral_ns: 0.0f64,
+        system_time_integral_ns: 0.0f64,
+        total_seizes: 0u64,
+        total_granted: 0u64,
+        total_queued: 0u64,
+        total_releases: 0u64,
+        total_wait_ns: 0.0f64,
+        max_wait_ns: 0u64,
+        w_entity_id: Vec.filled(max_waiters, 0u64),
+        w_units: Vec.filled(max_waiters, 0u32),
+        w_priority: Vec.filled(max_waiters, 0u16),
+        w_enqueue_ns: Vec.filled(max_waiters, 0u64),
+        w_seq: Vec.filled(max_waiters, 0u64),
+    })
+}
+
+/// Resets `pool` counters, integrals, queue, and optionally capacity/discipline with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn ResourcePool.reset(
+    mut pool: ResourcePool,
+    capacity: u32,
+    discipline: QueueDiscipline,
+) -> Result<bool, DesError> {
+    if capacity == 0u32 {
+        return .Err(.InvalidCapacity)
+    }
+    pool.capacity = capacity
+    pool.in_use = 0u32
+    pool.peak_in_use = 0u32
+    pool.discipline = discipline
+    pool.wait_len = 0u64
+    pool.peak_wait_len = 0u64
+    pool.next_wait_seq = 0u64
+    pool.start_ns = 0u64
+    pool.last_update_ns = 0u64
+    pool.busy_time_integral_ns = 0.0f64
+    pool.queue_time_integral_ns = 0.0f64
+    pool.system_time_integral_ns = 0.0f64
+    pool.total_seizes = 0u64
+    pool.total_granted = 0u64
+    pool.total_queued = 0u64
+    pool.total_releases = 0u64
+    pool.total_wait_ns = 0.0f64
+    pool.max_wait_ns = 0u64
+    .Ok(true)
+}
+
+/// Advances time-integral accumulators to `now_ns` without mutating resource allocation state.
+@budget(max_heap_allocs: 0)
+pub fn ResourcePool.advance_clock(mut pool: ResourcePool, now_ns: u64) -> Result<bool, DesError> {
+    if now_ns < pool.last_update_ns {
+        return .Err(.TimeRegression)
+    }
+    let dt = (now_ns - pool.last_update_ns).to_f64()
+    if dt > 0.0f64 {
+        let busy_f = pool.in_use.to_f64()
+        let wait_f = pool.wait_len.to_f64()
+        pool.busy_time_integral_ns += busy_f * dt
+        pool.queue_time_integral_ns += wait_f * dt
+        pool.system_time_integral_ns += (busy_f + wait_f) * dt
+        pool.last_update_ns = now_ns
+    }
+    .Ok(true)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn waiter_comes_before(pool: ResourcePool, i: u64, j: u64) -> bool {
+    match pool.discipline {
+        .Fifo => pool.w_seq[i] < pool.w_seq[j],
+        .Priority => {
+            let pi = pool.w_priority[i]
+            let pj = pool.w_priority[j]
+            if pi != pj {
+                pi < pj
+            } else {
+                pool.w_seq[i] < pool.w_seq[j]
+            }
+        },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn waiter_swap(mut pool: ResourcePool, i: u64, j: u64) {
+    let te = pool.w_entity_id[i]
+    pool.w_entity_id[i] = pool.w_entity_id[j]
+    pool.w_entity_id[j] = te
+
+    let tu = pool.w_units[i]
+    pool.w_units[i] = pool.w_units[j]
+    pool.w_units[j] = tu
+
+    let tp = pool.w_priority[i]
+    pool.w_priority[i] = pool.w_priority[j]
+    pool.w_priority[j] = tp
+
+    let tn = pool.w_enqueue_ns[i]
+    pool.w_enqueue_ns[i] = pool.w_enqueue_ns[j]
+    pool.w_enqueue_ns[j] = tn
+
+    let ts = pool.w_seq[i]
+    pool.w_seq[i] = pool.w_seq[j]
+    pool.w_seq[j] = ts
+}
+
+@budget(max_heap_allocs: 0)
+priv fn waiter_push(
+    mut pool: ResourcePool,
+    entity_id: u64,
+    units: u32,
+    priority: u16,
+    now_ns: u64,
+) -> Result<bool, DesError> {
+    if pool.wait_len >= pool.max_waiters {
+        return .Err(.QueueFull)
+    }
+    let pos = pool.wait_len
+    let seq = pool.next_wait_seq
+    pool.next_wait_seq += 1u64
+
+    pool.w_entity_id[pos] = entity_id
+    pool.w_units[pos] = units
+    pool.w_priority[pos] = priority
+    pool.w_enqueue_ns[pos] = now_ns
+    pool.w_seq[pos] = seq
+    pool.wait_len += 1u64
+
+    while pos > 0u64 {
+        let parent = (pos - 1u64) / 2u64
+        if waiter_comes_before(pool, pos, parent) {
+            waiter_swap(mut pool, pos, parent)
+            pos = parent
+        } else {
+            break
+        }
+    }
+    if pool.wait_len > pool.peak_wait_len {
+        pool.peak_wait_len = pool.wait_len
+    }
+    .Ok(true)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn waiter_pop(mut pool: ResourcePool) -> Option<WaiterEntry> {
+    if pool.wait_len == 0u64 {
+        return .None
+    }
+    let entry = WaiterEntry {
+        entity_id: pool.w_entity_id[0u64],
+        units: pool.w_units[0u64],
+        priority: pool.w_priority[0u64],
+        enqueue_time_ns: pool.w_enqueue_ns[0u64],
+        seq: pool.w_seq[0u64],
+    }
+    let last = pool.wait_len - 1u64
+    pool.wait_len = last
+    if last > 0u64 {
+        pool.w_entity_id[0u64] = pool.w_entity_id[last]
+        pool.w_units[0u64] = pool.w_units[last]
+        pool.w_priority[0u64] = pool.w_priority[last]
+        pool.w_enqueue_ns[0u64] = pool.w_enqueue_ns[last]
+        pool.w_seq[0u64] = pool.w_seq[last]
+
+        let pos = 0u64
+        while true {
+            let left = 2u64 * pos + 1u64
+            if left >= last {
+                break
+            }
+            let best = left
+            let right = left + 1u64
+            if right < last && waiter_comes_before(pool, right, best) {
+                best = right
+            }
+            if waiter_comes_before(pool, best, pos) {
+                waiter_swap(mut pool, pos, best)
+                pos = best
+            } else {
+                break
+            }
+        }
+    }
+    .Some(entry)
+}
+
+/// Attempts to seize `units` from `pool` at `now_ns`; acquires immediately if available
+/// with no waiting head-of-line entity, or enqueues into the wait queue.
+@budget(max_heap_allocs: 0)
+pub fn ResourcePool.seize(
+    mut pool: ResourcePool,
+    entity_id: u64,
+    units: u32,
+    priority: u16,
+    now_ns: u64,
+) -> Result<SeizeOutcome, DesError> {
+    let _ = ResourcePool.advance_clock(mut pool, now_ns)?
+    if units == 0u32 || units > pool.capacity {
+        return .Err(.ResourceUnitInvalid)
+    }
+    pool.total_seizes += 1u64
+    if pool.wait_len == 0u64 && pool.in_use + units <= pool.capacity {
+        pool.in_use += units
+        if pool.in_use > pool.peak_in_use {
+            pool.peak_in_use = pool.in_use
+        }
+        pool.total_granted += 1u64
+        return .Ok(.Acquired)
+    }
+    let _ = waiter_push(mut pool, entity_id, units, priority, now_ns)?
+    pool.total_queued += 1u64
+    .Ok(.Queued)
+}
+
+/// Releases `units` back to `pool` at `now_ns`, returning the remaining `in_use` count.
+@budget(max_heap_allocs: 0)
+pub fn ResourcePool.release(
+    mut pool: ResourcePool,
+    units: u32,
+    now_ns: u64,
+) -> Result<u32, DesError> {
+    let _ = ResourcePool.advance_clock(mut pool, now_ns)?
+    if units == 0u32 {
+        return .Err(.ResourceUnitInvalid)
+    }
+    if units > pool.in_use {
+        return .Err(.ResourceOverRelease)
+    }
+    pool.in_use -= units
+    pool.total_releases += 1u64
+    .Ok(pool.in_use)
+}
+
+/// Grants capacity to the highest-precedence waiting entity if sufficient free units exist.
+@budget(max_heap_allocs: 0)
+pub fn ResourcePool.dispatch_next(
+    mut pool: ResourcePool,
+    now_ns: u64,
+) -> Result<Option<WaiterEntry>, DesError> {
+    let _ = ResourcePool.advance_clock(mut pool, now_ns)?
+    if pool.wait_len == 0u64 {
+        return .Ok(.None)
+    }
+    let needed = pool.w_units[0u64]
+    if pool.in_use + needed > pool.capacity {
+        return .Ok(.None)
+    }
+    match waiter_pop(mut pool) {
+        .Some(entry) => {
+            pool.in_use += entry.units
+            if pool.in_use > pool.peak_in_use {
+                pool.peak_in_use = pool.in_use
+            }
+            pool.total_granted += 1u64
+            let wait_ns = if now_ns >= entry.enqueue_time_ns {
+                now_ns - entry.enqueue_time_ns
+            } else {
+                0u64
+            }
+            pool.total_wait_ns += wait_ns.to_f64()
+            if wait_ns > pool.max_wait_ns {
+                pool.max_wait_ns = wait_ns
+            }
+            .Ok(.Some(entry))
+        },
+        .None => .Ok(.None),
+    }
+}
+
+/// Releases `units` at `now_ns` and immediately dispatches the next eligible waiter if any.
+@budget(max_heap_allocs: 0)
+pub fn ResourcePool.release_and_dispatch(
+    mut pool: ResourcePool,
+    units: u32,
+    now_ns: u64,
+) -> Result<Option<WaiterEntry>, DesError> {
+    let _ = ResourcePool.release(mut pool, units, now_ns)?
+    ResourcePool.dispatch_next(mut pool, now_ns)
+}
+
+/// Returns the elapsed observation horizon in nanoseconds (`last_update_ns - start_ns`).
+@budget(max_heap_allocs: 0)
+pub fn ResourcePool.elapsed_ns(pool: ResourcePool) -> u64 {
+    if pool.last_update_ns > pool.start_ns {
+        pool.last_update_ns - pool.start_ns
+    } else {
+        0u64
+    }
+}
+
+/// Returns the time-averaged server utilization in `[0.0, 1.0]`.
+@budget(max_heap_allocs: 0)
+pub fn ResourcePool.utilization(pool: ResourcePool) -> f64 {
+    let elapsed = ResourcePool.elapsed_ns(pool)
+    if elapsed == 0u64 || pool.capacity == 0u32 {
+        return 0.0f64
+    }
+    pool.busy_time_integral_ns / (pool.capacity.to_f64() * elapsed.to_f64())
+}
+
+/// Returns the time-averaged number of busy resource units (`L_s`).
+@budget(max_heap_allocs: 0)
+pub fn ResourcePool.mean_busy_units(pool: ResourcePool) -> f64 {
+    let elapsed = ResourcePool.elapsed_ns(pool)
+    if elapsed == 0u64 {
+        return 0.0f64
+    }
+    pool.busy_time_integral_ns / elapsed.to_f64()
+}
+
+/// Returns the time-averaged wait queue length (`L_q`).
+@budget(max_heap_allocs: 0)
+pub fn ResourcePool.mean_queue_len(pool: ResourcePool) -> f64 {
+    let elapsed = ResourcePool.elapsed_ns(pool)
+    if elapsed == 0u64 {
+        return 0.0f64
+    }
+    pool.queue_time_integral_ns / elapsed.to_f64()
+}
+
+/// Returns the time-averaged total count in service plus wait queue (`L`).
+@budget(max_heap_allocs: 0)
+pub fn ResourcePool.mean_system_len(pool: ResourcePool) -> f64 {
+    let elapsed = ResourcePool.elapsed_ns(pool)
+    if elapsed == 0u64 {
+        return 0.0f64
+    }
+    pool.system_time_integral_ns / elapsed.to_f64()
+}
+
+/// Returns the average wait time in nanoseconds across all granted requests (`W_q`).
+@budget(max_heap_allocs: 0)
+pub fn ResourcePool.mean_wait_ns(pool: ResourcePool) -> f64 {
+    if pool.total_granted == 0u64 {
+        return 0.0f64
+    }
+    pool.total_wait_ns / pool.total_granted.to_f64()
+}
+
+/// Checks Little's Law (`L_q = lambda * W_q`) for `pool` given effective arrival rate `lambda_per_sec`.
+@budget(max_heap_allocs: 0)
+pub fn ResourcePool.check_queue_littles_law(
+    pool: ResourcePool,
+    lambda_per_sec: f64,
+    rel_tol: f64,
+) -> LittleLawCheck {
+    let lq = ResourcePool.mean_queue_len(pool)
+    let wq_sec = ResourcePool.mean_wait_ns(pool) * 1.0e-9f64
+    check_littles_law(lq, lambda_per_sec, wq_sec, rel_tol)
+}
+
+// ===========================================================================
+// 4. Online Welford, Batch-Means (`BatchStats`), & Replication Aggregation
+// ===========================================================================
+
+/// Returns the two-sided 95% Student-t critical value `t_{0.975, df}` for `df >= 1`.
+@budget(max_heap_allocs: 0)
+pub fn t_crit_95(df: u64) -> f64 {
+    if df == 0u64 {
+        return 0.0f64
+    }
+    if df == 1u64 { return 12.706204736432095f64 }
+    if df == 2u64 { return 4.302652729911275f64 }
+    if df == 3u64 { return 3.182446305284263f64 }
+    if df == 4u64 { return 2.7764451051977987f64 }
+    if df == 5u64 { return 2.5705818366147395f64 }
+    if df == 6u64 { return 2.4469118487916806f64 }
+    if df == 7u64 { return 2.3646242510102993f64 }
+    if df == 8u64 { return 2.3060041350333704f64 }
+    if df == 9u64 { return 2.2621571627409915f64 }
+    if df == 10u64 { return 2.2281388519649385f64 }
+    if df == 11u64 { return 2.200985160082949f64 }
+    if df == 12u64 { return 2.1788128296634177f64 }
+    if df == 13u64 { return 2.1603686564610127f64 }
+    if df == 14u64 { return 2.1447866879169273f64 }
+    if df == 15u64 { return 2.131449545559323f64 }
+    if df == 16u64 { return 2.1199052992210112f64 }
+    if df == 17u64 { return 2.1098155778331806f64 }
+    if df == 18u64 { return 2.10092204024096f64 }
+    if df == 19u64 { return 2.093024054408263f64 }
+    if df == 20u64 { return 2.0859634472658364f64 }
+    if df == 21u64 { return 2.079613844727662f64 }
+    if df == 22u64 { return 2.0738730679040147f64 }
+    if df == 23u64 { return 2.0686576104190406f64 }
+    if df == 24u64 { return 2.0638985616280205f64 }
+    if df == 25u64 { return 2.059538552753294f64 }
+    if df == 26u64 { return 2.055529438642871f64 }
+    if df == 27u64 { return 2.0518305164802833f64 }
+    if df == 28u64 { return 2.048407141795244f64 }
+    if df == 29u64 { return 2.045229642132703f64 }
+    if df == 30u64 { return 2.0422724563012373f64 }
+    let d = df.to_f64()
+    Z_CRIT_95 + 2.37227f64 / d + 2.8225f64 / (d * d)
+}
+
+/// Online Welford mean/variance/min/max accumulator with O(1) space and zero allocations.
+@derive(Copy)
+pub struct WelfordStats {
+    pub count: u64,
+    pub mean: f64,
+    pub m2: f64,
+    pub min_val: f64,
+    pub max_val: f64,
+}
+
+/// Creates an empty `WelfordStats` accumulator.
+@budget(max_heap_allocs: 0)
+pub fn WelfordStats.new() -> WelfordStats {
+    WelfordStats {
+        count: 0u64,
+        mean: 0.0f64,
+        m2: 0.0f64,
+        min_val: 0.0f64,
+        max_val: 0.0f64,
+    }
+}
+
+/// Incorporates finite sample `x` into `s` using Welford's numerically stable recurrence.
+@budget(max_heap_allocs: 0)
+pub fn WelfordStats.push(mut s: WelfordStats, x: f64) -> Result<u64, DesError> {
+    let v = check_finite(x)?
+    if s.count == 0u64 {
+        s.min_val = v
+        s.max_val = v
+    } else {
+        if v < s.min_val { s.min_val = v }
+        if v > s.max_val { s.max_val = v }
+    }
+    s.count += 1u64
+    let delta = v - s.mean
+    s.mean += delta / s.count.to_f64()
+    let delta2 = v - s.mean
+    s.m2 += delta * delta2
+    .Ok(s.count)
+}
+
+/// Returns the unbiased sample variance (`m2 / (n - 1)`), or `0.0` if `count < 2`.
+@budget(max_heap_allocs: 0)
+pub fn WelfordStats.variance(s: WelfordStats) -> f64 {
+    if s.count < 2u64 {
+        return 0.0f64
+    }
+    let var = s.m2 / (s.count - 1u64).to_f64()
+    if var < 0.0f64 { 0.0f64 } else { var }
+}
+
+/// Returns the sample standard deviation (`sqrt(variance)`).
+@budget(max_heap_allocs: 0)
+pub fn WelfordStats.std_dev(s: WelfordStats) -> f64 {
+    std.f64.sqrt(WelfordStats.variance(s))
+}
+
+/// Returns the standard error of the mean (`std_dev / sqrt(n)`).
+@budget(max_heap_allocs: 0)
+pub fn WelfordStats.std_error(s: WelfordStats) -> f64 {
+    if s.count < 2u64 {
+        return 0.0f64
+    }
+    WelfordStats.std_dev(s) / std.f64.sqrt(s.count.to_f64())
+}
+
+/// Returns the two-sided 95% Student-t confidence interval half-width for the mean.
+@budget(max_heap_allocs: 0)
+pub fn WelfordStats.ci95_half_width(s: WelfordStats) -> f64 {
+    if s.count < 2u64 {
+        return 0.0f64
+    }
+    t_crit_95(s.count - 1u64) * WelfordStats.std_error(s)
+}
+
+/// Merges two disjoint `WelfordStats` accumulators via Chan's parallel variance formula.
+@budget(max_heap_allocs: 0)
+pub fn WelfordStats.merge(a: WelfordStats, b: WelfordStats) -> WelfordStats {
+    if a.count == 0u64 {
+        return b
+    }
+    if b.count == 0u64 {
+        return a
+    }
+    let na = a.count.to_f64()
+    let nb = b.count.to_f64()
+    let n = a.count + b.count
+    let nf = n.to_f64()
+    let delta = b.mean - a.mean
+    let mean = a.mean + delta * (nb / nf)
+    let m2 = a.m2 + b.m2 + delta * delta * (na * nb / nf)
+    WelfordStats {
+        count: n,
+        mean: mean,
+        m2: m2,
+        min_val: std.f64.min(a.min_val, b.min_val),
+        max_val: std.f64.max(a.max_val, b.max_val),
+    }
+}
+
+/// Online steady-state estimator using warmup discard and non-overlapping batch means.
+pub struct BatchStats {
+    pub warmup_discard: u64,
+    pub batch_size: u64,
+    pub seen_total: u64,
+    pub discarded: u64,
+    pub in_batch_count: u64,
+    pub in_batch_sum: f64,
+    pub batch_welford: WelfordStats,
+    pub obs_welford: WelfordStats,
+}
+
+/// Summary snapshot of a `BatchStats` steady-state estimator.
+pub struct BatchSummary {
+    pub seen_total: u64,
+    pub discarded: u64,
+    pub retained_obs: u64,
+    pub batch_count: u64,
+    pub mean: f64,
+    pub batch_variance: f64,
+    pub obs_variance: f64,
+    pub ci95_half_width: f64,
+    pub ci95_low: f64,
+    pub ci95_high: f64,
+}
+
+/// Constructs a `BatchStats` estimator discarding `warmup_discard` initial observations
+/// and grouping subsequent observations into batches of `batch_size >= 1`.
+@budget(max_heap_allocs: 0)
+pub fn BatchStats.create(warmup_discard: u64, batch_size: u64) -> Result<BatchStats, DesError> {
+    if batch_size == 0u64 {
+        return .Err(.InvalidParam)
+    }
+    .Ok(BatchStats {
+        warmup_discard: warmup_discard,
+        batch_size: batch_size,
+        seen_total: 0u64,
+        discarded: 0u64,
+        in_batch_count: 0u64,
+        in_batch_sum: 0.0f64,
+        batch_welford: WelfordStats.new(),
+        obs_welford: WelfordStats.new(),
+    })
+}
+
+/// Resets `bs` while preserving `warmup_discard` and `batch_size`.
+@budget(max_heap_allocs: 0)
+pub fn BatchStats.reset(mut bs: BatchStats) {
+    bs.seen_total = 0u64
+    bs.discarded = 0u64
+    bs.in_batch_count = 0u64
+    bs.in_batch_sum = 0.0f64
+    bs.batch_welford = WelfordStats.new()
+    bs.obs_welford = WelfordStats.new()
+}
+
+/// Feeds observation `value` into `bs`. Returns `.Ok(true)` when a batch completes.
+@budget(max_heap_allocs: 0)
+pub fn BatchStats.observe(mut bs: BatchStats, value: f64) -> Result<bool, DesError> {
+    let v = check_finite(value)?
+    bs.seen_total += 1u64
+    if bs.discarded < bs.warmup_discard {
+        bs.discarded += 1u64
+        return .Ok(false)
+    }
+    let _ = WelfordStats.push(mut bs.obs_welford, v)?
+    bs.in_batch_sum += v
+    bs.in_batch_count += 1u64
+    if bs.in_batch_count == bs.batch_size {
+        let batch_mean = bs.in_batch_sum / bs.batch_size.to_f64()
+        let _ = WelfordStats.push(mut bs.batch_welford, batch_mean)?
+        bs.in_batch_sum = 0.0f64
+        bs.in_batch_count = 0u64
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+/// Returns the number of completed post-warmup batches.
+@budget(max_heap_allocs: 0)
+pub fn BatchStats.batch_count(bs: BatchStats) -> u64 {
+    bs.batch_welford.count
+}
+
+/// Returns the steady-state point estimate of the mean (completed batch mean, or raw mean if `< 1` batch).
+@budget(max_heap_allocs: 0)
+pub fn BatchStats.mean(bs: BatchStats) -> f64 {
+    if bs.batch_welford.count > 0u64 {
+        bs.batch_welford.mean
+    } else {
+        bs.obs_welford.mean
+    }
+}
+
+/// Returns the sample variance across completed batch means.
+@budget(max_heap_allocs: 0)
+pub fn BatchStats.batch_variance(bs: BatchStats) -> f64 {
+    WelfordStats.variance(bs.batch_welford)
+}
+
+/// Returns the 95% Student-t CI half-width computed over completed batch means.
+@budget(max_heap_allocs: 0)
+pub fn BatchStats.ci95_half_width(bs: BatchStats) -> f64 {
+    WelfordStats.ci95_half_width(bs.batch_welford)
+}
+
+/// Extracts a complete `BatchSummary` from `bs`.
+@budget(max_heap_allocs: 0)
+pub fn BatchStats.summary(bs: BatchStats) -> BatchSummary {
+    let m = BatchStats.mean(bs)
+    let hw = BatchStats.ci95_half_width(bs)
+    BatchSummary {
+        seen_total: bs.seen_total,
+        discarded: bs.discarded,
+        retained_obs: bs.obs_welford.count,
+        batch_count: bs.batch_welford.count,
+        mean: m,
+        batch_variance: BatchStats.batch_variance(bs),
+        obs_variance: WelfordStats.variance(bs.obs_welford),
+        ci95_half_width: hw,
+        ci95_low: m - hw,
+        ci95_high: m + hw,
+    }
+}
+
+/// Aggregates scalar outcomes across independent simulation replications.
+@derive(Copy)
+pub struct ReplicationStats {
+    pub stats: WelfordStats,
+}
+
+/// Creates an empty `ReplicationStats` aggregator.
+@budget(max_heap_allocs: 0)
+pub fn ReplicationStats.new() -> ReplicationStats {
+    ReplicationStats { stats: WelfordStats.new() }
+}
+
+/// Records one independent replication's scalar metric estimate.
+@budget(max_heap_allocs: 0)
+pub fn ReplicationStats.push_replication(
+    mut rep: ReplicationStats,
+    estimate: f64,
+) -> Result<u64, DesError> {
+    WelfordStats.push(mut rep.stats, estimate)
+}
+
+/// Returns the grand mean across all recorded replications.
+@budget(max_heap_allocs: 0)
+pub fn ReplicationStats.mean(rep: ReplicationStats) -> f64 {
+    rep.stats.mean
+}
+
+/// Returns the unbiased variance across replications.
+@budget(max_heap_allocs: 0)
+pub fn ReplicationStats.variance(rep: ReplicationStats) -> f64 {
+    WelfordStats.variance(rep.stats)
+}
+
+/// Returns the two-sided 95% Student-t CI half-width across replications.
+@budget(max_heap_allocs: 0)
+pub fn ReplicationStats.ci95_half_width(rep: ReplicationStats) -> f64 {
+    WelfordStats.ci95_half_width(rep.stats)
+}
+
+/// Merges two independent `ReplicationStats` accumulators via Chan's parallel formula.
+@budget(max_heap_allocs: 0)
+pub fn ReplicationStats.merge(a: ReplicationStats, b: ReplicationStats) -> ReplicationStats {
+    ReplicationStats { stats: WelfordStats.merge(a.stats, b.stats) }
+}
+
+// ===========================================================================
+// 5. Fixed-Capacity Trace Ring Buffer (`TraceRing`)
+// ===========================================================================
+
+/// Compact simulation event trace record for visualization and deterministic export.
+@derive(Copy, Eq, Show)
+pub struct TraceRecord {
+    pub time_ns: u64,
+    pub kind: u16,
+    pub priority: u16,
+    pub entity_id: u64,
+    pub resource_id: u32,
+    pub in_use: u32,
+    pub queue_len: u32,
+    pub metric_bits: u64,
+}
+
+/// Constructs a `TraceRecord` encoding a finite `f64` metric cleanly in `metric_bits`.
+@budget(max_heap_allocs: 0)
+pub fn TraceRecord.create(
+    time_ns: u64,
+    kind: u16,
+    priority: u16,
+    entity_id: u64,
+    resource_id: u32,
+    in_use: u32,
+    queue_len: u32,
+    metric: f64,
+) -> TraceRecord {
+    TraceRecord {
+        time_ns: time_ns,
+        kind: kind,
+        priority: priority,
+        entity_id: entity_id,
+        resource_id: resource_id,
+        in_use: in_use,
+        queue_len: queue_len,
+        metric_bits: canonical_f64_bits(metric),
+    }
+}
+
+/// Fixed-capacity ring buffer capturing simulation events with zero steady-state allocations.
+pub struct TraceRing {
+    pub capacity: u64,
+    pub head: u64,
+    pub len: u64,
+    pub total_written: u64,
+    pub dropped: u64,
+    pub records: Vec<TraceRecord>,
+}
+
+/// Allocates a `TraceRing` retaining the most recent `capacity` trace records.
+pub fn TraceRing.with_capacity(capacity: u64) -> Result<TraceRing, DesError> {
+    if capacity == 0u64 {
+        return .Err(.InvalidCapacity)
+    }
+    let zero = TraceRecord {
+        time_ns: 0u64,
+        kind: 0u16,
+        priority: 0u16,
+        entity_id: 0u64,
+        resource_id: 0u32,
+        in_use: 0u32,
+        queue_len: 0u32,
+        metric_bits: 0u64,
+    }
+    .Ok(TraceRing {
+        capacity: capacity,
+        head: 0u64,
+        len: 0u64,
+        total_written: 0u64,
+        dropped: 0u64,
+        records: Vec.filled(capacity, zero),
+    })
+}
+
+/// Clears `ring` counters without reallocating its backing storage.
+@budget(max_heap_allocs: 0)
+pub fn TraceRing.reset(mut ring: TraceRing) {
+    ring.head = 0u64
+    ring.len = 0u64
+    ring.total_written = 0u64
+    ring.dropped = 0u64
+}
+
+/// Appends `rec` into `ring`, overwriting the oldest record when full.
+@budget(max_heap_allocs: 0)
+pub fn TraceRing.push(mut ring: TraceRing, rec: TraceRecord) {
+    ring.records[ring.head] = rec
+    ring.head = (ring.head + 1u64) % ring.capacity
+    ring.total_written += 1u64
+    if ring.len < ring.capacity {
+        ring.len += 1u64
+    } else {
+        ring.dropped += 1u64
+    }
+}
+
+/// Retrieves the `chronological_idx`-th retained record (`0` = oldest, `len - 1` = newest).
+@budget(max_heap_allocs: 0)
+pub fn TraceRing.get(ring: TraceRing, chronological_idx: u64) -> Option<TraceRecord> {
+    if chronological_idx >= ring.len {
+        return .None
+    }
+    let start = if ring.len < ring.capacity { 0u64 } else { ring.head }
+    let phys = (start + chronological_idx) % ring.capacity
+    .Some(ring.records[phys])
+}
+
+/// Returns the most recently pushed record, if any.
+@budget(max_heap_allocs: 0)
+pub fn TraceRing.latest(ring: TraceRing) -> Option<TraceRecord> {
+    if ring.len == 0u64 {
+        return .None
+    }
+    TraceRing.get(ring, ring.len - 1u64)
+}
+
+// ===========================================================================
+// 6. Reusable Zero-Alloc M/M/c Queueing Kernel & Theoretical M/M/1 Reference
+// ===========================================================================
+
+/// Closed-form steady-state metrics for a stable M/M/1 queue (`lambda < mu`).
+@derive(Copy)
+pub struct Mm1Theory {
+    pub rho: f64,
+    pub l_system: f64,
+    pub l_queue: f64,
+    pub w_system: f64,
+    pub w_queue: f64,
+}
+
+/// Computes exact steady-state M/M/1 queueing metrics for arrival rate `lambda` and service rate `mu`.
+@budget(max_heap_allocs: 0)
+pub fn mm1_theoretical(lambda: f64, mu: f64) -> Result<Mm1Theory, DesError> {
+    let lam = check_positive(lambda)?
+    let rate_mu = check_positive(mu)?
+    if lam >= rate_mu {
+        return .Err(.InvalidParam)
+    }
+    let rho = lam / rate_mu
+    let one_minus = 1.0f64 - rho
+    .Ok(Mm1Theory {
+        rho: rho,
+        l_system: rho / one_minus,
+        l_queue: (rho * rho) / one_minus,
+        w_system: 1.0f64 / (rate_mu - lam),
+        w_queue: rho / (rate_mu - lam),
+    })
+}
+
+/// Configuration for running a deterministic M/M/c (or M/E_k/c) queueing simulation.
+@derive(Copy)
+pub struct MmQueueConfig {
+    pub arrival_rate: f64,
+    pub service_rate: f64,
+    pub erlang_k: u64,
+    pub servers: u32,
+    pub discipline: QueueDiscipline,
+    pub max_customers: u64,
+    pub warmup_customers: u64,
+    pub batch_size: u64,
+    pub seed: u64,
+    pub record_trace: bool,
+}
+
+/// Preallocated simulation workspace enabling zero steady-state heap allocations across runs.
+pub struct DesSimWorkspace {
+    pub fel: EventQueue,
+    pub pool: ResourcePool,
+    pub trace: TraceRing,
+}
+
+/// Allocates a reusable `DesSimWorkspace` with fixed FEL, waiter queue, and trace ring capacities.
+pub fn DesSimWorkspace.create(
+    fel_capacity: u64,
+    max_waiters: u64,
+    trace_capacity: u64,
+) -> Result<DesSimWorkspace, DesError> {
+    let fel = EventQueue.with_capacity(fel_capacity)?
+    let pool = ResourcePool.create(1u32, 1u32, max_waiters, .Fifo)?
+    let trace = TraceRing.with_capacity(trace_capacity)?
+    .Ok(DesSimWorkspace { fel: fel, pool: pool, trace: trace })
+}
+
+/// Summary metrics emitted by `run_mm_queue_sim`.
+pub struct MmQueueSummary {
+    pub completed: u64,
+    pub horizon_ns: u64,
+    pub utilization: f64,
+    pub mean_queue_len: f64,
+    pub mean_system_len: f64,
+    pub mean_wait_sec: f64,
+    pub wait_ci95_half_width: f64,
+    pub mean_sojourn_sec: f64,
+    pub sojourn_ci95_half_width: f64,
+    pub all_wait_sec: f64,
+    pub all_sojourn_sec: f64,
+    pub effective_arrival_rate: f64,
+    pub little_law_system_residual: f64,
+    pub little_law_queue_residual: f64,
+    pub peak_queue_len: u64,
+    pub events_processed: u64,
+    pub batch_count: u64,
+    pub state_hash: u64,
+}
+
+/// Runs a complete, deterministic M/M/c (or M/E_k/c when `erlang_k > 1`) simulation
+/// inside the preallocated `ws` with zero steady-state heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn run_mm_queue_sim(
+    cfg: MmQueueConfig,
+    mut ws: DesSimWorkspace,
+) -> Result<MmQueueSummary, DesError> {
+    let lam = check_positive(cfg.arrival_rate)?
+    let mu = check_positive(cfg.service_rate)?
+    if cfg.servers == 0u32 || cfg.max_customers == 0u64 || cfg.batch_size == 0u64 || cfg.erlang_k == 0u64 {
+        return .Err(.InvalidParam)
+    }
+    if ws.fel.capacity < cfg.servers.to_u64() + 2u64 {
+        return .Err(.InvalidCapacity)
+    }
+
+    EventQueue.reset(mut ws.fel)
+    let _ = ResourcePool.reset(mut ws.pool, cfg.servers, cfg.discipline)?
+    TraceRing.reset(mut ws.trace)
+
+    let arr_rng = DesRng.fork_stream(cfg.seed, 1u64)
+    let svc_rng = DesRng.fork_stream(cfg.seed, 2u64)
+    let prio_rng = DesRng.fork_stream(cfg.seed, 3u64)
+    let wait_stats = BatchStats.create(cfg.warmup_customers, cfg.batch_size)?
+    let sojourn_stats = BatchStats.create(cfg.warmup_customers, cfg.batch_size)?
+
+    let arrivals_scheduled = 0u64
+    let completed = 0u64
+    let events_processed = 0u64
+    let all_wait_sum_ns = 0.0f64
+    let all_sojourn_sum_ns = 0.0f64
+    let svc_stage_rate = mu * cfg.erlang_k.to_f64()
+
+    // Schedule first customer arrival at t = inter_arrival_1.
+    let first_delay = DesRng.sample_exponential_ns(mut arr_rng, lam)?
+    let _ = EventQueue.schedule_after(
+        mut ws.fel,
+        first_delay,
+        DEFAULT_PRIORITY,
+        EVENT_KIND_ARRIVAL,
+        1u64,
+        ws.pool.resource_id,
+        0u64,
+    )?
+    arrivals_scheduled = 1u64
+
+    while true {
+        let maybe_ev = EventQueue.pop_next(mut ws.fel)
+        let ev = match maybe_ev {
+            .Some(v) => v,
+            .None => { break },
+        }
+        events_processed += 1u64
+        let now = ev.time_ns
+
+        if ev.kind == EVENT_KIND_ARRIVAL {
+            let prio = match cfg.discipline {
+                .Fifo => DEFAULT_PRIORITY,
+                .Priority => (DesRng.next_u64(mut prio_rng) & 0xFFu64).to_u16(),
+            }
+            let outcome = ResourcePool.seize(mut ws.pool, ev.entity_id, 1u32, prio, now)?
+            if outcome == .Acquired {
+                let svc_ns = if cfg.erlang_k == 1u64 {
+                    DesRng.sample_exponential_ns(mut svc_rng, mu)?
+                } else {
+                    DesRng.sample_erlang_ns(mut svc_rng, cfg.erlang_k, svc_stage_rate)?
+                }
+                let _ = EventQueue.schedule_after(
+                    mut ws.fel,
+                    svc_ns,
+                    DEFAULT_PRIORITY,
+                    EVENT_KIND_DEPARTURE,
+                    ev.entity_id,
+                    ws.pool.resource_id,
+                    now,
+                )?
+                let _ = BatchStats.observe(mut wait_stats, 0.0f64)?
+            }
+            if cfg.record_trace {
+                let rec = TraceRecord.create(
+                    now,
+                    EVENT_KIND_ARRIVAL,
+                    prio,
+                    ev.entity_id,
+                    ws.pool.resource_id,
+                    ws.pool.in_use,
+                    ws.pool.wait_len.to_u32(),
+                    0.0f64,
+                )
+                TraceRing.push(mut ws.trace, rec)
+            }
+            if arrivals_scheduled < cfg.max_customers {
+                arrivals_scheduled += 1u64
+                let next_delay = DesRng.sample_exponential_ns(mut arr_rng, lam)?
+                let _ = EventQueue.schedule_after(
+                    mut ws.fel,
+                    next_delay,
+                    DEFAULT_PRIORITY,
+                    EVENT_KIND_ARRIVAL,
+                    arrivals_scheduled,
+                    ws.pool.resource_id,
+                    0u64,
+                )?
+            }
+        } else if ev.kind == EVENT_KIND_DEPARTURE {
+            let arrival_ns = ev.payload
+            let sojourn_ns = if now >= arrival_ns { now - arrival_ns } else { 0u64 }
+            let sojourn_sec = sojourn_ns.to_f64() * 1.0e-9f64
+            all_sojourn_sum_ns += sojourn_ns.to_f64()
+            let _ = BatchStats.observe(mut sojourn_stats, sojourn_sec)?
+            completed += 1u64
+
+            let next_waiter = ResourcePool.release_and_dispatch(mut ws.pool, 1u32, now)?
+            match next_waiter {
+                .Some(w) => {
+                    let wait_ns = if now >= w.enqueue_time_ns { now - w.enqueue_time_ns } else { 0u64 }
+                    all_wait_sum_ns += wait_ns.to_f64()
+                    let _ = BatchStats.observe(mut wait_stats, wait_ns.to_f64() * 1.0e-9f64)?
+                    let svc_ns = if cfg.erlang_k == 1u64 {
+                        DesRng.sample_exponential_ns(mut svc_rng, mu)?
+                    } else {
+                        DesRng.sample_erlang_ns(mut svc_rng, cfg.erlang_k, svc_stage_rate)?
+                    }
+                    let _ = EventQueue.schedule_after(
+                        mut ws.fel,
+                        svc_ns,
+                        DEFAULT_PRIORITY,
+                        EVENT_KIND_DEPARTURE,
+                        w.entity_id,
+                        ws.pool.resource_id,
+                        w.enqueue_time_ns,
+                    )?
+                },
+                .None => {},
+            }
+            if cfg.record_trace {
+                let rec = TraceRecord.create(
+                    now,
+                    EVENT_KIND_DEPARTURE,
+                    ev.priority,
+                    ev.entity_id,
+                    ws.pool.resource_id,
+                    ws.pool.in_use,
+                    ws.pool.wait_len.to_u32(),
+                    sojourn_sec,
+                )
+                TraceRing.push(mut ws.trace, rec)
+            }
+        }
+    }
+
+    let horizon_ns = ws.fel.now_ns
+    let _ = ResourcePool.advance_clock(mut ws.pool, horizon_ns)?
+    let horizon_sec = horizon_ns.to_f64() * 1.0e-9f64
+    let eff_lambda = if horizon_sec > 0.0f64 { completed.to_f64() / horizon_sec } else { 0.0f64 }
+    let all_wait_sec = if completed > 0u64 {
+        (all_wait_sum_ns / completed.to_f64()) * 1.0e-9f64
+    } else {
+        0.0f64
+    }
+    let all_sojourn_sec = if completed > 0u64 {
+        (all_sojourn_sum_ns / completed.to_f64()) * 1.0e-9f64
+    } else {
+        0.0f64
+    }
+    let mean_lq = ResourcePool.mean_queue_len(ws.pool)
+    let mean_l = ResourcePool.mean_system_len(ws.pool)
+    let ll_sys = std.f64.abs(mean_l - eff_lambda * all_sojourn_sec)
+    let ll_q = std.f64.abs(mean_lq - eff_lambda * all_wait_sec)
+    let sh = des_state_hash(ws.fel, ws.pool, ws.trace)
+
+    .Ok(MmQueueSummary {
+        completed: completed,
+        horizon_ns: horizon_ns,
+        utilization: ResourcePool.utilization(ws.pool),
+        mean_queue_len: mean_lq,
+        mean_system_len: mean_l,
+        mean_wait_sec: BatchStats.mean(wait_stats),
+        wait_ci95_half_width: BatchStats.ci95_half_width(wait_stats),
+        mean_sojourn_sec: BatchStats.mean(sojourn_stats),
+        sojourn_ci95_half_width: BatchStats.ci95_half_width(sojourn_stats),
+        all_wait_sec: all_wait_sec,
+        all_sojourn_sec: all_sojourn_sec,
+        effective_arrival_rate: eff_lambda,
+        little_law_system_residual: ll_sys,
+        little_law_queue_residual: ll_q,
+        peak_queue_len: ws.pool.peak_wait_len,
+        events_processed: events_processed,
+        batch_count: BatchStats.batch_count(sojourn_stats),
+        state_hash: sh,
+    })
+}
+
+// ===========================================================================
+// 7. Deterministic State Hash, Footprint Accounting, & Canonical JSON Export
+// ===========================================================================
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u64(h: u64, x: u64) -> u64 {
+    let acc = h
+    acc ^= x & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 8u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 16u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 24u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 32u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 40u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 48u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 56u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn canonical_f64_bits(v: f64) -> u64 {
+    if !std.f64.is_finite(v) {
+        0x7FF8000000000000u64
+    } else if v == 0.0f64 {
+        0u64
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Computes a deterministic 64-bit FNV-1a state hash across `fel`, `pool`, and `trace`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn des_state_hash(fel: EventQueue, pool: ResourcePool, trace: TraceRing) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, fel.now_ns)
+    h = fnv_mix_u64(h, fel.heap_len)
+    h = fnv_mix_u64(h, fel.total_scheduled)
+    h = fnv_mix_u64(h, fel.total_popped)
+    h = fnv_mix_u64(h, fel.total_cancelled)
+    h = fnv_mix_u64(h, fel.total_rescheduled)
+    for pos in 0u64..fel.heap_len {
+        let s = fel.heap_slots[pos].to_u64()
+        h = fnv_mix_u64(h, fel.slot_time_ns[s])
+        h = fnv_mix_u64(h, fel.slot_priority[s].to_u64())
+        h = fnv_mix_u64(h, fel.slot_seq[s])
+        h = fnv_mix_u64(h, fel.slot_entity_id[s])
+    }
+    h = fnv_mix_u64(h, pool.capacity.to_u64())
+    h = fnv_mix_u64(h, pool.in_use.to_u64())
+    h = fnv_mix_u64(h, pool.wait_len)
+    h = fnv_mix_u64(h, pool.total_seizes)
+    h = fnv_mix_u64(h, pool.total_granted)
+    h = fnv_mix_u64(h, pool.total_releases)
+    h = fnv_mix_u64(h, canonical_f64_bits(pool.busy_time_integral_ns))
+    h = fnv_mix_u64(h, canonical_f64_bits(pool.queue_time_integral_ns))
+    h = fnv_mix_u64(h, canonical_f64_bits(pool.total_wait_ns))
+    h = fnv_mix_u64(h, trace.len)
+    h = fnv_mix_u64(h, trace.total_written)
+    for i in 0u64..trace.len {
+        match TraceRing.get(trace, i) {
+            .Some(rec) => {
+                h = fnv_mix_u64(h, rec.time_ns)
+                h = fnv_mix_u64(h, rec.entity_id)
+                h = fnv_mix_u64(h, rec.metric_bits)
+            },
+            .None => {},
+        }
+    }
+    h
+}
+
+/// Computes the exact preallocated memory footprint in bytes across `ws`.
+@budget(max_heap_allocs: 0)
+pub fn des_footprint_bytes(ws: DesSimWorkspace) -> u64 {
+    let fel_cap = ws.fel.capacity
+    // Per FEL slot: 5 * u64 (40B) + 2 * u16 (4B) + 4 * u32 (16B) + 1 * u8 (1B) = 61B + header
+    let fel_bytes = 256u64 + fel_cap * 61u64
+    // Per waiter slot: 3 * u64 (24B) + 1 * u32 (4B) + 1 * u16 (2B) = 30B + header
+    let pool_bytes = 256u64 + ws.pool.max_waiters * 30u64
+    // Per trace record: 3 * u64 (24B) + 3 * u32 (12B) + 2 * u16 (4B) = 40B + header
+    let trace_bytes = 64u64 + ws.trace.capacity * 40u64
+    fel_bytes + pool_bytes + trace_bytes
+}
+
+priv fn push_fixed6_f64(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_str("0.000000")
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax < 5.0e-7f64 {
+        out.push_str("0.000000")
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    let capped = std.f64.min(ax, 1.0e12f64)
+    let scaled = std.f64.round(capped * 1000000.0f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    out.push_byte(B_DOT)
+    let div = 100000u64
+    for _i in 0u64..6u64 {
+        let digit = (frac / div) % 10u64
+        out.push_byte(B_ZERO + digit.to_u8())
+        div = div / 10u64
+    }
+}
+
+/// Serializes deterministic DES kernel summary, footprint, and trace metadata into canonical JSON.
+pub fn des_snapshot_json(summary: MmQueueSummary, ws: DesSimWorkspace) -> str {
+    let fp = des_footprint_bytes(ws)
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    out.push_str("{\"engine\":\"bm_des_sim\",\"version\":\"0.1.0\",\"completed\":")
+    out.push_u64(summary.completed)
+    out.push_str(",\"horizon_ns\":")
+    out.push_u64(summary.horizon_ns)
+    out.push_str(",\"events_processed\":")
+    out.push_u64(summary.events_processed)
+    out.push_str(",\"utilization\":")
+    push_fixed6_f64(mut out, summary.utilization)
+    out.push_str(",\"mean_queue_len\":")
+    push_fixed6_f64(mut out, summary.mean_queue_len)
+    out.push_str(",\"mean_system_len\":")
+    push_fixed6_f64(mut out, summary.mean_system_len)
+    out.push_str(",\"mean_wait_sec\":")
+    push_fixed6_f64(mut out, summary.mean_wait_sec)
+    out.push_str(",\"wait_ci95_hw\":")
+    push_fixed6_f64(mut out, summary.wait_ci95_half_width)
+    out.push_str(",\"mean_sojourn_sec\":")
+    push_fixed6_f64(mut out, summary.mean_sojourn_sec)
+    out.push_str(",\"sojourn_ci95_hw\":")
+    push_fixed6_f64(mut out, summary.sojourn_ci95_half_width)
+    out.push_str(",\"little_law_sys_res\":")
+    push_fixed6_f64(mut out, summary.little_law_system_residual)
+    out.push_str(",\"little_law_q_res\":")
+    push_fixed6_f64(mut out, summary.little_law_queue_residual)
+    out.push_str(",\"peak_queue_len\":")
+    out.push_u64(summary.peak_queue_len)
+    out.push_str(",\"trace_retained\":")
+    out.push_u64(ws.trace.len)
+    out.push_str(",\"trace_dropped\":")
+    out.push_u64(ws.trace.dropped)
+    out.push_str(",\"footprint_bytes\":")
+    out.push_u64(fp)
+    out.push_str(",\"state_hash\":")
+    out.push_u64(summary.state_hash)
+    out.push_str("}")
+    out.into_str_lossy()
+}

@@ -1,0 +1,2216 @@
+// SPDX-License-Identifier: MIT
+namespace bm_petri_net
+
+/// Maximum number of places supported in a fixed-capacity `PetriNet`.
+pub const MAX_PLACES: u64 = 16u64
+/// Maximum number of transitions supported in a fixed-capacity `PetriNet`.
+pub const MAX_TRANSITIONS: u64 = 16u64
+/// Maximum number of reachable markings stored in a fixed-capacity `ReachGraph`.
+pub const MAX_MARKINGS: u64 = 64u64
+/// Maximum number of directed transition edges stored in a `ReachGraph`.
+pub const MAX_REACH_EDGES: u64 = 512u64
+/// Default maximum uniformization iterations for CTMC steady-state power iteration.
+pub const DEFAULT_CTMC_MAX_ITERS: u64 = 25000u64
+/// Default L1 / residual convergence tolerance for CTMC steady-state solver.
+pub const DEFAULT_CTMC_TOL: f64 = 1.0e-11f64
+
+priv const Q_MATRIX_LEN: u64 = 4096u64
+priv const RG_TOKENS_LEN: u64 = 1024u64
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const UNIT_SCALE_F64: f64 = 1.1102230246251565e-16f64
+priv const PIVOT_EPS: f64 = 1.0e-13f64
+priv const UNIFORMIZATION_SLACK: f64 = 1.05f64
+priv const U32_MAX_U64: u64 = 4294967295u64
+
+/// Fail-closed validation, structural, and numerical errors returned by `bm_petri_net`.
+@derive(Copy, Eq, Show)
+pub enum PetriError {
+    InvalidPlaceCount,
+    InvalidTransitionCount,
+    PlaceOutOfBounds,
+    TransitionOutOfBounds,
+    InvalidWeight,
+    InvalidRate,
+    NonFinite,
+    TransitionNotEnabled,
+    MarkingOverflow,
+    StateSpaceOverflow,
+    EdgeCapacityExceeded,
+    InvalidVectorLength,
+    EmptySequence,
+    NoTangibleStates,
+    VanishingCycleDetected,
+    NotConverged,
+    WorkspaceTooSmall,
+    InvalidStepCount,
+    BufferTooSmall,
+    InvalidParam,
+}
+
+/// Returns a canonical lowercase snake_case label for `err`.
+@budget(max_heap_allocs: 0)
+pub fn PetriError.label(err: PetriError) -> str {
+    match err {
+        .InvalidPlaceCount => "invalid_place_count",
+        .InvalidTransitionCount => "invalid_transition_count",
+        .PlaceOutOfBounds => "place_out_of_bounds",
+        .TransitionOutOfBounds => "transition_out_of_bounds",
+        .InvalidWeight => "invalid_weight",
+        .InvalidRate => "invalid_rate",
+        .NonFinite => "non_finite",
+        .TransitionNotEnabled => "transition_not_enabled",
+        .MarkingOverflow => "marking_overflow",
+        .StateSpaceOverflow => "state_space_overflow",
+        .EdgeCapacityExceeded => "edge_capacity_exceeded",
+        .InvalidVectorLength => "invalid_vector_length",
+        .EmptySequence => "empty_sequence",
+        .NoTangibleStates => "no_tangible_states",
+        .VanishingCycleDetected => "vanishing_cycle_detected",
+        .NotConverged => "not_converged",
+        .WorkspaceTooSmall => "workspace_too_small",
+        .InvalidStepCount => "invalid_step_count",
+        .BufferTooSmall => "buffer_too_small",
+        .InvalidParam => "invalid_param",
+    }
+}
+
+/// GSPN transition firing semantics: exponentially timed or zero-time prioritized immediate.
+@derive(Copy)
+pub enum TransitionKind {
+    Timed(f64),
+    Immediate(u32, f64),
+}
+
+/// Returns `true` if `kind` is an immediate (zero-time) transition.
+@budget(max_heap_allocs: 0)
+pub fn TransitionKind.is_immediate(kind: TransitionKind) -> bool {
+    match kind {
+        .Timed(_) => false,
+        .Immediate(_, _) => true,
+    }
+}
+
+/// Returns `true` if `kind` is a timed transition.
+@budget(max_heap_allocs: 0)
+pub fn TransitionKind.is_timed(kind: TransitionKind) -> bool {
+    match kind {
+        .Timed(_) => true,
+        .Immediate(_, _) => false,
+    }
+}
+
+/// Returns the exponential firing rate of a timed transition, or `0.0` for immediate transitions.
+@budget(max_heap_allocs: 0)
+pub fn TransitionKind.rate(kind: TransitionKind) -> f64 {
+    match kind {
+        .Timed(r) => r,
+        .Immediate(_, _) => 0.0f64,
+    }
+}
+
+/// Returns the priority level of an immediate transition, or `0` for timed transitions.
+@budget(max_heap_allocs: 0)
+pub fn TransitionKind.priority(kind: TransitionKind) -> u32 {
+    match kind {
+        .Timed(_) => 0u32,
+        .Immediate(prio, _) => prio,
+    }
+}
+
+/// Returns the conflict-resolution weight of an immediate transition, or `0.0` for timed transitions.
+@budget(max_heap_allocs: 0)
+pub fn TransitionKind.weight(kind: TransitionKind) -> f64 {
+    match kind {
+        .Timed(_) => 0.0f64,
+        .Immediate(_, w) => w,
+    }
+}
+
+// ===========================================================================
+// 1. Deterministic SplitMix64 PRNG & FNV-1a Helpers (Zero Heap Allocs)
+// ===========================================================================
+
+/// Deterministic SplitMix64 PRNG for Gillespie SSA trajectory sampling.
+@derive(Copy)
+pub struct SplitMix64 {
+    pub state: u64,
+}
+
+/// Constructs a `SplitMix64` generator initialized with `seed`.
+@budget(max_heap_allocs: 0)
+pub fn SplitMix64.from_seed(seed: u64) -> SplitMix64 {
+    SplitMix64 { state: seed }
+}
+
+/// Advances `rng` and returns the next deterministic `u64`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn SplitMix64.next_u64(mut rng: SplitMix64) -> u64 {
+    rng.state += 0x9E3779B97F4A7C15u64
+    let z = rng.state
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Advances `rng` and returns a uniform `f64` in `[0.0, 1.0)`.
+@budget(max_heap_allocs: 0)
+pub fn SplitMix64.next_unit_f64(mut rng: SplitMix64) -> f64 {
+    let raw = SplitMix64.next_u64(mut rng)
+    (raw >> 11u64).to_f64() * UNIT_SCALE_F64
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u64(h: u64, v: u64) -> u64 {
+    let x = h
+    let val = v
+    for _i in 0u64..8u64 {
+        x = (x ^ (val & 0xFFu64)) * FNV64_PRIME
+        val = val >> 8u64
+    }
+    x
+}
+
+@budget(max_heap_allocs: 0)
+priv fn abs_i64(v: i64) -> i64 {
+    if v < 0i64 { 0i64 - v } else { v }
+}
+
+// ===========================================================================
+// 2. Marking & PetriNet Representation (Fixed-Capacity, Zero Heap Allocs)
+// ===========================================================================
+
+/// Fixed-capacity token marking vector over up to `MAX_PLACES` places.
+@derive(Eq)
+pub struct Marking {
+    pub tokens: [u32; 16],
+    pub num_places: u64,
+}
+
+/// Returns an explicit value copy of `m` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn Marking.duplicate(m: Marking) -> Marking {
+    let out = Marking {
+        tokens: [0u32; 16],
+        num_places: m.num_places,
+    }
+    for p in 0u64..m.num_places {
+        out.tokens[p] = m.tokens[p]
+    }
+    out
+}
+
+/// Creates a zero-token `Marking` for `num_places` in `1..=MAX_PLACES`.
+@budget(max_heap_allocs: 0)
+pub fn Marking.zeros(num_places: u64) -> Result<Marking, PetriError> {
+    if num_places == 0u64 || num_places > MAX_PLACES {
+        return .Err(.InvalidPlaceCount)
+    }
+    .Ok(Marking {
+        tokens: [0u32; 16],
+        num_places: num_places,
+    })
+}
+
+/// Creates a `Marking` initialized from `tokens`.
+@budget(max_heap_allocs: 0)
+pub fn Marking.from_slice(tokens: [u32]) -> Result<Marking, PetriError> {
+    let n = tokens.len()
+    if n == 0u64 || n > MAX_PLACES {
+        return .Err(.InvalidPlaceCount)
+    }
+    let m = Marking {
+        tokens: [0u32; 16],
+        num_places: n,
+    }
+    for p in 0u64..n {
+        m.tokens[p] = tokens[p]
+    }
+    .Ok(m)
+}
+
+/// Reads the token count at `place`.
+@budget(max_heap_allocs: 0)
+pub fn Marking.get(m: Marking, place: u64) -> Result<u32, PetriError> {
+    if place >= m.num_places {
+        return .Err(.PlaceOutOfBounds)
+    }
+    .Ok(m.tokens[place])
+}
+
+/// Sets the token count at `place`.
+@budget(max_heap_allocs: 0)
+pub fn Marking.set(mut m: Marking, place: u64, count: u32) -> Result<(), PetriError> {
+    if place >= m.num_places {
+        return .Err(.PlaceOutOfBounds)
+    }
+    m.tokens[place] = count
+    .Ok(())
+}
+
+/// Returns the total token sum across all active places in `m`.
+@budget(max_heap_allocs: 0)
+pub fn Marking.total_tokens(m: Marking) -> u64 {
+    let sum = 0u64
+    for p in 0u64..m.num_places {
+        sum += m.tokens[p].to_u64()
+    }
+    sum
+}
+
+/// Returns `true` if markings `a` and `b` have identical place counts and token vectors.
+@budget(max_heap_allocs: 0)
+pub fn Marking.equals(a: Marking, b: Marking) -> bool {
+    if a.num_places != b.num_places {
+        return false
+    }
+    for p in 0u64..a.num_places {
+        if a.tokens[p] != b.tokens[p] {
+            return false
+        }
+    }
+    true
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash of `m`.
+@budget(max_heap_allocs: 0)
+pub fn Marking.hash64(m: Marking) -> u64 {
+    let h = fnv_mix_u64(FNV64_OFFSET, m.num_places)
+    for p in 0u64..m.num_places {
+        h = fnv_mix_u64(h, m.tokens[p].to_u64())
+    }
+    h
+}
+
+/// Fixed-capacity Place/Transition, Inhibitor, and Generalized Stochastic Petri Net (GSPN).
+/// Arc matrices are indexed row-major by transition: `index = trans * MAX_PLACES + place`.
+pub struct PetriNet {
+    pub num_places: u64,
+    pub num_transitions: u64,
+    pub pre: [u32; 256],
+    pub post: [u32; 256],
+    pub inhibitor: [u32; 256],
+    pub transitions: [TransitionKind; 16],
+    pub initial_marking: Marking,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arc_idx(trans: u64, place: u64) -> u64 {
+    trans * MAX_PLACES + place
+}
+
+/// Creates a zero-initialized `PetriNet` with `num_places` and `num_transitions`.
+/// All transitions default to `TransitionKind.Timed(1.0)`.
+@budget(max_heap_allocs: 0)
+pub fn PetriNet.create(num_places: u64, num_transitions: u64) -> Result<PetriNet, PetriError> {
+    if num_places == 0u64 || num_places > MAX_PLACES {
+        return .Err(.InvalidPlaceCount)
+    }
+    if num_transitions == 0u64 || num_transitions > MAX_TRANSITIONS {
+        return .Err(.InvalidTransitionCount)
+    }
+    .Ok(PetriNet {
+        num_places: num_places,
+        num_transitions: num_transitions,
+        pre: [0u32; 256],
+        post: [0u32; 256],
+        inhibitor: [0u32; 256],
+        transitions: [TransitionKind.Timed(1.0f64); 16],
+        initial_marking: Marking {
+            tokens: [0u32; 16],
+            num_places: num_places,
+        },
+    })
+}
+
+/// Sets the initial token count for `place`.
+@budget(max_heap_allocs: 0)
+pub fn PetriNet.set_initial_token(mut net: PetriNet, place: u64, count: u32) -> Result<(), PetriError> {
+    if place >= net.num_places {
+        return .Err(.PlaceOutOfBounds)
+    }
+    net.initial_marking.tokens[place] = count
+    .Ok(())
+}
+
+/// Replaces the net's initial marking with `m`.
+@budget(max_heap_allocs: 0)
+pub fn PetriNet.set_initial_marking(mut net: PetriNet, m: Marking) -> Result<(), PetriError> {
+    if m.num_places != net.num_places {
+        return .Err(.InvalidVectorLength)
+    }
+    net.initial_marking = Marking.duplicate(m)
+    .Ok(())
+}
+
+/// Sets the input arc weight `Pre[place, trans] = weight`.
+@budget(max_heap_allocs: 0)
+pub fn PetriNet.set_pre(mut net: PetriNet, place: u64, trans: u64, weight: u32) -> Result<(), PetriError> {
+    if place >= net.num_places {
+        return .Err(.PlaceOutOfBounds)
+    }
+    if trans >= net.num_transitions {
+        return .Err(.TransitionOutOfBounds)
+    }
+    net.pre[arc_idx(trans, place)] = weight
+    .Ok(())
+}
+
+/// Adds `delta` to `Pre[place, trans]` with overflow checking.
+@budget(max_heap_allocs: 0)
+pub fn PetriNet.add_pre(mut net: PetriNet, place: u64, trans: u64, delta: u32) -> Result<(), PetriError> {
+    if place >= net.num_places {
+        return .Err(.PlaceOutOfBounds)
+    }
+    if trans >= net.num_transitions {
+        return .Err(.TransitionOutOfBounds)
+    }
+    let idx = arc_idx(trans, place)
+    let sum = net.pre[idx].to_u64() + delta.to_u64()
+    if sum > U32_MAX_U64 {
+        return .Err(.MarkingOverflow)
+    }
+    net.pre[idx] = sum.to_u32()
+    .Ok(())
+}
+
+/// Sets the output arc weight `Post[place, trans] = weight`.
+@budget(max_heap_allocs: 0)
+pub fn PetriNet.set_post(mut net: PetriNet, place: u64, trans: u64, weight: u32) -> Result<(), PetriError> {
+    if place >= net.num_places {
+        return .Err(.PlaceOutOfBounds)
+    }
+    if trans >= net.num_transitions {
+        return .Err(.TransitionOutOfBounds)
+    }
+    net.post[arc_idx(trans, place)] = weight
+    .Ok(())
+}
+
+/// Adds `delta` to `Post[place, trans]` with overflow checking.
+@budget(max_heap_allocs: 0)
+pub fn PetriNet.add_post(mut net: PetriNet, place: u64, trans: u64, delta: u32) -> Result<(), PetriError> {
+    if place >= net.num_places {
+        return .Err(.PlaceOutOfBounds)
+    }
+    if trans >= net.num_transitions {
+        return .Err(.TransitionOutOfBounds)
+    }
+    let idx = arc_idx(trans, place)
+    let sum = net.post[idx].to_u64() + delta.to_u64()
+    if sum > U32_MAX_U64 {
+        return .Err(.MarkingOverflow)
+    }
+    net.post[idx] = sum.to_u32()
+    .Ok(())
+}
+
+/// Sets an inhibitor arc threshold (`0` disables inhibition; `k > 0` inhibits `trans` whenever `M[place] >= k`).
+@budget(max_heap_allocs: 0)
+pub fn PetriNet.set_inhibitor(mut net: PetriNet, place: u64, trans: u64, threshold: u32) -> Result<(), PetriError> {
+    if place >= net.num_places {
+        return .Err(.PlaceOutOfBounds)
+    }
+    if trans >= net.num_transitions {
+        return .Err(.TransitionOutOfBounds)
+    }
+    net.inhibitor[arc_idx(trans, place)] = threshold
+    .Ok(())
+}
+
+/// Configures the `TransitionKind` (`Timed(rate)` or `Immediate(priority, weight)`) of `trans`.
+@budget(max_heap_allocs: 0)
+pub fn PetriNet.set_transition_kind(
+    mut net: PetriNet,
+    trans: u64,
+    kind: TransitionKind,
+) -> Result<(), PetriError> {
+    if trans >= net.num_transitions {
+        return .Err(.TransitionOutOfBounds)
+    }
+    match kind {
+        .Timed(rate) => {
+            if !std.f64.is_finite(rate) {
+                return .Err(.NonFinite)
+            }
+            if rate < 0.0f64 {
+                return .Err(.InvalidRate)
+            }
+        },
+        .Immediate(_, weight) => {
+            if !std.f64.is_finite(weight) {
+                return .Err(.NonFinite)
+            }
+            if weight <= 0.0f64 {
+                return .Err(.InvalidWeight)
+            }
+        },
+    }
+    net.transitions[trans] = kind
+    .Ok(())
+}
+
+/// Returns `Pre[place, trans]` (or `0` if out of bounds).
+@budget(max_heap_allocs: 0)
+pub fn PetriNet.pre_weight(net: PetriNet, place: u64, trans: u64) -> u32 {
+    if place >= net.num_places || trans >= net.num_transitions {
+        return 0u32
+    }
+    net.pre[arc_idx(trans, place)]
+}
+
+/// Returns `Post[place, trans]` (or `0` if out of bounds).
+@budget(max_heap_allocs: 0)
+pub fn PetriNet.post_weight(net: PetriNet, place: u64, trans: u64) -> u32 {
+    if place >= net.num_places || trans >= net.num_transitions {
+        return 0u32
+    }
+    net.post[arc_idx(trans, place)]
+}
+
+/// Returns `Inhibitor[place, trans]` (or `0` if absent or out of bounds).
+@budget(max_heap_allocs: 0)
+pub fn PetriNet.inhibitor_weight(net: PetriNet, place: u64, trans: u64) -> u32 {
+    if place >= net.num_places || trans >= net.num_transitions {
+        return 0u32
+    }
+    net.inhibitor[arc_idx(trans, place)]
+}
+
+/// Returns the incidence matrix entry `C[place, trans] = Post[place, trans] - Pre[place, trans]`.
+@budget(max_heap_allocs: 0)
+pub fn PetriNet.incidence(net: PetriNet, place: u64, trans: u64) -> i64 {
+    if place >= net.num_places || trans >= net.num_transitions {
+        return 0i64
+    }
+    let idx = arc_idx(trans, place)
+    net.post[idx].to_i64() - net.pre[idx].to_i64()
+}
+
+/// Writes the `num_places x num_transitions` incidence matrix `C = Post - Pre` row-major by place
+/// (`out[p * num_transitions + t] = C[p, t]`) into `out` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn PetriNet.incidence_matrix_into(net: PetriNet, mut out: Vec<i64>) -> Result<(), PetriError> {
+    let needed = net.num_places * net.num_transitions
+    if out.len() < needed {
+        return .Err(.BufferTooSmall)
+    }
+    for p in 0u64..net.num_places {
+        for t in 0u64..net.num_transitions {
+            out[p * net.num_transitions + t] = PetriNet.incidence(net, p, t)
+        }
+    }
+    .Ok(())
+}
+
+// ===========================================================================
+// 3. Enabling, Priority Preemption, Conflict Resolution & Firing Semantics
+// ===========================================================================
+
+/// Returns `true` if `trans` satisfies all input (`Pre`) and inhibitor arcs at `m`,
+/// ignoring GSPN immediate-transition priority preemption.
+@budget(max_heap_allocs: 0)
+pub fn is_structurally_enabled(net: PetriNet, m: Marking, trans: u64) -> bool {
+    if trans >= net.num_transitions || m.num_places != net.num_places {
+        return false
+    }
+    let base = trans * MAX_PLACES
+    for p in 0u64..net.num_places {
+        let tok = m.tokens[p]
+        if tok < net.pre[base + p] {
+            return false
+        }
+        let inh = net.inhibitor[base + p]
+        if inh > 0u32 && tok >= inh {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns the bitmask of all structurally enabled transitions (ignoring priority preemption).
+@budget(max_heap_allocs: 0)
+pub fn structurally_enabled_mask(net: PetriNet, m: Marking) -> u32 {
+    if m.num_places != net.num_places {
+        return 0u32
+    }
+    let mask = 0u32
+    for t in 0u64..net.num_transitions {
+        if is_structurally_enabled(net, m, t) {
+            mask = mask | (1u32 << t.to_u32())
+        }
+    }
+    mask
+}
+
+/// Returns `true` if `m` is a vanishing marking (at least one immediate transition is enabled).
+@budget(max_heap_allocs: 0)
+pub fn is_vanishing_marking(net: PetriNet, m: Marking) -> bool {
+    if m.num_places != net.num_places {
+        return false
+    }
+    for t in 0u64..net.num_transitions {
+        if TransitionKind.is_immediate(net.transitions[t]) && is_structurally_enabled(net, m, t) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if `m` is a tangible marking (no immediate transitions are enabled).
+@budget(max_heap_allocs: 0)
+pub fn is_tangible_marking(net: PetriNet, m: Marking) -> bool {
+    !is_vanishing_marking(net, m)
+}
+
+/// Returns the bitmask of transitions enabled at `m` under GSPN priority rules:
+/// if any immediate transition is structurally enabled, timed transitions are preempted
+/// and only immediate transitions attaining the maximum enabled priority are included.
+@budget(max_heap_allocs: 0)
+pub fn enabled_mask(net: PetriNet, m: Marking) -> u32 {
+    if m.num_places != net.num_places {
+        return 0u32
+    }
+    let has_imm = false
+    let max_prio = 0u32
+    for t in 0u64..net.num_transitions {
+        if is_structurally_enabled(net, m, t) {
+            match net.transitions[t] {
+                .Immediate(prio, _) => {
+                    if !has_imm || prio > max_prio {
+                        max_prio = prio
+                    }
+                    has_imm = true
+                },
+                .Timed(_) => {},
+            }
+        }
+    }
+    let mask = 0u32
+    if has_imm {
+        for t in 0u64..net.num_transitions {
+            if is_structurally_enabled(net, m, t) {
+                match net.transitions[t] {
+                    .Immediate(prio, _) => {
+                        if prio == max_prio {
+                            mask = mask | (1u32 << t.to_u32())
+                        }
+                    },
+                    .Timed(_) => {},
+                }
+            }
+        }
+    } else {
+        for t in 0u64..net.num_transitions {
+            if is_structurally_enabled(net, m, t) {
+                mask = mask | (1u32 << t.to_u32())
+            }
+        }
+    }
+    mask
+}
+
+/// Returns `true` if `trans` is enabled at `m` under GSPN priority rules.
+@budget(max_heap_allocs: 0)
+pub fn is_enabled(net: PetriNet, m: Marking, trans: u64) -> bool {
+    if trans >= net.num_transitions {
+        return false
+    }
+    let mask = enabled_mask(net, m)
+    (mask & (1u32 << trans.to_u32())) != 0u32
+}
+
+/// Returns the number of transitions enabled at `m`.
+@budget(max_heap_allocs: 0)
+pub fn enabled_count(net: PetriNet, m: Marking) -> u64 {
+    let v = enabled_mask(net, m)
+    let c = 0u64
+    while v != 0u32 {
+        v = v & (v - 1u32)
+        c += 1u64
+    }
+    c
+}
+
+/// Returns `true` if no transition is enabled at `m`.
+@budget(max_heap_allocs: 0)
+pub fn is_deadlock(net: PetriNet, m: Marking) -> bool {
+    enabled_mask(net, m) == 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn apply_firing_unchecked(net: PetriNet, m: Marking, trans: u64) -> Result<Marking, PetriError> {
+    let next = Marking.duplicate(m)
+    let base = trans * MAX_PLACES
+    for p in 0u64..net.num_places {
+        let cur = m.tokens[p].to_u64()
+        let pre_w = net.pre[base + p].to_u64()
+        let post_w = net.post[base + p].to_u64()
+        let updated = (cur - pre_w) + post_w
+        if updated > U32_MAX_U64 {
+            return .Err(.MarkingOverflow)
+        }
+        next.tokens[p] = updated.to_u32()
+    }
+    .Ok(next)
+}
+
+/// Fires `trans` from marking `m` (enforcing GSPN priority rules) and returns the successor marking.
+@budget(max_heap_allocs: 0)
+pub fn fire(net: PetriNet, m: Marking, trans: u64) -> Result<Marking, PetriError> {
+    if trans >= net.num_transitions {
+        return .Err(.TransitionOutOfBounds)
+    }
+    if m.num_places != net.num_places {
+        return .Err(.InvalidVectorLength)
+    }
+    if !is_enabled(net, m, trans) {
+        return .Err(.TransitionNotEnabled)
+    }
+    apply_firing_unchecked(net, m, trans)
+}
+
+/// Fires a deterministic sequence `seq` of transitions starting from `start`, failing closed
+/// on any disabled or out-of-bounds transition.
+@budget(max_heap_allocs: 0)
+pub fn fire_sequence(net: PetriNet, start: Marking, seq: [u64]) -> Result<Marking, PetriError> {
+    if seq.len() == 0u64 {
+        return .Err(.EmptySequence)
+    }
+    let cur = Marking.duplicate(start)
+    for i in 0u64..seq.len() {
+        cur = fire(net, cur, seq[i])?
+    }
+    .Ok(cur)
+}
+
+/// Returns the exact probabilistic branching weight `w_t / sum(w_k)` for immediate transition `trans`
+/// at vanishing marking `m`, or `0.0` if `m` is tangible or `trans` is not enabled at max priority.
+@budget(max_heap_allocs: 0)
+pub fn immediate_branch_prob(net: PetriNet, m: Marking, trans: u64) -> f64 {
+    if trans >= net.num_transitions || !is_vanishing_marking(net, m) {
+        return 0.0f64
+    }
+    let mask = enabled_mask(net, m)
+    if (mask & (1u32 << trans.to_u32())) == 0u32 {
+        return 0.0f64
+    }
+    let total_w = 0.0f64
+    for t in 0u64..net.num_transitions {
+        if (mask & (1u32 << t.to_u32())) != 0u32 {
+            total_w += TransitionKind.weight(net.transitions[t])
+        }
+    }
+    if total_w <= 0.0f64 {
+        return 0.0f64
+    }
+    TransitionKind.weight(net.transitions[trans]) / total_w
+}
+
+/// Resolves conflict among enabled transitions at `m` using uniform draw `u_unit in [0.0, 1.0)`.
+/// For vanishing markings, weights govern selection; for tangible markings, firing rates govern
+/// selection (falling back to uniform if all enabled timed rates are `0.0`).
+@budget(max_heap_allocs: 0)
+pub fn resolve_conflict(net: PetriNet, m: Marking, u_unit: f64) -> Result<u64, PetriError> {
+    if !std.f64.is_finite(u_unit) || u_unit < 0.0f64 || u_unit >= 1.0f64 {
+        return .Err(.InvalidParam)
+    }
+    let mask = enabled_mask(net, m)
+    if mask == 0u32 {
+        return .Err(.TransitionNotEnabled)
+    }
+    let vanishing = is_vanishing_marking(net, m)
+    let total = 0.0f64
+    let count = 0u64
+    let last_t = 0u64
+    for t in 0u64..net.num_transitions {
+        if (mask & (1u32 << t.to_u32())) != 0u32 {
+            let w = if vanishing {
+                TransitionKind.weight(net.transitions[t])
+            } else {
+                TransitionKind.rate(net.transitions[t])
+            }
+            total += w
+            count += 1u64
+            last_t = t
+        }
+    }
+    if total <= 0.0f64 {
+        let target_idx = std.f64.floor(u_unit * count.to_f64()).to_u64()
+        let seen = 0u64
+        for t in 0u64..net.num_transitions {
+            if (mask & (1u32 << t.to_u32())) != 0u32 {
+                if seen == target_idx {
+                    return .Ok(t)
+                }
+                seen += 1u64
+            }
+        }
+        return .Ok(last_t)
+    }
+    let threshold = u_unit * total
+    let accum = 0.0f64
+    for t in 0u64..net.num_transitions {
+        if (mask & (1u32 << t.to_u32())) != 0u32 {
+            let w = if vanishing {
+                TransitionKind.weight(net.transitions[t])
+            } else {
+                TransitionKind.rate(net.transitions[t])
+            }
+            accum += w
+            if accum > threshold {
+                return .Ok(t)
+            }
+        }
+    }
+    .Ok(last_t)
+}
+
+/// Deterministically selects one enabled transition at `m` by highest priority,
+/// then highest weight/rate, then lowest transition index tie-breaker.
+@budget(max_heap_allocs: 0)
+pub fn resolve_conflict_deterministic(net: PetriNet, m: Marking) -> Result<u64, PetriError> {
+    let mask = enabled_mask(net, m)
+    if mask == 0u32 {
+        return .Err(.TransitionNotEnabled)
+    }
+    let vanishing = is_vanishing_marking(net, m)
+    let best_t = 0u64
+    let best_score = -1.0f64
+    let has_best = false
+    for t in 0u64..net.num_transitions {
+        if (mask & (1u32 << t.to_u32())) != 0u32 {
+            let score = if vanishing {
+                TransitionKind.weight(net.transitions[t])
+            } else {
+                TransitionKind.rate(net.transitions[t])
+            }
+            if !has_best || score > best_score {
+                best_t = t
+                best_score = score
+                has_best = true
+            }
+        }
+    }
+    .Ok(best_t)
+}
+
+// ===========================================================================
+// 4. Structural Invariants (P-Invariants & T-Invariants, Zero Heap Allocs)
+// ===========================================================================
+
+/// Detailed verification report for a P-invariant candidate vector `y` (`y^T C == 0`).
+@derive(Copy, Eq)
+pub struct PInvariantReport {
+    pub is_valid: bool,
+    pub is_semipositive: bool,
+    pub is_nontrivial: bool,
+    pub initial_dot: i64,
+    pub max_residual: i64,
+}
+
+/// Detailed verification report for a T-invariant candidate vector `x` (`C x == 0`).
+@derive(Copy, Eq)
+pub struct TInvariantReport {
+    pub is_valid: bool,
+    pub is_semipositive: bool,
+    pub is_nontrivial: bool,
+    pub max_residual: i64,
+}
+
+/// Computes the weighted token dot product `y^T M`.
+@budget(max_heap_allocs: 0)
+pub fn p_invariant_dot(y: [i64], m: Marking) -> Result<i64, PetriError> {
+    if y.len() != m.num_places {
+        return .Err(.InvalidVectorLength)
+    }
+    let dot = 0i64
+    for p in 0u64..m.num_places {
+        dot += y[p] * m.tokens[p].to_i64()
+    }
+    .Ok(dot)
+}
+
+/// Verifies whether `y` is a non-trivial P-invariant (`y^T C == 0`) of `net`.
+@budget(max_heap_allocs: 0)
+pub fn check_p_invariant(net: PetriNet, y: [i64]) -> Result<PInvariantReport, PetriError> {
+    if y.len() != net.num_places {
+        return .Err(.InvalidVectorLength)
+    }
+    let nontrivial = false
+    let all_nonneg = true
+    for p in 0u64..net.num_places {
+        if y[p] != 0i64 {
+            nontrivial = true
+        }
+        if y[p] < 0i64 {
+            all_nonneg = false
+        }
+    }
+    let max_res = 0i64
+    for t in 0u64..net.num_transitions {
+        let sum = 0i64
+        for p in 0u64..net.num_places {
+            sum += y[p] * PetriNet.incidence(net, p, t)
+        }
+        let a = abs_i64(sum)
+        if a > max_res {
+            max_res = a
+        }
+    }
+    let init_dot = p_invariant_dot(y, net.initial_marking)?
+    .Ok(PInvariantReport {
+        is_valid: nontrivial && max_res == 0i64,
+        is_semipositive: nontrivial && all_nonneg,
+        is_nontrivial: nontrivial,
+        initial_dot: init_dot,
+        max_residual: max_res,
+    })
+}
+
+/// Verifies that `y` is a valid P-invariant of `net` and conserves `y^T m0 == y^T m1`.
+@budget(max_heap_allocs: 0)
+pub fn verify_p_invariant_conservation(
+    net: PetriNet,
+    y: [i64],
+    m0: Marking,
+    m1: Marking,
+) -> Result<bool, PetriError> {
+    let rep = check_p_invariant(net, y)?
+    let d0 = p_invariant_dot(y, m0)?
+    let d1 = p_invariant_dot(y, m1)?
+    .Ok(rep.is_valid && d0 == d1)
+}
+
+/// Verifies whether `x` is a non-trivial T-invariant (`C x == 0`) of `net`.
+@budget(max_heap_allocs: 0)
+pub fn check_t_invariant(net: PetriNet, x: [i64]) -> Result<TInvariantReport, PetriError> {
+    if x.len() != net.num_transitions {
+        return .Err(.InvalidVectorLength)
+    }
+    let nontrivial = false
+    let all_nonneg = true
+    for t in 0u64..net.num_transitions {
+        if x[t] != 0i64 {
+            nontrivial = true
+        }
+        if x[t] < 0i64 {
+            all_nonneg = false
+        }
+    }
+    let max_res = 0i64
+    for p in 0u64..net.num_places {
+        let sum = 0i64
+        for t in 0u64..net.num_transitions {
+            sum += PetriNet.incidence(net, p, t) * x[t]
+        }
+        let a = abs_i64(sum)
+        if a > max_res {
+            max_res = a
+        }
+    }
+    .Ok(TInvariantReport {
+        is_valid: nontrivial && max_res == 0i64,
+        is_semipositive: nontrivial && all_nonneg,
+        is_nontrivial: nontrivial,
+        max_residual: max_res,
+    })
+}
+
+/// Verifies that `x` is a valid semipositive T-invariant, that firing sequence `seq`
+/// has Parikh count vector equal to `x`, and that firing `seq` from `start` returns to `start`.
+@budget(max_heap_allocs: 0)
+pub fn verify_t_invariant_cycle(
+    net: PetriNet,
+    start: Marking,
+    seq: [u64],
+    x: [i64],
+) -> Result<bool, PetriError> {
+    let rep = check_t_invariant(net, x)?
+    if !rep.is_valid || !rep.is_semipositive {
+        return .Ok(false)
+    }
+    let counts: [i64; 16] = [0i64; 16]
+    for i in 0u64..seq.len() {
+        let t = seq[i]
+        if t >= net.num_transitions {
+            return .Err(.TransitionOutOfBounds)
+        }
+        counts[t] += 1i64
+    }
+    for t in 0u64..net.num_transitions {
+        if counts[t] != x[t] {
+            return .Ok(false)
+        }
+    }
+    let end_m = fire_sequence(net, start, seq)?
+    .Ok(Marking.equals(start, end_m))
+}
+
+// ===========================================================================
+// 5. Bounded Reachability Graph BFS, Deadlock, k-Boundedness & Reversibility
+// ===========================================================================
+
+/// Pre-allocated bounded reachability graph (`MAX_MARKINGS = 64`, `MAX_REACH_EDGES = 512`).
+/// Allocate once via `ReachGraph.create()` and reuse across zero-alloc explorations.
+pub struct ReachGraph {
+    pub num_places: u64,
+    pub num_transitions: u64,
+    pub num_markings: u64,
+    pub num_edges: u64,
+    pub marking_tokens: Vec<u32>,
+    pub is_vanishing: Vec<u8>,
+    pub is_deadlock: Vec<u8>,
+    pub edge_from: Vec<u32>,
+    pub edge_to: Vec<u32>,
+    pub edge_trans: Vec<u32>,
+    pub max_tokens: [u32; 16],
+    pub bfs_queue: Vec<u32>,
+    pub visited: Vec<u8>,
+    pub rev_head: Vec<i32>,
+    pub rev_next: Vec<i32>,
+}
+
+/// Summary metrics produced by `explore_reachability_into`.
+@derive(Copy, Eq)
+pub struct ReachSummary {
+    pub num_markings: u64,
+    pub num_tangible: u64,
+    pub num_vanishing: u64,
+    pub num_edges: u64,
+    pub deadlock_count: u64,
+    pub first_deadlock_idx: i64,
+    pub max_bound: u32,
+    pub is_safe: bool,
+    pub is_reversible: bool,
+    pub transitions_fired_mask: u32,
+    pub all_transitions_live_l1: bool,
+}
+
+/// Allocates a reusable fixed-capacity `ReachGraph`.
+pub fn ReachGraph.create() -> ReachGraph {
+    ReachGraph {
+        num_places: 0u64,
+        num_transitions: 0u64,
+        num_markings: 0u64,
+        num_edges: 0u64,
+        marking_tokens: Vec.filled(RG_TOKENS_LEN, 0u32),
+        is_vanishing: Vec.filled(MAX_MARKINGS, 0u8),
+        is_deadlock: Vec.filled(MAX_MARKINGS, 0u8),
+        edge_from: Vec.filled(MAX_REACH_EDGES, 0u32),
+        edge_to: Vec.filled(MAX_REACH_EDGES, 0u32),
+        edge_trans: Vec.filled(MAX_REACH_EDGES, 0u32),
+        max_tokens: [0u32; 16],
+        bfs_queue: Vec.filled(MAX_MARKINGS, 0u32),
+        visited: Vec.filled(MAX_MARKINGS, 0u8),
+        rev_head: Vec.filled(MAX_MARKINGS, -1i32),
+        rev_next: Vec.filled(MAX_REACH_EDGES, -1i32),
+    }
+}
+
+/// Returns the `Marking` stored at index `idx` in `rg` (or zero-place marking if out of bounds).
+@budget(max_heap_allocs: 0)
+pub fn ReachGraph.marking_at(rg: ReachGraph, idx: u64) -> Marking {
+    if idx >= rg.num_markings {
+        return Marking { tokens: [0u32; 16], num_places: 0u64 }
+    }
+    let out = Marking {
+        tokens: [0u32; 16],
+        num_places: rg.num_places,
+    }
+    let base = idx * MAX_PLACES
+    for p in 0u64..rg.num_places {
+        out.tokens[p] = rg.marking_tokens[base + p]
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn store_rg_marking(mut rg: ReachGraph, idx: u64, m: Marking) {
+    let base = idx * MAX_PLACES
+    for p in 0u64..rg.num_places {
+        rg.marking_tokens[base + p] = m.tokens[p]
+    }
+}
+
+/// Finds the index of `target` in `rg[0..rg.num_markings]`, or `-1` if absent.
+@budget(max_heap_allocs: 0)
+pub fn ReachGraph.find_marking(rg: ReachGraph, target: Marking) -> i64 {
+    if target.num_places != rg.num_places {
+        return -1i64
+    }
+    for i in 0u64..rg.num_markings {
+        let base = i * MAX_PLACES
+        let same = for p in 0u64..rg.num_places {
+            if rg.marking_tokens[base + p] != target.tokens[p] {
+                break false
+            }
+        } else {
+            true
+        }
+        if same {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+/// Returns the maximum observed token count at `place` across all reachable markings in `rg`.
+@budget(max_heap_allocs: 0)
+pub fn ReachGraph.max_tokens_at(rg: ReachGraph, place: u64) -> Result<u32, PetriError> {
+    if place >= rg.num_places {
+        return .Err(.PlaceOutOfBounds)
+    }
+    .Ok(rg.max_tokens[place])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_rg_buffers(rg: ReachGraph) -> Result<(), PetriError> {
+    if rg.marking_tokens.len() < RG_TOKENS_LEN
+        || rg.is_vanishing.len() < MAX_MARKINGS
+        || rg.is_deadlock.len() < MAX_MARKINGS
+        || rg.edge_from.len() < MAX_REACH_EDGES
+        || rg.edge_to.len() < MAX_REACH_EDGES
+        || rg.edge_trans.len() < MAX_REACH_EDGES
+        || rg.bfs_queue.len() < MAX_MARKINGS
+        || rg.visited.len() < MAX_MARKINGS
+        || rg.rev_head.len() < MAX_MARKINGS
+        || rg.rev_next.len() < MAX_REACH_EDGES
+    {
+        return .Err(.WorkspaceTooSmall)
+    }
+    .Ok(())
+}
+
+/// Performs bounded BFS reachability exploration from `start` into pre-allocated `rg`
+/// with zero heap allocations. Computes deadlock states, per-place `k`-boundedness,
+/// reverse-BFS reversibility, and L1 transition liveness.
+@budget(max_heap_allocs: 0)
+pub fn explore_reachability_into(
+    net: PetriNet,
+    start: Marking,
+    mut rg: ReachGraph,
+) -> Result<ReachSummary, PetriError> {
+    let _ = check_rg_buffers(rg)?
+    if start.num_places != net.num_places {
+        return .Err(.InvalidVectorLength)
+    }
+    rg.num_places = net.num_places
+    rg.num_transitions = net.num_transitions
+    rg.num_markings = 1u64
+    rg.num_edges = 0u64
+    for p in 0u64..MAX_PLACES {
+        rg.max_tokens[p] = if p < net.num_places { start.tokens[p] } else { 0u32 }
+    }
+    store_rg_marking(mut rg, 0u64, start)
+    rg.is_vanishing[0u64] = if is_vanishing_marking(net, start) { 1u8 } else { 0u8 }
+    rg.is_deadlock[0u64] = if is_deadlock(net, start) { 1u8 } else { 0u8 }
+    rg.bfs_queue[0u64] = 0u32
+
+    let q_head = 0u64
+    let q_tail = 1u64
+    let fired_mask = 0u32
+
+    while q_head < q_tail {
+        let cur_idx = rg.bfs_queue[q_head].to_u64()
+        q_head += 1u64
+        let cur_m = ReachGraph.marking_at(rg, cur_idx)
+        let mask = enabled_mask(net, cur_m)
+
+        for t in 0u64..net.num_transitions {
+            if (mask & (1u32 << t.to_u32())) != 0u32 {
+                fired_mask = fired_mask | (1u32 << t.to_u32())
+                let next_m = apply_firing_unchecked(net, cur_m, t)?
+                let found = ReachGraph.find_marking(rg, next_m)
+                let dst_idx = 0u64
+                if found < 0i64 {
+                    if rg.num_markings >= MAX_MARKINGS {
+                        return .Err(.StateSpaceOverflow)
+                    }
+                    dst_idx = rg.num_markings
+                    store_rg_marking(mut rg, dst_idx, next_m)
+                    rg.is_vanishing[dst_idx] = if is_vanishing_marking(net, next_m) { 1u8 } else { 0u8 }
+                    rg.is_deadlock[dst_idx] = if is_deadlock(net, next_m) { 1u8 } else { 0u8 }
+                    for p in 0u64..net.num_places {
+                        if next_m.tokens[p] > rg.max_tokens[p] {
+                            rg.max_tokens[p] = next_m.tokens[p]
+                        }
+                    }
+                    rg.num_markings += 1u64
+                    rg.bfs_queue[q_tail] = dst_idx.to_u32()
+                    q_tail += 1u64
+                } else {
+                    dst_idx = found.to_u64()
+                }
+                if rg.num_edges >= MAX_REACH_EDGES {
+                    return .Err(.EdgeCapacityExceeded)
+                }
+                let e = rg.num_edges
+                rg.edge_from[e] = cur_idx.to_u32()
+                rg.edge_to[e] = dst_idx.to_u32()
+                rg.edge_trans[e] = t.to_u32()
+                rg.num_edges += 1u64
+            }
+        }
+    }
+
+    // Build reverse adjacency list and run reverse BFS from node 0 for reversibility.
+    for i in 0u64..rg.num_markings {
+        rg.rev_head[i] = -1i32
+        rg.visited[i] = 0u8
+    }
+    for e in 0u64..rg.num_edges {
+        let dst = rg.edge_to[e].to_u64()
+        rg.rev_next[e] = rg.rev_head[dst]
+        rg.rev_head[dst] = e.to_i32()
+    }
+    rg.visited[0u64] = 1u8
+    rg.bfs_queue[0u64] = 0u32
+    let r_head = 0u64
+    let r_tail = 1u64
+    while r_head < r_tail {
+        let u = rg.bfs_queue[r_head].to_u64()
+        r_head += 1u64
+        let edge_i = rg.rev_head[u]
+        while edge_i >= 0i32 {
+            let ei = edge_i.to_u64()
+            let src = rg.edge_from[ei].to_u64()
+            if rg.visited[src] == 0u8 {
+                rg.visited[src] = 1u8
+                rg.bfs_queue[r_tail] = src.to_u32()
+                r_tail += 1u64
+            }
+            edge_i = rg.rev_next[ei]
+        }
+    }
+    let reversible = r_tail == rg.num_markings
+
+    let num_van = 0u64
+    let dl_count = 0u64
+    let first_dl = -1i64
+    for i in 0u64..rg.num_markings {
+        if rg.is_vanishing[i] != 0u8 {
+            num_van += 1u64
+        }
+        if rg.is_deadlock[i] != 0u8 {
+            if first_dl < 0i64 {
+                first_dl = i.to_i64()
+            }
+            dl_count += 1u64
+        }
+    }
+    let max_b = 0u32
+    for p in 0u64..net.num_places {
+        if rg.max_tokens[p] > max_b {
+            max_b = rg.max_tokens[p]
+        }
+    }
+    let all_trans_mask = (1u32 << net.num_transitions.to_u32()) - 1u32
+    .Ok(ReachSummary {
+        num_markings: rg.num_markings,
+        num_tangible: rg.num_markings - num_van,
+        num_vanishing: num_van,
+        num_edges: rg.num_edges,
+        deadlock_count: dl_count,
+        first_deadlock_idx: first_dl,
+        max_bound: max_b,
+        is_safe: max_b <= 1u32,
+        is_reversible: reversible,
+        transitions_fired_mask: fired_mask,
+        all_transitions_live_l1: (fired_mask & all_trans_mask) == all_trans_mask,
+    })
+}
+
+/// Verifies that `y` is a valid P-invariant (`y^T C == 0`) AND that `y^T M == y^T M_0`
+/// holds across every reachable marking stored in `rg`.
+@budget(max_heap_allocs: 0)
+pub fn verify_p_invariant_on_reach_graph(
+    net: PetriNet,
+    y: [i64],
+    rg: ReachGraph,
+) -> Result<bool, PetriError> {
+    let rep = check_p_invariant(net, y)?
+    if !rep.is_valid || rg.num_markings == 0u64 {
+        return .Ok(false)
+    }
+    let base_dot = p_invariant_dot(y, ReachGraph.marking_at(rg, 0u64))?
+    for i in 1u64..rg.num_markings {
+        let d = p_invariant_dot(y, ReachGraph.marking_at(rg, i))?
+        if d != base_dot {
+            return .Ok(false)
+        }
+    }
+    .Ok(true)
+}
+
+// ===========================================================================
+// 6. Stochastic GSPN / CTMC Analysis (Vanishing Elimination + Uniformization)
+// ===========================================================================
+
+/// Pre-allocated fixed-capacity workspace and result store for GSPN CTMC construction
+/// and uniformization steady-state solving (`MAX_MARKINGS = 64`).
+pub struct CtmcWorkspace {
+    pub num_tangible: u64,
+    pub num_vanishing: u64,
+    pub q_max: f64,
+    pub q_mat: Vec<f64>,
+    pub tangible_markings: Vec<u32>,
+    pub marking_to_tangible: Vec<i32>,
+    pub vanishing_markings: Vec<u32>,
+    pub marking_to_vanishing: Vec<i32>,
+    pub van_a: Vec<f64>,
+    pub van_a_orig: Vec<f64>,
+    pub van_b: Vec<f64>,
+    pub van_inflow: Vec<f64>,
+    pub van_visit: Vec<f64>,
+    pub pi: Vec<f64>,
+    pub pi_next: Vec<f64>,
+    pub expected_tokens: [f64; 16],
+    pub throughput: [f64; 16],
+}
+
+/// Summary metrics returned by `solve_ctmc_into` and `analyze_gspn_into`.
+@derive(Copy)
+pub struct CtmcSummary {
+    pub num_tangible: u64,
+    pub num_vanishing: u64,
+    pub q_max: f64,
+    pub iterations: u64,
+    pub residual_l1: f64,
+    pub max_balance_error: f64,
+    pub converged: bool,
+}
+
+/// Allocates a reusable fixed-capacity `CtmcWorkspace`.
+pub fn CtmcWorkspace.create() -> CtmcWorkspace {
+    CtmcWorkspace {
+        num_tangible: 0u64,
+        num_vanishing: 0u64,
+        q_max: 0.0f64,
+        q_mat: Vec.filled(Q_MATRIX_LEN, 0.0f64),
+        tangible_markings: Vec.filled(MAX_MARKINGS, 0u32),
+        marking_to_tangible: Vec.filled(MAX_MARKINGS, -1i32),
+        vanishing_markings: Vec.filled(MAX_MARKINGS, 0u32),
+        marking_to_vanishing: Vec.filled(MAX_MARKINGS, -1i32),
+        van_a: Vec.filled(Q_MATRIX_LEN, 0.0f64),
+        van_a_orig: Vec.filled(Q_MATRIX_LEN, 0.0f64),
+        van_b: Vec.filled(Q_MATRIX_LEN, 0.0f64),
+        van_inflow: Vec.filled(MAX_MARKINGS, 0.0f64),
+        van_visit: Vec.filled(MAX_MARKINGS, 0.0f64),
+        pi: Vec.filled(MAX_MARKINGS, 0.0f64),
+        pi_next: Vec.filled(MAX_MARKINGS, 0.0f64),
+        expected_tokens: [0.0f64; 16],
+        throughput: [0.0f64; 16],
+    }
+}
+
+/// Reads generator matrix entry `Q[row, col]` over tangible states `0..ws.num_tangible`.
+@budget(max_heap_allocs: 0)
+pub fn CtmcWorkspace.q_at(ws: CtmcWorkspace, row: u64, col: u64) -> f64 {
+    if row >= ws.num_tangible || col >= ws.num_tangible {
+        return 0.0f64
+    }
+    ws.q_mat[row * ws.num_tangible + col]
+}
+
+/// Reads the steady-state probability `pi[tangible_idx]`, or `0.0` if out of bounds.
+@budget(max_heap_allocs: 0)
+pub fn CtmcWorkspace.pi_at(ws: CtmcWorkspace, tangible_idx: u64) -> f64 {
+    if tangible_idx >= ws.num_tangible {
+        return 0.0f64
+    }
+    ws.pi[tangible_idx]
+}
+
+/// Looks up the steady-state probability of exact marking `target` in `(rg, ws)`, or `0.0` if absent/vanishing.
+@budget(max_heap_allocs: 0)
+pub fn CtmcWorkspace.prob_of_marking(ws: CtmcWorkspace, rg: ReachGraph, target: Marking) -> f64 {
+    let midx = ReachGraph.find_marking(rg, target)
+    if midx < 0i64 {
+        return 0.0f64
+    }
+    let tidx = ws.marking_to_tangible[midx.to_u64()]
+    if tidx < 0i32 {
+        return 0.0f64
+    }
+    ws.pi[tidx.to_u64()]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_ctmc_buffers(ws: CtmcWorkspace) -> Result<(), PetriError> {
+    if ws.q_mat.len() < Q_MATRIX_LEN
+        || ws.tangible_markings.len() < MAX_MARKINGS
+        || ws.marking_to_tangible.len() < MAX_MARKINGS
+        || ws.vanishing_markings.len() < MAX_MARKINGS
+        || ws.marking_to_vanishing.len() < MAX_MARKINGS
+        || ws.van_a.len() < Q_MATRIX_LEN
+        || ws.van_a_orig.len() < Q_MATRIX_LEN
+        || ws.van_b.len() < Q_MATRIX_LEN
+        || ws.van_inflow.len() < MAX_MARKINGS
+        || ws.van_visit.len() < MAX_MARKINGS
+        || ws.pi.len() < MAX_MARKINGS
+        || ws.pi_next.len() < MAX_MARKINGS
+    {
+        return .Err(.WorkspaceTooSmall)
+    }
+    .Ok(())
+}
+
+/// Solves `A * X = B` in-place via Gaussian elimination with partial pivoting,
+/// where `A` is `n x n` (row-major stride `n`) and `B` is `n x m` (row-major stride `m`).
+@budget(max_heap_allocs: 0)
+priv fn solve_linear_multi_rhs(
+    mut a: Vec<f64>,
+    mut b: Vec<f64>,
+    n: u64,
+    m: u64,
+) -> Result<(), PetriError> {
+    for col in 0u64..n {
+        let piv_row = col
+        let piv_abs = std.f64.abs(a[col * n + col])
+        for r in (col + 1u64)..n {
+            let v = std.f64.abs(a[r * n + col])
+            if v > piv_abs {
+                piv_abs = v
+                piv_row = r
+            }
+        }
+        if !std.f64.is_finite(piv_abs) || piv_abs <= PIVOT_EPS {
+            return .Err(.VanishingCycleDetected)
+        }
+        if piv_row != col {
+            for k in col..n {
+                let tmp = a[col * n + k]
+                a[col * n + k] = a[piv_row * n + k]
+                a[piv_row * n + k] = tmp
+            }
+            for j in 0u64..m {
+                let tmp = b[col * m + j]
+                b[col * m + j] = b[piv_row * m + j]
+                b[piv_row * m + j] = tmp
+            }
+        }
+        let diag = a[col * n + col]
+        for r in (col + 1u64)..n {
+            let factor = a[r * n + col] / diag
+            if factor != 0.0f64 {
+                a[r * n + col] = 0.0f64
+                for k in (col + 1u64)..n {
+                    a[r * n + k] -= factor * a[col * n + k]
+                }
+                for j in 0u64..m {
+                    b[r * m + j] -= factor * b[col * m + j]
+                }
+            }
+        }
+    }
+    // Back substitution
+    let i_rev = n
+    while i_rev > 0u64 {
+        let r = i_rev - 1u64
+        let diag = a[r * n + r]
+        for j in 0u64..m {
+            let sum = b[r * m + j]
+            for k in (r + 1u64)..n {
+                sum -= a[r * n + k] * b[k * m + j]
+            }
+            b[r * m + j] = sum / diag
+        }
+        i_rev -= 1u64
+    }
+    .Ok(())
+}
+
+/// Builds the reduced infinitesimal generator matrix `Q` on tangible markings from `(net, rg)`
+/// into pre-allocated `ws` with zero heap allocations, eliminating any vanishing markings
+/// via exact absorbing-chain branching probabilities `(I - P_VV) A = P_VT`.
+@budget(max_heap_allocs: 0)
+pub fn build_ctmc_into(
+    net: PetriNet,
+    rg: ReachGraph,
+    mut ws: CtmcWorkspace,
+) -> Result<u64, PetriError> {
+    let _ = check_rg_buffers(rg)?
+    let _ = check_ctmc_buffers(ws)?
+    if rg.num_markings == 0u64 {
+        return .Err(.NoTangibleStates)
+    }
+
+    let n_tang = 0u64
+    let n_van = 0u64
+    for i in 0u64..rg.num_markings {
+        ws.marking_to_tangible[i] = -1i32
+        ws.marking_to_vanishing[i] = -1i32
+        if rg.is_vanishing[i] == 0u8 {
+            ws.tangible_markings[n_tang] = i.to_u32()
+            ws.marking_to_tangible[i] = n_tang.to_i32()
+            n_tang += 1u64
+        } else {
+            ws.vanishing_markings[n_van] = i.to_u32()
+            ws.marking_to_vanishing[i] = n_van.to_i32()
+            n_van += 1u64
+        }
+    }
+    ws.num_tangible = n_tang
+    ws.num_vanishing = n_van
+    if n_tang == 0u64 {
+        return .Err(.NoTangibleStates)
+    }
+
+    // Eliminate vanishing markings if any exist: solve (I - P_VV) * A = P_VT.
+    if n_van > 0u64 {
+        let ww = n_van * n_van
+        let wt = n_van * n_tang
+        for k in 0u64..ww {
+            ws.van_a[k] = 0.0f64
+        }
+        for v in 0u64..n_van {
+            ws.van_a[v * n_van + v] = 1.0f64
+        }
+        for k in 0u64..wt {
+            ws.van_b[k] = 0.0f64
+        }
+        for e in 0u64..rg.num_edges {
+            let src = rg.edge_from[e].to_u64()
+            let v_src = ws.marking_to_vanishing[src]
+            if v_src >= 0i32 {
+                let vs = v_src.to_u64()
+                let t = rg.edge_trans[e].to_u64()
+                let prob = immediate_branch_prob(net, ReachGraph.marking_at(rg, src), t)
+                let dst = rg.edge_to[e].to_u64()
+                let v_dst = ws.marking_to_vanishing[dst]
+                if v_dst >= 0i32 {
+                    ws.van_a[vs * n_van + v_dst.to_u64()] -= prob
+                } else {
+                    let t_dst = ws.marking_to_tangible[dst].to_u64()
+                    ws.van_b[vs * n_tang + t_dst] += prob
+                }
+            }
+        }
+        // Save unfactored (I - P_VV) for later immediate-transition throughput calculation.
+        for k in 0u64..ww {
+            ws.van_a_orig[k] = ws.van_a[k]
+        }
+        let _ = solve_linear_multi_rhs(mut ws.van_a, mut ws.van_b, n_van, n_tang)?
+        // Verify absorption probabilities are valid and non-negative.
+        for v in 0u64..n_van {
+            let row_sum = 0.0f64
+            for j in 0u64..n_tang {
+                let val = ws.van_b[v * n_tang + j]
+                if !std.f64.is_finite(val) {
+                    return .Err(.VanishingCycleDetected)
+                }
+                if val < 0.0f64 && val > -1.0e-12f64 {
+                    ws.van_b[v * n_tang + j] = 0.0f64
+                }
+                row_sum += ws.van_b[v * n_tang + j]
+            }
+            if row_sum < 0.999999f64 {
+                return .Err(.VanishingCycleDetected)
+            }
+        }
+    }
+
+    // Assemble infinitesimal generator Q on tangible markings.
+    let tt = n_tang * n_tang
+    for k in 0u64..tt {
+        ws.q_mat[k] = 0.0f64
+    }
+    for e in 0u64..rg.num_edges {
+        let src = rg.edge_from[e].to_u64()
+        let t_src = ws.marking_to_tangible[src]
+        if t_src >= 0i32 {
+            let i = t_src.to_u64()
+            let trans = rg.edge_trans[e].to_u64()
+            let rate = TransitionKind.rate(net.transitions[trans])
+            if rate > 0.0f64 {
+                let dst = rg.edge_to[e].to_u64()
+                let t_dst = ws.marking_to_tangible[dst]
+                if t_dst >= 0i32 {
+                    let j = t_dst.to_u64()
+                    if j != i {
+                        ws.q_mat[i * n_tang + j] += rate
+                    }
+                } else {
+                    let v_dst = ws.marking_to_vanishing[dst].to_u64()
+                    for j in 0u64..n_tang {
+                        let a_vj = ws.van_b[v_dst * n_tang + j]
+                        if j != i && a_vj > 0.0f64 {
+                            ws.q_mat[i * n_tang + j] += rate * a_vj
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let q_max = 0.0f64
+    for i in 0u64..n_tang {
+        let row_out = 0.0f64
+        for j in 0u64..n_tang {
+            if j != i {
+                row_out += ws.q_mat[i * n_tang + j]
+            }
+        }
+        ws.q_mat[i * n_tang + i] = 0.0f64 - row_out
+        if row_out > q_max {
+            q_max = row_out
+        }
+    }
+    ws.q_max = q_max
+    .Ok(n_tang)
+}
+
+/// Solves for the CTMC steady-state distribution `pi` (`pi * Q == 0`, `sum(pi) == 1`)
+/// via uniformization power iteration (`pi(k+1) = pi(k) * (I + Q / alpha)`),
+/// then computes expected token counts `E[M_p]` and transition throughputs.
+@budget(max_heap_allocs: 0)
+pub fn solve_ctmc_into(
+    net: PetriNet,
+    rg: ReachGraph,
+    mut ws: CtmcWorkspace,
+    max_iters: u64,
+    tol: f64,
+) -> Result<CtmcSummary, PetriError> {
+    let _ = check_rg_buffers(rg)?
+    let _ = check_ctmc_buffers(ws)?
+    if !std.f64.is_finite(tol) || tol <= 0.0f64 {
+        return .Err(.InvalidParam)
+    }
+    let n_tang = ws.num_tangible
+    if n_tang == 0u64 {
+        return .Err(.NoTangibleStates)
+    }
+
+    // Initialize pi from initial marking M_0 (or its absorbed tangible distribution if M_0 is vanishing).
+    for i in 0u64..n_tang {
+        ws.pi[i] = 0.0f64
+        ws.pi_next[i] = 0.0f64
+    }
+    let t0 = ws.marking_to_tangible[0u64]
+    if t0 >= 0i32 {
+        ws.pi[t0.to_u64()] = 1.0f64
+    } else {
+        let v0 = ws.marking_to_vanishing[0u64].to_u64()
+        let sum0 = 0.0f64
+        for j in 0u64..n_tang {
+            let p = ws.van_b[v0 * n_tang + j]
+            ws.pi[j] = if p > 0.0f64 { p } else { 0.0f64 }
+            sum0 += ws.pi[j]
+        }
+        if sum0 > 0.0f64 {
+            for j in 0u64..n_tang {
+                ws.pi[j] /= sum0
+            }
+        } else {
+            ws.pi[0u64] = 1.0f64
+        }
+    }
+
+    let iters = 0u64
+    let res_l1 = 0.0f64
+    let max_bal = 0.0f64
+    let converged = true
+
+    if n_tang > 1u64 && ws.q_max > 0.0f64 {
+        // Strict slack > 1 ensures every state has a positive self-loop probability,
+        // guaranteeing aperiodicity even on symmetric 2-cycles.
+        let inv_alpha = 1.0f64 / (ws.q_max * UNIFORMIZATION_SLACK)
+        converged = false
+        for k in 0u64..max_iters {
+            let sum_p = 0.0f64
+            for j in 0u64..n_tang {
+                let delta = 0.0f64
+                for i in 0u64..n_tang {
+                    delta += ws.pi[i] * ws.q_mat[i * n_tang + j]
+                }
+                let next_v = ws.pi[j] + inv_alpha * delta
+                let clamped = if next_v > 0.0f64 { next_v } else { 0.0f64 }
+                ws.pi_next[j] = clamped
+                sum_p += clamped
+            }
+            if sum_p > 0.0f64 {
+                for j in 0u64..n_tang {
+                    ws.pi_next[j] /= sum_p
+                }
+            }
+            let l1 = 0.0f64
+            for j in 0u64..n_tang {
+                l1 += std.f64.abs(ws.pi_next[j] - ws.pi[j])
+                ws.pi[j] = ws.pi_next[j]
+            }
+            iters = k + 1u64
+            res_l1 = l1
+            if l1 <= tol {
+                let bal = 0.0f64
+                for j in 0u64..n_tang {
+                    let s = 0.0f64
+                    for i in 0u64..n_tang {
+                        s += ws.pi[i] * ws.q_mat[i * n_tang + j]
+                    }
+                    let a = std.f64.abs(s)
+                    if a > bal {
+                        bal = a
+                    }
+                }
+                max_bal = bal
+                if bal <= tol * (1.0f64 + ws.q_max) * 10.0f64 {
+                    converged = true
+                    break
+                }
+            }
+        }
+        if !converged {
+            let bal = 0.0f64
+            for j in 0u64..n_tang {
+                let s = 0.0f64
+                for i in 0u64..n_tang {
+                    s += ws.pi[i] * ws.q_mat[i * n_tang + j]
+                }
+                let a = std.f64.abs(s)
+                if a > bal {
+                    bal = a
+                }
+            }
+            max_bal = bal
+        }
+    }
+
+    // Compute expected token count per place E[M_p].
+    for p in 0u64..MAX_PLACES {
+        ws.expected_tokens[p] = 0.0f64
+    }
+    for i in 0u64..n_tang {
+        let prob = ws.pi[i]
+        let base = ws.tangible_markings[i].to_u64() * MAX_PLACES
+        for p in 0u64..net.num_places {
+            ws.expected_tokens[p] += prob * rg.marking_tokens[base + p].to_f64()
+        }
+    }
+
+    // Compute transition throughputs: timed = lambda_t * P(enabled_t).
+    for t in 0u64..MAX_TRANSITIONS {
+        ws.throughput[t] = 0.0f64
+    }
+    for i in 0u64..n_tang {
+        let prob = ws.pi[i]
+        let m = ReachGraph.marking_at(rg, ws.tangible_markings[i].to_u64())
+        let mask = enabled_mask(net, m)
+        for t in 0u64..net.num_transitions {
+            if (mask & (1u32 << t.to_u32())) != 0u32 && TransitionKind.is_timed(net.transitions[t]) {
+                ws.throughput[t] += prob * TransitionKind.rate(net.transitions[t])
+            }
+        }
+    }
+
+    // Compute exact steady-state throughputs for immediate transitions via (I - P_VV)^T * visit = inflow.
+    let n_van = ws.num_vanishing
+    if n_van > 0u64 {
+        for v in 0u64..n_van {
+            ws.van_inflow[v] = 0.0f64
+            ws.van_visit[v] = 0.0f64
+        }
+        for e in 0u64..rg.num_edges {
+            let src = rg.edge_from[e].to_u64()
+            let t_src = ws.marking_to_tangible[src]
+            let dst = rg.edge_to[e].to_u64()
+            let v_dst = ws.marking_to_vanishing[dst]
+            if t_src >= 0i32 && v_dst >= 0i32 {
+                let trans = rg.edge_trans[e].to_u64()
+                let rate = TransitionKind.rate(net.transitions[trans])
+                ws.van_inflow[v_dst.to_u64()] += ws.pi[t_src.to_u64()] * rate
+            }
+        }
+        // Load transpose (I - P_VV)^T into van_a and inflow into van_visit, solve 1 RHS.
+        for r in 0u64..n_van {
+            ws.van_visit[r] = ws.van_inflow[r]
+            for c in 0u64..n_van {
+                ws.van_a[r * n_van + c] = ws.van_a_orig[c * n_van + r]
+            }
+        }
+        let _ = solve_linear_multi_rhs(mut ws.van_a, mut ws.van_visit, n_van, 1u64)?
+        for v in 0u64..n_van {
+            let visit_rate = ws.van_visit[v]
+            if visit_rate > 0.0f64 {
+                let m = ReachGraph.marking_at(rg, ws.vanishing_markings[v].to_u64())
+                let mask = enabled_mask(net, m)
+                for t in 0u64..net.num_transitions {
+                    if (mask & (1u32 << t.to_u32())) != 0u32 && TransitionKind.is_immediate(net.transitions[t]) {
+                        ws.throughput[t] += visit_rate * immediate_branch_prob(net, m, t)
+                    }
+                }
+            }
+        }
+    }
+
+    if !converged {
+        return .Err(.NotConverged)
+    }
+    .Ok(CtmcSummary {
+        num_tangible: n_tang,
+        num_vanishing: n_van,
+        q_max: ws.q_max,
+        iterations: iters,
+        residual_l1: res_l1,
+        max_balance_error: max_bal,
+        converged: true,
+    })
+}
+
+/// Runs full end-to-end GSPN analysis (reachability BFS, vanishing elimination, generator `Q`,
+/// uniformization steady-state `pi`, `E[M_p]`, and throughputs) with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn analyze_gspn_into(
+    net: PetriNet,
+    start: Marking,
+    mut rg: ReachGraph,
+    mut ws: CtmcWorkspace,
+    max_iters: u64,
+    tol: f64,
+) -> Result<CtmcSummary, PetriError> {
+    let _ = explore_reachability_into(net, start, mut rg)?
+    let _ = build_ctmc_into(net, rg, mut ws)?
+    solve_ctmc_into(net, rg, mut ws, max_iters, tol)
+}
+
+// ===========================================================================
+// 7. Deterministic Gillespie SSA Trajectory Sampler (Zero Heap Allocs)
+// ===========================================================================
+
+/// Single event outcome produced by `ssa_step`.
+@derive(Copy)
+pub struct SsaStepResult {
+    pub time: f64,
+    pub dt: f64,
+    pub fired_transition: i64,
+    pub was_immediate: bool,
+    pub deadlocked: bool,
+}
+
+/// Summary statistics produced by `ssa_simulate` and `ssa_sample_trajectory_into`.
+pub struct SsaSummary {
+    pub steps_taken: u64,
+    pub timed_firings: u64,
+    pub immediate_firings: u64,
+    pub total_time: f64,
+    pub deadlocked: bool,
+    pub final_marking: Marking,
+    pub time_avg_tokens: [f64; 16],
+    pub firing_counts: [u64; 16],
+}
+
+/// Advances a GSPN by one deterministic Gillespie SSA event (zero-time immediate firing if
+/// vanishing, or exponential holding time `dt = -ln(u1)/a0` + weighted timed firing if tangible).
+@budget(max_heap_allocs: 0)
+pub fn ssa_step(
+    net: PetriNet,
+    mut m: Marking,
+    mut time: f64,
+    mut rng: SplitMix64,
+) -> Result<SsaStepResult, PetriError> {
+    if m.num_places != net.num_places {
+        return .Err(.InvalidVectorLength)
+    }
+    let mask = enabled_mask(net, m)
+    if mask == 0u32 {
+        return .Ok(SsaStepResult {
+            time: time,
+            dt: 0.0f64,
+            fired_transition: -1i64,
+            was_immediate: false,
+            deadlocked: true,
+        })
+    }
+    if is_vanishing_marking(net, m) {
+        let u = SplitMix64.next_unit_f64(mut rng)
+        let chosen = resolve_conflict(net, m, u)?
+        m = apply_firing_unchecked(net, m, chosen)?
+        return .Ok(SsaStepResult {
+            time: time,
+            dt: 0.0f64,
+            fired_transition: chosen.to_i64(),
+            was_immediate: true,
+            deadlocked: false,
+        })
+    }
+    let a0 = 0.0f64
+    for t in 0u64..net.num_transitions {
+        if (mask & (1u32 << t.to_u32())) != 0u32 {
+            a0 += TransitionKind.rate(net.transitions[t])
+        }
+    }
+    if a0 <= 0.0f64 {
+        return .Ok(SsaStepResult {
+            time: time,
+            dt: 0.0f64,
+            fired_transition: -1i64,
+            was_immediate: false,
+            deadlocked: true,
+        })
+    }
+    let u1_raw = SplitMix64.next_unit_f64(mut rng)
+    let u1 = std.f64.max(u1_raw, 1.0e-15f64)
+    let dt = (0.0f64 - std.f64.ln(u1)) / a0
+    let u2 = SplitMix64.next_unit_f64(mut rng)
+    let chosen = resolve_conflict(net, m, u2)?
+    m = apply_firing_unchecked(net, m, chosen)?
+    time += dt
+    .Ok(SsaStepResult {
+        time: time,
+        dt: dt,
+        fired_transition: chosen.to_i64(),
+        was_immediate: false,
+        deadlocked: false,
+    })
+}
+
+/// Simulates up to `steps` Gillespie SSA events starting from `start` with deterministic `seed`
+/// and zero heap allocations, accumulating continuous-time time-averaged token counts.
+@budget(max_heap_allocs: 0)
+pub fn ssa_simulate(
+    net: PetriNet,
+    start: Marking,
+    steps: u64,
+    seed: u64,
+) -> Result<SsaSummary, PetriError> {
+    if steps == 0u64 {
+        return .Err(.InvalidStepCount)
+    }
+    if start.num_places != net.num_places {
+        return .Err(.InvalidVectorLength)
+    }
+    let rng = SplitMix64.from_seed(seed)
+    let cur = Marking.duplicate(start)
+    let sim_time = 0.0f64
+    let tok_integral: [f64; 16] = [0.0f64; 16]
+    let counts: [u64; 16] = [0u64; 16]
+    let steps_taken = 0u64
+    let timed_cnt = 0u64
+    let imm_cnt = 0u64
+
+    let hit_deadlock = for _s in 0u64..steps {
+        let prev = Marking.duplicate(cur)
+        let ev = ssa_step(net, mut cur, mut sim_time, mut rng)?
+        if ev.deadlocked {
+            break true
+        }
+        if ev.dt > 0.0f64 {
+            for p in 0u64..net.num_places {
+                tok_integral[p] += prev.tokens[p].to_f64() * ev.dt
+            }
+        }
+        if ev.was_immediate {
+            imm_cnt += 1u64
+        } else {
+            timed_cnt += 1u64
+        }
+        if ev.fired_transition >= 0i64 {
+            counts[ev.fired_transition.to_u64()] += 1u64
+        }
+        steps_taken += 1u64
+    } else {
+        false
+    }
+
+    let time_avg: [f64; 16] = [0.0f64; 16]
+    if sim_time > 0.0f64 {
+        for p in 0u64..net.num_places {
+            time_avg[p] = tok_integral[p] / sim_time
+        }
+    } else {
+        for p in 0u64..net.num_places {
+            time_avg[p] = cur.tokens[p].to_f64()
+        }
+    }
+    .Ok(SsaSummary {
+        steps_taken: steps_taken,
+        timed_firings: timed_cnt,
+        immediate_firings: imm_cnt,
+        total_time: sim_time,
+        deadlocked: hit_deadlock,
+        final_marking: cur,
+        time_avg_tokens: time_avg,
+        firing_counts: counts,
+    })
+}
+
+/// Runs up to `steps` Gillespie SSA events and records each step's `(time, marking, transition)`
+/// into pre-allocated buffers with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn ssa_sample_trajectory_into(
+    net: PetriNet,
+    start: Marking,
+    steps: u64,
+    seed: u64,
+    mut out_times: Vec<f64>,
+    mut out_markings: Vec<Marking>,
+    mut out_trans: Vec<i64>,
+) -> Result<SsaSummary, PetriError> {
+    if steps == 0u64 {
+        return .Err(.InvalidStepCount)
+    }
+    if out_times.len() < steps || out_markings.len() < steps || out_trans.len() < steps {
+        return .Err(.BufferTooSmall)
+    }
+    if start.num_places != net.num_places {
+        return .Err(.InvalidVectorLength)
+    }
+    let rng = SplitMix64.from_seed(seed)
+    let cur = Marking.duplicate(start)
+    let sim_time = 0.0f64
+    let tok_integral: [f64; 16] = [0.0f64; 16]
+    let counts: [u64; 16] = [0u64; 16]
+    let steps_taken = 0u64
+    let timed_cnt = 0u64
+    let imm_cnt = 0u64
+
+    let hit_deadlock = for s in 0u64..steps {
+        let prev = Marking.duplicate(cur)
+        let ev = ssa_step(net, mut cur, mut sim_time, mut rng)?
+        if ev.deadlocked {
+            break true
+        }
+        if ev.dt > 0.0f64 {
+            for p in 0u64..net.num_places {
+                tok_integral[p] += prev.tokens[p].to_f64() * ev.dt
+            }
+        }
+        if ev.was_immediate {
+            imm_cnt += 1u64
+        } else {
+            timed_cnt += 1u64
+        }
+        if ev.fired_transition >= 0i64 {
+            counts[ev.fired_transition.to_u64()] += 1u64
+        }
+        out_times[s] = sim_time
+        out_markings[s] = Marking.duplicate(cur)
+        out_trans[s] = ev.fired_transition
+        steps_taken += 1u64
+    } else {
+        false
+    }
+
+    let time_avg: [f64; 16] = [0.0f64; 16]
+    if sim_time > 0.0f64 {
+        for p in 0u64..net.num_places {
+            time_avg[p] = tok_integral[p] / sim_time
+        }
+    } else {
+        for p in 0u64..net.num_places {
+            time_avg[p] = cur.tokens[p].to_f64()
+        }
+    }
+    .Ok(SsaSummary {
+        steps_taken: steps_taken,
+        timed_firings: timed_cnt,
+        immediate_firings: imm_cnt,
+        total_time: sim_time,
+        deadlocked: hit_deadlock,
+        final_marking: cur,
+        time_avg_tokens: time_avg,
+        firing_counts: counts,
+    })
+}
+
+// ===========================================================================
+// 8. Canonical Benchmark Net Constructors (Zero Heap Allocs)
+// ===========================================================================
+
+/// Builds an M/M/1/K finite-capacity queueing SPN:
+/// `P0 = queue` (init 0), `P1 = free_slots` (init `capacity`),
+/// `T0 = arrival(lambda)`, `T1 = service(mu)`.
+@budget(max_heap_allocs: 0)
+pub fn build_mm1k_net(lambda: f64, mu: f64, capacity: u32) -> Result<PetriNet, PetriError> {
+    if capacity == 0u32 || capacity.to_u64() >= MAX_MARKINGS {
+        return .Err(.InvalidParam)
+    }
+    if !std.f64.is_finite(lambda) || !std.f64.is_finite(mu) {
+        return .Err(.NonFinite)
+    }
+    if lambda <= 0.0f64 || mu <= 0.0f64 {
+        return .Err(.InvalidRate)
+    }
+    let net = PetriNet.create(2u64, 2u64)?
+    let _ = PetriNet.set_initial_token(mut net, 0u64, 0u32)?
+    let _ = PetriNet.set_initial_token(mut net, 1u64, capacity)?
+    // T0 (arrival): P1 -> P0
+    let _ = PetriNet.set_pre(mut net, 1u64, 0u64, 1u32)?
+    let _ = PetriNet.set_post(mut net, 0u64, 0u64, 1u32)?
+    let _ = PetriNet.set_transition_kind(mut net, 0u64, .Timed(lambda))?
+    // T1 (service): P0 -> P1
+    let _ = PetriNet.set_pre(mut net, 0u64, 1u64, 1u32)?
+    let _ = PetriNet.set_post(mut net, 1u64, 1u64, 1u32)?
+    let _ = PetriNet.set_transition_kind(mut net, 1u64, .Timed(mu))?
+    .Ok(net)
+}
+
+/// Builds a classic bounded-buffer Producer-Consumer SPN:
+/// `P0 = prod_ready(1)`, `P1 = prod_item(0)`, `P2 = buf_empty(buffer_cap)`,
+/// `P3 = buf_full(0)`, `P4 = cons_ready(1)`, `P5 = cons_item(0)`;
+/// `T0 = produce`, `T1 = put`, `T2 = get`, `T3 = consume`.
+@budget(max_heap_allocs: 0)
+pub fn build_producer_consumer_net(
+    buffer_cap: u32,
+    prod_rate: f64,
+    cons_rate: f64,
+) -> Result<PetriNet, PetriError> {
+    if buffer_cap == 0u32 {
+        return .Err(.InvalidParam)
+    }
+    if !std.f64.is_finite(prod_rate) || !std.f64.is_finite(cons_rate) {
+        return .Err(.NonFinite)
+    }
+    if prod_rate <= 0.0f64 || cons_rate <= 0.0f64 {
+        return .Err(.InvalidRate)
+    }
+    let net = PetriNet.create(6u64, 4u64)?
+    let _ = PetriNet.set_initial_token(mut net, 0u64, 1u32)?
+    let _ = PetriNet.set_initial_token(mut net, 2u64, buffer_cap)?
+    let _ = PetriNet.set_initial_token(mut net, 4u64, 1u32)?
+    // T0 (produce): P0 -> P1
+    let _ = PetriNet.set_pre(mut net, 0u64, 0u64, 1u32)?
+    let _ = PetriNet.set_post(mut net, 1u64, 0u64, 1u32)?
+    let _ = PetriNet.set_transition_kind(mut net, 0u64, .Timed(prod_rate))?
+    // T1 (put): P1 + P2 -> P0 + P3
+    let _ = PetriNet.set_pre(mut net, 1u64, 1u64, 1u32)?
+    let _ = PetriNet.set_pre(mut net, 2u64, 1u64, 1u32)?
+    let _ = PetriNet.set_post(mut net, 0u64, 1u64, 1u32)?
+    let _ = PetriNet.set_post(mut net, 3u64, 1u64, 1u32)?
+    let _ = PetriNet.set_transition_kind(mut net, 1u64, .Timed(prod_rate))?
+    // T2 (get): P3 + P4 -> P2 + P5
+    let _ = PetriNet.set_pre(mut net, 3u64, 2u64, 1u32)?
+    let _ = PetriNet.set_pre(mut net, 4u64, 2u64, 1u32)?
+    let _ = PetriNet.set_post(mut net, 2u64, 2u64, 1u32)?
+    let _ = PetriNet.set_post(mut net, 5u64, 2u64, 1u32)?
+    let _ = PetriNet.set_transition_kind(mut net, 2u64, .Timed(cons_rate))?
+    // T3 (consume): P5 -> P4
+    let _ = PetriNet.set_pre(mut net, 5u64, 3u64, 1u32)?
+    let _ = PetriNet.set_post(mut net, 4u64, 3u64, 1u32)?
+    let _ = PetriNet.set_transition_kind(mut net, 3u64, .Timed(cons_rate))?
+    .Ok(net)
+}
+
+/// Builds a two-process Mutual Exclusion Petri net:
+/// `P0 = IdleA(1)`, `P1 = CritA(0)`, `P2 = Lock(1)`, `P3 = IdleB(1)`, `P4 = CritB(0)`;
+/// `T0 = EnterA`, `T1 = ExitA`, `T2 = EnterB`, `T3 = ExitB`.
+@budget(max_heap_allocs: 0)
+pub fn build_mutex_net() -> Result<PetriNet, PetriError> {
+    let net = PetriNet.create(5u64, 4u64)?
+    let _ = PetriNet.set_initial_token(mut net, 0u64, 1u32)?
+    let _ = PetriNet.set_initial_token(mut net, 2u64, 1u32)?
+    let _ = PetriNet.set_initial_token(mut net, 3u64, 1u32)?
+    // T0 (EnterA): P0 + P2 -> P1
+    let _ = PetriNet.set_pre(mut net, 0u64, 0u64, 1u32)?
+    let _ = PetriNet.set_pre(mut net, 2u64, 0u64, 1u32)?
+    let _ = PetriNet.set_post(mut net, 1u64, 0u64, 1u32)?
+    // T1 (ExitA): P1 -> P0 + P2
+    let _ = PetriNet.set_pre(mut net, 1u64, 1u64, 1u32)?
+    let _ = PetriNet.set_post(mut net, 0u64, 1u64, 1u32)?
+    let _ = PetriNet.set_post(mut net, 2u64, 1u64, 1u32)?
+    // T2 (EnterB): P3 + P2 -> P4
+    let _ = PetriNet.set_pre(mut net, 3u64, 2u64, 1u32)?
+    let _ = PetriNet.set_pre(mut net, 2u64, 2u64, 1u32)?
+    let _ = PetriNet.set_post(mut net, 4u64, 2u64, 1u32)?
+    // T3 (ExitB): P4 -> P3 + P2
+    let _ = PetriNet.set_pre(mut net, 4u64, 3u64, 1u32)?
+    let _ = PetriNet.set_post(mut net, 3u64, 3u64, 1u32)?
+    let _ = PetriNet.set_post(mut net, 2u64, 3u64, 1u32)?
+    .Ok(net)
+}
+
+/// Builds a Dining Philosophers Petri net for `n` in `2..=4` philosophers (`4*n` places, `3*n` transitions).
+/// Per philosopher `i`: places `4*i = Thinking(1)`, `4*i+1 = HasLeft(0)`, `4*i+2 = Eating(0)`, `4*i+3 = Fork_i(1)`;
+/// transitions `3*i = TakeLeft_i`, `3*i+1 = TakeRight_i`, `3*i+2 = PutDown_i`.
+/// When `asymmetric_last` is `true`, philosopher `n-1` picks up their right fork first, eliminating deadlock.
+@budget(max_heap_allocs: 0)
+pub fn build_dining_philosophers_net(n: u64, asymmetric_last: bool) -> Result<PetriNet, PetriError> {
+    if n < 2u64 || n > 4u64 {
+        return .Err(.InvalidParam)
+    }
+    let net = PetriNet.create(4u64 * n, 3u64 * n)?
+    for i in 0u64..n {
+        let p_think = 4u64 * i
+        let p_has1 = 4u64 * i + 1u64
+        let p_eat = 4u64 * i + 2u64
+        let p_left_fork = 4u64 * i + 3u64
+        let p_right_fork = 4u64 * ((i + 1u64) % n) + 3u64
+
+        let _ = PetriNet.set_initial_token(mut net, p_think, 1u32)?
+        let _ = PetriNet.set_initial_token(mut net, p_left_fork, 1u32)?
+
+        let first_fork = if asymmetric_last && i == (n - 1u64) { p_right_fork } else { p_left_fork }
+        let second_fork = if asymmetric_last && i == (n - 1u64) { p_left_fork } else { p_right_fork }
+
+        let t_take1 = 3u64 * i
+        let t_take2 = 3u64 * i + 1u64
+        let t_put = 3u64 * i + 2u64
+
+        // Take first fork
+        let _ = PetriNet.set_pre(mut net, p_think, t_take1, 1u32)?
+        let _ = PetriNet.set_pre(mut net, first_fork, t_take1, 1u32)?
+        let _ = PetriNet.set_post(mut net, p_has1, t_take1, 1u32)?
+
+        // Take second fork
+        let _ = PetriNet.set_pre(mut net, p_has1, t_take2, 1u32)?
+        let _ = PetriNet.set_pre(mut net, second_fork, t_take2, 1u32)?
+        let _ = PetriNet.set_post(mut net, p_eat, t_take2, 1u32)?
+
+        // Put down both forks
+        let _ = PetriNet.set_pre(mut net, p_eat, t_put, 1u32)?
+        let _ = PetriNet.set_post(mut net, p_think, t_put, 1u32)?
+        let _ = PetriNet.set_post(mut net, p_left_fork, t_put, 1u32)?
+        let _ = PetriNet.set_post(mut net, p_right_fork, t_put, 1u32)?
+    }
+    .Ok(net)
+}
+
+// ===========================================================================
+// 9. Deterministic State Hash & Exact Buffer Footprint (Zero Heap Allocs)
+// ===========================================================================
+
+/// Computes a deterministic 64-bit FNV-1a hash of `(net, m)` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn petri_state_hash(net: PetriNet, m: Marking) -> u64 {
+    let h = fnv_mix_u64(FNV64_OFFSET, net.num_places)
+    h = fnv_mix_u64(h, net.num_transitions)
+    for t in 0u64..net.num_transitions {
+        for p in 0u64..net.num_places {
+            let idx = arc_idx(t, p)
+            h = fnv_mix_u64(h, net.pre[idx].to_u64())
+            h = fnv_mix_u64(h, net.post[idx].to_u64())
+            h = fnv_mix_u64(h, net.inhibitor[idx].to_u64())
+        }
+    }
+    fnv_mix_u64(h, Marking.hash64(m))
+}
+
+/// Computes the exact heap byte footprint of pre-allocated `(rg, ws)` buffers with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn petri_footprint_bytes(rg: ReachGraph, ws: CtmcWorkspace) -> u64 {
+    let rg_bytes = rg.marking_tokens.len() * 4u64
+        + rg.is_vanishing.len()
+        + rg.is_deadlock.len()
+        + rg.edge_from.len() * 4u64
+        + rg.edge_to.len() * 4u64
+        + rg.edge_trans.len() * 4u64
+        + rg.bfs_queue.len() * 4u64
+        + rg.visited.len()
+        + rg.rev_head.len() * 4u64
+        + rg.rev_next.len() * 4u64
+    let ws_bytes = ws.q_mat.len() * 8u64
+        + ws.tangible_markings.len() * 4u64
+        + ws.marking_to_tangible.len() * 4u64
+        + ws.vanishing_markings.len() * 4u64
+        + ws.marking_to_vanishing.len() * 4u64
+        + ws.van_a.len() * 8u64
+        + ws.van_a_orig.len() * 8u64
+        + ws.van_b.len() * 8u64
+        + ws.van_inflow.len() * 8u64
+        + ws.van_visit.len() * 8u64
+        + ws.pi.len() * 8u64
+        + ws.pi_next.len() * 8u64
+    rg_bytes + ws_bytes
+}

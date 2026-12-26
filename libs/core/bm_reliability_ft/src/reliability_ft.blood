@@ -1,0 +1,1972 @@
+// SPDX-License-Identifier: MIT
+namespace bm_reliability_ft
+
+/// Maximum number of basic events supported in a `FaultTree` (`u32` bitmask & exact `2^16` truth table).
+pub const MAX_BASIC: u64 = 16u64
+/// Maximum number of logic gates supported in a `FaultTree`.
+pub const MAX_GATES: u64 = 32u64
+/// Maximum total nodes (`MAX_BASIC + MAX_GATES`) in a `FaultTree`.
+pub const MAX_NODES: u64 = 48u64
+/// Maximum number of children (fan-in) per logic gate.
+pub const MAX_FANIN: u64 = 16u64
+/// Maximum component count supported by `k_of_n_availability`.
+pub const MAX_MARKOV_N: u64 = 64u64
+/// Sentinel indicating an unset or non-existent node index.
+pub const NO_NODE: u64 = 0xFFFFFFFFFFFFFFFFu64
+/// Default preallocated minimal cut set capacity in `FtWorkspace`.
+pub const DEFAULT_MAX_MCS: u64 = 1024u64
+/// Default preallocated sample capacity for Weibull rank-regression in `FtWorkspace`.
+pub const DEFAULT_MAX_SAMPLES: u64 = 256u64
+
+priv const ALL_ONES_U64: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const ALL_ONES_U32: u32 = 0xFFFFFFFFu32
+priv const TRUTH_WORDS_LEN: u64 = 1024u64
+priv const HALF_TABLE_LEN: u64 = 256u64
+priv const SQRT_2PI: f64 = 2.50662827463100050241576528481104525f64
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const DEGEN_EPS: f64 = 1.0e-15f64
+priv const PROB_BOUNDARY_EPS: f64 = 1.0e-6f64
+
+/// Validation, topological, and numerical errors returned by `bm_reliability_ft`.
+@derive(Copy, Eq, Show)
+pub enum FtError {
+    NonFinite,
+    InvalidProbability,
+    InvalidParam,
+    InvalidGate,
+    InvalidKofN,
+    InvalidTime,
+    CapacityExceeded,
+    NodeNotFound,
+    DuplicateChild,
+    CycleDetected,
+    EmptyTree,
+    CutSetOverflow,
+    WorkspaceTooSmall,
+    BufferTooSmall,
+    InsufficientSamples,
+    DegenerateData,
+}
+
+/// Returns a canonical lowercase label for `err`.
+@budget(max_heap_allocs: 0)
+pub fn FtError.label(err: FtError) -> str {
+    match err {
+        .NonFinite => "non_finite",
+        .InvalidProbability => "invalid_probability",
+        .InvalidParam => "invalid_param",
+        .InvalidGate => "invalid_gate",
+        .InvalidKofN => "invalid_k_of_n",
+        .InvalidTime => "invalid_time",
+        .CapacityExceeded => "capacity_exceeded",
+        .NodeNotFound => "node_not_found",
+        .DuplicateChild => "duplicate_child",
+        .CycleDetected => "cycle_detected",
+        .EmptyTree => "empty_tree",
+        .CutSetOverflow => "cut_set_overflow",
+        .WorkspaceTooSmall => "workspace_too_small",
+        .BufferTooSmall => "buffer_too_small",
+        .InsufficientSamples => "insufficient_samples",
+        .DegenerateData => "degenerate_data",
+    }
+}
+
+/// Node type in a coherent fault-tree DAG: leaf basic failure event or logic gate.
+@derive(Copy)
+pub enum GateKind {
+    BasicEvent(f64),
+    And,
+    Or,
+    VoteKofN(u64),
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_finite(v: f64) -> Result<f64, FtError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFinite)
+    }
+    .Ok(v)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_prob(p: f64) -> Result<f64, FtError> {
+    if !std.f64.is_finite(p) {
+        return .Err(.NonFinite)
+    }
+    if p < 0.0f64 || p > 1.0f64 {
+        return .Err(.InvalidProbability)
+    }
+    .Ok(p)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_positive(v: f64, err: FtError) -> Result<f64, FtError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFinite)
+    }
+    if v <= 0.0f64 {
+        return .Err(err)
+    }
+    .Ok(v)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_nonneg(v: f64, err: FtError) -> Result<f64, FtError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFinite)
+    }
+    if v < 0.0f64 {
+        return .Err(err)
+    }
+    .Ok(v)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp01(p: f64) -> f64 {
+    if p < 0.0f64 {
+        0.0f64
+    } else if p > 1.0f64 {
+        1.0f64
+    } else {
+        p
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn one_minus_exp_neg(u: f64) -> f64 {
+    if u <= 0.0f64 {
+        return 0.0f64
+    }
+    if u < 1.0e-5f64 {
+        let u2 = u * u
+        return u - 0.5f64 * u2 + (u2 * u) / 6.0f64 - (u2 * u2) / 24.0f64
+    }
+    1.0f64 - std.f64.exp(0.0f64 - u)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bit_not_u64(x: u64) -> u64 {
+    x ^ ALL_ONES_U64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bit_not_u32(x: u32) -> u32 {
+    x ^ ALL_ONES_U32
+}
+
+/// Returns the single-bit `u32` mask `1 << basic_idx` (or `0` if `basic_idx >= MAX_BASIC`).
+@budget(max_heap_allocs: 0)
+pub fn basic_bit(basic_idx: u64) -> u32 {
+    if basic_idx >= MAX_BASIC {
+        0u32
+    } else {
+        (1u64 << basic_idx).to_u32()
+    }
+}
+
+/// Returns the number of basic events present in cut-set mask `mask`.
+@budget(max_heap_allocs: 0)
+pub fn mcs_popcount(mask: u32) -> u64 {
+    let v = mask.to_u64()
+    let c = 0u64
+    while v != 0u64 {
+        v = v & (v - 1u64)
+        c += 1u64
+    }
+    c
+}
+
+/// Returns `true` iff basic-event mask `a` is a subset of `b` (`(a & b) == a`).
+@budget(max_heap_allocs: 0)
+pub fn mcs_is_subset(a: u32, b: u32) -> bool {
+    (a & b) == a
+}
+
+/// Computes the exact probability of a single cut set `mask` as the product of its member basic-event probabilities.
+@budget(max_heap_allocs: 0)
+pub fn mcs_prob(mask: u32, basic_probs: [f64], basic_count: u64) -> Result<f64, FtError> {
+    if basic_count > MAX_BASIC || basic_probs.len() < basic_count {
+        return .Err(.BufferTooSmall)
+    }
+    let valid_mask = if basic_count == 0u64 { 0u32 } else { ((1u64 << basic_count) - 1u64).to_u32() }
+    if (mask & bit_not_u32(valid_mask)) != 0u32 {
+        return .Err(.NodeNotFound)
+    }
+    let prod = 1.0f64
+    let m = mask.to_u64()
+    for i in 0u64..basic_count {
+        if ((m >> i) & 1u64) != 0u64 {
+            let p = check_prob(basic_probs[i])?
+            prod *= p
+        }
+    }
+    .Ok(prod)
+}
+
+// ===========================================================================
+// 1. Preallocated Zero-Alloc Workspace & Fault Tree DAG
+// ===========================================================================
+
+/// Preallocated scratchpad enabling zero steady-state heap allocations across
+/// DAG validation, MOCUS minimal cut/path set extraction, exact top-event evaluation,
+/// importance measures, and Weibull median-rank regression.
+pub struct FtWorkspace {
+    pub max_mcs: u64,
+    pub max_samples: u64,
+    pub topo_order: Vec<u64>,
+    pub rem_children: Vec<u64>,
+    pub queue: Vec<u64>,
+    pub bool_vals: Vec<u8>,
+    pub naive_vals: Vec<f64>,
+    pub pb_dp: Vec<f64>,
+    pub node_words: Vec<u64>,
+    pub vote_dp: Vec<u64>,
+    pub truth_words: Vec<u64>,
+    pub lo_prob: Vec<f64>,
+    pub hi_prob: Vec<f64>,
+    pub joint_fail: Vec<f64>,
+    pub joint_work: Vec<f64>,
+    pub mcs_buf_a: Vec<u64>,
+    pub mcs_buf_b: Vec<u64>,
+    pub mps_scratch: Vec<u32>,
+    pub comb_idx: Vec<u64>,
+    pub sample_buf: Vec<f64>,
+}
+
+/// Allocates a reusable `FtWorkspace` supporting up to `max_mcs` cut sets and `max_samples` Weibull samples.
+pub fn FtWorkspace.create(max_mcs: u64, max_samples: u64) -> Result<FtWorkspace, FtError> {
+    if max_mcs == 0u64 || max_samples < 2u64 {
+        return .Err(.InvalidParam)
+    }
+    .Ok(FtWorkspace {
+        max_mcs: max_mcs,
+        max_samples: max_samples,
+        topo_order: Vec.filled(MAX_NODES, 0u64),
+        rem_children: Vec.filled(MAX_NODES, 0u64),
+        queue: Vec.filled(MAX_NODES, 0u64),
+        bool_vals: Vec.filled(MAX_NODES, 0u8),
+        naive_vals: Vec.filled(MAX_NODES, 0.0f64),
+        pb_dp: Vec.filled(MAX_FANIN + 1u64, 0.0f64),
+        node_words: Vec.filled(MAX_NODES, 0u64),
+        vote_dp: Vec.filled(MAX_FANIN + 1u64, 0u64),
+        truth_words: Vec.filled(TRUTH_WORDS_LEN, 0u64),
+        lo_prob: Vec.filled(HALF_TABLE_LEN, 0.0f64),
+        hi_prob: Vec.filled(HALF_TABLE_LEN, 0.0f64),
+        joint_fail: Vec.filled(MAX_BASIC, 0.0f64),
+        joint_work: Vec.filled(MAX_BASIC, 0.0f64),
+        mcs_buf_a: Vec.filled(max_mcs, 0u64),
+        mcs_buf_b: Vec.filled(max_mcs, 0u64),
+        mps_scratch: Vec.filled(max_mcs, 0u32),
+        comb_idx: Vec.filled(MAX_FANIN, 0u64),
+        sample_buf: Vec.filled(max_samples, 0.0f64),
+    })
+}
+
+/// Allocates a `FtWorkspace` with default capacities (`DEFAULT_MAX_MCS`, `DEFAULT_MAX_SAMPLES`).
+pub fn FtWorkspace.create_default() -> FtWorkspace {
+    match FtWorkspace.create(DEFAULT_MAX_MCS, DEFAULT_MAX_SAMPLES) {
+        .Ok(ws) => ws,
+        .Err(_) => FtWorkspace {
+            max_mcs: 0u64,
+            max_samples: 0u64,
+            topo_order: [],
+            rem_children: [],
+            queue: [],
+            bool_vals: [],
+            naive_vals: [],
+            pb_dp: [],
+            node_words: [],
+            vote_dp: [],
+            truth_words: [],
+            lo_prob: [],
+            hi_prob: [],
+            joint_fail: [],
+            joint_work: [],
+            mcs_buf_a: [],
+            mcs_buf_b: [],
+            mps_scratch: [],
+            comb_idx: [],
+            sample_buf: [],
+        },
+    }
+}
+
+/// Fixed-capacity Fault Tree DAG supporting up to `MAX_BASIC = 16` basic events and `MAX_GATES = 32` gates.
+pub struct FaultTree {
+    pub node_count: u64,
+    pub basic_count: u64,
+    pub gate_count: u64,
+    pub top_node: u64,
+    pub kinds: Vec<GateKind>,
+    pub basic_index_of_node: Vec<u64>,
+    pub node_of_basic: Vec<u64>,
+    pub basic_probs: Vec<f64>,
+    pub child_counts: Vec<u64>,
+    pub children: Vec<u64>,
+}
+
+/// Allocates an empty fixed-capacity `FaultTree`.
+pub fn FaultTree.create() -> FaultTree {
+    FaultTree {
+        node_count: 0u64,
+        basic_count: 0u64,
+        gate_count: 0u64,
+        top_node: NO_NODE,
+        kinds: Vec.filled(MAX_NODES, GateKind.Or),
+        basic_index_of_node: Vec.filled(MAX_NODES, NO_NODE),
+        node_of_basic: Vec.filled(MAX_BASIC, NO_NODE),
+        basic_probs: Vec.filled(MAX_BASIC, 0.0f64),
+        child_counts: Vec.filled(MAX_NODES, 0u64),
+        children: Vec.filled(MAX_NODES * MAX_FANIN, NO_NODE),
+    }
+}
+
+/// Clears all nodes and edges in `ft` in place with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn FaultTree.reset(mut ft: FaultTree) {
+    ft.node_count = 0u64
+    ft.basic_count = 0u64
+    ft.gate_count = 0u64
+    ft.top_node = NO_NODE
+    for i in 0u64..MAX_NODES {
+        ft.basic_index_of_node[i] = NO_NODE
+        ft.child_counts[i] = 0u64
+    }
+    for i in 0u64..MAX_BASIC {
+        ft.node_of_basic[i] = NO_NODE
+        ft.basic_probs[i] = 0.0f64
+    }
+}
+
+/// Adds a basic failure event with probability `prob in [0, 1]` and returns its node ID.
+@budget(max_heap_allocs: 0)
+pub fn FaultTree.add_basic(mut ft: FaultTree, prob: f64) -> Result<u64, FtError> {
+    let p = check_prob(prob)?
+    if ft.basic_count >= MAX_BASIC || ft.node_count >= MAX_NODES {
+        return .Err(.CapacityExceeded)
+    }
+    let nid = ft.node_count
+    let bidx = ft.basic_count
+    ft.kinds[nid] = GateKind.BasicEvent(p)
+    ft.basic_index_of_node[nid] = bidx
+    ft.node_of_basic[bidx] = nid
+    ft.basic_probs[bidx] = p
+    ft.child_counts[nid] = 0u64
+    ft.node_count += 1u64
+    ft.basic_count += 1u64
+    ft.top_node = nid
+    .Ok(nid)
+}
+
+/// Adds a logic gate (`And`, `Or`, or `VoteKofN(k)` with `k >= 1`) and returns its node ID.
+@budget(max_heap_allocs: 0)
+pub fn FaultTree.add_gate(mut ft: FaultTree, kind: GateKind) -> Result<u64, FtError> {
+    match kind {
+        .BasicEvent(p) => return FaultTree.add_basic(mut ft, p),
+        .VoteKofN(k) => {
+            if k == 0u64 || k > MAX_FANIN {
+                return .Err(.InvalidKofN)
+            }
+        },
+        .And => {},
+        .Or => {},
+    }
+    if ft.gate_count >= MAX_GATES || ft.node_count >= MAX_NODES {
+        return .Err(.CapacityExceeded)
+    }
+    let nid = ft.node_count
+    ft.kinds[nid] = kind
+    ft.basic_index_of_node[nid] = NO_NODE
+    ft.child_counts[nid] = 0u64
+    ft.node_count += 1u64
+    ft.gate_count += 1u64
+    ft.top_node = nid
+    .Ok(nid)
+}
+
+/// Adds any `GateKind` node (basic event or logic gate) and returns its node ID.
+@budget(max_heap_allocs: 0)
+pub fn FaultTree.add_node(mut ft: FaultTree, kind: GateKind) -> Result<u64, FtError> {
+    FaultTree.add_gate(mut ft, kind)
+}
+
+/// Connects `parent` (a logic gate) to input node `child` (basic event or gate; shared children allowed).
+@budget(max_heap_allocs: 0)
+pub fn FaultTree.add_child(mut ft: FaultTree, parent: u64, child: u64) -> Result<(), FtError> {
+    if parent >= ft.node_count || child >= ft.node_count {
+        return .Err(.NodeNotFound)
+    }
+    match ft.kinds[parent] {
+        .BasicEvent(_) => return .Err(.InvalidGate),
+        _ => {},
+    }
+    let cnt = ft.child_counts[parent]
+    let base = parent * MAX_FANIN
+    for i in 0u64..cnt {
+        if ft.children[base + i] == child {
+            return .Err(.DuplicateChild)
+        }
+    }
+    if cnt >= MAX_FANIN {
+        return .Err(.CapacityExceeded)
+    }
+    ft.children[base + cnt] = child
+    ft.child_counts[parent] = cnt + 1u64
+    .Ok(())
+}
+
+/// Sets the designated top-event node of `ft`.
+@budget(max_heap_allocs: 0)
+pub fn FaultTree.set_top(mut ft: FaultTree, node: u64) -> Result<(), FtError> {
+    if node >= ft.node_count {
+        return .Err(.NodeNotFound)
+    }
+    ft.top_node = node
+    .Ok(())
+}
+
+/// Updates the failure probability of basic-event node `node` in place (zero allocations).
+@budget(max_heap_allocs: 0)
+pub fn FaultTree.set_basic_prob(mut ft: FaultTree, node: u64, prob: f64) -> Result<(), FtError> {
+    if node >= ft.node_count {
+        return .Err(.NodeNotFound)
+    }
+    let bidx = ft.basic_index_of_node[node]
+    if bidx == NO_NODE {
+        return .Err(.InvalidGate)
+    }
+    let p = check_prob(prob)?
+    ft.basic_probs[bidx] = p
+    ft.kinds[node] = GateKind.BasicEvent(p)
+    .Ok(())
+}
+
+/// Returns the compact basic-event bit index `0..basic_count` for basic-event node `node`.
+@budget(max_heap_allocs: 0)
+pub fn FaultTree.basic_index(ft: FaultTree, node: u64) -> Result<u64, FtError> {
+    if node >= ft.node_count {
+        return .Err(.NodeNotFound)
+    }
+    let bidx = ft.basic_index_of_node[node]
+    if bidx == NO_NODE {
+        return .Err(.InvalidGate)
+    }
+    .Ok(bidx)
+}
+
+/// Validates acyclicity and gate fan-in constraints of `ft`, writing a bottom-up topological order
+/// (children before parents) into `ws.topo_order[0..ft.node_count]`.
+@budget(max_heap_allocs: 0)
+pub fn validate_dag_into(ft: FaultTree, mut ws: FtWorkspace) -> Result<u64, FtError> {
+    if ft.node_count == 0u64 || ft.top_node == NO_NODE || ft.top_node >= ft.node_count {
+        return .Err(.EmptyTree)
+    }
+    if ws.topo_order.len() < MAX_NODES || ws.rem_children.len() < MAX_NODES || ws.queue.len() < MAX_NODES {
+        return .Err(.WorkspaceTooSmall)
+    }
+    for n in 0u64..ft.node_count {
+        let cc = ft.child_counts[n]
+        match ft.kinds[n] {
+            .BasicEvent(p) => {
+                let _ = check_prob(p)?
+                if cc != 0u64 {
+                    return .Err(.InvalidGate)
+                }
+            },
+            .And => {
+                if cc == 0u64 {
+                    return .Err(.InvalidGate)
+                }
+            },
+            .Or => {
+                if cc == 0u64 {
+                    return .Err(.InvalidGate)
+                }
+            },
+            .VoteKofN(k) => {
+                if k == 0u64 || cc == 0u64 || k > cc {
+                    return .Err(.InvalidKofN)
+                }
+            },
+        }
+        ws.rem_children[n] = cc
+    }
+
+    let q_head = 0u64
+    let q_tail = 0u64
+    for n in 0u64..ft.node_count {
+        if ws.rem_children[n] == 0u64 {
+            ws.queue[q_tail] = n
+            q_tail += 1u64
+        }
+    }
+
+    let topo_len = 0u64
+    while q_head < q_tail {
+        let u = ws.queue[q_head]
+        q_head += 1u64
+        ws.topo_order[topo_len] = u
+        topo_len += 1u64
+        for p in 0u64..ft.node_count {
+            let cc = ft.child_counts[p]
+            if cc == 0u64 {
+                continue
+            }
+            let base = p * MAX_FANIN
+            for j in 0u64..cc {
+                if ft.children[base + j] == u {
+                    if ws.rem_children[p] > 0u64 {
+                        ws.rem_children[p] -= 1u64
+                        if ws.rem_children[p] == 0u64 {
+                            ws.queue[q_tail] = p
+                            q_tail += 1u64
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    if topo_len != ft.node_count {
+        return .Err(.CycleDetected)
+    }
+    .Ok(topo_len)
+}
+
+/// Evaluates the fault tree boolean output for basic-event failure bitmask `basic_mask` in topological order.
+@budget(max_heap_allocs: 0)
+pub fn eval_boolean_topo(ft: FaultTree, basic_mask: u32, mut ws: FtWorkspace) -> Result<bool, FtError> {
+    let n_nodes = validate_dag_into(ft, mut ws)?
+    if ws.bool_vals.len() < MAX_NODES {
+        return .Err(.WorkspaceTooSmall)
+    }
+    let m64 = basic_mask.to_u64()
+    for idx in 0u64..n_nodes {
+        let node = ws.topo_order[idx]
+        let cc = ft.child_counts[node]
+        let base = node * MAX_FANIN
+        match ft.kinds[node] {
+            .BasicEvent(_) => {
+                let bidx = ft.basic_index_of_node[node]
+                ws.bool_vals[node] = if ((m64 >> bidx) & 1u64) != 0u64 { 1u8 } else { 0u8 }
+            },
+            .And => {
+                let acc = 1u8
+                for j in 0u64..cc {
+                    if ws.bool_vals[ft.children[base + j]] == 0u8 {
+                        acc = 0u8
+                        break
+                    }
+                }
+                ws.bool_vals[node] = acc
+            },
+            .Or => {
+                let acc = 0u8
+                for j in 0u64..cc {
+                    if ws.bool_vals[ft.children[base + j]] != 0u8 {
+                        acc = 1u8
+                        break
+                    }
+                }
+                ws.bool_vals[node] = acc
+            },
+            .VoteKofN(k) => {
+                let cnt = 0u64
+                for j in 0u64..cc {
+                    if ws.bool_vals[ft.children[base + j]] != 0u8 {
+                        cnt += 1u64
+                    }
+                }
+                ws.bool_vals[node] = if cnt >= k { 1u8 } else { 0u8 }
+            },
+        }
+    }
+    .Ok(ws.bool_vals[ft.top_node] != 0u8)
+}
+
+// ===========================================================================
+// 2. MOCUS Minimal Cut Sets / Minimal Path Sets & Absorption Minimization
+// ===========================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn insert_antichain_u64(
+    mut buf: Vec<u64>,
+    len: u64,
+    cap: u64,
+    cand: u64,
+) -> Result<u64, FtError> {
+    for i in 0u64..len {
+        let e = buf[i]
+        if (e & cand) == e {
+            return .Ok(len)
+        }
+    }
+    let new_len = len
+    let i = 0u64
+    while i < new_len {
+        let e = buf[i]
+        if (cand & e) == cand {
+            new_len -= 1u64
+            buf[i] = buf[new_len]
+        } else {
+            i += 1u64
+        }
+    }
+    if new_len >= cap {
+        return .Err(.CutSetOverflow)
+    }
+    buf[new_len] = cand
+    .Ok(new_len + 1u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sort_mcs_u32(mut masks: Vec<u32>, count: u64) {
+    for i in 1u64..count {
+        let key = masks[i]
+        let key_pop = mcs_popcount(key)
+        let j = i
+        while j > 0u64 {
+            let prev = masks[j - 1u64]
+            let prev_pop = mcs_popcount(prev)
+            if prev_pop > key_pop || (prev_pop == key_pop && prev > key) {
+                masks[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        masks[j] = key
+    }
+}
+
+/// Applies subsumption/absorption minimization (`A ⊆ B => drop B`) and deduplication in place,
+/// sorting the surviving minimal cut sets by cardinality then bitmask ascending.
+@budget(max_heap_allocs: 0)
+pub fn absorb_cut_sets_inplace(mut masks: Vec<u32>, count: u64) -> Result<u64, FtError> {
+    if count > masks.len() {
+        return .Err(.BufferTooSmall)
+    }
+    sort_mcs_u32(mut masks, count)
+    let kept = 0u64
+    for i in 0u64..count {
+        let cand = masks[i]
+        let subsumed = for j in 0u64..kept {
+            let prev = masks[j]
+            if (prev & cand) == prev {
+                break true
+            }
+        } else {
+            false
+        }
+        if !subsumed {
+            masks[kept] = cand
+            kept += 1u64
+        }
+    }
+    .Ok(kept)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_mocus_core(
+    ft: FaultTree,
+    dual: bool,
+    mut ws: FtWorkspace,
+    mut out_sets: Vec<u32>,
+) -> Result<u64, FtError> {
+    let n_nodes = validate_dag_into(ft, mut ws)?
+    let cap = ws.max_mcs
+    if ws.mcs_buf_a.len() < cap || ws.mcs_buf_b.len() < cap || ws.comb_idx.len() < MAX_FANIN {
+        return .Err(.WorkspaceTooSmall)
+    }
+    if cap == 0u64 {
+        return .Err(.WorkspaceTooSmall)
+    }
+
+    ws.mcs_buf_a[0u64] = 1u64 << ft.top_node
+    let cur_len = 1u64
+    let use_a = true
+
+    let rev = n_nodes
+    while rev > 0u64 {
+        rev -= 1u64
+        let g = ws.topo_order[rev]
+        let is_basic = match ft.kinds[g] {
+            .BasicEvent(_) => true,
+            _ => false,
+        }
+        if is_basic {
+            continue
+        }
+
+        let g_bit = 1u64 << g
+        let has_g = for i in 0u64..cur_len {
+            let mask = if use_a { ws.mcs_buf_a[i] } else { ws.mcs_buf_b[i] }
+            if (mask & g_bit) != 0u64 {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_g {
+            continue
+        }
+
+        let cc = ft.child_counts[g]
+        let base = g * MAX_FANIN
+        let eff_kind = if !dual {
+            ft.kinds[g]
+        } else {
+            match ft.kinds[g] {
+                .And => GateKind.Or,
+                .Or => GateKind.And,
+                .VoteKofN(k) => GateKind.VoteKofN(cc - k + 1u64),
+                .BasicEvent(p) => GateKind.BasicEvent(p),
+            }
+        }
+
+        let next_len = 0u64
+        let inv_g = bit_not_u64(g_bit)
+
+        for i in 0u64..cur_len {
+            let s = if use_a { ws.mcs_buf_a[i] } else { ws.mcs_buf_b[i] }
+            if (s & g_bit) == 0u64 {
+                if use_a {
+                    next_len = insert_antichain_u64(mut ws.mcs_buf_b, next_len, cap, s)?
+                } else {
+                    next_len = insert_antichain_u64(mut ws.mcs_buf_a, next_len, cap, s)?
+                }
+                continue
+            }
+            let s_rem = s & inv_g
+            match eff_kind {
+                .And => {
+                    let cand = s_rem
+                    for j in 0u64..cc {
+                        cand = cand | (1u64 << ft.children[base + j])
+                    }
+                    if use_a {
+                        next_len = insert_antichain_u64(mut ws.mcs_buf_b, next_len, cap, cand)?
+                    } else {
+                        next_len = insert_antichain_u64(mut ws.mcs_buf_a, next_len, cap, cand)?
+                    }
+                },
+                .Or => {
+                    for j in 0u64..cc {
+                        let cand = s_rem | (1u64 << ft.children[base + j])
+                        if use_a {
+                            next_len = insert_antichain_u64(mut ws.mcs_buf_b, next_len, cap, cand)?
+                        } else {
+                            next_len = insert_antichain_u64(mut ws.mcs_buf_a, next_len, cap, cand)?
+                        }
+                    }
+                },
+                .VoteKofN(k) => {
+                    for c_i in 0u64..k {
+                        ws.comb_idx[c_i] = c_i
+                    }
+                    let done = false
+                    while !done {
+                        let cand = s_rem
+                        for c_i in 0u64..k {
+                            cand = cand | (1u64 << ft.children[base + ws.comb_idx[c_i]])
+                        }
+                        if use_a {
+                            next_len = insert_antichain_u64(mut ws.mcs_buf_b, next_len, cap, cand)?
+                        } else {
+                            next_len = insert_antichain_u64(mut ws.mcs_buf_a, next_len, cap, cand)?
+                        }
+                        let pos = k
+                        let advanced = false
+                        while pos > 0u64 {
+                            pos -= 1u64
+                            if ws.comb_idx[pos] < cc - k + pos {
+                                ws.comb_idx[pos] += 1u64
+                                for nxt in (pos + 1u64)..k {
+                                    ws.comb_idx[nxt] = ws.comb_idx[nxt - 1u64] + 1u64
+                                }
+                                advanced = true
+                                break
+                            }
+                        }
+                        if !advanced {
+                            done = true
+                        }
+                    }
+                },
+                .BasicEvent(_) => {},
+            }
+        }
+        cur_len = next_len
+        use_a = !use_a
+    }
+
+    if out_sets.len() < cur_len {
+        return .Err(.BufferTooSmall)
+    }
+
+    for i in 0u64..cur_len {
+        let node_mask = if use_a { ws.mcs_buf_a[i] } else { ws.mcs_buf_b[i] }
+        let bmask = 0u32
+        for b in 0u64..ft.basic_count {
+            let nid = ft.node_of_basic[b]
+            if ((node_mask >> nid) & 1u64) != 0u64 {
+                bmask = bmask | (1u64 << b).to_u32()
+            }
+        }
+        out_sets[i] = bmask
+    }
+
+    absorb_cut_sets_inplace(mut out_sets, cur_len)
+}
+
+/// Extracts all Minimal Cut Sets (MCS) of `ft` via top-down MOCUS expansion and subsumption/absorption,
+/// writing `u32` basic-event bitmasks into `out_mcs` and returning the number of MCS found.
+@budget(max_heap_allocs: 0)
+pub fn extract_mcs_into(
+    ft: FaultTree,
+    mut ws: FtWorkspace,
+    mut out_mcs: Vec<u32>,
+) -> Result<u64, FtError> {
+    run_mocus_core(ft, false, mut ws, mut out_mcs)
+}
+
+/// Extracts all Minimal Path Sets (MPS) of `ft` via dual-tree MOCUS expansion,
+/// writing `u32` basic-event bitmasks into `out_mps` and returning the number of MPS found.
+@budget(max_heap_allocs: 0)
+pub fn extract_mps_into(
+    ft: FaultTree,
+    mut ws: FtWorkspace,
+    mut out_mps: Vec<u32>,
+) -> Result<u64, FtError> {
+    run_mocus_core(ft, true, mut ws, mut out_mps)
+}
+
+/// Upper and lower top-event probability bounds derived from Minimal Cut Sets and Minimal Path Sets.
+@derive(Copy)
+pub struct McsBounds {
+    pub mcs_count: u64,
+    pub mps_count: u64,
+    pub rare_event_raw: f64,
+    pub rare_event_upper: f64,
+    pub esary_proschan_upper: f64,
+    pub esary_proschan_lower: f64,
+    pub bonferroni_lower: f64,
+}
+
+/// Computes rare-event, Esary-Proschan upper/lower, and 2nd-order Bonferroni bounds from pre-extracted MCS and MPS.
+@budget(max_heap_allocs: 0)
+pub fn mcs_bounds_from_sets(
+    mcs: [u32],
+    mcs_count: u64,
+    mps: [u32],
+    mps_count: u64,
+    basic_probs: [f64],
+    basic_count: u64,
+) -> Result<McsBounds, FtError> {
+    if mcs_count > mcs.len() || mps_count > mps.len() || basic_count > MAX_BASIC || basic_probs.len() < basic_count {
+        return .Err(.BufferTooSmall)
+    }
+    for i in 0u64..basic_count {
+        let _ = check_prob(basic_probs[i])?
+    }
+
+    let rare_sum = 0.0f64
+    let ep_prod = 1.0f64
+    let max_single = 0.0f64
+    for i in 0u64..mcs_count {
+        let pc = mcs_prob(mcs[i], basic_probs, basic_count)?
+        rare_sum += pc
+        ep_prod *= (1.0f64 - pc)
+        if pc > max_single {
+            max_single = pc
+        }
+    }
+    let ep_upper = clamp01(1.0f64 - ep_prod)
+
+    let pair_sum = 0.0f64
+    for i in 0u64..mcs_count {
+        for j in (i + 1u64)..mcs_count {
+            let union_mask = mcs[i] | mcs[j]
+            let p_ij = mcs_prob(union_mask, basic_probs, basic_count)?
+            pair_sum += p_ij
+        }
+    }
+    let bonf_raw = rare_sum - pair_sum
+    let bonf_lower = clamp01(std.f64.max(max_single, bonf_raw))
+
+    let ep_lower = if mps_count == 0u64 {
+        0.0f64
+    } else {
+        let prod_mps = 1.0f64
+        for k in 0u64..mps_count {
+            let m = mps[k].to_u64()
+            let path_work = 1.0f64
+            for b in 0u64..basic_count {
+                if ((m >> b) & 1u64) != 0u64 {
+                    path_work *= (1.0f64 - basic_probs[b])
+                }
+            }
+            prod_mps *= (1.0f64 - path_work)
+        }
+        clamp01(prod_mps)
+    }
+
+    .Ok(McsBounds {
+        mcs_count: mcs_count,
+        mps_count: mps_count,
+        rare_event_raw: rare_sum,
+        rare_event_upper: clamp01(rare_sum),
+        esary_proschan_upper: ep_upper,
+        esary_proschan_lower: ep_lower,
+        bonferroni_lower: bonf_lower,
+    })
+}
+
+/// Extracts Minimal Cut Sets into `out_mcs`, extracts dual Minimal Path Sets in `ws`,
+/// and returns rare-event, Esary-Proschan upper/lower, and Bonferroni lower bounds.
+@budget(max_heap_allocs: 0)
+pub fn compute_mcs_bounds(
+    ft: FaultTree,
+    mut ws: FtWorkspace,
+    mut out_mcs: Vec<u32>,
+) -> Result<McsBounds, FtError> {
+    let mcs_count = extract_mcs_into(ft, mut ws, mut out_mcs)?
+    let mps_cap = ws.mps_scratch.len()
+    if mps_cap < ws.max_mcs {
+        return .Err(.WorkspaceTooSmall)
+    }
+    let mps_count = run_mocus_into_mps_scratch(ft, mut ws)?
+    mcs_bounds_from_sets(
+        out_mcs.view_of(),
+        mcs_count,
+        ws.mps_scratch.view_of(),
+        mps_count,
+        ft.basic_probs.view_of(),
+        ft.basic_count,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_mocus_into_mps_scratch(ft: FaultTree, mut ws: FtWorkspace) -> Result<u64, FtError> {
+    let n_nodes = validate_dag_into(ft, mut ws)?
+    let cap = ws.max_mcs
+    ws.mcs_buf_a[0u64] = 1u64 << ft.top_node
+    let cur_len = 1u64
+    let use_a = true
+
+    let rev = n_nodes
+    while rev > 0u64 {
+        rev -= 1u64
+        let g = ws.topo_order[rev]
+        let is_basic = match ft.kinds[g] {
+            .BasicEvent(_) => true,
+            _ => false,
+        }
+        if is_basic {
+            continue
+        }
+        let g_bit = 1u64 << g
+        let has_g = for i in 0u64..cur_len {
+            let mask = if use_a { ws.mcs_buf_a[i] } else { ws.mcs_buf_b[i] }
+            if (mask & g_bit) != 0u64 {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_g {
+            continue
+        }
+        let cc = ft.child_counts[g]
+        let base = g * MAX_FANIN
+        let eff_kind = match ft.kinds[g] {
+            .And => GateKind.Or,
+            .Or => GateKind.And,
+            .VoteKofN(k) => GateKind.VoteKofN(cc - k + 1u64),
+            .BasicEvent(p) => GateKind.BasicEvent(p),
+        }
+        let next_len = 0u64
+        let inv_g = bit_not_u64(g_bit)
+        for i in 0u64..cur_len {
+            let s = if use_a { ws.mcs_buf_a[i] } else { ws.mcs_buf_b[i] }
+            if (s & g_bit) == 0u64 {
+                if use_a {
+                    next_len = insert_antichain_u64(mut ws.mcs_buf_b, next_len, cap, s)?
+                } else {
+                    next_len = insert_antichain_u64(mut ws.mcs_buf_a, next_len, cap, s)?
+                }
+                continue
+            }
+            let s_rem = s & inv_g
+            match eff_kind {
+                .And => {
+                    let cand = s_rem
+                    for j in 0u64..cc {
+                        cand = cand | (1u64 << ft.children[base + j])
+                    }
+                    if use_a {
+                        next_len = insert_antichain_u64(mut ws.mcs_buf_b, next_len, cap, cand)?
+                    } else {
+                        next_len = insert_antichain_u64(mut ws.mcs_buf_a, next_len, cap, cand)?
+                    }
+                },
+                .Or => {
+                    for j in 0u64..cc {
+                        let cand = s_rem | (1u64 << ft.children[base + j])
+                        if use_a {
+                            next_len = insert_antichain_u64(mut ws.mcs_buf_b, next_len, cap, cand)?
+                        } else {
+                            next_len = insert_antichain_u64(mut ws.mcs_buf_a, next_len, cap, cand)?
+                        }
+                    }
+                },
+                .VoteKofN(k) => {
+                    for c_i in 0u64..k {
+                        ws.comb_idx[c_i] = c_i
+                    }
+                    let done = false
+                    while !done {
+                        let cand = s_rem
+                        for c_i in 0u64..k {
+                            cand = cand | (1u64 << ft.children[base + ws.comb_idx[c_i]])
+                        }
+                        if use_a {
+                            next_len = insert_antichain_u64(mut ws.mcs_buf_b, next_len, cap, cand)?
+                        } else {
+                            next_len = insert_antichain_u64(mut ws.mcs_buf_a, next_len, cap, cand)?
+                        }
+                        let pos = k
+                        let advanced = false
+                        while pos > 0u64 {
+                            pos -= 1u64
+                            if ws.comb_idx[pos] < cc - k + pos {
+                                ws.comb_idx[pos] += 1u64
+                                for nxt in (pos + 1u64)..k {
+                                    ws.comb_idx[nxt] = ws.comb_idx[nxt - 1u64] + 1u64
+                                }
+                                advanced = true
+                                break
+                            }
+                        }
+                        if !advanced {
+                            done = true
+                        }
+                    }
+                },
+                .BasicEvent(_) => {},
+            }
+        }
+        cur_len = next_len
+        use_a = !use_a
+    }
+
+    for i in 0u64..cur_len {
+        let node_mask = if use_a { ws.mcs_buf_a[i] } else { ws.mcs_buf_b[i] }
+        let bmask = 0u32
+        for b in 0u64..ft.basic_count {
+            let nid = ft.node_of_basic[b]
+            if ((node_mask >> nid) & 1u64) != 0u64 {
+                bmask = bmask | (1u64 << b).to_u32()
+            }
+        }
+        ws.mps_scratch[i] = bmask
+    }
+    absorb_cut_sets_inplace(mut ws.mps_scratch, cur_len)
+}
+
+// ===========================================================================
+// 3. Exact Truth-Table Evaluation, Naive Baseline & Importance Measures
+// ===========================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn basic_chunk_word(bidx: u64, base_state: u64) -> u64 {
+    if bidx == 0u64 {
+        0xAAAAAAAAAAAAAAAAu64
+    } else if bidx == 1u64 {
+        0xCCCCCCCCCCCCCCCCu64
+    } else if bidx == 2u64 {
+        0xF0F0F0F0F0F0F0F0u64
+    } else if bidx == 3u64 {
+        0xFF00FF00FF00FF00u64
+    } else if bidx == 4u64 {
+        0xFFFF0000FFFF0000u64
+    } else if bidx == 5u64 {
+        0xFFFFFFFF00000000u64
+    } else if ((base_state >> bidx) & 1u64) != 0u64 {
+        ALL_ONES_U64
+    } else {
+        0u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn build_truth_table_into(ft: FaultTree, n_nodes: u64, mut ws: FtWorkspace) -> u64 {
+    let n_basic = ft.basic_count
+    let n_states = 1u64 << n_basic
+    let n_words = (n_states + 63u64) / 64u64
+
+    for w in 0u64..n_words {
+        let base_state = w * 64u64
+        for idx in 0u64..n_nodes {
+            let node = ws.topo_order[idx]
+            let cc = ft.child_counts[node]
+            let cbase = node * MAX_FANIN
+            match ft.kinds[node] {
+                .BasicEvent(_) => {
+                    let bidx = ft.basic_index_of_node[node]
+                    ws.node_words[node] = basic_chunk_word(bidx, base_state)
+                },
+                .And => {
+                    let acc = ALL_ONES_U64
+                    for j in 0u64..cc {
+                        acc = acc & ws.node_words[ft.children[cbase + j]]
+                    }
+                    ws.node_words[node] = acc
+                },
+                .Or => {
+                    let acc = 0u64
+                    for j in 0u64..cc {
+                        acc = acc | ws.node_words[ft.children[cbase + j]]
+                    }
+                    ws.node_words[node] = acc
+                },
+                .VoteKofN(k) => {
+                    ws.vote_dp[0u64] = ALL_ONES_U64
+                    for t in 1u64..(k + 1u64) {
+                        ws.vote_dp[t] = 0u64
+                    }
+                    for j in 0u64..cc {
+                        let cw = ws.node_words[ft.children[cbase + j]]
+                        let t = k
+                        while t > 0u64 {
+                            ws.vote_dp[t] = ws.vote_dp[t] | (ws.vote_dp[t - 1u64] & cw)
+                            t -= 1u64
+                        }
+                    }
+                    ws.node_words[node] = ws.vote_dp[k]
+                },
+            }
+        }
+        let valid_bits = n_states - base_state
+        let tail_mask = if valid_bits >= 64u64 {
+            ALL_ONES_U64
+        } else {
+            (1u64 << valid_bits) - 1u64
+        }
+        ws.truth_words[w] = ws.node_words[ft.top_node] & tail_mask
+    }
+    n_words
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fill_prob_halves(
+    probs: [f64],
+    n_basic: u64,
+    override_idx: u64,
+    override_val: f64,
+    mut ws: FtWorkspace,
+) {
+    let lo_bits = if n_basic > 8u64 { 8u64 } else { n_basic }
+    let hi_bits = n_basic - lo_bits
+    let lo_sz = 1u64 << lo_bits
+    let hi_sz = 1u64 << hi_bits
+
+    ws.lo_prob[0u64] = 1.0f64
+    for b in 0u64..lo_bits {
+        let p = if b == override_idx { override_val } else { probs[b] }
+        let q = 1.0f64 - p
+        let step = 1u64 << b
+        for s in 0u64..step {
+            let base_p = ws.lo_prob[s]
+            ws.lo_prob[s] = base_p * q
+            ws.lo_prob[s + step] = base_p * p
+        }
+    }
+
+    ws.hi_prob[0u64] = 1.0f64
+    for b in 0u64..hi_bits {
+        let full_b = 8u64 + b
+        let p = if full_b == override_idx { override_val } else { probs[full_b] }
+        let q = 1.0f64 - p
+        let step = 1u64 << b
+        for s in 0u64..step {
+            let base_p = ws.hi_prob[s]
+            ws.hi_prob[s] = base_p * q
+            ws.hi_prob[s + step] = base_p * p
+        }
+    }
+    let _ = lo_sz
+    let _ = hi_sz
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sum_truth_table_prob(n_words: u64, ws: FtWorkspace) -> f64 {
+    let total = 0.0f64
+    for w in 0u64..n_words {
+        let word = ws.truth_words[w]
+        if word == 0u64 {
+            continue
+        }
+        let base = w * 64u64
+        let hi_idx = base >> 8u64
+        let hi_p = ws.hi_prob[hi_idx]
+        if hi_p == 0.0f64 {
+            continue
+        }
+        let lo_base = base & 255u64
+        let sub_sum = 0.0f64
+        for r in 0u64..64u64 {
+            if ((word >> r) & 1u64) != 0u64 {
+                sub_sum += ws.lo_prob[lo_base + r]
+            }
+        }
+        total += sub_sum * hi_p
+    }
+    clamp01(total)
+}
+
+/// Computes the exact top-event failure probability `P(T)` via bit-parallel truth-table enumeration
+/// over all `2^n` basic-event states (`n <= MAX_BASIC = 16`), accurately handling shared repeated events.
+@budget(max_heap_allocs: 0)
+pub fn top_prob_exact(ft: FaultTree, mut ws: FtWorkspace) -> Result<f64, FtError> {
+    let n_nodes = validate_dag_into(ft, mut ws)?
+    if ws.truth_words.len() < TRUTH_WORDS_LEN || ws.lo_prob.len() < HALF_TABLE_LEN || ws.hi_prob.len() < HALF_TABLE_LEN {
+        return .Err(.WorkspaceTooSmall)
+    }
+    let n_words = build_truth_table_into(ft, n_nodes, mut ws)
+    fill_prob_halves(ft.basic_probs.view_of(), ft.basic_count, NO_NODE, 0.0f64, mut ws)
+    .Ok(sum_truth_table_prob(n_words, ws))
+}
+
+/// Computes a naive gate-by-gate top-event probability assuming all gate inputs are statistically independent.
+/// Exact on pure trees without repeated basic events; biased on shared-cause DAGs and bridges.
+@budget(max_heap_allocs: 0)
+pub fn top_prob_naive_independent(ft: FaultTree, mut ws: FtWorkspace) -> Result<f64, FtError> {
+    let n_nodes = validate_dag_into(ft, mut ws)?
+    if ws.naive_vals.len() < MAX_NODES || ws.pb_dp.len() < (MAX_FANIN + 1u64) {
+        return .Err(.WorkspaceTooSmall)
+    }
+    for idx in 0u64..n_nodes {
+        let node = ws.topo_order[idx]
+        let cc = ft.child_counts[node]
+        let base = node * MAX_FANIN
+        match ft.kinds[node] {
+            .BasicEvent(p) => {
+                ws.naive_vals[node] = p
+            },
+            .And => {
+                let prod = 1.0f64
+                for j in 0u64..cc {
+                    prod *= ws.naive_vals[ft.children[base + j]]
+                }
+                ws.naive_vals[node] = prod
+            },
+            .Or => {
+                let prod_ok = 1.0f64
+                for j in 0u64..cc {
+                    prod_ok *= (1.0f64 - ws.naive_vals[ft.children[base + j]])
+                }
+                ws.naive_vals[node] = clamp01(1.0f64 - prod_ok)
+            },
+            .VoteKofN(k) => {
+                ws.pb_dp[0u64] = 1.0f64
+                for j in 1u64..(cc + 1u64) {
+                    ws.pb_dp[j] = 0.0f64
+                }
+                for c_i in 0u64..cc {
+                    let pc = ws.naive_vals[ft.children[base + c_i]]
+                    let qc = 1.0f64 - pc
+                    let j = c_i + 1u64
+                    while j > 0u64 {
+                        ws.pb_dp[j] = ws.pb_dp[j] * qc + ws.pb_dp[j - 1u64] * pc
+                        j -= 1u64
+                    }
+                    ws.pb_dp[0u64] = ws.pb_dp[0u64] * qc
+                }
+                let sum_ge_k = 0.0f64
+                for j in k..(cc + 1u64) {
+                    sum_ge_k += ws.pb_dp[j]
+                }
+                ws.naive_vals[node] = clamp01(sum_ge_k)
+            },
+        }
+    }
+    .Ok(ws.naive_vals[ft.top_node])
+}
+
+/// Exact component importance measures for a single basic event in a fault tree.
+@derive(Copy)
+pub struct ImportanceMeasure {
+    pub basic_idx: u32,
+    pub node_id: u32,
+    pub prob: f64,
+    pub prob_given_fail: f64,
+    pub prob_given_work: f64,
+    pub birnbaum: f64,
+    pub fussell_vesely: f64,
+    pub raw: f64,
+    pub rrw: f64,
+}
+
+/// Returns a zero-initialized `ImportanceMeasure` value suitable for preallocating output buffers.
+@budget(max_heap_allocs: 0)
+pub fn ImportanceMeasure.zero() -> ImportanceMeasure {
+    ImportanceMeasure {
+        basic_idx: 0u32,
+        node_id: ALL_ONES_U32,
+        prob: 0.0f64,
+        prob_given_fail: 0.0f64,
+        prob_given_work: 0.0f64,
+        birnbaum: 0.0f64,
+        fussell_vesely: 0.0f64,
+        raw: 1.0f64,
+        rrw: 1.0f64,
+    }
+}
+
+/// Computes Birnbaum (`I_B`), Fussell-Vesely (`I_FV`), Risk Achievement Worth (`RAW`),
+/// and Risk Reduction Worth (`RRW`) for every basic event into `out[0..ft.basic_count]`.
+/// Returns the exact top-event probability `P(T)`.
+@budget(max_heap_allocs: 0)
+pub fn compute_importance_into(
+    ft: FaultTree,
+    mut ws: FtWorkspace,
+    mut out: Vec<ImportanceMeasure>,
+) -> Result<f64, FtError> {
+    let n_nodes = validate_dag_into(ft, mut ws)?
+    let n_basic = ft.basic_count
+    if out.len() < n_basic {
+        return .Err(.BufferTooSmall)
+    }
+    if ws.truth_words.len() < TRUTH_WORDS_LEN || ws.joint_fail.len() < MAX_BASIC || ws.joint_work.len() < MAX_BASIC {
+        return .Err(.WorkspaceTooSmall)
+    }
+
+    let n_words = build_truth_table_into(ft, n_nodes, mut ws)
+    fill_prob_halves(ft.basic_probs.view_of(), n_basic, NO_NODE, 0.0f64, mut ws)
+
+    for b in 0u64..n_basic {
+        ws.joint_fail[b] = 0.0f64
+        ws.joint_work[b] = 0.0f64
+    }
+
+    let top_prob_acc = 0.0f64
+    for w in 0u64..n_words {
+        let word = ws.truth_words[w]
+        if word == 0u64 {
+            continue
+        }
+        let base = w * 64u64
+        let hi_p = ws.hi_prob[base >> 8u64]
+        if hi_p == 0.0f64 {
+            continue
+        }
+        let lo_base = base & 255u64
+        for r in 0u64..64u64 {
+            if ((word >> r) & 1u64) == 0u64 {
+                continue
+            }
+            let state = base + r
+            let sp = ws.lo_prob[lo_base + r] * hi_p
+            top_prob_acc += sp
+            for b in 0u64..n_basic {
+                if ((state >> b) & 1u64) != 0u64 {
+                    ws.joint_fail[b] += sp
+                } else {
+                    ws.joint_work[b] += sp
+                }
+            }
+        }
+    }
+    let q_sys = clamp01(top_prob_acc)
+
+    for b in 0u64..n_basic {
+        let p_i = ft.basic_probs[b]
+        let q1 = 0.0f64
+        let q0 = 0.0f64
+        if p_i > PROB_BOUNDARY_EPS && p_i < (1.0f64 - PROB_BOUNDARY_EPS) {
+            q1 = clamp01(ws.joint_fail[b] / p_i)
+            q0 = clamp01(ws.joint_work[b] / (1.0f64 - p_i))
+        } else {
+            fill_prob_halves(ft.basic_probs.view_of(), n_basic, b, 1.0f64, mut ws)
+            q1 = sum_truth_table_prob(n_words, ws)
+            fill_prob_halves(ft.basic_probs.view_of(), n_basic, b, 0.0f64, mut ws)
+            q0 = sum_truth_table_prob(n_words, ws)
+        }
+        let birnbaum = q1 - q0
+        let fv = if q_sys <= 0.0f64 {
+            0.0f64
+        } else {
+            clamp01((q_sys - q0) / q_sys)
+        }
+        let raw = if q_sys <= 0.0f64 {
+            if q1 <= 0.0f64 { 1.0f64 } else { std.f64.INFINITY }
+        } else {
+            q1 / q_sys
+        }
+        let rrw = if q0 <= 0.0f64 {
+            if q_sys <= 0.0f64 { 1.0f64 } else { std.f64.INFINITY }
+        } else {
+            q_sys / q0
+        }
+        out[b] = ImportanceMeasure {
+            basic_idx: b.to_u32(),
+            node_id: ft.node_of_basic[b].to_u32(),
+            prob: p_i,
+            prob_given_fail: q1,
+            prob_given_work: q0,
+            birnbaum: birnbaum,
+            fussell_vesely: fv,
+            raw: raw,
+            rrw: rrw,
+        }
+    }
+    .Ok(q_sys)
+}
+
+// ===========================================================================
+// 4. Parametric Lifetime & Survival Models (Exponential, Weibull, Rank Fit)
+// ===========================================================================
+
+/// Evaluates the Euler Gamma function `Gamma(z)` for `z > 0` via the 9-term Lanczos (`g = 7`) approximation.
+@budget(max_heap_allocs: 0)
+pub fn gamma_f64(z: f64) -> Result<f64, FtError> {
+    let zv = check_positive(z, .InvalidParam)?
+    if zv < 0.5f64 {
+        let sin_pi_z = std.f64.sin(std.f64.PI * zv)
+        let g_comp = gamma_f64(1.0f64 - zv)?
+        return .Ok(std.f64.PI / (sin_pi_z * g_comp))
+    }
+    let x = zv - 1.0f64
+    let a = 0.99999999999980993f64
+    a += 676.5203681218851f64 / (x + 1.0f64)
+    a -= 1259.1392167224028f64 / (x + 2.0f64)
+    a += 771.32342877765313f64 / (x + 3.0f64)
+    a -= 176.61502916214059f64 / (x + 4.0f64)
+    a += 12.507343278686905f64 / (x + 5.0f64)
+    a -= 0.13857109526572012f64 / (x + 6.0f64)
+    a += 9.9843695780195716e-6f64 / (x + 7.0f64)
+    a += 1.5056327351493116e-7f64 / (x + 8.0f64)
+    let t = x + 7.5f64
+    let val = SQRT_2PI * std.f64.pow(t, x + 0.5f64) * std.f64.exp(0.0f64 - t) * a
+    .Ok(val)
+}
+
+/// Constant-hazard Exponential lifetime distribution parameterized by failure rate `lambda > 0`.
+@derive(Copy)
+pub struct ExponentialModel {
+    pub lambda: f64,
+}
+
+/// Constructs a validated `ExponentialModel` with failure rate `lambda > 0`.
+@budget(max_heap_allocs: 0)
+pub fn ExponentialModel.create(lambda: f64) -> Result<ExponentialModel, FtError> {
+    let lam = check_positive(lambda, .InvalidParam)?
+    .Ok(ExponentialModel { lambda: lam })
+}
+
+/// Evaluates the probability density `f(t) = lambda * exp(-lambda * t)` at `t >= 0`.
+@budget(max_heap_allocs: 0)
+pub fn ExponentialModel.pdf(m: ExponentialModel, t: f64) -> Result<f64, FtError> {
+    let tv = check_nonneg(t, .InvalidTime)?
+    .Ok(m.lambda * std.f64.exp(0.0f64 - m.lambda * tv))
+}
+
+/// Evaluates the cumulative unreliability `F(t) = 1 - exp(-lambda * t)` at `t >= 0`.
+@budget(max_heap_allocs: 0)
+pub fn ExponentialModel.cdf(m: ExponentialModel, t: f64) -> Result<f64, FtError> {
+    let tv = check_nonneg(t, .InvalidTime)?
+    .Ok(clamp01(one_minus_exp_neg(m.lambda * tv)))
+}
+
+/// Evaluates the survival / reliability function `R(t) = exp(-lambda * t)` at `t >= 0`.
+@budget(max_heap_allocs: 0)
+pub fn ExponentialModel.reliability(m: ExponentialModel, t: f64) -> Result<f64, FtError> {
+    let tv = check_nonneg(t, .InvalidTime)?
+    .Ok(std.f64.exp(0.0f64 - m.lambda * tv))
+}
+
+/// Evaluates the instantaneous hazard rate `h(t) = lambda` at `t >= 0`.
+@budget(max_heap_allocs: 0)
+pub fn ExponentialModel.hazard(m: ExponentialModel, t: f64) -> Result<f64, FtError> {
+    let _ = check_nonneg(t, .InvalidTime)?
+    .Ok(m.lambda)
+}
+
+/// Returns the Mean Time To Failure `MTTF = 1 / lambda`.
+@budget(max_heap_allocs: 0)
+pub fn ExponentialModel.mttf(m: ExponentialModel) -> f64 {
+    1.0f64 / m.lambda
+}
+
+/// Returns the `p`-quantile failure time (`p in [0, 1)`) where `F(t) = p`.
+@budget(max_heap_allocs: 0)
+pub fn ExponentialModel.quantile(m: ExponentialModel, p: f64) -> Result<f64, FtError> {
+    let pv = check_prob(p)?
+    if pv >= 1.0f64 {
+        return .Err(.InvalidProbability)
+    }
+    if pv == 0.0f64 {
+        return .Ok(0.0f64)
+    }
+    .Ok((0.0f64 - std.f64.ln(1.0f64 - pv)) / m.lambda)
+}
+
+/// Returns the B10 life (time at which 10% of units have failed).
+@budget(max_heap_allocs: 0)
+pub fn ExponentialModel.b10(m: ExponentialModel) -> f64 {
+    (0.0f64 - std.f64.ln(0.9f64)) / m.lambda
+}
+
+/// Returns the B50 median life (`ln(2) / lambda`).
+@budget(max_heap_allocs: 0)
+pub fn ExponentialModel.b50(m: ExponentialModel) -> f64 {
+    (0.0f64 - std.f64.ln(0.5f64)) / m.lambda
+}
+
+/// Two-parameter Weibull lifetime distribution with shape `beta > 0` and scale (characteristic life) `eta > 0`.
+@derive(Copy)
+pub struct WeibullModel {
+    pub beta: f64,
+    pub eta: f64,
+}
+
+/// Constructs a validated `WeibullModel` with shape `beta > 0` and scale `eta > 0`.
+@budget(max_heap_allocs: 0)
+pub fn WeibullModel.create(beta: f64, eta: f64) -> Result<WeibullModel, FtError> {
+    let b = check_positive(beta, .InvalidParam)?
+    let e = check_positive(eta, .InvalidParam)?
+    .Ok(WeibullModel { beta: b, eta: e })
+}
+
+/// Evaluates the Weibull PDF `f(t) = (beta / eta) * (t / eta)^(beta - 1) * exp(-(t / eta)^beta)` at `t >= 0`.
+@budget(max_heap_allocs: 0)
+pub fn WeibullModel.pdf(m: WeibullModel, t: f64) -> Result<f64, FtError> {
+    let tv = check_nonneg(t, .InvalidTime)?
+    if tv == 0.0f64 {
+        if m.beta > 1.0f64 {
+            return .Ok(0.0f64)
+        } else if m.beta == 1.0f64 {
+            return .Ok(1.0f64 / m.eta)
+        } else {
+            return .Ok(std.f64.INFINITY)
+        }
+    }
+    let ratio = tv / m.eta
+    let u = std.f64.pow(ratio, m.beta)
+    .Ok((m.beta / m.eta) * std.f64.pow(ratio, m.beta - 1.0f64) * std.f64.exp(0.0f64 - u))
+}
+
+/// Evaluates the Weibull CDF / unreliability `F(t) = 1 - exp(-(t / eta)^beta)` at `t >= 0`.
+@budget(max_heap_allocs: 0)
+pub fn WeibullModel.cdf(m: WeibullModel, t: f64) -> Result<f64, FtError> {
+    let tv = check_nonneg(t, .InvalidTime)?
+    if tv == 0.0f64 {
+        return .Ok(0.0f64)
+    }
+    let u = std.f64.pow(tv / m.eta, m.beta)
+    .Ok(clamp01(one_minus_exp_neg(u)))
+}
+
+/// Evaluates the Weibull survival / reliability function `R(t) = exp(-(t / eta)^beta)` at `t >= 0`.
+@budget(max_heap_allocs: 0)
+pub fn WeibullModel.reliability(m: WeibullModel, t: f64) -> Result<f64, FtError> {
+    let tv = check_nonneg(t, .InvalidTime)?
+    if tv == 0.0f64 {
+        return .Ok(1.0f64)
+    }
+    let u = std.f64.pow(tv / m.eta, m.beta)
+    .Ok(std.f64.exp(0.0f64 - u))
+}
+
+/// Evaluates the Weibull hazard rate `h(t) = (beta / eta) * (t / eta)^(beta - 1)` at `t >= 0`.
+@budget(max_heap_allocs: 0)
+pub fn WeibullModel.hazard(m: WeibullModel, t: f64) -> Result<f64, FtError> {
+    let tv = check_nonneg(t, .InvalidTime)?
+    if tv == 0.0f64 {
+        if m.beta > 1.0f64 {
+            return .Ok(0.0f64)
+        } else if m.beta == 1.0f64 {
+            return .Ok(1.0f64 / m.eta)
+        } else {
+            return .Ok(std.f64.INFINITY)
+        }
+    }
+    .Ok((m.beta / m.eta) * std.f64.pow(tv / m.eta, m.beta - 1.0f64))
+}
+
+/// Returns the Weibull Mean Time To Failure `MTTF = eta * Gamma(1 + 1 / beta)`.
+@budget(max_heap_allocs: 0)
+pub fn WeibullModel.mttf(m: WeibullModel) -> Result<f64, FtError> {
+    let g = gamma_f64(1.0f64 + 1.0f64 / m.beta)?
+    .Ok(m.eta * g)
+}
+
+/// Returns the Weibull `p`-quantile (`B_p` life) `eta * (-ln(1 - p))^(1 / beta)` for `p in [0, 1)`.
+@budget(max_heap_allocs: 0)
+pub fn WeibullModel.quantile(m: WeibullModel, p: f64) -> Result<f64, FtError> {
+    let pv = check_prob(p)?
+    if pv >= 1.0f64 {
+        return .Err(.InvalidProbability)
+    }
+    if pv == 0.0f64 {
+        return .Ok(0.0f64)
+    }
+    .Ok(m.eta * std.f64.pow(0.0f64 - std.f64.ln(1.0f64 - pv), 1.0f64 / m.beta))
+}
+
+/// Returns the Weibull B10 life (10% unreliability quantile).
+@budget(max_heap_allocs: 0)
+pub fn WeibullModel.b10(m: WeibullModel) -> f64 {
+    m.eta * std.f64.pow(0.0f64 - std.f64.ln(0.9f64), 1.0f64 / m.beta)
+}
+
+/// Returns the Weibull B50 median life (`eta * (ln 2)^(1 / beta)`).
+@budget(max_heap_allocs: 0)
+pub fn WeibullModel.b50(m: WeibullModel) -> f64 {
+    m.eta * std.f64.pow(0.0f64 - std.f64.ln(0.5f64), 1.0f64 / m.beta)
+}
+
+/// Result of Weibull median-rank least-squares parameter estimation.
+@derive(Copy)
+pub struct WeibullFit {
+    pub model: WeibullModel,
+    pub r_squared: f64,
+    pub sample_count: u64,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn heapsort_f64_inplace(mut a: Vec<f64>, n: u64) {
+    if n < 2u64 {
+        return
+    }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        let root = start
+        while root * 2u64 + 1u64 < n {
+            let child = root * 2u64 + 1u64
+            let swap_i = root
+            if a[swap_i] < a[child] {
+                swap_i = child
+            }
+            if child + 1u64 < n && a[swap_i] < a[child + 1u64] {
+                swap_i = child + 1u64
+            }
+            if swap_i == root {
+                break
+            }
+            let tmp = a[root]
+            a[root] = a[swap_i]
+            a[swap_i] = tmp
+            root = swap_i
+        }
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = a[end]
+        a[end] = a[0u64]
+        a[0u64] = tmp
+        let root = 0u64
+        while root * 2u64 + 1u64 < end {
+            let child = root * 2u64 + 1u64
+            let swap_i = root
+            if a[swap_i] < a[child] {
+                swap_i = child
+            }
+            if child + 1u64 < end && a[swap_i] < a[child + 1u64] {
+                swap_i = child + 1u64
+            }
+            if swap_i == root {
+                break
+            }
+            let tmp2 = a[root]
+            a[root] = a[swap_i]
+            a[swap_i] = tmp2
+            root = swap_i
+        }
+    }
+}
+
+/// Estimates Weibull `(beta, eta)` from positive failure times using Bernard's median ranks
+/// `F_i = (i - 0.3) / (n + 0.4)` and ordinary least-squares regression in Weibull coordinates
+/// `y_i = ln(-ln(1 - F_i)) = beta * ln(t_i) - beta * ln(eta)` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn weibull_fit_median_rank(times: [f64], mut ws: FtWorkspace) -> Result<WeibullFit, FtError> {
+    let n = times.len()
+    if n < 2u64 {
+        return .Err(.InsufficientSamples)
+    }
+    if n > ws.sample_buf.len() {
+        return .Err(.WorkspaceTooSmall)
+    }
+    for i in 0u64..n {
+        let tv = check_positive(times[i], .InvalidTime)?
+        ws.sample_buf[i] = tv
+    }
+    heapsort_f64_inplace(mut ws.sample_buf, n)
+
+    let nf = n.to_f64()
+    let mean_x = 0.0f64
+    let mean_y = 0.0f64
+    for i in 0u64..n {
+        let rank = (i + 1u64).to_f64()
+        let f_i = (rank - 0.3f64) / (nf + 0.4f64)
+        mean_x += std.f64.ln(ws.sample_buf[i])
+        mean_y += std.f64.ln(0.0f64 - std.f64.ln(1.0f64 - f_i))
+    }
+    mean_x /= nf
+    mean_y /= nf
+
+    let s_xx = 0.0f64
+    let s_xy = 0.0f64
+    let s_yy = 0.0f64
+    for i in 0u64..n {
+        let rank = (i + 1u64).to_f64()
+        let f_i = (rank - 0.3f64) / (nf + 0.4f64)
+        let dx = std.f64.ln(ws.sample_buf[i]) - mean_x
+        let dy = std.f64.ln(0.0f64 - std.f64.ln(1.0f64 - f_i)) - mean_y
+        s_xx += dx * dx
+        s_xy += dx * dy
+        s_yy += dy * dy
+    }
+    if s_xx <= DEGEN_EPS || s_yy <= DEGEN_EPS || s_xy <= DEGEN_EPS {
+        return .Err(.DegenerateData)
+    }
+    let beta = s_xy / s_xx
+    let intercept = mean_y - beta * mean_x
+    let eta = std.f64.exp((0.0f64 - intercept) / beta)
+    let model = WeibullModel.create(beta, eta)?
+    let r2 = clamp01((s_xy * s_xy) / (s_xx * s_yy))
+    .Ok(WeibullFit {
+        model: model,
+        r_squared: r2,
+        sample_count: n,
+    })
+}
+
+// ===========================================================================
+// 5. Repairable k-out-of-n Markov Availability & Transient 2-State A(t)
+// ===========================================================================
+
+/// Steady-state availability metrics for a repairable `k`-out-of-`n`:G Markov system.
+pub struct MarkovAvailability {
+    pub k: u64,
+    pub n: u64,
+    pub crews: u64,
+    pub a_ss: f64,
+    pub u_ss: f64,
+    pub failure_freq: f64,
+    pub mtbf: f64,
+    pub mttr: f64,
+    pub cycle_time: f64,
+}
+
+/// Computes exact steady-state availability `A_ss`, unavailability `U_ss`, system failure frequency,
+/// `MTBF` (mean operating time between failures), and `MTTR` (mean down time) for a repairable
+/// `k`-out-of-`n`:G active-redundant system with `crews` parallel repair channels (`1 <= crews <= n`).
+@budget(max_heap_allocs: 0)
+pub fn k_of_n_availability_crews(
+    k: u64,
+    n: u64,
+    lambda: f64,
+    mu: f64,
+    crews: u64,
+) -> Result<MarkovAvailability, FtError> {
+    if k == 0u64 || n == 0u64 || k > n || n > MAX_MARKOV_N || crews == 0u64 || crews > n {
+        return .Err(.InvalidKofN)
+    }
+    let lam = check_positive(lambda, .InvalidParam)?
+    let muv = check_positive(mu, .InvalidParam)?
+
+    // Log-space birth-death steady-state pass 1: locate max log-weight for overflow-free normalization.
+    let cur_log = 0.0f64
+    let max_log = 0.0f64
+    for i in 1u64..(n + 1u64) {
+        let working_prev = (n - (i - 1u64)).to_f64()
+        let active_crews = if i < crews { i.to_f64() } else { crews.to_f64() }
+        cur_log += std.f64.ln(working_prev * lam) - std.f64.ln(active_crews * muv)
+        if cur_log > max_log {
+            max_log = cur_log
+        }
+    }
+
+    // Pass 2: sum UP states (0..=n-k) and DOWN states (n-k+1..=n) directly without 1 - A cancellation.
+    let boundary = n - k
+    let sum_up = std.f64.exp(0.0f64 - max_log)
+    let sum_down = 0.0f64
+    let w_boundary = if boundary == 0u64 { sum_up } else { 0.0f64 }
+    cur_log = 0.0f64
+    for i in 1u64..(n + 1u64) {
+        let working_prev = (n - (i - 1u64)).to_f64()
+        let active_crews = if i < crews { i.to_f64() } else { crews.to_f64() }
+        cur_log += std.f64.ln(working_prev * lam) - std.f64.ln(active_crews * muv)
+        let w = std.f64.exp(cur_log - max_log)
+        if i <= boundary {
+            sum_up += w
+        } else {
+            sum_down += w
+        }
+        if i == boundary {
+            w_boundary = w
+        }
+    }
+
+    let total = sum_up + sum_down
+    let a_ss = clamp01(sum_up / total)
+    let u_ss = clamp01(sum_down / total)
+    let rate_out = k.to_f64() * lam
+    let pi_boundary = w_boundary / total
+    let failure_freq = pi_boundary * rate_out
+    let mtbf = sum_up / (w_boundary * rate_out)
+    let mttr = sum_down / (w_boundary * rate_out)
+    let cycle_time = mtbf + mttr
+
+    .Ok(MarkovAvailability {
+        k: k,
+        n: n,
+        crews: crews,
+        a_ss: a_ss,
+        u_ss: u_ss,
+        failure_freq: failure_freq,
+        mtbf: mtbf,
+        mttr: mttr,
+        cycle_time: cycle_time,
+    })
+}
+
+/// Computes exact steady-state Markov availability metrics for a repairable `k`-out-of-`n`:G
+/// system with independent parallel repair (`crews = n`).
+@budget(max_heap_allocs: 0)
+pub fn k_of_n_availability(k: u64, n: u64, lambda: f64, mu: f64) -> Result<MarkovAvailability, FtError> {
+    k_of_n_availability_crews(k, n, lambda, mu, n)
+}
+
+/// Evaluates the exact transient 2-state point availability `A(t)` at time `t >= 0`
+/// given initial availability `a0 in [0, 1]`, failure rate `lambda >= 0`, and repair rate `mu >= 0` (`lambda + mu > 0`).
+@budget(max_heap_allocs: 0)
+pub fn transient_availability_2state_from(
+    lambda: f64,
+    mu: f64,
+    t: f64,
+    a0: f64,
+) -> Result<f64, FtError> {
+    let lam = check_nonneg(lambda, .InvalidParam)?
+    let muv = check_nonneg(mu, .InvalidParam)?
+    let tv = check_nonneg(t, .InvalidTime)?
+    let init = check_prob(a0)?
+    let rate_sum = lam + muv
+    if rate_sum <= 0.0f64 {
+        return .Err(.InvalidParam)
+    }
+    let a_ss = muv / rate_sum
+    let val = a_ss + (init - a_ss) * std.f64.exp(0.0f64 - rate_sum * tv)
+    .Ok(clamp01(val))
+}
+
+/// Evaluates the exact transient 2-state point availability `A(t)` starting UP (`A(0) = 1.0`).
+@budget(max_heap_allocs: 0)
+pub fn transient_availability_2state(lambda: f64, mu: f64, t: f64) -> Result<f64, FtError> {
+    transient_availability_2state_from(lambda, mu, t, 1.0f64)
+}
+
+/// Evaluates the exact interval (average) 2-state availability `(1 / T) * integral_0^T A(t) dt`.
+@budget(max_heap_allocs: 0)
+pub fn interval_availability_2state(
+    lambda: f64,
+    mu: f64,
+    duration: f64,
+    a0: f64,
+) -> Result<f64, FtError> {
+    let lam = check_nonneg(lambda, .InvalidParam)?
+    let muv = check_nonneg(mu, .InvalidParam)?
+    let dur = check_nonneg(duration, .InvalidTime)?
+    let init = check_prob(a0)?
+    let rate_sum = lam + muv
+    if rate_sum <= 0.0f64 {
+        return .Err(.InvalidParam)
+    }
+    if dur == 0.0f64 {
+        return .Ok(init)
+    }
+    let a_ss = muv / rate_sum
+    let x = rate_sum * dur
+    let decay_avg = one_minus_exp_neg(x) / x
+    .Ok(clamp01(a_ss + (init - a_ss) * decay_avg))
+}
+
+// ===========================================================================
+// 6. Deterministic Footprint & State Hash
+// ===========================================================================
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u64(h: u64, v: u64) -> u64 {
+    let x = h ^ v
+    x * FNV64_PRIME
+}
+
+/// Returns the deterministic preallocated buffer footprint in bytes of `ft` and `ws`.
+@budget(max_heap_allocs: 0)
+pub fn ft_footprint_bytes(ft: FaultTree, ws: FtWorkspace) -> u64 {
+    let ft_bytes = ft.kinds.len() * 16u64
+        + ft.basic_index_of_node.len() * 8u64
+        + ft.node_of_basic.len() * 8u64
+        + ft.basic_probs.len() * 8u64
+        + ft.child_counts.len() * 8u64
+        + ft.children.len() * 8u64
+    let ws_bytes = ws.topo_order.len() * 8u64
+        + ws.rem_children.len() * 8u64
+        + ws.queue.len() * 8u64
+        + ws.bool_vals.len()
+        + ws.naive_vals.len() * 8u64
+        + ws.pb_dp.len() * 8u64
+        + ws.node_words.len() * 8u64
+        + ws.vote_dp.len() * 8u64
+        + ws.truth_words.len() * 8u64
+        + ws.lo_prob.len() * 8u64
+        + ws.hi_prob.len() * 8u64
+        + ws.joint_fail.len() * 8u64
+        + ws.joint_work.len() * 8u64
+        + ws.mcs_buf_a.len() * 8u64
+        + ws.mcs_buf_b.len() * 8u64
+        + ws.mps_scratch.len() * 4u64
+        + ws.comb_idx.len() * 8u64
+        + ws.sample_buf.len() * 8u64
+    ft_bytes + ws_bytes
+}
+
+/// Computes a deterministic zero-allocation FNV-1a structural & probability hash of `ft`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn ft_state_hash(ft: FaultTree) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, ft.node_count)
+    h = fnv_mix_u64(h, ft.basic_count)
+    h = fnv_mix_u64(h, ft.gate_count)
+    h = fnv_mix_u64(h, ft.top_node)
+    for n in 0u64..ft.node_count {
+        let tag = match ft.kinds[n] {
+            .BasicEvent(_) => 1u64,
+            .And => 2u64,
+            .Or => 3u64,
+            .VoteKofN(k) => 100u64 + k,
+        }
+        h = fnv_mix_u64(h, tag)
+        let cc = ft.child_counts[n]
+        h = fnv_mix_u64(h, cc)
+        let base = n * MAX_FANIN
+        for j in 0u64..cc {
+            h = fnv_mix_u64(h, ft.children[base + j])
+        }
+    }
+    for b in 0u64..ft.basic_count {
+        let scaled = std.f64.round(ft.basic_probs[b] * 1.0e12f64)
+        let q = if scaled < 0.0f64 { 0u64 } else { scaled.to_u64() }
+        h = fnv_mix_u64(h, q)
+    }
+    h
+}

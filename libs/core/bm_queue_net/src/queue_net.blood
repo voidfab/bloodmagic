@@ -1,0 +1,1689 @@
+// SPDX-License-Identifier: MIT
+namespace bm_queue_net
+
+/// Maximum number of stations supported in open Jackson and closed Gordon-Newell networks.
+pub const MAX_NODES: u64 = 16u64
+/// Maximum customer population supported by the exact closed-network MVA solver.
+pub const MAX_POPULATION: u64 = 128u64
+/// Default upper bound on server count during SLA server sizing searches.
+pub const DEFAULT_MAX_SLA_SERVERS: u64 = 4096u64
+
+priv const PIVOT_EPS: f64 = 1.0e-13f64
+priv const PROB_EPS: f64 = 1.0e-12f64
+priv const ROUTING_RESIDUAL_EPS: f64 = 1.0e-9f64
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+
+/// Validation, stability, and numerical errors returned by `bm_queue_net`.
+@derive(Copy, Eq, Show)
+pub enum QueueError {
+    NonFinite,
+    InvalidRate,
+    InvalidServers,
+    InvalidCapacity,
+    InvalidParam,
+    UnstableSystem,
+    SlaUnachievable,
+    InvalidRoutingMatrix,
+    ClosedTrappingClass,
+    SingularMatrix,
+    IndexOutOfBounds,
+    BufferTooSmall,
+    ZeroDemand,
+}
+
+/// Returns a canonical lowercase label for `err`.
+@budget(max_heap_allocs: 0)
+pub fn QueueError.label(err: QueueError) -> str {
+    match err {
+        .NonFinite => "non_finite",
+        .InvalidRate => "invalid_rate",
+        .InvalidServers => "invalid_servers",
+        .InvalidCapacity => "invalid_capacity",
+        .InvalidParam => "invalid_param",
+        .UnstableSystem => "unstable_system",
+        .SlaUnachievable => "sla_unachievable",
+        .InvalidRoutingMatrix => "invalid_routing_matrix",
+        .ClosedTrappingClass => "closed_trapping_class",
+        .SingularMatrix => "singular_matrix",
+        .IndexOutOfBounds => "index_out_of_bounds",
+        .BufferTooSmall => "buffer_too_small",
+        .ZeroDemand => "zero_demand",
+    }
+}
+
+/// Service discipline class for a station in a closed Gordon-Newell queueing network.
+@derive(Copy, Eq, Show)
+pub enum StationKind {
+    LoadIndependent,
+    Delay,
+}
+
+/// Returns a canonical lowercase label for `kind`.
+@budget(max_heap_allocs: 0)
+pub fn StationKind.label(kind: StationKind) -> str {
+    match kind {
+        .LoadIndependent => "load_independent",
+        .Delay => "delay",
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn station_kind_to_u8(kind: StationKind) -> u8 {
+    match kind {
+        .LoadIndependent => 0u8,
+        .Delay => 1u8,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn station_kind_from_u8(raw: u8) -> StationKind {
+    if raw == 0u8 {
+        .LoadIndependent
+    } else {
+        .Delay
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_finite(v: f64) -> Result<f64, QueueError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFinite)
+    }
+    .Ok(v)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_positive(v: f64, err: QueueError) -> Result<f64, QueueError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFinite)
+    }
+    if v <= 0.0f64 {
+        return .Err(err)
+    }
+    .Ok(v)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_nonneg(v: f64, err: QueueError) -> Result<f64, QueueError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFinite)
+    }
+    if v < 0.0f64 {
+        return .Err(err)
+    }
+    .Ok(v)
+}
+
+// ===========================================================================
+// 1. Single-Station Closed-Form & Approximate Queueing Solvers
+// ===========================================================================
+
+/// Steady-state performance metrics for a single queueing station.
+pub struct StationMetrics {
+    pub lambda_eff: f64,
+    pub mu: f64,
+    pub servers: u64,
+    pub rho: f64,
+    pub p0: f64,
+    pub p_wait: f64,
+    pub p_block: f64,
+    pub l: f64,
+    pub l_q: f64,
+    pub w: f64,
+    pub w_q: f64,
+}
+
+/// Evaluates the Erlang-B blocking probability `B(servers, offered_load)` using the
+/// overflow-free recurrence `B(k, a) = a * B(k - 1, a) / (k + a * B(k - 1, a))`.
+@budget(max_heap_allocs: 0)
+pub fn erlang_b(offered_load: f64, servers: u64) -> Result<f64, QueueError> {
+    let a = check_nonneg(offered_load, .InvalidRate)?
+    if servers == 0u64 {
+        return .Err(.InvalidServers)
+    }
+    if a == 0.0f64 {
+        return .Ok(0.0f64)
+    }
+    let b = 1.0f64
+    for k in 1u64..(servers + 1u64) {
+        let ab = a * b
+        b = ab / (k.to_f64() + ab)
+    }
+    .Ok(b)
+}
+
+/// Evaluates the Erlang-C queueing probability `C(servers, offered_load)` for an
+/// M/M/c system from the overflow-free Erlang-B identity `C = B / (1 - rho * (1 - B))`.
+@budget(max_heap_allocs: 0)
+pub fn erlang_c(offered_load: f64, servers: u64) -> Result<f64, QueueError> {
+    let a = check_nonneg(offered_load, .InvalidRate)?
+    if servers == 0u64 {
+        return .Err(.InvalidServers)
+    }
+    let c_f = servers.to_f64()
+    if a >= c_f {
+        return .Err(.UnstableSystem)
+    }
+    if a == 0.0f64 {
+        return .Ok(0.0f64)
+    }
+    let b = erlang_b(a, servers)?
+    let rho = a / c_f
+    let denom = 1.0f64 - rho * (1.0f64 - b)
+    if denom <= 0.0f64 {
+        return .Err(.UnstableSystem)
+    }
+    .Ok(b / denom)
+}
+
+/// Computes the exact M/M/c waiting-time cumulative distribution `P(W_q <= target_wait)`.
+@budget(max_heap_allocs: 0)
+pub fn mmc_wait_cdf(
+    lambda: f64,
+    mu: f64,
+    servers: u64,
+    target_wait: f64,
+) -> Result<f64, QueueError> {
+    let lam = check_nonneg(lambda, .InvalidRate)?
+    let m = check_positive(mu, .InvalidRate)?
+    let t = check_nonneg(target_wait, .InvalidParam)?
+    if servers == 0u64 {
+        return .Err(.InvalidServers)
+    }
+    let c_f = servers.to_f64()
+    let cap_rate = c_f * m
+    if lam >= cap_rate {
+        return .Err(.UnstableSystem)
+    }
+    if lam == 0.0f64 {
+        return .Ok(1.0f64)
+    }
+    let c_prob = erlang_c(lam / m, servers)?
+    let exponent = 0.0f64 - (cap_rate - lam) * t
+    let tail = c_prob * std.f64.exp(exponent)
+    let cdf = 1.0f64 - tail
+    .Ok(std.f64.max(0.0f64, std.f64.min(1.0f64, cdf)))
+}
+
+/// Finds the minimum server count `c` in `1..=max_servers` satisfying the M/M/c SLA
+/// `P(W_q <= target_wait) >= target_prob` using an incremental O(c) Erlang-B recurrence.
+@budget(max_heap_allocs: 0)
+pub fn min_servers_for_sla(
+    lambda: f64,
+    mu: f64,
+    target_wait: f64,
+    target_prob: f64,
+    max_servers: u64,
+) -> Result<u64, QueueError> {
+    let lam = check_nonneg(lambda, .InvalidRate)?
+    let m = check_positive(mu, .InvalidRate)?
+    let t = check_nonneg(target_wait, .InvalidParam)?
+    let p_target = check_finite(target_prob)?
+    if p_target <= 0.0f64 || p_target >= 1.0f64 {
+        return .Err(.InvalidParam)
+    }
+    if max_servers == 0u64 {
+        return .Err(.InvalidServers)
+    }
+    if lam == 0.0f64 {
+        return .Ok(1u64)
+    }
+    let a = lam / m
+    let b = 1.0f64
+    for c in 1u64..(max_servers + 1u64) {
+        let c_f = c.to_f64()
+        let ab = a * b
+        b = ab / (c_f + ab)
+        if c_f > a {
+            let rho = a / c_f
+            let denom = 1.0f64 - rho * (1.0f64 - b)
+            if denom > 0.0f64 {
+                let c_prob = b / denom
+                let tail = c_prob * std.f64.exp(0.0f64 - (c_f * m - lam) * t)
+                if 1.0f64 - tail >= p_target {
+                    return .Ok(c)
+                }
+            }
+        }
+    }
+    .Err(.SlaUnachievable)
+}
+
+/// Finds the minimum server count `c` in `1..=max_servers` whose Erlang-B blocking
+/// probability satisfies `B(c, offered_load) <= max_blocking`.
+@budget(max_heap_allocs: 0)
+pub fn min_servers_for_blocking(
+    offered_load: f64,
+    max_blocking: f64,
+    max_servers: u64,
+) -> Result<u64, QueueError> {
+    let a = check_nonneg(offered_load, .InvalidRate)?
+    let p_max = check_finite(max_blocking)?
+    if p_max <= 0.0f64 || p_max >= 1.0f64 {
+        return .Err(.InvalidParam)
+    }
+    if max_servers == 0u64 {
+        return .Err(.InvalidServers)
+    }
+    if a == 0.0f64 {
+        return .Ok(1u64)
+    }
+    let b = 1.0f64
+    for c in 1u64..(max_servers + 1u64) {
+        let ab = a * b
+        b = ab / (c.to_f64() + ab)
+        if b <= p_max {
+            return .Ok(c)
+        }
+    }
+    .Err(.SlaUnachievable)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmc_empty_prob(a: f64, servers: u64, rho: f64) -> f64 {
+    if a == 0.0f64 {
+        return 1.0f64
+    }
+    let log_a = std.f64.ln(a)
+    let log_t = 0.0f64
+    let max_log = 0.0f64
+    for k in 1u64..servers {
+        log_t += log_a - std.f64.ln(k.to_f64())
+        if log_t > max_log {
+            max_log = log_t
+        }
+    }
+    let log_tc = log_t + log_a - std.f64.ln(servers.to_f64())
+    let log_tail = log_tc - std.f64.ln(1.0f64 - rho)
+    if log_tail > max_log {
+        max_log = log_tail
+    }
+    let sum_scaled = std.f64.exp(0.0f64 - max_log)
+    let lt = 0.0f64
+    for k in 1u64..servers {
+        lt += log_a - std.f64.ln(k.to_f64())
+        sum_scaled += std.f64.exp(lt - max_log)
+    }
+    sum_scaled += std.f64.exp(log_tail - max_log)
+    std.f64.exp(0.0f64 - (max_log + std.f64.ln(sum_scaled)))
+}
+
+/// Solves an exact infinite-buffer M/M/1 queueing station (`lambda < mu`).
+@budget(max_heap_allocs: 0)
+pub fn mm1(lambda: f64, mu: f64) -> Result<StationMetrics, QueueError> {
+    let lam = check_nonneg(lambda, .InvalidRate)?
+    let m = check_positive(mu, .InvalidRate)?
+    let rho = lam / m
+    if rho >= 1.0f64 {
+        return .Err(.UnstableSystem)
+    }
+    let one_minus_rho = 1.0f64 - rho
+    let l = rho / one_minus_rho
+    let l_q = (rho * rho) / one_minus_rho
+    let w = 1.0f64 / (m - lam)
+    let w_q = rho / (m - lam)
+    .Ok(StationMetrics {
+        lambda_eff: lam,
+        mu: m,
+        servers: 1u64,
+        rho: rho,
+        p0: one_minus_rho,
+        p_wait: rho,
+        p_block: 0.0f64,
+        l: l,
+        l_q: l_q,
+        w: w,
+        w_q: w_q,
+    })
+}
+
+/// Solves an exact infinite-buffer multi-server M/M/c station (`lambda < servers * mu`).
+@budget(max_heap_allocs: 0)
+pub fn mmc(lambda: f64, mu: f64, servers: u64) -> Result<StationMetrics, QueueError> {
+    let lam = check_nonneg(lambda, .InvalidRate)?
+    let m = check_positive(mu, .InvalidRate)?
+    if servers == 0u64 {
+        return .Err(.InvalidServers)
+    }
+    if servers == 1u64 {
+        return mm1(lam, m)
+    }
+    let c_f = servers.to_f64()
+    let a = lam / m
+    let rho = a / c_f
+    if rho >= 1.0f64 {
+        return .Err(.UnstableSystem)
+    }
+    if lam == 0.0f64 {
+        return .Ok(StationMetrics {
+            lambda_eff: 0.0f64,
+            mu: m,
+            servers: servers,
+            rho: 0.0f64,
+            p0: 1.0f64,
+            p_wait: 0.0f64,
+            p_block: 0.0f64,
+            l: 0.0f64,
+            l_q: 0.0f64,
+            w: 1.0f64 / m,
+            w_q: 0.0f64,
+        })
+    }
+    let c_prob = erlang_c(a, servers)?
+    let p0 = mmc_empty_prob(a, servers, rho)
+    let l_q = c_prob * rho / (1.0f64 - rho)
+    let w_q = c_prob / (c_f * m - lam)
+    let w = w_q + 1.0f64 / m
+    let l = l_q + a
+    .Ok(StationMetrics {
+        lambda_eff: lam,
+        mu: m,
+        servers: servers,
+        rho: rho,
+        p0: p0,
+        p_wait: c_prob,
+        p_block: 0.0f64,
+        l: l,
+        l_q: l_q,
+        w: w,
+        w_q: w_q,
+    })
+}
+
+/// Solves an exact finite-capacity M/M/c/K station (`capacity >= servers >= 1`) in
+/// overflow-free log-space with O(1) memory and zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn mmck(
+    lambda: f64,
+    mu: f64,
+    servers: u64,
+    capacity: u64,
+) -> Result<StationMetrics, QueueError> {
+    let lam = check_nonneg(lambda, .InvalidRate)?
+    let m = check_positive(mu, .InvalidRate)?
+    if servers == 0u64 {
+        return .Err(.InvalidServers)
+    }
+    if capacity < servers {
+        return .Err(.InvalidCapacity)
+    }
+    if lam == 0.0f64 {
+        return .Ok(StationMetrics {
+            lambda_eff: 0.0f64,
+            mu: m,
+            servers: servers,
+            rho: 0.0f64,
+            p0: 1.0f64,
+            p_wait: 0.0f64,
+            p_block: 0.0f64,
+            l: 0.0f64,
+            l_q: 0.0f64,
+            w: 1.0f64 / m,
+            w_q: 0.0f64,
+        })
+    }
+    let a = lam / m
+    let c_f = servers.to_f64()
+    let log_a = std.f64.ln(a)
+    let log_rho_off = std.f64.ln(a / c_f)
+
+    // Pass 1: find maximum log unnormalized probability for log-sum-exp stability.
+    let log_w = 0.0f64
+    let max_log = 0.0f64
+    for k in 1u64..(capacity + 1u64) {
+        if k <= servers {
+            log_w += log_a - std.f64.ln(k.to_f64())
+        } else {
+            log_w += log_rho_off
+        }
+        if log_w > max_log {
+            max_log = log_w
+        }
+    }
+
+    // Pass 2: accumulate normalized moments and state probabilities in O(1) space.
+    let w0 = std.f64.exp(0.0f64 - max_log)
+    let z = w0
+    let sum_l = 0.0f64
+    let sum_lq = 0.0f64
+    let sum_wait = 0.0f64
+    let wk = w0
+    let lw = 0.0f64
+    for k in 1u64..(capacity + 1u64) {
+        if k <= servers {
+            lw += log_a - std.f64.ln(k.to_f64())
+        } else {
+            lw += log_rho_off
+        }
+        let weight = std.f64.exp(lw - max_log)
+        z += weight
+        sum_l += k.to_f64() * weight
+        if k > servers {
+            sum_lq += (k - servers).to_f64() * weight
+        }
+        if k >= servers && k < capacity {
+            sum_wait += weight
+        }
+        if k == capacity {
+            wk = weight
+        }
+    }
+
+    let p0 = w0 / z
+    let p_block = wk / z
+    let accept_prob = std.f64.max(0.0f64, 1.0f64 - p_block)
+    let lambda_eff = lam * accept_prob
+    let l = sum_l / z
+    let l_q = sum_lq / z
+    let rho_eff = lambda_eff / (c_f * m)
+    let p_wait = if accept_prob > 0.0f64 {
+        (sum_wait / z) / accept_prob
+    } else {
+        0.0f64
+    }
+    let w = if lambda_eff > 0.0f64 { l / lambda_eff } else { 1.0f64 / m }
+    let w_q = if lambda_eff > 0.0f64 { l_q / lambda_eff } else { 0.0f64 }
+
+    .Ok(StationMetrics {
+        lambda_eff: lambda_eff,
+        mu: m,
+        servers: servers,
+        rho: rho_eff,
+        p0: p0,
+        p_wait: p_wait,
+        p_block: p_block,
+        l: l,
+        l_q: l_q,
+        w: w,
+        w_q: w_q,
+    })
+}
+
+/// Computes exact Pollaczek-Khinchine mean metrics for an M/G/1 station with service
+/// squared coefficient of variation `cs2 = Var(S) / E[S]^2 >= 0`.
+@budget(max_heap_allocs: 0)
+pub fn mg1_pk(lambda: f64, mu: f64, cs2: f64) -> Result<StationMetrics, QueueError> {
+    let lam = check_nonneg(lambda, .InvalidRate)?
+    let m = check_positive(mu, .InvalidRate)?
+    let cs2_v = check_nonneg(cs2, .InvalidParam)?
+    let rho = lam / m
+    if rho >= 1.0f64 {
+        return .Err(.UnstableSystem)
+    }
+    let one_minus_rho = 1.0f64 - rho
+    let factor = 0.5f64 * (1.0f64 + cs2_v)
+    let l_q = (rho * rho * factor) / one_minus_rho
+    let w_q = (rho * factor) / (m * one_minus_rho)
+    let w = w_q + 1.0f64 / m
+    let l = l_q + rho
+    .Ok(StationMetrics {
+        lambda_eff: lam,
+        mu: m,
+        servers: 1u64,
+        rho: rho,
+        p0: one_minus_rho,
+        p_wait: rho,
+        p_block: 0.0f64,
+        l: l,
+        l_q: l_q,
+        w: w,
+        w_q: w_q,
+    })
+}
+
+/// Computes Kingman's VUT approximation for a G/G/1 station with inter-arrival SCV `ca2`
+/// and service-time SCV `cs2`. Reduces identically to Pollaczek-Khinchine when `ca2 == 1.0`.
+@budget(max_heap_allocs: 0)
+pub fn gg1_kingman(
+    lambda: f64,
+    mu: f64,
+    ca2: f64,
+    cs2: f64,
+) -> Result<StationMetrics, QueueError> {
+    let lam = check_nonneg(lambda, .InvalidRate)?
+    let m = check_positive(mu, .InvalidRate)?
+    let ca2_v = check_nonneg(ca2, .InvalidParam)?
+    let cs2_v = check_nonneg(cs2, .InvalidParam)?
+    let rho = lam / m
+    if rho >= 1.0f64 {
+        return .Err(.UnstableSystem)
+    }
+    let one_minus_rho = 1.0f64 - rho
+    let var_factor = 0.5f64 * (ca2_v + cs2_v)
+    let w_q = (rho / one_minus_rho) * var_factor / m
+    let l_q = lam * w_q
+    let w = w_q + 1.0f64 / m
+    let l = l_q + rho
+    .Ok(StationMetrics {
+        lambda_eff: lam,
+        mu: m,
+        servers: 1u64,
+        rho: rho,
+        p0: one_minus_rho,
+        p_wait: rho,
+        p_block: 0.0f64,
+        l: l,
+        l_q: l_q,
+        w: w,
+        w_q: w_q,
+    })
+}
+
+/// Computes the Allen-Cunneen approximation for a multi-server G/G/c station with
+/// inter-arrival SCV `ca2` and service-time SCV `cs2`.
+@budget(max_heap_allocs: 0)
+pub fn ggc_allen_cunneen(
+    lambda: f64,
+    mu: f64,
+    servers: u64,
+    ca2: f64,
+    cs2: f64,
+) -> Result<StationMetrics, QueueError> {
+    let ca2_v = check_nonneg(ca2, .InvalidParam)?
+    let cs2_v = check_nonneg(cs2, .InvalidParam)?
+    let base = mmc(lambda, mu, servers)?
+    let var_factor = 0.5f64 * (ca2_v + cs2_v)
+    let w_q = base.w_q * var_factor
+    let l_q = base.lambda_eff * w_q
+    let w = w_q + 1.0f64 / base.mu
+    let l = l_q + base.lambda_eff / base.mu
+    .Ok(StationMetrics {
+        lambda_eff: base.lambda_eff,
+        mu: base.mu,
+        servers: base.servers,
+        rho: base.rho,
+        p0: base.p0,
+        p_wait: base.p_wait,
+        p_block: 0.0f64,
+        l: l,
+        l_q: l_q,
+        w: w,
+        w_q: w_q,
+    })
+}
+
+// ===========================================================================
+// 2. Preallocated Fixed-Capacity Workspace & Zero-Alloc Linear Solver
+// ===========================================================================
+
+/// Preallocated fixed-capacity workspace supporting zero steady-state heap allocation
+/// for open Jackson traffic equations, closed routing visit ratios, and MVA recurrences.
+pub struct QueueWorkspace {
+    pub lin_a: Vec<f64>,
+    pub lin_b: Vec<f64>,
+    pub lin_x: Vec<f64>,
+    pub can_exit: Vec<u8>,
+    pub mva_l: Vec<f64>,
+    pub mva_w: Vec<f64>,
+    pub mva_d: Vec<f64>,
+}
+
+/// Allocates a fixed-capacity `QueueWorkspace` supporting up to `MAX_NODES` stations.
+pub fn QueueWorkspace.create() -> QueueWorkspace {
+    QueueWorkspace {
+        lin_a: Vec.filled(MAX_NODES * MAX_NODES, 0.0f64),
+        lin_b: Vec.filled(MAX_NODES, 0.0f64),
+        lin_x: Vec.filled(MAX_NODES, 0.0f64),
+        can_exit: Vec.filled(MAX_NODES, 0u8),
+        mva_l: Vec.filled(MAX_NODES, 0.0f64),
+        mva_w: Vec.filled(MAX_NODES, 0.0f64),
+        mva_d: Vec.filled(MAX_NODES, 0.0f64),
+    }
+}
+
+/// Solves the dense `n x n` linear system `A * x = b` stored in `ws.lin_a` (stride `MAX_NODES`)
+/// and `ws.lin_b`, writing the result into `ws.lin_x`, using partial-pivoting Gaussian elimination.
+@budget(max_heap_allocs: 0)
+priv fn solve_linear_in_ws(n: u64, mut ws: QueueWorkspace) -> Result<u64, QueueError> {
+    if n == 0u64 || n > MAX_NODES {
+        return .Err(.InvalidParam)
+    }
+    for col in 0u64..n {
+        // Select row with maximum absolute pivot in column `col`.
+        let pivot_row = col
+        let pivot_abs = std.f64.abs(ws.lin_a[col * MAX_NODES + col])
+        for r in (col + 1u64)..n {
+            let cand = std.f64.abs(ws.lin_a[r * MAX_NODES + col])
+            if cand > pivot_abs {
+                pivot_abs = cand
+                pivot_row = r
+            }
+        }
+        if !std.f64.is_finite(pivot_abs) || pivot_abs <= PIVOT_EPS {
+            return .Err(.SingularMatrix)
+        }
+        if pivot_row != col {
+            for k in col..n {
+                let idx1 = col * MAX_NODES + k
+                let idx2 = pivot_row * MAX_NODES + k
+                let tmp = ws.lin_a[idx1]
+                ws.lin_a[idx1] = ws.lin_a[idx2]
+                ws.lin_a[idx2] = tmp
+            }
+            let tb = ws.lin_b[col]
+            ws.lin_b[col] = ws.lin_b[pivot_row]
+            ws.lin_b[pivot_row] = tb
+        }
+        let piv = ws.lin_a[col * MAX_NODES + col]
+        for r in (col + 1u64)..n {
+            let factor = ws.lin_a[r * MAX_NODES + col] / piv
+            ws.lin_a[r * MAX_NODES + col] = 0.0f64
+            for k in (col + 1u64)..n {
+                ws.lin_a[r * MAX_NODES + k] -= factor * ws.lin_a[col * MAX_NODES + k]
+            }
+            ws.lin_b[r] -= factor * ws.lin_b[col]
+        }
+    }
+
+    // Back-substitution.
+    let step = n
+    while step > 0u64 {
+        let i = step - 1u64
+        let rhs = ws.lin_b[i]
+        for j in (i + 1u64)..n {
+            rhs -= ws.lin_a[i * MAX_NODES + j] * ws.lin_x[j]
+        }
+        let diag = ws.lin_a[i * MAX_NODES + i]
+        if !std.f64.is_finite(diag) || std.f64.abs(diag) <= PIVOT_EPS {
+            return .Err(.SingularMatrix)
+        }
+        let xi = rhs / diag
+        if !std.f64.is_finite(xi) {
+            return .Err(.NonFinite)
+        }
+        ws.lin_x[i] = xi
+        step = i
+    }
+    .Ok(n)
+}
+
+// ===========================================================================
+// 3. Open Jackson Queueing Network Solver (up to MAX_NODES = 16)
+// ===========================================================================
+
+/// Open Jackson queueing network specification with up to `MAX_NODES` M/M/c stations,
+/// external Poisson arrival rates `gamma`, and substochastic routing matrix `P`.
+pub struct JacksonNet {
+    pub node_count: u64,
+    pub gamma: Vec<f64>,
+    pub mu: Vec<f64>,
+    pub servers: Vec<u64>,
+    pub routing: Vec<f64>,
+}
+
+/// Creates a blank open `JacksonNet` with `node_count` single-server unit-rate nodes
+/// and zero external arrivals / zero internal routing.
+pub fn JacksonNet.create(node_count: u64) -> Result<JacksonNet, QueueError> {
+    if node_count == 0u64 || node_count > MAX_NODES {
+        return .Err(.InvalidParam)
+    }
+    .Ok(JacksonNet {
+        node_count: node_count,
+        gamma: Vec.filled(MAX_NODES, 0.0f64),
+        mu: Vec.filled(MAX_NODES, 1.0f64),
+        servers: Vec.filled(MAX_NODES, 1u64),
+        routing: Vec.filled(MAX_NODES * MAX_NODES, 0.0f64),
+    })
+}
+
+/// Constructs a validated `JacksonNet` from slices `gamma` (len `n`), `mu` (len `n`),
+/// `servers` (len `n`), and row-major `routing` matrix `P` (len `n * n`).
+pub fn JacksonNet.from_slices(
+    gamma: [f64],
+    mu: [f64],
+    servers: [u64],
+    routing: [f64],
+) -> Result<JacksonNet, QueueError> {
+    let n = gamma.len()
+    if n == 0u64 || n > MAX_NODES {
+        return .Err(.InvalidParam)
+    }
+    if mu.len() != n || servers.len() != n || routing.len() != n * n {
+        return .Err(.BufferTooSmall)
+    }
+    let net = JacksonNet.create(n)?
+    for i in 0u64..n {
+        let _ = JacksonNet.set_node(mut net, i, gamma[i], mu[i], servers[i])?
+        for j in 0u64..n {
+            let _ = JacksonNet.set_routing(mut net, i, j, routing[i * n + j])?
+        }
+    }
+    .Ok(net)
+}
+
+/// Updates station `idx`'s external arrival rate `gamma`, per-server service rate `mu`,
+/// and server count `servers` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn JacksonNet.set_node(
+    mut net: JacksonNet,
+    idx: u64,
+    gamma: f64,
+    mu: f64,
+    servers: u64,
+) -> Result<u64, QueueError> {
+    if idx >= net.node_count {
+        return .Err(.IndexOutOfBounds)
+    }
+    let g = check_nonneg(gamma, .InvalidRate)?
+    let m = check_positive(mu, .InvalidRate)?
+    if servers == 0u64 {
+        return .Err(.InvalidServers)
+    }
+    net.gamma[idx] = g
+    net.mu[idx] = m
+    net.servers[idx] = servers
+    .Ok(idx)
+}
+
+/// Sets routing probability `P[from, to] = prob` (`0 <= prob <= 1`) without allocating.
+@budget(max_heap_allocs: 0)
+pub fn JacksonNet.set_routing(
+    mut net: JacksonNet,
+    from: u64,
+    to: u64,
+    prob: f64,
+) -> Result<u64, QueueError> {
+    if from >= net.node_count || to >= net.node_count {
+        return .Err(.IndexOutOfBounds)
+    }
+    let p = check_finite(prob)?
+    if p < 0.0f64 || p > 1.0f64 + PROB_EPS {
+        return .Err(.InvalidRoutingMatrix)
+    }
+    let clamped = if p > 1.0f64 { 1.0f64 } else { p }
+    net.routing[from * MAX_NODES + to] = clamped
+    .Ok(from)
+}
+
+/// Resets all routing probabilities in `net` to zero without allocating.
+@budget(max_heap_allocs: 0)
+pub fn JacksonNet.clear_routing(mut net: JacksonNet) {
+    let n = net.node_count
+    for i in 0u64..n {
+        for j in 0u64..n {
+            net.routing[i * MAX_NODES + j] = 0.0f64
+        }
+    }
+}
+
+/// Aggregate steady-state summary of a solved open Jackson queueing network.
+pub struct JacksonSummary {
+    pub node_count: u64,
+    pub throughput: f64,
+    pub total_departures: f64,
+    pub total_l: f64,
+    pub total_l_q: f64,
+    pub total_w: f64,
+    pub bottleneck_node: u64,
+    pub max_rho: f64,
+    pub traffic_residual: f64,
+}
+
+/// Returns a zeroed `JacksonSummary`.
+@budget(max_heap_allocs: 0)
+pub fn JacksonSummary.empty() -> JacksonSummary {
+    JacksonSummary {
+        node_count: 0u64,
+        throughput: 0.0f64,
+        total_departures: 0.0f64,
+        total_l: 0.0f64,
+        total_l_q: 0.0f64,
+        total_w: 0.0f64,
+        bottleneck_node: 0u64,
+        max_rho: 0.0f64,
+        traffic_residual: 0.0f64,
+    }
+}
+
+/// Preallocated fixed-capacity output buffer holding per-node and aggregate Jackson results.
+pub struct JacksonSolution {
+    pub node_count: u64,
+    pub lambda: Vec<f64>,
+    pub rho: Vec<f64>,
+    pub l: Vec<f64>,
+    pub l_q: Vec<f64>,
+    pub w: Vec<f64>,
+    pub w_q: Vec<f64>,
+    pub visit_ratio: Vec<f64>,
+    pub summary: JacksonSummary,
+}
+
+/// Allocates a fixed-capacity `JacksonSolution` buffer for up to `MAX_NODES` stations.
+pub fn JacksonSolution.create() -> JacksonSolution {
+    JacksonSolution {
+        node_count: 0u64,
+        lambda: Vec.filled(MAX_NODES, 0.0f64),
+        rho: Vec.filled(MAX_NODES, 0.0f64),
+        l: Vec.filled(MAX_NODES, 0.0f64),
+        l_q: Vec.filled(MAX_NODES, 0.0f64),
+        w: Vec.filled(MAX_NODES, 0.0f64),
+        w_q: Vec.filled(MAX_NODES, 0.0f64),
+        visit_ratio: Vec.filled(MAX_NODES, 0.0f64),
+        summary: JacksonSummary.empty(),
+    }
+}
+
+/// Solves an open Jackson queueing network's traffic equations `(I - P^T) * lambda = gamma`,
+/// verifies substochastic openness and per-node stability (`rho_i < 1`), and computes exact
+/// product-form per-node and network-wide metrics in place with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn solve_jackson_into(
+    net: JacksonNet,
+    mut sol: JacksonSolution,
+    mut ws: QueueWorkspace,
+) -> Result<JacksonSummary, QueueError> {
+    let n = net.node_count
+    if n == 0u64 || n > MAX_NODES {
+        return .Err(.InvalidParam)
+    }
+    if sol.lambda.len() < n
+        || ws.lin_a.len() < MAX_NODES * MAX_NODES
+        || ws.lin_b.len() < n
+        || ws.lin_x.len() < n
+        || ws.can_exit.len() < n
+    {
+        return .Err(.BufferTooSmall)
+    }
+
+    // Validate parameters, substochastic rows, and mark nodes with direct exit probability.
+    let total_gamma = 0.0f64
+    for i in 0u64..n {
+        let g = check_nonneg(net.gamma[i], .InvalidRate)?
+        let _ = check_positive(net.mu[i], .InvalidRate)?
+        if net.servers[i] == 0u64 {
+            return .Err(.InvalidServers)
+        }
+        total_gamma += g
+        let row_sum = 0.0f64
+        for j in 0u64..n {
+            let pij = check_finite(net.routing[i * MAX_NODES + j])?
+            if pij < 0.0f64 {
+                return .Err(.InvalidRoutingMatrix)
+            }
+            row_sum += pij
+        }
+        if row_sum > 1.0f64 + PROB_EPS {
+            return .Err(.InvalidRoutingMatrix)
+        }
+        if 1.0f64 - row_sum > PROB_EPS {
+            ws.can_exit[i] = 1u8
+        } else {
+            ws.can_exit[i] = 0u8
+        }
+    }
+
+    // Graph reachability: rho(P) < 1 iff every node has a positive-probability path to exit.
+    for _pass in 0u64..n {
+        let changed = false
+        for i in 0u64..n {
+            if ws.can_exit[i] == 0u8 {
+                for j in 0u64..n {
+                    if ws.can_exit[j] != 0u8 && net.routing[i * MAX_NODES + j] > PROB_EPS {
+                        ws.can_exit[i] = 1u8
+                        changed = true
+                        break
+                    }
+                }
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    for i in 0u64..n {
+        if ws.can_exit[i] == 0u8 {
+            return .Err(.ClosedTrappingClass)
+        }
+    }
+
+    // Assemble (I - P^T) * lambda = gamma in workspace.
+    for i in 0u64..n {
+        ws.lin_b[i] = net.gamma[i]
+        for j in 0u64..n {
+            let diag = if i == j { 1.0f64 } else { 0.0f64 }
+            ws.lin_a[i * MAX_NODES + j] = diag - net.routing[j * MAX_NODES + i]
+        }
+    }
+    let _ = solve_linear_in_ws(n, mut ws)?
+
+    // Clamp tiny negative roundoff and compute max traffic equation residual.
+    let max_res = 0.0f64
+    for i in 0u64..n {
+        if ws.lin_x[i] < 0.0f64 - 1.0e-9f64 {
+            return .Err(.SingularMatrix)
+        }
+        if ws.lin_x[i] < 0.0f64 {
+            ws.lin_x[i] = 0.0f64
+        }
+    }
+    for i in 0u64..n {
+        let rhs = net.gamma[i]
+        for k in 0u64..n {
+            rhs += net.routing[k * MAX_NODES + i] * ws.lin_x[k]
+        }
+        let err = std.f64.abs(ws.lin_x[i] - rhs)
+        if err > max_res {
+            max_res = err
+        }
+    }
+
+    // Evaluate M/M/c metrics per node and verify stability.
+    let total_l = 0.0f64
+    let total_lq = 0.0f64
+    let total_dep = 0.0f64
+    let max_rho = -1.0f64
+    let bottleneck = 0u64
+
+    for i in 0u64..n {
+        let lam_i = ws.lin_x[i]
+        let m_i = mmc(lam_i, net.mu[i], net.servers[i])?
+        sol.lambda[i] = lam_i
+        sol.rho[i] = m_i.rho
+        sol.l[i] = m_i.l
+        sol.l_q[i] = m_i.l_q
+        sol.w[i] = m_i.w
+        sol.w_q[i] = m_i.w_q
+        sol.visit_ratio[i] = if total_gamma > 0.0f64 { lam_i / total_gamma } else { 0.0f64 }
+        total_l += m_i.l
+        total_lq += m_i.l_q
+
+        let row_sum = 0.0f64
+        for j in 0u64..n {
+            row_sum += net.routing[i * MAX_NODES + j]
+        }
+        let exit_p = std.f64.max(0.0f64, 1.0f64 - row_sum)
+        total_dep += lam_i * exit_p
+
+        if m_i.rho > max_rho {
+            max_rho = m_i.rho
+            bottleneck = i
+        }
+    }
+    for i in n..MAX_NODES {
+        sol.lambda[i] = 0.0f64
+        sol.rho[i] = 0.0f64
+        sol.l[i] = 0.0f64
+        sol.l_q[i] = 0.0f64
+        sol.w[i] = 0.0f64
+        sol.w_q[i] = 0.0f64
+        sol.visit_ratio[i] = 0.0f64
+    }
+
+    let total_w = if total_gamma > 0.0f64 { total_l / total_gamma } else { 0.0f64 }
+    let summary = JacksonSummary {
+        node_count: n,
+        throughput: total_gamma,
+        total_departures: total_dep,
+        total_l: total_l,
+        total_l_q: total_lq,
+        total_w: total_w,
+        bottleneck_node: bottleneck,
+        max_rho: if max_rho < 0.0f64 { 0.0f64 } else { max_rho },
+        traffic_residual: max_res,
+    }
+    sol.node_count = n
+    sol.summary = JacksonSummary {
+        node_count: summary.node_count,
+        throughput: summary.throughput,
+        total_departures: summary.total_departures,
+        total_l: summary.total_l,
+        total_l_q: summary.total_l_q,
+        total_w: summary.total_w,
+        bottleneck_node: summary.bottleneck_node,
+        max_rho: summary.max_rho,
+        traffic_residual: summary.traffic_residual,
+    }
+    .Ok(summary)
+}
+
+// ===========================================================================
+// 4. Closed Gordon-Newell Queueing Network & Exact MVA Solver
+// ===========================================================================
+
+/// Closed Gordon-Newell queueing network specification with up to `MAX_NODES` stations
+/// (each either load-independent FCFS/PS or infinite-server delay), service rates `mu`,
+/// and relative visit ratios `visits`.
+pub struct ClosedNet {
+    pub node_count: u64,
+    pub kinds: Vec<u8>,
+    pub mu: Vec<f64>,
+    pub visits: Vec<f64>,
+}
+
+/// Creates a blank closed network with `node_count` load-independent unit-rate stations
+/// and unit visit ratios.
+pub fn ClosedNet.create(node_count: u64) -> Result<ClosedNet, QueueError> {
+    if node_count == 0u64 || node_count > MAX_NODES {
+        return .Err(.InvalidParam)
+    }
+    .Ok(ClosedNet {
+        node_count: node_count,
+        kinds: Vec.filled(MAX_NODES, 0u8),
+        mu: Vec.filled(MAX_NODES, 1.0f64),
+        visits: Vec.filled(MAX_NODES, 1.0f64),
+    })
+}
+
+/// Constructs a validated `ClosedNet` from station kinds, service rates `mu`, and visit ratios.
+pub fn ClosedNet.from_visits(
+    kinds: [StationKind],
+    mu: [f64],
+    visits: [f64],
+) -> Result<ClosedNet, QueueError> {
+    let n = kinds.len()
+    if n == 0u64 || n > MAX_NODES {
+        return .Err(.InvalidParam)
+    }
+    if mu.len() != n || visits.len() != n {
+        return .Err(.BufferTooSmall)
+    }
+    let net = ClosedNet.create(n)?
+    let total_v = 0.0f64
+    for i in 0u64..n {
+        let _ = ClosedNet.set_station(mut net, i, kinds[i], mu[i], visits[i])?
+        total_v += visits[i]
+    }
+    if total_v <= 0.0f64 {
+        return .Err(.ZeroDemand)
+    }
+    .Ok(net)
+}
+
+/// Constructs a validated `ClosedNet` by deriving relative visit ratios (`v_0 = 1.0`)
+/// from an irreducible stochastic routing matrix `routing` (`n * n`, row-major) using `ws`.
+pub fn ClosedNet.from_routing(
+    kinds: [StationKind],
+    mu: [f64],
+    routing: [f64],
+    mut ws: QueueWorkspace,
+) -> Result<ClosedNet, QueueError> {
+    let n = kinds.len()
+    if n == 0u64 || n > MAX_NODES {
+        return .Err(.InvalidParam)
+    }
+    if mu.len() != n || routing.len() != n * n {
+        return .Err(.BufferTooSmall)
+    }
+    for i in 0u64..n {
+        let _ = check_positive(mu[i], .InvalidRate)?
+        let row_sum = 0.0f64
+        for j in 0u64..n {
+            let pij = check_finite(routing[i * n + j])?
+            if pij < 0.0f64 {
+                return .Err(.InvalidRoutingMatrix)
+            }
+            row_sum += pij
+        }
+        if std.f64.abs(row_sum - 1.0f64) > 1.0e-9f64 {
+            return .Err(.InvalidRoutingMatrix)
+        }
+    }
+
+    let net = ClosedNet.create(n)?
+    if n == 1u64 {
+        let _ = ClosedNet.set_station(mut net, 0u64, kinds[0u64], mu[0u64], 1.0f64)?
+        return .Ok(net)
+    }
+
+    // Solve (I - P^T)_{1..n-1, 1..n-1} * v_{1..n-1} = P_{0, 1..n-1} with v_0 = 1.0.
+    let m = n - 1u64
+    for r in 0u64..m {
+        ws.lin_b[r] = routing[r + 1u64]
+        for c in 0u64..m {
+            let diag = if r == c { 1.0f64 } else { 0.0f64 }
+            ws.lin_a[r * MAX_NODES + c] = diag - routing[(c + 1u64) * n + (r + 1u64)]
+        }
+    }
+    let _ = solve_linear_in_ws(m, mut ws)?
+
+    let _ = ClosedNet.set_station(mut net, 0u64, kinds[0u64], mu[0u64], 1.0f64)?
+    for r in 0u64..m {
+        let vr = ws.lin_x[r]
+        if !std.f64.is_finite(vr) || vr < 0.0f64 - 1.0e-9f64 {
+            return .Err(.InvalidRoutingMatrix)
+        }
+        let clamped = if vr < 0.0f64 { 0.0f64 } else { vr }
+        let _ = ClosedNet.set_station(mut net, r + 1u64, kinds[r + 1u64], mu[r + 1u64], clamped)?
+    }
+
+    // Verify full balance equation v^T P == v^T across all stations.
+    for j in 0u64..n {
+        let lhs = 0.0f64
+        for i in 0u64..n {
+            lhs += net.visits[i] * routing[i * n + j]
+        }
+        if std.f64.abs(lhs - net.visits[j]) > ROUTING_RESIDUAL_EPS {
+            return .Err(.InvalidRoutingMatrix)
+        }
+    }
+    .Ok(net)
+}
+
+/// Updates station `idx`'s discipline kind, service rate `mu`, and visit ratio `visits`
+/// without allocating.
+@budget(max_heap_allocs: 0)
+pub fn ClosedNet.set_station(
+    mut net: ClosedNet,
+    idx: u64,
+    kind: StationKind,
+    mu: f64,
+    visits: f64,
+) -> Result<u64, QueueError> {
+    if idx >= net.node_count {
+        return .Err(.IndexOutOfBounds)
+    }
+    let m = check_positive(mu, .InvalidRate)?
+    let v = check_nonneg(visits, .InvalidParam)?
+    net.kinds[idx] = station_kind_to_u8(kind)
+    net.mu[idx] = m
+    net.visits[idx] = v
+    .Ok(idx)
+}
+
+/// Returns the `StationKind` configured at station `idx`.
+@budget(max_heap_allocs: 0)
+pub fn ClosedNet.station_kind(net: ClosedNet, idx: u64) -> Result<StationKind, QueueError> {
+    if idx >= net.node_count {
+        return .Err(.IndexOutOfBounds)
+    }
+    .Ok(station_kind_from_u8(net.kinds[idx]))
+}
+
+/// Asymptotic (ABA) and Balanced-Job (BJB) throughput and cycle-time bounds for a closed network.
+pub struct ClosedBounds {
+    pub population: u64,
+    pub total_demand: f64,
+    pub think_time: f64,
+    pub max_demand: f64,
+    pub avg_demand: f64,
+    pub saturation_pop: f64,
+    pub bottleneck_node: u64,
+    pub aba_x_lower: f64,
+    pub aba_x_upper: f64,
+    pub aba_r_lower: f64,
+    pub aba_r_upper: f64,
+    pub bjb_x_lower: f64,
+    pub bjb_x_upper: f64,
+    pub bjb_r_lower: f64,
+    pub bjb_r_upper: f64,
+}
+
+/// Returns zeroed `ClosedBounds`.
+@budget(max_heap_allocs: 0)
+pub fn ClosedBounds.empty() -> ClosedBounds {
+    ClosedBounds {
+        population: 0u64,
+        total_demand: 0.0f64,
+        think_time: 0.0f64,
+        max_demand: 0.0f64,
+        avg_demand: 0.0f64,
+        saturation_pop: 0.0f64,
+        bottleneck_node: 0u64,
+        aba_x_lower: 0.0f64,
+        aba_x_upper: 0.0f64,
+        aba_r_lower: 0.0f64,
+        aba_r_upper: 0.0f64,
+        bjb_x_lower: 0.0f64,
+        bjb_x_upper: 0.0f64,
+        bjb_r_lower: 0.0f64,
+        bjb_r_upper: 0.0f64,
+    }
+}
+
+/// Computes exact Asymptotic Bounds (ABA) and Balanced-Job Bounds (BJB) for `net` at `population`
+/// with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn closed_net_bounds(net: ClosedNet, population: u64) -> Result<ClosedBounds, QueueError> {
+    let n = net.node_count
+    if n == 0u64 || n > MAX_NODES || population > MAX_POPULATION {
+        return .Err(.InvalidParam)
+    }
+    let total_d = 0.0f64
+    let think_z = 0.0f64
+    let max_d = 0.0f64
+    let bottleneck = 0u64
+    let active_li = 0u64
+
+    for i in 0u64..n {
+        let m = check_positive(net.mu[i], .InvalidRate)?
+        let v = check_nonneg(net.visits[i], .InvalidParam)?
+        let d_i = v / m
+        if net.kinds[i] == 0u8 {
+            total_d += d_i
+            if d_i > 0.0f64 {
+                active_li += 1u64
+            }
+            if d_i > max_d {
+                max_d = d_i
+                bottleneck = i
+            }
+        } else {
+            think_z += d_i
+        }
+    }
+    if total_d + think_z <= 0.0f64 {
+        return .Err(.ZeroDemand)
+    }
+
+    let avg_d = if active_li > 0u64 { total_d / active_li.to_f64() } else { 0.0f64 }
+    let sat_pop = if max_d > 0.0f64 { (total_d + think_z) / max_d } else { 0.0f64 }
+
+    if population == 0u64 {
+        let r0 = total_d + think_z
+        return .Ok(ClosedBounds {
+            population: 0u64,
+            total_demand: total_d,
+            think_time: think_z,
+            max_demand: max_d,
+            avg_demand: avg_d,
+            saturation_pop: sat_pop,
+            bottleneck_node: bottleneck,
+            aba_x_lower: 0.0f64,
+            aba_x_upper: 0.0f64,
+            aba_r_lower: r0,
+            aba_r_upper: r0,
+            bjb_x_lower: 0.0f64,
+            bjb_x_upper: 0.0f64,
+            bjb_r_lower: r0,
+            bjb_r_upper: r0,
+        })
+    }
+
+    let pop_f = population.to_f64()
+    let pop_m1 = (population - 1u64).to_f64()
+
+    // Asymptotic Bounds Analysis (ABA) on cycle time R(N) = N / X(N).
+    let aba_r_lower = std.f64.max(total_d + think_z, pop_f * max_d)
+    let aba_r_upper = pop_f * total_d + think_z
+    let aba_x_upper = pop_f / aba_r_lower
+    let aba_x_lower = pop_f / aba_r_upper
+
+    // Balanced-Job Bounds (BJB) generalized for think time Z >= 0.
+    let bjb_r_lower = if total_d > 0.0f64 {
+        let scale_opt = 1.0f64 + think_z / total_d
+        std.f64.max(pop_f * max_d, total_d + think_z + (pop_m1 * avg_d) / scale_opt)
+    } else {
+        think_z
+    }
+    let bjb_r_upper = if total_d > 0.0f64 {
+        let scale_pess = 1.0f64 + think_z / (pop_f * total_d)
+        total_d + think_z + (pop_m1 * max_d) / scale_pess
+    } else {
+        think_z
+    }
+    let bjb_x_upper = pop_f / bjb_r_lower
+    let bjb_x_lower = pop_f / bjb_r_upper
+
+    .Ok(ClosedBounds {
+        population: population,
+        total_demand: total_d,
+        think_time: think_z,
+        max_demand: max_d,
+        avg_demand: avg_d,
+        saturation_pop: sat_pop,
+        bottleneck_node: bottleneck,
+        aba_x_lower: aba_x_lower,
+        aba_x_upper: aba_x_upper,
+        aba_r_lower: aba_r_lower,
+        aba_r_upper: aba_r_upper,
+        bjb_x_lower: bjb_x_lower,
+        bjb_x_upper: bjb_x_upper,
+        bjb_r_lower: bjb_r_lower,
+        bjb_r_upper: bjb_r_upper,
+    })
+}
+
+/// Aggregate steady-state summary emitted by the exact closed-network MVA solver.
+pub struct MvaSummary {
+    pub node_count: u64,
+    pub population: u64,
+    pub throughput: f64,
+    pub cycle_time: f64,
+    pub interactive_response_time: f64,
+    pub think_time: f64,
+    pub total_demand: f64,
+    pub max_demand: f64,
+    pub bottleneck_node: u64,
+    pub max_utilization: f64,
+    pub queue_sum: f64,
+    pub bounds: ClosedBounds,
+}
+
+/// Returns a zeroed `MvaSummary`.
+@budget(max_heap_allocs: 0)
+pub fn MvaSummary.empty() -> MvaSummary {
+    MvaSummary {
+        node_count: 0u64,
+        population: 0u64,
+        throughput: 0.0f64,
+        cycle_time: 0.0f64,
+        interactive_response_time: 0.0f64,
+        think_time: 0.0f64,
+        total_demand: 0.0f64,
+        max_demand: 0.0f64,
+        bottleneck_node: 0u64,
+        max_utilization: 0.0f64,
+        queue_sum: 0.0f64,
+        bounds: ClosedBounds.empty(),
+    }
+}
+
+/// Preallocated fixed-capacity output buffer holding per-station and aggregate MVA results.
+pub struct MvaSolution {
+    pub node_count: u64,
+    pub population: u64,
+    pub demand: Vec<f64>,
+    pub throughput: Vec<f64>,
+    pub utilization: Vec<f64>,
+    pub queue_len: Vec<f64>,
+    pub wait_time: Vec<f64>,
+    pub residence_time: Vec<f64>,
+    pub summary: MvaSummary,
+}
+
+/// Allocates a fixed-capacity `MvaSolution` buffer for up to `MAX_NODES` stations.
+pub fn MvaSolution.create() -> MvaSolution {
+    MvaSolution {
+        node_count: 0u64,
+        population: 0u64,
+        demand: Vec.filled(MAX_NODES, 0.0f64),
+        throughput: Vec.filled(MAX_NODES, 0.0f64),
+        utilization: Vec.filled(MAX_NODES, 0.0f64),
+        queue_len: Vec.filled(MAX_NODES, 0.0f64),
+        wait_time: Vec.filled(MAX_NODES, 0.0f64),
+        residence_time: Vec.filled(MAX_NODES, 0.0f64),
+        summary: MvaSummary.empty(),
+    }
+}
+
+/// Runs exact Mean Value Analysis (MVA) for closed Gordon-Newell network `net` at customer
+/// `population` (`0..=MAX_POPULATION`), writing all per-station metrics into `sol` using
+/// `ws` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn solve_mva_into(
+    net: ClosedNet,
+    population: u64,
+    mut sol: MvaSolution,
+    mut ws: QueueWorkspace,
+) -> Result<MvaSummary, QueueError> {
+    let n = net.node_count
+    if n == 0u64 || n > MAX_NODES || population > MAX_POPULATION {
+        return .Err(.InvalidParam)
+    }
+    if sol.demand.len() < n
+        || ws.mva_l.len() < n
+        || ws.mva_w.len() < n
+        || ws.mva_d.len() < n
+    {
+        return .Err(.BufferTooSmall)
+    }
+
+    let bounds = closed_net_bounds(net, population)?
+
+    for i in 0u64..n {
+        ws.mva_l[i] = 0.0f64
+        ws.mva_w[i] = 1.0f64 / net.mu[i]
+        ws.mva_d[i] = net.visits[i] / net.mu[i]
+    }
+
+    let x_sys = 0.0f64
+    let r_sys = bounds.total_demand + bounds.think_time
+
+    for pop in 1u64..(population + 1u64) {
+        let sum_r = 0.0f64
+        for i in 0u64..n {
+            let wi = if net.kinds[i] == 0u8 {
+                (1.0f64 + ws.mva_l[i]) / net.mu[i]
+            } else {
+                1.0f64 / net.mu[i]
+            }
+            ws.mva_w[i] = wi
+            sum_r += net.visits[i] * wi
+        }
+        r_sys = sum_r
+        x_sys = pop.to_f64() / sum_r
+        for i in 0u64..n {
+            ws.mva_l[i] = x_sys * net.visits[i] * ws.mva_w[i]
+        }
+    }
+
+    let q_sum = 0.0f64
+    let max_u = 0.0f64
+    for i in 0u64..n {
+        let di = ws.mva_d[i]
+        let xi = x_sys * net.visits[i]
+        let ui = x_sys * di
+        let li = ws.mva_l[i]
+        let wi = ws.mva_w[i]
+        let ri = net.visits[i] * wi
+        sol.demand[i] = di
+        sol.throughput[i] = xi
+        sol.utilization[i] = ui
+        sol.queue_len[i] = li
+        sol.wait_time[i] = wi
+        sol.residence_time[i] = ri
+        q_sum += li
+        if net.kinds[i] == 0u8 && ui > max_u {
+            max_u = ui
+        }
+    }
+    for i in n..MAX_NODES {
+        sol.demand[i] = 0.0f64
+        sol.throughput[i] = 0.0f64
+        sol.utilization[i] = 0.0f64
+        sol.queue_len[i] = 0.0f64
+        sol.wait_time[i] = 0.0f64
+        sol.residence_time[i] = 0.0f64
+    }
+
+    let inter_r = std.f64.max(0.0f64, r_sys - bounds.think_time)
+    let bounds_copy = ClosedBounds {
+        population: bounds.population,
+        total_demand: bounds.total_demand,
+        think_time: bounds.think_time,
+        max_demand: bounds.max_demand,
+        avg_demand: bounds.avg_demand,
+        saturation_pop: bounds.saturation_pop,
+        bottleneck_node: bounds.bottleneck_node,
+        aba_x_lower: bounds.aba_x_lower,
+        aba_x_upper: bounds.aba_x_upper,
+        aba_r_lower: bounds.aba_r_lower,
+        aba_r_upper: bounds.aba_r_upper,
+        bjb_x_lower: bounds.bjb_x_lower,
+        bjb_x_upper: bounds.bjb_x_upper,
+        bjb_r_lower: bounds.bjb_r_lower,
+        bjb_r_upper: bounds.bjb_r_upper,
+    }
+    let summary = MvaSummary {
+        node_count: n,
+        population: population,
+        throughput: x_sys,
+        cycle_time: r_sys,
+        interactive_response_time: inter_r,
+        think_time: bounds.think_time,
+        total_demand: bounds.total_demand,
+        max_demand: bounds.max_demand,
+        bottleneck_node: bounds.bottleneck_node,
+        max_utilization: max_u,
+        queue_sum: q_sum,
+        bounds: move bounds,
+    }
+    sol.node_count = n
+    sol.population = population
+    sol.summary = MvaSummary {
+        node_count: summary.node_count,
+        population: summary.population,
+        throughput: summary.throughput,
+        cycle_time: summary.cycle_time,
+        interactive_response_time: summary.interactive_response_time,
+        think_time: summary.think_time,
+        total_demand: summary.total_demand,
+        max_demand: summary.max_demand,
+        bottleneck_node: summary.bottleneck_node,
+        max_utilization: summary.max_utilization,
+        queue_sum: summary.queue_sum,
+        bounds: move bounds_copy,
+    }
+    .Ok(summary)
+}
+
+// ===========================================================================
+// 5. Deterministic State Hash, Footprint Bytes, and Canonical JSON Snapshot
+// ===========================================================================
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u64(acc: u64, val: u64) -> u64 {
+    let h = acc
+    let v = val
+    for _i in 0u64..8u64 {
+        let byte = v & 255u64
+        h = (h ^ byte) * FNV64_PRIME
+        v = v >> 8u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn canonical_f64_bits(v: f64) -> u64 {
+    if v == 0.0f64 {
+        0u64
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Computes a deterministic zero-allocation FNV-1a 64-bit state hash across `jsol` and `msol`.
+@budget(max_heap_allocs: 0)
+pub fn queue_state_hash(jsol: JacksonSolution, msol: MvaSolution) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, jsol.node_count)
+    for i in 0u64..jsol.node_count {
+        h = fnv_mix_u64(h, canonical_f64_bits(jsol.lambda[i]))
+        h = fnv_mix_u64(h, canonical_f64_bits(jsol.l[i]))
+        h = fnv_mix_u64(h, canonical_f64_bits(jsol.w[i]))
+    }
+    h = fnv_mix_u64(h, msol.node_count)
+    h = fnv_mix_u64(h, msol.population)
+    h = fnv_mix_u64(h, canonical_f64_bits(msol.summary.throughput))
+    for i in 0u64..msol.node_count {
+        h = fnv_mix_u64(h, canonical_f64_bits(msol.utilization[i]))
+        h = fnv_mix_u64(h, canonical_f64_bits(msol.queue_len[i]))
+        h = fnv_mix_u64(h, canonical_f64_bits(msol.wait_time[i]))
+    }
+    h
+}
+
+/// Computes the exact preallocated memory footprint in bytes across the fixed-capacity
+/// queueing network structs and workspace.
+@budget(max_heap_allocs: 0)
+pub fn queue_footprint_bytes(
+    jnet: JacksonNet,
+    jsol: JacksonSolution,
+    cnet: ClosedNet,
+    msol: MvaSolution,
+    ws: QueueWorkspace,
+) -> u64 {
+    let jnet_bytes = 96u64
+        + (jnet.gamma.len() + jnet.mu.len() + jnet.servers.len() + jnet.routing.len()) * 8u64
+    let jsol_bytes = 128u64
+        + (jsol.lambda.len()
+            + jsol.rho.len()
+            + jsol.l.len()
+            + jsol.l_q.len()
+            + jsol.w.len()
+            + jsol.w_q.len()
+            + jsol.visit_ratio.len())
+            * 8u64
+    let cnet_bytes = 96u64 + cnet.kinds.len() + (cnet.mu.len() + cnet.visits.len()) * 8u64
+    let msol_bytes = 256u64
+        + (msol.demand.len()
+            + msol.throughput.len()
+            + msol.utilization.len()
+            + msol.queue_len.len()
+            + msol.wait_time.len()
+            + msol.residence_time.len())
+            * 8u64
+    let ws_bytes = 128u64
+        + ws.can_exit.len()
+        + (ws.lin_a.len()
+            + ws.lin_b.len()
+            + ws.lin_x.len()
+            + ws.mva_l.len()
+            + ws.mva_w.len()
+            + ws.mva_d.len())
+            * 8u64
+    jnet_bytes + jsol_bytes + cnet_bytes + msol_bytes + ws_bytes
+}
+
+priv fn push_fixed6_f64(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_str("0.000000")
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax < 5.0e-7f64 {
+        out.push_str("0.000000")
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    let capped = std.f64.min(ax, 1.0e12f64)
+    let scaled = std.f64.round(capped * 1000000.0f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    out.push_byte(B_DOT)
+    let div = 100000u64
+    for _i in 0u64..6u64 {
+        let digit = (frac / div) % 10u64
+        out.push_byte(B_ZERO + digit.to_u8())
+        div = div / 10u64
+    }
+}
+
+/// Serializes deterministic open Jackson and closed MVA telemetry, footprint, and
+/// state hash into canonical JSON.
+pub fn queue_snapshot_json(
+    jsol: JacksonSolution,
+    msol: MvaSolution,
+    footprint_bytes: u64,
+) -> str {
+    let sh = queue_state_hash(jsol, msol)
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"engine\":\"bm_queue_net\",\"version\":\"0.1.0\",\"jackson\":{\"nodes\":")
+    out.push_u64(jsol.node_count)
+    out.push_str(",\"throughput\":")
+    push_fixed6_f64(mut out, jsol.summary.throughput)
+    out.push_str(",\"total_l\":")
+    push_fixed6_f64(mut out, jsol.summary.total_l)
+    out.push_str(",\"total_w\":")
+    push_fixed6_f64(mut out, jsol.summary.total_w)
+    out.push_str(",\"bottleneck\":")
+    out.push_u64(jsol.summary.bottleneck_node)
+    out.push_str(",\"max_rho\":")
+    push_fixed6_f64(mut out, jsol.summary.max_rho)
+    out.push_str("},\"mva\":{\"nodes\":")
+    out.push_u64(msol.node_count)
+    out.push_str(",\"population\":")
+    out.push_u64(msol.population)
+    out.push_str(",\"throughput\":")
+    push_fixed6_f64(mut out, msol.summary.throughput)
+    out.push_str(",\"cycle_time\":")
+    push_fixed6_f64(mut out, msol.summary.cycle_time)
+    out.push_str(",\"bottleneck\":")
+    out.push_u64(msol.summary.bottleneck_node)
+    out.push_str(",\"max_utilization\":")
+    push_fixed6_f64(mut out, msol.summary.max_utilization)
+    out.push_str("},\"footprint_bytes\":")
+    out.push_u64(footprint_bytes)
+    out.push_str(",\"state_hash\":")
+    out.push_u64(sh)
+    out.push_str("}")
+    out.into_str_lossy()
+}
