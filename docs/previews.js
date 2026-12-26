@@ -1889,6 +1889,52 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
     path([[wx + 28, wy], [wx + 28, wy + 56]], muted, 1);
     path([[wx, wy + 28], [wx + 56, wy + 28]], muted, 1);
     label("MALLAT DWT · L3", 252, 160, muted, 8);
+  } else if (id === "sparse_pde") {
+    pane(6, 8, 122, 158, "RCM SPY · 15.6x");
+    const sx = 16, sy = 38, ss = 102;
+    rect(sx, sy, ss, ss, bg);
+    for (let i = 0; i < 24; i++) {
+      const u = i / 23;
+      const d = sx + 4 + u * (ss - 8);
+      const y = sy + 4 + u * (ss - 8);
+      rect(d - 1, y - 1, 3, 3, text);
+      if (i > 0) rect(d - 5, y - 1, 2, 2, ok);
+      if (i < 23) rect(d + 3, y - 1, 2, 2, ok);
+      if (i > 2) rect(d - 9, y - 1, 2, 2, accent2 + "cc");
+      if (i < 21) rect(d + 7, y - 1, 2, 2, accent2 + "cc");
+    }
+    const scanY = sy + 4 + ((t * 28) % (ss - 8));
+    rect(sx + 2, scanY, ss - 4, 1.5, accent);
+    label("BW 249 -> 16", 16, 154, muted, 8);
+    pane(136, 8, 130, 76, "KRYLOV · 1e-12");
+    const cg = [], pcg = [];
+    for (let i = 0; i <= 20; i++) {
+      const u = i / 20;
+      cg.push([146 + u * 108, 36 + u * 24 + 2 * Math.sin(u * 8 + t)]);
+      pcg.push([146 + u * 108, 36 + Math.min(1, u * 3.2) * 38]);
+    }
+    path(cg, fault, 1.3);
+    path(pcg, ok, 1.8);
+    label("IC0-PCG 6.2x · GMRES", 146, 74, muted, 8);
+    pane(136, 92, 130, 74, "V-CYCLE · 235x");
+    const vp = [[148, 122], [174, 136], [201, 152], [228, 136], [254, 122]];
+    path(vp, accent2, 1.6);
+    const active = Math.floor(t * 2.5) % vp.length;
+    vp.forEach(([vx, vy], idx) => rect(vx - 3, vy - 3, 6, 6, idx === active ? accent : (idx === 2 ? ok : text)));
+    label("FMG O(h^2) · 0 ALLOC", 146, 158, muted, 8);
+    pane(274, 8, 120, 158, "FIEDLER · e^-tL");
+    const c1 = [[298, 56], [314, 44], [322, 70], [294, 78]];
+    const c2 = [[354, 52], [374, 62], [368, 86], [348, 78]];
+    for (const [x1, y1] of c1) for (const [x2, y2] of c1) path([[x1, y1], [x2, y2]], border, 0.8);
+    for (const [x1, y1] of c2) for (const [x2, y2] of c2) path([[x1, y1], [x2, y2]], border, 0.8);
+    path([c1[2], c2[3]], accent, 1.8);
+    for (const [x, y] of c1) rect(x - 3, y - 3, 6, 6, accent);
+    for (const [x, y] of c2) rect(x - 3, y - 3, 6, 6, accent2);
+    for (let k = 0; k < 10; k++) {
+      const heat = 0.25 + 0.65 * Math.exp(-0.22 * (k + 1) * (0.6 + 0.4 * Math.sin(t * 1.4)));
+      rect(284 + k * 10, 146 - heat * 36, 7, heat * 36, k < 5 ? accent : accent2);
+    }
+    label("CHEEGER · 100% PUR", 284, 156, muted, 8);
   } else {
     // Newly registered studios can describe their modules before a custom
     // diagram is drawn. Only Run here loads the executable.

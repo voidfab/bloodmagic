@@ -1507,6 +1507,22 @@ let t: [u64; 3] = [0, 1000, 3000]
 let v: [f64; 3] = [4.0, 9.0, 5.0]
 let bins: [u32; 10] = [0u32; 10]
 let stats = window.envelope(t, v, mut bins)`
+  },
+  {
+    id: "sparse_pde",
+    cmdId: 80,
+    name: "Sparse PDE Studio",
+    tag: "CSR-RCM-ILU0 / KRYLOV-GMRES / FIEDLER-HEAT / MULTIGRID-FMG",
+    primitive: "bm_sparse_csr + bm_krylov_solve + bm_spectral_graph + bm_multigrid_pde",
+    wasmSize: "31.8 KB",
+    wasmBytes: "32,543 B",
+    gpuMs: "0.94 ms",
+    wgslLines: "15.6x RCM Collapse + IC0-PCG/GMRES-ILU0 (<1e-12) + Fiedler/Cheeger exp(-tL) + 235x O(N) Multigrid FMG",
+    href: "./web_sparse_pde/",
+    tagline: "Zero-alloc sparse linear algebra & elliptic PDE workbench — Reverse Cuthill-McKee bandwidth collapse (15.6x) & exact IC(0)/ILU(0), preconditioned CG/BiCGSTAB/GMRES(m) (6.2x–12.4x speedup to <1e-12), Lanczos Fiedler spectral bisection + Cheeger inequality + Chebyshev heat-kernel diffusion, and 5-level Geometric Multigrid V/W/FMG (rho < 0.08, 235x over RBGS, O(h^2)).",
+    guarantees: "caps: [] · 0 WASM imports · 17 exports · 31.8 KB · 0.94 ms Metal",
+    code: `// web_sparse_pde — zero-import CSR/RCM + Krylov + Spectral Graph + Multigrid PDE
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Keep a selection of interactive instruments near the front.

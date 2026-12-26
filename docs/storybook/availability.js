@@ -190,7 +190,10 @@ const StudioAvailability = (() => {
     bm_columnar_vec: ["web_db_engine", 3, "Zero-Alloc 1024-Row Vectorized Columnar Pipeline & RLE/Dict/Delta Codecs"],
     bm_ans_entropy: ["web_codec_lab", 1, "rANS4, Zstd-Style tANS/FSE, Order-1 Markov & Shannon Entropy Floor"],
     bm_bwt_mtf: ["web_codec_lab", 2, "O(n) SA-IS BWT, Move-To-Front Zero Collapse & Bijective RLE-0"],
-    bm_wavelet_codec: ["web_codec_lab", 3, "2D CDF 5/3 Lossless & CDF 9/7 Progressive Bitplane Wavelet Pyramid"]
+    bm_wavelet_codec: ["web_codec_lab", 3, "2D CDF 5/3 Lossless & CDF 9/7 Progressive Bitplane Wavelet Pyramid"],
+    bm_krylov_solve: ["web_sparse_pde", 1, "Preconditioned CG, BiCGSTAB & MGS+Givens Restarted GMRES(m)"],
+    bm_spectral_graph: ["web_sparse_pde", 2, "Lanczos Fiedler Bisection, Cheeger Bounds & Chebyshev Heat-Kernel Diffusion"],
+    bm_multigrid_pde: ["web_sparse_pde", 3, "5-Level O(N) Geometric Multigrid V/W/FMG 2D Elliptic PDE Solver"]
   };
 
   // Only describe a platform requirement when the example really needs it.
