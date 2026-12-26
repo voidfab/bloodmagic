@@ -154,30 +154,31 @@ async function main() {
     assert.equal(parseInt(await page.textContent("#studio-count"), 10), cards);
     assert.equal(await page.textContent('[data-view="studios"]'), `All studios (${cards})`);
     assert.equal((await page.textContent("#catalog-totals")).replace(/\s+/g, " "), `${count} components / ${cards} studios`);
-    // A Storybook specimen can still be importing its own WASM. Finish
-    // that document before intercepting the standalone studios' modules,
-    // or a late preview request can race the first studio navigation.
-    await page.goto("about:blank");
     // Probe any early driver before releasing the WASM request. A snapshot
     // may report that it is still loading, but must not read uninitialized memory.
     const wasm = /\.wasm(?:\?.*)?$/;
-    await page.route(wasm, async route => {
+    async function probe(route) {
       try {
         await page.evaluate(() => { window.__bloodmagic?.snapshot?.(); });
       } catch (error) {
-        errors.push(page.url() + " " + error.message);
+        errors.push(page.url() + " loading " + route.request().url() + " " + error.message);
       } finally {
         await route.continue();
       }
-    });
+    }
     let workspaces = 0;
     for (const studio of new Set(studios)) {
       const url = shared[new URL(studio).pathname] || studio;
       try {
+        // Finish the previous document before watching for the first module.
+        // Both Storybook and individual studios can import additional WASM.
+        await page.goto("about:blank");
+        await page.route(wasm, probe);
         const [module] = await Promise.all([page.waitForResponse(wasm, { timeout: transferTime }), page.goto(url)]);
         assert(module.ok(), module.url());
         await module.finished();
-        const mode = new URL(url).searchParams.get("mode");
+        const { pathname, searchParams } = new URL(url);
+        const mode = searchParams.get("mode");
         if (mode !== null) {
           await page.waitForFunction(index => {
             const tabs = document.querySelectorAll('.tabs [role="tab"], .mode-btn, .page-btn, nav button[data-mode]');
@@ -188,6 +189,19 @@ async function main() {
             return index === 1 && document.querySelector("#btn-pt-stage")?.classList.contains("active");
           }, Number(mode));
         }
+        // The iris and orbit tabs activate before the instrument module arrives.
+        if (pathname.includes("/web_schematic_studio/") && ["2", "3"].includes(mode)) {
+          await page.waitForSelector('#console #dial[data-render="vector"][aria-valuenow]', { timeout: transferTime });
+        }
+        if (pathname.includes("/web_signals_studio/")) {
+          await page.waitForSelector("body[data-ready]", { timeout: transferTime });
+        }
+        if (pathname.includes("/web_umbra_studio/")) {
+          await page.waitForFunction(() => {
+            const state = window.__bloodmagic?.snapshot();
+            return state?.ready && !state.loading && state.peak > 0;
+          }, undefined, { timeout: transferTime });
+        }
         if (await page.locator('script[src$="/workspace.js"]').count()) {
           await checkWorkspace(page);
           workspaces++;
@@ -195,6 +209,8 @@ async function main() {
         await page.setViewportSize({ width: 390, height: 844 });
         assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Page overflows");
         await page.setViewportSize({ width: 1440, height: 900 });
+        // A pending snapshot needs this page's execution context until it returns.
+        await page.unrouteAll({ behavior: "wait" });
       } catch (error) {
         throw new Error(url + " " + error.message, { cause: error });
       }
