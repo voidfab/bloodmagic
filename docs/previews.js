@@ -1935,6 +1935,58 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
       rect(284 + k * 10, 146 - heat * 36, 7, heat * 36, k < 5 ? accent : accent2);
     }
     label("CHEEGER · 100% PUR", 284, 156, muted, 8);
+  } else if (id === "bayes_causal") {
+    pane(6, 8, 126, 76, "UKF / PF / RTS");
+    const tr = [], rts = [];
+    for (let i = 0; i <= 18; i++) {
+      const u = i / 18;
+      tr.push([16 + u * 104, 54 - 14 * Math.sin(u * 4.5 + t * 0.9)]);
+      rts.push([16 + u * 104, 54 - 13 * Math.sin(u * 4.5 + t * 0.9) + 2.5 * Math.cos(u * 12)]);
+    }
+    path(tr, muted, 1.1);
+    path(rts, ok, 1.7);
+    for (let k = 0; k < 8; k++) {
+      const px = 22 + k * 13 + 3 * Math.sin(t * 2 + k);
+      const py = 54 - 14 * Math.sin((k / 7) * 4.5 + t * 0.9) + (k % 2 ? 7 : -7);
+      rect(px, py, 2.5, 2.5, accent);
+    }
+    label("RTS 2.2x · BIMODAL", 16, 74, muted, 8);
+    pane(6, 92, 126, 74, "BOCPD / PELT");
+    const sig = [];
+    for (let i = 0; i <= 24; i++) {
+      const u = i / 24;
+      const lvl = u < 0.42 ? 142 : (u < 0.72 ? 124 : 136);
+      sig.push([16 + u * 104, lvl + 3 * Math.sin(i * 1.9 + t)]);
+    }
+    path(sig, accent2, 1.5);
+    rect(60, 114, 1.5, 38, accent);
+    rect(91, 114, 1.5, 38, accent);
+    label("EXACT DP · 93% CONF", 16, 158, muted, 8);
+    pane(140, 8, 126, 158, "HMC / NUTS · R<1.05");
+    const ban = [];
+    for (let i = 0; i <= 28; i++) {
+      const s = (i / 28) * 2 - 1;
+      ban.push([203 + s * 44, 62 + 34 * s * s + 5 * Math.sin(t + s * 3)]);
+    }
+    path(ban, accent2, 1.4);
+    for (let i = 0; i < 16; i++) {
+      const s = Math.sin(i * 1.7 + t * 0.8) * 0.85;
+      const qx = 203 + s * 44 + 4 * Math.cos(i * 3.1);
+      const qy = 62 + 34 * s * s + 6 * Math.sin(i * 2.3);
+      rect(qx - 2, qy - 2, 4, 4, i % 3 === 0 ? accent : ok);
+    }
+    label("LEAPFROG |dH|<1e-3", 150, 156, muted, 8);
+    pane(274, 8, 120, 158, "PEARL do(X) · AIPW");
+    const nx = 294, ny = 76, mx = 334, my = 52, yx = 374, yy = 76, zx = 334, zy = 98;
+    path([[zx, zy], [nx, ny]], fault, 1.3);
+    path([[zx, zy], [yx, yy]], fault, 1.3);
+    path([[nx, ny], [mx, my], [yx, yy]], ok, 1.6);
+    for (const [px, py, col] of [[nx, ny, accent], [mx, my, accent2], [yx, yy, ok], [zx, zy, fault]]) {
+      rect(px - 6, py - 6, 12, 12, col);
+    }
+    rect(286, 126, 26, 10, fault);
+    rect(322, 126, 56, 10, ok);
+    label("NAIVE -0.18 | AIPW +0.20", 282, 156, muted, 8);
   } else {
     // Newly registered studios can describe their modules before a custom
     // diagram is drawn. Only Run here loads the executable.

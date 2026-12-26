@@ -193,7 +193,10 @@ const StudioAvailability = (() => {
     bm_wavelet_codec: ["web_codec_lab", 3, "2D CDF 5/3 Lossless & CDF 9/7 Progressive Bitplane Wavelet Pyramid"],
     bm_krylov_solve: ["web_sparse_pde", 1, "Preconditioned CG, BiCGSTAB & MGS+Givens Restarted GMRES(m)"],
     bm_spectral_graph: ["web_sparse_pde", 2, "Lanczos Fiedler Bisection, Cheeger Bounds & Chebyshev Heat-Kernel Diffusion"],
-    bm_multigrid_pde: ["web_sparse_pde", 3, "5-Level O(N) Geometric Multigrid V/W/FMG 2D Elliptic PDE Solver"]
+    bm_multigrid_pde: ["web_sparse_pde", 3, "5-Level O(N) Geometric Multigrid V/W/FMG 2D Elliptic PDE Solver"],
+    bm_changepoint: ["web_bayes_causal", 1, "Adams-MacKay BOCPD, Bit-Exact PELT & Split Conformal Forecasting"],
+    bm_mcmc_hmc: ["web_bayes_causal", 2, "Symplectic Leapfrog HMC/NUTS, Dual-Averaging & Vehtari Split-Rhat"],
+    bm_causal_dag: ["web_bayes_causal", 3, "Pearl Bayes-Ball d-Separation, Simpson's Paradox & Doubly Robust AIPW"]
   };
 
   // Only describe a platform requirement when the example really needs it.

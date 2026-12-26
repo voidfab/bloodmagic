@@ -1523,6 +1523,22 @@ let stats = window.envelope(t, v, mut bins)`
     guarantees: "caps: [] · 0 WASM imports · 17 exports · 31.8 KB · 0.94 ms Metal",
     code: `// web_sparse_pde — zero-import CSR/RCM + Krylov + Spectral Graph + Multigrid PDE
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "bayes_causal",
+    cmdId: 81,
+    name: "Bayes + Causal Studio",
+    tag: "UKF-PF-RTS / BOCPD-PELT / HMC-NUTS / PEARL-DAG",
+    primitive: "bm_kalman_pf + bm_changepoint + bm_mcmc_hmc + bm_causal_dag",
+    wasmSize: "31.3 KB",
+    wasmBytes: "32,084 B",
+    gpuMs: "0.77 ms",
+    wgslLines: "UKF/SIR-PF/RTS (>=2.2x MSE) + BOCPD/Bit-Exact PELT + Symplectic HMC/NUTS + Pearl do-Calculus AIPW",
+    href: "./web_bayes_causal/",
+    tagline: "Zero-alloc Bayesian inference, time-series & Pearl causal workbench — Merwe UKF, RTS backward smoother (>=2.2x MSE cut) & Kitagawa-Gordon SIR Particle Filter, Adams-MacKay BOCPD + bit-exact PELT + >=90% split conformal intervals, Symplectic Leapfrog HMC/NUTS + 4-chain Split-Rhat (<1.05), and 64-node Bayes-Ball d-separation resolving Simpson's Paradox via Backdoor/Frontdoor/Doubly-Robust AIPW.",
+    guarantees: "caps: [] · 0 WASM imports · 17 exports · 31.3 KB · 0.77 ms Metal",
+    code: `// web_bayes_causal — zero-import UKF/PF + BOCPD/PELT + HMC/NUTS + Pearl Causal DAG
+set_mode(0); step_studio(0.016);`
   }
 ];
 // Keep a selection of interactive instruments near the front.
