@@ -2044,114 +2044,55 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
     rect(322, 126, 56, 10, ok);
     label("NAIVE -0.18 | AIPW +0.20", 282, 156, muted, 8);
   } else if (id === "sim_reliability") {
-    pane(6, 8, 126, 76, "DES FEL · M/M/3");
-    for (let k = 0; k < 12; k++) {
-      const ex = 16 + ((k * 19 + t * 24) % 104);
-      const ey = 28 + (k % 3) * 11;
-      rect(ex, ey, 5, 4, k % 2 === 0 ? accent2 : ok);
+    const g = ctx.createRadialGradient(200, 86, 8, 200, 86, 185);
+    g.addColorStop(0, "rgba(77, 226, 255, 0.16)");
+    g.addColorStop(0.55, "rgba(255, 130, 50, 0.08)");
+    g.addColorStop(1, "rgba(6, 8, 12, 0)");
+    ctx.fillStyle = g; ctx.fillRect(0, 0, 400, 174);
+    ctx.strokeStyle = "rgba(77, 226, 255, 0.24)"; ctx.lineWidth = 1;
+    for (let r = 1; r <= 3; r++) { ctx.beginPath(); ctx.ellipse(200, 138, r * 52, r * 12, 0, 0, Math.PI * 2); ctx.stroke(); }
+    // DES Chronometric double helix + Fault Pyramid + GSPN chalices
+    const h1 = [], h2 = [];
+    for (let i = 0; i <= 24; i++) {
+      const u = i / 24, ang = u * Math.PI * 4 + t * 1.3;
+      h1.push([112 + Math.sin(ang) * 34, 132 - u * 96]);
+      h2.push([112 - Math.sin(ang) * 34, 132 - u * 96]);
     }
-    const qline = [];
-    for (let i = 0; i <= 14; i++) {
-      const u = i / 14;
-      qline.push([16 + u * 104, 68 - 10 * Math.abs(Math.sin(u * 5.2 + t * 1.1))]);
-    }
-    path(qline, accent, 1.5);
-    label("L=λW · 0 ALLOCS", 16, 77, muted, 8);
-    pane(6, 92, 126, 74, "JACKSON / MVA");
-    const mva = [], aba = [];
-    for (let i = 0; i <= 14; i++) {
-      const u = i / 14;
-      mva.push([16 + u * 104, 152 - 32 * (1 - Math.exp(-3.1 * u))]);
-      aba.push([16 + u * 104, Math.max(118, 152 - 58 * u)]);
-    }
-    path(aba, accent2, 1.0);
-    path(mva, ok, 1.7);
-    const kn = 0.55 + 0.15 * Math.sin(t * 0.9);
-    rect(14 + kn * 104, 150 - 32 * (1 - Math.exp(-3.1 * kn)), 5, 5, accent);
-    label("X(N) · BJB EXACT", 16, 158, muted, 8);
-    pane(140, 8, 126, 158, "GSPN · CTMC πQ=0");
-    const p0 = [164, 52], p1 = [204, 52], p2 = [244, 52], pf = [204, 90];
-    path([p0, p1, p2], ok, 1.3);
-    path([p2, pf], fault, 1.1);
-    path([pf, p0], accent2, 1.1);
-    for (const [px, py, col] of [[p0[0], p0[1], accent2], [p1[0], p1[1], accent], [p2[0], p2[1], ok], [pf[0], pf[1], fault]]) {
-      rect(px - 6, py - 6, 12, 12, col);
-    }
-    const tok = Math.floor(t * 2.2) % 3;
-    const tp = [p0, p1, p2][tok];
-    rect(tp[0] - 2, tp[1] - 2, 4, 4, "#ffffff");
-    const pis = [42.9, 26.5, 17.4, 11.3, 1.9];
-    for (let k = 0; k < pis.length; k++) {
-      const bh = (pis[k] / 45) * 38;
-      rect(152 + k * 21, 146 - bh, 14, bh, k === 0 ? accent : (k < 3 ? ok : accent2));
-    }
-    label("6 TANG · 2/2 P-INV", 150, 156, muted, 8);
-    pane(274, 8, 120, 158, "FTA MCS · WEIBULL");
-    const top = [334, 34];
-    const mcs = [[294, 68], [334, 68], [374, 68]];
-    const act = Math.floor(t * 1.1) % 3;
-    for (let k = 0; k < 3; k++) {
-      path([top, mcs[k]], k === act ? accent : border, k === act ? 1.7 : 1.0);
-      rect(mcs[k][0] - 8, mcs[k][1] - 5, 16, 10, k === act ? accent : ok);
-    }
-    rect(top[0] - 12, top[1] - 6, 24, 12, fault);
-    const wr = [], wh = [];
-    for (let i = 0; i <= 14; i++) {
-      const u = i / 14;
-      wr.push([286 + u * 96, 104 + 42 * (1 - Math.exp(-Math.pow(u * 1.4, 2.2)))]);
-      wh.push([286 + u * 96, 146 - 36 * Math.pow(u, 1.2)]);
-    }
+    path(h1, accent2, 1.7); path(h2, accent, 1.4);
+    // Glowing glass Fault Prism right-center
+    ctx.beginPath(); ctx.moveTo(286, 30); ctx.lineTo(240, 124); ctx.lineTo(332, 124); ctx.closePath();
+    ctx.fillStyle = "rgba(255, 168, 72, 0.16)"; ctx.fill();
+    ctx.strokeStyle = "rgba(255, 200, 120, 0.72)"; ctx.lineWidth = 1.3; ctx.stroke();
+    path([[286, 40], [264, 114]], accent, 1.8); path([[286, 40], [308, 114]], accent, 1.8);
+    path([[286, 40], [286, 108]], "#ffffff", 1.4);
+    // Sweeping Weibull survival ribbon
+    const wr = [];
+    for (let i = 0; i <= 18; i++) { const u = i / 18; wr.push([180 + u * 185, 62 + 44 * u + Math.sin(u * 4 + t) * 5]); }
     path(wr, ok, 1.5);
-    path(wh, accent, 1.5);
-    label("P=0.0196 · A=99.89%", 280, 156, muted, 8);
+    label("3D OPTICAL · DES HELIX · MVA · GSPN · FTA", 76, 162, muted, 8);
   } else if (id === "channel_code") {
-    pane(6, 8, 126, 76, "QC-LDPC TANNER BP");
-    for (let i = 0; i < 6; i++) {
-      const vx = 18 + i * 20;
-      const cx = 28 + (i % 4) * 28;
-      path([[vx, 32], [cx, 60]], i % 2 === 0 ? accent : accent2, 1.0);
-      path([[vx, 32], [28 + ((i + 1) % 4) * 28, 60]], border, 0.8);
-      rect(vx - 3, 29, 6, 6, i === Math.floor(t * 2) % 6 ? accent : ok);
+    const g = ctx.createRadialGradient(200, 88, 10, 200, 88, 190);
+    g.addColorStop(0, "rgba(77, 226, 255, 0.17)");
+    g.addColorStop(0.55, "rgba(255, 175, 70, 0.10)");
+    g.addColorStop(1, "rgba(6, 8, 12, 0)");
+    ctx.fillStyle = g; ctx.fillRect(0, 0, 400, 174);
+    // Refractive Arikan Polar Prism slabs + coherent splitting beams
+    for (let s = 0; s < 4; s++) {
+      const sx = 98 + s * 56;
+      ctx.fillStyle = s < 2 ? "rgba(77, 226, 255, 0.13)" : "rgba(255, 185, 78, 0.15)";
+      ctx.strokeStyle = s < 2 ? "rgba(110, 235, 255, 0.65)" : "rgba(255, 204, 112, 0.72)";
+      ctx.lineWidth = 1.2;
+      ctx.fillRect(sx, 36, 16, 98); ctx.strokeRect(sx, 36, 16, 98);
     }
-    for (let j = 0; j < 4; j++) rect(24 + j * 28, 56, 8, 8, accent2);
-    label("LAYER 4 IT · Hx=0", 16, 77, muted, 8);
-    pane(6, 92, 126, 74, "POLAR CA-SCL L=8");
-    const pz = [];
-    for (let i = 0; i <= 16; i++) {
-      const u = i / 16;
-      const z = 1 / (1 + Math.exp(-(u - 0.5) * 14));
-      pz.push([16 + u * 104, 150 - z * 34]);
+    for (let b = 0; b < 5; b++) {
+      const y0 = 52 + b * 17;
+      path([[40, 86], [106, y0], [282, y0 - 8 + b * 3], [358, 56 + b * 16]], b < 2 ? accent2 : accent, b === 2 ? 2.1 : 1.1);
     }
-    path(pz, ok, 1.7);
-    rect(68, 114, 1.5, 38, accent);
-    label("N=256 · CRC-11 PASS", 16, 158, muted, 8);
-    pane(140, 8, 126, 158, "TURBO EXIT · BCJR");
-    const c1 = [], c2 = [];
-    for (let i = 0; i <= 14; i++) {
-      const u = i / 14;
-      c1.push([154 + u * 98, 144 - Math.pow(u, 0.42) * 102]);
-      c2.push([154 + Math.pow(u, 0.42) * 98, 144 - u * 102]);
-    }
-    path(c1, accent2, 1.4);
-    path(c2, ok, 1.4);
-    const stair = [[154, 144], [154, 98], [194, 98], [194, 58], [238, 58], [238, 42], [252, 42]];
-    const stepN = Math.max(2, 2 + (Math.floor(t * 1.8) % (stair.length - 1)));
-    path(stair.slice(0, stepN), accent, 1.6);
-    label("LOG-MAP · I_E=1.000", 150, 156, muted, 8);
-    pane(274, 8, 120, 158, "FOUNTAIN GF(2) LT");
-    for (let r = 0; r < 7; r++) {
-      for (let c = 0; c < 8; c++) {
-        const bit = ((r * 5 + c * 3 + Math.floor(t)) % 5) === 0 || (r === c);
-        if (bit) rect(286 + c * 12, 32 + r * 12, 8, 8, r < 2 ? accent2 : (c >= 6 ? accent : ok));
-      }
-    }
-    const rip = [];
-    for (let i = 0; i <= 12; i++) {
-      const u = i / 12;
-      rip.push([286 + u * 96, 146 - 20 * Math.abs(Math.sin(u * 4.2 + t * 0.7)) * (1 - 0.5 * u)]);
-    }
-    path(rip, ok, 1.5);
-    label("42% DROP · +0% OH", 282, 156, muted, 8);
+    // Turbo EXIT staircase sparkle
+    const st = [[110, 128], [156, 106], [202, 84], [248, 62], [306, 46]];
+    path(st, "#ffffff", 1.5);
+    rect(303 + Math.sin(t * 2) * 3, 43, 6, 6, ok);
+    label("3D OPTICAL · LDPC · POLAR PRISM · EXIT · LT", 74, 162, muted, 8);
   } else if (id === "manifold_opt") {
     // Full-bleed dark optical sanctuary preview: glowing Lorentz cone + central path + Gomory crystal
     const g = ctx.createRadialGradient(200, 92, 10, 200, 92, 190);
