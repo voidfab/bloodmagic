@@ -1,0 +1,2537 @@
+// SPDX-License-Identifier: MIT
+namespace bm_kalman_pf
+
+/// Mathematical constant pi in IEEE-754 f64.
+pub const PI_F64: f64 = 3.14159265358979323846f64
+/// Mathematical constant 2 * pi in IEEE-754 f64.
+pub const TAU_F64: f64 = 6.28318530717958647692f64
+/// State dimension for the 2D polar-radar UKF/EKF (`[px, py, vx, vy]`).
+pub const UKF_DIM: u64 = 4u64
+/// Measurement dimension for polar range-bearing radar (`[range, bearing]`).
+pub const RADAR_MEAS_DIM: u64 = 2u64
+/// Sigma-point count for the 4-state UKF (`2 * UKF_DIM + 1`).
+pub const UKF_SIGMA_COUNT: u64 = 9u64
+/// Maximum supported state or measurement dimension for the fixed-capacity RTS smoother.
+pub const MAX_RTS_DIM: u64 = 4u64
+/// Default Merwe scaling parameter `alpha` for UKF sigma-point spread.
+pub const DEFAULT_UKF_ALPHA: f64 = 0.25f64
+/// Default Merwe prior-distribution parameter `beta` (optimal `2.0` for Gaussian).
+pub const DEFAULT_UKF_BETA: f64 = 2.0f64
+/// Default Merwe secondary scaling parameter `kappa`.
+pub const DEFAULT_UKF_KAPPA: f64 = 0.0f64
+/// Default diagonal jitter floor used by Cholesky SPD stabilization.
+pub const DEFAULT_CHOLESKY_JITTER: f64 = 1.0e-12f64
+/// Default Effective Sample Size threshold ratio (`ESS < 0.5 * N`) for systematic resampling.
+pub const DEFAULT_ESS_RATIO: f64 = 0.5f64
+
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const PIVOT_EPS: f64 = 1.0e-15f64
+priv const RANGE_EPS: f64 = 1.0e-9f64
+priv const TURN_EPS: f64 = 1.0e-7f64
+priv const UNIT_SCALE_F64: f64 = 1.1102230246251565e-16f64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+
+/// Validation and numerical errors returned by `bm_kalman_pf`.
+@derive(Copy, Eq, Show)
+pub enum KfError {
+    NonFinite,
+    InvalidDim,
+    InvalidDt,
+    InvalidParam,
+    InvalidVariance,
+    NotPositiveDefinite,
+    SingularMatrix,
+    WorkspaceTooSmall,
+    BufferTooSmall,
+    EmptyTrajectory,
+    ZeroWeightSum,
+    IndexOutOfBounds,
+}
+
+/// Returns a canonical lowercase label for `err`.
+@budget(max_heap_allocs: 0)
+pub fn KfError.label(err: KfError) -> str {
+    match err {
+        .NonFinite => "non_finite",
+        .InvalidDim => "invalid_dim",
+        .InvalidDt => "invalid_dt",
+        .InvalidParam => "invalid_param",
+        .InvalidVariance => "invalid_variance",
+        .NotPositiveDefinite => "not_positive_definite",
+        .SingularMatrix => "singular_matrix",
+        .WorkspaceTooSmall => "workspace_too_small",
+        .BufferTooSmall => "buffer_too_small",
+        .EmptyTrajectory => "empty_trajectory",
+        .ZeroWeightSum => "zero_weight_sum",
+        .IndexOutOfBounds => "index_out_of_bounds",
+    }
+}
+
+/// Indicates whether a particle filter step triggered systematic resampling.
+@derive(Copy, Eq, Show)
+pub enum ResampleEvent {
+    Skipped,
+    Resampled,
+}
+
+/// Returns a canonical lowercase label for `ev`.
+@budget(max_heap_allocs: 0)
+pub fn ResampleEvent.label(ev: ResampleEvent) -> str {
+    match ev {
+        .Skipped => "skipped",
+        .Resampled => "resampled",
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_finite(v: f64) -> Result<f64, KfError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFinite)
+    }
+    .Ok(v)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_positive(v: f64, err: KfError) -> Result<f64, KfError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFinite)
+    }
+    if v <= 0.0f64 {
+        return .Err(err)
+    }
+    .Ok(v)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_nonneg(v: f64, err: KfError) -> Result<f64, KfError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFinite)
+    }
+    if v < 0.0f64 {
+        return .Err(err)
+    }
+    .Ok(v)
+}
+
+// ===========================================================================
+// 1. Angle Wrapping & Deterministic SplitMix64 + Box-Muller PRNG
+// ===========================================================================
+
+/// Wraps an angle in radians into the canonical interval `[-pi, pi]`.
+@budget(max_heap_allocs: 0)
+pub fn wrap_angle_pi(angle: f64) -> f64 {
+    if !std.f64.is_finite(angle) {
+        return 0.0f64
+    }
+    let shifted = angle + PI_F64
+    let turns = std.f64.floor(shifted / TAU_F64)
+    let wrapped = shifted - turns * TAU_F64 - PI_F64
+    if wrapped > PI_F64 {
+        wrapped - TAU_F64
+    } else if wrapped < (0.0f64 - PI_F64) {
+        wrapped + TAU_F64
+    } else {
+        wrapped
+    }
+}
+
+/// Computes the shortest signed angular difference `wrap_angle_pi(a - b)` in `[-pi, pi]`.
+@budget(max_heap_allocs: 0)
+pub fn angle_diff(a: f64, b: f64) -> f64 {
+    wrap_angle_pi(a - b)
+}
+
+/// Deterministic SplitMix64 PRNG with Box-Muller Gaussian caching.
+@derive(Copy)
+pub struct SplitMix64 {
+    pub state: u64,
+    pub spare_ready: u8,
+    pub spare_val: f64,
+}
+
+/// Constructs a `SplitMix64` generator initialized with `seed`.
+@budget(max_heap_allocs: 0)
+pub fn SplitMix64.from_seed(seed: u64) -> SplitMix64 {
+    SplitMix64 {
+        state: seed,
+        spare_ready: 0u8,
+        spare_val: 0.0f64,
+    }
+}
+
+/// Advances `rng` and returns the next deterministic `u64` sample.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn SplitMix64.next_u64(mut rng: SplitMix64) -> u64 {
+    rng.state += 0x9E3779B97F4A7C15u64
+    let z = rng.state
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Advances `rng` and returns a uniform `f64` in `[0.0, 1.0)`.
+@budget(max_heap_allocs: 0)
+pub fn SplitMix64.next_unit_f64(mut rng: SplitMix64) -> f64 {
+    let raw = SplitMix64.next_u64(mut rng)
+    (raw >> 11u64).to_f64() * UNIT_SCALE_F64
+}
+
+/// Advances `rng` and returns a standard normal `N(0, 1)` sample via Box-Muller transform.
+@budget(max_heap_allocs: 0)
+pub fn SplitMix64.next_gaussian_f64(mut rng: SplitMix64) -> f64 {
+    if rng.spare_ready != 0u8 {
+        rng.spare_ready = 0u8
+        return rng.spare_val
+    }
+    let u1_raw = SplitMix64.next_unit_f64(mut rng)
+    let u1 = std.f64.max(u1_raw, 1.0e-15f64)
+    let u2 = SplitMix64.next_unit_f64(mut rng)
+    let radius = std.f64.sqrt(0.0f64 - 2.0f64 * std.f64.ln(u1))
+    let theta = TAU_F64 * u2
+    rng.spare_val = radius * std.f64.sin(theta)
+    rng.spare_ready = 1u8
+    radius * std.f64.cos(theta)
+}
+
+// ===========================================================================
+// 2. Zero-Alloc Small-Matrix Linear Algebra & Cholesky SPD Factorization
+// ===========================================================================
+
+/// Computes the lower-triangular Cholesky factor `L` (`L * L^T = sym(A) + eps * I`) into `l_out`.
+/// Returns the number of diagonal jitter escalation steps needed (`0` means exact SPD without jitter).
+@budget(max_heap_allocs: 0)
+pub fn cholesky_lower_into(
+    a: [f64],
+    n: u64,
+    jitter: f64,
+    mut l_out: Vec<f64>,
+) -> Result<u64, KfError> {
+    if n == 0u64 || n > MAX_RTS_DIM {
+        return .Err(.InvalidDim)
+    }
+    let nn = n * n
+    if a.len() < nn || l_out.len() < nn {
+        return .Err(.BufferTooSmall)
+    }
+    let jit = check_nonneg(jitter, .InvalidParam)?
+    for k in 0u64..nn {
+        let _ = check_finite(a[k])?
+    }
+
+    let add_diag = 0.0f64
+    for attempt in 0u64..7u64 {
+        for idx in 0u64..nn {
+            l_out[idx] = 0.0f64
+        }
+        let ok = true
+        for i in 0u64..n {
+            for j in 0u64..(i + 1u64) {
+                let sum = 0.0f64
+                for k in 0u64..j {
+                    sum += l_out[i * n + k] * l_out[j * n + k]
+                }
+                let sym_aij = 0.5f64 * (a[i * n + j] + a[j * n + i])
+                if i == j {
+                    let diag = sym_aij + add_diag - sum
+                    if !std.f64.is_finite(diag) || diag <= PIVOT_EPS {
+                        ok = false
+                        break
+                    }
+                    l_out[i * n + j] = std.f64.sqrt(diag)
+                } else {
+                    let piv = l_out[j * n + j]
+                    if !std.f64.is_finite(piv) || piv <= PIVOT_EPS {
+                        ok = false
+                        break
+                    }
+                    l_out[i * n + j] = (sym_aij - sum) / piv
+                }
+            }
+            if !ok {
+                break
+            }
+        }
+        if ok {
+            return .Ok(attempt)
+        }
+        if attempt == 0u64 {
+            add_diag = if jit > 0.0f64 { jit } else { DEFAULT_CHOLESKY_JITTER }
+        } else {
+            add_diag *= 10.0f64
+        }
+    }
+    .Err(.NotPositiveDefinite)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cholesky_invert_into(
+    l_mat: [f64],
+    n: u64,
+    mut inv_out: Vec<f64>,
+) -> Result<u64, KfError> {
+    let nn = n * n
+    if l_mat.len() < nn || inv_out.len() < nn {
+        return .Err(.BufferTooSmall)
+    }
+    // Forward solve L * Y = I into inv_out (row-major), then backward solve L^T * X = Y.
+    for col in 0u64..n {
+        for i in 0u64..n {
+            let rhs = if i == col { 1.0f64 } else { 0.0f64 }
+            let sum = 0.0f64
+            for k in 0u64..i {
+                sum += l_mat[i * n + k] * inv_out[k * n + col]
+            }
+            let diag = l_mat[i * n + i]
+            if diag <= PIVOT_EPS {
+                return .Err(.SingularMatrix)
+            }
+            inv_out[i * n + col] = (rhs - sum) / diag
+        }
+        for rev in 0u64..n {
+            let i = n - 1u64 - rev
+            let sum = 0.0f64
+            for k in (i + 1u64)..n {
+                sum += l_mat[k * n + i] * inv_out[k * n + col]
+            }
+            let diag = l_mat[i * n + i]
+            if diag <= PIVOT_EPS {
+                return .Err(.SingularMatrix)
+            }
+            inv_out[i * n + col] = (inv_out[i * n + col] - sum) / diag
+        }
+    }
+    // Enforce exact symmetry on SPD inverse.
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            let avg = 0.5f64 * (inv_out[i * n + j] + inv_out[j * n + i])
+            inv_out[i * n + j] = avg
+            inv_out[j * n + i] = avg
+        }
+    }
+    .Ok(n)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn symmetrize_inplace(mut mat: Vec<f64>, n: u64) {
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            let avg = 0.5f64 * (mat[i * n + j] + mat[j * n + i])
+            mat[i * n + j] = avg
+            mat[j * n + i] = avg
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mat_mul_into(
+    a: [f64],
+    b: [f64],
+    rows_a: u64,
+    inner: u64,
+    cols_b: u64,
+    mut out: Vec<f64>,
+) {
+    for i in 0u64..rows_a {
+        for j in 0u64..cols_b {
+            let acc = 0.0f64
+            for k in 0u64..inner {
+                acc += a[i * inner + k] * b[k * cols_b + j]
+            }
+            out[i * cols_b + j] = acc
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mat_mul_bt_into(
+    a: [f64],
+    b: [f64],
+    rows_a: u64,
+    inner: u64,
+    rows_b: u64,
+    mut out: Vec<f64>,
+) {
+    for i in 0u64..rows_a {
+        for j in 0u64..rows_b {
+            let acc = 0.0f64
+            for k in 0u64..inner {
+                acc += a[i * inner + k] * b[j * inner + k]
+            }
+            out[i * rows_b + j] = acc
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mat_mul_at_into(
+    a: [f64],
+    b: [f64],
+    inner: u64,
+    cols_a: u64,
+    cols_b: u64,
+    mut out: Vec<f64>,
+) {
+    for i in 0u64..cols_a {
+        for j in 0u64..cols_b {
+            let acc = 0.0f64
+            for k in 0u64..inner {
+                acc += a[k * cols_a + i] * b[k * cols_b + j]
+            }
+            out[i * cols_b + j] = acc
+        }
+    }
+}
+
+// ===========================================================================
+// 3. Preallocated Zero-Alloc Filter Workspace
+// ===========================================================================
+
+/// Preallocated scratchpad workspace enabling zero steady-state heap allocations across
+/// `ukf_step`, `ekf_step`, `rts_smooth_into`, and `pf_step`.
+pub struct FilterWorkspace {
+    pub max_particles: u64,
+    pub ukf_wm: Vec<f64>,
+    pub ukf_wc: Vec<f64>,
+    pub ukf_chol: Vec<f64>,
+    pub ukf_sigmas: Vec<f64>,
+    pub ukf_z_sigmas: Vec<f64>,
+    pub ukf_x_pred: Vec<f64>,
+    pub ukf_p_pred: Vec<f64>,
+    pub ukf_p_pred_inv: Vec<f64>,
+    pub ukf_z_pred: Vec<f64>,
+    pub ukf_s_mat: Vec<f64>,
+    pub ukf_s_chol: Vec<f64>,
+    pub ukf_s_inv: Vec<f64>,
+    pub ukf_p_xz: Vec<f64>,
+    pub ukf_k_gain: Vec<f64>,
+    pub ukf_h_eff: Vec<f64>,
+    pub ukf_r_eff: Vec<f64>,
+    pub ukf_ikh: Vec<f64>,
+    pub ukf_tmp_nn: Vec<f64>,
+    pub ukf_tmp_nn2: Vec<f64>,
+    pub ukf_tmp_nm: Vec<f64>,
+    pub ukf_tmp_mn: Vec<f64>,
+    pub ekf_f: Vec<f64>,
+    pub ekf_h: Vec<f64>,
+    pub rts_s: Vec<f64>,
+    pub rts_s_chol: Vec<f64>,
+    pub rts_s_inv: Vec<f64>,
+    pub rts_k: Vec<f64>,
+    pub rts_g: Vec<f64>,
+    pub rts_p_chol: Vec<f64>,
+    pub rts_p_inv: Vec<f64>,
+    pub rts_tmp1: Vec<f64>,
+    pub rts_tmp2: Vec<f64>,
+    pub rts_tmp3: Vec<f64>,
+    pub rts_vec1: Vec<f64>,
+    pub rts_vec2: Vec<f64>,
+    pub pf_cdf: Vec<f64>,
+    pub pf_scratch_x: Vec<f64>,
+    pub pf_ancestors: Vec<u64>,
+}
+
+/// Allocates a reusable `FilterWorkspace` supporting up to `max_particles` particles.
+pub fn FilterWorkspace.create(max_particles: u64) -> Result<FilterWorkspace, KfError> {
+    if max_particles == 0u64 {
+        return .Err(.InvalidDim)
+    }
+    let nn = UKF_DIM * UKF_DIM
+    let mm = RADAR_MEAS_DIM * RADAR_MEAS_DIM
+    let nm = UKF_DIM * RADAR_MEAS_DIM
+    let rts_nn = MAX_RTS_DIM * MAX_RTS_DIM
+    .Ok(FilterWorkspace {
+        max_particles: max_particles,
+        ukf_wm: Vec.filled(UKF_SIGMA_COUNT, 0.0f64),
+        ukf_wc: Vec.filled(UKF_SIGMA_COUNT, 0.0f64),
+        ukf_chol: Vec.filled(nn, 0.0f64),
+        ukf_sigmas: Vec.filled(UKF_SIGMA_COUNT * UKF_DIM, 0.0f64),
+        ukf_z_sigmas: Vec.filled(UKF_SIGMA_COUNT * RADAR_MEAS_DIM, 0.0f64),
+        ukf_x_pred: Vec.filled(UKF_DIM, 0.0f64),
+        ukf_p_pred: Vec.filled(nn, 0.0f64),
+        ukf_p_pred_inv: Vec.filled(nn, 0.0f64),
+        ukf_z_pred: Vec.filled(RADAR_MEAS_DIM, 0.0f64),
+        ukf_s_mat: Vec.filled(mm, 0.0f64),
+        ukf_s_chol: Vec.filled(mm, 0.0f64),
+        ukf_s_inv: Vec.filled(mm, 0.0f64),
+        ukf_p_xz: Vec.filled(nm, 0.0f64),
+        ukf_k_gain: Vec.filled(nm, 0.0f64),
+        ukf_h_eff: Vec.filled(nm, 0.0f64),
+        ukf_r_eff: Vec.filled(mm, 0.0f64),
+        ukf_ikh: Vec.filled(nn, 0.0f64),
+        ukf_tmp_nn: Vec.filled(nn, 0.0f64),
+        ukf_tmp_nn2: Vec.filled(nn, 0.0f64),
+        ukf_tmp_nm: Vec.filled(nm, 0.0f64),
+        ukf_tmp_mn: Vec.filled(nm, 0.0f64),
+        ekf_f: Vec.filled(nn, 0.0f64),
+        ekf_h: Vec.filled(nm, 0.0f64),
+        rts_s: Vec.filled(rts_nn, 0.0f64),
+        rts_s_chol: Vec.filled(rts_nn, 0.0f64),
+        rts_s_inv: Vec.filled(rts_nn, 0.0f64),
+        rts_k: Vec.filled(rts_nn, 0.0f64),
+        rts_g: Vec.filled(rts_nn, 0.0f64),
+        rts_p_chol: Vec.filled(rts_nn, 0.0f64),
+        rts_p_inv: Vec.filled(rts_nn, 0.0f64),
+        rts_tmp1: Vec.filled(rts_nn, 0.0f64),
+        rts_tmp2: Vec.filled(rts_nn, 0.0f64),
+        rts_tmp3: Vec.filled(rts_nn, 0.0f64),
+        rts_vec1: Vec.filled(MAX_RTS_DIM, 0.0f64),
+        rts_vec2: Vec.filled(MAX_RTS_DIM, 0.0f64),
+        pf_cdf: Vec.filled(max_particles, 0.0f64),
+        pf_scratch_x: Vec.filled(max_particles, 0.0f64),
+        pf_ancestors: Vec.filled(max_particles, 0u64),
+    })
+}
+
+// ===========================================================================
+// 4. Unscented Kalman Filter (`Ukf`) & Linearized EKF Baseline (`EkfBaseline`)
+// ===========================================================================
+
+/// Merwe scaled unscented transform hyperparameters.
+@derive(Copy)
+pub struct UkfTuning {
+    pub alpha: f64,
+    pub beta: f64,
+    pub kappa: f64,
+    pub cholesky_jitter: f64,
+}
+
+/// Returns the default Merwe tuning (`alpha = 0.25`, `beta = 2.0`, `kappa = 0.0`).
+@budget(max_heap_allocs: 0)
+pub fn UkfTuning.default_merwe() -> UkfTuning {
+    UkfTuning {
+        alpha: DEFAULT_UKF_ALPHA,
+        beta: DEFAULT_UKF_BETA,
+        kappa: DEFAULT_UKF_KAPPA,
+        cholesky_jitter: DEFAULT_CHOLESKY_JITTER,
+    }
+}
+
+/// Constructs a validated `UkfTuning` parameter bundle.
+@budget(max_heap_allocs: 0)
+pub fn UkfTuning.create(
+    alpha: f64,
+    beta: f64,
+    kappa: f64,
+    cholesky_jitter: f64,
+) -> Result<UkfTuning, KfError> {
+    let a = check_positive(alpha, .InvalidParam)?
+    let b = check_nonneg(beta, .InvalidParam)?
+    let k = check_finite(kappa)?
+    let jit = check_nonneg(cholesky_jitter, .InvalidParam)?
+    if UKF_DIM.to_f64() + k <= 0.0f64 {
+        return .Err(.InvalidParam)
+    }
+    .Ok(UkfTuning {
+        alpha: a,
+        beta: b,
+        kappa: k,
+        cholesky_jitter: jit,
+    })
+}
+
+/// State transition dynamics for 2D Cartesian targets `[px, py, vx, vy]`.
+@derive(Copy)
+pub enum MotionModel {
+    ConstantVelocity,
+    CoordinatedTurn(f64),
+    NonlinearDrag(f64),
+}
+
+/// Polar range-bearing radar station specification.
+@derive(Copy)
+pub struct RadarSensor {
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub range_var: f64,
+    pub bearing_var: f64,
+}
+
+/// Constructs a validated `RadarSensor`.
+@budget(max_heap_allocs: 0)
+pub fn RadarSensor.create(
+    origin_x: f64,
+    origin_y: f64,
+    range_var: f64,
+    bearing_var: f64,
+) -> Result<RadarSensor, KfError> {
+    let ox = check_finite(origin_x)?
+    let oy = check_finite(origin_y)?
+    let rv = check_positive(range_var, .InvalidVariance)?
+    let bv = check_positive(bearing_var, .InvalidVariance)?
+    .Ok(RadarSensor {
+        origin_x: ox,
+        origin_y: oy,
+        range_var: rv,
+        bearing_var: bv,
+    })
+}
+
+/// Polar radar measurement `(range, bearing_rad)`.
+@derive(Copy)
+pub struct PolarMeasurement {
+    pub range: f64,
+    pub bearing: f64,
+}
+
+/// Evaluates the exact polar range-bearing observation model `h(x)` for state `[px, py, vx, vy]`.
+@budget(max_heap_allocs: 0)
+pub fn radar_observe(sensor: RadarSensor, px: f64, py: f64) -> PolarMeasurement {
+    let dx = px - sensor.origin_x
+    let dy = py - sensor.origin_y
+    let r = std.f64.sqrt(dx * dx + dy * dy)
+    let bearing = wrap_angle_pi(std.f64.atan2(dy, dx))
+    PolarMeasurement {
+        range: r,
+        bearing: bearing,
+    }
+}
+
+/// Per-step telemetry emitted by `ukf_step`, `ukf_update_radar_into`, and `ekf_step`.
+pub struct UkfStepTelemetry {
+    pub px: f64,
+    pub py: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub innov_range: f64,
+    pub innov_bearing: f64,
+    pub nis: f64,
+    pub cov_trace: f64,
+    pub jitter_events: u64,
+}
+
+/// 4-state `[px, py, vx, vy]` Unscented Kalman Filter with Merwe sigma points,
+/// Joseph-form covariance updates, and chi-squared NIS consistency telemetry.
+pub struct Ukf {
+    pub x: Vec<f64>,
+    pub p: Vec<f64>,
+    pub q: Vec<f64>,
+    pub tuning: UkfTuning,
+    pub predict_count: u64,
+    pub update_count: u64,
+    pub jitter_events: u64,
+    pub last_nis: f64,
+    pub sum_nis: f64,
+}
+
+/// Constructs a validated 4-state `Ukf` from initial state `x0` (len 4), covariance `p0` (len 16),
+/// process noise `q` (len 16), and `tuning`.
+pub fn Ukf.create(
+    x0: [f64],
+    p0: [f64],
+    q: [f64],
+    tuning: UkfTuning,
+) -> Result<Ukf, KfError> {
+    if x0.len() != UKF_DIM || p0.len() != (UKF_DIM * UKF_DIM) || q.len() != (UKF_DIM * UKF_DIM) {
+        return .Err(.InvalidDim)
+    }
+    let _ = UkfTuning.create(tuning.alpha, tuning.beta, tuning.kappa, tuning.cholesky_jitter)?
+    let xv: Vec<f64> = Vec.filled(UKF_DIM, 0.0f64)
+    for i in 0u64..UKF_DIM {
+        xv[i] = check_finite(x0[i])?
+    }
+    let nn = UKF_DIM * UKF_DIM
+    let pv: Vec<f64> = Vec.filled(nn, 0.0f64)
+    let qv: Vec<f64> = Vec.filled(nn, 0.0f64)
+    for k in 0u64..nn {
+        pv[k] = check_finite(p0[k])?
+        qv[k] = check_finite(q[k])?
+    }
+    symmetrize_inplace(mut pv, UKF_DIM)
+    symmetrize_inplace(mut qv, UKF_DIM)
+    for i in 0u64..UKF_DIM {
+        if pv[i * UKF_DIM + i] <= 0.0f64 {
+            return .Err(.InvalidVariance)
+        }
+        if qv[i * UKF_DIM + i] < 0.0f64 {
+            return .Err(.InvalidVariance)
+        }
+    }
+    .Ok(Ukf {
+        x: xv,
+        p: pv,
+        q: qv,
+        tuning: tuning,
+        predict_count: 0u64,
+        update_count: 0u64,
+        jitter_events: 0u64,
+        last_nis: 0.0f64,
+        sum_nis: 0.0f64,
+    })
+}
+
+/// Returns the trace of the UKF state covariance matrix.
+@budget(max_heap_allocs: 0)
+pub fn Ukf.cov_trace(ukf: Ukf) -> f64 {
+    ukf.p[0u64] + ukf.p[5u64] + ukf.p[10u64] + ukf.p[15u64]
+}
+
+/// Returns the maximum off-diagonal asymmetry `max |P_ij - P_ji|` of `ukf.p`.
+@budget(max_heap_allocs: 0)
+pub fn Ukf.symmetry_residual(ukf: Ukf) -> f64 {
+    let worst = 0.0f64
+    for i in 0u64..UKF_DIM {
+        for j in (i + 1u64)..UKF_DIM {
+            let d = std.f64.abs(ukf.p[i * UKF_DIM + j] - ukf.p[j * UKF_DIM + i])
+            if d > worst {
+                worst = d
+            }
+        }
+    }
+    worst
+}
+
+/// Returns the minimum diagonal variance `min_i P_ii` of `ukf.p`.
+@budget(max_heap_allocs: 0)
+pub fn Ukf.min_diag_variance(ukf: Ukf) -> f64 {
+    let best = ukf.p[0u64]
+    for i in 1u64..UKF_DIM {
+        let d = ukf.p[i * UKF_DIM + i]
+        if d < best {
+            best = d
+        }
+    }
+    best
+}
+
+/// Returns the average Normalized Innovation Squared (NIS) across completed updates.
+@budget(max_heap_allocs: 0)
+pub fn Ukf.mean_nis(ukf: Ukf) -> f64 {
+    if ukf.update_count == 0u64 {
+        0.0f64
+    } else {
+        ukf.sum_nis / ukf.update_count.to_f64()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn propagate_state_4d(
+    px: f64,
+    py: f64,
+    vx: f64,
+    vy: f64,
+    motion: MotionModel,
+    dt: f64,
+    mut dst: Vec<f64>,
+    offset: u64,
+) {
+    match motion {
+        .ConstantVelocity => {
+            dst[offset] = px + vx * dt
+            dst[offset + 1u64] = py + vy * dt
+            dst[offset + 2u64] = vx
+            dst[offset + 3u64] = vy
+        },
+        .CoordinatedTurn(omega) => {
+            if std.f64.abs(omega) <= TURN_EPS {
+                dst[offset] = px + vx * dt
+                dst[offset + 1u64] = py + vy * dt
+                dst[offset + 2u64] = vx
+                dst[offset + 3u64] = vy
+            } else {
+                let wdt = omega * dt
+                let sw = std.f64.sin(wdt)
+                let cw = std.f64.cos(wdt)
+                let s_over_w = sw / omega
+                let c_over_w = (1.0f64 - cw) / omega
+                dst[offset] = px + s_over_w * vx - c_over_w * vy
+                dst[offset + 1u64] = py + c_over_w * vx + s_over_w * vy
+                dst[offset + 2u64] = cw * vx - sw * vy
+                dst[offset + 3u64] = sw * vx + cw * vy
+            }
+        },
+        .NonlinearDrag(cd) => {
+            let speed = std.f64.sqrt(vx * vx + vy * vy)
+            let ax = (0.0f64 - cd) * speed * vx
+            let ay = (0.0f64 - cd) * speed * vy
+            let half_dt2 = 0.5f64 * dt * dt
+            dst[offset] = px + vx * dt + ax * half_dt2
+            dst[offset + 1u64] = py + vy * dt + ay * half_dt2
+            dst[offset + 2u64] = vx + ax * dt
+            dst[offset + 3u64] = vy + ay * dt
+        },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fill_merwe_weights(tuning: UkfTuning, mut ws: FilterWorkspace) -> f64 {
+    let n_f = UKF_DIM.to_f64()
+    let a2 = tuning.alpha * tuning.alpha
+    let scale_sq = a2 * (n_f + tuning.kappa)
+    let lambda = scale_sq - n_f
+    ws.ukf_wm[0u64] = lambda / scale_sq
+    ws.ukf_wc[0u64] = lambda / scale_sq + (1.0f64 - a2 + tuning.beta)
+    let w_side = 0.5f64 / scale_sq
+    for i in 1u64..UKF_SIGMA_COUNT {
+        ws.ukf_wm[i] = w_side
+        ws.ukf_wc[i] = w_side
+    }
+    std.f64.sqrt(scale_sq)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn generate_sigma_points_into(
+    x: [f64],
+    p: [f64],
+    tuning: UkfTuning,
+    mut ws: FilterWorkspace,
+) -> Result<u64, KfError> {
+    let scale = fill_merwe_weights(tuning, mut ws)
+    let jit_steps = cholesky_lower_into(p, UKF_DIM, tuning.cholesky_jitter, mut ws.ukf_chol)?
+    for r in 0u64..UKF_DIM {
+        ws.ukf_sigmas[r] = x[r]
+    }
+    for j in 0u64..UKF_DIM {
+        let pos_off = (1u64 + j) * UKF_DIM
+        let neg_off = (1u64 + UKF_DIM + j) * UKF_DIM
+        for r in 0u64..UKF_DIM {
+            let delta = scale * ws.ukf_chol[r * UKF_DIM + j]
+            ws.ukf_sigmas[pos_off + r] = x[r] + delta
+            ws.ukf_sigmas[neg_off + r] = x[r] - delta
+        }
+    }
+    .Ok(jit_steps)
+}
+
+/// Runs the zero-alloc Merwe-scaled UKF prediction step for `dt` seconds under `motion`.
+/// Returns the number of Cholesky jitter escalations needed.
+@budget(max_heap_allocs: 0)
+pub fn ukf_predict_into(
+    mut ukf: Ukf,
+    motion: MotionModel,
+    dt: f64,
+    mut ws: FilterWorkspace,
+) -> Result<u64, KfError> {
+    let dt_ok = check_positive(dt, .InvalidDt)?
+    let jit_steps = generate_sigma_points_into(
+        ukf.x.view_of(),
+        ukf.p.view_of(),
+        ukf.tuning,
+        mut ws,
+    )?
+
+    // Propagate each sigma point in-place through nonlinear state transition f(x).
+    for s in 0u64..UKF_SIGMA_COUNT {
+        let off = s * UKF_DIM
+        let px = ws.ukf_sigmas[off]
+        let py = ws.ukf_sigmas[off + 1u64]
+        let vx = ws.ukf_sigmas[off + 2u64]
+        let vy = ws.ukf_sigmas[off + 3u64]
+        propagate_state_4d(px, py, vx, vy, motion, dt_ok, mut ws.ukf_sigmas, off)
+    }
+
+    // Recombine predicted mean x_pred = sum_i Wm[i] * Y[i].
+    for r in 0u64..UKF_DIM {
+        let acc = 0.0f64
+        for s in 0u64..UKF_SIGMA_COUNT {
+            acc += ws.ukf_wm[s] * ws.ukf_sigmas[s * UKF_DIM + r]
+        }
+        ws.ukf_x_pred[r] = acc
+    }
+
+    // Recombine predicted covariance P_pred = Q + sum_i Wc[i] * (Y[i] - x_pred)(Y[i] - x_pred)^T.
+    for idx in 0u64..(UKF_DIM * UKF_DIM) {
+        ws.ukf_p_pred[idx] = ukf.q[idx]
+    }
+    for s in 0u64..UKF_SIGMA_COUNT {
+        let w = ws.ukf_wc[s]
+        let off = s * UKF_DIM
+        for i in 0u64..UKF_DIM {
+            let di = ws.ukf_sigmas[off + i] - ws.ukf_x_pred[i]
+            for j in 0u64..UKF_DIM {
+                let dj = ws.ukf_sigmas[off + j] - ws.ukf_x_pred[j]
+                ws.ukf_p_pred[i * UKF_DIM + j] += w * di * dj
+            }
+        }
+    }
+    symmetrize_inplace(mut ws.ukf_p_pred, UKF_DIM)
+
+    for r in 0u64..UKF_DIM {
+        ukf.x[r] = ws.ukf_x_pred[r]
+    }
+    for idx in 0u64..(UKF_DIM * UKF_DIM) {
+        ukf.p[idx] = ws.ukf_p_pred[idx]
+    }
+    ukf.predict_count += 1u64
+    if jit_steps > 0u64 {
+        ukf.jitter_events += 1u64
+    }
+    .Ok(jit_steps)
+}
+
+/// Runs the zero-alloc polar range-bearing UKF measurement update with angle wrapping,
+/// Joseph-form covariance stabilization, and 2-DoF chi-squared NIS telemetry.
+@budget(max_heap_allocs: 0)
+pub fn ukf_update_radar_into(
+    mut ukf: Ukf,
+    sensor: RadarSensor,
+    meas_range: f64,
+    meas_bearing: f64,
+    mut ws: FilterWorkspace,
+) -> Result<UkfStepTelemetry, KfError> {
+    let mr = check_nonneg(meas_range, .InvalidParam)?
+    let mb = wrap_angle_pi(check_finite(meas_bearing)?)
+
+    // Generate sigma points around current prior (x, P) so Q is reflected in Z spread.
+    let jit_p = generate_sigma_points_into(
+        ukf.x.view_of(),
+        ukf.p.view_of(),
+        ukf.tuning,
+        mut ws,
+    )?
+
+    // Transform sigma points into polar observation space [range, bearing].
+    for s in 0u64..UKF_SIGMA_COUNT {
+        let off = s * UKF_DIM
+        let obs = radar_observe(sensor, ws.ukf_sigmas[off], ws.ukf_sigmas[off + 1u64])
+        ws.ukf_z_sigmas[s * RADAR_MEAS_DIM] = obs.range
+        ws.ukf_z_sigmas[s * RADAR_MEAS_DIM + 1u64] = obs.bearing
+    }
+
+    // Predicted measurement mean with exact bearing unwrapping relative to central sigma point.
+    let r_mean = 0.0f64
+    let b_ref = ws.ukf_z_sigmas[1u64]
+    let b_delta_mean = 0.0f64
+    for s in 0u64..UKF_SIGMA_COUNT {
+        let wm = ws.ukf_wm[s]
+        r_mean += wm * ws.ukf_z_sigmas[s * RADAR_MEAS_DIM]
+        b_delta_mean += wm * angle_diff(ws.ukf_z_sigmas[s * RADAR_MEAS_DIM + 1u64], b_ref)
+    }
+    let b_mean = wrap_angle_pi(b_ref + b_delta_mean)
+    ws.ukf_z_pred[0u64] = r_mean
+    ws.ukf_z_pred[1u64] = b_mean
+
+    // Innovation covariance S = R + sum Wc * dz * dz^T, cross-covariance P_xz = sum Wc * dx * dz^T.
+    ws.ukf_s_mat[0u64] = sensor.range_var
+    ws.ukf_s_mat[1u64] = 0.0f64
+    ws.ukf_s_mat[2u64] = 0.0f64
+    ws.ukf_s_mat[3u64] = sensor.bearing_var
+    for k in 0u64..(UKF_DIM * RADAR_MEAS_DIM) {
+        ws.ukf_p_xz[k] = 0.0f64
+    }
+    for s in 0u64..UKF_SIGMA_COUNT {
+        let wc = ws.ukf_wc[s]
+        let dz0 = ws.ukf_z_sigmas[s * RADAR_MEAS_DIM] - r_mean
+        let dz1 = angle_diff(ws.ukf_z_sigmas[s * RADAR_MEAS_DIM + 1u64], b_mean)
+        ws.ukf_s_mat[0u64] += wc * dz0 * dz0
+        ws.ukf_s_mat[1u64] += wc * dz0 * dz1
+        ws.ukf_s_mat[2u64] += wc * dz1 * dz0
+        ws.ukf_s_mat[3u64] += wc * dz1 * dz1
+        let off = s * UKF_DIM
+        for i in 0u64..UKF_DIM {
+            let dxi = ws.ukf_sigmas[off + i] - ukf.x[i]
+            ws.ukf_p_xz[i * RADAR_MEAS_DIM] += wc * dxi * dz0
+            ws.ukf_p_xz[i * RADAR_MEAS_DIM + 1u64] += wc * dxi * dz1
+        }
+    }
+    symmetrize_inplace(mut ws.ukf_s_mat, RADAR_MEAS_DIM)
+
+    // Invert S via Cholesky to compute K = P_xz * S^{-1} and NIS = y^T * S^{-1} * y.
+    let jit_s = cholesky_lower_into(
+        ws.ukf_s_mat.view_of(),
+        RADAR_MEAS_DIM,
+        ukf.tuning.cholesky_jitter,
+        mut ws.ukf_s_chol,
+    )?
+    let _ = cholesky_invert_into(ws.ukf_s_chol.view_of(), RADAR_MEAS_DIM, mut ws.ukf_s_inv)?
+
+    let innov_r = mr - r_mean
+    let innov_b = angle_diff(mb, b_mean)
+    let nis = innov_r * (ws.ukf_s_inv[0u64] * innov_r + ws.ukf_s_inv[1u64] * innov_b)
+        + innov_b * (ws.ukf_s_inv[2u64] * innov_r + ws.ukf_s_inv[3u64] * innov_b)
+    let nis_ok = check_finite(nis)?
+
+    // K (4x2) = P_xz (4x2) * S^{-1} (2x2).
+    mat_mul_into(
+        ws.ukf_p_xz.view_of(),
+        ws.ukf_s_inv.view_of(),
+        UKF_DIM,
+        RADAR_MEAS_DIM,
+        RADAR_MEAS_DIM,
+        mut ws.ukf_k_gain,
+    )
+
+    // State update x_new = x + K * y.
+    for i in 0u64..UKF_DIM {
+        ukf.x[i] += ws.ukf_k_gain[i * RADAR_MEAS_DIM] * innov_r
+            + ws.ukf_k_gain[i * RADAR_MEAS_DIM + 1u64] * innov_b
+    }
+
+    // Joseph-form covariance update via statistical linearization H_eff = P_xz^T * P^{-1}:
+    // R_eff = S - H_eff * P * H_eff^T (guaranteed PSD by Schur complement for SPD joint cov).
+    let _ = cholesky_invert_into(ws.ukf_chol.view_of(), UKF_DIM, mut ws.ukf_p_pred_inv)?
+    // H_eff (2x4) = P_xz^T (2x4) * P^{-1} (4x4).
+    mat_mul_at_into(
+        ws.ukf_p_xz.view_of(),
+        ws.ukf_p_pred_inv.view_of(),
+        UKF_DIM,
+        RADAR_MEAS_DIM,
+        UKF_DIM,
+        mut ws.ukf_h_eff,
+    )
+    // tmp_mn (2x4) = H_eff (2x4) * P (4x4); then r_eff = S - tmp_mn * H_eff^T.
+    mat_mul_into(
+        ws.ukf_h_eff.view_of(),
+        ukf.p.view_of(),
+        RADAR_MEAS_DIM,
+        UKF_DIM,
+        UKF_DIM,
+        mut ws.ukf_tmp_mn,
+    )
+    mat_mul_bt_into(
+        ws.ukf_tmp_mn.view_of(),
+        ws.ukf_h_eff.view_of(),
+        RADAR_MEAS_DIM,
+        UKF_DIM,
+        RADAR_MEAS_DIM,
+        mut ws.ukf_r_eff,
+    )
+    for k in 0u64..(RADAR_MEAS_DIM * RADAR_MEAS_DIM) {
+        ws.ukf_r_eff[k] = ws.ukf_s_mat[k] - ws.ukf_r_eff[k]
+    }
+    symmetrize_inplace(mut ws.ukf_r_eff, RADAR_MEAS_DIM)
+    // Guard R_eff PSD in extreme negative-Wc[0] regimes by falling back to sensor R.
+    let reff_det = ws.ukf_r_eff[0u64] * ws.ukf_r_eff[3u64] - ws.ukf_r_eff[1u64] * ws.ukf_r_eff[2u64]
+    if ws.ukf_r_eff[0u64] < 0.0f64 || ws.ukf_r_eff[3u64] < 0.0f64 || reff_det < 0.0f64 {
+        ws.ukf_r_eff[0u64] = sensor.range_var
+        ws.ukf_r_eff[1u64] = 0.0f64
+        ws.ukf_r_eff[2u64] = 0.0f64
+        ws.ukf_r_eff[3u64] = sensor.bearing_var
+    }
+
+    // IKH (4x4) = I - K * H_eff.
+    mat_mul_into(
+        ws.ukf_k_gain.view_of(),
+        ws.ukf_h_eff.view_of(),
+        UKF_DIM,
+        RADAR_MEAS_DIM,
+        UKF_DIM,
+        mut ws.ukf_ikh,
+    )
+    for i in 0u64..UKF_DIM {
+        for j in 0u64..UKF_DIM {
+            let ident = if i == j { 1.0f64 } else { 0.0f64 }
+            ws.ukf_ikh[i * UKF_DIM + j] = ident - ws.ukf_ikh[i * UKF_DIM + j]
+        }
+    }
+
+    // P_new = IKH * P * IKH^T + K * R_eff * K^T.
+    mat_mul_into(
+        ws.ukf_ikh.view_of(),
+        ukf.p.view_of(),
+        UKF_DIM,
+        UKF_DIM,
+        UKF_DIM,
+        mut ws.ukf_tmp_nn,
+    )
+    mat_mul_bt_into(
+        ws.ukf_tmp_nn.view_of(),
+        ws.ukf_ikh.view_of(),
+        UKF_DIM,
+        UKF_DIM,
+        UKF_DIM,
+        mut ws.ukf_tmp_nn2,
+    )
+    mat_mul_into(
+        ws.ukf_k_gain.view_of(),
+        ws.ukf_r_eff.view_of(),
+        UKF_DIM,
+        RADAR_MEAS_DIM,
+        RADAR_MEAS_DIM,
+        mut ws.ukf_tmp_nm,
+    )
+    mat_mul_bt_into(
+        ws.ukf_tmp_nm.view_of(),
+        ws.ukf_k_gain.view_of(),
+        UKF_DIM,
+        RADAR_MEAS_DIM,
+        UKF_DIM,
+        mut ws.ukf_tmp_nn,
+    )
+    for k in 0u64..(UKF_DIM * UKF_DIM) {
+        ukf.p[k] = ws.ukf_tmp_nn2[k] + ws.ukf_tmp_nn[k]
+    }
+    symmetrize_inplace(mut ukf.p, UKF_DIM)
+
+    ukf.update_count += 1u64
+    ukf.last_nis = nis_ok
+    ukf.sum_nis += nis_ok
+    let jit_total = jit_p + jit_s
+    if jit_total > 0u64 {
+        ukf.jitter_events += 1u64
+    }
+
+    .Ok(UkfStepTelemetry {
+        px: ukf.x[0u64],
+        py: ukf.x[1u64],
+        vx: ukf.x[2u64],
+        vy: ukf.x[3u64],
+        innov_range: innov_r,
+        innov_bearing: innov_b,
+        nis: nis_ok,
+        cov_trace: Ukf.cov_trace(ukf),
+        jitter_events: ukf.jitter_events,
+    })
+}
+
+/// Runs a fused zero-alloc UKF predict + polar radar update cycle.
+@budget(max_heap_allocs: 0)
+pub fn ukf_step(
+    mut ukf: Ukf,
+    motion: MotionModel,
+    dt: f64,
+    sensor: RadarSensor,
+    meas_range: f64,
+    meas_bearing: f64,
+    mut ws: FilterWorkspace,
+) -> Result<UkfStepTelemetry, KfError> {
+    let _ = ukf_predict_into(mut ukf, motion, dt, mut ws)?
+    ukf_update_radar_into(mut ukf, sensor, meas_range, meas_bearing, mut ws)
+}
+
+/// First-order linearized Extended Kalman Filter baseline for direct comparison with `Ukf`
+/// on high-curvature polar range-bearing radar tracking.
+pub struct EkfBaseline {
+    pub x: Vec<f64>,
+    pub p: Vec<f64>,
+    pub q: Vec<f64>,
+    pub cholesky_jitter: f64,
+    pub update_count: u64,
+    pub last_nis: f64,
+    pub sum_nis: f64,
+}
+
+/// Constructs a validated 4-state `EkfBaseline` matching `Ukf.create`.
+pub fn EkfBaseline.create(
+    x0: [f64],
+    p0: [f64],
+    q: [f64],
+    cholesky_jitter: f64,
+) -> Result<EkfBaseline, KfError> {
+    if x0.len() != UKF_DIM || p0.len() != (UKF_DIM * UKF_DIM) || q.len() != (UKF_DIM * UKF_DIM) {
+        return .Err(.InvalidDim)
+    }
+    let jit = check_nonneg(cholesky_jitter, .InvalidParam)?
+    let xv: Vec<f64> = Vec.filled(UKF_DIM, 0.0f64)
+    for i in 0u64..UKF_DIM {
+        xv[i] = check_finite(x0[i])?
+    }
+    let nn = UKF_DIM * UKF_DIM
+    let pv: Vec<f64> = Vec.filled(nn, 0.0f64)
+    let qv: Vec<f64> = Vec.filled(nn, 0.0f64)
+    for k in 0u64..nn {
+        pv[k] = check_finite(p0[k])?
+        qv[k] = check_finite(q[k])?
+    }
+    symmetrize_inplace(mut pv, UKF_DIM)
+    symmetrize_inplace(mut qv, UKF_DIM)
+    .Ok(EkfBaseline {
+        x: xv,
+        p: pv,
+        q: qv,
+        cholesky_jitter: jit,
+        update_count: 0u64,
+        last_nis: 0.0f64,
+        sum_nis: 0.0f64,
+    })
+}
+
+/// Returns the trace of the EKF baseline state covariance matrix.
+@budget(max_heap_allocs: 0)
+pub fn EkfBaseline.cov_trace(ekf: EkfBaseline) -> f64 {
+    ekf.p[0u64] + ekf.p[5u64] + ekf.p[10u64] + ekf.p[15u64]
+}
+
+/// Returns the average NIS across completed EKF baseline updates.
+@budget(max_heap_allocs: 0)
+pub fn EkfBaseline.mean_nis(ekf: EkfBaseline) -> f64 {
+    if ekf.update_count == 0u64 {
+        0.0f64
+    } else {
+        ekf.sum_nis / ekf.update_count.to_f64()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fill_motion_jacobian(
+    vx: f64,
+    vy: f64,
+    motion: MotionModel,
+    dt: f64,
+    mut f_out: Vec<f64>,
+) {
+    for k in 0u64..(UKF_DIM * UKF_DIM) {
+        f_out[k] = 0.0f64
+    }
+    f_out[0u64] = 1.0f64
+    f_out[5u64] = 1.0f64
+    f_out[10u64] = 1.0f64
+    f_out[15u64] = 1.0f64
+    match motion {
+        .ConstantVelocity => {
+            f_out[2u64] = dt
+            f_out[7u64] = dt
+        },
+        .CoordinatedTurn(omega) => {
+            if std.f64.abs(omega) <= TURN_EPS {
+                f_out[2u64] = dt
+                f_out[7u64] = dt
+            } else {
+                let wdt = omega * dt
+                let sw = std.f64.sin(wdt)
+                let cw = std.f64.cos(wdt)
+                let s_over_w = sw / omega
+                let c_over_w = (1.0f64 - cw) / omega
+                f_out[2u64] = s_over_w
+                f_out[3u64] = 0.0f64 - c_over_w
+                f_out[6u64] = c_over_w
+                f_out[7u64] = s_over_w
+                f_out[10u64] = cw
+                f_out[11u64] = 0.0f64 - sw
+                f_out[14u64] = sw
+                f_out[15u64] = cw
+            }
+        },
+        .NonlinearDrag(cd) => {
+            let speed = std.f64.sqrt(vx * vx + vy * vy)
+            let inv_sp = if speed > RANGE_EPS { 1.0f64 / speed } else { 0.0f64 }
+            let dax_dvx = (0.0f64 - cd) * (speed + vx * vx * inv_sp)
+            let dax_dvy = (0.0f64 - cd) * (vx * vy * inv_sp)
+            let day_dvx = dax_dvy
+            let day_dvy = (0.0f64 - cd) * (speed + vy * vy * inv_sp)
+            let half_dt2 = 0.5f64 * dt * dt
+            f_out[2u64] = dt + half_dt2 * dax_dvx
+            f_out[3u64] = half_dt2 * dax_dvy
+            f_out[6u64] = half_dt2 * day_dvx
+            f_out[7u64] = dt + half_dt2 * day_dvy
+            f_out[10u64] = 1.0f64 + dt * dax_dvx
+            f_out[11u64] = dt * dax_dvy
+            f_out[14u64] = dt * day_dvx
+            f_out[15u64] = 1.0f64 + dt * day_dvy
+        },
+    }
+}
+
+/// Runs a zero-alloc first-order linearized EKF predict + polar radar update cycle.
+@budget(max_heap_allocs: 0)
+pub fn ekf_step(
+    mut ekf: EkfBaseline,
+    motion: MotionModel,
+    dt: f64,
+    sensor: RadarSensor,
+    meas_range: f64,
+    meas_bearing: f64,
+    mut ws: FilterWorkspace,
+) -> Result<UkfStepTelemetry, KfError> {
+    let dt_ok = check_positive(dt, .InvalidDt)?
+    let mr = check_nonneg(meas_range, .InvalidParam)?
+    let mb = wrap_angle_pi(check_finite(meas_bearing)?)
+
+    let px0 = ekf.x[0u64]
+    let py0 = ekf.x[1u64]
+    let vx0 = ekf.x[2u64]
+    let vy0 = ekf.x[3u64]
+    fill_motion_jacobian(vx0, vy0, motion, dt_ok, mut ws.ekf_f)
+    propagate_state_4d(px0, py0, vx0, vy0, motion, dt_ok, mut ws.ukf_x_pred, 0u64)
+
+    // P_pred = F * P * F^T + Q.
+    mat_mul_into(
+        ws.ekf_f.view_of(),
+        ekf.p.view_of(),
+        UKF_DIM,
+        UKF_DIM,
+        UKF_DIM,
+        mut ws.ukf_tmp_nn,
+    )
+    mat_mul_bt_into(
+        ws.ukf_tmp_nn.view_of(),
+        ws.ekf_f.view_of(),
+        UKF_DIM,
+        UKF_DIM,
+        UKF_DIM,
+        mut ws.ukf_p_pred,
+    )
+    for k in 0u64..(UKF_DIM * UKF_DIM) {
+        ws.ukf_p_pred[k] += ekf.q[k]
+    }
+    symmetrize_inplace(mut ws.ukf_p_pred, UKF_DIM)
+
+    // Polar observation & analytical Jacobian H (2x4).
+    let px = ws.ukf_x_pred[0u64]
+    let py = ws.ukf_x_pred[1u64]
+    let dx = px - sensor.origin_x
+    let dy = py - sensor.origin_y
+    let r2 = std.f64.max(dx * dx + dy * dy, RANGE_EPS * RANGE_EPS)
+    let r = std.f64.sqrt(r2)
+    let pred_b = wrap_angle_pi(std.f64.atan2(dy, dx))
+    ws.ekf_h[0u64] = dx / r
+    ws.ekf_h[1u64] = dy / r
+    ws.ekf_h[2u64] = 0.0f64
+    ws.ekf_h[3u64] = 0.0f64
+    ws.ekf_h[4u64] = (0.0f64 - dy) / r2
+    ws.ekf_h[5u64] = dx / r2
+    ws.ekf_h[6u64] = 0.0f64
+    ws.ekf_h[7u64] = 0.0f64
+
+    // S = H * P_pred * H^T + R.
+    mat_mul_into(
+        ws.ekf_h.view_of(),
+        ws.ukf_p_pred.view_of(),
+        RADAR_MEAS_DIM,
+        UKF_DIM,
+        UKF_DIM,
+        mut ws.ukf_tmp_mn,
+    )
+    mat_mul_bt_into(
+        ws.ukf_tmp_mn.view_of(),
+        ws.ekf_h.view_of(),
+        RADAR_MEAS_DIM,
+        UKF_DIM,
+        RADAR_MEAS_DIM,
+        mut ws.ukf_s_mat,
+    )
+    ws.ukf_s_mat[0u64] += sensor.range_var
+    ws.ukf_s_mat[3u64] += sensor.bearing_var
+    symmetrize_inplace(mut ws.ukf_s_mat, RADAR_MEAS_DIM)
+
+    let jit_s = cholesky_lower_into(
+        ws.ukf_s_mat.view_of(),
+        RADAR_MEAS_DIM,
+        ekf.cholesky_jitter,
+        mut ws.ukf_s_chol,
+    )?
+    let _ = cholesky_invert_into(ws.ukf_s_chol.view_of(), RADAR_MEAS_DIM, mut ws.ukf_s_inv)?
+
+    // K = P_pred * H^T * S^{-1}.
+    mat_mul_bt_into(
+        ws.ukf_p_pred.view_of(),
+        ws.ekf_h.view_of(),
+        UKF_DIM,
+        UKF_DIM,
+        RADAR_MEAS_DIM,
+        mut ws.ukf_p_xz,
+    )
+    mat_mul_into(
+        ws.ukf_p_xz.view_of(),
+        ws.ukf_s_inv.view_of(),
+        UKF_DIM,
+        RADAR_MEAS_DIM,
+        RADAR_MEAS_DIM,
+        mut ws.ukf_k_gain,
+    )
+
+    let innov_r = mr - r
+    let innov_b = angle_diff(mb, pred_b)
+    let nis = innov_r * (ws.ukf_s_inv[0u64] * innov_r + ws.ukf_s_inv[1u64] * innov_b)
+        + innov_b * (ws.ukf_s_inv[2u64] * innov_r + ws.ukf_s_inv[3u64] * innov_b)
+    let nis_ok = check_finite(nis)?
+
+    for i in 0u64..UKF_DIM {
+        ekf.x[i] = ws.ukf_x_pred[i]
+            + ws.ukf_k_gain[i * RADAR_MEAS_DIM] * innov_r
+            + ws.ukf_k_gain[i * RADAR_MEAS_DIM + 1u64] * innov_b
+    }
+
+    // Joseph-form update: P_new = (I - K H) P_pred (I - K H)^T + K R K^T.
+    mat_mul_into(
+        ws.ukf_k_gain.view_of(),
+        ws.ekf_h.view_of(),
+        UKF_DIM,
+        RADAR_MEAS_DIM,
+        UKF_DIM,
+        mut ws.ukf_ikh,
+    )
+    for i in 0u64..UKF_DIM {
+        for j in 0u64..UKF_DIM {
+            let ident = if i == j { 1.0f64 } else { 0.0f64 }
+            ws.ukf_ikh[i * UKF_DIM + j] = ident - ws.ukf_ikh[i * UKF_DIM + j]
+        }
+    }
+    mat_mul_into(
+        ws.ukf_ikh.view_of(),
+        ws.ukf_p_pred.view_of(),
+        UKF_DIM,
+        UKF_DIM,
+        UKF_DIM,
+        mut ws.ukf_tmp_nn,
+    )
+    mat_mul_bt_into(
+        ws.ukf_tmp_nn.view_of(),
+        ws.ukf_ikh.view_of(),
+        UKF_DIM,
+        UKF_DIM,
+        UKF_DIM,
+        mut ws.ukf_tmp_nn2,
+    )
+    ws.ukf_r_eff[0u64] = sensor.range_var
+    ws.ukf_r_eff[1u64] = 0.0f64
+    ws.ukf_r_eff[2u64] = 0.0f64
+    ws.ukf_r_eff[3u64] = sensor.bearing_var
+    mat_mul_into(
+        ws.ukf_k_gain.view_of(),
+        ws.ukf_r_eff.view_of(),
+        UKF_DIM,
+        RADAR_MEAS_DIM,
+        RADAR_MEAS_DIM,
+        mut ws.ukf_tmp_nm,
+    )
+    mat_mul_bt_into(
+        ws.ukf_tmp_nm.view_of(),
+        ws.ukf_k_gain.view_of(),
+        UKF_DIM,
+        RADAR_MEAS_DIM,
+        UKF_DIM,
+        mut ws.ukf_tmp_nn,
+    )
+    for k in 0u64..(UKF_DIM * UKF_DIM) {
+        ekf.p[k] = ws.ukf_tmp_nn2[k] + ws.ukf_tmp_nn[k]
+    }
+    symmetrize_inplace(mut ekf.p, UKF_DIM)
+
+    ekf.update_count += 1u64
+    ekf.last_nis = nis_ok
+    ekf.sum_nis += nis_ok
+
+    .Ok(UkfStepTelemetry {
+        px: ekf.x[0u64],
+        py: ekf.x[1u64],
+        vx: ekf.x[2u64],
+        vy: ekf.x[3u64],
+        innov_range: innov_r,
+        innov_bearing: innov_b,
+        nis: nis_ok,
+        cov_trace: EkfBaseline.cov_trace(ekf),
+        jitter_events: jit_s,
+    })
+}
+
+// ===========================================================================
+// 5. Rauch-Tung-Striebel Backward Smoother (`rts_smooth_into`)
+// ===========================================================================
+
+/// Discrete-time linear Gaussian state-space model (`1 <= dim, meas_dim <= 4`):
+/// `x_k = F * x_{k-1} + u_k + w_k`, `z_k = H * x_k + v_k`.
+pub struct LinearSystem {
+    pub dim: u64,
+    pub meas_dim: u64,
+    pub f_mat: Vec<f64>,
+    pub h_mat: Vec<f64>,
+    pub q_mat: Vec<f64>,
+    pub r_mat: Vec<f64>,
+}
+
+/// Constructs a validated `LinearSystem`.
+pub fn LinearSystem.create(
+    dim: u64,
+    meas_dim: u64,
+    f_mat: [f64],
+    h_mat: [f64],
+    q_mat: [f64],
+    r_mat: [f64],
+) -> Result<LinearSystem, KfError> {
+    if dim == 0u64 || dim > MAX_RTS_DIM || meas_dim == 0u64 || meas_dim > MAX_RTS_DIM {
+        return .Err(.InvalidDim)
+    }
+    let nn = dim * dim
+    let mn = meas_dim * dim
+    let mm = meas_dim * meas_dim
+    if f_mat.len() != nn || h_mat.len() != mn || q_mat.len() != nn || r_mat.len() != mm {
+        return .Err(.InvalidDim)
+    }
+    let fv: Vec<f64> = Vec.filled(nn, 0.0f64)
+    let hv: Vec<f64> = Vec.filled(mn, 0.0f64)
+    let qv: Vec<f64> = Vec.filled(nn, 0.0f64)
+    let rv: Vec<f64> = Vec.filled(mm, 0.0f64)
+    for k in 0u64..nn {
+        fv[k] = check_finite(f_mat[k])?
+        qv[k] = check_finite(q_mat[k])?
+    }
+    for k in 0u64..mn {
+        hv[k] = check_finite(h_mat[k])?
+    }
+    for k in 0u64..mm {
+        rv[k] = check_finite(r_mat[k])?
+    }
+    symmetrize_inplace(mut qv, dim)
+    symmetrize_inplace(mut rv, meas_dim)
+    for i in 0u64..meas_dim {
+        if rv[i * meas_dim + i] <= 0.0f64 {
+            return .Err(.InvalidVariance)
+        }
+    }
+    .Ok(LinearSystem {
+        dim: dim,
+        meas_dim: meas_dim,
+        f_mat: fv,
+        h_mat: hv,
+        q_mat: qv,
+        r_mat: rv,
+    })
+}
+
+/// Builds a 1D constant-velocity linear system (`dim = 2`, `meas_dim = 1`, state `[pos, vel]`).
+pub fn LinearSystem.constant_velocity_1d(
+    dt: f64,
+    accel_var: f64,
+    meas_pos_var: f64,
+) -> Result<LinearSystem, KfError> {
+    let dt_ok = check_positive(dt, .InvalidDt)?
+    let qa = check_positive(accel_var, .InvalidVariance)?
+    let r = check_positive(meas_pos_var, .InvalidVariance)?
+    let dt2 = dt_ok * dt_ok
+    let dt3 = dt2 * dt_ok
+    let dt4 = dt2 * dt2
+    let f_mat: Vec<f64> = [1.0f64, dt_ok, 0.0f64, 1.0f64]
+    let h_mat: Vec<f64> = [1.0f64, 0.0f64]
+    let q_mat: Vec<f64> = [0.25f64 * dt4 * qa, 0.5f64 * dt3 * qa, 0.5f64 * dt3 * qa, dt2 * qa]
+    let r_mat: Vec<f64> = [r]
+    LinearSystem.create(
+        2u64,
+        1u64,
+        f_mat.view_of(),
+        h_mat.view_of(),
+        q_mat.view_of(),
+        r_mat.view_of(),
+    )
+}
+
+/// Builds a 1D damped harmonic oscillator system (`dim = 2`, `meas_dim = 1`, state `[pos, vel]`).
+pub fn LinearSystem.harmonic_oscillator_1d(
+    dt: f64,
+    omega: f64,
+    damping: f64,
+    process_var: f64,
+    meas_pos_var: f64,
+) -> Result<LinearSystem, KfError> {
+    let dt_ok = check_positive(dt, .InvalidDt)?
+    let w = check_positive(omega, .InvalidParam)?
+    let c = check_nonneg(damping, .InvalidParam)?
+    let q = check_positive(process_var, .InvalidVariance)?
+    let r = check_positive(meas_pos_var, .InvalidVariance)?
+    let decay = std.f64.exp(0.0f64 - c * dt_ok)
+    let wd = w
+    let cw = std.f64.cos(wd * dt_ok)
+    let sw = std.f64.sin(wd * dt_ok)
+    let f00 = decay * (cw + (c / wd) * sw)
+    let f01 = decay * (sw / wd)
+    let f10 = (0.0f64 - decay) * ((w * w + c * c) / wd) * sw
+    let f11 = decay * (cw - (c / wd) * sw)
+    let dt2 = dt_ok * dt_ok
+    let dt3 = dt2 * dt_ok
+    let dt4 = dt2 * dt2
+    let f_mat: Vec<f64> = [f00, f01, f10, f11]
+    let h_mat: Vec<f64> = [1.0f64, 0.0f64]
+    let q_mat: Vec<f64> = [0.25f64 * dt4 * q, 0.5f64 * dt3 * q, 0.5f64 * dt3 * q, dt2 * q]
+    let r_mat: Vec<f64> = [r]
+    LinearSystem.create(
+        2u64,
+        1u64,
+        f_mat.view_of(),
+        h_mat.view_of(),
+        q_mat.view_of(),
+        r_mat.view_of(),
+    )
+}
+
+/// Builds a 2D ballistic track linear system (`dim = 4`, `meas_dim = 2`, state `[px, py, vx, vy]`).
+pub fn LinearSystem.ballistic_2d(
+    dt: f64,
+    accel_var: f64,
+    meas_pos_var: f64,
+) -> Result<LinearSystem, KfError> {
+    let dt_ok = check_positive(dt, .InvalidDt)?
+    let qa = check_positive(accel_var, .InvalidVariance)?
+    let r = check_positive(meas_pos_var, .InvalidVariance)?
+    let dt2 = dt_ok * dt_ok
+    let dt3 = dt2 * dt_ok
+    let dt4 = dt2 * dt2
+    let qpp = 0.25f64 * dt4 * qa
+    let qpv = 0.5f64 * dt3 * qa
+    let qvv = dt2 * qa
+    let f_mat: Vec<f64> = [
+        1.0f64, 0.0f64, dt_ok, 0.0f64,
+        0.0f64, 1.0f64, 0.0f64, dt_ok,
+        0.0f64, 0.0f64, 1.0f64, 0.0f64,
+        0.0f64, 0.0f64, 0.0f64, 1.0f64,
+    ]
+    let h_mat: Vec<f64> = [
+        1.0f64, 0.0f64, 0.0f64, 0.0f64,
+        0.0f64, 1.0f64, 0.0f64, 0.0f64,
+    ]
+    let q_mat: Vec<f64> = [
+        qpp, 0.0f64, qpv, 0.0f64,
+        0.0f64, qpp, 0.0f64, qpv,
+        qpv, 0.0f64, qvv, 0.0f64,
+        0.0f64, qpv, 0.0f64, qvv,
+    ]
+    let r_mat: Vec<f64> = [
+        r, 0.0f64,
+        0.0f64, r,
+    ]
+    LinearSystem.create(
+        4u64,
+        2u64,
+        f_mat.view_of(),
+        h_mat.view_of(),
+        q_mat.view_of(),
+        r_mat.view_of(),
+    )
+}
+
+/// Fixed-capacity preallocated trajectory slab holding measurements, control forcing,
+/// forward Kalman filter states/covariances, and backward RTS smoothed states/covariances.
+pub struct RtsTrajectory {
+    pub capacity: u64,
+    pub len: u64,
+    pub dim: u64,
+    pub meas_dim: u64,
+    pub meas: Vec<f64>,
+    pub ctrl: Vec<f64>,
+    pub x_pred: Vec<f64>,
+    pub p_pred: Vec<f64>,
+    pub x_filt: Vec<f64>,
+    pub p_filt: Vec<f64>,
+    pub x_smooth: Vec<f64>,
+    pub p_smooth: Vec<f64>,
+    pub nis: Vec<f64>,
+}
+
+/// Allocates a fixed-capacity `RtsTrajectory` for up to `capacity` steps.
+pub fn RtsTrajectory.with_capacity(
+    capacity: u64,
+    dim: u64,
+    meas_dim: u64,
+) -> Result<RtsTrajectory, KfError> {
+    if capacity == 0u64 || dim == 0u64 || dim > MAX_RTS_DIM || meas_dim == 0u64 || meas_dim > MAX_RTS_DIM {
+        return .Err(.InvalidDim)
+    }
+    let nn = dim * dim
+    .Ok(RtsTrajectory {
+        capacity: capacity,
+        len: 0u64,
+        dim: dim,
+        meas_dim: meas_dim,
+        meas: Vec.filled(capacity * meas_dim, 0.0f64),
+        ctrl: Vec.filled(capacity * dim, 0.0f64),
+        x_pred: Vec.filled(capacity * dim, 0.0f64),
+        p_pred: Vec.filled(capacity * nn, 0.0f64),
+        x_filt: Vec.filled(capacity * dim, 0.0f64),
+        p_filt: Vec.filled(capacity * nn, 0.0f64),
+        x_smooth: Vec.filled(capacity * dim, 0.0f64),
+        p_smooth: Vec.filled(capacity * nn, 0.0f64),
+        nis: Vec.filled(capacity, 0.0f64),
+    })
+}
+
+/// Resets `traj.len` to zero without releasing preallocated storage.
+@budget(max_heap_allocs: 0)
+pub fn RtsTrajectory.clear(mut traj: RtsTrajectory) {
+    traj.len = 0u64
+}
+
+/// Appends one observation `z` and control forcing vector `u` into `traj` without reallocating.
+@budget(max_heap_allocs: 0)
+pub fn RtsTrajectory.push_step(
+    mut traj: RtsTrajectory,
+    z: [f64],
+    u: [f64],
+) -> Result<u64, KfError> {
+    if traj.len >= traj.capacity {
+        return .Err(.BufferTooSmall)
+    }
+    if z.len() != traj.meas_dim || u.len() != traj.dim {
+        return .Err(.InvalidDim)
+    }
+    let step = traj.len
+    let m_off = step * traj.meas_dim
+    for i in 0u64..traj.meas_dim {
+        traj.meas[m_off + i] = check_finite(z[i])?
+    }
+    let d_off = step * traj.dim
+    for i in 0u64..traj.dim {
+        traj.ctrl[d_off + i] = check_finite(u[i])?
+    }
+    traj.len = step + 1u64
+    .Ok(step)
+}
+
+/// Reads the forward-filtered state component `coord` at timestep `step`.
+@budget(max_heap_allocs: 0)
+pub fn RtsTrajectory.filtered_at(traj: RtsTrajectory, step: u64, coord: u64) -> Result<f64, KfError> {
+    if step >= traj.len || coord >= traj.dim {
+        return .Err(.IndexOutOfBounds)
+    }
+    .Ok(traj.x_filt[step * traj.dim + coord])
+}
+
+/// Reads the RTS-smoothed state component `coord` at timestep `step`.
+@budget(max_heap_allocs: 0)
+pub fn RtsTrajectory.smoothed_at(traj: RtsTrajectory, step: u64, coord: u64) -> Result<f64, KfError> {
+    if step >= traj.len || coord >= traj.dim {
+        return .Err(.IndexOutOfBounds)
+    }
+    .Ok(traj.x_smooth[step * traj.dim + coord])
+}
+
+/// Computes the forward-filtered covariance trace at timestep `step`.
+@budget(max_heap_allocs: 0)
+pub fn RtsTrajectory.filtered_cov_trace(traj: RtsTrajectory, step: u64) -> Result<f64, KfError> {
+    if step >= traj.len {
+        return .Err(.IndexOutOfBounds)
+    }
+    let nn = traj.dim * traj.dim
+    let off = step * nn
+    let tr = 0.0f64
+    for i in 0u64..traj.dim {
+        tr += traj.p_filt[off + i * traj.dim + i]
+    }
+    .Ok(tr)
+}
+
+/// Computes the RTS-smoothed covariance trace at timestep `step`.
+@budget(max_heap_allocs: 0)
+pub fn RtsTrajectory.smoothed_cov_trace(traj: RtsTrajectory, step: u64) -> Result<f64, KfError> {
+    if step >= traj.len {
+        return .Err(.IndexOutOfBounds)
+    }
+    let nn = traj.dim * traj.dim
+    let off = step * nn
+    let tr = 0.0f64
+    for i in 0u64..traj.dim {
+        tr += traj.p_smooth[off + i * traj.dim + i]
+    }
+    .Ok(tr)
+}
+
+/// Summary telemetry emitted by `rts_smooth_into`.
+@derive(Copy)
+pub struct RtsSummary {
+    pub steps: u64,
+    pub mean_nis: f64,
+    pub mean_filt_trace: f64,
+    pub mean_smooth_trace: f64,
+    pub trace_reduction_ratio: f64,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn copy_slice_to_vec(src: [f64], src_off: u64, mut dst: Vec<f64>, len: u64) {
+    for i in 0u64..len {
+        dst[i] = src[src_off + i]
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn copy_vec_to_slab(src: [f64], mut dst: Vec<f64>, dst_off: u64, len: u64) {
+    for i in 0u64..len {
+        dst[dst_off + i] = src[i]
+    }
+}
+
+/// Executes a full zero-alloc forward Kalman filter pass followed by the exact backward
+/// Rauch-Tung-Striebel (RTS) gain smoother over `traj.len` observations in `traj`.
+@budget(max_heap_allocs: 0)
+pub fn rts_smooth_into(
+    sys: LinearSystem,
+    x0: [f64],
+    p0: [f64],
+    mut traj: RtsTrajectory,
+    mut ws: FilterWorkspace,
+) -> Result<RtsSummary, KfError> {
+    if traj.len == 0u64 {
+        return .Err(.EmptyTrajectory)
+    }
+    let n = sys.dim
+    let m = sys.meas_dim
+    let nn = n * n
+    let mm = m * m
+    let nm = n * m
+    if traj.dim != n || traj.meas_dim != m || x0.len() != n || p0.len() != nn {
+        return .Err(.InvalidDim)
+    }
+
+    let sum_nis = 0.0f64
+    let sum_filt_tr = 0.0f64
+    let sum_smooth_tr = 0.0f64
+
+    // 1. Forward Kalman filter pass with Joseph-form covariance update.
+    for k in 0u64..traj.len {
+        let d_off = k * n
+        let m_off = k * m
+        let p_off = k * nn
+
+        if k == 0u64 {
+            for i in 0u64..n {
+                traj.x_pred[d_off + i] = check_finite(x0[i])?
+            }
+            for idx in 0u64..nn {
+                ws.rts_tmp1[idx] = check_finite(p0[idx])?
+            }
+            symmetrize_inplace(mut ws.rts_tmp1, n)
+            copy_vec_to_slab(ws.rts_tmp1.view_of(), mut traj.p_pred, p_off, nn)
+        } else {
+            let prev_d = (k - 1u64) * n
+            let prev_p = (k - 1u64) * nn
+            // x_pred[k] = F * x_filt[k-1] + ctrl[k].
+            for i in 0u64..n {
+                let acc = traj.ctrl[d_off + i]
+                for j in 0u64..n {
+                    acc += sys.f_mat[i * n + j] * traj.x_filt[prev_d + j]
+                }
+                traj.x_pred[d_off + i] = acc
+            }
+            // P_pred[k] = F * P_filt[k-1] * F^T + Q.
+            copy_slice_to_vec(traj.p_filt.view_of(), prev_p, mut ws.rts_tmp2, nn)
+            mat_mul_into(sys.f_mat.view_of(), ws.rts_tmp2.view_of(), n, n, n, mut ws.rts_tmp1)
+            mat_mul_bt_into(ws.rts_tmp1.view_of(), sys.f_mat.view_of(), n, n, n, mut ws.rts_tmp2)
+            for idx in 0u64..nn {
+                ws.rts_tmp2[idx] += sys.q_mat[idx]
+            }
+            symmetrize_inplace(mut ws.rts_tmp2, n)
+            copy_vec_to_slab(ws.rts_tmp2.view_of(), mut traj.p_pred, p_off, nn)
+        }
+
+        // Load current P_pred[k] into rts_tmp1.
+        copy_slice_to_vec(traj.p_pred.view_of(), p_off, mut ws.rts_tmp1, nn)
+
+        // Innovation y = z[k] - H * x_pred[k] in rts_vec1.
+        for i in 0u64..m {
+            let hx = 0.0f64
+            for j in 0u64..n {
+                hx += sys.h_mat[i * n + j] * traj.x_pred[d_off + j]
+            }
+            ws.rts_vec1[i] = traj.meas[m_off + i] - hx
+        }
+
+        // S = H * P_pred * H^T + R.
+        mat_mul_into(sys.h_mat.view_of(), ws.rts_tmp1.view_of(), m, n, n, mut ws.rts_tmp2)
+        mat_mul_bt_into(ws.rts_tmp2.view_of(), sys.h_mat.view_of(), m, n, m, mut ws.rts_s)
+        for idx in 0u64..mm {
+            ws.rts_s[idx] += sys.r_mat[idx]
+        }
+        symmetrize_inplace(mut ws.rts_s, m)
+
+        let _ = cholesky_lower_into(ws.rts_s.view_of(), m, DEFAULT_CHOLESKY_JITTER, mut ws.rts_s_chol)?
+        let _ = cholesky_invert_into(ws.rts_s_chol.view_of(), m, mut ws.rts_s_inv)?
+
+        // NIS = y^T * S^{-1} * y.
+        let nis_k = 0.0f64
+        for i in 0u64..m {
+            let sy = 0.0f64
+            for j in 0u64..m {
+                sy += ws.rts_s_inv[i * m + j] * ws.rts_vec1[j]
+            }
+            nis_k += ws.rts_vec1[i] * sy
+        }
+        traj.nis[k] = nis_k
+        sum_nis += nis_k
+
+        // K = P_pred * H^T * S^{-1} (n x m).
+        mat_mul_bt_into(ws.rts_tmp1.view_of(), sys.h_mat.view_of(), n, n, m, mut ws.rts_tmp2)
+        mat_mul_into(ws.rts_tmp2.view_of(), ws.rts_s_inv.view_of(), n, m, m, mut ws.rts_k)
+
+        // x_filt[k] = x_pred[k] + K * y.
+        for i in 0u64..n {
+            let corr = 0.0f64
+            for j in 0u64..m {
+                corr += ws.rts_k[i * m + j] * ws.rts_vec1[j]
+            }
+            traj.x_filt[d_off + i] = traj.x_pred[d_off + i] + corr
+        }
+
+        // Joseph form: P_filt = (I - K H) P_pred (I - K H)^T + K R K^T.
+        mat_mul_into(ws.rts_k.view_of(), sys.h_mat.view_of(), n, m, n, mut ws.rts_tmp2)
+        for i in 0u64..n {
+            for j in 0u64..n {
+                let ident = if i == j { 1.0f64 } else { 0.0f64 }
+                ws.rts_tmp2[i * n + j] = ident - ws.rts_tmp2[i * n + j]
+            }
+        }
+        mat_mul_into(ws.rts_tmp2.view_of(), ws.rts_tmp1.view_of(), n, n, n, mut ws.rts_tmp3)
+        mat_mul_bt_into(ws.rts_tmp3.view_of(), ws.rts_tmp2.view_of(), n, n, n, mut ws.rts_tmp1)
+
+        mat_mul_into(ws.rts_k.view_of(), sys.r_mat.view_of(), n, m, m, mut ws.rts_tmp2)
+        mat_mul_bt_into(ws.rts_tmp2.view_of(), ws.rts_k.view_of(), n, m, n, mut ws.rts_tmp3)
+        for idx in 0u64..nn {
+            ws.rts_tmp1[idx] += ws.rts_tmp3[idx]
+        }
+        symmetrize_inplace(mut ws.rts_tmp1, n)
+        copy_vec_to_slab(ws.rts_tmp1.view_of(), mut traj.p_filt, p_off, nn)
+
+        for i in 0u64..n {
+            sum_filt_tr += ws.rts_tmp1[i * n + i]
+        }
+    }
+
+    // 2. Exact backward RTS smoother pass.
+    let last = traj.len - 1u64
+    let last_d = last * n
+    let last_p = last * nn
+    for i in 0u64..n {
+        traj.x_smooth[last_d + i] = traj.x_filt[last_d + i]
+    }
+    for idx in 0u64..nn {
+        traj.p_smooth[last_p + idx] = traj.p_filt[last_p + idx]
+    }
+    for i in 0u64..n {
+        sum_smooth_tr += traj.p_smooth[last_p + i * n + i]
+    }
+
+    if traj.len > 1u64 {
+        for rev in 1u64..traj.len {
+            let k = traj.len - 1u64 - rev
+            let d_off = k * n
+            let p_off = k * nn
+            let next_d = (k + 1u64) * n
+            let next_p = (k + 1u64) * nn
+
+            // Invert P_pred[k+1] via Cholesky.
+            copy_slice_to_vec(traj.p_pred.view_of(), next_p, mut ws.rts_tmp1, nn)
+            let _ = cholesky_lower_into(ws.rts_tmp1.view_of(), n, DEFAULT_CHOLESKY_JITTER, mut ws.rts_p_chol)?
+            let _ = cholesky_invert_into(ws.rts_p_chol.view_of(), n, mut ws.rts_p_inv)?
+
+            // RTS gain G_k = P_filt[k] * F^T * P_pred[k+1]^{-1}.
+            copy_slice_to_vec(traj.p_filt.view_of(), p_off, mut ws.rts_tmp2, nn)
+            mat_mul_bt_into(ws.rts_tmp2.view_of(), sys.f_mat.view_of(), n, n, n, mut ws.rts_tmp3)
+            mat_mul_into(ws.rts_tmp3.view_of(), ws.rts_p_inv.view_of(), n, n, n, mut ws.rts_g)
+
+            // x_smooth[k] = x_filt[k] + G_k * (x_smooth[k+1] - x_pred[k+1]).
+            for i in 0u64..n {
+                ws.rts_vec2[i] = traj.x_smooth[next_d + i] - traj.x_pred[next_d + i]
+            }
+            for i in 0u64..n {
+                let corr = 0.0f64
+                for j in 0u64..n {
+                    corr += ws.rts_g[i * n + j] * ws.rts_vec2[j]
+                }
+                traj.x_smooth[d_off + i] = traj.x_filt[d_off + i] + corr
+            }
+
+            // P_smooth[k] = P_filt[k] + G_k * (P_smooth[k+1] - P_pred[k+1]) * G_k^T.
+            for idx in 0u64..nn {
+                ws.rts_tmp1[idx] = traj.p_smooth[next_p + idx] - traj.p_pred[next_p + idx]
+            }
+            mat_mul_into(ws.rts_g.view_of(), ws.rts_tmp1.view_of(), n, n, n, mut ws.rts_tmp3)
+            mat_mul_bt_into(ws.rts_tmp3.view_of(), ws.rts_g.view_of(), n, n, n, mut ws.rts_tmp1)
+            for idx in 0u64..nn {
+                ws.rts_tmp2[idx] += ws.rts_tmp1[idx]
+            }
+            symmetrize_inplace(mut ws.rts_tmp2, n)
+            copy_vec_to_slab(ws.rts_tmp2.view_of(), mut traj.p_smooth, p_off, nn)
+
+            for i in 0u64..n {
+                sum_smooth_tr += ws.rts_tmp2[i * n + i]
+            }
+        }
+    }
+
+    let steps_f = traj.len.to_f64()
+    let mean_filt = sum_filt_tr / steps_f
+    let mean_smooth = sum_smooth_tr / steps_f
+    let ratio = if mean_smooth > PIVOT_EPS { mean_filt / mean_smooth } else { 1.0f64 }
+    let _ = nm
+
+    .Ok(RtsSummary {
+        steps: traj.len,
+        mean_nis: sum_nis / steps_f,
+        mean_filt_trace: mean_filt,
+        mean_smooth_trace: mean_smooth,
+        trace_reduction_ratio: ratio,
+    })
+}
+
+// ===========================================================================
+// 6. Sequential Importance Resampling Particle Filter (`SirParticleFilter`)
+// ===========================================================================
+
+/// 1D nonlinear/non-Gaussian state-space model family for `SirParticleFilter`.
+@derive(Copy)
+pub enum PfModel {
+    /// Classic Kitagawa-Gordon-Salmond-Smith benchmark:
+    /// `x_k = 0.5*x + 25*x/(1+x^2) + 8*cos(1.2*k) + w_k`, `y_k = x_k^2 / 20 + v_k`.
+    KitagawaGordon(f64, f64),
+    /// Pure symmetric bimodal quadratic sensor:
+    /// `x_k = drift * x_{k-1} + w_k`, `y_k = x_k^2 / 20 + v_k`.
+    QuadraticBimodal(f64, f64, f64),
+    /// Exact 1D linear-Gaussian model for analytic validation against Kalman filtering:
+    /// `x_k = a * x_{k-1} + w_k`, `y_k = h * x_k + v_k`.
+    LinearGaussian(f64, f64, f64, f64),
+}
+
+/// Evaluates the deterministic state transition mean `f(x, step)` for `model`.
+@budget(max_heap_allocs: 0)
+pub fn pf_eval_transition(model: PfModel, x: f64, step: u64) -> f64 {
+    match model {
+        .KitagawaGordon(_, _) => {
+            0.5f64 * x + (25.0f64 * x) / (1.0f64 + x * x) + 8.0f64 * std.f64.cos(1.2f64 * step.to_f64())
+        },
+        .QuadraticBimodal(drift, _, _) => drift * x,
+        .LinearGaussian(a, _, _, _) => a * x,
+    }
+}
+
+/// Evaluates the observation function `h(x)` for `model`.
+@budget(max_heap_allocs: 0)
+pub fn pf_eval_obs(model: PfModel, x: f64) -> f64 {
+    match model {
+        .KitagawaGordon(_, _) => (x * x) / 20.0f64,
+        .QuadraticBimodal(_, _, _) => (x * x) / 20.0f64,
+        .LinearGaussian(_, h, _, _) => h * x,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pf_process_std(model: PfModel) -> Result<f64, KfError> {
+    let s = match model {
+        .KitagawaGordon(p_std, _) => p_std,
+        .QuadraticBimodal(_, p_std, _) => p_std,
+        .LinearGaussian(_, _, p_std, _) => p_std,
+    }
+    check_nonneg(s, .InvalidVariance)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pf_meas_std(model: PfModel) -> Result<f64, KfError> {
+    let s = match model {
+        .KitagawaGordon(_, m_std) => m_std,
+        .QuadraticBimodal(_, _, m_std) => m_std,
+        .LinearGaussian(_, _, _, m_std) => m_std,
+    }
+    check_positive(s, .InvalidVariance)
+}
+
+/// Per-step posterior and resampling telemetry returned by `pf_step`.
+pub struct PfStepTelemetry {
+    pub step: u64,
+    pub mean: f64,
+    pub variance: f64,
+    pub map_estimate: f64,
+    pub pos_weight: f64,
+    pub neg_weight: f64,
+    pub pos_mean: f64,
+    pub neg_mean: f64,
+    pub ess: f64,
+    pub log_marginal_likelihood: f64,
+    pub resample_event: ResampleEvent,
+}
+
+/// Sequential Importance Resampling (SIR) Particle Filter with deterministic `SplitMix64`,
+/// log-sum-exp weight stabilization, ESS tracking, and low-variance systematic resampling.
+pub struct SirParticleFilter {
+    pub particles: Vec<f64>,
+    pub log_weights: Vec<f64>,
+    pub weights: Vec<f64>,
+    pub rng: SplitMix64,
+    pub ess_ratio: f64,
+    pub step_count: u64,
+    pub resample_count: u64,
+    pub last_ess: f64,
+    pub last_mean: f64,
+    pub last_variance: f64,
+    pub last_pos_mean: f64,
+    pub last_neg_mean: f64,
+    pub last_pos_weight: f64,
+}
+
+/// Constructs a `SirParticleFilter` with `num_particles` samples drawn from `N(init_mean, init_std^2)`.
+pub fn SirParticleFilter.create(
+    num_particles: u64,
+    init_mean: f64,
+    init_std: f64,
+    ess_ratio: f64,
+    seed: u64,
+) -> Result<SirParticleFilter, KfError> {
+    if num_particles < 2u64 {
+        return .Err(.InvalidDim)
+    }
+    let m0 = check_finite(init_mean)?
+    let s0 = check_nonneg(init_std, .InvalidVariance)?
+    let er = check_finite(ess_ratio)?
+    if er <= 0.0f64 || er > 1.0f64 {
+        return .Err(.InvalidParam)
+    }
+    let rng = SplitMix64.from_seed(seed)
+    let particles: Vec<f64> = Vec.filled(num_particles, 0.0f64)
+    let inv_n = 1.0f64 / num_particles.to_f64()
+    let log_inv_n = 0.0f64 - std.f64.ln(num_particles.to_f64())
+    let weights: Vec<f64> = Vec.filled(num_particles, inv_n)
+    let log_weights: Vec<f64> = Vec.filled(num_particles, log_inv_n)
+
+    let sum_x = 0.0f64
+    for i in 0u64..num_particles {
+        let x = m0 + s0 * SplitMix64.next_gaussian_f64(mut rng)
+        particles[i] = x
+        sum_x += x
+    }
+    let mean0 = sum_x * inv_n
+    let var0 = 0.0f64
+    for i in 0u64..num_particles {
+        let d = particles[i] - mean0
+        var0 += inv_n * d * d
+    }
+
+    .Ok(SirParticleFilter {
+        particles: particles,
+        log_weights: log_weights,
+        weights: weights,
+        rng: rng,
+        ess_ratio: er,
+        step_count: 0u64,
+        resample_count: 0u64,
+        last_ess: num_particles.to_f64(),
+        last_mean: mean0,
+        last_variance: var0,
+        last_pos_mean: 0.0f64,
+        last_neg_mean: 0.0f64,
+        last_pos_weight: 0.5f64,
+    })
+}
+
+/// Returns the particle count `N`.
+@budget(max_heap_allocs: 0)
+pub fn SirParticleFilter.particle_count(pf: SirParticleFilter) -> u64 {
+    pf.particles.len()
+}
+
+/// Returns the sum of normalized particle weights (should equal `1.0`).
+@budget(max_heap_allocs: 0)
+pub fn SirParticleFilter.weight_sum(pf: SirParticleFilter) -> f64 {
+    let acc = 0.0f64
+    for i in 0u64..pf.weights.len() {
+        acc += pf.weights[i]
+    }
+    acc
+}
+
+/// Executes one zero-alloc SIR particle filter step (propagate, log-likelihood weight update,
+/// log-sum-exp normalization, ESS evaluation, and conditional systematic resampling).
+@budget(max_heap_allocs: 0)
+pub fn pf_step(
+    mut pf: SirParticleFilter,
+    model: PfModel,
+    meas_y: f64,
+    mut ws: FilterWorkspace,
+) -> Result<PfStepTelemetry, KfError> {
+    let y = check_finite(meas_y)?
+    let p_std = pf_process_std(model)?
+    let m_std = pf_meas_std(model)?
+    let n = pf.particles.len()
+    if n == 0u64 {
+        return .Err(.InvalidDim)
+    }
+    if ws.max_particles < n {
+        return .Err(.WorkspaceTooSmall)
+    }
+
+    let next_step = pf.step_count + 1u64
+    let inv_2r = 0.5f64 / (m_std * m_std)
+    let max_lw = -1.0e300f64
+
+    // 1. Propagate particles through nonlinear transition + process noise and accumulate log-weights.
+    for i in 0u64..n {
+        let prev_x = pf.particles[i]
+        let prop_x = pf_eval_transition(model, prev_x, next_step)
+            + p_std * SplitMix64.next_gaussian_f64(mut pf.rng)
+        pf.particles[i] = prop_x
+        let pred_y = pf_eval_obs(model, prop_x)
+        let err = y - pred_y
+        let lw = pf.log_weights[i] - err * err * inv_2r
+        pf.log_weights[i] = lw
+        if lw > max_lw {
+            max_lw = lw
+        }
+    }
+
+    // 2. Log-sum-exp stabilization and weight normalization.
+    let sum_exp = 0.0f64
+    for i in 0u64..n {
+        sum_exp += std.f64.exp(pf.log_weights[i] - max_lw)
+    }
+    if !std.f64.is_finite(sum_exp) || sum_exp <= 0.0f64 {
+        return .Err(.ZeroWeightSum)
+    }
+    let log_norm = max_lw + std.f64.ln(sum_exp)
+
+    let mean = 0.0f64
+    let sum_w2 = 0.0f64
+    let best_w = -1.0f64
+    let map_x = pf.particles[0u64]
+    let pos_w = 0.0f64
+    let neg_w = 0.0f64
+    let pos_wx = 0.0f64
+    let neg_wx = 0.0f64
+
+    for i in 0u64..n {
+        let lw_norm = pf.log_weights[i] - log_norm
+        let w = std.f64.exp(lw_norm)
+        pf.log_weights[i] = lw_norm
+        pf.weights[i] = w
+        let xi = pf.particles[i]
+        mean += w * xi
+        sum_w2 += w * w
+        if w > best_w {
+            best_w = w
+            map_x = xi
+        }
+        if xi >= 0.0f64 {
+            pos_w += w
+            pos_wx += w * xi
+        } else {
+            neg_w += w
+            neg_wx += w * xi
+        }
+    }
+
+    let variance = 0.0f64
+    for i in 0u64..n {
+        let d = pf.particles[i] - mean
+        variance += pf.weights[i] * d * d
+    }
+
+    let ess = if sum_w2 > 0.0f64 { 1.0f64 / sum_w2 } else { 0.0f64 }
+    let pos_mean = if pos_w > PIVOT_EPS { pos_wx / pos_w } else { 0.0f64 }
+    let neg_mean = if neg_w > PIVOT_EPS { neg_wx / neg_w } else { 0.0f64 }
+
+    // 3. Low-variance Systematic Resampling when ESS < ess_ratio * N.
+    let n_f = n.to_f64()
+    let resample_ev = ResampleEvent.Skipped
+    if ess < pf.ess_ratio * n_f {
+        let csum = 0.0f64
+        for i in 0u64..n {
+            csum += pf.weights[i]
+            ws.pf_cdf[i] = csum
+        }
+        ws.pf_cdf[n - 1u64] = 1.0f64
+
+        let u0 = SplitMix64.next_unit_f64(mut pf.rng) / n_f
+        let j = 0u64
+        for i in 0u64..n {
+            let u = u0 + i.to_f64() / n_f
+            while j + 1u64 < n && u > ws.pf_cdf[j] {
+                j += 1u64
+            }
+            ws.pf_ancestors[i] = j
+            ws.pf_scratch_x[i] = pf.particles[j]
+        }
+
+        let inv_n = 1.0f64 / n_f
+        let log_inv_n = 0.0f64 - std.f64.ln(n_f)
+        for i in 0u64..n {
+            pf.particles[i] = ws.pf_scratch_x[i]
+            pf.weights[i] = inv_n
+            pf.log_weights[i] = log_inv_n
+        }
+        pf.resample_count += 1u64
+        resample_ev = ResampleEvent.Resampled
+    }
+
+    pf.step_count = next_step
+    pf.last_ess = ess
+    pf.last_mean = mean
+    pf.last_variance = variance
+    pf.last_pos_mean = pos_mean
+    pf.last_neg_mean = neg_mean
+    pf.last_pos_weight = pos_w
+
+    .Ok(PfStepTelemetry {
+        step: next_step,
+        mean: mean,
+        variance: variance,
+        map_estimate: map_x,
+        pos_weight: pos_w,
+        neg_weight: neg_w,
+        pos_mean: pos_mean,
+        neg_mean: neg_mean,
+        ess: ess,
+        log_marginal_likelihood: log_norm,
+        resample_event: resample_ev,
+    })
+}
+
+/// 1D unimodal EKF state for direct benchmarking against `SirParticleFilter` on
+/// Kitagawa-Gordon and bimodal quadratic observation problems.
+@derive(Copy)
+pub struct ScalarEkf {
+    pub x: f64,
+    pub p: f64,
+    pub step: u64,
+}
+
+/// Runs one zero-alloc step of a 1D linearized EKF on `model` for comparison with `SirParticleFilter`.
+@budget(max_heap_allocs: 0)
+pub fn scalar_ekf_step(
+    mut ekf: ScalarEkf,
+    model: PfModel,
+    meas_y: f64,
+) -> Result<ScalarEkf, KfError> {
+    let y = check_finite(meas_y)?
+    let p_std = pf_process_std(model)?
+    let m_std = pf_meas_std(model)?
+    let next_step = ekf.step + 1u64
+
+    let x_prev = ekf.x
+    let f_jac = match model {
+        .KitagawaGordon(_, _) => {
+            let denom = 1.0f64 + x_prev * x_prev
+            0.5f64 + 25.0f64 * (1.0f64 - x_prev * x_prev) / (denom * denom)
+        },
+        .QuadraticBimodal(drift, _, _) => drift,
+        .LinearGaussian(a, _, _, _) => a,
+    }
+    let x_pred = pf_eval_transition(model, x_prev, next_step)
+    let p_pred = f_jac * ekf.p * f_jac + p_std * p_std
+
+    let h_jac = match model {
+        .KitagawaGordon(_, _) => x_pred / 10.0f64,
+        .QuadraticBimodal(_, _, _) => x_pred / 10.0f64,
+        .LinearGaussian(_, h, _, _) => h,
+    }
+    let y_pred = pf_eval_obs(model, x_pred)
+    let s = h_jac * p_pred * h_jac + m_std * m_std
+    if s <= PIVOT_EPS {
+        return .Err(.SingularMatrix)
+    }
+    let k = (p_pred * h_jac) / s
+    let x_new = x_pred + k * (y - y_pred)
+    let ikh = 1.0f64 - k * h_jac
+    let p_new = ikh * p_pred * ikh + k * (m_std * m_std) * k
+    ekf.x = x_new
+    ekf.p = p_new
+    ekf.step = next_step
+    .Ok(ekf)
+}
+
+// ===========================================================================
+// 7. Deterministic State Hash, Memory Footprint, and Canonical JSON Snapshot
+// ===========================================================================
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u64(h: u64, x: u64) -> u64 {
+    let acc = h
+    acc ^= x & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 8u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 16u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 24u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 32u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 40u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 48u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 56u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn canonical_f64_bits(v: f64) -> u64 {
+    if !std.f64.is_finite(v) {
+        0x7FF8000000000000u64
+    } else if v == 0.0f64 {
+        0u64
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Computes a deterministic 64-bit FNV-1a state hash across `ukf`, `pf`, and `traj`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn kf_state_hash(ukf: Ukf, pf: SirParticleFilter, traj: RtsTrajectory) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, ukf.predict_count)
+    h = fnv_mix_u64(h, ukf.update_count)
+    h = fnv_mix_u64(h, ukf.jitter_events)
+    for i in 0u64..ukf.x.len() {
+        h = fnv_mix_u64(h, canonical_f64_bits(ukf.x[i]))
+    }
+    for i in 0u64..ukf.p.len() {
+        h = fnv_mix_u64(h, canonical_f64_bits(ukf.p[i]))
+    }
+    h = fnv_mix_u64(h, pf.step_count)
+    h = fnv_mix_u64(h, pf.resample_count)
+    h = fnv_mix_u64(h, pf.rng.state)
+    h = fnv_mix_u64(h, pf.particles.len())
+    for i in 0u64..pf.particles.len() {
+        h = fnv_mix_u64(h, canonical_f64_bits(pf.particles[i]))
+        h = fnv_mix_u64(h, canonical_f64_bits(pf.weights[i]))
+    }
+    h = fnv_mix_u64(h, traj.len)
+    h = fnv_mix_u64(h, traj.dim)
+    let smooth_n = traj.len * traj.dim
+    for i in 0u64..smooth_n {
+        h = fnv_mix_u64(h, canonical_f64_bits(traj.x_smooth[i]))
+    }
+    h
+}
+
+/// Computes the exact preallocated memory footprint in bytes across `ukf`, `pf`, `traj`, and `ws`.
+@budget(max_heap_allocs: 0)
+pub fn kf_footprint_bytes(
+    ukf: Ukf,
+    pf: SirParticleFilter,
+    traj: RtsTrajectory,
+    ws: FilterWorkspace,
+) -> u64 {
+    let ukf_bytes = 128u64 + (ukf.x.len() + ukf.p.len() + ukf.q.len()) * 8u64
+    let pf_bytes = 128u64 + (pf.particles.len() + pf.log_weights.len() + pf.weights.len()) * 8u64
+    let traj_elems = traj.meas.len()
+        + traj.ctrl.len()
+        + traj.x_pred.len()
+        + traj.p_pred.len()
+        + traj.x_filt.len()
+        + traj.p_filt.len()
+        + traj.x_smooth.len()
+        + traj.p_smooth.len()
+        + traj.nis.len()
+    let traj_bytes = 256u64 + traj_elems * 8u64
+    let ws_f64_elems = ws.ukf_wm.len()
+        + ws.ukf_wc.len()
+        + ws.ukf_chol.len()
+        + ws.ukf_sigmas.len()
+        + ws.ukf_z_sigmas.len()
+        + ws.ukf_x_pred.len()
+        + ws.ukf_p_pred.len()
+        + ws.ukf_p_pred_inv.len()
+        + ws.ukf_z_pred.len()
+        + ws.ukf_s_mat.len()
+        + ws.ukf_s_chol.len()
+        + ws.ukf_s_inv.len()
+        + ws.ukf_p_xz.len()
+        + ws.ukf_k_gain.len()
+        + ws.ukf_h_eff.len()
+        + ws.ukf_r_eff.len()
+        + ws.ukf_ikh.len()
+        + ws.ukf_tmp_nn.len()
+        + ws.ukf_tmp_nn2.len()
+        + ws.ukf_tmp_nm.len()
+        + ws.ukf_tmp_mn.len()
+        + ws.ekf_f.len()
+        + ws.ekf_h.len()
+        + ws.rts_s.len()
+        + ws.rts_s_chol.len()
+        + ws.rts_s_inv.len()
+        + ws.rts_k.len()
+        + ws.rts_g.len()
+        + ws.rts_p_chol.len()
+        + ws.rts_p_inv.len()
+        + ws.rts_tmp1.len()
+        + ws.rts_tmp2.len()
+        + ws.rts_tmp3.len()
+        + ws.rts_vec1.len()
+        + ws.rts_vec2.len()
+        + ws.pf_cdf.len()
+        + ws.pf_scratch_x.len()
+    let ws_bytes = 960u64 + ws_f64_elems * 8u64 + ws.pf_ancestors.len() * 8u64
+    ukf_bytes + pf_bytes + traj_bytes + ws_bytes
+}
+
+priv fn push_fixed6_f64(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_str("0.000000")
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax < 5.0e-7f64 {
+        out.push_str("0.000000")
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    let capped = std.f64.min(ax, 1.0e12f64)
+    let scaled = std.f64.round(capped * 1000000.0f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    out.push_byte(B_DOT)
+    let div = 100000u64
+    for _i in 0u64..6u64 {
+        let digit = (frac / div) % 10u64
+        out.push_byte(B_ZERO + digit.to_u8())
+        div = div / 10u64
+    }
+}
+
+/// Serializes deterministic UKF, SIR Particle Filter, RTS Smoother, footprint, and
+/// state hash telemetry into canonical JSON for Studio/WASM visualization.
+pub fn kf_snapshot_json(
+    ukf: Ukf,
+    pf: SirParticleFilter,
+    traj: RtsTrajectory,
+    ws: FilterWorkspace,
+) -> str {
+    let sh = kf_state_hash(ukf, pf, traj)
+    let fp = kf_footprint_bytes(ukf, pf, traj, ws)
+    let last_filt_tr = if traj.len > 0u64 {
+        match RtsTrajectory.filtered_cov_trace(traj, traj.len - 1u64) { .Ok(v) => v, .Err(_) => 0.0f64 }
+    } else {
+        0.0f64
+    }
+    let first_smooth_tr = if traj.len > 0u64 {
+        match RtsTrajectory.smoothed_cov_trace(traj, 0u64) { .Ok(v) => v, .Err(_) => 0.0f64 }
+    } else {
+        0.0f64
+    }
+
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    out.push_str("{\"engine\":\"bm_kalman_pf\",\"version\":\"0.1.0\",\"ukf\":{\"x\":[")
+    push_fixed6_f64(mut out, ukf.x[0u64])
+    out.push_str(",")
+    push_fixed6_f64(mut out, ukf.x[1u64])
+    out.push_str(",")
+    push_fixed6_f64(mut out, ukf.x[2u64])
+    out.push_str(",")
+    push_fixed6_f64(mut out, ukf.x[3u64])
+    out.push_str("],\"cov_trace\":")
+    push_fixed6_f64(mut out, Ukf.cov_trace(ukf))
+    out.push_str(",\"symmetry_residual\":")
+    push_fixed6_f64(mut out, Ukf.symmetry_residual(ukf))
+    out.push_str(",\"last_nis\":")
+    push_fixed6_f64(mut out, ukf.last_nis)
+    out.push_str(",\"mean_nis\":")
+    push_fixed6_f64(mut out, Ukf.mean_nis(ukf))
+    out.push_str(",\"updates\":")
+    out.push_u64(ukf.update_count)
+    out.push_str(",\"jitter_events\":")
+    out.push_u64(ukf.jitter_events)
+    out.push_str("},\"pf\":{\"particles\":")
+    out.push_u64(pf.particles.len())
+    out.push_str(",\"steps\":")
+    out.push_u64(pf.step_count)
+    out.push_str(",\"resamples\":")
+    out.push_u64(pf.resample_count)
+    out.push_str(",\"ess\":")
+    push_fixed6_f64(mut out, pf.last_ess)
+    out.push_str(",\"mean\":")
+    push_fixed6_f64(mut out, pf.last_mean)
+    out.push_str(",\"variance\":")
+    push_fixed6_f64(mut out, pf.last_variance)
+    out.push_str(",\"pos_mean\":")
+    push_fixed6_f64(mut out, pf.last_pos_mean)
+    out.push_str(",\"neg_mean\":")
+    push_fixed6_f64(mut out, pf.last_neg_mean)
+    out.push_str(",\"pos_weight\":")
+    push_fixed6_f64(mut out, pf.last_pos_weight)
+    out.push_str("},\"rts\":{\"steps\":")
+    out.push_u64(traj.len)
+    out.push_str(",\"dim\":")
+    out.push_u64(traj.dim)
+    out.push_str(",\"t0_smooth_trace\":")
+    push_fixed6_f64(mut out, first_smooth_tr)
+    out.push_str(",\"t_last_filt_trace\":")
+    push_fixed6_f64(mut out, last_filt_tr)
+    out.push_str("},\"footprint_bytes\":")
+    out.push_u64(fp)
+    out.push_str(",\"state_hash\":")
+    out.push_u64(sh)
+    out.push_str("}")
+    out.into_str_lossy()
+}

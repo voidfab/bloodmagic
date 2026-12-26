@@ -1,0 +1,2326 @@
+// SPDX-License-Identifier: MIT
+namespace bm_mcmc_hmc
+
+/// Maximum supported parameter space dimension.
+pub const MAX_DIM: u64 = 64u64
+/// Default NUTS-lite maximum binary tree doubling depth (`2^6 = 64` leapfrog steps max).
+pub const DEFAULT_MAX_TREE_DEPTH: u64 = 6u64
+/// Maximum permitted NUTS-lite binary tree doubling depth (`2^10 = 1024` leapfrog steps max).
+pub const MAX_TREE_DEPTH_LIMIT: u64 = 10u64
+/// Default target Metropolis acceptance probability for dual-averaging adaptation.
+pub const DEFAULT_TARGET_ACCEPT: f64 = 0.75f64
+/// Hamiltonian energy divergence threshold (`H_prop - H_0 > DIVERGENCE_DELTA_MAX`).
+pub const DIVERGENCE_DELTA_MAX: f64 = 1000.0f64
+/// Minimum clamped adapted step size during dual averaging.
+pub const MIN_STEP_SIZE: f64 = 1.0e-5f64
+/// Maximum clamped adapted step size during dual averaging.
+pub const MAX_STEP_SIZE: f64 = 2.0f64
+/// Maximum permitted leapfrog steps in a single trajectory call.
+pub const MAX_LEAPFROG_STEPS: u64 = 100000u64
+
+priv const PI: f64 = 3.14159265358979323846f64
+priv const TWO_PI: f64 = 6.28319530717958647692f64
+priv const HALF_LN_2PI: f64 = 0.91893853320467274178f64
+priv const LN_2PI: f64 = 1.83787706640934548356f64
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const INV_2_POW_53: f64 = 1.1102230246251565e-16f64
+priv const DA_GAMMA: f64 = 0.05f64
+priv const DA_T0: f64 = 10.0f64
+priv const DA_KAPPA: f64 = 0.75f64
+
+/// Fail-closed error categories returned by `bm_mcmc_hmc` models, samplers, and diagnostics.
+@derive(Copy, Eq, Show)
+pub enum HmcError {
+    InvalidDimension,
+    InvalidModelParam,
+    InvalidStepSize,
+    InvalidNumSteps,
+    InvalidTreeDepth,
+    InvalidMassMatrix,
+    InvalidTargetAccept,
+    InvalidProbability,
+    InvalidChainLayout,
+    DimensionMismatch,
+    BufferTooSmall,
+    NonFiniteInput,
+    DegenerateChain,
+    SingularSystem,
+}
+
+/// Returns a stable lowercase snake_case identifier for `err`.
+pub fn HmcError.as_str(err: HmcError) -> str {
+    match err {
+        .InvalidDimension => "invalid_dimension",
+        .InvalidModelParam => "invalid_model_param",
+        .InvalidStepSize => "invalid_step_size",
+        .InvalidNumSteps => "invalid_num_steps",
+        .InvalidTreeDepth => "invalid_tree_depth",
+        .InvalidMassMatrix => "invalid_mass_matrix",
+        .InvalidTargetAccept => "invalid_target_accept",
+        .InvalidProbability => "invalid_probability",
+        .InvalidChainLayout => "invalid_chain_layout",
+        .DimensionMismatch => "dimension_mismatch",
+        .BufferTooSmall => "buffer_too_small",
+        .NonFiniteInput => "non_finite_input",
+        .DegenerateChain => "degenerate_chain",
+        .SingularSystem => "singular_system",
+    }
+}
+
+/// Target unnormalized or normalized log-posterior density models with exact analytical gradients.
+pub enum TargetModel {
+    /// 2D bivariate normal with mean `(mu_x, mu_y)`, std devs `(sigma_x, sigma_y)`, correlation `rho`.
+    CorrelatedGaussian2D {
+        mu_x: f64,
+        mu_y: f64,
+        sigma_x: f64,
+        sigma_y: f64,
+        rho: f64,
+    },
+    /// 2D curved banana / Rosenbrock density: `log p(q) = -((a - q0)^2 + b*(q1 - q0^2)^2) / (2 * scale^2)`.
+    BananaRosenbrock2D {
+        a: f64,
+        b: f64,
+        scale: f64,
+    },
+    /// 2D conjugate Bayesian linear regression `y_i ~ N(q0 + q1*x_i, noise_sigma^2)`, `q ~ N(0, prior_sigma^2 I)`.
+    BayesianLinearReg {
+        xs: Vec<f64>,
+        ys: Vec<f64>,
+        noise_sigma: f64,
+        prior_sigma: f64,
+    },
+    /// 1D heavy-tailed Student-t density with location `mu`, `scale > 0`, and degrees of freedom `df > 0`.
+    StudentT1D {
+        mu: f64,
+        scale: f64,
+        df: f64,
+    },
+    /// 1D two-component Gaussian mixture `w0 * N(mu0, sigma0^2) + (1 - w0) * N(mu1, sigma1^2)`.
+    GaussianMixture1D {
+        w0: f64,
+        mu0: f64,
+        sigma0: f64,
+        mu1: f64,
+        sigma1: f64,
+    },
+}
+
+/// Returns the parameter space dimension of `model`.
+@budget(max_heap_allocs: 0)
+pub fn TargetModel.dim(model: TargetModel) -> u64 {
+    match model {
+        .CorrelatedGaussian2D { mu_x: _, mu_y: _, sigma_x: _, sigma_y: _, rho: _ } => 2u64,
+        .BananaRosenbrock2D { a: _, b: _, scale: _ } => 2u64,
+        .BayesianLinearReg { xs: _, ys: _, noise_sigma: _, prior_sigma: _ } => 2u64,
+        .StudentT1D { mu: _, scale: _, df: _ } => 1u64,
+        .GaussianMixture1D { w0: _, mu0: _, sigma0: _, mu1: _, sigma1: _ } => 1u64,
+    }
+}
+
+/// Returns a stable lowercase identifier for `model`.
+pub fn TargetModel.as_str(model: TargetModel) -> str {
+    match model {
+        .CorrelatedGaussian2D { mu_x: _, mu_y: _, sigma_x: _, sigma_y: _, rho: _ } => "correlated_gaussian_2d",
+        .BananaRosenbrock2D { a: _, b: _, scale: _ } => "banana_rosenbrock_2d",
+        .BayesianLinearReg { xs: _, ys: _, noise_sigma: _, prior_sigma: _ } => "bayesian_linear_reg",
+        .StudentT1D { mu: _, scale: _, df: _ } => "student_t_1d",
+        .GaussianMixture1D { w0: _, mu0: _, sigma0: _, mu1: _, sigma1: _ } => "gaussian_mixture_1d",
+    }
+}
+
+/// Constructs a validated `CorrelatedGaussian2D` target model.
+pub fn TargetModel.correlated_gaussian_2d(
+    mu_x: f64,
+    mu_y: f64,
+    sigma_x: f64,
+    sigma_y: f64,
+    rho: f64,
+) -> Result<TargetModel, HmcError> {
+    if !std.f64.is_finite(mu_x)
+        || !std.f64.is_finite(mu_y)
+        || !std.f64.is_finite(sigma_x)
+        || !std.f64.is_finite(sigma_y)
+        || !std.f64.is_finite(rho)
+    {
+        return .Err(.NonFiniteInput)
+    }
+    if sigma_x <= 0.0f64 || sigma_y <= 0.0f64 || std.f64.abs(rho) >= 1.0f64 {
+        return .Err(.InvalidModelParam)
+    }
+    .Ok(.CorrelatedGaussian2D {
+        mu_x: mu_x,
+        mu_y: mu_y,
+        sigma_x: sigma_x,
+        sigma_y: sigma_y,
+        rho: rho,
+    })
+}
+
+/// Constructs a validated `BananaRosenbrock2D` target model.
+pub fn TargetModel.banana_rosenbrock_2d(a: f64, b: f64, scale: f64) -> Result<TargetModel, HmcError> {
+    if !std.f64.is_finite(a) || !std.f64.is_finite(b) || !std.f64.is_finite(scale) {
+        return .Err(.NonFiniteInput)
+    }
+    if b <= 0.0f64 || scale <= 0.0f64 {
+        return .Err(.InvalidModelParam)
+    }
+    .Ok(.BananaRosenbrock2D { a: a, b: b, scale: scale })
+}
+
+/// Constructs a validated `BayesianLinearReg` target model.
+pub fn TargetModel.bayesian_linear_reg(
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    noise_sigma: f64,
+    prior_sigma: f64,
+) -> Result<TargetModel, HmcError> {
+    if xs.len() == 0u64 || xs.len() != ys.len() {
+        return .Err(.DimensionMismatch)
+    }
+    if !std.f64.is_finite(noise_sigma) || !std.f64.is_finite(prior_sigma) {
+        return .Err(.NonFiniteInput)
+    }
+    if noise_sigma <= 0.0f64 || prior_sigma <= 0.0f64 {
+        return .Err(.InvalidModelParam)
+    }
+    for i in 0u64..xs.len() {
+        if !std.f64.is_finite(xs[i]) || !std.f64.is_finite(ys[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    .Ok(.BayesianLinearReg {
+        xs: xs.clone(),
+        ys: ys.clone(),
+        noise_sigma: noise_sigma,
+        prior_sigma: prior_sigma,
+    })
+}
+
+/// Constructs a validated `StudentT1D` target model.
+pub fn TargetModel.student_t_1d(mu: f64, scale: f64, df: f64) -> Result<TargetModel, HmcError> {
+    if !std.f64.is_finite(mu) || !std.f64.is_finite(scale) || !std.f64.is_finite(df) {
+        return .Err(.NonFiniteInput)
+    }
+    if scale <= 0.0f64 || df <= 0.0f64 {
+        return .Err(.InvalidModelParam)
+    }
+    .Ok(.StudentT1D { mu: mu, scale: scale, df: df })
+}
+
+/// Constructs a validated `GaussianMixture1D` target model.
+pub fn TargetModel.gaussian_mixture_1d(
+    w0: f64,
+    mu0: f64,
+    sigma0: f64,
+    mu1: f64,
+    sigma1: f64,
+) -> Result<TargetModel, HmcError> {
+    if !std.f64.is_finite(w0)
+        || !std.f64.is_finite(mu0)
+        || !std.f64.is_finite(sigma0)
+        || !std.f64.is_finite(mu1)
+        || !std.f64.is_finite(sigma1)
+    {
+        return .Err(.NonFiniteInput)
+    }
+    if w0 <= 0.0f64 || w0 >= 1.0f64 || sigma0 <= 0.0f64 || sigma1 <= 0.0f64 {
+        return .Err(.InvalidModelParam)
+    }
+    .Ok(.GaussianMixture1D {
+        w0: w0,
+        mu0: mu0,
+        sigma0: sigma0,
+        mu1: mu1,
+        sigma1: sigma1,
+    })
+}
+
+/// Step-size adaptation mode during warmup.
+@derive(Copy, Eq, Show)
+pub enum AdaptMode {
+    Fixed,
+    DualAveraging,
+}
+
+/// Returns a stable lowercase identifier for `mode`.
+pub fn AdaptMode.as_str(mode: AdaptMode) -> str {
+    match mode {
+        .Fixed => "fixed",
+        .DualAveraging => "dual_averaging",
+    }
+}
+
+/// Sampler algorithm selector.
+@derive(Copy, Eq, Show)
+pub enum SamplerKind {
+    Hmc,
+    NutsLite,
+    Rwmh,
+}
+
+/// Returns a stable lowercase identifier for `kind`.
+pub fn SamplerKind.as_str(kind: SamplerKind) -> str {
+    match kind {
+        .Hmc => "hmc",
+        .NutsLite => "nuts_lite",
+        .Rwmh => "rwmh",
+    }
+}
+
+/// Trajectory integration direction for NUTS-lite tree doubling.
+@derive(Copy, Eq, Show)
+priv enum TreeDir {
+    Backward,
+    Forward,
+}
+
+/// Deterministic SplitMix64 PRNG with cached Box-Muller Gaussian state.
+@derive(Copy)
+pub struct SplitMix64 {
+    pub state: u64,
+    pub has_spare: bool,
+    pub spare_normal: f64,
+}
+
+/// Creates a deterministic `SplitMix64` PRNG seeded with `seed`.
+@budget(max_heap_allocs: 0)
+pub fn SplitMix64.new(seed: u64) -> SplitMix64 {
+    SplitMix64 {
+        state: seed,
+        has_spare: false,
+        spare_normal: 0.0f64,
+    }
+}
+
+/// Generates the next deterministic `u64` from `rng`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn rng_next_u64(mut rng: SplitMix64) -> u64 {
+    rng.state += 0x9E3779B97F4A7C15u64
+    let z = rng.state
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Generates a deterministic uniform `f64` strictly inside `(0, 1)`.
+@budget(max_heap_allocs: 0)
+pub fn rng_next_f64(mut rng: SplitMix64) -> f64 {
+    let bits = rng_next_u64(mut rng) >> 11u64
+    (bits.to_f64() + 0.5f64) * INV_2_POW_53
+}
+
+/// Generates a deterministic standard normal `N(0, 1)` variate via Box-Muller transform.
+@budget(max_heap_allocs: 0)
+pub fn rng_next_normal(mut rng: SplitMix64) -> f64 {
+    if rng.has_spare {
+        rng.has_spare = false
+        return rng.spare_normal
+    }
+    let u1 = rng_next_f64(mut rng)
+    let u2 = rng_next_f64(mut rng)
+    let r = std.f64.sqrt(-2.0f64 * std.f64.ln(u1))
+    let theta = TWO_PI * u2
+    rng.spare_normal = r * std.f64.sin(theta)
+    rng.has_spare = true
+    r * std.f64.cos(theta)
+}
+
+/// Hoffman-Gelman (2014) dual-averaging state for step-size adaptation during warmup.
+pub struct DualAveragingState {
+    pub target_accept: f64,
+    pub mu: f64,
+    pub gamma: f64,
+    pub t0: f64,
+    pub kappa: f64,
+    pub log_eps: f64,
+    pub log_eps_bar: f64,
+    pub h_bar: f64,
+    pub iteration: u64,
+}
+
+/// Initializes a `DualAveragingState` from initial step size `init_step_size` and `target_accept`.
+@budget(max_heap_allocs: 0)
+pub fn DualAveragingState.new(
+    init_step_size: f64,
+    target_accept: f64,
+) -> Result<DualAveragingState, HmcError> {
+    if !std.f64.is_finite(init_step_size) || init_step_size <= 0.0f64 {
+        return .Err(.InvalidStepSize)
+    }
+    if !std.f64.is_finite(target_accept) || target_accept <= 0.0f64 || target_accept >= 1.0f64 {
+        return .Err(.InvalidTargetAccept)
+    }
+    let log_e0 = std.f64.ln(init_step_size)
+    .Ok(DualAveragingState {
+        target_accept: target_accept,
+        mu: std.f64.ln(10.0f64 * init_step_size),
+        gamma: DA_GAMMA,
+        t0: DA_T0,
+        kappa: DA_KAPPA,
+        log_eps: log_e0,
+        log_eps_bar: log_e0,
+        h_bar: 0.0f64,
+        iteration: 0u64,
+    })
+}
+
+/// Advances dual-averaging adaptation with observed acceptance probability `accept_prob` and returns the next step size.
+@budget(max_heap_allocs: 0)
+pub fn da_update(mut da: DualAveragingState, accept_prob: f64) -> f64 {
+    let a = if !std.f64.is_finite(accept_prob) {
+        0.0f64
+    } else if accept_prob < 0.0f64 {
+        0.0f64
+    } else if accept_prob > 1.0f64 {
+        1.0f64
+    } else {
+        accept_prob
+    }
+    da.iteration += 1u64
+    let m = da.iteration.to_f64()
+    let w = 1.0f64 / (m + da.t0)
+    da.h_bar = (1.0f64 - w) * da.h_bar + w * (da.target_accept - a)
+    let raw_log_eps = da.mu - (std.f64.sqrt(m) / da.gamma) * da.h_bar
+    let min_log = std.f64.ln(MIN_STEP_SIZE)
+    let max_log = std.f64.ln(MAX_STEP_SIZE)
+    let clamped = if raw_log_eps < min_log {
+        min_log
+    } else if raw_log_eps > max_log {
+        max_log
+    } else {
+        raw_log_eps
+    }
+    da.log_eps = clamped
+    let m_kappa = std.f64.pow(m, -da.kappa)
+    da.log_eps_bar = m_kappa * clamped + (1.0f64 - m_kappa) * da.log_eps_bar
+    std.f64.exp(da.log_eps)
+}
+
+/// Returns the final smoothed adapted step size `exp(log_eps_bar)`.
+@budget(max_heap_allocs: 0)
+pub fn da_adapted_step_size(da: DualAveragingState) -> f64 {
+    std.f64.exp(da.log_eps_bar)
+}
+
+/// Configuration for HMC, NUTS-lite, or RWMH sampling runs.
+@derive(Copy)
+pub struct HmcConfig {
+    pub step_size: f64,
+    pub num_leapfrog: u64,
+    pub max_tree_depth: u64,
+    pub num_warmup: u64,
+    pub num_draws: u64,
+    pub target_accept: f64,
+    pub adapt: AdaptMode,
+}
+
+/// Builds a default HMC configuration with dual-averaging warmup.
+@budget(max_heap_allocs: 0)
+pub fn HmcConfig.default_hmc(num_warmup: u64, num_draws: u64) -> HmcConfig {
+    HmcConfig {
+        step_size: 0.15f64,
+        num_leapfrog: 12u64,
+        max_tree_depth: DEFAULT_MAX_TREE_DEPTH,
+        num_warmup: num_warmup,
+        num_draws: num_draws,
+        target_accept: DEFAULT_TARGET_ACCEPT,
+        adapt: .DualAveraging,
+    }
+}
+
+/// Builds a default NUTS-lite configuration with dual-averaging warmup.
+@budget(max_heap_allocs: 0)
+pub fn HmcConfig.default_nuts(num_warmup: u64, num_draws: u64) -> HmcConfig {
+    HmcConfig {
+        step_size: 0.15f64,
+        num_leapfrog: 1u64,
+        max_tree_depth: DEFAULT_MAX_TREE_DEPTH,
+        num_warmup: num_warmup,
+        num_draws: num_draws,
+        target_accept: 0.80f64,
+        adapt: .DualAveraging,
+    }
+}
+
+/// Builds a default isotropic Random-Walk Metropolis-Hastings configuration.
+@budget(max_heap_allocs: 0)
+pub fn HmcConfig.default_rwmh(proposal_scale: f64, num_warmup: u64, num_draws: u64) -> HmcConfig {
+    HmcConfig {
+        step_size: proposal_scale,
+        num_leapfrog: 1u64,
+        max_tree_depth: 1u64,
+        num_warmup: num_warmup,
+        num_draws: num_draws,
+        target_accept: 0.234f64,
+        adapt: .Fixed,
+    }
+}
+
+/// Telemetry returned by a symplectic leapfrog trajectory integration.
+@derive(Copy)
+pub struct LeapfrogMetrics {
+    pub initial_hamiltonian: f64,
+    pub final_hamiltonian: f64,
+    pub delta_h: f64,
+    pub abs_delta_h: f64,
+    pub final_log_prob: f64,
+    pub grad_evals: u64,
+    pub steps_taken: u64,
+}
+
+/// Telemetry returned by a single HMC, NUTS-lite, or RWMH transition step.
+@derive(Copy)
+pub struct StepOutcome {
+    pub accepted: bool,
+    pub divergent: bool,
+    pub uturn_stopped: bool,
+    pub accept_prob: f64,
+    pub delta_h: f64,
+    pub log_prob: f64,
+    pub tree_depth: u64,
+    pub leapfrog_steps: u64,
+    pub grad_evals: u64,
+}
+
+/// Aggregate summary returned by `hmc_sample_into`, `nuts_sample_into`, and `rwmh_sample_into`.
+pub struct SampleReport {
+    pub sampler: SamplerKind,
+    pub warmup_steps: u64,
+    pub draws_collected: u64,
+    pub accepted_draws: u64,
+    pub accept_rate: f64,
+    pub mean_accept_prob: f64,
+    pub adapted_step_size: f64,
+    pub divergences: u64,
+    pub uturn_stops: u64,
+    pub total_grad_evals: u64,
+    pub mean_tree_depth: f64,
+}
+
+/// Equal-tailed Bayesian credible interval and posterior median.
+@derive(Copy)
+pub struct CredibleInterval {
+    pub lower: f64,
+    pub median: f64,
+    pub upper: f64,
+    pub prob: f64,
+}
+
+/// Posterior summary statistics for a single MCMC parameter trace.
+pub struct ChainSummary {
+    pub num_draws: u64,
+    pub mean: f64,
+    pub variance: f64,
+    pub std_dev: f64,
+    pub ess: f64,
+    pub mcse: f64,
+    pub ci_lower: f64,
+    pub median: f64,
+    pub ci_upper: f64,
+}
+
+/// Exact analytical conjugate Gaussian posterior moments for `BayesianLinearReg`.
+@derive(Copy)
+pub struct LinearRegPosterior {
+    pub mu0: f64,
+    pub mu1: f64,
+    pub var0: f64,
+    pub var1: f64,
+    pub cov01: f64,
+    pub corr: f64,
+}
+
+/// Preallocated zero-steady-state-alloc workspace for leapfrog, HMC, NUTS-lite, and RWMH transitions.
+pub struct HmcWorkspace {
+    pub dim: u64,
+    pub max_tree_depth: u64,
+    pub initial_seed: u64,
+    pub rng: SplitMix64,
+    pub step_size: f64,
+    pub q: Vec<f64>,
+    pub p: Vec<f64>,
+    pub grad: Vec<f64>,
+    pub mass_diag: Vec<f64>,
+    pub inv_mass_diag: Vec<f64>,
+    pub sqrt_mass_diag: Vec<f64>,
+    pub q_prop: Vec<f64>,
+    pub p_prop: Vec<f64>,
+    pub grad_prop: Vec<f64>,
+    pub q_minus: Vec<f64>,
+    pub p_minus: Vec<f64>,
+    pub grad_minus: Vec<f64>,
+    pub q_plus: Vec<f64>,
+    pub p_plus: Vec<f64>,
+    pub grad_plus: Vec<f64>,
+    pub q_cand: Vec<f64>,
+    pub grad_cand: Vec<f64>,
+    pub q_sub: Vec<f64>,
+    pub grad_sub: Vec<f64>,
+    pub q_cur: Vec<f64>,
+    pub p_cur: Vec<f64>,
+    pub grad_cur: Vec<f64>,
+    pub ckpt_q: Vec<f64>,
+    pub ckpt_p: Vec<f64>,
+    pub steps_total: u64,
+    pub accepted_total: u64,
+    pub divergences_total: u64,
+    pub uturn_stops_total: u64,
+    pub grad_evals_total: u64,
+    pub last_log_prob: f64,
+    pub last_hamiltonian: f64,
+    pub last_delta_h: f64,
+    pub has_cached_grad: bool,
+}
+
+priv fn alloc_filled(n: u64, val: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    for _i in 0u64..n {
+        out.push(val)
+    }
+    out
+}
+
+/// Allocates a new preallocated `HmcWorkspace` for `dim`-dimensional models and NUTS depth up to `max_tree_depth`.
+pub fn HmcWorkspace.new(dim: u64, max_tree_depth: u64, seed: u64) -> Result<HmcWorkspace, HmcError> {
+    if dim == 0u64 || dim > MAX_DIM {
+        return .Err(.InvalidDimension)
+    }
+    if max_tree_depth == 0u64 || max_tree_depth > MAX_TREE_DEPTH_LIMIT {
+        return .Err(.InvalidTreeDepth)
+    }
+    let ckpt_len = (max_tree_depth + 1u64) * dim
+    .Ok(HmcWorkspace {
+        dim: dim,
+        max_tree_depth: max_tree_depth,
+        initial_seed: seed,
+        rng: SplitMix64.new(seed),
+        step_size: 0.1f64,
+        q: alloc_filled(dim, 0.0f64),
+        p: alloc_filled(dim, 0.0f64),
+        grad: alloc_filled(dim, 0.0f64),
+        mass_diag: alloc_filled(dim, 1.0f64),
+        inv_mass_diag: alloc_filled(dim, 1.0f64),
+        sqrt_mass_diag: alloc_filled(dim, 1.0f64),
+        q_prop: alloc_filled(dim, 0.0f64),
+        p_prop: alloc_filled(dim, 0.0f64),
+        grad_prop: alloc_filled(dim, 0.0f64),
+        q_minus: alloc_filled(dim, 0.0f64),
+        p_minus: alloc_filled(dim, 0.0f64),
+        grad_minus: alloc_filled(dim, 0.0f64),
+        q_plus: alloc_filled(dim, 0.0f64),
+        p_plus: alloc_filled(dim, 0.0f64),
+        grad_plus: alloc_filled(dim, 0.0f64),
+        q_cand: alloc_filled(dim, 0.0f64),
+        grad_cand: alloc_filled(dim, 0.0f64),
+        q_sub: alloc_filled(dim, 0.0f64),
+        grad_sub: alloc_filled(dim, 0.0f64),
+        q_cur: alloc_filled(dim, 0.0f64),
+        p_cur: alloc_filled(dim, 0.0f64),
+        grad_cur: alloc_filled(dim, 0.0f64),
+        ckpt_q: alloc_filled(ckpt_len, 0.0f64),
+        ckpt_p: alloc_filled(ckpt_len, 0.0f64),
+        steps_total: 0u64,
+        accepted_total: 0u64,
+        divergences_total: 0u64,
+        uturn_stops_total: 0u64,
+        grad_evals_total: 0u64,
+        last_log_prob: 0.0f64,
+        last_hamiltonian: 0.0f64,
+        last_delta_h: 0.0f64,
+        has_cached_grad: false,
+    })
+}
+
+/// Resets `ws` positions, momenta, counters, and PRNG to `ws.initial_seed` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn hmc_reset(mut ws: HmcWorkspace) {
+    ws.rng = SplitMix64.new(ws.initial_seed)
+    ws.step_size = 0.1f64
+    for i in 0u64..ws.dim {
+        ws.q[i] = 0.0f64
+        ws.p[i] = 0.0f64
+        ws.grad[i] = 0.0f64
+        ws.q_prop[i] = 0.0f64
+        ws.p_prop[i] = 0.0f64
+        ws.grad_prop[i] = 0.0f64
+    }
+    ws.steps_total = 0u64
+    ws.accepted_total = 0u64
+    ws.divergences_total = 0u64
+    ws.uturn_stops_total = 0u64
+    ws.grad_evals_total = 0u64
+    ws.last_log_prob = 0.0f64
+    ws.last_hamiltonian = 0.0f64
+    ws.last_delta_h = 0.0f64
+    ws.has_cached_grad = false
+}
+
+/// Copies `q_in` into `ws.q` and invalidates the cached gradient.
+@budget(max_heap_allocs: 0)
+pub fn hmc_set_position(mut ws: HmcWorkspace, q_in: Vec<f64>) -> Result<u64, HmcError> {
+    if q_in.len() != ws.dim {
+        return .Err(.DimensionMismatch)
+    }
+    for i in 0u64..ws.dim {
+        if !std.f64.is_finite(q_in[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    for i in 0u64..ws.dim {
+        ws.q[i] = q_in[i]
+    }
+    ws.has_cached_grad = false
+    .Ok(ws.dim)
+}
+
+/// Copies `p_in` into `ws.p`.
+@budget(max_heap_allocs: 0)
+pub fn hmc_set_momentum(mut ws: HmcWorkspace, p_in: Vec<f64>) -> Result<u64, HmcError> {
+    if p_in.len() != ws.dim {
+        return .Err(.DimensionMismatch)
+    }
+    for i in 0u64..ws.dim {
+        if !std.f64.is_finite(p_in[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    for i in 0u64..ws.dim {
+        ws.p[i] = p_in[i]
+    }
+    .Ok(ws.dim)
+}
+
+/// Configures the positive diagonal mass matrix `M = diag(mass_in)` in `ws`.
+@budget(max_heap_allocs: 0)
+pub fn hmc_set_mass_matrix(mut ws: HmcWorkspace, mass_in: Vec<f64>) -> Result<u64, HmcError> {
+    if mass_in.len() != ws.dim {
+        return .Err(.DimensionMismatch)
+    }
+    for i in 0u64..ws.dim {
+        let m = mass_in[i]
+        if !std.f64.is_finite(m) || m <= 0.0f64 {
+            return .Err(.InvalidMassMatrix)
+        }
+    }
+    for i in 0u64..ws.dim {
+        let m = mass_in[i]
+        ws.mass_diag[i] = m
+        ws.inv_mass_diag[i] = 1.0f64 / m
+        ws.sqrt_mass_diag[i] = std.f64.sqrt(m)
+    }
+    .Ok(ws.dim)
+}
+
+/// Negates the workspace momentum vector `p -> -p` in place (for time-reversibility verification).
+@budget(max_heap_allocs: 0)
+pub fn hmc_negate_momentum(mut ws: HmcWorkspace) {
+    for i in 0u64..ws.dim {
+        ws.p[i] = 0.0f64 - ws.p[i]
+    }
+}
+
+/// Samples momentum `p ~ N(0, M)` in place using `ws.rng` and `ws.sqrt_mass_diag`.
+@budget(max_heap_allocs: 0)
+pub fn hmc_sample_momentum(mut ws: HmcWorkspace) {
+    for i in 0u64..ws.dim {
+        ws.p[i] = ws.sqrt_mass_diag[i] * rng_next_normal(mut ws.rng)
+    }
+}
+
+/// Computes kinetic energy `K(p) = 0.5 * sum_i p_i^2 / m_i`.
+@budget(max_heap_allocs: 0)
+pub fn hmc_kinetic_energy(p: Vec<f64>, inv_mass_diag: Vec<f64>, dim: u64) -> f64 {
+    let acc = 0.0f64
+    for i in 0u64..dim {
+        let pi = p[i]
+        acc += pi * pi * inv_mass_diag[i]
+    }
+    0.5f64 * acc
+}
+
+/// Computes total Hamiltonian `H(q, p) = -log_prob(q) + K(p)`.
+@budget(max_heap_allocs: 0)
+pub fn hmc_hamiltonian(log_prob: f64, p: Vec<f64>, inv_mass_diag: Vec<f64>, dim: u64) -> f64 {
+    (0.0f64 - log_prob) + hmc_kinetic_energy(p, inv_mass_diag, dim)
+}
+
+// ============================================================================
+// Target Log-Posterior & Exact Analytical Gradients
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn log_add_exp(a: f64, b: f64) -> f64 {
+    if a == -std.f64.INFINITY {
+        return b
+    }
+    if b == -std.f64.INFINITY {
+        return a
+    }
+    if a >= b {
+        a + std.f64.ln(1.0f64 + std.f64.exp(b - a))
+    } else {
+        b + std.f64.ln(1.0f64 + std.f64.exp(a - b))
+    }
+}
+
+/// Evaluates exact `log p(q)` and writes `grad_q log p(q)` into `grad` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn log_prob_and_grad_into(
+    model: TargetModel,
+    q: Vec<f64>,
+    mut grad: Vec<f64>,
+) -> Result<f64, HmcError> {
+    let d = TargetModel.dim(model)
+    if q.len() != d || grad.len() != d {
+        return .Err(.DimensionMismatch)
+    }
+    for i in 0u64..d {
+        if !std.f64.is_finite(q[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    match model {
+        .CorrelatedGaussian2D { mu_x, mu_y, sigma_x, sigma_y, rho } => {
+            if sigma_x <= 0.0f64 || sigma_y <= 0.0f64 || std.f64.abs(rho) >= 1.0f64 {
+                return .Err(.InvalidModelParam)
+            }
+            let c = 1.0f64 - rho * rho
+            let inv_c = 1.0f64 / c
+            let dx = (q[0u64] - mu_x) / sigma_x
+            let dy = (q[1u64] - mu_y) / sigma_y
+            let quad = dx * dx - 2.0f64 * rho * dx * dy + dy * dy
+            let log_norm = LN_2PI + std.f64.ln(sigma_x * sigma_y * std.f64.sqrt(c))
+            let lp = -0.5f64 * inv_c * quad - log_norm
+            grad[0u64] = -(dx - rho * dy) * inv_c / sigma_x
+            grad[1u64] = -(dy - rho * dx) * inv_c / sigma_y
+            .Ok(lp)
+        },
+        .BananaRosenbrock2D { a, b, scale } => {
+            if b <= 0.0f64 || scale <= 0.0f64 {
+                return .Err(.InvalidModelParam)
+            }
+            let inv_s2 = 1.0f64 / (scale * scale)
+            let q0 = q[0u64]
+            let q1 = q[1u64]
+            let t0 = a - q0
+            let t1 = q1 - q0 * q0
+            let lp = -0.5f64 * inv_s2 * (t0 * t0 + b * t1 * t1)
+            grad[0u64] = (t0 + 2.0f64 * b * q0 * t1) * inv_s2
+            grad[1u64] = -(b * t1) * inv_s2
+            .Ok(lp)
+        },
+        .BayesianLinearReg { xs, ys, noise_sigma, prior_sigma } => {
+            let n = xs.len()
+            if n == 0u64 || n != ys.len() {
+                return .Err(.DimensionMismatch)
+            }
+            if noise_sigma <= 0.0f64 || prior_sigma <= 0.0f64 {
+                return .Err(.InvalidModelParam)
+            }
+            let inv_noise2 = 1.0f64 / (noise_sigma * noise_sigma)
+            let inv_prior2 = 1.0f64 / (prior_sigma * prior_sigma)
+            let b0 = q[0u64]
+            let b1 = q[1u64]
+            let sse = 0.0f64
+            let sum_r = 0.0f64
+            let sum_rx = 0.0f64
+            for i in 0u64..n {
+                let xi = xs[i]
+                let ri = ys[i] - (b0 + b1 * xi)
+                sse += ri * ri
+                sum_r += ri
+                sum_rx += ri * xi
+            }
+            let lp = -0.5f64 * inv_prior2 * (b0 * b0 + b1 * b1) - 0.5f64 * inv_noise2 * sse
+            grad[0u64] = -b0 * inv_prior2 + sum_r * inv_noise2
+            grad[1u64] = -b1 * inv_prior2 + sum_rx * inv_noise2
+            .Ok(lp)
+        },
+        .StudentT1D { mu, scale, df } => {
+            if scale <= 0.0f64 || df <= 0.0f64 {
+                return .Err(.InvalidModelParam)
+            }
+            let z = (q[0u64] - mu) / scale
+            let z2 = z * z
+            let lp = -0.5f64 * (df + 1.0f64) * std.f64.ln(1.0f64 + z2 / df)
+            grad[0u64] = -((df + 1.0f64) * z) / (scale * (df + z2))
+            .Ok(lp)
+        },
+        .GaussianMixture1D { w0, mu0, sigma0, mu1, sigma1 } => {
+            if w0 <= 0.0f64 || w0 >= 1.0f64 || sigma0 <= 0.0f64 || sigma1 <= 0.0f64 {
+                return .Err(.InvalidModelParam)
+            }
+            let x = q[0u64]
+            let d0 = x - mu0
+            let d1 = x - mu1
+            let inv_s0_2 = 1.0f64 / (sigma0 * sigma0)
+            let inv_s1_2 = 1.0f64 / (sigma1 * sigma1)
+            let l0 = std.f64.ln(w0) - HALF_LN_2PI - std.f64.ln(sigma0) - 0.5f64 * d0 * d0 * inv_s0_2
+            let l1 = std.f64.ln(1.0f64 - w0) - HALF_LN_2PI - std.f64.ln(sigma1) - 0.5f64 * d1 * d1 * inv_s1_2
+            let m = if l0 >= l1 { l0 } else { l1 }
+            let e0 = std.f64.exp(l0 - m)
+            let e1 = std.f64.exp(l1 - m)
+            let z_sum = e0 + e1
+            let r0 = e0 / z_sum
+            let r1 = e1 / z_sum
+            let lp = m + std.f64.ln(z_sum)
+            grad[0u64] = -r0 * d0 * inv_s0_2 - r1 * d1 * inv_s1_2
+            .Ok(lp)
+        },
+    }
+}
+
+/// Computes central finite-difference gradient approximation `(f(q+h*e_i) - f(q-h*e_i)) / (2h)` into `fd_grad`.
+@budget(max_heap_allocs: 0)
+pub fn central_finite_diff_grad_into(
+    model: TargetModel,
+    mut q_buf: Vec<f64>,
+    mut scratch_grad: Vec<f64>,
+    mut fd_grad: Vec<f64>,
+    h: f64,
+) -> Result<u64, HmcError> {
+    let d = TargetModel.dim(model)
+    if q_buf.len() != d || scratch_grad.len() != d || fd_grad.len() != d {
+        return .Err(.DimensionMismatch)
+    }
+    if !std.f64.is_finite(h) || h <= 0.0f64 {
+        return .Err(.InvalidStepSize)
+    }
+    let inv_2h = 0.5f64 / h
+    for i in 0u64..d {
+        let orig = q_buf[i]
+        q_buf[i] = orig + h
+        let lp_p = log_prob_and_grad_into(model, q_buf, mut scratch_grad)?
+        q_buf[i] = orig - h
+        let lp_m = log_prob_and_grad_into(model, q_buf, mut scratch_grad)?
+        q_buf[i] = orig
+        fd_grad[i] = (lp_p - lp_m) * inv_2h
+    }
+    .Ok(d)
+}
+
+/// Computes exact conjugate normal posterior moments for `BayesianLinearReg`.
+@budget(max_heap_allocs: 0)
+pub fn bayesian_linear_reg_exact_posterior(model: TargetModel) -> Result<LinearRegPosterior, HmcError> {
+    match model {
+        .BayesianLinearReg { xs, ys, noise_sigma, prior_sigma } => {
+            let n = xs.len()
+            if n == 0u64 || n != ys.len() {
+                return .Err(.DimensionMismatch)
+            }
+            if noise_sigma <= 0.0f64 || prior_sigma <= 0.0f64 {
+                return .Err(.InvalidModelParam)
+            }
+            let inv_n2 = 1.0f64 / (noise_sigma * noise_sigma)
+            let inv_p2 = 1.0f64 / (prior_sigma * prior_sigma)
+            let s_x = 0.0f64
+            let s_xx = 0.0f64
+            let s_y = 0.0f64
+            let s_xy = 0.0f64
+            for i in 0u64..n {
+                let xi = xs[i]
+                let yi = ys[i]
+                s_x += xi
+                s_xx += xi * xi
+                s_y += yi
+                s_xy += xi * yi
+            }
+            // Precision matrix P = inv_p2 * I + inv_n2 * X^T X
+            let p00 = inv_p2 + n.to_f64() * inv_n2
+            let p01 = s_x * inv_n2
+            let p11 = inv_p2 + s_xx * inv_n2
+            let det = p00 * p11 - p01 * p01
+            if det <= 1.0e-18f64 {
+                return .Err(.SingularSystem)
+            }
+            let inv_det = 1.0f64 / det
+            let var0 = p11 * inv_det
+            let var1 = p00 * inv_det
+            let cov01 = -p01 * inv_det
+            let rhs0 = s_y * inv_n2
+            let rhs1 = s_xy * inv_n2
+            let mu0 = var0 * rhs0 + cov01 * rhs1
+            let mu1 = cov01 * rhs0 + var1 * rhs1
+            let corr = cov01 / std.f64.sqrt(var0 * var1)
+            .Ok(LinearRegPosterior {
+                mu0: mu0,
+                mu1: mu1,
+                var0: var0,
+                var1: var1,
+                cov01: cov01,
+                corr: corr,
+            })
+        },
+        _ => .Err(.InvalidModelParam),
+    }
+}
+
+// ============================================================================
+// Symplectic Leapfrog Integrator
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn leapfrog_one_step(
+    model: TargetModel,
+    mut q: Vec<f64>,
+    mut p: Vec<f64>,
+    mut grad: Vec<f64>,
+    inv_mass_diag: Vec<f64>,
+    dim: u64,
+    signed_eps: f64,
+) -> Result<f64, HmcError> {
+    let half_eps = 0.5f64 * signed_eps
+    for i in 0u64..dim {
+        p[i] = p[i] + half_eps * grad[i]
+    }
+    for i in 0u64..dim {
+        q[i] = q[i] + signed_eps * inv_mass_diag[i] * p[i]
+    }
+    let lp = log_prob_and_grad_into(model, q, mut grad)?
+    for i in 0u64..dim {
+        p[i] = p[i] + half_eps * grad[i]
+    }
+    .Ok(lp)
+}
+
+/// Integrates `(ws.q, ws.p)` forward by `num_steps` symplectic leapfrog steps of size `step_size`.
+/// Operates completely in place with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn leapfrog_into(
+    model: TargetModel,
+    mut ws: HmcWorkspace,
+    step_size: f64,
+    num_steps: u64,
+) -> Result<LeapfrogMetrics, HmcError> {
+    let d = TargetModel.dim(model)
+    if d != ws.dim {
+        return .Err(.DimensionMismatch)
+    }
+    if !std.f64.is_finite(step_size) || step_size <= 0.0f64 {
+        return .Err(.InvalidStepSize)
+    }
+    if num_steps == 0u64 || num_steps > MAX_LEAPFROG_STEPS {
+        return .Err(.InvalidNumSteps)
+    }
+    let lp0 = log_prob_and_grad_into(model, ws.q, mut ws.grad)?
+    let evals = 1u64
+    let h0 = hmc_hamiltonian(lp0, ws.p, ws.inv_mass_diag, d)
+    let half_eps = 0.5f64 * step_size
+
+    // Initial half-step momentum kick
+    for i in 0u64..d {
+        ws.p[i] = ws.p[i] + half_eps * ws.grad[i]
+    }
+    let lp = lp0
+    for s in 0u64..num_steps {
+        for i in 0u64..d {
+            ws.q[i] = ws.q[i] + step_size * ws.inv_mass_diag[i] * ws.p[i]
+        }
+        lp = log_prob_and_grad_into(model, ws.q, mut ws.grad)?
+        evals += 1u64
+        if s + 1u64 < num_steps {
+            for i in 0u64..d {
+                ws.p[i] = ws.p[i] + step_size * ws.grad[i]
+            }
+        } else {
+            for i in 0u64..d {
+                ws.p[i] = ws.p[i] + half_eps * ws.grad[i]
+            }
+        }
+    }
+    let h1 = hmc_hamiltonian(lp, ws.p, ws.inv_mass_diag, d)
+    let dh = h1 - h0
+    ws.last_log_prob = lp
+    ws.last_hamiltonian = h1
+    ws.last_delta_h = dh
+    ws.grad_evals_total += evals
+    ws.has_cached_grad = true
+    .Ok(LeapfrogMetrics {
+        initial_hamiltonian: h0,
+        final_hamiltonian: h1,
+        delta_h: dh,
+        abs_delta_h: std.f64.abs(dh),
+        final_log_prob: lp,
+        grad_evals: evals,
+        steps_taken: num_steps,
+    })
+}
+
+// ============================================================================
+// HMC, NUTS-Lite, and RWMH Single-Step Transitions (Zero Heap Allocations)
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn ensure_cached_grad(model: TargetModel, mut ws: HmcWorkspace) -> Result<u64, HmcError> {
+    if !ws.has_cached_grad {
+        let lp = log_prob_and_grad_into(model, ws.q, mut ws.grad)?
+        ws.last_log_prob = lp
+        ws.has_cached_grad = true
+        ws.grad_evals_total += 1u64
+        return .Ok(1u64)
+    }
+    .Ok(0u64)
+}
+
+/// Executes one zero-alloc Hamiltonian Monte Carlo transition on `ws`.
+@budget(max_heap_allocs: 0)
+pub fn hmc_step_into(
+    model: TargetModel,
+    mut ws: HmcWorkspace,
+    step_size: f64,
+    num_leapfrog: u64,
+) -> Result<StepOutcome, HmcError> {
+    let d = TargetModel.dim(model)
+    if d != ws.dim {
+        return .Err(.DimensionMismatch)
+    }
+    if !std.f64.is_finite(step_size) || step_size <= 0.0f64 {
+        return .Err(.InvalidStepSize)
+    }
+    if num_leapfrog == 0u64 || num_leapfrog > MAX_LEAPFROG_STEPS {
+        return .Err(.InvalidNumSteps)
+    }
+    let init_evals = ensure_cached_grad(model, mut ws)?
+    let lp0 = ws.last_log_prob
+    hmc_sample_momentum(mut ws)
+    let h0 = hmc_hamiltonian(lp0, ws.p, ws.inv_mass_diag, d)
+
+    for i in 0u64..d {
+        ws.q_prop[i] = ws.q[i]
+        ws.p_prop[i] = ws.p[i]
+        ws.grad_prop[i] = ws.grad[i]
+    }
+
+    let half_eps = 0.5f64 * step_size
+    for i in 0u64..d {
+        ws.p_prop[i] = ws.p_prop[i] + half_eps * ws.grad_prop[i]
+    }
+
+    let lp_prop = lp0
+    let evals = init_evals
+    let traj_ok = for s in 0u64..num_leapfrog {
+        for i in 0u64..d {
+            ws.q_prop[i] = ws.q_prop[i] + step_size * ws.inv_mass_diag[i] * ws.p_prop[i]
+        }
+        let step_res = log_prob_and_grad_into(model, ws.q_prop, mut ws.grad_prop)
+        let step_ok = match step_res {
+            .Ok(v) => {
+                lp_prop = v
+                evals += 1u64
+                std.f64.is_finite(lp_prop)
+            },
+            .Err(_) => false,
+        }
+        if !step_ok {
+            break false
+        }
+        if s + 1u64 < num_leapfrog {
+            for i in 0u64..d {
+                ws.p_prop[i] = ws.p_prop[i] + step_size * ws.grad_prop[i]
+            }
+        } else {
+            for i in 0u64..d {
+                ws.p_prop[i] = ws.p_prop[i] + half_eps * ws.grad_prop[i]
+            }
+        }
+    } else {
+        true
+    }
+
+    ws.grad_evals_total += (evals - init_evals)
+    ws.step_size = step_size
+    ws.steps_total += 1u64
+
+    let h_prop = if traj_ok {
+        hmc_hamiltonian(lp_prop, ws.p_prop, ws.inv_mass_diag, d)
+    } else {
+        std.f64.INFINITY
+    }
+    let dh = h_prop - h0
+    let divergent = !traj_ok || !std.f64.is_finite(h_prop) || dh > DIVERGENCE_DELTA_MAX
+    let accept_prob = if divergent {
+        0.0f64
+    } else if dh <= 0.0f64 {
+        1.0f64
+    } else {
+        std.f64.exp(0.0f64 - dh)
+    }
+
+    let u = rng_next_f64(mut ws.rng)
+    let accepted = !divergent && u < accept_prob
+    if divergent {
+        ws.divergences_total += 1u64
+    }
+    if accepted {
+        for i in 0u64..d {
+            ws.q[i] = ws.q_prop[i]
+            ws.p[i] = ws.p_prop[i]
+            ws.grad[i] = ws.grad_prop[i]
+        }
+        ws.last_log_prob = lp_prop
+        ws.last_hamiltonian = h_prop
+        ws.accepted_total += 1u64
+    } else {
+        ws.last_hamiltonian = h0
+    }
+    ws.last_delta_h = if std.f64.is_finite(dh) { dh } else { DIVERGENCE_DELTA_MAX }
+
+    .Ok(StepOutcome {
+        accepted: accepted,
+        divergent: divergent,
+        uturn_stopped: false,
+        accept_prob: accept_prob,
+        delta_h: ws.last_delta_h,
+        log_prob: ws.last_log_prob,
+        tree_depth: 0u64,
+        leapfrog_steps: num_leapfrog,
+        grad_evals: evals,
+    })
+}
+
+/// Checks the generalized NUTS U-turn criterion `(q+ - q-) . (M^-1 p-) < 0 || (q+ - q-) . (M^-1 p+) < 0`.
+@budget(max_heap_allocs: 0)
+pub fn nuts_is_uturn(
+    q_minus: Vec<f64>,
+    p_minus: Vec<f64>,
+    q_plus: Vec<f64>,
+    p_plus: Vec<f64>,
+    inv_mass_diag: Vec<f64>,
+    dim: u64,
+) -> bool {
+    let dot_minus = 0.0f64
+    let dot_plus = 0.0f64
+    for i in 0u64..dim {
+        let dq = q_plus[i] - q_minus[i]
+        let inv_m = inv_mass_diag[i]
+        dot_minus += dq * inv_m * p_minus[i]
+        dot_plus += dq * inv_m * p_plus[i]
+    }
+    dot_minus < 0.0f64 || dot_plus < 0.0f64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn nuts_is_uturn_ckpt(
+    ckpt_q: Vec<f64>,
+    ckpt_p: Vec<f64>,
+    ckpt_off: u64,
+    q_cur: Vec<f64>,
+    p_cur: Vec<f64>,
+    inv_mass_diag: Vec<f64>,
+    dim: u64,
+    dir: TreeDir,
+) -> bool {
+    let dot_minus = 0.0f64
+    let dot_plus = 0.0f64
+    match dir {
+        .Forward => {
+            for i in 0u64..dim {
+                let dq = q_cur[i] - ckpt_q[ckpt_off + i]
+                let inv_m = inv_mass_diag[i]
+                dot_minus += dq * inv_m * ckpt_p[ckpt_off + i]
+                dot_plus += dq * inv_m * p_cur[i]
+            }
+        },
+        .Backward => {
+            for i in 0u64..dim {
+                let dq = ckpt_q[ckpt_off + i] - q_cur[i]
+                let inv_m = inv_mass_diag[i]
+                dot_minus += dq * inv_m * p_cur[i]
+                dot_plus += dq * inv_m * ckpt_p[ckpt_off + i]
+            }
+        },
+    }
+    dot_minus < 0.0f64 || dot_plus < 0.0f64
+}
+
+/// Executes one zero-alloc NUTS-lite (iterative binary-tree doubling with multinomial sampling
+/// and `(q+ - q-) . (M^-1 p) < 0` U-turn termination) transition on `ws`.
+@budget(max_heap_allocs: 0)
+pub fn nuts_step_into(
+    model: TargetModel,
+    mut ws: HmcWorkspace,
+    step_size: f64,
+    max_tree_depth: u64,
+) -> Result<StepOutcome, HmcError> {
+    let d = TargetModel.dim(model)
+    if d != ws.dim {
+        return .Err(.DimensionMismatch)
+    }
+    if !std.f64.is_finite(step_size) || step_size <= 0.0f64 {
+        return .Err(.InvalidStepSize)
+    }
+    if max_tree_depth == 0u64 || max_tree_depth > ws.max_tree_depth {
+        return .Err(.InvalidTreeDepth)
+    }
+
+    let init_evals = ensure_cached_grad(model, mut ws)?
+    let lp0 = ws.last_log_prob
+    hmc_sample_momentum(mut ws)
+    let h0 = hmc_hamiltonian(lp0, ws.p, ws.inv_mass_diag, d)
+
+    for i in 0u64..d {
+        ws.q_minus[i] = ws.q[i]
+        ws.p_minus[i] = ws.p[i]
+        ws.grad_minus[i] = ws.grad[i]
+        ws.q_plus[i] = ws.q[i]
+        ws.p_plus[i] = ws.p[i]
+        ws.grad_plus[i] = ws.grad[i]
+        ws.q_cand[i] = ws.q[i]
+        ws.grad_cand[i] = ws.grad[i]
+    }
+    let lp_cand = lp0
+    let h_cand = h0
+    let traj_log_w = 0.0f64
+    let moved = false
+    let divergent = false
+    let uturn_stopped = false
+    let depth_reached = 0u64
+    let total_steps = 0u64
+    let evals = init_evals
+    let alpha_sum = 0.0f64
+    let alpha_count = 0u64
+
+    for depth in 0u64..max_tree_depth {
+        let dir_bit = rng_next_u64(mut ws.rng) & 1u64
+        let dir = if dir_bit == 1u64 { TreeDir.Forward } else { TreeDir.Backward }
+        let signed_eps = match dir {
+            .Forward => step_size,
+            .Backward => 0.0f64 - step_size,
+        }
+
+        // Start subtree from the selected trajectory endpoint
+        match dir {
+            .Forward => {
+                for i in 0u64..d {
+                    ws.q_cur[i] = ws.q_plus[i]
+                    ws.p_cur[i] = ws.p_plus[i]
+                    ws.grad_cur[i] = ws.grad_plus[i]
+                }
+            },
+            .Backward => {
+                for i in 0u64..d {
+                    ws.q_cur[i] = ws.q_minus[i]
+                    ws.p_cur[i] = ws.p_minus[i]
+                    ws.grad_cur[i] = ws.grad_minus[i]
+                }
+            },
+        }
+
+        let sub_steps = 1u64 << depth
+        let sub_log_w = -std.f64.INFINITY
+        let sub_lp = lp0
+        let sub_h = h0
+        let sub_uturn = false
+        let sub_div = false
+
+        for k in 0u64..sub_steps {
+            let step_res = leapfrog_one_step(
+                model,
+                mut ws.q_cur,
+                mut ws.p_cur,
+                mut ws.grad_cur,
+                ws.inv_mass_diag,
+                d,
+                signed_eps,
+            )
+            let lp_leaf = match step_res {
+                .Ok(v) => v,
+                .Err(_) => {
+                    sub_div = true
+                    break
+                },
+            }
+            evals += 1u64
+            total_steps += 1u64
+            let h_leaf = hmc_hamiltonian(lp_leaf, ws.p_cur, ws.inv_mass_diag, d)
+            let dh_leaf = h_leaf - h0
+            if !std.f64.is_finite(lp_leaf) || !std.f64.is_finite(h_leaf) || dh_leaf > DIVERGENCE_DELTA_MAX {
+                sub_div = true
+                alpha_count += 1u64
+                break
+            }
+            let a_leaf = if dh_leaf <= 0.0f64 { 1.0f64 } else { std.f64.exp(0.0f64 - dh_leaf) }
+            alpha_sum += a_leaf
+            alpha_count += 1u64
+
+            let lw = 0.0f64 - dh_leaf
+            let next_sub_log_w = log_add_exp(sub_log_w, lw)
+            let pick_prob = if sub_log_w == -std.f64.INFINITY {
+                1.0f64
+            } else {
+                std.f64.exp(lw - next_sub_log_w)
+            }
+            sub_log_w = next_sub_log_w
+            if k == 0u64 || rng_next_f64(mut ws.rng) < pick_prob {
+                for i in 0u64..d {
+                    ws.q_sub[i] = ws.q_cur[i]
+                    ws.grad_sub[i] = ws.grad_cur[i]
+                }
+                sub_lp = lp_leaf
+                sub_h = h_leaf
+            }
+
+            // Iterative binary-tree checkpointing and sub-subtree U-turn check
+            if (k & 1u64) == 0u64 {
+                for i in 0u64..d {
+                    ws.ckpt_q[i] = ws.q_cur[i]
+                    ws.ckpt_p[i] = ws.p_cur[i]
+                }
+            } else {
+                let lvl = 0u64
+                while ((k >> lvl) & 1u64) == 1u64 {
+                    let off = lvl * d
+                    if nuts_is_uturn_ckpt(
+                        ws.ckpt_q,
+                        ws.ckpt_p,
+                        off,
+                        ws.q_cur,
+                        ws.p_cur,
+                        ws.inv_mass_diag,
+                        d,
+                        dir,
+                    ) {
+                        sub_uturn = true
+                        break
+                    }
+                    lvl += 1u64
+                }
+                if sub_uturn {
+                    break
+                }
+                // Propagate leftmost node of completed 2^lvl subtree to checkpoint slot `lvl`
+                let src_off = (lvl - 1u64) * d
+                let dst_off = lvl * d
+                for i in 0u64..d {
+                    ws.ckpt_q[dst_off + i] = ws.ckpt_q[src_off + i]
+                    ws.ckpt_p[dst_off + i] = ws.ckpt_p[src_off + i]
+                }
+            }
+        }
+
+        depth_reached = depth + 1u64
+        if sub_div {
+            divergent = true
+            break
+        }
+        if sub_uturn {
+            uturn_stopped = true
+            break
+        }
+
+        // Update outer trajectory endpoint
+        match dir {
+            .Forward => {
+                for i in 0u64..d {
+                    ws.q_plus[i] = ws.q_cur[i]
+                    ws.p_plus[i] = ws.p_cur[i]
+                    ws.grad_plus[i] = ws.grad_cur[i]
+                }
+            },
+            .Backward => {
+                for i in 0u64..d {
+                    ws.q_minus[i] = ws.q_cur[i]
+                    ws.p_minus[i] = ws.p_cur[i]
+                    ws.grad_minus[i] = ws.grad_cur[i]
+                }
+            },
+        }
+
+        // Biased progressive multinomial transition (Betancourt 2017)
+        let trans_log = sub_log_w - traj_log_w
+        let trans_prob = if trans_log >= 0.0f64 { 1.0f64 } else { std.f64.exp(trans_log) }
+        if rng_next_f64(mut ws.rng) < trans_prob {
+            for i in 0u64..d {
+                ws.q_cand[i] = ws.q_sub[i]
+                ws.grad_cand[i] = ws.grad_sub[i]
+            }
+            lp_cand = sub_lp
+            h_cand = sub_h
+            moved = true
+        }
+        traj_log_w = log_add_exp(traj_log_w, sub_log_w)
+
+        // Full-trajectory U-turn criterion
+        if nuts_is_uturn(ws.q_minus, ws.p_minus, ws.q_plus, ws.p_plus, ws.inv_mass_diag, d) {
+            uturn_stopped = true
+            break
+        }
+    }
+
+    ws.grad_evals_total += (evals - init_evals)
+    ws.step_size = step_size
+    ws.steps_total += 1u64
+    if divergent {
+        ws.divergences_total += 1u64
+    }
+    if uturn_stopped {
+        ws.uturn_stops_total += 1u64
+    }
+    if moved {
+        for i in 0u64..d {
+            ws.q[i] = ws.q_cand[i]
+            ws.grad[i] = ws.grad_cand[i]
+        }
+        ws.last_log_prob = lp_cand
+        ws.last_hamiltonian = h_cand
+        ws.accepted_total += 1u64
+    } else {
+        ws.last_hamiltonian = h0
+    }
+    let dh_final = h_cand - h0
+    ws.last_delta_h = if std.f64.is_finite(dh_final) { dh_final } else { DIVERGENCE_DELTA_MAX }
+    let mean_alpha = if alpha_count > 0u64 { alpha_sum / alpha_count.to_f64() } else { 0.0f64 }
+
+    .Ok(StepOutcome {
+        accepted: moved,
+        divergent: divergent,
+        uturn_stopped: uturn_stopped,
+        accept_prob: mean_alpha,
+        delta_h: ws.last_delta_h,
+        log_prob: ws.last_log_prob,
+        tree_depth: depth_reached,
+        leapfrog_steps: total_steps,
+        grad_evals: evals,
+    })
+}
+
+/// Executes one zero-alloc isotropic Random-Walk Metropolis-Hastings transition on `ws`.
+@budget(max_heap_allocs: 0)
+pub fn rwmh_step_into(
+    model: TargetModel,
+    mut ws: HmcWorkspace,
+    proposal_scale: f64,
+) -> Result<StepOutcome, HmcError> {
+    let d = TargetModel.dim(model)
+    if d != ws.dim {
+        return .Err(.DimensionMismatch)
+    }
+    if !std.f64.is_finite(proposal_scale) || proposal_scale <= 0.0f64 {
+        return .Err(.InvalidStepSize)
+    }
+    let init_evals = ensure_cached_grad(model, mut ws)?
+    let lp0 = ws.last_log_prob
+
+    for i in 0u64..d {
+        ws.q_prop[i] = ws.q[i] + proposal_scale * rng_next_normal(mut ws.rng)
+    }
+    let lp_prop = log_prob_and_grad_into(model, ws.q_prop, mut ws.grad_prop)?
+    let evals = init_evals + 1u64
+    ws.grad_evals_total += 1u64
+    ws.step_size = proposal_scale
+    ws.steps_total += 1u64
+
+    let dlp = lp_prop - lp0
+    let divergent = !std.f64.is_finite(lp_prop)
+    let accept_prob = if divergent {
+        0.0f64
+    } else if dlp >= 0.0f64 {
+        1.0f64
+    } else {
+        std.f64.exp(dlp)
+    }
+    let u = rng_next_f64(mut ws.rng)
+    let accepted = !divergent && u < accept_prob
+    if accepted {
+        for i in 0u64..d {
+            ws.q[i] = ws.q_prop[i]
+            ws.grad[i] = ws.grad_prop[i]
+        }
+        ws.last_log_prob = lp_prop
+        ws.accepted_total += 1u64
+    }
+    ws.last_hamiltonian = 0.0f64 - ws.last_log_prob
+    ws.last_delta_h = if std.f64.is_finite(dlp) { 0.0f64 - dlp } else { DIVERGENCE_DELTA_MAX }
+
+    .Ok(StepOutcome {
+        accepted: accepted,
+        divergent: divergent,
+        uturn_stopped: false,
+        accept_prob: accept_prob,
+        delta_h: ws.last_delta_h,
+        log_prob: ws.last_log_prob,
+        tree_depth: 0u64,
+        leapfrog_steps: 1u64,
+        grad_evals: evals,
+    })
+}
+
+// ============================================================================
+// Multi-Draw Chain Sampling into Preallocated Buffers (Zero Heap Allocations)
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn run_sampler_into(
+    model: TargetModel,
+    mut ws: HmcWorkspace,
+    cfg: HmcConfig,
+    sampler: SamplerKind,
+    mut draws_out: Vec<f64>,
+) -> Result<SampleReport, HmcError> {
+    let d = TargetModel.dim(model)
+    if d != ws.dim {
+        return .Err(.DimensionMismatch)
+    }
+    if !std.f64.is_finite(cfg.step_size) || cfg.step_size <= 0.0f64 {
+        return .Err(.InvalidStepSize)
+    }
+    if cfg.num_draws == 0u64 {
+        return .Err(.InvalidNumSteps)
+    }
+    if draws_out.len() < cfg.num_draws * d {
+        return .Err(.BufferTooSmall)
+    }
+    let da = DualAveragingState.new(cfg.step_size, cfg.target_accept)?
+    let eps = cfg.step_size
+
+    // Warmup phase
+    for _w in 0u64..cfg.num_warmup {
+        let out = match sampler {
+            .Hmc => hmc_step_into(model, mut ws, eps, cfg.num_leapfrog)?,
+            .NutsLite => nuts_step_into(model, mut ws, eps, cfg.max_tree_depth)?,
+            .Rwmh => rwmh_step_into(model, mut ws, eps)?,
+        }
+        match cfg.adapt {
+            .DualAveraging => {
+                eps = da_update(mut da, out.accept_prob)
+            },
+            .Fixed => {},
+        }
+    }
+    if cfg.num_warmup > 0u64 {
+        match cfg.adapt {
+            .DualAveraging => {
+                eps = da_adapted_step_size(da)
+            },
+            .Fixed => {},
+        }
+    }
+    ws.step_size = eps
+
+    // Sampling phase
+    let accepted = 0u64
+    let alpha_sum = 0.0f64
+    let divergences = 0u64
+    let uturns = 0u64
+    let evals = 0u64
+    let depth_sum = 0u64
+
+    for draw_idx in 0u64..cfg.num_draws {
+        let out = match sampler {
+            .Hmc => hmc_step_into(model, mut ws, eps, cfg.num_leapfrog)?,
+            .NutsLite => nuts_step_into(model, mut ws, eps, cfg.max_tree_depth)?,
+            .Rwmh => rwmh_step_into(model, mut ws, eps)?,
+        }
+        if out.accepted {
+            accepted += 1u64
+        }
+        if out.divergent {
+            divergences += 1u64
+        }
+        if out.uturn_stopped {
+            uturns += 1u64
+        }
+        alpha_sum += out.accept_prob
+        evals += out.grad_evals
+        depth_sum += out.tree_depth
+        let base = draw_idx * d
+        for j in 0u64..d {
+            draws_out[base + j] = ws.q[j]
+        }
+    }
+
+    let n_f = cfg.num_draws.to_f64()
+    .Ok(SampleReport {
+        sampler: sampler,
+        warmup_steps: cfg.num_warmup,
+        draws_collected: cfg.num_draws,
+        accepted_draws: accepted,
+        accept_rate: accepted.to_f64() / n_f,
+        mean_accept_prob: alpha_sum / n_f,
+        adapted_step_size: eps,
+        divergences: divergences,
+        uturn_stops: uturns,
+        total_grad_evals: evals,
+        mean_tree_depth: depth_sum.to_f64() / n_f,
+    })
+}
+
+/// Runs warmup (with optional dual-averaging adaptation) + HMC sampling into preallocated `draws_out` (`num_draws * dim`).
+@budget(max_heap_allocs: 0)
+pub fn hmc_sample_into(
+    model: TargetModel,
+    mut ws: HmcWorkspace,
+    cfg: HmcConfig,
+    mut draws_out: Vec<f64>,
+) -> Result<SampleReport, HmcError> {
+    run_sampler_into(model, mut ws, cfg, .Hmc, mut draws_out)
+}
+
+/// Runs warmup (with optional dual-averaging adaptation) + NUTS-lite sampling into preallocated `draws_out` (`num_draws * dim`).
+@budget(max_heap_allocs: 0)
+pub fn nuts_sample_into(
+    model: TargetModel,
+    mut ws: HmcWorkspace,
+    cfg: HmcConfig,
+    mut draws_out: Vec<f64>,
+) -> Result<SampleReport, HmcError> {
+    run_sampler_into(model, mut ws, cfg, .NutsLite, mut draws_out)
+}
+
+/// Runs warmup + isotropic RWMH sampling into preallocated `draws_out` (`num_draws * dim`).
+@budget(max_heap_allocs: 0)
+pub fn rwmh_sample_into(
+    model: TargetModel,
+    mut ws: HmcWorkspace,
+    cfg: HmcConfig,
+    mut draws_out: Vec<f64>,
+) -> Result<SampleReport, HmcError> {
+    run_sampler_into(model, mut ws, cfg, .Rwmh, mut draws_out)
+}
+
+// ============================================================================
+// MCMC Diagnostics: Moments, Split-Rhat, Geyer IPS ESS, Credible Interval, MCSE
+// ============================================================================
+
+/// Extracts coordinate `coord` (`0 <= coord < dim`) from row-major `draws` (`num_draws * dim`) into `out`.
+@budget(max_heap_allocs: 0)
+pub fn extract_coord_into(
+    draws: Vec<f64>,
+    num_draws: u64,
+    dim: u64,
+    coord: u64,
+    mut out: Vec<f64>,
+) -> Result<u64, HmcError> {
+    if dim == 0u64 || coord >= dim || num_draws == 0u64 {
+        return .Err(.InvalidDimension)
+    }
+    if draws.len() < num_draws * dim || out.len() < num_draws {
+        return .Err(.BufferTooSmall)
+    }
+    for i in 0u64..num_draws {
+        out[i] = draws[i * dim + coord]
+    }
+    .Ok(num_draws)
+}
+
+/// Computes the sample mean of a 1D chain trace.
+@budget(max_heap_allocs: 0)
+pub fn chain_mean(xs: Vec<f64>) -> Result<f64, HmcError> {
+    let n = xs.len()
+    if n == 0u64 {
+        return .Err(.InvalidChainLayout)
+    }
+    let acc = 0.0f64
+    for i in 0u64..n {
+        let v = xs[i]
+        if !std.f64.is_finite(v) {
+            return .Err(.NonFiniteInput)
+        }
+        acc += v
+    }
+    .Ok(acc / n.to_f64())
+}
+
+/// Computes the unbiased sample variance (`1 / (N - 1)`) of a 1D chain trace.
+@budget(max_heap_allocs: 0)
+pub fn chain_variance(xs: Vec<f64>) -> Result<f64, HmcError> {
+    let n = xs.len()
+    if n < 2u64 {
+        return .Err(.InvalidChainLayout)
+    }
+    let m = chain_mean(xs)?
+    let acc = 0.0f64
+    for i in 0u64..n {
+        let d = xs[i] - m
+        acc += d * d
+    }
+    .Ok(acc / (n - 1u64).to_f64())
+}
+
+/// Computes Pearson sample correlation between equal-length 1D traces `xs` and `ys`.
+@budget(max_heap_allocs: 0)
+pub fn chain_correlation(xs: Vec<f64>, ys: Vec<f64>) -> Result<f64, HmcError> {
+    let n = xs.len()
+    if n < 2u64 || ys.len() != n {
+        return .Err(.DimensionMismatch)
+    }
+    let mx = chain_mean(xs)?
+    let my = chain_mean(ys)?
+    let sxx = 0.0f64
+    let syy = 0.0f64
+    let sxy = 0.0f64
+    for i in 0u64..n {
+        let dx = xs[i] - mx
+        let dy = ys[i] - my
+        sxx += dx * dx
+        syy += dy * dy
+        sxy += dx * dy
+    }
+    if sxx <= 0.0f64 || syy <= 0.0f64 {
+        return .Err(.DegenerateChain)
+    }
+    .Ok(sxy / std.f64.sqrt(sxx * syy))
+}
+
+/// Computes Vehtari/Gelman Split-Rhat across `num_chains` chains of length `draws_per_chain`
+/// stored contiguously in `chains` (`chains[c * draws_per_chain + i]`).
+/// Each chain is split into first and second halves of length `draws_per_chain / 2`.
+pub fn split_rhat(
+    chains: Vec<f64>,
+    num_chains: u64,
+    draws_per_chain: u64,
+) -> Result<f64, HmcError> {
+    if num_chains < 2u64 || draws_per_chain < 4u64 {
+        return .Err(.InvalidChainLayout)
+    }
+    if chains.len() < num_chains * draws_per_chain {
+        return .Err(.BufferTooSmall)
+    }
+    let half = draws_per_chain / 2u64
+    let m_split = num_chains * 2u64
+    let means: Vec<f64> = Vec.with_capacity<f64>(m_split)
+    let vars: Vec<f64> = Vec.with_capacity<f64>(m_split)
+
+    let grand_sum = 0.0f64
+    let w_sum = 0.0f64
+    let n_f = half.to_f64()
+    let nm1_f = (half - 1u64).to_f64()
+
+    for c in 0u64..num_chains {
+        let base = c * draws_per_chain
+        for h_idx in 0u64..2u64 {
+            let start = base + h_idx * half
+            let s = 0.0f64
+            for i in 0u64..half {
+                let v = chains[start + i]
+                if !std.f64.is_finite(v) {
+                    return .Err(.NonFiniteInput)
+                }
+                s += v
+            }
+            let mean_h = s / n_f
+            let ss = 0.0f64
+            for i in 0u64..half {
+                let diff = chains[start + i] - mean_h
+                ss += diff * diff
+            }
+            let var_h = ss / nm1_f
+            means.push(mean_h)
+            vars.push(var_h)
+            grand_sum += mean_h
+            w_sum += var_h
+        }
+    }
+
+    let m_f = m_split.to_f64()
+    let grand_mean = grand_sum / m_f
+    let w = w_sum / m_f
+
+    let b_sum = 0.0f64
+    for j in 0u64..m_split {
+        let diff = means[j] - grand_mean
+        b_sum += diff * diff
+    }
+    let b = (n_f / (m_f - 1.0f64)) * b_sum
+
+    if w <= 1.0e-30f64 {
+        if b <= 1.0e-30f64 {
+            return .Ok(1.0f64)
+        }
+        return .Err(.DegenerateChain)
+    }
+    let var_plus = ((n_f - 1.0f64) / n_f) * w + (1.0f64 / n_f) * b
+    .Ok(std.f64.sqrt(var_plus / w))
+}
+
+/// Computes single-chain Geyer Initial Positive Sequence (IPS + IMSE) Effective Sample Size (`ESS`).
+@budget(max_heap_allocs: 0)
+pub fn effective_sample_size(draws: Vec<f64>) -> Result<f64, HmcError> {
+    let n = draws.len()
+    if n < 4u64 {
+        return .Err(.InvalidChainLayout)
+    }
+    let mean = chain_mean(draws)?
+    let n_f = n.to_f64()
+    let c0 = 0.0f64
+    for i in 0u64..n {
+        let d = draws[i] - mean
+        c0 += d * d
+    }
+    c0 = c0 / n_f
+    if c0 <= 1.0e-30f64 {
+        return .Err(.DegenerateChain)
+    }
+
+    let max_pairs = n / 2u64
+    let pair_sum_acc = 0.0f64
+    let prev_pair = 2.0f64
+    for k in 0u64..max_pairs {
+        let lag_even = 2u64 * k
+        let lag_odd = lag_even + 1u64
+        let rho_even = if lag_even == 0u64 {
+            1.0f64
+        } else {
+            let acc = 0.0f64
+            let lim = n - lag_even
+            for i in 0u64..lim {
+                acc += (draws[i] - mean) * (draws[i + lag_even] - mean)
+            }
+            (acc / n_f) / c0
+        }
+        let rho_odd = if lag_odd < n {
+            let acc = 0.0f64
+            let lim = n - lag_odd
+            for i in 0u64..lim {
+                acc += (draws[i] - mean) * (draws[i + lag_odd] - mean)
+            }
+            (acc / n_f) / c0
+        } else {
+            0.0f64
+        }
+        let p_k = rho_even + rho_odd
+        if p_k <= 0.0f64 {
+            break
+        }
+        // Geyer initial monotone sequence enforcement
+        let p_monotone = if k > 0u64 && p_k > prev_pair { prev_pair } else { p_k }
+        pair_sum_acc += p_monotone
+        prev_pair = p_monotone
+    }
+
+    let tau = -1.0f64 + 2.0f64 * pair_sum_acc
+    let tau_floor = 0.25f64
+    let tau_safe = if tau < tau_floor { tau_floor } else { tau }
+    .Ok(n_f / tau_safe)
+}
+
+/// Computes multi-chain Vehtari/Gelman Effective Sample Size across `num_chains` chains of length `draws_per_chain`.
+pub fn effective_sample_size_multi(
+    chains: Vec<f64>,
+    num_chains: u64,
+    draws_per_chain: u64,
+) -> Result<f64, HmcError> {
+    if num_chains < 2u64 || draws_per_chain < 4u64 {
+        return .Err(.InvalidChainLayout)
+    }
+    if chains.len() < num_chains * draws_per_chain {
+        return .Err(.BufferTooSmall)
+    }
+    let m_f = num_chains.to_f64()
+    let n_f = draws_per_chain.to_f64()
+    let nm1_f = (draws_per_chain - 1u64).to_f64()
+    let means: Vec<f64> = Vec.with_capacity<f64>(num_chains)
+    let grand_sum = 0.0f64
+    let w_sum = 0.0f64
+
+    for c in 0u64..num_chains {
+        let base = c * draws_per_chain
+        let s = 0.0f64
+        for i in 0u64..draws_per_chain {
+            let v = chains[base + i]
+            if !std.f64.is_finite(v) {
+                return .Err(.NonFiniteInput)
+            }
+            s += v
+        }
+        let mc = s / n_f
+        let ss = 0.0f64
+        for i in 0u64..draws_per_chain {
+            let d = chains[base + i] - mc
+            ss += d * d
+        }
+        means.push(mc)
+        grand_sum += mc
+        w_sum += ss / nm1_f
+    }
+
+    let grand_mean = grand_sum / m_f
+    let w = w_sum / m_f
+    let b_sum = 0.0f64
+    for c in 0u64..num_chains {
+        let d = means[c] - grand_mean
+        b_sum += d * d
+    }
+    let b = (n_f / (m_f - 1.0f64)) * b_sum
+    let var_plus = ((n_f - 1.0f64) / n_f) * w + (1.0f64 / n_f) * b
+    if var_plus <= 1.0e-30f64 {
+        return .Err(.DegenerateChain)
+    }
+
+    let max_pairs = draws_per_chain / 2u64
+    let pair_sum_acc = 0.0f64
+    let prev_pair = 2.0f64
+
+    for k in 0u64..max_pairs {
+        let lag_even = 2u64 * k
+        let lag_odd = lag_even + 1u64
+
+        let rho_even = if lag_even == 0u64 {
+            1.0f64
+        } else {
+            let cov_sum = 0.0f64
+            let lim = draws_per_chain - lag_even
+            for c in 0u64..num_chains {
+                let base = c * draws_per_chain
+                let mc = means[c]
+                let acc = 0.0f64
+                for i in 0u64..lim {
+                    acc += (chains[base + i] - mc) * (chains[base + i + lag_even] - mc)
+                }
+                cov_sum += acc / n_f
+            }
+            let mean_cov = cov_sum / m_f
+            1.0f64 - (w - (n_f / nm1_f) * mean_cov) / var_plus
+        }
+
+        let rho_odd = if lag_odd < draws_per_chain {
+            let cov_sum = 0.0f64
+            let lim = draws_per_chain - lag_odd
+            for c in 0u64..num_chains {
+                let base = c * draws_per_chain
+                let mc = means[c]
+                let acc = 0.0f64
+                for i in 0u64..lim {
+                    acc += (chains[base + i] - mc) * (chains[base + i + lag_odd] - mc)
+                }
+                cov_sum += acc / n_f
+            }
+            let mean_cov = cov_sum / m_f
+            1.0f64 - (w - (n_f / nm1_f) * mean_cov) / var_plus
+        } else {
+            0.0f64
+        }
+
+        let p_k = rho_even + rho_odd
+        if p_k <= 0.0f64 {
+            break
+        }
+        let p_monotone = if k > 0u64 && p_k > prev_pair { prev_pair } else { p_k }
+        pair_sum_acc += p_monotone
+        prev_pair = p_monotone
+    }
+
+    let tau = -1.0f64 + 2.0f64 * pair_sum_acc
+    let tau_safe = if tau < 0.25f64 { 0.25f64 } else { tau }
+    .Ok((m_f * n_f) / tau_safe)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sift_down(mut a: Vec<f64>, start: u64, end_idx: u64) {
+    let root = start
+    while root * 2u64 + 1u64 <= end_idx {
+        let child = root * 2u64 + 1u64
+        let swap_idx = root
+        if a[swap_idx] < a[child] {
+            swap_idx = child
+        }
+        if child + 1u64 <= end_idx && a[swap_idx] < a[child + 1u64] {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp = a[root]
+        a[root] = a[swap_idx]
+        a[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn heapsort_f64(mut a: Vec<f64>) {
+    let n = a.len()
+    if n < 2u64 {
+        return
+    }
+    let start = (n - 2u64) / 2u64
+    let building = true
+    while building {
+        sift_down(mut a, start, n - 1u64)
+        if start == 0u64 {
+            building = false
+        } else {
+            start -= 1u64
+        }
+    }
+    let end_idx = n - 1u64
+    while end_idx > 0u64 {
+        let tmp = a[end_idx]
+        a[end_idx] = a[0u64]
+        a[0u64] = tmp
+        end_idx -= 1u64
+        sift_down(mut a, 0u64, end_idx)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sorted_quantile(sorted: Vec<f64>, q: f64) -> f64 {
+    let n = sorted.len()
+    if n == 1u64 {
+        return sorted[0u64]
+    }
+    let pos = q * (n - 1u64).to_f64()
+    let lo_f = std.f64.floor(pos)
+    let lo = lo_f.to_u64()
+    let hi = if lo + 1u64 < n { lo + 1u64 } else { n - 1u64 }
+    let frac = pos - lo_f
+    sorted[lo] * (1.0f64 - frac) + sorted[hi] * frac
+}
+
+/// Computes an equal-tailed Bayesian credible interval at probability mass `prob` (`0 < prob < 1`).
+pub fn credible_interval(draws: Vec<f64>, prob: f64) -> Result<CredibleInterval, HmcError> {
+    let n = draws.len()
+    if n < 2u64 {
+        return .Err(.InvalidChainLayout)
+    }
+    if !std.f64.is_finite(prob) || prob <= 0.0f64 || prob >= 1.0f64 {
+        return .Err(.InvalidProbability)
+    }
+    let sorted: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        let v = draws[i]
+        if !std.f64.is_finite(v) {
+            return .Err(.NonFiniteInput)
+        }
+        sorted.push(v)
+    }
+    heapsort_f64(mut sorted)
+    let alpha_half = 0.5f64 * (1.0f64 - prob)
+    .Ok(CredibleInterval {
+        lower: sorted_quantile(sorted, alpha_half),
+        median: sorted_quantile(sorted, 0.5f64),
+        upper: sorted_quantile(sorted, 1.0f64 - alpha_half),
+        prob: prob,
+    })
+}
+
+/// Computes the Monte Carlo Standard Error `MCSE = sd(draws) / sqrt(ESS(draws))`.
+@budget(max_heap_allocs: 0)
+pub fn mcse(draws: Vec<f64>) -> Result<f64, HmcError> {
+    let var = chain_variance(draws)?
+    let ess = effective_sample_size(draws)?
+    .Ok(std.f64.sqrt(var / ess))
+}
+
+/// Computes a full posterior summary (mean, variance, std dev, ESS, MCSE, credible interval).
+pub fn chain_summary(draws: Vec<f64>, prob: f64) -> Result<ChainSummary, HmcError> {
+    let m = chain_mean(draws)?
+    let v = chain_variance(draws)?
+    let ess = effective_sample_size(draws)?
+    let ci = credible_interval(draws, prob)?
+    .Ok(ChainSummary {
+        num_draws: draws.len(),
+        mean: m,
+        variance: v,
+        std_dev: std.f64.sqrt(v),
+        ess: ess,
+        mcse: std.f64.sqrt(v / ess),
+        ci_lower: ci.lower,
+        median: ci.median,
+        ci_upper: ci.upper,
+    })
+}
+
+// ============================================================================
+// Telemetry, Footprint, Deterministic Hash & Studio/WASM JSON Snapshot
+// ============================================================================
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u64(h: u64, x: u64) -> u64 {
+    let acc = h
+    acc ^= x & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 8u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 16u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 24u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 32u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 40u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 48u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 56u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn canonical_f64_bits(v: f64) -> u64 {
+    if !std.f64.is_finite(v) {
+        0x7FF8000000000000u64
+    } else if v == 0.0f64 {
+        0u64
+    } else {
+        v.to_bits()
+    }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv1a_64_str(s: str) -> u64 {
+    let acc = FNV64_OFFSET
+    for i in 0u64..s.len() {
+        acc ^= s.byte(i).to_u64()
+        acc *= FNV64_PRIME
+    }
+    acc
+}
+
+/// Returns the exact preallocated heap buffer footprint in bytes of `ws`.
+@budget(max_heap_allocs: 0)
+pub fn hmc_footprint_bytes(ws: HmcWorkspace) -> u64 {
+    let f64_elems = ws.q.cap()
+        + ws.p.cap()
+        + ws.grad.cap()
+        + ws.mass_diag.cap()
+        + ws.inv_mass_diag.cap()
+        + ws.sqrt_mass_diag.cap()
+        + ws.q_prop.cap()
+        + ws.p_prop.cap()
+        + ws.grad_prop.cap()
+        + ws.q_minus.cap()
+        + ws.p_minus.cap()
+        + ws.grad_minus.cap()
+        + ws.q_plus.cap()
+        + ws.p_plus.cap()
+        + ws.grad_plus.cap()
+        + ws.q_cand.cap()
+        + ws.grad_cand.cap()
+        + ws.q_sub.cap()
+        + ws.grad_sub.cap()
+        + ws.q_cur.cap()
+        + ws.p_cur.cap()
+        + ws.grad_cur.cap()
+        + ws.ckpt_q.cap()
+        + ws.ckpt_p.cap()
+    f64_elems * 8u64
+}
+
+/// Computes a deterministic 64-bit FNV-1a state hash over `ws` configuration, PRNG, counters, and state vectors.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn hmc_state_hash(ws: HmcWorkspace) -> u64 {
+    let acc = FNV64_OFFSET
+    acc = fnv_mix_u64(acc, ws.dim)
+    acc = fnv_mix_u64(acc, ws.max_tree_depth)
+    acc = fnv_mix_u64(acc, ws.initial_seed)
+    acc = fnv_mix_u64(acc, ws.rng.state)
+    acc = fnv_mix_u64(acc, if ws.rng.has_spare { 1u64 } else { 0u64 })
+    acc = fnv_mix_u64(acc, canonical_f64_bits(ws.rng.spare_normal))
+    acc = fnv_mix_u64(acc, canonical_f64_bits(ws.step_size))
+    acc = fnv_mix_u64(acc, ws.steps_total)
+    acc = fnv_mix_u64(acc, ws.accepted_total)
+    acc = fnv_mix_u64(acc, ws.divergences_total)
+    acc = fnv_mix_u64(acc, ws.uturn_stops_total)
+    acc = fnv_mix_u64(acc, ws.grad_evals_total)
+    acc = fnv_mix_u64(acc, canonical_f64_bits(ws.last_log_prob))
+    acc = fnv_mix_u64(acc, canonical_f64_bits(ws.last_hamiltonian))
+    acc = fnv_mix_u64(acc, canonical_f64_bits(ws.last_delta_h))
+    for i in 0u64..ws.dim {
+        acc = fnv_mix_u64(acc, canonical_f64_bits(ws.q[i]))
+        acc = fnv_mix_u64(acc, canonical_f64_bits(ws.p[i]))
+        acc = fnv_mix_u64(acc, canonical_f64_bits(ws.grad[i]))
+        acc = fnv_mix_u64(acc, canonical_f64_bits(ws.mass_diag[i]))
+    }
+    acc
+}
+
+priv fn push_fixed6_f64(mut out: std.bytes.Bytes, val: f64) {
+    let v = if !std.f64.is_finite(val) { 0.0f64 } else { val }
+    let mag = if v < 0.0f64 {
+        out.push_str("-")
+        0.0f64 - v
+    } else {
+        v
+    }
+    let clamped = if mag > 1.0e12f64 { 1.0e12f64 } else { mag }
+    let scaled = std.f64.round(clamped * 1000000.0f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    out.push_str(".")
+    let div = 100000u64
+    for _i in 0u64..6u64 {
+        let digit = (frac / div) % 10u64
+        out.push_u64(digit)
+        div = div / 10u64
+    }
+}
+
+priv fn push_f64_array(mut out: std.bytes.Bytes, xs: Vec<f64>, len: u64) {
+    out.push_str("[")
+    for i in 0u64..len {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        push_fixed6_f64(mut out, xs[i])
+    }
+    out.push_str("]")
+}
+
+priv fn bytes_into_str(move buf: std.bytes.Bytes) -> str {
+    buf.into_str_lossy()
+}
+
+/// Serializes `HmcWorkspace` and `TargetModel` state, energy, acceptance telemetry, footprint, and FNV-1a checksum to canonical JSON.
+pub fn hmc_snapshot_json(ws: HmcWorkspace, model: TargetModel) -> str {
+    let sh = hmc_state_hash(ws)
+    let fp = hmc_footprint_bytes(ws)
+    let accept_rate = if ws.steps_total > 0u64 {
+        ws.accepted_total.to_f64() / ws.steps_total.to_f64()
+    } else {
+        0.0f64
+    }
+
+    let body = std.bytes.Bytes.with_capacity(512u64)
+    body.push_str("{\"model\":\"")
+    body.push_str(TargetModel.as_str(model))
+    body.push_str("\",\"dim\":")
+    body.push_u64(ws.dim)
+    body.push_str(",\"max_tree_depth\":")
+    body.push_u64(ws.max_tree_depth)
+    body.push_str(",\"step_size\":")
+    push_fixed6_f64(mut body, ws.step_size)
+    body.push_str(",\"steps_total\":")
+    body.push_u64(ws.steps_total)
+    body.push_str(",\"accepted_total\":")
+    body.push_u64(ws.accepted_total)
+    body.push_str(",\"accept_rate\":")
+    push_fixed6_f64(mut body, accept_rate)
+    body.push_str(",\"divergences_total\":")
+    body.push_u64(ws.divergences_total)
+    body.push_str(",\"uturn_stops_total\":")
+    body.push_u64(ws.uturn_stops_total)
+    body.push_str(",\"grad_evals_total\":")
+    body.push_u64(ws.grad_evals_total)
+    body.push_str(",\"last_log_prob\":")
+    push_fixed6_f64(mut body, ws.last_log_prob)
+    body.push_str(",\"last_hamiltonian\":")
+    push_fixed6_f64(mut body, ws.last_hamiltonian)
+    body.push_str(",\"last_delta_h\":")
+    push_fixed6_f64(mut body, ws.last_delta_h)
+    body.push_str(",\"q\":")
+    push_f64_array(mut body, ws.q, ws.dim)
+    body.push_str(",\"p\":")
+    push_f64_array(mut body, ws.p, ws.dim)
+    body.push_str(",\"footprint_bytes\":")
+    body.push_u64(fp)
+    body.push_str(",\"state_hash\":")
+    body.push_u64(sh)
+
+    let payload = bytes_into_str(move body)
+    let sum = fnv1a_64_str(payload)
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 36u64)
+    out.push_str(payload)
+    out.push_str(",\"fnv1a64\":")
+    out.push_u64(sum)
+    out.push_str("}")
+    bytes_into_str(move out)
+}

@@ -1,0 +1,1941 @@
+// SPDX-License-Identifier: MIT
+namespace bm_changepoint
+
+/// Maximum supported input length for batch PELT, Holt-Winters, STL-lite, and conformal routines.
+pub const MAX_SERIES_LEN: u64 = 1000000u64
+/// Maximum supported BOCPD run-length window size.
+pub const MAX_BOCPD_RUN_LEN: u64 = 65536u64
+/// Maximum supported seasonal period for Holt-Winters and STL-lite.
+pub const MAX_SEASONAL_PERIOD: u64 = 4096u64
+/// Additive variance floor used by NormalMeanVar PELT cost to guarantee strict superadditivity.
+pub const PELT_VAR_FLOOR: f64 = 1.0e-12f64
+
+priv const HALF_LN_2PI: f64 = 0.9189385332046727f64
+priv const LN_2PI: f64 = 1.8378770664093453f64
+priv const NEG_INF_SENTINEL: f64 = -1.0e300f64
+priv const POS_INF_SENTINEL: f64 = 1.0e300f64
+priv const PRUNE_EPS: f64 = 1.0e-11f64
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_LOWER_E: u8 = 101u8
+
+/// Fail-closed error variants returned across BOCPD, PELT, Holt-Winters, STL-lite, and conformal routines.
+@derive(Copy, Eq, Show)
+pub enum ChangepointError {
+    EmptyInput,
+    NonFinite,
+    InvalidConfig,
+    SeriesTooShort,
+    LengthMismatch,
+    CapacityExceeded,
+    WorkspaceTooSmall,
+    BufferTooSmall,
+}
+
+/// Returns a canonical lowercase snake_case label for `err`.
+@budget(max_heap_allocs: 0)
+pub fn ChangepointError.label(err: ChangepointError) -> str {
+    match err {
+        .EmptyInput => "empty_input",
+        .NonFinite => "non_finite",
+        .InvalidConfig => "invalid_config",
+        .SeriesTooShort => "series_too_short",
+        .LengthMismatch => "length_mismatch",
+        .CapacityExceeded => "capacity_exceeded",
+        .WorkspaceTooSmall => "workspace_too_small",
+        .BufferTooSmall => "buffer_too_small",
+    }
+}
+
+/// Segment likelihood cost model for exact PELT and Optimal Partitioning.
+@derive(Copy, Eq, Show)
+pub enum PeltCostModel {
+    NormalMean,
+    NormalMeanVar,
+}
+
+/// Returns a canonical lowercase label for `model`.
+@budget(max_heap_allocs: 0)
+pub fn PeltCostModel.label(model: PeltCostModel) -> str {
+    match model {
+        .NormalMean => "normal_mean",
+        .NormalMeanVar => "normal_mean_var",
+    }
+}
+
+/// Penalty schedule applied per changepoint in PELT and Optimal Partitioning.
+@derive(Copy)
+pub enum PeltPenalty {
+    Bic,
+    Mbic,
+    Fixed(f64),
+}
+
+/// Returns a canonical lowercase label for `penalty`.
+@budget(max_heap_allocs: 0)
+pub fn PeltPenalty.label(penalty: PeltPenalty) -> str {
+    match penalty {
+        .Bic => "bic",
+        .Mbic => "mbic",
+        .Fixed(_) => "fixed",
+    }
+}
+
+// ============================================================================
+// Pure Zero-Alloc Math & Validation Helpers
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn ln_gamma_pos(x: f64) -> f64 {
+    if x < 0.5f64 {
+        let s = std.f64.sin(std.f64.PI * x)
+        return std.f64.ln(std.f64.PI) - std.f64.ln(std.f64.abs(s)) - ln_gamma_pos(1.0f64 - x)
+    }
+    let z = x - 1.0f64
+    let a = 0.99999999999980993f64
+        + 676.5203681218851f64 / (z + 1.0f64)
+        - 1259.1392167224028f64 / (z + 2.0f64)
+        + 771.32342877765313f64 / (z + 3.0f64)
+        - 176.61502916214059f64 / (z + 4.0f64)
+        + 12.507343278686905f64 / (z + 5.0f64)
+        - 0.13857109526572012f64 / (z + 6.0f64)
+        + 9.9843695780195716e-6f64 / (z + 7.0f64)
+        + 1.5056327351493116e-7f64 / (z + 8.0f64)
+    let t = z + 7.5f64
+    HALF_LN_2PI + (z + 0.5f64) * std.f64.ln(t) - t + std.f64.ln(a)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn validate_slice_finite(data: [f64]) -> Result<u64, ChangepointError> {
+    let n = data.len()
+    if n == 0u64 {
+        return .Err(.EmptyInput)
+    }
+    if n > MAX_SERIES_LEN {
+        return .Err(.CapacityExceeded)
+    }
+    for i in 0u64..n {
+        if !std.f64.is_finite(data[i]) {
+            return .Err(.NonFinite)
+        }
+    }
+    .Ok(n)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sort_f64_heapsort(mut arr: buf<f64>, n: u64) {
+    if n <= 1u64 {
+        return
+    }
+    let start = n / 2u64
+    let s = start
+    while s > 0u64 {
+        s -= 1u64
+        sift_down_f64(mut arr, s, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = arr[0u64]
+        arr[0u64] = arr[end]
+        arr[end] = tmp
+        sift_down_f64(mut arr, 0u64, end)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sift_down_f64(mut arr: buf<f64>, root_in: u64, end: u64) {
+    let root = root_in
+    while root * 2u64 + 1u64 < end {
+        let child = root * 2u64 + 1u64
+        let swap_idx = root
+        if arr[swap_idx] < arr[child] {
+            swap_idx = child
+        }
+        if child + 1u64 < end && arr[swap_idx] < arr[child + 1u64] {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp = arr[root]
+        arr[root] = arr[swap_idx]
+        arr[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+// ============================================================================
+// 1. Adams-MacKay Bayesian Online Changepoint Detection (BOCPD)
+// ============================================================================
+
+/// Configuration for the Normal-Inverse-Gamma Adams-MacKay BOCPD detector.
+@derive(Copy)
+pub struct BocpdConfig {
+    pub hazard_lambda: f64,
+    pub mu0: f64,
+    pub kappa0: f64,
+    pub alpha0: f64,
+    pub beta0: f64,
+    pub max_run_len: u64,
+    pub cp_window_k: u64,
+}
+
+/// Returns a balanced default BOCPD configuration (lambda=100, NIG(0, 0.1, 1, 1), window=256, k=4).
+@budget(max_heap_allocs: 0)
+pub fn BocpdConfig.default_config() -> BocpdConfig {
+    BocpdConfig {
+        hazard_lambda: 100.0f64,
+        mu0: 0.0f64,
+        kappa0: 0.1f64,
+        alpha0: 1.0f64,
+        beta0: 1.0f64,
+        max_run_len: 256u64,
+        cp_window_k: 4u64,
+    }
+}
+
+/// Constructs a custom BOCPD configuration with explicit NIG prior and bounded run-length window.
+@budget(max_heap_allocs: 0)
+pub fn BocpdConfig.create(
+    hazard_lambda: f64,
+    mu0: f64,
+    kappa0: f64,
+    alpha0: f64,
+    beta0: f64,
+    max_run_len: u64,
+    cp_window_k: u64,
+) -> BocpdConfig {
+    BocpdConfig {
+        hazard_lambda: hazard_lambda,
+        mu0: mu0,
+        kappa0: kappa0,
+        alpha0: alpha0,
+        beta0: beta0,
+        max_run_len: max_run_len,
+        cp_window_k: cp_window_k,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn validate_bocpd_config(cfg: BocpdConfig) -> Result<u64, ChangepointError> {
+    if !std.f64.is_finite(cfg.hazard_lambda)
+        || !std.f64.is_finite(cfg.mu0)
+        || !std.f64.is_finite(cfg.kappa0)
+        || !std.f64.is_finite(cfg.alpha0)
+        || !std.f64.is_finite(cfg.beta0)
+    {
+        return .Err(.NonFinite)
+    }
+    if cfg.hazard_lambda <= 1.0f64
+        || cfg.kappa0 <= 0.0f64
+        || cfg.alpha0 <= 0.0f64
+        || cfg.beta0 <= 0.0f64
+        || cfg.max_run_len == 0u64
+        || cfg.max_run_len > MAX_BOCPD_RUN_LEN
+    {
+        return .Err(.InvalidConfig)
+    }
+    .Ok(cfg.max_run_len + 1u64)
+}
+
+/// Per-sample output returned by `BocpdDetector.update` and `BocpdDetector.step_into`.
+pub struct BocpdStepResult {
+    pub step: u64,
+    pub x: f64,
+    pub map_run_length: u64,
+    pub map_prob: f64,
+    pub cp_prob_exact: f64,
+    pub cp_prob_window: f64,
+    pub expected_run_length: f64,
+    pub log_evidence: f64,
+    pub posterior_sum: f64,
+}
+
+/// Streaming Adams-MacKay Bayesian Online Changepoint Detector with pre-allocated ping-pong NIG buffers.
+pub struct BocpdDetector {
+    pub cfg: BocpdConfig,
+    pub step: u64,
+    pub active_len: u64,
+    pub last_map_run_length: u64,
+    pub last_map_prob: f64,
+    pub last_cp_prob_exact: f64,
+    pub last_cp_prob_window: f64,
+    pub last_expected_run_length: f64,
+    pub last_log_evidence: f64,
+    priv probs: buf<f64>,
+    priv next_probs: buf<f64>,
+    priv log_pred: buf<f64>,
+    priv mu: buf<f64>,
+    priv next_mu: buf<f64>,
+    priv kappa: buf<f64>,
+    priv next_kappa: buf<f64>,
+    priv alpha: buf<f64>,
+    priv next_alpha: buf<f64>,
+    priv beta: buf<f64>,
+    priv next_beta: buf<f64>,
+}
+
+/// Evaluates the conjugate NIG predictive Student-t log-PDF at `x` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn bocpd_student_t_log_pdf(x: f64, mu: f64, kappa: f64, alpha: f64, beta: f64) -> f64 {
+    let nu = 2.0f64 * alpha
+    let scale_sq = (beta * (kappa + 1.0f64)) / (alpha * kappa)
+    let diff = x - mu
+    let nu_s2 = nu * scale_sq
+    let log_norm = ln_gamma_pos(0.5f64 * (nu + 1.0f64))
+        - ln_gamma_pos(0.5f64 * nu)
+        - 0.5f64 * std.f64.ln(std.f64.PI * nu_s2)
+    log_norm - 0.5f64 * (nu + 1.0f64) * std.f64.ln(1.0f64 + (diff * diff) / nu_s2)
+}
+
+/// Allocates a new `BocpdDetector` with bounded run-length capacity `cfg.max_run_len + 1`.
+pub fn BocpdDetector.create(cfg: BocpdConfig) -> Result<BocpdDetector, ChangepointError> {
+    let cap = validate_bocpd_config(cfg)?
+    let probs = std.buf.filled<f64>(cap, 0.0f64)
+    let next_probs = std.buf.filled<f64>(cap, 0.0f64)
+    let log_pred = std.buf.filled<f64>(cap, 0.0f64)
+    let mu = std.buf.filled<f64>(cap, cfg.mu0)
+    let next_mu = std.buf.filled<f64>(cap, cfg.mu0)
+    let kappa = std.buf.filled<f64>(cap, cfg.kappa0)
+    let next_kappa = std.buf.filled<f64>(cap, cfg.kappa0)
+    let alpha = std.buf.filled<f64>(cap, cfg.alpha0)
+    let next_alpha = std.buf.filled<f64>(cap, cfg.alpha0)
+    let beta = std.buf.filled<f64>(cap, cfg.beta0)
+    let next_beta = std.buf.filled<f64>(cap, cfg.beta0)
+    probs[0u64] = 1.0f64
+    .Ok(BocpdDetector {
+        cfg: cfg,
+        step: 0u64,
+        active_len: 1u64,
+        last_map_run_length: 0u64,
+        last_map_prob: 1.0f64,
+        last_cp_prob_exact: 1.0f64,
+        last_cp_prob_window: 1.0f64,
+        last_expected_run_length: 0.0f64,
+        last_log_evidence: 0.0f64,
+        probs: probs,
+        next_probs: next_probs,
+        log_pred: log_pred,
+        mu: mu,
+        next_mu: next_mu,
+        kappa: kappa,
+        next_kappa: next_kappa,
+        alpha: alpha,
+        next_alpha: next_alpha,
+        beta: beta,
+        next_beta: next_beta,
+    })
+}
+
+/// Resets `det` to its exact initial prior state (`P(r_0 = 0) = 1.0`) with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn BocpdDetector.reset(mut det: BocpdDetector) {
+    let cap = det.probs.len()
+    for i in 0u64..cap {
+        det.probs[i] = 0.0f64
+        det.next_probs[i] = 0.0f64
+        det.log_pred[i] = 0.0f64
+        det.mu[i] = det.cfg.mu0
+        det.next_mu[i] = det.cfg.mu0
+        det.kappa[i] = det.cfg.kappa0
+        det.next_kappa[i] = det.cfg.kappa0
+        det.alpha[i] = det.cfg.alpha0
+        det.next_alpha[i] = det.cfg.alpha0
+        det.beta[i] = det.cfg.beta0
+        det.next_beta[i] = det.cfg.beta0
+    }
+    det.probs[0u64] = 1.0f64
+    det.step = 0u64
+    det.active_len = 1u64
+    det.last_map_run_length = 0u64
+    det.last_map_prob = 1.0f64
+    det.last_cp_prob_exact = 1.0f64
+    det.last_cp_prob_window = 1.0f64
+    det.last_expected_run_length = 0.0f64
+    det.last_log_evidence = 0.0f64
+}
+
+/// Returns the number of active run-length bins currently populated in `det`.
+@budget(max_heap_allocs: 0)
+pub fn BocpdDetector.posterior_len(det: BocpdDetector) -> u64 {
+    det.active_len
+}
+
+/// Returns `P(r_t = r | x_{1:t})` for run length `r` (or `0.0` if `r >= active_len`).
+@budget(max_heap_allocs: 0)
+pub fn BocpdDetector.posterior_at(det: BocpdDetector, r: u64) -> f64 {
+    if r >= det.active_len {
+        return 0.0f64
+    }
+    det.probs[r]
+}
+
+/// Returns the sum of all active run-length posterior probabilities (invariant: `1.0`).
+@budget(max_heap_allocs: 0)
+pub fn BocpdDetector.posterior_sum(det: BocpdDetector) -> f64 {
+    let s = 0.0f64
+    for r in 0u64..det.active_len {
+        s += det.probs[r]
+    }
+    s
+}
+
+/// Returns the changepoint probability `P(r_t <= k | x_{1:t})` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn BocpdDetector.cp_prob_within(det: BocpdDetector, k: u64) -> f64 {
+    let limit = if k + 1u64 < det.active_len { k + 1u64 } else { det.active_len }
+    let acc = 0.0f64
+    for r in 0u64..limit {
+        acc += det.probs[r]
+    }
+    acc
+}
+
+/// Returns the current MAP run length `argmax_r P(r_t = r | x_{1:t})`.
+@budget(max_heap_allocs: 0)
+pub fn BocpdDetector.map_run_length(det: BocpdDetector) -> u64 {
+    det.last_map_run_length
+}
+
+/// Returns the expected run length `E[r_t | x_{1:t}]`.
+@budget(max_heap_allocs: 0)
+pub fn BocpdDetector.expected_run_length(det: BocpdDetector) -> f64 {
+    det.last_expected_run_length
+}
+
+/// Returns the exact memory footprint of `det` in bytes.
+@budget(max_heap_allocs: 0)
+pub fn BocpdDetector.footprint_bytes(det: BocpdDetector) -> u64 {
+    let cap = det.probs.len()
+    120u64 + cap * 11u64 * 8u64
+}
+
+/// Ingests one observation `x`, writes the updated posterior into `out_posterior` if non-empty,
+/// and returns step metrics with strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn BocpdDetector.step_into(
+    mut det: BocpdDetector,
+    x: f64,
+    mut out_posterior: buf<f64>,
+) -> Result<BocpdStepResult, ChangepointError> {
+    if !std.f64.is_finite(x) {
+        return .Err(.NonFinite)
+    }
+    let cur_len = det.active_len
+    let max_rl = det.cfg.max_run_len
+    let cap = max_rl + 1u64
+    let hazard = 1.0f64 / det.cfg.hazard_lambda
+    let stay = 1.0f64 - hazard
+
+    let max_lp = NEG_INF_SENTINEL
+    for r in 0u64..cur_len {
+        let lp = bocpd_student_t_log_pdf(x, det.mu[r], det.kappa[r], det.alpha[r], det.beta[r])
+        det.log_pred[r] = lp
+        if det.probs[r] > 0.0f64 && lp > max_lp {
+            max_lp = lp
+        }
+    }
+    if max_lp <= NEG_INF_SENTINEL * 0.5f64 {
+        max_lp = det.log_pred[0u64]
+    }
+
+    let new_len = if cur_len < cap { cur_len + 1u64 } else { cap }
+    for r in 0u64..new_len {
+        det.next_probs[r] = 0.0f64
+    }
+
+    let cp_mass = 0.0f64
+    let prev_tail_growth = 0.0f64
+    let tail_self_growth = 0.0f64
+    let total_unscaled = 0.0f64
+
+    for r in 0u64..cur_len {
+        let p_prev = det.probs[r]
+        if p_prev <= 0.0f64 {
+            continue
+        }
+        let scaled_like = std.f64.exp(det.log_pred[r] - max_lp)
+        let joint = p_prev * scaled_like
+        total_unscaled += joint
+        cp_mass += joint * hazard
+        let growth = joint * stay
+        if r < max_rl {
+            det.next_probs[r + 1u64] += growth
+            if r + 1u64 == max_rl {
+                prev_tail_growth = growth
+            }
+        } else {
+            det.next_probs[max_rl] += growth
+            tail_self_growth = growth
+        }
+    }
+    det.next_probs[0u64] = cp_mass
+
+    let sum_next = 0.0f64
+    for r in 0u64..new_len {
+        sum_next += det.next_probs[r]
+    }
+
+    let log_evidence = if total_unscaled > 0.0f64 {
+        max_lp + std.f64.ln(total_unscaled)
+    } else {
+        max_lp
+    }
+
+    if sum_next > 0.0f64 && std.f64.is_finite(sum_next) {
+        let inv = 1.0f64 / sum_next
+        for r in 0u64..new_len {
+            det.next_probs[r] *= inv
+        }
+    } else {
+        for r in 0u64..new_len {
+            det.next_probs[r] = 0.0f64
+        }
+        det.next_probs[0u64] = 1.0f64
+    }
+
+    // Update NIG sufficient statistics into ping-pong buffers.
+    det.next_mu[0u64] = det.cfg.mu0
+    det.next_kappa[0u64] = det.cfg.kappa0
+    det.next_alpha[0u64] = det.cfg.alpha0
+    det.next_beta[0u64] = det.cfg.beta0
+
+    let upper_shift = if cur_len < cap { cur_len } else { max_rl }
+    for r in 0u64..upper_shift {
+        let k_old = det.kappa[r]
+        let m_old = det.mu[r]
+        let a_old = det.alpha[r]
+        let b_old = det.beta[r]
+        let k_new = k_old + 1.0f64
+        let diff = x - m_old
+        let dst = r + 1u64
+        det.next_kappa[dst] = k_new
+        det.next_mu[dst] = (k_old * m_old + x) / k_new
+        det.next_alpha[dst] = a_old + 0.5f64
+        det.next_beta[dst] = b_old + (k_old * diff * diff) / (2.0f64 * k_new)
+    }
+
+    // Tail bin preserves dominant sufficient statistics when run length exceeds max_run_len.
+    if cur_len == cap && tail_self_growth >= prev_tail_growth {
+        let k_old = det.kappa[max_rl]
+        let m_old = det.mu[max_rl]
+        let a_old = det.alpha[max_rl]
+        let b_old = det.beta[max_rl]
+        let k_new = k_old + 1.0f64
+        let diff = x - m_old
+        det.next_kappa[max_rl] = k_new
+        det.next_mu[max_rl] = (k_old * m_old + x) / k_new
+        det.next_alpha[max_rl] = a_old + 0.5f64
+        det.next_beta[max_rl] = b_old + (k_old * diff * diff) / (2.0f64 * k_new)
+    }
+
+    // Commit ping-pong buffers back into active arrays (zero allocation).
+    let map_r = 0u64
+    let map_p = -1.0f64
+    let exp_r = 0.0f64
+    let p_sum = 0.0f64
+    for r in 0u64..new_len {
+        let p = det.next_probs[r]
+        det.probs[r] = p
+        det.mu[r] = det.next_mu[r]
+        det.kappa[r] = det.next_kappa[r]
+        det.alpha[r] = det.next_alpha[r]
+        det.beta[r] = det.next_beta[r]
+        p_sum += p
+        exp_r += r.to_f64() * p
+        if p > map_p {
+            map_p = p
+            map_r = r
+        }
+    }
+
+    if out_posterior.len() > 0u64 {
+        if out_posterior.len() < new_len {
+            return .Err(.BufferTooSmall)
+        }
+        for r in 0u64..new_len {
+            out_posterior[r] = det.probs[r]
+        }
+    }
+
+    det.step += 1u64
+    det.active_len = new_len
+    let cp_exact = det.probs[0u64]
+    let cp_win = det.cp_prob_within(det.cfg.cp_window_k)
+    det.last_map_run_length = map_r
+    det.last_map_prob = map_p
+    det.last_cp_prob_exact = cp_exact
+    det.last_cp_prob_window = cp_win
+    det.last_expected_run_length = exp_r
+    det.last_log_evidence = log_evidence
+
+    .Ok(BocpdStepResult {
+        step: det.step,
+        x: x,
+        map_run_length: map_r,
+        map_prob: map_p,
+        cp_prob_exact: cp_exact,
+        cp_prob_window: cp_win,
+        expected_run_length: exp_r,
+        log_evidence: log_evidence,
+        posterior_sum: p_sum,
+    })
+}
+
+/// Streams one observation `x` into `det` with zero heap allocations and returns step metrics.
+@budget(max_heap_allocs: 0)
+pub fn BocpdDetector.update(mut det: BocpdDetector, x: f64) -> Result<BocpdStepResult, ChangepointError> {
+    let empty = std.buf.new<f64>()
+    det.step_into(x, mut empty)
+}
+
+// ============================================================================
+// 2. Exact PELT (Pruned Exact Linear Time) & Brute-Force Optimal Partitioning
+// ============================================================================
+
+/// Configuration for PELT and Optimal Partitioning offline changepoint segmentation.
+@derive(Copy)
+pub struct PeltConfig {
+    pub cost_model: PeltCostModel,
+    pub penalty: PeltPenalty,
+    pub min_segment_len: u64,
+    pub known_variance: f64,
+}
+
+/// Returns default PELT configuration for Normal mean-shift detection with BIC penalty.
+@budget(max_heap_allocs: 0)
+pub fn PeltConfig.default_mean(known_variance: f64) -> PeltConfig {
+    PeltConfig {
+        cost_model: .NormalMean,
+        penalty: .Bic,
+        min_segment_len: 2u64,
+        known_variance: known_variance,
+    }
+}
+
+/// Returns default PELT configuration for Normal mean+variance detection with BIC penalty.
+@budget(max_heap_allocs: 0)
+pub fn PeltConfig.default_mean_var() -> PeltConfig {
+    PeltConfig {
+        cost_model: .NormalMeanVar,
+        penalty: .Bic,
+        min_segment_len: 2u64,
+        known_variance: 1.0f64,
+    }
+}
+
+/// Constructs a custom PELT configuration.
+@budget(max_heap_allocs: 0)
+pub fn PeltConfig.create(
+    cost_model: PeltCostModel,
+    penalty: PeltPenalty,
+    min_segment_len: u64,
+    known_variance: f64,
+) -> PeltConfig {
+    PeltConfig {
+        cost_model: cost_model,
+        penalty: penalty,
+        min_segment_len: min_segment_len,
+        known_variance: known_variance,
+    }
+}
+
+/// Output of `pelt_detect` and `optimal_partitioning_exact`.
+pub struct PeltResult {
+    pub changepoints: buf<u64>,
+    pub segment_count: u64,
+    pub total_cost: f64,
+    pub penalty_used: f64,
+    pub candidates_evaluated: u64,
+    pub brute_force_evaluations: u64,
+    pub pruning_ratio: f64,
+}
+
+/// Zero-allocation summary returned by `pelt_detect_into`.
+@derive(Copy)
+pub struct PeltIntoSummary {
+    pub cp_count: u64,
+    pub segment_count: u64,
+    pub total_cost: f64,
+    pub penalty_used: f64,
+    pub candidates_evaluated: u64,
+    pub brute_force_evaluations: u64,
+    pub pruning_ratio: f64,
+}
+
+/// Pre-allocated reusable workspace enabling strictly zero-allocation `pelt_detect_into` runs.
+pub struct PeltWorkspace {
+    pub max_len: u64,
+    pub ops_executed: u64,
+    pub last_n: u64,
+    pub last_cp_count: u64,
+    pub last_total_cost: f64,
+    pub last_pruning_ratio: f64,
+    priv s1: buf<f64>,
+    priv s2: buf<f64>,
+    priv dp_cost: buf<f64>,
+    priv prev_cp: buf<u64>,
+    priv cand_list: buf<u64>,
+    priv next_cand_list: buf<u64>,
+    priv expire_at: buf<u64>,
+    priv rev_cps: buf<u64>,
+}
+
+/// Allocates a reusable `PeltWorkspace` supporting series up to length `max_len`.
+pub fn PeltWorkspace.create(max_len: u64) -> Result<PeltWorkspace, ChangepointError> {
+    if max_len == 0u64 || max_len > MAX_SERIES_LEN {
+        return .Err(.InvalidConfig)
+    }
+    let cap = max_len + 1u64
+    .Ok(PeltWorkspace {
+        max_len: max_len,
+        ops_executed: 0u64,
+        last_n: 0u64,
+        last_cp_count: 0u64,
+        last_total_cost: 0.0f64,
+        last_pruning_ratio: 0.0f64,
+        s1: std.buf.filled<f64>(cap, 0.0f64),
+        s2: std.buf.filled<f64>(cap, 0.0f64),
+        dp_cost: std.buf.filled<f64>(cap, 0.0f64),
+        prev_cp: std.buf.filled<u64>(cap, 0u64),
+        cand_list: std.buf.filled<u64>(cap, 0u64),
+        next_cand_list: std.buf.filled<u64>(cap, 0u64),
+        expire_at: std.buf.filled<u64>(cap, 0u64),
+        rev_cps: std.buf.filled<u64>(cap, 0u64),
+    })
+}
+
+/// Clears `ws` telemetry and scratch buffers with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn PeltWorkspace.reset(mut ws: PeltWorkspace) {
+    let cap = ws.s1.len()
+    for i in 0u64..cap {
+        ws.s1[i] = 0.0f64
+        ws.s2[i] = 0.0f64
+        ws.dp_cost[i] = 0.0f64
+        ws.prev_cp[i] = 0u64
+        ws.cand_list[i] = 0u64
+        ws.next_cand_list[i] = 0u64
+        ws.expire_at[i] = 0u64
+        ws.rev_cps[i] = 0u64
+    }
+    ws.ops_executed = 0u64
+    ws.last_n = 0u64
+    ws.last_cp_count = 0u64
+    ws.last_total_cost = 0.0f64
+    ws.last_pruning_ratio = 0.0f64
+}
+
+/// Returns the exact memory footprint of `ws` in bytes.
+@budget(max_heap_allocs: 0)
+pub fn PeltWorkspace.footprint_bytes(ws: PeltWorkspace) -> u64 {
+    let cap = ws.s1.len()
+    96u64 + cap * 8u64 * 8u64
+}
+
+/// Resolves the numeric changepoint penalty `beta` for series length `n`, `model`, and `penalty`.
+@budget(max_heap_allocs: 0)
+pub fn pelt_resolve_penalty(n: u64, model: PeltCostModel, penalty: PeltPenalty) -> Result<f64, ChangepointError> {
+    if n == 0u64 {
+        return .Err(.EmptyInput)
+    }
+    let ln_n = std.f64.ln(if n > 1u64 { n.to_f64() } else { 2.0f64 })
+    match penalty {
+        .Bic => match model {
+            .NormalMean => .Ok(2.0f64 * ln_n),
+            .NormalMeanVar => .Ok(3.0f64 * ln_n),
+        },
+        .Mbic => match model {
+            .NormalMean => .Ok(3.0f64 * ln_n),
+            .NormalMeanVar => .Ok(4.0f64 * ln_n),
+        },
+        .Fixed(v) => {
+            if !std.f64.is_finite(v) {
+                return .Err(.NonFinite)
+            }
+            if v <= 0.0f64 {
+                return .Err(.InvalidConfig)
+            }
+            .Ok(v)
+        },
+    }
+}
+
+/// Evaluates the exact O(1) segment cost `C(start, end)` from centered prefix sums `s1` and `s2`.
+@budget(max_heap_allocs: 0)
+pub fn pelt_segment_cost(
+    s1: [f64],
+    s2: [f64],
+    start: u64,
+    end: u64,
+    model: PeltCostModel,
+    known_var: f64,
+) -> f64 {
+    let len = end - start
+    let lf = len.to_f64()
+    let sum1 = s1[end] - s1[start]
+    let sum2 = s2[end] - s2[start]
+    let raw_sse = sum2 - (sum1 * sum1) / lf
+    let sse = if raw_sse > 0.0f64 { raw_sse } else { 0.0f64 }
+    match model {
+        .NormalMean => sse / known_var,
+        .NormalMeanVar => {
+            let var_est = sse / lf + PELT_VAR_FLOOR
+            lf * (LN_2PI + std.f64.ln(var_est) + 1.0f64)
+        },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn validate_pelt_inputs(data: [f64], cfg: PeltConfig) -> Result<f64, ChangepointError> {
+    let n = validate_slice_finite(data)?
+    if cfg.min_segment_len == 0u64 || cfg.min_segment_len > n {
+        return .Err(.InvalidConfig)
+    }
+    if !std.f64.is_finite(cfg.known_variance) || cfg.known_variance <= 0.0f64 {
+        return .Err(.InvalidConfig)
+    }
+    pelt_resolve_penalty(n, cfg.cost_model, cfg.penalty)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn build_centered_prefix_sums(data: [f64], mut s1: buf<f64>, mut s2: buf<f64>) {
+    let n = data.len()
+    let mean = 0.0f64
+    for i in 0u64..n {
+        mean += data[i]
+    }
+    mean /= n.to_f64()
+    s1[0u64] = 0.0f64
+    s2[0u64] = 0.0f64
+    for i in 0u64..n {
+        let d = data[i] - mean
+        s1[i + 1u64] = s1[i] + d
+        s2[i + 1u64] = s2[i] + d * d
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn count_brute_force_evals(n: u64, m: u64) -> u64 {
+    let total = 0u64
+    for t in m..(n + 1u64) {
+        total += 1u64
+        if t >= 2u64 * m {
+            total += t - 2u64 * m + 1u64
+        }
+    }
+    total
+}
+
+/// Runs exact PELT into pre-allocated `ws` and `out_cps` with strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn pelt_detect_into(
+    mut ws: PeltWorkspace,
+    data: [f64],
+    cfg: PeltConfig,
+    mut out_cps: buf<u64>,
+) -> Result<PeltIntoSummary, ChangepointError> {
+    let beta = validate_pelt_inputs(data, cfg)?
+    let n = data.len()
+    if n > ws.max_len {
+        return .Err(.WorkspaceTooSmall)
+    }
+    let m = cfg.min_segment_len
+    let never = n + m + 2u64
+
+    build_centered_prefix_sums(data, mut ws.s1, mut ws.s2)
+    let s1_view = std.buf.view_of(ws.s1)
+    let s2_view = std.buf.view_of(ws.s2)
+
+    ws.dp_cost[0u64] = -beta
+    ws.prev_cp[0u64] = 0u64
+    ws.expire_at[0u64] = never
+    for t in 1u64..(n + 1u64) {
+        ws.dp_cost[t] = POS_INF_SENTINEL
+        ws.prev_cp[t] = 0u64
+        ws.expire_at[t] = never
+    }
+
+    let cand_len = 0u64
+    let evals = 0u64
+
+    for t in m..(n + 1u64) {
+        let s_new = t - m
+        if s_new == 0u64 || s_new >= m {
+            ws.cand_list[cand_len] = s_new
+            ws.expire_at[s_new] = never
+            cand_len += 1u64
+        }
+
+        let best_cost = POS_INF_SENTINEL
+        let best_prev = 0u64
+        for idx in 0u64..cand_len {
+            let s = ws.cand_list[idx]
+            let seg_c = pelt_segment_cost(s1_view, s2_view, s, t, cfg.cost_model, cfg.known_variance)
+            let total_c = ws.dp_cost[s] + seg_c + beta
+            evals += 1u64
+            if total_c < best_cost {
+                best_cost = total_c
+                best_prev = s
+            }
+        }
+        ws.dp_cost[t] = best_cost
+        ws.prev_cp[t] = best_prev
+
+        // Killick-Fearnhead-Eckley pruning (K = 0 for both NormalMean and NormalMeanVar):
+        // Mark s dominated for all T >= t + m once F(s) + C(s, t) > F(t) + PRUNE_EPS.
+        let next_len = 0u64
+        let next_t = t + 1u64
+        for idx in 0u64..cand_len {
+            let s = ws.cand_list[idx]
+            let seg_c = pelt_segment_cost(s1_view, s2_view, s, t, cfg.cost_model, cfg.known_variance)
+            if ws.dp_cost[s] + seg_c > best_cost + PRUNE_EPS {
+                let dom_t = t + m
+                if dom_t < ws.expire_at[s] {
+                    ws.expire_at[s] = dom_t
+                }
+            }
+            if next_t < ws.expire_at[s] {
+                ws.next_cand_list[next_len] = s
+                next_len += 1u64
+            }
+        }
+        for idx in 0u64..next_len {
+            ws.cand_list[idx] = ws.next_cand_list[idx]
+        }
+        cand_len = next_len
+    }
+
+    // Backtrack interior changepoints in reverse, then copy ascending into out_cps.
+    let rev_len = 0u64
+    let cur = n
+    while cur > 0u64 {
+        let p = ws.prev_cp[cur]
+        if p == 0u64 {
+            break
+        }
+        ws.rev_cps[rev_len] = p
+        rev_len += 1u64
+        cur = p
+    }
+
+    if rev_len > out_cps.len() {
+        return .Err(.BufferTooSmall)
+    }
+    for i in 0u64..rev_len {
+        out_cps[i] = ws.rev_cps[rev_len - 1u64 - i]
+    }
+
+    let bf_evals = count_brute_force_evals(n, m)
+    let ratio = if bf_evals > 0u64 {
+        let pruned = if bf_evals > evals { (bf_evals - evals).to_f64() } else { 0.0f64 }
+        pruned / bf_evals.to_f64()
+    } else {
+        0.0f64
+    }
+
+    let total_cost = ws.dp_cost[n]
+    ws.ops_executed += 1u64
+    ws.last_n = n
+    ws.last_cp_count = rev_len
+    ws.last_total_cost = total_cost
+    ws.last_pruning_ratio = ratio
+
+    .Ok(PeltIntoSummary {
+        cp_count: rev_len,
+        segment_count: rev_len + 1u64,
+        total_cost: total_cost,
+        penalty_used: beta,
+        candidates_evaluated: evals,
+        brute_force_evaluations: bf_evals,
+        pruning_ratio: ratio,
+    })
+}
+
+/// Runs exact PELT offline multiple-changepoint segmentation and returns the optimal partition.
+pub fn pelt_detect(data: [f64], cfg: PeltConfig) -> Result<PeltResult, ChangepointError> {
+    let n = validate_slice_finite(data)?
+    let ws = PeltWorkspace.create(n)?
+    let tmp_cps = std.buf.filled<u64>(n, 0u64)
+    let summary = pelt_detect_into(mut ws, data, cfg, mut tmp_cps)?
+    let cps = std.buf.filled<u64>(summary.cp_count, 0u64)
+    for i in 0u64..summary.cp_count {
+        cps[i] = tmp_cps[i]
+    }
+    .Ok(PeltResult {
+        changepoints: cps,
+        segment_count: summary.segment_count,
+        total_cost: summary.total_cost,
+        penalty_used: summary.penalty_used,
+        candidates_evaluated: summary.candidates_evaluated,
+        brute_force_evaluations: summary.brute_force_evaluations,
+        pruning_ratio: summary.pruning_ratio,
+    })
+}
+
+/// Brute-force O(n^2) Optimal Partitioning DP (no pruning) for bit-for-bit exactness verification of PELT.
+pub fn optimal_partitioning_exact(data: [f64], cfg: PeltConfig) -> Result<PeltResult, ChangepointError> {
+    let beta = validate_pelt_inputs(data, cfg)?
+    let n = data.len()
+    let m = cfg.min_segment_len
+    let cap = n + 1u64
+
+    let s1 = std.buf.filled<f64>(cap, 0.0f64)
+    let s2 = std.buf.filled<f64>(cap, 0.0f64)
+    build_centered_prefix_sums(data, mut s1, mut s2)
+    let s1_view = std.buf.view_of(s1)
+    let s2_view = std.buf.view_of(s2)
+
+    let dp = std.buf.filled<f64>(cap, POS_INF_SENTINEL)
+    let prev = std.buf.filled<u64>(cap, 0u64)
+    dp[0u64] = -beta
+
+    let evals = 0u64
+    for t in m..(n + 1u64) {
+        let best_cost = POS_INF_SENTINEL
+        let best_prev = 0u64
+        let c0 = pelt_segment_cost(s1_view, s2_view, 0u64, t, cfg.cost_model, cfg.known_variance)
+        best_cost = dp[0u64] + c0 + beta
+        best_prev = 0u64
+        evals += 1u64
+
+        if t >= 2u64 * m {
+            for s in m..(t - m + 1u64) {
+                let cs = pelt_segment_cost(s1_view, s2_view, s, t, cfg.cost_model, cfg.known_variance)
+                let cand = dp[s] + cs + beta
+                evals += 1u64
+                if cand < best_cost {
+                    best_cost = cand
+                    best_prev = s
+                }
+            }
+        }
+        dp[t] = best_cost
+        prev[t] = best_prev
+    }
+
+    let rev = std.buf.filled<u64>(n, 0u64)
+    let rev_len = 0u64
+    let cur = n
+    while cur > 0u64 {
+        let p = prev[cur]
+        if p == 0u64 {
+            break
+        }
+        rev[rev_len] = p
+        rev_len += 1u64
+        cur = p
+    }
+    let cps = std.buf.filled<u64>(rev_len, 0u64)
+    for i in 0u64..rev_len {
+        cps[i] = rev[rev_len - 1u64 - i]
+    }
+    .Ok(PeltResult {
+        changepoints: cps,
+        segment_count: rev_len + 1u64,
+        total_cost: dp[n],
+        penalty_used: beta,
+        candidates_evaluated: evals,
+        brute_force_evaluations: evals,
+        pruning_ratio: 0.0f64,
+    })
+}
+
+// ============================================================================
+// 3. Holt-Winters Additive Triple Exponential Smoothing
+// ============================================================================
+
+/// Configuration for additive Holt-Winters triple exponential smoothing and multi-step forecasting.
+@derive(Copy)
+pub struct HwConfig {
+    pub alpha: f64,
+    pub beta: f64,
+    pub gamma: f64,
+    pub period: u64,
+    pub horizon: u64,
+}
+
+/// Returns a balanced default Holt-Winters configuration (`alpha=0.3, beta=0.1, gamma=0.2`).
+@budget(max_heap_allocs: 0)
+pub fn HwConfig.default_config(period: u64, horizon: u64) -> HwConfig {
+    HwConfig {
+        alpha: 0.3f64,
+        beta: 0.1f64,
+        gamma: 0.2f64,
+        period: period,
+        horizon: horizon,
+    }
+}
+
+/// Constructs a custom Holt-Winters configuration.
+@budget(max_heap_allocs: 0)
+pub fn HwConfig.create(alpha: f64, beta: f64, gamma: f64, period: u64, horizon: u64) -> HwConfig {
+    HwConfig {
+        alpha: alpha,
+        beta: beta,
+        gamma: gamma,
+        period: period,
+        horizon: horizon,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn validate_hw_config(cfg: HwConfig) -> Result<u64, ChangepointError> {
+    if !std.f64.is_finite(cfg.alpha)
+        || !std.f64.is_finite(cfg.beta)
+        || !std.f64.is_finite(cfg.gamma)
+    {
+        return .Err(.NonFinite)
+    }
+    if cfg.alpha <= 0.0f64
+        || cfg.alpha > 1.0f64
+        || cfg.beta < 0.0f64
+        || cfg.beta > 1.0f64
+        || cfg.gamma < 0.0f64
+        || cfg.gamma > 1.0f64
+        || cfg.period < 2u64
+        || cfg.period > MAX_SEASONAL_PERIOD
+        || cfg.horizon > MAX_SERIES_LEN
+    {
+        return .Err(.InvalidConfig)
+    }
+    .Ok(cfg.period)
+}
+
+/// Pre-allocated streaming state for zero-allocation Holt-Winters updates (`hw_step`).
+pub struct HwState {
+    pub cfg: HwConfig,
+    pub step: u64,
+    pub level: f64,
+    pub trend: f64,
+    pub last_fitted: f64,
+    pub last_residual: f64,
+    pub seasonal: buf<f64>,
+}
+
+/// Per-step output of `hw_step` satisfying the exact identity `level + trend + seasonal + residual == y`.
+pub struct HwStepOutput {
+    pub step: u64,
+    pub y: f64,
+    pub level: f64,
+    pub trend: f64,
+    pub seasonal: f64,
+    pub fitted: f64,
+    pub residual: f64,
+    pub updated_level: f64,
+    pub updated_trend: f64,
+    pub updated_seasonal: f64,
+}
+
+/// Full batch Holt-Winters fit and multi-step forecast output.
+pub struct HwForecastResult {
+    pub level: buf<f64>,
+    pub trend: buf<f64>,
+    pub seasonal: buf<f64>,
+    pub fitted: buf<f64>,
+    pub residual: buf<f64>,
+    pub forecasts: buf<f64>,
+    pub mae: f64,
+    pub rmse: f64,
+    pub final_level: f64,
+    pub final_trend: f64,
+}
+
+/// Allocates a new `HwState` initialized to zero level, trend, and seasonal indices.
+pub fn HwState.create(cfg: HwConfig) -> Result<HwState, ChangepointError> {
+    let m = validate_hw_config(cfg)?
+    .Ok(HwState {
+        cfg: cfg,
+        step: 0u64,
+        level: 0.0f64,
+        trend: 0.0f64,
+        last_fitted: 0.0f64,
+        last_residual: 0.0f64,
+        seasonal: std.buf.filled<f64>(m, 0.0f64),
+    })
+}
+
+/// Resets `state` to zeros with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn HwState.reset(mut state: HwState) {
+    state.step = 0u64
+    state.level = 0.0f64
+    state.trend = 0.0f64
+    state.last_fitted = 0.0f64
+    state.last_residual = 0.0f64
+    for i in 0u64..state.seasonal.len() {
+        state.seasonal[i] = 0.0f64
+    }
+}
+
+/// Initializes `state` level, trend, and centered seasonal offsets from `data` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn HwState.init_from_series(mut state: HwState, data: [f64]) -> Result<u64, ChangepointError> {
+    let n = validate_slice_finite(data)?
+    let m = state.cfg.period
+    if n < m {
+        return .Err(.SeriesTooShort)
+    }
+    let mf = m.to_f64()
+    let sum1 = 0.0f64
+    for i in 0u64..m {
+        sum1 += data[i]
+    }
+    let mean1 = sum1 / mf
+
+    let init_trend = 0.0f64
+    if n >= 2u64 * m {
+        let sum2 = 0.0f64
+        for i in 0u64..m {
+            sum2 += data[m + i]
+        }
+        let mean2 = sum2 / mf
+        init_trend = (mean2 - mean1) / mf
+    }
+
+    // Center initial level at t = -1 so step 0 predicts mean1 + trend*(0 - (m-1)/2) + seasonal[0].
+    let half_span = 0.5f64 * (mf - 1.0f64)
+    let s_sum = 0.0f64
+    for i in 0u64..m {
+        let detrended = data[i] - (mean1 + init_trend * (i.to_f64() - half_span))
+        state.seasonal[i] = detrended
+        s_sum += detrended
+    }
+    let s_mean = s_sum / mf
+    for i in 0u64..m {
+        state.seasonal[i] -= s_mean
+    }
+
+    state.level = mean1 - init_trend * (half_span + 1.0f64)
+    state.trend = init_trend
+    state.step = 0u64
+    state.last_fitted = 0.0f64
+    state.last_residual = 0.0f64
+    .Ok(m)
+}
+
+/// Computes the `h`-step-ahead forecast (`h >= 1`) from `state` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn HwState.forecast_at(state: HwState, h: u64) -> Result<f64, ChangepointError> {
+    if h == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+    let m = state.cfg.period
+    let s_idx = (state.step + h - 1u64) % m
+    .Ok(state.level + h.to_f64() * state.trend + state.seasonal[s_idx])
+}
+
+/// Returns the exact memory footprint of `state` in bytes.
+@budget(max_heap_allocs: 0)
+pub fn HwState.footprint_bytes(state: HwState) -> u64 {
+    88u64 + state.seasonal.len() * 8u64
+}
+
+/// Advances additive Holt-Winters state by one observation `y` with strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn hw_step(mut state: HwState, y: f64) -> Result<HwStepOutput, ChangepointError> {
+    if !std.f64.is_finite(y) {
+        return .Err(.NonFinite)
+    }
+    let m = state.cfg.period
+    let s_idx = state.step % m
+    let prev_level = state.level
+    let prev_trend = state.trend
+    let prev_season = state.seasonal[s_idx]
+
+    let fitted = prev_level + prev_trend + prev_season
+    let residual = y - fitted
+
+    let a = state.cfg.alpha
+    let b = state.cfg.beta
+    let g = state.cfg.gamma
+    let new_level = a * (y - prev_season) + (1.0f64 - a) * (prev_level + prev_trend)
+    let new_trend = b * (new_level - prev_level) + (1.0f64 - b) * prev_trend
+    let new_season = g * (y - new_level) + (1.0f64 - g) * prev_season
+
+    state.level = new_level
+    state.trend = new_trend
+    state.seasonal[s_idx] = new_season
+    state.step += 1u64
+    state.last_fitted = fitted
+    state.last_residual = residual
+
+    .Ok(HwStepOutput {
+        step: state.step,
+        y: y,
+        level: prev_level,
+        trend: prev_trend,
+        seasonal: prev_season,
+        fitted: fitted,
+        residual: residual,
+        updated_level: new_level,
+        updated_trend: new_trend,
+        updated_seasonal: new_season,
+    })
+}
+
+/// Fits additive Holt-Winters to `data` and generates `cfg.horizon` multi-step forecasts.
+/// Guarantees exact additive identity `level[i] + trend[i] + seasonal[i] + residual[i] == data[i]`.
+pub fn hw_fit_forecast(data: [f64], cfg: HwConfig) -> Result<HwForecastResult, ChangepointError> {
+    let _ = validate_hw_config(cfg)?
+    let n = validate_slice_finite(data)?
+    let state = HwState.create(cfg)?
+    let _ = state.init_from_series(data)?
+
+    let level = std.buf.filled<f64>(n, 0.0f64)
+    let trend = std.buf.filled<f64>(n, 0.0f64)
+    let seasonal = std.buf.filled<f64>(n, 0.0f64)
+    let fitted = std.buf.filled<f64>(n, 0.0f64)
+    let residual = std.buf.filled<f64>(n, 0.0f64)
+
+    let abs_err_sum = 0.0f64
+    let sq_err_sum = 0.0f64
+    for i in 0u64..n {
+        let out = hw_step(mut state, data[i])?
+        level[i] = out.level
+        trend[i] = out.trend
+        seasonal[i] = out.seasonal
+        fitted[i] = out.fitted
+        residual[i] = out.residual
+        abs_err_sum += std.f64.abs(out.residual)
+        sq_err_sum += out.residual * out.residual
+    }
+
+    let forecasts = std.buf.filled<f64>(cfg.horizon, 0.0f64)
+    for h in 0u64..cfg.horizon {
+        forecasts[h] = state.forecast_at(h + 1u64)?
+    }
+
+    let nf = n.to_f64()
+    .Ok(HwForecastResult {
+        level: level,
+        trend: trend,
+        seasonal: seasonal,
+        fitted: fitted,
+        residual: residual,
+        forecasts: forecasts,
+        mae: abs_err_sum / nf,
+        rmse: std.f64.sqrt(sq_err_sum / nf),
+        final_level: state.level,
+        final_trend: state.trend,
+    })
+}
+
+// ============================================================================
+// 4. Additive Seasonal-Trend Decomposition (STL-Lite)
+// ============================================================================
+
+/// Configuration for iterative additive STL-lite decomposition.
+@derive(Copy, Eq)
+pub struct StlLiteConfig {
+    pub period: u64,
+    pub inner_iters: u64,
+    pub trend_window: u64,
+}
+
+/// Returns default STL-lite configuration (`inner_iters=4`, auto odd `trend_window`).
+@budget(max_heap_allocs: 0)
+pub fn StlLiteConfig.default_config(period: u64) -> StlLiteConfig {
+    StlLiteConfig {
+        period: period,
+        inner_iters: 4u64,
+        trend_window: 0u64,
+    }
+}
+
+/// Constructs a custom STL-lite configuration.
+@budget(max_heap_allocs: 0)
+pub fn StlLiteConfig.create(period: u64, inner_iters: u64, trend_window: u64) -> StlLiteConfig {
+    StlLiteConfig {
+        period: period,
+        inner_iters: inner_iters,
+        trend_window: trend_window,
+    }
+}
+
+/// Output of `decompose_stl_lite` satisfying exact additive identities:
+/// `trend[i] + seasonal[i] + residual[i] == y[i]` and `mean_level + trend_centered[i] + seasonal[i] + residual[i] == y[i]`.
+pub struct StlLiteResult {
+    pub period: u64,
+    pub mean_level: f64,
+    pub trend: buf<f64>,
+    pub trend_centered: buf<f64>,
+    pub seasonal: buf<f64>,
+    pub residual: buf<f64>,
+    pub seasonal_cycle: buf<f64>,
+    pub residual_rmse: f64,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn loess_linear_tricube(src: [f64], window: u64, mut dst: buf<f64>) {
+    let n = src.len()
+    let half = window / 2u64
+    let w_clamped = if window > n { n } else { window }
+    for i in 0u64..n {
+        let lo = if i >= half { i - half } else { 0u64 }
+        let hi = lo + w_clamped
+        if hi > n {
+            hi = n
+            lo = hi - w_clamped
+        }
+        let max_d_lo = if i > lo { (i - lo).to_f64() } else { 0.0f64 }
+        let max_d_hi = if hi > i + 1u64 { (hi - 1u64 - i).to_f64() } else { 0.0f64 }
+        let h = (if max_d_lo > max_d_hi { max_d_lo } else { max_d_hi }) + 1.0f64
+
+        let sw = 0.0f64
+        let swx = 0.0f64
+        let swxx = 0.0f64
+        let swy = 0.0f64
+        let swxy = 0.0f64
+        let xi = i.to_f64()
+        for j in lo..hi {
+            let dx = j.to_f64() - xi
+            let u = std.f64.abs(dx) / h
+            let t = 1.0f64 - u * u * u
+            let w = if t > 0.0f64 { t * t * t } else { 0.0f64 }
+            let yj = src[j]
+            sw += w
+            swx += w * dx
+            swxx += w * dx * dx
+            swy += w * yj
+            swxy += w * dx * yj
+        }
+        let det = sw * swxx - swx * swx
+        if std.f64.abs(det) > 1.0e-15f64 {
+            dst[i] = (swxx * swy - swx * swxy) / det
+        } else if sw > 0.0f64 {
+            dst[i] = swy / sw
+        } else {
+            dst[i] = src[i]
+        }
+    }
+}
+
+/// Decomposes `data` into additive trend, centered seasonal, and residual components via iterative STL-lite.
+pub fn decompose_stl_lite(data: [f64], cfg: StlLiteConfig) -> Result<StlLiteResult, ChangepointError> {
+    let n = validate_slice_finite(data)?
+    if cfg.period < 2u64 || cfg.period > MAX_SEASONAL_PERIOD || cfg.inner_iters == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+    if n < 2u64 * cfg.period {
+        return .Err(.SeriesTooShort)
+    }
+    let m = cfg.period
+    let auto_win = if m % 2u64 == 0u64 { m + 3u64 } else { m + 2u64 }
+    let win = if cfg.trend_window == 0u64 { auto_win } else { cfg.trend_window }
+    if win < 3u64 {
+        return .Err(.InvalidConfig)
+    }
+    if win % 2u64 == 0u64 {
+        win += 1u64
+    }
+    if win > n {
+        win = if n % 2u64 == 0u64 { n - 1u64 } else { n }
+    }
+
+    let trend = std.buf.filled<f64>(n, 0.0f64)
+    let seasonal = std.buf.filled<f64>(n, 0.0f64)
+    let deseas = std.buf.filled<f64>(n, 0.0f64)
+    let cycle = std.buf.filled<f64>(m, 0.0f64)
+
+    for _iter in 0u64..cfg.inner_iters {
+        for i in 0u64..n {
+            deseas[i] = data[i] - seasonal[i]
+        }
+        loess_linear_tricube(std.buf.view_of(deseas), win, mut trend)
+
+        let cycle_mean = 0.0f64
+        for p in 0u64..m {
+            let sum = 0.0f64
+            let cnt = 0u64
+            let idx = p
+            while idx < n {
+                sum += data[idx] - trend[idx]
+                cnt += 1u64
+                idx += m
+            }
+            let avg = if cnt > 0u64 { sum / cnt.to_f64() } else { 0.0f64 }
+            cycle[p] = avg
+            cycle_mean += avg
+        }
+        cycle_mean /= m.to_f64()
+        for p in 0u64..m {
+            cycle[p] -= cycle_mean
+        }
+        for i in 0u64..n {
+            seasonal[i] = cycle[i % m]
+        }
+    }
+
+    // Final trend pass on converged deseasonalized series for clean separation.
+    for i in 0u64..n {
+        deseas[i] = data[i] - seasonal[i]
+    }
+    loess_linear_tricube(std.buf.view_of(deseas), win, mut trend)
+
+    let mean_level = 0.0f64
+    for i in 0u64..n {
+        mean_level += trend[i]
+    }
+    mean_level /= n.to_f64()
+
+    let trend_centered = std.buf.filled<f64>(n, 0.0f64)
+    let residual = std.buf.filled<f64>(n, 0.0f64)
+    let sq_sum = 0.0f64
+    for i in 0u64..n {
+        trend_centered[i] = trend[i] - mean_level
+        let r = data[i] - trend[i] - seasonal[i]
+        residual[i] = r
+        sq_sum += r * r
+    }
+
+    .Ok(StlLiteResult {
+        period: m,
+        mean_level: mean_level,
+        trend: trend,
+        trend_centered: trend_centered,
+        seasonal: seasonal,
+        residual: residual,
+        seasonal_cycle: cycle,
+        residual_rmse: std.f64.sqrt(sq_sum / n.to_f64()),
+    })
+}
+
+// ============================================================================
+// 5. Split Conformal Prediction Intervals
+// ============================================================================
+
+/// Finite-sample distribution-free split conformal prediction interval.
+@derive(Copy)
+pub struct ConformalInterval {
+    pub point: f64,
+    pub lower: f64,
+    pub upper: f64,
+    pub radius: f64,
+    pub alpha: f64,
+    pub nominal_coverage: f64,
+    pub cal_count: u64,
+    pub quantile_rank: u64,
+}
+
+/// Empirical coverage evaluation of split conformal prediction intervals on a held-out test split.
+pub struct ConformalEvalMetrics {
+    pub alpha: f64,
+    pub nominal_coverage: f64,
+    pub radius: f64,
+    pub cal_count: u64,
+    pub quantile_rank: u64,
+    pub test_count: u64,
+    pub covered_count: u64,
+    pub empirical_coverage: f64,
+    pub mean_interval_width: f64,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn conformal_rank_for(m: u64, alpha: f64) -> u64 {
+    let raw = std.f64.ceil((1.0f64 - alpha) * (m + 1u64).to_f64()).to_u64()
+    if raw < 1u64 {
+        1u64
+    } else if raw > m {
+        m
+    } else {
+        raw
+    }
+}
+
+/// Computes the exact finite-sample split conformal half-width `q = R_{(ceil((1-alpha)*(m+1)))}`.
+pub fn conformal_quantile_radius(cal_y: [f64], cal_pred: [f64], alpha: f64) -> Result<f64, ChangepointError> {
+    let m = validate_slice_finite(cal_y)?
+    if cal_pred.len() != m {
+        return .Err(.LengthMismatch)
+    }
+    let _ = validate_slice_finite(cal_pred)?
+    if !std.f64.is_finite(alpha) {
+        return .Err(.NonFinite)
+    }
+    if alpha <= 0.0f64 || alpha >= 1.0f64 {
+        return .Err(.InvalidConfig)
+    }
+    let scores = std.buf.filled<f64>(m, 0.0f64)
+    for i in 0u64..m {
+        scores[i] = std.f64.abs(cal_y[i] - cal_pred[i])
+    }
+    sort_f64_heapsort(mut scores, m)
+    let k = conformal_rank_for(m, alpha)
+    .Ok(scores[k - 1u64])
+}
+
+/// Constructs a `ConformalInterval` from a pre-calibrated `radius` with strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn conformal_interval_from_radius(
+    point: f64,
+    radius: f64,
+    alpha: f64,
+    cal_count: u64,
+    quantile_rank: u64,
+) -> Result<ConformalInterval, ChangepointError> {
+    if !std.f64.is_finite(point) || !std.f64.is_finite(radius) || !std.f64.is_finite(alpha) {
+        return .Err(.NonFinite)
+    }
+    if radius < 0.0f64 || alpha <= 0.0f64 || alpha >= 1.0f64 || cal_count == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+    .Ok(ConformalInterval {
+        point: point,
+        lower: point - radius,
+        upper: point + radius,
+        radius: radius,
+        alpha: alpha,
+        nominal_coverage: 1.0f64 - alpha,
+        cal_count: cal_count,
+        quantile_rank: quantile_rank,
+    })
+}
+
+/// Calibrates on `(cal_y, cal_pred)` at miscoverage level `alpha` and returns the split conformal interval around `forecast_point`.
+pub fn conformal_interval(
+    cal_y: [f64],
+    cal_pred: [f64],
+    forecast_point: f64,
+    alpha: f64,
+) -> Result<ConformalInterval, ChangepointError> {
+    if !std.f64.is_finite(forecast_point) {
+        return .Err(.NonFinite)
+    }
+    let radius = conformal_quantile_radius(cal_y, cal_pred, alpha)?
+    let m = cal_y.len()
+    let k = conformal_rank_for(m, alpha)
+    conformal_interval_from_radius(forecast_point, radius, alpha, m, k)
+}
+
+/// Produces split conformal prediction intervals for every point in `forecast_points`.
+pub fn conformal_intervals_batch(
+    cal_y: [f64],
+    cal_pred: [f64],
+    forecast_points: [f64],
+    alpha: f64,
+) -> Result<buf<ConformalInterval>, ChangepointError> {
+    let n_pts = validate_slice_finite(forecast_points)?
+    let radius = conformal_quantile_radius(cal_y, cal_pred, alpha)?
+    let m = cal_y.len()
+    let k = conformal_rank_for(m, alpha)
+    let placeholder = ConformalInterval {
+        point: 0.0f64,
+        lower: 0.0f64,
+        upper: 0.0f64,
+        radius: 0.0f64,
+        alpha: alpha,
+        nominal_coverage: 1.0f64 - alpha,
+        cal_count: m,
+        quantile_rank: k,
+    }
+    let out = std.buf.filled<ConformalInterval>(n_pts, placeholder)
+    for i in 0u64..n_pts {
+        out[i] = conformal_interval_from_radius(forecast_points[i], radius, alpha, m, k)?
+    }
+    .Ok(out)
+}
+
+/// Evaluates empirical coverage of split conformal prediction intervals on held-out `(test_y, test_pred)`.
+pub fn conformal_evaluate(
+    cal_y: [f64],
+    cal_pred: [f64],
+    test_y: [f64],
+    test_pred: [f64],
+    alpha: f64,
+) -> Result<ConformalEvalMetrics, ChangepointError> {
+    let n_test = validate_slice_finite(test_y)?
+    if test_pred.len() != n_test {
+        return .Err(.LengthMismatch)
+    }
+    let _ = validate_slice_finite(test_pred)?
+    let radius = conformal_quantile_radius(cal_y, cal_pred, alpha)?
+    let m = cal_y.len()
+    let k = conformal_rank_for(m, alpha)
+
+    let covered = 0u64
+    for i in 0u64..n_test {
+        let lo = test_pred[i] - radius
+        let hi = test_pred[i] + radius
+        if test_y[i] >= lo && test_y[i] <= hi {
+            covered += 1u64
+        }
+    }
+
+    .Ok(ConformalEvalMetrics {
+        alpha: alpha,
+        nominal_coverage: 1.0f64 - alpha,
+        radius: radius,
+        cal_count: m,
+        quantile_rank: k,
+        test_count: n_test,
+        covered_count: covered,
+        empirical_coverage: covered.to_f64() / n_test.to_f64(),
+        mean_interval_width: 2.0f64 * radius,
+    })
+}
+
+// ============================================================================
+// 6. Deterministic FNV-1a State Hash, Footprint & Studio/WASM JSON Snapshot
+// ============================================================================
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u8(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * FNV64_PRIME
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u64(h: u64, x: u64) -> u64 {
+    let acc = fnv_mix_u8(h, (x & 0xFFu64).to_u8())
+    acc = fnv_mix_u8(acc, ((x >> 8u64) & 0xFFu64).to_u8())
+    acc = fnv_mix_u8(acc, ((x >> 16u64) & 0xFFu64).to_u8())
+    acc = fnv_mix_u8(acc, ((x >> 24u64) & 0xFFu64).to_u8())
+    acc = fnv_mix_u8(acc, ((x >> 32u64) & 0xFFu64).to_u8())
+    acc = fnv_mix_u8(acc, ((x >> 40u64) & 0xFFu64).to_u8())
+    acc = fnv_mix_u8(acc, ((x >> 48u64) & 0xFFu64).to_u8())
+    fnv_mix_u8(acc, ((x >> 56u64) & 0xFFu64).to_u8())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_f64(h: u64, v: f64) -> u64 {
+    let canon = if v == 0.0f64 { 0.0f64 } else { v }
+    fnv_mix_u64(h, canon.to_bits())
+}
+
+/// Computes the deterministic 64-bit FNV-1a hash of `s` with zero heap allocations.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn fnv1a_64_str(s: str) -> u64 {
+    let h = FNV64_OFFSET
+    for i in 0u64..s.len() {
+        h ^= s.byte(i).to_u64()
+        h *= FNV64_PRIME
+    }
+    h
+}
+
+/// Computes a deterministic 64-bit FNV-1a state hash of `det` with zero heap allocations.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn bocpd_state_hash(det: BocpdDetector) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_f64(h, det.cfg.hazard_lambda)
+    h = fnv_mix_f64(h, det.cfg.mu0)
+    h = fnv_mix_f64(h, det.cfg.kappa0)
+    h = fnv_mix_f64(h, det.cfg.alpha0)
+    h = fnv_mix_f64(h, det.cfg.beta0)
+    h = fnv_mix_u64(h, det.cfg.max_run_len)
+    h = fnv_mix_u64(h, det.cfg.cp_window_k)
+    h = fnv_mix_u64(h, det.step)
+    h = fnv_mix_u64(h, det.active_len)
+    h = fnv_mix_u64(h, det.last_map_run_length)
+    h = fnv_mix_f64(h, det.last_map_prob)
+    h = fnv_mix_f64(h, det.last_cp_prob_exact)
+    h = fnv_mix_f64(h, det.last_cp_prob_window)
+    h = fnv_mix_f64(h, det.last_expected_run_length)
+    h = fnv_mix_f64(h, det.last_log_evidence)
+    for r in 0u64..det.active_len {
+        h = fnv_mix_f64(h, det.probs[r])
+        h = fnv_mix_f64(h, det.mu[r])
+        h = fnv_mix_f64(h, det.kappa[r])
+        h = fnv_mix_f64(h, det.alpha[r])
+        h = fnv_mix_f64(h, det.beta[r])
+    }
+    h
+}
+
+/// Computes a deterministic 64-bit FNV-1a state hash of `ws` with zero heap allocations.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn pelt_ws_state_hash(ws: PeltWorkspace) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, ws.max_len)
+    h = fnv_mix_u64(h, ws.ops_executed)
+    h = fnv_mix_u64(h, ws.last_n)
+    h = fnv_mix_u64(h, ws.last_cp_count)
+    h = fnv_mix_f64(h, ws.last_total_cost)
+    h = fnv_mix_f64(h, ws.last_pruning_ratio)
+    for i in 0u64..ws.last_cp_count {
+        h = fnv_mix_u64(h, ws.rev_cps[i])
+    }
+    h
+}
+
+/// Computes a deterministic 64-bit FNV-1a state hash of `state` with zero heap allocations.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn hw_digest(state: HwState) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_f64(h, state.cfg.alpha)
+    h = fnv_mix_f64(h, state.cfg.beta)
+    h = fnv_mix_f64(h, state.cfg.gamma)
+    h = fnv_mix_u64(h, state.cfg.period)
+    h = fnv_mix_u64(h, state.cfg.horizon)
+    h = fnv_mix_u64(h, state.step)
+    h = fnv_mix_f64(h, state.level)
+    h = fnv_mix_f64(h, state.trend)
+    h = fnv_mix_f64(h, state.last_fitted)
+    h = fnv_mix_f64(h, state.last_residual)
+    for i in 0u64..state.seasonal.len() {
+        h = fnv_mix_f64(h, state.seasonal[i])
+    }
+    h
+}
+
+/// Computes the combined deterministic 64-bit FNV-1a state hash across BOCPD, PELT, and Holt-Winters engines (`0` heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn cp_state_hash(det: BocpdDetector, ws: PeltWorkspace, hw: HwState) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, bocpd_state_hash(det))
+    h = fnv_mix_u64(h, pelt_ws_state_hash(ws))
+    fnv_mix_u64(h, hw_digest(hw))
+}
+
+/// Computes the combined exact memory footprint in bytes across BOCPD, PELT, and Holt-Winters engines (`0` heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn cp_footprint_bytes(det: BocpdDetector, ws: PeltWorkspace, hw: HwState) -> u64 {
+    det.footprint_bytes() + ws.footprint_bytes() + hw.footprint_bytes()
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(B_MINUS)
+        out.push_u64((-v).to_u64())
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, digits: u64) {
+    out.push_byte(B_DOT)
+    let scale = 1u64
+    for _i in 1u64..digits {
+        scale *= 10u64
+    }
+    let rem = frac
+    for _i in 0u64..digits {
+        let d = (rem / scale) % 10u64
+        out.push_byte((B_ZERO.to_u64() + d).to_u8())
+        rem %= scale
+        if scale > 1u64 {
+            scale /= 10u64
+        }
+    }
+}
+
+priv fn push_f64_fmt(mut out: std.bytes.Bytes, v: f64) {
+    if !std.f64.is_finite(v) {
+        out.push_str("null")
+        return
+    }
+    if v == 0.0f64 {
+        out.push_str("0.000000")
+        return
+    }
+    let ax = v
+    if ax < 0.0f64 {
+        out.push_byte(B_MINUS)
+        ax = -ax
+    }
+    if ax >= 1.0e9f64 || ax < 1.0e-4f64 {
+        let mant = ax
+        let exp = 0i64
+        while mant >= 10.0f64 && exp < 325i64 {
+            mant /= 10.0f64
+            exp += 1i64
+        }
+        while mant < 1.0f64 && exp > -325i64 {
+            mant *= 10.0f64
+            exp -= 1i64
+        }
+        let scaled = std.f64.round(mant * 1.0e6f64).to_u64()
+        let whole = scaled / 1000000u64
+        let frac = scaled % 1000000u64
+        if whole >= 10u64 {
+            whole = 1u64
+            frac = 0u64
+            exp += 1i64
+        }
+        out.push_u64(whole)
+        push_fixed_digits(mut out, frac, 6u64)
+        out.push_byte(B_LOWER_E)
+        push_i64_dec(mut out, exp)
+        return
+    }
+    let scaled = std.f64.round(ax * 1.0e6f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    push_fixed_digits(mut out, frac, 6u64)
+}
+
+priv fn bytes_to_str_safe(move out: std.bytes.Bytes) -> str {
+    out.into_str_lossy()
+}
+
+/// Serializes BOCPD, PELT, and Holt-Winters telemetry, footprint, and deterministic `state_hash`
+/// into canonical JSON with trailing `fnv1a64` for Studio/WASM visualization.
+pub fn cp_snapshot_json(det: BocpdDetector, ws: PeltWorkspace, hw: HwState) -> str {
+    let sh = cp_state_hash(det, ws, hw)
+    let fp = cp_footprint_bytes(det, ws, hw)
+    let body = std.bytes.Bytes.with_capacity(512u64)
+    body.push_str("{\"engine\":\"bm_changepoint\",\"version\":\"0.1.0\",\"bocpd\":{\"step\":")
+    body.push_u64(det.step)
+    body.push_str(",\"max_run_len\":")
+    body.push_u64(det.cfg.max_run_len)
+    body.push_str(",\"active_len\":")
+    body.push_u64(det.active_len)
+    body.push_str(",\"map_run_length\":")
+    body.push_u64(det.last_map_run_length)
+    body.push_str(",\"map_prob\":")
+    push_f64_fmt(mut body, det.last_map_prob)
+    body.push_str(",\"cp_prob_exact\":")
+    push_f64_fmt(mut body, det.last_cp_prob_exact)
+    body.push_str(",\"cp_prob_window\":")
+    push_f64_fmt(mut body, det.last_cp_prob_window)
+    body.push_str(",\"expected_run_length\":")
+    push_f64_fmt(mut body, det.last_expected_run_length)
+    body.push_str("},\"pelt\":{\"max_len\":")
+    body.push_u64(ws.max_len)
+    body.push_str(",\"ops_executed\":")
+    body.push_u64(ws.ops_executed)
+    body.push_str(",\"last_n\":")
+    body.push_u64(ws.last_n)
+    body.push_str(",\"last_cp_count\":")
+    body.push_u64(ws.last_cp_count)
+    body.push_str(",\"last_total_cost\":")
+    push_f64_fmt(mut body, ws.last_total_cost)
+    body.push_str(",\"last_pruning_ratio\":")
+    push_f64_fmt(mut body, ws.last_pruning_ratio)
+    body.push_str("},\"hw\":{\"period\":")
+    body.push_u64(hw.cfg.period)
+    body.push_str(",\"step\":")
+    body.push_u64(hw.step)
+    body.push_str(",\"level\":")
+    push_f64_fmt(mut body, hw.level)
+    body.push_str(",\"trend\":")
+    push_f64_fmt(mut body, hw.trend)
+    body.push_str(",\"last_fitted\":")
+    push_f64_fmt(mut body, hw.last_fitted)
+    body.push_str(",\"last_residual\":")
+    push_f64_fmt(mut body, hw.last_residual)
+    body.push_str("},\"footprint_bytes\":")
+    body.push_u64(fp)
+    body.push_str(",\"state_hash\":")
+    body.push_u64(sh)
+    let payload = bytes_to_str_safe(move body)
+    let sum = fnv1a_64_str(payload)
+
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 36u64)
+    out.push_str(payload)
+    out.push_str(",\"fnv1a64\":")
+    out.push_u64(sum)
+    out.push_str("}")
+    bytes_to_str_safe(move out)
+}
