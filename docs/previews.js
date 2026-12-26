@@ -2104,6 +2104,54 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
     path(wr, ok, 1.5);
     path(wh, accent, 1.5);
     label("P=0.0196 · A=99.89%", 280, 156, muted, 8);
+  } else if (id === "channel_code") {
+    pane(6, 8, 126, 76, "QC-LDPC TANNER BP");
+    for (let i = 0; i < 6; i++) {
+      const vx = 18 + i * 20;
+      const cx = 28 + (i % 4) * 28;
+      path([[vx, 32], [cx, 60]], i % 2 === 0 ? accent : accent2, 1.0);
+      path([[vx, 32], [28 + ((i + 1) % 4) * 28, 60]], border, 0.8);
+      rect(vx - 3, 29, 6, 6, i === Math.floor(t * 2) % 6 ? accent : ok);
+    }
+    for (let j = 0; j < 4; j++) rect(24 + j * 28, 56, 8, 8, accent2);
+    label("LAYER 4 IT · Hx=0", 16, 77, muted, 8);
+    pane(6, 92, 126, 74, "POLAR CA-SCL L=8");
+    const pz = [];
+    for (let i = 0; i <= 16; i++) {
+      const u = i / 16;
+      const z = 1 / (1 + Math.exp(-(u - 0.5) * 14));
+      pz.push([16 + u * 104, 150 - z * 34]);
+    }
+    path(pz, ok, 1.7);
+    rect(68, 114, 1.5, 38, accent);
+    label("N=256 · CRC-11 PASS", 16, 158, muted, 8);
+    pane(140, 8, 126, 158, "TURBO EXIT · BCJR");
+    const c1 = [], c2 = [];
+    for (let i = 0; i <= 14; i++) {
+      const u = i / 14;
+      c1.push([154 + u * 98, 144 - Math.pow(u, 0.42) * 102]);
+      c2.push([154 + Math.pow(u, 0.42) * 98, 144 - u * 102]);
+    }
+    path(c1, accent2, 1.4);
+    path(c2, ok, 1.4);
+    const stair = [[154, 144], [154, 98], [194, 98], [194, 58], [238, 58], [238, 42], [252, 42]];
+    const stepN = Math.max(2, 2 + (Math.floor(t * 1.8) % (stair.length - 1)));
+    path(stair.slice(0, stepN), accent, 1.6);
+    label("LOG-MAP · I_E=1.000", 150, 156, muted, 8);
+    pane(274, 8, 120, 158, "FOUNTAIN GF(2) LT");
+    for (let r = 0; r < 7; r++) {
+      for (let c = 0; c < 8; c++) {
+        const bit = ((r * 5 + c * 3 + Math.floor(t)) % 5) === 0 || (r === c);
+        if (bit) rect(286 + c * 12, 32 + r * 12, 8, 8, r < 2 ? accent2 : (c >= 6 ? accent : ok));
+      }
+    }
+    const rip = [];
+    for (let i = 0; i <= 12; i++) {
+      const u = i / 12;
+      rip.push([286 + u * 96, 146 - 20 * Math.abs(Math.sin(u * 4.2 + t * 0.7)) * (1 - 0.5 * u)]);
+    }
+    path(rip, ok, 1.5);
+    label("42% DROP · +0% OH", 282, 156, muted, 8);
   } else {
     // Newly registered studios can describe their modules before a custom
     // diagram is drawn. Only Run here loads the executable.

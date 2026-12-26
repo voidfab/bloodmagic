@@ -1580,6 +1580,22 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 41 exports · 27.8 KB · 0.45 ms Metal",
     code: `// web_sim_reliability — zero-import DES + Jackson/MVA + GSPN/CTMC + Fault Tree
 set_stage(0); step(16.0);`
+  },
+  {
+    id: "channel_code",
+    cmdId: 83,
+    name: "Channel Code Studio",
+    tag: "LDPC-BP / POLAR-SCL / TURBO-EXIT / FOUNTAIN-LT",
+    primitive: "bm_ldpc_bp + bm_polar_code + bm_turbo_bcjr + bm_rateless_lt",
+    wasmSize: "31.5 KB",
+    wasmBytes: "32,221 B",
+    gpuMs: "0.53 ms",
+    wgslLines: "Zero-Alloc QC-LDPC Layered BP + 5G-NR Polar CA-SCL + LTE Turbo BCJR EXIT Chart + Raptor-Lite GF(2) Fountain",
+    href: "./web_channel_code/",
+    tagline: "Zero-alloc capacity-approaching channel coding & rateless fountain workbench — QC-LDPC Tanner bipartite graph with Flooding Sum-Product / NMS / Row-Serial Layered BP, Arikan N=256 Bhattacharyya channel polarization & CRC-11 CA-SCL list decoding, 3GPP LTE 8-state RSC Turbo BCJR Log-MAP with live EXIT Chart tunnel staircase, and Raptor-Lite Robust Soliton peeling + GF(2) inactivation recovering 40% burst erasures at <5% overhead.",
+    guarantees: "caps: [] · 0 WASM imports · 43 exports · 31.5 KB · 0.53 ms Metal",
+    code: `// web_channel_code — zero-import LDPC BP + Polar CA-SCL + Turbo BCJR + Fountain LT
+set_stage(0); step(16.0);`
   }
 ];
 // Keep a selection of interactive instruments near the front.
