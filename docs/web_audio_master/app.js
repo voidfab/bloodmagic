@@ -26,7 +26,7 @@ const ctx = stage && stage.getContext ? stage.getContext("2d") : null;
 const PAL = SURFACE_PALETTES.anodizedObsidian;
 
 const MODES = ["audio_lufs", "audio_denoise", "audio_reverb", "audio_codec_pcm"];
-const STAGE_GLOWS = ["rgba(77,226,255,0.44)", "rgba(68,229,160,0.44)", "rgba(255,94,26,0.48)", "rgba(255,190,85,0.44)"];
+const STAGE_GLOWS = ["rgba(156, 203, 219,0.44)", "rgba(155, 216, 178,0.44)", "rgba(255, 113, 61,0.48)", "rgba(255,190,85,0.44)"];
 const LUFS_TARGETS = ["EBU R128 (-23)", "Streaming (-14)", "VoiceAssistant (-16)"];
 const LUFS_TARGET_SHORT = ["-23 R128", "-14 STRM", "-16 VOX"];
 const LUFS_SOURCES = ["Broadcast Voice", "Hot Pop +ISP", "Quiet Dialogue", "Dynamic Orchestral"];
@@ -164,6 +164,7 @@ function hexAlpha(hex, a) {
   return `rgba(${r},${g},${b},${a})`;
 }
 function roundRect(x, y, w, h, r) {
+  r = 0;
   const cr = Math.min(r, w * 0.5, h * 0.5);
   ctx.beginPath();
   ctx.moveTo(x + cr, y);
@@ -664,7 +665,7 @@ function drawHardwarePill(sw) {
   if (active) {
     ctx.fillStyle = color;
     ctx.shadowColor = color;
-    ctx.shadowBlur = 9;
+    ctx.shadowBlur = 0;
     ctx.fill();
     ctx.shadowBlur = 0;
   } else {
@@ -686,7 +687,7 @@ function drawScopeHeader(sc, badgeText, shortTitle, badgeColor, subText, rightBa
   // Top-left luminous mode indicator bar
   ctx.fillStyle = badgeColor;
   ctx.shadowColor = badgeColor;
-  ctx.shadowBlur = 8;
+  ctx.shadowBlur = 0;
   ctx.fillRect(sc.x + 14, sc.y + 13, 3, 13);
   ctx.shadowBlur = 0;
 
@@ -937,9 +938,9 @@ function renderStage0Scope(sc, dt) {
   const targetY = dbToY(l.targetLufs);
   const bandH = (3 / 48) * innerH;
   const bandGrad = ctx.createLinearGradient(0, targetY - bandH * 0.5, 0, targetY + bandH * 0.5);
-  bandGrad.addColorStop(0, "rgba(255,94,26,0.03)");
-  bandGrad.addColorStop(0.5, "rgba(255,94,26,0.18)");
-  bandGrad.addColorStop(1, "rgba(255,94,26,0.03)");
+  bandGrad.addColorStop(0, "rgba(255, 113, 61,0.03)");
+  bandGrad.addColorStop(0.5, "rgba(255, 113, 61,0.18)");
+  bandGrad.addColorStop(1, "rgba(255, 113, 61,0.03)");
   ctx.fillStyle = bandGrad;
   ctx.fillRect(traceX, targetY - bandH * 0.5, traceW, bandH);
 
@@ -977,8 +978,8 @@ function renderStage0Scope(sc, dt) {
     waveCenterY - clamp(s, -1.05, 1.05) * waveAmp,
   ]);
   drawPhosphorTrace(ctx, wavePts, {
-    color: l.normalized ? "#44e5a0" : "#ffbe55",
-    coreColor: "#d9ffef",
+    color: l.normalized ? "#9bd8b2" : "#f6cb73",
+    coreColor: "#f3f2eb",
     width: 1.1,
     bloom: 6,
   });
@@ -1003,7 +1004,7 @@ function renderStage0Scope(sc, dt) {
   ctx.arc(head[0], head[1], 4.2, 0, Math.PI * 2);
   ctx.fillStyle = "#ffffff";
   ctx.shadowColor = PAL.cyan;
-  ctx.shadowBlur = 16;
+  ctx.shadowBlur = 0;
   ctx.fill();
   ctx.restore();
 
@@ -1088,7 +1089,7 @@ function renderStage0Scope(sc, dt) {
       ctx.fillStyle = isLit ? segCol : "rgba(255,255,255,0.045)";
       if (isLit && s === litCount - 1) {
         ctx.shadowColor = segCol;
-        ctx.shadowBlur = 10;
+        ctx.shadowBlur = 0;
       } else {
         ctx.shadowBlur = 0;
       }
@@ -1235,7 +1236,7 @@ function renderStage1Scope(sc) {
     const col = rep ? PAL.emerald : PAL.fault;
     ctx.strokeStyle = col;
     ctx.shadowColor = col;
-    ctx.shadowBlur = 10;
+    ctx.shadowBlur = 0;
     ctx.lineWidth = 1.4;
     ctx.beginPath();
     ctx.arc(px, py, 6.5, 0, Math.PI * 2);
@@ -1265,7 +1266,7 @@ function renderStage1Scope(sc) {
   const deX0 = gx + (13 / 31) * gw;
   const deW = ((24 - 13) / 31) * gw;
   ctx.save();
-  ctx.fillStyle = "rgba(255,94,26,0.10)";
+  ctx.fillStyle = "rgba(255, 113, 61,0.10)";
   ctx.fillRect(deX0, specY, deW, specH);
   ctx.strokeStyle = hexAlpha(PAL.accent, 0.35);
   ctx.setLineDash([3, 3]);
@@ -1283,8 +1284,8 @@ function renderStage1Scope(sc) {
     specY + specH - clamp(p / maxPsd, 0, 1) * (specH - 12) - 4,
   ]);
   drawPhosphorTrace(ctx, psdPts, {
-    color: "#6b7ea8",
-    coreColor: "#a5b8de",
+    color: "#9da7aa",
+    coreColor: "#c5cbcb",
     width: 1.1,
     bloom: 5,
     fillBottomY: specY + specH,
@@ -1335,7 +1336,7 @@ function renderStage1Scope(sc) {
     ctx.fillText(khz === 12 ? "12 kHz" : `${khz}k`, Math.min(gx + gw - 34, fx), sc.y + sc.h - 10);
   }
   ctx.textAlign = "right";
-  ctx.fillStyle = "rgba(77,226,255,0.75)";
+  ctx.fillStyle = "rgba(156, 203, 219,0.75)";
   ctx.fillText("WIENER / MMSE SPECTRAL GAIN", gx + gw - 6, specY + 13);
   ctx.restore();
 
@@ -1443,7 +1444,7 @@ function renderStage2Scope(sc) {
   for (let i = 0; i < r.irEnergy.length; i++) {
     const px = edcX + (i / (r.irEnergy.length - 1)) * edcW;
     const h = clamp(r.irEnergy[i] / maxIr, 0, 1) * edcH * 0.62;
-    ctx.strokeStyle = "rgba(77,226,255,0.20)";
+    ctx.strokeStyle = "rgba(156, 203, 219,0.20)";
     ctx.lineWidth = 1.4;
     ctx.beginPath();
     ctx.moveTo(px, innerY + edcH);
@@ -1459,7 +1460,7 @@ function renderStage2Scope(sc) {
   ]);
   drawPhosphorTrace(ctx, edcPts, {
     color: PAL.accent,
-    coreColor: "#fff0db",
+    coreColor: "#f3f2eb",
     width: 2.4,
     bloom: 16,
     fillBottomY: innerY + edcH,
@@ -1470,13 +1471,13 @@ function renderStage2Scope(sc) {
   ctx.save();
   const trailW = 46;
   const trail = ctx.createLinearGradient(pingX - trailW, 0, pingX, 0);
-  trail.addColorStop(0, "rgba(68,229,160,0)");
-  trail.addColorStop(1, "rgba(68,229,160,0.22)");
+  trail.addColorStop(0, "rgba(155, 216, 178,0)");
+  trail.addColorStop(1, "rgba(155, 216, 178,0.22)");
   ctx.fillStyle = trail;
   ctx.fillRect(Math.max(edcX, pingX - trailW), innerY, Math.min(trailW, pingX - edcX), edcH);
   ctx.strokeStyle = hexAlpha(PAL.emerald, 0.85);
   ctx.shadowColor = PAL.emerald;
-  ctx.shadowBlur = 12;
+  ctx.shadowBlur = 0;
   ctx.lineWidth = 1.5;
   ctx.beginPath();
   ctx.moveTo(pingX, innerY);
@@ -1506,7 +1507,7 @@ function renderStage2Scope(sc) {
     ctx.arc(kx, ky, 4.5, 0, Math.PI * 2);
     ctx.fillStyle = kn.col;
     ctx.shadowColor = kn.col;
-    ctx.shadowBlur = 10;
+    ctx.shadowBlur = 0;
     ctx.fill();
     ctx.shadowBlur = 0;
     ctx.fillStyle = PAL.ink;
@@ -1584,7 +1585,7 @@ function renderStage2Scope(sc) {
 
       ctx.strokeStyle = PAL.cyan;
       ctx.shadowColor = PAL.cyan;
-      ctx.shadowBlur = 7;
+      ctx.shadowBlur = 0;
       ctx.lineWidth = 2.6;
       ctx.beginPath(); ctx.moveTo(px, ecy); ctx.lineTo(px, ecy - hL); ctx.stroke();
 
@@ -1656,7 +1657,7 @@ function renderStage2Scope(sc) {
       ctx.fillStyle = PAL.gold; ctx.fill();
     });
     ctx.beginPath(); ctx.arc(src[0], src[1], 4, 0, Math.PI * 2);
-    ctx.fillStyle = "#ffffff"; ctx.shadowColor = PAL.accent; ctx.shadowBlur = 12; ctx.fill();
+    ctx.fillStyle = "#ffffff"; ctx.shadowColor = PAL.accent; ctx.shadowBlur = 0; ctx.fill();
     ctx.restore();
   }
 
@@ -1753,10 +1754,10 @@ function renderStage3Scope(sc) {
     const diff = (v - c.pcmAdpcm[i]) / 32768;
     return [gx + (i / 127) * gw, topY + waveH - 12 - Math.abs(diff) * waveH * 2.2];
   });
-  drawPhosphorTrace(ctx, errPts, { color: "#ff5e1a", coreColor: "#ffd0b8", width: 1.0, bloom: 5 });
+  drawPhosphorTrace(ctx, errPts, { color: "#ff713d", coreColor: "#ffd0b8", width: 1.0, bloom: 5 });
 
   // Source PCM16 reference trace
-  drawPhosphorTrace(ctx, srcPts, { color: "#9eb1c9", coreColor: "#eef2f8", width: 1.1, bloom: 4 });
+  drawPhosphorTrace(ctx, srcPts, { color: "#c5cbcb", coreColor: "#f3f2eb", width: 1.1, bloom: 4 });
   // IMA-ADPCM 4:1 trace
   drawPhosphorTrace(ctx, adpcmPts, { color: PAL.gold, coreColor: "#fff4d6", width: 1.4, bloom: 8 });
   // Lossless Fixed-LPC + Golomb-Rice decoded trace (or fail-closed fault alert)
@@ -1792,13 +1793,13 @@ function renderStage3Scope(sc) {
 
   ctx.textAlign = "left";
   if (W < 540) {
-    ctx.fillStyle = "#eef2f8"; ctx.fillText("━ PCM", gx + 6, topY + 13);
+    ctx.fillStyle = "#f3f2eb"; ctx.fillText("━ PCM", gx + 6, topY + 13);
     ctx.fillStyle = PAL.gold; ctx.fillText("━ ADPCM", gx + 58, topY + 13);
     ctx.fillStyle = ok ? PAL.emerald : PAL.fault;
     ctx.fillText(ok ? "━ BFLC" : "✕ FAULT", gx + 122, topY + 13);
     ctx.fillStyle = PAL.accent; ctx.fillText("━ ERR", gx + 180, topY + 13);
   } else {
-    ctx.fillStyle = "#eef2f8"; ctx.fillText("━ PCM16 SRC", gx + 8, topY + 13);
+    ctx.fillStyle = "#f3f2eb"; ctx.fillText("━ PCM16 SRC", gx + 8, topY + 13);
     ctx.fillStyle = PAL.gold; ctx.fillText("━ IMA-ADPCM 4:1", gx + 96, topY + 13);
     ctx.fillStyle = ok ? PAL.emerald : PAL.fault;
     ctx.fillText(ok ? "━ BFLC LOSSLESS (0 ERR)" : "✕ BFLC REJECTED", gx + 216, topY + 13);
@@ -1837,7 +1838,7 @@ function renderStage3Scope(sc) {
   const leftW = compact ? gw : Math.round(gw * 0.52);
 
   const rows = [
-    { name: "PCM16 RAW", bytes: c.rawBytes, ratio: 1.0, note: "16b REF", col: "#7c8ba1" },
+    { name: "PCM16 RAW", bytes: c.rawBytes, ratio: 1.0, note: "16b REF", col: "#9da7aa" },
     { name: "G.711 μ-LAW", bytes: c.ulawBytes, ratio: c.ulawBytes / c.rawBytes, note: `${c.ulawSnrDb} dB`, col: PAL.cyan },
     { name: "G.711 A-LAW", bytes: c.alawBytes, ratio: c.alawBytes / c.rawBytes, note: `${c.alawSnrDb} dB`, col: PAL.cyan },
     { name: "IMA-ADPCM", bytes: c.adpcmBytes, ratio: c.adpcmBytes / c.rawBytes, note: `${c.adpcmSnrDb} dB`, col: PAL.gold },
@@ -1867,11 +1868,11 @@ function renderStage3Scope(sc) {
     const fw = Math.max(6, clamp(row.ratio, 0, 1) * barW);
     roundRect(bx, cy - 6, fw, 12, 4);
     ctx.fillStyle = hexAlpha(row.col, 0.78);
-    if (idx === 4) { ctx.shadowColor = row.col; ctx.shadowBlur = 10; }
+    if (idx === 4) { ctx.shadowColor = row.col; ctx.shadowBlur = 0; }
     ctx.fill();
     ctx.shadowBlur = 0;
 
-    ctx.fillStyle = "#080b10";
+    ctx.fillStyle = "#050607";
     ctx.font = '700 8.5px ui-monospace, "SF Mono", Menlo, monospace';
     if (fw > 48) ctx.fillText(`${row.bytes}B (${Math.round(row.ratio * 100)}%)`, bx + 6, cy + 0.5);
 

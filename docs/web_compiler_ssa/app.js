@@ -48,7 +48,7 @@ const VM_OPS = {
   9: "JZ", 11: "JLT", 12: "JMP", 13: "CALL", 14: "RET", 15: "TAILCALL", 16: "MKCLOS", 17: "CALLCLOS",
 };
 const DAG_NAMES = ["LD a", "LD b", "LD c", "MUL a,b", "ADD b,c", "LD d", "MUL c,d", "ADD 3,4", "SUB 7,6", "ST out"];
-const REG_COLS = ["#ff7840", "#44e5a0", "#4de2ff", "#ffbe55", "#c792ff", "#5ce1e6"];
+const REG_COLS = ["#ff713d", "#9bd8b2", "#9ccbdb", "#f6cb73", "#c5cbcb", "#9ccbdb"];
 
 const STAGE_HINTS = [
   "DRAG PAN · SCROLL ZOOM · HOVER BLOCK FOR DOM/DF FOCUS CONE · DBL-CLICK FIT · 1–4",
@@ -162,6 +162,7 @@ function hexAlpha(hex, a) {
 }
 
 function roundRect(x, y, w, h, r) {
+  r = 0;
   const cr = Math.min(r, w * 0.5, h * 0.5);
   ctx.beginPath();
   ctx.moveTo(x + cr, y);
@@ -503,7 +504,7 @@ function drawDraftingDotGrid(camState) {
   const major = visStep * 4;
   const mx = ((W * 0.5 + camState.x * z) % major + major) % major;
   const my = ((H * 0.5 + camState.y * z) % major + major) % major;
-  ctx.strokeStyle = "rgba(77, 226, 255, 0.04)";
+  ctx.strokeStyle = "rgba(156, 203, 219, 0.04)";
   ctx.lineWidth = 1;
   for (let x = mx; x < W; x += major) {
     ctx.beginPath();
@@ -536,8 +537,8 @@ function drawWorldHeader(x, y, w, eyebrow, title, rightBadge) {
     ctx.font = `600 10px ${FONT_MONO}`;
     const bw = ctx.measureText(rightBadge).width + 18;
     drawPill(x + w - bw, y + 4, rightBadge, {
-      bg: "rgba(77, 226, 255, 0.09)",
-      border: "rgba(77, 226, 255, 0.28)",
+      bg: "rgba(156, 203, 219, 0.09)",
+      border: "rgba(156, 203, 219, 0.28)",
       color: PAL.cyan,
       h: 20,
     });
@@ -566,7 +567,7 @@ function drawCurvedArrow(x1, y1, cx, cy, x2, y2, { color = PAL.muted, width = 1.
   ctx.lineCap = "round";
   if (glow > 0) {
     ctx.shadowColor = color;
-    ctx.shadowBlur = glow;
+    ctx.shadowBlur = 0;
   }
   if (dashed) ctx.setLineDash([5, 4]);
   ctx.beginPath();
@@ -582,7 +583,7 @@ function drawCurvedArrow(x1, y1, cx, cy, x2, y2, { color = PAL.muted, width = 1.
     const by = inv * inv * y1 + 2 * inv * t * cy + t * t * y2;
     ctx.setLineDash([]);
     ctx.shadowColor = color;
-    ctx.shadowBlur = 10;
+    ctx.shadowBlur = 0;
     ctx.fillStyle = "#ffffff";
     ctx.beginPath();
     ctx.arc(bx, by, 2.4, 0, Math.PI * 2);
@@ -592,7 +593,7 @@ function drawCurvedArrow(x1, y1, cx, cy, x2, y2, { color = PAL.muted, width = 1.
   // Crisp arrowhead
   const ang = Math.atan2(y2 - cy, x2 - cx);
   ctx.setLineDash([]);
-  ctx.shadowBlur = glow * 0.5;
+  ctx.shadowBlur = 0;
   ctx.fillStyle = color;
   ctx.beginPath();
   ctx.moveTo(x2, y2);
@@ -773,7 +774,7 @@ function renderCfgStage(dt, frame) {
         ctx.save();
         ctx.globalAlpha = edgeFocus;
         drawPill(cx - 22, cy - 9, "BACK-EDGE", {
-          bg: "rgba(255, 94, 26, 0.20)", border: "rgba(255, 94, 26, 0.55)", color: "#ff9b6a", h: 17, padX: 6,
+          bg: "rgba(255, 113, 61, 0.20)", border: "rgba(255, 113, 61, 0.55)", color: "#ff713d", h: 17, padX: 6,
           font: `600 8.5px ${FONT_MONO}`,
         });
         ctx.restore();
@@ -806,25 +807,25 @@ function renderCfgStage(dt, frame) {
     // 2.5D elevation shadow
     ctx.shadowColor = isHov ? "rgba(255, 190, 85, 0.32)"
       : isUpstreamDom ? "rgba(255, 190, 85, 0.22)"
-      : isDownstream ? "rgba(77, 226, 255, 0.24)"
+      : isDownstream ? "rgba(156, 203, 219, 0.24)"
       : "rgba(0, 0, 0, 0.55)";
-    ctx.shadowBlur = isHov ? 26 : (isUpstreamDom || isDownstream ? 18 : 16);
+    ctx.shadowBlur = 0;
     ctx.shadowOffsetY = isHov ? 8 : 5;
 
     roundRect(bx, by, bw, bh, 12);
     const cardGrad = ctx.createLinearGradient(bx, by, bx, by + bh);
     if (isHov) {
-      cardGrad.addColorStop(0, "#1d2230");
-      cardGrad.addColorStop(1, "#10141f");
+      cardGrad.addColorStop(0, "#303539");
+      cardGrad.addColorStop(1, "#1b1e21");
     } else if (hdr === 1) {
-      cardGrad.addColorStop(0, "#231713");
-      cardGrad.addColorStop(1, "#120d0c");
+      cardGrad.addColorStop(0, "#1b1e21");
+      cardGrad.addColorStop(1, "#0e1012");
     } else if (hdr === 2) {
-      cardGrad.addColorStop(0, "#231d11");
-      cardGrad.addColorStop(1, "#12100b");
+      cardGrad.addColorStop(0, "#1b1e21");
+      cardGrad.addColorStop(1, "#0e1012");
     } else {
-      cardGrad.addColorStop(0, "#151a26");
-      cardGrad.addColorStop(1, "#0b0e16");
+      cardGrad.addColorStop(0, "#1b1e21");
+      cardGrad.addColorStop(1, "#0e1012");
     }
     ctx.fillStyle = cardGrad;
     ctx.fill();
@@ -834,10 +835,10 @@ function renderCfgStage(dt, frame) {
     // Border & luminous top specular rim
     const borderCol = isHov ? PAL.gold
       : isUpstreamDom ? "rgba(255, 190, 85, 0.78)"
-      : isDownstream ? "rgba(77, 226, 255, 0.78)"
-      : hdr === 1 ? "rgba(255, 94, 26, 0.65)"
+      : isDownstream ? "rgba(156, 203, 219, 0.78)"
+      : hdr === 1 ? "rgba(255, 113, 61, 0.65)"
       : hdr === 2 ? "rgba(255, 190, 85, 0.60)"
-      : phi ? "rgba(68, 229, 160, 0.52)"
+      : phi ? "rgba(155, 216, 178, 0.52)"
       : "rgba(255, 255, 255, 0.14)";
     ctx.strokeStyle = borderCol;
     ctx.lineWidth = isHov || isUpstreamDom || isDownstream ? 1.8 : 1.1;
@@ -887,7 +888,7 @@ function renderCfgStage(dt, frame) {
     ctx.textAlign = "left";
     if (phi) {
       drawPill(bx + 10, by + 37, `φ(${maskVars(phi)})`, {
-        bg: "rgba(68, 229, 160, 0.14)", border: "rgba(68, 229, 160, 0.48)", color: PAL.emerald, h: 19, padX: 7, font: `600 9.5px ${FONT_MONO}`,
+        bg: "rgba(155, 216, 178, 0.14)", border: "rgba(155, 216, 178, 0.48)", color: PAL.emerald, h: 19, padX: 7, font: `600 9.5px ${FONT_MONO}`,
       });
     } else {
       ctx.fillStyle = PAL.muted;
@@ -971,7 +972,7 @@ function renderCfgStage(dt, frame) {
       roundRect(rx + 12, ry, sideW - 24, rowH - 7, 10);
       ctx.fillStyle = isHov ? "rgba(255, 190, 85, 0.12)" : (i % 2 === 0 ? "rgba(255,255,255,0.025)" : "rgba(255,255,255,0.012)");
       ctx.fill();
-      ctx.strokeStyle = isHov ? "rgba(255, 190, 85, 0.55)" : (phi ? "rgba(68, 229, 160, 0.24)" : "rgba(255,255,255,0.06)");
+      ctx.strokeStyle = isHov ? "rgba(255, 190, 85, 0.55)" : (phi ? "rgba(155, 216, 178, 0.24)" : "rgba(255,255,255,0.06)");
       ctx.lineWidth = 1;
       ctx.stroke();
 
@@ -1120,7 +1121,7 @@ function renderOptStage(dt, frame) {
   }
 
   // Left Glass Blueprint: SSA Instruction Stream with curved Def-Use Rails
-  drawGlassWell(ctx, gx, gy, leftW, gh, 16, PAL, hovOp >= 0 ? "rgba(77,226,255,0.34)" : null);
+  drawGlassWell(ctx, gx, gy, leftW, gh, 16, PAL, hovOp >= 0 ? "rgba(156, 203, 219,0.34)" : null);
 
   const railW = Math.min(118, leftW * 0.22);
   const loopGap = 14;
@@ -1147,9 +1148,9 @@ function renderOptStage(dt, frame) {
   const loopY1 = rowY(18) - 2;
   ctx.save();
   roundRect(codeX - 4, loopY0, codeW + 8, loopY1 - loopY0, 8);
-  ctx.fillStyle = "rgba(255, 94, 26, 0.048)";
+  ctx.fillStyle = "rgba(255, 113, 61, 0.048)";
   ctx.fill();
-  ctx.strokeStyle = "rgba(255, 94, 26, 0.24)";
+  ctx.strokeStyle = "rgba(255, 113, 61, 0.24)";
   ctx.setLineDash([4, 4]);
   ctx.stroke();
   ctx.setLineDash([]);
@@ -1195,7 +1196,7 @@ function renderOptStage(dt, frame) {
       ctx.globalAlpha = edgeAlpha;
       ctx.strokeStyle = edgeCol;
       ctx.lineWidth = width;
-      if (glow > 0) { ctx.shadowColor = edgeCol; ctx.shadowBlur = glow; }
+      if (glow > 0) { ctx.shadowColor = edgeCol; ctx.shadowBlur = 0; }
       ctx.beginPath();
       ctx.moveTo(codeX - 4, y1);
       ctx.bezierCurveTo(laneX, y1, laneX, y2, codeX - 4, y2);
@@ -1238,14 +1239,14 @@ function renderOptStage(dt, frame) {
     roundRect(sx, ry + 1, sw, rowH - 3, 6);
     ctx.fillStyle = isHov ? "rgba(255, 190, 85, 0.16)"
       : isUp ? "rgba(255, 190, 85, 0.09)"
-      : isDown ? "rgba(77, 226, 255, 0.09)"
-      : !alive ? "rgba(255, 70, 102, 0.05)"
+      : isDown ? "rgba(156, 203, 219, 0.09)"
+      : !alive ? "rgba(255, 129, 118, 0.05)"
       : origLoop && !curLoop ? "rgba(255, 190, 85, 0.06)"
       : "rgba(255, 255, 255, 0.022)";
     ctx.fill();
 
     if (isHov || isUp || isDown) {
-      ctx.strokeStyle = isHov || isUp ? "rgba(255, 190, 85, 0.65)" : "rgba(77, 226, 255, 0.65)";
+      ctx.strokeStyle = isHov || isUp ? "rgba(255, 190, 85, 0.65)" : "rgba(156, 203, 219, 0.65)";
       ctx.lineWidth = 1.2;
       ctx.stroke();
     }
@@ -1347,14 +1348,14 @@ function renderOptStage(dt, frame) {
       bg.addColorStop(1, item.col);
       ctx.fillStyle = bg;
       ctx.shadowColor = item.col;
-      ctx.shadowBlur = 12;
+      ctx.shadowBlur = 0;
       ctx.fill();
       ctx.shadowBlur = 0;
     }
     ctx.restore();
 
     // Bottom Well: 8/8 Bit-Exact Equivalence Oracle
-    drawGlassWell(ctx, rx, botY, rightW, botH, 16, PAL, u[G.OPT_EQUIV] ? "rgba(68,229,160,0.34)" : "rgba(255,70,102,0.55)");
+    drawGlassWell(ctx, rx, botY, rightW, botH, 16, PAL, u[G.OPT_EQUIV] ? "rgba(155, 216, 178,0.34)" : "rgba(255, 129, 118,0.55)");
     ctx.save();
     ctx.fillStyle = PAL.ink;
     ctx.font = `600 11px ${FONT_MONO}`;
@@ -1451,7 +1452,7 @@ function renderRegAllocStage(dt, frame) {
   // Register scrub region covering both pressure scope and swimlanes
   scrubRegions.ra = { x: timelineX, y: gy + 16, w: timelineW, h: gh - 24 };
 
-  drawGlassWell(ctx, gx, gy, mainW, scopeH, 16, PAL, "rgba(77, 226, 255, 0.28)");
+  drawGlassWell(ctx, gx, gy, mainW, scopeH, 16, PAL, "rgba(156, 203, 219, 0.28)");
   const plotY = gy + 28;
   const plotH = scopeH - 42;
   drawPrecisionGraticule(ctx, timelineX, plotY, timelineW, plotH, 8, 4);
@@ -1462,8 +1463,8 @@ function renderRegAllocStage(dt, frame) {
   // Crimson spill hazard zone above K
   ctx.save();
   const hazGrad = ctx.createLinearGradient(0, plotY, 0, kLineY);
-  hazGrad.addColorStop(0, "rgba(255, 70, 102, 0.20)");
-  hazGrad.addColorStop(1, "rgba(255, 70, 102, 0.03)");
+  hazGrad.addColorStop(0, "rgba(255, 129, 118, 0.20)");
+  hazGrad.addColorStop(1, "rgba(255, 129, 118, 0.03)");
   ctx.fillStyle = hazGrad;
   ctx.fillRect(timelineX, plotY, timelineW, Math.max(0, kLineY - plotY));
 
@@ -1499,7 +1500,7 @@ function renderRegAllocStage(dt, frame) {
     pts.push([px, py]);
   }
   drawPhosphorTrace(ctx, pts, {
-    color: curP > k ? "#ff5a72" : "#4de2ff",
+    color: curP > k ? "#ff8176" : "#9ccbdb",
     coreColor: "#ffffff",
     width: 2.0,
     bloom: 14,
@@ -1591,7 +1592,7 @@ function renderRegAllocStage(dt, frame) {
     // Subtle row track highlight when hovered or active at playhead
     if (isHov || activeAtPlayhead) {
       roundRect(timelineX - 4, ry + 1, timelineW + 8, rowH - 2, 6);
-      ctx.fillStyle = isHov ? "rgba(255, 190, 85, 0.08)" : "rgba(77, 226, 255, 0.035)";
+      ctx.fillStyle = isHov ? "rgba(255, 190, 85, 0.08)" : "rgba(156, 203, 219, 0.035)";
       ctx.fill();
     }
 
@@ -1608,7 +1609,7 @@ function renderRegAllocStage(dt, frame) {
     // Linear Scan upper capsule
     roundRect(bx, ry + 2.5, bw, halfH, 4);
     ctx.fillStyle = hexAlpha(lsCol, activeAtPlayhead || isHov ? 0.92 : 0.72);
-    if (isHov || isPartner) { ctx.shadowColor = isHov ? PAL.gold : PAL.emerald; ctx.shadowBlur = 10; }
+    if (isHov || isPartner) { ctx.shadowColor = isHov ? PAL.gold : PAL.emerald; ctx.shadowBlur = 0; }
     ctx.fill();
     ctx.shadowBlur = 0;
 
@@ -1628,7 +1629,7 @@ function renderRegAllocStage(dt, frame) {
     // Crisp register labels inside capsules
     if (bw >= 28 && halfH >= 7) {
       ctx.font = `700 ${Math.min(9, halfH - 1)}px ${FONT_MONO}`;
-      ctx.fillStyle = "#080b10";
+      ctx.fillStyle = "#050607";
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       ctx.fillText(ls < k ? `R${ls}` : "SP", bx + 5, ry + 2.5 + halfH * 0.55);
@@ -1643,7 +1644,7 @@ function renderRegAllocStage(dt, frame) {
   ctx.strokeStyle = PAL.gold;
   ctx.lineWidth = 1.6;
   ctx.shadowColor = PAL.gold;
-  ctx.shadowBlur = 14;
+  ctx.shadowBlur = 0;
   ctx.beginPath();
   ctx.moveTo(phX, plotY - 4);
   ctx.lineTo(phX, rowsBot + 2);
@@ -1669,7 +1670,7 @@ function renderRegAllocStage(dt, frame) {
   // Right Panel: Chaitin-Briggs Interference Chord Ring
   if (!compact && ringW > 200) {
     const rx = gx + mainW + gap;
-    drawGlassWell(ctx, rx, gy, ringW, gh, 16, PAL, hovInt >= 0 ? "rgba(77,226,255,0.34)" : null);
+    drawGlassWell(ctx, rx, gy, ringW, gh, 16, PAL, hovInt >= 0 ? "rgba(156, 203, 219,0.34)" : null);
 
     ctx.save();
     ctx.fillStyle = PAL.ink;
@@ -1701,7 +1702,7 @@ function renderRegAllocStage(dt, frame) {
         ctx.globalAlpha = alpha;
         ctx.strokeStyle = focused ? PAL.cyan : "rgba(180, 198, 224, 0.65)";
         ctx.lineWidth = focused ? 1.7 : 0.9;
-        if (focused) { ctx.shadowColor = PAL.cyan; ctx.shadowBlur = 8; }
+        if (focused) { ctx.shadowColor = PAL.cyan; ctx.shadowBlur = 0; }
         ctx.beginPath();
         ctx.moveTo(nodes[i].x, nodes[i].y);
         ctx.quadraticCurveTo(cx, cy, nodes[j].x, nodes[j].y);
@@ -1739,11 +1740,11 @@ function renderRegAllocStage(dt, frame) {
       ctx.globalAlpha = focus;
       ctx.beginPath();
       ctx.arc(nd.x, nd.y, isHov ? 14 : 11.5, 0, Math.PI * 2);
-      ctx.fillStyle = "#0a0e16";
+      ctx.fillStyle = "#0e1012";
       ctx.fill();
       ctx.strokeStyle = isHov ? PAL.gold : col;
       ctx.lineWidth = isHov ? 2.4 : 1.8;
-      if (isHov) { ctx.shadowColor = PAL.gold; ctx.shadowBlur = 14; }
+      if (isHov) { ctx.shadowColor = PAL.gold; ctx.shadowBlur = 0; }
       ctx.stroke();
       ctx.shadowBlur = 0;
 
@@ -1962,7 +1963,7 @@ function renderVmSchedStage(dt, frame) {
       ctx.globalAlpha = alpha;
       ctx.strokeStyle = col;
       ctx.lineWidth = isUpEdge || isDownEdge ? 1.8 : 1;
-      if (isUpEdge || isDownEdge) { ctx.shadowColor = col; ctx.shadowBlur = 8; }
+      if (isUpEdge || isDownEdge) { ctx.shadowColor = col; ctx.shadowBlur = 0; }
       ctx.beginPath();
       ctx.moveTo(x1, y1);
       ctx.bezierCurveTo((x1 + x2) * 0.5, y1, (x1 + x2) * 0.5, y2, x2, y2);
@@ -2006,7 +2007,7 @@ function renderVmSchedStage(dt, frame) {
     roundRect(r.x, r.y, r.w, r.h, 5);
     ctx.strokeStyle = isHov ? PAL.gold : (isUp ? PAL.gold : isDown ? PAL.cyan : inFlight ? "#ffffff" : hexAlpha(col, 0.72));
     ctx.lineWidth = isHov || inFlight ? 1.5 : 1.0;
-    if (isHov || inFlight) { ctx.shadowColor = isHov ? PAL.gold : col; ctx.shadowBlur = 10; }
+    if (isHov || inFlight) { ctx.shadowColor = isHov ? PAL.gold : col; ctx.shadowBlur = 0; }
     ctx.stroke();
     ctx.shadowBlur = 0;
 
@@ -2025,7 +2026,7 @@ function renderVmSchedStage(dt, frame) {
   ctx.strokeStyle = PAL.gold;
   ctx.lineWidth = 1.5;
   ctx.shadowColor = PAL.gold;
-  ctx.shadowBlur = 12;
+  ctx.shadowBlur = 0;
   ctx.beginPath();
   ctx.moveTo(dagPhX, pipeTop - 4);
   ctx.lineTo(dagPhX, pipeTop + pipeH * 2 + pipeGap + 4);
@@ -2042,7 +2043,7 @@ function renderVmSchedStage(dt, frame) {
   const trW = narrow ? 0 : frame.w - disW - regW - colGap * 2;
 
   // 2A. Bytecode Disassembly Well
-  drawGlassWell(ctx, gx, vmY, disW, vmH, 16, PAL, "rgba(255, 94, 26, 0.28)");
+  drawGlassWell(ctx, gx, vmY, disW, vmH, 16, PAL, "rgba(255, 113, 61, 0.28)");
   ctx.save();
   ctx.fillStyle = PAL.ink;
   ctx.font = `600 10.5px ${FONT_MONO}`;
@@ -2060,11 +2061,11 @@ function renderVmSchedStage(dt, frame) {
   const pcBarY = codeTop + Math.max(0, Math.min(ninstr - 1, pc)) * iRowH;
   if (Math.abs(trailY - pcBarY) > 1.5) {
     roundRect(gx + 10, trailY, disW - 20, iRowH - 2, 6);
-    ctx.fillStyle = "rgba(255, 94, 26, 0.08)";
+    ctx.fillStyle = "rgba(255, 113, 61, 0.08)";
     ctx.fill();
   }
   roundRect(gx + 10, pcBarY, disW - 20, iRowH - 2, 6);
-  ctx.fillStyle = "rgba(255, 94, 26, 0.22)";
+  ctx.fillStyle = "rgba(255, 113, 61, 0.22)";
   ctx.fill();
   ctx.strokeStyle = "rgba(255, 130, 68, 0.78)";
   ctx.lineWidth = 1.25;
@@ -2098,7 +2099,7 @@ function renderVmSchedStage(dt, frame) {
 
   // 2B. Live 16-Register File Well
   const regX = gx + disW + colGap;
-  drawGlassWell(ctx, regX, vmY, regW, vmH, 16, PAL, "rgba(68, 229, 160, 0.28)");
+  drawGlassWell(ctx, regX, vmY, regW, vmH, 16, PAL, "rgba(155, 216, 178, 0.28)");
   ctx.save();
   ctx.fillStyle = PAL.ink;
   ctx.font = `600 10.5px ${FONT_MONO}`;
@@ -2120,11 +2121,11 @@ function renderVmSchedStage(dt, frame) {
     const fl = vmRegFlash[r];
 
     roundRect(cx, cy, cw, ch, 7);
-    ctx.fillStyle = r === 0 ? "rgba(68, 229, 160, 0.12)"
+    ctx.fillStyle = r === 0 ? "rgba(155, 216, 178, 0.12)"
       : fl > 0.05 ? `rgba(255, 190, 85, ${(0.06 + fl * 0.22).toFixed(3)})`
       : val !== 0 ? "rgba(255, 255, 255, 0.035)" : "rgba(255, 255, 255, 0.014)";
     ctx.fill();
-    ctx.strokeStyle = r === 0 ? "rgba(68, 229, 160, 0.52)"
+    ctx.strokeStyle = r === 0 ? "rgba(155, 216, 178, 0.52)"
       : fl > 0.05 ? `rgba(255, 190, 85, ${(0.35 + fl * 0.5).toFixed(3)})`
       : val !== 0 ? "rgba(255,255,255,0.14)" : "rgba(255,255,255,0.055)";
     ctx.lineWidth = 1;
@@ -2154,7 +2155,7 @@ function renderVmSchedStage(dt, frame) {
   // 2C. Execution Trace Scrubber & R0 Phosphor Waveform
   if (!narrow && trW > 180) {
     const tx = regX + regW + colGap;
-    drawGlassWell(ctx, tx, vmY, trW, vmH, 16, PAL, "rgba(77, 226, 255, 0.28)");
+    drawGlassWell(ctx, tx, vmY, trW, vmH, 16, PAL, "rgba(156, 203, 219, 0.28)");
 
     // Collect ordered non-empty entries from 16-slot ring buffer
     const head = u[G.VM_TRACE_HEAD] & 15;
@@ -2224,7 +2225,7 @@ function renderVmSchedStage(dt, frame) {
     ctx.strokeStyle = PAL.gold;
     ctx.lineWidth = 1.4;
     ctx.shadowColor = PAL.gold;
-    ctx.shadowBlur = 10;
+    ctx.shadowBlur = 0;
     ctx.beginPath();
     ctx.moveTo(phX, waveY);
     ctx.lineTo(phX, waveY + waveH);
@@ -2325,9 +2326,9 @@ function renderFrame(dt) {
   if (edgeGlow > 0.01) {
     const sx = trProgress * W;
     const g = ctx.createLinearGradient(sx - 90, 0, sx + 90, 0);
-    g.addColorStop(0, "rgba(77, 226, 255, 0)");
+    g.addColorStop(0, "rgba(156, 203, 219, 0)");
     g.addColorStop(0.5, `rgba(255, 190, 85, ${(0.18 * edgeGlow).toFixed(3)})`);
-    g.addColorStop(1, "rgba(77, 226, 255, 0)");
+    g.addColorStop(1, "rgba(156, 203, 219, 0)");
     ctx.fillStyle = g;
     ctx.fillRect(sx - 90, 0, 180, H);
   }

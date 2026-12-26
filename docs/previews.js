@@ -1350,45 +1350,39 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     }
     label("HDOP 0.8 · 6 SV", 246, 156, muted, 9);
   } else if (id === "audio_master") {
-    const g = ctx.createRadialGradient(170, 82, 10, 170, 82, 200);
-    g.addColorStop(0, "rgba(72, 224, 184, 0.14)");
-    g.addColorStop(0.55, "rgba(255, 162, 68, 0.08)");
-    g.addColorStop(1, "rgba(10, 12, 16, 0)");
-    ctx.fillStyle = g; ctx.fillRect(0, 0, 400, 174);
-    for (let x = 22; x <= 290; x += 38) rect(x, 22, 1, 96, border + "66");
-    for (let y = 26; y <= 114; y += 22) rect(18, y, 276, 1, border + "66");
-    // Phosphor parametric EQ curve + dual persistence glow
-    const eq = [], eq2 = [];
-    for (let i = 0; i <= 48; i++) {
-      const u = i / 48, x = 18 + u * 274;
-      const b1 = 28 * Math.exp(-Math.pow((u - 0.28) / 0.11, 2)) * (0.75 + 0.25 * Math.sin(t * 1.4));
-      const b2 = -20 * Math.exp(-Math.pow((u - 0.62) / 0.09, 2));
-      const b3 = 18 * Math.exp(-Math.pow((u - 0.84) / 0.12, 2)) * (0.8 + 0.2 * Math.cos(t * 1.1));
-      const y = 74 - b1 - b2 - b3;
-      eq.push([x, y]);
-      eq2.push([x, y + 6 + 3 * Math.sin(i * 0.45 + t * 2.4)]);
+    pane(6, 8, 250, 82, "STEREO WAVEFORM");
+    const px = 16 + ((t * 44) % 230);
+    for (let ch = 0; ch < 2; ch++) {
+      const y = 51 + ch * 24;
+      rect(16, y, 230, 1, border);
+      for (let i = 0; i < 76; i++) {
+        const amp = 2 + 8 * Math.abs(Math.sin(i * 0.34 + ch * 1.1) * Math.cos(i * 0.11 + t * 0.4));
+        const x = 16 + i * 3;
+        rect(x, y - amp, 2, amp * 2, x < px ? (ch ? accent2 : accent) : muted);
+      }
     }
-    path(eq2, "rgba(77, 226, 255, 0.35)", 2.2);
-    path(eq, ok, 2.0);
-    for (const [bx, by, col] of [[95, 50, accent], [188, 92, accent2], [248, 58, ok]]) {
-      ctx.beginPath(); ctx.arc(bx, by, 4.5, 0, TAU); ctx.fillStyle = col; ctx.fill();
-      ctx.beginPath(); ctx.arc(bx, by, 9, 0, TAU); ctx.strokeStyle = col + "66"; ctx.lineWidth = 1; ctx.stroke();
+    rect(px, 38, 1.5, 48, text);
+    pane(6, 96, 250, 70, "FDN REVERB TAIL");
+    const env = [];
+    for (let i = 0; i < 36; i++) {
+      const u = i / 35;
+      const dec = Math.exp(-3.1 * u) * (0.7 + 0.3 * Math.abs(Math.sin(i * 1.9 + t * 2.2)));
+      const h = Math.max(2, Math.round(dec * 30));
+      rect(16 + i * 6.4, 158 - h, 4, h, u < 0.25 ? ok : (u < 0.6 ? accent2 : muted));
+      env.push([18 + i * 6.4, 158 - Math.exp(-3.1 * u) * 30]);
     }
-    // Brushed lathe rotary encoders bottom deck
-    for (let k = 0; k < 4; k++) {
-      const cx = 48 + k * 66, cy = 142, ang = -2.2 + ((k * 0.9 + 0.4 * Math.sin(t * 1.2 + k)) % 4.4);
-      ctx.beginPath(); ctx.arc(cx, cy, 13, 0, TAU); ctx.fillStyle = surface; ctx.fill();
-      ctx.strokeStyle = k === 0 ? accent : border; ctx.lineWidth = 1.4; ctx.stroke();
-      path([[cx, cy], [cx + Math.cos(ang) * 10, cy + Math.sin(ang) * 10]], k === 0 ? accent : text, 1.8);
-    }
-    // Precision LUFS twin hairlines right
-    for (let k = 0; k < 2; k++) {
-      const mx = 314 + k * 30, lv = 18 + Math.round(78 * (0.55 + 0.35 * Math.sin(t * 2.1 + k * 0.8)));
-      rect(mx, 22, 16, 118, surface);
-      rect(mx + 2, 138 - lv, 12, lv, lv > 86 ? fault : (lv > 68 ? accent : ok));
-      rect(mx + 1, 138 - lv - 4, 14, 2, text);
-    }
-    label("2D TACTILE · LUFS · PHOSPHOR EQ · TRUE PEAK", 22, 165, muted, 8);
+    path(env, accent, 1.4);
+    pane(264, 8, 130, 158, "LUFS METERS");
+    const cols = ["M", "S", "I"];
+    cols.forEach((lbl, k) => {
+      const x = 278 + k * 36;
+      const lv = Math.round(7 + 4 * Math.sin(t * (1.8 - k * 0.4) + k));
+      for (let s = 0; s < 13; s++) {
+        const ink = s < lv ? (s < 7 ? ok : (s < 10 ? accent2 : (s < 12 ? accent : fault))) : border;
+        rect(x, 140 - s * 7.5, 24, 5, ink);
+      }
+      label(lbl, x + 9, 154, muted, 9);
+    });
   } else if (id === "quant_ledger") {
     pane(6, 8, 196, 158, "L2 DEPTH BOOK");
     const mid = 104 + Math.round(6 * Math.sin(t * 0.9));
@@ -1876,34 +1870,33 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     const ni = Math.floor(((t * 14) % 32));
     rect(nb[ni][0] - 3, nb[ni][1] - 3, 6, 6, ok);
   } else if (id === "compiler_ssa") {
-    const g = ctx.createRadialGradient(130, 72, 10, 130, 72, 195);
-    g.addColorStop(0, "rgba(255, 168, 72, 0.12)");
-    g.addColorStop(0.55, "rgba(77, 226, 255, 0.08)");
-    g.addColorStop(1, "rgba(10, 12, 16, 0)");
-    ctx.fillStyle = g; ctx.fillRect(0, 0, 400, 174);
+    pane(6, 8, 188, 158, "CFG / SSA PHI");
     const br = Math.floor(t * 0.9) % 2;
-    // Focus-cone Sugiyama cubic bezier CFG edges
-    patch(104, 34, 62, 68, br === 0 ? accent : border);
-    patch(104, 34, 162, 68, br === 1 ? accent : border);
-    patch(62, 86, 112, 114, br === 0 ? accent : accent2 + "77");
-    patch(162, 86, 112, 114, br === 1 ? accent : accent2 + "77");
-    panel(70, 18, 68, 18, surface, ok); label("bb0:entry", 77, 27, ok, 8);
-    panel(24, 68, 76, 20, br === 0 ? accent + "24" : surface, br === 0 ? accent : border);
-    label("v1 = add", 34, 78, br === 0 ? text : muted, 8);
-    panel(124, 68, 76, 20, br === 1 ? accent + "24" : surface, br === 1 ? accent : border);
-    label("v2 = mul", 134, 78, br === 1 ? text : muted, 8);
-    panel(62, 114, 100, 20, surface, accent); label("phi(v1, v2)", 77, 124, accent, 8);
-    // Editorial register swimlane strip on right
-    const regs = [["r0", 8, 86, ok], ["r1", 26, 102, accent2], ["r2", 44, 66, accent], ["r3", 78, 62, accent2], ["sp", 52, 80, fault]];
+    panel(68, 40, 62, 18, bg, ok); label("ENTRY", 82, 49, ok, 9);
+    panel(16, 78, 66, 20, br === 0 ? accent + "24" : bg, br === 0 ? accent : accent2);
+    label("v1 = add", 24, 88, text, 9);
+    panel(116, 78, 68, 20, br === 1 ? accent + "24" : bg, br === 1 ? accent : accent2);
+    label("v2 = sub", 124, 88, text, 9);
+    panel(48, 122, 102, 22, bg, accent);
+    label("phi(v1, v2)", 64, 133, accent, 9);
+    path([[86, 58], [48, 78]], br === 0 ? accent : accent2, 1.5);
+    path([[112, 58], [150, 78]], br === 1 ? accent : accent2, 1.5);
+    path([[48, 98], [86, 122]], br === 0 ? accent : ok, 1.5);
+    path([[150, 98], [112, 122]], br === 1 ? accent : ok, 1.5);
+    path([[150, 133], [186, 133], [186, 49], [130, 49]], fault, 1.2);
+    pane(202, 8, 192, 158, "LINEAR SCAN REG");
+    const regs = [
+      ["r0", 12, 86, accent], ["r1", 28, 114, accent2], ["r2", 46, 68, ok],
+      ["r3", 84, 62, accent2], ["r4", 18, 124, ok], ["sp", 60, 78, fault]
+    ];
     regs.forEach(([nm, s, w, ink], i) => {
-      const y = 26 + i * 22;
-      label(nm, 218, y + 5, muted, 8);
-      rect(238, y + 1, 146, 8, surface);
-      rect(238 + s, y + 2, w, 6, ink);
+      const y = 44 + i * 19;
+      label(nm, 210, y + 4, muted, 9);
+      rect(232, y, 152, 9, bg);
+      rect(232 + s, y + 1, w, 7, ink);
     });
-    const cur = 238 + ((t * 38) % 146);
-    rect(cur, 20, 1.5, 116, accent);
-    label("2D EDITORIAL · CFG FOCUS CONE · LINEAR SCAN", 24, 160, muted, 8);
+    const cur = 232 + ((t * 36) % 152);
+    rect(cur, 40, 1.5, 116, text);
   } else if (id === "vision_cv") {
     pane(6, 8, 214, 158, "CANNY / HARRIS / H");
     const contourPts = [[24, 134], [38, 66], [94, 48], [132, 62], [118, 132], [24, 134]];
@@ -1935,201 +1928,317 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     const ki = Math.round(12 + 7 * Math.sin(t * 1.1));
     rect(aces[ki][0] - 3, aces[ki][1] - 3, 6, 6, ok);
   } else if (id === "db_engine") {
-    const g = ctx.createRadialGradient(200, 86, 10, 200, 86, 190);
-    g.addColorStop(0, "rgba(77, 226, 255, 0.17)");
-    g.addColorStop(0.55, "rgba(255, 148, 66, 0.09)");
-    g.addColorStop(1, "rgba(6, 8, 12, 0)");
-    ctx.fillStyle = g; ctx.fillRect(0, 0, 400, 174);
-    for (let r = 1; r <= 3; r++) {
-      ctx.beginPath(); ctx.ellipse(200, 134, r * 52, r * 12, 0, 0, TAU);
-      ctx.strokeStyle = "rgba(77, 226, 255, 0.22)"; ctx.lineWidth = 1; ctx.stroke();
+    pane(6, 8, 186, 158, "SYSTEM-R DP PLAN");
+    path([[96, 56], [56, 76]], accent, 1.5);
+    path([[96, 56], [142, 76]], ok, 1.5);
+    path([[56, 92], [32, 108]], accent2, 1.4);
+    path([[56, 92], [84, 108]], accent2, 1.4);
+    panel(78, 40, 36, 16, accent + "26", accent); label("HJ", 90, 48, text, 9);
+    panel(38, 76, 36, 16, bg, accent2); label("NLJ", 46, 84, accent2, 9);
+    for (const [x, y, nm, ink] of [[18, 108, "A", ok], [70, 108, "B", ok], [128, 76, "C", ok]]) {
+      panel(x, y, 28, 15, bg, ink); label(nm, x + 11, y + 7, ink, 9);
     }
-    // Floating optical System-R query plan crystal + MVCC filament arcs
-    path([[126, 42], [74, 88], [46, 124]], accent2, 1.6);
-    path([[126, 42], [178, 88], [150, 124]], accent, 1.8);
-    path([[74, 88], [102, 124]], ok, 1.4);
-    for (const [x, y, col] of [[126, 42, accent], [74, 88, accent2], [178, 88, ok], [46, 124, accent2], [102, 124, ok], [150, 124, accent]]) {
-      ctx.beginPath(); ctx.arc(x, y, 5.5, 0, TAU); ctx.fillStyle = col; ctx.fill();
+    label("DP", 14, 138, ok, 9);
+    rect(46, 134, 44 + Math.round(6 * Math.sin(t)), 8, ok);
+    label("NAIVE", 14, 152, fault, 9);
+    rect(46, 148, 134, 8, fault);
+    pane(200, 8, 194, 76, "MVCC / SSI CYCLE");
+    const tx = [[230, 56, "T1", ok], [296, 44, "T2", accent], [358, 60, "T3", fault]];
+    path([[244, 56], [284, 48]], ok, 1.5);
+    path([[310, 50], [346, 58]], fault, 1.6);
+    path([[346, 64], [244, 62]], fault, 1.6);
+    for (const [x, y, nm, ink] of tx) {
+      panel(x - 14, y - 9, 28, 18, ink + "24", ink);
+      label(nm, x - 6, y, text, 9);
     }
-    // Glowing SIMD vectorization waterfall ribbon right
-    const lane = Math.floor(t * 7) % 12;
-    for (let i = 0; i < 12; i++) {
-      const h = 16 + ((i * 17 + 9) % 44);
-      rect(226 + i * 12, 122 - h, 8, h, i === lane ? accent : (i % 3 === 0 ? accent2 + "aa" : ok + "88"));
+    pane(200, 90, 194, 76, "1024-ROW MASK");
+    const lane = Math.floor(t * 6) % 16;
+    for (let r = 0; r < 2; r++) for (let col = 0; col < 16; col++) {
+      const bit = ((col * 5 + r * 3) % 3) !== 0;
+      const ink = col === lane ? accent : (bit ? (r ? accent2 : ok) : border);
+      rect(210 + col * 11, 126 + r * 14, 9, 10, ink);
     }
-    label("OPTICAL · SYSTEM-R DP · MVCC SSI · SIMD", 72, 162, muted, 8);
+    label("SIMD BITMASK · 68%", 210, 158, muted, 9);
   } else if (id === "codec_lab") {
-    const g = ctx.createRadialGradient(200, 84, 10, 200, 84, 190);
-    g.addColorStop(0, "rgba(138, 104, 255, 0.16)");
-    g.addColorStop(0.55, "rgba(77, 226, 255, 0.10)");
-    g.addColorStop(1, "rgba(6, 8, 12, 0)");
-    ctx.fillStyle = g; ctx.fillRect(0, 0, 400, 174);
-    // Chromatic LZ77 glass match arcs
-    for (const [a, b, h, col] of [[1, 7, 34, ok], [4, 12, 48, accent2], [8, 15, 28, accent]]) {
-      const x1 = 26 + a * 14, x2 = 26 + b * 14;
-      ctx.beginPath(); ctx.ellipse((x1 + x2) / 2, 116, (x2 - x1) / 2, h, 0, Math.PI, TAU);
-      ctx.strokeStyle = col; ctx.lineWidth = 1.7; ctx.stroke();
+    pane(6, 8, 224, 76, "LZ77 MATCH ARCS");
+    const win = Math.floor(t * 2.5) % 12;
+    for (let i = 0; i < 16; i++) {
+      const ink = i >= win && i < win + 4 ? accent : (i % 4 === 0 ? accent2 : border);
+      rect(14 + i * 13, 64, 11, 12, ink);
     }
-    const cur = Math.floor(t * 4) % 16;
-    for (let i = 0; i < 16; i++) rect(22 + i * 14, 118, 10, 12, i === cur ? accent : (i % 3 ? accent2 + "66" : ok + "99"));
-    // Glowing 3-level Mallat wavelet crystal right
-    const wx = 266, wy = 34, ws = 104;
-    ctx.strokeStyle = "rgba(130, 236, 255, 0.65)"; ctx.lineWidth = 1.2; ctx.strokeRect(wx, wy, ws, ws);
-    rect(wx + 2, wy + 2, 24, 24, accent);
-    rect(wx + 28, wy + 2, 24, 24, accent2 + "aa");
-    rect(wx + 2, wy + 28, 24, 24, ok + "aa");
-    rect(wx + 54, wy + 2, 48, 48, accent2 + "44");
-    rect(wx + 2, wy + 54, 48, 48, ok + "44");
-    rect(wx + 54, wy + 54, 48, 48, accent + "28");
-    label("OPTICAL · LZ77 ARCS · rANS · MALLAT DWT", 72, 162, muted, 8);
-  } else if (id === "sparse_pde") {
-    const g = ctx.createRadialGradient(200, 88, 12, 200, 88, 195);
-    g.addColorStop(0, "rgba(77, 226, 255, 0.18)");
-    g.addColorStop(0.55, "rgba(255, 130, 50, 0.10)");
-    g.addColorStop(1, "rgba(6, 8, 12, 0)");
-    ctx.fillStyle = g; ctx.fillRect(0, 0, 400, 174);
-    // 3D elliptic PDE wire-saddle + glowing AMG V-cycle filament
-    for (let j = 0; j < 7; j++) {
-      const row = [];
-      for (let i = 0; i <= 18; i++) {
-        const u = i / 18, v = j / 6;
-        const x = 52 + u * 296 + (v - 0.5) * 32;
-        const z = Math.sin(u * Math.PI * 2 + t * 0.9) * Math.cos(v * Math.PI) * 22;
-        row.push([x, 54 + v * 74 - z]);
-      }
-      path(row, j === 3 ? accent : "rgba(77, 226, 255, 0.45)", j === 3 ? 2.0 : 1.0);
-    }
-    const vp = [[86, 42], [142, 86], [200, 128], [258, 86], [314, 42]];
-    path(vp, ok, 1.8);
-    const act = Math.floor(t * 2.5) % vp.length;
-    vp.forEach(([vx, vy], k) => { ctx.beginPath(); ctx.arc(vx, vy, k === act ? 5 : 3, 0, TAU); ctx.fillStyle = k === act ? "#ffffff" : accent; ctx.fill(); });
-    label("3D OPTICAL · RCM · IC0-PCG · AMG V-CYCLE", 70, 162, muted, 8);
-  } else if (id === "bayes_causal") {
-    const g = ctx.createRadialGradient(200, 86, 10, 200, 86, 192);
-    g.addColorStop(0, "rgba(255, 170, 72, 0.16)");
-    g.addColorStop(0.55, "rgba(77, 226, 255, 0.11)");
-    g.addColorStop(1, "rgba(6, 8, 12, 0)");
-    ctx.fillStyle = g; ctx.fillRect(0, 0, 400, 174);
-    // Glowing Hamiltonian banana manifold + leapfrog orbit
-    for (let k = -2; k <= 2; k++) {
-      const pts = [];
-      for (let i = 0; i <= 26; i++) {
-        const s = (i / 26) * 2 - 1;
-        pts.push([138 + s * 98, 62 + 44 * s * s + k * 9 + 4 * Math.sin(t + s * 3)]);
-      }
-      path(pts, k === 0 ? accent : "rgba(77, 226, 255, 0.35)", k === 0 ? 2.1 : 1.0);
-    }
-    for (let i = 0; i < 12; i++) {
-      const s = Math.sin(i * 1.4 + t * 0.9) * 0.85;
-      ctx.beginPath(); ctx.arc(138 + s * 98, 62 + 44 * s * s, 3.2, 0, TAU);
-      ctx.fillStyle = i % 2 ? ok : "#ffffff"; ctx.fill();
-    }
-    // Refractive Pearl do(X) crystal DAG on right
-    const dag = [[278, 86, accent], [322, 48, accent2], [364, 86, ok], [322, 122, fault]];
-    path([[322, 122], [278, 86]], fault, 1.3);
-    path([[322, 122], [364, 86]], fault, 1.3);
-    path([[278, 86], [322, 48], [364, 86]], ok, 1.8);
-    for (const [px, py, col] of dag) { ctx.beginPath(); ctx.arc(px, py, 5.5, 0, TAU); ctx.fillStyle = col; ctx.fill(); }
-    label("3D OPTICAL · HMC/NUTS · BOCPD · PEARL do(X)", 62, 162, muted, 8);
-  } else if (id === "sim_reliability") {
-    const g = ctx.createRadialGradient(200, 86, 8, 200, 86, 185);
-    g.addColorStop(0, "rgba(77, 226, 255, 0.16)");
-    g.addColorStop(0.55, "rgba(255, 130, 50, 0.08)");
-    g.addColorStop(1, "rgba(6, 8, 12, 0)");
-    ctx.fillStyle = g; ctx.fillRect(0, 0, 400, 174);
-    ctx.strokeStyle = "rgba(77, 226, 255, 0.24)"; ctx.lineWidth = 1;
-    for (let r = 1; r <= 3; r++) { ctx.beginPath(); ctx.ellipse(200, 138, r * 52, r * 12, 0, 0, Math.PI * 2); ctx.stroke(); }
-    // DES Chronometric double helix + Fault Pyramid + GSPN chalices
-    const h1 = [], h2 = [];
-    for (let i = 0; i <= 24; i++) {
-      const u = i / 24, ang = u * Math.PI * 4 + t * 1.3;
-      h1.push([112 + Math.sin(ang) * 34, 132 - u * 96]);
-      h2.push([112 - Math.sin(ang) * 34, 132 - u * 96]);
-    }
-    path(h1, accent2, 1.7); path(h2, accent, 1.4);
-    // Glowing glass Fault Prism right-center
-    ctx.beginPath(); ctx.moveTo(286, 30); ctx.lineTo(240, 124); ctx.lineTo(332, 124); ctx.closePath();
-    ctx.fillStyle = "rgba(255, 168, 72, 0.16)"; ctx.fill();
-    ctx.strokeStyle = "rgba(255, 200, 120, 0.72)"; ctx.lineWidth = 1.3; ctx.stroke();
-    path([[286, 40], [264, 114]], accent, 1.8); path([[286, 40], [308, 114]], accent, 1.8);
-    path([[286, 40], [286, 108]], "#ffffff", 1.4);
-    // Sweeping Weibull survival ribbon
-    const wr = [];
-    for (let i = 0; i <= 18; i++) { const u = i / 18; wr.push([180 + u * 185, 62 + 44 * u + Math.sin(u * 4 + t) * 5]); }
-    path(wr, ok, 1.5);
-    label("3D OPTICAL · DES HELIX · MVA · GSPN · FTA", 76, 162, muted, 8);
-  } else if (id === "channel_code") {
-    const g = ctx.createRadialGradient(200, 88, 10, 200, 88, 190);
-    g.addColorStop(0, "rgba(77, 226, 255, 0.17)");
-    g.addColorStop(0.55, "rgba(255, 175, 70, 0.10)");
-    g.addColorStop(1, "rgba(6, 8, 12, 0)");
-    ctx.fillStyle = g; ctx.fillRect(0, 0, 400, 174);
-    // Refractive Arikan Polar Prism slabs + coherent splitting beams
-    for (let s = 0; s < 4; s++) {
-      const sx = 98 + s * 56;
-      ctx.fillStyle = s < 2 ? "rgba(77, 226, 255, 0.13)" : "rgba(255, 185, 78, 0.15)";
-      ctx.strokeStyle = s < 2 ? "rgba(110, 235, 255, 0.65)" : "rgba(255, 204, 112, 0.72)";
-      ctx.lineWidth = 1.2;
-      ctx.fillRect(sx, 36, 16, 98); ctx.strokeRect(sx, 36, 16, 98);
-    }
-    for (let b = 0; b < 5; b++) {
-      const y0 = 52 + b * 17;
-      path([[40, 86], [106, y0], [282, y0 - 8 + b * 3], [358, 56 + b * 16]], b < 2 ? accent2 : accent, b === 2 ? 2.1 : 1.1);
-    }
-    // Turbo EXIT staircase sparkle
-    const st = [[110, 128], [156, 106], [202, 84], [248, 62], [306, 46]];
-    path(st, "#ffffff", 1.5);
-    rect(303 + Math.sin(t * 2) * 3, 43, 6, 6, ok);
-    label("3D OPTICAL · LDPC · POLAR PRISM · EXIT · LT", 74, 162, muted, 8);
-  } else if (id === "manifold_opt") {
-    // Full-bleed dark optical sanctuary preview: glowing Lorentz cone + central path + Gomory crystal
-    const g = ctx.createRadialGradient(200, 92, 10, 200, 92, 190);
-    g.addColorStop(0, "rgba(68, 180, 255, 0.16)");
-    g.addColorStop(0.55, "rgba(110, 56, 180, 0.08)");
-    g.addColorStop(1, "rgba(6, 8, 12, 0.0)");
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, 400, 174);
-    // Concentric obsidian floor rings
-    ctx.strokeStyle = "rgba(77, 226, 255, 0.22)";
-    ctx.lineWidth = 1;
-    for (let r = 1; r <= 3; r++) {
+    for (const [a, b, h, ink] of [[2, 8, 18, ok], [5, 13, 24, accent2], [9, 14, 14, accent]]) {
+      const x1 = 19 + a * 13, x2 = 19 + b * 13;
       ctx.beginPath();
-      ctx.ellipse(200, 134, r * 54, r * 14, 0, 0, Math.PI * 2);
+      ctx.ellipse((x1 + x2) / 2, 64, (x2 - x1) / 2, h, 0, Math.PI, TAU);
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = 1.5;
       ctx.stroke();
     }
-    // Refractive Lorentz crystal cone
-    const sway = Math.sin(t * 0.9) * 8;
-    ctx.beginPath();
-    ctx.moveTo(126 + sway * 0.4, 42);
-    ctx.lineTo(274 + sway * 0.4, 42);
-    ctx.lineTo(200, 132);
-    ctx.closePath();
-    const cg = ctx.createLinearGradient(126, 42, 274, 132);
-    cg.addColorStop(0, "rgba(77, 226, 255, 0.24)");
-    cg.addColorStop(0.5, "rgba(138, 92, 255, 0.14)");
-    cg.addColorStop(1, "rgba(255, 118, 56, 0.26)");
-    ctx.fillStyle = cg;
-    ctx.fill();
-    ctx.strokeStyle = "rgba(130, 236, 255, 0.72)";
-    ctx.lineWidth = 1.4;
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.ellipse(200 + sway * 0.4, 42, 74, 15, 0, 0, Math.PI * 2);
-    ctx.stroke();
-    // Molten Mehrotra central-path filament + Moreau orthogonal beam
-    const cp = [];
+    pane(6, 90, 224, 76, "rANS / SHANNON");
+    const bars = [["RAW", 164, muted], ["LZ77", 114, accent2], ["rANS", 78, ok], ["H(X)", 72, accent]];
+    bars.forEach(([nm, w, ink], i) => {
+      const y = 122 + i * 10;
+      label(nm, 14, y + 3, i === 3 ? accent : muted, 8);
+      rect(52, y, w + (i === 2 ? Math.round(4 * Math.sin(t * 1.6)) : 0), 6, ink);
+    });
+    pane(238, 8, 156, 158, "3-LVL WAVELET");
+    const wx = 250, wy = 42, ws = 112;
+    panel(wx, wy, ws, ws, bg, border);
+    const e1 = 0.55 + 0.35 * Math.sin(t * 1.4);
+    rect(wx + 2, wy + 2, 12, 12, accent);
+    rect(wx + 16, wy + 2, 12, 12, accent2);
+    rect(wx + 2, wy + 16, 12, 12, ok);
+    rect(wx + 16, wy + 16, 12, 12, muted);
+    rect(wx + 30, wy + 2, 26, 26, accent2 + "88");
+    rect(wx + 2, wy + 30, 26, 26, ok + "88");
+    rect(wx + 30, wy + 30, 26, 26, border);
+    rect(wx + 58, wy + 2, 52, 52, accent2 + (e1 > 0.6 ? "55" : "33"));
+    rect(wx + 2, wy + 58, 52, 52, ok + (e1 <= 0.6 ? "55" : "33"));
+    rect(wx + 58, wy + 58, 52, 52, accent + "22");
+    path([[wx + 56, wy], [wx + 56, wy + ws]], text, 1);
+    path([[wx, wy + 56], [wx + ws, wy + 56]], text, 1);
+    path([[wx + 28, wy], [wx + 28, wy + 56]], muted, 1);
+    path([[wx, wy + 28], [wx + 56, wy + 28]], muted, 1);
+    label("MALLAT DWT · L3", 252, 160, muted, 8);
+  } else if (id === "sparse_pde") {
+    pane(6, 8, 122, 158, "RCM SPY · 15.6x");
+    const sx = 16, sy = 38, ss = 102;
+    rect(sx, sy, ss, ss, bg);
+    for (let i = 0; i < 24; i++) {
+      const u = i / 23;
+      const d = sx + 4 + u * (ss - 8);
+      const y = sy + 4 + u * (ss - 8);
+      rect(d - 1, y - 1, 3, 3, text);
+      if (i > 0) rect(d - 5, y - 1, 2, 2, ok);
+      if (i < 23) rect(d + 3, y - 1, 2, 2, ok);
+      if (i > 2) rect(d - 9, y - 1, 2, 2, accent2 + "cc");
+      if (i < 21) rect(d + 7, y - 1, 2, 2, accent2 + "cc");
+    }
+    const scanY = sy + 4 + ((t * 28) % (ss - 8));
+    rect(sx + 2, scanY, ss - 4, 1.5, accent);
+    label("BW 249 -> 16", 16, 154, muted, 8);
+    pane(136, 8, 130, 76, "KRYLOV · 1e-12");
+    const cg = [], pcg = [];
+    for (let i = 0; i <= 20; i++) {
+      const u = i / 20;
+      cg.push([146 + u * 108, 36 + u * 24 + 2 * Math.sin(u * 8 + t)]);
+      pcg.push([146 + u * 108, 36 + Math.min(1, u * 3.2) * 38]);
+    }
+    path(cg, fault, 1.3);
+    path(pcg, ok, 1.8);
+    label("IC0-PCG 6.2x · GMRES", 146, 74, muted, 8);
+    pane(136, 92, 130, 74, "V-CYCLE · 235x");
+    const vp = [[148, 122], [174, 136], [201, 152], [228, 136], [254, 122]];
+    path(vp, accent2, 1.6);
+    const active = Math.floor(t * 2.5) % vp.length;
+    vp.forEach(([vx, vy], idx) => rect(vx - 3, vy - 3, 6, 6, idx === active ? accent : (idx === 2 ? ok : text)));
+    label("FMG O(h^2) · 0 ALLOC", 146, 158, muted, 8);
+    pane(274, 8, 120, 158, "FIEDLER · e^-tL");
+    const c1 = [[298, 56], [314, 44], [322, 70], [294, 78]];
+    const c2 = [[354, 52], [374, 62], [368, 86], [348, 78]];
+    for (const [x1, y1] of c1) for (const [x2, y2] of c1) path([[x1, y1], [x2, y2]], border, 0.8);
+    for (const [x1, y1] of c2) for (const [x2, y2] of c2) path([[x1, y1], [x2, y2]], border, 0.8);
+    path([c1[2], c2[3]], accent, 1.8);
+    for (const [x, y] of c1) rect(x - 3, y - 3, 6, 6, accent);
+    for (const [x, y] of c2) rect(x - 3, y - 3, 6, 6, accent2);
+    for (let k = 0; k < 10; k++) {
+      const heat = 0.25 + 0.65 * Math.exp(-0.22 * (k + 1) * (0.6 + 0.4 * Math.sin(t * 1.4)));
+      rect(284 + k * 10, 146 - heat * 36, 7, heat * 36, k < 5 ? accent : accent2);
+    }
+    label("CHEEGER · 100% PUR", 284, 156, muted, 8);
+  } else if (id === "bayes_causal") {
+    pane(6, 8, 126, 76, "UKF / PF / RTS");
+    const tr = [], rts = [];
+    for (let i = 0; i <= 18; i++) {
+      const u = i / 18;
+      tr.push([16 + u * 104, 54 - 14 * Math.sin(u * 4.5 + t * 0.9)]);
+      rts.push([16 + u * 104, 54 - 13 * Math.sin(u * 4.5 + t * 0.9) + 2.5 * Math.cos(u * 12)]);
+    }
+    path(tr, muted, 1.1);
+    path(rts, ok, 1.7);
+    for (let k = 0; k < 8; k++) {
+      const px = 22 + k * 13 + 3 * Math.sin(t * 2 + k);
+      const py = 54 - 14 * Math.sin((k / 7) * 4.5 + t * 0.9) + (k % 2 ? 7 : -7);
+      rect(px, py, 2.5, 2.5, accent);
+    }
+    label("RTS 2.2x · BIMODAL", 16, 74, muted, 8);
+    pane(6, 92, 126, 74, "BOCPD / PELT");
+    const sig = [];
+    for (let i = 0; i <= 24; i++) {
+      const u = i / 24;
+      const lvl = u < 0.42 ? 142 : (u < 0.72 ? 124 : 136);
+      sig.push([16 + u * 104, lvl + 3 * Math.sin(i * 1.9 + t)]);
+    }
+    path(sig, accent2, 1.5);
+    rect(60, 114, 1.5, 38, accent);
+    rect(91, 114, 1.5, 38, accent);
+    label("EXACT DP · 93% CONF", 16, 158, muted, 8);
+    pane(140, 8, 126, 158, "HMC / NUTS · R<1.05");
+    const ban = [];
+    for (let i = 0; i <= 28; i++) {
+      const s = (i / 28) * 2 - 1;
+      ban.push([203 + s * 44, 62 + 34 * s * s + 5 * Math.sin(t + s * 3)]);
+    }
+    path(ban, accent2, 1.4);
+    for (let i = 0; i < 16; i++) {
+      const s = Math.sin(i * 1.7 + t * 0.8) * 0.85;
+      const qx = 203 + s * 44 + 4 * Math.cos(i * 3.1);
+      const qy = 62 + 34 * s * s + 6 * Math.sin(i * 2.3);
+      rect(qx - 2, qy - 2, 4, 4, i % 3 === 0 ? accent : ok);
+    }
+    label("LEAPFROG |dH|<1e-3", 150, 156, muted, 8);
+    pane(274, 8, 120, 158, "PEARL do(X) · AIPW");
+    const nx = 294, ny = 76, mx = 334, my = 52, yx = 374, yy = 76, zx = 334, zy = 98;
+    path([[zx, zy], [nx, ny]], fault, 1.3);
+    path([[zx, zy], [yx, yy]], fault, 1.3);
+    path([[nx, ny], [mx, my], [yx, yy]], ok, 1.6);
+    for (const [px, py, col] of [[nx, ny, accent], [mx, my, accent2], [yx, yy, ok], [zx, zy, fault]]) {
+      rect(px - 6, py - 6, 12, 12, col);
+    }
+    rect(286, 126, 26, 10, fault);
+    rect(322, 126, 56, 10, ok);
+    label("NAIVE -0.18 | AIPW +0.20", 282, 156, muted, 8);
+  } else if (id === "sim_reliability") {
+    pane(6, 8, 126, 76, "DES FEL · M/M/3");
+    for (let k = 0; k < 12; k++) {
+      const ex = 16 + ((k * 19 + t * 24) % 104);
+      const ey = 28 + (k % 3) * 11;
+      rect(ex, ey, 5, 4, k % 2 === 0 ? accent2 : ok);
+    }
+    const qline = [];
     for (let i = 0; i <= 14; i++) {
       const u = i / 14;
-      cp.push([162 + u * 38 + Math.sin(u * 4 + t * 1.4) * 9 * (1 - u), 48 + u * 84]);
+      qline.push([16 + u * 104, 68 - 10 * Math.abs(Math.sin(u * 5.2 + t * 1.1))]);
     }
-    path(cp, accent, 2.1);
-    path([[200, 132], [234, 92], [262 + Math.cos(t) * 6, 118]], accent2, 1.5);
-    rect(197, 129, 6, 6, "#ffffff");
-    rect(259 + Math.cos(t) * 6, 115, 6, 6, accent);
-    // Floating Gomory crystal facets left/right
-    path([[52, 74], [88, 50], [108, 92], [72, 114], [52, 74]], "rgba(255,190,85,0.65)", 1.2);
-    path([[304, 62], [346, 52], [358, 98], [316, 112], [304, 62]], "rgba(77,226,255,0.6)", 1.2);
-    label("RAYMARCHED · IPM · SOCP · MILP · FLOW", 84, 162, muted, 8);
+    path(qline, accent, 1.5);
+    label("L=λW · 0 ALLOCS", 16, 77, muted, 8);
+    pane(6, 92, 126, 74, "JACKSON / MVA");
+    const mva = [], aba = [];
+    for (let i = 0; i <= 14; i++) {
+      const u = i / 14;
+      mva.push([16 + u * 104, 152 - 32 * (1 - Math.exp(-3.1 * u))]);
+      aba.push([16 + u * 104, Math.max(118, 152 - 58 * u)]);
+    }
+    path(aba, accent2, 1.0);
+    path(mva, ok, 1.7);
+    const kn = 0.55 + 0.15 * Math.sin(t * 0.9);
+    rect(14 + kn * 104, 150 - 32 * (1 - Math.exp(-3.1 * kn)), 5, 5, accent);
+    label("X(N) · BJB EXACT", 16, 158, muted, 8);
+    pane(140, 8, 126, 158, "GSPN · CTMC πQ=0");
+    const p0 = [164, 52], p1 = [204, 52], p2 = [244, 52], pf = [204, 90];
+    path([p0, p1, p2], ok, 1.3);
+    path([p2, pf], fault, 1.1);
+    path([pf, p0], accent2, 1.1);
+    for (const [px, py, col] of [[p0[0], p0[1], accent2], [p1[0], p1[1], accent], [p2[0], p2[1], ok], [pf[0], pf[1], fault]]) {
+      rect(px - 6, py - 6, 12, 12, col);
+    }
+    const tok = Math.floor(t * 2.2) % 3;
+    const tp = [p0, p1, p2][tok];
+    rect(tp[0] - 2, tp[1] - 2, 4, 4, "#ffffff");
+    const pis = [42.9, 26.5, 17.4, 11.3, 1.9];
+    for (let k = 0; k < pis.length; k++) {
+      const bh = (pis[k] / 45) * 38;
+      rect(152 + k * 21, 146 - bh, 14, bh, k === 0 ? accent : (k < 3 ? ok : accent2));
+    }
+    label("6 TANG · 2/2 P-INV", 150, 156, muted, 8);
+    pane(274, 8, 120, 158, "FTA MCS · WEIBULL");
+    const top = [334, 34];
+    const mcs = [[294, 68], [334, 68], [374, 68]];
+    const act = Math.floor(t * 1.1) % 3;
+    for (let k = 0; k < 3; k++) {
+      path([top, mcs[k]], k === act ? accent : border, k === act ? 1.7 : 1.0);
+      rect(mcs[k][0] - 8, mcs[k][1] - 5, 16, 10, k === act ? accent : ok);
+    }
+    rect(top[0] - 12, top[1] - 6, 24, 12, fault);
+    const wr = [], wh = [];
+    for (let i = 0; i <= 14; i++) {
+      const u = i / 14;
+      wr.push([286 + u * 96, 104 + 42 * (1 - Math.exp(-Math.pow(u * 1.4, 2.2)))]);
+      wh.push([286 + u * 96, 146 - 36 * Math.pow(u, 1.2)]);
+    }
+    path(wr, ok, 1.5);
+    path(wh, accent, 1.5);
+    label("P=0.0196 · A=99.89%", 280, 156, muted, 8);
+  } else if (id === "channel_code") {
+    pane(6, 8, 126, 76, "QC-LDPC TANNER BP");
+    for (let i = 0; i < 6; i++) {
+      const vx = 18 + i * 20;
+      const cx = 28 + (i % 4) * 28;
+      path([[vx, 32], [cx, 60]], i % 2 === 0 ? accent : accent2, 1.0);
+      path([[vx, 32], [28 + ((i + 1) % 4) * 28, 60]], border, 0.8);
+      rect(vx - 3, 29, 6, 6, i === Math.floor(t * 2) % 6 ? accent : ok);
+    }
+    for (let j = 0; j < 4; j++) rect(24 + j * 28, 56, 8, 8, accent2);
+    label("LAYER 4 IT · Hx=0", 16, 77, muted, 8);
+    pane(6, 92, 126, 74, "POLAR CA-SCL L=8");
+    const pz = [];
+    for (let i = 0; i <= 16; i++) {
+      const u = i / 16;
+      const z = 1 / (1 + Math.exp(-(u - 0.5) * 14));
+      pz.push([16 + u * 104, 150 - z * 34]);
+    }
+    path(pz, ok, 1.7);
+    rect(68, 114, 1.5, 38, accent);
+    label("N=256 · CRC-11 PASS", 16, 158, muted, 8);
+    pane(140, 8, 126, 158, "TURBO EXIT · BCJR");
+    const c1 = [], c2 = [];
+    for (let i = 0; i <= 14; i++) {
+      const u = i / 14;
+      c1.push([154 + u * 98, 144 - Math.pow(u, 0.42) * 102]);
+      c2.push([154 + Math.pow(u, 0.42) * 98, 144 - u * 102]);
+    }
+    path(c1, accent2, 1.4);
+    path(c2, ok, 1.4);
+    const stair = [[154, 144], [154, 98], [194, 98], [194, 58], [238, 58], [238, 42], [252, 42]];
+    const stepN = Math.max(2, 2 + (Math.floor(t * 1.8) % (stair.length - 1)));
+    path(stair.slice(0, stepN), accent, 1.6);
+    label("LOG-MAP · I_E=1.000", 150, 156, muted, 8);
+    pane(274, 8, 120, 158, "FOUNTAIN GF(2) LT");
+    for (let r = 0; r < 7; r++) {
+      for (let c = 0; c < 8; c++) {
+        const bit = ((r * 5 + c * 3 + Math.floor(t)) % 5) === 0 || (r === c);
+        if (bit) rect(286 + c * 12, 32 + r * 12, 8, 8, r < 2 ? accent2 : (c >= 6 ? accent : ok));
+      }
+    }
+    const rip = [];
+    for (let i = 0; i <= 12; i++) {
+      const u = i / 12;
+      rip.push([286 + u * 96, 146 - 20 * Math.abs(Math.sin(u * 4.2 + t * 0.7)) * (1 - 0.5 * u)]);
+    }
+    path(rip, ok, 1.5);
+    label("42% DROP · +0% OH", 282, 156, muted, 8);
+  } else if (id === "manifold_opt") {
+    // PostIndustrial 2D Optimization Instrument: QP level-sets + Mehrotra central path + Gomory cuts
+    panel(18, 22, 212, 124, surface, border);
+    panel(242, 22, 140, 124, surface, border);
+    // 2D quadratic level-set contours (left well)
+    ctx.strokeStyle = border; ctx.lineWidth = 1;
+    for (let r = 1; r <= 4; r++) {
+      ctx.beginPath();
+      ctx.ellipse(128, 86, r * 22, r * 14, -0.32, 0, TAU);
+      ctx.stroke();
+    }
+    // Inequality constraint half-plane walls
+    path([[34, 132], [216, 46]], accent2, 1.3);
+    path([[46, 36], [194, 134]], muted, 1.1);
+    // Mehrotra central path converging to KKT optimum
+    const cp = [];
+    for (let i = 0; i <= 12; i++) {
+      const u = i / 12;
+      cp.push([54 + u * 86 + Math.sin(u * Math.PI) * 14, 122 - u * 48 - Math.sin(u * Math.PI + t * 0.7) * 6]);
+    }
+    path(cp, accent, 2.0);
+    rect(137, 71, 6, 6, accent);
+    // Right well: Integer lattice + Gomory cut hyperplane
+    for (let gx = 0; gx < 5; gx++) {
+      for (let gy = 0; gy < 4; gy++) {
+        const px = 262 + gx * 24, py = 44 + gy * 24;
+        rect(px - 2, py - 2, 4, 4, (gx === 3 && gy === 1) ? ok : muted);
+      }
+    }
+    path([[254, 108], [364, 42]], accent, 1.6);
+    path([[258, 120], [312, 36], [366, 98], [258, 120]], accent2, 1.2);
+    label("IPM QP · LORENTZ CONE · GOMORY MILP · FLOW", 58, 162, muted, 8);
   } else if (id === "kinetic_board") {
     const chars = "BLOODMAGIC09";
     const flip = Math.floor(t * 3.2) % 12;
@@ -2175,7 +2284,7 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     const cx = 198, cy = 88;
     for (let r = 1; r <= 4; r++) {
       ctx.beginPath(); ctx.arc(cx, cy, r * 22, 0, TAU);
-      ctx.strokeStyle = "rgba(77, 226, 255, 0.25)"; ctx.lineWidth = 1; ctx.stroke();
+      ctx.strokeStyle = "rgba(156, 203, 219, 0.25)"; ctx.lineWidth = 1; ctx.stroke();
     }
     const ang = (t * 1.4) % TAU;
     path([[cx, cy], [cx + Math.cos(ang) * 92, cy + Math.sin(ang) * 92]], ok, 2.0);
@@ -2184,7 +2293,7 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
       const rad = 28 + 52 * Math.abs(Math.sin(i * 1.7)) + 8 * Math.cos(i * 3.1);
       const da = ((ang - a) % TAU + TAU) % TAU;
       const fade = Math.max(0.15, 1 - da / 3.4);
-      ctx.fillStyle = da < 0.7 ? ok : `rgba(77, 226, 255, ${fade.toFixed(2)})`;
+      ctx.fillStyle = da < 0.7 ? ok : `rgba(156, 203, 219, ${fade.toFixed(2)})`;
       ctx.fillRect(cx + Math.cos(a) * rad - 2, cy + Math.sin(a) * rad - 2, 3.5, 3.5);
     }
     label("VOLUMETRIC LIDAR · ACOUSTIC PING DECAY", 68, 162, muted, 8);
@@ -2254,7 +2363,7 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     const hole = [[134, 66], [192, 64], [198, 102], [138, 104], [134, 66]];
     // Earcut triangulation chords
     const chords = [[outer[0], hole[0]], [outer[1], hole[1]], [outer[2], hole[1]], [outer[2], hole[2]], [outer[3], hole[2]], [outer[4], hole[3]], [outer[5], hole[0]], [outer[5], hole[3]]];
-    for (const [a, b] of chords) path([a, b], "rgba(77, 226, 255, 0.38)", 1.0);
+    for (const [a, b] of chords) path([a, b], "rgba(156, 203, 219, 0.38)", 1.0);
     path(outer, accent, 2.0);
     path(hole, ok, 1.8);
     // Animated cubic bezier handle on right
