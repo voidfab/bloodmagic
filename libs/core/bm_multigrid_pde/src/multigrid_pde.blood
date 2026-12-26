@@ -1,0 +1,1733 @@
+// SPDX-License-Identifier: MIT
+namespace bm_multigrid_pde
+
+/// Minimum supported fine grid dimension (`N = 2^2 + 1 = 5`).
+pub const MIN_FINE_N: u64 = 5u64
+/// Coarsest supported grid dimension (`N = 2^1 + 1 = 3`, 1 interior unknown).
+pub const COARSEST_GRID_N: u64 = 3u64
+/// Alternate exact-solved coarsest grid dimension (`N = 2^2 + 1 = 5`, 9 interior unknowns).
+pub const COARSEST_GRID_5: u64 = 5u64
+/// Maximum supported fine grid dimension (`N = 2^8 + 1 = 257`).
+pub const MAX_FINE_N: u64 = 257u64
+/// Optimal 2D high-frequency damping weight for Weighted Jacobi (`4/5`).
+pub const OPTIMAL_JACOBI_OMEGA: f64 = 0.8f64
+/// Default pre-smoothing sweeps per multigrid level.
+pub const DEFAULT_PRE_SWEEPS: u64 = 2u64
+/// Default post-smoothing sweeps per multigrid level.
+pub const DEFAULT_POST_SWEEPS: u64 = 1u64
+/// Default relative residual tolerance for iterative multigrid solves.
+pub const DEFAULT_TOL: f64 = 1.0e-10f64
+/// Default maximum multigrid cycles for iterative solves.
+pub const DEFAULT_MAX_CYCLES: u64 = 64u64
+/// Maximum supported smoothing sweeps in a single call.
+pub const MAX_SWEEPS: u64 = 100000u64
+
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const COARSE5_N: u64 = 9u64
+priv const COARSE5_MAT_LEN: u64 = 81u64
+priv const PIVOT_MIN: f64 = 1.0e-15f64
+priv const GAMMA_V: u64 = 1u64
+priv const GAMMA_W: u64 = 2u64
+
+/// Fail-closed errors returned by `bm_multigrid_pde` construction, transfer, and solver APIs.
+@derive(Copy, Eq, Show)
+pub enum MgError {
+    InvalidGridSize,
+    InvalidCoarsestSize,
+    InvalidPdeParameter,
+    InvalidSmootherParameter,
+    InvalidTolerance,
+    InvalidLevel,
+    IndexOutOfBounds,
+    DimensionMismatch,
+    NonFiniteInput,
+    ZeroIterations,
+    SingularCoarseSystem,
+}
+
+/// Returns a stable lowercase snake_case label for `err`.
+pub fn MgError.as_str(err: MgError) -> str {
+    match err {
+        .InvalidGridSize => "invalid_grid_size",
+        .InvalidCoarsestSize => "invalid_coarsest_size",
+        .InvalidPdeParameter => "invalid_pde_parameter",
+        .InvalidSmootherParameter => "invalid_smoother_parameter",
+        .InvalidTolerance => "invalid_tolerance",
+        .InvalidLevel => "invalid_level",
+        .IndexOutOfBounds => "index_out_of_bounds",
+        .DimensionMismatch => "dimension_mismatch",
+        .NonFiniteInput => "non_finite_input",
+        .ZeroIterations => "zero_iterations",
+        .SingularCoarseSystem => "singular_coarse_system",
+    }
+}
+
+/// 2D elliptic PDE operator on `[0, 1]^2` with Dirichlet boundary conditions.
+@derive(Copy)
+pub enum PdeKind {
+    /// Poisson equation: `-u_xx - u_yy = f`.
+    Poisson2D,
+    /// Screened Helmholtz equation: `-u_xx - u_yy + k_sq * u = f` (`k_sq >= 0`).
+    Helmholtz2D { k_sq: f64 },
+    /// Anisotropic diffusion equation: `-u_xx - eps * u_yy = f` (`eps > 0`).
+    Anisotropic2D { eps: f64 },
+}
+
+/// Returns a stable lowercase identifier for `pde`.
+pub fn PdeKind.as_str(pde: PdeKind) -> str {
+    match pde {
+        .Poisson2D => "poisson_2d",
+        .Helmholtz2D { k_sq: _ } => "helmholtz_2d",
+        .Anisotropic2D { eps: _ } => "anisotropic_2d",
+    }
+}
+
+/// Smoothing operator used on each multigrid level.
+@derive(Copy, Eq, Show)
+pub enum SmootherKind {
+    /// Red-Black Gauss-Seidel (optimal 2D smoothing factor `0.25`).
+    RedBlackGs,
+    /// Weighted Jacobi with damping parameter `omega` (default `4/5 = 0.8`).
+    WeightedJacobi,
+    /// Line/Zebra Gauss-Seidel along the strong-coupling axis for anisotropic robustness.
+    LineZebra,
+}
+
+/// Returns a stable lowercase identifier for `smoother`.
+pub fn SmootherKind.as_str(smoother: SmootherKind) -> str {
+    match smoother {
+        .RedBlackGs => "rbgs",
+        .WeightedJacobi => "wjacobi",
+        .LineZebra => "line_zebra",
+    }
+}
+
+/// Multigrid cycle schedule.
+@derive(Copy, Eq, Show)
+pub enum CycleKind {
+    VCycle,
+    WCycle,
+    FullMultigrid,
+}
+
+/// Returns a stable lowercase identifier for `cycle`.
+pub fn CycleKind.as_str(cycle: CycleKind) -> str {
+    match cycle {
+        .VCycle => "v_cycle",
+        .WCycle => "w_cycle",
+        .FullMultigrid => "fmg",
+    }
+}
+
+/// Configuration for building a preallocated `MgHierarchy`.
+@derive(Copy)
+pub struct MgConfig {
+    pub fine_n: u64,
+    pub coarsest_n: u64,
+    pub pde: PdeKind,
+    pub smoother: SmootherKind,
+    pub nu1: u64,
+    pub nu2: u64,
+    pub jacobi_omega: f64,
+}
+
+/// Builds a default 2D Poisson V(2,1) Red-Black Gauss-Seidel configuration for grid size `fine_n`.
+pub fn MgConfig.default_poisson(fine_n: u64) -> MgConfig {
+    MgConfig {
+        fine_n: fine_n,
+        coarsest_n: COARSEST_GRID_N,
+        pde: .Poisson2D,
+        smoother: .RedBlackGs,
+        nu1: DEFAULT_PRE_SWEEPS,
+        nu2: DEFAULT_POST_SWEEPS,
+        jacobi_omega: OPTIMAL_JACOBI_OMEGA,
+    }
+}
+
+/// Residual norms on a grid level.
+@derive(Copy)
+pub struct ResidualNorms {
+    /// Scaled discrete L2 norm: `h * sqrt(sum r_ij^2)` over interior nodes.
+    pub l2: f64,
+    /// Maximum absolute interior residual.
+    pub linf: f64,
+    /// Unscaled Euclidean norm: `sqrt(sum r_ij^2)` over interior nodes.
+    pub euclid_l2: f64,
+}
+
+/// Discretization or algebraic error norms against an exact reference vector.
+@derive(Copy)
+pub struct ErrorNorms {
+    /// Scaled discrete L2 error: `h * sqrt(sum (u_ij - exact_ij)^2)`.
+    pub l2: f64,
+    /// Maximum absolute pointwise error across the entire grid.
+    pub linf: f64,
+    /// Maximum absolute value of the reference solution.
+    pub max_abs_exact: f64,
+    /// Relative discrete L2 error (`l2 / exact_l2`, or `0.0` when `exact_l2 == 0`).
+    pub rel_l2: f64,
+}
+
+/// Telemetry returned by a single `v_cycle` or `w_cycle` execution.
+@derive(Copy)
+pub struct CycleMetrics {
+    pub residual_before_l2: f64,
+    pub residual_after_l2: f64,
+    pub residual_after_linf: f64,
+    pub convergence_factor: f64,
+    pub work_units: f64,
+}
+
+/// Summary report returned by `solve_v_cycles`, `solve_w_cycles`, `solve_fmg`, and standalone smoother runs.
+pub struct MgSolveReport {
+    pub converged: bool,
+    pub cycles: u64,
+    pub initial_residual_l2: f64,
+    pub final_residual_l2: f64,
+    pub final_residual_linf: f64,
+    pub relative_residual: f64,
+    pub avg_convergence_factor: f64,
+    pub asymptotic_factor: f64,
+    pub work_units: f64,
+}
+
+/// Preallocated flat-slab multi-level 2D geometric multigrid hierarchy.
+pub struct MgHierarchy {
+    pub fine_n: u64,
+    pub coarsest_n: u64,
+    pub num_levels: u64,
+    pub pde: PdeKind,
+    pub smoother: SmootherKind,
+    pub nu1: u64,
+    pub nu2: u64,
+    pub jacobi_omega: f64,
+    pub level_n: Vec<u64>,
+    pub level_offset: Vec<u64>,
+    pub level_h: Vec<f64>,
+    pub u_slab: Vec<f64>,
+    pub f_slab: Vec<f64>,
+    pub r_slab: Vec<f64>,
+    pub line_c: Vec<f64>,
+    pub line_d: Vec<f64>,
+    pub coarse_mat: Vec<f64>,
+    pub coarse_rhs: Vec<f64>,
+    pub cycle_rem: Vec<u64>,
+    pub cycles_executed: u64,
+    pub total_work_units: f64,
+    pub last_residual_l2: f64,
+    pub last_residual_linf: f64,
+}
+
+@derive(Copy)
+priv struct StencilCoeffs {
+    ax: f64,
+    ay: f64,
+    ac: f64,
+    inv_ac: f64,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_power_of_two_plus_one(n: u64) -> bool {
+    if n < COARSEST_GRID_N {
+        return false
+    }
+    let m = n - 1u64
+    (m & (m - 1u64)) == 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn validate_pde(pde: PdeKind) -> Result<u64, MgError> {
+    match pde {
+        .Poisson2D => .Ok(0u64),
+        .Helmholtz2D { k_sq } => {
+            if !std.f64.is_finite(k_sq) || k_sq < 0.0f64 {
+                return .Err(.InvalidPdeParameter)
+            }
+            .Ok(1u64)
+        },
+        .Anisotropic2D { eps } => {
+            if !std.f64.is_finite(eps) || eps <= 0.0f64 {
+                return .Err(.InvalidPdeParameter)
+            }
+            .Ok(2u64)
+        },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stencil_for_level(pde: PdeKind, h: f64) -> StencilCoeffs {
+    let inv_h2 = 1.0f64 / (h * h)
+    match pde {
+        .Poisson2D => {
+            let ac = 4.0f64 * inv_h2
+            StencilCoeffs { ax: inv_h2, ay: inv_h2, ac: ac, inv_ac: 1.0f64 / ac }
+        },
+        .Helmholtz2D { k_sq } => {
+            let ac = 4.0f64 * inv_h2 + k_sq
+            StencilCoeffs { ax: inv_h2, ay: inv_h2, ac: ac, inv_ac: 1.0f64 / ac }
+        },
+        .Anisotropic2D { eps } => {
+            let ax = inv_h2
+            let ay = eps * inv_h2
+            let ac = 2.0f64 * ax + 2.0f64 * ay
+            StencilCoeffs { ax: ax, ay: ay, ac: ac, inv_ac: 1.0f64 / ac }
+        },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn level_work_weight(h: MgHierarchy, level: u64) -> f64 {
+    let n0 = h.fine_n - 2u64
+    let nl = h.level_n[level] - 2u64
+    let fine_pts = (n0 * n0).to_f64()
+    let lvl_pts = (nl * nl).to_f64()
+    lvl_pts / fine_pts
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_level_u_inner(mut h: MgHierarchy, level: u64) {
+    let n = h.level_n[level]
+    let off = h.level_offset[level]
+    let count = n * n
+    for idx in 0u64..count {
+        h.u_slab[off + idx] = 0.0f64
+    }
+}
+
+/// Allocates a multi-level `MgHierarchy` for `fine_n = 2^k + 1` (`5..=257`) with default RBGS V(2,1) settings.
+pub fn MgHierarchy.new(fine_n: u64, pde: PdeKind) -> Result<MgHierarchy, MgError> {
+    let cfg = MgConfig {
+        fine_n: fine_n,
+        coarsest_n: COARSEST_GRID_N,
+        pde: pde,
+        smoother: .RedBlackGs,
+        nu1: DEFAULT_PRE_SWEEPS,
+        nu2: DEFAULT_POST_SWEEPS,
+        jacobi_omega: OPTIMAL_JACOBI_OMEGA,
+    }
+    MgHierarchy.with_config(cfg)
+}
+
+/// Allocates a preallocated flat-slab `MgHierarchy` from an explicit `MgConfig`.
+pub fn MgHierarchy.with_config(cfg: MgConfig) -> Result<MgHierarchy, MgError> {
+    if cfg.fine_n < MIN_FINE_N || cfg.fine_n > MAX_FINE_N || !is_power_of_two_plus_one(cfg.fine_n) {
+        return .Err(.InvalidGridSize)
+    }
+    if cfg.coarsest_n != COARSEST_GRID_N && cfg.coarsest_n != COARSEST_GRID_5 {
+        return .Err(.InvalidCoarsestSize)
+    }
+    if cfg.coarsest_n > cfg.fine_n {
+        return .Err(.InvalidCoarsestSize)
+    }
+    let _ = validate_pde(cfg.pde)?
+    if !std.f64.is_finite(cfg.jacobi_omega) || cfg.jacobi_omega <= 0.0f64 || cfg.jacobi_omega >= 2.0f64 {
+        return .Err(.InvalidSmootherParameter)
+    }
+    if cfg.nu1 > MAX_SWEEPS || cfg.nu2 > MAX_SWEEPS || (cfg.nu1 == 0u64 && cfg.nu2 == 0u64) {
+        return .Err(.InvalidSmootherParameter)
+    }
+
+    let level_n: Vec<u64> = Vec.with_capacity<u64>(10u64)
+    let level_offset: Vec<u64> = Vec.with_capacity<u64>(10u64)
+    let level_h: Vec<f64> = Vec.with_capacity<f64>(10u64)
+    let cur = cfg.fine_n
+    let total_cells = 0u64
+    let building = true
+    while building {
+        level_n.push(cur)
+        level_offset.push(total_cells)
+        level_h.push(1.0f64 / (cur - 1u64).to_f64())
+        total_cells += cur * cur
+        if cur == cfg.coarsest_n {
+            building = false
+        } else {
+            cur = (cur - 1u64) / 2u64 + 1u64
+        }
+    }
+
+    let num_levels = level_n.len()
+    let u_slab: Vec<f64> = Vec.with_capacity<f64>(total_cells)
+    let f_slab: Vec<f64> = Vec.with_capacity<f64>(total_cells)
+    let r_slab: Vec<f64> = Vec.with_capacity<f64>(total_cells)
+    for _i in 0u64..total_cells {
+        u_slab.push(0.0f64)
+        f_slab.push(0.0f64)
+        r_slab.push(0.0f64)
+    }
+
+    let line_c: Vec<f64> = Vec.with_capacity<f64>(cfg.fine_n)
+    let line_d: Vec<f64> = Vec.with_capacity<f64>(cfg.fine_n)
+    for _i in 0u64..cfg.fine_n {
+        line_c.push(0.0f64)
+        line_d.push(0.0f64)
+    }
+
+    let coarse_mat: Vec<f64> = Vec.with_capacity<f64>(COARSE5_MAT_LEN)
+    for _i in 0u64..COARSE5_MAT_LEN {
+        coarse_mat.push(0.0f64)
+    }
+    let coarse_rhs: Vec<f64> = Vec.with_capacity<f64>(COARSE5_N)
+    for _i in 0u64..COARSE5_N {
+        coarse_rhs.push(0.0f64)
+    }
+
+    let cycle_rem: Vec<u64> = Vec.with_capacity<u64>(num_levels)
+    for _i in 0u64..num_levels {
+        cycle_rem.push(0u64)
+    }
+
+    .Ok(MgHierarchy {
+        fine_n: cfg.fine_n,
+        coarsest_n: cfg.coarsest_n,
+        num_levels: num_levels,
+        pde: cfg.pde,
+        smoother: cfg.smoother,
+        nu1: cfg.nu1,
+        nu2: cfg.nu2,
+        jacobi_omega: cfg.jacobi_omega,
+        level_n: level_n,
+        level_offset: level_offset,
+        level_h: level_h,
+        u_slab: u_slab,
+        f_slab: f_slab,
+        r_slab: r_slab,
+        line_c: line_c,
+        line_d: line_d,
+        coarse_mat: coarse_mat,
+        coarse_rhs: coarse_rhs,
+        cycle_rem: cycle_rem,
+        cycles_executed: 0u64,
+        total_work_units: 0.0f64,
+        last_residual_l2: 0.0f64,
+        last_residual_linf: 0.0f64,
+    })
+}
+
+/// Zeroes all solution, RHS, residual slabs, and counters with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn mg_reset(mut h: MgHierarchy) {
+    for x in mut h.u_slab {
+        x = 0.0f64
+    }
+    for x in mut h.f_slab {
+        x = 0.0f64
+    }
+    for x in mut h.r_slab {
+        x = 0.0f64
+    }
+    h.cycles_executed = 0u64
+    h.total_work_units = 0.0f64
+    h.last_residual_l2 = 0.0f64
+    h.last_residual_linf = 0.0f64
+}
+
+/// Zeroes only the interior of the finest solution grid while preserving Dirichlet boundaries and RHS.
+@budget(max_heap_allocs: 0)
+pub fn mg_zero_interior(mut h: MgHierarchy) {
+    let n = h.fine_n
+    for j in 1u64..(n - 1u64) {
+        let row = j * n
+        for i in 1u64..(n - 1u64) {
+            h.u_slab[row + i] = 0.0f64
+        }
+    }
+    h.cycles_executed = 0u64
+    h.total_work_units = 0.0f64
+    h.last_residual_l2 = 0.0f64
+    h.last_residual_linf = 0.0f64
+}
+
+/// Updates the active smoother without reallocating.
+@budget(max_heap_allocs: 0)
+pub fn mg_set_smoother(mut h: MgHierarchy, smoother: SmootherKind) {
+    h.smoother = smoother
+}
+
+/// Updates pre- and post-smoothing sweep counts `(nu1, nu2)` without reallocating.
+@budget(max_heap_allocs: 0)
+pub fn mg_set_cycle_sweeps(mut h: MgHierarchy, nu1: u64, nu2: u64) -> Result<u64, MgError> {
+    if nu1 > MAX_SWEEPS || nu2 > MAX_SWEEPS || (nu1 == 0u64 && nu2 == 0u64) {
+        return .Err(.InvalidSmootherParameter)
+    }
+    h.nu1 = nu1
+    h.nu2 = nu2
+    .Ok(nu1 + nu2)
+}
+
+/// Updates the Weighted Jacobi damping parameter `omega` (`0 < omega < 2`).
+@budget(max_heap_allocs: 0)
+pub fn mg_set_jacobi_omega(mut h: MgHierarchy, omega: f64) -> Result<u64, MgError> {
+    if !std.f64.is_finite(omega) || omega <= 0.0f64 || omega >= 2.0f64 {
+        return .Err(.InvalidSmootherParameter)
+    }
+    h.jacobi_omega = omega
+    .Ok(1u64)
+}
+
+/// Sets `u(i, j) = val` on the finest grid (`0 <= i, j < fine_n`).
+@budget(max_heap_allocs: 0)
+pub fn mg_set_u(mut h: MgHierarchy, i: u64, j: u64, val: f64) -> Result<u64, MgError> {
+    if i >= h.fine_n || j >= h.fine_n {
+        return .Err(.IndexOutOfBounds)
+    }
+    if !std.f64.is_finite(val) {
+        return .Err(.NonFiniteInput)
+    }
+    let idx = j * h.fine_n + i
+    h.u_slab[idx] = val
+    .Ok(idx)
+}
+
+/// Reads `u(i, j)` from the finest grid (`0 <= i, j < fine_n`).
+@budget(max_heap_allocs: 0)
+pub fn mg_get_u(h: MgHierarchy, i: u64, j: u64) -> Result<f64, MgError> {
+    if i >= h.fine_n || j >= h.fine_n {
+        return .Err(.IndexOutOfBounds)
+    }
+    .Ok(h.u_slab[j * h.fine_n + i])
+}
+
+/// Sets `f(i, j) = val` on the finest grid (`0 <= i, j < fine_n`).
+@budget(max_heap_allocs: 0)
+pub fn mg_set_f(mut h: MgHierarchy, i: u64, j: u64, val: f64) -> Result<u64, MgError> {
+    if i >= h.fine_n || j >= h.fine_n {
+        return .Err(.IndexOutOfBounds)
+    }
+    if !std.f64.is_finite(val) {
+        return .Err(.NonFiniteInput)
+    }
+    let idx = j * h.fine_n + i
+    h.f_slab[idx] = val
+    .Ok(idx)
+}
+
+/// Reads `f(i, j)` from the finest grid (`0 <= i, j < fine_n`).
+@budget(max_heap_allocs: 0)
+pub fn mg_get_f(h: MgHierarchy, i: u64, j: u64) -> Result<f64, MgError> {
+    if i >= h.fine_n || j >= h.fine_n {
+        return .Err(.IndexOutOfBounds)
+    }
+    .Ok(h.f_slab[j * h.fine_n + i])
+}
+
+/// Loads a row-major `fine_n * fine_n` RHS vector into level 0 with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn mg_load_rhs(mut h: MgHierarchy, rhs: Vec<f64>) -> Result<u64, MgError> {
+    let expected = h.fine_n * h.fine_n
+    if rhs.len() != expected {
+        return .Err(.DimensionMismatch)
+    }
+    for idx in 0u64..expected {
+        if !std.f64.is_finite(rhs[idx]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    for idx in 0u64..expected {
+        h.f_slab[idx] = rhs[idx]
+    }
+    .Ok(expected)
+}
+
+/// Loads a row-major `fine_n * fine_n` initial solution (including Dirichlet boundaries) into level 0.
+@budget(max_heap_allocs: 0)
+pub fn mg_load_u(mut h: MgHierarchy, u_init: Vec<f64>) -> Result<u64, MgError> {
+    let expected = h.fine_n * h.fine_n
+    if u_init.len() != expected {
+        return .Err(.DimensionMismatch)
+    }
+    for idx in 0u64..expected {
+        if !std.f64.is_finite(u_init[idx]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    for idx in 0u64..expected {
+        h.u_slab[idx] = u_init[idx]
+    }
+    .Ok(expected)
+}
+
+/// Copies only the outer Dirichlet boundary nodes of `bc` (`fine_n * fine_n`) onto level 0 `u`.
+@budget(max_heap_allocs: 0)
+pub fn mg_set_dirichlet_boundary(mut h: MgHierarchy, bc: Vec<f64>) -> Result<u64, MgError> {
+    let n = h.fine_n
+    let expected = n * n
+    if bc.len() != expected {
+        return .Err(.DimensionMismatch)
+    }
+    for i in 0u64..n {
+        let top = (n - 1u64) * n + i
+        if !std.f64.is_finite(bc[i]) || !std.f64.is_finite(bc[top]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    for j in 0u64..n {
+        let left = j * n
+        let right = left + (n - 1u64)
+        if !std.f64.is_finite(bc[left]) || !std.f64.is_finite(bc[right]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    for i in 0u64..n {
+        h.u_slab[i] = bc[i]
+        let top = (n - 1u64) * n + i
+        h.u_slab[top] = bc[top]
+    }
+    for j in 0u64..n {
+        let left = j * n
+        let right = left + (n - 1u64)
+        h.u_slab[left] = bc[left]
+        h.u_slab[right] = bc[right]
+    }
+    .Ok(4u64 * (n - 1u64))
+}
+
+/// Sets every Dirichlet boundary node on level 0 to the constant value `val`.
+@budget(max_heap_allocs: 0)
+pub fn mg_set_constant_boundary(mut h: MgHierarchy, val: f64) -> Result<u64, MgError> {
+    if !std.f64.is_finite(val) {
+        return .Err(.NonFiniteInput)
+    }
+    let n = h.fine_n
+    for i in 0u64..n {
+        h.u_slab[i] = val
+        h.u_slab[(n - 1u64) * n + i] = val
+    }
+    for j in 0u64..n {
+        h.u_slab[j * n] = val
+        h.u_slab[j * n + (n - 1u64)] = val
+    }
+    .Ok(4u64 * (n - 1u64))
+}
+
+/// Returns a newly allocated copy of the finest level solution vector (`fine_n * fine_n`).
+pub fn mg_fine_u_copy(h: MgHierarchy) -> Vec<f64> {
+    let count = h.fine_n * h.fine_n
+    let out: Vec<f64> = Vec.with_capacity<f64>(count)
+    for idx in 0u64..count {
+        out.push(h.u_slab[idx])
+    }
+    out
+}
+
+// ============================================================================
+// Smoothers (Zero-Alloc Hot Paths)
+// ============================================================================
+
+/// Performs `sweeps` in-place Red-Black Gauss-Seidel smoothing sweeps on `level`.
+@budget(max_heap_allocs: 0)
+pub fn rbgs_smooth(mut h: MgHierarchy, level: u64, sweeps: u64) -> Result<u64, MgError> {
+    if level >= h.num_levels {
+        return .Err(.InvalidLevel)
+    }
+    if sweeps > MAX_SWEEPS {
+        return .Err(.InvalidSmootherParameter)
+    }
+    let n = h.level_n[level]
+    let off = h.level_offset[level]
+    let st = stencil_for_level(h.pde, h.level_h[level])
+    let ax = st.ax
+    let ay = st.ay
+    let inv_ac = st.inv_ac
+
+    for _s in 0u64..sweeps {
+        // Red sweep: (i + j) even
+        for j in 1u64..(n - 1u64) {
+            let row = off + j * n
+            let start_i = if (j & 1u64) == 0u64 { 2u64 } else { 1u64 }
+            let i = start_i
+            while i < n - 1u64 {
+                let idx = row + i
+                let rhs = h.f_slab[idx]
+                    + ax * (h.u_slab[idx - 1u64] + h.u_slab[idx + 1u64])
+                    + ay * (h.u_slab[idx - n] + h.u_slab[idx + n])
+                h.u_slab[idx] = rhs * inv_ac
+                i += 2u64
+            }
+        }
+        // Black sweep: (i + j) odd
+        for j in 1u64..(n - 1u64) {
+            let row = off + j * n
+            let start_i = if (j & 1u64) == 0u64 { 1u64 } else { 2u64 }
+            let i = start_i
+            while i < n - 1u64 {
+                let idx = row + i
+                let rhs = h.f_slab[idx]
+                    + ax * (h.u_slab[idx - 1u64] + h.u_slab[idx + 1u64])
+                    + ay * (h.u_slab[idx - n] + h.u_slab[idx + n])
+                h.u_slab[idx] = rhs * inv_ac
+                i += 2u64
+            }
+        }
+    }
+    .Ok(sweeps)
+}
+
+/// Performs `sweeps` Weighted Jacobi smoothing sweeps on `level` using `omega` (`0 < omega < 2`).
+@budget(max_heap_allocs: 0)
+pub fn wjacobi_smooth(mut h: MgHierarchy, level: u64, sweeps: u64, omega: f64) -> Result<u64, MgError> {
+    if level >= h.num_levels {
+        return .Err(.InvalidLevel)
+    }
+    if sweeps > MAX_SWEEPS || !std.f64.is_finite(omega) || omega <= 0.0f64 || omega >= 2.0f64 {
+        return .Err(.InvalidSmootherParameter)
+    }
+    let n = h.level_n[level]
+    let off = h.level_offset[level]
+    let st = stencil_for_level(h.pde, h.level_h[level])
+    let ax = st.ax
+    let ay = st.ay
+    let inv_ac = st.inv_ac
+    let one_minus_w = 1.0f64 - omega
+
+    for _s in 0u64..sweeps {
+        for j in 1u64..(n - 1u64) {
+            let row = off + j * n
+            for i in 1u64..(n - 1u64) {
+                let idx = row + i
+                let u_gs = (h.f_slab[idx]
+                    + ax * (h.u_slab[idx - 1u64] + h.u_slab[idx + 1u64])
+                    + ay * (h.u_slab[idx - n] + h.u_slab[idx + n])) * inv_ac
+                h.r_slab[idx] = one_minus_w * h.u_slab[idx] + omega * u_gs
+            }
+        }
+        for j in 1u64..(n - 1u64) {
+            let row = off + j * n
+            for i in 1u64..(n - 1u64) {
+                let idx = row + i
+                h.u_slab[idx] = h.r_slab[idx]
+            }
+        }
+    }
+    .Ok(sweeps)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn solve_x_line(mut h: MgHierarchy, off: u64, n: u64, j: u64, st: StencilCoeffs) {
+    let m = n - 2u64
+    let row = off + j * n
+    let ax = st.ax
+    let ay = st.ay
+    let ac = st.ac
+    let neg_ax = 0.0f64 - ax
+
+    // Forward Thomas sweep on strictly diagonally dominant tridiagonal system (-ax, ac, -ax)
+    let rhs0 = h.f_slab[row + 1u64]
+        + ay * (h.u_slab[row + 1u64 - n] + h.u_slab[row + 1u64 + n])
+        + ax * h.u_slab[row]
+    let rhs0_adj = if m == 1u64 { rhs0 + ax * h.u_slab[row + n - 1u64] } else { rhs0 }
+    h.line_c[0u64] = neg_ax / ac
+    h.line_d[0u64] = rhs0_adj / ac
+
+    for k in 1u64..m {
+        let i = k + 1u64
+        let idx = row + i
+        let rhs = h.f_slab[idx] + ay * (h.u_slab[idx - n] + h.u_slab[idx + n])
+        let rhs_adj = if k + 1u64 == m { rhs + ax * h.u_slab[row + n - 1u64] } else { rhs }
+        let denom = ac - neg_ax * h.line_c[k - 1u64]
+        let inv_d = 1.0f64 / denom
+        h.line_c[k] = neg_ax * inv_d
+        h.line_d[k] = (rhs_adj - neg_ax * h.line_d[k - 1u64]) * inv_d
+    }
+
+    // Back substitution
+    let last = m - 1u64
+    h.u_slab[row + m] = h.line_d[last]
+    for step in 1u64..m {
+        let k = last - step
+        h.u_slab[row + k + 1u64] = h.line_d[k] - h.line_c[k] * h.u_slab[row + k + 2u64]
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn solve_y_line(mut h: MgHierarchy, off: u64, n: u64, i: u64, st: StencilCoeffs) {
+    let m = n - 2u64
+    let ax = st.ax
+    let ay = st.ay
+    let ac = st.ac
+    let neg_ay = 0.0f64 - ay
+
+    let idx0 = off + n + i
+    let rhs0 = h.f_slab[idx0]
+        + ax * (h.u_slab[idx0 - 1u64] + h.u_slab[idx0 + 1u64])
+        + ay * h.u_slab[off + i]
+    let rhs0_adj = if m == 1u64 { rhs0 + ay * h.u_slab[off + (n - 1u64) * n + i] } else { rhs0 }
+    h.line_c[0u64] = neg_ay / ac
+    h.line_d[0u64] = rhs0_adj / ac
+
+    for k in 1u64..m {
+        let j = k + 1u64
+        let idx = off + j * n + i
+        let rhs = h.f_slab[idx] + ax * (h.u_slab[idx - 1u64] + h.u_slab[idx + 1u64])
+        let rhs_adj = if k + 1u64 == m { rhs + ay * h.u_slab[off + (n - 1u64) * n + i] } else { rhs }
+        let denom = ac - neg_ay * h.line_c[k - 1u64]
+        let inv_d = 1.0f64 / denom
+        h.line_c[k] = neg_ay * inv_d
+        h.line_d[k] = (rhs_adj - neg_ay * h.line_d[k - 1u64]) * inv_d
+    }
+
+    let last = m - 1u64
+    h.u_slab[off + m * n + i] = h.line_d[last]
+    for step in 1u64..m {
+        let k = last - step
+        let j = k + 1u64
+        h.u_slab[off + j * n + i] = h.line_d[k] - h.line_c[k] * h.u_slab[off + (j + 1u64) * n + i]
+    }
+}
+
+/// Performs `sweeps` Zebra Line Gauss-Seidel sweeps on `level` along the strong-coupling axis.
+@budget(max_heap_allocs: 0)
+pub fn line_zebra_smooth(mut h: MgHierarchy, level: u64, sweeps: u64) -> Result<u64, MgError> {
+    if level >= h.num_levels {
+        return .Err(.InvalidLevel)
+    }
+    if sweeps > MAX_SWEEPS {
+        return .Err(.InvalidSmootherParameter)
+    }
+    let n = h.level_n[level]
+    let off = h.level_offset[level]
+    let st = stencil_for_level(h.pde, h.level_h[level])
+
+    if st.ax >= st.ay {
+        for _s in 0u64..sweeps {
+            let j = 1u64
+            while j < n - 1u64 {
+                solve_x_line(mut h, off, n, j, st)
+                j += 2u64
+            }
+            let j2 = 2u64
+            while j2 < n - 1u64 {
+                solve_x_line(mut h, off, n, j2, st)
+                j2 += 2u64
+            }
+        }
+    } else {
+        for _s in 0u64..sweeps {
+            let i = 1u64
+            while i < n - 1u64 {
+                solve_y_line(mut h, off, n, i, st)
+                i += 2u64
+            }
+            let i2 = 2u64
+            while i2 < n - 1u64 {
+                solve_y_line(mut h, off, n, i2, st)
+                i2 += 2u64
+            }
+        }
+    }
+    .Ok(sweeps)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn smooth_level(mut h: MgHierarchy, level: u64, sweeps: u64) -> Result<f64, MgError> {
+    if sweeps == 0u64 {
+        return .Ok(0.0f64)
+    }
+    match h.smoother {
+        .RedBlackGs => {
+            let _ = rbgs_smooth(mut h, level, sweeps)?
+        },
+        .WeightedJacobi => {
+            let _ = wjacobi_smooth(mut h, level, sweeps, h.jacobi_omega)?
+        },
+        .LineZebra => {
+            let _ = line_zebra_smooth(mut h, level, sweeps)?
+        },
+    }
+    .Ok(sweeps.to_f64() * level_work_weight(h, level))
+}
+
+// ============================================================================
+// Residual, Inter-Grid Transfer Operators & Exact Coarse-Grid Direct Solver
+// ============================================================================
+
+/// Computes `r = f - A u` into `h.r_slab` at `level` (zero on Dirichlet boundaries) and returns `||r||_L2`.
+@budget(max_heap_allocs: 0)
+pub fn compute_residual(mut h: MgHierarchy, level: u64) -> Result<f64, MgError> {
+    let norms = residual_norm(mut h, level)?
+    .Ok(norms.l2)
+}
+
+/// Computes `r = f - A u` into `h.r_slab` at `level` and returns L2, Linf, and unscaled Euclidean norms.
+@budget(max_heap_allocs: 0)
+pub fn residual_norm(mut h: MgHierarchy, level: u64) -> Result<ResidualNorms, MgError> {
+    if level >= h.num_levels {
+        return .Err(.InvalidLevel)
+    }
+    let n = h.level_n[level]
+    let off = h.level_offset[level]
+    let hh = h.level_h[level]
+    let st = stencil_for_level(h.pde, hh)
+    let ax = st.ax
+    let ay = st.ay
+    let ac = st.ac
+
+    // Zero boundary residual explicitly
+    for i in 0u64..n {
+        h.r_slab[off + i] = 0.0f64
+        h.r_slab[off + (n - 1u64) * n + i] = 0.0f64
+    }
+    for j in 0u64..n {
+        h.r_slab[off + j * n] = 0.0f64
+        h.r_slab[off + j * n + (n - 1u64)] = 0.0f64
+    }
+
+    let sum_sq = 0.0f64
+    let max_abs = 0.0f64
+    for j in 1u64..(n - 1u64) {
+        let row = off + j * n
+        for i in 1u64..(n - 1u64) {
+            let idx = row + i
+            let au = ac * h.u_slab[idx]
+                - ax * (h.u_slab[idx - 1u64] + h.u_slab[idx + 1u64])
+                - ay * (h.u_slab[idx - n] + h.u_slab[idx + n])
+            let r = h.f_slab[idx] - au
+            h.r_slab[idx] = r
+            sum_sq += r * r
+            let ar = std.f64.abs(r)
+            if ar > max_abs {
+                max_abs = ar
+            }
+        }
+    }
+    let euclid = std.f64.sqrt(sum_sq)
+    let l2 = hh * euclid
+    if level == 0u64 {
+        h.last_residual_l2 = l2
+        h.last_residual_linf = max_abs
+    }
+    .Ok(ResidualNorms { l2: l2, linf: max_abs, euclid_l2: euclid })
+}
+
+/// Applies 9-point full-weighting restriction (`1/4, 1/8, 1/16`) from `r_slab[fine_level]` to `f_slab[fine_level + 1]`.
+@budget(max_heap_allocs: 0)
+pub fn restrict_full_weighting(mut h: MgHierarchy, fine_level: u64) -> Result<u64, MgError> {
+    if fine_level + 1u64 >= h.num_levels {
+        return .Err(.InvalidLevel)
+    }
+    let nf = h.level_n[fine_level]
+    let offf = h.level_offset[fine_level]
+    let nc = h.level_n[fine_level + 1u64]
+    let offc = h.level_offset[fine_level + 1u64]
+
+    // Zero coarse boundary RHS
+    for ci in 0u64..nc {
+        h.f_slab[offc + ci] = 0.0f64
+        h.f_slab[offc + (nc - 1u64) * nc + ci] = 0.0f64
+    }
+    for cj in 0u64..nc {
+        h.f_slab[offc + cj * nc] = 0.0f64
+        h.f_slab[offc + cj * nc + (nc - 1u64)] = 0.0f64
+    }
+
+    for cj in 1u64..(nc - 1u64) {
+        let fj = 2u64 * cj
+        let f_row = offf + fj * nf
+        let c_row = offc + cj * nc
+        for ci in 1u64..(nc - 1u64) {
+            let fi = 2u64 * ci
+            let c = f_row + fi
+            let center = h.r_slab[c]
+            let axial = h.r_slab[c - 1u64] + h.r_slab[c + 1u64] + h.r_slab[c - nf] + h.r_slab[c + nf]
+            let diag = h.r_slab[c - nf - 1u64]
+                + h.r_slab[c - nf + 1u64]
+                + h.r_slab[c + nf - 1u64]
+                + h.r_slab[c + nf + 1u64]
+            h.f_slab[c_row + ci] = 0.25f64 * center + 0.125f64 * axial + 0.0625f64 * diag
+        }
+    }
+    .Ok((nc - 2u64) * (nc - 2u64))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn restrict_rhs_for_fmg(mut h: MgHierarchy, fine_level: u64) {
+    let nf = h.level_n[fine_level]
+    let offf = h.level_offset[fine_level]
+    let nc = h.level_n[fine_level + 1u64]
+    let offc = h.level_offset[fine_level + 1u64]
+
+    // Inject boundary RHS and boundary Dirichlet values to coarse level
+    for ci in 0u64..nc {
+        let fi = 2u64 * ci
+        h.f_slab[offc + ci] = h.f_slab[offf + fi]
+        h.f_slab[offc + (nc - 1u64) * nc + ci] = h.f_slab[offf + (nf - 1u64) * nf + fi]
+        h.u_slab[offc + ci] = h.u_slab[offf + fi]
+        h.u_slab[offc + (nc - 1u64) * nc + ci] = h.u_slab[offf + (nf - 1u64) * nf + fi]
+    }
+    for cj in 0u64..nc {
+        let fj = 2u64 * cj
+        h.f_slab[offc + cj * nc] = h.f_slab[offf + fj * nf]
+        h.f_slab[offc + cj * nc + (nc - 1u64)] = h.f_slab[offf + fj * nf + (nf - 1u64)]
+        h.u_slab[offc + cj * nc] = h.u_slab[offf + fj * nf]
+        h.u_slab[offc + cj * nc + (nc - 1u64)] = h.u_slab[offf + fj * nf + (nf - 1u64)]
+    }
+
+    // Direct nodal injection of RHS f(x_2I, y_2J) preserves exact coarse discretization for FMG
+    for cj in 1u64..(nc - 1u64) {
+        let f_row = offf + (2u64 * cj) * nf
+        let c_row = offc + cj * nc
+        for ci in 1u64..(nc - 1u64) {
+            h.f_slab[c_row + ci] = h.f_slab[f_row + 2u64 * ci]
+            h.u_slab[c_row + ci] = 0.0f64
+        }
+    }
+}
+
+/// Bilinearly prolongates coarse correction `u_slab[fine_level + 1]` and adds it into interior `u_slab[fine_level]`.
+@budget(max_heap_allocs: 0)
+pub fn prolongate_add_bilinear(mut h: MgHierarchy, fine_level: u64) -> Result<u64, MgError> {
+    if fine_level + 1u64 >= h.num_levels {
+        return .Err(.InvalidLevel)
+    }
+    let nf = h.level_n[fine_level]
+    let offf = h.level_offset[fine_level]
+    let nc = h.level_n[fine_level + 1u64]
+    let offc = h.level_offset[fine_level + 1u64]
+
+    // Coarse-coincident interior points (2*ci, 2*cj)
+    for cj in 1u64..(nc - 1u64) {
+        let f_row = offf + (2u64 * cj) * nf
+        let c_row = offc + cj * nc
+        for ci in 1u64..(nc - 1u64) {
+            h.u_slab[f_row + 2u64 * ci] += h.u_slab[c_row + ci]
+        }
+    }
+    // Horizontal edge midpoints (2*ci + 1, 2*cj)
+    for cj in 1u64..(nc - 1u64) {
+        let f_row = offf + (2u64 * cj) * nf
+        let c_row = offc + cj * nc
+        for ci in 0u64..(nc - 1u64) {
+            h.u_slab[f_row + 2u64 * ci + 1u64] += 0.5f64 * (h.u_slab[c_row + ci] + h.u_slab[c_row + ci + 1u64])
+        }
+    }
+    // Vertical edge midpoints (2*ci, 2*cj + 1)
+    for cj in 0u64..(nc - 1u64) {
+        let f_row = offf + (2u64 * cj + 1u64) * nf
+        let c_row0 = offc + cj * nc
+        let c_row1 = offc + (cj + 1u64) * nc
+        for ci in 1u64..(nc - 1u64) {
+            h.u_slab[f_row + 2u64 * ci] += 0.5f64 * (h.u_slab[c_row0 + ci] + h.u_slab[c_row1 + ci])
+        }
+    }
+    // Cell centers (2*ci + 1, 2*cj + 1)
+    for cj in 0u64..(nc - 1u64) {
+        let f_row = offf + (2u64 * cj + 1u64) * nf
+        let c_row0 = offc + cj * nc
+        let c_row1 = offc + (cj + 1u64) * nc
+        for ci in 0u64..(nc - 1u64) {
+            let avg = 0.25f64 * (
+                h.u_slab[c_row0 + ci]
+                + h.u_slab[c_row0 + ci + 1u64]
+                + h.u_slab[c_row1 + ci]
+                + h.u_slab[c_row1 + ci + 1u64]
+            )
+            h.u_slab[f_row + 2u64 * ci + 1u64] += avg
+        }
+    }
+    .Ok((nf - 2u64) * (nf - 2u64))
+}
+
+/// Bilinearly interpolates coarse `u_slab[fine_level + 1]` into interior `u_slab[fine_level]` (preserving fine boundary).
+@budget(max_heap_allocs: 0)
+pub fn prolongate_set_bilinear(mut h: MgHierarchy, fine_level: u64) -> Result<u64, MgError> {
+    if fine_level + 1u64 >= h.num_levels {
+        return .Err(.InvalidLevel)
+    }
+    let nf = h.level_n[fine_level]
+    let offf = h.level_offset[fine_level]
+    let nc = h.level_n[fine_level + 1u64]
+    let offc = h.level_offset[fine_level + 1u64]
+
+    for cj in 1u64..(nc - 1u64) {
+        let f_row = offf + (2u64 * cj) * nf
+        let c_row = offc + cj * nc
+        for ci in 1u64..(nc - 1u64) {
+            h.u_slab[f_row + 2u64 * ci] = h.u_slab[c_row + ci]
+        }
+    }
+    for cj in 1u64..(nc - 1u64) {
+        let f_row = offf + (2u64 * cj) * nf
+        let c_row = offc + cj * nc
+        for ci in 0u64..(nc - 1u64) {
+            h.u_slab[f_row + 2u64 * ci + 1u64] = 0.5f64 * (h.u_slab[c_row + ci] + h.u_slab[c_row + ci + 1u64])
+        }
+    }
+    for cj in 0u64..(nc - 1u64) {
+        let f_row = offf + (2u64 * cj + 1u64) * nf
+        let c_row0 = offc + cj * nc
+        let c_row1 = offc + (cj + 1u64) * nc
+        for ci in 1u64..(nc - 1u64) {
+            h.u_slab[f_row + 2u64 * ci] = 0.5f64 * (h.u_slab[c_row0 + ci] + h.u_slab[c_row1 + ci])
+        }
+    }
+    for cj in 0u64..(nc - 1u64) {
+        let f_row = offf + (2u64 * cj + 1u64) * nf
+        let c_row0 = offc + cj * nc
+        let c_row1 = offc + (cj + 1u64) * nc
+        for ci in 0u64..(nc - 1u64) {
+            h.u_slab[f_row + 2u64 * ci + 1u64] = 0.25f64 * (
+                h.u_slab[c_row0 + ci]
+                + h.u_slab[c_row0 + ci + 1u64]
+                + h.u_slab[c_row1 + ci]
+                + h.u_slab[c_row1 + ci + 1u64]
+            )
+        }
+    }
+    .Ok((nf - 2u64) * (nf - 2u64))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exact_solve_5x5(mut h: MgHierarchy, level: u64) -> Result<u64, MgError> {
+    let off = h.level_offset[level]
+    let st = stencil_for_level(h.pde, h.level_h[level])
+    let ax = st.ax
+    let ay = st.ay
+    let ac = st.ac
+
+    for idx in 0u64..COARSE5_MAT_LEN {
+        h.coarse_mat[idx] = 0.0f64
+    }
+
+    for j in 1u64..4u64 {
+        for i in 1u64..4u64 {
+            let row = (j - 1u64) * 3u64 + (i - 1u64)
+            let base = row * COARSE5_N
+            h.coarse_mat[base + row] = ac
+            let rhs = h.f_slab[off + j * 5u64 + i]
+
+            if i == 1u64 {
+                rhs += ax * h.u_slab[off + j * 5u64]
+            } else {
+                h.coarse_mat[base + row - 1u64] = 0.0f64 - ax
+            }
+            if i == 3u64 {
+                rhs += ax * h.u_slab[off + j * 5u64 + 4u64]
+            } else {
+                h.coarse_mat[base + row + 1u64] = 0.0f64 - ax
+            }
+            if j == 1u64 {
+                rhs += ay * h.u_slab[off + i]
+            } else {
+                h.coarse_mat[base + row - 3u64] = 0.0f64 - ay
+            }
+            if j == 3u64 {
+                rhs += ay * h.u_slab[off + 20u64 + i]
+            } else {
+                h.coarse_mat[base + row + 3u64] = 0.0f64 - ay
+            }
+            h.coarse_rhs[row] = rhs
+        }
+    }
+
+    // In-place Gaussian elimination with partial pivoting (9x9)
+    for col in 0u64..COARSE5_N {
+        let piv_row = col
+        let piv_val = std.f64.abs(h.coarse_mat[col * COARSE5_N + col])
+        for r in (col + 1u64)..COARSE5_N {
+            let v = std.f64.abs(h.coarse_mat[r * COARSE5_N + col])
+            if v > piv_val {
+                piv_val = v
+                piv_row = r
+            }
+        }
+        if !std.f64.is_finite(piv_val) || piv_val < PIVOT_MIN {
+            return .Err(.SingularCoarseSystem)
+        }
+        if piv_row != col {
+            let row_a = col * COARSE5_N
+            let row_b = piv_row * COARSE5_N
+            for c in col..COARSE5_N {
+                let tmp = h.coarse_mat[row_a + c]
+                h.coarse_mat[row_a + c] = h.coarse_mat[row_b + c]
+                h.coarse_mat[row_b + c] = tmp
+            }
+            let tmp_b = h.coarse_rhs[col]
+            h.coarse_rhs[col] = h.coarse_rhs[piv_row]
+            h.coarse_rhs[piv_row] = tmp_b
+        }
+        let diag = h.coarse_mat[col * COARSE5_N + col]
+        for r in (col + 1u64)..COARSE5_N {
+            let factor = h.coarse_mat[r * COARSE5_N + col] / diag
+            h.coarse_mat[r * COARSE5_N + col] = 0.0f64
+            let r_base = r * COARSE5_N
+            let c_base = col * COARSE5_N
+            for c in (col + 1u64)..COARSE5_N {
+                h.coarse_mat[r_base + c] -= factor * h.coarse_mat[c_base + c]
+            }
+            h.coarse_rhs[r] -= factor * h.coarse_rhs[col]
+        }
+    }
+
+    // Back substitution
+    for step in 0u64..COARSE5_N {
+        let r = (COARSE5_N - 1u64) - step
+        let sum = h.coarse_rhs[r]
+        let r_base = r * COARSE5_N
+        for c in (r + 1u64)..COARSE5_N {
+            sum -= h.coarse_mat[r_base + c] * h.coarse_rhs[c]
+        }
+        h.coarse_rhs[r] = sum / h.coarse_mat[r_base + r]
+    }
+
+    for j in 1u64..4u64 {
+        for i in 1u64..4u64 {
+            let row = (j - 1u64) * 3u64 + (i - 1u64)
+            h.u_slab[off + j * 5u64 + i] = h.coarse_rhs[row]
+        }
+    }
+    .Ok(COARSE5_N)
+}
+
+/// Solves the discrete elliptic system directly and exactly on a `3x3` (1 unknown) or `5x5` (9 unknowns) coarse grid.
+@budget(max_heap_allocs: 0)
+pub fn exact_coarse_solve(mut h: MgHierarchy, level: u64) -> Result<u64, MgError> {
+    if level >= h.num_levels {
+        return .Err(.InvalidLevel)
+    }
+    let n = h.level_n[level]
+    if n == COARSEST_GRID_N {
+        let off = h.level_offset[level]
+        let st = stencil_for_level(h.pde, h.level_h[level])
+        let center = off + 4u64
+        let rhs = h.f_slab[center]
+            + st.ax * (h.u_slab[off + 3u64] + h.u_slab[off + 5u64])
+            + st.ay * (h.u_slab[off + 1u64] + h.u_slab[off + 7u64])
+        h.u_slab[center] = rhs * st.inv_ac
+        return .Ok(1u64)
+    }
+    if n == COARSEST_GRID_5 {
+        return exact_solve_5x5(mut h, level)
+    }
+    .Err(.InvalidCoarsestSize)
+}
+
+// ============================================================================
+// Multigrid Cycles: V-Cycle, W-Cycle, Full Multigrid (FMG)
+// ============================================================================
+
+/// Iterative zero-alloc gamma-cycle (`gamma = 1` for V-cycle, `gamma = 2` for W-cycle) starting at `top_level`.
+@budget(max_heap_allocs: 0)
+priv fn run_gamma_cycle(mut h: MgHierarchy, top_level: u64, gamma: u64) -> Result<f64, MgError> {
+    let bot_level = h.num_levels - 1u64
+    let work = 0.0f64
+
+    if top_level == bot_level {
+        let _ = exact_coarse_solve(mut h, bot_level)?
+        return .Ok(level_work_weight(h, bot_level))
+    }
+
+    for idx in 0u64..h.num_levels {
+        h.cycle_rem[idx] = 0u64
+    }
+    h.cycle_rem[top_level] = 1u64
+    let lvl = top_level
+    let running = true
+
+    while running {
+        if lvl == bot_level {
+            let _ = exact_coarse_solve(mut h, bot_level)?
+            work += level_work_weight(h, bot_level)
+            h.cycle_rem[bot_level] -= 1u64
+
+            let ascending = true
+            while ascending {
+                if h.cycle_rem[lvl] > 0u64 {
+                    ascending = false
+                } else if lvl == top_level {
+                    ascending = false
+                    running = false
+                } else {
+                    lvl -= 1u64
+                    let _ = prolongate_add_bilinear(mut h, lvl)?
+                    let post_w = smooth_level(mut h, lvl, h.nu2)?
+                    work += post_w
+                    h.cycle_rem[lvl] -= 1u64
+                }
+            }
+        } else {
+            let pre_w = smooth_level(mut h, lvl, h.nu1)?
+            work += pre_w
+            let _ = compute_residual(mut h, lvl)?
+            let _ = restrict_full_weighting(mut h, lvl)?
+            let next_lvl = lvl + 1u64
+            zero_level_u_inner(mut h, next_lvl)
+            h.cycle_rem[next_lvl] = if next_lvl == bot_level { 1u64 } else { gamma }
+            lvl = next_lvl
+        }
+    }
+    .Ok(work)
+}
+
+/// Executes a single V-cycle on level 0 with zero heap allocations and returns cycle metrics.
+@budget(max_heap_allocs: 0)
+pub fn v_cycle(mut h: MgHierarchy) -> Result<CycleMetrics, MgError> {
+    let before = residual_norm(mut h, 0u64)?
+    let work = run_gamma_cycle(mut h, 0u64, GAMMA_V)?
+    let after = residual_norm(mut h, 0u64)?
+    h.cycles_executed += 1u64
+    h.total_work_units += work
+    let factor = if before.l2 > 0.0f64 { after.l2 / before.l2 } else { 0.0f64 }
+    .Ok(CycleMetrics {
+        residual_before_l2: before.l2,
+        residual_after_l2: after.l2,
+        residual_after_linf: after.linf,
+        convergence_factor: factor,
+        work_units: work,
+    })
+}
+
+/// Executes a single W-cycle on level 0 with zero heap allocations and returns cycle metrics.
+@budget(max_heap_allocs: 0)
+pub fn w_cycle(mut h: MgHierarchy) -> Result<CycleMetrics, MgError> {
+    let before = residual_norm(mut h, 0u64)?
+    let work = run_gamma_cycle(mut h, 0u64, GAMMA_W)?
+    let after = residual_norm(mut h, 0u64)?
+    h.cycles_executed += 1u64
+    h.total_work_units += work
+    let factor = if before.l2 > 0.0f64 { after.l2 / before.l2 } else { 0.0f64 }
+    .Ok(CycleMetrics {
+        residual_before_l2: before.l2,
+        residual_after_l2: after.l2,
+        residual_after_linf: after.linf,
+        convergence_factor: factor,
+        work_units: work,
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn solve_cycles_inner(mut h: MgHierarchy, gamma: u64, tol: f64, max_cycles: u64) -> Result<MgSolveReport, MgError> {
+    if !std.f64.is_finite(tol) || tol <= 0.0f64 {
+        return .Err(.InvalidTolerance)
+    }
+    if max_cycles == 0u64 || max_cycles > MAX_SWEEPS {
+        return .Err(.ZeroIterations)
+    }
+    let init = residual_norm(mut h, 0u64)?
+    if init.l2 == 0.0f64 {
+        return .Ok(MgSolveReport {
+            converged: true,
+            cycles: 0u64,
+            initial_residual_l2: 0.0f64,
+            final_residual_l2: 0.0f64,
+            final_residual_linf: 0.0f64,
+            relative_residual: 0.0f64,
+            avg_convergence_factor: 0.0f64,
+            asymptotic_factor: 0.0f64,
+            work_units: 0.0f64,
+        })
+    }
+
+    let prev_l2 = init.l2
+    let cur_l2 = init.l2
+    let cur_linf = init.linf
+    let last_factor = 1.0f64
+    let cycles_run = 0u64
+    let work_total = 0.0f64
+
+    let converged = for _c in 0u64..max_cycles {
+        let w = run_gamma_cycle(mut h, 0u64, gamma)?
+        let res = residual_norm(mut h, 0u64)?
+        cycles_run += 1u64
+        work_total += w
+        h.cycles_executed += 1u64
+        h.total_work_units += w
+        if prev_l2 > 0.0f64 {
+            last_factor = res.l2 / prev_l2
+        }
+        prev_l2 = res.l2
+        cur_l2 = res.l2
+        cur_linf = res.linf
+        if cur_l2 <= tol * init.l2 || cur_l2 <= 1.0e-15f64 {
+            break true
+        }
+    } else {
+        false
+    }
+
+    let rel = cur_l2 / init.l2
+    let avg_factor = if cycles_run > 0u64 && rel > 0.0f64 {
+        std.f64.exp(std.f64.ln(rel) / cycles_run.to_f64())
+    } else {
+        0.0f64
+    }
+
+    .Ok(MgSolveReport {
+        converged: converged,
+        cycles: cycles_run,
+        initial_residual_l2: init.l2,
+        final_residual_l2: cur_l2,
+        final_residual_linf: cur_linf,
+        relative_residual: rel,
+        avg_convergence_factor: avg_factor,
+        asymptotic_factor: last_factor,
+        work_units: work_total,
+    })
+}
+
+/// Iteratively solves the fine-grid PDE with V-cycles until `||r||_L2 <= tol * ||r_0||_L2` or `max_cycles`.
+@budget(max_heap_allocs: 0)
+pub fn solve_v_cycles(mut h: MgHierarchy, tol: f64, max_cycles: u64) -> Result<MgSolveReport, MgError> {
+    solve_cycles_inner(mut h, GAMMA_V, tol, max_cycles)
+}
+
+/// Iteratively solves the fine-grid PDE with W-cycles until `||r||_L2 <= tol * ||r_0||_L2` or `max_cycles`.
+@budget(max_heap_allocs: 0)
+pub fn solve_w_cycles(mut h: MgHierarchy, tol: f64, max_cycles: u64) -> Result<MgSolveReport, MgError> {
+    solve_cycles_inner(mut h, GAMMA_W, tol, max_cycles)
+}
+
+/// Executes Full Multigrid (FMG) nested iteration with `fmg_cycles_per_level` V-cycles per level.
+/// Reaches `O(h^2)` discretization accuracy on the finest grid in a single nested pass.
+@budget(max_heap_allocs: 0)
+pub fn solve_fmg(mut h: MgHierarchy, fmg_cycles_per_level: u64) -> Result<MgSolveReport, MgError> {
+    if fmg_cycles_per_level == 0u64 || fmg_cycles_per_level > MAX_SWEEPS {
+        return .Err(.ZeroIterations)
+    }
+    let init = residual_norm(mut h, 0u64)?
+    let bot_level = h.num_levels - 1u64
+    let work_total = 0.0f64
+
+    // Restrict RHS and boundary data down the hierarchy
+    for lvl in 0u64..bot_level {
+        restrict_rhs_for_fmg(mut h, lvl)
+    }
+
+    // Exact direct solve on the coarsest grid
+    let _ = exact_coarse_solve(mut h, bot_level)?
+    work_total += level_work_weight(h, bot_level)
+
+    // Nested iteration: prolongate coarse solution and refine with V-cycles at each level
+    for step in 1u64..h.num_levels {
+        let lvl = bot_level - step
+        let _ = prolongate_set_bilinear(mut h, lvl)?
+        for _c in 0u64..fmg_cycles_per_level {
+            let w = run_gamma_cycle(mut h, lvl, GAMMA_V)?
+            work_total += w
+        }
+    }
+
+    let final_res = residual_norm(mut h, 0u64)?
+    h.cycles_executed += 1u64
+    h.total_work_units += work_total
+    let rel = if init.l2 > 0.0f64 { final_res.l2 / init.l2 } else { 0.0f64 }
+
+    .Ok(MgSolveReport {
+        converged: true,
+        cycles: 1u64,
+        initial_residual_l2: init.l2,
+        final_residual_l2: final_res.l2,
+        final_residual_linf: final_res.linf,
+        relative_residual: rel,
+        avg_convergence_factor: rel,
+        asymptotic_factor: rel,
+        work_units: work_total,
+    })
+}
+
+/// Runs a standalone single-grid smoother on level 0 (for baseline work-unit benchmarking against multigrid).
+@budget(max_heap_allocs: 0)
+pub fn solve_standalone_smoother(
+    mut h: MgHierarchy,
+    smoother: SmootherKind,
+    tol: f64,
+    max_sweeps: u64,
+) -> Result<MgSolveReport, MgError> {
+    if !std.f64.is_finite(tol) || tol <= 0.0f64 {
+        return .Err(.InvalidTolerance)
+    }
+    if max_sweeps == 0u64 || max_sweeps > MAX_SWEEPS {
+        return .Err(.ZeroIterations)
+    }
+    let saved_smoother = h.smoother
+    h.smoother = smoother
+    let init = residual_norm(mut h, 0u64)?
+    if init.l2 == 0.0f64 {
+        h.smoother = saved_smoother
+        return .Ok(MgSolveReport {
+            converged: true,
+            cycles: 0u64,
+            initial_residual_l2: 0.0f64,
+            final_residual_l2: 0.0f64,
+            final_residual_linf: 0.0f64,
+            relative_residual: 0.0f64,
+            avg_convergence_factor: 0.0f64,
+            asymptotic_factor: 0.0f64,
+            work_units: 0.0f64,
+        })
+    }
+
+    let prev_l2 = init.l2
+    let cur_l2 = init.l2
+    let cur_linf = init.linf
+    let last_factor = 1.0f64
+    let sweeps_run = 0u64
+
+    let converged = for _s in 0u64..max_sweeps {
+        let _ = smooth_level(mut h, 0u64, 1u64)?
+        let res = residual_norm(mut h, 0u64)?
+        sweeps_run += 1u64
+        if prev_l2 > 0.0f64 {
+            last_factor = res.l2 / prev_l2
+        }
+        prev_l2 = res.l2
+        cur_l2 = res.l2
+        cur_linf = res.linf
+        if cur_l2 <= tol * init.l2 || cur_l2 <= 1.0e-15f64 {
+            break true
+        }
+    } else {
+        false
+    }
+
+    h.smoother = saved_smoother
+    let work = sweeps_run.to_f64()
+    h.total_work_units += work
+    let rel = cur_l2 / init.l2
+    let avg_factor = if sweeps_run > 0u64 && rel > 0.0f64 {
+        std.f64.exp(std.f64.ln(rel) / sweeps_run.to_f64())
+    } else {
+        0.0f64
+    }
+
+    .Ok(MgSolveReport {
+        converged: converged,
+        cycles: sweeps_run,
+        initial_residual_l2: init.l2,
+        final_residual_l2: cur_l2,
+        final_residual_linf: cur_linf,
+        relative_residual: rel,
+        avg_convergence_factor: avg_factor,
+        asymptotic_factor: last_factor,
+        work_units: work,
+    })
+}
+
+/// Computes discrete L2 and Linf errors of the finest-level solution against an exact analytical vector `exact`.
+@budget(max_heap_allocs: 0)
+pub fn solution_error_norms(h: MgHierarchy, exact: Vec<f64>) -> Result<ErrorNorms, MgError> {
+    let n = h.fine_n
+    let expected = n * n
+    if exact.len() != expected {
+        return .Err(.DimensionMismatch)
+    }
+    let hh = h.level_h[0u64]
+    let err_sq = 0.0f64
+    let exact_sq = 0.0f64
+    let max_err = 0.0f64
+    let max_exact = 0.0f64
+
+    for idx in 0u64..expected {
+        let ex = exact[idx]
+        if !std.f64.is_finite(ex) {
+            return .Err(.NonFiniteInput)
+        }
+        let diff = std.f64.abs(h.u_slab[idx] - ex)
+        err_sq += diff * diff
+        exact_sq += ex * ex
+        if diff > max_err {
+            max_err = diff
+        }
+        let aex = std.f64.abs(ex)
+        if aex > max_exact {
+            max_exact = aex
+        }
+    }
+    let l2 = hh * std.f64.sqrt(err_sq)
+    let exact_l2 = hh * std.f64.sqrt(exact_sq)
+    let rel_l2 = if exact_l2 > 0.0f64 { l2 / exact_l2 } else { 0.0f64 }
+    .Ok(ErrorNorms { l2: l2, linf: max_err, max_abs_exact: max_exact, rel_l2: rel_l2 })
+}
+
+// ============================================================================
+// Telemetry, Footprint, Deterministic Hash & Studio/WASM JSON Snapshot
+// ============================================================================
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u64(h: u64, x: u64) -> u64 {
+    let acc = h
+    acc ^= x & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 8u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 16u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 24u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 32u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 40u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 48u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 56u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn canonical_f64_bits(v: f64) -> u64 {
+    if !std.f64.is_finite(v) {
+        0x7FF8000000000000u64
+    } else if v == 0.0f64 {
+        0u64
+    } else {
+        v.to_bits()
+    }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv1a_64_str(s: str) -> u64 {
+    let acc = FNV64_OFFSET
+    for i in 0u64..s.len() {
+        acc ^= s.byte(i).to_u64()
+        acc *= FNV64_PRIME
+    }
+    acc
+}
+
+/// Returns the exact preallocated heap slab footprint in bytes of `h`.
+@budget(max_heap_allocs: 0)
+pub fn mg_footprint_bytes(h: MgHierarchy) -> u64 {
+    let f64_elems = h.u_slab.cap()
+        + h.f_slab.cap()
+        + h.r_slab.cap()
+        + h.line_c.cap()
+        + h.line_d.cap()
+        + h.coarse_mat.cap()
+        + h.coarse_rhs.cap()
+        + h.level_h.cap()
+    let u64_elems = h.level_n.cap() + h.level_offset.cap() + h.cycle_rem.cap()
+    (f64_elems + u64_elems) * 8u64
+}
+
+/// Computes a deterministic 64-bit FNV-1a state hash over hierarchy parameters, counters, and all slabs.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn mg_state_hash(h: MgHierarchy) -> u64 {
+    let acc = FNV64_OFFSET
+    acc = fnv_mix_u64(acc, h.fine_n)
+    acc = fnv_mix_u64(acc, h.coarsest_n)
+    acc = fnv_mix_u64(acc, h.num_levels)
+    match h.pde {
+        .Poisson2D => {
+            acc = fnv_mix_u64(acc, 1u64)
+            acc = fnv_mix_u64(acc, 0u64)
+        },
+        .Helmholtz2D { k_sq } => {
+            acc = fnv_mix_u64(acc, 2u64)
+            acc = fnv_mix_u64(acc, canonical_f64_bits(k_sq))
+        },
+        .Anisotropic2D { eps } => {
+            acc = fnv_mix_u64(acc, 3u64)
+            acc = fnv_mix_u64(acc, canonical_f64_bits(eps))
+        },
+    }
+    let sm_tag = match h.smoother {
+        .RedBlackGs => 1u64,
+        .WeightedJacobi => 2u64,
+        .LineZebra => 3u64,
+    }
+    acc = fnv_mix_u64(acc, sm_tag)
+    acc = fnv_mix_u64(acc, h.nu1)
+    acc = fnv_mix_u64(acc, h.nu2)
+    acc = fnv_mix_u64(acc, canonical_f64_bits(h.jacobi_omega))
+    acc = fnv_mix_u64(acc, h.cycles_executed)
+    acc = fnv_mix_u64(acc, canonical_f64_bits(h.total_work_units))
+    acc = fnv_mix_u64(acc, canonical_f64_bits(h.last_residual_l2))
+    acc = fnv_mix_u64(acc, canonical_f64_bits(h.last_residual_linf))
+
+    let slab_len = h.u_slab.len()
+    for i in 0u64..slab_len {
+        acc = fnv_mix_u64(acc, canonical_f64_bits(h.u_slab[i]))
+        acc = fnv_mix_u64(acc, canonical_f64_bits(h.f_slab[i]))
+        acc = fnv_mix_u64(acc, canonical_f64_bits(h.r_slab[i]))
+    }
+    acc
+}
+
+priv fn push_fixed6_f64(mut out: std.bytes.Bytes, val: f64) {
+    let v = if !std.f64.is_finite(val) { 0.0f64 } else { val }
+    let mag = if v < 0.0f64 {
+        out.push_str("-")
+        0.0f64 - v
+    } else {
+        v
+    }
+    let clamped = if mag > 1.0e12f64 { 1.0e12f64 } else { mag }
+    let scaled = std.f64.round(clamped * 1000000.0f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    out.push_str(".")
+    let div = 100000u64
+    for _i in 0u64..6u64 {
+        let digit = (frac / div) % 10u64
+        out.push_u64(digit)
+        div = div / 10u64
+    }
+}
+
+priv fn bytes_into_str(move buf: std.bytes.Bytes) -> str {
+    buf.into_str_lossy()
+}
+
+/// Serializes `MgHierarchy` geometry, PDE metadata, solution extrema, residuals, footprint, and FNV-1a hash to canonical JSON.
+pub fn mg_snapshot_json(h: MgHierarchy) -> str {
+    let sh = mg_state_hash(h)
+    let fp = mg_footprint_bytes(h)
+    let fine_count = h.fine_n * h.fine_n
+    let u_min = h.u_slab[0u64]
+    let u_max = h.u_slab[0u64]
+    for idx in 1u64..fine_count {
+        let v = h.u_slab[idx]
+        if v < u_min {
+            u_min = v
+        }
+        if v > u_max {
+            u_max = v
+        }
+    }
+
+    let body = std.bytes.Bytes.with_capacity(384u64)
+    body.push_str("{\"fine_n\":")
+    body.push_u64(h.fine_n)
+    body.push_str(",\"coarsest_n\":")
+    body.push_u64(h.coarsest_n)
+    body.push_str(",\"num_levels\":")
+    body.push_u64(h.num_levels)
+    body.push_str(",\"pde\":\"")
+    body.push_str(PdeKind.as_str(h.pde))
+    body.push_str("\",\"smoother\":\"")
+    body.push_str(SmootherKind.as_str(h.smoother))
+    body.push_str("\",\"nu1\":")
+    body.push_u64(h.nu1)
+    body.push_str(",\"nu2\":")
+    body.push_u64(h.nu2)
+    body.push_str(",\"cycles_executed\":")
+    body.push_u64(h.cycles_executed)
+    body.push_str(",\"total_work_units\":")
+    push_fixed6_f64(mut body, h.total_work_units)
+    body.push_str(",\"residual_l2\":")
+    push_fixed6_f64(mut body, h.last_residual_l2)
+    body.push_str(",\"residual_linf\":")
+    push_fixed6_f64(mut body, h.last_residual_linf)
+    body.push_str(",\"u_min\":")
+    push_fixed6_f64(mut body, u_min)
+    body.push_str(",\"u_max\":")
+    push_fixed6_f64(mut body, u_max)
+    body.push_str(",\"footprint_bytes\":")
+    body.push_u64(fp)
+    body.push_str(",\"state_hash\":")
+    body.push_u64(sh)
+
+    let payload = bytes_into_str(move body)
+    let sum = fnv1a_64_str(payload)
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 36u64)
+    out.push_str(payload)
+    out.push_str(",\"fnv1a64\":")
+    out.push_u64(sum)
+    out.push_str("}")
+    bytes_into_str(move out)
+}
