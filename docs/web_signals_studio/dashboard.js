@@ -83,7 +83,7 @@ export function dashboard(kernel,callbacks){
       const n=page*slots+i;
       draw(site.channels[n],n,from,until,t,now,!bundle.connected,reference);
     });
-    $("period").textContent=[from,until].map(t=>iso(t).slice(0,16).replace("T"," ")).join(" — ")+" UTC";
+    $("period").textContent=[from,until].map(t=>iso(t).slice(0,t%1000?23:t%60000?19:16).replace("T"," ")).join(" — ")+" UTC";
   }
   function summary(){
     const now=Date.now(),recorded=!bundle.connected;
@@ -115,6 +115,8 @@ export function dashboard(kernel,callbacks){
     $("pageRight").disabled=(page+1)*slots>=site.channels.length;
     $("pageCount").textContent=(page+1)+" / "+Math.ceil(site.channels.length/slots);
     $("play").disabled=clock.length===1;
+    $("measure").disabled=measuring || clock.length===1;
+    $("measure").title=clock.length===1?"Measurement needs at least two recorded times":"Compare two timestamps and export an interval";
     $("hint").textContent=terrain?"Drag the locator to inspect the ground surface.":"Drag any trace to inspect the other channels at that time.";
     for(const b of document.querySelectorAll("[data-span]")){
       const w=Number(b.dataset.span);
@@ -169,7 +171,35 @@ export function dashboard(kernel,callbacks){
     seek(time??site.end);draw();
   }
 
-  $("stations").onchange=e=>{const n=Number(e.target.value);callbacks.station(n);view(bundle,n,undefined,reference)};
+  let measure,measuring=false;
+  async function compare(rise=false) {
+    if (!site || clock.length<2 || $("measure").disabled) return;
+    stop();
+    const selected=site;
+    measuring=true;
+    $("measure").disabled=true;
+    try {
+      if (!measure) {
+        const {measurePanel}=await import("./measure.js");
+        measure=await measurePanel(kernel);
+      }
+      if (selected!==site || $("dashboard").hidden || document.querySelector("dialog[open]")) return;
+      measure({site,from,until,ray:reference,rise,channel:page*slots,
+        source:bundle.connected?"USGS":"RECORDED",
+        apply:(a,b,i)=>{
+          if (site!==selected) return;
+          from=a;until=b;
+          span=a===site.start && b===site.end?0:b-a;
+          page=Math.floor(i/slots);
+          seek(b);draw();
+        }});
+    } catch (e) {
+      $("hint").textContent="Measurement unavailable. "+e.message;
+    } finally { measuring=false;$("measure").disabled=clock.length<2; }
+  }
+  $("measure").onclick=()=>compare();
+
+  $("stations").onchange=e=>{const n=Number(e.target.value);view(bundle,n,undefined,callbacks.station(n))};
   $("prev").onclick=()=>{stop();position(index-1)};
   $("advance").onclick=()=>{stop();position(index+1)};
   $("latest").onclick=()=>{stop();position(clock.length-1)};
@@ -190,7 +220,7 @@ export function dashboard(kernel,callbacks){
   };
   document.addEventListener("visibilitychange",()=>{if(document.hidden)stop()});
   setInterval(()=>{if(!document.hidden&&!$("dashboard").hidden&&bundle?.connected){summary();paintTime()}},30000);
-  return {view,draw,stop,setTerrain,seek,window:()=>({from,until,t:clock[index],page,span,site,terrain})};
+  return {view,draw,stop,setTerrain,seek,compare,window:()=>({from,until,t:clock[index],page,span,site,terrain})};
 }
 
 // Fold the record into equal time bins so a narrow, isolated spike does not

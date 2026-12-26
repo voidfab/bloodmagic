@@ -61,7 +61,7 @@ export interface LightEngine {
 }
 export function loadControls(): Promise<LightEngine>;
 export function validScale(min: number, max: number, step: number): boolean;
-export function keyboardValue(engine: LightEngine, scale: Scale & {origin: number, pageSize: number},
+export function keyboardValue(engine: LightEngine, scale: Scale & {origin: number, pageSize: number, stops?: SampleScale | null},
   event: Pick<KeyboardEvent,"key" | "shiftKey">): number | undefined;
 export function drawLight(ctx: CanvasRenderingContext2D, x: number, y: number, width: number, height: number,
   view: {dial: DialFace} | {relief: Relief}, spec: Grid): boolean;
@@ -86,7 +86,34 @@ export abstract class PhysicalSlider extends HTMLElement implements Scale {
   seekFraction(fraction: number): void;
   invalidate(): void;
 }
+/** A copied, strictly increasing set of finite readings. */
+export class SampleScale {
+  constructor(values: ArrayLike<number>);
+  readonly min: number;
+  readonly max: number;
+  readonly gap: number;
+  readonly length: number;
+  /** Index into the original stops. Out-of-range indices return undefined. */
+  valueAt(index: number): number | undefined;
+  /** Index of the nearest stop. Ties resolve to the earlier stop. */
+  index(value: number): number;
+  nearest(value: number): number;
+  fraction(value: number): number;
+  /** Nearest physical value at a normalized position on the whole axis. */
+  at(fraction: number): number;
+  /** Advance by whole records and clamp at either end. */
+  moveBy(value: number, ticks: number): number;
+}
+/** Bounds and reset value must be stops. They constrain editing without rescaling the face. */
+export interface SampleDialOptions extends Omit<SliderOptions,"step"> {
+  stops: ArrayLike<number> | SampleScale;
+  step?: never;
+}
 export class LightDial extends PhysicalSlider {
+  configure(options: SliderOptions | SampleDialOptions): this;
+  readonly stops?: SampleScale | null;
+  /** White reference mark in physical units. Defaults to the reset value. */
+  reference?: number;
   unit?: string;
   reading?: Format;
   /** Independent normalized optical opening. Defaults to the cursor fraction. */

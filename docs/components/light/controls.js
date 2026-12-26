@@ -56,7 +56,7 @@ canvas { display:block; width:100%; height:100%; pointer-events:none }
 .reading {
   display:grid; justify-items:center; align-content:center; position:absolute;
   inset:0; color:var(--ink); pointer-events:none; font-variant-numeric:tabular-nums;
-  font:600 11cqi/1.07 var(--bm-display,"Arial Narrow",sans-serif);
+  font:600 var(--bm-dial-size,11cqi)/1.07 var(--bm-display,"Arial Narrow",sans-serif);
   font-variant-numeric:tabular-nums;
 }
 .reading small {
@@ -65,13 +65,62 @@ canvas { display:block; width:100%; height:100%; pointer-events:none }
 }
 `;
 
+// Irregular stops share a physical axis. Dragging follows distance along
+// it, keyboard edits visit every record, and ties go to the earlier stop.
+export class SampleScale {
+  #values;
+  constructor(values) {
+    const a=Float64Array.from(values);
+    if (a.length<2 || !Number.isFinite(a[0]) || !Number.isFinite(a.at(-1)-a[0])) {
+      throw RangeError("Expected two or more finite stops.");
+    }
+    let gap=Infinity;
+    for (let i=1;i<a.length;i++) {
+      if (!(a[i]>a[i-1])) throw RangeError("Stops must increase strictly.");
+      gap=Math.min(gap,a[i]-a[i-1]);
+    }
+    this.#values=a;
+    this.gap=gap;
+    this.length=a.length;
+    this.min=a[0];
+    this.max=a.at(-1);
+    Object.freeze(this);
+  }
+  valueAt(i) {return this.#values[i];}
+  index(v) {
+    if (!Number.isFinite(v)) return 0;
+    const a=this.#values;
+    let lo=0,hi=a.length-1;
+    while (lo<hi) {
+      const mid=Math.floor((lo+hi)/2);
+      if (a[mid]<v) lo=mid+1;
+      else hi=mid;
+    }
+    return lo && v-a[lo-1]<=a[lo]-v ? lo-1 : lo;
+  }
+  nearest(v) {return this.valueAt(this.index(v));}
+  fraction(v) {return Number.isFinite(v)?clamp((v-this.min)/(this.max-this.min)):0;}
+  at(f) {
+    if (!Number.isFinite(f) || f<=0) return this.min;
+    if (f>=1) return this.max;
+    return this.nearest(this.min+f*(this.max-this.min));
+  }
+  moveBy(v,n) {
+    if (!Number.isSafeInteger(n)) throw RangeError("Expected an integer tick count.");
+    return this.valueAt(Math.max(0,Math.min(this.length-1,this.index(v)+n)));
+  }
+}
+
 export function keyboardValue(api,scale,e) {
   const by={ArrowRight:1,ArrowUp:1,ArrowLeft:-1,ArrowDown:-1,
     PageUp:scale.pageSize,PageDown:-scale.pageSize};
   if (e.key==="Home") return scale.min;
   if (e.key==="End") return scale.max;
   if (e.key==="Enter") return scale.origin;
-  if (Object.hasOwn(by,e.key)) return api.adjust(scale,3,by[e.key]*(e.shiftKey?10:1));
+  if (Object.hasOwn(by,e.key)) {
+    const ticks=by[e.key]*(e.shiftKey?10:1);
+    return scale.stops?scale.stops.moveBy(scale.value,ticks):api.adjust(scale,3,ticks);
+  }
 }
 
 export class PhysicalSlider extends HTMLElement {
@@ -83,7 +132,7 @@ export class PhysicalSlider extends HTMLElement {
     this.attachShadow({mode:"open"}).innerHTML="<style>"+theme+"</style><canvas aria-hidden='true'></canvas>";
     this.canvas=this.shadowRoot.querySelector("canvas");
     this.ctx=this.canvas.getContext("2d");
-    this.format=n=>String(+n.toPrecision(10));
+    this.format=n=>this.stops?String(n):String(+n.toPrecision(10));
     this.observer=new ResizeObserver(() => this.invalidate());
     this.addEventListener("pointerdown",e => {
       if (!native || this.disabled || this.drag || e.button!==0 || !e.isPrimary) return;
@@ -190,7 +239,7 @@ export class PhysicalSlider extends HTMLElement {
     this.setAttribute("aria-disabled",this.disabled);
     this.setAttribute("aria-valuemin",min);
     this.setAttribute("aria-valuemax",max);
-    this.setAttribute("aria-valuenow",+value.toPrecision(12));
+    this.setAttribute("aria-valuenow",this.stops?value:+value.toPrecision(12));
     this.setAttribute("aria-valuetext",this.disabled && this.disabledText ? this.disabledText : this.format(value));
     const w=this.clientWidth,h=this.clientHeight;
     if (!w || !h) return;
@@ -254,10 +303,50 @@ export class LightDial extends PhysicalSlider {
     this.number=this.shadowRoot.querySelector("span");
     this.caption=this.shadowRoot.querySelector("small");
   }
+  configure(options) {
+    const {stops,...rest}=options;
+    if (stops==null) {
+      super.configure(rest);
+      this.stops=null;
+      return this;
+    }
+    const axis=stops instanceof SampleScale?stops:new SampleScale(stops);
+    const {min=axis.min,max=axis.max,origin=min,value=origin}=rest;
+    if (rest.step!==undefined || [min,max,origin,value].some(v=>axis.nearest(v)!==v)) {
+      throw RangeError("Choose limits and readings from the available stops.");
+    }
+    const page=rest.page??Math.max(1,Math.round((axis.index(max)-axis.index(min))/10));
+    super.configure({...rest,min,max,step:max-min,origin,value,page});
+    this.stops=axis;
+    return this;
+  }
+  get value() {
+    const v=super.value;
+    return this.stops && Number.isFinite(v)?this.stops.nearest(v):v;
+  }
+  set value(v) {super.value=v;}
+  get fraction() {return this.stops?this.stops.fraction(this.value):super.fraction;}
+  increment(ticks=1) {
+    if (this.stops) this.commit(this.stops.moveBy(this.value,ticks),true);
+    else super.increment(ticks);
+  }
+  reset() {
+    if (this.stops) this.commit(this.origin,true);
+    else super.reset();
+  }
+  seekFraction(f) {
+    if (this.stops && Number.isFinite(f)) this.commit(this.stops.at(f));
+    else super.seekFraction(f);
+  }
   set unit(v) { if (v!==this._unit) { this._unit=v;this.invalidate(); } }
   get unit() { return this._unit; }
   set reading(fn) { if (fn!==this._reading) { this._reading=fn;this.invalidate(); } }
   get reading() { return this._reading; }
+  set reference(v) {
+    if (v!=null && !Number.isFinite(v)) throw RangeError("Expected a finite reference.");
+    if (v!==this._reference) {this._reference=v;this.invalidate();}
+  }
+  get reference() {return this._reference;}
   set aperture(v) {
     if (this._aperture===v) return;
     this._aperture=v;
@@ -270,11 +359,15 @@ export class LightDial extends PhysicalSlider {
     const a=Math.atan2(x-.5,.5-y);
     if (this.drag.last!=null && Math.abs(a-this.drag.last)>Math.PI) return;
     this.drag.last=a;
-    this.commit(native.adjust(this,2,a));
+    if (this.stops) {
+      const sweep={min:0,max:1,step:2**-44,value:this.fraction};
+      this.seekFraction(native.adjust(sweep,2,a));
+    } else this.commit(native.adjust(this,2,a));
   }
   paint(g,w,h,px,{ink,hot}) {
     const cursor=this.fraction;
-    const origin=native.adjust(this,4,this.origin);
+    const ref=this.reference??this.origin;
+    const origin=this.stops?this.stops.fraction(ref):native.adjust(this,4,ref);
     const aperture=clamp(this.aperture??cursor);
     this.number.textContent=(this.reading??this.format)(this.value);
     this.caption.textContent=this.unit??"";

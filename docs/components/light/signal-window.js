@@ -1,4 +1,4 @@
-import {loadControls,validScale,keyboardValue} from "./controls.js";
+import {loadControls,validScale,keyboardValue,SampleScale} from "./controls.js";
 
 const style=`
   :host {
@@ -27,6 +27,13 @@ const style=`
   }
   .start .handle::after {top:0;left:6px}
   .end .handle::after {bottom:0;right:6px;transform:rotate(180deg)}
+  @media (pointer:coarse) {
+    .handle {width:36px;height:50%}
+    .start .handle {left:-12px}
+    .end .handle {right:-12px}
+    .start .handle::after {left:12px}
+    .end .handle::after {right:12px}
+  }
   .handle:focus-visible {outline:1px solid var(--hot);outline-offset:1px}
   .edge:focus-within,.edge:hover,.edge.drag {color:var(--hot)}
   .hint {
@@ -34,9 +41,11 @@ const style=`
     color:var(--bm-ink,#f3f2eb);background:#070b0ef5;white-space:nowrap;
     padding:6px 9px;border-top:1px solid var(--hot);pointer-events:none;
     z-index:2;font:11px var(--bm-data,monospace);
+    --inset:min(50%,var(--bm-hint-inset,45px));max-width:100%;
+    box-sizing:border-box;overflow:hidden;text-overflow:ellipsis;
   }
-  .from {left:clamp(45px,var(--start),100% - 45px)}
-  .to {left:clamp(45px,var(--end),100% - 45px)}
+  .from {left:clamp(var(--inset),var(--start),100% - var(--inset))}
+  .to {left:clamp(var(--inset),var(--end),100% - var(--inset))}
   .edge.drag + .hint,.edge:has(.handle:focus-visible) + .hint {display:block}
   @media (any-hover:hover) {.edge:hover + .hint {display:block}}
 `;
@@ -51,9 +60,9 @@ export class SignalWindow extends HTMLElement {
       <div class="markers" hidden>
         <div class="veil before"></div><div class="veil after"></div>
         <div class="edge start"><span class="handle" data-side="start" part="start" role="slider" tabindex="0"></span></div>
-        <span class="hint from" aria-hidden="true"></span>
+        <span class="hint from" part="hint" aria-hidden="true"></span>
         <div class="edge end"><span class="handle" data-side="end" part="end" role="slider" tabindex="0"></span></div>
-        <span class="hint to" aria-hidden="true"></span>
+        <span class="hint to" part="hint" aria-hidden="true"></span>
       </div>`;
     this.markers=root.querySelector(".markers");
     this.handles=[...root.querySelectorAll(".handle")];
@@ -68,11 +77,24 @@ export class SignalWindow extends HTMLElement {
       .catch(()=>this.setAttribute("aria-invalid","true"));
   }
   disconnectedCallback() { this.drag=null;this.highlight(); }
-  configure({min=0,max=1,step=.01,gap=step,page,format,labels=["Start","End"]}={}) {
+  configure(options={}) {
+    const {page,format,labels=["Start","End"]}=options;
+    const stops=options.stops==null?null:options.stops instanceof SampleScale?options.stops:new SampleScale(options.stops);
+    let {min=0,max=1,step=.01,gap=step}=options;
+    if (stops) {
+      if (["min","max","step","gap"].some(k=>options[k]!==undefined)) {
+        throw RangeError("Use either explicit stops or a linear scale.");
+      }
+      min=stops.min;max=stops.max;
+      step=max-min;
+      gap=stops.gap;
+    }
     if (!validScale(min,max,step) || !Number.isFinite(gap) || gap<=0 || gap>max-min ||
         (page!=null && (!Number.isSafeInteger(page) || page<1))) throw RangeError("Invalid window.");
-    this.scale={min,max,step,pageSize:page??Math.max(1,Math.round((max-min)/step/10))};
-    this.format=format??(x=>String(+x.toPrecision(10)));
+    this.stops=stops;
+    const ticks=stops?stops.length-1:(max-min)/step;
+    this.scale={min,max,step,pageSize:page??Math.max(1,Math.round(ticks/10))};
+    this.format=format??(stops?String:x=>String(+x.toPrecision(10)));
     this.gap=gap;
     this.handles.forEach((el,i)=>el.setAttribute("aria-label",labels[i]));
     this.drag=null;
@@ -82,12 +104,23 @@ export class SignalWindow extends HTMLElement {
   }
   setRange(start,end) {
     const {min,max}=this.scale;
-    if (!(Number.isFinite(start) && Number.isFinite(end) && start>=min && end<=max &&
+    if (!(Number.isFinite(start) && Number.isFinite(end) && start>=min && end<=max && start<end &&
           end-start+Number.EPSILON*Math.max(1,Math.abs(end),Math.abs(start))*4>=this.gap)) {
       throw RangeError("Unordered or out-of-bounds range.");
     }
+    if (this.stops && (this.stops.nearest(start)!==start || this.stops.nearest(end)!==end)) {
+      throw RangeError("Each limit must be an available stop.");
+    }
     this.start=start;this.end=end;
     this.render();
+  }
+  limit(side) {
+    const {min,max}=this.scale;
+    if (this.stops) {
+      const s=this.stops;
+      return side==="start"?s.valueAt(s.index(this.end)-1):s.valueAt(s.index(this.start)+1);
+    }
+    return side==="start"?Math.max(this.end-this.gap,min):Math.min(this.start+this.gap,max);
   }
   render() {
     if (!this.scale || !this.controls) return;
@@ -100,8 +133,8 @@ export class SignalWindow extends HTMLElement {
       const text=this.format(value);
       const fraction=this.controls.adjust({...this.scale,value},4,value);
       this.markers.style.setProperty("--"+side,100*fraction+"%");
-      el.setAttribute("aria-valuemin",side==="start"?min:Math.min(this.start+this.gap,max));
-      el.setAttribute("aria-valuemax",side==="end"?max:Math.max(this.end-this.gap,min));
+      el.setAttribute("aria-valuemin",side==="start"?min:this.limit("end"));
+      el.setAttribute("aria-valuemax",side==="end"?max:this.limit("start"));
       el.setAttribute("aria-valuenow",value);
       el.setAttribute("aria-valuetext",text);
       el.parentElement.nextElementSibling.textContent=text;
@@ -113,7 +146,12 @@ export class SignalWindow extends HTMLElement {
   }
   edit(start,end,side,finished=false) {
     const {min,max}=this.scale;
-    if (side==="start") start=Math.max(min,Math.min(start,end-this.gap));
+    if (this.stops) {
+      if (start>=end) {
+        if (side==="start") start=this.limit(side);
+        else end=this.limit(side);
+      }
+    } else if (side==="start") start=Math.max(min,Math.min(start,end-this.gap));
     else end=Math.min(max,Math.max(end,start+this.gap));
     if (start===this.start && end===this.end) return;
     this.setRange(start,end);
@@ -123,14 +161,16 @@ export class SignalWindow extends HTMLElement {
   key(e,side) {
     if (!this.controls || !this.scale || e.altKey || e.ctrlKey || e.metaKey) return;
     const origin=side==="start"?this.scale.min:this.scale.max;
-    const value=keyboardValue(this.controls,{...this.scale,origin,value:this[side]},e);
+    const value=keyboardValue(this.controls,{...this.scale,origin,stops:this.stops,value:this[side]},e);
     if (value===undefined) return;
     e.preventDefault();e.stopPropagation();
     this.edit(side==="start"?value:this.start,side==="end"?value:this.end,side,true);
   }
   at(e) {
     const r=this.getBoundingClientRect();
-    return this.controls.adjust({...this.scale,value:this.start},1,(e.clientX-r.left)/r.width);
+    const f=(e.clientX-r.left)/r.width;
+    if (this.stops) return this.stops.at(f);
+    return this.controls.adjust({...this.scale,value:this.start},1,f);
   }
   highlight() {
     for (const el of this.handles) {
@@ -142,7 +182,7 @@ export class SignalWindow extends HTMLElement {
     const el=e.composedPath()[0],side=el.dataset?.side;
     if (!e.shiftKey && !this.handles.includes(el)) return;
     e.preventDefault();e.stopPropagation();
-    if (this.handles.includes(el)) el.focus({preventScroll:true});
+    if (e.pointerType!=="touch" && this.handles.includes(el)) el.focus({preventScroll:true});
     this.setPointerCapture(e.pointerId);
     this.drag={id:e.pointerId,side,anchor:this.at(e),x:e.clientX,start:this.start,end:this.end};
     this.highlight();
@@ -153,7 +193,7 @@ export class SignalWindow extends HTMLElement {
     if (d.side==="start" || d.side==="end") {
       const dx=(e.clientX-d.x)/this.getBoundingClientRect().width;
       const value=d[d.side]+dx*(this.scale.max-this.scale.min);
-      const n=this.controls.adjust({...this.scale,value:d[d.side]},0,value);
+      const n=this.stops?this.stops.nearest(value):this.controls.adjust({...this.scale,value:d[d.side]},0,value);
       this.edit(d.side==="start"?n:this.start,d.side==="end"?n:this.end,d.side);
     } else {
       const n=this.at(e),side=n<d.anchor?"start":"end";

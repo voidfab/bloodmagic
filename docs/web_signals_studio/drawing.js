@@ -2,8 +2,10 @@ export const $=id=>document.getElementById(id);
 export const clamp=(n,a,b)=>Math.max(a,Math.min(n,b));
 export const white="#ebf4f8",dim="#9baeb9",blue="#76dbff",hot="#ffae6c",grid="#233139";
 export const iso=t=>new Date(t).toISOString();
-export const number=n=>n!==0&&(Math.abs(n)<.001||Math.abs(n)>=1e7)?n.toExponential(3):n.toLocaleString('en-US',{maximumFractionDigits:5});
-export const date=t=>new Date(t).toLocaleDateString('en-GB',{timeZone:'UTC',day:'2-digit',month:'short',year:'numeric'}).toUpperCase();
+const decimal=new Intl.NumberFormat("en-US",{maximumFractionDigits:5});
+const calendar=new Intl.DateTimeFormat("en-GB",{timeZone:"UTC",day:"2-digit",month:"short",year:"numeric"});
+export const number=n=>n!==0&&(Math.abs(n)<.001||Math.abs(n)>=1e7)?n.toExponential(3):decimal.format(n);
+export const date=t=>calendar.format(t).toUpperCase();
 export const time=t=>iso(t).slice(11,19)+' UTC';
 export const bearing=n=>(Math.round(n*10)%3600/10).toFixed(1).padStart(5,'0')+'°';
 

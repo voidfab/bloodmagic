@@ -140,6 +140,140 @@ async function volume(p){
   }
   await p.click("#flatView");assert.equal((await read(p)).camera,null);
 }
+async function comparisons(p){
+  await p.setViewportSize({width:1460,height:924});
+  await load(p,"view=interval&range=ray-peak");
+  const t=Date.UTC(2023,11,6,15);
+  const span=()=>p.locator("#intervalRange").evaluate(el=>[el.start,el.end]);
+  const cells=i=>p.locator("#compareRows tr").nth(i).locator("td").allTextContents();
+  const change=()=>p.locator("#difference").textContent();
+  const download=async()=>{
+    const [file]=await Promise.all([p.waitForEvent("download"),p.click("#intervalSave")]);
+    const raw=readFileSync(await file.path(),"utf8");
+    await file.delete();
+    return raw;
+  };
+  assert(await p.isVisible("#interval"));
+  assert.deepEqual(await span(),[stamp,t]);
+  assert.equal(await change(),"+6,800");
+  assert.deepEqual((await cells(0)).slice(1),["13,700","20,500","+6,800","13,500","20,500","68","0","0"]);
+  assert.deepEqual((await cells(1)).slice(1,4),["127.32","131.23","+3.91"]);
+  assert.match(await p.innerText("#compareTip"),/22:12:58.377/);
+  assert.match(await p.innerText("#compareStation"),/TOWER ROAD/);
+  await p.click("#startStamp");
+  for (const invalid of ["25:63","2024-02-30 10:20","2010-01-01 12:00","2023-12-06 15:00"]) {
+    await p.fill("#limitTime",invalid);
+    assert(await p.isDisabled("#setLimit"));
+    assert(await p.isDisabled("#intervalUse") && await p.isDisabled("#intervalSave"));
+    assert.deepEqual(await span(),[stamp,t]);
+  }
+  await p.keyboard.press("Escape");
+  assert(await p.isHidden("#limitEditor") && await p.isVisible("#interval"));
+  await p.click("#endStamp");
+  await p.fill("#limitTime","14:00");
+  assert.match(await p.innerText("#limitHint"),/Exact.*2023-12-06 14:00/);
+  await p.locator("#limitTime").press("Enter");await frame(p);
+  assert.deepEqual(await span(),[stamp,t-3600000]);
+  await p.click("#startStamp");
+  await p.fill("#limitTime","2023-12-05T14:22:30.001-08:00");
+  assert.equal(await p.innerText("#setLimit"),"Use nearest");
+  assert.match(await p.innerText("#limitHint"),/Nearest.*22:30:00/);
+  assert.deepEqual(await span(),[stamp,t-3600000]);
+  await p.click("#setLimit");await frame(p);
+  assert.deepEqual(await span(),[stamp+900000,t-3600000]);
+  await p.click("#intervalPeak");await frame(p);
+  assert.deepEqual(await span(),[stamp,t]);
+  const selected=await download();
+  const rows=selected.trim().split(/\r?\n/).slice(1);
+  assert.equal(rows.length,204);
+  for (const row of rows) {
+    const when=Date.parse(row.split(",")[0]);
+    assert(when>=stamp && when<=t);
+  }
+  await p.locator("#compareRows button").nth(1).click();
+  await p.locator("#endDial").press("ArrowLeft");await frame(p);
+  assert.deepEqual(await span(),[stamp,t-900000]);
+  assert.equal(await change(),"+3.67");
+  await p.click("#dimDials");await frame(p);
+  assert.equal(await p.locator("#startDial").getAttribute("data-render"),"vector");
+  await p.locator("#startDial").press("End");await frame(p);
+  assert.deepEqual(await span(),[t-1800000,t-900000]);
+  await p.click("#intervalReset");await frame(p);
+  const r=await p.locator("#intervalRange").boundingBox();
+  await p.keyboard.down("Shift");
+  await p.mouse.move(r.x+.8*r.width,r.y+.5*r.height);await p.mouse.down();
+  await p.mouse.move(r.x+.3*r.width,r.y+.5*r.height,{steps:11});
+  await p.mouse.up();await p.keyboard.up("Shift");await frame(p);
+  const [a,b]=await span();
+  assert(a<b && a%900000===0 && b%900000===0 && a> Date.UTC(2023,11,3));
+  for(const [width,height] of [[320,600],[390,844],[860,700],[1024,680],[1440,880]]) {
+    await p.setViewportSize({width,height});await frame(p);
+    const layout=await p.locator("#interval").evaluate(d=>[d.scrollWidth-d.clientWidth,
+      d.getBoundingClientRect().width<=innerWidth+1,d.getBoundingClientRect().height<=innerHeight+1]);
+    assert.deepEqual(layout,[0,true,true],"layout "+width+" "+layout);
+    if (width<=390) {
+      await p.click("#endStamp");
+      await p.fill("#limitTime","invalid");
+      const fits=await p.locator("#limitEditor").evaluate(form=>{
+        const fields=Array.from(form.children);
+        const rects=fields.map(n=>n.getBoundingClientRect());
+        return fields.every(n=>n.scrollWidth<=n.clientWidth+1) && rects.every((a,i)=>
+          rects.slice(i+1).every(b=>a.right<=b.left || b.right<=a.left || a.bottom<=b.top || b.bottom<=a.top));
+      });
+      assert(fits,"editor layout at "+width);
+      await p.click("#cancelLimit");
+      for (const [view,names] of [
+        ["range",["Channel","Low","High","Readings"]],
+        ["coverage",["Channel","Readings","Missing","Breaks"]],
+        ["change",["Channel","Start","End","Change"]]
+      ]) {
+        await p.click('[data-columns="'+view+'"]');await frame(p);
+        assert.deepEqual(await p.locator("#intervalTable th:visible").allTextContents(),names);
+        assert(await p.locator("#intervalTable").evaluate(table=>table.scrollWidth<=table.clientWidth));
+      }
+    }
+  }
+  await p.click("#intervalUse");
+  const s=await read(p);
+  assert.equal(s.window.first,a);assert.equal(s.window.last,b);assert.equal(s.t,b);
+  await p.click("#measure");await p.waitForSelector("#interval[open]");await frame(p);
+  assert.deepEqual(await span(),[a,b]);
+  await p.click("#intervalReset");await p.click("#intervalUse");
+  assert.equal(await p.getByRole("button",{name:"All",exact:true}).getAttribute("aria-pressed"),"true");
+  await open(p,"Interval.csv",selected);
+  assert.equal((await read(p)).window.first,stamp);
+  assert.equal((await read(p)).window.last,t);
+  await p.click("#measure");await p.waitForSelector("#interval[open]");await frame(p);
+  assert(await p.isHidden("#intervalPeak"),"An overlapping local clock should not carry an unpaired archive marker.");
+  await p.keyboard.press("Escape");
+
+  await open(p,"Gaps.csv",csv+"2023-12-05T22:16Z,Pier,Other,8,V,Test,2\n");
+  await p.click("#measure");await p.waitForSelector("#interval[open]");await frame(p);
+  assert.deepEqual((await cells(0)).slice(1),["0","3","+3","0","3","2","1","1"]);
+  assert.deepEqual((await cells(1)).slice(1,4),["—","—","—"]);
+  const saved=await download();
+  assert.match(saved,/18446744073709551615/);
+  assert.match(saved,/Range,m,,Test/);
+  await p.locator("#startDial").press("ArrowRight");await frame(p);
+  assert.equal(await change(),"—");
+  assert.equal(await p.locator(".endpoint.start .reading-state").textContent(),"Missing");
+  await p.locator("#startDial").press("ArrowRight");await frame(p);
+  assert.equal(await p.locator(".endpoint.start .reading-state").textContent(),"No record");
+  await p.keyboard.press("Escape");
+  await open(p,"Subsecond.csv",csv.split("\n")[0]+"\n"+
+    [0,1,94,750].map((dt,i)=>[new Date(stamp+dt).toISOString(),"Lab","Lumen",i*2,"lx","Test",i].join(",")).join("\n"));
+  await p.click("#measure");await p.waitForSelector("#interval[open]");await frame(p);
+  await p.locator("#startDial").press("ArrowRight");await frame(p);
+  assert.deepEqual(await span(),[stamp+1,stamp+750]);
+  assert.equal(await p.locator("#startDial").getAttribute("aria-valuenow"),String(stamp+1));
+  assert.equal(await p.innerText("#elapsed"),"749 ms");
+  await p.click("#intervalUse");
+  assert.match(await p.innerText("#period"),/22:15:00\.001.*22:15:00\.750/);
+  await open(p,"Single.csv",csv.split("\n").slice(0,2).join("\n"));
+  assert(await p.isDisabled("#measure"));
+  console.log("interval readings, common clock, missing values, two handles, mobile, CSV round trip");
+}
+
 async function channels(p){
   await p.click("#full");await p.waitForSelector("#relief");
   const initial=await read(p);
@@ -375,8 +509,8 @@ async function stationTerrain(p){
 
 // Optional callback intervals for comparisons on the same machine. These
 // measurements include browser scheduling and exclude GPU presentation.
-async function benchmark(p){
-  await load(p,"view=volume");
+async function benchmark(p,interval=false){
+  if(!interval)await load(p,"view=volume");
   const stats=await p.evaluate(async ()=>{
     const $=id=>document.getElementById(id);
     const next=()=>new Promise(r=>requestAnimationFrame(()=>r(performance.now())));
@@ -399,6 +533,11 @@ async function benchmark(p){
       measurements[name]={callbackMs:summary(times),dispatchMs:summary(work)};
     };
     const key=(control,key)=>$(control).dispatchEvent(new KeyboardEvent("keydown",{key}));
+    if($("interval").open){
+      measurements.renderer=$("endDial").dataset.render;
+      await sample("interval",()=>key("endDial","ArrowLeft"));
+      return measurements;
+    }
     if(!$("axes").hidden){
       await sample("orbit",()=>key("axes","ArrowRight"));
       $("clipped").click();
@@ -428,7 +567,44 @@ async function stress(p){
   assert.equal(await p.innerText("#breaks"),"6");
   await p.fill("#position","20000");
   assert.deepEqual((await read(p)).channels.map(c=>c.value),[400,401,402]);
+  await p.click("#measure");await p.waitForSelector("#interval[open]");await frame(p);
+  assert.equal(await p.locator("#compareRows tr").first().locator("td").nth(6).innerText(),"83,332");
+  await p.locator("#endDial").press("ArrowLeft");await frame(p);
+  const count=()=>p.locator("#compareRows tr").first().locator("td").nth(6).innerText();
+  assert.equal(await count(),"83,331");
+  if(process.env.SIGNALS_BENCH==="1"){
+    await benchmark(p,true);await frame(p);
+    assert.equal(await count(),"83,231");
+    await p.click("#dimDials");await frame(p);
+    await benchmark(p,true);await frame(p);
+    assert.equal(await count(),"83,131");
+  }
+  await p.click("#closeInterval");
 }
+async function touchMeasurement(browser,errors){
+  const p=await browser.newPage({isMobile:true,hasTouch:true,reducedMotion:"reduce",
+    viewport:{width:390,height:844},deviceScaleFactor:2});
+  p.on("pageerror",e=>errors.push(e.message));
+  try{
+    await load(p,"view=interval&range=ray-peak");
+    await p.waitForSelector('#startDial[data-render="vector"]');
+    const box=await p.locator("#startDial").boundingBox();
+    await p.touchscreen.tap(box.x+.1*box.width,box.y+.5*box.height);
+    await frame(p);
+    assert(await p.locator("#startDial").evaluate(el=>el.fraction<.2));
+    await p.tap("#startStamp");
+    await p.fill("#limitTime","2023-12-05 22:43");
+    await p.tap("#setLimit");
+    await p.tap("#compareRows tr:nth-child(2) button");
+    await p.tap('[data-columns="coverage"]');
+    assert(await p.isVisible('#intervalTable th:last-child'));
+    await p.tap("#intervalUse");
+    const state=await read(p);
+    assert.equal(state.window.first,stamp+1800000);
+    assert.equal(state.window.last,Date.UTC(2023,11,6,15));
+  }finally{await p.close();}
+}
+
 async function remote(browser){
   const p=await browser.newPage();
   const reads=[];
@@ -459,6 +635,8 @@ async function run(browser){
   });
   await radar(p);await volume(p);await channels(p);
   await local(p);await stationTerrain(p);
+  await comparisons(p);
+  await touchMeasurement(browser,errors);
   intercepting=true;await manualRead(p);intercepting=false;
   if(process.env.SIGNALS_STRESS==="1")await stress(p);
   await recovery(browser,errors);

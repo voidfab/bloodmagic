@@ -256,6 +256,97 @@ async function checkComponents(p) {
   console.log("standalone guide example, keyboard, bidirectional bindings and decimal steps");
 }
 
+async function irregular(p) {
+  await p.setViewportSize({width:1490,height:926});
+  await p.goto(new URL("components/starter.html",base).href);
+  await p.waitForSelector("#cursor[aria-valuenow]");
+  // Run the separate sampled-control module exactly as published.
+  const guide=readFileSync("docs/guides/light-controls.md","utf8");
+  const example=guide.split("```javascript\n")[1].split("\n```")[0];
+  await p.evaluate(code=>{
+    document.body.replaceChildren();
+    const el=document.createElement("script");
+    el.type="module";el.textContent=code;
+    document.body.append(el);
+  },example);
+  const sample=p.getByRole("slider",{name:"Elapsed time",exact:true});
+  await sample.waitFor();
+  await sample.press("ArrowRight");await frame(p);
+  assert.equal(await sample.getAttribute("aria-valuetext"),"320 ms");
+  await p.getByRole("slider",{name:"End",exact:true}).press("ArrowLeft");await frame(p);
+  assert.equal(await sample.evaluate(el=>el.reference),320);
+  assert.equal(await sample.evaluate(el=>el.value),10);
+  // Put a standalone range over an irregular clock, in milliseconds.
+  const t=1694501000000;
+  const checks=await p.evaluate(async t=>{
+    const {SampleScale}=await import("./light/controls.js");
+    document.body.replaceChildren();
+    const el=document.createElement("bm-signal-window");
+    el.id="window";
+    el.style.cssText="width:800px;height:108px";
+    document.body.append(el);
+    const values=new Float64Array([t,t+10,t+320,t+900,t+1000]);
+    const stops=new SampleScale(values);
+    el.configure({stops,page:2});
+    values.fill(0);
+    el.setRange(t+10,t+900);
+    const rejects=fn=>{try{fn();return false;}catch(e){return e instanceof RangeError;}};
+    const dial=document.createElement("bm-light-dial");
+    dial.id="dial";
+    dial.style.width="200px";
+    document.body.append(dial);
+    dial.configure({stops,min:t+10,max:t+900,origin:t+320,page:2});
+    dial.reference=t+1000;
+    dial.value=t+135;
+    const snapped=dial.value===t+10;
+    dial.seekFraction(.91);
+    const limit=dial.value===t+900 && dial.fraction===.9;
+    dial.reset();
+    return [stops.length===5,stops.gap===10,stops.valueAt(2)===t+320,stops.index(t+165)===1,
+      stops.index(t+165.1)===2,stops.at(.35)===t+320,stops.at(.91)===t+900,stops.at(Infinity)===t,
+      stops.moveBy(t+900,-1)===t+320,stops.moveBy(t+10,-99)===t,
+      new SampleScale([-1e16,0,1]).at(1)===1,el.stops===dial.stops,snapped,limit,
+      dial.fraction===.32,dial.reference===t+1000,
+      rejects(()=>dial.configure({stops,origin:t+20})),rejects(()=>dial.configure({stops,step:2})),
+      rejects(()=>el.setRange(t,t+5)),rejects(()=>el.setRange(t,t)),
+      ...[[t],[3,3],[4,1],[0,NaN],[0,Infinity],[-1e308,1e308]].map(stops=>rejects(()=>el.configure({stops}))),
+      rejects(()=>el.configure({stops:[1,2],step:1}))];
+  },t);
+  assert(checks.every(Boolean));
+  await frame(p);
+  const a=p.getByRole("slider",{name:"Start",exact:true}),b=p.getByRole("slider",{name:"End",exact:true});
+  const limits=()=>p.locator("#window").evaluate(el=>[el.start,el.end]);
+  assert.deepEqual(await limits(),[t+10,t+900]);
+  assert.equal(await a.getAttribute("aria-valuemax"),String(t+320));
+  assert.equal(await b.getAttribute("aria-valuemin"),String(t+320));
+  await a.press("ArrowRight");
+  await b.press("ArrowLeft");
+  assert.deepEqual(await limits(),[t+320,t+900]);
+  await a.press("PageDown");await b.press("End");
+  assert.deepEqual(await limits(),[t,t+1000]);
+  const r=await p.locator("#window").boundingBox();
+  await p.keyboard.down("Shift");
+  await p.mouse.move(r.x+r.width*.91,r.y+42);
+  await p.mouse.down();
+  await p.mouse.move(r.x+r.width*.35,r.y+42,{steps:9});
+  await p.mouse.up();await p.keyboard.up("Shift");
+  assert.deepEqual(await limits(),[t+320,t+900]);
+  const dial=p.locator("#dial");
+  await dial.press("Shift+ArrowRight");
+  assert.equal(await dial.evaluate(el=>el.value),t+900);
+  await dial.press("PageDown");
+  assert.equal(await dial.evaluate(el=>el.value),t+10);
+  await dial.press("Enter");
+  assert.equal(await dial.evaluate(el=>el.value),t+320);
+  await dial.evaluate((el,t)=>el.configure({stops:[t,t+1,t+900]}).increment(),t);
+  await frame(p);
+  assert.equal(await dial.getAttribute("aria-valuenow"),String(t+1));
+  assert.equal(await dial.getAttribute("aria-valuetext"),String(t+1));
+  await dial.evaluate(el=>el.configure({min:0,max:5,step:.5}).increment());
+  assert.equal(await dial.evaluate(el=>el.value),.5);
+  console.log("sampled dials and intervals, physical placement, reverse selection, 1 ms keyboard and ARIA bounds");
+}
+
 async function checkStarter(p) {
   await p.goto(new URL("components/starter.html",base).href);
   await p.waitForSelector("#cursor[aria-valuenow]");
@@ -344,7 +435,12 @@ async function checkCatalog(p) {
   await p.goto(base.href);
   const card=p.locator("article[data-showcase=umbra_studio]");
   await card.scrollIntoViewIfNeeded();
-  await p.waitForSelector("#preview-umbra_studio");
+  // The card DOM precedes the asynchronous playground WASM boot. Wait
+  // for the first opaque canvas paint even on an uncached hosted page.
+  await p.waitForFunction(()=>{
+    const canvas=document.getElementById("preview-umbra_studio");
+    return canvas?.getContext("2d")?.getImageData(0,0,1,1).data[3]===255;
+  });
   await frame(p);
   await shot(p,"#preview-umbra_studio");
   await card.locator(".btn-mount-frame").click();
@@ -380,6 +476,12 @@ async function checkCatalog(p) {
   await click(p,"#tab-preview");
   await p.waitForSelector(".light-rack [data-flight][href]");
   assert.equal(await d.nth(0).getAttribute("aria-valuenow"),"-7");
+  const river=p.locator(".light-bench [data-measure]");
+  assert.equal(new URL(await river.evaluate(a=>a.href)).searchParams.get("quiet"),"1");
+  await river.click();
+  await p.waitForSelector("#interval[open] #startDial[data-render]");
+  assert.equal(await p.locator("#startDial").getAttribute("data-render"),"vector");
+  assert.equal(await p.locator("#difference").textContent(),"+6,800");
   await p.goto(iris);
   await p.waitForFunction(()=>window.__bloodmagic?.snapshot().instruments);
   assert(Math.abs((await snap(p)).time-(18.1-4)/4.5)<1e-5);
@@ -393,7 +495,7 @@ async function checkCatalog(p) {
   assert(body.includes("Cassini attribution") && body.includes("loadControls"));
   await p.goto(new URL("api/bm_light_controls.html",base).href);
   const api=await p.locator("body").innerText();
-  for(const symbol of ["Scale","Dial","envelope","Relief","waveform"]) assert(api.includes(symbol));
+  for(const symbol of ["Scale","SampleScale","Dial","envelope","Relief","waveform"]) assert(api.includes(symbol));
   console.log("playground mount, three live Storybook bindings, linked studios, guide and API");
 }
 
@@ -419,7 +521,7 @@ async function run() {
         return original.call(this,node,...args);
       };
     });
-    await checkComponents(p);await checkCatalog(p);await checkStarter(p);
+    await checkComponents(p);await checkCatalog(p);await checkStarter(p);await irregular(p);
     await checkOriginal(p);await checkTracks(p);await screens(p);
     assert.deepEqual(failures,[]);
     console.log((wk?"WebKit":"Chrome")+" Umbra Studio OK");

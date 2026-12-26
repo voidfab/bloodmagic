@@ -10,7 +10,7 @@ The bright point shows the current value. The white tick marks a reference such 
 | --- | --- | --- |
 | Step a physical value | `bm_light_controls.Scale` | `bm-light-dial` |
 | Plot samples and scrub | `bm_light_controls.envelope` and `Marks.waveform` | `bm-signal-strip` |
-| Trim a time interval | `Scale` for both limits | `bm-signal-window` |
+| Trim a time interval | `Scale` or `SampleScale` | `bm-signal-window` |
 | Select a discrete event | `bm_light_controls.event_index` | `bm-event-rail` |
 | Inspect a frequency history | `bm_audio_dsp_pro.spectral_peaks` and `bm_light_controls.Relief` | `bm-spectral-map` |
 | Draw light from measured data | `bm_caustics.Projector` and `Response` | `bm-light-field` |
@@ -69,7 +69,7 @@ Copy [the light directory](https://github.com/voidfab/bloodmagic/tree/main/docs/
 </script>
 ```
 
-The `input` event reports a live change. Use `change` for a completed gesture. Assigning `.value` paints a reading without emitting either event, which lets multiple controls follow one clock. Input snaps to the scale while displayed data can move continuously. Set `disabled` and `.disabledText` for a temporarily unavailable reading.
+The `input` event reports a live change. Use `change` for a completed gesture. Assigning `.value` paints a reading without emitting either event, which lets multiple controls follow one clock. On a linear scale input snaps to the step while displayed data can move continuously. A sampled dial snaps both to recorded stops. Set `disabled` and `.disabledText` for a temporarily unavailable reading.
 
 - Drag around the rim. The gap below the dial holds the current end of the scale. Arrow keys step once. Shift increases the step count tenfold. Page Up and Page Down use `page` ticks, Home and End reach the limits and Enter returns to `origin`.
 - Assign a number from zero to one to `.aperture` to encode a second measure. Leave it unset to follow the reading. Set `--bm-ink`, `--bm-signal` and `--bm-focus` on the host to change colors.
@@ -110,6 +110,39 @@ trim.addEventListener("rangechange", event=>{
 
 An event rail takes one normalized height per event in `.weights`. For `n` events, use `min:0, max:n-1, step:1`. Supply at least two events. The [orbit example](../web_schematic_studio/?mode=3&pass=12&action=approach&instruments=1) uses 22 bars. Each choice sets a new reference and replaces the samples with two hours of interpolated speed.
 
+## Use uneven sample times
+
+[Measure a river in Field Signals](../web_signals_studio/?view=interval&range=ray-peak). Both dials and the two handles share the station’s clock. The bright mark gives the selected time. The white tick shows the other endpoint. The opening follows the selected channel’s level across the full recording.
+
+A `SampleScale` takes a copy of at least two strictly increasing finite numbers. A pointer follows elapsed time and snaps to the nearest reading. Ties choose the earlier one. An arrow key advances one observation, even through a long gap. Pass the same scale as `stops` to every control that shares this clock. Omit `step` and `gap`.
+
+In a fresh module, try this short sequence in milliseconds. Adjust the dial to step through the selected readings. Drag a handle to reset the dial to the new start. The dial’s limits constrain edits while its face keeps the whole time span visible.
+
+```javascript
+import {SampleScale} from "./light/controls.js"
+import "./light/signal-window.js"
+
+const stops = new SampleScale([0, 10, 320, 900, 1000])
+const format = ms => ms + " ms"
+const dial = document.createElement("bm-light-dial")
+const range = document.createElement("bm-signal-window")
+dial.style.width = "210px"
+range.style.cssText = "width:260px;height:48px;background:#17232a"
+document.body.append(dial,range)
+range.configure({stops,format})
+range.setRange(10,900)
+
+function follow() {
+  const {start,end} = range
+  dial.configure({stops,min:start,max:end,format,label:"Elapsed time"})
+  dial.reference = end
+}
+range.addEventListener("rangeinput",follow)
+follow()
+```
+
+`stops.at(.35)` returns 320 and `stops.moveBy(320,1)` returns 900. `stops.fraction(320)` is 0.32. Set `.reference` independently of the value that Enter restores. In Blood, construct `bm_light_controls.SampleScale.new(times)` from a slice of `f64` values. Handle `.None` for invalid input. Use `at`, `move_by`, `fraction` and `dial(value, reference, aperture)` for the same operations.
+
 ## Use a dial in Blood
 
 Add `bm_light_controls` to the host package dependencies. The scale, tick marks and signal strip work on the CPU. This example moves up by one tenth of a decibel and paints the marks into a tightly packed BGRA8 image.
@@ -128,6 +161,8 @@ let ok = dial.marks(
     bm_light_controls.Marks.graphite(128u32,128u32),
     mut bgra
 )
+if !ok { return }
+// The host can now display the 128 × 128 BGRA buffer.
 ```
 
 For a pointer at `(x,y)`, pass `std.f64.atan2(x-cx,cy-y)` and the current value to `gain.turn`. The angle starts at twelve o’clock and increases clockwise. Ignore drags at the center where the angle is undefined. Use `gain.at` for a normalized slider position or `gain.fraction` to display external measurements.

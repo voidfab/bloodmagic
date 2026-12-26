@@ -2,7 +2,8 @@ import {surface,scrub,iso,number,blue,grid,white,dim,hot,clamp} from "./drawing.
 import {nearestRecord,sample as reading} from "./observations.js";
 
 export const palette=[blue,"#ffae6c","#80dbb7","#d5baff","#efa3a0","#f6da76"];
-const short=n=>Math.abs(n)>=1e6||Math.abs(n)>0&&Math.abs(n)<.001?n.toExponential(1):Number(n.toPrecision(4)).toLocaleString("en-US",{maximumSignificantDigits:4});
+const ticksFormat=new Intl.NumberFormat("en-US",{maximumSignificantDigits:4});
+const short=n=>Math.abs(n)>=1e6||Math.abs(n)>0&&Math.abs(n)<.001?n.toExponential(1):ticksFormat.format(Number(n.toPrecision(4)));
 const none=0xffffffff;
 const tickLabel=(t,span)=>span>=365*86400000?iso(t).slice(0,7):span>=2*86400000?iso(t).slice(5,10):
   span>=600000?iso(t).slice(11,16):span>=10000?iso(t).slice(11,19):iso(t).slice(14,23);
@@ -19,11 +20,13 @@ export function timeTicks(start,end,target){
   return result.length?result:[start];
 }
 
-export function trace(canvas,kernel,choose){
+export const traceInset=w=>w<450?52:62;
+
+export function trace(canvas,kernel,choose,{exact=false}={}){
   let geom,cache;
   function draw(ch,start,end,cursor,marker=null,colour=blue){
     const {c,w,h,d,box,line,ring,text}=surface(canvas);
-    const x0=w<450?52:62,base=h-23,width=Math.max(1,w-x0-24);
+    const x0=traceInset(w),base=h-23,width=Math.max(1,w-x0-24);
     const ticks=w<420?4:7,span=end-start;
     const x=t=>x0+width*(span?(t-start)/span:.5);
     const bins=Math.max(1,Math.min(Math.round(width*d),16384));
@@ -96,7 +99,7 @@ export function trace(canvas,kernel,choose){
       const before=x(marker)>x0+60;
       text("RAY",x(marker)+(before?-7:7),9,hot,before?"right":"left",10);
     }
-    const match=Math.abs(r.t-cursor)<=ch.interval/2&&r.t>=start&&r.t<=end&&Number.isFinite(r.value);
+    const match=(exact?r.t===cursor:Math.abs(r.t-cursor)<=ch.interval/2)&&r.t>=start&&r.t<=end&&Number.isFinite(r.value);
     if(cursor>=start&&cursor<=end)line(x(cursor),4,x(cursor),base,colour);
     if(match)ring(x(r.t),y(r.value),4,white,1.4,"#060c12");
     c.restore();
@@ -104,12 +107,15 @@ export function trace(canvas,kernel,choose){
     return {data,r:match?r:null,index};
   }
   scrub(canvas,(u)=>{
+    if(!geom)return;
     const {ch,start,span,width,x0}=geom;
     const i=nearestRecord(ch,start+clamp((u-x0)/width,0,1)*span);
     choose(ch,i);
   },dir=>{
+    if(!geom)return;
     const {ch,index}=geom;
     choose(ch,clamp(index+(dir==="Right"||dir==="Up"?1:-1),0,ch.times.length-1));
   });
+  draw.clear=()=>{geom=cache=null;};
   return draw;
 }

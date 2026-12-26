@@ -44,14 +44,25 @@ async function checkCatalog(page) {
   return results;
 }
 
-async function checkGuides(page) {
+async function checkGuides(page, transferTime) {
   await page.goto(new URL("guides/", base).href);
   await page.waitForSelector('main a[href*="?read="]');
   const guides = await page.locator('main a[href*="?read="]').evaluateAll(links => links.map(a => a.href));
   assert.equal(Number(await page.textContent("#guide-count")), new Set(guides).size);
   for (const url of new Set(guides)) {
     await page.goto(url);
-    await page.waitForSelector(".guide-content h1");
+    // Loading the article requires both Markdown and the reader module.
+    // Include the failing URL and diagnostic instead of an anonymous timeout.
+    try {
+      await page.waitForFunction(() => {
+        const article = document.querySelector(".guide-content");
+        return article?.querySelector("h1") || article?.textContent.includes("could not be displayed");
+      }, undefined, { timeout: transferTime });
+      assert(await page.locator(".guide-content h1").isVisible(), "Guide heading missing");
+    } catch (error) {
+      const message = await page.locator("main").textContent({ timeout: 1000 }).catch(() => "");
+      throw Error(url + " failed to render. " + message.trim().slice(-260), { cause: error });
+    }
     assert.equal(await page.locator(".guide-content .badge-open").count(), 0, url + " unclosed code block");
     if (url.includes("read=field-survey")) {
       await page.waitForSelector("#rebuild-and-verify");
@@ -136,7 +147,7 @@ async function main() {
     await page.locator(".symbol-link").filter({ hasText: "bm_nodegraph" }).first().click();
     await page.waitForSelector(".item:target .source");
     assert.match(page.url(), /bm_nodegraph\.html#.*create-styled/);
-    await checkGuides(page);
+    await checkGuides(page, transferTime);
     const { studios, shared, count } = await checkCatalog(page);
     assert.equal(studios.length, cards, "Playground and Storybook studio counts differ");
     assert.equal(Number(await page.textContent("#story-count")), count);

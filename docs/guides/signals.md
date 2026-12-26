@@ -28,6 +28,19 @@ The [3DEP](https://www.usgs.gov/3d-elevation-program) locators appear for the tw
 
 Other stations show a **Signal matrix**. Within each channel, read left to right and then down. Each cell holds the largest finite value in its time bin. Brightness uses the range of that channel. Select a cell to jump to its peak. With the grid focused, use Left and Right to move through time and Up and Down to change channels. The grid covers the entire record, even when the traces show one hour.
 
+## Measure an interval
+
+[Measure the rise at Tower Road](../web_signals_studio/?view=interval&range=ray-peak) or [open Boulder Creek](../web_signals_studio/?event=boulder&view=interval&range=ray-peak). From **Channels**, choose **Measure** for any station with at least two distinct timestamps.
+
+1. Turn either dial, drag the handles or Shift-drag across the chart. Arrow keys move one recorded timestamp at a time. The white tick on each dial marks the other endpoint. **Quiet** switches to line work.
+2. For a precise limit, select the **A** or **B** timestamp below the chart. Enter a time on that UTC day, including milliseconds if needed, or paste a full timestamp such as `2023-12-05T14:12:58.377-08:00`. Review the preview before choosing **Set time** or **Use nearest**. Ties favour the earlier reading. Escape cancels.
+3. Choose a channel in the table to compare its two readings. The centre shows the end value minus the start value. On a phone, choose **Low & high** or **Coverage** to see the other columns.
+4. **Show in channels** keeps that interval and moves the shared cursor to its end. **Export interval CSV** saves every row from the station within both limits, including missing values, qualifiers and sequence numbers. Open this file again with **+ Data**.
+
+**Ray to peak** uses the reading nearest the selected radar ray and the first maximum of the active channel in the whole recording. The two limits appear in chronological order. This shortcut needs a paired scan, a finite reading within half a sample interval and a peak at a different time. At Tower Road, discharge rose from 13,700 to 20,500 ft³/s over 16 h 45 min. The two instruments have independent clocks. Comparing their times alone cannot establish a cause.
+
+The clock combines the timestamps from every channel. At an exact endpoint **Missing** means a row has no value and **No record** means that channel has no row. Either leaves the change blank with a dash. Zero is a reading. **Breaks** counts interruptions between finite measurements. The comparison never fills gaps.
+
 ## Read a public station
 
 Choose **+ Data**, enter an 8–15 digit USGS station number and pick 6 hours, 24 hours or 7 days. **Read USGS** sends one anonymous request to the [USGS continuous measurements service](https://api.waterdata.usgs.gov/docs/ogcapi/). **Refresh** repeats the request with a new time window. No login, polling or API key is required. Service availability and [anonymous rate limits](https://api.waterdata.usgs.gov/docs/ogcapi/keys/) apply.
@@ -96,10 +109,26 @@ let window = bm_map_signals.TimeWindow {
 let t: [u64; 3] = [0, 1000, 3000]
 let v: [f64; 3] = [4.0, 9.0, 5.0]
 let bins: [u32; 10] = [0u32; 10]
-let stats = window.envelope(t, v, mut bins)
+let stats = window.envelope(t,v,mut bins)
+assert stats is .Some
+assert bins[2]==1u32
 ```
 
-This yields three samples, one break and the peak at index 1. Discard the output on `.None`. The browser module exposes the same envelope, freshness and radar geometry and the station bearing through [atlas_signals](https://github.com/voidfab/bloodmagic/tree/main/web/atlas_signals).
+The first column peaks at sample index 1. The window contains three readings and one break. Ties keep the earliest extreme. Discard the output on `.None`. The browser module exposes the same envelope, freshness and radar geometry and the station bearing through [atlas_signals](https://github.com/voidfab/bloodmagic/tree/main/web/atlas_signals).
+
+For a dial or brush that moves through a long recording, prepare an index once per channel. It keeps the first and last readings, extrema, finite counts and interruptions in blocks of 128 rows. Each query combines whole blocks and reads only the two partial edges. The original sample indices and tie rules match `envelope`.
+
+```blood
+let size = bm_map_signals.signal_index_words(t.len())
+let tree: Vec<u32> = Vec.filled(size,0u32)
+let built = bm_map_signals.index_signals(t,v,window.gap_ms,mut tree)
+assert built
+window.first_ms = 1000u64
+let selection = window.indexed_stats(t,v,tree)
+assert selection is .Some
+```
+
+The second query covers two readings and one break. Keep the index with the exact series and gap used to build it. Rebuild it after editing the samples or changing the gap. It is a temporary workspace. Store or exchange the original rows as CSV.
 
 ## Rebuild and verify
 
@@ -110,4 +139,4 @@ node --test scripts/check_signals_studio.mjs
 python3 -m http.server 8080 --directory docs --bind 127.0.0.1
 ```
 
-With the server running and `playwright-core` and Chrome available, run `node scripts/check_signals_browser.cjs http://127.0.0.1:8080/`. By default the checks use a simulated public response. Set `SIGNALS_USGS=1` for one real read or `SIGNALS_STRESS=1` for a 249,999-row load test. With `SIGNALS_BENCH=1` the script also reports median, 95th and 99th percentile frame callback intervals and event dispatch times in milliseconds. Compare repeated runs on the same machine. The timings exclude GPU presentation. Set `ATLAS_WEBKIT=1` and, if needed, `ATLAS_WEBKIT_BIN` to check a Playwright WebKit build.
+With the server running and `playwright-core` and Chrome available, run `node scripts/check_signals_browser.cjs http://127.0.0.1:8080/`. By default the checks use a simulated public response. Set `SIGNALS_USGS=1` for one real read or `SIGNALS_STRESS=1` for a 249,999-row load test. With `SIGNALS_BENCH=1` the script also reports median, 95th and 99th percentile frame callback intervals and event dispatch times in milliseconds. Compare repeated runs on the same machine. Combine the stress and benchmark flags to include 90 repeated interval edits in each dial mode. The timings exclude GPU presentation. Set `ATLAS_WEBKIT=1` and, if needed, `ATLAS_WEBKIT_BIN` to check a Playwright WebKit build.

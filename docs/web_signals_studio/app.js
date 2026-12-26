@@ -56,7 +56,10 @@ async function start(){
   let stationIdx=0,stamp,ray,channel=0,linked,reading,fix;
   const requested=new WeakSet();
   const active=()=>data?.stations[stationIdx];
-  const panel=dashboard(kernel,{move:t=>stamp=t,station:n=>{stationIdx=n;loadContext()}});
+  // An imported station can overlap the archive by chance. Only carry a
+  // radar mark into Channels after seeing this station alongside the scan.
+  const marker=()=>linked===active()?ray?.time:null;
+  const panel=dashboard(kernel,{move:t=>stamp=t,station:n=>{stationIdx=n;loadContext();return marker()}});
   function loadContext(){
     const site=active(),grid=siteGrid(site);
     if(!grid||requested.has(site))return;
@@ -150,7 +153,7 @@ async function start(){
     $("traces").setAttribute("aria-pressed",String(channels));
     loadContext();
     if(channels){
-      panel.view(data,stationIdx,stamp,ray?.time);
+      panel.view(data,stationIdx,stamp,marker());
     }else{
       panel.stop();
       const changed=link();
@@ -239,7 +242,9 @@ async function start(){
   if(data&&Number.isSafeInteger(t)&&t>=active().start&&t<=active().end)stamp=t;
   show(false,true);
   if(volume&&params.get("view")==="volume")await map.toggle(true);
-  if(data&&(params.get("view")==="channels"||params.get("mode")==="1"))show(true);
+  const interval=params.get("view")==="interval";
+  if(data&&(interval||params.get("view")==="channels"||params.get("mode")==="1"))show(true);
+  if(data&&interval&&params.get("mode")!=="2")await panel.compare(params.get("range")==="ray-peak");
   if(data&&!volume)$("hint").textContent="The archived radar is unavailable. Use + Data to open another volume.";
   expose(snapshot);
   document.body.dataset.ready="1";

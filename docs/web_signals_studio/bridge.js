@@ -44,6 +44,38 @@ export function bridge(wasm){
     const [count,missing,gaps,low,high]=new Uint32Array(buffer,meta,5);
     return {count,missing,gaps,low,high,columns:new Uint32Array(buffer,out,5*width).slice()};
   }
+  // Independent from the transient chart arena. A channel is copied once
+  // when the comparison opens. Each subsequent query reads five words.
+  function index(series){
+    const {times,values}=series,n=times.length,gap=ms(series.gap);
+    if(!(times instanceof BigUint64Array)||!(values instanceof Float64Array)||n!==values.length||n>1_000_000){
+      throw RangeError("Invalid indexed trace dimensions.");
+    }
+    const words=wasm.signal_index_words(n)>>>0;
+    const bytes=16*n+4*(words+5);
+    let base=wasm.blood_alloc(bytes,8)>>>0;
+    if(!base)throw RangeError("Insufficient memory for the interval index.");
+    const table=base+16*n,meta=table+4*words;
+    function release(){
+      if(base)wasm.blood_free(base,bytes);
+      base=0;
+    }
+    try{
+      const buffer=wasm.memory.buffer;
+      new BigUint64Array(buffer,base,n).set(times);
+      new Float64Array(buffer,base+8*n,n).set(values);
+      if(!wasm.index_signals(base,n,base+8*n,n,gap,table,words))throw Error("Invalid observation order or value.");
+    }catch(e){release();throw e;}
+    function stats(start,end){
+      if(!base)throw Error("Interval index closed.");
+      if(!wasm.indexed_stats(ms(start),ms(end),gap,base,n,base+8*n,n,table,words,meta,5)){
+        throw Error("Invalid indexed time interval.");
+      }
+      const [count,missing,gaps,low,high]=new Uint32Array(wasm.memory.buffer,meta,5);
+      return {count,missing,gaps,low,high};
+    }
+    return {stats,release};
+  }
   function state(recorded,stamp,now,maxAge){
     if(stamp==null)return "Missing";
     return ["Recorded","Current","Stale","Future"][wasm.freshness(recorded,ms(stamp),ms(now),ms(maxAge))];
@@ -55,5 +87,5 @@ export function bridge(wasm){
     const [b,d]=new Float64Array(buffer,ptr,2);
     return {b,d};
   }
-  return {envelope,state,beam,range:wasm.range,stationOffset,release};
+  return {envelope,index:wasm.indexed_stats?index:null,state,beam,range:wasm.range,stationOffset,release};
 }

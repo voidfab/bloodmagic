@@ -1,0 +1,171 @@
+namespace bm_map_signals
+
+priv const BLOCK_ROWS: u64 = 128u64
+priv const BLOCK_WORDS: u64 = 6u64
+priv const NODE_PAIR_WORDS: u64 = 2u64*BLOCK_WORDS
+
+// One leaf covers 128 rows. First and last are original indices of finite
+// values. Keeping both lets a join detect a run of missing rows even when
+// it crosses multiple empty leaves. Missing = rows in the query - count.
+@derive(Copy)
+priv struct SignalBlock {
+    first: u32
+    last: u32
+    low: u32
+    high: u32
+    count: u32
+    gaps: u32
+}
+
+priv fn blank_block() -> SignalBlock {
+    let nil = 0xffffffffu32
+    SignalBlock { first:nil, last:nil, low:nil, high:nil, count:0, gaps:0 }
+}
+
+/// Length in u32 words for an in-memory interval index. Returns zero if the
+/// series is too long for the sample indices used by TimeWindow.envelope.
+pub fn signal_index_words(samples: u64) -> u64 {
+    if samples > 0xffffffffu64 { return 0u64 }
+    let leaves = 1u64
+    while leaves*BLOCK_ROWS < samples { leaves *= 2u64 }
+    // Six words per node. Slot zero is a header and slot one is the root.
+    NODE_PAIR_WORDS*leaves
+}
+
+priv fn block_stats(times: [u64], values: [f64], gap: u64, a: u64, b: u64) -> Option<SignalBlock> {
+    if a==b { return .Some(blank_block()) }
+    let w = TimeWindow { first_ms:0, last_ms:0xffffffffffffffffu64, gap_ms:gap }
+    let c: [u32;5] = [0u32;5]
+    let .Some(s) = w.envelope(times[a..b],values[a..b],mut c) else { return .None }
+    if s.count==0u64 { return .Some(blank_block()) }
+    let base = a.to_u32()
+    .Some(SignalBlock { first:base+c[0], last:base+c[3], low:base+s.low,
+        high:base+s.high, count:s.count.to_u32(), gaps:s.gaps.to_u32() })
+}
+
+priv fn join_blocks(times: [u64], values: [f64], gap: u64, a: SignalBlock, b: SignalBlock) -> SignalBlock {
+    if a.count==0u32 { return b }
+    if b.count==0u32 { return a }
+    let cut = b.first!=a.last+1u32 || times[b.first.to_u64()]<=times[a.last.to_u64()]
+        || times[b.first.to_u64()]-times[a.last.to_u64()]>gap
+    let low = if values[b.low.to_u64()]<values[a.low.to_u64()] { b.low } else { a.low }
+    let high = if values[b.high.to_u64()]>values[a.high.to_u64()] { b.high } else { a.high }
+    SignalBlock { first:a.first, last:b.last, low, high, count:a.count+b.count,
+        gaps:a.gaps+b.gaps+(if cut { 1u32 } else { 0u32 }) }
+}
+
+priv fn put_block(mut words: [u32], i: u64, b: SignalBlock) {
+    let p = i*BLOCK_WORDS
+    words[p] = b.first
+    words[p+1u64] = b.last
+    words[p+2u64] = b.low
+    words[p+3u64] = b.high
+    words[p+4u64] = b.count
+    words[p+5u64] = b.gaps
+}
+
+priv fn get_block(words: [u32], i: u64) -> SignalBlock {
+    let p = i*BLOCK_WORDS
+    SignalBlock { first:words[p], last:words[p+1u64], low:words[p+2u64],
+        high:words[p+3u64], count:words[p+4u64], gaps:words[p+5u64] }
+}
+
+/// Build once for a sorted channel. Supply exactly signal_index_words(n)
+/// words. Keep the index, times, values and gap together and unchanged for
+/// the lifetime of the series. Discard the index on failure.
+pub fn index_signals(times: [u64], values: [f64], gap_ms: u64, mut words: [u32]) -> bool {
+    let n = times.len()
+    if words.len()==0u64 { return false }
+    words[0] = 0u32
+    if n!=values.len() || words.len()!=signal_index_words(n) { return false }
+    let leaves = words.len()/NODE_PAIR_WORDS
+    for i in 0u64..leaves {
+        let a = i*BLOCK_ROWS
+        if a>=n {
+            put_block(mut words,leaves+i,blank_block())
+            continue
+        }
+        if i>0u64 && times[a-1u64]>=times[a] { return false }
+        let b = if a+BLOCK_ROWS<n { a+BLOCK_ROWS } else { n }
+        let .Some(block) = block_stats(times,values,gap_ms,a,b) else { return false }
+        put_block(mut words,leaves+i,block)
+    }
+    let node = leaves
+    while node>1u64 {
+        node -= 1u64
+        let left = get_block(words,2u64*node)
+        let right = get_block(words,2u64*node+1u64)
+        put_block(mut words,node,join_blocks(times,values,gap_ms,left,right))
+    }
+    words[0] = 1u32
+    words[1] = n.to_u32()
+    words[2] = (gap_ms & 0xffffffffu64).to_u32()
+    words[3] = (gap_ms >> 32u64).to_u32()
+    true
+}
+
+priv fn time_bound(times: [u64], t: u64, inclusive: bool) -> u64 {
+    let a = 0u64
+    let b = times.len()
+    while a<b {
+        let m = a+(b-a)/2u64
+        if times[m]<t || (inclusive && times[m]==t) { a = m+1u64 } else { b = m }
+    }
+    a
+}
+
+// The caller owns the word buffer. Check decoded indices before using them.
+priv fn valid_block(b: SignalBlock, n: u64) -> bool {
+    if b.count==0u32 { return true }
+    b.first<=b.last && b.last.to_u64()<n && b.low>=b.first && b.low<=b.last &&
+        b.high>=b.first && b.high<=b.last && b.count<=b.last-b.first+1u32 && b.gaps<b.count
+}
+
+/// Exact inclusive statistics for repeated interval edits. Use the same
+/// immutable channel and gap as index_signals. A query visits logarithmically
+/// many summaries and reads at most two partial 128-sample blocks.
+pub fn TimeWindow.indexed_stats(w: TimeWindow, times: [u64], values: [f64],
+    words: [u32]) -> Option<SignalStats> {
+    let n = times.len()
+    if w.first_ms>w.last_ms || n!=values.len() || words.len()==0u64 || words.len()!=signal_index_words(n)
+        || words[0]!=1u32 || words[1].to_u64()!=n || words[2].to_u64()!=(w.gap_ms & 0xffffffffu64)
+        || words[3].to_u64()!=(w.gap_ms >> 32u64) { return .None }
+    let a = time_bound(times,w.first_ms,false)
+    let b = time_bound(times,w.last_ms,true)
+    if b<a { return .None }
+    let first = (a+BLOCK_ROWS-1u64)/BLOCK_ROWS
+    let end = b/BLOCK_ROWS
+    let result = blank_block()
+    if end<=first {
+        let .Some(part) = block_stats(times,values,w.gap_ms,a,b) else { return .None }
+        result = part
+    } else {
+        let .Some(left) = block_stats(times,values,w.gap_ms,a,first*BLOCK_ROWS) else { return .None }
+        let .Some(right) = block_stats(times,values,w.gap_ms,end*BLOCK_ROWS,b) else { return .None }
+        let l = first+words.len()/NODE_PAIR_WORDS
+        let r = end+words.len()/NODE_PAIR_WORDS
+        // Prepend on the right, append on the left. Time order determines
+        // the first tied extreme and whether a gap crosses the join.
+        while l<r {
+            if l%2u64==1u64 {
+                let next = get_block(words,l)
+                if !valid_block(next,n) || (left.count>0 && next.count>0 && left.last>=next.first) { return .None }
+                left = join_blocks(times,values,w.gap_ms,left,next)
+                l += 1u64
+            }
+            if r%2u64==1u64 {
+                r -= 1u64
+                let prev = get_block(words,r)
+                if !valid_block(prev,n) || (right.count>0 && prev.count>0 && prev.last>=right.first) { return .None }
+                right = join_blocks(times,values,w.gap_ms,prev,right)
+            }
+            l = l/2u64
+            r = r/2u64
+        }
+        if left.count>0 && right.count>0 && left.last>=right.first { return .None }
+        result = join_blocks(times,values,w.gap_ms,left,right)
+    }
+    let count = result.count.to_u64()
+    if count>b-a { return .None }
+    .Some(SignalStats { low:result.low, high:result.high, count, missing:b-a-count, gaps:result.gaps.to_u64() })
+}

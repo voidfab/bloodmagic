@@ -43,6 +43,7 @@ export function mount(stage,{tok,reduced},open,initial,setLaunch) {
         </section>
       </div>
       <div class="measurements"><span role="status">Drag a dial or use the arrow keys</span>
+        <a data-measure>Measure river flow ↗</a>
         <a href="../components/starter.html">Inspect a series ↗</a>
         <a href="../guides/?read=light-controls">Usage guide ↗</a>
         <button data-kit type="button">Download starter ↓</button></div>
@@ -95,6 +96,7 @@ export function mount(stage,{tok,reduced},open,initial,setLaunch) {
   }
   function sync() {
     quiet.setAttribute("aria-pressed",flat);
+    find("[data-measure]").href="../web_signals_studio/?view=interval&range=ray-peak&quiet="+Number(flat);
     for (const el of [gain,iris,timer]) el.toggleAttribute("quiet",flat);
     updateGain();
     updateIris();

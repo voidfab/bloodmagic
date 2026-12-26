@@ -13,6 +13,7 @@ import {projection} from "../docs/web_map_studio/survey.js";
 import {writeTiff} from "../docs/web_map_studio/geotiff-export.js";
 import {readHeights,towerSite,siteGrid} from "../docs/web_signals_studio/locator.js";
 import {timeRange} from "../docs/web_signals_studio/dashboard.js";
+import {clockRange,comparison,exactReading,parseTimeLimit,rayToPeak} from "../docs/web_signals_studio/interval.js";
 import {timeTicks} from "../docs/web_signals_studio/trace.js";
 import {readRadar,bounded,unpack,nearest,probe} from "../docs/web_signals_studio/volume.js";
 import {returnsByLevel} from "../docs/web_signals_studio/echoes.js";
@@ -27,6 +28,64 @@ const radar=await readRadar(stream(await data("krtx.bin")));
 const site=fromCSV((await data("toutle.csv")).toString()).stations[0];
 const none=0xffffffff;
 const close=(a,b,tol=1e-8)=>assert.ok(Math.abs(a-b)<tol,a+" differs from "+b);
+
+test("typed endpoints keep the current UTC date or use a supplied offset",()=>{
+  const t=Date.UTC(2023,11,5,22,15);
+  assert.equal(parseTimeLimit("22:15",t),t);
+  assert.equal(parseTimeLimit("22:15:00.001",t),t+1);
+  assert.equal(parseTimeLimit("2023-12-05 22:15:00.345",t),t+345);
+  assert.equal(parseTimeLimit("2023-12-06T00:15:00+02:00",t),t);
+  assert.equal(parseTimeLimit(" 2024-02-29T14:00Z ",t),Date.UTC(2024,1,29,14));
+  for(const invalid of ["","2023-02-29 00:00","24:00","13:60","00:00:00.0001","1:0","NaN"]){
+    assert.throws(()=>parseTimeLimit(invalid,t));
+  }
+});
+
+test("exact endpoint comparison keeps units, missing values and original sample times",()=>{
+  const a=Date.UTC(2023,11,5,22,15),b=Date.UTC(2023,11,6,15);
+  const [flow,height,turbidity]=site.channels;
+  const r=comparison(kernel,flow,a,b);
+  assert.deepEqual([r.a.value,r.b.value,r.change,r.low.value,r.high.value,r.count,r.missing,r.gaps],
+    [13700,20500,6800,13500,20500,68,0,0]);
+  assert.equal(r.high.t,b);
+  assert.equal(r.a.quality,"Approved");
+  assert.equal(exactReading(flow,a+1),null);
+  close(comparison(kernel,height,a,b).change,3.91);
+  close(comparison(kernel,turbidity,a,b).change,350);
+  assert.deepEqual(rayToPeak(flow,Date.UTC(2023,11,5,22,12,58,377),r.high),[a,b]);
+  assert.equal(rayToPeak(flow,site.start-86400000,r.high),null);
+  assert.equal(rayToPeak(flow,b,r.high),null);
+  const sub=fromCSV(toCSV(site,a,b));
+  assert.equal(sub.count,204);
+  assert.equal(sub.stations[0].start,a);
+  assert.equal(sub.stations[0].end,b);
+  assert.equal(sub.stations[0].channels[1].unit,"ft");
+});
+
+test("station clock preserves gaps and distinguishes absence from a missing row or a zero",()=>{
+  const source=fromCSV("time,station,channel,value,quality,seq\n"+
+    "2024-05-28T12:00:00.000Z,S,Current,0,Good,0\n"+
+    "2024-05-28T12:00:00.010Z,S,Current,,Bad,1\n"+
+    "2024-05-28T12:00:00.320Z,S,Other,3.9,Good,3\n"+
+    "2024-05-28T12:00:00.900Z,S,Current,3.9,Good,18446744073709551615\n"+
+    "2024-05-28T12:00:01.000Z,S,Current,3.9,Good,4\n").stations[0];
+  const {clock,channels}=source,t=clock[0];
+  assert.deepEqual(clockRange(clock,t+165,t+950),[t+10,t+900]);
+  assert.deepEqual(clockRange(clock,t,t),[t,t+10]);
+  assert.deepEqual(clockRange(clock,t+999,t+1100),[t+900,t+1000]);
+  assert.equal(clockRange([t],t,t),null);
+  const r=comparison(kernel,channels[0],t,t+1000);
+  assert.equal(r.a.seq,"0");
+  assert.equal(r.change,3.9);
+  assert.equal(r.high.seq,"18446744073709551615");
+  assert.equal(r.high.t,t+900);
+  assert.deepEqual([r.count,r.missing,r.gaps],[3,1,1]);
+  assert.equal(comparison(kernel,channels[0],t+10,t+900).change,null);
+  assert.equal(comparison(kernel,channels[0],t+320,t+900).a,null);
+  assert.equal(comparison(kernel,channels[0],t+10,t+900).a.quality,"Bad");
+  const none=comparison(kernel,channels[1],t,t+10);
+  assert.deepEqual([none.a,none.b,none.change,none.count,none.low,none.high],[null,null,null,0,null,null]);
+});
 
 test("portable Blood module separates freshness, future readings, missing and recordings",()=>{
   assert.deepEqual(WebAssembly.Module.imports(module),[]);
@@ -85,6 +144,56 @@ test("peak envelopes preserve time order, ties and gaps inside and between bins"
   kernel.release();
   assert.deepEqual(result,reference(ch,0,10,2));
   assert.deepEqual(kernel.envelope(ch,1,1,1),reference(ch,1,1,1));
+});
+
+test("interactive interval indices match full scans on dense, irregular and empty records",()=>{
+  let seed=419;
+  const random=m=>(seed=(Math.imul(seed,1664525)+1013904223)>>>0)%m;
+  for(const n of [0,1,2,127,128,129,255,256,257,673,1024,4123,16386]){
+    let tick=1700000000000;
+    const t=Array.from({length:n},()=>tick+=1+random(10));
+    const v=t.map((_,i)=>i>=256&&i<640||i%233===0?NaN:random(23)-11);
+    const ch=series(t,v,n===257?2**32+5:9);
+    const idx=kernel.index(ch);
+    const check=(a,b)=>{
+      const {count,missing,gaps,low,high}=kernel.envelope(ch,a,b,1);
+      assert.deepEqual(idx.stats(a,b),{count,missing,gaps,low,high},"n="+n+" ["+a+","+b+"]");
+    };
+    check(0,tick+100);
+    if(n)check(t[0],t[n-1]);
+    for(let i=0;i<96;i++){
+      const a=1700000000000+random(tick-1700000000000+150);
+      const b=1700000000000+random(tick-1700000000000+150);
+      check(Math.min(a,b),Math.max(a,b));
+    }
+    assert.throws(()=>idx.stats(10,0));
+    idx.release();idx.release();
+    assert.throws(()=>idx.stats(0,10),/closed/);
+  }
+});
+
+test("the measurement copy survives input edits, other channels and memory growth",()=>{
+  const ch=series([0,1,4,7],[5,NaN,7,3]);
+  const main=kernel.index(ch);
+  const expected={count:3,missing:1,gaps:1,low:3,high:2};
+  ch.times.fill(100n);ch.values.fill(0);
+  const secondary=kernel.index(site.channels[1]);
+  instance.exports.memory.grow(1);
+  assert.deepEqual(main.stats(0,7),expected);
+  assert.equal(secondary.stats(site.start,site.end).count,673);
+  kernel.release();
+  assert.deepEqual(main.stats(0,7),expected);
+  secondary.release();main.release();
+  const size=instance.exports.memory.buffer.byteLength;
+  for(let i=0;i<20;i++){
+    const idx=kernel.index(site.channels[0]);
+    assert.equal(idx.stats(site.start,site.end).count,673);
+    idx.release();
+  }
+  assert.equal(instance.exports.memory.buffer.byteLength,size);
+  for(const invalid of [ch,series([1,0],[1,2]),series([0],[Infinity]),series([0,1],[0])]){
+    assert.throws(()=>kernel.index(invalid));
+  }
 });
 
 test("invalid series and reversed or unbounded viewports are rejected",()=>{
