@@ -1,0 +1,2314 @@
+// SPDX-License-Identifier: MIT
+namespace bm_phosphor_scope
+
+/// Maximum samples retained per trace channel.
+pub const MAX_SAMPLES: u64 = 256u64
+/// Maximum simultaneous waveform channels in a `PhosphorTrace`.
+pub const MAX_CHANNELS: u64 = 4u64
+/// Horizontal resolution of the fixed phosphor persistence grid.
+pub const PHOSPHOR_WIDTH: u64 = 96u64
+/// Vertical resolution of the fixed phosphor persistence grid.
+pub const PHOSPHOR_HEIGHT: u64 = 48u64
+/// Total cells in the fixed phosphor persistence grid (`96 * 48`).
+pub const PHOSPHOR_CELLS: u64 = 4608u64
+/// Number of historical rows in a `WaterfallRing`.
+pub const WATERFALL_ROWS: u64 = 64u64
+/// Number of spectral frequency bins per row in a `WaterfallRing`.
+pub const WATERFALL_BINS: u64 = 64u64
+/// Total cells in a `WaterfallRing` (`64 * 64`).
+pub const WATERFALL_CELLS: u64 = 4096u64
+/// Maximum magnified waveform points extracted into an `OpticalLoupe`.
+pub const LOUPE_MAX_SAMPLES: u64 = 64u64
+/// Maximum draw primitives emitted into a single `ScopeDrawList`.
+pub const MAX_DRAW_COMMANDS: u64 = 2048u64
+/// Minimum supported optical loupe magnification factor.
+pub const MIN_LOUPE_ZOOM: f64 = 2.0f64
+/// Maximum supported optical loupe magnification factor.
+pub const MAX_LOUPE_ZOOM: f64 = 8.0f64
+/// Default Catmull-Rom subdivisions per waveform segment when splatting phosphor.
+pub const DEFAULT_SUBDIVISIONS: u64 = 4u64
+/// Lower clamp bound for decibel readouts.
+pub const MIN_DB_FLOOR: f64 = -120.0f64
+/// Default waterfall dB floor.
+pub const DEFAULT_DB_FLOOR: f64 = -96.0f64
+/// Default waterfall dB ceiling.
+pub const DEFAULT_DB_CEILING: f64 = 0.0f64
+/// Sentinel index denoting absence of a snapped sample.
+pub const INVALID_INDEX: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const LN_10: f64 = 2.302585092994046f64
+priv const SPRING_MAX_DT: f64 = 0.1f64
+priv const SPRING_SUBSTEP: f64 = 0.004f64
+priv const PHOSPHOR_MAX_CELL_ENERGY: f64 = 12.0f64
+priv const PHOSPHOR_FLUSH_EPS: f64 = 1.0e-9f64
+priv const MIN_VIEWPORT_W: f64 = 64.0f64
+priv const MIN_VIEWPORT_H: f64 = 48.0f64
+
+/// Validation and capacity errors returned by `bm_phosphor_scope`.
+@derive(Copy, Eq, Show)
+pub enum ScopeError {
+    InvalidViewport,
+    InvalidParam,
+    NonFinite,
+    CapacityExceeded,
+    IndexOutOfBounds,
+    DrawBufferFull,
+    EmptyTrace,
+}
+
+/// Returns a canonical lowercase label for `err`.
+@budget(max_heap_allocs: 0)
+pub fn ScopeError.label(err: ScopeError) -> str {
+    match err {
+        .InvalidViewport => "invalid_viewport",
+        .InvalidParam => "invalid_param",
+        .NonFinite => "non_finite",
+        .CapacityExceeded => "capacity_exceeded",
+        .IndexOutOfBounds => "index_out_of_bounds",
+        .DrawBufferFull => "draw_buffer_full",
+        .EmptyTrace => "empty_trace",
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if !std.f64.is_finite(v) {
+        return lo
+    }
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp01(v: f64) -> f64 {
+    clamp_f64(v, 0.0f64, 1.0f64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn log10_approx(x: f64) -> f64 {
+    let v = if std.f64.is_finite(x) && x > 1.0e-12f64 { x } else { 1.0e-12f64 }
+    std.f64.ln(v) / LN_10
+}
+
+/// Converts linear amplitude `amp` to decibels clamped to `[MIN_DB_FLOOR, 48.0]`.
+@budget(max_heap_allocs: 0)
+pub fn amplitude_to_db(amp: f64) -> f64 {
+    if !std.f64.is_finite(amp) {
+        return MIN_DB_FLOOR
+    }
+    let mag = std.f64.abs(amp)
+    if mag <= 1.0e-6f64 {
+        return MIN_DB_FLOOR
+    }
+    clamp_f64(20.0f64 * log10_approx(mag), MIN_DB_FLOOR, 48.0f64)
+}
+
+// ===========================================================================
+// 1. Geometry, Perceptual Color & 1D Tactile Spring
+// ===========================================================================
+
+/// Logical-pixel axis-aligned rectangle used for scope and waterfall bounds.
+@derive(Copy, Eq, Show)
+pub struct ScopeRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// Returns a zero-sized rectangle at the origin.
+@budget(max_heap_allocs: 0)
+pub fn ScopeRect.zero() -> ScopeRect {
+    ScopeRect { x: 0.0f64, y: 0.0f64, w: 0.0f64, h: 0.0f64 }
+}
+
+/// Constructs a rectangle with non-negative finite dimensions.
+@budget(max_heap_allocs: 0)
+pub fn ScopeRect.new(x: f64, y: f64, w: f64, h: f64) -> ScopeRect {
+    ScopeRect {
+        x: if std.f64.is_finite(x) { x } else { 0.0f64 },
+        y: if std.f64.is_finite(y) { y } else { 0.0f64 },
+        w: if std.f64.is_finite(w) && w > 0.0f64 { w } else { 0.0f64 },
+        h: if std.f64.is_finite(h) && h > 0.0f64 { h } else { 0.0f64 },
+    }
+}
+
+/// Returns the area of `r` in logical square pixels.
+@budget(max_heap_allocs: 0)
+pub fn ScopeRect.area(r: ScopeRect) -> f64 {
+    if r.w <= 0.0f64 || r.h <= 0.0f64 { 0.0f64 } else { r.w * r.h }
+}
+
+/// Returns the right edge of `r`.
+@budget(max_heap_allocs: 0)
+pub fn ScopeRect.right(r: ScopeRect) -> f64 {
+    r.x + r.w
+}
+
+/// Returns the bottom edge of `r`.
+@budget(max_heap_allocs: 0)
+pub fn ScopeRect.bottom(r: ScopeRect) -> f64 {
+    r.y + r.h
+}
+
+/// Returns the horizontal center of `r`.
+@budget(max_heap_allocs: 0)
+pub fn ScopeRect.center_x(r: ScopeRect) -> f64 {
+    r.x + r.w * 0.5f64
+}
+
+/// Returns the vertical center of `r`.
+@budget(max_heap_allocs: 0)
+pub fn ScopeRect.center_y(r: ScopeRect) -> f64 {
+    r.y + r.h * 0.5f64
+}
+
+/// Returns `true` if logical point `(px, py)` falls inside `r`.
+@budget(max_heap_allocs: 0)
+pub fn ScopeRect.contains(r: ScopeRect, px: f64, py: f64) -> bool {
+    if !std.f64.is_finite(px) || !std.f64.is_finite(py) || r.w <= 0.0f64 || r.h <= 0.0f64 {
+        return false
+    }
+    px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
+}
+
+/// Normalized linear RGBA color used across phosphor, waterfall, and reticle emitters.
+@derive(Copy, Eq, Show)
+pub struct ScopeColor {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+/// Constructs a clamped RGBA color in `[0.0, 1.0]`.
+@budget(max_heap_allocs: 0)
+pub fn ScopeColor.rgba(r: f64, g: f64, b: f64, a: f64) -> ScopeColor {
+    ScopeColor { r: clamp01(r), g: clamp01(g), b: clamp01(b), a: clamp01(a) }
+}
+
+/// Returns `c` with its alpha multiplied by `opacity`.
+@budget(max_heap_allocs: 0)
+pub fn ScopeColor.with_opacity(c: ScopeColor, opacity: f64) -> ScopeColor {
+    ScopeColor { r: c.r, g: c.g, b: c.b, a: clamp01(c.a * clamp01(opacity)) }
+}
+
+/// Linearly interpolates between `a` and `b` at `t` in `[0.0, 1.0]`.
+@budget(max_heap_allocs: 0)
+pub fn ScopeColor.lerp(a: ScopeColor, b: ScopeColor, t: f64) -> ScopeColor {
+    let u = clamp01(t)
+    let inv = 1.0f64 - u
+    ScopeColor {
+        r: a.r * inv + b.r * u,
+        g: a.g * inv + b.g * u,
+        b: a.b * inv + b.b * u,
+        a: a.a * inv + b.a * u,
+    }
+}
+
+/// Packs `c` into little-endian RGBA `u32` (`R | (G<<8) | (B<<16) | (A<<24)`).
+@budget(max_heap_allocs: 0)
+pub fn ScopeColor.packed_rgba(c: ScopeColor) -> u32 {
+    let rb = std.f64.round(clamp01(c.r) * 255.0f64).to_u32()
+    let gb = std.f64.round(clamp01(c.g) * 255.0f64).to_u32()
+    let bb = std.f64.round(clamp01(c.b) * 255.0f64).to_u32()
+    let ab = std.f64.round(clamp01(c.a) * 255.0f64).to_u32()
+    rb | (gb << 8u32) | (bb << 16u32) | (ab << 24u32)
+}
+
+/// Returns perceptual Rec.709 luminance of `c` in `[0.0, 1.0]`.
+@budget(max_heap_allocs: 0)
+pub fn ScopeColor.luminance(c: ScopeColor) -> f64 {
+    0.2126f64 * c.r + 0.7152f64 * c.g + 0.0722f64 * c.b
+}
+
+/// Unconditionally stable 1D damped harmonic spring used for magnetic crosshair snapping.
+@derive(Copy, Eq, Show)
+pub struct Spring1D {
+    pub value: f64,
+    pub velocity: f64,
+    pub target: f64,
+    pub stiffness: f64,
+    pub damping: f64,
+}
+
+/// Constructs a settled `Spring1D` at `initial` with `stiffness` and `damping`.
+@budget(max_heap_allocs: 0)
+pub fn Spring1D.new(initial: f64, stiffness: f64, damping: f64) -> Spring1D {
+    let v = if std.f64.is_finite(initial) { initial } else { 0.0f64 }
+    let k = if std.f64.is_finite(stiffness) && stiffness > 0.0f64 { stiffness } else { 320.0f64 }
+    let c = if std.f64.is_finite(damping) && damping > 0.0f64 { damping } else { 34.0f64 }
+    Spring1D { value: v, velocity: 0.0f64, target: v, stiffness: k, damping: c }
+}
+
+/// Sets the spring target while preserving velocity.
+@budget(max_heap_allocs: 0)
+pub fn Spring1D.set_target(mut s: Spring1D, target: f64) {
+    if std.f64.is_finite(target) {
+        s.target = target
+    }
+}
+
+/// Immediately snaps the spring to `value` with zero velocity.
+@budget(max_heap_allocs: 0)
+pub fn Spring1D.snap(mut s: Spring1D, value: f64) {
+    if std.f64.is_finite(value) {
+        s.value = value
+        s.target = value
+        s.velocity = 0.0f64
+    }
+}
+
+/// Advances `s` by `dt` seconds using symplectic substeps (`<= 4ms`).
+@budget(max_heap_allocs: 0)
+pub fn Spring1D.step(mut s: Spring1D, dt: f64) {
+    if !std.f64.is_finite(dt) || dt <= 0.0f64 {
+        return
+    }
+    let rem = clamp_f64(dt, 0.0f64, SPRING_MAX_DT)
+    while rem > 0.0f64 {
+        let h = if rem > SPRING_SUBSTEP { SPRING_SUBSTEP } else { rem }
+        let disp = s.value - s.target
+        let accel = 0.0f64 - s.stiffness * disp - s.damping * s.velocity
+        s.velocity += accel * h
+        s.value += s.velocity * h
+        rem -= h
+    }
+    if std.f64.abs(s.value - s.target) < 1.0e-6f64 && std.f64.abs(s.velocity) < 1.0e-5f64 {
+        s.value = s.target
+        s.velocity = 0.0f64
+    }
+}
+
+/// Returns `true` when `s` is within `eps` of its target with near-zero velocity.
+@budget(max_heap_allocs: 0)
+pub fn Spring1D.is_settled(s: Spring1D, eps: f64) -> bool {
+    let tol = if std.f64.is_finite(eps) && eps > 0.0f64 { eps } else { 1.0e-3f64 }
+    std.f64.abs(s.value - s.target) <= tol && std.f64.abs(s.velocity) <= tol * 10.0f64
+}
+
+// ===========================================================================
+// 2. Scientific Perceptual Colormaps (`PhosphorPalette`)
+// ===========================================================================
+
+/// Scientific perceptual colormaps for phosphor persistence and spectral waterfalls.
+@derive(Copy, Eq, Show)
+pub enum PhosphorPalette {
+    AmberPhosphor,
+    CyanOscillo,
+    ThermalMagma,
+    EmeraldP1,
+    PaperInk,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn palette_4stop(
+    c0: ScopeColor,
+    c1: ScopeColor,
+    c2: ScopeColor,
+    c3: ScopeColor,
+    t: f64,
+) -> ScopeColor {
+    let u = clamp01(t)
+    if u < 0.3333333333333333f64 {
+        ScopeColor.lerp(c0, c1, u * 3.0f64)
+    } else if u < 0.6666666666666666f64 {
+        ScopeColor.lerp(c1, c2, (u - 0.3333333333333333f64) * 3.0f64)
+    } else {
+        ScopeColor.lerp(c2, c3, (u - 0.6666666666666666f64) * 3.0f64)
+    }
+}
+
+/// Evaluates `palette` at normalized `intensity` in `[0, 1]` with `core_hot` white-core boost in `[0, 1]`.
+@budget(max_heap_allocs: 0)
+pub fn sample_phosphor_palette(palette: PhosphorPalette, intensity: f64, core_hot: f64) -> ScopeColor {
+    let u = clamp01(intensity)
+    let hot = clamp01(core_hot)
+    let base = match palette {
+        .AmberPhosphor => palette_4stop(
+            ScopeColor.rgba(0.03f64, 0.02f64, 0.01f64, 1.0f64),
+            ScopeColor.rgba(0.55f64, 0.22f64, 0.02f64, 1.0f64),
+            ScopeColor.rgba(0.98f64, 0.64f64, 0.12f64, 1.0f64),
+            ScopeColor.rgba(1.0f64, 0.96f64, 0.80f64, 1.0f64),
+            u,
+        ),
+        .CyanOscillo => palette_4stop(
+            ScopeColor.rgba(0.01f64, 0.03f64, 0.05f64, 1.0f64),
+            ScopeColor.rgba(0.04f64, 0.34f64, 0.56f64, 1.0f64),
+            ScopeColor.rgba(0.18f64, 0.84f64, 0.96f64, 1.0f64),
+            ScopeColor.rgba(0.90f64, 0.99f64, 1.0f64, 1.0f64),
+            u,
+        ),
+        .ThermalMagma => palette_4stop(
+            ScopeColor.rgba(0.01f64, 0.01f64, 0.04f64, 1.0f64),
+            ScopeColor.rgba(0.45f64, 0.12f64, 0.50f64, 1.0f64),
+            ScopeColor.rgba(0.94f64, 0.38f64, 0.18f64, 1.0f64),
+            ScopeColor.rgba(0.99f64, 0.98f64, 0.74f64, 1.0f64),
+            u,
+        ),
+        .EmeraldP1 => palette_4stop(
+            ScopeColor.rgba(0.01f64, 0.03f64, 0.02f64, 1.0f64),
+            ScopeColor.rgba(0.05f64, 0.42f64, 0.22f64, 1.0f64),
+            ScopeColor.rgba(0.24f64, 0.92f64, 0.48f64, 1.0f64),
+            ScopeColor.rgba(0.88f64, 1.0f64, 0.92f64, 1.0f64),
+            u,
+        ),
+        .PaperInk => palette_4stop(
+            ScopeColor.rgba(0.96f64, 0.94f64, 0.89f64, 1.0f64),
+            ScopeColor.rgba(0.68f64, 0.62f64, 0.54f64, 1.0f64),
+            ScopeColor.rgba(0.28f64, 0.24f64, 0.20f64, 1.0f64),
+            ScopeColor.rgba(0.07f64, 0.06f64, 0.05f64, 1.0f64),
+            u,
+        ),
+    }
+    match palette {
+        .PaperInk => base,
+        _ => {
+            let core_boost = u * hot * 0.28f64
+            ScopeColor.lerp(base, ScopeColor.rgba(1.0f64, 1.0f64, 1.0f64, 1.0f64), core_boost)
+        },
+    }
+}
+
+// ===========================================================================
+// 3. Beam-Velocity Modulated Trace (`PhosphorTrace`)
+// ===========================================================================
+
+/// Waveform edge-lock trigger synchronization mode.
+@derive(Copy, Eq, Show)
+pub enum TriggerMode {
+    Rising,
+    Falling,
+    FreeRun,
+}
+
+/// Edge-lock trigger parameters for jitter-free oscilloscope waveform capture.
+@derive(Copy, Eq, Show)
+pub struct TriggerConfig {
+    pub mode: TriggerMode,
+    pub level: f64,
+    pub hysteresis: f64,
+    pub holdoff_samples: u64,
+    pub pre_trigger_samples: u64,
+    pub source_channel: u64,
+}
+
+/// Returns a default rising-edge zero-crossing trigger on channel `0`.
+@budget(max_heap_allocs: 0)
+pub fn TriggerConfig.default_rising() -> TriggerConfig {
+    TriggerConfig {
+        mode: .Rising,
+        level: 0.0f64,
+        hysteresis: 0.02f64,
+        holdoff_samples: 4u64,
+        pre_trigger_samples: 16u64,
+        source_channel: 0u64,
+    }
+}
+
+/// Evaluates uniform Catmull-Rom cubic interpolation between `p1` and `p2` at `t` in `[0, 1]`.
+@budget(max_heap_allocs: 0)
+pub fn catmull_rom(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    let u = clamp01(t)
+    let u2 = u * u
+    let u3 = u2 * u
+    let a = 2.0f64 * p1
+    let b = (p2 - p0) * u
+    let c = (2.0f64 * p0 - 5.0f64 * p1 + 4.0f64 * p2 - p3) * u2
+    let d = (0.0f64 - p0 + 3.0f64 * p1 - 3.0f64 * p2 + p3) * u3
+    0.5f64 * (a + b + c + d)
+}
+
+/// Computes per-segment electron-beam arc velocity `ds / dt`.
+@budget(max_heap_allocs: 0)
+pub fn segment_arc_velocity(dx: f64, dy: f64, dt: f64) -> f64 {
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) || !std.f64.is_finite(dt) || dt <= 1.0e-12f64 {
+        return 0.0f64
+    }
+    std.f64.sqrt(dx * dx + dy * dy) / dt
+}
+
+/// Computes physically modeled CRT beam energy `base / (1 + k * velocity)` so slow traces glow hotter.
+@budget(max_heap_allocs: 0)
+pub fn beam_energy_for_velocity(base_energy: f64, velocity_k: f64, velocity: f64) -> f64 {
+    if !std.f64.is_finite(base_energy) || base_energy <= 0.0f64 {
+        return 0.0f64
+    }
+    let k = if std.f64.is_finite(velocity_k) && velocity_k >= 0.0f64 { velocity_k } else { 0.0f64 }
+    let v = if std.f64.is_finite(velocity) && velocity >= 0.0f64 { velocity } else { 0.0f64 }
+    base_energy / (1.0f64 + k * v)
+}
+
+/// Fixed-capacity multi-channel waveform trace with sub-sample edge-lock trigger,
+/// Catmull-Rom interpolation, and physically modeled beam-velocity intensity.
+pub struct PhosphorTrace {
+    pub trigger: TriggerConfig,
+    pub triggered: bool,
+    pub trigger_index: u64,
+    pub trigger_frac: f64,
+    pub base_beam_energy: f64,
+    pub velocity_k: f64,
+    pub time_span_sec: f64,
+    pub raw_head: Vec<u64>,
+    pub raw_count: Vec<u64>,
+    pub aligned_count: Vec<u64>,
+    pub channel_enabled: Vec<bool>,
+    pub channel_gain: Vec<f64>,
+    pub channel_offset: Vec<f64>,
+    pub channel_rgba: Vec<u32>,
+    pub raw_samples: Vec<f64>,
+    pub aligned_samples: Vec<f64>,
+    pub segment_velocity: Vec<f64>,
+    pub segment_energy: Vec<f64>,
+}
+
+/// Allocates a fixed-capacity 4-channel `PhosphorTrace` (`MAX_SAMPLES = 256` per channel).
+pub fn PhosphorTrace.new() -> PhosphorTrace {
+    let enabled = Vec.filled(MAX_CHANNELS, false)
+    enabled[0u64] = true
+    let colors = Vec.filled(MAX_CHANNELS, 0u32)
+    colors[0u64] = ScopeColor.packed_rgba(ScopeColor.rgba(1.0f64, 0.72f64, 0.18f64, 1.0f64))
+    colors[1u64] = ScopeColor.packed_rgba(ScopeColor.rgba(0.20f64, 0.88f64, 0.98f64, 1.0f64))
+    colors[2u64] = ScopeColor.packed_rgba(ScopeColor.rgba(0.32f64, 0.94f64, 0.54f64, 1.0f64))
+    colors[3u64] = ScopeColor.packed_rgba(ScopeColor.rgba(0.98f64, 0.42f64, 0.58f64, 1.0f64))
+    PhosphorTrace {
+        trigger: TriggerConfig.default_rising(),
+        triggered: false,
+        trigger_index: 0u64,
+        trigger_frac: 0.0f64,
+        base_beam_energy: 1.8f64,
+        velocity_k: 0.035f64,
+        time_span_sec: 0.016f64,
+        raw_head: Vec.filled(MAX_CHANNELS, 0u64),
+        raw_count: Vec.filled(MAX_CHANNELS, 0u64),
+        aligned_count: Vec.filled(MAX_CHANNELS, 0u64),
+        channel_enabled: enabled,
+        channel_gain: Vec.filled(MAX_CHANNELS, 0.42f64),
+        channel_offset: Vec.filled(MAX_CHANNELS, 0.5f64),
+        channel_rgba: colors,
+        raw_samples: Vec.filled(MAX_CHANNELS * MAX_SAMPLES, 0.0f64),
+        aligned_samples: Vec.filled(MAX_CHANNELS * MAX_SAMPLES, 0.0f64),
+        segment_velocity: Vec.filled(MAX_CHANNELS * MAX_SAMPLES, 0.0f64),
+        segment_energy: Vec.filled(MAX_CHANNELS * MAX_SAMPLES, 0.0f64),
+    }
+}
+
+/// Clears all channels and trigger state with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorTrace.clear(mut tr: PhosphorTrace) {
+    tr.triggered = false
+    tr.trigger_index = 0u64
+    tr.trigger_frac = 0.0f64
+    for ch in 0u64..MAX_CHANNELS {
+        tr.raw_head[ch] = 0u64
+        tr.raw_count[ch] = 0u64
+        tr.aligned_count[ch] = 0u64
+    }
+    let total = MAX_CHANNELS * MAX_SAMPLES
+    for i in 0u64..total {
+        tr.raw_samples[i] = 0.0f64
+        tr.aligned_samples[i] = 0.0f64
+        tr.segment_velocity[i] = 0.0f64
+        tr.segment_energy[i] = 0.0f64
+    }
+}
+
+/// Clears a single channel `ch` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorTrace.clear_channel(mut tr: PhosphorTrace, ch: u64) -> Result<u64, ScopeError> {
+    if ch >= MAX_CHANNELS {
+        return .Err(.IndexOutOfBounds)
+    }
+    tr.raw_head[ch] = 0u64
+    tr.raw_count[ch] = 0u64
+    tr.aligned_count[ch] = 0u64
+    let base = ch * MAX_SAMPLES
+    for i in 0u64..MAX_SAMPLES {
+        tr.raw_samples[base + i] = 0.0f64
+        tr.aligned_samples[base + i] = 0.0f64
+        tr.segment_velocity[base + i] = 0.0f64
+        tr.segment_energy[base + i] = 0.0f64
+    }
+    .Ok(ch)
+}
+
+/// Enables or disables trace channel `ch`.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorTrace.set_channel_enabled(mut tr: PhosphorTrace, ch: u64, enabled: bool) -> Result<u64, ScopeError> {
+    if ch >= MAX_CHANNELS {
+        return .Err(.IndexOutOfBounds)
+    }
+    tr.channel_enabled[ch] = enabled
+    .Ok(ch)
+}
+
+/// Sets vertical normalized `gain` and `offset` (`y_norm = offset - value * gain`) for channel `ch`.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorTrace.set_channel_scale(mut tr: PhosphorTrace, ch: u64, gain: f64, offset: f64) -> Result<u64, ScopeError> {
+    if ch >= MAX_CHANNELS {
+        return .Err(.IndexOutOfBounds)
+    }
+    if !std.f64.is_finite(gain) || !std.f64.is_finite(offset) {
+        return .Err(.NonFinite)
+    }
+    if gain <= 0.0f64 {
+        return .Err(.InvalidParam)
+    }
+    tr.channel_gain[ch] = gain
+    tr.channel_offset[ch] = offset
+    .Ok(ch)
+}
+
+/// Updates trigger edge-lock parameters after validating bounds and finiteness.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorTrace.set_trigger(mut tr: PhosphorTrace, cfg: TriggerConfig) -> Result<u64, ScopeError> {
+    if !std.f64.is_finite(cfg.level) || !std.f64.is_finite(cfg.hysteresis) {
+        return .Err(.NonFinite)
+    }
+    if cfg.hysteresis < 0.0f64 || cfg.source_channel >= MAX_CHANNELS || cfg.pre_trigger_samples >= MAX_SAMPLES {
+        return .Err(.InvalidParam)
+    }
+    tr.trigger = cfg
+    .Ok(cfg.source_channel)
+}
+
+/// Updates beam-velocity brightness modulation parameters `base_energy` and `velocity_k`.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorTrace.set_beam_params(mut tr: PhosphorTrace, base_energy: f64, velocity_k: f64) -> Result<u64, ScopeError> {
+    if !std.f64.is_finite(base_energy) || !std.f64.is_finite(velocity_k) {
+        return .Err(.NonFinite)
+    }
+    if base_energy <= 0.0f64 || velocity_k < 0.0f64 {
+        return .Err(.InvalidParam)
+    }
+    tr.base_beam_energy = base_energy
+    tr.velocity_k = velocity_k
+    .Ok(1u64)
+}
+
+/// Pushes a single sample onto channel `ch`'s O(1) fixed-capacity ring buffer with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorTrace.push_sample(mut tr: PhosphorTrace, ch: u64, value: f64) -> Result<u64, ScopeError> {
+    if ch >= MAX_CHANNELS {
+        return .Err(.IndexOutOfBounds)
+    }
+    if !std.f64.is_finite(value) {
+        return .Err(.NonFinite)
+    }
+    let head = tr.raw_head[ch]
+    tr.raw_samples[ch * MAX_SAMPLES + head] = value
+    tr.raw_head[ch] = (head + 1u64) % MAX_SAMPLES
+    if tr.raw_count[ch] < MAX_SAMPLES {
+        tr.raw_count[ch] += 1u64
+    }
+    .Ok(tr.raw_count[ch])
+}
+
+/// Replaces channel `ch`'s ring buffer with `count` samples from `src` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorTrace.ingest_buffer(mut tr: PhosphorTrace, ch: u64, src: Vec<f64>, count: u64) -> Result<u64, ScopeError> {
+    if ch >= MAX_CHANNELS {
+        return .Err(.IndexOutOfBounds)
+    }
+    if count > MAX_SAMPLES || count > src.len() {
+        return .Err(.CapacityExceeded)
+    }
+    for i in 0u64..count {
+        if !std.f64.is_finite(src[i]) {
+            return .Err(.NonFinite)
+        }
+    }
+    let base = ch * MAX_SAMPLES
+    for i in 0u64..count {
+        tr.raw_samples[base + i] = src[i]
+    }
+    tr.raw_head[ch] = count % MAX_SAMPLES
+    tr.raw_count[ch] = count
+    .Ok(count)
+}
+
+/// Reads chronological raw sample `idx` (`0` = oldest, `raw_count - 1` = newest) on channel `ch`.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorTrace.raw_at(tr: PhosphorTrace, ch: u64, idx: u64) -> f64 {
+    if ch >= MAX_CHANNELS {
+        return 0.0f64
+    }
+    let n = tr.raw_count[ch]
+    if n == 0u64 {
+        return 0.0f64
+    }
+    let clamped = if idx >= n { n - 1u64 } else { idx }
+    let start = if n < MAX_SAMPLES { 0u64 } else { tr.raw_head[ch] }
+    let slot = (start + clamped) % MAX_SAMPLES
+    tr.raw_samples[ch * MAX_SAMPLES + slot]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn raw_sample_catmull(tr: PhosphorTrace, ch: u64, pos: f64) -> f64 {
+    let n = tr.raw_count[ch]
+    if n == 0u64 {
+        return 0.0f64
+    }
+    if n == 1u64 {
+        return PhosphorTrace.raw_at(tr, ch, 0u64)
+    }
+    let max_pos = (n - 1u64).to_f64()
+    let p = clamp_f64(pos, 0.0f64, max_pos)
+    let i1 = std.f64.floor(p).to_u64()
+    let frac = p - i1.to_f64()
+    let i0 = if i1 > 0u64 { i1 - 1u64 } else { 0u64 }
+    let i2 = if i1 + 1u64 < n { i1 + 1u64 } else { n - 1u64 }
+    let i3 = if i1 + 2u64 < n { i1 + 2u64 } else { n - 1u64 }
+    catmull_rom(
+        PhosphorTrace.raw_at(tr, ch, i0),
+        PhosphorTrace.raw_at(tr, ch, i1),
+        PhosphorTrace.raw_at(tr, ch, i2),
+        PhosphorTrace.raw_at(tr, ch, i3),
+        frac,
+    )
+}
+
+/// Evaluates trigger-aligned channel `ch` at normalized horizontal position `u` in `[0, 1]` via Catmull-Rom.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorTrace.sample_catmull_rom(tr: PhosphorTrace, ch: u64, u: f64) -> f64 {
+    if ch >= MAX_CHANNELS {
+        return 0.0f64
+    }
+    let n = tr.aligned_count[ch]
+    if n == 0u64 {
+        return 0.0f64
+    }
+    let base = ch * MAX_SAMPLES
+    if n == 1u64 {
+        return tr.aligned_samples[base]
+    }
+    let pos = clamp01(u) * (n - 1u64).to_f64()
+    let i1 = std.f64.floor(pos).to_u64()
+    let frac = pos - i1.to_f64()
+    let i0 = if i1 > 0u64 { i1 - 1u64 } else { 0u64 }
+    let i2 = if i1 + 1u64 < n { i1 + 1u64 } else { n - 1u64 }
+    let i3 = if i1 + 2u64 < n { i1 + 2u64 } else { n - 1u64 }
+    catmull_rom(
+        tr.aligned_samples[base + i0],
+        tr.aligned_samples[base + i1],
+        tr.aligned_samples[base + i2],
+        tr.aligned_samples[base + i3],
+        frac,
+    )
+}
+
+/// Maps sample amplitude `value` on channel `ch` to normalized vertical screen coordinate `[0, 1]` (`0` = top).
+@budget(max_heap_allocs: 0)
+pub fn PhosphorTrace.value_to_norm_y(tr: PhosphorTrace, ch: u64, value: f64) -> f64 {
+    if ch >= MAX_CHANNELS {
+        return 0.5f64
+    }
+    clamp01(tr.channel_offset[ch] - value * tr.channel_gain[ch])
+}
+
+/// Locks the trigger edge with sub-sample interpolation, aligns all enabled channels via Catmull-Rom,
+/// and computes per-segment arc velocity and beam energy with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorTrace.update_trigger_and_beam(mut tr: PhosphorTrace) -> Result<u64, ScopeError> {
+    let src_ch = tr.trigger.source_channel
+    let src_n = tr.raw_count[src_ch]
+    if src_n < 2u64 {
+        tr.triggered = false
+        return .Err(.EmptyTrace)
+    }
+
+    let trig_pos = 0.0f64
+    let found = false
+    let found_idx = 0u64
+    let found_frac = 0.0f64
+    let pre = tr.trigger.pre_trigger_samples
+    let search_start = if tr.trigger.holdoff_samples > pre { tr.trigger.holdoff_samples } else { pre }
+
+    match tr.trigger.mode {
+        .FreeRun => {
+            found = true
+            found_idx = if pre < src_n { pre } else { 0u64 }
+            found_frac = 0.0f64
+            trig_pos = found_idx.to_f64()
+        },
+        .Rising => {
+            let level = tr.trigger.level
+            let arm_thresh = level - tr.trigger.hysteresis
+            let armed = false
+            // Scan from start to arm hysteresis before the search window if already below threshold.
+            let scan_limit = if search_start < src_n { search_start } else { src_n }
+            for k in 0u64..scan_limit {
+                if PhosphorTrace.raw_at(tr, src_ch, k) <= arm_thresh {
+                    armed = true
+                }
+            }
+            let start_i = if search_start > 1u64 { search_start } else { 1u64 }
+            for i in start_i..src_n {
+                let prev = PhosphorTrace.raw_at(tr, src_ch, i - 1u64)
+                let cur = PhosphorTrace.raw_at(tr, src_ch, i)
+                if prev <= arm_thresh {
+                    armed = true
+                }
+                if armed && prev < level && cur >= level {
+                    let denom = cur - prev
+                    let frac = if denom > 1.0e-12f64 { clamp01((level - prev) / denom) } else { 0.0f64 }
+                    found = true
+                    found_idx = i - 1u64
+                    found_frac = frac
+                    trig_pos = (i - 1u64).to_f64() + frac
+                    break
+                }
+            }
+        },
+        .Falling => {
+            let level = tr.trigger.level
+            let arm_thresh = level + tr.trigger.hysteresis
+            let armed = false
+            let scan_limit = if search_start < src_n { search_start } else { src_n }
+            for k in 0u64..scan_limit {
+                if PhosphorTrace.raw_at(tr, src_ch, k) >= arm_thresh {
+                    armed = true
+                }
+            }
+            let start_i = if search_start > 1u64 { search_start } else { 1u64 }
+            for i in start_i..src_n {
+                let prev = PhosphorTrace.raw_at(tr, src_ch, i - 1u64)
+                let cur = PhosphorTrace.raw_at(tr, src_ch, i)
+                if prev >= arm_thresh {
+                    armed = true
+                }
+                if armed && prev > level && cur <= level {
+                    let denom = prev - cur
+                    let frac = if denom > 1.0e-12f64 { clamp01((prev - level) / denom) } else { 0.0f64 }
+                    found = true
+                    found_idx = i - 1u64
+                    found_frac = frac
+                    trig_pos = (i - 1u64).to_f64() + frac
+                    break
+                }
+            }
+        },
+    }
+
+    tr.triggered = found
+    tr.trigger_index = found_idx
+    tr.trigger_frac = found_frac
+
+    let start_pos = if found {
+        let s = trig_pos - pre.to_f64()
+        if s > 0.0f64 { s } else { 0.0f64 }
+    } else {
+        0.0f64
+    }
+
+    let aligned_total = 0u64
+    for ch in 0u64..MAX_CHANNELS {
+        if !tr.channel_enabled[ch] {
+            tr.aligned_count[ch] = 0u64
+            continue
+        }
+        let n = tr.raw_count[ch]
+        if n < 2u64 {
+            tr.aligned_count[ch] = 0u64
+            continue
+        }
+        let max_f = (n - 1u64).to_f64()
+        let avail = if max_f > start_pos {
+            std.f64.floor(max_f - start_pos).to_u64() + 1u64
+        } else {
+            0u64
+        }
+        let out_n = if avail > MAX_SAMPLES { MAX_SAMPLES } else { avail }
+        let base = ch * MAX_SAMPLES
+        for k in 0u64..out_n {
+            tr.aligned_samples[base + k] = raw_sample_catmull(tr, ch, start_pos + k.to_f64())
+        }
+        tr.aligned_count[ch] = out_n
+        aligned_total += out_n
+
+        if out_n >= 2u64 {
+            let dx = 1.0f64 / (out_n - 1u64).to_f64()
+            let dt = tr.time_span_sec / (out_n - 1u64).to_f64()
+            let gain = tr.channel_gain[ch]
+            for k in 0u64..(out_n - 1u64) {
+                let y0 = tr.aligned_samples[base + k] * gain
+                let y1 = tr.aligned_samples[base + k + 1u64] * gain
+                let vel = segment_arc_velocity(dx, y1 - y0, dt)
+                tr.segment_velocity[base + k] = vel
+                tr.segment_energy[base + k] = beam_energy_for_velocity(tr.base_beam_energy, tr.velocity_k, vel)
+            }
+            tr.segment_velocity[base + out_n - 1u64] = tr.segment_velocity[base + out_n - 2u64]
+            tr.segment_energy[base + out_n - 1u64] = tr.segment_energy[base + out_n - 2u64]
+        }
+    }
+    .Ok(aligned_total)
+}
+
+// ===========================================================================
+// 4. Multi-Exponential Phosphor Persistence Field (`PhosphorBuffer`)
+// ===========================================================================
+
+/// Fixed `96x48` two-stage exponential phosphor persistence field with fast bright
+/// core decay (`tau_fast`) and warm lingering afterglow (`tau_slow`).
+pub struct PhosphorBuffer {
+    pub width: u64,
+    pub height: u64,
+    pub tau_fast: f64,
+    pub tau_slow: f64,
+    pub fast_weight: f64,
+    pub slow_weight: f64,
+    pub palette: PhosphorPalette,
+    pub fast_energy: Vec<f64>,
+    pub slow_energy: Vec<f64>,
+}
+
+/// Allocates a fixed `96x48` `PhosphorBuffer` configured with `palette`.
+pub fn PhosphorBuffer.new(palette: PhosphorPalette) -> PhosphorBuffer {
+    PhosphorBuffer {
+        width: PHOSPHOR_WIDTH,
+        height: PHOSPHOR_HEIGHT,
+        tau_fast: 0.045f64,
+        tau_slow: 0.42f64,
+        fast_weight: 0.78f64,
+        slow_weight: 0.48f64,
+        palette: palette,
+        fast_energy: Vec.filled(PHOSPHOR_CELLS, 0.0f64),
+        slow_energy: Vec.filled(PHOSPHOR_CELLS, 0.0f64),
+    }
+}
+
+/// Zeros both fast and slow phosphor persistence planes with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorBuffer.clear(mut buf: PhosphorBuffer) {
+    for i in 0u64..PHOSPHOR_CELLS {
+        buf.fast_energy[i] = 0.0f64
+        buf.slow_energy[i] = 0.0f64
+    }
+}
+
+/// Sets fast core (`tau_fast`) and warm afterglow (`tau_slow`) decay time constants (`0 < tau_fast < tau_slow`).
+@budget(max_heap_allocs: 0)
+pub fn PhosphorBuffer.set_decay_constants(
+    mut buf: PhosphorBuffer,
+    tau_fast: f64,
+    tau_slow: f64,
+) -> Result<u64, ScopeError> {
+    if !std.f64.is_finite(tau_fast) || !std.f64.is_finite(tau_slow) {
+        return .Err(.NonFinite)
+    }
+    if tau_fast <= 0.0f64 || tau_slow <= tau_fast {
+        return .Err(.InvalidParam)
+    }
+    buf.tau_fast = tau_fast
+    buf.tau_slow = tau_slow
+    .Ok(1u64)
+}
+
+/// Applies exact two-stage exponential persistence decay over `dt` seconds with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorBuffer.decay(mut buf: PhosphorBuffer, dt: f64) {
+    if !std.f64.is_finite(dt) || dt <= 0.0f64 {
+        return
+    }
+    let k_fast = std.f64.exp(0.0f64 - dt / buf.tau_fast)
+    let k_slow = std.f64.exp(0.0f64 - dt / buf.tau_slow)
+    for i in 0u64..PHOSPHOR_CELLS {
+        let f = buf.fast_energy[i] * k_fast
+        let s = buf.slow_energy[i] * k_slow
+        buf.fast_energy[i] = if f < PHOSPHOR_FLUSH_EPS { 0.0f64 } else { f }
+        buf.slow_energy[i] = if s < PHOSPHOR_FLUSH_EPS { 0.0f64 } else { s }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn deposit_cell(mut buf: PhosphorBuffer, cx: u64, cy: u64, dfast: f64, dslow: f64) {
+    if cx >= PHOSPHOR_WIDTH || cy >= PHOSPHOR_HEIGHT {
+        return
+    }
+    let idx = cy * PHOSPHOR_WIDTH + cx
+    buf.fast_energy[idx] = clamp_f64(buf.fast_energy[idx] + dfast, 0.0f64, PHOSPHOR_MAX_CELL_ENERGY)
+    buf.slow_energy[idx] = clamp_f64(buf.slow_energy[idx] + dslow, 0.0f64, PHOSPHOR_MAX_CELL_ENERGY)
+}
+
+/// Smoothly splats beam `energy` at normalized `(nx, ny)` in `[0, 1]^2` into fast core and slow halo planes.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorBuffer.splat_point(mut buf: PhosphorBuffer, nx: f64, ny: f64, energy: f64) {
+    if !std.f64.is_finite(nx) || !std.f64.is_finite(ny) || !std.f64.is_finite(energy) || energy <= 0.0f64 {
+        return
+    }
+    let gx = clamp01(nx) * (PHOSPHOR_WIDTH - 1u64).to_f64()
+    let gy = clamp01(ny) * (PHOSPHOR_HEIGHT - 1u64).to_f64()
+    let x0 = std.f64.floor(gx).to_u64()
+    let y0 = std.f64.floor(gy).to_u64()
+    let fx = gx - x0.to_f64()
+    let fy = gy - y0.to_f64()
+    let x1 = if x0 + 1u64 < PHOSPHOR_WIDTH { x0 + 1u64 } else { x0 }
+    let y1 = if y0 + 1u64 < PHOSPHOR_HEIGHT { y0 + 1u64 } else { y0 }
+
+    let w00 = (1.0f64 - fx) * (1.0f64 - fy)
+    let w10 = fx * (1.0f64 - fy)
+    let w01 = (1.0f64 - fx) * fy
+    let w11 = fx * fy
+
+    // Tight bilinear fast core + warm slow core.
+    deposit_cell(mut buf, x0, y0, energy * w00, energy * 0.65f64 * w00)
+    deposit_cell(mut buf, x1, y0, energy * w10, energy * 0.65f64 * w10)
+    deposit_cell(mut buf, x0, y1, energy * w01, energy * 0.65f64 * w01)
+    deposit_cell(mut buf, x1, y1, energy * w11, energy * 0.65f64 * w11)
+
+    // Subtle 4-neighbor afterglow bloom around the core.
+    let halo = energy * 0.14f64
+    if x0 > 0u64 {
+        deposit_cell(mut buf, x0 - 1u64, y0, halo * 0.35f64, halo)
+    }
+    if x1 + 1u64 < PHOSPHOR_WIDTH {
+        deposit_cell(mut buf, x1 + 1u64, y0, halo * 0.35f64, halo)
+    }
+    if y0 > 0u64 {
+        deposit_cell(mut buf, x0, y0 - 1u64, halo * 0.35f64, halo)
+    }
+    if y1 + 1u64 < PHOSPHOR_HEIGHT {
+        deposit_cell(mut buf, x0, y1 + 1u64, halo * 0.35f64, halo)
+    }
+}
+
+/// Splats trigger-aligned channel `ch` onto `buf` using Catmull-Rom subpixel stepping and beam-velocity energy.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorBuffer.splat_trace(
+    mut buf: PhosphorBuffer,
+    tr: PhosphorTrace,
+    ch: u64,
+    subdivisions: u64,
+) -> Result<u64, ScopeError> {
+    if ch >= MAX_CHANNELS {
+        return .Err(.IndexOutOfBounds)
+    }
+    let n = tr.aligned_count[ch]
+    if n < 2u64 {
+        return .Ok(0u64)
+    }
+    let sub = if subdivisions == 0u64 { 1u64 } else if subdivisions > 16u64 { 16u64 } else { subdivisions }
+    let base = ch * MAX_SAMPLES
+    let segs = n - 1u64
+    let inv_segs = 1.0f64 / segs.to_f64()
+    let inv_sub = 1.0f64 / sub.to_f64()
+    let splats = 0u64
+    for i in 0u64..segs {
+        let i0 = if i > 0u64 { i - 1u64 } else { 0u64 }
+        let i1 = i
+        let i2 = i + 1u64
+        let i3 = if i + 2u64 < n { i + 2u64 } else { n - 1u64 }
+        let p0 = tr.aligned_samples[base + i0]
+        let p1 = tr.aligned_samples[base + i1]
+        let p2 = tr.aligned_samples[base + i2]
+        let p3 = tr.aligned_samples[base + i3]
+        let seg_e = tr.segment_energy[base + i] * inv_sub
+        for s in 0u64..sub {
+            let frac = (s.to_f64() + 0.5f64) * inv_sub
+            let nx = (i.to_f64() + frac) * inv_segs
+            let yv = catmull_rom(p0, p1, p2, p3, frac)
+            let ny = PhosphorTrace.value_to_norm_y(tr, ch, yv)
+            PhosphorBuffer.splat_point(mut buf, nx, ny, seg_e)
+            splats += 1u64
+        }
+    }
+    .Ok(splats)
+}
+
+/// Returns tone-mapped normalized luminance in `[0, 1]` for phosphor grid cell `(x, y)`.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorBuffer.cell_luminance(buf: PhosphorBuffer, x: u64, y: u64) -> f64 {
+    if x >= PHOSPHOR_WIDTH || y >= PHOSPHOR_HEIGHT {
+        return 0.0f64
+    }
+    let idx = y * PHOSPHOR_WIDTH + x
+    let raw = buf.fast_weight * buf.fast_energy[idx] + buf.slow_weight * buf.slow_energy[idx]
+    if raw <= 0.0f64 {
+        return 0.0f64
+    }
+    clamp01(1.0f64 - std.f64.exp(0.0f64 - raw))
+}
+
+/// Returns perceptual `ScopeColor` for phosphor grid cell `(x, y)`.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorBuffer.cell_color(buf: PhosphorBuffer, x: u64, y: u64) -> ScopeColor {
+    if x >= PHOSPHOR_WIDTH || y >= PHOSPHOR_HEIGHT {
+        return sample_phosphor_palette(buf.palette, 0.0f64, 0.0f64)
+    }
+    let idx = y * PHOSPHOR_WIDTH + x
+    let f = buf.fast_energy[idx]
+    let s = buf.slow_energy[idx]
+    let lum = PhosphorBuffer.cell_luminance(buf, x, y)
+    let core_ratio = if f + s > 1.0e-9f64 { f / (f + s) } else { 0.0f64 }
+    sample_phosphor_palette(buf.palette, lum, core_ratio)
+}
+
+/// Returns total combined energy across both fast and slow planes.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorBuffer.total_energy(buf: PhosphorBuffer) -> f64 {
+    let acc = 0.0f64
+    for i in 0u64..PHOSPHOR_CELLS {
+        acc += buf.fast_energy[i] + buf.slow_energy[i]
+    }
+    acc
+}
+
+/// Returns total energy in the fast core plane only.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorBuffer.total_fast_energy(buf: PhosphorBuffer) -> f64 {
+    let acc = 0.0f64
+    for i in 0u64..PHOSPHOR_CELLS {
+        acc += buf.fast_energy[i]
+    }
+    acc
+}
+
+/// Returns total energy in the slow afterglow plane only.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorBuffer.total_slow_energy(buf: PhosphorBuffer) -> f64 {
+    let acc = 0.0f64
+    for i in 0u64..PHOSPHOR_CELLS {
+        acc += buf.slow_energy[i]
+    }
+    acc
+}
+
+// ===========================================================================
+// 5. Scrolling Spectral Waterfall Ring (`WaterfallRing`)
+// ===========================================================================
+
+/// O(1) circular-buffer spectral waterfall (`64` rows x `64` bins) with peak-hold
+/// envelope gravity release and dynamic dB floor/ceiling windowing.
+pub struct WaterfallRing {
+    pub rows: u64,
+    pub bins: u64,
+    pub head_row: u64,
+    pub pushed_count: u64,
+    pub db_floor: f64,
+    pub db_ceiling: f64,
+    pub peak_hold_time_sec: f64,
+    pub peak_gravity_db_s2: f64,
+    pub palette: PhosphorPalette,
+    pub cells_db: Vec<f64>,
+    pub peak_hold_bins: Vec<f64>,
+    pub peak_hold_timers: Vec<f64>,
+    pub peak_hold_vel: Vec<f64>,
+}
+
+/// Allocates a fixed `64x64` `WaterfallRing` configured with `palette`.
+pub fn WaterfallRing.new(palette: PhosphorPalette) -> WaterfallRing {
+    WaterfallRing {
+        rows: WATERFALL_ROWS,
+        bins: WATERFALL_BINS,
+        head_row: 0u64,
+        pushed_count: 0u64,
+        db_floor: DEFAULT_DB_FLOOR,
+        db_ceiling: DEFAULT_DB_CEILING,
+        peak_hold_time_sec: 0.25f64,
+        peak_gravity_db_s2: 48.0f64,
+        palette: palette,
+        cells_db: Vec.filled(WATERFALL_CELLS, DEFAULT_DB_FLOOR),
+        peak_hold_bins: Vec.filled(WATERFALL_BINS, DEFAULT_DB_FLOOR),
+        peak_hold_timers: Vec.filled(WATERFALL_BINS, 0.0f64),
+        peak_hold_vel: Vec.filled(WATERFALL_BINS, 0.0f64),
+    }
+}
+
+/// Resets the waterfall history and peak-hold envelope to `db_floor` with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn WaterfallRing.clear(mut wf: WaterfallRing) {
+    wf.head_row = 0u64
+    wf.pushed_count = 0u64
+    for i in 0u64..WATERFALL_CELLS {
+        wf.cells_db[i] = wf.db_floor
+    }
+    for b in 0u64..WATERFALL_BINS {
+        wf.peak_hold_bins[b] = wf.db_floor
+        wf.peak_hold_timers[b] = 0.0f64
+        wf.peak_hold_vel[b] = 0.0f64
+    }
+}
+
+/// Sets dynamic display dB floor and ceiling (`floor_db < ceiling_db`).
+@budget(max_heap_allocs: 0)
+pub fn WaterfallRing.set_db_window(mut wf: WaterfallRing, floor_db: f64, ceiling_db: f64) -> Result<u64, ScopeError> {
+    if !std.f64.is_finite(floor_db) || !std.f64.is_finite(ceiling_db) {
+        return .Err(.NonFinite)
+    }
+    if floor_db >= ceiling_db || floor_db < MIN_DB_FLOOR {
+        return .Err(.InvalidParam)
+    }
+    wf.db_floor = floor_db
+    wf.db_ceiling = ceiling_db
+    .Ok(1u64)
+}
+
+/// Configures peak-hold plateau time (seconds) and gravity acceleration (`dB / s^2`).
+@budget(max_heap_allocs: 0)
+pub fn WaterfallRing.set_peak_dynamics(
+    mut wf: WaterfallRing,
+    hold_sec: f64,
+    gravity_db_s2: f64,
+) -> Result<u64, ScopeError> {
+    if !std.f64.is_finite(hold_sec) || !std.f64.is_finite(gravity_db_s2) {
+        return .Err(.NonFinite)
+    }
+    if hold_sec < 0.0f64 || gravity_db_s2 <= 0.0f64 {
+        return .Err(.InvalidParam)
+    }
+    wf.peak_hold_time_sec = hold_sec
+    wf.peak_gravity_db_s2 = gravity_db_s2
+    .Ok(1u64)
+}
+
+/// Normalizes a decibel value against `[db_floor, db_ceiling]` into `[0.0, 1.0]`.
+@budget(max_heap_allocs: 0)
+pub fn WaterfallRing.normalize_db(wf: WaterfallRing, db: f64) -> f64 {
+    if !std.f64.is_finite(db) {
+        return 0.0f64
+    }
+    let span = wf.db_ceiling - wf.db_floor
+    if span <= 1.0e-9f64 {
+        return 0.0f64
+    }
+    clamp01((db - wf.db_floor) / span)
+}
+
+/// Pushes one spectral frame in dB into the waterfall ring in O(1) without shifting older rows.
+@budget(max_heap_allocs: 0)
+pub fn WaterfallRing.push_spectrum_db(
+    mut wf: WaterfallRing,
+    bins_db: Vec<f64>,
+    count: u64,
+) -> Result<u64, ScopeError> {
+    if count > WATERFALL_BINS || count > bins_db.len() {
+        return .Err(.CapacityExceeded)
+    }
+    for b in 0u64..count {
+        if !std.f64.is_finite(bins_db[b]) {
+            return .Err(.NonFinite)
+        }
+    }
+    let next_row = if wf.pushed_count == 0u64 {
+        0u64
+    } else {
+        (wf.head_row + 1u64) % WATERFALL_ROWS
+    }
+    wf.head_row = next_row
+    wf.pushed_count += 1u64
+    let base = next_row * WATERFALL_BINS
+    for b in 0u64..WATERFALL_BINS {
+        let v = if b < count {
+            clamp_f64(bins_db[b], MIN_DB_FLOOR, 48.0f64)
+        } else {
+            wf.db_floor
+        }
+        wf.cells_db[base + b] = v
+        if v >= wf.peak_hold_bins[b] {
+            wf.peak_hold_bins[b] = v
+            wf.peak_hold_timers[b] = wf.peak_hold_time_sec
+            wf.peak_hold_vel[b] = 0.0f64
+        }
+    }
+    .Ok(next_row)
+}
+
+/// Converts linear spectral magnitudes to dB and pushes a new row in O(1) with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn WaterfallRing.push_linear_magnitudes(
+    mut wf: WaterfallRing,
+    mags: Vec<f64>,
+    count: u64,
+) -> Result<u64, ScopeError> {
+    if count > WATERFALL_BINS || count > mags.len() {
+        return .Err(.CapacityExceeded)
+    }
+    for b in 0u64..count {
+        if !std.f64.is_finite(mags[b]) {
+            return .Err(.NonFinite)
+        }
+    }
+    let next_row = if wf.pushed_count == 0u64 {
+        0u64
+    } else {
+        (wf.head_row + 1u64) % WATERFALL_ROWS
+    }
+    wf.head_row = next_row
+    wf.pushed_count += 1u64
+    let base = next_row * WATERFALL_BINS
+    for b in 0u64..WATERFALL_BINS {
+        let v = if b < count {
+            amplitude_to_db(mags[b])
+        } else {
+            wf.db_floor
+        }
+        wf.cells_db[base + b] = v
+        if v >= wf.peak_hold_bins[b] {
+            wf.peak_hold_bins[b] = v
+            wf.peak_hold_timers[b] = wf.peak_hold_time_sec
+            wf.peak_hold_vel[b] = 0.0f64
+        }
+    }
+    .Ok(next_row)
+}
+
+/// Steps peak-hold hold-timers and smooth ballistic gravity decay over `dt` seconds.
+@budget(max_heap_allocs: 0)
+pub fn WaterfallRing.step_peak_hold(mut wf: WaterfallRing, dt: f64) {
+    if !std.f64.is_finite(dt) || dt <= 0.0f64 {
+        return
+    }
+    let step_dt = clamp_f64(dt, 0.0f64, 0.25f64)
+    let cur_base = wf.head_row * WATERFALL_BINS
+    for b in 0u64..WATERFALL_BINS {
+        let live = if wf.pushed_count > 0u64 { wf.cells_db[cur_base + b] } else { wf.db_floor }
+        let floor_target = std.f64.max(wf.db_floor, live)
+        if wf.peak_hold_bins[b] <= floor_target {
+            wf.peak_hold_bins[b] = floor_target
+            wf.peak_hold_vel[b] = 0.0f64
+            continue
+        }
+        if wf.peak_hold_timers[b] > 0.0f64 {
+            let rem = wf.peak_hold_timers[b] - step_dt
+            wf.peak_hold_timers[b] = if rem > 0.0f64 { rem } else { 0.0f64 }
+        } else {
+            let v = wf.peak_hold_vel[b] + wf.peak_gravity_db_s2 * step_dt
+            let next_p = wf.peak_hold_bins[b] - v * step_dt
+            if next_p <= floor_target {
+                wf.peak_hold_bins[b] = floor_target
+                wf.peak_hold_vel[b] = 0.0f64
+            } else {
+                wf.peak_hold_bins[b] = next_p
+                wf.peak_hold_vel[b] = v
+            }
+        }
+    }
+}
+
+/// Reads the dB value at `age` frames ago (`0` = newest) and frequency `bin`.
+@budget(max_heap_allocs: 0)
+pub fn WaterfallRing.row_bin_db(wf: WaterfallRing, age: u64, bin: u64) -> f64 {
+    if bin >= WATERFALL_BINS || age >= WATERFALL_ROWS {
+        return wf.db_floor
+    }
+    let row = (wf.head_row + WATERFALL_ROWS - (age % WATERFALL_ROWS)) % WATERFALL_ROWS
+    wf.cells_db[row * WATERFALL_BINS + bin]
+}
+
+/// Returns the mapped `ScopeColor` for waterfall cell `(age, bin)`.
+@budget(max_heap_allocs: 0)
+pub fn WaterfallRing.cell_color(wf: WaterfallRing, age: u64, bin: u64) -> ScopeColor {
+    let db = WaterfallRing.row_bin_db(wf, age, bin)
+    let norm = WaterfallRing.normalize_db(wf, db)
+    sample_phosphor_palette(wf.palette, norm, norm * 0.5f64)
+}
+
+// ===========================================================================
+// 6. Magnetic Crosshair & Optical Magnification Loupe
+// ===========================================================================
+
+/// Type of salient waveform feature latched by `MagneticCrosshair`.
+@derive(Copy, Eq, Show)
+pub enum SnapTargetKind {
+    None,
+    CursorSample,
+    LocalPeak,
+    LocalTrough,
+    ZeroCrossing,
+}
+
+/// Precision interpolated measurement readout at the magnetic crosshair position.
+@derive(Copy, Eq, Show)
+pub struct CrosshairReadout {
+    pub x_norm: f64,
+    pub y_value: f64,
+    pub slope: f64,
+    pub db: f64,
+    pub screen_x: f64,
+    pub screen_y: f64,
+    pub snap_kind: SnapTargetKind,
+    pub snapped_index: u64,
+}
+
+/// Returns an idle zeroed readout.
+@budget(max_heap_allocs: 0)
+pub fn CrosshairReadout.empty() -> CrosshairReadout {
+    CrosshairReadout {
+        x_norm: 0.0f64,
+        y_value: 0.0f64,
+        slope: 0.0f64,
+        db: MIN_DB_FLOOR,
+        screen_x: 0.0f64,
+        screen_y: 0.0f64,
+        snap_kind: .None,
+        snapped_index: INVALID_INDEX,
+    }
+}
+
+/// Spring-driven magnetic crosshair that locks smoothly onto local peaks, troughs,
+/// zero-crossings, or interpolated waveform samples.
+pub struct MagneticCrosshair {
+    pub active: bool,
+    pub channel: u64,
+    pub snap_radius_norm: f64,
+    pub cursor_x_norm: f64,
+    pub cursor_y_norm: f64,
+    pub target_x_norm: f64,
+    pub target_y_norm: f64,
+    pub snap_strength: f64,
+    pub spring_x: Spring1D,
+    pub spring_y: Spring1D,
+    pub initialized: bool,
+    pub readout: CrosshairReadout,
+}
+
+/// Allocates a `MagneticCrosshair` targeting channel `0` with spring-driven smooth snap.
+@budget(max_heap_allocs: 0)
+pub fn MagneticCrosshair.new() -> MagneticCrosshair {
+    MagneticCrosshair {
+        active: false,
+        channel: 0u64,
+        snap_radius_norm: 0.065f64,
+        cursor_x_norm: 0.5f64,
+        cursor_y_norm: 0.5f64,
+        target_x_norm: 0.5f64,
+        target_y_norm: 0.5f64,
+        snap_strength: 0.0f64,
+        spring_x: Spring1D.new(0.5f64, 380.0f64, 38.0f64),
+        spring_y: Spring1D.new(0.5f64, 380.0f64, 38.0f64),
+        initialized: false,
+        readout: CrosshairReadout.empty(),
+    }
+}
+
+/// Updates pointer coordinates in normalized `[0, 1]` scope coordinates.
+@budget(max_heap_allocs: 0)
+pub fn MagneticCrosshair.set_pointer(mut ch: MagneticCrosshair, x_norm: f64, y_norm: f64, active: bool) {
+    ch.active = active
+    if std.f64.is_finite(x_norm) {
+        ch.cursor_x_norm = clamp01(x_norm)
+    }
+    if std.f64.is_finite(y_norm) {
+        ch.cursor_y_norm = clamp01(y_norm)
+    }
+}
+
+/// Sets the horizontal normalized magnetic snap radius (`(0.0, 0.5]`).
+@budget(max_heap_allocs: 0)
+pub fn MagneticCrosshair.set_snap_radius(mut ch: MagneticCrosshair, radius_norm: f64) -> Result<u64, ScopeError> {
+    if !std.f64.is_finite(radius_norm) {
+        return .Err(.NonFinite)
+    }
+    if radius_norm <= 0.0f64 || radius_norm > 0.5f64 {
+        return .Err(.InvalidParam)
+    }
+    ch.snap_radius_norm = radius_norm
+    .Ok(1u64)
+}
+
+/// Selects the trace channel tracked by `ch`.
+@budget(max_heap_allocs: 0)
+pub fn MagneticCrosshair.set_channel(mut ch: MagneticCrosshair, channel: u64) -> Result<u64, ScopeError> {
+    if channel >= MAX_CHANNELS {
+        return .Err(.IndexOutOfBounds)
+    }
+    ch.channel = channel
+    .Ok(channel)
+}
+
+/// Resolves magnetic snap to nearest peak, trough, zero-crossing, or cursor sample,
+/// steps the crosshair springs by `dt`, and computes exact interpolated `(x, y, slope, db)` readout.
+@budget(max_heap_allocs: 0)
+pub fn MagneticCrosshair.step(mut ch: MagneticCrosshair, tr: PhosphorTrace, bounds: ScopeRect, dt: f64) {
+    if !ch.active || ch.channel >= MAX_CHANNELS {
+        ch.snap_strength = 0.0f64
+        ch.readout.snap_kind = .None
+        return
+    }
+    let chan = ch.channel
+    let n = tr.aligned_count[chan]
+    if n < 3u64 {
+        ch.snap_strength = 0.0f64
+        ch.readout.snap_kind = .None
+        return
+    }
+    let base = chan * MAX_SAMPLES
+    let inv_segs = 1.0f64 / (n - 1u64).to_f64()
+    let best_dist = ch.snap_radius_norm + 1.0f64
+    let best_u = ch.cursor_x_norm
+    let best_kind = SnapTargetKind.CursorSample
+    let best_idx = std.f64.round(ch.cursor_x_norm * (n - 1u64).to_f64()).to_u64()
+
+    // 1. Scan local extrema (peaks and troughs) with 3-point parabolic vertex refinement.
+    for i in 1u64..(n - 1u64) {
+        let ym = tr.aligned_samples[base + i - 1u64]
+        let y0 = tr.aligned_samples[base + i]
+        let yp = tr.aligned_samples[base + i + 1u64]
+        let is_peak = y0 >= ym && y0 > yp
+        let is_trough = y0 <= ym && y0 < yp
+        if is_peak || is_trough {
+            let denom = ym - 2.0f64 * y0 + yp
+            let delta = if std.f64.abs(denom) > 1.0e-12f64 {
+                clamp_f64(0.5f64 * (ym - yp) / denom, -0.5f64, 0.5f64)
+            } else {
+                0.0f64
+            }
+            let cand_u = clamp01((i.to_f64() + delta) * inv_segs)
+            let d = std.f64.abs(cand_u - ch.cursor_x_norm)
+            if d <= ch.snap_radius_norm && d < best_dist {
+                best_dist = d
+                best_u = cand_u
+                best_kind = if is_peak { .LocalPeak } else { .LocalTrough }
+                best_idx = i
+            }
+        }
+    }
+
+    // 2. Scan zero-crossings with exact linear root interpolation.
+    for i in 1u64..n {
+        let y0 = tr.aligned_samples[base + i - 1u64]
+        let y1 = tr.aligned_samples[base + i]
+        let crosses_up = y0 <= 0.0f64 && y1 > 0.0f64
+        let crosses_dn = y0 >= 0.0f64 && y1 < 0.0f64
+        if crosses_up || crosses_dn {
+            let denom = y1 - y0
+            let frac = if std.f64.abs(denom) > 1.0e-12f64 {
+                clamp01((0.0f64 - y0) / denom)
+            } else {
+                0.0f64
+            }
+            let cand_u = clamp01(((i - 1u64).to_f64() + frac) * inv_segs)
+            let d = std.f64.abs(cand_u - ch.cursor_x_norm)
+            if d <= ch.snap_radius_norm && d < best_dist {
+                best_dist = d
+                best_u = cand_u
+                best_kind = .ZeroCrossing
+                best_idx = i - 1u64
+            }
+        }
+    }
+
+    let snapped_val = PhosphorTrace.sample_catmull_rom(tr, chan, best_u)
+    let snapped_yn = PhosphorTrace.value_to_norm_y(tr, chan, snapped_val)
+    ch.target_x_norm = best_u
+    ch.target_y_norm = snapped_yn
+    ch.snap_strength = match best_kind {
+        .CursorSample => 0.0f64,
+        .None => 0.0f64,
+        _ => clamp01(1.0f64 - best_dist / ch.snap_radius_norm),
+    }
+
+    if !ch.initialized {
+        Spring1D.snap(mut ch.spring_x, ch.cursor_x_norm)
+        Spring1D.snap(mut ch.spring_y, ch.cursor_y_norm)
+        ch.initialized = true
+    }
+    Spring1D.set_target(mut ch.spring_x, ch.target_x_norm)
+    Spring1D.set_target(mut ch.spring_y, ch.target_y_norm)
+    Spring1D.step(mut ch.spring_x, dt)
+    Spring1D.step(mut ch.spring_y, dt)
+
+    let cur_u = clamp01(ch.spring_x.value)
+    let cur_y = PhosphorTrace.sample_catmull_rom(tr, chan, cur_u)
+    let eps = 0.25f64 * inv_segs
+    let u_lo = clamp01(cur_u - eps)
+    let u_hi = clamp01(cur_u + eps)
+    let du_sec = (u_hi - u_lo) * tr.time_span_sec
+    let slope = if du_sec > 1.0e-12f64 {
+        (PhosphorTrace.sample_catmull_rom(tr, chan, u_hi) - PhosphorTrace.sample_catmull_rom(tr, chan, u_lo)) / du_sec
+    } else {
+        0.0f64
+    }
+    let sx = bounds.x + cur_u * bounds.w
+    let sy = bounds.y + clamp01(ch.spring_y.value) * bounds.h
+    ch.readout = CrosshairReadout {
+        x_norm: cur_u,
+        y_value: cur_y,
+        slope: slope,
+        db: amplitude_to_db(cur_y),
+        screen_x: sx,
+        screen_y: sy,
+        snap_kind: best_kind,
+        snapped_index: best_idx,
+    }
+}
+
+/// Circular `2x..8x` optical magnification loupe sampling around a focus coordinate.
+pub struct OpticalLoupe {
+    pub active: bool,
+    pub zoom: f64,
+    pub radius_px: f64,
+    pub center_x_norm: f64,
+    pub center_y_norm: f64,
+    pub window_x_min: f64,
+    pub window_x_max: f64,
+    pub window_y_min: f64,
+    pub window_y_max: f64,
+    pub sample_count: u64,
+    pub sample_x: Vec<f64>,
+    pub sample_y: Vec<f64>,
+    pub sample_energy: Vec<f64>,
+    pub in_circle: Vec<bool>,
+}
+
+/// Allocates a fixed-capacity `OpticalLoupe` (`LOUPE_MAX_SAMPLES = 64`) at `4x` default zoom.
+pub fn OpticalLoupe.new() -> OpticalLoupe {
+    OpticalLoupe {
+        active: false,
+        zoom: 4.0f64,
+        radius_px: 56.0f64,
+        center_x_norm: 0.5f64,
+        center_y_norm: 0.5f64,
+        window_x_min: 0.375f64,
+        window_x_max: 0.625f64,
+        window_y_min: 0.375f64,
+        window_y_max: 0.625f64,
+        sample_count: 0u64,
+        sample_x: Vec.filled(LOUPE_MAX_SAMPLES, 0.0f64),
+        sample_y: Vec.filled(LOUPE_MAX_SAMPLES, 0.0f64),
+        sample_energy: Vec.filled(LOUPE_MAX_SAMPLES, 0.0f64),
+        in_circle: Vec.filled(LOUPE_MAX_SAMPLES, false),
+    }
+}
+
+/// Sets optical magnification factor strictly validated within `[2.0, 8.0]`.
+@budget(max_heap_allocs: 0)
+pub fn OpticalLoupe.set_zoom(mut loupe: OpticalLoupe, zoom: f64) -> Result<u64, ScopeError> {
+    if !std.f64.is_finite(zoom) {
+        return .Err(.NonFinite)
+    }
+    if zoom < MIN_LOUPE_ZOOM || zoom > MAX_LOUPE_ZOOM {
+        return .Err(.InvalidParam)
+    }
+    loupe.zoom = zoom
+    .Ok(1u64)
+}
+
+/// Sets circular loupe pixel radius (`>= 16.0` and `<= 256.0`).
+@budget(max_heap_allocs: 0)
+pub fn OpticalLoupe.set_radius(mut loupe: OpticalLoupe, radius_px: f64) -> Result<u64, ScopeError> {
+    if !std.f64.is_finite(radius_px) {
+        return .Err(.NonFinite)
+    }
+    if radius_px < 16.0f64 || radius_px > 256.0f64 {
+        return .Err(.InvalidParam)
+    }
+    loupe.radius_px = radius_px
+    .Ok(1u64)
+}
+
+/// Extracts a zoomed `2x..8x` circular waveform sample window around `(center_x_norm, center_y_norm)`.
+@budget(max_heap_allocs: 0)
+pub fn OpticalLoupe.sample_window(
+    mut loupe: OpticalLoupe,
+    tr: PhosphorTrace,
+    ch: u64,
+    center_x_norm: f64,
+    center_y_norm: f64,
+    sample_n: u64,
+) -> Result<u64, ScopeError> {
+    if ch >= MAX_CHANNELS {
+        return .Err(.IndexOutOfBounds)
+    }
+    if !std.f64.is_finite(center_x_norm) || !std.f64.is_finite(center_y_norm) {
+        return .Err(.NonFinite)
+    }
+    if sample_n < 2u64 || sample_n > LOUPE_MAX_SAMPLES {
+        return .Err(.InvalidParam)
+    }
+    let n = tr.aligned_count[ch]
+    if n < 2u64 {
+        loupe.sample_count = 0u64
+        return .Err(.EmptyTrace)
+    }
+    let cx = clamp01(center_x_norm)
+    let cy = clamp01(center_y_norm)
+    let half_span = 0.5f64 / loupe.zoom
+    let x_min = clamp01(cx - half_span)
+    let x_max = clamp01(cx + half_span)
+    let y_min = clamp01(cy - half_span)
+    let y_max = clamp01(cy + half_span)
+
+    loupe.center_x_norm = cx
+    loupe.center_y_norm = cy
+    loupe.window_x_min = x_min
+    loupe.window_x_max = x_max
+    loupe.window_y_min = y_min
+    loupe.window_y_max = y_max
+    loupe.sample_count = sample_n
+
+    let x_span = std.f64.max(1.0e-9f64, x_max - x_min)
+    let inv_steps = 1.0f64 / (sample_n - 1u64).to_f64()
+    let dt_step = (x_span * tr.time_span_sec) * inv_steps
+    let dx_step = x_span * inv_steps
+    let prev_yn = 0.0f64
+
+    for i in 0u64..sample_n {
+        let t = i.to_f64() * inv_steps
+        let u = x_min + t * x_span
+        let yv = PhosphorTrace.sample_catmull_rom(tr, ch, u)
+        let yn = PhosphorTrace.value_to_norm_y(tr, ch, yv)
+        let lx = (u - cx) / half_span
+        let ly = (yn - cy) / half_span
+        loupe.sample_x[i] = lx
+        loupe.sample_y[i] = ly
+        loupe.in_circle[i] = (lx * lx + ly * ly) <= 1.0f64
+        if i == 0u64 {
+            loupe.sample_energy[i] = tr.base_beam_energy
+        } else {
+            let vel = segment_arc_velocity(dx_step, yn - prev_yn, dt_step)
+            loupe.sample_energy[i] = beam_energy_for_velocity(tr.base_beam_energy, tr.velocity_k, vel)
+        }
+        prev_yn = yn
+    }
+    if sample_n >= 2u64 {
+        loupe.sample_energy[0u64] = loupe.sample_energy[1u64]
+    }
+    .Ok(sample_n)
+}
+
+// ===========================================================================
+// 7. Integrated Scope, Graticule & Zero-Alloc Draw-List Emitter
+// ===========================================================================
+
+/// Primitive type emitted into `ScopeDrawList`.
+@derive(Copy, Eq, Show)
+pub enum ScopeDrawKind {
+    GraticuleMajor,
+    GraticuleMinor,
+    PhosphorCell,
+    TraceSegment,
+    WaterfallCell,
+    PeakHoldSegment,
+    CrosshairLine,
+    CrosshairReticle,
+    LoupeRing,
+    LoupeSegment,
+}
+
+/// Flat zero-alloc draw primitive describing graticule, phosphor, waterfall, or loupe geometry.
+@derive(Copy, Eq, Show)
+pub struct ScopeDrawCmd {
+    pub kind: ScopeDrawKind,
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+    pub width: f64,
+    pub intensity: f64,
+    pub rgba: u32,
+    pub channel: u8,
+    pub flags: u8,
+}
+
+/// Returns an empty zero-initialized draw command.
+@budget(max_heap_allocs: 0)
+pub fn ScopeDrawCmd.empty() -> ScopeDrawCmd {
+    ScopeDrawCmd {
+        kind: .GraticuleMajor,
+        x0: 0.0f64,
+        y0: 0.0f64,
+        x1: 0.0f64,
+        y1: 0.0f64,
+        width: 0.0f64,
+        intensity: 0.0f64,
+        rgba: 0u32,
+        channel: 0u8,
+        flags: 0u8,
+    }
+}
+
+/// Fixed-capacity draw command list filled with zero heap allocations per frame.
+pub struct ScopeDrawList {
+    pub capacity: u64,
+    pub count: u64,
+    pub graticule_count: u64,
+    pub phosphor_cell_count: u64,
+    pub trace_segment_count: u64,
+    pub waterfall_cell_count: u64,
+    pub peak_hold_count: u64,
+    pub crosshair_count: u64,
+    pub loupe_count: u64,
+    pub cmds: Vec<ScopeDrawCmd>,
+}
+
+/// Allocates a fixed-capacity `ScopeDrawList` holding up to `MAX_DRAW_COMMANDS` primitives.
+pub fn ScopeDrawList.new() -> ScopeDrawList {
+    ScopeDrawList.with_capacity(MAX_DRAW_COMMANDS)
+}
+
+/// Allocates a `ScopeDrawList` with explicit fixed `capacity`.
+pub fn ScopeDrawList.with_capacity(capacity: u64) -> ScopeDrawList {
+    let cap = if capacity == 0u64 { 1u64 } else { capacity }
+    let cmds = Vec.with_capacity(cap)
+    for _i in 0u64..cap {
+        cmds.push(ScopeDrawCmd.empty())
+    }
+    ScopeDrawList {
+        capacity: cap,
+        count: 0u64,
+        graticule_count: 0u64,
+        phosphor_cell_count: 0u64,
+        trace_segment_count: 0u64,
+        waterfall_cell_count: 0u64,
+        peak_hold_count: 0u64,
+        crosshair_count: 0u64,
+        loupe_count: 0u64,
+        cmds: cmds,
+    }
+}
+
+/// Resets `out` counters in O(1) with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn ScopeDrawList.clear(mut out: ScopeDrawList) {
+    out.count = 0u64
+    out.graticule_count = 0u64
+    out.phosphor_cell_count = 0u64
+    out.trace_segment_count = 0u64
+    out.waterfall_cell_count = 0u64
+    out.peak_hold_count = 0u64
+    out.crosshair_count = 0u64
+    out.loupe_count = 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn push_scope_cmd(mut out: ScopeDrawList, cmd: ScopeDrawCmd) -> Result<u64, ScopeError> {
+    if out.count >= out.capacity {
+        return .Err(.DrawBufferFull)
+    }
+    let idx = out.count
+    out.cmds[idx] = cmd
+    out.count += 1u64
+    match cmd.kind {
+        .GraticuleMajor => { out.graticule_count += 1u64 },
+        .GraticuleMinor => { out.graticule_count += 1u64 },
+        .PhosphorCell => { out.phosphor_cell_count += 1u64 },
+        .TraceSegment => { out.trace_segment_count += 1u64 },
+        .WaterfallCell => { out.waterfall_cell_count += 1u64 },
+        .PeakHoldSegment => { out.peak_hold_count += 1u64 },
+        .CrosshairLine => { out.crosshair_count += 1u64 },
+        .CrosshairReticle => { out.crosshair_count += 1u64 },
+        .LoupeRing => { out.loupe_count += 1u64 },
+        .LoupeSegment => { out.loupe_count += 1u64 },
+    }
+    .Ok(idx)
+}
+
+/// Integrated precision oscilloscope combining beam-modulated trace, two-stage phosphor
+/// persistence field, scrolling spectral waterfall, magnetic crosshair, and optical loupe.
+pub struct PhosphorScope {
+    pub scope_bounds: ScopeRect,
+    pub waterfall_bounds: ScopeRect,
+    pub graticule_cols: u64,
+    pub graticule_rows: u64,
+    pub show_phosphor: bool,
+    pub show_waterfall: bool,
+    pub subdivisions: u64,
+    pub frame_count: u64,
+    pub elapsed_sec: f64,
+    pub trace: PhosphorTrace,
+    pub phosphor: PhosphorBuffer,
+    pub waterfall: WaterfallRing,
+    pub crosshair: MagneticCrosshair,
+    pub loupe: OpticalLoupe,
+}
+
+/// Allocates a validated `PhosphorScope` spanning `(width, height)` with `palette`.
+pub fn PhosphorScope.new(width: f64, height: f64, palette: PhosphorPalette) -> Result<PhosphorScope, ScopeError> {
+    if !std.f64.is_finite(width) || !std.f64.is_finite(height) {
+        return .Err(.NonFinite)
+    }
+    if width < MIN_VIEWPORT_W || height < MIN_VIEWPORT_H {
+        return .Err(.InvalidViewport)
+    }
+    let scope_h = height * 0.62f64
+    let wf_y = scope_h + 6.0f64
+    let wf_h = std.f64.max(16.0f64, height - wf_y)
+    .Ok(PhosphorScope {
+        scope_bounds: ScopeRect.new(0.0f64, 0.0f64, width, scope_h),
+        waterfall_bounds: ScopeRect.new(0.0f64, wf_y, width, wf_h),
+        graticule_cols: 10u64,
+        graticule_rows: 8u64,
+        show_phosphor: true,
+        show_waterfall: true,
+        subdivisions: DEFAULT_SUBDIVISIONS,
+        frame_count: 0u64,
+        elapsed_sec: 0.0f64,
+        trace: PhosphorTrace.new(),
+        phosphor: PhosphorBuffer.new(palette),
+        waterfall: WaterfallRing.new(palette),
+        crosshair: MagneticCrosshair.new(),
+        loupe: OpticalLoupe.new(),
+    })
+}
+
+/// Advances all scope physics by `dt` seconds with zero heap allocations:
+/// trigger edge-lock, beam-velocity energy, phosphor decay & splat, waterfall peak-hold,
+/// magnetic crosshair spring snap, and optical loupe sampling.
+@budget(max_heap_allocs: 0)
+pub fn PhosphorScope.step(mut scope: PhosphorScope, dt: f64) {
+    let step_dt = if std.f64.is_finite(dt) && dt > 0.0f64 { clamp_f64(dt, 0.0f64, 0.25f64) } else { 0.0f64 }
+    let _ = PhosphorTrace.update_trigger_and_beam(mut scope.trace)
+    PhosphorBuffer.decay(mut scope.phosphor, step_dt)
+    if scope.show_phosphor {
+        for ch in 0u64..MAX_CHANNELS {
+            if scope.trace.channel_enabled[ch] && scope.trace.aligned_count[ch] >= 2u64 {
+                let _ = PhosphorBuffer.splat_trace(mut scope.phosphor, scope.trace, ch, scope.subdivisions)
+            }
+        }
+    }
+    WaterfallRing.step_peak_hold(mut scope.waterfall, step_dt)
+    MagneticCrosshair.step(mut scope.crosshair, scope.trace, scope.scope_bounds, step_dt)
+    if scope.loupe.active && scope.trace.aligned_count[scope.crosshair.channel] >= 2u64 {
+        let cx = if scope.crosshair.active { scope.crosshair.readout.x_norm } else { scope.loupe.center_x_norm }
+        let cy = if scope.crosshair.active {
+            PhosphorTrace.value_to_norm_y(scope.trace, scope.crosshair.channel, scope.crosshair.readout.y_value)
+        } else {
+            scope.loupe.center_y_norm
+        }
+        let _ = OpticalLoupe.sample_window(mut scope.loupe, scope.trace, scope.crosshair.channel, cx, cy, 48u64)
+    }
+    scope.frame_count += 1u64
+    scope.elapsed_sec += step_dt
+}
+
+/// Emits crisp graticule, phosphor persistence cells, beam-modulated trace segments,
+/// waterfall cells, peak-hold envelope, magnetic crosshair, and optical loupe commands into `out`.
+@budget(max_heap_allocs: 0)
+pub fn emit_scope_commands_into(scope: PhosphorScope, mut out: ScopeDrawList) -> Result<u64, ScopeError> {
+    ScopeDrawList.clear(mut out)
+    let sb = scope.scope_bounds
+    if sb.w <= 0.0f64 || sb.h <= 0.0f64 {
+        return .Err(.InvalidViewport)
+    }
+
+    let is_paper = match scope.phosphor.palette {
+        .PaperInk => true,
+        _ => false,
+    }
+    let grat_major = if is_paper {
+        ScopeColor.packed_rgba(ScopeColor.rgba(0.18f64, 0.16f64, 0.14f64, 0.24f64))
+    } else {
+        ScopeColor.packed_rgba(ScopeColor.rgba(0.76f64, 0.86f64, 0.94f64, 0.18f64))
+    }
+    let grat_axis = if is_paper {
+        ScopeColor.packed_rgba(ScopeColor.rgba(0.12f64, 0.10f64, 0.08f64, 0.44f64))
+    } else {
+        ScopeColor.packed_rgba(ScopeColor.rgba(0.84f64, 0.92f64, 1.0f64, 0.34f64))
+    }
+    let grat_minor = if is_paper {
+        ScopeColor.packed_rgba(ScopeColor.rgba(0.20f64, 0.18f64, 0.16f64, 0.30f64))
+    } else {
+        ScopeColor.packed_rgba(ScopeColor.rgba(0.76f64, 0.86f64, 0.94f64, 0.26f64))
+    }
+
+    // 1. Graticule major divisions + Tektronix center-axis minor subdivisions.
+    let cols = if scope.graticule_cols > 0u64 { scope.graticule_cols } else { 10u64 }
+    let rows = if scope.graticule_rows > 0u64 { scope.graticule_rows } else { 8u64 }
+    for c in 0u64..(cols + 1u64) {
+        let x = sb.x + sb.w * (c.to_f64() / cols.to_f64())
+        let is_center = c * 2u64 == cols
+        let _ = push_scope_cmd(mut out, ScopeDrawCmd {
+            kind: .GraticuleMajor,
+            x0: x,
+            y0: sb.y,
+            x1: x,
+            y1: ScopeRect.bottom(sb),
+            width: if is_center { 1.25f64 } else { 1.0f64 },
+            intensity: if is_center { 0.34f64 } else { 0.18f64 },
+            rgba: if is_center { grat_axis } else { grat_major },
+            channel: 0u8,
+            flags: if is_center { 1u8 } else { 0u8 },
+        })?
+    }
+    for r in 0u64..(rows + 1u64) {
+        let y = sb.y + sb.h * (r.to_f64() / rows.to_f64())
+        let is_center = r * 2u64 == rows
+        let _ = push_scope_cmd(mut out, ScopeDrawCmd {
+            kind: .GraticuleMajor,
+            x0: sb.x,
+            y0: y,
+            x1: ScopeRect.right(sb),
+            y1: y,
+            width: if is_center { 1.25f64 } else { 1.0f64 },
+            intensity: if is_center { 0.34f64 } else { 0.18f64 },
+            rgba: if is_center { grat_axis } else { grat_major },
+            channel: 0u8,
+            flags: if is_center { 1u8 } else { 0u8 },
+        })?
+    }
+    let mid_y = ScopeRect.center_y(sb)
+    let tick_count = 20u64
+    for t in 1u64..tick_count {
+        let tx = sb.x + sb.w * (t.to_f64() / tick_count.to_f64())
+        let _ = push_scope_cmd(mut out, ScopeDrawCmd {
+            kind: .GraticuleMinor,
+            x0: tx,
+            y0: mid_y - 3.0f64,
+            x1: tx,
+            y1: mid_y + 3.0f64,
+            width: 1.0f64,
+            intensity: 0.26f64,
+            rgba: grat_minor,
+            channel: 0u8,
+            flags: 0u8,
+        })?
+    }
+
+    // 2. Phosphor persistence cells (strided 3x2 coarse blocks above threshold, <= 512 cells).
+    if scope.show_phosphor {
+        let sx = 3u64
+        let sy = 2u64
+        let cell_w = sb.w / (PHOSPHOR_WIDTH / sx).to_f64()
+        let cell_h = sb.h / (PHOSPHOR_HEIGHT / sy).to_f64()
+        let gy = 0u64
+        while gy < PHOSPHOR_HEIGHT {
+            let gx = 0u64
+            while gx < PHOSPHOR_WIDTH {
+                let peak_lum = 0.0f64
+                let best_x = gx
+                let best_y = gy
+                for dy in 0u64..sy {
+                    for dx in 0u64..sx {
+                        let lum = PhosphorBuffer.cell_luminance(scope.phosphor, gx + dx, gy + dy)
+                        if lum > peak_lum {
+                            peak_lum = lum
+                            best_x = gx + dx
+                            best_y = gy + dy
+                        }
+                    }
+                }
+                if peak_lum > 0.035f64 {
+                    let col = PhosphorBuffer.cell_color(scope.phosphor, best_x, best_y)
+                    let px = sb.x + (gx / sx).to_f64() * cell_w
+                    let py = sb.y + (gy / sy).to_f64() * cell_h
+                    let _ = push_scope_cmd(mut out, ScopeDrawCmd {
+                        kind: .PhosphorCell,
+                        x0: px,
+                        y0: py,
+                        x1: cell_w,
+                        y1: cell_h,
+                        width: 0.0f64,
+                        intensity: peak_lum,
+                        rgba: ScopeColor.packed_rgba(ScopeColor.with_opacity(col, peak_lum)),
+                        channel: 0u8,
+                        flags: 0u8,
+                    })?
+                }
+                gx += sx
+            }
+            gy += sy
+        }
+    }
+
+    // 3. Beam-velocity-modulated waveform trace segments (up to 96 segments per active channel).
+    for ch in 0u64..MAX_CHANNELS {
+        if !scope.trace.channel_enabled[ch] {
+            continue
+        }
+        let n = scope.trace.aligned_count[ch]
+        if n < 2u64 {
+            continue
+        }
+        let base = ch * MAX_SAMPLES
+        let segs = if n - 1u64 > 96u64 { 96u64 } else { n - 1u64 }
+        let inv_segs = 1.0f64 / segs.to_f64()
+        let prev_x = sb.x
+        let prev_y = sb.y + PhosphorTrace.value_to_norm_y(scope.trace, ch, scope.trace.aligned_samples[base]) * sb.h
+        for s in 1u64..(segs + 1u64) {
+            let u = s.to_f64() * inv_segs
+            let yv = PhosphorTrace.sample_catmull_rom(scope.trace, ch, u)
+            let nx = sb.x + u * sb.w
+            let ny = sb.y + PhosphorTrace.value_to_norm_y(scope.trace, ch, yv) * sb.h
+            let src_idx = std.f64.floor(u * (n - 1u64).to_f64()).to_u64()
+            let energy = scope.trace.segment_energy[base + src_idx]
+            let intensity = clamp01(1.0f64 - std.f64.exp(0.0f64 - energy * 0.85f64))
+            let col = sample_phosphor_palette(scope.phosphor.palette, intensity, intensity)
+            let _ = push_scope_cmd(mut out, ScopeDrawCmd {
+                kind: .TraceSegment,
+                x0: prev_x,
+                y0: prev_y,
+                x1: nx,
+                y1: ny,
+                width: 1.1f64 + intensity * 1.4f64,
+                intensity: intensity,
+                rgba: ScopeColor.packed_rgba(col),
+                channel: ch.to_u8(),
+                flags: if scope.trace.triggered { 1u8 } else { 0u8 },
+            })?
+            prev_x = nx
+            prev_y = ny
+        }
+    }
+
+    // 4. Scrolling spectral waterfall (16x16 summary grid) + 63-segment peak-hold envelope.
+    let wb = scope.waterfall_bounds
+    if scope.show_waterfall && wb.w > 0.0f64 && wb.h > 0.0f64 && scope.waterfall.pushed_count > 0u64 {
+        let row_stride = 4u64
+        let bin_stride = 4u64
+        let cw = wb.w / (WATERFALL_BINS / bin_stride).to_f64()
+        let ch_px = wb.h / (WATERFALL_ROWS / row_stride).to_f64()
+        let age = 0u64
+        while age < WATERFALL_ROWS {
+            let bin = 0u64
+            while bin < WATERFALL_BINS {
+                let db = WaterfallRing.row_bin_db(scope.waterfall, age, bin)
+                let norm = WaterfallRing.normalize_db(scope.waterfall, db)
+                if norm > 0.02f64 {
+                    let col = WaterfallRing.cell_color(scope.waterfall, age, bin)
+                    let px = wb.x + (bin / bin_stride).to_f64() * cw
+                    let py = wb.y + (age / row_stride).to_f64() * ch_px
+                    let _ = push_scope_cmd(mut out, ScopeDrawCmd {
+                        kind: .WaterfallCell,
+                        x0: px,
+                        y0: py,
+                        x1: cw,
+                        y1: ch_px,
+                        width: 0.0f64,
+                        intensity: norm,
+                        rgba: ScopeColor.packed_rgba(col),
+                        channel: 0u8,
+                        flags: 0u8,
+                    })?
+                }
+                bin += bin_stride
+            }
+            age += row_stride
+        }
+
+        let peak_col = ScopeColor.packed_rgba(sample_phosphor_palette(scope.waterfall.palette, 0.96f64, 1.0f64))
+        let inv_bins = 1.0f64 / (WATERFALL_BINS - 1u64).to_f64()
+        let p0_x = wb.x
+        let p0_y = ScopeRect.bottom(wb) - WaterfallRing.normalize_db(scope.waterfall, scope.waterfall.peak_hold_bins[0u64]) * wb.h
+        for b in 1u64..WATERFALL_BINS {
+            let p1_x = wb.x + (b.to_f64() * inv_bins) * wb.w
+            let norm = WaterfallRing.normalize_db(scope.waterfall, scope.waterfall.peak_hold_bins[b])
+            let p1_y = ScopeRect.bottom(wb) - norm * wb.h
+            let _ = push_scope_cmd(mut out, ScopeDrawCmd {
+                kind: .PeakHoldSegment,
+                x0: p0_x,
+                y0: p0_y,
+                x1: p1_x,
+                y1: p1_y,
+                width: 1.25f64,
+                intensity: norm,
+                rgba: peak_col,
+                channel: 0u8,
+                flags: 0u8,
+            })?
+            p0_x = p1_x
+            p0_y = p1_y
+        }
+    }
+
+    // 5. Magnetic crosshair lines and snap reticle.
+    if scope.crosshair.active {
+        let rx = scope.crosshair.readout.screen_x
+        let ry = scope.crosshair.readout.screen_y
+        let line_rgba = ScopeColor.packed_rgba(ScopeColor.rgba(0.95f64, 0.98f64, 1.0f64, 0.55f64))
+        let ret_rgba = ScopeColor.packed_rgba(sample_phosphor_palette(scope.phosphor.palette, 0.95f64, 1.0f64))
+        let _ = push_scope_cmd(mut out, ScopeDrawCmd {
+            kind: .CrosshairLine,
+            x0: rx,
+            y0: sb.y,
+            x1: rx,
+            y1: ScopeRect.bottom(sb),
+            width: 1.0f64,
+            intensity: 0.6f64 + 0.4f64 * scope.crosshair.snap_strength,
+            rgba: line_rgba,
+            channel: scope.crosshair.channel.to_u8(),
+            flags: 0u8,
+        })?
+        let _ = push_scope_cmd(mut out, ScopeDrawCmd {
+            kind: .CrosshairLine,
+            x0: sb.x,
+            y0: ry,
+            x1: ScopeRect.right(sb),
+            y1: ry,
+            width: 1.0f64,
+            intensity: 0.6f64 + 0.4f64 * scope.crosshair.snap_strength,
+            rgba: line_rgba,
+            channel: scope.crosshair.channel.to_u8(),
+            flags: 1u8,
+        })?
+        let _ = push_scope_cmd(mut out, ScopeDrawCmd {
+            kind: .CrosshairReticle,
+            x0: rx,
+            y0: ry,
+            x1: 5.0f64 + 3.0f64 * scope.crosshair.snap_strength,
+            y1: scope.crosshair.snap_strength,
+            width: 1.5f64,
+            intensity: 1.0f64,
+            rgba: ret_rgba,
+            channel: scope.crosshair.channel.to_u8(),
+            flags: match scope.crosshair.readout.snap_kind {
+                .LocalPeak => 1u8,
+                .LocalTrough => 2u8,
+                .ZeroCrossing => 3u8,
+                .CursorSample => 4u8,
+                .None => 0u8,
+            },
+        })?
+    }
+
+    // 6. Optical magnification loupe ring and circularly clipped magnified waveform.
+    if scope.loupe.active && scope.loupe.sample_count >= 2u64 {
+        let lcx = sb.x + scope.loupe.center_x_norm * sb.w
+        let lcy = sb.y + scope.loupe.center_y_norm * sb.h
+        let lrad = scope.loupe.radius_px
+        let ring_rgba = ScopeColor.packed_rgba(ScopeColor.rgba(0.92f64, 0.96f64, 1.0f64, 0.85f64))
+        let _ = push_scope_cmd(mut out, ScopeDrawCmd {
+            kind: .LoupeRing,
+            x0: lcx,
+            y0: lcy,
+            x1: lrad,
+            y1: scope.loupe.zoom,
+            width: 1.5f64,
+            intensity: 1.0f64,
+            rgba: ring_rgba,
+            channel: scope.crosshair.channel.to_u8(),
+            flags: 0u8,
+        })?
+        let sn = scope.loupe.sample_count
+        for i in 1u64..sn {
+            if scope.loupe.in_circle[i - 1u64] && scope.loupe.in_circle[i] {
+                let ax = lcx + scope.loupe.sample_x[i - 1u64] * lrad
+                let ay = lcy + scope.loupe.sample_y[i - 1u64] * lrad
+                let bx = lcx + scope.loupe.sample_x[i] * lrad
+                let by = lcy + scope.loupe.sample_y[i] * lrad
+                let e = scope.loupe.sample_energy[i]
+                let inten = clamp01(1.0f64 - std.f64.exp(0.0f64 - e * 0.85f64))
+                let col = sample_phosphor_palette(scope.phosphor.palette, inten, inten)
+                let _ = push_scope_cmd(mut out, ScopeDrawCmd {
+                    kind: .LoupeSegment,
+                    x0: ax,
+                    y0: ay,
+                    x1: bx,
+                    y1: by,
+                    width: 1.4f64 + inten,
+                    intensity: inten,
+                    rgba: ScopeColor.packed_rgba(col),
+                    channel: scope.crosshair.channel.to_u8(),
+                    flags: 0u8,
+                })?
+            }
+        }
+    }
+
+    .Ok(out.count)
+}
+
+// ===========================================================================
+// 8. Deterministic State Hash & Constant Memory Footprint
+// ===========================================================================
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u64(h: u64, x: u64) -> u64 {
+    let acc = h
+    acc ^= x & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 8u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 16u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 24u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 32u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 40u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 48u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 56u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn canonical_f64_bits(v: f64) -> u64 {
+    if !std.f64.is_finite(v) {
+        0x7FF8000000000000u64
+    } else if v == 0.0f64 {
+        0u64
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash over the complete `PhosphorScope` state.
+@budget(max_heap_allocs: 0)
+pub fn scope_state_hash(scope: PhosphorScope) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, scope.frame_count)
+    h = fnv_mix_u64(h, canonical_f64_bits(scope.elapsed_sec))
+    h = fnv_mix_u64(h, canonical_f64_bits(scope.scope_bounds.w))
+    h = fnv_mix_u64(h, canonical_f64_bits(scope.scope_bounds.h))
+
+    h = fnv_mix_u64(h, if scope.trace.triggered { 1u64 } else { 0u64 })
+    h = fnv_mix_u64(h, scope.trace.trigger_index)
+    h = fnv_mix_u64(h, canonical_f64_bits(scope.trace.trigger_frac))
+    for ch in 0u64..MAX_CHANNELS {
+        let cnt = scope.trace.aligned_count[ch]
+        h = fnv_mix_u64(h, cnt)
+        let base = ch * MAX_SAMPLES
+        for i in 0u64..cnt {
+            h = fnv_mix_u64(h, canonical_f64_bits(scope.trace.aligned_samples[base + i]))
+            h = fnv_mix_u64(h, canonical_f64_bits(scope.trace.segment_energy[base + i]))
+        }
+    }
+
+    // Stride-sample phosphor persistence grid deterministically.
+    let pi = 0u64
+    while pi < PHOSPHOR_CELLS {
+        h = fnv_mix_u64(h, canonical_f64_bits(scope.phosphor.fast_energy[pi]))
+        h = fnv_mix_u64(h, canonical_f64_bits(scope.phosphor.slow_energy[pi]))
+        pi += 8u64
+    }
+
+    h = fnv_mix_u64(h, scope.waterfall.head_row)
+    h = fnv_mix_u64(h, scope.waterfall.pushed_count)
+    for b in 0u64..WATERFALL_BINS {
+        h = fnv_mix_u64(h, canonical_f64_bits(scope.waterfall.peak_hold_bins[b]))
+        h = fnv_mix_u64(h, canonical_f64_bits(WaterfallRing.row_bin_db(scope.waterfall, 0u64, b)))
+    }
+
+    h = fnv_mix_u64(h, if scope.crosshair.active { 1u64 } else { 0u64 })
+    h = fnv_mix_u64(h, canonical_f64_bits(scope.crosshair.readout.x_norm))
+    h = fnv_mix_u64(h, canonical_f64_bits(scope.crosshair.readout.y_value))
+    h = fnv_mix_u64(h, canonical_f64_bits(scope.crosshair.readout.slope))
+    h = fnv_mix_u64(h, canonical_f64_bits(scope.crosshair.readout.db))
+
+    h = fnv_mix_u64(h, if scope.loupe.active { 1u64 } else { 0u64 })
+    h = fnv_mix_u64(h, canonical_f64_bits(scope.loupe.zoom))
+    h = fnv_mix_u64(h, scope.loupe.sample_count)
+    for i in 0u64..scope.loupe.sample_count {
+        h = fnv_mix_u64(h, canonical_f64_bits(scope.loupe.sample_y[i]))
+    }
+    h
+}
+
+/// Computes the exact constant preallocated memory footprint in bytes of `scope` and `draws`.
+@budget(max_heap_allocs: 0)
+pub fn scope_footprint_bytes(scope: PhosphorScope, draws: ScopeDrawList) -> u64 {
+    // PhosphorTrace: header (128B) + per-ch meta (MAX_CHANNELS * 45B) + 4 * (MAX_CHANNELS * MAX_SAMPLES * 8B)
+    let trace_bytes = 128u64 + MAX_CHANNELS * 45u64 + 4u64 * MAX_CHANNELS * MAX_SAMPLES * 8u64
+    // PhosphorBuffer: header (64B) + 2 * PHOSPHOR_CELLS * 8B
+    let phosphor_bytes = 64u64 + 2u64 * PHOSPHOR_CELLS * 8u64
+    // WaterfallRing: header (80B) + WATERFALL_CELLS * 8B + 3 * WATERFALL_BINS * 8B
+    let waterfall_bytes = 80u64 + WATERFALL_CELLS * 8u64 + 3u64 * WATERFALL_BINS * 8u64
+    // MagneticCrosshair (240B) + OpticalLoupe (112B + LOUPE_MAX_SAMPLES * 25B)
+    let crosshair_bytes = 240u64
+    let loupe_bytes = 112u64 + LOUPE_MAX_SAMPLES * 25u64
+    // ScopeDrawList: header (72B) + capacity * ScopeDrawCmd (64B)
+    let draw_bytes = 72u64 + draws.capacity * 64u64
+    let scope_header = if scope.scope_bounds.w > 0.0f64 { 112u64 } else { 112u64 }
+    scope_header + trace_bytes + phosphor_bytes + waterfall_bytes + crosshair_bytes + loupe_bytes + draw_bytes
+}
