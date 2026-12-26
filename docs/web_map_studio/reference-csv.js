@@ -1,3 +1,4 @@
+import {fields,line} from "./csv-fields.js";
 import {frames,modelNames,fromGrid,isNadGrid,solve} from "./reference.js";
 
 const header=["name","epsg","epoch","longitude_deg","latitude_deg","height_m","height_type","model"];
@@ -7,11 +8,6 @@ function sourceHeader(points){
   if(points.some(p=>!!p.grid!==projected))throw new Error("Export geographic and projected lists separately.");
   return projected?gridHeader:header;
 }
-const csvCell=value=>{
-  const s=value==null?"":String(value);
-  return /[",\r\n]/.test(s)?'"'+s.replaceAll('"','""')+'"':s;
-};
-const line=row=>row.map(csvCell).join(",")+"\r\n";
 // Keep the supplied metre coordinates and grid code when round-tripping
 // a projected list. Transforming those values through degrees loses precision.
 const values=p=>[p.name,p.grid?.epsg??p.frame,p.epoch,p.grid?.east??p.lon,p.grid?.north??p.lat,
@@ -19,36 +15,6 @@ const values=p=>[p.name,p.grid?.epsg??p.frame,p.epoch,p.grid?.east??p.lon,p.grid
 
 export function template(points){
   return line(sourceHeader(points))+points.map(p=>line(values(p))).join("");
-}
-
-// Fields may be quoted. A name occupies one line and must also be safe to
-// open in a spreadsheet when exported with the transformed observations.
-function fields(line){
-  const row=[];
-  let i=0;
-  while(i<=line.length){
-    if(row.length>=128)throw new Error("Too many columns.");
-    let value="";
-    if(line[i]==='"'){
-      i++;
-      for(;;){
-        const end=line.indexOf('"',i);
-        if(end===-1)throw new Error("Unclosed quote.");
-        value+=line.slice(i,end);
-        i=end+1;
-        if(line[i]!=='"')break;
-        value+='"';i++;
-      }
-      if(i<line.length && line[i]!==",")throw new Error("Unexpected character after a quote.");
-    }else{
-      const end=line.indexOf(",",i);
-      value=line.slice(i,end===-1?line.length:end);
-      if(value.includes('"'))throw new Error("Quote the entire field.");
-      i+=value.length;
-    }
-    row.push(value.trim());i++;
-  }
-  return row;
 }
 
 export function readControlCSV(text,wasm,models,target){

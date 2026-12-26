@@ -964,6 +964,58 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
     return "Code preview   /   Blood snippet";
   }
 
+  function signalsSample(stage,{tok}) {
+    stage.innerHTML=`
+      <div class="instrument">
+        <div class="signal-head">
+          <div><div class="channel">USGS 14242580 &nbsp; / &nbsp; DISCHARGE</div><h2>Toutle River</h2></div>
+          <a class="ghost-btn" data-live href="../web_signals_studio/?mode=1" target="_blank" rel="noopener">Open channels ↗</a>
+        </div>
+        <div class="signal-plot"><canvas role="img" aria-label="USGS discharge from 3 to 10 December 2023"></canvas></div>
+        <div class="measurements"><span>DEC 2023</span><span class="meter">Preparing…</span></div>
+        <div class="parameter-bank">
+          <label class="parameter" style="grid-column:span 3">Time at Tower Road
+            <span class="reading"><output for="signal-time"></output> UTC</span>
+            <input type="range" id="signal-time" aria-label="Time at Tower Road" min="0" max="672" step="1" value="281">
+          </label>
+          <div class="transport"><button class="ghost-btn" data-high>Peak</button><button class="ghost-btn" data-ray>Scan time</button></div>
+        </div>
+      </div>`;
+    const canvas=stage.querySelector("canvas"), ctx=canvas.getContext("2d");
+    const meter=stage.querySelector(".meter"), link=stage.querySelector("[data-live]");
+    const slider=stage.querySelector("input"), output=stage.querySelector("output");
+    let disposed=false, draw;
+    function paint(){
+      const w=canvas.clientWidth,h=canvas.clientHeight,i=slider.valueAsNumber;
+      if (!draw || !w || !h) return;
+      const dpr=Math.min(devicePixelRatio||1,3), scale=dpr*Math.min(w/404,h/180);
+      canvas.width=Math.round(w*dpr);
+      canvas.height=Math.round(h*dpr);
+      ctx.setTransform(scale,0,0,scale,canvas.width/2-200*scale,canvas.height/2-87*scale);
+      const {reading,value,stamp}=draw(ctx,tok,i);
+      slider.style.setProperty("--portion",100*i/slider.max+"%");
+      slider.setAttribute("aria-valuetext",reading);
+      canvas.setAttribute("aria-label",reading+", discharge "+value);
+      output.value=reading.slice(0,-4).replace("  /  ","  ");
+      meter.textContent=value;
+      link.href="../web_signals_studio/?mode=1&time="+stamp;
+    }
+    const observer=new ResizeObserver(paint);
+    observer.observe(canvas);
+    slider.oninput=paint;
+    cleanup=()=>{disposed=true;observer.disconnect()};
+    Promise.all([import("../previews.js"),import("../web_signals_studio/data/discharge.js")])
+      .then(([mod,{flow,firstUTC,stepMs}])=>{
+        if (disposed) return;
+        draw=mod.signalsDrawing;
+        slider.max=flow.length-1;
+        stage.querySelector("[data-high]").onclick=()=>{slider.value=flow.indexOf(Math.max(...flow));paint()};
+        stage.querySelector("[data-ray]").onclick=()=>{slider.value=Math.round((Date.UTC(2023,11,5,22,13)-firstUTC)/stepMs);paint()};
+        paint();
+      }).catch(()=>{meter.textContent="Observations unavailable"});
+    return "Recorded flow   /   15-minute observations";
+  }
+
   function historySample(stage, {tok}) {
     const parameters = [["Earlier", 1, 26, 1, "/ 27"], ["Later", 2, 27, 27, "/ 27"], ["Probe", 0, 960, 360, "m"]];
     stage.innerHTML = `
@@ -1104,6 +1156,7 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
 
   function renderer(story) {
     switch (story.name) {
+      case "bm_map_signals": return signalsSample;
       case "bm_map_time": return historySample;
       case "bm_strata": return strataSample;
       case "bm_font": case "bm_text_gpu": case "bm_text_shaper": return typography;

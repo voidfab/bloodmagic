@@ -1552,10 +1552,31 @@ let days = bm_map_time.elapsed(before, after)`
     guarantees: "caps: [] · 0 WASM imports · 19 exports · 28.3 KB · 1.18 ms Metal",
     code: `// web_codec_lab — zero-import LZ77-DP + rANS/tANS + BWT/MTF + CDF 5/3 & 9/7 Wavelet
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "signals_studio",
+    cmdId: 79,
+    name: "Field Signals",
+    primitive: "bm_map_signals",
+    wasmSize: "10.9 KB",
+    wasmBytes: "11,112 B",
+    summary: "Weather radar · Sensor traces",
+    metrics: [["Scans", "02"], ["Gates", "6.56M"]],
+    wgslLines: "NEXRAD · USGS · Local logs",
+    href: "./web_signals_studio/",
+    tagline: "Slice storms over Washington and Colorado, then compare the radar scans with river gauges. Read recent USGS observations or open a local recording.",
+    guarantees: "0 WASM imports · 4K plates · CSV · JSON",
+    code: `let window = bm_map_signals.TimeWindow {
+    first_ms: 0, last_ms: 3000, gap_ms: 1500
+}
+let t: [u64; 3] = [0, 1000, 3000]
+let v: [f64; 3] = [4.0, 9.0, 5.0]
+let bins: [u32; 10] = [0u32; 10]
+let stats = window.envelope(t, v, mut bins)`
   }
 ];
 // Keep a selection of interactive instruments near the front.
-const priority = ["nodegraph_studio", "strata_studio", "history_studio", "optics_glass", "timeline_studio"];
+const priority = ["nodegraph_studio", "strata_studio", "signals_studio", "history_studio", "optics_glass", "timeline_studio"];
 const rank = sc => priority.includes(sc.id) ? priority.indexOf(sc.id) : priority.length;
 SHOWCASES.sort((a, b) => rank(a) - rank(b));
 

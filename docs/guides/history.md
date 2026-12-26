@@ -4,6 +4,8 @@
 
 Survey History holds a viewpoint and a probe fixed while you move through observations. **A** is earlier and **B** is later. Start with the [USGS dome section in Storybook](../storybook/?story=bm_map_time). Its 97 points sample one west–east row at 10 m intervals. The thin lines between the two selected profiles show intervening surveys. Move **Probe**, then choose **Open section** to visit those dates and that position on the full 2 m grid.
 
+For instrument readings at a fixed station, open [Field Signals](./signals.md). It keeps the sample clock, units and missing values for each channel and can align observations with individual radar rays.
+
 ## Compare two dates
 
 1. Pick A and B in the date menus. Drag along the timeline to change B. Shift-drag to change A. Each tick is one observation. Spacing on the timeline shows sequence, so a large gap in calendar time still occupies one step.

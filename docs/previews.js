@@ -1,3 +1,4 @@
+import {firstUTC,stepMs,flow} from "./web_signals_studio/data/discharge.js";
 import {section} from "./web_history_studio/data/section.js";
 
 // The playground uses a small schematic. Storybook supplies Blackpine
@@ -49,6 +50,40 @@ export function reliefDrawing(ctx, colors, camera, z, section) {
   for (let j=0; j<=40; j++) line(Math.round(step*j),false);
   line(cut,true);
   ctx.restore();
+}
+
+// The same 673 measured values as the discharge strip in Field Signals.
+export function signalsDrawing(ctx,colors,index) {
+  const {text,muted,border,accent}=colors, ice=colors.accent2||"#66bdf2";
+  const x=i=>9+382*i/(flow.length-1), y=v=>146-.0054*v;
+  const stamp=firstUTC+index*stepMs;
+  const iso=new Date(stamp).toISOString(), value=flow[index].toLocaleString("en-US")+" ft³/s";
+  const reading=iso.slice(8,10)+" DEC  /  "+iso.slice(11,16)+" UTC";
+  function line(l,v,r,w,ink,weight=1) {
+    ctx.strokeStyle=ink; ctx.lineWidth=weight;
+    ctx.beginPath();ctx.moveTo(l,v);ctx.lineTo(r,w);ctx.stroke();
+  }
+  ctx.save();
+  ctx.textAlign="left";ctx.textBaseline="alphabetic";ctx.font='10px "JetBrains Mono"';
+  for (let d=0;d<8;d++) {
+    const u=x(d*96);
+    line(u,27,u,149,border);
+    ctx.fillStyle=muted;ctx.fillText(String(d+3).padStart(2,"0"),u-6,166);
+    for (let i=0;d<7 && i<96;i+=4) line(x(d*96+i),146,x(d*96+i),i%24?148:151,muted,.65);
+  }
+  for(let h=0;h<=20000;h+=5000)line(x(0),y(h),x(flow.length-1),y(h),border,.8);
+  ctx.beginPath();
+  flow.forEach((v,i)=>i ? ctx.lineTo(x(i),y(v)) : ctx.moveTo(x(i),y(v)));
+  ctx.strokeStyle=ice;ctx.lineWidth=1.7;ctx.stroke();
+  ctx.lineTo(x(flow.length-1),146);ctx.lineTo(x(0),146);ctx.closePath();
+  ctx.fillStyle=ice;ctx.globalAlpha=.15;ctx.fill();ctx.globalAlpha=1;
+  const u=x(index), v=y(flow[index]);
+  line(u,26,u,152,accent,1.3);
+  ctx.fillStyle=accent;ctx.fillRect(u-4,v-4,8,8);ctx.fillText(reading,9,17);
+  ctx.fillStyle=text;ctx.fillRect(u-2,v-2,4,4);
+  ctx.font='600 19px "IBM Plex Sans Condensed"';ctx.textAlign="right";ctx.fillText(value,391,18);
+  ctx.restore();
+  return {reading,value,stamp};
 }
 
 // A measured cross-section from USGS OFR 2008-1169. Leave gaps in each
@@ -375,6 +410,8 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
   } else if (id === "map_studio" || id === "fluid_sdf") {
     grid();
     contour(id === "map_studio" ? ok : accent2, id === "fluid_sdf");
+  } else if (id === "signals_studio") {
+    signalsDrawing(ctx,c,Math.round(316+146*Math.sin(.47*t)));
   } else if (id === "history_studio") {
     historyDrawing(ctx,c,0,section.length-1,Math.round(43+29*Math.sin(.46*t)));
   } else if (id === "strata_studio") {
