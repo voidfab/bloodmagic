@@ -1,0 +1,2138 @@
+// SPDX-License-Identifier: MIT
+namespace bm_mincost_flow
+
+/// Maximum supported nodes in a `FlowNet`.
+pub const MAX_NODES: u64 = 64u64
+/// Maximum supported user directed edges in a `FlowNet`.
+pub const MAX_EDGES: u64 = 256u64
+/// Maximum residual half-edges in a `FlowNet` (`2 * MAX_EDGES`).
+pub const MAX_RES_EDGES: u64 = 512u64
+/// Maximum square dimension supported by the Hungarian assignment solver.
+pub const MAX_ASSIGN: u64 = 32u64
+/// Maximum number of per-augmentation telemetry entries retained in `FlowWorkspace`.
+pub const MAX_TRACE_STEPS: u64 = 256u64
+/// Sentinel distance and unbounded flow limit (`10^15`), safe against `i64` addition overflow.
+pub const INF_COST: i64 = 1000000000000000i64
+/// Maximum allowed absolute edge cost (`10^12`).
+pub const MAX_EDGE_COST: i64 = 1000000000000i64
+/// Maximum allowed edge capacity or supply magnitude (`10^12`).
+pub const MAX_EDGE_CAP: i64 = 1000000000000i64
+/// Sentinel node index indicating absence.
+pub const INVALID_NODE: u32 = 0xFFFFFFFFu32
+/// Sentinel edge index indicating absence.
+pub const INVALID_EDGE: u32 = 0xFFFFFFFFu32
+
+priv const AUX_MAX_NODES: u64 = 66u64
+priv const AUX_MAX_RES_EDGES: u64 = 640u64
+priv const ASSIGN_STRIDE: u64 = 33u64
+priv const ASSIGN_MAT_CAP: u64 = 1024u64
+priv const MAX_CYCLE_ITERS: u64 = 4096u64
+priv const MAX_SSP_ITERS: u64 = 4096u64
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+
+/// Validation, capacity, feasibility, and convergence errors returned by `bm_mincost_flow`.
+@derive(Copy, Eq, Show)
+pub enum FlowError {
+    InvalidNodeCount,
+    NodeOutOfBounds,
+    EdgeCapacityExceeded,
+    NegativeCapacity,
+    CostOutOfRange,
+    CapacityOutOfRange,
+    SameSourceSink,
+    UnbalancedSupply,
+    InfeasibleDemand,
+    NegativeCostCycle,
+    InvalidAssignDim,
+    AssignCostOutOfRange,
+    InvalidEdgeIndex,
+    IterationLimitExceeded,
+}
+
+/// Returns a canonical lowercase label for `err`.
+@budget(max_heap_allocs: 0)
+pub fn FlowError.label(err: FlowError) -> str {
+    match err {
+        .InvalidNodeCount => "invalid_node_count",
+        .NodeOutOfBounds => "node_out_of_bounds",
+        .EdgeCapacityExceeded => "edge_capacity_exceeded",
+        .NegativeCapacity => "negative_capacity",
+        .CostOutOfRange => "cost_out_of_range",
+        .CapacityOutOfRange => "capacity_out_of_range",
+        .SameSourceSink => "same_source_sink",
+        .UnbalancedSupply => "unbalanced_supply",
+        .InfeasibleDemand => "infeasible_demand",
+        .NegativeCostCycle => "negative_cost_cycle",
+        .InvalidAssignDim => "invalid_assign_dim",
+        .AssignCostOutOfRange => "assign_cost_out_of_range",
+        .InvalidEdgeIndex => "invalid_edge_index",
+        .IterationLimitExceeded => "iteration_limit_exceeded",
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn abs_i64(x: i64) -> i64 {
+    if x < 0i64 { 0i64 - x } else { x }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u64(h: u64, x: u64) -> u64 {
+    let acc = h
+    acc ^= x & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 8u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 16u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 24u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 32u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 40u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 48u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 56u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_i64(h: u64, x: i64) -> u64 {
+    if x >= 0i64 {
+        let h1 = fnv_mix_u64(h, 0u64)
+        fnv_mix_u64(h1, x.to_u64())
+    } else {
+        let h1 = fnv_mix_u64(h, 1u64)
+        let mag = (0i64 - (x + 1i64)).to_u64() + 1u64
+        fnv_mix_u64(h1, mag)
+    }
+}
+
+// ===========================================================================
+// 1. Fixed-Capacity Residual Directed Flow Network (`FlowNet`)
+// ===========================================================================
+
+/// Fixed-capacity residual directed flow network with exact `i64` capacities,
+/// costs, flows, node supplies/demands, and explicit reverse-edge indexing.
+pub struct FlowNet {
+    pub num_nodes: u64,
+    pub num_edges: u64,
+    pub num_res_edges: u64,
+    pub head: Vec<u32>,
+    pub supply: Vec<i64>,
+    pub edge_from: Vec<u32>,
+    pub edge_to: Vec<u32>,
+    pub edge_next: Vec<u32>,
+    pub edge_rev: Vec<u32>,
+    pub edge_cap: Vec<i64>,
+    pub edge_res_cap: Vec<i64>,
+    pub edge_flow: Vec<i64>,
+    pub edge_cost: Vec<i64>,
+    pub edge_is_rev: Vec<u8>,
+}
+
+/// Allocates a fixed-capacity `FlowNet` (preallocated for `MAX_NODES` and `MAX_EDGES`)
+/// initialized with `num_nodes` active vertices.
+pub fn FlowNet.create(num_nodes: u64) -> Result<FlowNet, FlowError> {
+    if num_nodes == 0u64 || num_nodes > MAX_NODES {
+        return .Err(.InvalidNodeCount)
+    }
+    .Ok(FlowNet {
+        num_nodes: num_nodes,
+        num_edges: 0u64,
+        num_res_edges: 0u64,
+        head: Vec.filled(MAX_NODES, INVALID_EDGE),
+        supply: Vec.filled(MAX_NODES, 0i64),
+        edge_from: Vec.filled(MAX_RES_EDGES, 0u32),
+        edge_to: Vec.filled(MAX_RES_EDGES, 0u32),
+        edge_next: Vec.filled(MAX_RES_EDGES, INVALID_EDGE),
+        edge_rev: Vec.filled(MAX_RES_EDGES, INVALID_EDGE),
+        edge_cap: Vec.filled(MAX_RES_EDGES, 0i64),
+        edge_res_cap: Vec.filled(MAX_RES_EDGES, 0i64),
+        edge_flow: Vec.filled(MAX_RES_EDGES, 0i64),
+        edge_cost: Vec.filled(MAX_RES_EDGES, 0i64),
+        edge_is_rev: Vec.filled(MAX_RES_EDGES, 0u8),
+    })
+}
+
+/// Resets `net` in-place to `num_nodes` vertices, zero edges, and zero supplies with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn FlowNet.reset(mut net: FlowNet, num_nodes: u64) -> Result<(), FlowError> {
+    if num_nodes == 0u64 || num_nodes > MAX_NODES {
+        return .Err(.InvalidNodeCount)
+    }
+    for i in 0u64..MAX_NODES {
+        net.head[i] = INVALID_EDGE
+        net.supply[i] = 0i64
+    }
+    net.num_nodes = num_nodes
+    net.num_edges = 0u64
+    net.num_res_edges = 0u64
+    .Ok(())
+}
+
+/// Resets all edge flows to `0` and restores forward residual capacities to original capacities.
+@budget(max_heap_allocs: 0)
+pub fn FlowNet.clear_flows(mut net: FlowNet) {
+    for k in 0u64..net.num_edges {
+        let fwd = 2u64 * k
+        let rev = fwd + 1u64
+        net.edge_flow[fwd] = 0i64
+        net.edge_flow[rev] = 0i64
+        net.edge_res_cap[fwd] = net.edge_cap[fwd]
+        net.edge_res_cap[rev] = 0i64
+    }
+}
+
+/// Appends a directed edge `(from -> to)` with integer capacity `cap` and unit cost `cost`,
+/// automatically creating its paired residual reverse edge and returning the user edge index `0..num_edges-1`.
+@budget(max_heap_allocs: 0)
+pub fn FlowNet.add_edge(
+    mut net: FlowNet,
+    from: u32,
+    to: u32,
+    cap: i64,
+    cost: i64,
+) -> Result<u32, FlowError> {
+    let u = from.to_u64()
+    let v = to.to_u64()
+    if u >= net.num_nodes || v >= net.num_nodes {
+        return .Err(.NodeOutOfBounds)
+    }
+    if cap < 0i64 {
+        return .Err(.NegativeCapacity)
+    }
+    if cap > MAX_EDGE_CAP {
+        return .Err(.CapacityOutOfRange)
+    }
+    if abs_i64(cost) > MAX_EDGE_COST {
+        return .Err(.CostOutOfRange)
+    }
+    if net.num_edges >= MAX_EDGES {
+        return .Err(.EdgeCapacityExceeded)
+    }
+    let eid = net.num_edges
+    let fwd = 2u64 * eid
+    let rev = fwd + 1u64
+    let fwd_u32 = fwd.to_u32()
+    let rev_u32 = rev.to_u32()
+
+    net.edge_from[fwd] = from
+    net.edge_to[fwd] = to
+    net.edge_next[fwd] = net.head[u]
+    net.head[u] = fwd_u32
+    net.edge_rev[fwd] = rev_u32
+    net.edge_cap[fwd] = cap
+    net.edge_res_cap[fwd] = cap
+    net.edge_flow[fwd] = 0i64
+    net.edge_cost[fwd] = cost
+    net.edge_is_rev[fwd] = 0u8
+
+    net.edge_from[rev] = to
+    net.edge_to[rev] = from
+    net.edge_next[rev] = net.head[v]
+    net.head[v] = rev_u32
+    net.edge_rev[rev] = fwd_u32
+    net.edge_cap[rev] = 0i64
+    net.edge_res_cap[rev] = 0i64
+    net.edge_flow[rev] = 0i64
+    net.edge_cost[rev] = 0i64 - cost
+    net.edge_is_rev[rev] = 1u8
+
+    net.num_edges += 1u64
+    net.num_res_edges = 2u64 * net.num_edges
+    .Ok(eid.to_u32())
+}
+
+/// Sets the flow on user edge `edge_idx` to `flow` (`0 <= flow <= cap`) and updates both residual half-edges.
+@budget(max_heap_allocs: 0)
+pub fn FlowNet.set_edge_flow(
+    mut net: FlowNet,
+    edge_idx: u32,
+    flow: i64,
+) -> Result<(), FlowError> {
+    let k = edge_idx.to_u64()
+    if k >= net.num_edges {
+        return .Err(.InvalidEdgeIndex)
+    }
+    let fwd = 2u64 * k
+    let rev = fwd + 1u64
+    let cap = net.edge_cap[fwd]
+    if flow < 0i64 || flow > cap {
+        return .Err(.CapacityOutOfRange)
+    }
+    net.edge_flow[fwd] = flow
+    net.edge_flow[rev] = 0i64 - flow
+    net.edge_res_cap[fwd] = cap - flow
+    net.edge_res_cap[rev] = flow
+    .Ok(())
+}
+
+/// Sets the net supply (`> 0`) or demand (`< 0`) of `node`.
+@budget(max_heap_allocs: 0)
+pub fn FlowNet.set_supply(mut net: FlowNet, node: u32, b: i64) -> Result<(), FlowError> {
+    let idx = node.to_u64()
+    if idx >= net.num_nodes {
+        return .Err(.NodeOutOfBounds)
+    }
+    if abs_i64(b) > MAX_EDGE_CAP {
+        return .Err(.CapacityOutOfRange)
+    }
+    net.supply[idx] = b
+    .Ok(())
+}
+
+/// Adds `delta` to the supply/demand of `node`.
+@budget(max_heap_allocs: 0)
+pub fn FlowNet.add_supply(mut net: FlowNet, node: u32, delta: i64) -> Result<(), FlowError> {
+    let idx = node.to_u64()
+    if idx >= net.num_nodes {
+        return .Err(.NodeOutOfBounds)
+    }
+    let next = net.supply[idx] + delta
+    if abs_i64(next) > MAX_EDGE_CAP {
+        return .Err(.CapacityOutOfRange)
+    }
+    net.supply[idx] = next
+    .Ok(())
+}
+
+/// Returns `sum_{v=0}^{num_nodes-1} supply[v]` (must equal `0` for balanced transshipment).
+@budget(max_heap_allocs: 0)
+pub fn FlowNet.supply_sum(net: FlowNet) -> i64 {
+    let total = 0i64
+    for i in 0u64..net.num_nodes {
+        total += net.supply[i]
+    }
+    total
+}
+
+/// Returns the current integer flow on user directed edge `edge_idx`.
+@budget(max_heap_allocs: 0)
+pub fn FlowNet.edge_flow_at(net: FlowNet, edge_idx: u32) -> Result<i64, FlowError> {
+    let k = edge_idx.to_u64()
+    if k >= net.num_edges {
+        return .Err(.InvalidEdgeIndex)
+    }
+    .Ok(net.edge_flow[2u64 * k])
+}
+
+/// Returns the current residual capacity on residual half-edge `res_idx`.
+@budget(max_heap_allocs: 0)
+pub fn FlowNet.edge_residual_cap(net: FlowNet, res_idx: u32) -> Result<i64, FlowError> {
+    let r = res_idx.to_u64()
+    if r >= net.num_res_edges {
+        return .Err(.InvalidEdgeIndex)
+    }
+    .Ok(net.edge_res_cap[r])
+}
+
+/// Returns the paired reverse residual half-edge index for `res_idx`.
+@budget(max_heap_allocs: 0)
+pub fn FlowNet.reverse_edge(net: FlowNet, res_idx: u32) -> Result<u32, FlowError> {
+    let r = res_idx.to_u64()
+    if r >= net.num_res_edges {
+        return .Err(.InvalidEdgeIndex)
+    }
+    .Ok(net.edge_rev[r])
+}
+
+/// Computes the exact integer total cost `sum_e flow(e) * cost(e)` across all forward user edges.
+@budget(max_heap_allocs: 0)
+pub fn FlowNet.total_cost(net: FlowNet) -> i64 {
+    let acc = 0i64
+    for k in 0u64..net.num_edges {
+        let fwd = 2u64 * k
+        acc += net.edge_flow[fwd] * net.edge_cost[fwd]
+    }
+    acc
+}
+
+/// Computes `sum_{out(node)} flow - sum_{in(node)} flow` over all forward user edges.
+@budget(max_heap_allocs: 0)
+pub fn FlowNet.node_net_outflow(net: FlowNet, node: u32) -> Result<i64, FlowError> {
+    let target = node.to_u64()
+    if target >= net.num_nodes {
+        return .Err(.NodeOutOfBounds)
+    }
+    let out = 0i64
+    for k in 0u64..net.num_edges {
+        let fwd = 2u64 * k
+        let f = net.edge_flow[fwd]
+        if net.edge_from[fwd] == node {
+            out += f
+        }
+        if net.edge_to[fwd] == node {
+            out -= f
+        }
+    }
+    .Ok(out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn net_push_flow(mut net: FlowNet, res_idx: u32, delta: i64) {
+    let e = res_idx.to_u64()
+    let rev = net.edge_rev[e].to_u64()
+    net.edge_res_cap[e] -= delta
+    net.edge_res_cap[rev] += delta
+    net.edge_flow[e] += delta
+    net.edge_flow[rev] -= delta
+}
+
+/// Verifies all capacity, skew-symmetry, reverse-index, and residual-capacity invariants on `net`.
+@budget(max_heap_allocs: 0)
+pub fn FlowNet.verify_residual_invariants(net: FlowNet) -> bool {
+    if net.num_res_edges != 2u64 * net.num_edges {
+        return false
+    }
+    for k in 0u64..net.num_edges {
+        let fwd = 2u64 * k
+        let rev = fwd + 1u64
+        if net.edge_rev[fwd].to_u64() != rev || net.edge_rev[rev].to_u64() != fwd {
+            return false
+        }
+        if net.edge_from[fwd] != net.edge_to[rev] || net.edge_to[fwd] != net.edge_from[rev] {
+            return false
+        }
+        if net.edge_cost[fwd] + net.edge_cost[rev] != 0i64 {
+            return false
+        }
+        let cap = net.edge_cap[fwd]
+        let f = net.edge_flow[fwd]
+        if f < 0i64 || f > cap {
+            return false
+        }
+        if net.edge_flow[rev] != 0i64 - f {
+            return false
+        }
+        if net.edge_res_cap[fwd] != cap - f || net.edge_res_cap[rev] != f {
+            return false
+        }
+    }
+    true
+}
+
+/// Verifies residual invariants AND exact supply/demand flow conservation `net_outflow(v) == supply[v]` for all nodes.
+@budget(max_heap_allocs: 0)
+pub fn FlowNet.verify_conservation(net: FlowNet) -> bool {
+    if !FlowNet.verify_residual_invariants(net) {
+        return false
+    }
+    for v in 0u64..net.num_nodes {
+        match FlowNet.node_net_outflow(net, v.to_u32()) {
+            .Ok(out) => {
+                if out != net.supply[v] {
+                    return false
+                }
+            },
+            .Err(_) => {
+                return false
+            },
+        }
+    }
+    true
+}
+
+/// Verifies residual invariants AND exact `s-t` flow conservation (`+expected_flow` at `source`, `-expected_flow` at `sink`, `0` elsewhere).
+@budget(max_heap_allocs: 0)
+pub fn FlowNet.verify_st_conservation(
+    net: FlowNet,
+    source: u32,
+    sink: u32,
+    expected_flow: i64,
+) -> bool {
+    if source.to_u64() >= net.num_nodes || sink.to_u64() >= net.num_nodes || source == sink {
+        return false
+    }
+    if !FlowNet.verify_residual_invariants(net) {
+        return false
+    }
+    for v in 0u64..net.num_nodes {
+        let vn = v.to_u32()
+        let want = if vn == source {
+            expected_flow
+        } else if vn == sink {
+            0i64 - expected_flow
+        } else {
+            0i64
+        }
+        match FlowNet.node_net_outflow(net, vn) {
+            .Ok(out) => {
+                if out != want {
+                    return false
+                }
+            },
+            .Err(_) => {
+                return false
+            },
+        }
+    }
+    true
+}
+
+// ===========================================================================
+// 2. Solver Telemetry, Certificates, & Fixed-Capacity `FlowWorkspace`
+// ===========================================================================
+
+/// Per-augmentation (or per-cycle-cancellation) telemetry entry recorded during solving.
+@derive(Copy, Eq, Show)
+pub struct AugmentStep {
+    pub step_index: u32,
+    pub flow_sent: i64,
+    pub path_cost: i64,
+    pub cumulative_flow: i64,
+    pub cumulative_cost: i64,
+    pub bottleneck_edge: u32,
+    pub path_len: u32,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_step() -> AugmentStep {
+    AugmentStep {
+        step_index: 0u32,
+        flow_sent: 0i64,
+        path_cost: 0i64,
+        cumulative_flow: 0i64,
+        cumulative_cost: 0i64,
+        bottleneck_edge: INVALID_EDGE,
+        path_len: 0u32,
+    }
+}
+
+/// Exact complementary slackness optimality certificate over all positive-residual edges.
+@derive(Copy, Eq, Show)
+pub struct SlacknessCert {
+    pub valid: bool,
+    pub checked_residual_edges: u64,
+    pub min_reduced_cost: i64,
+    pub violating_edge: u32,
+}
+
+/// Summary returned by SSP min-cost max-flow, transshipment, and circulation solvers.
+@derive(Copy, Eq, Show)
+pub struct MincostFlowResult {
+    pub total_flow: i64,
+    pub total_cost: i64,
+    pub augmentations: u64,
+    pub used_bellman_ford_init: bool,
+    pub complementary_slackness_ok: bool,
+    pub state_hash: u64,
+}
+
+/// Summary returned by Klein's negative-cycle cancellation solver.
+@derive(Copy, Eq, Show)
+pub struct CycleCancelResult {
+    pub cycles_cancelled: u64,
+    pub total_cost_reduction: i64,
+    pub final_cost: i64,
+    pub complementary_slackness_ok: bool,
+    pub state_hash: u64,
+}
+
+/// Preallocated zero-allocation workspace for SSP+Johnson Dijkstra, transshipment,
+/// circulation, negative-cycle cancellation, and augmentation telemetry.
+pub struct FlowWorkspace {
+    pub pi: Vec<i64>,
+    pub dist: Vec<i64>,
+    pub parent_node: Vec<u32>,
+    pub parent_edge: Vec<u32>,
+    pub heap_nodes: Vec<u32>,
+    pub heap_pos: Vec<u32>,
+    pub heap_len: u64,
+    pub aux_num_nodes: u64,
+    pub aux_num_res_edges: u64,
+    pub aux_head: Vec<u32>,
+    pub aux_excess: Vec<i64>,
+    pub aux_from: Vec<u32>,
+    pub aux_to: Vec<u32>,
+    pub aux_next: Vec<u32>,
+    pub aux_rev: Vec<u32>,
+    pub aux_cap: Vec<i64>,
+    pub aux_res_cap: Vec<i64>,
+    pub aux_flow: Vec<i64>,
+    pub aux_cost: Vec<i64>,
+    pub aux_orig_neg_sat: Vec<u8>,
+    pub trace_len: u64,
+    pub trace_total: u64,
+    pub trace_steps: Vec<AugmentStep>,
+}
+
+/// Allocates a fixed-capacity `FlowWorkspace` once; all subsequent solves perform zero heap allocations.
+pub fn FlowWorkspace.create() -> FlowWorkspace {
+    FlowWorkspace {
+        pi: Vec.filled(AUX_MAX_NODES, 0i64),
+        dist: Vec.filled(AUX_MAX_NODES, INF_COST),
+        parent_node: Vec.filled(AUX_MAX_NODES, INVALID_NODE),
+        parent_edge: Vec.filled(AUX_MAX_NODES, INVALID_EDGE),
+        heap_nodes: Vec.filled(AUX_MAX_NODES, 0u32),
+        heap_pos: Vec.filled(AUX_MAX_NODES, INVALID_NODE),
+        heap_len: 0u64,
+        aux_num_nodes: 0u64,
+        aux_num_res_edges: 0u64,
+        aux_head: Vec.filled(AUX_MAX_NODES, INVALID_EDGE),
+        aux_excess: Vec.filled(AUX_MAX_NODES, 0i64),
+        aux_from: Vec.filled(AUX_MAX_RES_EDGES, 0u32),
+        aux_to: Vec.filled(AUX_MAX_RES_EDGES, 0u32),
+        aux_next: Vec.filled(AUX_MAX_RES_EDGES, INVALID_EDGE),
+        aux_rev: Vec.filled(AUX_MAX_RES_EDGES, INVALID_EDGE),
+        aux_cap: Vec.filled(AUX_MAX_RES_EDGES, 0i64),
+        aux_res_cap: Vec.filled(AUX_MAX_RES_EDGES, 0i64),
+        aux_flow: Vec.filled(AUX_MAX_RES_EDGES, 0i64),
+        aux_cost: Vec.filled(AUX_MAX_RES_EDGES, 0i64),
+        aux_orig_neg_sat: Vec.filled(MAX_EDGES, 0u8),
+        trace_len: 0u64,
+        trace_total: 0u64,
+        trace_steps: Vec.filled(MAX_TRACE_STEPS, empty_step()),
+    }
+}
+
+/// Clears the recorded augmentation trace in `ws` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn FlowWorkspace.reset_trace(mut ws: FlowWorkspace) {
+    ws.trace_len = 0u64
+    ws.trace_total = 0u64
+}
+
+/// Returns the `idx`-th recorded `AugmentStep`, or `.None` if out of range.
+@budget(max_heap_allocs: 0)
+pub fn FlowWorkspace.trace_step(ws: FlowWorkspace, idx: u64) -> Option<AugmentStep> {
+    if idx >= ws.trace_len {
+        return .None
+    }
+    .Some(ws.trace_steps[idx])
+}
+
+/// Returns the Johnson dual potential `pi[node]` computed by the most recent solve.
+@budget(max_heap_allocs: 0)
+pub fn FlowWorkspace.potential_at(ws: FlowWorkspace, node: u32) -> Result<i64, FlowError> {
+    let idx = node.to_u64()
+    if idx >= MAX_NODES {
+        return .Err(.NodeOutOfBounds)
+    }
+    .Ok(ws.pi[idx])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn record_trace_step(
+    mut ws: FlowWorkspace,
+    flow_sent: i64,
+    path_cost: i64,
+    cum_flow: i64,
+    cum_cost: i64,
+    bottleneck_edge: u32,
+    path_len: u32,
+) {
+    let step_idx = ws.trace_total.to_u32()
+    if ws.trace_len < MAX_TRACE_STEPS {
+        ws.trace_steps[ws.trace_len] = AugmentStep {
+            step_index: step_idx,
+            flow_sent: flow_sent,
+            path_cost: path_cost,
+            cumulative_flow: cum_flow,
+            cumulative_cost: cum_cost,
+            bottleneck_edge: bottleneck_edge,
+            path_len: path_len,
+        }
+        ws.trace_len += 1u64
+    }
+    ws.trace_total += 1u64
+}
+
+// ===========================================================================
+// 3. Indexed Binary Min-Heap & Internal Auxiliary Graph Helpers
+// ===========================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn heap_less(ws: FlowWorkspace, node_a: u32, node_b: u32) -> bool {
+    let da = ws.dist[node_a.to_u64()]
+    let db = ws.dist[node_b.to_u64()]
+    if da != db {
+        return da < db
+    }
+    node_a < node_b
+}
+
+@budget(max_heap_allocs: 0)
+priv fn heap_swap(mut ws: FlowWorkspace, pa: u64, pb: u64) {
+    let na = ws.heap_nodes[pa]
+    let nb = ws.heap_nodes[pb]
+    ws.heap_nodes[pa] = nb
+    ws.heap_nodes[pb] = na
+    ws.heap_pos[nb.to_u64()] = pa.to_u32()
+    ws.heap_pos[na.to_u64()] = pb.to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn heap_sift_up(mut ws: FlowWorkspace, start_pos: u64) {
+    let pos = start_pos
+    while pos > 0u64 {
+        let parent = (pos - 1u64) / 2u64
+        if heap_less(ws, ws.heap_nodes[pos], ws.heap_nodes[parent]) {
+            heap_swap(mut ws, pos, parent)
+            pos = parent
+        } else {
+            break
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn heap_sift_down(mut ws: FlowWorkspace, start_pos: u64) {
+    let pos = start_pos
+    let n = ws.heap_len
+    while true {
+        let left = 2u64 * pos + 1u64
+        if left >= n {
+            break
+        }
+        let best = left
+        let right = left + 1u64
+        if right < n && heap_less(ws, ws.heap_nodes[right], ws.heap_nodes[best]) {
+            best = right
+        }
+        if heap_less(ws, ws.heap_nodes[best], ws.heap_nodes[pos]) {
+            heap_swap(mut ws, pos, best)
+            pos = best
+        } else {
+            break
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn heap_push_or_decrease(mut ws: FlowWorkspace, node: u32) {
+    let idx = node.to_u64()
+    let cur_pos = ws.heap_pos[idx]
+    if cur_pos == INVALID_NODE {
+        let pos = ws.heap_len
+        ws.heap_nodes[pos] = node
+        ws.heap_pos[idx] = pos.to_u32()
+        ws.heap_len += 1u64
+        heap_sift_up(mut ws, pos)
+    } else {
+        heap_sift_up(mut ws, cur_pos.to_u64())
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn heap_pop_min(mut ws: FlowWorkspace) -> u32 {
+    let root = ws.heap_nodes[0u64]
+    ws.heap_pos[root.to_u64()] = INVALID_NODE
+    let last = ws.heap_len - 1u64
+    ws.heap_len = last
+    if last > 0u64 {
+        let moved = ws.heap_nodes[last]
+        ws.heap_nodes[0u64] = moved
+        ws.heap_pos[moved.to_u64()] = 0u32
+        heap_sift_down(mut ws, 0u64)
+    }
+    root
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aux_reset(mut ws: FlowWorkspace, num_nodes: u64) {
+    ws.aux_num_nodes = num_nodes
+    ws.aux_num_res_edges = 0u64
+    for i in 0u64..num_nodes {
+        ws.aux_head[i] = INVALID_EDGE
+        ws.aux_excess[i] = 0i64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aux_add_edge(mut ws: FlowWorkspace, from: u32, to: u32, cap: i64, cost: i64) {
+    let u = from.to_u64()
+    let v = to.to_u64()
+    let fwd = ws.aux_num_res_edges
+    let rev = fwd + 1u64
+    let fwd_u32 = fwd.to_u32()
+    let rev_u32 = rev.to_u32()
+
+    ws.aux_from[fwd] = from
+    ws.aux_to[fwd] = to
+    ws.aux_next[fwd] = ws.aux_head[u]
+    ws.aux_head[u] = fwd_u32
+    ws.aux_rev[fwd] = rev_u32
+    ws.aux_cap[fwd] = cap
+    ws.aux_res_cap[fwd] = cap
+    ws.aux_flow[fwd] = 0i64
+    ws.aux_cost[fwd] = cost
+
+    ws.aux_from[rev] = to
+    ws.aux_to[rev] = from
+    ws.aux_next[rev] = ws.aux_head[v]
+    ws.aux_head[v] = rev_u32
+    ws.aux_rev[rev] = fwd_u32
+    ws.aux_cap[rev] = 0i64
+    ws.aux_res_cap[rev] = 0i64
+    ws.aux_flow[rev] = 0i64
+    ws.aux_cost[rev] = 0i64 - cost
+
+    ws.aux_num_res_edges = rev + 1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aux_push_flow(mut ws: FlowWorkspace, res_idx: u32, delta: i64) {
+    let e = res_idx.to_u64()
+    let rev = ws.aux_rev[e].to_u64()
+    ws.aux_res_cap[e] -= delta
+    ws.aux_res_cap[rev] += delta
+    ws.aux_flow[e] += delta
+    ws.aux_flow[rev] -= delta
+}
+
+// ===========================================================================
+// 4. Complementary Slackness Certifier & SSP + Johnson + Binary-Heap Dijkstra
+// ===========================================================================
+
+/// Certifies global optimality of the flow in `net` against potentials `ws.pi`:
+/// proves `c_pi(u, v) = cost(u, v) + pi[u] - pi[v] >= 0` for EVERY residual edge with `res_cap > 0`.
+@budget(max_heap_allocs: 0)
+pub fn verify_complementary_slackness(net: FlowNet, ws: FlowWorkspace) -> SlacknessCert {
+    let valid = true
+    let checked = 0u64
+    let min_rc = INF_COST
+    let bad_edge = INVALID_EDGE
+    for e in 0u64..net.num_res_edges {
+        if net.edge_res_cap[e] > 0i64 {
+            let u = net.edge_from[e].to_u64()
+            let v = net.edge_to[e].to_u64()
+            let rc = net.edge_cost[e] + ws.pi[u] - ws.pi[v]
+            if checked == 0u64 || rc < min_rc {
+                min_rc = rc
+            }
+            checked += 1u64
+            if rc < 0i64 && valid {
+                valid = false
+                bad_edge = e.to_u32()
+            }
+        }
+    }
+    if checked == 0u64 {
+        min_rc = 0i64
+    }
+    SlacknessCert {
+        valid: valid,
+        checked_residual_edges: checked,
+        min_reduced_cost: min_rc,
+        violating_edge: bad_edge,
+    }
+}
+
+/// Initializes global Johnson potentials `ws.pi[0..n]` on `net` via all-source Bellman-Ford.
+/// Returns `Ok(true)` if Bellman-Ford ran (negative edges present), `Ok(false)` if skipped,
+/// or `Err(.NegativeCostCycle)` if a negative-cost residual cycle exists.
+@budget(max_heap_allocs: 0)
+priv fn init_potentials_net(net: FlowNet, mut ws: FlowWorkspace) -> Result<bool, FlowError> {
+    let n = net.num_nodes
+    for v in 0u64..n {
+        ws.pi[v] = 0i64
+    }
+    let has_neg = for e in 0u64..net.num_res_edges {
+        if net.edge_res_cap[e] > 0i64 && net.edge_cost[e] < 0i64 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_neg {
+        return .Ok(false)
+    }
+    for round in 0u64..n {
+        let updated = false
+        for e in 0u64..net.num_res_edges {
+            if net.edge_res_cap[e] > 0i64 {
+                let u = net.edge_from[e].to_u64()
+                let v = net.edge_to[e].to_u64()
+                let cand = ws.pi[u] + net.edge_cost[e]
+                if cand < ws.pi[v] {
+                    ws.pi[v] = cand
+                    updated = true
+                }
+            }
+        }
+        if !updated {
+            return .Ok(true)
+        }
+        if round + 1u64 == n {
+            return .Err(.NegativeCostCycle)
+        }
+    }
+    .Ok(true)
+}
+
+/// Runs binary-heap Dijkstra on `net` from `source` using Johnson reduced costs `c_pi >= 0`,
+/// then updates `ws.pi[0..n]` globally (preserving `c_pi >= 0` even across unreachable nodes).
+@budget(max_heap_allocs: 0)
+priv fn dijkstra_net(net: FlowNet, source: u32, mut ws: FlowWorkspace) {
+    let n = net.num_nodes
+    for v in 0u64..n {
+        ws.dist[v] = INF_COST
+        ws.parent_node[v] = INVALID_NODE
+        ws.parent_edge[v] = INVALID_EDGE
+        ws.heap_pos[v] = INVALID_NODE
+    }
+    ws.heap_len = 0u64
+    ws.dist[source.to_u64()] = 0i64
+    heap_push_or_decrease(mut ws, source)
+
+    while ws.heap_len > 0u64 {
+        let u = heap_pop_min(mut ws)
+        let u_idx = u.to_u64()
+        let du = ws.dist[u_idx]
+        let pi_u = ws.pi[u_idx]
+        let e_u32 = net.head[u_idx]
+        while e_u32 != INVALID_EDGE {
+            let e = e_u32.to_u64()
+            if net.edge_res_cap[e] > 0i64 {
+                let v = net.edge_to[e]
+                let v_idx = v.to_u64()
+                let rc = net.edge_cost[e] + pi_u - ws.pi[v_idx]
+                let cand = du + rc
+                if cand < ws.dist[v_idx] {
+                    ws.dist[v_idx] = cand
+                    ws.parent_node[v_idx] = u
+                    ws.parent_edge[v_idx] = e_u32
+                    heap_push_or_decrease(mut ws, v)
+                }
+            }
+            e_u32 = net.edge_next[e]
+        }
+    }
+
+    let max_reach = 0i64
+    for v in 0u64..n {
+        if ws.dist[v] < INF_COST && ws.dist[v] > max_reach {
+            max_reach = ws.dist[v]
+        }
+    }
+    for v in 0u64..n {
+        if ws.dist[v] < INF_COST {
+            ws.pi[v] += ws.dist[v]
+        } else {
+            ws.pi[v] += max_reach
+        }
+    }
+}
+
+/// Initializes global Johnson potentials `ws.pi[0..aux_num_nodes]` on `ws.aux_*`.
+@budget(max_heap_allocs: 0)
+priv fn init_potentials_aux(mut ws: FlowWorkspace) -> Result<bool, FlowError> {
+    let n = ws.aux_num_nodes
+    let m = ws.aux_num_res_edges
+    for v in 0u64..n {
+        ws.pi[v] = 0i64
+    }
+    let has_neg = for e in 0u64..m {
+        if ws.aux_res_cap[e] > 0i64 && ws.aux_cost[e] < 0i64 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_neg {
+        return .Ok(false)
+    }
+    for round in 0u64..n {
+        let updated = false
+        for e in 0u64..m {
+            if ws.aux_res_cap[e] > 0i64 {
+                let u = ws.aux_from[e].to_u64()
+                let v = ws.aux_to[e].to_u64()
+                let cand = ws.pi[u] + ws.aux_cost[e]
+                if cand < ws.pi[v] {
+                    ws.pi[v] = cand
+                    updated = true
+                }
+            }
+        }
+        if !updated {
+            return .Ok(true)
+        }
+        if round + 1u64 == n {
+            return .Err(.NegativeCostCycle)
+        }
+    }
+    .Ok(true)
+}
+
+/// Runs binary-heap Dijkstra on `ws.aux_*` from `source` and updates `ws.pi` globally.
+@budget(max_heap_allocs: 0)
+priv fn dijkstra_aux(mut ws: FlowWorkspace, source: u32) {
+    let n = ws.aux_num_nodes
+    for v in 0u64..n {
+        ws.dist[v] = INF_COST
+        ws.parent_node[v] = INVALID_NODE
+        ws.parent_edge[v] = INVALID_EDGE
+        ws.heap_pos[v] = INVALID_NODE
+    }
+    ws.heap_len = 0u64
+    ws.dist[source.to_u64()] = 0i64
+    heap_push_or_decrease(mut ws, source)
+
+    while ws.heap_len > 0u64 {
+        let u = heap_pop_min(mut ws)
+        let u_idx = u.to_u64()
+        let du = ws.dist[u_idx]
+        let pi_u = ws.pi[u_idx]
+        let e_u32 = ws.aux_head[u_idx]
+        while e_u32 != INVALID_EDGE {
+            let e = e_u32.to_u64()
+            if ws.aux_res_cap[e] > 0i64 {
+                let v = ws.aux_to[e]
+                let v_idx = v.to_u64()
+                let rc = ws.aux_cost[e] + pi_u - ws.pi[v_idx]
+                let cand = du + rc
+                if cand < ws.dist[v_idx] {
+                    ws.dist[v_idx] = cand
+                    ws.parent_node[v_idx] = u
+                    ws.parent_edge[v_idx] = e_u32
+                    heap_push_or_decrease(mut ws, v)
+                }
+            }
+            e_u32 = ws.aux_next[e]
+        }
+    }
+
+    let max_reach = 0i64
+    for v in 0u64..n {
+        if ws.dist[v] < INF_COST && ws.dist[v] > max_reach {
+            max_reach = ws.dist[v]
+        }
+    }
+    for v in 0u64..n {
+        if ws.dist[v] < INF_COST {
+            ws.pi[v] += ws.dist[v]
+        } else {
+            ws.pi[v] += max_reach
+        }
+    }
+}
+
+/// Runs SSP from `source` to `sink` on `ws.aux_*` up to `limit`, recording trace telemetry.
+/// Returns `(total_flow, total_cost, augmentations)`.
+@budget(max_heap_allocs: 0)
+priv fn run_ssp_aux(
+    mut ws: FlowWorkspace,
+    source: u32,
+    sink: u32,
+    limit: i64,
+) -> Result<(i64, i64, u64), FlowError> {
+    let total_flow = 0i64
+    let total_cost = 0i64
+    let augs = 0u64
+    let sink_idx = sink.to_u64()
+
+    while total_flow < limit {
+        if augs >= MAX_SSP_ITERS {
+            return .Err(.IterationLimitExceeded)
+        }
+        dijkstra_aux(mut ws, source)
+        if ws.dist[sink_idx] >= INF_COST {
+            break
+        }
+        let push = limit - total_flow
+        let path_cost = 0i64
+        let path_len = 0u32
+        let bn_edge = INVALID_EDGE
+        let cur = sink
+        while cur != source {
+            let e_u32 = ws.parent_edge[cur.to_u64()]
+            let e = e_u32.to_u64()
+            let rc = ws.aux_res_cap[e]
+            if rc < push || bn_edge == INVALID_EDGE {
+                if rc <= push {
+                    push = rc
+                    bn_edge = e_u32
+                }
+            }
+            path_cost += ws.aux_cost[e]
+            path_len += 1u32
+            cur = ws.parent_node[cur.to_u64()]
+        }
+        cur = sink
+        while cur != source {
+            let e_u32 = ws.parent_edge[cur.to_u64()]
+            aux_push_flow(mut ws, e_u32, push)
+            cur = ws.parent_node[cur.to_u64()]
+        }
+        total_flow += push
+        total_cost += push * path_cost
+        augs += 1u64
+        record_trace_step(mut ws, push, path_cost, total_flow, total_cost, bn_edge, path_len)
+    }
+    .Ok((total_flow, total_cost, augs))
+}
+
+/// Solves Exact Minimum-Cost Maximum Flow (up to `max_flow_limit`) from `source` to `sink`
+/// using Successive Shortest Augmenting Path (SSP) with Johnson potentials and binary-heap Dijkstra.
+/// Handles initial negative-cost edges (without negative cycles) via Bellman-Ford potential init
+/// and certifies global optimality via complementary slackness with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn solve_mincost_maxflow_into(
+    mut net: FlowNet,
+    source: u32,
+    sink: u32,
+    max_flow_limit: i64,
+    mut ws: FlowWorkspace,
+) -> Result<MincostFlowResult, FlowError> {
+    if source.to_u64() >= net.num_nodes || sink.to_u64() >= net.num_nodes {
+        return .Err(.NodeOutOfBounds)
+    }
+    if source == sink {
+        return .Err(.SameSourceSink)
+    }
+    if max_flow_limit < 0i64 {
+        return .Err(.NegativeCapacity)
+    }
+
+    FlowNet.clear_flows(mut net)
+    FlowWorkspace.reset_trace(mut ws)
+    let used_bf = init_potentials_net(net, mut ws)?
+
+    let total_flow = 0i64
+    let total_cost = 0i64
+    let augs = 0u64
+    let sink_idx = sink.to_u64()
+
+    while total_flow < max_flow_limit {
+        if augs >= MAX_SSP_ITERS {
+            return .Err(.IterationLimitExceeded)
+        }
+        dijkstra_net(net, source, mut ws)
+        if ws.dist[sink_idx] >= INF_COST {
+            break
+        }
+        let push = max_flow_limit - total_flow
+        let path_cost = 0i64
+        let path_len = 0u32
+        let bn_edge = INVALID_EDGE
+        let cur = sink
+        while cur != source {
+            let e_u32 = ws.parent_edge[cur.to_u64()]
+            let e = e_u32.to_u64()
+            let rcap = net.edge_res_cap[e]
+            if bn_edge == INVALID_EDGE || rcap < push {
+                if rcap <= push {
+                    push = rcap
+                    bn_edge = e_u32
+                }
+            }
+            path_cost += net.edge_cost[e]
+            path_len += 1u32
+            cur = ws.parent_node[cur.to_u64()]
+        }
+        cur = sink
+        while cur != source {
+            let e_u32 = ws.parent_edge[cur.to_u64()]
+            net_push_flow(mut net, e_u32, push)
+            cur = ws.parent_node[cur.to_u64()]
+        }
+        total_flow += push
+        total_cost += push * path_cost
+        augs += 1u64
+        record_trace_step(mut ws, push, path_cost, total_flow, total_cost, bn_edge, path_len)
+    }
+
+    let cert = verify_complementary_slackness(net, ws)
+    let sh = flow_state_hash(net, ws)
+    .Ok(MincostFlowResult {
+        total_flow: total_flow,
+        total_cost: total_cost,
+        augmentations: augs,
+        used_bellman_ford_init: used_bf,
+        complementary_slackness_ok: cert.valid,
+        state_hash: sh,
+    })
+}
+
+/// Internal pre-saturation transshipment/circulation solver handling negative-cost cycles exactly
+/// with zero heap allocations while producing exact complementary-slackness potentials in `ws.pi`.
+@budget(max_heap_allocs: 0)
+priv fn solve_transshipment_presat_into(
+    mut net: FlowNet,
+    mut ws: FlowWorkspace,
+    used_bf: bool,
+) -> Result<MincostFlowResult, FlowError> {
+    let n = net.num_nodes
+    let m = net.num_edges
+    let super_s = n.to_u32()
+    let super_t = (n + 1u64).to_u32()
+    aux_reset(mut ws, n + 2u64)
+    FlowWorkspace.reset_trace(mut ws)
+
+    for v in 0u64..n {
+        ws.aux_excess[v] = net.supply[v]
+    }
+    for k in 0u64..m {
+        let fwd = 2u64 * k
+        let u = net.edge_from[fwd]
+        let v = net.edge_to[fwd]
+        let cap = net.edge_cap[fwd]
+        let cost = net.edge_cost[fwd]
+        if cost < 0i64 && cap > 0i64 {
+            ws.aux_orig_neg_sat[k] = 1u8
+            ws.aux_excess[u.to_u64()] -= cap
+            ws.aux_excess[v.to_u64()] += cap
+            aux_add_edge(mut ws, v, u, cap, 0i64 - cost)
+        } else {
+            ws.aux_orig_neg_sat[k] = 0u8
+            aux_add_edge(mut ws, u, v, cap, cost)
+        }
+    }
+
+    let req_flow = 0i64
+    for v in 0u64..n {
+        let ex = ws.aux_excess[v]
+        if ex > 0i64 {
+            aux_add_edge(mut ws, super_s, v.to_u32(), ex, 0i64)
+            req_flow += ex
+        } else if ex < 0i64 {
+            aux_add_edge(mut ws, v.to_u32(), super_t, 0i64 - ex, 0i64)
+        }
+    }
+
+    for v in 0u64..(n + 2u64) {
+        ws.pi[v] = 0i64
+    }
+    let (pushed, _aux_cost, augs) = run_ssp_aux(mut ws, super_s, super_t, req_flow)?
+    if pushed != req_flow {
+        FlowNet.clear_flows(mut net)
+        return .Err(.InfeasibleDemand)
+    }
+
+    for k in 0u64..m {
+        let fwd = 2u64 * k
+        let f = if ws.aux_orig_neg_sat[k] == 1u8 {
+            net.edge_cap[fwd] - ws.aux_flow[fwd]
+        } else {
+            ws.aux_flow[fwd]
+        }
+        FlowNet.set_edge_flow(mut net, k.to_u32(), f)?
+    }
+
+    let orig_supply = 0i64
+    for v in 0u64..n {
+        if net.supply[v] > 0i64 {
+            orig_supply += net.supply[v]
+        }
+    }
+    let final_cost = FlowNet.total_cost(net)
+    let cert = verify_complementary_slackness(net, ws)
+    let sh = flow_state_hash(net, ws)
+    .Ok(MincostFlowResult {
+        total_flow: orig_supply,
+        total_cost: final_cost,
+        augmentations: augs,
+        used_bellman_ford_init: used_bf,
+        complementary_slackness_ok: cert.valid,
+        state_hash: sh,
+    })
+}
+
+/// Solves Exact Minimum-Cost Transshipment / Transportation for node supplies `net.supply[0..n]`
+/// (`sum(supply) == 0`). Detects unbalanced supplies and infeasible demand cuts, handles negative-cost
+/// edges and negative-cost cycles exactly, and certifies global optimality via complementary slackness.
+@budget(max_heap_allocs: 0)
+pub fn solve_mincost_transshipment_into(
+    mut net: FlowNet,
+    mut ws: FlowWorkspace,
+) -> Result<MincostFlowResult, FlowError> {
+    if FlowNet.supply_sum(net) != 0i64 {
+        return .Err(.UnbalancedSupply)
+    }
+    FlowNet.clear_flows(mut net)
+    FlowWorkspace.reset_trace(mut ws)
+
+    let n = net.num_nodes
+    let m = net.num_edges
+    let super_s = n.to_u32()
+    let super_t = (n + 1u64).to_u32()
+    aux_reset(mut ws, n + 2u64)
+
+    for k in 0u64..m {
+        let fwd = 2u64 * k
+        aux_add_edge(mut ws, net.edge_from[fwd], net.edge_to[fwd], net.edge_cap[fwd], net.edge_cost[fwd])
+    }
+    let total_supply = 0i64
+    for v in 0u64..n {
+        let b = net.supply[v]
+        if b > 0i64 {
+            aux_add_edge(mut ws, super_s, v.to_u32(), b, 0i64)
+            total_supply += b
+        } else if b < 0i64 {
+            aux_add_edge(mut ws, v.to_u32(), super_t, 0i64 - b, 0i64)
+        }
+    }
+
+    let bf_res = init_potentials_aux(mut ws)
+    let used_bf = match bf_res {
+        .Ok(flag) => flag,
+        .Err(.NegativeCostCycle) => {
+            return solve_transshipment_presat_into(mut net, mut ws, true)
+        },
+        .Err(e) => {
+            return .Err(e)
+        },
+    }
+
+    let (pushed, total_cost, augs) = run_ssp_aux(mut ws, super_s, super_t, total_supply)?
+    if pushed != total_supply {
+        FlowNet.clear_flows(mut net)
+        return .Err(.InfeasibleDemand)
+    }
+
+    for k in 0u64..m {
+        let fwd = 2u64 * k
+        FlowNet.set_edge_flow(mut net, k.to_u32(), ws.aux_flow[fwd])?
+    }
+
+    let cert = verify_complementary_slackness(net, ws)
+    let sh = flow_state_hash(net, ws)
+    .Ok(MincostFlowResult {
+        total_flow: pushed,
+        total_cost: total_cost,
+        augmentations: augs,
+        used_bellman_ford_init: used_bf,
+        complementary_slackness_ok: cert.valid,
+        state_hash: sh,
+    })
+}
+
+/// Solves Exact Minimum-Cost Circulation (`supply[v] == 0` for all nodes) via SSP+Johnson,
+/// handling arbitrary negative-cost cycles and certifying optimality via complementary slackness.
+@budget(max_heap_allocs: 0)
+pub fn solve_mincost_circulation_into(
+    mut net: FlowNet,
+    mut ws: FlowWorkspace,
+) -> Result<MincostFlowResult, FlowError> {
+    for v in 0u64..net.num_nodes {
+        if net.supply[v] != 0i64 {
+            return .Err(.UnbalancedSupply)
+        }
+    }
+    FlowNet.clear_flows(mut net)
+    solve_transshipment_presat_into(mut net, mut ws, false)
+}
+
+// ===========================================================================
+// 5. Klein's Negative-Cycle Cancelling Min-Cost Circulation (`cancel_negative_cycles_into`)
+// ===========================================================================
+
+/// Cancels all negative-cost residual cycles in `net` (preserving exact node net outflows!)
+/// via Bellman-Ford cycle detection and bottleneck augmentation, then extracts certified
+/// dual potentials into `ws.pi` proving global optimality via complementary slackness.
+@budget(max_heap_allocs: 0)
+pub fn cancel_negative_cycles_into(
+    mut net: FlowNet,
+    mut ws: FlowWorkspace,
+) -> Result<CycleCancelResult, FlowError> {
+    let n = net.num_nodes
+    let m_res = net.num_res_edges
+    FlowWorkspace.reset_trace(mut ws)
+
+    let cycles = 0u64
+    let total_reduction = 0i64
+    let cur_cost = FlowNet.total_cost(net)
+
+    while true {
+        for v in 0u64..n {
+            ws.dist[v] = 0i64
+            ws.parent_node[v] = INVALID_NODE
+            ws.parent_edge[v] = INVALID_EDGE
+        }
+
+        let cycle_node = INVALID_NODE
+        for round in 0u64..n {
+            let last_u = INVALID_NODE
+            for e in 0u64..m_res {
+                if net.edge_res_cap[e] > 0i64 {
+                    let u = net.edge_from[e].to_u64()
+                    let v = net.edge_to[e].to_u64()
+                    let cand = ws.dist[u] + net.edge_cost[e]
+                    if cand < ws.dist[v] {
+                        ws.dist[v] = cand
+                        ws.parent_node[v] = u.to_u32()
+                        ws.parent_edge[v] = e.to_u32()
+                        last_u = v.to_u32()
+                    }
+                }
+            }
+            if last_u == INVALID_NODE {
+                break
+            }
+            if round + 1u64 == n {
+                cycle_node = last_u
+            }
+        }
+
+        if cycle_node == INVALID_NODE {
+            for v in 0u64..n {
+                ws.pi[v] = ws.dist[v]
+            }
+            break
+        }
+
+        if cycles >= MAX_CYCLE_ITERS {
+            return .Err(.IterationLimitExceeded)
+        }
+
+        let x = cycle_node
+        for _step in 0u64..n {
+            x = ws.parent_node[x.to_u64()]
+        }
+
+        let start = x
+        let bn = INF_COST
+        let bn_edge = INVALID_EDGE
+        let cyc_cost = 0i64
+        let cyc_len = 0u32
+        let cur = start
+        while true {
+            let e_u32 = ws.parent_edge[cur.to_u64()]
+            let e = e_u32.to_u64()
+            let rcap = net.edge_res_cap[e]
+            if rcap < bn {
+                bn = rcap
+                bn_edge = e_u32
+            }
+            cyc_cost += net.edge_cost[e]
+            cyc_len += 1u32
+            cur = ws.parent_node[cur.to_u64()]
+            if cur == start {
+                break
+            }
+        }
+
+        cur = start
+        while true {
+            let e_u32 = ws.parent_edge[cur.to_u64()]
+            net_push_flow(mut net, e_u32, bn)
+            cur = ws.parent_node[cur.to_u64()]
+            if cur == start {
+                break
+            }
+        }
+
+        let delta_cost = bn * cyc_cost
+        cur_cost += delta_cost
+        total_reduction += 0i64 - delta_cost
+        cycles += 1u64
+        record_trace_step(mut ws, bn, cyc_cost, 0i64, cur_cost, bn_edge, cyc_len)
+    }
+
+    let cert = verify_complementary_slackness(net, ws)
+    let sh = flow_state_hash(net, ws)
+    .Ok(CycleCancelResult {
+        cycles_cancelled: cycles,
+        total_cost_reduction: total_reduction,
+        final_cost: FlowNet.total_cost(net),
+        complementary_slackness_ok: cert.valid,
+        state_hash: sh,
+    })
+}
+
+// ===========================================================================
+// 6. Hungarian / Kuhn-Munkres O(N^3) Assignment & Konig Bipartite Theorem
+// ===========================================================================
+
+/// Objective sense for linear-sum assignment.
+@derive(Copy, Eq, Show)
+pub enum AssignMode {
+    MinCost,
+    MaxWeight,
+}
+
+/// Summary returned by `solve_hungarian_into`.
+@derive(Copy, Eq, Show)
+pub struct HungarianResult {
+    pub n: u64,
+    pub mode: AssignMode,
+    pub total_objective: i64,
+    pub dual_objective: i64,
+    pub dual_optimal: bool,
+    pub state_hash: u64,
+}
+
+/// Dual potential optimality certificate for a Hungarian assignment solution.
+@derive(Copy, Eq, Show)
+pub struct HungarianDualCert {
+    pub valid: bool,
+    pub bijection_ok: bool,
+    pub dual_feasible: bool,
+    pub tight_on_matched: bool,
+    pub primal_objective: i64,
+    pub dual_objective: i64,
+}
+
+/// Verification summary for Konig's Theorem (`max_matching == min_vertex_cover`) on a bipartite graph.
+@derive(Copy, Eq, Show)
+pub struct KonigResult {
+    pub n_left: u64,
+    pub n_right: u64,
+    pub matching_size: u64,
+    pub cover_left_size: u64,
+    pub cover_right_size: u64,
+    pub cover_total_size: u64,
+    pub all_edges_covered: bool,
+    pub matching_valid: bool,
+    pub konig_equal: bool,
+}
+
+/// Fixed-capacity zero-allocation workspace for Hungarian assignment (`N <= 32`)
+/// and Konig bipartite matching / minimum vertex cover verification.
+pub struct AssignWorkspace {
+    pub last_n: u64,
+    pub u: Vec<i64>,
+    pub v: Vec<i64>,
+    pub minv: Vec<i64>,
+    pub p: Vec<u32>,
+    pub way: Vec<u32>,
+    pub used: Vec<u8>,
+    pub row_match: Vec<u32>,
+    pub col_match: Vec<u32>,
+    pub dual_u: Vec<i64>,
+    pub dual_v: Vec<i64>,
+    pub bip_match_l: Vec<u32>,
+    pub bip_match_r: Vec<u32>,
+    pub bip_vis_l: Vec<u8>,
+    pub bip_vis_r: Vec<u8>,
+    pub bip_cover_l: Vec<u8>,
+    pub bip_cover_r: Vec<u8>,
+    pub bfs_queue: Vec<u32>,
+    pub bfs_parent_r: Vec<u32>,
+    pub eq_adj: Vec<u8>,
+}
+
+/// Allocates a fixed-capacity `AssignWorkspace` once; all subsequent solves perform zero heap allocations.
+pub fn AssignWorkspace.create() -> AssignWorkspace {
+    AssignWorkspace {
+        last_n: 0u64,
+        u: Vec.filled(ASSIGN_STRIDE, 0i64),
+        v: Vec.filled(ASSIGN_STRIDE, 0i64),
+        minv: Vec.filled(ASSIGN_STRIDE, INF_COST),
+        p: Vec.filled(ASSIGN_STRIDE, 0u32),
+        way: Vec.filled(ASSIGN_STRIDE, 0u32),
+        used: Vec.filled(ASSIGN_STRIDE, 0u8),
+        row_match: Vec.filled(MAX_ASSIGN, INVALID_NODE),
+        col_match: Vec.filled(MAX_ASSIGN, INVALID_NODE),
+        dual_u: Vec.filled(MAX_ASSIGN, 0i64),
+        dual_v: Vec.filled(MAX_ASSIGN, 0i64),
+        bip_match_l: Vec.filled(MAX_ASSIGN, INVALID_NODE),
+        bip_match_r: Vec.filled(MAX_ASSIGN, INVALID_NODE),
+        bip_vis_l: Vec.filled(MAX_ASSIGN, 0u8),
+        bip_vis_r: Vec.filled(MAX_ASSIGN, 0u8),
+        bip_cover_l: Vec.filled(MAX_ASSIGN, 0u8),
+        bip_cover_r: Vec.filled(MAX_ASSIGN, 0u8),
+        bfs_queue: Vec.filled(MAX_ASSIGN, 0u32),
+        bfs_parent_r: Vec.filled(MAX_ASSIGN, INVALID_NODE),
+        eq_adj: Vec.filled(ASSIGN_MAT_CAP, 0u8),
+    }
+}
+
+/// Solves Exact `N x N` Linear-Sum Assignment (`1 <= N <= MAX_ASSIGN`) in `O(N^3)` time
+/// using the Kuhn-Munkres / Hungarian algorithm with zero heap allocations.
+/// Populates `ws.row_match[0..n]`, `ws.col_match[0..n]`, `ws.dual_u[0..n]`, and `ws.dual_v[0..n]`.
+@budget(max_heap_allocs: 0)
+pub fn solve_hungarian_into(
+    costs: Vec<i64>,
+    n: u64,
+    mode: AssignMode,
+    mut ws: AssignWorkspace,
+) -> Result<HungarianResult, FlowError> {
+    if n == 0u64 || n > MAX_ASSIGN {
+        return .Err(.InvalidAssignDim)
+    }
+    let need = n * n
+    if costs.len() < need {
+        return .Err(.InvalidAssignDim)
+    }
+    for idx in 0u64..need {
+        if abs_i64(costs[idx]) > MAX_EDGE_COST {
+            return .Err(.AssignCostOutOfRange)
+        }
+    }
+
+    for j in 0u64..(n + 1u64) {
+        ws.u[j] = 0i64
+        ws.v[j] = 0i64
+        ws.p[j] = 0u32
+        ws.way[j] = 0u32
+    }
+
+    let is_max = match mode {
+        .MinCost => false,
+        .MaxWeight => true,
+    }
+
+    for i in 1u64..(n + 1u64) {
+        ws.p[0u64] = i.to_u32()
+        let j0 = 0u64
+        for j in 0u64..(n + 1u64) {
+            ws.minv[j] = INF_COST
+            ws.used[j] = 0u8
+        }
+        while true {
+            ws.used[j0] = 1u8
+            let i0 = ws.p[j0].to_u64()
+            let delta = INF_COST
+            let j1 = 0u64
+            let row_base = (i0 - 1u64) * n
+            let ui0 = ws.u[i0]
+            for j in 1u64..(n + 1u64) {
+                if ws.used[j] == 0u8 {
+                    let raw = costs[row_base + (j - 1u64)]
+                    let a_ij = if is_max { 0i64 - raw } else { raw }
+                    let cur = a_ij - ui0 - ws.v[j]
+                    if cur < ws.minv[j] {
+                        ws.minv[j] = cur
+                        ws.way[j] = j0.to_u32()
+                    }
+                    if ws.minv[j] < delta {
+                        delta = ws.minv[j]
+                        j1 = j
+                    }
+                }
+            }
+            for j in 0u64..(n + 1u64) {
+                if ws.used[j] == 1u8 {
+                    let pj = ws.p[j].to_u64()
+                    ws.u[pj] += delta
+                    ws.v[j] -= delta
+                } else {
+                    ws.minv[j] -= delta
+                }
+            }
+            j0 = j1
+            if ws.p[j0] == 0u32 {
+                break
+            }
+        }
+        while true {
+            let j1 = ws.way[j0].to_u64()
+            ws.p[j0] = ws.p[j1]
+            j0 = j1
+            if j0 == 0u64 {
+                break
+            }
+        }
+    }
+
+    ws.last_n = n
+    for k in 0u64..n {
+        ws.row_match[k] = INVALID_NODE
+        ws.col_match[k] = INVALID_NODE
+    }
+    for j in 1u64..(n + 1u64) {
+        let r = ws.p[j].to_u64() - 1u64
+        let c = j - 1u64
+        ws.row_match[r] = c.to_u32()
+        ws.col_match[c] = r.to_u32()
+    }
+    for k in 0u64..n {
+        let uk = ws.u[k + 1u64]
+        let vk = ws.v[k + 1u64]
+        ws.dual_u[k] = if is_max { 0i64 - uk } else { uk }
+        ws.dual_v[k] = if is_max { 0i64 - vk } else { vk }
+    }
+
+    let cert = verify_hungarian_duals(costs, n, mode, ws)
+    let sh = assign_state_hash(ws)
+    .Ok(HungarianResult {
+        n: n,
+        mode: mode,
+        total_objective: cert.primal_objective,
+        dual_objective: cert.dual_objective,
+        dual_optimal: cert.valid,
+        state_hash: sh,
+    })
+}
+
+/// Certifies primal-dual optimality of the assignment and potentials stored in `ws`:
+/// checks bijection, `u_i + v_j <= w_{ij}` (or `>=` for `MaxWeight`), exact equality on
+/// every matched edge, and strong duality `sum(u) + sum(v) == sum(w_{i, match[i]})`.
+@budget(max_heap_allocs: 0)
+pub fn verify_hungarian_duals(
+    costs: Vec<i64>,
+    n: u64,
+    mode: AssignMode,
+    ws: AssignWorkspace,
+) -> HungarianDualCert {
+    if n == 0u64 || n > MAX_ASSIGN || costs.len() < n * n {
+        return HungarianDualCert {
+            valid: false,
+            bijection_ok: false,
+            dual_feasible: false,
+            tight_on_matched: false,
+            primal_objective: 0i64,
+            dual_objective: 0i64,
+        }
+    }
+    let is_max = match mode {
+        .MinCost => false,
+        .MaxWeight => true,
+    }
+
+    let bijection_ok = true
+    let primal = 0i64
+    let dual = 0i64
+    for i in 0u64..n {
+        dual += ws.dual_u[i] + ws.dual_v[i]
+        let j_u32 = ws.row_match[i]
+        if j_u32.to_u64() >= n {
+            bijection_ok = false
+        } else {
+            let j = j_u32.to_u64()
+            if ws.col_match[j].to_u64() != i {
+                bijection_ok = false
+            }
+            primal += costs[i * n + j]
+        }
+    }
+
+    let dual_feasible = true
+    let tight_on_matched = bijection_ok
+    for i in 0u64..n {
+        let ui = ws.dual_u[i]
+        let row_base = i * n
+        for j in 0u64..n {
+            let s = ui + ws.dual_v[j]
+            let w = costs[row_base + j]
+            if is_max {
+                if s < w {
+                    dual_feasible = false
+                }
+            } else {
+                if s > w {
+                    dual_feasible = false
+                }
+            }
+            if ws.row_match[i].to_u64() == j && s != w {
+                tight_on_matched = false
+            }
+        }
+    }
+
+    let valid = bijection_ok && dual_feasible && tight_on_matched && primal == dual
+    HungarianDualCert {
+        valid: valid,
+        bijection_ok: bijection_ok,
+        dual_feasible: dual_feasible,
+        tight_on_matched: tight_on_matched,
+        primal_objective: primal,
+        dual_objective: dual,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_konig_core(
+    adj: Vec<u8>,
+    n_left: u64,
+    n_right: u64,
+    mut ws: AssignWorkspace,
+) -> KonigResult {
+    for l in 0u64..n_left {
+        ws.bip_match_l[l] = INVALID_NODE
+        ws.bip_vis_l[l] = 0u8
+        ws.bip_cover_l[l] = 0u8
+    }
+    for r in 0u64..n_right {
+        ws.bip_match_r[r] = INVALID_NODE
+        ws.bip_vis_r[r] = 0u8
+        ws.bip_cover_r[r] = 0u8
+    }
+
+    // Exact maximum cardinality bipartite matching via iterative BFS augmenting paths.
+    for start_l in 0u64..n_left {
+        for r in 0u64..n_right {
+            ws.bip_vis_r[r] = 0u8
+            ws.bfs_parent_r[r] = INVALID_NODE
+        }
+        let q_head = 0u64
+        let q_tail = 0u64
+        ws.bfs_queue[q_tail] = start_l.to_u32()
+        q_tail += 1u64
+        let found_r = INVALID_NODE
+
+        while q_head < q_tail && found_r == INVALID_NODE {
+            let l_u32 = ws.bfs_queue[q_head]
+            q_head += 1u64
+            let l = l_u32.to_u64()
+            let row_base = l * n_right
+            for r in 0u64..n_right {
+                if adj[row_base + r] != 0u8 && ws.bip_vis_r[r] == 0u8 {
+                    ws.bip_vis_r[r] = 1u8
+                    ws.bfs_parent_r[r] = l_u32
+                    if ws.bip_match_r[r] == INVALID_NODE {
+                        found_r = r.to_u32()
+                        break
+                    } else {
+                        ws.bfs_queue[q_tail] = ws.bip_match_r[r]
+                        q_tail += 1u64
+                    }
+                }
+            }
+        }
+
+        if found_r != INVALID_NODE {
+            let cur_r = found_r
+            while cur_r != INVALID_NODE {
+                let cur_l = ws.bfs_parent_r[cur_r.to_u64()]
+                let prev_r = ws.bip_match_l[cur_l.to_u64()]
+                ws.bip_match_l[cur_l.to_u64()] = cur_r
+                ws.bip_match_r[cur_r.to_u64()] = cur_l
+                cur_r = prev_r
+            }
+        }
+    }
+
+    // Konig alternating-tree BFS from all unmatched left vertices.
+    for l in 0u64..n_left {
+        ws.bip_vis_l[l] = 0u8
+    }
+    for r in 0u64..n_right {
+        ws.bip_vis_r[r] = 0u8
+    }
+    let q_head = 0u64
+    let q_tail = 0u64
+    for l in 0u64..n_left {
+        if ws.bip_match_l[l] == INVALID_NODE {
+            ws.bip_vis_l[l] = 1u8
+            ws.bfs_queue[q_tail] = l.to_u32()
+            q_tail += 1u64
+        }
+    }
+    while q_head < q_tail {
+        let l = ws.bfs_queue[q_head].to_u64()
+        q_head += 1u64
+        let matched_r = ws.bip_match_l[l]
+        let row_base = l * n_right
+        for r in 0u64..n_right {
+            if adj[row_base + r] != 0u8 && matched_r != r.to_u32() && ws.bip_vis_r[r] == 0u8 {
+                ws.bip_vis_r[r] = 1u8
+                let ml = ws.bip_match_r[r]
+                if ml != INVALID_NODE && ws.bip_vis_l[ml.to_u64()] == 0u8 {
+                    ws.bip_vis_l[ml.to_u64()] = 1u8
+                    ws.bfs_queue[q_tail] = ml
+                    q_tail += 1u64
+                }
+            }
+        }
+    }
+
+    // Minimum vertex cover: C_L = L \ Z_L, C_R = Z_R.
+    let match_sz = 0u64
+    let matching_valid = true
+    let cov_l = 0u64
+    for l in 0u64..n_left {
+        let r_u32 = ws.bip_match_l[l]
+        if r_u32 != INVALID_NODE {
+            match_sz += 1u64
+            let r = r_u32.to_u64()
+            if r >= n_right || ws.bip_match_r[r].to_u64() != l || adj[l * n_right + r] == 0u8 {
+                matching_valid = false
+            }
+        }
+        if ws.bip_vis_l[l] == 0u8 {
+            ws.bip_cover_l[l] = 1u8
+            cov_l += 1u64
+        } else {
+            ws.bip_cover_l[l] = 0u8
+        }
+    }
+    let cov_r = 0u64
+    for r in 0u64..n_right {
+        if ws.bip_vis_r[r] == 1u8 {
+            ws.bip_cover_r[r] = 1u8
+            cov_r += 1u64
+        } else {
+            ws.bip_cover_r[r] = 0u8
+        }
+    }
+
+    let all_covered = true
+    for l in 0u64..n_left {
+        let row_base = l * n_right
+        for r in 0u64..n_right {
+            if adj[row_base + r] != 0u8 {
+                if ws.bip_cover_l[l] == 0u8 && ws.bip_cover_r[r] == 0u8 {
+                    all_covered = false
+                }
+            }
+        }
+    }
+
+    let cov_total = cov_l + cov_r
+    KonigResult {
+        n_left: n_left,
+        n_right: n_right,
+        matching_size: match_sz,
+        cover_left_size: cov_l,
+        cover_right_size: cov_r,
+        cover_total_size: cov_total,
+        all_edges_covered: all_covered,
+        matching_valid: matching_valid,
+        konig_equal: matching_valid && all_covered && match_sz == cov_total,
+    }
+}
+
+/// Computes maximum cardinality bipartite matching and constructs a minimum vertex cover
+/// on an `n_left x n_right` adjacency matrix (`adj[l * n_right + r] != 0`), proving Konig's Theorem
+/// (`|M| == |C_L| + |C_R|`) with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn solve_bipartite_konig_into(
+    adj: Vec<u8>,
+    n_left: u64,
+    n_right: u64,
+    mut ws: AssignWorkspace,
+) -> Result<KonigResult, FlowError> {
+    if n_left == 0u64 || n_right == 0u64 || n_left > MAX_ASSIGN || n_right > MAX_ASSIGN {
+        return .Err(.InvalidAssignDim)
+    }
+    if adj.len() < n_left * n_right {
+        return .Err(.InvalidAssignDim)
+    }
+    .Ok(run_konig_core(adj, n_left, n_right, mut ws))
+}
+
+/// Constructs the tight equality subgraph (`dual_u[i] + dual_v[j] == costs[i, j]`) from the
+/// Hungarian duals currently stored in `ws` and verifies Konig's Theorem (`matching == cover == n`).
+@budget(max_heap_allocs: 0)
+pub fn verify_hungarian_equality_konig_into(
+    costs: Vec<i64>,
+    n: u64,
+    mode: AssignMode,
+    mut ws: AssignWorkspace,
+) -> Result<KonigResult, FlowError> {
+    if n == 0u64 || n > MAX_ASSIGN || costs.len() < n * n {
+        return .Err(.InvalidAssignDim)
+    }
+    let _ = mode
+    for i in 0u64..n {
+        let ui = ws.dual_u[i]
+        let row_base = i * n
+        for j in 0u64..n {
+            let tight = ui + ws.dual_v[j] == costs[row_base + j]
+            ws.eq_adj[row_base + j] = if tight { 1u8 } else { 0u8 }
+        }
+    }
+    // Run Konig directly against ws.eq_adj without borrowing ws twice via local scratch pass.
+    for l in 0u64..n {
+        ws.bip_match_l[l] = INVALID_NODE
+        ws.bip_vis_l[l] = 0u8
+        ws.bip_cover_l[l] = 0u8
+        ws.bip_match_r[l] = INVALID_NODE
+        ws.bip_vis_r[l] = 0u8
+        ws.bip_cover_r[l] = 0u8
+    }
+
+    for start_l in 0u64..n {
+        for r in 0u64..n {
+            ws.bip_vis_r[r] = 0u8
+            ws.bfs_parent_r[r] = INVALID_NODE
+        }
+        let q_head = 0u64
+        let q_tail = 0u64
+        ws.bfs_queue[q_tail] = start_l.to_u32()
+        q_tail += 1u64
+        let found_r = INVALID_NODE
+
+        while q_head < q_tail && found_r == INVALID_NODE {
+            let l_u32 = ws.bfs_queue[q_head]
+            q_head += 1u64
+            let l = l_u32.to_u64()
+            let row_base = l * n
+            for r in 0u64..n {
+                if ws.eq_adj[row_base + r] != 0u8 && ws.bip_vis_r[r] == 0u8 {
+                    ws.bip_vis_r[r] = 1u8
+                    ws.bfs_parent_r[r] = l_u32
+                    if ws.bip_match_r[r] == INVALID_NODE {
+                        found_r = r.to_u32()
+                        break
+                    } else {
+                        ws.bfs_queue[q_tail] = ws.bip_match_r[r]
+                        q_tail += 1u64
+                    }
+                }
+            }
+        }
+
+        if found_r != INVALID_NODE {
+            let cur_r = found_r
+            while cur_r != INVALID_NODE {
+                let cur_l = ws.bfs_parent_r[cur_r.to_u64()]
+                let prev_r = ws.bip_match_l[cur_l.to_u64()]
+                ws.bip_match_l[cur_l.to_u64()] = cur_r
+                ws.bip_match_r[cur_r.to_u64()] = cur_l
+                cur_r = prev_r
+            }
+        }
+    }
+
+    for l in 0u64..n {
+        ws.bip_vis_l[l] = 0u8
+        ws.bip_vis_r[l] = 0u8
+    }
+    let q_head = 0u64
+    let q_tail = 0u64
+    for l in 0u64..n {
+        if ws.bip_match_l[l] == INVALID_NODE {
+            ws.bip_vis_l[l] = 1u8
+            ws.bfs_queue[q_tail] = l.to_u32()
+            q_tail += 1u64
+        }
+    }
+    while q_head < q_tail {
+        let l = ws.bfs_queue[q_head].to_u64()
+        q_head += 1u64
+        let matched_r = ws.bip_match_l[l]
+        let row_base = l * n
+        for r in 0u64..n {
+            if ws.eq_adj[row_base + r] != 0u8 && matched_r != r.to_u32() && ws.bip_vis_r[r] == 0u8 {
+                ws.bip_vis_r[r] = 1u8
+                let ml = ws.bip_match_r[r]
+                if ml != INVALID_NODE && ws.bip_vis_l[ml.to_u64()] == 0u8 {
+                    ws.bip_vis_l[ml.to_u64()] = 1u8
+                    ws.bfs_queue[q_tail] = ml
+                    q_tail += 1u64
+                }
+            }
+        }
+    }
+
+    let match_sz = 0u64
+    let matching_valid = true
+    let cov_l = 0u64
+    let cov_r = 0u64
+    for l in 0u64..n {
+        let r_u32 = ws.bip_match_l[l]
+        if r_u32 != INVALID_NODE {
+            match_sz += 1u64
+            let r = r_u32.to_u64()
+            if r >= n || ws.bip_match_r[r].to_u64() != l || ws.eq_adj[l * n + r] == 0u8 {
+                matching_valid = false
+            }
+        }
+        if ws.bip_vis_l[l] == 0u8 {
+            ws.bip_cover_l[l] = 1u8
+            cov_l += 1u64
+        } else {
+            ws.bip_cover_l[l] = 0u8
+        }
+        if ws.bip_vis_r[l] == 1u8 {
+            ws.bip_cover_r[l] = 1u8
+            cov_r += 1u64
+        } else {
+            ws.bip_cover_r[l] = 0u8
+        }
+    }
+    let all_covered = true
+    for l in 0u64..n {
+        let row_base = l * n
+        for r in 0u64..n {
+            if ws.eq_adj[row_base + r] != 0u8 {
+                if ws.bip_cover_l[l] == 0u8 && ws.bip_cover_r[r] == 0u8 {
+                    all_covered = false
+                }
+            }
+        }
+    }
+    let cov_total = cov_l + cov_r
+    .Ok(KonigResult {
+        n_left: n,
+        n_right: n,
+        matching_size: match_sz,
+        cover_left_size: cov_l,
+        cover_right_size: cov_r,
+        cover_total_size: cov_total,
+        all_edges_covered: all_covered,
+        matching_valid: matching_valid,
+        konig_equal: matching_valid && all_covered && match_sz == cov_total,
+    })
+}
+
+// ===========================================================================
+// 7. Deterministic State Hashing & Preallocated Memory Footprint Accounting
+// ===========================================================================
+
+/// Computes a deterministic 64-bit FNV-1a state hash across `net` and `ws` with zero heap allocations.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn flow_state_hash(net: FlowNet, ws: FlowWorkspace) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, net.num_nodes)
+    h = fnv_mix_u64(h, net.num_edges)
+    for v in 0u64..net.num_nodes {
+        h = fnv_mix_i64(h, net.supply[v])
+        h = fnv_mix_i64(h, ws.pi[v])
+    }
+    for k in 0u64..net.num_edges {
+        let fwd = 2u64 * k
+        h = fnv_mix_u64(h, net.edge_from[fwd].to_u64())
+        h = fnv_mix_u64(h, net.edge_to[fwd].to_u64())
+        h = fnv_mix_i64(h, net.edge_cap[fwd])
+        h = fnv_mix_i64(h, net.edge_cost[fwd])
+        h = fnv_mix_i64(h, net.edge_flow[fwd])
+        h = fnv_mix_i64(h, net.edge_res_cap[fwd])
+    }
+    h = fnv_mix_u64(h, ws.trace_len)
+    h = fnv_mix_u64(h, ws.trace_total)
+    for i in 0u64..ws.trace_len {
+        let st = ws.trace_steps[i]
+        h = fnv_mix_u64(h, st.step_index.to_u64())
+        h = fnv_mix_i64(h, st.flow_sent)
+        h = fnv_mix_i64(h, st.path_cost)
+        h = fnv_mix_i64(h, st.cumulative_cost)
+        h = fnv_mix_u64(h, st.bottleneck_edge.to_u64())
+    }
+    h
+}
+
+/// Computes a deterministic 64-bit FNV-1a state hash across the Hungarian assignment state in `ws`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn assign_state_hash(ws: AssignWorkspace) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, ws.last_n)
+    for i in 0u64..ws.last_n {
+        h = fnv_mix_u64(h, ws.row_match[i].to_u64())
+        h = fnv_mix_u64(h, ws.col_match[i].to_u64())
+        h = fnv_mix_i64(h, ws.dual_u[i])
+        h = fnv_mix_i64(h, ws.dual_v[i])
+    }
+    h
+}
+
+/// Computes the exact preallocated memory footprint in bytes of `net` and `ws` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn flow_footprint_bytes(net: FlowNet, ws: FlowWorkspace) -> u64 {
+    let _ = net
+    let _ = ws
+    // FlowNet: MAX_NODES * (u32 + i64 = 12B) + MAX_RES_EDGES * (4*u32 + 4*i64 + u8 = 49B) + header
+    let net_bytes = 256u64 + MAX_NODES * 12u64 + MAX_RES_EDGES * 49u64
+    // FlowWorkspace:
+    //   AUX_MAX_NODES * (3*i64 + 5*u32 = 44B)
+    // + AUX_MAX_RES_EDGES * (4*u32 + 4*i64 = 48B)
+    // + MAX_EDGES * 1B
+    // + MAX_TRACE_STEPS * (4*i64 + 3*u32 = 44B) + header
+    let ws_bytes = 512u64
+        + AUX_MAX_NODES * 44u64
+        + AUX_MAX_RES_EDGES * 48u64
+        + MAX_EDGES
+        + MAX_TRACE_STEPS * 44u64
+    net_bytes + ws_bytes
+}
+
+/// Computes the exact preallocated memory footprint in bytes of `AssignWorkspace` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn assign_footprint_bytes(ws: AssignWorkspace) -> u64 {
+    let _ = ws
+    // ASSIGN_STRIDE * (3*i64 + 2*u32 + u8 = 33B)
+    // + MAX_ASSIGN * (2*i64 + 6*u32 + 4*u8 = 44B)
+    // + ASSIGN_MAT_CAP * 1B + header
+    256u64 + ASSIGN_STRIDE * 33u64 + MAX_ASSIGN * 44u64 + ASSIGN_MAT_CAP
+}
