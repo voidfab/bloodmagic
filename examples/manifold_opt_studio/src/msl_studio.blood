@@ -1,0 +1,1442 @@
+// SPDX-License-Identifier: MIT
+namespace manifold_opt_studio
+
+pub const MSL_RAYMARCH_OPT: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct MoUniforms {
+    uint width;
+    uint height;
+    uint stage_id;
+    float time_s;
+
+    float cam_yaw;
+    float cam_pitch;
+    float cam_dist;
+    float reduced_motion;
+
+    float bloom_strength;
+    float ca_strength;
+    float grain_strength;
+    float transition_alpha;
+
+    uint count_a;
+    uint count_b;
+    uint count_c;
+    uint count_d;
+
+    // Stage 0: bm_ipm_qp
+    float4 s0_pq;         // P00, P01, P11, q0
+    float4 s0_qopt;       // q1, xopt0, xopt1, f_opt
+    float4 s0_path[16];   // (x0, f_scaled, x1, mu_norm)
+    float4 s0_walls[6];   // (g0, g1, h, active_dual_z)
+
+    // Stage 1: bm_admm_cone
+    float4 s1_query;      // (v0, t, v1, ortho_err)
+    float4 s1_proj_k;     // (v0, t, v1, norm_k)
+    float4 s1_proj_kp;    // (v0, t, v1, norm_kp)
+    float4 s1_socp_opt;   // (v0, t, v1, rho)
+    float4 s1_spiral[24]; // (v0, t, v1, res_norm)
+
+    // Stage 2: bm_mip_bnb
+    float4 s2_lp_opt;     // (x0, x1, x2, lp_obj)
+    float4 s2_mip_opt;    // (x0, x1, x2, mip_obj)
+    float4 s2_planes[8];  // (a0, a1, a2, rhs)
+    float4 s2_cuts[6];    // (a0, a1, a2, rhs)
+    float4 s2_lattice[32];// (x0, x1, x2, flags)
+    float4 s2_bnb[24];    // (x, y, z, kind)
+
+    // Stage 3: bm_mincost_flow
+    float4 s3_nodes[12];  // (x, pi_h, z, role)
+    float4 s3_edges[24];  // (from_i, to_i, flow_ratio, cost_norm)
+    float4 s3_assign[6];  // (left_i, right_i, dual_u, dual_v)
+};
+
+// =========================================================================
+// Analytic Optical & SDF Helpers
+// =========================================================================
+static inline float mo_hash21(float2 p) {
+    p = fract(p * float2(234.34f, 435.345f));
+    p += dot(p, p + 34.23f);
+    return fract(p.x * p.y);
+}
+
+static inline float mo_fresnel(float ndotv, float f0) {
+    return f0 + (1.0f - f0) * pow(clamp(1.0f - ndotv, 0.0f, 1.0f), 4.5f);
+}
+
+static inline float3 mo_irid(float phase) {
+    return 0.52f + 0.48f * float3(
+        cos(phase + 0.0f),
+        cos(phase + 1.95f),
+        cos(phase + 4.10f)
+    );
+}
+
+// Fast ray-bounding-sphere test (for early-out culling of analytic volumetric loops)
+static inline bool mo_hit_sphere(float3 ro, float3 rd, float3 center, float radius) {
+    float3 oc = ro - center;
+    float b = dot(oc, rd);
+    float c = dot(oc, oc) - radius * radius;
+    return (b * b - c) >= 0.0f;
+}
+
+// Velvety deep-obsidian museum studio backdrop (linear HDR — rich blacks, tight specular softboxes!)
+static inline float3 mo_studio_sky(float3 rd, uint stage_id) {
+    float3 zenith = float3(0.0014f, 0.0022f, 0.0052f);
+    float3 horizon = float3(0.0055f, 0.0105f, 0.0220f);
+    if (stage_id == 0u) {
+        horizon = float3(0.0090f, 0.0080f, 0.0170f);
+    } else if (stage_id == 1u) {
+        horizon = float3(0.0040f, 0.0110f, 0.0240f);
+    } else if (stage_id == 2u) {
+        horizon = float3(0.0095f, 0.0065f, 0.0165f);
+    } else {
+        horizon = float3(0.0038f, 0.0108f, 0.0195f);
+    }
+    float3 col = mix(horizon, zenith, pow(clamp(rd.y * 1.35f + 0.12f, 0.0f, 1.0f), 0.72f));
+
+    // Tight studio key softbox (warm champagne-gold) for crisp glass/metal reflections
+    float3 l_key = normalize(float3(0.62f, 0.58f, 0.52f));
+    float key_lobe = pow(max(dot(rd, l_key), 0.0f), 42.0f);
+    float key_wide = pow(max(dot(rd, l_key), 0.0f), 7.0f);
+    col += float3(1.00f, 0.76f, 0.44f) * (key_lobe * 0.52f + key_wide * 0.024f);
+
+    // Counter rim softbox (electric sapphire-cyan)
+    float3 l_rim = normalize(float3(-0.74f, 0.36f, -0.56f));
+    float rim_lobe = pow(max(dot(rd, l_rim), 0.0f), 36.0f);
+    float rim_wide = pow(max(dot(rd, l_rim), 0.0f), 6.5f);
+    col += float3(0.18f, 0.72f, 1.00f) * (rim_lobe * 0.44f + rim_wide * 0.020f);
+
+    // Crisp overhead architectural light strip (shows as a sleek reflection bar on glass & metal!)
+    float strip = exp(-pow(rd.y - 0.76f, 2.0f) * 48.0f) * exp(-pow(rd.x, 2.0f) * 8.0f);
+    col += float3(0.45f, 0.72f, 1.00f) * strip * 0.32f;
+
+    // Subtle atmospheric horizon mist glow
+    float mist = exp(-fabs(rd.y + 0.03f) * 11.0f);
+    col += mix(float3(0.018f, 0.048f, 0.088f), float3(0.085f, 0.042f, 0.014f), (stage_id == 0u || stage_id == 2u) ? 0.45f : 0.16f) * mist * 0.42f;
+    return col;
+}
+
+// Analytic closest approach distance between ray [0, tmax] and 3D segment [a, b].
+// Returns float3(min_dist, ray_t, seg_u).
+static inline float3 mo_ray_seg(float3 ro, float3 rd, float3 a, float3 b, float tmax) {
+    float3 ba = b - a;
+    float3 oa = ro - a;
+    float baba = max(dot(ba, ba), 1e-6f);
+    float rdb = dot(rd, ba);
+    float rdo = dot(rd, oa);
+    float bao = dot(ba, oa);
+    float denom = max(baba - rdb * rdb, 1e-6f);
+    float s = clamp((baba * (-rdo) + rdb * bao) / denom, 0.0f, tmax);
+    float u = clamp((bao + s * rdb) / baba, 0.0f, 1.0f);
+    s = clamp(dot((a + ba * u) - ro, rd), 0.0f, tmax);
+    float3 d = (ro + rd * s) - (a + ba * u);
+    return float3(length(d), s, u);
+}
+
+// Analytic closest approach between ray [0, tmax] and 3D point p.
+// Returns float2(dist, ray_t).
+static inline float2 mo_ray_pt(float3 ro, float3 rd, float3 p, float tmax) {
+    float s = clamp(dot(p - ro, rd), 0.0f, tmax);
+    float3 d = (ro + rd * s) - p;
+    return float2(length(d), s);
+}
+
+// =========================================================================
+// STAGE 0: CENTRAL PATH (bm_ipm_qp)
+// Deep-obsidian anodized convex paraboloid valley + etched luminous iso-rings +
+// translucent frosted-glass constraint hyperplanes + molten-gold Mehrotra arc
+// =========================================================================
+static inline float s0_quad_val(float2 xz, constant MoUniforms& u) {
+    float P00 = u.s0_pq.x;
+    float P01 = u.s0_pq.y;
+    float P11 = u.s0_pq.z;
+    float q0 = u.s0_pq.w;
+    float q1 = u.s0_qopt.x;
+    return 0.5f * (P00 * xz.x * xz.x + 2.0f * P01 * xz.x * xz.y + P11 * xz.y * xz.y) + q0 * xz.x + q1 * xz.y;
+}
+
+static inline float s0_valley_y(float2 xz, constant MoUniforms& u) {
+    float f = s0_quad_val(xz, u) - u.s0_qopt.w;
+    float r = length(xz);
+    float bowl = -0.90f + log(1.0f + max(f, -0.35f) * 0.48f + 0.36f) * 0.80f;
+    // Sleek gently-tapered obsidian architectural stadium fading smoothly into the dark studio floor
+    float drop = smoothstep(2.20f, 3.30f, r);
+    return mix(bowl, -0.86f, drop);
+}
+
+static inline float3 s0_valley_normal(float2 xz, constant MoUniforms& u) {
+    float e = 0.004f;
+    float hx = s0_valley_y(xz + float2(e, 0.0f), u) - s0_valley_y(xz - float2(e, 0.0f), u);
+    float hz = s0_valley_y(xz + float2(0.0f, e), u) - s0_valley_y(xz - float2(0.0f, e), u);
+    return normalize(float3(-hx, 2.0f * e, -hz));
+}
+
+static inline float s0_feasible_dist(float2 xz, constant MoUniforms& u) {
+    float md = -1e5f;
+    uint nw = min(u.count_b, 6u);
+    for (uint i = 0u; i < nw; ++i) {
+        float4 w = u.s0_walls[i];
+        float wn = max(length(w.xy), 1e-5f);
+        float d = (dot(w.xy, xz) - w.z) / wn;
+        md = max(md, d);
+    }
+    return md;
+}
+
+static inline float4 render_stage0(float3 ro, float3 rd, constant MoUniforms& u) {
+    float t = 0.25f;
+    float t_hit = 24.0f;
+    bool hit = false;
+    float prev_t = t;
+    for (uint i = 0u; i < 76u && t < 20.0f; ++i) {
+        float3 p = ro + rd * t;
+        if (p.y > 1.35f && rd.y > 0.0f) break;
+        float h = p.y - s0_valley_y(p.xz, u);
+        if (h < 0.002f) {
+            float a = prev_t;
+            float b = t;
+            for (uint k = 0u; k < 5u; ++k) {
+                float mid = 0.5f * (a + b);
+                float3 pm = ro + rd * mid;
+                if (pm.y - s0_valley_y(pm.xz, u) < 0.0f) b = mid; else a = mid;
+            }
+            t_hit = 0.5f * (a + b);
+            hit = true;
+            break;
+        }
+        prev_t = t;
+        t += clamp(h * 0.46f, 0.025f, 0.36f);
+    }
+
+    float3 col = mo_studio_sky(rd, 0u);
+    float glow_mask = 0.0f;
+
+    float3 opt_pos = float3(u.s0_qopt.y, s0_valley_y(u.s0_qopt.yz, u) + 0.08f, u.s0_qopt.z);
+    uint path_n = min(u.count_a, 16u);
+    uint wall_n = min(u.count_b, 6u);
+
+    if (hit) {
+        float3 p = ro + rd * t_hit;
+        float3 n = s0_valley_normal(p.xz, u);
+        float3 v = -rd;
+        float ndotv = max(dot(n, v), 0.0f);
+        float fres = mo_fresnel(ndotv, 0.07f);
+
+        float r_xz = length(p.xz);
+        float dish_mask = smoothstep(2.95f, 2.15f, r_xz);
+        float f_rel = max(s0_quad_val(p.xz, u) - u.s0_qopt.w, 0.0f);
+        float feas_d = s0_feasible_dist(p.xz, u);
+        bool inside_feas = (feas_d <= 0.0f);
+
+        // Deep-obsidian anodized metallic paraboloid
+        float ang = atan2(p.z, p.x);
+        float brush = 0.90f + 0.10f * sin(ang * 56.0f + r_xz * 18.0f);
+        float3 base_albedo = inside_feas
+            ? float3(0.016f, 0.024f, 0.044f) * brush
+            : float3(0.007f, 0.010f, 0.019f) * brush;
+        base_albedo = mix(float3(0.004f, 0.006f, 0.012f), base_albedo, dish_mask);
+
+        // Crisp etched luminous iso-energy contour rings (distance-aware AA!)
+        float aa_w = 0.014f + t_hit * 0.004f;
+        float level = sqrt(f_rel + 0.06f) * 3.10f;
+        float ring_line = smoothstep(aa_w + 0.022f, 0.004f, fabs(fract(level) - 0.5f));
+        float major_line = smoothstep(aa_w + 0.014f, 0.003f, fabs(fract(level * 0.25f) - 0.5f));
+        float2 gx = fabs(fract(p.xz * 2.0f + 0.5f) - 0.5f);
+        float grid = (smoothstep(0.018f, 0.003f, gx.x) + smoothstep(0.018f, 0.003f, gx.y)) * 0.16f;
+        float dish_rim = exp(-fabs(r_xz - 2.38f) * 32.0f);
+
+        float3 ring_col = mix(float3(1.00f, 0.66f, 0.16f), float3(0.14f, 0.72f, 1.00f), clamp(f_rel * 0.18f, 0.0f, 1.0f));
+        float feas_boost = (inside_feas ? 1.0f : 0.28f) * dish_mask;
+
+        // Crisp metallic studio shading
+        float3 l_key = normalize(float3(0.58f, 0.78f, 0.45f));
+        float3 l_rim = normalize(float3(-0.72f, 0.46f, -0.52f));
+        float ndl1 = max(dot(n, l_key), 0.0f);
+        float ndl2 = max(dot(n, l_rim), 0.0f);
+        float sp1 = pow(max(dot(n, normalize(l_key + v)), 0.0f), 56.0f);
+        float sp2 = pow(max(dot(n, normalize(l_rim + v)), 0.0f), 36.0f);
+        float3 refl = mo_studio_sky(reflect(rd, n), 0u);
+
+        float3 lit = base_albedo * (0.35f + ndl1 * 1.10f * float3(1.0f, 0.86f, 0.68f) + ndl2 * 0.55f * float3(0.24f, 0.76f, 1.0f));
+        lit += float3(1.0f, 0.84f, 0.58f) * sp1 * 0.34f;
+        lit += float3(0.24f, 0.80f, 1.0f) * sp2 * 0.26f;
+        lit += refl * fres * 0.68f;
+
+        float3 contour_emit = ring_col * (ring_line * 0.36f + major_line * 0.62f) * feas_boost;
+        contour_emit += float3(0.12f, 0.42f, 0.68f) * (grid * feas_boost * 0.28f + dish_rim * 0.38f);
+
+        // Razor-crisp glowing floor seam where each constraint glass blade slices the valley!
+        float3 seam_emit = float3(0.0f);
+        if (feas_d < 0.36f && dish_mask > 0.1f) {
+            for (uint i = 0u; i < wall_n; ++i) {
+                float4 w = u.s0_walls[i];
+                float wn = max(length(w.xy), 1e-5f);
+                float wd = (dot(w.xy, p.xz) - w.z) / wn;
+                float seam = exp(-fabs(wd) * 44.0f);
+                float wide_seam = exp(-fabs(wd) * 9.0f);
+                bool active_w = (w.w > 0.02f);
+                float3 wc = active_w ? float3(1.00f, 0.52f, 0.10f) : float3(0.14f, 0.76f, 1.00f);
+                seam_emit += wc * (seam * (active_w ? 1.15f : 0.68f) + wide_seam * (active_w ? 0.14f : 0.07f));
+            }
+        }
+
+        // Warm molten-gold bounce light from central path beads onto the dark metallic obsidian floor
+        float3 path_light = float3(0.0f);
+        for (uint k = 0u; k < path_n; ++k) {
+            float3 bp = u.s0_path[k].xyz;
+            float3 lv = bp - p;
+            float d2 = dot(lv, lv) + 0.06f;
+            float att = 1.0f / (1.0f + d2 * 9.5f);
+            float3 ld = normalize(lv);
+            float diff = max(dot(n, ld), 0.0f);
+            float sp = pow(max(dot(n, normalize(ld + v)), 0.0f), 32.0f);
+            float weight = (k + 1u == path_n) ? 0.72f : 0.14f;
+            float3 bc = mix(float3(1.00f, 0.46f, 0.08f), float3(1.00f, 0.80f, 0.32f), float(k) / max(float(path_n - 1u), 1.0f));
+            path_light += bc * weight * att * (0.20f + 0.65f * diff + 0.75f * sp);
+        }
+
+        // Subtle golden ripple ring around exact KKT optimum
+        float d_opt = length(p.xz - u.s0_qopt.yz);
+        float ripple = exp(-d_opt * 3.6f) * smoothstep(0.08f, 0.01f, fabs(fract(d_opt * 4.5f - u.time_s * 0.7f) - 0.5f));
+        float3 opt_floor = float3(1.00f, 0.72f, 0.22f) * ripple * 0.48f;
+
+        lit += contour_emit + seam_emit + path_light + opt_floor;
+        glow_mask += clamp(length(seam_emit) * 0.18f + length(path_light) * 0.14f, 0.0f, 0.55f);
+
+        float fog = 1.0f - exp(-max(t_hit - 5.2f, 0.0f) * 0.15f);
+        col = mix(lit, mo_studio_sky(rd, 0u), clamp(fog, 0.0f, 1.0f));
+    }
+
+    // Translucent frosted-glass constraint hyperplanes (crisp architectural glass, never milky!)
+    for (uint i = 0u; i < wall_n; ++i) {
+        float4 w = u.s0_walls[i];
+        float wn = max(length(w.xy), 1e-5f);
+        float3 n_wall = float3(w.x / wn, 0.0f, w.y / wn);
+        float h_n = w.z / wn;
+        float denom = dot(rd, n_wall);
+        if (fabs(denom) > 1e-4f) {
+            float tw = (h_n - dot(ro, n_wall)) / denom;
+            if (tw > 0.15f && tw < t_hit) {
+                float3 pw = ro + rd * tw;
+                float other_max = -1e5f;
+                for (uint j = 0u; j < wall_n; ++j) {
+                    if (j == i) continue;
+                    float4 wj = u.s0_walls[j];
+                    float wjn = max(length(wj.xy), 1e-5f);
+                    other_max = max(other_max, (dot(wj.xy, pw.xz) - wj.z) / wjn);
+                }
+                float y_floor = s0_valley_y(pw.xz, u);
+                float y_top = 0.72f;
+                if (other_max < 0.14f && pw.y >= y_floor - 0.01f && pw.y <= y_top) {
+                    float edge_fade = smoothstep(0.14f, -0.01f, other_max);
+                    float h_frac = clamp((pw.y - y_floor) / max(y_top - y_floor, 0.2f), 0.0f, 1.0f);
+                    float fres_w = pow(1.0f - fabs(denom), 2.8f);
+                    bool active_w = (w.w > 0.02f);
+
+                    float3 ir = mo_irid(h_frac * 4.2f + fres_w * 4.8f + float(i) * 1.1f + u.time_s * 0.25f);
+                    float3 glass_tint = active_w
+                        ? mix(float3(1.00f, 0.50f, 0.12f), float3(1.00f, 0.82f, 0.42f), fres_w)
+                        : mix(float3(0.12f, 0.58f, 0.96f), ir, 0.38f);
+
+                    float top_rim = exp(-fabs(pw.y - y_top) * 44.0f);
+                    float bot_seam = exp(-fabs(pw.y - y_floor) * 28.0f);
+                    float corner_rim = exp(-fabs(other_max) * 34.0f);
+
+                    float alpha = edge_fade * (0.045f + 0.17f * fres_w + 0.055f * (1.0f - h_frac));
+                    float3 glass_lit = glass_tint * (0.32f + 0.95f * fres_w);
+                    float3 rim_c = active_w ? float3(1.00f, 0.64f, 0.18f) : float3(0.24f, 0.82f, 1.00f);
+                    float3 rim_add = rim_c * (top_rim * 0.82f + bot_seam * 0.92f + corner_rim * 0.55f) * edge_fade;
+
+                    if (active_w) {
+                        float d_opt_w = length(pw - opt_pos);
+                        rim_add += float3(1.00f, 0.70f, 0.22f) * exp(-d_opt_w * 4.2f) * 0.42f * edge_fade;
+                    }
+
+                    col = mix(col, glass_lit, clamp(alpha, 0.0f, 0.52f)) + rim_add;
+                    glow_mask += (bot_seam * 0.35f + top_rim * 0.28f) * edge_fade;
+                }
+            }
+        }
+    }
+
+    // Molten-gold / white-hot volumetric Mehrotra central path filament (Catmull-Rom silky curve!)
+    float3 vol = float3(0.0f);
+    for (uint k = 0u; k + 1u < path_n; ++k) {
+        float3 p0 = u.s0_path[(k > 0u) ? (k - 1u) : 0u].xyz;
+        float3 p1 = u.s0_path[k].xyz;
+        float3 p2 = u.s0_path[k + 1u].xyz;
+        float3 p3 = u.s0_path[min(k + 2u, path_n - 1u)].xyz;
+        float3 prev_c = p1;
+        for (uint sub = 1u; sub <= 3u; ++sub) {
+            float st_u = float(sub) * 0.333333f;
+            float u2 = st_u * st_u;
+            float u3 = u2 * st_u;
+            float3 cur_c = 0.5f * ((2.0f * p1) + (-p0 + p2) * st_u + (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * u2 + (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * u3);
+            float3 rs = mo_ray_seg(ro, rd, prev_c, cur_c, t_hit);
+            float d = rs.x;
+            float progress = (float(k) + (float(sub - 1u) + rs.z) * 0.333333f) / max(float(path_n - 1u), 1.0f);
+            float core = exp(-d * d * 4800.0f);
+            float plasma = exp(-d * 34.0f) * 0.34f;
+            float aura = exp(-d * 9.0f) * 0.06f;
+            float pulse = 0.84f + 0.24f * sin(progress * 12.0f - u.time_s * 3.8f);
+            float3 fc = mix(float3(1.00f, 0.38f, 0.04f), float3(1.00f, 0.78f, 0.18f), progress);
+            vol += float3(1.00f, 0.95f, 0.78f) * core * 1.40f + fc * (plasma * pulse + aura);
+            glow_mask += core * 0.50f + plasma * 0.24f;
+            prev_c = cur_c;
+        }
+    }
+
+    // Distinct glowing iteration beads + radiant KKT optimum jewel
+    for (uint k = 0u; k < path_n; ++k) {
+        float3 bp = u.s0_path[k].xyz;
+        float2 rp = mo_ray_pt(ro, rd, bp, t_hit);
+        float d = rp.x;
+        bool is_opt = (k + 1u == path_n);
+        float r_core = is_opt ? 0.062f : 0.032f;
+        float core = smoothstep(r_core * 1.35f, r_core * 0.30f, d);
+        float halo = exp(-d * (is_opt ? 9.5f : 22.0f));
+        float3 bc = is_opt ? float3(1.00f, 0.76f, 0.22f) : float3(1.00f, 0.52f, 0.12f);
+        vol += float3(1.00f, 0.96f, 0.84f) * core * (is_opt ? 1.85f : 1.05f) + bc * halo * (is_opt ? 0.85f : 0.24f);
+        glow_mask += core * 0.65f + halo * (is_opt ? 0.50f : 0.14f);
+    }
+
+    return float4(col + vol, clamp(glow_mask, 0.0f, 1.8f));
+}
+
+// =========================================================================
+// STAGE 1: LORENTZ CONE (bm_admm_cone)
+// Refractive crystal Ice-Cone (||v||_2 <= t) + chromatic RGB dispersion +
+// cyan proj_K & ember-coral proj_{K*} lasers + 3D Moreau right-angle square +
+// real ADMM over-relaxed iterate spiral
+// =========================================================================
+static inline float s1_cone_sdf(float3 p) {
+    float t = p.y + 0.92f;
+    float r = length(p.xz);
+    float d_side = (r - t) * 0.70710678f;
+    float d_top = t - 1.76f;
+    float d_bot = -t;
+    return max(d_side, max(d_top, d_bot)) - 0.010f;
+}
+
+static inline float3 s1_cone_normal(float3 p) {
+    float e = 0.0015f;
+    float3 k0 = float3(1.0f, -1.0f, -1.0f);
+    float3 k1 = float3(-1.0f, -1.0f, 1.0f);
+    float3 k2 = float3(-1.0f, 1.0f, -1.0f);
+    float3 k3 = float3(1.0f, 1.0f, 1.0f);
+    return normalize(
+        k0 * s1_cone_sdf(p + k0 * e) +
+        k1 * s1_cone_sdf(p + k1 * e) +
+        k2 * s1_cone_sdf(p + k2 * e) +
+        k3 * s1_cone_sdf(p + k3 * e)
+    );
+}
+
+static inline float s1_plinth_sdf(float3 p) {
+    float d_floor = p.y + 1.32f;
+    float2 q = float2(length(p.xz) - 2.28f, fabs(p.y + 1.25f) - 0.065f);
+    float d_disk = length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - 0.020f;
+    return min(d_floor, d_disk);
+}
+
+static inline float3 s1_plinth_shade(float3 p, float3 rd, float3 q_pt, float3 pk_pt, float3 opt_pt, constant MoUniforms& u) {
+    float r = length(p.xz);
+    float3 n = float3(0.0f, 1.0f, 0.0f);
+    if (r > 2.24f && r < 2.38f && p.y > -1.30f) {
+        n = normalize(float3(p.x / max(r, 1e-4f), 0.72f, p.z / max(r, 1e-4f)));
+    }
+    float3 v = -rd;
+    float fres = mo_fresnel(max(dot(n, v), 0.0f), 0.07f);
+
+    float3 albedo = (r < 2.30f) ? float3(0.012f, 0.018f, 0.032f) : float3(0.005f, 0.007f, 0.014f);
+    float ring = smoothstep(0.022f, 0.004f, fabs(fract(r * 1.25f) - 0.5f)) * smoothstep(2.32f, 2.22f, r);
+    float rim_bevel = exp(-fabs(r - 2.28f) * 38.0f);
+
+    // Rich soft contact shadow under the floating crystal Lorentz cone
+    float contact_sh = smoothstep(0.0f, 1.48f, r);
+    float shadow = mix(0.22f, 1.0f, contact_sh);
+
+    // Prismatic chromatic caustic ring refracted onto the obsidian plinth!
+    float c_r = exp(-pow(r - 0.84f, 2.0f) * 14.0f);
+    float c_g = exp(-pow(r - 0.92f, 2.0f) * 15.0f);
+    float c_b = exp(-pow(r - 1.01f, 2.0f) * 14.0f);
+    float ang = atan2(p.z, p.x);
+    float shimmer = 0.62f + 0.38f * sin(ang * 6.0f + u.time_s * 1.4f);
+    float3 caustic = float3(c_r * 0.44f, c_g * 0.68f, c_b * 1.05f) * shimmer * 0.36f;
+
+    float3 refl = mo_studio_sky(reflect(rd, n), 1u);
+    float3 col = albedo * shadow + refl * fres * (0.72f * shadow + 0.16f);
+    col += float3(0.14f, 0.72f, 1.00f) * (ring * 0.15f + rim_bevel * 0.46f);
+    col += caustic;
+
+    float3 d1 = q_pt - p;
+    col += float3(1.00f, 0.34f, 0.14f) * (0.28f / (1.0f + dot(d1, d1) * 3.0f));
+    float3 d2 = pk_pt - p;
+    col += float3(0.10f, 0.86f, 1.00f) * (0.30f / (1.0f + dot(d2, d2) * 2.8f));
+    float3 d3 = opt_pt - p;
+    col += float3(1.00f, 0.72f, 0.18f) * (0.24f / (1.0f + dot(d3, d3) * 2.8f));
+    return col;
+}
+
+static inline float4 render_stage1(float3 ro, float3 rd, constant MoUniforms& u) {
+    float3 apex = float3(0.0f, -0.92f, 0.0f);
+    float3 q_pt = u.s1_query.xyz;
+    float3 pk_pt = u.s1_proj_k.xyz;
+    float3 opt_pt = u.s1_socp_opt.xyz;
+
+    // 1. Intersect plinth/floor
+    float t_bg = 24.0f;
+    bool hit_plinth = false;
+    {
+        float t = 0.2f;
+        for (uint i = 0u; i < 48u && t < 20.0f; ++i) {
+            float d = s1_plinth_sdf(ro + rd * t);
+            if (d < 0.002f) {
+                t_bg = t;
+                hit_plinth = true;
+                break;
+            }
+            t += max(d * 0.88f, 0.02f);
+        }
+    }
+
+    float3 bg_col = mo_studio_sky(rd, 1u);
+    if (hit_plinth) {
+        float3 pp = ro + rd * t_bg;
+        float3 pc = s1_plinth_shade(pp, rd, q_pt, pk_pt, opt_pt, u);
+        float fog = 1.0f - exp(-max(t_bg - 5.0f, 0.0f) * 0.15f);
+        bg_col = mix(pc, bg_col, clamp(fog, 0.0f, 1.0f));
+    }
+
+    // 2. Raymarch refractive crystal Lorentz Ice-Cone (with bounding sphere cull!)
+    float t_cone = 0.1f;
+    bool hit_cone = false;
+    if (mo_hit_sphere(ro, rd, float3(0.0f, 0.10f, 0.0f), 2.25f)) {
+        for (uint i = 0u; i < 64u && t_cone < min(t_bg, 14.0f); ++i) {
+            float d = s1_cone_sdf(ro + rd * t_cone);
+            if (d < 0.0015f) {
+                hit_cone = true;
+                break;
+            }
+            t_cone += max(d * 0.74f, 0.012f);
+        }
+    }
+
+    float3 col = bg_col;
+    float glow_mask = 0.0f;
+
+    if (hit_cone) {
+        float3 p = ro + rd * t_cone;
+        float3 n = s1_cone_normal(p);
+        float3 v = -rd;
+        float ndotv = max(dot(n, v), 0.0f);
+        float fres = mo_fresnel(ndotv, 0.06f);
+
+        // True RGB chromatic dispersion refraction through the crystal Lorentz cone!
+        float3 refr_r = refract(rd, n, 1.0f / 1.42f);
+        float3 refr_g = refract(rd, n, 1.0f / 1.52f);
+        float3 refr_b = refract(rd, n, 1.0f / 1.64f);
+
+        float t_in = 0.07f;
+        for (uint k = 0u; k < 18u; ++k) {
+            float d_in = -s1_cone_sdf(p + refr_g * t_in);
+            if (d_in < 0.005f) break;
+            t_in += max(d_in * 0.78f, 0.035f);
+        }
+        float3 p_exit = p + refr_g * t_in;
+        float3 n_exit = -s1_cone_normal(p_exit);
+        float3 out_r = refract(refr_r, n_exit, 1.42f);
+        float3 out_g = refract(refr_g, n_exit, 1.52f);
+        float3 out_b = refract(refr_b, n_exit, 1.64f);
+        if (length(out_r) < 0.1f) out_r = reflect(refr_r, n_exit);
+        if (length(out_g) < 0.1f) out_g = reflect(refr_g, n_exit);
+        if (length(out_b) < 0.1f) out_b = reflect(refr_b, n_exit);
+
+        float3 sky_r = mo_studio_sky(normalize(out_r), 1u);
+        float3 sky_g = mo_studio_sky(normalize(out_g), 1u);
+        float3 sky_b = mo_studio_sky(normalize(out_b), 1u);
+        float3 disp_bg = float3(sky_r.r * 1.4f, sky_g.g * 1.25f, sky_b.b * 1.55f);
+
+        if (out_g.y < -0.05f) {
+            float tp = (-1.18f - p_exit.y) / out_g.y;
+            if (tp > 0.0f && tp < 8.0f) {
+                float3 pp = p_exit + out_g * tp;
+                float3 pr = s1_plinth_shade(pp, out_g, q_pt, pk_pt, opt_pt, u);
+                disp_bg = mix(disp_bg, pr * 1.35f, 0.72f);
+            }
+        }
+
+        // Deep glacial sapphire-teal crystal interior + sharp chromatic rim iridescence
+        float3 absorb = exp(-float3(0.68f, 0.22f, 0.08f) * t_in * 0.92f);
+        float3 glass_int = disp_bg * absorb + float3(0.015f, 0.068f, 0.115f) * (1.0f - exp(-t_in * 0.75f));
+
+        float3 refl = mo_studio_sky(reflect(rd, n), 1u);
+        float3 l_key = normalize(float3(0.62f, 0.72f, 0.48f));
+        float3 l_rim = normalize(float3(-0.74f, 0.38f, -0.54f));
+        float sp_k = pow(max(dot(n, normalize(l_key + v)), 0.0f), 110.0f);
+        float sp_r = pow(max(dot(n, normalize(l_rim + v)), 0.0f), 72.0f);
+
+        float t_cone_h = p.y + 0.92f;
+        float lat_line = smoothstep(0.022f, 0.003f, fabs(fract(t_cone_h * 2.5f) - 0.5f));
+        float ang = atan2(p.z, p.x);
+        float mer_line = smoothstep(0.026f, 0.004f, fabs(fract(ang * (12.0f / 6.2831853f)) - 0.5f)) * smoothstep(0.10f, 0.38f, t_cone_h);
+        float top_edge = exp(-fabs(t_cone_h - 1.76f) * 38.0f);
+        float apex_glow = exp(-length(p - apex) * 7.5f);
+
+        float3 irid_rim = mo_irid(fres * 5.8f + t_cone_h * 2.6f + u.time_s * 0.32f);
+        float3 crystal = mix(glass_int, refl * 1.45f + irid_rim * 0.38f, clamp(fres * 0.88f + 0.08f, 0.0f, 0.94f));
+        crystal += float3(1.00f, 0.94f, 0.84f) * sp_k * 1.25f;
+        crystal += float3(0.24f, 0.84f, 1.00f) * sp_r * 0.88f;
+        crystal += float3(0.24f, 0.88f, 1.00f) * (lat_line * 0.16f + mer_line * 0.12f + top_edge * 0.72f);
+        crystal += float3(0.45f, 0.94f, 1.00f) * apex_glow * 0.55f;
+
+        // Crisp illuminated spot where Moreau beam hits cone surface & SOCP optimum
+        float d_pk = length(p - pk_pt);
+        crystal += float3(0.10f, 0.92f, 1.00f) * exp(-d_pk * 7.5f) * 0.72f;
+        float d_op = length(p - opt_pt);
+        crystal += float3(1.00f, 0.72f, 0.18f) * exp(-d_op * 7.5f) * 0.72f;
+
+        col = crystal;
+        glow_mask += top_edge * 0.35f + fres * 0.22f + exp(-d_pk * 7.5f) * 0.38f + exp(-d_op * 7.5f) * 0.38f;
+    }
+
+    // 3. Hovering exterior query orb x (sculpted metallic-pearl sphere with warm ember Fresnel!)
+    {
+        float3 oc = ro - q_pt;
+        float b = dot(oc, rd);
+        float c = dot(oc, oc) - 0.115f * 0.115f;
+        float disc = b * b - c;
+        if (disc > 0.0f) {
+            float ts = -b - sqrt(disc);
+            if (ts > 0.1f && ts < t_bg) {
+                float3 ps = ro + rd * ts;
+                float3 ns = normalize(ps - q_pt);
+                float ndv = max(dot(ns, -rd), 0.0f);
+                float fres_s = mo_fresnel(ndv, 0.14f);
+                float ndl = max(dot(ns, normalize(float3(0.55f, 0.80f, 0.40f))), 0.0f);
+                float sp = pow(max(dot(ns, normalize(normalize(float3(0.55f, 0.80f, 0.40f)) - rd)), 0.0f), 64.0f);
+                float3 sc = float3(0.18f, 0.22f, 0.30f) * (0.35f + 0.95f * ndl)
+                    + mo_studio_sky(reflect(rd, ns), 1u) * fres_s * 1.15f
+                    + float3(1.00f, 0.92f, 0.84f) * sp * 1.35f
+                    + float3(1.00f, 0.40f, 0.18f) * fres_s * 0.95f;
+                col = sc;
+                glow_mask += 0.45f;
+            }
+        }
+    }
+
+    // 4. Opposing Cyan (proj_K) & Ember-Coral (proj_{K*}) Volumetric Laser Beams + 3D Moreau Right-Angle Square!
+    float3 vol = float3(0.0f);
+
+    // Saturated electric-cyan beam: apex -> proj_K(x)
+    {
+        float3 rs = mo_ray_seg(ro, rd, apex, pk_pt, t_bg);
+        float d = rs.x;
+        float core = exp(-d * d * 4800.0f);
+        float beam = exp(-d * 32.0f) * 0.62f;
+        float haze = exp(-d * 8.5f) * 0.11f;
+        float pulse = 0.84f + 0.24f * sin(rs.z * 14.0f - u.time_s * 4.2f);
+        vol += float3(0.80f, 0.98f, 1.00f) * core * 1.55f + float3(0.04f, 0.82f, 1.00f) * (beam * pulse + haze);
+        glow_mask += core * 0.65f + beam * 0.35f;
+    }
+
+    // Saturated ember-coral beam: proj_K(x) -> exterior query orb x (exact polar vector proj_{K*}(x)!)
+    {
+        float3 rs = mo_ray_seg(ro, rd, pk_pt, q_pt, t_bg);
+        float d = rs.x;
+        float core = exp(-d * d * 4800.0f);
+        float beam = exp(-d * 32.0f) * 0.68f;
+        float haze = exp(-d * 8.5f) * 0.12f;
+        float pulse = 0.84f + 0.24f * sin(rs.z * 14.0f + u.time_s * 4.2f);
+        vol += float3(1.00f, 0.90f, 0.78f) * core * 1.55f + float3(1.00f, 0.28f, 0.10f) * (beam * pulse + haze);
+        glow_mask += core * 0.65f + beam * 0.35f;
+    }
+
+    // Razor-crisp 3D Moreau Right-Angle Square right on the cone surface at pk_pt!
+    {
+        float3 u_k = normalize(apex - pk_pt);
+        float3 u_p = normalize(q_pt - pk_pt);
+        float sz = 0.24f;
+        float3 p1 = pk_pt + u_k * sz;
+        float3 p2 = pk_pt + u_k * sz + u_p * sz;
+        float3 p3 = pk_pt + u_p * sz;
+        float3 r1 = mo_ray_seg(ro, rd, p1, p2, t_bg);
+        float3 r2 = mo_ray_seg(ro, rd, p2, p3, t_bg);
+        float d_sq = min(r1.x, r2.x);
+        float sq_core = exp(-d_sq * d_sq * 6400.0f);
+        float sq_glow = exp(-d_sq * 36.0f) * 0.58f;
+        vol += float3(1.00f, 0.92f, 0.55f) * (sq_core * 1.85f + sq_glow);
+        glow_mask += sq_core * 0.60f + sq_glow * 0.30f;
+
+        // Crisp jewel node at proj_K(x)
+        float2 rp = mo_ray_pt(ro, rd, pk_pt, t_bg);
+        vol += float3(0.85f, 0.99f, 1.00f) * smoothstep(0.055f, 0.015f, rp.x) * 1.45f
+            + float3(0.08f, 0.88f, 1.00f) * exp(-rp.x * 16.0f) * 0.65f;
+    }
+
+    // 5. Real ADMM over-relaxed iterate spiral gliding along the Lorentz cone to SOCP optimum!
+    uint sp_n = min(u.count_a, 24u);
+    if (mo_hit_sphere(ro, rd, float3(0.0f, 0.35f, 0.0f), 2.15f)) {
+        for (uint k = 0u; k + 1u < sp_n; ++k) {
+            float3 a = u.s1_spiral[k].xyz;
+            float3 b = u.s1_spiral[k + 1u].xyz;
+            float3 rs = mo_ray_seg(ro, rd, a, b, t_bg);
+            float d = rs.x;
+            float frac = (float(k) + rs.z) / max(float(sp_n - 1u), 1.0f);
+            float core = exp(-d * d * 5600.0f);
+            float ribbon = exp(-d * 38.0f) * 0.44f;
+            float3 sc = mix(float3(1.00f, 0.56f, 0.10f), float3(0.16f, 0.96f, 0.62f), frac);
+            vol += float3(1.00f, 0.96f, 0.84f) * core * 1.15f + sc * ribbon;
+            glow_mask += core * 0.42f + ribbon * 0.22f;
+        }
+        for (uint k = 0u; k < sp_n; k += 2u) {
+            float2 rp = mo_ray_pt(ro, rd, u.s1_spiral[k].xyz, t_bg);
+            float frac = float(k) / max(float(sp_n - 1u), 1.0f);
+            float3 sc = mix(float3(1.00f, 0.62f, 0.14f), float3(0.20f, 0.98f, 0.66f), frac);
+            vol += float3(1.00f, 0.96f, 0.86f) * smoothstep(0.036f, 0.010f, rp.x) * 1.05f + sc * exp(-rp.x * 24.0f) * 0.32f;
+        }
+    }
+    // Glowing golden SOCP optimum jewel
+    {
+        float2 rop = mo_ray_pt(ro, rd, opt_pt, t_bg);
+        float d = rop.x;
+        vol += float3(1.00f, 0.96f, 0.82f) * smoothstep(0.068f, 0.018f, d) * 1.85f
+            + float3(1.00f, 0.72f, 0.16f) * exp(-d * 11.0f) * 0.78f;
+        glow_mask += exp(-d * 10.0f) * 0.55f;
+    }
+
+    return float4(col + vol, clamp(glow_mask, 0.0f, 1.8f));
+}
+
+// =========================================================================
+// STAGE 2: CUTTING POLYTOPE (bm_mip_bnb)
+// Smoked-glass 3D LP-relaxation polytope + crisp 3D crystal integer lattice +
+// sharp molten-amber Gomory cutting laser sheets + 3D B&B constellation
+// =========================================================================
+static inline float3 s2_world_to_mip(float3 p) {
+    float3 q = (p - float3(0.0f, 0.34f, 0.0f)) / 0.68f;
+    return float3(q.x + 1.35f, q.z + 1.35f, q.y + 1.15f);
+}
+
+static inline float3 s2_mip_to_world(float3 x) {
+    return float3(x.x - 1.35f, x.z - 1.15f, x.y - 1.35f) * 0.68f + float3(0.0f, 0.34f, 0.0f);
+}
+
+static inline float2 s2_poly_sdf(float3 p, constant MoUniforms& u) {
+    float3 x = s2_world_to_mip(p);
+    float d1 = -1e5f;
+    float d2 = -1e5f;
+    float box_d[6] = { -x.x, -x.y, -x.z, x.x - 3.0f, x.y - 3.0f, x.z - 3.0f };
+    for (uint i = 0u; i < 6u; ++i) {
+        float d = box_d[i] * 0.68f;
+        if (d > d1) { d2 = d1; d1 = d; } else if (d > d2) { d2 = d; }
+    }
+    uint np = min(u.count_d, 8u);
+    for (uint i = 0u; i < np; ++i) {
+        float4 pl = u.s2_planes[i];
+        float plen = max(length(pl.xyz), 1e-5f);
+        float d = ((dot(pl.xyz, x) - pl.w) / plen) * 0.68f;
+        if (d > d1) { d2 = d1; d1 = d; } else if (d > d2) { d2 = d; }
+    }
+    return float2(d1, fabs(d1 - d2));
+}
+
+static inline float3 s2_poly_normal(float3 p, constant MoUniforms& u) {
+    float e = 0.002f;
+    float3 k0 = float3(1.0f, -1.0f, -1.0f);
+    float3 k1 = float3(-1.0f, -1.0f, 1.0f);
+    float3 k2 = float3(-1.0f, 1.0f, -1.0f);
+    float3 k3 = float3(1.0f, 1.0f, 1.0f);
+    return normalize(
+        k0 * s2_poly_sdf(p + k0 * e, u).x +
+        k1 * s2_poly_sdf(p + k1 * e, u).x +
+        k2 * s2_poly_sdf(p + k2 * e, u).x +
+        k3 * s2_poly_sdf(p + k3 * e, u).x
+    );
+}
+
+static inline float4 render_stage2(float3 ro, float3 rd, constant MoUniforms& u) {
+    float t_floor = 24.0f;
+    bool hit_floor = false;
+    if (rd.y < -0.001f) {
+        float tf = (-1.24f - ro.y) / rd.y;
+        if (tf > 0.1f && tf < 24.0f) {
+            t_floor = tf;
+            hit_floor = true;
+        }
+    }
+
+    float3 col = mo_studio_sky(rd, 2u);
+    float glow_mask = 0.0f;
+    if (hit_floor) {
+        float3 pf = ro + rd * t_floor;
+        float r = length(pf.xz);
+        float fres = mo_fresnel(max(-rd.y, 0.0f), 0.07f);
+        float3 refl = mo_studio_sky(reflect(rd, float3(0.0f, 1.0f, 0.0f)), 2u);
+        float ring = smoothstep(0.022f, 0.004f, fabs(fract(r * 0.9f) - 0.5f)) * exp(-r * 0.38f);
+        float sh = mix(0.24f, 1.0f, smoothstep(0.2f, 2.0f, r));
+        float3 fc = float3(0.009f, 0.012f, 0.024f) * sh + refl * fres * 0.68f;
+        fc += float3(1.00f, 0.54f, 0.12f) * exp(-r * 1.05f) * 0.16f;
+        fc += float3(0.18f, 0.72f, 1.00f) * ring * 0.24f;
+        float fog = 1.0f - exp(-max(t_floor - 5.0f, 0.0f) * 0.15f);
+        col = mix(fc, col, clamp(fog, 0.0f, 1.0f));
+    }
+
+    bool near_poly = mo_hit_sphere(ro, rd, float3(0.0f, 0.34f, 0.0f), 1.95f);
+    float t_poly = 0.1f;
+    bool hit_poly = false;
+    float edge_d = 1.0f;
+    if (near_poly) {
+        for (uint i = 0u; i < 56u && t_poly < min(t_floor, 14.0f); ++i) {
+            float2 pd = s2_poly_sdf(ro + rd * t_poly, u);
+            if (pd.x < 0.002f) {
+                hit_poly = true;
+                edge_d = pd.y;
+                break;
+            }
+            t_poly += max(pd.x * 0.80f, 0.016f);
+        }
+    }
+
+    float3 lattice_vol = float3(0.0f);
+    float3 opt_w = s2_mip_to_world(u.s2_mip_opt.xyz);
+    float3 lp_w = s2_mip_to_world(u.s2_lp_opt.xyz);
+    uint lat_n = min(u.count_a, 32u);
+
+    if (near_poly) {
+        // Crisp 3D crystal integer lattice suspended inside the smoked-glass polytope!
+        for (uint k = 0u; k < lat_n; ++k) {
+            float4 lt = u.s2_lattice[k];
+            float3 lp = s2_mip_to_world(lt.xyz);
+            float2 rp = mo_ray_pt(ro, rd, lp, t_floor);
+            float d = rp.x;
+            float flag = lt.w;
+            if (flag > 1.5f) {
+                // Pulsing molten-gold optimal integer incumbent jewel!
+                float core = smoothstep(0.088f, 0.022f, d);
+                float halo = exp(-d * 9.5f);
+                lattice_vol += float3(1.00f, 0.96f, 0.82f) * core * 2.2f + float3(1.00f, 0.68f, 0.14f) * halo * 0.95f;
+                glow_mask += core * 0.95f + halo * 0.55f;
+            } else {
+                // Gleaming faceted crystal integer lattice node (distinct emerald-cyan diamond!)
+                float core = smoothstep(0.048f, 0.012f, d);
+                float halo = exp(-d * 20.0f);
+                float3 lc = (flag > 0.5f) ? float3(0.16f, 0.96f, 0.82f) : float3(0.24f, 0.68f, 1.00f);
+                lattice_vol += float3(0.86f, 0.98f, 1.00f) * core * 1.15f + lc * halo * 0.30f;
+                glow_mask += core * 0.32f + halo * 0.12f;
+            }
+        }
+
+        // Delicate crystal hull filaments linking optimal incumbent to adjacent integer hull nodes
+        for (uint k = 0u; k < lat_n; ++k) {
+            float4 lt = u.s2_lattice[k];
+            if (lt.w > 1.5f) continue;
+            if (length(lt.xyz - u.s2_mip_opt.xyz) <= 1.45f) {
+                float3 lp = s2_mip_to_world(lt.xyz);
+                float3 rs = mo_ray_seg(ro, rd, opt_w, lp, t_floor);
+                lattice_vol += float3(0.24f, 0.90f, 0.80f) * exp(-rs.x * 64.0f) * 0.32f;
+            }
+        }
+
+        // Sheared-off fractional LP vertex (crisp ice-violet prism!)
+        {
+            float2 rlp = mo_ray_pt(ro, rd, lp_w, t_floor);
+            float d = rlp.x;
+            float core = smoothstep(0.068f, 0.016f, d);
+            float halo = exp(-d * 13.0f);
+            lattice_vol += float3(0.95f, 0.82f, 1.00f) * core * 1.75f + float3(0.76f, 0.28f, 1.00f) * halo * 0.72f;
+            glow_mask += core * 0.70f + halo * 0.40f;
+        }
+    }
+
+    // Composite smoked-glass LP-relaxation polytope cleanly around the crystal lattice!
+    if (hit_poly) {
+        float3 p = ro + rd * t_poly;
+        float3 n = s2_poly_normal(p, u);
+        float3 v = -rd;
+        float ndotv = max(dot(n, v), 0.0f);
+        float fres = mo_fresnel(ndotv, 0.08f);
+
+        float3 refl = mo_studio_sky(reflect(rd, n), 2u);
+        float3 l_key = normalize(float3(0.62f, 0.74f, 0.46f));
+        float3 l_rim = normalize(float3(-0.76f, 0.35f, -0.52f));
+        float sp_k = pow(max(dot(n, normalize(l_key + v)), 0.0f), 84.0f);
+        float sp_r = pow(max(dot(n, normalize(l_rim + v)), 0.0f), 54.0f);
+
+        float edge_glow = exp(-edge_d * 56.0f);
+        float3 smoke = float3(0.018f, 0.032f, 0.062f);
+        float3 glass = mix(smoke, refl * 1.35f, fres)
+            + float3(1.00f, 0.90f, 0.76f) * sp_k * 0.85f
+            + float3(0.22f, 0.80f, 1.00f) * sp_r * 0.65f
+            + float3(0.36f, 0.88f, 1.00f) * edge_glow * 1.05f;
+
+        // Subtle violet tint on the fractional cap sheared away by the Gomory cuts
+        float3 x_p = s2_world_to_mip(p);
+        uint ncuts = min(u.count_b, 6u);
+        float sheared = 0.0f;
+        for (uint c = 0u; c < ncuts; ++c) {
+            float4 ct = u.s2_cuts[c];
+            float clen = max(length(ct.xyz), 1e-5f);
+            float viol = (dot(ct.xyz, x_p) - ct.w) / clen;
+            if (viol > 0.0f) sheared = max(sheared, clamp(viol * 3.5f, 0.0f, 1.0f));
+        }
+        glass = mix(glass, glass * 0.72f + float3(0.58f, 0.18f, 0.86f) * (0.22f + 0.42f * fres), sheared * 0.58f);
+
+        float alpha = clamp(0.14f + 0.42f * fres + 0.54f * edge_glow, 0.0f, 0.78f);
+        col = mix(col + lattice_vol * 0.94f, glass, alpha) + lattice_vol * 0.34f;
+        glow_mask += edge_glow * 0.45f + fres * 0.14f;
+    } else {
+        col += lattice_vol;
+    }
+
+    // 3. Razor-crisp Molten-Amber Gomory Cutting Plane Laser Sheets (translucent, ZERO white-out!)
+    uint ncuts = min(u.count_b, 6u);
+    float3 cut_vol = float3(0.0f);
+    if (near_poly && ncuts > 0u) {
+        float cut_norm = 1.0f / sqrt(float(ncuts));
+        float3 ro_x = s2_world_to_mip(ro);
+        float3 rd_x = float3(rd.x, rd.z, rd.y) / 0.68f;
+        for (uint c = 0u; c < ncuts; ++c) {
+            float4 ct = u.s2_cuts[c];
+            float3 n_w = float3(ct.x, ct.z, ct.y);
+            float n_hat_len = max(length(n_w), 1e-5f);
+            float3 n_hat = n_w / n_hat_len;
+            float denom = dot(ct.xyz, rd_x);
+            if (fabs(denom) > 1e-4f) {
+                float tc = (ct.w - dot(ct.xyz, ro_x)) / denom;
+                if (tc > 0.15f && tc < t_floor) {
+                    float3 pc = ro + rd * tc;
+                    float2 pd = s2_poly_sdf(pc, u);
+                    if (pd.x < 0.22f) {
+                        float inside_m = smoothstep(0.22f, -0.02f, pd.x);
+                        // Razor-sharp glowing seam ONLY along the polytope cut perimeter + smooth optical laser interference!
+                        float seam = exp(-fabs(pd.x) * 54.0f);
+                        float rip1 = 0.70f + 0.30f * sin(dot(pc, float3(22.0f, 26.0f, -18.0f)) - u.time_s * 3.6f + float(c) * 2.1f);
+                        float rip2 = 0.80f + 0.20f * cos(length(pc.xz) * 28.0f - u.time_s * 2.4f + float(c) * 1.7f);
+                        float fres_c = pow(1.0f - fabs(dot(rd, n_hat)), 2.2f);
+                        // Smooth micro-glint highlights along the molten cut seam (no blocky hash grid!)
+                        float glint = pow(max(sin(pc.x * 19.0f + pc.y * 23.0f - u.time_s * 3.2f) * cos(pc.z * 21.0f + float(c) * 3.1f), 0.0f), 8.0f) * seam;
+
+                        float3 sheet_col = float3(1.00f, 0.42f, 0.05f) * (0.045f + 0.11f * fres_c) * rip1 * rip2 * inside_m * cut_norm
+                            + float3(1.00f, 0.70f, 0.18f) * seam * (0.92f * cut_norm)
+                            + float3(1.00f, 0.94f, 0.74f) * glint * 1.65f;
+                        cut_vol += sheet_col;
+                        glow_mask += (seam * 0.52f + inside_m * 0.04f) * cut_norm;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Delicate 3D Branch-and-Bound Light Constellation hovering below the polytope!
+    uint nbnb = min(u.count_c, 24u);
+    float3 bnb_vol = float3(0.0f);
+    if (mo_hit_sphere(ro, rd, float3(0.0f, -0.82f, 0.0f), 1.85f)) {
+        for (uint i = 0u; i < nbnb; ++i) {
+            float4 bn = u.s2_bnb[i];
+            float3 bp = bn.xyz;
+            float2 rp = mo_ray_pt(ro, rd, bp, t_floor);
+            float d = rp.x;
+            float kind = bn.w;
+            float3 nc = (kind > 1.5f) ? float3(1.00f, 0.46f, 0.14f)
+                : (kind > 0.5f) ? float3(1.00f, 0.80f, 0.24f)
+                : float3(0.18f, 0.84f, 1.00f);
+            float core = smoothstep(0.038f, 0.009f, d);
+            float halo = exp(-d * 24.0f);
+            bnb_vol += float3(1.0f, 0.96f, 0.88f) * core * 1.15f + nc * halo * 0.36f;
+            glow_mask += core * 0.28f + halo * 0.12f;
+
+            if (i > 0u) {
+                uint par = (i - 1u) / 2u;
+                float3 pp = u.s2_bnb[par].xyz;
+                float3 rs = mo_ray_seg(ro, rd, pp, bp, t_floor);
+                float filament = exp(-rs.x * 74.0f);
+                bnb_vol += nc * filament * 0.34f;
+            }
+        }
+    }
+
+    return float4(col + cut_vol + bnb_vol, clamp(glow_mask, 0.0f, 1.8f));
+}
+
+// =========================================================================
+// STAGE 3: POTENTIAL FLOW (bm_mincost_flow)
+// Bioluminescent 3D Johnson-potential glossy obsidian heightfield + hovering
+// crystal network nodes + razor-crisp curved 3D catenary conduits with pulsing
+// liquid-gold & cyan energy packets + delicate Hungarian assignment halo above
+// =========================================================================
+static inline float s3_potential_h(float2 xz, constant MoUniforms& u) {
+    uint nn = min(u.count_a, 12u);
+    float num = 0.0f;
+    float den = 0.16f;
+    for (uint i = 0u; i < nn; ++i) {
+        float4 nd = u.s3_nodes[i];
+        float2 d = xz - float2(nd.x, nd.z);
+        float w = exp(-dot(d, d) * 1.15f);
+        num += w * nd.y;
+        den += w;
+    }
+    float base_h = -0.96f + (num / den);
+    float rim = exp(-dot(xz, xz) * 0.11f);
+    return mix(-1.08f, base_h, rim);
+}
+
+static inline float3 s3_terrain_normal(float2 xz, constant MoUniforms& u) {
+    float e = 0.008f;
+    float hx = s3_potential_h(xz + float2(e, 0.0f), u) - s3_potential_h(xz - float2(e, 0.0f), u);
+    float hz = s3_potential_h(xz + float2(0.0f, e), u) - s3_potential_h(xz - float2(0.0f, e), u);
+    return normalize(float3(-hx, 2.0f * e, -hz));
+}
+
+static inline float4 render_stage3(float3 ro, float3 rd, constant MoUniforms& u) {
+    uint nn = min(u.count_a, 12u);
+    uint ne = min(u.count_b, 24u);
+    uint na = min(u.count_c, 6u);
+
+    // 1. Fast slab-accelerated raymarch of bioluminescent Johnson-potential obsidian heightfield!
+    float t_hit = 24.0f;
+    bool hit = false;
+    float y_ceil = 0.42f;
+    float t = 0.25f;
+    if (ro.y > y_ceil && rd.y < -0.001f) {
+        t = max(t, (y_ceil - ro.y) / rd.y);
+    }
+    if (!(ro.y > y_ceil && rd.y >= -0.001f)) {
+        float prev_t = t;
+        for (uint i = 0u; i < 72u && t < 20.0f; ++i) {
+            float3 p = ro + rd * t;
+            float r2 = dot(p.xz, p.xz);
+            float hy = (r2 > 22.0f) ? -1.08f : s3_potential_h(p.xz, u);
+            float h = p.y - hy;
+            if (h < 0.002f) {
+                float a = prev_t;
+                float b = t;
+                for (uint k = 0u; k < 6u; ++k) {
+                    float mid = 0.5f * (a + b);
+                    float3 pm = ro + rd * mid;
+                    float hm = (dot(pm.xz, pm.xz) > 22.0f) ? -1.08f : s3_potential_h(pm.xz, u);
+                    if (pm.y - hm < 0.0f) b = mid; else a = mid;
+                }
+                t_hit = 0.5f * (a + b);
+                hit = true;
+                break;
+            }
+            prev_t = t;
+            t += clamp(h * 0.36f, 0.018f, 0.24f);
+        }
+    }
+
+    // Precompute exact 3D hovering node positions once per pixel (only if needed)
+    float3 node_pos[12];
+    bool near_net = mo_hit_sphere(ro, rd, float3(0.0f, 0.02f, 0.0f), 2.85f);
+    if (hit || near_net) {
+        for (uint i = 0u; i < nn; ++i) {
+            float4 nd = u.s3_nodes[i];
+            // Use stored potential height directly for lightning speed (matches RBF center height!)
+            float hy = -0.96f + nd.y * 0.92f;
+            node_pos[i] = float3(nd.x, hy + 0.34f, nd.z);
+        }
+    }
+
+    float3 col = mo_studio_sky(rd, 3u);
+    float glow_mask = 0.0f;
+
+    if (hit) {
+        float3 p = ro + rd * t_hit;
+        float r2 = dot(p.xz, p.xz);
+        float3 n = (r2 > 22.0f) ? float3(0.0f, 1.0f, 0.0f) : s3_terrain_normal(p.xz, u);
+        float3 v = -rd;
+        float ndotv = max(dot(n, v), 0.0f);
+        float fres = mo_fresnel(ndotv, 0.08f);
+
+        float h_norm = clamp((p.y + 1.08f) * 0.85f, 0.0f, 1.0f);
+
+        // Silky distance-antialiased bioluminescent topographic contour lines
+        float aa_c = 0.018f + t_hit * 0.005f;
+        float c_line = smoothstep(aa_c + 0.024f, 0.004f, fabs(fract(p.y * 6.5f) - 0.5f));
+        float c_maj = smoothstep(aa_c + 0.016f, 0.003f, fabs(fract(p.y * 1.625f) - 0.5f));
+        float3 c_col = mix(float3(0.06f, 0.84f, 0.76f), float3(1.00f, 0.68f, 0.18f), pow(h_norm, 1.15f));
+        float r_fade = exp(-r2 * 0.095f);
+
+        // Deep glossy wet obsidian shading
+        float3 l_key = normalize(float3(0.56f, 0.76f, 0.48f));
+        float3 l_rim = normalize(float3(-0.74f, 0.42f, -0.52f));
+        float sp1 = pow(max(dot(n, normalize(l_key + v)), 0.0f), 64.0f);
+        float sp2 = pow(max(dot(n, normalize(l_rim + v)), 0.0f), 42.0f);
+        float3 refl = mo_studio_sky(reflect(rd, n), 3u);
+
+        float3 lit = float3(0.010f, 0.016f, 0.030f) * (0.35f + 0.85f * max(dot(n, l_key), 0.0f))
+            + float3(1.0f, 0.84f, 0.60f) * sp1 * 0.38f
+            + float3(0.22f, 0.82f, 1.0f) * sp2 * 0.34f
+            + refl * fres * 0.74f;
+
+        lit += c_col * (c_line * 0.36f + c_maj * 0.64f) * r_fade;
+
+        // Subtle colored reflection pools from hovering crystal nodes
+        if (r2 < 12.0f) {
+            float3 node_pool = float3(0.0f);
+            for (uint i = 0u; i < nn; ++i) {
+                float4 nd = u.s3_nodes[i];
+                float3 lv = node_pos[i] - p;
+                float d2 = dot(lv, lv) + 0.12f;
+                float3 nc = (nd.w > 0.5f) ? float3(1.00f, 0.64f, 0.14f)
+                    : (nd.w < -0.5f) ? float3(0.12f, 0.96f, 0.70f)
+                    : float3(0.16f, 0.76f, 1.00f);
+                float sp_n = pow(max(dot(n, normalize(normalize(lv) + v)), 0.0f), 28.0f);
+                node_pool += nc * (0.10f + 0.38f * sp_n) / (1.0f + d2 * 6.5f);
+            }
+            lit += node_pool;
+        }
+        glow_mask += clamp(c_maj * 0.28f * r_fade, 0.0f, 0.45f);
+
+        float fog = 1.0f - exp(-max(t_hit - 5.2f, 0.0f) * 0.14f);
+        col = mix(lit, mo_studio_sky(rd, 3u), clamp(fog, 0.0f, 1.0f));
+    }
+
+    float3 vol = float3(0.0f);
+
+    // 2. Hovering crystal network nodes + sleek 3D catenary light conduits (bounding-sphere culled!)
+    if (near_net) {
+        for (uint i = 0u; i < nn; ++i) {
+            float4 nd = u.s3_nodes[i];
+            float3 np = node_pos[i];
+            float3 nc = (nd.w > 0.5f) ? float3(1.00f, 0.66f, 0.14f)
+                : (nd.w < -0.5f) ? float3(0.12f, 0.98f, 0.70f)
+                : float3(0.18f, 0.82f, 1.00f);
+
+            // Vertical hairline laser tether to obsidian terrain
+            float3 trs = mo_ray_seg(ro, rd, float3(nd.x, np.y - 0.34f, nd.z), np, t_hit);
+            vol += nc * exp(-trs.x * 78.0f) * 0.36f;
+
+            // Crisp jewel crystal node
+            float2 rp = mo_ray_pt(ro, rd, np, t_hit);
+            float r_c = (fabs(nd.w) > 0.5f) ? 0.070f : 0.048f;
+            float core = smoothstep(r_c * 1.30f, r_c * 0.28f, rp.x);
+            float halo = exp(-rp.x * (fabs(nd.w) > 0.5f ? 11.5f : 18.0f));
+            vol += float3(1.00f, 0.96f, 0.88f) * core * 1.65f + nc * halo * (fabs(nd.w) > 0.5f ? 0.72f : 0.34f);
+            glow_mask += core * 0.65f + halo * 0.28f;
+        }
+
+        // Silky smooth 6-segment 3D catenary light conduits (per-edge sphere-culled for blazing speed!)
+        for (uint e = 0u; e < ne; ++e) {
+            float4 ed = u.s3_edges[e];
+            uint iu = min(uint(ed.x + 0.5f), nn - 1u);
+            uint iv = min(uint(ed.y + 0.5f), nn - 1u);
+            float fr = ed.z;
+            float3 pa = node_pos[iu];
+            float3 pb = node_pos[iv];
+            float span = length(pb - pa);
+            float arch_h = 0.14f + span * 0.14f + fr * 0.10f;
+            float3 mid_c = 0.5f * (pa + pb) + float3(0.0f, arch_h * 0.55f, 0.0f);
+            if (!mo_hit_sphere(ro, rd, mid_c, span * 0.56f + arch_h * 0.65f + 0.14f)) continue;
+
+            float3 prev_p = pa;
+            for (uint s = 1u; s <= 6u; ++s) {
+                float u1 = float(s) * (1.0f / 6.0f);
+                float3 cur_p = mix(pa, pb, u1) + float3(0.0f, 4.0f * u1 * (1.0f - u1) * arch_h, 0.0f);
+                float3 rs = mo_ray_seg(ro, rd, prev_p, cur_p, t_hit);
+                float d = rs.x;
+                if (d < 0.22f) {
+                    float u_arc = (float(s - 1u) + rs.z) * (1.0f / 6.0f);
+                    if (fr > 0.01f) {
+                        float core = exp(-d * d * mix(9600.0f, 4600.0f, fr));
+                        float beam = exp(-d * mix(54.0f, 36.0f, fr)) * (0.14f + 0.30f * fr);
+                        float pkt_p = fract(u_arc * 2.0f - u.time_s * (0.55f + 0.70f * fr) + float(e) * 0.23f);
+                        float pkt = exp(-pow(pkt_p - 0.5f, 2.0f) * 110.0f);
+                        float3 ec = mix(float3(0.06f, 0.84f, 1.00f), float3(1.00f, 0.68f, 0.14f), clamp(pkt * 0.94f + fr * 0.30f, 0.0f, 1.0f));
+                        vol += float3(1.00f, 0.96f, 0.86f) * core * (0.55f + 1.45f * pkt) * (0.35f + 0.65f * fr)
+                            + ec * beam * (0.50f + 1.25f * pkt);
+                        glow_mask += (core * 0.42f + beam * 0.20f) * (0.4f + 0.6f * fr);
+                    } else {
+                        vol += float3(0.14f, 0.38f, 0.64f) * exp(-d * 76.0f) * 0.08f;
+                    }
+                }
+                prev_p = cur_p;
+            }
+        }
+    }
+
+    // 3. Delicate Hungarian Assignment Halo Ring hovering in the upper sky!
+    if (mo_hit_sphere(ro, rd, float3(0.0f, 1.24f, 0.0f), 1.75f)) {
+        float halo_y = 1.24f;
+        float halo_r = 1.46f;
+        if (fabs(rd.y) > 0.001f) {
+            float th = (halo_y - ro.y) / rd.y;
+            if (th > 0.2f && th < t_hit) {
+                float3 ph = ro + rd * th;
+                float dr = fabs(length(ph.xz) - halo_r);
+                float ring_g = exp(-dr * 58.0f) * 0.34f;
+                vol += float3(0.30f, 0.82f, 1.00f) * ring_g;
+                glow_mask += ring_g * 0.28f;
+            }
+        }
+        for (uint i = 0u; i < na; ++i) {
+            float4 asg = u.s3_assign[i];
+            float li = asg.x;
+            float ri = asg.y;
+            float a_l = 0.22f + li * (2.65f / max(float(na - 1u), 1.0f)) + u.time_s * 0.06f;
+            float a_r = 3.36f + ri * (2.65f / max(float(na - 1u), 1.0f)) + u.time_s * 0.06f;
+            float3 pl = float3(cos(a_l) * halo_r, halo_y, sin(a_l) * halo_r);
+            float3 pr = float3(cos(a_r) * halo_r, halo_y, sin(a_r) * halo_r);
+
+            // Smooth 4-segment gossamer parabolic assignment arc
+            float dt = 1e5f;
+            float3 ap = pl;
+            for (uint s = 1u; s <= 4u; ++s) {
+                float su = float(s) * 0.25f;
+                float3 an = mix(pl, pr, su) + float3(0.0f, 4.0f * su * (1.0f - su) * 0.14f, 0.0f);
+                dt = min(dt, mo_ray_seg(ro, rd, ap, an, t_hit).x);
+                ap = an;
+            }
+            float shimmer = 0.76f + 0.24f * sin(u.time_s * 3.0f + float(i) * 1.3f);
+            float3 tc = mix(float3(1.00f, 0.74f, 0.24f), float3(0.24f, 0.92f, 1.00f), float(i) / max(float(na - 1u), 1.0f));
+            vol += tc * (exp(-dt * dt * 9400.0f) * 0.90f + exp(-dt * 52.0f) * 0.24f) * shimmer;
+
+            float2 rl = mo_ray_pt(ro, rd, pl, t_hit);
+            float2 rr = mo_ray_pt(ro, rd, pr, t_hit);
+            vol += float3(1.00f, 0.82f, 0.36f) * exp(-rl.x * 34.0f) * 0.56f;
+            vol += float3(0.26f, 0.92f, 1.00f) * exp(-rr.x * 34.0f) * 0.56f;
+            glow_mask += exp(-dt * 42.0f) * 0.12f;
+        }
+    }
+
+    return float4(col + vol, clamp(glow_mask, 0.0f, 1.8f));
+}
+
+// =========================================================================
+// PASS 1: Full-Bleed 1280x800 HDR 3D Raymarch Kernel
+// =========================================================================
+kernel void mo_raymarch_hdr(
+    constant MoUniforms& u [[buffer(0)]],
+    device float4* hdr_out [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.width || gid.y >= u.height) return;
+
+    float2 res = float2(float(u.width), float(u.height));
+    float2 uv = (float2(gid) + 0.5f) / res;
+    float aspect = res.x / max(res.y, 1.0f);
+    float2 ndc = float2((uv.x * 2.0f - 1.0f) * aspect, 1.0f - uv.y * 2.0f) * 0.52f;
+
+    float yaw = u.cam_yaw;
+    float pitch = clamp(u.cam_pitch, 0.12f, 1.25f);
+    float dist = max(u.cam_dist, 2.2f);
+    float3 target = (u.stage_id == 0u) ? float3(0.05f, -0.24f, 0.05f)
+        : (u.stage_id == 1u) ? float3(0.0f, 0.06f, 0.0f)
+        : (u.stage_id == 2u) ? float3(0.0f, 0.02f, 0.0f)
+        : float3(0.0f, 0.08f, 0.0f);
+
+    float cp = cos(pitch);
+    float3 ro = target + float3(sin(yaw) * cp * dist, sin(pitch) * dist, cos(yaw) * cp * dist);
+    float3 fwd = normalize(target - ro);
+    float3 right = normalize(cross(fwd, float3(0.0f, 1.0f, 0.0f)));
+    float3 up = cross(right, fwd);
+    float3 rd = normalize(fwd + right * ndc.x + up * ndc.y);
+
+    float4 res_hdr;
+    if (u.stage_id == 0u) {
+        res_hdr = render_stage0(ro, rd, u);
+    } else if (u.stage_id == 1u) {
+        res_hdr = render_stage1(ro, rd, u);
+    } else if (u.stage_id == 2u) {
+        res_hdr = render_stage2(ro, rd, u);
+    } else {
+        res_hdr = render_stage3(ro, rd, u);
+    }
+
+    hdr_out[gid.y * u.width + gid.x] = res_hdr;
+}
+
+// =========================================================================
+// PASS 2: Silky Quarter-Resolution Separable Optical Bloom (320x200, stride 1!)
+// =========================================================================
+kernel void mo_bloom_down(
+    constant MoUniforms& u [[buffer(0)]],
+    device const float4* hdr_in [[buffer(1)]],
+    device float4* bloom_out [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint bw = u.width / 4u;
+    uint bh = u.height / 4u;
+    if (gid.x >= bw || gid.y >= bh) return;
+
+    uint bx = gid.x * 4u;
+    uint by = gid.y * 4u;
+    float3 acc = float3(0.0f);
+    for (uint dy = 0u; dy < 4u; dy += 2u) {
+        for (uint dx = 0u; dx < 4u; dx += 2u) {
+            float4 s = hdr_in[(by + dy) * u.width + (bx + dx)];
+            float lum = dot(s.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+            // Smooth soft-knee bloom threshold preserving rich chromatic saturation
+            float knee = max(lum - 0.72f, 0.0f) + s.a * 0.24f;
+            float scale = clamp(knee / max(lum, 0.35f), 0.0f, 1.35f);
+            acc += s.rgb * scale;
+        }
+    }
+    bloom_out[gid.y * bw + gid.x] = float4(acc * 0.25f, 1.0f);
+}
+
+kernel void mo_bloom_blur_h(
+    constant MoUniforms& u [[buffer(0)]],
+    device const float4* src [[buffer(1)]],
+    device float4* dst [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint bw = u.width / 4u;
+    uint bh = u.height / 4u;
+    if (gid.x >= bw || gid.y >= bh) return;
+    const float w[5] = { 0.227027f, 0.1945946f, 0.1216216f, 0.054054f, 0.016216f };
+    float3 acc = src[gid.y * bw + gid.x].rgb * w[0];
+    for (int k = 1; k <= 4; ++k) {
+        int xm = max(int(gid.x) - k, 0);
+        int xp = min(int(gid.x) + k, int(bw) - 1);
+        acc += (src[gid.y * bw + uint(xm)].rgb + src[gid.y * bw + uint(xp)].rgb) * w[k];
+    }
+    dst[gid.y * bw + gid.x] = float4(acc, 1.0f);
+}
+
+kernel void mo_bloom_blur_v(
+    constant MoUniforms& u [[buffer(0)]],
+    device const float4* src [[buffer(1)]],
+    device float4* dst [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint bw = u.width / 4u;
+    uint bh = u.height / 4u;
+    if (gid.x >= bw || gid.y >= bh) return;
+    const float w[5] = { 0.227027f, 0.1945946f, 0.1216216f, 0.054054f, 0.016216f };
+    float3 acc = src[gid.y * bw + gid.x].rgb * w[0];
+    for (int k = 1; k <= 4; ++k) {
+        int ym = max(int(gid.y) - k, 0);
+        int yp = min(int(gid.y) + k, int(bh) - 1);
+        acc += (src[uint(ym) * bw + gid.x].rgb + src[uint(yp) * bw + gid.x].rgb) * w[k];
+    }
+    dst[gid.y * bw + gid.x] = float4(acc, 1.0f);
+}
+"""
+
+pub const MSL_COMPOSE_OPT: str = """
+struct ComposeUniforms {
+    uint px_w;
+    uint px_h;
+    uint active_stage;
+    float time_s;
+
+    float bloom_strength;
+    float ca_strength;
+    float grain_strength;
+    float header_h;
+
+    float tab_x0;
+    float tab_w;
+    float pad0;
+    float pad1;
+};
+
+static inline float3 mo_sample_bloom(device const float4* buf, uint bw, uint bh, float2 uv) {
+    float fx = clamp(uv.x * float(bw) - 0.5f, 0.0f, float(bw - 1u));
+    float fy = clamp(uv.y * float(bh) - 0.5f, 0.0f, float(bh - 1u));
+    uint x0 = uint(floor(fx));
+    uint y0 = uint(floor(fy));
+    uint x1 = min(x0 + 1u, bw - 1u);
+    uint y1 = min(y0 + 1u, bh - 1u);
+    float tx = fx - float(x0);
+    float ty = fy - float(y0);
+    float3 c00 = buf[y0 * bw + x0].rgb;
+    float3 c10 = buf[y0 * bw + x1].rgb;
+    float3 c01 = buf[y1 * bw + x0].rgb;
+    float3 c11 = buf[y1 * bw + x1].rgb;
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+
+static inline float3 mo_aces(float3 x) {
+    float3 num = x * (2.51f * x + 0.03f);
+    float3 den = max(x * (2.43f * x + 0.59f) + 0.14f, float3(1e-5f));
+    return clamp(num / den, 0.0f, 1.0f);
+}
+
+static inline float mo_grain(float2 p, float t) {
+    float2 q = p + float2(fract(t * 17.3f) * 131.0f, fract(t * 11.7f) * 97.0f);
+    float h = fract(sin(dot(q, float2(12.9898f, 78.233f))) * 43758.5453f);
+    return h - 0.5f;
+}
+
+kernel void mo_compose(
+    constant ComposeUniforms& cu [[buffer(0)]],
+    device const float4* hdr_buf [[buffer(1)]],
+    device const float4* bloom_buf [[buffer(2)]],
+    device uchar4* out_bgra [[buffer(3)]],
+    constant BmtgParams& tp [[buffer(4)]],
+    device const uchar* atlas [[buffer(5)]],
+    device const BmtgGlyphQuad* quads [[buffer(6)]],
+    device const uint* tile_counts [[buffer(7)]],
+    device const uint* tile_indices [[buffer(8)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= cu.px_w || gid.y >= cu.px_h) return;
+
+    uint w = cu.px_w;
+    uint h = cu.px_h;
+    float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));
+    float2 centered = uv - float2(0.5f);
+    float rad2 = dot(centered, centered);
+
+    // Subtle optical chromatic aberration on high-energy / peripheral edges
+    float4 c_mid = hdr_buf[gid.y * w + gid.x];
+    float ca_px = cu.ca_strength * (0.35f + 2.2f * rad2 + 0.30f * clamp(c_mid.a, 0.0f, 1.4f));
+    int dx = int(round(centered.x * ca_px * 2.8f));
+    int dy = int(round(centered.y * ca_px * 2.8f));
+    uint xr = uint(clamp(int(gid.x) + dx, 0, int(w) - 1));
+    uint yr = uint(clamp(int(gid.y) + dy, 0, int(h) - 1));
+    uint xb = uint(clamp(int(gid.x) - dx, 0, int(w) - 1));
+    uint yb = uint(clamp(int(gid.y) - dy, 0, int(h) - 1));
+
+    float3 hdr = float3(
+        hdr_buf[yr * w + xr].r,
+        c_mid.g,
+        hdr_buf[yb * w + xb].b
+    );
+
+    // Calibrated silky quarter-res optical bloom
+    float3 bloom = mo_sample_bloom(bloom_buf, w / 4u, h / 4u, uv);
+    hdr += bloom * cu.bloom_strength;
+
+    // ACES Filmic Tone Mapping + museum lens vignette + subtle organic film grain
+    float3 col = mo_aces(hdr * 1.12f);
+    float vig = clamp(1.0f - rad2 * 0.48f, 0.68f, 1.0f);
+    col *= vig;
+    col = pow(max(col, float3(0.0f)), float3(1.0f / 2.2f));
+    col += mo_grain(float2(gid), cu.time_s) * cu.grain_strength;
+
+    // Ultra-minimal razor-thin translucent top bar ONLY (ZERO opaque boxes anywhere!)
+    float py = float(gid.y) + 0.5f;
+    float px = float(gid.x) + 0.5f;
+    if (py <= cu.header_h) {
+        col = mix(col, float3(0.018f, 0.026f, 0.044f), 0.56f);
+        float tx = cu.tab_x0 + float(cu.active_stage) * cu.tab_w;
+        if (py >= cu.header_h - 2.2f && px >= tx + 10.0f && px <= tx + cu.tab_w - 10.0f) {
+            float3 acc = (cu.active_stage == 0u) ? float3(1.00f, 0.76f, 0.24f)
+                : (cu.active_stage == 1u) ? float3(0.20f, 0.88f, 1.00f)
+                : (cu.active_stage == 2u) ? float3(1.00f, 0.58f, 0.18f)
+                : float3(0.18f, 0.96f, 0.76f);
+            col = mix(col, acc, 0.95f);
+        } else if (py >= cu.header_h - 1.0f) {
+            col = mix(col, float3(0.28f, 0.42f, 0.64f), 0.24f);
+        }
+    }
+
+    // Crisp antialiased GPU glyph overlay (top bar + whisper-thin bottom telemetry line)
+    col = bmtg_lin_to_srgb(bmtg_apply_tile_glyphs(
+        bmtg_srgb_to_lin(clamp(col, 0.0f, 1.0f)), gid.x, gid.y, 0u, tp, atlas, quads, tile_counts, tile_indices
+    ));
+
+    col = clamp(col, 0.0f, 1.0f);
+    uchar r8 = uchar(clamp(int(col.r * 255.0f + 0.5f), 0, 255));
+    uchar g8 = uchar(clamp(int(col.g * 255.0f + 0.5f), 0, 255));
+    uchar b8 = uchar(clamp(int(col.b * 255.0f + 0.5f), 0, 255));
+    out_bgra[gid.y * w + gid.x] = uchar4(b8, g8, r8, 255u);
+}
+"""

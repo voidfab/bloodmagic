@@ -1596,6 +1596,22 @@ set_stage(0); step(16.0);`
     guarantees: "caps: [] · 0 WASM imports · 43 exports · 31.5 KB · 0.53 ms Metal",
     code: `// web_channel_code — zero-import LDPC BP + Polar CA-SCL + Turbo BCJR + Fountain LT
 set_stage(0); step(16.0);`
+  },
+  {
+    id: "manifold_opt",
+    cmdId: 84,
+    name: "Manifold Opt Studio",
+    tag: "IPM-QP / LORENTZ-ADMM / GOMORY-MIP / MINCOST-FLOW",
+    primitive: "bm_ipm_qp + bm_admm_cone + bm_mip_bnb + bm_mincost_flow",
+    wasmSize: "31.8 KB",
+    wasmBytes: "32,608 B",
+    gpuMs: "2.17 ms",
+    wgslLines: "Full-Bleed 3D Raymarched Optical Sculptures (WebGL2 + MSL Bloom/ACES) · Interactive 3D Sculpting · Zero-Alloc Solvers",
+    href: "./web_manifold_opt/",
+    tagline: "Full-bleed 3D raymarched optical instrument for convex, conic, integer & network optimization — Mehrotra interior-point central path descending a translucent glass paraboloid, refractive Lorentz ice-cone snapping Moreau orthogonal beams via ADMM, Gomory laser planes shearing a floating crystal MILP polytope, and glowing Johnson-potential min-cost flow conduits + Hungarian loom. Drag to orbit; Shift+Drag to sculpt live.",
+    guarantees: "caps: [] · 0 WASM imports · 42 exports · 31.8 KB · 2.17 ms Metal · WebGL2",
+    code: `// web_manifold_opt — 3D raymarched IPM QP + Lorentz ADMM + Gomory MILP + Min-Cost Flow
+set_stage(0); set_sculpt(0.5, 0.5); step(16.0);`
   }
 ];
 // Keep a selection of interactive instruments near the front.

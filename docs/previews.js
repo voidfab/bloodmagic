@@ -2152,6 +2152,55 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
     }
     path(rip, ok, 1.5);
     label("42% DROP · +0% OH", 282, 156, muted, 8);
+  } else if (id === "manifold_opt") {
+    // Full-bleed dark optical sanctuary preview: glowing Lorentz cone + central path + Gomory crystal
+    const g = ctx.createRadialGradient(200, 92, 10, 200, 92, 190);
+    g.addColorStop(0, "rgba(68, 180, 255, 0.16)");
+    g.addColorStop(0.55, "rgba(110, 56, 180, 0.08)");
+    g.addColorStop(1, "rgba(6, 8, 12, 0.0)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 400, 174);
+    // Concentric obsidian floor rings
+    ctx.strokeStyle = "rgba(77, 226, 255, 0.22)";
+    ctx.lineWidth = 1;
+    for (let r = 1; r <= 3; r++) {
+      ctx.beginPath();
+      ctx.ellipse(200, 134, r * 54, r * 14, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    // Refractive Lorentz crystal cone
+    const sway = Math.sin(t * 0.9) * 8;
+    ctx.beginPath();
+    ctx.moveTo(126 + sway * 0.4, 42);
+    ctx.lineTo(274 + sway * 0.4, 42);
+    ctx.lineTo(200, 132);
+    ctx.closePath();
+    const cg = ctx.createLinearGradient(126, 42, 274, 132);
+    cg.addColorStop(0, "rgba(77, 226, 255, 0.24)");
+    cg.addColorStop(0.5, "rgba(138, 92, 255, 0.14)");
+    cg.addColorStop(1, "rgba(255, 118, 56, 0.26)");
+    ctx.fillStyle = cg;
+    ctx.fill();
+    ctx.strokeStyle = "rgba(130, 236, 255, 0.72)";
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(200 + sway * 0.4, 42, 74, 15, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    // Molten Mehrotra central-path filament + Moreau orthogonal beam
+    const cp = [];
+    for (let i = 0; i <= 14; i++) {
+      const u = i / 14;
+      cp.push([162 + u * 38 + Math.sin(u * 4 + t * 1.4) * 9 * (1 - u), 48 + u * 84]);
+    }
+    path(cp, accent, 2.1);
+    path([[200, 132], [234, 92], [262 + Math.cos(t) * 6, 118]], accent2, 1.5);
+    rect(197, 129, 6, 6, "#ffffff");
+    rect(259 + Math.cos(t) * 6, 115, 6, 6, accent);
+    // Floating Gomory crystal facets left/right
+    path([[52, 74], [88, 50], [108, 92], [72, 114], [52, 74]], "rgba(255,190,85,0.65)", 1.2);
+    path([[304, 62], [346, 52], [358, 98], [316, 112], [304, 62]], "rgba(77,226,255,0.6)", 1.2);
+    label("RAYMARCHED · IPM · SOCP · MILP · FLOW", 84, 162, muted, 8);
   } else {
     // Newly registered studios can describe their modules before a custom
     // diagram is drawn. Only Run here loads the executable.

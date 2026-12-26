@@ -202,7 +202,10 @@ const StudioAvailability = (() => {
     bm_reliability_ft: ["web_sim_reliability", 3, "MOCUS Minimal Cut Sets, Exact Bridge FTA, Birnbaum/RAW, Weibull & Markov TMR"],
     bm_polar_code: ["web_channel_code", 1, "Arikan N=256 Bhattacharyya Polarization & CRC-11 CA-SCL List Decoding"],
     bm_turbo_bcjr: ["web_channel_code", 2, "3GPP LTE PCCC Turbo QPP, Jacobian Log-MAP BCJR & Live EXIT Chart Tunnel"],
-    bm_rateless_lt: ["web_channel_code", 3, "Raptor-Lite Robust Soliton Peeling BP + GF(2) Inactivation Fountain Recovery"]
+    bm_rateless_lt: ["web_channel_code", 3, "Raptor-Lite Robust Soliton Peeling BP + GF(2) Inactivation Fountain Recovery"],
+    bm_admm_cone: ["web_manifold_opt", 1, "Refractive 3D Lorentz Cone ADMM & Exact Moreau Orthogonal Decomposition"],
+    bm_mip_bnb: ["web_manifold_opt", 2, "3D Crystal MILP Branch-and-Bound & Sweeping Gomory Laser Cuts"],
+    bm_mincost_flow: ["web_manifold_opt", 3, "Johnson-Potential Min-Cost Flow Conduits & Kuhn-Munkres Hungarian Loom"]
   };
 
   // Only describe a platform requirement when the example really needs it.
