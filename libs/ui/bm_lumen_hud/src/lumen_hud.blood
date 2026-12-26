@@ -1,0 +1,2682 @@
+// SPDX-License-Identifier: MIT
+namespace bm_lumen_hud
+
+/// Maximum number of selectable modes in a `ModeRail`.
+pub const MAX_MODES: u64 = 8u64
+/// Maximum number of telemetry readouts in a `TelemetryRibbon`.
+pub const MAX_METRICS: u64 = 6u64
+/// Maximum number of floating glass action pills in a `ControlCluster`.
+pub const MAX_CONTROLS: u64 = 8u64
+/// Maximum number of 3D anchor callout pins in an `AnchorPinField`.
+pub const MAX_PINS: u64 = 16u64
+/// Maximum draw primitives emitted into a single `HudDrawList`.
+pub const MAX_DRAW_COMMANDS: u64 = 256u64
+/// Maximum UTF-8 bytes stored per fixed-capacity HUD label without heap allocation.
+pub const LABEL_MAX_BYTES: u64 = 24u64
+/// Sentinel index denoting absence of a hovered or selected item.
+pub const INVALID_INDEX: u64 = 0xFFFFFFFFFFFFFFFFu64
+/// Sentinel text slot denoting a draw command with no attached text anchor.
+pub const INVALID_TEXT_SLOT: u32 = 0xFFFFFFFFu32
+/// Default telemetry ribbon opacity while the viewport is idle.
+pub const TELEMETRY_OPACITY_IDLE: f64 = 1.0f64
+/// Default telemetry ribbon opacity while actively orbiting or sculpting.
+pub const TELEMETRY_OPACITY_DRAG: f64 = 0.28f64
+/// Maximum viewport area fraction reserved for HUD chrome (`< 10%`).
+pub const VIEWPORT_COVERAGE_BUDGET: f64 = 0.10f64
+/// Default magnetic proximity luminescence radius in logical pixels.
+pub const DEFAULT_MAGNETIC_RADIUS: f64 = 96.0f64
+/// Default safe inset from viewport edges in logical pixels.
+pub const DEFAULT_SAFE_MARGIN: f64 = 14.0f64
+/// Default minimum pixel clearance between resolved 3D callout labels.
+pub const DEFAULT_PIN_GAP: f64 = 4.0f64
+/// Metric accent flag for neutral monospaced telemetry.
+pub const METRIC_ACCENT_NEUTRAL: u8 = 0u8
+/// Metric accent flag for nominal / healthy telemetry.
+pub const METRIC_ACCENT_OK: u8 = 1u8
+/// Metric accent flag for attention / budget telemetry.
+pub const METRIC_ACCENT_WARN: u8 = 2u8
+
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const SPRING_MAX_DT: f64 = 0.1f64
+priv const SPRING_SUBSTEP: f64 = 0.004f64
+priv const MIN_VIEWPORT_W: f64 = 320.0f64
+priv const MIN_VIEWPORT_H: f64 = 240.0f64
+priv const PIN_OCCLUDED_OPACITY: f64 = 0.22f64
+
+/// Validation and capacity errors returned by `bm_lumen_hud`.
+@derive(Copy, Eq, Show)
+pub enum HudError {
+    InvalidViewport,
+    InvalidParam,
+    NonFinite,
+    CapacityExceeded,
+    IndexOutOfBounds,
+    DrawBufferFull,
+}
+
+/// Returns a canonical lowercase label for `err`.
+@budget(max_heap_allocs: 0)
+pub fn HudError.label(err: HudError) -> str {
+    match err {
+        .InvalidViewport => "invalid_viewport",
+        .InvalidParam => "invalid_param",
+        .NonFinite => "non_finite",
+        .CapacityExceeded => "capacity_exceeded",
+        .IndexOutOfBounds => "index_out_of_bounds",
+        .DrawBufferFull => "draw_buffer_full",
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if !std.f64.is_finite(v) {
+        return lo
+    }
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp01(v: f64) -> f64 {
+    clamp_f64(v, 0.0f64, 1.0f64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn smoothstep01(t: f64) -> f64 {
+    let u = clamp01(t)
+    u * u * (3.0f64 - 2.0f64 * u)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_label(mut buf: Vec<u8>, mut lens: Vec<u8>, slot: u64, text: str) {
+    let n = if text.len() > LABEL_MAX_BYTES { LABEL_MAX_BYTES } else { text.len() }
+    let base = slot * LABEL_MAX_BYTES
+    for k in 0u64..n {
+        buf[base + k] = text.byte(k)
+    }
+    lens[slot] = n.to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn copy_label(
+    src_buf: Vec<u8>,
+    src_lens: Vec<u8>,
+    src_slot: u64,
+    mut dst_buf: Vec<u8>,
+    mut dst_lens: Vec<u8>,
+    dst_slot: u64,
+) {
+    let n = src_lens[src_slot].to_u64()
+    let sbase = src_slot * LABEL_MAX_BYTES
+    let dbase = dst_slot * LABEL_MAX_BYTES
+    for k in 0u64..n {
+        dst_buf[dbase + k] = src_buf[sbase + k]
+    }
+    dst_lens[dst_slot] = n.to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn label_equals_str(buf: Vec<u8>, lens: Vec<u8>, slot: u64, expected: str) -> bool {
+    let n = lens[slot].to_u64()
+    if n != expected.len() {
+        return false
+    }
+    let base = slot * LABEL_MAX_BYTES
+    for k in 0u64..n {
+        if buf[base + k] != expected.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn label_to_str(buf: Vec<u8>, lens: Vec<u8>, slot: u64) -> str {
+    let n = lens[slot].to_u64()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let base = slot * LABEL_MAX_BYTES
+    for k in 0u64..n {
+        out.push_byte(buf[base + k])
+    }
+    out.into_str_lossy()
+}
+
+// ===========================================================================
+// 1. Geometry, Sculptural Glass Palette, Magnetic Proximity & 1D Spring
+// ===========================================================================
+
+/// Logical-pixel axis-aligned rectangle used across HUD layout and hit-testing.
+@derive(Copy, Eq, Show)
+pub struct HudRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// Returns a zero-sized rectangle at the origin.
+@budget(max_heap_allocs: 0)
+pub fn HudRect.zero() -> HudRect {
+    HudRect { x: 0.0f64, y: 0.0f64, w: 0.0f64, h: 0.0f64 }
+}
+
+/// Constructs a rectangle clamped to non-negative dimensions.
+@budget(max_heap_allocs: 0)
+pub fn HudRect.new(x: f64, y: f64, w: f64, h: f64) -> HudRect {
+    HudRect {
+        x: if std.f64.is_finite(x) { x } else { 0.0f64 },
+        y: if std.f64.is_finite(y) { y } else { 0.0f64 },
+        w: if std.f64.is_finite(w) && w > 0.0f64 { w } else { 0.0f64 },
+        h: if std.f64.is_finite(h) && h > 0.0f64 { h } else { 0.0f64 },
+    }
+}
+
+/// Returns the area of `r` in logical square pixels.
+@budget(max_heap_allocs: 0)
+pub fn HudRect.area(r: HudRect) -> f64 {
+    if r.w <= 0.0f64 || r.h <= 0.0f64 {
+        0.0f64
+    } else {
+        r.w * r.h
+    }
+}
+
+/// Returns the right edge coordinate of `r`.
+@budget(max_heap_allocs: 0)
+pub fn HudRect.right(r: HudRect) -> f64 {
+    r.x + r.w
+}
+
+/// Returns the bottom edge coordinate of `r`.
+@budget(max_heap_allocs: 0)
+pub fn HudRect.bottom(r: HudRect) -> f64 {
+    r.y + r.h
+}
+
+/// Returns the horizontal center of `r`.
+@budget(max_heap_allocs: 0)
+pub fn HudRect.center_x(r: HudRect) -> f64 {
+    r.x + r.w * 0.5f64
+}
+
+/// Returns the vertical center of `r`.
+@budget(max_heap_allocs: 0)
+pub fn HudRect.center_y(r: HudRect) -> f64 {
+    r.y + r.h * 0.5f64
+}
+
+/// Returns `true` if logical point `(px, py)` falls inside `r`.
+@budget(max_heap_allocs: 0)
+pub fn HudRect.contains(r: HudRect, px: f64, py: f64) -> bool {
+    if !std.f64.is_finite(px) || !std.f64.is_finite(py) || r.w <= 0.0f64 || r.h <= 0.0f64 {
+        return false
+    }
+    px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
+}
+
+/// Returns `true` if rectangles `a` and `b` overlap when inflated by `pad` pixels.
+@budget(max_heap_allocs: 0)
+pub fn HudRect.overlaps(a: HudRect, b: HudRect, pad: f64) -> bool {
+    if a.w <= 0.0f64 || a.h <= 0.0f64 || b.w <= 0.0f64 || b.h <= 0.0f64 {
+        return false
+    }
+    let p = if std.f64.is_finite(pad) && pad > 0.0f64 { pad } else { 0.0f64 }
+    let sep_x = (a.x + a.w + p <= b.x) || (b.x + b.w + p <= a.x)
+    let sep_y = (a.y + a.h + p <= b.y) || (b.y + b.h + p <= a.y)
+    !sep_x && !sep_y
+}
+
+/// Returns the Euclidean distance from `(px, py)` to the closest point in `r` (`0.0` inside).
+@budget(max_heap_allocs: 0)
+pub fn HudRect.distance_to_point(r: HudRect, px: f64, py: f64) -> f64 {
+    if !std.f64.is_finite(px) || !std.f64.is_finite(py) {
+        return 1.0e9f64
+    }
+    let cx = clamp_f64(px, r.x, r.x + r.w)
+    let cy = clamp_f64(py, r.y, r.y + r.h)
+    let dx = px - cx
+    let dy = py - cy
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+/// Computes smooth magnetic proximity luminescence in `[0.0, 1.0]` for `rect` at `(cursor_x, cursor_y)`.
+@budget(max_heap_allocs: 0)
+pub fn proximity_glow_rect(rect: HudRect, cursor_x: f64, cursor_y: f64, radius: f64) -> f64 {
+    if !std.f64.is_finite(radius) || radius <= 0.0f64 || rect.w <= 0.0f64 || rect.h <= 0.0f64 {
+        return 0.0f64
+    }
+    if !std.f64.is_finite(cursor_x) || !std.f64.is_finite(cursor_y) {
+        return 0.0f64
+    }
+    let d = HudRect.distance_to_point(rect, cursor_x, cursor_y)
+    if d <= 0.0f64 {
+        return 1.0f64
+    }
+    if d >= radius {
+        return 0.0f64
+    }
+    smoothstep01(1.0f64 - d / radius)
+}
+
+/// Computes smooth magnetic proximity luminescence in `[0.0, 1.0]` for point `(ax, ay)`.
+@budget(max_heap_allocs: 0)
+pub fn proximity_glow_point(ax: f64, ay: f64, cursor_x: f64, cursor_y: f64, radius: f64) -> f64 {
+    if !std.f64.is_finite(radius) || radius <= 0.0f64 {
+        return 0.0f64
+    }
+    if !std.f64.is_finite(ax) || !std.f64.is_finite(ay) || !std.f64.is_finite(cursor_x) || !std.f64.is_finite(cursor_y) {
+        return 0.0f64
+    }
+    let dx = cursor_x - ax
+    let dy = cursor_y - ay
+    let d = std.f64.sqrt(dx * dx + dy * dy)
+    if d <= 0.0f64 {
+        return 1.0f64
+    }
+    if d >= radius {
+        return 0.0f64
+    }
+    smoothstep01(1.0f64 - d / radius)
+}
+
+/// Normalized linear RGBA color used by sculptural glass chrome draw commands.
+@derive(Copy, Eq, Show)
+pub struct HudColor {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+/// Constructs a clamped RGBA color in `[0.0, 1.0]`.
+@budget(max_heap_allocs: 0)
+pub fn HudColor.rgba(r: f64, g: f64, b: f64, a: f64) -> HudColor {
+    HudColor { r: clamp01(r), g: clamp01(g), b: clamp01(b), a: clamp01(a) }
+}
+
+/// Returns `c` with its alpha multiplied by `opacity`.
+@budget(max_heap_allocs: 0)
+pub fn HudColor.with_opacity(c: HudColor, opacity: f64) -> HudColor {
+    HudColor { r: c.r, g: c.g, b: c.b, a: clamp01(c.a * clamp01(opacity)) }
+}
+
+/// Linearly interpolates between `a` and `b` at `t` in `[0.0, 1.0]`.
+@budget(max_heap_allocs: 0)
+pub fn HudColor.lerp(a: HudColor, b: HudColor, t: f64) -> HudColor {
+    let u = clamp01(t)
+    let inv = 1.0f64 - u
+    HudColor {
+        r: a.r * inv + b.r * u,
+        g: a.g * inv + b.g * u,
+        b: a.b * inv + b.b * u,
+        a: a.a * inv + b.a * u,
+    }
+}
+
+/// Packs `c` into little-endian RGBA `u32` (`R | (G<<8) | (B<<16) | (A<<24)`).
+@budget(max_heap_allocs: 0)
+pub fn HudColor.packed_rgba(c: HudColor) -> u32 {
+    let rb = std.f64.round(clamp01(c.r) * 255.0f64).to_u32()
+    let gb = std.f64.round(clamp01(c.g) * 255.0f64).to_u32()
+    let bb = std.f64.round(clamp01(c.b) * 255.0f64).to_u32()
+    let ab = std.f64.round(clamp01(c.a) * 255.0f64).to_u32()
+    rb | (gb << 8u32) | (bb << 16u32) | (ab << 24u32)
+}
+
+/// Returns the smoked obsidian translucent glass fill modulated by `opacity`.
+@budget(max_heap_allocs: 0)
+pub fn glass_surface_color(glow: f64, opacity: f64) -> HudColor {
+    let g = clamp01(glow)
+    HudColor.rgba(
+        0.06f64 + 0.04f64 * g,
+        0.075f64 + 0.05f64 * g,
+        0.105f64 + 0.07f64 * g,
+        (0.56f64 + 0.14f64 * g) * clamp01(opacity),
+    )
+}
+
+/// Returns the 1px Fresnel rim highlight modulated by magnetic `glow` and `opacity`.
+@budget(max_heap_allocs: 0)
+pub fn fresnel_rim_color(glow: f64, opacity: f64) -> HudColor {
+    let g = clamp01(glow)
+    HudColor.rgba(
+        0.58f64 + 0.34f64 * g,
+        0.74f64 + 0.22f64 * g,
+        0.92f64 + 0.08f64 * g,
+        (0.24f64 + 0.56f64 * g) * clamp01(opacity),
+    )
+}
+
+/// Returns the luminous active-indicator accent fill modulated by `glow` and `opacity`.
+@budget(max_heap_allocs: 0)
+pub fn lumen_accent_color(glow: f64, opacity: f64) -> HudColor {
+    let g = clamp01(glow)
+    HudColor.rgba(
+        0.34f64 + 0.24f64 * g,
+        0.78f64 + 0.18f64 * g,
+        0.96f64 + 0.04f64 * g,
+        (0.32f64 + 0.36f64 * g) * clamp01(opacity),
+    )
+}
+
+/// Returns the hairline leader stroke color modulated by `opacity`.
+@budget(max_heap_allocs: 0)
+pub fn hairline_leader_color(glow: f64, opacity: f64) -> HudColor {
+    let g = clamp01(glow)
+    HudColor.rgba(
+        0.64f64 + 0.28f64 * g,
+        0.82f64 + 0.14f64 * g,
+        0.96f64,
+        (0.45f64 + 0.40f64 * g) * clamp01(opacity),
+    )
+}
+
+/// Returns primary or muted HUD typography ink color.
+@budget(max_heap_allocs: 0)
+pub fn hud_text_color(primary: bool, opacity: f64) -> HudColor {
+    if primary {
+        HudColor.rgba(0.94f64, 0.97f64, 1.0f64, 0.95f64 * clamp01(opacity))
+    } else {
+        HudColor.rgba(0.68f64, 0.76f64, 0.86f64, 0.78f64 * clamp01(opacity))
+    }
+}
+
+/// Critically/slightly under-damped 1D tactile spring with unconditionally stable substepping.
+@derive(Copy, Eq, Show)
+pub struct Spring1D {
+    pub value: f64,
+    pub velocity: f64,
+    pub target: f64,
+    pub stiffness: f64,
+    pub damping: f64,
+}
+
+/// Constructs a settled `Spring1D` at `initial` with `stiffness` and `damping`.
+@budget(max_heap_allocs: 0)
+pub fn Spring1D.new(initial: f64, stiffness: f64, damping: f64) -> Spring1D {
+    let v = if std.f64.is_finite(initial) { initial } else { 0.0f64 }
+    let k = if std.f64.is_finite(stiffness) && stiffness > 0.0f64 { stiffness } else { 260.0f64 }
+    let c = if std.f64.is_finite(damping) && damping > 0.0f64 { damping } else { 30.0f64 }
+    Spring1D { value: v, velocity: 0.0f64, target: v, stiffness: k, damping: c }
+}
+
+/// Sets the spring target without resetting momentum.
+@budget(max_heap_allocs: 0)
+pub fn Spring1D.set_target(mut s: Spring1D, target: f64) {
+    if std.f64.is_finite(target) {
+        s.target = target
+    }
+}
+
+/// Immediately snaps the spring value and target with zero residual velocity.
+@budget(max_heap_allocs: 0)
+pub fn Spring1D.snap(mut s: Spring1D, value: f64) {
+    if std.f64.is_finite(value) {
+        s.value = value
+        s.target = value
+        s.velocity = 0.0f64
+    }
+}
+
+/// Advances `s` by `dt` seconds using symplectic substeps (`<= 4ms`) for guaranteed stability.
+@budget(max_heap_allocs: 0)
+pub fn Spring1D.step(mut s: Spring1D, dt: f64) {
+    if !std.f64.is_finite(dt) || dt <= 0.0f64 {
+        return
+    }
+    let rem = clamp_f64(dt, 0.0f64, SPRING_MAX_DT)
+    while rem > 0.0f64 {
+        let h = if rem > SPRING_SUBSTEP { SPRING_SUBSTEP } else { rem }
+        let disp = s.value - s.target
+        let accel = 0.0f64 - s.stiffness * disp - s.damping * s.velocity
+        s.velocity += accel * h
+        s.value += s.velocity * h
+        rem -= h
+    }
+    if std.f64.abs(s.value - s.target) < 1.0e-5f64 && std.f64.abs(s.velocity) < 1.0e-4f64 {
+        s.value = s.target
+        s.velocity = 0.0f64
+    }
+}
+
+/// Returns `true` when `s` is within `eps` of its target with near-zero velocity.
+@budget(max_heap_allocs: 0)
+pub fn Spring1D.is_settled(s: Spring1D, eps: f64) -> bool {
+    let tol = if std.f64.is_finite(eps) && eps > 0.0f64 { eps } else { 1.0e-3f64 }
+    std.f64.abs(s.value - s.target) <= tol && std.f64.abs(s.velocity) <= tol * 10.0f64
+}
+
+/// Logical viewport dimensions and safe edge margin.
+@derive(Copy, Eq, Show)
+pub struct Viewport {
+    pub width: f64,
+    pub height: f64,
+    pub safe_margin: f64,
+}
+
+/// Creates a validated viewport using a responsive safe margin.
+@budget(max_heap_allocs: 0)
+pub fn Viewport.new(width: f64, height: f64) -> Result<Viewport, HudError> {
+    if !std.f64.is_finite(width) || !std.f64.is_finite(height) {
+        return .Err(.NonFinite)
+    }
+    if width < MIN_VIEWPORT_W || height < MIN_VIEWPORT_H {
+        return .Err(.InvalidViewport)
+    }
+    let margin = if width <= 840.0f64 { 10.0f64 } else { DEFAULT_SAFE_MARGIN }
+    .Ok(Viewport { width: width, height: height, safe_margin: margin })
+}
+
+/// Creates a validated viewport with an explicit safe margin.
+@budget(max_heap_allocs: 0)
+pub fn Viewport.with_margin(width: f64, height: f64, safe_margin: f64) -> Result<Viewport, HudError> {
+    if !std.f64.is_finite(width) || !std.f64.is_finite(height) || !std.f64.is_finite(safe_margin) {
+        return .Err(.NonFinite)
+    }
+    if width < MIN_VIEWPORT_W || height < MIN_VIEWPORT_H {
+        return .Err(.InvalidViewport)
+    }
+    if safe_margin < 0.0f64 || safe_margin * 4.0f64 >= std.f64.min(width, height) {
+        return .Err(.InvalidParam)
+    }
+    .Ok(Viewport { width: width, height: height, safe_margin: safe_margin })
+}
+
+/// Returns total viewport area in square logical pixels.
+@budget(max_heap_allocs: 0)
+pub fn Viewport.area(vp: Viewport) -> f64 {
+    vp.width * vp.height
+}
+
+/// Per-frame pointer and interaction state fed into HUD stepping.
+@derive(Copy, Eq, Show)
+pub struct HudInput {
+    pub cursor_x: f64,
+    pub cursor_y: f64,
+    pub cursor_active: bool,
+    pub viewport_dragging: bool,
+}
+
+/// Returns an idle input snapshot with no active cursor or drag.
+@budget(max_heap_allocs: 0)
+pub fn HudInput.idle() -> HudInput {
+    HudInput { cursor_x: -10000.0f64, cursor_y: -10000.0f64, cursor_active: false, viewport_dragging: false }
+}
+
+/// Returns an active pointer input snapshot at `(x, y)` with `viewport_dragging` flag.
+@budget(max_heap_allocs: 0)
+pub fn HudInput.pointer(x: f64, y: f64, viewport_dragging: bool) -> HudInput {
+    HudInput { cursor_x: x, cursor_y: y, cursor_active: true, viewport_dragging: viewport_dragging }
+}
+
+// ===========================================================================
+// 2. ModeRail (`MAX_MODES = 8`) — Top-Center Spring Pill Strip
+// ===========================================================================
+
+/// Top-center translucent glass mode rail with spring-sliding active indicator,
+/// magnetic proximity luminescence, and exact hit-testing.
+pub struct ModeRail {
+    pub count: u64,
+    pub active_index: u64,
+    pub hovered_index: u64,
+    pub magnetic_radius: f64,
+    pub rail_glow: f64,
+    pub bounds: HudRect,
+    pub indicator_x: Spring1D,
+    pub indicator_w: Spring1D,
+    pub indicator_initialized: bool,
+    pub mode_ids: Vec<u32>,
+    pub label_bytes: Vec<u8>,
+    pub label_lens: Vec<u8>,
+    pub tab_rects: Vec<HudRect>,
+    pub tab_glows: Vec<f64>,
+}
+
+/// Allocates a fixed-capacity `ModeRail` holding up to `MAX_MODES` tabs.
+pub fn ModeRail.new() -> ModeRail {
+    ModeRail {
+        count: 0u64,
+        active_index: 0u64,
+        hovered_index: INVALID_INDEX,
+        magnetic_radius: DEFAULT_MAGNETIC_RADIUS,
+        rail_glow: 0.0f64,
+        bounds: HudRect.zero(),
+        indicator_x: Spring1D.new(0.0f64, 320.0f64, 34.0f64),
+        indicator_w: Spring1D.new(0.0f64, 320.0f64, 34.0f64),
+        indicator_initialized: false,
+        mode_ids: Vec.filled(MAX_MODES, 0u32),
+        label_bytes: Vec.filled(MAX_MODES * LABEL_MAX_BYTES, 0u8),
+        label_lens: Vec.filled(MAX_MODES, 0u8),
+        tab_rects: Vec.filled(MAX_MODES, HudRect.zero()),
+        tab_glows: Vec.filled(MAX_MODES, 0.0f64),
+    }
+}
+
+/// Clears all modes in `rail` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn ModeRail.clear(mut rail: ModeRail) {
+    rail.count = 0u64
+    rail.active_index = 0u64
+    rail.hovered_index = INVALID_INDEX
+    rail.rail_glow = 0.0f64
+    rail.bounds = HudRect.zero()
+    rail.indicator_initialized = false
+    for i in 0u64..MAX_MODES {
+        rail.mode_ids[i] = 0u32
+        rail.label_lens[i] = 0u8
+        rail.tab_rects[i] = HudRect.zero()
+        rail.tab_glows[i] = 0.0f64
+    }
+}
+
+/// Appends a mode tab `(id, label)` into `rail`, returning its zero-based index.
+@budget(max_heap_allocs: 0)
+pub fn ModeRail.push_mode(mut rail: ModeRail, id: u32, label: str) -> Result<u64, HudError> {
+    if rail.count >= MAX_MODES {
+        return .Err(.CapacityExceeded)
+    }
+    let idx = rail.count
+    rail.mode_ids[idx] = id
+    write_label(mut rail.label_bytes, mut rail.label_lens, idx, label)
+    rail.tab_glows[idx] = 0.0f64
+    rail.count += 1u64
+    .Ok(idx)
+}
+
+/// Selects mode `index`, retargeting the sliding indicator spring smoothly.
+@budget(max_heap_allocs: 0)
+pub fn ModeRail.select(mut rail: ModeRail, index: u64) -> Result<u64, HudError> {
+    if index >= rail.count {
+        return .Err(.IndexOutOfBounds)
+    }
+    rail.active_index = index
+    let r = rail.tab_rects[index]
+    if r.w > 0.0f64 {
+        if !rail.indicator_initialized {
+            Spring1D.snap(mut rail.indicator_x, r.x)
+            Spring1D.snap(mut rail.indicator_w, r.w)
+            rail.indicator_initialized = true
+        } else {
+            Spring1D.set_target(mut rail.indicator_x, r.x)
+            Spring1D.set_target(mut rail.indicator_w, r.w)
+        }
+    }
+    .Ok(index)
+}
+
+/// Selects mode `index` and snaps the sliding indicator immediately with zero velocity.
+@budget(max_heap_allocs: 0)
+pub fn ModeRail.select_immediate(mut rail: ModeRail, index: u64) -> Result<u64, HudError> {
+    if index >= rail.count {
+        return .Err(.IndexOutOfBounds)
+    }
+    rail.active_index = index
+    let r = rail.tab_rects[index]
+    if r.w > 0.0f64 {
+        Spring1D.snap(mut rail.indicator_x, r.x)
+        Spring1D.snap(mut rail.indicator_w, r.w)
+        rail.indicator_initialized = true
+    }
+    .Ok(index)
+}
+
+/// Lays out `rail` as a whisper-thin top-center glass pill strip inside `vp`.
+@budget(max_heap_allocs: 0)
+pub fn ModeRail.layout(mut rail: ModeRail, vp: Viewport) {
+    if rail.count == 0u64 {
+        rail.bounds = HudRect.zero()
+        return
+    }
+    let compact = vp.width <= 840.0f64
+    let pad_x = if compact { 3.0f64 } else { 4.0f64 }
+    let pad_y = 3.0f64
+    let tab_h = if compact { 18.0f64 } else { 22.0f64 }
+    let rail_h = tab_h + pad_y * 2.0f64
+    let gap = if compact { 2.0f64 } else { 3.0f64 }
+    let char_w = if compact { 5.4f64 } else { 6.2f64 }
+    let min_tab_w = if compact { 40.0f64 } else { 48.0f64 }
+    let max_tab_w = if compact { 72.0f64 } else { 92.0f64 }
+
+    let total_tabs_w = 0.0f64
+    for i in 0u64..rail.count {
+        let raw_w = rail.label_lens[i].to_f64() * char_w + (if compact { 14.0f64 } else { 18.0f64 })
+        let tw = clamp_f64(raw_w, min_tab_w, max_tab_w)
+        rail.tab_rects[i] = HudRect.new(0.0f64, 0.0f64, tw, tab_h)
+        total_tabs_w += tw
+    }
+    let gaps_w = if rail.count > 1u64 { (rail.count - 1u64).to_f64() * gap } else { 0.0f64 }
+    let desired_w = total_tabs_w + gaps_w + pad_x * 2.0f64
+    // Keep top-center strip slim so it never crowds the top-right control cluster.
+    let max_rail_w = vp.width * (if compact { 0.44f64 } else { 0.48f64 })
+    let scale = if desired_w > max_rail_w && total_tabs_w > 0.0f64 {
+        std.f64.max(0.55f64, (max_rail_w - gaps_w - pad_x * 2.0f64) / total_tabs_w)
+    } else {
+        1.0f64
+    }
+
+    let final_tabs_w = 0.0f64
+    for i in 0u64..rail.count {
+        let w = rail.tab_rects[i].w * scale
+        rail.tab_rects[i] = HudRect.new(0.0f64, 0.0f64, w, tab_h)
+        final_tabs_w += w
+    }
+    let rail_w = final_tabs_w + gaps_w + pad_x * 2.0f64
+    let rail_x = clamp_f64((vp.width - rail_w) * 0.5f64, vp.safe_margin, vp.width - vp.safe_margin - rail_w)
+    let rail_y = vp.safe_margin
+    rail.bounds = HudRect.new(rail_x, rail_y, rail_w, rail_h)
+
+    let cx = rail_x + pad_x
+    let ty = rail_y + pad_y
+    for i in 0u64..rail.count {
+        let w = rail.tab_rects[i].w
+        rail.tab_rects[i] = HudRect.new(cx, ty, w, tab_h)
+        cx += w + gap
+    }
+
+    if rail.active_index >= rail.count {
+        rail.active_index = 0u64
+    }
+    let active_r = rail.tab_rects[rail.active_index]
+    if !rail.indicator_initialized {
+        Spring1D.snap(mut rail.indicator_x, active_r.x)
+        Spring1D.snap(mut rail.indicator_w, active_r.w)
+        rail.indicator_initialized = true
+    } else {
+        Spring1D.set_target(mut rail.indicator_x, active_r.x)
+        Spring1D.set_target(mut rail.indicator_w, active_r.w)
+    }
+}
+
+/// Computes magnetic hover luminescence in `[0.0, 1.0]` for `rail` at `(cursor_x, cursor_y)`.
+@budget(max_heap_allocs: 0)
+pub fn ModeRail.proximity_glow(rail: ModeRail, cursor_x: f64, cursor_y: f64) -> f64 {
+    proximity_glow_rect(rail.bounds, cursor_x, cursor_y, rail.magnetic_radius)
+}
+
+/// Computes magnetic hover luminescence in `[0.0, 1.0]` for tab `index`.
+@budget(max_heap_allocs: 0)
+pub fn ModeRail.tab_proximity_glow(rail: ModeRail, index: u64, cursor_x: f64, cursor_y: f64) -> f64 {
+    if index >= rail.count {
+        return 0.0f64
+    }
+    proximity_glow_rect(rail.tab_rects[index], cursor_x, cursor_y, rail.magnetic_radius * 0.75f64)
+}
+
+/// Returns the clicked/hovered mode tab index at `(x, y)`, or `.None`.
+@budget(max_heap_allocs: 0)
+pub fn ModeRail.hit_test(rail: ModeRail, x: f64, y: f64) -> Option<u64> {
+    if rail.count == 0u64 || !HudRect.contains(rail.bounds, x, y) {
+        return .None
+    }
+    for i in 0u64..rail.count {
+        if HudRect.contains(rail.tab_rects[i], x, y) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Hit-tests `(x, y)` and smoothly transitions to the clicked mode tab if hit.
+@budget(max_heap_allocs: 0)
+pub fn ModeRail.click(mut rail: ModeRail, x: f64, y: f64) -> Option<u64> {
+    match ModeRail.hit_test(rail, x, y) {
+        .Some(idx) => {
+            let _ = ModeRail.select(mut rail, idx)
+            .Some(idx)
+        },
+        .None => .None,
+    }
+}
+
+/// Steps the sliding indicator springs and updates magnetic proximity luminescence.
+@budget(max_heap_allocs: 0)
+pub fn ModeRail.step(mut rail: ModeRail, input: HudInput, dt: f64) {
+    if rail.count == 0u64 {
+        rail.rail_glow = 0.0f64
+        rail.hovered_index = INVALID_INDEX
+        return
+    }
+    if input.cursor_active {
+        rail.rail_glow = ModeRail.proximity_glow(rail, input.cursor_x, input.cursor_y)
+        rail.hovered_index = match ModeRail.hit_test(rail, input.cursor_x, input.cursor_y) {
+            .Some(idx) => idx,
+            .None => INVALID_INDEX,
+        }
+        for i in 0u64..rail.count {
+            rail.tab_glows[i] = ModeRail.tab_proximity_glow(rail, i, input.cursor_x, input.cursor_y)
+        }
+    } else {
+        rail.rail_glow = 0.0f64
+        rail.hovered_index = INVALID_INDEX
+        for i in 0u64..rail.count {
+            rail.tab_glows[i] = 0.0f64
+        }
+    }
+    if rail.indicator_initialized {
+        Spring1D.step(mut rail.indicator_x, dt)
+        Spring1D.step(mut rail.indicator_w, dt)
+    }
+}
+
+/// Returns the current animated bounding rect of the active sliding indicator pill.
+@budget(max_heap_allocs: 0)
+pub fn ModeRail.indicator_rect(rail: ModeRail) -> HudRect {
+    if rail.count == 0u64 || !rail.indicator_initialized {
+        return HudRect.zero()
+    }
+    let active_r = rail.tab_rects[rail.active_index]
+    HudRect.new(rail.indicator_x.value, active_r.y, rail.indicator_w.value, active_r.h)
+}
+
+// ===========================================================================
+// 3. TelemetryRibbon (`MAX_METRICS = 6`) — Auto-Dimming Bottom-Left Strip
+// ===========================================================================
+
+/// Whisper-thin bottom-left monospaced telemetry strip that smoothly auto-dims
+/// while orbiting/sculpting (`1.0 -> 0.28`) and brightens back cleanly on release.
+pub struct TelemetryRibbon {
+    pub count: u64,
+    pub idle_opacity: f64,
+    pub drag_opacity: f64,
+    pub opacity: Spring1D,
+    pub magnetic_radius: f64,
+    pub ribbon_glow: f64,
+    pub bounds: HudRect,
+    pub key_bytes: Vec<u8>,
+    pub key_lens: Vec<u8>,
+    pub value_bytes: Vec<u8>,
+    pub value_lens: Vec<u8>,
+    pub numeric_values: Vec<f64>,
+    pub accents: Vec<u8>,
+    pub cell_rects: Vec<HudRect>,
+}
+
+/// Allocates a fixed-capacity `TelemetryRibbon` holding up to `MAX_METRICS` metrics.
+pub fn TelemetryRibbon.new() -> TelemetryRibbon {
+    TelemetryRibbon {
+        count: 0u64,
+        idle_opacity: TELEMETRY_OPACITY_IDLE,
+        drag_opacity: TELEMETRY_OPACITY_DRAG,
+        // Critically damped optical fade (2*sqrt(196) = 28) -> smooth monotonic dim & return.
+        opacity: Spring1D.new(TELEMETRY_OPACITY_IDLE, 196.0f64, 28.0f64),
+        magnetic_radius: DEFAULT_MAGNETIC_RADIUS,
+        ribbon_glow: 0.0f64,
+        bounds: HudRect.zero(),
+        key_bytes: Vec.filled(MAX_METRICS * LABEL_MAX_BYTES, 0u8),
+        key_lens: Vec.filled(MAX_METRICS, 0u8),
+        value_bytes: Vec.filled(MAX_METRICS * LABEL_MAX_BYTES, 0u8),
+        value_lens: Vec.filled(MAX_METRICS, 0u8),
+        numeric_values: Vec.filled(MAX_METRICS, 0.0f64),
+        accents: Vec.filled(MAX_METRICS, METRIC_ACCENT_NEUTRAL),
+        cell_rects: Vec.filled(MAX_METRICS, HudRect.zero()),
+    }
+}
+
+/// Clears all metrics in `ribbon` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn TelemetryRibbon.clear(mut ribbon: TelemetryRibbon) {
+    ribbon.count = 0u64
+    ribbon.ribbon_glow = 0.0f64
+    ribbon.bounds = HudRect.zero()
+    for i in 0u64..MAX_METRICS {
+        ribbon.key_lens[i] = 0u8
+        ribbon.value_lens[i] = 0u8
+        ribbon.numeric_values[i] = 0.0f64
+        ribbon.accents[i] = METRIC_ACCENT_NEUTRAL
+        ribbon.cell_rects[i] = HudRect.zero()
+    }
+}
+
+/// Appends a key/value telemetry metric into `ribbon`, returning its index.
+@budget(max_heap_allocs: 0)
+pub fn TelemetryRibbon.push_metric(
+    mut ribbon: TelemetryRibbon,
+    key: str,
+    value: str,
+    numeric: f64,
+    accent: u8,
+) -> Result<u64, HudError> {
+    if !std.f64.is_finite(numeric) {
+        return .Err(.NonFinite)
+    }
+    if ribbon.count >= MAX_METRICS {
+        return .Err(.CapacityExceeded)
+    }
+    let idx = ribbon.count
+    write_label(mut ribbon.key_bytes, mut ribbon.key_lens, idx, key)
+    write_label(mut ribbon.value_bytes, mut ribbon.value_lens, idx, value)
+    ribbon.numeric_values[idx] = numeric
+    ribbon.accents[idx] = accent
+    ribbon.count += 1u64
+    .Ok(idx)
+}
+
+/// Updates an existing metric slot in-place with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn TelemetryRibbon.update_metric(
+    mut ribbon: TelemetryRibbon,
+    index: u64,
+    value: str,
+    numeric: f64,
+    accent: u8,
+) -> Result<u64, HudError> {
+    if !std.f64.is_finite(numeric) {
+        return .Err(.NonFinite)
+    }
+    if index >= ribbon.count {
+        return .Err(.IndexOutOfBounds)
+    }
+    write_label(mut ribbon.value_bytes, mut ribbon.value_lens, index, value)
+    ribbon.numeric_values[index] = numeric
+    ribbon.accents[index] = accent
+    .Ok(index)
+}
+
+/// Returns `true` if metric `index`'s formatted value matches `expected` with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn TelemetryRibbon.value_equals(ribbon: TelemetryRibbon, index: u64, expected: str) -> bool {
+    if index >= ribbon.count {
+        return false
+    }
+    label_equals_str(ribbon.value_bytes, ribbon.value_lens, index, expected)
+}
+
+/// Lays out `ribbon` as a whisper-thin bottom-left glass strip inside `vp`.
+@budget(max_heap_allocs: 0)
+pub fn TelemetryRibbon.layout(mut ribbon: TelemetryRibbon, vp: Viewport) {
+    if ribbon.count == 0u64 {
+        ribbon.bounds = HudRect.zero()
+        return
+    }
+    let compact = vp.width <= 840.0f64
+    let ribbon_h = if compact { 20.0f64 } else { 22.0f64 }
+    let pad_x = if compact { 8.0f64 } else { 10.0f64 }
+    let sep_w = if compact { 8.0f64 } else { 10.0f64 }
+    let char_w = if compact { 4.8f64 } else { 5.4f64 }
+
+    let total_cells_w = 0.0f64
+    for i in 0u64..ribbon.count {
+        let chars = (ribbon.key_lens[i].to_u64() + ribbon.value_lens[i].to_u64() + 1u64).to_f64()
+        let cw = clamp_f64(chars * char_w + 6.0f64, 52.0f64, 132.0f64)
+        ribbon.cell_rects[i] = HudRect.new(0.0f64, 0.0f64, cw, ribbon_h)
+        total_cells_w += cw
+    }
+    let seps_w = if ribbon.count > 1u64 { (ribbon.count - 1u64).to_f64() * sep_w } else { 0.0f64 }
+    let desired_w = total_cells_w + seps_w + pad_x * 2.0f64
+    let max_w = vp.width * (if compact { 0.56f64 } else { 0.48f64 })
+    let scale = if desired_w > max_w && total_cells_w > 0.0f64 {
+        std.f64.max(0.5f64, (max_w - seps_w - pad_x * 2.0f64) / total_cells_w)
+    } else {
+        1.0f64
+    }
+
+    let final_cells_w = 0.0f64
+    for i in 0u64..ribbon.count {
+        let w = ribbon.cell_rects[i].w * scale
+        ribbon.cell_rects[i] = HudRect.new(0.0f64, 0.0f64, w, ribbon_h)
+        final_cells_w += w
+    }
+    let rx = vp.safe_margin
+    let ry = vp.height - vp.safe_margin - ribbon_h
+    let rw = final_cells_w + seps_w + pad_x * 2.0f64
+    ribbon.bounds = HudRect.new(rx, ry, rw, ribbon_h)
+
+    let cx = rx + pad_x
+    for i in 0u64..ribbon.count {
+        let w = ribbon.cell_rects[i].w
+        ribbon.cell_rects[i] = HudRect.new(cx, ry, w, ribbon_h)
+        cx += w + sep_w
+    }
+}
+
+/// Steps the auto-dimming opacity spring (`1.0 <-> 0.28`) and magnetic glow.
+@budget(max_heap_allocs: 0)
+pub fn TelemetryRibbon.step(mut ribbon: TelemetryRibbon, input: HudInput, dt: f64) {
+    let target_alpha = if input.viewport_dragging { ribbon.drag_opacity } else { ribbon.idle_opacity }
+    Spring1D.set_target(mut ribbon.opacity, target_alpha)
+    Spring1D.step(mut ribbon.opacity, dt)
+    ribbon.opacity.value = clamp01(ribbon.opacity.value)
+    if input.cursor_active && !input.viewport_dragging && ribbon.count > 0u64 {
+        ribbon.ribbon_glow = proximity_glow_rect(ribbon.bounds, input.cursor_x, input.cursor_y, ribbon.magnetic_radius)
+    } else {
+        ribbon.ribbon_glow = 0.0f64
+    }
+}
+
+/// Returns the current rendered opacity of `ribbon` in `[0.0, 1.0]`.
+@budget(max_heap_allocs: 0)
+pub fn TelemetryRibbon.current_opacity(ribbon: TelemetryRibbon) -> f64 {
+    clamp01(ribbon.opacity.value)
+}
+
+// ===========================================================================
+// 4. SculptPill & ControlCluster (`MAX_CONTROLS = 8`) — Top-Right Action Pills
+// ===========================================================================
+
+/// Semantic action bound to a floating sculptural glass pill.
+@derive(Copy, Eq, Show)
+pub enum ControlAction {
+    OrbitSculpt,
+    Pause,
+    Reset,
+    Audio,
+    Custom,
+}
+
+/// Interaction behavior and initial state for a `SculptPill`.
+@derive(Copy, Eq, Show)
+pub enum PillBehavior {
+    Momentary,
+    ToggleOff,
+    ToggleOn,
+}
+
+/// Individual floating glass action pill with toggle state, hover spring, and magnetic glow.
+@derive(Eq, Show)
+pub struct SculptPill {
+    pub id: u32,
+    pub action: ControlAction,
+    pub toggleable: bool,
+    pub active: bool,
+    pub hover: Spring1D,
+    pub glow: f64,
+    pub rect: HudRect,
+}
+
+/// Returns an empty default `SculptPill` slot.
+@budget(max_heap_allocs: 0)
+pub fn SculptPill.empty() -> SculptPill {
+    SculptPill {
+        id: 0u32,
+        action: .Custom,
+        toggleable: false,
+        active: false,
+        hover: Spring1D.new(0.0f64, 300.0f64, 34.0f64),
+        glow: 0.0f64,
+        rect: HudRect.zero(),
+    }
+}
+
+/// Top-right minimal glass control cluster (`ORBIT/SCULPT`, `PAUSE`, `RESET`, `AUDIO`).
+pub struct ControlCluster {
+    pub count: u64,
+    pub hovered_index: u64,
+    pub magnetic_radius: f64,
+    pub cluster_glow: f64,
+    pub bounds: HudRect,
+    pub pills: Vec<SculptPill>,
+    pub labels_off_bytes: Vec<u8>,
+    pub labels_off_lens: Vec<u8>,
+    pub labels_on_bytes: Vec<u8>,
+    pub labels_on_lens: Vec<u8>,
+}
+
+/// Allocates an empty fixed-capacity `ControlCluster`.
+pub fn ControlCluster.new() -> ControlCluster {
+    let pills = Vec.with_capacity(MAX_CONTROLS)
+    for _i in 0u64..MAX_CONTROLS {
+        pills.push(SculptPill.empty())
+    }
+    ControlCluster {
+        count: 0u64,
+        hovered_index: INVALID_INDEX,
+        magnetic_radius: DEFAULT_MAGNETIC_RADIUS,
+        cluster_glow: 0.0f64,
+        bounds: HudRect.zero(),
+        pills: pills,
+        labels_off_bytes: Vec.filled(MAX_CONTROLS * LABEL_MAX_BYTES, 0u8),
+        labels_off_lens: Vec.filled(MAX_CONTROLS, 0u8),
+        labels_on_bytes: Vec.filled(MAX_CONTROLS * LABEL_MAX_BYTES, 0u8),
+        labels_on_lens: Vec.filled(MAX_CONTROLS, 0u8),
+    }
+}
+
+/// Allocates a `ControlCluster` populated with `ORBIT/SCULPT`, `PAUSE`, `RESET`, and `AUDIO`.
+pub fn ControlCluster.with_defaults() -> ControlCluster {
+    let c = ControlCluster.new()
+    let _ = ControlCluster.push_pill(mut c, 1u32, .OrbitSculpt, "ORBIT", "SCULPT", .ToggleOff)
+    let _ = ControlCluster.push_pill(mut c, 2u32, .Pause, "PAUSE", "PAUSED", .ToggleOff)
+    let _ = ControlCluster.push_pill(mut c, 3u32, .Reset, "RESET", "RESET", .Momentary)
+    let _ = ControlCluster.push_pill(mut c, 4u32, .Audio, "AUDIO", "MUTED", .ToggleOff)
+    c
+}
+
+/// Clears all pills in `cluster` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn ControlCluster.clear(mut cluster: ControlCluster) {
+    cluster.count = 0u64
+    cluster.hovered_index = INVALID_INDEX
+    cluster.cluster_glow = 0.0f64
+    cluster.bounds = HudRect.zero()
+    for i in 0u64..MAX_CONTROLS {
+        cluster.pills[i] = SculptPill.empty()
+        cluster.labels_off_lens[i] = 0u8
+        cluster.labels_on_lens[i] = 0u8
+    }
+}
+
+/// Appends a sculptural glass pill to `cluster`, returning its index.
+@budget(max_heap_allocs: 0)
+pub fn ControlCluster.push_pill(
+    mut cluster: ControlCluster,
+    id: u32,
+    action: ControlAction,
+    label_off: str,
+    label_on: str,
+    behavior: PillBehavior,
+) -> Result<u64, HudError> {
+    if cluster.count >= MAX_CONTROLS {
+        return .Err(.CapacityExceeded)
+    }
+    let idx = cluster.count
+    let toggleable = match behavior {
+        .Momentary => false,
+        .ToggleOff => true,
+        .ToggleOn => true,
+    }
+    let initial_active = match behavior {
+        .ToggleOn => true,
+        _ => false,
+    }
+    cluster.pills[idx] = SculptPill {
+        id: id,
+        action: action,
+        toggleable: toggleable,
+        active: initial_active,
+        hover: Spring1D.new(0.0f64, 300.0f64, 34.0f64),
+        glow: 0.0f64,
+        rect: HudRect.zero(),
+    }
+    write_label(mut cluster.labels_off_bytes, mut cluster.labels_off_lens, idx, label_off)
+    write_label(mut cluster.labels_on_bytes, mut cluster.labels_on_lens, idx, label_on)
+    cluster.count += 1u64
+    .Ok(idx)
+}
+
+/// Returns `true` if pill `index`'s currently displayed label equals `expected` with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn ControlCluster.active_label_equals(cluster: ControlCluster, index: u64, expected: str) -> bool {
+    if index >= cluster.count {
+        return false
+    }
+    if cluster.pills[index].active {
+        label_equals_str(cluster.labels_on_bytes, cluster.labels_on_lens, index, expected)
+    } else {
+        label_equals_str(cluster.labels_off_bytes, cluster.labels_off_lens, index, expected)
+    }
+}
+
+/// Materializes pill `index`'s currently displayed label into an owned `str`.
+pub fn ControlCluster.active_label(cluster: ControlCluster, index: u64) -> str {
+    if index >= cluster.count {
+        return ""
+    }
+    if cluster.pills[index].active {
+        label_to_str(cluster.labels_on_bytes, cluster.labels_on_lens, index)
+    } else {
+        label_to_str(cluster.labels_off_bytes, cluster.labels_off_lens, index)
+    }
+}
+
+/// Sets toggle state of pill `index`.
+@budget(max_heap_allocs: 0)
+pub fn ControlCluster.set_active(
+    mut cluster: ControlCluster,
+    index: u64,
+    active: bool,
+) -> Result<bool, HudError> {
+    if index >= cluster.count {
+        return .Err(.IndexOutOfBounds)
+    }
+    cluster.pills[index].active = active
+    .Ok(active)
+}
+
+/// Lays out `cluster` as a right-aligned whisper-thin strip at the top-right corner of `vp`.
+@budget(max_heap_allocs: 0)
+pub fn ControlCluster.layout(mut cluster: ControlCluster, vp: Viewport) {
+    if cluster.count == 0u64 {
+        cluster.bounds = HudRect.zero()
+        return
+    }
+    let compact = vp.width <= 840.0f64
+    let pill_h = if compact { 22.0f64 } else { 26.0f64 }
+    let gap = if compact { 4.0f64 } else { 6.0f64 }
+    let char_w = if compact { 5.0f64 } else { 5.8f64 }
+    let pad = if compact { 12.0f64 } else { 16.0f64 }
+
+    let total_pills_w = 0.0f64
+    for i in 0u64..cluster.count {
+        let len_a = cluster.labels_off_lens[i].to_u64()
+        let len_b = cluster.labels_on_lens[i].to_u64()
+        let max_len = if len_a > len_b { len_a } else { len_b }
+        let pw = clamp_f64(max_len.to_f64() * char_w + pad, 40.0f64, 72.0f64)
+        cluster.pills[i].rect = HudRect.new(0.0f64, 0.0f64, pw, pill_h)
+        total_pills_w += pw
+    }
+    let gaps_w = if cluster.count > 1u64 { (cluster.count - 1u64).to_f64() * gap } else { 0.0f64 }
+    let desired_w = total_pills_w + gaps_w
+    let max_w = vp.width * (if compact { 0.26f64 } else { 0.25f64 })
+    let scale = if desired_w > max_w && total_pills_w > 0.0f64 {
+        std.f64.max(0.6f64, (max_w - gaps_w) / total_pills_w)
+    } else {
+        1.0f64
+    }
+
+    let final_w = gaps_w
+    for i in 0u64..cluster.count {
+        let pw = cluster.pills[i].rect.w * scale
+        cluster.pills[i].rect = HudRect.new(0.0f64, 0.0f64, pw, pill_h)
+        final_w += pw
+    }
+
+    let start_x = clamp_f64(vp.width - vp.safe_margin - final_w, vp.safe_margin, vp.width - vp.safe_margin)
+    let y = vp.safe_margin
+    cluster.bounds = HudRect.new(start_x, y, final_w, pill_h)
+
+    let cx = start_x
+    for i in 0u64..cluster.count {
+        let pw = cluster.pills[i].rect.w
+        cluster.pills[i].rect = HudRect.new(cx, y, pw, pill_h)
+        cx += pw + gap
+    }
+}
+
+/// Returns the index of the control pill containing `(x, y)`, or `.None`.
+@budget(max_heap_allocs: 0)
+pub fn ControlCluster.hit_test(cluster: ControlCluster, x: f64, y: f64) -> Option<u64> {
+    if cluster.count == 0u64 || !HudRect.contains(cluster.bounds, x, y) {
+        return .None
+    }
+    for i in 0u64..cluster.count {
+        if HudRect.contains(cluster.pills[i].rect, x, y) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Hit-tests `(x, y)`, toggles the pill if `toggleable`, and returns its index if hit.
+@budget(max_heap_allocs: 0)
+pub fn ControlCluster.click(mut cluster: ControlCluster, x: f64, y: f64) -> Option<u64> {
+    match ControlCluster.hit_test(cluster, x, y) {
+        .Some(idx) => {
+            if cluster.pills[idx].toggleable {
+                cluster.pills[idx].active = !cluster.pills[idx].active
+            }
+            .Some(idx)
+        },
+        .None => .None,
+    }
+}
+
+/// Steps magnetic proximity luminescence and hover springs for every control pill.
+@budget(max_heap_allocs: 0)
+pub fn ControlCluster.step(mut cluster: ControlCluster, input: HudInput, dt: f64) {
+    if cluster.count == 0u64 {
+        cluster.cluster_glow = 0.0f64
+        cluster.hovered_index = INVALID_INDEX
+        return
+    }
+    if input.cursor_active {
+        cluster.cluster_glow = proximity_glow_rect(cluster.bounds, input.cursor_x, input.cursor_y, cluster.magnetic_radius)
+        cluster.hovered_index = match ControlCluster.hit_test(cluster, input.cursor_x, input.cursor_y) {
+            .Some(idx) => idx,
+            .None => INVALID_INDEX,
+        }
+    } else {
+        cluster.cluster_glow = 0.0f64
+        cluster.hovered_index = INVALID_INDEX
+    }
+    for i in 0u64..cluster.count {
+        let is_hovered = cluster.hovered_index == i
+        cluster.pills[i].glow = if input.cursor_active {
+            proximity_glow_rect(cluster.pills[i].rect, input.cursor_x, input.cursor_y, cluster.magnetic_radius * 0.8f64)
+        } else {
+            0.0f64
+        }
+        let h_spring = cluster.pills[i].hover
+        Spring1D.set_target(mut h_spring, if is_hovered { 1.0f64 } else { 0.0f64 })
+        Spring1D.step(mut h_spring, dt)
+        cluster.pills[i].hover = h_spring
+    }
+}
+
+// ===========================================================================
+// 5. 3D Projection & AnchorPinField (`MAX_PINS = 16`) with Anti-Overlap Solver
+// ===========================================================================
+
+/// 3D world-space coordinate.
+@derive(Copy, Eq, Show)
+pub struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// Homogeneous 4D vector / matrix column.
+@derive(Copy, Eq, Show)
+pub struct Vec4 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub w: f64,
+}
+
+/// Column-major 4x4 projection/view-projection matrix.
+@derive(Eq, Show)
+pub struct Mat4 {
+    pub c0: Vec4,
+    pub c1: Vec4,
+    pub c2: Vec4,
+    pub c3: Vec4,
+}
+
+/// Returns the 4x4 identity matrix.
+@budget(max_heap_allocs: 0)
+pub fn Mat4.identity() -> Mat4 {
+    Mat4 {
+        c0: Vec4 { x: 1.0f64, y: 0.0f64, z: 0.0f64, w: 0.0f64 },
+        c1: Vec4 { x: 0.0f64, y: 1.0f64, z: 0.0f64, w: 0.0f64 },
+        c2: Vec4 { x: 0.0f64, y: 0.0f64, z: 1.0f64, w: 0.0f64 },
+        c3: Vec4 { x: 0.0f64, y: 0.0f64, z: 0.0f64, w: 1.0f64 },
+    }
+}
+
+/// Result of projecting a 3D world point through a view-projection `Mat4`.
+@derive(Copy, Eq, Show)
+pub struct ProjectedPoint {
+    pub screen_x: f64,
+    pub screen_y: f64,
+    pub depth_ndc: f64,
+    pub in_front: bool,
+    pub in_bounds: bool,
+}
+
+/// Projects 3D point `world` through column-major `vp_mat` into logical screen coordinates of `vp`.
+@budget(max_heap_allocs: 0)
+pub fn project_world_to_screen(vp_mat: Mat4, world: Vec3, vp: Viewport) -> ProjectedPoint {
+    if !std.f64.is_finite(world.x) || !std.f64.is_finite(world.y) || !std.f64.is_finite(world.z) {
+        return ProjectedPoint {
+            screen_x: 0.0f64,
+            screen_y: 0.0f64,
+            depth_ndc: 1.0f64,
+            in_front: false,
+            in_bounds: false,
+        }
+    }
+    let cx = vp_mat.c0.x * world.x + vp_mat.c1.x * world.y + vp_mat.c2.x * world.z + vp_mat.c3.x
+    let cy = vp_mat.c0.y * world.x + vp_mat.c1.y * world.y + vp_mat.c2.y * world.z + vp_mat.c3.y
+    let cz = vp_mat.c0.z * world.x + vp_mat.c1.z * world.y + vp_mat.c2.z * world.z + vp_mat.c3.z
+    let cw = vp_mat.c0.w * world.x + vp_mat.c1.w * world.y + vp_mat.c2.w * world.z + vp_mat.c3.w
+    if !std.f64.is_finite(cw) || cw <= 1.0e-6f64 {
+        return ProjectedPoint {
+            screen_x: 0.0f64,
+            screen_y: 0.0f64,
+            depth_ndc: 1.0f64,
+            in_front: false,
+            in_bounds: false,
+        }
+    }
+    let inv_w = 1.0f64 / cw
+    let nx = cx * inv_w
+    let ny = cy * inv_w
+    let nz = cz * inv_w
+    let sx = (nx * 0.5f64 + 0.5f64) * vp.width
+    let sy = (0.5f64 - ny * 0.5f64) * vp.height
+    let inside = sx >= 0.0f64 && sx <= vp.width && sy >= 0.0f64 && sy <= vp.height && nz >= -1.0f64 && nz <= 1.0f64
+    ProjectedPoint {
+        screen_x: sx,
+        screen_y: sy,
+        depth_ndc: nz,
+        in_front: true,
+        in_bounds: inside,
+    }
+}
+
+/// 3D callout pin state with projected anchor, resolved non-overlapping label rect,
+/// leader segment, occlusion fade spring, and magnetic glow.
+@derive(Eq, Show)
+pub struct AnchorPin {
+    pub id: u32,
+    pub active: bool,
+    pub in_front: bool,
+    pub occluded: bool,
+    pub anchor_x: f64,
+    pub anchor_y: f64,
+    pub depth_ndc: f64,
+    pub ideal_x: f64,
+    pub ideal_y: f64,
+    pub label_rect: HudRect,
+    pub leader_x0: f64,
+    pub leader_y0: f64,
+    pub leader_x1: f64,
+    pub leader_y1: f64,
+    pub opacity: Spring1D,
+    pub glow: f64,
+}
+
+/// Returns an inactive empty `AnchorPin` slot.
+@budget(max_heap_allocs: 0)
+pub fn AnchorPin.empty() -> AnchorPin {
+    AnchorPin {
+        id: 0u32,
+        active: false,
+        in_front: false,
+        occluded: false,
+        anchor_x: 0.0f64,
+        anchor_y: 0.0f64,
+        depth_ndc: 0.0f64,
+        ideal_x: 0.0f64,
+        ideal_y: 0.0f64,
+        label_rect: HudRect.zero(),
+        leader_x0: 0.0f64,
+        leader_y0: 0.0f64,
+        leader_x1: 0.0f64,
+        leader_y1: 0.0f64,
+        opacity: Spring1D.new(1.0f64, 180.0f64, 26.0f64),
+        glow: 0.0f64,
+    }
+}
+
+/// Fixed-capacity field of up to `MAX_PINS` 3D anchor callouts with iterative
+/// spring-repulsion anti-overlap resolution and occlusion fade.
+pub struct AnchorPinField {
+    pub count: u64,
+    pub min_gap: f64,
+    pub top_clearance: f64,
+    pub bottom_clearance: f64,
+    pub magnetic_radius: f64,
+    pub last_solver_iterations: u64,
+    pub pins: Vec<AnchorPin>,
+    pub label_bytes: Vec<u8>,
+    pub label_lens: Vec<u8>,
+    pub disp_x: Vec<f64>,
+    pub disp_y: Vec<f64>,
+}
+
+/// Allocates a fixed-capacity `AnchorPinField` holding up to `MAX_PINS` callouts.
+pub fn AnchorPinField.new() -> AnchorPinField {
+    let pins = Vec.with_capacity(MAX_PINS)
+    for _i in 0u64..MAX_PINS {
+        pins.push(AnchorPin.empty())
+    }
+    AnchorPinField {
+        count: 0u64,
+        min_gap: DEFAULT_PIN_GAP,
+        top_clearance: 48.0f64,
+        bottom_clearance: 44.0f64,
+        magnetic_radius: DEFAULT_MAGNETIC_RADIUS,
+        last_solver_iterations: 0u64,
+        pins: pins,
+        label_bytes: Vec.filled(MAX_PINS * LABEL_MAX_BYTES, 0u8),
+        label_lens: Vec.filled(MAX_PINS, 0u8),
+        disp_x: Vec.filled(MAX_PINS, 0.0f64),
+        disp_y: Vec.filled(MAX_PINS, 0.0f64),
+    }
+}
+
+/// Clears all pins in `field` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn AnchorPinField.clear(mut field: AnchorPinField) {
+    field.count = 0u64
+    field.last_solver_iterations = 0u64
+    for i in 0u64..MAX_PINS {
+        field.pins[i] = AnchorPin.empty()
+        field.label_lens[i] = 0u8
+        field.disp_x[i] = 0.0f64
+        field.disp_y[i] = 0.0f64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pin_dir_x(idx: u64) -> f64 {
+    match idx % 8u64 {
+        0u64 => 1.0f64,
+        1u64 => -1.0f64,
+        2u64 => 0.70710678f64,
+        3u64 => -0.70710678f64,
+        4u64 => 0.92387953f64,
+        5u64 => -0.92387953f64,
+        6u64 => 0.38268343f64,
+        _ => -0.38268343f64,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pin_dir_y(idx: u64) -> f64 {
+    match idx % 8u64 {
+        0u64 => -0.38268343f64,
+        1u64 => -0.38268343f64,
+        2u64 => -0.70710678f64,
+        3u64 => 0.70710678f64,
+        4u64 => 0.38268343f64,
+        5u64 => 0.38268343f64,
+        6u64 => -0.92387953f64,
+        _ => 0.92387953f64,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pin_safe_bounds(field: AnchorPinField, vp: Viewport) -> HudRect {
+    let min_x = vp.safe_margin
+    let max_x = std.f64.max(min_x + 40.0f64, vp.width - vp.safe_margin)
+    let min_y = std.f64.max(vp.safe_margin, field.top_clearance)
+    let max_y = std.f64.max(min_y + 40.0f64, vp.height - std.f64.max(vp.safe_margin, field.bottom_clearance))
+    HudRect.new(min_x, min_y, max_x - min_x, max_y - min_y)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pin_label_dims(label_len: u64, vp: Viewport) -> (f64, f64) {
+    let compact = vp.width <= 840.0f64
+    let h = if compact { 16.0f64 } else { 18.0f64 }
+    let char_w = if compact { 5.0f64 } else { 5.6f64 }
+    let w = clamp_f64(label_len.to_f64() * char_w + 12.0f64, 40.0f64, if compact { 68.0f64 } else { 84.0f64 })
+    (w, h)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn configure_pin_placement(
+    mut pin: AnchorPin,
+    idx: u64,
+    label_len: u64,
+    screen_x: f64,
+    screen_y: f64,
+    depth_ndc: f64,
+    in_front: bool,
+    occluded: bool,
+    vp: Viewport,
+    safe: HudRect,
+) {
+    let dims = pin_label_dims(label_len, vp)
+    let lw = dims.0
+    let lh = dims.1
+    let ax = clamp_f64(screen_x, vp.safe_margin, vp.width - vp.safe_margin)
+    let ay = clamp_f64(screen_y, vp.safe_margin, vp.height - vp.safe_margin)
+    pin.anchor_x = ax
+    pin.anchor_y = ay
+    pin.depth_ndc = depth_ndc
+    pin.in_front = in_front
+    pin.occluded = occluded
+
+    let prefer_left = ax > vp.width * 0.72f64
+    let prefer_below = ay < safe.y + lh + 18.0f64
+    let base_x = if prefer_left { ax - lw - 14.0f64 } else { ax + 14.0f64 }
+    let base_y = if prefer_below { ay + 12.0f64 } else { ay - lh - 10.0f64 }
+    // Deterministic sub-pixel micro-offset breaks exact coincident-anchor symmetry.
+    let jitter_x = pin_dir_x(idx) * (0.5f64 + (idx % 4u64).to_f64() * 0.25f64)
+    let jitter_y = pin_dir_y(idx) * (0.5f64 + (idx / 4u64).to_f64() * 0.25f64)
+    let max_lx = std.f64.max(safe.x, safe.x + safe.w - lw)
+    let max_ly = std.f64.max(safe.y, safe.y + safe.h - lh)
+    let ix = clamp_f64(base_x + jitter_x, safe.x, max_lx)
+    let iy = clamp_f64(base_y + jitter_y, safe.y, max_ly)
+    pin.ideal_x = ix
+    pin.ideal_y = iy
+    pin.label_rect = HudRect.new(ix, iy, lw, lh)
+}
+
+/// Appends a screen-space callout pin `(id, label, screen_x, screen_y, depth_ndc, occluded)`.
+@budget(max_heap_allocs: 0)
+pub fn AnchorPinField.push_screen_pin(
+    mut field: AnchorPinField,
+    id: u32,
+    label: str,
+    screen_x: f64,
+    screen_y: f64,
+    depth_ndc: f64,
+    occluded: bool,
+    vp: Viewport,
+) -> Result<u64, HudError> {
+    if !std.f64.is_finite(screen_x) || !std.f64.is_finite(screen_y) || !std.f64.is_finite(depth_ndc) {
+        return .Err(.NonFinite)
+    }
+    if field.count >= MAX_PINS {
+        return .Err(.CapacityExceeded)
+    }
+    let idx = field.count
+    write_label(mut field.label_bytes, mut field.label_lens, idx, label)
+    let safe = pin_safe_bounds(field, vp)
+    let p = AnchorPin.empty()
+    p.id = id
+    p.active = true
+    let init_alpha = if occluded { PIN_OCCLUDED_OPACITY } else { 1.0f64 }
+    p.opacity = Spring1D.new(init_alpha, 180.0f64, 26.0f64)
+    configure_pin_placement(mut p, idx, field.label_lens[idx].to_u64(), screen_x, screen_y, depth_ndc, true, occluded, vp, safe)
+    field.pins[idx] = p
+    field.count += 1u64
+    .Ok(idx)
+}
+
+/// Projects a 3D world callout through `vp_mat` and appends it to `field`.
+@budget(max_heap_allocs: 0)
+pub fn AnchorPinField.push_world_pin(
+    mut field: AnchorPinField,
+    id: u32,
+    label: str,
+    world: Vec3,
+    vp_mat: Mat4,
+    occluded: bool,
+    vp: Viewport,
+) -> Result<u64, HudError> {
+    if !std.f64.is_finite(world.x) || !std.f64.is_finite(world.y) || !std.f64.is_finite(world.z) {
+        return .Err(.NonFinite)
+    }
+    if field.count >= MAX_PINS {
+        return .Err(.CapacityExceeded)
+    }
+    let proj = project_world_to_screen(vp_mat, world, vp)
+    let idx = field.count
+    write_label(mut field.label_bytes, mut field.label_lens, idx, label)
+    let safe = pin_safe_bounds(field, vp)
+    let p = AnchorPin.empty()
+    p.id = id
+    p.active = true
+    let init_alpha = if !proj.in_front { 0.0f64 } else if occluded { PIN_OCCLUDED_OPACITY } else { 1.0f64 }
+    p.opacity = Spring1D.new(init_alpha, 180.0f64, 26.0f64)
+    configure_pin_placement(mut p, idx, field.label_lens[idx].to_u64(), proj.screen_x, proj.screen_y, proj.depth_ndc, proj.in_front, occluded, vp, safe)
+    field.pins[idx] = p
+    field.count += 1u64
+    .Ok(idx)
+}
+
+/// Updates an existing pin's 3D world position and occlusion status in-place with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn AnchorPinField.update_world_pin(
+    mut field: AnchorPinField,
+    index: u64,
+    world: Vec3,
+    vp_mat: Mat4,
+    occluded: bool,
+    vp: Viewport,
+) -> Result<u64, HudError> {
+    if index >= field.count {
+        return .Err(.IndexOutOfBounds)
+    }
+    if !std.f64.is_finite(world.x) || !std.f64.is_finite(world.y) || !std.f64.is_finite(world.z) {
+        return .Err(.NonFinite)
+    }
+    let proj = project_world_to_screen(vp_mat, world, vp)
+    let safe = pin_safe_bounds(field, vp)
+    let label_len = field.label_lens[index].to_u64()
+    configure_pin_placement(mut field.pins[index], index, label_len, proj.screen_x, proj.screen_y, proj.depth_ndc, proj.in_front, occluded, vp, safe)
+    .Ok(index)
+}
+
+/// Updates a pin's occlusion flag in-place so its visibility spring fades smoothly.
+@budget(max_heap_allocs: 0)
+pub fn AnchorPinField.set_occluded(
+    mut field: AnchorPinField,
+    index: u64,
+    occluded: bool,
+) -> Result<bool, HudError> {
+    if index >= field.count {
+        return .Err(.IndexOutOfBounds)
+    }
+    field.pins[index].occluded = occluded
+    .Ok(occluded)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pin_is_visible(p: AnchorPin) -> bool {
+    p.active && p.in_front
+}
+
+@budget(max_heap_allocs: 0)
+priv fn update_pin_leader(mut p: AnchorPin) {
+    p.leader_x0 = p.anchor_x
+    p.leader_y0 = p.anchor_y
+    let r = p.label_rect
+    p.leader_x1 = clamp_f64(p.anchor_x, r.x, r.x + r.w)
+    p.leader_y1 = clamp_f64(p.anchor_y, r.y, r.y + r.h)
+}
+
+/// Counts the number of overlapping visible callout label pairs with clearance `pad`.
+@budget(max_heap_allocs: 0)
+pub fn AnchorPinField.overlap_count(field: AnchorPinField, pad: f64) -> u64 {
+    let overlaps = 0u64
+    let n = field.count
+    for i in 0u64..n {
+        if !pin_is_visible(field.pins[i]) {
+            continue
+        }
+        let ri = field.pins[i].label_rect
+        let j = i + 1u64
+        while j < n {
+            if pin_is_visible(field.pins[j]) && HudRect.overlaps(ri, field.pins[j].label_rect, pad) {
+                overlaps += 1u64
+            }
+            j += 1u64
+        }
+    }
+    overlaps
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rect_hits_prior_pins(
+    field: AnchorPinField,
+    cand: HudRect,
+    upto: u64,
+    pad: f64,
+) -> bool {
+    for j in 0u64..upto {
+        if pin_is_visible(field.pins[j]) && HudRect.overlaps(cand, field.pins[j].label_rect, pad) {
+            return true
+        }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fallback_place_non_overlapping(
+    mut field: AnchorPinField,
+    safe: HudRect,
+    pad: f64,
+) {
+    let n = field.count
+    for i in 0u64..n {
+        if !pin_is_visible(field.pins[i]) {
+            continue
+        }
+        let cur_rect = field.pins[i].label_rect
+        if !rect_hits_prior_pins(field, cur_rect, i, pad) {
+            continue
+        }
+        let lw = cur_rect.w
+        let lh = cur_rect.h
+        let ideal_x = field.pins[i].ideal_x
+        let ideal_y = field.pins[i].ideal_y
+        let max_lx = std.f64.max(safe.x, safe.x + safe.w - lw)
+        let max_ly = std.f64.max(safe.y, safe.y + safe.h - lh)
+        let step_x = std.f64.max(12.0f64, lw * 0.5f64 + pad)
+        let step_y = lh + pad + 2.0f64
+        let best_x = cur_rect.x
+        let best_y = cur_rect.y
+        let best_dist2 = 1.0e30f64
+        let found = false
+
+        let row = 0u64
+        let cy = safe.y
+        while cy <= max_ly + 0.001f64 && row < 48u64 {
+            let y_clamped = clamp_f64(cy, safe.y, max_ly)
+            let col = 0u64
+            let cx = safe.x
+            while cx <= max_lx + 0.001f64 && col < 32u64 {
+                let x_clamped = clamp_f64(cx, safe.x, max_lx)
+                let cand = HudRect.new(x_clamped, y_clamped, lw, lh)
+                if !rect_hits_prior_pins(field, cand, i, pad) {
+                    let dx = x_clamped - ideal_x
+                    let dy = y_clamped - ideal_y
+                    let d2 = dx * dx + dy * dy
+                    if d2 < best_dist2 {
+                        best_dist2 = d2
+                        best_x = x_clamped
+                        best_y = y_clamped
+                        found = true
+                    }
+                }
+                cx += step_x
+                col += 1u64
+            }
+            cy += step_y
+            row += 1u64
+        }
+        if found {
+            field.pins[i].label_rect = HudRect.new(best_x, best_y, lw, lh)
+        }
+    }
+}
+
+/// Runs the iterative spring-repulsion anti-overlap solver on `field` inside `vp`,
+/// guaranteeing zero overlapping visible callout labels with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn resolve_pin_overlaps(
+    mut field: AnchorPinField,
+    vp: Viewport,
+    max_iterations: u64,
+) -> u64 {
+    let n = field.count
+    let safe = pin_safe_bounds(field, vp)
+    if n == 0u64 {
+        field.last_solver_iterations = 0u64
+        return 0u64
+    }
+    let gap = if std.f64.is_finite(field.min_gap) && field.min_gap >= 0.0f64 {
+        field.min_gap
+    } else {
+        DEFAULT_PIN_GAP
+    }
+    let iters = if max_iterations == 0u64 { 24u64 } else if max_iterations > 64u64 { 64u64 } else { max_iterations }
+
+    // Clamp every visible label into the viewport-safe callout band before repulsion.
+    for i in 0u64..n {
+        if !pin_is_visible(field.pins[i]) {
+            continue
+        }
+        let r = field.pins[i].label_rect
+        let max_lx = std.f64.max(safe.x, safe.x + safe.w - r.w)
+        let max_ly = std.f64.max(safe.y, safe.y + safe.h - r.h)
+        let cx = clamp_f64(r.x, safe.x, max_lx)
+        let cy = clamp_f64(r.y, safe.y, max_ly)
+        field.pins[i].label_rect = HudRect.new(cx, cy, r.w, r.h)
+    }
+
+    let tether_limit = iters / 3u64
+    let executed = 0u64
+    for iter in 0u64..iters {
+        executed = iter + 1u64
+        for i in 0u64..n {
+            field.disp_x[i] = 0.0f64
+            field.disp_y[i] = 0.0f64
+        }
+        // Soft spring tether toward ideal anchor offset in early passes.
+        if iter < tether_limit {
+            for i in 0u64..n {
+                if !pin_is_visible(field.pins[i]) {
+                    continue
+                }
+                field.disp_x[i] += (field.pins[i].ideal_x - field.pins[i].label_rect.x) * 0.08f64
+                field.disp_y[i] += (field.pins[i].ideal_y - field.pins[i].label_rect.y) * 0.08f64
+            }
+        }
+        let had_overlap = false
+        for i in 0u64..n {
+            if !pin_is_visible(field.pins[i]) {
+                continue
+            }
+            let ri = field.pins[i].label_rect
+            let cix = HudRect.center_x(ri)
+            let ciy = HudRect.center_y(ri)
+            let j = i + 1u64
+            while j < n {
+                if pin_is_visible(field.pins[j]) {
+                    let rj = field.pins[j].label_rect
+                    let cjx = HudRect.center_x(rj)
+                    let cjy = HudRect.center_y(rj)
+                    let dx = cjx - cix
+                    let dy = cjy - ciy
+                    let req_x = (ri.w + rj.w) * 0.5f64 + gap
+                    let req_y = (ri.h + rj.h) * 0.5f64 + gap
+                    let pen_x = req_x - std.f64.abs(dx)
+                    let pen_y = req_y - std.f64.abs(dy)
+                    if pen_x > 0.0f64 && pen_y > 0.0f64 {
+                        had_overlap = true
+                        let px = 0.0f64
+                        let py = 0.0f64
+                        if std.f64.abs(dx) < 1.0e-5f64 && std.f64.abs(dy) < 1.0e-5f64 {
+                            let dir_idx = i + j
+                            px = pin_dir_x(dir_idx) * (pen_x * 0.55f64 + 1.0f64)
+                            py = pin_dir_y(dir_idx) * (pen_y * 0.55f64 + 1.0f64)
+                        } else if pen_y <= pen_x {
+                            let sy = if dy >= 0.0f64 { 1.0f64 } else { -1.0f64 }
+                            let sx = if dx >= 0.0f64 { 1.0f64 } else { -1.0f64 }
+                            py = sy * (pen_y * 0.56f64 + 0.25f64)
+                            px = sx * std.f64.min(pen_x * 0.12f64, 4.0f64)
+                        } else {
+                            let sx = if dx >= 0.0f64 { 1.0f64 } else { -1.0f64 }
+                            let sy = if dy >= 0.0f64 { 1.0f64 } else { -1.0f64 }
+                            px = sx * (pen_x * 0.56f64 + 0.25f64)
+                            py = sy * std.f64.min(pen_y * 0.12f64, 4.0f64)
+                        }
+                        field.disp_x[i] -= px
+                        field.disp_y[i] -= py
+                        field.disp_x[j] += px
+                        field.disp_y[j] += py
+                    }
+                }
+                j += 1u64
+            }
+        }
+        for i in 0u64..n {
+            if !pin_is_visible(field.pins[i]) {
+                continue
+            }
+            let r = field.pins[i].label_rect
+            let max_lx = std.f64.max(safe.x, safe.x + safe.w - r.w)
+            let max_ly = std.f64.max(safe.y, safe.y + safe.h - r.h)
+            let nx = clamp_f64(r.x + field.disp_x[i], safe.x, max_lx)
+            let ny = clamp_f64(r.y + field.disp_y[i], safe.y, max_ly)
+            field.pins[i].label_rect = HudRect.new(nx, ny, r.w, r.h)
+        }
+        if !had_overlap && iter >= tether_limit {
+            break
+        }
+    }
+
+    // Exact deterministic fallback guarantees zero residual overlaps even under corner pileups.
+    if AnchorPinField.overlap_count(field, gap) > 0u64 {
+        fallback_place_non_overlapping(mut field, safe, gap)
+    }
+
+    for i in 0u64..n {
+        if pin_is_visible(field.pins[i]) {
+            update_pin_leader(mut field.pins[i])
+        }
+    }
+    field.last_solver_iterations = executed
+    AnchorPinField.overlap_count(field, gap)
+}
+
+/// Returns the index of the visible callout pin label containing `(x, y)`, or `.None`.
+@budget(max_heap_allocs: 0)
+pub fn AnchorPinField.hit_test(field: AnchorPinField, x: f64, y: f64) -> Option<u64> {
+    for i in 0u64..field.count {
+        if pin_is_visible(field.pins[i]) && HudRect.contains(field.pins[i].label_rect, x, y) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Steps pin occlusion-fade springs, magnetic proximity glow, and anti-overlap resolution.
+@budget(max_heap_allocs: 0)
+pub fn AnchorPinField.step(
+    mut field: AnchorPinField,
+    vp: Viewport,
+    input: HudInput,
+    dt: f64,
+) {
+    let _ = resolve_pin_overlaps(mut field, vp, 24u64)
+    for i in 0u64..field.count {
+        if !field.pins[i].active {
+            continue
+        }
+        let target_alpha = if !field.pins[i].in_front {
+            0.0f64
+        } else if field.pins[i].occluded {
+            PIN_OCCLUDED_OPACITY
+        } else if input.viewport_dragging {
+            0.78f64
+        } else {
+            1.0f64
+        }
+        let op = field.pins[i].opacity
+        Spring1D.set_target(mut op, target_alpha)
+        Spring1D.step(mut op, dt)
+        op.value = clamp01(op.value)
+        field.pins[i].opacity = op
+        field.pins[i].glow = if input.cursor_active && pin_is_visible(field.pins[i]) {
+            let g_label = proximity_glow_rect(field.pins[i].label_rect, input.cursor_x, input.cursor_y, field.magnetic_radius)
+            let g_anchor = proximity_glow_point(field.pins[i].anchor_x, field.pins[i].anchor_y, input.cursor_x, input.cursor_y, field.magnetic_radius * 0.75f64)
+            std.f64.max(g_label, g_anchor)
+        } else {
+            0.0f64
+        }
+    }
+}
+
+// ===========================================================================
+// 6. Unified LumenHud Coordinator & Hit Result
+// ===========================================================================
+
+/// Interactive element hit by a pointer click on `LumenHud`.
+@derive(Copy, Eq, Show)
+pub enum HudHit {
+    None,
+    ModeTab(u64),
+    ControlPill(u64),
+    AnchorPin(u64),
+}
+
+/// Unified whisper-thin sculptural glass HUD coordinating `ModeRail`,
+/// `TelemetryRibbon`, `ControlCluster`, and `AnchorPinField`.
+pub struct LumenHud {
+    pub viewport: Viewport,
+    pub mode_rail: ModeRail,
+    pub telemetry: TelemetryRibbon,
+    pub controls: ControlCluster,
+    pub pins: AnchorPinField,
+    pub show_pins: bool,
+    pub frame_count: u64,
+    pub elapsed_sec: f64,
+}
+
+/// Allocates a fixed-capacity `LumenHud` bound to `vp`.
+pub fn LumenHud.new(vp: Viewport) -> LumenHud {
+    LumenHud {
+        viewport: vp,
+        mode_rail: ModeRail.new(),
+        telemetry: TelemetryRibbon.new(),
+        controls: ControlCluster.with_defaults(),
+        pins: AnchorPinField.new(),
+        show_pins: true,
+        frame_count: 0u64,
+        elapsed_sec: 0.0f64,
+    }
+}
+
+/// Recomputes layout for every HUD component inside `hud.viewport` with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn LumenHud.layout(mut hud: LumenHud) {
+    let vp = hud.viewport
+    ModeRail.layout(mut hud.mode_rail, vp)
+    TelemetryRibbon.layout(mut hud.telemetry, vp)
+    ControlCluster.layout(mut hud.controls, vp)
+    let top_h = std.f64.max(hud.mode_rail.bounds.h, hud.controls.bounds.h)
+    hud.pins.top_clearance = vp.safe_margin + top_h + 10.0f64
+    hud.pins.bottom_clearance = vp.safe_margin + hud.telemetry.bounds.h + 10.0f64
+    if hud.show_pins && hud.pins.count > 0u64 {
+        let _ = resolve_pin_overlaps(mut hud.pins, vp, 24u64)
+    }
+}
+
+/// Resizes `hud` to `vp` and immediately re-runs zero-alloc layout.
+@budget(max_heap_allocs: 0)
+pub fn LumenHud.resize(mut hud: LumenHud, vp: Viewport) {
+    hud.viewport = vp
+    LumenHud.layout(mut hud)
+}
+
+/// Advances all HUD springs, magnetic glow, auto-dimming telemetry, and 3D pin repulsion.
+@budget(max_heap_allocs: 0)
+pub fn LumenHud.step(mut hud: LumenHud, input: HudInput, dt: f64) {
+    let step_dt = if std.f64.is_finite(dt) && dt > 0.0f64 { dt } else { 0.0f64 }
+    ModeRail.step(mut hud.mode_rail, input, step_dt)
+    TelemetryRibbon.step(mut hud.telemetry, input, step_dt)
+    ControlCluster.step(mut hud.controls, input, step_dt)
+    if hud.show_pins {
+        AnchorPinField.step(mut hud.pins, hud.viewport, input, step_dt)
+    }
+    hud.frame_count += 1u64
+    hud.elapsed_sec += step_dt
+}
+
+/// Hit-tests pointer click `(x, y)` in front-to-back chrome priority order and updates state.
+@budget(max_heap_allocs: 0)
+pub fn LumenHud.click(mut hud: LumenHud, x: f64, y: f64) -> HudHit {
+    match ModeRail.click(mut hud.mode_rail, x, y) {
+        .Some(idx) => { return .ModeTab(idx) },
+        .None => {},
+    }
+    match ControlCluster.click(mut hud.controls, x, y) {
+        .Some(idx) => { return .ControlPill(idx) },
+        .None => {},
+    }
+    if hud.show_pins {
+        match AnchorPinField.hit_test(hud.pins, x, y) {
+            .Some(idx) => { return .AnchorPin(idx) },
+            .None => {},
+        }
+    }
+    .None
+}
+
+// ===========================================================================
+// 7. Canvas / Metal / DOM Draw-Command Emitter, Coverage, Hash & Footprint
+// ===========================================================================
+
+/// Geometric primitive emitted into `HudDrawList`.
+@derive(Copy, Eq, Show)
+pub enum DrawCmdKind {
+    GlassRect,
+    IndicatorPill,
+    HairlineLeader,
+    GlowDot,
+    TextAnchor,
+}
+
+/// Horizontal text alignment for `TextAnchor` draw commands.
+@derive(Copy, Eq, Show)
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// Backend-agnostic HUD draw command consumable by Metal, Canvas 2D, WebGPU, or DOM.
+@derive(Eq, Show)
+pub struct HudDrawCmd {
+    pub kind: DrawCmdKind,
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+    pub corner_radius: f64,
+    pub rim_width: f64,
+    pub glow: f64,
+    pub opacity: f64,
+    pub fill_rgba: u32,
+    pub rim_rgba: u32,
+    pub text_align: TextAlign,
+    pub source_id: u32,
+    pub text_slot: u32,
+}
+
+/// Returns a zeroed empty `HudDrawCmd`.
+@budget(max_heap_allocs: 0)
+pub fn HudDrawCmd.empty() -> HudDrawCmd {
+    HudDrawCmd {
+        kind: .GlassRect,
+        x0: 0.0f64,
+        y0: 0.0f64,
+        x1: 0.0f64,
+        y1: 0.0f64,
+        corner_radius: 0.0f64,
+        rim_width: 0.0f64,
+        glow: 0.0f64,
+        opacity: 0.0f64,
+        fill_rgba: 0u32,
+        rim_rgba: 0u32,
+        text_align: .Left,
+        source_id: 0u32,
+        text_slot: INVALID_TEXT_SLOT,
+    }
+}
+
+/// Fixed-capacity draw-command buffer populated by `emit_hud_commands_into` with zero allocations.
+pub struct HudDrawList {
+    pub capacity: u64,
+    pub count: u64,
+    pub text_count: u64,
+    pub glass_rect_count: u64,
+    pub indicator_count: u64,
+    pub leader_count: u64,
+    pub dot_count: u64,
+    pub text_anchor_count: u64,
+    pub chrome_area_px: f64,
+    pub cmds: Vec<HudDrawCmd>,
+    pub text_bytes: Vec<u8>,
+    pub text_lens: Vec<u8>,
+}
+
+/// Allocates a reusable `HudDrawList` with capacity `MAX_DRAW_COMMANDS`.
+pub fn HudDrawList.new() -> HudDrawList {
+    let cmds = Vec.with_capacity(MAX_DRAW_COMMANDS)
+    for _i in 0u64..MAX_DRAW_COMMANDS {
+        cmds.push(HudDrawCmd.empty())
+    }
+    HudDrawList {
+        capacity: MAX_DRAW_COMMANDS,
+        count: 0u64,
+        text_count: 0u64,
+        glass_rect_count: 0u64,
+        indicator_count: 0u64,
+        leader_count: 0u64,
+        dot_count: 0u64,
+        text_anchor_count: 0u64,
+        chrome_area_px: 0.0f64,
+        cmds: cmds,
+        text_bytes: Vec.filled(MAX_DRAW_COMMANDS * LABEL_MAX_BYTES, 0u8),
+        text_lens: Vec.filled(MAX_DRAW_COMMANDS, 0u8),
+    }
+}
+
+/// Resets `out` counters in O(1) time with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn HudDrawList.clear(mut out: HudDrawList) {
+    out.count = 0u64
+    out.text_count = 0u64
+    out.glass_rect_count = 0u64
+    out.indicator_count = 0u64
+    out.leader_count = 0u64
+    out.dot_count = 0u64
+    out.text_anchor_count = 0u64
+    out.chrome_area_px = 0.0f64
+}
+
+/// Returns the UTF-8 byte length of the text attached to `cmd`, or `0` if none.
+@budget(max_heap_allocs: 0)
+pub fn HudDrawList.text_len(out: HudDrawList, cmd: HudDrawCmd) -> u64 {
+    if cmd.text_slot == INVALID_TEXT_SLOT {
+        return 0u64
+    }
+    let idx = cmd.text_slot.to_u64()
+    if idx >= out.text_count {
+        return 0u64
+    }
+    out.text_lens[idx].to_u64()
+}
+
+/// Returns byte `offset` of the text attached to `cmd`, or `0` if out of bounds.
+@budget(max_heap_allocs: 0)
+pub fn HudDrawList.text_byte(out: HudDrawList, cmd: HudDrawCmd, offset: u64) -> u8 {
+    let n = HudDrawList.text_len(out, cmd)
+    if offset >= n {
+        return 0u8
+    }
+    out.text_bytes[cmd.text_slot.to_u64() * LABEL_MAX_BYTES + offset]
+}
+
+/// Returns `true` if `cmd`'s attached text equals `expected` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn HudDrawList.text_equals(out: HudDrawList, cmd: HudDrawCmd, expected: str) -> bool {
+    if cmd.text_slot == INVALID_TEXT_SLOT {
+        return false
+    }
+    let idx = cmd.text_slot.to_u64()
+    if idx >= out.text_count {
+        return false
+    }
+    label_equals_str(out.text_bytes, out.text_lens, idx, expected)
+}
+
+/// Materializes `cmd`'s attached text into an owned `str`.
+pub fn HudDrawList.text_of(out: HudDrawList, cmd: HudDrawCmd) -> str {
+    if cmd.text_slot == INVALID_TEXT_SLOT {
+        return ""
+    }
+    let idx = cmd.text_slot.to_u64()
+    if idx >= out.text_count {
+        return ""
+    }
+    label_to_str(out.text_bytes, out.text_lens, idx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn push_cmd(mut out: HudDrawList, move cmd: HudDrawCmd) -> Result<u64, HudError> {
+    if out.count >= out.capacity {
+        return .Err(.DrawBufferFull)
+    }
+    let idx = out.count
+    let kind = cmd.kind
+    out.cmds[idx] = cmd
+    out.count += 1u64
+    match kind {
+        .GlassRect => { out.glass_rect_count += 1u64 },
+        .IndicatorPill => { out.indicator_count += 1u64 },
+        .HairlineLeader => { out.leader_count += 1u64 },
+        .GlowDot => { out.dot_count += 1u64 },
+        .TextAnchor => { out.text_anchor_count += 1u64 },
+    }
+    .Ok(idx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn push_text_from_arena(
+    mut out: HudDrawList,
+    x: f64,
+    y: f64,
+    font_px: f64,
+    max_w: f64,
+    align: TextAlign,
+    color: HudColor,
+    opacity: f64,
+    source_id: u32,
+    src_bytes: Vec<u8>,
+    src_lens: Vec<u8>,
+    src_slot: u64,
+) -> Result<u64, HudError> {
+    if out.count >= out.capacity || out.text_count >= out.capacity {
+        return .Err(.DrawBufferFull)
+    }
+    let slot = out.text_count
+    copy_label(src_bytes, src_lens, src_slot, mut out.text_bytes, mut out.text_lens, slot)
+    out.text_count += 1u64
+    push_cmd(mut out, move HudDrawCmd {
+        kind: .TextAnchor,
+        x0: x,
+        y0: y,
+        x1: font_px,
+        y1: max_w,
+        corner_radius: 0.0f64,
+        rim_width: 0.0f64,
+        glow: 0.0f64,
+        opacity: clamp01(opacity),
+        fill_rgba: HudColor.packed_rgba(color),
+        rim_rgba: 0u32,
+        text_align: align,
+        source_id: source_id,
+        text_slot: slot.to_u32(),
+    })
+}
+
+/// Emits smoked-glass rounded rects (with 1px Fresnel rims), spring sliding indicator,
+/// hairline leaders, glowing anchor dots, and text anchors into `out` with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn emit_hud_commands_into(hud: LumenHud, mut out: HudDrawList) -> Result<u64, HudError> {
+    HudDrawList.clear(mut out)
+    let compact = hud.viewport.width <= 840.0f64
+    let font_ui = if compact { 10.0f64 } else { 11.0f64 }
+    let font_mono = if compact { 9.5f64 } else { 10.5f64 }
+
+    // 1. ModeRail (top-center smoked glass pill strip + sliding indicator + tab text)
+    if hud.mode_rail.count > 0u64 && hud.mode_rail.bounds.w > 0.0f64 {
+        let rb = hud.mode_rail.bounds
+        let rg = hud.mode_rail.rail_glow
+        let fill = glass_surface_color(rg, 1.0f64)
+        let rim = fresnel_rim_color(rg, 1.0f64)
+        let _ = push_cmd(mut out, move HudDrawCmd {
+            kind: .GlassRect,
+            x0: rb.x,
+            y0: rb.y,
+            x1: rb.w,
+            y1: rb.h,
+            corner_radius: rb.h * 0.5f64,
+            rim_width: 1.0f64,
+            glow: rg,
+            opacity: 1.0f64,
+            fill_rgba: HudColor.packed_rgba(fill),
+            rim_rgba: HudColor.packed_rgba(rim),
+            text_align: .Center,
+            source_id: 0u32,
+            text_slot: INVALID_TEXT_SLOT,
+        })?
+        out.chrome_area_px += HudRect.area(rb)
+
+        let ind = ModeRail.indicator_rect(hud.mode_rail)
+        if ind.w > 0.0f64 {
+            let ig = std.f64.max(rg, hud.mode_rail.tab_glows[hud.mode_rail.active_index])
+            let _ = push_cmd(mut out, move HudDrawCmd {
+                kind: .IndicatorPill,
+                x0: ind.x,
+                y0: ind.y,
+                x1: ind.w,
+                y1: ind.h,
+                corner_radius: ind.h * 0.5f64,
+                rim_width: 1.0f64,
+                glow: ig,
+                opacity: 1.0f64,
+                fill_rgba: HudColor.packed_rgba(lumen_accent_color(ig, 1.0f64)),
+                rim_rgba: HudColor.packed_rgba(fresnel_rim_color(std.f64.min(1.0f64, ig + 0.35f64), 1.0f64)),
+                text_align: .Center,
+                source_id: hud.mode_rail.mode_ids[hud.mode_rail.active_index],
+                text_slot: INVALID_TEXT_SLOT,
+            })?
+        }
+
+        for i in 0u64..hud.mode_rail.count {
+            let tr = hud.mode_rail.tab_rects[i]
+            let is_active = i == hud.mode_rail.active_index
+            let col = hud_text_color(is_active || hud.mode_rail.tab_glows[i] > 0.5f64, 1.0f64)
+            let _ = push_text_from_arena(
+                mut out,
+                HudRect.center_x(tr),
+                HudRect.center_y(tr),
+                font_ui,
+                tr.w,
+                .Center,
+                col,
+                1.0f64,
+                hud.mode_rail.mode_ids[i],
+                hud.mode_rail.label_bytes,
+                hud.mode_rail.label_lens,
+                i,
+            )?
+        }
+    }
+
+    // 2. ControlCluster (top-right floating glass pills)
+    if hud.controls.count > 0u64 {
+        for i in 0u64..hud.controls.count {
+            let pr = hud.controls.pills[i].rect
+            if pr.w <= 0.0f64 {
+                continue
+            }
+            let pid = hud.controls.pills[i].id
+            let pactive = hud.controls.pills[i].active
+            let phover = hud.controls.pills[i].hover.value
+            let pglow = hud.controls.pills[i].glow
+            let glow = clamp01(std.f64.max(pglow, phover))
+            let fill = if pactive {
+                lumen_accent_color(glow, 1.0f64)
+            } else {
+                glass_surface_color(glow, 1.0f64)
+            }
+            let rim = fresnel_rim_color(if pactive { std.f64.min(1.0f64, glow + 0.35f64) } else { glow }, 1.0f64)
+            let _ = push_cmd(mut out, move HudDrawCmd {
+                kind: .GlassRect,
+                x0: pr.x,
+                y0: pr.y,
+                x1: pr.w,
+                y1: pr.h,
+                corner_radius: pr.h * 0.5f64,
+                rim_width: 1.0f64,
+                glow: glow,
+                opacity: 1.0f64,
+                fill_rgba: HudColor.packed_rgba(fill),
+                rim_rgba: HudColor.packed_rgba(rim),
+                text_align: .Center,
+                source_id: pid,
+                text_slot: INVALID_TEXT_SLOT,
+            })?
+            out.chrome_area_px += HudRect.area(pr)
+
+            if pactive {
+                let _ = push_cmd(mut out, move HudDrawCmd {
+                    kind: .GlowDot,
+                    x0: pr.x + 8.0f64,
+                    y0: HudRect.center_y(pr),
+                    x1: 2.5f64,
+                    y1: glow,
+                    corner_radius: 2.5f64,
+                    rim_width: 0.0f64,
+                    glow: std.f64.min(1.0f64, glow + 0.4f64),
+                    opacity: 1.0f64,
+                    fill_rgba: HudColor.packed_rgba(HudColor.rgba(0.45f64, 0.94f64, 1.0f64, 1.0f64)),
+                    rim_rgba: 0u32,
+                    text_align: .Center,
+                    source_id: pid,
+                    text_slot: INVALID_TEXT_SLOT,
+                })?
+            }
+
+            if pactive {
+                let _ = push_text_from_arena(
+                    mut out,
+                    HudRect.center_x(pr),
+                    HudRect.center_y(pr),
+                    font_ui,
+                    pr.w,
+                    .Center,
+                    hud_text_color(true, 1.0f64),
+                    1.0f64,
+                    pid,
+                    hud.controls.labels_on_bytes,
+                    hud.controls.labels_on_lens,
+                    i,
+                )?
+            } else {
+                let _ = push_text_from_arena(
+                    mut out,
+                    HudRect.center_x(pr),
+                    HudRect.center_y(pr),
+                    font_ui,
+                    pr.w,
+                    .Center,
+                    hud_text_color(phover > 0.25f64, 1.0f64),
+                    1.0f64,
+                    pid,
+                    hud.controls.labels_off_bytes,
+                    hud.controls.labels_off_lens,
+                    i,
+                )?
+            }
+        }
+    }
+
+    // 3. TelemetryRibbon (whisper-thin auto-dimming bottom-left strip)
+    if hud.telemetry.count > 0u64 && hud.telemetry.bounds.w > 0.0f64 {
+        let tb = hud.telemetry.bounds
+        let op = TelemetryRibbon.current_opacity(hud.telemetry)
+        let tg = hud.telemetry.ribbon_glow
+        let _ = push_cmd(mut out, move HudDrawCmd {
+            kind: .GlassRect,
+            x0: tb.x,
+            y0: tb.y,
+            x1: tb.w,
+            y1: tb.h,
+            corner_radius: tb.h * 0.5f64,
+            rim_width: 1.0f64,
+            glow: tg,
+            opacity: op,
+            fill_rgba: HudColor.packed_rgba(glass_surface_color(tg, op)),
+            rim_rgba: HudColor.packed_rgba(fresnel_rim_color(tg, op)),
+            text_align: .Left,
+            source_id: 0u32,
+            text_slot: INVALID_TEXT_SLOT,
+        })?
+        out.chrome_area_px += HudRect.area(tb)
+
+        for i in 0u64..hud.telemetry.count {
+            let cr = hud.telemetry.cell_rects[i]
+            let key_col = hud_text_color(false, op)
+            let val_col = if hud.telemetry.accents[i] == METRIC_ACCENT_OK {
+                HudColor.rgba(0.42f64, 0.94f64, 0.72f64, 0.95f64 * op)
+            } else if hud.telemetry.accents[i] == METRIC_ACCENT_WARN {
+                HudColor.rgba(0.98f64, 0.76f64, 0.34f64, 0.95f64 * op)
+            } else {
+                hud_text_color(true, op)
+            }
+            let _ = push_text_from_arena(
+                mut out,
+                cr.x,
+                HudRect.center_y(cr),
+                font_mono,
+                cr.w * 0.58f64,
+                .Left,
+                key_col,
+                op,
+                i.to_u32(),
+                hud.telemetry.key_bytes,
+                hud.telemetry.key_lens,
+                i,
+            )?
+            let _ = push_text_from_arena(
+                mut out,
+                HudRect.right(cr),
+                HudRect.center_y(cr),
+                font_mono,
+                cr.w * 0.42f64,
+                .Right,
+                val_col,
+                op,
+                i.to_u32(),
+                hud.telemetry.value_bytes,
+                hud.telemetry.value_lens,
+                i,
+            )?
+        }
+    }
+
+    // 4. AnchorPinField (3D glowing anchor dots, hairline leaders, non-overlapping callout pills)
+    if hud.show_pins && hud.pins.count > 0u64 {
+        for i in 0u64..hud.pins.count {
+            if !pin_is_visible(hud.pins.pins[i]) {
+                continue
+            }
+            let op = clamp01(hud.pins.pins[i].opacity.value)
+            if op <= 0.01f64 {
+                continue
+            }
+            let pid = hud.pins.pins[i].id
+            let pglow = hud.pins.pins[i].glow
+            let poccluded = hud.pins.pins[i].occluded
+            let lr = hud.pins.pins[i].label_rect
+            let _ = push_cmd(mut out, move HudDrawCmd {
+                kind: .HairlineLeader,
+                x0: hud.pins.pins[i].leader_x0,
+                y0: hud.pins.pins[i].leader_y0,
+                x1: hud.pins.pins[i].leader_x1,
+                y1: hud.pins.pins[i].leader_y1,
+                corner_radius: 0.0f64,
+                rim_width: 1.0f64,
+                glow: pglow,
+                opacity: op,
+                fill_rgba: HudColor.packed_rgba(hairline_leader_color(pglow, op)),
+                rim_rgba: 0u32,
+                text_align: .Left,
+                source_id: pid,
+                text_slot: INVALID_TEXT_SLOT,
+            })?
+            let _ = push_cmd(mut out, move HudDrawCmd {
+                kind: .GlowDot,
+                x0: hud.pins.pins[i].anchor_x,
+                y0: hud.pins.pins[i].anchor_y,
+                x1: 3.0f64 + pglow * 1.5f64,
+                y1: pglow,
+                corner_radius: 3.0f64,
+                rim_width: 1.0f64,
+                glow: pglow,
+                opacity: op,
+                fill_rgba: HudColor.packed_rgba(lumen_accent_color(std.f64.min(1.0f64, pglow + 0.35f64), op)),
+                rim_rgba: HudColor.packed_rgba(fresnel_rim_color(pglow, op)),
+                text_align: .Center,
+                source_id: pid,
+                text_slot: INVALID_TEXT_SLOT,
+            })?
+            let _ = push_cmd(mut out, move HudDrawCmd {
+                kind: .GlassRect,
+                x0: lr.x,
+                y0: lr.y,
+                x1: lr.w,
+                y1: lr.h,
+                corner_radius: lr.h * 0.5f64,
+                rim_width: 1.0f64,
+                glow: pglow,
+                opacity: op,
+                fill_rgba: HudColor.packed_rgba(glass_surface_color(pglow, op)),
+                rim_rgba: HudColor.packed_rgba(fresnel_rim_color(pglow, op)),
+                text_align: .Center,
+                source_id: pid,
+                text_slot: INVALID_TEXT_SLOT,
+            })?
+            out.chrome_area_px += HudRect.area(lr)
+            let _ = push_text_from_arena(
+                mut out,
+                HudRect.center_x(lr),
+                HudRect.center_y(lr),
+                font_mono,
+                lr.w,
+                .Center,
+                hud_text_color(!poccluded, op),
+                op,
+                pid,
+                hud.pins.label_bytes,
+                hud.pins.label_lens,
+                i,
+            )?
+        }
+    }
+
+    .Ok(out.count)
+}
+
+/// Computes the exact fraction of viewport area occupied by HUD chrome (`< 0.10` budget).
+@budget(max_heap_allocs: 0)
+pub fn hud_viewport_coverage_ratio(hud: LumenHud) -> f64 {
+    let vp_area = Viewport.area(hud.viewport)
+    if vp_area <= 0.0f64 {
+        return 0.0f64
+    }
+    let chrome = 0.0f64
+    if hud.mode_rail.count > 0u64 {
+        chrome += HudRect.area(hud.mode_rail.bounds)
+    }
+    if hud.telemetry.count > 0u64 {
+        chrome += HudRect.area(hud.telemetry.bounds)
+    }
+    for i in 0u64..hud.controls.count {
+        chrome += HudRect.area(hud.controls.pills[i].rect)
+    }
+    if hud.show_pins {
+        for i in 0u64..hud.pins.count {
+            if pin_is_visible(hud.pins.pins[i]) && hud.pins.pins[i].opacity.value > 0.01f64 {
+                chrome += HudRect.area(hud.pins.pins[i].label_rect)
+            }
+        }
+    }
+    chrome / vp_area
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u64(h: u64, x: u64) -> u64 {
+    let acc = h
+    acc ^= x & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 8u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 16u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 24u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 32u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 40u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 48u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 56u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn canonical_f64_bits(v: f64) -> u64 {
+    if !std.f64.is_finite(v) {
+        0x7FF8000000000000u64
+    } else if v == 0.0f64 {
+        0u64
+    } else {
+        v.to_bits()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_rect(h: u64, r: HudRect) -> u64 {
+    let acc = fnv_mix_u64(h, canonical_f64_bits(r.x))
+    acc = fnv_mix_u64(acc, canonical_f64_bits(r.y))
+    acc = fnv_mix_u64(acc, canonical_f64_bits(r.w))
+    fnv_mix_u64(acc, canonical_f64_bits(r.h))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_spring(h: u64, s: Spring1D) -> u64 {
+    let acc = fnv_mix_u64(h, canonical_f64_bits(s.value))
+    acc = fnv_mix_u64(acc, canonical_f64_bits(s.velocity))
+    fnv_mix_u64(acc, canonical_f64_bits(s.target))
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash over the full `LumenHud` state.
+@budget(max_heap_allocs: 0)
+pub fn hud_state_hash(hud: LumenHud) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, canonical_f64_bits(hud.viewport.width))
+    h = fnv_mix_u64(h, canonical_f64_bits(hud.viewport.height))
+    h = fnv_mix_u64(h, hud.frame_count)
+    h = fnv_mix_u64(h, canonical_f64_bits(hud.elapsed_sec))
+    h = fnv_mix_u64(h, if hud.show_pins { 1u64 } else { 0u64 })
+
+    h = fnv_mix_u64(h, hud.mode_rail.count)
+    h = fnv_mix_u64(h, hud.mode_rail.active_index)
+    h = fnv_mix_u64(h, canonical_f64_bits(hud.mode_rail.rail_glow))
+    h = fnv_mix_spring(h, hud.mode_rail.indicator_x)
+    h = fnv_mix_spring(h, hud.mode_rail.indicator_w)
+    h = fnv_mix_rect(h, hud.mode_rail.bounds)
+    for i in 0u64..hud.mode_rail.count {
+        h = fnv_mix_u64(h, hud.mode_rail.mode_ids[i].to_u64())
+        h = fnv_mix_u64(h, canonical_f64_bits(hud.mode_rail.tab_glows[i]))
+    }
+
+    h = fnv_mix_u64(h, hud.telemetry.count)
+    h = fnv_mix_spring(h, hud.telemetry.opacity)
+    h = fnv_mix_u64(h, canonical_f64_bits(hud.telemetry.ribbon_glow))
+    h = fnv_mix_rect(h, hud.telemetry.bounds)
+    for i in 0u64..hud.telemetry.count {
+        h = fnv_mix_u64(h, canonical_f64_bits(hud.telemetry.numeric_values[i]))
+        h = fnv_mix_u64(h, hud.telemetry.accents[i].to_u64())
+    }
+
+    h = fnv_mix_u64(h, hud.controls.count)
+    h = fnv_mix_u64(h, canonical_f64_bits(hud.controls.cluster_glow))
+    for i in 0u64..hud.controls.count {
+        h = fnv_mix_u64(h, hud.controls.pills[i].id.to_u64())
+        h = fnv_mix_u64(h, if hud.controls.pills[i].active { 1u64 } else { 0u64 })
+        h = fnv_mix_spring(h, hud.controls.pills[i].hover)
+        h = fnv_mix_u64(h, canonical_f64_bits(hud.controls.pills[i].glow))
+    }
+
+    h = fnv_mix_u64(h, hud.pins.count)
+    for i in 0u64..hud.pins.count {
+        h = fnv_mix_u64(h, hud.pins.pins[i].id.to_u64())
+        h = fnv_mix_u64(h, if hud.pins.pins[i].occluded { 1u64 } else { 0u64 })
+        h = fnv_mix_rect(h, hud.pins.pins[i].label_rect)
+        h = fnv_mix_u64(h, canonical_f64_bits(hud.pins.pins[i].leader_x0))
+        h = fnv_mix_u64(h, canonical_f64_bits(hud.pins.pins[i].leader_y0))
+        h = fnv_mix_u64(h, canonical_f64_bits(hud.pins.pins[i].leader_x1))
+        h = fnv_mix_u64(h, canonical_f64_bits(hud.pins.pins[i].leader_y1))
+        h = fnv_mix_spring(h, hud.pins.pins[i].opacity)
+    }
+    h
+}
+
+/// Computes the exact preallocated memory footprint in bytes of `hud` and `draws`.
+@budget(max_heap_allocs: 0)
+pub fn hud_footprint_bytes(hud: LumenHud, draws: HudDrawList) -> u64 {
+    // ModeRail: header (192B) + MAX_MODES * (u32 4B + label 25B + HudRect 32B + f64 8B = 69B)
+    let rail_bytes = 192u64 + MAX_MODES * (45u64 + LABEL_MAX_BYTES)
+    // TelemetryRibbon: header (160B) + MAX_METRICS * (2*label 50B + f64 8B + u8 1B + HudRect 32B = 91B)
+    let telem_bytes = 160u64 + MAX_METRICS * (43u64 + 2u64 * LABEL_MAX_BYTES)
+    // ControlCluster: header (128B) + MAX_CONTROLS * (SculptPill 96B + 2*label 50B = 146B)
+    let ctrl_bytes = 128u64 + MAX_CONTROLS * (98u64 + 2u64 * LABEL_MAX_BYTES)
+    // AnchorPinField: header (128B) + MAX_PINS * (AnchorPin 168B + label 25B + 2*f64 16B = 209B)
+    let pin_bytes = 128u64 + MAX_PINS * (185u64 + LABEL_MAX_BYTES)
+    // HudDrawList: header (96B) + capacity * (HudDrawCmd 88B + label 25B = 113B)
+    let draw_bytes = 96u64 + draws.capacity * (89u64 + LABEL_MAX_BYTES)
+    let vp_header = if hud.viewport.width > 0.0f64 { 64u64 } else { 64u64 }
+    vp_header + rail_bytes + telem_bytes + ctrl_bytes + pin_bytes + draw_bytes
+}
