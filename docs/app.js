@@ -1539,6 +1539,22 @@ set_mode(0); step_studio(0.016);`
     guarantees: "caps: [] · 0 WASM imports · 17 exports · 31.3 KB · 0.77 ms Metal",
     code: `// web_bayes_causal — zero-import UKF/PF + BOCPD/PELT + HMC/NUTS + Pearl Causal DAG
 set_mode(0); step_studio(0.016);`
+  },
+  {
+    id: "sim_reliability",
+    cmdId: 82,
+    name: "Sim + Reliability Studio",
+    tag: "DES-FEL / JACKSON-MVA / GSPN-CTMC / FTA-WEIBULL",
+    primitive: "bm_des_sim + bm_queue_net + bm_petri_net + bm_reliability_ft",
+    wasmSize: "27.8 KB",
+    wasmBytes: "28,437 B",
+    gpuMs: "0.45 ms",
+    wgslLines: "Zero-Alloc DES FEL + Jackson/MVA Queueing + GSPN/CTMC Uniformization + MOCUS Fault Tree/Weibull/Markov",
+    href: "./web_sim_reliability/",
+    tagline: "Zero-alloc discrete-event simulation, queueing networks, stochastic Petri nets & reliability workbench — indexed min-heap FEL & 95% Student-t batch-means CIs, overflow-free Erlang-B/C, 5-node Jackson open & exact Gordon-Newell Closed MVA with ABA/BJB bounds, GSPN vanishing-state elimination & CTMC uniformization, and exact 5-component bridge Fault Tree MOCUS MCS, Birnbaum/FV/RAW importance, Weibull median-rank fit & Markov 2-of-3 availability.",
+    guarantees: "caps: [] · 0 WASM imports · 41 exports · 27.8 KB · 0.45 ms Metal",
+    code: `// web_sim_reliability — zero-import DES + Jackson/MVA + GSPN/CTMC + Fault Tree
+set_stage(0); step(16.0);`
   }
 ];
 // Keep a selection of interactive instruments near the front.

@@ -196,7 +196,10 @@ const StudioAvailability = (() => {
     bm_multigrid_pde: ["web_sparse_pde", 3, "5-Level O(N) Geometric Multigrid V/W/FMG 2D Elliptic PDE Solver"],
     bm_changepoint: ["web_bayes_causal", 1, "Adams-MacKay BOCPD, Bit-Exact PELT & Split Conformal Forecasting"],
     bm_mcmc_hmc: ["web_bayes_causal", 2, "Symplectic Leapfrog HMC/NUTS, Dual-Averaging & Vehtari Split-Rhat"],
-    bm_causal_dag: ["web_bayes_causal", 3, "Pearl Bayes-Ball d-Separation, Simpson's Paradox & Doubly Robust AIPW"]
+    bm_causal_dag: ["web_bayes_causal", 3, "Pearl Bayes-Ball d-Separation, Simpson's Paradox & Doubly Robust AIPW"],
+    bm_queue_net: ["web_sim_reliability", 1, "Erlang-B/C, Jackson Open & Closed Gordon-Newell MVA Queueing Networks"],
+    bm_petri_net: ["web_sim_reliability", 2, "GSPN Inhibitor/Immediate Nets, P/T-Invariants & CTMC Uniformization"],
+    bm_reliability_ft: ["web_sim_reliability", 3, "MOCUS Minimal Cut Sets, Exact Bridge FTA, Birnbaum/RAW, Weibull & Markov TMR"]
   };
 
   // Only describe a platform requirement when the example really needs it.

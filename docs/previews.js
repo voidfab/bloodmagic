@@ -1987,6 +1987,67 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
     rect(286, 126, 26, 10, fault);
     rect(322, 126, 56, 10, ok);
     label("NAIVE -0.18 | AIPW +0.20", 282, 156, muted, 8);
+  } else if (id === "sim_reliability") {
+    pane(6, 8, 126, 76, "DES FEL · M/M/3");
+    for (let k = 0; k < 12; k++) {
+      const ex = 16 + ((k * 19 + t * 24) % 104);
+      const ey = 28 + (k % 3) * 11;
+      rect(ex, ey, 5, 4, k % 2 === 0 ? accent2 : ok);
+    }
+    const qline = [];
+    for (let i = 0; i <= 14; i++) {
+      const u = i / 14;
+      qline.push([16 + u * 104, 68 - 10 * Math.abs(Math.sin(u * 5.2 + t * 1.1))]);
+    }
+    path(qline, accent, 1.5);
+    label("L=λW · 0 ALLOCS", 16, 77, muted, 8);
+    pane(6, 92, 126, 74, "JACKSON / MVA");
+    const mva = [], aba = [];
+    for (let i = 0; i <= 14; i++) {
+      const u = i / 14;
+      mva.push([16 + u * 104, 152 - 32 * (1 - Math.exp(-3.1 * u))]);
+      aba.push([16 + u * 104, Math.max(118, 152 - 58 * u)]);
+    }
+    path(aba, accent2, 1.0);
+    path(mva, ok, 1.7);
+    const kn = 0.55 + 0.15 * Math.sin(t * 0.9);
+    rect(14 + kn * 104, 150 - 32 * (1 - Math.exp(-3.1 * kn)), 5, 5, accent);
+    label("X(N) · BJB EXACT", 16, 158, muted, 8);
+    pane(140, 8, 126, 158, "GSPN · CTMC πQ=0");
+    const p0 = [164, 52], p1 = [204, 52], p2 = [244, 52], pf = [204, 90];
+    path([p0, p1, p2], ok, 1.3);
+    path([p2, pf], fault, 1.1);
+    path([pf, p0], accent2, 1.1);
+    for (const [px, py, col] of [[p0[0], p0[1], accent2], [p1[0], p1[1], accent], [p2[0], p2[1], ok], [pf[0], pf[1], fault]]) {
+      rect(px - 6, py - 6, 12, 12, col);
+    }
+    const tok = Math.floor(t * 2.2) % 3;
+    const tp = [p0, p1, p2][tok];
+    rect(tp[0] - 2, tp[1] - 2, 4, 4, "#ffffff");
+    const pis = [42.9, 26.5, 17.4, 11.3, 1.9];
+    for (let k = 0; k < pis.length; k++) {
+      const bh = (pis[k] / 45) * 38;
+      rect(152 + k * 21, 146 - bh, 14, bh, k === 0 ? accent : (k < 3 ? ok : accent2));
+    }
+    label("6 TANG · 2/2 P-INV", 150, 156, muted, 8);
+    pane(274, 8, 120, 158, "FTA MCS · WEIBULL");
+    const top = [334, 34];
+    const mcs = [[294, 68], [334, 68], [374, 68]];
+    const act = Math.floor(t * 1.1) % 3;
+    for (let k = 0; k < 3; k++) {
+      path([top, mcs[k]], k === act ? accent : border, k === act ? 1.7 : 1.0);
+      rect(mcs[k][0] - 8, mcs[k][1] - 5, 16, 10, k === act ? accent : ok);
+    }
+    rect(top[0] - 12, top[1] - 6, 24, 12, fault);
+    const wr = [], wh = [];
+    for (let i = 0; i <= 14; i++) {
+      const u = i / 14;
+      wr.push([286 + u * 96, 104 + 42 * (1 - Math.exp(-Math.pow(u * 1.4, 2.2)))]);
+      wh.push([286 + u * 96, 146 - 36 * Math.pow(u, 1.2)]);
+    }
+    path(wr, ok, 1.5);
+    path(wh, accent, 1.5);
+    label("P=0.0196 · A=99.89%", 280, 156, muted, 8);
   } else {
     // Newly registered studios can describe their modules before a custom
     // diagram is drawn. Only Run here loads the executable.
