@@ -1084,6 +1084,811 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
       const points = Array.from({length:36}, (_,i) => [311+i*2, y+25+8*Math.sin(i*.52+t*2+j)+4*Math.cos(i*.87-t*4)]);
       path(points, [ok, accent2, text][j], 1.4);
     }
+  } else if (id === "film_render") {
+    pane(6, 8, 224, 92, "NLE TIMELINE");
+    const clips = [
+      ["V2", [[34, 58, accent], [108, 72, accent2], [186, 36, ok]]],
+      ["V1", [[26, 94, accent2], [126, 96, text]]],
+      ["FX", [[52, 66, ok], [134, 54, fault]]],
+      ["A1", [[26, 196, muted]]]
+    ];
+    clips.forEach(([tag, segs], r) => {
+      const y = 41 + r * 14;
+      label(tag, 12, y + 4, muted, 9);
+      rect(26, y, 196, 9, bg);
+      for (const [x, w, ink] of segs) rect(x, y + 1, w, 7, ink);
+    });
+    const ph = 26 + ((t * 34) % 196);
+    rect(ph, 36, 1.5, 60, accent);
+    rect(ph - 3, 34, 7, 4, accent);
+    pane(6, 106, 224, 60, "SPRING EASING");
+    const sp = [];
+    for (let i = 0; i <= 48; i++) {
+      const u = i / 48;
+      const v = 1 - Math.exp(-4.2 * u) * Math.cos(15 * u);
+      sp.push([16 + u * 202, 158 - v * 20]);
+    }
+    path([[16, 138], [218, 138]], ok + "88", 1);
+    path(sp, accent2, 1.6);
+    const su = (t * 0.45) % 1;
+    const sv = 1 - Math.exp(-4.2 * su) * Math.cos(15 * su);
+    rect(14 + su * 202, 156 - sv * 20, 5, 5, accent);
+    pane(238, 8, 156, 158, "SDF FRAME");
+    const cx = 316, cy = 96;
+    const shift = 16 * Math.sin(t * 1.1);
+    for (let k = 0; k < 6; k++) {
+      const r = 14 + k * 9;
+      ctx.beginPath();
+      for (let i = 0; i <= 48; i++) {
+        const a = (i / 48) * TAU;
+        const morph = 1 + 0.14 * Math.cos(4 * a + t) + 0.08 * Math.sin(2 * a - t * 1.4);
+        ctx.lineTo(cx + shift * 0.25 + Math.cos(a) * r * morph, cy + Math.sin(a) * r * 0.85 * morph);
+      }
+      ctx.closePath();
+      ctx.strokeStyle = k === 0 ? accent : (k === 2 ? ok : (k % 2 ? accent2 : muted));
+      ctx.lineWidth = k === 0 ? 1.8 : 1;
+      ctx.stroke();
+    }
+    panel(cx - 18 - shift * 0.35, cy - 12, 24, 24, bg + "aa", text);
+    label("SDF · 24 FPS", 250, 154, muted, 9);
+  } else if (id === "broadcast_show") {
+    pane(6, 8, 226, 76, "ISO BMFF BOXES");
+    const boxes = [["ftyp", 32, accent2], ["moov", 42, ok], ["moof", 38, accent], ["mdat", 64, text], ["sidx", 26, muted]];
+    const act = Math.floor(t * 1.4) % boxes.length;
+    let bx = 14;
+    boxes.forEach(([name, w, ink], i) => {
+      panel(bx, 42, w - 3, 28, i === act ? ink + "30" : bg, i === act ? accent : ink);
+      label(name, bx + 4, 56, i === act ? text : ink, 9);
+      bx += w;
+    });
+    pane(6, 90, 226, 76, "ABR LADDER");
+    const steps = [[14, 154], [52, 154], [52, 144], [98, 144], [98, 132], [154, 132], [154, 124], [220, 124]];
+    path(steps, accent2, 1.8);
+    const buf = [];
+    for (let i = 0; i <= 26; i++) {
+      const u = i / 26;
+      buf.push([14 + u * 206, 146 - 16 * (0.5 + 0.4 * Math.sin(u * 6 + t * 1.3))]);
+    }
+    path(buf, ok, 1.4);
+    path([[14, 156], [220, 156]], fault + "99", 1);
+    label("4K · 12.4 Mbps", 132, 158, muted, 9);
+    pane(240, 8, 154, 158, "DMX512 BANK");
+    for (let i = 0; i < 8; i++) {
+      const x = 250 + i * 17;
+      const lvl = 0.18 + 0.72 * (0.5 + 0.5 * Math.sin(t * 1.4 + i * 0.72));
+      const h = Math.round(92 * lvl);
+      rect(x + 4, 44, 4, 96, border);
+      const ink = i < 2 ? accent : (i < 5 ? accent2 : (i < 7 ? ok : fault));
+      rect(x + 4, 140 - h, 4, h, ink);
+      panel(x, 136 - h, 12, 8, surface, text);
+    }
+    label("UNIV 01 · 512 CH", 252, 154, muted, 9);
+  } else if (id === "pipeline_ops") {
+    pane(6, 8, 388, 106, "KAHN DAG / CRITICAL PATH");
+    const nodes = [
+      [18, 56, "SRC", ok, true],
+      [96, 42, "PARSE", accent, true],
+      [176, 42, "BUILD", accent, true],
+      [136, 82, "LINT", accent2, false],
+      [256, 42, "TEST", accent, true],
+      [334, 56, "PACK", ok, true]
+    ];
+    const edges = [[0, 1, accent], [1, 2, accent], [2, 4, accent], [4, 5, accent], [0, 3, accent2], [3, 4, accent2]];
+    for (const [a, b, ink] of edges) {
+      patch(nodes[a][0] + 46, nodes[a][1] + 10, nodes[b][0], nodes[b][1] + 10, ink);
+    }
+    for (const [x, y, name, ink, crit] of nodes) {
+      panel(x, y, 46, 20, crit ? ink + "22" : bg, ink);
+      label(name, x + 6, y + 10, text, 9);
+    }
+    const seg = Math.floor(t * 1.8) % 4;
+    const f = (t * 1.8) % 1;
+    const critIdx = [0, 1, 2, 4, 5];
+    const pA = nodes[critIdx[seg]], pB = nodes[critIdx[seg + 1]];
+    rect(pA[0] + 46 + (pB[0] - pA[0] - 46) * f - 3, pA[1] + 10 + (pB[1] - pA[1]) * f - 3, 6, 6, text);
+    pane(6, 120, 388, 46, "SAGA CHECKPOINT");
+    const stages = ["INIT", "STAGE", "EXEC", "VERIFY", "COMMIT"];
+    const cur = Math.floor(t * 1.1) % 5;
+    stages.forEach((s, i) => {
+      const x = 16 + i * 74;
+      const ink = i < cur ? ok : (i === cur ? accent : border);
+      panel(x, 149, 64, 13, i <= cur ? ink + "28" : bg, ink);
+      label(s, x + 8, 155, i <= cur ? text : muted, 8);
+    });
+    path([[308, 148], [260, 142], [212, 148]], fault, 1.2);
+  } else if (id === "industrial_bus") {
+    pane(6, 8, 198, 76, "MODBUS 0x03 REGS");
+    const hi = Math.floor(t * 3.2) % 12;
+    for (let r = 0; r < 3; r++) for (let col = 0; col < 4; col++) {
+      const idx = r * 4 + col;
+      const x = 14 + col * 46, y = 39 + r * 14;
+      const ink = idx === hi ? accent : (idx % 5 === 0 ? ok : (idx % 3 === 0 ? accent2 : border));
+      panel(x, y, 42, 11, idx === hi ? accent + "28" : bg, ink);
+      label("40" + String(idx + 1).padStart(2, "0"), x + 6, y + 6, idx === hi ? text : muted, 8);
+    }
+    pane(6, 90, 198, 76, "G-CODE G02/G03");
+    path([[18, 152], [58, 152]], muted, 1);
+    const arcPts = [];
+    for (let i = 0; i <= 24; i++) {
+      const a = Math.PI - (i / 24) * Math.PI;
+      arcPts.push([108 + Math.cos(a) * 50, 152 - Math.sin(a) * 26]);
+    }
+    path(arcPts, accent, 1.8);
+    path([[158, 152], [190, 130]], ok, 1.6);
+    const ga = Math.PI - ((t * 0.7) % 1) * Math.PI;
+    rect(105 + Math.cos(ga) * 50, 149 - Math.sin(ga) * 26, 6, 6, text);
+    pane(212, 8, 182, 158, "GNSS SKYPLOT");
+    const gx = 303, gy = 98;
+    for (const r of [16, 32, 48]) {
+      ctx.beginPath();
+      ctx.arc(gx, gy, r, 0, TAU);
+      ctx.strokeStyle = border;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+    path([[gx - 50, gy], [gx + 50, gy]], border, 1);
+    path([[gx, gy - 50], [gx, gy + 50]], border, 1);
+    const sats = [[0.4, 24, ok], [1.7, 36, accent2], [2.6, 18, ok], [3.9, 41, accent], [5.1, 29, accent2], [5.9, 44, fault]];
+    for (const [ang, rad, ink] of sats) {
+      const a = ang + t * 0.25;
+      const sx = gx + Math.cos(a) * rad, sy = gy + Math.sin(a) * rad;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 3.5, 0, TAU);
+      ctx.fillStyle = ink;
+      ctx.fill();
+    }
+    label("HDOP 0.8 · 6 SV", 246, 156, muted, 9);
+  } else if (id === "audio_master") {
+    pane(6, 8, 250, 82, "STEREO WAVEFORM");
+    const px = 16 + ((t * 44) % 230);
+    for (let ch = 0; ch < 2; ch++) {
+      const y = 51 + ch * 24;
+      rect(16, y, 230, 1, border);
+      for (let i = 0; i < 76; i++) {
+        const amp = 2 + 8 * Math.abs(Math.sin(i * 0.34 + ch * 1.1) * Math.cos(i * 0.11 + t * 0.4));
+        const x = 16 + i * 3;
+        rect(x, y - amp, 2, amp * 2, x < px ? (ch ? accent2 : accent) : muted);
+      }
+    }
+    rect(px, 38, 1.5, 48, text);
+    pane(6, 96, 250, 70, "FDN REVERB TAIL");
+    const env = [];
+    for (let i = 0; i < 36; i++) {
+      const u = i / 35;
+      const dec = Math.exp(-3.1 * u) * (0.7 + 0.3 * Math.abs(Math.sin(i * 1.9 + t * 2.2)));
+      const h = Math.max(2, Math.round(dec * 30));
+      rect(16 + i * 6.4, 158 - h, 4, h, u < 0.25 ? ok : (u < 0.6 ? accent2 : muted));
+      env.push([18 + i * 6.4, 158 - Math.exp(-3.1 * u) * 30]);
+    }
+    path(env, accent, 1.4);
+    pane(264, 8, 130, 158, "LUFS METERS");
+    const cols = ["M", "S", "I"];
+    cols.forEach((lbl, k) => {
+      const x = 278 + k * 36;
+      const lv = Math.round(7 + 4 * Math.sin(t * (1.8 - k * 0.4) + k));
+      for (let s = 0; s < 13; s++) {
+        const ink = s < lv ? (s < 7 ? ok : (s < 10 ? accent2 : (s < 12 ? accent : fault))) : border;
+        rect(x, 140 - s * 7.5, 24, 5, ink);
+      }
+      label(lbl, x + 9, 154, muted, 9);
+    });
+  } else if (id === "quant_ledger") {
+    pane(6, 8, 196, 158, "L2 DEPTH BOOK");
+    const mid = 104 + Math.round(6 * Math.sin(t * 0.9));
+    for (let i = 0; i < 9; i++) {
+      const bh = 10 + i * 10 + Math.round(4 * Math.sin(t + i));
+      const ah = 10 + i * 10 + Math.round(4 * Math.cos(t + i));
+      rect(mid - 8 - i * 9, 148 - bh, 8, bh, ok + "aa");
+      rect(mid + 2 + i * 9, 148 - ah, 8, ah, fault + "aa");
+    }
+    rect(mid, 40, 1.5, 110, accent);
+    label("BID", 16, 156, ok, 9);
+    label("MID", mid - 8, 156, accent, 9);
+    label("ASK", 172, 156, fault, 9);
+    pane(210, 8, 184, 82, "BSM VOL SMILE");
+    const smile = [];
+    for (let i = 0; i <= 24; i++) {
+      const u = (i - 12) / 12;
+      smile.push([220 + i * 6.8, 76 - (10 + 24 * u * u + 4 * u)]);
+    }
+    path(smile, accent2, 1.8);
+    path([[302, 40], [302, 82]], border, 1);
+    const si = Math.round(12 + 8 * Math.sin(t * 0.9));
+    rect(smile[si][0] - 3, smile[si][1] - 3, 6, 6, accent);
+    pane(210, 96, 184, 70, "HASH CHAIN");
+    for (let i = 0; i < 3; i++) {
+      const x = 218 + i * 58;
+      panel(x, 128, 48, 30, bg, i === 2 ? accent : ok);
+      label("#10" + (4 + i), x + 6, 138, text, 9);
+      rect(x + 6, 147, 36, 5, i === 2 ? accent : accent2);
+      if (i < 2) path([[x + 48, 143], [x + 58, 143]], ok, 1.5);
+    }
+  } else if (id === "storage_engine") {
+    pane(6, 8, 212, 86, "LSM COMPACTION");
+    const tiers = [["L0", 54, accent], ["L1", 112, accent2], ["L2", 164, ok]];
+    tiers.forEach(([nm, w, ink], i) => {
+      const y = 41 + i * 16;
+      label(nm, 14, y + 5, muted, 9);
+      rect(34, y, 174, 10, bg);
+      const pulse = Math.round(8 * Math.sin(t * 1.4 - i));
+      rect(34, y + 1, Math.min(172, Math.max(24, w + pulse)), 8, ink);
+    });
+    pane(6, 100, 212, 66, "BLOOM FILTER");
+    const probe = Math.floor(t * 2.2) % 16;
+    for (let i = 0; i < 16; i++) {
+      const set = ((i * 7 + 3) % 3 === 0) || i === probe || i === (probe + 5) % 16;
+      const hit = i === probe || i === (probe + 5) % 16 || i === (probe + 11) % 16;
+      rect(14 + i * 12, 138, 10, 18, hit ? accent : (set ? accent2 : bg));
+    }
+    pane(226, 8, 168, 158, "CONSISTENT RING");
+    const rx = 310, ry = 98, rr = 46;
+    ctx.beginPath();
+    ctx.arc(rx, ry, rr, 0, TAU);
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(rx, ry, rr, t * 0.6, t * 0.6 + 1.15);
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * TAU;
+      rect(rx + Math.cos(a) * rr - 4, ry + Math.sin(a) * rr - 4, 8, 8, i % 2 ? ok : accent2);
+    }
+    const ka = t * 0.6;
+    path([[rx, ry], [rx + Math.cos(ka) * (rr - 6), ry + Math.sin(ka) * (rr - 6)]], text, 1.5);
+    label("6 VNODES · RF=3", 256, 156, muted, 9);
+  } else if (id === "sigint_sdr") {
+    pane(6, 8, 178, 158, "RF WATERFALL");
+    for (let r = 0; r < 14; r++) for (let col = 0; col < 18; col++) {
+      const rowPhase = r * 0.45 - t * 2.4;
+      const c1 = Math.exp(-Math.pow(col - 5 - 1.5 * Math.sin(rowPhase * 0.5), 2) / 2.2);
+      const c2 = Math.exp(-Math.pow(col - 13, 2) / 1.4);
+      const p = Math.min(1, c1 + c2 * 0.85 + 0.12 * Math.sin(col * 3 + rowPhase));
+      const ink = p > 0.78 ? text : (p > 0.55 ? accent : (p > 0.34 ? ok : (p > 0.18 ? accent2 : bg)));
+      rect(14 + col * 9, 41 + r * 8.5, 8, 7.5, ink);
+    }
+    pane(192, 8, 202, 76, "16-QAM / QPSK");
+    path([[293, 39], [293, 79]], border, 1);
+    path([[204, 59], [382, 59]], border, 1);
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) {
+      const qx = 236 + i * 38, qy = 44 + j * 10;
+      const jx = 2.2 * Math.sin(t * 2.5 + i * 3 + j), jy = 1.6 * Math.cos(t * 2.1 + j * 4);
+      rect(qx + jx - 2, qy + jy - 2, 4, 4, (i + j) % 2 ? accent2 : ok);
+    }
+    rect(236 + 38 * 2 - 2, 44 + 10 - 2, 5, 5, accent);
+    pane(192, 90, 202, 76, "ADS-B RADAR");
+    const ax = 248, ay = 138;
+    for (const r of [11, 22]) {
+      ctx.beginPath();
+      ctx.arc(ax, ay, r, 0, TAU);
+      ctx.strokeStyle = border;
+      ctx.stroke();
+    }
+    const sw = t * 1.8;
+    path([[ax, ay], [ax + Math.cos(sw) * 22, ay + Math.sin(sw) * 22]], ok, 1.5);
+    for (const [dx, dy, ink] of [[-12, -8, accent], [14, -10, accent2], [8, 12, text]]) {
+      rect(ax + dx - 2, ay + dy - 2, 4, 4, ink);
+    }
+    label("FL340 · 482 KT", 294, 134, accent2, 9);
+    label("3 TRACKS LOCK", 294, 150, ok, 9);
+  } else if (id === "flight_control") {
+    pane(6, 8, 156, 158, "ATTITUDE ADI");
+    const cx = 84, cy = 98, rad = 46;
+    const roll = 0.24 * Math.sin(t * 0.9), pitch = 10 * Math.cos(t * 0.7);
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad, 0, TAU);
+    ctx.clip();
+    ctx.translate(cx, cy);
+    ctx.rotate(roll);
+    rect(-60, -60, 120, 60 + pitch, accent2 + "30");
+    rect(-60, pitch, 120, 60, accent + "28");
+    path([[-54, pitch], [54, pitch]], text, 1.6);
+    for (const d of [-18, -9, 9, 18]) path([[-14, pitch + d], [14, pitch + d]], muted, 1);
+    ctx.restore();
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad, 0, TAU);
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    path([[cx - 20, cy], [cx - 6, cy], [cx - 6, cy + 5]], ok, 2);
+    path([[cx + 20, cy], [cx + 6, cy], [cx + 6, cy + 5]], ok, 2);
+    rect(cx - 2, cy - 2, 4, 4, accent);
+    pane(170, 8, 224, 76, "9-STATE EKF");
+    const ekf = [];
+    for (let i = 0; i <= 24; i++) ekf.push([180 + i * 8.4, 62 - 14 * Math.sin(i * 0.28 + t * 0.5)]);
+    path(ekf, ok, 1.6);
+    for (let i = 2; i < 24; i += 4) rect(ekf[i][0] - 2, ekf[i][1] + (i % 8 ? 5 : -6), 4, 4, fault);
+    const ep = ekf[14];
+    ctx.save();
+    ctx.translate(ep[0], ep[1]);
+    ctx.rotate(0.4 * Math.sin(t));
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 16, 8, 0, 0, TAU);
+    ctx.strokeStyle = accent2;
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    ctx.restore();
+    rect(ep[0] - 3, ep[1] - 3, 6, 6, accent);
+    pane(170, 90, 224, 76, "DUBINS PATH");
+    for (const [dx, dy] of [[214, 140], [344, 138]]) {
+      ctx.beginPath();
+      ctx.arc(dx, dy, 16, 0, TAU);
+      ctx.strokeStyle = muted;
+      ctx.stroke();
+    }
+    const dpts = [[198, 140], [214, 124], [344, 122], [360, 138]];
+    path(dpts, accent, 1.8);
+    const du = (t * 0.5) % 1;
+    rect(214 + du * 130 - 3, 120, 6, 6, ok);
+    label("RSL · MIN TURN", 232, 155, muted, 9);
+  } else if (id === "crypto_wire") {
+    pane(6, 8, 174, 158, "ASN.1 DER TLV");
+    const tlv = [["SEQ 0x30", 0, accent], ["OID 0x06", 1, accent2], ["BIT 0x03", 1, ok], ["OCT 0x04", 2, text], ["SIG 0x03", 1, accent]];
+    tlv.forEach(([txt, d, ink], i) => {
+      const x = 16 + d * 16, y = 46 + i * 22;
+      if (d > 0) path([[x - 10, y - 12], [x - 10, y], [x - 2, y]], muted, 1);
+      panel(x, y - 8, 148 - d * 16, 17, bg, i === Math.floor(t * 1.4) % 5 ? accent : ink);
+      label(txt, x + 7, y, ink, 9);
+    });
+    pane(188, 8, 206, 86, "CHACHA20 QR");
+    const diag = Math.floor(t * 2) % 4;
+    for (let r = 0; r < 4; r++) for (let col = 0; col < 4; col++) {
+      const hit = (col - r + 4) % 4 === diag;
+      const ink = hit ? accent : (r === 0 ? accent2 : (r < 3 ? ok : muted));
+      rect(200 + col * 46, 39 + r * 12, 40, 9, hit ? accent : ink + "55");
+    }
+    pane(188, 100, 206, 66, "SSHSIG VERIFY");
+    panel(198, 132, 24, 24, ok + "28", ok);
+    path([[204, 144], [208, 149], [216, 139]], ok, 2);
+    label("ED25519 · VALID", 230, 139, ok, 10);
+    rect(230, 149, 152, 6, bg);
+    rect(230, 149, 64 + Math.round(78 * (0.5 + 0.5 * Math.sin(t * 1.2))), 6, accent2);
+  } else if (id === "physics_sim") {
+    pane(6, 8, 212, 76, "GROUND TRACK");
+    for (let i = 0; i < 4; i++) rect(16, 40 + i * 11, 192, 1, border);
+    const gt = [];
+    for (let i = 0; i <= 32; i++) {
+      const u = i / 32;
+      gt.push([16 + u * 192, 57 - 15 * Math.sin(u * TAU + t * 0.6)]);
+    }
+    path(gt, accent2, 1.6);
+    const si = Math.floor(((t * 8) % 32));
+    ctx.beginPath();
+    ctx.arc(gt[si][0], gt[si][1], 8, 0, TAU);
+    ctx.strokeStyle = ok;
+    ctx.stroke();
+    rect(gt[si][0] - 3, gt[si][1] - 3, 6, 6, accent);
+    pane(6, 90, 212, 76, "THERMAL FEM");
+    for (let col = 0; col < 8; col++) for (let r = 0; r < 3; r++) {
+      const heat = 0.5 + 0.5 * Math.sin(col * 0.45 - t * 1.2 + r * 0.4);
+      const ink = heat > 0.72 ? fault : (heat > 0.48 ? accent : (heat > 0.25 ? ok : accent2));
+      rect(16 + col * 24, 123 + r * 12, 22, 10, ink + "bb");
+      path([[16 + col * 24, 123 + r * 12], [38 + col * 24, 133 + r * 12]], bg + "88", 1);
+    }
+    pane(226, 8, 168, 158, "YEE 2D FDTD");
+    for (let r = 0; r < 14; r++) for (let col = 0; col < 15; col++) {
+      const d1 = Math.hypot(col - 4.5, r - 6.5);
+      const d2 = Math.hypot(col - 10.5, r - 6.5);
+      const w = Math.sin(d1 * 1.5 - t * 3.2) + Math.sin(d2 * 1.5 - t * 3.2);
+      const ink = w > 1.1 ? text : (w > 0.35 ? accent2 : (w < -1.1 ? fault : (w < -0.35 ? accent : bg)));
+      rect(236 + col * 10, 41 + r * 8.5, 9, 7.5, ink);
+    }
+  } else if (id === "formal_verify") {
+    pane(6, 8, 198, 100, "CDCL IMPLICATION");
+    const gn = [[22, 48, "x1", accent2], [78, 42, "x2", ok], [78, 74, "x3", ok], [142, 56, "K", fault]];
+    for (const [a, b, ink] of [[0, 1, accent2], [0, 2, accent2], [1, 3, accent], [2, 3, fault]]) {
+      path([[gn[a][0] + 24, gn[a][1] + 9], [gn[b][0], gn[b][1] + 9]], ink, 1.5);
+    }
+    patch(156, 74, 34, 66, fault);
+    for (const [x, y, s, ink] of gn) {
+      panel(x, y, 26, 18, ink + "24", ink);
+      label(s, x + 7, y + 9, text, 9);
+    }
+    pane(6, 114, 198, 52, "WASM STACK");
+    const depth = Math.round(5 + 4 * Math.sin(t * 1.8));
+    for (let i = 0; i < 12; i++) {
+      rect(14 + i * 15, 145, 12, 13, i < depth ? (i < 6 ? ok : (i < 9 ? accent2 : accent)) : border);
+    }
+    pane(212, 8, 182, 158, "SIMPLEX POLYTOPE");
+    const poly = [[236, 142], [244, 78], [296, 54], [358, 76], [368, 136], [236, 142]];
+    ctx.beginPath();
+    poly.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+    ctx.fillStyle = accent2 + "24";
+    ctx.fill();
+    path(poly, accent2, 1.5);
+    const walk = [[236, 142], [244, 78], [296, 54]];
+    path(walk, accent, 2);
+    const wi = Math.floor(t * 1.3) % 3;
+    for (const [i, [x, y]] of walk.entries()) rect(x - 4, y - 4, 8, 8, i === wi ? accent : ok);
+    label("OPT VERTEX · LP", 236, 156, muted, 9);
+  } else if (id === "genomics_bio") {
+    pane(6, 8, 388, 56, "DNA / PROTEIN ALIGN");
+    const seq1 = "ACGTACGTTAGCCGAT";
+    const seq2 = "ACGTTCGTAGACCGAT";
+    const baseInk = {A: ok, C: accent2, G: accent, T: fault};
+    const win = Math.floor(t * 2.4) % 12;
+    rect(16 + win * 23, 38, 92, 22, accent + "22");
+    for (let i = 0; i < 16; i++) {
+      const x = 18 + i * 23;
+      const b1 = seq1[i], b2 = seq2[i];
+      label(b1, x, 44, baseInk[b1], 9);
+      label(b2, x, 55, b1 === b2 ? baseInk[b2] : fault, 9);
+    }
+    pane(6, 70, 182, 96, "PHYLOGENY");
+    path([[20, 128], [58, 128]], accent2, 1.5);
+    path([[58, 108], [58, 148]], accent2, 1.5);
+    path([[58, 108], [104, 108]], ok, 1.5);
+    path([[104, 98], [104, 118]], ok, 1.5);
+    path([[104, 98], [156, 98]], ok, 1.5);
+    path([[104, 118], [156, 118]], accent, 1.5);
+    path([[58, 148], [118, 148]], accent2, 1.5);
+    path([[118, 138], [118, 156]], accent2, 1.5);
+    path([[118, 138], [156, 138]], accent2, 1.5);
+    path([[118, 156], [156, 156]], fault, 1.5);
+    for (const [y, ink] of [[98, ok], [118, accent], [138, accent2], [156, fault]]) rect(156, y - 3, 6, 6, ink);
+    pane(196, 70, 198, 96, "RNA ARC PAIRS");
+    path([[208, 154], [382, 154]], text, 1.4);
+    const arcs = [[216, 372, accent2], [230, 356, ok], [248, 300, accent], [312, 344, accent], [268, 326, fault]];
+    arcs.forEach(([x1, x2, ink], i) => {
+      const mx = (x1 + x2) / 2, rx = (x2 - x1) / 2;
+      ctx.beginPath();
+      ctx.ellipse(mx, 154, rx, Math.min(44, rx * 0.55), 0, Math.PI, TAU);
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = i === Math.floor(t * 1.5) % arcs.length ? 2.2 : 1.2;
+      ctx.stroke();
+    });
+  } else if (id === "mech_aero") {
+    pane(6, 8, 198, 76, "PRATT TRUSS");
+    const defl = 8 * (0.5 + 0.5 * Math.sin(t * 1.6));
+    const top = [[22, 48], [62, 48 + defl * 0.5], [102, 48 + defl], [142, 48 + defl * 0.5], [182, 48]];
+    const bot = [[22, 70], [62, 70 + defl * 0.5], [102, 70 + defl], [142, 70 + defl * 0.5], [182, 70]];
+    path([[22, 48], [182, 48]], border, 1);
+    path(top, fault, 1.8);
+    path(bot, ok, 1.8);
+    for (let i = 0; i < 5; i++) {
+      path([top[i], bot[i]], accent2, 1.2);
+      if (i < 4) path(i < 2 ? [top[i], bot[i + 1]] : [bot[i], top[i + 1]], accent, 1.2);
+    }
+    pane(6, 90, 198, 76, "NACA AIRFOIL");
+    const foil = [[32, 144], [52, 134], [96, 132], [150, 139], [182, 144], [140, 147], [76, 148], [32, 144]];
+    ctx.beginPath();
+    foil.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+    ctx.fillStyle = surface;
+    ctx.fill();
+    path(foil, text, 1.6);
+    for (let k = 0; k < 3; k++) {
+      const st = [];
+      for (let i = 0; i <= 20; i++) {
+        const u = i / 20;
+        const bump = Math.exp(-Math.pow((u - 0.38) * 3.8, 2)) * (14 - k * 3);
+        st.push([16 + u * 178, 126 + k * 6 - bump + 1.5 * Math.sin(u * 10 - t * 3)]);
+      }
+      path(st, k === 0 ? accent : (k === 1 ? accent2 : ok), 1.2);
+    }
+    pane(212, 8, 182, 158, "LBM KARMAN WAKE");
+    ctx.beginPath();
+    ctx.arc(244, 100, 12, 0, TAU);
+    ctx.fillStyle = text;
+    ctx.fill();
+    for (let k = 0; k < 6; k++) {
+      const shift = ((t * 36 + k * 24) % 130);
+      const vx = 258 + shift;
+      const vy = 100 + (k % 2 ? -18 : 18) * (0.6 + shift / 240);
+      ctx.beginPath();
+      ctx.arc(vx, vy, 8 + shift * 0.05, 0, TAU);
+      ctx.strokeStyle = k % 2 ? accent : accent2;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+    const wake = [];
+    for (let i = 0; i <= 24; i++) wake.push([258 + i * 5.2, 100 + 16 * Math.sin(i * 0.55 - t * 2.8)]);
+    path(wake, ok, 1.4);
+  } else if (id === "algebra_compute") {
+    pane(6, 8, 198, 158, "RADIX-2 NTT");
+    const stg = Math.floor(t * 1.4) % 3;
+    const xs = [24, 78, 132, 186];
+    for (let s = 0; s < 3; s++) {
+      const span = 1 << s;
+      const ink = s === stg ? accent : (s === 0 ? accent2 : ok);
+      for (let i = 0; i < 8; i++) {
+        const y1 = 44 + i * 16;
+        const j = i ^ span;
+        const y2 = 44 + j * 16;
+        path([[xs[s], y1], [xs[s + 1], y1]], border, 1);
+        path([[xs[s], y1], [xs[s + 1], y2]], ink, s === stg ? 1.5 : 1);
+      }
+    }
+    for (const x of xs) for (let i = 0; i < 8; i++) rect(x - 2, 42 + i * 16, 4, 4, text);
+    pane(212, 8, 182, 76, "SYMBOLIC d/dx AST");
+    path([[303, 50], [254, 68]], accent, 1.5);
+    path([[303, 50], [352, 68]], ok, 1.5);
+    panel(286, 38, 34, 15, accent + "28", accent);
+    label("+", 300, 45, text, 10);
+    panel(228, 62, 52, 15, bg, accent2);
+    label("2*x", 242, 69, accent2, 9);
+    panel(324, 62, 56, 15, bg, ok);
+    label("cos(x)", 332, 69, ok, 9);
+    pane(212, 90, 182, 76, "INTERVAL B&B");
+    const pulse = Math.round(3 * Math.sin(t * 2));
+    panel(224, 122, 158, 36, bg, border);
+    panel(232, 126, 86, 28, accent2 + "1c", accent2);
+    panel(324, 126, 52, 28, fault + "1a", fault);
+    panel(244, 131, 46, 18, ok + "24", ok);
+    panel(256 + pulse, 135, 18, 10, accent + "40", accent);
+    label("MIN", 296, 141, accent, 8);
+  } else if (id === "quantum_sim") {
+    pane(6, 8, 240, 158, "4-QUBIT CIRCUIT");
+    for (let q = 0; q < 4; q++) {
+      const y = 52 + q * 28;
+      label("q" + q, 14, y, muted, 9);
+      path([[32, y], [234, y]], border, 1.3);
+    }
+    const gates = [[48, 0, "H", accent2], [48, 2, "H", accent2], [116, 1, "Rz", ok], [174, 3, "T", accent]];
+    for (const [x, q, nm, ink] of gates) {
+      const y = 52 + q * 28;
+      panel(x, y - 9, 24, 18, surface, ink);
+      label(nm, x + (nm.length > 1 ? 5 : 8), y, ink, 9);
+    }
+    for (const [cx, q1, q2, ink] of [[92, 0, 1, accent], [154, 1, 2, accent2], [208, 2, 3, ok]]) {
+      const y1 = 52 + q1 * 28, y2 = 52 + q2 * 28;
+      path([[cx, y1], [cx, y2]], ink, 1.6);
+      ctx.beginPath(); ctx.arc(cx, y1, 3.5, 0, TAU); ctx.fillStyle = ink; ctx.fill();
+      ctx.beginPath(); ctx.arc(cx, y2, 6, 0, TAU); ctx.strokeStyle = ink; ctx.stroke();
+      path([[cx - 6, y2], [cx + 6, y2]], ink, 1.2);
+    }
+    const scan = 36 + ((t * 40) % 196);
+    rect(scan, 40, 1.5, 112, accent);
+    pane(254, 8, 140, 158, "BLOCH SPHERE");
+    const bx = 324, by = 98, br = 42;
+    ctx.beginPath(); ctx.arc(bx, by, br, 0, TAU); ctx.strokeStyle = border; ctx.lineWidth = 1.3; ctx.stroke();
+    ctx.beginPath(); ctx.ellipse(bx, by, br, 13, 0, 0, TAU); ctx.strokeStyle = muted; ctx.stroke();
+    path([[bx, by - br - 4], [bx, by + br + 4]], border, 1);
+    const theta = 0.7 + 0.5 * Math.sin(t * 0.9), phi = t * 1.4;
+    const px = bx + br * Math.sin(theta) * Math.cos(phi);
+    const py = by - br * Math.cos(theta) + 8 * Math.sin(theta) * Math.sin(phi);
+    path([[bx, by], [px, py]], accent, 2);
+    ctx.beginPath(); ctx.arc(px, py, 4, 0, TAU); ctx.fillStyle = ok; ctx.fill();
+    label("|0>", bx - 7, 48, muted, 9);
+    label("|1>", bx - 7, 152, muted, 9);
+  } else if (id === "glyphfit") {
+    pane(6, 8, 126, 158, "6D SHAPE CELL");
+    for (let r = 0; r < 3; r++) for (let col = 0; col < 2; col++) {
+      const v = 0.25 + 0.7 * (0.5 + 0.5 * Math.sin(t * 1.5 + r * 1.1 + col * 2.1));
+      const ink = v > 0.7 ? accent : (v > 0.45 ? accent2 : ok);
+      panel(20 + col * 48, 42 + r * 30, 42, 24, bg, border);
+      rect(22 + col * 48, 44 + r * 30, Math.round(38 * v), 20, ink + "88");
+    }
+    label("2x3 SEXTANT", 24, 152, muted, 9);
+    pane(140, 8, 154, 158, "SEXTANT TORUS");
+    const cx = 217, cy = 100;
+    const ca = Math.cos(t * 0.9), sa = Math.sin(t * 0.9);
+    for (let i = 0; i < 16; i++) for (let j = 0; j < 10; j++) {
+      const u = (i / 16) * TAU, v = (j / 10) * TAU;
+      const rr = 34 + 14 * Math.cos(v);
+      const x0 = rr * Math.cos(u), y0 = rr * Math.sin(u), z0 = 14 * Math.sin(v);
+      const y1 = y0 * ca - z0 * sa, z1 = y0 * sa + z0 * ca;
+      const sx = cx + x0 * 1.15, sy = cy + y1 * 0.78;
+      const lit = (z1 + 26) / 52;
+      if (lit > 0.2) {
+        const ink = lit > 0.76 ? text : (lit > 0.56 ? accent : (lit > 0.38 ? accent2 : muted));
+        rect(Math.round(sx / 4) * 4, Math.round(sy / 4) * 4, 3, 3, ink);
+      }
+    }
+    pane(302, 8, 92, 158, "STABILITY");
+    [["LCK", 0.92, ok], ["FIT", 0.78, accent2], ["HYS", 0.64, accent]].forEach(([nm, base, ink], i) => {
+      const x = 312 + i * 26;
+      const h = Math.round(84 * (base + 0.06 * Math.sin(t * 2 + i)));
+      rect(x + 4, 46, 12, 88, bg);
+      rect(x + 4, 134 - h, 12, h, ink);
+      label(nm, x + 2, 150, muted, 8);
+    });
+  } else if (id === "edge_ml") {
+    pane(6, 8, 192, 78, "Q8 / Q4 WEIGHTS");
+    const act = Math.floor(t * 2.5) % 8;
+    for (let r = 0; r < 4; r++) for (let col = 0; col < 8; col++) {
+      const w = Math.sin(r * 1.3 + col * 0.9 + t * 0.5);
+      const ink = col === act ? accent : (w > 0.2 ? accent2 : (w < -0.2 ? ok : border));
+      rect(16 + col * 21, 40 + r * 10, 18, 8, ink);
+    }
+    pane(6, 92, 192, 74, "80-BIN MEL");
+    for (let col = 0; col < 18; col++) for (let r = 0; r < 5; r++) {
+      const e = 0.5 + 0.5 * Math.sin(col * 0.55 - t * 2 + r * 0.9);
+      const ink = e > 0.78 ? text : (e > 0.55 ? accent : (e > 0.3 ? accent2 : ok + "55"));
+      rect(16 + col * 9.6, 124 + r * 7, 8, 5.5, ink);
+    }
+    pane(206, 8, 188, 158, "GQA CAUSAL MASK");
+    const step = Math.floor(t * 1.8) % 8;
+    for (let r = 0; r < 8; r++) for (let col = 0; col < 8; col++) {
+      const x = 236 + col * 18, y = 42 + r * 14;
+      if (col > r) {
+        rect(x, y, 15, 11, bg);
+      } else {
+        const att = Math.exp(-Math.abs(r - col) * 0.45);
+        const ink = r === step ? accent : (att > 0.65 ? ok : (att > 0.38 ? accent2 : muted));
+        rect(x, y, 15, 11, ink);
+      }
+    }
+    for (let g = 0; g < 4; g++) {
+      path([[228, 44 + g * 28], [222, 44 + g * 28], [222, 66 + g * 28], [228, 66 + g * 28]], g % 2 ? accent2 : ok, 1.4);
+    }
+  } else if (id === "cad_geom") {
+    pane(6, 8, 144, 158, "GEODESIC MESH");
+    const cx = 78, cy = 98, rad = 42;
+    const verts = [];
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * TAU + t * 0.55;
+      verts.push([cx + Math.cos(a) * rad, cy + Math.sin(a) * rad * 0.72]);
+      verts.push([cx + Math.cos(a + 0.52) * rad * 0.52, cy + Math.sin(a + 0.52) * rad * 0.38]);
+    }
+    for (let i = 0; i < 6; i++) {
+      const o1 = verts[i * 2], in1 = verts[i * 2 + 1], o2 = verts[((i + 1) % 6) * 2], in2 = verts[((i + 1) % 6) * 2 + 1];
+      path([o1, o2], accent2, 1.2);
+      path([in1, in2], ok, 1.2);
+      path([o1, in1], muted, 1);
+      path([o2, in1], border, 1);
+    }
+    path([verts[0], verts[2], verts[1], verts[0]], accent, 1.8);
+    for (const [x, y] of verts) rect(x - 2, y - 2, 4, 4, text);
+    pane(158, 8, 236, 76, "VORONOI / DELAUNAY");
+    const sites = [
+      [188, 52 + 3 * Math.sin(t)], [248, 44], [312, 50 + 3 * Math.cos(t)],
+      [366, 56], [218, 72], [282, 70], [344, 74]
+    ];
+    for (const [a, b] of [[0, 1], [1, 2], [2, 3], [0, 4], [1, 4], [1, 5], [2, 5], [2, 6], [3, 6], [4, 5], [5, 6]]) {
+      path([sites[a], sites[b]], accent2, 1);
+    }
+    path([[216, 40], [234, 58], [268, 56], [298, 42]], ok, 1.4);
+    path([[234, 58], [250, 78]], ok, 1.4);
+    path([[268, 56], [318, 66], [354, 42]], ok, 1.4);
+    for (const [x, y] of sites) rect(x - 2.5, y - 2.5, 5, 5, accent);
+    pane(158, 90, 236, 76, "RATIONAL NURBS");
+    const cp = [[172, 152], [218, 122], [284, 156], [340, 122], [380, 146]];
+    path(cp, muted, 1);
+    const nb = [];
+    for (let i = 0; i <= 32; i++) {
+      const u = i / 32, m = 1 - u;
+      const x = m**4*cp[0][0] + 4*m**3*u*cp[1][0] + 6*m**2*u**2*cp[2][0] + 4*m*u**3*cp[3][0] + u**4*cp[4][0];
+      const y = m**4*cp[0][1] + 4*m**3*u*cp[1][1] + 6*m**2*u**2*cp[2][1] + 4*m*u**3*cp[3][1] + u**4*cp[4][1];
+      nb.push([x, y]);
+    }
+    path(nb, accent, 2);
+    for (const [x, y] of cp) rect(x - 2, y - 2, 4, 4, text);
+    const ni = Math.floor(((t * 14) % 32));
+    rect(nb[ni][0] - 3, nb[ni][1] - 3, 6, 6, ok);
+  } else if (id === "compiler_ssa") {
+    pane(6, 8, 188, 158, "CFG / SSA PHI");
+    const br = Math.floor(t * 0.9) % 2;
+    panel(68, 40, 62, 18, bg, ok); label("ENTRY", 82, 49, ok, 9);
+    panel(16, 78, 66, 20, br === 0 ? accent + "24" : bg, br === 0 ? accent : accent2);
+    label("v1 = add", 24, 88, text, 9);
+    panel(116, 78, 68, 20, br === 1 ? accent + "24" : bg, br === 1 ? accent : accent2);
+    label("v2 = sub", 124, 88, text, 9);
+    panel(48, 122, 102, 22, bg, accent);
+    label("phi(v1, v2)", 64, 133, accent, 9);
+    path([[86, 58], [48, 78]], br === 0 ? accent : accent2, 1.5);
+    path([[112, 58], [150, 78]], br === 1 ? accent : accent2, 1.5);
+    path([[48, 98], [86, 122]], br === 0 ? accent : ok, 1.5);
+    path([[150, 98], [112, 122]], br === 1 ? accent : ok, 1.5);
+    path([[150, 133], [186, 133], [186, 49], [130, 49]], fault, 1.2);
+    pane(202, 8, 192, 158, "LINEAR SCAN REG");
+    const regs = [
+      ["r0", 12, 86, accent], ["r1", 28, 114, accent2], ["r2", 46, 68, ok],
+      ["r3", 84, 62, accent2], ["r4", 18, 124, ok], ["sp", 60, 78, fault]
+    ];
+    regs.forEach(([nm, s, w, ink], i) => {
+      const y = 44 + i * 19;
+      label(nm, 210, y + 4, muted, 9);
+      rect(232, y, 152, 9, bg);
+      rect(232 + s, y + 1, w, 7, ink);
+    });
+    const cur = 232 + ((t * 36) % 152);
+    rect(cur, 40, 1.5, 116, text);
+  } else if (id === "vision_cv") {
+    pane(6, 8, 214, 158, "CANNY / HARRIS / H");
+    const contourPts = [[24, 134], [38, 66], [94, 48], [132, 62], [118, 132], [24, 134]];
+    path(contourPts, accent2, 1.4);
+    const quad = [[86, 58], [198, 48], [184, 146], [96, 134], [86, 58]];
+    path(quad, ok, 1.6);
+    for (let i = 0; i < 4; i++) {
+      path([contourPts[i], quad[i]], muted + "88", 1);
+      const [hx, hy] = quad[i];
+      const pulse = i === Math.floor(t * 2) % 4 ? fault : accent;
+      path([[hx - 5, hy], [hx + 5, hy]], pulse, 1.5);
+      path([[hx, hy - 5], [hx, hy + 5]], pulse, 1.5);
+    }
+    label("RANSAC H · 4/4 INL", 18, 154, muted, 9);
+    pane(228, 8, 166, 158, "HDR TONE CURVE");
+    for (let i = 0; i < 16; i++) {
+      const h = 10 + Math.round(42 * Math.exp(-Math.pow((i - 7) / 4.2, 2)));
+      rect(238 + i * 9, 148 - h, 7, h, border);
+    }
+    path([[238, 148], [382, 46]], muted, 1);
+    const aces = [], agx = [];
+    for (let i = 0; i <= 24; i++) {
+      const u = i / 24;
+      aces.push([238 + u * 144, 148 - (u * (2.51 * u + 0.03) / (u * (2.43 * u + 0.59) + 0.14)) * 100]);
+      agx.push([238 + u * 144, 148 - Math.tanh(u * 1.9) * 100]);
+    }
+    path(aces, accent, 1.8);
+    path(agx, accent2, 1.4);
+    const ki = Math.round(12 + 7 * Math.sin(t * 1.1));
+    rect(aces[ki][0] - 3, aces[ki][1] - 3, 6, 6, ok);
+  } else if (id === "db_engine") {
+    pane(6, 8, 186, 158, "SYSTEM-R DP PLAN");
+    path([[96, 56], [56, 76]], accent, 1.5);
+    path([[96, 56], [142, 76]], ok, 1.5);
+    path([[56, 92], [32, 108]], accent2, 1.4);
+    path([[56, 92], [84, 108]], accent2, 1.4);
+    panel(78, 40, 36, 16, accent + "26", accent); label("HJ", 90, 48, text, 9);
+    panel(38, 76, 36, 16, bg, accent2); label("NLJ", 46, 84, accent2, 9);
+    for (const [x, y, nm, ink] of [[18, 108, "A", ok], [70, 108, "B", ok], [128, 76, "C", ok]]) {
+      panel(x, y, 28, 15, bg, ink); label(nm, x + 11, y + 7, ink, 9);
+    }
+    label("DP", 14, 138, ok, 9);
+    rect(46, 134, 44 + Math.round(6 * Math.sin(t)), 8, ok);
+    label("NAIVE", 14, 152, fault, 9);
+    rect(46, 148, 134, 8, fault);
+    pane(200, 8, 194, 76, "MVCC / SSI CYCLE");
+    const tx = [[230, 56, "T1", ok], [296, 44, "T2", accent], [358, 60, "T3", fault]];
+    path([[244, 56], [284, 48]], ok, 1.5);
+    path([[310, 50], [346, 58]], fault, 1.6);
+    path([[346, 64], [244, 62]], fault, 1.6);
+    for (const [x, y, nm, ink] of tx) {
+      panel(x - 14, y - 9, 28, 18, ink + "24", ink);
+      label(nm, x - 6, y, text, 9);
+    }
+    pane(200, 90, 194, 76, "1024-ROW MASK");
+    const lane = Math.floor(t * 6) % 16;
+    for (let r = 0; r < 2; r++) for (let col = 0; col < 16; col++) {
+      const bit = ((col * 5 + r * 3) % 3) !== 0;
+      const ink = col === lane ? accent : (bit ? (r ? accent2 : ok) : border);
+      rect(210 + col * 11, 126 + r * 14, 9, 10, ink);
+    }
+    label("SIMD BITMASK · 68%", 210, 158, muted, 9);
+  } else if (id === "codec_lab") {
+    pane(6, 8, 224, 76, "LZ77 MATCH ARCS");
+    const win = Math.floor(t * 2.5) % 12;
+    for (let i = 0; i < 16; i++) {
+      const ink = i >= win && i < win + 4 ? accent : (i % 4 === 0 ? accent2 : border);
+      rect(14 + i * 13, 64, 11, 12, ink);
+    }
+    for (const [a, b, h, ink] of [[2, 8, 18, ok], [5, 13, 24, accent2], [9, 14, 14, accent]]) {
+      const x1 = 19 + a * 13, x2 = 19 + b * 13;
+      ctx.beginPath();
+      ctx.ellipse((x1 + x2) / 2, 64, (x2 - x1) / 2, h, 0, Math.PI, TAU);
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+    pane(6, 90, 224, 76, "rANS / SHANNON");
+    const bars = [["RAW", 164, muted], ["LZ77", 114, accent2], ["rANS", 78, ok], ["H(X)", 72, accent]];
+    bars.forEach(([nm, w, ink], i) => {
+      const y = 122 + i * 10;
+      label(nm, 14, y + 3, i === 3 ? accent : muted, 8);
+      rect(52, y, w + (i === 2 ? Math.round(4 * Math.sin(t * 1.6)) : 0), 6, ink);
+    });
+    pane(238, 8, 156, 158, "3-LVL WAVELET");
+    const wx = 250, wy = 42, ws = 112;
+    panel(wx, wy, ws, ws, bg, border);
+    const e1 = 0.55 + 0.35 * Math.sin(t * 1.4);
+    rect(wx + 2, wy + 2, 12, 12, accent);
+    rect(wx + 16, wy + 2, 12, 12, accent2);
+    rect(wx + 2, wy + 16, 12, 12, ok);
+    rect(wx + 16, wy + 16, 12, 12, muted);
+    rect(wx + 30, wy + 2, 26, 26, accent2 + "88");
+    rect(wx + 2, wy + 30, 26, 26, ok + "88");
+    rect(wx + 30, wy + 30, 26, 26, border);
+    rect(wx + 58, wy + 2, 52, 52, accent2 + (e1 > 0.6 ? "55" : "33"));
+    rect(wx + 2, wy + 58, 52, 52, ok + (e1 <= 0.6 ? "55" : "33"));
+    rect(wx + 58, wy + 58, 52, 52, accent + "22");
+    path([[wx + 56, wy], [wx + 56, wy + ws]], text, 1);
+    path([[wx, wy + 56], [wx + ws, wy + 56]], text, 1);
+    path([[wx + 28, wy], [wx + 28, wy + 56]], muted, 1);
+    path([[wx, wy + 28], [wx + 56, wy + 28]], muted, 1);
+    label("MALLAT DWT · L3", 252, 160, muted, 8);
   } else {
     // Newly registered studios can describe their modules before a custom
     // diagram is drawn. Only Run here loads the executable.

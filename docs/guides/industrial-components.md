@@ -213,7 +213,7 @@ The native studios below accept `--edges square`, `--edges chamfered` or `--edge
 | `--screenshot FILE` with a native overlay | `aetherium_os`, `avatar_studio`, `hyperfluid_console`, `nexus_desktop`, `photonic_fluid_os`, `prism_studio` |
 | `--capture-frames DIR` | `chrome_workbench`, `nodegraph_studio`, `patch_bay` |
 | `--proof-dir DIR` | `fluid_sdf_studio`, `magic_page`, `map_atlas_studio`, `materials_vfx_studio`, `pathtrace_studio`, `synth_rig_studio` |
-| `--proof DIR` | `physics_motion_studio`, `avatar_voxel_studio`, `ocean_vol_studio`, `terrain_audio_studio`, `csg_nav_studio`, `atmos_cmd_studio`, `cine_lod_studio`, `strand_hsm_studio`, `shadow_midi_studio`, `probe_graph_studio`, `fluid_sheet_studio`, `sigint_feed_studio`, `audio_pro_studio`, `voice_vqe_lab`, `motion_comp_studio`, `cad_nurbs_studio`, `gpui_agent_studio` |
+| `--proof DIR` | `physics_motion_studio`, `avatar_voxel_studio`, `ocean_vol_studio`, `terrain_audio_studio`, `csg_nav_studio`, `atmos_cmd_studio`, `cine_lod_studio`, `strand_hsm_studio`, `shadow_midi_studio`, `probe_graph_studio`, `fluid_sheet_studio`, `sigint_feed_studio`, `audio_master_studio`, `voice_vqe_lab`, `motion_comp_studio`, `cad_geom_studio`, `gpui_agent_studio` |
 
 For the examples with `--proof DIR`, `--export-mp4 FILE` records the four views. The reduced-motion flag removes tab travel and fades while retaining the simulation and audio.
 
