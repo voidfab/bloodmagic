@@ -1,0 +1,1781 @@
+// SPDX-License-Identifier: MIT
+namespace bm_surface_fx
+
+/// Number of packed 32-bit floats in the shared 2D surface FX GPU uniform buffer.
+pub const SURFACE_FX_UNIFORM_FLOATS: u64 = 32u64
+/// Byte size of the packed GPU uniform buffer (`32 * 4 = 128` bytes, `8 x vec4`, 16-byte aligned).
+pub const SURFACE_FX_UNIFORM_BYTES: u64 = 128u64
+/// Default critically-damped angular frequency (rad/s) for pointer spotlight smoothing.
+pub const DEFAULT_CURSOR_OMEGA: f32 = 16.0f32
+/// Maximum clamped integration timestep in seconds to prevent numerical spikes.
+pub const MAX_DT_S: f32 = 0.1f32
+/// Minimum allowed stage transition duration in seconds when motion is enabled.
+pub const MIN_TRANSITION_DURATION_S: f32 = 0.05f32
+/// Maximum allowed stage transition duration in seconds.
+pub const MAX_TRANSITION_DURATION_S: f32 = 4.0f32
+
+priv const TWO_PI_F32: f32 = 6.2831853f32
+priv const EPS_F32: f32 = 1.0e-6f32
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+
+@budget(max_heap_allocs: 0)
+priv fn sanitize_f32(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        lo
+    } else if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+@budget(max_heap_allocs: 0)
+priv fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let denom = edge1 - edge0
+    if !std.f32.is_finite(denom) || std.f32.abs(denom) <= EPS_F32 {
+        return if x >= edge1 { 1.0f32 } else { 0.0f32 }
+    }
+    let t = clamp_f32((x - edge0) / denom, 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn schlick_power(x: f32, hardness: f32) -> f32 {
+    let cx = clamp_f32(x, 0.0f32, 1.0f32)
+    let p = clamp_f32(hardness, 1.0f32, 128.0f32)
+    let denom = p - p * cx + cx
+    if denom <= EPS_F32 {
+        0.0f32
+    } else {
+        clamp_f32(cx / denom, 0.0f32, 1.0f32)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fract_f32(x: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        return 0.0f32
+    }
+    x - std.f32.floor(x)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hash21(x: f32, y: f32) -> f32 {
+    let d = x * 127.1f32 + y * 311.7f32
+    fract_f32(std.f32.sin(d) * 43758.5453f32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn value_noise_2d(x: f32, y: f32) -> f32 {
+    let ix = std.f32.floor(x)
+    let iy = std.f32.floor(y)
+    let fx = x - ix
+    let fy = y - iy
+    let ux = fx * fx * (3.0f32 - 2.0f32 * fx)
+    let uy = fy * fy * (3.0f32 - 2.0f32 * fy)
+    let a = hash21(ix, iy)
+    let b = hash21(ix + 1.0f32, iy)
+    let c = hash21(ix, iy + 1.0f32)
+    let d = hash21(ix + 1.0f32, iy + 1.0f32)
+    lerp_f32(lerp_f32(a, b, ux), lerp_f32(c, d, ux), uy)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fbm_ink_noise(u: f32, v: f32, freq: f32) -> f32 {
+    let f = clamp_f32(freq, 0.5f32, 64.0f32)
+    let n0 = value_noise_2d(u * f, v * f)
+    let n1 = value_noise_2d(u * f * 2.03f32 + 17.3f32, v * f * 2.03f32 + 9.1f32)
+    let n2 = value_noise_2d(u * f * 4.07f32 + 3.7f32, v * f * 4.07f32 + 29.5f32)
+    clamp_f32(n0 * 0.58f32 + n1 * 0.29f32 + n2 * 0.13f32, 0.0f32, 1.0f32)
+}
+
+// ===========================================================================
+// 1. Self-Contained 2D Vector, Linear RGB Color & Panel Rect Primitives
+// ===========================================================================
+
+/// 2D floating-point coordinate or direction vector.
+@derive(Copy, Eq, Show)
+pub struct Vec2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Constructs a `Vec2`.
+@budget(max_heap_allocs: 0)
+pub fn Vec2.new(x: f32, y: f32) -> Vec2 {
+    Vec2 { x: x, y: y }
+}
+
+/// Returns the zero vector `(0, 0)`.
+@budget(max_heap_allocs: 0)
+pub fn Vec2.zero() -> Vec2 {
+    Vec2 { x: 0.0f32, y: 0.0f32 }
+}
+
+/// Returns `true` if both components of `v` are finite.
+@budget(max_heap_allocs: 0)
+pub fn Vec2.is_finite(v: Vec2) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y)
+}
+
+/// Returns `a + b`.
+@budget(max_heap_allocs: 0)
+pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x + b.x, y: a.y + b.y }
+}
+
+/// Returns `a - b`.
+@budget(max_heap_allocs: 0)
+pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x - b.x, y: a.y - b.y }
+}
+
+/// Scales `v` by scalar `s`.
+@budget(max_heap_allocs: 0)
+pub fn Vec2.scale(v: Vec2, s: f32) -> Vec2 {
+    Vec2 { x: v.x * s, y: v.y * s }
+}
+
+/// Computes the 2D dot product `a . b`.
+@budget(max_heap_allocs: 0)
+pub fn Vec2.dot(a: Vec2, b: Vec2) -> f32 {
+    a.x * b.x + a.y * b.y
+}
+
+/// Returns the squared Euclidean length of `v`.
+@budget(max_heap_allocs: 0)
+pub fn Vec2.length_sq(v: Vec2) -> f32 {
+    v.x * v.x + v.y * v.y
+}
+
+/// Returns the Euclidean length of `v`.
+@budget(max_heap_allocs: 0)
+pub fn Vec2.length(v: Vec2) -> f32 {
+    std.f32.sqrt(Vec2.length_sq(v))
+}
+
+/// Returns the Euclidean distance between `a` and `b`.
+@budget(max_heap_allocs: 0)
+pub fn Vec2.distance(a: Vec2, b: Vec2) -> f32 {
+    Vec2.length(Vec2.sub(a, b))
+}
+
+/// Normalizes `v`, returning `fallback` when `v` is near-zero or non-finite.
+@budget(max_heap_allocs: 0)
+pub fn Vec2.normalize_or(v: Vec2, fallback: Vec2) -> Vec2 {
+    if !Vec2.is_finite(v) {
+        return fallback
+    }
+    let len_sq = Vec2.length_sq(v)
+    if !std.f32.is_finite(len_sq) || len_sq <= 1.0e-12f32 {
+        return fallback
+    }
+    Vec2.scale(v, 1.0f32 / std.f32.sqrt(len_sq))
+}
+
+/// Linearly interpolates between `a` and `b` by factor `t`.
+@budget(max_heap_allocs: 0)
+pub fn Vec2.lerp(a: Vec2, b: Vec2, t: f32) -> Vec2 {
+    Vec2 {
+        x: lerp_f32(a.x, b.x, t),
+        y: lerp_f32(a.y, b.y, t),
+    }
+}
+
+/// Linear RGB optical color triplet.
+@derive(Copy, Eq, Show)
+pub struct Rgb3 {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+}
+
+/// Constructs an `Rgb3`.
+@budget(max_heap_allocs: 0)
+pub fn Rgb3.new(r: f32, g: f32, b: f32) -> Rgb3 {
+    Rgb3 { r: r, g: g, b: b }
+}
+
+/// Returns black `(0, 0, 0)`.
+@budget(max_heap_allocs: 0)
+pub fn Rgb3.zero() -> Rgb3 {
+    Rgb3 { r: 0.0f32, g: 0.0f32, b: 0.0f32 }
+}
+
+/// Returns `true` if all color channels are finite.
+@budget(max_heap_allocs: 0)
+pub fn Rgb3.is_finite(c: Rgb3) -> bool {
+    std.f32.is_finite(c.r) && std.f32.is_finite(c.g) && std.f32.is_finite(c.b)
+}
+
+/// Adds two RGB colors component-wise.
+@budget(max_heap_allocs: 0)
+pub fn Rgb3.add(a: Rgb3, b: Rgb3) -> Rgb3 {
+    Rgb3 { r: a.r + b.r, g: a.g + b.g, b: a.b + b.b }
+}
+
+/// Scales an RGB color component-wise by `s`.
+@budget(max_heap_allocs: 0)
+pub fn Rgb3.scale(c: Rgb3, s: f32) -> Rgb3 {
+    Rgb3 { r: c.r * s, g: c.g * s, b: c.b * s }
+}
+
+/// Linearly interpolates between two `Rgb3` colors.
+@budget(max_heap_allocs: 0)
+pub fn Rgb3.lerp(a: Rgb3, b: Rgb3, t: f32) -> Rgb3 {
+    Rgb3 {
+        r: lerp_f32(a.r, b.r, t),
+        g: lerp_f32(a.g, b.g, t),
+        b: lerp_f32(a.b, b.b, t),
+    }
+}
+
+/// Clamps all channels of `c` into `[0, 1]`.
+@budget(max_heap_allocs: 0)
+pub fn Rgb3.clamp01(c: Rgb3) -> Rgb3 {
+    Rgb3 {
+        r: clamp_f32(c.r, 0.0f32, 1.0f32),
+        g: clamp_f32(c.g, 0.0f32, 1.0f32),
+        b: clamp_f32(c.b, 0.0f32, 1.0f32),
+    }
+}
+
+/// Computes Rec.709 relative luminance for linear `Rgb3`.
+@budget(max_heap_allocs: 0)
+pub fn Rgb3.luma(c: Rgb3) -> f32 {
+    0.2126f32 * sanitize_f32(c.r, 0.0f32)
+        + 0.7152f32 * sanitize_f32(c.g, 0.0f32)
+        + 0.0722f32 * sanitize_f32(c.b, 0.0f32)
+}
+
+/// 2D panel bounds in normalized `[0, 1]` viewport coordinates `(x, y, w, h)` with corner radius.
+@derive(Copy, Eq, Show)
+pub struct Rect2D {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub corner_radius: f32,
+}
+
+/// Constructs a sanitized `Rect2D`.
+@budget(max_heap_allocs: 0)
+pub fn Rect2D.new(x: f32, y: f32, w: f32, h: f32, corner_radius: f32) -> Rect2D {
+    let sw = clamp_f32(w, 1.0e-4f32, 16.0f32)
+    let sh = clamp_f32(h, 1.0e-4f32, 16.0f32)
+    let max_r = if sw < sh { sw * 0.5f32 } else { sh * 0.5f32 }
+    Rect2D {
+        x: sanitize_f32(x, 0.0f32),
+        y: sanitize_f32(y, 0.0f32),
+        w: sw,
+        h: sh,
+        corner_radius: clamp_f32(corner_radius, 0.0f32, max_r),
+    }
+}
+
+/// Returns the full normalized viewport rectangle `(0, 0, 1, 1)` with crisp bevel radius.
+@budget(max_heap_allocs: 0)
+pub fn Rect2D.unit() -> Rect2D {
+    Rect2D.new(0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.02f32)
+}
+
+/// Returns the geometric center of `rect`.
+@budget(max_heap_allocs: 0)
+pub fn Rect2D.center(rect: Rect2D) -> Vec2 {
+    Vec2.new(rect.x + rect.w * 0.5f32, rect.y + rect.h * 0.5f32)
+}
+
+/// Exact signed distance from `(u, v)` to the rounded boundary of `rect`
+/// (`< 0` inside, `0` on rim, `> 0` outside).
+@budget(max_heap_allocs: 0)
+pub fn Rect2D.signed_distance(rect: Rect2D, u: f32, v: f32) -> f32 {
+    let su = sanitize_f32(u, 0.0f32)
+    let sv = sanitize_f32(v, 0.0f32)
+    let half_w = rect.w * 0.5f32
+    let half_h = rect.h * 0.5f32
+    let cx = rect.x + half_w
+    let cy = rect.y + half_h
+    let r = clamp_f32(
+        rect.corner_radius,
+        0.0f32,
+        if half_w < half_h { half_w } else { half_h },
+    )
+    let qx = std.f32.abs(su - cx) - (half_w - r)
+    let qy = std.f32.abs(sv - cy) - (half_h - r)
+    let ox = if qx > 0.0f32 { qx } else { 0.0f32 }
+    let oy = if qy > 0.0f32 { qy } else { 0.0f32 }
+    let outside = std.f32.sqrt(ox * ox + oy * oy)
+    let max_q = if qx > qy { qx } else { qy }
+    let inside = if max_q < 0.0f32 { max_q } else { 0.0f32 }
+    outside + inside - r
+}
+
+/// Returns `true` when `(u, v)` lies inside or on the boundary of `rect`.
+@budget(max_heap_allocs: 0)
+pub fn Rect2D.contains(rect: Rect2D, u: f32, v: f32) -> bool {
+    Rect2D.signed_distance(rect, u, v) <= 0.0f32
+}
+
+// ===========================================================================
+// 2. Physical 2D Surface Materials (`SurfaceMaterial`, `SurfaceProfile`)
+// ===========================================================================
+
+/// Tactile physical 2D/2.5D surface material presets for precision 2D instrument studios.
+@derive(Copy, Eq, Show)
+pub enum SurfaceMaterial {
+    AnodizedObsidian,
+    FrostedSmokeGlass,
+    BrushedTitanium,
+    WarmDraftingPaper,
+    PhosphorCRT,
+}
+
+/// Returns the deterministic integer identifier (`0..4`) for `mat`.
+@budget(max_heap_allocs: 0)
+pub fn SurfaceMaterial.id(mat: SurfaceMaterial) -> u32 {
+    match mat {
+        .AnodizedObsidian => 0u32,
+        .FrostedSmokeGlass => 1u32,
+        .BrushedTitanium => 2u32,
+        .WarmDraftingPaper => 3u32,
+        .PhosphorCRT => 4u32,
+    }
+}
+
+/// Maps an integer identifier (`0..4`) back to its `SurfaceMaterial` (wrapped safely).
+@budget(max_heap_allocs: 0)
+pub fn SurfaceMaterial.from_id(id: u32) -> SurfaceMaterial {
+    match id % 5u32 {
+        0u32 => .AnodizedObsidian,
+        1u32 => .FrostedSmokeGlass,
+        2u32 => .BrushedTitanium,
+        3u32 => .WarmDraftingPaper,
+        _ => .PhosphorCRT,
+    }
+}
+
+/// Returns the canonical lowercase label for `mat`.
+@budget(max_heap_allocs: 0)
+pub fn SurfaceMaterial.label(mat: SurfaceMaterial) -> str {
+    match mat {
+        .AnodizedObsidian => "anodized_obsidian",
+        .FrostedSmokeGlass => "frosted_smoke_glass",
+        .BrushedTitanium => "brushed_titanium",
+        .WarmDraftingPaper => "warm_drafting_paper",
+        .PhosphorCRT => "phosphor_crt",
+    }
+}
+
+/// Physical 2D surface optical parameter bundle for beveled glass, brushed metal, paper, and CRT panels.
+@derive(Eq, Show)
+pub struct SurfaceProfile {
+    pub material: SurfaceMaterial,
+    pub base_color: Rgb3,
+    pub ambient_tint: Rgb3,
+    pub rim_tint: Rgb3,
+    pub brush_angle_rad: f32,
+    pub brush_anisotropy: f32,
+    pub rim_hardness: f32,
+    pub rim_strength: f32,
+    pub frosted_blur_radius: f32,
+    pub grain_amplitude: f32,
+    pub hairline_contrast: f32,
+    pub micro_bloom: f32,
+    pub exposure: f32,
+    pub vignette: f32,
+}
+
+/// Constructs the calibrated physical `SurfaceProfile` for `mat`.
+@budget(max_heap_allocs: 0)
+pub fn SurfaceProfile.from_material(mat: SurfaceMaterial) -> SurfaceProfile {
+    match mat {
+        .AnodizedObsidian => SurfaceProfile {
+            material: .AnodizedObsidian,
+            base_color: Rgb3.new(0.055f32, 0.060f32, 0.072f32),
+            ambient_tint: Rgb3.new(0.14f32, 0.16f32, 0.21f32),
+            rim_tint: Rgb3.new(0.82f32, 0.88f32, 0.98f32),
+            brush_angle_rad: 0.22f32,
+            brush_anisotropy: 0.42f32,
+            rim_hardness: 14.0f32,
+            rim_strength: 0.68f32,
+            frosted_blur_radius: 4.0f32,
+            grain_amplitude: 0.022f32,
+            hairline_contrast: 0.78f32,
+            micro_bloom: 0.24f32,
+            exposure: 1.08f32,
+            vignette: 0.34f32,
+        },
+        .FrostedSmokeGlass => SurfaceProfile {
+            material: .FrostedSmokeGlass,
+            base_color: Rgb3.new(0.085f32, 0.102f32, 0.128f32),
+            ambient_tint: Rgb3.new(0.24f32, 0.32f32, 0.42f32),
+            rim_tint: Rgb3.new(0.92f32, 0.96f32, 1.00f32),
+            brush_angle_rad: 0.7853982f32,
+            brush_anisotropy: 0.18f32,
+            rim_hardness: 22.0f32,
+            rim_strength: 0.92f32,
+            frosted_blur_radius: 18.0f32,
+            grain_amplitude: 0.016f32,
+            hairline_contrast: 0.88f32,
+            micro_bloom: 0.38f32,
+            exposure: 1.12f32,
+            vignette: 0.24f32,
+        },
+        .BrushedTitanium => SurfaceProfile {
+            material: .BrushedTitanium,
+            base_color: Rgb3.new(0.165f32, 0.178f32, 0.194f32),
+            ambient_tint: Rgb3.new(0.32f32, 0.34f32, 0.38f32),
+            rim_tint: Rgb3.new(0.98f32, 0.95f32, 0.88f32),
+            brush_angle_rad: 0.0f32,
+            brush_anisotropy: 0.86f32,
+            rim_hardness: 18.0f32,
+            rim_strength: 0.84f32,
+            frosted_blur_radius: 2.5f32,
+            grain_amplitude: 0.032f32,
+            hairline_contrast: 0.92f32,
+            micro_bloom: 0.28f32,
+            exposure: 1.04f32,
+            vignette: 0.28f32,
+        },
+        .WarmDraftingPaper => SurfaceProfile {
+            material: .WarmDraftingPaper,
+            base_color: Rgb3.new(0.885f32, 0.855f32, 0.790f32),
+            ambient_tint: Rgb3.new(0.96f32, 0.91f32, 0.82f32),
+            rim_tint: Rgb3.new(0.99f32, 0.96f32, 0.89f32),
+            brush_angle_rad: 1.18f32,
+            brush_anisotropy: 0.26f32,
+            rim_hardness: 4.5f32,
+            rim_strength: 0.30f32,
+            frosted_blur_radius: 1.0f32,
+            grain_amplitude: 0.048f32,
+            hairline_contrast: 0.56f32,
+            micro_bloom: 0.10f32,
+            exposure: 0.98f32,
+            vignette: 0.18f32,
+        },
+        .PhosphorCRT => SurfaceProfile {
+            material: .PhosphorCRT,
+            base_color: Rgb3.new(0.028f32, 0.052f32, 0.044f32),
+            ambient_tint: Rgb3.new(0.10f32, 0.42f32, 0.30f32),
+            rim_tint: Rgb3.new(0.45f32, 0.98f32, 0.78f32),
+            brush_angle_rad: 1.5707963f32,
+            brush_anisotropy: 0.34f32,
+            rim_hardness: 11.0f32,
+            rim_strength: 0.74f32,
+            frosted_blur_radius: 8.5f32,
+            grain_amplitude: 0.028f32,
+            hairline_contrast: 0.66f32,
+            micro_bloom: 0.62f32,
+            exposure: 1.18f32,
+            vignette: 0.46f32,
+        },
+    }
+}
+
+/// Smoothly interpolates between two `SurfaceProfile` materials by `t` clamped to `[0, 1]`.
+@budget(max_heap_allocs: 0)
+pub fn SurfaceProfile.lerp(a: SurfaceProfile, b: SurfaceProfile, t: f32) -> SurfaceProfile {
+    let k = clamp_f32(t, 0.0f32, 1.0f32)
+    SurfaceProfile {
+        material: if k < 0.5f32 { a.material } else { b.material },
+        base_color: Rgb3.lerp(a.base_color, b.base_color, k),
+        ambient_tint: Rgb3.lerp(a.ambient_tint, b.ambient_tint, k),
+        rim_tint: Rgb3.lerp(a.rim_tint, b.rim_tint, k),
+        brush_angle_rad: lerp_f32(a.brush_angle_rad, b.brush_angle_rad, k),
+        brush_anisotropy: lerp_f32(a.brush_anisotropy, b.brush_anisotropy, k),
+        rim_hardness: lerp_f32(a.rim_hardness, b.rim_hardness, k),
+        rim_strength: lerp_f32(a.rim_strength, b.rim_strength, k),
+        frosted_blur_radius: lerp_f32(a.frosted_blur_radius, b.frosted_blur_radius, k),
+        grain_amplitude: lerp_f32(a.grain_amplitude, b.grain_amplitude, k),
+        hairline_contrast: lerp_f32(a.hairline_contrast, b.hairline_contrast, k),
+        micro_bloom: lerp_f32(a.micro_bloom, b.micro_bloom, k),
+        exposure: lerp_f32(a.exposure, b.exposure, k),
+        vignette: lerp_f32(a.vignette, b.vignette, k),
+    }
+}
+
+// ===========================================================================
+// 3. Cursor-Reactive Physical Light & Sheen (`CursorLight`, `eval_rim_sheen`)
+// ===========================================================================
+
+@derive(Copy, Eq, Show)
+priv struct SpringStep1D {
+    pos: f32,
+    vel: f32,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_critical_spring(pos: f32, vel: f32, target: f32, omega: f32, dt: f32) -> SpringStep1D {
+    let dx = pos - target
+    let w = clamp_f32(omega, 0.5f32, 120.0f32)
+    let decay = std.f32.exp(-w * dt)
+    let c2 = vel + w * dx
+    let next_pos = target + (dx + c2 * dt) * decay
+    let next_vel = (vel - w * c2 * dt) * decay
+    SpringStep1D { pos: next_pos, vel: next_vel }
+}
+
+/// Critically-damped spring-smoothed 2.5D pointer spotlight casting directional sheen
+/// across beveled glass panels, recessed hairlines, and brushed-metal bezels.
+@derive(Copy, Eq, Show)
+pub struct CursorLight {
+    pub x: f32,
+    pub y: f32,
+    pub target_x: f32,
+    pub target_y: f32,
+    pub vel_x: f32,
+    pub vel_y: f32,
+    pub omega: f32,
+    pub radius: f32,
+    pub elevation: f32,
+    pub intensity: f32,
+    pub presence: f32,
+    pub target_presence: f32,
+    pub color: Rgb3,
+}
+
+/// Constructs a centered, settled `CursorLight` with warm-white neutral instrument illumination.
+@budget(max_heap_allocs: 0)
+pub fn CursorLight.default() -> CursorLight {
+    CursorLight {
+        x: 0.5f32,
+        y: 0.5f32,
+        target_x: 0.5f32,
+        target_y: 0.5f32,
+        vel_x: 0.0f32,
+        vel_y: 0.0f32,
+        omega: DEFAULT_CURSOR_OMEGA,
+        radius: 0.34f32,
+        elevation: 0.24f32,
+        intensity: 1.0f32,
+        presence: 1.0f32,
+        target_presence: 1.0f32,
+        color: Rgb3.new(1.0f32, 0.97f32, 0.92f32),
+    }
+}
+
+/// Constructs a sanitized `CursorLight` settled at `(x, y)` with custom optical radius and tint.
+@budget(max_heap_allocs: 0)
+pub fn CursorLight.new(
+    x: f32,
+    y: f32,
+    radius: f32,
+    elevation: f32,
+    intensity: f32,
+    color: Rgb3,
+) -> CursorLight {
+    let sx = clamp_f32(x, -0.5f32, 1.5f32)
+    let sy = clamp_f32(y, -0.5f32, 1.5f32)
+    CursorLight {
+        x: sx,
+        y: sy,
+        target_x: sx,
+        target_y: sy,
+        vel_x: 0.0f32,
+        vel_y: 0.0f32,
+        omega: DEFAULT_CURSOR_OMEGA,
+        radius: clamp_f32(radius, 0.02f32, 4.0f32),
+        elevation: clamp_f32(elevation, 0.02f32, 4.0f32),
+        intensity: clamp_f32(intensity, 0.0f32, 4.0f32),
+        presence: 1.0f32,
+        target_presence: 1.0f32,
+        color: if Rgb3.is_finite(color) { color } else { Rgb3.new(1.0f32, 1.0f32, 1.0f32) },
+    }
+}
+
+/// Updates the target pointer coordinates `(u, v)` for spring-smoothed tracking.
+@budget(max_heap_allocs: 0)
+pub fn CursorLight.set_target(mut light: CursorLight, u: f32, v: f32) {
+    light.target_x = clamp_f32(u, -0.5f32, 1.5f32)
+    light.target_y = clamp_f32(v, -0.5f32, 1.5f32)
+    light.target_presence = 1.0f32
+}
+
+/// Sets whether the pointer is actively hovering over the surface (`false` fades presence smoothly to `0`).
+@budget(max_heap_allocs: 0)
+pub fn CursorLight.set_active(mut light: CursorLight, active: bool) {
+    light.target_presence = if active { 1.0f32 } else { 0.0f32 }
+}
+
+/// Immediately snaps the pointer spotlight to its target coordinates and presence with zero velocity.
+@budget(max_heap_allocs: 0)
+pub fn CursorLight.snap(mut light: CursorLight) {
+    light.x = light.target_x
+    light.y = light.target_y
+    light.vel_x = 0.0f32
+    light.vel_y = 0.0f32
+    light.presence = light.target_presence
+}
+
+/// Advances the cursor spotlight spring by `dt_s` seconds (snapping directly when `reduced_motion` is `true`).
+@budget(max_heap_allocs: 0)
+pub fn CursorLight.step(mut light: CursorLight, dt_s: f32, reduced_motion: bool) {
+    if reduced_motion {
+        CursorLight.snap(mut light)
+        return
+    }
+    if !std.f32.is_finite(dt_s) || dt_s <= 0.0f32 {
+        return
+    }
+    let dt = clamp_f32(dt_s, 0.0f32, MAX_DT_S)
+    let sx = step_critical_spring(light.x, light.vel_x, light.target_x, light.omega, dt)
+    let sy = step_critical_spring(light.y, light.vel_y, light.target_y, light.omega, dt)
+    light.x = sx.pos
+    light.vel_x = sx.vel
+    light.y = sy.pos
+    light.vel_y = sy.vel
+    let fade = 1.0f32 - std.f32.exp(-clamp_f32(light.omega, 1.0f32, 60.0f32) * dt)
+    light.presence = clamp_f32(
+        lerp_f32(light.presence, light.target_presence, fade),
+        0.0f32,
+        1.0f32,
+    )
+}
+
+/// Returns `true` when the pointer spotlight position, velocity, and presence are settled within `eps`.
+@budget(max_heap_allocs: 0)
+pub fn CursorLight.is_settled(light: CursorLight, eps: f32) -> bool {
+    let tol = clamp_f32(eps, 1.0e-7f32, 1.0f32)
+    std.f32.abs(light.x - light.target_x) <= tol
+        && std.f32.abs(light.y - light.target_y) <= tol
+        && std.f32.abs(light.vel_x) <= tol * 4.0f32
+        && std.f32.abs(light.vel_y) <= tol * 4.0f32
+        && std.f32.abs(light.presence - light.target_presence) <= tol
+}
+
+/// Evaluates the radially symmetric 2.5D pointer spotlight irradiance at `(u, v)`.
+/// Strictly peaks at `(light.x, light.y)` and decays smoothly and monotonically with distance.
+@budget(max_heap_allocs: 0)
+pub fn eval_cursor_spotlight(light: CursorLight, u: f32, v: f32) -> f32 {
+    let su = sanitize_f32(u, light.x)
+    let sv = sanitize_f32(v, light.y)
+    let dx = su - light.x
+    let dy = sv - light.y
+    let r = clamp_f32(light.radius, 0.02f32, 4.0f32)
+    let elev = clamp_f32(light.elevation, 0.02f32, 4.0f32)
+    let d2 = dx * dx + dy * dy
+    let inv_sq = (elev * elev) / (d2 + elev * elev)
+    let radial = std.f32.exp(-d2 / (r * r))
+    let atten = inv_sq * (0.35f32 + 0.65f32 * radial)
+    clamp_f32(atten * light.intensity * light.presence, 0.0f32, 4.0f32)
+}
+
+/// Evaluates anisotropic brushed-metal / paper micro-facet specular sheen at `(u, v)`
+/// along `brush_angle_rad` under `light`.
+@budget(max_heap_allocs: 0)
+pub fn eval_brushed_aniso(
+    u: f32,
+    v: f32,
+    light: CursorLight,
+    brush_angle_rad: f32,
+    anisotropy: f32,
+) -> f32 {
+    let su = sanitize_f32(u, 0.5f32)
+    let sv = sanitize_f32(v, 0.5f32)
+    let aniso = clamp_f32(anisotropy, 0.0f32, 1.0f32)
+    let angle = sanitize_f32(brush_angle_rad, 0.0f32)
+    let tx = std.f32.cos(angle)
+    let ty = std.f32.sin(angle)
+    let lx = light.x - su
+    let ly = light.y - sv
+    let lz = clamp_f32(light.elevation, 0.02f32, 4.0f32)
+    let inv_len = 1.0f32 / std.f32.sqrt(lx * lx + ly * ly + lz * lz)
+    let ldx = lx * inv_len
+    let ldy = ly * inv_len
+    let ldz = lz * inv_len
+    // Half-vector between light direction and front-facing 2D view `(0, 0, 1)`.
+    let hx = ldx
+    let hy = ldy
+    let hz = ldz + 1.0f32
+    let inv_h = 1.0f32 / std.f32.sqrt(hx * hx + hy * hy + hz * hz)
+    let t_dot_h = (tx * hx + ty * hy) * inv_h
+    let sin_th_sq = clamp_f32(1.0f32 - t_dot_h * t_dot_h, 0.0f32, 1.0f32)
+    let sin_th = std.f32.sqrt(sin_th_sq)
+    // Ward/Kajiya-style brushed highlight band perpendicular to brush tangent.
+    let brush_lobe = schlick_power(sin_th, 4.0f32 + 20.0f32 * aniso)
+    // Fine directional micro-groove modulation along the perpendicular coordinate.
+    let cross_coord = -su * ty + sv * tx
+    let groove = 0.85f32 + 0.15f32 * std.f32.sin(cross_coord * 420.0f32)
+    let spot = eval_cursor_spotlight(light, su, sv)
+    let iso = spot * 0.45f32
+    let aniso_spec = spot * brush_lobe * groove
+    clamp_f32(lerp_f32(iso, aniso_spec, aniso), 0.0f32, 4.0f32)
+}
+
+/// Evaluates frosted bevel rim and hairline border specular sheen for a 2D panel `rect` at `(u, v)`.
+/// Strictly symmetric across mirrored edges when `light` is symmetrically positioned.
+@budget(max_heap_allocs: 0)
+pub fn eval_rim_sheen(
+    u: f32,
+    v: f32,
+    rect: Rect2D,
+    light: CursorLight,
+    profile: SurfaceProfile,
+) -> f32 {
+    let su = sanitize_f32(u, 0.5f32)
+    let sv = sanitize_f32(v, 0.5f32)
+    let sd = Rect2D.signed_distance(rect, su, sv)
+    // Rim band peaks on the panel edge (`sd == 0`) with width driven by frosted blur radius.
+    let rim_width = 0.008f32 + clamp_f32(profile.frosted_blur_radius, 0.5f32, 32.0f32) * 0.0012f32
+    let hairline_w = 0.0035f32
+    let edge_dist = std.f32.abs(sd)
+    let bevel_band = std.f32.exp(-(edge_dist * edge_dist) / (rim_width * rim_width))
+    let hairline_band = std.f32.exp(-(edge_dist * edge_dist) / (hairline_w * hairline_w))
+
+    // Outward 2D panel normal estimated symmetrically by finite-difference SDF gradient.
+    let eps = 0.0005f32
+    let gx = Rect2D.signed_distance(rect, su + eps, sv) - Rect2D.signed_distance(rect, su - eps, sv)
+    let gy = Rect2D.signed_distance(rect, su, sv + eps) - Rect2D.signed_distance(rect, su, sv - eps)
+    let n2 = Vec2.normalize_or(Vec2.new(gx, gy), Vec2.new(0.0f32, -1.0f32))
+    let to_light = Vec2.normalize_or(Vec2.new(light.x - su, light.y - sv), Vec2.new(0.0f32, -1.0f32))
+
+    // Grazing alignment with beveled rim normal + radial spotlight irradiance.
+    let ndl = clamp_f32(0.5f32 + 0.5f32 * Vec2.dot(n2, to_light), 0.0f32, 1.0f32)
+    let spec_rim = schlick_power(ndl, profile.rim_hardness)
+    let spot = eval_cursor_spotlight(light, su, sv)
+
+    let frosted_term = bevel_band * (0.20f32 + 0.80f32 * spec_rim) * profile.rim_strength * (0.25f32 + 0.75f32 * spot)
+    let hairline_term = hairline_band * profile.hairline_contrast * (0.18f32 + 0.82f32 * spot)
+    clamp_f32(frosted_term + hairline_term * 0.55f32, 0.0f32, 4.0f32)
+}
+
+/// Evaluates a full tactile 2D surface pixel sample combining base material, ambient gradient,
+/// brushed anisotropic sheen, frosted beveled rim sheen, and deterministic micro-grain.
+@budget(max_heap_allocs: 0)
+pub fn eval_surface_pixel(
+    u: f32,
+    v: f32,
+    rect: Rect2D,
+    light: CursorLight,
+    profile: SurfaceProfile,
+) -> Rgb3 {
+    let su = sanitize_f32(u, 0.5f32)
+    let sv = sanitize_f32(v, 0.5f32)
+    let spot = eval_cursor_spotlight(light, su, sv)
+    let aniso = eval_brushed_aniso(su, sv, light, profile.brush_angle_rad, profile.brush_anisotropy)
+    let rim = eval_rim_sheen(su, sv, rect, light, profile)
+    let grain = (hash21(std.f32.floor(su * 512.0f32), std.f32.floor(sv * 512.0f32)) - 0.5f32)
+        * 2.0f32
+        * clamp_f32(profile.grain_amplitude, 0.0f32, 0.25f32)
+    let amb_mix = clamp_f32(0.18f32 + 0.22f32 * (1.0f32 - sv) + 0.16f32 * spot, 0.0f32, 0.85f32)
+    let body = Rgb3.lerp(profile.base_color, profile.ambient_tint, amb_mix)
+    let brushed = Rgb3.scale(light.color, aniso * 0.34f32)
+    let rim_col = Rgb3.scale(profile.rim_tint, rim * 0.62f32)
+    let combined = Rgb3.add(Rgb3.add(body, brushed), rim_col)
+    Rgb3.new(
+        clamp_f32(combined.r + grain, 0.0f32, 8.0f32),
+        clamp_f32(combined.g + grain, 0.0f32, 8.0f32),
+        clamp_f32(combined.b + grain, 0.0f32, 8.0f32),
+    )
+}
+
+// ===========================================================================
+// 4. Organic Stage-Transition State Machine & Evaluators
+// ===========================================================================
+
+/// Organic physical shader transition kinds for switching studio stages.
+@derive(Copy, Eq, Show)
+pub enum TransitionKind {
+    InkDissolve,
+    OpticalWipe,
+    FocusBlurMorph,
+    PhosphorFlash,
+}
+
+/// Returns the deterministic integer identifier (`0..3`) for `kind`.
+@budget(max_heap_allocs: 0)
+pub fn TransitionKind.id(kind: TransitionKind) -> u32 {
+    match kind {
+        .InkDissolve => 0u32,
+        .OpticalWipe => 1u32,
+        .FocusBlurMorph => 2u32,
+        .PhosphorFlash => 3u32,
+    }
+}
+
+/// Maps an integer identifier (`0..3`) back to its `TransitionKind` (wrapped safely).
+@budget(max_heap_allocs: 0)
+pub fn TransitionKind.from_id(id: u32) -> TransitionKind {
+    match id % 4u32 {
+        0u32 => .InkDissolve,
+        1u32 => .OpticalWipe,
+        2u32 => .FocusBlurMorph,
+        _ => .PhosphorFlash,
+    }
+}
+
+/// Returns the canonical lowercase label for `kind`.
+@budget(max_heap_allocs: 0)
+pub fn TransitionKind.label(kind: TransitionKind) -> str {
+    match kind {
+        .InkDissolve => "ink_dissolve",
+        .OpticalWipe => "optical_wipe",
+        .FocusBlurMorph => "focus_blur_morph",
+        .PhosphorFlash => "phosphor_flash",
+    }
+}
+
+/// Deterministic state machine for organic 2D studio stage transitions.
+@derive(Copy, Eq, Show)
+pub struct TransitionController {
+    pub kind: TransitionKind,
+    pub from_stage: u32,
+    pub to_stage: u32,
+    pub progress: f32,
+    pub duration_s: f32,
+    pub edge_glow_width: f32,
+    pub noise_freq: f32,
+    pub edge_color: Rgb3,
+    pub active: bool,
+}
+
+/// Creates a settled idle `TransitionController` resting on `stage_id`.
+@budget(max_heap_allocs: 0)
+pub fn TransitionController.idle(stage_id: u32) -> TransitionController {
+    TransitionController {
+        kind: .InkDissolve,
+        from_stage: stage_id,
+        to_stage: stage_id,
+        progress: 1.0f32,
+        duration_s: 0.42f32,
+        edge_glow_width: 0.10f32,
+        noise_freq: 6.5f32,
+        edge_color: Rgb3.new(0.95f32, 0.72f32, 0.36f32),
+        active: false,
+    }
+}
+
+/// Begins a transition to `to_stage` using `kind` and `duration_s`.
+/// When `reduced_motion` is `true`, transitions settle instantaneously on `to_stage`.
+@budget(max_heap_allocs: 0)
+pub fn TransitionController.begin(
+    mut ctrl: TransitionController,
+    kind: TransitionKind,
+    to_stage: u32,
+    duration_s: f32,
+    reduced_motion: bool,
+) {
+    ctrl.kind = kind
+    ctrl.duration_s = clamp_f32(duration_s, MIN_TRANSITION_DURATION_S, MAX_TRANSITION_DURATION_S)
+    ctrl.edge_glow_width = match kind {
+        .InkDissolve => 0.11f32,
+        .OpticalWipe => 0.08f32,
+        .FocusBlurMorph => 0.14f32,
+        .PhosphorFlash => 0.18f32,
+    }
+    ctrl.noise_freq = match kind {
+        .InkDissolve => 7.0f32,
+        .OpticalWipe => 3.5f32,
+        .FocusBlurMorph => 2.0f32,
+        .PhosphorFlash => 5.0f32,
+    }
+    if reduced_motion || to_stage == ctrl.to_stage && !ctrl.active {
+        ctrl.from_stage = to_stage
+        ctrl.to_stage = to_stage
+        ctrl.progress = 1.0f32
+        ctrl.active = false
+        return
+    }
+    ctrl.from_stage = ctrl.to_stage
+    ctrl.to_stage = to_stage
+    ctrl.progress = 0.0f32
+    ctrl.active = true
+}
+
+/// Advances the stage transition monotonically by `dt_s` seconds.
+/// Immediately completes when `reduced_motion` is `true`.
+@budget(max_heap_allocs: 0)
+pub fn TransitionController.step(
+    mut ctrl: TransitionController,
+    dt_s: f32,
+    reduced_motion: bool,
+) {
+    if !ctrl.active {
+        return
+    }
+    if reduced_motion {
+        ctrl.from_stage = ctrl.to_stage
+        ctrl.progress = 1.0f32
+        ctrl.active = false
+        return
+    }
+    if !std.f32.is_finite(dt_s) || dt_s <= 0.0f32 {
+        return
+    }
+    let dt = clamp_f32(dt_s, 0.0f32, MAX_DT_S)
+    let dur = clamp_f32(ctrl.duration_s, MIN_TRANSITION_DURATION_S, MAX_TRANSITION_DURATION_S)
+    let next = clamp_f32(ctrl.progress + dt / dur, 0.0f32, 1.0f32)
+    ctrl.progress = next
+    if next >= 1.0f32 - 1.0e-6f32 {
+        ctrl.progress = 1.0f32
+        ctrl.from_stage = ctrl.to_stage
+        ctrl.active = false
+    }
+}
+
+/// Returns `true` while a transition is actively animating.
+@budget(max_heap_allocs: 0)
+pub fn TransitionController.is_active(ctrl: TransitionController) -> bool {
+    ctrl.active
+}
+
+/// Returns cubic Hermite smoothstep eased progress in `[0, 1]`.
+@budget(max_heap_allocs: 0)
+pub fn TransitionController.eased_progress(ctrl: TransitionController) -> f32 {
+    let t = clamp_f32(ctrl.progress, 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+/// Returns the global symmetric edge-glow intensity envelope `4 * t * (1 - t)`,
+/// strictly `0` at `t = 0` and `t = 1` and strictly peaking at `1.0` at `t = 0.5`.
+@budget(max_heap_allocs: 0)
+pub fn TransitionController.edge_glow_envelope(ctrl: TransitionController) -> f32 {
+    let t = clamp_f32(ctrl.progress, 0.0f32, 1.0f32)
+    clamp_f32(4.0f32 * t * (1.0f32 - t), 0.0f32, 1.0f32)
+}
+
+/// Per-pixel transition mask evaluation record.
+@derive(Copy, Eq, Show)
+pub struct TransitionSample {
+    pub blend: f32,
+    pub edge_glow: f32,
+    pub blur_radius: f32,
+    pub flash_boost: f32,
+}
+
+/// Evaluates the active transition shader at normalized viewport coordinate `(u, v)`.
+/// Guarantees exact boundary semantics (`blend = 0, edge_glow = 0` at `t = 0`; `blend = 1, edge_glow = 0` at `t = 1`).
+@budget(max_heap_allocs: 0)
+pub fn eval_transition(ctrl: TransitionController, u: f32, v: f32) -> TransitionSample {
+    let t = TransitionController.eased_progress(ctrl)
+    if t <= 0.0f32 {
+        return TransitionSample {
+            blend: 0.0f32,
+            edge_glow: 0.0f32,
+            blur_radius: 0.0f32,
+            flash_boost: 0.0f32,
+        }
+    }
+    if t >= 1.0f32 {
+        return TransitionSample {
+            blend: 1.0f32,
+            edge_glow: 0.0f32,
+            blur_radius: 0.0f32,
+            flash_boost: 0.0f32,
+        }
+    }
+    let su = clamp_f32(u, 0.0f32, 1.0f32)
+    let sv = clamp_f32(v, 0.0f32, 1.0f32)
+    let env = TransitionController.edge_glow_envelope(ctrl)
+    let ew = clamp_f32(ctrl.edge_glow_width, 0.01f32, 0.45f32)
+    match ctrl.kind {
+        .InkDissolve => {
+            let n = fbm_ink_noise(su, sv, ctrl.noise_freq)
+            let field = clamp_f32(n * 0.82f32 + su * 0.18f32, 0.0f32, 1.0f32)
+            let sweep = t * (1.0f32 + 2.0f32 * ew) - ew
+            let blend = 1.0f32 - smoothstep_f32(sweep - ew, sweep + ew, field)
+            let band = 1.0f32 - clamp_f32(std.f32.abs(field - sweep) / ew, 0.0f32, 1.0f32)
+            let glow = clamp_f32(band * band * env, 0.0f32, 1.0f32)
+            TransitionSample {
+                blend: blend,
+                edge_glow: glow,
+                blur_radius: glow * 4.0f32,
+                flash_boost: 0.0f32,
+            }
+        },
+        .OpticalWipe => {
+            let warp = (value_noise_2d(su * ctrl.noise_freq, sv * ctrl.noise_freq) - 0.5f32) * 0.04f32
+            let coord = clamp_f32(su * 0.85f32 + sv * 0.15f32 + warp, 0.0f32, 1.0f32)
+            let sweep = t * (1.0f32 + 2.0f32 * ew) - ew
+            let blend = 1.0f32 - smoothstep_f32(sweep - ew, sweep + ew, coord)
+            let band = 1.0f32 - clamp_f32(std.f32.abs(coord - sweep) / ew, 0.0f32, 1.0f32)
+            let glow = clamp_f32(band * env, 0.0f32, 1.0f32)
+            TransitionSample {
+                blend: blend,
+                edge_glow: glow,
+                blur_radius: glow * 6.0f32,
+                flash_boost: glow * 0.25f32,
+            }
+        },
+        .FocusBlurMorph => {
+            TransitionSample {
+                blend: t,
+                edge_glow: env * 0.35f32,
+                blur_radius: env * 16.0f32,
+                flash_boost: 0.0f32,
+            }
+        },
+        .PhosphorFlash => {
+            let scan = 0.80f32 + 0.20f32 * std.f32.sin(sv * 320.0f32)
+            let flash = clamp_f32(env * scan, 0.0f32, 1.0f32)
+            TransitionSample {
+                blend: smoothstep_f32(0.32f32, 0.68f32, t),
+                edge_glow: flash,
+                blur_radius: flash * 3.0f32,
+                flash_boost: flash * 0.85f32,
+            }
+        },
+    }
+}
+
+// ===========================================================================
+// 5. Composable Look Passes (`LookMode`, `LookConfig`, CPU Reference Evaluators)
+// ===========================================================================
+
+/// Composable 2D finish look passes.
+@derive(Copy, Eq, Show)
+pub enum LookMode {
+    CleanOptical,
+    PhosphorBloom,
+    BlueNoiseDither,
+    FineHalftone,
+    PrecisionCRT,
+}
+
+/// Returns the deterministic integer identifier (`0..4`) for `mode`.
+@budget(max_heap_allocs: 0)
+pub fn LookMode.id(mode: LookMode) -> u32 {
+    match mode {
+        .CleanOptical => 0u32,
+        .PhosphorBloom => 1u32,
+        .BlueNoiseDither => 2u32,
+        .FineHalftone => 3u32,
+        .PrecisionCRT => 4u32,
+    }
+}
+
+/// Maps an integer identifier (`0..4`) back to its `LookMode` (wrapped safely).
+@budget(max_heap_allocs: 0)
+pub fn LookMode.from_id(id: u32) -> LookMode {
+    match id % 5u32 {
+        0u32 => .CleanOptical,
+        1u32 => .PhosphorBloom,
+        2u32 => .BlueNoiseDither,
+        3u32 => .FineHalftone,
+        _ => .PrecisionCRT,
+    }
+}
+
+/// Returns the canonical lowercase label for `mode`.
+@budget(max_heap_allocs: 0)
+pub fn LookMode.label(mode: LookMode) -> str {
+    match mode {
+        .CleanOptical => "clean_optical",
+        .PhosphorBloom => "phosphor_bloom",
+        .BlueNoiseDither => "blue_noise_dither",
+        .FineHalftone => "fine_halftone",
+        .PrecisionCRT => "precision_crt",
+    }
+}
+
+/// Tuned parameter bundle for composable 2D look passes.
+@derive(Copy, Eq, Show)
+pub struct LookConfig {
+    pub mode: LookMode,
+    pub bloom_threshold: f32,
+    pub bloom_intensity: f32,
+    pub dither_levels: f32,
+    pub dither_strength: f32,
+    pub halftone_pitch: f32,
+    pub halftone_angle_rad: f32,
+    pub crt_scanline_strength: f32,
+    pub crt_mask_strength: f32,
+    pub crt_curvature: f32,
+    pub exposure: f32,
+}
+
+/// Constructs the calibrated `LookConfig` preset for `mode`.
+@budget(max_heap_allocs: 0)
+pub fn LookConfig.from_mode(mode: LookMode) -> LookConfig {
+    match mode {
+        .CleanOptical => LookConfig {
+            mode: .CleanOptical,
+            bloom_threshold: 0.90f32,
+            bloom_intensity: 0.14f32,
+            dither_levels: 32.0f32,
+            dither_strength: 0.0f32,
+            halftone_pitch: 96.0f32,
+            halftone_angle_rad: 0.7853982f32,
+            crt_scanline_strength: 0.0f32,
+            crt_mask_strength: 0.0f32,
+            crt_curvature: 0.0f32,
+            exposure: 1.05f32,
+        },
+        .PhosphorBloom => LookConfig {
+            mode: .PhosphorBloom,
+            bloom_threshold: 0.58f32,
+            bloom_intensity: 0.65f32,
+            dither_levels: 32.0f32,
+            dither_strength: 0.0f32,
+            halftone_pitch: 96.0f32,
+            halftone_angle_rad: 0.7853982f32,
+            crt_scanline_strength: 0.0f32,
+            crt_mask_strength: 0.0f32,
+            crt_curvature: 0.0f32,
+            exposure: 1.12f32,
+        },
+        .BlueNoiseDither => LookConfig {
+            mode: .BlueNoiseDither,
+            bloom_threshold: 0.85f32,
+            bloom_intensity: 0.18f32,
+            dither_levels: 6.0f32,
+            dither_strength: 0.85f32,
+            halftone_pitch: 96.0f32,
+            halftone_angle_rad: 0.7853982f32,
+            crt_scanline_strength: 0.0f32,
+            crt_mask_strength: 0.0f32,
+            crt_curvature: 0.0f32,
+            exposure: 1.04f32,
+        },
+        .FineHalftone => LookConfig {
+            mode: .FineHalftone,
+            bloom_threshold: 0.92f32,
+            bloom_intensity: 0.08f32,
+            dither_levels: 16.0f32,
+            dither_strength: 0.20f32,
+            halftone_pitch: 72.0f32,
+            halftone_angle_rad: 0.5235988f32,
+            crt_scanline_strength: 0.0f32,
+            crt_mask_strength: 0.0f32,
+            crt_curvature: 0.0f32,
+            exposure: 1.02f32,
+        },
+        .PrecisionCRT => LookConfig {
+            mode: .PrecisionCRT,
+            bloom_threshold: 0.62f32,
+            bloom_intensity: 0.44f32,
+            dither_levels: 32.0f32,
+            dither_strength: 0.12f32,
+            halftone_pitch: 96.0f32,
+            halftone_angle_rad: 0.7853982f32,
+            crt_scanline_strength: 0.36f32,
+            crt_mask_strength: 0.22f32,
+            crt_curvature: 0.12f32,
+            exposure: 1.15f32,
+        },
+    }
+}
+
+/// Evaluates the exact canonical 8x8 ordered Bayer threshold matrix at integer pixel `(px, py)`.
+/// Returns `(index + 0.5) / 64.0` strictly in `(0, 1)` with uniform distribution and exact mean `0.5`.
+@budget(max_heap_allocs: 0)
+pub fn eval_bayer_8x8(px: u32, py: u32) -> f32 {
+    let x = px & 7u32
+    let y = py & 7u32
+    let xc = x ^ y
+    let b0 = ((xc & 1u32) << 5u32) | ((y & 1u32) << 4u32)
+    let b1 = (((xc >> 1u32) & 1u32) << 3u32) | (((y >> 1u32) & 1u32) << 2u32)
+    let b2 = (((xc >> 2u32) & 1u32) << 1u32) | ((y >> 2u32) & 1u32)
+    let idx = b0 | b1 | b2
+    (idx.to_f32() + 0.5f32) / 64.0f32
+}
+
+/// Applies ordered 8x8 Bayer dithering & quantization to `color`, blended by `strength` in `[0, 1]`.
+@budget(max_heap_allocs: 0)
+pub fn eval_bayer_dither(
+    color: Rgb3,
+    px: u32,
+    py: u32,
+    levels: f32,
+    strength: f32,
+) -> Rgb3 {
+    let c = Rgb3.clamp01(color)
+    let s = clamp_f32(strength, 0.0f32, 1.0f32)
+    if s <= 0.0f32 {
+        return c
+    }
+    let lv = clamp_f32(levels, 2.0f32, 255.0f32)
+    let threshold = eval_bayer_8x8(px, py) - 0.5f32
+    let spread = 1.0f32 / (lv - 1.0f32)
+    let qr = clamp_f32(std.f32.floor((c.r + threshold * spread) * (lv - 1.0f32) + 0.5f32) / (lv - 1.0f32), 0.0f32, 1.0f32)
+    let qg = clamp_f32(std.f32.floor((c.g + threshold * spread) * (lv - 1.0f32) + 0.5f32) / (lv - 1.0f32), 0.0f32, 1.0f32)
+    let qb = clamp_f32(std.f32.floor((c.b + threshold * spread) * (lv - 1.0f32) + 0.5f32) / (lv - 1.0f32), 0.0f32, 1.0f32)
+    Rgb3.lerp(c, Rgb3.new(qr, qg, qb), s)
+}
+
+/// Evaluates a rotated fine halftone dot screen in `[0, 1]` for luminance `luma` at `(u, v)`.
+@budget(max_heap_allocs: 0)
+pub fn eval_halftone(
+    luma: f32,
+    u: f32,
+    v: f32,
+    pitch: f32,
+    angle_rad: f32,
+) -> f32 {
+    let l = clamp_f32(luma, 0.0f32, 1.0f32)
+    let su = sanitize_f32(u, 0.0f32)
+    let sv = sanitize_f32(v, 0.0f32)
+    let p = clamp_f32(pitch, 4.0f32, 512.0f32)
+    let ang = sanitize_f32(angle_rad, 0.7853982f32)
+    let ca = std.f32.cos(ang)
+    let sa = std.f32.sin(ang)
+    let rx = (su * ca - sv * sa) * p
+    let ry = (su * sa + sv * ca) * p
+    let cx = fract_f32(rx) - 0.5f32
+    let cy = fract_f32(ry) - 0.5f32
+    let dist = std.f32.sqrt(cx * cx + cy * cy)
+    let dot_radius = std.f32.sqrt(l) * 0.68f32
+    1.0f32 - smoothstep_f32(dot_radius - 0.08f32, dot_radius + 0.08f32, dist)
+}
+
+/// Evaluates soft-knee micro-bloom highlight lift on `color` above `threshold`.
+@budget(max_heap_allocs: 0)
+pub fn eval_phosphor_bloom(color: Rgb3, threshold: f32, intensity: f32) -> Rgb3 {
+    let r = clamp_f32(color.r, 0.0f32, 16.0f32)
+    let g = clamp_f32(color.g, 0.0f32, 16.0f32)
+    let b = clamp_f32(color.b, 0.0f32, 16.0f32)
+    let c = Rgb3.new(r, g, b)
+    let th = clamp_f32(threshold, 0.05f32, 4.0f32)
+    let k = clamp_f32(intensity, 0.0f32, 4.0f32)
+    let lum = Rgb3.luma(c)
+    let knee = 0.25f32
+    let soft = clamp_f32(lum - th + knee, 0.0f32, 2.0f32 * knee)
+    let soft_contrib = (soft * soft) / (4.0f32 * knee + EPS_F32)
+    let excess = if lum > th { lum - th } else { 0.0f32 }
+    let boost = (if excess > soft_contrib { excess } else { soft_contrib }) * k
+    let scale = if lum > EPS_F32 { 1.0f32 + boost / lum } else { 1.0f32 }
+    Rgb3.new(r * scale, g * scale, b * scale)
+}
+
+/// Evaluates precision CRT scanline, RGB aperture grille, and subtle barrel curvature mask at `(u, v)`.
+@budget(max_heap_allocs: 0)
+pub fn eval_crt_scanline(
+    color: Rgb3,
+    u: f32,
+    v: f32,
+    scanline_strength: f32,
+    mask_strength: f32,
+    curvature: f32,
+) -> Rgb3 {
+    let su = clamp_f32(u, 0.0f32, 1.0f32)
+    let sv = clamp_f32(v, 0.0f32, 1.0f32)
+    let ss = clamp_f32(scanline_strength, 0.0f32, 1.0f32)
+    let ms = clamp_f32(mask_strength, 0.0f32, 1.0f32)
+    let curv = clamp_f32(curvature, 0.0f32, 0.5f32)
+    let cx = su * 2.0f32 - 1.0f32
+    let cy = sv * 2.0f32 - 1.0f32
+    let r2 = cx * cx + cy * cy
+    let wx = cx * (1.0f32 + curv * r2 * 0.35f32)
+    let wy = cy * (1.0f32 + curv * r2 * 0.35f32)
+    let edge_x = 1.0f32 - smoothstep_f32(0.96f32, 1.06f32, std.f32.abs(wx))
+    let edge_y = 1.0f32 - smoothstep_f32(0.96f32, 1.06f32, std.f32.abs(wy))
+    let bezel_mask = edge_x * edge_y
+
+    let scan_wave = 0.5f32 + 0.5f32 * std.f32.sin((wy * 0.5f32 + 0.5f32) * 360.0f32 * TWO_PI_F32)
+    let scan_gain = 1.0f32 - ss * (1.0f32 - scan_wave)
+
+    let phase = (wx * 0.5f32 + 0.5f32) * 480.0f32 * TWO_PI_F32
+    let mr = 1.0f32 - ms * (0.5f32 - 0.5f32 * std.f32.cos(phase))
+    let mg = 1.0f32 - ms * (0.5f32 - 0.5f32 * std.f32.cos(phase - 2.0943951f32))
+    let mb = 1.0f32 - ms * (0.5f32 - 0.5f32 * std.f32.cos(phase - 4.1887902f32))
+
+    let gain = bezel_mask * scan_gain
+    Rgb3.new(
+        clamp_f32(sanitize_f32(color.r, 0.0f32) * gain * mr, 0.0f32, 8.0f32),
+        clamp_f32(sanitize_f32(color.g, 0.0f32) * gain * mg, 0.0f32, 8.0f32),
+        clamp_f32(sanitize_f32(color.b, 0.0f32) * gain * mb, 0.0f32, 8.0f32),
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aces_channel(x: f32) -> f32 {
+    let v = clamp_f32(x, 0.0f32, 64.0f32)
+    let num = v * (2.51f32 * v + 0.03f32)
+    let den = v * (2.43f32 * v + 0.59f32) + 0.14f32
+    clamp_f32(num / den, 0.0f32, 1.0f32)
+}
+
+/// Applies ACES filmic tonemapping with exposure scaling, guaranteed strictly within `[0, 1]^3`.
+@budget(max_heap_allocs: 0)
+pub fn surface_finish_aces(color: Rgb3, exposure: f32) -> Rgb3 {
+    let exp = clamp_f32(exposure, 0.05f32, 16.0f32)
+    Rgb3.new(
+        aces_channel(sanitize_f32(color.r, 0.0f32) * exp),
+        aces_channel(sanitize_f32(color.g, 0.0f32) * exp),
+        aces_channel(sanitize_f32(color.b, 0.0f32) * exp),
+    )
+}
+
+/// Evaluates the complete composable look pass for `cfg.mode` followed by ACES finish.
+@budget(max_heap_allocs: 0)
+pub fn apply_look_pass(
+    color: Rgb3,
+    u: f32,
+    v: f32,
+    px: u32,
+    py: u32,
+    cfg: LookConfig,
+) -> Rgb3 {
+    match cfg.mode {
+        .CleanOptical => {
+            let bloomed = eval_phosphor_bloom(color, cfg.bloom_threshold, cfg.bloom_intensity)
+            surface_finish_aces(bloomed, cfg.exposure)
+        },
+        .PhosphorBloom => {
+            let bloomed = eval_phosphor_bloom(color, cfg.bloom_threshold, cfg.bloom_intensity)
+            surface_finish_aces(bloomed, cfg.exposure)
+        },
+        .BlueNoiseDither => {
+            let toned = surface_finish_aces(color, cfg.exposure)
+            eval_bayer_dither(toned, px, py, cfg.dither_levels, cfg.dither_strength)
+        },
+        .FineHalftone => {
+            let toned = surface_finish_aces(color, cfg.exposure)
+            let lum = Rgb3.luma(toned)
+            let dot = eval_halftone(lum, u, v, cfg.halftone_pitch, cfg.halftone_angle_rad)
+            let screen_gain = 0.55f32 + 0.45f32 * dot
+            Rgb3.clamp01(Rgb3.scale(toned, screen_gain))
+        },
+        .PrecisionCRT => {
+            let bloomed = eval_phosphor_bloom(color, cfg.bloom_threshold, cfg.bloom_intensity)
+            let toned = surface_finish_aces(bloomed, cfg.exposure)
+            let crt = eval_crt_scanline(
+                toned,
+                u,
+                v,
+                cfg.crt_scanline_strength,
+                cfg.crt_mask_strength,
+                cfg.crt_curvature,
+            )
+            Rgb3.clamp01(crt)
+        },
+    }
+}
+
+// ===========================================================================
+// 6. Shared Packed GPU Uniform ABI (`32 x f32` = `128 B`, `8 x vec4/float4`)
+// ===========================================================================
+
+/// Packs material optics, pointer spotlight, stage transition state, look pass settings,
+/// time, and viewport dimensions into a deterministic `32 x f32` (`128 B`) buffer
+/// matching both MSL and GLSL ES 3.00 `SurfaceFxUniforms`.
+///
+/// Layout (`8 x float4/vec4`, 16-byte aligned):
+/// - `[0..3]`   `viewport_time_mat`:  `(viewport_w, viewport_h, time_s, float(material_id))`
+/// - `[4..7]`   `cursor_light_pos`:   `(light.x, light.y, light.radius, light.intensity * light.presence)`
+/// - `[8..11]`  `cursor_light_color`: `(light.color.r, light.color.g, light.color.b, light.elevation)`
+/// - `[12..15]` `material_surface`:   `(brush_angle_rad, brush_anisotropy, rim_hardness, rim_strength)`
+/// - `[16..19]` `material_optics`:    `(frosted_blur_radius, grain_amplitude, hairline_contrast, micro_bloom)`
+/// - `[20..23]` `ambient_exposure`:   `(ambient_tint.r, ambient_tint.g, ambient_tint.b, exposure)`
+/// - `[24..27]` `transition_params`:  `(eased_progress, edge_glow_width, noise_freq, float(transition_kind_id))`
+/// - `[28..31]` `look_params`:        `(float(look_mode_id), dither_strength, halftone_pitch, crt_scanline_strength)`
+@budget(max_heap_allocs: 0)
+pub fn pack_surface_fx_uniforms_into(
+    profile: SurfaceProfile,
+    light: CursorLight,
+    transition: TransitionController,
+    look: LookConfig,
+    time_s: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    mut out: [f32; 32],
+) {
+    out[0u64] = clamp_f32(viewport_w, 1.0f32, 32768.0f32)
+    out[1u64] = clamp_f32(viewport_h, 1.0f32, 32768.0f32)
+    out[2u64] = sanitize_f32(time_s, 0.0f32)
+    out[3u64] = SurfaceMaterial.id(profile.material).to_f32()
+
+    out[4u64] = clamp_f32(light.x, -0.5f32, 1.5f32)
+    out[5u64] = clamp_f32(light.y, -0.5f32, 1.5f32)
+    out[6u64] = clamp_f32(light.radius, 0.02f32, 4.0f32)
+    out[7u64] = clamp_f32(light.intensity * light.presence, 0.0f32, 4.0f32)
+
+    out[8u64] = clamp_f32(light.color.r, 0.0f32, 4.0f32)
+    out[9u64] = clamp_f32(light.color.g, 0.0f32, 4.0f32)
+    out[10u64] = clamp_f32(light.color.b, 0.0f32, 4.0f32)
+    out[11u64] = clamp_f32(light.elevation, 0.02f32, 4.0f32)
+
+    out[12u64] = sanitize_f32(profile.brush_angle_rad, 0.0f32)
+    out[13u64] = clamp_f32(profile.brush_anisotropy, 0.0f32, 1.0f32)
+    out[14u64] = clamp_f32(profile.rim_hardness, 1.0f32, 128.0f32)
+    out[15u64] = clamp_f32(profile.rim_strength, 0.0f32, 4.0f32)
+
+    out[16u64] = clamp_f32(profile.frosted_blur_radius, 0.0f32, 64.0f32)
+    out[17u64] = clamp_f32(profile.grain_amplitude, 0.0f32, 0.25f32)
+    out[18u64] = clamp_f32(profile.hairline_contrast, 0.0f32, 2.0f32)
+    out[19u64] = clamp_f32(profile.micro_bloom, 0.0f32, 4.0f32)
+
+    out[20u64] = clamp_f32(profile.ambient_tint.r, 0.0f32, 4.0f32)
+    out[21u64] = clamp_f32(profile.ambient_tint.g, 0.0f32, 4.0f32)
+    out[22u64] = clamp_f32(profile.ambient_tint.b, 0.0f32, 4.0f32)
+    out[23u64] = clamp_f32(profile.exposure, 0.05f32, 16.0f32)
+
+    out[24u64] = TransitionController.eased_progress(transition)
+    out[25u64] = clamp_f32(transition.edge_glow_width, 0.01f32, 0.45f32)
+    out[26u64] = clamp_f32(transition.noise_freq, 0.5f32, 64.0f32)
+    out[27u64] = TransitionKind.id(transition.kind).to_f32()
+
+    out[28u64] = LookMode.id(look.mode).to_f32()
+    out[29u64] = clamp_f32(look.dither_strength, 0.0f32, 1.0f32)
+    out[30u64] = clamp_f32(look.halftone_pitch, 4.0f32, 512.0f32)
+    out[31u64] = clamp_f32(look.crt_scanline_strength, 0.0f32, 1.0f32)
+}
+
+// ===========================================================================
+// 7. Deterministic Zero-Alloc FNV-1a State Hash
+// ===========================================================================
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u32(h: u64, x: u32) -> u64 {
+    let v = x.to_u64()
+    let acc = h
+    acc ^= v & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (v >> 8u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (v >> 16u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (v >> 24u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn canonical_f32_bits(v: f32) -> u32 {
+    if !std.f32.is_finite(v) {
+        0x7FC00000u32
+    } else if v == 0.0f32 {
+        0u32
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash over a packed `32 x f32` surface FX uniform buffer.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn uniforms_state_hash(uniforms: [f32; 32]) -> u64 {
+    let h = FNV64_OFFSET
+    for i in 0u64..SURFACE_FX_UNIFORM_FLOATS {
+        h = fnv_mix_u32(h, canonical_f32_bits(uniforms[i]))
+    }
+    h
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash over the full 2D surface FX state with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn surface_fx_state_hash(
+    profile: SurfaceProfile,
+    light: CursorLight,
+    transition: TransitionController,
+    look: LookConfig,
+    time_s: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> u64 {
+    let buf: [f32; 32] = [0.0f32; 32]
+    pack_surface_fx_uniforms_into(profile, light, transition, look, time_s, viewport_w, viewport_h, mut buf)
+    let h = uniforms_state_hash(buf)
+    h = fnv_mix_u32(h, SurfaceMaterial.id(profile.material))
+    h = fnv_mix_u32(h, TransitionKind.id(transition.kind))
+    h = fnv_mix_u32(h, transition.from_stage)
+    h = fnv_mix_u32(h, transition.to_stage)
+    h = fnv_mix_u32(h, LookMode.id(look.mode))
+    h = fnv_mix_u32(h, canonical_f32_bits(profile.base_color.r))
+    h = fnv_mix_u32(h, canonical_f32_bits(profile.base_color.g))
+    h = fnv_mix_u32(h, canonical_f32_bits(profile.base_color.b))
+    h
+}
+
+// ===========================================================================
+// 8. Composable 2D Optical Shader Preludes (Apple Metal MSL & GLSL ES 3.00)
+// ===========================================================================
+
+priv const SURFACE_FX_MSL_PRELUDE: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct SurfaceFxUniforms {
+    float4 viewport_time_mat;
+    float4 cursor_light_pos;
+    float4 cursor_light_color;
+    float4 material_surface;
+    float4 material_optics;
+    float4 ambient_exposure;
+    float4 transition_params;
+    float4 look_params;
+};
+
+static inline float sfx_schlick_power(float x, float hardness) {
+    float cx = clamp(x, 0.0f, 1.0f);
+    float p = clamp(hardness, 1.0f, 128.0f);
+    return clamp(cx / max(p - p * cx + cx, 1.0e-6f), 0.0f, 1.0f);
+}
+
+static inline float sfx_hash21(float2 p) {
+    return fract(sin(dot(p, float2(127.1f, 311.7f))) * 43758.5453f);
+}
+
+static inline float sfx_value_noise(float2 p) {
+    float2 i = floor(p);
+    float2 f = p - i;
+    float2 u = f * f * (3.0f - 2.0f * f);
+    float a = sfx_hash21(i);
+    float b = sfx_hash21(i + float2(1.0f, 0.0f));
+    float c = sfx_hash21(i + float2(0.0f, 1.0f));
+    float d = sfx_hash21(i + float2(1.0f, 1.0f));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+static inline float eval_cursor_sheen(constant SurfaceFxUniforms& u, float2 uv) {
+    float2 d = uv - u.cursor_light_pos.xy;
+    float r = max(u.cursor_light_pos.z, 0.02f);
+    float elev = max(u.cursor_light_color.w, 0.02f);
+    float d2 = dot(d, d);
+    float inv_sq = (elev * elev) / (d2 + elev * elev);
+    float radial = exp(-d2 / (r * r));
+    return clamp(inv_sq * (0.35f + 0.65f * radial) * u.cursor_light_pos.w, 0.0f, 4.0f);
+}
+
+static inline float eval_brushed_aniso(constant SurfaceFxUniforms& u, float2 uv) {
+    float angle = u.material_surface.x;
+    float aniso = clamp(u.material_surface.y, 0.0f, 1.0f);
+    float2 tangent = float2(cos(angle), sin(angle));
+    float3 light_vec = normalize(float3(u.cursor_light_pos.xy - uv, max(u.cursor_light_color.w, 0.02f)));
+    float3 half_vec = normalize(light_vec + float3(0.0f, 0.0f, 1.0f));
+    float t_dot_h = dot(tangent, half_vec.xy);
+    float sin_th = sqrt(clamp(1.0f - t_dot_h * t_dot_h, 0.0f, 1.0f));
+    float lobe = sfx_schlick_power(sin_th, 4.0f + 20.0f * aniso);
+    float cross_coord = -uv.x * tangent.y + uv.y * tangent.x;
+    float groove = 0.85f + 0.15f * sin(cross_coord * 420.0f);
+    float spot = eval_cursor_sheen(u, uv);
+    return clamp(mix(spot * 0.45f, spot * lobe * groove, aniso), 0.0f, 4.0f);
+}
+
+static inline float eval_frosted_rim(constant SurfaceFxUniforms& u, float2 uv, float signed_dist, float2 rim_normal) {
+    float rim_width = 0.008f + clamp(u.material_optics.x, 0.5f, 32.0f) * 0.0012f;
+    float edge_dist = abs(signed_dist);
+    float bevel_band = exp(-(edge_dist * edge_dist) / (rim_width * rim_width));
+    float hairline_band = exp(-(edge_dist * edge_dist) / (0.0035f * 0.0035f));
+    float2 to_light = normalize(u.cursor_light_pos.xy - uv + float2(1.0e-5f, 0.0f));
+    float ndl = clamp(0.5f + 0.5f * dot(normalize(rim_normal), to_light), 0.0f, 1.0f);
+    float spec_rim = sfx_schlick_power(ndl, u.material_surface.z);
+    float spot = eval_cursor_sheen(u, uv);
+    float frosted = bevel_band * (0.20f + 0.80f * spec_rim) * u.material_surface.w * (0.25f + 0.75f * spot);
+    float hairline = hairline_band * u.material_optics.z * (0.18f + 0.82f * spot);
+    return clamp(frosted + hairline * 0.55f, 0.0f, 4.0f);
+}
+
+static inline float2 eval_ink_dissolve(constant SurfaceFxUniforms& u, float2 uv) {
+    float t = clamp(u.transition_params.x, 0.0f, 1.0f);
+    if (t <= 0.0f) { return float2(0.0f, 0.0f); }
+    if (t >= 1.0f) { return float2(1.0f, 0.0f); }
+    float ew = clamp(u.transition_params.y, 0.01f, 0.45f);
+    float freq = clamp(u.transition_params.z, 0.5f, 64.0f);
+    float n0 = sfx_value_noise(uv * freq);
+    float n1 = sfx_value_noise(uv * freq * 2.03f + float2(17.3f, 9.1f));
+    float n2 = sfx_value_noise(uv * freq * 4.07f + float2(3.7f, 29.5f));
+    float field = clamp((n0 * 0.58f + n1 * 0.29f + n2 * 0.13f) * 0.82f + uv.x * 0.18f, 0.0f, 1.0f);
+    float sweep = t * (1.0f + 2.0f * ew) - ew;
+    float blend = 1.0f - smoothstep(sweep - ew, sweep + ew, field);
+    float env = clamp(4.0f * t * (1.0f - t), 0.0f, 1.0f);
+    float band = 1.0f - clamp(abs(field - sweep) / ew, 0.0f, 1.0f);
+    return float2(blend, clamp(band * band * env, 0.0f, 1.0f));
+}
+
+static inline float3 eval_bayer_dither(float3 color, uint2 pixel_coord, float levels, float strength) {
+    float3 c = clamp(color, 0.0f, 1.0f);
+    uint x = pixel_coord.x & 7u;
+    uint y = pixel_coord.y & 7u;
+    uint xc = x ^ y;
+    uint idx = ((xc & 1u) << 5u) | ((y & 1u) << 4u)
+             | (((xc >> 1u) & 1u) << 3u) | (((y >> 1u) & 1u) << 2u)
+             | (((xc >> 2u) & 1u) << 1u) | ((y >> 2u) & 1u);
+    float threshold = (float(idx) + 0.5f) / 64.0f - 0.5f;
+    float lv = clamp(levels, 2.0f, 255.0f);
+    float spread = 1.0f / (lv - 1.0f);
+    float3 q = clamp(floor((c + threshold * spread) * (lv - 1.0f) + 0.5f) / (lv - 1.0f), 0.0f, 1.0f);
+    return mix(c, q, clamp(strength, 0.0f, 1.0f));
+}
+
+static inline float3 eval_crt_scanline(float3 color, float2 uv, float scanline_strength, float mask_strength, float curvature) {
+    float2 c = uv * 2.0f - 1.0f;
+    float r2 = dot(c, c);
+    float2 w = c * (1.0f + clamp(curvature, 0.0f, 0.5f) * r2 * 0.35f);
+    float2 edge = 1.0f - smoothstep(float2(0.96f), float2(1.06f), abs(w));
+    float bezel = edge.x * edge.y;
+    float scan_wave = 0.5f + 0.5f * sin((w.y * 0.5f + 0.5f) * 360.0f * 6.2831853f);
+    float scan_gain = 1.0f - clamp(scanline_strength, 0.0f, 1.0f) * (1.0f - scan_wave);
+    float phase = (w.x * 0.5f + 0.5f) * 480.0f * 6.2831853f;
+    float ms = clamp(mask_strength, 0.0f, 1.0f);
+    float3 grille = float3(
+        1.0f - ms * (0.5f - 0.5f * cos(phase)),
+        1.0f - ms * (0.5f - 0.5f * cos(phase - 2.0943951f)),
+        1.0f - ms * (0.5f - 0.5f * cos(phase - 4.1887902f))
+    );
+    return clamp(color * bezel * scan_gain * grille, 0.0f, 8.0f);
+}
+
+static inline float3 surface_finish_aces(float3 color, float exposure) {
+    float3 x = max(color, 0.0f) * clamp(exposure, 0.05f, 16.0f);
+    const float a = 2.51f;
+    const float b = 0.03f;
+    const float c = 2.43f;
+    const float d = 0.59f;
+    const float e = 0.14f;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0f, 1.0f);
+}
+"""
+
+priv const SURFACE_FX_GLSL_PRELUDE: str = """
+struct SurfaceFxUniforms {
+    vec4 viewport_time_mat;
+    vec4 cursor_light_pos;
+    vec4 cursor_light_color;
+    vec4 material_surface;
+    vec4 material_optics;
+    vec4 ambient_exposure;
+    vec4 transition_params;
+    vec4 look_params;
+};
+
+float sfx_schlick_power(float x, float hardness) {
+    float cx = clamp(x, 0.0, 1.0);
+    float p = clamp(hardness, 1.0, 128.0);
+    return clamp(cx / max(p - p * cx + cx, 1.0e-6), 0.0, 1.0);
+}
+
+float sfx_hash21(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+
+float sfx_value_noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = p - i;
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = sfx_hash21(i);
+    float b = sfx_hash21(i + vec2(1.0, 0.0));
+    float c = sfx_hash21(i + vec2(0.0, 1.0));
+    float d = sfx_hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float eval_cursor_sheen(SurfaceFxUniforms u, vec2 uv) {
+    vec2 d = uv - u.cursor_light_pos.xy;
+    float r = max(u.cursor_light_pos.z, 0.02);
+    float elev = max(u.cursor_light_color.w, 0.02);
+    float d2 = dot(d, d);
+    float inv_sq = (elev * elev) / (d2 + elev * elev);
+    float radial = exp(-d2 / (r * r));
+    return clamp(inv_sq * (0.35 + 0.65 * radial) * u.cursor_light_pos.w, 0.0, 4.0);
+}
+
+float eval_brushed_aniso(SurfaceFxUniforms u, vec2 uv) {
+    float angle = u.material_surface.x;
+    float aniso = clamp(u.material_surface.y, 0.0, 1.0);
+    vec2 tangent = vec2(cos(angle), sin(angle));
+    vec3 light_vec = normalize(vec3(u.cursor_light_pos.xy - uv, max(u.cursor_light_color.w, 0.02)));
+    vec3 half_vec = normalize(light_vec + vec3(0.0, 0.0, 1.0));
+    float t_dot_h = dot(tangent, half_vec.xy);
+    float sin_th = sqrt(clamp(1.0 - t_dot_h * t_dot_h, 0.0, 1.0));
+    float lobe = sfx_schlick_power(sin_th, 4.0 + 20.0 * aniso);
+    float cross_coord = -uv.x * tangent.y + uv.y * tangent.x;
+    float groove = 0.85 + 0.15 * sin(cross_coord * 420.0);
+    float spot = eval_cursor_sheen(u, uv);
+    return clamp(mix(spot * 0.45, spot * lobe * groove, aniso), 0.0, 4.0);
+}
+
+float eval_frosted_rim(SurfaceFxUniforms u, vec2 uv, float signed_dist, vec2 rim_normal) {
+    float rim_width = 0.008 + clamp(u.material_optics.x, 0.5, 32.0) * 0.0012;
+    float edge_dist = abs(signed_dist);
+    float bevel_band = exp(-(edge_dist * edge_dist) / (rim_width * rim_width));
+    float hairline_band = exp(-(edge_dist * edge_dist) / (0.0035 * 0.0035));
+    vec2 to_light = normalize(u.cursor_light_pos.xy - uv + vec2(1.0e-5, 0.0));
+    float ndl = clamp(0.5 + 0.5 * dot(normalize(rim_normal), to_light), 0.0, 1.0);
+    float spec_rim = sfx_schlick_power(ndl, u.material_surface.z);
+    float spot = eval_cursor_sheen(u, uv);
+    float frosted = bevel_band * (0.20 + 0.80 * spec_rim) * u.material_surface.w * (0.25 + 0.75 * spot);
+    float hairline = hairline_band * u.material_optics.z * (0.18 + 0.82 * spot);
+    return clamp(frosted + hairline * 0.55, 0.0, 4.0);
+}
+
+vec2 eval_ink_dissolve(SurfaceFxUniforms u, vec2 uv) {
+    float t = clamp(u.transition_params.x, 0.0, 1.0);
+    if (t <= 0.0) { return vec2(0.0, 0.0); }
+    if (t >= 1.0) { return vec2(1.0, 0.0); }
+    float ew = clamp(u.transition_params.y, 0.01, 0.45);
+    float freq = clamp(u.transition_params.z, 0.5, 64.0);
+    float n0 = sfx_value_noise(uv * freq);
+    float n1 = sfx_value_noise(uv * freq * 2.03 + vec2(17.3, 9.1));
+    float n2 = sfx_value_noise(uv * freq * 4.07 + vec2(3.7, 29.5));
+    float field = clamp((n0 * 0.58 + n1 * 0.29 + n2 * 0.13) * 0.82 + uv.x * 0.18, 0.0, 1.0);
+    float sweep = t * (1.0 + 2.0 * ew) - ew;
+    float blend = 1.0 - smoothstep(sweep - ew, sweep + ew, field);
+    float env = clamp(4.0 * t * (1.0 - t), 0.0, 1.0);
+    float band = 1.0 - clamp(abs(field - sweep) / ew, 0.0, 1.0);
+    return vec2(blend, clamp(band * band * env, 0.0, 1.0));
+}
+
+vec3 eval_bayer_dither(vec3 color, ivec2 pixel_coord, float levels, float strength) {
+    vec3 c = clamp(color, 0.0, 1.0);
+    int x = pixel_coord.x & 7;
+    int y = pixel_coord.y & 7;
+    int xc = x ^ y;
+    int idx = ((xc & 1) << 5) | ((y & 1) << 4)
+            | (((xc >> 1) & 1) << 3) | (((y >> 1) & 1) << 2)
+            | (((xc >> 2) & 1) << 1) | ((y >> 2) & 1);
+    float threshold = (float(idx) + 0.5) / 64.0 - 0.5;
+    float lv = clamp(levels, 2.0, 255.0);
+    float spread = 1.0 / (lv - 1.0);
+    vec3 q = clamp(floor((c + threshold * spread) * (lv - 1.0) + 0.5) / (lv - 1.0), 0.0, 1.0);
+    return mix(c, q, clamp(strength, 0.0, 1.0));
+}
+
+vec3 eval_crt_scanline(vec3 color, vec2 uv, float scanline_strength, float mask_strength, float curvature) {
+    vec2 c = uv * 2.0 - 1.0;
+    float r2 = dot(c, c);
+    vec2 w = c * (1.0 + clamp(curvature, 0.0, 0.5) * r2 * 0.35);
+    vec2 edge = 1.0 - smoothstep(vec2(0.96), vec2(1.06), abs(w));
+    float bezel = edge.x * edge.y;
+    float scan_wave = 0.5 + 0.5 * sin((w.y * 0.5 + 0.5) * 360.0 * 6.2831853);
+    float scan_gain = 1.0 - clamp(scanline_strength, 0.0, 1.0) * (1.0 - scan_wave);
+    float phase = (w.x * 0.5 + 0.5) * 480.0 * 6.2831853;
+    float ms = clamp(mask_strength, 0.0, 1.0);
+    vec3 grille = vec3(
+        1.0 - ms * (0.5 - 0.5 * cos(phase)),
+        1.0 - ms * (0.5 - 0.5 * cos(phase - 2.0943951)),
+        1.0 - ms * (0.5 - 0.5 * cos(phase - 4.1887902))
+    );
+    return clamp(color * bezel * scan_gain * grille, 0.0, 8.0);
+}
+
+vec3 surface_finish_aces(vec3 color, float exposure) {
+    vec3 x = max(color, 0.0) * clamp(exposure, 0.05, 16.0);
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+"""
+
+/// Returns the composable Apple Metal (MSL) 2D surface FX shader prelude with `SurfaceFxUniforms`
+/// and shared brushed anisotropy, frosted rim, cursor sheen, ink dissolve, Bayer dither, CRT scanline,
+/// and ACES finish helpers.
+@budget(max_heap_allocs: 0)
+pub fn surface_fx_msl_prelude() -> str {
+    SURFACE_FX_MSL_PRELUDE
+}
+
+/// Returns the composable WebGL2 (GLSL ES 3.00) 2D surface FX shader prelude with `SurfaceFxUniforms`
+/// and shared brushed anisotropy, frosted rim, cursor sheen, ink dissolve, Bayer dither, CRT scanline,
+/// and ACES finish helpers.
+@budget(max_heap_allocs: 0)
+pub fn surface_fx_glsl_prelude() -> str {
+    SURFACE_FX_GLSL_PRELUDE
+}

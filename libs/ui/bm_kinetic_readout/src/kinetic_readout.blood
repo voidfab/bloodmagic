@@ -1,0 +1,2320 @@
+// SPDX-License-Identifier: MIT
+namespace bm_kinetic_readout
+
+/// Maximum number of tabular rolling digit/glyph columns in a `DigitReel`.
+pub const MAX_DIGITS: u64 = 12u64
+/// Maximum number of samples in a `MicroSparkline` ring buffer.
+pub const MAX_POINTS: u64 = 48u64
+/// Maximum number of simultaneous kinetic readouts in a `ReadoutBank`.
+pub const MAX_READOUTS: u64 = 8u64
+/// Fixed byte capacity per formatted value, label, or unit slot.
+pub const MAX_FORMAT_BYTES: u64 = 24u64
+/// Maximum draw primitives emitted into a single `ReadoutDrawList`.
+pub const MAX_DRAW_COMMANDS: u64 = 640u64
+/// Fixed tabular byte width emitted by `format_si_into`.
+pub const SI_FIXED_WIDTH: u64 = 6u64
+/// Fixed tabular byte width emitted by `format_sci_into`.
+pub const SCI_FIXED_WIDTH: u64 = 9u64
+/// Fixed tabular byte width emitted by `format_dbfs_into`.
+pub const DBFS_FIXED_WIDTH: u64 = 9u64
+/// Fixed tabular byte width emitted by `format_pct_into`.
+pub const PCT_FIXED_WIDTH: u64 = 7u64
+/// Sentinel text slot denoting a draw command with no attached text anchor.
+pub const INVALID_TEXT_SLOT: u32 = 0xFFFFFFFFu32
+/// Sentinel index denoting absence of a readout slot.
+pub const INVALID_INDEX: u64 = 0xFFFFFFFFFFFFFFFFu64
+/// Default exponential decay rate (1/s) for change-flash glow envelopes.
+pub const DEFAULT_FLASH_DECAY_RATE: f64 = 4.5f64
+/// Default resting luminance of the micro-sparkline glowing head dot.
+pub const SPARK_HEAD_REST_GLOW: f64 = 0.35f64
+/// Minimum vertical span for sparkline auto-ranging to prevent divide-by-zero.
+pub const DEFAULT_SPARK_MIN_SPAN: f64 = 1.0e-6f64
+
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const SPRING_MAX_DT: f64 = 0.1f64
+priv const SPRING_SUBSTEP: f64 = 0.004f64
+priv const DBFS_FLOOR: f64 = -144.0f64
+
+/// Validation and capacity errors returned by `bm_kinetic_readout`.
+@derive(Copy, Eq, Show)
+pub enum ReadoutError {
+    InvalidParam,
+    NonFinite,
+    CapacityExceeded,
+    IndexOutOfBounds,
+    BufferTooSmall,
+    DrawBufferFull,
+}
+
+/// Returns a canonical lowercase label for `err`.
+@budget(max_heap_allocs: 0)
+pub fn ReadoutError.label(err: ReadoutError) -> str {
+    match err {
+        .InvalidParam => "invalid_param",
+        .NonFinite => "non_finite",
+        .CapacityExceeded => "capacity_exceeded",
+        .IndexOutOfBounds => "index_out_of_bounds",
+        .BufferTooSmall => "buffer_too_small",
+        .DrawBufferFull => "draw_buffer_full",
+    }
+}
+
+/// Signed trend direction detected across incoming metric updates.
+@derive(Copy, Eq, Show)
+pub enum TrendDir {
+    Rising,
+    Falling,
+    Steady,
+}
+
+/// Returns a canonical lowercase label for `dir`.
+@budget(max_heap_allocs: 0)
+pub fn TrendDir.label(dir: TrendDir) -> str {
+    match dir {
+        .Rising => "rising",
+        .Falling => "falling",
+        .Steady => "steady",
+    }
+}
+
+/// Returns a single ASCII glyph byte (`^`, `v`, `-`) representing `dir`.
+@budget(max_heap_allocs: 0)
+pub fn TrendDir.glyph_byte(dir: TrendDir) -> u8 {
+    match dir {
+        .Rising => 94u8,
+        .Falling => 118u8,
+        .Steady => 45u8,
+    }
+}
+
+/// Zero-alloc fixed-width numeric formatting mode for a `KineticMetric`.
+@derive(Copy, Eq, Show)
+pub enum FormatMode {
+    Si,
+    Scientific,
+    Dbfs,
+    Percent,
+}
+
+/// Returns the invariant tabular byte width emitted by `mode`.
+@budget(max_heap_allocs: 0)
+pub fn FormatMode.fixed_width(mode: FormatMode) -> u64 {
+    match mode {
+        .Si => SI_FIXED_WIDTH,
+        .Scientific => SCI_FIXED_WIDTH,
+        .Dbfs => DBFS_FIXED_WIDTH,
+        .Percent => PCT_FIXED_WIDTH,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if !std.f64.is_finite(v) {
+        return lo
+    }
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp01(v: f64) -> f64 {
+    clamp_f64(v, 0.0f64, 1.0f64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mod10_i64(n: i64) -> i64 {
+    let r = n % 10i64
+    if r < 0i64 { r + 10i64 } else { r }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn floor_div10_i64(n: i64) -> i64 {
+    if n >= 0i64 {
+        n / 10i64
+    } else {
+        (n - 9i64) / 10i64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wrap_mod10_f64(v: f64) -> f64 {
+    if !std.f64.is_finite(v) {
+        return 0.0f64
+    }
+    let q = std.f64.floor(v / 10.0f64)
+    let w = v - q * 10.0f64
+    if w < 0.0f64 {
+        w + 10.0f64
+    } else if w >= 10.0f64 {
+        w - 10.0f64
+    } else {
+        w
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decay_exp_substep(current: f64, target: f64, rate: f64, dt: f64) -> f64 {
+    if !std.f64.is_finite(dt) || dt <= 0.0f64 || !std.f64.is_finite(rate) || rate <= 0.0f64 {
+        return current
+    }
+    let v = current
+    let rem = clamp_f64(dt, 0.0f64, SPRING_MAX_DT)
+    while rem > 0.0f64 {
+        let h = if rem > SPRING_SUBSTEP { SPRING_SUBSTEP } else { rem }
+        let alpha = clamp01(rate * h)
+        v += (target - v) * alpha
+        rem -= h
+    }
+    if std.f64.abs(v - target) < 1.0e-5f64 {
+        target
+    } else {
+        v
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_fixed_str(mut buf: Vec<u8>, text: str) -> u64 {
+    let n = if text.len() > MAX_FORMAT_BYTES { MAX_FORMAT_BYTES } else { text.len() }
+    for k in 0u64..n {
+        buf[k] = text.byte(k)
+    }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slice_equals_str(buf: Vec<u8>, offset: u64, len: u64, expected: str) -> bool {
+    if len != expected.len() || offset + len > buf.len() {
+        return false
+    }
+    for k in 0u64..len {
+        if buf[offset + k] != expected.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn slice_to_str(buf: Vec<u8>, offset: u64, len: u64) -> str {
+    let safe_len = if offset >= buf.len() {
+        0u64
+    } else if offset + len > buf.len() {
+        buf.len() - offset
+    } else {
+        len
+    }
+    let out = std.bytes.Bytes.with_capacity(safe_len)
+    for k in 0u64..safe_len {
+        out.push_byte(buf[offset + k])
+    }
+    out.into_str_lossy()
+}
+
+// ===========================================================================
+// 1. Geometry, Palette & Unconditionally Stable 1D Spring
+// ===========================================================================
+
+/// Logical-pixel axis-aligned rectangle for readout cards and sparklines.
+@derive(Copy, Eq, Show)
+pub struct ReadoutRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// Returns a zero-sized rectangle at the origin.
+@budget(max_heap_allocs: 0)
+pub fn ReadoutRect.zero() -> ReadoutRect {
+    ReadoutRect { x: 0.0f64, y: 0.0f64, w: 0.0f64, h: 0.0f64 }
+}
+
+/// Constructs a rectangle with non-negative finite dimensions.
+@budget(max_heap_allocs: 0)
+pub fn ReadoutRect.new(x: f64, y: f64, w: f64, h: f64) -> ReadoutRect {
+    ReadoutRect {
+        x: if std.f64.is_finite(x) { x } else { 0.0f64 },
+        y: if std.f64.is_finite(y) { y } else { 0.0f64 },
+        w: if std.f64.is_finite(w) && w > 0.0f64 { w } else { 0.0f64 },
+        h: if std.f64.is_finite(h) && h > 0.0f64 { h } else { 0.0f64 },
+    }
+}
+
+/// Returns the right edge coordinate of `r`.
+@budget(max_heap_allocs: 0)
+pub fn ReadoutRect.right(r: ReadoutRect) -> f64 {
+    r.x + r.w
+}
+
+/// Returns the bottom edge coordinate of `r`.
+@budget(max_heap_allocs: 0)
+pub fn ReadoutRect.bottom(r: ReadoutRect) -> f64 {
+    r.y + r.h
+}
+
+/// Normalized linear RGBA color used by kinetic readout draw commands.
+@derive(Copy, Eq, Show)
+pub struct ReadoutColor {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+/// Constructs a clamped RGBA color in `[0.0, 1.0]`.
+@budget(max_heap_allocs: 0)
+pub fn ReadoutColor.rgba(r: f64, g: f64, b: f64, a: f64) -> ReadoutColor {
+    ReadoutColor { r: clamp01(r), g: clamp01(g), b: clamp01(b), a: clamp01(a) }
+}
+
+/// Linearly interpolates between `a` and `b` at `t` in `[0.0, 1.0]`.
+@budget(max_heap_allocs: 0)
+pub fn ReadoutColor.lerp(a: ReadoutColor, b: ReadoutColor, t: f64) -> ReadoutColor {
+    let u = clamp01(t)
+    let inv = 1.0f64 - u
+    ReadoutColor {
+        r: a.r * inv + b.r * u,
+        g: a.g * inv + b.g * u,
+        b: a.b * inv + b.b * u,
+        a: a.a * inv + b.a * u,
+    }
+}
+
+/// Packs `c` into little-endian RGBA `u32` (`R | (G<<8) | (B<<16) | (A<<24)`).
+@budget(max_heap_allocs: 0)
+pub fn ReadoutColor.packed_rgba(c: ReadoutColor) -> u32 {
+    let rb = std.f64.round(clamp01(c.r) * 255.0f64).to_u32()
+    let gb = std.f64.round(clamp01(c.g) * 255.0f64).to_u32()
+    let bb = std.f64.round(clamp01(c.b) * 255.0f64).to_u32()
+    let ab = std.f64.round(clamp01(c.a) * 255.0f64).to_u32()
+    rb | (gb << 8u32) | (bb << 16u32) | (ab << 24u32)
+}
+
+/// Returns the kinetic accent color for `trend` modulated by `flash_glow`.
+@budget(max_heap_allocs: 0)
+pub fn trend_accent_color(trend: TrendDir, flash_glow: f64) -> ReadoutColor {
+    let g = clamp01(flash_glow)
+    match trend {
+        .Rising => ReadoutColor.rgba(0.24f64 + 0.30f64 * g, 0.88f64 + 0.12f64 * g, 0.68f64 + 0.24f64 * g, 0.85f64 + 0.15f64 * g),
+        .Falling => ReadoutColor.rgba(0.98f64, 0.48f64 + 0.28f64 * g, 0.34f64 + 0.26f64 * g, 0.85f64 + 0.15f64 * g),
+        .Steady => ReadoutColor.rgba(0.68f64 + 0.20f64 * g, 0.78f64 + 0.16f64 * g, 0.90f64 + 0.10f64 * g, 0.72f64 + 0.20f64 * g),
+    }
+}
+
+/// Returns the smoked obsidian readout card backdrop color modulated by `flash_glow`.
+@budget(max_heap_allocs: 0)
+pub fn card_glass_color(flash_glow: f64) -> ReadoutColor {
+    let g = clamp01(flash_glow)
+    ReadoutColor.rgba(0.055f64 + 0.04f64 * g, 0.065f64 + 0.045f64 * g, 0.09f64 + 0.06f64 * g, 0.78f64 + 0.12f64 * g)
+}
+
+/// Returns the 1px Fresnel rim highlight color for a readout card.
+@budget(max_heap_allocs: 0)
+pub fn card_rim_color(trend: TrendDir, flash_glow: f64) -> ReadoutColor {
+    let base = ReadoutColor.rgba(0.48f64, 0.60f64, 0.76f64, 0.28f64)
+    let hot = trend_accent_color(trend, flash_glow)
+    ReadoutColor.lerp(base, hot, clamp01(flash_glow) * 0.85f64)
+}
+
+/// Critically/slightly under-damped 1D spring with unconditionally stable substepping.
+@derive(Copy, Eq, Show)
+pub struct Spring1D {
+    pub value: f64,
+    pub velocity: f64,
+    pub target: f64,
+    pub stiffness: f64,
+    pub damping: f64,
+}
+
+/// Constructs a settled `Spring1D` at `initial` with `stiffness` and `damping`.
+@budget(max_heap_allocs: 0)
+pub fn Spring1D.new(initial: f64, stiffness: f64, damping: f64) -> Spring1D {
+    let v = if std.f64.is_finite(initial) { initial } else { 0.0f64 }
+    let k = if std.f64.is_finite(stiffness) && stiffness > 0.0f64 { stiffness } else { 260.0f64 }
+    let c = if std.f64.is_finite(damping) && damping > 0.0f64 { damping } else { 30.0f64 }
+    Spring1D { value: v, velocity: 0.0f64, target: v, stiffness: k, damping: c }
+}
+
+/// Updates the spring target without discarding momentum.
+@budget(max_heap_allocs: 0)
+pub fn Spring1D.set_target(mut s: Spring1D, target: f64) {
+    if std.f64.is_finite(target) {
+        s.target = target
+    }
+}
+
+/// Snaps the spring value and target immediately with zero residual velocity.
+@budget(max_heap_allocs: 0)
+pub fn Spring1D.snap(mut s: Spring1D, value: f64) {
+    if std.f64.is_finite(value) {
+        s.value = value
+        s.target = value
+        s.velocity = 0.0f64
+    }
+}
+
+/// Advances `s` by `dt` seconds using symplectic substeps (`<= 4ms`).
+@budget(max_heap_allocs: 0)
+pub fn Spring1D.step(mut s: Spring1D, dt: f64) {
+    if !std.f64.is_finite(dt) || dt <= 0.0f64 {
+        return
+    }
+    let rem = clamp_f64(dt, 0.0f64, SPRING_MAX_DT)
+    while rem > 0.0f64 {
+        let h = if rem > SPRING_SUBSTEP { SPRING_SUBSTEP } else { rem }
+        let disp = s.value - s.target
+        let accel = 0.0f64 - s.stiffness * disp - s.damping * s.velocity
+        s.velocity += accel * h
+        s.value += s.velocity * h
+        rem -= h
+    }
+    if std.f64.abs(s.value - s.target) < 1.0e-5f64 && std.f64.abs(s.velocity) < 1.0e-4f64 {
+        s.value = s.target
+        s.velocity = 0.0f64
+    }
+}
+
+/// Returns `true` when `s` is within `eps` of its target with near-zero velocity.
+@budget(max_heap_allocs: 0)
+pub fn Spring1D.is_settled(s: Spring1D, eps: f64) -> bool {
+    let tol = if std.f64.is_finite(eps) && eps > 0.0f64 { eps } else { 1.0e-3f64 }
+    std.f64.abs(s.value - s.target) <= tol && std.f64.abs(s.velocity) <= tol * 10.0f64
+}
+
+// ===========================================================================
+// 2. Zero-Alloc Fixed-Buffer Precision Tabular Formatters
+// ===========================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn si_prefix_byte(pidx: i64) -> u8 {
+    match pidx {
+        0i64 => 110u8, // 'n'
+        1i64 => 117u8, // 'u'
+        2i64 => 109u8, // 'm'
+        3i64 => 32u8,  // ' '
+        4i64 => 107u8, // 'k'
+        5i64 => 77u8,  // 'M'
+        _ => 71u8,     // 'G'
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_6(mut buf: Vec<u8>, off: u64, b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8) -> u64 {
+    buf[off] = b0
+    buf[off + 1u64] = b1
+    buf[off + 2u64] = b2
+    buf[off + 3u64] = b3
+    buf[off + 4u64] = b4
+    buf[off + 5u64] = b5
+    6u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_7(mut buf: Vec<u8>, off: u64, b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8, b6: u8) -> u64 {
+    buf[off] = b0
+    buf[off + 1u64] = b1
+    buf[off + 2u64] = b2
+    buf[off + 3u64] = b3
+    buf[off + 4u64] = b4
+    buf[off + 5u64] = b5
+    buf[off + 6u64] = b6
+    7u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_9(mut buf: Vec<u8>, off: u64, b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8, b6: u8, b7: u8, b8: u8) -> u64 {
+    buf[off] = b0
+    buf[off + 1u64] = b1
+    buf[off + 2u64] = b2
+    buf[off + 3u64] = b3
+    buf[off + 4u64] = b4
+    buf[off + 5u64] = b5
+    buf[off + 6u64] = b6
+    buf[off + 7u64] = b7
+    buf[off + 8u64] = b8
+    9u64
+}
+
+/// Formats `value` using SI prefixes (`n`, `u`, `m`, ` `, `k`, `M`, `G`) into `buf[offset..]`
+/// with invariant fixed tabular width (`SI_FIXED_WIDTH = 6` bytes) and zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn format_si_into(value: f64, mut buf: Vec<u8>, offset: u64) -> Result<u64, ReadoutError> {
+    if offset + SI_FIXED_WIDTH > buf.len() {
+        return .Err(.BufferTooSmall)
+    }
+    if value != value {
+        return .Ok(write_6(mut buf, offset, 32u8, 32u8, 78u8, 97u8, 78u8, 32u8))
+    }
+    if !std.f64.is_finite(value) {
+        let sb = if value < 0.0f64 { 45u8 } else { 43u8 }
+        return .Ok(write_6(mut buf, offset, 32u8, sb, 73u8, 110u8, 102u8, 32u8))
+    }
+    let neg = value < 0.0f64
+    let av = std.f64.abs(value)
+    if av < 5.0e-12f64 {
+        return .Ok(write_6(mut buf, offset, 32u8, 48u8, 46u8, 48u8, 48u8, 32u8))
+    }
+    let pidx = 3i64
+    let scaled = av
+    while scaled >= 1000.0f64 && pidx < 6i64 {
+        scaled = scaled / 1000.0f64
+        pidx += 1i64
+    }
+    while scaled < 1.0f64 && pidx > 0i64 {
+        scaled = scaled * 1000.0f64
+        pidx -= 1i64
+    }
+    if scaled >= 999.5f64 {
+        if pidx < 6i64 {
+            scaled = scaled / 1000.0f64
+            pidx += 1i64
+        } else {
+            let sb = if neg { 45u8 } else { 43u8 }
+            return .Ok(write_6(mut buf, offset, sb, 57u8, 57u8, 57u8, 43u8, 71u8))
+        }
+    }
+    let pfx = si_prefix_byte(pidx)
+    if scaled < 9.995f64 {
+        let r = std.f64.round(scaled * 100.0f64).to_u64()
+        if r >= 1000u64 {
+            let sb = if neg { 45u8 } else { 32u8 }
+            return .Ok(write_6(mut buf, offset, sb, 49u8, 48u8, 46u8, 48u8, pfx))
+        }
+        let d0 = (48u64 + r / 100u64).to_u8()
+        let f1 = (48u64 + (r / 10u64) % 10u64).to_u8()
+        let f0 = (48u64 + r % 10u64).to_u8()
+        let sb = if neg && r > 0u64 { 45u8 } else { 32u8 }
+        return .Ok(write_6(mut buf, offset, sb, d0, 46u8, f1, f0, pfx))
+    }
+    if scaled < 99.95f64 {
+        let r = std.f64.round(scaled * 10.0f64).to_u64()
+        if r >= 1000u64 {
+            let sb = if neg { 45u8 } else { 32u8 }
+            return .Ok(write_6(mut buf, offset, 32u8, sb, 49u8, 48u8, 48u8, pfx))
+        }
+        let d1 = (48u64 + r / 100u64).to_u8()
+        let d0 = (48u64 + (r / 10u64) % 10u64).to_u8()
+        let f0 = (48u64 + r % 10u64).to_u8()
+        let sb = if neg { 45u8 } else { 32u8 }
+        return .Ok(write_6(mut buf, offset, sb, d1, d0, 46u8, f0, pfx))
+    }
+    let r = std.f64.round(scaled).to_u64()
+    let clamped = if r > 999u64 { 999u64 } else { r }
+    let d2 = (48u64 + clamped / 100u64).to_u8()
+    let d1 = (48u64 + (clamped / 10u64) % 10u64).to_u8()
+    let d0 = (48u64 + clamped % 10u64).to_u8()
+    let sb = if neg { 45u8 } else { 32u8 }
+    .Ok(write_6(mut buf, offset, 32u8, sb, d2, d1, d0, pfx))
+}
+
+/// Formats `value` in normalized scientific notation (`[s]X.XXe[s]XX`) into `buf[offset..]`
+/// with invariant fixed tabular width (`SCI_FIXED_WIDTH = 9` bytes) and zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn format_sci_into(value: f64, mut buf: Vec<u8>, offset: u64) -> Result<u64, ReadoutError> {
+    if offset + SCI_FIXED_WIDTH > buf.len() {
+        return .Err(.BufferTooSmall)
+    }
+    if value != value {
+        return .Ok(write_9(mut buf, offset, 32u8, 32u8, 32u8, 78u8, 97u8, 78u8, 32u8, 32u8, 32u8))
+    }
+    if !std.f64.is_finite(value) {
+        let sb = if value < 0.0f64 { 45u8 } else { 43u8 }
+        return .Ok(write_9(mut buf, offset, 32u8, 32u8, sb, 73u8, 110u8, 102u8, 32u8, 32u8, 32u8))
+    }
+    let neg = value < 0.0f64
+    let av = std.f64.abs(value)
+    if av == 0.0f64 || av < 1.0e-99f64 {
+        return .Ok(write_9(mut buf, offset, 32u8, 48u8, 46u8, 48u8, 48u8, 101u8, 43u8, 48u8, 48u8))
+    }
+    let scaled = av
+    let exp = 0i64
+    while scaled >= 10.0f64 && exp < 99i64 {
+        scaled = scaled / 10.0f64
+        exp += 1i64
+    }
+    while scaled < 1.0f64 && exp > -99i64 {
+        scaled = scaled * 10.0f64
+        exp -= 1i64
+    }
+    if scaled >= 9.995f64 {
+        if exp < 99i64 {
+            scaled = scaled / 10.0f64
+            exp += 1i64
+        } else {
+            scaled = 9.99f64
+        }
+    }
+    let r = std.f64.round(scaled * 100.0f64).to_u64()
+    if r >= 1000u64 {
+        if exp < 99i64 {
+            r = 100u64
+            exp += 1i64
+        } else {
+            r = 999u64
+        }
+    }
+    let sb = if neg { 45u8 } else { 32u8 }
+    let d0 = (48u64 + r / 100u64).to_u8()
+    let f1 = (48u64 + (r / 10u64) % 10u64).to_u8()
+    let f0 = (48u64 + r % 10u64).to_u8()
+    let esign = if exp < 0i64 { 45u8 } else { 43u8 }
+    let aexp = if exp < 0i64 { (0i64 - exp).to_u64() } else { exp.to_u64() }
+    let e1 = (48u64 + (aexp / 10u64) % 10u64).to_u8()
+    let e0 = (48u64 + aexp % 10u64).to_u8()
+    .Ok(write_9(mut buf, offset, sb, d0, 46u8, f1, f0, 101u8, esign, e1, e0))
+}
+
+/// Formats decibel/LUFS level `db` into `buf[offset..]` with invariant fixed tabular width
+/// (`DBFS_FIXED_WIDTH = 9` bytes, e.g. `" -14.0 dB"`, `"  -inf dB"`) and zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn format_dbfs_into(db: f64, mut buf: Vec<u8>, offset: u64) -> Result<u64, ReadoutError> {
+    if offset + DBFS_FIXED_WIDTH > buf.len() {
+        return .Err(.BufferTooSmall)
+    }
+    if db != db {
+        return .Ok(write_9(mut buf, offset, 32u8, 32u8, 32u8, 78u8, 97u8, 78u8, 32u8, 100u8, 66u8))
+    }
+    if !std.f64.is_finite(db) {
+        let sb = if db < 0.0f64 { 45u8 } else { 43u8 }
+        return .Ok(write_9(mut buf, offset, 32u8, 32u8, sb, 105u8, 110u8, 102u8, 32u8, 100u8, 66u8))
+    }
+    if db <= DBFS_FLOOR {
+        return .Ok(write_9(mut buf, offset, 32u8, 32u8, 45u8, 105u8, 110u8, 102u8, 32u8, 100u8, 66u8))
+    }
+    let clamped = if db > 999.9f64 { 999.9f64 } else { db }
+    let tenths = std.f64.round(std.f64.abs(clamped) * 10.0f64).to_u64()
+    if tenths == 0u64 {
+        return .Ok(write_9(mut buf, offset, 32u8, 32u8, 43u8, 48u8, 46u8, 48u8, 32u8, 100u8, 66u8))
+    }
+    let sb = if clamped < 0.0f64 { 45u8 } else { 43u8 }
+    let whole = tenths / 10u64
+    let frac = (48u64 + tenths % 10u64).to_u8()
+    if whole < 10u64 {
+        let d0 = (48u64 + whole).to_u8()
+        return .Ok(write_9(mut buf, offset, 32u8, 32u8, sb, d0, 46u8, frac, 32u8, 100u8, 66u8))
+    }
+    if whole < 100u64 {
+        let d1 = (48u64 + whole / 10u64).to_u8()
+        let d0 = (48u64 + whole % 10u64).to_u8()
+        return .Ok(write_9(mut buf, offset, 32u8, sb, d1, d0, 46u8, frac, 32u8, 100u8, 66u8))
+    }
+    let w = if whole > 999u64 { 999u64 } else { whole }
+    let d2 = (48u64 + w / 100u64).to_u8()
+    let d1 = (48u64 + (w / 10u64) % 10u64).to_u8()
+    let d0 = (48u64 + w % 10u64).to_u8()
+    .Ok(write_9(mut buf, offset, sb, d2, d1, d0, 46u8, frac, 32u8, 100u8, 66u8))
+}
+
+/// Formats percentage value `pct` (e.g. `42.5` -> `"  42.5%"`) into `buf[offset..]`
+/// with invariant fixed tabular width (`PCT_FIXED_WIDTH = 7` bytes) and zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn format_pct_into(pct: f64, mut buf: Vec<u8>, offset: u64) -> Result<u64, ReadoutError> {
+    if offset + PCT_FIXED_WIDTH > buf.len() {
+        return .Err(.BufferTooSmall)
+    }
+    if pct != pct {
+        return .Ok(write_7(mut buf, offset, 32u8, 32u8, 32u8, 78u8, 97u8, 78u8, 37u8))
+    }
+    if !std.f64.is_finite(pct) {
+        let sb = if pct < 0.0f64 { 45u8 } else { 43u8 }
+        return .Ok(write_7(mut buf, offset, 32u8, 32u8, sb, 73u8, 110u8, 102u8, 37u8))
+    }
+    if pct >= 999.95f64 {
+        return .Ok(write_7(mut buf, offset, 62u8, 57u8, 57u8, 57u8, 46u8, 57u8, 37u8))
+    }
+    if pct <= -999.95f64 {
+        return .Ok(write_7(mut buf, offset, 45u8, 57u8, 57u8, 57u8, 46u8, 57u8, 37u8))
+    }
+    let tenths = std.f64.round(std.f64.abs(pct) * 10.0f64).to_u64()
+    if tenths == 0u64 {
+        return .Ok(write_7(mut buf, offset, 32u8, 32u8, 32u8, 48u8, 46u8, 48u8, 37u8))
+    }
+    let sb = if pct < 0.0f64 { 45u8 } else { 32u8 }
+    let whole = tenths / 10u64
+    let frac = (48u64 + tenths % 10u64).to_u8()
+    if whole < 10u64 {
+        let d0 = (48u64 + whole).to_u8()
+        return .Ok(write_7(mut buf, offset, 32u8, 32u8, sb, d0, 46u8, frac, 37u8))
+    }
+    if whole < 100u64 {
+        let d1 = (48u64 + whole / 10u64).to_u8()
+        let d0 = (48u64 + whole % 10u64).to_u8()
+        return .Ok(write_7(mut buf, offset, 32u8, sb, d1, d0, 46u8, frac, 37u8))
+    }
+    let w = if whole > 999u64 { 999u64 } else { whole }
+    let d2 = (48u64 + w / 100u64).to_u8()
+    let d1 = (48u64 + (w / 10u64) % 10u64).to_u8()
+    let d0 = (48u64 + w % 10u64).to_u8()
+    .Ok(write_7(mut buf, offset, sb, d2, d1, d0, 46u8, frac, 37u8))
+}
+
+/// Dispatches `mode` to the corresponding zero-alloc fixed-width formatter into `buf[offset..]`.
+@budget(max_heap_allocs: 0)
+pub fn format_mode_into(mode: FormatMode, value: f64, mut buf: Vec<u8>, offset: u64) -> Result<u64, ReadoutError> {
+    match mode {
+        .Si => format_si_into(value, mut buf, offset),
+        .Scientific => format_sci_into(value, mut buf, offset),
+        .Dbfs => format_dbfs_into(value, mut buf, offset),
+        .Percent => format_pct_into(value, mut buf, offset),
+    }
+}
+
+// ===========================================================================
+// 3. Rolling Odometer / Split-Flap Digit Bank (`DigitReel`, `MAX_DIGITS = 12`)
+// ===========================================================================
+
+/// Per-column rolling drum / split-flap cell state returned by `DigitReel.cell`.
+@derive(Copy, Eq, Show)
+pub struct DigitCell {
+    pub curr_char: u8,
+    pub next_char: u8,
+    pub blend_01: f64,
+    pub scroll_pos: f64,
+    pub is_digit: bool,
+    pub is_rolling: bool,
+}
+
+/// Fixed-capacity rolling odometer / split-flap digit bank holding up to `MAX_DIGITS`
+/// tabular columns with per-digit spring scroll (`0.0..10.0`) and carry propagation.
+pub struct DigitReel {
+    pub width: u64,
+    pub reduced_motion: bool,
+    pub carry_coupling: f64,
+    pub scroll_springs: Vec<Spring1D>,
+    pub flap_springs: Vec<Spring1D>,
+    pub prev_chars: Vec<u8>,
+    pub target_chars: Vec<u8>,
+    pub is_digit_col: Vec<bool>,
+    pub use_flap: Vec<bool>,
+    pub prev_decade: Vec<i64>,
+}
+
+/// Allocates a fixed-capacity `DigitReel` with `width` active columns (`1..=MAX_DIGITS`).
+pub fn DigitReel.new(width: u64) -> DigitReel {
+    let w = if width == 0u64 { 1u64 } else if width > MAX_DIGITS { MAX_DIGITS } else { width }
+    let scrolls = Vec.with_capacity(MAX_DIGITS)
+    let flaps = Vec.with_capacity(MAX_DIGITS)
+    for i in 0u64..MAX_DIGITS {
+        // Subtle right-to-left mechanical stiffness gradient gives authentic instrument feel.
+        let stiff = 240.0f64 + i.to_f64() * 14.0f64
+        let damp = 28.0f64 + i.to_f64() * 0.9f64
+        scrolls.push(Spring1D.new(0.0f64, stiff, damp))
+        flaps.push(Spring1D.new(1.0f64, 340.0f64, 34.0f64))
+    }
+    DigitReel {
+        width: w,
+        reduced_motion: false,
+        carry_coupling: 0.38f64,
+        scroll_springs: scrolls,
+        flap_springs: flaps,
+        prev_chars: Vec.filled(MAX_DIGITS, 32u8),
+        target_chars: Vec.filled(MAX_DIGITS, 32u8),
+        is_digit_col: Vec.filled(MAX_DIGITS, false),
+        use_flap: Vec.filled(MAX_DIGITS, false),
+        prev_decade: Vec.filled(MAX_DIGITS, 0i64),
+    }
+}
+
+/// Enables or disables reduced-motion instant jumping on `reel`.
+@budget(max_heap_allocs: 0)
+pub fn DigitReel.set_reduced_motion(mut reel: DigitReel, enabled: bool) {
+    reel.reduced_motion = enabled
+    if enabled {
+        for i in 0u64..reel.width {
+            let sp = reel.scroll_springs[i]
+            Spring1D.snap(mut sp, sp.target)
+            reel.scroll_springs[i] = sp
+            let fp = reel.flap_springs[i]
+            Spring1D.snap(mut fp, 1.0f64)
+            reel.flap_springs[i] = fp
+            reel.prev_chars[i] = reel.target_chars[i]
+            reel.use_flap[i] = false
+            reel.prev_decade[i] = std.f64.floor(sp.value / 10.0f64).to_i64()
+        }
+    }
+}
+
+/// Immediately snaps `reel` to `buf[offset..offset+len]` with zero rolling velocity.
+@budget(max_heap_allocs: 0)
+pub fn DigitReel.snap_bytes(mut reel: DigitReel, buf: Vec<u8>, offset: u64, len: u64) -> Result<u64, ReadoutError> {
+    if len == 0u64 || len > MAX_DIGITS {
+        return .Err(.InvalidParam)
+    }
+    if offset + len > buf.len() {
+        return .Err(.BufferTooSmall)
+    }
+    reel.width = len
+    for i in 0u64..len {
+        let b = buf[offset + i]
+        reel.prev_chars[i] = b
+        reel.target_chars[i] = b
+        reel.use_flap[i] = false
+        let fp = reel.flap_springs[i]
+        Spring1D.snap(mut fp, 1.0f64)
+        reel.flap_springs[i] = fp
+        if is_ascii_digit(b) {
+            let d = (b - 48u8).to_f64()
+            let sp = reel.scroll_springs[i]
+            Spring1D.snap(mut sp, d)
+            reel.scroll_springs[i] = sp
+            reel.is_digit_col[i] = true
+            reel.prev_decade[i] = 0i64
+        } else {
+            let sp = reel.scroll_springs[i]
+            Spring1D.snap(mut sp, 0.0f64)
+            reel.scroll_springs[i] = sp
+            reel.is_digit_col[i] = false
+            reel.prev_decade[i] = 0i64
+        }
+    }
+    .Ok(len)
+}
+
+/// Immediately snaps `reel` to ASCII string `text` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn DigitReel.snap_str(mut reel: DigitReel, text: str) -> Result<u64, ReadoutError> {
+    let len = text.len()
+    if len == 0u64 || len > MAX_DIGITS {
+        return .Err(.InvalidParam)
+    }
+    reel.width = len
+    for i in 0u64..len {
+        let b = text.byte(i)
+        reel.prev_chars[i] = b
+        reel.target_chars[i] = b
+        reel.use_flap[i] = false
+        let fp = reel.flap_springs[i]
+        Spring1D.snap(mut fp, 1.0f64)
+        reel.flap_springs[i] = fp
+        if is_ascii_digit(b) {
+            let sp = reel.scroll_springs[i]
+            Spring1D.snap(mut sp, (b - 48u8).to_f64())
+            reel.scroll_springs[i] = sp
+            reel.is_digit_col[i] = true
+            reel.prev_decade[i] = 0i64
+        } else {
+            let sp = reel.scroll_springs[i]
+            Spring1D.snap(mut sp, 0.0f64)
+            reel.scroll_springs[i] = sp
+            reel.is_digit_col[i] = false
+            reel.prev_decade[i] = 0i64
+        }
+    }
+    .Ok(len)
+}
+
+/// Retargets `reel` to tabular bytes `buf[offset..offset+len]` using `dir_hint` for
+/// odometer roll direction and spring-damped carry propagation across columns.
+@budget(max_heap_allocs: 0)
+pub fn DigitReel.set_target_bytes(
+    mut reel: DigitReel,
+    buf: Vec<u8>,
+    offset: u64,
+    len: u64,
+    dir_hint: TrendDir,
+) -> Result<u64, ReadoutError> {
+    if len == 0u64 || len > MAX_DIGITS {
+        return .Err(.InvalidParam)
+    }
+    if offset + len > buf.len() {
+        return .Err(.BufferTooSmall)
+    }
+    if reel.reduced_motion {
+        return DigitReel.snap_bytes(mut reel, buf, offset, len)
+    }
+    reel.width = len
+    let carry_impulse = 0.0f64
+    let step_idx = len
+    while step_idx > 0u64 {
+        step_idx -= 1u64
+        let col = step_idx
+        let b = buf[offset + col]
+        if is_ascii_digit(b) {
+            let digit = (b - 48u8).to_i64()
+            if reel.is_digit_col[col] {
+                let sp = reel.scroll_springs[col]
+                let cur_t = std.f64.round(sp.target).to_i64()
+                let cur_mod = mod10_i64(cur_t)
+                let delta = if digit == cur_mod {
+                    0i64
+                } else {
+                    match dir_hint {
+                        .Rising => {
+                            let fwd = (digit - cur_mod + 10i64) % 10i64
+                            if fwd <= 6i64 { fwd } else { fwd - 10i64 }
+                        },
+                        .Falling => {
+                            let bwd = (cur_mod - digit + 10i64) % 10i64
+                            if bwd <= 6i64 { 0i64 - bwd } else { 10i64 - bwd }
+                        },
+                        .Steady => {
+                            let fwd = (digit - cur_mod + 10i64) % 10i64
+                            if fwd <= 5i64 { fwd } else { fwd - 10i64 }
+                        },
+                    }
+                }
+                let next_t = cur_t + delta
+                Spring1D.set_target(mut sp, next_t.to_f64())
+                if carry_impulse != 0.0f64 && delta != 0i64 {
+                    sp.velocity = clamp_f64(sp.velocity + carry_impulse * reel.carry_coupling, -18.0f64, 18.0f64)
+                }
+                reel.scroll_springs[col] = sp
+                let old_dec = floor_div10_i64(cur_t)
+                let new_dec = floor_div10_i64(next_t)
+                if new_dec > old_dec {
+                    carry_impulse = 6.0f64
+                } else if new_dec < old_dec {
+                    carry_impulse = -6.0f64
+                } else {
+                    carry_impulse = 0.0f64
+                }
+                reel.target_chars[col] = b
+                reel.use_flap[col] = false
+            } else {
+                let sp = reel.scroll_springs[col]
+                Spring1D.snap(mut sp, digit.to_f64())
+                reel.scroll_springs[col] = sp
+                reel.prev_decade[col] = 0i64
+                let old_b = reel.target_chars[col]
+                reel.prev_chars[col] = old_b
+                reel.target_chars[col] = b
+                reel.is_digit_col[col] = true
+                if old_b != b {
+                    let fp = reel.flap_springs[col]
+                    Spring1D.snap(mut fp, 0.0f64)
+                    Spring1D.set_target(mut fp, 1.0f64)
+                    reel.flap_springs[col] = fp
+                    reel.use_flap[col] = true
+                } else {
+                    reel.use_flap[col] = false
+                }
+                carry_impulse = 0.0f64
+            }
+        } else {
+            // Preserve carry impulse across decimal point so 0.99 -> 1.00 carries smoothly.
+            if b != 46u8 {
+                carry_impulse = 0.0f64
+            }
+            let old_b = reel.target_chars[col]
+            reel.is_digit_col[col] = false
+            if old_b != b {
+                reel.prev_chars[col] = old_b
+                reel.target_chars[col] = b
+                let fp = reel.flap_springs[col]
+                Spring1D.snap(mut fp, 0.0f64)
+                Spring1D.set_target(mut fp, 1.0f64)
+                reel.flap_springs[col] = fp
+                reel.use_flap[col] = true
+            } else {
+                reel.prev_chars[col] = b
+                reel.target_chars[col] = b
+                reel.use_flap[col] = false
+            }
+        }
+    }
+    .Ok(len)
+}
+
+/// Retargets `reel` as a zero-padded `places`-digit mechanical odometer counter
+/// (`0..10^places - 1`) with continuous carry propagation across all place values.
+@budget(max_heap_allocs: 0)
+pub fn DigitReel.set_counter_target(mut reel: DigitReel, count: i64, places: u64) -> Result<u64, ReadoutError> {
+    if places == 0u64 || places > MAX_DIGITS || count < 0i64 {
+        return .Err(.InvalidParam)
+    }
+    reel.width = places
+    let div = 1i64
+    let carry_impulse = 0.0f64
+    let step_idx = places
+    while step_idx > 0u64 {
+        step_idx -= 1u64
+        let col = step_idx
+        let place_val = count / div
+        let digit = mod10_i64(place_val)
+        let b = (48i64 + digit).to_u8()
+        if reel.reduced_motion || !reel.is_digit_col[col] {
+            let sp = reel.scroll_springs[col]
+            Spring1D.snap(mut sp, digit.to_f64())
+            reel.scroll_springs[col] = sp
+            reel.prev_decade[col] = 0i64
+            reel.prev_chars[col] = b
+            reel.target_chars[col] = b
+            reel.is_digit_col[col] = true
+            reel.use_flap[col] = false
+            let fp = reel.flap_springs[col]
+            Spring1D.snap(mut fp, 1.0f64)
+            reel.flap_springs[col] = fp
+        } else {
+            let sp = reel.scroll_springs[col]
+            let cur_t = std.f64.round(sp.target).to_i64()
+            let cur_mod = mod10_i64(cur_t)
+            let raw_diff = place_val - (cur_t - cur_mod + cur_mod)
+            // Compute continuous travel capped to <= 12 drum steps so large jumps stay snappy.
+            let desired_delta = if std.f64.abs((place_val - cur_t).to_f64()) <= 12.0f64 {
+                place_val - cur_t
+            } else if raw_diff > 0i64 {
+                let rem = (digit - cur_mod + 10i64) % 10i64
+                if rem == 0i64 { 10i64 } else { rem }
+            } else if raw_diff < 0i64 {
+                let rem = (cur_mod - digit + 10i64) % 10i64
+                if rem == 0i64 { -10i64 } else { 0i64 - rem }
+            } else {
+                0i64
+            }
+            let next_t = cur_t + desired_delta
+            Spring1D.set_target(mut sp, next_t.to_f64())
+            if carry_impulse != 0.0f64 && desired_delta != 0i64 {
+                sp.velocity = clamp_f64(sp.velocity + carry_impulse * reel.carry_coupling, -18.0f64, 18.0f64)
+            }
+            reel.scroll_springs[col] = sp
+            let old_dec = floor_div10_i64(cur_t)
+            let new_dec = floor_div10_i64(next_t)
+            if new_dec > old_dec {
+                carry_impulse = 6.5f64
+            } else if new_dec < old_dec {
+                carry_impulse = -6.5f64
+            } else {
+                carry_impulse = 0.0f64
+            }
+            reel.target_chars[col] = b
+            reel.use_flap[col] = false
+        }
+        if step_idx > 0u64 && div <= 1_000_000_000_000i64 {
+            div *= 10i64
+        }
+    }
+    .Ok(places)
+}
+
+/// Advances all rolling digit and split-flap springs in `reel` by `dt` seconds,
+/// propagating mechanical carry coupling when lower drums cross decade boundaries.
+@budget(max_heap_allocs: 0)
+pub fn DigitReel.step(mut reel: DigitReel, dt: f64) {
+    if reel.reduced_motion {
+        DigitReel.set_reduced_motion(mut reel, true)
+        return
+    }
+    let pending_carry = 0.0f64
+    let step_idx = reel.width
+    while step_idx > 0u64 {
+        step_idx -= 1u64
+        let col = step_idx
+        if reel.is_digit_col[col] {
+            let sp = reel.scroll_springs[col]
+            if pending_carry != 0.0f64 && !Spring1D.is_settled(sp, 1.0e-3f64) {
+                sp.velocity = clamp_f64(sp.velocity + pending_carry * reel.carry_coupling, -18.0f64, 18.0f64)
+            }
+            Spring1D.step(mut sp, dt)
+            let new_dec = std.f64.floor(sp.value / 10.0f64).to_i64()
+            let old_dec = reel.prev_decade[col]
+            if new_dec > old_dec {
+                pending_carry = 4.0f64
+            } else if new_dec < old_dec {
+                pending_carry = -4.0f64
+            } else {
+                pending_carry = 0.0f64
+            }
+            reel.prev_decade[col] = new_dec
+            reel.scroll_springs[col] = sp
+        } else if reel.target_chars[col] != 46u8 {
+            pending_carry = 0.0f64
+        }
+        if reel.use_flap[col] {
+            let fp = reel.flap_springs[col]
+            Spring1D.step(mut fp, dt)
+            if Spring1D.is_settled(fp, 1.0e-3f64) {
+                Spring1D.snap(mut fp, 1.0f64)
+                reel.prev_chars[col] = reel.target_chars[col]
+                reel.use_flap[col] = false
+            }
+            reel.flap_springs[col] = fp
+        }
+    }
+}
+
+/// Returns the exact `(curr_char, next_char, blend_01)` drum/flap cell for `col`.
+@budget(max_heap_allocs: 0)
+pub fn DigitReel.cell(reel: DigitReel, col: u64) -> DigitCell {
+    if col >= reel.width {
+        return DigitCell {
+            curr_char: 32u8,
+            next_char: 32u8,
+            blend_01: 0.0f64,
+            scroll_pos: 0.0f64,
+            is_digit: false,
+            is_rolling: false,
+        }
+    }
+    if reel.use_flap[col] {
+        let blend = clamp01(reel.flap_springs[col].value)
+        let rolling = blend < 0.999f64
+        return DigitCell {
+            curr_char: if rolling { reel.prev_chars[col] } else { reel.target_chars[col] },
+            next_char: reel.target_chars[col],
+            blend_01: if rolling { blend } else { 0.0f64 },
+            scroll_pos: 0.0f64,
+            is_digit: reel.is_digit_col[col],
+            is_rolling: rolling,
+        }
+    }
+    if !reel.is_digit_col[col] {
+        let ch = reel.target_chars[col]
+        return DigitCell {
+            curr_char: ch,
+            next_char: ch,
+            blend_01: 0.0f64,
+            scroll_pos: 0.0f64,
+            is_digit: false,
+            is_rolling: false,
+        }
+    }
+    let sp = reel.scroll_springs[col]
+    let settled = Spring1D.is_settled(sp, 1.0e-3f64)
+    let pos = wrap_mod10_f64(sp.value)
+    if settled {
+        let d = (reel.target_chars[col] - 48u8).to_u64() % 10u64
+        let d_next = (d + 1u64) % 10u64
+        return DigitCell {
+            curr_char: (48u64 + d).to_u8(),
+            next_char: (48u64 + d_next).to_u8(),
+            blend_01: 0.0f64,
+            scroll_pos: d.to_f64(),
+            is_digit: true,
+            is_rolling: false,
+        }
+    }
+    let fl = std.f64.floor(pos)
+    let d0 = fl.to_u64() % 10u64
+    let d1 = (d0 + 1u64) % 10u64
+    let frac = clamp_f64(pos - fl, 0.0f64, 0.999999f64)
+    DigitCell {
+        curr_char: (48u64 + d0).to_u8(),
+        next_char: (48u64 + d1).to_u8(),
+        blend_01: frac,
+        scroll_pos: pos,
+        is_digit: true,
+        is_rolling: true,
+    }
+}
+
+/// Returns `true` when every column in `reel` has settled to its target glyph.
+@budget(max_heap_allocs: 0)
+pub fn DigitReel.is_settled(reel: DigitReel) -> bool {
+    for i in 0u64..reel.width {
+        if reel.use_flap[i] {
+            return false
+        }
+        if reel.is_digit_col[i] && !Spring1D.is_settled(reel.scroll_springs[i], 1.0e-3f64) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` if `reel`'s current visible `curr_char` sequence matches `expected`.
+@budget(max_heap_allocs: 0)
+pub fn DigitReel.displayed_equals_str(reel: DigitReel, expected: str) -> bool {
+    if reel.width != expected.len() {
+        return false
+    }
+    for i in 0u64..reel.width {
+        if DigitReel.cell(reel, i).curr_char != expected.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+// ===========================================================================
+// 4. Inline Micro-Sparkline Ring (`MicroSparkline`, `MAX_POINTS = 48`)
+// ===========================================================================
+
+/// Normalized `[0, 1]` polyline vertex returned by `MicroSparkline.normalized_point`.
+@derive(Copy, Eq, Show)
+pub struct SparkPoint {
+    pub x01: f64,
+    pub y01: f64,
+    pub raw: f64,
+    pub is_head: bool,
+}
+
+/// O(1) fixed-capacity ring buffer with smooth spring-damped auto-ranging min/max
+/// vertical bounds and a glowing current-value head dot.
+pub struct MicroSparkline {
+    pub samples: Vec<f64>,
+    pub head: u64,
+    pub count: u64,
+    pub min_spring: Spring1D,
+    pub max_spring: Spring1D,
+    pub min_span: f64,
+    pub head_glow: f64,
+    pub glow_decay_rate: f64,
+    pub reduced_motion: bool,
+}
+
+/// Allocates a fixed-capacity `MicroSparkline` holding up to `MAX_POINTS` samples.
+pub fn MicroSparkline.new() -> MicroSparkline {
+    MicroSparkline {
+        samples: Vec.filled(MAX_POINTS, 0.0f64),
+        head: 0u64,
+        count: 0u64,
+        min_spring: Spring1D.new(0.0f64, 120.0f64, 22.0f64),
+        max_spring: Spring1D.new(1.0f64, 120.0f64, 22.0f64),
+        min_span: DEFAULT_SPARK_MIN_SPAN,
+        head_glow: SPARK_HEAD_REST_GLOW,
+        glow_decay_rate: 4.0f64,
+        reduced_motion: false,
+    }
+}
+
+/// Clears all samples in `sp` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn MicroSparkline.clear(mut sp: MicroSparkline) {
+    sp.head = 0u64
+    sp.count = 0u64
+    sp.head_glow = SPARK_HEAD_REST_GLOW
+    Spring1D.snap(mut sp.min_spring, 0.0f64)
+    Spring1D.snap(mut sp.max_spring, 1.0f64)
+    for i in 0u64..MAX_POINTS {
+        sp.samples[i] = 0.0f64
+    }
+}
+
+/// Enables or disables reduced-motion instant range snapping on `sp`.
+@budget(max_heap_allocs: 0)
+pub fn MicroSparkline.set_reduced_motion(mut sp: MicroSparkline, enabled: bool) {
+    sp.reduced_motion = enabled
+    if enabled {
+        Spring1D.snap(mut sp.min_spring, sp.min_spring.target)
+        Spring1D.snap(mut sp.max_spring, sp.max_spring.target)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sparkline_recompute_targets(mut sp: MicroSparkline, snap_bounds: bool) {
+    if sp.count == 0u64 {
+        return
+    }
+    let oldest = if sp.count < MAX_POINTS { 0u64 } else { sp.head }
+    let lo = sp.samples[oldest]
+    let hi = lo
+    for k in 1u64..sp.count {
+        let idx = (oldest + k) % MAX_POINTS
+        let v = sp.samples[idx]
+        if v < lo {
+            lo = v
+        }
+        if v > hi {
+            hi = v
+        }
+    }
+    if snap_bounds || sp.reduced_motion {
+        Spring1D.snap(mut sp.min_spring, lo)
+        Spring1D.snap(mut sp.max_spring, hi)
+    } else {
+        Spring1D.set_target(mut sp.min_spring, lo)
+        Spring1D.set_target(mut sp.max_spring, hi)
+    }
+}
+
+/// Pushes a finite sample into the ring buffer in O(1) bounded time with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn MicroSparkline.push(mut sp: MicroSparkline, value: f64) -> Result<u64, ReadoutError> {
+    if !std.f64.is_finite(value) {
+        return .Err(.NonFinite)
+    }
+    let was_empty = sp.count == 0u64
+    sp.samples[sp.head] = value
+    sp.head = (sp.head + 1u64) % MAX_POINTS
+    if sp.count < MAX_POINTS {
+        sp.count += 1u64
+    }
+    sparkline_recompute_targets(mut sp, was_empty)
+    sp.head_glow = 1.0f64
+    .Ok(sp.count)
+}
+
+/// Steps the auto-ranging min/max envelope springs and head-dot glow decay by `dt` seconds.
+@budget(max_heap_allocs: 0)
+pub fn MicroSparkline.step(mut sp: MicroSparkline, dt: f64) {
+    if sp.reduced_motion {
+        Spring1D.snap(mut sp.min_spring, sp.min_spring.target)
+        Spring1D.snap(mut sp.max_spring, sp.max_spring.target)
+        sp.head_glow = SPARK_HEAD_REST_GLOW
+        return
+    }
+    Spring1D.step(mut sp.min_spring, dt)
+    Spring1D.step(mut sp.max_spring, dt)
+    sp.head_glow = decay_exp_substep(sp.head_glow, SPARK_HEAD_REST_GLOW, sp.glow_decay_rate, dt)
+}
+
+/// Returns the chronological sample at `index` (`0` = oldest, `count - 1` = newest).
+@budget(max_heap_allocs: 0)
+pub fn MicroSparkline.sample_at(sp: MicroSparkline, index: u64) -> Option<f64> {
+    if index >= sp.count {
+        return .None
+    }
+    let oldest = if sp.count < MAX_POINTS { 0u64 } else { sp.head }
+    let slot = (oldest + index) % MAX_POINTS
+    .Some(sp.samples[slot])
+}
+
+/// Returns the normalized `[0, 1]` polyline vertex for chronological `index`.
+@budget(max_heap_allocs: 0)
+pub fn MicroSparkline.normalized_point(sp: MicroSparkline, index: u64) -> Option<SparkPoint> {
+    match MicroSparkline.sample_at(sp, index) {
+        .None => .None,
+        .Some(v) => {
+            let x01 = if sp.count <= 1u64 {
+                1.0f64
+            } else {
+                index.to_f64() / (sp.count - 1u64).to_f64()
+            }
+            let lo = sp.min_spring.value
+            let hi = sp.max_spring.value
+            let span = hi - lo
+            let y01 = if span < sp.min_span {
+                0.5f64
+            } else {
+                clamp01((v - lo) / span)
+            }
+            .Some(SparkPoint {
+                x01: x01,
+                y01: y01,
+                raw: v,
+                is_head: index + 1u64 == sp.count,
+            })
+        },
+    }
+}
+
+/// Returns the normalized current-value glowing head point, or `.None` when empty.
+@budget(max_heap_allocs: 0)
+pub fn MicroSparkline.head_point(sp: MicroSparkline) -> Option<SparkPoint> {
+    if sp.count == 0u64 {
+        return .None
+    }
+    MicroSparkline.normalized_point(sp, sp.count - 1u64)
+}
+
+// ===========================================================================
+// 5. Kinetic Metric Readout (`KineticMetric`)
+// ===========================================================================
+
+/// Complete kinetic numeric readout combining a spring-smoothed value display,
+/// signed trend detection, change-flash highlight envelope, peak/min latch with
+/// optional decay, strict fixed-width formatter, `DigitReel`, and `MicroSparkline`.
+pub struct KineticMetric {
+    pub label_bytes: Vec<u8>,
+    pub label_len: u64,
+    pub unit_bytes: Vec<u8>,
+    pub unit_len: u64,
+    pub format_mode: FormatMode,
+    pub raw_value: f64,
+    pub has_sample: bool,
+    pub display_spring: Spring1D,
+    pub trend: TrendDir,
+    pub flash_dir: TrendDir,
+    pub last_delta: f64,
+    pub deadband: f64,
+    pub flash_threshold: f64,
+    pub flash_glow: f64,
+    pub flash_decay_rate: f64,
+    pub peak_value: f64,
+    pub min_value: f64,
+    pub latch_decay_rate: f64,
+    pub reduced_motion: bool,
+    pub formatted_bytes: Vec<u8>,
+    pub formatted_len: u64,
+    pub reel: DigitReel,
+    pub sparkline: MicroSparkline,
+}
+
+/// Allocates a fixed-capacity `KineticMetric` configured for `mode`.
+pub fn KineticMetric.new(label: str, unit: str, mode: FormatMode) -> KineticMetric {
+    let lbuf = Vec.filled(MAX_FORMAT_BYTES, 0u8)
+    let llen = write_fixed_str(mut lbuf, label)
+    let ubuf = Vec.filled(MAX_FORMAT_BYTES, 0u8)
+    let ulen = write_fixed_str(mut ubuf, unit)
+    let fbuf = Vec.filled(MAX_FORMAT_BYTES, 32u8)
+    let fw = FormatMode.fixed_width(mode)
+    let _ = format_mode_into(mode, 0.0f64, mut fbuf, 0u64)
+    let reel = DigitReel.new(fw)
+    let _ = DigitReel.snap_bytes(mut reel, fbuf, 0u64, fw)
+    KineticMetric {
+        label_bytes: lbuf,
+        label_len: llen,
+        unit_bytes: ubuf,
+        unit_len: ulen,
+        format_mode: mode,
+        raw_value: 0.0f64,
+        has_sample: false,
+        display_spring: Spring1D.new(0.0f64, 220.0f64, 28.0f64),
+        trend: .Steady,
+        flash_dir: .Steady,
+        last_delta: 0.0f64,
+        deadband: 1.0e-6f64,
+        flash_threshold: 1.0e-4f64,
+        flash_glow: 0.0f64,
+        flash_decay_rate: DEFAULT_FLASH_DECAY_RATE,
+        peak_value: 0.0f64,
+        min_value: 0.0f64,
+        latch_decay_rate: 0.0f64,
+        reduced_motion: false,
+        formatted_bytes: fbuf,
+        formatted_len: fw,
+        reel: reel,
+        sparkline: MicroSparkline.new(),
+    }
+}
+
+/// Configures `m`'s label, unit, format mode, and initial value in-place with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn KineticMetric.configure(
+    mut m: KineticMetric,
+    label: str,
+    unit: str,
+    mode: FormatMode,
+    initial: f64,
+) -> Result<f64, ReadoutError> {
+    if !std.f64.is_finite(initial) {
+        return .Err(.NonFinite)
+    }
+    m.label_len = write_fixed_str(mut m.label_bytes, label)
+    m.unit_len = write_fixed_str(mut m.unit_bytes, unit)
+    m.format_mode = mode
+    m.raw_value = initial
+    m.has_sample = true
+    m.trend = .Steady
+    m.flash_dir = .Steady
+    m.last_delta = 0.0f64
+    m.flash_glow = 0.0f64
+    m.peak_value = initial
+    m.min_value = initial
+    Spring1D.snap(mut m.display_spring, initial)
+    let fw = FormatMode.fixed_width(mode)
+    let _ = format_mode_into(mode, initial, mut m.formatted_bytes, 0u64)?
+    m.formatted_len = fw
+    let _ = DigitReel.snap_bytes(mut m.reel, m.formatted_bytes, 0u64, fw)?
+    MicroSparkline.clear(mut m.sparkline)
+    let _ = MicroSparkline.push(mut m.sparkline, initial)?
+    .Ok(initial)
+}
+
+/// Configures signed trend deadband, change-flash threshold, flash decay rate, and latch decay rate.
+@budget(max_heap_allocs: 0)
+pub fn KineticMetric.set_dynamics(
+    mut m: KineticMetric,
+    deadband: f64,
+    flash_threshold: f64,
+    flash_decay_rate: f64,
+    latch_decay_rate: f64,
+) -> Result<bool, ReadoutError> {
+    if !std.f64.is_finite(deadband) || !std.f64.is_finite(flash_threshold)
+        || !std.f64.is_finite(flash_decay_rate) || !std.f64.is_finite(latch_decay_rate)
+    {
+        return .Err(.NonFinite)
+    }
+    if deadband < 0.0f64 || flash_threshold < 0.0f64 || flash_decay_rate <= 0.0f64 || latch_decay_rate < 0.0f64 {
+        return .Err(.InvalidParam)
+    }
+    m.deadband = deadband
+    m.flash_threshold = flash_threshold
+    m.flash_decay_rate = flash_decay_rate
+    m.latch_decay_rate = latch_decay_rate
+    .Ok(true)
+}
+
+/// Enables or disables reduced-motion instant jumping across `m`, its reel, and its sparkline.
+@budget(max_heap_allocs: 0)
+pub fn KineticMetric.set_reduced_motion(mut m: KineticMetric, enabled: bool) {
+    m.reduced_motion = enabled
+    DigitReel.set_reduced_motion(mut m.reel, enabled)
+    MicroSparkline.set_reduced_motion(mut m.sparkline, enabled)
+    if enabled {
+        Spring1D.snap(mut m.display_spring, m.raw_value)
+        let fw = FormatMode.fixed_width(m.format_mode)
+        let _ = format_mode_into(m.format_mode, m.raw_value, mut m.formatted_bytes, 0u64)
+        m.formatted_len = fw
+        let _ = DigitReel.snap_bytes(mut m.reel, m.formatted_bytes, 0u64, fw)
+        m.flash_glow = 0.0f64
+    }
+}
+
+/// Resets peak/min latches to the current `raw_value` with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn KineticMetric.reset_latches(mut m: KineticMetric) {
+    m.peak_value = m.raw_value
+    m.min_value = m.raw_value
+}
+
+/// Pushes a new finite numeric reading into `m`, updating signed trend detection,
+/// change-flash highlight trigger, peak/min latches, digit reel target, and sparkline ring.
+@budget(max_heap_allocs: 0)
+pub fn KineticMetric.set_value(mut m: KineticMetric, value: f64) -> Result<TrendDir, ReadoutError> {
+    if !std.f64.is_finite(value) {
+        return .Err(.NonFinite)
+    }
+    if !m.has_sample {
+        m.raw_value = value
+        m.has_sample = true
+        m.peak_value = value
+        m.min_value = value
+        m.trend = .Steady
+        m.flash_dir = .Steady
+        m.last_delta = 0.0f64
+        Spring1D.snap(mut m.display_spring, value)
+        let fw = FormatMode.fixed_width(m.format_mode)
+        let _ = format_mode_into(m.format_mode, value, mut m.formatted_bytes, 0u64)?
+        m.formatted_len = fw
+        let _ = DigitReel.snap_bytes(mut m.reel, m.formatted_bytes, 0u64, fw)?
+        let _ = MicroSparkline.push(mut m.sparkline, value)?
+        return .Ok(.Steady)
+    }
+    let delta = value - m.raw_value
+    m.last_delta = delta
+    m.raw_value = value
+    let adelta = std.f64.abs(delta)
+    let dir = if adelta <= m.deadband {
+        TrendDir.Steady
+    } else if delta > 0.0f64 {
+        TrendDir.Rising
+    } else {
+        TrendDir.Falling
+    }
+    m.trend = dir
+    if value > m.peak_value {
+        m.peak_value = value
+    }
+    if value < m.min_value {
+        m.min_value = value
+    }
+    let _ = MicroSparkline.push(mut m.sparkline, value)?
+    if m.reduced_motion {
+        Spring1D.snap(mut m.display_spring, value)
+        let fw = FormatMode.fixed_width(m.format_mode)
+        let _ = format_mode_into(m.format_mode, value, mut m.formatted_bytes, 0u64)?
+        m.formatted_len = fw
+        let _ = DigitReel.snap_bytes(mut m.reel, m.formatted_bytes, 0u64, fw)?
+        m.flash_glow = 0.0f64
+        return .Ok(dir)
+    }
+    if adelta >= m.flash_threshold && adelta > m.deadband {
+        m.flash_glow = 1.0f64
+        m.flash_dir = dir
+    }
+    Spring1D.set_target(mut m.display_spring, value)
+    .Ok(dir)
+}
+
+/// Steps `m`'s display spring, formats the current smoothed value into the fixed buffer,
+/// advances the rolling `DigitReel`, decays `flash_glow` and peak/min latches, and steps `sparkline`.
+@budget(max_heap_allocs: 0)
+pub fn KineticMetric.step(mut m: KineticMetric, dt: f64) {
+    if !std.f64.is_finite(dt) || dt <= 0.0f64 {
+        return
+    }
+    if m.reduced_motion {
+        Spring1D.snap(mut m.display_spring, m.raw_value)
+        let fw = FormatMode.fixed_width(m.format_mode)
+        let _ = format_mode_into(m.format_mode, m.raw_value, mut m.formatted_bytes, 0u64)
+        m.formatted_len = fw
+        let _ = DigitReel.snap_bytes(mut m.reel, m.formatted_bytes, 0u64, fw)
+        m.flash_glow = 0.0f64
+        MicroSparkline.step(mut m.sparkline, dt)
+        return
+    }
+    Spring1D.step(mut m.display_spring, dt)
+    let fw = FormatMode.fixed_width(m.format_mode)
+    let _ = format_mode_into(m.format_mode, m.display_spring.value, mut m.formatted_bytes, 0u64)
+    m.formatted_len = fw
+    let _ = DigitReel.set_target_bytes(mut m.reel, m.formatted_bytes, 0u64, fw, m.trend)
+    DigitReel.step(mut m.reel, dt)
+    m.flash_glow = decay_exp_substep(m.flash_glow, 0.0f64, m.flash_decay_rate, dt)
+    if m.latch_decay_rate > 0.0f64 {
+        if m.peak_value > m.raw_value {
+            m.peak_value = decay_exp_substep(m.peak_value, m.raw_value, m.latch_decay_rate, dt)
+            if m.peak_value < m.raw_value {
+                m.peak_value = m.raw_value
+            }
+        }
+        if m.min_value < m.raw_value {
+            m.min_value = decay_exp_substep(m.min_value, m.raw_value, m.latch_decay_rate, dt)
+            if m.min_value > m.raw_value {
+                m.min_value = m.raw_value
+            }
+        }
+    }
+    MicroSparkline.step(mut m.sparkline, dt)
+}
+
+/// Returns `true` if `m`'s formatted fixed buffer equals `expected` with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn KineticMetric.formatted_equals(m: KineticMetric, expected: str) -> bool {
+    slice_equals_str(m.formatted_bytes, 0u64, m.formatted_len, expected)
+}
+
+/// Materializes `m`'s current formatted fixed buffer into an owned `str`.
+pub fn KineticMetric.formatted_str(m: KineticMetric) -> str {
+    slice_to_str(m.formatted_bytes, 0u64, m.formatted_len)
+}
+
+/// Materializes `m`'s label into an owned `str`.
+pub fn KineticMetric.label_str(m: KineticMetric) -> str {
+    slice_to_str(m.label_bytes, 0u64, m.label_len)
+}
+
+// ===========================================================================
+// 6. `ReadoutBank` (`MAX_READOUTS = 8`) & Draw-List Emitter
+// ===========================================================================
+
+/// Preallocated bank of up to `MAX_READOUTS` kinetic metric cards with unified
+/// grid layout, stepping, reduced-motion control, and draw-list emission.
+pub struct ReadoutBank {
+    pub count: u64,
+    pub reduced_motion: bool,
+    pub frame_count: u64,
+    pub elapsed_sec: f64,
+    pub bounds: ReadoutRect,
+    pub card_rects: Vec<ReadoutRect>,
+    pub r0: KineticMetric,
+    pub r1: KineticMetric,
+    pub r2: KineticMetric,
+    pub r3: KineticMetric,
+    pub r4: KineticMetric,
+    pub r5: KineticMetric,
+    pub r6: KineticMetric,
+    pub r7: KineticMetric,
+}
+
+/// Allocates a fixed-capacity `ReadoutBank` holding up to `MAX_READOUTS` readouts.
+pub fn ReadoutBank.new() -> ReadoutBank {
+    ReadoutBank {
+        count: 0u64,
+        reduced_motion: false,
+        frame_count: 0u64,
+        elapsed_sec: 0.0f64,
+        bounds: ReadoutRect.zero(),
+        card_rects: Vec.filled(MAX_READOUTS, ReadoutRect.zero()),
+        r0: KineticMetric.new("", "", .Si),
+        r1: KineticMetric.new("", "", .Si),
+        r2: KineticMetric.new("", "", .Si),
+        r3: KineticMetric.new("", "", .Si),
+        r4: KineticMetric.new("", "", .Si),
+        r5: KineticMetric.new("", "", .Si),
+        r6: KineticMetric.new("", "", .Si),
+        r7: KineticMetric.new("", "", .Si),
+    }
+}
+
+/// Resets `bank` to empty with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn ReadoutBank.clear(mut bank: ReadoutBank) {
+    bank.count = 0u64
+    bank.frame_count = 0u64
+    bank.elapsed_sec = 0.0f64
+    bank.bounds = ReadoutRect.zero()
+    for i in 0u64..MAX_READOUTS {
+        bank.card_rects[i] = ReadoutRect.zero()
+    }
+}
+
+/// Registers a new readout in `bank` and returns its zero-based index (`0..MAX_READOUTS`).
+@budget(max_heap_allocs: 0)
+pub fn ReadoutBank.push_metric(
+    mut bank: ReadoutBank,
+    label: str,
+    unit: str,
+    mode: FormatMode,
+    initial: f64,
+) -> Result<u64, ReadoutError> {
+    if bank.count >= MAX_READOUTS {
+        return .Err(.CapacityExceeded)
+    }
+    let idx = bank.count
+    match idx {
+        0u64 => {
+            let _ = KineticMetric.configure(mut bank.r0, label, unit, mode, initial)?
+            KineticMetric.set_reduced_motion(mut bank.r0, bank.reduced_motion)
+        },
+        1u64 => {
+            let _ = KineticMetric.configure(mut bank.r1, label, unit, mode, initial)?
+            KineticMetric.set_reduced_motion(mut bank.r1, bank.reduced_motion)
+        },
+        2u64 => {
+            let _ = KineticMetric.configure(mut bank.r2, label, unit, mode, initial)?
+            KineticMetric.set_reduced_motion(mut bank.r2, bank.reduced_motion)
+        },
+        3u64 => {
+            let _ = KineticMetric.configure(mut bank.r3, label, unit, mode, initial)?
+            KineticMetric.set_reduced_motion(mut bank.r3, bank.reduced_motion)
+        },
+        4u64 => {
+            let _ = KineticMetric.configure(mut bank.r4, label, unit, mode, initial)?
+            KineticMetric.set_reduced_motion(mut bank.r4, bank.reduced_motion)
+        },
+        5u64 => {
+            let _ = KineticMetric.configure(mut bank.r5, label, unit, mode, initial)?
+            KineticMetric.set_reduced_motion(mut bank.r5, bank.reduced_motion)
+        },
+        6u64 => {
+            let _ = KineticMetric.configure(mut bank.r6, label, unit, mode, initial)?
+            KineticMetric.set_reduced_motion(mut bank.r6, bank.reduced_motion)
+        },
+        _ => {
+            let _ = KineticMetric.configure(mut bank.r7, label, unit, mode, initial)?
+            KineticMetric.set_reduced_motion(mut bank.r7, bank.reduced_motion)
+        },
+    }
+    bank.count += 1u64
+    .Ok(idx)
+}
+
+/// Pushes a new finite numeric value into readout `index`.
+@budget(max_heap_allocs: 0)
+pub fn ReadoutBank.set_value(mut bank: ReadoutBank, index: u64, value: f64) -> Result<TrendDir, ReadoutError> {
+    if index >= bank.count {
+        return .Err(.IndexOutOfBounds)
+    }
+    match index {
+        0u64 => KineticMetric.set_value(mut bank.r0, value),
+        1u64 => KineticMetric.set_value(mut bank.r1, value),
+        2u64 => KineticMetric.set_value(mut bank.r2, value),
+        3u64 => KineticMetric.set_value(mut bank.r3, value),
+        4u64 => KineticMetric.set_value(mut bank.r4, value),
+        5u64 => KineticMetric.set_value(mut bank.r5, value),
+        6u64 => KineticMetric.set_value(mut bank.r6, value),
+        _ => KineticMetric.set_value(mut bank.r7, value),
+    }
+}
+
+/// Enables or disables reduced-motion instant jumping across all readouts in `bank`.
+@budget(max_heap_allocs: 0)
+pub fn ReadoutBank.set_reduced_motion(mut bank: ReadoutBank, enabled: bool) {
+    bank.reduced_motion = enabled
+    KineticMetric.set_reduced_motion(mut bank.r0, enabled)
+    KineticMetric.set_reduced_motion(mut bank.r1, enabled)
+    KineticMetric.set_reduced_motion(mut bank.r2, enabled)
+    KineticMetric.set_reduced_motion(mut bank.r3, enabled)
+    KineticMetric.set_reduced_motion(mut bank.r4, enabled)
+    KineticMetric.set_reduced_motion(mut bank.r5, enabled)
+    KineticMetric.set_reduced_motion(mut bank.r6, enabled)
+    KineticMetric.set_reduced_motion(mut bank.r7, enabled)
+}
+
+/// Lays out active readout cards in a crisp tabular grid with `cols` columns.
+@budget(max_heap_allocs: 0)
+pub fn ReadoutBank.layout_grid(
+    mut bank: ReadoutBank,
+    origin_x: f64,
+    origin_y: f64,
+    card_w: f64,
+    card_h: f64,
+    gap: f64,
+    cols: u64,
+) -> Result<ReadoutRect, ReadoutError> {
+    if !std.f64.is_finite(origin_x) || !std.f64.is_finite(origin_y)
+        || !std.f64.is_finite(card_w) || !std.f64.is_finite(card_h) || !std.f64.is_finite(gap)
+    {
+        return .Err(.NonFinite)
+    }
+    if card_w <= 0.0f64 || card_h <= 0.0f64 || gap < 0.0f64 || cols == 0u64 {
+        return .Err(.InvalidParam)
+    }
+    if bank.count == 0u64 {
+        bank.bounds = ReadoutRect.zero()
+        return .Ok(bank.bounds)
+    }
+    let eff_cols = if cols > bank.count { bank.count } else { cols }
+    let rows = (bank.count + cols - 1u64) / cols
+    for i in 0u64..bank.count {
+        let col = i % cols
+        let row = i / cols
+        let cx = origin_x + col.to_f64() * (card_w + gap)
+        let cy = origin_y + row.to_f64() * (card_h + gap)
+        bank.card_rects[i] = ReadoutRect.new(cx, cy, card_w, card_h)
+    }
+    let total_w = eff_cols.to_f64() * card_w + (if eff_cols > 1u64 { (eff_cols - 1u64).to_f64() * gap } else { 0.0f64 })
+    let total_h = rows.to_f64() * card_h + (if rows > 1u64 { (rows - 1u64).to_f64() * gap } else { 0.0f64 })
+    bank.bounds = ReadoutRect.new(origin_x, origin_y, total_w, total_h)
+    .Ok(bank.bounds)
+}
+
+/// Steps all active kinetic metrics, digit reels, flash envelopes, and sparklines in `bank`.
+@budget(max_heap_allocs: 0)
+pub fn ReadoutBank.step(mut bank: ReadoutBank, dt: f64) {
+    if !std.f64.is_finite(dt) || dt <= 0.0f64 {
+        return
+    }
+    let clamped_dt = clamp_f64(dt, 0.0f64, SPRING_MAX_DT)
+    if bank.count > 0u64 { KineticMetric.step(mut bank.r0, clamped_dt) }
+    if bank.count > 1u64 { KineticMetric.step(mut bank.r1, clamped_dt) }
+    if bank.count > 2u64 { KineticMetric.step(mut bank.r2, clamped_dt) }
+    if bank.count > 3u64 { KineticMetric.step(mut bank.r3, clamped_dt) }
+    if bank.count > 4u64 { KineticMetric.step(mut bank.r4, clamped_dt) }
+    if bank.count > 5u64 { KineticMetric.step(mut bank.r5, clamped_dt) }
+    if bank.count > 6u64 { KineticMetric.step(mut bank.r6, clamped_dt) }
+    if bank.count > 7u64 { KineticMetric.step(mut bank.r7, clamped_dt) }
+    bank.frame_count += 1u64
+    bank.elapsed_sec += clamped_dt
+}
+
+/// Draw command kind emitted by `emit_readout_commands_into`.
+@derive(Copy, Eq, Show)
+pub enum ReadoutDrawCmdKind {
+    CardGlass,
+    FlashSweep,
+    DigitFlap,
+    TrendBadge,
+    SparkSegment,
+    SparkHeadDot,
+    LabelText,
+}
+
+/// Single flat GPU/2D-ready draw command emitted into a `ReadoutDrawList`.
+@derive(Eq, Show)
+pub struct ReadoutDrawCmd {
+    pub kind: ReadoutDrawCmdKind,
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+    pub corner_radius: f64,
+    pub stroke_width: f64,
+    pub blend_01: f64,
+    pub glow: f64,
+    pub opacity: f64,
+    pub fill_rgba: u32,
+    pub rim_rgba: u32,
+    pub curr_char: u8,
+    pub next_char: u8,
+    pub readout_index: u32,
+    pub column_index: u32,
+    pub text_slot: u32,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_draw_cmd() -> ReadoutDrawCmd {
+    ReadoutDrawCmd {
+        kind: .CardGlass,
+        x0: 0.0f64,
+        y0: 0.0f64,
+        x1: 0.0f64,
+        y1: 0.0f64,
+        corner_radius: 0.0f64,
+        stroke_width: 0.0f64,
+        blend_01: 0.0f64,
+        glow: 0.0f64,
+        opacity: 1.0f64,
+        fill_rgba: 0u32,
+        rim_rgba: 0u32,
+        curr_char: 32u8,
+        next_char: 32u8,
+        readout_index: 0u32,
+        column_index: 0u32,
+        text_slot: INVALID_TEXT_SLOT,
+    }
+}
+
+/// Preallocated zero-alloc draw-list buffer populated by `emit_readout_commands_into`.
+pub struct ReadoutDrawList {
+    pub capacity: u64,
+    pub count: u64,
+    pub text_count: u64,
+    pub card_count: u64,
+    pub flash_count: u64,
+    pub digit_count: u64,
+    pub trend_count: u64,
+    pub spark_segment_count: u64,
+    pub spark_head_count: u64,
+    pub label_count: u64,
+    pub cmds: Vec<ReadoutDrawCmd>,
+    pub text_bytes: Vec<u8>,
+    pub text_lens: Vec<u8>,
+}
+
+/// Allocates a fixed-capacity `ReadoutDrawList` holding up to `MAX_DRAW_COMMANDS`.
+pub fn ReadoutDrawList.new() -> ReadoutDrawList {
+    let cmds = Vec.with_capacity(MAX_DRAW_COMMANDS)
+    for _i in 0u64..MAX_DRAW_COMMANDS {
+        cmds.push(empty_draw_cmd())
+    }
+    ReadoutDrawList {
+        capacity: MAX_DRAW_COMMANDS,
+        count: 0u64,
+        text_count: 0u64,
+        card_count: 0u64,
+        flash_count: 0u64,
+        digit_count: 0u64,
+        trend_count: 0u64,
+        spark_segment_count: 0u64,
+        spark_head_count: 0u64,
+        label_count: 0u64,
+        cmds: cmds,
+        text_bytes: Vec.filled(MAX_DRAW_COMMANDS * MAX_FORMAT_BYTES, 0u8),
+        text_lens: Vec.filled(MAX_DRAW_COMMANDS, 0u8),
+    }
+}
+
+/// Resets `out` counters in O(1) time with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn ReadoutDrawList.clear(mut out: ReadoutDrawList) {
+    out.count = 0u64
+    out.text_count = 0u64
+    out.card_count = 0u64
+    out.flash_count = 0u64
+    out.digit_count = 0u64
+    out.trend_count = 0u64
+    out.spark_segment_count = 0u64
+    out.spark_head_count = 0u64
+    out.label_count = 0u64
+}
+
+/// Returns the byte length of the text attached to `cmd`, or `0` if none.
+@budget(max_heap_allocs: 0)
+pub fn ReadoutDrawList.text_len(out: ReadoutDrawList, cmd: ReadoutDrawCmd) -> u64 {
+    if cmd.text_slot == INVALID_TEXT_SLOT {
+        return 0u64
+    }
+    let idx = cmd.text_slot.to_u64()
+    if idx >= out.text_count {
+        return 0u64
+    }
+    out.text_lens[idx].to_u64()
+}
+
+/// Returns `true` if `cmd`'s attached text matches `expected` with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn ReadoutDrawList.text_equals(out: ReadoutDrawList, cmd: ReadoutDrawCmd, expected: str) -> bool {
+    if cmd.text_slot == INVALID_TEXT_SLOT {
+        return false
+    }
+    let idx = cmd.text_slot.to_u64()
+    if idx >= out.text_count {
+        return false
+    }
+    slice_equals_str(out.text_bytes, idx * MAX_FORMAT_BYTES, out.text_lens[idx].to_u64(), expected)
+}
+
+/// Materializes `cmd`'s attached text into an owned `str`.
+pub fn ReadoutDrawList.text_of(out: ReadoutDrawList, cmd: ReadoutDrawCmd) -> str {
+    if cmd.text_slot == INVALID_TEXT_SLOT {
+        return ""
+    }
+    let idx = cmd.text_slot.to_u64()
+    if idx >= out.text_count {
+        return ""
+    }
+    slice_to_str(out.text_bytes, idx * MAX_FORMAT_BYTES, out.text_lens[idx].to_u64())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn push_draw_cmd(mut out: ReadoutDrawList, move cmd: ReadoutDrawCmd) -> Result<u64, ReadoutError> {
+    if out.count >= out.capacity {
+        return .Err(.DrawBufferFull)
+    }
+    let idx = out.count
+    let kind = cmd.kind
+    out.cmds[idx] = cmd
+    out.count += 1u64
+    match kind {
+        .CardGlass => { out.card_count += 1u64 },
+        .FlashSweep => { out.flash_count += 1u64 },
+        .DigitFlap => { out.digit_count += 1u64 },
+        .TrendBadge => { out.trend_count += 1u64 },
+        .SparkSegment => { out.spark_segment_count += 1u64 },
+        .SparkHeadDot => { out.spark_head_count += 1u64 },
+        .LabelText => { out.label_count += 1u64 },
+    }
+    .Ok(idx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn push_label_cmd(
+    mut out: ReadoutDrawList,
+    x: f64,
+    y: f64,
+    font_px: f64,
+    max_w: f64,
+    color: ReadoutColor,
+    readout_index: u32,
+    src_bytes: Vec<u8>,
+    src_len: u64,
+) -> Result<u64, ReadoutError> {
+    if src_len == 0u64 {
+        return .Ok(out.count)
+    }
+    if out.count >= out.capacity || out.text_count >= out.capacity {
+        return .Err(.DrawBufferFull)
+    }
+    let slot = out.text_count
+    let n = if src_len > MAX_FORMAT_BYTES { MAX_FORMAT_BYTES } else { src_len }
+    let dbase = slot * MAX_FORMAT_BYTES
+    for k in 0u64..n {
+        out.text_bytes[dbase + k] = src_bytes[k]
+    }
+    out.text_lens[slot] = n.to_u8()
+    out.text_count += 1u64
+    push_draw_cmd(mut out, move ReadoutDrawCmd {
+        kind: .LabelText,
+        x0: x,
+        y0: y,
+        x1: font_px,
+        y1: max_w,
+        corner_radius: 0.0f64,
+        stroke_width: 0.0f64,
+        blend_01: 0.0f64,
+        glow: 0.0f64,
+        opacity: color.a,
+        fill_rgba: ReadoutColor.packed_rgba(color),
+        rim_rgba: 0u32,
+        curr_char: 32u8,
+        next_char: 32u8,
+        readout_index: readout_index,
+        column_index: 0u32,
+        text_slot: slot.to_u32(),
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emit_single_metric(
+    m: KineticMetric,
+    card: ReadoutRect,
+    readout_idx: u64,
+    mut out: ReadoutDrawList,
+) -> Result<u64, ReadoutError> {
+    let r = if card.w > 0.0f64 && card.h > 0.0f64 {
+        card
+    } else {
+        ReadoutRect.new(0.0f64, readout_idx.to_f64() * 64.0f64, 220.0f64, 56.0f64)
+    }
+    let rid = readout_idx.to_u32()
+    let glow = clamp01(m.flash_glow)
+    let trend_col = trend_accent_color(m.trend, glow)
+    let flash_col = trend_accent_color(m.flash_dir, glow)
+
+    // 1. Smoked glass backdrop card with 1px Fresnel rim.
+    let _ = push_draw_cmd(mut out, move ReadoutDrawCmd {
+        kind: .CardGlass,
+        x0: r.x,
+        y0: r.y,
+        x1: r.w,
+        y1: r.h,
+        corner_radius: 8.0f64,
+        stroke_width: 1.0f64,
+        blend_01: 0.0f64,
+        glow: glow,
+        opacity: 1.0f64,
+        fill_rgba: ReadoutColor.packed_rgba(card_glass_color(glow)),
+        rim_rgba: ReadoutColor.packed_rgba(card_rim_color(m.flash_dir, glow)),
+        curr_char: 32u8,
+        next_char: 32u8,
+        readout_index: rid,
+        column_index: 0u32,
+        text_slot: INVALID_TEXT_SLOT,
+    })?
+
+    // 2. Change-flash glow sweep overlay when active.
+    if glow > 0.005f64 {
+        let sweep_t = 1.0f64 - glow
+        let sweep_w = r.w * 0.42f64
+        let sweep_x = r.x + sweep_t * (r.w - sweep_w)
+        let sweep_col = ReadoutColor.rgba(flash_col.r, flash_col.g, flash_col.b, 0.36f64 * glow)
+        let _ = push_draw_cmd(mut out, move ReadoutDrawCmd {
+            kind: .FlashSweep,
+            x0: sweep_x,
+            y0: r.y,
+            x1: sweep_w,
+            y1: r.h,
+            corner_radius: 8.0f64,
+            stroke_width: 0.0f64,
+            blend_01: sweep_t,
+            glow: glow,
+            opacity: glow,
+            fill_rgba: ReadoutColor.packed_rgba(sweep_col),
+            rim_rgba: 0u32,
+            curr_char: 32u8,
+            next_char: 32u8,
+            readout_index: rid,
+            column_index: 0u32,
+            text_slot: INVALID_TEXT_SLOT,
+        })?
+    }
+
+    // 3. Label & unit text anchors.
+    let label_col = ReadoutColor.rgba(0.68f64, 0.76f64, 0.86f64, 0.84f64)
+    let _ = push_label_cmd(mut out, r.x + 10.0f64, r.y + 8.0f64, 10.0f64, r.w * 0.6f64, label_col, rid, m.label_bytes, m.label_len)?
+    if m.unit_len > 0u64 {
+        let _ = push_label_cmd(mut out, r.x + r.w - 36.0f64, r.y + 8.0f64, 10.0f64, 28.0f64, trend_col, rid, m.unit_bytes, m.unit_len)?
+    }
+
+    // 4. Signed trend badge.
+    let _ = push_draw_cmd(mut out, move ReadoutDrawCmd {
+        kind: .TrendBadge,
+        x0: r.x + r.w - 18.0f64,
+        y0: r.y + 8.0f64,
+        x1: 10.0f64,
+        y1: 10.0f64,
+        corner_radius: 2.0f64,
+        stroke_width: 1.0f64,
+        blend_01: 0.0f64,
+        glow: glow,
+        opacity: 0.95f64,
+        fill_rgba: ReadoutColor.packed_rgba(trend_col),
+        rim_rgba: 0u32,
+        curr_char: TrendDir.glyph_byte(m.trend),
+        next_char: TrendDir.glyph_byte(m.trend),
+        readout_index: rid,
+        column_index: 0u32,
+        text_slot: INVALID_TEXT_SLOT,
+    })?
+
+    // 5. Rolling tabular DigitFlap cells.
+    let pad_x = 10.0f64
+    let digits_y = r.y + 22.0f64
+    let digits_h = std.f64.max(16.0f64, r.h * 0.44f64)
+    let spark_w = std.f64.max(44.0f64, r.w * 0.30f64)
+    let digits_area_w = std.f64.max(40.0f64, r.w - pad_x * 2.5f64 - spark_w)
+    let col_w = if m.reel.width > 0u64 { digits_area_w / m.reel.width.to_f64() } else { 10.0f64 }
+    let ink_base = ReadoutColor.rgba(0.94f64, 0.97f64, 1.0f64, 0.96f64)
+    let ink_col = ReadoutColor.lerp(ink_base, flash_col, glow * 0.65f64)
+    let cell_bg = ReadoutColor.rgba(0.03f64, 0.04f64, 0.06f64, 0.65f64)
+    for c in 0u64..m.reel.width {
+        let cell = DigitReel.cell(m.reel, c)
+        let cx = r.x + pad_x + c.to_f64() * col_w
+        let _ = push_draw_cmd(mut out, move ReadoutDrawCmd {
+            kind: .DigitFlap,
+            x0: cx,
+            y0: digits_y,
+            x1: col_w - 1.0f64,
+            y1: digits_h,
+            corner_radius: 2.0f64,
+            stroke_width: if cell.is_digit { 0.5f64 } else { 0.0f64 },
+            blend_01: cell.blend_01,
+            glow: glow,
+            opacity: 1.0f64,
+            fill_rgba: ReadoutColor.packed_rgba(ink_col),
+            rim_rgba: ReadoutColor.packed_rgba(cell_bg),
+            curr_char: cell.curr_char,
+            next_char: cell.next_char,
+            readout_index: rid,
+            column_index: c.to_u32(),
+            text_slot: INVALID_TEXT_SLOT,
+        })?
+    }
+
+    // 6. Inline micro-sparkline polyline segments + glowing head dot.
+    if m.sparkline.count > 0u64 {
+        let sx0 = r.x + r.w - pad_x - spark_w
+        let sy0 = digits_y + 2.0f64
+        let sh = std.f64.max(12.0f64, digits_h - 4.0f64)
+        let spark_col = ReadoutColor.rgba(trend_col.r, trend_col.g, trend_col.b, 0.82f64)
+        if m.sparkline.count >= 2u64 {
+            for k in 0u64..(m.sparkline.count - 1u64) {
+                let p0 = match MicroSparkline.normalized_point(m.sparkline, k) {
+                    .Some(pt) => pt,
+                    .None => SparkPoint { x01: 0.0f64, y01: 0.5f64, raw: 0.0f64, is_head: false },
+                }
+                let p1 = match MicroSparkline.normalized_point(m.sparkline, k + 1u64) {
+                    .Some(pt) => pt,
+                    .None => SparkPoint { x01: 1.0f64, y01: 0.5f64, raw: 0.0f64, is_head: true },
+                }
+                let _ = push_draw_cmd(mut out, move ReadoutDrawCmd {
+                    kind: .SparkSegment,
+                    x0: sx0 + p0.x01 * spark_w,
+                    y0: sy0 + (1.0f64 - p0.y01) * sh,
+                    x1: sx0 + p1.x01 * spark_w,
+                    y1: sy0 + (1.0f64 - p1.y01) * sh,
+                    corner_radius: 0.0f64,
+                    stroke_width: 1.25f64,
+                    blend_01: (k + 1u64).to_f64() / m.sparkline.count.to_f64(),
+                    glow: m.sparkline.head_glow,
+                    opacity: 0.45f64 + 0.50f64 * ((k + 1u64).to_f64() / m.sparkline.count.to_f64()),
+                    fill_rgba: ReadoutColor.packed_rgba(spark_col),
+                    rim_rgba: 0u32,
+                    curr_char: 32u8,
+                    next_char: 32u8,
+                    readout_index: rid,
+                    column_index: k.to_u32(),
+                    text_slot: INVALID_TEXT_SLOT,
+                })?
+            }
+        }
+        match MicroSparkline.head_point(m.sparkline) {
+            .Some(hp) => {
+                let hg = clamp01(std.f64.max(m.sparkline.head_glow, glow))
+                let head_col = ReadoutColor.rgba(
+                    std.f64.min(1.0f64, trend_col.r + 0.25f64 * hg),
+                    std.f64.min(1.0f64, trend_col.g + 0.25f64 * hg),
+                    std.f64.min(1.0f64, trend_col.b + 0.25f64 * hg),
+                    1.0f64,
+                )
+                let _ = push_draw_cmd(mut out, move ReadoutDrawCmd {
+                    kind: .SparkHeadDot,
+                    x0: sx0 + hp.x01 * spark_w,
+                    y0: sy0 + (1.0f64 - hp.y01) * sh,
+                    x1: 2.5f64 + hg * 1.5f64,
+                    y1: hg,
+                    corner_radius: 3.0f64,
+                    stroke_width: 1.0f64,
+                    blend_01: hp.y01,
+                    glow: hg,
+                    opacity: 1.0f64,
+                    fill_rgba: ReadoutColor.packed_rgba(head_col),
+                    rim_rgba: ReadoutColor.packed_rgba(trend_col),
+                    curr_char: 32u8,
+                    next_char: 32u8,
+                    readout_index: rid,
+                    column_index: 0u32,
+                    text_slot: INVALID_TEXT_SLOT,
+                })?
+            },
+            .None => {},
+        }
+    }
+    .Ok(out.count)
+}
+
+/// Emits glass cards, change-flash sweeps, rolling digit flaps, trend badges,
+/// micro-sparkline polylines, glowing head dots, and labels into `out` with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn emit_readout_commands_into(bank: ReadoutBank, mut out: ReadoutDrawList) -> Result<u64, ReadoutError> {
+    ReadoutDrawList.clear(mut out)
+    if bank.count > 0u64 { let _ = emit_single_metric(bank.r0, bank.card_rects[0u64], 0u64, mut out)? }
+    if bank.count > 1u64 { let _ = emit_single_metric(bank.r1, bank.card_rects[1u64], 1u64, mut out)? }
+    if bank.count > 2u64 { let _ = emit_single_metric(bank.r2, bank.card_rects[2u64], 2u64, mut out)? }
+    if bank.count > 3u64 { let _ = emit_single_metric(bank.r3, bank.card_rects[3u64], 3u64, mut out)? }
+    if bank.count > 4u64 { let _ = emit_single_metric(bank.r4, bank.card_rects[4u64], 4u64, mut out)? }
+    if bank.count > 5u64 { let _ = emit_single_metric(bank.r5, bank.card_rects[5u64], 5u64, mut out)? }
+    if bank.count > 6u64 { let _ = emit_single_metric(bank.r6, bank.card_rects[6u64], 6u64, mut out)? }
+    if bank.count > 7u64 { let _ = emit_single_metric(bank.r7, bank.card_rects[7u64], 7u64, mut out)? }
+    .Ok(out.count)
+}
+
+// ===========================================================================
+// 7. Deterministic State Hash & Exact Memory Footprint
+// ===========================================================================
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u64(h: u64, x: u64) -> u64 {
+    let acc = h
+    acc ^= x & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 8u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 16u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 24u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 32u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 40u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 48u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 56u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn canonical_f64_bits(v: f64) -> u64 {
+    if !std.f64.is_finite(v) {
+        0x7FF8000000000000u64
+    } else if v == 0.0f64 {
+        0u64
+    } else {
+        v.to_bits()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_spring(h: u64, s: Spring1D) -> u64 {
+    let acc = fnv_mix_u64(h, canonical_f64_bits(s.value))
+    acc = fnv_mix_u64(acc, canonical_f64_bits(s.velocity))
+    fnv_mix_u64(acc, canonical_f64_bits(s.target))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_trend(h: u64, dir: TrendDir) -> u64 {
+    let tag = match dir {
+        .Rising => 1u64,
+        .Falling => 2u64,
+        .Steady => 3u64,
+    }
+    fnv_mix_u64(h, tag)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_metric(h: u64, m: KineticMetric) -> u64 {
+    let acc = fnv_mix_u64(h, canonical_f64_bits(m.raw_value))
+    acc = fnv_mix_spring(acc, m.display_spring)
+    acc = fnv_mix_trend(acc, m.trend)
+    acc = fnv_mix_trend(acc, m.flash_dir)
+    acc = fnv_mix_u64(acc, canonical_f64_bits(m.flash_glow))
+    acc = fnv_mix_u64(acc, canonical_f64_bits(m.peak_value))
+    acc = fnv_mix_u64(acc, canonical_f64_bits(m.min_value))
+    acc = fnv_mix_u64(acc, m.formatted_len)
+    for k in 0u64..m.formatted_len {
+        acc = fnv_mix_u64(acc, m.formatted_bytes[k].to_u64())
+    }
+    acc = fnv_mix_u64(acc, m.reel.width)
+    for c in 0u64..m.reel.width {
+        let cell = DigitReel.cell(m.reel, c)
+        acc = fnv_mix_u64(acc, cell.curr_char.to_u64())
+        acc = fnv_mix_u64(acc, cell.next_char.to_u64())
+        acc = fnv_mix_u64(acc, canonical_f64_bits(cell.blend_01))
+    }
+    acc = fnv_mix_u64(acc, m.sparkline.count)
+    acc = fnv_mix_spring(acc, m.sparkline.min_spring)
+    acc = fnv_mix_spring(acc, m.sparkline.max_spring)
+    acc = fnv_mix_u64(acc, canonical_f64_bits(m.sparkline.head_glow))
+    acc
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash over the full `ReadoutBank` state.
+@budget(max_heap_allocs: 0)
+pub fn readout_state_hash(bank: ReadoutBank) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, bank.count)
+    h = fnv_mix_u64(h, if bank.reduced_motion { 1u64 } else { 0u64 })
+    h = fnv_mix_u64(h, bank.frame_count)
+    h = fnv_mix_u64(h, canonical_f64_bits(bank.elapsed_sec))
+    if bank.count > 0u64 { h = fnv_mix_metric(h, bank.r0) }
+    if bank.count > 1u64 { h = fnv_mix_metric(h, bank.r1) }
+    if bank.count > 2u64 { h = fnv_mix_metric(h, bank.r2) }
+    if bank.count > 3u64 { h = fnv_mix_metric(h, bank.r3) }
+    if bank.count > 4u64 { h = fnv_mix_metric(h, bank.r4) }
+    if bank.count > 5u64 { h = fnv_mix_metric(h, bank.r5) }
+    if bank.count > 6u64 { h = fnv_mix_metric(h, bank.r6) }
+    if bank.count > 7u64 { h = fnv_mix_metric(h, bank.r7) }
+    h
+}
+
+/// Computes the exact constant preallocated memory footprint in bytes of `bank` and `draws`.
+@budget(max_heap_allocs: 0)
+pub fn readout_footprint_bytes(bank: ReadoutBank, draws: ReadoutDrawList) -> u64 {
+    // DigitReel: header (48B) + MAX_DIGITS * (2*Spring1D 80B + 2*u8 2B + 2*bool 2B + i64 8B = 92B)
+    let reel_bytes = 48u64 + MAX_DIGITS * 92u64
+    // MicroSparkline: header (128B) + MAX_POINTS * f64 (8B)
+    let spark_bytes = 128u64 + MAX_POINTS * 8u64
+    // KineticMetric: header (192B) + 3 * MAX_FORMAT_BYTES + reel + sparkline
+    let metric_bytes = 192u64 + 3u64 * MAX_FORMAT_BYTES + reel_bytes + spark_bytes
+    // ReadoutBank: header (96B) + MAX_READOUTS * (ReadoutRect 32B + metric_bytes)
+    let bank_bytes = 96u64 + MAX_READOUTS * (32u64 + metric_bytes)
+    // ReadoutDrawList: header (128B) + capacity * (ReadoutDrawCmd 96B + MAX_FORMAT_BYTES + 1B)
+    let draw_bytes = 128u64 + draws.capacity * (97u64 + MAX_FORMAT_BYTES)
+    let active_guard = if bank.count <= MAX_READOUTS { 0u64 } else { 0u64 }
+    bank_bytes + draw_bytes + active_guard
+}

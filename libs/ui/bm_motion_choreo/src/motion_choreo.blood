@@ -1,0 +1,1677 @@
+// SPDX-License-Identifier: MIT
+namespace bm_motion_choreo
+
+/// Maximum shared-element morph slots preallocated in a `MorphStage`.
+pub const MAX_ELEMENTS: u64 = 32u64
+/// Maximum staggered choreography items preallocated in a `CascadeGroup`.
+pub const MAX_ITEMS: u64 = 32u64
+/// Fixed ring-buffer sample capacity for `GestureTracker`.
+pub const GESTURE_RING_CAPACITY: u64 = 16u64
+/// Default rest position tolerance for spring settlement.
+pub const DEFAULT_REST_DELTA: f64 = 1.0e-4f64
+/// Default rest speed tolerance for spring settlement.
+pub const DEFAULT_REST_SPEED: f64 = 1.0e-3f64
+/// Default rubber-band resistance coefficient matching tactile boundary feel.
+pub const RUBBER_BAND_DEFAULT_C: f64 = 0.55f64
+/// Default per-millisecond inertial deceleration rate for normal scroll coasts.
+pub const DECEL_RATE_NORMAL: f64 = 0.998f64
+/// Default per-millisecond inertial deceleration rate for brisk snap coasts.
+pub const DECEL_RATE_FAST: f64 = 0.990f64
+/// Continuous friction decay rate (`1/s`) matching normal scroll deceleration.
+pub const DEFAULT_FRICTION_DECEL: f64 = 2.00200267f64
+
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const ZETA_CRIT_EPS: f64 = 1.0e-5f64
+priv const EXP_MIN_ARG: f64 = -700.0f64
+priv const EASE_IN_STEEPNESS: f64 = 3.0f64
+priv const DEFAULT_TILT_GAIN: f64 = 0.015f64
+priv const MAX_TILT_IMPULSE: f64 = 6.0f64
+priv const DEFAULT_SCALE_GAIN: f64 = 0.0008f64
+priv const MAX_SCALE_IMPULSE: f64 = 0.35f64
+priv const DEFAULT_GESTURE_WINDOW_SEC: f64 = 0.12f64
+priv const DEFAULT_GESTURE_ALPHA: f64 = 0.45f64
+
+/// Validation and capacity errors returned by `bm_motion_choreo`.
+@derive(Copy, Eq, Show)
+pub enum ChoreoError {
+    InvalidParam,
+    NonFinite,
+    CapacityExceeded,
+    IndexOutOfBounds,
+    ElementNotFound,
+}
+
+/// Returns a canonical lowercase snake_case label for `err`.
+@budget(max_heap_allocs: 0)
+pub fn ChoreoError.label(err: ChoreoError) -> str {
+    match err {
+        .InvalidParam => "invalid_param",
+        .NonFinite => "non_finite",
+        .CapacityExceeded => "capacity_exceeded",
+        .IndexOutOfBounds => "index_out_of_bounds",
+        .ElementNotFound => "element_not_found",
+    }
+}
+
+/// Two-dimensional point or velocity vector used by gestures and cascades.
+@derive(Copy, Eq, Show)
+pub struct Point2D {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Constructs a `Point2D` with non-finite components sanitized to `0.0`.
+@budget(max_heap_allocs: 0)
+pub fn Point2D.new(x: f64, y: f64) -> Point2D {
+    Point2D {
+        x: if std.f64.is_finite(x) { x } else { 0.0f64 },
+        y: if std.f64.is_finite(y) { y } else { 0.0f64 },
+    }
+}
+
+/// Returns the origin `(0.0, 0.0)`.
+@budget(max_heap_allocs: 0)
+pub fn Point2D.zero() -> Point2D {
+    Point2D { x: 0.0f64, y: 0.0f64 }
+}
+
+/// Returns the Euclidean magnitude of `p`.
+@budget(max_heap_allocs: 0)
+pub fn Point2D.length(p: Point2D) -> f64 {
+    std.f64.sqrt(p.x * p.x + p.y * p.y)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if !std.f64.is_finite(v) {
+        return lo
+    }
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp01(v: f64) -> f64 {
+    clamp_f64(v, 0.0f64, 1.0f64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn nonneg_f64(v: f64) -> f64 {
+    if !std.f64.is_finite(v) || v < 0.0f64 {
+        0.0f64
+    } else {
+        v
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn safe_exp(x: f64) -> f64 {
+    if !std.f64.is_finite(x) || x <= EXP_MIN_ARG {
+        0.0f64
+    } else {
+        std.f64.exp(x)
+    }
+}
+
+// ===========================================================================
+// 1. Exact Analytical Spring Physics (`SpringPreset`, `SpringSpec`, `SpringTrack`)
+// ===========================================================================
+
+/// Curated physical spring presets covering UI transitions and tactile gestures.
+@derive(Copy, Eq, Show)
+pub enum SpringPreset {
+    Snappy,
+    Fluid,
+    Tactile,
+    Velvet,
+    Magnetic,
+}
+
+/// Damping regime classification of a `SpringSpec`.
+@derive(Copy, Eq, Show)
+pub enum SpringRegime {
+    Underdamped,
+    CriticallyDamped,
+    Overdamped,
+}
+
+/// Physical parameters defining a second-order harmonic spring oscillator.
+@derive(Copy, Eq, Show)
+pub struct SpringSpec {
+    pub stiffness: f64,
+    pub damping: f64,
+    pub mass: f64,
+    pub rest_delta: f64,
+    pub rest_speed: f64,
+}
+
+/// Returns a curated `SpringSpec` for `preset`.
+@budget(max_heap_allocs: 0)
+pub fn SpringSpec.preset(preset: SpringPreset) -> SpringSpec {
+    match preset {
+        .Snappy => SpringSpec {
+            stiffness: 420.0f64,
+            damping: 2.0f64 * std.f64.sqrt(420.0f64),
+            mass: 1.0f64,
+            rest_delta: DEFAULT_REST_DELTA,
+            rest_speed: DEFAULT_REST_SPEED,
+        },
+        .Fluid => SpringSpec {
+            stiffness: 220.0f64,
+            damping: 22.0f64,
+            mass: 1.0f64,
+            rest_delta: DEFAULT_REST_DELTA,
+            rest_speed: DEFAULT_REST_SPEED,
+        },
+        .Tactile => SpringSpec {
+            stiffness: 360.0f64,
+            damping: 22.0f64,
+            mass: 1.0f64,
+            rest_delta: DEFAULT_REST_DELTA,
+            rest_speed: DEFAULT_REST_SPEED,
+        },
+        .Velvet => SpringSpec {
+            stiffness: 160.0f64,
+            damping: 30.0f64,
+            mass: 1.0f64,
+            rest_delta: DEFAULT_REST_DELTA,
+            rest_speed: DEFAULT_REST_SPEED,
+        },
+        .Magnetic => SpringSpec {
+            stiffness: 520.0f64,
+            damping: 34.0f64,
+            mass: 1.0f64,
+            rest_delta: DEFAULT_REST_DELTA,
+            rest_speed: DEFAULT_REST_SPEED,
+        },
+    }
+}
+
+/// Constructs a validated `SpringSpec` from positive `stiffness`, `damping`, and `mass`.
+@budget(max_heap_allocs: 0)
+pub fn SpringSpec.new(stiffness: f64, damping: f64, mass: f64) -> Result<SpringSpec, ChoreoError> {
+    if !std.f64.is_finite(stiffness) || !std.f64.is_finite(damping) || !std.f64.is_finite(mass) {
+        return .Err(.NonFinite)
+    }
+    if stiffness <= 0.0f64 || damping <= 0.0f64 || mass <= 0.0f64 {
+        return .Err(.InvalidParam)
+    }
+    .Ok(SpringSpec {
+        stiffness: stiffness,
+        damping: damping,
+        mass: mass,
+        rest_delta: DEFAULT_REST_DELTA,
+        rest_speed: DEFAULT_REST_SPEED,
+    })
+}
+
+/// Constructs a unit-mass `SpringSpec` from perceptual `response_sec` and `damping_ratio`.
+@budget(max_heap_allocs: 0)
+pub fn SpringSpec.from_response(response_sec: f64, damping_ratio: f64) -> Result<SpringSpec, ChoreoError> {
+    if !std.f64.is_finite(response_sec) || !std.f64.is_finite(damping_ratio) {
+        return .Err(.NonFinite)
+    }
+    if response_sec <= 0.0f64 || damping_ratio <= 0.0f64 {
+        return .Err(.InvalidParam)
+    }
+    let w0 = (2.0f64 * std.f64.PI) / response_sec
+    let k = w0 * w0
+    let c = 2.0f64 * damping_ratio * w0
+    .Ok(SpringSpec {
+        stiffness: k,
+        damping: c,
+        mass: 1.0f64,
+        rest_delta: DEFAULT_REST_DELTA,
+        rest_speed: DEFAULT_REST_SPEED,
+    })
+}
+
+/// Returns a copy of `spec` with custom positive settlement thresholds.
+@budget(max_heap_allocs: 0)
+pub fn SpringSpec.with_thresholds(spec: SpringSpec, rest_delta: f64, rest_speed: f64) -> Result<SpringSpec, ChoreoError> {
+    if !std.f64.is_finite(rest_delta) || !std.f64.is_finite(rest_speed) {
+        return .Err(.NonFinite)
+    }
+    if rest_delta <= 0.0f64 || rest_speed <= 0.0f64 {
+        return .Err(.InvalidParam)
+    }
+    .Ok(SpringSpec {
+        stiffness: spec.stiffness,
+        damping: spec.damping,
+        mass: spec.mass,
+        rest_delta: rest_delta,
+        rest_speed: rest_speed,
+    })
+}
+
+/// Returns the undamped angular natural frequency `omega_0 = sqrt(k / m)`.
+@budget(max_heap_allocs: 0)
+pub fn SpringSpec.natural_freq(spec: SpringSpec) -> f64 {
+    std.f64.sqrt(spec.stiffness / spec.mass)
+}
+
+/// Returns the dimensionless damping ratio `zeta = c / (2 * sqrt(k * m))`.
+@budget(max_heap_allocs: 0)
+pub fn SpringSpec.damping_ratio(spec: SpringSpec) -> f64 {
+    spec.damping / (2.0f64 * std.f64.sqrt(spec.stiffness * spec.mass))
+}
+
+/// Classifies `spec` into `.Underdamped`, `.CriticallyDamped`, or `.Overdamped`.
+@budget(max_heap_allocs: 0)
+pub fn SpringSpec.regime(spec: SpringSpec) -> SpringRegime {
+    let zeta = SpringSpec.damping_ratio(spec)
+    if std.f64.abs(zeta - 1.0f64) <= ZETA_CRIT_EPS {
+        .CriticallyDamped
+    } else if zeta < 1.0f64 {
+        .Underdamped
+    } else {
+        .Overdamped
+    }
+}
+
+/// Stateful 1D analytical spring track supporting unconditionally stable stepping
+/// and C1 velocity-preserving mid-flight retargeting.
+@derive(Eq, Show)
+pub struct SpringTrack {
+    pub value: f64,
+    pub velocity: f64,
+    pub target: f64,
+    pub spec: SpringSpec,
+    pub settled: bool,
+}
+
+/// Creates a settled `SpringTrack` at `initial` using `spec`.
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.new(initial: f64, spec: SpringSpec) -> SpringTrack {
+    let v = if std.f64.is_finite(initial) { initial } else { 0.0f64 }
+    SpringTrack { value: v, velocity: 0.0f64, target: v, spec: spec, settled: true }
+}
+
+/// Creates a settled `SpringTrack` at `initial` using a curated `preset`.
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.from_preset(initial: f64, preset: SpringPreset) -> SpringTrack {
+    SpringTrack.new(initial, SpringSpec.preset(preset))
+}
+
+/// Immediately snaps `track` to `value` with zero residual velocity.
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.snap(mut track: SpringTrack, value: f64) {
+    if !std.f64.is_finite(value) {
+        return
+    }
+    track.value = value
+    track.target = value
+    track.velocity = 0.0f64
+    track.settled = true
+}
+
+/// Retargets `track` mid-flight to `new_target` while preserving current position and velocity (C1).
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.retarget_preserving_velocity(mut track: SpringTrack, new_target: f64) {
+    if !std.f64.is_finite(new_target) {
+        return
+    }
+    track.target = new_target
+    let disp = std.f64.abs(track.value - track.target)
+    let spd = std.f64.abs(track.velocity)
+    if disp <= track.spec.rest_delta && spd <= track.spec.rest_speed {
+        track.value = track.target
+        track.velocity = 0.0f64
+        track.settled = true
+    } else {
+        track.settled = false
+    }
+}
+
+/// Retargets `track` to `new_target` and sets an exact handoff `velocity` while preserving position.
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.retarget_with_velocity(mut track: SpringTrack, new_target: f64, velocity: f64) {
+    if !std.f64.is_finite(new_target) || !std.f64.is_finite(velocity) {
+        return
+    }
+    track.target = new_target
+    track.velocity = velocity
+    let disp = std.f64.abs(track.value - track.target)
+    let spd = std.f64.abs(track.velocity)
+    if disp <= track.spec.rest_delta && spd <= track.spec.rest_speed {
+        track.value = track.target
+        track.velocity = 0.0f64
+        track.settled = true
+    } else {
+        track.settled = false
+    }
+}
+
+/// Adds `velocity_impulse` to `track.velocity` without jumping position.
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.apply_impulse(mut track: SpringTrack, velocity_impulse: f64) {
+    if !std.f64.is_finite(velocity_impulse) || velocity_impulse == 0.0f64 {
+        return
+    }
+    track.velocity += velocity_impulse
+    track.settled = false
+}
+
+/// Advances `track` by `dt` seconds via exact closed-form analytical solution for all three regimes.
+/// Unconditionally stable for arbitrarily large `dt > 0`.
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.step(mut track: SpringTrack, dt: f64) {
+    if !std.f64.is_finite(dt) || dt <= 0.0f64 || track.settled {
+        return
+    }
+    let x0 = track.value - track.target
+    let v0 = track.velocity
+    let w0 = SpringSpec.natural_freq(track.spec)
+    let zeta = SpringSpec.damping_ratio(track.spec)
+    let x_t = 0.0f64
+    let v_t = 0.0f64
+
+    if std.f64.abs(zeta - 1.0f64) <= ZETA_CRIT_EPS {
+        let exponent = (0.0f64 - w0) * dt
+        if exponent <= EXP_MIN_ARG {
+            x_t = 0.0f64
+            v_t = 0.0f64
+        } else {
+            let decay = safe_exp(exponent)
+            let a = x0
+            let b = v0 + w0 * x0
+            let poly = a + b * dt
+            x_t = decay * poly
+            v_t = decay * (b - w0 * poly)
+        }
+    } else if zeta < 1.0f64 {
+        let exponent = (0.0f64 - zeta) * w0 * dt
+        if exponent <= EXP_MIN_ARG {
+            x_t = 0.0f64
+            v_t = 0.0f64
+        } else {
+            let decay = safe_exp(exponent)
+            let wd = w0 * std.f64.sqrt(std.f64.max(0.0f64, 1.0f64 - zeta * zeta))
+            let a = x0
+            let b = (v0 + zeta * w0 * x0) / wd
+            let angle = wd * dt
+            let cs = std.f64.cos(angle)
+            let sn = std.f64.sin(angle)
+            x_t = decay * (a * cs + b * sn)
+            v_t = decay * ((b * wd - a * zeta * w0) * cs - (a * wd + b * zeta * w0) * sn)
+        }
+    } else {
+        let root = w0 * std.f64.sqrt(std.f64.max(0.0f64, zeta * zeta - 1.0f64))
+        let r1 = (0.0f64 - zeta) * w0 + root
+        let r2 = (0.0f64 - zeta) * w0 - root
+        let span = r1 - r2
+        let c1 = (v0 - r2 * x0) / span
+        let c2 = (r1 * x0 - v0) / span
+        let e1 = safe_exp(r1 * dt)
+        let e2 = safe_exp(r2 * dt)
+        x_t = c1 * e1 + c2 * e2
+        v_t = c1 * r1 * e1 + c2 * r2 * e2
+    }
+
+    if !std.f64.is_finite(x_t) || !std.f64.is_finite(v_t) {
+        track.value = track.target
+        track.velocity = 0.0f64
+        track.settled = true
+        return
+    }
+    if std.f64.abs(x_t) <= track.spec.rest_delta && std.f64.abs(v_t) <= track.spec.rest_speed {
+        track.value = track.target
+        track.velocity = 0.0f64
+        track.settled = true
+    } else {
+        track.value = track.target + x_t
+        track.velocity = v_t
+        track.settled = false
+    }
+}
+
+/// Returns `true` when `track` has settled at its target with zero residual motion.
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.is_settled(track: SpringTrack) -> bool {
+    track.settled
+}
+
+/// Returns the instantaneous total mechanical energy `0.5 * k * x^2 + 0.5 * m * v^2`.
+@budget(max_heap_allocs: 0)
+pub fn SpringTrack.energy(track: SpringTrack) -> f64 {
+    let disp = track.value - track.target
+    0.5f64 * track.spec.stiffness * disp * disp + 0.5f64 * track.spec.mass * track.velocity * track.velocity
+}
+
+// ===========================================================================
+// 2. Shared-Element Rect & Style Morphing (`MorphStyle`, `MorphElement`, `MorphStage`)
+// ===========================================================================
+
+/// Layout geometry and surface style snapshot for a morphable shared element.
+@derive(Copy, Eq, Show)
+pub struct MorphStyle {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub radius: f64,
+    pub opacity: f64,
+    pub accent_mix: f64,
+}
+
+/// Returns a zeroed `MorphStyle` at the origin.
+@budget(max_heap_allocs: 0)
+pub fn MorphStyle.zero() -> MorphStyle {
+    MorphStyle {
+        x: 0.0f64,
+        y: 0.0f64,
+        w: 0.0f64,
+        h: 0.0f64,
+        radius: 0.0f64,
+        opacity: 0.0f64,
+        accent_mix: 0.0f64,
+    }
+}
+
+/// Constructs a sanitized `MorphStyle` with non-negative geometry and `[0, 1]` opacity/accent.
+@budget(max_heap_allocs: 0)
+pub fn MorphStyle.new(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+    opacity: f64,
+    accent_mix: f64,
+) -> MorphStyle {
+    MorphStyle {
+        x: if std.f64.is_finite(x) { x } else { 0.0f64 },
+        y: if std.f64.is_finite(y) { y } else { 0.0f64 },
+        w: nonneg_f64(w),
+        h: nonneg_f64(h),
+        radius: nonneg_f64(radius),
+        opacity: clamp01(opacity),
+        accent_mix: clamp01(accent_mix),
+    }
+}
+
+/// Follow-through secondary motion state (tilt and scale impulse) for a morphing element.
+@derive(Copy, Eq, Show)
+pub struct FollowThrough {
+    pub tilt_x: f64,
+    pub tilt_y: f64,
+    pub scale_impulse: f64,
+}
+
+/// Animated shared element carrying independent geometry, opacity, and follow-through springs.
+@derive(Eq, Show)
+pub struct MorphElement {
+    pub id: u32,
+    pub active: bool,
+    pub x: SpringTrack,
+    pub y: SpringTrack,
+    pub w: SpringTrack,
+    pub h: SpringTrack,
+    pub radius: SpringTrack,
+    pub opacity: SpringTrack,
+    pub accent_mix: SpringTrack,
+    pub tilt_x: SpringTrack,
+    pub tilt_y: SpringTrack,
+    pub scale_impulse: SpringTrack,
+}
+
+/// Returns an inactive placeholder `MorphElement` slot.
+@budget(max_heap_allocs: 0)
+pub fn MorphElement.empty() -> MorphElement {
+    let sp = SpringSpec.preset(.Snappy)
+    MorphElement {
+        id: 0u32,
+        active: false,
+        x: SpringTrack.new(0.0f64, sp),
+        y: SpringTrack.new(0.0f64, sp),
+        w: SpringTrack.new(0.0f64, sp),
+        h: SpringTrack.new(0.0f64, sp),
+        radius: SpringTrack.new(0.0f64, sp),
+        opacity: SpringTrack.new(0.0f64, sp),
+        accent_mix: SpringTrack.new(0.0f64, sp),
+        tilt_x: SpringTrack.new(0.0f64, sp),
+        tilt_y: SpringTrack.new(0.0f64, sp),
+        scale_impulse: SpringTrack.new(1.0f64, sp),
+    }
+}
+
+/// Creates an active settled `MorphElement` at `initial` with separate position and opacity springs.
+@budget(max_heap_allocs: 0)
+pub fn MorphElement.new(
+    id: u32,
+    initial: MorphStyle,
+    pos_spec: SpringSpec,
+    opacity_spec: SpringSpec,
+    follow_spec: SpringSpec,
+) -> MorphElement {
+    MorphElement {
+        id: id,
+        active: true,
+        x: SpringTrack.new(initial.x, pos_spec),
+        y: SpringTrack.new(initial.y, pos_spec),
+        w: SpringTrack.new(initial.w, pos_spec),
+        h: SpringTrack.new(initial.h, pos_spec),
+        radius: SpringTrack.new(initial.radius, pos_spec),
+        opacity: SpringTrack.new(initial.opacity, opacity_spec),
+        accent_mix: SpringTrack.new(initial.accent_mix, opacity_spec),
+        tilt_x: SpringTrack.new(0.0f64, follow_spec),
+        tilt_y: SpringTrack.new(0.0f64, follow_spec),
+        scale_impulse: SpringTrack.new(1.0f64, follow_spec),
+    }
+}
+
+/// Extracts the current animated `MorphStyle` snapshot from `el`.
+@budget(max_heap_allocs: 0)
+pub fn MorphElement.current_style(el: MorphElement) -> MorphStyle {
+    MorphStyle {
+        x: el.x.value,
+        y: el.y.value,
+        w: nonneg_f64(el.w.value),
+        h: nonneg_f64(el.h.value),
+        radius: nonneg_f64(el.radius.value),
+        opacity: clamp01(el.opacity.value),
+        accent_mix: clamp01(el.accent_mix.value),
+    }
+}
+
+/// Returns `true` when all geometry, style, and follow-through tracks of `el` have settled.
+@budget(max_heap_allocs: 0)
+pub fn MorphElement.is_settled(el: MorphElement) -> bool {
+    if !el.active {
+        return true
+    }
+    el.x.settled
+        && el.y.settled
+        && el.w.settled
+        && el.h.settled
+        && el.radius.settled
+        && el.opacity.settled
+        && el.accent_mix.settled
+        && el.tilt_x.settled
+        && el.tilt_y.settled
+        && el.scale_impulse.settled
+}
+
+@budget(max_heap_allocs: 0)
+priv fn snap_element_to(mut el: MorphElement, target: MorphStyle) {
+    SpringTrack.snap(mut el.x, target.x)
+    SpringTrack.snap(mut el.y, target.y)
+    SpringTrack.snap(mut el.w, target.w)
+    SpringTrack.snap(mut el.h, target.h)
+    SpringTrack.snap(mut el.radius, target.radius)
+    SpringTrack.snap(mut el.opacity, target.opacity)
+    SpringTrack.snap(mut el.accent_mix, target.accent_mix)
+    SpringTrack.snap(mut el.tilt_x, 0.0f64)
+    SpringTrack.snap(mut el.tilt_y, 0.0f64)
+    SpringTrack.snap(mut el.scale_impulse, 1.0f64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_element(mut el: MorphElement, dt: f64) {
+    SpringTrack.step(mut el.x, dt)
+    SpringTrack.step(mut el.y, dt)
+    SpringTrack.step(mut el.w, dt)
+    SpringTrack.step(mut el.h, dt)
+    SpringTrack.step(mut el.radius, dt)
+    SpringTrack.step(mut el.opacity, dt)
+    SpringTrack.step(mut el.accent_mix, dt)
+    SpringTrack.step(mut el.tilt_x, dt)
+    SpringTrack.step(mut el.tilt_y, dt)
+    SpringTrack.step(mut el.scale_impulse, dt)
+}
+
+/// Fixed-capacity shared-element morphing stage supporting up to `MAX_ELEMENTS = 32` elements,
+/// independent position/opacity springs, follow-through tilt/scale impulses, and reduced motion.
+pub struct MorphStage {
+    pub count: u64,
+    pub reduced_motion: bool,
+    pub pos_spec: SpringSpec,
+    pub opacity_spec: SpringSpec,
+    pub follow_spec: SpringSpec,
+    pub tilt_gain: f64,
+    pub scale_gain: f64,
+    pub elements: Vec<MorphElement>,
+}
+
+/// Allocates a fixed-capacity `MorphStage` with explicit position and opacity spring specs.
+pub fn MorphStage.new(pos_spec: SpringSpec, opacity_spec: SpringSpec) -> MorphStage {
+    let elements = Vec.with_capacity(MAX_ELEMENTS)
+    for _i in 0u64..MAX_ELEMENTS {
+        elements.push(MorphElement.empty())
+    }
+    MorphStage {
+        count: 0u64,
+        reduced_motion: false,
+        pos_spec: pos_spec,
+        opacity_spec: opacity_spec,
+        follow_spec: SpringSpec.preset(.Tactile),
+        tilt_gain: DEFAULT_TILT_GAIN,
+        scale_gain: DEFAULT_SCALE_GAIN,
+        elements: elements,
+    }
+}
+
+/// Allocates a fixed-capacity `MorphStage` from curated position and opacity presets.
+pub fn MorphStage.with_presets(pos_preset: SpringPreset, opacity_preset: SpringPreset) -> MorphStage {
+    MorphStage.new(SpringSpec.preset(pos_preset), SpringSpec.preset(opacity_preset))
+}
+
+/// Clears all registered elements in `stage` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn MorphStage.clear(mut stage: MorphStage) {
+    stage.count = 0u64
+    for i in 0u64..MAX_ELEMENTS {
+        stage.elements[i] = MorphElement.empty()
+    }
+}
+
+/// Enables or disables reduced-motion instant settlement on `stage`.
+@budget(max_heap_allocs: 0)
+pub fn MorphStage.set_reduced_motion(mut stage: MorphStage, enabled: bool) {
+    stage.reduced_motion = enabled
+    if enabled {
+        for i in 0u64..stage.count {
+            let target = MorphStyle.new(
+                stage.elements[i].x.target,
+                stage.elements[i].y.target,
+                stage.elements[i].w.target,
+                stage.elements[i].h.target,
+                stage.elements[i].radius.target,
+                stage.elements[i].opacity.target,
+                stage.elements[i].accent_mix.target,
+            )
+            snap_element_to(mut stage.elements[i], target)
+        }
+    }
+}
+
+/// Looks up the slot index of registered element `id`, or returns `.None`.
+@budget(max_heap_allocs: 0)
+pub fn MorphStage.find(stage: MorphStage, id: u32) -> Option<u64> {
+    for i in 0u64..stage.count {
+        if stage.elements[i].active && stage.elements[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Registers a shared element `id` at `initial`, snapping it in place (or updating an existing `id`).
+@budget(max_heap_allocs: 0)
+pub fn MorphStage.register(mut stage: MorphStage, id: u32, initial: MorphStyle) -> Result<u64, ChoreoError> {
+    match MorphStage.find(stage, id) {
+        .Some(idx) => {
+            snap_element_to(mut stage.elements[idx], initial)
+            .Ok(idx)
+        },
+        .None => {
+            if stage.count >= MAX_ELEMENTS {
+                return .Err(.CapacityExceeded)
+            }
+            let idx = stage.count
+            stage.elements[idx] = MorphElement.new(
+                id,
+                initial,
+                stage.pos_spec,
+                stage.opacity_spec,
+                stage.follow_spec,
+            )
+            stage.count += 1u64
+            .Ok(idx)
+        },
+    }
+}
+
+/// Morphs element `id` to `target`, preserving C1 velocity and adding follow-through tilt/scale
+/// impulse (or snapping instantly when `stage.reduced_motion` is `true`).
+@budget(max_heap_allocs: 0)
+pub fn MorphStage.morph_to(mut stage: MorphStage, id: u32, target: MorphStyle) -> Result<u64, ChoreoError> {
+    let idx = match MorphStage.find(stage, id) {
+        .Some(i) => i,
+        .None => return .Err(.ElementNotFound),
+    }
+    if stage.reduced_motion {
+        snap_element_to(mut stage.elements[idx], target)
+        return .Ok(idx)
+    }
+
+    let dx = (target.x + target.w * 0.5f64) - (stage.elements[idx].x.value + stage.elements[idx].w.value * 0.5f64)
+    let dy = (target.y + target.h * 0.5f64) - (stage.elements[idx].y.value + stage.elements[idx].h.value * 0.5f64)
+    let dw = target.w - stage.elements[idx].w.value
+    let dh = target.h - stage.elements[idx].h.value
+    let travel = std.f64.sqrt(dx * dx + dy * dy + 0.25f64 * (dw * dw + dh * dh))
+
+    SpringTrack.retarget_preserving_velocity(mut stage.elements[idx].x, target.x)
+    SpringTrack.retarget_preserving_velocity(mut stage.elements[idx].y, target.y)
+    SpringTrack.retarget_preserving_velocity(mut stage.elements[idx].w, target.w)
+    SpringTrack.retarget_preserving_velocity(mut stage.elements[idx].h, target.h)
+    SpringTrack.retarget_preserving_velocity(mut stage.elements[idx].radius, target.radius)
+    SpringTrack.retarget_preserving_velocity(mut stage.elements[idx].opacity, target.opacity)
+    SpringTrack.retarget_preserving_velocity(mut stage.elements[idx].accent_mix, target.accent_mix)
+
+    let tilt_imp_x = clamp_f64(dx * stage.tilt_gain, 0.0f64 - MAX_TILT_IMPULSE, MAX_TILT_IMPULSE)
+    let tilt_imp_y = clamp_f64(dy * stage.tilt_gain, 0.0f64 - MAX_TILT_IMPULSE, MAX_TILT_IMPULSE)
+    let scale_imp = clamp_f64(travel * stage.scale_gain, 0.0f64, MAX_SCALE_IMPULSE)
+    SpringTrack.apply_impulse(mut stage.elements[idx].tilt_x, tilt_imp_x)
+    SpringTrack.apply_impulse(mut stage.elements[idx].tilt_y, tilt_imp_y)
+    SpringTrack.apply_impulse(mut stage.elements[idx].scale_impulse, scale_imp)
+
+    .Ok(idx)
+}
+
+/// Morphs element `id` to `target` while handing off explicit gesture velocity `(vx, vy)`.
+@budget(max_heap_allocs: 0)
+pub fn MorphStage.morph_to_with_velocity(
+    mut stage: MorphStage,
+    id: u32,
+    target: MorphStyle,
+    vx: f64,
+    vy: f64,
+) -> Result<u64, ChoreoError> {
+    if !std.f64.is_finite(vx) || !std.f64.is_finite(vy) {
+        return .Err(.NonFinite)
+    }
+    let idx = match MorphStage.find(stage, id) {
+        .Some(i) => i,
+        .None => return .Err(.ElementNotFound),
+    }
+    if stage.reduced_motion {
+        snap_element_to(mut stage.elements[idx], target)
+        return .Ok(idx)
+    }
+
+    SpringTrack.retarget_with_velocity(mut stage.elements[idx].x, target.x, vx)
+    SpringTrack.retarget_with_velocity(mut stage.elements[idx].y, target.y, vy)
+    SpringTrack.retarget_preserving_velocity(mut stage.elements[idx].w, target.w)
+    SpringTrack.retarget_preserving_velocity(mut stage.elements[idx].h, target.h)
+    SpringTrack.retarget_preserving_velocity(mut stage.elements[idx].radius, target.radius)
+    SpringTrack.retarget_preserving_velocity(mut stage.elements[idx].opacity, target.opacity)
+    SpringTrack.retarget_preserving_velocity(mut stage.elements[idx].accent_mix, target.accent_mix)
+
+    let tilt_imp_x = clamp_f64(vx * stage.tilt_gain * 0.1f64, 0.0f64 - MAX_TILT_IMPULSE, MAX_TILT_IMPULSE)
+    let tilt_imp_y = clamp_f64(vy * stage.tilt_gain * 0.1f64, 0.0f64 - MAX_TILT_IMPULSE, MAX_TILT_IMPULSE)
+    let speed = std.f64.sqrt(vx * vx + vy * vy)
+    let scale_imp = clamp_f64(speed * stage.scale_gain * 0.1f64, 0.0f64, MAX_SCALE_IMPULSE)
+    SpringTrack.apply_impulse(mut stage.elements[idx].tilt_x, tilt_imp_x)
+    SpringTrack.apply_impulse(mut stage.elements[idx].tilt_y, tilt_imp_y)
+    SpringTrack.apply_impulse(mut stage.elements[idx].scale_impulse, scale_imp)
+
+    .Ok(idx)
+}
+
+/// Advances all active elements in `stage` by `dt` seconds.
+@budget(max_heap_allocs: 0)
+pub fn MorphStage.step(mut stage: MorphStage, dt: f64) {
+    if !std.f64.is_finite(dt) || dt <= 0.0f64 {
+        return
+    }
+    for i in 0u64..stage.count {
+        if stage.elements[i].active {
+            if stage.reduced_motion {
+                let target = MorphStyle.new(
+                    stage.elements[i].x.target,
+                    stage.elements[i].y.target,
+                    stage.elements[i].w.target,
+                    stage.elements[i].h.target,
+                    stage.elements[i].radius.target,
+                    stage.elements[i].opacity.target,
+                    stage.elements[i].accent_mix.target,
+                )
+                snap_element_to(mut stage.elements[i], target)
+            } else {
+                step_element(mut stage.elements[i], dt)
+            }
+        }
+    }
+}
+
+/// Returns the current animated `MorphStyle` for element `id`.
+@budget(max_heap_allocs: 0)
+pub fn MorphStage.style_of(stage: MorphStage, id: u32) -> Result<MorphStyle, ChoreoError> {
+    match MorphStage.find(stage, id) {
+        .Some(idx) => .Ok(MorphElement.current_style(stage.elements[idx])),
+        .None => .Err(.ElementNotFound),
+    }
+}
+
+/// Returns the current `(vx, vy)` positional velocity of element `id`.
+@budget(max_heap_allocs: 0)
+pub fn MorphStage.velocity_of(stage: MorphStage, id: u32) -> Result<Point2D, ChoreoError> {
+    match MorphStage.find(stage, id) {
+        .Some(idx) => .Ok(Point2D.new(stage.elements[idx].x.velocity, stage.elements[idx].y.velocity)),
+        .None => .Err(.ElementNotFound),
+    }
+}
+
+/// Returns the current follow-through tilt and scale impulse state for element `id`.
+@budget(max_heap_allocs: 0)
+pub fn MorphStage.follow_through_of(stage: MorphStage, id: u32) -> Result<FollowThrough, ChoreoError> {
+    match MorphStage.find(stage, id) {
+        .Some(idx) => .Ok(FollowThrough {
+            tilt_x: stage.elements[idx].tilt_x.value,
+            tilt_y: stage.elements[idx].tilt_y.value,
+            scale_impulse: stage.elements[idx].scale_impulse.value,
+        }),
+        .None => .Err(.ElementNotFound),
+    }
+}
+
+/// Returns `true` when every registered element in `stage` has settled.
+@budget(max_heap_allocs: 0)
+pub fn MorphStage.is_settled(stage: MorphStage) -> bool {
+    for i in 0u64..stage.count {
+        if !MorphElement.is_settled(stage.elements[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// ===========================================================================
+// 3. Staggered Choreography Timeline (`CascadeGroup`, `MAX_ITEMS = 32`)
+// ===========================================================================
+
+/// Wave delay distribution strategy for staggered choreography entrances and exits.
+@derive(Copy, Eq, Show)
+pub enum StaggerPattern {
+    Linear,
+    CenterOut,
+    RadialFromCursor,
+    EaseIn,
+}
+
+/// Playback direction for a staggered cascade transition.
+@derive(Copy, Eq, Show)
+pub enum CascadeDirection {
+    Enter,
+    Exit,
+}
+
+/// Single item managed inside a `CascadeGroup` timeline.
+@derive(Eq, Show)
+pub struct CascadeItem {
+    pub id: u32,
+    pub anchor_x: f64,
+    pub anchor_y: f64,
+    pub delay_sec: f64,
+    pub started: bool,
+    pub progress: SpringTrack,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cascade_item_empty(spec: SpringSpec) -> CascadeItem {
+    CascadeItem {
+        id: 0u32,
+        anchor_x: 0.0f64,
+        anchor_y: 0.0f64,
+        delay_sec: 0.0f64,
+        started: true,
+        progress: SpringTrack.new(0.0f64, spec),
+    }
+}
+
+/// Fixed-capacity staggered choreography group (`MAX_ITEMS = 32`) driving
+/// spring-based entrance/exit progress `[0, 1]` with deterministic wave delays.
+pub struct CascadeGroup {
+    pub count: u64,
+    pub pattern: StaggerPattern,
+    pub direction: CascadeDirection,
+    pub step_delay_sec: f64,
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub elapsed_sec: f64,
+    pub reduced_motion: bool,
+    pub spring_spec: SpringSpec,
+    pub items: Vec<CascadeItem>,
+}
+
+/// Allocates a fixed-capacity `CascadeGroup` driven by `spring_spec`.
+pub fn CascadeGroup.new(spring_spec: SpringSpec) -> CascadeGroup {
+    let items = Vec.with_capacity(MAX_ITEMS)
+    for _i in 0u64..MAX_ITEMS {
+        items.push(cascade_item_empty(spring_spec))
+    }
+    CascadeGroup {
+        count: 0u64,
+        pattern: .Linear,
+        direction: .Enter,
+        step_delay_sec: 0.03f64,
+        origin_x: 0.0f64,
+        origin_y: 0.0f64,
+        elapsed_sec: 0.0f64,
+        reduced_motion: false,
+        spring_spec: spring_spec,
+        items: items,
+    }
+}
+
+/// Allocates a fixed-capacity `CascadeGroup` from a curated `SpringPreset`.
+pub fn CascadeGroup.from_preset(preset: SpringPreset) -> CascadeGroup {
+    CascadeGroup.new(SpringSpec.preset(preset))
+}
+
+/// Clears all items in `group` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn CascadeGroup.clear(mut group: CascadeGroup) {
+    group.count = 0u64
+    group.elapsed_sec = 0.0f64
+    for i in 0u64..MAX_ITEMS {
+        group.items[i] = cascade_item_empty(group.spring_spec)
+    }
+}
+
+/// Appends an item `(id, anchor_x, anchor_y)` initialized at progress `0.0`.
+@budget(max_heap_allocs: 0)
+pub fn CascadeGroup.push_item(
+    mut group: CascadeGroup,
+    id: u32,
+    anchor_x: f64,
+    anchor_y: f64,
+) -> Result<u64, ChoreoError> {
+    if !std.f64.is_finite(anchor_x) || !std.f64.is_finite(anchor_y) {
+        return .Err(.NonFinite)
+    }
+    if group.count >= MAX_ITEMS {
+        return .Err(.CapacityExceeded)
+    }
+    let idx = group.count
+    group.items[idx] = CascadeItem {
+        id: id,
+        anchor_x: anchor_x,
+        anchor_y: anchor_y,
+        delay_sec: 0.0f64,
+        started: true,
+        progress: SpringTrack.new(0.0f64, group.spring_spec),
+    }
+    group.count += 1u64
+    .Ok(idx)
+}
+
+/// Updates the spatial anchor `(anchor_x, anchor_y)` for item `index`.
+@budget(max_heap_allocs: 0)
+pub fn CascadeGroup.set_anchor(
+    mut group: CascadeGroup,
+    index: u64,
+    anchor_x: f64,
+    anchor_y: f64,
+) -> Result<u64, ChoreoError> {
+    if !std.f64.is_finite(anchor_x) || !std.f64.is_finite(anchor_y) {
+        return .Err(.NonFinite)
+    }
+    if index >= group.count {
+        return .Err(.IndexOutOfBounds)
+    }
+    group.items[index].anchor_x = anchor_x
+    group.items[index].anchor_y = anchor_y
+    .Ok(index)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cascade_target_value(dir: CascadeDirection) -> f64 {
+    match dir {
+        .Enter => 1.0f64,
+        .Exit => 0.0f64,
+    }
+}
+
+/// Enables or disables reduced-motion instant settle on `group`.
+@budget(max_heap_allocs: 0)
+pub fn CascadeGroup.set_reduced_motion(mut group: CascadeGroup, enabled: bool) {
+    group.reduced_motion = enabled
+    if enabled {
+        let target = cascade_target_value(group.direction)
+        for i in 0u64..group.count {
+            SpringTrack.snap(mut group.items[i].progress, target)
+            group.items[i].started = true
+        }
+    }
+}
+
+/// Triggers an entrance or exit wave across all registered items using `pattern`.
+@budget(max_heap_allocs: 0)
+pub fn CascadeGroup.trigger(
+    mut group: CascadeGroup,
+    direction: CascadeDirection,
+    pattern: StaggerPattern,
+    step_delay_sec: f64,
+    origin_x: f64,
+    origin_y: f64,
+) -> Result<u64, ChoreoError> {
+    if !std.f64.is_finite(step_delay_sec) || !std.f64.is_finite(origin_x) || !std.f64.is_finite(origin_y) {
+        return .Err(.NonFinite)
+    }
+    if step_delay_sec < 0.0f64 {
+        return .Err(.InvalidParam)
+    }
+    group.direction = direction
+    group.pattern = pattern
+    group.step_delay_sec = step_delay_sec
+    group.origin_x = origin_x
+    group.origin_y = origin_y
+    group.elapsed_sec = 0.0f64
+
+    let n = group.count
+    if n == 0u64 {
+        return .Ok(0u64)
+    }
+    let target = cascade_target_value(direction)
+    let total_span = if n > 1u64 { (n - 1u64).to_f64() * step_delay_sec } else { 0.0f64 }
+    let max_dist = 0.0f64
+    if pattern == .RadialFromCursor {
+        for i in 0u64..n {
+            let dx = group.items[i].anchor_x - origin_x
+            let dy = group.items[i].anchor_y - origin_y
+            let d = std.f64.sqrt(dx * dx + dy * dy)
+            if d > max_dist {
+                max_dist = d
+            }
+        }
+    }
+    let center = (n - 1u64).to_f64() * 0.5f64
+    let ease_denom = std.f64.exp(EASE_IN_STEEPNESS) - 1.0f64
+
+    for i in 0u64..n {
+        let ax = group.items[i].anchor_x
+        let ay = group.items[i].anchor_y
+        let delay = match pattern {
+            .Linear => i.to_f64() * step_delay_sec,
+            .CenterOut => std.f64.abs(i.to_f64() - center) * step_delay_sec,
+            .RadialFromCursor => {
+                if max_dist <= 1.0e-12f64 {
+                    0.0f64
+                } else {
+                    let dx = ax - origin_x
+                    let dy = ay - origin_y
+                    let d = std.f64.sqrt(dx * dx + dy * dy)
+                    (d / max_dist) * total_span
+                }
+            },
+            .EaseIn => {
+                if n <= 1u64 {
+                    0.0f64
+                } else {
+                    let u = i.to_f64() / (n - 1u64).to_f64()
+                    ((std.f64.exp(EASE_IN_STEEPNESS * u) - 1.0f64) / ease_denom) * total_span
+                }
+            },
+        }
+        group.items[i].delay_sec = delay
+        if group.reduced_motion {
+            SpringTrack.snap(mut group.items[i].progress, target)
+            group.items[i].started = true
+        } else if delay <= 0.0f64 {
+            SpringTrack.retarget_preserving_velocity(mut group.items[i].progress, target)
+            group.items[i].started = true
+        } else {
+            group.items[i].started = false
+        }
+    }
+    .Ok(n)
+}
+
+/// Advances the cascade clock and all item springs by `dt` seconds with exact delay crossing.
+@budget(max_heap_allocs: 0)
+pub fn CascadeGroup.step(mut group: CascadeGroup, dt: f64) {
+    if !std.f64.is_finite(dt) || dt <= 0.0f64 {
+        return
+    }
+    let t_prev = group.elapsed_sec
+    let t_next = t_prev + dt
+    group.elapsed_sec = t_next
+    let target = cascade_target_value(group.direction)
+
+    for i in 0u64..group.count {
+        if group.reduced_motion {
+            SpringTrack.snap(mut group.items[i].progress, target)
+            group.items[i].started = true
+        } else if !group.items[i].started {
+            let delay = group.items[i].delay_sec
+            if t_next >= delay {
+                let pre_dt = delay - t_prev
+                if pre_dt > 0.0f64 && !group.items[i].progress.settled {
+                    SpringTrack.step(mut group.items[i].progress, pre_dt)
+                }
+                group.items[i].started = true
+                SpringTrack.retarget_preserving_velocity(mut group.items[i].progress, target)
+                let post_dt = t_next - delay
+                if post_dt > 0.0f64 {
+                    SpringTrack.step(mut group.items[i].progress, post_dt)
+                }
+            } else if !group.items[i].progress.settled {
+                SpringTrack.step(mut group.items[i].progress, dt)
+            }
+        } else {
+            SpringTrack.step(mut group.items[i].progress, dt)
+        }
+    }
+}
+
+/// Returns the clamped `[0.0, 1.0]` entrance/exit progress for item `index`.
+@budget(max_heap_allocs: 0)
+pub fn CascadeGroup.progress_of(group: CascadeGroup, index: u64) -> Result<f64, ChoreoError> {
+    if index >= group.count {
+        return .Err(.IndexOutOfBounds)
+    }
+    .Ok(clamp01(group.items[index].progress.value))
+}
+
+/// Returns the unclamped spring progress for item `index` (preserving underdamped bounce).
+@budget(max_heap_allocs: 0)
+pub fn CascadeGroup.raw_progress_of(group: CascadeGroup, index: u64) -> Result<f64, ChoreoError> {
+    if index >= group.count {
+        return .Err(.IndexOutOfBounds)
+    }
+    .Ok(group.items[index].progress.value)
+}
+
+/// Returns the computed wave delay in seconds for item `index`.
+@budget(max_heap_allocs: 0)
+pub fn CascadeGroup.delay_of(group: CascadeGroup, index: u64) -> Result<f64, ChoreoError> {
+    if index >= group.count {
+        return .Err(.IndexOutOfBounds)
+    }
+    .Ok(group.items[index].delay_sec)
+}
+
+/// Returns `true` when all cascade items have triggered and settled at their target.
+@budget(max_heap_allocs: 0)
+pub fn CascadeGroup.is_settled(group: CascadeGroup) -> bool {
+    for i in 0u64..group.count {
+        if !group.items[i].started || !group.items[i].progress.settled {
+            return false
+        }
+    }
+    true
+}
+
+// ===========================================================================
+// 4. Gesture Velocity Tracker, Inertial Projection & Rubber-Band Resistance
+// ===========================================================================
+
+/// Projects the resting position after natural exponential friction decay `dv/dt = -decel * v`.
+/// Closed-form integral: `pos + vel / decel` for positive `decel` (`1/s`).
+@budget(max_heap_allocs: 0)
+pub fn project_landing(pos: f64, vel: f64, decel: f64) -> f64 {
+    if !std.f64.is_finite(pos) {
+        return 0.0f64
+    }
+    if !std.f64.is_finite(vel) || !std.f64.is_finite(decel) || decel <= 0.0f64 {
+        return pos
+    }
+    pos + vel / decel
+}
+
+/// Evaluates the inertial position at time `t >= 0` under natural exponential friction decay.
+@budget(max_heap_allocs: 0)
+pub fn inertial_position(pos: f64, vel: f64, decel: f64, t: f64) -> f64 {
+    if !std.f64.is_finite(pos) {
+        return 0.0f64
+    }
+    if !std.f64.is_finite(vel) || !std.f64.is_finite(decel) || !std.f64.is_finite(t) || decel <= 0.0f64 || t <= 0.0f64 {
+        return pos
+    }
+    pos + (vel / decel) * (1.0f64 - safe_exp((0.0f64 - decel) * t))
+}
+
+/// Evaluates the remaining inertial velocity at time `t >= 0` under exponential friction decay.
+@budget(max_heap_allocs: 0)
+pub fn inertial_velocity(vel: f64, decel: f64, t: f64) -> f64 {
+    if !std.f64.is_finite(vel) || !std.f64.is_finite(decel) || !std.f64.is_finite(t) || decel <= 0.0f64 || t <= 0.0f64 {
+        return if std.f64.is_finite(vel) { vel } else { 0.0f64 }
+    }
+    vel * safe_exp((0.0f64 - decel) * t)
+}
+
+/// Converts a per-millisecond deceleration rate `rate_per_ms` in `(0, 1)` (e.g. `0.998`)
+/// to its equivalent continuous friction decay rate `decel` (`1/s`).
+@budget(max_heap_allocs: 0)
+pub fn decel_from_rate_per_ms(rate_per_ms: f64) -> Result<f64, ChoreoError> {
+    if !std.f64.is_finite(rate_per_ms) {
+        return .Err(.NonFinite)
+    }
+    if rate_per_ms <= 0.0f64 || rate_per_ms >= 1.0f64 {
+        return .Err(.InvalidParam)
+    }
+    .Ok((0.0f64 - 1000.0f64) * std.f64.ln(rate_per_ms))
+}
+
+/// Projects the resting position using a per-millisecond deceleration rate `d in (0, 1)`
+/// via the classic discrete fluid-scroll formula `pos + (vel / 1000) * d / (1 - d)`.
+@budget(max_heap_allocs: 0)
+pub fn project_landing_rate(pos: f64, vel: f64, rate_per_ms: f64) -> f64 {
+    if !std.f64.is_finite(pos) {
+        return 0.0f64
+    }
+    if !std.f64.is_finite(vel) || !std.f64.is_finite(rate_per_ms) || rate_per_ms <= 0.0f64 || rate_per_ms >= 1.0f64 {
+        return pos
+    }
+    pos + (vel / 1000.0f64) * rate_per_ms / (1.0f64 - rate_per_ms)
+}
+
+/// Applies hyperbolic rubber-band boundary resistance to an overscroll `offset`.
+/// Strictly monotonic, odd-symmetric, slope `c` at `0`, asymptotically bounded by `(-limit, limit)`.
+@budget(max_heap_allocs: 0)
+pub fn rubber_band(offset: f64, limit: f64, c: f64) -> f64 {
+    if !std.f64.is_finite(offset) || !std.f64.is_finite(limit) || !std.f64.is_finite(c) {
+        return 0.0f64
+    }
+    if limit <= 0.0f64 || c <= 0.0f64 || offset == 0.0f64 {
+        return 0.0f64
+    }
+    let sign = if offset < 0.0f64 { -1.0f64 } else { 1.0f64 }
+    let mag = std.f64.abs(offset)
+    let res = (mag * c * limit) / (limit + c * mag)
+    sign * res
+}
+
+/// Clamps `value` into `[min_bound, max_bound]` with soft hyperbolic rubber-band resistance outside.
+@budget(max_heap_allocs: 0)
+pub fn rubber_band_clamp(value: f64, min_bound: f64, max_bound: f64, limit: f64, c: f64) -> f64 {
+    if !std.f64.is_finite(value) || !std.f64.is_finite(min_bound) || !std.f64.is_finite(max_bound) {
+        return 0.0f64
+    }
+    if value < min_bound {
+        min_bound + rubber_band(value - min_bound, limit, c)
+    } else if value > max_bound {
+        max_bound + rubber_band(value - max_bound, limit, c)
+    } else {
+        value
+    }
+}
+
+/// Fixed-capacity exponential-weighted ring-buffer pointer velocity tracker (`GESTURE_RING_CAPACITY = 16`).
+pub struct GestureTracker {
+    pub head: u64,
+    pub len: u64,
+    pub active: bool,
+    pub alpha: f64,
+    pub max_window_sec: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub last_x: f64,
+    pub last_y: f64,
+    pub last_t: f64,
+    pub samples_x: Vec<f64>,
+    pub samples_y: Vec<f64>,
+    pub samples_t: Vec<f64>,
+}
+
+/// Allocates a fixed-capacity `GestureTracker` with default recency weighting.
+pub fn GestureTracker.new() -> GestureTracker {
+    GestureTracker {
+        head: 0u64,
+        len: 0u64,
+        active: false,
+        alpha: DEFAULT_GESTURE_ALPHA,
+        max_window_sec: DEFAULT_GESTURE_WINDOW_SEC,
+        vx: 0.0f64,
+        vy: 0.0f64,
+        last_x: 0.0f64,
+        last_y: 0.0f64,
+        last_t: 0.0f64,
+        samples_x: Vec.filled(GESTURE_RING_CAPACITY, 0.0f64),
+        samples_y: Vec.filled(GESTURE_RING_CAPACITY, 0.0f64),
+        samples_t: Vec.filled(GESTURE_RING_CAPACITY, 0.0f64),
+    }
+}
+
+/// Allocates a `GestureTracker` with validated smoothing `alpha` in `(0, 1]` and positive `max_window_sec`.
+pub fn GestureTracker.with_config(alpha: f64, max_window_sec: f64) -> Result<GestureTracker, ChoreoError> {
+    if !std.f64.is_finite(alpha) || !std.f64.is_finite(max_window_sec) {
+        return .Err(.NonFinite)
+    }
+    if alpha <= 0.0f64 || alpha > 1.0f64 || max_window_sec <= 0.0f64 {
+        return .Err(.InvalidParam)
+    }
+    let t = GestureTracker.new()
+    t.alpha = alpha
+    t.max_window_sec = max_window_sec
+    .Ok(t)
+}
+
+/// Resets the gesture sample ring buffer and velocity estimate with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn GestureTracker.reset(mut tracker: GestureTracker) {
+    tracker.head = 0u64
+    tracker.len = 0u64
+    tracker.active = false
+    tracker.vx = 0.0f64
+    tracker.vy = 0.0f64
+    tracker.last_x = 0.0f64
+    tracker.last_y = 0.0f64
+    tracker.last_t = 0.0f64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ring_slot(head: u64, offset: u64) -> u64 {
+    (head + offset) % GESTURE_RING_CAPACITY
+}
+
+@budget(max_heap_allocs: 0)
+priv fn recompute_gesture_velocity(mut tracker: GestureTracker) {
+    if tracker.len < 2u64 {
+        tracker.vx = 0.0f64
+        tracker.vy = 0.0f64
+        return
+    }
+    let now_t = tracker.last_t
+    let tau = std.f64.max(1.0e-4f64, tracker.max_window_sec * (1.05f64 - tracker.alpha) * 0.35f64)
+    let w_sum = 0.0f64
+    let vx_sum = 0.0f64
+    let vy_sum = 0.0f64
+
+    let seg_count = tracker.len - 1u64
+    for s in 0u64..seg_count {
+        let i0 = ring_slot(tracker.head, s)
+        let i1 = ring_slot(tracker.head, s + 1u64)
+        let t0 = tracker.samples_t[i0]
+        let t1 = tracker.samples_t[i1]
+        let age = now_t - t1
+        let dt = t1 - t0
+        if age <= tracker.max_window_sec && dt > 1.0e-6f64 {
+            let svx = (tracker.samples_x[i1] - tracker.samples_x[i0]) / dt
+            let svy = (tracker.samples_y[i1] - tracker.samples_y[i0]) / dt
+            let recency = safe_exp((0.0f64 - age) / tau)
+            let weight = recency * dt
+            w_sum += weight
+            vx_sum += svx * weight
+            vy_sum += svy * weight
+        }
+    }
+
+    if w_sum > 1.0e-12f64 {
+        tracker.vx = vx_sum / w_sum
+        tracker.vy = vy_sum / w_sum
+    } else {
+        tracker.vx = 0.0f64
+        tracker.vy = 0.0f64
+    }
+}
+
+/// Starts a new pointer gesture at `(x, y)` at timestamp `time_sec`.
+@budget(max_heap_allocs: 0)
+pub fn GestureTracker.begin(
+    mut tracker: GestureTracker,
+    x: f64,
+    y: f64,
+    time_sec: f64,
+) -> Result<u64, ChoreoError> {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(time_sec) {
+        return .Err(.NonFinite)
+    }
+    GestureTracker.reset(mut tracker)
+    tracker.active = true
+    tracker.samples_x[0u64] = x
+    tracker.samples_y[0u64] = y
+    tracker.samples_t[0u64] = time_sec
+    tracker.head = 0u64
+    tracker.len = 1u64
+    tracker.last_x = x
+    tracker.last_y = y
+    tracker.last_t = time_sec
+    .Ok(1u64)
+}
+
+/// Records pointer sample `(x, y, time_sec)` into the fixed ring buffer and updates velocity.
+@budget(max_heap_allocs: 0)
+pub fn GestureTracker.push_sample(
+    mut tracker: GestureTracker,
+    x: f64,
+    y: f64,
+    time_sec: f64,
+) -> Result<u64, ChoreoError> {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(time_sec) {
+        return .Err(.NonFinite)
+    }
+    if tracker.len == 0u64 {
+        return GestureTracker.begin(mut tracker, x, y, time_sec)
+    }
+    if time_sec < tracker.last_t {
+        return .Err(.InvalidParam)
+    }
+    let write_idx = if tracker.len < GESTURE_RING_CAPACITY {
+        let idx = ring_slot(tracker.head, tracker.len)
+        tracker.len += 1u64
+        idx
+    } else {
+        let idx = tracker.head
+        tracker.head = (tracker.head + 1u64) % GESTURE_RING_CAPACITY
+        idx
+    }
+    tracker.samples_x[write_idx] = x
+    tracker.samples_y[write_idx] = y
+    tracker.samples_t[write_idx] = time_sec
+    tracker.last_x = x
+    tracker.last_y = y
+    tracker.last_t = time_sec
+    tracker.active = true
+    recompute_gesture_velocity(mut tracker)
+    .Ok(tracker.len)
+}
+
+/// Ends an active pointer gesture while preserving the estimated release velocity.
+@budget(max_heap_allocs: 0)
+pub fn GestureTracker.end(mut tracker: GestureTracker) -> Point2D {
+    tracker.active = false
+    Point2D.new(tracker.vx, tracker.vy)
+}
+
+/// Returns the current exponentially weighted pointer velocity `(vx, vy)` in units/sec.
+@budget(max_heap_allocs: 0)
+pub fn GestureTracker.velocity(tracker: GestureTracker) -> Point2D {
+    Point2D.new(tracker.vx, tracker.vy)
+}
+
+/// Returns the scalar pointer speed in units/sec.
+@budget(max_heap_allocs: 0)
+pub fn GestureTracker.speed(tracker: GestureTracker) -> f64 {
+    Point2D.length(GestureTracker.velocity(tracker))
+}
+
+/// Projects the 2D inertial landing point from the latest pointer position and velocity.
+@budget(max_heap_allocs: 0)
+pub fn GestureTracker.project(tracker: GestureTracker, decel: f64) -> Point2D {
+    Point2D.new(
+        project_landing(tracker.last_x, tracker.vx, decel),
+        project_landing(tracker.last_y, tracker.vy, decel),
+    )
+}
+
+/// Hands off the tracker's current release velocity into a 2D pair of springs retargeted to `(tx, ty)`.
+@budget(max_heap_allocs: 0)
+pub fn GestureTracker.handoff_springs(
+    tracker: GestureTracker,
+    mut sx: SpringTrack,
+    mut sy: SpringTrack,
+    target_x: f64,
+    target_y: f64,
+) {
+    SpringTrack.retarget_with_velocity(mut sx, target_x, tracker.vx)
+    SpringTrack.retarget_with_velocity(mut sy, target_y, tracker.vy)
+}
+
+// ===========================================================================
+// 5. Unified Motion Choreography Rig & Telemetry
+// ===========================================================================
+
+/// Unified motion choreography rig combining shared-element morphing, staggered cascades,
+/// and velocity-preserving gesture tracking in fixed preallocated buffers.
+pub struct MotionChoreo {
+    pub morph: MorphStage,
+    pub cascade: CascadeGroup,
+    pub gesture: GestureTracker,
+    pub frame_count: u64,
+    pub elapsed_sec: f64,
+    pub reduced_motion: bool,
+}
+
+/// Allocates a `MotionChoreo` rig with default `.Fluid`, `.Snappy`, and `.Tactile` curves.
+pub fn MotionChoreo.new() -> MotionChoreo {
+    MotionChoreo {
+        morph: MorphStage.with_presets(.Fluid, .Snappy),
+        cascade: CascadeGroup.from_preset(.Snappy),
+        gesture: GestureTracker.new(),
+        frame_count: 0u64,
+        elapsed_sec: 0.0f64,
+        reduced_motion: false,
+    }
+}
+
+/// Allocates a `MotionChoreo` rig from explicit presets for morph geometry, opacity, and cascades.
+pub fn MotionChoreo.with_presets(
+    pos_preset: SpringPreset,
+    opacity_preset: SpringPreset,
+    cascade_preset: SpringPreset,
+) -> MotionChoreo {
+    MotionChoreo {
+        morph: MorphStage.with_presets(pos_preset, opacity_preset),
+        cascade: CascadeGroup.from_preset(cascade_preset),
+        gesture: GestureTracker.new(),
+        frame_count: 0u64,
+        elapsed_sec: 0.0f64,
+        reduced_motion: false,
+    }
+}
+
+/// Enables or disables reduced-motion mode across the entire choreography rig.
+@budget(max_heap_allocs: 0)
+pub fn MotionChoreo.set_reduced_motion(mut choreo: MotionChoreo, enabled: bool) {
+    choreo.reduced_motion = enabled
+    MorphStage.set_reduced_motion(mut choreo.morph, enabled)
+    CascadeGroup.set_reduced_motion(mut choreo.cascade, enabled)
+}
+
+/// Resets all morph slots, cascade items, gesture samples, and frame counters with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn MotionChoreo.clear(mut choreo: MotionChoreo) {
+    MorphStage.clear(mut choreo.morph)
+    CascadeGroup.clear(mut choreo.cascade)
+    GestureTracker.reset(mut choreo.gesture)
+    choreo.frame_count = 0u64
+    choreo.elapsed_sec = 0.0f64
+}
+
+/// Advances all morph elements and staggered cascades in `choreo` by `dt` seconds.
+@budget(max_heap_allocs: 0)
+pub fn MotionChoreo.step(mut choreo: MotionChoreo, dt: f64) {
+    if !std.f64.is_finite(dt) || dt <= 0.0f64 {
+        return
+    }
+    MorphStage.step(mut choreo.morph, dt)
+    CascadeGroup.step(mut choreo.cascade, dt)
+    choreo.frame_count += 1u64
+    choreo.elapsed_sec += dt
+}
+
+/// Returns `true` when every morph element, cascade item, and active gesture in `choreo` is settled.
+@budget(max_heap_allocs: 0)
+pub fn choreo_is_settled(choreo: MotionChoreo) -> bool {
+    !choreo.gesture.active
+        && MorphStage.is_settled(choreo.morph)
+        && CascadeGroup.is_settled(choreo.cascade)
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u64(h: u64, x: u64) -> u64 {
+    let acc = h
+    acc ^= x & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 8u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 16u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 24u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 32u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 40u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 48u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 56u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn canonical_f64_bits(v: f64) -> u64 {
+    if !std.f64.is_finite(v) {
+        0x7FF8000000000000u64
+    } else if v == 0.0f64 {
+        0u64
+    } else {
+        v.to_bits()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_spring(h: u64, s: SpringTrack) -> u64 {
+    let acc = fnv_mix_u64(h, canonical_f64_bits(s.value))
+    acc = fnv_mix_u64(acc, canonical_f64_bits(s.velocity))
+    acc = fnv_mix_u64(acc, canonical_f64_bits(s.target))
+    fnv_mix_u64(acc, if s.settled { 1u64 } else { 0u64 })
+}
+
+/// Computes a deterministic 64-bit FNV-1a state hash over all morphs, cascades, and gestures.
+@budget(max_heap_allocs: 0)
+pub fn choreo_state_hash(choreo: MotionChoreo) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, choreo.frame_count)
+    h = fnv_mix_u64(h, canonical_f64_bits(choreo.elapsed_sec))
+    h = fnv_mix_u64(h, if choreo.reduced_motion { 1u64 } else { 0u64 })
+
+    h = fnv_mix_u64(h, choreo.morph.count)
+    for i in 0u64..choreo.morph.count {
+        h = fnv_mix_u64(h, choreo.morph.elements[i].id.to_u64())
+        h = fnv_mix_u64(h, if choreo.morph.elements[i].active { 1u64 } else { 0u64 })
+        h = fnv_mix_spring(h, choreo.morph.elements[i].x)
+        h = fnv_mix_spring(h, choreo.morph.elements[i].y)
+        h = fnv_mix_spring(h, choreo.morph.elements[i].w)
+        h = fnv_mix_spring(h, choreo.morph.elements[i].h)
+        h = fnv_mix_spring(h, choreo.morph.elements[i].radius)
+        h = fnv_mix_spring(h, choreo.morph.elements[i].opacity)
+        h = fnv_mix_spring(h, choreo.morph.elements[i].accent_mix)
+        h = fnv_mix_spring(h, choreo.morph.elements[i].tilt_x)
+        h = fnv_mix_spring(h, choreo.morph.elements[i].tilt_y)
+        h = fnv_mix_spring(h, choreo.morph.elements[i].scale_impulse)
+    }
+
+    h = fnv_mix_u64(h, choreo.cascade.count)
+    h = fnv_mix_u64(h, canonical_f64_bits(choreo.cascade.elapsed_sec))
+    for i in 0u64..choreo.cascade.count {
+        h = fnv_mix_u64(h, choreo.cascade.items[i].id.to_u64())
+        h = fnv_mix_u64(h, canonical_f64_bits(choreo.cascade.items[i].delay_sec))
+        h = fnv_mix_u64(h, if choreo.cascade.items[i].started { 1u64 } else { 0u64 })
+        h = fnv_mix_spring(h, choreo.cascade.items[i].progress)
+    }
+
+    h = fnv_mix_u64(h, choreo.gesture.len)
+    h = fnv_mix_u64(h, if choreo.gesture.active { 1u64 } else { 0u64 })
+    h = fnv_mix_u64(h, canonical_f64_bits(choreo.gesture.vx))
+    h = fnv_mix_u64(h, canonical_f64_bits(choreo.gesture.vy))
+    h = fnv_mix_u64(h, canonical_f64_bits(choreo.gesture.last_x))
+    h = fnv_mix_u64(h, canonical_f64_bits(choreo.gesture.last_y))
+    h
+}
+
+/// Computes the exact preallocated memory footprint in bytes of `choreo`.
+@budget(max_heap_allocs: 0)
+pub fn choreo_footprint_bytes(choreo: MotionChoreo) -> u64 {
+    // SpringSpec: 5 * f64 = 40B; SpringTrack: 3 * f64 + SpringSpec (40B) + bool (8B padded) = 72B.
+    let spring_track_bytes = 72u64
+    // MorphElement: id + active (8B) + 10 * SpringTrack (720B) = 728B.
+    let morph_bytes = 160u64 + MAX_ELEMENTS * (8u64 + 10u64 * spring_track_bytes)
+    // CascadeItem: id + started (8B) + 3 * f64 (24B) + SpringTrack (72B) = 104B.
+    let cascade_bytes = 128u64 + MAX_ITEMS * (32u64 + spring_track_bytes)
+    // GestureTracker: header (96B) + 3 * GESTURE_RING_CAPACITY * f64 (384B).
+    let gesture_bytes = 96u64 + GESTURE_RING_CAPACITY * 24u64
+    let header_bytes = if choreo.frame_count >= 0u64 { 32u64 } else { 32u64 }
+    header_bytes + morph_bytes + cascade_bytes + gesture_bytes
+}
