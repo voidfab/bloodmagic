@@ -100,6 +100,7 @@
     { slug: "web_magic_page", title: "Magic Page", pkg: "bm_magic_motion", desc: "4-page kinetic console: ARM wavefront, Swarm, Meridian Island & HALFTONE FanDial." },
     { slug: "web_history_studio", title: "Survey History", pkg: "bm_map_time", desc: "Compare two flights, play a season of satellite views or trace the construction of a six-level station." },
     { slug: "web_signals_studio", title: "Field Signals", pkg: "bm_map_signals", desc: "Slice a weather radar volume, follow the Toutle River gauges or inspect your own sensor logs." },
+    { slug: "web_schematic_studio", title: "Schematic Studio", pkg: "bm_schematic", desc: "Measure moving parts, cut a local OBJ or STL, print an assembly drawing and follow Cassini’s final orbits." },
     { slug: "web_strata_studio", title: "Strata Studio", pkg: "bm_strata", desc: "Inspect terrain, towers, station devices and globe routes. Draw an elevation section and export a vector print." },
     { slug: "web_blueprint_studio", title: "Blueprint Studio", pkg: "bm_map_plans", desc: "Explore a six-level wireframe over surveyed terrain. Inspect smart devices and doors, trace plans and export a drawing set." },
     { slug: "web_map_studio", title: "Map Atlas Studio", pkg: "bm_map_tiles", desc: "Trace walking routes, measure boundaries and inspect offline vector tiles. Explore Earth, stars, field imagery, survey control and LiDAR." },
@@ -245,9 +246,15 @@
     return [...start, indent(layers.length) + "let contrast = bm_effects.check_theme_contrast()?", ...end].join("\n");
   }
 
+  // A design preview can pass its last settings into the full studio.
+  // Keep this local to the current Storybook tab.
+  const launchSettings = new Map();
   function studioUrl(slug, mode) {
     const query = new URLSearchParams();
-    if (Number.isInteger(mode)) query.set("mode", mode);
+    if (Number.isInteger(mode)) {
+      query.set("mode", mode);
+      for (const [key,value] of Object.entries(launchSettings.get(slug) || {})) query.set(key,value);
+    }
     if (slug === "web_blueprint_studio") query.set("site", "campus");
     if (state.edges !== "square") query.set("edges", state.edges);
     if (resolvedTheme().reduced) query.set("reduced", "1");
@@ -512,6 +519,11 @@
     el("preview-hash").title = "Compare panels using the native FNV-1a reference";
     el("preview-label").textContent = StoryPreview.mount(stage, { ...story, code }, res, {
       open: () => setView("studio"), copyText, contrastRatio,
+      initial: launchSettings.get(story.studio),
+      setLaunch(settings) {
+        launchSettings.set(story.studio,settings);
+        el("btn-open-studio").href = studioUrl(story.studio, StudioAvailability.entryMode(story.name));
+      },
       onChange: () => { el("api-code").textContent = snippetFor(story, res); }
     });
   }

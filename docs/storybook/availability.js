@@ -273,7 +273,7 @@ const StudioAvailability = (() => {
 
   // Some studios open on a different tool than their primary package.
   function entryMode(name) {
-    return { bm_map_tiles: 9, bm_materials: 1, bm_synth_dsp: 1, bm_media_ingest: 1 }[name];
+    return { bm_schematic: 2, bm_map_tiles: 9, bm_materials: 1, bm_synth_dsp: 1, bm_media_ingest: 1 }[name];
   }
 
   return { forStory, entryMode };

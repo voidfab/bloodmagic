@@ -169,11 +169,11 @@ async function main() {
         const mode = new URL(url).searchParams.get("mode");
         if (mode !== null) {
           await page.waitForFunction(index => {
-            const tabs = document.querySelectorAll('.tabs [role="tab"], .mode-btn, .page-btn');
+            const tabs = document.querySelectorAll('.tabs [role="tab"], .mode-btn, .page-btn, nav button[data-mode]');
             // IDs are stable across layouts. Map Atlas places its newer
             // LiDAR and Control tabs before Globe and Galaxy.
             const tab = [...tabs].find(t => t.dataset.mode === String(index)) || tabs[index];
-            if (tab) return tab.matches('[aria-selected="true"], .active');
+            if (tab) return tab.matches('[aria-selected="true"], [aria-current="true"], .active');
             return index === 1 && document.querySelector("#btn-pt-stage")?.classList.contains("active");
           }, Number(mode));
         }

@@ -414,6 +414,62 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
     signalsDrawing(ctx,c,Math.round(316+146*Math.sin(.47*t)));
   } else if (id === "history_studio") {
     historyDrawing(ctx,c,0,section.length-1,Math.round(43+29*Math.sin(.46*t)));
+  } else if (id === "schematic_studio") {
+    grid();
+    const aperture = 22 + 15*Math.sin(t*.84);
+    const swing = Math.asin(aperture/64);
+    function ring(r, ink, weight = .9, x = 0, y = 0) {
+      ctx.beginPath(); ctx.arc(x,y,r,0,TAU);
+      ctx.strokeStyle = ink; ctx.lineWidth = weight; ctx.stroke();
+    }
+    ctx.save();
+    ctx.translate(121,87);
+    for (let i=0; i<120; i++) {
+      const r = i%10 ? 79 : 75;
+      rect(-.4,r,.8,82-r,i%10 ? muted : text);
+      ctx.rotate(TAU/120);
+    }
+    for (const r of [52,55,65,66,72,73]) ring(r,text,r===72?1.7:.7);
+    for (let i=0; i<12; i++) {
+      ring(3.6,muted,1,61);
+      ring(1.7,text,.8,61);
+      ctx.rotate(TAU/12);
+    }
+    // Each edge is tangent to the aperture and passes through a pin.
+    ctx.save();
+    ctx.beginPath(); ctx.arc(0,0,51,0,TAU); ctx.clip();
+    ctx.rotate(-swing);
+    const r = aperture*.77, a = r*Math.tan(Math.PI/12);
+    for (let i=0; i<12; i++) {
+      ctx.beginPath(); ctx.moveTo(-a,r); ctx.lineTo(54,r);
+      ctx.lineTo(54*Math.cos(TAU/12)-r*.5,27+r*Math.cos(TAU/12));
+      ctx.closePath();
+      ctx.fillStyle = accent+"15"; ctx.fill();
+      path([[-a,r],[54,r]],accent,1.25);
+      ctx.rotate(TAU/12);
+    }
+    ctx.restore();
+    for (const r of [5,8,14]) ring(r,text,.85,83,0);
+    for (let i=0; i<18; i++) {
+      const a = i*TAU/18;
+      path([[83+14*Math.cos(a),14*Math.sin(a)],[83+16*Math.cos(a),16*Math.sin(a)]],muted,2.4);
+    }
+    ctx.restore();
+    path([[13,87],[65,87]],muted,.7);
+    path([[121,60],[121,114]],text+"75",.7);
+    path([[145,55],[208,15],[243,15]],accent,.9);
+    rect(143,53,4,4,accent);
+    label("03   /   IRIS",254,15,accent,10);
+    label("Ø "+aperture.toFixed(1)+" mm",253,37,text,19);
+    for (let i=0; i<4; ++i) {
+      const x = 244+i*39;
+      const d = [13,9,6,12][i];
+      for (const a of [0,4,28,32,64,68]) rect(x,65+a,d,1,muted);
+      for (const a of [0,d*.36,d]) rect(x+a,65,1,69,i===2 ? accent : text);
+      if (i!==3) path([[x+d+4,99],[x+33,99]],muted,.7);
+    }
+    path([[244,141],[244,149],[373,149],[373,141]],muted,.9);
+    label("SECTION  A–A",271,162,muted,10);
   } else if (id === "strata_studio") {
     const yaw = -.57+.15*Math.sin(.42*t);
     const a = Math.cos(yaw), b = Math.sin(yaw);

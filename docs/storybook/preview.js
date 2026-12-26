@@ -1086,6 +1086,72 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
     return "Survey section   /   Blood WASM calendar";
   }
 
+  function schematicSample(stage, {tok}, open, initial, setLaunch) {
+    const fields = [["Aperture",4,40,24,"mm"],["Angle",-80,80,44,"°"],["Separate",0,100,47,"%"]];
+    stage.innerHTML = `
+      <div class="instrument">
+        <div class="signal-head">
+          <div><div class="channel">03 &nbsp; / &nbsp; OPTICS</div><h2>Iris No. 12</h2></div>
+          <button class="ghost-btn" data-live>Live studio</button>
+        </div>
+        <div class="signal-plot"><canvas role="img" aria-label="Twelve-blade optical iris"></canvas></div>
+        <div class="measurements"><span>12 BLADES</span><span class="meter" role="status">Preparing…</span></div>
+        <div class="parameter-bank">
+          ${fields.map(([label,min,max,value,unit],i) => `
+            <label class="parameter">${label}
+              <span class="reading"><output for="iris-${i}">${value}</output> ${unit}</span>
+              <input type="range" id="iris-${i}" aria-label="${label}" min="${min}" max="${max}" value="${value}">
+            </label>`).join("")}
+          <div class="transport"><button class="ghost-btn" data-reset>Reset</button></div>
+        </div>
+      </div>`;
+    const canvas = stage.querySelector("canvas"), meter = stage.querySelector(".meter");
+    const inputs = [...stage.querySelectorAll("input")], readings = stage.querySelectorAll("output");
+    if (initial) {
+      inputs[0].value = Math.round(4+4.5*initial.time);
+      inputs[1].value = initial.az;
+      inputs[2].value = Math.round(initial.spread*100);
+    }
+    let drawing, disposed = false, frame;
+    function update() {
+      const [diameter,angle,spread] = inputs.map(b => b.valueAsNumber);
+      setLaunch({time:(diameter-4)/4.5,az:angle,el:19,spread:spread/100,style:"xray",part:3});
+      for (const [i,input] of inputs.entries()) {
+        readings[i].value = input.value;
+        input.style.setProperty("--portion",100*(input.valueAsNumber-input.min)/(input.max-input.min)+"%");
+      }
+      if (!drawing || frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        const [mm,az,pct] = inputs.map(b => b.valueAsNumber);
+        drawing.paint(mm,az,pct/100);
+        meter.textContent = "Ø "+mm+" mm  /  "+pct+"% apart";
+        canvas.setAttribute("aria-label","Iris open to "+mm+" mm at "+az+" degrees and "+pct+" percent separation");
+      });
+    }
+    const observer = new ResizeObserver(update);
+    observer.observe(canvas);
+    inputs.forEach(b => b.oninput = update);
+    stage.querySelector("[data-live]").onclick = open;
+    stage.querySelector("[data-reset]").onclick = () => {
+      inputs.forEach((b,i) => b.value = fields[i][3]);
+      update();
+    };
+    cleanup = () => {
+      disposed = true;
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+      drawing?.dispose();
+    };
+    import("../web_schematic_studio/sample.js").then(m => m.irisSample(canvas,tok))
+      .then(sample => {
+        if (disposed) return sample.dispose();
+        drawing = sample;
+        update();
+      }).catch(() => { meter.textContent = "Drawing unavailable"; });
+    return "Iris mechanism   /   Blood WASM";
+  }
+
   function strataSample(stage, {tok}, open) {
     const parameters = [["Orbit", -65, 65, -34, "°"], ["Elevation", 12, 76, 31, "°"], ["Section", 0, 640, 190, "m"]];
     stage.innerHTML = `
@@ -1158,6 +1224,7 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
     switch (story.name) {
       case "bm_map_signals": return signalsSample;
       case "bm_map_time": return historySample;
+      case "bm_schematic": return schematicSample;
       case "bm_strata": return strataSample;
       case "bm_font": case "bm_text_gpu": case "bm_text_shaper": return typography;
       case "bm_wm": case "bm_glass": case "bm_multiwindow": return workspace;
@@ -1185,10 +1252,11 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
     return !draw ? "Overview" : draw === source ? "Code preview" : "Design preview";
   }
 
-  function mount(stage, story, res, { open, copyText, contrastRatio, onChange }) {
+  function mount(stage, story, res, { open, copyText, contrastRatio, onChange, initial, setLaunch }) {
     unmount();
     const draw = renderer(story);
     switch (draw) {
+      case schematicSample: return draw(stage, res, open, initial, setLaunch);
       case strataSample: return draw(stage, res, open);
       case typography: return draw(stage, onChange);
       case workspace: case responsePanel: return draw(stage, res, onChange);

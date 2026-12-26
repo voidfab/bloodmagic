@@ -1400,6 +1400,31 @@ set_mode(0); step_studio(0.016);`
 set_mode(0); step_studio(0.016);`
   },
   {
+    id: "schematic_studio",
+    cmdId: 83,
+    name: "Schematic Studio",
+    primitive: "bm_schematic",
+    wasmSize: "20.2 KB",
+    wasmBytes: "20,660 B",
+    summary: "Assemblies · Sections · Orbits",
+    metrics: [["Models", "OBJ + STL"], ["Export", "PNG · SVG · CSV · MP4"]],
+    wgslLines: "Ink · X-ray · Points · Type · Relief",
+    href: "./web_schematic_studio/",
+    tagline: "Deploy Perseverance, follow Cassini through Saturn’s rings or open a model from disk. Measure a moving part and print a technical sheet.",
+    guarantees: "0 WASM imports · Optional 25.8 KB MP4 writer",
+    code: `// Cut a three-vertex face at x = 1.
+let face: [f32; 12] = [
+    0.0, 0.0, 0.0, 1.0,
+    2.0, 0.0, 0.0, 1.0,
+    2.0, 4.0, 0.0, 1.0,
+]
+let ids = [0u32, 1u32, 2u32]
+let ends = [0.0f32; 8]
+let segments = bm_schematic.section(
+    face, ids, 0u32, 1.0f32, mut ends
+)`
+  },
+  {
     id: "strata_studio",
     cmdId: 74,
     name: "Strata Studio",
@@ -1558,7 +1583,7 @@ set_stage(0); step(16.0);`
   }
 ];
 // Keep a selection of interactive instruments near the front.
-const priority = ["nodegraph_studio", "strata_studio", "signals_studio", "history_studio", "optics_glass", "timeline_studio"];
+const priority = ["nodegraph_studio", "schematic_studio", "strata_studio", "signals_studio", "history_studio", "optics_glass", "timeline_studio"];
 const rank = sc => priority.includes(sc.id) ? priority.indexOf(sc.id) : priority.length;
 SHOWCASES.sort((a, b) => rank(a) - rank(b));
 
