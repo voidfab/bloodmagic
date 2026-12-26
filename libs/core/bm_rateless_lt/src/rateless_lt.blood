@@ -1,0 +1,1637 @@
+// SPDX-License-Identifier: MIT
+namespace bm_rateless_lt
+
+/// Maximum number of source plus pre-code intermediate symbols supported in a single block (`u64` bitmask width).
+pub const MAX_K: u64 = 64u64
+/// Maximum byte length of a single fountain symbol.
+pub const MAX_SYM_BYTES: u64 = 64u64
+/// Maximum number of received LT droplets retained in a `FountainWorkspace`.
+pub const MAX_DROPLETS: u64 = 128u64
+/// Maximum number of Raptor-Lite pre-code parity symbols (`K + S <= MAX_K`).
+pub const MAX_PRECODE: u64 = 16u64
+/// Maximum total linear equations held simultaneously (`MAX_DROPLETS + MAX_PRECODE`).
+pub const MAX_ROWS: u64 = 144u64
+/// Maximum per-step ripple-size trace entries retained for visualization.
+pub const MAX_RIPPLE_TRACE: u64 = 128u64
+/// Sentinel ESI identifying an internal Raptor-Lite pre-code constraint row.
+pub const PRECODE_ESI_SENTINEL: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const UNIT_SCALE_F64: f64 = 1.1102230246251565e-16f64
+priv const MASK_ALL_64: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+
+/// Validation, capacity, and rank errors returned by `bm_rateless_lt`.
+@derive(Copy, Eq, Show)
+pub enum FountainError {
+    InvalidK,
+    InvalidSymBytes,
+    InvalidPrecode,
+    InvalidParam,
+    NonFinite,
+    DropletBufferFull,
+    IndexOutOfBounds,
+    PayloadLengthMismatch,
+    RankDeficit,
+    NotConfigured,
+}
+
+/// Returns a canonical lowercase label for `err`.
+@budget(max_heap_allocs: 0)
+pub fn FountainError.label(err: FountainError) -> str {
+    match err {
+        .InvalidK => "invalid_k",
+        .InvalidSymBytes => "invalid_sym_bytes",
+        .InvalidPrecode => "invalid_precode",
+        .InvalidParam => "invalid_param",
+        .NonFinite => "non_finite",
+        .DropletBufferFull => "droplet_buffer_full",
+        .IndexOutOfBounds => "index_out_of_bounds",
+        .PayloadLengthMismatch => "payload_length_mismatch",
+        .RankDeficit => "rank_deficit",
+        .NotConfigured => "not_configured",
+    }
+}
+
+// ===========================================================================
+// 1. Bit Utilities & Deterministic SplitMix64 PRNG
+// ===========================================================================
+
+/// Returns a `u64` bitmask with the lowest `n` bits set (`0 <= n <= 64`).
+@budget(max_heap_allocs: 0)
+pub fn mask_for_n(n: u64) -> u64 {
+    if n == 0u64 {
+        0u64
+    } else if n >= 64u64 {
+        MASK_ALL_64
+    } else {
+        (1u64 << n) - 1u64
+    }
+}
+
+/// Returns the number of set bits in `x`.
+@budget(max_heap_allocs: 0)
+pub fn popcount64(x: u64) -> u64 {
+    let v = x
+    let c = 0u64
+    while v != 0u64 {
+        v = v & (v - 1u64)
+        c += 1u64
+    }
+    c
+}
+
+/// Returns the index (`0..63`) of the lowest set bit in `x`, or `64` if `x == 0`.
+@budget(max_heap_allocs: 0)
+pub fn ctz64(x: u64) -> u64 {
+    if x == 0u64 {
+        return 64u64
+    }
+    let n = 0u64
+    let v = x
+    if (v & 0x00000000FFFFFFFFu64) == 0u64 {
+        n += 32u64
+        v = v >> 32u64
+    }
+    if (v & 0x000000000000FFFFu64) == 0u64 {
+        n += 16u64
+        v = v >> 16u64
+    }
+    if (v & 0x00000000000000FFu64) == 0u64 {
+        n += 8u64
+        v = v >> 8u64
+    }
+    if (v & 0x000000000000000Fu64) == 0u64 {
+        n += 4u64
+        v = v >> 4u64
+    }
+    if (v & 0x0000000000000003u64) == 0u64 {
+        n += 2u64
+        v = v >> 2u64
+    }
+    if (v & 0x0000000000000001u64) == 0u64 {
+        n += 1u64
+    }
+    n
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn lowest_set_bit(x: u64) -> u64 {
+    x & (0u64 - x)
+}
+
+/// Deterministic SplitMix64 PRNG used for ESI neighbor sampling, HDPC rows, and channel simulation.
+@derive(Copy, Eq, Show)
+pub struct FountainRng {
+    pub state: u64,
+}
+
+/// Initializes a deterministic `FountainRng` from `seed`.
+@budget(max_heap_allocs: 0)
+pub fn FountainRng.from_seed(seed: u64) -> FountainRng {
+    FountainRng { state: seed }
+}
+
+/// Advances `rng` and returns the next deterministic `u64`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn FountainRng.next_u64(mut rng: FountainRng) -> u64 {
+    rng.state += 0x9E3779B97F4A7C15u64
+    let z = rng.state
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Returns a deterministic uniform `f64` in `[0.0, 1.0)`.
+@budget(max_heap_allocs: 0)
+pub fn FountainRng.next_unit_f64(mut rng: FountainRng) -> f64 {
+    let raw = FountainRng.next_u64(mut rng)
+    (raw >> 11u64).to_f64() * UNIT_SCALE_F64
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn mix_esi_seed(stream_seed: u64, esi: u64) -> u64 {
+    let a = stream_seed ^ ((esi + 1u64) * 0x9E3779B97F4A7C15u64)
+    let r = FountainRng.from_seed(a)
+    let b = FountainRng.next_u64(mut r)
+    b ^ ((esi ^ 0xA5A5A5A55A5A5A5Au64) * 0xBF58476D1CE4E5B9u64)
+}
+
+// ===========================================================================
+// 2. Ideal & Robust Soliton Degree Distributions
+// ===========================================================================
+
+/// Preallocated fixed-capacity Ideal or Robust Soliton PMF and CDF lookup table.
+pub struct SolitonTable {
+    pub k: u64,
+    pub c: f64,
+    pub delta: f64,
+    pub r_param: f64,
+    pub z_norm: f64,
+    pub expected_degree: f64,
+    pub is_robust: bool,
+    pub pmf: Vec<f64>,
+    pub cdf: Vec<f64>,
+}
+
+/// Summary statistics produced when constructing an Ideal or Robust Soliton table.
+@derive(Copy, Eq, Show)
+pub struct SolitonSummary {
+    pub k: u64,
+    pub is_robust: bool,
+    pub r_param: f64,
+    pub z_norm: f64,
+    pub expected_degree: f64,
+    pub prob_deg1: f64,
+    pub max_pmf: f64,
+    pub cdf_end: f64,
+}
+
+/// Allocates a fixed-capacity `SolitonTable` supporting up to `MAX_K` symbols.
+pub fn SolitonTable.create() -> SolitonTable {
+    SolitonTable {
+        k: 0u64,
+        c: 0.0f64,
+        delta: 0.0f64,
+        r_param: 0.0f64,
+        z_norm: 0.0f64,
+        expected_degree: 0.0f64,
+        is_robust: false,
+        pmf: Vec.filled(MAX_K + 1u64, 0.0f64),
+        cdf: Vec.filled(MAX_K + 1u64, 0.0f64),
+    }
+}
+
+/// Populates `tbl` in place with the exact Ideal Soliton distribution for `k` symbols (`1 <= k <= MAX_K`).
+@budget(max_heap_allocs: 0)
+pub fn build_ideal_soliton_into(
+    k: u64,
+    mut tbl: SolitonTable,
+) -> Result<SolitonSummary, FountainError> {
+    if k == 0u64 || k > MAX_K {
+        return .Err(.InvalidK)
+    }
+    for i in 0u64..(MAX_K + 1u64) {
+        tbl.pmf[i] = 0.0f64
+        tbl.cdf[i] = 0.0f64
+    }
+    let kf = k.to_f64()
+    tbl.pmf[1u64] = 1.0f64 / kf
+    if k >= 2u64 {
+        for d in 2u64..(k + 1u64) {
+            let df = d.to_f64()
+            tbl.pmf[d] = 1.0f64 / (df * (df - 1.0f64))
+        }
+    }
+    let raw_sum = 0.0f64
+    for d in 1u64..(k + 1u64) {
+        raw_sum += tbl.pmf[d]
+    }
+    let acc = 0.0f64
+    let exp_deg = 0.0f64
+    let max_p = 0.0f64
+    for d in 1u64..(k + 1u64) {
+        let p = tbl.pmf[d] / raw_sum
+        tbl.pmf[d] = p
+        acc += p
+        tbl.cdf[d] = acc
+        exp_deg += d.to_f64() * p
+        if p > max_p {
+            max_p = p
+        }
+    }
+    tbl.cdf[k] = 1.0f64
+    tbl.k = k
+    tbl.c = 0.0f64
+    tbl.delta = 0.0f64
+    tbl.r_param = 0.0f64
+    tbl.z_norm = raw_sum
+    tbl.expected_degree = exp_deg
+    tbl.is_robust = false
+    .Ok(SolitonSummary {
+        k: k,
+        is_robust: false,
+        r_param: 0.0f64,
+        z_norm: raw_sum,
+        expected_degree: exp_deg,
+        prob_deg1: tbl.pmf[1u64],
+        max_pmf: max_p,
+        cdf_end: tbl.cdf[k],
+    })
+}
+
+/// Populates `tbl` in place with Luby's Robust Soliton distribution for `(k, c, delta)` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn build_robust_soliton_into(
+    k: u64,
+    c: f64,
+    delta: f64,
+    mut tbl: SolitonTable,
+) -> Result<SolitonSummary, FountainError> {
+    if k == 0u64 || k > MAX_K {
+        return .Err(.InvalidK)
+    }
+    if !std.f64.is_finite(c) || !std.f64.is_finite(delta) {
+        return .Err(.NonFinite)
+    }
+    if c <= 0.0f64 || delta <= 0.0f64 || delta >= 1.0f64 {
+        return .Err(.InvalidParam)
+    }
+    for i in 0u64..(MAX_K + 1u64) {
+        tbl.pmf[i] = 0.0f64
+        tbl.cdf[i] = 0.0f64
+    }
+    if k == 1u64 {
+        tbl.pmf[1u64] = 1.0f64
+        tbl.cdf[1u64] = 1.0f64
+        tbl.k = 1u64
+        tbl.c = c
+        tbl.delta = delta
+        tbl.r_param = c * std.f64.ln(1.0f64 / delta)
+        tbl.z_norm = 1.0f64
+        tbl.expected_degree = 1.0f64
+        tbl.is_robust = true
+        return .Ok(SolitonSummary {
+            k: 1u64,
+            is_robust: true,
+            r_param: tbl.r_param,
+            z_norm: 1.0f64,
+            expected_degree: 1.0f64,
+            prob_deg1: 1.0f64,
+            max_pmf: 1.0f64,
+            cdf_end: 1.0f64,
+        })
+    }
+
+    let kf = k.to_f64()
+    let r = c * std.f64.ln(kf / delta) * std.f64.sqrt(kf)
+    let m_f = if r > 0.0f64 { std.f64.floor(kf / r) } else { kf }
+    let m = if m_f <= 0.0f64 { 0u64 } else if m_f >= kf { k } else { m_f.to_u64() }
+
+    let z_sum = 0.0f64
+    for d in 1u64..(k + 1u64) {
+        let df = d.to_f64()
+        let rho = if d == 1u64 {
+            1.0f64 / kf
+        } else {
+            1.0f64 / (df * (df - 1.0f64))
+        }
+        let tau = if m == 0u64 {
+            if d == 1u64 {
+                let ratio = r / delta
+                let ln_term = if ratio > 1.0f64 { std.f64.ln(ratio) } else { 1.0f64 }
+                (r * ln_term) / kf
+            } else {
+                0.0f64
+            }
+        } else if d < m {
+            r / (df * kf)
+        } else if d == m {
+            let ratio = r / delta
+            if ratio > 1.0f64 {
+                (r * std.f64.ln(ratio)) / kf
+            } else {
+                r / (df * kf)
+            }
+        } else {
+            0.0f64
+        }
+        let raw = rho + tau
+        tbl.pmf[d] = raw
+        z_sum += raw
+    }
+
+    let acc = 0.0f64
+    let exp_deg = 0.0f64
+    let max_p = 0.0f64
+    for d in 1u64..(k + 1u64) {
+        let p = tbl.pmf[d] / z_sum
+        tbl.pmf[d] = p
+        acc += p
+        tbl.cdf[d] = acc
+        exp_deg += d.to_f64() * p
+        if p > max_p {
+            max_p = p
+        }
+    }
+    tbl.cdf[k] = 1.0f64
+    tbl.k = k
+    tbl.c = c
+    tbl.delta = delta
+    tbl.r_param = r
+    tbl.z_norm = z_sum
+    tbl.expected_degree = exp_deg
+    tbl.is_robust = true
+
+    .Ok(SolitonSummary {
+        k: k,
+        is_robust: true,
+        r_param: r,
+        z_norm: z_sum,
+        expected_degree: exp_deg,
+        prob_deg1: tbl.pmf[1u64],
+        max_pmf: max_p,
+        cdf_end: tbl.cdf[k],
+    })
+}
+
+/// Samples a degree in `1..=tbl.k` by inverse-CDF binary search given `u` in `[0.0, 1.0)`.
+@budget(max_heap_allocs: 0)
+pub fn SolitonTable.sample_degree(tbl: SolitonTable, u: f64) -> Result<u64, FountainError> {
+    if tbl.k == 0u64 {
+        return .Err(.NotConfigured)
+    }
+    if !std.f64.is_finite(u) {
+        return .Err(.NonFinite)
+    }
+    let clamped = if u < 0.0f64 { 0.0f64 } else if u >= 1.0f64 { 0.9999999999999999f64 } else { u }
+    let lo = 1u64
+    let hi = tbl.k
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if clamped < tbl.cdf[mid] {
+            hi = mid
+        } else {
+            lo = mid + 1u64
+        }
+    }
+    .Ok(lo)
+}
+
+// ===========================================================================
+// 3. Deterministic ESI -> Neighbor Mask & Raptor-Lite Pre-Code
+// ===========================================================================
+
+/// Deterministic LT droplet structure reconstructed purely from `(stream_seed, esi, SolitonTable)`.
+@derive(Copy, Eq, Show)
+pub struct DropletSpec {
+    pub esi: u64,
+    pub degree: u64,
+    pub neighbor_mask: u64,
+}
+
+/// Deterministically derives `(degree, neighbor_mask)` from `(stream_seed, esi)` without wire mask overhead.
+@budget(max_heap_allocs: 0)
+pub fn derive_droplet_spec(
+    stream_seed: u64,
+    esi: u64,
+    tbl: SolitonTable,
+) -> Result<DropletSpec, FountainError> {
+    if tbl.k == 0u64 || tbl.k > MAX_K {
+        return .Err(.NotConfigured)
+    }
+    let l = tbl.k
+    let rng = FountainRng.from_seed(mix_esi_seed(stream_seed, esi))
+    let u = FountainRng.next_unit_f64(mut rng)
+    let deg = SolitonTable.sample_degree(tbl, u)?
+    let mask = 0u64
+    if deg >= l {
+        mask = mask_for_n(l)
+    } else {
+        let available = mask_for_n(l)
+        for step in 0u64..deg {
+            let rem = l - step
+            let pick = FountainRng.next_u64(mut rng) % rem
+            let scan = available
+            for _s in 0u64..pick {
+                scan = scan & (scan - 1u64)
+            }
+            let bit = lowest_set_bit(scan)
+            mask |= bit
+            available ^= bit
+        }
+    }
+    .Ok(DropletSpec {
+        esi: esi,
+        degree: deg,
+        neighbor_mask: mask,
+    })
+}
+
+/// Returns the deterministic source-symbol bitmask (`0..k`) XORed to construct Raptor-Lite parity symbol `parity_idx`.
+@budget(max_heap_allocs: 0)
+pub fn precode_source_mask(
+    k: u64,
+    precode_s: u64,
+    parity_idx: u64,
+) -> Result<u64, FountainError> {
+    if k == 0u64 || k > MAX_K {
+        return .Err(.InvalidK)
+    }
+    if precode_s == 0u64 || precode_s > MAX_PRECODE || (k + precode_s) > MAX_K {
+        return .Err(.InvalidPrecode)
+    }
+    if parity_idx >= precode_s {
+        return .Err(.IndexOutOfBounds)
+    }
+    if precode_s == 1u64 {
+        return .Ok(mask_for_n(k))
+    }
+    let s_hdpc = if precode_s >= 4u64 { 2u64 } else { 1u64 }
+    let s_ldpc = precode_s - s_hdpc
+    let mask = 0u64
+
+    if parity_idx < s_ldpc {
+        // Sparse structured LDPC checks: every source symbol participates in 2 distinct checks when s_ldpc >= 2.
+        for i in 0u64..k {
+            let g1 = i % s_ldpc
+            let g2 = if s_ldpc >= 2u64 {
+                (i + 1u64 + (i / s_ldpc)) % s_ldpc
+            } else {
+                0u64
+            }
+            let g3 = if s_ldpc >= 4u64 {
+                (i * 3u64 + 2u64) % s_ldpc
+            } else {
+                s_ldpc
+            }
+            if g1 == parity_idx || g2 == parity_idx || g3 == parity_idx {
+                mask |= 1u64 << i
+            }
+        }
+        if mask == 0u64 {
+            mask = 1u64 << (parity_idx % k)
+        }
+    } else {
+        // Dense HDPC check (~50% density) eliminating small stopping sets and closing multi-erasure tails.
+        let seed = ((k << 16u64) | (precode_s << 8u64) | parity_idx) ^ 0xD1B54A32D192ED03u64
+        let rng = FountainRng.from_seed(seed)
+        let bits = FountainRng.next_u64(mut rng)
+        mask = bits & mask_for_n(k)
+        if popcount64(mask) < (if k >= 3u64 { 2u64 } else { 1u64 }) {
+            mask |= mask_for_n(if k >= 2u64 { 2u64 } else { 1u64 })
+        }
+    }
+    .Ok(mask)
+}
+
+/// Returns the full intermediate-symbol parity-check constraint mask (`source_mask | (1 << (k + parity_idx))`).
+@budget(max_heap_allocs: 0)
+pub fn precode_row_mask(
+    k: u64,
+    precode_s: u64,
+    parity_idx: u64,
+) -> Result<u64, FountainError> {
+    let src_m = precode_source_mask(k, precode_s, parity_idx)?
+    .Ok(src_m | (1u64 << (k + parity_idx)))
+}
+
+// ===========================================================================
+// 4. Configuration, Encoder Workspace & Fountain Decoder Workspace
+// ===========================================================================
+
+/// Block configuration shared between encoder and decoder.
+@derive(Copy, Eq, Show)
+pub struct FountainConfig {
+    pub k: u64,
+    pub precode_s: u64,
+    pub sym_bytes: u64,
+    pub soliton_c: f64,
+    pub soliton_delta: f64,
+    pub use_ideal_soliton: bool,
+    pub stream_seed: u64,
+}
+
+/// Validates `cfg` and returns the total intermediate symbol count `L = k + precode_s`.
+@budget(max_heap_allocs: 0)
+pub fn validate_config(cfg: FountainConfig) -> Result<u64, FountainError> {
+    if cfg.k == 0u64 || cfg.k > MAX_K {
+        return .Err(.InvalidK)
+    }
+    if cfg.precode_s > MAX_PRECODE || (cfg.k + cfg.precode_s) > MAX_K {
+        return .Err(.InvalidPrecode)
+    }
+    if cfg.sym_bytes == 0u64 || cfg.sym_bytes > MAX_SYM_BYTES {
+        return .Err(.InvalidSymBytes)
+    }
+    if !cfg.use_ideal_soliton {
+        if !std.f64.is_finite(cfg.soliton_c) || !std.f64.is_finite(cfg.soliton_delta) {
+            return .Err(.NonFinite)
+        }
+        if cfg.soliton_c <= 0.0f64 || cfg.soliton_delta <= 0.0f64 || cfg.soliton_delta >= 1.0f64 {
+            return .Err(.InvalidParam)
+        }
+    }
+    .Ok(cfg.k + cfg.precode_s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn default_config() -> FountainConfig {
+    FountainConfig {
+        k: 0u64,
+        precode_s: 0u64,
+        sym_bytes: 0u64,
+        soliton_c: 0.05f64,
+        soliton_delta: 0.05f64,
+        use_ideal_soliton: false,
+        stream_seed: 0u64,
+    }
+}
+
+/// Preallocated zero-steady-state-allocation LT / Raptor-Lite fountain encoder workspace.
+pub struct EncoderWorkspace {
+    pub config: FountainConfig,
+    pub soliton: SolitonTable,
+    pub num_intermediate: u64,
+    pub configured: bool,
+    pub intermediate_bytes: Vec<u8>,
+}
+
+/// Allocates a fixed-capacity `EncoderWorkspace`.
+pub fn EncoderWorkspace.create() -> EncoderWorkspace {
+    EncoderWorkspace {
+        config: default_config(),
+        soliton: SolitonTable.create(),
+        num_intermediate: 0u64,
+        configured: false,
+        intermediate_bytes: Vec.filled(MAX_K * MAX_SYM_BYTES, 0u8),
+    }
+}
+
+/// Configures `enc` for `cfg`, copies `source_data`, and computes Raptor-Lite pre-code parity symbols in place.
+@budget(max_heap_allocs: 0)
+pub fn EncoderWorkspace.configure_from_bytes(
+    mut enc: EncoderWorkspace,
+    cfg: FountainConfig,
+    source_data: Vec<u8>,
+) -> Result<u64, FountainError> {
+    let l = validate_config(cfg)?
+    let expected_len = cfg.k * cfg.sym_bytes
+    if source_data.len() != expected_len {
+        return .Err(.PayloadLengthMismatch)
+    }
+    if cfg.use_ideal_soliton {
+        let _ = build_ideal_soliton_into(l, mut enc.soliton)?
+    } else {
+        let _ = build_robust_soliton_into(l, cfg.soliton_c, cfg.soliton_delta, mut enc.soliton)?
+    }
+    for s in 0u64..cfg.k {
+        let dst_base = s * MAX_SYM_BYTES
+        let src_base = s * cfg.sym_bytes
+        for b in 0u64..cfg.sym_bytes {
+            enc.intermediate_bytes[dst_base + b] = source_data[src_base + b]
+        }
+    }
+    for p in 0u64..cfg.precode_s {
+        let dst_base = (cfg.k + p) * MAX_SYM_BYTES
+        for b in 0u64..cfg.sym_bytes {
+            enc.intermediate_bytes[dst_base + b] = 0u8
+        }
+        let smask = precode_source_mask(cfg.k, cfg.precode_s, p)?
+        let rem = smask
+        while rem != 0u64 {
+            let sym = ctz64(rem)
+            rem = rem & (rem - 1u64)
+            let src_base = sym * MAX_SYM_BYTES
+            for b in 0u64..cfg.sym_bytes {
+                enc.intermediate_bytes[dst_base + b] ^= enc.intermediate_bytes[src_base + b]
+            }
+        }
+    }
+    enc.config = cfg
+    enc.num_intermediate = l
+    enc.configured = true
+    .Ok(l)
+}
+
+/// Emits the deterministic LT droplet for `esi` into `out_payload[out_offset .. out_offset + sym_bytes]`.
+@budget(max_heap_allocs: 0)
+pub fn EncoderWorkspace.emit_droplet_into(
+    enc: EncoderWorkspace,
+    esi: u64,
+    mut out_payload: Vec<u8>,
+    out_offset: u64,
+) -> Result<DropletSpec, FountainError> {
+    if !enc.configured {
+        return .Err(.NotConfigured)
+    }
+    let sb = enc.config.sym_bytes
+    if out_offset > out_payload.len() || (out_payload.len() - out_offset) < sb {
+        return .Err(.PayloadLengthMismatch)
+    }
+    let spec = derive_droplet_spec(enc.config.stream_seed, esi, enc.soliton)?
+    for b in 0u64..sb {
+        out_payload[out_offset + b] = 0u8
+    }
+    let rem = spec.neighbor_mask
+    while rem != 0u64 {
+        let sym = ctz64(rem)
+        rem = rem & (rem - 1u64)
+        let src_base = sym * MAX_SYM_BYTES
+        for b in 0u64..sb {
+            out_payload[out_offset + b] ^= enc.intermediate_bytes[src_base + b]
+        }
+    }
+    .Ok(spec)
+}
+
+/// Returns byte `byte_idx` of intermediate symbol `sym_idx` (`0..L`) if configured and in bounds.
+@budget(max_heap_allocs: 0)
+pub fn EncoderWorkspace.intermediate_symbol_byte(
+    enc: EncoderWorkspace,
+    sym_idx: u64,
+    byte_idx: u64,
+) -> Option<u8> {
+    if !enc.configured || sym_idx >= enc.num_intermediate || byte_idx >= enc.config.sym_bytes {
+        return .None
+    }
+    .Some(enc.intermediate_bytes[sym_idx * MAX_SYM_BYTES + byte_idx])
+}
+
+/// Telemetry returned by Stage 1 O(E) Peeling Belief Propagation.
+@derive(Copy, Eq, Show)
+pub struct PeelStats {
+    pub newly_peeled: u64,
+    pub peeled_source_count: u64,
+    pub peeled_total_count: u64,
+    pub stalled_rows: u64,
+    pub trace_steps: u64,
+    pub peak_ripple: u64,
+    pub complete: bool,
+}
+
+/// Telemetry returned by Stage 2 GF(2) Bitmask Inactivation / Gaussian Elimination.
+@derive(Copy, Eq, Show)
+pub struct InactivationStats {
+    pub stalled_rows_in: u64,
+    pub pivot_rank: u64,
+    pub newly_recovered: u64,
+    pub inactivated_source_count: u64,
+    pub rank_deficit: u64,
+    pub complete: bool,
+}
+
+/// Complete two-stage decode telemetry and diagnostics snapshot.
+@derive(Eq, Show)
+pub struct DecodeReport {
+    pub k: u64,
+    pub precode_s: u64,
+    pub droplets_received: u64,
+    pub overhead_ratio: f64,
+    pub recovered_source_count: u64,
+    pub recovered_total_count: u64,
+    pub peeled_source_count: u64,
+    pub peeled_total_count: u64,
+    pub inactivated_source_count: u64,
+    pub inactivated_total_count: u64,
+    pub stalled_rows: u64,
+    pub pivot_rank: u64,
+    pub rank_deficit: u64,
+    pub peeling_steps: u64,
+    pub peak_ripple: u64,
+    pub used_inactivation: bool,
+    pub complete: bool,
+    pub state_hash: u64,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_decode_report() -> DecodeReport {
+    DecodeReport {
+        k: 0u64,
+        precode_s: 0u64,
+        droplets_received: 0u64,
+        overhead_ratio: 0.0f64,
+        recovered_source_count: 0u64,
+        recovered_total_count: 0u64,
+        peeled_source_count: 0u64,
+        peeled_total_count: 0u64,
+        inactivated_source_count: 0u64,
+        inactivated_total_count: 0u64,
+        stalled_rows: 0u64,
+        pivot_rank: 0u64,
+        rank_deficit: 0u64,
+        peeling_steps: 0u64,
+        peak_ripple: 0u64,
+        used_inactivation: false,
+        complete: false,
+        state_hash: 0u64,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clone_report(r: DecodeReport) -> DecodeReport {
+    DecodeReport {
+        k: r.k,
+        precode_s: r.precode_s,
+        droplets_received: r.droplets_received,
+        overhead_ratio: r.overhead_ratio,
+        recovered_source_count: r.recovered_source_count,
+        recovered_total_count: r.recovered_total_count,
+        peeled_source_count: r.peeled_source_count,
+        peeled_total_count: r.peeled_total_count,
+        inactivated_source_count: r.inactivated_source_count,
+        inactivated_total_count: r.inactivated_total_count,
+        stalled_rows: r.stalled_rows,
+        pivot_rank: r.pivot_rank,
+        rank_deficit: r.rank_deficit,
+        peeling_steps: r.peeling_steps,
+        peak_ripple: r.peak_ripple,
+        used_inactivation: r.used_inactivation,
+        complete: r.complete,
+        state_hash: r.state_hash,
+    }
+}
+
+/// Fixed-capacity two-stage LT / Raptor-Lite decoder workspace with zero steady-state heap allocations.
+pub struct FountainWorkspace {
+    pub config: FountainConfig,
+    pub soliton: SolitonTable,
+    pub num_intermediate: u64,
+    pub configured: bool,
+    pub droplet_count: u64,
+    pub row_count: u64,
+    pub row_esi: Vec<u64>,
+    pub row_orig_mask: Vec<u64>,
+    pub row_mask: Vec<u64>,
+    pub row_deg: Vec<u8>,
+    pub row_is_precode: Vec<u8>,
+    pub row_in_ripple: Vec<u8>,
+    pub row_payload: Vec<u8>,
+    pub ripple_queue: Vec<u16>,
+    pub ripple_head: u64,
+    pub ripple_tail: u64,
+    pub ripple_live: u64,
+    pub ripple_trace: Vec<u16>,
+    pub ripple_trace_len: u64,
+    pub peak_ripple: u64,
+    pub recovered_mask: u64,
+    pub peeled_mask: u64,
+    pub inactivated_mask: u64,
+    pub decoded_bytes: Vec<u8>,
+    pub pivot_mask: Vec<u64>,
+    pub pivot_payload: Vec<u8>,
+    pub pivot_present: u64,
+    pub scratch_row: Vec<u8>,
+    pub last_report: DecodeReport,
+}
+
+/// Allocates a fixed-capacity `FountainWorkspace` covering up to `MAX_K` symbols and `MAX_DROPLETS` droplets.
+pub fn FountainWorkspace.create() -> FountainWorkspace {
+    FountainWorkspace {
+        config: default_config(),
+        soliton: SolitonTable.create(),
+        num_intermediate: 0u64,
+        configured: false,
+        droplet_count: 0u64,
+        row_count: 0u64,
+        row_esi: Vec.filled(MAX_ROWS, 0u64),
+        row_orig_mask: Vec.filled(MAX_ROWS, 0u64),
+        row_mask: Vec.filled(MAX_ROWS, 0u64),
+        row_deg: Vec.filled(MAX_ROWS, 0u8),
+        row_is_precode: Vec.filled(MAX_ROWS, 0u8),
+        row_in_ripple: Vec.filled(MAX_ROWS, 0u8),
+        row_payload: Vec.filled(MAX_ROWS * MAX_SYM_BYTES, 0u8),
+        ripple_queue: Vec.filled(MAX_ROWS, 0u16),
+        ripple_head: 0u64,
+        ripple_tail: 0u64,
+        ripple_live: 0u64,
+        ripple_trace: Vec.filled(MAX_RIPPLE_TRACE, 0u16),
+        ripple_trace_len: 0u64,
+        peak_ripple: 0u64,
+        recovered_mask: 0u64,
+        peeled_mask: 0u64,
+        inactivated_mask: 0u64,
+        decoded_bytes: Vec.filled(MAX_K * MAX_SYM_BYTES, 0u8),
+        pivot_mask: Vec.filled(MAX_K, 0u64),
+        pivot_payload: Vec.filled(MAX_K * MAX_SYM_BYTES, 0u8),
+        pivot_present: 0u64,
+        scratch_row: Vec.filled(MAX_SYM_BYTES, 0u8),
+        last_report: empty_decode_report(),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn load_precode_rows(mut ws: FountainWorkspace, cfg: FountainConfig) -> Result<u64, FountainError> {
+    let sb = cfg.sym_bytes
+    for p in 0u64..cfg.precode_s {
+        let pm = precode_row_mask(cfg.k, cfg.precode_s, p)?
+        ws.row_esi[p] = PRECODE_ESI_SENTINEL
+        ws.row_orig_mask[p] = pm
+        ws.row_mask[p] = pm
+        ws.row_deg[p] = popcount64(pm).to_u8()
+        ws.row_is_precode[p] = 1u8
+        ws.row_in_ripple[p] = 0u8
+        let base = p * MAX_SYM_BYTES
+        for b in 0u64..sb {
+            ws.row_payload[base + b] = 0u8
+        }
+    }
+    ws.row_count = cfg.precode_s
+    ws.droplet_count = 0u64
+    .Ok(cfg.precode_s)
+}
+
+/// Configures `ws` for a new block under `cfg`, preloading Raptor-Lite pre-code constraints with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn FountainWorkspace.configure(
+    mut ws: FountainWorkspace,
+    cfg: FountainConfig,
+) -> Result<u64, FountainError> {
+    let l = validate_config(cfg)?
+    if cfg.use_ideal_soliton {
+        let _ = build_ideal_soliton_into(l, mut ws.soliton)?
+    } else {
+        let _ = build_robust_soliton_into(l, cfg.soliton_c, cfg.soliton_delta, mut ws.soliton)?
+    }
+    ws.config = cfg
+    ws.num_intermediate = l
+    ws.configured = true
+    ws.ripple_head = 0u64
+    ws.ripple_tail = 0u64
+    ws.ripple_live = 0u64
+    ws.ripple_trace_len = 0u64
+    ws.peak_ripple = 0u64
+    ws.recovered_mask = 0u64
+    ws.peeled_mask = 0u64
+    ws.inactivated_mask = 0u64
+    ws.pivot_present = 0u64
+    for i in 0u64..l {
+        ws.pivot_mask[i] = 0u64
+    }
+    let _ = load_precode_rows(mut ws, cfg)?
+    ws.last_report = empty_decode_report()
+    .Ok(l)
+}
+
+/// Resets `ws` for a fresh decode under its currently configured `FountainConfig` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn FountainWorkspace.reset(mut ws: FountainWorkspace) -> Result<u64, FountainError> {
+    if !ws.configured {
+        return .Err(.NotConfigured)
+    }
+    let cfg = ws.config
+    FountainWorkspace.configure(mut ws, cfg)
+}
+
+/// Ingests a received droplet `(esi, payload)` into `ws`, reconstructing `neighbor_mask` solely from `esi`.
+@budget(max_heap_allocs: 0)
+pub fn FountainWorkspace.ingest_droplet(
+    mut ws: FountainWorkspace,
+    esi: u64,
+    payload: Vec<u8>,
+    offset: u64,
+) -> Result<DropletSpec, FountainError> {
+    if !ws.configured {
+        return .Err(.NotConfigured)
+    }
+    if ws.droplet_count >= MAX_DROPLETS || ws.row_count >= MAX_ROWS {
+        return .Err(.DropletBufferFull)
+    }
+    let sb = ws.config.sym_bytes
+    if offset > payload.len() || (payload.len() - offset) < sb {
+        return .Err(.PayloadLengthMismatch)
+    }
+    let spec = derive_droplet_spec(ws.config.stream_seed, esi, ws.soliton)?
+    let r = ws.row_count
+    let dst_base = r * MAX_SYM_BYTES
+    for b in 0u64..sb {
+        ws.row_payload[dst_base + b] = payload[offset + b]
+    }
+    // XOR out any symbols already recovered during earlier incremental peeling passes.
+    let working_mask = spec.neighbor_mask
+    let known_overlap = working_mask & ws.recovered_mask
+    while known_overlap != 0u64 {
+        let sym = ctz64(known_overlap)
+        known_overlap = known_overlap & (known_overlap - 1u64)
+        working_mask ^= 1u64 << sym
+        let sym_base = sym * MAX_SYM_BYTES
+        for b in 0u64..sb {
+            ws.row_payload[dst_base + b] ^= ws.decoded_bytes[sym_base + b]
+        }
+    }
+    ws.row_esi[r] = esi
+    ws.row_orig_mask[r] = spec.neighbor_mask
+    ws.row_mask[r] = working_mask
+    ws.row_deg[r] = popcount64(working_mask).to_u8()
+    ws.row_is_precode[r] = 0u8
+    ws.row_in_ripple[r] = 0u8
+    ws.row_count += 1u64
+    ws.droplet_count += 1u64
+    .Ok(spec)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn record_ripple(mut ws: FountainWorkspace, val: u64) {
+    if val > ws.peak_ripple {
+        ws.peak_ripple = val
+    }
+    if ws.ripple_trace_len < MAX_RIPPLE_TRACE {
+        ws.ripple_trace[ws.ripple_trace_len] = val.to_u16()
+        ws.ripple_trace_len += 1u64
+    }
+}
+
+/// Runs Stage 1 O(E) Peeling Belief Propagation over active equations in `ws`, recording the ripple trace.
+@budget(max_heap_allocs: 0)
+pub fn peel_bp_into(mut ws: FountainWorkspace) -> Result<PeelStats, FountainError> {
+    if !ws.configured {
+        return .Err(.NotConfigured)
+    }
+    let sb = ws.config.sym_bytes
+    let rc = ws.row_count
+    ws.ripple_head = 0u64
+    ws.ripple_tail = 0u64
+    ws.ripple_live = 0u64
+    for r in 0u64..rc {
+        let rm = ws.row_mask[r]
+        if rm != 0u64 {
+            let overlap = rm & ws.recovered_mask
+            if overlap != 0u64 {
+                let r_base = r * MAX_SYM_BYTES
+                while overlap != 0u64 {
+                    let sym = ctz64(overlap)
+                    overlap = overlap & (overlap - 1u64)
+                    rm ^= 1u64 << sym
+                    let sym_base = sym * MAX_SYM_BYTES
+                    for b in 0u64..sb {
+                        ws.row_payload[r_base + b] ^= ws.decoded_bytes[sym_base + b]
+                    }
+                }
+                ws.row_mask[r] = rm
+                ws.row_deg[r] = popcount64(rm).to_u8()
+            }
+        }
+        ws.row_in_ripple[r] = 0u8
+        if ws.row_mask[r] != 0u64 && ws.row_deg[r] == 1u8 {
+            ws.ripple_queue[ws.ripple_tail] = r.to_u16()
+            ws.ripple_tail += 1u64
+            ws.ripple_live += 1u64
+            ws.row_in_ripple[r] = 1u8
+        }
+    }
+    if ws.ripple_live > 0u64 {
+        record_ripple(mut ws, ws.ripple_live)
+    }
+    let newly_peeled = 0u64
+    while ws.ripple_head < ws.ripple_tail {
+        let r = ws.ripple_queue[ws.ripple_head].to_u64()
+        ws.ripple_head += 1u64
+        ws.ripple_live -= 1u64
+
+        let m = ws.row_mask[r]
+        if m == 0u64 {
+            continue
+        }
+        let sym = ctz64(m)
+        let sym_bit = 1u64 << sym
+        if (ws.recovered_mask & sym_bit) != 0u64 {
+            ws.row_mask[r] = 0u64
+            ws.row_deg[r] = 0u8
+            continue
+        }
+
+        let src_base = r * MAX_SYM_BYTES
+        let dst_base = sym * MAX_SYM_BYTES
+        for b in 0u64..sb {
+            ws.decoded_bytes[dst_base + b] = ws.row_payload[src_base + b]
+        }
+        ws.recovered_mask |= sym_bit
+        ws.peeled_mask |= sym_bit
+        newly_peeled += 1u64
+
+        for q in 0u64..rc {
+            if (ws.row_mask[q] & sym_bit) != 0u64 {
+                ws.row_mask[q] ^= sym_bit
+                ws.row_deg[q] -= 1u8
+                let q_base = q * MAX_SYM_BYTES
+                for b in 0u64..sb {
+                    ws.row_payload[q_base + b] ^= ws.decoded_bytes[dst_base + b]
+                }
+                if ws.row_deg[q] == 1u8 && ws.row_in_ripple[q] == 0u8 {
+                    if ws.ripple_tail < MAX_ROWS {
+                        ws.ripple_queue[ws.ripple_tail] = q.to_u16()
+                        ws.ripple_tail += 1u64
+                        ws.ripple_live += 1u64
+                        ws.row_in_ripple[q] = 1u8
+                    }
+                }
+            }
+        }
+        record_ripple(mut ws, ws.ripple_live)
+    }
+
+    let stalled = 0u64
+    for r in 0u64..rc {
+        if ws.row_mask[r] != 0u64 {
+            stalled += 1u64
+        }
+    }
+    let src_mask = mask_for_n(ws.config.k)
+    let peeled_src = popcount64(ws.peeled_mask & src_mask)
+    let complete = (ws.recovered_mask & src_mask) == src_mask
+    .Ok(PeelStats {
+        newly_peeled: newly_peeled,
+        peeled_source_count: peeled_src,
+        peeled_total_count: popcount64(ws.peeled_mask),
+        stalled_rows: stalled,
+        trace_steps: ws.ripple_trace_len,
+        peak_ripple: ws.peak_ripple,
+        complete: complete,
+    })
+}
+
+/// Runs Stage 2 GF(2) Bitmask Gaussian Elimination / Inactivation over stalled rows in `ws` with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn solve_inactivation_into(mut ws: FountainWorkspace) -> Result<InactivationStats, FountainError> {
+    if !ws.configured {
+        return .Err(.NotConfigured)
+    }
+    let l = ws.num_intermediate
+    let sb = ws.config.sym_bytes
+    let rc = ws.row_count
+
+    ws.pivot_present = 0u64
+    for i in 0u64..l {
+        ws.pivot_mask[i] = 0u64
+    }
+
+    let stalled_in = 0u64
+    for r in 0u64..rc {
+        let m = ws.row_mask[r]
+        if m == 0u64 {
+            continue
+        }
+        stalled_in += 1u64
+        let r_base = r * MAX_SYM_BYTES
+        for b in 0u64..sb {
+            ws.scratch_row[b] = ws.row_payload[r_base + b]
+        }
+        // Defensive reduction against any already-recovered symbols if called standalone.
+        let overlap = m & ws.recovered_mask
+        while overlap != 0u64 {
+            let sym = ctz64(overlap)
+            overlap = overlap & (overlap - 1u64)
+            m ^= 1u64 << sym
+            let sym_base = sym * MAX_SYM_BYTES
+            for b in 0u64..sb {
+                ws.scratch_row[b] ^= ws.decoded_bytes[sym_base + b]
+            }
+        }
+        // Forward elimination into upper-triangular GF(2) pivot basis.
+        while m != 0u64 {
+            let col = ctz64(m)
+            let col_bit = 1u64 << col
+            if (ws.pivot_present & col_bit) != 0u64 {
+                m ^= ws.pivot_mask[col]
+                let p_base = col * MAX_SYM_BYTES
+                for b in 0u64..sb {
+                    ws.scratch_row[b] ^= ws.pivot_payload[p_base + b]
+                }
+            } else {
+                ws.pivot_mask[col] = m
+                let p_base = col * MAX_SYM_BYTES
+                for b in 0u64..sb {
+                    ws.pivot_payload[p_base + b] = ws.scratch_row[b]
+                }
+                ws.pivot_present |= col_bit
+                break
+            }
+        }
+    }
+
+    // Back-substitution into Reduced Row Echelon Form (RREF) for maximal exact recovery.
+    for step in 0u64..l {
+        let c = l - 1u64 - step
+        let c_bit = 1u64 << c
+        if (ws.pivot_present & c_bit) == 0u64 {
+            continue
+        }
+        let c_base = c * MAX_SYM_BYTES
+        let upper = ws.pivot_mask[c] ^ c_bit
+        while upper != 0u64 {
+            let hi = ctz64(upper)
+            upper = upper & (upper - 1u64)
+            let hi_bit = 1u64 << hi
+            if (ws.pivot_present & hi_bit) != 0u64 {
+                ws.pivot_mask[c] ^= ws.pivot_mask[hi]
+                let hi_base = hi * MAX_SYM_BYTES
+                for b in 0u64..sb {
+                    ws.pivot_payload[c_base + b] ^= ws.pivot_payload[hi_base + b]
+                }
+            }
+        }
+    }
+
+    let newly_recovered = 0u64
+    for c in 0u64..l {
+        let c_bit = 1u64 << c
+        if (ws.pivot_present & c_bit) != 0u64 && ws.pivot_mask[c] == c_bit {
+            if (ws.recovered_mask & c_bit) == 0u64 {
+                let p_base = c * MAX_SYM_BYTES
+                let d_base = c * MAX_SYM_BYTES
+                for b in 0u64..sb {
+                    ws.decoded_bytes[d_base + b] = ws.pivot_payload[p_base + b]
+                }
+                ws.recovered_mask |= c_bit
+                ws.inactivated_mask |= c_bit
+                newly_recovered += 1u64
+            }
+        }
+    }
+
+    let src_mask = mask_for_n(ws.config.k)
+    let rec_src = popcount64(ws.recovered_mask & src_mask)
+    let inact_src = popcount64(ws.inactivated_mask & src_mask)
+    let pivot_rank = popcount64(ws.pivot_present)
+    let complete = rec_src == ws.config.k
+    let deficit = if complete { 0u64 } else { ws.config.k - rec_src }
+
+    .Ok(InactivationStats {
+        stalled_rows_in: stalled_in,
+        pivot_rank: pivot_rank,
+        newly_recovered: newly_recovered,
+        inactivated_source_count: inact_src,
+        rank_deficit: deficit,
+        complete: complete,
+    })
+}
+
+/// Runs the full two-stage decoder (Stage 1 Peeling BP -> Stage 2 GF(2) Inactivation if needed).
+/// Updates `ws.last_report` in all cases; returns `.Err(.RankDeficit)` if any source symbol remains undetermined.
+@budget(max_heap_allocs: 0)
+pub fn decode_into(mut ws: FountainWorkspace) -> Result<DecodeReport, FountainError> {
+    if !ws.configured {
+        return .Err(.NotConfigured)
+    }
+    let peel = peel_bp_into(mut ws)?
+    let used_inact = false
+    let pivot_rank = 0u64
+    let rank_deficit = 0u64
+
+    if !peel.complete {
+        used_inact = true
+        let inact = solve_inactivation_into(mut ws)?
+        pivot_rank = inact.pivot_rank
+        rank_deficit = inact.rank_deficit
+    }
+
+    let src_mask = mask_for_n(ws.config.k)
+    let rec_src = popcount64(ws.recovered_mask & src_mask)
+    let rec_tot = popcount64(ws.recovered_mask)
+    let peel_src = popcount64(ws.peeled_mask & src_mask)
+    let peel_tot = popcount64(ws.peeled_mask)
+    let inact_src = popcount64(ws.inactivated_mask & src_mask)
+    let inact_tot = popcount64(ws.inactivated_mask)
+    let complete = rec_src == ws.config.k
+    let overhead = ws.droplet_count.to_f64() / ws.config.k.to_f64()
+    let sh = fountain_state_hash(ws)
+
+    let report = DecodeReport {
+        k: ws.config.k,
+        precode_s: ws.config.precode_s,
+        droplets_received: ws.droplet_count,
+        overhead_ratio: overhead,
+        recovered_source_count: rec_src,
+        recovered_total_count: rec_tot,
+        peeled_source_count: peel_src,
+        peeled_total_count: peel_tot,
+        inactivated_source_count: inact_src,
+        inactivated_total_count: inact_tot,
+        stalled_rows: peel.stalled_rows,
+        pivot_rank: pivot_rank,
+        rank_deficit: if complete { 0u64 } else { rank_deficit },
+        peeling_steps: ws.ripple_trace_len,
+        peak_ripple: ws.peak_ripple,
+        used_inactivation: used_inact,
+        complete: complete,
+        state_hash: sh,
+    }
+    ws.last_report = clone_report(report)
+    if !complete {
+        return .Err(.RankDeficit)
+    }
+    .Ok(move report)
+}
+
+/// Copies the `K * sym_bytes` reconstructed source payload into `out` with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn FountainWorkspace.copy_decoded_source_into(
+    ws: FountainWorkspace,
+    mut out: Vec<u8>,
+) -> Result<u64, FountainError> {
+    if !ws.configured {
+        return .Err(.NotConfigured)
+    }
+    let src_mask = mask_for_n(ws.config.k)
+    if (ws.recovered_mask & src_mask) != src_mask {
+        return .Err(.RankDeficit)
+    }
+    let total = ws.config.k * ws.config.sym_bytes
+    if out.len() < total {
+        return .Err(.PayloadLengthMismatch)
+    }
+    let sb = ws.config.sym_bytes
+    for s in 0u64..ws.config.k {
+        let src_base = s * MAX_SYM_BYTES
+        let dst_base = s * sb
+        for b in 0u64..sb {
+            out[dst_base + b] = ws.decoded_bytes[src_base + b]
+        }
+    }
+    .Ok(total)
+}
+
+/// Returns `true` when all `K` source symbols have been reconstructed.
+@budget(max_heap_allocs: 0)
+pub fn FountainWorkspace.is_complete(ws: FountainWorkspace) -> bool {
+    if !ws.configured {
+        return false
+    }
+    let src_mask = mask_for_n(ws.config.k)
+    (ws.recovered_mask & src_mask) == src_mask
+}
+
+/// Returns the received overhead ratio `N_rx / K`, or `0.0` if unconfigured.
+@budget(max_heap_allocs: 0)
+pub fn FountainWorkspace.overhead_ratio(ws: FountainWorkspace) -> f64 {
+    if !ws.configured || ws.config.k == 0u64 {
+        return 0.0f64
+    }
+    ws.droplet_count.to_f64() / ws.config.k.to_f64()
+}
+
+/// Returns the number of recorded ripple-size trace steps.
+@budget(max_heap_allocs: 0)
+pub fn FountainWorkspace.ripple_trace_len(ws: FountainWorkspace) -> u64 {
+    ws.ripple_trace_len
+}
+
+/// Returns the ripple size at peeling step `step`, or `.None` if out of range.
+@budget(max_heap_allocs: 0)
+pub fn FountainWorkspace.ripple_trace_at(ws: FountainWorkspace, step: u64) -> Option<u16> {
+    if step >= ws.ripple_trace_len {
+        return .None
+    }
+    .Some(ws.ripple_trace[step])
+}
+
+/// Returns the most recent `DecodeReport` (populated even after `.Err(.RankDeficit)`).
+@budget(max_heap_allocs: 0)
+pub fn FountainWorkspace.last_report(ws: FountainWorkspace) -> DecodeReport {
+    clone_report(ws.last_report)
+}
+
+/// Returns decoded byte `byte_idx` of symbol `sym_idx` if recovered and in bounds.
+@budget(max_heap_allocs: 0)
+pub fn FountainWorkspace.decoded_symbol_byte(
+    ws: FountainWorkspace,
+    sym_idx: u64,
+    byte_idx: u64,
+) -> Option<u8> {
+    if !ws.configured || sym_idx >= ws.num_intermediate || byte_idx >= ws.config.sym_bytes {
+        return .None
+    }
+    if (ws.recovered_mask & (1u64 << sym_idx)) == 0u64 {
+        return .None
+    }
+    .Some(ws.decoded_bytes[sym_idx * MAX_SYM_BYTES + byte_idx])
+}
+
+// ===========================================================================
+// 5. Erasure Channel Transfer Helper (Zero Steady-State Allocations)
+// ===========================================================================
+
+/// Telemetry for an end-to-end fountain transmission across an erasure channel.
+@derive(Eq, Show)
+pub struct TransferTelemetry {
+    pub droplets_sent: u64,
+    pub droplets_dropped: u64,
+    pub droplets_received: u64,
+    pub realized_loss_rate: f64,
+    pub report: DecodeReport,
+}
+
+/// Streams rateless LT/Raptor-Lite droplets over an i.i.d. erasure channel until decoding succeeds
+/// (up to `max_rx` received or `max_tx` sent) with zero steady-state allocations.
+@budget(max_heap_allocs: 0)
+pub fn stream_until_decoded_into(
+    cfg: FountainConfig,
+    source_data: Vec<u8>,
+    drop_prob: f64,
+    channel_seed: u64,
+    max_rx: u64,
+    max_tx: u64,
+    mut enc: EncoderWorkspace,
+    mut ws: FountainWorkspace,
+    mut pkt_buf: Vec<u8>,
+) -> Result<TransferTelemetry, FountainError> {
+    if !std.f64.is_finite(drop_prob) {
+        return .Err(.NonFinite)
+    }
+    if drop_prob < 0.0f64 || drop_prob >= 1.0f64 || max_rx == 0u64 || max_rx > MAX_DROPLETS {
+        return .Err(.InvalidParam)
+    }
+    if pkt_buf.len() < cfg.sym_bytes {
+        return .Err(.PayloadLengthMismatch)
+    }
+    let _ = EncoderWorkspace.configure_from_bytes(mut enc, cfg, source_data)?
+    let _ = FountainWorkspace.configure(mut ws, cfg)?
+    let rng = FountainRng.from_seed(channel_seed)
+    let sent = 0u64
+    let dropped = 0u64
+    let rx = 0u64
+    let esi = 0u64
+    while rx < max_rx && sent < max_tx {
+        sent += 1u64
+        let u = FountainRng.next_unit_f64(mut rng)
+        if u < drop_prob {
+            dropped += 1u64
+        } else {
+            let _ = EncoderWorkspace.emit_droplet_into(enc, esi, mut pkt_buf, 0u64)?
+            let _ = FountainWorkspace.ingest_droplet(mut ws, esi, pkt_buf, 0u64)?
+            rx += 1u64
+            if rx >= cfg.k {
+                match decode_into(mut ws) {
+                    .Ok(rep) => {
+                        let loss_rate = if sent > 0u64 { dropped.to_f64() / sent.to_f64() } else { 0.0f64 }
+                        return .Ok(TransferTelemetry {
+                            droplets_sent: sent,
+                            droplets_dropped: dropped,
+                            droplets_received: rx,
+                            realized_loss_rate: loss_rate,
+                            report: rep,
+                        })
+                    },
+                    .Err(_) => {},
+                }
+            }
+        }
+        esi += 1u64
+    }
+    let report = decode_into(mut ws)?
+    let loss_rate = if sent > 0u64 { dropped.to_f64() / sent.to_f64() } else { 0.0f64 }
+    .Ok(TransferTelemetry {
+        droplets_sent: sent,
+        droplets_dropped: dropped,
+        droplets_received: rx,
+        realized_loss_rate: loss_rate,
+        report: report,
+    })
+}
+
+/// Simulates streaming LT/Raptor-Lite droplets over an i.i.d. erasure channel until `target_rx` droplets arrive
+/// (or `max_tx` sent), then decodes with zero steady-state allocations.
+@budget(max_heap_allocs: 0)
+pub fn simulate_erasure_transfer_into(
+    cfg: FountainConfig,
+    source_data: Vec<u8>,
+    drop_prob: f64,
+    channel_seed: u64,
+    target_rx: u64,
+    max_tx: u64,
+    mut enc: EncoderWorkspace,
+    mut ws: FountainWorkspace,
+    mut pkt_buf: Vec<u8>,
+) -> Result<TransferTelemetry, FountainError> {
+    if !std.f64.is_finite(drop_prob) {
+        return .Err(.NonFinite)
+    }
+    if drop_prob < 0.0f64 || drop_prob >= 1.0f64 || target_rx == 0u64 || target_rx > MAX_DROPLETS {
+        return .Err(.InvalidParam)
+    }
+    if pkt_buf.len() < cfg.sym_bytes {
+        return .Err(.PayloadLengthMismatch)
+    }
+    let _ = EncoderWorkspace.configure_from_bytes(mut enc, cfg, source_data)?
+    let _ = FountainWorkspace.configure(mut ws, cfg)?
+    let rng = FountainRng.from_seed(channel_seed)
+    let sent = 0u64
+    let dropped = 0u64
+    let rx = 0u64
+    let esi = 0u64
+    while rx < target_rx && sent < max_tx {
+        sent += 1u64
+        let u = FountainRng.next_unit_f64(mut rng)
+        if u < drop_prob {
+            dropped += 1u64
+        } else {
+            let _ = EncoderWorkspace.emit_droplet_into(enc, esi, mut pkt_buf, 0u64)?
+            let _ = FountainWorkspace.ingest_droplet(mut ws, esi, pkt_buf, 0u64)?
+            rx += 1u64
+        }
+        esi += 1u64
+    }
+    let report = decode_into(mut ws)?
+    let loss_rate = if sent > 0u64 { dropped.to_f64() / sent.to_f64() } else { 0.0f64 }
+    .Ok(TransferTelemetry {
+        droplets_sent: sent,
+        droplets_dropped: dropped,
+        droplets_received: rx,
+        realized_loss_rate: loss_rate,
+        report: report,
+    })
+}
+
+// ===========================================================================
+// 6. Deterministic State Hash, Footprint Accounting & Canonical JSON Export
+// ===========================================================================
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u64(h: u64, x: u64) -> u64 {
+    let acc = h
+    acc ^= x & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 8u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 16u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 24u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 32u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 40u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 48u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 56u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u8(h: u64, b: u8) -> u64 {
+    let acc = h ^ b.to_u64()
+    acc * FNV64_PRIME
+}
+
+/// Computes a deterministic 64-bit FNV-1a state hash across `ws` (config, droplets, recovered symbols, and ripple trace).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn fountain_state_hash(ws: FountainWorkspace) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, ws.config.k)
+    h = fnv_mix_u64(h, ws.config.precode_s)
+    h = fnv_mix_u64(h, ws.config.sym_bytes)
+    h = fnv_mix_u64(h, ws.config.stream_seed)
+    h = fnv_mix_u64(h, ws.droplet_count)
+    h = fnv_mix_u64(h, ws.row_count)
+    h = fnv_mix_u64(h, ws.recovered_mask)
+    h = fnv_mix_u64(h, ws.peeled_mask)
+    h = fnv_mix_u64(h, ws.inactivated_mask)
+    h = fnv_mix_u64(h, ws.pivot_present)
+    h = fnv_mix_u64(h, ws.peak_ripple)
+    h = fnv_mix_u64(h, ws.ripple_trace_len)
+    for r in 0u64..ws.row_count {
+        h = fnv_mix_u64(h, ws.row_esi[r])
+        h = fnv_mix_u64(h, ws.row_orig_mask[r])
+        h = fnv_mix_u64(h, ws.row_mask[r])
+    }
+    for i in 0u64..ws.ripple_trace_len {
+        h = fnv_mix_u64(h, ws.ripple_trace[i].to_u64())
+    }
+    let sb = ws.config.sym_bytes
+    for s in 0u64..ws.num_intermediate {
+        if (ws.recovered_mask & (1u64 << s)) != 0u64 {
+            let base = s * MAX_SYM_BYTES
+            for b in 0u64..sb {
+                h = fnv_mix_u8(h, ws.decoded_bytes[base + b])
+            }
+        }
+    }
+    h
+}
+
+/// Computes the exact preallocated memory footprint in bytes of `ws`.
+@budget(max_heap_allocs: 0)
+pub fn fountain_footprint_bytes(ws: FountainWorkspace) -> u64 {
+    let soliton_bytes = (ws.soliton.pmf.len() + ws.soliton.cdf.len()) * 8u64
+    let row_meta = (ws.row_esi.len() + ws.row_orig_mask.len() + ws.row_mask.len()) * 8u64
+        + ws.row_deg.len()
+        + ws.row_is_precode.len()
+        + ws.row_in_ripple.len()
+    let row_data = ws.row_payload.len()
+    let ripple_bytes = (ws.ripple_queue.len() + ws.ripple_trace.len()) * 2u64
+    let sym_bytes = ws.decoded_bytes.len() + ws.pivot_payload.len() + ws.scratch_row.len()
+    let pivot_meta = ws.pivot_mask.len() * 8u64
+    256u64 + soliton_bytes + row_meta + row_data + ripple_bytes + sym_bytes + pivot_meta
+}
+
+/// Computes the exact preallocated memory footprint in bytes of `enc`.
+@budget(max_heap_allocs: 0)
+pub fn encoder_footprint_bytes(enc: EncoderWorkspace) -> u64 {
+    let soliton_bytes = (enc.soliton.pmf.len() + enc.soliton.cdf.len()) * 8u64
+    128u64 + soliton_bytes + enc.intermediate_bytes.len()
+}
+
+priv fn push_fixed6_f64(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_str("0.000000")
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax < 5.0e-7f64 {
+        out.push_str("0.000000")
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    let capped = std.f64.min(ax, 1.0e12f64)
+    let scaled = std.f64.round(capped * 1000000.0f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    out.push_byte(B_DOT)
+    let div = 100000u64
+    for _i in 0u64..6u64 {
+        let digit = (frac / div) % 10u64
+        out.push_byte(B_ZERO + digit.to_u8())
+        div = div / 10u64
+    }
+}
+
+/// Serializes deterministic LT/Raptor-Lite decoder telemetry, ripple trace, and footprint into canonical JSON.
+pub fn fountain_snapshot_json(report: DecodeReport, ws: FountainWorkspace) -> str {
+    let fp = fountain_footprint_bytes(ws)
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    out.push_str("{\"engine\":\"bm_rateless_lt\",\"version\":\"0.1.0\",\"k\":")
+    out.push_u64(report.k)
+    out.push_str(",\"precode_s\":")
+    out.push_u64(report.precode_s)
+    out.push_str(",\"droplets_received\":")
+    out.push_u64(report.droplets_received)
+    out.push_str(",\"overhead_ratio\":")
+    push_fixed6_f64(mut out, report.overhead_ratio)
+    out.push_str(",\"recovered_source\":")
+    out.push_u64(report.recovered_source_count)
+    out.push_str(",\"peeled_source\":")
+    out.push_u64(report.peeled_source_count)
+    out.push_str(",\"inactivated_source\":")
+    out.push_u64(report.inactivated_source_count)
+    out.push_str(",\"stalled_rows\":")
+    out.push_u64(report.stalled_rows)
+    out.push_str(",\"pivot_rank\":")
+    out.push_u64(report.pivot_rank)
+    out.push_str(",\"rank_deficit\":")
+    out.push_u64(report.rank_deficit)
+    out.push_str(",\"peeling_steps\":")
+    out.push_u64(report.peeling_steps)
+    out.push_str(",\"peak_ripple\":")
+    out.push_u64(report.peak_ripple)
+    out.push_str(",\"used_inactivation\":")
+    if report.used_inactivation {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\"complete\":")
+    if report.complete {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\"footprint_bytes\":")
+    out.push_u64(fp)
+    out.push_str(",\"state_hash\":")
+    out.push_u64(report.state_hash)
+    out.push_str("}")
+    out.into_str_lossy()
+}

@@ -1,0 +1,1623 @@
+// SPDX-License-Identifier: MIT
+namespace bm_polar_code
+
+/// Minimum supported polar blocklength (`N = 2^3`).
+pub const MIN_BLOCK_LEN: u64 = 8u64
+/// Maximum supported polar blocklength (`N = 2^8`).
+pub const MAX_BLOCK_LEN: u64 = 256u64
+/// Minimum supported polarization depth (`log2(8)`).
+pub const MIN_LOG2_N: u64 = 3u64
+/// Maximum supported polarization depth (`log2(256)`).
+pub const MAX_LOG2_N: u64 = 8u64
+/// Maximum supported CA-SCL list size (`L in 1..=8`).
+pub const MAX_LIST_SIZE: u64 = 8u64
+/// Polar CRC-8 generator polynomial without x^8 term (`x^8 + x^7 + x^6 + x^4 + x^2 + 1`).
+pub const CRC8_POLAR_POLY: u8 = 0xD5u8
+/// 5G NR uplink polar CRC-11 generator polynomial without x^11 term (`x^11 + x^10 + x^9 + x^5 + 1`, 3GPP TS 38.212).
+pub const CRC11_5GNR_POLY: u16 = 0x621u16
+/// Number of equal-width Bhattacharyya polarization histogram bins across `[0.0, 1.0]`.
+pub const HIST_BINS: u64 = 10u64
+/// Maximum absolute LLR magnitude used for numerical clamping in SC and CA-SCL decoding.
+pub const LLR_CLIP: f64 = 1.0e6f64
+/// Threshold below which a synthetic channel is counted as polarized-good (`Z < 0.01`).
+pub const GOOD_Z_THRESHOLD: f64 = 0.01f64
+/// Threshold above which a synthetic channel is counted as polarized-bad (`Z > 0.99`).
+pub const BAD_Z_THRESHOLD: f64 = 0.99f64
+
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const UNIT_SCALE_F64: f64 = 1.1102230246251565e-16f64
+priv const LN_10: f64 = 2.302585092994046f64
+priv const TWO_PI: f64 = 6.283185307179586f64
+
+/// Validation, parameter, and buffer errors returned by `bm_polar_code`.
+@derive(Copy, Eq, Show)
+pub enum PolarError {
+    InvalidBlockLength,
+    InvalidInfoLength,
+    InvalidListSize,
+    InvalidBhattacharyya,
+    InvalidParam,
+    NonFinite,
+    CapacityExceeded,
+    BufferLengthMismatch,
+    InvalidBitValue,
+    CrcLengthTooLarge,
+}
+
+/// Returns a canonical lowercase label for `err`.
+@budget(max_heap_allocs: 0)
+pub fn PolarError.label(err: PolarError) -> str {
+    match err {
+        .InvalidBlockLength => "invalid_block_length",
+        .InvalidInfoLength => "invalid_info_length",
+        .InvalidListSize => "invalid_list_size",
+        .InvalidBhattacharyya => "invalid_bhattacharyya",
+        .InvalidParam => "invalid_param",
+        .NonFinite => "non_finite",
+        .CapacityExceeded => "capacity_exceeded",
+        .BufferLengthMismatch => "buffer_length_mismatch",
+        .InvalidBitValue => "invalid_bit_value",
+        .CrcLengthTooLarge => "crc_length_too_large",
+    }
+}
+
+/// CRC selection mode for CRC-Aided Successive Cancellation List (CA-SCL) decoding.
+@derive(Copy, Eq, Show)
+pub enum CrcKind {
+    None,
+    Crc8Polar,
+    Crc11Nr,
+}
+
+/// Returns the CRC checksum length in bits for `kind`.
+@budget(max_heap_allocs: 0)
+pub fn CrcKind.bit_len(kind: CrcKind) -> u64 {
+    match kind {
+        .None => 0u64,
+        .Crc8Polar => 8u64,
+        .Crc11Nr => 11u64,
+    }
+}
+
+/// Returns `log2(n)` if `n` is a supported blocklength in `{8, 16, 32, 64, 128, 256}`.
+@budget(max_heap_allocs: 0)
+pub fn block_len_log2(n_block: u64) -> Result<u64, PolarError> {
+    if n_block == 8u64 {
+        return .Ok(3u64)
+    }
+    if n_block == 16u64 {
+        return .Ok(4u64)
+    }
+    if n_block == 32u64 {
+        return .Ok(5u64)
+    }
+    if n_block == 64u64 {
+        return .Ok(6u64)
+    }
+    if n_block == 128u64 {
+        return .Ok(7u64)
+    }
+    if n_block == 256u64 {
+        return .Ok(8u64)
+    }
+    .Err(.InvalidBlockLength)
+}
+
+/// Reverses the lowest `bits` bits of `x`.
+@budget(max_heap_allocs: 0)
+pub fn bit_reverse_index(x: u64, bits: u64) -> u64 {
+    let acc = 0u64
+    let v = x
+    for _i in 0u64..bits {
+        acc = (acc << 1u64) | (v & 1u64)
+        v = v >> 1u64
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn count_trailing_zeros(x: u64) -> u64 {
+    let v = x
+    let tz = 0u64
+    while (v & 1u64) == 0u64 && tz < 64u64 {
+        tz += 1u64
+        v = v >> 1u64
+    }
+    tz
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_llr(v: f64) -> f64 {
+    if v > LLR_CLIP {
+        LLR_CLIP
+    } else if v < (0.0f64 - LLR_CLIP) {
+        0.0f64 - LLR_CLIP
+    } else {
+        v
+    }
+}
+
+/// Computes the exact AWGN channel initial Bhattacharyya parameter `Z0 = exp(-Es/N0)` from `esn0_db`.
+@budget(max_heap_allocs: 0)
+pub fn awgn_bhattacharyya_z0(esn0_db: f64) -> Result<f64, PolarError> {
+    if !std.f64.is_finite(esn0_db) {
+        return .Err(.NonFinite)
+    }
+    if esn0_db < -30.0f64 || esn0_db > 30.0f64 {
+        return .Err(.InvalidParam)
+    }
+    let esn0_lin = std.f64.exp((esn0_db / 10.0f64) * LN_10)
+    let z = std.f64.exp(0.0f64 - esn0_lin)
+    if z <= 0.0f64 || z >= 1.0f64 {
+        return .Err(.InvalidBhattacharyya)
+    }
+    .Ok(z)
+}
+
+// ===========================================================================
+// 1. Bhattacharyya Parameter Polarization & Histogram Telemetry
+// ===========================================================================
+
+/// Polarization telemetry and 10-bin histogram of synthetic channel Bhattacharyya parameters `Z_i`.
+@derive(Eq, Show)
+pub struct PolarHistogram {
+    pub n_block: u64,
+    pub k_info: u64,
+    pub z0: f64,
+    pub z_min: f64,
+    pub z_max: f64,
+    pub z_mean: f64,
+    pub info_z_max: f64,
+    pub frozen_z_min: f64,
+    pub union_bound_bler: f64,
+    pub good_count: u64,
+    pub bad_count: u64,
+    pub mid_count: u64,
+    pub polarized_fraction: f64,
+    pub bin0: u32,
+    pub bin1: u32,
+    pub bin2: u32,
+    pub bin3: u32,
+    pub bin4: u32,
+    pub bin5: u32,
+    pub bin6: u32,
+    pub bin7: u32,
+    pub bin8: u32,
+    pub bin9: u32,
+}
+
+/// Returns an empty zero-initialized `PolarHistogram`.
+@budget(max_heap_allocs: 0)
+pub fn PolarHistogram.empty() -> PolarHistogram {
+    PolarHistogram {
+        n_block: 0u64,
+        k_info: 0u64,
+        z0: 0.0f64,
+        z_min: 0.0f64,
+        z_max: 0.0f64,
+        z_mean: 0.0f64,
+        info_z_max: 0.0f64,
+        frozen_z_min: 0.0f64,
+        union_bound_bler: 0.0f64,
+        good_count: 0u64,
+        bad_count: 0u64,
+        mid_count: 0u64,
+        polarized_fraction: 0.0f64,
+        bin0: 0u32,
+        bin1: 0u32,
+        bin2: 0u32,
+        bin3: 0u32,
+        bin4: 0u32,
+        bin5: 0u32,
+        bin6: 0u32,
+        bin7: 0u32,
+        bin8: 0u32,
+        bin9: 0u32,
+    }
+}
+
+/// Returns the count stored in histogram bin `idx` (`0..10`).
+@budget(max_heap_allocs: 0)
+pub fn PolarHistogram.bin_at(h: PolarHistogram, idx: u64) -> u32 {
+    if idx == 0u64 { return h.bin0 }
+    if idx == 1u64 { return h.bin1 }
+    if idx == 2u64 { return h.bin2 }
+    if idx == 3u64 { return h.bin3 }
+    if idx == 4u64 { return h.bin4 }
+    if idx == 5u64 { return h.bin5 }
+    if idx == 6u64 { return h.bin6 }
+    if idx == 7u64 { return h.bin7 }
+    if idx == 8u64 { return h.bin8 }
+    if idx == 9u64 { return h.bin9 }
+    0u32
+}
+
+/// Fixed-capacity preallocated polar code specification constructed via Bhattacharyya polarization.
+pub struct PolarCode {
+    pub max_n: u64,
+    pub n_block: u64,
+    pub log2_n: u64,
+    pub k_info: u64,
+    pub z0: f64,
+    pub bit_reversed: bool,
+    pub z_values: Vec<f64>,
+    pub log_z_values: Vec<f64>,
+    pub z_scratch: Vec<f64>,
+    pub rank_order: Vec<u16>,
+    pub frozen_mask: Vec<u8>,
+    pub info_indices: Vec<u16>,
+    pub histogram: PolarHistogram,
+}
+
+/// Preallocates a `PolarCode` container capable of holding any valid blocklength `<= max_n`.
+pub fn PolarCode.with_max_n(max_n: u64) -> Result<PolarCode, PolarError> {
+    let _ = block_len_log2(max_n)?
+    .Ok(PolarCode {
+        max_n: max_n,
+        n_block: 0u64,
+        log2_n: 0u64,
+        k_info: 0u64,
+        z0: 0.0f64,
+        bit_reversed: false,
+        z_values: Vec.filled(max_n, 0.0f64),
+        log_z_values: Vec.filled(max_n, 0.0f64),
+        z_scratch: Vec.filled(max_n, 0.0f64),
+        rank_order: Vec.filled(max_n, 0u16),
+        frozen_mask: Vec.filled(max_n, 1u8),
+        info_indices: Vec.filled(max_n, 0u16),
+        histogram: PolarHistogram.empty(),
+    })
+}
+
+/// Computes `ln(min(1, 2*Z - Z^2))` from `lz = ln(Z) <= 0` without underflow or cancellation.
+@budget(max_heap_allocs: 0)
+priv fn log_z_minus(lz: f64) -> f64 {
+    if lz >= 0.0f64 {
+        return 0.0f64
+    }
+    if lz <= -0.5f64 {
+        let e = std.f64.exp(lz)
+        let res = lz + std.f64.ln(2.0f64 - e)
+        if res > 0.0f64 { 0.0f64 } else { res }
+    } else {
+        let t = if lz > -1.0e-5f64 {
+            (0.0f64 - lz) * (1.0f64 + lz * (0.5f64 + lz / 6.0f64))
+        } else {
+            1.0f64 - std.f64.exp(lz)
+        }
+        let t2 = t * t
+        if t2 < 1.0e-7f64 {
+            (0.0f64 - t2) * (1.0f64 + 0.5f64 * t2)
+        } else {
+            let one_m = 1.0f64 - t2
+            if one_m <= 0.0f64 { 0.0f64 } else { std.f64.ln(one_m) }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn channel_better(log_z: Vec<f64>, a: u16, b: u16) -> bool {
+    let la = log_z[a.to_u64()]
+    let lb = log_z[b.to_u64()]
+    if la != lb {
+        la < lb
+    } else {
+        a < b
+    }
+}
+
+/// Constructs a polar code `(n_block, k_info)` in-place via log-domain Bhattacharyya evolution
+/// (`Z^- = min(1, 2Z - Z^2)`, `Z^+ = Z^2`), selecting the `k_info` most reliable info channels
+/// and emitting polarization histogram telemetry with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn construct_bhattacharyya_into(
+    mut code: PolarCode,
+    n_block: u64,
+    k_info: u64,
+    z0: f64,
+    bit_reversed: bool,
+) -> Result<PolarHistogram, PolarError> {
+    let log2_n = block_len_log2(n_block)?
+    if n_block > code.max_n {
+        return .Err(.CapacityExceeded)
+    }
+    if k_info == 0u64 || k_info > n_block {
+        return .Err(.InvalidInfoLength)
+    }
+    if !std.f64.is_finite(z0) {
+        return .Err(.NonFinite)
+    }
+    if z0 <= 0.0f64 || z0 >= 1.0f64 {
+        return .Err(.InvalidBhattacharyya)
+    }
+
+    code.log_z_values[0u64] = std.f64.ln(z0)
+    let m = 1u64
+    for _stage in 0u64..log2_n {
+        for j in 0u64..m {
+            let lz = code.log_z_values[j]
+            code.z_scratch[2u64 * j] = log_z_minus(lz)
+            code.z_scratch[2u64 * j + 1u64] = 2.0f64 * lz
+        }
+        let next_m = m * 2u64
+        for i in 0u64..next_m {
+            code.log_z_values[i] = code.z_scratch[i]
+        }
+        m = next_m
+    }
+
+    let z_min = 1.0f64
+    let z_max = 0.0f64
+    let z_sum = 0.0f64
+    let good_count = 0u64
+    let bad_count = 0u64
+    let mid_count = 0u64
+    let b0 = 0u32
+    let b1 = 0u32
+    let b2 = 0u32
+    let b3 = 0u32
+    let b4 = 0u32
+    let b5 = 0u32
+    let b6 = 0u32
+    let b7 = 0u32
+    let b8 = 0u32
+    let b9 = 0u32
+
+    for i in 0u64..n_block {
+        let lz = code.log_z_values[i]
+        let z_raw = std.f64.exp(lz)
+        let z = if z_raw < 0.0f64 {
+            0.0f64
+        } else if z_raw > 1.0f64 {
+            1.0f64
+        } else {
+            z_raw
+        }
+        code.z_values[i] = z
+        code.rank_order[i] = i.to_u16()
+        code.frozen_mask[i] = 1u8
+
+        if z < z_min { z_min = z }
+        if z > z_max { z_max = z }
+        z_sum += z
+
+        if z < GOOD_Z_THRESHOLD {
+            good_count += 1u64
+        } else if z > BAD_Z_THRESHOLD {
+            bad_count += 1u64
+        } else {
+            mid_count += 1u64
+        }
+
+        if z < 0.1f64 {
+            b0 += 1u32
+        } else if z < 0.2f64 {
+            b1 += 1u32
+        } else if z < 0.3f64 {
+            b2 += 1u32
+        } else if z < 0.4f64 {
+            b3 += 1u32
+        } else if z < 0.5f64 {
+            b4 += 1u32
+        } else if z < 0.6f64 {
+            b5 += 1u32
+        } else if z < 0.7f64 {
+            b6 += 1u32
+        } else if z < 0.8f64 {
+            b7 += 1u32
+        } else if z < 0.9f64 {
+            b8 += 1u32
+        } else {
+            b9 += 1u32
+        }
+    }
+
+    // Deterministic insertion sort by ascending log_z_values (tie-break by channel index).
+    for i in 1u64..n_block {
+        let key = code.rank_order[i]
+        let pos = i
+        while pos > 0u64 && channel_better(code.log_z_values, key, code.rank_order[pos - 1u64]) {
+            code.rank_order[pos] = code.rank_order[pos - 1u64]
+            pos -= 1u64
+        }
+        code.rank_order[pos] = key
+    }
+
+    let union_bound = 0.0f64
+    let info_z_max = 0.0f64
+    for r in 0u64..k_info {
+        let ch = code.rank_order[r].to_u64()
+        code.frozen_mask[ch] = 0u8
+        let z = code.z_values[ch]
+        union_bound += z
+        if z > info_z_max {
+            info_z_max = z
+        }
+    }
+    let frozen_z_min = if k_info < n_block {
+        code.z_values[code.rank_order[k_info].to_u64()]
+    } else {
+        1.0f64
+    }
+
+    let info_pos = 0u64
+    for i in 0u64..n_block {
+        if code.frozen_mask[i] == 0u8 {
+            code.info_indices[info_pos] = i.to_u16()
+            info_pos += 1u64
+        }
+    }
+
+    let hist = PolarHistogram {
+        n_block: n_block,
+        k_info: k_info,
+        z0: z0,
+        z_min: z_min,
+        z_max: z_max,
+        z_mean: z_sum / n_block.to_f64(),
+        info_z_max: info_z_max,
+        frozen_z_min: frozen_z_min,
+        union_bound_bler: union_bound,
+        good_count: good_count,
+        bad_count: bad_count,
+        mid_count: mid_count,
+        polarized_fraction: (good_count + bad_count).to_f64() / n_block.to_f64(),
+        bin0: b0,
+        bin1: b1,
+        bin2: b2,
+        bin3: b3,
+        bin4: b4,
+        bin5: b5,
+        bin6: b6,
+        bin7: b7,
+        bin8: b8,
+        bin9: b9,
+    }
+    code.n_block = n_block
+    code.log2_n = log2_n
+    code.k_info = k_info
+    code.z0 = z0
+    code.bit_reversed = bit_reversed
+    code.histogram = PolarHistogram {
+        n_block: hist.n_block,
+        k_info: hist.k_info,
+        z0: hist.z0,
+        z_min: hist.z_min,
+        z_max: hist.z_max,
+        z_mean: hist.z_mean,
+        info_z_max: hist.info_z_max,
+        frozen_z_min: hist.frozen_z_min,
+        union_bound_bler: hist.union_bound_bler,
+        good_count: hist.good_count,
+        bad_count: hist.bad_count,
+        mid_count: hist.mid_count,
+        polarized_fraction: hist.polarized_fraction,
+        bin0: hist.bin0,
+        bin1: hist.bin1,
+        bin2: hist.bin2,
+        bin3: hist.bin3,
+        bin4: hist.bin4,
+        bin5: hist.bin5,
+        bin6: hist.bin6,
+        bin7: hist.bin7,
+        bin8: hist.bin8,
+        bin9: hist.bin9,
+    }
+    .Ok(move hist)
+}
+
+// ===========================================================================
+// 2. CRC-8 Polar & CRC-11 5G NR Helpers
+// ===========================================================================
+
+/// Computes the 8-bit polar CRC (`x^8 + x^7 + x^6 + x^4 + x^2 + 1`, `0xD5`) over `bits[0..len]`.
+@budget(max_heap_allocs: 0)
+pub fn crc8_polar(bits: Vec<u8>, len: u64) -> Result<u8, PolarError> {
+    if len > bits.len() {
+        return .Err(.BufferLengthMismatch)
+    }
+    let reg = 0u8
+    for i in 0u64..len {
+        let b = bits[i]
+        if b > 1u8 {
+            return .Err(.InvalidBitValue)
+        }
+        let top = (reg >> 7u8) & 1u8
+        reg = (reg << 1u8) & 0xFFu8
+        if (top ^ b) != 0u8 {
+            reg ^= CRC8_POLAR_POLY
+        }
+    }
+    .Ok(reg)
+}
+
+/// Computes the 11-bit 5G NR uplink polar CRC (`x^11 + x^10 + x^9 + x^5 + 1`, `0x621`) over `bits[0..len]`.
+@budget(max_heap_allocs: 0)
+pub fn crc11_5gnr(bits: Vec<u8>, len: u64) -> Result<u16, PolarError> {
+    if len > bits.len() {
+        return .Err(.BufferLengthMismatch)
+    }
+    let reg = 0u16
+    for i in 0u64..len {
+        let b = bits[i]
+        if b > 1u8 {
+            return .Err(.InvalidBitValue)
+        }
+        let top = ((reg >> 10u16) & 1u16).to_u8()
+        reg = (reg << 1u16) & 0x7FFu16
+        if (top ^ b) != 0u8 {
+            reg ^= CRC11_5GNR_POLY
+        }
+    }
+    .Ok(reg)
+}
+
+/// Copies `msg_bits[0..msg_len]` into `out_bits` and appends MSB-first CRC bits for `crc_kind`.
+/// Returns the total bit count `msg_len + CrcKind.bit_len(crc_kind)`.
+@budget(max_heap_allocs: 0)
+pub fn append_crc_into(
+    msg_bits: Vec<u8>,
+    msg_len: u64,
+    crc_kind: CrcKind,
+    mut out_bits: Vec<u8>,
+) -> Result<u64, PolarError> {
+    let crc_len = CrcKind.bit_len(crc_kind)
+    let total = msg_len + crc_len
+    if msg_len > msg_bits.len() || total > out_bits.len() {
+        return .Err(.BufferLengthMismatch)
+    }
+    for i in 0u64..msg_len {
+        let b = msg_bits[i]
+        if b > 1u8 {
+            return .Err(.InvalidBitValue)
+        }
+        out_bits[i] = b
+    }
+    match crc_kind {
+        .None => {},
+        .Crc8Polar => {
+            let rem = crc8_polar(msg_bits, msg_len)?
+            for j in 0u64..8u64 {
+                let shift = (7u64 - j).to_u8()
+                out_bits[msg_len + j] = (rem >> shift) & 1u8
+            }
+        },
+        .Crc11Nr => {
+            let rem = crc11_5gnr(msg_bits, msg_len)?
+            for j in 0u64..11u64 {
+                let shift = (10u64 - j).to_u16()
+                out_bits[msg_len + j] = ((rem >> shift) & 1u16).to_u8()
+            }
+        },
+    }
+    .Ok(total)
+}
+
+/// Verifies whether `bits[0..total_len]` has zero CRC remainder under `crc_kind`.
+/// Returns `true` unconditionally when `crc_kind == .None`.
+@budget(max_heap_allocs: 0)
+pub fn verify_crc_bits(
+    bits: Vec<u8>,
+    total_len: u64,
+    crc_kind: CrcKind,
+) -> Result<bool, PolarError> {
+    if total_len > bits.len() {
+        return .Err(.BufferLengthMismatch)
+    }
+    let crc_len = CrcKind.bit_len(crc_kind)
+    if crc_len > total_len {
+        return .Err(.CrcLengthTooLarge)
+    }
+    match crc_kind {
+        .None => .Ok(true),
+        .Crc8Polar => {
+            let rem = crc8_polar(bits, total_len)?
+            .Ok(rem == 0u8)
+        },
+        .Crc11Nr => {
+            let rem = crc11_5gnr(bits, total_len)?
+            .Ok(rem == 0u16)
+        },
+    }
+}
+
+// ===========================================================================
+// 3. Fixed-Capacity Workspace & Decode Report
+// ===========================================================================
+
+/// Telemetry and selection summary emitted by `polar_decode_sc_into` and `polar_decode_scl_into`.
+@derive(Eq, Show)
+pub struct PolarDecodeReport {
+    pub n_block: u64,
+    pub k_info: u64,
+    pub list_size: u64,
+    pub crc_kind: CrcKind,
+    pub crc_checked: bool,
+    pub crc_passed: bool,
+    pub crc_pass_count: u64,
+    pub selected_rank: u64,
+    pub active_paths: u64,
+    pub selected_pm: f64,
+    pub best_pm: f64,
+    pub worst_pm: f64,
+    pub frozen_disagreements: u64,
+}
+
+/// Returns an empty zero-initialized `PolarDecodeReport`.
+@budget(max_heap_allocs: 0)
+pub fn PolarDecodeReport.empty() -> PolarDecodeReport {
+    PolarDecodeReport {
+        n_block: 0u64,
+        k_info: 0u64,
+        list_size: 0u64,
+        crc_kind: .None,
+        crc_checked: false,
+        crc_passed: false,
+        crc_pass_count: 0u64,
+        selected_rank: 0u64,
+        active_paths: 0u64,
+        selected_pm: 0.0f64,
+        best_pm: 0.0f64,
+        worst_pm: 0.0f64,
+        frozen_disagreements: 0u64,
+    }
+}
+
+/// Fixed-capacity reusable workspace for zero-allocation encoding, SC decoding, and CA-SCL decoding.
+pub struct PolarWorkspace {
+    pub max_n: u64,
+    pub max_list_size: u64,
+    pub encode_buf: Vec<u8>,
+    pub rx_llr: Vec<f64>,
+    pub path_llr: Vec<f64>,
+    pub path_beta_l: Vec<u8>,
+    pub path_beta_r: Vec<u8>,
+    pub path_u: Vec<u8>,
+    pub path_pm: Vec<f64>,
+    pub path_frozen_disagree: Vec<u64>,
+    pub cand_parent: Vec<u8>,
+    pub cand_bit: Vec<u8>,
+    pub cand_pm: Vec<f64>,
+    pub cand_order: Vec<u8>,
+    pub cand_dest: Vec<u8>,
+    pub slot_need: Vec<u8>,
+    pub slot_used_once: Vec<u8>,
+    pub free_slots: Vec<u8>,
+    pub crc_scratch: Vec<u8>,
+    pub last_decoded_u: Vec<u8>,
+    pub last_report: PolarDecodeReport,
+    pub total_encodes: u64,
+    pub total_decodes: u64,
+}
+
+/// Preallocates a `PolarWorkspace` supporting blocklengths `<= max_n` and list sizes `<= max_list_size`.
+pub fn PolarWorkspace.create(max_n: u64, max_list_size: u64) -> Result<PolarWorkspace, PolarError> {
+    let _ = block_len_log2(max_n)?
+    if max_list_size == 0u64 || max_list_size > MAX_LIST_SIZE {
+        return .Err(.InvalidListSize)
+    }
+    let path_cells = max_list_size * max_n
+    let cand_cells = 2u64 * max_list_size
+    .Ok(PolarWorkspace {
+        max_n: max_n,
+        max_list_size: max_list_size,
+        encode_buf: Vec.filled(max_n, 0u8),
+        rx_llr: Vec.filled(max_n, 0.0f64),
+        path_llr: Vec.filled(path_cells, 0.0f64),
+        path_beta_l: Vec.filled(path_cells, 0u8),
+        path_beta_r: Vec.filled(path_cells, 0u8),
+        path_u: Vec.filled(path_cells, 0u8),
+        path_pm: Vec.filled(max_list_size, 0.0f64),
+        path_frozen_disagree: Vec.filled(max_list_size, 0u64),
+        cand_parent: Vec.filled(cand_cells, 0u8),
+        cand_bit: Vec.filled(cand_cells, 0u8),
+        cand_pm: Vec.filled(cand_cells, 0.0f64),
+        cand_order: Vec.filled(cand_cells, 0u8),
+        cand_dest: Vec.filled(max_list_size, 0u8),
+        slot_need: Vec.filled(max_list_size, 0u8),
+        slot_used_once: Vec.filled(max_list_size, 0u8),
+        free_slots: Vec.filled(max_list_size, 0u8),
+        crc_scratch: Vec.filled(max_n, 0u8),
+        last_decoded_u: Vec.filled(max_n, 0u8),
+        last_report: PolarDecodeReport.empty(),
+        total_encodes: 0u64,
+        total_decodes: 0u64,
+    })
+}
+
+// ===========================================================================
+// 4. Fast O(N log N) Arikan Butterfly & Systematic Polar Encoder
+// ===========================================================================
+
+/// Applies the `O(N log N)` Arikan Kronecker butterfly transform `F^{\otimes n}` in-place over `buf[0..n_block]`.
+/// Because `F^{\otimes n}` is an involution over GF(2), applying it twice restores the exact input.
+@budget(max_heap_allocs: 0)
+pub fn arikan_butterfly_inplace(mut buf: Vec<u8>, n_block: u64) -> Result<bool, PolarError> {
+    let _ = block_len_log2(n_block)?
+    if n_block > buf.len() {
+        return .Err(.BufferLengthMismatch)
+    }
+    for i in 0u64..n_block {
+        if buf[i] > 1u8 {
+            return .Err(.InvalidBitValue)
+        }
+    }
+    let stride = 1u64
+    while stride < n_block {
+        let step = stride * 2u64
+        let base = 0u64
+        while base < n_block {
+            for j in 0u64..stride {
+                buf[base + j] = buf[base + j] ^ buf[base + j + stride]
+            }
+            base += step
+        }
+        stride = step
+    }
+    .Ok(true)
+}
+
+/// Applies the bit-reversal permutation `B_N` in-place to `buf[0..n_block]`.
+@budget(max_heap_allocs: 0)
+pub fn bit_reverse_u8_inplace(mut buf: Vec<u8>, n_block: u64) -> Result<bool, PolarError> {
+    let log2_n = block_len_log2(n_block)?
+    if n_block > buf.len() {
+        return .Err(.BufferLengthMismatch)
+    }
+    for i in 0u64..n_block {
+        let j = bit_reverse_index(i, log2_n)
+        if i < j {
+            let tmp = buf[i]
+            buf[i] = buf[j]
+            buf[j] = tmp
+        }
+    }
+    .Ok(true)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_code_ready(code: PolarCode) -> Result<u64, PolarError> {
+    let _ = block_len_log2(code.n_block)?
+    if code.k_info == 0u64 || code.k_info > code.n_block {
+        return .Err(.InvalidInfoLength)
+    }
+    .Ok(code.n_block)
+}
+
+/// Encodes `info_bits[0..code.k_info]` into `out_codeword[0..code.n_block]` using the fast
+/// `O(N log N)` Arikan butterfly transform (with optional bit-reversal per `code.bit_reversed`).
+@budget(max_heap_allocs: 0)
+pub fn polar_encode_into(
+    code: PolarCode,
+    info_bits: Vec<u8>,
+    mut ws: PolarWorkspace,
+    mut out_codeword: Vec<u8>,
+) -> Result<bool, PolarError> {
+    let n = check_code_ready(code)?
+    let k = code.k_info
+    if n > ws.max_n {
+        return .Err(.CapacityExceeded)
+    }
+    if info_bits.len() < k || out_codeword.len() < n {
+        return .Err(.BufferLengthMismatch)
+    }
+    for i in 0u64..n {
+        ws.encode_buf[i] = 0u8
+    }
+    for j in 0u64..k {
+        let b = info_bits[j]
+        if b > 1u8 {
+            return .Err(.InvalidBitValue)
+        }
+        ws.encode_buf[code.info_indices[j].to_u64()] = b
+    }
+    let _ = arikan_butterfly_inplace(mut ws.encode_buf, n)?
+    if code.bit_reversed {
+        for i in 0u64..n {
+            out_codeword[bit_reverse_index(i, code.log2_n)] = ws.encode_buf[i]
+        }
+    } else {
+        for i in 0u64..n {
+            out_codeword[i] = ws.encode_buf[i]
+        }
+    }
+    ws.total_encodes += 1u64
+    .Ok(true)
+}
+
+/// Performs `O(N log N)` Arikan two-pass systematic polar encoding so that `info_bits[0..K]`
+/// appear verbatim in the valid polar codeword at `code.info_indices` (or `bit_reverse(info_indices)`
+/// when `code.bit_reversed == true`), while keeping all frozen transform inputs equal to `0`.
+@budget(max_heap_allocs: 0)
+pub fn polar_encode_systematic_into(
+    code: PolarCode,
+    info_bits: Vec<u8>,
+    mut ws: PolarWorkspace,
+    mut out_codeword: Vec<u8>,
+) -> Result<bool, PolarError> {
+    let n = check_code_ready(code)?
+    let k = code.k_info
+    if n > ws.max_n {
+        return .Err(.CapacityExceeded)
+    }
+    if info_bits.len() < k || out_codeword.len() < n {
+        return .Err(.BufferLengthMismatch)
+    }
+    for i in 0u64..n {
+        ws.encode_buf[i] = 0u8
+    }
+    for j in 0u64..k {
+        let b = info_bits[j]
+        if b > 1u8 {
+            return .Err(.InvalidBitValue)
+        }
+        ws.encode_buf[code.info_indices[j].to_u64()] = b
+    }
+    // Pass 1: transform v -> v * F^{\otimes n}, then zero frozen u-positions.
+    let _ = arikan_butterfly_inplace(mut ws.encode_buf, n)?
+    for i in 0u64..n {
+        if code.frozen_mask[i] == 1u8 {
+            ws.encode_buf[i] = 0u8
+        }
+    }
+    // Pass 2: transform u -> x_nat = u * F^{\otimes n}; x_nat[A] == info_bits by G_{AA}^2 = I.
+    let _ = arikan_butterfly_inplace(mut ws.encode_buf, n)?
+    if code.bit_reversed {
+        for i in 0u64..n {
+            out_codeword[bit_reverse_index(i, code.log2_n)] = ws.encode_buf[i]
+        }
+    } else {
+        for i in 0u64..n {
+            out_codeword[i] = ws.encode_buf[i]
+        }
+    }
+    ws.total_encodes += 1u64
+    .Ok(true)
+}
+
+/// Extracts systematic payload bits `out_info[0..K]` from a decoded transform vector `decoded_u[0..N]`.
+@budget(max_heap_allocs: 0)
+pub fn polar_extract_systematic_into(
+    code: PolarCode,
+    decoded_u: Vec<u8>,
+    mut ws: PolarWorkspace,
+    mut out_info: Vec<u8>,
+) -> Result<bool, PolarError> {
+    let n = check_code_ready(code)?
+    let k = code.k_info
+    if n > ws.max_n {
+        return .Err(.CapacityExceeded)
+    }
+    if decoded_u.len() < n || out_info.len() < k {
+        return .Err(.BufferLengthMismatch)
+    }
+    for i in 0u64..n {
+        let b = decoded_u[i]
+        if b > 1u8 {
+            return .Err(.InvalidBitValue)
+        }
+        ws.encode_buf[i] = b
+    }
+    let _ = arikan_butterfly_inplace(mut ws.encode_buf, n)?
+    for j in 0u64..k {
+        out_info[j] = ws.encode_buf[code.info_indices[j].to_u64()]
+    }
+    .Ok(true)
+}
+
+// ===========================================================================
+// 5. Min-Sum LLR Kernel, SC Decoder, and CA-SCL List Decoder
+// ===========================================================================
+
+/// Min-sum polar check-node update `f(a, b) = sign(a) * sign(b) * min(|a|, |b|)`.
+@budget(max_heap_allocs: 0)
+pub fn llr_f(a: f64, b: f64) -> f64 {
+    if a == 0.0f64 || b == 0.0f64 {
+        return 0.0f64
+    }
+    let mag = std.f64.min(std.f64.abs(a), std.f64.abs(b))
+    let neg = (a < 0.0f64) != (b < 0.0f64)
+    if neg { 0.0f64 - mag } else { mag }
+}
+
+/// Polar variable-node update `g(a, b, u) = b + (1 - 2*u) * a`, clamped to `[-LLR_CLIP, LLR_CLIP]`.
+@budget(max_heap_allocs: 0)
+pub fn llr_g(a: f64, b: f64, u: u8) -> f64 {
+    let raw = if u == 0u8 { b + a } else { b - a }
+    clamp_llr(raw)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn load_rx_llr_into_ws(
+    code: PolarCode,
+    rx_llr: Vec<f64>,
+    mut ws: PolarWorkspace,
+) -> Result<bool, PolarError> {
+    let n = code.n_block
+    if rx_llr.len() < n {
+        return .Err(.BufferLengthMismatch)
+    }
+    for i in 0u64..n {
+        let v = rx_llr[i]
+        if !std.f64.is_finite(v) {
+            return .Err(.NonFinite)
+        }
+        let clamped = clamp_llr(v)
+        if code.bit_reversed {
+            ws.rx_llr[bit_reverse_index(i, code.log2_n)] = clamped
+        } else {
+            ws.rx_llr[i] = clamped
+        }
+    }
+    .Ok(true)
+}
+
+/// Computes the flat LLR tree down to leaf `phi` for path `slot` using preallocated workspace buffers.
+@budget(max_heap_allocs: 0)
+priv fn update_path_llrs(mut ws: PolarWorkspace, slot: u64, n_block: u64, log2_n: u64, phi: u64) {
+    let base = slot * ws.max_n
+    let root_half = n_block >> 1u64
+    if phi == 0u64 {
+        // Depth 1 reads from shared ws.rx_llr[0..n_block].
+        for j in 0u64..root_half {
+            ws.path_llr[base + root_half + j] = llr_f(ws.rx_llr[j], ws.rx_llr[root_half + j])
+        }
+        let half = root_half >> 1u64
+        while half >= 1u64 {
+            let parent = half * 2u64
+            for j in 0u64..half {
+                let a = ws.path_llr[base + parent + j]
+                let b = ws.path_llr[base + parent + half + j]
+                ws.path_llr[base + half + j] = llr_f(a, b)
+            }
+            half = half >> 1u64
+        }
+        return
+    }
+
+    let tz = count_trailing_zeros(phi)
+    let g_half = 1u64 << tz
+    let d0 = log2_n - tz
+    if d0 == 1u64 {
+        // g-step at depth 1 reads from shared ws.rx_llr[0..n_block].
+        for j in 0u64..g_half {
+            let u = ws.path_beta_l[base + g_half + j]
+            ws.path_llr[base + g_half + j] = llr_g(ws.rx_llr[j], ws.rx_llr[g_half + j], u)
+        }
+    } else {
+        let parent = g_half * 2u64
+        for j in 0u64..g_half {
+            let a = ws.path_llr[base + parent + j]
+            let b = ws.path_llr[base + parent + g_half + j]
+            let u = ws.path_beta_l[base + g_half + j]
+            ws.path_llr[base + g_half + j] = llr_g(a, b, u)
+        }
+    }
+
+    let half = g_half >> 1u64
+    while half >= 1u64 {
+        let parent = half * 2u64
+        for j in 0u64..half {
+            let a = ws.path_llr[base + parent + j]
+            let b = ws.path_llr[base + parent + half + j]
+            ws.path_llr[base + half + j] = llr_f(a, b)
+        }
+        half = half >> 1u64
+    }
+}
+
+/// Propagates partial-sum decisions `beta` upward from leaf `phi` for path `slot`.
+@budget(max_heap_allocs: 0)
+priv fn update_path_betas(mut ws: PolarWorkspace, slot: u64, n_block: u64, phi: u64, u_hat: u8) {
+    let base = slot * ws.max_n
+    if (phi & 1u64) == 0u64 {
+        ws.path_beta_l[base + 1u64] = u_hat
+        return
+    }
+    ws.path_beta_r[base + 1u64] = u_hat
+    let cur_s = 1u64
+    let p = phi
+    while (p & 1u64) == 1u64 {
+        let next_s = cur_s * 2u64
+        if next_s >= n_block {
+            break
+        }
+        p = p >> 1u64
+        if (p & 1u64) == 0u64 {
+            for j in 0u64..cur_s {
+                let bl = ws.path_beta_l[base + cur_s + j]
+                let br = ws.path_beta_r[base + cur_s + j]
+                ws.path_beta_l[base + next_s + j] = bl ^ br
+                ws.path_beta_l[base + next_s + cur_s + j] = br
+            }
+            break
+        } else {
+            for j in 0u64..cur_s {
+                let bl = ws.path_beta_l[base + cur_s + j]
+                let br = ws.path_beta_r[base + cur_s + j]
+                ws.path_beta_r[base + next_s + j] = bl ^ br
+                ws.path_beta_r[base + next_s + cur_s + j] = br
+            }
+        }
+        cur_s = next_s
+    }
+}
+
+/// Clones path state `src_slot -> dst_slot` inside preallocated `ws` (zero heap allocations).
+@budget(max_heap_allocs: 0)
+priv fn clone_path_state(mut ws: PolarWorkspace, src_slot: u64, dst_slot: u64, n_block: u64, phi: u64) {
+    let s_base = src_slot * ws.max_n
+    let d_base = dst_slot * ws.max_n
+    for i in 1u64..n_block {
+        ws.path_llr[d_base + i] = ws.path_llr[s_base + i]
+        ws.path_beta_l[d_base + i] = ws.path_beta_l[s_base + i]
+        ws.path_beta_r[d_base + i] = ws.path_beta_r[s_base + i]
+    }
+    for i in 0u64..phi {
+        ws.path_u[d_base + i] = ws.path_u[s_base + i]
+    }
+    ws.path_frozen_disagree[dst_slot] = ws.path_frozen_disagree[src_slot]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cand_better(ws: PolarWorkspace, a: u8, b: u8) -> bool {
+    let ia = a.to_u64()
+    let ib = b.to_u64()
+    let pa = ws.cand_pm[ia]
+    let pb = ws.cand_pm[ib]
+    if pa != pb {
+        return pa < pb
+    }
+    let pra = ws.cand_parent[ia]
+    let prb = ws.cand_parent[ib]
+    if pra != prb {
+        return pra < prb
+    }
+    ws.cand_bit[ia] < ws.cand_bit[ib]
+}
+
+/// Decodes channel LLRs `rx_llr[0..N]` using Successive Cancellation (SC) with min-sum `f`/`g`
+/// updates, writing the `K` recovered info bits to `out_info` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn polar_decode_sc_into(
+    code: PolarCode,
+    rx_llr: Vec<f64>,
+    mut ws: PolarWorkspace,
+    mut out_info: Vec<u8>,
+) -> Result<PolarDecodeReport, PolarError> {
+    let n = check_code_ready(code)?
+    let k = code.k_info
+    if n > ws.max_n {
+        return .Err(.CapacityExceeded)
+    }
+    if out_info.len() < k {
+        return .Err(.BufferLengthMismatch)
+    }
+    let _ = load_rx_llr_into_ws(code, rx_llr, mut ws)?
+
+    let pm = 0.0f64
+    let frozen_disagree = 0u64
+    for phi in 0u64..n {
+        update_path_llrs(mut ws, 0u64, n, code.log2_n, phi)
+        let leaf_l = ws.path_llr[1u64]
+        let u_hat = if code.frozen_mask[phi] == 1u8 {
+            if leaf_l < 0.0f64 {
+                pm += std.f64.abs(leaf_l)
+                frozen_disagree += 1u64
+            }
+            0u8
+        } else {
+            if leaf_l < 0.0f64 { 1u8 } else { 0u8 }
+        }
+        ws.path_u[phi] = u_hat
+        ws.last_decoded_u[phi] = u_hat
+        update_path_betas(mut ws, 0u64, n, phi, u_hat)
+    }
+
+    for j in 0u64..k {
+        out_info[j] = ws.path_u[code.info_indices[j].to_u64()]
+    }
+    ws.path_pm[0u64] = pm
+    ws.path_frozen_disagree[0u64] = frozen_disagree
+
+    let rep = PolarDecodeReport {
+        n_block: n,
+        k_info: k,
+        list_size: 1u64,
+        crc_kind: .None,
+        crc_checked: false,
+        crc_passed: false,
+        crc_pass_count: 0u64,
+        selected_rank: 0u64,
+        active_paths: 1u64,
+        selected_pm: pm,
+        best_pm: pm,
+        worst_pm: pm,
+        frozen_disagreements: frozen_disagree,
+    }
+    ws.last_report = PolarDecodeReport {
+        n_block: rep.n_block,
+        k_info: rep.k_info,
+        list_size: rep.list_size,
+        crc_kind: rep.crc_kind,
+        crc_checked: rep.crc_checked,
+        crc_passed: rep.crc_passed,
+        crc_pass_count: rep.crc_pass_count,
+        selected_rank: rep.selected_rank,
+        active_paths: rep.active_paths,
+        selected_pm: rep.selected_pm,
+        best_pm: rep.best_pm,
+        worst_pm: rep.worst_pm,
+        frozen_disagreements: rep.frozen_disagreements,
+    }
+    ws.total_decodes += 1u64
+    .Ok(move rep)
+}
+
+/// Decodes channel LLRs `rx_llr[0..N]` using CRC-Aided Successive Cancellation List (CA-SCL)
+/// decoding (`list_size in 1..=8`), tracking LLR path metrics (`PM += |LLR|` on disagreement),
+/// splitting at every info bit, pruning to the `list_size` lowest-PM paths, and selecting the
+/// lowest-PM CRC-passing candidate with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn polar_decode_scl_into(
+    code: PolarCode,
+    rx_llr: Vec<f64>,
+    list_size: u64,
+    crc_kind: CrcKind,
+    mut ws: PolarWorkspace,
+    mut out_info: Vec<u8>,
+) -> Result<PolarDecodeReport, PolarError> {
+    let n = check_code_ready(code)?
+    let k = code.k_info
+    if list_size == 0u64 || list_size > MAX_LIST_SIZE {
+        return .Err(.InvalidListSize)
+    }
+    if n > ws.max_n || list_size > ws.max_list_size {
+        return .Err(.CapacityExceeded)
+    }
+    if out_info.len() < k {
+        return .Err(.BufferLengthMismatch)
+    }
+    let crc_len = CrcKind.bit_len(crc_kind)
+    if crc_len > k {
+        return .Err(.CrcLengthTooLarge)
+    }
+    let _ = load_rx_llr_into_ws(code, rx_llr, mut ws)?
+
+    let active = 1u64
+    ws.path_pm[0u64] = 0.0f64
+    ws.path_frozen_disagree[0u64] = 0u64
+
+    for phi in 0u64..n {
+        for p in 0u64..active {
+            update_path_llrs(mut ws, p, n, code.log2_n, phi)
+        }
+        if code.frozen_mask[phi] == 1u8 {
+            for p in 0u64..active {
+                let base = p * ws.max_n
+                let leaf_l = ws.path_llr[base + 1u64]
+                if leaf_l < 0.0f64 {
+                    ws.path_pm[p] += std.f64.abs(leaf_l)
+                    ws.path_frozen_disagree[p] += 1u64
+                }
+                ws.path_u[base + phi] = 0u8
+                update_path_betas(mut ws, p, n, phi, 0u8)
+            }
+        } else {
+            let cand_count = 2u64 * active
+            for p in 0u64..active {
+                let base = p * ws.max_n
+                let leaf_l = ws.path_llr[base + 1u64]
+                let abs_l = std.f64.abs(leaf_l)
+                let cur_pm = ws.path_pm[p]
+                let pm0 = if leaf_l < 0.0f64 { cur_pm + abs_l } else { cur_pm }
+                let pm1 = if leaf_l < 0.0f64 { cur_pm } else { cur_pm + abs_l }
+                let c0 = 2u64 * p
+                let c1 = c0 + 1u64
+                ws.cand_parent[c0] = p.to_u8()
+                ws.cand_bit[c0] = 0u8
+                ws.cand_pm[c0] = pm0
+                ws.cand_order[c0] = c0.to_u8()
+
+                ws.cand_parent[c1] = p.to_u8()
+                ws.cand_bit[c1] = 1u8
+                ws.cand_pm[c1] = pm1
+                ws.cand_order[c1] = c1.to_u8()
+            }
+
+            // Sort candidates by (pm, parent, bit) ascending.
+            for i in 1u64..cand_count {
+                let key = ws.cand_order[i]
+                let pos = i
+                while pos > 0u64 && cand_better(ws, key, ws.cand_order[pos - 1u64]) {
+                    ws.cand_order[pos] = ws.cand_order[pos - 1u64]
+                    pos -= 1u64
+                }
+                ws.cand_order[pos] = key
+            }
+
+            let keep = if cand_count < list_size { cand_count } else { list_size }
+            for s in 0u64..keep {
+                ws.slot_need[s] = 0u8
+                ws.slot_used_once[s] = 0u8
+            }
+            for ci in 0u64..keep {
+                let cidx = ws.cand_order[ci].to_u64()
+                let par = ws.cand_parent[cidx].to_u64()
+                ws.slot_need[par] += 1u8
+            }
+            let free_top = 0u64
+            for s in 0u64..keep {
+                if ws.slot_need[s] == 0u8 {
+                    ws.free_slots[free_top] = s.to_u8()
+                    free_top += 1u64
+                }
+            }
+
+            // Pass 1: assign destinations and clone second survivals before mutating any parent.
+            for ci in 0u64..keep {
+                let cidx = ws.cand_order[ci].to_u64()
+                let par = ws.cand_parent[cidx].to_u64()
+                if ws.slot_used_once[par] == 0u8 {
+                    ws.slot_used_once[par] = 1u8
+                    ws.cand_dest[ci] = par.to_u8()
+                } else {
+                    free_top -= 1u64
+                    let dst = ws.free_slots[free_top].to_u64()
+                    ws.cand_dest[ci] = dst.to_u8()
+                    clone_path_state(mut ws, par, dst, n, phi)
+                }
+            }
+
+            // Pass 2: commit PM, bit decision, and partial-sum updates into each unique slot.
+            for ci in 0u64..keep {
+                let cidx = ws.cand_order[ci].to_u64()
+                let dst = ws.cand_dest[ci].to_u64()
+                let bit = ws.cand_bit[cidx]
+                ws.path_pm[dst] = ws.cand_pm[cidx]
+                ws.path_u[dst * ws.max_n + phi] = bit
+                update_path_betas(mut ws, dst, n, phi, bit)
+            }
+            active = keep
+        }
+    }
+
+    // Sort active final paths by ascending (path_pm, slot).
+    for i in 0u64..active {
+        ws.cand_order[i] = i.to_u8()
+    }
+    for i in 1u64..active {
+        let key = ws.cand_order[i]
+        let key_pm = ws.path_pm[key.to_u64()]
+        let pos = i
+        while pos > 0u64 {
+            let prev = ws.cand_order[pos - 1u64]
+            let prev_pm = ws.path_pm[prev.to_u64()]
+            if key_pm < prev_pm || (key_pm == prev_pm && key < prev) {
+                ws.cand_order[pos] = prev
+                pos -= 1u64
+            } else {
+                break
+            }
+        }
+        ws.cand_order[pos] = key
+    }
+
+    let best_slot = ws.cand_order[0u64].to_u64()
+    let worst_slot = ws.cand_order[active - 1u64].to_u64()
+    let best_pm = ws.path_pm[best_slot]
+    let worst_pm = ws.path_pm[worst_slot]
+
+    let crc_checked = crc_len > 0u64
+    let crc_passed = false
+    let crc_pass_count = 0u64
+    let selected_rank = 0u64
+    let selected_slot = best_slot
+
+    if crc_checked {
+        for rank in 0u64..active {
+            let slot = ws.cand_order[rank].to_u64()
+            let base = slot * ws.max_n
+            for j in 0u64..k {
+                ws.crc_scratch[j] = ws.path_u[base + code.info_indices[j].to_u64()]
+            }
+            let ok = verify_crc_bits(ws.crc_scratch, k, crc_kind)?
+            if ok {
+                if !crc_passed {
+                    crc_passed = true
+                    selected_rank = rank
+                    selected_slot = slot
+                }
+                crc_pass_count += 1u64
+            }
+        }
+    }
+
+    let sel_base = selected_slot * ws.max_n
+    for i in 0u64..n {
+        ws.last_decoded_u[i] = ws.path_u[sel_base + i]
+    }
+    for j in 0u64..k {
+        out_info[j] = ws.path_u[sel_base + code.info_indices[j].to_u64()]
+    }
+
+    let rep = PolarDecodeReport {
+        n_block: n,
+        k_info: k,
+        list_size: list_size,
+        crc_kind: crc_kind,
+        crc_checked: crc_checked,
+        crc_passed: crc_passed,
+        crc_pass_count: crc_pass_count,
+        selected_rank: selected_rank,
+        active_paths: active,
+        selected_pm: ws.path_pm[selected_slot],
+        best_pm: best_pm,
+        worst_pm: worst_pm,
+        frozen_disagreements: ws.path_frozen_disagree[selected_slot],
+    }
+    ws.last_report = PolarDecodeReport {
+        n_block: rep.n_block,
+        k_info: rep.k_info,
+        list_size: rep.list_size,
+        crc_kind: rep.crc_kind,
+        crc_checked: rep.crc_checked,
+        crc_passed: rep.crc_passed,
+        crc_pass_count: rep.crc_pass_count,
+        selected_rank: rep.selected_rank,
+        active_paths: rep.active_paths,
+        selected_pm: rep.selected_pm,
+        best_pm: rep.best_pm,
+        worst_pm: rep.worst_pm,
+        frozen_disagreements: rep.frozen_disagreements,
+    }
+    ws.total_decodes += 1u64
+    .Ok(move rep)
+}
+
+// ===========================================================================
+// 6. Deterministic PRNG & BPSK + AWGN LLR Test Channel
+// ===========================================================================
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rotl64(x: u64, k: u64) -> u64 {
+    (x << k) | (x >> (64u64 - k))
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn splitmix64_step(mut state: u64) -> u64 {
+    state += 0x9E3779B97F4A7C15u64
+    let z = state
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Deterministic Xoshiro256++ PRNG with cached Box-Muller normal variate for AWGN testing.
+@derive(Copy, Eq, Show)
+pub struct PolarRng {
+    pub s0: u64,
+    pub s1: u64,
+    pub s2: u64,
+    pub s3: u64,
+    pub has_spare: bool,
+    pub spare_gauss: f64,
+}
+
+/// Initializes a deterministic `PolarRng` from `seed`.
+@budget(max_heap_allocs: 0)
+pub fn PolarRng.from_seed(seed: u64) -> PolarRng {
+    let st = seed
+    let a = splitmix64_step(mut st)
+    let b = splitmix64_step(mut st)
+    let c = splitmix64_step(mut st)
+    let d = splitmix64_step(mut st)
+    let s0 = if a == 0u64 && b == 0u64 && c == 0u64 && d == 0u64 { 1u64 } else { a }
+    PolarRng {
+        s0: s0,
+        s1: b,
+        s2: c,
+        s3: d,
+        has_spare: false,
+        spare_gauss: 0.0f64,
+    }
+}
+
+/// Advances `rng` and returns the next deterministic `u64`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn PolarRng.next_u64(mut rng: PolarRng) -> u64 {
+    let result = rotl64(rng.s0 + rng.s3, 23u64) + rng.s0
+    let t = rng.s1 << 17u64
+    rng.s2 ^= rng.s0
+    rng.s3 ^= rng.s1
+    rng.s1 ^= rng.s2
+    rng.s0 ^= rng.s3
+    rng.s2 ^= t
+    rng.s3 = rotl64(rng.s3, 45u64)
+    result
+}
+
+/// Returns a deterministic uniform `f64` strictly in `(0.0, 1.0)`.
+@budget(max_heap_allocs: 0)
+pub fn PolarRng.next_open_unit_f64(mut rng: PolarRng) -> f64 {
+    let raw = PolarRng.next_u64(mut rng)
+    ((raw >> 11u64).to_f64() + 0.5f64) * UNIT_SCALE_F64
+}
+
+/// Samples a deterministic standard normal `N(0, 1)` variate via Box-Muller transform.
+@budget(max_heap_allocs: 0)
+pub fn PolarRng.next_gaussian(mut rng: PolarRng) -> f64 {
+    if rng.has_spare {
+        rng.has_spare = false
+        return rng.spare_gauss
+    }
+    let u1 = PolarRng.next_open_unit_f64(mut rng)
+    let u2 = PolarRng.next_open_unit_f64(mut rng)
+    let r = std.f64.sqrt(-2.0f64 * std.f64.ln(u1))
+    let theta = TWO_PI * u2
+    rng.spare_gauss = r * std.f64.sin(theta)
+    rng.has_spare = true
+    r * std.f64.cos(theta)
+}
+
+/// Summary statistics from a deterministic BPSK + AWGN LLR channel draw.
+@derive(Copy, Eq, Show)
+pub struct AwgnChannelStats {
+    pub ebn0_db: f64,
+    pub code_rate: f64,
+    pub esn0_linear: f64,
+    pub sigma: f64,
+    pub raw_hard_errors: u64,
+    pub mean_abs_llr: f64,
+}
+
+/// Maps `codeword[0..n_block]` through BPSK (`0 -> +1`, `1 -> -1`) plus deterministic AWGN
+/// at `ebn0_db` and `code_rate`, writing exact LLRs `L = 2*y / sigma^2` into `out_llr`.
+@budget(max_heap_allocs: 0)
+pub fn bpsk_awgn_llr_into(
+    codeword: Vec<u8>,
+    n_block: u64,
+    ebn0_db: f64,
+    code_rate: f64,
+    mut rng: PolarRng,
+    mut out_llr: Vec<f64>,
+) -> Result<AwgnChannelStats, PolarError> {
+    let _ = block_len_log2(n_block)?
+    if codeword.len() < n_block || out_llr.len() < n_block {
+        return .Err(.BufferLengthMismatch)
+    }
+    if !std.f64.is_finite(ebn0_db) || !std.f64.is_finite(code_rate) {
+        return .Err(.NonFinite)
+    }
+    if code_rate <= 0.0f64 || code_rate > 1.0f64 {
+        return .Err(.InvalidParam)
+    }
+    if ebn0_db < -20.0f64 || ebn0_db > 40.0f64 {
+        return .Err(.InvalidParam)
+    }
+    let ebn0_lin = std.f64.exp((ebn0_db / 10.0f64) * LN_10)
+    let esn0_lin = ebn0_lin * code_rate
+    let sigma_sq = 0.5f64 / esn0_lin
+    let sigma = std.f64.sqrt(sigma_sq)
+    let llr_scale = 2.0f64 / sigma_sq
+
+    let hard_errors = 0u64
+    let abs_llr_sum = 0.0f64
+    for i in 0u64..n_block {
+        let bit = codeword[i]
+        if bit > 1u8 {
+            return .Err(.InvalidBitValue)
+        }
+        let sym = if bit == 0u8 { 1.0f64 } else { -1.0f64 }
+        let y = sym + sigma * PolarRng.next_gaussian(mut rng)
+        let llr = clamp_llr(llr_scale * y)
+        out_llr[i] = llr
+        let hard = if llr < 0.0f64 { 1u8 } else { 0u8 }
+        if hard != bit {
+            hard_errors += 1u64
+        }
+        abs_llr_sum += std.f64.abs(llr)
+    }
+
+    .Ok(AwgnChannelStats {
+        ebn0_db: ebn0_db,
+        code_rate: code_rate,
+        esn0_linear: esn0_lin,
+        sigma: sigma,
+        raw_hard_errors: hard_errors,
+        mean_abs_llr: abs_llr_sum / n_block.to_f64(),
+    })
+}
+
+// ===========================================================================
+// 7. Deterministic State Hash & Footprint Accounting
+// ===========================================================================
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fnv_mix_u64(h: u64, x: u64) -> u64 {
+    let acc = h
+    acc ^= x & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 8u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 16u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 24u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 32u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 40u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 48u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc ^= (x >> 56u64) & 0xFFu64
+    acc *= FNV64_PRIME
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn canonical_f64_bits(v: f64) -> u64 {
+    if !std.f64.is_finite(v) {
+        0x7FF8000000000000u64
+    } else if v == 0.0f64 {
+        0u64
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Computes a deterministic 64-bit FNV-1a state hash across `code` and `ws` with zero heap allocations.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn polar_state_hash(code: PolarCode, ws: PolarWorkspace) -> u64 {
+    let h = FNV64_OFFSET
+    h = fnv_mix_u64(h, code.max_n)
+    h = fnv_mix_u64(h, code.n_block)
+    h = fnv_mix_u64(h, code.k_info)
+    h = fnv_mix_u64(h, canonical_f64_bits(code.z0))
+    h = fnv_mix_u64(h, if code.bit_reversed { 1u64 } else { 0u64 })
+    for i in 0u64..code.n_block {
+        h = fnv_mix_u64(h, canonical_f64_bits(code.log_z_values[i]))
+        h = fnv_mix_u64(h, code.frozen_mask[i].to_u64())
+    }
+    for j in 0u64..code.k_info {
+        h = fnv_mix_u64(h, code.info_indices[j].to_u64())
+    }
+    h = fnv_mix_u64(h, ws.max_n)
+    h = fnv_mix_u64(h, ws.max_list_size)
+    h = fnv_mix_u64(h, ws.total_encodes)
+    h = fnv_mix_u64(h, ws.total_decodes)
+    h = fnv_mix_u64(h, ws.last_report.list_size)
+    h = fnv_mix_u64(h, if ws.last_report.crc_passed { 1u64 } else { 0u64 })
+    h = fnv_mix_u64(h, ws.last_report.selected_rank)
+    h = fnv_mix_u64(h, ws.last_report.frozen_disagreements)
+    h = fnv_mix_u64(h, canonical_f64_bits(ws.last_report.selected_pm))
+    let active_n = if code.n_block <= ws.max_n { code.n_block } else { ws.max_n }
+    for i in 0u64..active_n {
+        h = fnv_mix_u64(h, ws.last_decoded_u[i].to_u64())
+        h = fnv_mix_u64(h, canonical_f64_bits(ws.rx_llr[i]))
+    }
+    h
+}
+
+/// Computes the exact preallocated memory footprint in bytes across `code` and `ws`.
+@budget(max_heap_allocs: 0)
+pub fn polar_footprint_bytes(code: PolarCode, ws: PolarWorkspace) -> u64 {
+    // PolarCode buffers per max_n: 3 * f64 (24B) + 2 * u16 (4B) + 1 * u8 (1B) = 29B + header (256B)
+    let code_bytes = 256u64 + code.max_n * 29u64
+    // PolarWorkspace buffers:
+    // Per max_n: 1 * f64 (8B: rx_llr) + 3 * u8 (3B: encode_buf, crc_scratch, last_decoded_u) = 11B
+    // Per (max_list_size * max_n): 1 * f64 (8B: path_llr) + 3 * u8 (3B: beta_l, beta_r, path_u) = 11B
+    // Per max_list_size: 2 * u64/f64 (16B: path_pm, frozen_disagree) + 4 * u8 (4B) = 20B
+    // Per 2 * max_list_size candidates: 1 * f64 (8B) + 3 * u8 (3B) = 11B => 22B per max_list_size
+    let ws_bytes = 320u64
+        + ws.max_n * 11u64
+        + ws.max_list_size * ws.max_n * 11u64
+        + ws.max_list_size * 42u64
+    code_bytes + ws_bytes
+}
