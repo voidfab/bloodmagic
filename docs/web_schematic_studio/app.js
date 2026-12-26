@@ -1,3 +1,4 @@
+import {instruments} from "./instruments.js";
 import {geometry} from "./kernel.js";
 import {bundledModel, pose} from "./mesh.js";
 import {iris} from "./iris.js";
@@ -15,7 +16,7 @@ const all = selector => [...document.querySelectorAll(selector)];
 const query = new URLSearchParams(location.search);
 const canvas = $("drawing"), ctx = canvas.getContext("2d",{alpha:false});
 const stage = $("stage"), models = new Map();
-let kernel, gpu, state, board, motion, local, mission;
+let consolePanel, kernel, gpu, state, board, motion, local, mission;
 let ticket = 0, pending = 0, playing = false, busy = true;
 let previous = 0, direction = 1, turn, settle, width, height;
 const ready = () => !!state && !busy;
@@ -75,6 +76,7 @@ function projections() {
 function sync() {
   const s = state;
   const mode = currentMode();
+  consolePanel.select(mode);
   for (const b of all("[data-mode]")) b.setAttribute("aria-current",String(+b.dataset.mode===mode));
   $("local").setAttribute("aria-current",String(mode===4));
   document.body.dataset.orbit = String(!!s.mission);
@@ -110,6 +112,7 @@ function sync() {
 }
 function controls() {
   const s = state;
+  consolePanel.update(s,board);
   setRange("time",valueAt(s,motion));
   $("clock").textContent = timeLabel(s,motion,width <= 730);
   $("time").setAttribute("aria-valuetext",$("clock").textContent);
@@ -485,7 +488,7 @@ async function recordClip() {
 }
 
 async function copy() {
-  const url = viewLink(location.href,state,motion);
+  const url = consolePanel.link(viewLink(location.href,state,motion));
   if (!url) return;
   try {
     await navigator.clipboard.writeText(url);
@@ -498,6 +501,15 @@ async function copy() {
 }
 
 function bind() {
+  consolePanel = instruments({
+    query,ready,pass:crossing,redraw,notify:message,
+    change(action,f,moving) {
+      pause();
+      if (state.mission) state.pass = board.active;
+      motion = action; $("motion").value = action;
+      seek(state,action,f); redraw(moving);
+    },
+  });
   const run = fn => e => { if (ready()) fn(e); };
   for (const b of all("[data-mode]")) b.onclick = () => open(+b.dataset.mode);
   for (const b of all("[data-palette]")) {
@@ -576,7 +588,7 @@ function bind() {
     const v = state.view;
     const step = e.shiftKey ? 15 : 5;
     const commands = {
-      " ":play,f:() => fit(),r:() => open(currentMode()),
+      " ":play,d:() => $("instruments").hidden || $("instruments").click(),f:() => fit(),r:() => open(currentMode()),
       h:() => $("labels").click(),v:() => $("views").click(),
       o:() => show("files"),p:() => show("save"),"?":() => show("about"),
       "+":() => $("plus").click(),"=":() => $("plus").click(),"-":() => $("minus").click(),
@@ -615,7 +627,7 @@ function snapshot() {
   const s = state;
   return {
     ready:ready() && !!board, mode:currentMode(), scene:s.subject.id, camera:{...s.view},
-    style:s.style, palette:s.palette, time:s.time, motion, running:playing, moving:!!turn,
+    instruments:!$("console").hidden, style:s.style, palette:s.palette, time:s.time, motion, running:playing, moving:!!turn,
     pass:s.mission ? board?.active+1 : undefined,
     labels:s.labels, views:board?.views.length, parts:s.mesh?.parts.length, selected:s.selected,
     isolated:s.isolated, separation:s.separate, axis:s.axis, position:s.position,

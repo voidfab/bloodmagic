@@ -1400,6 +1400,33 @@ set_mode(0); step_studio(0.016);`
 set_mode(0); step_studio(0.016);`
   },
   {
+    id: "umbra_studio",
+    cmdId: 85,
+    name: "Umbra Studio",
+    primitive: "bm_light_controls + bm_caustics",
+    wasmSize: "65.6 KB",
+    wasmBytes: "67,166 B",
+    summary: "Light · Audio · Spectrum",
+    metrics: [["Input", "Score · Cassini · File"], ["Export", "PNG · WAV"]],
+    wgslLines: "Metal · WebGL 2 · Canvas",
+    href: "./web_umbra_studio/",
+    tagline: "Turn a dial, play the light field or inspect a recording. Trace a radio signal from Cassini and bring your own audio.",
+    guarantees: "0 WASM imports · Local decoding",
+    code: `let gain = bm_light_controls.Scale {
+    low:-60.0, high:6.0, step:0.1
+}
+let value = gain.move_by(-6.0,1)
+let dial = bm_light_controls.Dial {
+    scale:gain, value, reference:0.0,
+    aperture:gain.fraction(value)
+}
+let bgra = [0u8;65536]
+let ok = dial.marks(
+    bm_light_controls.Marks.graphite(128u32,128u32),
+    mut bgra
+)`
+  },
+  {
     id: "schematic_studio",
     cmdId: 83,
     name: "Schematic Studio",
@@ -1615,7 +1642,7 @@ set_stage(0); set_sculpt(0.5, 0.5); step(16.0);`
   }
 ];
 // Keep a selection of interactive instruments near the front.
-const priority = ["nodegraph_studio", "schematic_studio", "strata_studio", "signals_studio", "history_studio", "optics_glass", "timeline_studio"];
+const priority = ["nodegraph_studio", "umbra_studio", "schematic_studio", "strata_studio", "signals_studio", "history_studio", "optics_glass", "timeline_studio"];
 const rank = sc => priority.includes(sc.id) ? priority.indexOf(sc.id) : priority.length;
 SHOWCASES.sort((a, b) => rank(a) - rank(b));
 
@@ -2704,7 +2731,7 @@ function drawMiniPreviews(t) {
         ctx.fillRect(cx + Math.cos(ang) * rr - 1.5, cy + Math.sin(ang) * rr - 1.5, 3, 3);
       }
     } else {
-      drawDiagram(ctx, sc.id, w, h, state.themeColors, t, sc.primitive);
+      drawDiagram(ctx, sc.id, w, h, state.themeColors, t, sc.primitive, schedule);
     }
     ctx.restore();
   }

@@ -149,7 +149,30 @@ export function historyDrawing(ctx, colors, a, b, probe) {
 
 // Lightweight gallery diagrams. These use the active playground theme.
 // Real modules are loaded on demand in each card's iframe.
-export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
+// Cache a single real dial face and the envelope of a four-second voice.
+// The gallery only requests the control module when this card is visible.
+let lightPreview;
+function instrumentThumbnail(ready) {
+  if (lightPreview) return lightPreview;
+  const preview = lightPreview = {};
+  import("./components/light/controls.js").then(async m => {
+    const controls = await m.loadControls();
+    const surface = document.createElement("canvas");
+    surface.width = surface.height = 384;
+    const g = surface.getContext("2d");
+    const scale = {min:-36,max:6,step:.1,value:-6};
+    m.drawDial(g,384,384,2,{
+      cursor:controls.adjust(scale,4,-6),
+      origin:controls.adjust(scale,4,0)
+    });
+    preview.face = surface;
+    preview.envelope = controls.envelope(controls.strike(1.8,2,0),192);
+    ready?.();
+  }).catch(() => { /* Vector ticks and scale stay visible offline. */ });
+  return preview;
+}
+
+export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
   const {bg, surface, text, muted, border, accent, accent2} = c;
   const dark = StudioUI.rgb(bg)[0] < .5;
   const ok = dark ? StudioUI.palette.ok : "#206647";
@@ -414,6 +437,38 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
     signalsDrawing(ctx,c,Math.round(316+146*Math.sin(.47*t)));
   } else if (id === "history_studio") {
     historyDrawing(ctx,c,0,section.length-1,Math.round(43+29*Math.sin(.46*t)));
+  } else if (id === "umbra_studio") {
+    const sample = instrumentThumbnail(ready);
+    ctx.save();
+    ctx.translate(94,87);
+    if (sample.face && dark) {
+      ctx.globalCompositeOperation = "screen";
+      ctx.drawImage(sample.face,-91,-91,182,182);
+    } else {
+      for (let i=0; i<=80; ++i) {
+        const angle = Math.PI*(i/80*1.5-1.25);
+        const point = r => [r*Math.cos(angle),r*Math.sin(angle)];
+        path([point(76),point(i%10?81:88)], i>56 && i<70?accent:muted,1);
+      }
+      const a=Math.PI*(1.5*30/42-1.25);
+      path([[63*Math.cos(a),63*Math.sin(a)],[91*Math.cos(a),91*Math.sin(a)]],accent,3);
+    }
+    ctx.textAlign="center";
+    label("−6.0",0,-5,text,24);
+    label("dB",0,15,muted,10);
+    ctx.restore();
+    label("OUTPUT GAIN",206,28,text,13);
+    label("48 kHz    /    STEREO",206,49,muted,10);
+    for (let k=0;k<5;k++) rect(206+47*k,67,1,63,border);
+    rect(206,98,189,1,border);
+    const progress=(t%4)/4, trace=sample.envelope;
+    if (trace) for (let k=0;k<192;k++) {
+      const i=k*2, top=98-177*trace[i+1];
+      rect(206+188*k/192,top,1,Math.max(1,98-top-177*trace[i]),k/192<progress?accent:muted);
+    }
+    rect(206+188*progress,67,1.2,63,accent);
+    label("0:00",206,148,muted,10);
+    label("0:04",367,148,muted,10);
   } else if (id === "schematic_studio") {
     grid();
     const aperture = 22 + 15*Math.sin(t*.84);

@@ -61,6 +61,15 @@ Choose **Full path** for the orbit family, **Saturn** for the planet and rings, 
 
 Range is distance from Saturn’s center in kilometres. Speed is relative to Saturn in kilometres per second. Latitude is planetocentric. The chart tracks the closest pass in time. Times are **TDB** (Barycentric Dynamical Time). Convert time scales and account for light travel before comparing these times with UTC or Earth-received events.
 
+## Turn a dial
+
+Choose **Instruments** or press **D** in the [iris](../web_schematic_studio/?mode=2&instruments=1&time=4&style=xray) or [orbit](../web_schematic_studio/?mode=3&pass=12&instruments=1&action=approach) view. **Quiet** switches to a plain scale. Focus the dial and use the arrow keys for one step or Shift with an arrow for ten steps.
+
+- The iris dial changes the opening from 4 to 40 mm in 0.1 mm steps. The curve plots relative open area. Full aperture is the reference for the stop buttons. Each stop down halves the area.
+- In orbit, pick one of the 22 bars to select a crossing. The bars compare crossing radius. The dial moves one second at a time over the hour before and the hour after the crossing. Drag the speed trace to move the same clock. **Center** returns to the nearest crossing if you have traveled outside the window.
+
+[Try the shared controls](../storybook/?story=bm_light_controls) or [inspect the radio recording of the first dive](../web_umbra_studio/?source=cassini&still=1). The recording has its own elapsed time. Its playback position does not set the orbit clock.
+
 ## Export and share
 
 Open **Export** with **P**. The drawing pauses while you choose an output.
@@ -93,6 +102,7 @@ The studio samples every frame at 30 fps and writes silent video. Rendering time
 | F or R | Fit the view or reset the drawing |
 | V or H | Toggle linked views or drawing labels |
 | I or C | Isolate a part or toggle the section plane |
+| D | Toggle instruments for the orbit or iris |
 | M | Start or end a measurement |
 | Escape | Close a dialog, end measurement or clear selection |
 | O or P | Open a file or export |

@@ -19,7 +19,8 @@ export async function irisSample(canvas, theme) {
     canvas.width = Math.round(width*ratio);
     canvas.height = Math.round(height*ratio);
     ctx.setTransform(ratio,0,0,ratio,0,0);
-    const left = width > 440 ? width*.44 : 0;
+    const compact = height<145;
+    const left = !compact && width > 440 ? width*.44 : 0;
     const box = rect(8,6,width-16,height-12);
     t.ground(rect(0,0,width,height),21);
     t.register(box,true);
@@ -27,6 +28,7 @@ export async function irisSample(canvas, theme) {
       const view = frame(mesh,port,port,{az,el});
       const density = raster.begin(mesh,port.w,port.h,2);
       raster.draw(ctx,view,palette,{style,selected:2,thickness:.78},density);
+      if (compact) return;
       const caption = style==="ink" ? "FRONT" : spread ? "SEPARATED" : "ASSEMBLED";
       t.label(caption,port.x,box.y+17,t.ink,mono(10));
     }
@@ -36,7 +38,7 @@ export async function irisSample(canvas, theme) {
       t.line(left,box.y,left,box.y+box.h,theme.border);
     }
     pose(mesh,(diameter-4)/4.5,separation);
-    render(rect(left+17,35,width-left-39,height-52),angle,19,separation,"xray");
+    render(compact?box:rect(left+17,35,width-left-39,height-52),angle,19,separation,"xray");
   }
   return {paint,dispose:kernel.dispose};
 }

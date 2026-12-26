@@ -1086,6 +1086,19 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
     return "Survey section   /   Blood WASM calendar";
   }
 
+  function lightSample(stage, res, open, initial, setLaunch) {
+    let disposed = false, release;
+    stage.innerHTML = '<div class="no-example" role="status">Preparing controls…</div>';
+    cleanup = () => { disposed = true; release?.(); };
+    import("./light-sample.js").then(async m => {
+      if (disposed) return;
+      release = m.mount(stage, res, open, initial, setLaunch);
+    }).catch(() => {
+      if (!disposed) stage.textContent = "The controls couldn’t load. See the API reference for the native example.";
+    });
+    return "Light controls   /   Blood WASM";
+  }
+
   function schematicSample(stage, {tok}, open, initial, setLaunch) {
     const fields = [["Aperture",4,40,24,"mm"],["Angle",-80,80,44,"°"],["Separate",0,100,47,"%"]];
     stage.innerHTML = `
@@ -1224,6 +1237,7 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
     switch (story.name) {
       case "bm_map_signals": return signalsSample;
       case "bm_map_time": return historySample;
+      case "bm_light_controls": return lightSample;
       case "bm_schematic": return schematicSample;
       case "bm_strata": return strataSample;
       case "bm_font": case "bm_text_gpu": case "bm_text_shaper": return typography;
@@ -1256,6 +1270,7 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
     unmount();
     const draw = renderer(story);
     switch (draw) {
+      case lightSample:
       case schematicSample: return draw(stage, res, open, initial, setLaunch);
       case strataSample: return draw(stage, res, open);
       case typography: return draw(stage, onChange);

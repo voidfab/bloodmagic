@@ -365,6 +365,64 @@ async function motionClip(p) {
   console.log("MP4 cancellation, frame timing, seeking and camera restoration");
 }
 
+async function instruments(p) {
+  await load(p,3,"&instruments=1");
+  const dial=p.locator("#dial"), trace=p.locator("#trace");
+  await dial.waitFor({state:"visible"});
+  await frame(p);
+  const start=await read(p);
+  assert(start.instruments);
+  assert.equal(await dial.getAttribute("data-render"),"vector");
+  assert.equal(await dial.getAttribute("aria-valuenow"),"0");
+  await dial.press("PageDown"); await frame(p);
+  assert.equal((await read(p)).time,start.time-60);
+  await dial.press("ArrowUp"); await frame(p);
+  assert.equal((await read(p)).time,start.time-59);
+  assert.equal((await read(p)).camera.az,start.camera.az);
+  await click(p,"#reference");
+  const box=await trace.boundingBox();
+  await p.mouse.click(box.x+.25*box.width,box.y+.4*box.height);
+  await frame(p);
+  assert(Math.abs((await read(p)).time-start.time+1800)<32);
+  await p.locator("#pass-rail").press("End"); await frame(p);
+  assert.equal((await read(p)).pass,22);
+  assert.equal(await dial.getAttribute("aria-valuenow"),"0");
+  await select(p,"motion","flight");
+  await fill(p,"time",0);
+  assert.equal(await dial.getAttribute("aria-disabled"),"true");
+  await click(p,"#reference");
+  assert.equal(await dial.getAttribute("aria-disabled"),"false");
+  await click(p,"#quiet");
+  assert(["light","vector"].includes(await dial.getAttribute("data-render")));
+  await click(p,'[data-mode="2"]'); await ready(p,2);
+  await click(p,".stops button:nth-child(5)");
+  assert.equal((await read(p)).motion,"aperture");
+  assert(Math.abs((await read(p)).time-16/4.5)<.0001);
+  assert.equal(await p.locator("#reading-a").textContent(),"25.00 %");
+  await dial.press("End");await frame(p);
+  assert.equal((await read(p)).time,8);
+  await dial.press("Home");await frame(p);
+  assert.equal((await read(p)).time,0);
+  const r=await dial.boundingBox();
+  await p.mouse.click(r.x+r.width/2,r.y+r.height*.065);
+  await frame(p);
+  assert(Math.abs((await read(p)).time-4)<.05);
+  await click(p,"#export");
+  await click(p,"#copy");
+  assert.equal(new URL(await p.evaluate(()=>window.copied)).searchParams.get("instruments"),"1");
+  await p.keyboard.press("Escape");
+  await click(p,"#instruments");
+  assert(!(await read(p)).instruments);
+  await click(p,'[data-mode="1"]'); await ready(p,1);
+  assert(await p.locator("#instruments").isHidden());
+  await p.setViewportSize({width:390,height:844});
+  await load(p,3,"&instruments=1");
+  await dial.waitFor({state:"visible"});
+  await visible(p);
+  await p.setViewportSize({width:1500,height:922});
+  console.log("light and quiet modes, exit and reentry, precise dial, event rail and linked trace");
+}
+
 async function run() {
   const browser = await (isWebKit ? webkit.launch({executablePath:process.env.ATLAS_WEBKIT_BIN}) :
     chromium.launch({channel:"chrome"}));
@@ -381,6 +439,7 @@ async function run() {
     await rover(p);
     await assemblies(p);
     await orbit(p);
+    await instruments(p);
     await local(p);
     await smallScreens(p);
     await motionClip(p);

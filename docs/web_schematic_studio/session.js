@@ -69,6 +69,10 @@ export function applyLink(state, params) {
   if (state.mission) {
     const focus = params.get("focus");
     if (["planet","full","gap"].includes(focus)) v.focus = focus;
+    const pass = Number(params.get("pass"));
+    if (!params.has("time") && Number.isInteger(pass) && pass>=1 && pass<=state.mission.crossings.length) {
+      state.time = state.mission.crossings[pass-1].time;
+    }
     state.pass = state.mission.nearest(state.time);
     return;
   }

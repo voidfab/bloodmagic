@@ -1,0 +1,116 @@
+namespace bm_light_metal
+
+priv const SUPPORT: str = """
+#include <metal_stdlib>
+using namespace metal;
+#define vec2 float2
+#define vec3 float3
+#define vec4 float4
+#define ivec2 int2
+#define BM_DATA device const float4 *
+#define BM_CONFIG constant float4 *controls
+float4 bmFetch(BM_DATA grid,int col,int row,int width) {
+    return grid[row*width+col];
+}
+"""
+
+priv const KERNELS: str = """
+kernel void bmClear(device atomic_uint *radiance [[buffer(0)]],
+                    uint id [[thread_position_in_grid]]) {
+    atomic_store_explicit(radiance+id,0,memory_order_relaxed);
+}
+
+kernel void bmSplat(constant float4 *controls [[buffer(0)]],
+                    device const float4 *grid [[buffer(1)]],
+                    device atomic_uint *radiance [[buffer(2)]],
+                    uint id [[thread_position_in_grid]]) {
+    Photon p=bmPhoton(id,grid,controls);
+    float2 dims=controls[1].xy;
+    float2 center=(p.screen*float2(.5f,-.5f)+.5f)*dims-.5f;
+    if (!all(isfinite(center)) || any(center < -8.0f) || any(center > dims+8.0f)) return;
+    float radius=p.size*.5f;
+    int2 low=max(int2(ceil(center-radius)),int2(0));
+    int2 high=min(int2(floor(center+radius)),int2(dims)-1);
+    float inv=1.0f/(radius*radius);
+    for (int y=low.y;y<=high.y;y++) {
+        for (int x=low.x;x<=high.x;x++) {
+            float2 d=float2(x,y)-center;
+            float w=1.0f-dot(d,d)*inv;
+            if (w<=0.0f) continue;
+            uint3 energy=uint3(clamp(p.energy*(w*w*8192.0f)+.5f,0.0f,16777215.0f));
+            uint index=3u*(uint(y)*uint(dims.x)+uint(x));
+            atomic_fetch_add_explicit(radiance+index,energy.x,memory_order_relaxed);
+            atomic_fetch_add_explicit(radiance+index+1,energy.y,memory_order_relaxed);
+            atomic_fetch_add_explicit(radiance+index+2,energy.z,memory_order_relaxed);
+        }
+    }
+}
+
+kernel void bmLinear(device const uint *radiance [[buffer(0)]],
+                     device half4 *layers [[buffer(1)]],
+                     uint id [[thread_position_in_grid]]) {
+    uint k=3*id;
+    float3 e=float3(radiance[k],radiance[k+1],radiance[k+2])*(1.0f/8192.0f);
+    layers[id]=half4(half3(min(e,65504.0f)),1);
+}
+
+float3 bmRead(device const half4 *p,uint2 wh,float2 uv) {
+    float2 xy=clamp(uv*float2(wh)-.5f,float2(0),float2(wh-1));
+    uint2 a=uint2(xy),b=min(a+1,wh-1);
+    float2 f=fract(xy);
+    float3 x=mix(float3(p[a.x+wh.x*a.y].xyz),float3(p[b.x+wh.x*a.y].xyz),f.x);
+    float3 y=mix(float3(p[a.x+wh.x*b.y].xyz),float3(p[b.x+wh.x*b.y].xyz),f.x);
+    return mix(x,y,f.y);
+}
+
+kernel void bmReduce(device half4 *layers [[buffer(0)]],
+                     constant uint4& params [[buffer(1)]],
+                     uint2 id [[thread_position_in_grid]]) {
+    uint2 extent=params.xy;
+    uint2 outSize=max(uint2(1),extent>>1);
+    device const half4 *p=layers+params.z;
+    float2 uv=(float2(id)+.5f)/float2(outSize);
+    float2 dx=1.0f/float2(extent);
+    float3 sum=4.0f*bmRead(p,extent,uv);
+    sum+=bmRead(p,extent,uv+dx)+bmRead(p,extent,uv-dx);
+    dx.y=-dx.y;
+    sum+=bmRead(p,extent,uv+dx)+bmRead(p,extent,uv-dx);
+    layers[params.w+id.y*outSize.x+id.x]=half4(half3(sum*.125f),1);
+}
+
+kernel void bmFinish(constant float4 *controls [[buffer(0)]],
+                     device const half4 *layers [[buffer(1)]],
+                     device uchar4 *output [[buffer(2)]],
+                     uint2 id [[thread_position_in_grid]]) {
+    uint2 dims=uint2(controls[1].xy);
+    float2 uv=(float2(id)+.5f)/float2(dims);
+    float2 p=uv-.5f,s=p*dot(p,p)*.008f;
+    float3 e=float3(bmRead(layers,dims,uv+s).x,float(layers[id.y*dims.x+id.x].y),bmRead(layers,dims,uv-s).z);
+    float3 glow(0),flare(0);
+    const float weight[6]={.29f,.21f,.19f,.19f,.18f,.22f};
+    uint offset=0;
+    uint2 d=dims;
+    for (uint layer=0;layer<6;layer++) {
+        offset+=d.x*d.y;
+        d=max(uint2(1),d>>1);
+        glow+=weight[layer]*bmRead(layers+offset,d,uv);
+        if (layer==2) {
+            for(int i=1;i<=6;i++) {
+                float2 dx=float2(float(i*i)*.005f,0);
+                flare+=(bmRead(layers+offset,d,uv+dx)+bmRead(layers+offset,d,uv-dx))/(float(i)+.2f);
+            }
+        }
+    }
+    float r=length(p*float2(1.35f,1));
+    float3 x=(e+controls[2].w*(glow+flare*float3(.019f,.015f,.011f)))*(1.0f-smoothstep(.37f,1.06f,r));
+    float3 film=saturate((x*(2.51f*x+.03f))/(x*(2.43f*x+.59f)+.14f));
+    float grain=fract(52.982f*fract(dot(float2(id)+.5f,float2(.06711f,.00584f))))-.5f;
+    float3 rgb=pow(film,float3(.49f))+float3(.004f,.006f,.011f)+.031f*grain;
+    output[id.y*dims.x+id.x]=uchar4(uchar3(saturate(rgb.bgr)*255.0f+.5f),255);
+}
+"""
+
+priv fn msl() -> str {
+    let photons = bm_caustics.photon_source()
+    "${SUPPORT}\n${photons}\n${KERNELS}"
+}

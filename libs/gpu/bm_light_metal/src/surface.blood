@@ -1,0 +1,138 @@
+namespace bm_light_metal
+
+/// One reusable, offscreen BGRA surface. Create it once per resolution,
+/// call render for each frame and close it when the host goes away.
+pub struct Surface {
+    p: bm_caustics.Projector
+    queue: metal.Queue
+    clear: metal.Pipeline
+    splat: metal.Pipeline
+    linear: metal.Pipeline
+    reduce: metal.Pipeline
+    finish: metal.Pipeline
+    controls: metal.Buffer
+    grid: metal.Buffer
+    radiance: metal.Buffer
+    layers: metal.Buffer
+    bgra: metal.Buffer
+}
+
+priv fn shrink(n: u64) -> u64 { if n>1u64 { n/2u64 } else { 1u64 } }
+
+pub fn Surface.new(device: metal.Device, p: bm_caustics.Projector) -> Surface
+    needs { metal.MetalSys } fails { metal.Error } {
+    let width = p.width.to_u64()
+    let height = p.height.to_u64()
+    let area = width*height
+    let count = p.columns.to_u64()*p.rows.to_u64()
+    if width==0u64 || height==0u64 || width>8192u64 || height>8192u64 || area>16777216u64 ||
+       p.columns<2u32 || p.rows<2u32 || p.columns>4096u32 || p.rows>4096u32 ||
+       (p.columns&(p.columns-1u32))!=0u32 || count>1048576u64 ||
+       p.samples==0u32 || p.samples>16000000u32 {
+        fail metal.Error { message:"Unsupported light surface dimensions" }
+    }
+    let lib = device.new_library(msl())?
+    defer lib.close()
+    let cache = lib.new_pipeline_cache()?
+    defer cache.close()
+    let queue = device.new_queue()?
+    errdefer queue.close()
+    let clear = cache.get("bmClear")?
+    errdefer clear.close()
+    let splat = cache.get("bmSplat")?
+    errdefer splat.close()
+    let linear = cache.get("bmLinear")?
+    errdefer linear.close()
+    let reduce = cache.get("bmReduce")?
+    errdefer reduce.close()
+    let finish = cache.get("bmFinish")?
+    errdefer finish.close()
+    let controls = device.new_buffer(bm_caustics.CONTROL_FLOATS*4u64)?
+    errdefer controls.close()
+    let grid = device.new_buffer(count*32u64)?
+    errdefer grid.close()
+    let radiance = device.new_buffer_with_storage(area*12u64,metal.StorageMode.Private)?
+    errdefer radiance.close()
+    let pixels = 0u64
+    let w = width
+    let h = height
+    for _level in 0u64..7u64 {
+        pixels += w*h
+        w = shrink(w)
+        h = shrink(h)
+    }
+    let layers = device.new_buffer_with_storage(pixels*8u64,metal.StorageMode.Private)?
+    errdefer layers.close()
+    let bgra = device.new_buffer(area*4u64)?
+    Surface { p,queue,clear,splat,linear,reduce,finish,controls,grid,radiance,layers,bgra }
+}
+
+pub fn Surface.close(move r: Surface) needs { metal.MetalSys } {
+    r.bgra.close()
+    r.layers.close()
+    r.radiance.close()
+    r.grid.close()
+    r.controls.close()
+    r.finish.close()
+    r.reduce.close()
+    r.linear.close()
+    r.splat.close()
+    r.clear.close()
+    r.queue.close()
+}
+
+/// Submit the complete light pass and six bloom levels in one command
+/// buffer. The return value is the Metal GPU duration in nanoseconds.
+/// The caller owns all CPU buffers and can reuse them immediately.
+pub fn Surface.render(r: Surface, controls: [f32], grid: [f32], mut bgra: [u8]) -> u64
+    needs { metal.MetalSys } fails { metal.Error } {
+    let p = r.p
+    let width = p.width.to_u64()
+    let height = p.height.to_u64()
+    let area = width*height
+    let count = p.columns.to_u64()*p.rows.to_u64()*8u64
+    if controls.len()!=bm_caustics.CONTROL_FLOATS || grid.len()!=count || bgra.len()!=area*4u64 ||
+       controls[4]!=p.width.to_f32() || controls[5]!=p.height.to_f32() ||
+       controls[32]!=p.columns.to_f32() || controls[33]!=p.rows.to_f32() ||
+       controls[34]!=p.samples.to_f32() || !(controls[10]>=1.0f32 && controls[10]<=8.0f32) {
+        fail metal.Error { message:"Light frame and surface dimensions differ" }
+    }
+    for i in 0u64..controls.len() {
+        if !std.f32.is_finite(controls[i]) { fail metal.Error { message:"Non-finite optical control" } }
+    }
+    r.controls.write_f32(0u64,controls)?
+    r.grid.write_f32(0u64,grid)?
+    let cb = r.queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    enc.set_buffer(0u64,r.radiance,0u64)?
+    enc.dispatch_1d(r.clear,area*3u64)?
+    enc.memory_barrier(metal.BarrierScope.Buffers)?
+    enc.set_buffers(0u64,[r.controls.at(0u64),r.grid.at(0u64),r.radiance.at(0u64)])?
+    enc.dispatch_1d(r.splat,p.samples.to_u64())?
+    enc.memory_barrier(metal.BarrierScope.Buffers)?
+    enc.set_buffers(0u64,[r.radiance.at(0u64),r.layers.at(0u64)])?
+    enc.dispatch_1d(r.linear,area)?
+    enc.memory_barrier(metal.BarrierScope.Buffers)?
+    enc.set_buffer(0u64,r.layers,0u64)?
+    let w = width
+    let h = height
+    let offset = 0u64
+    for _level in 0u64..6u64 {
+        let end = offset+w*h
+        enc.set_u32s(1u64,[w.to_u32(),h.to_u32(),offset.to_u32(),end.to_u32()])?
+        w = shrink(w)
+        h = shrink(h)
+        enc.dispatch_2d(r.reduce,w,h)?
+        enc.memory_barrier(metal.BarrierScope.Buffers)?
+        offset = end
+    }
+    enc.set_buffers(0u64,[r.controls.at(0u64),r.layers.at(0u64),r.bgra.at(0u64)])?
+    enc.dispatch_2d(r.finish,width,height)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    r.bgra.read(0u64,mut bgra)?
+    cb.gpu_time_ns()
+}
