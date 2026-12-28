@@ -234,15 +234,18 @@ const SHOWCASES = [
   {
     id: "nodegraph_studio",
     cmdId: 5,
-    name: "NodeGraph Studio",
-    primitive: "bm_nodegraph",
-    wasmSize: "27.0 KB",
-    wasmBytes: "27,604 B",
-    gpuMs: "0.42 ms",
-    wgslLines: "nodegraph.wgsl (28 KB)",
+    name: "Node Graph",
+    primitive: "bm_graph_passes",
+    wasmSize: "1.0 MB",
+    wasmBytes: "1.0 MB",
+    wgslLines: "One graph, one cast plate",
+    summary: "One graph, one cast plate",
+    metrics: [["Pictures", "Six, wired by hand"], ["Plates", "Drift, Shield, Crawler"]],
+    preview: "./covers/nodegraph_studio.webp",
     href: "./web_nodegraph_studio/",
-    tagline: "Interactive 9-node spatial audio/shader DAG with magnetic Bezier wires, cycle rejection, marquee select & minimap.",
-    guarantees: "caps: [] · 0 WASM imports · 32 KB BSS slab"
+    tagline: "Join a wire and brass grows across a cast iron plate. Drag any picture to bend the animal, deepen the cast or heat the metal.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test bm_graph_passes`
   },
   {
     id: "chart_studio",
