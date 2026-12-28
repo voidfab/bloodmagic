@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: MIT
+namespace audio_master
+
+// The studio: the sound on the desk, what is heard, and what the hand is on.
+
+const TAB: u32 = 1u32
+const EXPORT: u32 = 2u32
+const OPEN: u32 = 3u32
+const PLAY: u32 = 4u32
+const TIME: u32 = 5u32
+const LOUD: u32 = 6u32
+const HOLD: u32 = 7u32
+const MATCH: u32 = 8u32
+const DIAL: u32 = 9u32
+const RESET: u32 = 10u32
+
+const TABS: [str; 3] = ["Loudness", "Tone", "Report"]
+const DIALS: [str; 5] = ["Low", "Body", "Air", "Glue", "Width"]
+/// Longest sound the page takes, 4 minutes.
+const MOST: u64 = 11520000u64
+
+pub struct Download { name: str, data: Vec<u8> }
+
+pub struct Studio {
+    priv board: bm_surface.Board
+    priv w: f64
+    priv h: f64
+    priv desk: Desk
+    priv tab: u64 = 0u64
+    // Listening
+    priv playing: bool = false
+    priv original: bool = false
+    priv matched: bool = true
+    priv at: u64 = 0u64
+    priv jump: u32 = 0u32
+    priv stream: i32 = 0i32
+    priv cut: f64 = 0.0
+    // The audio thread
+    priv remote: bool = false
+    /// The page's own player, used when there is no audio thread.
+    priv player: Player
+    priv said: Option<Order> = .None
+    priv sent_sound: u64 = 0u64
+    priv sent: Vec<bool> = []
+    // Input
+    priv hover: Option<bm_folio.Point> = .None
+    priv held: Option<bm_surface.Target> = .None
+    priv focus: Option<(u32, u64)> = .None
+    priv asking: bool = false
+    priv message: str = ""
+    priv spoken: str = ""
+    priv download: Option<Download> = .None
+    // Drawing
+    priv dirty: bool = true
+    /// Long work has moved on since the last picture, which was drawn at `painted` seconds.
+    priv stale: bool = false
+    priv painted: f64 = -1.0
+    /// Levels the picture is drawn at, gliding to where they belong.
+    priv lift_a: f64 = 1.0
+    priv lift_b: f64 = 1.0
+    /// Enlarges the picture until the higher of the two peaks fills it.
+    priv zoom: f64 = 1.0
+    priv face: f64 = 0.0
+    priv seconds: f64 = 0.0
+    priv quiet: bool = false
+    priv budget: u64 = 4096u64
+}
+
+/// Fonts are the heading, body and mono files, in that order.
+pub fn Studio.load(files: [Vec<u8>], w: u64, h: u64, density: f64) -> Option<Studio> {
+    if files.len < 3u64 { return .None }
+    let c = bm_folio.Canvas.new(w, h)?
+    let fonts = try { bm_folio.Type.from_files(files[0], files[1], files[2])? } catch { _ => return .None }
+    .Some(Studio { board: bm_surface.Board.new(move c, move fonts, density), w: w.to_f64() / density, h: h.to_f64() / density
+        desk: Desk.new()?, player: Player.new()? })
+}
+
+pub fn Studio.resize(mut s: Studio, w: u64, h: u64, density: f64) -> bool {
+    if !s.board.resize(w, h, density) { return false }
+    s.w = w.to_f64() / s.board.density
+    s.h = h.to_f64() / s.board.density
+    s.hover = .None
+    s.held = .None
+    s.dirty = true
+    true
+}
+
+/// Read a link: `loud=12` asks for -12 LUFS, `at=20` starts at 20 seconds, `panel` is 1 to 3, `level=real` shows and
+/// plays both versions as loud as they are.
+pub fn Studio.route(mut s: Studio, query: str) {
+    for part in query.replace("?", "&").replace("#", "&").split("&") {
+        let two = part.split("=")
+        if two.len() != 2u64 { continue }
+        if two[0] == "level" { s.matched = two[1] != "real"; continue }
+        let number: Option<f64> = try std.num.parse_f64(two[1])
+        let .Some(n) = number else { continue }
+        match two[0] {
+            "loud" => s.ask(-n),
+            "at" => s.seek((std.f64.clamp(n, 0.0, 3600.0) * RATE).to_u64()),
+            "panel" => { if n >= 1.0 && n <= 3.0 { s.tab = n.to_u64() - 1u64 } }
+            _ => {}
+        }
+    }
+    s.dirty = true
+}
+
+/// Ask for a loudness in LUFS.
+fn Studio.ask(mut s: Studio, lufs: f64) {
+    if !std.f64.is_finite(lufs) { return }
+    s.desk.ask(std.f64.clamp(lufs, QUIETEST, LOUDEST))
+    s.dirty = true
+}
+
+fn Studio.seek(mut s: Studio, at: u64) {
+    s.at = std.num.min(at, s.desk.length - 1u64)
+    s.jump += 1u32
+    s.dirty = true
+}
+
+fn Studio.play(mut s: Studio, on: bool) {
+    s.playing = on
+    if on && s.stream == 0i32 { s.stream = 1i32 }
+    if !on { s.cut = 0.0 }
+    s.spoken = if on { "Playing" } else { "Stopped at ${clock(s.at)}" }
+    s.dirty = true
+}
+
+/// The gains to play and draw at: matched, or none.
+fn Studio.levels(s: Studio) -> (f64, f64) { if s.matched { s.desk.matched() } else { (0.0f64, 0.0f64) } }
+
+fn Studio.order(s: Studio) -> Order {
+    let (a, b) = s.levels()
+    Order { settings: s.desk.settings, original_db: a, master_db: b, playing: s.playing, original: s.original, jump: s.jump, at: s.at }
+}
+
+pub fn Studio.frame(mut s: Studio, seconds: f64, reduced: bool) -> bool {
+    let gap = std.f64.clamp(seconds - s.seconds, 0.0, 0.1)
+    s.seconds = seconds
+    s.quiet = reduced
+    // Take on as much as fits a frame: less after a late one, more after a prompt one
+    s.budget = if gap > 0.024 { std.num.max(1024u64, s.budget * 3u64 / 4u64) } else { std.num.min(24576u64, s.budget + s.budget / 16u64) }
+    // While long work runs, ten pictures a second leave it the most time; a touch is still answered at once
+    let working = s.desk.work(s.budget)
+    if working { s.stale = true }
+    let since = seconds - s.painted
+    if s.playing || (s.stale && (!working || since > 0.1)) { s.dirty = true }
+    if working && !s.dirty { return false }
+    let gap = if working { std.f64.clamp(since, 0.0, 0.1) } else { gap }
+    let (a, b) = s.levels()
+    let ease = if reduced { 1.0 } else { 1.0 - std.f64.exp(-gap / 0.09) }
+    s.lift_a = s.glide(s.lift_a, linear(a), ease)
+    s.lift_b = s.glide(s.lift_b, linear(b), ease)
+    let top = std.f64.max(linear(a + s.desk.original.peak), linear(b + s.desk.reading().peak))
+    s.zoom = s.glide(s.zoom, if top > 0.001 { std.f64.clamp(0.97 / top, 0.5, 30.0) } else { 1.0 }, ease)
+    s.face = s.glide(s.face, if s.original { 1.0 } else { 0.0 }, ease)
+    if !s.dirty { return false }
+    s.dirty = false
+    s.stale = false
+    s.painted = seconds
+    s.paint()
+    true
+}
+
+fn Studio.glide(mut s: Studio, now: f64, goal: f64, ease: f64) -> f64 {
+    if now == goal { return now }
+    s.dirty = true
+    if std.f64.abs(goal - now) < 0.002 { goal } else { now + ease * (goal - now) }
+}
+
+// Sound
+
+/// The next message for the audio thread, or nothing.
+fn Studio.tell(mut s: Studio, mut out: [u8]) -> u64 {
+    if !s.remote || out.len < PART_HEAD + 8u64 * PART_MOST { return 0u64 }
+    if s.sent_sound != s.desk.length {
+        s.sent_sound = s.desk.length
+        s.sent = Vec.filled((s.desk.length + PART_MOST - 1u64) / PART_MOST, false)
+        s.said = .None
+        return say_sound(s.desk.length, mut out)
+    }
+    let now = s.order()
+    let same = if s.said is .Some(o) { o == Order { at: o.at, ..now } } else { false }
+    if !same { s.said = .Some(now); return say_state(now, mut out) }
+    // The part under the needle goes first, then what follows it
+    let parts = s.sent.len()
+    let first = s.at / PART_MOST
+    for i in 0u64..parts {
+        let k = (first + i) % parts
+        let whole = std.num.min((k + 1u64) * PART_MOST, s.desk.length) <= s.desk.left.len()
+        if !s.sent[k] && whole { s.sent[k] = true; return say_part(s.desk.left, s.desk.right, k * PART_MOST, mut out) }
+    }
+    0u64
+}
+
+fn Studio.hear(mut s: Studio, data: [u8]) {
+    if data.len != REPORT || std.bytes.load_u32_le(data, 16u64) != s.jump { return }
+    s.at = std.num.min(std.bytes.load_u64_le(data, 0u64), s.desk.length - 1u64)
+    s.cut = std.f32.from_bits(std.bytes.load_u32_le(data, 12u64)).to_f64()
+    s.dirty = true
+}
+
+/// Without an audio thread the page plays the sound itself.
+fn Studio.mix(mut s: Studio, mut planes: [f32]) {
+    s.player.obey(s.order())
+    s.player.render(s.desk.left, s.desk.right, mut planes)
+    let report: [u8; 24] = [0u8; 24]
+    if s.player.report(mut report) > 0u64 { s.hear(report) }
+}
+
+fn Studio.thread_event(mut s: Studio, kind: u32) {
+    s.remote = kind == 1u32
+    s.sent_sound = 0u64
+    if !s.remote { s.jump += 1u32 }
+}
+
+// Files
+
+fn decode(data: [u8]) -> Option<bm_audio_io.AudioBuffer> {
+    if bm_audio_io.decode_wav(data) is .Ok(v) { return .Some(v.0.clone()) }
+    if bm_audio_io.decode_flac(data) is .Ok(v) { return .Some(v.clone()) }
+    bm_audio_io.decode_aiff(data).ok()
+}
+
+/// Take a file. A format the page cannot read is offered to the browser, which answers through `decoded`.
+fn Studio.take_file(mut s: Studio, name: str, data: [u8], failure: u32) -> bool {
+    s.dirty = true
+    if failure == 1u32 { s.message = "That file is over 200 MB"; return false }
+    if failure != 0u32 { s.message = "The file could not be read"; return false }
+    let .Some(sound) = decode(data) else { s.message = "Not a sound this page can read"; return false }
+    let c = sound.channels.to_u64()
+    if c == 0u64 { return false }
+    let left: Vec<f32> = Vec.with_capacity(sound.frames)
+    let right: Vec<f32> = Vec.with_capacity(sound.frames)
+    for i in 0u64..sound.frames { left.push(sound.samples[c * i]); right.push(sound.samples[c * i + (if c > 1u64 { 1u64 } else { 0u64 })]) }
+    if sound.sample_rate != 48000u32 {
+        let .Some(r) = bm_audio_io.SincResampler.new(sound.sample_rate, 48000u32, 64u64, 9.0).ok() else { s.message = "That sample rate is not supported"; return false }
+        left = r.process_mono(left)
+        right = r.process_mono(right)
+    }
+    s.put(name, move left, move right)
+}
+
+fn Studio.put(mut s: Studio, name: str, move left: Vec<f32>, move right: Vec<f32>) -> bool {
+    s.dirty = true
+    if left.len() < 24000u64 { s.message = "Too short: half a second or more is needed"; return false }
+    if left.len() > MOST { s.message = "Too long: 4 minutes at most"; return false }
+    s.play(false)
+    let dot = name.find(".") ?? name.len()
+    let title = name[..dot].clone()
+    s.desk.open(title, move left, move right)
+    s.seek(0u64)
+    s.sent_sound = 0u64
+    s.message = ""
+    true
+}
+
+/// Save the master as a 24-bit WAV file, made by the same chain that plays.
+fn Studio.export(mut s: Studio) {
+    if !s.desk.ready() { s.message = "Still being prepared"; return }
+    let .Some(chain) = bm_dynamics_master.MasterChain.new(RATE, s.desk.settings, CEILING).ok() else { return }
+    let (l, r) = master(mut chain, s.desk.left, s.desk.right)
+    let both: Vec<f32> = Vec.with_capacity(2u64 * l.len())
+    for i in 0u64..l.len() { both.push(l[i]); both.push(r[i]) }
+    let sound = bm_audio_io.AudioBuffer { sample_rate: 48000u32, channels: 2u16, frames: l.len(), samples: move both }
+    let .Some(data) = bm_audio_io.encode_wav(sound, .Pcm24, .None).ok() else { s.message = "The file could not be written"; return }
+    s.download = .Some(Download { name: "${s.desk.name} master.wav", data: move data })
+    s.message = "Saved as 24-bit WAV"
+}
+
+/// Run a whole sound through a chain and take its delay off, so the result starts and ends with the original.
+fn master(mut chain: bm_dynamics_master.MasterChain, left: [f32], right: [f32]) -> (Vec<f32>, Vec<f32>) {
+    let late = chain.latency_samples()
+    let l: Vec<f32> = Vec.with_capacity(left.len)
+    let r: Vec<f32> = Vec.with_capacity(left.len)
+    for i in 0u64..left.len + late {
+        let o = if i < left.len { chain.tick(left[i].to_f64(), right[i].to_f64()) } else { chain.tick(0.0, 0.0) }
+        if i >= late { l.push(o.0.to_f32()); r.push(o.1.to_f32()) }
+    }
+    (move l, move r)
+}
