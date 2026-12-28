@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: MIT
+namespace bm_audio_dsp_pro
+
+// Lengths of the transforms, longest first. Low notes need long ones and quick sounds high up need short ones.
+priv const LONGS: [u64; 4] = [8192u64, 4096u64, 2048u64, 1024u64]
+/// Decibels in one step of a stored level, and the level that a zero stands for.
+pub const MAP_STEP: f64 = 0.5
+pub const MAP_LOW: f64 = -120.0
+
+/// A picture of a whole stereo sound: how strong it is at each time and pitch, and how much of that lies between the
+/// sides. Rows rise evenly in pitch. A sine at full scale in both channels reads 0 dB on its row.
+///
+/// Mid and side powers are enough to say what filters, gains and a change of width would do to the picture, without
+/// transforming the changed sound.
+pub struct SoundMap {
+    pub columns: u64
+    pub rows: u64
+    pub low_hz: f64
+    pub high_hz: f64
+    /// Row by row from the lowest pitch: level in steps of `MAP_STEP` above `MAP_LOW`.
+    pub level: Vec<u8>
+    /// Side's share of the power, 0 to 255.
+    pub side: Vec<u8>
+    /// Columns finished so far.
+    pub done: u64
+    /// Highest level so far, dB, with each octave above 1 kHz counted `tilt` dB stronger.
+    pub top: f64
+    rate: f64
+    length: u64
+    tilt: f64
+    plans: Vec<FftPlan>
+    windows: Vec<Vec<f64>>
+    re: Vec<f64>
+    im: Vec<f64>
+    // Of the column being made: power and side power of each row
+    power: Vec<f64>
+    edge: Vec<f64>
+    reach: Vec<Reach>
+}
+
+/// What a row takes from one length of transform.
+@derive(Copy)
+struct Reach { first: u64, last: u64, part: f64, share: f64 }
+
+/// None for sizes of zero, pitches out of order or above half the rate. `tilt` weighs `top` only.
+pub fn SoundMap.new(sample_rate: f64, length: u64, columns: u64, rows: u64, low_hz: f64, high_hz: f64, tilt: f64 = 0.0) -> Option<SoundMap> {
+    if length == 0u64 || columns == 0u64 || rows < 2u64 || !(low_hz > 0.0 && high_hz > low_hz && high_hz < 0.5 * sample_rate) { return .None }
+    let plans: Vec<FftPlan> = []
+    let windows: Vec<Vec<f64>> = []
+    for n in LONGS {
+        plans.push(FftPlan.new(n)?)
+        let w: Vec<f64> = Vec.with_capacity(n)
+        // Scaled so that a sine of amplitude 1 gives 1 at its bin
+        for i in 0u64..n { w.push((1.0 - std.f64.cos(TAU_F64 * (i.to_f64() + 0.5) / n.to_f64())) * 2.0 / n.to_f64()) }
+        windows.push(move w)
+    }
+    let m = SoundMap {
+        columns, rows, low_hz, high_hz, level: Vec.filled(columns * rows, 0u8), side: Vec.filled(columns * rows, 0u8), done: 0u64, top: MAP_LOW
+        rate: sample_rate, length, tilt, plans: move plans, windows: move windows, re: Vec.filled(LONGS[0], 0.0f64), im: Vec.filled(LONGS[0], 0.0f64)
+        power: Vec.filled(rows, 0.0f64), edge: Vec.filled(rows, 0.0f64), reach: Vec.with_capacity(4u64 * rows)
+    }
+    for k in 0u64..4u64 { for y in 0u64..rows {
+        let bin = sample_rate / LONGS[k].to_f64()
+        let (a, b) = (m.pitch(y.to_f64() - 0.5) / bin, m.pitch(y.to_f64() + 0.5) / bin)
+        // Each pitch blends the two lengths nearest to what suits it
+        let suits = std.f64.clamp(0.6 * std.f64.log2(m.pitch(y.to_f64()) / 150.0), 0.0, 3.0)
+        let share = std.f64.max(0.0, 1.0 - std.f64.abs(suits - k.to_f64()))
+        let first = std.f64.max(1.0, if b - a > 1.0 { std.f64.ceil(a) } else { std.f64.floor(0.5 * (a + b)) })
+        let last = if b - a > 1.0 { std.f64.max(first, std.f64.floor(b)) } else { first }
+        let part = if b - a > 1.0 { 0.0 } else { std.f64.clamp(0.5 * (a + b) - first, 0.0, 1.0) }
+        m.reach.push(Reach { first: first.to_u64(), last: std.num.min(last.to_u64(), LONGS[k] / 2u64 - 2u64), part, share })
+    } }
+    .Some(move m)
+}
+
+/// Pitch in the middle of a row, Hz.
+pub fn SoundMap.pitch(m: SoundMap, row: f64) -> f64 { m.low_hz * std.f64.pow(m.high_hz / m.low_hz, (row + 0.5) / m.rows.to_f64()) }
+
+/// Row of a pitch, which may lie between two or outside the map.
+pub fn SoundMap.row_of(m: SoundMap, hz: f64) -> f64 { std.f64.ln(hz / m.low_hz) / std.f64.ln(m.high_hz / m.low_hz) * m.rows.to_f64() - 0.5 }
+
+/// Make up to `most` further columns from the samples there are so far. Returns how many were made: a column waits
+/// until all the sound it looks at has arrived.
+pub fn SoundMap.fill(mut m: SoundMap, left: [f32], right: [f32], most: u64) -> u64 {
+    let have = std.num.min(m.length, std.num.min(left.len, right.len))
+    let made = 0u64
+    while made < most && m.done < m.columns {
+        let hop = m.length.to_f64() / m.columns.to_f64()
+        let middle = ((m.done.to_f64() + 0.5) * hop).to_u64()
+        if have < m.length && middle + LONGS[0] / 2u64 + hop.to_u64() > have { break }
+        for y in 0u64..m.rows { m.power[y] = 0.0; m.edge[y] = 0.0 }
+        for k in 0u64..4u64 {
+            // Short transforms are repeated until they cover the column
+            let times = std.num.min(4u64, std.num.max(1u64, (hop / LONGS[k].to_f64() + 0.5).to_u64()))
+            for t in 0u64..times {
+                let shift = ((t.to_f64() + 0.5) / times.to_f64() - 0.5) * hop
+                m.look(left[..have], right[..have], middle.to_i64() + shift.to_i64(), k, 1.0 / times.to_f64())
+            }
+        }
+        m.close()
+        made += 1u64
+    }
+    made
+}
+
+// Add one transform around a sample to the column
+fn SoundMap.look(mut m: SoundMap, left: [f32], right: [f32], middle: i64, k: u64, weight: f64) {
+    let n = LONGS[k]
+    let from = middle - (n / 2u64).to_i64()
+    for i in 0u64..n {
+        let at = from + i.to_i64()
+        if at < 0i64 || at >= left.len.to_i64() { m.re[i] = 0.0; m.im[i] = 0.0; continue }
+        let (l, r) = (left[at.to_u64()].to_f64(), right[at.to_u64()].to_f64())
+        let w = m.windows[k][i]
+        // Both spectra come out of one transform: mid is its real input and side its imaginary one
+        m.re[i] = 0.5 * (l + r) * w
+        m.im[i] = 0.5 * (l - r) * w
+    }
+    let _ = m.plans[k].run(mut m.re[0u64..n], mut m.im[0u64..n], false)
+    for y in 0u64..m.rows {
+        let r = m.reach[k * m.rows + y]
+        if r.share <= 0.0 { continue }
+        let mid = 0.0f64
+        let side = 0.0f64
+        for b in r.first..=r.last {
+            let (p, q) = m.powers(b, n)
+            // The strongest bin under a wide row, so that a note is as bright high up as low down
+            if p + q > mid + side { mid = p; side = q }
+        }
+        if r.part > 0.0 {
+            let (p, q) = m.powers(r.first + 1u64, n)
+            mid += r.part * (p - mid)
+            side += r.part * (q - side)
+        }
+        m.power[y] += weight * r.share * (mid + side)
+        m.edge[y] += weight * r.share * side
+    }
+}
+
+// Power of mid and side at a bin
+fn SoundMap.powers(m: SoundMap, b: u64, n: u64) -> (f64, f64) {
+    let (a, c) = (m.re[b], m.im[b])
+    let (d, e) = (m.re[n - b], m.im[n - b])
+    (0.25 * ((a + d) * (a + d) + (c - e) * (c - e)), 0.25 * ((a - d) * (a - d) + (c + e) * (c + e)))
+}
+
+fn SoundMap.close(mut m: SoundMap) {
+    for y in 0u64..m.rows {
+        let p = m.power[y]
+        let db = if p > 1.0e-12 { 10.0 * std.f64.log10(p) } else { MAP_LOW }
+        let at = y * m.columns + m.done
+        m.level[at] = std.f64.clamp((db - MAP_LOW) / MAP_STEP + 0.5, 0.0, 255.0).to_u32().to_u8()
+        m.side[at] = if p > 0.0 { std.f64.clamp(255.0 * m.edge[y] / p + 0.5, 0.0, 255.0).to_u32().to_u8() } else { 0u8 }
+        if m.tilt != 0.0 { db += m.tilt * std.f64.log2(m.pitch(y.to_f64()) / 1000.0) }
+        m.top = std.f64.max(m.top, db)
+    }
+    m.done += 1u64
+}
