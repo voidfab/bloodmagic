@@ -77,6 +77,8 @@ A link to a bundled sample records the camera, layers and selected tile. For exa
 
 [`bm_cartography_view`](../api/bm_cartography_view.html) owns the layout, labels, selection, undo history, tours and exports. The desktop application and the WebAssembly module both drive the same Blood surface. [`bm_cartography`](../api/bm_cartography.html) provides the camera, tile painting, routing, measurement and GeoJSON code. [`bm_tile_source`](../api/bm_tile_source.html) checks the archive, directory entries, byte ranges and raster limits.
 
+On desktop, [`bm_surface_window`](../api/bm_surface_window.html) translates window events and presents the surface. [`bm_tile_host`](../api/bm_tile_host.html) reads a bounded interval while the window continues to handle input. Press Escape to cancel. The reader passes the address to the system HTTP client on standard input and leaves redirects disabled. The application checks the response against the open archive before using its bytes.
+
 Run from the repository root. The first command opens the native app. Each subsequent command writes a file or prints measurements and exits.
 
 ```sh
@@ -125,7 +127,7 @@ done
 python scripts/build_world_sample.py /path/to/globe-cache
 blood run bm_wasm_build.main -- atlas_globe globe_surface atlas_analysis atlas_galaxy galaxy_surface coast_surface cartography_surface atlas_island atlas_signals atlas_time atlas_vector atlas_workspace
 blood test bm_geo bm_globe bm_globe_view globe_wasm globe_studio bm_map_vector bm_map_tiles bm_map_galaxy bm_exoplanets bm_galaxy_view galaxy_wasm galaxy_studio bm_map_topo
-blood test bm_tile_source bm_cartography bm_cartography_view cartography_wasm cartography_studio --timeout 180
+blood test bm_surface_window bm_tile_host bm_tile_source bm_cartography bm_cartography_view cartography_wasm cartography_studio --timeout 180
 node --test scripts/check_vectors.mjs scripts/check_atlas.mjs
 node scripts/check_vectors_browser.cjs http://localhost:8080/
 ```
