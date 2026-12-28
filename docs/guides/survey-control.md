@@ -1,5 +1,7 @@
 # Survey control
 
+[Play the Control tour](../web_map_studio/survey.html?mode=6&tour=1) or open the [crater comparison](../web_map_studio/survey.html?mode=6&check=ground) in Field Survey. The [native and WebAssembly viewers](./field-survey.md#run-field-survey-in-blood) use the same observation, height and registration routines. For a native CSV of the returns that exceed a one-metre absolute difference, run `blood run survey_studio.main -- --query '?mode=6&check=ground&limit=1' --flagged flagged.csv` from the repository root.
+
 [Open Control](../web_map_studio/?mode=6) and start with **FEMAWA_02**. The marker represents a published Washington survey monument. Transform the coordinates at their stated epoch, compare the two height models and inspect the ground nearby. The browser and the native example use the same [`bm_geo`](../api/bm_geo.html) routines.
 
 ## Read a control point
