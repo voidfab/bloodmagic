@@ -654,18 +654,18 @@ let frame = deck.lift(a, b, .Frame)`
   {
     id: "audio_master",
     cmdId: 57,
-    name: "Audio Pro & Mastering Studio",
-    tag: "LUFS / DENOISE / FDN REVERB / BWF-LPC / EQ",
-    primitive: "bm_audio_lufs + bm_audio_denoise + bm_audio_reverb + bm_audio_codec_pcm + bm_audio_input + bm_audio_io + bm_audio_meter + bm_audio_dsp_pro",
-    wasmSize: "30.7 KB",
-    wasmBytes: "31,471 B",
-    gpuMs: "0.78 ms",
-    wgslLines: "ITU BS.1770-4 LUFS + STFT Wiener/De-Ess/De-Click + 8x8 Hadamard FDN + BWF/LPC & Pro DSP",
+    name: "Audio Master",
+    primitive: "bm_dynamics_master + bm_audio_meter + bm_synth_dsp",
+    wasmSize: "846 KB",
+    wasmBytes: "846 KB",
+    wgslLines: "Loudness, and what it costs",
+    summary: "Loudness, and what it costs",
+    metrics: [["Files", "WAV, FLAC, AIFF in"], ["Export", "24-bit WAV"]],
+    preview: "./covers/audio_master.webp",
     href: "./web_audio_master/",
-    tagline: "Broadcast audio mastering, capture & pro DSP: ITU-R BS.1770-4/EBU R128 loudness normalizer, STFT Wiener denoiser + split-band de-esser + Hermite de-clicker, 8x8 FDN reverb, BWF/RF64/Fixed-LPC lossless, PeakCache capture & 6-band RBJ EQ.",
-    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.78 ms Metal",
-    code: `// web_audio_master — zero-import LUFS + Restore + FDN Reverb + BWF/LPC
-set_mode(0); step_studio(0.016);`
+    tagline: "Set how loud a piece is, then hear the original at the same loudness and judge what the change did to it.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test audio_master`
   },
   {
     id: "sigint_sdr",
