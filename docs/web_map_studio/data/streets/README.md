@@ -14,5 +14,6 @@ undirected connected subset of ways and omits access rules, closures and
 accessibility checks. Use the samples for map development only.
 
 The [rebuild script](../../../../scripts/build_street_samples.py) documents
-the transformations. The ODbL applies to these databases independently of
+the transformations. Follow the [preparation steps](../../../guides/cartography.md#offline-sources-and-reproduction)
+to order the tiles for early display. The ODbL applies to these databases independently of
 the software license.

@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: MIT
+namespace bm_short_wave
+
+// The receiver. It is given I/Q samples of any rate and knows nothing of where they come from.
+
+/// Rate of what it plays.
+pub const SOUND: f64 = 48000.0
+
+@derive(Copy, Eq)
+pub enum Mode { Am, Upper, Lower, Morse, Fm }
+
+pub fn Mode.name(m: Mode) -> str { match m { .Am => "AM", .Upper => "USB", .Lower => "LSB", .Morse => "CW", .Fm => "FM" } }
+
+/// Pitch of a Morse carrier in the middle of the filter.
+pub const PITCH: f64 = 650.0
+
+/// Edges of the filter around the dial for a width in Hz.
+pub fn Mode.edges(m: Mode, wide: f64) -> (f64, f64) {
+    match m {
+        .Upper => (150.0, 150.0 + wide)
+        .Lower => (-150.0 - wide, -150.0)
+        _ => (-0.5 * wide, 0.5 * wide)
+    }
+}
+/// Width in Hz a mode starts with, and the least and most it takes.
+pub fn Mode.width(m: Mode) -> f64 { match m { .Am => 8000.0, .Upper | .Lower => 2600.0, .Morse => 400.0, .Fm => 9000.0 } }
+pub fn Mode.limits(m: Mode) -> (f64, f64) { match m { .Am => (2000.0, 12000.0), .Upper | .Lower => (600.0, 4000.0), .Morse => (120.0, 1500.0), .Fm => (4000.0, 16000.0) } }
+
+/// The pitches a filter of this width lets through, in Hz, with a little room above.
+pub fn Mode.pitches(m: Mode, wide: f64) -> (f64, f64) {
+    match m {
+        .Upper | .Lower => (0.0, (150.0 + wide) * 1.1)
+        .Morse => (std.f64.max(0.0, PITCH - wide * 0.8), PITCH + wide * 0.8)
+        .Am => (0.0, wide * 0.55)
+        .Fm => (0.0, 5000.0)
+    }
+}
+
+pub struct Receiver {
+    pub rate: f64
+    /// Hz from the middle of the band.
+    pub dial: f64 = 0.0
+    pub mode: Mode = .Am
+    pub wide: f64 = 8000.0
+    /// 0 to 1, after everything else.
+    pub volume: f64 = 0.7
+    /// Mean power inside the filter in the last block, relative to full scale.
+    pub power: f64 = 0.0
+    /// Gain the automatic control applies.
+    pub gain: f64 = 1.0
+    /// Mean size of the signal in steps of 128 samples, 2.7 ms at 48 kHz, for the last block.
+    pub strength: Vec<f64> = []
+    step: f64 = 0.0
+    steps: u32 = 0u32
+    input: bm_sdr_iq.Wide
+    narrow: bm_sdr_iq.Narrow
+    pass: bm_sdr_iq.Passband
+    /// What `pass` was made for, and the bin it is around.
+    made: (f64, f64, f64)
+    bin: i64 = 0
+    re: Vec<f64>
+    im: Vec<f64>
+    turn: f64 = 0.0
+    carrier: f64 = 0.0
+    /// The sample before, for FM.
+    was: (f64, f64)
+    hold: f64 = 0.0
+    /// State of the filter that removes what is below speech.
+    low1: f64 = 0.0
+    low2: f64 = 0.0
+    /// Mean square of the sound as loud as it seems: held, over a second and a half, over a tenth of a
+    /// second, and what the weighting remembers.
+    loud: f64 = 0.0
+    mean: f64 = 0.0
+    brief: f64 = 0.0
+    dull: f64 = 0.0
+    /// Seconds for which a lost carrier keeps the loudness on a short lead, while the gain climbs to the noise.
+    lost: f64 = 0.0
+    /// Blocks from which the levels are still to be learnt: one after a jump to another place or mode, and
+    /// two at the start, where the first is half empty.
+    fresh: u32 = 2u32
+    limiter: bm_audio_dsp_pro.LookaheadLimiter
+    sound: Vec<f32>
+    /// Where between two samples the next one played lies, when the rates do not divide.
+    between: f64 = 0.0
+    before: [f64; 3]
+}
+
+/// Mean square that everything is brought to before the volume, and the most a quiet signal is raised.
+const EVEN: f64 = 0.0037
+const RAISED: f64 = 2.0
+
+/// Bins of the narrow transform for a rate, so that at least 24 kHz come out.
+priv fn narrow_size(rate: f64, wide: u64) -> u64 {
+    let n = wide
+    while n > 64u64 && rate * (n / 2u64).to_f64() / wide.to_f64() >= 24000.0 { n /= 2u64 }
+    n
+}
+
+/// `block` new samples come at a time. None if it is not a power of two from 64 up.
+pub fn Receiver.new(rate: f64, block: u64) -> Option<Receiver> {
+    if !(rate >= 8000.0) || block < 64u64 { return .None }
+    let .Some(input) = bm_sdr_iq.Wide.new(block * 2u64) else { return .None }
+    let n = narrow_size(rate, block * 2u64)
+    let .Some(narrow) = bm_sdr_iq.Narrow.new(n) else { return .None }
+    .Some(Receiver {
+        rate, input: move input, narrow: move narrow, pass: bm_sdr_iq.Passband.new(n, rate * n.to_f64() / (block * 2u64).to_f64(), -4000.0, 4000.0, 300.0), made: (0.0, 0.0, 0.0),
+        re: Vec.filled(n / 2u64, 0.0f64), im: Vec.filled(n / 2u64, 0.0f64), was: (1.0, 0.0),
+        limiter: bm_audio_dsp_pro.LookaheadLimiter.new(48000.0, -6.0, 1.0, 80.0), sound: [], before: [0.0; 3],
+    })
+}
+
+/// Samples a second inside the receiver, after the filter.
+pub fn Receiver.inner(r: Receiver) -> f64 { r.rate * r.narrow.hop().to_f64() / r.input.hop().to_f64() }
+/// Edges of the filter in Hz from the middle of the band.
+pub fn Receiver.edges(r: Receiver) -> (f64, f64) { let (a, b) = r.mode.edges(r.wide); (r.dial + a, r.dial + b) }
+
+pub fn Receiver.tune(mut r: Receiver, dial: f64) {
+    let to = std.f64.clamp(dial, -0.5 * r.rate, 0.5 * r.rate)
+    if std.f64.abs(to - r.dial) > 0.5 * r.wide { r.fresh = std.num.max(r.fresh, 1u32) }
+    r.dial = to
+}
+pub fn Receiver.set_mode(mut r: Receiver, m: Mode) {
+    if m != r.mode { r.fresh = std.num.max(r.fresh, 1u32) }
+    r.mode = m
+    r.wide = m.width()
+}
+pub fn Receiver.set_wide(mut r: Receiver, wide: f64) { let (a, b) = r.mode.limits(); r.wide = std.f64.clamp(wide, a, b) }
+
+/// Set the filter for the dial. Bins are coarser than the dial, so the filter takes up the difference.
+priv fn Receiver.follow(mut r: Receiver) {
+    let step = r.rate / r.input.size().to_f64()
+    let bin = (r.dial / step).round()
+    let off = r.dial - bin * step
+    r.bin = bin.to_i64()
+    let (a, b) = r.mode.edges(r.wide)
+    let want = (a + off, b + off, off)
+    if want.0 == r.made.0 && want.1 == r.made.1 { return }
+    let edge = if r.mode == .Morse { 90.0f64 } else { 260.0 }
+    r.pass = bm_sdr_iq.Passband.new(r.re.len() * 2u64, r.inner(), want.0, want.1, edge)
+    r.made = want
+}
+
+/// Take in a block and return what is heard, at 48 kHz. Empty if the block has the wrong length.
+pub fn Receiver.hear(mut r: Receiver, re: [f64], im: [f64]) -> [f32] {
+    r.sound.clear()
+    r.strength.clear()
+    if !r.input.receive(re, im) { return r.sound.view_of() }
+    r.follow()
+    let _ = r.narrow.take(r.input, r.bin, r.pass, mut r.re, mut r.im)
+    let inner = r.inner()
+    let sum = 0.0f64
+    // The dial's place inside its bin becomes zero, or the pitch of a Morse tone.
+    let shift = (if r.mode == .Morse { PITCH } else { 0.0 }) - r.made.2
+    let (ds, dc) = std.f64.sin_cos(std.f64.TAU * shift / inner)
+    let (s, c) = std.f64.sin_cos(std.f64.TAU * r.turn)
+    r.turn = std.f64.fract(r.turn + shift * r.re.len().to_f64() / inner)
+    let settle = 1.0 - std.f64.exp(-30.0 / inner)
+    let attack = 1.0 - std.f64.exp(-1.0 / (0.003 * inner))
+    let decay = 1.0 - std.f64.exp(-1.0 / ((if r.mode == .Am { 1.2 } else { 0.7 }) * inner))
+    let dull = 1.0 - std.f64.exp(-std.f64.TAU * 1500.0 / inner)
+    if r.fresh > 0u32 { r.settle(inner, shift, settle, attack, decay, dull) }
+    let rise = 1.0 - std.f64.exp(-1.0 / (0.1 * inner))
+    let slow = 1.0 - std.f64.exp(-1.0 / (0.5 * inner))
+    let fall = 1.0 - std.f64.exp(-1.0 / (1.5 * inner))
+    for i in 0u64..r.re.len() {
+        let x = r.re[i] * c - r.im[i] * s
+        let y = r.re[i] * s + r.im[i] * c
+        let n = s * dc + c * ds
+        c = c * dc - s * ds
+        s = n
+        let p = x * x + y * y
+        sum += p
+        let size = p.sqrt()
+        r.step += size
+        r.steps += 1u32
+        if r.steps == 128u32 { r.strength.push(r.step / 128.0); r.step = 0.0; r.steps = 0u32 }
+        let out = r.detect(x, y, size, inner, settle, attack, decay)
+        let up = r.even(out, dull, rise, fall, slow) * r.volume
+        if r.fresh > 0u32 { up *= i.to_f64() / r.re.len().to_f64() }
+        r.play(up, inner)
+    }
+    r.fresh = r.fresh.saturating_sub(1u32)
+    r.lost = if r.mode == .Am && r.carrier < 0.2 * r.hold { 4.0 } else { std.f64.max(0.0, r.lost - r.re.len().to_f64() / inner) }
+    r.power = sum / r.re.len().to_f64()
+    r.limiter.process_block(mut r.sound)
+    r.sound.view_of()
+}
+
+/// One sample through the gain control and the detector of the mode. The control holds the loudest it met
+/// for a while: the carrier in AM, the peaks elsewhere.
+@inline(always)
+priv fn Receiver.detect(mut r: Receiver, x: f64, y: f64, size: f64, inner: f64, settle: f64, attack: f64, decay: f64) -> f64 {
+    r.hold += (size - r.hold) * (if size > r.hold { attack } else { decay })
+    r.gain = std.f64.min(1.0 / std.f64.max(r.hold, 0.000_001), 30000.0)
+    match r.mode {
+        .Am => { r.carrier += (size - r.carrier) * settle; r.above_rumble((size - r.carrier) * r.gain * 0.55, inner) }
+        .Fm => {
+            let v = std.f64.atan2(y * r.was.0 - x * r.was.1, x * r.was.0 + y * r.was.1) * inner / std.f64.TAU / 5000.0
+            r.was = (x, y)
+            r.above_rumble(v, inner)
+        }
+        // A steady tone sounds louder than speech with the same peaks.
+        .Morse => x * r.gain * 0.17,
+        _ => x * r.gain * 0.42,
+    }
+}
+
+/// Learn the levels of a new place from its first block before that is played, so that neither a burst nor
+/// a long quiet follows a jump.
+priv fn Receiver.settle(mut r: Receiver, inner: f64, shift: f64, settle: f64, attack: f64, decay: f64, dull: f64) {
+    let (sum, top) = (0.0f64, 0.0f64)
+    for i in 0u64..r.re.len() { let v = (r.re[i] * r.re[i] + r.im[i] * r.im[i]).sqrt(); sum += v; top = std.f64.max(top, v) }
+    r.carrier = sum / r.re.len().to_f64()
+    r.hold = if r.mode == .Am { r.carrier } else { top }
+    r.low1 = 0.0
+    r.low2 = 0.0
+    // Once for the gain control and once for the level it leads to.
+    let total = 0.0f64
+    for pass in 0u32..2u32 {
+        for i in 0u64..r.re.len() {
+            let (s, c) = std.f64.sin_cos(std.f64.TAU * std.f64.fract(shift * i.to_f64() / inner))
+            let (x, y) = (r.re[i] * c - r.im[i] * s, r.re[i] * s + r.im[i] * c)
+            let v = std.f64.clamp(r.detect(x, y, (x * x + y * y).sqrt(), inner, settle, attack, decay), -1.5, 1.5)
+            r.dull += (v - r.dull) * dull
+            let w = v + 0.58 * (v - r.dull)
+            if pass == 1u32 { total += w * w }
+        }
+    }
+    r.lost = 0.0
+    r.brief = total / r.re.len().to_f64()
+    r.loud = std.f64.max(r.brief, EVEN)
+    r.mean = r.loud
+}
+
+/// Bring every mode and channel to one loudness. The gain above follows the radio signal, and what a
+/// detector makes of the same strength differs by 15 dB: least from a carrier with speech, most from noise
+/// or several carriers at once. Treble counts for more, as it does to the ear.
+@inline(always)
+priv fn Receiver.even(mut r: Receiver, raw: f64, dull: f64, rise: f64, fall: f64, slow: f64) -> f64 {
+    // A carrier that comes up all at once is no reason to stay quiet for long.
+    let v = std.f64.clamp(raw, -1.5, 1.5)
+    r.dull += (v - r.dull) * dull
+    let w = v + 0.58 * (v - r.dull)
+    r.brief += (w * w - r.brief) * rise
+    r.loud += (r.brief - r.loud) * (if r.brief > r.loud { rise } else { fall })
+    r.mean += (r.brief - r.mean) * (if r.brief > r.mean { slow } else { fall })
+    // The held value is the mean for what never changes, noise and whistles, and lies above it for speech and
+    // music. So those come out a little louder than an empty channel. A sudden rise does not wait.
+    let even = r.mean / std.f64.max(r.loud, 0.000_000_001)
+    let level = std.f64.max(r.mean * even * even, r.brief * (if r.lost > 0.0 { 0.95 } else { 0.55 }))
+    v * std.f64.min(RAISED, (EVEN / std.f64.max(level, 0.000_000_001)).sqrt())
+}
+
+/// Take away what lies below speech: fading and drift, which the detectors turn into rumble. Two poles at
+/// 110 Hz, 11 dB down at 60 and 27 at 20.
+@inline(always)
+priv fn Receiver.above_rumble(mut r: Receiver, v: f64, inner: f64) -> f64 {
+    let g = (std.f64.PI * 110.0 / inner).tan()
+    let k = 1.0 / (1.0 + g * (g + 1.414_213_562))
+    let high = (v - r.low2 - (g + 1.414_213_562) * r.low1) * k
+    let band = g * high + r.low1
+    r.low1 = g * high + band
+    let low = g * band + r.low2
+    r.low2 = g * band + low
+    high
+}
+
+/// Pass a sample on, through a cubic when the inner rate is not 48 kHz.
+@inline(always)
+priv fn Receiver.play(mut r: Receiver, v: f64, inner: f64) {
+    if inner == SOUND { r.sound.push(v.to_f32()); return }
+    let step = inner / SOUND
+    let (a, b, c) = (r.before[0], r.before[1], r.before[2])
+    while r.between < 1.0 {
+        let u = r.between
+        let k1 = 0.5 * (c - a)
+        let k2 = a - 2.5 * b + 2.0 * c - 0.5 * v
+        let k3 = 0.5 * (v - a) + 1.5 * (b - c)
+        r.sound.push((b + u * (k1 + u * (k2 + u * k3))).to_f32())
+        r.between += step
+    }
+    r.between -= 1.0
+    r.before = [b, c, v]
+}

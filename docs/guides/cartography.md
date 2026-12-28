@@ -41,6 +41,12 @@ In [Terrain analysis](../web_blueprint_studio/?site=campus&view=analysis), selec
 
 In [Blueprint Studio](../web_blueprint_studio/), open **Site**, select **Process hall** and choose **Open in Map Atlas**. The practice sheet opens as a four-corner plan of 960 m² and 128 m perimeter. The two tabs exchange the selected feature and any local archive through a one-use channel. The URL carries neither the drawing nor its coordinates. Edit the vertices or add a route to the site. Changes in this tab are independent of the original drawing. See [site placement](./blueprints.md) for custom maps and 3D export.
 
+### While a map opens
+
+The Seattle and Puget Sound examples send the opening tiles ahead of the rest of the map. You can start working when the route or study area appears. The desktop footer shows how much has arrived. Zooming out may reveal cells that are still loading. The full archive and print plate become available after the transfer finishes.
+
+If the connection breaks, use **Retry**. The viewer keeps your edits and checks the bytes it already received before adding the rest. Reopening with a different camera may need the full file before the first draw.
+
 ## Inspect an archive
 
 **Inspect tile** opens the current map position in [Tiles](../web_map_studio/cartography.html?mode=9). Select a cell to see its XYZ address, Hilbert ID, inclusive archive byte range, stored and unpacked sizes, and the vector layers or image dimensions. The small diagram numbers cells in local Hilbert order. Select a neighbor, a child quadrant or **Parent** to navigate. Choose **Go to** and enter a tile ID such as `590731866` or its XYZ address, [`15/5248/11443`](../web_map_studio/cartography.html?mode=9&source=seattle&tile=15/5248/11443). The arrow keys move to neighboring cells. **Back to map** takes the current archive into the previous planning view.
@@ -105,10 +111,17 @@ Use `Network.build` with geographic nodes and explicit directed or two-way links
 
 [Seattle](../web_map_studio/data/streets/seattle.pmtiles) and [Puget Sound](../web_map_studio/data/streets/sound.pmtiles) are derived databases. © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), available under [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/). The samples simplify and clip a [Washington extract from Geofabrik](https://download.geofabrik.de/north-america/us/washington/index.html) dated 2026-01-01. Keep attribution when reusing map images or extracted data.
 
+The Blood preparation pass uses the opening cameras for Streets, Region and Tiles at several desktop and phone sizes. It reorders compressed blocks and rewrites their directory offsets. The archive stays a PMTiles v3 file with its original metadata, feature data and tile identifiers. The header marks it as unclustered.
+
 The [world archive](../web_map_studio/data/globe/world.pmtiles) uses the Natural Earth inputs listed under Globe. The optional terrain overlay uses the separate ETOPO relief texture. To rebuild the two OSM samples, download `washington-260101.osm.pbf` and use Python 3.13 with `osmium 4.4.0`, `shapely 2.2.0`, `numpy`, `pmtiles 3.8.2` and `mapbox-vector-tile 2.3.0`. The worldwide build also needs the Globe tools and source cache.
 
 ```sh
 python scripts/build_street_samples.py washington-260101.osm.pbf /path/to/streets-cache
+for name in seattle sound
+do
+  target="docs/web_map_studio/data/streets/$name.pmtiles"
+  blood run cartography_studio.main -- --prioritize "$name" --pmtiles "$target.new" && mv "$target.new" "$target"
+done
 python scripts/build_world_sample.py /path/to/globe-cache
 blood run bm_wasm_build.main -- atlas_globe globe_surface atlas_analysis atlas_galaxy galaxy_surface coast_surface cartography_surface atlas_island atlas_signals atlas_time atlas_vector atlas_workspace
 blood test bm_geo bm_globe bm_globe_view globe_wasm globe_studio bm_map_vector bm_map_tiles bm_map_galaxy bm_exoplanets bm_galaxy_view galaxy_wasm galaxy_studio bm_map_topo

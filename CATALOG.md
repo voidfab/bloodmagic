@@ -1,6 +1,6 @@
 # Package catalog
 
-459 libraries and 17 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+464 libraries and 17 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -291,7 +291,7 @@
 
 ## Interface
 
-91 packages in `libs/ui`: components, editors, charts and complete workspaces.
+92 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -408,10 +408,11 @@
 | [`bm_route_trace`](libs/ui/bm_route_trace/) | Core | Draggable route strip with time and distance |
 | [`bm_umbra`](libs/ui/bm_umbra/) | App | Audio-reactive optics and spectral instruments |
 | [`bm_dark_survey`](libs/ui/bm_dark_survey/) | App | Laser survey of a dark hall for LiDAR Scan |
+| [`bm_night_receiver`](libs/ui/bm_night_receiver/) | App | Waterfall, dial and sound of Night Receiver |
 
 ## Graphics
 
-77 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+79 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -427,6 +428,8 @@
 | [`bm_tube`](libs/gpu/bm_tube/) | Experimental | Walls of picture tubes, and the light they throw, for shaders |
 | [`bm_fracture`](libs/gpu/bm_fracture/) | Experimental | A shell broken into plates that lift off and return, for shaders |
 | [`bm_corridor`](libs/gpu/bm_corridor/) | Experimental | A ribbed corridor that bends out of sight and tightens, for shaders |
+| [`bm_petal`](libs/gpu/bm_petal/) | Experimental | Petals, leaves, light through them, and flower heads that do not cross, for shaders |
+| [`bm_burn`](libs/gpu/bm_burn/) | Experimental | A fire front through any solid, and the heat, char, cracks and ash it leaves, for shaders |
 | [`bm_vessel`](libs/gpu/bm_vessel/) | Experimental | Liquid levels, slosh and drops in a turned glass, for shaders |
 | [`bm_ui_draw`](libs/gpu/bm_ui_draw/) | Core | The main UI renderer: panels, shadows, strokes and glyphs |
 | [`bm_panel_raster`](libs/gpu/bm_panel_raster/) | Experimental | Offscreen panel drawing with dirty-tile tracking |
@@ -517,7 +520,7 @@
 
 ## Audio
 
-21 packages in `libs/audio`: capture, processing, metering and synthesis.
+22 packages in `libs/audio`: capture, processing, metering and synthesis.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -541,11 +544,12 @@
 | [`bm_sound`](libs/audio/bm_sound/) | Experimental | Procedural soundtrack synthesis |
 | [`bm_drone`](libs/audio/bm_drone/) | Experimental | Dark ambient soundscapes |
 | [`bm_voice_fx`](libs/audio/bm_voice_fx/) | Experimental | Formants, intercoms, tape and Morse |
+| [`bm_made_voice`](libs/audio/bm_made_voice/) | Experimental | A synthetic voice that reads digits |
 | [`bm_ui_cues`](libs/audio/bm_ui_cues/) | Experimental | Short interface sounds |
 
 ## Instruments
 
-16 packages in `libs/instruments`: physical-looking controls and displays.
+17 packages in `libs/instruments`: physical-looking controls and displays.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -559,6 +563,7 @@
 | [`bm_wm`](libs/instruments/bm_wm/) | Experimental | Spatial window manager |
 | [`bm_lidar`](libs/instruments/bm_lidar/) | Experimental | 65,536-point LiDAR renderer |
 | [`bm_site_scan`](libs/instruments/bm_site_scan/) | Experimental | Panoramic laser scanner and change between two sweeps |
+| [`bm_short_wave`](libs/instruments/bm_short_wave/) | Experimental | A night on short wave: stations, receiver, waterfall and I/Q recordings |
 | [`bm_bathysphere`](libs/instruments/bm_bathysphere/) | Experimental | Brass dials, pressure gauges and sonar |
 | [`bm_camcorder`](libs/instruments/bm_camcorder/) | Experimental | Handheld camera motion and night vision |
 | [`bm_footage`](libs/instruments/bm_footage/) | Experimental | Bodycam, CCTV, thermal and broadcast optics |

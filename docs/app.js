@@ -670,18 +670,18 @@ set_mode(0); step_studio(0.016);`
   {
     id: "sigint_sdr",
     cmdId: 60,
-    name: "SIGINT SDR & RF Bus Studio",
-    tag: "I/Q WATERFALL / COSTAS / ADS-B-AIS / FEC-BUS",
-    primitive: "bm_sdr_iq + bm_rf_demod + bm_adsb_ais + bm_rf_channel + bm_rf_dsp + bm_fec_codec + bm_ble_gatt + bm_can_bus",
-    wasmSize: "30.4 KB",
-    wasmBytes: "31,134 B",
-    gpuMs: "0.79 ms",
-    wgslLines: "I/Q DDC/CIC/PSD Waterfall + QPSK/16-QAM Costas + Redacted ADS-B/AIS + RF Link, FEC & Bus",
+    name: "Night Receiver",
+    primitive: "bm_short_wave",
+    wasmSize: "1.1 MB",
+    wasmBytes: "1.1 MB",
+    wgslLines: "A short-wave band at night",
+    summary: "A short-wave band at night",
+    metrics: [["Listen", "AM, SSB, CW, FM"], ["Files", "I/Q in and out"]],
+    preview: "./covers/sigint_sdr.webp",
     href: "./web_sigint_sdr/",
-    tagline: "SIGINT SDR, RF DSP & bus protocols: cu8/cs16/cf32 DDC+CIC+Welch waterfall, BPSK/QPSK/16-QAM/CPFSK + Costas lock, Mode-S CRC-24 1-bit repair + AIS !AIVDM (framing-only, redacted), Fresnel/ITU-R link budget, RS/Viterbi FEC, BLE GATT & CAN-FD/DBC.",
-    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.79 ms Metal",
-    code: `// web_sigint_sdr — zero-import SDR I/Q + Costas + ADS-B/AIS (framing-only) + RF Link
-set_mode(0); step_studio(0.016);`
+    tagline: "Tune by hand through a band at night and hear what the waterfall shows. Measure a signal, record the band or open an I/Q file.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test bm_short_wave`
   },
   {
     id: "physics_sim",

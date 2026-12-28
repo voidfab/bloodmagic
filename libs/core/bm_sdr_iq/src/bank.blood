@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MIT
+namespace bm_sdr_iq
+
+// Many narrow channels in and out of one wide stream, by fast convolution. A block of the wide stream is
+// transformed once. Each channel then costs only a short transform of its own, whatever the ratio of rates.
+//
+// Blocks overlap by half and the middle half of each is kept, so a channel filter may ring for a quarter
+// of a block to each side. `Passband` tapers its edges widely enough for that.
+
+/// Real gain over the bins of a channel, from `lo` to `hi` Hz around its centre with raised-cosine edges.
+pub struct Passband { pub gain: Vec<f64> }
+
+/// `size` bins at `rate` samples a second. `edge` is the width of each slope in Hz, at least four bins.
+/// The gain is a half at `lo` and at `hi`.
+pub fn Passband.new(size: u64, rate: f64, lo: f64, hi: f64, edge: f64) -> Passband {
+    let bin = rate / size.to_f64()
+    let wide = std.f64.max(edge, 4.0 * bin)
+    let gain: Vec<f64> = Vec.with_capacity(size)
+    for i in 0u64..size {
+        let f = signed(i, size).to_f64() * bin
+        let up = std.f64.clamp((f - lo) / wide + 0.5, 0.0, 1.0)
+        let down = std.f64.clamp((hi - f) / wide + 0.5, 0.0, 1.0)
+        gain.push(slope(up) * slope(down))
+    }
+    Passband { gain: move gain }
+}
+
+priv fn slope(x: f64) -> f64 { 0.5 - 0.5 * (std.f64.PI * x).cos() }
+
+/// Bin of a transform as a signed frequency: the upper half is negative.
+priv fn signed(i: u64, n: u64) -> i64 { if i < n / 2u64 { i.to_i64() } else { i.to_i64() - n.to_i64() } }
+
+priv fn wrapped(k: i64, n: u64) -> u64 { let m = n.to_i64(); ((k % m + m) % m).to_u64() }
+
+/// One block of a wide stream, in time or in frequency.
+pub struct Wide {
+    plan: bm_audio_dsp_pro.FftPlan
+    pub re: Vec<f64>
+    pub im: Vec<f64>
+    /// Blocks done, which sets the phase a channel starts a block with.
+    pub block: u64
+    last_re: Vec<f64>
+    last_im: Vec<f64>
+}
+
+/// None unless `size` is a power of two of at least 8.
+pub fn Wide.new(size: u64) -> Option<Wide> {
+    if size < 8u64 { return .None }
+    let .Some(plan) = bm_audio_dsp_pro.FftPlan.new(size) else { return .None }
+    .Some(Wide { plan: move plan, re: Vec.filled(size, 0.0f64), im: Vec.filled(size, 0.0f64), block: 0u64, last_re: Vec.filled(size / 2u64, 0.0f64), last_im: Vec.filled(size / 2u64, 0.0f64) })
+}
+
+pub fn Wide.size(w: Wide) -> u64 { w.re.len() }
+/// New samples a block takes or gives.
+pub fn Wide.hop(w: Wide) -> u64 { w.re.len() / 2u64 }
+
+/// Take in the next half block and transform it, for `Channel.take`.
+pub fn Wide.receive(mut w: Wide, re: [f64], im: [f64]) -> bool {
+    let h = w.hop()
+    if re.len != h || im.len != h { return false }
+    for i in 0u64..h {
+        w.re[i] = w.last_re[i]
+        w.im[i] = w.last_im[i]
+        w.re[h + i] = re[i]
+        w.im[h + i] = im[i]
+        w.last_re[i] = re[i]
+        w.last_im[i] = im[i]
+    }
+    w.block += 1u64
+    w.plan.run(mut w.re, mut w.im, false)
+}
+
+/// Clear the block, for a new round of `Channel.give`.
+pub fn Wide.open(mut w: Wide) {
+    std.slice.fill(mut w.re, 0.0f64)
+    std.slice.fill(mut w.im, 0.0f64)
+    w.block += 1u64
+}
+
+/// Turn what the channels gave into the next half block of samples.
+pub fn Wide.send(mut w: Wide, mut re: [f64], mut im: [f64]) -> bool {
+    let h = w.hop()
+    if re.len != h || im.len != h || !w.plan.run(mut w.re, mut w.im, true) { return false }
+    for i in 0u64..h {
+        re[i] = w.re[h / 2u64 + i]
+        im[i] = w.im[h / 2u64 + i]
+    }
+    true
+}
+
+/// The short transform channels of one size share.
+pub struct Narrow { plan: bm_audio_dsp_pro.FftPlan, re: Vec<f64>, im: Vec<f64> }
+
+pub fn Narrow.new(size: u64) -> Option<Narrow> {
+    if size < 8u64 { return .None }
+    let .Some(plan) = bm_audio_dsp_pro.FftPlan.new(size) else { return .None }
+    .Some(Narrow { plan: move plan, re: Vec.filled(size, 0.0f64), im: Vec.filled(size, 0.0f64) })
+}
+
+pub fn Narrow.hop(n: Narrow) -> u64 { n.re.len() / 2u64 }
+
+/// Put half a block of narrow samples into the wide one around bin `at`. `last` holds the half before it,
+/// real parts first, and is updated.
+pub fn Narrow.give(mut n: Narrow, mut w: Wide, at: i64, pass: Passband, re: [f64], im: [f64], mut last: [f64]) -> bool {
+    let (size, wide, h) = (n.re.len(), w.re.len(), n.hop())
+    if re.len != h || im.len != h || last.len != size || pass.gain.len() != size || size > wide { return false }
+    for i in 0u64..h {
+        n.re[i] = last[i]
+        n.im[i] = last[h + i]
+        n.re[h + i] = re[i]
+        n.im[h + i] = im[i]
+        last[i] = re[i]
+        last[h + i] = im[i]
+    }
+    let _ = n.plan.run(mut n.re, mut n.im, false)
+    // Half a block on, an odd bin has turned by half a circle more.
+    let turn = if at % 2i64 != 0i64 && w.block % 2u64 == 1u64 { -1.0f64 } else { 1.0 }
+    let k = turn * wide.to_f64() / size.to_f64()
+    for i in 0u64..size {
+        let g = pass.gain[i]
+        if g == 0.0 { continue }
+        let to = wrapped(at + signed(i, size), wide)
+        w.re[to] += n.re[i] * g * k
+        w.im[to] += n.im[i] * g * k
+    }
+    true
+}
+
+/// Take half a block of narrow samples out of the received block, from around bin `at`.
+pub fn Narrow.take(mut n: Narrow, w: Wide, at: i64, pass: Passband, mut re: [f64], mut im: [f64]) -> bool {
+    let (size, wide, h) = (n.re.len(), w.re.len(), n.hop())
+    if re.len != h || im.len != h || pass.gain.len() != size || size > wide { return false }
+    let turn = if at % 2i64 != 0i64 && w.block % 2u64 == 1u64 { -1.0f64 } else { 1.0 }
+    let k = turn * size.to_f64() / wide.to_f64()
+    for i in 0u64..size {
+        let g = pass.gain[i] * k
+        let from = wrapped(at + signed(i, size), wide)
+        n.re[i] = w.re[from] * g
+        n.im[i] = w.im[from] * g
+    }
+    let _ = n.plan.run(mut n.re, mut n.im, true)
+    for i in 0u64..h {
+        re[i] = n.re[h / 2u64 + i]
+        im[i] = n.im[h / 2u64 + i]
+    }
+    true
+}

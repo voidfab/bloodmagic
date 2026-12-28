@@ -106,7 +106,7 @@
     { slug: "web_optics_glass", title: "Lens Bench", pkg: "bm_lens", desc: "Drag the glass of a photographic lens, bend it or close the blades. The rays, the focus and the photograph follow, and one key corrects the lens again." },
     { slug: "web_overlay_studio", title: "Overlay Studio", pkg: "bm_overlay", desc: "Menus, popovers, focus-trapped modals and tooltips." },
     { slug: "web_patch_bay", title: "Patch Bay", pkg: "bm_patchbay", desc: "Modular analog patch-cable routing showcase." },
-    { slug: "web_sigint_sdr", title: "SIGINT SDR & RF Bus Studio", pkg: "bm_sdr_iq", desc: "Complex I/Q baseband DDC/CIC/AGC + PSD waterfall, QPSK/16-QAM/CPFSK + Costas CFO lock, Mode-S ADS-B & AIS !AIVDM framing (redacted, framing-only), Fresnel/ITU-R RF link budget, RS/Viterbi FEC, BLE GATT & CAN-FD/DBC." },
+    { slug: "web_sigint_sdr", title: "Night Receiver", pkg: "bm_short_wave", desc: "Tune by hand through a short-wave band at night and hear what the waterfall shows. Measure, record and open I/Q files." },
     { slug: "web_physics_sim", title: "One Orbit", pkg: "bm_orbit_sgp4", desc: "Pull a satellite off course and watch where it passes over the Earth. Gravity includes the bulge at the equator, and city lights come from satellite data." },
     { slug: "web_genomics_bio", title: "Fold", pkg: "bm_rna_fold", desc: "Change a letter, pull the ends or warm the strand, and watch it refold. Each molecule is scored against its measured structure, including one the model gets wrong." },
     { slug: "web_mech_aero", title: "Smoke Tunnel", pkg: "bm_lbm_cfd", desc: "Drag a wing until the air lets go, spin a cylinder, or draw your own shape. Lift, drag and shedding are plotted against theory and experiment." },
