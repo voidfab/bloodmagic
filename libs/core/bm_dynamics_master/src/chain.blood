@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: MIT
+namespace bm_dynamics_master
+
+// Settings move towards new values in steps this many samples apart, so a change while playing does not click.
+priv const MOVE_EVERY: u64 = 32u64
+priv const MOVE_SHARE: f64 = 0.06
+
+/// What a mastering chain does to a mix, in the order it does it.
+@derive(Copy, Eq)
+pub struct MasterSettings {
+    /// Shelf below about 90 Hz, dB.
+    pub low_db: f64
+    /// Bell around 280 Hz, dB.
+    pub body_db: f64
+    /// Shelf above about 5 kHz, dB.
+    pub air_db: f64
+    /// Three-band compression, from 0 (none) to 1.
+    pub glue: f64
+    /// 0 is mono, 1 leaves the stereo image alone, 2 is the widest.
+    pub width: f64
+    /// Gain into the limiter, dB.
+    pub drive_db: f64
+}
+
+/// Settings that change nothing: until a peak reaches the ceiling, the chain returns its input.
+pub fn MasterSettings.neutral() -> MasterSettings {
+    MasterSettings { low_db: 0.0, body_db: 0.0, air_db: 0.0, glue: 0.0, width: 1.0, drive_db: 0.0 }
+}
+
+priv fn within(v: f64, low: f64, high: f64, other: f64) -> f64 { if std.f64.is_finite(v) { clamp_f64(v, low, high) } else { other } }
+
+/// The nearest settings the chain accepts. Numbers that are not finite become neutral.
+pub fn MasterSettings.kept(s: MasterSettings) -> MasterSettings {
+    MasterSettings {
+        low_db: within(s.low_db, -12.0, 12.0, 0.0)
+        body_db: within(s.body_db, -12.0, 12.0, 0.0)
+        air_db: within(s.air_db, -12.0, 12.0, 0.0)
+        glue: within(s.glue, 0.0, 1.0, 0.0)
+        width: within(s.width, 0.0, 2.0, 1.0)
+        drive_db: within(s.drive_db, -40.0, 40.0, 0.0)
+    }
+}
+
+/// The part of the chain before the limiter: three filters, three-band compression and width. It adds no delay.
+pub struct ToneStage {
+    rate: f64
+    now: MasterSettings
+    goal: MasterSettings
+    step: u64
+    left: [Biquad; 3]
+    right: [Biquad; 3]
+    split: Lr4Crossover3
+    bands: Vec<Compressor>
+    // 0 plays the filters alone, 1 the three bands: the crossover turns phase, so it is left out until it is needed
+    banded: f64
+}
+
+/// The bands meet at 160 Hz and 2.4 kHz. Slow attacks let the front of a drum through.
+pub fn ToneStage.new(sample_rate: f64, settings: MasterSettings) -> Result<ToneStage, DynamicsError> {
+    let sr = require_sample_rate(sample_rate)?
+    let s = settings.kept()
+    let flat = Biquad { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, z1: 0.0, z2: 0.0 }
+    let t = ToneStage {
+        rate: sr, now: s, goal: s, step: 0u64
+        left: [flat, flat, flat], right: [flat, flat, flat]
+        split: Lr4Crossover3.new(sr, 160.0, 2400.0)?
+        bands: [Compressor.new(CompressorConfig.new(sr, -34.0, 2.6, 10.0, 28.0, 260.0, 0.0, .Rms, .Compress)?)?,
+            Compressor.new(CompressorConfig.new(sr, -38.0, 2.4, 10.0, 18.0, 200.0, 0.0, .Rms, .Compress)?)?,
+            Compressor.new(CompressorConfig.new(sr, -46.0, 2.0, 10.0, 8.0, 140.0, 0.0, .Rms, .Compress)?)?]
+        banded: if s.glue > 0.0 { 1.0 } else { 0.0 }
+    }
+    t.shape()
+    .Ok(move t)
+}
+
+/// Move towards new settings while playing.
+pub fn ToneStage.aim(mut t: ToneStage, settings: MasterSettings) { t.goal = settings.kept() }
+
+priv fn ToneStage.shape(mut t: ToneStage) {
+    let s = t.now
+    for side in 0u64..2u64 {
+        let new = [shelf(90.0, s.low_db, false, t.rate), bell(280.0, 0.8, s.body_db, t.rate), shelf(5000.0, s.air_db, true, t.rate)]
+        for i in 0u64..3u64 {
+            let q = new[i]
+            if side == 0u64 { q.z1 = t.left[i].z1; q.z2 = t.left[i].z2; t.left[i] = q } else { q.z1 = t.right[i].z1; q.z2 = t.right[i].z2; t.right[i] = q }
+        }
+    }
+}
+
+priv fn toward(a: f64, b: f64) -> f64 { if std.f64.abs(b - a) < 1.0e-4 { b } else { a + MOVE_SHARE * (b - a) } }
+
+/// Shape one stereo sample pair.
+pub fn ToneStage.tick(mut t: ToneStage, l: f64, r: f64) -> (f64, f64) {
+    if t.step == 0u64 && t.now != t.goal {
+        let (a, b) = (t.now, t.goal)
+        t.now = MasterSettings { low_db: toward(a.low_db, b.low_db), body_db: toward(a.body_db, b.body_db), air_db: toward(a.air_db, b.air_db)
+            glue: toward(a.glue, b.glue), width: toward(a.width, b.width), drive_db: b.drive_db }
+        t.shape()
+    }
+    t.step = (t.step + 1u64) % MOVE_EVERY
+    let x = l
+    let y = r
+    let s = t.now
+    if s.low_db != 0.0 { x = biquad_tick(mut t.left[0u64], x); y = biquad_tick(mut t.right[0u64], y) }
+    if s.body_db != 0.0 { x = biquad_tick(mut t.left[1u64], x); y = biquad_tick(mut t.right[1u64], y) }
+    if s.air_db != 0.0 { x = biquad_tick(mut t.left[2u64], x); y = biquad_tick(mut t.right[2u64], y) }
+    let want: f64 = if s.glue > 0.0 { 1.0 } else { 0.0 }
+    if want > 0.0 || t.banded > 0.0 {
+        let b: (f64, f64, f64, f64, f64, f64) = match t.split.split_sample(x, y) { .Ok(v) => v, .Err(_) => (0.0, 0.0, x, y, 0.0, 0.0) }
+        let parts = [(b.0, b.1), (b.2, b.3), (b.4, b.5)]
+        let sum_l: f64 = 0.0
+        let sum_r: f64 = 0.0
+        for i in 0u64..3u64 {
+            let (pl, pr) = parts[i]
+            let (cl, cr) = match t.bands[i].process_sample(pl, pr) { .Ok(v) => v, .Err(_) => (pl, pr) }
+            sum_l += pl + s.glue * (cl - pl)
+            sum_r += pr + s.glue * (cr - pr)
+        }
+        x += t.banded * (sum_l - x)
+        y += t.banded * (sum_r - y)
+        t.banded = if want > t.banded { min_f64(want, t.banded + 0.002) } else { max_f64(want, t.banded - 0.002) }
+    }
+    if s.width != 1.0 {
+        let mid = 0.5 * (x + y)
+        let side = 0.5 * (x - y) * s.width
+        x = mid + side
+        y = mid - side
+    }
+    (x, y)
+}
+
+priv fn eased(c: Compressor, g: f64) -> f64 { -lin_to_db_unchecked(1.0 + g * (db_to_lin_unchecked(-c.last_gain_reduction_db) - 1.0)) }
+
+/// Gain reduction of the low, middle and high band, dB.
+pub fn ToneStage.reduction_db(t: ToneStage) -> (f64, f64, f64) {
+    let g = t.now.glue
+    (eased(t.bands[0u64], g), eased(t.bands[1u64], g), eased(t.bands[2u64], g))
+}
+
+/// A whole master: `ToneStage`, gain, then `LookaheadLimiter`.
+pub struct MasterChain {
+    pub tone: ToneStage
+    pub limiter: LookaheadLimiter
+    drive: f64
+    drive_goal: f64
+}
+
+/// The limiter looks 2 ms ahead and lets go over 90 ms.
+pub fn MasterChain.new(sample_rate: f64, settings: MasterSettings, ceiling_db: f64) -> Result<MasterChain, DynamicsError> {
+    let drive = db_to_lin_unchecked(settings.kept().drive_db)
+    .Ok(MasterChain { tone: ToneStage.new(sample_rate, settings)?, limiter: LookaheadLimiter.new(sample_rate, ceiling_db, 2.0, 90.0)?
+        drive: drive, drive_goal: drive })
+}
+
+/// Samples from a sound going in to the same sound coming out.
+pub fn MasterChain.latency_samples(m: MasterChain) -> u64 { m.limiter.latency_samples() }
+
+/// Move towards new settings while playing.
+pub fn MasterChain.aim(mut m: MasterChain, settings: MasterSettings) {
+    m.tone.aim(settings)
+    m.drive_goal = db_to_lin_unchecked(settings.kept().drive_db)
+}
+
+/// Master one stereo sample pair. Samples that are not finite count as silence.
+pub fn MasterChain.tick(mut m: MasterChain, l: f64, r: f64) -> (f64, f64) {
+    if m.drive != m.drive_goal {
+        m.drive += 0.002 * (m.drive_goal - m.drive)
+        if std.f64.abs(m.drive - m.drive_goal) < 1.0e-6 * m.drive_goal { m.drive = m.drive_goal }
+    }
+    let (x, y) = m.tone.tick(if std.f64.is_finite(l) { l } else { 0.0 }, if std.f64.is_finite(r) { r } else { 0.0 })
+    m.limiter.tick(m.drive * x, m.drive * y)
+}
+
+// Audio EQ Cookbook filters
+priv fn bell(hz: f64, q: f64, db: f64, sr: f64) -> Biquad {
+    let a = std.f64.pow(10.0, db / 40.0)
+    let w = std.f64.TAU * min_f64(hz, 0.45 * sr) / sr
+    let alpha = std.f64.sin(w) / (2.0 * q)
+    let c = -2.0 * std.f64.cos(w)
+    let a0 = 1.0 + alpha / a
+    Biquad { b0: (1.0 + alpha * a) / a0, b1: c / a0, b2: (1.0 - alpha * a) / a0, a1: c / a0, a2: (1.0 - alpha / a) / a0, z1: 0.0, z2: 0.0 }
+}
+
+priv fn shelf(hz: f64, db: f64, high: bool, sr: f64) -> Biquad {
+    let a = std.f64.pow(10.0, db / 40.0)
+    let w = std.f64.TAU * min_f64(hz, 0.45 * sr) / sr
+    // The high shelf is the low one with the cosine turned over
+    let c = if high { -std.f64.cos(w) } else { std.f64.cos(w) }
+    let sign = if high { -1.0 } else { 1.0 }
+    let k = 2.0 * std.f64.sqrt(a) * std.f64.sin(w) * SQRT_HALF
+    let a0 = (a + 1.0) + (a - 1.0) * c + k
+    Biquad {
+        b0: a * ((a + 1.0) - (a - 1.0) * c + k) / a0
+        b1: sign * 2.0 * a * ((a - 1.0) - (a + 1.0) * c) / a0
+        b2: a * ((a + 1.0) - (a - 1.0) * c - k) / a0
+        a1: sign * -2.0 * ((a - 1.0) + (a + 1.0) * c) / a0
+        a2: ((a + 1.0) + (a - 1.0) * c - k) / a0
+        z1: 0.0, z2: 0.0
+    }
+}

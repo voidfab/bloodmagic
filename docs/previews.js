@@ -436,40 +436,6 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     wing(42,0,18,24,10.2);
     edge([[27,4,0],[27,4,4],[33,4,4],[33,4,0]],accent,1.4);
     deck(outline,0,accent);
-  } else if (id === "audio_master") {
-    pane(6, 8, 250, 82, "STEREO WAVEFORM");
-    const px = 16 + ((t * 44) % 230);
-    for (let ch = 0; ch < 2; ch++) {
-      const y = 51 + ch * 24;
-      rect(16, y, 230, 1, border);
-      for (let i = 0; i < 76; i++) {
-        const amp = 2 + 8 * Math.abs(Math.sin(i * 0.34 + ch * 1.1) * Math.cos(i * 0.11 + t * 0.4));
-        const x = 16 + i * 3;
-        rect(x, y - amp, 2, amp * 2, x < px ? (ch ? accent2 : accent) : muted);
-      }
-    }
-    rect(px, 38, 1.5, 48, text);
-    pane(6, 96, 250, 70, "FDN REVERB TAIL");
-    const env = [];
-    for (let i = 0; i < 36; i++) {
-      const u = i / 35;
-      const dec = Math.exp(-3.1 * u) * (0.7 + 0.3 * Math.abs(Math.sin(i * 1.9 + t * 2.2)));
-      const h = Math.max(2, Math.round(dec * 30));
-      rect(16 + i * 6.4, 158 - h, 4, h, u < 0.25 ? ok : (u < 0.6 ? accent2 : muted));
-      env.push([18 + i * 6.4, 158 - Math.exp(-3.1 * u) * 30]);
-    }
-    path(env, accent, 1.4);
-    pane(264, 8, 130, 158, "LUFS METERS");
-    const cols = ["M", "S", "I"];
-    cols.forEach((lbl, k) => {
-      const x = 278 + k * 36;
-      const lv = Math.round(7 + 4 * Math.sin(t * (1.8 - k * 0.4) + k));
-      for (let s = 0; s < 13; s++) {
-        const ink = s < lv ? (s < 7 ? ok : (s < 10 ? accent2 : (s < 12 ? accent : fault))) : border;
-        rect(x, 140 - s * 7.5, 24, 5, ink);
-      }
-      label(lbl, x + 9, 154, muted, 9);
-    });
   } else if (id === "sigint_sdr") {
     pane(6, 8, 178, 158, "RF WATERFALL");
     for (let r = 0; r < 14; r++) for (let col = 0; col < 18; col++) {

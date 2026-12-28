@@ -1,0 +1,538 @@
+namespace bm_map_city
+
+pub const EARTH_RADIUS_M: f64 = 6378137.0
+pub const PI: f64 = 3.141592653589793
+pub const DEFAULT_LEVEL_HEIGHT_M: f64 = 3.2
+pub const MAX_MVT_ZOOM: u8 = 26u8
+
+@derive(Copy, Eq, Show)
+pub enum MvtBuildingError {
+    Decode
+    TileCoord
+    Options
+    Budget
+    Geometry
+}
+
+/// Extraction limits and height-resolution parameters for MVT building tiles.
+pub struct MvtBuildingOptions {
+    pub layer: str
+    pub default_height_m: f64
+    pub min_height_m: f64
+    pub max_height_m: f64
+    pub level_height_m: f64
+    pub max_buildings: u64
+    pub max_vertices_per_building: u64
+    pub max_total_vertices: u64
+}
+
+pub fn MvtBuildingOptions.defaults() -> MvtBuildingOptions {
+    MvtBuildingOptions {
+        layer: "building"
+        default_height_m: 10.0
+        min_height_m: 0.5
+        max_height_m: 1000.0
+        level_height_m: DEFAULT_LEVEL_HEIGHT_M
+        max_buildings: 8000u64
+        max_vertices_per_building: 2048u64
+        max_total_vertices: 200000u64
+    }
+}
+
+pub fn MvtBuildingOptions.valid(o: MvtBuildingOptions) -> bool {
+    o.layer.len > 0u64 &&
+        std.f64.is_finite(o.default_height_m) && o.default_height_m > 0.0 &&
+        std.f64.is_finite(o.min_height_m) && o.min_height_m > 0.0 &&
+        std.f64.is_finite(o.max_height_m) && o.max_height_m >= o.min_height_m &&
+        o.max_height_m <= 10000.0 &&
+        std.f64.is_finite(o.level_height_m) && o.level_height_m > 0.0 &&
+        o.max_buildings >= 1u64 && o.max_buildings <= 80000u64 &&
+        o.max_vertices_per_building >= 3u64 && o.max_vertices_per_building <= 8192u64 &&
+        o.max_total_vertices >= 3u64 && o.max_total_vertices <= 450000u64
+}
+
+@derive(Copy, Show)
+pub struct MvtPt {
+    pub x: f64
+    pub y: f64
+}
+
+/// Range into MvtBuildings.vertices for one closed ring without duplicate end vertex.
+@derive(Copy, Eq, Show)
+pub struct MvtRing {
+    pub start: u64
+    pub end: u64
+    pub is_hole: bool
+}
+
+/// One extruded building polygon extracted from an MVT layer in local metres.
+@derive(Copy, Show)
+pub struct MvtBuilding {
+    pub id: Option<u64>
+    pub height_m: f64
+    pub min_height_m: f64
+    pub ring_start: u64
+    pub ring_end: u64
+    pub vertex_start: u64
+    pub vertex_end: u64
+}
+
+pub struct MvtBuildings {
+    pub z: u8
+    pub x: u32
+    pub y: u32
+    pub tile_span_m: f64
+    pub rejected_polygons: u64
+    pub buildings: Vec<MvtBuilding>
+    pub rings: Vec<MvtRing>
+    pub vertices: Vec<MvtPt>
+}
+
+/// Web Mercator ground span (metres) across tile (z, x, y) at its center latitude.
+pub fn tile_span_metres(z: u8, x: u32, y: u32) -> f64 fails { MvtBuildingError } {
+    if z > MAX_MVT_ZOOM { fail .TileCoord }
+    let count = 1u64 << z.to_u64()
+    if x.to_u64() >= count || y.to_u64() >= count { fail .TileCoord }
+    let n = count.to_f64()
+    let merc_y = PI * (1.0 - 2.0 * (y.to_f64() + 0.5) / n)
+    let cos_lat = 2.0 / (std.f64.exp(merc_y) + std.f64.exp(-merc_y))
+    (2.0 * PI * EARTH_RADIUS_M / n) * cos_lat
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn parse_mvt_number(v: bm_map_vector.Value, bytes: [u8]) -> Option<f64> {
+    match v {
+        .FloatBits { bits } => {
+            let n = std.f32.from_bits(bits).to_f64()
+            if std.f64.is_finite(n) { .Some(n) } else { .None }
+        }
+        .DoubleBits { bits } => {
+            let n = std.f64.from_bits(bits)
+            if std.f64.is_finite(n) { .Some(n) } else { .None }
+        }
+        .UInt { number } => .Some(number.to_f64())
+        .SInt { number } => .Some(number.to_f64())
+        .IntBits { bits } => {
+            if bits >= 9223372036854775808u64 { .None } else { .Some(bits.to_f64()) }
+        }
+        .Text { span } => {
+            let .Ok(raw) = try span.text(bytes) else { return .None }
+            let trimmed = raw.trim()
+            if trimmed.len == 0u64 { return .None }
+            let last = trimmed.byte(trimmed.len - 1u64)
+            let cleaned = if last == 'm' || last == 'M' {
+                trimmed[0u64..(trimmed.len - 1u64)].trim()
+            } else {
+                trimmed
+            }
+            if cleaned.len == 0u64 { return .None }
+            let .Ok(n) = try std.num.parse_f64(cleaned) else { return .None }
+            if std.f64.is_finite(n) { .Some(n) } else { .None }
+        }
+        .Bool { .. } => .None
+    }
+}
+
+priv fn tag_number(bytes: [u8], layer: bm_map_vector.Layer, tags: [bm_map_vector.Tag],
+                   span: bm_map_vector.Span, key: str) -> Option<f64> {
+    for i in span.start..span.end {
+        let t = tags[i]
+        let .Ok(k) = try layer.keys[t.key.to_u64()].text(bytes) else { continue }
+        if k == key {
+            if parse_mvt_number(layer.values[t.value.to_u64()], bytes) is .Some(n) {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_heights(bytes: [u8], layer: bm_map_vector.Layer, tags: [bm_map_vector.Tag],
+                        span: bm_map_vector.Span, opts: MvtBuildingOptions) -> (f64, f64) {
+    let h = opts.default_height_m
+    if tag_number(bytes, layer, tags, span, "height") is .Some(v) && v > 0.0 {
+        h = v
+    } else if tag_number(bytes, layer, tags, span, "render_height") is .Some(v) && v > 0.0 {
+        h = v
+    } else if tag_number(bytes, layer, tags, span, "levels") is .Some(v) && v > 0.0 {
+        h = v * opts.level_height_m
+    } else if tag_number(bytes, layer, tags, span, "building:levels") is .Some(v) && v > 0.0 {
+        h = v * opts.level_height_m
+    }
+    let height_m = clamp_f64(h, opts.min_height_m, opts.max_height_m)
+    let min_raw = 0.0
+    if tag_number(bytes, layer, tags, span, "min_height") is .Some(v) && v > 0.0 {
+        min_raw = v
+    } else if tag_number(bytes, layer, tags, span, "render_min_height") is .Some(v) && v > 0.0 {
+        min_raw = v
+    }
+    let cap = if height_m > 0.1 { height_m - 0.1 } else { 0.0 }
+    let min_height_m = clamp_f64(min_raw, 0.0, cap)
+    (height_m, min_height_m)
+}
+
+@inline
+priv fn cross(a: MvtPt, b: MvtPt, c: MvtPt) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+@inline
+priv fn dist2(a: MvtPt, b: MvtPt) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    dx * dx + dy * dy
+}
+
+priv fn signed_area2(ring: [MvtPt]) -> f64 {
+    let n = ring.len
+    if n < 3u64 { return 0.0 }
+    let sum = 0.0
+    for i in 0u64..n {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % n]
+        sum += a.x * b.y - b.x * a.y
+    }
+    sum
+}
+
+priv fn reverse_ring(mut ring: Vec<MvtPt>) {
+    let i = 0u64
+    let j = ring.len()
+    if j <= 1u64 { return }
+    j -= 1u64
+    while i < j {
+        let tmp = ring[i]
+        ring[i] = ring[j]
+        ring[j] = tmp
+        i += 1u64
+        j -= 1u64
+    }
+}
+
+priv fn point_in_ccw_tri(p: MvtPt, a: MvtPt, b: MvtPt, c: MvtPt) -> bool {
+    if dist2(p, a) <= 1.0e-18 || dist2(p, b) <= 1.0e-18 || dist2(p, c) <= 1.0e-18 {
+        return false
+    }
+    cross(a, b, p) >= -1.0e-10 && cross(b, c, p) >= -1.0e-10 && cross(c, a, p) >= -1.0e-10
+}
+
+priv fn clean_ring(raw: [bm_map_vector.Vertex], extent: f64, span_m: f64) -> Option<Vec<MvtPt>> {
+    if raw.len < 3u64 { return .None }
+    let out: Vec<MvtPt> = Vec.with_capacity(raw.len)
+    for v in raw {
+        let x = (v.x.to_f64() / extent - 0.5) * span_m
+        let y = (0.5 - v.y.to_f64() / extent) * span_m
+        if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return .None }
+        let p = MvtPt { x, y }
+        if out.len() == 0u64 || dist2(out[out.len() - 1u64], p) > 1.0e-18 {
+            out.push(p)
+        }
+    }
+    while out.len() > 1u64 && dist2(out[out.len() - 1u64], out[0u64]) <= 1.0e-18 {
+        if (try out.pop()) is .Err(_) { break }
+    }
+    if out.len() < 3u64 { return .None }
+    .Some(move out)
+}
+
+@derive(Copy)
+priv struct LocalRing {
+    start: u64
+    end: u64
+    max_x: f64
+    right_idx: u64
+}
+
+priv fn bridge_hole(verts: [MvtPt], mut poly: Vec<u64>, hole: LocalRing) -> bool {
+    let m = verts[hole.right_idx]
+    let found = false
+    let best_ix = 1.0e30
+    let best_edge = 0u64
+    let n = poly.len()
+    for i in 0u64..n {
+        let a = verts[poly[i]]
+        let b = verts[poly[(i + 1u64) % n]]
+        if (a.y <= m.y && b.y > m.y) || (b.y <= m.y && a.y > m.y) {
+            let ix = a.x + (m.y - a.y) * (b.x - a.x) / (b.y - a.y)
+            if ix >= m.x - 1.0e-9 && (!found || ix < best_ix) {
+                found = true
+                best_ix = ix
+                best_edge = i
+            }
+        }
+    }
+    if !found { return false }
+    let ei = poly[best_edge]
+    let ej = poly[(best_edge + 1u64) % n]
+    let p_pos = if verts[ei].x >= verts[ej].x { best_edge } else { (best_edge + 1u64) % n }
+    let p = verts[poly[p_pos]]
+    let ip = MvtPt { x: best_ix, y: m.y }
+    if dist2(p, ip) > 1.0e-18 {
+        let tri_ccw = cross(m, ip, p) > 0.0
+        let best_cos = -2.0
+        let best_d2 = 1.0e30
+        for i in 0u64..n {
+            if i == p_pos { continue }
+            let prev = verts[poly[(i + n - 1u64) % n]]
+            let r = verts[poly[i]]
+            let next = verts[poly[(i + 1u64) % n]]
+            if cross(prev, r, next) >= 0.0 { continue }
+            let inside = if tri_ccw {
+                point_in_ccw_tri(r, m, ip, p)
+            } else {
+                point_in_ccw_tri(r, m, p, ip)
+            }
+            if !inside { continue }
+            let d2 = dist2(m, r)
+            if d2 <= 1.0e-18 { continue }
+            let cos_a = (r.x - m.x) / std.f64.sqrt(d2)
+            if cos_a > best_cos + 1.0e-12 || (std.f64.abs(cos_a - best_cos) <= 1.0e-12 && d2 < best_d2) {
+                best_cos = cos_a
+                best_d2 = d2
+                p_pos = i
+            }
+        }
+    }
+    let hlen = hole.end - hole.start
+    let offset = hole.right_idx - hole.start
+    let merged: Vec<u64> = Vec.with_capacity(n + hlen + 2u64)
+    for i in 0u64..(p_pos + 1u64) { merged.push(poly[i]) }
+    for k in 0u64..hlen { merged.push(hole.start + (offset + k) % hlen) }
+    merged.push(hole.right_idx)
+    merged.push(poly[p_pos])
+    for i in (p_pos + 1u64)..n { merged.push(poly[i]) }
+    poly = move merged
+    true
+}
+
+priv fn ear_clip(verts: [MvtPt], mut poly: Vec<u64>, base: u64, mut indices: Vec<u64>) -> bool {
+    let start_idx = indices.len()
+    while poly.len() > 3u64 {
+        let n = poly.len()
+        let clipped = for i in 0u64..n {
+            let prev = poly[(i + n - 1u64) % n]
+            let curr = poly[i]
+            let next = poly[(i + 1u64) % n]
+            let a = verts[prev]
+            let b = verts[curr]
+            let c = verts[next]
+            if cross(a, b, c) <= 1.0e-12 { continue }
+            let blocked = for j in 0u64..n {
+                if j == i || j == (i + n - 1u64) % n || j == (i + 1u64) % n { continue }
+                if point_in_ccw_tri(verts[poly[j]], a, b, c) {
+                    break true
+                }
+            } else { false }
+            if blocked { continue }
+            indices.push(base + prev)
+            indices.push(base + curr)
+            indices.push(base + next)
+            if (try poly.remove(i)) is .Err(_) { break false }
+            break true
+        } else { false }
+        if !clipped {
+            clipped = for i in 0u64..n {
+                let prev = poly[(i + n - 1u64) % n]
+                let curr = poly[i]
+                let next = poly[(i + 1u64) % n]
+                if std.f64.abs(cross(verts[prev], verts[curr], verts[next])) <= 1.0e-12 {
+                    if (try poly.remove(i)) is .Err(_) { break false }
+                    break true
+                }
+            } else { false }
+        }
+        if !clipped {
+            while indices.len() > start_idx {
+                if (try indices.pop()) is .Err(_) { break }
+            }
+            return false
+        }
+    }
+    if poly.len() == 3u64 && cross(verts[poly[0u64]], verts[poly[1u64]], verts[poly[2u64]]) > 1.0e-12 {
+        indices.push(base + poly[0u64])
+        indices.push(base + poly[1u64])
+        indices.push(base + poly[2u64])
+    }
+    indices.len() > start_idx
+}
+
+priv fn triangulate_building(verts: [MvtPt], rings: [MvtRing], v_start: u64, base: u64,
+                             mut indices: Vec<u64>) -> bool {
+    if rings.len == 0u64 || rings[0u64].is_hole { return false }
+    let outer = rings[0u64]
+    let poly: Vec<u64> = Vec.with_capacity(outer.end - outer.start)
+    for i in outer.start..outer.end { poly.push(i - v_start) }
+    let holes: Vec<LocalRing> = Vec.new()
+    for r in 1u64..rings.len {
+        let hr = rings[r]
+        let max_x = -1.0e30
+        let right_idx = hr.start - v_start
+        for i in hr.start..hr.end {
+            let x = verts[i - v_start].x
+            if x > max_x || (x == max_x && verts[i - v_start].y < verts[right_idx].y) {
+                max_x = x
+                right_idx = i - v_start
+            }
+        }
+        holes.push(LocalRing { start: hr.start - v_start, end: hr.end - v_start, max_x, right_idx })
+    }
+    for i in 0u64..holes.len() {
+        let best = i
+        for j in (i + 1u64)..holes.len() {
+            if holes[j].max_x > holes[best].max_x { best = j }
+        }
+        if best != i {
+            let tmp = holes[i]
+            holes[i] = holes[best]
+            holes[best] = tmp
+        }
+    }
+    for h in holes {
+        if !bridge_hole(verts, mut poly, h) { return false }
+    }
+    ear_clip(verts, mut poly, base, mut indices)
+}
+
+priv fn commit_building(mut out: MvtBuildings, id: Option<u64>, height_m: f64, min_height_m: f64,
+                        mut group: Vec<Vec<MvtPt>>, opts: MvtBuildingOptions) fails { MvtBuildingError } {
+    if group.len() == 0u64 { return }
+    let vcount = 0u64
+    for r in group { vcount += r.len() }
+    if vcount > opts.max_vertices_per_building { fail .Budget }
+    if out.buildings.len() >= opts.max_buildings { fail .Budget }
+    if vcount > opts.max_total_vertices - out.vertices.len() { fail .Budget }
+    let ring_start = out.rings.len()
+    let vertex_start = out.vertices.len()
+    let local_verts: Vec<MvtPt> = Vec.with_capacity(vcount)
+    let local_rings: Vec<MvtRing> = Vec.with_capacity(group.len())
+    for i in 0u64..group.len() {
+        let r_start = vertex_start + local_verts.len()
+        for p in group[i] { local_verts.push(p) }
+        local_rings.push(MvtRing {
+            start: r_start
+            end: vertex_start + local_verts.len()
+            is_hole: i > 0u64
+        })
+    }
+    let probe: Vec<u64> = Vec.new()
+    if !triangulate_building(local_verts.view_of(), local_rings.view_of(), vertex_start, 0u64, mut probe) {
+        out.rejected_polygons += 1u64
+        group.clear()
+        return
+    }
+    for p in local_verts { out.vertices.push(p) }
+    for r in local_rings { out.rings.push(r) }
+    out.buildings.push(MvtBuilding {
+        id, height_m, min_height_m
+        ring_start, ring_end: out.rings.len()
+        vertex_start, vertex_end: out.vertices.len()
+    })
+    group.clear()
+}
+
+/// Extract building polygons from an uncompressed MVT tile into local metres
+/// centered at tile (z, x, y). Exterior rings are normalized CCW (y-up) and
+/// interior hole rings CW. Degenerate or un-triangulatable polygons are skipped.
+pub fn extract_mvt_buildings(bytes: [u8], z: u8, x: u32, y: u32,
+                             opts: MvtBuildingOptions = MvtBuildingOptions.defaults()) -> MvtBuildings fails { MvtBuildingError } {
+    if !opts.valid() { fail .Options }
+    let span_m = tile_span_metres(z, x, y)?
+    let .Ok(tile) = try bm_map_vector.decode(bytes) else { fail .Decode }
+    let out = MvtBuildings {
+        z, x, y, tile_span_m: span_m
+        rejected_polygons: 0u64
+        buildings: Vec.new()
+        rings: Vec.new()
+        vertices: Vec.new()
+    }
+    let tags = tile.tags.view_of()
+    let verts = tile.vertices.view_of()
+    for layer in tile.layers {
+        let .Ok(name) = try layer.name.text(bytes) else { continue }
+        if name != opts.layer { continue }
+        let extent = layer.extent.to_f64()
+        for feat in layer.features {
+            if feat.kind != .Polygon { continue }
+            let (height_m, min_height_m) = resolve_heights(bytes, layer, tags, feat.tags, opts)
+            let group: Vec<Vec<MvtPt>> = Vec.new()
+            let outer_is_pos = false
+            let has_outer_sign = false
+            let r_start = feat.vertices.start
+            while r_start < feat.vertices.end {
+                let r_end = r_start + 1u64
+                while r_end < feat.vertices.end && !verts[r_end].start { r_end += 1u64 }
+                let .Some(ring) = clean_ring(verts[r_start..r_end], extent, span_m) else {
+                    out.rejected_polygons += 1u64
+                    r_start = r_end
+                    continue
+                }
+                let area2 = signed_area2(ring.view_of())
+                if !std.f64.is_finite(area2) || std.f64.abs(area2) <= 1.0e-6 {
+                    out.rejected_polygons += 1u64
+                    r_start = r_end
+                    continue
+                }
+                let is_pos = area2 > 0.0
+                if !has_outer_sign {
+                    outer_is_pos = is_pos
+                    has_outer_sign = true
+                }
+                if is_pos == outer_is_pos {
+                    if group.len() > 0u64 {
+                        commit_building(mut out, feat.id, height_m, min_height_m, mut group, opts)?
+                    }
+                    if area2 < 0.0 { reverse_ring(mut ring) }
+                    group.push(move ring)
+                } else if group.len() > 0u64 {
+                    if area2 > 0.0 { reverse_ring(mut ring) }
+                    group.push(move ring)
+                } else {
+                    out.rejected_polygons += 1u64
+                }
+                r_start = r_end
+            }
+            if group.len() > 0u64 {
+                commit_building(mut out, feat.id, height_m, min_height_m, mut group, opts)?
+            }
+        }
+    }
+    move out
+}
+
+/// Convert extracted MVT buildings into a local-metre City mesh. Roof elevation
+/// is stored in Solid.height; podium offsets remain on MvtBuilding.min_height_m.
+pub fn MvtBuildings.to_city(b: MvtBuildings) -> City fails { GeometryError } {
+    let c = empty(true)
+    for item in b.buildings {
+        let first = c.corners.len()
+        let start_index = c.indices.len()
+        for r_idx in item.ring_start..item.ring_end {
+            let ring = b.rings[r_idx]
+            let start = c.corners.len()
+            let len = ring.end - ring.start
+            for k in 0u64..len {
+                let p = b.vertices[ring.start + k]
+                let next = if k + 1u64 == len { start } else { start + k + 1u64 }
+                c.corners.push(Corner { x: p.x, y: p.y, next })
+            }
+        }
+        let local_verts = b.vertices.view_of()[item.vertex_start..item.vertex_end]
+        let local_rings = b.rings.view_of()[item.ring_start..item.ring_end]
+        if !triangulate_building(local_verts, local_rings, item.vertex_start, first, mut c.indices) {
+            fail GeometryError.Contour
+        }
+        c.close(first, start_index, item.height_m)
+    }
+    move c
+}
+
+/// Decode an MVT building tile directly into a local-metre City mesh.
+pub fn City.from_mvt(bytes: [u8], z: u8, x: u32, y: u32,
+                     opts: MvtBuildingOptions = MvtBuildingOptions.defaults()) -> City fails { MvtBuildingError } {
+    let parsed = extract_mvt_buildings(bytes, z, x, y, opts)?
+    let .Ok(city) = try parsed.to_city() else { fail .Geometry }
+    move city
+}
