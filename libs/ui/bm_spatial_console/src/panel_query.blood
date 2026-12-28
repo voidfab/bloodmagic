@@ -1,0 +1,557 @@
+// SPDX-License-Identifier: MIT
+namespace bm_spatial_console
+
+pub const MAX_PANEL_QUERY_LEN: u64 = 128u64
+
+priv const PQ_TIER_EXACT: i32 = 50000i32
+priv const PQ_TIER_PREFIX: i32 = 40000i32
+priv const PQ_TIER_WORD_BOUNDARY: i32 = 30000i32
+priv const PQ_TIER_SUBSTRING: i32 = 20000i32
+priv const PQ_TIER_SUBSEQUENCE: i32 = 10000i32
+
+priv const PQ_FIELD_TITLE: i32 = 4000i32
+priv const PQ_FIELD_KIND: i32 = 3000i32
+priv const PQ_FIELD_TAG: i32 = 2000i32
+priv const PQ_FIELD_ID: i32 = 1000i32
+priv const PQ_FIELD_ALERT: i32 = 500i32
+
+priv const PQ_MAX_QUALITY: u64 = 400u64
+
+@derive(Copy, Eq, Show)
+pub enum PanelMatchField {
+    None,
+    Title,
+    Kind,
+    Tag,
+    Id,
+    Alert,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PanelMatchKind {
+    Empty,
+    Exact,
+    Prefix,
+    WordBoundary,
+    Substring,
+    Subsequence,
+}
+
+/// Searchable metadata record for a workspace panel.
+pub struct PanelQueryEntry {
+    pub id: u32,
+    pub title: str,
+    pub kind: PanelKindId,
+    pub tags: Vec<str>,
+    pub alert_severity: u8,
+    pub active: bool,
+    pub coord: Option<GridCoord>,
+}
+
+priv fn pq_clone_strs(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+priv fn pq_clone_u64s(xs: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+pub fn PanelQueryEntry.from_workspace_panel(
+    panel: WorkspacePanel,
+    tags: Vec<str>,
+    alert_severity: u8,
+) -> PanelQueryEntry {
+    PanelQueryEntry {
+        id: panel.id,
+        title: panel.title.clone(),
+        kind: panel.kind,
+        tags: pq_clone_strs(tags),
+        alert_severity: alert_severity,
+        active: panel.active,
+        coord: .Some(panel.coord),
+    }
+}
+
+pub fn PanelQueryEntry.has_alert(entry: PanelQueryEntry) -> bool {
+    entry.alert_severity > 0u8
+}
+
+/// Ranked panel match returned by fuzzy jump search.
+pub struct PanelJumpResult {
+    pub id: u32,
+    pub score: i32,
+    pub match_kind: PanelMatchKind,
+    pub matched_field: PanelMatchField,
+    pub match_positions: Vec<u64>,
+    pub alert_severity: u8,
+    pub active: bool,
+    pub coord: Option<GridCoord>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClusterDirection {
+    Both,
+    Upstream,
+    Downstream,
+    SeedOnly,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClusterMember {
+    pub panel_id: u32,
+    pub depth: u32,
+}
+
+/// Deterministic wire-neighborhood cluster sorted by ascending `panel_id`.
+pub struct PanelCluster {
+    pub seed_panel_id: u32,
+    pub direction: ClusterDirection,
+    pub members: Vec<ClusterMember>,
+}
+
+priv struct PqFieldMatch {
+    kind: PanelMatchKind,
+    quality: i32,
+    positions: Vec<u64>,
+}
+
+priv fn pq_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn pq_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn pq_is_word_sep(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 95u8 || b == 45u8 || b == 47u8 || b == 46u8 || b == 58u8
+}
+
+priv fn pq_trim_bounds(s: str) -> (u64, u64) {
+    let start = 0u64
+    let end = s.len()
+    while start < end && pq_is_ws(s.byte(start)) {
+        start += 1u64
+    }
+    while end > start && pq_is_ws(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    (start, end)
+}
+
+priv fn pq_cap_quality_penalty(penalty: u64) -> i32 {
+    let capped = if penalty > PQ_MAX_QUALITY { PQ_MAX_QUALITY } else { penalty }
+    (PQ_MAX_QUALITY - capped).to_i32()
+}
+
+priv fn pq_range_positions(start: u64, len: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(len)
+    for i in 0u64..len {
+        out.push(start + i)
+    }
+    out
+}
+
+priv fn pq_substr_matches_ci(
+    query: str,
+    q_start: u64,
+    q_len: u64,
+    target: str,
+    t_pos: u64,
+) -> bool {
+    for i in 0u64..q_len {
+        if pq_ascii_lower(query.byte(q_start + i)) != pq_ascii_lower(target.byte(t_pos + i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pq_match_str(query: str, q_start: u64, q_end: u64, target: str) -> Option<PqFieldMatch> {
+    let q_len = q_end - q_start
+    let t_len = target.len()
+    if q_len == 0u64 || q_len > t_len {
+        return .None
+    }
+    if q_len == t_len && pq_substr_matches_ci(query, q_start, q_len, target, 0u64) {
+        return .Some(PqFieldMatch {
+            kind: .Exact,
+            quality: PQ_MAX_QUALITY.to_i32(),
+            positions: pq_range_positions(0u64, q_len),
+        })
+    }
+    if pq_substr_matches_ci(query, q_start, q_len, target, 0u64) {
+        return .Some(PqFieldMatch {
+            kind: .Prefix,
+            quality: pq_cap_quality_penalty(t_len - q_len),
+            positions: pq_range_positions(0u64, q_len),
+        })
+    }
+    let first_sub: Option<u64> = .None
+    let max_pos = t_len - q_len
+    for pos in 1u64..(max_pos + 1u64) {
+        if pq_substr_matches_ci(query, q_start, q_len, target, pos) {
+            if pq_is_word_sep(target.byte(pos - 1u64)) {
+                let pen = if pos > PQ_MAX_QUALITY {
+                    PQ_MAX_QUALITY
+                } else {
+                    pos * 2u64 + (t_len - q_len)
+                }
+                return .Some(PqFieldMatch {
+                    kind: .WordBoundary,
+                    quality: pq_cap_quality_penalty(pen),
+                    positions: pq_range_positions(pos, q_len),
+                })
+            }
+            if match first_sub { .None => true, .Some(_) => false } {
+                first_sub = .Some(pos)
+            }
+        }
+    }
+    match first_sub {
+        .Some(pos) => {
+            let pen = if pos > PQ_MAX_QUALITY {
+                PQ_MAX_QUALITY
+            } else {
+                pos * 2u64 + (t_len - q_len)
+            }
+            return .Some(PqFieldMatch {
+                kind: .Substring,
+                quality: pq_cap_quality_penalty(pen),
+                positions: pq_range_positions(pos, q_len),
+            })
+        }
+        .None => {}
+    }
+    let positions: Vec<u64> = Vec.with_capacity<u64>(q_len)
+    let qi = 0u64
+    let ti = 0u64
+    while ti < t_len && qi < q_len {
+        if pq_ascii_lower(target.byte(ti)) == pq_ascii_lower(query.byte(q_start + qi)) {
+            positions.push(ti)
+            qi += 1u64
+        }
+        ti += 1u64
+    }
+    if qi == q_len {
+        let first = positions[0u64]
+        let last = positions[q_len - 1u64]
+        let waste = (last - first + 1u64) - q_len
+        let pen = if waste > PQ_MAX_QUALITY || first > PQ_MAX_QUALITY || t_len > PQ_MAX_QUALITY {
+            PQ_MAX_QUALITY
+        } else {
+            waste * 4u64 + first * 2u64 + t_len
+        }
+        return .Some(PqFieldMatch {
+            kind: .Subsequence,
+            quality: pq_cap_quality_penalty(pen),
+            positions: positions,
+        })
+    }
+    .None
+}
+
+priv fn pq_tier_score(kind: PanelMatchKind) -> i32 {
+    match kind {
+        .Empty => 0i32,
+        .Exact => PQ_TIER_EXACT,
+        .Prefix => PQ_TIER_PREFIX,
+        .WordBoundary => PQ_TIER_WORD_BOUNDARY,
+        .Substring => PQ_TIER_SUBSTRING,
+        .Subsequence => PQ_TIER_SUBSEQUENCE,
+    }
+}
+
+priv fn pq_u32_to_str(id: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    push_u64_dec(mut out, id.to_u64())
+    out.into_str_lossy()
+}
+
+priv struct PqBestMatch {
+    found: bool,
+    score: i32,
+    kind: PanelMatchKind,
+    field: PanelMatchField,
+    positions: Vec<u64>,
+}
+
+priv fn pq_update_best(
+    mut best: PqBestMatch,
+    cand: Option<PqFieldMatch>,
+    field: PanelMatchField,
+    field_bonus: i32,
+) {
+    match cand {
+        .None => {}
+        .Some(m) => {
+            let score = pq_tier_score(m.kind) + field_bonus + m.quality
+            if !best.found || score > best.score {
+                best.found = true
+                best.score = score
+                best.kind = m.kind
+                best.field = field
+                best.positions = pq_clone_u64s(m.positions)
+            }
+        }
+    }
+}
+
+priv fn pq_score_entry(
+    entry: PanelQueryEntry,
+    query: str,
+    q_start: u64,
+    q_end: u64,
+) -> Option<PanelJumpResult> {
+    let q_len = q_end - q_start
+    if q_len == 0u64 {
+        return .Some(PanelJumpResult {
+            id: entry.id,
+            score: 0i32,
+            match_kind: .Empty,
+            matched_field: .None,
+            match_positions: [],
+            alert_severity: entry.alert_severity,
+            active: entry.active,
+            coord: entry.coord,
+        })
+    }
+    let best = PqBestMatch {
+        found: false,
+        score: 0i32,
+        kind: .Empty,
+        field: .None,
+        positions: [],
+    }
+    pq_update_best(mut best, pq_match_str(query, q_start, q_end, entry.title), .Title, PQ_FIELD_TITLE)
+    pq_update_best(mut best, pq_match_str(query, q_start, q_end, entry.kind.as_str()), .Kind, PQ_FIELD_KIND)
+    for i in 0u64..entry.tags.len() {
+        pq_update_best(mut best, pq_match_str(query, q_start, q_end, entry.tags[i]), .Tag, PQ_FIELD_TAG)
+    }
+    pq_update_best(mut best, pq_match_str(query, q_start, q_end, pq_u32_to_str(entry.id)), .Id, PQ_FIELD_ID)
+    if entry.alert_severity > 0u8 && q_len >= 2u64 {
+        let alert_match: Option<PqFieldMatch> = match pq_match_str(query, q_start, q_end, "alert") {
+            .Some(m) => {
+                if m.kind == .Exact || m.kind == .Prefix { .Some(m) } else { .None }
+            }
+            .None => .None,
+        }
+        pq_update_best(mut best, alert_match, .Alert, PQ_FIELD_ALERT)
+    }
+    if !best.found {
+        return .None
+    }
+    .Some(PanelJumpResult {
+        id: entry.id,
+        score: best.score,
+        match_kind: best.kind,
+        matched_field: best.field,
+        match_positions: best.positions,
+        alert_severity: entry.alert_severity,
+        active: entry.active,
+        coord: entry.coord,
+    })
+}
+
+priv fn pq_result_before(a: PanelJumpResult, b: PanelJumpResult) -> bool {
+    if a.score != b.score {
+        a.score > b.score
+    } else if a.alert_severity != b.alert_severity {
+        a.alert_severity > b.alert_severity
+    } else if a.active != b.active {
+        a.active
+    } else {
+        a.id < b.id
+    }
+}
+
+priv fn pq_clone_result(r: PanelJumpResult) -> PanelJumpResult {
+    PanelJumpResult {
+        id: r.id,
+        score: r.score,
+        match_kind: r.match_kind,
+        matched_field: r.matched_field,
+        match_positions: pq_clone_u64s(r.match_positions),
+        alert_severity: r.alert_severity,
+        active: r.active,
+        coord: r.coord,
+    }
+}
+
+/// Searches panels with deterministic ASCII case-insensitive fuzzy scoring and tie-breaks
+/// (`score desc`, `alert_severity desc`, `active desc`, `id asc`).
+pub fn search_panels(
+    entries: [PanelQueryEntry],
+    query: str,
+    limit: Option<u64>,
+) -> Vec<PanelJumpResult> {
+    let max_out = match limit {
+        .Some(0u64) => { return [] }
+        .Some(k) => k,
+        .None => entries.len(),
+    }
+    let (q_start, q_end) = pq_trim_bounds(query)
+    if q_end - q_start > MAX_PANEL_QUERY_LEN {
+        return []
+    }
+    let results: Vec<PanelJumpResult> = []
+    for i in 0u64..entries.len() {
+        match pq_score_entry(entries[i], query, q_start, q_end) {
+            .Some(r) => { results.push(move r) }
+            .None => {}
+        }
+    }
+    let n = results.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && pq_result_before(results[j], results[j - 1u64]) {
+            let prev = pq_clone_result(results[j - 1u64])
+            let cur = pq_clone_result(results[j])
+            results[j - 1u64] = move cur
+            results[j] = move prev
+            j -= 1u64
+        }
+    }
+    if n <= max_out {
+        return results
+    }
+    let truncated: Vec<PanelJumpResult> = Vec.with_capacity<PanelJumpResult>(max_out)
+    for i in 0u64..max_out {
+        truncated.push(pq_clone_result(results[i]))
+    }
+    truncated
+}
+
+/// Convenience wrapper searching panels currently present in a `WorkspaceGrid`.
+pub fn search_workspace_grid(
+    grid: WorkspaceGrid,
+    query: str,
+    limit: Option<u64>,
+) -> Vec<PanelJumpResult> {
+    let entries: Vec<PanelQueryEntry> = Vec.with_capacity<PanelQueryEntry>(grid.panels.len())
+    for i in 0u64..grid.panels.len() {
+        entries.push(PanelQueryEntry.from_workspace_panel(grid.panels[i], [], 0u8))
+    }
+    search_panels(entries, query, limit)
+}
+
+priv fn pq_find_member_idx(members: [ClusterMember], panel_id: u32) -> Option<u64> {
+    for i in 0u64..members.len() {
+        if members[i].panel_id == panel_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pq_sort_members_by_id(mut members: Vec<ClusterMember>) {
+    let n = members.len()
+    for i in 1u64..n {
+        let cur = members[i]
+        let j = i
+        while j > 0u64 && cur.panel_id < members[j - 1u64].panel_id {
+            members[j] = members[j - 1u64]
+            j -= 1u64
+        }
+        members[j] = cur
+    }
+}
+
+priv fn pq_enqueue_if_unseen(
+    mut members: Vec<ClusterMember>,
+    mut queue: Vec<u32>,
+    neighbor_id: u32,
+    next_depth: u32,
+) {
+    if match pq_find_member_idx(members, neighbor_id) { .None => true, .Some(_) => false } {
+        members.push(ClusterMember { panel_id: neighbor_id, depth: next_depth })
+        queue.push(neighbor_id)
+    }
+}
+
+/// Computes the reachable wire-neighborhood cluster and shortest hop depth from `panel_id`.
+/// Members are returned in deterministic ascending `panel_id` order.
+pub fn connected_cluster_directed(
+    panel_id: u32,
+    edges: [DataEdge],
+    direction: ClusterDirection,
+) -> PanelCluster {
+    let include_upstream = direction == .Both || direction == .Upstream
+    let include_downstream = direction == .Both || direction == .Downstream
+    let members: Vec<ClusterMember> = [ClusterMember { panel_id: panel_id, depth: 0u32 }]
+    let queue: Vec<u32> = [panel_id]
+    let head = 0u64
+    while head < queue.len() {
+        let cur = queue[head]
+        let cur_depth = members[head].depth
+        head += 1u64
+        let next_depth = cur_depth + 1u32
+        for i in 0u64..edges.len() {
+            let e = edges[i]
+            if include_downstream && e.from_panel == cur {
+                pq_enqueue_if_unseen(mut members, mut queue, e.to_panel, next_depth)
+            }
+            if include_upstream && e.to_panel == cur {
+                pq_enqueue_if_unseen(mut members, mut queue, e.from_panel, next_depth)
+            }
+        }
+    }
+    pq_sort_members_by_id(mut members)
+    PanelCluster {
+        seed_panel_id: panel_id,
+        direction: direction,
+        members: members,
+    }
+}
+
+/// Computes the undirected wire-neighborhood cluster (upstream + downstream) from `panel_id`.
+pub fn connected_cluster(panel_id: u32, edges: [DataEdge]) -> PanelCluster {
+    connected_cluster_directed(panel_id, edges, .Both)
+}
+
+pub fn connected_cluster_for_graph(graph: PanelDataGraph, panel_id: u32) -> PanelCluster {
+    connected_cluster(panel_id, graph.edges)
+}
+
+pub fn connected_cluster_for_graph_directed(
+    graph: PanelDataGraph,
+    panel_id: u32,
+    direction: ClusterDirection,
+) -> PanelCluster {
+    connected_cluster_directed(panel_id, graph.edges, direction)
+}
+
+pub fn PanelCluster.contains(cluster: PanelCluster, panel_id: u32) -> bool {
+    match pq_find_member_idx(cluster.members, panel_id) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn PanelCluster.depth_of(cluster: PanelCluster, panel_id: u32) -> Option<u32> {
+    match pq_find_member_idx(cluster.members, panel_id) {
+        .Some(idx) => .Some(cluster.members[idx].depth),
+        .None => .None,
+    }
+}
+
+pub fn PanelCluster.panel_ids(cluster: PanelCluster) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(cluster.members.len())
+    for i in 0u64..cluster.members.len() {
+        out.push(cluster.members[i].panel_id)
+    }
+    out
+}
+
+/// Returns true when `panel_id` lies outside `cluster` and should be dimmed in Omni view.
+pub fn is_panel_dimmed(cluster: PanelCluster, panel_id: u32) -> bool {
+    !cluster.contains(panel_id)
+}

@@ -1,0 +1,112 @@
+namespace bm_tile_host
+
+/// The optional whole-file allowance is only for a small first response
+/// when a server ignores Range. Later reads must return exact intervals.
+pub struct Interval {
+    pub address:str
+    pub start:u64
+    pub length:u64
+    pub whole:u64=0
+}
+
+fn Interval.valid(job:Interval)->bool {
+    bm_tile_source.endpoint(job.address) && job.length>0 && job.length<=bm_tile_source.TILE_BYTES &&
+        job.start<=bm_tile_source.MAX_SIZE-job.length &&
+        (job.whole==0 || (job.start==0 && job.whole<=bm_tile_source.WHOLE_BYTES))
+}
+
+pub struct Response {
+    pub headers:bm_tile_source.Headers
+    priv bytes:Vec<u8>
+    priv count:u64
+}
+
+pub fn Response.body(r:Response)->[u8] from {r} {r.bytes[0u64..r.count]}
+
+// Ask the system HTTP client to return just the selected bytes followed
+// by response metadata. The byte count lets us verify the split even if
+// the image itself contains line breaks. No credentials or redirects.
+fn command(job:Interval) -> std.sys.Command {
+    let protocol=if job.address.starts_with("https://") {"=https"} else {"=http"}
+    let args:Vec<str>=["--disable","--globoff","--proto",protocol,"--silent","--connect-timeout","8","--max-time","25",
+              "--write-out",bm_survey_pair.CURL_TRAILER,"--config","-"]
+    let n=job.length
+    let start=job.start
+    args.push("--range")
+    args.push("${start}-${start+n-1}")
+    args.push("--max-filesize")
+    args.push("${std.num.max(n,job.whole)}")
+    std.sys.Command {program:"/usr/bin/curl",args:move args,cwd:"",stdout:.Capture,stderr:.Null,timeout_ns:30000000000u64}
+}
+
+/// Read with bounded buffering. Give the host a chance to service input
+/// between reads. A false return cancels the request and discards the body.
+/// The receiving Origin checks the response headers against its own state.
+pub fn Interval.fetch(job:Interval,keep:()->bool)->Option<Response>
+    needs {std.sys.Process,std.sys.Clock} {
+    if !job.valid() || !keep() {return .None}
+    let cmd=command(job)
+    let child=try {std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())?} catch {
+        std.sys.IoError {..}=>{return .None}
+    }
+    // Keep even a signed query out of process arguments. The endpoint check
+    // already excludes controls and backslashes. Quote the URL as data.
+    let quoted=std.json.encode(job.address)
+    if (try child.write_all(std.bytes.of_str("url = ${quoted}\n"))) is .Err(_) {child.abort();return .None}
+    child.close_stdin()
+    let timer=std.time.Timer.start()
+    let buf=std.bytes.Bytes.with_capacity(32768)
+    let body=std.bytes.Bytes.with_capacity(65536)
+    let done=false
+    while timer.elapsed_ns()<30000000000u64 && keep() {
+        buf.clear()
+        match try child.read_stdout_within(mut buf,12000000u64) {
+            .Ok(n)=>{
+                if n==0 {done=true;break}
+                if body.len()+n>std.num.max(job.length,job.whole)+16384 {break}
+                body.push_bytes(buf.view_of())
+            }
+            .Err(issue)=>{if issue.kind!=.TimedOut {break}}
+        }
+    }
+    if !done {child.abort();return .None}
+    if (try child.close()) is .Ok(exit) && exit.status is .Code {code} && code==0 {
+        let bytes=body.into_vec()
+        let .Some((h,n))=bm_survey_pair.RangeHeaders.from_curl(bytes) else {return .None}
+        let headers=bm_tile_source.Headers {status:h.status,range:h.range.clone(),length:h.length.clone(),
+            etag:h.etag.clone(),modified:h.modified.clone(),encoding:h.encoding.clone()}
+        if n<=std.num.max(job.length,job.whole) {
+            return .Some(Response {headers:move headers,bytes:move bytes,count:n})
+        }
+    }
+    .None
+}
+
+test "only an initial read may fall back to the complete bounded response" {
+    let url="http://127.0.0.1:5100/test"
+    assert Interval {address:url.clone(),start:0,length:1,whole:32}.valid()
+    assert !Interval {address:url.clone(),start:5,length:1,whole:32}.valid()
+    assert !Interval {address:url.clone(),start:0,length:0}.valid()
+    assert !Interval {address:url.clone(),start:bm_tile_source.MAX_SIZE,length:2}.valid()
+    assert !Interval {address:url.clone(),start:0,length:1,whole:bm_tile_source.WHOLE_BYTES+1}.valid()
+    assert !Interval {address:"http://example.invalid",start:0,length:1}.valid()
+    let sample=Interval {address:url.clone(),start:2,length:3}
+    provide {std.sys.Host} {
+        assert sample.fetch { =>false }.is_none()
+        assert avif([0u8,0,0,1]).is_none()
+    }
+}
+
+test "remote range jobs bound the response and never put a signed address on the command line" {
+    let url="https://example.org/map?secret=local"
+    let q=Interval {address:url.clone(),start:510,length:40,whole:0}
+    let cmd=command(q)
+    let found=false
+    for arg in cmd.args {
+        if arg=="510-549" {found=true}
+        assert !arg.contains("secret")
+    }
+    assert found
+    let .Some((h,n))=bm_survey_pair.RangeHeaders.from_curl(std.bytes.of_str("abc\n206\nbytes 510-512/988\n3\nabc\n\n\n\n3")) else {assert false;return}
+    assert h.status==206 && h.range=="bytes 510-512/988" && n==3
+}
