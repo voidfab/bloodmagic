@@ -1,6 +1,6 @@
 # Package catalog
 
-464 libraries and 17 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+466 libraries and 17 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -291,7 +291,7 @@
 
 ## Interface
 
-92 packages in `libs/ui`: components, editors, charts and complete workspaces.
+93 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -300,6 +300,7 @@
 | [`bm_studio`](libs/ui/bm_studio/) | Experimental | Shared panels, headers, tabs and readouts |
 | [`bm_chrome`](libs/ui/bm_chrome/) | Experimental | Window chrome, tab strips and status bars |
 | [`bm_surface`](libs/ui/bm_surface/) | Core | Industrial controls, hit testing and the browser interface for portable surfaces |
+| [`bm_surface_window`](libs/ui/bm_surface_window/) | Experimental | Native input and frame presentation for Blood surfaces |
 | [`bm_forms`](libs/ui/bm_forms/) | Experimental | Text inputs, scrubbers, comboboxes and color picker |
 | [`bm_overlay`](libs/ui/bm_overlay/) | Experimental | Menus, popovers, dialogs, drawers and tooltips |
 | [`bm_toast_sheet`](libs/ui/bm_toast_sheet/) | Experimental | Stacked toasts and snapping sheets |
@@ -573,7 +574,7 @@
 
 ## Maps
 
-30 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
+31 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -581,6 +582,7 @@
 | [`bm_exoplanets`](libs/maps/bm_exoplanets/) | Experimental | Import planet catalogs, transform sky coordinates and solve Kepler orbits |
 | [`bm_coast`](libs/maps/bm_coast/) | Experimental | Metric DEMs, survey sections and registered optical bands |
 | [`bm_tile_source`](libs/maps/bm_tile_source/) | Experimental | Bounded PMTiles reads, tile addresses, metadata and exact byte exports |
+| [`bm_tile_host`](libs/maps/bm_tile_host/) | Experimental | Native byte ranges and optional AVIF decoding for PMTiles readers |
 | [`bm_cartography`](libs/maps/bm_cartography/) | Experimental | Vector and raster maps, walking routes, WGS 84 measurements and GeoJSON editing |
 | [`bm_globe`](libs/maps/bm_globe/) | Experimental | Rolled orthographic cameras, gazetteers, ETOPO heights and great-circle sections |
 | [`bm_map_tiles`](libs/maps/bm_map_tiles/) | Experimental | PMTiles archives, tile math and caching |
