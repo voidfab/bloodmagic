@@ -6,17 +6,33 @@ const reduced = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)");
 
 // An optional 64-bit request packs two unsigned 32-bit words, offset
 // and length. A server may ignore Range and return the whole asset.
-async function read(url, signal, range = 0n) {
+async function read(url, signal, range = 0n, started, size, ready) {
   const start = Number(range >> 32n), count = Number(range & 0xffffffffn);
   const span = count && `${start}-${start + count - 1}`;
   // Keep partial responses out of the whole-file cache. Some development
   // servers treat a browser's automatic If-Range as a 304 for the wrong slice.
-  const response = await fetch(url, count
+  const response = await (started ?? fetch(url, count
     ? { signal, cache: "no-store", headers: { Range: "bytes=" + span } }
-    : { signal });
+    : { signal }));
   if (!response.ok) throw new Error(`${url} (${response.status})`);
   if (count && response.status !== 200 && (response.status !== 206 ||
       !response.headers.get("Content-Range")?.startsWith("bytes " + span + "/"))) throw new Error("Unexpected byte range");
+  // An optional prefix and the complete file come from one response.
+  // If the full file arrives before the next frame, skip the preview.
+  if (!count && size > 0 && size <= 16777216 && response.body && globalThis.TransformStream) {
+    const prefix = new Uint8Array(size);
+    let n = 0;
+    const tap = new TransformStream({ transform(chunk, output) {
+      if (n < size) {
+        const part = chunk.subarray(0, size - n);
+        prefix.set(part, n);
+        n += part.length;
+        if (n === size) requestAnimationFrame(() => ready(prefix));
+      }
+      output.enqueue(chunk);
+    } });
+    return new Uint8Array(await new Response(response.body.pipeThrough(tap)).arrayBuffer());
+  }
   const data = new Uint8Array(await response.arrayBuffer());
   if (count && response.status === 206 && data.length !== count) throw new Error("Incomplete byte range");
   return data;
@@ -354,7 +370,7 @@ async function run() {
   let early;
   if (deferred.has(hint)) {
     const task = new AbortController();
-    early = { task, reply: read(sources[hint], task.signal).catch(() => empty) };
+    early = { task, reply: fetch(sources[hint], { signal: task.signal }).catch(() => null) };
   }
   let wasm;
   const [{ instance }, ...assets] = await Promise.all([
@@ -437,7 +453,10 @@ async function run() {
         const task = first?.task ?? new AbortController();
         pending.set(i, task);
         const timer = setTimeout(() => task.abort(), 30000);
-        const result = first?.reply ?? read(sources[i], task.signal, range).catch(() => empty);
+        const size = api.supply_prefix && api.prefix_length?.(id, i);
+        const result = read(sources[i], task.signal, range, first?.reply, size, prefix => {
+          if (pending.get(i) === task) send(prefix, (p, n) => api.supply_prefix(id, i, p, n));
+        }).catch(() => empty);
         result.then(data => {
           clearTimeout(timer);
           if (pending.get(i) !== task) return;
