@@ -99,7 +99,7 @@
     { slug: "web_strata_studio", title: "Strata Studio", pkg: "bm_strata", desc: "Inspect terrain, towers, station devices and globe routes. Draw an elevation section and export a vector print." },
     { slug: "web_blueprint_studio", title: "Blueprint Studio", pkg: "bm_map_plans", desc: "Explore a six-level wireframe over surveyed terrain. Inspect smart devices and doors, trace plans and export a drawing set." },
     { slug: "web_map_studio", title: "Map Atlas Studio", pkg: "bm_map_tiles", desc: "Trace walking routes, measure boundaries and inspect offline vector tiles. Explore Earth, stars, field imagery, survey control and LiDAR." },
-    { slug: "web_audio_master", title: "Audio Master", pkg: "bm_audio_meter", desc: "Set how loud a piece is and hear what that costs it, with the original at the same loudness. Open your own sound and export the master." },
+    { slug: "web_audio_master", title: "Audio Master", pkg: "bm_dynamics_master", desc: "Set how loud a piece is and hear what that costs it, with the original at the same loudness. Open your own sound and export the master." },
     { slug: "web_markdown_studio", title: "Markdown Studio", pkg: "bm_markdown", desc: "Streaming CommonMark/GFM rich-document engine." },
     { slug: "web_nodegraph_studio", title: "NodeGraph Studio", pkg: "bm_nodegraph", desc: "Bezier DAG graph with magnetic port snapping." },
     { slug: "web_ocean_vol", title: "Slow Water", pkg: "bm_water_fft", desc: "Drag the sun from noon to dusk, raise the wind, and hold the shutter open for up to 30 seconds. Then save the photograph." },

@@ -23,7 +23,6 @@ const StudioAvailability = (() => {
     bm_map_galaxy: ["web_map_studio", 4, "Galaxy"],
     bm_audio_io: ["web_audio_master", 0, "Open and Export"],
     bm_audio_meter: ["web_audio_master", 0, "Report"],
-    bm_dynamics_master: ["web_audio_master", 0, "Loudness"],
     bm_rf_channel: ["web_sigint_sdr", 0, "Fading of distant stations"],
     bm_image_cv: ["web_vision_cv", 0, "Edges, corners & 2D CV"],
     bm_qr_barcode: ["web_vision_cv", 1, "Thresholding, morphology & codes"],
