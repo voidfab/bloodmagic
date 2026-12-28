@@ -49,7 +49,6 @@ const StudioAvailability = (() => {
     bm_audio_denoise: "It takes noise, clicks and sharp S sounds out of a recording that a host supplies. The native example in examples/audio_master_studio runs it.",
     bm_audio_reverb: "It puts a sound in a room, for a host that supplies the sound. The native example in examples/audio_master_studio runs it.",
     bm_audio_codec_pcm: "It reads and writes broadcast sound files for a host. The native example in examples/audio_master_studio runs it.",
-    bm_audio_lufs: "It measures and sets loudness for a host that supplies the sound. The Audio Master page reads its loudness with bm_audio_meter.",
     bm_layout: "The layout solver calculates sizes and positions for a host to draw. It has no standalone surface.",
     bm_chrome: "The desktop workbench owns the window controls. The design preview shows how the chrome frames a panel.",
     bm_anim: "The animation helpers drive other controls. Use the design preview to tune the response and try reduced motion.",

@@ -1,6 +1,6 @@
 # Package catalog
 
-466 libraries and 17 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+465 libraries and 17 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -521,7 +521,7 @@
 
 ## Audio
 
-22 packages in `libs/audio`: capture, processing, metering and synthesis.
+21 packages in `libs/audio`: capture, processing, metering and synthesis.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -532,7 +532,6 @@
 | [`bm_audio_graph`](libs/audio/bm_audio_graph/) | Experimental | Audio processing graph |
 | [`bm_audio_dsp_pro`](libs/audio/bm_audio_dsp_pro/) | Core | EQ, compression, limiting and onset detection |
 | [`bm_audio_meter`](libs/audio/bm_audio_meter/) | Core | Loudness, true peak and stereo metering |
-| [`bm_audio_lufs`](libs/audio/bm_audio_lufs/) | Experimental | Loudness measurement and normalization |
 | [`bm_audio_denoise`](libs/audio/bm_audio_denoise/) | Experimental | Noise reduction, de-essing and click removal |
 | [`bm_audio_reverb`](libs/audio/bm_audio_reverb/) | Experimental | Feedback-delay-network reverb |
 | [`bm_audio_vqe`](libs/audio/bm_audio_vqe/) | Experimental | Echo cancellation, beamforming and voice enhancement |
