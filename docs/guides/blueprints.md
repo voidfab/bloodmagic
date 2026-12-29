@@ -47,7 +47,7 @@ blood run --release blueprint_desk.main -- --open docs/web_blueprint_studio/samp
 
 ### Inspect a measured lighthouse
 
-[Open the reconstruction](../web_blueprint_studio/desk.html?view=st-croix) · [Lift all five plans](../web_blueprint_studio/desk.html?view=st-croix&lift=1) · [Compare the survey](../web_blueprint_studio/desk.html?view=st-croix&compare=1) · [Play the tour](../web_blueprint_studio/desk.html?view=st-croix&tour=1) · [Project JSON](../web_blueprint_studio/samples/st-croix.blueprint.json)
+[Open the reconstruction](../web_blueprint_studio/desk.html?view=st-croix) · [Four elevations](../web_blueprint_studio/desk.html?view=elevations) · [Lift all five plans](../web_blueprint_studio/desk.html?view=st-croix&lift=1) · [Compare the survey](../web_blueprint_studio/desk.html?view=st-croix&compare=1) · [Play the tour](../web_blueprint_studio/desk.html?view=st-croix&tour=1) · [Project JSON](../web_blueprint_studio/samples/st-croix.blueprint.json)
 
 Choose **File → St. Croix Island** or press **U** followed by **L**. The example downloads only when requested. The same project opens offline on desktop. It includes the scans, level registration, editable traces, doors and seven saved views. Save a copy before experimenting.
 
@@ -78,7 +78,44 @@ The 3D reconstruction is interpretive. Walls follow simplified runs. Door positi
 
 #### Drawing credits
 
-The [Historic American Buildings Survey, ME-168-A](https://www.loc.gov/item/me0163/) records St. Croix Island Lighthouse and Residence. The 1976 Acadia National Park Project sheets credit Jack W. Schafer, Arthur L. H. Edwards, Stephen A. England and Lennard A. Roberts. The [Library of Congress collection](https://www.loc.gov/resource/hhh.me0163.sheet?st=gallery) includes the originals. Sheets 1–5 are embedded as reduced grayscale drawings. Sheets 6–9 inform the elevations. See the [collection rights notice](https://www.loc.gov/rr/print/res/114_habs.html). The BloodMagic tracing, inferred geometry and viewpoints are separate work.
+The [Historic American Buildings Survey, ME-168-A](https://www.loc.gov/item/me0163/) records St. Croix Island Lighthouse and Residence. The 1976 Acadia National Park Project sheets credit Jack W. Schafer, Arthur L. H. Edwards, Stephen A. England and Lennard A. Roberts. The [Library of Congress collection](https://www.loc.gov/resource/hhh.me0163.sheet?st=gallery) includes the originals. Sheets 1–5 are embedded as reduced grayscale drawings. The optional elevation file contains reduced grayscale copies of sheets 6–9. See the [collection rights notice](https://www.loc.gov/rr/print/res/114_habs.html). The BloodMagic tracing, inferred geometry and viewpoints are separate work.
+
+### Compare the exterior elevations
+
+[Inspect all four sides](../web_blueprint_studio/desk.html?view=elevations) · [Download the upright drawings](../web_blueprint_studio/samples/st-croix.elevations.json) · [Projection API](../api/bm_plan_editor.html) · [File API](../api/bm_plan_exchange.html)
+
+From **Compare**, choose **Elevations** or press **E**. On a narrow screen the button reads **Faces**. The St. Croix example requests the four drawings together when you enter this view. Ordinary plan visits leave them unloaded. On other projects the four default faces use the local axes. The axis label describes the direction to the right on screen.
+
+1. Select **West**, **North**, **East** or **South**. The number keys 1–4 pick a sheet. Left and Right step between them. Drag the divider to compare the scanned linework with the model at the same scale. **V** turns the divider. **W** cycles through Swipe, Overlay, Survey and Model.
+2. Choose a checkpoint, or press Page Up or Page Down. A cyan ring marks the projected estimate. An orange square marks the observation on the drawing. The two components give observed minus expected in the plane of the drawing. A positive value means right or above. The large number is the in-plane distance. **Inspect point** or Enter centres the overlay on that pair. **F** restores the building view.
+3. Drag to pan and scroll to zoom. Click or tap a point to read its station and height in metres. Station is the signed distance to the right of the datum. A single drawing leaves depth unknown. **H** changes the paper treatment, **D** toggles storey heights and **P** shows the entire sheet. Escape returns to Compare.
+
+#### What the differences mean
+
+The 3 m scale bars set the scale and compensate for a slight rotation of the scan. Each datum uses the projected outer corner of the main wall at the assumed first-floor reference line. The project axes point south (+X), east (+Y) and up (+Z). The gallery centre, finial and ridge are hand observations against estimated positions in the reconstruction. None of these three checkpoints changes the registration. Treat the differences as a way to inspect the reconstruction. They do not establish construction tolerances or actual deformation.
+
+| Sheet | Screen right | Finial tip ΔZ | Gallery deck ΔZ | Main ridge ΔZ |
+|---|---|---:|---:|---:|
+| 6 · West | +X | −153.0 mm | −67.1 mm | −90.7 mm |
+| 7 · North | −Y | +4.2 mm | +51.0 mm | −21.6 mm |
+| 8 · East | −X | −35.4 mm | −15.9 mm | −22.0 mm |
+| 9 · South | +Y | +37.7 mm | +64.8 mm | +7.3 mm |
+
+#### Use your own elevation set
+
+Open the plan first, then drop a `.elevations.json` file on the desk or choose **Open set** in Elevations. Keep it with the plan. Saving a project leaves this companion file separate. If you recalibrate the reference floor, rebuild the set against the new coordinates.
+
+Use `bm_plan_exchange.ElevationSet.new(document,index)` to capture the project title and the reference floor's name, origin, axes, scale and height. The API takes a zero-based floor index. The file uses a one-based level number. Each of up to four sheets needs a unique name, source label, embedded still image, scale bar and datum. Set `bearing` in degrees counterclockwise from local +X to screen right. The `datum` pixel corresponds to the `anchor` XYZ position in metres. The `bar_start` and `bar_end` points run left to right along a horizontal dimension of known length in `metres`. In this file all pixel pairs use the **upper left** of the oriented raster. Rows increase downward.
+
+Supply up to 32 checks per view. Each has a name, a pixel pair and an expected local XYZ position in metres. A set may also have no checks. `json(document)` verifies the reference, bars, points and embedded images. The file limit is 64 MiB, with the same input formats and pixel bounds as [scanned plans](#trace-a-scan-in-blueprint-desk). The reader rejects a mismatched reference floor before replacing a view.
+
+```sh
+blood run --release blueprint_desk.main -- --query '?view=elevations'
+blood run --release blueprint_desk.main -- \
+  --open docs/web_blueprint_studio/samples/st-croix.blueprint.json \
+  --elevations docs/web_blueprint_studio/samples/st-croix.elevations.json \
+  --key 2 --key PageUp --key w --view north-ridge.png
+```
 
 ### Compare the Pump Annex drawings
 
