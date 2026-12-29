@@ -1,6 +1,6 @@
 # Package catalog
 
-469 libraries and 17 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+470 libraries and 17 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -414,7 +414,7 @@
 
 ## Graphics
 
-79 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+80 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -425,6 +425,7 @@
 | [`bm_platform_gpu`](libs/gpu/bm_platform_gpu/) | Experimental | Cross-platform backend contract and shader validation |
 | [`bm_wgsl`](libs/gpu/bm_wgsl/) | Experimental | Four core UI shaders from one WGSL source |
 | [`bm_gpu_plan`](libs/gpu/bm_gpu_plan/) | Experimental | WebGPU passes, buffers and HDR post processing described as data |
+| [`bm_graph_passes`](libs/gpu/bm_graph_passes/) | Experimental | Which GPU passes of a node graph are due after a change |
 | [`bm_wgsl_suite`](libs/gpu/bm_wgsl_suite/) | Experimental | Five more UI shaders from one WGSL source |
 | [`bm_drape`](libs/gpu/bm_drape/) | Experimental | Cut, sewn and draped cloth on the GPU, printed as dots |
 | [`bm_tube`](libs/gpu/bm_tube/) | Experimental | Walls of picture tubes, and the light they throw, for shaders |

@@ -1,6 +1,6 @@
 # Industrial components
 
-Start with [Node Graph Studio](../web_nodegraph_studio/) for a working canvas, or open the [Storybook](../storybook/) to compare a single component across themes. The default PostIndustrial preset uses a near-black canvas, graphite panels, square corners and short, critically damped transitions.
+Start with [Node Graph](../web_nodegraph_studio/) for a working canvas, or open the [Storybook](../storybook/) to compare a single component across themes. The default PostIndustrial preset uses a near-black canvas, graphite panels, square corners and short, critically damped transitions.
 
 ## Choose the edge profile
 
