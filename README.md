@@ -5,7 +5,7 @@
 **Build interfaces, instruments and worlds in [Blood](https://github.com/anomalyco/blood).**
 
 <!-- count:begin (generated from catalog/ by bm_catalog) -->
-469 libraries for UI, graphics, audio, maps and science.
+470 libraries for UI, graphics, audio, maps and science.
 <!-- count:end -->
 Native on macOS with Metal. Small WebAssembly modules in the browser.
 
@@ -112,7 +112,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 <!-- packages:begin (generated from catalog/ by bm_catalog) -->
 ### Core
 
-39 packages to build on. A core package depends only on other core packages.
+40 packages to build on. A core package depends only on other core packages.
 
 | Package | What it does |
 | --- | --- |
@@ -144,6 +144,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_scene3d`](libs/gpu/bm_scene3d/) | 3D math, cameras and flight instruments |
 | [`bm_audio_io`](libs/audio/bm_audio_io/) | WAV, AIFF, FLAC and compressed-audio probing |
 | [`bm_audio_dsp_pro`](libs/audio/bm_audio_dsp_pro/) | EQ, compression, limiting and onset detection |
+| [`bm_sound_look`](libs/audio/bm_sound_look/) | Draws a whole sound: pitch, loudness, peaks and width |
 | [`bm_audio_meter`](libs/audio/bm_audio_meter/) | Loudness, true peak and stereo metering |
 | [`bm_geo`](libs/maps/bm_geo/) | Datums, projections, geoid heights and LAS records |
 | [`bm_geotiff`](libs/maps/bm_geotiff/) | GeoTIFF windows for heights, imagery and change bands |
@@ -207,7 +208,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 387 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 469 libraries and 17 tools.
+The other 387 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 470 libraries and 18 tools.
 <!-- packages:end -->
 
 ## Native examples
