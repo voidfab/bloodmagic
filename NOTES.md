@@ -224,7 +224,6 @@ Longer notes on the studios, packages and native examples, moved here from the R
 | `libs/ui/bm_kinetic_type/` | Pure-Blood (`caps: []`) **per-glyph kinetic typography**: char/word/line split, 6 presets, `CubicBezier2D` path-tangent placement & `reduced_motion` snap (`18/18`) | `verify` |
 | `libs/gpu/bm_optical_flow/` | Pure-Blood (`caps: []`) **2D optical flow & stabilization**: Harris corners, pyramidal Lucas-Kanade, dense SAD block-match, RANSAC fit & path smoothing (`13/13`) | `verify` |
 | `libs/gpu/bm_video_scopes/` | Pure-Blood (`caps: []`) **broadcast grading scopes**: luma waveform, RGB parade, Rec.709 CbCr vectorscope, false-color IRE, CDL/LGG & `MSL_SCOPES_LIB` (`14/14`, `METAL_OK`) | `verify` |
-| `libs/gpu/bm_nurbs_surf/` | Pure-Blood (`caps: []`) **parametric NURBS curves & surfaces**: Cox-de Boor, Boehm knot insertion, Gaussian/mean curvature, tessellation & `MSL_NURBS_LIB` (`14/14`, `METAL_OK`) | `verify` |
 | `libs/gpu/bm_vector_path/` | Pure-Blood (`caps: []`) **precision 2D vector path engine**: adaptive cubic flatten, polygon Booleans (U/I/D/X), miter/bevel/round offsets & strokes (`13/13`) | `verify` |
 | `libs/ui/bm_cad_constraints/` | Pure-Blood (`caps: []`) **2D parametric sketch constraint solver**: damped Levenberg-Marquardt over 9 constraint kinds + DOF report (`14/14`) | `verify` |
 | `libs/core/bm_mesh_io/` | Pure-Blood (`caps: []`) **zero-dep 3D/2D geometry interchange codecs**: fuzz-safe OBJ, binary/ASCII STL (overflow guard), PLY, volume/area & XSS-safe SVG (`14/14`) | `verify` |
