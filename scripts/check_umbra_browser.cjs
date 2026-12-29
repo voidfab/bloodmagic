@@ -6,7 +6,6 @@ const {readFileSync}=require("node:fs");
 const wk=process.env.ATLAS_WEBKIT==="1";
 const base=new URL((process.argv[2]||"http://127.0.0.1:8769/").replace(/\/?$/,"/"));
 const target=new URL("web_umbra_studio/",base);
-const snap=p=>p.evaluate(()=>window.__bloodmagic.snapshot());
 const frame=p=>p.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r()))));
 const click=async(p,selector)=>{await p.locator(selector).click();await frame(p);};
 const wait=p=>p.locator("body[data-ready]").waitFor();
@@ -38,8 +37,8 @@ async function screens(p) {
   await wait(p);await frame(p);
   await shot(p,"canvas[data-blood]");
   await p.goto(new URL("web_schematic_studio/?mode=3&instruments=1&pass=1",base).href);
-  await p.waitForFunction(()=>window.__bloodmagic?.snapshot()?.instruments);
-  assert.equal((await snap(p)).pass,1);
+  await wait(p);
+  await p.waitForFunction(()=>document.querySelector("[data-blood-live]")?.textContent.includes("Pass 1 of 22"));
   console.log("mobile, landscape, tablet, software rendering and mission link");
 }
 
@@ -176,14 +175,13 @@ async function checkCatalog(p) {
   await p.goto(new URL("playground.html",base).href);
   const card=p.locator("article[data-showcase=umbra_studio]");
   await card.scrollIntoViewIfNeeded();
-  // The card DOM precedes the asynchronous playground WASM boot. Wait
-  // for the first opaque canvas paint even on an uncached hosted page.
-  await p.waitForFunction(()=>{
-    const canvas=document.getElementById("preview-umbra_studio");
-    return canvas?.getContext("2d")?.getImageData(0,0,1,1).data[3]===255;
-  });
-  await frame(p);
-  await shot(p,"#preview-umbra_studio");
+  for (const name of ["umbra_studio", "schematic_studio"]) {
+    const image=p.locator(`article[data-showcase="${name}"] img.preview-canvas`);
+    await image.scrollIntoViewIfNeeded();
+    await image.evaluate(el=>el.decode());
+    assert.equal(await image.getAttribute("src"),`./covers/${name}.webp`);
+    await shot(p,`article[data-showcase="${name}"] img.preview-canvas`);
+  }
   await card.locator(".btn-mount-frame").click();
   await card.frameLocator("iframe").locator("body[data-ready] canvas").waitFor({state:"visible"});
   await p.goto(new URL("storybook/?story=bm_light_controls",base).href);

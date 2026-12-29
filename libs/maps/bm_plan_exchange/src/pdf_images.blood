@@ -1,0 +1,184 @@
+namespace bm_plan_exchange
+
+@derive(Copy,Eq)
+enum Samples { Bilevel, Mask, Gray, RGB, CMYK, Decoded }
+
+struct PagePixels {
+    w:u64
+    h:u64
+    data:Vec<u8>
+    format:Samples
+    inverted:bool
+    alpha:Vec<u8>=[]
+}
+
+fn PdfSet.soft_mask(mut s:PdfSet,id:pdf.ObjId,w:u64,h:u64,mut work:PageWork) -> Vec<u8> fails {PageError} {
+    let p=s.stream(id,mut work)?
+    if s.image_size(p.dict,"Width")?!=w || s.image_size(p.dict,"Height")?!=h ||
+        s.image_size(p.dict,"BitsPerComponent")?!=8 || s.channels(p.dict)?!=1 ||
+        s.get(p.dict,"Matte") is .Some(_) {fail PageError.Unsupported}
+    let bytes=s.expand(p,w*h+h)?
+    if bytes.len()!=w*h {fail PageError.Image}
+    if s.image_decode(p.dict,1)? {
+        for i in 0u64..bytes.len() {bytes[i]=255-bytes[i]}
+    }
+    move bytes
+}
+
+fn PdfSet.image_pixels(mut s:PdfSet,id:pdf.ObjId,mut work:PageWork) -> PagePixels fails {PageError} {
+    let p=s.stream(id,mut work)?
+    let w=s.image_size(p.dict,"Width")?
+    let h=s.image_size(p.dict,"Height")?
+    if w*h>MAX_PIXELS || w*h>TOTAL_PIXELS-work.samples {fail PageError.Limit}
+    work.samples+=w*h
+    if work.thumbnail && work.samples>1048576 {fail PageError.Limit}
+    if s.get(p.dict,"Mask") is .Some(_) {fail PageError.Unsupported}
+    let stencil=s.get(p.dict,"ImageMask") is .Some(m) && s.object(m) is .Bool(true)
+    let channels=if stencil {1u64} else {s.channels(p.dict)?}
+    let inverted=s.image_decode(p.dict,channels)?
+    let bits=if stencil {1u64} else {s.image_size(p.dict,"BitsPerComponent")?}
+    if bits!=8 && !(bits==1 && channels==1) {fail PageError.Unsupported}
+    let filters=s.filters(p.dict)?
+    let jpeg=!filters.is_empty() && s.named(filters[filters.len()-1],"DCTDecode")
+    let alpha:Vec<u8>=[]
+    if s.get(p.dict,"SMask") is .Some(key) && !s.named(key,"None") {
+        alpha=s.soft_mask(key,w,h,mut work)?
+    }
+    if jpeg {
+        if stencil || channels==4 {fail PageError.Unsupported}
+        let bytes=s.expand(p,MAX_FILE,true)?
+        let meta=match try inspect_file(bytes) {
+            .Ok(v)=>v,
+            .Err(.Size)=>{fail PageError.Limit},
+            _=>{fail PageError.Image}
+        }
+        if meta.header.format!=.Jpeg || meta.header.w.to_u64()!=w || meta.header.h.to_u64()!=h {fail PageError.Image}
+        // The page matrix already orients an XObject. Ignore camera EXIF.
+        let .Ok(pic)=try image.decode(bytes,image.Caps {max_pixels:MAX_PIXELS}) else {fail PageError.Image}
+        if pic.pixels.len()!=w*h*4 {fail PageError.Image}
+        return PagePixels {w,h,data:move pic.pixels,format:.Decoded,inverted,alpha:move alpha}
+    }
+    let size=((w*channels*bits+7)/8)*h
+    if size>100663296 {fail PageError.Limit}
+    let bytes=s.expand(p,size+h)?
+    if bytes.len()!=size {fail PageError.Image}
+    let kind:Samples=if stencil {.Mask} else if bits==1 {.Bilevel} else if channels==1 {.Gray}
+        else if channels==4 {.CMYK} else {.RGB}
+    PagePixels {w,h,data:move bytes,format:kind,inverted,alpha:move alpha}
+}
+
+@inline(always)
+fn PagePixels.sample(p:PagePixels,x:u64,y:u64,fill:u32) -> u32 {
+    let k=y*p.w+x
+    let invert=if p.inverted {0xffffffu32} else {0u32}
+    if p.format==.Mask || p.format==.Bilevel {
+        let index=y*((p.w+7)/8)+x/8
+        let bit=((p.data[index]>>(7-(x%8)).to_u8())&1)!=0
+        let white=bit!=p.inverted
+        if p.format==.Mask {return if white {0x1000000u32} else {fill}}
+        return if white {0xffffffu32} else {0u32}
+    }
+    if p.format==.Gray {return (p.data[k].to_u32()*65793)^invert}
+    let pos=if p.format==.RGB {3*k} else {4*k}
+    let r=p.data[pos].to_u32()
+    let g=p.data[pos+1].to_u32()
+    let b=p.data[pos+2].to_u32()
+    if p.format==.CMYK {
+        let mask=invert&255
+        let a=255-(p.data[pos+3].to_u32()^mask)
+        r=((255-(r^mask))*a+127)/255
+        g=((255-(g^mask))*a+127)/255
+        b=((255-(b^mask))*a+127)/255
+        return r*65536+g*256+b
+    }
+    (r*65536+g*256+b)^invert
+}
+
+// Small proofs must still show narrow walls and registration marks.
+// Integrate the source footprint in premultiplied colour. A transparent
+// pixel contributes area but no ink, including for 1-bit stencil masks.
+fn PagePixels.reduce(p:PagePixels,mut c:bm_folio.Canvas,g:Graphics,x:u64,y:u64,
+        u:f64,v:f64,du:f64,dv:f64) {
+    let x0=std.f64.max(0.0,u-du*0.5)
+    let y0=std.f64.max(0.0,v-dv*0.5)
+    let x1=std.f64.min(p.w.to_f64(),u+du*0.5)
+    let y1=std.f64.min(p.h.to_f64(),v+dv*0.5)
+    let r=0.0f64
+    let green=0.0f64
+    let b=0.0f64
+    let ink=0.0f64
+    let right=std.f64.ceil(x1).to_u64()
+    for j in y0.to_u64()..std.f64.ceil(y1).to_u64() {
+        let dy=std.f64.min(y1,j.to_f64()+1.0)-std.f64.max(y0,j.to_f64())
+        for i in x0.to_u64()..right {
+            let col=p.sample(i,j,g.fill)
+            if col>0xffffff {continue}
+            let dx=std.f64.min(x1,i.to_f64()+1.0)-std.f64.max(x0,i.to_f64())
+            let weight=dx*dy
+            if !p.alpha.is_empty() {weight*=p.alpha[j*p.w+i].to_f64()/255.0}
+            r+=weight*(col>>16).to_f64()
+            green+=weight*((col>>8)&255).to_f64()
+            b+=weight*(col&255).to_f64()
+            ink+=weight
+        }
+    }
+    if ink>0.0 {
+        let color=bm_folio.rgb(r/ink+0.5,green/ink+0.5,b/ink+0.5)
+        c.pixel(x.to_i64(),y.to_i64(),color,g.fill_alpha*ink/((x1-x0)*(y1-y0)))
+    }
+}
+
+// PDF maps the unit square to the page. Pixel rows start at the top,
+// so invert the second component only after applying the inverse CTM.
+fn PagePixels.draw(p:PagePixels,mut c:bm_folio.Canvas,g:Graphics,mut work:PageWork) fails {PageError} {
+    let m=g.map
+    let det=m.a*m.d-m.c*m.b
+    if std.f64.abs(det)<1e-12 {return}
+    let x0=g.clip.x+g.clip.w
+    let y0=g.clip.y+g.clip.h
+    let x1=g.clip.x
+    let y1=g.clip.y
+    for u in [0.0f64,1.0f64] {
+        for v in [0.0f64,1.0f64] {
+            let q=m.point(u,v)?
+            x0=std.f64.min(x0,q.x)
+            x1=std.f64.max(x1,q.x)
+            y0=std.f64.min(y0,q.y)
+            y1=std.f64.max(y1,q.y)
+        }
+    }
+    let clip=intersect_box(g.clip,bm_folio.rect(x0,y0,x1-x0,y1-y0))
+    if clip.w<=0.0 || clip.h<=0.0 {return}
+    work.cost(clip.w*clip.h*2.0)?
+    let left=std.f64.floor(clip.x).to_u64()
+    let right=std.f64.ceil(clip.x+clip.w).to_u64()
+    let top=std.f64.floor(clip.y).to_u64()
+    let bottom=std.f64.ceil(clip.y+clip.h).to_u64()
+    let sw=p.w.to_f64()
+    let sh=p.h.to_f64()
+    let du=sw*std.f64.sqrt(m.d*m.d+m.c*m.c)/std.f64.abs(det)
+    let dv=sh*std.f64.sqrt(m.b*m.b+m.a*m.a)/std.f64.abs(det)
+    let shrink=du>1.00001 || dv>1.00001
+    if shrink {
+        let cost=(right-left).to_f64()*(bottom-top).to_f64()
+        work.cost(cost*(std.f64.min(sw,du+2.0))*(std.f64.min(sh,dv+2.0)))?
+    }
+    for y in top..bottom {
+        let dy=y.to_f64()+0.5-m.f
+        for x in left..right {
+            let dx=x.to_f64()+0.5-m.e
+            let u=(m.d*dx-m.c*dy)*sw/det
+            let v=sh-(m.a*dy-m.b*dx)*sh/det
+            if !(u>=0.0 && u<sw && v>=0.0 && v<sh) {continue}
+            if shrink {p.reduce(mut c,g,x,y,u,v,du,dv);continue}
+            let i=u.to_u64()
+            let j=v.to_u64()
+            let color=p.sample(i,j,g.fill)
+            if color>0xffffff {continue}
+            let a=if p.alpha.is_empty() {g.fill_alpha} else {g.fill_alpha*p.alpha[j*p.w+i].to_f64()/255.0}
+            c.pixel(x.to_i64(),y.to_i64(),color,a)
+        }
+    }
+    work.marks+=1
+    work.rasters+=1
+}

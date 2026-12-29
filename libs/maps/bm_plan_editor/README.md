@@ -1,0 +1,24 @@
+# bm_plan_editor
+
+Trace an existing plan, measure it in metres, and register its floors in a common frame. The same Blood types work on the desktop and in WebAssembly. This library needs no window, file access or network.
+
+```blood
+let d=bm_plan_editor.Drawing.new("East entrance")?
+let a=bm_blueprint.XY {x:21.0,y:35.0}
+let b=bm_blueprint.XY {x:21.0,y:235.0}
+let c=bm_blueprint.XY {x: -279.0,y:235.0}
+let path=d.trace(0,[a,b,c],"frame",true)?
+d.calibrate(0,a,b,20.0)?
+d.align(0,a,b)?
+assert d.length(0,b,c)==.Some(30.0)
+let json=d.json()?
+```
+
+- Use `Drawing.read` with a Blueprint Studio v1 JSON or gzip byte slice. `Drawing.json` writes UTF-8 text with the original sheet coordinates, embedded image strings, control points, layers and saved views.
+- `document` holds the editable sheets. `model` is the spatial assembly. Make changes through the editing methods or a typed `Edit` to keep them in sync. Failed edits leave both and the undo history intact.
+- `trace`, `nearest` and `vertex` operate in source drawing coordinates. `install` takes a registered position in metres. Use `locate` for the inverse mapping. Display units affect labels and text entry. The calibration distance is always in metres.
+- `image_level` inserts or replaces a sheet and shares duplicate image data. Removing the last reference moves its bytes to the inverse edit. `image_version()` changes when the table changes, even on undo. Use `bm_plan_exchange` to verify and decode image files.
+- `device` lists the 28 placement types. Place a fixture with `install`, then use its tag with `find` after edits. Global placement indices can change as other floors and devices change.
+- `undo()` reverses an edit and `undo(true)` replays it. Each stack keeps up to 96 entries with a 32 MiB estimated payload budget. A single oversized operation remains undoable until another change displaces it. Call `saved()` after saving, then use `dirty()` to detect unsaved edits. The history is local to the open drawing.
+
+The [reference drawing](../../../docs/web_project_studio/data/cascade.blueprint.json.gz) exercises six floors, 23,479 paths, 256 placements and 19 saved views. Its facility and devices are fictional.

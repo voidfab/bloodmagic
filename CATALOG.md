@@ -1,6 +1,6 @@
 # Package catalog
 
-462 libraries and 18 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+475 libraries and 20 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -286,7 +286,7 @@
 
 ## Interface
 
-94 packages in `libs/ui`: components, editors, charts and complete workspaces.
+97 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -380,6 +380,8 @@
 | [`bm_iso_blueprint`](libs/ui/bm_iso_blueprint/) | App | Isometric technical drawings and exploded views |
 | [`bm_blueprint_audit`](libs/ui/bm_blueprint_audit/) | Experimental | Assembly checks and print sheets |
 | [`bm_blueprint_view`](libs/ui/bm_blueprint_view/) | App | Place devices in an exploded building |
+| [`bm_light_table`](libs/ui/bm_light_table/) | Experimental | Browse drawing sets and inspect aligned images with a magnifier |
+| [`bm_blueprint_desk`](libs/ui/bm_blueprint_desk/) | Experimental | Edit measured floor plans, orbit an assembly and walk between saved views |
 | [`bm_galaxy_view`](libs/ui/bm_galaxy_view/) | Experimental | Stellar maps, relay routes, exoplanet orbits and radius comparisons |
 | [`bm_coast_view`](libs/ui/bm_coast_view/) | Experimental | Coastal relief, linked profiles and satellite comparisons in plan and 3D |
 | [`bm_cartography_view`](libs/ui/bm_cartography_view/) | Experimental | Interactive streets, regional survey plans, tile inspection and guided tours |
@@ -387,6 +389,7 @@
 | [`bm_globe_view`](libs/ui/bm_globe_view/) | Experimental | Interactive Earth, route profiles, tours and printable map plates |
 | [`bm_history_view`](libs/ui/bm_history_view/) | Experimental | Inspect equipment and play through registered plan revisions |
 | [`bm_schematic`](libs/ui/bm_schematic/) | App | Sections, leaders and motion for engineering drawings |
+| [`bm_schematic_view`](libs/ui/bm_schematic_view/) | App | Interactive assembly drawings, motion studies and orbit paths |
 | [`bm_strata`](libs/ui/bm_strata/) | App | Geometry for interactive terrain plates |
 | [`bm_relief`](libs/ui/bm_relief/) | App | Rasterize terrain, cut faces and marks with a shared camera and depth buffer |
 | [`bm_strata_view`](libs/ui/bm_strata_view/) | App | Orbit a survey, follow equipment and print spatial sections |
@@ -409,7 +412,7 @@
 
 ## Graphics
 
-78 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+84 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -427,7 +430,13 @@
 | [`bm_corridor`](libs/gpu/bm_corridor/) | Experimental | A ribbed corridor that bends out of sight and tightens, for shaders |
 | [`bm_petal`](libs/gpu/bm_petal/) | Experimental | Petals, leaves, light through them, and flower heads that do not cross, for shaders |
 | [`bm_burn`](libs/gpu/bm_burn/) | Experimental | A fire front through any solid, and the heat, char, cracks and ash it leaves, for shaders |
+| [`bm_hand`](libs/gpu/bm_hand/) | Experimental | A hand with bones, poses and an age, with skin for shaders |
+| [`bm_treeline`](libs/gpu/bm_treeline/) | Experimental | Pines on a far shore as stored silhouettes, for shaders |
+| [`bm_iris`](libs/gpu/bm_iris/) | Experimental | The fibres of an iris as a stored picture, for shaders |
 | [`bm_plumage`](libs/gpu/bm_plumage/) | Experimental | Feathered wings: where each feather sits for a pose, and what one looks like, for shaders |
+| [`bm_ferrofluid`](libs/gpu/bm_ferrofluid/) | Experimental | Magnetic liquid: a field of spikes that rise, bend and meet, for shaders |
+| [`bm_discharge`](libs/gpu/bm_discharge/) | Experimental | Branching discharge that grows from a field, in the air or over a surface: lightning, nerves, roots |
+| [`bm_rainfall`](libs/gpu/bm_rainfall/) | Experimental | Rain on a clock that can stop and run back, with drops as lenses and rings on water, for shaders |
 | [`bm_vessel`](libs/gpu/bm_vessel/) | Experimental | Liquid levels, slosh and drops in a turned glass, for shaders |
 | [`bm_ui_draw`](libs/gpu/bm_ui_draw/) | Core | The main UI renderer: panels, shadows, strokes and glyphs |
 | [`bm_panel_raster`](libs/gpu/bm_panel_raster/) | Experimental | Offscreen panel drawing with dirty-tile tracking |
@@ -516,7 +525,7 @@
 
 ## Audio
 
-21 packages in `libs/audio`: capture, processing, metering and synthesis.
+23 packages in `libs/audio`: capture, processing, metering and synthesis.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -526,6 +535,7 @@
 | [`bm_audio_input`](libs/audio/bm_audio_input/) | Experimental | Capture engine with ring buffer and drift correction |
 | [`bm_audio_graph`](libs/audio/bm_audio_graph/) | Experimental | Audio processing graph |
 | [`bm_audio_dsp_pro`](libs/audio/bm_audio_dsp_pro/) | Core | EQ, compression, limiting and onset detection |
+| [`bm_sound_look`](libs/audio/bm_sound_look/) | Core | Draws a whole sound, what an ear would notice between two versions, and how one sits among others |
 | [`bm_audio_meter`](libs/audio/bm_audio_meter/) | Core | Loudness, true peak and stereo metering |
 | [`bm_audio_denoise`](libs/audio/bm_audio_denoise/) | Experimental | Noise reduction, de-essing and click removal |
 | [`bm_audio_reverb`](libs/audio/bm_audio_reverb/) | Experimental | Feedback-delay-network reverb |
@@ -537,6 +547,7 @@
 | [`bm_midi_seq`](libs/audio/bm_midi_seq/) | Experimental | MIDI sequencing and arpeggios |
 | [`bm_spatial_audio`](libs/audio/bm_spatial_audio/) | Experimental | Binaural audio and room acoustics |
 | [`bm_sound`](libs/audio/bm_sound/) | Experimental | Procedural soundtrack synthesis |
+| [`bm_sound_recipe`](libs/audio/bm_sound_recipe/) | Experimental | Short text recipes of edits to a sound: EQ, dynamics, repair, fades, layers and reverb |
 | [`bm_drone`](libs/audio/bm_drone/) | Experimental | Dark ambient soundscapes |
 | [`bm_voice_fx`](libs/audio/bm_voice_fx/) | Experimental | Formants, intercoms, tape and Morse |
 | [`bm_made_voice`](libs/audio/bm_made_voice/) | Experimental | A synthetic voice that reads digits |
@@ -568,7 +579,7 @@
 
 ## Maps
 
-33 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
+35 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -588,6 +599,8 @@
 | [`bm_map_city`](libs/maps/bm_map_city/) | App | Building footprints and city views |
 | [`bm_map_plans`](libs/maps/bm_map_plans/) | Core | Calibrated plans, fixtures and sections |
 | [`bm_blueprint`](libs/maps/bm_blueprint/) | Core | Registered drawings, storeys and equipment |
+| [`bm_plan_editor`](libs/maps/bm_plan_editor/) | Experimental | Trace and calibrate floor plans, place devices and undo edits |
+| [`bm_plan_exchange`](libs/maps/bm_plan_exchange/) | Experimental | Read PDF, DXF, SVG and scanned plans and export measured linework |
 | [`bm_map_time`](libs/maps/bm_map_time/) | Experimental | Survey history and terrain change |
 | [`bm_survey_pair`](libs/maps/bm_survey_pair/) | Experimental | Register and compare dated elevations and colour imagery |
 | [`bm_plan_history`](libs/maps/bm_plan_history/) | Experimental | Compare storeys, equipment and linework across dated drawings |
@@ -635,7 +648,7 @@
 
 ## Integration and tools
 
-20 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+22 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -652,7 +665,9 @@
 | [`bm_cli_scaffold`](tools/bm_cli_scaffold/) | Tool | Generate a desktop, GPUI or web starter |
 | [`bm_starter_pack`](tools/bm_starter_pack/) | Tool | Build the downloadable starter archives |
 | [`bm_browser_check`](tools/bm_browser_check/) | Tool | Check shared browser views before shipping |
+| [`bm_sound_cli`](tools/bm_sound_cli/) | Tool | Look at a sound file, edit it by recipe and see what an ear would notice |
 | [`bm_visual_craft_cli`](tools/bm_visual_craft_cli/) | Tool | Check shader names and art-study scores from the command line |
+| [`bm_task`](tools/bm_task/) | Tool | Runs our saved commands, so people, agents and GitHub all run the same ones |
 | [`bm_catalog`](tools/bm_catalog/) | Tool | Builds the catalog, README tables and gallery, and picks packages to test |
 | [`bm_pages_check`](tools/bm_pages_check/) | Tool | Check published studio pages and assets against the current checkout |
 | [`bm_storybook_codegen`](tools/bm_storybook_codegen/) | Tool | Build or check the Storybook catalog |

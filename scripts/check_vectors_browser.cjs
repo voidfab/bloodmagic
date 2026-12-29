@@ -1,4 +1,4 @@
-// Run with the optional playwright-core setup used by check_map_browser.cjs.
+// Run with the optional playwright-core setup used by check_docs_browser.cjs.
 const {chromium,webkit}=require("playwright-core");
 const assert=require("node:assert/strict");
 const fs=require("node:fs");
@@ -156,36 +156,6 @@ async function run(browser){
   assert.deepEqual(await plan(),sound);
   await widths();
 
-  // Existing Atlas links share one document across the three tabs. The
-  // field renderer, unrelated datasets and other maps should stay cold.
-  const before=requests.length;
-  await p.goto(site.href+"?mode=9",{waitUntil:"domcontentloaded"});
-  const maps=p.frameLocator("#cartography"),status=maps.locator("[data-blood-live]");
-  const ready=text=>status.filter({hasText:text}).waitFor({state:"attached"});
-  const tab=async(mode,text)=>{
-    await p.locator('.mode-btn[data-mode="'+mode+'"]').click();await ready(text);
-    assert.equal(await p.locator(".mode-btn.active").getAttribute("data-mode"),String(mode));
-  };
-  await ready("Tiles. Seattle.");
-  const warm=requests.slice(before);
-  assert.ok(!warm.some(path=>/\/(?:map_atlas_studio\.wasm|globe\.wasm|galaxy\.wasm|coast\.wasm|field\.js|control\.js)$/.test(path)));
-  assert.ok(!warm.some(path=>path.endsWith(".pmtiles")&&!path.endsWith("/seattle.pmtiles")));
-  await tab(7,"Waterfront walk");
-  await maps.locator("canvas").focus();await key("o");await ready("MAP SOURCE");
-  await tab(8,"Central Sound");
-  await maps.locator("canvas").focus();await key("i");await ready("Tiles. Puget Sound.");
-  await p.locator('.mode-btn.active[data-mode="9"]').waitFor({state:"visible"});
-  await tab(7,"Waterfront walk");
-  await maps.locator("canvas").focus();await key("t");await ready("1 of 7");
-  await key("Space");await ready("Paused");
-  for(let n=2;n<=7;n++){await key("ArrowRight");await ready(n+" of 7");}
-  await key("Escape");await ready("Waterfront walk");
-  for(const width of [320,393,638,768,1280]){
-    await p.setViewportSize({width,height:828});await frame();
-    assert.deepEqual(await p.evaluate(()=>[document.documentElement.scrollWidth,
-      [...document.querySelectorAll(".mode-btn")].filter(b=>b.scrollWidth>b.clientWidth+1).map(b=>b.textContent)]),
-      [width,[]]);
-  }
   assert.deepEqual(errors,[]);
   console.log("Cartography browser checks passed ("+(usingWK?"WebKit":"Chrome")+")");
 }

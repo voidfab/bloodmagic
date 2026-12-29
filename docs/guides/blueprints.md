@@ -2,6 +2,56 @@
 
 [Cascade 17](../web_blueprint_studio/?site=campus) · [Pier 09 editor](../web_blueprint_studio/) · [Plan](../web_blueprint_studio/?mode=1) · [Wireframe](../web_blueprint_studio/?mode=2) · [Pier 09 map](../web_blueprint_studio/?site=3d) · [Match two points](../web_blueprint_studio/?site=match) · [Placed PDF](../web_blueprint_studio/?site=sheet) · [API](../api/bm_map_plans.html)
 
+## Try Blueprint Desk
+
+[Open the Blood editor](../web_blueprint_studio/desk.html) · [PDF light table](../web_blueprint_studio/desk.html?view=sheets) · [Play the tour](../web_blueprint_studio/desk.html?tour=1) · [Start at the process hall](../web_blueprint_studio/desk.html?view=edit) · [Walk](../web_blueprint_studio/desk.html?view=walk) · [Camera](../web_blueprint_studio/desk.html?view=lens)
+
+This preview runs the same Blood drawing surface on desktop and WebAssembly. It starts with Cascade 17. Use the [full studio](../web_blueprint_studio/) for survey controls, maps and drawing sets. Save a project JSON there and open it in Desk to inspect the structure. Embedded images and site metadata are preserved in that project even when a view does not display them.
+
+1. Press **T** to play a tour of your drawing. Pause with Space and step with the arrows. Escape restores your previous view.
+2. Use **1** for the assembly, **2** for the plan, **3** to walk and **4** to edit. Page Up and Page Down move between levels. Use the floor strip to switch on touch screens.
+3. In Edit, press **R** to trace and **C** to close a ring. Use **V** to select a path and drag its vertices. Press **K** and mark two points to calibrate a known length. **P** places a door or device. **B** opens levels and **G** opens source layers. Undo with **Z** and redo with **Y**.
+4. The **File** menu opens JSON, gzip, ASCII DXF, SVG, PDF, PNG, JPEG and still WebP. Review imported paths, extents and skipped entities before adding or replacing a floor. **Trace as guide** keeps the reference in plan only. Save a project to retain editable drawing data.
+5. Press **J** for printable plan and wireframe SVG or measured OBJ and DXF. Use **?** for shortcuts. In Walk, use **W A S D** to move, **Q E** to change eye height, **X** for X-ray and brackets to cycle saved viewpoints.
+
+Run these from the repository root. Window dialogs use macOS. MP4 recording requires FFmpeg.
+
+```sh
+blood run --release blueprint_desk.main
+blood run --release blueprint_desk.main -- --open docs/web_blueprint_studio/samples/pump-annex.dxf --plan annex.svg --scale 50
+blood run --release blueprint_desk.main -- --width 1920 --height 1080 --tour-mp4 tour.mp4
+blood run --release blueprint_desk.main -- --profile
+```
+
+The native executable also accepts `--blank`, `--guide`, `--project`, `--view`, `--wire`, `--obj`, `--dxf` and `--smoke`. Use one output per invocation.
+
+### Inspect a PDF on the light table
+
+Choose **File → Try Pump Annex PDF**, follow the [three-sheet example](../web_blueprint_studio/desk.html?view=sheets) or drop an unlocked PDF on the desk. The example downloads on request. Your local drawing stays in the browser or desktop app.
+
+1. Select a thumbnail or use the left and right arrows. Home and End go to the first and last pages. Press **P** or select the page number to jump. A large scan can need an explicit selection before it shows a thumbnail.
+2. Select a point to see a **3×** detail. Move the pointer or drag across the sheet to inspect other features. **I** toggles the loupe. **H** switches between the blueprint treatment and the paper view. The rulers and loupe report output pixels from the top left. They do not indicate a physical scale.
+3. Choose the output size. The long edge defaults to 4096 pixels and can reach 8192 pixels within a 24 megapixel limit. Read **Output** for the actual width and height. The thumbnail and loupe use a smaller preview.
+4. Choose **Open as new drawing**, **Add level** or **Replace level**. Only the selected page is saved, as a PNG reference. Calibrate it before measuring or exporting. To add a different page, reopen the PDF. Escape leaves the drawing unchanged.
+
+The reader handles technical drawings with paths, rectangular clips, text, forms and common embedded scans. It uses local fonts, so check dimension labels against the source. Annotations, actions and interactive fields are omitted. Encrypted files, unusual image encodings, arbitrary clipping paths and shading operators can require a flattened PNG instead. If a page fails, choose another page or cancel. The input limit is 64 MiB and 4096 pages. Each rendered PNG must fit in 32 MiB.
+
+```sh
+blood run --release blueprint_desk.main -- --query '?view=sheets'
+blood run --release blueprint_desk.main -- --open docs/web_blueprint_studio/samples/pump-annex.pdf --page 2 --edge 3000 --project transfer.blueprint.json
+```
+
+### Trace a scan in Blueprint Desk
+
+Open a still image or drop it on the desk. Review the pixel dimensions and choose **Open as new drawing**, **Add level** or **Replace level**. Replacing a floor keeps its elevation and storey height. A scan starts without a physical scale.
+
+1. In Edit choose **Scale** or press **K**. Zoom in, select the two ends of a marked dimension and enter its real length in the displayed unit. Check another span with **Measure**. In **Align**, pick the origin and a second point on the positive X axis.
+2. Open **Layers** to adjust opacity, reverse the tones or show the original image. **H** cycles between the blueprint, the original and just your annotations. These display choices leave the source file unchanged.
+3. Trace perimeters with **R** and **C**, then add doors and devices with **P**. Press **1** for the assembly. Use the floor strip to compare the same reference at several elevations.
+4. Save the editable project to keep the original image, including any file metadata. Duplicated floors share one copy. Hiding an image still saves it. To leave it out of an export, choose **Remove reference** in Layers on each linked floor, then save again. The drawn geometry stays in place. SVG, OBJ and DXF exports contain linework and omit the image.
+
+Each file can be up to 32 MiB, with a maximum of 16,384 pixels per side and 33,554,432 pixels overall. A project can hold up to 75,497,472 pixels across distinct images. Embedded data is also subject to the project limits.
+
 ## Explore Cascade 17
 
 Choose **Open in Workspace** in the export panel to [annotate a calibrated vector copy](./workspace.md), arrange layers and save viewpoints. The transfer omits sheet images. Keep the original drawing for editing.
@@ -250,6 +300,23 @@ Open two or more dated project exports in [Survey History](history.md#compare-pl
 | Ctrl or Cmd + Z | Undo, with Shift to redo |
 | Home, +, − | Fit and zoom |
 | ? | Open help |
+
+## Import and publish drawings in Blood
+
+[`bm_plan_exchange`](../api/bm_plan_exchange.html) reads SVG and ASCII DXF in memory. Review `Sheet.skipped` and `Sheet.interpolated` before accepting a drawing. The bounds are in source units. Check a known dimension after applying the file scale. For a unitless file, use `Drawing.calibrate` from [`bm_plan_editor`](../api/bm_plan_editor.html) before exporting.
+
+```blood
+let sheet=bm_plan_exchange.vector("pump-annex.dxf",bytes)?
+let drawing=sheet.drawing()?
+let plan=bm_plan_exchange.plan_svg(drawing,0,100)?
+let model=bm_plan_exchange.model_dxf(drawing.model)?
+```
+
+The [sample DXF](../web_blueprint_studio/samples/pump-annex.dxf) uses millimetres. It spans 28 × 30.5 m and contains 14 column inserts. The reader reports one skipped text entity and one curve interpolated from fit points. Use `sheet.drawing(true)` to trace over the source. To add a level to an open drawing, call `sheet.insert(mut drawing)`. The change supports undo.
+
+- A vector file can contain up to 32 MiB, 512 layers, 80,000 paths and 120,000 spans. Nested blocks and local symbols have depth and expansion limits. External resources, scripts and DTDs are unsupported.
+- `plan_svg` stores registered coordinates in millimetres. The denominator sets the printed size. The SVG preserves visible path profiles, including vertical braces. It draws hardware as guides. Keep the project JSON to retain editable fixtures and views.
+- `wire_svg` accepts a projection with the two angles in radians and the display gap in metres. `obj` and `model_dxf` export the visible assembly in true metres with Z up. Use `Selection` to limit either format to one level or omit devices.
 
 ## Use the Blood geometry library
 
