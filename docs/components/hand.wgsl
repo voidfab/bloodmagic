@@ -19,8 +19,8 @@ fn hand_spin(v: vec3f, k: vec3f, a: f32) -> vec3f { return v * cos(a) + cross(k,
 fn hand_between(a: HandPose, b: HandPose, whole: f32, fingers: vec4f, thumb: f32) -> HandPose {
   var o: HandPose; o.reach = mix(a.reach, b.reach, whole); o.back = mix(a.back, b.back, whole); o.roll = mix(a.roll, b.roll, whole); o.at = mix(a.at, b.at, whole); o.bend = mix(a.bend, b.bend, whole); o.splay = mix(a.splay, b.splay, fingers); o.thumb = mix(a.thumb, b.thumb, thumb);
   o.curl = mat4x3f(mix(a.curl[0], b.curl[0], fingers.x), mix(a.curl[1], b.curl[1], fingers.y), mix(a.curl[2], b.curl[2], fingers.z), mix(a.curl[3], b.curl[3], fingers.w)); return o; }
-/// Put hand k in a pose round a held point. `build` is length, girth, age, and 1 for a left hand, which is
-/// the mirror image of a right one. `turn` is then -1: a cross product of turned vectors changes sign, and so does the winding.
+/// Put hand k in a pose round a held point. `build` is length, girth, age, and 1 for a right hand, which is
+/// the mirror image of a left one. `turn` is then -1: a cross product of turned vectors changes sign, and so does the winding.
 fn hand_set(k: i32, q: HandPose, build: vec4f, held: vec3f) {
   let x = normalize(q.reach); let y = hand_spin(normalize(q.back - x * dot(x, q.back)), x, q.roll); let turn = 1.0 - 2.0 * build.w; let z = cross(x, y) * turn; HANDS[k].turn = turn;
   HANDS[k].x = x; HANDS[k].y = y; HANDS[k].z = z; HANDS[k].o = held - (x * q.at.x + y * q.at.y + z * q.at.z); HANDS[k].bend = q.bend; HANDS[k].long = build.x; HANDS[k].fat = build.y; HANDS[k].old = build.z;
