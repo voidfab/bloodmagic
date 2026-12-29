@@ -29,7 +29,7 @@ The reusable optical stage splits responsibility cleanly between deterministic B
 | `02` Chromatic Filament Torus | 24,576 instanced micro-filaments + hairline shadow grooves + iridescent pixel-sort waterfall (`2.9 ms` @ `768×1366`) | **Shipped** (`study_02_filament_torus.wgsl`) |
 | `06` Singularity Plume | Event horizon iris + relativistic flare + 16,384 jittered directional engraved streamlines (`2.8 ms` @ `864×1080`) | **Shipped** (`study_06_singularity_plume.wgsl`) |
 | `01` Thermal Topographic Bezel | Anodized titanium chamfer bezel, Fresnel glass sheen, HUD reticles, and 46-level `fwidth`-AA contours (`3.5 ms` @ `756×1344`) | **Shipped** (`study_01_thermal_bezel.wgsl`) |
-| `07` Gyro Armillary | Hardware `4× MSAA` + `depth24plus` hidden-line wireframe sphere + 4 nested gimbal torus rings (`2.4 ms` @ `1024×768`) | **Shipped** (`study_07_gyro_armillary.wgsl`) |
+| `07` Armillary | Marched brass instrument with four sampled edges, analytic ring shadows, a star chart projected on a dome, and a lit shaft with dust (about `8 ms` @ `1024×768`) | **Shipped** (`orrery_paint.blood`) |
 | `03` Gravity Dot Field | 28,224 instanced perspective HDR glowing spheres with normal-slope caustic rim (`2.9 ms` @ `1080×1080`) | **Shipped** (`study_03_gravity_dot_field.wgsl`) |
 | `05` Op-Art Perspective Corridor | `4× RGSS` supersampled box-filtered perspective corridor with corner AO creases (`2.3 ms` @ `720×1280`) | **Shipped** (`study_05_op_art_corridor.wgsl`) |
 | `09` Radial Check Vortex | `4× RGSS` dual-torsion scalloped optical funnel with sculpted porcelain/obsidian micro-bevels & core convergence (`9.5 ms` @ `720×1280`) | **Shipped** (`study_09_radial_check_vortex.wgsl`) |
