@@ -42,7 +42,6 @@ const StudioAvailability = (() => {
     bm_multiwindow: "Moving tabs between OS windows needs the desktop window manager. You can try the layout in the design preview.",
     bm_platform_gpu: "Running the backend checks requires platform shader tools and a native GPU device.",
     bm_wgsl: "The build translates these shaders to several native formats. Compilation and backend validation run in the local toolchain.",
-    bm_wgsl_suite: "These shaders are compiled and checked with the local GPU toolchain. The web studios use the resulting drawing techniques.",
     bm_glass: "Compositing a translucent layer over a native scene requires a Metal host. The design preview lets you explore the panel layout."
   };
   const library = {
