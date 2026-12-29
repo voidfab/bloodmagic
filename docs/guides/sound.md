@@ -27,6 +27,8 @@ silence 5.6-6
 nothing else
 ```
 
+If the end is meant to run into the beginning, add the line `loops`. Without it an open end is pointed out, and nothing is checked at the seam.
+
 ## Set up for quick rounds
 
 `start FOLDER` makes a folder with a settings file that already plays and a target that it meets. Replace both. `settings` prints the layers a settings file can hold: voices, tones, noise, struck metal, bowed steel, drums and grains. If you have a program of your own, `start FOLDER PROGRAM SOURCE` runs that instead, as `PROGRAM SETTINGS.txt NEW.wav`, and refuses to run it when it is older than its source.
@@ -46,6 +48,11 @@ A round becomes the best one only by `best FOLDER N 'WHO SAYS SO'`.
 ## Ask what it will be taken for
 
 A sound can meet every number and still be heard as something else. `blind FILE.wav FOLDER` makes a folder that does not say what the sound is, with pictures, numbers and questions. Give it to a reader who has not seen the work, and nothing else. The reader writes `answer.txt`; `heard FILE.wav from FOLDER` keeps it beside the sound, and `heard FILE.wav user 'WORDS'` keeps what a listener said. For a natural sound, a struck instrument in the answer is a fail, even as the second guess.
+
+Two mix-ups that came up in practice:
+
+- Short scattered tones at clear pitches are taken for a mallet instrument.
+- Dry ticks that grow in number were taken for applause. A steady hiss from the start, drops of different sizes and a rain that is all there within a second ended that. They were changed together, so which of them did it is not known.
 
 `families OUT.png` draws nine known kinds of sound beside each other, as a key to the pictures.
 
