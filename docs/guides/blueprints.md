@@ -2,6 +2,29 @@
 
 [Cascade 17](../web_blueprint_studio/?site=campus) · [Pier 09 editor](../web_blueprint_studio/) · [Plan](../web_blueprint_studio/?mode=1) · [Wireframe](../web_blueprint_studio/?mode=2) · [Pier 09 map](../web_blueprint_studio/?site=3d) · [Match two points](../web_blueprint_studio/?site=match) · [Placed PDF](../web_blueprint_studio/?site=sheet) · [API](../api/bm_map_plans.html)
 
+## Try Blueprint Desk
+
+[Open the Blood editor](../web_blueprint_studio/desk.html) · [Play the tour](../web_blueprint_studio/desk.html?tour=1) · [Start at the process hall](../web_blueprint_studio/desk.html?view=edit) · [Walk](../web_blueprint_studio/desk.html?view=walk) · [Camera](../web_blueprint_studio/desk.html?view=lens)
+
+This preview runs the same Blood drawing surface on desktop and WebAssembly. It starts with Cascade 17. Use the [full studio](../web_blueprint_studio/) for PDF pages, image files, survey controls, maps and drawing sets. Save a project JSON there and open it in Desk to inspect the structure. Embedded images and site metadata are preserved in that project even when a view does not display them.
+
+1. Press **T** to play a tour of your drawing. Pause with Space and step with the arrows. Escape restores your previous view.
+2. Use **1** for the assembly, **2** for the plan, **3** to walk and **4** to edit. Page Up and Page Down move between levels. Use the floor strip to switch on touch screens.
+3. In Edit, press **R** to trace and **C** to close a ring. Use **V** to select a path and drag its vertices. Press **K** and mark two points to calibrate a known length. **P** places a door or device. **B** opens levels and **G** opens source layers. Undo with **Z** and redo with **Y**.
+4. The **File** menu opens JSON, gzip, ASCII DXF and SVG. Review imported paths, extents and skipped entities before adding or replacing a floor. **Trace as guide** keeps the reference in plan only. Save a project to retain editable drawing data.
+5. Press **J** for printable plan and wireframe SVG or measured OBJ and DXF. Use **?** for shortcuts. In Walk, use **W A S D** to move, **Q E** to change eye height, **X** for X-ray and brackets to cycle saved viewpoints.
+
+Run these from the repository root. Window dialogs use macOS. MP4 recording requires FFmpeg.
+
+```sh
+blood run --release blueprint_desk.main
+blood run --release blueprint_desk.main -- --open docs/web_blueprint_studio/samples/pump-annex.dxf --plan annex.svg --scale 50
+blood run --release blueprint_desk.main -- --width 1920 --height 1080 --tour-mp4 tour.mp4
+blood run --release blueprint_desk.main -- --profile
+```
+
+The native executable also accepts `--blank`, `--guide`, `--project`, `--view`, `--wire`, `--obj`, `--dxf` and `--smoke`. Use one output per invocation.
+
 ## Explore Cascade 17
 
 Choose **Open in Workspace** in the export panel to [annotate a calibrated vector copy](./workspace.md), arrange layers and save viewpoints. The transfer omits sheet images. Keep the original drawing for editing.
