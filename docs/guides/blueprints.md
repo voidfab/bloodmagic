@@ -70,6 +70,18 @@ Open the [three plans](../web_blueprint_studio/desk.html?view=annex&compare=1) o
 blood run --release blueprint_desk.main -- --query '?view=annex&compare=1'
 ```
 
+### Align levels and check the result
+
+Start with a measured level. For a new PDF set, select a floor in **Compare**, choose **Set scale**, mark a known distance and enter its length in the displayed unit. Use **Align** in Edit to set the origin and positive X direction. Return to **Compare** with **5**. To practice with existing measurements, open the [registered Pump Annex](../web_blueprint_studio/desk.html?view=annex&compare=1).
+
+1. Choose **Match levels** (**Match** on a phone) or press **M**. Pick a measured reference with the upper or lower arrow key and the moving sheet with the left or right arrow. The arrows beside each floor name do the same job. Both floors must be visible. After placing a mark, use **Reset** before changing floors.
+2. Pick a point on the reference, then the same point on the moving drawing. On a phone, the view switches sheets for you. Repeat at a distant point. For the Annex use A1 and E1. Use **N** for snapping to grid intersections and vertices, Shift to bypass it and **I** for a 3× loupe. Drag to pan and use the wheel to zoom each sheet independently. **H** cycles the display treatments.
+3. The desk finds a translation and rotation. **Lock scale** retains a measured scale. Unlock it to fit one uniform scale factor too. The fit keeps the original handedness and straight angles. It cannot correct mirrored scans, skew or local distortion.
+4. The next pair defaults to an independent check. Try A7 and E7. A check reports the error at that location and has no influence on the fit. Two fitted points alone can give a near-zero RMS even when the rest of the sheet is wrong. Use **Fit next** or **Check next** (**C**) to change the role of the next pair. You can mark up to 32 pairs. **Undo mark** (**Z**) removes one side at a time.
+5. Choose **Swipe** (**W**) to inspect the proposed overlay. Drag the handle or use left and right to move the seam. **V** switches the split direction. **Points** takes you back to the marks. Swipe with no marks to compare existing registrations.
+6. **Get CSV** (**X**) downloads the fitted and independent readings before you commit the change. The report includes each original Y-up point in drawing units, the two local positions, signed moving-minus-reference offsets in metres, error lengths, group statistics and the proposed transform. Level and point numbers start at one. Empty check fields mean no independent measurement.
+7. **Apply** (**Enter**) commits the transform as one edit. **Z** undoes it and **Y** redoes it in Compare. **Cancel** discards the proposed match. Escape steps out of Swipe, then out of Match. Save the project to retain the registration. Keep the CSV separately if you need a record of the points.
+
 ### Trace a scan in Blueprint Desk
 
 Open a still image or drop it on the desk. Review the pixel dimensions and choose **Open as new drawing**, **Add level** or **Replace level**. Replacing a floor keeps its elevation and storey height. A scan starts without a physical scale.

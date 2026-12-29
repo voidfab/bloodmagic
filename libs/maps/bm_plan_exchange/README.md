@@ -51,4 +51,8 @@ let drawing=set.finish()?
 
 A set can contain up to 32 pages. The preflight allows 75,497,472 pixels across all pages. Encoded image references have a combined limit of 96 MiB. The PNGs retain rendered page content only.
 
+## Report a proposed registration
+
+Call `bm_plan_exchange.match_csv(drawing,fixed,moving,pairs,lock)?` before applying the fit. The two input level numbers are zero-based. CSV rows carry one-based numbers, the fit or check role, source coordinates, local metres, residuals, statistics and the proposed registration. A check is excluded from fitting. The report leaves the drawing and undo history unchanged.
+
 See the [Blueprint guide](../../../docs/guides/blueprints.md) for size limits, controls and native commands.

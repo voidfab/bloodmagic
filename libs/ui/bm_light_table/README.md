@@ -30,4 +30,8 @@ let linked=next.pixel(point)
 
 The extent is in a common Y-up coordinate system. Its first two values give the lower left corner. Reuse the same extent, viewport and pane dimensions to keep adjacent plans at the same physical scale. `Projection.pixel` and `Projection.local` operate on absolute canvas pixels. Feed pointer deltas to `Viewport.pan` in the same units. Rebuild each projection after zooming, panning or resizing. Give an unregistered sheet its own viewport.
 
+## Reveal an overlay
+
+Start with `bm_light_table.Divider {}`. Render the reference through the clip from `divider.part(area)` and the registered image through `divider.part(area,true)`. Both use the same projection over the full area. Restore the previous clip after each draw. Call `divider.handle(mut board,area,id)` last, then pass the pointer in canvas pixels to `divider.drag(area,pointer)` while the handle is held. Set `horizontal` for a top and bottom split.
+
 See [the PDF picker](../bm_blueprint_desk/src/pdf_proof.blood) and the [Blueprint guide](../../../docs/guides/blueprints.md).
