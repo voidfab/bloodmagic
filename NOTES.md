@@ -239,7 +239,6 @@ Longer notes on the studios, packages and native examples, moved here from the R
 | `libs/core/bm_btree_kv/` | Pure-Blood (`caps: []`) **deterministic ordered B+Tree KV store**: leaf sibling range/prefix scans, MVCC snapshots + GC & `BTKV v1` CRC32C codec (`15/15`) | `verify` |
 | `libs/core/bm_sql_lite/` | Pure-Blood (`caps: []`) **embedded relational SQL engine**: `SELECT`/`JOIN`/`GROUP BY`/`HAVING`/`ORDER`/`LIMIT`, 3-valued NULL logic, linear `LIKE`, `explain()` & CSV/JSON export (`16/16`) | `verify` |
 | `libs/core/bm_json_query/` | Pure-Blood (`caps: []`) **bounded JSONPath & jq-lite query engine**: RFC 8259 codec, pipes/`map`/`select`/`del`, sensitive-key redaction & structural `diff_json` (`16/16`) | `verify` |
-| `libs/core/bm_crypto_hash/` | Pure-Blood (`caps: []`) **cryptographic digest & KDF suite**: FIPS-180-4 SHA-256, RFC 7693 BLAKE2s-256, HMAC-SHA256, HKDF-SHA256, `ct_eq` & Base64/Hex codecs (`18/18`) | `verify` |
 | `libs/core/bm_compress_lz/` | Pure-Blood (`caps: []`) **lossless compression & entropy suite**: LZ4 block/`LZ4F` frame w/ xxHash32 + zip-bomb cap, Delta+ZigZag+Varint `i64` & canonical Huffman (`17/17`) | `verify` |
 | `libs/core/bm_merkle_cas/` | Pure-Blood (`caps: []`) **content-addressed store & Merkle tree**: domain-separated SHA-256 proofs, two-tree sync diff & pin/unpin mark-sweep GC (`17/17`) | `verify` |
 | `libs/core/bm_patch_diff/` | Pure-Blood (`caps: []`) **binary delta, unified patch & 3-way merge**: `BPD1` rolling-hash delta w/ pre/post CRC32C, Myers diff & conflict markers (`20/20`) | `verify` |
