@@ -48,6 +48,8 @@ Use `Gray8.pack(pixels,w,h)` for a straight RGBA8 scan in row order. It returns 
 
 Use `PixelGrid` to mark an oriented raster in top-left pixel coordinates. `frame(panel,viewport)` fits it. Use the same projection with `screen` and `pick` to position and recover a drawing control. `focus` centres a second viewport on the original point at any magnification. `step` moves the control in image pixels, even at fractional zoom.
 
+`PixelInput` holds independently typed X and Y values. Use `grid.enter(input, .X, value)` or `grid.enter(input, .Y, value)` to validate each one. `input.point()` becomes available only after both fields are present. An explicit zero is a valid coordinate. A blank stays blank.
+
 `AxisDial.fit(panel.bounds())` places a bearing control over a plan. The first arrow points in the direction of screen right, the second in the direction of depth. `angle(pointer)` returns radians counterclockwise from +X and ignores the centre. Register the hit region independently and commit the value when the drag ends. See [elevation registration](../bm_blueprint_desk/src/register_axis.blood).
 
 See [the PDF picker](../bm_blueprint_desk/src/pdf_proof.blood) and the [Blueprint guide](../../../docs/guides/blueprints.md).

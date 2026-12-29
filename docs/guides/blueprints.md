@@ -4,7 +4,7 @@
 
 ## Try Blueprint Desk
 
-[Open the Blood editor](../web_blueprint_studio/desk.html) · [St. Croix Island Light](../web_blueprint_studio/desk.html?view=st-croix) · [Registered Pump Annex](../web_blueprint_studio/desk.html?view=annex) · [Compare three levels](../web_blueprint_studio/desk.html?view=annex&compare=1) · [Lift plans](../web_blueprint_studio/desk.html?view=annex&lift=1) · [Building section](../web_blueprint_studio/desk.html?view=section) · [Guided inspection](../web_blueprint_studio/desk.html?view=annex&tour=1) · [PDF light table](../web_blueprint_studio/desk.html?view=sheets) · [Play the tour](../web_blueprint_studio/desk.html?tour=1) · [Start at the process hall](../web_blueprint_studio/desk.html?view=edit) · [Walk](../web_blueprint_studio/desk.html?view=walk) · [Camera](../web_blueprint_studio/desk.html?view=lens)
+[Open the Blood editor](../web_blueprint_studio/desk.html) · [St. Croix Island Light](../web_blueprint_studio/desk.html?view=st-croix) · [Measure two elevations](../web_blueprint_studio/desk.html?view=checkpoints) · [Registered Pump Annex](../web_blueprint_studio/desk.html?view=annex) · [Compare three levels](../web_blueprint_studio/desk.html?view=annex&compare=1) · [Lift plans](../web_blueprint_studio/desk.html?view=annex&lift=1) · [Building section](../web_blueprint_studio/desk.html?view=section) · [Guided inspection](../web_blueprint_studio/desk.html?view=annex&tour=1) · [PDF light table](../web_blueprint_studio/desk.html?view=sheets) · [Play the tour](../web_blueprint_studio/desk.html?tour=1) · [Start at the process hall](../web_blueprint_studio/desk.html?view=edit) · [Walk](../web_blueprint_studio/desk.html?view=walk) · [Camera](../web_blueprint_studio/desk.html?view=lens)
 
 This preview runs the same Blood drawing surface on desktop and WebAssembly. It starts with Cascade 17. Use the [full studio](../web_blueprint_studio/) for survey controls, maps and drawing sets. Save a project JSON there and open it in Desk to inspect the structure. Embedded images and site metadata are preserved in that project even when a view does not display them.
 
@@ -165,6 +165,7 @@ For the St. Croix finial, choose **West / North** and **Finial tip**. The sight 
 - Drag the scene to turn and tilt. Shift-drag pans. Scroll or use + and − to zoom. Click a coloured label or press Home or End to face a drawing. The slider turns between A and B. Space starts or pauses the turn. **F** restores the default view.
 - **Sheets**, **Model**, **Rays** and **Spread** control the view. Their shortcuts are H, W, R and G. Spread moves the drawing planes along the sight lines. This distance is for inspection only.
 - **Play tour** or T starts the walkthrough. Step with the arrows or pause with Space. **Explore** or Enter keeps the current camera. Exit the tour to restore the previous view. Escape from the pair returns to the original flat sheet.
+- **Mark point** or M opens the [checkpoint editor](#measure-a-feature-on-two-drawings). **New** there or N here starts a fresh point.
 - **Get CSV** or X exports the displayed pair and all its matched checkpoints. The one-based sheet and mark indices refer to the companion file. The report includes original pixels, the measured XY, both heights, B − A, model coordinates, measured minus model offsets and the absolute sine of the angle between views. Distances are in metres.
 
 The room pairs a checkpoint only when its name and expected model coordinates identify a single match on each side. Order within a sheet is immaterial. The sight lines use the two *observed* pixels. The model estimate identifies the shared feature and supplies the comparison values. Opposite drawings cannot locate a point in plan. The viewer also skips pairs with an absolute sine below 0.1 because nearly parallel lines amplify small picking errors. See [Elevation.crossing](../api/bm_plan_editor.html) and [ElevationSheet.correspondence](../api/bm_plan_exchange.html).
@@ -179,6 +180,48 @@ blood run --release blueprint_desk.main -- \
 blood run --release blueprint_desk.main -- --query '?view=paired' \
   --width 1920 --height 1080 --tour-mp4 elevations.mp4
 ```
+
+### Measure a feature on two drawings
+
+[Open the checkpoint editor](../web_blueprint_studio/desk.html?view=checkpoints) · [See the paired wireframe](../web_blueprint_studio/desk.html?view=paired)
+
+Choose two registered elevations under **Pair in 3D**. Click **Mark point** or press **M** to inspect the selected checkpoint. Press **N** to start a new one. You can measure two positions as soon as the drawings are registered, even if the building has no model for that feature.
+
+1. Choose the same physical feature in each drawing. Click once to place an observation. Drag the point to refine it. On a phone, tap the sheet name to switch between A and B.
+2. Use **Detail** to bring the marks closer. The two drawings and the two magnifiers share a vertical scale. They correct for the rotation of the scans. An amber line shows A's height on both drawings. A blue line does the same for B. **B − A** is positive when B is higher.
+3. Choose **Point CSV** or press **C** to keep a single measurement. The 14 columns give one-based sheet numbers, original pixel positions, observed X and Y in project metres, two heights, their difference, the absolute sine of the angle between views and both scales in metres per pixel. This file records what you picked. It excludes model coordinates and leaves both documents untouched.
+4. To keep the feature as a named checkpoint, click **Name point** and enter its expected model X, Y and Z in metres. Use an independent source for those values. A square marks the model position. The coloured point shows your observation. Moving the square cannot change the measured heights.
+5. Choose **Apply and save**. The revised `.elevations.json` opens in the same 3D view. Save this companion alongside the plan. **Get CSV** in the 3D view exports all shared checkpoints on the current pair, including offsets from the model. Press **S** there to save the companion again.
+
+Use the two chevrons beside the name to select a known feature, including one that appears on another sheet. This lets you extend a checkpoint to a new view. Changing its name or model coordinates affects every matching sheet. Only the two open drawings get new pixel positions. **Remove** asks before deleting those two observations and leaves other sheets intact.
+
+| Task | Controls |
+|---|---|
+| Choose A or B | 1 or 2, or tap the sheet name |
+| Choose an existing point | Page Up, Page Down or the bracket keys |
+| Move an observation | Arrow keys for one pixel, Shift and arrow keys for 0.1 pixel |
+| Enter pixel X or Y | X or Y, measured right and down from the top left |
+| Enter name or expected model X, Y, Z | T for name, J, K and L for model coordinates |
+| Compare the source and wireframe | H switches paper treatment, W toggles the model and G toggles guides |
+| Change magnification | I for detail, F to fit, scroll or + and − for zoom |
+| Pan | Drag away from the point, or Shift-drag over it |
+| Review a change | Z to undo, Shift+Z to redo, Escape to discard the draft |
+| Clear the active pixel pair | Delete clears the active sheet's X and Y. Shift+Delete requests removal on both sheets. |
+
+The editor accepts zero as an image coordinate. A blank field stays unmeasured. Subpixel controls help with precise placement. The source resolution and the quality of the registration still limit what you can infer from a small difference.
+
+#### Reproduce a measurement
+
+The St. Croix west and north drawings have an existing mark at the tip of the finial. The first command exports that observation from the two source images. The second opens the same point and writes the common-scale view.
+
+```sh
+blood run --release blueprint_desk.main -- --query '?view=checkpoints' \
+  --key PageDown --report finial.csv
+blood run --release blueprint_desk.main -- --query '?view=checkpoints' \
+  --key PageDown --key i --view finial-detail.png
+```
+
+Use [PixelInput and PixelGrid](../api/bm_light_table.html) in a custom editor. [ElevationSet.observation_csv, mark_pair and remove_pair](../api/bm_plan_exchange.html) provide the file operations. A failed change leaves every sheet in place.
 
 ### Compare the Pump Annex drawings
 
