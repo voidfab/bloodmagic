@@ -58,6 +58,18 @@ After changing `src/browser.blood`, rebuild the CLI and run
 `"$out/bloodmagic" --print-loader > docs/shared/blood_surface.js` from the
 BloodMagic root. The scaffold test checks byte-for-byte agreement.
 
+### Several surfaces on one page
+
+The first `canvas[data-blood]` supplies the default view. A page with one surface needs no other choices. For deep links to other views, see [Map Atlas](../../docs/web_map_studio/index.html) and [atlas_entry](../../web/atlas_entry/src/entry.blood).
+
+The default canvas can specify `data-default="?mode=0"` and `data-entry="entry.wasm"`. An empty address uses the default immediately. If a search or fragment is present, the shared loader runs the entry module before requesting any surface assets. The module has no imports. Its `entry(input:[u8], mut out:[u8])->u32` export receives up to 4,096 UTF-8 bytes of search and fragment. Return the number of output bytes including the first byte, which chooses the panel. A zero length signals an error.
+
+- Panel 0 keeps the original markup.
+- Panels 1 through 255 copy a local `<template data-panel="1">` or its numbered equivalent into the canvas parent. Include the canvas, its inputs and the accessible controls. Keep the loading message and templates outside that parent.
+- The remaining bytes hold the initial query for Blood. Only the selected surface reads assets. The entry module supplies neither markup nor module paths.
+
+Use normal page links to change families. A new page starts a new instance. Keep controls that need to share in-memory data on the same surface.
+
 ## Wrap a binary in a Mac app
 
 ```sh

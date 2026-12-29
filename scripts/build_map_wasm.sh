@@ -4,7 +4,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 if [ "$#" -eq 0 ]; then
-    set -- atlas_globe globe_surface galaxy_surface coast_surface cartography_surface atlas_galaxy atlas_island atlas_vector atlas_analysis atlas_time atlas_signals atlas_workspace
+    set -- atlas_entry survey_surface atlas_globe globe_surface galaxy_surface coast_surface cartography_surface atlas_galaxy atlas_island atlas_vector atlas_analysis atlas_time atlas_signals atlas_workspace
 fi
 for name do
     shift

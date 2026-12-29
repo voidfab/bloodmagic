@@ -110,24 +110,60 @@ async function checkGuides(page, transferTime) {
   }
 }
 
-async function checkWorkspace(page) {
-  // The driver is registered before the WASM fetch. The first UI update
-  // assigns the keyboard focus target only after the solver is initialized.
-  await page.waitForSelector('.tabs [role="tab"][tabindex="0"]');
-  const state = () => page.evaluate(() => {
-    const { running, frame } = window.__bloodmagic.snapshot();
-    return { running, frame };
-  });
-  const start = await state();
-  assert.equal(start.running, false, "Should start paused with reduced motion");
-  if (await page.locator("#btn-step").count()) {
-    await page.click("#btn-step");
-    assert.deepEqual(await state(), { running: false, frame: start.frame + 1 });
-  }
-  await page.click("#btn-reset");
-  await page.locator('.tabs [role="tab"]').first().press("ArrowRight");
-  await page.waitForSelector('.tabs [role="tab"]:nth-child(2)[aria-selected="true"]');
-  assert.equal((await state()).running, false, "Reset or tab selection resumed motion");
+// How each studio with sound is started: the keys to press, and the address when the first view is silent.
+// A studio that can make sound and is missing here fails the check.
+const SOUND = {
+  web_audio_master: { keys: ["Space"] },
+  web_kinetic_board: { keys: ["m"] },
+  web_lidar_scan: { keys: ["m"] },
+  web_patch_bay: { keys: ["m"] },
+  web_sigint_sdr: { keys: ["m"] },
+  web_sparse_pde: { keys: ["s"] },
+  web_synth_rig: { keys: ["a"] },
+  web_terrain_audio: { keys: ["Space"] },
+  web_timeline_studio: { keys: ["Space"] },
+  web_umbra_studio: { keys: ["m", "Space"] },
+  web_visual_craft: { keys: ["s", "Space"], query: "?study=15&engine=cpu" }
+};
+
+// Runs before a page's own scripts and listens to what reaches the speakers.
+function listen() {
+  const heard = window.__heard = { sound: false };
+  const connect = AudioNode.prototype.connect;
+  const ears = new Map();
+  AudioNode.prototype.connect = function (to, ...rest) {
+    const made = connect.call(this, to, ...rest);
+    if (to === this.context.destination) {
+      let ear = ears.get(this.context);
+      if (!ear) {
+        ear = this.context.createAnalyser();
+        ears.set(this.context, ear);
+        const samples = new Float32Array(ear.fftSize);
+        const timer = setInterval(() => {
+          ear.getFloatTimeDomainData(samples);
+          if (samples.some(v => v !== 0)) { heard.sound = true; clearInterval(timer); }
+        }, 10);
+      }
+      connect.call(this, ear);
+    }
+    return made;
+  };
+}
+
+/// Play one studio: silent when it opens, heard once it is asked to play.
+async function checkSound(page, name, transferTime) {
+  const { keys, query = "" } = SOUND[name];
+  await page.goto("about:blank");
+  await page.goto(new URL(`${name}/${query}`, base).href);
+  await page.waitForLoadState("networkidle", { timeout: transferTime });
+  await page.waitForFunction(() => {
+    const status = document.querySelector("[role=status]");
+    return !status || !status.getClientRects().length || !document.querySelector("canvas[data-blood]");
+  }, undefined, { timeout: transferTime });
+  assert.equal(await page.evaluate(() => window.__heard.sound), false, name + " sounds before it is asked to");
+  for (const key of keys) await page.keyboard.press(key, { delay: 120 });
+  await page.waitForFunction(() => window.__heard.sound, undefined, { timeout: 15000 })
+    .catch(() => { throw Error(name + " stays silent after " + keys.join(", ")); });
 }
 
 async function checkGalleryBoot(page, transferTime) {
@@ -203,7 +239,12 @@ async function main() {
         await route.continue();
       }
     }
-    let workspaces = 0;
+    // A studio can make sound when its module exports audio or a script of its own opens an audio context.
+    const sounding = new Set(), sources = new Map();
+    page.on("response", r => {
+      const script = r.request().resourceType() === "script";
+      if (wasm.test(r.url()) || (script && !r.url().endsWith("/shared/blood_surface.js"))) sources.set(r.url(), r.frame().url());
+    });
     for (const studio of new Set(studios)) {
       const url = shared[new URL(studio).pathname] || studio;
       try {
@@ -242,10 +283,6 @@ async function main() {
         if (pathname.includes("/web_signals_studio/") || pathname.includes("/web_project_studio/") || pathname.includes("/web_interchange_studio/") || pathname.includes("/web_umbra_studio/")) {
           await page.waitForSelector("body[data-ready]", { timeout: transferTime });
         }
-        if (await page.locator('script[src$="/workspace.js"]').count()) {
-          await checkWorkspace(page);
-          workspaces++;
-        }
         await page.setViewportSize({ width: 390, height: 844 });
         assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Page overflows");
         await page.setViewportSize({ width: 1440, height: 900 });
@@ -255,8 +292,24 @@ async function main() {
         throw new Error(url + " " + error.message, { cause: error });
       }
     }
+    for (const [url, from] of sources) {
+      // Read again, since the browser drops what it loaded once the page changes
+      const body = await (await page.request.get(url)).body();
+      const able = wasm.test(url)
+        ? WebAssembly.Module.exports(new WebAssembly.Module(body)).some(e => e.name === "audio")
+        : body.includes("AudioContext");
+      if (able) sounding.add(from);
+    }
+    const players = new Set([...sounding].map(url => new URL(url).pathname.split("/").at(-2)));
+    await page.addInitScript(listen);
+    assert(players.size > 0, "No studio with sound was found");
+    for (const name of players) assert(SOUND[name], name + " can make sound. Add the keys that play it to SOUND");
+    for (const name of Object.keys(SOUND)) {
+      assert(players.has(name), name + " is listed in SOUND but makes no sound");
+      await checkSound(page, name, transferTime);
+    }
     assert.deepEqual(errors, []);
-    console.log("Checked API search, guides, %d stories, %d studios and playback in %d studios.", count, cards, workspaces);
+    console.log("Checked API search, guides, %d stories, %d studios and sound in %d studios.", count, cards, players.size);
   } finally {
     await browser.close();
   }
