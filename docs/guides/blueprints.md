@@ -10,7 +10,7 @@ This preview runs the same Blood drawing surface on desktop and WebAssembly. It 
 
 1. Press **T** to play a tour of your drawing. Pause with Space and step with the arrows. Escape restores your previous view.
 2. Use **1** for the assembly, **2** for the plan, **3** to walk and **4** to edit. Page Up and Page Down move between levels. Use the floor strip to switch on touch screens.
-3. In Edit, press **R** to trace and **C** to close a ring. Use **V** to select a path and drag its vertices. Press **K** and mark two points to calibrate a known length. **P** places a door or device. **B** opens levels and **G** opens source layers. Undo with **Z** and redo with **Y**.
+3. In Edit, press **R** to trace and **C** to close a ring. Use **V** to select a path and drag its vertices. Press **K** and mark two points to calibrate a known length. **P** places a door or device. Select a single swing door and press **X** or use **Swap side** to move the hinge to the other jamb. The opening percentage and direction stay fixed. **B** opens levels and **G** opens source layers. Undo with **Z** and redo with **Y**.
 4. The **File** menu opens JSON, gzip, ASCII DXF, SVG, PDF, PNG, JPEG and still WebP. Review imported paths, extents and skipped entities before adding or replacing a floor. **Trace as guide** keeps the reference in plan only. Save a project to retain editable drawing data.
 5. Press **J** for printable plan and wireframe SVG or measured OBJ and DXF. Use **?** for shortcuts. In Walk, use **W A S D** to move, **Q E** to change eye height, **X** for X-ray and brackets to cycle saved viewpoints.
 
@@ -98,6 +98,12 @@ Start with a measured level. For a new PDF set, select a floor in **Compare**, c
 5. Choose **Swipe** (**W**) to inspect the proposed overlay. Drag the handle or use left and right to move the seam. **V** switches the split direction. **Points** takes you back to the marks. Swipe with no marks to compare existing registrations.
 6. **Get CSV** (**X**) downloads the fitted and independent readings before you commit the change. The report includes each original Y-up point in drawing units, the two local positions, signed moving-minus-reference offsets in metres, error lengths, group statistics and the proposed transform. Level and point numbers start at one. Empty check fields mean no independent measurement.
 7. **Apply** (**Enter**) commits the transform as one edit. **Z** undoes it and **Y** redoes it in Compare. **Cancel** discards the proposed match. Escape steps out of Swipe, then out of Match. Save the project to retain the registration. Keep the CSV separately if you need a record of the points.
+
+### Match a door to a plan
+
+In **Edit**, choose a swing door, set its width and rotation to span the opening, then use **Swap side** to put the hinge on the marked jamb. At zero rotation the door swings toward the top of the source drawing. **Left** and **Right** are read while facing the direction the door opens. Zoom in on the selected door to see its swing arc. The solid part shows the current opening and the dotted part shows the remaining travel. Rotate the fixture by 180° to reverse the direction. Press **Z** to undo.
+
+In a saved project, `right_hinge: true` places the pivot at the positive end of the door’s local X axis. An absent field selects the original negative end. The optional field applies to single swing doors. Use the Blood desk to preserve this choice. Older viewers can ignore it. The wireframe and geometry exports include the leaf at the chosen angle.
 
 ### Trace a scan in Blueprint Desk
 
