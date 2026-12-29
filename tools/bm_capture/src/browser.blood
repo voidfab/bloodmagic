@@ -1,0 +1,352 @@
+namespace bm_capture
+
+// One Chrome without a window, steered over its own debugging connection. The page is used as a person
+// would: open a link, press E, take the file it saves.
+
+struct Trouble { why: str }
+
+fn trouble(why: str) -> Trouble { Trouble { why: why.clone() } }
+
+const CHROME: str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+const MS: u64 = 1_000_000u64
+/// The longest wait for a study to load and draw, and for one saved frame. Some have a past to catch up on first.
+const PATIENCE: u64 = 90_000_000_000u64
+
+const FROM_LISTENER: u64 = 0u64
+const FROM_CHROME: u64 = 1u64
+const FROM_SIGNALS: u64 = 2u64
+const FROM_PAGE: u64 = 3u64
+
+/// One request of the page, as far as it has arrived.
+linear struct Caller { id: u64, fd: std.os.Fd, got: std.bytes.Bytes }
+
+linear struct Browser {
+    child: std.sys.IoChild
+    signals: std.sys.SignalWatcher
+    poller: std.sys.Poller
+    events: Vec<std.sys.PollEvent>
+    listener: std.os.Fd
+    callers: Vec<Caller>
+    named: u64
+    pipe: std.os.Fd
+    got: std.bytes.Bytes
+    /// Text of a message that comes in several parts.
+    part: Vec<u8>
+    asked: u64
+    /// Answers and finished downloads that nobody has picked up.
+    answers: Vec<(u64, std.json.Value)>
+    saved: Vec<str>
+    session: str
+    folder: str
+    site: str
+    token: str
+    /// The address the open page wrote for itself, without the part after #, and how many files it has saved.
+    base: str
+    used: u64
+}
+
+fn address(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001u32), port) }
+
+fn watch(mut p: std.sys.Poller, fd: std.os.Fd, who: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: who }, std.sys.Interest.of(.Readable))?
+}
+
+fn chrome() -> str needs { std.sys.Env } { std.os.env("BM_CHROME") ?? CHROME }
+
+/// Start Chrome with a profile of its own in `folder`, which has to exist, and connect to it.
+fn Browser.open(folder: str) -> Browser
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals } fails { std.sys.IoError, std.os.Errno, Trouble } {
+    let token = ""
+    for b in std.sys.Random.bytes(16u64)? { token = "${token}${HEX[(b / 16u8).to_u64()]}${HEX[(b % 16u8).to_u64()]}" }
+    let listener = std.sys.Net.listen(address(0u16), std.sys.ListenOptions { backlog: 64i32 })?
+    errdefer { std.sys.Fs.close_quiet(move listener) }
+    let site = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/${token}/"
+    let cmd = std.sys.command(chrome())
+    for arg in ["--headless=new", "--user-data-dir=${folder}/profile", "--remote-debugging-port=0", "--window-size=1400,1000", "--enable-unsafe-webgpu", "--use-angle=metal",
+        "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-component-update", "--disable-sync", "--mute-audio", "about:blank"] { std.sys.arg(mut cmd, arg) }
+    // Without a watched signal, ending this program would leave Chrome running.
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    errdefer { let _ = try std.sys.Signals.close(move signals) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+    errdefer { std.sys.IoChild.abort(move child) }
+    let (port, path) = door("${folder}/profile/DevToolsActivePort")?
+    let pipe = std.sys.Net.connect(address(port), .None)?
+    errdefer { std.sys.Fs.close_quiet(move pipe) }
+    std.sys.Net.send(pipe, std.bytes.of_str("GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\n\r\n"))?
+    let got = std.bytes.Bytes.new()
+    while true {
+        let end = end_of_head(got.view_of())
+        if end > 0u64 {
+            if !std.text.from_utf8_lossy(got.view_of()[0u64..end]).starts_with("HTTP/1.1 101") { fail trouble("Chrome refused the connection.") }
+            got.consume(end)
+            break
+        }
+        if std.sys.Net.recv_upto(pipe, mut got, 4096u64)? == 0u64 { fail trouble("Chrome closed the connection.") }
+    }
+    let poller = std.sys.Poll.open()?
+    watch(mut poller, listener, FROM_LISTENER)?
+    watch(mut poller, pipe, FROM_CHROME)?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) { std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: FROM_SIGNALS }, std.sys.Interest.of(.Readable))? }
+    Browser { child: move child, signals: move signals, poller: move poller, events: [], listener: move listener, callers: Vec.new_linear<Caller>(), named: FROM_PAGE, pipe: move pipe, got: move got,
+        part: [], asked: 0u64, answers: [], saved: [], session: "", folder: folder.clone(), site, token, base: "", used: 0u64 }
+}
+
+const HEX: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+
+/// Chrome writes the port it took, and a path that only we can read, to a file in its profile.
+fn door(file: str) -> (u16, str) needs { std.sys.Clock, std.sys.Fs } fails { Trouble } {
+    for _ in 0u64..600u64 {
+        let text: Option<str> = try std.sys.Fs.read_text(file)
+        let lines = (text ?? "").lines()
+        if lines.len() >= 2u64 && whole(lines[0]) is .Some(port) { return (port.to_u16(), lines[1].clone()) }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    fail trouble("Chrome did not start. Set BM_CHROME if it is not at ${CHROME}.")
+}
+
+/// Where the head of a message ends, or 0 if it has not all arrived.
+fn end_of_head(got: [u8]) -> u64 {
+    for i in 3u64..got.len { if got[i] == 10u8 && got[i - 1u64] == 13u8 && got[i - 2u64] == 10u8 && got[i - 3u64] == 13u8 { return i + 1u64 } }
+    0u64
+}
+
+/// Chrome and everything it opened end here.
+fn Browser.close(move b: Browser) needs { std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Signals } {
+    let Browser { child, signals, poller, listener, callers, pipe, .. } = move b
+    std.sys.IoChild.abort(move child)
+    let _ = try std.sys.Poll.close(mut poller)
+    Vec.drain_with(move callers) { move c =>
+        let Caller { fd, .. } = move c
+        std.sys.Fs.close_quiet(move fd)
+    }
+    std.sys.Fs.close_quiet(move pipe)
+    std.sys.Fs.close_quiet(move listener)
+    let _ = try std.sys.Signals.close(move signals)
+}
+
+/// Wait for one thing to happen, at most `ns`, and deal with it.
+fn Browser.turn(mut b: Browser, ns: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, Trouble } {
+    let _ = std.sys.Poll.wait(mut b.poller, mut b.events, .Some(ns))?
+    let ready: Vec<u64> = []
+    for e in b.events { ready.push(e.token.raw) }
+    for who in ready {
+        if who == FROM_SIGNALS {
+            if std.sys.Signals.try_recv(b.signals)? is .Some(_) { fail trouble("Stopped.") }
+        } else if who == FROM_LISTENER {
+            let fd = std.sys.Net.accept(b.listener)?
+            b.named += 1u64
+            b.callers.push_linear(Caller { id: b.named, fd: move fd, got: std.bytes.Bytes.new() })
+            watch(mut b.poller, b.callers[b.callers.len() - 1u64].fd, b.named)?
+        } else if who == FROM_CHROME {
+            if std.sys.Net.recv_upto(b.pipe, mut b.got, 1u64 << 20)? == 0u64 { fail trouble("Chrome ended.") }
+            b.read()?
+        } else { b.serve(who) }
+    }
+}
+
+/// More of a page's request has arrived.
+fn Browser.serve(mut b: Browser, who: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    for i in 0u64..b.callers.len() {
+        if b.callers[i].id != who { continue }
+        let more = std.bytes.Bytes.new()
+        let n: Option<u64> = try std.sys.Net.recv_upto(b.callers[i].fd, mut more, 65536u64)
+        b.callers[i].got.push_bytes(more.view_of())
+        let whole = end_of_head(b.callers[i].got.view_of()) > 0u64
+        if (n ?? 0u64) > 0u64 && !whole && b.callers[i].got.len() < 65536u64 { return }
+        let last = b.callers.len() - 1u64
+        if i != last { b.callers.swap(i, last) }
+        let .Ok(Caller { fd, got, .. }) = try b.callers.pop_linear() else { return }
+        if whole && bm_http_codec.parse_http_request(got.view_of(), bm_http_codec.HttpLimits.default_limits()) is .Ok((request, _)) {
+            // The page may have gone meanwhile, which is no fault here.
+            let _ = try std.sys.Net.send(fd, answer(request, b.token).view_of())
+        }
+        let _ = try std.sys.Poll.deregister_fd(mut b.poller, fd.borrow())
+        std.sys.Fs.close_quiet(move fd)
+        return
+    }
+}
+
+/// Take the whole messages out of what Chrome has sent.
+fn Browser.read(mut b: Browser) fails { Trouble } {
+    while true {
+        let (frame, used) = match bm_http_codec.decode_ws_frame(b.got.view_of(), 1u64 << 28) {
+            .Ok(x) => x,
+            .Err(.WsTruncated) => { return },
+            .Err(_) => { fail trouble("Chrome sent something that is not a message.") },
+        }
+        b.got.consume(used)
+        match frame.opcode {
+            .Text | .Continuation => {
+                for x in frame.payload { b.part.push(x) }
+                if frame.fin { let whole = std.mem.take(mut b.part); b.take(whole)? }
+            }
+            .Close => { fail trouble("Chrome ended.") }
+            _ => {}
+        }
+    }
+}
+
+/// One message: an answer, or news of a download or an address.
+fn Browser.take(mut b: Browser, raw: [u8]) fails { Trouble } {
+    let .Ok(v) = try std.json.decode_bytes<std.json.Value>(raw) else { fail trouble("Chrome sent a message that is not JSON.") }
+    if number_at(v, "id") is .Some(id) {
+        b.answers.push((id, move v))
+        return
+    }
+    let .Ok(news) = try std.json.Value.get(v, "params") else { return }
+    match text_at(v, "method") {
+        // The page writes its own address once it has read ours.
+        "Page.navigatedWithinDocument" => { b.base = text_at(news, "url").split("#")[0].clone() }
+        "Browser.downloadProgress" => {
+            let state = text_at(news, "state")
+            if state == "completed" { b.saved.push(text_at(news, "guid")) }
+            if state == "canceled" { fail trouble("Chrome cancelled a download.") }
+        }
+        _ => {}
+    }
+}
+
+fn text_at(v: std.json.Value, key: str) -> str {
+    let .Ok(x) = try std.json.Value.get(v, key) else { return "" }
+    std.json.Value.as_str(x) ?? ""
+}
+
+fn number_at(v: std.json.Value, key: str) -> Option<u64> {
+    let .Ok(x) = try std.json.Value.get(v, key) else { return .None }
+    std.json.Value.as_u64(x)
+}
+
+fn quoted(text: str) -> str { std.json.encode(text) }
+
+/// Ask Chrome something and wait for the answer. Nothing if Chrome answers that it cannot.
+fn Browser.ask(mut b: Browser, method: str, params: str) -> Option<std.json.Value>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, Trouble } {
+    b.asked += 1u64
+    let id = b.asked
+    let to = if b.session.is_empty() { "" } else { ",\"sessionId\":${quoted(b.session)}" }
+    let text: Vec<u8> = []
+    for x in std.bytes.of_str("{\"id\":${id},\"method\":\"${method}\",\"params\":{${params}}${to}}") { text.push(x) }
+    let .Ok(frame) = bm_http_codec.encode_ws_frame(bm_http_codec.WsFrame { fin: true, opcode: .Text, masked: true, mask_key: [0u8; 4], payload: text }, 1u64 << 20) else { fail trouble("Too much to ask.") }
+    std.sys.Net.send(b.pipe, frame)?
+    let began = std.perf.now_ns()
+    while std.perf.now_ns() - began < PATIENCE {
+        for i in 0u64..b.answers.len() {
+            if b.answers[i].0 != id { continue }
+            let .Ok((_, v)) = try b.answers.swap_remove(i) else { return .None }
+            let .Ok(result) = try std.json.Value.get(v, "result") else { return .None }
+            return .Some(result.clone())
+        }
+        b.turn(100u64 * MS)?
+    }
+    fail trouble("Chrome did not answer ${method}.")
+}
+
+/// The same, for a question that has to work.
+fn Browser.must(mut b: Browser, method: str, params: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, Trouble } {
+    let .Some(v) = b.ask(method, params)? else { fail trouble("Chrome refused ${method}.") }
+    v
+}
+
+/// Open the tab that everything happens in. Saved files go to our folder, under names Chrome picks.
+fn Browser.tab(mut b: Browser) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, Trouble } {
+    let _ = b.must("Browser.setDownloadBehavior", "\"behavior\":\"allowAndName\",\"downloadPath\":${quoted(b.folder)},\"eventsEnabled\":true")?
+    let target = text_at(b.must("Target.createTarget", "\"url\":\"about:blank\"")?, "targetId")
+    b.session = text_at(b.must("Target.attachToTarget", "\"targetId\":${quoted(target)},\"flatten\":true")?, "sessionId")
+    if b.session.is_empty() { fail trouble("Chrome did not open a tab.") }
+    let _ = b.must("Page.enable", "")?
+}
+
+/// The page's element that matches, or nothing.
+fn Browser.find(mut b: Browser, selector: str) -> Option<u64>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, Trouble } {
+    let .Some(doc) = b.ask("DOM.getDocument", "\"depth\":0")? else { return .None }
+    let .Ok(root) = try std.json.Value.get(doc, "root") else { return .None }
+    let .Some(top) = number_at(root, "nodeId") else { return .None }
+    let .Some(found) = b.ask("DOM.querySelector", "\"nodeId\":${top},\"selector\":${quoted(selector)}")? else { return .None }
+    match number_at(found, "nodeId") { .Some(0u64) => .None, x => x }
+}
+
+/// Load the page anew and wait until the GPU shows the study.
+fn Browser.load(mut b: Browser, link: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, Trouble } {
+    b.base = ""
+    b.used = 0u64
+    let _ = b.go("${b.site}web_visual_craft/?${link}")?
+    let began = std.perf.now_ns()
+    while std.perf.now_ns() - began < PATIENCE {
+        if b.find("canvas[data-blood-gpu]")? is .Some(node) && b.ask("DOM.getAttributes", "\"nodeId\":${node}")? is .Some(v) {
+            // The stage's canvas gets its place with the first picture.
+            if std.json.encode(v).contains("left:") && !b.base.is_empty() {
+                // For a number it does not know, the page opens its first study.
+                let study = link.split("&")[0]
+                if !b.base.ends_with("?${study}") && !b.base.contains("?${study}&") { fail trouble("This checkout has no ${study}.") }
+                let .Some(canvas) = b.find("canvas[data-blood]")? else { fail trouble("The page has no picture.") }
+                let _ = b.must("DOM.focus", "\"nodeId\":${canvas}")?
+                return
+            }
+        }
+        b.turn(5u64 * MS)?
+    }
+    fail trouble("The study did not start on the GPU. Is its number right, and does this checkout's page work?")
+}
+
+/// Go to an address, and tell whether that loaded the page.
+fn Browser.go(mut b: Browser, url: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, Trouble } {
+    let went = b.must("Page.navigate", "\"url\":${quoted(url)}")?
+    let why = text_at(went, "errorText")
+    if !why.is_empty() { fail trouble("The page did not open: ${why}") }
+    !text_at(went, "loaderId").is_empty()
+}
+
+/// Move the open page to another second. Only the part after # changes, so nothing is loaded.
+fn Browser.move_to(mut b: Browser, link: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, Trouble } {
+    if b.go("${b.base}#${link}")? { fail trouble("The page loaded again where it should have moved on.") }
+}
+
+/// Press E and take the file the page saves.
+fn Browser.save(mut b: Browser) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, Trouble } {
+    b.used += 1u64
+    let key = "\"key\":\"e\",\"code\":\"KeyE\",\"windowsVirtualKeyCode\":69"
+    let _ = b.must("Input.dispatchKeyEvent", "\"type\":\"keyDown\",\"text\":\"e\",${key}")?
+    let _ = b.must("Input.dispatchKeyEvent", "\"type\":\"keyUp\",${key}")?
+    let began = std.perf.now_ns()
+    while std.perf.now_ns() - began < PATIENCE {
+        if (try b.saved.pop()) is .Ok(name) {
+            let path = "${b.folder}/${name}"
+            let file = std.sys.Fs.read(path)?
+            std.sys.Fs.remove(path)?
+            return file
+        }
+        b.turn(100u64 * MS)?
+    }
+    fail trouble("The page did not save a frame.")
+}
+
+/// The four corners of an element, as Chrome gives them: x and y of each, in the page's pixels.
+fn corners(v: std.json.Value) -> Option<(f64, f64, f64, f64)> {
+    let .Ok(model) = try std.json.Value.get(v, "model") else { return .None }
+    let .Ok(content) = try std.json.Value.get(model, "content") else { return .None }
+    let .Ok(at) = try std.json.decode_bytes<Vec<f64>>(std.bytes.of_str(std.json.encode(content))) else { return .None }
+    if at.len() != 8u64 { return .None }
+    if at[2] <= at[0] || at[5] <= at[1] { return .None }
+    .Some((at[0], at[1], at[2] - at[0], at[5] - at[1]))
+}
+
+/// Make the window large enough to show the study at the size asked for.
+fn Browser.widen(mut b: Browser, w: u64, h: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, Trouble } {
+    let _ = b.must("Emulation.setDeviceMetricsOverride", "\"width\":${2u64 * w + 1000u64},\"height\":${h + 600u64},\"deviceScaleFactor\":1,\"mobile\":false")?
+}
+
+/// Take the open second straight from the study's own canvas, as this Chrome shows it. Unlike saving, a page can do that
+/// any number of times.
+fn Browser.look(mut b: Browser, w: u64, h: u64) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, Trouble } {
+    let .Some(canvas) = b.find("canvas[data-blood-gpu]")? else { fail trouble("The page has no picture.") }
+    let .Some((x, y, across, down)) = corners(b.must("DOM.getBoxModel", "\"nodeId\":${canvas}")?) else { fail trouble("The picture has no place on the page.") }
+    let scale = w.to_f64() / across
+    let shot = b.must("Page.captureScreenshot", "\"format\":\"png\",\"clip\":{\"x\":${x},\"y\":${y},\"width\":${across},\"height\":${down},\"scale\":${scale}}")?
+    let .Ok(file) = try std.enc.base64_decode_vec(std.bytes.of_str(text_at(shot, "data")), .Standard) else { fail trouble("Chrome sent no picture.") }
+    file
+}

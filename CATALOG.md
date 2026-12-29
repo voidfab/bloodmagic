@@ -1,6 +1,6 @@
 # Package catalog
 
-478 libraries and 20 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+479 libraries and 21 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -624,12 +624,13 @@
 
 ## Cinema
 
-8 packages in `libs/cinema`: film and motion design written as code.
+9 packages in `libs/cinema`: film and motion design written as code.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
 | [`bm_cinema_core`](libs/cinema/bm_cinema_core/) | Experimental | Frame-exact timelines, timecode and transitions |
 | [`bm_film_timeline`](libs/cinema/bm_film_timeline/) | Experimental | Film editing timeline with EDL and OTIO |
+| [`bm_flash_check`](libs/cinema/bm_flash_check/) | Core | Finds large flashing areas in moving pictures |
 | [`bm_motion_script`](libs/cinema/bm_motion_script/) | Experimental | Shot scripts with camera moves and titles |
 | [`bm_code_video`](libs/cinema/bm_code_video/) | Experimental | Storyboards in code with preflight checks |
 | [`bm_scene_dsl`](libs/cinema/bm_scene_dsl/) | Experimental | 3D scenes, lighting and shot checks |
@@ -651,7 +652,7 @@
 
 ## Integration and tools
 
-22 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+23 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -671,6 +672,7 @@
 | [`bm_sound_cli`](tools/bm_sound_cli/) | Tool | Make a sound from text, hold it against a target, and see what an ear would notice |
 | [`bm_visual_craft_cli`](tools/bm_visual_craft_cli/) | Tool | Check shader names and art-study scores from the command line |
 | [`bm_task`](tools/bm_task/) | Tool | Runs our saved commands, so people, agents and GitHub all run the same ones |
+| [`bm_capture`](tools/bm_capture/) | Tool | Film a Visual Craft study from its page, with every frame checked and counted |
 | [`bm_catalog`](tools/bm_catalog/) | Tool | Builds the catalog, README tables and gallery, and picks packages to test |
 | [`bm_pages_check`](tools/bm_pages_check/) | Tool | Check published studio pages and assets against the current checkout |
 | [`bm_storybook_codegen`](tools/bm_storybook_codegen/) | Tool | Build or check the Storybook catalog |
