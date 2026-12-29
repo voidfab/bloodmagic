@@ -34,4 +34,8 @@ The extent is in a common Y-up coordinate system. Its first two values give the 
 
 Start with `bm_light_table.Divider {}`. Render the reference through the clip from `divider.part(area)` and the registered image through `divider.part(area,true)`. Both use the same projection over the full area. Restore the previous clip after each draw. Call `divider.handle(mut board,area,id)` last, then pass the pointer in canvas pixels to `divider.drag(area,pointer)` while the handle is held. Set `horizontal` for a top and bottom split.
 
+## Scrub between views
+
+Create a `bm_light_table.Scrubber.new()` once. Draw the ruler using `scrub.track(mut board,area,id)`. On pointer down and drag, call `scrub.drag(target.area,pointer)`. Use `scrub.fraction()` to draw your current view. For time-based playback, call `scrub.play_to(1.0)`, then `scrub.advance(tick,4.6,waitingForData)` on each frame. Keep scheduling while it returns true. Use `pause()` to hold a position or `seek(0.5)` to jump. Playback respects reduced motion. [Lift plans](../bm_blueprint_desk/src/lift.blood) uses the fraction to project a set of measured planes.
+
 See [the PDF picker](../bm_blueprint_desk/src/pdf_proof.blood) and the [Blueprint guide](../../../docs/guides/blueprints.md).

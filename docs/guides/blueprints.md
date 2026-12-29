@@ -4,7 +4,7 @@
 
 ## Try Blueprint Desk
 
-[Open the Blood editor](../web_blueprint_studio/desk.html) · [Registered Pump Annex](../web_blueprint_studio/desk.html?view=annex) · [Compare three levels](../web_blueprint_studio/desk.html?view=annex&compare=1) · [PDF light table](../web_blueprint_studio/desk.html?view=sheets) · [Play the tour](../web_blueprint_studio/desk.html?tour=1) · [Start at the process hall](../web_blueprint_studio/desk.html?view=edit) · [Walk](../web_blueprint_studio/desk.html?view=walk) · [Camera](../web_blueprint_studio/desk.html?view=lens)
+[Open the Blood editor](../web_blueprint_studio/desk.html) · [Registered Pump Annex](../web_blueprint_studio/desk.html?view=annex) · [Compare three levels](../web_blueprint_studio/desk.html?view=annex&compare=1) · [Lift plans](../web_blueprint_studio/desk.html?view=annex&lift=1) · [Guided inspection](../web_blueprint_studio/desk.html?view=annex&tour=1) · [PDF light table](../web_blueprint_studio/desk.html?view=sheets) · [Play the tour](../web_blueprint_studio/desk.html?tour=1) · [Start at the process hall](../web_blueprint_studio/desk.html?view=edit) · [Walk](../web_blueprint_studio/desk.html?view=walk) · [Camera](../web_blueprint_studio/desk.html?view=lens)
 
 This preview runs the same Blood drawing surface on desktop and WebAssembly. It starts with Cascade 17. Use the [full studio](../web_blueprint_studio/) for survey controls, maps and drawing sets. Save a project JSON there and open it in Desk to inspect the structure. Embedded images and site metadata are preserved in that project even when a view does not display them.
 
@@ -68,6 +68,23 @@ Open the [three plans](../web_blueprint_studio/desk.html?view=annex&compare=1) o
 
 ```sh
 blood run --release blueprint_desk.main -- --query '?view=annex&compare=1'
+```
+
+### Lift plans into the wireframe
+
+Open the [interactive lift](../web_blueprint_studio/desk.html?view=annex&lift=1) or choose **Lift plans** in Compare. On a phone this is **Lift**. The active level and at least one other visible level need a measured scale and drawing content. The desk takes up to three adjacent measured levels in elevation order. Page Up and Page Down let you move along a taller stack.
+
+- Drag the timeline in either direction. **Plans** lays the drawings side by side, or vertically on narrow screens. **Stack** separates them for inspection. **Assembly** shows the stored elevations. The intermediate gaps are display offsets. The labels always show project heights.
+- Choose a position on a sheet or in the tilted view. Where sheets overlap, the selected floor takes priority. Use the level tags to change it. **Pin** (**P**) chooses the nearest placement to the centre of the stack on the active floor, or the centre itself if the floor has none. **Unpin** clears the mark.
+- Drag the tilted sheets to orbit. Use the wheel or **+** and **−** for zoom. **F** resets the viewing angle and zoom. **H** switches the drawing treatment. A scan by itself stays a plane at every step. Trace geometry to see walls and equipment rise.
+- **Space** plays, pauses or returns from the assembled view. Left and right step along the track. Home and End select its endpoints. **1** opens the assembly and **2** opens the active plan with the pin. Escape or **L** goes back to Compare.
+- With reduced motion enabled, Play goes directly to its endpoint. You can still scrub to any intermediate view.
+
+[Play the guided inspection](../web_blueprint_studio/desk.html?view=annex&tour=1) or press **T** on a project. The tour uses the available registered drawings, placements and saved views. For Pump Annex it starts with a wipe and follows one position into the wireframe, a sensor detail, a simulated camera view and the walks. Set a pin first to choose the position. Use Space for pause or resume and the arrow keys to step. **Explore** (**Enter**) leaves the tour at the displayed view so you can work there. **Exit** (Escape) restores the starting view. Finish a pending trace to enable Explore.
+
+```sh
+blood run --release blueprint_desk.main -- --query '?view=annex&lift=1'
+blood run --release blueprint_desk.main -- --query '?view=annex' --width 1920 --height 1080 --tour-mp4 inspection.mp4
 ```
 
 ### Align levels and check the result
