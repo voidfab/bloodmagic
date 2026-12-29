@@ -1,6 +1,6 @@
 # Package catalog
 
-468 libraries and 20 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+471 libraries and 20 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -410,7 +410,7 @@
 
 ## Graphics
 
-81 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+83 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -428,10 +428,12 @@
 | [`bm_corridor`](libs/gpu/bm_corridor/) | Experimental | A ribbed corridor that bends out of sight and tightens, for shaders |
 | [`bm_petal`](libs/gpu/bm_petal/) | Experimental | Petals, leaves, light through them, and flower heads that do not cross, for shaders |
 | [`bm_burn`](libs/gpu/bm_burn/) | Experimental | A fire front through any solid, and the heat, char, cracks and ash it leaves, for shaders |
+| [`bm_hand`](libs/gpu/bm_hand/) | Experimental | A hand with bones, poses and an age, with skin for shaders |
 | [`bm_treeline`](libs/gpu/bm_treeline/) | Experimental | Pines on a far shore as stored silhouettes, for shaders |
 | [`bm_iris`](libs/gpu/bm_iris/) | Experimental | The fibres of an iris as a stored picture, for shaders |
 | [`bm_plumage`](libs/gpu/bm_plumage/) | Experimental | Feathered wings: where each feather sits for a pose, and what one looks like, for shaders |
 | [`bm_ferrofluid`](libs/gpu/bm_ferrofluid/) | Experimental | Magnetic liquid: a field of spikes that rise, bend and meet, for shaders |
+| [`bm_discharge`](libs/gpu/bm_discharge/) | Experimental | Branching discharge that grows from a field, in the air or over a surface: lightning, nerves, roots |
 | [`bm_vessel`](libs/gpu/bm_vessel/) | Experimental | Liquid levels, slosh and drops in a turned glass, for shaders |
 | [`bm_ui_draw`](libs/gpu/bm_ui_draw/) | Core | The main UI renderer: panels, shadows, strokes and glyphs |
 | [`bm_panel_raster`](libs/gpu/bm_panel_raster/) | Experimental | Offscreen panel drawing with dirty-tile tracking |
@@ -574,7 +576,7 @@
 
 ## Maps
 
-33 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
+34 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -594,6 +596,7 @@
 | [`bm_map_city`](libs/maps/bm_map_city/) | App | Building footprints and city views |
 | [`bm_map_plans`](libs/maps/bm_map_plans/) | Core | Calibrated plans, fixtures and sections |
 | [`bm_blueprint`](libs/maps/bm_blueprint/) | Core | Registered drawings, storeys and equipment |
+| [`bm_plan_editor`](libs/maps/bm_plan_editor/) | Core | Trace and calibrate floor plans, place devices and undo edits |
 | [`bm_map_time`](libs/maps/bm_map_time/) | Experimental | Survey history and terrain change |
 | [`bm_survey_pair`](libs/maps/bm_survey_pair/) | Experimental | Register and compare dated elevations and colour imagery |
 | [`bm_plan_history`](libs/maps/bm_plan_history/) | Experimental | Compare storeys, equipment and linework across dated drawings |
