@@ -2,21 +2,27 @@
 
 [Open Schematic Studio](../web_schematic_studio/) to inspect a moving assembly. [Try the iris](../web_schematic_studio/?mode=2&style=xray&az=44&el=19&spread=.55&part=3) to see how the same mechanism reads in several projections. [Follow Cassini](../web_schematic_studio/?mode=3) to work with a trajectory.
 
+Choose **Play tour** for a guided study. Use Space to pause, the left and right arrows to step, and Escape to restore your drawing. Each subject has its own six stops. On a small screen, open **Tools** for the drawing controls.
+
+[Measure the arm](../web_schematic_studio/?mode=0&tour=1) · [Take Cassini apart](../web_schematic_studio/?mode=1&tour=1) · [Follow the blades](../web_schematic_studio/?mode=2&tour=1) · [Cross the ring plane](../web_schematic_studio/?mode=3&tour=1)
+
 ## Measure a moving part
 
 [Open a measured example](../web_schematic_studio/?mode=0&part=13&pin=189287,0.04160122,0.62047461&pin=130411,0.24735525,0.30296949&time=6.25) with a pin on the chassis and a pin on the instrument turret. Drag the time slider back to 2 seconds, then forward to see the distance change.
 
-1. In **Perseverance**, choose **Deployment**. Drag the time slider to unfold the arm. Choose **Robotic arm** from the part list or select it on the drawing.
+1. In **Perseverance**, use the motion button beside **Play** to choose **Deployment**. Drag the time slider to unfold the arm. Choose **Robotic arm** from **All 24 parts** or select it on the drawing.
 2. Turn on the **ruler** with **M**. Pick a point on the tool and a second point on the chassis. The orange line gives the straight-line distance in 3D. A third pick starts a new pair.
-3. Scrub again. Each mark keeps its triangle and its position within that triangle. A change in camera angle leaves the distance unchanged. A change in pose can change it.
+3. Scrub again. Each mark keeps its triangle and its position within that triangle. A change in camera angle leaves the distance unchanged. A change in pose can change it. Drag the **A–B** graph to revisit a frame or choose **Export → Pin distances** to write the trace as CSV.
 4. Press **M** again to leave the ruler. Choose **Isolate** to fit a single part. Press **C** to cut it and choose **X**, **Y** or **Z**. Move the plane into the part. The small views show the plane where it crosses their axes.
 5. Choose **Export** and **Section lines** for an editable vector drawing.
 
-Drag to turn. Shift-drag or middle-drag to pan. Pinch or scroll to zoom. Select a small projection to use its camera. On narrow screens the drawing takes priority over the secondary views. **Fit** recenters without changing your angle.
+Drag to turn. Shift-drag to pan. A middle drag also pans in the browser. Pinch or scroll to zoom. Select a small projection to use its camera. The value beside its label is the projected width. On narrow screens the drawing takes priority over the secondary views. **Fit** recenters without changing your angle.
 
 The ruler picks the nearest visible triangle, including in X-ray and point views. Use a section or isolate a part to reach a surface behind another one. Once placed, pins stay attached even when the camera moves behind the part. Isolating removes pins on other parts. While the canvas has focus, move the ruler cursor with the arrow keys, hold Shift for larger steps and press Enter to place a point.
 
 ## Read the dimensions
+
+The pin table has one row per recorded model frame, or one row for a static model. Each row gives the frame number, time in seconds, separation fraction, both 3D endpoints and their straight-line distance. Coordinates use the same local origin and units as the drawing. The graph’s extrema are the smallest and largest sampled values. A point between frames can have a different value.
 
 All distances describe the **displayed model pose**. The front, side and plan dimensions are projected extents. The figures on a portrait sheet cover the X, Y and Z extents before sectioning. Set **Separate** to zero for the assembled pose. Separation is a drawing aid and changes positions, extents and measurements. Treat these drawings as visual studies. Use original engineering data for tolerances or fabrication.
 
@@ -26,14 +32,14 @@ The camera uses parallel projection. The viewer looks from +Z for Front, +X for 
 
 ## Open your own geometry
 
-Choose **Open** or press **O**. Set the source units and up axis **before** choosing the file. A worker parses the file on this device. No model file is uploaded. The studio keeps one local model in memory. Choose **Return to local model** after visiting another drawing. Reloading the page clears the import.
+Choose **Open** or press **O**. Set the source units and up axis **before** choosing the file. Blood parses the file in memory on this device. No model file is uploaded. The studio keeps one local model in memory. Choose **Return to local model** after visiting another drawing. Reloading the page clears the import. A drawing or print sheet can show your file’s name. Check it before sharing.
 
 - **Wavefront OBJ** reads positions and faces, including relative indices and simple concave polygons. Object and group names become selectable parts. Faces can have 3 to 512 vertices. Triangulate warped or self-intersecting faces first. Texture, normal and material references are ignored.
 - **STL** supports binary triangles and ASCII solids. Use named ASCII solids or an OBJ with groups to distinguish parts. Binary STL opens as one body.
 - **Coordinates** use X right and Y up in the front view. A Z-up source maps to `(x, z, -y)`. The importer subtracts the center of the used bounds before conversion to 32-bit coordinates. Measurements and sections use this local frame. Units label one source coordinate unit. Choose millimetres, centimetres, metres, kilometres or inches.
 - **Limits** are 24 MiB, 500,000 triangles, 1.5 million vertices including duplicates at part boundaries and 96 nonempty groups. Use finite coordinates within ±10¹². A text line may use up to 128 KiB. Split large assemblies or export a simplified triangulated copy.
 
-For a small test, save this as `wedge.obj`, choose **Millimetres** and **Y**, then open it. Cut along X at the midpoint to see a triangular profile.
+For a small test, save this as `wedge.obj`, choose **mm** and **Y**, then open it. Cut along X at the midpoint to see a triangular profile.
 
 ```text
 o Wedge
@@ -49,9 +55,9 @@ f 2 3 4
 
 ### Try two public models
 
-**Bennu.** Download the [Bennu radar shape bundle](https://sbn.psi.edu/pds/resource/bennushape.html) from Nolan and colleagues, NASA Planetary Data System, version 1.1. Extract `data/101955bennu.tab`. This particular table already contains Wavefront vertex and face records. Give a copy the name `Bennu.obj`. Choose **Kilometres**, **Z**, then **Relief** and the ivory palette. The neighboring `101955bennu.xml` describes the units and spin axis. The 2,692 triangles represent a radar shape model.
+**Bennu.** Download the [Bennu radar shape bundle](https://sbn.psi.edu/pds/resource/bennushape.html) from Nolan and colleagues, NASA Planetary Data System, version 1.1. Extract `data/101955bennu.tab`. This particular table already contains Wavefront vertex and face records. Give a copy the name `Bennu.obj`. Choose **km** and **Z**. Open the file, then choose **Relief** and **Vellum**. The neighboring `101955bennu.xml` describes the units and spin axis. The 2,692 triangles represent a radar shape model.
 
-**Voyager.** Extract `bus.stl` from [NASA’s Voyager model](https://science.nasa.gov/3d-resources/voyager/). Use **Millimetres** and **Z** to examine the print model, then choose **Section** in the motion menu and play. STL carries no unit declaration. The reading is the size of the printable part with the chosen units.
+**Voyager.** Extract `bus.stl` from [NASA’s Voyager model](https://science.nasa.gov/3d-resources/voyager/). Use **mm** and **Z** to examine the print model, then choose **Section** in the motion menu and play. STL carries no unit declaration. The reading is the size of the printable part with the chosen units.
 
 ## Read the orbital drawing
 
@@ -63,10 +69,10 @@ Range is distance from Saturn’s center in kilometres. Speed is relative to Sat
 
 ## Turn a dial
 
-Choose **Instruments** or press **D** in the [iris](../web_schematic_studio/?mode=2&instruments=1&time=4&style=xray) or [orbit](../web_schematic_studio/?mode=3&pass=12&instruments=1&action=approach) view. **Quiet** switches to a plain scale. Focus the dial and use the arrow keys for one step or Shift with an arrow for ten steps.
+The inspector shows a dial in the [iris](../web_schematic_studio/?mode=2&instruments=1&time=4&style=xray) or [orbit](../web_schematic_studio/?mode=3&pass=12&instruments=1&action=approach) view. **Quiet** switches to a plain scale. **Dial** or **D** brings the instrument back. Tab to the dial and use the arrow keys for one step or Shift with an arrow for ten steps. Page Up and Page Down change the opening by a millimetre or the clock by a minute. Home and End move to the limits.
 
 - The iris dial changes the opening from 4 to 40 mm in 0.1 mm steps. The curve plots relative open area. Full aperture is the reference for the stop buttons. Each stop down halves the area.
-- In orbit, pick one of the 22 bars to select a crossing. The bars compare crossing radius. The dial moves one second at a time over the hour before and the hour after the crossing. Drag the speed trace to move the same clock. **Center** returns to the nearest crossing if you have traveled outside the window.
+- In orbit, pick one of the 22 bars to select a crossing. The bars compare crossing radius. The rail has one tab stop. Use the arrow keys to move between passes, or Home and End to reach the first and last. The dial moves one second at a time over the hour before and the hour after the crossing. Drag the speed trace to move the same clock. **Go to crossing** returns to the nearest crossing if you have traveled outside the window.
 
 [Try the shared controls](../storybook/?story=bm_light_controls) or [inspect the radio recording of the first dive](../web_umbra_studio/?source=cassini&still=1). The recording has its own elapsed time. Its playback position does not set the orbit clock.
 
@@ -78,6 +84,7 @@ Open **Export** with **P**. The drawing pauses while you choose an output.
 - **Portrait sheet** fits the subject into a 3,360 × 4,800 PNG with linked views, dimensions, credits and part details or a table of crossings. It uses the current pose and camera angles.
 - **Motion clip** renders an H.264 MP4 on this device. Choose a motion, framing and duration. You can cancel and keep the original view.
 - **Section lines** requires an active cut that intersects the mesh. The SVG contains a `contours` group with one subgroup per intersected part. Path coordinates use the model units along the labeled axes. The parent transform scales them onto the sheet and reverses SVG’s vertical direction. The outer dimensions describe the cut itself. Coincident edges can appear twice at a tangency.
+- **Pin distances** writes the endpoints and ruler length to CSV. Separation is included. In an imported model, add the origin from `Assembly.origin()` to recover the Y-up coordinates before centering.
 - **Crossings** writes all 22 estimated states to CSV. The time column is a TDB calendar value rounded to the nearest second. The coordinates use the Saturn frame described below.
 - **Copy view link** reopens a bundled subject with the current time, camera, palette and other view settings, including surface pins. Local models have no share link. Exported drawings can contain local filenames, part labels and geometry. Review them before sharing.
 
@@ -89,14 +96,16 @@ In the orbital drawing, **Ring passage** follows the nearest crossing with a mov
 
 Choose landscape (1920 × 1080), portrait (1080 × 1920) or square (1080 × 1080) and a 4, 8, 12 or 24 second duration. The drawing refits to the selected aspect ratio. The active palette, style, zoom and ruler pins carry through. Hide labels with **H** to omit the timing strip as well. Turn off the linked views with **V** for a single subject.
 
-The studio samples every frame at 30 fps and writes silent video. Rendering time depends on the model and hardware. Keep the tab open. This option requires a secure context such as HTTPS or localhost and a [WebCodecs H.264 encoder](https://www.w3.org/TR/webcodecs-avc-codec-registration/). The [Blood MP4 writer](../api/bm_mp4_isobmff.html) runs in a separate module loaded for video export. It puts the sample tables before the video data so players can start without reading the whole file.
+The studio renders 30 frames per second of silent video. Rendering time depends on the model and hardware. Keep the tab open. In a browser, this option requires a secure context such as HTTPS or localhost and a [WebCodecs H.264 encoder](https://www.w3.org/TR/webcodecs-avc-codec-registration/). The browser encodes the frames. The [Blood MP4 writer](../api/bm_mp4_isobmff.html) checks the track and places its tables before the video data for playback. The desktop window uses FFmpeg with libx264 on your PATH.
 
 ## Keyboard reference
 
 | Key | Action |
 | --- | --- |
 | 1 to 4 | Rover, Cassini assembly, iris or orbit |
-| Space | Play or pause the chosen motion |
+| T | Start or pause a guided tour |
+| Space | Play or pause the chosen motion or tour |
+| [ or ] | Previous or next motion |
 | Arrows | Turn the view or move the active ruler cursor |
 | + and − | Zoom in and out |
 | F or R | Fit the view or reset the drawing |
@@ -108,7 +117,7 @@ The studio samples every frame at 30 fps and writes silent video. Rendering time
 | O or P | Open a file or export |
 | ? | Open help |
 
-Playback begins on request. Reduced motion snaps directly to chosen projections. WebGL 2 draws the assemblies when available. The software renderer uses the same geometry and data with a smaller raster budget. [Try software rendering](../web_schematic_studio/?renderer=software) to compare. The orbital drawing uses a 2D canvas.
+Playback begins on request. A reduced-motion tour jumps to each cue’s final pose. The same Blood renderer draws the assembly and the orbit on both platforms. It draws at lower resolution while a large drawing moves, then replaces that frame with a full-resolution drawing at rest. Still exports and movie frames always request the final resolution. The browser fetches only the selected subject’s geometry or trajectory. The iris is generated locally.
 
 ## Data and limits of interpretation
 
@@ -146,14 +155,50 @@ The result is one segment from (1, 0, 0) to (1, 2, 0), in either endpoint order.
 
 Use `pick` and `Anchor.locate` to keep a pin attached while vertices move. Keep the triangle order stable. `scatter` and `place` use the same principle for a field of surface marks. `leaders` spaces callouts in projected order. `Raster.draw` takes already projected vertices and returns a software visibility buffer. `interpolate` evaluates one component of a position and velocity pair.
 
-## Rebuild the examples
+### Put a drawing in your own UI
 
-The public studio uses checked-in, compressed data. No API credentials or browser-side data service is required. From the repository root, run the geometry build and focused checks with Blood 0.0.19 and Node 24.
+The [Schematic view API](../api/bm_schematic_view.html) provides a drawing without menus. Keep the plate for as long as the model is open. This lets it reuse visibility buffers, sampled faces and leader positions. Draw inside a panel on an existing [Board](../api/bm_surface.html). Pass physical pixel coordinates to `pick`.
+
+```blood
+let .Some(model) = bm_schematic.Assembly.iris() else { return }
+let plate = bm_schematic_view.Plate.new(move model)
+let settings = bm_schematic_view.Sheet.new(.Iris)
+settings.time = 4.0
+settings.style = .Xray
+let pane = board.page()
+if plate.draw(mut board, pane, settings, "mm") {
+    let contact = plate.pick(pointer.x, pointer.y)
+    // Keep contact.anchor to follow the same point at the next pose.
+}
+```
+
+Use `Assembly.open(bytes, .Obj, .Z)` for a Z-up OBJ. It fails with a `ModelError` on invalid input. For the complete interactive editor use `bm_schematic_view.Studio` as a `bm_surface.Surface`. The host supplies the three fonts first, then the data file requested by `want_files()`. The selected file can change while a request is in flight. `supply` rejects a reply for another subject.
+
+## Run on the desktop
+
+From the repository root, open a drawing or export a file without opening a window.
 
 ```sh
-blood run bm_wasm_build.main -- schematic_studio schematic_film
-blood test bm_schematic bm_mp4_isobmff --timeout 180
-node --test scripts/check_schematic_studio.mjs
+blood run schematic_desk.main -- --query '?mode=2&spread=.55' --tour
+blood run schematic_desk.main -- --query '?mode=3&pass=12' --sheet crossings.png
+blood run schematic_desk.main -- --query '?mode=3' --width 1920 --height 1080 --tour-mp4 finale.mp4
+blood run schematic_desk.main -- --open wedge.obj --unit mm --up Y --query '?axis=0&cut=.5' --section wedge.svg
+```
+
+Use `--view` for a 3,840-pixel still or `--table` for the pin or crossing data.
+
+Use `--tour-mp4` to record **Play tour** with its captions, controls and instruments. It uses the live tour clock at 30 fps and renders each frame at full resolution. Choose even dimensions. FFmpeg with libx264 must be on your PATH.
+
+`--profile` prints one row per interaction with elapsed nanoseconds, allocation traffic, buffer copies, peak process memory and a checksum of the frame. It excludes file reads and window presentation. Peak process memory includes earlier allocations. The allocation counter measures traffic during the action.
+
+## Rebuild the examples
+
+The public studio uses checked-in, compressed data. No API credentials or browser-side data service is required. From the repository root, run the geometry build and focused checks with Blood 0.0.26.
+
+```sh
+blood run bm_wasm_build.main -- schematic_surface
+blood test bm_schematic bm_schematic_view schematic_studio bm_mp4_isobmff --timeout 180
+blood run schematic_desk.main -- --query '?mode=2' --smoke
 ```
 
 To rebuild the model data, download the original GLB from each linked NASA model page. Save the files as `mars-2020-perseverance-rover.glb` and `cassini-huygens-a.glb` in a directory outside the repository. The builder verifies their SHA-256 digests before processing. Set `MODELS` to the directory you used. Install the optional build tools in a separate temporary directory.
@@ -166,4 +211,4 @@ NODE_PATH="$TOOLS/node_modules" node scripts/build_schematic_models.cjs "$MODELS
 
 The model builder strips textures, quantizes coordinates, groups faces and writes the gzip-compressed `BMS1` files. The trajectory builder makes one request to Horizons. Run `node scripts/build_schematic_orbit.mjs` to fetch and rebuild, or pass a saved JSON response as the first argument to reproduce an earlier result offline. The binary contains little-endian signed 32-bit integers for XYZ in thousandths of a kilometre followed by velocity in units of 10⁻⁷ km/s, compressed with gzip. The studio checks the sample count and crossing count before display.
 
-With Playwright Core and Chrome available, serve `docs` over HTTP and run `node scripts/check_schematic_browser.cjs http://127.0.0.1:8769/`. The browser checks also exercise imports, exports and the Storybook preview.
+Serve `docs` over HTTP to try the [browser study](../web_schematic_studio/). The desktop and browser both use the same controller, geometry, rendering and tour code.
