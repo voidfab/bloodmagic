@@ -49,7 +49,7 @@ blood run --release blueprint_desk.main -- --open docs/web_blueprint_studio/samp
 
 [Open the reconstruction](../web_blueprint_studio/desk.html?view=st-croix) · [Lift all five plans](../web_blueprint_studio/desk.html?view=st-croix&lift=1) · [Compare the survey](../web_blueprint_studio/desk.html?view=st-croix&compare=1) · [Play the tour](../web_blueprint_studio/desk.html?view=st-croix&tour=1) · [Project JSON](../web_blueprint_studio/samples/st-croix.blueprint.json)
 
-Choose **File → Open St. Croix Island Light** or press **U** followed by **L**. The example downloads only when requested. The same project opens offline on desktop. It includes the scans, level registration, editable traces, doors and seven saved views. Save a copy before experimenting.
+Choose **File → St. Croix Island** or press **U** followed by **L**. The example downloads only when requested. The same project opens offline on desktop. It includes the scans, level registration, editable traces, doors and seven saved views. Save a copy before experimenting.
 
 1. Start in **Structure** with the building at its estimated heights. Select **Separate** to move the floors apart for inspection. Change floors with Page Up or Page Down. On the Lantern level, **Isolate** shows the gallery, hatch, lantern room and chimney cap.
 2. Use **Plan** to see the whole survey sheet. **H** cycles blueprint, original paper and trace alone. Zoom into the doors around room 105 and the west porch. Select a swing door to inspect its pivot and travel.
@@ -67,10 +67,10 @@ Each scan was calibrated separately from its printed 3 m bar. The bars span 326,
 
 | Moving sheet | Fixed sheet | Fit RMS | Largest independent discrepancy | Points and residuals |
 |---|---|---:|---:|---|
-| Cellar | First floor | 52 mm | 83 mm | [CSV](../web_blueprint_studio/samples/st-croix-1.csv) |
-| Second floor | First floor | 28 mm | 33 mm | [CSV](../web_blueprint_studio/samples/st-croix-3.csv) |
-| Attic | First floor | 66 mm | 251 mm | [CSV](../web_blueprint_studio/samples/st-croix-4.csv) |
-| Lantern | Attic | 23 mm | 29 mm | [CSV](../web_blueprint_studio/samples/st-croix-5.csv) |
+| Cellar | First floor | 52 mm | 83 mm | [CSV](../web_blueprint_studio/samples/st-croix-1.csv) · [Inspect](../web_blueprint_studio/desk.html?view=st-croix&check=1) |
+| Second floor | First floor | 28 mm | 33 mm | [CSV](../web_blueprint_studio/samples/st-croix-3.csv) · [Inspect](../web_blueprint_studio/desk.html?view=st-croix&check=3) |
+| Attic | First floor | 66 mm | 251 mm | [CSV](../web_blueprint_studio/samples/st-croix-4.csv) · [Inspect](../web_blueprint_studio/desk.html?view=st-croix&check=4) |
+| Lantern | Attic | 23 mm | 29 mm | [CSV](../web_blueprint_studio/samples/st-croix-5.csv) · [Inspect](../web_blueprint_studio/desk.html?view=st-croix&check=5) |
 
 The stair enclosure on the attic sheet differs by as much as **251 mm** from the selected first-floor points. The outlines may represent different wall faces. The model preserves that discrepancy in the registration. The lantern check is relative to the attic and inherits its uncertainty. These residuals describe the chosen points on the drawings. They cannot establish the accuracy of a physical survey.
 
@@ -133,6 +133,44 @@ Start with a measured level. For a new PDF set, select a floor in **Compare**, c
 5. Choose **Swipe** (**W**) to inspect the proposed overlay. Drag the handle or use left and right to move the seam. **V** switches the split direction. **Points** takes you back to the marks. Swipe with no marks to compare existing registrations.
 6. **Get CSV** (**X**) downloads the fitted and independent readings before you commit the change. The report includes each original Y-up point in drawing units, the two local positions, signed moving-minus-reference offsets in metres, error lengths, group statistics and the proposed transform. Level and point numbers start at one. Empty check fields mean no independent measurement.
 7. **Apply** (**Enter**) commits the transform as one edit. **Z** undoes it and **Y** redoes it in Compare. **Cancel** discards the proposed match. Escape steps out of Swipe, then out of Match. Save the project to retain the registration. Keep the CSV separately if you need a record of the points.
+
+### Inspect a survey point
+
+[Check the stair enclosure](../web_blueprint_studio/desk.html?view=st-croix&check=4) or choose **File → Check stairs**. The viewer opens on the largest independent discrepancy. With no independent checks it starts at the largest fit residual. You can also choose **Inspect** (**D**) while matching your own levels.
+
+- A blue ring marks the reference and an orange square marks the moving observation. The vector connects them at drawing scale. X and Y show **moving minus reference** along the project's local axes. The heading gives the straight-line distance.
+- Tap a numbered label in Match, choose a point below the drawings or use **Page Up** and **Page Down**. A bar spans the full track at the largest error in the current set. Short labels **F** and **C** mean fit and check. Drag either view to pan both. On wide displays drag a small plan to move the magnified view. **Fit** restores the selected area.
+- **Swipe** (**W**) puts the two views on the same pane. Drag the split or use the left and right arrows. **V** turns the split and **H** switches among the composite, paper and trace.
+- **Use for fit** or **Hold out** (**G**) changes one role in the preview. Keep at least two distinct fit points. In the attic study, including check 06 reduces its residual from 250.6 to 191.3 mm but increases point 01 from 95.2 to 159.5 mm. Use **Hold out** to return 06 to the independent set.
+- **Points** goes back to editing the observations. **Cancel** leaves the drawing untouched. **Done** closes an already aligned fit without an undo step. **Apply** changes the moving level. Save the report separately with **Get CSV** to keep the observations.
+
+### Reopen or supply observations
+
+Open the matching project first, then use **Open drawing** (**O**) or drop a registration CSV on the desk. The reader recomputes the fit against the current drawing. It checks the full report's local positions, offsets, statistics and transform for agreement. A file identifies levels by number, so check the drawings and their order even when the numbers agree. A changed scale or origin can invalidate the report.
+
+For new observations, save the following nine-column format as a UTF-8 CSV. This example reconstructs the same attic check on [St. Croix Island Light](../web_blueprint_studio/desk.html?view=st-croix).
+
+```csv
+point,role,reference_level,moving_level,reference_u,reference_v,moving_u,moving_v,scale_locked
+1,fit,2,4,1503,858,1514,862,1
+2,fit,2,4,2312,865,2306,865,1
+3,fit,2,4,1504,1724,1508,1730,1
+4,fit,2,4,2304,1733,2300,1733,1
+5,check,2,4,2083,1045,2072,1045,1
+6,check,2,4,2298,1047,2272,1045,1
+```
+
+Use unquoted values, a decimal point, LF or CRLF line endings, consecutive point numbers starting at one and a single pair of visible levels. Supply 2–32 distinct pairs in at most 64 KiB. Use **fit** to solve and **check** to measure independently. The U and V coordinates are on the original sheets, increasing right and up. For a scan use the bottom-left origin and the embedded image's actual pixels. Set `scale_locked` to 1 on every row to keep the moving level's measured scale, or 0 to estimate a uniform scale. The reference must be calibrated.
+
+In Blood, [bm_plan_exchange.read_match_csv](../api/bm_plan_exchange.html) returns the observations and a candidate fit. Only [Drawing.match_level](../api/bm_plan_editor.html) changes a drawing. [bm_light_table.Offset](../api/bm_light_table.html) works with any two positions in a common Y-up coordinate system.
+
+To check files on the desktop, run these commands at the workspace root. The first writes a report, the second renders a preview, and only the third applies the candidate to a new project file.
+
+```sh
+blood run --release blueprint_desk.main -- --open site.blueprint.json --points controls.csv --report checked.csv
+blood run --release blueprint_desk.main -- --open site.blueprint.json --points controls.csv --view check.png
+blood run --release blueprint_desk.main -- --open site.blueprint.json --points controls.csv --key Enter --project aligned.blueprint.json
+```
 
 ### Match a door to a plan
 

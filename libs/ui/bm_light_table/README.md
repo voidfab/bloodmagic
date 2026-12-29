@@ -38,4 +38,8 @@ Start with `bm_light_table.Divider {}`. Render the reference through the clip fr
 
 Create a `bm_light_table.Scrubber.new()` once. Draw the ruler using `scrub.track(mut board,area,id)`. On pointer down and drag, call `scrub.drag(target.area,pointer)`. Use `scrub.fraction()` to draw your current view. For time-based playback, call `scrub.play_to(1.0)`, then `scrub.advance(tick,4.6,waitingForData)` on each frame. Keep scheduling while it returns true. Use `pause()` to hold a position or `seek(0.5)` to jump. Playback respects reduced motion. [Lift plans](../bm_blueprint_desk/src/lift.blood) uses the fraction to project a set of measured planes.
 
+When names are close together, create `Callouts.new(area,density)` for the pane and reserve the marker bounds in canvas pixels. Call `place(point,width,height)` for each label in priority order. A successful placement gives a rectangle and leader endpoint. Retry with a short name when space is tight.
+
+Use `Offset {reference,observed}` for a pair of points in a common Y-up coordinate system. Frame its `bounds(minimum)` with a `Viewport` and call `draw(mut canvas,projection,density)` within your clip. A ring and a square stay centred on the two observations at true separation. Both share a centre when the offset is zero. To keep the divider grip away from a feature, supply a position along its length, such as `0.17`. See [the linked survey view](../bm_blueprint_desk/src/review_plate.blood).
+
 See [the PDF picker](../bm_blueprint_desk/src/pdf_proof.blood) and the [Blueprint guide](../../../docs/guides/blueprints.md).
