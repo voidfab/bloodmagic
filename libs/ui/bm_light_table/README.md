@@ -46,4 +46,8 @@ Use `Gray8.pack(pixels,w,h)` for a straight RGBA8 scan in row order. It returns 
 
 `Crop.new(a,b,d)` takes the three screen corners of a panel, independent of the scan. Set `Exposure.crop` on `image` or `Gray8.draw` to keep the same window while rotating or panning a drawing behind it. `local`, `pixel` and `contains` use the same coordinates for hit testing. The canvas clip still applies.
 
+Use `PixelGrid` to mark an oriented raster in top-left pixel coordinates. `frame(panel,viewport)` fits it. Use the same projection with `screen` and `pick` to position and recover a drawing control. `focus` centres a second viewport on the original point at any magnification. `step` moves the control in image pixels, even at fractional zoom.
+
+`AxisDial.fit(panel.bounds())` places a bearing control over a plan. The first arrow points in the direction of screen right, the second in the direction of depth. `angle(pointer)` returns radians counterclockwise from +X and ignores the centre. Register the hit region independently and commit the value when the drag ends. See [elevation registration](../bm_blueprint_desk/src/register_axis.blood).
+
 See [the PDF picker](../bm_blueprint_desk/src/pdf_proof.blood) and the [Blueprint guide](../../../docs/guides/blueprints.md).

@@ -117,6 +117,42 @@ blood run --release blueprint_desk.main -- \
   --key 2 --key PageUp --key w --view north-ridge.png
 ```
 
+### Register an upright scan
+
+[Inspect the west scale and datum](../web_blueprint_studio/desk.html?view=register) · [Open the practice site](../web_blueprint_studio/desk.html?view=annex&compare=1)
+
+Use a measured elevation or an orthorectified side view. A perspective photo has varying scale across the image. These controls solve for a single scale and rotation, so rectify the image first. A vertical sheet is separate from the plan. **Apply and save** writes a complete `.elevations.json` companion. Save the plan as well. Opening the two files together restores the comparison.
+
+1. In Compare, choose the calibrated reference floor. Open **Elevations** with **E** and choose **Add sheet** or press **N**. Choose a PNG, JPEG or WebP up to 32 MiB. The reference floor of the first sheet is kept when adding more sides. Use **Calibrate** or **R** to revise an existing side.
+2. Pick the **Bar start** and **Bar end** from left to right along one horizontal dimension. A printed scale works well. **Bar** or **M** takes the true distance in metres. The two points determine the scale and correct a slight rotation of the scan.
+3. Pick a **Datum** on the drawing. Set its XYZ coordinates in the project frame in metres, including the **absolute** Z height. One image can measure a horizontal position and a height. The anchor also supplies the plane's depth.
+4. Set **Right** to the angle from the project's +X axis to screen right, counterclockwise in degrees. For a drawing with +X to its right, enter 0°. For −Y, enter −90°. The orange arrow points right on the sheet. Blue points into it. Drag the dial on larger screens, hold Shift for 15° steps or press V to turn a quarter clockwise.
+5. Check **Model** over the survey before accepting. Use distinct sheet names. Choose **Apply and save** or press Enter. The desktop and browser use the same file format. To export again, choose **Save set** or press S in the reader.
+
+A new set can contain up to four drawings. **Shift+N** starts a new set on the same reference floor. The current set stays available until the new registration is accepted. **Escape** cancels. Source image data is embedded as supplied and can include camera metadata. Each set has a 64 MiB limit.
+
+| Task | Controls |
+|---|---|
+| Select the bar ends or datum | 1, 2, 3 |
+| Edit a selected image position | X and Y use pixels from the top left after camera rotation |
+| Move a mark | Drag it or use arrows for 1 px and Shift+arrows for 0.1 px |
+| Edit values | M for length, R for angle, J K L for anchor X Y Z |
+| Change labels | T for sheet name and U for source |
+| Inspect | I centres a detail, F fits the sheet, G changes the magnifier, H switches paper and W toggles the model |
+| Undo or redo within the draft | Z or Shift+Z |
+
+On the St. Croix west elevation the 3 m bar runs from (1939.5, 2107.5) to (2270.5, 2106.5). The datum (1323.5, 1674.5) corresponds to (0.04, 0, 0) m. The scale is about 9.063 mm per pixel. Dragging a control by a fraction of a pixel is useful for reproducing a picked position. The survey's precision depends on the drawing and control quality.
+
+The native command can also take a raw scan with `--add-elevation`, use `--text` to fill the active field and export the accepted set with `--save-set`. This example changes a copy of the west sheet's source label. Re-entering scale, datum or angle leaves the observations at their original image positions.
+
+```sh
+blood run --release blueprint_desk.main -- \
+  --open docs/web_blueprint_studio/samples/st-croix.blueprint.json \
+  --elevations docs/web_blueprint_studio/samples/st-croix.elevations.json \
+  --key r --key u --text "West elevation, review" --key Enter \
+  --key Enter --save-set reviewed.elevations.json
+```
+
 ### Locate the same mark in two elevations
 
 [Pair the west and north drawings](../web_blueprint_studio/desk.html?view=paired) · [Play the seven-stop tour](../web_blueprint_studio/desk.html?view=paired&tour=1)
