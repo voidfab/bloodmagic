@@ -1,6 +1,6 @@
 # Effects, Scoped Services, and Linear Guards
 
-BloodMagic replaces ambient globals, runtime lock checks, and implicit cleanup with Blood `0.0.24` `service` declarations, composable `layer`/`bundle` middleware, `linear struct` compile-time guards, `requires`/`ensures` contracts, and scoped `std.mem.Arena` allocations.
+BloodMagic replaces ambient globals, runtime lock checks, and implicit cleanup with Blood `0.0.26` `service` declarations, composable `layer`/`bundle` middleware, `linear struct` compile-time guards, `requires`/`ensures` contracts, and scoped `std.mem.Arena` allocations.
 
 ## Services, Layers, and Bundles (`bm_effects`)
 
