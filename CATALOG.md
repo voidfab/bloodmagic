@@ -1,6 +1,6 @@
 # Package catalog
 
-488 libraries and 20 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+489 libraries and 20 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -533,7 +533,7 @@
 
 ## Audio
 
-28 packages in `libs/audio`: capture, processing, metering and synthesis.
+29 packages in `libs/audio`: capture, processing, metering and synthesis.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -557,6 +557,7 @@
 | [`bm_spatial_audio`](libs/audio/bm_spatial_audio/) | Experimental | Binaural audio and room acoustics |
 | [`bm_sound`](libs/audio/bm_sound/) | Experimental | Procedural soundtrack synthesis |
 | [`bm_sound_target`](libs/audio/bm_sound_target/) | Experimental | What a sound should be, written before it is made, and where a sound misses it |
+| [`bm_place`](libs/audio/bm_place/) | Experimental | One description of a room for every sound: size, materials, where players and listener are; echoes, tail and what comes through a wall |
 | [`bm_players`](libs/audio/bm_players/) | Experimental | Plays a written tune as one person would: linked timing, scoops, late vibrato and breath, with a whistle to play it on |
 | [`bm_sound_maker`](libs/audio/bm_sound_maker/) | Experimental | Makes a sound from a short text of layers: voices, tones, noise, struck and bowed metal, drums and grains |
 | [`bm_sound_blind`](libs/audio/bm_sound_blind/) | Experimental | Pictures, numbers and questions for a reader who must not know what a sound is |
