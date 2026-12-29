@@ -1,6 +1,6 @@
 # Package catalog
 
-471 libraries and 18 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+472 libraries and 18 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -414,7 +414,7 @@
 
 ## Graphics
 
-81 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+82 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -434,6 +434,7 @@
 | [`bm_petal`](libs/gpu/bm_petal/) | Experimental | Petals, leaves, light through them, and flower heads that do not cross, for shaders |
 | [`bm_burn`](libs/gpu/bm_burn/) | Experimental | A fire front through any solid, and the heat, char, cracks and ash it leaves, for shaders |
 | [`bm_plumage`](libs/gpu/bm_plumage/) | Experimental | Feathered wings: where each feather sits for a pose, and what one looks like, for shaders |
+| [`bm_ferrofluid`](libs/gpu/bm_ferrofluid/) | Experimental | Magnetic liquid: a field of spikes that rise, bend and meet, for shaders |
 | [`bm_vessel`](libs/gpu/bm_vessel/) | Experimental | Liquid levels, slosh and drops in a turned glass, for shaders |
 | [`bm_ui_draw`](libs/gpu/bm_ui_draw/) | Core | The main UI renderer: panels, shadows, strokes and glyphs |
 | [`bm_panel_raster`](libs/gpu/bm_panel_raster/) | Experimental | Offscreen panel drawing with dirty-tile tracking |
