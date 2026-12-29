@@ -117,6 +117,33 @@ blood run --release blueprint_desk.main -- \
   --key 2 --key PageUp --key w --view north-ridge.png
 ```
 
+### Locate the same mark in two elevations
+
+[Pair the west and north drawings](../web_blueprint_studio/desk.html?view=paired) · [Play the seven-stop tour](../web_blueprint_studio/desk.html?view=paired&tour=1)
+
+Choose **Pair in 3D** in the elevation reader or press **B**. A is the drawing on the left and B is on the right. Each fixes a horizontal station in the project frame. Follow the two sight lines until they cross in plan. At that XY location the marks can give different Z readings. The gauge shows both readings and a square for the model estimate. **B − A** is positive if B is higher. The calculation uses the full values before rounding. A small difference can be below the precision of the original survey.
+
+For the St. Croix finial, choose **West / North** and **Finial tip**. The sight lines cross at X 6.093 m, Y 3.887 m. West reads 11.4470 m and North 11.6042 m. The height difference is +157.2 mm. Changing the gap between panels leaves those readings fixed.
+
+- Use the tabs or **[** and **]** to change the pair. Page Up and Page Down choose a common mark. Enter focuses the camera on it. Press Enter again to step back.
+- Drag the scene to turn and tilt. Shift-drag pans. Scroll or use + and − to zoom. Click a coloured label or press Home or End to face a drawing. The slider turns between A and B. Space starts or pauses the turn. **F** restores the default view.
+- **Sheets**, **Model**, **Rays** and **Spread** control the view. Their shortcuts are H, W, R and G. Spread moves the drawing planes along the sight lines. This distance is for inspection only.
+- **Play tour** or T starts the walkthrough. Step with the arrows or pause with Space. **Explore** or Enter keeps the current camera. Exit the tour to restore the previous view. Escape from the pair returns to the original flat sheet.
+- **Get CSV** or X exports the displayed pair and all its matched checkpoints. The one-based sheet and mark indices refer to the companion file. The report includes original pixels, the measured XY, both heights, B − A, model coordinates, measured minus model offsets and the absolute sine of the angle between views. Distances are in metres.
+
+The room pairs a checkpoint only when its name and expected model coordinates identify a single match on each side. Order within a sheet is immaterial. The sight lines use the two *observed* pixels. The model estimate identifies the shared feature and supplies the comparison values. Opposite drawings cannot locate a point in plan. The viewer also skips pairs with an absolute sine below 0.1 because nearly parallel lines amplify small picking errors. See [Elevation.crossing](../api/bm_plan_editor.html) and [ElevationSheet.correspondence](../api/bm_plan_exchange.html).
+
+```sh
+blood run --release blueprint_desk.main -- --query '?view=paired' \
+  --key PageDown --key g --view finial.png
+blood run --release blueprint_desk.main -- \
+  --open docs/web_blueprint_studio/samples/st-croix.blueprint.json \
+  --elevations docs/web_blueprint_studio/samples/st-croix.elevations.json \
+  --key b --report west-north.csv
+blood run --release blueprint_desk.main -- --query '?view=paired' \
+  --width 1920 --height 1080 --tour-mp4 elevations.mp4
+```
+
 ### Compare the Pump Annex drawings
 
 Choose **File → Open registered Pump Annex** or [inspect the assembly](../web_blueprint_studio/desk.html?view=annex). The [practice PDF](../web_blueprint_studio/samples/pump-annex.pdf) and [ground frame DXF](../web_blueprint_studio/samples/pump-annex.dxf) load on demand. Use **2** to inspect a plan. Press **H** to cycle between the drawing treatments, then **1** to see the geometry in space. Select a device or use the arrows in **Placement**. **Through lens** opens a camera viewpoint.

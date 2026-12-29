@@ -44,4 +44,6 @@ Use `Offset {reference,observed}` for a pair of points in a common Y-up coordina
 
 Use `Gray8.pack(pixels,w,h)` for a straight RGBA8 scan in row order. It returns a one-byte plane only when **every** sample is opaque and R, G and B are equal. Keep the RGBA image if it returns `.None`. `half()` preserves the last row and column of odd-sized plans. `draw` uses the same three corners, clip and exposure as `image`. Supply the optional matte only when the pixels beneath the plan are a uniform colour. Omit it when layering sheets or painting over a grid. See [the scan cache](../bm_blueprint_desk/src/scan_level.blood).
 
+`Crop.new(a,b,d)` takes the three screen corners of a panel, independent of the scan. Set `Exposure.crop` on `image` or `Gray8.draw` to keep the same window while rotating or panning a drawing behind it. `local`, `pixel` and `contains` use the same coordinates for hit testing. The canvas clip still applies.
+
 See [the PDF picker](../bm_blueprint_desk/src/pdf_proof.blood) and the [Blueprint guide](../../../docs/guides/blueprints.md).
