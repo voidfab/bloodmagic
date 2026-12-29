@@ -1,6 +1,6 @@
 # Package catalog
 
-478 libraries and 20 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+479 libraries and 20 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -415,7 +415,7 @@
 
 ## Graphics
 
-85 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+86 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -434,6 +434,7 @@
 | [`bm_corridor`](libs/gpu/bm_corridor/) | Experimental | A ribbed corridor that bends out of sight and tightens, for shaders |
 | [`bm_petal`](libs/gpu/bm_petal/) | Experimental | Petals, leaves, light through them, and flower heads that do not cross, for shaders |
 | [`bm_burn`](libs/gpu/bm_burn/) | Experimental | A fire front through any solid, and the heat, char, cracks and ash it leaves, for shaders |
+| [`bm_hand`](libs/gpu/bm_hand/) | Experimental | A hand with bones, poses and an age, with skin for shaders |
 | [`bm_treeline`](libs/gpu/bm_treeline/) | Experimental | Pines on a far shore as stored silhouettes, for shaders |
 | [`bm_iris`](libs/gpu/bm_iris/) | Experimental | The fibres of an iris as a stored picture, for shaders |
 | [`bm_plumage`](libs/gpu/bm_plumage/) | Experimental | Feathered wings: where each feather sits for a pose, and what one looks like, for shaders |
