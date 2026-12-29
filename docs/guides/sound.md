@@ -29,7 +29,7 @@ nothing else
 
 ## Set up for quick rounds
 
-`start FOLDER` makes a folder with a settings file that already plays and a target that it meets. Replace both. `settings` prints the layers a settings file can hold: voices, tones, noise, struck metal, drums, grains, and `played` for a patch of the Synth studio, written as the studio's own address. If you have a program of your own, `start FOLDER PROGRAM SOURCE` runs that instead, as `PROGRAM SETTINGS.txt NEW.wav`, and refuses to run it when it is older than its source.
+`start FOLDER` makes a folder with a settings file that already plays and a target that it meets. Replace both. `settings` prints the layers a settings file can hold: voices, tones, noise, struck metal, drums and grains. If you have a program of your own, `start FOLDER PROGRAM SOURCE` runs that instead, as `PROGRAM SETTINGS.txt NEW.wav`, and refuses to run it when it is older than its source.
 
 Build once. After that a round is a change to the text file and one run.
 
