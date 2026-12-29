@@ -77,6 +77,10 @@ function buildGlyphAtlasCanvas() {
   return c;
 }
 
+// Starts the browser's audio service in the background, so the first sound does not wait for it. It asks nobody, and
+// the list is not used.
+navigator.mediaDevices?.enumerateDevices?.().catch(() => {});
+
 class SolariAudioEngine {
   constructor() {
     this.ctx = null;
