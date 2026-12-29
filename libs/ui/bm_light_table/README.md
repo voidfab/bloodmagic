@@ -1,0 +1,19 @@
+# bm_light_table
+
+Build a sheet browser, an image comparison or a precision picking tool in a Blood surface. The controls use a `bm_surface.Board`, a `bm_folio.Canvas` and your own images. The package performs no file or network I/O.
+
+```blood
+let .Some(sheet)=bm_light_table.fit(area,width,height) else {return}
+let .Some(lens)=bm_light_table.loupe(area,pointer) else {return}
+let .Some(detail)=bm_light_table.magnify(sheet,pointer,lens,3.0) else {return}
+let picked=sheet.local(pointer)
+```
+
+`width` and `height` use source units. Both `sheet` and `detail` map those same units into framebuffer coordinates. The lens centre corresponds to `picked`. Clip the canvas to `lens.bounds()` when drawing the detail and restore the old clip afterwards.
+
+- `Strip.new(total,selected,slots)` keeps a zero-based selection visible. Iterate `first..first+count` and call `slot` and `tile` for each item. Only load the thumbnails in that window.
+- `image` maps straight RGBA8 onto three corners in top-left, top-right, bottom-left order. Use `Exposure` to adjust opacity or show pale lines on graphite. The image bytes stay unchanged.
+- `rulers`, `cross` and `corners` mark dimensions, an inspection point and the extent of a sheet.
+- `Wipe.set` changes the target. Pass a surface tick to `advance` and clip the second image to the width given by `wipe.fraction()`. Keep scheduling frames while `advance` returns true. Reduced motion switches immediately.
+
+See [the PDF picker](../bm_blueprint_desk/src/pdf_proof.blood) and the [Blueprint guide](../../../docs/guides/blueprints.md).
