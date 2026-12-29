@@ -70,7 +70,6 @@ const StudioAvailability = (() => {
     bm_canvas: "The native canvas draws into a host surface. The design preview shows sample signals and meters.",
     bm_wm: "The window manager lives inside a desktop host. You can arrange the sample windows in the design preview.",
     bm_plugin: "Plugins register commands, widgets and themes inside a host application. A plugin registry has no interface of its own.",
-    bm_verify: "This library runs property tests and replays failing inputs in the Blood test runner.",
     bm_parallel: "The SIMD helpers process batches of data inside other components. They have no standalone interface.",
     bm_a11y: "Accessibility checks run against a host’s controls. The design preview lets you inspect token contrast.",
     bm_docgen: "The generator runs at build time. Open the API reference to see the pages it produces.",
