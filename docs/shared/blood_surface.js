@@ -493,7 +493,7 @@ async function run() {
   // Optional audio device. Buffer scheduling stays here. The module
   // supplies two 48 kHz planes and changes its stream ID to flush them.
   const framesPerBlock = 2048;
-  let device, stream, next, pcm, speaker;
+  let device, stream, next, pcm, speaker, waking = false, pressed = false;
   const queued = new Set();
   function flush() {
     for (const source of queued) { source.stop(); source.disconnect(); }
@@ -507,6 +507,7 @@ async function run() {
   }
   function sound() {
     if (!api.audio) return;
+    if (waking) { pressed = true; return; }
     const requested = api.audio(id);
     if (requested === stream) return;
     flush();
@@ -542,7 +543,15 @@ async function run() {
 
   // The browser starts its audio service for the first AudioContext, and the page stands still for up to
   // seconds while it does. Listing the devices starts it in the background. It asks nobody, and the list is not used.
-  if (api.audio) navigator.mediaDevices?.enumerateDevices?.().catch(() => {});
+  // A press before that is done waits for it, at most 3 seconds, so the page can show that sound is on its way.
+  const list = api.audio && navigator.mediaDevices?.enumerateDevices?.();
+  if (list) {
+    waking = true;
+    Promise.race([list, new Promise(done => setTimeout(done, 3000))]).catch(() => {}).then(() => {
+      waking = false;
+      if (pressed) sound();
+    });
+  }
 
   // Optional OS services. The module requests access, consumes raw events
   // and chooses the resolution and cadence for any video frames it needs.
