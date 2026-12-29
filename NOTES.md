@@ -395,7 +395,7 @@ let rc = field.step_and_shade(uniforms, 8u64, mut stats)?
 
 ## Native example commands
 
-The native demos use macOS and Metal. Install Blood 0.0.24, the Xcode Metal tools and Python 3 (for the local web server). The capture examples also use FFmpeg. Run these commands from the repository root.
+The native demos use macOS and Metal. Install Blood 0.0.26, the Xcode Metal tools and Python 3 (for the local web server). The capture examples also use FFmpeg. Run these commands from the repository root.
 
 ```sh
 # Resolve the native workspace and generate local Metal libraries before testing.

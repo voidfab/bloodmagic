@@ -18,7 +18,7 @@ The tour uses a bundled storm even when you have a local file open. If only a ra
 
 The macOS window, browser studio and embedded gauge share [bm_field_signals](../api/bm_field_signals.html). Blood draws each view and handles selections, measurements and exports. The browser uses a shared canvas host and one WASM module. The gauge loads only the fonts and the Tower Road observations. A missing radar file leaves its station usable. A missing terrain grid falls back to the signal matrix. You can still open local data if both example recordings are unavailable.
 
-Run from the repository root with Blood 0.0.24. The first command builds the native example. Choose one of the launches that follow it.
+Run from the repository root with Blood 0.0.26. The first command builds the native example. Choose one of the launches that follow it.
 
 ```sh
 blood build field_signals.main --release --opt 3 -o ./field_signals
