@@ -37,7 +37,7 @@ Build once. After that a round is a change to the text file and one run.
 
 For a sound made in Blood, `bm_synth_dsp` has these. Each adds to a left and a right buffer.
 
-- Water: `Water.drop` for a drop into deep water, `Water.lap` for a small wave under a stone, `Bubble` and `Tap` for the parts. A drop is known by its bubble, whose pitch climbs as it closes. Without the climb it is heard as a struck bar, and many short bubbles hidden in noise are heard as a fire.
+- Water: `Water.drop` and `Water.lap`, and `Bubble` and `Tap` for the parts.
 - Wind and far rain: `Weather`, with `WeatherNow.wind()` and `WeatherNow.rain()` to begin from. It is noise between two pitches in slow gusts. Rain nearby also needs drops that can be told apart.
 - Metal and drums: `Struck` and `Drum`.
 - To build another: `Noise`, the same each time for a seed, and `Cut`, which parts it at a pitch.
