@@ -243,6 +243,7 @@ There's also a [Rust and GPUI host](examples/gpui_host_demo/README.md) that show
 | **Platforms** | [GPUI embedding](docs/guides/gpui-embedding.md) · [WebAssembly](docs/guides/zero-import-wasm.md) · [Shaders](docs/guides/single-source-wgsl-bnaga.md) · [HDR rendering](docs/guides/visual-craft-hdr-pipeline.md) |
 | **Maps and surveys** | [Cartography](docs/guides/cartography.md) · [Project Workspace](docs/guides/workspace.md) · [Field surveys](docs/guides/field-survey.md) · [Survey control](docs/guides/survey-control.md) · [Survey history](docs/guides/history.md) · [Field Signals](docs/guides/signals.md) |
 | **Drawings** | [Blueprints](docs/guides/blueprints.md) · [Schematics](docs/guides/schematic.md) · [Strata](docs/guides/strata.md) · [Field Studies](docs/guides/field-studies.md) · [Interchange](docs/guides/interchange.md) |
+| **Sound** | [Make a sound without hearing it](docs/guides/sound.md) |
 
 ## How the repo fits together
 
