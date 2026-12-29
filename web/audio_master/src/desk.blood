@@ -5,9 +5,11 @@ namespace audio_master
 // work is done in turns, so the page stays quick while it runs.
 
 const CEILING: f64 = -1.0
-/// Samples in one step of the drawn outline and of the plan.
+/// Samples in one step of the drawn outline and of the plan. The plan of a sound over `LONG` has coarser steps, so a
+/// turn of the loudness is still answered at once.
 const HOP: u64 = 64u64
 const FINE: u64 = 16u64
+const LONG: u64 = 11520000u64
 /// Hops in 10 ms of energy.
 const SLICE: u64 = 480u64
 const LOOK: f64 = 2.0
@@ -49,11 +51,24 @@ struct Strength {
     energy: Vec<f32>
 }
 
-fn Strength.new() -> Option<Strength> { .Some(Strength { plan: bm_dynamics_master.LimiterPlan.new(RATE, FINE).ok()?, energy: [] }) }
+fn Strength.new(fine: u64) -> Option<Strength> { .Some(Strength { plan: bm_dynamics_master.LimiterPlan.new(RATE, fine).ok()?, energy: [] }) }
+
+/// A search for a drive that is under way: first for the two loudnesses at which the limiter costs a given depth, then
+/// for the loudness that was asked for.
+@derive(Copy)
+struct Search { stage: u32, low: f64, high: f64, drive: f64, turns: u64 }
+
+fn search(stage: u32, drive: f64) -> Search { Search { stage, low: -30.0, high: HARDEST, drive: std.f64.clamp(drive, -30.0, HARDEST), turns: 0u64 } }
 
 struct Desk {
     name: str
+    /// It is the piece the page brings along.
+    own: bool
     piece: Option<Piece>
+    /// The file the sound is still being read from.
+    source: Option<Source>
+    /// The file turned out to be damaged, and the sound ends there.
+    damaged: bool
     /// A second copy that plays while the first is still behind the needle.
     ahead: Option<Ahead>
     left: Vec<f32>
@@ -70,8 +85,6 @@ struct Desk {
     settings: bm_dynamics_master.MasterSettings
     tone: bm_dynamics_master.ToneStage
     toned: u64
-    tone_l: Vec<f32>
-    tone_r: Vec<f32>
     after: Outline
     /// The outline before the last change of tone, shown until the new one has been made.
     old: Outline
@@ -85,7 +98,13 @@ struct Desk {
     k_left: bm_audio_meter.KWeightFilter
     k_right: bm_audio_meter.KWeightFilter
     part: f64
+    /// Samples in a step of the plan.
+    fine: u64
     gain: Vec<f32>
+    /// What the last prediction gave, until it is taken for the plan.
+    trial: Vec<f32>
+    trial_walk: Vec<f32>
+    search: Option<Search>
 
     /// Loudness that was asked for, and the drive that gives it.
     goal: f64
@@ -98,6 +117,8 @@ struct Desk {
     sure: Option<f64>
     planned_walk: Vec<f32>
 
+    /// The tone stage once more, in front of the limiter. Its sound is not kept: that would take as much room as the original.
+    again: bm_dynamics_master.ToneStage
     limiter: bm_dynamics_master.LookaheadLimiter
     done: u64
     master: Outline
@@ -122,22 +143,27 @@ fn opening() -> bm_dynamics_master.MasterSettings {
 fn Desk.new() -> Option<Desk> {
     let piece = Piece.new()?
     .Some(Desk {
-        name: "Foundry", piece: .Some(move piece), ahead: .None, left: Vec.with_capacity(LENGTH), right: Vec.with_capacity(LENGTH), length: LENGTH
+        name: "Foundry", own: true, piece: .Some(move piece), source: .None, damaged: false, ahead: .None, left: Vec.with_capacity(LENGTH), right: Vec.with_capacity(LENGTH), length: LENGTH
         before: Outline.new(), meter: meter(), original: NOTHING, walk: [], heard: 0u64
-        settings: opening(), tone: tone_of(opening())?, toned: 0u64, tone_l: [], tone_r: [], after: Outline.new(), old: Outline.new(), press: [], known: false
-        next: Strength.new()?, whole: Strength.new()?
-        k_left: bm_audio_meter.KWeightFilter.new(RATE), k_right: bm_audio_meter.KWeightFilter.new(RATE), part: 0.0, gain: []
+        settings: opening(), tone: tone_of(opening())?, toned: 0u64, after: Outline.new(), old: Outline.new(), press: [], known: false
+        next: Strength.new(FINE)?, whole: Strength.new(FINE)?
+        k_left: bm_audio_meter.KWeightFilter.new(RATE), k_right: bm_audio_meter.KWeightFilter.new(RATE), part: 0.0
+        fine: FINE, gain: [], trial: [], trial_walk: [], search: .None, again: tone_of(opening())?
         goal: -20.0, chosen: false, halved: .None, planned: NOTHING, sure: .None, planned_walk: []
         limiter: limiter()?, done: 0u64, master: Outline.new(), master_gain: [], check: meter(), check_walk: [], mastered: .None, turn: 1u64
     })
 }
 
-/// Put a finished sound on the desk.
-fn Desk.open(mut d: Desk, name: str, move left: Vec<f32>, move right: Vec<f32>) {
+/// Put a sound on the desk: all of it, or its beginning and the file that has the rest.
+fn Desk.open(mut d: Desk, name: str, move left: Vec<f32>, move right: Vec<f32>, move source: Option<Source> = .None) {
     d.name = name.clone()
+    d.own = false
     d.piece = .None
     d.ahead = .None
-    d.length = left.len()
+    d.length = if source is .Some(s) { s.length() } else { left.len() }
+    d.source = move source
+    d.damaged = false
+    d.fine = if d.length > LONG { HOP } else { FINE }
     d.left = move left
     d.right = move right
     d.before = Outline.new()
@@ -147,6 +173,11 @@ fn Desk.open(mut d: Desk, name: str, move left: Vec<f32>, move right: Vec<f32>) 
     d.heard = 0u64
     d.chosen = false
     d.known = false
+    // Nothing of the last sound is shown for this one
+    d.halved = .None
+    d.planned = NOTHING
+    d.planned_walk = []
+    d.old = Outline.new()
     d.after = Outline.new()
     d.press = []
     d.gain = []
@@ -157,12 +188,10 @@ fn Desk.open(mut d: Desk, name: str, move left: Vec<f32>, move right: Vec<f32>) 
 /// Everything after the original starts again with new settings.
 fn Desk.reshape(mut d: Desk, s: bm_dynamics_master.MasterSettings) {
     let .Some(t) = tone_of(s) else { return }
-    let .Some(p) = Strength.new() else { return }
+    let .Some(p) = Strength.new(d.fine) else { return }
     d.settings = s
     d.tone = move t
     d.toned = 0u64
-    d.tone_l = []
-    d.tone_r = []
     let last = std.mem.replace(mut d.after, Outline.new())
     if last.left.len() == d.length / HOP { d.old = move last }
     d.next = move p
@@ -170,13 +199,16 @@ fn Desk.reshape(mut d: Desk, s: bm_dynamics_master.MasterSettings) {
     d.k_right = bm_audio_meter.KWeightFilter.new(RATE)
     d.part = 0.0
     d.sure = .None
+    d.search = .None
     d.restart()
 }
 
 /// The limiter starts again, after a new drive.
 fn Desk.restart(mut d: Desk) {
     let .Some(l) = limiter() else { return }
+    let .Some(t) = tone_of(d.settings) else { return }
     d.limiter = move l
+    d.again = move t
     d.done = 0u64
     d.master = Outline.new()
     d.master_gain = []
@@ -187,24 +219,40 @@ fn Desk.restart(mut d: Desk) {
 }
 
 /// The sound is whole and its tone stage has run.
-fn Desk.ready(d: Desk) -> bool { d.piece is .None && d.toned == d.length && d.heard == d.length }
+fn Desk.ready(d: Desk) -> bool { d.arrived() && d.toned == d.length && d.heard == d.length && d.search is .None }
+fn Desk.arrived(d: Desk) -> bool { d.piece is .None && d.source is .None }
 
-/// Loudness at a drive, from the stored energies.
+/// How far a new sound has come on its way to its first master, 0 to 1.
+fn Desk.progress(d: Desk) -> f64 { (d.left.len() + d.heard + d.toned).to_f64() / (3u64 * d.length).to_f64() }
+
+/// Loudness at a drive, from the stored energies. The gains behind it are kept aside until `adopt`.
 fn Desk.predict(mut d: Desk, drive: f64) -> Reading {
     let n = d.whole.energy.len()
-    if d.gain.len() != n { d.gain = Vec.filled(n, 1.0f32) }
-    let _ = d.whole.plan.gains(drive, CEILING, LOOK, RELEASE, mut d.gain)
+    if d.trial.len() != n { d.trial = Vec.filled(n, 1.0f32) }
+    let _ = d.whole.plan.gains(drive, CEILING, LOOK, RELEASE, mut d.trial)
     let k = std.f64.pow(10.0, drive / 10.0)
     let m = meter()
-    d.planned_walk.clear()
-    let per = SLICE / FINE
-    for s in 0u64..n / per {
-        let sum: f64 = 0.0
-        for i in s * per..(s + 1u64) * per { let g = d.gain[i].to_f64(); sum += d.whole.energy[i].to_f64() * g * g }
-        m.push_slice(k * sum / SLICE.to_f64())
-        if s % 10u64 == 9u64 { d.planned_walk.push(m.short_term_lufs().to_f32()) }
+    d.trial_walk.clear()
+    // A step may lie across two slices, and then gives each its share
+    let (sum, room, s) = (0.0f64, SLICE, 0u64)
+    for i in 0u64..n {
+        let g = d.trial[i].to_f64()
+        let e = d.whole.energy[i].to_f64() * g * g
+        if d.fine < room { sum += e; room -= d.fine; continue }
+        let share = room.to_f64() / d.fine.to_f64()
+        m.push_slice(k * (sum + share * e) / SLICE.to_f64())
+        sum = (1.0 - share) * e
+        room = SLICE - (d.fine - room)
+        s += 1u64
+        if s % 10u64 == 0u64 { d.trial_walk.push(m.short_term_lufs().to_f32()) }
     }
     Reading { lufs: m.integrated_lufs(), range: m.loudness_range_lu(), peak: CEILING, shortest: m.short_term_max_lufs() }
+}
+
+/// Take the last prediction for the plan.
+fn Desk.adopt(mut d: Desk) {
+    std.mem.swap(mut d.gain, mut d.trial)
+    std.mem.swap(mut d.planned_walk, mut d.trial_walk)
 }
 
 /// Ask for a loudness in LUFS.
@@ -214,61 +262,80 @@ fn Desk.ask(mut d: Desk, lufs: f64) {
     d.solve()
 }
 
-/// Loudness at which the limiter takes `cut` dB off the hardest hit, or none within reach.
-fn Desk.loudness_of_cut(mut d: Desk, cut: f64) -> Option<f64> {
-    let deepest = std.f64.pow(10.0, -cut / 20.0).to_f32()
-    let low = -30.0
-    let high = HARDEST
-    let r = d.predict(high)
-    if d.lowest_gain() > deepest { return .None }
-    for _ in 0u64..12u64 {
-        let mid = 0.5 * (low + high)
-        r = d.predict(mid)
-        if d.lowest_gain() > deepest { low = mid } else { high = mid }
-    }
-    .Some(r.lufs)
-}
-
-/// Deepest gain of the last plan.
-fn Desk.lowest_gain(d: Desk) -> f32 {
+/// Deepest gain of a plan.
+fn lowest(gain: [f32]) -> f32 {
     let g: f32 = 1.0
-    for v in d.gain { g = std.f32.min(g, v) }
+    for v in gain { g = std.f32.min(g, v) }
     g
 }
+fn Desk.lowest_gain(d: Desk) -> f32 { lowest(d.gain) }
 
-/// The tone stage has just run: read where the limiter starts to cost, and choose a loudness if nobody has.
-fn Desk.settle(mut d: Desk) {
-    if d.sure is .Some(_) { let _ = d.predict(d.settings.drive_db); return }
-    d.known = true
-    d.halved = d.loudness_of_cut(HALF_CUT)
-    if !d.chosen {
-        d.goal = std.f64.clamp(std.f64.round(2.0 * (d.loudness_of_cut(GENTLE_CUT) ?? -20.0)) / 2.0, QUIETEST, LOUDEST)
-        d.chosen = true
-    }
-    d.solve()
+/// One step towards the loudness at which the limiter takes `cut` dB off the hardest hit. True when it was the last,
+/// with that loudness, or with nothing when it is out of reach.
+fn Desk.near_cut(mut d: Desk, mut q: Search, cut: f64) -> (bool, Option<f64>) {
+    let first = q.turns == 0u64
+    let drive = if first { q.high } else { 0.5 * (q.low + q.high) }
+    let r = d.predict(drive)
+    let above = lowest(d.trial) > std.f64.pow(10.0, -cut / 20.0).to_f32()
+    q.turns += 1u64
+    if first { return (above, .None) }
+    if above { q.low = drive } else { q.high = drive }
+    (q.turns > 12u64, .Some(r.lufs))
 }
 
-/// Find the drive that gives the loudness asked for. A sound already at its loudest stays there.
-fn Desk.solve(mut d: Desk) {
-    if !d.known { return }
-    let low = -30.0
-    let high = HARDEST
-    let drive = std.f64.clamp(d.settings.drive_db, low, high)
-    let r = d.predict(drive)
-    for _ in 0u64..12u64 {
-        let miss = d.goal - r.lufs
-        if std.f64.abs(miss) < 0.01 { break }
-        if miss > 0.0 { low = drive } else { high = drive }
-        // Loudness rises no faster than the drive, so this step falls short and never overshoots by much
-        let next = drive + miss * (if miss > 0.0 { 1.3 } else { 1.0 })
-        drive = if next > low && next < high { next } else { 0.5 * (low + high) }
-        if high - low < 0.005 { break }
-        r = d.predict(drive)
+/// One step towards the drive that gives the loudness asked for. True when it is there; a sound already at its loudest
+/// stays there.
+fn Desk.near_goal(mut d: Desk, mut q: Search) -> bool {
+    let r = d.predict(q.drive)
+    let miss = d.goal - r.lufs
+    if miss > 0.0 { q.low = q.drive } else { q.high = q.drive }
+    if std.f64.abs(miss) < 0.01 || q.turns == 12u64 || q.high - q.low < 0.005 {
+        d.adopt()
+        d.settings.drive_db = q.drive
+        d.planned = r
+        d.sure = .None
+        d.restart()
+        return true
     }
-    d.settings.drive_db = drive
-    d.planned = r
-    d.sure = .None
-    d.restart()
+    // Loudness rises no faster than the drive, so this step falls short and never overshoots by much
+    let next = q.drive + miss * (if miss > 0.0 { 1.3 } else { 1.0 })
+    q.drive = if next > q.low && next < q.high { next } else { 0.5 * (q.low + q.high) }
+    q.turns += 1u64
+    false
+}
+
+/// The tone stage has just run: see where the limiter starts to cost, and choose a loudness if nobody has.
+fn Desk.settle(mut d: Desk) {
+    if d.sure is .Some(_) { let _ = d.predict(d.settings.drive_db); d.adopt(); return }
+    d.search = .Some(search(0u32, 0.0))
+}
+
+/// One step of what `settle` started.
+fn Desk.step(mut d: Desk) {
+    let .Some(q) = d.search else { return }
+    if q.stage == 2u32 {
+        d.search = if d.near_goal(mut q) { d.known = true; .None } else { .Some(q) }
+        return
+    }
+    let (last, found) = d.near_cut(mut q, if q.stage == 0u32 { HALF_CUT } else { GENTLE_CUT })
+    if !last { d.search = .Some(q); return }
+    if q.stage == 0u32 { d.halved = found } else if !d.chosen {
+        d.goal = std.f64.clamp(std.f64.round(2.0 * (found ?? -20.0)) / 2.0, QUIETEST, LOUDEST)
+        d.chosen = true
+    }
+    d.search = .Some(if q.stage == 0u32 && !d.chosen { search(1u32, 0.0) } else { search(2u32, d.settings.drive_db) })
+}
+
+/// Find the drive that gives the loudness asked for, all at once.
+fn Desk.solve(mut d: Desk) {
+    if !d.known {
+        if d.search is .Some(q) { if q.stage == 2u32 { d.search = .Some(search(2u32, d.settings.drive_db)) } }
+        return
+    }
+    // A search for the loudness asked for before has nothing left to do
+    if d.search is .Some(q) { if q.stage == 2u32 { d.search = .None } }
+    let q = search(2u32, d.settings.drive_db)
+    while !d.near_goal(mut q) {}
 }
 
 /// Do about `budget` samples of whatever is next. True when there was something to do.
@@ -285,9 +352,24 @@ fn Desk.work(mut d: Desk, budget: u64) -> bool {
         if d.ready() { d.settle() }
         return true
     }
+    if d.source is .Some(_) {
+        let .Some(file) = std.mem.replace(mut d.source, .None) else { return false }
+        let sound = file.read(budget, mut d.left, mut d.right)
+        if !sound { d.damaged = true; d.length = d.left.len() } else if !file.done() { d.source = .Some(move file) }
+        d.turn += 1u64
+        d.listen(budget * 2u64)
+        d.shape(budget * 2u64)
+        if d.ready() { d.settle() }
+        return true
+    }
     if d.heard < d.length { d.listen(budget * 4u64); if d.ready() { d.settle() }; return true }
     if d.toned < d.length { d.shape(budget * 4u64); if d.ready() { d.settle() }; return true }
-    if d.mastered is .None { d.finish(budget * 5u64); return true }
+    if d.search is .Some(_) {
+        // One step reads the whole plan, so a long sound has one in a turn and a short one several
+        for _ in 0u64..std.num.max(1u64, budget * 16u64 / std.num.max(1u64, d.whole.energy.len())) { d.step() }
+        return true
+    }
+    if d.mastered is .None { d.finish(budget * 4u64); return true }
     false
 }
 
@@ -309,8 +391,6 @@ fn Desk.shape(mut d: Desk, budget: u64) {
     let end = std.num.min(d.left.len(), d.toned + budget)
     while d.toned < end {
         let (x, y) = d.tone.tick(d.left[d.toned].to_f64(), d.right[d.toned].to_f64())
-        d.tone_l.push(x.to_f32())
-        d.tone_r.push(y.to_f32())
         d.after.push(x.to_f32(), y.to_f32())
         d.next.plan.push(x, y)
         let (a, b) = (d.k_left.process_sample(x), d.k_right.process_sample(y))
@@ -322,11 +402,11 @@ fn Desk.shape(mut d: Desk, budget: u64) {
             let i = d.toned / HOP - 1u64
             if i < d.press.len() { d.press[i] = now } else { d.press.push(now) }
         }
-        if d.toned % FINE == 0u64 { d.next.energy.push(d.part.to_f32()); d.part = 0.0 }
+        if d.toned % d.fine == 0u64 { d.next.energy.push(d.part.to_f32()); d.part = 0.0 }
     }
     if d.toned != d.length { return }
     d.next.plan.finish()
-    if Strength.new() is .Some(s) { d.whole = std.mem.replace(mut d.next, move s) }
+    if Strength.new(d.fine) is .Some(s) { d.whole = std.mem.replace(mut d.next, move s) }
 }
 
 /// Run the limiter itself, and measure what comes out.
@@ -336,8 +416,8 @@ fn Desk.finish(mut d: Desk, budget: u64) {
     for _ in 0u64..budget {
         if d.done == d.length + late { break }
         let i = d.done
-        let (l, r) = if i < d.length { (drive * d.tone_l[i].to_f64(), drive * d.tone_r[i].to_f64()) } else { (0.0f64, 0.0f64) }
-        let o: (f64, f64) = match d.limiter.process_sample(l, r) { .Ok(v) => v, .Err(_) => (0.0, 0.0) }
+        let (l, r) = if i < d.length { d.again.tick(d.left[i].to_f64(), d.right[i].to_f64()) } else { (0.0f64, 0.0f64) }
+        let o: (f64, f64) = match d.limiter.process_sample(drive * l, drive * r) { .Ok(v) => v, .Err(_) => (0.0, 0.0) }
         d.done += 1u64
         if d.done <= late { continue }
         let (x, y) = (o.0.to_f32(), o.1.to_f32())
@@ -369,7 +449,7 @@ fn Desk.master_at(d: Desk, i: u64) -> (f32, f32, f32) {
     if !new && !(d.known && i < d.old.left.len()) { return (0.0, 0.0, 0.0) }
     let (l, r) = if new { (d.after.left[i], d.after.right[i]) } else { (d.old.left[i], d.old.right[i]) }
     let g: f32 = 1.0
-    for j in i * HOP / FINE..(i + 1u64) * HOP / FINE { if j < d.gain.len() { g = std.f32.min(g, d.gain[j]) } }
+    for j in i * HOP / d.fine..(i + 1u64) * HOP / d.fine { if j < d.gain.len() { g = std.f32.min(g, d.gain[j]) } }
     let k = std.f64.pow(10.0, d.settings.drive_db / 20.0).to_f32()
     let most: f32 = 0.891
     (std.f32.min(most, l * k * g), std.f32.min(most, r * k * g), -20.0 * std.f32.log10(g))

@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MIT
+namespace bm_audio_io
+
+// Reading and resampling a little at a time, for a page that has to stay quick while a long file opens. What comes
+// out is the same, sample for sample, however the work is divided.
+
+/// Rates whose phases repeat after this many outputs or fewer keep the weights of every phase.
+priv const MAX_ROWS: u64 = 1024u64
+
+/// Reads a WAV, AIFF or FLAC file as stereo in turns. It keeps no copy of the file: every call is given the same bytes.
+pub struct SoundReader {
+    pub sample_rate: u32
+    pub channels: u16
+    /// Frames the file says it has, and the frames read so far.
+    pub frames: u64
+    pub done: u64
+    body: Body
+}
+
+priv enum Body {
+    // Start of the samples, bytes in a frame
+    Wav(u64, u64, SampleEncoding)
+    Aiff(u64, AiffCoding)
+    // Start of the next frame
+    Flac(FlacStreamInfo, u64)
+}
+
+/// Read the description of a file. An error for a format it does not know, and for a FLAC stream that does not say
+/// how long it is.
+pub fn SoundReader.open(data: [u8]) -> Result<SoundReader, AudioIoError> {
+    if match_tag4(data, 0u64, 102u8, 76u8, 97u8, 67u8) {
+        let (info, pos) = flac_head(data)?
+        if info.total_samples == 0u64 { return .Err(.UnsupportedFormat) }
+        return .Ok(SoundReader { sample_rate: info.sample_rate, channels: info.channels, frames: info.total_samples, done: 0u64, body: .Flac(info, pos) })
+    }
+    if match_tag4(data, 0u64, 70u8, 79u8, 82u8, 77u8) {
+        let h = aiff_head(data)?
+        if h.sample_rate == 0u32 { return .Err(.InvalidSampleRate) }
+        return .Ok(SoundReader { sample_rate: h.sample_rate, channels: h.channels, frames: h.frames, done: 0u64, body: .Aiff(h.offset, h.coding) })
+    }
+    let h = wav_head(data)?
+    .Ok(SoundReader { sample_rate: h.fmt.sample_rate, channels: h.fmt.channels, frames: h.frames, done: 0u64, body: .Wav(h.offset, h.fmt.block_align.to_u64(), h.fmt.encoding) })
+}
+
+/// Add about `most` further frames to `left` and `right`: the first two channels, or a single one twice. A FLAC
+/// frame is always read whole. Returns the frames added, 0 at the end; after an error the frames before it stay.
+pub fn SoundReader.read(mut r: SoundReader, data: [u8], most: u64, mut left: Vec<f32>, mut right: Vec<f32>) -> Result<u64, AudioIoError> {
+    let end = r.done + std.num.min(most, r.frames - r.done)
+    let from = r.done
+    let ch = r.channels.to_u64()
+    match r.body {
+        .Wav(offset, align, encoding) => {
+            let step = if ch > 1u64 { encoding_bytes(encoding).to_u64() } else { 0u64 }
+            while r.done < end {
+                let at = offset + r.done * align
+                let l = wav_sample(data, at, encoding)?
+                let q = if step > 0u64 { wav_sample(data, at + step, encoding)? } else { l }
+                left.push(l)
+                right.push(q)
+                r.done += 1u64
+            }
+        }
+        .Aiff(offset, coding) => {
+            while r.done < end {
+                let at = offset + r.done * ch * coding.bytes
+                let l = aiff_sample(data, at, coding)?
+                let q = if ch > 1u64 { aiff_sample(data, at + coding.bytes, coding)? } else { l }
+                left.push(l)
+                right.push(q)
+                r.done += 1u64
+            }
+        }
+        .Flac(info, start) => {
+            let pos = start
+            while r.done < end {
+                let f = flac_frame(data, pos, info)?
+                if f.sample_rate != r.sample_rate || f.channels.len() != ch { return .Err(.CorruptFrame) }
+                let other = if ch > 1u64 { 1u64 } else { 0u64 }
+                let n = std.num.min(f.frames, r.frames - r.done)
+                for i in 0u64..n {
+                    left.push((f.channels[0u64][i].to_f64() / f.full).to_f32())
+                    right.push((f.channels[other][i].to_f64() / f.full).to_f32())
+                }
+                r.done += n
+                pos = f.next
+                r.body = .Flac(info, pos)
+            }
+        }
+    }
+    .Ok(r.done - from)
+}
+
+/// One channel on its way through a `SincResampler`, in pieces of any size.
+pub struct SincStream {
+    // Rates without their common factor
+    src: u64
+    dst: u64
+    taps: u64
+    phases: u64
+    coeffs: Vec<f32>
+    /// Weights of every phase, unless there are too many to keep.
+    rows: Vec<f32>
+    kept: bool
+    /// Input that is still needed, with silence before the sound, and the place of its first sample.
+    held: Vec<f32>
+    base: u64
+    got: u64
+    made: u64
+}
+
+priv fn common(a: u64, b: u64) -> u64 { if b == 0u64 { a } else { common(b, a % b) } }
+
+pub fn SincResampler.stream(rs: SincResampler) -> SincStream {
+    let f = common(rs.src_rate.to_u64(), rs.dst_rate.to_u64())
+    let s = SincStream { src: rs.src_rate.to_u64() / f, dst: rs.dst_rate.to_u64() / f, taps: rs.taps, phases: rs.num_phases, coeffs: rs.coeffs.clone()
+        rows: [], kept: false, held: Vec.filled((rs.taps - 1u64) / 2u64, 0.0f32), base: 0u64, got: 0u64, made: 0u64 }
+    s.kept = s.dst <= MAX_ROWS
+    let rows: Vec<f32> = Vec.filled(s.taps * (if s.kept { s.dst } else { 1u64 }), 0.0f32)
+    if s.kept { for i in 0u64..s.dst { s.weigh(i, mut rows[i * s.taps..(i + 1u64) * s.taps]) } }
+    s.rows = move rows
+    move s
+}
+
+/// The weights at `rest` parts in `dst` of the way from one input sample to the next.
+priv fn SincStream.weigh(s: SincStream, rest: u64, mut out: [f32]) {
+    let place = rest * s.phases
+    let p = place / s.dst
+    let t = ((place % s.dst).to_f64() / s.dst.to_f64()).to_f32()
+    for k in 0u64..s.taps {
+        let a = s.coeffs[p * s.taps + k]
+        // After the last phase comes the first, one sample on
+        let b = if p + 1u64 < s.phases { s.coeffs[(p + 1u64) * s.taps + k] } else if k > 0u64 { s.coeffs[k - 1u64] } else { 0.0f32 }
+        out[k] = a + (b - a) * t
+    }
+}
+
+/// Take the next input and add to `out` all that follows from it.
+pub fn SincStream.push(mut s: SincStream, input: [f32], mut out: Vec<f32>) {
+    s.got += input.len
+    for v in input { s.held.push(v) }
+    s.run(mut out)
+}
+
+/// The sound has ended: add the rest of it to `out`.
+pub fn SincStream.finish(mut s: SincStream, mut out: Vec<f32>) {
+    for _ in 0u64..s.taps { s.held.push(0.0f32) }
+    s.run(mut out)
+}
+
+priv fn SincStream.run(mut s: SincStream, mut out: Vec<f32>) {
+    let taps = s.taps
+    let have = s.base + s.held.len()
+    let one: Vec<f32> = if s.kept { [] } else { Vec.filled(taps, 0.0f32) }
+    while (s.made + 1u64) * s.src <= s.got * s.dst {
+        let at = s.made * s.src / s.dst
+        if at + taps > have { break }
+        let rest = s.made * s.src % s.dst
+        let input = s.held[at - s.base..at - s.base + taps]
+        if s.kept { out.push(dot(input, s.rows[rest * taps..(rest + 1u64) * taps])) } else { s.weigh(rest, mut one); out.push(dot(input, one)) }
+        s.made += 1u64
+    }
+    // Keep what the next output starts from
+    let past = std.num.min(s.made * s.src / s.dst - s.base, s.held.len())
+    if past > 0u64 { s.held = s.held[past..].to_vec(); s.base += past }
+}
+
+priv fn dot(a: [f32], b: [f32]) -> f32 {
+    let n = a.len / 4u64
+    let sum = std.simd.f32x4.splat(0.0f32)
+    for i in 0u64..n { sum = std.simd.f32x4.add(sum, std.simd.f32x4.mul(std.simd.f32x4.load_slice(a, 4u64 * i), std.simd.f32x4.load_slice(b, 4u64 * i))) }
+    let out = std.simd.f32x4.reduce_add(sum)
+    for i in 4u64 * n..a.len { out += a[i] * b[i] }
+    out
+}

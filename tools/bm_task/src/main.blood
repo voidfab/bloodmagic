@@ -1,0 +1,170 @@
+namespace bm_task
+
+const USAGE: str = "Usage: blood run bm_task.main -- NAME [ARGS...] [--since REF] [--dry-run]\n       blood run bm_task.main -- costs   what the runs on this computer cost\n  Run at the BloodMagic root. The tasks are in catalog/tasks.txt."
+
+struct Stopped { code: u8 }
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+fn list(tasks: [Task]) needs { std.sys.Stdio } {
+    say("${USAGE}\n")
+    for task in tasks {
+        say("${task.name}\n    ${task.about}.\n    ${task.when}.")
+        for step in task.steps { say("      ${step}") }
+    }
+}
+
+/// The packages `bm_catalog` picks. A failure stops the task, so that no change is missed.
+fn packages(option: str, value: str) -> Vec<str> needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Stopped } {
+    let cmd = child(["blood", "--frozen", "run", "bm_catalog.main", "--", option.clone(), value.clone()])
+    cmd.stderr = std.sys.Stream.Inherit
+    let done = std.sys.Process.run_status(cmd)?
+    if !(done.status is .Code(0)) {
+        say("Cannot pick packages for ${option} ${value}")
+        fail Stopped { code: 2 }
+    }
+    let out: Vec<str> = []
+    for name in done.stdout.trim().split(" ") { if !name.is_empty() { out.push(name.clone()) } }
+    out
+}
+
+/// Start a command. `blood` marks its children as already on the right version, and a machine's
+/// older default would then answer to the name, so without that mark each command picks the
+/// version `workspace.blood` asks for.
+fn child(words: [str]) -> std.sys.Command {
+    let cmd = std.sys.command("env")
+    for arg in ["-u", "BLOOD_TOOLCHAIN_ACTIVE"] { std.sys.arg(mut cmd, arg) }
+    for word in words { std.sys.arg(mut cmd, word) }
+    cmd
+}
+
+fn run_step(task: str, words: [str]) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, Stopped } {
+    let began = std.sys.Clock.wall()
+    let timer = std.time.Timer.start()
+    let started = std.sys.spawn_io(child(words), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    })?
+    let pid = match std.sys.IoChild.detach(move started) {
+        .Ok(pid) => pid,
+        .Err(std.sys.IoDetachError { child, .. }) => {
+            std.sys.IoChild.abort(move child)
+            say("Lost track of the command")
+            fail Stopped { code: 2 }
+        },
+    }
+    let (exit, used) = try { std.perf.wait4_rusage(pid.to_i32())? } catch {
+        _ => {
+            say("Lost track of the command")
+            fail Stopped { code: 2 }
+        },
+    }
+    let code = match exit { .Code { code } => code, _ => 1u8 }
+    let run = Run {
+        began: std.time.format_rfc3339(began),
+        folder: base_name(std.os.env("PWD") ?? ""),
+        task: task.clone(),
+        exit: code.to_u64(),
+        ms: timer.elapsed_ns() / 1_000_000,
+        cpu_ms: (used.user_ns + used.sys_ns) / 1_000_000,
+        peak_mb: (used.peak_rss_bytes ?? 0) / 1048576,
+        command: shown(words),
+    }
+    say("  ${cost(run)}")
+    record(run)
+    if exit is .Signal { .. } { say("Stopped: the command was ended by a signal") }
+    else if code != 0 { say("Stopped: exit ${code}") }
+    if code != 0 { fail Stopped { code } }
+}
+
+/// The log of every command, shared by all worktrees of this machine and never in Git.
+fn log_folder() -> str needs { std.sys.Env } { "${std.os.env("HOME") ?? std.sys.temp_dir()}/.cache/bloodmagic" }
+
+/// A command that ran still counts when its cost cannot be written down.
+fn record(run: Run) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.make_dir_all(log_folder())?
+        let log = std.sys.Fs.open("${log_folder()}/runs.tsv", .Append)?
+        defer std.sys.Fs.close_quiet(move log)
+        std.sys.Fs.write_all(log, std.bytes.of_str("${row(run)}\n"))?
+    } catch { _ => say("  Could not write to ${log_folder()}/runs.tsv") }
+}
+
+fn run() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Stopped } {
+    let errors: Vec<str> = []
+    let tasks = parse(std.sys.Fs.read_text("catalog/tasks.txt")?, mut errors)
+    for error in errors { say("catalog/tasks.txt: ${error}") }
+    if !errors.is_empty() { return 2 }
+    let given = std.os.args()
+    if given.is_empty() || given[0] == "list" || given[0] == "--help" {
+        list(tasks)
+        return 0
+    }
+    if given[0] == "costs" {
+        let path = "${log_folder()}/runs.tsv"
+        if !std.sys.Fs.exists(path)? {
+            say("No runs yet in ${path}")
+            return 0
+        }
+        say("${path}\n")
+        for line in totals(std.sys.Fs.read_text(path)?) { say(line) }
+        return 0
+    }
+    let since = "origin/main"
+    let dry = false
+    let args: Vec<str> = []
+    let i = 1u64
+    while i < given.len() {
+        if given[i] == "--dry-run" { dry = true }
+        else if given[i] == "--since" && i + 1 < given.len() {
+            i += 1
+            since = given[i].clone()
+        } else { args.push(given[i].clone()) }
+        i += 1
+    }
+    if !(find(tasks, given[0]) is .Some(_)) {
+        say("No task ${given[0]}. Run it without a name to list them.")
+        return 2
+    }
+    let steps = commands(tasks, given[0])
+    let sliced = uses(steps, "{slice}")
+    let named = uses(steps, "{names}")
+    if (named && args.is_empty()) || (sliced && args.len() != 1) {
+        say(if sliced { "Name one part of the workspace, such as 3/12" } else { "${given[0]} needs at least one name" })
+        return 2
+    }
+    if !args.is_empty() && !sliced && !named && !uses(steps, "{args}") {
+        say("${given[0]} takes no arguments")
+        return 2
+    }
+    let words = Words {
+        edited: if uses(steps, "{edited}") { packages("--edited", since)? } else { [] },
+        changed: if uses(steps, "{changed}") { packages("--changed", since)? } else { [] },
+        slice: if sliced { packages("--shard", args[0])? } else { [] },
+        args,
+    }
+    for text in steps {
+        let step = fill(text, words)
+        if step.skip {
+            say("Skipped, no package differs from ${since}: ${text}")
+            continue
+        }
+        say("$ ${shown(step.words)}")
+        if !dry { run_step(given[0], step.words)? }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try { run()? } catch {
+        Stopped { code } => code,
+        std.Malformed { .. } => {
+            say("catalog/tasks.txt and workspace.blood must be UTF-8.")
+            2
+        },
+        std.sys.IoError { .. } => {
+            say("Cannot read catalog/tasks.txt or start a command. Run at the BloodMagic root, with blood and git on the PATH.")
+            2
+        },
+    }
+}
