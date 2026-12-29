@@ -37,6 +37,15 @@ For metal that bends, give `bowed` a `grit`: real steel sticks and slips, and wi
 
 Build once. After that a round is a change to the text file and one run.
 
+## Voices to use in code
+
+For a sound made in Blood, `bm_synth_dsp` has these. Each adds to a left and a right buffer.
+
+- Water: `Water.drop` and `Water.lap`, and `Bubble` and `Tap` for the parts.
+- Wind and far rain: `Weather`, with `WeatherNow.wind()` and `WeatherNow.rain()` to begin from. It is noise between two pitches in slow gusts. Rain nearby also needs drops that can be told apart.
+- Metal and drums: `Struck` and `Drum`.
+- To build another: `Noise`, the same each time for a seed, and `Cut`, which parts it at a pitch.
+
 ## Each round
 
 1. Run `round FOLDER 'what changed, and what in the picture led to it'`. It makes the sound into a folder of its own, draws it with the target on top, and compares it with the round before and with the best one.
