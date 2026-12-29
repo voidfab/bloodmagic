@@ -1,6 +1,6 @@
 # Package catalog
 
-476 libraries and 19 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+477 libraries and 19 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -415,7 +415,7 @@
 
 ## Graphics
 
-83 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+84 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -434,6 +434,7 @@
 | [`bm_corridor`](libs/gpu/bm_corridor/) | Experimental | A ribbed corridor that bends out of sight and tightens, for shaders |
 | [`bm_petal`](libs/gpu/bm_petal/) | Experimental | Petals, leaves, light through them, and flower heads that do not cross, for shaders |
 | [`bm_burn`](libs/gpu/bm_burn/) | Experimental | A fire front through any solid, and the heat, char, cracks and ash it leaves, for shaders |
+| [`bm_treeline`](libs/gpu/bm_treeline/) | Experimental | Pines on a far shore as stored silhouettes, for shaders |
 | [`bm_iris`](libs/gpu/bm_iris/) | Experimental | The fibres of an iris as a stored picture, for shaders |
 | [`bm_plumage`](libs/gpu/bm_plumage/) | Experimental | Feathered wings: where each feather sits for a pose, and what one looks like, for shaders |
 | [`bm_ferrofluid`](libs/gpu/bm_ferrofluid/) | Experimental | Magnetic liquid: a field of spikes that rise, bend and meet, for shaders |
@@ -538,7 +539,7 @@
 | [`bm_audio_input`](libs/audio/bm_audio_input/) | Experimental | Capture engine with ring buffer and drift correction |
 | [`bm_audio_graph`](libs/audio/bm_audio_graph/) | Experimental | Audio processing graph |
 | [`bm_audio_dsp_pro`](libs/audio/bm_audio_dsp_pro/) | Core | EQ, compression, limiting and onset detection |
-| [`bm_sound_look`](libs/audio/bm_sound_look/) | Core | Draws a whole sound, or what an ear would notice between two versions of it |
+| [`bm_sound_look`](libs/audio/bm_sound_look/) | Core | Draws a whole sound, what an ear would notice between two versions, and how one sits among others |
 | [`bm_audio_meter`](libs/audio/bm_audio_meter/) | Core | Loudness, true peak and stereo metering |
 | [`bm_audio_lufs`](libs/audio/bm_audio_lufs/) | Experimental | Loudness measurement and normalization |
 | [`bm_audio_denoise`](libs/audio/bm_audio_denoise/) | Experimental | Noise reduction, de-essing and click removal |
