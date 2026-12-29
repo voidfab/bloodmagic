@@ -40,8 +40,6 @@ test("Atlas location entry and Mercator addressing have explicit domains",()=>{
   }
 });
 
-import {terrainView} from "../docs/web_map_studio/terrain-mesh.js";
-
 // The viewer and section tests now live in bm_coast and bm_coast_view.
 // Keep the public low-level generator ABI independently usable.
 test("The legacy island module still exposes local elevation and band planes",()=>{
@@ -51,16 +49,4 @@ test("The legacy island module still exposes local elevation and band planes",()
   assert.equal(w.coast(10,1025,50,40),0);
   assert.equal(w.coast(1337,240,160,40),240*160);
   assert.ok(w.island_ptr()+240*160*12<=w.memory.buffer.byteLength);
-});
-
-test("Terrain picking projects a visible surface back into the same cell across camera angles",()=>{
-  const g={w:180,h:140,cell:40,min:-42,max:105,z:new Float32Array(180*140).fill(105)};
-  for(const tilted of [true,false])for(const yaw of [0,32,111,-130])for(const pitch of [15,57,90]){
-    const v=terrainView(g,940,620,{tilted,yaw,pitch,gain:2,pan:[-19,87],scale:1.7,water:null});
-    for(const [x,y] of [[72.5,14.5],[88.5,79.5],[111.5,87.5]]){
-      const p=v.hit(...v.screen(x,y,105));
-      close(x,p[0]);close(y,p[1]);
-    }
-    assert.equal(v.hit(9000,10000),null);
-  }
 });

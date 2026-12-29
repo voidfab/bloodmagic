@@ -5,7 +5,7 @@
 **Build interfaces, instruments and worlds in [Blood](https://github.com/anomalyco/blood).**
 
 <!-- count:begin (generated from catalog/ by bm_catalog) -->
-471 libraries for UI, graphics, audio, maps and science.
+480 libraries for UI, graphics, audio, maps and science.
 <!-- count:end -->
 Native on macOS with Metal. Small WebAssembly modules in the browser.
 
@@ -112,7 +112,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 <!-- packages:begin (generated from catalog/ by bm_catalog) -->
 ### Core
 
-39 packages to build on. A core package depends only on other core packages.
+41 packages to build on. A core package depends only on other core packages.
 
 | Package | What it does |
 | --- | --- |
@@ -144,11 +144,13 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_scene3d`](libs/gpu/bm_scene3d/) | 3D math, cameras and flight instruments |
 | [`bm_audio_io`](libs/audio/bm_audio_io/) | WAV, AIFF, FLAC and compressed-audio probing |
 | [`bm_audio_dsp_pro`](libs/audio/bm_audio_dsp_pro/) | EQ, compression, limiting and onset detection |
+| [`bm_sound_look`](libs/audio/bm_sound_look/) | Draws a whole sound, what an ear would notice between two versions, and how one sits among others |
 | [`bm_audio_meter`](libs/audio/bm_audio_meter/) | Loudness, true peak and stereo metering |
 | [`bm_geo`](libs/maps/bm_geo/) | Datums, projections, geoid heights and LAS records |
 | [`bm_geotiff`](libs/maps/bm_geotiff/) | GeoTIFF windows for heights, imagery and change bands |
 | [`bm_map_plans`](libs/maps/bm_map_plans/) | Calibrated plans, fixtures and sections |
 | [`bm_blueprint`](libs/maps/bm_blueprint/) | Registered drawings, storeys and equipment |
+| [`bm_plan_editor`](libs/maps/bm_plan_editor/) | Trace and calibrate floor plans, place devices and undo edits |
 | [`bm_map_signals`](libs/maps/bm_map_signals/) | Station series, LiDAR and radar geometry |
 | [`bm_laz`](libs/maps/bm_laz/) | Stream LASzip records and decode COPC nodes |
 | [`bm_point_cloud`](libs/maps/bm_point_cloud/) | LAS and LAZ sampling, selection and export |
@@ -157,7 +159,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_gpui_bridge`](libs/ffi/bm_gpui_bridge/) | GPUI protocol v6: swapchain, panel table and event rings |
 
 <details>
-<summary>43 app packages that power the core studios</summary>
+<summary>44 app packages that power the core studios</summary>
 
 | Package | What it does |
 | --- | --- |
@@ -178,6 +180,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_iso_blueprint`](libs/ui/bm_iso_blueprint/) | Isometric technical drawings and exploded views |
 | [`bm_blueprint_view`](libs/ui/bm_blueprint_view/) | Place devices in an exploded building |
 | [`bm_schematic`](libs/ui/bm_schematic/) | Sections, leaders and motion for engineering drawings |
+| [`bm_schematic_view`](libs/ui/bm_schematic_view/) | Interactive assembly drawings, motion studies and orbit paths |
 | [`bm_strata`](libs/ui/bm_strata/) | Geometry for interactive terrain plates |
 | [`bm_relief`](libs/ui/bm_relief/) | Rasterize terrain, cut faces and marks with a shared camera and depth buffer |
 | [`bm_strata_view`](libs/ui/bm_strata_view/) | Orbit a survey, follow equipment and print spatial sections |
@@ -207,7 +210,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 389 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 471 libraries and 19 tools.
+The other 395 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 480 libraries and 20 tools.
 <!-- packages:end -->
 
 ## Native examples
@@ -222,7 +225,7 @@ The other 389 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 471
 | --- | --- |
 | **Start here** | [`form_studio`](examples/form_studio/) · [`chart_studio`](examples/chart_studio/) · [`nodegraph_studio`](examples/nodegraph_studio/) · [`blood_workbench`](examples/blood_workbench/) · [`prism_canvas`](examples/prism_canvas/) · [`field_studies`](examples/field_studies/) |
 | **Interface** | [`chrome_workbench`](examples/chrome_workbench/) · [`code_canvas`](examples/code_canvas/) · [`datagrid_studio`](examples/datagrid_studio/) · [`dock_studio`](examples/dock_studio/) · [`overlay_studio`](examples/overlay_studio/) · [`timeline_studio`](examples/timeline_studio/) · [`devtools_studio`](examples/devtools_studio/) · [`effects_studio`](examples/effects_studio/) · [`signature_showcase`](examples/signature_showcase/) · [`vector_studio`](examples/vector_studio/) · [`portable_type_demo`](examples/portable_type_demo/) · [`text_specimen`](examples/text_specimen/) · [`gpui_agent_studio`](examples/gpui_agent_studio/) |
-| **Field and engineering** | [`field_survey`](examples/field_survey/) · [`field_recorder`](examples/field_recorder/) · [`field_signals`](examples/field_signals/) · [`project_workspace`](examples/project_workspace/) · [`interchange_studio`](examples/interchange_studio/) · [`instruments`](examples/instruments/) · [`map_atlas_studio`](examples/map_atlas_studio/) · [`strata_print`](examples/strata_print/) · [`spatial_plates`](examples/spatial_plates/) · [`umbra`](examples/umbra/) · [`umbra_desktop`](examples/umbra_desktop/) |
+| **Field and engineering** | [`field_survey`](examples/field_survey/) · [`field_recorder`](examples/field_recorder/) · [`field_signals`](examples/field_signals/) · [`project_workspace`](examples/project_workspace/) · [`interchange_studio`](examples/interchange_studio/) · [`instruments`](examples/instruments/) · [`map_atlas_studio`](examples/map_atlas_studio/) · [`schematic_desk`](examples/schematic_desk/) · [`strata_print`](examples/strata_print/) · [`spatial_plates`](examples/spatial_plates/) · [`umbra`](examples/umbra/) · [`umbra_desktop`](examples/umbra_desktop/) |
 | **Graphics and film** | [`prism_studio`](examples/prism_studio/) · [`avatar_studio`](examples/avatar_studio/) · [`hyperfluid_console`](examples/hyperfluid_console/) · [`aetherium_os`](examples/aetherium_os/) · [`photonic_fluid_os`](examples/photonic_fluid_os/) · [`nexus_desktop`](examples/nexus_desktop/) · [`magic_page`](examples/magic_page/) · [`cinema_reel`](examples/cinema_reel/) · [`type_foundry`](examples/type_foundry/) · [`tactile_deck`](examples/tactile_deck/) · [`vfx_stage`](examples/vfx_stage/) · [`shadow_lab`](examples/shadow_lab/) · [`lidar_scan`](examples/lidar_scan/) · [`night_receiver`](examples/night_receiver/) · [`patch_bay`](examples/patch_bay/) · [`kinetic_board`](examples/kinetic_board/) |
 | **Meridian Archive episodes** | [`signal09`](examples/signal09/) · [`orbital12`](examples/orbital12/) · [`frequency04`](examples/frequency04/) · [`stairwell087`](examples/stairwell087/) · [`mainframe079`](examples/mainframe079/) · [`siteecho`](examples/siteecho/) · [`meridian_vault`](examples/meridian_vault/) · [`blindspot`](examples/blindspot/) · [`microfiche1974`](examples/microfiche1974/) · [`specimen119`](examples/specimen119/) · [`glass_garden`](examples/glass_garden/) · [`invisible_wing`](examples/invisible_wing/) · [`exchange093`](examples/exchange093/) · [`platform04b`](examples/platform04b/) |
 | **Terminal** | [`term_gfx_bench`](examples/term_gfx_bench/) · [`glyphfit_bench`](examples/glyphfit_bench/) · [`glyphfit_studio`](examples/glyphfit_studio/) |
@@ -241,6 +244,7 @@ There's also a [Rust and GPUI host](examples/gpui_host_demo/README.md) that show
 | **Platforms** | [GPUI embedding](docs/guides/gpui-embedding.md) · [WebAssembly](docs/guides/zero-import-wasm.md) · [Shaders](docs/guides/single-source-wgsl-bnaga.md) · [HDR rendering](docs/guides/visual-craft-hdr-pipeline.md) |
 | **Maps and surveys** | [Cartography](docs/guides/cartography.md) · [Project Workspace](docs/guides/workspace.md) · [Field surveys](docs/guides/field-survey.md) · [Survey control](docs/guides/survey-control.md) · [Survey history](docs/guides/history.md) · [Field Signals](docs/guides/signals.md) |
 | **Drawings** | [Blueprints](docs/guides/blueprints.md) · [Schematics](docs/guides/schematic.md) · [Strata](docs/guides/strata.md) · [Field Studies](docs/guides/field-studies.md) · [Interchange](docs/guides/interchange.md) |
+| **Sound** | [Make a sound without hearing it](docs/guides/sound.md) |
 
 ## How the repo fits together
 

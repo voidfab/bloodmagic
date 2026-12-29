@@ -37,7 +37,7 @@ Look in `std` first with `blood map --sig`. Blood 0.0.26 already has:
 - Behaviour and drawing belong in Blood. A page loads the module through `docs/shared/blood_surface.js`. `bm_browser_check` rejects new application scripts.
 - Give the subject the whole page. Few controls, real numbers, its own look. No JSON consoles, wave numbers or feature badges.
 - Check 1440 px and 390 px widths, the keyboard, and reduced motion.
-- A new studio starts as `lab` in `catalog/studios.txt`. It moves to `core` with a cover in `docs/covers`.
+- A new studio starts as `lab` in `catalog/studios.txt`. The Playground uses a 1200 × 750 WebP capture of the studio at `docs/covers/<slug>.webp`. The gallery reuses it when the studio moves to `core`.
 
 ## Commands
 Use the saved commands, so that people, agents and GitHub all run the same ones. `blood run bm_task.main` lists them. They are in [`catalog/tasks.txt`](catalog/tasks.txt), and each prints the Blood command it runs.
