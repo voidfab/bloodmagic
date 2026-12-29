@@ -39,28 +39,24 @@ Look in `std` first with `blood map --sig`. Blood 0.0.26 already has:
 - Check 1440 px and 390 px widths, the keyboard, and reduced motion.
 - A new studio starts as `lab` in `catalog/studios.txt`. The Playground uses a 1200 × 750 WebP capture of the studio at `docs/covers/<slug>.webp`. The gallery reuses it when the studio moves to `core`.
 
-## Test
+## Commands
+Use the saved commands, so that people, agents and GitHub all run the same ones. `blood run bm_task.main` lists them. They are in [`catalog/tasks.txt`](catalog/tasks.txt), and each prints the Blood command it runs.
+
 ```sh
-blood check
-blood test bm_forms form_studio              # what you changed
-blood run bm_catalog.main -- --check         # lists, tables and gallery
-blood run bm_pages_check.main -- --docs
-blood run bm_wasm_build.main -- web_marbling  # rebuild a page's module, listed in catalog/wasm.txt
+blood run bm_task.main -- check
+blood run bm_task.main -- test bm_forms form_studio  # what you are working on
+blood run bm_task.main -- test-failed                # only what failed last time
+blood run bm_task.main -- wasm web_marbling          # rebuild a page's module
+blood run bm_task.main -- generate                   # after a new package or studio
+blood run bm_task.main -- ready                      # once, before main: what GitHub checks
 ```
 
 After GitHub Pages publishes a commit, run `blood run bm_pages_check.main` from that checkout to [verify the hosted studios](tools/bm_pages_check/). Add `-- --local` for an offline check before pushing.
 
-To work out the packages from a diff, or run one slice of the full suite:
-
-```sh
-blood test $(git diff --name-only origin/main...HEAD | blood run bm_catalog.main -- --changed)
-blood run bm_wgsl_codegen.main -- --metal    # once, before the full suite
-blood test $(blood run bm_catalog.main -- --shard 1/12) --all-reaching --timeout 180
-```
-
-The full suite takes about half an hour.
-
-Before a release, commit and run `blood run bm_catalog.main -- --installs`. It checks a new project that uses every library, and takes about nine minutes.
+Blood remembers compiled code and passed tests, so a repeat costs little. To keep that:
+- Stay in one worktree for a branch. Blood keeps its records per folder, and a new worktree starts from nothing.
+- Set `BLOOD_CACHE_MAX_GB=40` if several worktrees share the machine. Otherwise Blood trims their shared cache to about 8 GB.
+- Use the same options each time. A different `--timeout` runs the tests again, and `--release` tests always run again.
 
 - Never loosen a tolerance or golden value to make a test pass. Find out why it moved.
 - `docs/api` and `docs/storybook/catalog.js` are generated. Do not edit them by hand.
