@@ -826,7 +826,7 @@ let print = stage.svg(true)`
     cmdId: 75,
     name: "Vision, CV & Document Studio",
     tag: "CANNY-HARRIS / MORPH-EDT / RANSAC-WARP / HDR-QR-PDF",
-    primitive: "bm_cv_edges + bm_cv_morph + bm_cv_homography + bm_cv_color_hdr + bm_image_cv + bm_qr_barcode + bm_pdf_mini + bm_color_profile",
+    primitive: "bm_cv_edges + bm_cv_morph + bm_cv_homography + bm_cv_color_hdr + bm_qr_barcode + bm_pdf_mini + bm_color_profile",
     wasmSize: "31.7 KB",
     wasmBytes: "32,502 B",
     gpuMs: "1.74 ms",
