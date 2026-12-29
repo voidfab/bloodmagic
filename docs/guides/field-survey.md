@@ -14,12 +14,28 @@ Open [Mount St. Helens](../web_map_studio/survey.html?mode=0). Choose **Measure*
 
 **Play tour** uses the current survey. Press Space to pause, the arrow keys to change stops, Enter to keep exploring the displayed view or Escape to restore the starting view. Use **Open data** for your own raster, point cloud, imagery or observations. Files opened from disk stay on your device. A remote PMTiles source requires a network connection.
 
+## Inspect a cut through the mountain
+
+[Play the terrain flight](../web_map_studio/survey.html?mode=0&view=3d&tour=1) · [Aerial cut at the crater](../web_map_studio/survey.html?mode=2&view=cut&scene=rim) · [Vegetation on relief](../web_map_studio/survey.html?mode=2&view=3d&layer=ndvi&profile=image)
+
+1. Choose **3D view** or press **V** on an elevation survey. Drag to orbit, Shift-drag to move and scroll or pinch to zoom. **H** looks straight down with north at the top. **G** toggles the wire grid. The bracket keys adjust vertical exaggeration. The elevations stay in metres.
+2. Set A and B on the map or on the terrain. **Cut A–B** or **Q** removes the near side and places a distance ruler under the measured section. Move over the plot to follow a station on the cut. **A–B** or **Z** alternates between the section and the wider landscape. Narrow screens start close to the section.
+3. Press **Q** to restore the previous camera. **V** returns to the same map. To model a smaller area, zoom and pan the map first, return to 3D and choose **Map crop** or press **X**. **Home** fits the full model.
+
+The model samples a 513 × 513 square grid over the selected area and draws a lighter mesh during motion. The spacing reads out in the corner. A denser display cannot add detail to a coarser source. The coloured face extends down to a drawing plane and conveys no information about underground material. Missing elevations break the surface. Gaps in a registered photograph reveal the terrain beneath it. An image by itself needs an elevation survey before you can view it in 3D.
+
+Use the model PNG for the current camera. A GeoTIFF needs a map projection, so it uses the retained north-up map. The height file and section CSV read the underlying observations. In Blood, use [MapFrame.sample_sheet](../api/bm_survey_map.html) for a north-up square grid. The default applies the projection at every vertex. The interactive model passes `preview=true` to approximate smooth parts of the transform after checking intermediate positions. [Depth.drape and SectionPlane](../api/bm_relief.html) support registered colour and vertical cuts on other elevation sheets.
+
+The browser starts with the current mode’s data. During a tour Blood requests up to three stops ahead, one extra file at a time. It keeps at most 12 MiB of encoded data for later stops. Skipping to an unloaded stop waits for its data. Exit releases this buffer. Hosts that read synchronously can continue using `want_files`. Asynchronous hosts can call `request_files` and return each requested slot via `supply`.
+
 ## Run Field Survey in Blood
 
 The desktop viewer and the browser share [survey control](../api/bm_survey_control.html), [spatial sampling](../api/bm_survey_map.html) and [studio controls](../api/bm_survey_view.html). Run from the repository root. The native viewer reads the example data and fonts from `docs` by default.
 
 ```sh
 blood run survey_studio.main -- --query '?mode=0' --tour
+blood run survey_studio.main -- --query '?mode=0&view=3d' --tour
+blood run survey_studio.main -- --query '?mode=2&scene=rim&view=cut' --map section.png
 blood run survey_studio.main -- --query '?mode=2&layer=ndvi&profile=image' --section bands.csv
 blood run survey_studio.main -- --query '?mode=5' --section returns.csv
 blood run survey_studio.main -- --survey docs/web_map_studio/data/rim-aerial.jpg --world-file docs/web_map_studio/data/rim-aerial.jgw --epsg 32610 --section colour.csv
@@ -28,7 +44,7 @@ blood run bm_wasm_build.main -- survey_surface
 blood test bm_survey_control bm_survey_map bm_survey_view survey_studio --timeout 240
 ```
 
-For repeatable timing, build a release binary and run it with `--profile terrain`. Other cases are `analysis`, `imagery`, `ndvi`, `crater`, `lidar`, `control`, `sun` and `orbit`. Each prints CSV for the first draw and three passes, then checks that 60 idle ticks produce no further draws. The elapsed time covers input and drawing to the pixel buffer. Disk reads, presentation and the pixel checksum fall outside the timer. Allocated bytes count requests during a step. Peak RSS covers the process up to that step.
+For repeatable timing, build a release binary and run it with `--profile terrain`. Other cases are `analysis`, `imagery`, `ndvi`, `crater`, `lidar`, `control`, `sun`, `orbit`, `relief`, `drape`, `cut` and `flight`. Each prints CSV for the first draw and three passes, then checks that 60 idle ticks produce no further draws. The elapsed time covers input and drawing to the pixel buffer. Disk reads, presentation and the pixel checksum fall outside the timer. Allocated bytes count requests during a step. Peak RSS covers the process up to that step.
 
 ## Map Atlas
 
