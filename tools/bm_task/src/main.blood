@@ -1,6 +1,6 @@
 namespace bm_task
 
-const USAGE: str = "Usage: blood run bm_task.main -- NAME [ARGS...] [--since REF] [--dry-run]\n  Run at the BloodMagic root. The tasks are in catalog/tasks.txt."
+const USAGE: str = "Usage: blood run bm_task.main -- NAME [ARGS...] [--since REF] [--dry-run]\n       blood run bm_task.main -- costs   what the runs on this computer cost\n  Run at the BloodMagic root. The tasks are in catalog/tasks.txt."
 
 struct Stopped { code: u8 }
 
@@ -16,8 +16,7 @@ fn list(tasks: [Task]) needs { std.sys.Stdio } {
 
 /// The packages `bm_catalog` picks. A failure stops the task, so that no change is missed.
 fn packages(option: str, value: str) -> Vec<str> needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Stopped } {
-    let cmd = std.sys.command("blood")
-    for arg in ["--frozen", "run", "bm_catalog.main", "--", option.clone(), value.clone()] { std.sys.arg(mut cmd, arg) }
+    let cmd = child(["blood", "--frozen", "run", "bm_catalog.main", "--", option.clone(), value.clone()])
     cmd.stderr = std.sys.Stream.Inherit
     let done = std.sys.Process.run_status(cmd)?
     if !(done.status is .Code(0)) {
@@ -29,26 +28,69 @@ fn packages(option: str, value: str) -> Vec<str> needs { std.sys.Process, std.sy
     out
 }
 
-fn run_step(words: [str]) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Stopped } {
-    let cmd = std.sys.command(words[0])
-    for i in 1u64..words.len() { std.sys.arg(mut cmd, words[i]) }
-    cmd.stdout = std.sys.Stream.Inherit
-    cmd.stderr = std.sys.Stream.Inherit
-    let done = std.sys.Process.run_status(cmd)?
-    match done.status {
-        .Code { code: 0 } => say("  ${done.elapsed_ms / 1000} s"),
-        .Code { code } => {
-            say("Stopped: exit ${code} after ${done.elapsed_ms / 1000} s")
-            fail Stopped { code }
-        },
-        _ => {
-            say("Stopped: the command was ended by a signal")
-            fail Stopped { code: 1 }
-        },
-    }
+/// Start a command. `blood` marks its children as already on the right version, and a machine's
+/// older default would then answer to the name, so without that mark each command picks the
+/// version `workspace.blood` asks for.
+fn child(words: [str]) -> std.sys.Command {
+    let cmd = std.sys.command("env")
+    for arg in ["-u", "BLOOD_TOOLCHAIN_ACTIVE"] { std.sys.arg(mut cmd, arg) }
+    for word in words { std.sys.arg(mut cmd, word) }
+    cmd
 }
 
-fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Stopped } {
+fn run_step(task: str, words: [str]) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, Stopped } {
+    let began = std.sys.Clock.wall()
+    let timer = std.time.Timer.start()
+    let started = std.sys.spawn_io(child(words), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    })?
+    let pid = match std.sys.IoChild.detach(move started) {
+        .Ok(pid) => pid,
+        .Err(std.sys.IoDetachError { child, .. }) => {
+            std.sys.IoChild.abort(move child)
+            say("Lost track of the command")
+            fail Stopped { code: 2 }
+        },
+    }
+    let (exit, used) = try { std.perf.wait4_rusage(pid.to_i32())? } catch {
+        _ => {
+            say("Lost track of the command")
+            fail Stopped { code: 2 }
+        },
+    }
+    let code = match exit { .Code { code } => code, _ => 1u8 }
+    let run = Run {
+        began: std.time.format_rfc3339(began),
+        folder: base_name(std.os.env("PWD") ?? ""),
+        task: task.clone(),
+        exit: code.to_u64(),
+        ms: timer.elapsed_ns() / 1_000_000,
+        cpu_ms: (used.user_ns + used.sys_ns) / 1_000_000,
+        peak_mb: (used.peak_rss_bytes ?? 0) / 1048576,
+        command: shown(words),
+    }
+    say("  ${cost(run)}")
+    record(run)
+    if exit is .Signal { .. } { say("Stopped: the command was ended by a signal") }
+    else if code != 0 { say("Stopped: exit ${code}") }
+    if code != 0 { fail Stopped { code } }
+}
+
+/// The log of every command, shared by all worktrees of this machine and never in Git.
+fn log_folder() -> str needs { std.sys.Env } { "${std.os.env("HOME") ?? std.sys.temp_dir()}/.cache/bloodmagic" }
+
+/// A command that ran still counts when its cost cannot be written down.
+fn record(run: Run) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.make_dir_all(log_folder())?
+        let log = std.sys.Fs.open("${log_folder()}/runs.tsv", .Append)?
+        defer std.sys.Fs.close_quiet(move log)
+        std.sys.Fs.write_all(log, std.bytes.of_str("${row(run)}\n"))?
+    } catch { _ => say("  Could not write to ${log_folder()}/runs.tsv") }
+}
+
+fn run() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Stopped } {
     let errors: Vec<str> = []
     let tasks = parse(std.sys.Fs.read_text("catalog/tasks.txt")?, mut errors)
     for error in errors { say("catalog/tasks.txt: ${error}") }
@@ -56,6 +98,16 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     let given = std.os.args()
     if given.is_empty() || given[0] == "list" || given[0] == "--help" {
         list(tasks)
+        return 0
+    }
+    if given[0] == "costs" {
+        let path = "${log_folder()}/runs.tsv"
+        if !std.sys.Fs.exists(path)? {
+            say("No runs yet in ${path}")
+            return 0
+        }
+        say("${path}\n")
+        for line in totals(std.sys.Fs.read_text(path)?) { say(line) }
         return 0
     }
     let since = "origin/main"
@@ -86,6 +138,7 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
         return 2
     }
     let words = Words {
+        edited: if uses(steps, "{edited}") { packages("--edited", since)? } else { [] },
         changed: if uses(steps, "{changed}") { packages("--changed", since)? } else { [] },
         slice: if sliced { packages("--shard", args[0])? } else { [] },
         args,
@@ -97,12 +150,12 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
             continue
         }
         say("$ ${shown(step.words)}")
-        if !dry { run_step(step.words)? }
+        if !dry { run_step(given[0], step.words)? }
     }
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     try { run()? } catch {
         Stopped { code } => code,
         std.Malformed { .. } => {

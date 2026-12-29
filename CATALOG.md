@@ -415,7 +415,7 @@
 
 ## Graphics
 
-87 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+86 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -586,7 +586,7 @@
 
 ## Maps
 
-34 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
+35 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -607,6 +607,7 @@
 | [`bm_map_plans`](libs/maps/bm_map_plans/) | Core | Calibrated plans, fixtures and sections |
 | [`bm_blueprint`](libs/maps/bm_blueprint/) | Core | Registered drawings, storeys and equipment |
 | [`bm_plan_editor`](libs/maps/bm_plan_editor/) | Core | Trace and calibrate floor plans, place devices and undo edits |
+| [`bm_plan_exchange`](libs/maps/bm_plan_exchange/) | Core | Read DXF and SVG plans and export drawings and 3D linework |
 | [`bm_map_time`](libs/maps/bm_map_time/) | Experimental | Survey history and terrain change |
 | [`bm_survey_pair`](libs/maps/bm_survey_pair/) | Experimental | Register and compare dated elevations and colour imagery |
 | [`bm_plan_history`](libs/maps/bm_plan_history/) | Experimental | Compare storeys, equipment and linework across dated drawings |

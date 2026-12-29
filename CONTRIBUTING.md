@@ -44,14 +44,17 @@ Use the saved commands, so that people, agents and GitHub all run the same ones.
 
 ```sh
 blood run bm_task.main -- check
-blood run bm_task.main -- test bm_forms form_studio  # what you are working on
+blood run bm_task.main -- test-edited                # while you work: only the packages you edited
 blood run bm_task.main -- test-failed                # only what failed last time
+blood run bm_task.main -- test-changed               # once, before you hand over: dependents too
 blood run bm_task.main -- wasm web_marbling          # rebuild a page's module
 blood run bm_task.main -- generate                   # after a new package or studio
 blood run bm_task.main -- ready                      # once, before main: what GitHub checks
 ```
 
 After GitHub Pages publishes a commit, run `blood run bm_pages_check.main` from that checkout to [verify the hosted studios](tools/bm_pages_check/). Add `-- --local` for an offline check before pushing.
+
+Each run adds its time, CPU and memory to `~/.cache/bloodmagic/runs.tsv`, outside Git. `blood run bm_task.main -- costs` adds them up.
 
 Blood remembers compiled code and passed tests, so a repeat costs little. To keep that:
 - Stay in one worktree for a branch. Blood keeps its records per folder, and a new worktree starts from nothing.

@@ -112,7 +112,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 <!-- packages:begin (generated from catalog/ by bm_catalog) -->
 ### Core
 
-41 packages to build on. A core package depends only on other core packages.
+42 packages to build on. A core package depends only on other core packages.
 
 | Package | What it does |
 | --- | --- |
@@ -151,6 +151,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_map_plans`](libs/maps/bm_map_plans/) | Calibrated plans, fixtures and sections |
 | [`bm_blueprint`](libs/maps/bm_blueprint/) | Registered drawings, storeys and equipment |
 | [`bm_plan_editor`](libs/maps/bm_plan_editor/) | Trace and calibrate floor plans, place devices and undo edits |
+| [`bm_plan_exchange`](libs/maps/bm_plan_exchange/) | Read DXF and SVG plans and export drawings and 3D linework |
 | [`bm_map_signals`](libs/maps/bm_map_signals/) | Station series, LiDAR and radar geometry |
 | [`bm_laz`](libs/maps/bm_laz/) | Stream LASzip records and decode COPC nodes |
 | [`bm_point_cloud`](libs/maps/bm_point_cloud/) | LAS and LAZ sampling, selection and export |
@@ -210,7 +211,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 396 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 481 libraries and 20 tools.
+The other 395 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 481 libraries and 20 tools.
 <!-- packages:end -->
 
 ## Native examples
@@ -244,6 +245,7 @@ There's also a [Rust and GPUI host](examples/gpui_host_demo/README.md) that show
 | **Platforms** | [GPUI embedding](docs/guides/gpui-embedding.md) · [WebAssembly](docs/guides/zero-import-wasm.md) · [Shaders](docs/guides/single-source-wgsl-bnaga.md) · [HDR rendering](docs/guides/visual-craft-hdr-pipeline.md) |
 | **Maps and surveys** | [Cartography](docs/guides/cartography.md) · [Project Workspace](docs/guides/workspace.md) · [Field surveys](docs/guides/field-survey.md) · [Survey control](docs/guides/survey-control.md) · [Survey history](docs/guides/history.md) · [Field Signals](docs/guides/signals.md) |
 | **Drawings** | [Blueprints](docs/guides/blueprints.md) · [Schematics](docs/guides/schematic.md) · [Strata](docs/guides/strata.md) · [Field Studies](docs/guides/field-studies.md) · [Interchange](docs/guides/interchange.md) |
+| **Sound** | [Make a sound without hearing it](docs/guides/sound.md) |
 
 ## How the repo fits together
 
