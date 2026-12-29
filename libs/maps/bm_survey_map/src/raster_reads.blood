@@ -1,0 +1,140 @@
+namespace bm_survey_map
+
+@derive(Copy,Eq)
+enum ReadStep { Root, Metadata, Leaf, Tiles, Image, Done }
+
+@derive(Copy)
+struct Strip {
+    coord:bm_map_tiles.TileCoord
+    span:bm_map_tiles.ByteRange
+}
+
+/// Pull-based PMTiles reader. The same state machine serves a browser
+/// File, a native descriptor, or a range server. Nothing enters the active
+/// survey until the final decoded grid passes validation.
+pub struct RasterReads {
+    pub origin:bm_tile_source.Origin
+    priv crop:Option<MapFrame>
+    priv kind:RasterKind
+    priv factor:f64
+    priv step:ReadStep=.Root
+    priv span:bm_map_tiles.ByteRange
+    priv directory:Option<bm_tile_source.Directory>=.None
+    priv source:Option<bm_tile_source.Source>=.None
+    priv area:Option<Block>=.None
+    priv encoding:Encoding=.Photo
+    priv vertical:u32=0
+    priv scan:u64=0
+    priv queue:Vec<Strip>=[]
+    priv index:u64=0
+    priv assembly:Option<Assembly>=.None
+    priv chunk:Vec<u8>=[]
+    priv image:Vec<u8>=[]
+    pub transferred:u64=0
+    pub requests:u64=0
+}
+
+pub fn RasterReads.begin(move origin:bm_tile_source.Origin,kind:RasterKind=.Auto,crop:Option<MapFrame>=.None,unit:u32=0)->RasterReads fails {ReadIssue} {
+    let n=if origin.size==0 {bm_tile_source.ROOT_BYTES} else {std.num.min(origin.size,bm_tile_source.ROOT_BYTES)}
+    if n<127 {fail .Archive}
+    let factor=MapInput {unit}.factor(0)?
+    RasterReads {origin:move origin,kind,crop,factor,span:bm_map_tiles.ByteRange {offset:0,length:n}}
+}
+
+pub fn RasterReads.next(r:RasterReads)->Option<bm_map_tiles.ByteRange> {
+    if r.step==.Done || r.step==.Image {.None} else {.Some(r.span)}
+}
+
+pub fn RasterReads.done(r:RasterReads)->bool {r.step==.Done}
+pub fn RasterReads.progress(r:RasterReads)->(u64,u64) {(r.index,r.queue.len())}
+pub fn RasterReads.current(r:RasterReads)->Option<Block> {r.area}
+pub fn RasterReads.image_size(r:RasterReads)->u64 {r.image.len()}
+pub fn RasterReads.take_image(mut r:RasterReads)->Vec<u8> {std.mem.replace(mut r.image,[])}
+
+fn RasterReads.open(mut r:RasterReads,move src:bm_tile_source.Source) fails {ReadIssue} {
+    let area=overview(src.directory.index.header,r.crop)?
+    let e=encoding(r.kind,src)?
+    if r.crop.is_some() && e.height() {fail .Overlay}
+    r.encoding=e
+    r.area=.Some(area)
+    if e.height() {r.vertical=vertical_code(src.metadata)}
+    r.source=.Some(move src)
+    r.resolve()?
+}
+
+fn RasterReads.prefix(mut r:RasterReads,data:[u8]) fails {ReadIssue} {
+    if data.len==r.origin.size {
+        let .Ok(src)=try bm_tile_source.Source.open(std.slice.to_vec(data)) else {fail .Archive}
+        r.open(move src)?
+        return
+    }
+    let .Ok(d)=try bm_tile_source.Directory.open(data,r.origin.size) else {fail .Archive}
+    let m=d.metadata()
+    if m.length>0 && !m.within(data.len) {
+        r.directory=.Some(move d)
+        r.span=m
+        r.step=.Metadata
+        return
+    }
+    let raw=if m.length==0 {data[0u64..0u64]} else {data[m.offset..m.offset+m.length]}
+    let .Ok(src)=try bm_tile_source.Source.join(move d,raw) else {fail .Archive}
+    r.open(move src)?
+}
+
+// Resolve addresses once. Sort by archive offset rather than geographic
+// order. Nearby payloads can then share a single bounded HTTP request.
+fn RasterReads.resolve(mut r:RasterReads) fails {ReadIssue} {
+    let .Some(area)=r.area else {fail .Archive}
+    let .Some(source)=r.source else {fail .Archive}
+    while area.coord(r.scan) is .Some(c) {
+        let .Ok(found)=try source.locate(c) else {fail .Archive}
+        match found {
+            .Leaf {span}=>{r.span=span;r.step=.Leaf;return},
+            .Data {span}=>{
+                if span.length==0 || !span.within(r.origin.size) {fail .Archive}
+                let i=r.queue.len()
+                r.queue.push(Strip {coord:c,span})
+                while i>0 && r.queue[i-1].span.offset>span.offset {r.queue.swap(i-1,i);i-=1}
+            },
+            .Missing=>{}
+        }
+        r.scan+=1
+    }
+    if r.queue.is_empty() {fail .Archive}
+    r.advance()?
+}
+
+fn RasterReads.group(r:RasterReads)->bm_map_tiles.ByteRange {
+    let first=r.queue[r.index].span
+    let end=first.offset+first.length
+    for i in r.index+1..r.queue.len() {
+        let next=r.queue[i].span
+        if next.offset>end+4096 || next.offset+next.length-first.offset>524288 {break}
+        end=std.num.max(end,next.offset+next.length)
+    }
+    bm_map_tiles.ByteRange {offset:first.offset,length:end-first.offset}
+}
+
+pub fn RasterReads.accept(mut r:RasterReads,data:[u8],headers:bm_tile_source.Headers=bm_tile_source.Headers {}) fails {ReadIssue} {
+    let .Some(span)=r.next() else {fail .Range}
+    if r.requests>350 || data.len>268435456-r.transferred {fail .Size}
+    if (try r.origin.check(span,data.len,headers)) is .Err(_) {fail .Range}
+    r.requests+=1
+    r.transferred+=data.len
+    match r.step {
+        .Root=>r.prefix(data)?,
+        .Metadata=>{
+            let .Some(d)=std.mem.replace(mut r.directory,.None) else {fail .Archive}
+            let .Ok(src)=try bm_tile_source.Source.join(move d,data) else {fail .Archive}
+            r.open(move src)?
+        },
+        .Leaf=>{
+            let .Some(src)=std.mem.replace(mut r.source,.None) else {fail .Archive}
+            if (try src.remember(span,data)) is .Err(_) {fail .Archive}
+            r.source=.Some(move src)
+            r.resolve()?
+        },
+        .Tiles=>{r.chunk=std.slice.to_vec(data);r.advance()?},
+        _=>{fail .Range}
+    }
+}

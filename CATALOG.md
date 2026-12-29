@@ -1,6 +1,6 @@
 # Package catalog
 
-465 libraries and 17 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+468 libraries and 17 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -291,7 +291,7 @@
 
 ## Interface
 
-93 packages in `libs/ui`: components, editors, charts and complete workspaces.
+94 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -388,6 +388,7 @@
 | [`bm_galaxy_view`](libs/ui/bm_galaxy_view/) | Experimental | Stellar maps, relay routes, exoplanet orbits and radius comparisons |
 | [`bm_coast_view`](libs/ui/bm_coast_view/) | Experimental | Coastal relief, linked profiles and satellite comparisons in plan and 3D |
 | [`bm_cartography_view`](libs/ui/bm_cartography_view/) | Experimental | Interactive streets, regional survey plans, tile inspection and guided tours |
+| [`bm_survey_view`](libs/ui/bm_survey_view/) | Experimental | Terrain, imagery, point cloud sections and survey control for native and browser hosts |
 | [`bm_globe_view`](libs/ui/bm_globe_view/) | Experimental | Interactive Earth, route profiles, tours and printable map plates |
 | [`bm_history_view`](libs/ui/bm_history_view/) | Experimental | Inspect equipment and play through registered plan revisions |
 | [`bm_schematic`](libs/ui/bm_schematic/) | App | Sections, leaders and motion for engineering drawings |
@@ -573,7 +574,7 @@
 
 ## Maps
 
-31 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
+33 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -583,6 +584,8 @@
 | [`bm_tile_source`](libs/maps/bm_tile_source/) | Experimental | Bounded PMTiles reads, tile addresses, metadata and exact byte exports |
 | [`bm_tile_host`](libs/maps/bm_tile_host/) | Experimental | Native byte ranges and optional AVIF decoding for PMTiles readers |
 | [`bm_cartography`](libs/maps/bm_cartography/) | Experimental | Vector and raster maps, walking routes, WGS 84 measurements and GeoJSON editing |
+| [`bm_survey_control`](libs/maps/bm_survey_control/) | Experimental | Observations, coordinate epochs, NOAA geoid models and elevation checks |
+| [`bm_survey_map`](libs/maps/bm_survey_map/) | Experimental | Georeferenced rasters, laser sections, field notes and imagery profiles |
 | [`bm_globe`](libs/maps/bm_globe/) | Experimental | Rolled orthographic cameras, gazetteers, ETOPO heights and great-circle sections |
 | [`bm_map_tiles`](libs/maps/bm_map_tiles/) | Experimental | PMTiles archives, tile math and caching |
 | [`bm_map_vector`](libs/maps/bm_map_vector/) | Experimental | Vector tiles and street routing |
