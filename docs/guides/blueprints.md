@@ -4,7 +4,7 @@
 
 ## Try Blueprint Desk
 
-[Open the Blood editor](../web_blueprint_studio/desk.html) · [PDF light table](../web_blueprint_studio/desk.html?view=sheets) · [Play the tour](../web_blueprint_studio/desk.html?tour=1) · [Start at the process hall](../web_blueprint_studio/desk.html?view=edit) · [Walk](../web_blueprint_studio/desk.html?view=walk) · [Camera](../web_blueprint_studio/desk.html?view=lens)
+[Open the Blood editor](../web_blueprint_studio/desk.html) · [Registered Pump Annex](../web_blueprint_studio/desk.html?view=annex) · [PDF light table](../web_blueprint_studio/desk.html?view=sheets) · [Play the tour](../web_blueprint_studio/desk.html?tour=1) · [Start at the process hall](../web_blueprint_studio/desk.html?view=edit) · [Walk](../web_blueprint_studio/desk.html?view=walk) · [Camera](../web_blueprint_studio/desk.html?view=lens)
 
 This preview runs the same Blood drawing surface on desktop and WebAssembly. It starts with Cascade 17. Use the [full studio](../web_blueprint_studio/) for survey controls, maps and drawing sets. Save a project JSON there and open it in Desk to inspect the structure. Embedded images and site metadata are preserved in that project even when a view does not display them.
 
@@ -32,13 +32,29 @@ Choose **File → Try Pump Annex PDF**, follow the [three-sheet example](../web_
 1. Select a thumbnail or use the left and right arrows. Home and End go to the first and last pages. Press **P** or select the page number to jump. A large scan can need an explicit selection before it shows a thumbnail.
 2. Select a point to see a **3×** detail. Move the pointer or drag across the sheet to inspect other features. **I** toggles the loupe. **H** switches between the blueprint treatment and the paper view. The rulers and loupe report output pixels from the top left. They do not indicate a physical scale.
 3. Choose the output size. The long edge defaults to 4096 pixels and can reach 8192 pixels within a 24 megapixel limit. Read **Output** for the actual width and height. The thumbnail and loupe use a smaller preview.
-4. Choose **Open as new drawing**, **Add level** or **Replace level**. Only the selected page is saved, as a PNG reference. Calibrate it before measuring or exporting. To add a different page, reopen the PDF. Escape leaves the drawing unchanged.
+4. Choose **Open this page**, **Add level** or **Replace level** for a single PNG reference. A single-page PDF offers **Open as new drawing**. Calibrate before measuring or exporting.
+5. Choose **Open all** or press **A** for one new drawing with a level per page. Check that title pages, sections and details really belong in the stack. The initial 4 m spacing is provisional. Adjust each elevation and storey height in **Levels**. Press Escape during import to keep your current drawing. If any page fails, you can still open individual pages.
+
+A complete set can have up to 32 pages and 75,497,472 pixels in total, with up to 96 MiB of encoded image references. Reduce the long edge if the set is too large. Project files retain the rendered PNGs. Keep the original PDF separately.
 
 The reader handles technical drawings with paths, rectangular clips, text, forms and common embedded scans. It uses local fonts, so check dimension labels against the source. Annotations, actions and interactive fields are omitted. Encrypted files, unusual image encodings, arbitrary clipping paths and shading operators can require a flattened PNG instead. If a page fails, choose another page or cancel. The input limit is 64 MiB and 4096 pages. Each rendered PNG must fit in 32 MiB.
 
 ```sh
 blood run --release blueprint_desk.main -- --query '?view=sheets'
 blood run --release blueprint_desk.main -- --open docs/web_blueprint_studio/samples/pump-annex.pdf --page 2 --edge 3000 --project transfer.blueprint.json
+blood run --release blueprint_desk.main -- --open docs/web_blueprint_studio/samples/pump-annex.pdf --all-pages --edge 3000 --project set.blueprint.json
+```
+
+### Compare the Pump Annex drawings
+
+Choose **File → Open registered Pump Annex** or [inspect the assembly](../web_blueprint_studio/desk.html?view=annex). The [practice PDF](../web_blueprint_studio/samples/pump-annex.pdf) and [ground frame DXF](../web_blueprint_studio/samples/pump-annex.dxf) load on demand. Use **2** to inspect a plan. Press **H** to cycle between the drawing treatments, then **1** to see the geometry in space. Select a device or use the arrows in **Placement**. **Through lens** opens a camera viewpoint.
+
+The example takes 20 m from grid A1 to E1, places the origin at A1 and matches the upper levels to that baseline. A7 and E7 are independent checks on each upper sheet. The twelve ground perimeter vertices are also compared with the DXF in millimetres. These are known marks on the practice drawings. To trace your own plans start with the light table.
+
+The example combines the ground DXF with hand-placed geometry on three sheets. It adds illustrative equipment, doors, sensors, cameras and five viewpoints. The site location and placements are fictional. The device rings show horizontal distances in metres. They do not predict detection range.
+
+```sh
+blood run --release blueprint_desk.main -- --query '?view=annex'
 ```
 
 ### Trace a scan in Blueprint Desk
