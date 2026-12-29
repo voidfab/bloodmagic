@@ -1,6 +1,6 @@
 # Cartography in Map Atlas
 
-[Streets](../web_map_studio/cartography.html?mode=7) · [Region](../web_map_studio/cartography.html?mode=8) · [Tiles](../web_map_studio/cartography.html?mode=9) · [Globe](../web_map_studio/globe.html) · [Galaxy](../web_map_studio/galaxy.html) · [Coast](../web_map_studio/coast.html) · [Island](../web_map_studio/?mode=0&scene=island) · [Blueprints](./blueprints.md)
+[Field survey](../web_map_studio/survey.html?mode=0) · [Streets](../web_map_studio/cartography.html?mode=7) · [Region](../web_map_studio/cartography.html?mode=8) · [Tiles](../web_map_studio/cartography.html?mode=9) · [Globe](../web_map_studio/globe.html) · [Galaxy](../web_map_studio/galaxy.html) · [Coast](../web_map_studio/coast.html) · [Island](../web_map_studio/?mode=0&scene=island) · [Blueprints](./blueprints.md)
 
 For routes with height profiles, open [Mount St. Helens trails](../web_project_studio/?dataset=trails) in Project Workspace. The [workspace guide](./workspace.md) covers GPX, GeoJSON, terrain sampling and section export.
 

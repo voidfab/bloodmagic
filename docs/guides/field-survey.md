@@ -1,5 +1,37 @@
 # Terrain and field surveys
 
+[Play the field survey tour](../web_map_studio/survey.html?mode=0&tour=1) · [Terrain](../web_map_studio/survey.html?mode=0) · [Analysis](../web_map_studio/survey.html?mode=1) · [Imagery](../web_map_studio/survey.html?mode=2&profile=image) · [LiDAR](../web_map_studio/survey.html?mode=5) · [Control](../web_map_studio/survey.html?mode=6)
+
+## Follow a reading across the survey
+
+Open [Mount St. Helens](../web_map_studio/survey.html?mode=0). Choose **Measure** and place A and B, or drag either endpoint. Move along the lower plot to see the corresponding location, elevation, slope and aspect. Change to **Imagery** to sample the same line through a satellite image. The profile follows the source pixels even while you zoom or slide the comparison divider.
+
+- Choose **RGB profile** for red, green and blue. The [local crater example](../web_map_studio/survey.html?mode=2&scene=rim) uses a 60 cm aerial image alongside a 1 m elevation grid. A photograph without elevations opens directly on the colour profile.
+- In the [vegetation view](../web_map_studio/survey.html?mode=2&layer=ndvi&profile=image), choose **Band profile**. The original line has 945 stations. The Sentinel-2 scene class and the sum of near infrared and red allow 720 NDVI readings. Gaps correspond to excluded samples. The source imagery in this example uses quantized bands, so the index is approximate.
+- Press **B** to switch between the image and elevation plots. **Export** saves the active profile with ground distance, longitude and latitude. Pixel columns and rows start at zero. The band CSV keeps near infrared, red and scene class even when NDVI is blank. A missing pixel leaves all image fields blank.
+
+[Play the laser survey](../web_map_studio/survey.html?mode=5&tour=1) to follow a return from the orbit view to the terrain and back. **Draw on map** uses the map coordinates. **Draw in plan** also works on local clouds without a known projection. Choose two points, then press **F** to look directly at the section. Escape returns to the previous camera. The CSV records position along the section and signed offset. An unreferenced cloud keeps its source units.
+
+**Play tour** uses the current survey. Press Space to pause, the arrow keys to change stops, Enter to keep exploring the displayed view or Escape to restore the starting view. Use **Open data** for your own raster, point cloud, imagery or observations. Files opened from disk stay on your device. A remote PMTiles source requires a network connection.
+
+## Run Field Survey in Blood
+
+The desktop viewer and the browser share [survey control](../api/bm_survey_control.html), [spatial sampling](../api/bm_survey_map.html) and [studio controls](../api/bm_survey_view.html). Run from the repository root. The native viewer reads the example data and fonts from `docs` by default.
+
+```sh
+blood run survey_studio.main -- --query '?mode=0' --tour
+blood run survey_studio.main -- --query '?mode=2&layer=ndvi&profile=image' --section bands.csv
+blood run survey_studio.main -- --query '?mode=5' --section returns.csv
+blood run survey_studio.main -- --survey docs/web_map_studio/data/rim-aerial.jpg --world-file docs/web_map_studio/data/rim-aerial.jgw --epsg 32610 --section colour.csv
+blood run survey_studio.main -- --cloud docs/web_map_studio/data/rim.las.gz
+blood run bm_wasm_build.main -- survey_surface
+blood test bm_survey_control bm_survey_map bm_survey_view survey_studio --timeout 240
+```
+
+For repeatable timing, build a release binary and run it with `--profile terrain`. Other cases are `analysis`, `imagery`, `ndvi`, `crater`, `lidar`, `control`, `sun` and `orbit`. Each prints CSV for the first draw and three passes, then checks that 60 idle ticks produce no further draws. The elapsed time covers input and drawing to the pixel buffer. Disk reads, presentation and the pixel checksum fall outside the timer. Allocated bytes count requests during a step. Peak RSS covers the process up to that step.
+
+## Map Atlas
+
 [Open Map Atlas](../web_map_studio/) to inspect a 12.49 km transect across Mount St. Helens in Washington. Switch between the regional elevation model and satellite image, or zoom in with a separate crater survey that combines a 1 m elevation grid, an aerial image and laser returns. The example runs from the files served with this site. Local imports are processed in the browser.
 
 Use [Survey control](./survey-control.md) to transform a point at its coordinate epoch, compare geoid heights, or [check the crater grid against laser returns](../web_map_studio/?mode=6&check=ground).
