@@ -5,7 +5,7 @@
 **Build interfaces, instruments and worlds in [Blood](https://github.com/anomalyco/blood).**
 
 <!-- count:begin (generated from catalog/ by bm_catalog) -->
-471 libraries for UI, graphics, audio, maps and science.
+474 libraries for UI, graphics, audio, maps and science.
 <!-- count:end -->
 Native on macOS with Metal. Small WebAssembly modules in the browser.
 
@@ -21,7 +21,7 @@ Native on macOS with Metal. Small WebAssembly modules in the browser.
 Select a picture to open it. There's nothing to install.
 
 > [!NOTE]
-> Blood is pre-alpha and changes often. This repo pins **Blood 0.0.24**. Its cryptography is unaudited, and so are the crypto packages here. Don't use them to protect real data.
+> Blood is pre-alpha and changes often. This repo pins **Blood 0.0.26**. Its cryptography is unaudited, and so are the crypto packages here. Don't use them to protect real data.
 
 ## Pick your path
 
@@ -37,7 +37,7 @@ Select a picture to open it. There's nothing to install.
 
 ## Quick start
 
-You need an Apple silicon Mac with macOS 15 or later, the Xcode command line tools and [Blood 0.0.24](https://github.com/anomalyco/blood#get-started).
+You need an Apple silicon Mac with macOS 15 or later, the Xcode command line tools and [Blood 0.0.26](https://github.com/anomalyco/blood#get-started).
 
 ```sh
 git clone https://github.com/voidfab/bloodmagic && cd bloodmagic
@@ -208,7 +208,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 388 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 471 libraries and 18 tools.
+The other 391 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 474 libraries and 19 tools.
 <!-- packages:end -->
 
 ## Native examples

@@ -1,6 +1,6 @@
 # Package catalog
 
-471 libraries and 18 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+474 libraries and 19 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -414,7 +414,7 @@
 
 ## Graphics
 
-79 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+82 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -425,6 +425,7 @@
 | [`bm_platform_gpu`](libs/gpu/bm_platform_gpu/) | Experimental | Cross-platform backend contract and shader validation |
 | [`bm_wgsl`](libs/gpu/bm_wgsl/) | Experimental | Four core UI shaders from one WGSL source |
 | [`bm_gpu_plan`](libs/gpu/bm_gpu_plan/) | Experimental | WebGPU passes, buffers and HDR post processing described as data |
+| [`bm_graph_passes`](libs/gpu/bm_graph_passes/) | Experimental | Which GPU passes of a node graph are due after a change |
 | [`bm_wgsl_suite`](libs/gpu/bm_wgsl_suite/) | Experimental | Five more UI shaders from one WGSL source |
 | [`bm_drape`](libs/gpu/bm_drape/) | Experimental | Cut, sewn and draped cloth on the GPU, printed as dots |
 | [`bm_tube`](libs/gpu/bm_tube/) | Experimental | Walls of picture tubes, and the light they throw, for shaders |
@@ -432,6 +433,8 @@
 | [`bm_corridor`](libs/gpu/bm_corridor/) | Experimental | A ribbed corridor that bends out of sight and tightens, for shaders |
 | [`bm_petal`](libs/gpu/bm_petal/) | Experimental | Petals, leaves, light through them, and flower heads that do not cross, for shaders |
 | [`bm_burn`](libs/gpu/bm_burn/) | Experimental | A fire front through any solid, and the heat, char, cracks and ash it leaves, for shaders |
+| [`bm_plumage`](libs/gpu/bm_plumage/) | Experimental | Feathered wings: where each feather sits for a pose, and what one looks like, for shaders |
+| [`bm_ferrofluid`](libs/gpu/bm_ferrofluid/) | Experimental | Magnetic liquid: a field of spikes that rise, bend and meet, for shaders |
 | [`bm_vessel`](libs/gpu/bm_vessel/) | Experimental | Liquid levels, slosh and drops in a turned glass, for shaders |
 | [`bm_ui_draw`](libs/gpu/bm_ui_draw/) | Core | The main UI renderer: panels, shadows, strokes and glyphs |
 | [`bm_panel_raster`](libs/gpu/bm_panel_raster/) | Experimental | Offscreen panel drawing with dirty-tile tracking |
@@ -644,7 +647,7 @@
 
 ## Integration and tools
 
-20 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+21 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -673,5 +676,6 @@
 | [`bm_wasm_build`](tools/bm_wasm_build/) | Tool | Build the browser modules listed in `catalog/wasm.txt` and check that they are current and need no imports |
 | [`bm_study_data`](tools/bm_study_data/) | Tool | Compile public datasets into small archives |
 | [`bm_planet_data`](tools/bm_planet_data/) | Tool | Verify and pack a NASA Exoplanet Archive snapshot |
+| [`bm_overview_data`](tools/bm_overview_data/) | Tool | Compute the overview that Audio Master shows before its piece is ready |
 | [`bm_coast_data`](tools/bm_coast_data/) | Tool | Verify and align NOAA elevation and Sentinel-2 data for Kauai |
 | [`bm_history_data`](tools/bm_history_data/) | Tool | Rebuild and verify USGS elevation and Sentinel imagery from public archives |
