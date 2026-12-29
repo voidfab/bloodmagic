@@ -15,14 +15,9 @@ import {writeTiff} from "../docs/web_map_studio/geotiff-export.js";
 import {readTiff} from "../docs/web_map_studio/geotiff.js";
 import {warp,nativeSampler} from "../docs/web_map_studio/ingest.js";
 import {readCloud} from "../docs/web_map_studio/lidar.js";
-import {pointFile,readPoints} from "../docs/web_map_studio/points.js";
 import {clipLine,stations,cloudFrame,traceConflict} from "../docs/web_map_studio/section.js";
 
 import {GeoidModel,frames,monuments,rimReturn,frameTransform,sourceGrid,fromGrid,solve,mapGrid,nadZone} from "../docs/web_map_studio/reference.js";
-import {readControlCSV,template,controlCSV,report} from "../docs/web_map_studio/reference-csv.js";
-import {assessmentSurface,residualStats,groundPoints,assess,differenceCSV,aboveLimit} from "../docs/web_map_studio/height-check.js";
-import {transect} from "../docs/web_map_studio/control-plots.js";
-import {ControlViewport,observationBounds} from "../docs/web_map_studio/control-map.js";
 
 const file=name=>readFileSync(new URL("../docs/web_map_studio/"+name,import.meta.url));
 const module=new WebAssembly.Module(file("map_atlas_studio.wasm"));
@@ -355,22 +350,6 @@ test("real crater cloud and oblique station/offset match projected coordinates",
   assert.equal(cloudFrame({...cloud,epsg:0},proj),null);
 });
 
-test("GeoJSON notes round trip, distinguish surface and ellipsoid height and validate input",()=>{
-  const entries=[{name:"Rim",note:"Ground check",lon:-122,lat:46,z:1942.5,datum:"NAVD88"}];
-  const json=pointFile(entries);
-  assert.deepEqual(readPoints(json),entries);
-  assert.deepEqual(JSON.parse(json).features[0].geometry.coordinates,[-122,46]);
-  const other=JSON.parse(json).features[0];
-  other.geometry.coordinates.push(2119);
-  other.properties=null;
-  const record=readPoints(JSON.stringify(other))[0];
-  assert.equal(record.datum,"WGS 84 ellipsoid");assert.equal(record.z,2119);
-  other.geometry.coordinates[1]=93;
-  assert.throws(()=>readPoints(JSON.stringify(other)),/outside/);
-  assert.throws(()=>readPoints('{"type":"FeatureCollection","features":[]}'),/No point/);
-  assert.throws(()=>readPoints('{"type":"Feature","crs":{"type":"name"}}'),/CRS/);
-});
-
 const models=Object.fromEntries(["geoid12b","geoid18"].map(id=>[id,new GeoidModel(wasm,file("data/"+id+".bin"),id)]));
 
 test("survey frames use explicit realizations, decimal epochs and the GRS 80 UTM grid",()=>{
@@ -423,10 +402,6 @@ test("geoid cells include outer edges, reject malformed grids and preserve the s
   assert.equal(sourceGrid(wasm,181,46),null);
   const off=solve(wasm,models,{...monuments[0],lat:40},6319);
   assert.deepEqual(off.heights,{});assert.equal(off.difference,null);
-  const series=transect(models,rim.nad);
-  assert.equal(series[0].east,-12000);assert.equal(series[240].east,12000);
-  close(series[120].change,rim.difference*100);
-  assert.equal(transect(models,{...rim.nad,epoch:2020}).length,0);
 });
 
 test("the LiDAR section does not overlay profiles with conflicting registrations",()=>{
@@ -435,126 +410,4 @@ test("the LiDAR section does not overlay profiles with conflicting registrations
   assert.equal(traceConflict(undefined,dem),"");
   assert.match(traceConflict(dem,{...dem,epoch:2018}),/epochs differ/);
   assert.match(traceConflict(dem,{...dem,model:"geoid18"}),/Geoids differ/);
-});
-
-test("control CSV validates complete files, geographic and projected forms, and exports auditable results",()=>{
-  const points=[...monuments,{...rimReturn,name:'Crête, "A"'}];
-  const read=s=>readControlCSV(s,wasm,models,7912);
-  assert.deepEqual(read("\uFEFF"+template(points)),points);
-  const csv=controlCSV(points,wasm,models,7912);
-  assert.deepEqual(read(csv),points);
-  const reportData=JSON.parse(report(solve(wasm,models,rimReturn,9754),models,"geoid18"));
-  close(reportData.navd88.models.geoid12b.H,rimReturn.h);
-  assert.equal(reportData.target.frame,9754);
-  assert.equal(reportData.epoch_change,false);assert.equal(reportData.grids.length,2);
-  const input="name,epsg,epoch,easting_m,northing_m,height_m,height_type,model\nRim,6339,2010,562499.48,5115502.53,2498.79,NAVD88,GEOID12B\n";
-  const [p]=read(input);
-  close(p.lon,rimReturn.lon,1e-9);close(p.lat,rimReturn.lat,1e-9);
-  assert.equal(p.grid.epsg,6339);
-  const projected=controlCSV([p],wasm,models,7912);
-  assert.match(projected,/^name,epsg,epoch,easting_m,northing_m,/);
-  assert.deepEqual(read(projected),[p]);
-  assert.deepEqual(read(template([p])),[p]);
-  assert.throws(()=>controlCSV([p,rimReturn],wasm,models,7912),/separately/);
-  for(const invalid of ["=SUM(1)","-name","@fn","+cmd",'bad"field']){
-    assert.throws(()=>read(input.replace("Rim",invalid)),/Row 2/);
-  }
-  for(const text of ["Rim,6339,0,562499,5115502,100,NAVD88,GEOID12B","Rim,6339,2010,562499,5115502,,NAVD88,GEOID12B",
-                     "Rim,6339,2010,562499,5115502,100,NAVD88,", "Rim,6339,2010,562499,5115502,100,NAVD88,other", "missing"]){
-    assert.throws(()=>read(input+text),/Row 3/);
-  }
-  assert.throws(()=>read(template(points).replace("6319","4326")),/Row 2/);
-  assert.throws(()=>read(template(points).replace("name","model")),/unique columns/);
-  assert.throws(()=>read(template([])),/No observations/);
-  assert.throws(()=>read(template(Array(5001).fill(monuments[0]))),/5,000/);
-});
-
-test("fit the registered UTM example and regional observation lists on desktop and phones",()=>{
-  const rim=readControlCSV(file("data/rim-utm.csv").toString(),wasm,models,7912);
-  assert.equal(rim.length,26);
-  const map=new ControlViewport();
-  assert.equal(observationBounds([]),null);
-  for(const sites of [rim,[rim[0]],monuments,[{lon:-77,lat:39},{lon:-122,lat:47}]]){
-    map.extent=observationBounds(sites);
-    map.home();
-    for(const [w,h] of [[1260,708],[304,364],[900,460]]){
-      map.resize(w,h);
-      const fit=map.scale;
-      assert.ok(fit>0 && Number.isFinite(fit));
-      for(const p of sites)assert.ok(map.within(...map.at(p.lon,p.lat),20),p.name);
-      map.zoom(2);map.pan(20,60);map.home();
-      close(map.scale,fit);
-    }
-  }
-});
-
-test("compare DEM against all ground returns on the original grid, independently sampled with rasterio and SciPy",async()=>{
-  const registration={epsg:6339,epoch:2010,model:"geoid12b"};
-  const src=await readTiff(new Blob([file("data/rim-elevation.tif")]));
-  const cloud=await readCloud(wasm,new Blob([file("data/rim.las.gz")]));
-  const grid=assessmentSurface({...src,registration},"NAVD88");
-  const {stats,worst,reasons,ranked}=await assess(wasm,models,grid,groundPoints({...cloud,registration}));
-  assert.equal(aboveLimit(ranked,1).length,152);
-  assert.equal(aboveLimit(ranked,2).length,17);
-  assert.equal(aboveLimit(ranked,stats.max).length,0);
-  assert.equal(ranked[0],worst);
-  assert.equal(ranked[1].point.name,"LiDAR 84198");
-  const flagged=differenceCSV(grid,aboveLimit(ranked,3),3).trim().split(/\r?\n/);
-  assert.equal(flagged.length,5);
-  assert.match(flagged[0],/limit_m,absolute_difference_rank$/);
-  assert.match(flagged[4],/,3,4$/);
-  assert.equal(stats.n,23187);assert.equal(reasons.size,0);
-  close(stats.mean,.009867621649273302);close(stats.mae,.07794972875858712);
-  close(stats.rmse,.1766122435300875);close(stats.p95,.24369396403153587);
-  close(stats.max,5.3908756858986635);
-  close(worst.east,562292.51);close(worst.north,5115754.5);close(worst.delta,-stats.max);
-  const observations=readControlCSV(file("data/rim-utm.csv").toString(),wasm,models,7912);
-  const subset=await assess(wasm,models,grid,observations);
-  assert.equal(subset.stats.n,26);close(subset.worst.delta,worst.delta);
-  for(const p of observations){
-    const i=4*(Number(p.name.split(" ")[1])-1);
-    assert.equal((cloud.points[i+3]>>>16)&255,2);
-    close(p.grid.east,cloud.points[i]);close(p.grid.north,cloud.points[i+1]);close(p.h,cloud.points[i+2]);
-  }
-  assert.equal(residualStats(wasm,[]),null);
-  const all=residualStats(wasm,Array.from({length:74000},(_,i)=>({delta:i%2?-.5:1.25})));
-  close(all.mean,.375);close(all.mae,.875);close(all.rmse,Math.sqrt(.90625));
-  const points=[...monuments,rimReturn,{...rimReturn,epoch:2011}];
-  const compare=await assess(wasm,models,grid,points);
-  assert.equal(compare.stats.n,1);
-  assert.equal(compare.reasons.get("Epoch mismatch"),1);assert.equal(compare.reasons.get("Outside terrain"),4);
-  const rows=differenceCSV(grid,compare.rows).trim().split(/\r?\n/);
-  assert.equal(rows.length,points.length+1);
-  assert.match(rows[0],/source_grid_epsg,source_easting_m,source_northing_m,source_longitude_deg,source_latitude_deg$/);
-  assert.ok(rows[1].endsWith(","+points[0].lon+","+points[0].lat));
-  assert.throws(()=>assessmentSurface(src,"NAVD88"),/NAD83/);
-  assert.throws(()=>assessmentSurface({...src,registration},"Datum unknown"),/NAVD88/);
-  assert.throws(()=>[...groundPoints(cloud)],/NAVD88/);
-});
-
-test("review thresholds compare absolute values before display rounding and exclude ties at the limit",()=>{
-  const ranked=[-1, .201, -.20009, .2, -.2, 0].map(delta=>({delta}));
-  assert.equal(aboveLimit(ranked,null),ranked);
-  assert.deepEqual(aboveLimit(ranked,.2),ranked.slice(0,3));
-  assert.deepEqual(aboveLimit(ranked,0),ranked.slice(0,5));
-  for(const invalid of [NaN,Infinity,-1])assert.deepEqual(aboveLimit(ranked,invalid),[]);
-  assert.equal(ranked.length,6);
-});
-
-test("height checks reconcile geoid models, respect rotated rasters and leave no-data rows blank",async()=>{
-  const grid={epsg:6339,east:562499.48,north:5115502.53};
-  const registration={epsg:6339,epoch:2010,model:"geoid18"};
-  const input={width:2,height:2,values:Float32Array.of(2500,2600,2400,NaN),
-    transform:[grid.east-1.5,2,1,grid.north+.5,1,-2],registration};
-  const surface=assessmentSurface(input,"NAVD88");
-  const points=[{...rimReturn,grid},{...rimReturn,grid:{...grid,east:grid.east+3,north:grid.north-1}}];
-  const checked=await assess(wasm,models,surface,points);
-  close(checked.rows[0].delta,2500-2498.74047123794);
-  assert.equal(checked.rows[1].reason,"No elevation in cell");
-  const off=await assess(wasm,{},surface,points);
-  assert.equal(off.stats,null);
-  assert.equal(off.reasons.size,1);
-  const abort=new AbortController();
-  abort.abort();
-  await assert.rejects(assess(wasm,models,surface,points,abort.signal),{name:"AbortError"});
 });

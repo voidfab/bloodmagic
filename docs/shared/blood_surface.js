@@ -1,5 +1,5 @@
 // Generic Blood surface ABI. The module owns its state, input mapping and RGBA pixels.
-const canvas = globalThis.document?.querySelector("canvas[data-blood]");
+let canvas = globalThis.document?.querySelector("canvas[data-blood]");
 const status = globalThis.document?.querySelector("[role=status]");
 const encoder = new TextEncoder();
 const reduced = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)");
@@ -357,7 +357,32 @@ function createSpeaker(device, wasm, api, id, send) {
   return { relay, close, get open() { return !closed; } };
 }
 
+// A page may have several local surfaces. Blood selects one numbered
+// template and supplies its starting query before any assets are fetched.
+// The entry module has no imports and cannot supply HTML or a fetch URL.
+async function selectSurface(canvas, query) {
+  const input = encoder.encode(query);
+  if (input.length > 4096) throw new Error("View link is too long");
+  const { instance: { exports: api } } = await WebAssembly.instantiate(await read(canvas.dataset.entry));
+  const p = api.blood_alloc(input.length + 4097, 16) >>> 0, out = p + input.length;
+  new Uint8Array(api.memory.buffer, p, input.length).set(input);
+  const n = api.entry(p, input.length, out, 4097) >>> 0;
+  if (!n || n > 4097) throw new Error("Invalid view link");
+  const data = new Uint8Array(api.memory.buffer, out, n);
+  if (data[0]) {
+    const view = document.querySelector('template[data-panel="' + data[0] + '"]');
+    const root = canvas.parentElement;
+    if (!view?.content.querySelector("canvas[data-blood]")) throw new Error("Missing surface");
+    root.replaceChildren(view.content.cloneNode(true));
+    canvas = root.querySelector("canvas[data-blood]");
+  }
+  return [canvas, new TextDecoder().decode(data.subarray(1))];
+}
+
 async function run() {
+  let query = location.search + location.hash;
+  if (query && canvas.dataset.entry) [canvas, query] = await selectSurface(canvas, query);
+  if (!query) query = canvas.dataset.default || "";
   const paths = canvas.dataset.files?.match(/\S+/g) ?? [];
   const sources = paths.concat(canvas.dataset.optionalFiles?.match(/\S+/g) ?? []);
   const deferred = new Set((canvas.dataset.defer?.match(/\d+/g) ?? []).map(Number));
@@ -366,7 +391,7 @@ async function run() {
   const load = i => i < paths.length ? read(sources[i]) : read(sources[i]).catch(() => empty);
   // Start one declared whole file alongside the module for an exact page URL.
   // Blood still requests the slot. A different first view cancels the read.
-  const hint = !location.hash && canvas.dataset.prime && JSON.parse(canvas.dataset.prime)[location.search];
+  const hint = !location.hash && canvas.dataset.prime && JSON.parse(canvas.dataset.prime)[query];
   let early;
   if (deferred.has(hint)) {
     const task = new AbortController();
@@ -432,7 +457,7 @@ async function run() {
   }
   assets.length = 0;
   resize();
-  id = send(encoder.encode(location.search + location.hash), (p, n) =>
+  id = send(encoder.encode(query), (p, n) =>
     api.start(files, canvas.width, canvas.height, density, p, n));
   if (!id) throw new Error("Invalid application data");
 
@@ -951,7 +976,7 @@ async function run() {
   for (const button of document.querySelectorAll("button[data-key]")) {
     button.addEventListener("click", () => key(button.dataset.key));
   }
-  const links = document.querySelectorAll("[data-mode]");
+  const links = document.querySelectorAll("[data-mode]:not([aria-current=page])");
   let active;
   // Optional browser I/O. Each request is one atomic transaction over a
   // JSON index and a text record with binary blocks. The module owns the
