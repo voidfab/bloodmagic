@@ -1,0 +1,160 @@
+namespace bm_survey_control
+
+pub const MAX_ROWS:u64=5000
+pub const MAX_CSV:u64=2097152
+
+@derive(Copy,Eq,Show)
+pub enum Fault {
+    Encoding, Header, Name, Number, Frame, Model, Height, Shape, Empty, Mixed, File, Count,
+    Solve {problem:Issue}
+}
+
+pub fn Fault.message(reason:Fault)->str {
+    match reason {
+        .Encoding=>"Check the UTF-8 text and quoted fields.",
+        .Header=>"Use unique columns and one complete geographic or UTM header.",
+        .Name=>"Use a plain station name up to 64 characters.",
+        .Number=>"Enter finite decimal numbers in each numeric field.",
+        .Frame=>"Choose a specific 3D frame or a NAD83(2011) UTM grid.",
+        .Model=>"Specify GEOID12B or GEOID18.",
+        .Height=>"Use ellipsoid or NAVD88 for height_type.",
+        .Shape=>"The number of fields differs from the header.",
+        .Empty=>"No observations in the file.",
+        .Mixed=>"Export projected and geographic lists separately.",
+        .File=>"Choose a CSV up to 2 MiB.",
+        .Count=>"Import at most 5,000 observations.",
+        .Solve {problem}=>problem.message()
+    }
+}
+
+@derive(Copy,Eq,Show)
+pub enum ListIssue { Row {line:u64,reason:Fault} }
+
+pub fn ListIssue.message(issue:ListIssue)->str {
+    match issue {.Row {line,reason}=>if line==0 {reason.message()} else {"Row ${line} · ${reason.message()}"}}
+}
+
+pub fn station_name(raw:str)->bool {
+    let s=raw.trim()
+    if s=="" || s.len()>256 {return false}
+    for mark in ["=","+","-","@","＝","＋","－","＠"] {if s.starts_with(mark) {return false}}
+    let count=0u64
+    for c in s.chars() {
+        if c<32 || c==127 {return false}
+        count+=1
+    }
+    count<=64
+}
+
+fn cell(bytes:[u8])->str fails {Fault} {
+    let .Ok(s)=try std.text.from_utf8_slice(bytes) else {fail .Encoding}
+    s.trim().clone()
+}
+
+pub fn decimal(s:str)->Option<f64> {
+    if s.len()==0 || s.len()>128 {return .None}
+    for i in 0u64..s.len() {
+        let byte=s.byte(i)
+        if (byte<'0' || byte>'9') && byte!='+' && byte!='-' && byte!='.' && byte!='e' && byte!='E' {return .None}
+    }
+    let .Ok(x)=try std.num.parse_f64(s) else {return .None}
+    if !std.f64.is_finite(x) {return .None}
+    .Some(x)
+}
+
+struct Columns {width:u64,keys:Vec<u64>,grid:bool}
+
+fn Columns.parse(row:csv.OwnedRecord)->Columns fails {Fault} {
+    let expected=["name","epsg","epoch","longitude_deg","latitude_deg","height_m","height_type","model","easting_m","northing_m"]
+    let n=row.len()
+    let keys=Vec.filled(10u64,n)
+    let seen:Vec<str>=[]
+    for i in 0u64..n {
+        let text=cell(row.field(i))?
+        let name=text.lower()
+        if name=="" || name.len()>256 {fail .Header}
+        for prior in seen {if prior==name {fail .Header}}
+        for k in 0u64..expected.len() {if name==expected[k] {keys[k]=i}}
+        seen.push(move name)
+    }
+    let grid=keys[8]!=n || keys[9]!=n
+    if grid {
+        if keys[3]!=n || keys[4]!=n {fail .Header}
+        keys[3]=keys[8]
+        keys[4]=keys[9]
+    }
+    for k in 0u64..8 {if keys[k]==n {fail .Header}}
+    Columns {width:n,keys:move keys,grid}
+}
+
+fn Columns.num(c:Columns,row:csv.OwnedRecord,k:u64)->f64 fails {Fault} {
+    let raw=cell(row.field(c.keys[k]))?
+    let .Some(v)=decimal(raw) else {fail .Number}
+    v
+}
+
+fn Columns.read(c:Columns,row:csv.OwnedRecord)->Station fails {Fault} {
+    if row.len()!=c.width {fail .Shape}
+    let name=cell(row.field(c.keys[0]))?
+    if !station_name(name) {fail .Name}
+    let code=c.num(row,1)?
+    if code<1.0 || code>100000.0 || code!=std.f64.floor(code) {fail .Frame}
+    let epsg=code.to_u32()
+    let epoch=c.num(row,2)?
+    let x=c.num(row,3)?
+    let y=c.num(row,4)?
+    let height_m=c.num(row,5)?
+    let kind=cell(row.field(c.keys[6]))?
+    let datum:Datum=match kind.lower() {"ellipsoid"=>.Ellipsoid,"navd88"=>.Navd88,_=>{fail .Height}}
+    let id=cell(row.field(c.keys[7]))?
+    let model=Model.Geoid12B
+    if id!="" || datum==.Navd88 {
+        let .Some(m)=Model.parse(id) else {fail .Model}
+        model=m
+    }
+    if c.grid {
+        let grid=Projected {epsg,xy:bm_geo.XY {x,y}}
+        let .Some(p)=Observation.projected(grid,height_m,epoch,datum,model) else {fail .Frame}
+        return Station {name:move name,source:p}
+    }
+    let .Some(frame)=bm_geo.ReferenceFrame.from_epsg(epsg) else {fail .Frame}
+    Station {name:move name,source:Observation {point:bm_geo.LonLat {lon:x,lat:y},height_m,epoch,frame,datum,model}}
+}
+
+/// Validate every line and transformation before replacing a list. The
+/// returned error identifies the physical line, including empty lines.
+pub fn read_list(bytes:[u8],g:Grids,target:bm_geo.ReferenceFrame)->Vec<Station> fails {ListIssue} {
+    if bytes.len>MAX_CSV {fail .Row {line:0,reason:.File}}
+    let start=csv.bom_len(bytes)
+    let line=0u64
+    let stations:Vec<Station>=[]
+    let keys:Option<Columns>=.None
+    let record=csv.OwnedRecord.with_capacity(512)
+    let opts=csv.Options {strict_quotes:true,max_fields_per_row:128,max_field_bytes:65536}
+    while start<bytes.len {
+        let stop=start
+        while stop<bytes.len && bytes[stop]!=10 && bytes[stop]!=13 {stop+=1}
+        let raw=bytes[start..stop]
+        line+=1
+        start=stop+1
+        if start<bytes.len && bytes[stop]==13 && bytes[start]==10 {start+=1}
+        if raw.len==0 {continue}
+        let cursor=csv.Cursor.new(0,1)
+        let .Ok(step)=try cursor.next_record(raw,opts,mut record) else {fail .Row {line,reason:.Encoding}}
+        if step.is_none() {continue}
+        if record.len()==1 {
+            if (try std.text.from_utf8_slice(raw)) is .Ok(t) && t.trim()=="" {continue}
+        }
+        if keys is .Some(c) {
+            if stations.len()>=MAX_ROWS {fail .Row {line,reason:.Count}}
+            let item=try {c.read(record)?} catch {reason=>{fail .Row {line,reason}}}
+            let _=try {item.source.solve(g,target)?} catch {problem=>{fail .Row {line,reason:.Solve {problem}}}}
+            stations.push(move item)
+        } else {
+            let header=try {Columns.parse(record)?} catch {reason=>{fail .Row {line,reason}}}
+            keys=.Some(move header)
+        }
+    }
+    if stations.is_empty() {fail .Row {line:0,reason:.Empty}}
+    move stations
+}
