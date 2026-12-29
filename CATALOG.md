@@ -1,6 +1,6 @@
 # Package catalog
 
-470 libraries and 18 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+471 libraries and 18 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -522,7 +522,7 @@
 
 ## Audio
 
-23 packages in `libs/audio`: capture, processing, metering and synthesis.
+24 packages in `libs/audio`: capture, processing, metering and synthesis.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -532,7 +532,7 @@
 | [`bm_audio_input`](libs/audio/bm_audio_input/) | Experimental | Capture engine with ring buffer and drift correction |
 | [`bm_audio_graph`](libs/audio/bm_audio_graph/) | Experimental | Audio processing graph |
 | [`bm_audio_dsp_pro`](libs/audio/bm_audio_dsp_pro/) | Core | EQ, compression, limiting and onset detection |
-| [`bm_sound_look`](libs/audio/bm_sound_look/) | Core | Draws a whole sound: pitch, loudness, peaks and width |
+| [`bm_sound_look`](libs/audio/bm_sound_look/) | Core | Draws a whole sound, or what an ear would notice between two versions of it |
 | [`bm_audio_meter`](libs/audio/bm_audio_meter/) | Core | Loudness, true peak and stereo metering |
 | [`bm_audio_lufs`](libs/audio/bm_audio_lufs/) | Experimental | Loudness measurement and normalization |
 | [`bm_audio_denoise`](libs/audio/bm_audio_denoise/) | Experimental | Noise reduction, de-essing and click removal |
@@ -545,6 +545,7 @@
 | [`bm_midi_seq`](libs/audio/bm_midi_seq/) | Experimental | MIDI sequencing and arpeggios |
 | [`bm_spatial_audio`](libs/audio/bm_spatial_audio/) | Experimental | Binaural audio and room acoustics |
 | [`bm_sound`](libs/audio/bm_sound/) | Experimental | Procedural soundtrack synthesis |
+| [`bm_sound_recipe`](libs/audio/bm_sound_recipe/) | Experimental | Short text recipes of edits to a sound: EQ, dynamics, repair, fades, layers and reverb |
 | [`bm_drone`](libs/audio/bm_drone/) | Experimental | Dark ambient soundscapes |
 | [`bm_voice_fx`](libs/audio/bm_voice_fx/) | Experimental | Formants, intercoms, tape and Morse |
 | [`bm_made_voice`](libs/audio/bm_made_voice/) | Experimental | A synthetic voice that reads digits |
@@ -660,7 +661,7 @@
 | [`bm_cli_scaffold`](tools/bm_cli_scaffold/) | Tool | Generate a desktop, GPUI or web starter |
 | [`bm_starter_pack`](tools/bm_starter_pack/) | Tool | Build the downloadable starter archives |
 | [`bm_browser_check`](tools/bm_browser_check/) | Tool | Check shared browser views before shipping |
-| [`bm_sound_cli`](tools/bm_sound_cli/) | Tool | Look at a sound file from the command line |
+| [`bm_sound_cli`](tools/bm_sound_cli/) | Tool | Look at a sound file, edit it by recipe and see what an ear would notice |
 | [`bm_visual_craft_cli`](tools/bm_visual_craft_cli/) | Tool | Check shader names and art-study scores from the command line |
 | [`bm_catalog`](tools/bm_catalog/) | Tool | Builds the catalog, README tables and gallery, and picks packages to test |
 | [`bm_pages_check`](tools/bm_pages_check/) | Tool | Check published studio pages and assets against the current checkout |
