@@ -40,4 +40,19 @@ Page numbers run from 1 through `book.count()`. The long edge is in pixels. Use 
 
 Use `book.thumbnail(page,256,fonts)` for visible neighbours. This applies tighter work and image limits, with a maximum edge of 384 pixels. A thumbnail error may still allow an explicit open. A failed page leaves the other pages available. The returned `Sheet` contains a single PNG reference and needs calibration. Release the book when the user dismisses the picker.
 
+To open a set, preflight the combined pixels and create one level per page. Discard the pending stack on any error. The resulting drawing still needs calibration and storey heights.
+
+```blood
+let total=book.stack_size(3000)?
+let set=bm_plan_exchange.PageStack.new("annex.pdf")
+for i in 0u64..book.count() {set.add(mut book,i+1,3000,fonts)?}
+let drawing=set.finish()?
+```
+
+A set can contain up to 32 pages. The preflight allows 75,497,472 pixels across all pages. Encoded image references have a combined limit of 96 MiB. The PNGs retain rendered page content only.
+
+## Report a proposed registration
+
+Call `bm_plan_exchange.match_csv(drawing,fixed,moving,pairs,lock)?` before applying the fit. The two input level numbers are zero-based. CSV rows carry one-based numbers, the fit or check role, source coordinates, local metres, residuals, statistics and the proposed registration. A check is excluded from fitting. The report leaves the drawing and undo history unchanged.
+
 See the [Blueprint guide](../../../docs/guides/blueprints.md) for size limits, controls and native commands.
