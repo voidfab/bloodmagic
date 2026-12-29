@@ -1,6 +1,6 @@
 # Package catalog
 
-484 libraries and 21 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+485 libraries and 21 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -630,12 +630,13 @@
 
 ## Cinema
 
-8 packages in `libs/cinema`: film and motion design written as code.
+9 packages in `libs/cinema`: film and motion design written as code.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
 | [`bm_cinema_core`](libs/cinema/bm_cinema_core/) | Experimental | Frame-exact timelines, timecode and transitions |
 | [`bm_film_timeline`](libs/cinema/bm_film_timeline/) | Experimental | Film editing timeline with EDL and OTIO |
+| [`bm_flash_check`](libs/cinema/bm_flash_check/) | Core | Finds large flashing areas in moving pictures |
 | [`bm_motion_script`](libs/cinema/bm_motion_script/) | Experimental | Shot scripts with camera moves and titles |
 | [`bm_code_video`](libs/cinema/bm_code_video/) | Experimental | Storyboards in code with preflight checks |
 | [`bm_scene_dsl`](libs/cinema/bm_scene_dsl/) | Experimental | 3D scenes, lighting and shot checks |

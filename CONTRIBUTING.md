@@ -48,6 +48,7 @@ blood run bm_task.main -- test-edited                # while you work: only the 
 blood run bm_task.main -- test-failed                # only what failed last time
 blood run bm_task.main -- test-changed               # once, before you hand over: dependents too
 blood run bm_task.main -- wasm web_marbling          # rebuild a page's module
+blood run bm_task.main -- flash 59 16                 # look for large areas that flash too often
 blood run bm_task.main -- film 59 16 prism.mp4       # film a Visual Craft study from its page
 blood run bm_task.main -- generate                   # after a new package or studio
 blood run bm_task.main -- ready                      # once, before main: what GitHub checks

@@ -5,7 +5,7 @@
 **Build interfaces, instruments and worlds in [Blood](https://github.com/anomalyco/blood).**
 
 <!-- count:begin (generated from catalog/ by bm_catalog) -->
-484 libraries for UI, graphics, audio, maps and science.
+485 libraries for UI, graphics, audio, maps and science.
 <!-- count:end -->
 Native on macOS with Metal. Small WebAssembly modules in the browser.
 
@@ -112,7 +112,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 <!-- packages:begin (generated from catalog/ by bm_catalog) -->
 ### Core
 
-40 packages to build on. A core package depends only on other core packages.
+41 packages to build on. A core package depends only on other core packages.
 
 | Package | What it does |
 | --- | --- |
@@ -155,6 +155,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_point_cloud`](libs/maps/bm_point_cloud/) | LAS and LAZ sampling, selection and export |
 | [`bm_timetable`](libs/maps/bm_timetable/) | Transit schedules, paths and clocks |
 | [`bm_recording`](libs/maps/bm_recording/) | Field recordings for capture and playback |
+| [`bm_flash_check`](libs/cinema/bm_flash_check/) | Finds large flashing areas in moving pictures |
 | [`bm_gpui_bridge`](libs/ffi/bm_gpui_bridge/) | GPUI protocol v6: swapchain, panel table and event rings |
 
 <details>
@@ -209,7 +210,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 400 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 484 libraries and 21 tools.
+The other 400 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 485 libraries and 21 tools.
 <!-- packages:end -->
 
 ## Native examples
