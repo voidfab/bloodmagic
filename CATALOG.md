@@ -599,7 +599,7 @@
 | [`bm_map_plans`](libs/maps/bm_map_plans/) | Core | Calibrated plans, fixtures and sections |
 | [`bm_blueprint`](libs/maps/bm_blueprint/) | Core | Registered drawings, storeys and equipment |
 | [`bm_plan_editor`](libs/maps/bm_plan_editor/) | Experimental | Trace and calibrate floor plans, place devices and undo edits |
-| [`bm_plan_exchange`](libs/maps/bm_plan_exchange/) | Experimental | Read DXF and SVG plans and export drawings and 3D linework |
+| [`bm_plan_exchange`](libs/maps/bm_plan_exchange/) | Experimental | Read DXF, SVG and scanned plans and export measured linework |
 | [`bm_map_time`](libs/maps/bm_map_time/) | Experimental | Survey history and terrain change |
 | [`bm_survey_pair`](libs/maps/bm_survey_pair/) | Experimental | Register and compare dated elevations and colour imagery |
 | [`bm_plan_history`](libs/maps/bm_plan_history/) | Experimental | Compare storeys, equipment and linework across dated drawings |
