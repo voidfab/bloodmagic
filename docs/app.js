@@ -475,16 +475,16 @@ peer_b.apply_delta(delta); // SEC-convergent`
     id: "map_studio",
     cmdId: 14,
     name: "Map Atlas Studio",
-    primitive: "bm_geo + bm_map_tiles + bm_map_vector + bm_map_topo + bm_map_galaxy",
-    wasmSize: "60.8 KB",
-    wasmBytes: "62,213 B",
+    primitive: "bm_survey_view + bm_cartography_view + bm_coast_view + bm_globe_view + bm_galaxy_view",
+    wasmSize: "2.79 MiB",
+    wasmBytes: "2,927,638 B",
     preview: "./web_map_studio/data/terrain.jpg",
     summary: "Terrain · LiDAR · Routes · PMTiles",
-    metrics: [["Renderer", "Blood + WebGL"], ["Tiles", "Raster + MVT"]],
+    metrics: [["Renderer", "Blood surface"], ["Tiles", "Raster + MVT"]],
     wgslLines: "Mount St. Helens · USGS 3DEP",
     href: "./web_map_studio/",
-    tagline: "Inspect terrain and laser returns in 3D, route through central Seattle or draw a regional plan. Open local PMTiles and GeoJSON, or explore Globe and Galaxy.",
-    guarantees: "0 WASM imports · 77 core exports · optional layers load on demand",
+    tagline: "Cut a section through Mount St. Helens, compare imagery with laser returns or trace a Seattle route. Play a guided tour in Survey, Cartography, Coast, Globe or Galaxy.",
+    guarantees: "Survey module size · One map at a time · Optional layers load on demand",
     code: `// Locate the crater probe within a 256 px elevation tile
 let tile = bm_map_tiles.TileCoord.new(13u8, 1315u32, 2908u32)?
 let raster = tile.raster(1u32, 1u32, 256u32)`
@@ -755,14 +755,15 @@ let frame = deck.lift(a, b, .Frame)`
     cmdId: 85,
     name: "Umbra Studio",
     primitive: "bm_light_controls + bm_caustics",
-    wasmSize: "1.1 MB",
-    wasmBytes: "1,116,259 B",
+    wasmSize: "1.01 MiB",
+    wasmBytes: "1,063,485 B",
     summary: "Light · Audio · Spectrum",
     metrics: [["Input", "Score · Cassini · File"], ["Export", "PNG · WAV"]],
     wgslLines: "Blood · WASM · Web Audio",
     href: "./web_umbra_studio/",
+    preview: "./covers/umbra_studio.webp",
     tagline: "Turn a dial, play the light field or inspect a recording. Trace a radio signal from Cassini and bring your own audio.",
-    guarantees: "0 WASM imports · Local decoding",
+    guarantees: "One canvas import · Local decoding",
     code: `let gain = bm_light_controls.Scale {
     low:-60.0, high:6.0, step:0.1
 }
@@ -781,15 +782,16 @@ let ok = dial.marks(
     id: "schematic_studio",
     cmdId: 83,
     name: "Schematic Studio",
-    primitive: "bm_schematic",
-    wasmSize: "20.2 KB",
-    wasmBytes: "20,660 B",
+    primitive: "bm_schematic + bm_schematic_view",
+    wasmSize: "1.26 MiB",
+    wasmBytes: "1,318,871 B",
     summary: "Assemblies · Sections · Orbits",
     metrics: [["Models", "OBJ + STL"], ["Export", "PNG · SVG · CSV · MP4"]],
     wgslLines: "Ink · X-ray · Points · Type · Relief",
     href: "./web_schematic_studio/",
-    tagline: "Deploy Perseverance, follow Cassini through Saturn’s rings or open a model from disk. Measure a moving part and print a technical sheet.",
-    guarantees: "0 WASM imports · Optional 25.8 KB MP4 writer",
+    preview: "./covers/schematic_studio.webp",
+    tagline: "Play a guided tour of Perseverance or Cassini, or open your own model. Measure a moving part and print a technical sheet.",
+    guarantees: "Native Blood + WASM · One canvas import",
     code: `// Cut a three-vertex face at x = 1.
 let face: [f32; 12] = [
     0.0, 0.0, 0.0, 1.0,
@@ -808,8 +810,8 @@ let segments = bm_schematic.section(
     name: "Strata Studio",
     primitive: "bm_strata_view + bm_relief",
     preview: "./web_strata_studio/cover.png",
-    wasmSize: "1.55 MB",
-    wasmBytes: "1,550,730 B",
+    wasmSize: "1.58 MiB",
+    wasmBytes: "1,660,791 B",
     summary: "Spatial plates · Terrain · Flow",
     metrics: [["Plates", "5"], ["Export", "PNG + SVG"]],
     wgslLines: "Relief · Sections · Halftone",
@@ -842,8 +844,8 @@ set_mode(0); step_studio(0.016);`
     cmdId: 77,
     name: "Survey History",
     primitive: "bm_history_studio + bm_history_view",
-    wasmSize: "2.00 MiB",
-    wasmBytes: "2,098,135 B",
+    wasmSize: "2.03 MiB",
+    wasmBytes: "2,133,280 B",
     preview: "./covers/history_studio.webp",
     summary: "Dated surveys · Change detection",
     metrics: [["DEMs", "27"], ["Scenes", "7"]],
@@ -2173,7 +2175,7 @@ function drawMiniPreviews(t) {
         ctx.fillRect(cx + Math.cos(ang) * rr - 1.5, cy + Math.sin(ang) * rr - 1.5, 3, 3);
       }
     } else {
-      drawDiagram(ctx, sc.id, w, h, state.themeColors, t, sc.primitive, schedule);
+      drawDiagram(ctx, sc.id, w, h, state.themeColors, t, sc.primitive);
     }
     ctx.restore();
   }
