@@ -1,6 +1,6 @@
 # Package catalog
 
-475 libraries and 19 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+476 libraries and 19 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -291,7 +291,7 @@
 
 ## Interface
 
-94 packages in `libs/ui`: components, editors, charts and complete workspaces.
+95 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -392,6 +392,7 @@
 | [`bm_globe_view`](libs/ui/bm_globe_view/) | Experimental | Interactive Earth, route profiles, tours and printable map plates |
 | [`bm_history_view`](libs/ui/bm_history_view/) | Experimental | Inspect equipment and play through registered plan revisions |
 | [`bm_schematic`](libs/ui/bm_schematic/) | App | Sections, leaders and motion for engineering drawings |
+| [`bm_schematic_view`](libs/ui/bm_schematic_view/) | App | Interactive assembly drawings, motion studies and orbit paths |
 | [`bm_strata`](libs/ui/bm_strata/) | App | Geometry for interactive terrain plates |
 | [`bm_relief`](libs/ui/bm_relief/) | App | Rasterize terrain, cut faces and marks with a shared camera and depth buffer |
 | [`bm_strata_view`](libs/ui/bm_strata_view/) | App | Orbit a survey, follow equipment and print spatial sections |
@@ -536,7 +537,7 @@
 | [`bm_audio_input`](libs/audio/bm_audio_input/) | Experimental | Capture engine with ring buffer and drift correction |
 | [`bm_audio_graph`](libs/audio/bm_audio_graph/) | Experimental | Audio processing graph |
 | [`bm_audio_dsp_pro`](libs/audio/bm_audio_dsp_pro/) | Core | EQ, compression, limiting and onset detection |
-| [`bm_sound_look`](libs/audio/bm_sound_look/) | Core | Draws a whole sound, or what an ear would notice between two versions of it |
+| [`bm_sound_look`](libs/audio/bm_sound_look/) | Core | Draws a whole sound, what an ear would notice between two versions, and how one sits among others |
 | [`bm_audio_meter`](libs/audio/bm_audio_meter/) | Core | Loudness, true peak and stereo metering |
 | [`bm_audio_lufs`](libs/audio/bm_audio_lufs/) | Experimental | Loudness measurement and normalization |
 | [`bm_audio_denoise`](libs/audio/bm_audio_denoise/) | Experimental | Noise reduction, de-essing and click removal |

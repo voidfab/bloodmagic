@@ -1,5 +1,3 @@
-import { drawDiagram } from "../previews.js";
-
 import { openMarkdown } from "../web_markdown_studio/markdown.js";
 
 const main = document.querySelector("main");
@@ -12,7 +10,6 @@ const guides = new Map(Array.from(main.querySelectorAll('a[href$=".md"]'), link 
 document.getElementById("guide-count").textContent = guides.size;
 const query = new URLSearchParams(location.search);
 const selected = query.get("read");
-const canvas = document.querySelector(".guide-hero canvas");
 const edges = document.querySelectorAll("[data-edge]");
 const reduced = query.get("reduced") === "1";
 const preset = query.get("theme") || "PostIndustrial";
@@ -35,20 +32,6 @@ function updatePreview() {
     link.href = StudioUI.catalogURL("?read=" + new URL(link.href).searchParams.get("read"), preset, reduced);
   }
   graph.href = StudioUI.catalogURL("../web_nodegraph_studio/", preset, reduced);
-  const w = canvas.clientWidth, h = canvas.clientHeight;
-  if (!w || !h) return;
-  const dpr = Math.min(devicePixelRatio, 3);
-  canvas.width = Math.round(w * dpr);
-  canvas.height = Math.round(h * dpr);
-  const ctx = canvas.getContext("2d");
-  const k = Math.min(w / 418, h / 178);
-  ctx.translate(canvas.width / 2, canvas.height / 2);
-  ctx.scale(k * dpr, k * dpr);
-  ctx.translate(-209, -125);
-  const c = StudioUI.palette;
-  drawDiagram(ctx, "nodegraph_studio", 418, 266, {
-    bg: c.bed, surface: c.face, text: c.ink, muted: c.muted, border: c.rule, accent: c.signal, accent2: c.info
-  }, .5);
 }
 
 for (const button of edges) {
@@ -61,8 +44,8 @@ if (guides.has(selected)) {
   updateNavigation();
   showGuide(guides.get(selected));
 } else {
-  new ResizeObserver(updatePreview).observe(canvas);
-  StudioUI.loadFonts().then(updatePreview);
+  updatePreview();
+  StudioUI.loadFonts();
 }
 
 // The streaming editor has a fixed source buffer. A guide can be longer.

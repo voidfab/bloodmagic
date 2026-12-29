@@ -1,5 +1,3 @@
-import { drawDiagram } from "./previews.js";
-
 const THEME_NAMES = ["Obsidian Dark", "Paper Light", "Swiss Minimal", "High Contrast", "Industrial", "Dark Aero"];
 const PRESETS = ["Obsidian", "Paper", "Swiss", "HighContrast", "PostIndustrial", "DarkAero"];
 const TOKEN_LABELS = ["bg", "surface", "surface-hi", "border", "text", "muted", "accent", "accent2"];
@@ -225,7 +223,6 @@ const SHOWCASES = [
     wgslLines: "Two sweeps of a dark hall",
     summary: "Two sweeps of a dark hall",
     metrics: [["Sweep", "2.7 M points"], ["Export", "CSV · Picture"]],
-    preview: "./covers/lidar_scan.webp",
     href: "./web_lidar_scan/",
     tagline: "A laser sweeps a hall with no light. Compare each sweep with the first and see what has moved.",
     guarantees: "Runs in the browser",
@@ -241,7 +238,6 @@ const SHOWCASES = [
     wgslLines: "One graph, one cast plate",
     summary: "One graph, one cast plate",
     metrics: [["Pictures", "Six, wired by hand"], ["Plates", "Drift, Shield, Crawler"]],
-    preview: "./covers/nodegraph_studio.webp",
     href: "./web_nodegraph_studio/",
     tagline: "Join a wire and brass grows across a cast iron plate. Drag any picture to bend the animal, deepen the cast or heat the metal.",
     guarantees: "Runs in the browser",
@@ -270,7 +266,6 @@ const SHOWCASES = [
     wgslLines: "A lens cut open, and its picture",
     summary: "A lens cut open, and its picture",
     metrics: [["Lenses", "Four prescriptions"], ["Export", "Picture"]],
-    preview: "./covers/optics_glass.webp",
     href: "./web_optics_glass/",
     tagline: "Move the glass of a real photographic lens and watch the rays, the focus and the photograph follow.",
     guarantees: "Runs in the browser",
@@ -478,7 +473,6 @@ peer_b.apply_delta(delta); // SEC-convergent`
     primitive: "bm_survey_view + bm_cartography_view + bm_coast_view + bm_globe_view + bm_galaxy_view",
     wasmSize: "2.79 MiB",
     wasmBytes: "2,927,638 B",
-    preview: "./web_map_studio/data/terrain.jpg",
     summary: "Terrain · LiDAR · Routes · PMTiles",
     metrics: [["Renderer", "Blood surface"], ["Tiles", "Raster + MVT"]],
     wgslLines: "Mount St. Helens · USGS 3DEP",
@@ -520,7 +514,6 @@ let frame = deck.lift(a, b, .Frame)`
     wgslLines: "Paper marbling in a tray",
     summary: "Paper marbling in a tray",
     metrics: [["Patterns", "Suminagashi, Ebru, Nonpareil"], ["Export", "A4 at 300 ppi"]],
-    preview: "./covers/fluid_sdf.webp",
     href: "./web_fluid_sdf/",
     tagline: "Drop ink on water, draw a stylus or comb through it, blow across the surface, then lift a print. Ink never blurs, because every edge is kept as a curve.",
     guarantees: "Runs in the browser",
@@ -536,7 +529,6 @@ let frame = deck.lift(a, b, .Frame)`
     wgslLines: "One hanging cloth, four fabrics",
     summary: "One hanging cloth, four fabrics",
     metrics: [["Points", "8,448"], ["Steps", "480 a second"]],
-    preview: "./covers/xpbd_motion.webp",
     href: "./web_xpbd_motion/",
     tagline: "Pull a hanging cloth, open its clips or send a gust through it. Silk, linen, wool and foil each have their own weight, stiffness and sheen.",
     guarantees: "Runs in the browser",
@@ -552,7 +544,6 @@ let frame = deck.lift(a, b, .Frame)`
     wgslLines: "A long-exposure sea",
     summary: "A long-exposure sea",
     metrics: [["Waves", "JONSWAP spectrum"], ["Export", "Photograph"]],
-    preview: "./covers/ocean_vol.webp",
     href: "./web_ocean_vol/",
     tagline: "Drag the sun from noon to dusk, raise the wind, and hold the shutter open for up to 30 seconds. Then save the photograph.",
     guarantees: "Runs in the browser",
@@ -568,7 +559,6 @@ let frame = deck.lift(a, b, .Frame)`
     wgslLines: "A wheel rebuilt from its sketch",
     summary: "A wheel rebuilt from its sketch",
     metrics: [["Sketch", "32 constraints"], ["Export", "STL · Picture"]],
-    preview: "./covers/cad_geom.webp",
     href: "./web_cad_geom/",
     tagline: "Drag a dimension and the compressor wheel follows. Judge its surface with zebra stripes and curvature, then weigh it.",
     guarantees: "Runs in the browser",
@@ -584,7 +574,6 @@ let frame = deck.lift(a, b, .Frame)`
     wgslLines: "Five playable instruments",
     summary: "Five playable instruments",
     metrics: [["Voices", "16"], ["Export", "WAV"]],
-    preview: "./covers/synth_rig.webp",
     href: "./web_synth_rig/",
     tagline: "Play by keyboard, touch or pointer and watch the samples that went to the speakers. Save a take as a WAV file.",
     guarantees: "Runs in the browser",
@@ -600,7 +589,6 @@ let frame = deck.lift(a, b, .Frame)`
     wgslLines: "Four real landscapes",
     summary: "Four real landscapes",
     metrics: [["Places", "4"], ["Export", "WAV"]],
-    preview: "./covers/terrain_audio.webp",
     href: "./web_terrain_audio/",
     tagline: "Drag a loop over a mountain and play the heights along it as a sound.",
     guarantees: "Runs in the browser",
@@ -616,7 +604,6 @@ let frame = deck.lift(a, b, .Frame)`
     wgslLines: "A typing element drawn in type",
     summary: "A typing element drawn in type",
     metrics: [["Characters", "88 on the ball"], ["Export", "ANSI text · Picture"]],
-    preview: "./covers/term_gfx.webp",
     href: "./web_term_gfx/",
     tagline: "Type a letter and the ball turns, tilts and strikes it. Every frame is ray traced and drawn in the characters of a terminal.",
     guarantees: "Runs in the browser",
@@ -632,7 +619,6 @@ let frame = deck.lift(a, b, .Frame)`
     wgslLines: "A robot maps a dark building",
     summary: "A robot maps a dark building",
     metrics: [["Position", "Up to 1,500 guesses"], ["Shown", "Real error beside its claim"]],
-    preview: "./covers/robotics_slam.webp",
     href: "./web_robotics_slam/",
     tagline: "Watch a robot draw the walls its laser finds and guess where it stands. Drive it, change the walls, or carry it off and see whether it finds itself.",
     guarantees: "Runs in the browser",
@@ -648,7 +634,6 @@ let frame = deck.lift(a, b, .Frame)`
     wgslLines: "A short film to grade, print and cut",
     summary: "A short film to grade, print and cut",
     metrics: [["Shots", "Four, traced live"], ["Export", "CDL, cube, EDL"]],
-    preview: "./covers/film_render.webp",
     href: "./web_film_render/",
     tagline: "Grade a short film that is traced as you watch, print it on film stock, and cut it.",
     guarantees: "Runs in the browser",
@@ -664,7 +649,6 @@ let frame = deck.lift(a, b, .Frame)`
     wgslLines: "Loudness, and what it costs",
     summary: "Loudness, and what it costs",
     metrics: [["Files", "WAV, FLAC, AIFF in"], ["Export", "24-bit WAV"]],
-    preview: "./covers/audio_master.webp",
     href: "./web_audio_master/",
     tagline: "See a piece as light, set how loud it is, and switch to the original at the same loudness. Orange is what mastering raised.",
     guarantees: "Runs in the browser",
@@ -680,7 +664,6 @@ let frame = deck.lift(a, b, .Frame)`
     wgslLines: "A short-wave band at night",
     summary: "A short-wave band at night",
     metrics: [["Listen", "AM, SSB, CW, FM"], ["Files", "I/Q in and out"]],
-    preview: "./covers/sigint_sdr.webp",
     href: "./web_sigint_sdr/",
     tagline: "Tune by hand through a band at night and hear what the waterfall shows. Measure a signal, record the band or open an I/Q file.",
     guarantees: "Runs in the browser",
@@ -696,7 +679,6 @@ let frame = deck.lift(a, b, .Frame)`
     wgslLines: "Earth and one satellite",
     summary: "Earth and one satellite",
     metrics: [["Try", "Drag the satellite"], ["Presets", "Molniya and others"]],
-    preview: "./covers/physics_sim.webp",
     href: "./web_physics_sim/",
     tagline: "Pull a satellite off course and watch where it passes over the Earth. Gravity includes the bulge at the equator, and city lights come from satellite data.",
     guarantees: "Runs in the browser",
@@ -712,7 +694,6 @@ let frame = deck.lift(a, b, .Frame)`
     wgslLines: "An RNA strand finds its shape",
     summary: "An RNA strand finds its shape",
     metrics: [["Energies", "Turner 2004"], ["Checked", "Measured structures"]],
-    preview: "./covers/genomics_bio.webp",
     href: "./web_genomics_bio/",
     tagline: "Change a letter, pull the ends or warm the strand, and watch it refold. Each molecule is scored against its measured structure, including one the model gets wrong.",
     guarantees: "Runs in the browser",
@@ -728,7 +709,6 @@ let frame = deck.lift(a, b, .Frame)`
     wgslLines: "Smoke lines in a live flow",
     summary: "Smoke lines in a live flow",
     metrics: [["Flow", "D2Q9 lattice"], ["Checked", "Drag and Strouhal number"]],
-    preview: "./covers/mech_aero.webp",
     href: "./web_mech_aero/",
     tagline: "Drag a wing until the air lets go, spin a cylinder, or draw your own shape. Lift, drag and shedding are plotted against theory and experiment.",
     guarantees: "Runs in the browser",
@@ -744,7 +724,6 @@ let frame = deck.lift(a, b, .Frame)`
     wgslLines: "Three qubits as light",
     summary: "Three qubits as light",
     metrics: [["State", "Three qubits, exact"], ["Test", "CHSH Bell inequality"]],
-    preview: "./covers/quantum_sim.webp",
     href: "./web_quantum_sim/",
     tagline: "Drag gates onto the wires to link qubits, measure one, and see what it settles for the others. A Bell test counts the results and compares them with the classical limit.",
     guarantees: "Runs in the browser",
@@ -755,14 +734,14 @@ let frame = deck.lift(a, b, .Frame)`
     cmdId: 85,
     name: "Umbra Studio",
     primitive: "bm_light_controls + bm_caustics",
-    wasmSize: "1.1 MB",
-    wasmBytes: "1,116,259 B",
+    wasmSize: "1.01 MiB",
+    wasmBytes: "1,063,485 B",
     summary: "Light · Audio · Spectrum",
     metrics: [["Input", "Score · Cassini · File"], ["Export", "PNG · WAV"]],
     wgslLines: "Blood · WASM · Web Audio",
     href: "./web_umbra_studio/",
     tagline: "Turn a dial, play the light field or inspect a recording. Trace a radio signal from Cassini and bring your own audio.",
-    guarantees: "0 WASM imports · Local decoding",
+    guarantees: "One canvas import · Local decoding",
     code: `let gain = bm_light_controls.Scale {
     low:-60.0, high:6.0, step:0.1
 }
@@ -781,15 +760,15 @@ let ok = dial.marks(
     id: "schematic_studio",
     cmdId: 83,
     name: "Schematic Studio",
-    primitive: "bm_schematic",
-    wasmSize: "20.2 KB",
-    wasmBytes: "20,660 B",
+    primitive: "bm_schematic + bm_schematic_view",
+    wasmSize: "1.26 MiB",
+    wasmBytes: "1,318,871 B",
     summary: "Assemblies · Sections · Orbits",
     metrics: [["Models", "OBJ + STL"], ["Export", "PNG · SVG · CSV · MP4"]],
     wgslLines: "Ink · X-ray · Points · Type · Relief",
     href: "./web_schematic_studio/",
-    tagline: "Deploy Perseverance, follow Cassini through Saturn’s rings or open a model from disk. Measure a moving part and print a technical sheet.",
-    guarantees: "0 WASM imports · Optional 25.8 KB MP4 writer",
+    tagline: "Play a guided tour of Perseverance or Cassini, or open your own model. Measure a moving part and print a technical sheet.",
+    guarantees: "Native Blood + WASM · One canvas import",
     code: `// Cut a three-vertex face at x = 1.
 let face: [f32; 12] = [
     0.0, 0.0, 0.0, 1.0,
@@ -807,7 +786,6 @@ let segments = bm_schematic.section(
     cmdId: 74,
     name: "Strata Studio",
     primitive: "bm_strata_view + bm_relief",
-    preview: "./web_strata_studio/cover.png",
     wasmSize: "1.58 MiB",
     wasmBytes: "1,660,791 B",
     summary: "Spatial plates · Terrain · Flow",
@@ -844,7 +822,6 @@ set_mode(0); step_studio(0.016);`
     primitive: "bm_history_studio + bm_history_view",
     wasmSize: "2.03 MiB",
     wasmBytes: "2,133,280 B",
-    preview: "./covers/history_studio.webp",
     summary: "Dated surveys · Change detection",
     metrics: [["DEMs", "27"], ["Scenes", "7"]],
     wgslLines: "Elevation · Imagery · Plans",
@@ -869,7 +846,6 @@ let days = bm_map_time.elapsed(before, after)`
     metrics: [["Studies", "04"], ["A3 print", "300 ppi"]],
     wgslLines: "Native Blood · Blood WASM",
     href: "./web_field_studies/",
-    preview: "./web_field_studies/cover.png",
     tagline: "Trace outages, slice through a volcano, compare Atlantic buoys and map package dependencies. Save your selections in Folio.",
     guarantees: "0 WASM imports · Local data · PNG · PDF",
     code: `if bm_field_studies.Studio.load(files, 1580u64, 970u64) is .Some(studio) {
@@ -914,7 +890,6 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     metrics: [["Returns", "327,263"], ["Views", "05"]],
     wgslLines: "Native Blood · Blood WASM",
     href: "./web_cloud_inspector/",
-    preview: "./web_cloud_inspector/cover.png",
     tagline: "Cut through the Bedretto tunnel, inspect a return in two views or measure a section of your own LAS or LAZ scan.",
     guarantees: "Source XYZ · Field notes · CSV · PNG · Portable ZIP",
     code: `fn crown(bytes:[u8]) -> Option<bm_cloud_section.Survey> {
@@ -935,7 +910,6 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     metrics: [["Sections", "09"], ["Stations", "8,907"]],
     wgslLines: "Native Blood · Blood WASM",
     href: "./web_trail_inspector/",
-    preview: "./web_trail_inspector/cover.png",
     tagline: "Follow Monitor Ridge to the crater rim or measure your own GPX and GeoJSON tracks against a local elevation grid.",
     guarantees: "WGS 84 distance · Local files · CSV · PNG · Portable ZIP",
     code: `fn survey(track:[u8], grid:[u8]) -> Option<bm_section_view.Scene> {
@@ -956,7 +930,6 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     metrics: [["Placements", "256"], ["Storeys", "06"]],
     wgslLines: "Native Blood · Blood WASM",
     href: "./web_layer_inspector/",
-    preview: "./web_layer_inspector/cover.png",
     tagline: "Separate the six floors of Cascade 17, isolate a storey and inspect a door, camera or sensor at its registered position.",
     guarantees: "One canvas upload import · Local drawing · Offline after load",
     code: `fn view(bytes:[u8]) -> Option<bm_blueprint_view.Frame> {
@@ -978,7 +951,6 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     metrics: [["Examples", "05"], ["Storeys", "06"]],
     wgslLines: "Native Blood · Blood WASM",
     href: "./web_project_studio/",
-    preview: "./web_project_studio/cover.png",
     tagline: "Inspect six floors over a registered survey, follow a laser flight or open a local recording. Save field notes and views in a portable project.",
     guarantees: "Shared Blood viewer · Opt-in originals · ZIP · PNG · CSV",
     code: `let layers = [
@@ -997,7 +969,6 @@ let ok = bm_map_workspace.resolve_layers(layers, mut plan)`
     cmdId: 79,
     name: "Field Signals",
     primitive: "bm_field_signals",
-    preview: "./web_signals_studio/cover.png",
     wasmSize: "1.5 MB",
     wasmBytes: "1,479,684 B",
     summary: "Weather radar · Sensor traces",
@@ -1024,7 +995,6 @@ let stats = window.envelope(t, v, mut bins)`
     wgslLines: "Sand on a bowed plate",
     summary: "Sand on a bowed plate",
     metrics: [["Computed", "64 plate modes"], ["Checked", "Published frequencies"]],
-    preview: "./covers/sparse_pde.webp",
     href: "./web_sparse_pde/",
     tagline: "Bow a metal plate and watch sand gather where it stands still. Press a finger down to change the pattern, or sweep the tone through the resonances.",
     guarantees: "Runs in the browser",
@@ -1141,8 +1111,7 @@ const state = {
   lastTs: 0,
   fpsFrames: 0,
   fpsAccum: 0,
-  fpsVal: 60,
-  animTime: 0
+  fpsVal: 60
 };
 
 function setStatus(msg) {
@@ -1387,17 +1356,11 @@ function updateStudioLinks() {
 
 function studioPlaceholder(sc) {
   return `
-    ${sc.preview ? `<img class="preview-canvas" loading="lazy" fetchpriority="low" decoding="async" alt="" src="${sc.preview}">` :
-      `<canvas class="preview-canvas" id="preview-${sc.id}" aria-hidden="true"></canvas>`}
-    <div class="preview-overlay">
-      <div class="overlay-top">
-        <span>${sc.wgslLines}</span>
-        <span>${sc.wasmBytes || sc.wasmSize || "BLOOD WASM"}</span>
-      </div>
-      <div class="overlay-cta">
-        <button class="cmd-btn btn-mount-frame" data-showcase="${sc.id}">Run here</button>
-        <a class="cmd-btn" href="${studioURL(sc)}" target="_blank" rel="noopener">Open &#8599;</a>
-      </div>
+    <img class="preview-canvas" width="1200" height="750" loading="lazy" fetchpriority="low" decoding="async" alt="" src="./covers/${sc.id}.webp">
+    <div class="preview-actions">
+      <button class="cmd-btn btn-mount-frame" data-showcase="${sc.id}" aria-label="Run ${sc.name} here">Run here</button>
+      <a class="cmd-btn" href="${studioURL(sc)}" target="_blank" rel="noopener" aria-label="Open ${sc.name} in a new tab">Open &#8599;</a>
+      <span>${sc.wasmSize ? sc.wasmSize + " WASM" : "BLOOD WASM"}</span>
     </div>`;
 }
 
@@ -1412,7 +1375,7 @@ function buildShowcaseCards() {
         <div class="card-head">
           <div class="card-title-wrap">
             <div class="card-title">${sc.name}</div>
-            <div class="card-spec"><strong>${sc.primitive}</strong> &middot; ${sc.wasmSize ? sc.wasmSize + " WASM" : "0-Import WASM"} &middot; ${sc.summary ?? sc.gpuMs + " GPU"}</div>
+            <div class="card-spec"><strong>${sc.primitive}</strong> &middot; ${sc.summary ?? sc.gpuMs + " GPU"}</div>
           </div>
           <button class="mini-btn btn-card-flip" data-showcase="${sc.id}">View code</button>
         </div>
@@ -1424,7 +1387,8 @@ function buildShowcaseCards() {
 
           <div class="stage-inspect">
             <div class="inspect-metrics">
-              <div class="inspect-cell"><div class="k">WASM Core</div><div class="v">${sc.wasmSize || "0-Import"}</div></div>
+              <div class="inspect-cell"><div class="k">WASM Core</div><div class="v">${sc.wasmBytes || sc.wasmSize || "Blood"}</div></div>
+              <div class="inspect-cell"><div class="k">Study</div><div class="v">${sc.wgslLines}</div></div>
               ${metrics.map(([label, value]) => `
                 <div class="inspect-cell"><div class="k">${label}</div><div class="v">${value}</div></div>
               `).join("")}
@@ -1830,355 +1794,6 @@ function stat(id, value, unit) {
   if (el.lastChild.textContent !== unit) el.lastChild.textContent = unit;
 }
 
-function drawMiniPreviews(t) {
-  const {bg:cBg, surface:cSurf, border:cBorder, accent:cAcc, accent2:cAcc2, text:cText} = state.themeColors;
-  const dark = StudioUI.rgb(cBg)[0] < .5;
-  const ok = dark ? colors.ok : "#206647";
-  const fault = dark ? colors.fault : "#b43151";
-  const warning = dark ? colors.warn : "#805708";
-
-  for (const sc of SHOWCASES) {
-    if (state.mountedFrames.has(sc.id)) continue;
-    const canvas = document.getElementById(`preview-${sc.id}`);
-    if (!canvas) continue;
-    const bounds = canvas.getBoundingClientRect();
-    if (bounds.top > innerHeight + 100 || bounds.bottom < -100) continue;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = canvas.clientWidth;
-    const h = canvas.clientHeight;
-    if (w <= 0 || h <= 0) continue;
-    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-      canvas.width = Math.round(w * dpr);
-      canvas.height = Math.round(h * dpr);
-    }
-    const ctx = canvas.getContext("2d");
-    ctx.save();
-    ctx.scale(dpr, dpr);
-    ctx.fillStyle = cBg;
-    ctx.fillRect(0, 0, w, h);
-
-    if (sc.id === "kinetic_board") {
-      const cols = 14, rows = 5;
-      const gx = 16, gy = 38, gw = w - 32, gh = h - 102;
-      const cw = gw / cols, ch = gh / rows;
-      const glyphStr = "BLOODMAGIC*WASM*SOLARI*WEBGPU*0*IMPORTS*60FPS*";
-      ctx.font = 'bold 11px "JetBrains Mono", monospace';
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      for (let r = 0; r < rows; r++) {
-        for (let c = 0; c < cols; c++) {
-          const x = gx + c * cw + 2;
-          const y = gy + r * ch + 2;
-          const phase = Math.sin(t * 2.2 + c * 0.4 + r * 0.7);
-          const flip = phase > 0.88 ? 0.5 : 1.0;
-          ctx.fillStyle = cSurf;
-          ctx.fillRect(x, y, cw - 4, ch - 4);
-          ctx.strokeStyle = phase > 0.88 ? cAcc : cBorder;
-          ctx.strokeRect(x, y, cw - 4, ch - 4);
-          ctx.fillStyle = cBg;
-          ctx.fillRect(x, y + (ch - 4) * 0.5, cw - 4, 1);
-          const idx = (r * cols + c + Math.floor(t * (phase > 0.85 ? 8 : 0.25))) % glyphStr.length;
-          ctx.fillStyle = (r === 0 || phase > 0.88) ? cAcc : cText;
-          ctx.save();
-          ctx.translate(x + (cw - 4) * 0.5, y + (ch - 4) * 0.5);
-          ctx.scale(1, flip);
-          ctx.fillText(glyphStr[idx], 0, 0.5);
-          ctx.restore();
-        }
-      }
-    } else if (sc.id === "patch_bay") {
-      const jacks = [];
-      for (let r = 0; r < 3; r++) {
-        for (let c = 0; c < 6; c++) {
-          const x = 32 + (c / 5) * (w - 64);
-          const y = 54 + r * 54;
-          jacks.push([x, y]);
-          ctx.fillStyle = cSurf;
-          ctx.strokeStyle = cBorder;
-          ctx.lineWidth = 1.5;
-          ctx.beginPath();
-          ctx.arc(x, y, 8, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.stroke();
-          ctx.fillStyle = cBg;
-          ctx.beginPath();
-          ctx.arc(x, y, 3.5, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-      const cables = [
-        [0, 10, cAcc, 26],
-        [2, 16, cAcc2, 34],
-        [4, 7, cAcc, 22],
-        [6, 15, cAcc2, 28]
-      ];
-      for (let i = 0; i < cables.length; i++) {
-        const [a, b, col, sag] = cables[i];
-        const [x0, y0] = jacks[a];
-        const [x1, y1] = jacks[b];
-        const sway = Math.sin(t * 2.4 + i * 1.5) * 6;
-        const mx = (x0 + x1) * 0.5 + sway;
-        const my = Math.max(y0, y1) + sag;
-        ctx.strokeStyle = col;
-        ctx.lineWidth = 2.4;
-        ctx.beginPath();
-        ctx.moveTo(x0, y0);
-        ctx.quadraticCurveTo(mx, my, x1, y1);
-        ctx.stroke();
-        const u = (t * 0.55 + i * 0.27) % 1;
-        const px = (1 - u) * (1 - u) * x0 + 2 * (1 - u) * u * mx + u * u * x1;
-        const py = (1 - u) * (1 - u) * y0 + 2 * (1 - u) * u * my + u * u * y1;
-        ctx.fillStyle = cText;
-        ctx.beginPath();
-        ctx.arc(px, py, 3, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    } else if (sc.id === "chart_studio") {
-      const mx = w * 0.5, my = 26 + (h - 54) * 0.5;
-      const qx0 = 12, qy0 = 28, qw = mx - 18, qh = my - 32;
-      const quads = [
-        [qx0, qy0], [mx + 6, qy0], [qx0, my + 4], [mx + 6, my + 4]
-      ];
-      for (const [qx, qy] of quads) {
-        ctx.fillStyle = cSurf;
-        ctx.strokeStyle = cBorder;
-        ctx.lineWidth = 1;
-        ctx.fillRect(qx, qy, qw, qh);
-        ctx.strokeRect(qx, qy, qw, qh);
-      }
-      // Q1: Streaming spline
-      ctx.strokeStyle = cAcc;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      for (let i = 0; i <= 24; i++) {
-        const u = i / 24;
-        const y = qy0 + qh * (0.52 - 0.30 * Math.sin(u * 5.2 + t * 1.8) - 0.12 * Math.cos(u * 11 - t * 2.4));
-        if (i === 0) ctx.moveTo(qx0 + 4 + u * (qw - 8), y);
-        else ctx.lineTo(qx0 + 4 + u * (qw - 8), y);
-      }
-      ctx.stroke();
-      ctx.strokeStyle = cAcc2;
-      ctx.lineWidth = 1.1;
-      ctx.beginPath();
-      for (let i = 0; i <= 24; i++) {
-        const u = i / 24;
-        const y = qy0 + qh * (0.58 - 0.22 * Math.cos(u * 4.1 + t * 1.3));
-        if (i === 0) ctx.moveTo(qx0 + 4 + u * (qw - 8), y);
-        else ctx.lineTo(qx0 + 4 + u * (qw - 8), y);
-      }
-      ctx.stroke();
-      // Q2: OHLC candles
-      const ox = mx + 6;
-      for (let i = 0; i < 10; i++) {
-        const u = (i + 0.5) / 10;
-        const v1 = 0.5 + 0.25 * Math.sin(i * 0.7 + t * 0.9);
-        const v2 = v1 + 0.14 * Math.cos(i * 1.4 - t * 1.2);
-        const bull = v2 >= v1;
-        const cx = ox + 4 + u * (qw - 8);
-        const y1 = qy0 + (1 - v1) * (qh - 8) + 4;
-        const y2 = qy0 + (1 - v2) * (qh - 8) + 4;
-        ctx.strokeStyle = bull ? ok : fault;
-        ctx.fillStyle = ctx.strokeStyle;
-        ctx.lineWidth = 1;
-        ctx.beginPath(); ctx.moveTo(cx, Math.min(y1, y2) - 4); ctx.lineTo(cx, Math.max(y1, y2) + 4); ctx.stroke();
-        ctx.fillRect(cx - 2.2, Math.min(y1, y2), 4.4, Math.max(2.5, Math.abs(y2 - y1)));
-      }
-      // Q3: Latency bars
-      const by = my + 4;
-      const bcols = [cAcc, warning, fault];
-      for (let g = 0; g < 4; g++) {
-        for (let b = 0; b < 3; b++) {
-          const frac = 0.24 + 0.22 * b + 0.16 * Math.sin(t * 1.5 + g * 1.1 + b);
-          const bh = Math.max(4, frac * (qh - 8));
-          const bx = qx0 + 6 + g * ((qw - 12) / 4) + b * 5.2;
-          ctx.fillStyle = bcols[b];
-          ctx.fillRect(bx, by + qh - 4 - bh, 4, bh);
-        }
-      }
-      // Q4: Thermal heatmap blobs
-      const hx = mx + 6, hy = my + 4;
-      const blobs = [
-        [0.32 + 0.14 * Math.cos(t * 0.8), 0.45 + 0.18 * Math.sin(t * 1.1), warning],
-        [0.68 + 0.14 * Math.sin(t * 0.7), 0.55 + 0.16 * Math.cos(t * 0.9), "#ec4899"]
-      ];
-      for (const [bu, bv, bcol] of blobs) {
-        const cx = hx + bu * qw, cy = hy + bv * qh;
-        const rg = ctx.createRadialGradient(cx, cy, 1, cx, cy, Math.min(qw, qh) * 0.42);
-        rg.addColorStop(0, bcol);
-        rg.addColorStop(1, "rgba(0,0,0,0)");
-        ctx.fillStyle = rg;
-        ctx.fillRect(hx + 1, hy + 1, qw - 2, qh - 2);
-      }
-    } else if (sc.id === "code_canvas") {
-      const gx = 16, gy = 30, gw = 34, mmW = 30;
-      const eh = h - 66;
-      ctx.fillStyle = cSurf;
-      ctx.fillRect(gx, gy, gw, eh);
-      ctx.fillRect(w - gx - mmW, gy, mmW, eh);
-      ctx.strokeStyle = cBorder;
-      ctx.lineWidth = 1;
-      ctx.strokeRect(gx, gy, w - gx * 2, eh);
-      const rows = 9;
-      const rh = eh / rows;
-      const activeR = Math.floor((t * 1.4) % rows);
-      const pal = [cAcc, "#c084fc", "#4ade80", "#fbbf24", fault, cAcc2];
-      for (let r = 0; r < rows; r++) {
-        const y = gy + r * rh;
-        if (r === activeR) {
-          ctx.fillStyle = hexAlpha(cAcc, 0.16);
-          ctx.fillRect(gx + gw, y, w - gx * 2 - gw - mmW, rh);
-        }
-        ctx.fillStyle = r === activeR ? cAcc : hexAlpha(cText, 0.45);
-        ctx.fillRect(gx + 8, y + rh * 0.42, 18, 2.5);
-        let x = gx + gw + 8 + ((r % 3) * 10);
-        for (let sIdx = 0; sIdx < 4; sIdx++) {
-          const sw = 18 + ((r * 13 + sIdx * 19) % 34);
-          if (x + sw > w - gx - mmW - 8) break;
-          ctx.fillStyle = pal[(r + sIdx) % pal.length];
-          ctx.fillRect(x, y + rh * 0.38, sw, 3.2);
-          x += sw + 6;
-        }
-      }
-      const cy = gy + activeR * rh + 2;
-      ctx.fillStyle = ok;
-      ctx.fillRect(gx + gw + 46 + Math.sin(t * 3.1) * 18, cy, 2, rh - 4);
-      for (let b = 0; b < 24; b++) {
-        const by = gy + 3 + (b / 24) * (eh - 6);
-        ctx.fillStyle = hexAlpha(cBorder, 0.85);
-        ctx.fillRect(w - gx - mmW + 3, by, 10 + ((b * 7) % 10), 2);
-        if (b % 7 === 0) {
-          ctx.fillStyle = fault;
-          ctx.fillRect(w - gx - 9, by, 5, 2.2);
-        } else if (b % 5 === 0) {
-          ctx.fillStyle = ok;
-          ctx.fillRect(w - gx - 5, by, 4, 2.2);
-        }
-      }
-    } else if (sc.id === "datagrid_studio") {
-      const gx = 14, gy = 28, gw = w - 28, gh = h - 62;
-      const hdrH = 14;
-      const pinW = Math.max(54, gw * 0.27);
-      ctx.fillStyle = cSurf;
-      ctx.fillRect(gx, gy, gw, hdrH);
-      ctx.fillStyle = hexAlpha(cAcc, 0.14);
-      ctx.fillRect(gx + pinW, gy, gw * 0.18, hdrH);
-      ctx.strokeStyle = cBorder;
-      ctx.lineWidth = 1;
-      ctx.strokeRect(gx, gy, gw, gh);
-      const rows = 7;
-      const rh = (gh - hdrH) / rows;
-      const activeR = Math.floor((t * 1.1) % rows);
-      const sevCols = [ok, warning, fault, state.themeColors.muted];
-      for (let r = 0; r < rows; r++) {
-        const ry = gy + hdrH + r * rh;
-        if (r === activeR) {
-          ctx.fillStyle = hexAlpha(cAcc, 0.18);
-          ctx.fillRect(gx + 1, ry, gw - 2, rh);
-          ctx.fillStyle = cAcc;
-          ctx.fillRect(gx + 1, ry, 2.5, rh);
-        }
-        ctx.strokeStyle = hexAlpha(cBorder, 0.45);
-        ctx.beginPath();
-        ctx.moveTo(gx, ry);
-        ctx.lineTo(gx + gw, ry);
-        ctx.stroke();
-        // Pinned NODE ID bar
-        ctx.fillStyle = r === activeR ? cAcc : hexAlpha(cText, 0.65);
-        ctx.fillRect(gx + 8, ry + rh * 0.42, pinW - 18, 2.6);
-        // Semantic status badge
-        const scIdx = (r * 3 + 1) % 4;
-        ctx.fillStyle = sevCols[scIdx];
-        ctx.fillRect(gx + pinW + 8, ry + rh * 0.34, 18, 4.5);
-        // Inline CPU progress bar
-        const bx = gx + pinW + 36;
-        const bw = Math.max(24, gw * 0.18);
-        const pct = 0.25 + 0.65 * Math.abs(Math.sin(r * 1.3 + t * 0.6));
-        ctx.fillStyle = hexAlpha(cBorder, 0.7);
-        ctx.fillRect(bx, ry + rh * 0.40, bw, 3.5);
-        ctx.fillStyle = pct > 0.75 ? fault : pct > 0.55 ? warning : ok;
-        ctx.fillRect(bx, ry + rh * 0.40, bw * pct, 3.5);
-        // Inline sparkline
-        const sx = bx + bw + 12;
-        const sw = Math.max(24, gx + gw - sx - 10);
-        ctx.strokeStyle = sevCols[scIdx];
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        for (let k = 0; k < 10; k++) {
-          const px = sx + (k / 9) * sw;
-          const py = ry + rh * (0.76 - 0.52 * (0.5 + 0.42 * Math.sin(t * 2.2 + r * 1.1 + k * 0.85)));
-          if (k === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
-        }
-        ctx.stroke();
-      }
-      ctx.strokeStyle = hexAlpha(cAcc, 0.55);
-      ctx.beginPath();
-      ctx.moveTo(gx + pinW, gy);
-      ctx.lineTo(gx + pinW, gy + gh);
-      ctx.stroke();
-    } else if (sc.id === "vector_studio") {
-      const cx = w * 0.5, cy = h * 0.45, rad = Math.min(w, h) * 0.28;
-      ctx.strokeStyle = hexAlpha(cAcc, 0.35);
-      ctx.lineWidth = 1;
-      for (let i = 0; i < 6; i++) {
-        const a0 = t * 0.5 + (i * Math.PI) / 3;
-        const a1 = a0 + Math.PI / 3;
-        ctx.beginPath();
-        ctx.moveTo(cx, cy);
-        ctx.lineTo(cx + Math.cos(a0) * rad, cy + Math.sin(a0) * rad);
-        ctx.lineTo(cx + Math.cos(a1) * rad, cy + Math.sin(a1) * rad);
-        ctx.closePath();
-        ctx.fillStyle = hexAlpha(i % 2 === 0 ? cAcc : ok, 0.20);
-        ctx.fill();
-        ctx.stroke();
-      }
-      ctx.beginPath();
-      ctx.arc(cx, cy, rad * 0.38, 0, Math.PI * 2);
-      ctx.fillStyle = cBg;
-      ctx.fill();
-      ctx.strokeStyle = cAcc;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-    } else if (sc.id === "lidar_scan") {
-      const cx = w * 0.5;
-      const cy = h * 0.45;
-      const rad = Math.min(w, h) * 0.34;
-      ctx.strokeStyle = hexAlpha(cBorder, 0.7);
-      ctx.lineWidth = 1;
-      for (let k = 1; k <= 3; k++) {
-        ctx.beginPath();
-        ctx.arc(cx, cy, (rad * k) / 3, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-      const sweep = (t * 1.4) % (Math.PI * 2);
-      ctx.beginPath();
-      ctx.moveTo(cx, cy);
-      ctx.arc(cx, cy, rad, sweep - 0.55, sweep);
-      ctx.closePath();
-      ctx.fillStyle = hexAlpha(cAcc2, 0.16);
-      ctx.fill();
-      ctx.strokeStyle = cAcc2;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(cx, cy);
-      ctx.lineTo(cx + Math.cos(sweep) * rad, cy + Math.sin(sweep) * rad);
-      ctx.stroke();
-      for (let i = 0; i < 42; i++) {
-        const ang = (i * 2.39996) % (Math.PI * 2);
-        const rr = rad * (0.28 + 0.65 * Math.abs(Math.sin(i * 1.7 + 0.5)));
-        let diff = sweep - ang;
-        while (diff < 0) diff += Math.PI * 2;
-        const decay = Math.max(0.12, 1.0 - diff / 4.2);
-        ctx.fillStyle = i % 5 === 0 ? hexAlpha(cAcc, decay) : hexAlpha(cAcc2, decay);
-        ctx.fillRect(cx + Math.cos(ang) * rr - 1.5, cy + Math.sin(ang) * rr - 1.5, 3, 3);
-      }
-    } else {
-      drawDiagram(ctx, sc.id, w, h, state.themeColors, t, sc.primitive, schedule);
-    }
-    ctx.restore();
-  }
-}
-
 // A held chart repaints on interaction or geometry changes only.
 let queued = false;
 function schedule() {
@@ -2191,7 +1806,6 @@ function tick(ts) {
   const dt = state.lastTs ? Math.min(.05, Math.max(.001, (ts - state.lastTs) / 1000)) : 1/60;
   state.lastTs = ts;
   if (!state.held) {
-    state.animTime += dt;
     state.fpsFrames++;
     state.fpsAccum += dt;
     if (state.fpsAccum >= .5) {
@@ -2207,7 +1821,6 @@ function tick(ts) {
   captureRow();
   applyThemeFromWasm(dt);
   drawTelemetryChart();
-  drawMiniPreviews(state.animTime);
 
   if (!state.held || state.blend) schedule();
   else state.lastTs = 0;
