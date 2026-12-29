@@ -88,8 +88,12 @@ async function checkGuides(page, transferTime) {
     if (url.includes("read=cartography")) {
       const modes = await page.locator('.guide-content a[href*="web_map_studio/"]').evaluateAll(links =>
         links.map(a => new URL(a.href).searchParams.get("mode")));
-      for (const mode of ["3","4","7","8","9"]) assert(modes.includes(mode), "Missing map view " + mode);
-      assert.equal(await page.locator('.guide-content a[href$="/api/bm_map_vector.html"]').count(), 1);
+      for (const mode of ["3","7","8","9"]) assert(modes.includes(mode), "Missing map view " + mode);
+      // The galaxy, the globe and the coast have pages of their own.
+      for (const view of ["galaxy", "globe", "coast"]) {
+        assert(await page.locator(`.guide-content a[href*="web_map_studio/${view}.html"]`).count(), "Missing map page " + view);
+      }
+      assert.equal(await page.locator('.guide-content a[href$="/api/bm_cartography_view.html"]').count(), 1);
     }
     if (url.includes("read=survey-control")) {
       await page.waitForSelector("#independent-checks");
