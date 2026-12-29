@@ -24,7 +24,6 @@ const StudioAvailability = (() => {
     bm_audio_io: ["web_audio_master", 0, "Open and Export"],
     bm_audio_meter: ["web_audio_master", 0, "Report"],
     bm_rf_channel: ["web_sigint_sdr", 0, "Fading of distant stations"],
-    bm_image_cv: ["web_vision_cv", 0, "Edges, corners & 2D CV"],
     bm_qr_barcode: ["web_vision_cv", 1, "Thresholding, morphology & codes"],
     bm_pdf_mini: ["web_vision_cv", 2, "Document warp & inspection"],
     bm_color_profile: ["web_vision_cv", 3, "Color science & HDR"],
@@ -42,7 +41,6 @@ const StudioAvailability = (() => {
     bm_multiwindow: "Moving tabs between OS windows needs the desktop window manager. You can try the layout in the design preview.",
     bm_platform_gpu: "Running the backend checks requires platform shader tools and a native GPU device.",
     bm_wgsl: "The build translates these shaders to several native formats. Compilation and backend validation run in the local toolchain.",
-    bm_wgsl_suite: "These shaders are compiled and checked with the local GPU toolchain. The web studios use the resulting drawing techniques.",
     bm_glass: "Compositing a translucent layer over a native scene requires a Metal host. The design preview lets you explore the panel layout."
   };
   const library = {
@@ -71,7 +69,6 @@ const StudioAvailability = (() => {
     bm_canvas: "The native canvas draws into a host surface. The design preview shows sample signals and meters.",
     bm_wm: "The window manager lives inside a desktop host. You can arrange the sample windows in the design preview.",
     bm_plugin: "Plugins register commands, widgets and themes inside a host application. A plugin registry has no interface of its own.",
-    bm_verify: "This library runs property tests and replays failing inputs in the Blood test runner.",
     bm_parallel: "The SIMD helpers process batches of data inside other components. They have no standalone interface.",
     bm_a11y: "Accessibility checks run against a host’s controls. The design preview lets you inspect token contrast.",
     bm_docgen: "The generator runs at build time. Open the API reference to see the pages it produces.",
