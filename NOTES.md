@@ -229,7 +229,7 @@ Longer notes on the studios, packages and native examples, moved here from the R
 | `libs/core/bm_mesh_io/` | Pure-Blood (`caps: []`) **zero-dep 3D/2D geometry interchange codecs**: fuzz-safe OBJ, binary/ASCII STL (overflow guard), PLY, volume/area & XSS-safe SVG (`14/14`) | `verify` |
 | `libs/ffi/bm_gpui_bridge/` | Pure-Blood (`caps: []`) **GPUI ABI v6 interop protocol**: triple-buffer swapchain w/ monotonic fences, SPSC input/command rings, `ThemeSyncPacket` & C11 header (`16/16`, `C11 OK`) | `verify` |
 | `libs/core/bm_ui_inspector_mcp/` | Pure-Blood (`caps: []`) **AI semantic widget-tree differ & MCP**: locator queries, `diff_trees`, NDJSON `ActionScript` replay & tool manifest (`14/14`) | `verify` |
-| `libs/ui/bm_dock_layout_v2/` | Pure-Blood (`caps: []`) **binary split-tree & tabbed leaf workspace**: 5-zone snap hit-test, tear-off/redock floating wins & lossless `DOCKV2 1` codec (`14/14`) | `verify` |
+| `libs/ui/bm_dock_windows/` | Pure-Blood (`caps: []`) **binary split-tree & tabbed leaf workspace**: 5-zone snap hit-test, tear-off/redock floating wins & lossless `DOCKV2 1` codec (`14/14`) | `verify` |
 | `libs/core/bm_perf_profiler/` | Pure-Blood (`caps: []`) **multi-track CPU/GPU flamegraph profiler**: p50/p95/p99 stats, budget audit, regression verdicts & Chrome Trace/CSV export (`14/14`) | `verify` |
 | `libs/core/bm_wire_rpc/` | Pure-Blood (`caps: []`) **hardened 19B framed wire RPC & JSON-RPC 2.0 mux**: Castagnoli CRC32C, sequence correlation, RTT EWMA & backpressure watermarks (`15/15`) | `verify` |
 | `libs/core/bm_crdt_state/` | Pure-Blood (`caps: []`) **convergent replicated state primitives**: `VectorClock`, PN-Counter, add-wins OR-Set & LWW-Map w/ tombstones & JSON snapshot (`15/15`) | `verify` |
