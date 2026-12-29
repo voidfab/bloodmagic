@@ -57,7 +57,7 @@ fn replace_series(mut view: bm_instruments.SignalView, move samples: Vec<f32>) -
 
 Edit `libs/ui/bm_instruments/src/signal_panel.blood` to change the layout. `LightDial.paint` and `SignalStrip.paint` also work independently on a `bm_surface.Board`. See the [native entry point](https://github.com/voidfab/bloodmagic/tree/main/examples/instruments/src) and [shared WASM entry point](https://github.com/voidfab/bloodmagic/tree/main/web/instruments_wasm/src).
 
-With Blood 0.0.24 installed, run these commands from the repo or the extracted directory.
+With Blood 0.0.26 installed, run these commands from the repo or the extracted directory.
 
 ```sh
 blood pkg fetch
