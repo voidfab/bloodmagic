@@ -101,7 +101,7 @@
     { slug: "web_map_studio", title: "Map Atlas Studio", pkg: "bm_map_tiles", desc: "Trace walking routes, measure boundaries and inspect offline vector tiles. Explore Earth, stars, field imagery, survey control and LiDAR." },
     { slug: "web_audio_master", title: "Audio Master", pkg: "bm_dynamics_master", desc: "Set how loud a piece is and hear what that costs it, with the original at the same loudness. Open your own sound and export the master." },
     { slug: "web_markdown_studio", title: "Markdown Studio", pkg: "bm_markdown", desc: "Streaming CommonMark/GFM rich-document engine." },
-    { slug: "web_nodegraph_studio", title: "NodeGraph Studio", pkg: "bm_nodegraph", desc: "Bezier DAG graph with magnetic port snapping." },
+    { slug: "web_nodegraph_studio", title: "Node Graph", pkg: "bm_graph_passes", desc: "Join a wire and brass grows across a cast iron plate. Drag any picture to bend the animal, deepen the cast or heat the metal." },
     { slug: "web_ocean_vol", title: "Slow Water", pkg: "bm_water_fft", desc: "Drag the sun from noon to dusk, raise the wind, and hold the shutter open for up to 30 seconds. Then save the photograph." },
     { slug: "web_optics_glass", title: "Lens Bench", pkg: "bm_lens", desc: "Drag the glass of a photographic lens, bend it or close the blades. The rays, the focus and the photograph follow, and one key corrects the lens again." },
     { slug: "web_overlay_studio", title: "Overlay Studio", pkg: "bm_overlay", desc: "Menus, popovers, focus-trapped modals and tooltips." },

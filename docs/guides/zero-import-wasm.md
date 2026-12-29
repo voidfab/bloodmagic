@@ -53,7 +53,6 @@ Open `http://localhost:8080/`. Use `?edges=chamfered&reduced=1` on a studio URL 
 | `docs/web_form_studio/` | `form_studio.wasm` | `21,778` |
 | `docs/web_datagrid_studio/` | `datagrid_studio.wasm` | `22,311` |
 | `docs/web_collab_studio/` | `collab_studio.wasm` | `23,923` |
-| `docs/web_nodegraph_studio/` | `nodegraph_studio.wasm` | `27,604` |
 | `docs/web_map_studio/` | `map_atlas_studio.wasm` | `31,753` |
 | `docs/web_code_canvas/` | `code_canvas.wasm` | `47,428` |
 | `docs/web_ocean_vol/` | `ocean_vol_studio.wasm` | `980,234` |
