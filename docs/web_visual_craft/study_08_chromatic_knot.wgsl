@@ -12,7 +12,13 @@ struct StageUniforms {
 
 const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
-const LOOP_S: f32 = 4.80;
+// One turn, in seconds. Rows of bright beads cross black as it turns: any faster and they flash.
+const LOOP_S: f32 = 6.40;
+// The most the speed dial adds, for the same reason.
+const FASTEST: f32 = 1.20;
+// How long a bead's light is gathered, in seconds. Each is a short stroke along its own way, so a row of them that
+// runs over a spot lights it once and not bead by bead.
+const SHUTTER: f32 = 0.050;
 
 // Coprime torus knot integers (p, q): one closed continuous curve on the Clifford torus T^2 in S^3.
 const KNOT_P: f32 = 9.0;
@@ -71,7 +77,7 @@ fn rot_zw(v: vec4<f32>, a: f32) -> vec4<f32> {
 // Uniform theta steps naturally separate into crisp jewel beads where |dP/dtheta| surges (w -> +sa)
 // and pile up additively into blazing incandescent bone-white caustic ribbons across the inner braid.
 fn eval_knot(theta: f32, t: f32, spin: f32) -> vec4<f32> {
-  let omega = (TAU / LOOP_S) * spin;
+  let omega = (TAU / LOOP_S) * (min(spin, 1.0) + (FASTEST - 1.0) * max(spin - 1.0, 0.0) / 1.5);
   let wt = omega * t;
 
   // Seamless periodic flow along the knot: advances exactly 64 sample slots over LOOP_S.
@@ -87,7 +93,7 @@ fn eval_knot(theta: f32, t: f32, spin: f32) -> vec4<f32> {
     sa * cos(KNOT_Q * th)
   );
 
-  // Smooth SO(4) tumble using exact integer harmonics of omega so t=4.80s closes seamlessly onto t=0.0s.
+  // Smooth SO(4) tumble using exact integer harmonics of omega so t=LOOP_S closes seamlessly onto t=0.0s.
   // At t=0 the throat sits horizontally symmetric across y=0; tumbling through XW/YW/ZW unfolds caustics into beads.
   let a_xw = 0.24 * sin(wt);
   let a_yw = 0.16 * sin(wt);
@@ -127,6 +133,7 @@ struct SplatOut {
   @location(1) color: vec3<f32>,
   @location(2) energy: f32,
   @location(3) coc: f32,
+  @location(4) @interpolate(flat) half_len: f32,
 };
 
 @vertex
@@ -143,7 +150,7 @@ fn vs_knot(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
   let theta = (f32(si) / f32(N_SAMPLES)) * TAU;
 
   // Pure temporal spectral dispersion on the exact same curve function.
-  let dt_disp = lam * split * 0.062;
+  let dt_disp = lam * split * 0.062 * LOOP_S / 4.80;
   let k_cur = eval_knot(theta, t + dt_disp, spin);
   let pr = project_pt(k_cur.xyz);
 
@@ -169,18 +176,27 @@ fn vs_knot(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
   // Cut-jewel optical bokeh radius scaled smoothly with perspective + circle of confusion.
   let base_rad = 5.0 + 5.2 * coc + 2.0 * depth_norm;
   let rad = base_rad * sc;
-  let px = pr.xy * 0.5 * res + vec2<f32>(qx, qy) * rad;
+  let from_px = project_pt(eval_knot(theta, t + dt_disp - 0.5 * SHUTTER, spin).xyz).xy * 0.5 * res;
+  let to_px = project_pt(eval_knot(theta, t + dt_disp + 0.5 * SHUTTER, spin).xyz).xy * 0.5 * res;
+  let way = to_px - from_px;
+  let len = length(way);
+  let along = select(vec2<f32>(1.0, 0.0), way / max(len, 1e-4), len > 1e-3);
+  let half_len = 0.5 * len / rad;
+  let local = vec2<f32>(qx * (1.0 + half_len), qy);
+  let px = pr.xy * 0.5 * res + (along * local.x + vec2<f32>(-along.y, along.x) * local.y) * rad;
   let ndc = px / (0.5 * res);
 
   // Constant emitted flux per uniform sample dtheta so additive overlap generates true incandescent caustics,
   // modulated only by photographic depth falloff & inverse-area CoC energy conservation.
   let area_norm = pow(5.0 / base_rad, 1.32);
   let veil = 0.16 + 0.84 * pow(depth_norm, 1.58);
-  let energy = 8.40 * area_norm * veil * gain;
+  // The same light, spread over the length of the stroke.
+  let energy = 8.40 * area_norm * veil * gain / (1.0 + 4.0 * half_len);
 
   var out: SplatOut;
   out.pos = vec4<f32>(ndc, 0.0, 1.0);
-  out.local = vec2<f32>(qx, qy);
+  out.local = local;
+  out.half_len = half_len;
   out.color = band_rgb(bi);
   out.energy = energy;
   out.coc = coc;
@@ -189,7 +205,8 @@ fn vs_knot(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
 
 @fragment
 fn fs_knot(in: SplatOut) -> @location(0) vec4<f32> {
-  let r2 = dot(in.local, in.local);
+  let off = vec2<f32>(max(abs(in.local.x) - in.half_len, 0.0), in.local.y);
+  let r2 = dot(off, off);
   if (r2 > 1.0) { discard; }
   let r = sqrt(r2);
 
