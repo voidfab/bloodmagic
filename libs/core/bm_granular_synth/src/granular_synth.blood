@@ -6,6 +6,10 @@ pub const MIN_GRAIN_MS: f64 = 1.0f64
 pub const MAX_GRAIN_MS: f64 = 4000.0f64
 /// Maximum supported grain scheduler density in grains per second.
 pub const MAX_DENSITY_HZ: f64 = 2000.0f64
+/// Widest loudness spread between grains in decibels.
+pub const MAX_GAIN_SPREAD_DB: f64 = 60.0f64
+/// Widest length spread between grains, in octaves either way.
+pub const MAX_SIZE_SPREAD_OCTAVES: f64 = 4.0f64
 /// Hard upper bound on simultaneous grain voices.
 pub const MAX_VOICES_LIMIT: u64 = 256u64
 /// Hard upper bound on comb/allpass delay line length in samples.
@@ -22,6 +26,7 @@ priv const TWO_PI_F64: f64 = 6.283185307179586f64
 priv const QUARTER_PI_F64: f64 = 0.7853981633974483f64
 priv const DEFAULT_SEED_FALLBACK: u64 = 0x9e3779b97f4a7c15u64
 priv const INV_2_53: f64 = 1.0f64 / 9007199254740992.0f64
+priv const DECAY_RISE: f64 = 0.02f64
 priv const MAX_FEEDBACK: f64 = 0.999f64
 priv const MAX_ALLPASS_GAIN: f64 = 0.95f64
 priv const MIN_SILENCE_AMP: f64 = 1.0e-6f64
@@ -67,6 +72,8 @@ pub enum WindowShape {
     Tukey,
     Gaussian,
     Triangle,
+    /// Sharp start and falling tail: full after the first 2 % of the grain, then down 60 dB by its end.
+    Decay,
 }
 
 /// Returns a stable lowercase identifier for `shape`.
@@ -76,6 +83,7 @@ pub fn WindowShape.as_str(shape: WindowShape) -> str {
         .Tukey => "tukey",
         .Gaussian => "gaussian",
         .Triangle => "triangle",
+        .Decay => "decay",
     }
 }
 
@@ -334,6 +342,14 @@ pub fn eval_window(
             }
         }
         .Triangle => 1.0f64 - std.f64.abs(2.0f64 * p - 1.0f64),
+        .Decay => {
+            if p < DECAY_RISE {
+                0.5f64 * (1.0f64 - std.f64.cos(PI_F64 * p / DECAY_RISE))
+            } else {
+                let fall = std.f64.pow(10.0f64, -3.0f64 * (p - DECAY_RISE) / (1.0f64 - DECAY_RISE))
+                (fall - 0.001f64) / 0.999f64
+            }
+        }
     }
     if !std.f64.is_finite(raw) {
         return .Err(.NonFiniteOutput)
@@ -497,6 +513,12 @@ pub struct GranularConfig {
     pub scrub_pos: f64,
     pub wrap_source: bool,
     pub output_limit: f64,
+    /// 0 spaces grains evenly; 1 lets them fall at random like rain. The mean stays `density_hz`.
+    pub uneven: f64 = 0.0f64,
+    /// Each grain is up to this many decibels quieter than `gain`.
+    pub gain_spread_db: f64 = 0.0f64,
+    /// Each grain is up to this many octaves shorter or longer than `grain_size_ms`.
+    pub size_spread_octaves: f64 = 0.0f64,
 }
 
 /// Returns a safe default `GranularConfig` at `sample_rate`.
@@ -561,6 +583,15 @@ pub fn GranularConfig.validate(cfg: GranularConfig) -> Result<(), GranularError>
         return .Err(.InvalidParameter)
     }
     let _ = require_unit_range(cfg.scrub_pos)?
+    let _ = require_unit_range(cfg.uneven)?
+    let gsd = require_finite(cfg.gain_spread_db)?
+    if gsd < 0.0f64 || gsd > MAX_GAIN_SPREAD_DB {
+        return .Err(.InvalidParameter)
+    }
+    let sso = require_finite(cfg.size_spread_octaves)?
+    if sso < 0.0f64 || sso > MAX_SIZE_SPREAD_OCTAVES {
+        return .Err(.InvalidParameter)
+    }
     let lim = require_finite(cfg.output_limit)?
     if lim <= 0.0f64 || lim > 128.0f64 {
         return .Err(.InvalidParameter)
@@ -632,6 +663,8 @@ pub struct GranularEngine {
     pub last_peak_db: f64,
     pub last_stereo_width: f64,
     pub scrub_phase: f64,
+    /// Share of the mean gap that must pass before the next grain; 1 when evenly spaced.
+    pub next_gap: f64 = 1.0f64,
 }
 
 priv fn clone_config(c: GranularConfig) -> GranularConfig {
@@ -655,6 +688,9 @@ priv fn clone_config(c: GranularConfig) -> GranularConfig {
         scrub_pos: c.scrub_pos,
         wrap_source: c.wrap_source,
         output_limit: c.output_limit,
+        uneven: c.uneven,
+        gain_spread_db: c.gain_spread_db,
+        size_spread_octaves: c.size_spread_octaves,
     }
 }
 
@@ -696,6 +732,7 @@ pub fn GranularEngine.reset(mut engine: GranularEngine) {
     }
     engine.rng = XorShift64.new(engine.config.seed)
     engine.spawn_phase = 0.0f64
+    engine.next_gap = 1.0f64
     engine.spawned_total = 0u64
     engine.voice_drops = 0u64
     engine.active_grains = 0u64
@@ -800,9 +837,6 @@ pub fn GranularEngine.trigger_grain(mut engine: GranularEngine) -> Result<bool, 
     if src_len == 0u64 {
         return .Err(.EmptySource)
     }
-    let dur_f = std.f64.round(engine.config.grain_size_ms * 0.001f64 * engine.config.sample_rate)
-    let dur = if dur_f < 2.0f64 { 2u64 } else { dur_f.to_u64() }
-
     let base_norm = if engine.config.freeze { engine.config.scrub_pos } else { engine.config.position }
     let pos_norm = if engine.config.position_jitter > 0.0f64 {
         let j = engine.rng.next_bipolar() * engine.config.position_jitter
@@ -840,6 +874,19 @@ pub fn GranularEngine.trigger_grain(mut engine: GranularEngine) -> Result<bool, 
         reversed = engine.rng.next_unit() < engine.config.reverse_prob
     }
 
+    // Drawn last, and only when asked for, so that a seed gives the same grains as before without them.
+    let size_ms = engine.config.grain_size_ms
+    if engine.config.size_spread_octaves > 0.0f64 {
+        let octaves = engine.rng.next_bipolar() * engine.config.size_spread_octaves
+        size_ms = clamp_f64(size_ms * std.f64.pow(2.0f64, octaves), MIN_GRAIN_MS, MAX_GRAIN_MS)
+    }
+    let grain_gain = engine.config.gain
+    if engine.config.gain_spread_db > 0.0f64 {
+        grain_gain *= std.f64.pow(10.0f64, -0.05f64 * engine.rng.next_unit() * engine.config.gain_spread_db)
+    }
+    let dur_f = std.f64.round(size_ms * 0.001f64 * engine.config.sample_rate)
+    let dur = if dur_f < 2.0f64 { 2u64 } else { dur_f.to_u64() }
+
     let max_idx = (src_len - 1u64).to_f64()
     let start_pos = pos_norm * max_idx
     let span = (dur - 1u64).to_f64() * rate
@@ -863,7 +910,7 @@ pub fn GranularEngine.trigger_grain(mut engine: GranularEngine) -> Result<bool, 
         playback_step: step,
         pan_l: pg.left,
         pan_r: pg.right,
-        gain: engine.config.gain,
+        gain: grain_gain,
         reversed: reversed,
     }
     engine.spawned_total += 1u64
@@ -876,10 +923,15 @@ pub fn GranularEngine.render_sample(mut engine: GranularEngine) -> Result<Stereo
     if engine.config.density_hz > 0.0f64 {
         engine.spawn_phase += engine.config.density_hz / engine.config.sample_rate
         let spawned_now = 0u64
-        while engine.spawn_phase >= 1.0f64 - 1.0e-12f64 && spawned_now < MAX_SPAWNS_PER_SAMPLE {
-            engine.spawn_phase -= 1.0f64
+        while engine.spawn_phase >= engine.next_gap - 1.0e-12f64 && spawned_now < MAX_SPAWNS_PER_SAMPLE {
+            engine.spawn_phase -= engine.next_gap
             if engine.spawn_phase < 0.0f64 {
                 engine.spawn_phase = 0.0f64
+            }
+            engine.next_gap = 1.0f64
+            if engine.config.uneven > 0.0f64 {
+                let wait = 0.0f64 - std.f64.ln(1.0f64 - engine.rng.next_unit())
+                engine.next_gap += engine.config.uneven * (wait - 1.0f64)
             }
             let _ = engine.trigger_grain()?
             spawned_now += 1u64
