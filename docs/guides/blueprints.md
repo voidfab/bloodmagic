@@ -251,6 +251,23 @@ Open two or more dated project exports in [Survey History](history.md#compare-pl
 | Home, +, − | Fit and zoom |
 | ? | Open help |
 
+## Import and publish drawings in Blood
+
+[`bm_plan_exchange`](../api/bm_plan_exchange.html) reads SVG and ASCII DXF in memory. Review `Sheet.skipped` and `Sheet.interpolated` before accepting a drawing. The bounds are in source units. Check a known dimension after applying the file scale. For a unitless file, use `Drawing.calibrate` from [`bm_plan_editor`](../api/bm_plan_editor.html) before exporting.
+
+```blood
+let sheet=bm_plan_exchange.vector("pump-annex.dxf",bytes)?
+let drawing=sheet.drawing()?
+let plan=bm_plan_exchange.plan_svg(drawing,0,100)?
+let model=bm_plan_exchange.model_dxf(drawing.model)?
+```
+
+The [sample DXF](../web_blueprint_studio/samples/pump-annex.dxf) uses millimetres. It spans 28 × 30.5 m and contains 14 column inserts. The reader reports one skipped text entity and one curve interpolated from fit points. Use `sheet.drawing(true)` to trace over the source. To add a level to an open drawing, call `sheet.insert(mut drawing)`. The change supports undo.
+
+- A vector file can contain up to 32 MiB, 512 layers, 80,000 paths and 120,000 spans. Nested blocks and local symbols have depth and expansion limits. External resources, scripts and DTDs are unsupported.
+- `plan_svg` stores registered coordinates in millimetres. The denominator sets the printed size. The SVG preserves visible path profiles, including vertical braces. It draws hardware as guides. Keep the project JSON to retain editable fixtures and views.
+- `wire_svg` accepts a projection with the two angles in radians and the display gap in metres. `obj` and `model_dxf` export the visible assembly in true metres with Z up. Use `Selection` to limit either format to one level or omit devices.
+
 ## Use the Blood geometry library
 
 The `bm_geo.SiteBaseline.between` function takes two local XY marks, a geodetic origin and the second longitude/latitude. It intersects the second mark’s ellipsoid normal with the origin’s tangent plane. Use `bearing_deg` with `bm_geo.SiteGrid.new`. Check `difference_m` against your own tolerances before accepting the placement.
