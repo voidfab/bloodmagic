@@ -210,15 +210,9 @@
     return [...start, indent(layers.length) + "let contrast = bm_effects.check_theme_contrast()?", ...end].join("\n");
   }
 
-  // A design preview can pass its last settings into the full studio.
-  // Keep this local to the current Storybook tab.
-  const launchSettings = new Map();
   function studioUrl(slug, mode) {
     const query = new URLSearchParams();
-    if (Number.isInteger(mode)) {
-      query.set("mode", mode);
-      for (const [key,value] of Object.entries(launchSettings.get(slug) || {})) query.set(key,value);
-    }
+    if (Number.isInteger(mode)) query.set("mode", mode);
     if (slug === "web_blueprint_studio") query.set("site", "campus");
     if (state.edges !== "square") query.set("edges", state.edges);
     if (resolvedTheme().reduced) query.set("reduced", "1");
@@ -483,11 +477,6 @@
     el("preview-hash").title = "Compare panels using the native FNV-1a reference";
     el("preview-label").textContent = StoryPreview.mount(stage, { ...story, code }, res, {
       open: () => setView("studio"), copyText, contrastRatio,
-      initial: launchSettings.get(story.studio),
-      setLaunch(settings) {
-        launchSettings.set(story.studio,settings);
-        el("btn-open-studio").href = studioUrl(story.studio, StudioAvailability.entryMode(story.name));
-      },
       onChange: () => { el("api-code").textContent = snippetFor(story, res); }
     });
   }
