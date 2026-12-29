@@ -5,7 +5,7 @@
 // not sorted: "sun" holds how much lies in each quarter of the way from the window, "all" the light off
 // every layer and "dim" what the layers let through. Twenty-eight
 // second loop. SIDE, FRONT, SIDES and BACK come from cloth_veil.blood: points along a side of the
-// cloth, and its length from the crown.
+// cloth, and its length from the crown. So do BEAT_MID, BEAT and SOLID, for the moths in the air.
 
 struct StageUniforms {
   u0: vec4<f32>, // seconds into the story, width, height, dpr
@@ -338,7 +338,7 @@ fn moth_at(vid: u32, id: u32) -> Moth {
     at += flight(id, away, s);
     fwd = normalize(mix(normalize(fwd), normalize(ahead * select(1.0, -1.0, gone == 0.0) + vec3<f32>(0.0, 1e-4, 0.0)), air));
     n = normalize(mix(n, normalize(vec3<f32>(own.x - 0.5, 0.9, own.y - 0.5)), air));
-    lift = mix(lift, 0.20 + 0.95 * sin(BM_TAU * (away * (8.0 + 3.0 * s.h.y) + s.h.z)), smoothstep(0.0, 0.15, away));
+    lift = mix(lift, BEAT_MID + BEAT * sin(BM_TAU * (away * (8.0 + 3.0 * s.h.y) + s.h.z)), smoothstep(0.0, 0.15, away));
   }
   fwd = normalize(fwd - n * dot(fwd, n) + vec3<f32>(1e-4, 0.0, 0.0));
   let aside = cross(fwd, n);
@@ -369,7 +369,7 @@ fn moth_shape(uv: vec2<f32>) -> f32 {
     let wide = 0.50 * sqrt(clamp(y / 0.22, 0.0, 1.0)) * mix(0.62, 1.0, smoothstep(0.50, 0.66, y)) * sqrt(clamp((1.0 - y) / 0.12, 0.0, 1.0));
     return wide - abs(uv.x - 2.5);
   }
-  let top = 0.72 + 0.26 * sqrt(uv.x) - 0.10 * uv.x * uv.x;
+  let top = 0.72 + 0.26 * sqrt(max(uv.x, 0.0)) - 0.10 * uv.x * uv.x;
   let under = 0.42 + 0.33 * uv.x * uv.x;
   let fore = min(min(top - uv.y, uv.y - under), (1.0 - uv.x) * 1.2 + 0.25 * (uv.y - 0.75));
   let q = (uv - vec2<f32>(0.20, 0.36)) / vec2<f32>(0.50, 0.34);
@@ -425,12 +425,17 @@ struct Covered { @location(0) colour: vec4<f32>, @builtin(sample_mask) mask: u32
     c *= 1.0 - 0.45 * smoothstep(0.05, 0.0, abs(y - 0.42 - 0.33 * in.uv.x * in.uv.x)) * step(y, 0.42 + 0.33 * in.uv.x * in.uv.x);
   } else {
     // Fur at the shoulders, rings behind.
-    c *= mix(0.26 + 0.10 * sin(in.uv.y * 70.0), 0.62, smoothstep(0.52, 0.62, in.uv.y)) * (1.0 - 0.7 * pow(abs(in.uv.x - 2.5) * 2.0, 2.0));
+    c *= mix(0.26 + 0.10 * sin(in.uv.y * 70.0), 0.62, smoothstep(0.52, 0.62, in.uv.y)) * (1.0 - 0.7 * min(pow(abs(in.uv.x - 2.5) * 2.0, 2.0), 1.0));
   }
   let sun = SUN * window_light(in.at, 0.02) * cloth_before(in.at + l * 0.05, 0.010);
   let through = max(nl, 0.0) + 0.28 * max(-nl, 0.0);
   let col = c * (sun * through * 0.42 + AIR * (0.55 + 0.45 * n.y) + 0.6 * candle(in.at, n));
-  return Covered(vec4<f32>(col, 1.0), mask);
+  // A moth in the air is blurred by its speed and lets some of the wall through. Without this the flock
+  // flashes: hundreds of dark wings cross the bright wall many times a second. More light and a closer
+  // view make each crossing stronger, so there it lets more through.
+  let sits = in.body.w * in.body.w * in.body.w;
+  let solid = mix(SOLID / pow(max(u.u1.y, 1.0) * max(u.u1.z, 1.0), 0.9), 1.0, sits);
+  return Covered(vec4<f32>(col * solid, solid), mask);
 }
 
 // The room -------------------------------------------------------------------------------

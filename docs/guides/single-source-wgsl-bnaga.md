@@ -7,8 +7,7 @@ The ten portable shaders below share a WGSL source across WebGPU, Metal, Vulkan 
 | Package | Shaders |
 | --- | --- |
 | `libs/gpu/bm_optics/shaders/` | `bm_optics.wgsl` (liquid glass refraction, Snell chromatic dispersion, Fresnel) |
-| `libs/gpu/bm_wgsl/shaders/` | `surface_card.wgsl`, `chart_primitives.wgsl`, `node_wire.wgsl`, `table_cell.wgsl` |
-| `libs/gpu/bm_wgsl_suite/shaders/` | `dock_pane.wgsl`, `form_control.wgsl`, `overlay_surface.wgsl`, `timeline_track.wgsl`, `devtools_overlay.wgsl` |
+| `libs/gpu/bm_wgsl/shaders/` | `surface_card.wgsl`, `chart_primitives.wgsl`, `node_wire.wgsl`, `table_cell.wgsl`, `dock_pane.wgsl`, `form_control.wgsl`, `overlay_surface.wgsl`, `timeline_track.wgsl`, `devtools_overlay.wgsl` |
 
 ## Four-Target Compilation Pipeline
 
@@ -35,10 +34,10 @@ Run this from the repository root on macOS with Blood 0.0.26 and the Xcode Metal
 
 ```sh
 blood run bm_wgsl_codegen.main -- --metal
-blood test bm_optics bm_wgsl bm_wgsl_suite bm_platform_gpu --timeout 180
+blood test bm_optics bm_wgsl bm_platform_gpu --timeout 180
 ```
 
-The tool reads the four core shaders and five studio shaders from their registries. It writes WGSL, Metal, SPIR-V and HLSL into the ignored `generated/` directories of `bm_wgsl` and `bm_wgsl_suite`. With `--metal` it also checks the tracked optics artifacts in `libs/gpu/bm_optics/generated` and compiles the Metal sources into nine local `.metallib` files.
+The tool reads nine shaders from the registry in `bm_wgsl`. It writes WGSL, Metal, SPIR-V and HLSL into the ignored `generated/` directory of `bm_wgsl`. With `--metal` it also checks the tracked optics artifacts in `libs/gpu/bm_optics/generated` and compiles the Metal sources into nine local `.metallib` files.
 
 Leave out `--metal` for source translation alone, which needs no Xcode tools. The tool never updates the tracked optics references.
 

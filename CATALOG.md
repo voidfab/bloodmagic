@@ -1,6 +1,6 @@
 # Package catalog
 
-484 libraries and 20 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+475 libraries and 20 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -8,7 +8,7 @@
 
 ## Core logic
 
-209 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
+204 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
 
 ### App foundations
 
@@ -32,7 +32,6 @@
 | [`bm_docgen`](libs/core/bm_docgen/) | Experimental | API documentation extractor and search index |
 | [`bm_perf_lab`](libs/core/bm_perf_lab/) | Experimental | WASM size budgets, frame budgets and visual regression gates |
 | [`bm_perf_profiler`](libs/core/bm_perf_profiler/) | Experimental | CPU and GPU flamegraphs, percentiles and Chrome Trace export |
-| [`bm_verify`](libs/core/bm_verify/) | Experimental | Property tests and model checks across the core UI packages |
 
 ### Agents and automation
 
@@ -128,8 +127,6 @@
 
 | Package | Tier | What it does |
 | --- | --- | --- |
-| [`bm_crypto_hash`](libs/core/bm_crypto_hash/) | Experimental | SHA-256, BLAKE2s, HMAC and HKDF |
-| [`bm_aead_hkdf`](libs/core/bm_aead_hkdf/) | Experimental | ChaCha20-Poly1305 and HKDF |
 | [`bm_asn1_x509`](libs/core/bm_asn1_x509/) | Experimental | ASN.1 DER and X.509 inspection |
 | [`bm_cbor_cose`](libs/core/bm_cbor_cose/) | Experimental | CBOR and COSE messages |
 | [`bm_policy_eval`](libs/core/bm_policy_eval/) | Experimental | Role and attribute access rules with explicit deny |
@@ -143,9 +140,8 @@
 | [`bm_mpeg_ts`](libs/core/bm_mpeg_ts/) | Experimental | MPEG transport streams |
 | [`bm_dash_hls`](libs/core/bm_dash_hls/) | Experimental | DASH and HLS playlists with adaptive bitrate |
 | [`bm_osc_dmx`](libs/core/bm_osc_dmx/) | Experimental | OSC, DMX512, Art-Net and sACN show control |
-| [`bm_image_cv`](libs/core/bm_image_cv/) | Experimental | Blur, gradients, thresholds, components and corners |
 | [`bm_cv_edges`](libs/core/bm_cv_edges/) | Experimental | Canny edges and corner detectors |
-| [`bm_cv_morph`](libs/core/bm_cv_morph/) | Experimental | Morphology, labelling and distance transforms |
+| [`bm_cv_morph`](libs/core/bm_cv_morph/) | Experimental | Blur, median, histograms, thresholds, morphology, labelling and distance transforms |
 | [`bm_cv_homography`](libs/core/bm_cv_homography/) | Experimental | Homography fitting, warping and phase correlation |
 | [`bm_cv_color_hdr`](libs/core/bm_cv_color_hdr/) | Experimental | Tone mapping, CLAHE, bilateral filtering and color difference |
 | [`bm_color_profile`](libs/core/bm_color_profile/) | Experimental | Color spaces, conversions, contrast and tone mapping |
@@ -270,7 +266,6 @@
 | [`bm_adsb_ais`](libs/core/bm_adsb_ais/) | Experimental | Aircraft and vessel message decoding |
 | [`bm_sdr_iq`](libs/core/bm_sdr_iq/) | Experimental | Complex baseband processing |
 | [`bm_rf_demod`](libs/core/bm_rf_demod/) | Experimental | AM, FM, PSK, QAM and FSK demodulation |
-| [`bm_rf_dsp`](libs/core/bm_rf_dsp/) | Experimental | Filters, mixing and spectrum analysis |
 | [`bm_rf_channel`](libs/core/bm_rf_channel/) | Experimental | Link budgets, fading and multipath |
 
 ### Compilers, logic and builds
@@ -332,7 +327,7 @@
 | [`bm_layout_flex`](libs/ui/bm_layout_flex/) | Experimental | Full CSS flexbox solver |
 | [`bm_layout_grid`](libs/ui/bm_layout_grid/) | Experimental | CSS grid solver with subgrid |
 | [`bm_dock`](libs/ui/bm_dock/) | Core | Split-tree docking and tab strips |
-| [`bm_dock_layout_v2`](libs/ui/bm_dock_layout_v2/) | Experimental | Docking with tear-off windows and saved layouts |
+| [`bm_dock_windows`](libs/ui/bm_dock_windows/) | Experimental | Docking with tear-off windows and saved layouts |
 | [`bm_multiwindow`](libs/ui/bm_multiwindow/) | Experimental | Multi-monitor windows and session restore |
 | [`bm_retained_ui`](libs/ui/bm_retained_ui/) | Experimental | Keyed UI tree, reconciler, focus and routing |
 | [`bm_ime_input`](libs/ui/bm_ime_input/) | Experimental | IME composition, dead keys and chords |
@@ -417,7 +412,7 @@
 
 ## Graphics
 
-87 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+84 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -426,10 +421,9 @@
 | [`metal`](libs/gpu/metal/) | Core | Typed Metal bindings for compute, raster and shared surfaces |
 | [`bm_gpu`](libs/gpu/bm_gpu/) | Core | Reusable compute surfaces and staging buffers |
 | [`bm_platform_gpu`](libs/gpu/bm_platform_gpu/) | Experimental | Cross-platform backend contract and shader validation |
-| [`bm_wgsl`](libs/gpu/bm_wgsl/) | Experimental | Four core UI shaders from one WGSL source |
+| [`bm_wgsl`](libs/gpu/bm_wgsl/) | Experimental | Nine UI shaders from one WGSL source |
 | [`bm_gpu_plan`](libs/gpu/bm_gpu_plan/) | Experimental | WebGPU passes, buffers and HDR post processing described as data |
 | [`bm_graph_passes`](libs/gpu/bm_graph_passes/) | Experimental | Which GPU passes of a node graph are due after a change |
-| [`bm_wgsl_suite`](libs/gpu/bm_wgsl_suite/) | Experimental | Five more UI shaders from one WGSL source |
 | [`bm_drape`](libs/gpu/bm_drape/) | Experimental | Cut, sewn and draped cloth on the GPU, printed as dots |
 | [`bm_tube`](libs/gpu/bm_tube/) | Experimental | Walls of picture tubes, and the light they throw, for shaders |
 | [`bm_fracture`](libs/gpu/bm_fracture/) | Experimental | A shell broken into plates that lift off and return, for shaders |
@@ -474,7 +468,7 @@
 | [`bm_light_metal`](libs/gpu/bm_light_metal/) | Experimental | Native surface for caustics and light controls |
 | [`bm_optical_lut`](libs/gpu/bm_optical_lut/) | App | Spectral, blackbody, thin-film and blue-noise tables |
 | [`bm_materials`](libs/gpu/bm_materials/) | Experimental | Seven tileable PBR materials |
-| [`bm_procedural_tex`](libs/gpu/bm_procedural_tex/) | Experimental | Procedural texture baker |
+| [`bm_procedural_tex`](libs/gpu/bm_procedural_tex/) | Experimental | Procedural texture baker. Replaced by bm_materials |
 | [`bm_looks`](libs/gpu/bm_looks/) | Experimental | HDR, ASCII, dither, CRT and LED looks |
 | [`bm_postfx`](libs/gpu/bm_postfx/) | Experimental | Bloom, tone mapping, grading and film effects |
 | [`bm_grade`](libs/gpu/bm_grade/) | Experimental | A colour grade from scene light to a film print, with its shader and CDL files |
@@ -500,11 +494,9 @@
 | [`bm_mesh_ops`](libs/gpu/bm_mesh_ops/) | Experimental | Subdivision, smoothing and decimation |
 | [`bm_lod_mesh`](libs/gpu/bm_lod_mesh/) | Experimental | Level-of-detail chains |
 | [`bm_bvh_accel`](libs/gpu/bm_bvh_accel/) | Experimental | Bounding-volume hierarchy for ray queries |
-| [`bm_csg_solid`](libs/gpu/bm_csg_solid/) | Experimental | Solid booleans on meshes |
+| [`bm_csg_solid`](libs/gpu/bm_csg_solid/) | Experimental | Solid booleans on meshes. Replaced by bm_csg_bsp |
 | [`bm_sdf3d`](libs/gpu/bm_sdf3d/) | Experimental | Signed-distance modeling and raymarching |
-| [`bm_nurbs_surf`](libs/gpu/bm_nurbs_surf/) | Experimental | NURBS surfaces and tessellation |
-| [`bm_spline_mesh`](libs/gpu/bm_spline_mesh/) | Experimental | Tubes, ribbons and swept profiles |
-| [`bm_curve_mesh`](libs/gpu/bm_curve_mesh/) | Experimental | Torus knots, ribbons and geodesic wireframes |
+| [`bm_spline_mesh`](libs/gpu/bm_spline_mesh/) | Experimental | Tubes, ribbons, swept profiles, torus knots and wire spheres |
 | [`bm_field_ops`](libs/gpu/bm_field_ops/) | Experimental | Jump-flood distance fields, normals and pixel sorting |
 | [`bm_navmesh`](libs/gpu/bm_navmesh/) | Experimental | Navigation meshes and path smoothing |
 | [`bm_decals`](libs/gpu/bm_decals/) | Experimental | Projected decals |
@@ -533,7 +525,7 @@
 
 ## Audio
 
-24 packages in `libs/audio`: capture, processing, metering and synthesis.
+23 packages in `libs/audio`: capture, processing, metering and synthesis.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -545,7 +537,6 @@
 | [`bm_audio_dsp_pro`](libs/audio/bm_audio_dsp_pro/) | Core | EQ, compression, limiting and onset detection |
 | [`bm_sound_look`](libs/audio/bm_sound_look/) | Core | Draws a whole sound, what an ear would notice between two versions, and how one sits among others |
 | [`bm_audio_meter`](libs/audio/bm_audio_meter/) | Core | Loudness, true peak and stereo metering |
-| [`bm_audio_lufs`](libs/audio/bm_audio_lufs/) | Experimental | Loudness measurement and normalization |
 | [`bm_audio_denoise`](libs/audio/bm_audio_denoise/) | Experimental | Noise reduction, de-essing and click removal |
 | [`bm_audio_reverb`](libs/audio/bm_audio_reverb/) | Experimental | Feedback-delay-network reverb |
 | [`bm_audio_vqe`](libs/audio/bm_audio_vqe/) | Experimental | Echo cancellation, beamforming and voice enhancement |
