@@ -213,6 +213,8 @@ Open a still image or drop it on the desk. Review the pixel dimensions and choos
 3. Trace perimeters with **R** and **C**, then add doors and devices with **P**. Press **1** for the assembly. Use the floor strip to compare the same reference at several elevations.
 4. Save the editable project to keep the original image, including any file metadata. Duplicated floors share one copy. Hiding an image still saves it. To leave it out of an export, choose **Remove reference** in Layers on each linked floor, then save again. The drawn geometry stays in place. SVG, OBJ and DXF exports contain linework and omit the image.
 
+Blueprint Desk checks every embedded image before replacing the open drawing, including images on hidden levels. It uses [Gray8](../api/bm_light_table.html) for the display cache only when every pixel is opaque gray. A single coloured or translucent pixel keeps the full RGBA image. Saving always preserves the original encoded bytes.
+
 Each file can be up to 32 MiB, with a maximum of 16,384 pixels per side and 33,554,432 pixels overall. A project can hold up to 75,497,472 pixels across distinct images. Embedded data is also subject to the project limits.
 
 ## Explore Cascade 17
