@@ -16,4 +16,18 @@ let picked=sheet.local(pointer)
 - `rulers`, `cross` and `corners` mark dimensions, an inspection point and the extent of a sheet.
 - `Wipe.set` changes the target. Pass a surface tick to `advance` and clip the second image to the width given by `wipe.fraction()`. Keep scheduling frames while `advance` returns true. Reduced motion switches immediately.
 
+## Compare registered drawings
+
+```blood
+let v=bm_light_table.Viewport {}
+let bounds=bm_folio.rect(-5.0,-5.0,30.0,40.0)
+let .Some(f)=v.frame(area,bounds) else {return}
+let point=f.local(pointer)
+v.zoom_at(f,pointer,1.25)
+let .Some(next)=v.frame(other,bounds) else {return}
+let linked=next.pixel(point)
+```
+
+The extent is in a common Y-up coordinate system. Its first two values give the lower left corner. Reuse the same extent, viewport and pane dimensions to keep adjacent plans at the same physical scale. `Projection.pixel` and `Projection.local` operate on absolute canvas pixels. Feed pointer deltas to `Viewport.pan` in the same units. Rebuild each projection after zooming, panning or resizing. Give an unregistered sheet its own viewport.
+
 See [the PDF picker](../bm_blueprint_desk/src/pdf_proof.blood) and the [Blueprint guide](../../../docs/guides/blueprints.md).

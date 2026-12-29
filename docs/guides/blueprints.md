@@ -4,7 +4,7 @@
 
 ## Try Blueprint Desk
 
-[Open the Blood editor](../web_blueprint_studio/desk.html) · [Registered Pump Annex](../web_blueprint_studio/desk.html?view=annex) · [PDF light table](../web_blueprint_studio/desk.html?view=sheets) · [Play the tour](../web_blueprint_studio/desk.html?tour=1) · [Start at the process hall](../web_blueprint_studio/desk.html?view=edit) · [Walk](../web_blueprint_studio/desk.html?view=walk) · [Camera](../web_blueprint_studio/desk.html?view=lens)
+[Open the Blood editor](../web_blueprint_studio/desk.html) · [Registered Pump Annex](../web_blueprint_studio/desk.html?view=annex) · [Compare three levels](../web_blueprint_studio/desk.html?view=annex&compare=1) · [PDF light table](../web_blueprint_studio/desk.html?view=sheets) · [Play the tour](../web_blueprint_studio/desk.html?tour=1) · [Start at the process hall](../web_blueprint_studio/desk.html?view=edit) · [Walk](../web_blueprint_studio/desk.html?view=walk) · [Camera](../web_blueprint_studio/desk.html?view=lens)
 
 This preview runs the same Blood drawing surface on desktop and WebAssembly. It starts with Cascade 17. Use the [full studio](../web_blueprint_studio/) for survey controls, maps and drawing sets. Save a project JSON there and open it in Desk to inspect the structure. Embedded images and site metadata are preserved in that project even when a view does not display them.
 
@@ -55,6 +55,19 @@ The example combines the ground DXF with hand-placed geometry on three sheets. I
 
 ```sh
 blood run --release blueprint_desk.main -- --query '?view=annex'
+```
+
+### Check a position across floors
+
+Open the [three plans](../web_blueprint_studio/desk.html?view=annex&compare=1) or press **5** on a drawing with several floors. The **Compare** tab is called **Stack** on a phone. Desktop windows show up to three floors. Narrow windows keep a larger drawing and the same controls for changing levels.
+
+1. Move over a plan to follow the same local X and Y through each measured level. Click or tap to pin it. A cyan crosshair marks the corresponding position on other levels. Use **Unpin** or Space to release. Hold Shift to bypass snapping. To compare a specific part of a scan, choose **Set scale** on the unmeasured floor first.
+2. Drag to pan. Use the wheel or **+** and **−** to zoom. Choose **Fit** or press **F** to restore the full extent. **H** cycles through the blueprint composite, the original reference and the trace. Source images stay in the project. Page Up and Page Down switch floors. Home and End move to the first and last.
+3. Use **View in 3D** or **Open plan** to carry a measured pin to the drawing. Use the level labels to inspect the true elevations. Separating the levels changes only the view. On a wide screen **Vertical check** shows the nearest placement by horizontal distance to its mounting point on each visible measured level. Select its tag for details.
+4. Press **5** again to compare from the same position. **Close** cancels a comparison. Outside the table, **Clear pin** or Escape removes the inspection point. Pins and panning are local to the view. The saved drawing contains the registration.
+
+```sh
+blood run --release blueprint_desk.main -- --query '?view=annex&compare=1'
 ```
 
 ### Trace a scan in Blueprint Desk
