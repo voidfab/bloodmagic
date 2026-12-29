@@ -4,7 +4,7 @@
 
 ## Try Blueprint Desk
 
-[Open the Blood editor](../web_blueprint_studio/desk.html) · [Registered Pump Annex](../web_blueprint_studio/desk.html?view=annex) · [Compare three levels](../web_blueprint_studio/desk.html?view=annex&compare=1) · [Lift plans](../web_blueprint_studio/desk.html?view=annex&lift=1) · [Guided inspection](../web_blueprint_studio/desk.html?view=annex&tour=1) · [PDF light table](../web_blueprint_studio/desk.html?view=sheets) · [Play the tour](../web_blueprint_studio/desk.html?tour=1) · [Start at the process hall](../web_blueprint_studio/desk.html?view=edit) · [Walk](../web_blueprint_studio/desk.html?view=walk) · [Camera](../web_blueprint_studio/desk.html?view=lens)
+[Open the Blood editor](../web_blueprint_studio/desk.html) · [St. Croix Island Light](../web_blueprint_studio/desk.html?view=st-croix) · [Registered Pump Annex](../web_blueprint_studio/desk.html?view=annex) · [Compare three levels](../web_blueprint_studio/desk.html?view=annex&compare=1) · [Lift plans](../web_blueprint_studio/desk.html?view=annex&lift=1) · [Guided inspection](../web_blueprint_studio/desk.html?view=annex&tour=1) · [PDF light table](../web_blueprint_studio/desk.html?view=sheets) · [Play the tour](../web_blueprint_studio/desk.html?tour=1) · [Start at the process hall](../web_blueprint_studio/desk.html?view=edit) · [Walk](../web_blueprint_studio/desk.html?view=walk) · [Camera](../web_blueprint_studio/desk.html?view=lens)
 
 This preview runs the same Blood drawing surface on desktop and WebAssembly. It starts with Cascade 17. Use the [full studio](../web_blueprint_studio/) for survey controls, maps and drawing sets. Save a project JSON there and open it in Desk to inspect the structure. Embedded images and site metadata are preserved in that project even when a view does not display them.
 
@@ -45,6 +45,41 @@ blood run --release blueprint_desk.main -- --open docs/web_blueprint_studio/samp
 blood run --release blueprint_desk.main -- --open docs/web_blueprint_studio/samples/pump-annex.pdf --all-pages --edge 3000 --project set.blueprint.json
 ```
 
+### Inspect a measured lighthouse
+
+[Open the reconstruction](../web_blueprint_studio/desk.html?view=st-croix) · [Lift all five plans](../web_blueprint_studio/desk.html?view=st-croix&lift=1) · [Compare the survey](../web_blueprint_studio/desk.html?view=st-croix&compare=1) · [Play the tour](../web_blueprint_studio/desk.html?view=st-croix&tour=1) · [Project JSON](../web_blueprint_studio/samples/st-croix.blueprint.json)
+
+Choose **File → Open St. Croix Island Light** or press **U** followed by **L**. The example downloads only when requested. The same project opens offline on desktop. It includes the scans, level registration, editable traces, doors and seven saved views. Save a copy before experimenting.
+
+1. Start in **Structure** with the building at its estimated heights. Select **Separate** to move the floors apart for inspection. Change floors with Page Up or Page Down. On the Lantern level, **Isolate** shows the gallery, hatch, lantern room and chimney cap.
+2. Use **Plan** to see the whole survey sheet. **H** cycles blueprint, original paper and trace alone. Zoom into the doors around room 105 and the west porch. Select a swing door to inspect its pivot and travel.
+3. In **Compare**, choose **Lift plans**. Stop on the stack, select a point and slide to the assembly. Select a level label to change focus. **3D** takes the pin to the vertical check. The levels carry one shared horizontal coordinate system.
+4. In **Walk**, use the brackets to move through the saved viewpoints. **Edit** lets you change the paths and placements like any other project.
+
+```sh
+blood run --release blueprint_desk.main -- --query '?view=st-croix'
+blood run --release blueprint_desk.main -- --query '?view=st-croix&lift=1' --key End --view lighthouse.png
+```
+
+#### Reading the measurements
+
+Each scan was calibrated separately from its printed 3 m bar. The bars span 326, 326, 325, 326 and 327 pixels in sheet order. The first floor sets the local origin and axis. A four-point fit with scale locked places each of the other floors. Independent checks measure discrepancies at features excluded from that fit. The coordinates in the CSV files start at the **lower left** of the included PNGs.
+
+| Moving sheet | Fixed sheet | Fit RMS | Largest independent discrepancy | Points and residuals |
+|---|---|---:|---:|---|
+| Cellar | First floor | 52 mm | 83 mm | [CSV](../web_blueprint_studio/samples/st-croix-1.csv) |
+| Second floor | First floor | 28 mm | 33 mm | [CSV](../web_blueprint_studio/samples/st-croix-3.csv) |
+| Attic | First floor | 66 mm | 251 mm | [CSV](../web_blueprint_studio/samples/st-croix-4.csv) |
+| Lantern | Attic | 23 mm | 29 mm | [CSV](../web_blueprint_studio/samples/st-croix-5.csv) |
+
+The stair enclosure on the attic sheet differs by as much as **251 mm** from the selected first-floor points. The outlines may represent different wall faces. The model preserves that discrepancy in the registration. The lantern check is relative to the attic and inherits its uncertainty. These residuals describe the chosen points on the drawings. They cannot establish the accuracy of a physical survey.
+
+The 3D reconstruction is interpretive. Walls follow simplified runs. Door positions, widths and hinges follow readings of the plan arcs. Storey elevations of −2.12, 0, 3.03, 5.18 and 8.07 m, roof profiles, hidden members, openings, trim and hardware use estimates. The drawings supply no ground control for this project. The model is unsuitable for construction or navigation.
+
+#### Drawing credits
+
+The [Historic American Buildings Survey, ME-168-A](https://www.loc.gov/item/me0163/) records St. Croix Island Lighthouse and Residence. The 1976 Acadia National Park Project sheets credit Jack W. Schafer, Arthur L. H. Edwards, Stephen A. England and Lennard A. Roberts. The [Library of Congress collection](https://www.loc.gov/resource/hhh.me0163.sheet?st=gallery) includes the originals. Sheets 1–5 are embedded as reduced grayscale drawings. Sheets 6–9 inform the elevations. See the [collection rights notice](https://www.loc.gov/rr/print/res/114_habs.html). The BloodMagic tracing, inferred geometry and viewpoints are separate work.
+
 ### Compare the Pump Annex drawings
 
 Choose **File → Open registered Pump Annex** or [inspect the assembly](../web_blueprint_studio/desk.html?view=annex). The [practice PDF](../web_blueprint_studio/samples/pump-annex.pdf) and [ground frame DXF](../web_blueprint_studio/samples/pump-annex.dxf) load on demand. Use **2** to inspect a plan. Press **H** to cycle between the drawing treatments, then **1** to see the geometry in space. Select a device or use the arrows in **Placement**. **Through lens** opens a camera viewpoint.
@@ -72,7 +107,7 @@ blood run --release blueprint_desk.main -- --query '?view=annex&compare=1'
 
 ### Lift plans into the wireframe
 
-Open the [interactive lift](../web_blueprint_studio/desk.html?view=annex&lift=1) or choose **Lift plans** in Compare. On a phone this is **Lift**. The active level and at least one other visible level need a measured scale and drawing content. The desk takes up to three adjacent measured levels in elevation order. Page Up and Page Down let you move along a taller stack.
+Open the [interactive lift](../web_blueprint_studio/desk.html?view=annex&lift=1) or choose **Lift plans** in Compare. On a phone this is **Lift**. The active level and at least one other visible level need a measured scale and drawing content. The desk raises up to five adjacent measured drawings in elevation order. Page Up and Page Down move along a taller stack. In the assembled wireframe the surrounding measured traces appear too. A level with a hidden or uncalibrated plan stays out of this view. On projects with at least four traced, registered floors the tour also isolates the highest one when it has no other dedicated stop.
 
 - Drag the timeline in either direction. **Plans** lays the drawings side by side, or vertically on narrow screens. **Stack** separates them for inspection. **Assembly** shows the stored elevations. The intermediate gaps are display offsets. The labels always show project heights.
 - Choose a position on a sheet or in the tilted view. Where sheets overlap, the selected floor takes priority. Use the level tags to change it. **Pin** (**P**) chooses the nearest placement to the centre of the stack on the active floor, or the centre itself if the floor has none. **Unpin** clears the mark.
