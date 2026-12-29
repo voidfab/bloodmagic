@@ -40,7 +40,7 @@ The browser respects the system setting for reduced motion. You can also use [in
 
 ## Build and run
 
-Use **Blood 0.0.24** from the repository root. The native host uses the toolchain's `ui.Window`. The headless renderer can also produce a screen image, a standalone chart or print files.
+Use **Blood 0.0.26** from the repository root. The native host uses the toolchain's `ui.Window`. The headless renderer can also produce a screen image, a standalone chart or print files.
 
 ```sh
 out="$(mktemp -d)"

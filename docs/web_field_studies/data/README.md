@@ -28,7 +28,7 @@ The switch positions, routes, patch panel ports and outages are a model in `bm_f
 
 ## Rebuild
 
-Run in a BloodMagic checkout with Blood 0.0.24. Use a temporary directory when comparing artifacts. The two raster commands accept the specific source layouts described above. The drifter command expects the downloaded CSV grouped by ID and ordered by time within each ID.
+Run in a BloodMagic checkout with Blood 0.0.26. Use a temporary directory when comparing artifacts. The two raster commands accept the specific source layouts described above. The drifter command expects the downloaded CSV grouped by ID and ordered by time within each ID.
 
 ```sh
 out="$(mktemp -d)"

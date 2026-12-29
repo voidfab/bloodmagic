@@ -29,7 +29,7 @@ Then open `http://localhost:8080` in a WebGPU-capable browser (Chrome, Edge, Saf
 
 ## Rebuild `kinetic_board.wasm` from Blood Source
 
-Requires `blood 0.0.24` with the `wasm32-unknown-unknown` target toolchain:
+Requires `blood 0.0.26` with the `wasm32-unknown-unknown` target toolchain:
 
 ```sh
 cd web/bm_splitflap_wasm

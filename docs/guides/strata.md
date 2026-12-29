@@ -99,7 +99,7 @@ fn relief(data:[u8]) -> bm_strata_view.Stage fails {bm_strata_view.Issue} {
 
 ## Run on the desktop
 
-From the repository root, build the example with Blood 0.0.24. Without an output option it opens a window. Use `--assets DIR` if you keep the contents of `docs` somewhere else. The desktop file chooser uses macOS. The command-line file options work without it.
+From the repository root, build the example with Blood 0.0.26. Without an output option it opens a window. Use `--assets DIR` if you keep the contents of `docs` somewhere else. The desktop file chooser uses macOS. The command-line file options work without it.
 
 ```sh
 blood build spatial_plates.main --release --opt 3 -o /tmp/spatial_plates

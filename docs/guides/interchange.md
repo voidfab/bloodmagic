@@ -98,7 +98,7 @@ fn compare_routes(bytes: [u8]) -> Option<bm_timetable.Pair> fails {bm_timetable.
 
 `Pair.tick` takes elapsed seconds. After changing one cursor directly, call `pair.follow(leader)` with 0 or 1. For an embedded chart use `bm_instruments.trace_panel` and retain its `TracePlot` for hit testing. The complete `PairView` also manages two selectors and an independent playback clock per panel. Read [the shared view](https://github.com/voidfab/bloodmagic/tree/main/libs/ui/bm_instruments/src) or [the timetable reader](https://github.com/voidfab/bloodmagic/tree/main/libs/maps/bm_timetable/src).
 
-With Blood 0.0.24, run these commands from the repo or the extracted directory.
+With Blood 0.0.26, run these commands from the repo or the extracted directory.
 
 ```sh
 blood pkg fetch

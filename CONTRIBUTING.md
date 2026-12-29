@@ -20,7 +20,7 @@ Core packages depend only on core packages, and the catalog check enforces that.
 ## Before you write a helper
 This is a Blood library. Write tools, checks and generators in Blood too, and use another language only where the docs or a browser page need it. Live I/O belongs in [bloodstream](https://github.com/voidfab/bloodstream).
 
-Look in `std` first with `blood map --sig`. Blood 0.0.24 already has:
+Look in `std` first with `blood map --sig`. Blood 0.0.26 already has:
 
 | Need | Use |
 | --- | --- |

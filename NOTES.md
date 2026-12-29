@@ -9,7 +9,7 @@ Longer notes on the studios, packages and native examples, moved here from the R
 | **KineticBoard** | `docs/web_kinetic_board/` | `bm_splitflap` | `19.1 KB` | 144-drum gravity-hinged Solari split-flap board, Futaba 14-seg VFD & 6-tube Nixie array (`splitflap.wgsl`) |
 | **PatchBay** | `docs/web_patch_bay/` | `bm_patchbay` | `19.6 KB` | Industrial patch matrix, switchable 1968 panel, touch routing, Verlet cables and Web Audio |
 | **LiDAR Scan** | `docs/web_lidar_scan/` | `bm_site_scan` + `bm_dark_survey` | `1.0 MB` | Sweep a hall with no light, aim the laser by hand, compare two sweeps and measure between two returns. |
-| **NodeGraph Studio** | `docs/web_nodegraph_studio/` | `bm_nodegraph` | `27.0 KB` | Interactive 9-node spatial DAG with magnetic Bezier wires, cycle rejection, marquee select & minimap (`nodegraph.wgsl`) |
+| **Node Graph** | `docs/web_nodegraph_studio/` | `node_graph` | `1.0 MB` | Six pictures joined by wires make a cast metal plate, with changes shown as you join or drag |
 | **Chart Studio** | `docs/web_chart_studio/` | `bm_charts` | `17.4 KB` | 4-pane GPU data-viz workbench: 256-pt streaming splines + EMA, 64-bar OHLCV candles, 8×3 spring bars & 32×16 heatmap (`charts.wgsl`) |
 | **Lens Bench** | `docs/web_optics_glass/` | `bm_lens` | `1.1 MB` | Four photographic lenses cut open. Moving glass re-traces the rays, the focus and the photograph (`web/lens_bench`). Today's catalogue glass stands in for the patents', so the Double Gauss reads 50.3 mm instead of 50.0 |
 | **Code Canvas 100K** | `docs/web_code_canvas/` | `bm_richtext` | `46.3 KB` | 100,000-line `O(1)` virtualized code & log editor with 11-kind tokenizer, spring caret, `Cmd+F` & minimap |
@@ -395,7 +395,7 @@ let rc = field.step_and_shade(uniforms, 8u64, mut stats)?
 
 ## Native example commands
 
-The native demos use macOS and Metal. Install Blood 0.0.24, the Xcode Metal tools and Python 3 (for the local web server). The capture examples also use FFmpeg. Run these commands from the repository root.
+The native demos use macOS and Metal. Install Blood 0.0.26, the Xcode Metal tools and Python 3 (for the local web server). The capture examples also use FFmpeg. Run these commands from the repository root.
 
 ```sh
 # Resolve the native workspace and generate local Metal libraries before testing.
