@@ -1,29 +1,6 @@
 // Lightweight gallery diagrams. These use the active playground theme.
 // Real modules are loaded on demand in each card's iframe.
-// Cache a single real dial face and the envelope of a four-second voice.
-// The gallery only requests the control module when this card is visible.
-let lightPreview;
-function instrumentThumbnail(ready) {
-  if (lightPreview) return lightPreview;
-  const preview = lightPreview = {};
-  import("./components/light/controls.js").then(async m => {
-    const controls = await m.loadControls();
-    const surface = document.createElement("canvas");
-    surface.width = surface.height = 384;
-    const g = surface.getContext("2d");
-    const scale = {min:-36,max:6,step:.1,value:-6};
-    m.drawDial(g,384,384,2,{
-      cursor:controls.adjust(scale,4,-6),
-      origin:controls.adjust(scale,4,0)
-    });
-    preview.face = surface;
-    preview.envelope = controls.envelope(controls.strike(1.8,2,0),192);
-    ready?.();
-  }).catch(() => { /* Vector ticks and scale stay visible offline. */ });
-  return preview;
-}
-
-export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
+export function drawDiagram(ctx, id, width, height, c, t, modules = "") {
   const {bg, surface, text, muted, border, accent, accent2} = c;
   const dark = StudioUI.rgb(bg)[0] < .5;
   const ok = dark ? StudioUI.palette.ok : "#206647";
@@ -298,94 +275,6 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     path([pin,[pin[0]+16,pin[1]-18],[384,pin[1]-18]],accent);
     rect(pin[0]-2,pin[1]-2,5,5,accent);
     label("01",362,pin[1]-26,accent,10);
-  } else if (id === "umbra_studio") {
-    const sample = instrumentThumbnail(ready);
-    ctx.save();
-    ctx.translate(94,87);
-    if (sample.face && dark) {
-      ctx.globalCompositeOperation = "screen";
-      ctx.drawImage(sample.face,-91,-91,182,182);
-    } else {
-      for (let i=0; i<=80; ++i) {
-        const angle = Math.PI*(i/80*1.5-1.25);
-        const point = r => [r*Math.cos(angle),r*Math.sin(angle)];
-        path([point(76),point(i%10?81:88)], i>56 && i<70?accent:muted,1);
-      }
-      const a=Math.PI*(1.5*30/42-1.25);
-      path([[63*Math.cos(a),63*Math.sin(a)],[91*Math.cos(a),91*Math.sin(a)]],accent,3);
-    }
-    ctx.textAlign="center";
-    label("−6.0",0,-5,text,24);
-    label("dB",0,15,muted,10);
-    ctx.restore();
-    label("OUTPUT GAIN",206,28,text,13);
-    label("48 kHz    /    STEREO",206,49,muted,10);
-    for (let k=0;k<5;k++) rect(206+47*k,67,1,63,border);
-    rect(206,98,189,1,border);
-    const progress=(t%4)/4, trace=sample.envelope;
-    if (trace) for (let k=0;k<192;k++) {
-      const i=k*2, top=98-177*trace[i+1];
-      rect(206+188*k/192,top,1,Math.max(1,98-top-177*trace[i]),k/192<progress?accent:muted);
-    }
-    rect(206+188*progress,67,1.2,63,accent);
-    label("0:00",206,148,muted,10);
-    label("0:04",367,148,muted,10);
-  } else if (id === "schematic_studio") {
-    grid();
-    const aperture = 22 + 15*Math.sin(t*.84);
-    const swing = Math.asin(aperture/64);
-    function ring(r, ink, weight = .9, x = 0, y = 0) {
-      ctx.beginPath(); ctx.arc(x,y,r,0,TAU);
-      ctx.strokeStyle = ink; ctx.lineWidth = weight; ctx.stroke();
-    }
-    ctx.save();
-    ctx.translate(121,87);
-    for (let i=0; i<120; i++) {
-      const r = i%10 ? 79 : 75;
-      rect(-.4,r,.8,82-r,i%10 ? muted : text);
-      ctx.rotate(TAU/120);
-    }
-    for (const r of [52,55,65,66,72,73]) ring(r,text,r===72?1.7:.7);
-    for (let i=0; i<12; i++) {
-      ring(3.6,muted,1,61);
-      ring(1.7,text,.8,61);
-      ctx.rotate(TAU/12);
-    }
-    // Each edge is tangent to the aperture and passes through a pin.
-    ctx.save();
-    ctx.beginPath(); ctx.arc(0,0,51,0,TAU); ctx.clip();
-    ctx.rotate(-swing);
-    const r = aperture*.77, a = r*Math.tan(Math.PI/12);
-    for (let i=0; i<12; i++) {
-      ctx.beginPath(); ctx.moveTo(-a,r); ctx.lineTo(54,r);
-      ctx.lineTo(54*Math.cos(TAU/12)-r*.5,27+r*Math.cos(TAU/12));
-      ctx.closePath();
-      ctx.fillStyle = accent+"15"; ctx.fill();
-      path([[-a,r],[54,r]],accent,1.25);
-      ctx.rotate(TAU/12);
-    }
-    ctx.restore();
-    for (const r of [5,8,14]) ring(r,text,.85,83,0);
-    for (let i=0; i<18; i++) {
-      const a = i*TAU/18;
-      path([[83+14*Math.cos(a),14*Math.sin(a)],[83+16*Math.cos(a),16*Math.sin(a)]],muted,2.4);
-    }
-    ctx.restore();
-    path([[13,87],[65,87]],muted,.7);
-    path([[121,60],[121,114]],text+"75",.7);
-    path([[145,55],[208,15],[243,15]],accent,.9);
-    rect(143,53,4,4,accent);
-    label("03   /   IRIS",254,15,accent,10);
-    label("Ø "+aperture.toFixed(1)+" mm",253,37,text,19);
-    for (let i=0; i<4; ++i) {
-      const x = 244+i*39;
-      const d = [13,9,6,12][i];
-      for (const a of [0,4,28,32,64,68]) rect(x,65+a,d,1,muted);
-      for (const a of [0,d*.36,d]) rect(x+a,65,1,69,i===2 ? accent : text);
-      if (i!==3) path([[x+d+4,99],[x+33,99]],muted,.7);
-    }
-    path([[244,141],[244,149],[373,149],[373,141]],muted,.9);
-    label("SECTION  A–A",271,162,muted,10);
   } else if (id === "blueprint_studio") {
     grid();
     // Cascade 17 ground plan and orbit. Keep card previews independent of the model bundle.

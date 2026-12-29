@@ -755,14 +755,15 @@ let frame = deck.lift(a, b, .Frame)`
     cmdId: 85,
     name: "Umbra Studio",
     primitive: "bm_light_controls + bm_caustics",
-    wasmSize: "1.1 MB",
-    wasmBytes: "1,116,259 B",
+    wasmSize: "1.01 MiB",
+    wasmBytes: "1,063,485 B",
     summary: "Light · Audio · Spectrum",
     metrics: [["Input", "Score · Cassini · File"], ["Export", "PNG · WAV"]],
     wgslLines: "Blood · WASM · Web Audio",
     href: "./web_umbra_studio/",
+    preview: "./covers/umbra_studio.webp",
     tagline: "Turn a dial, play the light field or inspect a recording. Trace a radio signal from Cassini and bring your own audio.",
-    guarantees: "0 WASM imports · Local decoding",
+    guarantees: "One canvas import · Local decoding",
     code: `let gain = bm_light_controls.Scale {
     low:-60.0, high:6.0, step:0.1
 }
@@ -781,15 +782,16 @@ let ok = dial.marks(
     id: "schematic_studio",
     cmdId: 83,
     name: "Schematic Studio",
-    primitive: "bm_schematic",
-    wasmSize: "20.2 KB",
-    wasmBytes: "20,660 B",
+    primitive: "bm_schematic + bm_schematic_view",
+    wasmSize: "1.26 MiB",
+    wasmBytes: "1,318,871 B",
     summary: "Assemblies · Sections · Orbits",
     metrics: [["Models", "OBJ + STL"], ["Export", "PNG · SVG · CSV · MP4"]],
     wgslLines: "Ink · X-ray · Points · Type · Relief",
     href: "./web_schematic_studio/",
-    tagline: "Deploy Perseverance, follow Cassini through Saturn’s rings or open a model from disk. Measure a moving part and print a technical sheet.",
-    guarantees: "0 WASM imports · Optional 25.8 KB MP4 writer",
+    preview: "./covers/schematic_studio.webp",
+    tagline: "Play a guided tour of Perseverance or Cassini, or open your own model. Measure a moving part and print a technical sheet.",
+    guarantees: "Native Blood + WASM · One canvas import",
     code: `// Cut a three-vertex face at x = 1.
 let face: [f32; 12] = [
     0.0, 0.0, 0.0, 1.0,
@@ -2173,7 +2175,7 @@ function drawMiniPreviews(t) {
         ctx.fillRect(cx + Math.cos(ang) * rr - 1.5, cy + Math.sin(ang) * rr - 1.5, 3, 3);
       }
     } else {
-      drawDiagram(ctx, sc.id, w, h, state.themeColors, t, sc.primitive, schedule);
+      drawDiagram(ctx, sc.id, w, h, state.themeColors, t, sc.primitive);
     }
     ctx.restore();
   }

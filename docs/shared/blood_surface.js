@@ -6,7 +6,7 @@ const reduced = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)");
 
 // An optional 64-bit request packs two unsigned 32-bit words, offset
 // and length. A server may ignore Range and return the whole asset.
-async function read(url, signal, range = 0n, started, size, ready) {
+async function read(url, signal, range = 0n, started, size, ready, progress) {
   const start = Number(range >> 32n), count = Number(range & 0xffffffffn);
   const span = count && `${start}-${start + count - 1}`;
   // Keep partial responses out of the whole-file cache. Some development
@@ -19,11 +19,15 @@ async function read(url, signal, range = 0n, started, size, ready) {
       !response.headers.get("Content-Range")?.startsWith("bytes " + span + "/"))) throw new Error("Unexpected byte range");
   // An optional prefix and the complete file come from one response.
   // If the full file arrives before the next frame, skip the preview.
-  if (!count && size > 0 && size <= 16777216 && response.body && globalThis.TransformStream) {
-    const prefix = new Uint8Array(size);
-    let n = 0;
+  const preview = !count && size > 0 && size <= 16777216;
+  let body = response;
+  if ((preview || progress) && response.body && globalThis.TransformStream) {
+    const prefix = preview && new Uint8Array(size);
+    const length = response.headers.has("Content-Encoding") ? 0 : Number(response.headers.get("Content-Length"));
+    let n = 0, received = 0;
     const tap = new TransformStream({ transform(chunk, output) {
-      if (n < size) {
+      progress?.(received += chunk.length, length);
+      if (prefix && n < size) {
         const part = chunk.subarray(0, size - n);
         prefix.set(part, n);
         n += part.length;
@@ -31,9 +35,9 @@ async function read(url, signal, range = 0n, started, size, ready) {
       }
       output.enqueue(chunk);
     } });
-    return new Uint8Array(await new Response(response.body.pipeThrough(tap)).arrayBuffer());
+    body = new Response(response.body.pipeThrough(tap));
   }
-  const data = new Uint8Array(await response.arrayBuffer());
+  const data = new Uint8Array(await body.arrayBuffer());
   if (count && response.status === 206 && data.length !== count) throw new Error("Incomplete byte range");
   return data;
 }
@@ -477,13 +481,20 @@ async function run() {
         if (first) early = null;
         const task = first?.task ?? new AbortController();
         pending.set(i, task);
-        const timer = setTimeout(() => task.abort(), 30000);
+        // Allow a slow transfer to finish while bytes keep arriving.
+        let last = performance.now();
+        const timer = setInterval(() => {
+          if (performance.now() - last >= 30000) task.abort();
+        }, 2000);
         const size = api.supply_prefix && api.prefix_length?.(id, i);
         const result = read(sources[i], task.signal, range, first?.reply, size, prefix => {
           if (pending.get(i) === task) send(prefix, (p, n) => api.supply_prefix(id, i, p, n));
+        }, (received, total) => {
+          last = performance.now();
+          if (pending.get(i) === task) api.file_progress?.(id, i, received, total);
         }).catch(() => empty);
         result.then(data => {
-          clearTimeout(timer);
+          clearInterval(timer);
           if (pending.get(i) !== task) return;
           pending.delete(i);
           send(data, (p, n) => api.supply(id, i, p, n));
@@ -518,7 +529,7 @@ async function run() {
   // Optional audio device. Buffer scheduling stays here. The module
   // supplies two 48 kHz planes and changes its stream ID to flush them.
   const framesPerBlock = 2048;
-  let device, stream, next, pcm, speaker;
+  let device, stream, next, pcm, speaker, waking = false, pressed = false;
   const queued = new Set();
   function flush() {
     for (const source of queued) { source.stop(); source.disconnect(); }
@@ -532,6 +543,7 @@ async function run() {
   }
   function sound() {
     if (!api.audio) return;
+    if (waking) { pressed = true; return; }
     const requested = api.audio(id);
     if (requested === stream) return;
     flush();
@@ -567,7 +579,15 @@ async function run() {
 
   // The browser starts its audio service for the first AudioContext, and the page stands still for up to
   // seconds while it does. Listing the devices starts it in the background. It asks nobody, and the list is not used.
-  if (api.audio) navigator.mediaDevices?.enumerateDevices?.().catch(() => {});
+  // A press before that is done waits for it, at most 3 seconds, so the page can show that sound is on its way.
+  const list = api.audio && navigator.mediaDevices?.enumerateDevices?.();
+  if (list) {
+    waking = true;
+    Promise.race([list, new Promise(done => setTimeout(done, 3000))]).catch(() => {}).then(() => {
+      waking = false;
+      if (pressed) sound();
+    });
+  }
 
   // Optional OS services. The module requests access, consumes raw events
   // and chooses the resolution and cadence for any video frames it needs.
@@ -785,7 +805,65 @@ async function run() {
       } finally { if (p) api.blood_free(p, limit); }
     }
   }
+  // Optional WebCodecs device. The module supplies a frame at a time,
+  // chooses the codec and consumes each encoded sample as it arrives.
+  let running = 0;
+  async function encodeVideo(job) {
+    let device, p, size, failed = false, complete = false;
+    const active = () => running === job && api.encoding(id) === job && !failed;
+    try {
+      const n = api.encoder_config(id, buffer, length);
+      const { config, count, keyEvery } = JSON.parse(new TextDecoder().decode(bytes(buffer, n)));
+      const { width, height, framerate } = config;
+      if (!(await VideoEncoder.isConfigSupported(config)).supported || !active()) return;
+      device = new VideoEncoder({
+        error() { failed = true; },
+        output(chunk, meta) {
+          if (!active()) return;
+          const data = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(data);
+          const desc = new Uint8Array(meta.decoderConfig?.description);
+          failed = !send(desc, (a, b) => send(data, (c, d) =>
+            api.encoder_packet(id, job, chunk.timestamp, chunk.type === "key", a, b, c, d)));
+        }
+      });
+      device.configure(config);
+      size = 4 * width * height;
+      p = alloc(size);
+      const time = i => Math.round(i * 1e6 / framerate);
+      for (let i = 0; i < count; i++) {
+        await new Promise(requestAnimationFrame);
+        if (!active() || !api.encoder_frame(id, job, p, size)) return;
+        const frame = new VideoFrame(bytes(p, size), { format: "RGBA", codedWidth: width, codedHeight: height,
+          timestamp: time(i), duration: time(i + 1) - time(i) });
+        try { device.encode(frame, { keyFrame: !(i % keyEvery) }); }
+        finally { frame.close(); }
+        if (device.encodeQueueSize > 6) await device.flush();
+      }
+      await device.flush();
+      complete = active();
+    } catch { failed = true; }
+    finally {
+      if (p) api.blood_free(p, size);
+      if (device && device.state !== "closed") device.close();
+      if (running === job) { running = 0; api.encoder_done(id, job, complete); }
+    }
+  }
+
   function actions() {
+    if (api.copy_link) {
+      const n = api.copy_link(id, buffer, length);
+      if (n) {
+        const url = new URL(location.href);
+        url.search = new TextDecoder().decode(bytes(buffer, n));
+        url.hash = "";
+        if (reduceFromLink) url.searchParams.set("reduced", "1");
+        if (!navigator.clipboard) api.copied(id, false);
+        else navigator.clipboard.writeText(url.href).then(() => api.copied(id, true), () => api.copied(id, false));
+      }
+    }
+    const job = api.encoding?.(id);
+    if (job && running !== job) { running = job; encodeVideo(job); }
     syncFiles();
     syncRequest();
     sound();
@@ -919,7 +997,7 @@ async function run() {
       if (event === "pointerdown") { e.preventDefault(); canvas.setPointerCapture(e.pointerId); }
       const rect = canvas.getBoundingClientRect();
       (api.contact ?? api.pointer)(id, phase, (e.clientX - rect.left) * canvas.width / rect.width,
-        (e.clientY - rect.top) * canvas.height / rect.height, e.shiftKey, e.pointerId, e.pointerType === "touch");
+        (e.clientY - rect.top) * canvas.height / rect.height, e.shiftKey || (e.button === 1 && canvas.hasAttribute("data-middle-pan")), e.pointerId, e.pointerType === "touch");
       if (event === "pointerdown") sound();
       if (event === "pointerup") { focus(); actions(); }
       speaker?.relay();

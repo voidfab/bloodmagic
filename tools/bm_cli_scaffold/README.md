@@ -70,6 +70,12 @@ The default canvas can specify `data-default="?mode=0"` and `data-entry="entry.w
 
 Use normal page links to change families. A new page starts a new instance. Keep controls that need to share in-memory data on the same surface.
 
+## Show progress for deferred files
+
+The shared loader cancels a deferred file after 30 seconds without incoming data. A long transfer can finish while bytes continue to arrive. With streaming responses, add an optional `file_progress(id:u64,slot:u32,received:u32,total:u32)` export to show how much of a file has arrived. The total is zero when the response has no usable length, including compressed responses.
+
+Use `supply` to decide when a file is ready. A byte count alone cannot establish that a transfer succeeded. A module can also request the leading bytes with `prefix_length` and receive them through `supply_prefix` to show a verified preview.
+
 ## Wrap a binary in a Mac app
 
 ```sh
