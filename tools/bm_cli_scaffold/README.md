@@ -1,6 +1,6 @@
 # bm_cli_scaffold
 
-Generate a Blood 0.0.24 project for the [BloodMagic](https://github.com/voidfab/bloodmagic) component libraries. Choose a fresh output directory for each project. The generator writes `workspace.blood` and `LICENSE` at the destination root as well as the named package.
+Generate a Blood 0.0.26 project for the [BloodMagic](https://github.com/voidfab/bloodmagic) component libraries. Choose a fresh output directory for each project. The generator writes `workspace.blood` and `LICENSE` at the destination root as well as the named package.
 
 ## Build the CLI
 
