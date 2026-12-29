@@ -31,7 +31,7 @@ Metal    Vulkan   DX12     WebGPU
 
 ## Build and verify
 
-Run this from the repository root on macOS with Blood 0.0.24 and the Xcode Metal tools. Do this before running the full native suite on a fresh checkout.
+Run this from the repository root on macOS with Blood 0.0.26 and the Xcode Metal tools. Do this before running the full native suite on a fresh checkout.
 
 ```sh
 blood run bm_wgsl_codegen.main -- --metal
