@@ -993,7 +993,7 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
       case "bm_forms": case "bm_overlay": case "bm_toast_sheet": case "bm_ime_input":
         return parameters;
       case "bm_table": case "bm_data_inspector": case "bm_grid_sheet": case "bm_a11y":
-      case "bm_devtools": case "bm_tokens": case "bm_query": case "bm_verify":
+      case "bm_devtools": case "bm_tokens": case "bm_query":
         return tokenTable;
       default:
         return story.code?.trim() ? source : null;
