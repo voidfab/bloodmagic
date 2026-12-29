@@ -33,8 +33,6 @@ If the end is meant to run into the beginning, add the line `loops`. Without it 
 
 `start FOLDER` makes a folder with a settings file that already plays and a target that it meets. Replace both. `settings` prints the layers a settings file can hold: voices, tones, noise, struck metal, bowed steel, drums, grains, and `played` for a patch of the Synth studio, written as the studio's own address. If you have a program of your own, `start FOLDER PROGRAM SOURCE` runs that instead, as `PROGRAM SETTINGS.txt NEW.wav`, and refuses to run it when it is older than its source.
 
-For water, use `Water.drop` and `Water.lap` from `bm_synth_dsp`. A drop is a bubble: its size in millimetres sets the pitch, and it must climb. Without the climb it is heard as a mallet instrument; with too much noise over it, as a crackling fire. Give every drop another size.
-
 For metal that bends, give `bowed` a `grit`: real steel sticks and slips, and without that it sings. For anything far away, give its layers a `top`, which takes the high pitches off the sound and off what it sends into the room.
 
 Build once. After that a round is a change to the text file and one run.
