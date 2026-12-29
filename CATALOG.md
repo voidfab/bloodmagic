@@ -1,6 +1,6 @@
 # Package catalog
 
-486 libraries and 20 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+487 libraries and 20 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -291,7 +291,7 @@
 
 ## Interface
 
-96 packages in `libs/ui`: components, editors, charts and complete workspaces.
+97 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -385,6 +385,7 @@
 | [`bm_iso_blueprint`](libs/ui/bm_iso_blueprint/) | App | Isometric technical drawings and exploded views |
 | [`bm_blueprint_audit`](libs/ui/bm_blueprint_audit/) | Experimental | Assembly checks and print sheets |
 | [`bm_blueprint_view`](libs/ui/bm_blueprint_view/) | App | Place devices in an exploded building |
+| [`bm_light_table`](libs/ui/bm_light_table/) | Experimental | Browse drawing sets and inspect aligned images with a magnifier |
 | [`bm_blueprint_desk`](libs/ui/bm_blueprint_desk/) | Experimental | Edit measured floor plans, orbit an assembly and walk between saved views |
 | [`bm_galaxy_view`](libs/ui/bm_galaxy_view/) | Experimental | Stellar maps, relay routes, exoplanet orbits and radius comparisons |
 | [`bm_coast_view`](libs/ui/bm_coast_view/) | Experimental | Coastal relief, linked profiles and satellite comparisons in plan and 3D |
@@ -556,7 +557,7 @@
 | [`bm_spatial_audio`](libs/audio/bm_spatial_audio/) | Experimental | Binaural audio and room acoustics |
 | [`bm_sound`](libs/audio/bm_sound/) | Experimental | Procedural soundtrack synthesis |
 | [`bm_sound_target`](libs/audio/bm_sound_target/) | Experimental | What a sound should be, written before it is made, and where a sound misses it |
-| [`bm_sound_maker`](libs/audio/bm_sound_maker/) | Experimental | Makes a sound from a short text of layers: voices, tones, noise, struck metal, drums and grains |
+| [`bm_sound_maker`](libs/audio/bm_sound_maker/) | Experimental | Makes a sound from a short text of layers: voices, tones, noise, struck and bowed metal, drums and grains |
 | [`bm_sound_blind`](libs/audio/bm_sound_blind/) | Experimental | Pictures, numbers and questions for a reader who must not know what a sound is |
 | [`bm_sound_recipe`](libs/audio/bm_sound_recipe/) | Experimental | Short text recipes of edits to a sound: EQ, dynamics, repair, fades, layers and reverb |
 | [`bm_drone`](libs/audio/bm_drone/) | Experimental | Dark ambient soundscapes |
@@ -611,7 +612,7 @@
 | [`bm_map_plans`](libs/maps/bm_map_plans/) | Core | Calibrated plans, fixtures and sections |
 | [`bm_blueprint`](libs/maps/bm_blueprint/) | Core | Registered drawings, storeys and equipment |
 | [`bm_plan_editor`](libs/maps/bm_plan_editor/) | Experimental | Trace and calibrate floor plans, place devices and undo edits |
-| [`bm_plan_exchange`](libs/maps/bm_plan_exchange/) | Experimental | Read DXF, SVG and scanned plans and export measured linework |
+| [`bm_plan_exchange`](libs/maps/bm_plan_exchange/) | Experimental | Read PDF, DXF, SVG and scanned plans and export measured linework |
 | [`bm_map_time`](libs/maps/bm_map_time/) | Experimental | Survey history and terrain change |
 | [`bm_survey_pair`](libs/maps/bm_survey_pair/) | Experimental | Register and compare dated elevations and colour imagery |
 | [`bm_plan_history`](libs/maps/bm_plan_history/) | Experimental | Compare storeys, equipment and linework across dated drawings |

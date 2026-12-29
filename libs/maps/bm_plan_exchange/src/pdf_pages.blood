@@ -1,0 +1,144 @@
+namespace bm_plan_exchange
+
+pub const MAX_PDF_BYTES:u64=67108864
+
+/// A PDF stays in memory only while selecting a page. A drawing saves
+/// the selected sheet as an independent PNG, never the whole document.
+pub struct PdfSet {
+    priv bytes:Vec<u8>
+    priv file:pdf.Doc
+    priv pages:Vec<pdf.PageInfo>
+}
+
+@derive(Copy,Eq,Show)
+pub enum PageError { File, Locked, Limit, Number, Bounds, Unsupported, Content, Blank, Image }
+
+/// Width and height after cropping and applying the page rotation.
+@derive(Copy,Eq,Show)
+pub struct PageSize {pub w:u32,pub h:u32}
+
+@derive(Copy)
+struct PageFrame {
+    size:PageSize
+    map:Affine
+    page:pdf.ObjId
+    resources:Option<pdf.ObjId>
+}
+
+fn pdf_error(e:pdf.Error) -> PageError {
+    match e {
+        .Unsupported {what}=>if what=="encrypted PDF" {.Locked} else {.Unsupported},
+        .LimitExceeded {..}|.DepthLimitExceeded=>.Limit,
+        _=>.File
+    }
+}
+
+/// Read an unlocked PDF. Page numbers in this API start at one.
+pub fn PdfSet.open(data:[u8]) -> PdfSet fails {PageError} {
+    if data.len()>MAX_PDF_BYTES {fail PageError.Limit}
+    let doc=match try pdf.parse_doc(data) {
+        .Ok(d)=>move d,
+        .Err(e)=>{fail pdf_error(e)}
+    }
+    if doc.declared_size>400000 {fail PageError.Limit}
+    let pages=match try pdf.collect_pages(data,mut doc) {
+        .Ok(p)=>move p,
+        .Err(e)=>{fail pdf_error(e)}
+    }
+    if pages.is_empty() {fail PageError.File}
+    if pages.len()>4096 {fail PageError.Limit}
+    PdfSet {bytes:data.to_vec(),file:move doc,pages:move pages}
+}
+
+pub fn PdfSet.count(s:PdfSet) -> u64 {s.pages.len()}
+
+fn PdfSet.get(s:PdfSet,dict:pdf.ObjId,key:str) -> Option<pdf.ObjId> {
+    pdf.dict_get(s.bytes,s.file.arena,s.file.objstm_pool.view_of(),dict,key)
+}
+
+fn PdfSet.lookup(mut s:PdfSet,id:pdf.ObjId) -> pdf.ObjId fails {PageError} {
+    match try pdf.resolve_obj(s.bytes,mut s.file,id) {
+        .Ok(i)=>i,
+        .Err(e)=>{fail pdf_error(e)}
+    }
+}
+
+fn PdfSet.object(s:PdfSet,id:pdf.ObjId) -> pdf.Obj {pdf.arena_get(s.file.arena,id)}
+
+fn PdfSet.label(s:PdfSet,span:pdf.ByteSpan) -> str fails {PageError} {
+    if span.len>512 {fail PageError.Limit}
+    pdf.span_to_str_lossy(s.bytes,s.file.arena.pool(),s.file.objstm_pool.view_of(),span)
+}
+
+fn PdfSet.value(mut s:PdfSet,id:pdf.ObjId) -> f64 fails {PageError} {
+    let i=s.lookup(id)?
+    let n=match s.object(i) {
+        .Int(v)=>v.to_f64(),
+        .Real(t)=>{
+            let .Ok(v)=try std.num.parse_f64(s.label(t)?) else {fail PageError.File}
+            v
+        },
+        _=>{fail PageError.File}
+    }
+    if !(std.f64.abs(n)<=1e12) {fail PageError.Bounds}
+    n
+}
+
+fn PdfSet.box_values(mut s:PdfSet,id:pdf.ObjId) -> [f64;4] fails {PageError} {
+    let i=s.lookup(id)?
+    let .Array {start,len}=s.object(i) else {fail PageError.Bounds}
+    if len!=4 {fail PageError.Bounds}
+    let a=[0.0f64;4]
+    for j in 0u64..4 {
+        let item=s.file.arena.items()[start.to_u64()+j]
+        a[j]=s.value(item)?
+    }
+    [std.f64.min(a[0],a[2]),std.f64.min(a[1],a[3]),std.f64.max(a[0],a[2]),std.f64.max(a[1],a[3])]
+}
+
+// The long edge is a request. Keep the same aspect ratio on a large
+// architectural sheet and stay below the portable Folio surface limit.
+fn page_frame(bounds:[f64;4],angle:i64,edge:u32,page:pdf.ObjId,
+        resources:Option<pdf.ObjId>) -> PageFrame fails {PageError} {
+    if edge==0 || edge>8192 {fail PageError.Limit}
+    let x=bounds[0]
+    let y=bounds[1]
+    let w=bounds[2]-x
+    let h=bounds[3]-y
+    if !(w>=0.001 && h>=0.001 && w<=1e8 && h<=1e8) || angle%90!=0 {fail PageError.Bounds}
+    let turn=((angle%360)+360)%360
+    let k=std.f64.min(edge.to_f64()/std.f64.max(w,h),std.f64.sqrt(23983616.0/(w*h)))
+    let pw=std.num.max(1u32,std.f64.ceil(w*k-1e-9).to_u32())
+    let ph=std.num.max(1u32,std.f64.ceil(h*k-1e-9).to_u32())
+    let size=if turn==90 || turn==270 {PageSize {w:ph,h:pw}} else {PageSize {w:pw,h:ph}}
+    let map=match turn {
+        0=>Affine {a:k,d: -k,e: -x*k,f:bounds[3]*k},
+        90=>Affine {a:0.0,b:k,c:k,d:0.0,e: -y*k,f: -x*k},
+        180=>Affine {a: -k,d:k,e:bounds[2]*k,f: -y*k},
+        _=>Affine {a:0.0,b: -k,c: -k,d:0.0,e:bounds[3]*k,f:bounds[2]*k}
+    }
+    PageFrame {size,map,page,resources}
+}
+
+fn PdfSet.frame(mut s:PdfSet,number:u64,edge:u32) -> PageFrame fails {PageError} {
+    if number==0 || number>s.pages.len() {fail PageError.Number}
+    let info=s.pages[number-1]
+    let .Some(media)=info.inh_mediabox else {fail PageError.Bounds}
+    let bounds=s.box_values(media)?
+    if info.inh_cropbox is .Some(crop) {
+        let view=s.box_values(crop)?
+        bounds[0]=std.f64.max(bounds[0],view[0])
+        bounds[1]=std.f64.max(bounds[1],view[1])
+        bounds[2]=std.f64.min(bounds[2],view[2])
+        bounds[3]=std.f64.min(bounds[3],view[3])
+    }
+    let angle=if info.inh_rotate is .Some(v) {v} else {0i64}
+    let .Ok(page)=try pdf.get_obj(s.bytes,mut s.file,info.obj_num) else {fail PageError.File}
+    page_frame(bounds,angle,edge,page,info.inh_resources)?
+}
+
+/// Actual pixel dimensions for a given long edge, up to 8192 px and 24 MP.
+pub fn PdfSet.size(mut s:PdfSet,number:u64,edge:u32) -> PageSize fails {PageError} {
+    let f=s.frame(number,edge)?
+    f.size
+}
