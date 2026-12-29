@@ -49,9 +49,9 @@ In [Blueprint Studio](../web_blueprint_studio/), open **Site**, select **Process
 
 ### While a map opens
 
-The Seattle and Puget Sound examples send the opening tiles ahead of the rest of the map. You can start working when the route or study area appears. The desktop footer shows how much has arrived. Zooming out may reveal cells that are still loading. The full archive and print plate become available after the transfer finishes.
+The Seattle and Puget Sound examples send the opening tiles ahead of the rest of the map. The initial screen counts received bytes and shows a percentage when the server provides the file length. You can start working when the route or study area appears. The desktop footer tracks the remaining download. Zooming out may reveal cells that are still loading. The full archive and print plate become available after the transfer finishes.
 
-If the connection breaks, use **Retry**. The viewer keeps your edits and checks the bytes it already received before adding the rest. Reopening with a different camera may need the full file before the first draw.
+The download can take longer than 30 seconds while data keeps arriving. If no data arrives for 30 seconds, use **Retry**. The viewer keeps your edits and checks the bytes it already received before adding the rest. Reopening with a different camera may need the full file before the first draw.
 
 ## Inspect an archive
 

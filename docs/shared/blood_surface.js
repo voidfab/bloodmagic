@@ -6,7 +6,7 @@ const reduced = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)");
 
 // An optional 64-bit request packs two unsigned 32-bit words, offset
 // and length. A server may ignore Range and return the whole asset.
-async function read(url, signal, range = 0n, started, size, ready) {
+async function read(url, signal, range = 0n, started, size, ready, progress) {
   const start = Number(range >> 32n), count = Number(range & 0xffffffffn);
   const span = count && `${start}-${start + count - 1}`;
   // Keep partial responses out of the whole-file cache. Some development
@@ -19,11 +19,15 @@ async function read(url, signal, range = 0n, started, size, ready) {
       !response.headers.get("Content-Range")?.startsWith("bytes " + span + "/"))) throw new Error("Unexpected byte range");
   // An optional prefix and the complete file come from one response.
   // If the full file arrives before the next frame, skip the preview.
-  if (!count && size > 0 && size <= 16777216 && response.body && globalThis.TransformStream) {
-    const prefix = new Uint8Array(size);
-    let n = 0;
+  const preview = !count && size > 0 && size <= 16777216;
+  let body = response;
+  if ((preview || progress) && response.body && globalThis.TransformStream) {
+    const prefix = preview && new Uint8Array(size);
+    const length = response.headers.has("Content-Encoding") ? 0 : Number(response.headers.get("Content-Length"));
+    let n = 0, received = 0;
     const tap = new TransformStream({ transform(chunk, output) {
-      if (n < size) {
+      progress?.(received += chunk.length, length);
+      if (prefix && n < size) {
         const part = chunk.subarray(0, size - n);
         prefix.set(part, n);
         n += part.length;
@@ -31,9 +35,9 @@ async function read(url, signal, range = 0n, started, size, ready) {
       }
       output.enqueue(chunk);
     } });
-    return new Uint8Array(await new Response(response.body.pipeThrough(tap)).arrayBuffer());
+    body = new Response(response.body.pipeThrough(tap));
   }
-  const data = new Uint8Array(await response.arrayBuffer());
+  const data = new Uint8Array(await body.arrayBuffer());
   if (count && response.status === 206 && data.length !== count) throw new Error("Incomplete byte range");
   return data;
 }
@@ -477,13 +481,20 @@ async function run() {
         if (first) early = null;
         const task = first?.task ?? new AbortController();
         pending.set(i, task);
-        const timer = setTimeout(() => task.abort(), 30000);
+        // Allow a slow transfer to finish while bytes keep arriving.
+        let last = performance.now();
+        const timer = setInterval(() => {
+          if (performance.now() - last >= 30000) task.abort();
+        }, 2000);
         const size = api.supply_prefix && api.prefix_length?.(id, i);
         const result = read(sources[i], task.signal, range, first?.reply, size, prefix => {
           if (pending.get(i) === task) send(prefix, (p, n) => api.supply_prefix(id, i, p, n));
+        }, (received, total) => {
+          last = performance.now();
+          if (pending.get(i) === task) api.file_progress?.(id, i, received, total);
         }).catch(() => empty);
         result.then(data => {
-          clearTimeout(timer);
+          clearInterval(timer);
           if (pending.get(i) !== task) return;
           pending.delete(i);
           send(data, (p, n) => api.supply(id, i, p, n));

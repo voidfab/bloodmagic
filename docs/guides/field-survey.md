@@ -162,7 +162,7 @@ fn crater_pixel() -> Option<bm_geo.XY> fails { bm_map_tiles.Error } {
 }
 ```
 
-Run the offline example from the repository root with Blood 0.0.19. It reads small archives into memory. With no arguments it extracts the same 945 samples shown on the opening map.
+Run the offline example from the repository root with the Blood version pinned in `workspace.blood`. It reads small archives into memory. With no arguments it extracts the same 945 samples shown on the opening map.
 
 ```sh
 blood build field_survey.main --dev -o /tmp/field_survey
