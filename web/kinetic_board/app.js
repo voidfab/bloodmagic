@@ -77,7 +77,7 @@ function buildGlyphAtlasCanvas() {
   return c;
 }
 
-class SolariAudioEngine {
+class FlapAudioEngine {
   constructor() {
     this.ctx = null;
     this.enabled = false;
@@ -506,7 +506,7 @@ class Canvas2DFallbackRenderer {
     ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, STAGE_W, STAGE_H);
 
-    // 2. Heavy Solari steel departure board chassis
+    // 2. Heavy split-flap steel departure board chassis
     const fx = LAYOUT.boardX - 36;
     const fy = LAYOUT.boardY - 16;
     const fw = LAYOUT.boardW + 72;
@@ -830,7 +830,7 @@ async function boot() {
   const telemPtr = wasm.get_clack_events() >>> 0;
   const customBufPtr = wasm.get_custom_buf_ptr() >>> 0;
 
-  // Build shared condensed DIN Solari glyph atlas
+  // Build shared condensed DIN split-flap glyph atlas
   const atlasCanvas = buildGlyphAtlasCanvas();
 
   // 2. Initialize WebGPU (with automatic high-craft Canvas2D fallback)
@@ -848,7 +848,7 @@ async function boot() {
     renderer = new Canvas2DFallbackRenderer(canvas, atlasCanvas);
   }
 
-  const audio = new SolariAudioEngine();
+  const audio = new FlapAudioEngine();
   const state = {
     timeS: 0,
     alertMix: 0,
@@ -979,7 +979,7 @@ async function boot() {
     const nixieF32 = new Float32Array(buf, nixiePtr, 32);
     const telemF32 = new Float32Array(buf, telemPtr, 32);
 
-    // 3. Trigger live stereo WebAudio Solari clacks & Nixie relay ticks directly from Blood WASM
+    // 3. Trigger live stereo WebAudio split-flap clacks & Nixie relay ticks directly from Blood WASM
     if (audio.enabled) {
       if (impacts > 0) {
         const spawns = Math.min(impacts, 6);

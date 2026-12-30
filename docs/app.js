@@ -101,10 +101,10 @@ pub fn step_editor(dt_ms: f32) -> u32 {
   },
   {
     id: 7, title: "bm_splitflap", cat: 1, layer: "Viz & Showcase",
-    desc: "144-drum gravity-hinged Solari split-flap board, 14-seg Futaba VFD & 6-tube Nixie array.",
+    desc: "144-drum gravity-hinged split-flap board, 14-seg Futaba VFD & 6-tube Nixie array.",
     memory: "16 KB BSS / 19.1 KB WASM", targets: "Metal + WebGPU WGSL",
     showcaseId: "kinetic_board",
-    code: `// bm_splitflap — 6x24 Solari split-flap physics + 14-seg VFD encoder
+    code: `// bm_splitflap — 6x24 split-flap physics + 14-seg VFD encoder
 @export("step_board")
 pub fn step_board(dt_s: f32) -> u32 {
     // 144 gravity-hinged drums + bounce phase inside 16 KB static slab
@@ -197,7 +197,7 @@ const SHOWCASES = [
     gpuMs: "0.38 ms",
     wgslLines: "splitflap.wgsl (35 KB)",
     href: "./web_kinetic_board/",
-    tagline: "144-drum gravity-hinged Solari split-flap board + Futaba 14-seg VFD + 6-tube Nixie depth array.",
+    tagline: "144-drum gravity-hinged split-flap board + Futaba 14-seg VFD + 6-tube Nixie depth array.",
     guarantees: "caps: [] · 0 WASM imports · 16 KB BSS slab"
   },
   {
