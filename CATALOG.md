@@ -1,6 +1,6 @@
 # Package catalog
 
-488 libraries and 21 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+489 libraries and 24 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -419,7 +419,7 @@
 
 ## Graphics
 
-84 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+85 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -444,6 +444,7 @@
 | [`bm_ferrofluid`](libs/gpu/bm_ferrofluid/) | Experimental | Magnetic liquid: a field of spikes that rise, bend and meet, for shaders |
 | [`bm_discharge`](libs/gpu/bm_discharge/) | Experimental | Branching discharge that grows from a field, in the air or over a surface: lightning, nerves, roots |
 | [`bm_rainfall`](libs/gpu/bm_rainfall/) | Experimental | Rain on a clock that can stop and run back, with drops as lenses and rings on water, for shaders |
+| [`bm_ripples`](libs/gpu/bm_ripples/) | Experimental | Standing rings in a shaken basin and single rings that cross it, for shaders |
 | [`bm_vessel`](libs/gpu/bm_vessel/) | Experimental | Liquid levels, slosh and drops in a turned glass, for shaders |
 | [`bm_ui_draw`](libs/gpu/bm_ui_draw/) | Core | The main UI renderer: panels, shadows, strokes and glyphs |
 | [`bm_panel_raster`](libs/gpu/bm_panel_raster/) | Experimental | Offscreen panel drawing with dirty-tile tracking |
@@ -661,7 +662,7 @@
 
 ## Integration and tools
 
-23 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+26 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -679,6 +680,9 @@
 | [`bm_starter_pack`](tools/bm_starter_pack/) | Tool | Build the downloadable starter archives |
 | [`bm_browser_check`](tools/bm_browser_check/) | Tool | Check shared browser views before shipping |
 | [`bm_sound_cli`](tools/bm_sound_cli/) | Tool | Make a sound from text, hold it against a target, and see what an ear would notice |
+| [`bm_wasm_opt`](tools/bm_wasm_opt/) | Tool | Check and shrink browser modules |
+| [`bm_fallow`](tools/bm_fallow/) | Tool | Find dead code, unused permissions and old patterns in Blood packages |
+| [`bm_agent_preflight`](tools/bm_agent_preflight/) | Tool | Check a change for risky commands and slower code before it ships |
 | [`bm_visual_craft_cli`](tools/bm_visual_craft_cli/) | Tool | Check shader names and art-study scores from the command line |
 | [`bm_task`](tools/bm_task/) | Tool | Runs our saved commands, so people, agents and GitHub all run the same ones |
 | [`bm_capture`](tools/bm_capture/) | Tool | Film a Visual Craft study from its page, with every frame checked and counted |
