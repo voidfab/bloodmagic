@@ -25,6 +25,31 @@ Choose **Draw**, trace a loop in Path and release. Move the player again. Your c
 | PNG | A still of the current desk without the export menu. |
 | Link | A portable layout, curve, playhead and timing. Custom knots use 16 bits per axis. The browser copies the link. The desktop saves it to a text file. |
 
+## Try the movement in another app
+
+[Play the nine-second Phase Pair tour](../components/phase-pair.html?tour=1) · [Download the starter with Blood source](../components/bloodmagic-motion.zip)
+
+Both figures share one **Spread** slider. Press **2**, grab the slider as it crosses, then press **1** before it arrives. Each figure keeps its own setting. **S** slows the transfer while the figures keep turning. **G** starts the tour or advances a step under reduced motion. **Esc** restores the starting settings.
+
+The starter uses a six-petal loop drawn in Motion Desk. To use your own movement, unzip the starter and replace `examples/desk_motion/src/desk_motion.blood` with your **Blood** export. Use a file you created or reviewed. For data from someone else, use CSV in Motion Desk.
+
+From the extracted folder with Blood 0.0.26, run the native example. The dependencies are pinned in `package.lock`.
+
+```sh
+blood pkg fetch
+blood --frozen run phase_pair.main -- --tour
+```
+
+For the browser, serve the extracted folder with a local HTTP server and open its home page. The starter includes a built module. After replacing the path, rebuild the module and refresh the page.
+
+```sh
+blood --frozen build phase_pair_surface --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o docs/components/phase_pair.wasm
+```
+
+Start with [Pair.arrange](https://github.com/voidfab/bloodmagic/blob/main/examples/desk_motion/src/pair.blood). It puts the slider on the selected panel's moving edge. The slider has its own ID. A change of owner starts a new flight. `Pair.point` uses the current mapping throughout a drag, even if the pointer crosses the panel edge. `ValueTrack` carries the thumb’s speed through a reversal. Touching the thumb takes control immediately.
+
+Use `--quiet` for a still view, `--smoke` for a native window input and readback check, or `--profile` to measure 540 ticks of the same tour at 1280 × 720. The profile samples CPU paint time, allocated bytes, buffer copies, peak resident bytes and pixel checksums. It excludes display presentation, checksum time and file I/O.
+
 ## Carry motion from a figure or a CSV file
 
 Open [a folded Hopf strand](../web_sacred_geometry/?figure=hopf&ink=3&t=6.64&pin=77,0.99&fold=1&glide=1&play=0). Press **G** to see its path and **O** to open Motion Desk. Press **]** to pass the player along that curve. **0.25×** slows the transfer so you can see how the path changes its direction.
