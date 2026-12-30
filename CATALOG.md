@@ -1,6 +1,6 @@
 # Package catalog
 
-495 libraries and 42 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+495 libraries and 43 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -668,7 +668,7 @@
 
 ## Integration and tools
 
-44 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+45 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -704,6 +704,7 @@
 | [`bm_history_data`](tools/bm_history_data/) | Tool | Rebuild and verify USGS elevation and Sentinel imagery from public archives |
 | [`bm_wasm_opt`](tools/bm_wasm_opt/) | Tool | Optimize and shrink freestanding WebAssembly modules in pure Blood |
 | [`bm_fallow`](tools/bm_fallow/) | Tool | Audit Blood packages for capability leaks, unused dependencies and 0.0.26 hazards |
+| [`bm_fleet_report`](tools/bm_fleet_report/) | Tool | Industrial cross-repo Blood fleet health, SBOM, SLO & micro-HUD cockpit CLI |
 | [`bm_agent_preflight`](tools/bm_agent_preflight/) | Tool | Run cross-repo Blood guardrail, WASM zero-import and perf-budget preflights |
 | [`bm_bench_gate`](tools/bm_bench_gate/) | Tool | Run statistical microbenchmarks with regression budget gates |
 | [`bm_repo_pulse`](tools/bm_repo_pulse/) | Tool | Compute workspace dependency graphs, blast radii and minimal test commands |
