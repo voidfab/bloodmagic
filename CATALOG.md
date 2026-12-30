@@ -1,6 +1,6 @@
 # Package catalog
 
-505 libraries and 54 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+493 libraries and 25 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -8,7 +8,7 @@
 
 ## Core logic
 
-217 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
+206 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
 
 ### App foundations
 
@@ -57,18 +57,13 @@
 | [`bm_config_toml`](libs/core/bm_config_toml/) | Experimental | Layered TOML and .env configuration with provenance |
 | [`bm_template_ast`](libs/core/bm_template_ast/) | Experimental | Sandboxed templates with safe escaping |
 | [`bm_stream_md`](libs/core/bm_stream_md/) | Experimental | Incremental Markdown parser that emits block patches |
-| [`bm_doc_compose`](libs/core/bm_doc_compose/) | Core | Pure GFM Markdown document composer, TOC generator & link/heading structure auditor |
 | [`bm_regex_lite`](libs/core/bm_regex_lite/) | Experimental | Linear-time regular expressions |
 | [`bm_glob_match`](libs/core/bm_glob_match/) | Experimental | Linear-time globs, .gitignore rules and path-route shadow audits |
 | [`bm_peg_parser`](libs/core/bm_peg_parser/) | Experimental | Packrat PEG parser with bounded memory |
 | [`bm_pdf_mini`](libs/core/bm_pdf_mini/) | Experimental | Small PDF writer and verifier |
 | [`bm_qr_barcode`](libs/core/bm_qr_barcode/) | Experimental | QR codes and 1D barcodes |
 | [`bm_stored_zip`](libs/core/bm_stored_zip/) | App | Reader and deterministic writer for stored ZIP files |
-| [`bm_bin_inspect`](libs/core/bm_bin_inspect/) | Core | Pure magic-byte binary sniffer, Shannon entropy profiler, strings extractor & 80-col hexdump |
-| [`bm_git_inspect`](libs/core/bm_git_inspect/) | Core | Pure Git object, commit/tag SSH-signature, tree, PACK/pkt-line parser & repo hygiene auditor |
 | [`bm_binary_pack`](libs/core/bm_binary_pack/) | Experimental | Varints, checksums and tagged binary frames |
-| [`bm_proto_codec`](libs/core/bm_proto_codec/) | Core | Pure Protobuf v3 wire codec, .proto schema validator & industrial wire dissector |
-| [`bm_table_csv`](libs/core/bm_table_csv/) | Core | Pure RFC 4180 CSV/TSV parser, schema profiler, filter/group-by & ASCII table engine |
 | [`bm_sql_parse`](libs/core/bm_sql_parse/) | Experimental | SQL parser and type checker |
 | [`bm_sql_lite`](libs/core/bm_sql_lite/) | Experimental | Small embedded SQL engine |
 | [`bm_rel_plan`](libs/core/bm_rel_plan/) | Experimental | Join optimizer with histograms |
@@ -107,7 +102,6 @@
 | --- | --- | --- |
 | [`bm_wire_rpc`](libs/core/bm_wire_rpc/) | Experimental | Framed RPC with checksums and backpressure |
 | [`bm_http_codec`](libs/core/bm_http_codec/) | App | HTTP/1.1 and WebSocket framing |
-| [`bm_openapi_route`](libs/core/bm_openapi_route/) | Core | Pure typed HTTP param router, route-collision auditor & OpenAPI 3.1 spec generator |
 | [`bm_dns_wire`](libs/core/bm_dns_wire/) | Experimental | DNS and mDNS messages |
 | [`bm_quic_frame`](libs/core/bm_quic_frame/) | Experimental | QUIC packet headers and frames |
 | [`bm_tls_record`](libs/core/bm_tls_record/) | Experimental | TLS 1.3 record framing and inspection, without cryptography |
@@ -119,7 +113,6 @@
 | [`bm_rate_governor`](libs/core/bm_rate_governor/) | Experimental | Token bucket, sliding window, GCRA and adaptive limits |
 | [`bm_circuit_mesh`](libs/core/bm_circuit_mesh/) | Experimental | Circuit breakers and bulkheads |
 | [`bm_syslog_cef`](libs/core/bm_syslog_cef/) | Experimental | Syslog, CEF and trace context with redaction |
-| [`bm_otel_metrics`](libs/core/bm_otel_metrics/) | Core | Pure Prometheus/OpenMetrics codec, W3C traceparent & multi-window SLO burn-rate engine |
 | [`bm_media_ingest`](libs/core/bm_media_ingest/) | Experimental | Video ingest contracts for NDI, SRT, HLS, RTSP and WebRTC |
 | [`bm_device_discovery`](libs/core/bm_device_discovery/) | Experimental | UPnP, SSDP, mDNS and database discovery |
 | [`bm_sensor_bus`](libs/core/bm_sensor_bus/) | Experimental | Sensor pub-sub with MQTT wildcards and alerts |
@@ -139,10 +132,7 @@
 | [`bm_asn1_x509`](libs/core/bm_asn1_x509/) | Experimental | ASN.1 DER and X.509 inspection |
 | [`bm_cbor_cose`](libs/core/bm_cbor_cose/) | Experimental | CBOR and COSE messages |
 | [`bm_policy_eval`](libs/core/bm_policy_eval/) | Experimental | Role and attribute access rules with explicit deny |
-| [`bm_sbom_license`](libs/core/bm_sbom_license/) | Core | Pure SPDX/CycloneDX SBOM, license-policy evaluator & supply-chain pin auditor |
-| [`bm_sec_scan`](libs/core/bm_sec_scan/) | Core | Pure static security rule scanner, capability-leak auditor & SARIF 2.1.0 emitter |
 | [`bm_token_claims`](libs/core/bm_token_claims/) | Experimental | JWT and JWS parsing and claim checks |
-| [`bm_webhook_hmac`](libs/core/bm_webhook_hmac/) | Core | Pure GitHub/Stripe/Slack webhook HMAC-SHA256, anti-replay & JWT HS256/EdDSA auth engine |
 
 ### Media, vision and codecs
 
@@ -295,7 +285,6 @@
 | [`bm_build_dag`](libs/core/bm_build_dag/) | Experimental | Content-addressed build graph |
 | [`bm_workflow_fsm`](libs/core/bm_workflow_fsm/) | Experimental | Durable workflows with retries and compensation |
 | [`bm_cron_sched`](libs/core/bm_cron_sched/) | Experimental | Cron expressions, jitter and maintenance windows |
-| [`bm_semver_release`](libs/core/bm_semver_release/) | Experimental | SemVer 2.0 ranges, Conventional Commits parsing and release bump calculation |
 
 ## Interface
 
@@ -678,7 +667,7 @@
 
 ## Integration and tools
 
-56 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+27 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -715,33 +704,5 @@
 | [`bm_threshold_data`](tools/bm_threshold_data/) | Tool | Register USGS terrain and community street geometry at the Grand Canyon depot |
 | [`bm_history_data`](tools/bm_history_data/) | Tool | Rebuild and verify USGS elevation and Sentinel imagery from public archives |
 | [`bm_wasm_opt`](tools/bm_wasm_opt/) | Tool | Optimize and shrink freestanding WebAssembly modules in pure Blood |
-| [`bm_fallow`](tools/bm_fallow/) | Tool | Audit Blood packages for capability leaks, unused dependencies and 0.0.26 hazards |
-| [`bm_fleet_report`](tools/bm_fleet_report/) | Tool | Industrial cross-repo Blood fleet health, SBOM, SLO & micro-HUD cockpit CLI |
-| [`bm_agent_preflight`](tools/bm_agent_preflight/) | Tool | Run cross-repo Blood guardrail, WASM zero-import and perf-budget preflights |
-| [`bm_bench_gate`](tools/bm_bench_gate/) | Tool | Run statistical microbenchmarks with regression budget gates |
-| [`bm_repo_pulse`](tools/bm_repo_pulse/) | Tool | Compute workspace dependency graphs, blast radii and minimal test commands |
-| [`bm_agent_doctor`](tools/bm_agent_doctor/) | Tool | Diagnose Blood toolchains, cache floors, starter packs and workspace health |
-| [`bm_session_replay`](tools/bm_session_replay/) | Tool | Replay agent and build TSV session logs as ASCII and SVG flamegraphs with regression-budget diff gating |
-| [`bm_patch_cli`](tools/bm_patch_cli/) | Tool | Diff files with Myers or Patience, apply unified patches and sync binary rsync deltas |
-| [`bm_route_check`](tools/bm_route_check/) | Tool | Audit .gitignore files and monorepo path-route manifests for unrouted or shadowed rules |
-| [`bm_cron_sim`](tools/bm_cron_sim/) | Tool | Simulate cron and systemd schedules, quiet windows, jitter and fleet collisions |
 | [`bm_asset_tag_cli`](tools/bm_asset_tag_cli/) | Tool | Generate industrial QR v1-v6, Code128-B and hardware asset-tag plates in ASCII, SVG and PPM |
-| [`bm_release_plan`](tools/bm_release_plan/) | Tool | Plan SemVer releases, lint Conventional Commits and solve dependency version ranges |
-| [`bm_env_audit`](tools/bm_env_audit/) | Tool | Audit layered TOML and .env configs for schema errors, secret exposures and drift |
-| [`bm_wire_inspect`](tools/bm_wire_inspect/) | Tool | Dissect BMX1 binary wire frames, verify CRC32C and simulate priority-mux backpressure |
 | [`bm_hud_demo`](tools/bm_hud_demo/) | Tool | Render industrial terminal micro-graphics telemetry cockpits from metrics or profiles |
-| [`bm_log_sieve`](tools/bm_log_sieve/) | Tool | Industrial log-sieve CLI for clustering errors, Z-score burst detection & SHA-256 secret redaction |
-| [`bm_workflow_run`](tools/bm_workflow_run/) | Tool | Validate, plan and simulate declarative agent DAG workflows with SHA-256 receipt ledgers |
-| [`bm_sbom_audit`](tools/bm_sbom_audit/) | Tool | Industrial SBOM, SPDX license-policy & package.lock pin-drift auditor CLI |
-| [`bm_otel_slo`](tools/bm_otel_slo/) | Tool | Industrial Prometheus/OpenMetrics, W3C traceparent & SRE SLO burn-rate CLI |
-| [`bm_webhook_cli`](tools/bm_webhook_cli/) | Tool | Industrial GitHub/Stripe/Slack webhook HMAC & JWT HS256/EdDSA verifier CLI |
-| [`bm_proto_inspect`](tools/bm_proto_inspect/) | Tool | Industrial Protobuf v3 wire dissector & .proto schema validator CLI |
-| [`bm_jq`](tools/bm_jq/) | Tool | Industrial JSON query, projection, table & CI assertion CLI over bm_json_query |
-| [`bm_csv_audit`](tools/bm_csv_audit/) | Tool | Industrial CSV/TSV schema profiler, filter/group-by query & data-quality gate CLI |
-| [`bm_doc_lint`](tools/bm_doc_lint/) | Tool | Industrial Markdown/GFM TOC generator, heading-anchor & relative-link auditor CLI |
-| [`bm_template_cli`](tools/bm_template_cli/) | Tool | Industrial deterministic template renderer, syntax checker & codegen CLI over bm_template_ast |
-| [`bm_openapi_cli`](tools/bm_openapi_cli/) | Tool | Industrial HTTP route-collision auditor, param matcher & OpenAPI 3.1 spec CLI |
-| [`bm_petri_check`](tools/bm_petri_check/) | Tool | Industrial Petri-net deadlock, safety-invariant & reachability model-checker CLI |
-| [`bm_sec_scan_cli`](tools/bm_sec_scan_cli/) | Tool | Industrial CWE static security scanner & OASIS SARIF 2.1.0 exporter CLI |
-| [`bm_bin_cli`](tools/bm_bin_cli/) | Tool | Industrial binary forensics, magic sniffer, Shannon entropy & 80-col hexdump CLI |
-| [`bm_x509_inspect`](tools/bm_x509_inspect/) | Tool | Industrial X.509 certificate chain, key-usage, SAN & TLS expiry auditor CLI |

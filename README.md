@@ -5,7 +5,7 @@
 **Build interfaces, instruments and worlds in [Blood](https://github.com/anomalyco/blood).**
 
 <!-- count:begin (generated from catalog/ by bm_catalog) -->
-505 libraries for UI, graphics, audio, maps and science.
+493 libraries for UI, graphics, audio, maps and science.
 <!-- count:end -->
 Native on macOS with Metal. Small WebAssembly modules in the browser.
 
@@ -34,6 +34,8 @@ Select a picture to open it. There's nothing to install.
 | Put a Blood surface in a Rust app | [GPUI guide](docs/guides/gpui-embedding.md) |
 | Ship to the browser | [WebAssembly guide](docs/guides/zero-import-wasm.md) |
 | Work on BloodMagic | [Contributing guide](CONTRIBUTING.md) |
+
+BloodMagic is for what people see, hear or touch: interfaces, graphics, sound, maps, and the libraries they need. Adapters for the operating system, networks, media and hardware, and command-line tools for security, operations and development, live in [bloodstream](https://github.com/voidfab/bloodstream).
 
 ## Quick start
 
@@ -113,7 +115,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 <!-- packages:begin (generated from catalog/ by bm_catalog) -->
 ### Core
 
-52 packages to build on. A core package depends only on other core packages.
+42 packages to build on. A core package depends only on other core packages.
 
 | Package | What it does |
 | --- | --- |
@@ -124,16 +126,6 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_effects`](libs/core/bm_effects/) | UI services, middleware layers and linear guards |
 | [`bm_signals`](libs/core/bm_signals/) | Glitch-free reactive signals with batching and undo |
 | [`bm_anim`](libs/core/bm_anim/) | Interruptible springs, FLIP transitions and scroll momentum |
-| [`bm_doc_compose`](libs/core/bm_doc_compose/) | Pure GFM Markdown document composer, TOC generator & link/heading structure auditor |
-| [`bm_bin_inspect`](libs/core/bm_bin_inspect/) | Pure magic-byte binary sniffer, Shannon entropy profiler, strings extractor & 80-col hexdump |
-| [`bm_git_inspect`](libs/core/bm_git_inspect/) | Pure Git object, commit/tag SSH-signature, tree, PACK/pkt-line parser & repo hygiene auditor |
-| [`bm_proto_codec`](libs/core/bm_proto_codec/) | Pure Protobuf v3 wire codec, .proto schema validator & industrial wire dissector |
-| [`bm_table_csv`](libs/core/bm_table_csv/) | Pure RFC 4180 CSV/TSV parser, schema profiler, filter/group-by & ASCII table engine |
-| [`bm_openapi_route`](libs/core/bm_openapi_route/) | Pure typed HTTP param router, route-collision auditor & OpenAPI 3.1 spec generator |
-| [`bm_otel_metrics`](libs/core/bm_otel_metrics/) | Pure Prometheus/OpenMetrics codec, W3C traceparent & multi-window SLO burn-rate engine |
-| [`bm_sbom_license`](libs/core/bm_sbom_license/) | Pure SPDX/CycloneDX SBOM, license-policy evaluator & supply-chain pin auditor |
-| [`bm_sec_scan`](libs/core/bm_sec_scan/) | Pure static security rule scanner, capability-leak auditor & SARIF 2.1.0 emitter |
-| [`bm_webhook_hmac`](libs/core/bm_webhook_hmac/) | Pure GitHub/Stripe/Slack webhook HMAC-SHA256, anti-replay & JWT HS256/EdDSA auth engine |
 | [`bm_dynamics_master`](libs/core/bm_dynamics_master/) | Compression, multiband dynamics and limiting |
 | [`bm_nmea_gnss`](libs/core/bm_nmea_gnss/) | NMEA and UBX positioning messages |
 | [`bm_surface`](libs/ui/bm_surface/) | Industrial controls, hit testing and the browser interface for portable surfaces |
@@ -223,7 +215,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 408 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 505 libraries and 54 tools.
+The other 406 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 493 libraries and 25 tools.
 <!-- packages:end -->
 
 ## Native examples
@@ -273,7 +265,7 @@ catalog/    Package and studio lists behind the README, catalog and gallery
 scripts/    Studio builds and checks
 ```
 
-`workspace.blood` lists 566 packages. Eight of them are shared WebAssembly entry points: [`field_studies_wasm`](web/field_studies_wasm/), [`instruments_wasm`](web/instruments_wasm/), [`interchange_wasm`](web/interchange_wasm/), [`umbra_wasm`](web/umbra_wasm/), [`field_recorder`](web/field_recorder/), [`field_signals`](web/field_signals/), [`project_workspace`](web/project_workspace/), [`project_workspace_surface`](web/project_workspace_surface/). The other browser packages build on their own, so a root `blood check` doesn't cover them.
+`workspace.blood` lists every package. Eight of them are shared WebAssembly entry points: [`field_studies_wasm`](web/field_studies_wasm/), [`instruments_wasm`](web/instruments_wasm/), [`interchange_wasm`](web/interchange_wasm/), [`umbra_wasm`](web/umbra_wasm/), [`field_recorder`](web/field_recorder/), [`field_signals`](web/field_signals/), [`project_workspace`](web/project_workspace/), [`project_workspace_surface`](web/project_workspace_surface/). The other browser packages build on their own, so a root `blood check` doesn't cover them.
 
 ## Contributing
 
