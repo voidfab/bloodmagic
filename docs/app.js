@@ -991,7 +991,7 @@ let stats = window.envelope(t, v, mut bins)`
     name: "Sacred Geometry",
     primitive: "bm_sacred + bm_motion_choreo",
     wasmSize: "965 KB",
-    wasmBytes: "987,648 B",
+    wasmBytes: "987,991 B",
     summary: "Geometry · Gesture recording",
     metrics: [["Figures", "06"], ["Tour", "60 s"]],
     wgslLines: "Motion · Stereo score",
