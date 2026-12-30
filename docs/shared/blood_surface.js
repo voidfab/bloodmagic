@@ -336,8 +336,14 @@ function createSpeaker(device, wasm, api, id, send) {
   const lose = text => close(ready ? LOST : UNAVAILABLE, text);
   const timer = setTimeout(() => lose("The audio thread did not answer"), 4000);
   async function open() {
-    const url = URL.createObjectURL(new Blob([`(${audioThread})()`], { type: "text/javascript" }));
-    try { await device.audioWorklet.addModule(url); } finally { URL.revokeObjectURL(url); }
+    const source = `(${audioThread})()`;
+    // A local file has an opaque origin. Its blob URL can be rejected by the worklet loader.
+    if (location.protocol === "file:") {
+      await device.audioWorklet.addModule("data:text/javascript," + encodeURIComponent(source));
+    } else {
+      const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+      try { await device.audioWorklet.addModule(url); } finally { URL.revokeObjectURL(url); }
+    }
     if (closed) return;
     node = new AudioWorkletNode(device, "blood-audio", { numberOfInputs: 0, outputChannelCount: [2],
       processorOptions: { wasm, calls: AUDIO_CALLS, limit: AUDIO_LIMIT } });
