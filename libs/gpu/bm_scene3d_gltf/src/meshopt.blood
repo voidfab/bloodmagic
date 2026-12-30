@@ -1,0 +1,1195 @@
+namespace bm_scene3d_gltf
+
+pub const MESHOPT_MAX_OUTPUT_BYTES: u64 = 536_870_912u64
+
+@derive(Copy, Eq, Show)
+pub enum MeshoptMode {
+    Attributes,
+    Triangles,
+    Indices,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MeshoptFilter {
+    None,
+    Octahedral,
+    Quaternion,
+    Exponential,
+    Color,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MeshoptErrorKind {
+    InvalidHeader,
+    UnsupportedVersion,
+    InvalidArgument,
+    Truncated,
+    TrailingData,
+    BufferOverflow,
+    InvalidData,
+}
+
+@derive(Eq, Show)
+pub struct MeshoptError {
+    pub kind: MeshoptErrorKind,
+    pub message: str,
+    pub offset: u64,
+}
+
+pub fn MeshoptError.new(kind: MeshoptErrorKind, message: str, offset: u64) -> MeshoptError {
+    MeshoptError { kind, message: message.clone(), offset }
+}
+
+pub fn parse_meshopt_mode(s: str) -> MeshoptMode fails { MeshoptError } {
+    match s {
+        "ATTRIBUTES" => MeshoptMode.Attributes,
+        "TRIANGLES" => MeshoptMode.Triangles,
+        "INDICES" => MeshoptMode.Indices,
+        _ => fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "unknown meshopt mode", 0u64),
+    }
+}
+
+pub fn parse_meshopt_filter(s: str) -> MeshoptFilter fails { MeshoptError } {
+    match s {
+        "NONE" => MeshoptFilter.None,
+        "OCTAHEDRAL" => MeshoptFilter.Octahedral,
+        "QUATERNION" => MeshoptFilter.Quaternion,
+        "EXPONENTIAL" => MeshoptFilter.Exponential,
+        "COLOR" => MeshoptFilter.Color,
+        _ => fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "unknown meshopt filter", 0u64),
+    }
+}
+
+priv fn meshopt_checked_mul(a: u64, b: u64) -> u64 fails { MeshoptError } {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if u64.MAX / a < b {
+        fail MeshoptError.new(MeshoptErrorKind.BufferOverflow, "output byte length overflows u64", 0u64)
+    }
+    a * b
+}
+
+priv fn meshopt_checked_add(a: u64, b: u64) -> u64 fails { MeshoptError } {
+    if u64.MAX - a < b {
+        fail MeshoptError.new(MeshoptErrorKind.BufferOverflow, "byte length overflows u64", 0u64)
+    }
+    a + b
+}
+
+priv fn meshopt_check_filter_args(mode: MeshoptMode, filter: MeshoptFilter, count: u64, stride: u64) fails { MeshoptError } {
+    match mode {
+        MeshoptMode.Attributes => {
+            if stride < 4u64 || stride > 256u64 || stride % 4u64 != 0u64 {
+                fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "ATTRIBUTES byteStride must be a multiple of 4 in [4, 256]", 0u64)
+            }
+            match filter {
+                MeshoptFilter.None => {},
+                MeshoptFilter.Octahedral => {
+                    if stride != 4u64 && stride != 8u64 {
+                        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "OCTAHEDRAL filter requires byteStride 4 or 8", 0u64)
+                    }
+                },
+                MeshoptFilter.Quaternion => {
+                    if stride != 8u64 {
+                        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "QUATERNION filter requires byteStride 8", 0u64)
+                    }
+                },
+                MeshoptFilter.Exponential => {
+                    if stride % 4u64 != 0u64 {
+                        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "EXPONENTIAL filter requires byteStride divisible by 4", 0u64)
+                    }
+                },
+                MeshoptFilter.Color => {
+                    if stride != 4u64 && stride != 8u64 {
+                        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "COLOR filter requires byteStride 4 or 8", 0u64)
+                    }
+                },
+            }
+        },
+        MeshoptMode.Triangles | MeshoptMode.Indices => {
+            if stride != 2u64 && stride != 4u64 {
+                fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "TRIANGLES/INDICES byteStride must be 2 or 4", 0u64)
+            }
+            if mode == MeshoptMode.Triangles && count % 3u64 != 0u64 {
+                fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "TRIANGLES count must be divisible by 3", 0u64)
+            }
+            match filter {
+                MeshoptFilter.None => {},
+                _ => fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "TRIANGLES/INDICES modes only allow filter NONE", 0u64),
+            }
+        },
+    }
+}
+
+priv const MESHOPT_VERTEX_HEADER: u8 = 0xa0u8
+priv const MESHOPT_MAX_VERTEX_VERSION: u8 = 1u8
+priv const MESHOPT_VERTEX_BLOCK_SIZE_BYTES: u64 = 8192u64
+priv const MESHOPT_VERTEX_BLOCK_MAX_SIZE: u64 = 256u64
+priv const MESHOPT_BYTE_GROUP_SIZE: u64 = 16u64
+priv const MESHOPT_TAIL_MIN_SIZE_V0: u64 = 32u64
+priv const MESHOPT_TAIL_MIN_SIZE_V1: u64 = 24u64
+
+priv fn meshopt_vertex_block_size(vertex_size: u64) -> u64 {
+    let aligned = (MESHOPT_VERTEX_BLOCK_SIZE_BYTES / vertex_size) & ~15u64
+    if aligned < MESHOPT_VERTEX_BLOCK_MAX_SIZE { aligned } else { MESHOPT_VERTEX_BLOCK_MAX_SIZE }
+}
+
+pub fn meshopt_decode_vertex_version(src: [u8]) -> u8 fails { MeshoptError } {
+    if src.len() < 1u64 {
+        fail MeshoptError.new(MeshoptErrorKind.Truncated, "vertex stream is empty", 0u64)
+    }
+    let header = src[0]
+    if (header & 0xf0u8) != MESHOPT_VERTEX_HEADER {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidHeader, "invalid vertex stream header byte", 0u64)
+    }
+    let version = header & 0x0fu8
+    if version > MESHOPT_MAX_VERTEX_VERSION {
+        fail MeshoptError.new(MeshoptErrorKind.UnsupportedVersion, "unsupported vertex stream version", 0u64)
+    }
+    version
+}
+
+@overflow(wrap)
+priv fn meshopt_unzigzag_u8(v: u8) -> u8 {
+    if (v & 1u8) != 0u8 { ~(v >> 1) } else { v >> 1 }
+}
+
+@overflow(wrap)
+priv fn meshopt_unzigzag_u16(v: u16) -> u16 {
+    if (v & 1u16) != 0u16 { ~(v >> 1) } else { v >> 1 }
+}
+
+@overflow(wrap)
+priv fn meshopt_unzigzag_u32(v: u32) -> u32 {
+    if (v & 1u32) != 0u32 { ~(v >> 1) } else { v >> 1 }
+}
+
+@overflow(wrap)
+priv fn meshopt_rotl_u32(v: u32, r: u32) -> u32 {
+    let s = r & 31u32
+    if s == 0u32 { v } else { (v << s) | (v >> (32u32 - s)) }
+}
+
+@overflow(wrap)
+priv fn meshopt_add_u8(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn meshopt_add_u16(a: u16, b: u16) -> u16 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn meshopt_add_u32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+priv fn meshopt_bit_count(version: u8, ctrl: u8, mode: u8) -> u8 {
+    if version == 0u8 {
+        match mode {
+            0u8 => 0u8,
+            1u8 => 2u8,
+            2u8 => 4u8,
+            _ => 8u8,
+        }
+    } else if ctrl == 0u8 {
+        match mode {
+            0u8 => 0u8,
+            1u8 => 1u8,
+            2u8 => 2u8,
+            _ => 4u8,
+        }
+    } else {
+        match mode {
+            0u8 => 1u8,
+            1u8 => 2u8,
+            2u8 => 4u8,
+            _ => 8u8,
+        }
+    }
+}
+
+priv fn meshopt_decode_bytes_group(
+    src: [u8],
+    pos: u64,
+    data_limit: u64,
+    bits: u8,
+    mut out: [u8],
+    out_base: u64,
+) -> u64 fails { MeshoptError } {
+    if bits == 0u8 {
+        for i in 0u64..MESHOPT_BYTE_GROUP_SIZE {
+            out[out_base + i] = 0u8
+        }
+        return pos
+    }
+    if bits == 8u8 {
+        if data_limit - pos < MESHOPT_BYTE_GROUP_SIZE {
+            fail MeshoptError.new(MeshoptErrorKind.Truncated, "truncated 8-bit vertex delta group", pos)
+        }
+        for i in 0u64..MESHOPT_BYTE_GROUP_SIZE {
+            out[out_base + i] = src[pos + i]
+        }
+        return pos + MESHOPT_BYTE_GROUP_SIZE
+    }
+    if bits == 1u8 {
+        if data_limit - pos < 2u64 {
+            fail MeshoptError.new(MeshoptErrorKind.Truncated, "truncated 1-bit vertex delta group", pos)
+        }
+        let var_pos = pos + 2u64
+        for bi in 0u64..2u64 {
+            let b = src[pos + bi]
+            for k in 0u64..8u64 {
+                let enc = (b >> k.to_u8()) & 1u8
+                if enc == 1u8 {
+                    if var_pos >= data_limit {
+                        fail MeshoptError.new(MeshoptErrorKind.Truncated, "truncated 1-bit vertex sentinel byte", var_pos)
+                    }
+                    out[out_base + bi * 8u64 + k] = src[var_pos]
+                    var_pos += 1u64
+                } else {
+                    out[out_base + bi * 8u64 + k] = 0u8
+                }
+            }
+        }
+        return var_pos
+    }
+    if bits == 2u8 {
+        if data_limit - pos < 4u64 {
+            fail MeshoptError.new(MeshoptErrorKind.Truncated, "truncated 2-bit vertex delta group", pos)
+        }
+        let var_pos = pos + 4u64
+        for bi in 0u64..4u64 {
+            let b = src[pos + bi]
+            for k in 0u64..4u64 {
+                let shift = ((3u64 - k) * 2u64).to_u8()
+                let enc = (b >> shift) & 3u8
+                if enc == 3u8 {
+                    if var_pos >= data_limit {
+                        fail MeshoptError.new(MeshoptErrorKind.Truncated, "truncated 2-bit vertex sentinel byte", var_pos)
+                    }
+                    out[out_base + bi * 4u64 + k] = src[var_pos]
+                    var_pos += 1u64
+                } else {
+                    out[out_base + bi * 4u64 + k] = enc
+                }
+            }
+        }
+        return var_pos
+    }
+    if data_limit - pos < 8u64 {
+        fail MeshoptError.new(MeshoptErrorKind.Truncated, "truncated 4-bit vertex delta group", pos)
+    }
+    let var_pos = pos + 8u64
+    for bi in 0u64..8u64 {
+        let b = src[pos + bi]
+        let hi = (b >> 4) & 15u8
+        if hi == 15u8 {
+            if var_pos >= data_limit {
+                fail MeshoptError.new(MeshoptErrorKind.Truncated, "truncated 4-bit vertex sentinel byte", var_pos)
+            }
+            out[out_base + bi * 2u64] = src[var_pos]
+            var_pos += 1u64
+        } else {
+            out[out_base + bi * 2u64] = hi
+        }
+        let lo = b & 15u8
+        if lo == 15u8 {
+            if var_pos >= data_limit {
+                fail MeshoptError.new(MeshoptErrorKind.Truncated, "truncated 4-bit vertex sentinel byte", var_pos)
+            }
+            out[out_base + bi * 2u64 + 1u64] = src[var_pos]
+            var_pos += 1u64
+        } else {
+            out[out_base + bi * 2u64 + 1u64] = lo
+        }
+    }
+    var_pos
+}
+
+priv fn meshopt_decode_bytes_plane(
+    src: [u8],
+    pos: u64,
+    data_limit: u64,
+    group_count: u64,
+    version: u8,
+    ctrl: u8,
+    mut out: [u8],
+    plane_base: u64,
+) -> u64 fails { MeshoptError } {
+    let header_size = (group_count + 3u64) / 4u64
+    if data_limit - pos < header_size {
+        fail MeshoptError.new(MeshoptErrorKind.Truncated, "truncated vertex byte-plane header", pos)
+    }
+    let header_pos = pos
+    let cur = pos + header_size
+    for g in 0u64..group_count {
+        let hb = src[header_pos + g / 4u64]
+        let mode = (hb >> ((g % 4u64) * 2u64).to_u8()) & 3u8
+        let bits = meshopt_bit_count(version, ctrl, mode)
+        cur = meshopt_decode_bytes_group(src, cur, data_limit, bits, mut out, plane_base + g * MESHOPT_BYTE_GROUP_SIZE)?
+    }
+    cur
+}
+
+priv fn meshopt_decode_deltas_ch0(
+    planes: [u8],
+    plane_stride: u64,
+    block_count: u64,
+    vertex_size: u64,
+    last_vertex: [u8],
+    k: u64,
+    mut dst: [u8],
+    dst_base: u64,
+) {
+    for j in 0u64..4u64 {
+        let p = last_vertex[k + j]
+        let pbase = j * plane_stride
+        let voff = dst_base + k + j
+        for i in 0u64..block_count {
+            let v = meshopt_add_u8(meshopt_unzigzag_u8(planes[pbase + i]), p)
+            dst[voff] = v
+            p = v
+            voff += vertex_size
+        }
+    }
+}
+
+priv fn meshopt_decode_deltas_ch1(
+    planes: [u8],
+    plane_stride: u64,
+    block_count: u64,
+    vertex_size: u64,
+    last_vertex: [u8],
+    k: u64,
+    mut dst: [u8],
+    dst_base: u64,
+) {
+    for pair in 0u64..2u64 {
+        let j = pair * 2u64
+        let p = (last_vertex[k + j].to_u16()) | (last_vertex[k + j + 1u64].to_u16() << 8)
+        let pb0 = j * plane_stride
+        let pb1 = (j + 1u64) * plane_stride
+        let voff = dst_base + k + j
+        for i in 0u64..block_count {
+            let enc = (planes[pb0 + i].to_u16()) | (planes[pb1 + i].to_u16() << 8)
+            let v = meshopt_add_u16(meshopt_unzigzag_u16(enc), p)
+            dst[voff] = (v & 0xffu16).to_u8()
+            dst[voff + 1u64] = (v >> 8).to_u8()
+            p = v
+            voff += vertex_size
+        }
+    }
+}
+
+priv fn meshopt_decode_deltas_ch2(
+    planes: [u8],
+    plane_stride: u64,
+    block_count: u64,
+    vertex_size: u64,
+    last_vertex: [u8],
+    k: u64,
+    rot: u32,
+    mut dst: [u8],
+    dst_base: u64,
+) {
+    let p = std.bytes.load_u32_le(last_vertex, k)
+    let pb0 = 0u64
+    let pb1 = plane_stride
+    let pb2 = 2u64 * plane_stride
+    let pb3 = 3u64 * plane_stride
+    let voff = dst_base + k
+    for i in 0u64..block_count {
+        let enc = (planes[pb0 + i].to_u32())
+            | (planes[pb1 + i].to_u32() << 8)
+            | (planes[pb2 + i].to_u32() << 16)
+            | (planes[pb3 + i].to_u32() << 24)
+        let v = meshopt_rotl_u32(enc, rot) ^ p
+        dst[voff] = (v & 0xffu32).to_u8()
+        dst[voff + 1u64] = ((v >> 8) & 0xffu32).to_u8()
+        dst[voff + 2u64] = ((v >> 16) & 0xffu32).to_u8()
+        dst[voff + 3u64] = ((v >> 24) & 0xffu32).to_u8()
+        p = v
+        voff += vertex_size
+    }
+}
+
+pub fn meshopt_decode_vertex_buffer(src: [u8], count: u64, stride: u64) -> Vec<u8> fails { MeshoptError } {
+    meshopt_decode_vertex_buffer_with_limit(src, count, stride, MESHOPT_MAX_OUTPUT_BYTES)?
+}
+
+pub fn meshopt_decode_vertex_buffer_with_limit(
+    src: [u8],
+    count: u64,
+    stride: u64,
+    max_output_bytes: u64,
+) -> Vec<u8> fails { MeshoptError } {
+    if stride < 4u64 || stride > 256u64 || stride % 4u64 != 0u64 {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "ATTRIBUTES byteStride must be a multiple of 4 in [4, 256]", 0u64)
+    }
+    let total = meshopt_checked_mul(count, stride)?
+    if total > max_output_bytes {
+        fail MeshoptError.new(MeshoptErrorKind.BufferOverflow, "output byte length exceeds configured limit", 0u64)
+    }
+    let out = std.bytes.Bytes.zeroed(total).into_vec()
+    meshopt_decode_vertex_buffer_into(src, count, stride, mut out.view_of_mut())?
+    out
+}
+
+pub fn meshopt_decode_vertex_buffer_into(src: [u8], count: u64, stride: u64, mut dst: [u8]) fails { MeshoptError } {
+    if stride < 4u64 || stride > 256u64 || stride % 4u64 != 0u64 {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "ATTRIBUTES byteStride must be a multiple of 4 in [4, 256]", 0u64)
+    }
+    let total = meshopt_checked_mul(count, stride)?
+    if dst.len() != total {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "destination slice length must equal count * stride", 0u64)
+    }
+    let version = meshopt_decode_vertex_version(src)?
+    let channel_count = stride / 4u64
+    let tail_size = if version == 0u8 { stride } else { stride + channel_count }
+    let tail_min = if version == 0u8 { MESHOPT_TAIL_MIN_SIZE_V0 } else { MESHOPT_TAIL_MIN_SIZE_V1 }
+    let tail_size_pad = if tail_size < tail_min { tail_min } else { tail_size }
+    if src.len() - 1u64 < tail_size_pad {
+        fail MeshoptError.new(MeshoptErrorKind.Truncated, "vertex stream shorter than tail block", src.len())
+    }
+    let data_limit = src.len() - tail_size_pad
+    let tail_start = src.len() - tail_size
+    let channels_start = tail_start + stride
+    if version == 1u8 {
+        for c in 0u64..channel_count {
+            let ch = src[channels_start + c]
+            let cm = ch & 0x0fu8
+            if cm >= 3u8 {
+                fail MeshoptError.new(MeshoptErrorKind.InvalidData, "invalid vertex channel mode", channels_start + c)
+            }
+            if cm < 2u8 && (ch >> 4) != 0u8 {
+                fail MeshoptError.new(MeshoptErrorKind.InvalidData, "non-zero rotation bits on non-XOR vertex channel mode", channels_start + c)
+            }
+        }
+    }
+    let last_vertex: [u8; 256] = [0u8; 256]
+    for i in 0u64..stride {
+        last_vertex[i] = src[tail_start + i]
+    }
+    let planes: [u8; 1024] = [0u8; 1024]
+    let block_cap = meshopt_vertex_block_size(stride)
+    let pos: u64 = 1u64
+    let vertex_offset: u64 = 0u64
+    while vertex_offset < count {
+        let rem = count - vertex_offset
+        let block_count = if rem < block_cap { rem } else { block_cap }
+        let group_count = (block_count + MESHOPT_BYTE_GROUP_SIZE - 1u64) / MESHOPT_BYTE_GROUP_SIZE
+        let plane_stride = group_count * MESHOPT_BYTE_GROUP_SIZE
+        let ctrl_size = if version == 0u8 { 0u64 } else { channel_count }
+        if data_limit - pos < ctrl_size {
+            fail MeshoptError.new(MeshoptErrorKind.Truncated, "truncated vertex block control header", pos)
+        }
+        let ctrl_start = pos
+        pos += ctrl_size
+        let dst_base = vertex_offset * stride
+        for c in 0u64..channel_count {
+            let k = c * 4u64
+            let ctrl_byte = if version == 0u8 { 0u8 } else { src[ctrl_start + c] }
+            for j in 0u64..4u64 {
+                let ctrl = (ctrl_byte >> (j * 2u64).to_u8()) & 3u8
+                let pbase = j * plane_stride
+                if ctrl == 3u8 {
+                    if data_limit - pos < block_count {
+                        fail MeshoptError.new(MeshoptErrorKind.Truncated, "truncated literal vertex byte plane", pos)
+                    }
+                    for i in 0u64..block_count {
+                        planes[pbase + i] = src[pos + i]
+                    }
+                    pos += block_count
+                } else if ctrl == 2u8 {
+                    for i in 0u64..block_count {
+                        planes[pbase + i] = 0u8
+                    }
+                } else {
+                    pos = meshopt_decode_bytes_plane(src, pos, data_limit, group_count, version, ctrl, mut planes, pbase)?
+                }
+            }
+            let ch = if version == 0u8 { 0u8 } else { src[channels_start + c] }
+            match ch & 3u8 {
+                0u8 => meshopt_decode_deltas_ch0(planes, plane_stride, block_count, stride, last_vertex, k, mut dst, dst_base),
+                1u8 => meshopt_decode_deltas_ch1(planes, plane_stride, block_count, stride, last_vertex, k, mut dst, dst_base),
+                2u8 => {
+                    let rot = (32u32 - (ch >> 4).to_u32()) & 31u32
+                    meshopt_decode_deltas_ch2(planes, plane_stride, block_count, stride, last_vertex, k, rot, mut dst, dst_base)
+                },
+                _ => fail MeshoptError.new(MeshoptErrorKind.InvalidData, "invalid vertex channel mode", channels_start + c),
+            }
+        }
+        let last_off = dst_base + (block_count - 1u64) * stride
+        for i in 0u64..stride {
+            last_vertex[i] = dst[last_off + i]
+        }
+        vertex_offset += block_count
+    }
+    if pos != data_limit {
+        fail MeshoptError.new(MeshoptErrorKind.TrailingData, "unconsumed bytes in vertex stream before tail", pos)
+    }
+}
+
+priv const MESHOPT_INDEX_HEADER: u8 = 0xe0u8
+priv const MESHOPT_SEQUENCE_HEADER: u8 = 0xd0u8
+priv const MESHOPT_MAX_INDEX_VERSION: u8 = 1u8
+
+pub fn meshopt_decode_index_version(src: [u8]) -> u8 fails { MeshoptError } {
+    if src.len() < 1u64 {
+        fail MeshoptError.new(MeshoptErrorKind.Truncated, "index stream is empty", 0u64)
+    }
+    let header = src[0]
+    let tag = header & 0xf0u8
+    if tag != MESHOPT_INDEX_HEADER && tag != MESHOPT_SEQUENCE_HEADER {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidHeader, "invalid index stream header byte", 0u64)
+    }
+    let version = header & 0x0fu8
+    if version > MESHOPT_MAX_INDEX_VERSION {
+        fail MeshoptError.new(MeshoptErrorKind.UnsupportedVersion, "unsupported index stream version", 0u64)
+    }
+    version
+}
+
+priv fn meshopt_write_index(mut dst: [u8], out_pos: u64, index_size: u64, value: u32) {
+    if index_size == 2u64 {
+        dst[out_pos] = (value & 0xffu32).to_u8()
+        dst[out_pos + 1u64] = ((value >> 8) & 0xffu32).to_u8()
+    } else {
+        dst[out_pos] = (value & 0xffu32).to_u8()
+        dst[out_pos + 1u64] = ((value >> 8) & 0xffu32).to_u8()
+        dst[out_pos + 2u64] = ((value >> 16) & 0xffu32).to_u8()
+        dst[out_pos + 3u64] = ((value >> 24) & 0xffu32).to_u8()
+    }
+}
+
+priv fn meshopt_decode_vbyte_u32(src: [u8], pos: u64, limit: u64) -> (u32, u64) fails { MeshoptError } {
+    if pos >= limit {
+        fail MeshoptError.new(MeshoptErrorKind.Truncated, "truncated varint in index stream", pos)
+    }
+    let lead = src[pos]
+    let cur = pos + 1u64
+    if lead < 128u8 {
+        return (lead.to_u32(), cur)
+    }
+    let result = (lead & 127u8).to_u32()
+    let shift: u32 = 7u32
+    for i in 0u64..4u64 {
+        if cur >= limit {
+            fail MeshoptError.new(MeshoptErrorKind.Truncated, "truncated multi-byte varint in index stream", cur)
+        }
+        let grp = src[cur]
+        cur += 1u64
+        if i == 3u64 && grp >= 128u8 {
+            fail MeshoptError.new(MeshoptErrorKind.InvalidData, "varint exceeds 5 bytes", cur - 1u64)
+        }
+        result = result | (((grp & 127u8).to_u32()) << shift)
+        shift += 7u32
+        if grp < 128u8 {
+            return (result, cur)
+        }
+    }
+    fail MeshoptError.new(MeshoptErrorKind.InvalidData, "varint exceeds 5 bytes", cur)
+}
+
+priv fn meshopt_decode_tri_index(src: [u8], pos: u64, limit: u64, last: u32) -> (u32, u64) fails { MeshoptError } {
+    let (v, next_pos) = meshopt_decode_vbyte_u32(src, pos, limit)?
+    (meshopt_add_u32(last, meshopt_unzigzag_u32(v)), next_pos)
+}
+
+@overflow(wrap)
+priv fn meshopt_push_edge_fifo(mut fifo_a: [u32], mut fifo_b: [u32], a: u32, b: u32, offset: u64) -> u64 {
+    fifo_a[offset] = a
+    fifo_b[offset] = b
+    (offset + 1u64) & 15u64
+}
+
+@overflow(wrap)
+priv fn meshopt_push_vertex_fifo(mut fifo: [u32], v: u32, offset: u64, cond: u64) -> u64 {
+    fifo[offset] = v
+    (offset + cond) & 15u64
+}
+
+priv fn meshopt_validate_codeaux(src: [u8], table_start: u64) fails { MeshoptError } {
+    if src[table_start + 14u64] != 0u8 || src[table_start + 15u64] != 0u8 {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidData, "codeaux table last two bytes must be zero", table_start + 14u64)
+    }
+    for i in 0u64..16u64 {
+        let b = src[table_start + i]
+        if (b >> 4) == 0x0fu8 || (b & 0x0fu8) == 0x0fu8 {
+            fail MeshoptError.new(MeshoptErrorKind.InvalidData, "codeaux table entry must not contain 0xf nibble", table_start + i)
+        }
+    }
+}
+
+pub fn meshopt_decode_index_buffer(src: [u8], count: u64, index_size: u64) -> Vec<u8> fails { MeshoptError } {
+    meshopt_decode_index_buffer_with_limit(src, count, index_size, MESHOPT_MAX_OUTPUT_BYTES)?
+}
+
+pub fn meshopt_decode_index_buffer_with_limit(
+    src: [u8],
+    count: u64,
+    index_size: u64,
+    max_output_bytes: u64,
+) -> Vec<u8> fails { MeshoptError } {
+    if count % 3u64 != 0u64 {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "TRIANGLES count must be divisible by 3", 0u64)
+    }
+    if index_size != 2u64 && index_size != 4u64 {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "TRIANGLES byteStride must be 2 or 4", 0u64)
+    }
+    let total = meshopt_checked_mul(count, index_size)?
+    if total > max_output_bytes {
+        fail MeshoptError.new(MeshoptErrorKind.BufferOverflow, "output byte length exceeds configured limit", 0u64)
+    }
+    let out = std.bytes.Bytes.zeroed(total).into_vec()
+    meshopt_decode_index_buffer_into(src, count, index_size, mut out.view_of_mut())?
+    out
+}
+
+pub fn meshopt_decode_index_buffer_into(src: [u8], count: u64, index_size: u64, mut dst: [u8]) fails { MeshoptError } {
+    if count % 3u64 != 0u64 {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "TRIANGLES count must be divisible by 3", 0u64)
+    }
+    if index_size != 2u64 && index_size != 4u64 {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "TRIANGLES byteStride must be 2 or 4", 0u64)
+    }
+    let total = meshopt_checked_mul(count, index_size)?
+    if dst.len() != total {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "destination slice length must equal count * index_size", 0u64)
+    }
+    let tri_count = count / 3u64
+    let min_len = meshopt_checked_add(tri_count, 17u64)?
+    if src.len() < min_len {
+        fail MeshoptError.new(MeshoptErrorKind.Truncated, "triangle stream shorter than minimum header + codes + codeaux table", src.len())
+    }
+    let header = src[0]
+    if (header & 0xf0u8) != MESHOPT_INDEX_HEADER {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidHeader, "invalid triangle stream header byte", 0u64)
+    }
+    let version = header & 0x0fu8
+    if version > MESHOPT_MAX_INDEX_VERSION {
+        fail MeshoptError.new(MeshoptErrorKind.UnsupportedVersion, "unsupported triangle stream version", 0u64)
+    }
+    let code_start: u64 = 1u64
+    let code_end = code_start + tri_count
+    let data_pos = code_end
+    let data_safe_end = src.len() - 16u64
+    meshopt_validate_codeaux(src, data_safe_end)?
+    let edge_a: [u32; 16] = [0u32; 16]
+    let edge_b: [u32; 16] = [0u32; 16]
+    let vfifo: [u32; 16] = [0u32; 16]
+    let edge_off: u64 = 0u64
+    let vert_off: u64 = 0u64
+    let edge_len: u64 = 0u64
+    let vert_len: u64 = 0u64
+    let next_idx: u32 = 0u32
+    let last_idx: u32 = 0u32
+    let fec_max: u8 = if version >= 1u8 { 13u8 } else { 15u8 }
+    let out_pos: u64 = 0u64
+    for t in 0u64..tri_count {
+        let code_pos = code_start + t
+        let codetri = src[code_pos]
+        if codetri < 0xf0u8 {
+            let fe = (codetri >> 4).to_u64()
+            if fe >= edge_len {
+                fail MeshoptError.new(MeshoptErrorKind.InvalidData, "edge FIFO reference before entry was written", code_pos)
+            }
+            let ei = (edge_off + 15u64 - fe) & 15u64
+            let a = edge_a[ei]
+            let b = edge_b[ei]
+            let fec = codetri & 15u8
+            let c: u32 = 0u32
+            if fec < fec_max {
+                if fec == 0u8 {
+                    c = next_idx
+                    next_idx = meshopt_add_u32(next_idx, 1u32)
+                    vert_off = meshopt_push_vertex_fifo(mut vfifo, c, vert_off, 1u64)
+                    if vert_len < 16u64 { vert_len += 1u64 }
+                } else {
+                    if fec.to_u64() >= vert_len {
+                        fail MeshoptError.new(MeshoptErrorKind.InvalidData, "vertex FIFO reference before entry was written", code_pos)
+                    }
+                    let vi = (vert_off + 15u64 - fec.to_u64()) & 15u64
+                    c = vfifo[vi]
+                }
+            } else {
+                if fec == 13u8 {
+                    c = meshopt_add_u32(last_idx, 0xffffffffu32)
+                    last_idx = c
+                } else if fec == 14u8 {
+                    c = meshopt_add_u32(last_idx, 1u32)
+                    last_idx = c
+                } else {
+                    let (dc, npos) = meshopt_decode_tri_index(src, data_pos, data_safe_end, last_idx)?
+                    data_pos = npos
+                    c = dc
+                    last_idx = dc
+                }
+                vert_off = meshopt_push_vertex_fifo(mut vfifo, c, vert_off, 1u64)
+                if vert_len < 16u64 { vert_len += 1u64 }
+            }
+            edge_off = meshopt_push_edge_fifo(mut edge_a, mut edge_b, c, b, edge_off)
+            edge_off = meshopt_push_edge_fifo(mut edge_a, mut edge_b, a, c, edge_off)
+            edge_len = if edge_len + 2u64 < 16u64 { edge_len + 2u64 } else { 16u64 }
+            meshopt_write_index(mut dst, out_pos, index_size, a)
+            meshopt_write_index(mut dst, out_pos + index_size, index_size, b)
+            meshopt_write_index(mut dst, out_pos + index_size * 2u64, index_size, c)
+            out_pos += index_size * 3u64
+        } else if codetri < 0xfeu8 {
+            let codeaux = src[data_safe_end + (codetri & 15u8).to_u64()]
+            let feb = codeaux >> 4
+            let fec = codeaux & 15u8
+            let a = next_idx
+            next_idx = meshopt_add_u32(next_idx, 1u32)
+            let b = if feb == 0u8 {
+                let nb = next_idx
+                next_idx = meshopt_add_u32(next_idx, 1u32)
+                nb
+            } else {
+                if feb.to_u64() > vert_len {
+                    fail MeshoptError.new(MeshoptErrorKind.InvalidData, "vertex FIFO reference before entry was written", code_pos)
+                }
+                vfifo[(vert_off + 16u64 - feb.to_u64()) & 15u64]
+            }
+            let c = if fec == 0u8 {
+                let nc = next_idx
+                next_idx = meshopt_add_u32(next_idx, 1u32)
+                nc
+            } else {
+                if fec.to_u64() > vert_len {
+                    fail MeshoptError.new(MeshoptErrorKind.InvalidData, "vertex FIFO reference before entry was written", code_pos)
+                }
+                vfifo[(vert_off + 16u64 - fec.to_u64()) & 15u64]
+            }
+            meshopt_write_index(mut dst, out_pos, index_size, a)
+            meshopt_write_index(mut dst, out_pos + index_size, index_size, b)
+            meshopt_write_index(mut dst, out_pos + index_size * 2u64, index_size, c)
+            out_pos += index_size * 3u64
+            vert_off = meshopt_push_vertex_fifo(mut vfifo, a, vert_off, 1u64)
+            if vert_len < 16u64 { vert_len += 1u64 }
+            if feb == 0u8 {
+                vert_off = meshopt_push_vertex_fifo(mut vfifo, b, vert_off, 1u64)
+                if vert_len < 16u64 { vert_len += 1u64 }
+            }
+            if fec == 0u8 {
+                vert_off = meshopt_push_vertex_fifo(mut vfifo, c, vert_off, 1u64)
+                if vert_len < 16u64 { vert_len += 1u64 }
+            }
+            edge_off = meshopt_push_edge_fifo(mut edge_a, mut edge_b, b, a, edge_off)
+            edge_off = meshopt_push_edge_fifo(mut edge_a, mut edge_b, c, b, edge_off)
+            edge_off = meshopt_push_edge_fifo(mut edge_a, mut edge_b, a, c, edge_off)
+            edge_len = if edge_len + 3u64 < 16u64 { edge_len + 3u64 } else { 16u64 }
+        } else {
+            if data_pos >= data_safe_end {
+                fail MeshoptError.new(MeshoptErrorKind.Truncated, "truncated codeaux byte in triangle stream", data_pos)
+            }
+            let codeaux = src[data_pos]
+            data_pos += 1u64
+            let fea: u8 = if codetri == 0xfeu8 { 0u8 } else { 15u8 }
+            let feb = codeaux >> 4
+            let fec = codeaux & 15u8
+            if codeaux == 0u8 {
+                next_idx = 0u32
+            }
+            let a: u32 = if fea == 0u8 {
+                let na = next_idx
+                next_idx = meshopt_add_u32(next_idx, 1u32)
+                na
+            } else {
+                0u32
+            }
+            let b: u32 = if feb == 0u8 {
+                let nb = next_idx
+                next_idx = meshopt_add_u32(next_idx, 1u32)
+                nb
+            } else if feb < 15u8 {
+                if feb.to_u64() > vert_len {
+                    fail MeshoptError.new(MeshoptErrorKind.InvalidData, "vertex FIFO reference before entry was written", code_pos)
+                }
+                vfifo[(vert_off + 16u64 - feb.to_u64()) & 15u64]
+            } else {
+                0u32
+            }
+            let c: u32 = if fec == 0u8 {
+                let nc = next_idx
+                next_idx = meshopt_add_u32(next_idx, 1u32)
+                nc
+            } else if fec < 15u8 {
+                if fec.to_u64() > vert_len {
+                    fail MeshoptError.new(MeshoptErrorKind.InvalidData, "vertex FIFO reference before entry was written", code_pos)
+                }
+                vfifo[(vert_off + 16u64 - fec.to_u64()) & 15u64]
+            } else {
+                0u32
+            }
+            if fea == 15u8 {
+                let (da, npos) = meshopt_decode_tri_index(src, data_pos, data_safe_end, last_idx)?
+                data_pos = npos
+                a = da
+                last_idx = da
+            }
+            if feb == 15u8 {
+                let (db, npos) = meshopt_decode_tri_index(src, data_pos, data_safe_end, last_idx)?
+                data_pos = npos
+                b = db
+                last_idx = db
+            }
+            if fec == 15u8 {
+                let (dc, npos) = meshopt_decode_tri_index(src, data_pos, data_safe_end, last_idx)?
+                data_pos = npos
+                c = dc
+                last_idx = dc
+            }
+            meshopt_write_index(mut dst, out_pos, index_size, a)
+            meshopt_write_index(mut dst, out_pos + index_size, index_size, b)
+            meshopt_write_index(mut dst, out_pos + index_size * 2u64, index_size, c)
+            out_pos += index_size * 3u64
+            vert_off = meshopt_push_vertex_fifo(mut vfifo, a, vert_off, 1u64)
+            if vert_len < 16u64 { vert_len += 1u64 }
+            if feb == 0u8 || feb == 15u8 {
+                vert_off = meshopt_push_vertex_fifo(mut vfifo, b, vert_off, 1u64)
+                if vert_len < 16u64 { vert_len += 1u64 }
+            }
+            if fec == 0u8 || fec == 15u8 {
+                vert_off = meshopt_push_vertex_fifo(mut vfifo, c, vert_off, 1u64)
+                if vert_len < 16u64 { vert_len += 1u64 }
+            }
+            edge_off = meshopt_push_edge_fifo(mut edge_a, mut edge_b, b, a, edge_off)
+            edge_off = meshopt_push_edge_fifo(mut edge_a, mut edge_b, c, b, edge_off)
+            edge_off = meshopt_push_edge_fifo(mut edge_a, mut edge_b, a, c, edge_off)
+            edge_len = if edge_len + 3u64 < 16u64 { edge_len + 3u64 } else { 16u64 }
+        }
+    }
+    if data_pos != data_safe_end {
+        fail MeshoptError.new(MeshoptErrorKind.TrailingData, "unconsumed bytes in triangle stream before codeaux table", data_pos)
+    }
+}
+
+pub fn meshopt_decode_index_sequence(src: [u8], count: u64, index_size: u64) -> Vec<u8> fails { MeshoptError } {
+    meshopt_decode_index_sequence_with_limit(src, count, index_size, MESHOPT_MAX_OUTPUT_BYTES)?
+}
+
+pub fn meshopt_decode_index_sequence_with_limit(
+    src: [u8],
+    count: u64,
+    index_size: u64,
+    max_output_bytes: u64,
+) -> Vec<u8> fails { MeshoptError } {
+    if index_size != 2u64 && index_size != 4u64 {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "INDICES byteStride must be 2 or 4", 0u64)
+    }
+    let total = meshopt_checked_mul(count, index_size)?
+    if total > max_output_bytes {
+        fail MeshoptError.new(MeshoptErrorKind.BufferOverflow, "output byte length exceeds configured limit", 0u64)
+    }
+    let out = std.bytes.Bytes.zeroed(total).into_vec()
+    meshopt_decode_index_sequence_into(src, count, index_size, mut out.view_of_mut())?
+    out
+}
+
+pub fn meshopt_decode_index_sequence_into(src: [u8], count: u64, index_size: u64, mut dst: [u8]) fails { MeshoptError } {
+    if index_size != 2u64 && index_size != 4u64 {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "INDICES byteStride must be 2 or 4", 0u64)
+    }
+    let total = meshopt_checked_mul(count, index_size)?
+    if dst.len() != total {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "destination slice length must equal count * index_size", 0u64)
+    }
+    let min_len = meshopt_checked_add(count, 5u64)?
+    if src.len() < min_len {
+        fail MeshoptError.new(MeshoptErrorKind.Truncated, "index sequence stream shorter than minimum header + deltas + tail", src.len())
+    }
+    let header = src[0]
+    if (header & 0xf0u8) != MESHOPT_SEQUENCE_HEADER {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidHeader, "invalid index sequence header byte", 0u64)
+    }
+    let version = header & 0x0fu8
+    if version > MESHOPT_MAX_INDEX_VERSION {
+        fail MeshoptError.new(MeshoptErrorKind.UnsupportedVersion, "unsupported index sequence version", 0u64)
+    }
+    let data_pos: u64 = 1u64
+    let data_safe_end = src.len() - 4u64
+    let last0: u32 = 0u32
+    let last1: u32 = 0u32
+    for i in 0u64..count {
+        let (v, npos) = meshopt_decode_vbyte_u32(src, data_pos, data_safe_end)?
+        data_pos = npos
+        let baseline = v & 1u32
+        let delta = meshopt_unzigzag_u32(v >> 1)
+        let idx = if baseline == 0u32 {
+            let nv = meshopt_add_u32(last0, delta)
+            last0 = nv
+            nv
+        } else {
+            let nv = meshopt_add_u32(last1, delta)
+            last1 = nv
+            nv
+        }
+        meshopt_write_index(mut dst, i * index_size, index_size, idx)
+    }
+    if data_pos != data_safe_end {
+        fail MeshoptError.new(MeshoptErrorKind.TrailingData, "unconsumed bytes in index sequence stream before tail", data_pos)
+    }
+}
+
+priv fn meshopt_read_i8(b: u8) -> i32 {
+    if b >= 128u8 { b.to_i32() - 256 } else { b.to_i32() }
+}
+
+priv fn meshopt_read_i16_le(data: [u8], at: u64) -> i32 {
+    let u = data[at].to_u32() | (data[at + 1u64].to_u32() << 8)
+    if u >= 32768u32 { u.to_i32() - 65536 } else { u.to_i32() }
+}
+
+priv fn meshopt_read_u16_le(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1u64].to_u32() << 8)
+}
+
+priv fn meshopt_write_i16_le(mut data: [u8], at: u64, v: i32) {
+    let u = (v & 0xffff).to_u32()
+    data[at] = (u & 0xffu32).to_u8()
+    data[at + 1u64] = ((u >> 8) & 0xffu32).to_u8()
+}
+
+priv fn meshopt_write_u16_le(mut data: [u8], at: u64, v: i32) {
+    data[at] = (v & 0xff).to_u8()
+    data[at + 1u64] = ((v >> 8) & 0xff).to_u8()
+}
+
+priv fn meshopt_write_u32_le(mut data: [u8], at: u64, v: u32) {
+    data[at] = (v & 0xffu32).to_u8()
+    data[at + 1u64] = ((v >> 8) & 0xffu32).to_u8()
+    data[at + 2u64] = ((v >> 16) & 0xffu32).to_u8()
+    data[at + 3u64] = ((v >> 24) & 0xffu32).to_u8()
+}
+
+priv fn meshopt_round_signed_clamp(v: f32, limit: i32) -> i32 {
+    let r = if v >= 0.0f32 { (v + 0.5f32).to_i32() } else { (v - 0.5f32).to_i32() }
+    if r > limit { limit } else if r < -limit { -limit } else { r }
+}
+
+priv fn meshopt_round_unsigned_clamp(v: f32, limit: i32) -> i32 {
+    if v <= 0.0f32 { return 0 }
+    let r = (v + 0.5f32).to_i32()
+    if r > limit { limit } else { r }
+}
+
+priv fn meshopt_abs_f32(v: f32) -> f32 {
+    if v < 0.0f32 { -v } else { v }
+}
+
+priv fn meshopt_check_filter_slice(data_len: u64, count: u64, stride: u64) fails { MeshoptError } {
+    let total = meshopt_checked_mul(count, stride)?
+    if data_len != total {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "filter buffer length must equal count * stride", 0u64)
+    }
+}
+
+pub fn meshopt_decode_filter_oct(mut data: [u8], count: u64, stride: u64) fails { MeshoptError } {
+    if stride != 4u64 && stride != 8u64 {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "OCTAHEDRAL filter requires byteStride 4 or 8", 0u64)
+    }
+    meshopt_check_filter_slice(data.len(), count, stride)?
+    let max_val: i32 = if stride == 4u64 { 127 } else { 32767 }
+    let max_f = max_val.to_f32()
+    for i in 0u64..count {
+        let off = i * stride
+        let ix = if stride == 4u64 { meshopt_read_i8(data[off]) } else { meshopt_read_i16_le(data, off) }
+        let iy = if stride == 4u64 { meshopt_read_i8(data[off + 1u64]) } else { meshopt_read_i16_le(data, off + 2u64) }
+        let iz = if stride == 4u64 { meshopt_read_i8(data[off + 2u64]) } else { meshopt_read_i16_le(data, off + 4u64) }
+        if iz <= 0 {
+            fail MeshoptError.new(MeshoptErrorKind.InvalidData, "OCTAHEDRAL filter third component must be positive", off)
+        }
+        let x = ix.to_f32()
+        let y = iy.to_f32()
+        let z = iz.to_f32() - meshopt_abs_f32(x) - meshopt_abs_f32(y)
+        let t = if z >= 0.0f32 { 0.0f32 } else { z }
+        x += if x >= 0.0f32 { t } else { -t }
+        y += if y >= 0.0f32 { t } else { -t }
+        let l = std.f32.sqrt(x * x + y * y + z * z)
+        if l == 0.0f32 {
+            fail MeshoptError.new(MeshoptErrorKind.InvalidData, "OCTAHEDRAL filter decoded zero-length vector", off)
+        }
+        let s = max_f / l
+        let xf = meshopt_round_signed_clamp(x * s, max_val)
+        let yf = meshopt_round_signed_clamp(y * s, max_val)
+        let zf = meshopt_round_signed_clamp(z * s, max_val)
+        if stride == 4u64 {
+            data[off] = (xf & 0xff).to_u8()
+            data[off + 1u64] = (yf & 0xff).to_u8()
+            data[off + 2u64] = (zf & 0xff).to_u8()
+        } else {
+            meshopt_write_i16_le(mut data, off, xf)
+            meshopt_write_i16_le(mut data, off + 2u64, yf)
+            meshopt_write_i16_le(mut data, off + 4u64, zf)
+        }
+    }
+}
+
+pub fn meshopt_decode_filter_quat(mut data: [u8], count: u64, stride: u64) fails { MeshoptError } {
+    if stride != 8u64 {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "QUATERNION filter requires byteStride 8", 0u64)
+    }
+    meshopt_check_filter_slice(data.len(), count, stride)?
+    let scale = 32767.0f32 / std.f32.sqrt(2.0f32)
+    for i in 0u64..count {
+        let off = i * 8u64
+        let i0 = meshopt_read_i16_le(data, off)
+        let i1 = meshopt_read_i16_le(data, off + 2u64)
+        let i2 = meshopt_read_i16_le(data, off + 4u64)
+        let i3 = meshopt_read_i16_le(data, off + 6u64)
+        let sf = i3 | 3
+        if sf <= 0 {
+            fail MeshoptError.new(MeshoptErrorKind.InvalidData, "QUATERNION filter scale component must be positive", off + 6u64)
+        }
+        let s = sf.to_f32()
+        let x = i0.to_f32()
+        let y = i1.to_f32()
+        let z = i2.to_f32()
+        let ws = s * s
+        let ww = ws * 2.0f32 - x * x - y * y - z * z
+        let w = std.f32.sqrt(if ww >= 0.0f32 { ww } else { 0.0f32 })
+        let ss = scale / s
+        let xf = meshopt_round_signed_clamp(x * ss, 32767)
+        let yf = meshopt_round_signed_clamp(y * ss, 32767)
+        let zf = meshopt_round_signed_clamp(z * ss, 32767)
+        let wf = meshopt_round_unsigned_clamp(w * ss, 32767)
+        let qc = (i3 & 3).to_u64()
+        meshopt_write_i16_le(mut data, off + ((qc + 1u64) & 3u64) * 2u64, xf)
+        meshopt_write_i16_le(mut data, off + ((qc + 2u64) & 3u64) * 2u64, yf)
+        meshopt_write_i16_le(mut data, off + ((qc + 3u64) & 3u64) * 2u64, zf)
+        meshopt_write_i16_le(mut data, off + (qc & 3u64) * 2u64, wf)
+    }
+}
+
+pub fn meshopt_decode_filter_exp(mut data: [u8], count: u64, stride: u64) fails { MeshoptError } {
+    if stride == 0u64 || stride % 4u64 != 0u64 {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "EXPONENTIAL filter requires positive byteStride divisible by 4", 0u64)
+    }
+    meshopt_check_filter_slice(data.len(), count, stride)?
+    let words = meshopt_checked_mul(count, stride / 4u64)?
+    for i in 0u64..words {
+        let off = i * 4u64
+        let v = std.bytes.load_u32_le(data, off)
+        let m_raw = v & 0x00ffffffu32
+        let m = if m_raw >= 0x00800000u32 { m_raw.to_i32() - 16777216 } else { m_raw.to_i32() }
+        let e_raw = v >> 24
+        let e = if e_raw >= 128u32 { e_raw.to_i32() - 256 } else { e_raw.to_i32() }
+        if e < -126 {
+            fail MeshoptError.new(MeshoptErrorKind.InvalidData, "EXPONENTIAL filter exponent out of supported range [-126, 127]", off)
+        }
+        let exp_f = std.f32.from_bits(((e + 127).to_u32()) << 23)
+        let res = exp_f * m.to_f32()
+        meshopt_write_u32_le(mut data, off, std.f32.to_bits(res))
+    }
+}
+
+pub fn meshopt_decode_filter_color(mut data: [u8], count: u64, stride: u64) fails { MeshoptError } {
+    if stride != 4u64 && stride != 8u64 {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "COLOR filter requires byteStride 4 or 8", 0u64)
+    }
+    meshopt_check_filter_slice(data.len(), count, stride)?
+    let max_val: i32 = if stride == 4u64 { 255 } else { 65535 }
+    let max_f = max_val.to_f32()
+    for i in 0u64..count {
+        let off = i * stride
+        let y: i32 = if stride == 4u64 { data[off].to_i32() } else { meshopt_read_u16_le(data, off).to_i32() }
+        let co: i32 = if stride == 4u64 { meshopt_read_i8(data[off + 1u64]) } else { meshopt_read_i16_le(data, off + 2u64) }
+        let cg: i32 = if stride == 4u64 { meshopt_read_i8(data[off + 2u64]) } else { meshopt_read_i16_le(data, off + 4u64) }
+        let a_in: i32 = if stride == 4u64 { data[off + 3u64].to_i32() } else { meshopt_read_u16_le(data, off + 6u64).to_i32() }
+        if a_in < 2 {
+            fail MeshoptError.new(MeshoptErrorKind.InvalidData, "COLOR filter alpha component must have K >= 2", off)
+        }
+        let scale_mask = a_in
+        scale_mask = scale_mask | (scale_mask >> 1)
+        scale_mask = scale_mask | (scale_mask >> 2)
+        scale_mask = scale_mask | (scale_mask >> 4)
+        scale_mask = scale_mask | (scale_mask >> 8)
+        let r = y + co - cg
+        let g = y + cg
+        let b = y - co - cg
+        let a = ((a_in << 1) & scale_mask) | (a_in & 1)
+        let ss = max_f / scale_mask.to_f32()
+        let rf = meshopt_round_unsigned_clamp(r.to_f32() * ss, max_val)
+        let gf = meshopt_round_unsigned_clamp(g.to_f32() * ss, max_val)
+        let bf = meshopt_round_unsigned_clamp(b.to_f32() * ss, max_val)
+        let af = meshopt_round_unsigned_clamp(a.to_f32() * ss, max_val)
+        if stride == 4u64 {
+            data[off] = rf.to_u8()
+            data[off + 1u64] = gf.to_u8()
+            data[off + 2u64] = bf.to_u8()
+            data[off + 3u64] = af.to_u8()
+        } else {
+            meshopt_write_u16_le(mut data, off, rf)
+            meshopt_write_u16_le(mut data, off + 2u64, gf)
+            meshopt_write_u16_le(mut data, off + 4u64, bf)
+            meshopt_write_u16_le(mut data, off + 6u64, af)
+        }
+    }
+}
+
+pub fn meshopt_decode_buffer(
+    src: [u8],
+    count: u64,
+    stride: u64,
+    mode: MeshoptMode,
+    filter: MeshoptFilter,
+) -> Vec<u8> fails { MeshoptError } {
+    meshopt_decode_buffer_with_limit(src, count, stride, mode, filter, MESHOPT_MAX_OUTPUT_BYTES)?
+}
+
+pub fn meshopt_decode_buffer_with_limit(
+    src: [u8],
+    count: u64,
+    stride: u64,
+    mode: MeshoptMode,
+    filter: MeshoptFilter,
+    max_output_bytes: u64,
+) -> Vec<u8> fails { MeshoptError } {
+    meshopt_check_filter_args(mode, filter, count, stride)?
+    let total = meshopt_checked_mul(count, stride)?
+    if total > max_output_bytes {
+        fail MeshoptError.new(MeshoptErrorKind.BufferOverflow, "output byte length exceeds configured limit", 0u64)
+    }
+    let out = match mode {
+        MeshoptMode.Attributes => meshopt_decode_vertex_buffer_with_limit(src, count, stride, max_output_bytes)?,
+        MeshoptMode.Triangles => meshopt_decode_index_buffer_with_limit(src, count, stride, max_output_bytes)?,
+        MeshoptMode.Indices => meshopt_decode_index_sequence_with_limit(src, count, stride, max_output_bytes)?,
+    }
+    match filter {
+        MeshoptFilter.None => {},
+        MeshoptFilter.Octahedral => meshopt_decode_filter_oct(mut out.view_of_mut(), count, stride)?,
+        MeshoptFilter.Quaternion => meshopt_decode_filter_quat(mut out.view_of_mut(), count, stride)?,
+        MeshoptFilter.Exponential => meshopt_decode_filter_exp(mut out.view_of_mut(), count, stride)?,
+        MeshoptFilter.Color => meshopt_decode_filter_color(mut out.view_of_mut(), count, stride)?,
+    }
+    out
+}
+
+pub fn meshopt_decode_buffer_into(
+    src: [u8],
+    count: u64,
+    stride: u64,
+    mode: MeshoptMode,
+    filter: MeshoptFilter,
+    mut dst: [u8],
+) fails { MeshoptError } {
+    meshopt_check_filter_args(mode, filter, count, stride)?
+    let total = meshopt_checked_mul(count, stride)?
+    if dst.len() != total {
+        fail MeshoptError.new(MeshoptErrorKind.InvalidArgument, "destination slice length must equal count * stride", 0u64)
+    }
+    match mode {
+        MeshoptMode.Attributes => meshopt_decode_vertex_buffer_into(src, count, stride, mut dst)?,
+        MeshoptMode.Triangles => meshopt_decode_index_buffer_into(src, count, stride, mut dst)?,
+        MeshoptMode.Indices => meshopt_decode_index_sequence_into(src, count, stride, mut dst)?,
+    }
+    match filter {
+        MeshoptFilter.None => {},
+        MeshoptFilter.Octahedral => meshopt_decode_filter_oct(mut dst, count, stride)?,
+        MeshoptFilter.Quaternion => meshopt_decode_filter_quat(mut dst, count, stride)?,
+        MeshoptFilter.Exponential => meshopt_decode_filter_exp(mut dst, count, stride)?,
+        MeshoptFilter.Color => meshopt_decode_filter_color(mut dst, count, stride)?,
+    }
+}

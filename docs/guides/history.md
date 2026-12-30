@@ -64,6 +64,8 @@ For September 2000 to 5 July 2007, the default crop has **849,964 m²** of share
 
 The source is [USGS Open-File Report 2008–1169](https://pubs.usgs.gov/publication/ofr20081169), J. A. Messerich, S. P. Schilling and R. A. Thompson. All 27 models come from aerial photogrammetry. The September 2000 baseline has 10 m samples. The 26 later models have 2 m samples. The [metadata](https://pubs.usgs.gov/of/2008/1169/downloads/MSH_OFR-1169.met) and [supplement](https://pubs.usgs.gov/of/2008/1169/downloads/MSH_INFO.zip) disagree on the September day, so the studio retains month precision and displays a range of possible elapsed days. The crop uses bilinear interpolation where necessary and stores heights to the nearest centimetre. Storage precision does not establish survey accuracy.
 
+To play a change in the shape of the summit, [compare the 2,275 m contours in Daybreak](../web_daybreak/?level=2275&compare=1). Open **Files** to take the interpolated vertices back to a map. The [Daybreak guide](./daybreak.md) explains how a loop is selected when a ridge splits.
+
 ## Interpret satellite colour
 
 The [seven 2024 scenes](../web_history_studio/?mode=1) use [Sentinel-2 Level-2A COGs](https://registry.opendata.aws/sentinel-2-l2a-cogs/) for tile 10TES. **Contains modified Copernicus Sentinel data 2024.** Open **Help** for the Earth Search records for A and B.
