@@ -1,0 +1,483 @@
+namespace bm_media_ingest
+
+priv const RS_PI: f64 = 3.14159265358979323846f64
+
+/// Separable image resampling kernel (adopted from MIT heme).
+@derive(Copy, Eq, Show)
+pub enum ResampleKernel {
+    Nearest,
+    Bilinear,
+    CatmullRom,
+    Mitchell,
+    Lanczos3,
+}
+
+/// Returns the unit-scale support radius of `k` in source pixels.
+pub fn ResampleKernel.support_radius(k: ResampleKernel) -> f64 {
+    match k {
+        .Nearest => 0.5f64,
+        .Bilinear => 1.0f64,
+        .CatmullRom => 2.0f64,
+        .Mitchell => 2.0f64,
+        .Lanczos3 => 3.0f64,
+    }
+}
+
+/// Returns a stable lowercase identifier for `k`.
+pub fn ResampleKernel.label(k: ResampleKernel) -> str {
+    match k {
+        .Nearest => "nearest",
+        .Bilinear => "bilinear",
+        .CatmullRom => "catmull_rom",
+        .Mitchell => "mitchell",
+        .Lanczos3 => "lanczos3",
+    }
+}
+
+/// Configuration for the streaming separable RGBA resampler.
+@derive(Copy, Eq, Show)
+pub struct ResampleConfig {
+    pub kernel: ResampleKernel,
+    pub linear_light: bool,
+    pub premultiply_alpha: bool,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_pixels: u64,
+}
+
+/// Default high-quality configuration: linear-light sRGB + premultiplied alpha.
+pub fn ResampleConfig.default(kernel: ResampleKernel) -> ResampleConfig {
+    ResampleConfig {
+        kernel: kernel,
+        linear_light: true,
+        premultiply_alpha: true,
+        max_width: MAX_IMAGE_WIDTH,
+        max_height: MAX_IMAGE_HEIGHT,
+        max_pixels: MAX_IMAGE_PIXELS,
+    }
+}
+
+@derive(Copy)
+priv struct ResampleSpan {
+    start: u64,
+    offset: u64,
+    count: u64,
+}
+
+/// Reusable bounded scratch buffers for streaming scanline/strip resampling.
+/// Only holds the active vertical kernel window of horizontally resampled rows, never the full source image.
+pub struct ResampleScratch {
+    priv h_spans: Vec<ResampleSpan>,
+    priv h_weights: Vec<f32>,
+    priv v_spans: Vec<ResampleSpan>,
+    priv v_weights: Vec<f32>,
+    priv src_row_f32: Vec<f32>,
+    priv ring_rgba: Vec<f32>,
+    priv ring_row_ids: Vec<i64>,
+    priv ring_capacity: u64,
+    priv peak_ring_rows: u64,
+    priv lut_ready: bool,
+    priv srgb_to_lin: Vec<f32>,
+}
+
+/// Constructs an empty reusable `ResampleScratch`.
+pub fn ResampleScratch.new() -> ResampleScratch {
+    ResampleScratch {
+        h_spans: Vec.new(),
+        h_weights: Vec.new(),
+        v_spans: Vec.new(),
+        v_weights: Vec.new(),
+        src_row_f32: Vec.new(),
+        ring_rgba: Vec.new(),
+        ring_row_ids: Vec.new(),
+        ring_capacity: 0u64,
+        peak_ring_rows: 0u64,
+        lut_ready: false,
+        srgb_to_lin: Vec.new(),
+    }
+}
+
+/// Returns the peak number of buffered intermediate horizontal rows required during the last resample.
+pub fn ResampleScratch.peak_ring_rows(s: ResampleScratch) -> u64 {
+    s.peak_ring_rows
+}
+
+/// Returns the approximate scratch footprint in bytes for the bounded intermediate ring buffer.
+pub fn ResampleScratch.scratch_bytes(s: ResampleScratch) -> u64 {
+    (s.ring_rgba.len() + s.src_row_f32.len() + s.h_weights.len() + s.v_weights.len()) * 4u64
+        + s.ring_row_ids.len() * 8u64
+}
+
+/// Exact IEC 61966-2-1 sRGB byte to linear-light `[0, 1]` f32 conversion.
+pub fn srgb_u8_to_linear_f32(v: u8) -> f32 {
+    let x = v.to_f64() / 255.0f64
+    let lin = if x <= 0.04045f64 {
+        x / 12.92f64
+    } else {
+        std.f64.pow((x + 0.055f64) / 1.055f64, 2.4f64)
+    }
+    lin.to_f32()
+}
+
+/// Exact IEC 61966-2-1 linear-light `[0, 1]` f32 to sRGB byte conversion with clamping and rounding.
+pub fn linear_f32_to_srgb_u8(v: f32) -> u8 {
+    let x = v.to_f64()
+    if !std.f64.is_finite(x) || x <= 0.0f64 {
+        return 0u8
+    }
+    if x >= 1.0f64 {
+        return 255u8
+    }
+    let s = if x <= 0.0031308f64 {
+        x * 12.92f64
+    } else {
+        1.055f64 * std.f64.pow(x, 1.0f64 / 2.4f64) - 0.055f64
+    }
+    let q = std.f64.floor(s * 255.0f64 + 0.5f64)
+    if q <= 0.0f64 {
+        0u8
+    } else if q >= 255.0f64 {
+        255u8
+    } else {
+        q.to_u8()
+    }
+}
+
+priv fn rs_u8_round_f32(v: f32) -> u8 {
+    let x = v.to_f64()
+    if !std.f64.is_finite(x) || x <= 0.0f64 {
+        return 0u8
+    }
+    if x >= 1.0f64 {
+        return 255u8
+    }
+    let q = std.f64.floor(x * 255.0f64 + 0.5f64)
+    if q <= 0.0f64 {
+        0u8
+    } else if q >= 255.0f64 {
+        255u8
+    } else {
+        q.to_u8()
+    }
+}
+
+priv fn rs_ensure_lut(mut s: ResampleScratch) {
+    if s.lut_ready && s.srgb_to_lin.len() == 256u64 {
+        return
+    }
+    s.srgb_to_lin.clear()
+    for i in 0u64..256u64 {
+        s.srgb_to_lin.push(srgb_u8_to_linear_f32(i.to_u8()))
+    }
+    s.lut_ready = true
+}
+
+priv fn rs_kernel_weight(k: ResampleKernel, distance: f64) -> f64 {
+    let x = std.f64.abs(distance)
+    let radius = k.support_radius()
+    if x > radius || (x == radius && radius > 0.5f64) {
+        return 0.0f64
+    }
+    match k {
+        .Nearest => if distance > -0.5f64 { 1.0f64 } else { 0.0f64 },
+        .Bilinear => 1.0f64 - x,
+        .CatmullRom => {
+            if x < 1.0f64 {
+                1.0f64 + x * x * (1.5f64 * x - 2.5f64)
+            } else {
+                (2.0f64 - x) * (2.0f64 - x) * (1.0f64 - x) * 0.5f64
+            }
+        }
+        .Mitchell => {
+            if x < 1.0f64 {
+                (16.0f64 + x * x * (21.0f64 * x - 36.0f64)) / 18.0f64
+            } else {
+                (32.0f64 + x * (-60.0f64 + x * (36.0f64 - 7.0f64 * x))) / 18.0f64
+            }
+        }
+        .Lanczos3 => {
+            if x == 0.0f64 {
+                return 1.0f64
+            }
+            if x == std.f64.floor(x) {
+                return 0.0f64
+            }
+            let t = RS_PI * x
+            std.f64.sin(t) * std.f64.sin(t / 3.0f64) * 3.0f64 / (t * t)
+        }
+    }
+}
+
+priv fn rs_build_axis(
+    src_len: u32,
+    dst_len: u32,
+    k: ResampleKernel,
+    mut spans: Vec<ResampleSpan>,
+    mut weights: Vec<f32>,
+) -> u64 {
+    spans.clear()
+    weights.clear()
+    let s = src_len.to_i64()
+    let t = dst_len.to_i64()
+    let max_taps = 1u64
+    let ratio = src_len.to_f64() / dst_len.to_f64()
+    let scale = if ratio > 1.0f64 { ratio } else { 1.0f64 }
+    let radius = scale * k.support_radius()
+    for at in 0i64..t {
+        let offset = weights.len()
+        if k is .Nearest {
+            let nearest = (2i64 * at + 1i64) * s / (2i64 * t)
+            let clamped = if nearest < 0i64 { 0i64 } else if nearest >= s { s - 1i64 } else { nearest }
+            weights.push(1.0f32)
+            spans.push(ResampleSpan { start: clamped.to_u64(), offset: offset, count: 1u64 })
+            continue
+        }
+        let center = (at.to_f64() + 0.5f64) * ratio - 0.5f64
+        let lo_raw = std.f64.ceil(center - radius).to_i64()
+        let hi_raw = std.f64.floor(center + radius).to_i64()
+        let lo = if lo_raw < 0i64 { 0i64 } else { lo_raw }
+        let hi = if hi_raw >= s { s - 1i64 } else { hi_raw }
+        if lo > hi {
+            let nearest = std.f64.floor(center + 0.5f64).to_i64()
+            let clamped = if nearest < 0i64 { 0i64 } else if nearest >= s { s - 1i64 } else { nearest }
+            weights.push(1.0f32)
+            spans.push(ResampleSpan { start: clamped.to_u64(), offset: offset, count: 1u64 })
+            continue
+        }
+        let total = 0.0f64
+        for idx in lo..(hi + 1i64) {
+            let w = rs_kernel_weight(k, (idx.to_f64() - center) / scale)
+            weights.push(w.to_f32())
+            total += w
+        }
+        let count = weights.len() - offset
+        if total != 0.0f64 {
+            for i in offset..weights.len() {
+                weights[i] = (weights[i].to_f64() / total).to_f32()
+            }
+        } else if count > 0u64 {
+            weights[offset] = 1.0f32
+        }
+        if count > max_taps {
+            max_taps = count
+        }
+        spans.push(ResampleSpan { start: lo.to_u64(), offset: offset, count: count })
+    }
+    max_taps
+}
+
+priv fn rs_decode_and_horiz_row(
+    src: [u8],
+    src_row: u64,
+    src_w: u64,
+    dst_w: u64,
+    slot: u64,
+    linear_light: bool,
+    premul: bool,
+    mut scratch: ResampleScratch,
+) {
+    let row_off = src_row * src_w * 4u64
+    let inv255 = 1.0f32 / 255.0f32
+    for x in 0u64..src_w {
+        let p = row_off + x * 4u64
+        let d = x * 4u64
+        let r = if linear_light { scratch.srgb_to_lin[src[p].to_u64()] } else { src[p].to_f32() * inv255 }
+        let g = if linear_light { scratch.srgb_to_lin[src[p + 1u64].to_u64()] } else { src[p + 1u64].to_f32() * inv255 }
+        let b = if linear_light { scratch.srgb_to_lin[src[p + 2u64].to_u64()] } else { src[p + 2u64].to_f32() * inv255 }
+        let a = src[p + 3u64].to_f32() * inv255
+        if premul {
+            scratch.src_row_f32[d] = r * a
+            scratch.src_row_f32[d + 1u64] = g * a
+            scratch.src_row_f32[d + 2u64] = b * a
+            scratch.src_row_f32[d + 3u64] = a
+        } else {
+            scratch.src_row_f32[d] = r
+            scratch.src_row_f32[d + 1u64] = g
+            scratch.src_row_f32[d + 2u64] = b
+            scratch.src_row_f32[d + 3u64] = a
+        }
+    }
+    let ring_base = slot * dst_w * 4u64
+    for dx in 0u64..dst_w {
+        let sp = scratch.h_spans[dx]
+        let p0 = sp.start * 4u64
+        let f0 = scratch.src_row_f32[p0]
+        let f1 = scratch.src_row_f32[p0 + 1u64]
+        let f2 = scratch.src_row_f32[p0 + 2u64]
+        let f3 = scratch.src_row_f32[p0 + 3u64]
+        let s0 = f0
+        let s1 = f1
+        let s2 = f2
+        let s3 = f3
+        // Residual-weight accumulation from first tap preserves DC energy exactly.
+        for i in 1u64..sp.count {
+            let w = scratch.h_weights[sp.offset + i]
+            let pi = (sp.start + i) * 4u64
+            s0 += (scratch.src_row_f32[pi] - f0) * w
+            s1 += (scratch.src_row_f32[pi + 1u64] - f1) * w
+            s2 += (scratch.src_row_f32[pi + 2u64] - f2) * w
+            s3 += (scratch.src_row_f32[pi + 3u64] - f3) * w
+        }
+        let out_p = ring_base + dx * 4u64
+        scratch.ring_rgba[out_p] = s0
+        scratch.ring_rgba[out_p + 1u64] = s1
+        scratch.ring_rgba[out_p + 2u64] = s2
+        scratch.ring_rgba[out_p + 3u64] = s3
+    }
+    scratch.ring_row_ids[slot] = src_row.to_i64()
+}
+
+/// Resamples tightly packed RGBA8 `src` into `dst_w x dst_h` RGBA8 using a streaming
+/// separable pipeline with bounded ring-buffer scratch memory in `scratch`.
+pub fn resample_rgba_streaming(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    cfg: ResampleConfig,
+    mut scratch: ResampleScratch,
+) -> Result<Vec<u8>, ImageError> {
+    let limits = ImageDecodeLimits {
+        max_width: cfg.max_width,
+        max_height: cfg.max_height,
+        max_pixels: cfg.max_pixels,
+        max_input_bytes: MAX_IMAGE_INPUT_BYTES,
+    }
+    let src_bytes = img_rgba_bytes(src_w, src_h, limits)?
+    if src.len != src_bytes {
+        return .Err(.InvalidPixelBuffer)
+    }
+    let dst_bytes = img_rgba_bytes(dst_w, dst_h, limits)?
+    let sw = src_w.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+
+    let _ = rs_build_axis(src_w, dst_w, cfg.kernel, mut scratch.h_spans, mut scratch.h_weights)
+    let max_v_taps = rs_build_axis(src_h, dst_h, cfg.kernel, mut scratch.v_spans, mut scratch.v_weights)
+
+    if cfg.linear_light {
+        rs_ensure_lut(mut scratch)
+    }
+
+    let need_src_row = sw * 4u64
+    if scratch.src_row_f32.len() < need_src_row {
+        scratch.src_row_f32 = Vec.filled<f32>(need_src_row, 0.0f32)
+    }
+
+    let ring_rows = max_v_taps + 1u64
+    let need_ring = ring_rows * dw * 4u64
+    if scratch.ring_rgba.len() < need_ring {
+        scratch.ring_rgba = Vec.filled<f32>(need_ring, 0.0f32)
+    }
+    scratch.ring_capacity = ring_rows
+    scratch.peak_ring_rows = ring_rows
+    scratch.ring_row_ids.clear()
+    for _ in 0u64..ring_rows {
+        scratch.ring_row_ids.push(-1i64)
+    }
+
+    let out = Vec.filled<u8>(dst_bytes, 0u8)
+    let row_stride_f32 = dw * 4u64
+    for dy in 0u64..dh {
+        let vsp = scratch.v_spans[dy]
+        // Stream only the source rows in the active vertical window into the ring buffer.
+        for i in 0u64..vsp.count {
+            let sr = vsp.start + i
+            let slot = sr % ring_rows
+            if scratch.ring_row_ids[slot] != sr.to_i64() {
+                rs_decode_and_horiz_row(
+                    src,
+                    sr,
+                    sw,
+                    dw,
+                    slot,
+                    cfg.linear_light,
+                    cfg.premultiply_alpha,
+                    mut scratch,
+                )
+            }
+        }
+        let slot0 = vsp.start % ring_rows
+        let base0 = slot0 * row_stride_f32
+        let dst_row = dy * row_stride_f32
+        for dx in 0u64..dw {
+            let off = dx * 4u64
+            let f0 = scratch.ring_rgba[base0 + off]
+            let f1 = scratch.ring_rgba[base0 + off + 1u64]
+            let f2 = scratch.ring_rgba[base0 + off + 2u64]
+            let f3 = scratch.ring_rgba[base0 + off + 3u64]
+            let s0 = f0
+            let s1 = f1
+            let s2 = f2
+            let s3 = f3
+            for i in 1u64..vsp.count {
+                let w = scratch.v_weights[vsp.offset + i]
+                let sl = (vsp.start + i) % ring_rows
+                let bi = sl * row_stride_f32 + off
+                s0 += (scratch.ring_rgba[bi] - f0) * w
+                s1 += (scratch.ring_rgba[bi + 1u64] - f1) * w
+                s2 += (scratch.ring_rgba[bi + 2u64] - f2) * w
+                s3 += (scratch.ring_rgba[bi + 3u64] - f3) * w
+            }
+            let a = if s3 < 0.0f32 { 0.0f32 } else if s3 > 1.0f32 { 1.0f32 } else { s3 }
+            let r = s0
+            let g = s1
+            let b = s2
+            if cfg.premultiply_alpha {
+                if a > 1.0e-6f32 {
+                    let inv_a = 1.0f32 / a
+                    r *= inv_a
+                    g *= inv_a
+                    b *= inv_a
+                } else {
+                    r = 0.0f32
+                    g = 0.0f32
+                    b = 0.0f32
+                }
+            }
+            let out_p = dst_row + off
+            if cfg.linear_light {
+                out[out_p] = linear_f32_to_srgb_u8(r)
+                out[out_p + 1u64] = linear_f32_to_srgb_u8(g)
+                out[out_p + 2u64] = linear_f32_to_srgb_u8(b)
+            } else {
+                out[out_p] = rs_u8_round_f32(r)
+                out[out_p + 1u64] = rs_u8_round_f32(g)
+                out[out_p + 2u64] = rs_u8_round_f32(b)
+            }
+            out[out_p + 3u64] = rs_u8_round_f32(a)
+        }
+    }
+    .Ok(move out)
+}
+
+/// Convenience wrapper allocating a fresh bounded `ResampleScratch` to resample RGBA8 `src`.
+pub fn resample_rgba(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    cfg: ResampleConfig,
+) -> Result<Vec<u8>, ImageError> {
+    let scratch = ResampleScratch.new()
+    resample_rgba_streaming(src, src_w, src_h, dst_w, dst_h, cfg, mut scratch)
+}
+
+/// Resamples `img` to `dst_w x dst_h` preserving its color space and metadata.
+pub fn RgbaImage.resample(img: RgbaImage, dst_w: u32, dst_h: u32, cfg: ResampleConfig) -> Result<RgbaImage, ImageError> {
+    let pixels = resample_rgba(img.pixels.view_of(), img.width, img.height, dst_w, dst_h, cfg)?
+    .Ok(RgbaImage {
+        width: dst_w,
+        height: dst_h,
+        pixels: move pixels,
+        color_space: img.color_space,
+        metadata: ImageMetadata {
+            exif: img_clone_vec(img.metadata.exif),
+            icc: img_clone_vec(img.metadata.icc),
+            orientation: img.metadata.orientation,
+            icc_kind: img.metadata.icc_kind,
+        },
+    })
+}
