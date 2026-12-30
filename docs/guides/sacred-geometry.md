@@ -58,6 +58,27 @@ fn button(mut board:bm_surface.Board,t:f64) {
 
 `Anchor.point` samples a single pose. Call `a.toggle_glide(pose,taps)` to start or stop a glide at its current position. `Anchor.motion` also estimates velocity from two nearby poses. Its last argument is the signed playback rate, which defaults to one. For reverse playback at double speed, pass the decreasing playhead and a rate of `-2.0`. To pick a strand from a pointer, use `bm_sacred.Anchor.nearest(pose,taps,x,y)` on contact and keep the returned address as the drawing moves.
 
+### Move between two moving strands
+
+With playback running, tap one strand and then tap another before the button lands. Try dragging the button toward the edge of the drawing. The copper threads reach back along the strand. Blue threads show where it is headed. Release on another strand to carry your finger’s velocity into the new motion. Release outside the drawing to return to the old strand.
+
+A transfer moves the control. The CSV, link and sketch describe the selected strand. Pausing holds the control where it is. Scrubbing takes you directly to the point on the curve. Reduced motion skips the transfer.
+
+Use `bm_motion_choreo.Handoff` to move a hit target between any two paths. Give it the current position and velocity once. Each frame, pass the destination’s **current** position and velocity with the elapsed wall time. Even if that destination changes direction, the two velocities agree when the transfer ends. To change targets early, start another transfer from the sample that is on screen.
+
+```blood
+fn cross(a:bm_sacred.Anchor,b:bm_sacred.Anchor,start:f64,elapsed:f64) -> bm_motion_choreo.WavePoint {
+    let s=bm_sacred.Settings {figure:.Hopf,fold:1.0}
+    let source=a.motion(s,[],start)
+    let target=b.motion(s,[],start+elapsed)
+    let .Ok(move_to)=bm_motion_choreo.Handoff.new(source,0.6,0.22)
+        else {return target}
+    move_to.at(target,elapsed)
+}
+```
+
+Here the move lasts 600 ms. At its midpoint the sideways offset is 22% of the gap between the coasting control and its destination. Change the sign to bend the other way. Both anchors use the drawing’s radius as the unit of length. Pass the returned position through the same layout transform for drawing and hit testing.
+
 ## Keep a performance
 
 **Export** is available on the desktop and on phones. Files are made locally. A performance link stores the playhead, view, speed, lighting and recorded touches in the URL. Anyone who has the link can replay those values. It opens with sound off.
