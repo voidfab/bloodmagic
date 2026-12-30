@@ -121,6 +121,7 @@ The image is a simulation. The drawing supplies the mount position and direction
 | 0 | Reset the active view. |
 | 1, 2, 3 | Compare relief, registered imagery and LiDAR where available. |
 | S | Show the axial terrain section. |
+| C | Hold or release the current sightline. When the aim changes, swap the two measurements. |
 | G | Save the lifted sightline as GeoJSON. |
 | O | Open a saved sightline or aim at one GeoJSON point. |
 | P | Project or retract sampled image rays in the lifted view. |
@@ -142,6 +143,12 @@ At the [depot](../web_threshold/?view=scope&tilt=10), the rail lines and footpri
 ### Pick a crest
 
 Tap the terrain in the viewfinder. The camera slews until the spot reaches the crosshair. A drag still turns the view. In **Sightline**, tap a second location. The observer stays in place so you can compare the measurements. Drag along the elevation profile to aim at a different distance on the same bearing. A cancelled pointer gesture restores the prior measurement. **Eye view** brings you down to the new direction. Press **0** there to restore the mount settings.
+
+### Compare two crossings
+
+In the [lifted view](../web_threshold/?site=crater&view=sightline&profile=1), choose **Hold line** or press **C**. Tap a second ridge or drag the profile. Choose **Swap** or press **C** again to alternate between the two rays. Opening another saved line from the same mount also holds the previous measurement. A cyan trace fades from the old crossing while the camera stays in view. The orange ray, profile and exports refer to the selected measurement throughout the move.
+
+Choose **Release line** while looking at the held position to unpin it. **Reset** or **0** clears the pair and restores the viewing angle. Returning to the assembly also clears it. **Space** still starts a scan, and reduced motion switches directly between the two measurements.
 
 ### Project an image onto terrain
 
@@ -219,7 +226,7 @@ unzip mount-st-helens.zip -d rim
 
 Open `rim/Threshold.html`. Use **O** once for each numbered file. The practice drawing starts with three levels and 20 placements. Its site control is intact, with automatic sample loading disabled. Add the elevation grid, the aerial GeoTIFF and the laser returns. The image is the decoded NAIP JPEG on the grid specified by its world file.
 
-Open **05** to follow the 482.9 m line used in *Sightline*. Open **06** to compare the 101.8 m line. Both use CAM-01. Try **2** for registered imagery and **3** for the return cloud. For a shorter exercise, open the built-in [crater survey](../web_threshold/?site=crater) and load just the [far line](../web_threshold/data/rim-far.geojson) or the [near line](../web_threshold/data/rim-near.geojson).
+Open **05** to follow the 482.9 m line used in *Sightline*. Open **06** to compare the 101.8 m line. Both use CAM-01. Press **C** to swap between the measurements. Try **2** for registered imagery and **3** for the return cloud. For a shorter exercise, open the built-in [crater survey](../web_threshold/?site=crater) and load just the [far line](../web_threshold/data/rim-far.geojson) or the [near line](../web_threshold/data/rim-near.geojson).
 
 Run the same import in native Blood. Change `05-rim-far` to `06-rim-near` for the second bearing. Append `--sightline-csv` to write the 128 profile samples to standard output.
 
@@ -283,4 +290,4 @@ For a single frame substitute `--png --at 13` for `--frames` and write to a PNG.
 
 [Scale Motion](../api/bm_scale_motion.html) exposes `KeySequence.read` and `take` to drive other surfaces. For a measurement, use `Perspective.frame` to project east, north and up in metres. `Projector.ray` reverses a screen coordinate and `segment` clips a line crossing the eye plane. Given a ground range along the optical axis, `Perspective.inspect` produces a reversible `Inspection` between the eye and a view of both ends.
 
-For an application, put a [Flight](../api/bm_scale_motion.html) beside the view state. Save the camera on the first inward step. Call `step` for input and `sample` once per frame, then project from the saved camera using the returned fractional position. At zero, restore the bookmark. Use `clear` on direct manipulation and `hidden` when the host suspends the window. Use `View.follow` to keep a feature on a straight screen path through a turn, even when its projected floor turns edge-on. The [Threshold API](../api/bm_threshold.html) adds a nine-stop survey and an absolute film clock.
+For an application, put a [Flight](../api/bm_scale_motion.html) beside the view state. Save the camera on the first inward step. Call `step` for input and `sample` once per frame, then project from the saved camera using the returned fractional position. At zero, restore the bookmark. Use `clear` on direct manipulation and `hidden` when the host suspends the window. Use `Projector.follow` to move between two perspective views around a common world point. Use `View.follow` to keep a feature on a straight screen path through a turn, even when its projected floor turns edge-on. The [Threshold API](../api/bm_threshold.html) adds a nine-stop survey and an absolute film clock.
