@@ -1,6 +1,6 @@
 # Package catalog
 
-480 libraries and 21 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+485 libraries and 21 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -286,7 +286,7 @@
 
 ## Interface
 
-98 packages in `libs/ui`: components, editors, charts and complete workspaces.
+101 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -360,7 +360,10 @@
 | --- | --- | --- |
 | [`bm_timeline`](libs/ui/bm_timeline/) | App | Keyframes, easing curves and clips |
 | [`bm_motion_machine`](libs/ui/bm_motion_machine/) | Experimental | Interactive animation state machines |
-| [`bm_motion_choreo`](libs/ui/bm_motion_choreo/) | Experimental | Shared-element motion, cascades, travelling waves and local clocks |
+| [`bm_motion_choreo`](libs/ui/bm_motion_choreo/) | Experimental | Animate moving destinations, shared controls, waves and local clocks |
+| [`bm_surface_motion`](libs/ui/bm_surface_motion/) | Experimental | Draw and pick live controls on tilted layers and moving windows |
+| [`bm_motion_desk`](libs/ui/bm_motion_desk/) | Experimental | Edit paths and pass a live player between windows |
+| [`bm_motion_window`](libs/ui/bm_motion_window/) | Experimental | Open Motion Desk in a native application window |
 | [`bm_sacred`](libs/ui/bm_sacred/) | Experimental | Play geometric figures and record gestures that bend time |
 | [`bm_kinetic_type`](libs/ui/bm_kinetic_type/) | Experimental | Animated typography |
 | [`bm_optical_stage`](libs/ui/bm_optical_stage/) | Experimental | 3D stage, orbital camera and picking |
@@ -526,7 +529,7 @@
 
 ## Audio
 
-26 packages in `libs/audio`: capture, processing, metering and synthesis.
+28 packages in `libs/audio`: capture, processing, metering and synthesis.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -549,6 +552,8 @@
 | [`bm_spatial_audio`](libs/audio/bm_spatial_audio/) | Experimental | Binaural audio and room acoustics |
 | [`bm_sound`](libs/audio/bm_sound/) | Experimental | Procedural soundtrack synthesis |
 | [`bm_sound_target`](libs/audio/bm_sound_target/) | Experimental | What a sound should be, written before it is made, and where a sound misses it |
+| [`bm_place`](libs/audio/bm_place/) | Experimental | One description of a room for every sound: size, materials, where players and listener are; echoes, tail and what comes through a wall |
+| [`bm_players`](libs/audio/bm_players/) | Experimental | Plays a written tune as one person would: linked timing, scoops, late vibrato and breath, with a whistle to play it on |
 | [`bm_sound_maker`](libs/audio/bm_sound_maker/) | Experimental | Makes a sound from a short text of layers: voices, tones, noise, struck and bowed metal, drums and grains |
 | [`bm_sound_blind`](libs/audio/bm_sound_blind/) | Experimental | Pictures, numbers and questions for a reader who must not know what a sound is |
 | [`bm_sound_recipe`](libs/audio/bm_sound_recipe/) | Experimental | Short text recipes of edits to a sound: EQ, dynamics, repair, fades, layers and reverb |

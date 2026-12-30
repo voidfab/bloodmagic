@@ -2,6 +2,8 @@
 
 Start with [Node Graph](../web_nodegraph_studio/) for a working canvas, or open the [Storybook](../storybook/) to compare a single component across themes. The default PostIndustrial preset uses a near-black canvas, graphite panels, square corners and short, critically damped transitions.
 
+For transitions between layouts, see [Motion Desk](./motion-desk.md). Try transferring the player between two tilted windows, then export the gesture as Blood.
+
 ## Choose the edge profile
 
 Add `bm_theme` and `bm_ui_draw` to your package dependencies. Create a draw list once and clear it at the start of the next frame.
@@ -203,20 +205,22 @@ The same script accepts `https://voidfab.github.io/bloodmagic/`. It checks symbo
 
 Start a new surface with `bloodmagic new scope --wasm`. The view, state, input mapping and drawing live in Blood. Keep operating system services in the desktop host and use the shared [browser loader](../shared/blood_surface.js) on Pages. The loader hands pixels and platform events to the module. It can also forward a local file chosen by the user. The view validates the bytes before updating any state.
 
-A page with one view implements the `bm_surface.Surface` trait and forwards each export to `bm_surface.Host`, which owns the handles, checks buffer sizes and ignores calls to a closed page. Five methods are required: `load`, `resize`, `pointer`, `key` and `frame`. The rest have empty defaults. Export only the events the page handles, because the loader checks which names exist.
+A page with one view implements the `bm_surface.Surface` trait and forwards each export to `bm_surface.Host`, which owns the handles, checks buffer sizes and ignores calls to a closed page. Implement `load`, `resize`, `pointer` and `key`. You can write a frame into the host buffer with `frame` or expose your existing canvas through `draw` and `pixels`. Export only the events the page handles, because the loader checks which names exist.
 
 For a complete example, compare [Signal inspector](../components/starter.html) and [Route pair](../route-pair.html). They use the same compiled module. The fourth input file in the route page is the public parcel schedule. The first three files on both pages contain the fonts. See `bm_surface.Board` for clipping, target registration and density, `bm_instruments.Workbench` for frame scheduling and `instruments_wasm` for the exported functions.
 
-After editing the controls or their public assets, rebuild the module and then both downloads from the repository root.
+For a moving component, try [Phase Pair](../components/phase-pair.html?tour=1) or [download the motion starter](../components/bloodmagic-motion.zip). One slider travels between two live panels. The [Motion Desk guide](./motion-desk.md) shows how to substitute a path exported from your own drawing.
+
+After editing controls or their public assets, rebuild the affected modules and the starter downloads from the repository root.
 
 ```sh
-blood run bm_wasm_build.main -- instruments_wasm
+blood run bm_wasm_build.main -- instruments_wasm phase_pair_surface
 blood run bm_starter_pack.main
 blood run bm_starter_pack.main -- --check
-blood test bm_instruments instruments_wasm bm_timetable bm_starter_pack bm_browser_check --timeout 180
+blood test bm_instruments instruments_wasm bm_timetable desk_motion phase_pair phase_pair_surface bm_starter_pack bm_browser_check --timeout 180
 ```
 
-The starter manifest is explicit. Add new portable sources in `tools/bm_starter_pack/src/manifest.blood`. If dependencies change, extract a starter, run `blood pkg lock` there and copy its `package.lock` to `tools/bm_starter_pack/kit.lock` before rebuilding the downloads. To refresh the loader after changing `tools/bm_cli_scaffold/src/browser.blood`, run `blood run bm_cli_scaffold.main -- --print-loader > docs/shared/blood_surface.js` and verify the generator tests.
+The starter manifest is explicit. Add new portable sources in `tools/bm_starter_pack/src/manifest.blood`. If dependencies change, extract the affected starter and run `blood pkg lock` there. Copy its `package.lock` to `tools/bm_starter_pack/motion.lock` for Phase Pair or `tools/bm_starter_pack/kit.lock` for the other two downloads, then rebuild. To refresh the loader after changing `tools/bm_cli_scaffold/src/browser.blood`, run `blood run bm_cli_scaffold.main -- --print-loader > docs/shared/blood_surface.js` and verify the generator tests.
 
 Register studio links in the Playground and Storybook galleries. Give each listing an accurate description of its live example or its native requirements. Check the [hosted documentation](#check-the-hosted-docs) after registration.
 

@@ -35,8 +35,9 @@ Press **X** or choose **Fold time**. Some layers overtake others, stop and run b
 
 1. Choose **Pin** or press **A**. Tap a strand to put the play button there. You can also drag the button or press **[** and **]** to step through the strands.
 2. Choose **Glide** to let the button travel the length of the strand and back. Choose it again to fix the button at its current point. Click the moving button to pause. Change figures and watch the same point move through the transition. Its copper trail covers the previous second of playback.
-3. Choose **Path only** or press **G**. This view fits the curve to the screen. Exported coordinates keep their original scale. Drag along the curve to scrub. Cool sections are slow and warm ones are fast. The white marks are one second apart in the score. In a tour the current ten seconds are brighter.
-4. Choose **Export**. The Blood sketch includes a `pinned(elapsed)` function for the control. **Save CSV** samples the same motion 60 times per second. The columns are `seconds,x,y,vx,vy`. Positions use radii from the centre with y positive down. Velocities use radii per second. The last row repeats the first position at the end of the loop.
+3. Choose **Path only** or press **G**. The trail extends from the playhead as the figure fades and the curve grows to fit the screen. Reverse the change at any time with **G**. Exported coordinates keep their original scale. Drag along the curve to scrub. Cool sections are slow and warm ones are fast. The white marks are one second apart in the score. In a tour the current ten seconds are brighter.
+4. Choose **Motion Desk** beside **Glide**, or press **O**. In [Motion Desk](./motion-desk.md), drag the orange player to another pane. This strand now shapes the transfer. In the browser a new tab opens with 160 sampled positions in its URL. On desktop a second native window opens. Send another strand to replace its path and press **Z** there to undo.
+5. Choose **Export** in Sacred Geometry. The Blood sketch includes a `pinned(elapsed)` function for the control. **Save CSV** samples the same motion 60 times per second. The columns are `seconds,x,y,vx,vy`. Positions use radii from the centre with y positive down. Velocities use radii per second. The last row repeats the first position at the end of the loop.
 
 To use the path on a different screen, multiply its position by a radius in pixels and add the centre of your layout. Multiply the velocity by the same radius. To release the control into a spring, pass that velocity into `retarget_with_velocity`.
 
@@ -58,6 +59,27 @@ fn button(mut board:bm_surface.Board,t:f64) {
 
 `Anchor.point` samples a single pose. Call `a.toggle_glide(pose,taps)` to start or stop a glide at its current position. `Anchor.motion` also estimates velocity from two nearby poses. Its last argument is the signed playback rate, which defaults to one. For reverse playback at double speed, pass the decreasing playhead and a rate of `-2.0`. To pick a strand from a pointer, use `bm_sacred.Anchor.nearest(pose,taps,x,y)` on contact and keep the returned address as the drawing moves.
 
+### Move between two moving strands
+
+With playback running, tap one strand and then tap another before the button lands. Try dragging the button toward the edge of the drawing. The copper threads reach back along the strand. Blue threads show where it is headed. Release on another strand to carry your finger’s velocity into the new motion. Release outside the drawing to return to the old strand.
+
+A transfer moves the control. The CSV, link and sketch describe the selected strand. Pausing holds the control where it is. Scrubbing takes you directly to the point on the curve. Reduced motion skips the transfer.
+
+Use `bm_motion_choreo.Handoff` to move a hit target between any two paths. Give it the current position and velocity once. Each frame, pass the destination’s **current** position and velocity with the elapsed wall time. Even if that destination changes direction, the two velocities agree when the transfer ends. To change targets early, start another transfer from the sample that is on screen.
+
+```blood
+fn cross(a:bm_sacred.Anchor,b:bm_sacred.Anchor,start:f64,elapsed:f64) -> bm_motion_choreo.WavePoint {
+    let s=bm_sacred.Settings {figure:.Hopf,fold:1.0}
+    let source=a.motion(s,[],start)
+    let target=b.motion(s,[],start+elapsed)
+    let .Ok(move_to)=bm_motion_choreo.Handoff.new(source,0.6,0.22)
+        else {return target}
+    move_to.at(target,elapsed)
+}
+```
+
+Here the move lasts 600 ms. At its midpoint the sideways offset is 22% of the gap between the coasting control and its destination. Change the sign to bend the other way. Both anchors use the drawing’s radius as the unit of length. Pass the returned position through the same layout transform for drawing and hit testing.
+
 ## Keep a performance
 
 **Export** is available on the desktop and on phones. Files are made locally. A performance link stores the playhead, view, speed, lighting and recorded touches in the URL. Anyone who has the link can replay those values. It opens with sound off.
@@ -67,6 +89,7 @@ fn button(mut board:bm_surface.Board,t:f64) {
 | L | Copy a link. Pause first to share a particular instant. |
 | P | Save a 2560 × 1440 PNG of the drawing without controls. |
 | B | Save editable Blood source with the camera, settings, recorded touches and a local clock for other controls. |
+| O | Open the pinned path in Motion Desk. |
 | Y | Save a motion CSV while a control is pinned. |
 | W | Save the full loop or tour as stereo 48 kHz PCM16 WAV. |
 | E | Render a 1280 × 720 MP4 at 30 fps. The browser needs H.264 encoding through WebCodecs. Its movie is silent. The desktop uses FFmpeg and includes the stereo score. |
@@ -74,6 +97,8 @@ fn button(mut board:bm_surface.Board,t:f64) {
 For matching separate video and audio files, pause before exporting both and keep the settings fixed. Movies and sketches hold the chosen camera angle. The clean PNG and MP4 show the figure with all controls removed, even in Path only. Record touches explicitly to make them repeat in the export. The PNG captures a live deformation. **Escape** cancels a render.
 
 ## Use the motion in a control
+
+Press **F** to widen the drawing, then press it again before the move ends. The play button follows its strand as the drawing changes size. The figure marker and the help and export panels use the same motion library. [Motion Desk](./motion-desk.md) shows how to carry a live control between different windows.
 
 For a row of controls, add `bm_motion_choreo` to your package. A `Wave` is a pulse sampled by elapsed time and distance. Use pixels for both the spacing and the speed in this example. The pulse travels 640 pixels per second. Each control moves for 0.72 seconds and ends with zero displacement and velocity.
 

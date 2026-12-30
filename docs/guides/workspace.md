@@ -212,7 +212,7 @@ Run the [native and WASM benchmarks](https://github.com/voidfab/bloodmagic/blob/
 
 ## Embed a layer tree
 
-[Inspect Cascade 17](../web_layer_inspector/) or [open the lift lobby in plan](../web_layer_inspector/?tag=PTZ-203&view=plan). The six-storey demonstration building and its equipment are illustrative. The floor selector, inspector and drawing run in Blood on desktop and in WebAssembly.
+[Inspect Cascade 17](../web_layer_inspector/) or [open the lift lobby in plan](../web_layer_inspector/?tag=PTZ-203&view=plan). You can also [inspect the entrance camera](../web_layer_inspector/?tag=CAM-201&detail=1). The six-storey demonstration building and its equipment are illustrative. The floor selector, inspector and drawing run in Blood on desktop and in WebAssembly.
 
 Place this example beside `docs/index.html` and serve it over HTTP. To use the public version on another site, set the iframe source to `https://voidfab.github.io/bloodmagic/web_layer_inspector/` with the same optional parameters.
 
@@ -223,9 +223,13 @@ Place this example beside `docs/index.html` and serve it over HTTP. To use the p
 ```
 
 - Select a floor or a mark. **Plan** isolates the current floor. **Orbit** returns to the previous view. **Show all** brings the other levels back. Distances and note coordinates always use the actual building, regardless of floor spread.
+- Select the device tag or press **D** to open its wireframe. Drag the hardware to turn it or focus it with Tab and use the arrow keys. The small scale bar measures the model in the drawing. **Esc** folds the close-up back into its tag. Append `&detail=1` to a tag link to open it on arrival.
+- Select the icon at the end of a tag or press **P** to switch between plan and orbit. You can reverse the turn, or drag the drawing to take over. On tall screens the building moves down to give the close-up room.
 - To start on a particular storey, use `?level=3&isolate=1`. Floor numbers start at 1. A recognized device tag selects its own floor. Camera sectors illustrate view direction and angle, with no visibility or occlusion analysis.
 - In Layers, use Up and Down to move the selection, Left and Right to fold and expand, Space to toggle visibility, and Shift with Up or Down to move a row. Plus and minus adjust opacity. A folded folder still draws its contents.
 - In the drawing, drag to orbit, Shift-drag to pan and scroll to zoom. Use the bracket keys to step through placements. P toggles plan, I isolates, L switches panels in narrow views and R resets. Z and Y undo and redo document edits.
+
+See [Motion Desk](./motion-desk.md) to use these transitions in another view. In `bm_blueprint_view.draw`, pass an optional `gains` slice indexed by zero-based storey number to fade a floor with its doors and devices. Gains multiply the resolved opacity. They have no effect on the document or its history.
 
 The iframe replaces the retired `<bm-layer-tree>` embed. It has no element methods or events. For a custom tree, use [bm_layer_tree](../api/bm_layer_tree.html) with [bm_project](../api/bm_project.html). `Tree.prepare` and `Tree.draw` consume the same resolved rows as [bm_blueprint_view](../api/bm_blueprint_view.html). Route pointer targets through `Tree.activate`, `Tree.opacity` and `Tree.drag`. `Change.View` updates navigation and `Change.Document` changes the stack.
 
@@ -236,12 +240,15 @@ blood build project_workspace.main --release --opt 3 -o ./project_workspace
 ./project_workspace --query '?level=3&isolate=1'
 ./project_workspace --query '?tag=PTZ-203&view=plan' --png plan.png
 ./project_workspace --smoke
+./project_workspace --motion-profile > placement-motion.csv
 ./project_workspace --memory > desktop-memory.csv
 blood run bm_wasm_build.main -- project_workspace_surface
 blood test bm_blueprint bm_blueprint_view bm_layer_tree bm_workspace project_workspace_wasm --timeout 180
 ```
 
 The browser build links a single `env.blood_present_rgba` callback. It lends the completed Blood frame to the [shared loader](../shared/blood_surface.js) for a synchronous upload. For an independent host that supplies its own output buffer, build `project_workspace_wasm` with the same flags. That module uses `frame` and has no browser imports.
+
+The motion profile opens CAM-201 and runs 481 ticks at 60 Hz with 21 key presses, including reversals and fixture changes. It writes the key per tick alongside paint time, allocations, buffer copies, peak process memory and CRC32. A zero CRC marks a skipped paint. For a browser comparison, load the same tag and assets at 1440 by 886 with density 1. Feed each nonempty key before calling `present` with the frame number divided by 60. Time only the frame call. Browser linear memory is buffer capacity and excludes the rest of the process.
 
 Use `bm_measure --layers` and `bm_measure --layers --memory` for the [matching benchmark workloads](https://github.com/voidfab/bloodmagic/blob/main/tools/bm_benchmark/README.md). The frame measurements include the controls and drawing. Browser presentation and window management are separate costs.
 

@@ -884,8 +884,8 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     cmdId: 90,
     name: "Cloud Section",
     primitive: "bm_cloud_section",
-    wasmSize: "2.67 MB",
-    wasmBytes: "2,670,893 B",
+    wasmSize: "2.90 MB",
+    wasmBytes: "2,903,379 B",
     summary: "LiDAR · Cutting plane · Cross sections",
     metrics: [["Returns", "327,263"], ["Views", "05"]],
     wgslLines: "Native Blood · Blood WASM",
@@ -904,8 +904,8 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     cmdId: 89,
     name: "Trail Survey",
     primitive: "bm_section_view",
-    wasmSize: "2.67 MB",
-    wasmBytes: "2,670,893 B",
+    wasmSize: "2.90 MB",
+    wasmBytes: "2,903,379 B",
     summary: "Terrain · Elevation · Field notes",
     metrics: [["Sections", "09"], ["Stations", "8,907"]],
     wgslLines: "Native Blood · Blood WASM",
@@ -924,8 +924,8 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     cmdId: 88,
     name: "Layer Inspector",
     primitive: "bm_blueprint_view",
-    wasmSize: "2.67 MB",
-    wasmBytes: "2,670,893 B",
+    wasmSize: "2.90 MB",
+    wasmBytes: "2,903,379 B",
     summary: "Layer tree · Plan · Wireframe",
     metrics: [["Placements", "256"], ["Storeys", "06"]],
     wgslLines: "Native Blood · Blood WASM",
@@ -945,8 +945,8 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     cmdId: 86,
     name: "Project Workspace",
     primitive: "bm_map_workspace",
-    wasmSize: "2.67 MB",
-    wasmBytes: "2,670,893 B",
+    wasmSize: "2.90 MB",
+    wasmBytes: "2,903,379 B",
     summary: "Site survey · Sources · Field notes",
     metrics: [["Examples", "05"], ["Storeys", "06"]],
     wgslLines: "Native Blood · Blood WASM",
@@ -986,17 +986,39 @@ let bins: [u32; 10] = [0u32; 10]
 let stats = window.envelope(t, v, mut bins)`
   },
   {
+    id: "motion_workshop",
+    cmdId: 97,
+    name: "Motion Desk",
+    primitive: "bm_motion_desk + bm_surface_motion",
+    wasmSize: "904 KB",
+    wasmBytes: "925,328 B",
+    summary: "Motion · Window transitions",
+    metrics: [["Layouts", "04"], ["Tour", "28 s"]],
+    wgslLines: "Motion paths · Live controls",
+    href: "./web_motion_workshop/",
+    tagline: "Drag a live player between moving windows. Draw a path, open a recording or send a strand from Sacred Geometry.",
+    guarantees: "Interrupt any transfer · Open CSV · Save Blood, CSV or PNG",
+    code: `fn frame(mut desk:bm_motion_desk.Desk,t:f64) -> bool {
+    desk.paint(bm_surface.Tick {seconds:t})
+}
+
+fn send(mut desk:bm_motion_desk.Desk) {
+    desk.arrange(.Layers)
+    desk.select(2)
+}`
+  },
+  {
     id: "sacred_geometry",
     cmdId: 96,
     name: "Sacred Geometry",
     primitive: "bm_sacred + bm_motion_choreo",
-    wasmSize: "958 KB",
-    wasmBytes: "980,481 B",
+    wasmSize: "982 KB",
+    wasmBytes: "1,005,260 B",
     summary: "Geometry · Gesture recording",
     metrics: [["Figures", "06"], ["Tour", "60 s"]],
     wgslLines: "Motion · Stereo score",
     href: "./web_sacred_geometry/",
-    tagline: "Touch a strand to bend time, record a phrase or pin the play button to a path through six geometric figures.",
+    tagline: "Bend time, record touches or pin the play button to a strand. Send its movement to Motion Desk.",
     guarantees: "Runs locally · Save a Blood sketch · Share a performance",
     code: `fn frame(mut c:bm_folio.Canvas,t:f64) {
     let taps = [bm_sacred.Tap {at:2.5,x:0.34,y:-0.25}]
