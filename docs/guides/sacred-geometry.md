@@ -127,6 +127,8 @@ fn folded(slot:u64,seconds:f64) -> f64 {
 }
 ```
 
+For another way to move through a figure, [turn a contour into a live dial](./daybreak.md). A gesture from Sacred Geometry can guide the travelling slider in Phase Pair while a terrain contour drives the knot.
+
 ## Draw a figure
 
 Add `bm_sacred` and `bm_folio` to your package. The canvas owns the pixels. Time is in seconds. Tap coordinates use the instrument radius as one unit, with positive y pointing down.

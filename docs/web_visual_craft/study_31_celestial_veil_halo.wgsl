@@ -40,7 +40,7 @@ struct VsSprite {
 };
 
 fn anim_t() -> f32 {
-  return u.u0.x * max(u.u1.x, 1.0);
+  return u.u0.x * max(u.u1.x, 0.0);
 }
 
 fn rot_x(a: f32) -> mat3x3<f32> {

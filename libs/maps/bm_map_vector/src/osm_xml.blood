@@ -1,0 +1,938 @@
+namespace bm_map_vector
+
+/// OpenStreetMap key/value tag.
+@derive(Eq, Show)
+pub struct OsmTag {
+    pub key: str
+    pub value: str
+}
+
+/// Bounding box declared by `<bounds>`.
+@derive(Copy, Eq, Show)
+pub struct OsmBounds {
+    pub min_lat: f64
+    pub min_lon: f64
+    pub max_lat: f64
+    pub max_lon: f64
+}
+
+/// An OpenStreetMap `<node>` element.
+@derive(Eq, Show)
+pub struct OsmNode {
+    pub id: i64
+    pub lat: f64
+    pub lon: f64
+    pub deleted: bool = false
+    pub tags: Vec<OsmTag> = []
+}
+
+/// An OpenStreetMap `<way>` element.
+@derive(Eq, Show)
+pub struct OsmWay {
+    pub id: i64
+    pub refs: Vec<i64>
+    pub deleted: bool = false
+    pub tags: Vec<OsmTag> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum OsmMemberKind { Node, Way, Relation, Other }
+
+@derive(Eq, Show)
+pub struct OsmMember {
+    pub role: str
+    pub kind: OsmMemberKind
+    pub id: i64
+}
+
+/// An OpenStreetMap `<relation>` element.
+@derive(Eq, Show)
+pub struct OsmRelation {
+    pub id: i64
+    pub members: Vec<OsmMember>
+    pub deleted: bool = false
+    pub tags: Vec<OsmTag> = []
+}
+
+/// Parsed OpenStreetMap XML document.
+@derive(Eq, Show)
+pub struct OsmDocument {
+    pub bounds: Option<OsmBounds> = .None
+    pub nodes: Vec<OsmNode> = []
+    pub ways: Vec<OsmWay> = []
+    pub relations: Vec<OsmRelation> = []
+}
+
+/// Pull-reader step for streaming `.osm` XML parsing.
+@derive(Eq, Show)
+pub enum OsmStep {
+    Node(OsmNode)
+    Way(OsmWay)
+    Relation(OsmRelation)
+    Bounds(OsmBounds)
+    NeedMore
+    Eof
+}
+
+/// Limits protecting against malicious or truncated `.osm` XML inputs.
+@derive(Copy, Eq, Show)
+pub struct OsmOptions {
+    pub max_bytes: u64 = 67_108_864
+    pub max_elements: u64 = 2_000_000
+    pub max_depth: u64 = 8
+    pub max_attributes: u64 = 64
+    pub max_tags: u64 = 1000
+    pub max_token_bytes: u64 = 1_048_576
+}
+
+@derive(Copy, Eq, Show)
+pub enum OsmErrorKind {
+    Syntax
+    Document
+    Missing
+    BadValue
+    Limit
+}
+
+@derive(Eq, Show)
+pub struct OsmError {
+    pub kind: OsmErrorKind
+    pub id: i64
+    pub at: u64
+    pub what: str
+}
+
+@derive(Copy)
+priv enum OsmOpen { Node, Way, Relation, Bounds, Other }
+
+/// Streaming pull-parser over `.osm` XML chunks.
+pub struct OsmReader {
+    priv opts: OsmOptions
+    priv scanner: xml.Scanner
+    priv pushed: u64
+    priv elements: u64
+    priv open: Vec<str>
+    priv failed: Option<OsmError>
+    priv current: OsmOpen
+    priv id: i64
+    priv lat: f64
+    priv lon: f64
+    priv bounds: OsmBounds
+    priv deleted: bool
+    priv tags: Vec<OsmTag>
+    priv refs: Vec<i64>
+    priv members: Vec<OsmMember>
+}
+
+pub fn OsmReader.new(options: OsmOptions = OsmOptions {}) -> OsmReader {
+    OsmReader {
+        opts: options,
+        scanner: xml.Scanner.with_options(.{ max_token_bytes: options.max_token_bytes, max_attributes: options.max_attributes }),
+        pushed: 0,
+        elements: 0,
+        open: [],
+        failed: .None,
+        current: .Other,
+        id: 0,
+        lat: 0.0,
+        lon: 0.0,
+        bounds: OsmBounds { min_lat: 0.0, min_lon: 0.0, max_lat: 0.0, max_lon: 0.0 },
+        deleted: false,
+        tags: [],
+        refs: [],
+        members: [],
+    }
+}
+
+pub fn OsmReader.push(mut r: OsmReader, chunk: [u8]) fails { OsmError } {
+    if chunk.len > r.opts.max_bytes - r.pushed {
+        fail OsmError { kind: .Limit, id: 0, at: r.pushed, what: "input exceeds max_bytes" }
+    }
+    r.pushed += chunk.len
+    r.scanner.push(chunk)
+}
+
+pub fn OsmReader.finish(mut r: OsmReader) {
+    r.scanner.finish()
+}
+
+pub fn OsmReader.next(mut r: OsmReader) -> OsmStep fails { OsmError } {
+    if r.failed is .Some(e) { fail e.clone() }
+    match try OsmReader.pull(mut r) {
+        .Ok(step) => step,
+        .Err(e) => {
+            let out = e.clone()
+            out.at = r.scanner.offset()
+            r.failed = .Some(out.clone())
+            fail out
+        },
+    }
+}
+
+priv fn osm_bad(kind: OsmErrorKind, id: i64, what: str) -> OsmError {
+    OsmError { kind, id, at: 0, what: what.clone() }
+}
+
+priv fn osm_utf8(bytes: [u8]) -> str fails { OsmError } {
+    try { std.text.from_utf8_slice(bytes)? } catch {
+        _ => fail osm_bad(.Syntax, 0, "invalid UTF-8"),
+    }
+}
+
+priv fn osm_check_entity(raw: [u8], at: u64) fails { OsmError } {
+    let end = at + 1
+    while end < raw.len && raw[end] != ';' && raw[end] != '&' && end - at < 64 {
+        end += 1
+    }
+    if end < raw.len && raw[end] == ';' {
+        let written = raw[at..end + 1]
+        if xml.decode(written) != osm_utf8(written)? {
+            return
+        }
+    }
+    fail osm_bad(.Syntax, 0, "invalid XML entity reference")
+}
+
+priv fn osm_attr(token: xml.Token, buf: [u8], name: str) -> Option<str> fails { OsmError } {
+    let .Some(a) = token.attr_qualified(buf, name) else { return .None }
+    let raw = a.raw_value(buf)
+    let plain = true
+    for i in 0..raw.len {
+        if raw[i] == '&' {
+            osm_check_entity(raw, i)?
+        } else if raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r' {
+            plain = false
+        }
+    }
+    if plain {
+        return .Some(xml.decode(raw))
+    }
+    let spaced: Vec<u8> = Vec.with_capacity(raw.len)
+    for i in 0..raw.len {
+        let b = raw[i]
+        if b == '\r' && i + 1 < raw.len && raw[i + 1] == '\n' { continue }
+        spaced.push(if b == '\t' || b == '\n' || b == '\r' { ' ' } else { b })
+    }
+    .Some(xml.decode(spaced.view_of()))
+}
+
+priv fn osm_req(token: xml.Token, buf: [u8], name: str, id: i64) -> str fails { OsmError } {
+    let .Some(v) = osm_attr(token, buf, name)? else {
+        fail osm_bad(.Missing, id, "missing attribute $name")
+    }
+    v
+}
+
+priv fn osm_i64(token: xml.Token, buf: [u8], name: str, id: i64) -> i64 fails { OsmError } {
+    let v = osm_req(token, buf, name, id)?
+    try { std.num.parse_i64(v)? } catch {
+        _ => fail osm_bad(.BadValue, id, "$name is not an integer"),
+    }
+}
+
+priv fn osm_deg(token: xml.Token, buf: [u8], name: str, id: i64, limit: f64) -> f64 fails { OsmError } {
+    let v = osm_req(token, buf, name, id)?
+    let x = try { std.num.parse_f64(v)? } catch {
+        std.Malformed { .. } => fail osm_bad(.BadValue, id, "$name is not a valid coordinate"),
+    }
+    if !(std.f64.abs(x) <= limit) {
+        fail osm_bad(.BadValue, id, "$name out of range")
+    }
+    x
+}
+
+priv fn OsmReader.begin_elem(mut r: OsmReader, token: xml.Token, name: str) fails { OsmError } {
+    let buf = r.scanner.buffer()
+    r.tags.clear()
+    r.refs.clear()
+    r.members.clear()
+    r.deleted = false
+    r.current = .Other
+    if name == "bounds" {
+        let min_lat = osm_deg(token, buf, "minlat", 0, 90.0)?
+        let min_lon = osm_deg(token, buf, "minlon", 0, 180.0)?
+        let max_lat = osm_deg(token, buf, "maxlat", 0, 90.0)?
+        let max_lon = osm_deg(token, buf, "maxlon", 0, 180.0)?
+        if min_lat > max_lat {
+            fail osm_bad(.BadValue, 0, "bounds minlat > maxlat")
+        }
+        r.bounds = OsmBounds { min_lat, min_lon, max_lat, max_lon }
+        r.current = .Bounds
+        return
+    }
+    if name != "node" && name != "way" && name != "relation" {
+        return
+    }
+    r.id = osm_i64(token, buf, "id", 0)?
+    if osm_attr(token, buf, "visible")? is .Some(vis) && vis == "false" {
+        r.deleted = true
+    }
+    if name == "node" {
+        if r.deleted {
+            r.lat = 0.0
+            r.lon = 0.0
+        } else {
+            r.lat = osm_deg(token, buf, "lat", r.id, 90.0)?
+            r.lon = osm_deg(token, buf, "lon", r.id, 180.0)?
+        }
+        r.current = .Node
+    } else if name == "way" {
+        r.current = .Way
+    } else {
+        r.current = .Relation
+    }
+}
+
+priv fn OsmReader.child_elem(mut r: OsmReader, token: xml.Token, name: str) fails { OsmError } {
+    if r.current is .Other || r.current is .Bounds { return }
+    let buf = r.scanner.buffer()
+    if name == "tag" {
+        if r.tags.len() >= r.opts.max_tags {
+            fail osm_bad(.Limit, r.id, "exceeds max_tags")
+        }
+        let key = osm_req(token, buf, "k", r.id)?
+        let value = osm_req(token, buf, "v", r.id)?
+        r.tags.push(OsmTag { key, value })
+    } else if name == "nd" && r.current is .Way {
+        r.refs.push(osm_i64(token, buf, "ref", r.id)?)
+    } else if name == "member" && r.current is .Relation {
+        let written = osm_attr(token, buf, "type")? ?? ""
+        let kind: OsmMemberKind = if written == "node" { .Node }
+            else if written == "way" { .Way }
+            else if written == "relation" { .Relation }
+            else { .Other }
+        let role = osm_attr(token, buf, "role")? ?? ""
+        let ref_id = osm_i64(token, buf, "ref", r.id)?
+        r.members.push(OsmMember { role, kind, id: ref_id })
+    }
+}
+
+priv fn OsmReader.emit_current(mut r: OsmReader) -> OsmStep {
+    let cur = r.current
+    r.current = .Other
+    match cur {
+        .Node => .Node(OsmNode { id: r.id, lat: r.lat, lon: r.lon, deleted: r.deleted, tags: r.tags.clone() }),
+        .Way => .Way(OsmWay { id: r.id, refs: r.refs.clone(), deleted: r.deleted, tags: r.tags.clone() }),
+        .Relation => .Relation(OsmRelation { id: r.id, members: r.members.clone(), deleted: r.deleted, tags: r.tags.clone() }),
+        .Bounds | .Other => .Bounds(r.bounds),
+    }
+}
+
+priv fn OsmReader.pull(mut r: OsmReader) -> OsmStep fails { OsmError } {
+    while true {
+        let step = try { r.scanner.next()? } catch {
+            e => fail osm_bad(.Syntax, 0, "$e"),
+        }
+        let token = match step {
+            .Token { token } => token,
+            .NeedMore => return .NeedMore,
+            .Eof => break,
+        }
+        let buf = r.scanner.buffer()
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                let name = osm_utf8(token.qualified(buf))?
+                let level = r.open.len()
+                if r.elements >= r.opts.max_elements {
+                    fail osm_bad(.Limit, 0, "exceeds max_elements")
+                }
+                if level >= r.opts.max_depth {
+                    fail osm_bad(.Limit, 0, "exceeds max_depth")
+                }
+                if level == 0 {
+                    if r.elements > 0 {
+                        fail osm_bad(.Syntax, 0, "multiple root elements")
+                    }
+                    if name != "osm" {
+                        fail osm_bad(.Document, 0, "root element is not <osm>")
+                    }
+                } else if level == 1 {
+                    OsmReader.begin_elem(mut r, token, name)?
+                } else if level == 2 {
+                    OsmReader.child_elem(mut r, token, name)?
+                }
+                r.elements += 1
+                if token.kind is .StartTag {
+                    r.open.push(name)
+                } else if level == 1 && !(r.current is .Other) {
+                    return OsmReader.emit_current(mut r)
+                }
+            },
+            .EndTag => {
+                let name = osm_utf8(token.qualified(buf))?
+                let .Some(expected) = r.open.try_pop() else {
+                    fail osm_bad(.Syntax, 0, "unexpected closing tag </$name>")
+                }
+                if expected != name {
+                    fail osm_bad(.Syntax, 0, "mismatched closing tag </$name>, expected </$expected>")
+                }
+                if r.open.len() == 1 && !(r.current is .Other) {
+                    return OsmReader.emit_current(mut r)
+                }
+            },
+            .Text => {
+                let raw = token.content(buf)
+                if r.open.is_empty() {
+                    for b in raw {
+                        if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+                            fail osm_bad(.Syntax, 0, "text outside root element")
+                        }
+                    }
+                }
+            },
+            .Declaration => fail osm_bad(.Syntax, 0, "DOCTYPE not permitted"),
+            _ => (),
+        }
+    }
+    if r.elements == 0 {
+        fail osm_bad(.Document, 0, "empty XML input")
+    }
+    if !r.open.is_empty() {
+        fail osm_bad(.Syntax, 0, "unclosed XML element")
+    }
+    .Eof
+}
+
+/// Parses an entire `.osm` XML string into an `OsmDocument`.
+pub fn parse_osm(text: str, options: OsmOptions = OsmOptions {}) -> OsmDocument fails { OsmError } {
+    let reader = OsmReader.new(options)
+    let bytes: [u8] = text
+    let doc = OsmDocument {}
+    let sent: u64 = 0
+    while true {
+        match reader.next()? {
+            .Node(n) => doc.nodes.push(n),
+            .Way(w) => doc.ways.push(w),
+            .Relation(x) => doc.relations.push(x),
+            .Bounds(b) => doc.bounds = .Some(b),
+            .NeedMore => {
+                if sent >= bytes.len {
+                    reader.finish()
+                } else {
+                    let end = if bytes.len - sent > 65536 { sent + 65536 } else { bytes.len }
+                    reader.push(bytes[sent..end])?
+                    sent = end
+                }
+            },
+            .Eof => break,
+        }
+    }
+    doc
+}
+
+/// Look up the first tag value matching `key`.
+pub fn osm_tag_value(tags: [OsmTag], key: str) -> Option<str> {
+    for t in tags {
+        if t.key == key { return .Some(t.value.clone()) }
+    }
+    .None
+}
+
+/// Recognized OSM `highway` classes.
+@derive(Copy, Eq, Show)
+pub enum HighwayClass {
+    Motorway
+    MotorwayLink
+    Trunk
+    TrunkLink
+    Primary
+    PrimaryLink
+    Secondary
+    SecondaryLink
+    Tertiary
+    TertiaryLink
+    Unclassified
+    Residential
+    LivingStreet
+    Service
+    Track
+    Footway
+    Cycleway
+    Path
+    Other
+}
+
+/// Travel directionality of a way.
+@derive(Copy, Eq, Show)
+pub enum OnewayMode {
+    TwoWay
+    Forward
+    Backward
+}
+
+/// Extracted street attributes for a driveable OSM way.
+@derive(Eq, Show)
+pub struct StreetWayInfo {
+    pub way_id: i64
+    pub highway: HighwayClass
+    pub name: str
+    pub speed_kmh: f64
+    pub oneway: OnewayMode
+    pub lanes_forward: u64
+    pub lanes_backward: u64
+}
+
+pub fn parse_highway_class(v: str) -> HighwayClass {
+    if v == "motorway" { .Motorway }
+    else if v == "motorway_link" { .MotorwayLink }
+    else if v == "trunk" { .Trunk }
+    else if v == "trunk_link" { .TrunkLink }
+    else if v == "primary" { .Primary }
+    else if v == "primary_link" { .PrimaryLink }
+    else if v == "secondary" { .Secondary }
+    else if v == "secondary_link" { .SecondaryLink }
+    else if v == "tertiary" { .Tertiary }
+    else if v == "tertiary_link" { .TertiaryLink }
+    else if v == "unclassified" { .Unclassified }
+    else if v == "residential" { .Residential }
+    else if v == "living_street" { .LivingStreet }
+    else if v == "service" { .Service }
+    else if v == "track" { .Track }
+    else if v == "footway" { .Footway }
+    else if v == "cycleway" { .Cycleway }
+    else if v == "path" { .Path }
+    else { .Other }
+}
+
+priv fn highway_is_driveable(h: HighwayClass) -> bool {
+    match h {
+        .Motorway | .MotorwayLink | .Trunk | .TrunkLink | .Primary | .PrimaryLink
+        | .Secondary | .SecondaryLink | .Tertiary | .TertiaryLink
+        | .Unclassified | .Residential | .LivingStreet | .Service => true,
+        _ => false,
+    }
+}
+
+priv fn default_speed_kmh(h: HighwayClass) -> f64 {
+    match h {
+        .Motorway => 110.0,
+        .Trunk => 90.0,
+        .MotorwayLink | .Primary => 70.0,
+        .TrunkLink | .Secondary => 60.0,
+        .PrimaryLink | .SecondaryLink | .Tertiary => 50.0,
+        .TertiaryLink | .Unclassified | .Residential => 40.0,
+        .Service => 25.0,
+        .LivingStreet => 20.0,
+        _ => 30.0,
+    }
+}
+
+priv fn parse_maxspeed_kmh(raw: str) -> Option<f64> {
+    let s = raw.trim().clone()
+    if s.is_empty() { return .None }
+    if s == "walk" { return .Some(10.0) }
+    if s == "none" { return .Some(130.0) }
+    let factor: f64 = 1.0
+    let num_str = s.clone()
+    if s.ends_with("mph") {
+        factor = 1.609344
+        num_str = s[0..(s.len() - 3)].trim().clone()
+    } else if s.ends_with("km/h") {
+        num_str = s[0..(s.len() - 4)].trim().clone()
+    } else if s.ends_with("kph") {
+        num_str = s[0..(s.len() - 3)].trim().clone()
+    } else if s.ends_with("knots") {
+        factor = 1.852
+        num_str = s[0..(s.len() - 5)].trim().clone()
+    }
+    let v = try { std.num.parse_f64(num_str)? } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if !(v > 0.0 && v <= 300.0) { return .None }
+    .Some(v * factor)
+}
+
+priv fn parse_lane_count(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    let v = try { std.num.parse_i64(s)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if v < 1 || v > 12 { return .None }
+    .Some(v.to_u64())
+}
+
+/// Extracts street metadata (`highway`, `maxspeed`, `oneway`, `lanes`) for driveable OSM ways.
+pub fn extract_street_info(way: OsmWay) -> Option<StreetWayInfo> {
+    if way.deleted || way.refs.len() < 2 { return .None }
+    let .Some(hw_str) = osm_tag_value(way.tags.view_of(), "highway") else { return .None }
+    let highway = parse_highway_class(hw_str)
+    if !highway_is_driveable(highway) { return .None }
+
+    if osm_tag_value(way.tags.view_of(), "access") is .Some(acc) {
+        if acc == "no" || acc == "private" { return .None }
+    }
+    if osm_tag_value(way.tags.view_of(), "motor_vehicle") is .Some(mv) {
+        if mv == "no" { return .None }
+    }
+
+    let junction = osm_tag_value(way.tags.view_of(), "junction") ?? ""
+    let implicit_oneway = (highway is .Motorway) || (highway is .MotorwayLink)
+        || junction == "roundabout" || junction == "circular"
+    let oneway: OnewayMode = match osm_tag_value(way.tags.view_of(), "oneway") {
+        .Some(v) => {
+            if v == "yes" || v == "true" || v == "1" { .Forward }
+            else if v == "-1" || v == "reverse" { .Backward }
+            else if v == "no" || v == "false" || v == "0" { .TwoWay }
+            else if implicit_oneway { .Forward }
+            else { .TwoWay }
+        },
+        .None => if implicit_oneway { .Forward } else { .TwoWay },
+    }
+
+    let speed_kmh = match osm_tag_value(way.tags.view_of(), "maxspeed") {
+        .Some(ms) => parse_maxspeed_kmh(ms) ?? default_speed_kmh(highway),
+        .None => default_speed_kmh(highway),
+    }
+
+    let default_dir_lanes: u64 = if (highway is .Motorway) || (highway is .Trunk) { 2 } else { 1 }
+    let total_lanes: Option<u64> = match osm_tag_value(way.tags.view_of(), "lanes") {
+        .Some(ls) => parse_lane_count(ls),
+        .None => .None,
+    }
+    let lf_tag: Option<u64> = match osm_tag_value(way.tags.view_of(), "lanes:forward") {
+        .Some(ls) => parse_lane_count(ls),
+        .None => .None,
+    }
+    let lb_tag: Option<u64> = match osm_tag_value(way.tags.view_of(), "lanes:backward") {
+        .Some(ls) => parse_lane_count(ls),
+        .None => .None,
+    }
+
+    let lanes_forward: u64 = 0
+    let lanes_backward: u64 = 0
+    match oneway {
+        .Forward => {
+            lanes_forward = lf_tag ?? (total_lanes ?? default_dir_lanes)
+        },
+        .Backward => {
+            lanes_backward = lb_tag ?? (total_lanes ?? default_dir_lanes)
+        },
+        .TwoWay => {
+            let split = match total_lanes {
+                .Some(t) => std.num.max<u64>(1, t / 2),
+                .None => default_dir_lanes,
+            }
+            lanes_forward = lf_tag ?? split
+            lanes_backward = lb_tag ?? split
+        },
+    }
+
+    let name = osm_tag_value(way.tags.view_of(), "name")
+        ?? (osm_tag_value(way.tags.view_of(), "ref") ?? "")
+
+    .Some(StreetWayInfo {
+        way_id: way.id,
+        highway,
+        name,
+        speed_kmh,
+        oneway,
+        lanes_forward,
+        lanes_backward,
+    })
+}
+
+/// Node in a built OSM street network.
+@derive(Copy, Eq, Show)
+pub struct StreetNode {
+    pub id: i64
+    pub pos: bm_geo.LonLat
+}
+
+/// Directed street edge between two nodes.
+@derive(Eq, Show)
+pub struct StreetEdge {
+    pub from: u64
+    pub to: u64
+    pub way_id: i64
+    pub highway: HighwayClass
+    pub name: str
+    pub distance_m: f64
+    pub speed_kmh: f64
+    pub travel_time_s: f64
+    pub lanes: u64
+    pub bearing_rad: f64
+}
+
+@derive(Copy, Eq, Show)
+pub enum RouteMetric {
+    Distance
+    Time
+}
+
+/// Routing cost parameters including intersection turn penalties.
+@derive(Copy, Eq, Show)
+pub struct RouteOptions {
+    pub metric: RouteMetric = .Time
+    /// Added cost for a 90-degree turn (scaled smoothly by `|delta_angle| / (pi/2)` in metric units).
+    pub turn_penalty: f64 = 0.0
+    /// Extra penalty for U-turns (`|delta_angle| > 135 deg`) in metric units.
+    pub uturn_penalty: f64 = 0.0
+}
+
+/// Shortest-path route returned by `StreetGraph.route`.
+@derive(Eq, Show)
+pub struct StreetRoute {
+    pub nodes: Vec<u64>
+    pub node_ids: Vec<i64>
+    pub edges: Vec<u64>
+    pub distance_m: f64
+    pub travel_time_s: f64
+    pub total_cost: f64
+}
+
+/// Directed OSM street network with adjacency list for turn-aware shortest-path queries.
+pub struct StreetGraph {
+    pub nodes: Vec<StreetNode>
+    pub edges: Vec<StreetEdge>
+    priv outgoing: Vec<Vec<u64>>
+}
+
+priv fn segment_distance_and_bearing(a: bm_geo.LonLat, b: bm_geo.LonLat) -> (f64, f64) {
+    let rad = 0.017453292519943295
+    let lat1 = a.lat * rad
+    let lat2 = b.lat * rad
+    let dlat = lat2 - lat1
+    let dlon = bm_geo.longitude(b.lon - a.lon) * rad
+    let s1 = std.f64.sin(0.5 * dlat)
+    let s2 = std.f64.sin(0.5 * dlon)
+    let h = s1 * s1 + std.f64.cos(lat1) * std.f64.cos(lat2) * s2 * s2
+    let dist = 2.0 * bm_geo.MEAN_RADIUS_M * std.f64.asin(std.f64.sqrt(std.f64.clamp(h, 0.0, 1.0)))
+    let y = std.f64.sin(dlon) * std.f64.cos(lat2)
+    let x = std.f64.cos(lat1) * std.f64.sin(lat2) - std.f64.sin(lat1) * std.f64.cos(lat2) * std.f64.cos(dlon)
+    let bearing = std.f64.atan2(y, x)
+    (dist, bearing)
+}
+
+priv fn angle_diff_rad(a: f64, b: f64) -> f64 {
+    let pi = 3.141592653589793
+    let d = std.f64.abs(b - a)
+    while d > 2.0 * pi { d -= 2.0 * pi }
+    if d > pi { 2.0 * pi - d } else { d }
+}
+
+priv fn lookup_node_sorted(nodes: [StreetNode], id: i64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = nodes.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if nodes[mid].id == id { return .Some(mid) }
+        if nodes[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+/// Builds a directed street graph from a parsed `OsmDocument`.
+pub fn StreetGraph.from_document(doc: OsmDocument) -> StreetGraph {
+    let nodes: Vec<StreetNode> = []
+    for n in doc.nodes {
+        if n.deleted { continue }
+        let pos = bm_geo.LonLat { lon: n.lon, lat: n.lat }
+        if !pos.valid() { continue }
+        nodes.push(StreetNode { id: n.id, pos })
+    }
+    nodes.sort_unstable_by { (a: StreetNode, b: StreetNode) -> Ordering =>
+        Ord.cmp(a.id, b.id)
+    }
+    // Deduplicate node IDs (keep latest version in case of history files).
+    let dedup: Vec<StreetNode> = Vec.with_capacity(nodes.len())
+    for n in nodes {
+        if !dedup.is_empty() && dedup[dedup.len() - 1].id == n.id {
+            dedup[dedup.len() - 1] = n
+        } else {
+            dedup.push(n)
+        }
+    }
+
+    let outgoing: Vec<Vec<u64>> = Vec.with_capacity(dedup.len())
+    for _ in 0..dedup.len() {
+        outgoing.push([])
+    }
+    let edges: Vec<StreetEdge> = []
+
+    for way in doc.ways {
+        let .Some(info) = extract_street_info(way) else { continue }
+        let speed_mps = info.speed_kmh / 3.6
+        for i in 0..(way.refs.len() - 1) {
+            let r0 = way.refs[i]
+            let r1 = way.refs[i + 1]
+            if r0 == r1 { continue }
+            let .Some(u) = lookup_node_sorted(dedup.view_of(), r0) else { continue }
+            let .Some(v) = lookup_node_sorted(dedup.view_of(), r1) else { continue }
+            let (dist_f, brg_f) = segment_distance_and_bearing(dedup[u].pos, dedup[v].pos)
+            let time_s = if speed_mps > 0.0 { dist_f / speed_mps } else { dist_f }
+
+            if (info.oneway is .TwoWay) || (info.oneway is .Forward) {
+                let eid = edges.len()
+                edges.push(StreetEdge {
+                    from: u,
+                    to: v,
+                    way_id: info.way_id,
+                    highway: info.highway,
+                    name: info.name.clone(),
+                    distance_m: dist_f,
+                    speed_kmh: info.speed_kmh,
+                    travel_time_s: time_s,
+                    lanes: info.lanes_forward,
+                    bearing_rad: brg_f,
+                })
+                outgoing[u].push(eid)
+            }
+            if (info.oneway is .TwoWay) || (info.oneway is .Backward) {
+                let (_, brg_b) = segment_distance_and_bearing(dedup[v].pos, dedup[u].pos)
+                let eid = edges.len()
+                edges.push(StreetEdge {
+                    from: v,
+                    to: u,
+                    way_id: info.way_id,
+                    highway: info.highway,
+                    name: info.name.clone(),
+                    distance_m: dist_f,
+                    speed_kmh: info.speed_kmh,
+                    travel_time_s: time_s,
+                    lanes: info.lanes_backward,
+                    bearing_rad: brg_b,
+                })
+                outgoing[v].push(eid)
+            }
+        }
+    }
+
+    StreetGraph { nodes: move dedup, edges: move edges, outgoing: move outgoing }
+}
+
+pub fn StreetGraph.find_node(g: StreetGraph, osm_id: i64) -> Option<u64> {
+    lookup_node_sorted(g.nodes.view_of(), osm_id)
+}
+
+@derive(Copy, Eq, Ord, Show)
+priv struct RouteHeapItem {
+    priv cost: f64
+    priv state: u64
+}
+
+/// Turn-aware Dijkstra shortest path between two graph node indices.
+/// State index `e` (`0..edges.len()`) represents having just arrived via edge `e`;
+/// state index `edges.len()` is the start sentinel before any edge is traversed.
+pub fn StreetGraph.route(
+    g: StreetGraph,
+    start_node: u64,
+    goal_node: u64,
+    opts: RouteOptions = RouteOptions {},
+) -> Option<StreetRoute> {
+    let n_nodes = g.nodes.len()
+    if start_node >= n_nodes || goal_node >= n_nodes { return .None }
+    if start_node == goal_node {
+        return .Some(StreetRoute {
+            nodes: [start_node],
+            node_ids: [g.nodes[start_node].id],
+            edges: [],
+            distance_m: 0.0,
+            travel_time_s: 0.0,
+            total_cost: 0.0,
+        })
+    }
+
+    let n_edges = g.edges.len()
+    if n_edges == 0 { return .None }
+    let start_state = n_edges
+    let n_states = n_edges + 1
+    let dist: Vec<f64> = Vec.filled(n_states, std.f64.INFINITY)
+    let prev_state: Vec<u64> = Vec.filled(n_states, std.u64.MAX)
+    dist[start_state] = 0.0
+
+    let pq: std.BinaryHeap<std.Reverse<RouteHeapItem>> = std.BinaryHeap.new<std.Reverse<RouteHeapItem>>()
+    pq.push(std.Reverse.new<RouteHeapItem>(RouteHeapItem { cost: 0.0, state: start_state }))
+
+    let turn_pen = std.f64.max(0.0, opts.turn_penalty)
+    let uturn_pen = std.f64.max(0.0, opts.uturn_penalty)
+    let half_pi = 1.5707963267948966
+    let uturn_thresh = 2.356194490192345 // 135 degrees
+
+    let best_goal_state: Option<u64> = .None
+    while pq.pop() is .Some(rev) {
+        let cur = std.Reverse.into_inner<RouteHeapItem>(move rev)
+        if cur.cost > dist[cur.state] { continue }
+
+        let cur_node = if cur.state == start_state { start_node } else { g.edges[cur.state].to }
+        if cur_node == goal_node {
+            best_goal_state = .Some(cur.state)
+            break
+        }
+
+        let outs = g.outgoing[cur_node]
+        for i in 0..outs.len() {
+            let next_e = outs[i]
+            let e = g.edges[next_e]
+            let base_cost = match opts.metric {
+                .Distance => e.distance_m,
+                .Time => e.travel_time_s,
+            }
+            let penalty = 0.0
+            if cur.state != start_state && (turn_pen > 0.0 || uturn_pen > 0.0) {
+                let delta = angle_diff_rad(g.edges[cur.state].bearing_rad, e.bearing_rad)
+                if delta > 0.35 {
+                    penalty += turn_pen * (delta / half_pi)
+                }
+                if delta > uturn_thresh {
+                    penalty += uturn_pen
+                }
+            }
+            let cand = cur.cost + base_cost + penalty
+            if cand < dist[next_e] {
+                dist[next_e] = cand
+                prev_state[next_e] = cur.state
+                pq.push(std.Reverse.new<RouteHeapItem>(RouteHeapItem { cost: cand, state: next_e }))
+            }
+        }
+    }
+
+    let .Some(goal_state) = best_goal_state else { return .None }
+    let rev_edges: Vec<u64> = []
+    let s = goal_state
+    while s != start_state {
+        rev_edges.push(s)
+        s = prev_state[s]
+        if s == std.u64.MAX { return .None }
+    }
+
+    let route_edges: Vec<u64> = Vec.with_capacity(rev_edges.len())
+    let route_nodes: Vec<u64> = Vec.with_capacity(rev_edges.len() + 1)
+    let route_ids: Vec<i64> = Vec.with_capacity(rev_edges.len() + 1)
+    route_nodes.push(start_node)
+    route_ids.push(g.nodes[start_node].id)
+    let total_dist: f64 = 0.0
+    let total_time: f64 = 0.0
+
+    let k = rev_edges.len()
+    while k > 0 {
+        k -= 1
+        let eid = rev_edges[k]
+        route_edges.push(eid)
+        let e = g.edges[eid]
+        route_nodes.push(e.to)
+        route_ids.push(g.nodes[e.to].id)
+        total_dist += e.distance_m
+        total_time += e.travel_time_s
+    }
+
+    .Some(StreetRoute {
+        nodes: move route_nodes,
+        node_ids: move route_ids,
+        edges: move route_edges,
+        distance_m: total_dist,
+        travel_time_s: total_time,
+        total_cost: dist[goal_state],
+    })
+}
+
+pub fn StreetGraph.route_by_id(
+    g: StreetGraph,
+    start_id: i64,
+    goal_id: i64,
+    opts: RouteOptions = RouteOptions {},
+) -> Option<StreetRoute> {
+    let .Some(s) = g.find_node(start_id) else { return .None }
+    let .Some(t) = g.find_node(goal_id) else { return .None }
+    g.route(s, t, opts)
+}

@@ -1,0 +1,658 @@
+// SPDX-License-Identifier: MIT
+namespace bm_rate_governor
+
+/// Maximum consecutive failure threshold accepted by `CircuitBreakerConfig`.
+pub const CB_MAX_FAILURE_THRESHOLD: u64 = 4294967295u64
+/// Maximum concurrent half-open probes accepted by `CircuitBreakerConfig`.
+pub const CB_MAX_PROBES: u32 = 65535u32
+/// Maximum sliding call-window length accepted by `CircuitBreakerConfig`.
+pub const CB_MAX_WINDOW_CALLS: u32 = 100000u32
+
+priv const CB_MAX_U64: u64 = 0xffffffffffffffffu64
+
+/// Operational state of a `CircuitBreaker`.
+@derive(Copy, Eq, Show)
+pub enum CircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+/// Returns a canonical lowercase label for a `CircuitState`.
+pub fn CircuitState.as_str(s: CircuitState) -> str {
+    match s {
+        .Closed => "closed",
+        .Open => "open",
+        .HalfOpen => "half_open",
+    }
+}
+
+/// Configuration for a caller-clock, zero-allocation `CircuitBreaker`.
+@derive(Eq)
+pub struct CircuitBreakerConfig {
+    pub failure_threshold: u64,
+    pub cooldown_ms: u64,
+    pub cooldown_max_ms: u64,
+    pub half_open_max_probes: u32,
+    pub success_threshold: u32,
+    pub window_ms: u64,
+    pub window_calls: u32,
+    pub failure_rate_pct: u32,
+    pub min_calls: u32,
+    pub slow_call_ms: u64,
+    pub slow_call_rate_pct: u32,
+    pub probe_timeout_ms: u64,
+}
+
+/// Returns conservative default circuit breaker settings (5 consecutive failures, 30s cooldown, 1 probe).
+pub fn CircuitBreakerConfig.default() -> CircuitBreakerConfig {
+    CircuitBreakerConfig {
+        failure_threshold: 5u64,
+        cooldown_ms: 30000u64,
+        cooldown_max_ms: 0u64,
+        half_open_max_probes: 1u32,
+        success_threshold: 1u32,
+        window_ms: 0u64,
+        window_calls: 0u32,
+        failure_rate_pct: 50u32,
+        min_calls: 20u32,
+        slow_call_ms: 0u64,
+        slow_call_rate_pct: 0u32,
+        probe_timeout_ms: 0u64,
+    }
+}
+
+/// Permit representing one admitted call; report via `record_success`, `record_failure`, or `cancel`.
+@derive(Copy, Eq)
+pub struct CircuitPermit {
+    pub epoch: u64,
+    pub probe: bool,
+    pub started_ms: u64,
+}
+
+/// Returns true when the permit was issued as a half-open recovery probe.
+pub fn CircuitPermit.is_probe(p: CircuitPermit) -> bool {
+    p.probe
+}
+
+/// Rejection metadata returned when `acquire` denies a call.
+@derive(Copy, Eq)
+pub struct CircuitReject {
+    pub state: CircuitState,
+    pub retry_after_ms: u64,
+}
+
+/// Deterministic state-transition event recorded by `CircuitBreaker`.
+@derive(Copy, Eq)
+pub struct CircuitTransition {
+    pub from: CircuitState,
+    pub to: CircuitState,
+    pub at_ms: u64,
+    pub epoch: u64,
+}
+
+/// Weighted sliding-window statistics for rate-mode circuit breakers.
+@derive(Copy)
+pub struct CircuitWindowStats {
+    pub calls: u64,
+    pub failures: u64,
+    pub slow_calls: u64,
+    pub failure_rate_pct: f64,
+    pub slow_rate_pct: f64,
+}
+
+/// Snapshot telemetry for a `CircuitBreaker`.
+@derive(Eq)
+pub struct CircuitBreakerStats {
+    pub state: CircuitState,
+    pub epoch: u64,
+    pub consecutive_failures: u64,
+    pub active_probes: u32,
+    pub probe_successes: u32,
+    pub admitted: u64,
+    pub rejected: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub slow_calls: u64,
+    pub cancelled: u64,
+    pub opened_count: u64,
+    pub half_opened_count: u64,
+    pub closed_count: u64,
+    pub transitions_count: u64,
+    pub clock_backwards_count: u64,
+    pub current_cooldown_ms: u64,
+}
+
+/// Pure `caps: []`, caller-clock (`now_ms: u64`), zero-allocation circuit breaker.
+pub struct CircuitBreaker {
+    pub config: CircuitBreakerConfig,
+    state_val: CircuitState,
+    epoch: u64,
+    opened_at_ms: u64,
+    probed_at_ms: u64,
+    current_cooldown_ms: u64,
+    last_ms: u64,
+    consecutive_failures: u64,
+    active_probes: u32,
+    probe_successes: u32,
+    // Dual-bucket zero-allocation sliding window (time-based or call-count-based)
+    win_start_ms: u64,
+    prev_calls: u64,
+    prev_failures: u64,
+    prev_slow: u64,
+    curr_calls: u64,
+    curr_failures: u64,
+    curr_slow: u64,
+    // Counters and pending transition report
+    admitted: u64,
+    rejected: u64,
+    successes: u64,
+    failures: u64,
+    slow_calls: u64,
+    cancelled: u64,
+    opened_count: u64,
+    half_opened_count: u64,
+    closed_count: u64,
+    transitions_count: u64,
+    clock_backwards_count: u64,
+    has_pending_transition: bool,
+    pending_transition: CircuitTransition,
+}
+
+priv fn cb_sat_add(a: u64, b: u64) -> u64 {
+    if a > CB_MAX_U64 - b { CB_MAX_U64 } else { a + b }
+}
+
+priv fn cb_sat_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn cb_validate_config(cfg: CircuitBreakerConfig) -> Result<(), RateError> {
+    if cfg.failure_threshold == 0u64 || cfg.failure_threshold > CB_MAX_FAILURE_THRESHOLD {
+        return .Err(.InvalidParameter)
+    }
+    if cfg.half_open_max_probes == 0u32 || cfg.half_open_max_probes > CB_MAX_PROBES {
+        return .Err(.InvalidParameter)
+    }
+    if cfg.success_threshold == 0u32 || cfg.success_threshold > CB_MAX_PROBES {
+        return .Err(.InvalidParameter)
+    }
+    if cfg.window_ms > 0u64 && cfg.window_calls > 0u32 {
+        return .Err(.InvalidWindow)
+    }
+    if cfg.window_calls > CB_MAX_WINDOW_CALLS {
+        return .Err(.InvalidWindow)
+    }
+    if cfg.failure_rate_pct == 0u32 || cfg.failure_rate_pct > 100u32 {
+        return .Err(.InvalidParameter)
+    }
+    if cfg.min_calls == 0u32 || cfg.min_calls > CB_MAX_WINDOW_CALLS {
+        return .Err(.InvalidParameter)
+    }
+    if cfg.slow_call_rate_pct > 100u32 {
+        return .Err(.InvalidParameter)
+    }
+    if cfg.slow_call_rate_pct > 0u32 {
+        if cfg.slow_call_ms == 0u64 || (cfg.window_ms == 0u64 && cfg.window_calls == 0u32) {
+            return .Err(.InvalidParameter)
+        }
+    }
+    if cfg.cooldown_max_ms > 0u64 {
+        if cfg.cooldown_ms == 0u64 || cfg.cooldown_max_ms < cfg.cooldown_ms {
+            return .Err(.InvalidParameter)
+        }
+    }
+    .Ok(())
+}
+
+/// Constructs a validated `CircuitBreaker` starting in `Closed` state at `start_ms`.
+pub fn CircuitBreaker.new(
+    config: CircuitBreakerConfig,
+    start_ms: u64,
+) -> Result<CircuitBreaker, RateError> {
+    cb_validate_config(config)?
+    .Ok(CircuitBreaker {
+        config: config.clone(),
+        state_val: .Closed,
+        epoch: 1u64,
+        opened_at_ms: 0u64,
+        probed_at_ms: 0u64,
+        current_cooldown_ms: config.cooldown_ms,
+        last_ms: start_ms,
+        consecutive_failures: 0u64,
+        active_probes: 0u32,
+        probe_successes: 0u32,
+        win_start_ms: start_ms,
+        prev_calls: 0u64,
+        prev_failures: 0u64,
+        prev_slow: 0u64,
+        curr_calls: 0u64,
+        curr_failures: 0u64,
+        curr_slow: 0u64,
+        admitted: 0u64,
+        rejected: 0u64,
+        successes: 0u64,
+        failures: 0u64,
+        slow_calls: 0u64,
+        cancelled: 0u64,
+        opened_count: 0u64,
+        half_opened_count: 0u64,
+        closed_count: 0u64,
+        transitions_count: 0u64,
+        clock_backwards_count: 0u64,
+        has_pending_transition: false,
+        pending_transition: CircuitTransition { from: .Closed, to: .Closed, at_ms: start_ms, epoch: 1u64 },
+    })
+}
+
+priv fn cb_clock(mut cb: CircuitBreaker, now_ms: u64) -> u64 {
+    if now_ms < cb.last_ms {
+        cb.clock_backwards_count = cb_sat_add(cb.clock_backwards_count, 1u64)
+        return cb.last_ms
+    }
+    cb.last_ms = now_ms
+    now_ms
+}
+
+priv fn cb_clear_window(mut cb: CircuitBreaker, now_ms: u64) {
+    cb.win_start_ms = now_ms
+    cb.prev_calls = 0u64
+    cb.prev_failures = 0u64
+    cb.prev_slow = 0u64
+    cb.curr_calls = 0u64
+    cb.curr_failures = 0u64
+    cb.curr_slow = 0u64
+}
+
+priv fn cb_record_transition(mut cb: CircuitBreaker, from: CircuitState, to: CircuitState, at_ms: u64) {
+    if from == to {
+        return
+    }
+    cb.transitions_count = cb_sat_add(cb.transitions_count, 1u64)
+    cb.pending_transition = CircuitTransition { from: from, to: to, at_ms: at_ms, epoch: cb.epoch }
+    cb.has_pending_transition = true
+}
+
+priv fn cb_enter_open(mut cb: CircuitBreaker, now_ms: u64, from_half_open: bool) {
+    let prev = cb.state_val
+    cb.epoch = cb_sat_add(cb.epoch, 1u64)
+    cb.state_val = .Open
+    cb.opened_at_ms = now_ms
+    cb.probed_at_ms = 0u64
+    cb.active_probes = 0u32
+    cb.probe_successes = 0u32
+    cb.consecutive_failures = 0u64
+    cb_clear_window(mut cb, now_ms)
+    if from_half_open && cb.config.cooldown_max_ms > 0u64 {
+        let doubled = if cb.current_cooldown_ms > CB_MAX_U64 / 2u64 {
+            cb.config.cooldown_max_ms
+        } else {
+            cb.current_cooldown_ms * 2u64
+        }
+        cb.current_cooldown_ms = if doubled > cb.config.cooldown_max_ms {
+            cb.config.cooldown_max_ms
+        } else {
+            doubled
+        }
+    } else {
+        cb.current_cooldown_ms = cb.config.cooldown_ms
+    }
+    cb.opened_count = cb_sat_add(cb.opened_count, 1u64)
+    cb_record_transition(mut cb, prev, .Open, now_ms)
+}
+
+priv fn cb_enter_half_open(mut cb: CircuitBreaker, now_ms: u64) {
+    let prev = cb.state_val
+    cb.epoch = cb_sat_add(cb.epoch, 1u64)
+    cb.state_val = .HalfOpen
+    cb.active_probes = 0u32
+    cb.probe_successes = 0u32
+    cb.probed_at_ms = now_ms
+    cb.half_opened_count = cb_sat_add(cb.half_opened_count, 1u64)
+    cb_record_transition(mut cb, prev, .HalfOpen, now_ms)
+}
+
+priv fn cb_enter_closed(mut cb: CircuitBreaker, now_ms: u64) {
+    let prev = cb.state_val
+    cb.epoch = cb_sat_add(cb.epoch, 1u64)
+    cb.state_val = .Closed
+    cb.opened_at_ms = 0u64
+    cb.probed_at_ms = 0u64
+    cb.active_probes = 0u32
+    cb.probe_successes = 0u32
+    cb.consecutive_failures = 0u64
+    cb.current_cooldown_ms = cb.config.cooldown_ms
+    cb_clear_window(mut cb, now_ms)
+    cb.closed_count = cb_sat_add(cb.closed_count, 1u64)
+    cb_record_transition(mut cb, prev, .Closed, now_ms)
+}
+
+priv fn cb_advance_time_window(mut cb: CircuitBreaker, eff_ms: u64) {
+    if cb.config.window_ms == 0u64 || eff_ms <= cb.win_start_ms {
+        return
+    }
+    let elapsed = eff_ms - cb.win_start_ms
+    let steps = elapsed / cb.config.window_ms
+    if steps == 1u64 {
+        cb.prev_calls = cb.curr_calls
+        cb.prev_failures = cb.curr_failures
+        cb.prev_slow = cb.curr_slow
+        cb.curr_calls = 0u64
+        cb.curr_failures = 0u64
+        cb.curr_slow = 0u64
+        cb.win_start_ms = cb_sat_add(cb.win_start_ms, cb.config.window_ms)
+    } else if steps >= 2u64 {
+        cb_clear_window(mut cb, eff_ms)
+    }
+}
+
+priv fn cb_estimate_window(cb: CircuitBreaker, eff_ms: u64) -> (u64, u64, u64) {
+    if cb.config.window_ms > 0u64 {
+        let pos = cb_sat_sub(eff_ms, cb.win_start_ms)
+        let clamped = if pos >= cb.config.window_ms { cb.config.window_ms } else { pos }
+        let weight_num = cb.config.window_ms - clamped
+        let prev_c = (cb.prev_calls * weight_num) / cb.config.window_ms
+        let prev_f = (cb.prev_failures * weight_num) / cb.config.window_ms
+        let prev_s = (cb.prev_slow * weight_num) / cb.config.window_ms
+        return (cb_sat_add(prev_c, cb.curr_calls), cb_sat_add(prev_f, cb.curr_failures), cb_sat_add(prev_s, cb.curr_slow))
+    }
+    if cb.config.window_calls > 0u32 {
+        let cap = cb.config.window_calls.to_u64()
+        let keep_prev = cb_sat_sub(cap, cb.curr_calls)
+        if cb.prev_calls == 0u64 || keep_prev == 0u64 {
+            return (cb.curr_calls, cb.curr_failures, cb.curr_slow)
+        }
+        let prev_c = if cb.prev_calls < keep_prev { cb.prev_calls } else { keep_prev }
+        let prev_f = (cb.prev_failures * prev_c) / cb.prev_calls
+        let prev_s = (cb.prev_slow * prev_c) / cb.prev_calls
+        return (cb_sat_add(prev_c, cb.curr_calls), cb_sat_add(prev_f, cb.curr_failures), cb_sat_add(prev_s, cb.curr_slow))
+    }
+    (0u64, 0u64, 0u64)
+}
+
+priv fn cb_record_window_sample(mut cb: CircuitBreaker, failed: bool, slow: bool, eff_ms: u64) -> bool {
+    let rate_mode = cb.config.window_ms > 0u64 || cb.config.window_calls > 0u32
+    if !rate_mode {
+        return false
+    }
+    if cb.config.window_ms > 0u64 {
+        cb_advance_time_window(mut cb, eff_ms)
+    } else if cb.curr_calls >= cb.config.window_calls.to_u64() {
+        cb.prev_calls = cb.curr_calls
+        cb.prev_failures = cb.curr_failures
+        cb.prev_slow = cb.curr_slow
+        cb.curr_calls = 0u64
+        cb.curr_failures = 0u64
+        cb.curr_slow = 0u64
+    }
+    cb.curr_calls = cb_sat_add(cb.curr_calls, 1u64)
+    if failed {
+        cb.curr_failures = cb_sat_add(cb.curr_failures, 1u64)
+    }
+    if slow {
+        cb.curr_slow = cb_sat_add(cb.curr_slow, 1u64)
+    }
+    let (calls, fails, slows) = cb_estimate_window(cb, eff_ms)
+    let min_req = if cb.config.window_calls > 0u32 && cb.config.window_calls < cb.config.min_calls {
+        cb.config.window_calls.to_u64()
+    } else {
+        cb.config.min_calls.to_u64()
+    }
+    if calls < min_req {
+        return false
+    }
+    if fails * 100u64 >= calls * cb.config.failure_rate_pct.to_u64() {
+        return true
+    }
+    if cb.config.slow_call_rate_pct > 0u32 && slows * 100u64 >= calls * cb.config.slow_call_rate_pct.to_u64() {
+        return true
+    }
+    false
+}
+
+/// Returns the current circuit state without mutating the breaker.
+pub fn CircuitBreaker.state(cb: CircuitBreaker) -> CircuitState {
+    cb.state_val
+}
+
+/// Returns remaining milliseconds until an `Open` breaker admits a probe (`0` if ready or not `Open`).
+pub fn CircuitBreaker.retry_after_ms(cb: CircuitBreaker, now_ms: u64) -> u64 {
+    match cb.state_val {
+        .Open => {
+            let ready_at = cb_sat_add(cb.opened_at_ms, cb.current_cooldown_ms)
+            cb_sat_sub(ready_at, now_ms)
+        },
+        _ => 0u64,
+    }
+}
+
+/// Attempts to admit one call at `now_ms`.
+pub fn CircuitBreaker.acquire(
+    mut cb: CircuitBreaker,
+    now_ms: u64,
+) -> Result<CircuitPermit, CircuitReject> {
+    let eff = cb_clock(mut cb, now_ms)
+    match cb.state_val {
+        .Closed => {
+            cb.admitted = cb_sat_add(cb.admitted, 1u64)
+            .Ok(CircuitPermit { epoch: cb.epoch, probe: false, started_ms: eff })
+        },
+        .Open => {
+            let ready_at = cb_sat_add(cb.opened_at_ms, cb.current_cooldown_ms)
+            if eff >= ready_at {
+                cb_enter_half_open(mut cb, eff)
+                cb.active_probes = 1u32
+                cb.admitted = cb_sat_add(cb.admitted, 1u64)
+                .Ok(CircuitPermit { epoch: cb.epoch, probe: true, started_ms: eff })
+            } else {
+                cb.rejected = cb_sat_add(cb.rejected, 1u64)
+                .Err(CircuitReject { state: .Open, retry_after_ms: ready_at - eff })
+            }
+        },
+        .HalfOpen => {
+            if cb.active_probes >= cb.config.half_open_max_probes {
+                if cb.config.probe_timeout_ms > 0u64
+                    && cb_sat_sub(eff, cb.probed_at_ms) >= cb.config.probe_timeout_ms
+                {
+                    cb_enter_open(mut cb, eff, true)
+                    cb.rejected = cb_sat_add(cb.rejected, 1u64)
+                    return .Err(CircuitReject { state: .Open, retry_after_ms: cb.current_cooldown_ms })
+                }
+                cb.rejected = cb_sat_add(cb.rejected, 1u64)
+                return .Err(CircuitReject { state: .HalfOpen, retry_after_ms: 0u64 })
+            }
+            cb.active_probes += 1u32
+            if cb.active_probes == cb.config.half_open_max_probes {
+                cb.probed_at_ms = eff
+            }
+            cb.admitted = cb_sat_add(cb.admitted, 1u64)
+            .Ok(CircuitPermit { epoch: cb.epoch, probe: true, started_ms: eff })
+        },
+    }
+}
+
+/// Reports a successful completion for a previously acquired `CircuitPermit`.
+pub fn CircuitBreaker.record_success(mut cb: CircuitBreaker, permit: CircuitPermit, now_ms: u64) {
+    let eff = cb_clock(mut cb, now_ms)
+    if permit.epoch != cb.epoch {
+        return
+    }
+    let dur = cb_sat_sub(eff, permit.started_ms)
+    let is_slow = cb.config.slow_call_ms > 0u64 && dur >= cb.config.slow_call_ms
+    if is_slow {
+        cb.slow_calls = cb_sat_add(cb.slow_calls, 1u64)
+        // Without separate slow_call_rate_pct, slow calls count as failures.
+        if cb.config.slow_call_rate_pct == 0u32 {
+            cb.record_failure(permit, eff)
+            return
+        }
+    }
+    cb.successes = cb_sat_add(cb.successes, 1u64)
+    match cb.state_val {
+        .Closed => {
+            cb.consecutive_failures = 0u64
+            let should_open = cb_record_window_sample(mut cb, false, is_slow, eff)
+            if should_open {
+                cb_enter_open(mut cb, eff, false)
+            }
+        },
+        .HalfOpen => {
+            if cb.active_probes > 0u32 {
+                cb.active_probes -= 1u32
+            }
+            cb.probe_successes += 1u32
+            if cb.probe_successes >= cb.config.success_threshold {
+                cb_enter_closed(mut cb, eff)
+            }
+        },
+        .Open => {},
+    }
+}
+
+/// Reports a failed completion for a previously acquired `CircuitPermit`.
+pub fn CircuitBreaker.record_failure(mut cb: CircuitBreaker, permit: CircuitPermit, now_ms: u64) {
+    let eff = cb_clock(mut cb, now_ms)
+    if permit.epoch != cb.epoch {
+        return
+    }
+    cb.failures = cb_sat_add(cb.failures, 1u64)
+    match cb.state_val {
+        .Closed => {
+            let rate_mode = cb.config.window_ms > 0u64 || cb.config.window_calls > 0u32
+            if rate_mode {
+                let dur = cb_sat_sub(eff, permit.started_ms)
+                let is_slow = cb.config.slow_call_ms > 0u64 && dur >= cb.config.slow_call_ms
+                let should_open = cb_record_window_sample(mut cb, true, is_slow, eff)
+                if should_open {
+                    cb_enter_open(mut cb, eff, false)
+                }
+            } else {
+                cb.consecutive_failures = cb_sat_add(cb.consecutive_failures, 1u64)
+                if cb.consecutive_failures >= cb.config.failure_threshold {
+                    cb_enter_open(mut cb, eff, false)
+                }
+            }
+        },
+        .HalfOpen => {
+            cb_enter_open(mut cb, eff, true)
+        },
+        .Open => {},
+    }
+}
+
+/// Cancels an acquired permit without counting it as a success or failure (frees probe slot if half-open).
+pub fn CircuitBreaker.cancel(mut cb: CircuitBreaker, permit: CircuitPermit) {
+    if permit.epoch != cb.epoch {
+        return
+    }
+    cb.cancelled = cb_sat_add(cb.cancelled, 1u64)
+    if permit.probe && cb.state_val == .HalfOpen && cb.active_probes > 0u32 {
+        cb.active_probes -= 1u32
+    }
+}
+
+/// Forces the breaker into `Open` state immediately at `now_ms`.
+pub fn CircuitBreaker.trip(mut cb: CircuitBreaker, now_ms: u64) {
+    let eff = cb_clock(mut cb, now_ms)
+    cb_enter_open(mut cb, eff, false)
+}
+
+/// Resets the breaker to `Closed` state, clearing failure counts, window state, and backoff.
+pub fn CircuitBreaker.reset(mut cb: CircuitBreaker, now_ms: u64) {
+    let eff = cb_clock(mut cb, now_ms)
+    if cb.state_val == .Closed {
+        cb.epoch = cb_sat_add(cb.epoch, 1u64)
+        cb.consecutive_failures = 0u64
+        cb.current_cooldown_ms = cb.config.cooldown_ms
+        cb_clear_window(mut cb, eff)
+    } else {
+        cb_enter_closed(mut cb, eff)
+    }
+}
+
+/// Returns and clears the latest unconsumed state transition, if any.
+pub fn CircuitBreaker.take_transition(mut cb: CircuitBreaker) -> Option<CircuitTransition> {
+    if !cb.has_pending_transition {
+        return .None
+    }
+    cb.has_pending_transition = false
+    .Some(cb.pending_transition)
+}
+
+/// Returns estimated sliding-window call/failure/slow statistics at `now_ms`.
+pub fn CircuitBreaker.window_stats(mut cb: CircuitBreaker, now_ms: u64) -> CircuitWindowStats {
+    let eff = cb_clock(mut cb, now_ms)
+    if cb.config.window_ms > 0u64 {
+        cb_advance_time_window(mut cb, eff)
+    }
+    let (calls, fails, slows) = cb_estimate_window(cb, eff)
+    let fr = if calls > 0u64 { (fails.to_f64() * 100.0f64) / calls.to_f64() } else { 0.0f64 }
+    let sr = if calls > 0u64 { (slows.to_f64() * 100.0f64) / calls.to_f64() } else { 0.0f64 }
+    CircuitWindowStats {
+        calls: calls,
+        failures: fails,
+        slow_calls: slows,
+        failure_rate_pct: fr,
+        slow_rate_pct: sr,
+    }
+}
+
+/// Returns a deterministic telemetry snapshot for the breaker.
+pub fn CircuitBreaker.stats(cb: CircuitBreaker) -> CircuitBreakerStats {
+    CircuitBreakerStats {
+        state: cb.state_val,
+        epoch: cb.epoch,
+        consecutive_failures: cb.consecutive_failures,
+        active_probes: cb.active_probes,
+        probe_successes: cb.probe_successes,
+        admitted: cb.admitted,
+        rejected: cb.rejected,
+        successes: cb.successes,
+        failures: cb.failures,
+        slow_calls: cb.slow_calls,
+        cancelled: cb.cancelled,
+        opened_count: cb.opened_count,
+        half_opened_count: cb.half_opened_count,
+        closed_count: cb.closed_count,
+        transitions_count: cb.transitions_count,
+        clock_backwards_count: cb.clock_backwards_count,
+        current_cooldown_ms: cb.current_cooldown_ms,
+    }
+}
+
+/// Serializes the circuit breaker state and counters as deterministic JSON.
+pub fn CircuitBreaker.snapshot_json(cb: CircuitBreaker) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"kind\":\"circuit_breaker\",\"state\":\"")
+    out.push_str(cb.state_val.as_str())
+    out.push_str("\",\"epoch\":")
+    out.push_u64(cb.epoch)
+    out.push_str(",\"consecutive_failures\":")
+    out.push_u64(cb.consecutive_failures)
+    out.push_str(",\"active_probes\":")
+    out.push_u64(cb.active_probes.to_u64())
+    out.push_str(",\"admitted\":")
+    out.push_u64(cb.admitted)
+    out.push_str(",\"rejected\":")
+    out.push_u64(cb.rejected)
+    out.push_str(",\"successes\":")
+    out.push_u64(cb.successes)
+    out.push_str(",\"failures\":")
+    out.push_u64(cb.failures)
+    out.push_str(",\"opened_count\":")
+    out.push_u64(cb.opened_count)
+    out.push_str(",\"half_opened_count\":")
+    out.push_u64(cb.half_opened_count)
+    out.push_str(",\"closed_count\":")
+    out.push_u64(cb.closed_count)
+    out.push_str(",\"transitions_count\":")
+    out.push_u64(cb.transitions_count)
+    out.push_str(",\"current_cooldown_ms\":")
+    out.push_u64(cb.current_cooldown_ms)
+    out.push_str("}")
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
