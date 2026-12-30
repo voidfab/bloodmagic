@@ -1,0 +1,904 @@
+namespace bm_patch_diff
+
+/// Wire magic identifier (`"RSD1"`, big-endian) at the start of every rsync delta frame.
+pub const RSYNC_DELTA_MAGIC: u32 = 0x52534431u32
+/// Current rsync delta wire format version.
+pub const RSYNC_DELTA_VERSION: u8 = 1u8
+/// Minimum auto-selected block size in bytes.
+pub const RSYNC_BLOCK_MIN: u64 = 512u64
+/// Minimum caller-supplied explicit block size in bytes.
+pub const RSYNC_MIN_CUSTOM_BLOCK: u64 = 64u64
+/// Maximum allowed block size in bytes (128 KiB).
+pub const RSYNC_BLOCK_MAX: u64 = 131072u64
+/// Hard upper bound on signature block count.
+pub const RSYNC_MAX_BLOCKS: u64 = 16777216u64
+/// Default maximum output bytes accepted when decoding or applying a delta (64 MiB).
+pub const RSYNC_DEFAULT_MAX_OUTPUT_BYTES: u64 = 67108864u64
+/// Telemetry JSON schema identifier.
+pub const RSYNC_SCHEMA_VERSION: str = "bm.rsync_delta.v1"
+/// Wire token opcode indicating end of delta token stream.
+pub const RSYNC_OP_END: u8 = 0u8
+/// Wire token opcode referencing a matched basis block by index.
+pub const RSYNC_OP_COPY_BLOCK: u8 = 1u8
+/// Wire token opcode carrying coalesced literal payload bytes.
+pub const RSYNC_OP_LITERAL: u8 = 2u8
+
+priv const RSYNC_NOBODY: u32 = 0xffffffffu32
+priv const RSYNC_U16_MASK: u32 = 0xffffu32
+priv const RSYNC_KNUTH_MULT: u32 = 0x9e3779b1u32
+
+/// Errors returned by rsync signature generation, wire decoding, and patch reconstruction.
+@derive(Copy, Eq, Show)
+pub enum DeltaError {
+    Truncated,
+    BadMagic,
+    BadVersion,
+    InvalidBlockSize,
+    InvalidOpcode,
+    VarintOverflow,
+    BlockIndexOutOfBounds,
+    BasisLengthMismatch,
+    TargetLengthMismatch,
+    OutputLimitExceeded,
+    Sha256Mismatch,
+    TrailingBytes,
+}
+
+/// Exact O(1)-slide rsync rolling weak checksum (`s1`, `s2` mod 65536).
+@derive(Copy, Eq)
+pub struct RsyncRollingSum {
+    /// Unweighted byte sum modulo 65536.
+    pub s1: u32,
+    /// Position-weighted byte sum modulo 65536.
+    pub s2: u32,
+    /// Active sliding window length in bytes.
+    pub window_len: u64,
+}
+
+/// Computes the initial rsync rolling weak checksum over `block`.
+@overflow(wrap)
+pub fn RsyncRollingSum.init(block: [u8]) -> RsyncRollingSum {
+    let s1: u32 = 0u32
+    let s2: u32 = 0u32
+    let at: u64 = 0u64
+    let n: u64 = block.len()
+    while at + 4u64 <= n {
+        let x0: u32 = block[at].to_u32()
+        let x1: u32 = block[at + 1u64].to_u32()
+        let x2: u32 = block[at + 2u64].to_u32()
+        let x3: u32 = block[at + 3u64].to_u32()
+        s2 = s2 + 4u32 * (s1 + x0) + 3u32 * x1 + 2u32 * x2 + x3
+        s1 = s1 + x0 + x1 + x2 + x3
+        at += 4u64
+    }
+    while at < n {
+        s1 = s1 + block[at].to_u32()
+        s2 = s2 + s1
+        at += 1u64
+    }
+    RsyncRollingSum {
+        s1: s1 & RSYNC_U16_MASK,
+        s2: s2 & RSYNC_U16_MASK,
+        window_len: n,
+    }
+}
+
+/// Packs `(s2 << 16) | s1` into the 32-bit rsync weak checksum.
+@inline(always)
+pub fn RsyncRollingSum.sum(r: RsyncRollingSum) -> u32 {
+    ((r.s2 & RSYNC_U16_MASK) << 16u32) | (r.s1 & RSYNC_U16_MASK)
+}
+
+/// Slides the rolling checksum forward by one byte in O(1) time.
+@inline(always) @overflow(wrap)
+pub fn RsyncRollingSum.roll(mut r: RsyncRollingSum, out_byte: u8, in_byte: u8) {
+    let out_v: u32 = out_byte.to_u32()
+    let in_v: u32 = in_byte.to_u32()
+    let win_mod: u32 = (r.window_len & 0xffffu64).to_u32()
+    let s1_mid: u32 = (r.s1 - out_v) & RSYNC_U16_MASK
+    let s2_mid: u32 = (r.s2 - win_mod * out_v) & RSYNC_U16_MASK
+    let s1_new: u32 = (s1_mid + in_v) & RSYNC_U16_MASK
+    let s2_new: u32 = (s2_mid + s1_new) & RSYNC_U16_MASK
+    r.s1 = s1_new
+    r.s2 = s2_new
+}
+
+/// Drops the leading byte and shrinks `window_len` by one for trailing short-block probes.
+@inline(always) @overflow(wrap)
+pub fn RsyncRollingSum.drop_front(mut r: RsyncRollingSum, out_byte: u8) {
+    if r.window_len == 0u64 {
+        return
+    }
+    let out_v: u32 = out_byte.to_u32()
+    let win_mod: u32 = (r.window_len & 0xffffu64).to_u32()
+    r.s1 = (r.s1 - out_v) & RSYNC_U16_MASK
+    r.s2 = (r.s2 - win_mod * out_v) & RSYNC_U16_MASK
+    r.window_len -= 1u64
+}
+
+/// Per-block weak and strong SHA-256 checksum entry within an `RsyncSignature`.
+@derive(Copy)
+pub struct RsyncBlockSig {
+    /// Zero-based block index within the basis buffer.
+    pub index: u64,
+    /// Byte offset of this block in the basis buffer.
+    pub offset: u64,
+    /// Exact byte length of this block (may be smaller than `block_size` for the final block).
+    pub length: u64,
+    /// Packed 32-bit rolling weak checksum `(s2 << 16) | s1`.
+    pub weak: u32,
+    /// Full 32-byte SHA-256 strong digest for collision-free block confirmation.
+    pub strong: [u8; 32],
+}
+
+/// Detached basis-file signature with an O(1) chained weak-checksum index.
+pub struct RsyncSignature {
+    /// Byte length of the basis buffer described by this signature.
+    pub basis_len: u64,
+    /// Block size in bytes used to partition the basis buffer.
+    pub block_size: u64,
+    /// Ordered block signatures covering `basis_len`.
+    pub blocks: Vec<RsyncBlockSig>,
+    priv table_heads: Vec<u32>,
+    priv table_next: Vec<u32>,
+    priv table_shift: u32,
+}
+
+/// Single token emitted in a binary rsync delta stream.
+pub enum RsyncDeltaOp {
+    /// Copy basis block `block_index` directly into the output stream.
+    CopyBlock { block_index: u64 },
+    /// Emit coalesced literal bytes directly into the output stream.
+    Literal { data: Vec<u8> },
+}
+
+/// Structured binary delta transforming a basis buffer into a verified target buffer.
+pub struct RsyncDelta {
+    /// Expected byte length of the basis buffer.
+    pub basis_len: u64,
+    /// Block size in bytes shared between signature and delta.
+    pub block_size: u64,
+    /// Expected byte length of the reconstructed target buffer.
+    pub target_len: u64,
+    /// Full 32-byte SHA-256 digest of the target buffer for fail-closed verification.
+    pub target_sha256: [u8; 32],
+    /// Ordered delta tokens (`CopyBlock` and coalesced `Literal`).
+    pub ops: Vec<RsyncDeltaOp>,
+}
+
+/// Transfer and bandwidth-savings telemetry derived from an `RsyncDelta`.
+pub struct RsyncTransferStats {
+    /// Byte length of the basis buffer.
+    pub basis_bytes: u64,
+    /// Byte length of the reconstructed target buffer.
+    pub target_bytes: u64,
+    /// Encoded binary delta wire size in bytes.
+    pub wire_bytes: u64,
+    /// Block size in bytes used for sync.
+    pub block_size: u64,
+    /// Total basis blocks covered by the signature.
+    pub signature_blocks: u64,
+    /// Count of `CopyBlock` tokens matched from basis.
+    pub matched_blocks: u64,
+    /// Total bytes reconstructed from basis blocks.
+    pub matched_bytes: u64,
+    /// Count of coalesced `Literal` tokens transmitted.
+    pub literal_ops: u64,
+    /// Total literal payload bytes transmitted.
+    pub literal_bytes: u64,
+    /// Bandwidth savings in basis points (`0..=10000`, where `9950` is `99.50%`).
+    pub savings_bps: u64,
+    /// Effective transfer speedup multiplied by 100 (`250` is `2.50x`).
+    pub speedup_x100: u64,
+    /// Whether the reconstructed payload passed whole-file SHA-256 verification.
+    pub sha256_verified: bool,
+    /// Lowercase 64-character hexadecimal SHA-256 digest of the target payload.
+    pub target_sha256_hex: str,
+}
+
+priv fn rsync_bit_len(x: u64) -> u64 {
+    if x == 0u64 {
+        0u64
+    } else {
+        64u64 - x.leading_zeros()
+    }
+}
+
+priv fn rsync_isqrt(n: u64) -> u64 {
+    if n < 2u64 {
+        return n
+    }
+    let shift = (rsync_bit_len(n) + 1u64) / 2u64
+    let x = 1u64 << shift
+    loop {
+        let y = (x + n / x) / 2u64
+        if y >= x {
+            return x
+        }
+        x = y
+    }
+}
+
+/// Auto-selects an optimal rsync block size `clamp(round_to_64(sqrt(basis_len)), 512, 131072)`.
+pub fn choose_rsync_block_size(basis_len: u64) -> u64 {
+    if basis_len == 0u64 {
+        return RSYNC_BLOCK_MIN
+    }
+    let root = rsync_isqrt(basis_len)
+    let rounded = ((root + 32u64) / 64u64) * 64u64
+    std.num.clamp(rounded, RSYNC_BLOCK_MIN, RSYNC_BLOCK_MAX)
+}
+
+priv fn rsync_block_count(total_len: u64, block_size: u64) -> u64 {
+    if total_len == 0u64 || block_size == 0u64 {
+        0u64
+    } else {
+        (total_len - 1u64) / block_size + 1u64
+    }
+}
+
+priv fn rsync_block_len_at(total_len: u64, block_size: u64, block_index: u64) -> u64 {
+    let start = block_index * block_size
+    if start >= total_len {
+        return 0u64
+    }
+    let rem = total_len - start
+    if rem < block_size { rem } else { block_size }
+}
+
+@inline(always)
+priv fn rsync_table_slot(weak: u32, shift: u32) -> u64 {
+    (weak.wrapping_mul(RSYNC_KNUTH_MULT) >> shift).to_u64()
+}
+
+priv fn rsync_sha256_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0u64..32u64 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Generates an adaptive-block rsync signature and O(1) weak-hash lookup table for `basis`.
+///
+/// Passing `block_size == 0` selects the optimal size via `choose_rsync_block_size`.
+pub fn compute_rsync_signature(basis: [u8], block_size: u64) -> Result<RsyncSignature, DeltaError> {
+    let eff_block = if block_size == 0u64 {
+        choose_rsync_block_size(basis.len())
+    } else {
+        if block_size < RSYNC_MIN_CUSTOM_BLOCK || block_size > RSYNC_BLOCK_MAX {
+            return .Err(.InvalidBlockSize)
+        }
+        block_size
+    }
+    let n = basis.len()
+    let count = rsync_block_count(n, eff_block)
+    if count > RSYNC_MAX_BLOCKS {
+        return .Err(.OutputLimitExceeded)
+    }
+    let blocks: Vec<RsyncBlockSig> = Vec.with_capacity(count)
+    let offset = 0u64
+    let idx = 0u64
+    while offset < n {
+        let end = std.num.min(offset + eff_block, n)
+        let slice = basis[offset..end]
+        let weak = RsyncRollingSum.init(slice).sum()
+        let strong = std.crypto.sha256(slice)
+        blocks.push(RsyncBlockSig {
+            index: idx,
+            offset: offset,
+            length: end - offset,
+            weak: weak,
+            strong: strong,
+        })
+        offset = end
+        idx += 1u64
+    }
+    if count == 0u64 {
+        return .Ok(RsyncSignature {
+            basis_len: 0u64,
+            block_size: eff_block,
+            blocks: blocks,
+            table_heads: [],
+            table_next: [],
+            table_shift: 0u32,
+        })
+    }
+    let bits = std.num.clamp(rsync_bit_len(count) + 2u64, 8u64, 20u64)
+    let table_len = 1u64 << bits
+    let shift = (32u64 - bits).to_u32()
+    let table_heads: Vec<u32> = Vec.with_capacity(table_len)
+    for _i in 0u64..table_len {
+        table_heads.push(RSYNC_NOBODY)
+    }
+    let table_next: Vec<u32> = Vec.with_capacity(count)
+    for _j in 0u64..count {
+        table_next.push(RSYNC_NOBODY)
+    }
+    let i = count
+    while i > 0u64 {
+        i -= 1u64
+        let slot = rsync_table_slot(blocks[i].weak, shift)
+        table_next[i] = table_heads[slot]
+        table_heads[slot] = i.to_u32()
+    }
+    .Ok(RsyncSignature {
+        basis_len: n,
+        block_size: eff_block,
+        blocks: blocks,
+        table_heads: table_heads,
+        table_next: table_next,
+        table_shift: shift,
+    })
+}
+
+priv fn rsync_find_matching_block(
+    sig: RsyncSignature,
+    weak: u32,
+    window: [u8],
+    hope: u64,
+) -> Option<u64> {
+    if sig.table_heads.len() == 0u64 {
+        return .None
+    }
+    let slot = rsync_table_slot(weak, sig.table_shift)
+    let head = sig.table_heads[slot]
+    if head == RSYNC_NOBODY {
+        return .None
+    }
+    let wlen = window.len()
+    let have_strong = false
+    let strong_digest: [u8; 32] = [0u8; 32]
+    let try_hope = hope < sig.blocks.len()
+        && sig.blocks[hope].weak == weak
+        && sig.blocks[hope].length == wlen
+    let cand = if try_hope { hope } else { head.to_u64() }
+    let checking_hope = try_hope
+    loop {
+        let blk = sig.blocks[cand]
+        if blk.weak == weak && blk.length == wlen {
+            if !have_strong {
+                strong_digest = std.crypto.sha256(window)
+                have_strong = true
+            }
+            if rsync_sha256_eq(blk.strong, strong_digest) {
+                return .Some(cand)
+            }
+        }
+        if checking_hope {
+            checking_hope = false
+            cand = head.to_u64()
+            continue
+        }
+        let nxt = sig.table_next[cand]
+        if nxt == RSYNC_NOBODY {
+            return .None
+        }
+        cand = nxt.to_u64()
+    }
+}
+
+priv fn rsync_flush_literal(mut ops: Vec<RsyncDeltaOp>, mut pending: Vec<u8>) {
+    if pending.len() == 0u64 {
+        return
+    }
+    let lit: Vec<u8> = Vec.with_capacity(pending.len())
+    for i in 0u64..pending.len() {
+        lit.push(pending[i])
+    }
+    ops.push(.Literal { data: lit })
+    pending.clear()
+}
+
+/// Computes a binary rsync delta transforming the basis described by `sig` into `target`.
+pub fn compute_rsync_delta(sig: RsyncSignature, target: [u8]) -> RsyncDelta {
+    let target_len = target.len()
+    let target_sha256 = std.crypto.sha256(target)
+    let ops: Vec<RsyncDeltaOp> = []
+    if target_len == 0u64 {
+        return RsyncDelta {
+            basis_len: sig.basis_len,
+            block_size: sig.block_size,
+            target_len: 0u64,
+            target_sha256: target_sha256,
+            ops: ops,
+        }
+    }
+    if sig.blocks.len() == 0u64 {
+        let lit: Vec<u8> = Vec.with_capacity(target_len)
+        for i in 0u64..target_len {
+            lit.push(target[i])
+        }
+        ops.push(.Literal { data: lit })
+        return RsyncDelta {
+            basis_len: sig.basis_len,
+            block_size: sig.block_size,
+            target_len: target_len,
+            target_sha256: target_sha256,
+            ops: ops,
+        }
+    }
+    let shortest = sig.blocks[sig.blocks.len() - 1u64].length
+    let pending: Vec<u8> = []
+    let pos = 0u64
+    let hope = 0u64
+    while pos + shortest <= target_len {
+        let win_len = std.num.min(sig.block_size, target_len - pos)
+        let roll = RsyncRollingSum.init(target[pos..pos + win_len])
+        loop {
+            let weak = roll.sum()
+            match rsync_find_matching_block(sig, weak, target[pos..pos + win_len], hope) {
+                .Some(blk_idx) => {
+                    rsync_flush_literal(mut ops, mut pending)
+                    ops.push(.CopyBlock { block_index: blk_idx })
+                    pos += win_len
+                    hope = blk_idx + 1u64
+                    break
+                }
+                .None => {}
+            }
+            pending.push(target[pos])
+            if pos + win_len < target_len {
+                roll.roll(target[pos], target[pos + win_len])
+                pos += 1u64
+            } else if win_len > shortest {
+                roll.drop_front(target[pos])
+                pos += 1u64
+                win_len -= 1u64
+            } else {
+                pos += 1u64
+                break
+            }
+        }
+    }
+    while pos < target_len {
+        pending.push(target[pos])
+        pos += 1u64
+    }
+    rsync_flush_literal(mut ops, mut pending)
+    RsyncDelta {
+        basis_len: sig.basis_len,
+        block_size: sig.block_size,
+        target_len: target_len,
+        target_sha256: target_sha256,
+        ops: ops,
+    }
+}
+
+priv fn rsync_push_u32_be(mut out: Vec<u8>, value: u32) {
+    out.push(((value >> 24u32) & 0xffu32).to_u8())
+    out.push(((value >> 16u32) & 0xffu32).to_u8())
+    out.push(((value >> 8u32) & 0xffu32).to_u8())
+    out.push((value & 0xffu32).to_u8())
+}
+
+priv fn rsync_read_u32_be(bytes: [u8], offset: u64) -> u32 {
+    (bytes[offset].to_u32() << 24u32)
+        | (bytes[offset + 1u64].to_u32() << 16u32)
+        | (bytes[offset + 2u64].to_u32() << 8u32)
+        | bytes[offset + 3u64].to_u32()
+}
+
+priv fn rsync_push_varint(mut out: Vec<u8>, value: u64) {
+    let v = value
+    loop {
+        let low = (v & 0x7fu64).to_u8()
+        v = v >> 7u64
+        if v == 0u64 {
+            out.push(low)
+            return
+        }
+        out.push(low | 0x80u8)
+    }
+}
+
+priv fn rsync_read_varint(bytes: [u8], mut pos: u64) -> Result<u64, DeltaError> {
+    let acc = 0u64
+    let shift = 0u64
+    loop {
+        if pos >= bytes.len() {
+            return .Err(.Truncated)
+        }
+        let b = bytes[pos]
+        pos += 1u64
+        if shift == 63u64 && b > 1u8 {
+            return .Err(.VarintOverflow)
+        }
+        if b == 0u8 && shift > 0u64 {
+            return .Err(.VarintOverflow)
+        }
+        acc = acc | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return .Ok(acc)
+        }
+        shift += 7u64
+        if shift > 63u64 {
+            return .Err(.VarintOverflow)
+        }
+    }
+}
+
+/// Encodes an `RsyncDelta` into the compact `RSD1` binary wire format.
+pub fn encode_rsync_delta(delta: RsyncDelta) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64u64 + delta.ops.len() * 8u64)
+    rsync_push_u32_be(mut out, RSYNC_DELTA_MAGIC)
+    out.push(RSYNC_DELTA_VERSION)
+    rsync_push_varint(mut out, delta.block_size)
+    rsync_push_varint(mut out, delta.basis_len)
+    rsync_push_varint(mut out, delta.target_len)
+    for i in 0u64..32u64 {
+        out.push(delta.target_sha256[i])
+    }
+    for oi in 0u64..delta.ops.len() {
+        match delta.ops[oi] {
+            .CopyBlock { block_index } => {
+                out.push(RSYNC_OP_COPY_BLOCK)
+                rsync_push_varint(mut out, block_index)
+            }
+            .Literal { data } => {
+                out.push(RSYNC_OP_LITERAL)
+                rsync_push_varint(mut out, data.len())
+                for k in 0u64..data.len() {
+                    out.push(data[k])
+                }
+            }
+        }
+    }
+    out.push(RSYNC_OP_END)
+    out
+}
+
+/// Decodes and strictly validates an `RSD1` binary wire delta with an output-size cap.
+pub fn decode_rsync_delta(wire: [u8], max_output_bytes: u64) -> Result<RsyncDelta, DeltaError> {
+    let wlen = wire.len()
+    if wlen < 5u64 {
+        return .Err(.Truncated)
+    }
+    if rsync_read_u32_be(wire, 0u64) != RSYNC_DELTA_MAGIC {
+        return .Err(.BadMagic)
+    }
+    if wire[4u64] != RSYNC_DELTA_VERSION {
+        return .Err(.BadVersion)
+    }
+    let pos = 5u64
+    let block_size = rsync_read_varint(wire, mut pos)?
+    if block_size < RSYNC_MIN_CUSTOM_BLOCK || block_size > RSYNC_BLOCK_MAX {
+        return .Err(.InvalidBlockSize)
+    }
+    let basis_len = rsync_read_varint(wire, mut pos)?
+    let target_len = rsync_read_varint(wire, mut pos)?
+    if target_len > max_output_bytes {
+        return .Err(.OutputLimitExceeded)
+    }
+    if wlen - pos < 32u64 {
+        return .Err(.Truncated)
+    }
+    let target_sha256: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        target_sha256[i] = wire[pos + i]
+    }
+    pos += 32u64
+    let max_blocks = rsync_block_count(basis_len, block_size)
+    if max_blocks > RSYNC_MAX_BLOCKS {
+        return .Err(.OutputLimitExceeded)
+    }
+    let ops: Vec<RsyncDeltaOp> = []
+    let acc_len = 0u64
+    let saw_end = false
+    while pos < wlen {
+        let op = wire[pos]
+        pos += 1u64
+        if op == RSYNC_OP_END {
+            saw_end = true
+            break
+        } else if op == RSYNC_OP_COPY_BLOCK {
+            let block_index = rsync_read_varint(wire, mut pos)?
+            if block_index >= max_blocks {
+                return .Err(.BlockIndexOutOfBounds)
+            }
+            let blk_len = rsync_block_len_at(basis_len, block_size, block_index)
+            if blk_len > target_len - acc_len {
+                return .Err(.OutputLimitExceeded)
+            }
+            acc_len += blk_len
+            ops.push(.CopyBlock { block_index: block_index })
+        } else if op == RSYNC_OP_LITERAL {
+            let lit_len = rsync_read_varint(wire, mut pos)?
+            if lit_len > wlen - pos {
+                return .Err(.Truncated)
+            }
+            if lit_len > target_len - acc_len {
+                return .Err(.OutputLimitExceeded)
+            }
+            let lit: Vec<u8> = Vec.with_capacity(lit_len)
+            for k in 0u64..lit_len {
+                lit.push(wire[pos + k])
+            }
+            pos += lit_len
+            acc_len += lit_len
+            ops.push(.Literal { data: lit })
+        } else {
+            return .Err(.InvalidOpcode)
+        }
+    }
+    if !saw_end {
+        return .Err(.Truncated)
+    }
+    if pos != wlen {
+        return .Err(.TrailingBytes)
+    }
+    if acc_len != target_len {
+        return .Err(.TargetLengthMismatch)
+    }
+    .Ok(RsyncDelta {
+        basis_len: basis_len,
+        block_size: block_size,
+        target_len: target_len,
+        target_sha256: target_sha256,
+        ops: ops,
+    })
+}
+
+/// Reconstructs target bytes from `(basis, delta)` and fails closed on length or SHA-256 mismatch.
+pub fn apply_rsync_delta(
+    basis: [u8],
+    delta: RsyncDelta,
+    max_output_bytes: u64,
+) -> Result<Vec<u8>, DeltaError> {
+    if delta.block_size < RSYNC_MIN_CUSTOM_BLOCK || delta.block_size > RSYNC_BLOCK_MAX {
+        return .Err(.InvalidBlockSize)
+    }
+    if delta.basis_len != basis.len() {
+        return .Err(.BasisLengthMismatch)
+    }
+    if delta.target_len > max_output_bytes {
+        return .Err(.OutputLimitExceeded)
+    }
+    let block_count = rsync_block_count(basis.len(), delta.block_size)
+    let out: Vec<u8> = Vec.with_capacity(delta.target_len)
+    for oi in 0u64..delta.ops.len() {
+        match delta.ops[oi] {
+            .CopyBlock { block_index } => {
+                if block_index >= block_count {
+                    return .Err(.BlockIndexOutOfBounds)
+                }
+                let start = block_index * delta.block_size
+                let end = std.num.min(start + delta.block_size, basis.len())
+                let clen = end - start
+                if clen > delta.target_len - out.len() {
+                    return .Err(.OutputLimitExceeded)
+                }
+                for i in start..end {
+                    out.push(basis[i])
+                }
+            }
+            .Literal { data } => {
+                if data.len() > delta.target_len - out.len() {
+                    return .Err(.OutputLimitExceeded)
+                }
+                for i in 0u64..data.len() {
+                    out.push(data[i])
+                }
+            }
+        }
+    }
+    if out.len() != delta.target_len {
+        return .Err(.TargetLengthMismatch)
+    }
+    let actual_sha = std.crypto.sha256(out)
+    if !rsync_sha256_eq(actual_sha, delta.target_sha256) {
+        return .Err(.Sha256Mismatch)
+    }
+    .Ok(out)
+}
+
+/// Decodes an `RSD1` wire delta and applies it to `basis` with full SHA-256 verification.
+pub fn apply_rsync_delta_wire(
+    basis: [u8],
+    wire: [u8],
+    max_output_bytes: u64,
+) -> Result<Vec<u8>, DeltaError> {
+    let delta = decode_rsync_delta(wire, max_output_bytes)?
+    apply_rsync_delta(basis, delta, max_output_bytes)
+}
+
+priv fn rsync_hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn rsync_bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn rsync_sha256_hex(digest: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..32u64 {
+        let b = digest[i]
+        out.push_byte(rsync_hex_nibble((b >> 4u8) & 0x0fu8))
+        out.push_byte(rsync_hex_nibble(b & 0x0fu8))
+    }
+    rsync_bytes_to_str(out)
+}
+
+priv fn rsync_push_u64_dec(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let digits: Vec<u8> = []
+    let v = value
+    while v > 0u64 {
+        digits.push((48u64 + (v % 10u64)).to_u8())
+        v = v / 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn rsync_push_fixed2(mut out: std.bytes.Bytes, scaled_x100: u64) {
+    let whole = scaled_x100 / 100u64
+    let frac = scaled_x100 % 100u64
+    rsync_push_u64_dec(mut out, whole)
+    out.push_byte(46u8)
+    out.push_byte((48u64 + (frac / 10u64)).to_u8())
+    out.push_byte((48u64 + (frac % 10u64)).to_u8())
+}
+
+priv fn rsync_pad_right(s: str, width: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(std.num.max(s.len(), width))
+    out.push_str(s)
+    let len = s.len()
+    while len < width {
+        out.push_byte(32u8)
+        len += 1u64
+    }
+    rsync_bytes_to_str(out)
+}
+
+priv fn rsync_box_line(inner: str) -> str {
+    let padded = rsync_pad_right(inner, 74u64)
+    "║ ${padded} ║\n"
+}
+
+/// Computes transfer telemetry statistics for a delta and its wire byte length.
+pub fn compute_rsync_stats(
+    delta: RsyncDelta,
+    wire_bytes: u64,
+    sha256_verified: bool,
+) -> RsyncTransferStats {
+    let matched_blocks = 0u64
+    let matched_bytes = 0u64
+    let literal_ops = 0u64
+    let literal_bytes = 0u64
+    for i in 0u64..delta.ops.len() {
+        match delta.ops[i] {
+            .CopyBlock { block_index } => {
+                matched_blocks += 1u64
+                matched_bytes += rsync_block_len_at(delta.basis_len, delta.block_size, block_index)
+            }
+            .Literal { data } => {
+                literal_ops += 1u64
+                literal_bytes += data.len()
+            }
+        }
+    }
+    let savings_bps = if delta.target_len == 0u64 || wire_bytes >= delta.target_len {
+        0u64
+    } else {
+        let saved = delta.target_len - wire_bytes
+        if saved <= 1844674407370955u64 {
+            (saved * 10000u64) / delta.target_len
+        } else {
+            let denom = std.num.max(delta.target_len / 10000u64, 1u64)
+            std.num.min(saved / denom, 10000u64)
+        }
+    }
+    let speedup_x100 = if delta.target_len == 0u64 || wire_bytes == 0u64 {
+        100u64
+    } else if delta.target_len <= 184467440737095516u64 {
+        (delta.target_len * 100u64) / wire_bytes
+    } else {
+        (delta.target_len / wire_bytes).saturating_mul(100u64)
+    }
+    RsyncTransferStats {
+        basis_bytes: delta.basis_len,
+        target_bytes: delta.target_len,
+        wire_bytes: wire_bytes,
+        block_size: delta.block_size,
+        signature_blocks: rsync_block_count(delta.basis_len, delta.block_size),
+        matched_blocks: matched_blocks,
+        matched_bytes: matched_bytes,
+        literal_ops: literal_ops,
+        literal_bytes: literal_bytes,
+        savings_bps: savings_bps,
+        speedup_x100: speedup_x100,
+        sha256_verified: sha256_verified,
+        target_sha256_hex: rsync_sha256_hex(delta.target_sha256),
+    }
+}
+
+/// Formats an industrial-punk ASCII/box-drawing telemetry receipt for an rsync delta sync.
+pub fn format_sync_telemetry(stats: RsyncTransferStats) -> str {
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    let top = "╔════════════════════════════════════════════════════════════════════════════╗\n"
+    let mid = "╠════════════════════════════════════════════════════════════════════════════╣\n"
+    let bot = "╚════════════════════════════════════════════════════════════════════════════╝\n"
+    let badge = if stats.sha256_verified { "[SHA256:OK]" } else { "[UNVERIFIED]" }
+    let pct_buf = std.bytes.Bytes.with_capacity(16u64)
+    rsync_push_fixed2(mut pct_buf, stats.savings_bps)
+    let pct_str = rsync_bytes_to_str(pct_buf)
+    let spd_buf = std.bytes.Bytes.with_capacity(16u64)
+    rsync_push_fixed2(mut spd_buf, stats.speedup_x100)
+    let spd_str = rsync_bytes_to_str(spd_buf)
+
+    out.push_str(top)
+    out.push_str(rsync_box_line("BM_PATCH_DIFF // RSYNC DELTA-SYNC RECEIPT (${RSYNC_SCHEMA_VERSION})  ${badge}"))
+    out.push_str(mid)
+    out.push_str(rsync_box_line(
+        "BASIS   : ${stats.basis_bytes} B  |  TARGET : ${stats.target_bytes} B  |  WIRE : ${stats.wire_bytes} B"
+    ))
+    out.push_str(rsync_box_line(
+        "BLOCKS  : ${stats.matched_blocks}/${stats.signature_blocks} matched (${stats.matched_bytes} B) @ ${stats.block_size} B/blk"
+    ))
+    out.push_str(rsync_box_line(
+        "LITERAL : ${stats.literal_bytes} B across ${stats.literal_ops} op(s)"
+    ))
+    out.push_str(rsync_box_line(
+        "SAVINGS : ${pct_str}%  |  SPEEDUP : ${spd_str}x  |  VERIFY : ${badge}"
+    ))
+    out.push_str(mid)
+    out.push_str(rsync_box_line("SHA256  : ${stats.target_sha256_hex}"))
+    out.push_str(bot)
+    rsync_bytes_to_str(out)
+}
+
+/// Formats deterministic compact JSON telemetry conforming to schema `bm.rsync_delta.v1`.
+pub fn format_sync_json(stats: RsyncTransferStats) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"schema\":\"")
+    out.push_str(RSYNC_SCHEMA_VERSION)
+    out.push_str("\",\"basis_bytes\":")
+    rsync_push_u64_dec(mut out, stats.basis_bytes)
+    out.push_str(",\"target_bytes\":")
+    rsync_push_u64_dec(mut out, stats.target_bytes)
+    out.push_str(",\"wire_bytes\":")
+    rsync_push_u64_dec(mut out, stats.wire_bytes)
+    out.push_str(",\"block_size\":")
+    rsync_push_u64_dec(mut out, stats.block_size)
+    out.push_str(",\"signature_blocks\":")
+    rsync_push_u64_dec(mut out, stats.signature_blocks)
+    out.push_str(",\"matched_blocks\":")
+    rsync_push_u64_dec(mut out, stats.matched_blocks)
+    out.push_str(",\"matched_bytes\":")
+    rsync_push_u64_dec(mut out, stats.matched_bytes)
+    out.push_str(",\"literal_ops\":")
+    rsync_push_u64_dec(mut out, stats.literal_ops)
+    out.push_str(",\"literal_bytes\":")
+    rsync_push_u64_dec(mut out, stats.literal_bytes)
+    out.push_str(",\"savings_bps\":")
+    rsync_push_u64_dec(mut out, stats.savings_bps)
+    out.push_str(",\"savings_pct\":")
+    rsync_push_fixed2(mut out, stats.savings_bps)
+    out.push_str(",\"speedup_x100\":")
+    rsync_push_u64_dec(mut out, stats.speedup_x100)
+    out.push_str(",\"speedup_ratio\":")
+    rsync_push_fixed2(mut out, stats.speedup_x100)
+    out.push_str(",\"sha256_verified\":")
+    if stats.sha256_verified {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\"target_sha256\":\"")
+    out.push_str(stats.target_sha256_hex)
+    out.push_str("\"}")
+    rsync_bytes_to_str(out)
+}
