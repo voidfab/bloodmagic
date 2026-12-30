@@ -6,7 +6,7 @@ The little patch of light inside the keyhole is the Grand Canyon. Follow the rai
 
 ## Take over a shot
 
-Choose **Watch film** or press **F** at the depot site. The same Blood renderer draws the interactive survey and the 80-second film. This edition runs silently and reads the source plates on demand. The native example also renders the original score.
+Choose **Watch film** or press **F** at the depot site. The same Blood renderer draws the interactive survey and the 80-second film. The player starts silently and reads the source plates on demand. Choose **Sound** or press **M** during the film to hear *South Rim*, the original score. The page requests music only when you ask for it. Sound follows the selected frame. A seek pauses the player, and leaving the film releases the audio buffer.
 
 - **Space** or a tap on the image pauses playback. Drag the time ruler to inspect an instant. **Left** and **Right** seek by chapter. Tall phones have a chapter list. Tap a row to hold a frame on its subject. With reduced motion enabled the player waits for each step.
 - **Step inside** or **Enter** hands you the selected subject at that point on the route. The studio reframes the scene to make room for controls. During a photograph or drawing, **Open plate** opens the original source.
@@ -175,6 +175,7 @@ Run at the repository root with Blood 0.0.26. The native example and the page sh
 
 ```sh
 blood run threshold.main
+blood run threshold.main -- --film
 blood run threshold.main -- --query '?focus=detail&target=A-01'
 blood run threshold.main -- --open docs/web_threshold/data/pier.blueprint.json --tiles docs/web_map_studio/data/streets/seattle.pmtiles
 blood run threshold.main -- --query '?site=crater&focus=lidar'
@@ -188,9 +189,9 @@ blood build threshold.main --release --opt 3 -o /tmp/threshold
 /tmp/threshold --tour --profile --fps 20 --count 881 --width 1280 --height 720 > tour.csv
 ```
 
-Open `threshold.html` directly in a browser. This copy embeds all four public sites, the current WASM build, fonts, file notices and the shared loader. The drawing editor and links to the original records require the hosted pages. Use **Save plan** to take an edited copy with you. The optional starting point is `canyon`, `seattle`, `st-croix`, `crater` or `film`.
+Open `threshold.html` directly in a browser. This copy embeds all four public sites, the current WASM build, fonts, the score, file notices and the shared loader. The drawing editor and links to the original records require the hosted pages. Use **Save plan** to take an edited copy with you. The optional starting point is `canyon`, `seattle`, `st-croix`, `crater` or `film`.
 
-`--film --frames` writes deterministic RGBA8 frames to standard output. `--score` writes the original score. `--tour` uses the interactive camera. For a smaller study try `--study door` or `--study camera`. The scripted film uses full terrain sampling. During interactive travel, larger windows can shade the relief and the moving aperture at half the linear resolution. The application redraws the stopped view at full detail.
+`--film --frames` writes deterministic RGBA8 frames to standard output. `--score` writes the original score as a 24-bit stereo WAV. The player decodes the [16-bit FLAC](../web_threshold/data/south-rim.flac) with `bm_audio_io` in short blocks. Playback follows the 48 kHz device clock. If a device or music file is unavailable, the film continues silently. `--tour` uses the interactive camera. For a smaller study try `--study door` or `--study camera`. The scripted film uses full terrain sampling. During interactive travel, larger windows can shade the relief and the moving aperture at half the linear resolution. The application redraws the stopped view at full detail.
 
 ## Record an interactive take
 

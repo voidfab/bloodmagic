@@ -4,6 +4,15 @@
 
 The scene uses three separate sources. The footprint ties them together approximately. The reconstruction is intended for illustration and interaction. Do not use it to locate equipment or set out construction.
 
+## Music
+
+[South Rim](south-rim.flac) is the 80-second score for the Grand Canyon film. Blood synthesises the strings, felt piano and percussion and renders the room response. The score includes no third-party recordings. The source is in the [Threshold example](https://github.com/voidfab/bloodmagic/tree/main/examples/threshold/src). The stereo file for playback uses 16-bit samples at 48 kHz.
+
+```sh
+blood run threshold.main -- --score > south-rim.wav
+ffmpeg -i south-rim.wav -map_metadata -1 -sample_fmt s16 -compression_level 8 south-rim.flac
+```
+
 ## Architecture
 
 The [Library of Congress HABS AZ-11 record](https://www.loc.gov/pictures/item/az0025/) and its [drawing and photograph index](https://tile.loc.gov/storage-services/master/pnp/habshaer/az/az0000/az0025/data/az0025cap.pdf) identify the Grand Canyon Railroad Depot, Coconino County, Arizona. See the collection record for the rights advisory and full credits. The files here are reduced study copies.
