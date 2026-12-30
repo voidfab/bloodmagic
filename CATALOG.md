@@ -1,6 +1,6 @@
 # Package catalog
 
-498 libraries and 47 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+498 libraries and 48 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -671,7 +671,7 @@
 
 ## Integration and tools
 
-49 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+50 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -731,3 +731,4 @@
 | [`bm_csv_audit`](tools/bm_csv_audit/) | Tool | Industrial CSV/TSV schema profiler, filter/group-by query & data-quality gate CLI |
 | [`bm_doc_lint`](tools/bm_doc_lint/) | Tool | Industrial Markdown/GFM TOC generator, heading-anchor & relative-link auditor CLI |
 | [`bm_template_cli`](tools/bm_template_cli/) | Tool | Industrial deterministic template renderer, syntax checker & codegen CLI over bm_template_ast |
+| [`bm_openapi_cli`](tools/bm_openapi_cli/) | Tool | Industrial HTTP route-collision auditor, param matcher & OpenAPI 3.1 spec CLI |

@@ -219,7 +219,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 405 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 498 libraries and 47 tools.
+The other 405 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 498 libraries and 48 tools.
 <!-- packages:end -->
 
 ## Native examples
