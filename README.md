@@ -5,7 +5,7 @@
 **Build interfaces, instruments and worlds in [Blood](https://github.com/anomalyco/blood).**
 
 <!-- count:begin (generated from catalog/ by bm_catalog) -->
-499 libraries for UI, graphics, audio, maps and science.
+500 libraries for UI, graphics, audio, maps and science.
 <!-- count:end -->
 Native on macOS with Metal. Small WebAssembly modules in the browser.
 
@@ -113,7 +113,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 <!-- packages:begin (generated from catalog/ by bm_catalog) -->
 ### Core
 
-50 packages to build on. A core package depends only on other core packages.
+51 packages to build on. A core package depends only on other core packages.
 
 | Package | What it does |
 | --- | --- |
@@ -125,6 +125,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_signals`](libs/core/bm_signals/) | Glitch-free reactive signals with batching and undo |
 | [`bm_anim`](libs/core/bm_anim/) | Interruptible springs, FLIP transitions and scroll momentum |
 | [`bm_doc_compose`](libs/core/bm_doc_compose/) | Pure GFM Markdown document composer, TOC generator & link/heading structure auditor |
+| [`bm_bin_inspect`](libs/core/bm_bin_inspect/) | Pure magic-byte binary sniffer, Shannon entropy profiler, strings extractor & 80-col hexdump |
 | [`bm_proto_codec`](libs/core/bm_proto_codec/) | Pure Protobuf v3 wire codec, .proto schema validator & industrial wire dissector |
 | [`bm_table_csv`](libs/core/bm_table_csv/) | Pure RFC 4180 CSV/TSV parser, schema profiler, filter/group-by & ASCII table engine |
 | [`bm_openapi_route`](libs/core/bm_openapi_route/) | Pure typed HTTP param router, route-collision auditor & OpenAPI 3.1 spec generator |
@@ -220,7 +221,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 405 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 499 libraries and 50 tools.
+The other 405 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 500 libraries and 50 tools.
 <!-- packages:end -->
 
 ## Native examples
