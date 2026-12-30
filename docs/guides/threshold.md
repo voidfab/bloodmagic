@@ -1,22 +1,24 @@
 # Threshold
 
-[Watch the film](../web_threshold/?film=1) · [Explore the survey](../web_threshold/) · [Walk the Seattle waterfront](../web_threshold/?site=seattle&play=1) · [Fly over Mount St. Helens](../web_threshold/?site=crater&play=1) · [Open the original drawing](../web_blueprint_studio/desk.html?view=depot)
+[Watch the Grand Canyon film](../web_threshold/?film=1) · [Watch Sightline](../web_threshold/?site=crater&film=1) · [Explore the survey](../web_threshold/) · [Walk the Seattle waterfront](../web_threshold/?site=seattle&play=1) · [Fly over Mount St. Helens](../web_threshold/?site=crater&play=1) · [Open the original drawing](../web_blueprint_studio/desk.html?view=depot)
 
 The little patch of light inside the keyhole is the Grand Canyon. Follow the railway to the station, lift the residence off the waiting room, then find the same door in a century-old plan. The last stop leads back through the lock.
 
 ## Take over a shot
 
-Choose **Watch film** or press **F** at the depot site. The same Blood renderer draws the interactive survey and the 80-second film. The player starts silently and reads the source plates on demand. Choose **Sound** or press **M** during the film to hear *South Rim*, the original score. The page requests music only when you ask for it. Sound follows the selected frame. A seek pauses the player, and leaving the film releases the audio buffer.
+Choose **Watch film** or press **F** at Grand Canyon or Mount St. Helens. The same Blood renderer draws each interactive survey and its 80-second film. The player starts silently and reads the source plates on demand. Choose **Sound** or press **M** during the film to hear the original score, *South Rim* at Grand Canyon or *Snowline* on Mount St. Helens. The page requests music only when you ask for it. Sound follows the selected frame. A seek pauses the player, and leaving the film releases the audio buffer.
 
 - **Space** or a tap on the image pauses playback. Drag the time ruler to inspect an instant. **Left** and **Right** seek by chapter. Tall phones have a chapter list. Tap a row to hold a frame on its subject. With reduced motion enabled the player waits for each step.
 - **Step inside** or **Enter** hands you the selected subject at that point on the route. The studio reframes the scene to make room for controls. During a photograph or drawing, **Open plate** opens the original source.
 - **Exit** or **Escape** returns to your previous selection. The primary **Play journey** button is a shorter trip that follows your current target on the active site.
 
-Try these entrances. Each link opens at a paused frame.
+Each link below pauses on a frame. **Exit** restores your selection, terrain cut or instrument. A change made after **Step inside** belongs to the live survey.
+
+### From the Rim to the Keyhole · Grand Canyon
 
 | Frame | What to look for |
 | --- | --- |
-| [0:08](../web_threshold/?film=1&at=8) | Follow the elevation marker. Step inside, choose **Cut section** and drag the control to sample another line. |
+| [0:08](../web_threshold/?film=1&at=8) | Follow the elevation marker. Step inside and drag the section control to sample another line. |
 | [0:17](../web_threshold/?film=1&at=17) | A railway line leads to a highlighted building. The moving light shows the route. |
 | [0:23](../web_threshold/?film=1&at=23) | Open the photograph. Use the arrows to compare the depot with the elevation sheet. |
 | [0:27](../web_threshold/?film=1&at=27) | Follow the two points at the eaves as the drawing meets the wireframe. |
@@ -25,6 +27,36 @@ Try these entrances. Each link opens at a paused frame.
 | [0:58](../web_threshold/?film=1&at=58) | The waiting-room door fills the frame. Step back to spot it on the plan. |
 | [1:04](../web_threshold/?film=1&at=64) | Look for the letters G and C in the 1975 photograph. |
 | [1:11](../web_threshold/?film=1&at=71) | The brass grip, spindle and plate separate. Choose **Enter lock** to look through to the rim. |
+
+### Sightline · Mount St. Helens
+
+[Follow a single return](../web_threshold/?site=crater&film=1) from a USGS point cloud to a simulated camera on a training shelter. The last shot traces the image back to the ground. The opening and closing light pass over the points at their surveyed positions.
+
+| Frame | Try this |
+| --- | --- |
+| [0:08](../web_threshold/?site=crater&film=1&at=8) | Enter the section. Drag across the one-metre elevation grid. |
+| [0:16](../web_threshold/?site=crater&film=1&at=16) | Locate the survey mark on the registered NAIP image. |
+| [0:21](../web_threshold/?site=crater&film=1&at=21) | The 111,554 returns lift away for comparison. Follow the line to the terrain control. |
+| [0:36](../web_threshold/?site=crater&film=1&at=36) | Three simulated levels separate. **T** lets you follow a different device or door. |
+| [0:50](../web_threshold/?site=crater&film=1&at=50) | The lens opens. **Step inside** takes over the assembly. |
+| [1:00](../web_threshold/?site=crater&film=1&at=60) | The camera looks across the ridge. Step inside and tap the ground to aim. |
+| [1:06](../web_threshold/?site=crater&film=1&at=66) | Compare slant range with horizontal distance. **G** exports the ray and its two ends. |
+| [1:12](../web_threshold/?site=crater&film=1&at=72) | Sampled image points settle on their first terrain hits. **Step inside**, then **T** saves the range raster. |
+
+### Hear the elevation profile
+
+In *Sightline*, choose **Sound**. The timeline now shows 128 bars for the ground beneath the simulated camera beam. Follow the light from left to right. Each beat advances one station. At [0:59](../web_threshold/?site=crater&film=1&at=59) the high glass tones repeat the shape of the entire section in just over two seconds.
+
+The horizontal distance between the first and last stations is 462.99 m. Each station samples the height model at equal horizontal intervals, from the ground beneath the entrance pupil to the first terrain contact. For the melody, Blood ranks those heights and maps the ranks to eleven notes of E-flat minor pentatonic across two octaves. Clearance between ground and optical axis controls sustain. The local change in height affects the attack.
+
+`Studio.sight_profile(count)` returns distance, terrain height and ray height in metres. It requires a selected camera with a terrain hit and a count of 2 to 65,536. Missing coverage before the hit leaves the profile unavailable.
+
+```sh
+blood run threshold.main -- --query '?site=crater&view=sightline' --sightline-csv > section.csv
+blood run threshold.main -- --query '?site=crater&view=sightline' --score > snowline.wav
+```
+
+The CSV gives all 128 stations and their MIDI notes. The heights for this survey use NAVD88. To hear your own section, use the same commands with `--open plan.blueprint.json --terrain surface.tif --query '?target=CAM-01&view=scope'` in place of the crater query. Use the tag of a camera in the registered plan. Adjust `pan` and `tilt` in degrees or use `--point` to aim at a point in the covered area. The arrangement and tempo stay the same.
 
 ## Carry a target across scales
 
@@ -186,12 +218,13 @@ blood run bm_threshold_data.main -- --portable crater > threshold.html
 
 blood build threshold.main --release --opt 3 -o /tmp/threshold
 /tmp/threshold --film --at 50 --png --width 1920 --height 1080 > optical-study.png
+/tmp/threshold --film --query '?site=crater' --at 72 --png --width 1920 --height 1080 > sightline.png
 /tmp/threshold --tour --profile --fps 20 --count 881 --width 1280 --height 720 > tour.csv
 ```
 
-Open `threshold.html` directly in a browser. This copy embeds all four public sites, the current WASM build, fonts, the score, file notices and the shared loader. The drawing editor and links to the original records require the hosted pages. Use **Save plan** to take an edited copy with you. The optional starting point is `canyon`, `seattle`, `st-croix`, `crater` or `film`.
+Open `threshold.html` directly in a browser. This copy embeds all four public sites, the current WASM build, fonts, both scores, file notices and the shared loader. The drawing editor and links to the original records require the hosted pages. Use **Save plan** to take an edited copy with you. The optional starting point is `canyon`, `seattle`, `st-croix`, `crater`, `film` or `sightline`. The last two start directly in the Grand Canyon and Mount St. Helens films.
 
-`--film --frames` writes deterministic RGBA8 frames to standard output. `--score` writes the original score as a 24-bit stereo WAV. The player decodes the [16-bit FLAC](../web_threshold/data/south-rim.flac) with `bm_audio_io` in short blocks. Playback follows the 48 kHz device clock. If a device or music file is unavailable, the film continues silently. `--tour` uses the interactive camera. For a smaller study try `--study door` or `--study camera`. The scripted film uses full terrain sampling. During interactive travel, larger windows can shade the relief and the moving aperture at half the linear resolution. The application redraws the stopped view at full detail.
+`--film --frames` writes deterministic RGBA8 frames to standard output. `--score` writes the original score as a 24-bit stereo WAV. The player decodes the selected 16-bit FLAC ([South Rim](../web_threshold/data/south-rim.flac) or [Snowline](../web_threshold/data/snowline.flac)) with `bm_audio_io` in short blocks. Playback follows the 48 kHz device clock. If a device or music file is unavailable, the film continues silently. `--tour` uses the interactive camera. For a smaller study try `--study door` or `--study camera`. The scripted film uses full terrain sampling. During interactive travel, larger windows can shade the relief and the moving aperture at half the linear resolution. The application redraws the stopped view at full detail.
 
 ## Record an interactive take
 
