@@ -384,7 +384,7 @@ fn fs_main(in: VsOut) -> FragOut {
   let aspect = res / min_d;
   let raw_p = vec2<f32>((in.uv.x - 0.5) * aspect.x, (0.5 - in.uv.y) * aspect.y);
 
-  let t = u.u0.x * max(u.u1.x, 1.0);
+  let t = u.u0.x * max(u.u1.x, 0.0);
   let phase = t * (BM_TAU / LOOP_T);
   let bob = sin(phase) * 0.0038;
   let z_drift = 0.22 * sin(phase);
@@ -752,7 +752,7 @@ fn vs_stars(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
   let res = max(u.u0.yz, vec2<f32>(1.0));
   let min_d = min(res.x, res.y);
   let aspect = res / min_d;
-  let t = u.u0.x * max(u.u1.x, 1.0);
+  let t = u.u0.x * max(u.u1.x, 0.0);
   let phase = t * (BM_TAU / LOOP_T);
 
   let kind = s0.w;

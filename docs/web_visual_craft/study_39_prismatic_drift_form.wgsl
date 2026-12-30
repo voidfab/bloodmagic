@@ -308,7 +308,7 @@ fn eval_figure(p: vec2<f32>, cyc: f32) -> FigSdf {
 @fragment
 fn fs_smoke(in: VsOut) -> @location(0) vec4<f32> {
   let uv = in.uv;
-  let t = u.u0.x * max(u.u1.x, 1.0);
+  let t = u.u0.x * max(u.u1.x, 0.0);
   let phase01 = t / LOOP_T;
   let p = (uv - vec2<f32>(0.5)) * vec2<f32>(REF_ASPECT, 1.0);
   let s_uv = rot2(-SHEAR_ANG) * p;
@@ -339,7 +339,7 @@ fn fs_main(in: VsOut) -> FragOut {
   let uv = in.uv;
   let res = max(u.u0.yz, vec2<f32>(1.0));
   let aspect = res.x / res.y;
-  let t = u.u0.x * max(u.u1.x, 1.0);
+  let t = u.u0.x * max(u.u1.x, 0.0);
   let phase01 = t / LOOP_T;
   let cyc = phase01 * BM_TAU;
 
@@ -571,7 +571,7 @@ fn vs_prism(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
 
   let res = max(u.u0.yz, vec2<f32>(1.0));
   let aspect = res.x / res.y;
-  let t = u.u0.x * max(u.u1.x, 1.0);
+  let t = u.u0.x * max(u.u1.x, 0.0);
   let phase01 = t / LOOP_T;
   let cyc = phase01 * BM_TAU;
 
