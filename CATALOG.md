@@ -1,6 +1,6 @@
 # Package catalog
 
-491 libraries and 35 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+491 libraries and 36 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -664,7 +664,7 @@
 
 ## Integration and tools
 
-37 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+38 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -712,3 +712,4 @@
 | [`bm_release_plan`](tools/bm_release_plan/) | Tool | Plan SemVer releases, lint Conventional Commits and solve dependency version ranges |
 | [`bm_env_audit`](tools/bm_env_audit/) | Tool | Audit layered TOML and .env configs for schema errors, secret exposures and drift |
 | [`bm_wire_inspect`](tools/bm_wire_inspect/) | Tool | Dissect BMX1 binary wire frames, verify CRC32C and simulate priority-mux backpressure |
+| [`bm_hud_demo`](tools/bm_hud_demo/) | Tool | Render industrial terminal micro-graphics telemetry cockpits from metrics or profiles |
