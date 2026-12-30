@@ -1,6 +1,6 @@
 # Package catalog
 
-497 libraries and 47 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+498 libraries and 47 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -8,7 +8,7 @@
 
 ## Core logic
 
-213 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
+214 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
 
 ### App foundations
 
@@ -105,6 +105,7 @@
 | --- | --- | --- |
 | [`bm_wire_rpc`](libs/core/bm_wire_rpc/) | Experimental | Framed RPC with checksums and backpressure |
 | [`bm_http_codec`](libs/core/bm_http_codec/) | App | HTTP/1.1 and WebSocket framing |
+| [`bm_openapi_route`](libs/core/bm_openapi_route/) | Core | Pure typed HTTP param router, route-collision auditor & OpenAPI 3.1 spec generator |
 | [`bm_dns_wire`](libs/core/bm_dns_wire/) | Experimental | DNS and mDNS messages |
 | [`bm_quic_frame`](libs/core/bm_quic_frame/) | Experimental | QUIC packet headers and frames |
 | [`bm_tls_record`](libs/core/bm_tls_record/) | Experimental | TLS 1.3 record framing and inspection, without cryptography |
