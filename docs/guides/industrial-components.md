@@ -34,7 +34,7 @@ pub fn make_graph() -> bm_nodegraph.NodeGraphRenderer
 }
 ```
 
-Keep the renderer across frames and call `close()` when done. The Metal compiler specializes the panel helpers at creation. Recreate the renderer when changing the compiled finish or geometry. To use the classic treatment, pass `bm_theme.theme_obsidian_dark()`. For portable shaders, the `pack_*_styled` helpers in `bm_wgsl` and `bm_wgsl_suite` accept tokens before the output buffer.
+Keep the renderer across frames and call `close()` when done. The Metal compiler specializes the panel helpers at creation. Recreate the renderer when changing the compiled finish or geometry. To use the classic treatment, pass `bm_theme.theme_obsidian_dark()`. For portable shaders, the `pack_*_styled` helpers in `bm_wgsl` accept tokens before the output buffer.
 
 ## Keep motion local
 

@@ -26,7 +26,7 @@ const FONT_COND = '"IBM Plex Sans Condensed", "Inter", sans-serif';
 const FONT_SANS = '"Inter", "IBM Plex Sans Condensed", sans-serif';
 const FONT_MONO = '"JetBrains Mono", monospace';
 
-// Exact WASM linear memory offsets for web_algebra_compute.wasm
+// Memory offsets of the algebra module
 const OFF = {
   NT_FACT: 1024, NT_MR: 1152, NT_CRT: 1280, NT_RHO: 1344,
   NTT_A: 4096, NTT_B: 4224, NTT_FA: 4352, NTT_FB: 4480, NTT_CONV: 4608, NTT_NAIVE: 4736,
