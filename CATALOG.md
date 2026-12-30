@@ -1,6 +1,6 @@
 # Package catalog
 
-490 libraries and 27 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+495 libraries and 39 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -8,7 +8,7 @@
 
 ## Core logic
 
-205 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
+209 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
 
 ### App foundations
 
@@ -46,6 +46,7 @@
 | [`bm_wasm_fuel`](libs/core/bm_wasm_fuel/) | Experimental | WebAssembly interpreter with fuel limits |
 | [`bm_expr_vm`](libs/core/bm_expr_vm/) | Experimental | Fuel-limited expression compiler and virtual machine |
 | [`bm_oath_proofs`](libs/core/bm_oath_proofs/) | Experimental | Sorting and search routines that return checkable proofs |
+| [`bm_agent_workflow`](libs/core/bm_agent_workflow/) | Experimental | Deterministic agent DAG pipeline planner with retries, breakers and SHA-256 receipt ledgers |
 
 ### Data, documents and storage
 
@@ -112,6 +113,7 @@
 | [`bm_rate_governor`](libs/core/bm_rate_governor/) | Experimental | Token bucket, sliding window, GCRA and adaptive limits |
 | [`bm_circuit_mesh`](libs/core/bm_circuit_mesh/) | Experimental | Circuit breakers and bulkheads |
 | [`bm_syslog_cef`](libs/core/bm_syslog_cef/) | Experimental | Syslog, CEF and trace context with redaction |
+| [`bm_otel_metrics`](libs/core/bm_otel_metrics/) | Core | Pure Prometheus/OpenMetrics codec, W3C traceparent & multi-window SLO burn-rate engine |
 | [`bm_media_ingest`](libs/core/bm_media_ingest/) | Experimental | Video ingest contracts for NDI, SRT, HLS, RTSP and WebRTC |
 | [`bm_device_discovery`](libs/core/bm_device_discovery/) | Experimental | UPnP, SSDP, mDNS and database discovery |
 | [`bm_sensor_bus`](libs/core/bm_sensor_bus/) | Experimental | Sensor pub-sub with MQTT wildcards and alerts |
@@ -131,6 +133,7 @@
 | [`bm_asn1_x509`](libs/core/bm_asn1_x509/) | Experimental | ASN.1 DER and X.509 inspection |
 | [`bm_cbor_cose`](libs/core/bm_cbor_cose/) | Experimental | CBOR and COSE messages |
 | [`bm_policy_eval`](libs/core/bm_policy_eval/) | Experimental | Role and attribute access rules with explicit deny |
+| [`bm_sbom_license`](libs/core/bm_sbom_license/) | Core | Pure SPDX/CycloneDX SBOM, license-policy evaluator & supply-chain pin auditor |
 | [`bm_token_claims`](libs/core/bm_token_claims/) | Experimental | JWT and JWS parsing and claim checks |
 
 ### Media, vision and codecs
@@ -284,10 +287,11 @@
 | [`bm_build_dag`](libs/core/bm_build_dag/) | Experimental | Content-addressed build graph |
 | [`bm_workflow_fsm`](libs/core/bm_workflow_fsm/) | Experimental | Durable workflows with retries and compensation |
 | [`bm_cron_sched`](libs/core/bm_cron_sched/) | Experimental | Cron expressions, jitter and maintenance windows |
+| [`bm_semver_release`](libs/core/bm_semver_release/) | Experimental | SemVer 2.0 ranges, Conventional Commits parsing and release bump calculation |
 
 ## Interface
 
-104 packages in `libs/ui`: components, editors, charts and complete workspaces.
+106 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -364,6 +368,8 @@
 | [`bm_motion_choreo`](libs/ui/bm_motion_choreo/) | Experimental | Animate moving destinations, shared controls, waves and local clocks |
 | [`bm_surface_motion`](libs/ui/bm_surface_motion/) | Experimental | Draw and pick live controls on tilted layers and moving windows |
 | [`bm_path_dial`](libs/ui/bm_path_dial/) | Core | Drag a control around a closed path through crossings and full turns |
+| [`bm_scale_motion`](libs/ui/bm_scale_motion/) | App | Continuous navigation from terrain to individual objects |
+| [`bm_threshold`](libs/ui/bm_threshold/) | Experimental | Registered terrain, streets, architecture and door details |
 | [`bm_daybreak`](libs/ui/bm_daybreak/) | Experimental | Lift measured terrain contours into light and sound controls |
 | [`bm_surface_audio`](libs/ui/bm_surface_audio/) | Experimental | Play a surface's stereo output through a native audio device |
 | [`bm_motion_desk`](libs/ui/bm_motion_desk/) | Experimental | Edit paths and pass a live player between windows |
@@ -420,7 +426,7 @@
 
 ## Graphics
 
-85 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+84 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -445,7 +451,6 @@
 | [`bm_ferrofluid`](libs/gpu/bm_ferrofluid/) | Experimental | Magnetic liquid: a field of spikes that rise, bend and meet, for shaders |
 | [`bm_discharge`](libs/gpu/bm_discharge/) | Experimental | Branching discharge that grows from a field, in the air or over a surface: lightning, nerves, roots |
 | [`bm_rainfall`](libs/gpu/bm_rainfall/) | Experimental | Rain on a clock that can stop and run back, with drops as lenses and rings on water, for shaders |
-| [`bm_ripples`](libs/gpu/bm_ripples/) | Experimental | Standing rings in a shaken basin and single rings that cross it, for shaders |
 | [`bm_vessel`](libs/gpu/bm_vessel/) | Experimental | Liquid levels, slosh and drops in a turned glass, for shaders |
 | [`bm_ui_draw`](libs/gpu/bm_ui_draw/) | Core | The main UI renderer: panels, shadows, strokes and glyphs |
 | [`bm_panel_raster`](libs/gpu/bm_panel_raster/) | Experimental | Offscreen panel drawing with dirty-tile tracking |
@@ -663,7 +668,7 @@
 
 ## Integration and tools
 
-29 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+41 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -696,6 +701,7 @@
 | [`bm_planet_data`](tools/bm_planet_data/) | Tool | Verify and pack a NASA Exoplanet Archive snapshot |
 | [`bm_overview_data`](tools/bm_overview_data/) | Tool | Compute the overview that Audio Master shows before its piece is ready |
 | [`bm_coast_data`](tools/bm_coast_data/) | Tool | Verify and align NOAA elevation and Sentinel-2 data for Kauai |
+| [`bm_threshold_data`](tools/bm_threshold_data/) | Tool | Register USGS terrain and community street geometry at the Grand Canyon depot |
 | [`bm_history_data`](tools/bm_history_data/) | Tool | Rebuild and verify USGS elevation and Sentinel imagery from public archives |
 | [`bm_wasm_opt`](tools/bm_wasm_opt/) | Tool | Optimize and shrink freestanding WebAssembly modules in pure Blood |
 | [`bm_fallow`](tools/bm_fallow/) | Tool | Audit Blood packages for capability leaks, unused dependencies and 0.0.26 hazards |
@@ -703,3 +709,14 @@
 | [`bm_bench_gate`](tools/bm_bench_gate/) | Tool | Run statistical microbenchmarks with regression budget gates |
 | [`bm_repo_pulse`](tools/bm_repo_pulse/) | Tool | Compute workspace dependency graphs, blast radii and minimal test commands |
 | [`bm_agent_doctor`](tools/bm_agent_doctor/) | Tool | Diagnose Blood toolchains, cache floors, starter packs and workspace health |
+| [`bm_session_replay`](tools/bm_session_replay/) | Tool | Replay agent and build TSV session logs as ASCII and SVG flamegraphs with regression-budget diff gating |
+| [`bm_patch_cli`](tools/bm_patch_cli/) | Tool | Diff files with Myers or Patience, apply unified patches and sync binary rsync deltas |
+| [`bm_route_check`](tools/bm_route_check/) | Tool | Audit .gitignore files and monorepo path-route manifests for unrouted or shadowed rules |
+| [`bm_cron_sim`](tools/bm_cron_sim/) | Tool | Simulate cron and systemd schedules, quiet windows, jitter and fleet collisions |
+| [`bm_asset_tag_cli`](tools/bm_asset_tag_cli/) | Tool | Generate industrial QR v1-v6, Code128-B and hardware asset-tag plates in ASCII, SVG and PPM |
+| [`bm_release_plan`](tools/bm_release_plan/) | Tool | Plan SemVer releases, lint Conventional Commits and solve dependency version ranges |
+| [`bm_env_audit`](tools/bm_env_audit/) | Tool | Audit layered TOML and .env configs for schema errors, secret exposures and drift |
+| [`bm_wire_inspect`](tools/bm_wire_inspect/) | Tool | Dissect BMX1 binary wire frames, verify CRC32C and simulate priority-mux backpressure |
+| [`bm_hud_demo`](tools/bm_hud_demo/) | Tool | Render industrial terminal micro-graphics telemetry cockpits from metrics or profiles |
+| [`bm_log_sieve`](tools/bm_log_sieve/) | Tool | Industrial log-sieve CLI for clustering errors, Z-score burst detection & SHA-256 secret redaction |
+| [`bm_workflow_run`](tools/bm_workflow_run/) | Tool | Validate, plan and simulate declarative agent DAG workflows with SHA-256 receipt ledgers |
