@@ -67,6 +67,47 @@ The **id** belongs to the content. Its **route** identifies the current destinat
 
 For a single moving element use `Track.follow`. For a seekable render use `Flight.at` with the live destination and the elapsed time since departure. Pass a consistent curve throughout the flight. A new `Flight` from the returned pose preserves the direction and speed at interruption.
 
+## Move between views without losing the controls
+
+Open [a camera in Cascade 17](../web_layer_inspector/?tag=CAM-201&detail=1). Drag the camera in the close-up, press **P** to switch between plan and orbit, and press **P** again before it settles. The line follows the real mount. Press **D** to fold the inspection panel into its tag. With a narrow window, press **L** to switch between the drawing and Layers.
+
+Layer Inspector keeps the requested camera in the document. `ValueTrack` animates the displayed angle, zoom and separation. During a turn it also interpolates the selected mount's screen position, then solves for the pan that keeps the mount there. Painting, picking and the label all use the same projection. Catching the camera starts a drag from this pose. Undo only sees document edits.
+
+Store each track across frames. A changed target starts from the last displayed value and speed. The delay applies once, even when a call interrupts an earlier delay. Use a separate track for each stable floor id so reordering the tree cannot swap two fades.
+
+```blood
+fn opacity(mut track:bm_motion_choreo.ValueTrack,visible:bool,
+           now:f64,reduced:bool) -> Result<f64,bm_motion_choreo.ChoreoError> {
+    let target=if visible {1.0} else {0.0}
+    let point=track.follow(target,now,0.36,reduced,0.04)?
+    .Ok(bm_folio.clamp(point.value))
+}
+```
+
+Initialize the track with `ValueTrack.new(1.0)` for a layer that starts visible. Use `active()` to request another frame. For a window changing pages, keep one `PageSwitch.new()` per viewport. Here is a two-page board with independent buttons.
+
+```blood
+fn pages(mut d:bm_surface.Board,mut switcher:bm_surface_motion.PageSwitch,
+         area:bm_folio.Panel,layers:bool,seconds:f64,reduced:bool) -> bool {
+    let view=switcher.sample(area,layers,seconds,reduced,.Left,8.0)
+    let clip=d.c.clip(area.bounds())
+    if view.first is .Some(p) {
+        let keep=d.targets().len
+        d.button(p,8.0,8.0,108.0,36.0,"Drawing",41)
+        if layers {d.keep_targets(keep)}
+    }
+    if view.second is .Some(p) {
+        let keep=d.targets().len
+        d.button(p,8.0,8.0,108.0,36.0,"Layers",42)
+        if !layers {d.keep_targets(keep)}
+    }
+    let _=d.c.clip(clip)
+    switcher.active()
+}
+```
+
+Each page keeps its own layout. Only the requested one accepts input during the transition. Supply the current panel every frame. Use `clear()` on a switch to a side-by-side layout.
+
 ## Choose the smallest piece you need
 
 | Task | Entry point |
@@ -75,7 +116,7 @@ For a single moving element use `Track.follow`. For a seekable render use `Fligh
 | Open, close or reverse a sheet | Sample `Reveal` against the current panel, draw in the returned bounds and gate input on `interactive`. See [Sacred Geometry](./sacred-geometry.md). |
 | Change a split or float a pane | Recompute [`DockWorkspace.motion_targets`](../api/bm_dock_windows.html) on layout edits. Place each `PaneTarget` using the same revision during continuous resize. |
 | Tear off or re-dock a tab | Ask [`WindowGraph.tab_target`](../api/bm_multiwindow.html) for its current owner and leaf after layout. `TabTarget.place` keeps the tab id and handles the route change. |
-| Move between native windows | Keep the shared track in desktop points. Convert local pixels with [`WindowSpace.desktop`](../api/bm_motion_choreo.html), then use `local` to paint each client's portion. Supply top-left, Y-down origins and each window's pixels per point. |
+| Move between native windows | Keep the shared track in desktop points. Convert local pixels with [`WindowSpace.desktop`](../api/bm_motion_choreo.html), then use `local` to paint each client's portion. Supply top-left, Y-down origins and each window's pixels per point. Use `WindowSpace.observed` for a host that reports position alone. |
 | Animate the Nexus desktop | Keep a [`bm_wm.Arrangement`](../api/bm_wm.html) and call `workspace.step_motion` with elapsed **delta** seconds. This updates the coordinates used by rendering and picking. |
 
 ## Run and measure
@@ -91,7 +132,7 @@ blood build motion_workshop.main --release --opt 3 -o /tmp/motion-workshop
 /tmp/motion-workshop --profile > /tmp/motion-desk.csv
 ```
 
-In the two-window desktop example, press **X** in either window to send the player across. You can also use the monitor's button or drag the player across the boundary. The windows paint only inside their own client areas. On hosts without window positions the example assumes adjacent views. Closing the monitor returns playback to the desk. The browser uses the four windows inside one canvas.
+In the two-window desktop example, press **X** in either window to send the player across. You can also use the monitor's button or drag the player across the boundary. The windows paint only inside their own client areas. `Monitor.observe` takes the same timestamp as `Desk.paint` to carry motion from a moving window. If you already have velocities, use `Monitor.connect`. On hosts without window positions the example assumes adjacent views. Closing the monitor returns playback to the desk. The browser uses the four windows inside one canvas.
 
 The profile runs 361 deterministic ticks at 12 samples per second. Each row reports paint time in nanoseconds, heap bytes allocated that frame, buffer copies, process peak resident bytes and the pixel checksum. A skipped paint has a zero checksum. Timing excludes hashing, display presentation and file I/O. Use `--smoke --pair` to exercise actual offscreen window input and readback.
 
