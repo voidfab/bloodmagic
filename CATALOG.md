@@ -1,6 +1,6 @@
 # Package catalog
 
-490 libraries and 35 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+491 libraries and 35 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -8,7 +8,7 @@
 
 ## Core logic
 
-206 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
+207 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
 
 ### App foundations
 
@@ -46,6 +46,7 @@
 | [`bm_wasm_fuel`](libs/core/bm_wasm_fuel/) | Experimental | WebAssembly interpreter with fuel limits |
 | [`bm_expr_vm`](libs/core/bm_expr_vm/) | Experimental | Fuel-limited expression compiler and virtual machine |
 | [`bm_oath_proofs`](libs/core/bm_oath_proofs/) | Experimental | Sorting and search routines that return checkable proofs |
+| [`bm_agent_workflow`](libs/core/bm_agent_workflow/) | Experimental | Deterministic agent DAG pipeline planner with retries, breakers and SHA-256 receipt ledgers |
 
 ### Data, documents and storage
 
