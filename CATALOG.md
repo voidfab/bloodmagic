@@ -1,6 +1,6 @@
 # Package catalog
 
-504 libraries and 53 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+505 libraries and 54 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -548,7 +548,7 @@
 
 ## Audio
 
-28 packages in `libs/audio`: capture, processing, metering and synthesis.
+29 packages in `libs/audio`: capture, processing, metering and synthesis.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -573,6 +573,7 @@
 | [`bm_sound_target`](libs/audio/bm_sound_target/) | Experimental | What a sound should be, written before it is made, and where a sound misses it |
 | [`bm_place`](libs/audio/bm_place/) | Experimental | One description of a room for every sound: size, materials, where players and listener are; echoes, tail and what comes through a wall |
 | [`bm_players`](libs/audio/bm_players/) | Experimental | Plays a written tune as one person would: linked timing, scoops, late vibrato and breath, with a whistle to play it on |
+| [`bm_spiral_music`](libs/audio/bm_spiral_music/) | Experimental | Two endless pieces for a turning steel spiral: one always falls, one always climbs |
 | [`bm_sound_maker`](libs/audio/bm_sound_maker/) | Experimental | Makes a sound from a short text of layers: voices, tones, noise, struck and bowed metal, drums and grains |
 | [`bm_sound_blind`](libs/audio/bm_sound_blind/) | Experimental | Pictures, numbers and questions for a reader who must not know what a sound is |
 | [`bm_sound_recipe`](libs/audio/bm_sound_recipe/) | Experimental | Short text recipes of edits to a sound: EQ, dynamics, repair, fades, layers and reverb |
@@ -677,7 +678,7 @@
 
 ## Integration and tools
 
-55 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+56 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -695,6 +696,7 @@
 | [`bm_starter_pack`](tools/bm_starter_pack/) | Tool | Build the downloadable starter archives |
 | [`bm_browser_check`](tools/bm_browser_check/) | Tool | Check shared browser views before shipping |
 | [`bm_sound_cli`](tools/bm_sound_cli/) | Tool | Make a sound from text, hold it against a target, and see what an ear would notice |
+| [`bm_spiral_music_cli`](tools/bm_spiral_music_cli/) | Tool | Write one round of the spiral's music as a WAV file |
 | [`bm_visual_craft_cli`](tools/bm_visual_craft_cli/) | Tool | Check shader names and art-study scores from the command line |
 | [`bm_task`](tools/bm_task/) | Tool | Runs our saved commands, so people, agents and GitHub all run the same ones |
 | [`bm_capture`](tools/bm_capture/) | Tool | Film a Visual Craft study from its page, with every frame checked and counted |

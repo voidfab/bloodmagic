@@ -739,7 +739,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var col = bg;
 
-    // 2. Massive Matte-Black Steel Solari Split-Flap Board Housing & 144 Drums
+    // 2. Massive Matte-Black Steel Split-Flap Board Housing & 144 Drums
     let b_center = vec2<f32>(u.board_x + u.board_w * 0.5, u.board_y + u.board_h * 0.5);
     let b_outer_half = vec2<f32>(u.board_w * 0.5 + 36.0, u.board_h * 0.5 + 16.0);
     let d_board_frame = sf_sd_round_box(p - b_center, b_outer_half, 10.0);
