@@ -31,6 +31,7 @@ The reusable optical stage splits responsibility cleanly between deterministic B
 | `01` Thermal Topographic Bezel | Anodized titanium chamfer bezel, Fresnel glass sheen, HUD reticles, and 46-level `fwidth`-AA contours (`3.5 ms` @ `756×1344`) | **Shipped** (`study_01_thermal_bezel.wgsl`) |
 | `07` Armillary | Marched brass instrument with four sampled edges, analytic ring shadows, a star chart projected on a dome, and a lit shaft with dust (about `8 ms` @ `1024×768`) | **Shipped** (`orrery_paint.blood`) |
 | `03` Gravity Dot Field | 28,224 instanced perspective HDR glowing spheres with normal-slope caustic rim (`2.9 ms` @ `1080×1080`) | **Shipped** (`study_03_gravity_dot_field.wgsl`) |
+| `44` Frosted Door | A figure and a hand as soft shapes, blurred by how far they are from a dimpled pane, in a hall lit by the pane itself (about `5 ms` @ `720×1280`) | **Shipped** (`door_paint.blood`) |
 | `05` Op-Art Perspective Corridor | `4× RGSS` supersampled box-filtered perspective corridor with corner AO creases (`2.3 ms` @ `720×1280`) | **Shipped** (`study_05_op_art_corridor.wgsl`) |
 | `09` Radial Check Vortex | `4× RGSS` dual-torsion scalloped optical funnel with sculpted porcelain/obsidian micro-bevels & core convergence (`9.5 ms` @ `720×1280`) | **Shipped** (`study_09_radial_check_vortex.wgsl`) |
 | `10` Mycelial Dial | 3-stratum parallax bio-reef, neural pulse trunks, crisp obsidian aperture, ticking chronometer & spirograph sub-dial (`15.5 ms` @ `1024×1024`) | **Shipped** (`study_10_mycelial_dial.wgsl`) |
@@ -51,6 +52,13 @@ The reusable optical stage splits responsibility cleanly between deterministic B
 6. **Parallel-Transport 3D Curve Mesh Baker & Auto-Uploaded Optical Tables:** **Shipped** (`libs/gpu/bm_spline_mesh`, `caps: []`): twist-free `frames_through_points`, `extrude_ribbon_varying`, `extrude_tube_varying`, `torus_knot_points`, and `wire_sphere`, with `SplineMesh.interleaved` for GPU buffers (`pos.xyz, normal.xyz, uv.xy` + `u32` indices); `docs/web_visual_craft/index.html` now forwards optional `study.postOverride` and attaches `hdrStage.opticalTables` directly from `visual_craft.wasm`.
 7. **Typed Blood-to-WGSL/Metal Shader Pipeline:** lower pure-Blood GPU kernels directly through `bnaga` (`libs/gpu/bm_platform_gpu`).
 8. **WASM SIMD (`v128` / `f32x4`) & Native SIMD Intrinsics:** accelerate pure-CPU fallback and offline rendering by `4×–8×`.
+
+## Rule for every study: nothing large flashes
+
+- No large area of the picture may flash more than three times in a second. A flash is a rise and a fall in light, or the other way round.
+- Parts that change one after another count together. If rooms, screens or lamps change close in time, look at all of them as one area.
+- Ease each jump in light over a few frames.
+- Check the finished film as well as the code. `everybody_tests.blood` shows how a study can test its own lights.
 
 ## Further Reading
 

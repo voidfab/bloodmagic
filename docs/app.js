@@ -986,6 +986,28 @@ let bins: [u32; 10] = [0u32; 10]
 let stats = window.envelope(t, v, mut bins)`
   },
   {
+    id: "sacred_geometry",
+    cmdId: 96,
+    name: "Sacred Geometry",
+    primitive: "bm_sacred + bm_motion_choreo",
+    wasmSize: "965 KB",
+    wasmBytes: "987,991 B",
+    summary: "Geometry · Gesture recording",
+    metrics: [["Figures", "06"], ["Tour", "60 s"]],
+    wgslLines: "Motion · Stereo score",
+    href: "./web_sacred_geometry/",
+    tagline: "Touch a strand to bend time, record a phrase or pin the play button to a path through six geometric figures.",
+    guarantees: "Runs locally · Save a Blood sketch · Share a performance",
+    code: `fn frame(mut c:bm_folio.Canvas,t:f64) {
+    let taps = [bm_sacred.Tap {at:2.5,x:0.34,y:-0.25}]
+    let p = bm_sacred.Settings {figure:.Hopf}.pose(t)
+    let x = c.width.to_f64()*0.5
+    let y = c.height.to_f64()*0.5
+    c.clear(0x05070a)
+    bm_sacred.perform(mut c,p,taps,x,y,0.86*std.f64.min(x,y))
+}`
+  },
+  {
     id: "sparse_pde",
     cmdId: 80,
     name: "Still Lines",
