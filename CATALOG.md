@@ -1,6 +1,6 @@
 # Package catalog
 
-492 libraries and 35 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+495 libraries and 39 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -8,7 +8,7 @@
 
 ## Core logic
 
-206 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
+209 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
 
 ### App foundations
 
@@ -46,6 +46,7 @@
 | [`bm_wasm_fuel`](libs/core/bm_wasm_fuel/) | Experimental | WebAssembly interpreter with fuel limits |
 | [`bm_expr_vm`](libs/core/bm_expr_vm/) | Experimental | Fuel-limited expression compiler and virtual machine |
 | [`bm_oath_proofs`](libs/core/bm_oath_proofs/) | Experimental | Sorting and search routines that return checkable proofs |
+| [`bm_agent_workflow`](libs/core/bm_agent_workflow/) | Experimental | Deterministic agent DAG pipeline planner with retries, breakers and SHA-256 receipt ledgers |
 
 ### Data, documents and storage
 
@@ -112,6 +113,7 @@
 | [`bm_rate_governor`](libs/core/bm_rate_governor/) | Experimental | Token bucket, sliding window, GCRA and adaptive limits |
 | [`bm_circuit_mesh`](libs/core/bm_circuit_mesh/) | Experimental | Circuit breakers and bulkheads |
 | [`bm_syslog_cef`](libs/core/bm_syslog_cef/) | Experimental | Syslog, CEF and trace context with redaction |
+| [`bm_otel_metrics`](libs/core/bm_otel_metrics/) | Core | Pure Prometheus/OpenMetrics codec, W3C traceparent & multi-window SLO burn-rate engine |
 | [`bm_media_ingest`](libs/core/bm_media_ingest/) | Experimental | Video ingest contracts for NDI, SRT, HLS, RTSP and WebRTC |
 | [`bm_device_discovery`](libs/core/bm_device_discovery/) | Experimental | UPnP, SSDP, mDNS and database discovery |
 | [`bm_sensor_bus`](libs/core/bm_sensor_bus/) | Experimental | Sensor pub-sub with MQTT wildcards and alerts |
@@ -131,6 +133,7 @@
 | [`bm_asn1_x509`](libs/core/bm_asn1_x509/) | Experimental | ASN.1 DER and X.509 inspection |
 | [`bm_cbor_cose`](libs/core/bm_cbor_cose/) | Experimental | CBOR and COSE messages |
 | [`bm_policy_eval`](libs/core/bm_policy_eval/) | Experimental | Role and attribute access rules with explicit deny |
+| [`bm_sbom_license`](libs/core/bm_sbom_license/) | Core | Pure SPDX/CycloneDX SBOM, license-policy evaluator & supply-chain pin auditor |
 | [`bm_token_claims`](libs/core/bm_token_claims/) | Experimental | JWT and JWS parsing and claim checks |
 
 ### Media, vision and codecs
@@ -665,7 +668,7 @@
 
 ## Integration and tools
 
-37 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+41 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -713,3 +716,7 @@
 | [`bm_asset_tag_cli`](tools/bm_asset_tag_cli/) | Tool | Generate industrial QR v1-v6, Code128-B and hardware asset-tag plates in ASCII, SVG and PPM |
 | [`bm_release_plan`](tools/bm_release_plan/) | Tool | Plan SemVer releases, lint Conventional Commits and solve dependency version ranges |
 | [`bm_env_audit`](tools/bm_env_audit/) | Tool | Audit layered TOML and .env configs for schema errors, secret exposures and drift |
+| [`bm_wire_inspect`](tools/bm_wire_inspect/) | Tool | Dissect BMX1 binary wire frames, verify CRC32C and simulate priority-mux backpressure |
+| [`bm_hud_demo`](tools/bm_hud_demo/) | Tool | Render industrial terminal micro-graphics telemetry cockpits from metrics or profiles |
+| [`bm_log_sieve`](tools/bm_log_sieve/) | Tool | Industrial log-sieve CLI for clustering errors, Z-score burst detection & SHA-256 secret redaction |
+| [`bm_workflow_run`](tools/bm_workflow_run/) | Tool | Validate, plan and simulate declarative agent DAG workflows with SHA-256 receipt ledgers |
