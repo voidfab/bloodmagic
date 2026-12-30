@@ -1,6 +1,6 @@
 # Package catalog
 
-500 libraries and 50 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+500 libraries and 51 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -673,7 +673,7 @@
 
 ## Integration and tools
 
-52 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+53 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -736,3 +736,4 @@
 | [`bm_openapi_cli`](tools/bm_openapi_cli/) | Tool | Industrial HTTP route-collision auditor, param matcher & OpenAPI 3.1 spec CLI |
 | [`bm_petri_check`](tools/bm_petri_check/) | Tool | Industrial Petri-net deadlock, safety-invariant & reachability model-checker CLI |
 | [`bm_sec_scan_cli`](tools/bm_sec_scan_cli/) | Tool | Industrial CWE static security scanner & OASIS SARIF 2.1.0 exporter CLI |
+| [`bm_bin_cli`](tools/bm_bin_cli/) | Tool | Industrial binary forensics, magic sniffer, Shannon entropy & 80-col hexdump CLI |
