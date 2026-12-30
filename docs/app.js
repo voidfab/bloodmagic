@@ -337,7 +337,7 @@ pub fn dock_drop_tab(tab_id: u32, target_leaf: u32, zone: u32) -> u32 {
     gpuMs: "0.29 ms",
     wgslLines: "OKLCH/HSV + Scrubbers + Combobox",
     href: "./web_form_studio/",
-    tagline: "Validated inputs, Blender/Figma numeric scrubbers, multi-tag searchable combobox, OKLCH/HSV color picker with WCAG AAA & spring toggles.",
+    tagline: "Validated inputs, drag-to-scrub number fields, multi-tag searchable combobox, OKLCH/HSV color picker with WCAG AAA & spring toggles.",
     guarantees: "caps: [] · 0 WASM imports · Pure Blood WASM",
     code: `// bm_forms — accessible form controls & OKLCH color picker (0 imports)
 @export("forms_scrub")
