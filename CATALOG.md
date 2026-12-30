@@ -1,6 +1,6 @@
 # Package catalog
 
-492 libraries and 38 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+493 libraries and 38 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -8,7 +8,7 @@
 
 ## Core logic
 
-208 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
+209 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
 
 ### App foundations
 
@@ -113,6 +113,7 @@
 | [`bm_rate_governor`](libs/core/bm_rate_governor/) | Experimental | Token bucket, sliding window, GCRA and adaptive limits |
 | [`bm_circuit_mesh`](libs/core/bm_circuit_mesh/) | Experimental | Circuit breakers and bulkheads |
 | [`bm_syslog_cef`](libs/core/bm_syslog_cef/) | Experimental | Syslog, CEF and trace context with redaction |
+| [`bm_otel_metrics`](libs/core/bm_otel_metrics/) | Core | Pure Prometheus/OpenMetrics codec, W3C traceparent & multi-window SLO burn-rate engine |
 | [`bm_media_ingest`](libs/core/bm_media_ingest/) | Experimental | Video ingest contracts for NDI, SRT, HLS, RTSP and WebRTC |
 | [`bm_device_discovery`](libs/core/bm_device_discovery/) | Experimental | UPnP, SSDP, mDNS and database discovery |
 | [`bm_sensor_bus`](libs/core/bm_sensor_bus/) | Experimental | Sensor pub-sub with MQTT wildcards and alerts |
