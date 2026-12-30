@@ -1,6 +1,6 @@
 # Package catalog
 
-488 libraries and 21 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+489 libraries and 27 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -8,7 +8,7 @@
 
 ## Core logic
 
-204 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
+205 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
 
 ### App foundations
 
@@ -57,6 +57,7 @@
 | [`bm_template_ast`](libs/core/bm_template_ast/) | Experimental | Sandboxed templates with safe escaping |
 | [`bm_stream_md`](libs/core/bm_stream_md/) | Experimental | Incremental Markdown parser that emits block patches |
 | [`bm_regex_lite`](libs/core/bm_regex_lite/) | Experimental | Linear-time regular expressions |
+| [`bm_glob_match`](libs/core/bm_glob_match/) | Experimental | Linear-time globs, .gitignore rules and path-route shadow audits |
 | [`bm_peg_parser`](libs/core/bm_peg_parser/) | Experimental | Packrat PEG parser with bounded memory |
 | [`bm_pdf_mini`](libs/core/bm_pdf_mini/) | Experimental | Small PDF writer and verifier |
 | [`bm_qr_barcode`](libs/core/bm_qr_barcode/) | Experimental | QR codes and 1D barcodes |
@@ -661,7 +662,7 @@
 
 ## Integration and tools
 
-23 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+29 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -695,3 +696,9 @@
 | [`bm_overview_data`](tools/bm_overview_data/) | Tool | Compute the overview that Audio Master shows before its piece is ready |
 | [`bm_coast_data`](tools/bm_coast_data/) | Tool | Verify and align NOAA elevation and Sentinel-2 data for Kauai |
 | [`bm_history_data`](tools/bm_history_data/) | Tool | Rebuild and verify USGS elevation and Sentinel imagery from public archives |
+| [`bm_wasm_opt`](tools/bm_wasm_opt/) | Tool | Optimize and shrink freestanding WebAssembly modules in pure Blood |
+| [`bm_fallow`](tools/bm_fallow/) | Tool | Audit Blood packages for capability leaks, unused dependencies and 0.0.26 hazards |
+| [`bm_agent_preflight`](tools/bm_agent_preflight/) | Tool | Run cross-repo Blood guardrail, WASM zero-import and perf-budget preflights |
+| [`bm_bench_gate`](tools/bm_bench_gate/) | Tool | Run statistical microbenchmarks with regression budget gates |
+| [`bm_repo_pulse`](tools/bm_repo_pulse/) | Tool | Compute workspace dependency graphs, blast radii and minimal test commands |
+| [`bm_agent_doctor`](tools/bm_agent_doctor/) | Tool | Diagnose Blood toolchains, cache floors, starter packs and workspace health |
