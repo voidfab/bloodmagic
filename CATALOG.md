@@ -1,6 +1,6 @@
 # Package catalog
 
-494 libraries and 40 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+495 libraries and 40 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -8,7 +8,7 @@
 
 ## Core logic
 
-210 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
+211 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
 
 ### App foundations
 
@@ -64,6 +64,7 @@
 | [`bm_qr_barcode`](libs/core/bm_qr_barcode/) | Experimental | QR codes and 1D barcodes |
 | [`bm_stored_zip`](libs/core/bm_stored_zip/) | App | Reader and deterministic writer for stored ZIP files |
 | [`bm_binary_pack`](libs/core/bm_binary_pack/) | Experimental | Varints, checksums and tagged binary frames |
+| [`bm_proto_codec`](libs/core/bm_proto_codec/) | Core | Pure Protobuf v3 wire codec, .proto schema validator & industrial wire dissector |
 | [`bm_sql_parse`](libs/core/bm_sql_parse/) | Experimental | SQL parser and type checker |
 | [`bm_sql_lite`](libs/core/bm_sql_lite/) | Experimental | Small embedded SQL engine |
 | [`bm_rel_plan`](libs/core/bm_rel_plan/) | Experimental | Join optimizer with histograms |
