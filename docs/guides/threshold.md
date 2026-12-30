@@ -122,6 +122,7 @@ The image is a simulation. The drawing supplies the mount position and direction
 | 1, 2, 3 | Compare relief, registered imagery and LiDAR where available. |
 | S | Show the axial terrain section. |
 | G | Save the lifted sightline as GeoJSON. |
+| O | Open a saved sightline or aim at one GeoJSON point. |
 | P | Project or retract sampled image rays in the lifted view. |
 | T | Save the sampled range GeoTIFF after projection on a registered grid. |
 | A | Open the crater example’s sightline in Map Atlas on the hosted site. |
@@ -162,7 +163,15 @@ At the [crater sightline](../web_threshold/?site=crater&view=sightline), choose 
 
 Open **Field points** to see the saved observations. This handoff works on the hosted crater example. Coordinates travel over a single-use same-origin file channel. The address contains the site and layer. Your local files stay in the originating tab.
 
-For an offline copy or your own project, choose **Save GeoJSON**. The file holds the two WGS 84 point features and a line with the bearing, pitch, horizontal distance and slant range. Heights and their reference are properties on the points. To inspect the crater file manually, open [Atlas imagery](../web_map_studio/?mode=2&scene=rim), press **P** and choose **Import GeoJSON**. Select **A** next to CAM-01, press **P** again and select **B** next to CAM-01 ground. The notebook keeps the two observations. A separate copy of the original file preserves the line properties.
+For an offline copy or your own project, choose **Save GeoJSON**. The file holds the two WGS 84 point features and a line with the bearing, pitch, horizontal field of view, horizontal distance and slant range. Heights and their reference are properties on the points. To inspect the crater file manually, open [Atlas imagery](../web_map_studio/?mode=2&scene=rim), press **P** and choose **Import GeoJSON**. Select **A** next to CAM-01, press **P** again and select **B** next to CAM-01 ground. The notebook keeps the two observations. A separate copy of the original file preserves the line properties.
+
+### Reopen a saved sightline
+
+1. At [the crater](../web_threshold/?site=crater&view=sightline&profile=1), choose **Save GeoJSON**. Use **R** to return to the whole mountain.
+2. Press **O** and reopen the file. Threshold finds the camera by its tag, flies through the lens and lifts above the original point of contact. With reduced motion it goes straight to the measured line. **M** takes you back to eye level.
+3. In the viewfinder, drag to aim or use the arrow keys. Zoom with **+** or **−**. Use **M** again to lift and **G** to save another observation. Switch between the two files with **Open GeoJSON** or **O**.
+
+Reopen the original plan and grid first for a local project. The file contains a measurement, without the survey pixels. Threshold verifies the camera position and height, the vertical reference and the first terrain crossing before moving. If a ridge or camera moved, the previous view stays in place. Older files use the lens's default field of view. A narrow display may crop the view. The selected relief, imagery or laser layer stays available when comparing lines in the viewfinder.
 
 ### Aim at a map point
 
@@ -170,7 +179,7 @@ After opening Atlas from the camera, keep point B selected. On the [crater grid]
 
 Only longitude and latitude travel to the camera. Threshold samples the elevation grid again. The point name, notes and any recorded height stay in Atlas. A nearer ridge can hide a mark. In that case the solid line ends where it meets terrain. A dashed line continues to the diamond at the requested point. The saved sightline always ends at the first crossing. Missing terrain breaks the profile.
 
-For a file-based handoff, choose a camera in Threshold on a plan with an elevation survey. Press **O** to open a WGS 84 GeoJSON file containing a single Point, up to 16 KiB. The same workflow works at the depot with SIM-01 and the local elevation grid. Angles beyond the supported tilt range and positions outside the grid leave the current view in place.
+For a file-based handoff, choose a camera in Threshold on a plan with an elevation survey. Press **O** to open a WGS 84 GeoJSON Point, a Point feature or a collection with exactly one Point feature. Both points and saved sightlines have a 16 KiB file limit. The same workflow works at the depot with SIM-01 and the local elevation grid. Angles beyond the supported tilt range and positions outside the grid leave the current view in place.
 
 ## Bring a survey
 
@@ -185,7 +194,19 @@ Add files one at a time with **O**. Each file stays local and can be at most 16 
 
 The elevation reader accepts geographic WGS 84, Web Mercator and supported UTM grids. NAD83 without an explicit realization and epoch uses an approximate horizontal tie. The survey keeps its own vertical reference. The site control establishes the local ground zero. Replacing the terrain also clears the previous image and returns. If you add a city archive to the same plan, the route passes from relief to the neighbourhood at the third stop.
 
-A [training drawing](../web_threshold/data/rim.blueprint.json) and the [sample layers](./field-survey.md#mount-st-helens-data) make a useful first test. To repeat the complete registration including the project-specific datum declaration, choose the built-in Mount St. Helens site.
+A [training drawing](../web_threshold/data/rim.blueprint.json) and the [sample layers](./field-survey.md#mount-st-helens-data) make a useful first test. The original [crater DEM](../web_map_studio/data/rim-elevation.tif) carries a generic EPSG 26910 tag. Threshold recognizes a byte-identical copy by its SHA-256 digest and applies the project declaration of NAD83(2011) / UTM 10N at epoch 2010.00, even after a rename. The stored raster tag stays intact. A different file in the same area does not inherit this declaration.
+
+For a different survey with a documented NAD83(2011) UTM frame, pass the coordinate epoch in decimal years to `Studio.add_terrain` or use the native `--nad83-2011-epoch` option. Use the survey's coordinate epoch, which can differ from the acquisition year. This option applies to the terrain grid only and requires a compatible UTM code. Other NAD83 uploads retain an approximate tie in the browser.
+
+To compare a saved observation with the original survey, save a line at the crater and run the following from the project root. The two station files should agree.
+
+```sh
+blood run threshold.main -- --query '?site=crater' --point sightline.geojson --sightline-csv > example.csv
+blood run threshold.main -- --open docs/web_threshold/data/rim.blueprint.json \
+  --terrain docs/web_map_studio/data/rim-elevation.tif --nad83-2011-epoch 2010.00 \
+  --laser docs/web_map_studio/data/rim.las.gz --point sightline.geojson --sightline-csv > local.csv
+cmp example.csv local.csv
+```
 
 ## Use the same motion in other studios
 
@@ -212,6 +233,7 @@ blood run threshold.main -- --query '?focus=detail&target=A-01'
 blood run threshold.main -- --open docs/web_threshold/data/pier.blueprint.json --tiles docs/web_map_studio/data/streets/seattle.pmtiles
 blood run threshold.main -- --query '?site=crater&focus=lidar'
 blood run threshold.main -- --query '?site=crater&focus=lens' --point target.geojson
+blood run threshold.main -- --query '?site=crater' --point sightline.geojson --sightline-csv > reopened.csv
 blood run threshold.main -- --open plan.blueprint.json --terrain surface.tif --image ortho.tif --laser points.las
 blood run bm_wasm_build.main -- threshold_surface atlas_entry
 blood run bm_threshold_data.main -- --portable crater > threshold.html
