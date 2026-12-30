@@ -986,12 +986,34 @@ let bins: [u32; 10] = [0u32; 10]
 let stats = window.envelope(t, v, mut bins)`
   },
   {
+    id: "motion_workshop",
+    cmdId: 97,
+    name: "Motion Desk",
+    primitive: "bm_motion_desk + bm_surface_motion",
+    wasmSize: "857 KB",
+    wasmBytes: "877,875 B",
+    summary: "Motion · Window transitions",
+    metrics: [["Layouts", "04"], ["Tour", "28 s"]],
+    wgslLines: "Motion paths · Live controls",
+    href: "./web_motion_workshop/",
+    tagline: "Drag a live player between moving windows. Draw the path it takes and export the motion for your own interface.",
+    guarantees: "Interrupt any transfer · Reduced motion · Save Blood, CSV or PNG",
+    code: `fn frame(mut desk:bm_motion_desk.Desk,t:f64) -> bool {
+    desk.paint(bm_surface.Tick {seconds:t})
+}
+
+fn send(mut desk:bm_motion_desk.Desk) {
+    desk.arrange(.Layers)
+    desk.select(2)
+}`
+  },
+  {
     id: "sacred_geometry",
     cmdId: 96,
     name: "Sacred Geometry",
     primitive: "bm_sacred + bm_motion_choreo",
-    wasmSize: "965 KB",
-    wasmBytes: "987,991 B",
+    wasmSize: "973 KB",
+    wasmBytes: "996,300 B",
     summary: "Geometry · Gesture recording",
     metrics: [["Figures", "06"], ["Tour", "60 s"]],
     wgslLines: "Motion · Stereo score",

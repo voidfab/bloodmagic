@@ -2,6 +2,8 @@
 
 Start with [Node Graph](../web_nodegraph_studio/) for a working canvas, or open the [Storybook](../storybook/) to compare a single component across themes. The default PostIndustrial preset uses a near-black canvas, graphite panels, square corners and short, critically damped transitions.
 
+For transitions between layouts, see [Motion Desk](./motion-desk.md). Try transferring the player between two tilted windows, then export the gesture as Blood.
+
 ## Choose the edge profile
 
 Add `bm_theme` and `bm_ui_draw` to your package dependencies. Create a draw list once and clear it at the start of the next frame.

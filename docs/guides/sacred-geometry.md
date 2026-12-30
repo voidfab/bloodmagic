@@ -96,6 +96,8 @@ For matching separate video and audio files, pause before exporting both and kee
 
 ## Use the motion in a control
 
+Press **F** to widen the drawing, then press it again before the move ends. The play button follows its strand as the drawing changes size. The figure marker and the help and export panels use the same motion library. [Motion Desk](./motion-desk.md) shows how to carry a live control between different windows.
+
 For a row of controls, add `bm_motion_choreo` to your package. A `Wave` is a pulse sampled by elapsed time and distance. Use pixels for both the spacing and the speed in this example. The pulse travels 640 pixels per second. Each control moves for 0.72 seconds and ends with zero displacement and velocity.
 
 ```blood

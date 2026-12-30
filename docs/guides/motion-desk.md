@@ -1,0 +1,111 @@
+# Motion Desk
+
+[Play the 28-second tour](../web_motion_workshop/?tour=1) · [Open Tiles](../web_motion_workshop/?mode=0) · [Try Layers with trails](../web_motion_workshop/?mode=3&trails=1)
+
+Pick up the orange play button. Drop it on **Channels**. Before it arrives, press **]** to send it to **Relief**. Grab it again while it is moving. One player keeps the same clock through all three changes.
+
+## Try it on a window
+
+1. In **Tiles**, drag one title onto another pane to swap places. Drag the split between panes. Hold **Shift** while dragging the title to float the pane, then resize it from the lower right.
+2. In **Focus**, choose a different instrument from the strip at the bottom. On a narrow screen only the selected instrument stays open. Use **−** to minimize a window and its button in the strip to restore it.
+3. In **Stack**, click an exposed title to bring that window forward. A blank area in the front window blocks input to the one behind it.
+4. In **Layers**, drag the Echo slider on the tilted Path panel. The pointer stays in the panel's coordinate system even if you move it past the edge.
+5. Open **Timing**. Move the panel by its title. Adjust **Duration**, **Bend**, **Path** and **Stagger**, then choose **Try move**. The dots on the graph are evenly spaced in time. Choose **0.25×** to slow the transitions while the instrument clock continues at its own rate.
+
+The four views share an eight-second loop at normal speed. Path shows the curve, Channels separates X and Y, Relief shows the curve at different phases in depth, and Speed shows how fast its point travels. Scrub on Path, Channels, Speed or the player. Drag Relief to turn it.
+
+## Make a gesture reusable
+
+Choose **Draw**, trace a loop in Path and release. Move the player again. Your curve now bends its path between the two windows. Turn **Path** down in Timing for a subtler effect. The curve runs along and across the line between the endpoints, so the gesture works at different distances and angles. It fades out at both ends to preserve the takeoff and arrival velocities.
+
+| Export | What you get |
+| --- | --- |
+| Blood | `desk_motion.blood` contains the knots and the window and control timing. Add `bm_motion_choreo`, call `desk_motion.guide()` once and pass the points to `desk_motion.place` each frame. |
+| CSV | One period of curve position and velocity at the chosen playback speed, sampled at 60 Hz with an extra sample at the exact seam. Coordinates are relative to the plot. |
+| PNG | A still of the current desk without the export menu. |
+| Link | A portable layout, curve, playhead and timing. Custom knots use 16 bits per axis. The browser copies the link. The desktop saves it to a text file. |
+
+## Put two panels and a player in an app
+
+Add `bm_motion_choreo`, `bm_surface_motion`, `bm_folio` and `bm_surface` to the package. Keep a `MotionScene.new(3)` and a `Stack.new(width,height)` alongside your board. Check that the stack was created and call `stack.resize` when the canvas changes size. The stack shares the board's typefaces and reuses one scratch canvas for all three surfaces.
+
+Pass the two current window rectangles as planes in canvas pixels. Use an increasing time in seconds. Change `layout` when you rearrange the panels and set `owner` to 1 or 2 when the player changes hands.
+
+```blood
+fn controls(mut board:bm_surface.Board,mut scene:bm_motion_choreo.MotionScene,
+            mut stack:bm_surface_motion.Stack,now:f64,reduced:bool,
+            left:bm_motion_choreo.Plane,right:bm_motion_choreo.Plane,
+            layout:u64,owner:u64,pointer:Option<bm_folio.Point>) -> Result<(),bm_motion_choreo.ChoreoError> {
+    scene.begin(now,reduced)
+    let a=scene.place(1,layout,left)?
+    let b=scene.place(2,layout,right)?
+    let panel=if owner==1 {a} else {b}
+    let inset=bm_motion_choreo.Plane.rect(-112.0,-48.0,100.0,36.0,1.0)
+    let .Some(goal)=panel.anchor(1.0,1.0,inset) else {return .Err(.InvalidParam)}
+    let travel=bm_motion_choreo.Travel {seconds:0.42,bend:0.14,lift:3.0}
+    let _=scene.place(3,owner,goal,travel)?
+
+    board.begin(pointer)
+    stack.begin(pointer)
+    for i in 0u64..scene.len() {
+        let .Some(layer)=scene.layer(i) else {continue}
+        let _=stack.draw(mut board,layer,0,0) {mut d,area=>
+            if layer.id==3 {d.button(area,0.0,0.0,area.w,area.h,"Play",12,.Active)}
+            else {d.button(area,12.0,12.0,84.0,32.0,"Inspect",11)}
+        }
+    }
+    .Ok(())
+}
+```
+
+The **id** belongs to the content. Its **route** identifies the current destination. Keep the route steady while the destination moves, rotates or resizes. Change it once to start or redirect a flight. Place parents first. The returned pose is the one to use for a child's anchor. Here the button stays 12 pixels from the lower right of its moving owner.
+
+- Use `stack.hit(point)` on pointer down. Its layer, target id and index identify the control. A hit can have no target.
+- During capture, use `stack.mapping(layer)` and `mapping.local(point)`. Read the current control with `stack.target(layer,id,index)`. Testing the original screen rectangle again would lose a drag at the edge.
+- For a directly dragged panel, call `scene.hold` in place of `scene.place`, with a separate route and the measured velocity in pixels per second. On release, call `scene.release` immediately after `scene.begin`, before placing that id on its destination route. This preserves the final pointer sample even if the press and release fell between frames.
+- Keep drawing while `scene.active()` or your content changes. A reduced-motion frame goes straight to the destination. To fade a layer out, keep placing it with zero target opacity and input disabled. Omitting its id for a frame forgets its history.
+
+For a single moving element use `Track.follow`. For a seekable render use `Flight.at` with the live destination and the elapsed time since departure. Pass a consistent curve throughout the flight. A new `Flight` from the returned pose preserves the direction and speed at interruption.
+
+## Choose the smallest piece you need
+
+| Task | Entry point |
+| --- | --- |
+| Move an underline or selection bar | Draw [`Marker`](../api/bm_surface_motion.html) after registering the controls on a board. Give the controls a common id and different indices. |
+| Open, close or reverse a sheet | Sample `Reveal` against the current panel, draw in the returned bounds and gate input on `interactive`. See [Sacred Geometry](./sacred-geometry.md). |
+| Change a split or float a pane | Recompute [`DockWorkspace.motion_targets`](../api/bm_dock_windows.html) on layout edits. Place each `PaneTarget` using the same revision during continuous resize. |
+| Tear off or re-dock a tab | Ask [`WindowGraph.tab_target`](../api/bm_multiwindow.html) for its current owner and leaf after layout. `TabTarget.place` keeps the tab id and handles the route change. |
+| Move between native windows | Keep the shared track in desktop points. Convert local pixels with [`WindowSpace.desktop`](../api/bm_motion_choreo.html), then use `local` to paint each client's portion. Supply top-left, Y-down origins and each window's pixels per point. |
+| Animate the Nexus desktop | Keep a [`bm_wm.Arrangement`](../api/bm_wm.html) and call `workspace.step_motion` with elapsed **delta** seconds. This updates the coordinates used by rendering and picking. |
+
+## Run and measure
+
+From the repository root with Blood 0.0.26, use the same [desk](../api/bm_motion_desk.html) on the desktop or build it for the shared browser host.
+
+```sh
+blood run motion_workshop.main
+blood run motion_workshop.main -- --pair
+blood run motion_workshop.main -- --quiet --query '?tour=1'
+blood run bm_wasm_build.main -- motion_desk_surface
+blood build motion_workshop.main --release --opt 3 -o /tmp/motion-workshop
+/tmp/motion-workshop --profile > /tmp/motion-desk.csv
+```
+
+In the two-window desktop example, press **X** in either window to send the player across. You can also use the monitor's button or drag the player across the boundary. The windows paint only inside their own client areas. On hosts without window positions the example assumes adjacent views. Closing the monitor returns playback to the desk. The browser uses the four windows inside one canvas.
+
+The profile runs 361 deterministic ticks at 12 samples per second. Each row reports paint time in nanoseconds, heap bytes allocated that frame, buffer copies, process peak resident bytes and the pixel checksum. A skipped paint has a zero checksum. Timing excludes hashing, display presentation and file I/O. Use `--smoke --pair` to exercise actual offscreen window input and readback.
+
+## Keyboard
+
+| Keys | Action |
+| --- | --- |
+| **1** through **4** | Tiles, Focus, Stack, Layers |
+| **[** and **]** | Move the player to the previous or next window |
+| **Space**, **←**, **→** | Play or pause, seek back or forward |
+| **Tab**, **Shift + Tab**, **Enter** | Move focus or activate a control. Arrows adjust a focused slider. Hold Shift for finer steps. |
+| **D**, **Z**, **R** | Draw, undo a path change, next preset |
+| **M**, **T**, **S** | Timing, trails, quarter-speed transitions |
+| **E**, **B**, **C**, **P**, **L** | Export menu, Blood, CSV, PNG, link |
+| **H**, **G**, **Esc** | Help, tour, cancel or return |
+
+With reduced motion the tour waits for **Next**, **Space** or **→**. **Esc** restores the desk you started with. Taking over a control leaves the current arrangement in your hands.
