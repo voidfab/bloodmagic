@@ -1,6 +1,6 @@
 # Package catalog
 
-501 libraries and 52 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+503 libraries and 53 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -299,7 +299,7 @@
 
 ## Interface
 
-104 packages in `libs/ui`: components, editors, charts and complete workspaces.
+106 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -376,6 +376,8 @@
 | [`bm_motion_choreo`](libs/ui/bm_motion_choreo/) | Experimental | Animate moving destinations, shared controls, waves and local clocks |
 | [`bm_surface_motion`](libs/ui/bm_surface_motion/) | Experimental | Draw and pick live controls on tilted layers and moving windows |
 | [`bm_path_dial`](libs/ui/bm_path_dial/) | Core | Drag a control around a closed path through crossings and full turns |
+| [`bm_scale_motion`](libs/ui/bm_scale_motion/) | App | Continuous navigation from terrain to individual objects |
+| [`bm_threshold`](libs/ui/bm_threshold/) | Experimental | Registered terrain, streets, architecture and door details |
 | [`bm_daybreak`](libs/ui/bm_daybreak/) | Experimental | Lift measured terrain contours into light and sound controls |
 | [`bm_surface_audio`](libs/ui/bm_surface_audio/) | Experimental | Play a surface's stereo output through a native audio device |
 | [`bm_motion_desk`](libs/ui/bm_motion_desk/) | Experimental | Edit paths and pass a live player between windows |
@@ -674,7 +676,7 @@
 
 ## Integration and tools
 
-54 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+55 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -707,6 +709,7 @@
 | [`bm_planet_data`](tools/bm_planet_data/) | Tool | Verify and pack a NASA Exoplanet Archive snapshot |
 | [`bm_overview_data`](tools/bm_overview_data/) | Tool | Compute the overview that Audio Master shows before its piece is ready |
 | [`bm_coast_data`](tools/bm_coast_data/) | Tool | Verify and align NOAA elevation and Sentinel-2 data for Kauai |
+| [`bm_threshold_data`](tools/bm_threshold_data/) | Tool | Register USGS terrain and community street geometry at the Grand Canyon depot |
 | [`bm_history_data`](tools/bm_history_data/) | Tool | Rebuild and verify USGS elevation and Sentinel imagery from public archives |
 | [`bm_wasm_opt`](tools/bm_wasm_opt/) | Tool | Optimize and shrink freestanding WebAssembly modules in pure Blood |
 | [`bm_fallow`](tools/bm_fallow/) | Tool | Audit Blood packages for capability leaks, unused dependencies and 0.0.26 hazards |
