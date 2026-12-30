@@ -76,6 +76,8 @@ The survey uses the same [USGS and USDA extracts, project report and source link
 
 The control fixes drawing (0, 0) to this horizontal position with +Y at 21° clockwise from north. The drawing stands on the interpolated DEM at its control. The LAS elevation is a separate observation. Vertical relief and laser separation vary for display and settle to their native scale as the model arrives. The optical groups and door hardware are illustrative.
 
+[Far](rim-far.geojson) and [near](rim-near.geojson) are two simulated sightlines saved from CAM-01 in Threshold. The far measurement uses the mount's original orientation. The near measurement uses a narrower field of view and a different bearing. Both stop at the first crossing of the interpolated grid. The [field kit](../../guides/threshold.md#rebuild-the-crater-from-separate-files) includes both files.
+
 Regenerate the plan from the checked-in survey at the repository root.
 
 ```sh

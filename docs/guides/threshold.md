@@ -208,6 +208,27 @@ blood run threshold.main -- --open docs/web_threshold/data/rim.blueprint.json \
 cmp example.csv local.csv
 ```
 
+### Rebuild the crater from separate files
+
+Run this from the repository root. The ZIP includes the offline studio, [instructions](../web_threshold/data/field-kit.txt) and six ordinary files. No network connection is needed after extraction.
+
+```sh
+blood run bm_threshold_data.main -- --field-kit > mount-st-helens.zip
+unzip mount-st-helens.zip -d rim
+```
+
+Open `rim/Threshold.html`. Use **O** once for each numbered file. The practice drawing starts with three levels and 20 placements. Its site control is intact, with automatic sample loading disabled. Add the elevation grid, the aerial GeoTIFF and the laser returns. The image is the decoded NAIP JPEG on the grid specified by its world file.
+
+Open **05** to follow the 482.9 m line used in *Sightline*. Open **06** to compare the 101.8 m line. Both use CAM-01. Try **2** for registered imagery and **3** for the return cloud. For a shorter exercise, open the built-in [crater survey](../web_threshold/?site=crater) and load just the [far line](../web_threshold/data/rim-far.geojson) or the [near line](../web_threshold/data/rim-near.geojson).
+
+Run the same import in native Blood. Change `05-rim-far` to `06-rim-near` for the second bearing. Append `--sightline-csv` to write the 128 profile samples to standard output.
+
+```sh
+blood run threshold.main -- --open rim/01-rim.blueprint.json \
+  --terrain rim/02-rim-elevation.tif --image rim/03-rim-aerial.tif \
+  --laser rim/04-rim.las.gz --point rim/05-rim-far.geojson
+```
+
 ## Use the same motion in other studios
 
 Look for **Closer** and **Wider** or use **Shift + Page Down** and **Shift + Page Up**. The angle brackets are alternatives. In studios where the plain Page keys already change levels, those bindings still work. Start from a selected record. Step all the way out to return to the camera you started with. Direct manipulation lets you take over.
