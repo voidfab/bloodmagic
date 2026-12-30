@@ -804,7 +804,7 @@ let print = stage.svg(true)`
     cmdId: 75,
     name: "Vision, CV & Document Studio",
     tag: "CANNY-HARRIS / MORPH-EDT / RANSAC-WARP / HDR-QR-PDF",
-    primitive: "bm_cv_edges + bm_cv_morph + bm_cv_homography + bm_cv_color_hdr + bm_image_cv + bm_qr_barcode + bm_pdf_mini + bm_color_profile",
+    primitive: "bm_cv_edges + bm_cv_morph + bm_cv_homography + bm_cv_color_hdr + bm_qr_barcode + bm_pdf_mini + bm_color_profile",
     wasmSize: "31.7 KB",
     wasmBytes: "32,502 B",
     gpuMs: "1.74 ms",
@@ -984,6 +984,28 @@ let t: [u64; 3] = [0, 1000, 3000]
 let v: [f64; 3] = [4.0, 9.0, 5.0]
 let bins: [u32; 10] = [0u32; 10]
 let stats = window.envelope(t, v, mut bins)`
+  },
+  {
+    id: "sacred_geometry",
+    cmdId: 96,
+    name: "Sacred Geometry",
+    primitive: "bm_sacred + bm_motion_choreo",
+    wasmSize: "965 KB",
+    wasmBytes: "987,991 B",
+    summary: "Geometry · Gesture recording",
+    metrics: [["Figures", "06"], ["Tour", "60 s"]],
+    wgslLines: "Motion · Stereo score",
+    href: "./web_sacred_geometry/",
+    tagline: "Touch a strand to bend time, record a phrase or pin the play button to a path through six geometric figures.",
+    guarantees: "Runs locally · Save a Blood sketch · Share a performance",
+    code: `fn frame(mut c:bm_folio.Canvas,t:f64) {
+    let taps = [bm_sacred.Tap {at:2.5,x:0.34,y:-0.25}]
+    let p = bm_sacred.Settings {figure:.Hopf}.pose(t)
+    let x = c.width.to_f64()*0.5
+    let y = c.height.to_f64()*0.5
+    c.clear(0x05070a)
+    bm_sacred.perform(mut c,p,taps,x,y,0.86*std.f64.min(x,y))
+}`
   },
   {
     id: "sparse_pde",
