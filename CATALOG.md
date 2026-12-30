@@ -1,6 +1,6 @@
 # Package catalog
 
-489 libraries and 27 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+489 libraries and 28 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -662,7 +662,7 @@
 
 ## Integration and tools
 
-29 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+30 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -702,3 +702,4 @@
 | [`bm_bench_gate`](tools/bm_bench_gate/) | Tool | Run statistical microbenchmarks with regression budget gates |
 | [`bm_repo_pulse`](tools/bm_repo_pulse/) | Tool | Compute workspace dependency graphs, blast radii and minimal test commands |
 | [`bm_agent_doctor`](tools/bm_agent_doctor/) | Tool | Diagnose Blood toolchains, cache floors, starter packs and workspace health |
+| [`bm_session_replay`](tools/bm_session_replay/) | Tool | Replay agent and build TSV session logs as ASCII and SVG flamegraphs with regression-budget diff gating |
