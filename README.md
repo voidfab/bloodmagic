@@ -5,7 +5,7 @@
 **Build interfaces, instruments and worlds in [Blood](https://github.com/anomalyco/blood).**
 
 <!-- count:begin (generated from catalog/ by bm_catalog) -->
-495 libraries for UI, graphics, audio, maps and science.
+504 libraries for UI, graphics, audio, maps and science.
 <!-- count:end -->
 Native on macOS with Metal. Small WebAssembly modules in the browser.
 
@@ -113,7 +113,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 <!-- packages:begin (generated from catalog/ by bm_catalog) -->
 ### Core
 
-44 packages to build on. A core package depends only on other core packages.
+52 packages to build on. A core package depends only on other core packages.
 
 | Package | What it does |
 | --- | --- |
@@ -124,8 +124,16 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_effects`](libs/core/bm_effects/) | UI services, middleware layers and linear guards |
 | [`bm_signals`](libs/core/bm_signals/) | Glitch-free reactive signals with batching and undo |
 | [`bm_anim`](libs/core/bm_anim/) | Interruptible springs, FLIP transitions and scroll momentum |
+| [`bm_doc_compose`](libs/core/bm_doc_compose/) | Pure GFM Markdown document composer, TOC generator & link/heading structure auditor |
+| [`bm_bin_inspect`](libs/core/bm_bin_inspect/) | Pure magic-byte binary sniffer, Shannon entropy profiler, strings extractor & 80-col hexdump |
+| [`bm_git_inspect`](libs/core/bm_git_inspect/) | Pure Git object, commit/tag SSH-signature, tree, PACK/pkt-line parser & repo hygiene auditor |
+| [`bm_proto_codec`](libs/core/bm_proto_codec/) | Pure Protobuf v3 wire codec, .proto schema validator & industrial wire dissector |
+| [`bm_table_csv`](libs/core/bm_table_csv/) | Pure RFC 4180 CSV/TSV parser, schema profiler, filter/group-by & ASCII table engine |
+| [`bm_openapi_route`](libs/core/bm_openapi_route/) | Pure typed HTTP param router, route-collision auditor & OpenAPI 3.1 spec generator |
 | [`bm_otel_metrics`](libs/core/bm_otel_metrics/) | Pure Prometheus/OpenMetrics codec, W3C traceparent & multi-window SLO burn-rate engine |
 | [`bm_sbom_license`](libs/core/bm_sbom_license/) | Pure SPDX/CycloneDX SBOM, license-policy evaluator & supply-chain pin auditor |
+| [`bm_sec_scan`](libs/core/bm_sec_scan/) | Pure static security rule scanner, capability-leak auditor & SARIF 2.1.0 emitter |
+| [`bm_webhook_hmac`](libs/core/bm_webhook_hmac/) | Pure GitHub/Stripe/Slack webhook HMAC-SHA256, anti-replay & JWT HS256/EdDSA auth engine |
 | [`bm_dynamics_master`](libs/core/bm_dynamics_master/) | Compression, multiband dynamics and limiting |
 | [`bm_nmea_gnss`](libs/core/bm_nmea_gnss/) | NMEA and UBX positioning messages |
 | [`bm_surface`](libs/ui/bm_surface/) | Industrial controls, hit testing and the browser interface for portable surfaces |
@@ -215,7 +223,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 406 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 495 libraries and 39 tools.
+The other 407 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 504 libraries and 53 tools.
 <!-- packages:end -->
 
 ## Native examples
