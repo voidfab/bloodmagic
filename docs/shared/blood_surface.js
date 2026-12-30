@@ -390,7 +390,7 @@ async function run() {
   const paths = canvas.dataset.files?.match(/\S+/g) ?? [];
   const sources = paths.concat(canvas.dataset.optionalFiles?.match(/\S+/g) ?? []);
   const deferred = new Set((canvas.dataset.defer?.match(/\d+/g) ?? []).map(Number));
-  if ([...deferred].some(i => i >= 32 || i >= sources.length)) throw new Error("Invalid deferred file slot");
+  if ([...deferred].some(i => i >= 64 || i >= sources.length)) throw new Error("Invalid deferred file slot");
   const empty = new Uint8Array();
   const load = i => i < paths.length ? read(sources[i]) : read(sources[i]).catch(() => empty);
   // Start one declared whole file alongside the module for an exact page URL.
@@ -470,9 +470,9 @@ async function run() {
   const pending = new Map();
   function syncFiles(cancel = false) {
     if (!deferred.size) return;
-    const mask = cancel ? 0 : api.want_files(id);
+    const want = cancel ? 0 : api.want_files(id), mask = typeof want === "bigint" ? want : BigInt(want >>> 0);
     for (const i of deferred) {
-      if (!(mask & (1 << i))) {
+      if (!(mask & (1n << BigInt(i)))) {
         pending.get(i)?.abort();
         pending.delete(i);
       } else if (!pending.has(i)) {
