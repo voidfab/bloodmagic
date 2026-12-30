@@ -52,6 +52,13 @@ The reusable optical stage splits responsibility cleanly between deterministic B
 7. **Typed Blood-to-WGSL/Metal Shader Pipeline:** lower pure-Blood GPU kernels directly through `bnaga` (`libs/gpu/bm_platform_gpu`).
 8. **WASM SIMD (`v128` / `f32x4`) & Native SIMD Intrinsics:** accelerate pure-CPU fallback and offline rendering by `4×–8×`.
 
+## Rule for every study: nothing large flashes
+
+- No large area of the picture may flash more than three times in a second. A flash is a rise and a fall in light, or the other way round.
+- Parts that change one after another count together. If rooms, screens or lamps change close in time, look at all of them as one area.
+- Ease each jump in light over a few frames.
+- Check the finished film as well as the code. `everybody_tests.blood` shows how a study can test its own lights.
+
 ## Further Reading
 
 - Back to [Guides](./index.html) · [Visual Craft Studio](../web_visual_craft/) · [Single-Source WGSL via bnaga](./single-source-wgsl-bnaga.md) · [Storybook](../storybook/index.html)
