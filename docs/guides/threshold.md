@@ -73,6 +73,8 @@ Look for **Closer** and **Wider** or use **Shift + Page Down** and **Shift + Pag
 - [Strata](../web_strata_studio/?mode=2&tag=CAM-202) and [Survey History](../web_history_studio/) follow their active record. Open [the same Cascade 17 camera](../web_blueprint_studio/desk.html?site=campus&tag=CAM-202) in the editor.
 - [Field Studies](../web_field_studies/) starts at a building, fault volume or ocean map. The first step changes projection. Continue into the selected feed, the earthquake neighbourhood or the buoy track. Distance rings use plan metres, UTM metres or great-circle kilometres as appropriate.
 - [Cloud Section](../web_cloud_inspector/), [Trail Survey](../web_trail_inspector/), [Layer Inspector](../web_layer_inspector/) and [Project Workspace](../web_project_studio/) use the active file. A temporary camera leaves the saved view alone.
+- [Field Signals](../web_signals_studio/) opens the radar scan at a selected ray. When aimed at Tower Road or N 75th St, keep going to the corresponding ground survey. Select a neighbouring cell to compare measurements.
+- [Interchange](../web_interchange_studio/) follows the active run through the city, separates the routes, then follows the same vehicle into its scheduled stop.
 - [Schematic](../web_schematic_studio/?mode=2) approaches a selected part or measuring pin. In the orbital view the spacecraft is the target.
 
 The common object is a **flight relative to a saved view**. Each studio supplies the projection and the meaning of its stops. The same gesture never implies that unrelated records describe the same location.
