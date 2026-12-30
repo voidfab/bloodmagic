@@ -1,6 +1,6 @@
 # Package catalog
 
-495 libraries and 40 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+495 libraries and 41 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -668,7 +668,7 @@
 
 ## Integration and tools
 
-42 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+43 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -721,3 +721,4 @@
 | [`bm_workflow_run`](tools/bm_workflow_run/) | Tool | Validate, plan and simulate declarative agent DAG workflows with SHA-256 receipt ledgers |
 | [`bm_sbom_audit`](tools/bm_sbom_audit/) | Tool | Industrial SBOM, SPDX license-policy & package.lock pin-drift auditor CLI |
 | [`bm_otel_slo`](tools/bm_otel_slo/) | Tool | Industrial Prometheus/OpenMetrics, W3C traceparent & SRE SLO burn-rate CLI |
+| [`bm_webhook_cli`](tools/bm_webhook_cli/) | Tool | Industrial GitHub/Stripe/Slack webhook HMAC & JWT HS256/EdDSA verifier CLI |
