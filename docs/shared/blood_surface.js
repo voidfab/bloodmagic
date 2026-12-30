@@ -120,7 +120,7 @@ function createStage(sheet, api, id, bytes, send) {
     const adapter = context && await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
     const opened = await adapter?.requestDevice();
     if (closed) return opened?.destroy();
-    if (!opened) return tell(UNAVAILABLE);
+    if (!opened) throw new Error("");
     device = opened;
     device.addEventListener("uncapturederror", e => tell(ERROR, e.error.message));
     device.lost.then(info => {
@@ -130,12 +130,13 @@ function createStage(sheet, api, id, bytes, send) {
       busy = true;
       sheet.style.cssText = "visibility:hidden";
       placed = undefined;
-      if (tell(LOST, info.message)) start();
+      if (tell(LOST, info.message)) start(5);
     });
     tell(READY, navigator.gpu.getPreferredCanvasFormat());
     busy = false;
   }
-  const start = () => open().catch(e => tell(UNAVAILABLE, e.message));
+  // Right after a loss the browser may have no device to give, so ask again, once a second.
+  const start = (tries = 0) => open().catch(e => tries ? setTimeout(start, 1000, tries - 1) : tell(UNAVAILABLE, e.message));
 
   async function link(value, results) {
     const each = v => link(v, results);
@@ -336,8 +337,14 @@ function createSpeaker(device, wasm, api, id, send) {
   const lose = text => close(ready ? LOST : UNAVAILABLE, text);
   const timer = setTimeout(() => lose("The audio thread did not answer"), 4000);
   async function open() {
-    const url = URL.createObjectURL(new Blob([`(${audioThread})()`], { type: "text/javascript" }));
-    try { await device.audioWorklet.addModule(url); } finally { URL.revokeObjectURL(url); }
+    const source = `(${audioThread})()`;
+    // A local file has an opaque origin. Its blob URL can be rejected by the worklet loader.
+    if (location.protocol === "file:") {
+      await device.audioWorklet.addModule("data:text/javascript," + encodeURIComponent(source));
+    } else {
+      const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+      try { await device.audioWorklet.addModule(url); } finally { URL.revokeObjectURL(url); }
+    }
     if (closed) return;
     node = new AudioWorkletNode(device, "blood-audio", { numberOfInputs: 0, outputChannelCount: [2],
       processorOptions: { wasm, calls: AUDIO_CALLS, limit: AUDIO_LIMIT } });

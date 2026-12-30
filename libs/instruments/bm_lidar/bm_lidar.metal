@@ -105,7 +105,7 @@ static inline float bl_smin(float a, float b, float k) {
     return mix(b, a, h) - k * h * (1.0f - h);
 }
 
-// Sculptural 3D subterranean SCP anomaly entity (only revealed when laser rays strike it!)
+// Sculptural 3D subterranean anomaly entity (only revealed when laser rays strike it!)
 static inline float bl_sd_anomaly(float3 p, float3 origin, float pose, float pulse, float time_s) {
     float3 q = p - origin;
     // Slight ominous sway and breathing pulse
@@ -197,7 +197,7 @@ static inline float2 bl_map_scene(float3 p, constant LidarUniforms &u) {
         d_metal = min(d_p1, min(d_p2, d_p3));
         d_beacon = length(p - float3(0.0f, 1.4f, 9.5f)) - 0.28f;
     } else if (preset == 2) {
-        // 2: Brutalist Concrete Pillar Hall (Hero SCP Sub-Level 04)
+        // 2: Brutalist Concrete Pillar Hall (Hero Sub-Level 04)
         float d_shell = -bl_sd_box(p - float3(0.0f, 3.2f, 0.0f), float3(10.5f, 3.2f, 13.5f));
         // Wall buttresses along left & right walls
         float bw_z = fmod(abs(p.z) + 2.25f, 4.5f) - 2.25f;
@@ -445,7 +445,7 @@ kernel void lidar_scan_sweep(
 static inline float3 bl_palette_color(float dist_norm, float surface_class, int palette_id, float pulse, float time_s, float normal_y) {
     int cls = int(surface_class + 0.5f);
 
-    // Surface class 2: Invisible SCP Anomaly -> unmistakable eerie pulsing crimson/magenta in ALL palettes!
+    // Surface class 2: Invisible Anomaly -> unmistakable eerie pulsing crimson/magenta in ALL palettes!
     if (cls == 2) {
         float beat = 0.82f + 0.18f * sin(time_s * 6.5f + dist_norm * 8.0f);
         float3 crimson = float3(1.00f, 0.05f, 0.16f);
