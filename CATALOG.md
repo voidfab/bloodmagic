@@ -1,6 +1,6 @@
 # Package catalog
 
-489 libraries and 30 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+489 libraries and 31 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -662,7 +662,7 @@
 
 ## Integration and tools
 
-32 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+33 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -705,3 +705,4 @@
 | [`bm_session_replay`](tools/bm_session_replay/) | Tool | Replay agent and build TSV session logs as ASCII and SVG flamegraphs with regression-budget diff gating |
 | [`bm_patch_cli`](tools/bm_patch_cli/) | Tool | Diff files with Myers or Patience, apply unified patches and sync binary rsync deltas |
 | [`bm_route_check`](tools/bm_route_check/) | Tool | Audit .gitignore files and monorepo path-route manifests for unrouted or shadowed rules |
+| [`bm_cron_sim`](tools/bm_cron_sim/) | Tool | Simulate cron and systemd schedules, quiet windows, jitter and fleet collisions |
