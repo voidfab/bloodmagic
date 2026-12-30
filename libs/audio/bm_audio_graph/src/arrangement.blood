@@ -1,0 +1,710 @@
+namespace bm_audio_graph
+
+pub const MAX_ARRANGEMENT_FRAMES: u64 = 28_800_000u64
+pub const MAX_ARRANGEMENT_TRACKS: u64 = 128u64
+pub const MAX_ARRANGEMENT_BUSES: u64 = 32u64
+priv const HALF_PI_F32: f32 = 1.5707963267948966f32
+
+@derive(Copy, Eq, Show)
+pub enum FadeCurve {
+    Linear
+    EqualPower
+}
+
+@derive(Copy, Eq, Show)
+pub enum ArrangementError {
+    InvalidSampleRate
+    EmptyArrangement
+    DurationTooLong
+    InvalidTrackId { id: u32 }
+    InvalidBusId { id: u32 }
+    NonFiniteParam
+    EmptyClip
+    MismatchedStereoLength
+    InvalidFade
+    InvalidGain
+    LimitExceeded
+}
+
+pub struct AudioClip {
+    pub name: str
+    pub start_frame: u64
+    pub samples_l: Vec<f32>
+    pub samples_r: Vec<f32>
+    pub gain: f32
+    pub fade_in_frames: u64
+    pub fade_out_frames: u64
+    pub fade_curve: FadeCurve
+}
+
+@derive(Copy)
+pub struct BusSend {
+    pub bus_id: u32
+    pub amount: f32
+    pub pre_fader: bool
+}
+
+pub struct AuxBus {
+    pub id: u32
+    pub name: str
+    pub gain: f32
+    pub pan: f32
+    pub mute: bool
+    pub delay_ms: f32
+    pub delay_feedback: f32
+    pub wet_mix: f32
+}
+
+pub struct Track {
+    pub id: u32
+    pub name: str
+    pub gain: f32
+    pub pan: f32
+    pub mute: bool
+    pub solo: bool
+    pub clips: Vec<AudioClip>
+    pub sends: Vec<BusSend>
+}
+
+pub struct AudioArrangement {
+    pub sample_rate: f32
+    pub master_gain: f32
+    pub soft_limit_master: bool
+    pub tracks: Vec<Track>
+    pub buses: Vec<AuxBus>
+}
+
+pub struct TrackAudit {
+    pub track_id: u32
+    pub name: str
+    pub muted: bool
+    pub meter: MeterReport
+    pub active_frames: u64
+}
+
+pub struct BusAudit {
+    pub bus_id: u32
+    pub name: str
+    pub muted: bool
+    pub meter: MeterReport
+}
+
+pub struct MixAuditReport {
+    pub total_frames: u64
+    pub sample_rate: f32
+    pub master: MeterReport
+    pub dc_offset_l: f32
+    pub dc_offset_r: f32
+    pub tracks: Vec<TrackAudit>
+    pub buses: Vec<BusAudit>
+}
+
+pub struct StereoStem {
+    pub id: u32
+    pub name: str
+    pub left: Vec<f32>
+    pub right: Vec<f32>
+    pub meter: MeterReport
+}
+
+pub struct MixdownResult {
+    pub left: Vec<f32>
+    pub right: Vec<f32>
+    pub audit: MixAuditReport
+}
+
+pub struct StemBounceResult {
+    pub master_left: Vec<f32>
+    pub master_right: Vec<f32>
+    pub track_stems: Vec<StereoStem>
+    pub bus_stems: Vec<StereoStem>
+    pub audit: MixAuditReport
+}
+
+/// Constant-power stereo pan law (`pan` in `[-1.0, 1.0]`): `left^2 + right^2 == 1.0`.
+pub fn constant_power_pan(pan: f32) -> (f32, f32) {
+    let p = clamp_f32(pan, -1.0f32, 1.0f32)
+    let angle = (p + 1.0f32) * (PI_F32 * 0.25f32)
+    (std.f32.cos(angle), std.f32.sin(angle))
+}
+
+/// Computes normalized fade envelope gain in `[0.0, 1.0]` for `t` in `[0.0, 1.0]`.
+pub fn fade_envelope(t: f32, curve: FadeCurve) -> f32 {
+    let u = clamp_f32(t, 0.0f32, 1.0f32)
+    match curve {
+        FadeCurve.Linear => u
+        FadeCurve.EqualPower => std.f32.sin(u * HALF_PI_F32)
+    }
+}
+
+/// Computes deterministic crossfade gain pair `(outgoing, incoming)` for normalized position `t` in `[0.0, 1.0]`.
+pub fn crossfade_gains(t: f32, curve: FadeCurve) -> (f32, f32) {
+    let u = clamp_f32(t, 0.0f32, 1.0f32)
+    match curve {
+        FadeCurve.Linear => (1.0f32 - u, u)
+        FadeCurve.EqualPower => (std.f32.cos(u * HALF_PI_F32), std.f32.sin(u * HALF_PI_F32))
+    }
+}
+
+/// Evaluates sample-accurate clip envelope gain at frame `rel_frame` within a clip of length `clip_len`.
+pub fn clip_envelope_at(
+    rel_frame: u64,
+    clip_len: u64,
+    fade_in: u64,
+    fade_out: u64,
+    curve: FadeCurve
+) -> f32 {
+    if clip_len == 0u64 || rel_frame >= clip_len {
+        return 0.0f32
+    }
+    let env = 1.0f32
+    if fade_in > 0u64 && rel_frame < fade_in {
+        let t = (rel_frame.to_f32() + 0.5f32) / fade_in.to_f32()
+        env = env * fade_envelope(t, curve)
+    }
+    if fade_out > 0u64 {
+        let out_start = if clip_len > fade_out { clip_len - fade_out } else { 0u64 }
+        if rel_frame >= out_start {
+            let rem = clip_len - 1u64 - rel_frame
+            let t = (rem.to_f32() + 0.5f32) / fade_out.to_f32()
+            env = env * fade_envelope(t, curve)
+        }
+    }
+    env
+}
+
+pub fn AudioClip.mono(name: str, start_frame: u64, samples: Vec<f32>, gain: f32) -> AudioClip {
+    AudioClip {
+        name: name.clone()
+        start_frame: start_frame
+        samples_l: samples.clone()
+        samples_r: samples.clone()
+        gain: gain
+        fade_in_frames: 0u64
+        fade_out_frames: 0u64
+        fade_curve: FadeCurve.EqualPower
+    }
+}
+
+pub fn AudioClip.stereo(
+    name: str,
+    start_frame: u64,
+    left: Vec<f32>,
+    right: Vec<f32>,
+    gain: f32
+) -> AudioClip {
+    AudioClip {
+        name: name.clone()
+        start_frame: start_frame
+        samples_l: left.clone()
+        samples_r: right.clone()
+        gain: gain
+        fade_in_frames: 0u64
+        fade_out_frames: 0u64
+        fade_curve: FadeCurve.EqualPower
+    }
+}
+
+pub fn AudioClip.with_fades(
+    clip: AudioClip,
+    fade_in_frames: u64,
+    fade_out_frames: u64,
+    curve: FadeCurve
+) -> AudioClip {
+    AudioClip {
+        name: clip.name.clone()
+        start_frame: clip.start_frame
+        samples_l: clip.samples_l.clone()
+        samples_r: clip.samples_r.clone()
+        gain: clip.gain
+        fade_in_frames: fade_in_frames
+        fade_out_frames: fade_out_frames
+        fade_curve: curve
+    }
+}
+
+pub fn AudioClip.len(clip: AudioClip) -> u64 {
+    clip.samples_l.len()
+}
+
+pub fn AudioClip.end_frame(clip: AudioClip) -> u64 {
+    clip.start_frame + clip.samples_l.len()
+}
+
+pub fn AudioArrangement.new(sample_rate: f32) -> AudioArrangement {
+    AudioArrangement {
+        sample_rate: sample_rate
+        master_gain: 1.0f32
+        soft_limit_master: false
+        tracks: Vec.new<Track>()
+        buses: Vec.new<AuxBus>()
+    }
+}
+
+pub fn AudioArrangement.add_track(mut arr: AudioArrangement, name: str, gain: f32, pan: f32) -> Result<u32, ArrangementError> {
+    if arr.tracks.len() >= MAX_ARRANGEMENT_TRACKS {
+        return .Err(ArrangementError.LimitExceeded)
+    }
+    if !std.f32.is_finite(gain) || !std.f32.is_finite(pan) {
+        return .Err(ArrangementError.NonFiniteParam)
+    }
+    if gain < 0.0f32 {
+        return .Err(ArrangementError.InvalidGain)
+    }
+    let id = arr.tracks.len().to_u32()
+    arr.tracks.push(Track {
+        id: id
+        name: name.clone()
+        gain: gain
+        pan: clamp_f32(pan, -1.0f32, 1.0f32)
+        mute: false
+        solo: false
+        clips: Vec.new<AudioClip>()
+        sends: Vec.new<BusSend>()
+    })
+    .Ok(id)
+}
+
+pub fn AudioArrangement.add_bus(
+    mut arr: AudioArrangement,
+    name: str,
+    gain: f32,
+    pan: f32,
+    delay_ms: f32,
+    delay_feedback: f32,
+    wet_mix: f32
+) -> Result<u32, ArrangementError> {
+    if arr.buses.len() >= MAX_ARRANGEMENT_BUSES {
+        return .Err(ArrangementError.LimitExceeded)
+    }
+    if !std.f32.is_finite(gain)
+        || !std.f32.is_finite(pan)
+        || !std.f32.is_finite(delay_ms)
+        || !std.f32.is_finite(delay_feedback)
+        || !std.f32.is_finite(wet_mix)
+    {
+        return .Err(ArrangementError.NonFiniteParam)
+    }
+    if gain < 0.0f32 {
+        return .Err(ArrangementError.InvalidGain)
+    }
+    let id = arr.buses.len().to_u32()
+    arr.buses.push(AuxBus {
+        id: id
+        name: name.clone()
+        gain: gain
+        pan: clamp_f32(pan, -1.0f32, 1.0f32)
+        mute: false
+        delay_ms: clamp_f32(delay_ms, 0.0f32, MAX_DELAY_MS)
+        delay_feedback: clamp_f32(delay_feedback, -0.95f32, 0.95f32)
+        wet_mix: clamp_f32(wet_mix, 0.0f32, 1.0f32)
+    })
+    .Ok(id)
+}
+
+pub fn AudioArrangement.add_clip(mut arr: AudioArrangement, track_id: u32, clip: AudioClip) -> Result<(), ArrangementError> {
+    let idx = track_id.to_u64()
+    if idx >= arr.tracks.len() {
+        return .Err(ArrangementError.InvalidTrackId { id: track_id })
+    }
+    if clip.samples_l.len() == 0u64 {
+        return .Err(ArrangementError.EmptyClip)
+    }
+    if clip.samples_l.len() != clip.samples_r.len() {
+        return .Err(ArrangementError.MismatchedStereoLength)
+    }
+    if !std.f32.is_finite(clip.gain) {
+        return .Err(ArrangementError.NonFiniteParam)
+    }
+    if clip.gain < 0.0f32 {
+        return .Err(ArrangementError.InvalidGain)
+    }
+    if clip.fade_in_frames > clip.samples_l.len() || clip.fade_out_frames > clip.samples_l.len() {
+        return .Err(ArrangementError.InvalidFade)
+    }
+    if clip.start_frame > MAX_ARRANGEMENT_FRAMES || clip.samples_l.len() > MAX_ARRANGEMENT_FRAMES - clip.start_frame {
+        return .Err(ArrangementError.DurationTooLong)
+    }
+    arr.tracks[idx].clips.push(AudioClip {
+        name: clip.name.clone()
+        start_frame: clip.start_frame
+        samples_l: clip.samples_l.clone()
+        samples_r: clip.samples_r.clone()
+        gain: clip.gain
+        fade_in_frames: clip.fade_in_frames
+        fade_out_frames: clip.fade_out_frames
+        fade_curve: clip.fade_curve
+    })
+    .Ok(())
+}
+
+pub fn AudioArrangement.add_send(mut arr: AudioArrangement, track_id: u32, send: BusSend) -> Result<(), ArrangementError> {
+    let tidx = track_id.to_u64()
+    if tidx >= arr.tracks.len() {
+        return .Err(ArrangementError.InvalidTrackId { id: track_id })
+    }
+    if send.bus_id.to_u64() >= arr.buses.len() {
+        return .Err(ArrangementError.InvalidBusId { id: send.bus_id })
+    }
+    if !std.f32.is_finite(send.amount) {
+        return .Err(ArrangementError.NonFiniteParam)
+    }
+    if send.amount < 0.0f32 {
+        return .Err(ArrangementError.InvalidGain)
+    }
+    arr.tracks[tidx].sends.push(send)
+    .Ok(())
+}
+
+pub fn AudioArrangement.set_track_mute(mut arr: AudioArrangement, track_id: u32, mute: bool) -> Result<(), ArrangementError> {
+    let idx = track_id.to_u64()
+    if idx >= arr.tracks.len() {
+        return .Err(ArrangementError.InvalidTrackId { id: track_id })
+    }
+    arr.tracks[idx].mute = mute
+    .Ok(())
+}
+
+pub fn AudioArrangement.set_track_solo(mut arr: AudioArrangement, track_id: u32, solo: bool) -> Result<(), ArrangementError> {
+    let idx = track_id.to_u64()
+    if idx >= arr.tracks.len() {
+        return .Err(ArrangementError.InvalidTrackId { id: track_id })
+    }
+    arr.tracks[idx].solo = solo
+    .Ok(())
+}
+
+pub fn AudioArrangement.total_frames(arr: AudioArrangement) -> u64 {
+    let end = 0u64
+    for ti in 0u64..arr.tracks.len() {
+        let tr = arr.tracks[ti]
+        for ci in 0u64..tr.clips.len() {
+            let cend = tr.clips[ci].start_frame + tr.clips[ci].samples_l.len()
+            if cend > end {
+                end = cend
+            }
+        }
+    }
+    end
+}
+
+priv fn validate_arrangement(arr: AudioArrangement) -> Result<u64, ArrangementError> {
+    if !std.f32.is_finite(arr.sample_rate) || arr.sample_rate < 8000.0f32 || arr.sample_rate > 192000.0f32 {
+        return .Err(ArrangementError.InvalidSampleRate)
+    }
+    if !std.f32.is_finite(arr.master_gain) || arr.master_gain < 0.0f32 {
+        return .Err(ArrangementError.InvalidGain)
+    }
+    let total = 0u64
+    for ti in 0u64..arr.tracks.len() {
+        let tr = arr.tracks[ti]
+        if !std.f32.is_finite(tr.gain) || !std.f32.is_finite(tr.pan) {
+            return .Err(ArrangementError.NonFiniteParam)
+        }
+        if tr.gain < 0.0f32 {
+            return .Err(ArrangementError.InvalidGain)
+        }
+        for si in 0u64..tr.sends.len() {
+            let s = tr.sends[si]
+            if s.bus_id.to_u64() >= arr.buses.len() {
+                return .Err(ArrangementError.InvalidBusId { id: s.bus_id })
+            }
+            if !std.f32.is_finite(s.amount) || s.amount < 0.0f32 {
+                return .Err(ArrangementError.InvalidGain)
+            }
+        }
+        for ci in 0u64..tr.clips.len() {
+            let c = tr.clips[ci]
+            if c.samples_l.len() == 0u64 {
+                return .Err(ArrangementError.EmptyClip)
+            }
+            if c.samples_l.len() != c.samples_r.len() {
+                return .Err(ArrangementError.MismatchedStereoLength)
+            }
+            if !std.f32.is_finite(c.gain) || c.gain < 0.0f32 {
+                return .Err(ArrangementError.InvalidGain)
+            }
+            if c.fade_in_frames > c.samples_l.len() || c.fade_out_frames > c.samples_l.len() {
+                return .Err(ArrangementError.InvalidFade)
+            }
+            if c.start_frame > MAX_ARRANGEMENT_FRAMES || c.samples_l.len() > MAX_ARRANGEMENT_FRAMES - c.start_frame {
+                return .Err(ArrangementError.DurationTooLong)
+            }
+            let cend = c.start_frame + c.samples_l.len()
+            if cend > total {
+                total = cend
+            }
+        }
+    }
+    if total == 0u64 {
+        return .Err(ArrangementError.EmptyArrangement)
+    }
+    .Ok(total)
+}
+
+/// Computes `MeterReport` and per-channel DC offsets for a stereo buffer pair.
+pub fn meter_stereo_buffer(left: Vec<f32>, right: Vec<f32>) -> (MeterReport, f32, f32) {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    if n == 0u64 {
+        return (
+            MeterReport {
+                peak: 0.0f32
+                rms: 0.0f32
+                peak_db: MIN_DB
+                rms_db: MIN_DB
+                clipped_samples: 0u64
+            },
+            0.0f32,
+            0.0f32,
+        )
+    }
+    let peak = 0.0f32
+    let sum_sq = 0.0f64
+    let sum_l = 0.0f64
+    let sum_r = 0.0f64
+    let clipped = 0u64
+    for i in 0u64..n {
+        let l = finite_or(left[i], 0.0f32)
+        let r = finite_or(right[i], 0.0f32)
+        let al = std.f32.abs(l)
+        let ar = std.f32.abs(r)
+        if al > 1.0f32 || ar > 1.0f32 {
+            clipped = clipped + 1u64
+        }
+        if al > peak { peak = al }
+        if ar > peak { peak = ar }
+        let dl = l.to_f64()
+        let dr = r.to_f64()
+        sum_sq = sum_sq + dl * dl + dr * dr
+        sum_l = sum_l + dl
+        sum_r = sum_r + dr
+    }
+    let rms = finite_or(std.f32.sqrt((sum_sq / (2.0f64 * n.to_f64())).to_f32()), 0.0f32)
+    let dc_l = (sum_l / n.to_f64()).to_f32()
+    let dc_r = (sum_r / n.to_f64()).to_f32()
+    (
+        MeterReport {
+            peak: peak
+            rms: rms
+            peak_db: linear_to_db(peak)
+            rms_db: linear_to_db(rms)
+            clipped_samples: clipped
+        },
+        dc_l,
+        dc_r,
+    )
+}
+
+priv fn process_bus_fx(
+    bus: AuxBus,
+    sample_rate: f32,
+    mut buf_l: Vec<f32>,
+    mut buf_r: Vec<f32>
+) {
+    let n = buf_l.len()
+    let (pan_l, pan_r) = constant_power_pan(bus.pan)
+    let norm = 1.41421356f32 // center pan (0.0) yields unity 1.0
+    let gain_l = bus.gain * pan_l * norm
+    let gain_r = bus.gain * pan_r * norm
+
+    if bus.delay_ms > 0.0f32 && bus.wet_mix > 0.0f32 {
+        let d_samples_raw = (bus.delay_ms * sample_rate * 0.001f32).to_u64()
+        let d_len = if d_samples_raw < 1u64 { 1u64 } else { d_samples_raw }
+        let ring_l: Vec<f32> = Vec.filled<f32>(d_len, 0.0f32)
+        let ring_r: Vec<f32> = Vec.filled<f32>(d_len, 0.0f32)
+        let fb = clamp_f32(bus.delay_feedback, -0.95f32, 0.95f32)
+        let wet = clamp_f32(bus.wet_mix, 0.0f32, 1.0f32)
+        let dry = 1.0f32 - wet
+        let pos = 0u64
+        for i in 0u64..n {
+            let xl = finite_or(buf_l[i], 0.0f32)
+            let xr = finite_or(buf_r[i], 0.0f32)
+            let dl = ring_l[pos]
+            let dr = ring_r[pos]
+            ring_l[pos] = flush_denormal(xl + dl * fb)
+            ring_r[pos] = flush_denormal(xr + dr * fb)
+            pos = pos + 1u64
+            if pos >= d_len { pos = 0u64 }
+            buf_l[i] = finite_or((xl * dry + dl * wet) * gain_l, 0.0f32)
+            buf_r[i] = finite_or((xr * dry + dr * wet) * gain_r, 0.0f32)
+        }
+    } else {
+        for i in 0u64..n {
+            buf_l[i] = finite_or(buf_l[i] * gain_l, 0.0f32)
+            buf_r[i] = finite_or(buf_r[i] * gain_r, 0.0f32)
+        }
+    }
+}
+
+/// Renders every track stem, auxiliary bus stem, master stereo mix, and full audit metrics deterministically.
+pub fn AudioArrangement.bounce_stems(arr: AudioArrangement) -> Result<StemBounceResult, ArrangementError> {
+    let total = validate_arrangement(arr)?
+    let n_tracks = arr.tracks.len()
+    let n_buses = arr.buses.len()
+
+    let any_solo = for ti in 0u64..n_tracks {
+        if arr.tracks[ti].solo {
+            break true
+        }
+    } else {
+        false
+    }
+
+    let bus_in_l: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_buses)
+    let bus_in_r: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_buses)
+    for _bi in 0u64..n_buses {
+        bus_in_l.push(Vec.filled<f32>(total, 0.0f32))
+        bus_in_r.push(Vec.filled<f32>(total, 0.0f32))
+    }
+
+    let master_l: Vec<f32> = Vec.filled<f32>(total, 0.0f32)
+    let master_r: Vec<f32> = Vec.filled<f32>(total, 0.0f32)
+    let track_stems: Vec<StereoStem> = Vec.with_capacity<StereoStem>(n_tracks)
+    let track_audits: Vec<TrackAudit> = Vec.with_capacity<TrackAudit>(n_tracks)
+
+    let pan_norm = 1.41421356f32
+
+    for ti in 0u64..n_tracks {
+        let tr = arr.tracks[ti]
+        let effective_muted = tr.mute || (any_solo && !tr.solo)
+        let pre_l: Vec<f32> = Vec.filled<f32>(total, 0.0f32)
+        let pre_r: Vec<f32> = Vec.filled<f32>(total, 0.0f32)
+        let stem_l: Vec<f32> = Vec.filled<f32>(total, 0.0f32)
+        let stem_r: Vec<f32> = Vec.filled<f32>(total, 0.0f32)
+        let active_frames = 0u64
+
+        if !effective_muted {
+            for ci in 0u64..tr.clips.len() {
+                let c = tr.clips[ci]
+                let clen = c.samples_l.len()
+                let base = c.start_frame
+                for k in 0u64..clen {
+                    let env = clip_envelope_at(k, clen, c.fade_in_frames, c.fade_out_frames, c.fade_curve) * c.gain
+                    pre_l[base + k] = pre_l[base + k] + finite_or(c.samples_l[k] * env, 0.0f32)
+                    pre_r[base + k] = pre_r[base + k] + finite_or(c.samples_r[k] * env, 0.0f32)
+                }
+            }
+
+            let (pl, pr) = constant_power_pan(tr.pan)
+            let gl = tr.gain * pl * pan_norm
+            let gr = tr.gain * pr * pan_norm
+
+            for f in 0u64..total {
+                let sl = finite_or(pre_l[f] * gl, 0.0f32)
+                let sr = finite_or(pre_r[f] * gr, 0.0f32)
+                stem_l[f] = sl
+                stem_r[f] = sr
+                if std.f32.abs(sl) > 1.0e-6f32 || std.f32.abs(sr) > 1.0e-6f32 {
+                    active_frames = active_frames + 1u64
+                }
+                master_l[f] = master_l[f] + sl
+                master_r[f] = master_r[f] + sr
+            }
+
+            for si in 0u64..tr.sends.len() {
+                let send = tr.sends[si]
+                let bidx = send.bus_id.to_u64()
+                let amt = send.amount
+                if amt <= 0.0f32 { continue }
+                for f in 0u64..total {
+                    let src_l = if send.pre_fader { pre_l[f] } else { stem_l[f] }
+                    let src_r = if send.pre_fader { pre_r[f] } else { stem_r[f] }
+                    bus_in_l[bidx][f] = bus_in_l[bidx][f] + src_l * amt
+                    bus_in_r[bidx][f] = bus_in_r[bidx][f] + src_r * amt
+                }
+            }
+        }
+
+        let (meter, _, _) = meter_stereo_buffer(stem_l, stem_r)
+        track_audits.push(TrackAudit {
+            track_id: tr.id
+            name: tr.name.clone()
+            muted: effective_muted
+            meter: meter
+            active_frames: active_frames
+        })
+        track_stems.push(StereoStem {
+            id: tr.id
+            name: tr.name.clone()
+            left: move stem_l
+            right: move stem_r
+            meter: meter
+        })
+    }
+
+    let bus_stems: Vec<StereoStem> = Vec.with_capacity<StereoStem>(n_buses)
+    let bus_audits: Vec<BusAudit> = Vec.with_capacity<BusAudit>(n_buses)
+
+    for bi in 0u64..n_buses {
+        let bus = arr.buses[bi]
+        let bl = bus_in_l[bi].clone()
+        let br = bus_in_r[bi].clone()
+        if bus.mute {
+            for f in 0u64..total {
+                bl[f] = 0.0f32
+                br[f] = 0.0f32
+            }
+        } else {
+            process_bus_fx(bus, arr.sample_rate, mut bl, mut br)
+            for f in 0u64..total {
+                master_l[f] = master_l[f] + bl[f]
+                master_r[f] = master_r[f] + br[f]
+            }
+        }
+        let (bmeter, _, _) = meter_stereo_buffer(bl, br)
+        bus_audits.push(BusAudit {
+            bus_id: bus.id
+            name: bus.name.clone()
+            muted: bus.mute
+            meter: bmeter
+        })
+        bus_stems.push(StereoStem {
+            id: bus.id
+            name: bus.name.clone()
+            left: move bl
+            right: move br
+            meter: bmeter
+        })
+    }
+
+    for f in 0u64..total {
+        let ml = finite_or(master_l[f] * arr.master_gain, 0.0f32)
+        let mr = finite_or(master_r[f] * arr.master_gain, 0.0f32)
+        if arr.soft_limit_master {
+            master_l[f] = soft_limit(ml)
+            master_r[f] = soft_limit(mr)
+        } else {
+            master_l[f] = ml
+            master_r[f] = mr
+        }
+    }
+
+    let (master_meter, dc_l, dc_r) = meter_stereo_buffer(master_l, master_r)
+    let audit = MixAuditReport {
+        total_frames: total
+        sample_rate: arr.sample_rate
+        master: master_meter
+        dc_offset_l: dc_l
+        dc_offset_r: dc_r
+        tracks: move track_audits
+        buses: move bus_audits
+    }
+
+    .Ok(StemBounceResult {
+        master_left: move master_l
+        master_right: move master_r
+        track_stems: move track_stems
+        bus_stems: move bus_stems
+        audit: move audit
+    })
+}
+
+/// Renders the master stereo mixdown and audit report of an `AudioArrangement`.
+pub fn AudioArrangement.mixdown(arr: AudioArrangement) -> Result<MixdownResult, ArrangementError> {
+    let bounced = arr.bounce_stems()?
+    .Ok(MixdownResult {
+        left: move bounced.master_left
+        right: move bounced.master_right
+        audit: move bounced.audit
+    })
+}
