@@ -991,7 +991,7 @@ let stats = window.envelope(t, v, mut bins)`
     name: "Threshold",
     primitive: "bm_threshold + bm_scale_motion",
     wasmSize: "2.68 MiB",
-    wasmBytes: "2,809,375 B",
+    wasmBytes: "2,809,777 B",
     summary: "Terrain · Survey · Architecture",
     metrics: [["Stops", "9"], ["Openings", "15"]],
     wgslLines: "Grand Canyon · HABS AZ-11",
