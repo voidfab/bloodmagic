@@ -1,6 +1,6 @@
 # Package catalog
 
-489 libraries and 27 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+490 libraries and 34 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -8,7 +8,7 @@
 
 ## Core logic
 
-205 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
+206 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
 
 ### App foundations
 
@@ -284,6 +284,7 @@
 | [`bm_build_dag`](libs/core/bm_build_dag/) | Experimental | Content-addressed build graph |
 | [`bm_workflow_fsm`](libs/core/bm_workflow_fsm/) | Experimental | Durable workflows with retries and compensation |
 | [`bm_cron_sched`](libs/core/bm_cron_sched/) | Experimental | Cron expressions, jitter and maintenance windows |
+| [`bm_semver_release`](libs/core/bm_semver_release/) | Experimental | SemVer 2.0 ranges, Conventional Commits parsing and release bump calculation |
 
 ## Interface
 
@@ -662,7 +663,7 @@
 
 ## Integration and tools
 
-29 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+36 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -702,3 +703,10 @@
 | [`bm_bench_gate`](tools/bm_bench_gate/) | Tool | Run statistical microbenchmarks with regression budget gates |
 | [`bm_repo_pulse`](tools/bm_repo_pulse/) | Tool | Compute workspace dependency graphs, blast radii and minimal test commands |
 | [`bm_agent_doctor`](tools/bm_agent_doctor/) | Tool | Diagnose Blood toolchains, cache floors, starter packs and workspace health |
+| [`bm_session_replay`](tools/bm_session_replay/) | Tool | Replay agent and build TSV session logs as ASCII and SVG flamegraphs with regression-budget diff gating |
+| [`bm_patch_cli`](tools/bm_patch_cli/) | Tool | Diff files with Myers or Patience, apply unified patches and sync binary rsync deltas |
+| [`bm_route_check`](tools/bm_route_check/) | Tool | Audit .gitignore files and monorepo path-route manifests for unrouted or shadowed rules |
+| [`bm_cron_sim`](tools/bm_cron_sim/) | Tool | Simulate cron and systemd schedules, quiet windows, jitter and fleet collisions |
+| [`bm_asset_tag_cli`](tools/bm_asset_tag_cli/) | Tool | Generate industrial QR v1-v6, Code128-B and hardware asset-tag plates in ASCII, SVG and PPM |
+| [`bm_release_plan`](tools/bm_release_plan/) | Tool | Plan SemVer releases, lint Conventional Commits and solve dependency version ranges |
+| [`bm_env_audit`](tools/bm_env_audit/) | Tool | Audit layered TOML and .env configs for schema errors, secret exposures and drift |
