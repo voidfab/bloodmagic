@@ -48,6 +48,29 @@ The desk samples 160 evenly spaced times per period and centres the path, preser
 
 For a component without a desk, `bm_motion_desk.read_path_csv(bytes)` returns fitted points and the original duration. Pass these to `bm_motion_choreo.sample_loop` or pass the points as the path of a `Flight`. Already have evenly spaced positions? Use `bm_motion_choreo.fit_loop`, then `pack_loop` and `unpack_loop` for a compact 16-bit guide. Omit the duplicate endpoint for these calls.
 
+## Feed an open desk from your app
+
+Pass one loop of evenly spaced positions to the desk. Use 3 to 256 samples and omit the repeated endpoint. Call this when the recording changes. Keep painting with the same desk on each frame.
+
+```blood
+fn conduct(mut desk:bm_motion_desk.Desk,
+           samples:[bm_motion_choreo.Point2D],period:f64) -> bool {
+    let .Some(guide)=bm_motion_choreo.fit_loop(samples) else {return false}
+    if !desk.set_path(guide,period) {return false}
+    let preset=bm_motion_desk.Motion {
+        duration:0.48,bend:0.14,guide:0.18,stagger:0.025
+    }
+    if !desk.set_timing(preset) {return false}
+    desk.arrange(.Layers)
+    desk.select(2)
+    true
+}
+```
+
+`set_path` expects coordinates between −1 and +1 on each axis. `fit_loop` handles the conversion from your units. The desk restarts the loop at zero and keeps the current layout, timing and trail settings. If you replace a path during a transfer, the next movement starts from the player's last position and velocity. Invalid samples or a nonpositive period leave the current path and Undo intact.
+
+Use `desk.timing()` to read the sliders. `set_timing` accepts duration from 0.18 to 1.40 seconds, bend from −0.42 to 0.42, guide from 0 to 0.32 and stagger from 0 to 0.16 seconds. An invalid preset changes nothing. A valid preset applies to the next transfer. An active flight keeps its timing.
+
 ## Put two panels and a player in an app
 
 Add `bm_motion_choreo`, `bm_surface_motion`, `bm_folio` and `bm_surface` to the package. Keep a `MotionScene.new(3)` and a `Stack.new(width,height)` alongside your board. Check that the stack was created and call `stack.resize` when the canvas changes size. The stack shares the board's typefaces and reuses one scratch canvas for all three surfaces.
