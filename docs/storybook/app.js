@@ -112,6 +112,7 @@
     { slug: "web_mech_aero", title: "Smoke Tunnel", pkg: "bm_lbm_cfd", desc: "Drag a wing until the air lets go, spin a cylinder, or draw your own shape. Lift, drag and shedding are plotted against theory and experiment." },
     { slug: "web_quantum_sim", title: "Entangled", pkg: "bm_qubit_sim", desc: "Drag gates onto the wires to link qubits, measure one, and see what it settles for the others. A Bell test counts the results and compares them with the classical limit." },
     { slug: "web_vision_cv", title: "Vision, CV & Document Studio", pkg: "bm_cv_edges", desc: "Zero-alloc Canny/Harris/Shi-Tomasi/FAST-9, Otsu/Morph/Union-Find CCL & bit-exact Meijster EDT, Hartley-DLT RANSAC + 2D FFT Phase Correlation, 5-op HDR/CLAHE/Bilateral/CIEDE2000, ISO QR/1D barcodes & %PDF-1.4 xref." },
+    { slug: "web_threshold", title: "Threshold", pkg: "bm_threshold", desc: "Travel from the South Rim through the depot survey to a single door or camera. Step inside the film to explore." },
     { slug: "web_daybreak", title: "Daybreak", pkg: "bm_path_dial", desc: "Turn a contour into a dial, cast shadows over Mount St. Helens and play the 17 sections." },
     { slug: "web_motion_workshop", title: "Motion Desk", pkg: "bm_motion_desk", desc: "Pass a player between moving windows. Draw a loop, tune the timing and export the motion as Blood." },
     { slug: "web_sacred_geometry", title: "Sacred Geometry", pkg: "bm_sacred", desc: "Unfold six geometric figures and record a gesture that travels between them." },
@@ -219,7 +220,8 @@
     if (slug === "web_blueprint_studio") query.set("site", "campus");
     if (state.edges !== "square") query.set("edges", state.edges);
     if (resolvedTheme().reduced) query.set("reduced", "1");
-    return `../${slug}/index.html${query.size ? "?" + query : ""}`;
+    const entry = slug === "web_blueprint_studio" ? "desk.html" : "index.html";
+    return `../${slug}/${entry}${query.size ? "?" + query : ""}`;
   }
 
   function fnv1aHex(bytes) {
