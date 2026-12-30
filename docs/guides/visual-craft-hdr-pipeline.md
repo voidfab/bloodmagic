@@ -39,6 +39,7 @@ The reusable optical stage splits responsibility cleanly between deterministic B
 | `13` Relic Compass | 3D relief-lit bloodstone copperplate astrolabe, orbiting key-light, counter-rotating Vernier rings & baroque scrolls (`4.9 ms` @ `756×1344`) | **Shipped** (`study_13_relic_compass.wgsl`) |
 | `14` Crimson Crest | Original obsidian-and-ruby telemetry sheet, metallic bevels, counter-rotating halos, arch filigree & molten drips (`2.6 ms` @ `768×1076`) | **Shipped** (`study_14_crimson_crest.wgsl`) |
 | `15` Hypnotic Spiral | `8× N-Rooks` liquid-mercury brushed-chrome 2-arm tunnel with anisotropic dual-lobe sheen & core AA (`3.5 ms` @ `1000×1000`) | **Shipped** (`study_15_hypnotic_spiral.wgsl`) |
+| `66` What the Birds Know | Birds settle on an animal that is never drawn, in a field of wheat, and leave it one by one; few of them fly at once, so that each stays crisp and the bright sky between them does not flash (`720×1280`) | **Shipped** (`birds_paint.blood`) |
 
 ## Tier 3 — Lower-Level Blood & Engine Capability Roadmap
 
