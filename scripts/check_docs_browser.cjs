@@ -117,6 +117,7 @@ const SOUND = {
   web_kinetic_board: { keys: ["m"] },
   web_lidar_scan: { keys: ["m"] },
   web_patch_bay: { keys: ["m"] },
+  web_sacred_geometry: { keys: ["m"] },
   web_sigint_sdr: { keys: ["m"] },
   web_sparse_pde: { keys: ["s"] },
   web_synth_rig: { keys: ["a"] },
@@ -263,6 +264,10 @@ async function main() {
               const label = document.querySelector("[data-blood-live]")?.textContent;
               return document.body.hasAttribute("data-ready") &&
                 label?.startsWith(["BLACKPINE,", "MERIDIAN,", "CASCADE 17,", "ST. HELENS,", "RELAY,"][index]);
+            }
+            if (document.querySelector('canvas[data-blood="./geometry.wasm"]')) {
+              const label = document.querySelector("[data-blood-live]")?.textContent;
+              return label?.startsWith(["Seed of Life.", "Vesica piscis.", "Star tetrahedron.", "Golden spiral.", "Hopf fibration.", "Metatron's cube."][index]);
             }
             if (document.querySelector('canvas[data-blood="./signals.wasm"]')) {
               const label = document.querySelector("[data-blood-live]")?.textContent;

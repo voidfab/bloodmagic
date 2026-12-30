@@ -1,6 +1,6 @@
 # Package catalog
 
-479 libraries and 21 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+480 libraries and 21 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -286,7 +286,7 @@
 
 ## Interface
 
-97 packages in `libs/ui`: components, editors, charts and complete workspaces.
+98 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -360,7 +360,8 @@
 | --- | --- | --- |
 | [`bm_timeline`](libs/ui/bm_timeline/) | App | Keyframes, easing curves and clips |
 | [`bm_motion_machine`](libs/ui/bm_motion_machine/) | Experimental | Interactive animation state machines |
-| [`bm_motion_choreo`](libs/ui/bm_motion_choreo/) | Experimental | Shared-element motion and staggered cascades |
+| [`bm_motion_choreo`](libs/ui/bm_motion_choreo/) | Experimental | Shared-element motion, cascades, travelling waves and local clocks |
+| [`bm_sacred`](libs/ui/bm_sacred/) | Experimental | Play geometric figures and record gestures that bend time |
 | [`bm_kinetic_type`](libs/ui/bm_kinetic_type/) | Experimental | Animated typography |
 | [`bm_optical_stage`](libs/ui/bm_optical_stage/) | Experimental | 3D stage, orbital camera and picking |
 | [`bm_lumen_hud`](libs/ui/bm_lumen_hud/) | Experimental | Glass HUD and anchored callouts |
