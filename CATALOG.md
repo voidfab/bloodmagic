@@ -1,6 +1,6 @@
 # Package catalog
 
-489 libraries and 31 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+490 libraries and 31 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -8,7 +8,7 @@
 
 ## Core logic
 
-205 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
+206 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
 
 ### App foundations
 
@@ -284,6 +284,7 @@
 | [`bm_build_dag`](libs/core/bm_build_dag/) | Experimental | Content-addressed build graph |
 | [`bm_workflow_fsm`](libs/core/bm_workflow_fsm/) | Experimental | Durable workflows with retries and compensation |
 | [`bm_cron_sched`](libs/core/bm_cron_sched/) | Experimental | Cron expressions, jitter and maintenance windows |
+| [`bm_semver_release`](libs/core/bm_semver_release/) | Experimental | SemVer 2.0 ranges, Conventional Commits parsing and release bump calculation |
 
 ## Interface
 

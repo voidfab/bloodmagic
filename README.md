@@ -5,7 +5,7 @@
 **Build interfaces, instruments and worlds in [Blood](https://github.com/anomalyco/blood).**
 
 <!-- count:begin (generated from catalog/ by bm_catalog) -->
-489 libraries for UI, graphics, audio, maps and science.
+490 libraries for UI, graphics, audio, maps and science.
 <!-- count:end -->
 Native on macOS with Metal. Small WebAssembly modules in the browser.
 
@@ -212,7 +212,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 403 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 489 libraries and 31 tools.
+The other 404 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 490 libraries and 31 tools.
 <!-- packages:end -->
 
 ## Native examples
