@@ -43,6 +43,7 @@ The reusable optical stage splits responsibility cleanly between deterministic B
 | `66` What the Birds Know | Birds settle on an animal that is never drawn, in a field of wheat, and leave it one by one; few of them fly at once, so that each stays crisp and the bright sky between them does not flash (`720×1280`) | **Shipped** (`birds_paint.blood`) |
 | `70` Sixteen Stitches | Woollen twill as a height field, thread laid along curves, and a tear with stepped edges; full detail only near the tear (about `7 ms` at most @ `1440×2560`, drawn at `720×1280`) | **Shipped** (`stitches_paint.blood`) |
 | `71` The Outline | Water as a height field that bends the lights behind it, steam, and a hand shaded by its distance from the glass (about `11 ms` at most @ `1440×2560`, drawn at `720×1280`) | **Shipped** (`outline_paint.blood`) |
+| `80` A Clock You Can't Leave | A room whose light is traced once: half-size indirect light evened out along true edges, then the lamp sharp; the clock, its glass and the night are drawn in every frame at `1440×2560` | **Shipped** (`clock_paint.blood`) |
 
 ## Tier 3 — Lower-Level Blood & Engine Capability Roadmap
 
