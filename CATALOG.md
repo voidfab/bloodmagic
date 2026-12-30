@@ -1,6 +1,6 @@
 # Package catalog
 
-495 libraries and 43 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+495 libraries and 44 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -668,7 +668,7 @@
 
 ## Integration and tools
 
-45 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+46 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -724,3 +724,4 @@
 | [`bm_otel_slo`](tools/bm_otel_slo/) | Tool | Industrial Prometheus/OpenMetrics, W3C traceparent & SRE SLO burn-rate CLI |
 | [`bm_webhook_cli`](tools/bm_webhook_cli/) | Tool | Industrial GitHub/Stripe/Slack webhook HMAC & JWT HS256/EdDSA verifier CLI |
 | [`bm_proto_inspect`](tools/bm_proto_inspect/) | Tool | Industrial Protobuf v3 wire dissector & .proto schema validator CLI |
+| [`bm_jq`](tools/bm_jq/) | Tool | Industrial JSON query, projection, table & CI assertion CLI over bm_json_query |
