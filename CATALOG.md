@@ -1,6 +1,6 @@
 # Package catalog
 
-491 libraries and 38 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+492 libraries and 38 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -8,7 +8,7 @@
 
 ## Core logic
 
-207 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
+208 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
 
 ### App foundations
 
@@ -132,6 +132,7 @@
 | [`bm_asn1_x509`](libs/core/bm_asn1_x509/) | Experimental | ASN.1 DER and X.509 inspection |
 | [`bm_cbor_cose`](libs/core/bm_cbor_cose/) | Experimental | CBOR and COSE messages |
 | [`bm_policy_eval`](libs/core/bm_policy_eval/) | Experimental | Role and attribute access rules with explicit deny |
+| [`bm_sbom_license`](libs/core/bm_sbom_license/) | Core | Pure SPDX/CycloneDX SBOM, license-policy evaluator & supply-chain pin auditor |
 | [`bm_token_claims`](libs/core/bm_token_claims/) | Experimental | JWT and JWS parsing and claim checks |
 
 ### Media, vision and codecs
