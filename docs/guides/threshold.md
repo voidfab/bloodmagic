@@ -1,6 +1,6 @@
 # Threshold
 
-[Watch the film](../web_threshold/?film=1) · [Explore the survey](../web_threshold/) · [Walk the Seattle waterfront](../web_threshold/?site=seattle&play=1) · [Open the original drawing](../web_blueprint_studio/desk.html?view=depot)
+[Watch the film](../web_threshold/?film=1) · [Explore the survey](../web_threshold/) · [Walk the Seattle waterfront](../web_threshold/?site=seattle&play=1) · [Fly over Mount St. Helens](../web_threshold/?site=crater&play=1) · [Open the original drawing](../web_blueprint_studio/desk.html?view=depot)
 
 The little patch of light inside the keyhole is the Grand Canyon. Follow the railway to the station, lift the residence off the waiting room, then find the same door in a century-old plan. The last stop leads back through the lock.
 
@@ -45,7 +45,7 @@ In [the live studio](../web_threshold/), begin with **T** or the target tag. Cho
 | O, E | Open a plan or map, or pass a copy of the plan to Blueprint Studio on the web. |
 | H | Hide or show the controls. |
 
-The [depot](../web_threshold/?focus=depot) and [Seattle practice site](../web_threshold/?site=seattle&focus=1) have nine stops. The [St. Croix Island Light](../web_threshold/?site=st-croix) drawing begins at its surveyed storeys. Plans with no recognised local terrain or supplied map stay on the building. They never borrow an unrelated landscape.
+The [depot](../web_threshold/?focus=depot), [Seattle waterfront](../web_threshold/?site=seattle&focus=1) and [Mount St. Helens](../web_threshold/?site=crater) have nine stops. The [St. Croix Island Light](../web_threshold/?site=st-croix) drawing begins at its surveyed storeys. Plans with no recognised local terrain or supplied map stay on the building. They never borrow an unrelated landscape.
 
 ## From public records to a working drawing
 
@@ -64,6 +64,32 @@ Village geometry © [OpenStreetMap contributors](https://www.openstreetmap.org/c
 3. For a local file, use **O** and choose a BloodMagic `.blueprint.json` with at least one supported placement. Threshold accepts up to 16 MiB and 30,000 assembled spans. Saving the plan returns its original bytes. A failed import leaves the active drawing available.
 4. To add streets, give the drawing a site control in the editor. The control ties a plan position in metres to WGS 84 longitude and latitude with a bearing for the positive drawing Y axis. Open the plan, then a vector PMTiles archive containing the site. Try the [practice drawing](../web_threshold/data/pier.blueprint.json) and [Seattle map](../web_map_studio/data/streets/seattle.pmtiles).
 5. The neighbourhood reader uses up to 25 tiles near zoom 16, within the archive’s supported range of zooms 13 through 19. The central tile needs recognised vector data. The file limit is 16 MiB, with an 8 MiB decoded tile budget and a 320,000-vertex guard. A raster archive or a map that misses the control cannot supply a district.
+
+## Follow a laser return into a drawing
+
+[Mount St. Helens](../web_threshold/?site=crater&play=1) follows one point, from a 1,200 m square of measured terrain into a three-level instrument shelter. The shelter and its 20 placements are a training model. Its location on the mountain is illustrative.
+
+1. Start at the [crater rim](../web_threshold/?site=crater&section=1). Drag the section to cut the terrain. The trace follows the selected grid row. The height readout samples that row at the control column. End the cut to see the full surface.
+2. At [Aerial](../web_threshold/?site=crater&focus=aerial), a USDA NAIP photograph rests on the same USGS elevation samples. The image has 0.6 m output pixels. Its projection differs from the terrain grid. See the [registration and source files](../web_threshold/data/README.md#mount-st-helens).
+3. At [LiDAR](../web_threshold/?site=crater&focus=lidar), all 111,554 returns in the extract rise above the terrain. The vertical line shows the display offset. Follow record 55,945 back down. The grid around the [shelter](../web_threshold/?site=crater&focus=site) joins the original elevation samples.
+4. Step in twice to unstack the roof and array. Look for **CAM-01** on the [plan](../web_threshold/?site=crater&focus=plan). Its mark lifts to its mounting height as the camera turns. [Separate the lens](../web_threshold/?site=crater&focus=lens&parts=1), then use **Enter lens** to return to the rim. Use **T** to try the same route with another placement.
+
+The five extra files are requested only when you choose this site or open an edited copy bearing its sample control. Press **Escape** to cancel. A failed request leaves the previous drawing available.
+
+## Bring a survey
+
+Add files one at a time with **O**. Each file stays local and can be at most 16 MiB. The plan supplies the site control. The survey files are separate inputs and remain outside the saved plan.
+
+| Order | Input | What happens |
+| --- | --- | --- |
+| 1 | A calibrated `.blueprint.json` with a site control and a placement | The control gives a geographic position and the clockwise bearing of drawing +Y from true north. |
+| 2 | Elevation GeoTIFF | An orthogonal, square window of up to 1,537 × 1,537 original cells is read around the control, limited to 30 km on its longer axis. Include valid heights there and declare metres or feet. |
+| 3 | Optional RGB or RGBA GeoTIFF | Up to 6 megapixels. The image must cover the control. It is registered to terrain pixel centres. The relief shows through gaps. |
+| 4 | Optional LAS or gzip LAS | Choose a matching projected grid with NAVD88 heights in metres and at most 320,000 records. The expanded file must fit 16 MiB. The reader omits noise, withheld returns and points outside the grid. |
+
+The elevation reader accepts geographic WGS 84, Web Mercator and supported UTM grids. NAD83 without an explicit realization and epoch uses an approximate horizontal tie. The survey keeps its own vertical reference. The site control establishes the local ground zero. Replacing the terrain also clears the previous image and returns. If you add a city archive to the same plan, the route passes from relief to the neighbourhood at the third stop.
+
+A [training drawing](../web_threshold/data/rim.blueprint.json) and the [sample layers](./field-survey.md#mount-st-helens-data) make a useful first test. To repeat the complete registration including the project-specific datum declaration, choose the built-in Mount St. Helens site.
 
 ## Use the same motion in other studios
 
@@ -87,13 +113,18 @@ Run at the repository root with Blood 0.0.26. The native example and the page sh
 blood run threshold.main
 blood run threshold.main -- --query '?focus=detail&target=A-01'
 blood run threshold.main -- --open docs/web_threshold/data/pier.blueprint.json --tiles docs/web_map_studio/data/streets/seattle.pmtiles
-blood run bm_wasm_build.main -- threshold_surface
+blood run threshold.main -- --query '?site=crater&focus=lidar'
+blood run threshold.main -- --open plan.blueprint.json --terrain surface.tif --image ortho.tif --laser points.las
+blood run bm_wasm_build.main -- threshold_surface atlas_entry
+blood run bm_threshold_data.main -- --portable crater > threshold.html
 
 blood build threshold.main --release --opt 3 -o /tmp/threshold
 /tmp/threshold --film --at 50 --png --width 1920 --height 1080 > optical-study.png
 /tmp/threshold --tour --profile --fps 20 --count 881 --width 1280 --height 720 > tour.csv
 ```
 
+Open `threshold.html` directly in a browser. This copy embeds all four public sites, the current WASM build, fonts, file notices and the shared loader. The drawing editor and links to the original records require the hosted pages. Use **Save plan** to take an edited copy with you. The optional starting point is `canyon`, `seattle`, `st-croix`, `crater` or `film`.
+
 `--film --frames` writes deterministic RGBA8 frames to standard output. `--score` writes the original score. `--tour` uses the interactive camera. For a smaller study try `--study door` or `--study camera`. Frame export keeps full terrain sampling. During interactive travel, larger windows can shade the relief and the moving aperture at half the linear resolution. The application redraws the stopped view at full detail.
 
-For an application, put a [Flight](../api/bm_scale_motion.html) beside the view state. Save the camera on the first inward step. Call `step` for input and `sample` once per frame, then project from the saved camera using the returned fractional position. At zero, restore the bookmark. Use `clear` on direct manipulation and `hidden` when the host suspends the window. The [Threshold API](../api/bm_threshold.html) adds a nine-stop survey and an absolute film clock.
+For an application, put a [Flight](../api/bm_scale_motion.html) beside the view state. Save the camera on the first inward step. Call `step` for input and `sample` once per frame, then project from the saved camera using the returned fractional position. At zero, restore the bookmark. Use `clear` on direct manipulation and `hidden` when the host suspends the window. Use `View.follow` to keep a feature on a straight screen path through a turn, even when its projected floor turns edge-on. The [Threshold API](../api/bm_threshold.html) adds a nine-stop survey and an absolute film clock.

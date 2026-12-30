@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MIT
+namespace bm_threshold
+
+// A square of native pixel centres tied to a plan. No resampling in
+// plan space. Account for map scale and grid convergence once at the
+// control, then carry the camera through the two coordinate systems.
+struct RegistrationError {reason:str}
+
+@derive(Copy)
+struct LocalGrid {
+    grid:bm_survey_control.Projection
+    at:bm_geo.XY
+    width:f64
+    height:f64
+    // Heading of grid east, measured from true east.
+    angle:f64
+    approx:bool
+}
+
+fn registration(r:bm_geotiff.Reference,p:bm_blueprint.Control,survey:bool) -> LocalGrid fails {RegistrationError} {
+    let code=r.epsg
+    let approx=code==4269 || (code>=26901 && code<=26919) || (code>=6328 && code<=6348)
+    // The field sample declares NAD83(2011) at epoch 2010. Generic
+    // NAD83 uploads keep their tagged code, using GRS80 without a
+    // realization or epoch shift. Do not silently relabel their datum.
+    let source=if code==4269 {4326u32} else {code}
+    let epoch:Option<f64>=if survey {.Some(2010.0)} else {.None}
+    let .Some(proj)=bm_survey_control.Projection.open(source,epoch,true,true) else {
+        fail RegistrationError {reason:"Use geographic WGS 84 or NAD83, Web Mercator or UTM"}
+    }
+    let location=bm_geo.LonLat {lon:p.lon,lat:p.lat}
+    let .Some(q)=proj.projected(location) else {fail RegistrationError {reason:"The plan is outside this projection"}}
+    let t=r.transform
+    let .Some(at)=t.pixel(q) else {fail RegistrationError {reason:"Missing pixel transform"}}
+    let .Some(a)=proj.geographic(t.world(at.x-0.5,at.y)) else {fail RegistrationError {reason:"Invalid raster column"}}
+    let .Some(b)=proj.geographic(t.world(at.x+0.5,at.y)) else {fail RegistrationError {reason:"Invalid raster column"}}
+    let .Some(c)=proj.geographic(t.world(at.x,at.y-0.5)) else {fail RegistrationError {reason:"Invalid raster row"}}
+    let .Some(d)=proj.geographic(t.world(at.x,at.y+0.5)) else {fail RegistrationError {reason:"Invalid raster row"}}
+    let .Some(x)=a.ground_step(b) else {fail RegistrationError {reason:"Invalid column vector"}}
+    let .Some(y)=c.ground_step(d) else {fail RegistrationError {reason:"Invalid row vector"}}
+    let dx=std.f64.hypot(x.x,x.y)
+    let dy=std.f64.hypot(y.x,y.y)
+    if !(dx>=0.01 && dy>=0.01 && dx<=1000.0 && dy<=1000.0 && dx<4.0*dy && dy<4.0*dx) ||
+        std.f64.abs(x.x*y.x+x.y*y.y)>0.0001*dx*dy || x.x*y.y>=x.y*y.x {
+        fail RegistrationError {reason:"Use orthogonal grid axes and a resolution of 1 cm to 1 km"}
+    }
+    LocalGrid {grid:proj,at,width:dx,height:dy,angle:std.f64.atan2(x.y,x.x),approx:approx && !survey}
+}
+
+@derive(Copy)
+struct Spot {x:f32,y:f32,z:f32,power:f32}
+
+struct Relief {
+    surface:Ground
+    bearing:f64
+    tie:bm_scale_motion.Place
+    mark:f64
+    // Height is measured in the DEM vertical reference, separate from
+    // the ellipsoid height that a plan may supply for its site control.
+    epsg:u32
+    vertical:u32
+    approx:bool
+    step:f64
+    span:f64
+    spots:Vec<Spot>=[]
+    ortho:Vec<u32>=[]
+    origin:bm_geo.XY
+    transform:bm_geo.GeoTransform
+    projection:bm_survey_control.Projection
+    survey:bool=false
+    image_survey:bool=false
+    scan_survey:bool=false
+}
+
+fn crop_pixel(p:f64,n:u64,limit:u64) -> u64 {
+    if p.to_u64()<=n/2 {return 0}
+    std.num.min(limit-n,p.to_u64()-n/2)
+}
+
+fn interval_for(span:f64) -> f64 {
+    let a=0.1f64
+    while a*45.0<span {a*=10.0}
+    if span>22.0*a {return a*2.0}
+    if span<8.0*a {return a*0.5}
+    a
+}
+
+fn register_grid(p:bm_blueprint.Control,bytes:[u8],known:bool=false) -> Relief fails {RegistrationError} {
+    if bytes.len>16777216 {fail RegistrationError {reason:"Choose a GeoTIFF up to 16 MiB"}}
+    let .Ok(src)=try bm_geotiff.elevation(bytes) else {
+        fail RegistrationError {reason:"Choose a single elevation band in a GeoTIFF"}
+    }
+    let r=src.reference
+    let .Some(metres)=r.metres() else {fail RegistrationError {reason:"Declare a vertical unit in metres or feet"}}
+    let w=src.width()
+    let h=src.height()
+    if known && (w!=1200 || h!=1200 || r.epsg!=26910 || r.vertical!=5703 || r.transform.column.x!=1.0 ||
+        r.transform.row.y!= -1.0 || r.transform.row.x!=0.0 || r.transform.column.y!=0.0 ||
+        std.f64.abs(r.transform.origin.x-561900.0)>0.001 || std.f64.abs(r.transform.origin.y-5116100.0)>0.001) {
+        fail RegistrationError {reason:"Unexpected crater survey"}
+    }
+    let reg=registration(r,p,known)?
+    let pixel=reg.at
+    if !(pixel.x>=0.5 && pixel.x<=w.to_f64()-0.5 && pixel.y>=0.5 && pixel.y<=h.to_f64()-0.5) {
+        fail RegistrationError {reason:"The elevation raster misses this site control"}
+    }
+    let max_n=std.num.min(1537u64,1u64+(30000.0/std.f64.max(reg.width,reg.height)).to_u64())
+    let n=std.num.min(max_n,std.num.min(w,h))
+    if n<16 {fail RegistrationError {reason:"Use a grid of at least 16 by 16 cells"}}
+    let x=crop_pixel(pixel.x,n,w)
+    let y=crop_pixel(pixel.y,n,h)
+    let window=bm_geotiff.Window {x,y,width:n,height:n}
+    let .Ok(z)=try src.read_f32(bytes,window) else {fail RegistrationError {reason:"Cannot decode this elevation window"}}
+    let low=1.0e10f64
+    let high= -1.0e10f64
+    let places=0u64
+    for i in 0u64..z.len() {
+        let v=z[i].to_f64()*metres
+        if v!=v {continue}
+        if v< -12500.0 || v>20000.0 {fail RegistrationError {reason:"Check the elevation units and missing value tag"}}
+        z[i]=v.to_f32()
+        low=std.f64.min(low,v)
+        high=std.f64.max(high,v)
+        places+=1
+    }
+    if places<4 {fail RegistrationError {reason:"The elevation window is empty"}}
+    let dx=reg.width
+    let dy= -reg.height
+    let west=(x.to_f64()+0.5-pixel.x)*dx
+    let north=(y.to_f64()+0.5-pixel.y)*dy
+    let surface=Ground {n,west,north,dx,dy,low,high,z:move z,ink:Vec.filled(n*n,0u32),
+        local:true,interval:interval_for(high-low)}
+    let mark=surface.height(0.0,0.0)
+    if !std.f64.is_finite(mark) {fail RegistrationError {reason:"No measured elevation at the site control"}}
+    surface.light()
+    let span=std.f64.max(dx,-dy)*(n-1).to_f64()
+    let angle=p.bearing*PI/180.0+reg.angle
+    let bearing=angle-2.0*PI*std.f64.round(angle/(2.0*PI))
+    let tr=r.transform
+    tr.origin=r.transform.world(x.to_f64(),y.to_f64())
+    Relief {surface:move surface,mark,bearing,transform:tr,projection:reg.grid,survey:known,tie:east(p.x,p.y,0.0),step:dx,span,
+        epsg:r.epsg,vertical:r.vertical,approx:reg.approx,origin:r.transform.world(pixel.x,pixel.y)}
+}
+
+/// Attach a registered elevation grid without altering the drawing or
+/// any loaded vector neighbourhood. Validation precedes the first edit.
+pub fn Studio.add_terrain(mut s:Studio,data:[u8]) -> bool {
+    if s.project.original {s.message("Open a local plan with a site control first");return false}
+    let .Some(c)=s.project.control else {s.message("This plan has no site control");return false}
+    let g=try {register_grid(c,data)?} catch {RegistrationError {reason}=>{s.message(reason);return false}}
+    let approx=g.approx
+    s.stop_input()
+    s.invalidate()
+    s.project.relief=.Some(move g)
+    s.project.example=0
+    s.ui=Controls {quiet:s.ui.quiet}
+    s.neutral()
+    let _=s.seek(0.0)
+    s.message(if approx {"Terrain added   /   Approximate NAD83 tie"} else {"Terrain registered to the plan"})
+    true
+}

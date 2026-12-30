@@ -990,14 +990,14 @@ let stats = window.envelope(t, v, mut bins)`
     cmdId: 99,
     name: "Threshold",
     primitive: "bm_threshold + bm_scale_motion",
-    wasmSize: "2.10 MiB",
-    wasmBytes: "2,206,202 B",
+    wasmSize: "2.22 MiB",
+    wasmBytes: "2,329,670 B",
     summary: "Terrain · Survey · Architecture",
     metrics: [["Stops", "9"], ["Openings", "15"]],
     wgslLines: "Grand Canyon · HABS AZ-11",
     href: "./web_threshold/",
-    tagline: "Follow the rails from the South Rim to the waiting room. Step inside a film frame to examine the floor drawing, the brass lock or a simulated camera.",
-    guarantees: "Blood surface · USGS terrain · Library of Congress drawings · Local plans",
+    tagline: "Step inside the Grand Canyon film to find a brass lock. Choose Mount St. Helens to follow a laser return to a camera on a training model.",
+    guarantees: "Blood surface · USGS terrain · Library of Congress drawings · Local plans, GeoTIFF and LAS",
     code: `fn travel(mut scene:bm_threshold.Studio,
           inward:bool) -> bool {
     scene.cycle(inward)
