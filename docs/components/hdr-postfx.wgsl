@@ -208,7 +208,7 @@ fn agx_tonemap(color: vec3<f32>) -> vec3<f32> {
   return clamp(pow(max(val, vec3<f32>(0.0)), vec3<f32>(2.2)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// Blender canonical AgX CDL look (u3.w: 0=Default, 1=Punchy, 2=Golden).
+// Canonical AgX CDL look (u3.w: 0=Default, 1=Punchy, 2=Golden).
 fn apply_agx_look(c: vec3<f32>, look_code: f32) -> vec3<f32> {
   if (look_code > 1.5) {
     let p = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));

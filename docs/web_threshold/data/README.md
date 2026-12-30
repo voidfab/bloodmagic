@@ -4,6 +4,17 @@
 
 The scene uses three separate sources. The footprint ties them together approximately. The reconstruction is intended for illustration and interaction. Do not use it to locate equipment or set out construction.
 
+## Music
+
+[South Rim](south-rim.flac) plays in the Grand Canyon film. [Snowline](snowline.flac) plays on Mount St. Helens. Its glass tones follow 128 elevations along the CAM-01 sightline. Both pieces run for 80 seconds. Blood synthesises the strings, felt piano and percussion and renders the room response. The scores include no third-party recordings. The source is in the [Threshold example](https://github.com/voidfab/bloodmagic/tree/main/examples/threshold/src). Both stereo files use 16-bit samples at 48 kHz.
+
+```sh
+blood run threshold.main -- --score > south-rim.wav
+ffmpeg -i south-rim.wav -map_metadata -1 -sample_fmt s16 -compression_level 8 south-rim.flac
+blood run threshold.main -- --query '?site=crater&view=sightline' --score > snowline.wav
+ffmpeg -i snowline.wav -map_metadata -1 -sample_fmt s16 -compression_level 8 snowline.flac
+```
+
 ## Architecture
 
 The [Library of Congress HABS AZ-11 record](https://www.loc.gov/pictures/item/az0025/) and its [drawing and photograph index](https://tile.loc.gov/storage-services/master/pnp/habshaer/az/az0000/az0025/data/az0025cap.pdf) identify the Grand Canyon Railroad Depot, Coconino County, Arizona. See the collection record for the rights advisory and full credits. The files here are reduced study copies.
@@ -55,4 +66,21 @@ The tool writes three files into the existing output directory. Add `--plan` aft
 850b9199cd6b0bb64df941d87616ce0d9c19a9da5f559f4738d72845335a2478  USGS_13_n37w113.tif
 ceae103d1b7c0aea21f1d70675a8fc380ff8106778afdfc016087203f3d7b51b  village.osm
 894bf868cf69de98883ff6d2e055edaa994433eeb455c42df9a212ae753b4f17  008769.jpg
+```
+
+## Mount St. Helens
+
+The [Rim 55945 drawing](rim.blueprint.json) is an original training model. No installation or live camera is implied. The placement uses the point labelled **LiDAR 55945** in [rim-utm.csv](../../web_map_studio/data/rim-utm.csv). The record number counts from one. It corresponds to index 55,944 in the [LAS extract](../../web_map_studio/data/rim.las.gz), at easting 562499.48 m, northing 5115502.53 m and height 2498.79 m.
+
+The survey uses the same [USGS and USDA extracts, project report and source links](../../guides/field-survey.md#mount-st-helens-data) as Map Atlas. The [USGS DEM](../../web_map_studio/data/rim-elevation.tif) retains the distributed EPSG 26910 tag. For this project the declared horizontal frame is NAD83(2011) / UTM zone 10N, EPSG 6339, epoch 2010.00. The heights use NAVD88 metres and GEOID12B. The [NAIP image](../../web_map_studio/data/rim-aerial.jpg) and [world file](../../web_map_studio/data/rim-aerial.jgw) use EPSG 32610. Transforming the point places it at column 996.919, row 995.060 in the image, measured from the outer top-left corner.
+
+The control fixes drawing (0, 0) to this horizontal position with +Y at 21° clockwise from north. The drawing stands on the interpolated DEM at its control. The LAS elevation is a separate observation. Vertical relief and laser separation vary for display and settle to their native scale as the model arrives. The optical groups and door hardware are illustrative.
+
+[Far](rim-far.geojson) and [near](rim-near.geojson) are two simulated sightlines saved from CAM-01 in Threshold. The far measurement uses the mount's original orientation. The near measurement uses a narrower field of view and a different bearing. Both stop at the first crossing of the interpolated grid. The [field kit](../../guides/threshold.md#rebuild-the-crater-from-separate-files) includes both files.
+
+Regenerate the plan from the checked-in survey at the repository root.
+
+```sh
+blood run bm_threshold_data.main -- --observatory > rim.blueprint.json
+cmp rim.blueprint.json docs/web_threshold/data/rim.blueprint.json
 ```

@@ -6,6 +6,16 @@ Start at [Tower Road in Storybook](../storybook/?story=bm_map_signals). Choose *
 
 In the web recorder choose **Export → All flight strips** for a survey or **Export → Open selected rows** for devices to [save a view or annotate a return](./workspace.md). A public example opens at the selected time. For a local survey, confirm sending the entire file to a same-site tab. For a device recording, choose which rows and optional location or camera data to transfer.
 
+## From a radar return to the ground
+
+At [Tower Road](../web_signals_studio/) or [N 75th St](../web_signals_studio/?event=boulder) choose **Closer** repeatedly. **Shift + Page Down** does the same. The stack separates tilts in acquisition order. Open the selected sweep and then a single gate. Each row is a recorded ray. Each column is a gate along that ray. A dash means no return. A measured zero remains 0.0 dBZ. The readout uses the ray elevation and reports beam height above the antenna.
+
+With the beam aimed at a paired station, continue to its terrain survey. Read the relief from north to south, isolate an east–west profile, then read the elevation cells. The profile scales height to fit. Easting and northing refer to the centre of the selected grid cell in the displayed coordinate system. The elevation grid and radar have different dates and vertical references.
+
+Tap a numbered cell to centre it. Use the arrow keys or the four arrows on screen to compare neighbours. **Home** or **Reset** returns to your target. If you move away from the station gate, **Retarget** restores it before you can descend. A free radar aim ends at the gate. To start directly at the terrain probe, open [Channels](../web_signals_studio/?mode=1) with a survey or a registered local DEM. A missing surface leaves the radar usable on its own.
+
+Choose **Wider** or press **Shift + Page Up** to retrace each move. **Exit** or **Escape** restores your original recording immediately. With reduced motion each step settles in a single frame.
+
 ## Take the storm tour
 
 Choose **Play tour** in the [field console](../web_signals_studio/) or press **Shift+T**. Over about 20 seconds the radar beam finds the gauge, climbs through elevations, rotates into a volume and cuts through the nearest returns. The tour then follows the station readings to a measured peak and opens the interval controls.
@@ -33,6 +43,7 @@ Use `--assets path/to/docs` if the current directory is elsewhere. `--png` rende
 
 | Keys | Action |
 |---|---|
+| **Shift + Page Down**, **Shift + Page Up** | Step into or out of the selected return or terrain cell |
 | **1**, **2**, **3** | Radar, channels, radar volume |
 | **P**, **T**, **R** in radar | Return to plan, choose a tilt, reset the view |
 | **C**, **Z**, **+**, **−** in the volume | Cut, change vertical scale, zoom in or out |
