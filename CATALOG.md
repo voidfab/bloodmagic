@@ -1,6 +1,6 @@
 # Package catalog
 
-497 libraries and 45 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+497 libraries and 46 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -670,7 +670,7 @@
 
 ## Integration and tools
 
-47 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+48 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -728,3 +728,4 @@
 | [`bm_proto_inspect`](tools/bm_proto_inspect/) | Tool | Industrial Protobuf v3 wire dissector & .proto schema validator CLI |
 | [`bm_jq`](tools/bm_jq/) | Tool | Industrial JSON query, projection, table & CI assertion CLI over bm_json_query |
 | [`bm_csv_audit`](tools/bm_csv_audit/) | Tool | Industrial CSV/TSV schema profiler, filter/group-by query & data-quality gate CLI |
+| [`bm_doc_lint`](tools/bm_doc_lint/) | Tool | Industrial Markdown/GFM TOC generator, heading-anchor & relative-link auditor CLI |
