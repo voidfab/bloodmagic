@@ -4,11 +4,11 @@ Zero-dependency browser showcase compiling Blood `0.0.26` (`web/bm_splitflap_was
 
 ## Contents
 
-- `bm_splitflap_wasm/` — Standalone Blood package (`package.blood`, `state_slot.c`, `src/bm_splitflap_wasm.blood`) implementing the 6×24 (`144`-drum) gravity-hinged split-flap physics engine, 14-segment Futaba VFD encoder, and 6-tube Nixie depth controller inside a static 16 KB zero-alloc linear-memory slab. Kept outside the root `workspace.blood` so root `blood test` stays native macOS Metal clean.
+- `bm_splitflap_wasm/` — Standalone Blood package (`package.blood`, `state_slot.c`, `src/bm_splitflap_wasm.blood`) implementing the 6×24 (`144`-drum) gravity-hinged split-flap physics engine, 14-segment VFD encoder, and 6-tube Nixie depth controller inside a static 16 KB zero-alloc linear-memory slab. Kept outside the root `workspace.blood` so root `blood test` stays native macOS Metal clean.
 - `kinetic_board/` — Ready-to-serve static web bundle (~98 KB total):
   - `index.html` — Industrial console shell & live keyboard/preset/custom-message controls
   - `app.js` — WASM loader, WebGPU compute/render pipeline (with automatic Canvas 2D fallback), and Web Audio split-flap clack synthesizer
-  - `splitflap.wgsl` — PBR 3D split-flap card hinge, Futaba VFD phosphor grid, and stacked-cathode Nixie tube WGSL shader
+  - `splitflap.wgsl` — PBR 3D split-flap card hinge, VFD phosphor grid, and stacked-cathode Nixie tube WGSL shader
   - `kinetic_board.wasm` — Prebuilt 19.1 KB `wasm32-unknown-unknown` binary compiled from `bm_splitflap_wasm/`
 
 ## Run Locally

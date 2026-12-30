@@ -648,7 +648,7 @@ class Canvas2DFallbackRenderer {
       }
     }
 
-    // 3. 14-Segment Futaba VFD Phosphor Strip
+    // 3. 14-Segment VFD Phosphor Strip
     ctx.fillStyle = "#16191f";
     ctx.beginPath();
     ctx.roundRect(LAYOUT.vfdX - 8, LAYOUT.vfdY - 8, LAYOUT.vfdW + 16, LAYOUT.vfdH + 16, 8);
