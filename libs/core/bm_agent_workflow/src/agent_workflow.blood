@@ -1,0 +1,2377 @@
+// SPDX-License-Identifier: MIT
+namespace bm_agent_workflow
+
+pub const SCHEMA_VERSION: str = "bm.agent_workflow.v1"
+pub const RECEIPT_DOMAIN_TAG: str = "bm.agent_workflow.receipt.v1"
+pub const GENESIS_HASH: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+pub const MAX_STEPS: u64 = 1024u64
+pub const MAX_DEPS_PER_STEP: u64 = 128u64
+pub const MAX_CONCURRENCY_LIMIT: u64 = 256u64
+pub const MAX_RETRIES_LIMIT: u64 = 32u64
+pub const DEFAULT_CONCURRENCY: u64 = 4u64
+pub const DEFAULT_BASE_BACKOFF_MS: u64 = 250u64
+pub const DEFAULT_MAX_BACKOFF_MS: u64 = 30000u64
+pub const DEFAULT_TRIP_THRESHOLD: u64 = 3u64
+
+priv const NONE_IDX: u64 = 0xffffffffffffffffu64
+priv const SHEET_WIDTH: u64 = 80u64
+
+// ===========================================================================
+// Core Types: WorkflowSpec, StepSpec, RetryPolicy, StepGuard
+// ===========================================================================
+
+@derive(Copy, Eq)
+pub enum StepGuard {
+    Required,
+    Optional,
+}
+
+pub fn StepGuard.as_str(g: StepGuard) -> str {
+    match g {
+        .Required => "required",
+        .Optional => "optional",
+    }
+}
+
+pub fn StepGuard.badge(g: StepGuard) -> str {
+    match g {
+        .Required => "REQ",
+        .Optional => "OPT",
+    }
+}
+
+pub fn StepGuard.parse(raw: str) -> Option<StepGuard> {
+    let low = ascii_lower(raw)
+    if low == "required" || low == "req" {
+        return .Some(.Required)
+    }
+    if low == "optional" || low == "opt" {
+        return .Some(.Optional)
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub struct RetryPolicy {
+    pub max_retries: u64,
+    pub base_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+}
+
+pub fn RetryPolicy.default() -> RetryPolicy {
+    RetryPolicy {
+        max_retries: 0u64,
+        base_backoff_ms: DEFAULT_BASE_BACKOFF_MS,
+        max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
+    }
+}
+
+pub fn RetryPolicy.new(max_retries: u64, base_backoff_ms: u64, max_backoff_ms: u64) -> RetryPolicy {
+    let clamped_retries = if max_retries > MAX_RETRIES_LIMIT { MAX_RETRIES_LIMIT } else { max_retries }
+    let eff_max = if max_backoff_ms < base_backoff_ms { base_backoff_ms } else { max_backoff_ms }
+    RetryPolicy {
+        max_retries: clamped_retries,
+        base_backoff_ms,
+        max_backoff_ms: eff_max,
+    }
+}
+
+pub fn RetryPolicy.compute_backoff_ms(p: RetryPolicy, attempt: u64) -> u64 {
+    if attempt == 0u64 || p.base_backoff_ms == 0u64 {
+        return 0u64
+    }
+    let cap = if p.max_backoff_ms < p.base_backoff_ms { p.base_backoff_ms } else { p.max_backoff_ms }
+    let val = p.base_backoff_ms
+    let shifts = attempt - 1u64
+    for _ in 0u64..shifts {
+        if val >= cap {
+            return cap
+        }
+        if val > cap / 2u64 {
+            return cap
+        }
+        val = val * 2u64
+    }
+    if val > cap { cap } else { val }
+}
+
+pub struct StepSpec {
+    pub id: str,
+    pub lane: str,
+    pub deps: Vec<str>,
+    pub retry: RetryPolicy,
+    pub timeout_ms: u64,
+    pub guard: StepGuard,
+    pub cmd: str,
+}
+
+pub fn StepSpec.new(
+    id: str,
+    lane: str,
+    deps: [str],
+    retry: RetryPolicy,
+    timeout_ms: u64,
+    guard: StepGuard,
+    cmd: str,
+) -> StepSpec {
+    StepSpec {
+        id: id.clone(),
+        lane: lane.clone(),
+        deps: clone_str_vec(deps),
+        retry,
+        timeout_ms,
+        guard,
+        cmd: cmd.clone(),
+    }
+}
+
+pub struct WorkflowSpec {
+    pub name: str,
+    pub max_concurrency: u64,
+    pub fail_fast: bool,
+    pub breaker_trip_threshold: u64,
+    pub default_base_backoff_ms: u64,
+    pub default_max_backoff_ms: u64,
+    pub steps: Vec<StepSpec>,
+}
+
+pub fn WorkflowSpec.new(name: str, max_concurrency: u64, fail_fast: bool, breaker_trip_threshold: u64) -> WorkflowSpec {
+    WorkflowSpec {
+        name: name.clone(),
+        max_concurrency,
+        fail_fast,
+        breaker_trip_threshold,
+        default_base_backoff_ms: DEFAULT_BASE_BACKOFF_MS,
+        default_max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
+        steps: [],
+    }
+}
+
+// ===========================================================================
+// Errors: ParseError, DagError, EngineError
+// ===========================================================================
+
+@derive(Copy, Eq)
+pub enum ParseErrorKind {
+    EmptyInput,
+    UnknownDirective,
+    MalformedStep,
+    InvalidStepId,
+    InvalidLane,
+    InvalidDeps,
+    InvalidNumber,
+    InvalidBool,
+    InvalidGuard,
+    EmptyCommand,
+    RetriesExceeded,
+    LimitExceeded,
+}
+
+pub fn ParseErrorKind.as_str(k: ParseErrorKind) -> str {
+    match k {
+        .EmptyInput => "empty_input",
+        .UnknownDirective => "unknown_directive",
+        .MalformedStep => "malformed_step",
+        .InvalidStepId => "invalid_step_id",
+        .InvalidLane => "invalid_lane",
+        .InvalidDeps => "invalid_deps",
+        .InvalidNumber => "invalid_number",
+        .InvalidBool => "invalid_bool",
+        .InvalidGuard => "invalid_guard",
+        .EmptyCommand => "empty_command",
+        .RetriesExceeded => "retries_exceeded",
+        .LimitExceeded => "limit_exceeded",
+    }
+}
+
+pub struct ParseError {
+    pub kind: ParseErrorKind,
+    pub line: u64,
+    pub detail: str,
+}
+
+@derive(Copy, Eq)
+pub enum DagErrorKind {
+    EmptyWorkflow,
+    TooManySteps,
+    InvalidConcurrency,
+    DuplicateStepId,
+    MissingDependency,
+    SelfLoop,
+    CycleDetected,
+}
+
+pub fn DagErrorKind.as_str(k: DagErrorKind) -> str {
+    match k {
+        .EmptyWorkflow => "empty_workflow",
+        .TooManySteps => "too_many_steps",
+        .InvalidConcurrency => "invalid_concurrency",
+        .DuplicateStepId => "duplicate_step_id",
+        .MissingDependency => "missing_dependency",
+        .SelfLoop => "self_loop",
+        .CycleDetected => "cycle_detected",
+    }
+}
+
+pub struct DagError {
+    pub kind: DagErrorKind,
+    pub step_id: str,
+    pub missing_dep: str,
+    pub cycle_path: Vec<str>,
+    pub detail: str,
+}
+
+@derive(Copy, Eq)
+pub enum EngineErrorKind {
+    UnknownStep,
+    InvalidStateTransition,
+    LaneBreakerOpen,
+}
+
+pub fn EngineErrorKind.as_str(k: EngineErrorKind) -> str {
+    match k {
+        .UnknownStep => "unknown_step",
+        .InvalidStateTransition => "invalid_state_transition",
+        .LaneBreakerOpen => "lane_breaker_open",
+    }
+}
+
+pub struct EngineError {
+    pub kind: EngineErrorKind,
+    pub step_id: str,
+    pub detail: str,
+}
+
+// ===========================================================================
+// Execution Plan & Waves
+// ===========================================================================
+
+pub struct ExecutionWave {
+    pub wave: u64,
+    pub step_ids: Vec<str>,
+    pub step_indices: Vec<u64>,
+}
+
+pub struct ExecutionPlan {
+    pub waves: Vec<ExecutionWave>,
+    pub topo_order: Vec<str>,
+    pub step_wave: Vec<u64>,
+    pub max_concurrency: u64,
+    pub critical_depth: u64,
+}
+
+// ===========================================================================
+// Sans-I/O Execution Engine Types
+// ===========================================================================
+
+@derive(Copy, Eq)
+pub enum StepState {
+    Pending,
+    Ready,
+    Running,
+    Retrying,
+    Passed,
+    Failed,
+    Skipped,
+    Tripped,
+}
+
+pub fn StepState.as_str(s: StepState) -> str {
+    match s {
+        .Pending => "pending",
+        .Ready => "ready",
+        .Running => "running",
+        .Retrying => "retrying",
+        .Passed => "passed",
+        .Failed => "failed",
+        .Skipped => "skipped",
+        .Tripped => "tripped",
+    }
+}
+
+pub fn StepState.badge(s: StepState) -> str {
+    match s {
+        .Pending => "[PEND]",
+        .Ready => "[REDY]",
+        .Running => "[RUN ]",
+        .Retrying => "[RTRY]",
+        .Passed => "[PASS]",
+        .Failed => "[FAIL]",
+        .Skipped => "[SKIP]",
+        .Tripped => "[TRIP]",
+    }
+}
+
+pub fn StepState.is_terminal(s: StepState) -> bool {
+    match s {
+        .Passed => true,
+        .Failed => true,
+        .Skipped => true,
+        .Tripped => true,
+        .Pending => false,
+        .Ready => false,
+        .Running => false,
+        .Retrying => false,
+    }
+}
+
+pub struct StepOutcome {
+    pub step_id: str,
+    pub ok: bool,
+    pub elapsed_ms: u64,
+    pub artifact_digest: str,
+    pub detail: str,
+}
+
+pub fn StepOutcome.pass(step_id: str, elapsed_ms: u64, artifact_digest: str, detail: str) -> StepOutcome {
+    StepOutcome {
+        step_id: step_id.clone(),
+        ok: true,
+        elapsed_ms,
+        artifact_digest: artifact_digest.clone(),
+        detail: detail.clone(),
+    }
+}
+
+pub fn StepOutcome.fail(step_id: str, elapsed_ms: u64, detail: str) -> StepOutcome {
+    StepOutcome {
+        step_id: step_id.clone(),
+        ok: false,
+        elapsed_ms,
+        artifact_digest: "-",
+        detail: detail.clone(),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum StepEventKind {
+    WaveOpened,
+    StepReady,
+    StepStarted,
+    StepRetryScheduled,
+    StepPassed,
+    StepFailed,
+    StepSkipped,
+    StepTripped,
+    LaneBreakerTripped,
+    FailFastTriggered,
+    PipelineFinished,
+}
+
+pub fn StepEventKind.as_str(k: StepEventKind) -> str {
+    match k {
+        .WaveOpened => "wave_opened",
+        .StepReady => "step_ready",
+        .StepStarted => "step_started",
+        .StepRetryScheduled => "step_retry_scheduled",
+        .StepPassed => "step_passed",
+        .StepFailed => "step_failed",
+        .StepSkipped => "step_skipped",
+        .StepTripped => "step_tripped",
+        .LaneBreakerTripped => "lane_breaker_tripped",
+        .FailFastTriggered => "fail_fast_triggered",
+        .PipelineFinished => "pipeline_finished",
+    }
+}
+
+pub struct StepEvent {
+    pub seq: u64,
+    pub wave: u64,
+    pub step_id: str,
+    pub lane: str,
+    pub kind: StepEventKind,
+    pub attempt: u64,
+    pub backoff_ms: u64,
+    pub elapsed_ms: u64,
+    pub detail: str,
+}
+
+pub struct DispatchTicket {
+    pub step_id: str,
+    pub lane: str,
+    pub wave: u64,
+    pub next_attempt: u64,
+    pub backoff_ms: u64,
+    pub timeout_ms: u64,
+    pub cmd: str,
+}
+
+pub struct StepRuntime {
+    pub id: str,
+    pub lane: str,
+    pub deps: Vec<str>,
+    pub retry: RetryPolicy,
+    pub timeout_ms: u64,
+    pub guard: StepGuard,
+    pub cmd: str,
+    pub wave: u64,
+    pub state: StepState,
+    pub attempts: u64,
+    pub last_backoff_ms: u64,
+    pub total_backoff_ms: u64,
+    pub elapsed_ms: u64,
+    pub artifact_digest: str,
+    pub detail: str,
+}
+
+pub struct LaneBreaker {
+    pub lane: str,
+    pub consecutive_failures: u64,
+    pub total_failures: u64,
+    pub trip_threshold: u64,
+    pub tripped: bool,
+    pub tripped_by_step: str,
+}
+
+// ===========================================================================
+// Hash-Chained SHA-256 Receipt Ledger
+// ===========================================================================
+
+pub struct ReceiptEntry {
+    pub seq: u64,
+    pub prev_hash: str,
+    pub step_id: str,
+    pub lane: str,
+    pub wave: u64,
+    pub attempt: u64,
+    pub status: StepState,
+    pub elapsed_ms: u64,
+    pub artifact_digest: str,
+    pub entry_hash: str,
+}
+
+pub struct ReceiptLedger {
+    pub entries: Vec<ReceiptEntry>,
+    pub ledger_root_hex: str,
+}
+
+pub fn ReceiptLedger.empty() -> ReceiptLedger {
+    ReceiptLedger {
+        entries: [],
+        ledger_root_hex: GENESIS_HASH.clone(),
+    }
+}
+
+pub struct ReceiptVerifyResult {
+    pub valid: bool,
+    pub entries_checked: u64,
+    pub broken_at_seq: i64,
+    pub detail: str,
+}
+
+pub struct WorkflowEngine {
+    pub spec: WorkflowSpec,
+    pub plan: ExecutionPlan,
+    pub steps: Vec<StepRuntime>,
+    pub breakers: Vec<LaneBreaker>,
+    pub events: Vec<StepEvent>,
+    pub warnings: Vec<str>,
+    pub ledger: ReceiptLedger,
+    pub current_wave: u64,
+    pub opened_wave: i64,
+    pub peak_concurrency: u64,
+    pub total_elapsed_ms: u64,
+    pub halted_fail_fast: bool,
+    pub finished: bool,
+}
+
+// ===========================================================================
+// Internal String, Byte & Crypto Utilities
+// ===========================================================================
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    b.clone().into_str_lossy()
+}
+
+priv fn clone_str_vec(src: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..src.len() {
+        out.push(src[i].clone())
+    }
+    out
+}
+
+priv fn clone_step_spec(s: StepSpec) -> StepSpec {
+    StepSpec {
+        id: s.id.clone(),
+        lane: s.lane.clone(),
+        deps: clone_str_vec(s.deps),
+        retry: s.retry,
+        timeout_ms: s.timeout_ms,
+        guard: s.guard,
+        cmd: s.cmd.clone(),
+    }
+}
+
+priv fn clone_workflow_spec(spec: WorkflowSpec) -> WorkflowSpec {
+    let steps: Vec<StepSpec> = []
+    for i in 0u64..spec.steps.len() {
+        steps.push(clone_step_spec(spec.steps[i]))
+    }
+    WorkflowSpec {
+        name: spec.name.clone(),
+        max_concurrency: spec.max_concurrency,
+        fail_fast: spec.fail_fast,
+        breaker_trip_threshold: spec.breaker_trip_threshold,
+        default_base_backoff_ms: spec.default_base_backoff_ms,
+        default_max_backoff_ms: spec.default_max_backoff_ms,
+        steps,
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    bytes_to_str(out)
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    bytes_to_str(out)
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+priv fn slice_str(s: str, start: u64, end_ex: u64) -> str {
+    if start >= end_ex || start >= s.len() {
+        return ""
+    }
+    let lim = if end_ex > s.len() { s.len() } else { end_ex }
+    let out = std.bytes.Bytes.with_capacity(lim - start)
+    for i in start..lim {
+        out.push_byte(s.byte(i))
+    }
+    bytes_to_str(out)
+}
+
+priv fn trim_ascii(s: str) -> str {
+    let n = s.len()
+    let start = 0u64
+    while start < n && is_ascii_ws(s.byte(start)) {
+        start += 1u64
+    }
+    let end_ex = n
+    while end_ex > start && is_ascii_ws(s.byte(end_ex - 1u64)) {
+        end_ex -= 1u64
+    }
+    slice_str(s, start, end_ex)
+}
+
+priv fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let start = 0u64
+    for i in 0u64..n {
+        if text.byte(i) == 10u8 {
+            let line_end = if i > start && text.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+            out.push(slice_str(text, start, line_end))
+            start = i + 1u64
+        }
+    }
+    if start < n {
+        let line_end = if text.byte(n - 1u64) == 13u8 { n - 1u64 } else { n }
+        out.push(slice_str(text, start, line_end))
+    }
+    out
+}
+
+priv fn split_pipes_bounded(line: str, max_splits: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let start = 0u64
+    let splits = 0u64
+    for i in 0u64..n {
+        if line.byte(i) == 124u8 && splits < max_splits {
+            out.push(trim_ascii(slice_str(line, start, i)))
+            start = i + 1u64
+            splits += 1u64
+        }
+    }
+    out.push(trim_ascii(slice_str(line, start, n)))
+    out
+}
+
+priv fn is_valid_token(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 44u8 || b == 124u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let acc = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d = (b - 48u8).to_u64()
+        if acc > (0xffffffffffffffffu64 - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_bool_strict(s: str) -> Option<bool> {
+    let low = ascii_lower(s)
+    if low == "true" || low == "on" || low == "1" || low == "yes" {
+        return .Some(true)
+    }
+    if low == "false" || low == "off" || low == "0" || low == "no" {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn cmp_str_lex(a: str, b: str) -> i32 {
+    let na = a.len()
+    let nb = b.len()
+    let lim = if na < nb { na } else { nb }
+    for i in 0u64..lim {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return -1i32 }
+        if ca > cb { return 1i32 }
+    }
+    if na < nb { -1i32 } else if na > nb { 1i32 } else { 0i32 }
+}
+
+priv fn push_u64_be(mut buf: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        buf.push(((v >> shift) & 0xffu64).to_u8())
+    }
+}
+
+priv fn push_len_str(mut buf: Vec<u8>, s: str) {
+    push_u64_be(mut buf, s.len())
+    for i in 0u64..s.len() {
+        buf.push(s.byte(i))
+    }
+}
+
+pub fn sha256_hex_str(s: str) -> str {
+    let raw: Vec<u8> = []
+    for i in 0u64..s.len() {
+        raw.push(s.byte(i))
+    }
+    std.enc.hex_str(std.slice.to_vec(std.crypto.sha256(raw)))
+}
+
+// ===========================================================================
+// 1. Declarative Workflow Parser
+// ===========================================================================
+
+priv fn parse_deps_field(raw: str, line: u64) -> Result<Vec<str>, ParseError> {
+    let trimmed = trim_ascii(raw)
+    if trimmed.is_empty() || trimmed == "-" {
+        let empty: Vec<str> = []
+        return .Ok(empty)
+    }
+    let out: Vec<str> = []
+    let n = trimmed.len()
+    let start = 0u64
+    for i in 0u64..n {
+        if trimmed.byte(i) == 44u8 {
+            let tok = trim_ascii(slice_str(trimmed, start, i))
+            if !is_valid_token(tok) {
+                return .Err(ParseError {
+                    kind: .InvalidDeps,
+                    line,
+                    detail: "invalid or empty dependency token in '${raw}'",
+                })
+            }
+            out.push(tok)
+            start = i + 1u64
+        }
+    }
+    let last_tok = trim_ascii(slice_str(trimmed, start, n))
+    if !is_valid_token(last_tok) {
+        return .Err(ParseError {
+            kind: .InvalidDeps,
+            line,
+            detail: "invalid or trailing dependency token in '${raw}'",
+        })
+    }
+    out.push(last_tok)
+    if out.len() > MAX_DEPS_PER_STEP {
+        return .Err(ParseError {
+            kind: .LimitExceeded,
+            line,
+            detail: "step exceeds MAX_DEPS_PER_STEP (${MAX_DEPS_PER_STEP})",
+        })
+    }
+    .Ok(out)
+}
+
+pub fn parse_workflow_spec(text: str) -> Result<WorkflowSpec, ParseError> {
+    let lines = split_lines(text)
+    let spec = WorkflowSpec.new("default", DEFAULT_CONCURRENCY, false, DEFAULT_TRIP_THRESHOLD)
+
+    for li in 0u64..lines.len() {
+        let line_no = li + 1u64
+        let raw = trim_ascii(lines[li])
+        if raw.is_empty() || raw.byte(0u64) == 35u8 {
+            continue
+        }
+        let head_parts = split_pipes_bounded(raw, 1u64)
+        let tag = ascii_upper(head_parts[0u64])
+
+        if tag == "WORKFLOW" || tag == "NAME" {
+            let parts = split_pipes_bounded(raw, 1u64)
+            if parts.len() < 2u64 || parts[1u64].is_empty() {
+                return .Err(ParseError {
+                    kind: .MalformedStep,
+                    line: line_no,
+                    detail: "WORKFLOW directive requires a non-empty name",
+                })
+            }
+            spec.name = parts[1u64].clone()
+        } else if tag == "CONCURRENCY" {
+            let parts = split_pipes_bounded(raw, 1u64)
+            if parts.len() < 2u64 {
+                return .Err(ParseError {
+                    kind: .InvalidNumber,
+                    line: line_no,
+                    detail: "CONCURRENCY directive requires a positive integer",
+                })
+            }
+            match parse_u64_strict(parts[1u64]) {
+                .Some(n) => {
+                    if n == 0u64 || n > MAX_CONCURRENCY_LIMIT {
+                        return .Err(ParseError {
+                            kind: .LimitExceeded,
+                            line: line_no,
+                            detail: "CONCURRENCY must be in 1..=${MAX_CONCURRENCY_LIMIT}",
+                        })
+                    }
+                    spec.max_concurrency = n
+                },
+                .None => {
+                    return .Err(ParseError {
+                        kind: .InvalidNumber,
+                        line: line_no,
+                        detail: "invalid CONCURRENCY value '${parts[1u64]}'",
+                    })
+                },
+            }
+        } else if tag == "FAIL_FAST" {
+            let parts = split_pipes_bounded(raw, 1u64)
+            if parts.len() < 2u64 {
+                return .Err(ParseError {
+                    kind: .InvalidBool,
+                    line: line_no,
+                    detail: "FAIL_FAST directive requires true|false",
+                })
+            }
+            match parse_bool_strict(parts[1u64]) {
+                .Some(b) => { spec.fail_fast = b },
+                .None => {
+                    return .Err(ParseError {
+                        kind: .InvalidBool,
+                        line: line_no,
+                        detail: "invalid FAIL_FAST value '${parts[1u64]}'",
+                    })
+                },
+            }
+        } else if tag == "BREAKER" {
+            let parts = split_pipes_bounded(raw, 1u64)
+            if parts.len() < 2u64 {
+                return .Err(ParseError {
+                    kind: .InvalidNumber,
+                    line: line_no,
+                    detail: "BREAKER directive requires trip threshold integer",
+                })
+            }
+            match parse_u64_strict(parts[1u64]) {
+                .Some(n) => { spec.breaker_trip_threshold = n },
+                .None => {
+                    return .Err(ParseError {
+                        kind: .InvalidNumber,
+                        line: line_no,
+                        detail: "invalid BREAKER value '${parts[1u64]}'",
+                    })
+                },
+            }
+        } else if tag == "BACKOFF" {
+            let parts = split_pipes_bounded(raw, 2u64)
+            if parts.len() < 3u64 {
+                return .Err(ParseError {
+                    kind: .MalformedStep,
+                    line: line_no,
+                    detail: "BACKOFF directive requires 'BACKOFF | base_ms | max_ms'",
+                })
+            }
+            let base_opt = parse_u64_strict(parts[1u64])
+            let max_opt = parse_u64_strict(parts[2u64])
+            let base_ms = match base_opt {
+                .Some(v) => v,
+                .None => {
+                    return .Err(ParseError {
+                        kind: .InvalidNumber,
+                        line: line_no,
+                        detail: "invalid BACKOFF base_ms '${parts[1u64]}'",
+                    })
+                },
+            }
+            let max_ms = match max_opt {
+                .Some(v) => v,
+                .None => {
+                    return .Err(ParseError {
+                        kind: .InvalidNumber,
+                        line: line_no,
+                        detail: "invalid BACKOFF max_ms '${parts[2u64]}'",
+                    })
+                },
+            }
+            spec.default_base_backoff_ms = base_ms
+            spec.default_max_backoff_ms = if max_ms < base_ms { base_ms } else { max_ms }
+        } else if tag == "STEP" {
+            let parts = split_pipes_bounded(raw, 7u64)
+            if parts.len() != 8u64 {
+                return .Err(ParseError {
+                    kind: .MalformedStep,
+                    line: line_no,
+                    detail: "expected 8 pipe-delimited fields: STEP | id | lane | deps | max_retries | timeout_ms | gate | cmd",
+                })
+            }
+            let id = parts[1u64]
+            if !is_valid_token(id) {
+                return .Err(ParseError {
+                    kind: .InvalidStepId,
+                    line: line_no,
+                    detail: "invalid step id '${id}'",
+                })
+            }
+            let lane = parts[2u64]
+            if !is_valid_token(lane) {
+                return .Err(ParseError {
+                    kind: .InvalidLane,
+                    line: line_no,
+                    detail: "invalid lane '${lane}'",
+                })
+            }
+            let deps = match parse_deps_field(parts[3u64], line_no) {
+                .Ok(d) => d,
+                .Err(e) => { return .Err(e) },
+            }
+            let max_retries = match parse_u64_strict(parts[4u64]) {
+                .Some(n) => {
+                    if n > MAX_RETRIES_LIMIT {
+                        return .Err(ParseError {
+                            kind: .RetriesExceeded,
+                            line: line_no,
+                            detail: "max_retries ${n} exceeds limit ${MAX_RETRIES_LIMIT}",
+                        })
+                    }
+                    n
+                },
+                .None => {
+                    return .Err(ParseError {
+                        kind: .InvalidNumber,
+                        line: line_no,
+                        detail: "invalid max_retries '${parts[4u64]}'",
+                    })
+                },
+            }
+            let timeout_ms = match parse_u64_strict(parts[5u64]) {
+                .Some(n) => {
+                    if n == 0u64 {
+                        return .Err(ParseError {
+                            kind: .InvalidNumber,
+                            line: line_no,
+                            detail: "timeout_ms must be > 0",
+                        })
+                    }
+                    n
+                },
+                .None => {
+                    return .Err(ParseError {
+                        kind: .InvalidNumber,
+                        line: line_no,
+                        detail: "invalid timeout_ms '${parts[5u64]}'",
+                    })
+                },
+            }
+            let guard = match StepGuard.parse(parts[6u64]) {
+                .Some(g) => g,
+                .None => {
+                    return .Err(ParseError {
+                        kind: .InvalidGuard,
+                        line: line_no,
+                        detail: "invalid gate '${parts[6u64]}' (expected required|optional)",
+                    })
+                },
+            }
+            let cmd = parts[7u64]
+            if cmd.is_empty() {
+                return .Err(ParseError {
+                    kind: .EmptyCommand,
+                    line: line_no,
+                    detail: "step '${id}' has empty command",
+                })
+            }
+            if spec.steps.len() >= MAX_STEPS {
+                return .Err(ParseError {
+                    kind: .LimitExceeded,
+                    line: line_no,
+                    detail: "workflow exceeds MAX_STEPS (${MAX_STEPS})",
+                })
+            }
+            let retry = RetryPolicy.new(max_retries, spec.default_base_backoff_ms, spec.default_max_backoff_ms)
+            spec.steps.push(StepSpec {
+                id: id.clone(),
+                lane: lane.clone(),
+                deps,
+                retry,
+                timeout_ms,
+                guard,
+                cmd: cmd.clone(),
+            })
+        } else {
+            return .Err(ParseError {
+                kind: .UnknownDirective,
+                line: line_no,
+                detail: "unknown directive '${head_parts[0u64]}'",
+            })
+        }
+    }
+
+    if spec.steps.is_empty() {
+        return .Err(ParseError {
+            kind: .EmptyInput,
+            line: 0u64,
+            detail: "workflow contains no STEP declarations",
+        })
+    }
+
+    .Ok(spec)
+}
+
+// ===========================================================================
+// 2. Exact DAG Validator & Concurrency-Capped Topological Wave Planner
+// ===========================================================================
+
+priv fn find_step_index(steps: [StepSpec], id: str) -> u64 {
+    for i in 0u64..steps.len() {
+        if steps[i].id == id {
+            return i
+        }
+    }
+    NONE_IDX
+}
+
+priv fn vec_contains_u64(v: [u64], target: u64) -> bool {
+    for i in 0u64..v.len() {
+        if v[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dfs_find_cycle(
+    u: u64,
+    dep_adj: [Vec<u64>],
+    steps: [StepSpec],
+    mut color: Vec<u8>,
+    mut parent: Vec<u64>,
+    mut cycle_out: Vec<str>,
+) -> bool {
+    color[u] = 1u8
+    for di in 0u64..dep_adj[u].len() {
+        let v = dep_adj[u][di]
+        if color[v] == 1u8 {
+            let rev: Vec<u64> = []
+            let cur = u
+            while cur != NONE_IDX {
+                rev.push(cur)
+                if cur == v {
+                    break
+                }
+                cur = parent[cur]
+            }
+            let rlen = rev.len()
+            for ri in 0u64..rlen {
+                let node_idx = rev[rlen - 1u64 - ri]
+                cycle_out.push(steps[node_idx].id.clone())
+            }
+            cycle_out.push(steps[v].id.clone())
+            return true
+        }
+        if color[v] == 0u8 {
+            parent[v] = u
+            if dfs_find_cycle(v, dep_adj, steps, mut color, mut parent, mut cycle_out) {
+                return true
+            }
+        }
+    }
+    color[u] = 2u8
+    false
+}
+
+priv fn join_arrow(items: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            out.push_str(" -> ")
+        }
+        out.push_str(items[i])
+    }
+    bytes_to_str(out)
+}
+
+priv fn compute_depth_rec(u: u64, dep_adj: [Vec<u64>], mut memo: Vec<u64>, mut computed: Vec<bool>) -> u64 {
+    if computed[u] {
+        return memo[u]
+    }
+    let best = 0u64
+    let has_dep = false
+    for i in 0u64..dep_adj[u].len() {
+        let d = compute_depth_rec(dep_adj[u][i], dep_adj, mut memo, mut computed)
+        if !has_dep || d > best {
+            best = d
+            has_dep = true
+        }
+    }
+    let res = if has_dep { best + 1u64 } else { 0u64 }
+    memo[u] = res
+    computed[u] = true
+    res
+}
+
+priv fn sort_candidates_by_depth_then_id(mut cands: Vec<u64>, depths: [u64], steps: [StepSpec]) {
+    let n = cands.len()
+    for i in 1u64..n {
+        let key = cands[i]
+        let key_d = depths[key]
+        let key_id = steps[key].id
+        let j = i
+        while j > 0u64 {
+            let prev = cands[j - 1u64]
+            let prev_d = depths[prev]
+            let greater = if prev_d > key_d {
+                true
+            } else if prev_d == key_d {
+                cmp_str_lex(steps[prev].id, key_id) > 0i32
+            } else {
+                false
+            }
+            if !greater {
+                break
+            }
+            cands[j] = prev
+            j -= 1u64
+        }
+        cands[j] = key
+    }
+}
+
+pub fn validate_workflow(spec: WorkflowSpec) -> Result<ExecutionPlan, DagError> {
+    let n = spec.steps.len()
+    if n == 0u64 {
+        return .Err(DagError {
+            kind: .EmptyWorkflow,
+            step_id: "",
+            missing_dep: "",
+            cycle_path: [],
+            detail: "workflow has zero steps",
+        })
+    }
+    if n > MAX_STEPS {
+        return .Err(DagError {
+            kind: .TooManySteps,
+            step_id: "",
+            missing_dep: "",
+            cycle_path: [],
+            detail: "workflow has ${n} steps (limit ${MAX_STEPS})",
+        })
+    }
+    if spec.max_concurrency == 0u64 || spec.max_concurrency > MAX_CONCURRENCY_LIMIT {
+        return .Err(DagError {
+            kind: .InvalidConcurrency,
+            step_id: "",
+            missing_dep: "",
+            cycle_path: [],
+            detail: "max_concurrency ${spec.max_concurrency} outside 1..=${MAX_CONCURRENCY_LIMIT}",
+        })
+    }
+
+    // 1. Duplicate step ID check
+    for i in 0u64..n {
+        let sid = spec.steps[i].id
+        for j in (i + 1u64)..n {
+            if spec.steps[j].id == sid {
+                return .Err(DagError {
+                    kind: .DuplicateStepId,
+                    step_id: sid.clone(),
+                    missing_dep: "",
+                    cycle_path: [],
+                    detail: "duplicate step id '${sid}'",
+                })
+            }
+        }
+    }
+
+    // 2. Self-loop & missing dependency checks, plus canonical dep adjacency
+    let dep_adj: Vec<Vec<u64>> = []
+    let dependents: Vec<Vec<u64>> = []
+    let in_degree: Vec<u64> = []
+    for _ in 0u64..n {
+        dep_adj.push([])
+        dependents.push([])
+        in_degree.push(0u64)
+    }
+
+    for i in 0u64..n {
+        let step = spec.steps[i]
+        for di in 0u64..step.deps.len() {
+            let dep_name = step.deps[di]
+            if dep_name == step.id {
+                return .Err(DagError {
+                    kind: .SelfLoop,
+                    step_id: step.id.clone(),
+                    missing_dep: "",
+                    cycle_path: [step.id.clone(), step.id.clone()],
+                    detail: "self-loop on step '${step.id}'",
+                })
+            }
+            let dep_idx = find_step_index(spec.steps, dep_name)
+            if dep_idx == NONE_IDX {
+                return .Err(DagError {
+                    kind: .MissingDependency,
+                    step_id: step.id.clone(),
+                    missing_dep: dep_name.clone(),
+                    cycle_path: [],
+                    detail: "step '${step.id}' depends on missing step '${dep_name}'",
+                })
+            }
+            if !vec_contains_u64(dep_adj[i], dep_idx) {
+                dep_adj[i].push(dep_idx)
+                dependents[dep_idx].push(i)
+                in_degree[i] += 1u64
+            }
+        }
+    }
+
+    // 3. Multi-node cycle detection with exact cycle path reconstruction
+    let color: Vec<u8> = []
+    let parent: Vec<u64> = []
+    for _ in 0u64..n {
+        color.push(0u8)
+        parent.push(NONE_IDX)
+    }
+    for i in 0u64..n {
+        if color[i] == 0u8 {
+            let cycle_path: Vec<str> = []
+            if dfs_find_cycle(i, dep_adj, spec.steps, mut color, mut parent, mut cycle_path) {
+                let path_str = join_arrow(cycle_path)
+                let first_id = if !cycle_path.is_empty() { cycle_path[0u64].clone() } else { "" }
+                return .Err(DagError {
+                    kind: .CycleDetected,
+                    step_id: first_id,
+                    missing_dep: "",
+                    cycle_path,
+                    detail: "dependency cycle detected: ${path_str}",
+                })
+            }
+        }
+    }
+
+    // 4. Compute exact topological depths
+    let depths: Vec<u64> = []
+    let computed: Vec<bool> = []
+    for _ in 0u64..n {
+        depths.push(0u64)
+        computed.push(false)
+    }
+    let max_depth = 0u64
+    for i in 0u64..n {
+        let d = compute_depth_rec(i, dep_adj, mut depths, mut computed)
+        if d > max_depth {
+            max_depth = d
+        }
+    }
+
+    // 5. Kahn wave packing respecting max_concurrency
+    let assigned: Vec<bool> = []
+    let step_wave: Vec<u64> = []
+    for _ in 0u64..n {
+        assigned.push(false)
+        step_wave.push(0u64)
+    }
+
+    let waves: Vec<ExecutionWave> = []
+    let topo_order: Vec<str> = []
+    let assigned_count = 0u64
+    let wave_num = 0u64
+
+    while assigned_count < n {
+        let ready: Vec<u64> = []
+        for i in 0u64..n {
+            if !assigned[i] && in_degree[i] == 0u64 {
+                ready.push(i)
+            }
+        }
+        sort_candidates_by_depth_then_id(mut ready, depths, spec.steps)
+        let take = if ready.len() < spec.max_concurrency { ready.len() } else { spec.max_concurrency }
+
+        let w_ids: Vec<str> = []
+        let w_indices: Vec<u64> = []
+        for k in 0u64..take {
+            let idx = ready[k]
+            assigned[idx] = true
+            step_wave[idx] = wave_num
+            w_ids.push(spec.steps[idx].id.clone())
+            w_indices.push(idx)
+            topo_order.push(spec.steps[idx].id.clone())
+            assigned_count += 1u64
+        }
+
+        for k in 0u64..w_indices.len() {
+            let u = w_indices[k]
+            for di in 0u64..dependents[u].len() {
+                let child = dependents[u][di]
+                if in_degree[child] > 0u64 {
+                    in_degree[child] -= 1u64
+                }
+            }
+        }
+
+        waves.push(ExecutionWave {
+            wave: wave_num,
+            step_ids: w_ids,
+            step_indices: w_indices,
+        })
+        wave_num += 1u64
+    }
+
+    .Ok(ExecutionPlan {
+        waves,
+        topo_order,
+        step_wave,
+        max_concurrency: spec.max_concurrency,
+        critical_depth: max_depth + 1u64,
+    })
+}
+
+// ===========================================================================
+// 3. Hash-Chained SHA-256 Receipt Ledger
+// ===========================================================================
+
+pub fn compute_receipt_hash(
+    prev_hash: str,
+    step_id: str,
+    attempt: u64,
+    status: StepState,
+    elapsed_ms: u64,
+    artifact_digest: str,
+) -> str {
+    let buf: Vec<u8> = []
+    push_len_str(mut buf, RECEIPT_DOMAIN_TAG)
+    push_len_str(mut buf, prev_hash)
+    push_len_str(mut buf, step_id)
+    push_u64_be(mut buf, attempt)
+    push_len_str(mut buf, StepState.as_str(status))
+    push_u64_be(mut buf, elapsed_ms)
+    push_len_str(mut buf, artifact_digest)
+    std.enc.hex_str(std.slice.to_vec(std.crypto.sha256(buf)))
+}
+
+pub fn ReceiptLedger.append(
+    mut ledger: ReceiptLedger,
+    step_id: str,
+    lane: str,
+    wave: u64,
+    attempt: u64,
+    status: StepState,
+    elapsed_ms: u64,
+    artifact_digest: str,
+) -> str {
+    let seq = ledger.entries.len() + 1u64
+    let prev = ledger.ledger_root_hex.clone()
+    let norm_digest = if artifact_digest.is_empty() { "-" } else { artifact_digest.clone() }
+    let hash = compute_receipt_hash(prev, step_id, attempt, status, elapsed_ms, norm_digest)
+    ledger.entries.push(ReceiptEntry {
+        seq,
+        prev_hash: prev,
+        step_id: step_id.clone(),
+        lane: lane.clone(),
+        wave,
+        attempt,
+        status,
+        elapsed_ms,
+        artifact_digest: norm_digest,
+        entry_hash: hash.clone(),
+    })
+    ledger.ledger_root_hex = hash.clone()
+    hash
+}
+
+pub fn verify_receipt_chain(ledger: ReceiptLedger) -> ReceiptVerifyResult {
+    let expected_prev = GENESIS_HASH.clone()
+    let n = ledger.entries.len()
+    for i in 0u64..n {
+        let e = ledger.entries[i]
+        let expected_seq = i + 1u64
+        if e.seq != expected_seq {
+            return ReceiptVerifyResult {
+                valid: false,
+                entries_checked: i,
+                broken_at_seq: expected_seq.to_i64(),
+                detail: "sequence mismatch at index ${i}: expected ${expected_seq}, found ${e.seq}",
+            }
+        }
+        if e.prev_hash != expected_prev {
+            return ReceiptVerifyResult {
+                valid: false,
+                entries_checked: i,
+                broken_at_seq: e.seq.to_i64(),
+                detail: "broken prev_hash link at seq ${e.seq} (step '${e.step_id}')",
+            }
+        }
+        let recomputed = compute_receipt_hash(
+            e.prev_hash,
+            e.step_id,
+            e.attempt,
+            e.status,
+            e.elapsed_ms,
+            e.artifact_digest,
+        )
+        if e.entry_hash != recomputed {
+            return ReceiptVerifyResult {
+                valid: false,
+                entries_checked: i,
+                broken_at_seq: e.seq.to_i64(),
+                detail: "hash mismatch at seq ${e.seq} (step '${e.step_id}'): expected ${recomputed}",
+            }
+        }
+        expected_prev = e.entry_hash.clone()
+    }
+    if ledger.ledger_root_hex != expected_prev {
+        return ReceiptVerifyResult {
+            valid: false,
+            entries_checked: n,
+            broken_at_seq: n.to_i64(),
+            detail: "ledger_root_hex does not match final chain hash",
+        }
+    }
+    ReceiptVerifyResult {
+        valid: true,
+        entries_checked: n,
+        broken_at_seq: -1i64,
+        detail: "ok (${n} receipt(s) verified)",
+    }
+}
+
+// ===========================================================================
+// 4. Deterministic Sans-I/O Execution Engine
+// ===========================================================================
+
+priv fn find_runtime_index(steps: [StepRuntime], id: str) -> u64 {
+    for i in 0u64..steps.len() {
+        if steps[i].id == id {
+            return i
+        }
+    }
+    NONE_IDX
+}
+
+priv fn find_breaker_index(breakers: [LaneBreaker], lane: str) -> u64 {
+    for i in 0u64..breakers.len() {
+        if breakers[i].lane == lane {
+            return i
+        }
+    }
+    NONE_IDX
+}
+
+priv fn emit_event(
+    mut engine: WorkflowEngine,
+    wave: u64,
+    step_id: str,
+    lane: str,
+    kind: StepEventKind,
+    attempt: u64,
+    backoff_ms: u64,
+    elapsed_ms: u64,
+    detail: str,
+) {
+    let seq = engine.events.len() + 1u64
+    engine.events.push(StepEvent {
+        seq,
+        wave,
+        step_id: step_id.clone(),
+        lane: lane.clone(),
+        kind,
+        attempt,
+        backoff_ms,
+        elapsed_ms,
+        detail: detail.clone(),
+    })
+}
+
+priv fn required_dep_failure_reason(engine: WorkflowEngine, step_idx: u64) -> Option<str> {
+    let deps = engine.steps[step_idx].deps
+    for di in 0u64..deps.len() {
+        let dep_idx = find_runtime_index(engine.steps, deps[di])
+        if dep_idx == NONE_IDX {
+            continue
+        }
+        let dep = engine.steps[dep_idx]
+        if dep.guard == .Required {
+            if dep.state == .Failed || dep.state == .Skipped || dep.state == .Tripped {
+                return .Some("required dependency '${dep.id}' ended as ${StepState.as_str(dep.state)}")
+            }
+        }
+    }
+    .None
+}
+
+priv fn cancel_remaining_fail_fast(mut engine: WorkflowEngine, trigger_step_id: str) {
+    for wi in 0u64..engine.plan.waves.len() {
+        let wave_indices = engine.plan.waves[wi].step_indices
+        for k in 0u64..wave_indices.len() {
+            let idx = wave_indices[k]
+            let st = engine.steps[idx].state
+            if st == .Pending || st == .Ready || st == .Retrying {
+                let reason = "cancelled by fail-fast after '${trigger_step_id}'"
+                engine.steps[idx].state = .Skipped
+                engine.steps[idx].detail = reason.clone()
+                engine.steps[idx].artifact_digest = "-"
+                let sid = engine.steps[idx].id.clone()
+                let lane = engine.steps[idx].lane.clone()
+                let w = engine.steps[idx].wave
+                let att = engine.steps[idx].attempts
+                let el = engine.steps[idx].elapsed_ms
+                ReceiptLedger.append(mut engine.ledger, sid, lane, w, att, .Skipped, el, "-")
+                emit_event(mut engine, w, sid, lane, .StepSkipped, att, 0u64, 0u64, reason)
+            }
+        }
+    }
+}
+
+priv fn trip_ready_in_lane(mut engine: WorkflowEngine, lane: str, tripped_by: str) {
+    for wi in 0u64..engine.plan.waves.len() {
+        let wave_indices = engine.plan.waves[wi].step_indices
+        for k in 0u64..wave_indices.len() {
+            let idx = wave_indices[k]
+            if engine.steps[idx].lane == lane {
+                let st = engine.steps[idx].state
+                if st == .Ready || st == .Retrying {
+                    let reason = "lane '${lane}' circuit breaker open (tripped by '${tripped_by}')"
+                    engine.steps[idx].state = .Tripped
+                    engine.steps[idx].detail = reason.clone()
+                    engine.steps[idx].artifact_digest = "-"
+                    let sid = engine.steps[idx].id.clone()
+                    let w = engine.steps[idx].wave
+                    let att = engine.steps[idx].attempts
+                    let el = engine.steps[idx].elapsed_ms
+                    ReceiptLedger.append(mut engine.ledger, sid, lane, w, att, .Tripped, el, "-")
+                    emit_event(mut engine, w, sid, lane, .StepTripped, att, 0u64, 0u64, reason)
+                }
+            }
+        }
+    }
+}
+
+pub fn WorkflowEngine.new(spec: WorkflowSpec) -> Result<WorkflowEngine, DagError> {
+    let owned_spec = clone_workflow_spec(spec)
+    let plan = match validate_workflow(owned_spec) {
+        .Ok(p) => p,
+        .Err(e) => { return .Err(e) },
+    }
+    let steps: Vec<StepRuntime> = []
+    let breakers: Vec<LaneBreaker> = []
+
+    for i in 0u64..owned_spec.steps.len() {
+        let s = owned_spec.steps[i]
+        steps.push(StepRuntime {
+            id: s.id.clone(),
+            lane: s.lane.clone(),
+            deps: clone_str_vec(s.deps),
+            retry: s.retry,
+            timeout_ms: s.timeout_ms,
+            guard: s.guard,
+            cmd: s.cmd.clone(),
+            wave: plan.step_wave[i],
+            state: .Pending,
+            attempts: 0u64,
+            last_backoff_ms: 0u64,
+            total_backoff_ms: 0u64,
+            elapsed_ms: 0u64,
+            artifact_digest: "-",
+            detail: "",
+        })
+        if find_breaker_index(breakers, s.lane) == NONE_IDX {
+            breakers.push(LaneBreaker {
+                lane: s.lane.clone(),
+                consecutive_failures: 0u64,
+                total_failures: 0u64,
+                trip_threshold: owned_spec.breaker_trip_threshold,
+                tripped: false,
+                tripped_by_step: "",
+            })
+        }
+    }
+
+    .Ok(WorkflowEngine {
+        spec: owned_spec,
+        plan,
+        steps,
+        breakers,
+        events: [],
+        warnings: [],
+        ledger: ReceiptLedger.empty(),
+        current_wave: 0u64,
+        opened_wave: -1i64,
+        peak_concurrency: 0u64,
+        total_elapsed_ms: 0u64,
+        halted_fail_fast: false,
+        finished: false,
+    })
+}
+
+pub fn WorkflowEngine.prepare_ready(mut engine: WorkflowEngine) -> Vec<DispatchTicket> {
+    while !engine.finished && engine.current_wave < engine.plan.waves.len() {
+        let w = engine.current_wave
+        if engine.opened_wave < w.to_i64() {
+            engine.opened_wave = w.to_i64()
+            emit_event(
+                mut engine,
+                w,
+                "",
+                "",
+                .WaveOpened,
+                0u64,
+                0u64,
+                0u64,
+                "opened wave ${w} (${engine.plan.waves[w].step_indices.len()} step(s))",
+            )
+        }
+
+        let wave_indices = engine.plan.waves[w].step_indices
+        for k in 0u64..wave_indices.len() {
+            let idx = wave_indices[k]
+            let st = engine.steps[idx].state
+            if st == .Pending || st == .Retrying {
+                if engine.halted_fail_fast {
+                    let reason = "cancelled by fail-fast"
+                    engine.steps[idx].state = .Skipped
+                    engine.steps[idx].detail = reason.clone()
+                    engine.steps[idx].artifact_digest = "-"
+                    let sid = engine.steps[idx].id.clone()
+                    let lane = engine.steps[idx].lane.clone()
+                    let att = engine.steps[idx].attempts
+                    let el = engine.steps[idx].elapsed_ms
+                    ReceiptLedger.append(mut engine.ledger, sid, lane, w, att, .Skipped, el, "-")
+                    emit_event(mut engine, w, sid, lane, .StepSkipped, att, 0u64, 0u64, reason)
+                } else {
+                    let b_idx = find_breaker_index(engine.breakers, engine.steps[idx].lane)
+                    let lane_tripped = b_idx != NONE_IDX && engine.breakers[b_idx].tripped
+                    match required_dep_failure_reason(engine, idx) {
+                        .Some(reason) => {
+                            engine.steps[idx].state = .Skipped
+                            engine.steps[idx].detail = reason.clone()
+                            engine.steps[idx].artifact_digest = "-"
+                            let sid = engine.steps[idx].id.clone()
+                            let lane = engine.steps[idx].lane.clone()
+                            let att = engine.steps[idx].attempts
+                            let el = engine.steps[idx].elapsed_ms
+                            ReceiptLedger.append(mut engine.ledger, sid, lane, w, att, .Skipped, el, "-")
+                            emit_event(mut engine, w, sid, lane, .StepSkipped, att, 0u64, 0u64, reason)
+                        },
+                        .None => {
+                            if lane_tripped {
+                                let by = engine.breakers[b_idx].tripped_by_step.clone()
+                                let lane = engine.steps[idx].lane.clone()
+                                let reason = "lane '${lane}' circuit breaker open (tripped by '${by}')"
+                                engine.steps[idx].state = .Tripped
+                                engine.steps[idx].detail = reason.clone()
+                                engine.steps[idx].artifact_digest = "-"
+                                let sid = engine.steps[idx].id.clone()
+                                let att = engine.steps[idx].attempts
+                                let el = engine.steps[idx].elapsed_ms
+                                ReceiptLedger.append(mut engine.ledger, sid, lane, w, att, .Tripped, el, "-")
+                                emit_event(mut engine, w, sid, lane, .StepTripped, att, 0u64, 0u64, reason)
+                            } else if st == .Pending {
+                                engine.steps[idx].state = .Ready
+                                let sid = engine.steps[idx].id.clone()
+                                let lane = engine.steps[idx].lane.clone()
+                                emit_event(mut engine, w, sid, lane, .StepReady, 0u64, 0u64, 0u64, "ready")
+                            }
+                        },
+                    }
+                }
+            }
+        }
+
+        let tickets: Vec<DispatchTicket> = []
+        let running_count = 0u64
+        for k in 0u64..wave_indices.len() {
+            let idx = wave_indices[k]
+            let s = engine.steps[idx]
+            if s.state == .Ready || s.state == .Retrying {
+                let backoff = if s.state == .Retrying { s.last_backoff_ms } else { 0u64 }
+                tickets.push(DispatchTicket {
+                    step_id: s.id.clone(),
+                    lane: s.lane.clone(),
+                    wave: s.wave,
+                    next_attempt: s.attempts + 1u64,
+                    backoff_ms: backoff,
+                    timeout_ms: s.timeout_ms,
+                    cmd: s.cmd.clone(),
+                })
+            } else if s.state == .Running {
+                running_count += 1u64
+            }
+        }
+
+        if !tickets.is_empty() || running_count > 0u64 {
+            return tickets
+        }
+
+        engine.current_wave += 1u64
+    }
+
+    if !engine.finished && engine.current_wave >= engine.plan.waves.len() {
+        engine.finished = true
+        let verdict = if WorkflowEngine.is_sealed(engine) { "sealed" } else { "halted" }
+        emit_event(
+            mut engine,
+            engine.current_wave,
+            "",
+            "",
+            .PipelineFinished,
+            0u64,
+            0u64,
+            engine.total_elapsed_ms,
+            "pipeline ${verdict}",
+        )
+    }
+
+    []
+}
+
+pub fn WorkflowEngine.start_step(mut engine: WorkflowEngine, step_id: str) -> Result<DispatchTicket, EngineError> {
+    let idx = find_runtime_index(engine.steps, step_id)
+    if idx == NONE_IDX {
+        return .Err(EngineError {
+            kind: .UnknownStep,
+            step_id: step_id.clone(),
+            detail: "unknown step '${step_id}'",
+        })
+    }
+    let st = engine.steps[idx].state
+    if st != .Ready && st != .Retrying {
+        return .Err(EngineError {
+            kind: .InvalidStateTransition,
+            step_id: step_id.clone(),
+            detail: "step '${step_id}' cannot start from state ${StepState.as_str(st)}",
+        })
+    }
+    let b_idx = find_breaker_index(engine.breakers, engine.steps[idx].lane)
+    if b_idx != NONE_IDX && engine.breakers[b_idx].tripped {
+        return .Err(EngineError {
+            kind: .LaneBreakerOpen,
+            step_id: step_id.clone(),
+            detail: "lane '${engine.steps[idx].lane}' circuit breaker is open",
+        })
+    }
+
+    let backoff = if st == .Retrying { engine.steps[idx].last_backoff_ms } else { 0u64 }
+    engine.steps[idx].state = .Running
+    engine.steps[idx].attempts += 1u64
+
+    let active_running = 0u64
+    for i in 0u64..engine.steps.len() {
+        if engine.steps[i].state == .Running {
+            active_running += 1u64
+        }
+    }
+    if active_running > engine.peak_concurrency {
+        engine.peak_concurrency = active_running
+    }
+
+    let sid = engine.steps[idx].id.clone()
+    let lane = engine.steps[idx].lane.clone()
+    let w = engine.steps[idx].wave
+    let att = engine.steps[idx].attempts
+    let t_ms = engine.steps[idx].timeout_ms
+    let cmd = engine.steps[idx].cmd.clone()
+
+    emit_event(mut engine, w, sid, lane, .StepStarted, att, backoff, 0u64, "attempt ${att} started")
+
+    .Ok(DispatchTicket {
+        step_id: sid,
+        lane,
+        wave: w,
+        next_attempt: att,
+        backoff_ms: backoff,
+        timeout_ms: t_ms,
+        cmd,
+    })
+}
+
+pub fn WorkflowEngine.record_outcome(mut engine: WorkflowEngine, outcome: StepOutcome) -> Result<StepState, EngineError> {
+    let idx = find_runtime_index(engine.steps, outcome.step_id)
+    if idx == NONE_IDX {
+        return .Err(EngineError {
+            kind: .UnknownStep,
+            step_id: outcome.step_id.clone(),
+            detail: "unknown step '${outcome.step_id}'",
+        })
+    }
+    if engine.steps[idx].state != .Running {
+        return .Err(EngineError {
+            kind: .InvalidStateTransition,
+            step_id: outcome.step_id.clone(),
+            detail: "step '${outcome.step_id}' is not running (state=${StepState.as_str(engine.steps[idx].state)})",
+        })
+    }
+
+    engine.steps[idx].elapsed_ms = engine.steps[idx].elapsed_ms.saturating_add(outcome.elapsed_ms)
+    engine.total_elapsed_ms = engine.total_elapsed_ms.saturating_add(outcome.elapsed_ms)
+    engine.steps[idx].detail = outcome.detail.clone()
+
+    let sid = engine.steps[idx].id.clone()
+    let lane = engine.steps[idx].lane.clone()
+    let w = engine.steps[idx].wave
+    let att = engine.steps[idx].attempts
+    let total_el = engine.steps[idx].elapsed_ms
+    let b_idx = find_breaker_index(engine.breakers, lane)
+
+    if outcome.ok {
+        let digest = if outcome.artifact_digest.is_empty() { "-" } else { outcome.artifact_digest.clone() }
+        engine.steps[idx].state = .Passed
+        engine.steps[idx].artifact_digest = digest.clone()
+        if b_idx != NONE_IDX && !engine.breakers[b_idx].tripped {
+            engine.breakers[b_idx].consecutive_failures = 0u64
+        }
+        ReceiptLedger.append(mut engine.ledger, sid, lane, w, att, .Passed, total_el, digest)
+        emit_event(mut engine, w, sid, lane, .StepPassed, att, 0u64, outcome.elapsed_ms, outcome.detail)
+        return .Ok(.Passed)
+    }
+
+    // Failure path: update per-lane circuit breaker
+    let newly_tripped = false
+    let breaker_open = false
+    if b_idx != NONE_IDX {
+        engine.breakers[b_idx].consecutive_failures += 1u64
+        engine.breakers[b_idx].total_failures += 1u64
+        let thresh = engine.breakers[b_idx].trip_threshold
+        if thresh > 0u64 && engine.breakers[b_idx].consecutive_failures >= thresh && !engine.breakers[b_idx].tripped {
+            engine.breakers[b_idx].tripped = true
+            engine.breakers[b_idx].tripped_by_step = sid.clone()
+            newly_tripped = true
+            emit_event(
+                mut engine,
+                w,
+                sid,
+                lane,
+                .LaneBreakerTripped,
+                att,
+                0u64,
+                outcome.elapsed_ms,
+                "lane '${lane}' tripped at ${engine.breakers[b_idx].consecutive_failures}/${thresh} consecutive failures",
+            )
+        }
+        breaker_open = engine.breakers[b_idx].tripped
+    }
+
+    let retries_used = if att > 0u64 { att - 1u64 } else { 0u64 }
+    let can_retry = retries_used < engine.steps[idx].retry.max_retries
+
+    if !breaker_open && can_retry {
+        let backoff_ms = RetryPolicy.compute_backoff_ms(engine.steps[idx].retry, att)
+        engine.steps[idx].last_backoff_ms = backoff_ms
+        engine.steps[idx].total_backoff_ms = engine.steps[idx].total_backoff_ms.saturating_add(backoff_ms)
+        engine.steps[idx].state = .Retrying
+        emit_event(
+            mut engine,
+            w,
+            sid,
+            lane,
+            .StepRetryScheduled,
+            att,
+            backoff_ms,
+            outcome.elapsed_ms,
+            "retry ${att}/${engine.steps[idx].retry.max_retries} scheduled after ${backoff_ms}ms",
+        )
+        return .Ok(.Retrying)
+    }
+
+    // Terminal failure (or retry aborted by newly tripped breaker)
+    let term_state = if breaker_open && can_retry { StepState.Tripped } else { StepState.Failed }
+    let fail_digest = if outcome.artifact_digest.is_empty() { "-" } else { outcome.artifact_digest.clone() }
+    engine.steps[idx].state = term_state
+    engine.steps[idx].artifact_digest = fail_digest.clone()
+    ReceiptLedger.append(mut engine.ledger, sid, lane, w, att, term_state, total_el, fail_digest)
+
+    if term_state == .Tripped {
+        emit_event(mut engine, w, sid, lane, .StepTripped, att, 0u64, outcome.elapsed_ms, outcome.detail)
+    } else {
+        emit_event(mut engine, w, sid, lane, .StepFailed, att, 0u64, outcome.elapsed_ms, outcome.detail)
+    }
+
+    if engine.steps[idx].guard == .Optional {
+        engine.warnings.push("optional step '${sid}' ended as ${StepState.as_str(term_state)} after ${att} attempt(s); continuing downstream")
+    } else if engine.spec.fail_fast && !engine.halted_fail_fast {
+        engine.halted_fail_fast = true
+        emit_event(
+            mut engine,
+            w,
+            sid,
+            lane,
+            .FailFastTriggered,
+            att,
+            0u64,
+            0u64,
+            "fail-fast triggered by required step '${sid}'",
+        )
+        cancel_remaining_fail_fast(mut engine, sid)
+    }
+
+    if newly_tripped {
+        trip_ready_in_lane(mut engine, lane, sid)
+    }
+
+    .Ok(term_state)
+}
+
+pub fn WorkflowEngine.get_step(engine: WorkflowEngine, step_id: str) -> Option<StepRuntime> {
+    let idx = find_runtime_index(engine.steps, step_id)
+    if idx == NONE_IDX {
+        return .None
+    }
+    let s = engine.steps[idx]
+    .Some(StepRuntime {
+        id: s.id.clone(),
+        lane: s.lane.clone(),
+        deps: clone_str_vec(s.deps),
+        retry: s.retry,
+        timeout_ms: s.timeout_ms,
+        guard: s.guard,
+        cmd: s.cmd.clone(),
+        wave: s.wave,
+        state: s.state,
+        attempts: s.attempts,
+        last_backoff_ms: s.last_backoff_ms,
+        total_backoff_ms: s.total_backoff_ms,
+        elapsed_ms: s.elapsed_ms,
+        artifact_digest: s.artifact_digest.clone(),
+        detail: s.detail.clone(),
+    })
+}
+
+pub fn WorkflowEngine.is_sealed(engine: WorkflowEngine) -> bool {
+    if !engine.finished || engine.halted_fail_fast {
+        return false
+    }
+    for i in 0u64..engine.steps.len() {
+        let s = engine.steps[i]
+        if s.guard == .Required && s.state != .Passed {
+            return false
+        }
+        if s.state == .Tripped {
+            return false
+        }
+    }
+    let check = verify_receipt_chain(engine.ledger)
+    check.valid
+}
+
+pub fn WorkflowEngine.verdict_str(engine: WorkflowEngine) -> str {
+    if !engine.finished {
+        return "PIPELINE IN PROGRESS"
+    }
+    if WorkflowEngine.is_sealed(engine) {
+        "PIPELINE SEALED"
+    } else {
+        "PIPELINE HALTED"
+    }
+}
+
+pub fn run_with_outcomes(spec: WorkflowSpec, scripted: [StepOutcome]) -> Result<WorkflowEngine, DagError> {
+    let engine = match WorkflowEngine.new(spec) {
+        .Ok(e) => e,
+        .Err(err) => { return .Err(err) },
+    }
+    let consumed: Vec<bool> = []
+    for _ in 0u64..scripted.len() {
+        consumed.push(false)
+    }
+
+    let safety_guard = (engine.steps.len() + 1u64) * (MAX_RETRIES_LIMIT + 4u64)
+    let iter = 0u64
+    while !engine.finished && iter < safety_guard {
+        iter += 1u64
+        let tickets = WorkflowEngine.prepare_ready(mut engine)
+        if tickets.is_empty() {
+            break
+        }
+        let started: Vec<str> = []
+        for i in 0u64..tickets.len() {
+            match WorkflowEngine.start_step(mut engine, tickets[i].step_id) {
+                .Ok(_) => { started.push(tickets[i].step_id.clone()) },
+                .Err(_) => {},
+            }
+        }
+        for i in 0u64..started.len() {
+            let sid = started[i]
+            let s_idx = find_runtime_index(engine.steps, sid)
+            if s_idx == NONE_IDX || engine.steps[s_idx].state != .Running {
+                continue
+            }
+            let found_idx = NONE_IDX
+            for oi in 0u64..scripted.len() {
+                if !consumed[oi] && scripted[oi].step_id == sid {
+                    found_idx = oi
+                    break
+                }
+            }
+            let outcome = if found_idx != NONE_IDX {
+                consumed[found_idx] = true
+                let sc = scripted[found_idx]
+                StepOutcome {
+                    step_id: sc.step_id.clone(),
+                    ok: sc.ok,
+                    elapsed_ms: sc.elapsed_ms,
+                    artifact_digest: sc.artifact_digest.clone(),
+                    detail: sc.detail.clone(),
+                }
+            } else {
+                StepOutcome.pass(sid, 10u64, sha256_hex_str("artifact:${sid}"), "ok")
+            }
+            match WorkflowEngine.record_outcome(mut engine, outcome) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+    }
+
+    let _ = WorkflowEngine.prepare_ready(mut engine)
+    .Ok(engine)
+}
+
+// ===========================================================================
+// 5. Industrial-Punk Pure 7-Bit ASCII Pipeline Control Sheet
+// ===========================================================================
+
+priv fn ascii_rule(ch: u8, width: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(width + 1u64)
+    for _ in 0u64..width {
+        out.push_byte(ch)
+    }
+    out.push_byte(10u8)
+    bytes_to_str(out)
+}
+
+priv fn sanitize_ascii_7bit(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 32u8 && b <= 126u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(63u8)
+        }
+    }
+    bytes_to_str(out)
+}
+
+priv fn pad_right_trunc(s: str, width: u64) -> str {
+    let clean = sanitize_ascii_7bit(s)
+    let out = std.bytes.Bytes.with_capacity(width)
+    let n = clean.len()
+    if n >= width {
+        for i in 0u64..width {
+            out.push_byte(clean.byte(i))
+        }
+    } else {
+        out.push_str(clean)
+        for _ in n..width {
+            out.push_byte(32u8)
+        }
+    }
+    bytes_to_str(out)
+}
+
+priv fn pad_left_str(s: str, width: u64) -> str {
+    let clean = sanitize_ascii_7bit(s)
+    let out = std.bytes.Bytes.with_capacity(width)
+    let n = clean.len()
+    if n >= width {
+        for i in 0u64..width {
+            out.push_byte(clean.byte(i))
+        }
+    } else {
+        for _ in n..width {
+            out.push_byte(32u8)
+        }
+        out.push_str(clean)
+    }
+    bytes_to_str(out)
+}
+
+priv fn sheet_row(content: str) -> str {
+    let inner = SHEET_WIDTH - 4u64
+    "| ${pad_right_trunc(content, inner)} |\n"
+}
+
+priv fn slot_bar(used: u64, cap: u64, width: u64) -> str {
+    let filled = if cap == 0u64 {
+        0u64
+    } else if used >= cap {
+        width
+    } else {
+        (used * width) / cap
+    }
+    let out = std.bytes.Bytes.with_capacity(width + 2u64)
+    out.push_byte(91u8)
+    for i in 0u64..width {
+        if i < filled {
+            out.push_byte(35u8)
+        } else {
+            out.push_byte(46u8)
+        }
+    }
+    out.push_byte(93u8)
+    bytes_to_str(out)
+}
+
+pub fn format_workflow_sheet(engine: WorkflowEngine) -> str {
+    let heavy = ascii_rule(61u8, SHEET_WIDTH)
+    let light = ascii_rule(45u8, SHEET_WIDTH)
+    let out = std.bytes.Bytes.new()
+
+    let c_pass = 0u64
+    let c_fail = 0u64
+    let c_skip = 0u64
+    let c_trip = 0u64
+    let c_rtry = 0u64
+    for i in 0u64..engine.steps.len() {
+        match engine.steps[i].state {
+            .Passed => { c_pass += 1u64 },
+            .Failed => { c_fail += 1u64 },
+            .Skipped => { c_skip += 1u64 },
+            .Tripped => { c_trip += 1u64 },
+            .Retrying => { c_rtry += 1u64 },
+            .Pending => {},
+            .Ready => {},
+            .Running => {},
+        }
+    }
+
+    let cap = engine.spec.max_concurrency
+    let util_pct = if cap == 0u64 { 0u64 } else { (engine.peak_concurrency * 100u64) / cap }
+    let bar = slot_bar(engine.peak_concurrency, cap, 20u64)
+    let ff_str = if engine.spec.fail_fast { "ON" } else { "OFF" }
+    let chain_check = verify_receipt_chain(engine.ledger)
+    let chain_str = if chain_check.valid { "VERIFIED" } else { "CORRUPTED" }
+
+    out.push_str(heavy)
+    out.push_str(sheet_row("BM_AGENT_WORKFLOW // DAG PIPELINE TELEMETRY"))
+    out.push_str(heavy)
+    out.push_str(sheet_row(
+        "WORKFLOW: ${engine.spec.name} | CAP:${cap} | FAIL_FAST:${ff_str} | BREAKER:${engine.spec.breaker_trip_threshold}"
+    ))
+    out.push_str(sheet_row(
+        "STEPS:${engine.steps.len()} PASS:${c_pass} FAIL:${c_fail} SKIP:${c_skip} TRIP:${c_trip} RTRY:${c_rtry} WARN:${engine.warnings.len()} TIME:${engine.total_elapsed_ms}ms"
+    ))
+    out.push_str(sheet_row(
+        "SLOTS   : ${bar} ${engine.peak_concurrency}/${cap} (${util_pct}%) | WAVES:${engine.plan.waves.len()} | DEPTH:${engine.plan.critical_depth}"
+    ))
+    out.push_str(light)
+    out.push_str(sheet_row("WAVE  STATE   STEP                LANE        ATT   BACKOFF    TIME     GATE"))
+    out.push_str(light)
+
+    for wi in 0u64..engine.plan.waves.len() {
+        let wave_indices = engine.plan.waves[wi].step_indices
+        for k in 0u64..wave_indices.len() {
+            let s = engine.steps[wave_indices[k]]
+            let w_col = pad_right_trunc("W${s.wave}", 4u64)
+            let st_col = StepState.badge(s.state)
+            let id_col = pad_right_trunc(s.id, 18u64)
+            let ln_col = pad_right_trunc(s.lane, 10u64)
+            let att_col = pad_left_str("${s.attempts}/${s.retry.max_retries + 1u64}", 5u64)
+            let bo_col = pad_left_str("${s.total_backoff_ms}ms", 8u64)
+            let tm_col = pad_left_str("${s.elapsed_ms}ms", 8u64)
+            let gt_col = StepGuard.badge(s.guard)
+            out.push_str(sheet_row("${w_col}  ${st_col}  ${id_col}  ${ln_col}  ${att_col}  ${bo_col}  ${tm_col}  ${gt_col}"))
+        }
+    }
+
+    out.push_str(light)
+    out.push_str(sheet_row("LANE CIRCUIT BREAKERS"))
+    for bi in 0u64..engine.breakers.len() {
+        let b = engine.breakers[bi]
+        let b_tag = if b.tripped { "[OPEN/TRIP]" } else { "[CLOSED]   " }
+        let by_str = if b.tripped { " tripped_by=${b.tripped_by_step}" } else { "" }
+        out.push_str(sheet_row(
+            "${b_tag} ${pad_right_trunc(b.lane, 14u64)} consec=${b.consecutive_failures}/${b.trip_threshold} total_fail=${b.total_failures}${by_str}"
+        ))
+    }
+
+    if !engine.warnings.is_empty() {
+        out.push_str(light)
+        out.push_str(sheet_row("WARNINGS (${engine.warnings.len()})"))
+        for wi in 0u64..engine.warnings.len() {
+            out.push_str(sheet_row("[WARN] ${engine.warnings[wi]}"))
+        }
+    }
+
+    out.push_str(light)
+    out.push_str(sheet_row("LEDGER  : ${engine.ledger.entries.len()} RECEIPT(S) | CHAIN:${chain_str}"))
+    out.push_str(sheet_row("SHA256  : ${engine.ledger.ledger_root_hex}"))
+    out.push_str(heavy)
+    out.push_str(sheet_row("VERDICT: ${WorkflowEngine.verdict_str(engine)}"))
+    out.push_str(heavy)
+
+    bytes_to_str(out)
+}
+
+// ===========================================================================
+// 6. Deterministic JSON Emitter (`bm.agent_workflow.v1`)
+// ===========================================================================
+
+priv fn hex_nibble(v: u32) -> u8 {
+    if v < 10u32 { (48u32 + v).to_u8() } else { (87u32 + v).to_u8() }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_nibble((b.to_u32() >> 4u32) & 0xFu32))
+            out.push_byte(hex_nibble(b.to_u32() & 0xFu32))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+pub fn format_workflow_json(engine: WorkflowEngine) -> str {
+    let out = std.bytes.Bytes.new()
+    let c_pass = 0u64
+    let c_fail = 0u64
+    let c_skip = 0u64
+    let c_trip = 0u64
+    let c_rtry = 0u64
+    let c_pend = 0u64
+    for i in 0u64..engine.steps.len() {
+        match engine.steps[i].state {
+            .Passed => { c_pass += 1u64 },
+            .Failed => { c_fail += 1u64 },
+            .Skipped => { c_skip += 1u64 },
+            .Tripped => { c_trip += 1u64 },
+            .Retrying => { c_rtry += 1u64 },
+            .Pending => { c_pend += 1u64 },
+            .Ready => { c_pend += 1u64 },
+            .Running => { c_pend += 1u64 },
+        }
+    }
+    let sealed = WorkflowEngine.is_sealed(engine)
+    let chain = verify_receipt_chain(engine.ledger)
+
+    out.push_str("{\"schema\":")
+    push_json_str(mut out, SCHEMA_VERSION)
+    out.push_str(",\"workflow\":")
+    push_json_str(mut out, engine.spec.name)
+    out.push_str(",\"verdict\":")
+    push_json_str(mut out, WorkflowEngine.verdict_str(engine))
+    out.push_str(",\"sealed\":")
+    push_json_bool(mut out, sealed)
+    out.push_str(",\"max_concurrency\":")
+    out.push_u64(engine.spec.max_concurrency)
+    out.push_str(",\"peak_concurrency\":")
+    out.push_u64(engine.peak_concurrency)
+    out.push_str(",\"fail_fast\":")
+    push_json_bool(mut out, engine.spec.fail_fast)
+    out.push_str(",\"halted_fail_fast\":")
+    push_json_bool(mut out, engine.halted_fail_fast)
+    out.push_str(",\"breaker_trip_threshold\":")
+    out.push_u64(engine.spec.breaker_trip_threshold)
+    out.push_str(",\"total_elapsed_ms\":")
+    out.push_u64(engine.total_elapsed_ms)
+
+    out.push_str(",\"summary\":{\"total_steps\":")
+    out.push_u64(engine.steps.len())
+    out.push_str(",\"passed\":")
+    out.push_u64(c_pass)
+    out.push_str(",\"failed\":")
+    out.push_u64(c_fail)
+    out.push_str(",\"skipped\":")
+    out.push_u64(c_skip)
+    out.push_str(",\"tripped\":")
+    out.push_u64(c_trip)
+    out.push_str(",\"retrying\":")
+    out.push_u64(c_rtry)
+    out.push_str(",\"pending\":")
+    out.push_u64(c_pend)
+    out.push_str(",\"warnings\":")
+    out.push_u64(engine.warnings.len())
+    out.push_str(",\"waves\":")
+    out.push_u64(engine.plan.waves.len())
+    out.push_str(",\"critical_depth\":")
+    out.push_u64(engine.plan.critical_depth)
+
+    out.push_str("},\"waves\":[")
+    for wi in 0u64..engine.plan.waves.len() {
+        if wi > 0u64 { out.push_byte(44u8) }
+        let w = engine.plan.waves[wi]
+        out.push_str("{\"wave\":")
+        out.push_u64(w.wave)
+        out.push_str(",\"steps\":[")
+        for si in 0u64..w.step_ids.len() {
+            if si > 0u64 { out.push_byte(44u8) }
+            push_json_str(mut out, w.step_ids[si])
+        }
+        out.push_str("]}")
+    }
+
+    out.push_str("],\"steps\":[")
+    for i in 0u64..engine.steps.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let s = engine.steps[i]
+        out.push_str("{\"id\":")
+        push_json_str(mut out, s.id)
+        out.push_str(",\"lane\":")
+        push_json_str(mut out, s.lane)
+        out.push_str(",\"wave\":")
+        out.push_u64(s.wave)
+        out.push_str(",\"guard\":")
+        push_json_str(mut out, StepGuard.as_str(s.guard))
+        out.push_str(",\"state\":")
+        push_json_str(mut out, StepState.as_str(s.state))
+        out.push_str(",\"attempts\":")
+        out.push_u64(s.attempts)
+        out.push_str(",\"max_retries\":")
+        out.push_u64(s.retry.max_retries)
+        out.push_str(",\"last_backoff_ms\":")
+        out.push_u64(s.last_backoff_ms)
+        out.push_str(",\"total_backoff_ms\":")
+        out.push_u64(s.total_backoff_ms)
+        out.push_str(",\"elapsed_ms\":")
+        out.push_u64(s.elapsed_ms)
+        out.push_str(",\"timeout_ms\":")
+        out.push_u64(s.timeout_ms)
+        out.push_str(",\"artifact_digest\":")
+        push_json_str(mut out, s.artifact_digest)
+        out.push_str(",\"detail\":")
+        push_json_str(mut out, s.detail)
+        out.push_str(",\"deps\":[")
+        for di in 0u64..s.deps.len() {
+            if di > 0u64 { out.push_byte(44u8) }
+            push_json_str(mut out, s.deps[di])
+        }
+        out.push_str("]}")
+    }
+
+    out.push_str("],\"breakers\":[")
+    for bi in 0u64..engine.breakers.len() {
+        if bi > 0u64 { out.push_byte(44u8) }
+        let b = engine.breakers[bi]
+        out.push_str("{\"lane\":")
+        push_json_str(mut out, b.lane)
+        out.push_str(",\"consecutive_failures\":")
+        out.push_u64(b.consecutive_failures)
+        out.push_str(",\"total_failures\":")
+        out.push_u64(b.total_failures)
+        out.push_str(",\"trip_threshold\":")
+        out.push_u64(b.trip_threshold)
+        out.push_str(",\"tripped\":")
+        push_json_bool(mut out, b.tripped)
+        out.push_str(",\"tripped_by_step\":")
+        push_json_str(mut out, b.tripped_by_step)
+        out.push_byte(125u8)
+    }
+
+    out.push_str("],\"warnings\":[")
+    for wi in 0u64..engine.warnings.len() {
+        if wi > 0u64 { out.push_byte(44u8) }
+        push_json_str(mut out, engine.warnings[wi])
+    }
+
+    out.push_str("],\"ledger\":{\"verified\":")
+    push_json_bool(mut out, chain.valid)
+    out.push_str(",\"entries_count\":")
+    out.push_u64(engine.ledger.entries.len())
+    out.push_str(",\"ledger_root_hex\":")
+    push_json_str(mut out, engine.ledger.ledger_root_hex)
+    out.push_str(",\"entries\":[")
+    for ri in 0u64..engine.ledger.entries.len() {
+        if ri > 0u64 { out.push_byte(44u8) }
+        let e = engine.ledger.entries[ri]
+        out.push_str("{\"seq\":")
+        out.push_u64(e.seq)
+        out.push_str(",\"prev_hash\":")
+        push_json_str(mut out, e.prev_hash)
+        out.push_str(",\"step_id\":")
+        push_json_str(mut out, e.step_id)
+        out.push_str(",\"lane\":")
+        push_json_str(mut out, e.lane)
+        out.push_str(",\"wave\":")
+        out.push_u64(e.wave)
+        out.push_str(",\"attempt\":")
+        out.push_u64(e.attempt)
+        out.push_str(",\"status\":")
+        push_json_str(mut out, StepState.as_str(e.status))
+        out.push_str(",\"elapsed_ms\":")
+        out.push_u64(e.elapsed_ms)
+        out.push_str(",\"artifact_digest\":")
+        push_json_str(mut out, e.artifact_digest)
+        out.push_str(",\"entry_hash\":")
+        push_json_str(mut out, e.entry_hash)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}}\n")
+
+    bytes_to_str(out)
+}
