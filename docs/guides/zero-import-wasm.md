@@ -10,7 +10,7 @@ A `caps: []` package cannot request filesystem, clock, network, or scheduler hos
 - Stepping physics, layout, search, or CRDT merge runs inside the WASM slab with deterministic zero steady-state allocations.
 - WebGPU renders the exported GPU buffers with matching `.wgsl` shaders; Canvas 2D acts as an automatic fallback.
 
-Example: `bm_splitflap_wasm` compiles the 144-drum Solari board into a `16 KB` static slab (`kinetic_board.wasm`, `19,601` bytes, `0` imports).
+Example: `bm_splitflap_wasm` compiles the 144-drum split-flap board into a `16 KB` static slab (`kinetic_board.wasm`, `19,601` bytes, `0` imports).
 
 ## Automated WASM Audit & Tier Budgets (`bm_perf_lab`)
 

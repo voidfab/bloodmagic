@@ -84,7 +84,7 @@
     { slug: "web_dock_studio", title: "Dock Studio", pkg: "bm_dock", desc: "Binary split-tree docking window manager." },
     { slug: "web_fluid_sdf", title: "Floating Ink", pkg: "bm_marbling", desc: "Drop ink on water, draw a stylus or comb through it, blow across the surface, then lift a print. Ink never blurs, because every edge is kept as a curve." },
     { slug: "web_form_studio", title: "Form Studio", pkg: "bm_forms", desc: "Validated controls, OKLCH picker and tag combobox." },
-    { slug: "web_kinetic_board", title: "Kinetic Board", pkg: "bm_splitflap", desc: "144-drum Solari split-flap, VFD and Nixie showcase." },
+    { slug: "web_kinetic_board", title: "Kinetic Board", pkg: "bm_splitflap", desc: "144-drum split-flap, VFD and Nixie showcase." },
     { slug: "web_lidar_scan", title: "LiDAR Scan", pkg: "bm_site_scan", desc: "Sweep a hall with no light, aim the laser by hand, compare two sweeps and measure between two returns." },
     { slug: "web_history_studio", title: "Survey History", pkg: "bm_map_time", desc: "Compare two flights, play a season of satellite views or trace the construction of a six-level station." },
     { slug: "web_field_studies", title: "Field Studies", pkg: "bm_field_studies", desc: "Inspect a building network, a seismic section, Atlantic drifters or a package graph. Print the four drawings in Folio." },
