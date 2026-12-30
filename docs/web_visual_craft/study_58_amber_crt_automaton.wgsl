@@ -68,22 +68,59 @@ struct Pose {
   flicker: f32,
   breath: f32,
   sway: f32,
+  // How much each hand types, how far it is off the keys, and the key that is down by itself: column, row, depth.
+  types_l: f32,
+  types_r: f32,
+  lift_l: f32,
+  lift_r: f32,
+  own_key: vec3<f32>,
 };
 
-fn make_pose(t: f32) -> Pose {
+// Everything repeats after this long, 10 pi. A rate that is no multiple of 0.2 is off by then, and `turned`
+// makes up for it in the last seconds.
+const ROUND: f32 = 31.4159265;
+const TURN: f32 = 6.2831853;
+
+// The angle after t seconds at this rate, brought to a whole number of turns at the end of the round.
+fn turned(t: f32, rate: f32) -> f32 {
+  return rate * t + (round(rate * 5.0) * 0.2 - rate) * ROUND * smoothstep(23.0, 31.0, t);
+}
+
+// The keys that go down with no hand on them: column, row, second. The sixth comes after a pause, the seventh ends
+// the line, and the last four write the short one that the robot finds when the round begins.
+const OWN_KEYS = array<vec3<f32>, 11>(
+  vec3<f32>(0.0, 0.0, 15.2), vec3<f32>(0.0, 2.0, 16.7), vec3<f32>(3.0, 0.0, 17.9), vec3<f32>(-2.0, 0.0, 19.1),
+  vec3<f32>(1.0, -1.0, 20.3), vec3<f32>(-3.0, 0.0, 22.9), vec3<f32>(6.0, 0.0, 24.1),
+  vec3<f32>(-1.0, 1.0, 25.4), vec3<f32>(4.0, 1.0, 26.4), vec3<f32>(-4.0, 0.0, 27.4), vec3<f32>(1.0, 1.0, 28.4),
+);
+const LINE_END: f32 = 24.1;
+
+fn make_pose(seconds: f32) -> Pose {
+  let t = seconds - ROUND * floor(seconds / ROUND);
   var p: Pose;
   p.t = t;
-  p.breath = sin(t * 2.05);
-  p.sway = sin(t * 1.15);
+  p.breath = sin(turned(t, 2.05));
+  p.sway = sin(turned(t, 1.15));
+  p.types_l = 1.0 - smoothstep(11.6, 12.0, t) * (1.0 - smoothstep(30.7, 31.2, t));
+  p.types_r = 1.0 - smoothstep(12.5, 12.9, t) * (1.0 - smoothstep(30.5, 31.0, t));
+  // The right hand goes on for a moment, comes up later and not as far.
+  p.lift_l = smoothstep(12.2, 13.7, t) * (1.0 - smoothstep(29.2, 30.6, t));
+  p.lift_r = 0.68 * smoothstep(13.1, 14.5, t) * (1.0 - smoothstep(28.9, 30.3, t));
+  p.own_key = vec3<f32>(0.0, 0.0, 0.0);
+  for (var i = 0; i < 11; i = i + 1) {
+    let k = OWN_KEYS[i];
+    let since = t - k.z;
+    if (since > -0.1 && since < 0.9) { p.own_key = vec3<f32>(k.xy, smoothstep(-0.1, 0.03, since) * (1.0 - smoothstep(0.35, 0.9, since))); }
+  }
   p.head_c = vec3<f32>(-0.04 + 0.020 * p.sway, 0.43 + 0.026 * p.breath, 0.12);
-  p.head_yaw = 0.42 + 0.145 * sin(t * 1.15 - 0.3);
-  p.head_pitch = 0.17 + 0.105 * sin(t * 1.55 + 0.4);
-  p.head_roll = 0.088 * sin(t * 1.05 + 0.9);
+  p.head_yaw = 0.42 + 0.145 * sin(turned(t, 1.15) - 0.3);
+  p.head_pitch = 0.17 + 0.105 * sin(turned(t, 1.55) + 0.4);
+  p.head_roll = 0.088 * sin(turned(t, 1.05) + 0.9);
   p.desk_y = -0.52;
   p.kb_c = vec3<f32>(-0.08, -0.445, 0.58);
   p.kb_yaw = -0.26;
   p.kb_pitch = 0.34;
-  p.flicker = 0.94 + 0.06 * sin(t * 8.7) + 0.10 * sin(t * 2.2 + 0.6);
+  p.flicker = 0.94 + 0.06 * sin(turned(t, 8.7)) + 0.10 * sin(t * 2.2 + 0.6);
   return p;
 }
 
@@ -329,16 +366,41 @@ fn map_mech_finger(p: vec3<f32>, base: vec3<f32>, dir: vec3<f32>, tap: f32, r: f
   return hmin(Hit(seg, MAT_CASING), Hit(pin, MAT_BRASS));
 }
 
-fn kb_key_press(gx: f32, gz: f32, t: f32) -> f32 {
+// The hands leave the keys by turning up about the ends of the arms.
+const L_ARM_END: vec3<f32> = vec3<f32>(-0.318, 0.092, -0.056);
+const R_ARM_END: vec3<f32> = vec3<f32>(0.272, 0.092, -0.004);
+
+fn raised(end: vec3<f32>, lift: f32, po: Pose) -> vec3<f32> {
+  return end + vec3<f32>(0.0, lift * (0.105 + 0.004 * po.breath), 0.0);
+}
+
+// A point near a raised hand, moved to where the hand lies on the keys.
+fn to_rest(q: vec3<f32>, end: vec3<f32>, lift: f32, turn: f32, po: Pose) -> vec3<f32> {
+  if (lift == 0.0) { return q; }
+  let c = cos(turn * lift);
+  let s = sin(turn * lift);
+  let d = q - raised(end, lift, po);
+  return end + vec3<f32>(c * d.x + s * d.y, c * d.y - s * d.x, d.z);
+}
+
+// How deep the key that nobody presses is down, for the key in this column and row. The space bar is one key.
+fn own_press(gx: f32, gz: f32, po: Pose) -> f32 {
+  let same = gz == po.own_key.y && (gx == po.own_key.x || (gz > 1.5 && abs(gx) < 2.2));
+  return select(0.0, po.own_key.z, same);
+}
+
+fn kb_key_press(gx: f32, gz: f32, po: Pose) -> f32 {
+  let t = po.t;
   // Rhythmic typing wave concentrated under left/right finger positions.
   let p_l = smoothstep(0.68, 0.99, sin(t * 5.8 + gx * 1.7 + gz * 2.5)) * step(abs(gx + 3.5), 2.2) * step(abs(gz + 0.3), 1.6);
   let p_r = smoothstep(0.68, 0.99, sin(t * 5.2 + 1.8 - gx * 1.9 + gz * 2.3)) * step(abs(gx - 2.5), 2.2) * step(abs(gz - 0.3), 1.6);
-  return max(p_l, p_r);
+  return max(p_l * po.types_l, p_r * po.types_r);
 }
 
 fn map_keyboard_and_hands(p: vec3<f32>, po: Pose) -> Hit {
   let q = world_to_kb(p, po);
-  let bb = sd_box(q - vec3<f32>(0.0, 0.03, 0.0), vec3<f32>(0.62, 0.24, 0.34));
+  let room = select(0.0, 0.035, po.lift_l + po.lift_r > 0.0);
+  let bb = sd_box(q - vec3<f32>(0.0, 0.03 + room, 0.0), vec3<f32>(0.62, 0.24 + room, 0.34));
   if (bb > min(0.24, nearest)) { return Hit(bb + 0.08, MAT_CASING); }
 
   // Grounded wedge industrial mechanical keyboard deck with beveled metal frame & rubber feet!
@@ -364,7 +426,8 @@ fn map_keyboard_and_hands(p: vec3<f32>, po: Pose) -> Hit {
     let cell_d = 0.0405;
     let gx = clamp(round(kq.x / cell_w), -6.0, 6.0);
     let gz = clamp(round(kq.z / cell_d), -2.0, 2.0);
-    let press = 0.0145 * kb_key_press(gx, gz, po.t);
+    let own = own_press(gx, gz, po);
+    let press = max(0.0145 * kb_key_press(gx, gz, po), 0.021 * own);
     var kw = 0.0168;
     var cx = gx * cell_w;
     if (gz > 1.5 && abs(gx) < 2.2) {
@@ -373,36 +436,41 @@ fn map_keyboard_and_hands(p: vec3<f32>, po: Pose) -> Hit {
     }
     let kp = kq - vec3<f32>(cx, 0.004 - press, gz * cell_d);
     let kp_taper = vec3<f32>(kp.x * (1.0 + max(kp.y, 0.0) * 8.5), kp.y, kp.z * (1.0 + max(kp.y, 0.0) * 8.5));
-    res = hmin(res, Hit(sd_rbox(kp_taper, vec3<f32>(kw, 0.014, 0.0164), 0.0026), MAT_KEYCAP));
+    var cap = sd_rbox(kp_taper, vec3<f32>(kw, 0.014, 0.0164), 0.0026);
+    // Over a deep key the walls of its neighbours are nearer than its top.
+    if (own > 0.0) { cap = min(cap, 0.004 + max(min(kw + 0.004 - abs(kp.x), 0.0203 - abs(kp.z)), 0.0)); }
+    res = hmin(res, Hit(cap, MAT_KEYCAP));
   }
 
   // Left articulated mechanical hand floating cleanly ABOVE the keycaps (zero bezel clipping!).
-  let lt0 = 0.34 * smoothstep(0.45, 0.98, sin(po.t * 5.8 + 0.0));
-  let lt1 = 0.36 * smoothstep(0.45, 0.98, sin(po.t * 5.8 + 1.9));
-  let lt2 = 0.32 * smoothstep(0.45, 0.98, sin(po.t * 5.8 + 3.6));
-  let l_palm = sd_rbox(q - vec3<f32>(-0.242, 0.088, -0.048), vec3<f32>(0.044, 0.012, 0.036), 0.005);
-  let l_knuck = sd_cyl_z(q - vec3<f32>(-0.198, 0.088, -0.046), 0.036, 0.011);
-  let l_wrist = sd_cyl_x(q - vec3<f32>(-0.298, 0.092, -0.056), 0.022, 0.024);
+  let ql = to_rest(q, L_ARM_END, po.lift_l, 0.50, po);
+  let lt0 = 0.34 * smoothstep(0.45, 0.98, sin(po.t * 5.8 + 0.0)) * po.types_l - 0.30 * po.lift_l;
+  let lt1 = 0.36 * smoothstep(0.45, 0.98, sin(po.t * 5.8 + 1.9)) * po.types_l - 0.30 * po.lift_l;
+  let lt2 = 0.32 * smoothstep(0.45, 0.98, sin(po.t * 5.8 + 3.6)) * po.types_l - 0.30 * po.lift_l;
+  let l_palm = sd_rbox(ql - vec3<f32>(-0.242, 0.088, -0.048), vec3<f32>(0.044, 0.012, 0.036), 0.005);
+  let l_knuck = sd_cyl_z(ql - vec3<f32>(-0.198, 0.088, -0.046), 0.036, 0.011);
+  let l_wrist = sd_cyl_x(ql - vec3<f32>(-0.298, 0.092, -0.056), 0.022, 0.024);
   res = hmin(res, Hit(l_palm, MAT_CASING));
   res = hmin(res, Hit(min(l_knuck, l_wrist), MAT_GUNMETAL));
-  res = hmin(res, map_mech_finger(q, vec3<f32>(-0.196, 0.086, -0.072), vec3<f32>(0.86, 0.04, 0.30), lt0, 0.0085, 0.040, 0.034));
-  res = hmin(res, map_mech_finger(q, vec3<f32>(-0.192, 0.088, -0.044), vec3<f32>(0.90, 0.04, 0.22), lt1, 0.0088, 0.044, 0.036));
-  res = hmin(res, map_mech_finger(q, vec3<f32>(-0.196, 0.086, -0.016), vec3<f32>(0.88, 0.02, 0.14), lt2, 0.0085, 0.040, 0.034));
-  res = hmin(res, map_mech_finger(q, vec3<f32>(-0.226, 0.082, 0.002), vec3<f32>(0.72, -0.02, 0.68), lt1 * 0.6, 0.009, 0.034, 0.028));
+  res = hmin(res, map_mech_finger(ql, vec3<f32>(-0.196, 0.086, -0.072), vec3<f32>(0.86, 0.04, 0.30), lt0, 0.0085, 0.040, 0.034));
+  res = hmin(res, map_mech_finger(ql, vec3<f32>(-0.192, 0.088, -0.044), vec3<f32>(0.90, 0.04, 0.22), lt1, 0.0088, 0.044, 0.036));
+  res = hmin(res, map_mech_finger(ql, vec3<f32>(-0.196, 0.086, -0.016), vec3<f32>(0.88, 0.02, 0.14), lt2, 0.0085, 0.040, 0.034));
+  res = hmin(res, map_mech_finger(ql, vec3<f32>(-0.226, 0.082, 0.002), vec3<f32>(0.72, -0.02, 0.68), lt1 * 0.6, 0.009, 0.034, 0.028));
 
   // Right articulated mechanical hand positioned cleanly ABOVE right keys (zero bezel collision!).
-  let rt0 = 0.36 * smoothstep(0.45, 0.98, sin(po.t * 5.2 + 1.2));
-  let rt1 = 0.34 * smoothstep(0.45, 0.98, sin(po.t * 5.2 + 3.1));
-  let rt2 = 0.34 * smoothstep(0.45, 0.98, sin(po.t * 5.2 + 4.8));
-  let r_palm = sd_rbox(q - vec3<f32>(0.196, 0.088, -0.012), vec3<f32>(0.044, 0.012, 0.036), 0.005);
-  let r_knuck = sd_cyl_z(q - vec3<f32>(0.152, 0.088, -0.014), 0.036, 0.011);
-  let r_wrist = sd_cyl_x(q - vec3<f32>(0.252, 0.092, -0.004), 0.022, 0.024);
+  let qr = to_rest(q, R_ARM_END, po.lift_r, -0.50, po);
+  let rt0 = 0.36 * smoothstep(0.45, 0.98, sin(po.t * 5.2 + 1.2)) * po.types_r - 0.30 * po.lift_r;
+  let rt1 = 0.34 * smoothstep(0.45, 0.98, sin(po.t * 5.2 + 3.1)) * po.types_r - 0.30 * po.lift_r;
+  let rt2 = 0.34 * smoothstep(0.45, 0.98, sin(po.t * 5.2 + 4.8)) * po.types_r - 0.30 * po.lift_r;
+  let r_palm = sd_rbox(qr - vec3<f32>(0.196, 0.088, -0.012), vec3<f32>(0.044, 0.012, 0.036), 0.005);
+  let r_knuck = sd_cyl_z(qr - vec3<f32>(0.152, 0.088, -0.014), 0.036, 0.011);
+  let r_wrist = sd_cyl_x(qr - vec3<f32>(0.252, 0.092, -0.004), 0.022, 0.024);
   res = hmin(res, Hit(r_palm, MAT_CASING));
   res = hmin(res, Hit(min(r_knuck, r_wrist), MAT_GUNMETAL));
-  res = hmin(res, map_mech_finger(q, vec3<f32>(0.150, 0.086, -0.040), vec3<f32>(-0.86, 0.04, 0.28), rt0, 0.0085, 0.040, 0.034));
-  res = hmin(res, map_mech_finger(q, vec3<f32>(0.146, 0.088, -0.012), vec3<f32>(-0.90, 0.04, 0.18), rt1, 0.0088, 0.044, 0.036));
-  res = hmin(res, map_mech_finger(q, vec3<f32>(0.150, 0.086, 0.016), vec3<f32>(-0.88, 0.02, 0.10), rt2, 0.0085, 0.040, 0.034));
-  res = hmin(res, map_mech_finger(q, vec3<f32>(0.182, 0.082, 0.034), vec3<f32>(-0.72, -0.02, 0.68), rt1 * 0.6, 0.009, 0.034, 0.028));
+  res = hmin(res, map_mech_finger(qr, vec3<f32>(0.150, 0.086, -0.040), vec3<f32>(-0.86, 0.04, 0.28), rt0, 0.0085, 0.040, 0.034));
+  res = hmin(res, map_mech_finger(qr, vec3<f32>(0.146, 0.088, -0.012), vec3<f32>(-0.90, 0.04, 0.18), rt1, 0.0088, 0.044, 0.036));
+  res = hmin(res, map_mech_finger(qr, vec3<f32>(0.150, 0.086, 0.016), vec3<f32>(-0.88, 0.02, 0.10), rt2, 0.0085, 0.040, 0.034));
+  res = hmin(res, map_mech_finger(qr, vec3<f32>(0.182, 0.082, 0.034), vec3<f32>(-0.72, -0.02, 0.68), rt1 * 0.6, 0.009, 0.034, 0.028));
 
   return res;
 }
@@ -426,8 +494,8 @@ fn map_body_and_cables(p: vec3<f32>, po: Pose) -> Hit {
   if (beyond(p, vec3<f32>(-0.62, -0.62, -0.40), vec3<f32>(0.62, 0.32, 0.86))) { return map_cables(p, po, res); }
 
   // Exact world-space wrist gimbal centers so mechanical arms connect seamlessly with zero gaps!
-  let lw = kb_pt_to_world(vec3<f32>(-0.318, 0.092, -0.056), po);
-  let rw = kb_pt_to_world(vec3<f32>(0.272, 0.092, -0.004), po);
+  let lw = kb_pt_to_world(raised(L_ARM_END, po.lift_l, po), po);
+  let rw = kb_pt_to_world(raised(R_ARM_END, po.lift_r, po), po);
   let l_elbow = vec3<f32>(-0.48, -0.18, 0.14);
   let r_elbow = vec3<f32>(0.42, -0.16, 0.16);
   let l_sh = vec3<f32>(-0.26, 0.02, -0.06);
@@ -662,6 +730,32 @@ fn glyph_3x5(gid: u32, cf: vec2<f32>) -> f32 {
   return select(0.0, 1.0, ((mask >> bit_idx) & 1u) == 1u);
 }
 
+// Rows the log has moved up. It stops with the hands and moves once more when a line ends by itself.
+const LOG_ROWS: f32 = 22.0;
+
+fn log_moved(t: f32) -> f32 {
+  let run = min(t, 11.563) * 0.16 * 11.0;
+  let left = clamp((12.3 - t) / 0.737, 0.0, 1.0);
+  return run + 0.6486 * (1.0 - left * left) + smoothstep(LINE_END, LINE_END + 0.16, t);
+}
+
+// How far the command row is written: by the robot at first, later one sign for every key.
+fn typed(t: f32) -> f32 {
+  if (t < OWN_KEYS[0].z) { return 6.0 + floor(min(t * 2.5, 9.0)); }
+  var n = select(15.0, 2.0, t >= LINE_END);
+  for (var i = 0; i < 11; i = i + 1) {
+    let at = OWN_KEYS[i].z;
+    if (at != LINE_END && t >= at && (at > LINE_END) == (t >= LINE_END)) { n += 1.0; }
+  }
+  return n;
+}
+
+// One sign of the command row. The second key is the space bar.
+fn command_sign(col: f32, cf: vec2<f32>) -> f32 {
+  if (col == 16.0) { return 0.0; }
+  return glyph_3x5(u32(floor(bm_hash21(vec2<f32>(col * 2.1, 41.3)) * 16.0)), cf);
+}
+
 fn sample_amber_terminal(uv: vec2<f32>, t: f32) -> vec3<f32> {
   // uv in [0, 1]^2, x = left->right, y = bottom->top (horizontal lines scroll UP!).
   let base_phosphor = vec3<f32>(0.014, 0.008, 0.004);
@@ -671,14 +765,16 @@ fn sample_amber_terminal(uv: vec2<f32>, t: f32) -> vec3<f32> {
   if (uv.y > 0.37 && uv.y < 0.94 && uv.x > 0.05 && uv.x < 0.94) {
     let rows = 11.0;
     let cols = 26.0;
-    let scroll_y = (uv.y - 0.37) / 0.57 - t * 0.16;
-    let ry = scroll_y * rows;
-    let row_i = floor(ry);
+    let ry = (uv.y - 0.37) / 0.57 * rows - log_moved(t);
+    let row_n = floor(ry);
+    let row_i = select(row_n, row_n - LOG_ROWS, row_n >= 0.0);
     let row_f = fract(ry);
     let cx = (uv.x - 0.05) / 0.89 * cols;
     let col_i = floor(cx);
     let col_f = fract(cx);
-    let row_on = step(0.14, bm_hash21(vec2<f32>(row_i, 7.1)));
+    // The line that was written without hands goes up into the log.
+    let own_line = row_i == -LOG_ROWS;
+    let row_on = max(step(0.14, bm_hash21(vec2<f32>(row_i, 7.1))), f32(own_line));
     let line_len = 8.0 + floor(16.0 * bm_hash21(vec2<f32>(row_i, 19.3)));
     let word_gap = step(0.18, bm_hash21(vec2<f32>(floor(col_i * 0.25), row_i + 3.1)));
     if (row_f > 0.22 && row_f < 0.84 && col_f > 0.08 && col_f < 0.92) {
@@ -686,6 +782,8 @@ fn sample_amber_terminal(uv: vec2<f32>, t: f32) -> vec3<f32> {
       if (col_i == 0.0) {
         let chev = step(abs(cf.y - 0.50), 0.22) * step(abs(cf.x - 0.38 - abs(cf.y - 0.5) * 0.8), 0.16);
         glyph = chev * row_on;
+      } else if (own_line) {
+        if (col_i >= 2.0 && col_i < 21.0) { glyph = command_sign(col_i, cf); }
       } else if (col_i >= 2.0 && col_i < line_len) {
         let gid = u32(floor(bm_hash21(vec2<f32>(col_i * 1.7, row_i * 2.3)) * 16.0));
         glyph = glyph_3x5(gid, cf) * row_on * word_gap;
@@ -695,7 +793,7 @@ fn sample_amber_terminal(uv: vec2<f32>, t: f32) -> vec3<f32> {
 
   // Dedicated bottom live command row with steady end-of-line blinking block cursor (never over glyphs!).
   var cursor = 0.0;
-  let cmd_len = 6.0 + floor(min(t * 2.5, 9.0));
+  let cmd_len = typed(t);
   if (uv.y > 0.305 && uv.y < 0.362 && uv.x > 0.05 && uv.x < 0.94) {
     let rf = (uv.y - 0.305) / 0.057;
     let cx = (uv.x - 0.05) / 0.89 * 26.0;
@@ -706,11 +804,10 @@ fn sample_amber_terminal(uv: vec2<f32>, t: f32) -> vec3<f32> {
       if (ci == 0.0) {
         glyph = step(abs(cf.y - 0.50), 0.22) * step(abs(cf.x - 0.38 - abs(cf.y - 0.5) * 0.8), 0.16);
       } else if (ci >= 2.0 && ci < cmd_len) {
-        let gid = u32(floor(bm_hash21(vec2<f32>(ci * 2.1, 41.3)) * 16.0));
-        glyph = glyph_3x5(gid, cf);
+        glyph = command_sign(ci, cf);
       } else if (ci == cmd_len) {
         // ON at 0.2s (0.26), OFF at 1.5s (0.92), ON at 2.8s (0.58) -> unmistakable blink!
-        cursor = step(fract(t * 1.28), 0.65);
+        cursor = step(fract(turned(t, 1.28 * TURN) / TURN), 0.65);
       }
     }
   }
@@ -720,10 +817,10 @@ fn sample_amber_terminal(uv: vec2<f32>, t: f32) -> vec3<f32> {
 
   // Live horizontal amber oscilloscope waveform in lower band (y around 0.17).
   let wave_y = 0.175 + 0.056 * sin(uv.x * 22.0 - t * 6.8) * sin(uv.x * 5.8 + t * 2.2)
-             + 0.018 * sin(uv.x * 44.0 + t * 10.5);
+             + 0.018 * sin(uv.x * 44.0 + turned(t, 10.5));
   let wave = exp(-abs(uv.y - wave_y) * 115.0) * smoothstep(0.04, 0.10, uv.x) * smoothstep(0.96, 0.90, uv.x);
 
-  let sweep_pos = fract(1.0 - t * 0.46);
+  let sweep_pos = fract(1.0 - turned(t, 0.46 * TURN) / TURN);
   let sweep = exp(-abs(uv.y - sweep_pos) * 16.0) * 0.34 + exp(-abs(uv.y - sweep_pos) * 4.5) * 0.10;
   let scan = 0.66 + 0.34 * bm_aa_box_periodic(uv.y * 62.0, 0.34, 0.56);
   let graticule = (step(0.972, fract(uv.x * 8.0)) + step(0.972, fract(uv.y * 6.0))) * 0.035;
@@ -786,8 +883,10 @@ fn shade_sub_screen(p: vec3<f32>, t: f32) -> vec3<f32> {
   let sp = p - vec3<f32>(-0.37, -0.02, -0.68);
   let uv = clamp((sp.xy / vec2<f32>(0.346, 0.246)) + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
   let scan = 0.68 + 0.32 * bm_aa_box_periodic(uv.y * 54.0, 0.34, 0.56);
-  let ry = (uv.y + t * 0.08) * 14.0;
-  let ri = floor(ry);
+  let ry = (uv.y + t * 0.08) * 14.0 - 0.1858 * smoothstep(23.0, 31.0, t);
+  var ri = floor(ry);
+  if (ri >= 35.0) { ri -= 35.0; }
+
   let rf = fract(ry);
   let ci = floor(uv.x * 20.0);
   let line = step(0.24, rf) * step(rf, 0.78) * step(ci, 5.0 + floor(11.0 * bm_hash21(vec2<f32>(ri, 4.1)))) * step(0.22, bm_hash21(vec2<f32>(ci, ri)));
@@ -840,6 +939,8 @@ fn screen_shadow(p: vec3<f32>, n: vec3<f32>, po: Pose) -> f32 {
 fn key_shadow(p: vec3<f32>, n: vec3<f32>, po: Pose) -> f32 {
   return calc_shadow(p + n * 0.008, bm_safe_norm(env_u.key_dir_radius.xyz), 2.2, po);
 }
+
+const DUST_MOVED: vec3<f32> = vec3<f32>(11.0, -8.0, 6.0);
 
 fn on_desk(mat: f32) -> bool { return mat == MAT_DESK || mat == MAT_KEYCAP; }
 
@@ -941,7 +1042,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
       col = shade_sub_screen(p, po.t);
       bloom_a = 0.14;
     } else if (mat == MAT_LED_AMBER) {
-      let pulse = 0.65 + 0.35 * sin(po.t * 6.5);
+      let pulse = 0.65 + 0.35 * sin(turned(po.t, 6.5));
       col = vec3<f32>(2.1, 0.92, 0.16) * pulse;
       bloom_a = 0.88;
     } else {
@@ -1102,8 +1203,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let gx = clamp(round(qk.x / 0.0415), -6.0, 6.0);
         let gz = clamp(round(qk.z / 0.0405), -2.0, 2.0);
         let seam_k = step(0.41, max(abs(fract(qk.x / 0.0415) - 0.5), abs(fract(qk.z / 0.0405) - 0.5)));
-        let flare = 0.22 + 0.95 * kb_key_press(gx, gz, po.t);
+        let flare = 0.22 + max(0.95 * kb_key_press(gx, gz, po), 1.9 * own_press(gx, gz, po));
         kb_bleed = vec3<f32>(1.05, 0.46, 0.09) * (flare * seam_k * po.flicker);
+      }
+
+      // The light under the keys comes up round the one that is down by itself.
+      if (mat == MAT_KEYCAP && po.own_key.z > 0.0) {
+        let qk = world_to_kb(p, po);
+        let bar = select(0.0, 0.083, po.own_key.y > 1.5);
+        let off = vec2<f32>(max(abs(qk.x - po.own_key.x * 0.0415) - bar, 0.0), qk.z - 0.002 - po.own_key.y * 0.0405);
+        let reach = smoothstep(0.036, 0.014, length(off)) * smoothstep(0.0515, 0.040, qk.y);
+        kb_bleed = vec3<f32>(1.05, 0.46, 0.09) * (select(0.28, 0.14, po.own_key.y > 1.5) * po.own_key.z * reach * po.flicker);
       }
 
       let diff_k = 1.0 - metal * 0.76;
@@ -1136,13 +1246,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
       let rad_c = 0.15 + along * 0.36;
       let cone_m = smoothstep(rad_c, rad_c * 0.22, perp) * exp(-along * 1.45);
       haze = haze + cone_m * 0.015;
-      let g = pv * 14.0 + vec3<f32>(po.t * 0.36, -po.t * 0.24, po.t * 0.18);
-      let gi = floor(g);
+      let near_end = smoothstep(23.0, 31.0, po.t);
+      let g = pv * 14.0 + vec3<f32>(po.t * 0.36, -po.t * 0.24, po.t * 0.18) + (DUST_MOVED - ROUND * vec3<f32>(0.36, -0.24, 0.18)) * near_end;
       let gf = fract(g) - 0.5;
-      let h = bm_hash21(gi.xy + gi.z * 17.3);
-      if (h > 0.89) {
-        let mote_d = length(gf - vec3<f32>(sin(po.t + h * 19.0) * 0.18, cos(po.t * 0.8 + h * 13.0) * 0.18, 0.0));
-        dust = dust + smoothstep(0.10, 0.01, mote_d) * cone_m * 0.62;
+      // Late in the round the motes give way to those that it begins with.
+      for (var k = 0; k < 2; k = k + 1) {
+        let weight = select(near_end, 1.0 - near_end, k == 0);
+        if (weight <= 0.0) { continue; }
+        let gi = floor(g) - DUST_MOVED * f32(k);
+        let h = bm_hash21(gi.xy + gi.z * 17.3);
+        if (h > 0.89) {
+          let mote_d = length(gf - vec3<f32>(sin(po.t + h * 19.0) * 0.18, cos(po.t * 0.8 + h * 13.0) * 0.18, 0.0));
+          dust = dust + smoothstep(0.10, 0.01, mote_d) * cone_m * 0.62 * weight;
+        }
       }
     }
   }
