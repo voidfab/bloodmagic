@@ -1,6 +1,6 @@
 # Package catalog
 
-500 libraries and 52 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+501 libraries and 52 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -8,7 +8,7 @@
 
 ## Core logic
 
-216 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
+217 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
 
 ### App foundations
 
@@ -65,6 +65,7 @@
 | [`bm_qr_barcode`](libs/core/bm_qr_barcode/) | Experimental | QR codes and 1D barcodes |
 | [`bm_stored_zip`](libs/core/bm_stored_zip/) | App | Reader and deterministic writer for stored ZIP files |
 | [`bm_bin_inspect`](libs/core/bm_bin_inspect/) | Core | Pure magic-byte binary sniffer, Shannon entropy profiler, strings extractor & 80-col hexdump |
+| [`bm_git_inspect`](libs/core/bm_git_inspect/) | Core | Pure Git object, commit/tag SSH-signature, tree, PACK/pkt-line parser & repo hygiene auditor |
 | [`bm_binary_pack`](libs/core/bm_binary_pack/) | Experimental | Varints, checksums and tagged binary frames |
 | [`bm_proto_codec`](libs/core/bm_proto_codec/) | Core | Pure Protobuf v3 wire codec, .proto schema validator & industrial wire dissector |
 | [`bm_table_csv`](libs/core/bm_table_csv/) | Core | Pure RFC 4180 CSV/TSV parser, schema profiler, filter/group-by & ASCII table engine |
