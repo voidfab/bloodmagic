@@ -1,0 +1,2648 @@
+// SPDX-License-Identifier: MIT
+namespace bm_policy_eval
+
+/// Default maximum tokens accepted by the CEL lexer.
+pub const CEL_DEFAULT_MAX_TOKENS: u64 = 4096u64
+/// Default maximum parser and evaluator recursion depth.
+pub const CEL_DEFAULT_MAX_DEPTH: u64 = 64u64
+/// Default maximum AST nodes produced by `cel_compile`.
+pub const CEL_DEFAULT_MAX_AST_NODES: u64 = 4096u64
+/// Default maximum evaluation steps per CEL execution.
+pub const CEL_DEFAULT_MAX_STEPS: u64 = 50000u64
+/// Default maximum comprehension iterations per CEL execution.
+pub const CEL_DEFAULT_MAX_ITERATIONS: u64 = 4096u64
+/// Default maximum NFA state transitions during `matches()`.
+pub const CEL_DEFAULT_MAX_REGEX_STEPS: u64 = 16384u64
+
+priv const CEL_I64_MAX: i64 = 9223372036854775807i64
+priv const CEL_I64_MIN: i64 = -9223372036854775807i64 - 1i64
+priv const CEL_U64_MAX: u64 = 0xffffffffffffffffu64
+priv const CEL_NONE_NODE: u32 = 0xffffffffu32
+
+/// Hard execution and parsing bounds guaranteeing non-Turing-complete CEL termination.
+@derive(Copy, Eq)
+pub struct CelLimits {
+    pub max_tokens: u64,
+    pub max_depth: u64,
+    pub max_ast_nodes: u64,
+    pub max_steps: u64,
+    pub max_iterations: u64,
+    pub max_regex_steps: u64,
+}
+
+/// Returns conservative default CEL limits.
+pub fn CelLimits.default() -> CelLimits {
+    CelLimits {
+        max_tokens: CEL_DEFAULT_MAX_TOKENS,
+        max_depth: CEL_DEFAULT_MAX_DEPTH,
+        max_ast_nodes: CEL_DEFAULT_MAX_AST_NODES,
+        max_steps: CEL_DEFAULT_MAX_STEPS,
+        max_iterations: CEL_DEFAULT_MAX_ITERATIONS,
+        max_regex_steps: CEL_DEFAULT_MAX_REGEX_STEPS,
+    }
+}
+
+/// Error categories returned by CEL lexing, parsing, and evaluation.
+@derive(Copy, Eq, Show)
+pub enum CelErrorKind {
+    LexError,
+    ParseError,
+    DepthExceeded,
+    NodeLimitExceeded,
+    StepBudgetExceeded,
+    IterationBudgetExceeded,
+    DivisionByZero,
+    IntOverflow,
+    UndeclaredIdentifier,
+    NoSuchField,
+    IndexOutOfBounds,
+    TypeMismatch,
+    NoSuchOverload,
+    DuplicateMapKey,
+    InvalidRegex,
+    InvalidArgument,
+}
+
+/// Structured CEL diagnostic error.
+pub struct CelError {
+    pub kind: CelErrorKind,
+    pub offset: u64,
+    pub message: str,
+}
+
+/// Constructs a `CelError`.
+pub fn CelError.new(kind: CelErrorKind, offset: u64, message: str) -> CelError {
+    CelError { kind: kind, offset: offset, message: message.clone() }
+}
+
+/// Returns true for fatal budget errors that MUST NOT be absorbed by `&&`, `||`, `all`, or `exists`.
+pub fn CelError.is_fatal(e: CelError) -> bool {
+    match e.kind {
+        .StepBudgetExceeded => true,
+        .IterationBudgetExceeded => true,
+        .DepthExceeded => true,
+        _ => false,
+    }
+}
+
+/// Valid CEL map key types (`int`, `uint`, `bool`, `string`).
+pub enum CelKey {
+    Int(i64),
+    Uint(u64),
+    Bool(bool),
+    String(str),
+}
+
+/// Clones a `CelKey`.
+pub fn CelKey.clone_key(k: CelKey) -> CelKey {
+    match k {
+        .Int(n) => .Int(n),
+        .Uint(u) => .Uint(u),
+        .Bool(b) => .Bool(b),
+        .String(s) => .String(s.clone()),
+    }
+}
+
+/// Single deterministic entry in a CEL map value.
+pub struct CelMapEntry {
+    pub key: CelKey,
+    pub value: CelValue,
+}
+
+/// Runtime typed value in Google Common Expression Language (CEL).
+pub enum CelValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    Double(f64),
+    String(str),
+    Bytes(std.bytes.Bytes),
+    List(Vec<CelValue>),
+    Map(Vec<CelMapEntry>),
+}
+
+/// Returns the canonical CEL type name of a `CelValue`.
+pub fn CelValue.type_name(v: CelValue) -> str {
+    match v {
+        .Null => "null_type",
+        .Bool(_) => "bool",
+        .Int(_) => "int",
+        .Uint(_) => "uint",
+        .Double(_) => "double",
+        .String(_) => "string",
+        .Bytes(_) => "bytes",
+        .List(_) => "list",
+        .Map(_) => "map",
+    }
+}
+
+/// Returns a deep clone of a `CelValue`.
+pub fn CelValue.clone_val(v: CelValue) -> CelValue {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Int(n) => .Int(n),
+        .Uint(u) => .Uint(u),
+        .Double(d) => .Double(d),
+        .String(s) => .String(s.clone()),
+        .Bytes(bs) => {
+            let out = std.bytes.Bytes.with_capacity(bs.len())
+            for i in 0u64..bs.len() { out.push_byte(bs.byte(i)) }
+            .Bytes(move out)
+        },
+        .List(xs) => {
+            let out: Vec<CelValue> = Vec.with_capacity(xs.len())
+            for i in 0u64..xs.len() { out.push(CelValue.clone_val(xs[i])) }
+            .List(move out)
+        },
+        .Map(es) => {
+            let out: Vec<CelMapEntry> = Vec.with_capacity(es.len())
+            for i in 0u64..es.len() {
+                out.push(CelMapEntry {
+                    key: CelKey.clone_key(es[i].key),
+                    value: CelValue.clone_val(es[i].value),
+                })
+            }
+            .Map(move out)
+        },
+    }
+}
+
+/// Single variable binding in a `CelActivation`.
+pub struct CelBinding {
+    pub name: str,
+    pub value: CelValue,
+}
+
+/// Variable activation environment for evaluating compiled CEL expressions.
+pub struct CelActivation {
+    pub bindings: Vec<CelBinding>,
+}
+
+/// Constructs an empty `CelActivation`.
+pub fn CelActivation.new() -> CelActivation {
+    CelActivation { bindings: [] }
+}
+
+/// Sets or updates a variable binding in `act`.
+pub fn CelActivation.set(mut act: CelActivation, name: str, move val: CelValue) {
+    for i in 0u64..act.bindings.len() {
+        if cel_str_eq(act.bindings[i].name, name) {
+            act.bindings[i].value = move val
+            return
+        }
+    }
+    act.bindings.push(CelBinding { name: name.clone(), value: move val })
+}
+
+/// Sets a `null` binding.
+pub fn CelActivation.set_null(mut act: CelActivation, name: str) {
+    act.set(name, .Null)
+}
+
+/// Sets a `bool` binding.
+pub fn CelActivation.set_bool(mut act: CelActivation, name: str, v: bool) {
+    act.set(name, .Bool(v))
+}
+
+/// Sets an `int` (`i64`) binding.
+pub fn CelActivation.set_int(mut act: CelActivation, name: str, v: i64) {
+    act.set(name, .Int(v))
+}
+
+/// Sets a `uint` (`u64`) binding.
+pub fn CelActivation.set_uint(mut act: CelActivation, name: str, v: u64) {
+    act.set(name, .Uint(v))
+}
+
+/// Sets a `double` (`f64`) binding.
+pub fn CelActivation.set_double(mut act: CelActivation, name: str, v: f64) {
+    act.set(name, .Double(v))
+}
+
+/// Sets a `string` binding.
+pub fn CelActivation.set_string(mut act: CelActivation, name: str, v: str) {
+    act.set(name, .String(v.clone()))
+}
+
+/// Sets a `bytes` binding.
+pub fn CelActivation.set_bytes(mut act: CelActivation, name: str, move v: std.bytes.Bytes) {
+    act.set(name, .Bytes(move v))
+}
+
+/// Sets a `list` binding.
+pub fn CelActivation.set_list(mut act: CelActivation, name: str, move v: Vec<CelValue>) {
+    act.set(name, .List(move v))
+}
+
+/// Sets a `map` binding.
+pub fn CelActivation.set_map(mut act: CelActivation, name: str, move v: Vec<CelMapEntry>) {
+    act.set(name, .Map(move v))
+}
+
+/// Looks up a binding by name.
+pub fn CelActivation.get(act: CelActivation, name: str) -> Option<CelValue> {
+    for i in 0u64..act.bindings.len() {
+        if cel_str_eq(act.bindings[i].name, name) {
+            return .Some(CelValue.clone_val(act.bindings[i].value))
+        }
+    }
+    .None
+}
+
+/// Builds a `CelActivation` exposing `request` and `subject` maps from a `bm_policy_eval.Request`.
+pub fn cel_activation_from_request(req: Request) -> CelActivation {
+    let act = CelActivation.new()
+
+    let role_vals: Vec<CelValue> = Vec.with_capacity(req.subject.roles.len())
+    for i in 0u64..req.subject.roles.len() {
+        role_vals.push(.String(req.subject.roles[i].clone()))
+    }
+    let sub_attrs: Vec<CelMapEntry> = Vec.with_capacity(req.subject.attrs.len())
+    for i in 0u64..req.subject.attrs.len() {
+        sub_attrs.push(CelMapEntry {
+            key: .String(req.subject.attrs[i].key.clone()),
+            value: .String(req.subject.attrs[i].value.clone()),
+        })
+    }
+    let sub_map: Vec<CelMapEntry> = [
+        CelMapEntry { key: .String("id"), value: .String(req.subject.id.clone()) },
+        CelMapEntry { key: .String("roles"), value: .List(move role_vals) },
+        CelMapEntry { key: .String("attrs"), value: .Map(move sub_attrs) },
+    ]
+    act.set_map("subject", move sub_map)
+
+    let ctx_map: Vec<CelMapEntry> = Vec.with_capacity(req.context.len())
+    for i in 0u64..req.context.len() {
+        ctx_map.push(CelMapEntry {
+            key: .String(req.context[i].key.clone()),
+            value: .String(req.context[i].value.clone()),
+        })
+    }
+    let req_map: Vec<CelMapEntry> = [
+        CelMapEntry { key: .String("action"), value: .String(req.action.clone()) },
+        CelMapEntry { key: .String("resource"), value: .String(req.resource.clone()) },
+        CelMapEntry { key: .String("source_ip"), value: .String(req.source_ip.clone()) },
+        CelMapEntry { key: .String("context"), value: .Map(move ctx_map) },
+    ]
+    act.set_map("request", move req_map)
+    move act
+}
+
+// ---------------------------------------------------------------------------
+// Low-level string/byte helpers
+// ---------------------------------------------------------------------------
+
+priv fn cel_str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) { return false }
+    }
+    true
+}
+
+priv fn cel_str_cmp(a: str, b: str) -> i64 {
+    let na = a.len()
+    let nb = b.len()
+    let m = if na < nb { na } else { nb }
+    for i in 0u64..m {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return -1i64 }
+        if ba > bb { return 1i64 }
+    }
+    if na < nb { -1i64 } else if na > nb { 1i64 } else { 0i64 }
+}
+
+priv fn cel_bytes_eq(a: std.bytes.Bytes, b: std.bytes.Bytes) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) { return false }
+    }
+    true
+}
+
+priv fn cel_bytes_cmp(a: std.bytes.Bytes, b: std.bytes.Bytes) -> i64 {
+    let na = a.len()
+    let nb = b.len()
+    let m = if na < nb { na } else { nb }
+    for i in 0u64..m {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return -1i64 }
+        if ba > bb { return 1i64 }
+    }
+    if na < nb { -1i64 } else if na > nb { 1i64 } else { 0i64 }
+}
+
+priv fn cel_bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn cel_str_slice(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let lo = if start <= n { start } else { n }
+    let hi = if end <= n { end } else { n }
+    if hi <= lo { return "" }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi { out.push_byte(s.byte(i)) }
+    cel_bytes_to_str(out)
+}
+
+priv fn cel_str_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() { return false }
+    for i in 0u64..prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn cel_str_ends_with(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() { return false }
+    let off = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if s.byte(off + i) != suffix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn cel_str_contains(s: str, sub: str) -> bool {
+    let sn = s.len()
+    let bn = sub.len()
+    if bn == 0u64 { return true }
+    if bn > sn { return false }
+    let limit = sn - bn + 1u64
+    for i in 0u64..limit {
+        let ok = for j in 0u64..bn {
+            if s.byte(i + j) != sub.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn cel_utf8_codepoint_len(s: str) -> u64 {
+    let count = 0u64
+    for i in 0u64..s.len() {
+        // Count non-continuation UTF-8 bytes
+        if (s.byte(i) & 0xc0u8) != 0x80u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn cel_is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn cel_is_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn cel_hex_val(b: u8) -> u64 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u64() }
+    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u64() }
+    else { (b - 87u8).to_u64() }
+}
+
+priv fn cel_is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn cel_is_ident_cont(b: u8) -> bool {
+    cel_is_ident_start(b) || cel_is_digit(b)
+}
+
+// ---------------------------------------------------------------------------
+// Value Equality, Ordering, Keys & Checked Arithmetic
+// ---------------------------------------------------------------------------
+
+priv fn cel_key_eq(a: CelKey, b: CelKey) -> bool {
+    match a {
+        .Int(ia) => match b {
+            .Int(ib) => ia == ib,
+            .Uint(ub) => ia >= 0i64 && ia.to_u64() == ub,
+            _ => false,
+        },
+        .Uint(ua) => match b {
+            .Uint(ub) => ua == ub,
+            .Int(ib) => ib >= 0i64 && ua == ib.to_u64(),
+            _ => false,
+        },
+        .Bool(ba) => match b { .Bool(bb) => ba == bb, _ => false },
+        .String(sa) => match b { .String(sb) => cel_str_eq(sa, sb), _ => false },
+    }
+}
+
+priv fn cel_val_to_key(v: CelValue) -> Result<CelKey, CelError> {
+    match v {
+        .Int(n) => .Ok(.Int(n)),
+        .Uint(u) => .Ok(.Uint(u)),
+        .Bool(b) => .Ok(.Bool(b)),
+        .String(s) => .Ok(.String(s.clone())),
+        other => .Err(CelError.new(.TypeMismatch, 0u64, "unsupported map key type: ${other.type_name()}")),
+    }
+}
+
+priv fn cel_key_to_val(k: CelKey) -> CelValue {
+    match k {
+        .Int(n) => .Int(n),
+        .Uint(u) => .Uint(u),
+        .Bool(b) => .Bool(b),
+        .String(s) => .String(s.clone()),
+    }
+}
+
+priv fn cel_cmp_int_double(i: i64, d: f64) -> Option<i64> {
+    if d != d { return .None }
+    let fi = i.to_f64()
+    if fi < d { .Some(-1i64) } else if fi > d { .Some(1i64) } else { .Some(0i64) }
+}
+
+priv fn cel_cmp_uint_double(u: u64, d: f64) -> Option<i64> {
+    if d != d { return .None }
+    if d < 0.0f64 { return .Some(1i64) }
+    let fu = u.to_f64()
+    if fu < d { .Some(-1i64) } else if fu > d { .Some(1i64) } else { .Some(0i64) }
+}
+
+/// Evaluates CEL equality (including cross-numeric `int`/`uint`/`double` and deep list/map equality).
+pub fn cel_values_equal(a: CelValue, b: CelValue) -> bool {
+    match a {
+        .Null => match b { .Null => true, _ => false },
+        .Bool(ba) => match b { .Bool(bb) => ba == bb, _ => false },
+        .Int(ia) => match b {
+            .Int(ib) => ia == ib,
+            .Uint(ub) => ia >= 0i64 && ia.to_u64() == ub,
+            .Double(db) => match cel_cmp_int_double(ia, db) { .Some(c) => c == 0i64, .None => false },
+            _ => false,
+        },
+        .Uint(ua) => match b {
+            .Uint(ub) => ua == ub,
+            .Int(ib) => ib >= 0i64 && ua == ib.to_u64(),
+            .Double(db) => match cel_cmp_uint_double(ua, db) { .Some(c) => c == 0i64, .None => false },
+            _ => false,
+        },
+        .Double(da) => {
+            if da != da { return false }
+            match b {
+                .Double(db) => db == db && da == db,
+                .Int(ib) => match cel_cmp_int_double(ib, da) { .Some(c) => c == 0i64, .None => false },
+                .Uint(ub) => match cel_cmp_uint_double(ub, da) { .Some(c) => c == 0i64, .None => false },
+                _ => false,
+            }
+        },
+        .String(sa) => match b { .String(sb) => cel_str_eq(sa, sb), _ => false },
+        .Bytes(ba) => match b { .Bytes(bb) => cel_bytes_eq(ba, bb), _ => false },
+        .List(la) => match b {
+            .List(lb) => {
+                if la.len() != lb.len() { return false }
+                for i in 0u64..la.len() {
+                    if !cel_values_equal(la[i], lb[i]) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Map(ma) => match b {
+            .Map(mb) => {
+                if ma.len() != mb.len() { return false }
+                for i in 0u64..ma.len() {
+                    let found = for j in 0u64..mb.len() {
+                        if cel_key_eq(ma[i].key, mb[j].key) {
+                            if !cel_values_equal(ma[i].value, mb[j].value) { return false }
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !found { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+priv fn cel_compare(a: CelValue, b: CelValue) -> Result<Option<i64>, CelError> {
+    match a {
+        .Bool(ba) => match b {
+            .Bool(bb) => {
+                let va = if ba { 1i64 } else { 0i64 }
+                let vb = if bb { 1i64 } else { 0i64 }
+                .Ok(.Some(va - vb))
+            },
+            _ => .Err(CelError.new(.NoSuchOverload, 0u64, "cannot order bool with other type")),
+        },
+        .Int(ia) => match b {
+            .Int(ib) => .Ok(.Some(if ia < ib { -1i64 } else if ia > ib { 1i64 } else { 0i64 })),
+            .Uint(ub) => {
+                if ia < 0i64 { .Ok(.Some(-1i64)) }
+                else {
+                    let ua = ia.to_u64()
+                    .Ok(.Some(if ua < ub { -1i64 } else if ua > ub { 1i64 } else { 0i64 }))
+                }
+            },
+            .Double(db) => .Ok(cel_cmp_int_double(ia, db)),
+            _ => .Err(CelError.new(.NoSuchOverload, 0u64, "cannot order int with non-numeric type")),
+        },
+        .Uint(ua) => match b {
+            .Uint(ub) => .Ok(.Some(if ua < ub { -1i64 } else if ua > ub { 1i64 } else { 0i64 })),
+            .Int(ib) => {
+                if ib < 0i64 { .Ok(.Some(1i64)) }
+                else {
+                    let ub = ib.to_u64()
+                    .Ok(.Some(if ua < ub { -1i64 } else if ua > ub { 1i64 } else { 0i64 }))
+                }
+            },
+            .Double(db) => .Ok(cel_cmp_uint_double(ua, db)),
+            _ => .Err(CelError.new(.NoSuchOverload, 0u64, "cannot order uint with non-numeric type")),
+        },
+        .Double(da) => match b {
+            .Double(db) => {
+                if da != da || db != db { .Ok(.None) }
+                else if da < db { .Ok(.Some(-1i64)) }
+                else if da > db { .Ok(.Some(1i64)) }
+                else { .Ok(.Some(0i64)) }
+            },
+            .Int(ib) => match cel_cmp_int_double(ib, da) {
+                .Some(c) => .Ok(.Some(-c)),
+                .None => .Ok(.None),
+            },
+            .Uint(ub) => match cel_cmp_uint_double(ub, da) {
+                .Some(c) => .Ok(.Some(-c)),
+                .None => .Ok(.None),
+            },
+            _ => .Err(CelError.new(.NoSuchOverload, 0u64, "cannot order double with non-numeric type")),
+        },
+        .String(sa) => match b {
+            .String(sb) => .Ok(.Some(cel_str_cmp(sa, sb))),
+            _ => .Err(CelError.new(.NoSuchOverload, 0u64, "cannot order string with other type")),
+        },
+        .Bytes(ba) => match b {
+            .Bytes(bb) => .Ok(.Some(cel_bytes_cmp(ba, bb))),
+            _ => .Err(CelError.new(.NoSuchOverload, 0u64, "cannot order bytes with other type")),
+        },
+        _ => .Err(CelError.new(.NoSuchOverload, 0u64, "type is not orderable")),
+    }
+}
+
+priv fn cel_checked_add_i64(a: i64, b: i64) -> Result<i64, CelError> {
+    if b > 0i64 && a > CEL_I64_MAX - b { return .Err(CelError.new(.IntOverflow, 0u64, "int64 add overflow")) }
+    if b < 0i64 && a < CEL_I64_MIN - b { return .Err(CelError.new(.IntOverflow, 0u64, "int64 add underflow")) }
+    .Ok(a + b)
+}
+
+priv fn cel_checked_sub_i64(a: i64, b: i64) -> Result<i64, CelError> {
+    if b < 0i64 && a > CEL_I64_MAX + b { return .Err(CelError.new(.IntOverflow, 0u64, "int64 sub overflow")) }
+    if b > 0i64 && a < CEL_I64_MIN + b { return .Err(CelError.new(.IntOverflow, 0u64, "int64 sub underflow")) }
+    .Ok(a - b)
+}
+
+priv fn cel_checked_mul_i64(a: i64, b: i64) -> Result<i64, CelError> {
+    if a == 0i64 || b == 0i64 { return .Ok(0i64) }
+    if a == -1i64 {
+        if b == CEL_I64_MIN { return .Err(CelError.new(.IntOverflow, 0u64, "int64 mul overflow")) }
+        return .Ok(-b)
+    }
+    if b == -1i64 {
+        if a == CEL_I64_MIN { return .Err(CelError.new(.IntOverflow, 0u64, "int64 mul overflow")) }
+        return .Ok(-a)
+    }
+    if a > 0i64 {
+        if b > 0i64 {
+            if a > CEL_I64_MAX / b { return .Err(CelError.new(.IntOverflow, 0u64, "int64 mul overflow")) }
+        } else {
+            if b < CEL_I64_MIN / a { return .Err(CelError.new(.IntOverflow, 0u64, "int64 mul overflow")) }
+        }
+    } else {
+        if b > 0i64 {
+            if a < CEL_I64_MIN / b { return .Err(CelError.new(.IntOverflow, 0u64, "int64 mul overflow")) }
+        } else {
+            if a < CEL_I64_MAX / b { return .Err(CelError.new(.IntOverflow, 0u64, "int64 mul overflow")) }
+        }
+    }
+    .Ok(a * b)
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Linear-Time NFA Regex Engine for CEL `matches()` (zero backtracking)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum CelRxOp {
+    Lit(u8),
+    Any,
+    Digit,
+    NotDigit,
+    Word,
+    NotWord,
+    Space,
+    NotSpace,
+    Class(u32),
+    NegClass(u32),
+    StartAnchor,
+    EndAnchor,
+    Split(u32, u32),
+    Jmp(u32),
+    Match,
+}
+
+priv struct CelRxClass {
+    ranges_lo: Vec<u8>,
+    ranges_hi: Vec<u8>,
+}
+
+priv struct CelRxProg {
+    ops: Vec<CelRxOp>,
+    classes: Vec<CelRxClass>,
+}
+
+priv struct CelRxFrag {
+    start: u32,
+    out_edges: Vec<u32>,
+}
+
+priv struct CelRxParser {
+    pat: str,
+    pos: u64,
+    ops: Vec<CelRxOp>,
+    classes: Vec<CelRxClass>,
+}
+
+priv fn cel_rx_patch(mut ops: Vec<CelRxOp>, edges: Vec<u32>, target: u32) {
+    for i in 0u64..edges.len() {
+        let idx = edges[i].to_u64()
+        match ops[idx] {
+            .Split(a, b) => {
+                let na = if a == CEL_NONE_NODE { target } else { a }
+                let nb = if b == CEL_NONE_NODE { target } else { b }
+                ops[idx] = .Split(na, nb)
+            },
+            .Jmp(_) => {
+                ops[idx] = .Jmp(target)
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn cel_rx_emit(mut p: CelRxParser, op: CelRxOp) -> u32 {
+    let idx = p.ops.len().to_u32()
+    p.ops.push(op)
+    idx
+}
+
+priv fn cel_rx_make_unit(mut p: CelRxParser, op: CelRxOp) -> CelRxFrag {
+    let s = cel_rx_emit(mut p, op)
+    let j = cel_rx_emit(mut p, .Jmp(CEL_NONE_NODE))
+    let outs: Vec<u32> = [j]
+    CelRxFrag { start: s, out_edges: move outs }
+}
+
+priv fn cel_rx_parse_class(mut p: CelRxParser) -> Result<CelRxFrag, CelError> {
+    p.pos += 1u64 // skip '['
+    let neg = false
+    if p.pos < p.pat.len() && p.pat.byte(p.pos) == 94u8 {
+        neg = true
+        p.pos += 1u64
+    }
+    let lo: Vec<u8> = []
+    let hi: Vec<u8> = []
+    let closed = false
+    let first = true
+    while p.pos < p.pat.len() {
+        let b = p.pat.byte(p.pos)
+        if b == 93u8 && !first {
+            p.pos += 1u64
+            closed = true
+            break
+        }
+        first = false
+        let c = b
+        p.pos += 1u64
+        if c == 92u8 && p.pos < p.pat.len() {
+            c = p.pat.byte(p.pos)
+            p.pos += 1u64
+        }
+        if p.pos + 1u64 < p.pat.len() && p.pat.byte(p.pos) == 45u8 && p.pat.byte(p.pos + 1u64) != 93u8 {
+            p.pos += 1u64
+            let c2 = p.pat.byte(p.pos)
+            p.pos += 1u64
+            if c2 == 92u8 && p.pos < p.pat.len() {
+                c2 = p.pat.byte(p.pos)
+                p.pos += 1u64
+            }
+            if c > c2 {
+                return .Err(CelError.new(.InvalidRegex, p.pos, "invalid character class range"))
+            }
+            lo.push(c)
+            hi.push(c2)
+        } else {
+            lo.push(c)
+            hi.push(c)
+        }
+    }
+    if !closed {
+        return .Err(CelError.new(.InvalidRegex, p.pos, "unclosed character class"))
+    }
+    let cid = p.classes.len().to_u32()
+    p.classes.push(CelRxClass { ranges_lo: move lo, ranges_hi: move hi })
+    .Ok(cel_rx_make_unit(mut p, if neg { .NegClass(cid) } else { .Class(cid) }))
+}
+
+priv fn cel_rx_parse_atom(mut p: CelRxParser, depth: u64) -> Result<CelRxFrag, CelError> {
+    if depth > 32u64 {
+        return .Err(CelError.new(.InvalidRegex, p.pos, "regex nesting too deep"))
+    }
+    let b = p.pat.byte(p.pos)
+    if b == 40u8 {
+        p.pos += 1u64
+        let inner = cel_rx_parse_alt(mut p, depth + 1u64)?
+        if p.pos >= p.pat.len() || p.pat.byte(p.pos) != 41u8 {
+            return .Err(CelError.new(.InvalidRegex, p.pos, "unclosed regex group"))
+        }
+        p.pos += 1u64
+        return .Ok(inner)
+    }
+    if b == 91u8 {
+        return cel_rx_parse_class(mut p)
+    }
+    if b == 46u8 {
+        p.pos += 1u64
+        return .Ok(cel_rx_make_unit(mut p, .Any))
+    }
+    if b == 94u8 {
+        p.pos += 1u64
+        return .Ok(cel_rx_make_unit(mut p, .StartAnchor))
+    }
+    if b == 36u8 {
+        p.pos += 1u64
+        return .Ok(cel_rx_make_unit(mut p, .EndAnchor))
+    }
+    if b == 92u8 {
+        p.pos += 1u64
+        if p.pos >= p.pat.len() {
+            return .Err(CelError.new(.InvalidRegex, p.pos, "trailing backslash in regex"))
+        }
+        let esc = p.pat.byte(p.pos)
+        p.pos += 1u64
+        if esc == 100u8 { return .Ok(cel_rx_make_unit(mut p, .Digit)) }
+        if esc == 68u8 { return .Ok(cel_rx_make_unit(mut p, .NotDigit)) }
+        if esc == 119u8 { return .Ok(cel_rx_make_unit(mut p, .Word)) }
+        if esc == 87u8 { return .Ok(cel_rx_make_unit(mut p, .NotWord)) }
+        if esc == 115u8 { return .Ok(cel_rx_make_unit(mut p, .Space)) }
+        if esc == 83u8 { return .Ok(cel_rx_make_unit(mut p, .NotSpace)) }
+        if esc == 110u8 { return .Ok(cel_rx_make_unit(mut p, .Lit(10u8))) }
+        if esc == 116u8 { return .Ok(cel_rx_make_unit(mut p, .Lit(9u8))) }
+        if esc == 114u8 { return .Ok(cel_rx_make_unit(mut p, .Lit(13u8))) }
+        return .Ok(cel_rx_make_unit(mut p, .Lit(esc)))
+    }
+    if b == 42u8 || b == 43u8 || b == 63u8 {
+        return .Err(CelError.new(.InvalidRegex, p.pos, "dangling quantifier in regex"))
+    }
+    p.pos += 1u64
+    .Ok(cel_rx_make_unit(mut p, .Lit(b)))
+}
+
+priv fn cel_rx_parse_piece(mut p: CelRxParser, depth: u64) -> Result<CelRxFrag, CelError> {
+    let frag = cel_rx_parse_atom(mut p, depth)?
+    while p.pos < p.pat.len() {
+        let q = p.pat.byte(p.pos)
+        if q == 42u8 {
+            p.pos += 1u64
+            let sp = cel_rx_emit(mut p, .Split(frag.start, CEL_NONE_NODE))
+            cel_rx_patch(mut p.ops, frag.out_edges, sp)
+            let outs: Vec<u32> = [sp]
+            frag = CelRxFrag { start: sp, out_edges: move outs }
+        } else if q == 43u8 {
+            p.pos += 1u64
+            let sp = cel_rx_emit(mut p, .Split(frag.start, CEL_NONE_NODE))
+            cel_rx_patch(mut p.ops, frag.out_edges, sp)
+            let outs: Vec<u32> = [sp]
+            frag = CelRxFrag { start: frag.start, out_edges: move outs }
+        } else if q == 63u8 {
+            p.pos += 1u64
+            let sp = cel_rx_emit(mut p, .Split(frag.start, CEL_NONE_NODE))
+            let outs: Vec<u32> = frag.out_edges
+            outs.push(sp)
+            frag = CelRxFrag { start: sp, out_edges: move outs }
+        } else {
+            break
+        }
+    }
+    .Ok(frag)
+}
+
+priv fn cel_rx_parse_seq(mut p: CelRxParser, depth: u64) -> Result<CelRxFrag, CelError> {
+    let has = false
+    let acc_start = 0u32
+    let acc_outs: Vec<u32> = []
+    while p.pos < p.pat.len() {
+        let b = p.pat.byte(p.pos)
+        if b == 124u8 || b == 41u8 {
+            break
+        }
+        let next = cel_rx_parse_piece(mut p, depth)?
+        if !has {
+            acc_start = next.start
+            acc_outs = next.out_edges
+            has = true
+        } else {
+            cel_rx_patch(mut p.ops, acc_outs, next.start)
+            acc_outs = next.out_edges
+        }
+    }
+    if !has {
+        let j = cel_rx_emit(mut p, .Jmp(CEL_NONE_NODE))
+        let outs: Vec<u32> = [j]
+        return .Ok(CelRxFrag { start: j, out_edges: move outs })
+    }
+    .Ok(CelRxFrag { start: acc_start, out_edges: move acc_outs })
+}
+
+priv fn cel_rx_parse_alt(mut p: CelRxParser, depth: u64) -> Result<CelRxFrag, CelError> {
+    let left = cel_rx_parse_seq(mut p, depth)?
+    while p.pos < p.pat.len() && p.pat.byte(p.pos) == 124u8 {
+        p.pos += 1u64
+        let right = cel_rx_parse_seq(mut p, depth)?
+        let sp = cel_rx_emit(mut p, .Split(left.start, right.start))
+        let outs: Vec<u32> = left.out_edges
+        for i in 0u64..right.out_edges.len() {
+            outs.push(right.out_edges[i])
+        }
+        left = CelRxFrag { start: sp, out_edges: move outs }
+    }
+    .Ok(left)
+}
+
+priv fn cel_rx_compile(pattern: str) -> Result<CelRxProg, CelError> {
+    if pattern.len() > 512u64 {
+        return .Err(CelError.new(.InvalidRegex, 0u64, "regex pattern exceeds 512 bytes"))
+    }
+    let p = CelRxParser { pat: pattern.clone(), pos: 0u64, ops: [], classes: [] }
+    let root = cel_rx_parse_alt(mut p, 0u64)?
+    if p.pos != p.pat.len() {
+        return .Err(CelError.new(.InvalidRegex, p.pos, "unexpected ')' in regex"))
+    }
+    let m = cel_rx_emit(mut p, .Match)
+    cel_rx_patch(mut p.ops, root.out_edges, m)
+    // Prepend unanchored prefix jump via entry = root.start
+    let ops = p.ops
+    let classes = p.classes
+    // Ensure start state is always at index 0 by inserting wrapper if needed:
+    // Actually we just track root.start by wrapping ops with Jmp(root.start) at end? Better: run from root.start!
+    // Store start in ops[0] by shifting? Simpler: emit entry as first op BEFORE parsing!
+    // Let's prepend via a clean copy with indices +1:
+    let shifted: Vec<CelRxOp> = Vec.with_capacity(ops.len() + 1u64)
+    shifted.push(.Jmp(root.start + 1u32))
+    for i in 0u64..ops.len() {
+        let op: CelRxOp = match ops[i] {
+            .Split(a, b) => CelRxOp.Split(a + 1u32, b + 1u32),
+            .Jmp(a) => CelRxOp.Jmp(a + 1u32),
+            other => other,
+        }
+        shifted.push(op)
+    }
+    .Ok(CelRxProg { ops: move shifted, classes: move classes })
+}
+
+priv fn cel_rx_byte_matches(prog: CelRxProg, op: CelRxOp, b: u8) -> bool {
+    match op {
+        .Lit(c) => b == c,
+        .Any => b != 10u8,
+        .Digit => b >= 48u8 && b <= 57u8,
+        .NotDigit => !(b >= 48u8 && b <= 57u8),
+        .Word => (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8,
+        .NotWord => !((b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8),
+        .Space => b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8,
+        .NotSpace => !(b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8),
+        .Class(cid) => {
+            let cl = prog.classes[cid.to_u64()]
+            for i in 0u64..cl.ranges_lo.len() {
+                if b >= cl.ranges_lo[i] && b <= cl.ranges_hi[i] { return true }
+            }
+            false
+        },
+        .NegClass(cid) => {
+            let cl = prog.classes[cid.to_u64()]
+            for i in 0u64..cl.ranges_lo.len() {
+                if b >= cl.ranges_lo[i] && b <= cl.ranges_hi[i] { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn cel_rx_add_state(
+    prog: CelRxProg,
+    mut active: Vec<bool>,
+    mut list: Vec<u32>,
+    start_pc: u32,
+    pos: u64,
+    text_len: u64,
+    mut steps: u64,
+    max_steps: u64,
+) -> Result<(), CelError> {
+    let stack: Vec<u32> = [start_pc]
+    while !stack.is_empty() {
+        let pc = stack.pop() catch { NotFound { .. } => { break } }
+        let idx = pc.to_u64()
+        if idx >= prog.ops.len() || active[idx] {
+            continue
+        }
+        steps += 1u64
+        if steps > max_steps {
+            return .Err(CelError.new(.StepBudgetExceeded, 0u64, "regex step budget exceeded"))
+        }
+        active[idx] = true
+        match prog.ops[idx] {
+            .Jmp(t) => { stack.push(t) },
+            .Split(a, b) => { stack.push(b); stack.push(a) },
+            .StartAnchor => { if pos == 0u64 { stack.push(pc + 1u32) } },
+            .EndAnchor => { if pos == text_len { stack.push(pc + 1u32) } },
+            _ => { list.push(pc) },
+        }
+    }
+    .Ok(())
+}
+
+priv fn cel_regex_matches(text: str, pattern: str, max_steps: u64) -> Result<bool, CelError> {
+    let prog = cel_rx_compile(pattern)?
+    let nstates = prog.ops.len()
+    let tlen = text.len()
+    let steps = 0u64
+
+    // Unanchored search: try starting at every position 0..=tlen using Thompson NFA state set
+    let cur_active: Vec<bool> = Vec.with_capacity(nstates)
+    for _ in 0u64..nstates { cur_active.push(false) }
+    let cur_list: Vec<u32> = []
+    cel_rx_add_state(prog, mut cur_active, mut cur_list, 0u32, 0u64, tlen, mut steps, max_steps)?
+
+    for pos in 0u64..(tlen + 1u64) {
+        for i in 0u64..cur_list.len() {
+            match prog.ops[cur_list[i].to_u64()] {
+                .Match => return .Ok(true),
+                _ => {},
+            }
+        }
+        if pos == tlen {
+            break
+        }
+        let b = text.byte(pos)
+        let next_active: Vec<bool> = Vec.with_capacity(nstates)
+        for _ in 0u64..nstates { next_active.push(false) }
+        let next_list: Vec<u32> = []
+        for i in 0u64..cur_list.len() {
+            let pc = cur_list[i]
+            if cel_rx_byte_matches(prog, prog.ops[pc.to_u64()], b) {
+                cel_rx_add_state(prog, mut next_active, mut next_list, pc + 1u32, pos + 1u64, tlen, mut steps, max_steps)?
+            }
+        }
+        // Allow new match starting at pos + 1 (unanchored RE2/CEL semantics)
+        cel_rx_add_state(prog, mut next_active, mut next_list, 0u32, pos + 1u64, tlen, mut steps, max_steps)?
+        cur_active = move next_active
+        cur_list = move next_list
+    }
+    .Ok(false)
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum CelTokKind {
+    IntLit,
+    UintLit,
+    DoubleLit,
+    StrLit,
+    BytesLit,
+    Ident,
+    KwTrue,
+    KwFalse,
+    KwNull,
+    KwIn,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Bang,
+    EqEq,
+    BangEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    AmpAmp,
+    PipePipe,
+    Question,
+    Colon,
+    Dot,
+    Comma,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Eof,
+}
+
+priv struct CelTok {
+    kind: CelTokKind,
+    text: str,
+    bytes_val: std.bytes.Bytes,
+    int_val: i64,
+    uint_val: u64,
+    dbl_val: f64,
+    offset: u64,
+}
+
+priv fn cel_parse_quoted(
+    src: str,
+    start_pos: u64,
+    quote: u8,
+    is_raw: bool,
+    is_bytes: bool,
+) -> Result<(u64, str, std.bytes.Bytes), CelError> {
+    let n = src.len()
+    let pos = start_pos + 1u64
+    let out = std.bytes.Bytes.new()
+    while pos < n {
+        let b = src.byte(pos)
+        if b == quote {
+            pos += 1u64
+            if is_bytes {
+                return .Ok((pos, "", move out))
+            }
+            let s = cel_bytes_to_str(out)
+            return .Ok((pos, s, std.bytes.Bytes.new()))
+        }
+        if b == 10u8 || b == 13u8 {
+            return .Err(CelError.new(.LexError, pos, "unterminated string literal"))
+        }
+        if !is_raw && b == 92u8 {
+            pos += 1u64
+            if pos >= n {
+                return .Err(CelError.new(.LexError, pos, "unterminated escape sequence"))
+            }
+            let e = src.byte(pos)
+            pos += 1u64
+            if e == 110u8 { out.push_byte(10u8) }
+            else if e == 114u8 { out.push_byte(13u8) }
+            else if e == 116u8 { out.push_byte(9u8) }
+            else if e == 92u8 { out.push_byte(92u8) }
+            else if e == 34u8 { out.push_byte(34u8) }
+            else if e == 39u8 { out.push_byte(39u8) }
+            else if e == 48u8 { out.push_byte(0u8) }
+            else if e == 120u8 || e == 88u8 {
+                if pos + 2u64 > n || !cel_is_hex(src.byte(pos)) || !cel_is_hex(src.byte(pos + 1u64)) {
+                    return .Err(CelError.new(.LexError, pos, "invalid hex escape"))
+                }
+                let hv = (cel_hex_val(src.byte(pos)) << 4u64) | cel_hex_val(src.byte(pos + 1u64))
+                out.push_byte(hv.to_u8())
+                pos += 2u64
+            } else {
+                return .Err(CelError.new(.LexError, pos, "unknown escape sequence"))
+            }
+        } else {
+            out.push_byte(b)
+            pos += 1u64
+        }
+    }
+    .Err(CelError.new(.LexError, start_pos, "unterminated string literal"))
+}
+
+priv fn cel_parse_double_str(raw: str, off: u64) -> Result<f64, CelError> {
+    let n = raw.len()
+    let i = 0u64
+    let val = 0.0f64
+    while i < n && cel_is_digit(raw.byte(i)) {
+        val = val * 10.0f64 + (raw.byte(i) - 48u8).to_f64()
+        i += 1u64
+    }
+    if i < n && raw.byte(i) == 46u8 {
+        i += 1u64
+        let scale = 0.1f64
+        while i < n && cel_is_digit(raw.byte(i)) {
+            val = val + (raw.byte(i) - 48u8).to_f64() * scale
+            scale = scale * 0.1f64
+            i += 1u64
+        }
+    }
+    if i < n && (raw.byte(i) == 101u8 || raw.byte(i) == 69u8) {
+        i += 1u64
+        let neg = false
+        if i < n && raw.byte(i) == 45u8 { neg = true; i += 1u64 }
+        else if i < n && raw.byte(i) == 43u8 { i += 1u64 }
+        let exp_v = 0i64
+        let saw = false
+        while i < n && cel_is_digit(raw.byte(i)) {
+            saw = true
+            if exp_v < 350i64 { exp_v = exp_v * 10i64 + (raw.byte(i) - 48u8).to_i64() }
+            i += 1u64
+        }
+        if !saw { return .Err(CelError.new(.LexError, off, "invalid float exponent")) }
+        let fac = 1.0f64
+        let k = 0i64
+        while k < exp_v { fac = fac * 10.0f64; k += 1i64 }
+        val = if neg { val / fac } else { val * fac }
+    }
+    if i != n || !std.f64.is_finite(val) {
+        return .Err(CelError.new(.LexError, off, "invalid double literal"))
+    }
+    .Ok(val)
+}
+
+priv fn cel_tokenize(src: str, limits: CelLimits) -> Result<Vec<CelTok>, CelError> {
+    let toks: Vec<CelTok> = []
+    let n = src.len()
+    let pos = 0u64
+    while true {
+        // Skip whitespace & // comments
+        while pos < n {
+            let b = src.byte(pos)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                pos += 1u64
+            } else if b == 47u8 && pos + 1u64 < n && src.byte(pos + 1u64) == 47u8 {
+                pos += 2u64
+                while pos < n && src.byte(pos) != 10u8 { pos += 1u64 }
+            } else {
+                break
+            }
+        }
+        if toks.len() >= limits.max_tokens {
+            return .Err(CelError.new(.NodeLimitExceeded, pos, "CEL token limit exceeded"))
+        }
+        if pos >= n {
+            toks.push(CelTok { kind: .Eof, text: "", bytes_val: std.bytes.Bytes.new(), int_val: 0i64, uint_val: 0u64, dbl_val: 0.0f64, offset: pos })
+            break
+        }
+        let start = pos
+        let b = src.byte(pos)
+        let b1 = if pos + 1u64 < n { src.byte(pos + 1u64) } else { 0u8 }
+        let b2 = if pos + 2u64 < n { src.byte(pos + 2u64) } else { 0u8 }
+
+        // Prefixed string/bytes literals: r"...", b"...", rb"...", br"..."
+        let is_raw = false
+        let is_bytes = false
+        let quote_pos = n
+        if (b == 114u8 || b == 82u8) && (b1 == 34u8 || b1 == 39u8) {
+            is_raw = true; quote_pos = pos + 1u64
+        } else if (b == 98u8 || b == 66u8) && (b1 == 34u8 || b1 == 39u8) {
+            is_bytes = true; quote_pos = pos + 1u64
+        } else if ((b == 114u8 || b == 82u8) && (b1 == 98u8 || b1 == 66u8) && (b2 == 34u8 || b2 == 39u8))
+            || ((b == 98u8 || b == 66u8) && (b1 == 114u8 || b1 == 82u8) && (b2 == 34u8 || b2 == 39u8))
+        {
+            is_raw = true; is_bytes = true; quote_pos = pos + 2u64
+        } else if b == 34u8 || b == 39u8 {
+            quote_pos = pos
+        }
+        if quote_pos < n {
+            let (next_pos, s_val, b_val) = cel_parse_quoted(src, quote_pos, src.byte(quote_pos), is_raw, is_bytes)?
+            pos = next_pos
+            toks.push(CelTok {
+                kind: if is_bytes { .BytesLit } else { .StrLit },
+                text: s_val,
+                bytes_val: move b_val,
+                int_val: 0i64,
+                uint_val: 0u64,
+                dbl_val: 0.0f64,
+                offset: start,
+            })
+            continue
+        }
+
+        // Numbers: hex, uint (u/U), double, int
+        if cel_is_digit(b) {
+            if b == 48u8 && (b1 == 120u8 || b1 == 88u8) {
+                pos += 2u64
+                let hstart = pos
+                let acc = 0u64
+                while pos < n && cel_is_hex(src.byte(pos)) {
+                    let hv = cel_hex_val(src.byte(pos))
+                    if acc > (CEL_U64_MAX - hv) / 16u64 {
+                        return .Err(CelError.new(.IntOverflow, start, "hex literal overflow"))
+                    }
+                    acc = (acc << 4u64) | hv
+                    pos += 1u64
+                }
+                if pos == hstart { return .Err(CelError.new(.LexError, start, "empty hex literal")) }
+                if pos < n && (src.byte(pos) == 117u8 || src.byte(pos) == 85u8) {
+                    pos += 1u64
+                    toks.push(CelTok { kind: .UintLit, text: "", bytes_val: std.bytes.Bytes.new(), int_val: 0i64, uint_val: acc, dbl_val: 0.0f64, offset: start })
+                } else {
+                    if acc > CEL_I64_MAX.to_u64() {
+                        return .Err(CelError.new(.IntOverflow, start, "signed hex literal overflow"))
+                    }
+                    toks.push(CelTok { kind: .IntLit, text: "", bytes_val: std.bytes.Bytes.new(), int_val: acc.to_i64(), uint_val: 0u64, dbl_val: 0.0f64, offset: start })
+                }
+                continue
+            }
+            let is_dbl = false
+            while pos < n && cel_is_digit(src.byte(pos)) { pos += 1u64 }
+            if pos + 1u64 < n && src.byte(pos) == 46u8 && cel_is_digit(src.byte(pos + 1u64)) {
+                is_dbl = true
+                pos += 1u64
+                while pos < n && cel_is_digit(src.byte(pos)) { pos += 1u64 }
+            }
+            if pos < n && (src.byte(pos) == 101u8 || src.byte(pos) == 69u8) {
+                is_dbl = true
+                pos += 1u64
+                if pos < n && (src.byte(pos) == 43u8 || src.byte(pos) == 45u8) { pos += 1u64 }
+                while pos < n && cel_is_digit(src.byte(pos)) { pos += 1u64 }
+            }
+            if is_dbl {
+                let raw = cel_str_slice(src, start, pos)
+                let dv = cel_parse_double_str(raw, start)?
+                toks.push(CelTok { kind: .DoubleLit, text: "", bytes_val: std.bytes.Bytes.new(), int_val: 0i64, uint_val: 0u64, dbl_val: dv, offset: start })
+            } else {
+                let raw = cel_str_slice(src, start, pos)
+                let is_u = pos < n && (src.byte(pos) == 117u8 || src.byte(pos) == 85u8)
+                if is_u { pos += 1u64 }
+                let acc = 0u64
+                for i in 0u64..raw.len() {
+                    let d = (raw.byte(i) - 48u8).to_u64()
+                    if acc > (CEL_U64_MAX - d) / 10u64 {
+                        return .Err(CelError.new(.IntOverflow, start, "integer literal overflow"))
+                    }
+                    acc = acc * 10u64 + d
+                }
+                if is_u {
+                    toks.push(CelTok { kind: .UintLit, text: "", bytes_val: std.bytes.Bytes.new(), int_val: 0i64, uint_val: acc, dbl_val: 0.0f64, offset: start })
+                } else {
+                    if acc > CEL_I64_MAX.to_u64() {
+                        return .Err(CelError.new(.IntOverflow, start, "int64 literal overflow"))
+                    }
+                    toks.push(CelTok { kind: .IntLit, text: "", bytes_val: std.bytes.Bytes.new(), int_val: acc.to_i64(), uint_val: 0u64, dbl_val: 0.0f64, offset: start })
+                }
+            }
+            continue
+        }
+
+        // Identifiers & keywords
+        if cel_is_ident_start(b) {
+            while pos < n && cel_is_ident_cont(src.byte(pos)) { pos += 1u64 }
+            let word = cel_str_slice(src, start, pos)
+            let kind: CelTokKind = if cel_str_eq(word, "true") { CelTokKind.KwTrue }
+                else if cel_str_eq(word, "false") { CelTokKind.KwFalse }
+                else if cel_str_eq(word, "null") { CelTokKind.KwNull }
+                else if cel_str_eq(word, "in") { CelTokKind.KwIn }
+                else { CelTokKind.Ident }
+            toks.push(CelTok { kind: kind, text: word, bytes_val: std.bytes.Bytes.new(), int_val: 0i64, uint_val: 0u64, dbl_val: 0.0f64, offset: start })
+            continue
+        }
+
+        // Two-char operators
+        if b == 61u8 && b1 == 61u8 { pos += 2u64; toks.push(CelTok { kind: .EqEq, text: "==", bytes_val: std.bytes.Bytes.new(), int_val: 0i64, uint_val: 0u64, dbl_val: 0.0f64, offset: start }); continue }
+        if b == 33u8 && b1 == 61u8 { pos += 2u64; toks.push(CelTok { kind: .BangEq, text: "!=", bytes_val: std.bytes.Bytes.new(), int_val: 0i64, uint_val: 0u64, dbl_val: 0.0f64, offset: start }); continue }
+        if b == 60u8 && b1 == 61u8 { pos += 2u64; toks.push(CelTok { kind: .Le, text: "<=", bytes_val: std.bytes.Bytes.new(), int_val: 0i64, uint_val: 0u64, dbl_val: 0.0f64, offset: start }); continue }
+        if b == 62u8 && b1 == 61u8 { pos += 2u64; toks.push(CelTok { kind: .Ge, text: ">=", bytes_val: std.bytes.Bytes.new(), int_val: 0i64, uint_val: 0u64, dbl_val: 0.0f64, offset: start }); continue }
+        if b == 38u8 && b1 == 38u8 { pos += 2u64; toks.push(CelTok { kind: .AmpAmp, text: "&&", bytes_val: std.bytes.Bytes.new(), int_val: 0i64, uint_val: 0u64, dbl_val: 0.0f64, offset: start }); continue }
+        if b == 124u8 && b1 == 124u8 { pos += 2u64; toks.push(CelTok { kind: .PipePipe, text: "||", bytes_val: std.bytes.Bytes.new(), int_val: 0i64, uint_val: 0u64, dbl_val: 0.0f64, offset: start }); continue }
+
+        // Single-char punctuation & operators
+        pos += 1u64
+        let sk: CelTokKind = if b == 43u8 { CelTokKind.Plus }
+            else if b == 45u8 { CelTokKind.Minus }
+            else if b == 42u8 { CelTokKind.Star }
+            else if b == 47u8 { CelTokKind.Slash }
+            else if b == 37u8 { CelTokKind.Percent }
+            else if b == 33u8 { CelTokKind.Bang }
+            else if b == 60u8 { CelTokKind.Lt }
+            else if b == 62u8 { CelTokKind.Gt }
+            else if b == 63u8 { CelTokKind.Question }
+            else if b == 58u8 { CelTokKind.Colon }
+            else if b == 46u8 { CelTokKind.Dot }
+            else if b == 44u8 { CelTokKind.Comma }
+            else if b == 40u8 { CelTokKind.LParen }
+            else if b == 41u8 { CelTokKind.RParen }
+            else if b == 91u8 { CelTokKind.LBracket }
+            else if b == 93u8 { CelTokKind.RBracket }
+            else if b == 123u8 { CelTokKind.LBrace }
+            else if b == 125u8 { CelTokKind.RBrace }
+            else { return .Err(CelError.new(.LexError, start, "unexpected character in CEL expression")) }
+        toks.push(CelTok { kind: sk, text: "", bytes_val: std.bytes.Bytes.new(), int_val: 0i64, uint_val: 0u64, dbl_val: 0.0f64, offset: start })
+    }
+    .Ok(move toks)
+}
+
+// ---------------------------------------------------------------------------
+// Flat AST Arena & Recursive-Descent Parser
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum CelBinOp {
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    In,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+@derive(Copy, Eq)
+priv enum CelUnaryOp {
+    Not,
+    Neg,
+}
+
+@derive(Copy, Eq)
+priv enum CelMacroKind {
+    All,
+    Exists,
+    ExistsOne,
+    Filter,
+    Map,
+}
+
+@derive(Copy, Eq)
+priv enum CelNodeKind {
+    LitNull,
+    LitBool,
+    LitInt,
+    LitUint,
+    LitDouble,
+    LitString,
+    LitBytes,
+    Ident,
+    ListLit,
+    MapLit,
+    Unary,
+    Binary,
+    Ternary,
+    Select,
+    HasField,
+    Index,
+    Call,
+    MemberCall,
+    Macro,
+}
+
+priv struct CelNode {
+    kind: CelNodeKind,
+    bool_val: bool,
+    int_val: i64,
+    uint_val: u64,
+    dbl_val: f64,
+    text: str,
+    bytes_val: std.bytes.Bytes,
+    unary_op: CelUnaryOp,
+    bin_op: CelBinOp,
+    macro_kind: CelMacroKind,
+    a: u32,
+    b: u32,
+    c: u32,
+    items: Vec<u32>,
+    keys: Vec<u32>,
+    offset: u64,
+}
+
+/// Compiled CEL expression ready for repeated evaluation against different `CelActivation`s.
+pub struct CelProgram {
+    pub source: str,
+    root: u32,
+    nodes: Vec<CelNode>,
+}
+
+priv struct CelParser {
+    toks: Vec<CelTok>,
+    pos: u64,
+    nodes: Vec<CelNode>,
+    limits: CelLimits,
+}
+
+priv fn cel_empty_node(kind: CelNodeKind, off: u64) -> CelNode {
+    CelNode {
+        kind: kind,
+        bool_val: false,
+        int_val: 0i64,
+        uint_val: 0u64,
+        dbl_val: 0.0f64,
+        text: "",
+        bytes_val: std.bytes.Bytes.new(),
+        unary_op: .Not,
+        bin_op: .Add,
+        macro_kind: .All,
+        a: CEL_NONE_NODE,
+        b: CEL_NONE_NODE,
+        c: CEL_NONE_NODE,
+        items: [],
+        keys: [],
+        offset: off,
+    }
+}
+
+priv fn cel_add_node(mut p: CelParser, move node: CelNode) -> Result<u32, CelError> {
+    if p.nodes.len() >= p.limits.max_ast_nodes {
+        return .Err(CelError.new(.NodeLimitExceeded, node.offset, "CEL AST node limit exceeded"))
+    }
+    let id = p.nodes.len().to_u32()
+    p.nodes.push(move node)
+    .Ok(id)
+}
+
+priv fn cel_peek_kind(p: CelParser) -> CelTokKind {
+    p.toks[p.pos].kind
+}
+
+priv fn cel_peek_off(p: CelParser) -> u64 {
+    p.toks[p.pos].offset
+}
+
+priv fn cel_expect(mut p: CelParser, want: CelTokKind, msg: str) -> Result<(), CelError> {
+    if cel_peek_kind(p) != want {
+        return .Err(CelError.new(.ParseError, cel_peek_off(p), msg))
+    }
+    p.pos += 1u64
+    .Ok(())
+}
+
+priv fn cel_parse_expr(mut p: CelParser, depth: u64) -> Result<u32, CelError> {
+    if depth > p.limits.max_depth {
+        return .Err(CelError.new(.DepthExceeded, cel_peek_off(p), "CEL parse depth exceeded"))
+    }
+    cel_parse_ternary(mut p, depth)
+}
+
+priv fn cel_parse_ternary(mut p: CelParser, depth: u64) -> Result<u32, CelError> {
+    let cond = cel_parse_or(mut p, depth)?
+    if cel_peek_kind(p) == .Question {
+        let off = cel_peek_off(p)
+        p.pos += 1u64
+        let t_branch = cel_parse_expr(mut p, depth + 1u64)?
+        cel_expect(mut p, .Colon, "expected ':' in ternary expression")?
+        let f_branch = cel_parse_ternary(mut p, depth + 1u64)?
+        let nd = cel_empty_node(.Ternary, off)
+        nd.a = cond
+        nd.b = t_branch
+        nd.c = f_branch
+        return cel_add_node(mut p, move nd)
+    }
+    .Ok(cond)
+}
+
+priv fn cel_parse_or(mut p: CelParser, depth: u64) -> Result<u32, CelError> {
+    let lhs = cel_parse_and(mut p, depth)?
+    while cel_peek_kind(p) == .PipePipe {
+        let off = cel_peek_off(p)
+        p.pos += 1u64
+        let rhs = cel_parse_and(mut p, depth + 1u64)?
+        let nd = cel_empty_node(.Binary, off)
+        nd.bin_op = .Or
+        nd.a = lhs
+        nd.b = rhs
+        lhs = cel_add_node(mut p, move nd)?
+    }
+    .Ok(lhs)
+}
+
+priv fn cel_parse_and(mut p: CelParser, depth: u64) -> Result<u32, CelError> {
+    let lhs = cel_parse_rel(mut p, depth)?
+    while cel_peek_kind(p) == .AmpAmp {
+        let off = cel_peek_off(p)
+        p.pos += 1u64
+        let rhs = cel_parse_rel(mut p, depth + 1u64)?
+        let nd = cel_empty_node(.Binary, off)
+        nd.bin_op = .And
+        nd.a = lhs
+        nd.b = rhs
+        lhs = cel_add_node(mut p, move nd)?
+    }
+    .Ok(lhs)
+}
+
+priv fn cel_parse_rel(mut p: CelParser, depth: u64) -> Result<u32, CelError> {
+    let lhs = cel_parse_add(mut p, depth)?
+    while true {
+        let k = cel_peek_kind(p)
+        let op_opt: Option<CelBinOp> = match k {
+            .EqEq => .Some(.Eq),
+            .BangEq => .Some(.Ne),
+            .Lt => .Some(.Lt),
+            .Le => .Some(.Le),
+            .Gt => .Some(.Gt),
+            .Ge => .Some(.Ge),
+            .KwIn => .Some(.In),
+            _ => .None,
+        }
+        match op_opt {
+            .Some(bop) => {
+                let off = cel_peek_off(p)
+                p.pos += 1u64
+                let rhs = cel_parse_add(mut p, depth + 1u64)?
+                let nd = cel_empty_node(.Binary, off)
+                nd.bin_op = bop
+                nd.a = lhs
+                nd.b = rhs
+                lhs = cel_add_node(mut p, move nd)?
+            },
+            .None => break,
+        }
+    }
+    .Ok(lhs)
+}
+
+priv fn cel_parse_add(mut p: CelParser, depth: u64) -> Result<u32, CelError> {
+    let lhs = cel_parse_mul(mut p, depth)?
+    while cel_peek_kind(p) == .Plus || cel_peek_kind(p) == .Minus {
+        let bop = if cel_peek_kind(p) == .Plus { CelBinOp.Add } else { CelBinOp.Sub }
+        let off = cel_peek_off(p)
+        p.pos += 1u64
+        let rhs = cel_parse_mul(mut p, depth + 1u64)?
+        let nd = cel_empty_node(.Binary, off)
+        nd.bin_op = bop
+        nd.a = lhs
+        nd.b = rhs
+        lhs = cel_add_node(mut p, move nd)?
+    }
+    .Ok(lhs)
+}
+
+priv fn cel_parse_mul(mut p: CelParser, depth: u64) -> Result<u32, CelError> {
+    let lhs = cel_parse_unary(mut p, depth)?
+    while cel_peek_kind(p) == .Star || cel_peek_kind(p) == .Slash || cel_peek_kind(p) == .Percent {
+        let bop = if cel_peek_kind(p) == .Star { CelBinOp.Mul }
+            else if cel_peek_kind(p) == .Slash { CelBinOp.Div }
+            else { CelBinOp.Rem }
+        let off = cel_peek_off(p)
+        p.pos += 1u64
+        let rhs = cel_parse_unary(mut p, depth + 1u64)?
+        let nd = cel_empty_node(.Binary, off)
+        nd.bin_op = bop
+        nd.a = lhs
+        nd.b = rhs
+        lhs = cel_add_node(mut p, move nd)?
+    }
+    .Ok(lhs)
+}
+
+priv fn cel_parse_unary(mut p: CelParser, depth: u64) -> Result<u32, CelError> {
+    if depth > p.limits.max_depth {
+        return .Err(CelError.new(.DepthExceeded, cel_peek_off(p), "CEL unary depth exceeded"))
+    }
+    if cel_peek_kind(p) == .Bang {
+        let off = cel_peek_off(p)
+        p.pos += 1u64
+        let sub = cel_parse_unary(mut p, depth + 1u64)?
+        let nd = cel_empty_node(.Unary, off)
+        nd.unary_op = .Not
+        nd.a = sub
+        return cel_add_node(mut p, move nd)
+    }
+    if cel_peek_kind(p) == .Minus {
+        let off = cel_peek_off(p)
+        p.pos += 1u64
+        let sub = cel_parse_unary(mut p, depth + 1u64)?
+        let nd = cel_empty_node(.Unary, off)
+        nd.unary_op = .Neg
+        nd.a = sub
+        return cel_add_node(mut p, move nd)
+    }
+    cel_parse_postfix(mut p, depth)
+}
+
+priv fn cel_parse_arg_list(mut p: CelParser, depth: u64) -> Result<Vec<u32>, CelError> {
+    let args: Vec<u32> = []
+    cel_expect(mut p, .LParen, "expected '('")?
+    if cel_peek_kind(p) != .RParen {
+        while true {
+            args.push(cel_parse_expr(mut p, depth + 1u64)?)
+            if cel_peek_kind(p) == .Comma {
+                p.pos += 1u64
+                if cel_peek_kind(p) == .RParen { break }
+            } else {
+                break
+            }
+        }
+    }
+    cel_expect(mut p, .RParen, "expected ')'")?
+    .Ok(move args)
+}
+
+priv fn cel_parse_postfix(mut p: CelParser, depth: u64) -> Result<u32, CelError> {
+    let target = cel_parse_primary(mut p, depth)?
+    while true {
+        if cel_peek_kind(p) == .Dot {
+            let off = cel_peek_off(p)
+            p.pos += 1u64
+            if cel_peek_kind(p) != .Ident {
+                return .Err(CelError.new(.ParseError, cel_peek_off(p), "expected field or method name after '.'"))
+            }
+            let fname = p.toks[p.pos].text.clone()
+            p.pos += 1u64
+            if cel_peek_kind(p) == .LParen {
+                let args = cel_parse_arg_list(mut p, depth)?
+                // Check CEL comprehension macros: all, exists, exists_one, filter, map
+                let is_macro = cel_str_eq(fname, "all")
+                    || cel_str_eq(fname, "exists")
+                    || cel_str_eq(fname, "exists_one")
+                    || cel_str_eq(fname, "filter")
+                    || cel_str_eq(fname, "map")
+                if is_macro {
+                    let mk = if cel_str_eq(fname, "all") { CelMacroKind.All }
+                        else if cel_str_eq(fname, "exists") { CelMacroKind.Exists }
+                        else if cel_str_eq(fname, "exists_one") { CelMacroKind.ExistsOne }
+                        else if cel_str_eq(fname, "filter") { CelMacroKind.Filter }
+                        else { CelMacroKind.Map }
+                    let valid_arity = if mk == .Map { args.len() == 2u64 || args.len() == 3u64 } else { args.len() == 2u64 }
+                    if !valid_arity {
+                        return .Err(CelError.new(.ParseError, off, "invalid arity for CEL macro '${fname}'"))
+                    }
+                    let var_node = p.nodes[args[0u64].to_u64()]
+                    if var_node.kind != .Ident {
+                        return .Err(CelError.new(.ParseError, off, "first argument to CEL macro must be an identifier"))
+                    }
+                    let nd = cel_empty_node(.Macro, off)
+                    nd.macro_kind = mk
+                    nd.text = var_node.text.clone()
+                    nd.a = target
+                    if mk == .Map && args.len() == 3u64 {
+                        nd.b = args[1u64] // filter pred
+                        nd.c = args[2u64] // transform
+                    } else {
+                        nd.b = args[1u64] // pred or transform
+                        nd.c = CEL_NONE_NODE
+                    }
+                    target = cel_add_node(mut p, move nd)?
+                } else {
+                    let nd = cel_empty_node(.MemberCall, off)
+                    nd.text = fname
+                    nd.a = target
+                    nd.items = move args
+                    target = cel_add_node(mut p, move nd)?
+                }
+            } else {
+                let nd = cel_empty_node(.Select, off)
+                nd.text = fname
+                nd.a = target
+                target = cel_add_node(mut p, move nd)?
+            }
+        } else if cel_peek_kind(p) == .LBracket {
+            let off = cel_peek_off(p)
+            p.pos += 1u64
+            let idx_expr = cel_parse_expr(mut p, depth + 1u64)?
+            cel_expect(mut p, .RBracket, "expected ']' after index")?
+            let nd = cel_empty_node(.Index, off)
+            nd.a = target
+            nd.b = idx_expr
+            target = cel_add_node(mut p, move nd)?
+        } else {
+            break
+        }
+    }
+    .Ok(target)
+}
+
+priv fn cel_parse_primary(mut p: CelParser, depth: u64) -> Result<u32, CelError> {
+    let tok = p.toks[p.pos]
+    let off = tok.offset
+    match tok.kind {
+        .KwNull => {
+            p.pos += 1u64
+            cel_add_node(mut p, cel_empty_node(.LitNull, off))
+        },
+        .KwTrue => {
+            p.pos += 1u64
+            let nd = cel_empty_node(.LitBool, off)
+            nd.bool_val = true
+            cel_add_node(mut p, move nd)
+        },
+        .KwFalse => {
+            p.pos += 1u64
+            let nd = cel_empty_node(.LitBool, off)
+            nd.bool_val = false
+            cel_add_node(mut p, move nd)
+        },
+        .IntLit => {
+            p.pos += 1u64
+            let nd = cel_empty_node(.LitInt, off)
+            nd.int_val = tok.int_val
+            cel_add_node(mut p, move nd)
+        },
+        .UintLit => {
+            p.pos += 1u64
+            let nd = cel_empty_node(.LitUint, off)
+            nd.uint_val = tok.uint_val
+            cel_add_node(mut p, move nd)
+        },
+        .DoubleLit => {
+            p.pos += 1u64
+            let nd = cel_empty_node(.LitDouble, off)
+            nd.dbl_val = tok.dbl_val
+            cel_add_node(mut p, move nd)
+        },
+        .StrLit => {
+            p.pos += 1u64
+            let nd = cel_empty_node(.LitString, off)
+            nd.text = tok.text.clone()
+            cel_add_node(mut p, move nd)
+        },
+        .BytesLit => {
+            p.pos += 1u64
+            let nd = cel_empty_node(.LitBytes, off)
+            let bc = std.bytes.Bytes.with_capacity(tok.bytes_val.len())
+            for i in 0u64..tok.bytes_val.len() { bc.push_byte(tok.bytes_val.byte(i)) }
+            nd.bytes_val = move bc
+            cel_add_node(mut p, move nd)
+        },
+        .Ident => {
+            let name = tok.text.clone()
+            p.pos += 1u64
+            if cel_peek_kind(p) == .LParen {
+                let args = cel_parse_arg_list(mut p, depth)?
+                if cel_str_eq(name, "has") {
+                    if args.len() != 1u64 {
+                        return .Err(CelError.new(.ParseError, off, "has() requires exactly one field selection argument"))
+                    }
+                    let arg_node = p.nodes[args[0u64].to_u64()]
+                    if arg_node.kind != .Select {
+                        return .Err(CelError.new(.ParseError, off, "has() argument must be a field selection (e.g. has(a.b))"))
+                    }
+                    let nd = cel_empty_node(.HasField, off)
+                    nd.a = arg_node.a
+                    nd.text = arg_node.text.clone()
+                    return cel_add_node(mut p, move nd)
+                }
+                let nd = cel_empty_node(.Call, off)
+                nd.text = name
+                nd.items = move args
+                cel_add_node(mut p, move nd)
+            } else {
+                let nd = cel_empty_node(.Ident, off)
+                nd.text = name
+                cel_add_node(mut p, move nd)
+            }
+        },
+        .LParen => {
+            p.pos += 1u64
+            let inner = cel_parse_expr(mut p, depth + 1u64)?
+            cel_expect(mut p, .RParen, "expected ')'")?
+            .Ok(inner)
+        },
+        .LBracket => {
+            p.pos += 1u64
+            let elems: Vec<u32> = []
+            if cel_peek_kind(p) != .RBracket {
+                while true {
+                    elems.push(cel_parse_expr(mut p, depth + 1u64)?)
+                    if cel_peek_kind(p) == .Comma {
+                        p.pos += 1u64
+                        if cel_peek_kind(p) == .RBracket { break }
+                    } else {
+                        break
+                    }
+                }
+            }
+            cel_expect(mut p, .RBracket, "expected ']'")?
+            let nd = cel_empty_node(.ListLit, off)
+            nd.items = move elems
+            cel_add_node(mut p, move nd)
+        },
+        .LBrace => {
+            p.pos += 1u64
+            let ks: Vec<u32> = []
+            let vs: Vec<u32> = []
+            if cel_peek_kind(p) != .RBrace {
+                while true {
+                    let k_expr = cel_parse_expr(mut p, depth + 1u64)?
+                    cel_expect(mut p, .Colon, "expected ':' in map literal")?
+                    let v_expr = cel_parse_expr(mut p, depth + 1u64)?
+                    ks.push(k_expr)
+                    vs.push(v_expr)
+                    if cel_peek_kind(p) == .Comma {
+                        p.pos += 1u64
+                        if cel_peek_kind(p) == .RBrace { break }
+                    } else {
+                        break
+                    }
+                }
+            }
+            cel_expect(mut p, .RBrace, "expected '}'")?
+            let nd = cel_empty_node(.MapLit, off)
+            nd.keys = move ks
+            nd.items = move vs
+            cel_add_node(mut p, move nd)
+        },
+        _ => .Err(CelError.new(.ParseError, off, "unexpected token in CEL expression")),
+    }
+}
+
+/// Compiles a CEL expression with custom `CelLimits`.
+pub fn cel_compile_with_limits(src: str, limits: CelLimits) -> Result<CelProgram, CelError> {
+    let toks = cel_tokenize(src, limits)?
+    let p = CelParser { toks: move toks, pos: 0u64, nodes: [], limits: limits }
+    let root = cel_parse_expr(mut p, 0u64)?
+    if cel_peek_kind(p) != .Eof {
+        return .Err(CelError.new(.ParseError, cel_peek_off(p), "unexpected trailing tokens in CEL expression"))
+    }
+    .Ok(CelProgram { source: src.clone(), root: root, nodes: p.nodes })
+}
+
+/// Compiles a CEL expression with default limits.
+pub fn cel_compile(src: str) -> Result<CelProgram, CelError> {
+    cel_compile_with_limits(src, CelLimits.default())
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Evaluator
+// ---------------------------------------------------------------------------
+
+priv struct CelEvalState {
+    limits: CelLimits,
+    steps: u64,
+    iterations: u64,
+    locals: Vec<CelBinding>,
+}
+
+priv fn cel_tick_step(mut st: CelEvalState, off: u64) -> Result<(), CelError> {
+    st.steps += 1u64
+    if st.steps > st.limits.max_steps {
+        return .Err(CelError.new(.StepBudgetExceeded, off, "CEL evaluation step budget exceeded"))
+    }
+    .Ok(())
+}
+
+priv fn cel_tick_iter(mut st: CelEvalState, off: u64) -> Result<(), CelError> {
+    st.iterations += 1u64
+    if st.iterations > st.limits.max_iterations {
+        return .Err(CelError.new(.IterationBudgetExceeded, off, "CEL comprehension iteration budget exceeded"))
+    }
+    .Ok(())
+}
+
+priv fn cel_lookup_var(st: CelEvalState, act: CelActivation, name: str) -> Option<CelValue> {
+    let i = st.locals.len()
+    while i > 0u64 {
+        i -= 1u64
+        if cel_str_eq(st.locals[i].name, name) {
+            return .Some(CelValue.clone_val(st.locals[i].value))
+        }
+    }
+    act.get(name)
+}
+
+priv fn cel_pop_local(mut st: CelEvalState) {
+    let _ = st.locals.pop() catch { NotFound { .. } => CelBinding { name: "", value: .Null } }
+}
+
+priv fn cel_eval_size(v: CelValue, off: u64) -> Result<CelValue, CelError> {
+    match v {
+        .String(s) => .Ok(.Int(cel_utf8_codepoint_len(s).to_i64())),
+        .Bytes(bs) => .Ok(.Int(bs.len().to_i64())),
+        .List(xs) => .Ok(.Int(xs.len().to_i64())),
+        .Map(es) => .Ok(.Int(es.len().to_i64())),
+        other => .Err(CelError.new(.NoSuchOverload, off, "size() not supported for ${other.type_name()}")),
+    }
+}
+
+priv fn cel_eval_in(lhs: CelValue, rhs: CelValue, off: u64) -> Result<CelValue, CelError> {
+    match rhs {
+        .List(xs) => {
+            for i in 0u64..xs.len() {
+                if cel_values_equal(lhs, xs[i]) {
+                    return .Ok(.Bool(true))
+                }
+            }
+            .Ok(.Bool(false))
+        },
+        .Map(es) => {
+            let k = cel_val_to_key(lhs)?
+            for i in 0u64..es.len() {
+                if cel_key_eq(k, es[i].key) {
+                    return .Ok(.Bool(true))
+                }
+            }
+            .Ok(.Bool(false))
+        },
+        other => .Err(CelError.new(.NoSuchOverload, off, "'in' operator requires list or map, got ${other.type_name()}")),
+    }
+}
+
+priv fn cel_val_to_string(v: CelValue, off: u64) -> Result<str, CelError> {
+    match v {
+        .String(s) => .Ok(s.clone()),
+        .Bool(b) => .Ok(if b { "true" } else { "false" }),
+        .Int(n) => {
+            let out = std.bytes.Bytes.new()
+            if n == CEL_I64_MIN { out.push_str("-9223372036854775808") } else { out.push_i64(n) }
+            .Ok(cel_bytes_to_str(out))
+        },
+        .Uint(u) => {
+            let out = std.bytes.Bytes.new()
+            out.push_u64(u)
+            .Ok(cel_bytes_to_str(out))
+        },
+        .Bytes(bs) => .Ok(cel_bytes_to_str(bs)),
+        other => .Err(CelError.new(.NoSuchOverload, off, "cannot convert ${other.type_name()} to string")),
+    }
+}
+
+priv fn cel_eval_global_call(
+    name: str,
+    args: Vec<CelValue>,
+    st: CelEvalState,
+    off: u64,
+) -> Result<CelValue, CelError> {
+    if cel_str_eq(name, "size") {
+        if args.len() != 1u64 { return .Err(CelError.new(.InvalidArgument, off, "size() expects 1 argument")) }
+        return cel_eval_size(args[0u64], off)
+    }
+    if cel_str_eq(name, "matches") {
+        if args.len() != 2u64 { return .Err(CelError.new(.InvalidArgument, off, "matches() expects 2 arguments")) }
+        match (args[0u64], args[1u64]) {
+            (.String(s), .String(pat)) => {
+                let m = cel_regex_matches(s, pat, st.limits.max_regex_steps)?
+                return .Ok(.Bool(m))
+            },
+            _ => return .Err(CelError.new(.NoSuchOverload, off, "matches() requires (string, string)")),
+        }
+    }
+    if cel_str_eq(name, "type") {
+        if args.len() != 1u64 { return .Err(CelError.new(.InvalidArgument, off, "type() expects 1 argument")) }
+        return .Ok(.String(args[0u64].type_name()))
+    }
+    if cel_str_eq(name, "int") {
+        if args.len() != 1u64 { return .Err(CelError.new(.InvalidArgument, off, "int() expects 1 argument")) }
+        match args[0u64] {
+            .Int(n) => return .Ok(.Int(n)),
+            .Uint(u) => {
+                if u > CEL_I64_MAX.to_u64() { return .Err(CelError.new(.IntOverflow, off, "uint overflows int")) }
+                return .Ok(.Int(u.to_i64()))
+            },
+            .Double(d) => {
+                if !std.f64.is_finite(d) || d >= 9223372036854775808.0f64 || d < -9223372036854775808.0f64 {
+                    return .Err(CelError.new(.IntOverflow, off, "double overflows int"))
+                }
+                return .Ok(.Int(d.to_i64()))
+            },
+            .String(s) => {
+                let n = s.len()
+                if n == 0u64 { return .Err(CelError.new(.InvalidArgument, off, "invalid int string")) }
+                let neg = false
+                let i = 0u64
+                if s.byte(0u64) == 45u8 { neg = true; i = 1u64 }
+                if i >= n { return .Err(CelError.new(.InvalidArgument, off, "invalid int string")) }
+                let acc = 0u64
+                while i < n {
+                    let b = s.byte(i)
+                    if !cel_is_digit(b) { return .Err(CelError.new(.InvalidArgument, off, "invalid int string")) }
+                    let d = (b - 48u8).to_u64()
+                    if acc > (CEL_U64_MAX - d) / 10u64 { return .Err(CelError.new(.IntOverflow, off, "int parse overflow")) }
+                    acc = acc * 10u64 + d
+                    i += 1u64
+                }
+                if neg {
+                    if acc == 9223372036854775808u64 { return .Ok(.Int(CEL_I64_MIN)) }
+                    if acc > CEL_I64_MAX.to_u64() { return .Err(CelError.new(.IntOverflow, off, "int parse underflow")) }
+                    return .Ok(.Int(-(acc.to_i64())))
+                }
+                if acc > CEL_I64_MAX.to_u64() { return .Err(CelError.new(.IntOverflow, off, "int parse overflow")) }
+                return .Ok(.Int(acc.to_i64()))
+            },
+            _ => return .Err(CelError.new(.NoSuchOverload, off, "cannot convert value to int")),
+        }
+    }
+    if cel_str_eq(name, "uint") {
+        if args.len() != 1u64 { return .Err(CelError.new(.InvalidArgument, off, "uint() expects 1 argument")) }
+        match args[0u64] {
+            .Uint(u) => return .Ok(.Uint(u)),
+            .Int(n) => {
+                if n < 0i64 { return .Err(CelError.new(.IntOverflow, off, "negative int cannot convert to uint")) }
+                return .Ok(.Uint(n.to_u64()))
+            },
+            .Double(d) => {
+                if !std.f64.is_finite(d) || d < 0.0f64 || d >= 18446744073709551616.0f64 {
+                    return .Err(CelError.new(.IntOverflow, off, "double overflows uint"))
+                }
+                return .Ok(.Uint(d.to_u64()))
+            },
+            _ => return .Err(CelError.new(.NoSuchOverload, off, "cannot convert value to uint")),
+        }
+    }
+    if cel_str_eq(name, "double") {
+        if args.len() != 1u64 { return .Err(CelError.new(.InvalidArgument, off, "double() expects 1 argument")) }
+        match args[0u64] {
+            .Double(d) => return .Ok(.Double(d)),
+            .Int(n) => return .Ok(.Double(n.to_f64())),
+            .Uint(u) => return .Ok(.Double(u.to_f64())),
+            .String(s) => return .Ok(.Double(cel_parse_double_str(s, off)?)),
+            _ => return .Err(CelError.new(.NoSuchOverload, off, "cannot convert value to double")),
+        }
+    }
+    if cel_str_eq(name, "string") {
+        if args.len() != 1u64 { return .Err(CelError.new(.InvalidArgument, off, "string() expects 1 argument")) }
+        return .Ok(.String(cel_val_to_string(args[0u64], off)?))
+    }
+    if cel_str_eq(name, "bool") {
+        if args.len() != 1u64 { return .Err(CelError.new(.InvalidArgument, off, "bool() expects 1 argument")) }
+        match args[0u64] {
+            .Bool(b) => return .Ok(.Bool(b)),
+            .String(s) => {
+                if cel_str_eq(s, "true") || cel_str_eq(s, "TRUE") || cel_str_eq(s, "True") || cel_str_eq(s, "1") {
+                    return .Ok(.Bool(true))
+                }
+                if cel_str_eq(s, "false") || cel_str_eq(s, "FALSE") || cel_str_eq(s, "False") || cel_str_eq(s, "0") {
+                    return .Ok(.Bool(false))
+                }
+                return .Err(CelError.new(.InvalidArgument, off, "cannot parse bool from string"))
+            },
+            _ => return .Err(CelError.new(.NoSuchOverload, off, "cannot convert value to bool")),
+        }
+    }
+    if cel_str_eq(name, "bytes") {
+        if args.len() != 1u64 { return .Err(CelError.new(.InvalidArgument, off, "bytes() expects 1 argument")) }
+        match args[0u64] {
+            .Bytes(bs) => {
+                let out = std.bytes.Bytes.with_capacity(bs.len())
+                for i in 0u64..bs.len() { out.push_byte(bs.byte(i)) }
+                return .Ok(.Bytes(move out))
+            },
+            .String(s) => {
+                let out = std.bytes.Bytes.with_capacity(s.len())
+                out.push_str(s)
+                return .Ok(.Bytes(move out))
+            },
+            _ => return .Err(CelError.new(.NoSuchOverload, off, "cannot convert value to bytes")),
+        }
+    }
+    .Err(CelError.new(.NoSuchOverload, off, "unknown CEL function '${name}'"))
+}
+
+priv fn cel_eval_member_call(
+    target: CelValue,
+    name: str,
+    args: Vec<CelValue>,
+    st: CelEvalState,
+    off: u64,
+) -> Result<CelValue, CelError> {
+    if cel_str_eq(name, "size") {
+        if args.len() != 0u64 { return .Err(CelError.new(.InvalidArgument, off, ".size() takes no arguments")) }
+        return cel_eval_size(target, off)
+    }
+    if cel_str_eq(name, "startsWith") {
+        if args.len() != 1u64 { return .Err(CelError.new(.InvalidArgument, off, ".startsWith() expects 1 argument")) }
+        match (target, args[0u64]) {
+            (.String(s), .String(pfx)) => return .Ok(.Bool(cel_str_starts_with(s, pfx))),
+            _ => return .Err(CelError.new(.NoSuchOverload, off, ".startsWith() requires string receiver and argument")),
+        }
+    }
+    if cel_str_eq(name, "endsWith") {
+        if args.len() != 1u64 { return .Err(CelError.new(.InvalidArgument, off, ".endsWith() expects 1 argument")) }
+        match (target, args[0u64]) {
+            (.String(s), .String(sfx)) => return .Ok(.Bool(cel_str_ends_with(s, sfx))),
+            _ => return .Err(CelError.new(.NoSuchOverload, off, ".endsWith() requires string receiver and argument")),
+        }
+    }
+    if cel_str_eq(name, "contains") {
+        if args.len() != 1u64 { return .Err(CelError.new(.InvalidArgument, off, ".contains() expects 1 argument")) }
+        match (target, args[0u64]) {
+            (.String(s), .String(sub)) => return .Ok(.Bool(cel_str_contains(s, sub))),
+            _ => return .Err(CelError.new(.NoSuchOverload, off, ".contains() requires string receiver and argument")),
+        }
+    }
+    if cel_str_eq(name, "matches") {
+        if args.len() != 1u64 { return .Err(CelError.new(.InvalidArgument, off, ".matches() expects 1 argument")) }
+        match (target, args[0u64]) {
+            (.String(s), .String(pat)) => {
+                let m = cel_regex_matches(s, pat, st.limits.max_regex_steps)?
+                return .Ok(.Bool(m))
+            },
+            _ => return .Err(CelError.new(.NoSuchOverload, off, ".matches() requires string receiver and pattern")),
+        }
+    }
+    .Err(CelError.new(.NoSuchOverload, off, "unknown CEL method '${name}'"))
+}
+
+priv fn cel_eval_node(
+    prog: CelProgram,
+    node_id: u32,
+    act: CelActivation,
+    mut st: CelEvalState,
+    depth: u64,
+) -> Result<CelValue, CelError> {
+    let nd = prog.nodes[node_id.to_u64()]
+    if depth > st.limits.max_depth {
+        return .Err(CelError.new(.DepthExceeded, nd.offset, "CEL evaluation depth exceeded"))
+    }
+    cel_tick_step(mut st, nd.offset)?
+
+    match nd.kind {
+        .LitNull => .Ok(.Null),
+        .LitBool => .Ok(.Bool(nd.bool_val)),
+        .LitInt => .Ok(.Int(nd.int_val)),
+        .LitUint => .Ok(.Uint(nd.uint_val)),
+        .LitDouble => .Ok(.Double(nd.dbl_val)),
+        .LitString => .Ok(.String(nd.text.clone())),
+        .LitBytes => {
+            let bc = std.bytes.Bytes.with_capacity(nd.bytes_val.len())
+            for i in 0u64..nd.bytes_val.len() { bc.push_byte(nd.bytes_val.byte(i)) }
+            .Ok(.Bytes(move bc))
+        },
+        .Ident => {
+            match cel_lookup_var(st, act, nd.text) {
+                .Some(v) => .Ok(move v),
+                .None => .Err(CelError.new(.UndeclaredIdentifier, nd.offset, "undeclared identifier '${nd.text}'")),
+            }
+        },
+        .ListLit => {
+            let out: Vec<CelValue> = Vec.with_capacity(nd.items.len())
+            for i in 0u64..nd.items.len() {
+                out.push(cel_eval_node(prog, nd.items[i], act, mut st, depth + 1u64)?)
+            }
+            .Ok(.List(move out))
+        },
+        .MapLit => {
+            let out: Vec<CelMapEntry> = Vec.with_capacity(nd.keys.len())
+            for i in 0u64..nd.keys.len() {
+                let kv = cel_eval_node(prog, nd.keys[i], act, mut st, depth + 1u64)?
+                let k = cel_val_to_key(kv)?
+                for j in 0u64..out.len() {
+                    if cel_key_eq(k, out[j].key) {
+                        return .Err(CelError.new(.DuplicateMapKey, nd.offset, "duplicate map literal key"))
+                    }
+                }
+                let vv = cel_eval_node(prog, nd.items[i], act, mut st, depth + 1u64)?
+                out.push(CelMapEntry { key: move k, value: move vv })
+            }
+            .Ok(.Map(move out))
+        },
+        .Unary => {
+            let v = cel_eval_node(prog, nd.a, act, mut st, depth + 1u64)?
+            match nd.unary_op {
+                .Not => match v {
+                    .Bool(b) => .Ok(.Bool(!b)),
+                    other => .Err(CelError.new(.NoSuchOverload, nd.offset, "operator '!' requires bool, got ${other.type_name()}")),
+                },
+                .Neg => match v {
+                    .Int(n) => {
+                        if n == CEL_I64_MIN { return .Err(CelError.new(.IntOverflow, nd.offset, "int64 negation overflow")) }
+                        .Ok(.Int(-n))
+                    },
+                    .Double(d) => .Ok(.Double(-d)),
+                    other => .Err(CelError.new(.NoSuchOverload, nd.offset, "unary '-' not supported for ${other.type_name()}")),
+                },
+            }
+        },
+        .Binary => {
+            // CEL error-absorbing && and || (fatal budget errors always propagate)
+            if nd.bin_op == .And {
+                let lres = cel_eval_node(prog, nd.a, act, mut st, depth + 1u64)
+                match lres {
+                    .Ok(.Bool(false)) => return .Ok(.Bool(false)),
+                    .Ok(.Bool(true)) => {
+                        let r = cel_eval_node(prog, nd.b, act, mut st, depth + 1u64)?
+                        return match r {
+                            .Bool(rb) => .Ok(.Bool(rb)),
+                            other => .Err(CelError.new(.TypeMismatch, nd.offset, "&& requires bool, got ${other.type_name()}")),
+                        }
+                    },
+                    .Ok(other) => {
+                        let rres = cel_eval_node(prog, nd.b, act, mut st, depth + 1u64)
+                        match rres {
+                            .Ok(.Bool(false)) => return .Ok(.Bool(false)),
+                            .Err(re) => { if re.is_fatal() { return .Err(CelError.new(re.kind, re.offset, re.message)) } },
+                            _ => {},
+                        }
+                        return .Err(CelError.new(.TypeMismatch, nd.offset, "&& requires bool, got ${other.type_name()}"))
+                    },
+                    .Err(le) => {
+                        if le.is_fatal() { return .Err(CelError.new(le.kind, le.offset, le.message)) }
+                        let rres = cel_eval_node(prog, nd.b, act, mut st, depth + 1u64)
+                        match rres {
+                            .Ok(.Bool(false)) => return .Ok(.Bool(false)),
+                            .Err(re) => { if re.is_fatal() { return .Err(CelError.new(re.kind, re.offset, re.message)) } },
+                            _ => {},
+                        }
+                        return .Err(CelError.new(le.kind, le.offset, le.message))
+                    },
+                }
+            }
+            if nd.bin_op == .Or {
+                let lres = cel_eval_node(prog, nd.a, act, mut st, depth + 1u64)
+                match lres {
+                    .Ok(.Bool(true)) => return .Ok(.Bool(true)),
+                    .Ok(.Bool(false)) => {
+                        let r = cel_eval_node(prog, nd.b, act, mut st, depth + 1u64)?
+                        return match r {
+                            .Bool(rb) => .Ok(.Bool(rb)),
+                            other => .Err(CelError.new(.TypeMismatch, nd.offset, "|| requires bool, got ${other.type_name()}")),
+                        }
+                    },
+                    .Ok(other) => {
+                        let rres = cel_eval_node(prog, nd.b, act, mut st, depth + 1u64)
+                        match rres {
+                            .Ok(.Bool(true)) => return .Ok(.Bool(true)),
+                            .Err(re) => { if re.is_fatal() { return .Err(CelError.new(re.kind, re.offset, re.message)) } },
+                            _ => {},
+                        }
+                        return .Err(CelError.new(.TypeMismatch, nd.offset, "|| requires bool, got ${other.type_name()}"))
+                    },
+                    .Err(le) => {
+                        if le.is_fatal() { return .Err(CelError.new(le.kind, le.offset, le.message)) }
+                        let rres = cel_eval_node(prog, nd.b, act, mut st, depth + 1u64)
+                        match rres {
+                            .Ok(.Bool(true)) => return .Ok(.Bool(true)),
+                            .Err(re) => { if re.is_fatal() { return .Err(CelError.new(re.kind, re.offset, re.message)) } },
+                            _ => {},
+                        }
+                        return .Err(CelError.new(le.kind, le.offset, le.message))
+                    },
+                }
+            }
+            let lv = cel_eval_node(prog, nd.a, act, mut st, depth + 1u64)?
+            let rv = cel_eval_node(prog, nd.b, act, mut st, depth + 1u64)?
+            match nd.bin_op {
+                .Eq => .Ok(.Bool(cel_values_equal(lv, rv))),
+                .Ne => .Ok(.Bool(!cel_values_equal(lv, rv))),
+                .In => cel_eval_in(lv, rv, nd.offset),
+                .Lt => {
+                    let c = cel_compare(lv, rv)?
+                    .Ok(.Bool(match c { .Some(v) => v < 0i64, .None => false }))
+                },
+                .Le => {
+                    let c = cel_compare(lv, rv)?
+                    .Ok(.Bool(match c { .Some(v) => v <= 0i64, .None => false }))
+                },
+                .Gt => {
+                    let c = cel_compare(lv, rv)?
+                    .Ok(.Bool(match c { .Some(v) => v > 0i64, .None => false }))
+                },
+                .Ge => {
+                    let c = cel_compare(lv, rv)?
+                    .Ok(.Bool(match c { .Some(v) => v >= 0i64, .None => false }))
+                },
+                .Add => match (lv, rv) {
+                    (.Int(a), .Int(b)) => .Ok(.Int(cel_checked_add_i64(a, b)?)),
+                    (.Uint(a), .Uint(b)) => {
+                        if a > CEL_U64_MAX - b { return .Err(CelError.new(.IntOverflow, nd.offset, "uint64 add overflow")) }
+                        .Ok(.Uint(a + b))
+                    },
+                    (.Double(a), .Double(b)) => .Ok(.Double(a + b)),
+                    (.String(a), .String(b)) => {
+                        let out = std.bytes.Bytes.with_capacity(a.len() + b.len())
+                        out.push_str(a)
+                        out.push_str(b)
+                        .Ok(.String(cel_bytes_to_str(out)))
+                    },
+                    (.Bytes(a), .Bytes(b)) => {
+                        let out = std.bytes.Bytes.with_capacity(a.len() + b.len())
+                        for i in 0u64..a.len() { out.push_byte(a.byte(i)) }
+                        for i in 0u64..b.len() { out.push_byte(b.byte(i)) }
+                        .Ok(.Bytes(move out))
+                    },
+                    (.List(a), .List(b)) => {
+                        let out: Vec<CelValue> = Vec.with_capacity(a.len() + b.len())
+                        for i in 0u64..a.len() { out.push(CelValue.clone_val(a[i])) }
+                        for i in 0u64..b.len() { out.push(CelValue.clone_val(b[i])) }
+                        .Ok(.List(move out))
+                    },
+                    _ => .Err(CelError.new(.NoSuchOverload, nd.offset, "invalid operand types for '+'")),
+                },
+                .Sub => match (lv, rv) {
+                    (.Int(a), .Int(b)) => .Ok(.Int(cel_checked_sub_i64(a, b)?)),
+                    (.Uint(a), .Uint(b)) => {
+                        if a < b { return .Err(CelError.new(.IntOverflow, nd.offset, "uint64 sub underflow")) }
+                        .Ok(.Uint(a - b))
+                    },
+                    (.Double(a), .Double(b)) => .Ok(.Double(a - b)),
+                    _ => .Err(CelError.new(.NoSuchOverload, nd.offset, "invalid operand types for '-'")),
+                },
+                .Mul => match (lv, rv) {
+                    (.Int(a), .Int(b)) => .Ok(.Int(cel_checked_mul_i64(a, b)?)),
+                    (.Uint(a), .Uint(b)) => {
+                        if a != 0u64 && b > CEL_U64_MAX / a { return .Err(CelError.new(.IntOverflow, nd.offset, "uint64 mul overflow")) }
+                        .Ok(.Uint(a * b))
+                    },
+                    (.Double(a), .Double(b)) => .Ok(.Double(a * b)),
+                    _ => .Err(CelError.new(.NoSuchOverload, nd.offset, "invalid operand types for '*'")),
+                },
+                .Div => match (lv, rv) {
+                    (.Int(a), .Int(b)) => {
+                        if b == 0i64 { return .Err(CelError.new(.DivisionByZero, nd.offset, "integer division by zero")) }
+                        if a == CEL_I64_MIN && b == -1i64 { return .Err(CelError.new(.IntOverflow, nd.offset, "int64 division overflow")) }
+                        .Ok(.Int(a / b))
+                    },
+                    (.Uint(a), .Uint(b)) => {
+                        if b == 0u64 { return .Err(CelError.new(.DivisionByZero, nd.offset, "uint division by zero")) }
+                        .Ok(.Uint(a / b))
+                    },
+                    (.Double(a), .Double(b)) => .Ok(.Double(a / b)),
+                    _ => .Err(CelError.new(.NoSuchOverload, nd.offset, "invalid operand types for '/'")),
+                },
+                .Rem => match (lv, rv) {
+                    (.Int(a), .Int(b)) => {
+                        if b == 0i64 { return .Err(CelError.new(.DivisionByZero, nd.offset, "integer modulo by zero")) }
+                        if a == CEL_I64_MIN && b == -1i64 { return .Err(CelError.new(.IntOverflow, nd.offset, "int64 modulo overflow")) }
+                        .Ok(.Int(a % b))
+                    },
+                    (.Uint(a), .Uint(b)) => {
+                        if b == 0u64 { return .Err(CelError.new(.DivisionByZero, nd.offset, "uint modulo by zero")) }
+                        .Ok(.Uint(a % b))
+                    },
+                    _ => .Err(CelError.new(.NoSuchOverload, nd.offset, "invalid operand types for '%'")),
+                },
+                _ => .Err(CelError.new(.NoSuchOverload, nd.offset, "unsupported binary operator")),
+            }
+        },
+        .Ternary => {
+            let cv = cel_eval_node(prog, nd.a, act, mut st, depth + 1u64)?
+            match cv {
+                .Bool(true) => cel_eval_node(prog, nd.b, act, mut st, depth + 1u64),
+                .Bool(false) => cel_eval_node(prog, nd.c, act, mut st, depth + 1u64),
+                other => .Err(CelError.new(.TypeMismatch, nd.offset, "ternary condition must be bool, got ${other.type_name()}")),
+            }
+        },
+        .Select => {
+            let tv = cel_eval_node(prog, nd.a, act, mut st, depth + 1u64)?
+            match tv {
+                .Map(es) => {
+                    for i in 0u64..es.len() {
+                        match es[i].key {
+                            .String(ks) => {
+                                if cel_str_eq(ks, nd.text) {
+                                    return .Ok(CelValue.clone_val(es[i].value))
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    .Err(CelError.new(.NoSuchField, nd.offset, "no such field '${nd.text}'"))
+                },
+                other => .Err(CelError.new(.TypeMismatch, nd.offset, "cannot select field on ${other.type_name()}")),
+            }
+        },
+        .HasField => {
+            let tv = cel_eval_node(prog, nd.a, act, mut st, depth + 1u64)?
+            match tv {
+                .Map(es) => {
+                    for i in 0u64..es.len() {
+                        match es[i].key {
+                            .String(ks) => {
+                                if cel_str_eq(ks, nd.text) { return .Ok(.Bool(true)) }
+                            },
+                            _ => {},
+                        }
+                    }
+                    .Ok(.Bool(false))
+                },
+                other => .Err(CelError.new(.TypeMismatch, nd.offset, "has() target must be map, got ${other.type_name()}")),
+            }
+        },
+        .Index => {
+            let tv = cel_eval_node(prog, nd.a, act, mut st, depth + 1u64)?
+            let iv = cel_eval_node(prog, nd.b, act, mut st, depth + 1u64)?
+            match tv {
+                .List(xs) => {
+                    let idx_u = match iv {
+                        .Int(n) => {
+                            if n < 0i64 || n.to_u64() >= xs.len() {
+                                return .Err(CelError.new(.IndexOutOfBounds, nd.offset, "list index out of bounds"))
+                            }
+                            n.to_u64()
+                        },
+                        .Uint(u) => {
+                            if u >= xs.len() {
+                                return .Err(CelError.new(.IndexOutOfBounds, nd.offset, "list index out of bounds"))
+                            }
+                            u
+                        },
+                        other => return .Err(CelError.new(.TypeMismatch, nd.offset, "list index must be int/uint, got ${other.type_name()}")),
+                    }
+                    .Ok(CelValue.clone_val(xs[idx_u]))
+                },
+                .Map(es) => {
+                    let k = cel_val_to_key(iv)?
+                    for i in 0u64..es.len() {
+                        if cel_key_eq(k, es[i].key) {
+                            return .Ok(CelValue.clone_val(es[i].value))
+                        }
+                    }
+                    .Err(CelError.new(.NoSuchField, nd.offset, "key not found in map"))
+                },
+                other => .Err(CelError.new(.TypeMismatch, nd.offset, "cannot index into ${other.type_name()}")),
+            }
+        },
+        .Call => {
+            let args: Vec<CelValue> = Vec.with_capacity(nd.items.len())
+            for i in 0u64..nd.items.len() {
+                args.push(cel_eval_node(prog, nd.items[i], act, mut st, depth + 1u64)?)
+            }
+            cel_eval_global_call(nd.text, args, st, nd.offset)
+        },
+        .MemberCall => {
+            let tv = cel_eval_node(prog, nd.a, act, mut st, depth + 1u64)?
+            let args: Vec<CelValue> = Vec.with_capacity(nd.items.len())
+            for i in 0u64..nd.items.len() {
+                args.push(cel_eval_node(prog, nd.items[i], act, mut st, depth + 1u64)?)
+            }
+            cel_eval_member_call(tv, nd.text, args, st, nd.offset)
+        },
+        .Macro => {
+            let target_val = cel_eval_node(prog, nd.a, act, mut st, depth + 1u64)?
+            let iter_items: Vec<CelValue> = match target_val {
+                .List(xs) => xs,
+                .Map(es) => {
+                    let ks: Vec<CelValue> = Vec.with_capacity(es.len())
+                    for i in 0u64..es.len() { ks.push(cel_key_to_val(es[i].key)) }
+                    move ks
+                },
+                other => return .Err(CelError.new(.TypeMismatch, nd.offset, "comprehension target must be list or map, got ${other.type_name()}")),
+            }
+            match nd.macro_kind {
+                .All => {
+                    let has_err = false
+                    let err_kind = CelErrorKind.TypeMismatch
+                    let err_off = nd.offset
+                    let err_msg = ""
+                    for i in 0u64..iter_items.len() {
+                        cel_tick_iter(mut st, nd.offset)?
+                        st.locals.push(CelBinding { name: nd.text.clone(), value: CelValue.clone_val(iter_items[i]) })
+                        let res = cel_eval_node(prog, nd.b, act, mut st, depth + 1u64)
+                        cel_pop_local(mut st)
+                        match res {
+                            .Ok(.Bool(false)) => return .Ok(.Bool(false)),
+                            .Ok(.Bool(true)) => {},
+                            .Ok(other) => {
+                                if !has_err {
+                                    has_err = true
+                                    err_kind = .TypeMismatch
+                                    err_off = nd.offset
+                                    err_msg = "all() predicate must return bool, got ${other.type_name()}"
+                                }
+                            },
+                            .Err(e) => {
+                                if e.is_fatal() { return .Err(CelError.new(e.kind, e.offset, e.message)) }
+                                if !has_err {
+                                    has_err = true
+                                    err_kind = e.kind
+                                    err_off = e.offset
+                                    err_msg = e.message.clone()
+                                }
+                            },
+                        }
+                    }
+                    if has_err {
+                        .Err(CelError.new(err_kind, err_off, err_msg))
+                    } else {
+                        .Ok(.Bool(true))
+                    }
+                },
+                .Exists => {
+                    let has_err = false
+                    let err_kind = CelErrorKind.TypeMismatch
+                    let err_off = nd.offset
+                    let err_msg = ""
+                    for i in 0u64..iter_items.len() {
+                        cel_tick_iter(mut st, nd.offset)?
+                        st.locals.push(CelBinding { name: nd.text.clone(), value: CelValue.clone_val(iter_items[i]) })
+                        let res = cel_eval_node(prog, nd.b, act, mut st, depth + 1u64)
+                        cel_pop_local(mut st)
+                        match res {
+                            .Ok(.Bool(true)) => return .Ok(.Bool(true)),
+                            .Ok(.Bool(false)) => {},
+                            .Ok(other) => {
+                                if !has_err {
+                                    has_err = true
+                                    err_kind = .TypeMismatch
+                                    err_off = nd.offset
+                                    err_msg = "exists() predicate must return bool, got ${other.type_name()}"
+                                }
+                            },
+                            .Err(e) => {
+                                if e.is_fatal() { return .Err(CelError.new(e.kind, e.offset, e.message)) }
+                                if !has_err {
+                                    has_err = true
+                                    err_kind = e.kind
+                                    err_off = e.offset
+                                    err_msg = e.message.clone()
+                                }
+                            },
+                        }
+                    }
+                    if has_err {
+                        .Err(CelError.new(err_kind, err_off, err_msg))
+                    } else {
+                        .Ok(.Bool(false))
+                    }
+                },
+                .ExistsOne => {
+                    let matches = 0u64
+                    for i in 0u64..iter_items.len() {
+                        cel_tick_iter(mut st, nd.offset)?
+                        st.locals.push(CelBinding { name: nd.text.clone(), value: CelValue.clone_val(iter_items[i]) })
+                        let res = cel_eval_node(prog, nd.b, act, mut st, depth + 1u64)
+                        cel_pop_local(mut st)
+                        let v = res?
+                        match v {
+                            .Bool(true) => { matches += 1u64 },
+                            .Bool(false) => {},
+                            other => return .Err(CelError.new(.TypeMismatch, nd.offset, "exists_one() predicate must return bool, got ${other.type_name()}")),
+                        }
+                    }
+                    .Ok(.Bool(matches == 1u64))
+                },
+                .Filter => {
+                    let out: Vec<CelValue> = []
+                    for i in 0u64..iter_items.len() {
+                        cel_tick_iter(mut st, nd.offset)?
+                        st.locals.push(CelBinding { name: nd.text.clone(), value: CelValue.clone_val(iter_items[i]) })
+                        let res = cel_eval_node(prog, nd.b, act, mut st, depth + 1u64)
+                        cel_pop_local(mut st)
+                        let v = res?
+                        match v {
+                            .Bool(true) => out.push(CelValue.clone_val(iter_items[i])),
+                            .Bool(false) => {},
+                            other => return .Err(CelError.new(.TypeMismatch, nd.offset, "filter() predicate must return bool, got ${other.type_name()}")),
+                        }
+                    }
+                    .Ok(.List(move out))
+                },
+                .Map => {
+                    let out: Vec<CelValue> = []
+                    for i in 0u64..iter_items.len() {
+                        cel_tick_iter(mut st, nd.offset)?
+                        st.locals.push(CelBinding { name: nd.text.clone(), value: CelValue.clone_val(iter_items[i]) })
+                        if nd.c != CEL_NONE_NODE {
+                            // 3-arg map(x, pred, transform)
+                            let pres = cel_eval_node(prog, nd.b, act, mut st, depth + 1u64)
+                            match pres {
+                                .Ok(.Bool(true)) => {
+                                    let tres = cel_eval_node(prog, nd.c, act, mut st, depth + 1u64)
+                                    cel_pop_local(mut st)
+                                    out.push(tres?)
+                                },
+                                .Ok(.Bool(false)) => {
+                                    cel_pop_local(mut st)
+                                },
+                                .Ok(other) => {
+                                    cel_pop_local(mut st)
+                                    return .Err(CelError.new(.TypeMismatch, nd.offset, "map() filter predicate must return bool, got ${other.type_name()}"))
+                                },
+                                .Err(e) => {
+                                    cel_pop_local(mut st)
+                                    return .Err(CelError.new(e.kind, e.offset, e.message))
+                                },
+                            }
+                        } else {
+                            let tres = cel_eval_node(prog, nd.b, act, mut st, depth + 1u64)
+                            cel_pop_local(mut st)
+                            out.push(tres?)
+                        }
+                    }
+                    .Ok(.List(move out))
+                },
+            }
+        },
+    }
+}
+
+/// Evaluates a compiled `CelProgram` against `act` with custom `CelLimits`.
+pub fn CelProgram.eval_with_limits(
+    prog: CelProgram,
+    act: CelActivation,
+    limits: CelLimits,
+) -> Result<CelValue, CelError> {
+    let st = CelEvalState { limits: limits, steps: 0u64, iterations: 0u64, locals: [] }
+    cel_eval_node(prog, prog.root, act, mut st, 0u64)
+}
+
+/// Evaluates a compiled `CelProgram` against `act` with default `CelLimits`.
+pub fn CelProgram.eval(prog: CelProgram, act: CelActivation) -> Result<CelValue, CelError> {
+    prog.eval_with_limits(act, CelLimits.default())
+}
+
+/// One-shot compile and evaluate a CEL expression against `act`.
+pub fn cel_eval(src: str, act: CelActivation) -> Result<CelValue, CelError> {
+    let prog = cel_compile(src)?
+    prog.eval(act)
+}
+
+/// One-shot compile and evaluate a boolean CEL policy expression against `act`.
+pub fn cel_eval_bool(src: str, act: CelActivation) -> Result<bool, CelError> {
+    let v = cel_eval(src, act)?
+    match v {
+        .Bool(b) => .Ok(b),
+        other => .Err(CelError.new(.TypeMismatch, 0u64, "expected bool result, got ${other.type_name()}")),
+    }
+}

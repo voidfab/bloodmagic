@@ -1,0 +1,1963 @@
+// SPDX-License-Identifier: MIT
+namespace bm_glob_match
+
+pub const ROUTE_AUDIT_SCHEMA: str = "bm.glob_route.v1"
+pub const MAX_PATTERN_LEN: u64 = 4096u64
+pub const MAX_BRACE_EXPANSIONS: u64 = 64u64
+pub const MAX_BRACE_DEPTH: u64 = 8u64
+pub const NO_MATCH_LINE: i64 = -1i64
+pub const NO_MATCH_RULE: i64 = -1i64
+
+priv const GM_TAB: u8 = 9u8
+priv const GM_LF: u8 = 10u8
+priv const GM_CR: u8 = 13u8
+priv const GM_SPACE: u8 = 32u8
+priv const GM_BANG: u8 = 33u8
+priv const GM_HASH: u8 = 35u8
+priv const GM_STAR: u8 = 42u8
+priv const GM_COMMA: u8 = 44u8
+priv const GM_MINUS: u8 = 45u8
+priv const GM_DOT: u8 = 46u8
+priv const GM_SLASH: u8 = 47u8
+priv const GM_QUEST: u8 = 63u8
+priv const GM_LBRACK: u8 = 91u8
+priv const GM_BSLASH: u8 = 92u8
+priv const GM_RBRACK: u8 = 93u8
+priv const GM_CARET: u8 = 94u8
+priv const GM_LBRACE: u8 = 123u8
+priv const GM_RBRACE: u8 = 125u8
+
+// ===========================================================================
+// Errors & Core Enums
+// ===========================================================================
+
+@derive(Copy, Eq)
+pub enum GlobError {
+    EmptyPattern,
+    PatternTooLong,
+    UnclosedClass,
+    InvalidCharRange,
+    UnclosedBrace,
+    BraceExpansionLimit,
+    TrailingEscape,
+}
+
+pub fn GlobError.as_str(err: GlobError) -> str {
+    match err {
+        .EmptyPattern => "empty_pattern",
+        .PatternTooLong => "pattern_too_long",
+        .UnclosedClass => "unclosed_class",
+        .InvalidCharRange => "invalid_char_range",
+        .UnclosedBrace => "unclosed_brace",
+        .BraceExpansionLimit => "brace_expansion_limit",
+        .TrailingEscape => "trailing_escape",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RoutePolicy {
+    Allow,
+    Deny,
+    HandsOff,
+    GateRequired,
+}
+
+pub fn RoutePolicy.as_str(p: RoutePolicy) -> str {
+    match p {
+        .Allow => "allow",
+        .Deny => "deny",
+        .HandsOff => "hands_off",
+        .GateRequired => "gate_required",
+    }
+}
+
+pub fn RoutePolicy.badge(p: RoutePolicy) -> str {
+    match p {
+        .Allow => "ALLOW",
+        .Deny => "DENY",
+        .HandsOff => "HANDS_OFF",
+        .GateRequired => "GATE_REQ",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ShadowKind {
+    StaticSubsumed,
+    CorpusEclipsed,
+}
+
+pub fn ShadowKind.as_str(k: ShadowKind) -> str {
+    match k {
+        .StaticSubsumed => "static_subsumed",
+        .CorpusEclipsed => "corpus_eclipsed",
+    }
+}
+
+pub fn ShadowKind.badge(k: ShadowKind) -> str {
+    match k {
+        .StaticSubsumed => "STATIC",
+        .CorpusEclipsed => "CORPUS",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RuleHealth {
+    Active,
+    Shadowed,
+    Dead,
+}
+
+pub fn RuleHealth.badge(h: RuleHealth) -> str {
+    match h {
+        .Active => "ACTIVE",
+        .Shadowed => "SHADOWED",
+        .Dead => "DEAD",
+    }
+}
+
+pub fn RuleHealth.as_str(h: RuleHealth) -> str {
+    match h {
+        .Active => "active",
+        .Shadowed => "shadowed",
+        .Dead => "dead",
+    }
+}
+
+// ===========================================================================
+// Low-Level Byte / String Helpers (Pure, Zero-Unsafe)
+// ===========================================================================
+
+priv fn gm_bytes_to_str(b: std.bytes.Bytes) -> str {
+    b.clone().into_str_lossy()
+}
+
+priv fn gm_slice(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() {
+        return ""
+    }
+    let clamped_end = if end > s.len() { s.len() } else { end }
+    let out = std.bytes.Bytes.with_capacity(clamped_end - start)
+    for i in start..clamped_end {
+        out.push_byte(s.byte(i))
+    }
+    gm_bytes_to_str(out)
+}
+
+priv fn gm_concat(a: str, b: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    out.push_str(a)
+    out.push_str(b)
+    gm_bytes_to_str(out)
+}
+
+priv fn gm_concat3(a: str, b: str, c: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len() + c.len())
+    out.push_str(a)
+    out.push_str(b)
+    out.push_str(c)
+    gm_bytes_to_str(out)
+}
+
+priv fn gm_push_i64(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(GM_MINUS)
+        let mag = (0i64 - v).to_u64()
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn gm_push_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+pub fn normalize_repo_path(raw: str) -> str {
+    let tmp = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let c = raw.byte(i)
+        if c == GM_BSLASH {
+            tmp.push_byte(GM_SLASH)
+        } else {
+            tmp.push_byte(c)
+        }
+    }
+    let s = gm_bytes_to_str(tmp)
+    let start = 0u64
+    while start + 1u64 < s.len() && s.byte(start) == GM_DOT && s.byte(start + 1u64) == GM_SLASH {
+        start += 2u64
+    }
+    while start < s.len() && s.byte(start) == GM_SLASH {
+        start += 1u64
+    }
+    let end = s.len()
+    while end > start && s.byte(end - 1u64) == GM_SLASH {
+        end -= 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let prev_slash = false
+    for i in start..end {
+        let c = s.byte(i)
+        if c == GM_SLASH {
+            if !prev_slash {
+                out.push_byte(GM_SLASH)
+                prev_slash = true
+            }
+        } else {
+            out.push_byte(c)
+            prev_slash = false
+        }
+    }
+    gm_bytes_to_str(out)
+}
+
+// ===========================================================================
+// 256-Bit Character Class Bitmap & Linear NFA IR
+// ===========================================================================
+
+@derive(Copy, Eq)
+pub struct CharBitmap {
+    pub b0: u64,
+    pub b1: u64,
+    pub b2: u64,
+    pub b3: u64,
+}
+
+pub fn CharBitmap.empty() -> CharBitmap {
+    CharBitmap { b0: 0u64, b1: 0u64, b2: 0u64, b3: 0u64 }
+}
+
+pub fn CharBitmap.set(bm: CharBitmap, byte_val: u8) -> CharBitmap {
+    let idx = byte_val.to_u64()
+    let mask = 1u64 << (idx & 63u64)
+    if idx < 64u64 {
+        CharBitmap { b0: bm.b0 | mask, b1: bm.b1, b2: bm.b2, b3: bm.b3 }
+    } else if idx < 128u64 {
+        CharBitmap { b0: bm.b0, b1: bm.b1 | mask, b2: bm.b2, b3: bm.b3 }
+    } else if idx < 192u64 {
+        CharBitmap { b0: bm.b0, b1: bm.b1, b2: bm.b2 | mask, b3: bm.b3 }
+    } else {
+        CharBitmap { b0: bm.b0, b1: bm.b1, b2: bm.b2, b3: bm.b3 | mask }
+    }
+}
+
+pub fn CharBitmap.clear(bm: CharBitmap, byte_val: u8) -> CharBitmap {
+    let idx = byte_val.to_u64()
+    let mask = (1u64 << (idx & 63u64)) ^ 0xffffffffffffffffu64
+    if idx < 64u64 {
+        CharBitmap { b0: bm.b0 & mask, b1: bm.b1, b2: bm.b2, b3: bm.b3 }
+    } else if idx < 128u64 {
+        CharBitmap { b0: bm.b0, b1: bm.b1 & mask, b2: bm.b2, b3: bm.b3 }
+    } else if idx < 192u64 {
+        CharBitmap { b0: bm.b0, b1: bm.b1, b2: bm.b2 & mask, b3: bm.b3 }
+    } else {
+        CharBitmap { b0: bm.b0, b1: bm.b1, b2: bm.b2, b3: bm.b3 & mask }
+    }
+}
+
+pub fn CharBitmap.invert_non_slash(bm: CharBitmap) -> CharBitmap {
+    let inv = CharBitmap {
+        b0: bm.b0 ^ 0xffffffffffffffffu64,
+        b1: bm.b1 ^ 0xffffffffffffffffu64,
+        b2: bm.b2 ^ 0xffffffffffffffffu64,
+        b3: bm.b3 ^ 0xffffffffffffffffu64,
+    }
+    CharBitmap.clear(inv, GM_SLASH)
+}
+
+pub fn CharBitmap.contains(bm: CharBitmap, byte_val: u8) -> bool {
+    let idx = byte_val.to_u64()
+    let bit = idx & 63u64
+    let word = if idx < 64u64 {
+        bm.b0
+    } else if idx < 128u64 {
+        bm.b1
+    } else if idx < 192u64 {
+        bm.b2
+    } else {
+        bm.b3
+    }
+    ((word >> bit) & 1u64) == 1u64
+}
+
+@derive(Copy, Eq)
+pub enum NfaOp {
+    Literal(u8),
+    AnyNonSlash,
+    CharClass(CharBitmap),
+    Star,
+    GlobStarAny,
+    DirOptJump,
+    DirLoop,
+}
+
+pub struct CompiledAlt {
+    pub raw: str,
+    pub ops: Vec<NfaOp>,
+}
+
+pub fn CompiledAlt.clone_alt(alt: CompiledAlt) -> CompiledAlt {
+    let copied: Vec<NfaOp> = []
+    for i in 0u64..alt.ops.len() {
+        copied.push(alt.ops[i])
+    }
+    CompiledAlt { raw: alt.raw.clone(), ops: copied }
+}
+
+pub struct GlobPattern {
+    pub source: str,
+    pub alternatives: Vec<CompiledAlt>,
+}
+
+pub fn GlobPattern.clone_pat(pat: GlobPattern) -> GlobPattern {
+    let copied: Vec<CompiledAlt> = []
+    for i in 0u64..pat.alternatives.len() {
+        copied.push(CompiledAlt.clone_alt(pat.alternatives[i]))
+    }
+    GlobPattern { source: pat.source.clone(), alternatives: copied }
+}
+
+pub fn GlobPattern.expansion_count(pat: GlobPattern) -> u64 {
+    pat.alternatives.len()
+}
+
+// ===========================================================================
+// Bounded Brace Expander (Iterative Stack, No Exponential Blowup)
+// ===========================================================================
+
+priv struct BraceSplit {
+    pub found: bool,
+    pub open_idx: u64,
+    pub close_idx: u64,
+    pub has_comma: bool,
+    pub options: Vec<str>,
+}
+
+priv fn gm_find_first_brace(s: str) -> Result<BraceSplit, GlobError> {
+    let n = s.len()
+    let i = 0u64
+    let in_class = false
+    while i < n {
+        let c = s.byte(i)
+        if c == GM_BSLASH {
+            if i + 1u64 >= n {
+                return .Err(.TrailingEscape)
+            }
+            i += 2u64
+            continue
+        }
+        if in_class {
+            if c == GM_RBRACK {
+                in_class = false
+            }
+            i += 1u64
+            continue
+        }
+        if c == GM_LBRACK {
+            in_class = true
+            i += 1u64
+            if i < n && (s.byte(i) == GM_BANG || s.byte(i) == GM_CARET) {
+                i += 1u64
+            }
+            if i < n && s.byte(i) == GM_RBRACK {
+                i += 1u64
+            }
+            continue
+        }
+        if c == GM_LBRACE {
+            let open_idx = i
+            let depth = 1u64
+            let j = i + 1u64
+            let seg_start = j
+            let options: Vec<str> = []
+            let has_comma = false
+            let inner_class = false
+            while j < n && depth > 0u64 {
+                let cj = s.byte(j)
+                if cj == GM_BSLASH {
+                    if j + 1u64 >= n {
+                        return .Err(.TrailingEscape)
+                    }
+                    j += 2u64
+                    continue
+                }
+                if inner_class {
+                    if cj == GM_RBRACK {
+                        inner_class = false
+                    }
+                    j += 1u64
+                    continue
+                }
+                if cj == GM_LBRACK {
+                    inner_class = true
+                    j += 1u64
+                    if j < n && (s.byte(j) == GM_BANG || s.byte(j) == GM_CARET) {
+                        j += 1u64
+                    }
+                    if j < n && s.byte(j) == GM_RBRACK {
+                        j += 1u64
+                    }
+                    continue
+                }
+                if cj == GM_LBRACE {
+                    depth += 1u64
+                    if depth > MAX_BRACE_DEPTH {
+                        return .Err(.BraceExpansionLimit)
+                    }
+                    j += 1u64
+                    continue
+                }
+                if cj == GM_RBRACE {
+                    depth -= 1u64
+                    if depth == 0u64 {
+                        options.push(gm_slice(s, seg_start, j))
+                        return .Ok(BraceSplit {
+                            found: true,
+                            open_idx,
+                            close_idx: j,
+                            has_comma,
+                            options,
+                        })
+                    }
+                    j += 1u64
+                    continue
+                }
+                if cj == GM_COMMA && depth == 1u64 {
+                    has_comma = true
+                    options.push(gm_slice(s, seg_start, j))
+                    seg_start = j + 1u64
+                }
+                j += 1u64
+            }
+            return .Err(.UnclosedBrace)
+        }
+        i += 1u64
+    }
+    .Ok(BraceSplit {
+        found: false,
+        open_idx: 0u64,
+        close_idx: 0u64,
+        has_comma: false,
+        options: [],
+    })
+}
+
+priv fn gm_expand_braces(pattern: str) -> Result<Vec<str>, GlobError> {
+    let queue: Vec<str> = [pattern.clone()]
+    let finished: Vec<str> = []
+    let steps = 0u64
+    let max_steps = MAX_BRACE_EXPANSIONS * 8u64
+
+    while queue.len() > 0u64 {
+        steps += 1u64
+        if steps > max_steps {
+            return .Err(.BraceExpansionLimit)
+        }
+        let next_queue: Vec<str> = []
+        for qi in 0u64..queue.len() {
+            let cur = queue[qi]
+            let split = gm_find_first_brace(cur)?
+            if !split.found {
+                if finished.len() >= MAX_BRACE_EXPANSIONS {
+                    return .Err(.BraceExpansionLimit)
+                }
+                finished.push(cur.clone())
+            } else {
+                let prefix = gm_slice(cur, 0u64, split.open_idx)
+                let suffix = gm_slice(cur, split.close_idx + 1u64, cur.len())
+                if !split.has_comma {
+                    // Single-item `{x}` without comma: escape braces literally so it is not re-scanned
+                    let inner = gm_slice(cur, split.open_idx + 1u64, split.close_idx)
+                    let lit = gm_concat3(gm_concat(prefix, "\\{"), inner, gm_concat("\\}", suffix))
+                    if finished.len() + next_queue.len() + 1u64 > MAX_BRACE_EXPANSIONS {
+                        return .Err(.BraceExpansionLimit)
+                    }
+                    next_queue.push(lit)
+                } else {
+                    if finished.len() + next_queue.len() + split.options.len() > MAX_BRACE_EXPANSIONS {
+                        return .Err(.BraceExpansionLimit)
+                    }
+                    for oi in 0u64..split.options.len() {
+                        let expanded = gm_concat3(prefix, split.options[oi], suffix)
+                        if expanded.len() > MAX_PATTERN_LEN {
+                            return .Err(.PatternTooLong)
+                        }
+                        next_queue.push(expanded)
+                    }
+                }
+            }
+        }
+        queue = next_queue
+    }
+    .Ok(finished)
+}
+
+// ===========================================================================
+// Single-Alternative Glob Compiler -> Linear NFA Ops
+// ===========================================================================
+
+@derive(Copy, Eq)
+priv struct ClassParseResult {
+    pub bitmap: CharBitmap,
+    pub next_idx: u64,
+}
+
+priv fn gm_parse_char_class(pat: str, start_bracket: u64) -> Result<ClassParseResult, GlobError> {
+    let n = pat.len()
+    let i = start_bracket + 1u64
+    if i >= n {
+        return .Err(.UnclosedClass)
+    }
+    let negated = false
+    if pat.byte(i) == GM_BANG || pat.byte(i) == GM_CARET {
+        negated = true
+        i += 1u64
+    }
+    if i >= n {
+        return .Err(.UnclosedClass)
+    }
+
+    let bm = CharBitmap.empty()
+    let first = true
+    while i < n {
+        let c = pat.byte(i)
+        if c == GM_RBRACK && !first {
+            let final_bm = if negated {
+                CharBitmap.invert_non_slash(bm)
+            } else {
+                CharBitmap.clear(bm, GM_SLASH)
+            }
+            return .Ok(ClassParseResult { bitmap: final_bm, next_idx: i + 1u64 })
+        }
+        first = false
+        let lo = c
+        if c == GM_BSLASH {
+            if i + 1u64 >= n {
+                return .Err(.TrailingEscape)
+            }
+            lo = pat.byte(i + 1u64)
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+
+        // Check for range `lo-hi` when `-` is not followed immediately by `]`
+        if i + 1u64 < n && pat.byte(i) == GM_MINUS && pat.byte(i + 1u64) != GM_RBRACK {
+            i += 1u64
+            let hi = pat.byte(i)
+            if hi == GM_BSLASH {
+                if i + 1u64 >= n {
+                    return .Err(.TrailingEscape)
+                }
+                hi = pat.byte(i + 1u64)
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            if lo > hi {
+                return .Err(.InvalidCharRange)
+            }
+            let cur = lo.to_u64()
+            let lim = hi.to_u64()
+            while cur <= lim {
+                bm = CharBitmap.set(bm, cur.to_u8())
+                cur += 1u64
+            }
+        } else {
+            bm = CharBitmap.set(bm, lo)
+        }
+    }
+    .Err(.UnclosedClass)
+}
+
+priv fn gm_push_star_coalesced(mut ops: Vec<NfaOp>) {
+    if ops.len() > 0u64 {
+        let prev = ops[ops.len() - 1u64]
+        if prev is .Star {
+            return
+        }
+    }
+    ops.push(.Star)
+}
+
+priv fn gm_compile_single(pat: str, prepend_any_dir: bool) -> Result<CompiledAlt, GlobError> {
+    let n = pat.len()
+    let ops: Vec<NfaOp> = []
+    if prepend_any_dir {
+        ops.push(.DirOptJump)
+        ops.push(.DirLoop)
+    }
+
+    let i = 0u64
+    while i < n {
+        let c = pat.byte(i)
+        if c == GM_BSLASH {
+            if i + 1u64 >= n {
+                return .Err(.TrailingEscape)
+            }
+            ops.push(.Literal(pat.byte(i + 1u64)))
+            i += 2u64
+        } else if c == GM_STAR {
+            let prev_is_boundary = (i == 0u64) || (pat.byte(i - 1u64) == GM_SLASH)
+            let end_stars = i
+            while end_stars < n && pat.byte(end_stars) == GM_STAR {
+                end_stars += 1u64
+            }
+            let star_count = end_stars - i
+            let next_is_end = end_stars == n
+            let next_is_slash = (!next_is_end) && (pat.byte(end_stars) == GM_SLASH)
+            if star_count == 2u64 && prev_is_boundary && (next_is_end || next_is_slash) {
+                if next_is_slash {
+                    ops.push(.DirOptJump)
+                    ops.push(.DirLoop)
+                    i = end_stars + 1u64
+                } else {
+                    ops.push(.GlobStarAny)
+                    i = end_stars
+                }
+            } else {
+                gm_push_star_coalesced(mut ops)
+                i = end_stars
+            }
+        } else if c == GM_QUEST {
+            ops.push(.AnyNonSlash)
+            i += 1u64
+        } else if c == GM_LBRACK {
+            let parsed = gm_parse_char_class(pat, i)?
+            ops.push(.CharClass(parsed.bitmap))
+            i = parsed.next_idx
+        } else {
+            ops.push(.Literal(c))
+            i += 1u64
+        }
+    }
+    .Ok(CompiledAlt { raw: pat.clone(), ops })
+}
+
+pub fn compile_glob(pattern: str) -> Result<GlobPattern, GlobError> {
+    if pattern.is_empty() {
+        return .Err(.EmptyPattern)
+    }
+    if pattern.len() > MAX_PATTERN_LEN {
+        return .Err(.PatternTooLong)
+    }
+    let expanded = gm_expand_braces(pattern)?
+    let alts: Vec<CompiledAlt> = []
+    for i in 0u64..expanded.len() {
+        let compiled = gm_compile_single(expanded[i], false)?
+        alts.push(compiled)
+    }
+    .Ok(GlobPattern { source: pattern.clone(), alternatives: alts })
+}
+
+priv fn gm_compile_glob_with_dir_prefix(pattern: str, prepend_any_dir: bool) -> Result<GlobPattern, GlobError> {
+    if pattern.is_empty() {
+        return .Err(.EmptyPattern)
+    }
+    if pattern.len() > MAX_PATTERN_LEN {
+        return .Err(.PatternTooLong)
+    }
+    let expanded = gm_expand_braces(pattern)?
+    let alts: Vec<CompiledAlt> = []
+    for i in 0u64..expanded.len() {
+        let compiled = gm_compile_single(expanded[i], prepend_any_dir)?
+        alts.push(compiled)
+    }
+    .Ok(GlobPattern { source: pattern.clone(), alternatives: alts })
+}
+
+// ===========================================================================
+// Strictly Linear-Time Iterative NFA/DP Matcher (Zero Backtracking)
+// ===========================================================================
+
+priv fn gm_eps_close(ops: [NfaOp], mut states: Vec<bool>) {
+    let n = ops.len()
+    // Every epsilon transition moves strictly forward (s -> s+1 or s -> s+2),
+    // so a single forward scan computes the exact closure in O(N).
+    for s in 0u64..n {
+        if states[s] {
+            match ops[s] {
+                .Star => { states[s + 1u64] = true },
+                .GlobStarAny => { states[s + 1u64] = true },
+                .DirOptJump => {
+                    states[s + 1u64] = true
+                    states[s + 2u64] = true
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+priv fn gm_nfa_matches(ops: [NfaOp], text: str) -> bool {
+    let n = ops.len()
+    let state_len = n + 1u64
+    let cur: Vec<bool> = []
+    let next: Vec<bool> = []
+    for _ in 0u64..state_len {
+        cur.push(false)
+        next.push(false)
+    }
+    cur[0u64] = true
+    gm_eps_close(ops, mut cur)
+
+    for ti in 0u64..text.len() {
+        let c = text.byte(ti)
+        for k in 0u64..state_len {
+            next[k] = false
+        }
+        let any_active = false
+        for s in 0u64..n {
+            if cur[s] {
+                match ops[s] {
+                    .Literal(b) => {
+                        if c == b {
+                            next[s + 1u64] = true
+                            any_active = true
+                        }
+                    },
+                    .AnyNonSlash => {
+                        if c != GM_SLASH {
+                            next[s + 1u64] = true
+                            any_active = true
+                        }
+                    },
+                    .CharClass(bm) => {
+                        if c != GM_SLASH && CharBitmap.contains(bm, c) {
+                            next[s + 1u64] = true
+                            any_active = true
+                        }
+                    },
+                    .Star => {
+                        if c != GM_SLASH {
+                            next[s] = true
+                            any_active = true
+                        }
+                    },
+                    .GlobStarAny => {
+                        next[s] = true
+                        any_active = true
+                    },
+                    .DirOptJump => {},
+                    .DirLoop => {
+                        next[s] = true
+                        if c == GM_SLASH {
+                            next[s + 1u64] = true
+                        }
+                        any_active = true
+                    },
+                }
+            }
+        }
+        if !any_active {
+            return false
+        }
+        gm_eps_close(ops, mut next)
+        for k in 0u64..state_len {
+            cur[k] = next[k]
+        }
+    }
+    cur[n]
+}
+
+pub fn glob_matches(pattern: GlobPattern, text: str) -> bool {
+    for i in 0u64..pattern.alternatives.len() {
+        if gm_nfa_matches(pattern.alternatives[i].ops, text) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn glob_match_str(pattern: str, text: str) -> Result<bool, GlobError> {
+    let compiled = compile_glob(pattern)?
+    .Ok(glob_matches(compiled, text))
+}
+
+// ===========================================================================
+// .gitignore Rule Engine (Faithful gitignore(5) Semantics)
+// ===========================================================================
+
+pub struct GitIgnoreRule {
+    pub line_number: i64,
+    pub raw_pattern: str,
+    pub negated: bool,
+    pub dir_only: bool,
+    pub anchored: bool,
+    pub glob: GlobPattern,
+}
+
+pub struct GitIgnoreSet {
+    pub rules: Vec<GitIgnoreRule>,
+}
+
+pub fn GitIgnoreSet.empty() -> GitIgnoreSet {
+    GitIgnoreSet { rules: [] }
+}
+
+pub fn GitIgnoreSet.rule_count(set: GitIgnoreSet) -> u64 {
+    set.rules.len()
+}
+
+pub struct IgnoreDecision {
+    pub ignored: bool,
+    pub matched_rule_line: i64,
+    pub matched_pattern: str,
+}
+
+priv fn gm_trim_gitignore_trailing_spaces(line: str) -> str {
+    let end = line.len()
+    while end > 0u64 && line.byte(end - 1u64) == GM_SPACE {
+        // Count preceding backslashes to distinguish escaped `\ ` from unescaped space
+        let bs = 0u64
+        let idx = end - 1u64
+        while idx > 0u64 && line.byte(idx - 1u64) == GM_BSLASH {
+            bs += 1u64
+            idx -= 1u64
+        }
+        if (bs & 1u64) == 1u64 {
+            break
+        }
+        end -= 1u64
+    }
+    gm_slice(line, 0u64, end)
+}
+
+priv fn gm_is_blank_spaces_only(s: str) -> bool {
+    if s.is_empty() {
+        return true
+    }
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c != GM_SPACE && c != GM_TAB {
+            return false
+        }
+    }
+    true
+}
+
+priv fn gm_contains_unescaped_slash(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == GM_BSLASH {
+            i += 2u64
+            continue
+        }
+        if c == GM_SLASH {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn gm_ends_with_unescaped_slash(s: str) -> bool {
+    if s.is_empty() || s.byte(s.len() - 1u64) != GM_SLASH {
+        return false
+    }
+    let bs = 0u64
+    let idx = s.len() - 1u64
+    while idx > 0u64 && s.byte(idx - 1u64) == GM_BSLASH {
+        bs += 1u64
+        idx -= 1u64
+    }
+    (bs & 1u64) == 0u64
+}
+
+pub fn parse_gitignore(content: str) -> Result<GitIgnoreSet, GlobError> {
+    let rules: Vec<GitIgnoreRule> = []
+    let n = content.len()
+    let line_start = 0u64
+    let line_no = 1i64
+
+    while line_start <= n {
+        let line_end = line_start
+        while line_end < n && content.byte(line_end) != GM_LF {
+            line_end += 1u64
+        }
+        let clean_end = if line_end > line_start && content.byte(line_end - 1u64) == GM_CR {
+            line_end - 1u64
+        } else {
+            line_end
+        }
+        let raw_line = gm_slice(content, line_start, clean_end)
+        let trimmed = gm_trim_gitignore_trailing_spaces(raw_line)
+
+        if !gm_is_blank_spaces_only(trimmed) && trimmed.byte(0u64) != GM_HASH {
+            let work = trimmed.clone()
+            let negated = false
+            if work.byte(0u64) == GM_BANG {
+                negated = true
+                work = gm_slice(work, 1u64, work.len())
+            }
+            if !work.is_empty() {
+                let dir_only = gm_ends_with_unescaped_slash(work)
+                if dir_only {
+                    work = gm_slice(work, 0u64, work.len() - 1u64)
+                }
+                if !work.is_empty() {
+                    let anchored = gm_contains_unescaped_slash(work)
+                    if work.byte(0u64) == GM_SLASH {
+                        work = gm_slice(work, 1u64, work.len())
+                    }
+                    if !work.is_empty() {
+                        let compiled = gm_compile_glob_with_dir_prefix(work, !anchored)?
+                        rules.push(GitIgnoreRule {
+                            line_number: line_no,
+                            raw_pattern: trimmed.clone(),
+                            negated,
+                            dir_only,
+                            anchored,
+                            glob: compiled,
+                        })
+                    }
+                }
+            }
+        }
+
+        if line_end >= n {
+            break
+        }
+        line_start = line_end + 1u64
+        line_no += 1i64
+    }
+
+    .Ok(GitIgnoreSet { rules })
+}
+
+priv fn gm_eval_single_path(set: GitIgnoreSet, norm_path: str, is_dir: bool) -> IgnoreDecision {
+    let decision = IgnoreDecision {
+        ignored: false,
+        matched_rule_line: NO_MATCH_LINE,
+        matched_pattern: "",
+    }
+    for i in 0u64..set.rules.len() {
+        let rule = set.rules[i]
+        if rule.dir_only && !is_dir {
+            continue
+        }
+        if glob_matches(rule.glob, norm_path) {
+            decision = IgnoreDecision {
+                ignored: !rule.negated,
+                matched_rule_line: rule.line_number,
+                matched_pattern: rule.raw_pattern.clone(),
+            }
+        }
+    }
+    decision
+}
+
+pub fn eval_ignore(set: GitIgnoreSet, path: str, is_dir: bool) -> IgnoreDecision {
+    let raw_ends_slash = path.len() > 0u64 && (path.byte(path.len() - 1u64) == GM_SLASH || path.byte(path.len() - 1u64) == GM_BSLASH)
+    let effective_is_dir = is_dir || raw_ends_slash
+    let norm = normalize_repo_path(path)
+    if norm.is_empty() {
+        return IgnoreDecision {
+            ignored: false,
+            matched_rule_line: NO_MATCH_LINE,
+            matched_pattern: "",
+        }
+    }
+
+    // Per gitignore(5): if any strict parent directory is ignored, descendants cannot be re-included.
+    for i in 0u64..norm.len() {
+        if norm.byte(i) == GM_SLASH {
+            let parent = gm_slice(norm, 0u64, i)
+            let parent_dec = gm_eval_single_path(set, parent, true)
+            if parent_dec.ignored {
+                return parent_dec
+            }
+        }
+    }
+
+    gm_eval_single_path(set, norm, effective_is_dir)
+}
+
+// ===========================================================================
+// Static Glob Subsumption Engine (Sound Shadow Detector)
+// ===========================================================================
+
+priv fn gm_alt_extract_literal(ops: [NfaOp]) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(ops.len())
+    for i in 0u64..ops.len() {
+        match ops[i] {
+            .Literal(b) => { out.push_byte(b) },
+            _ => { return .None },
+        }
+    }
+    .Some(gm_bytes_to_str(out))
+}
+
+priv fn gm_alt_starts_with_literals(ops: [NfaOp], prefix: [NfaOp], prefix_len: u64) -> bool {
+    if ops.len() < prefix_len {
+        return false
+    }
+    for i in 0u64..prefix_len {
+        match ops[i] {
+            .Literal(b1) => {
+                match prefix[i] {
+                    .Literal(b2) => {
+                        if b1 != b2 {
+                            return false
+                        }
+                    },
+                    _ => { return false },
+                }
+            },
+            _ => { return false },
+        }
+    }
+    true
+}
+
+priv fn gm_alt_has_no_slash_after(ops: [NfaOp], start: u64) -> bool {
+    for i in start..ops.len() {
+        match ops[i] {
+            .Literal(b) => {
+                if b == GM_SLASH {
+                    return false
+                }
+            },
+            .GlobStarAny => { return false },
+            .DirOptJump => { return false },
+            .DirLoop => { return false },
+            _ => {},
+        }
+    }
+    true
+}
+
+priv fn gm_alt_all_literals_in(ops: [NfaOp], start: u64, end: u64) -> bool {
+    for i in start..end {
+        match ops[i] {
+            .Literal(_) => {},
+            _ => { return false },
+        }
+    }
+    true
+}
+
+priv fn gm_alt_ends_with_literals(ops: [NfaOp], suffix_ops: [NfaOp], suf_start: u64) -> bool {
+    let suf_len = suffix_ops.len() - suf_start
+    if ops.len() < suf_len {
+        return false
+    }
+    let off = ops.len() - suf_len
+    for i in 0u64..suf_len {
+        match ops[off + i] {
+            .Literal(b1) => {
+                match suffix_ops[suf_start + i] {
+                    .Literal(b2) => {
+                        if b1 != b2 {
+                            return false
+                        }
+                    },
+                    _ => { return false },
+                }
+            },
+            _ => { return false },
+        }
+    }
+    true
+}
+
+priv fn gm_alt_subsumes(a: CompiledAlt, b: CompiledAlt) -> bool {
+    if a.raw == b.raw {
+        return true
+    }
+    let an = a.ops.len()
+    // 1. Universal `**` matches everything
+    if an == 1u64 && (a.ops[0u64] is .GlobStarAny) {
+        return true
+    }
+    // 2. If `b` is a pure literal path, check direct NFA match against `a`
+    match gm_alt_extract_literal(b.ops) {
+        .Some(lit) => {
+            if gm_nfa_matches(a.ops, lit) {
+                return true
+            }
+        },
+        .None => {},
+    }
+    // 3. `a` is `<literal_prefix>/**` (all ops before last are Literal ending with `/`)
+    if an >= 2u64 && (a.ops[an - 1u64] is .GlobStarAny) {
+        let last_lit_slash = match a.ops[an - 2u64] {
+            .Literal(ch) => ch == GM_SLASH,
+            _ => false,
+        }
+        if last_lit_slash && gm_alt_all_literals_in(a.ops, 0u64, an - 1u64) {
+            if gm_alt_starts_with_literals(b.ops, a.ops, an - 1u64) {
+                return true
+            }
+        }
+    }
+    // 4. `a` is `<literal_prefix>/*` and `b` is `<literal_prefix>/<single-segment>`
+    if an >= 2u64 && (a.ops[an - 1u64] is .Star) {
+        let last_lit_slash = match a.ops[an - 2u64] {
+            .Literal(ch) => ch == GM_SLASH,
+            _ => false,
+        }
+        if last_lit_slash && gm_alt_all_literals_in(a.ops, 0u64, an - 1u64) {
+            if gm_alt_starts_with_literals(b.ops, a.ops, an - 1u64) && gm_alt_has_no_slash_after(b.ops, an - 1u64) {
+                return true
+            }
+        }
+    }
+    // 5. `a` is `*` (single segment wildcard) and `b` has no `/` or `**`
+    if an == 1u64 && (a.ops[0u64] is .Star) {
+        if gm_alt_has_no_slash_after(b.ops, 0u64) {
+            return true
+        }
+    }
+    // 6. `a` is `**/*<lit_suffix>` (no `/` in `<lit_suffix>`) and `b` ends with `<lit_suffix>`
+    if an >= 3u64 && (a.ops[0u64] is .DirOptJump) && (a.ops[1u64] is .DirLoop) && (a.ops[2u64] is .Star) {
+        if gm_alt_all_literals_in(a.ops, 3u64, an) && gm_alt_has_no_slash_after(a.ops, 3u64) {
+            if gm_alt_ends_with_literals(b.ops, a.ops, 3u64) {
+                return true
+            }
+        }
+    }
+    // 7. `a` is `**/<lit_name>` (exact basename anywhere) and `b` ends with `/<lit_name>`
+    if an >= 3u64 && (a.ops[0u64] is .DirOptJump) && (a.ops[1u64] is .DirLoop) {
+        if gm_alt_all_literals_in(a.ops, 2u64, an) && gm_alt_has_no_slash_after(a.ops, 2u64) {
+            let name_len = an - 2u64
+            if b.ops.len() > name_len && gm_alt_ends_with_literals(b.ops, a.ops, 2u64) {
+                let prev_is_slash = match b.ops[b.ops.len() - name_len - 1u64] {
+                    .Literal(ch) => ch == GM_SLASH,
+                    _ => false,
+                }
+                if prev_is_slash {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn glob_subsumes(earlier: GlobPattern, later: GlobPattern) -> bool {
+    if later.alternatives.len() == 0u64 {
+        return false
+    }
+    for bi in 0u64..later.alternatives.len() {
+        let covered = for ai in 0u64..earlier.alternatives.len() {
+            if gm_alt_subsumes(earlier.alternatives[ai], later.alternatives[bi]) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !covered {
+            return false
+        }
+    }
+    true
+}
+
+// ===========================================================================
+// Path-Route Manifest & Rule-Shadow Auditor
+// ===========================================================================
+
+pub struct RouteRule {
+    pub index: u64,
+    pub pattern: str,
+    pub compiled: GlobPattern,
+    pub owner_lane: str,
+    pub policy: RoutePolicy,
+    pub note: str,
+}
+
+pub struct RouteTable {
+    pub name: str,
+    pub rules: Vec<RouteRule>,
+}
+
+pub fn RouteTable.new(name: str) -> RouteTable {
+    RouteTable { name: name.clone(), rules: [] }
+}
+
+pub fn RouteTable.add_with_note(
+    mut table: RouteTable,
+    pattern: str,
+    owner_lane: str,
+    policy: RoutePolicy,
+    note: str,
+) -> Result<u64, GlobError> {
+    let norm_pat = normalize_repo_path(pattern)
+    let compiled = compile_glob(norm_pat)?
+    let idx = table.rules.len()
+    table.rules.push(RouteRule {
+        index: idx,
+        pattern: norm_pat,
+        compiled,
+        owner_lane: owner_lane.clone(),
+        policy,
+        note: note.clone(),
+    })
+    .Ok(idx)
+}
+
+pub fn RouteTable.add(
+    mut table: RouteTable,
+    pattern: str,
+    owner_lane: str,
+    policy: RoutePolicy,
+) -> Result<u64, GlobError> {
+    RouteTable.add_with_note(mut table, pattern, owner_lane, policy, "")
+}
+
+pub struct RouteMatch {
+    pub rule_index: u64,
+    pub pattern: str,
+    pub owner_lane: str,
+    pub policy: RoutePolicy,
+}
+
+pub fn RouteTable.match_path(table: RouteTable, path: str) -> Option<RouteMatch> {
+    let norm = normalize_repo_path(path)
+    for i in 0u64..table.rules.len() {
+        let r = table.rules[i]
+        if glob_matches(r.compiled, norm) {
+            return .Some(RouteMatch {
+                rule_index: r.index,
+                pattern: r.pattern.clone(),
+                owner_lane: r.owner_lane.clone(),
+                policy: r.policy,
+            })
+        }
+    }
+    .None
+}
+
+pub struct PathRouteDecision {
+    pub path: str,
+    pub routed: bool,
+    pub rule_index: i64,
+    pub pattern: str,
+    pub owner_lane: str,
+    pub policy: RoutePolicy,
+    pub matching_rules: Vec<u64>,
+}
+
+pub struct ShadowedRuleFinding {
+    pub rule_index: u64,
+    pub pattern: str,
+    pub owner_lane: str,
+    pub policy: RoutePolicy,
+    pub shadowed_by_rule: u64,
+    pub shadowed_by_pattern: str,
+    pub shadowed_by_lane: str,
+    pub kind: ShadowKind,
+    pub eclipsed_paths: u64,
+}
+
+pub struct DeadRuleFinding {
+    pub rule_index: u64,
+    pub pattern: str,
+    pub owner_lane: str,
+    pub policy: RoutePolicy,
+}
+
+pub struct RuleAuditRow {
+    pub rule_index: u64,
+    pub pattern: str,
+    pub owner_lane: str,
+    pub policy: RoutePolicy,
+    pub win_count: u64,
+    pub raw_match_count: u64,
+    pub health: RuleHealth,
+    pub shadowed_by_rule: i64,
+}
+
+pub struct LaneCoverage {
+    pub owner_lane: str,
+    pub rule_count: u64,
+    pub active_rule_count: u64,
+    pub matched_paths: u64,
+    pub coverage_pct_x10: u64,
+    pub coverage_pct: u64,
+    pub allow_paths: u64,
+    pub deny_paths: u64,
+    pub handsoff_paths: u64,
+    pub gate_paths: u64,
+}
+
+pub struct RouteAudit {
+    pub table_name: str,
+    pub total_paths: u64,
+    pub routed_paths: u64,
+    pub routed_pct_x10: u64,
+    pub rule_count: u64,
+    pub verdict_clean: bool,
+    pub verdict_label: str,
+    pub decisions: Vec<PathRouteDecision>,
+    pub unrouted_paths: Vec<str>,
+    pub rule_rows: Vec<RuleAuditRow>,
+    pub shadowed_rules: Vec<ShadowedRuleFinding>,
+    pub dead_rules: Vec<DeadRuleFinding>,
+    pub lane_coverage: Vec<LaneCoverage>,
+}
+
+priv fn gm_pct_x10(num: u64, den: u64) -> u64 {
+    if den == 0u64 {
+        return 0u64
+    }
+    (num * 1000u64 + (den / 2u64)) / den
+}
+
+priv fn gm_pct_round(num: u64, den: u64) -> u64 {
+    if den == 0u64 {
+        return 0u64
+    }
+    (num * 100u64 + (den / 2u64)) / den
+}
+
+pub fn audit_routes(table: RouteTable, paths: [str]) -> RouteAudit {
+    let rc = table.rules.len()
+    let win_counts: Vec<u64> = []
+    let raw_counts: Vec<u64> = []
+    let first_eclipser: Vec<i64> = []
+    for _ in 0u64..rc {
+        win_counts.push(0u64)
+        raw_counts.push(0u64)
+        first_eclipser.push(NO_MATCH_RULE)
+    }
+
+    let decisions: Vec<PathRouteDecision> = []
+    let unrouted_paths: Vec<str> = []
+    let routed_count = 0u64
+
+    for pi in 0u64..paths.len() {
+        let norm = normalize_repo_path(paths[pi])
+        let matched_ids: Vec<u64> = []
+        let winner = NO_MATCH_RULE
+        for ri in 0u64..rc {
+            if glob_matches(table.rules[ri].compiled, norm) {
+                matched_ids.push(ri)
+                raw_counts[ri] += 1u64
+                if winner == NO_MATCH_RULE {
+                    winner = ri.to_i64()
+                    win_counts[ri] += 1u64
+                } else if first_eclipser[ri] == NO_MATCH_RULE {
+                    first_eclipser[ri] = winner
+                }
+            }
+        }
+        if winner == NO_MATCH_RULE {
+            unrouted_paths.push(norm.clone())
+            decisions.push(PathRouteDecision {
+                path: norm,
+                routed: false,
+                rule_index: NO_MATCH_RULE,
+                pattern: "",
+                owner_lane: "",
+                policy: .Deny,
+                matching_rules: matched_ids,
+            })
+        } else {
+            routed_count += 1u64
+            let wi = winner.to_u64()
+            let wr = table.rules[wi]
+            decisions.push(PathRouteDecision {
+                path: norm,
+                routed: true,
+                rule_index: winner,
+                pattern: wr.pattern.clone(),
+                owner_lane: wr.owner_lane.clone(),
+                policy: wr.policy,
+                matching_rules: matched_ids,
+            })
+        }
+    }
+
+    let rule_rows: Vec<RuleAuditRow> = []
+    let shadowed_rules: Vec<ShadowedRuleFinding> = []
+    let dead_rules: Vec<DeadRuleFinding> = []
+
+    for ri in 0u64..rc {
+        let r = table.rules[ri]
+        let static_by = NO_MATCH_RULE
+        for prev in 0u64..ri {
+            if glob_subsumes(table.rules[prev].compiled, r.compiled) {
+                static_by = prev.to_i64()
+                break
+            }
+        }
+        let wins = win_counts[ri]
+        let raws = raw_counts[ri]
+        if static_by != NO_MATCH_RULE {
+            let sbi = static_by.to_u64()
+            let sr = table.rules[sbi]
+            shadowed_rules.push(ShadowedRuleFinding {
+                rule_index: ri,
+                pattern: r.pattern.clone(),
+                owner_lane: r.owner_lane.clone(),
+                policy: r.policy,
+                shadowed_by_rule: sbi,
+                shadowed_by_pattern: sr.pattern.clone(),
+                shadowed_by_lane: sr.owner_lane.clone(),
+                kind: .StaticSubsumed,
+                eclipsed_paths: raws,
+            })
+            rule_rows.push(RuleAuditRow {
+                rule_index: ri,
+                pattern: r.pattern.clone(),
+                owner_lane: r.owner_lane.clone(),
+                policy: r.policy,
+                win_count: wins,
+                raw_match_count: raws,
+                health: .Shadowed,
+                shadowed_by_rule: static_by,
+            })
+        } else if wins == 0u64 && raws > 0u64 {
+            let ebi = if first_eclipser[ri] >= 0i64 { first_eclipser[ri].to_u64() } else { 0u64 }
+            let sr = table.rules[ebi]
+            shadowed_rules.push(ShadowedRuleFinding {
+                rule_index: ri,
+                pattern: r.pattern.clone(),
+                owner_lane: r.owner_lane.clone(),
+                policy: r.policy,
+                shadowed_by_rule: ebi,
+                shadowed_by_pattern: sr.pattern.clone(),
+                shadowed_by_lane: sr.owner_lane.clone(),
+                kind: .CorpusEclipsed,
+                eclipsed_paths: raws,
+            })
+            rule_rows.push(RuleAuditRow {
+                rule_index: ri,
+                pattern: r.pattern.clone(),
+                owner_lane: r.owner_lane.clone(),
+                policy: r.policy,
+                win_count: wins,
+                raw_match_count: raws,
+                health: .Shadowed,
+                shadowed_by_rule: ebi.to_i64(),
+            })
+        } else if raws == 0u64 {
+            dead_rules.push(DeadRuleFinding {
+                rule_index: ri,
+                pattern: r.pattern.clone(),
+                owner_lane: r.owner_lane.clone(),
+                policy: r.policy,
+            })
+            rule_rows.push(RuleAuditRow {
+                rule_index: ri,
+                pattern: r.pattern.clone(),
+                owner_lane: r.owner_lane.clone(),
+                policy: r.policy,
+                win_count: wins,
+                raw_match_count: raws,
+                health: .Dead,
+                shadowed_by_rule: NO_MATCH_RULE,
+            })
+        } else {
+            rule_rows.push(RuleAuditRow {
+                rule_index: ri,
+                pattern: r.pattern.clone(),
+                owner_lane: r.owner_lane.clone(),
+                policy: r.policy,
+                win_count: wins,
+                raw_match_count: raws,
+                health: .Active,
+                shadowed_by_rule: NO_MATCH_RULE,
+            })
+        }
+    }
+
+    // Per-lane aggregation in deterministic first-seen rule order
+    let lane_names: Vec<str> = []
+    for ri in 0u64..rc {
+        let ln = table.rules[ri].owner_lane
+        let seen = for li in 0u64..lane_names.len() {
+            if lane_names[li] == ln {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            lane_names.push(ln.clone())
+        }
+    }
+
+    let total_paths = paths.len()
+    let lane_coverage: Vec<LaneCoverage> = []
+    for li in 0u64..lane_names.len() {
+        let ln = lane_names[li]
+        let l_rules = 0u64
+        let l_active = 0u64
+        let l_paths = 0u64
+        let l_allow = 0u64
+        let l_deny = 0u64
+        let l_handsoff = 0u64
+        let l_gate = 0u64
+
+        for ri in 0u64..rc {
+            let rr = rule_rows[ri]
+            if rr.owner_lane == ln {
+                l_rules += 1u64
+                if rr.health is .Active {
+                    l_active += 1u64
+                }
+                l_paths += rr.win_count
+                match rr.policy {
+                    .Allow => { l_allow += rr.win_count },
+                    .Deny => { l_deny += rr.win_count },
+                    .HandsOff => { l_handsoff += rr.win_count },
+                    .GateRequired => { l_gate += rr.win_count },
+                }
+            }
+        }
+
+        lane_coverage.push(LaneCoverage {
+            owner_lane: ln.clone(),
+            rule_count: l_rules,
+            active_rule_count: l_active,
+            matched_paths: l_paths,
+            coverage_pct_x10: gm_pct_x10(l_paths, total_paths),
+            coverage_pct: gm_pct_round(l_paths, total_paths),
+            allow_paths: l_allow,
+            deny_paths: l_deny,
+            handsoff_paths: l_handsoff,
+            gate_paths: l_gate,
+        })
+    }
+
+    let verdict_clean = (unrouted_paths.len() == 0u64) && (shadowed_rules.len() == 0u64)
+    let verdict_label = if verdict_clean {
+        "VERDICT: ALL PATHS ROUTED"
+    } else {
+        "VERDICT: UNROUTED OR SHADOWED FINDINGS"
+    }
+
+    RouteAudit {
+        table_name: table.name.clone(),
+        total_paths,
+        routed_paths: routed_count,
+        routed_pct_x10: gm_pct_x10(routed_count, total_paths),
+        rule_count: rc,
+        verdict_clean,
+        verdict_label,
+        decisions,
+        unrouted_paths,
+        rule_rows,
+        shadowed_rules,
+        dead_rules,
+        lane_coverage,
+    }
+}
+
+// ===========================================================================
+// Industrial-Punk ASCII Route Audit Matrix Emitter (Pure ASCII, 0 Emoji)
+// ===========================================================================
+
+priv const MATRIX_INNER_W: u64 = 100u64
+
+priv fn gm_rule_tag(idx: u64) -> str {
+    let n = idx + 1u64
+    let out = std.bytes.Bytes.with_capacity(6u64)
+    out.push_str("R")
+    if n < 10u64 {
+        out.push_str("0")
+    }
+    out.push_u64(n)
+    gm_bytes_to_str(out)
+}
+
+priv fn gm_fit_right(s: str, width: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(width)
+    if s.len() <= width {
+        out.push_str(s)
+        for _ in s.len()..width {
+            out.push_byte(GM_SPACE)
+        }
+    } else if width >= 3u64 {
+        for i in 0u64..(width - 2u64) {
+            out.push_byte(s.byte(i))
+        }
+        out.push_str("..")
+    } else {
+        for i in 0u64..width {
+            out.push_byte(s.byte(i))
+        }
+    }
+    gm_bytes_to_str(out)
+}
+
+priv fn gm_pad_left_u64(v: u64, width: u64) -> str {
+    let tmp = std.bytes.Bytes.with_capacity(20u64)
+    tmp.push_u64(v)
+    let s = gm_bytes_to_str(tmp)
+    if s.len() >= width {
+        return s
+    }
+    let out = std.bytes.Bytes.with_capacity(width)
+    for _ in s.len()..width {
+        out.push_byte(GM_SPACE)
+    }
+    out.push_str(s)
+    gm_bytes_to_str(out)
+}
+
+priv fn gm_format_pct_x10(pct_x10: u64) -> str {
+    let whole = pct_x10 / 10u64
+    let frac = pct_x10 % 10u64
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    out.push_str(gm_pad_left_u64(whole, 3u64))
+    out.push_byte(GM_DOT)
+    out.push_u64(frac)
+    out.push_str("%")
+    gm_bytes_to_str(out)
+}
+
+priv fn gm_format_bar_10(pct: u64) -> str {
+    let filled = (pct + 5u64) / 10u64
+    if filled > 10u64 {
+        filled = 10u64
+    }
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    out.push_byte(GM_LBRACK)
+    for i in 0u64..10u64 {
+        if i < filled {
+            out.push_byte(GM_HASH)
+        } else {
+            out.push_byte(GM_MINUS)
+        }
+    }
+    out.push_byte(GM_RBRACK)
+    gm_bytes_to_str(out)
+}
+
+priv fn gm_push_border(mut out: std.bytes.Bytes, ch: u8) {
+    out.push_str("+")
+    for _ in 0u64..(MATRIX_INNER_W + 2u64) {
+        out.push_byte(ch)
+    }
+    out.push_str("+\n")
+}
+
+priv fn gm_push_box_line(mut out: std.bytes.Bytes, content: str) {
+    out.push_str("| ")
+    out.push_str(gm_fit_right(content, MATRIX_INNER_W))
+    out.push_str(" |\n")
+}
+
+pub fn format_route_audit_matrix(audit: RouteAudit) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    gm_push_border(mut out, 61u8) // '='
+
+    let hdr = std.bytes.Bytes.with_capacity(MATRIX_INNER_W)
+    hdr.push_str("ROUTE AUDIT MATRIX // TABLE: ")
+    hdr.push_str(audit.table_name)
+    gm_push_box_line(mut out, gm_bytes_to_str(hdr))
+
+    let stats = std.bytes.Bytes.with_capacity(MATRIX_INNER_W)
+    stats.push_str("PATHS=")
+    stats.push_u64(audit.total_paths)
+    stats.push_str("  ROUTED=")
+    stats.push_u64(audit.routed_paths)
+    stats.push_str(" (")
+    stats.push_str(gm_format_pct_x10(audit.routed_pct_x10))
+    stats.push_str(")  UNROUTED=")
+    stats.push_u64(audit.unrouted_paths.len())
+    stats.push_str("  RULES=")
+    stats.push_u64(audit.rule_count)
+    stats.push_str("  SHADOWED=")
+    stats.push_u64(audit.shadowed_rules.len())
+    stats.push_str("  DEAD=")
+    stats.push_u64(audit.dead_rules.len())
+    gm_push_box_line(mut out, gm_bytes_to_str(stats))
+
+    gm_push_border(mut out, GM_MINUS)
+    gm_push_box_line(mut out, "[ROUTE TABLE]")
+    gm_push_box_line(
+        mut out,
+        "ID  | POLICY    | LANE             | PATTERN                                | WINS | RAW  | STATUS",
+    )
+    gm_push_box_line(
+        mut out,
+        "----+-----------+------------------+----------------------------------------+------+------+---------",
+    )
+
+    if audit.rule_rows.len() == 0u64 {
+        gm_push_box_line(mut out, "(no rules registered)")
+    } else {
+        for i in 0u64..audit.rule_rows.len() {
+            let r = audit.rule_rows[i]
+            let line = std.bytes.Bytes.with_capacity(MATRIX_INNER_W)
+            line.push_str(gm_fit_right(gm_rule_tag(r.rule_index), 3u64))
+            line.push_str(" | ")
+            line.push_str(gm_fit_right(RoutePolicy.badge(r.policy), 9u64))
+            line.push_str(" | ")
+            line.push_str(gm_fit_right(r.owner_lane, 16u64))
+            line.push_str(" | ")
+            line.push_str(gm_fit_right(r.pattern, 38u64))
+            line.push_str(" | ")
+            line.push_str(gm_pad_left_u64(r.win_count, 4u64))
+            line.push_str(" | ")
+            line.push_str(gm_pad_left_u64(r.raw_match_count, 4u64))
+            line.push_str(" | ")
+            line.push_str(RuleHealth.badge(r.health))
+            gm_push_box_line(mut out, gm_bytes_to_str(line))
+        }
+    }
+
+    gm_push_border(mut out, GM_MINUS)
+    gm_push_box_line(mut out, "[LANE COVERAGE]")
+    if audit.lane_coverage.len() == 0u64 {
+        gm_push_box_line(mut out, "(no lanes declared)")
+    } else {
+        for i in 0u64..audit.lane_coverage.len() {
+            let lc = audit.lane_coverage[i]
+            let line = std.bytes.Bytes.with_capacity(MATRIX_INNER_W)
+            line.push_str(gm_fit_right(lc.owner_lane, 18u64))
+            line.push_str(" ")
+            line.push_str(gm_format_bar_10(lc.coverage_pct))
+            line.push_str(" ")
+            line.push_str(gm_format_pct_x10(lc.coverage_pct_x10))
+            line.push_str("  PATHS=")
+            line.push_str(gm_pad_left_u64(lc.matched_paths, 4u64))
+            line.push_str("  RULES=")
+            line.push_u64(lc.active_rule_count)
+            line.push_str("/")
+            line.push_u64(lc.rule_count)
+            line.push_str("  [A:")
+            line.push_u64(lc.allow_paths)
+            line.push_str(" G:")
+            line.push_u64(lc.gate_paths)
+            line.push_str(" H:")
+            line.push_u64(lc.handsoff_paths)
+            line.push_str(" D:")
+            line.push_u64(lc.deny_paths)
+            line.push_str("]")
+            gm_push_box_line(mut out, gm_bytes_to_str(line))
+        }
+    }
+
+    gm_push_border(mut out, GM_MINUS)
+    gm_push_box_line(mut out, "[SHADOWED RULES]")
+    if audit.shadowed_rules.len() == 0u64 {
+        gm_push_box_line(mut out, "NONE (0 SHADOWED RULES)")
+    } else {
+        for i in 0u64..audit.shadowed_rules.len() {
+            let sf = audit.shadowed_rules[i]
+            let line = std.bytes.Bytes.with_capacity(MATRIX_INNER_W)
+            line.push_str("[!] ")
+            line.push_str(gm_rule_tag(sf.rule_index))
+            line.push_str(" (")
+            line.push_str(ShadowKind.badge(sf.kind))
+            line.push_str(") ")
+            line.push_str(sf.pattern)
+            line.push_str(" <- ECLIPSED BY ")
+            line.push_str(gm_rule_tag(sf.shadowed_by_rule))
+            line.push_str(" (")
+            line.push_str(sf.shadowed_by_pattern)
+            line.push_str(") [")
+            line.push_u64(sf.eclipsed_paths)
+            line.push_str(" paths]")
+            gm_push_box_line(mut out, gm_bytes_to_str(line))
+        }
+    }
+
+    gm_push_border(mut out, GM_MINUS)
+    gm_push_box_line(mut out, "[DEAD RULES]")
+    if audit.dead_rules.len() == 0u64 {
+        gm_push_box_line(mut out, "NONE (0 DEAD RULES)")
+    } else {
+        for i in 0u64..audit.dead_rules.len() {
+            let df = audit.dead_rules[i]
+            let line = std.bytes.Bytes.with_capacity(MATRIX_INNER_W)
+            line.push_str("[.] ")
+            line.push_str(gm_rule_tag(df.rule_index))
+            line.push_str(" ")
+            line.push_str(gm_fit_right(df.owner_lane, 16u64))
+            line.push_str(" ")
+            line.push_str(df.pattern)
+            line.push_str(" (0 matches)")
+            gm_push_box_line(mut out, gm_bytes_to_str(line))
+        }
+    }
+
+    gm_push_border(mut out, GM_MINUS)
+    gm_push_box_line(mut out, "[UNROUTED PATHS]")
+    if audit.unrouted_paths.len() == 0u64 {
+        gm_push_box_line(mut out, "NONE (0 UNROUTED PATHS)")
+    } else {
+        for i in 0u64..audit.unrouted_paths.len() {
+            let line = std.bytes.Bytes.with_capacity(MATRIX_INNER_W)
+            line.push_str("[X] FAIL-CLOSED: ")
+            line.push_str(audit.unrouted_paths[i])
+            gm_push_box_line(mut out, gm_bytes_to_str(line))
+        }
+    }
+
+    gm_push_border(mut out, 61u8) // '='
+    gm_push_box_line(mut out, audit.verdict_label)
+    gm_push_border(mut out, 61u8) // '='
+    gm_bytes_to_str(out)
+}
+
+// ===========================================================================
+// Deterministic JSON Emitter (schema: "bm.glob_route.v1")
+// ===========================================================================
+
+pub fn format_route_audit_json(audit: RouteAudit) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"schema\":")
+    std.json.push_str(mut out, ROUTE_AUDIT_SCHEMA)
+    out.push_str(",\"table\":")
+    std.json.push_str(mut out, audit.table_name)
+    out.push_str(",\"verdict\":")
+    std.json.push_str(mut out, audit.verdict_label)
+    out.push_str(",\"verdict_clean\":")
+    gm_push_bool(mut out, audit.verdict_clean)
+    out.push_str(",\"total_paths\":")
+    out.push_u64(audit.total_paths)
+    out.push_str(",\"routed_paths\":")
+    out.push_u64(audit.routed_paths)
+    out.push_str(",\"routed_pct_x10\":")
+    out.push_u64(audit.routed_pct_x10)
+    out.push_str(",\"unrouted_count\":")
+    out.push_u64(audit.unrouted_paths.len())
+    out.push_str(",\"rule_count\":")
+    out.push_u64(audit.rule_count)
+    out.push_str(",\"shadowed_count\":")
+    out.push_u64(audit.shadowed_rules.len())
+    out.push_str(",\"dead_count\":")
+    out.push_u64(audit.dead_rules.len())
+
+    out.push_str(",\"rules\":[")
+    for i in 0u64..audit.rule_rows.len() {
+        if i > 0u64 {
+            out.push_byte(GM_COMMA)
+        }
+        let r = audit.rule_rows[i]
+        out.push_str("{\"index\":")
+        out.push_u64(r.rule_index)
+        out.push_str(",\"pattern\":")
+        std.json.push_str(mut out, r.pattern)
+        out.push_str(",\"owner_lane\":")
+        std.json.push_str(mut out, r.owner_lane)
+        out.push_str(",\"policy\":")
+        std.json.push_str(mut out, RoutePolicy.as_str(r.policy))
+        out.push_str(",\"win_count\":")
+        out.push_u64(r.win_count)
+        out.push_str(",\"raw_match_count\":")
+        out.push_u64(r.raw_match_count)
+        out.push_str(",\"health\":")
+        std.json.push_str(mut out, RuleHealth.as_str(r.health))
+        out.push_str(",\"shadowed_by_rule\":")
+        gm_push_i64(mut out, r.shadowed_by_rule)
+        out.push_str("}")
+    }
+
+    out.push_str("],\"lanes\":[")
+    for i in 0u64..audit.lane_coverage.len() {
+        if i > 0u64 {
+            out.push_byte(GM_COMMA)
+        }
+        let lc = audit.lane_coverage[i]
+        out.push_str("{\"owner_lane\":")
+        std.json.push_str(mut out, lc.owner_lane)
+        out.push_str(",\"rule_count\":")
+        out.push_u64(lc.rule_count)
+        out.push_str(",\"active_rule_count\":")
+        out.push_u64(lc.active_rule_count)
+        out.push_str(",\"matched_paths\":")
+        out.push_u64(lc.matched_paths)
+        out.push_str(",\"coverage_pct_x10\":")
+        out.push_u64(lc.coverage_pct_x10)
+        out.push_str(",\"coverage_pct\":")
+        out.push_u64(lc.coverage_pct)
+        out.push_str(",\"allow_paths\":")
+        out.push_u64(lc.allow_paths)
+        out.push_str(",\"deny_paths\":")
+        out.push_u64(lc.deny_paths)
+        out.push_str(",\"handsoff_paths\":")
+        out.push_u64(lc.handsoff_paths)
+        out.push_str(",\"gate_paths\":")
+        out.push_u64(lc.gate_paths)
+        out.push_str("}")
+    }
+
+    out.push_str("],\"shadowed_rules\":[")
+    for i in 0u64..audit.shadowed_rules.len() {
+        if i > 0u64 {
+            out.push_byte(GM_COMMA)
+        }
+        let sf = audit.shadowed_rules[i]
+        out.push_str("{\"rule_index\":")
+        out.push_u64(sf.rule_index)
+        out.push_str(",\"pattern\":")
+        std.json.push_str(mut out, sf.pattern)
+        out.push_str(",\"owner_lane\":")
+        std.json.push_str(mut out, sf.owner_lane)
+        out.push_str(",\"policy\":")
+        std.json.push_str(mut out, RoutePolicy.as_str(sf.policy))
+        out.push_str(",\"shadowed_by_rule\":")
+        out.push_u64(sf.shadowed_by_rule)
+        out.push_str(",\"shadowed_by_pattern\":")
+        std.json.push_str(mut out, sf.shadowed_by_pattern)
+        out.push_str(",\"shadowed_by_lane\":")
+        std.json.push_str(mut out, sf.shadowed_by_lane)
+        out.push_str(",\"kind\":")
+        std.json.push_str(mut out, ShadowKind.as_str(sf.kind))
+        out.push_str(",\"eclipsed_paths\":")
+        out.push_u64(sf.eclipsed_paths)
+        out.push_str("}")
+    }
+
+    out.push_str("],\"dead_rules\":[")
+    for i in 0u64..audit.dead_rules.len() {
+        if i > 0u64 {
+            out.push_byte(GM_COMMA)
+        }
+        let df = audit.dead_rules[i]
+        out.push_str("{\"rule_index\":")
+        out.push_u64(df.rule_index)
+        out.push_str(",\"pattern\":")
+        std.json.push_str(mut out, df.pattern)
+        out.push_str(",\"owner_lane\":")
+        std.json.push_str(mut out, df.owner_lane)
+        out.push_str(",\"policy\":")
+        std.json.push_str(mut out, RoutePolicy.as_str(df.policy))
+        out.push_str("}")
+    }
+
+    out.push_str("],\"unrouted_paths\":[")
+    for i in 0u64..audit.unrouted_paths.len() {
+        if i > 0u64 {
+            out.push_byte(GM_COMMA)
+        }
+        std.json.push_str(mut out, audit.unrouted_paths[i])
+    }
+
+    out.push_str("],\"decisions\":[")
+    for i in 0u64..audit.decisions.len() {
+        if i > 0u64 {
+            out.push_byte(GM_COMMA)
+        }
+        let d = audit.decisions[i]
+        out.push_str("{\"path\":")
+        std.json.push_str(mut out, d.path)
+        out.push_str(",\"routed\":")
+        gm_push_bool(mut out, d.routed)
+        out.push_str(",\"rule_index\":")
+        gm_push_i64(mut out, d.rule_index)
+        out.push_str(",\"pattern\":")
+        std.json.push_str(mut out, d.pattern)
+        out.push_str(",\"owner_lane\":")
+        std.json.push_str(mut out, d.owner_lane)
+        out.push_str(",\"policy\":")
+        std.json.push_str(mut out, RoutePolicy.as_str(d.policy))
+        out.push_str("}")
+    }
+
+    out.push_str("]}")
+    gm_bytes_to_str(out)
+}

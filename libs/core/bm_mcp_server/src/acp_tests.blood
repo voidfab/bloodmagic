@@ -1,0 +1,329 @@
+namespace bm_mcp_server
+
+priv fn acp_str_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    move b
+}
+
+priv fn acp_out_to_str(b: std.bytes.Bytes) -> str {
+    match try b.to_str() {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+test "acp line framer handles fragmented LF/CRLF, blank lines, overlong discard, and EOF flush" {
+    let .Ok(framer) = AcpLineFramer.new(16u64) else { assert false; return }
+    let out = std.bytes.Bytes.new()
+
+    // Blank lines + CRLF split across chunks
+    let c1 = acp_str_bytes("   \r\n\t\n{\"a\":1}\r")
+    let step1 = framer.feed(c1.view_of(), mut out)
+    assert step1 is .NeedMore
+
+    let c2 = acp_str_bytes("\n0123456789abcdefX\n{\"ok\":true}")
+    let step2 = framer.feed(c2.view_of(), mut out)
+    let consumed1 = match step2 {
+        .Line { consumed } => consumed,
+        _ => { assert false; return },
+    }
+    assert acp_out_to_str(out) == "{\"a\":1}"
+
+    // Overlong line (> 16 bytes) is discarded in O(1) until LF
+    let step3 = framer.feed(c2.view_of()[consumed1..c2.len()], mut out)
+    let consumed2 = match step3 {
+        .TooLong { consumed } => consumed,
+        _ => { assert false; return },
+    }
+
+    // Trailing line without LF flushes on finish
+    let step4 = framer.feed(c2.view_of()[consumed1 + consumed2..c2.len()], mut out)
+    assert step4 is .NeedMore
+    assert framer.finish(mut out) is .Line
+    assert acp_out_to_str(out) == "{\"ok\":true}"
+    assert framer.finish(mut out) is .Empty
+
+    // Outbound encoder rejects embedded newlines
+    assert acp_encode_ndjson("{\"a\":1}\n") is .Err(_)
+    assert acp_encode_ndjson("{\"a\":1}") is .Ok(_)
+}
+
+test "acp jsonrpc wire codec round-trip and strict malformed-frame rejection" {
+    let req_wire = match acp_encode_message(.Request {
+        id: .Int { value: 7i64 },
+        method: ACP_METHOD_SESSION_NEW,
+        params_json: "{\"cwd\":\"/work\"}",
+    }) {
+        .Ok(w) => w,
+        .Err(_) => { assert false; return },
+    }
+    let decoded = match acp_decode_message(req_wire, 1024u64) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return },
+    }
+    match decoded {
+        .Request { id, method, params_json } => {
+            assert acp_id_eq(id, .Int { value: 7i64 })
+            assert method == "session/new"
+            assert params_json.contains("/work")
+        }
+        _ => assert false,
+    }
+
+    let err_wire = match acp_encode_message(.ErrorResponse {
+        id: .Str { value: "req-1" },
+        error: McpError.new(ACP_ERR_UNSUPPORTED_PROTOCOL_VERSION, "bad version"),
+    }) {
+        .Ok(w) => w,
+        .Err(_) => { assert false; return },
+    }
+    match acp_decode_message(err_wire, 1024u64) {
+        .Ok(.ErrorResponse { id, error }) => {
+            assert acp_id_eq(id, .Str { value: "req-1" })
+            assert error.code == ACP_ERR_UNSUPPORTED_PROTOCOL_VERSION
+            assert error.message == "bad version"
+        }
+        _ => assert false,
+    }
+
+    // Strict malformed-frame rejections
+    assert acp_decode_message("", 1024u64) is .Err(_)
+    assert acp_decode_message("{not json", 1024u64) is .Err(_)
+    assert acp_decode_message("[]", 1024u64) is .Err(_)
+    assert acp_decode_message("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"initialize\"}", 1024u64) is .Err(_)
+    assert acp_decode_message("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"initialize\"}", 1024u64) is .Err(_)
+    assert acp_decode_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"result\":{}}", 1024u64) is .Err(_)
+    assert acp_decode_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{},\"error\":{\"code\":-32600,\"message\":\"x\"}}", 1024u64) is .Err(_)
+    assert acp_decode_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":[1,2]}", 1024u64) is .Err(_)
+    assert acp_decode_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}", 10u64) is .Err(_)
+}
+
+test "acp client and agent full loopback lifecycle with streaming updates and permission flow" {
+    let agent_caps = AcpCapabilities {
+        load_session: true,
+        prompt_audio: false,
+        prompt_image: true,
+        mcp_http: true,
+    }
+    let .Ok(agent) = AcpAgentSession.new(AcpPeerInfo.new("vulpine-agent", "1.0.0"), agent_caps, 65536u64) else {
+        assert false; return
+    }
+    let .Ok(client) = AcpClientSession.new(AcpPeerInfo.new("vulpine-ide", "1.0.0"), AcpCapabilities.default(), 65536u64) else {
+        assert false; return
+    }
+
+    // 1. Handshake
+    let .Ok((_, init_req)) = client.start_initialize() else { assert false; return }
+    let init_reply = match agent.receive_line(init_req) {
+        .Ok(.Initialized { client_info, reply_json }) => {
+            assert client_info.name == "vulpine-ide"
+            reply_json
+        }
+        _ => { assert false; return },
+    }
+    match client.receive_line(init_reply) {
+        .Ok(.Initialized { result }) => {
+            assert result.protocol_version == ACP_PROTOCOL_VERSION
+            assert result.agent_capabilities.load_session
+        }
+        _ => { assert false; return },
+    }
+
+    // 2. session/new
+    let .Ok((_, new_req)) = client.start_session_new("/repo") else { assert false; return }
+    let (sid, new_reply) = match agent.receive_line(new_req) {
+        .Ok(.SessionCreated { session_id, cwd, reply_json }) => {
+            assert cwd == "/repo"
+            (session_id, reply_json)
+        }
+        _ => { assert false; return },
+    }
+    match client.receive_line(new_reply) {
+        .Ok(.SessionCreated { result }) => {
+            assert result.session_id == sid
+            assert client.has_session(sid)
+        }
+        _ => { assert false; return },
+    }
+
+    // 3. session/prompt
+    let .Ok((_, prompt_req)) = client.start_prompt(sid, [AcpContentBlock.text("inspect repo")]) else {
+        assert false; return
+    }
+    assert client.has_active_prompt(sid)
+    match agent.receive_line(prompt_req) {
+        .Ok(.PromptStarted { session_id, prompt }) => {
+            assert session_id == sid
+            assert prompt.len() == 1u64
+            assert prompt[0].text == "inspect repo"
+        }
+        _ => { assert false; return },
+    }
+
+    // 4. Streaming session/update deltas: thought, message, tool_call, tool_call_update, plan
+    let .Ok(u1) = agent.emit_update(sid, .AgentThoughtChunk { text: "checking files" }) else { assert false; return }
+    match client.receive_line(u1) {
+        .Ok(.SessionUpdate { notification }) => match notification.update {
+            .AgentThoughtChunk { text } => assert text == "checking files",
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+
+    let .Ok(u2) = agent.emit_update(sid, .ToolCall {
+        tool_call_id: "tc-1",
+        title: "Read Cargo.toml",
+        kind: .Read,
+        status: .InProgress,
+    }) else { assert false; return }
+    match client.receive_line(u2) {
+        .Ok(.SessionUpdate { notification }) => match notification.update {
+            .ToolCall { tool_call_id, kind, status, .. } => {
+                assert tool_call_id == "tc-1"
+                assert kind is .Read
+                assert status is .InProgress
+            }
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+
+    let .Ok(u3) = agent.emit_update(sid, .Plan {
+        entries: [
+            AcpPlanEntry { content: "Audit", priority: .High, status: .Completed },
+            AcpPlanEntry { content: "Test", priority: .Medium, status: .InProgress },
+        ],
+    }) else { assert false; return }
+    match client.receive_line(u3) {
+        .Ok(.SessionUpdate { notification }) => match notification.update {
+            .Plan { entries } => {
+                assert entries.len() == 2u64
+                assert entries[0].content == "Audit"
+                assert entries[1].status is .InProgress
+            }
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+
+    // 5. Mid-prompt permission request & response
+    let .Ok((perm_id, perm_req)) = agent.request_permission(
+        sid,
+        "tc-1",
+        "Run shell check?",
+        [
+            AcpPermissionOption { option_id: "allow", name: "Allow once", kind: .AllowOnce },
+            AcpPermissionOption { option_id: "deny", name: "Reject", kind: .RejectOnce },
+        ],
+    ) else { assert false; return }
+    assert agent.has_pending_permission(sid)
+
+    let client_perm_id = match client.receive_line(perm_req) {
+        .Ok(.PermissionRequested { request_id, params }) => {
+            assert acp_id_eq(request_id, perm_id)
+            assert params.options.len() == 2u64
+            request_id
+        }
+        _ => { assert false; return },
+    }
+    let .Ok(perm_reply) = client.respond_permission(client_perm_id, .Selected { option_id: "allow" }) else {
+        assert false; return
+    }
+    match agent.receive_line(perm_reply) {
+        .Ok(.PermissionResolved { session_id, tool_call_id, outcome }) => {
+            assert session_id == sid
+            assert tool_call_id == "tc-1"
+            match outcome {
+                .Selected { option_id } => assert option_id == "allow",
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    assert !agent.has_pending_permission(sid)
+
+    // 6. Message chunk + finish_prompt
+    let .Ok(u4) = agent.emit_update(sid, .AgentMessageChunk { text: "All green." }) else { assert false; return }
+    assert client.receive_line(u4) is .Ok(.SessionUpdate { .. })
+
+    let .Ok(done_reply) = agent.finish_prompt(sid, .EndTurn) else { assert false; return }
+    match client.receive_line(done_reply) {
+        .Ok(.PromptFinished { session_id, stop_reason }) => {
+            assert session_id == sid
+            assert stop_reason is .EndTurn
+        }
+        _ => assert false,
+    }
+    assert !client.has_active_prompt(sid)
+    assert !agent.has_active_prompt(sid)
+    assert client.in_flight_count() == 0u64
+}
+
+test "acp rejects invalid state transitions, unsupported version, concurrent prompt, and auto-cancels permission on cancel" {
+    let .Ok(agent) = AcpAgentSession.new(AcpPeerInfo.new("a", "1.0"), AcpCapabilities.default(), 65536u64) else {
+        assert false; return
+    }
+    let .Ok(client) = AcpClientSession.new(AcpPeerInfo.new("c", "1.0"), AcpCapabilities.default(), 65536u64) else {
+        assert false; return
+    }
+
+    // Cannot start session before initialize
+    assert client.start_session_new("/x") is .Err(_)
+    let bad_early = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/x\"}}"
+    assert agent.receive_line(bad_early) is .Err(_)
+
+    // Reject unsupported protocolVersion
+    let bad_ver = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":99,\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"},\"clientCapabilities\":{\"loadSession\":false,\"promptAudio\":false,\"promptImage\":false,\"mcpHttp\":false}}}"
+    match agent.receive_line(bad_ver) {
+        .Err(e) => assert e.code == ACP_ERR_UNSUPPORTED_PROTOCOL_VERSION,
+        _ => assert false,
+    }
+
+    // Initialize + session/new
+    let .Ok((_, init_req)) = client.start_initialize() else { assert false; return }
+    let .Ok(.Initialized { reply_json: init_rep, .. }) = agent.receive_line(init_req) else { assert false; return }
+    assert client.receive_line(init_rep) is .Ok(.Initialized { .. })
+
+    // Double initialize rejected
+    assert agent.receive_line(init_req) is .Err(_)
+
+    // session/load rejected when load_session capability is false
+    assert client.start_session_load("sess-old", "/x") is .Err(_)
+
+    let .Ok((_, new_req)) = client.start_session_new("/x") else { assert false; return }
+    let .Ok(.SessionCreated { session_id: sid, reply_json: new_rep, .. }) = agent.receive_line(new_req) else {
+        assert false; return
+    }
+    assert client.receive_line(new_rep) is .Ok(.SessionCreated { .. })
+
+    // Update without active prompt rejected
+    assert agent.emit_update(sid, .AgentMessageChunk { text: "too early" }) is .Err(_)
+
+    // Start prompt, reject second concurrent prompt
+    let .Ok((_, p1)) = client.start_prompt(sid, [AcpContentBlock.text("hello")]) else { assert false; return }
+    assert client.start_prompt(sid, [AcpContentBlock.text("second")]) is .Err(_)
+    assert agent.receive_line(p1) is .Ok(.PromptStarted { .. })
+
+    // Request permission then cancel prompt -> auto-cancels pending permission and forces Cancelled stop_reason
+    let .Ok((_, perm_req)) = agent.request_permission(
+        sid,
+        "tc-9",
+        "Write file",
+        [AcpPermissionOption { option_id: "ok", name: "Allow", kind: .AllowOnce }],
+    ) else { assert false; return }
+    assert client.receive_line(perm_req) is .Ok(.PermissionRequested { .. })
+    let .Ok(cancel_notif) = client.send_cancel(sid) else { assert false; return }
+    match agent.receive_line(cancel_notif) {
+        .Ok(.PromptCancelled { cancelled_permission, .. }) => assert cancelled_permission,
+        _ => assert false,
+    }
+    assert !agent.has_pending_permission(sid)
+    assert agent.is_cancel_requested(sid)
+
+    let .Ok(done_wire) = agent.finish_prompt(sid, .EndTurn) else { assert false; return }
+    match client.receive_line(done_wire) {
+        .Ok(.PromptFinished { stop_reason, .. }) => assert stop_reason is .Cancelled,
+        _ => assert false,
+    }
+}
