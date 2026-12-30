@@ -1,0 +1,193 @@
+namespace bm_map_vector
+
+priv fn sample_town_osm() -> str {
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="test">
+  <bounds minlat="47.6000" minlon="-122.3400" maxlat="47.6100" maxlon="-122.3200"/>
+  <node id="1" lat="47.6000" lon="-122.3400"/>
+  <node id="2" lat="47.6000" lon="-122.3300"/>
+  <node id="3" lat="47.6000" lon="-122.3200"/>
+  <node id="4" lat="47.6050" lon="-122.3300"/>
+  <node id="5" lat="47.6050" lon="-122.3200"/>
+  <node id="6" lat="47.6050" lon="-122.3400"/>
+  <node id="99" lat="47.6090" lon="-122.3390" visible="false"/>
+  <way id="10">
+    <nd ref="1"/>
+    <nd ref="2"/>
+    <nd ref="3"/>
+    <tag k="highway" v="primary"/>
+    <tag k="name" v="Pike &amp; Pine"/>
+    <tag k="maxspeed" v="60"/>
+    <tag k="oneway" v="yes"/>
+    <tag k="lanes" v="2"/>
+  </way>
+  <way id="11">
+    <nd ref="1"/>
+    <nd ref="6"/>
+    <nd ref="4"/>
+    <nd ref="5"/>
+    <nd ref="3"/>
+    <tag k="highway" v="residential"/>
+    <tag k="maxspeed" v="20 mph"/>
+    <tag k="lanes:forward" v="1"/>
+    <tag k="lanes:backward" v="1"/>
+  </way>
+  <way id="12">
+    <nd ref="4"/>
+    <nd ref="2"/>
+    <tag k="highway" v="secondary"/>
+    <tag k="oneway" v="-1"/>
+  </way>
+  <way id="13">
+    <nd ref="1"/>
+    <nd ref="5"/>
+    <tag k="highway" v="footway"/>
+  </way>
+  <relation id="100">
+    <member type="way" ref="10" role="forward"/>
+    <member type="node" ref="2" role="via"/>
+    <tag k="type" v="route"/>
+  </relation>
+</osm>"#
+}
+
+test "OSM XML parses streaming chunks, tags, entities, ways, relations, and street info" {
+    let src = sample_town_osm()
+    let doc = parse_osm(src)?
+    assert doc.bounds is .Some(_)
+    assert doc.nodes.len() == 7
+    assert doc.nodes[6].deleted
+    assert doc.ways.len() == 4
+    assert doc.relations.len() == 1
+    assert doc.relations[0].members.len() == 2
+
+    // Streaming chunked pull reader produces identical element counts
+    let reader = OsmReader.new()
+    let bytes: [u8] = src
+    let pos: u64 = 0
+    let n_count: u64 = 0
+    let w_count: u64 = 0
+    let r_count: u64 = 0
+    let saw_bounds = false
+    while true {
+        match reader.next()? {
+            .Node(_) => n_count += 1,
+            .Way(_) => w_count += 1,
+            .Relation(_) => r_count += 1,
+            .Bounds(_) => saw_bounds = true,
+            .NeedMore => {
+                if pos >= bytes.len {
+                    reader.finish()
+                } else {
+                    let end = if pos + 19 < bytes.len { pos + 19 } else { bytes.len }
+                    reader.push(bytes[pos..end])?
+                    pos = end
+                }
+            },
+            .Eof => break,
+        }
+    }
+    assert saw_bounds && n_count == 7 && w_count == 4 && r_count == 1
+
+    // Street attribute extraction
+    let .Some(w10) = extract_street_info(doc.ways[0]) else { assert false; return }
+    assert w10.name == "Pike & Pine"
+    assert w10.highway == .Primary
+    assert w10.oneway == .Forward
+    assert w10.lanes_forward == 2 && w10.lanes_backward == 0
+    assert std.f64.abs(w10.speed_kmh - 60.0) <= 1.0e-9
+
+    let .Some(w11) = extract_street_info(doc.ways[1]) else { assert false; return }
+    assert w11.oneway == .TwoWay
+    assert w11.lanes_forward == 1 && w11.lanes_backward == 1
+    assert std.f64.abs(w11.speed_kmh - 32.18688) <= 1.0e-4
+
+    let .Some(w12) = extract_street_info(doc.ways[2]) else { assert false; return }
+    assert w12.oneway == .Backward
+
+    // Footway is non-driveable
+    assert extract_street_info(doc.ways[3]) is .None
+}
+
+test "OSM street graph respects oneway, speed, distance, and turn penalties" {
+    let doc = parse_osm(sample_town_osm())?
+    let g = StreetGraph.from_document(doc)
+
+    // 1 -> 3 uses fast straight primary road 1->2->3
+    let .Some(fast) = g.route_by_id(1, 3, RouteOptions { metric: .Time }) else {
+        assert false
+        return
+    }
+    assert fast.node_ids == [1, 2, 3]
+    assert fast.distance_m > 1400.0 && fast.distance_m < 1600.0
+
+    // 3 -> 1 cannot use oneway=yes primary; must detour via residential 3->5->4->6->1
+    let .Some(rev) = g.route_by_id(3, 1, RouteOptions { metric: .Time }) else {
+        assert false
+        return
+    }
+    assert rev.node_ids == [3, 5, 4, 6, 1]
+
+    // Way 12 has refs [4, 2] with oneway=-1 => directed 2 -> 4 is allowed, 4 -> 2 is forbidden
+    let .Some(up) = g.route_by_id(2, 4) else { assert false; return }
+    assert up.node_ids == [2, 4]
+    let .Some(down) = g.route_by_id(4, 2) else { assert false; return }
+    // Must go 4 -> 6 -> 1 -> 2 instead of direct 4 -> 2
+    assert down.node_ids == [4, 6, 1, 2]
+
+    // Turn penalty shifts route from faster zig-zag bypass onto straight corridor
+    let grid_osm = r#"<osm version="0.6">
+      <node id="1" lat="0.0000" lon="0.0000"/>
+      <node id="2" lat="0.0000" lon="0.0010"/>
+      <node id="3" lat="0.0002" lon="0.0010"/>
+      <node id="4" lat="0.0002" lon="0.0050"/>
+      <node id="5" lat="0.0000" lon="0.0050"/>
+      <node id="6" lat="0.0000" lon="0.0060"/>
+      <way id="1">
+        <nd ref="1"/><nd ref="2"/><nd ref="5"/><nd ref="6"/>
+        <tag k="highway" v="residential"/><tag k="maxspeed" v="20"/>
+      </way>
+      <way id="2">
+        <nd ref="2"/><nd ref="3"/><nd ref="4"/><nd ref="5"/>
+        <tag k="highway" v="primary"/><tag k="maxspeed" v="100"/>
+      </way>
+    </osm>"#
+    let gg = StreetGraph.from_document(parse_osm(grid_osm)?)
+    let .Some(no_pen) = gg.route_by_id(1, 6, RouteOptions { metric: .Time, turn_penalty: 0.0 }) else {
+        assert false
+        return
+    }
+    assert no_pen.node_ids == [1, 2, 3, 4, 5, 6]
+    let .Some(with_pen) = gg.route_by_id(1, 6, RouteOptions { metric: .Time, turn_penalty: 25.0 }) else {
+        assert false
+        return
+    }
+    assert with_pen.node_ids == [1, 2, 5, 6]
+
+    // Same node and unknown node
+    let .Some(zero) = g.route_by_id(1, 1) else { assert false; return }
+    assert zero.distance_m == 0.0 && zero.edges.is_empty()
+    assert g.route_by_id(1, 99999) is .None
+}
+
+test "OSM XML rejects malformed documents, invalid coordinates, and limit violations" {
+    let bad: [str; 9] = [
+        "",
+        "<gpx></gpx>",
+        "<osm><node id=\"1\" lat=\"0\" lon=\"0\"></osm>",
+        "<osm><node id=\"1\" lat=\"95.0\" lon=\"0\"/></osm>",
+        "<osm><node id=\"1\" lat=\"0\" lon=\"-181.0\"/></osm>",
+        "<osm><bounds minlat=\"10\" minlon=\"0\" maxlat=\"5\" maxlon=\"1\"/></osm>",
+        "<osm><node id=\"1\" lat=\"0\" lon=\"0\"><tag k=\"a\" v=\"&unknown;\"/></node></osm>",
+        "<!DOCTYPE osm><osm/>",
+        "<osm><node id=\"abc\" lat=\"0\" lon=\"0\"/></osm>",
+    ]
+    for s in bad {
+        assert (try parse_osm(s)) is .Err(_)
+    }
+
+    let tiny = OsmOptions { max_bytes: 20 }
+    assert (try parse_osm(sample_town_osm(), tiny)) is .Err(_)
+    let tight_tags = OsmOptions { max_tags: 1 }
+    assert (try parse_osm(sample_town_osm(), tight_tags)) is .Err(_)
+}
