@@ -160,6 +160,13 @@ pub struct FdnConfig {
     /// Put the source and the listener off the middle of the room, so that the six first echoes arrive apart.
     /// In the middle some of them arrive together, which colours the sound more. In a very small room it changes little.
     pub off_centre: bool = false,
+    /// How long the first smearing takes, against 22 ms. A small room needs a shorter one, or its tail begins too late.
+    pub smear: f64 = 1.0f64,
+    /// Read the moving delays with a filter of twelve samples. Without it a straight line between two samples takes up to 3 dB from
+    /// the highest octave on every pass, so that octave dies much sooner than `rt60_s`. It costs more work.
+    pub keeps_high: bool = false,
+    /// What the air takes at 8000 Hz, dB a second. It takes less below and more above, near the square of the pitch.
+    pub air: f64 = 0.0f64,
 }
 
 pub struct FdnReverb {
@@ -167,6 +174,8 @@ pub struct FdnReverb {
     delay_lengths: Vec<u64>,
     feedback_gains: Vec<f64>,
     damp_coeff: f64,
+    // The same for each line where the air is counted, or empty
+    damp_air: Vec<f64>,
     damp_state: Vec<f64>,
     tank_buf: Vec<f64>,
     tank_offsets: Vec<u64>,
@@ -175,6 +184,8 @@ pub struct FdnReverb {
     lfo_phase: Vec<f64>,
     lfo_inc: Vec<f64>,
     mod_depth_samples: f64,
+    // One row of TAPS for each step between two samples, or empty
+    between: Vec<f64>,
     pre_delay_samples: u64,
     pre_buf_l: Vec<f64>,
     pre_buf_r: Vec<f64>,
@@ -491,6 +502,12 @@ pub fn RoomDims.volume_m3(d: RoomDims) -> f64 {
     d.width_m * d.depth_m * d.height_m
 }
 
+/// The same room as a `bm_place.Place`, all sides alike. New work should describe a Place and hear it with `Hearing`.
+pub fn RoomDims.place(d: RoomDims) -> bm_place.Place {
+    let m = bm_place.Material.Even(d.absorption)
+    bm_place.Place { wide: d.width_m, deep: d.depth_m, high: d.height_m, sides: [m, m, m, m, m, m] }
+}
+
 pub fn RoomDims.reflection_coeff(d: RoomDims) -> f64 {
     std.f64.sqrt(std.f64.clamp(1.0f64 - d.absorption, 0.0f64, 1.0f64))
 }
@@ -606,13 +623,15 @@ pub fn EarlyReflections.with_positions(
     let direct_dist = std.f64.sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
     let refl = d.reflection_coeff()
 
+    // Left, right, near, far, floor and ceiling: the first mirror image on each side
     let taps: Vec<EarlyReflectionTap> = Vec.with_capacity<EarlyReflectionTap>(EARLY_WALL_COUNT)
-    taps.push(make_er_tap(0u8, -sx, sy, sz, lx, ly, lz, direct_dist, refl, pd, sr))
-    taps.push(make_er_tap(1u8, 2.0f64 * d.width_m - sx, sy, sz, lx, ly, lz, direct_dist, refl, pd, sr))
-    taps.push(make_er_tap(2u8, sx, -sy, sz, lx, ly, lz, direct_dist, refl, pd, sr))
-    taps.push(make_er_tap(3u8, sx, 2.0f64 * d.depth_m - sy, sz, lx, ly, lz, direct_dist, refl, pd, sr))
-    taps.push(make_er_tap(4u8, sx, sy, -sz, lx, ly, lz, direct_dist, refl, pd, sr))
-    taps.push(make_er_tap(5u8, sx, sy, 2.0f64 * d.height_m - sz, lx, ly, lz, direct_dist, refl, pd, sr))
+    let turns: [i64; 6] = [-1i64, 1i64, -1i64, 1i64, -1i64, 1i64]
+    for i in 0u64..EARLY_WALL_COUNT {
+        let ix = if i < 2u64 { bm_place.image(sx, d.width_m, turns[i]) } else { sx }
+        let iy = if i == 2u64 || i == 3u64 { bm_place.image(sy, d.depth_m, turns[i]) } else { sy }
+        let iz = if i >= 4u64 { bm_place.image(sz, d.height_m, turns[i]) } else { sz }
+        taps.push(make_er_tap(i.to_u8(), ix, iy, iz, lx, ly, lz, direct_dist, refl, pd, sr))
+    }
 
     let max_delay = 1u64
     for i in 0u64..taps.len() {
@@ -821,7 +840,7 @@ pub fn AllpassStage.snapshot_json(s: AllpassStage) -> str {
     bytes_to_str_safe(out)
 }
 
-priv fn build_diffuser_chain(sample_rate: f64, diffusion: f64, right_channel: bool) -> Result<DiffuserChain, ReverbError> {
+priv fn build_diffuser_chain(sample_rate: f64, diffusion: f64, right_channel: bool, smear: f64 = 1.0f64) -> Result<DiffuserChain, ReverbError> {
     let sr = check_sample_rate(sample_rate)?
     let diff = check_finite(diffusion)?
     if diff < 0.0f64 || diff > 1.0f64 {
@@ -837,7 +856,7 @@ priv fn build_diffuser_chain(sample_rate: f64, diffusion: f64, right_channel: bo
     let used: Vec<u64> = Vec.with_capacity<u64>(DIFFUSER_STAGES)
     let stages: Vec<AllpassStage> = Vec.with_capacity<AllpassStage>(DIFFUSER_STAGES)
     for i in 0u64..DIFFUSER_STAGES {
-        let scaled = std.f64.round(base_delays[i].to_f64() * sr_ratio).to_u64()
+        let scaled = std.f64.round(base_delays[i].to_f64() * sr_ratio * smear).to_u64()
         let p = next_distinct_prime(scaled, used)
         used.push(p)
         let g = base_gains[i] * diff
@@ -949,6 +968,14 @@ pub fn FdnConfig.validate(cfg: FdnConfig) -> Result<FdnConfig, ReverbError> {
     if bs < 0.25f64 || bs > 4.0f64 {
         return .Err(.InvalidScale)
     }
+    let sm = check_finite(cfg.smear)?
+    if sm < 0.1f64 || sm > 4.0f64 {
+        return .Err(.InvalidScale)
+    }
+    let air = check_finite(cfg.air)?
+    if air < 0.0f64 || air > 200.0f64 {
+        return .Err(.InvalidDamping)
+    }
     let rd = RoomDims.validate(cfg.room_dims)?
     .Ok(FdnConfig {
         sample_rate: cfg.sample_rate,
@@ -964,6 +991,9 @@ pub fn FdnConfig.validate(cfg: FdnConfig) -> Result<FdnConfig, ReverbError> {
         base_scale: bs,
         room_dims: rd,
         off_centre: cfg.off_centre,
+        smear: sm,
+        keeps_high: cfg.keeps_high,
+        air: air,
     })
 }
 
@@ -1118,6 +1148,11 @@ pub fn FdnConfig.snapshot_json(cfg: FdnConfig) -> str {
     out.push_str(",\"room_dims\":")
     out.push_str(cfg.room_dims.snapshot_json())
     if cfg.off_centre { out.push_str(",\"off_centre\":true") }
+    if cfg.keeps_high { out.push_str(",\"keeps_high\":true") }
+    if cfg.air > 0.0f64 {
+        out.push_str(",\"air\":")
+        push_f64_fmt(mut out, cfg.air)
+    }
     out.push_str("}")
     bytes_to_str_safe(out)
 }
@@ -1130,16 +1165,44 @@ priv fn compute_damp_pole(hf_damping: f64, sample_rate: f64) -> f64 {
     std.f64.clamp(std.f64.pow(d48, 48000.0f64 / sample_rate), 0.0f64, 0.92f64)
 }
 
+priv const TAPS: u64 = 12u64
+priv const STEPS: u64 = 64u64
+/// A sample at a time between two others, from the six on each side: a sinc under a Kaiser window. No row lets any pitch through
+/// stronger than it was, or it would grow on every pass.
+priv fn between_samples() -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>((STEPS + 1u64) * TAPS)
+    for s in 0u64..=STEPS {
+        let row: [f64; 12] = [0.0f64; 12]
+        for m in 0u64..TAPS {
+            let x = m.to_f64() - 5.0 - s.to_f64() / STEPS.to_f64()
+            let inside = std.f64.max(0.0, 1.0 - x * x / 36.0)
+            // The Bessel function of the window, as a series
+            let (sum, term) = (1.0f64, 1.0f64)
+            for n in 1u64..20u64 { term *= 9.0 * inside / (n * n).to_f64(); sum += term }
+            row[m] = sum * (if std.f64.abs(x) < 1.0e-9 { 1.0 } else { std.f64.sin(std.f64.PI * x) / (std.f64.PI * x) })
+        }
+        let most = 0.0f64
+        for k in 0u64..64u64 {
+            let (w, a, b) = (std.f64.PI * k.to_f64() / 64.0, 0.0f64, 0.0f64)
+            for m in 0u64..TAPS { a += row[m] * std.f64.cos(w * m.to_f64()); b += row[m] * std.f64.sin(w * m.to_f64()) }
+            most = std.f64.max(most, std.f64.sqrt(a * a + b * b))
+        }
+        for m in 0u64..TAPS { out.push(row[m] / most / 1.00001) }
+    }
+    out
+}
+
 pub fn FdnReverb.new(config: FdnConfig) -> Result<FdnReverb, ReverbError> {
     let cfg = FdnConfig.validate(config)?
     let sr = cfg.sample_rate
     let scale = (sr / 48000.0f64) * cfg.base_scale
     let base_primes: Vec<u64> = [1409u64, 1657u64, 1931u64, 2221u64, 2539u64, 2861u64, 3191u64, 3541u64]
     let mod_depth_samples = cfg.mod_depth_ms * 0.001f64 * sr
-    let mod_headroom = std.f64.ceil(mod_depth_samples).to_u64() + 4u64
+    let mod_headroom = std.f64.ceil(mod_depth_samples).to_u64() + 4u64 + (if cfg.keeps_high { TAPS / 2u64 } else { 0u64 })
 
     let delay_lengths: Vec<u64> = Vec.with_capacity<u64>(FDN_CHANNELS)
     let feedback_gains: Vec<f64> = Vec.with_capacity<f64>(FDN_CHANNELS)
+    let damp_air: Vec<f64> = []
     let tank_offsets: Vec<u64> = Vec.with_capacity<u64>(FDN_CHANNELS)
     let tank_caps: Vec<u64> = Vec.with_capacity<u64>(FDN_CHANNELS)
     let tank_write: Vec<u64> = Vec.filled<u64>(FDN_CHANNELS, 0u64)
@@ -1156,6 +1219,11 @@ pub fn FdnReverb.new(config: FdnConfig) -> Result<FdnReverb, ReverbError> {
         let delay_s = p.to_f64() / sr
         let g = std.f64.pow(10.0f64, (-3.0f64 * delay_s) / cfg.rt60_s)
         feedback_gains.push(std.f64.clamp(g, 0.0f64, 0.999999f64))
+        if cfg.air > 0.0f64 {
+            // The filter of one pole that loses this much at 8000 Hz in one pass, so a long line loses more than a short one
+            let q = (std.f64.pow(10.0f64, 0.1f64 * cfg.air * delay_s) - 1.0f64) / (2.0f64 - 2.0f64 * std.f64.cos(TAU * std.f64.min(8000.0f64 / sr, 0.5f64)))
+            damp_air.push((2.0f64 * q + 1.0f64 - std.f64.sqrt(4.0f64 * q + 1.0f64)) / (2.0f64 * q))
+        }
 
         let cap = p + mod_headroom + 2u64
         tank_offsets.push(total_tank)
@@ -1170,8 +1238,8 @@ pub fn FdnReverb.new(config: FdnConfig) -> Result<FdnReverb, ReverbError> {
 
     let pre_delay_samples = std.f64.round(cfg.pre_delay_ms * 0.001f64 * sr).to_u64()
     let pre_cap = if pre_delay_samples > 0u64 { pre_delay_samples } else { 1u64 }
-    let diff_l = DiffuserChain.new(sr, cfg.diffusion)?
-    let diff_r = DiffuserChain.new_right(sr, cfg.diffusion)?
+    let diff_l = build_diffuser_chain(sr, cfg.diffusion, false, cfg.smear)?
+    let diff_r = build_diffuser_chain(sr, cfg.diffusion, true, cfg.smear)?
     let early = if cfg.off_centre { EarlyReflections.off_centre(cfg.room_dims, sr, cfg.pre_delay_ms)? } else { EarlyReflections.new(cfg.room_dims, sr, cfg.pre_delay_ms)? }
 
     .Ok(FdnReverb {
@@ -1179,6 +1247,7 @@ pub fn FdnReverb.new(config: FdnConfig) -> Result<FdnReverb, ReverbError> {
         delay_lengths: delay_lengths,
         feedback_gains: feedback_gains,
         damp_coeff: compute_damp_pole(cfg.hf_damping, sr),
+        damp_air: damp_air,
         damp_state: Vec.filled<f64>(FDN_CHANNELS, 0.0f64),
         tank_buf: Vec.filled<f64>(total_tank, 0.0f64),
         tank_offsets: tank_offsets,
@@ -1187,6 +1256,7 @@ pub fn FdnReverb.new(config: FdnConfig) -> Result<FdnReverb, ReverbError> {
         lfo_phase: lfo_phase,
         lfo_inc: lfo_inc,
         mod_depth_samples: mod_depth_samples,
+        between: if cfg.keeps_high { between_samples() } else { [] },
         pre_delay_samples: pre_delay_samples,
         pre_buf_l: Vec.filled<f64>(pre_cap, 0.0f64),
         pre_buf_r: Vec.filled<f64>(pre_cap, 0.0f64),
@@ -1218,6 +1288,9 @@ pub fn FdnReverb.config(r: FdnReverb) -> FdnConfig {
         base_scale: r.cfg.base_scale,
         room_dims: r.cfg.room_dims,
         off_centre: r.cfg.off_centre,
+        smear: r.cfg.smear,
+        keeps_high: r.cfg.keeps_high,
+        air: r.cfg.air,
     }
 }
 
@@ -1317,16 +1390,27 @@ pub fn FdnReverb.process_frame(mut r: FdnReverb, in_l: f64, in_r: f64) -> Result
             let tap_d = std.f64.clamp(r.delay_lengths[i].to_f64() + mod_off, 1.0f64, max_d)
             let d_int = std.f64.floor(tap_d).to_u64()
             let frac = tap_d - d_int.to_f64()
-            let idx0 = behind(wp, cap, d_int)
-            let idx1 = behind(wp, cap, d_int + 1u64)
-            raw = r.tank_buf[off + idx0] * (1.0f64 - frac) + r.tank_buf[off + idx1] * frac
+            if r.between.is_empty() {
+                let idx0 = behind(wp, cap, d_int)
+                let idx1 = behind(wp, cap, d_int + 1u64)
+                raw = r.tank_buf[off + idx0] * (1.0f64 - frac) + r.tank_buf[off + idx1] * frac
+            } else {
+                let step = std.num.min(STEPS - 1u64, (frac * STEPS.to_f64()).to_u64())
+                let (row, part) = (step * TAPS, frac * STEPS.to_f64() - step.to_f64())
+                let at = behind(wp, cap, d_int - 5u64)
+                for m in 0u64..TAPS {
+                    raw += r.tank_buf[off + at] * (r.between[row + m] * (1.0f64 - part) + r.between[row + m + TAPS] * part)
+                    at = if at == 0u64 { cap - 1u64 } else { at - 1u64 }
+                }
+            }
         } else {
             let d_int = r.delay_lengths[i]
             let idx = behind(wp, cap, d_int)
             raw = r.tank_buf[off + idx]
         }
         let scaled = raw * r.feedback_gains[i]
-        let damped = flush_denormal(one_minus_damp * scaled + r.damp_coeff * r.damp_state[i])
+        let damped = if r.damp_air.is_empty() { flush_denormal(one_minus_damp * scaled + r.damp_coeff * r.damp_state[i]) }
+            else { flush_denormal(scaled + r.damp_air[i] * (r.damp_state[i] - scaled)) }
         r.damp_state[i] = damped
         if i == 0u64 { d0 = damped }
         else if i == 1u64 { d1 = damped }
