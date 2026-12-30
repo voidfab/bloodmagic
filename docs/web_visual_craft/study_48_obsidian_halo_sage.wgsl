@@ -30,6 +30,10 @@ const HALO_C: vec2<f32> = vec2<f32>(0.0614, -0.4563);
 const CORONA_C: vec2<f32> = vec2<f32>(0.032, -0.448);
 const HALO_R_OUT: f32 = 0.382;
 const HALO_R_IN: f32 = 0.324;
+const FACE_C: vec2<f32> = vec2<f32>(-0.008, -0.188);
+// Once in a round the figure takes one deep breath and holds it.
+const ROUND: f32 = 36.0;
+const RISE: f32 = 0.030; // how far the head lifts
 
 fn rot2(p: vec2<f32>, a: f32) -> vec2<f32> {
   let c = cos(a);
@@ -69,7 +73,27 @@ fn fold_ridge(dist_to_crest: f32, width: f32, amp: f32) -> vec3<f32> {
   return vec3<f32>(h, trough, slope);
 }
 
-fn eval_halo(p: vec2<f32>, t: f32, detail: f32) -> vec2<f32> {
+// How full the breath is, 0 to 1: in from 13 s, held from 18 to 23 s, out until 29.5 s.
+fn breath_at(second: f32) -> f32 {
+  return smoothstep(13.0, 18.0, second) * (1.0 - smoothstep(23.0, 29.5, second));
+}
+
+// Seconds gained since a: none before it, one each second after b, and a soft start between them.
+fn ramp_time(a: f32, b: f32, second: f32) -> f32 {
+  let x = clamp((second - a) / (b - a), 0.0, 1.0);
+  return (b - a) * (x * x * x - 0.5 * x * x * x * x) + max(second - b, 0.0);
+}
+
+// The clock of the halo. It stands still while the breath is held, and goes on from where it stopped.
+fn halo_clock(t: f32) -> f32 {
+  let rounds = floor(t / ROUND);
+  let second = t - ROUND * rounds;
+  let lost = ramp_time(16.0, 18.5, second) - ramp_time(22.5, 25.5, second);
+  let lost_each = (16.0 + 18.5) * -0.5 + (22.5 + 25.5) * 0.5;
+  return t - rounds * lost_each - lost;
+}
+
+fn eval_halo(p: vec2<f32>, t: f32, detail: f32, breath: f32) -> vec2<f32> {
   let dp = p - HALO_C;
   let r = length(dp);
   if (r > HALO_R_OUT + 0.028) {
@@ -132,17 +156,20 @@ fn eval_halo(p: vec2<f32>, t: f32, detail: f32) -> vec2<f32> {
   // Interior eclipse starfield + silky dense radial crown needles
   if (r < HALO_R_IN + 0.002) {
     let void_m = 1.0 - smoothstep(HALO_R_IN - 0.002, HALO_R_IN + 0.002, r);
-    let sp1 = rot2(dp, rot_a * 0.46);
-    let sp2 = rot2(dp, rot_b * 0.36);
-    let s_big = pinpoint_grid(sp1, 24.0, 0.79, 13.4, t * 1.25, vec2<f32>(2.1, 7.4));
-    let s_med = pinpoint_grid(sp2, 48.0, 0.68, 10.4, t * 1.35, vec2<f32>(11.9, 3.3));
-    let s_fin = pinpoint_grid(sp1, 96.0, 0.57, 7.8, t * 0.95, vec2<f32>(24.7, 15.1));
-    let s_mic = pinpoint_grid(sp2, 160.0, 0.54, 6.6, t * 0.85, vec2<f32>(8.2, 31.4));
+    // The breath draws the stars in towards the empty face.
+    let nearer = 1.0 + 0.30 * breath;
+    let drawn = dp + (p - FACE_C) * (nearer - 1.0);
+    let sp1 = rot2(drawn, rot_a * 0.46);
+    let sp2 = rot2(drawn, rot_b * 0.36);
+    let s_big = pinpoint_grid(sp1, 24.0, 0.79, 13.4 / nearer, t * 1.25, vec2<f32>(2.1, 7.4));
+    let s_med = pinpoint_grid(sp2, 48.0, 0.68, 10.4 / nearer, t * 1.35, vec2<f32>(11.9, 3.3));
+    let s_fin = pinpoint_grid(sp1, 96.0, 0.57, 7.8 / nearer, t * 0.95, vec2<f32>(24.7, 15.1));
+    let s_mic = pinpoint_grid(sp2, 160.0, 0.54, 6.6 / nearer, t * 0.85, vec2<f32>(8.2, 31.4));
     let stars = (s_big * 1.56 + s_med * 0.82 + s_fin * 0.42 + s_mic * 0.24) * void_m;
     lum = lum + stars;
     bloom = bloom + clamp(s_big * 0.70 + s_med * 0.18, 0.0, 1.0) * void_m;
 
-    let cp = p - CORONA_C;
+    let cp = p - CORONA_C + vec2<f32>(0.0, RISE * 0.92 * breath);
     let cr = length(cp);
     if (cr < 0.29) {
       let ca = atan2(cp.y, cp.x);
@@ -196,19 +223,22 @@ struct SageHit {
 };
 
 // Single-pass sculptural drapery & fine charcoal material evaluation.
-fn eval_sage(p: vec2<f32>, t: f32, detail: f32) -> SageHit {
+fn eval_sage(p: vec2<f32>, t: f32, detail: f32, full: f32) -> SageHit {
   var hit: SageHit;
   hit.alpha = 0.0;
   hit.lum = 0.0;
   hit.bloom = 0.0;
   hit.dust_m = 0.0;
 
-  if (p.y < -0.50 || p.x < -0.52 || p.x > 0.52) {
+  if (p.y < -0.50 - RISE || p.x < -0.52 || p.x > 0.52) {
     return hit;
   }
 
   let breath = sin(t * 1.15) * 0.0032;
-  let pb = vec2<f32>(p.x, p.y - breath * smoothstep(0.68, -0.35, p.y));
+  // A full breath lifts head and shoulders and widens chest and back; knees and hands stay where they are.
+  let lift = breath * (1.0 - full) - RISE * full;
+  let wide = 1.0 + 0.060 * full * exp(-bm_sq((p.y - 0.02) / 0.22));
+  let pb = vec2<f32>(0.17 + (p.x - 0.17) / wide, p.y - lift * smoothstep(0.68, -0.35, p.y));
   let aa = 0.0034;
 
   var a_acc = 0.0;
@@ -631,11 +661,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   var lum = 0.0004;
   var bloom = 0.0;
 
-  let halo = eval_halo(p, t, detail);
+  let full = breath_at(t - ROUND * floor(t / ROUND));
+  let halo = eval_halo(p, halo_clock(t), detail, full);
   lum = lum + halo.x;
   bloom = max(bloom, halo.y);
 
-  let sage = eval_sage(p, t, detail);
+  let sage = eval_sage(p, t, detail, full);
   if (sage.alpha > 0.001) {
     lum = mix(lum, sage.lum, sage.alpha);
     bloom = mix(bloom, sage.bloom, sage.alpha);
