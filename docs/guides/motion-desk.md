@@ -25,6 +25,29 @@ Choose **Draw**, trace a loop in Path and release. Move the player again. Your c
 | PNG | A still of the current desk without the export menu. |
 | Link | A portable layout, curve, playhead and timing. Custom knots use 16 bits per axis. The browser copies the link. The desktop saves it to a text file. |
 
+## Carry motion from a figure or a CSV file
+
+Open [a folded Hopf strand](../web_sacred_geometry/?figure=hopf&ink=3&t=6.64&pin=77,0.99&fold=1&glide=1&play=0). Press **G** to see its path and **O** to open Motion Desk. Press **]** to pass the player along that curve. **0.25×** slows the transfer so you can see how the path changes its direction.
+
+The browser opens a new tab. The desktop keeps both windows live. Send another strand from the desktop and the same desk takes the new motion without moving your windows. **Z** swaps the last two paths and restores the previous pace.
+
+To bring your own recording, choose **Files → Open path · CSV** or press **O** in Motion Desk. The browser also accepts a dropped file. The desktop example accepts `--path` for unattended renders. Save the example below as `loop.csv`.
+
+```csv
+seconds,x,y
+0,0,0
+1,12,4
+2,12,4
+5,16,12
+8,0,0
+```
+
+The one-second hold is part of the movement. Use increasing times, positive Y down and at least four rows. Repeat the first point at the end. With `seconds,x,y,vx,vy`, give velocities in coordinate units per second. The reader uses cubic Hermite interpolation with velocities and straight segments without them. A file can contain up to 16,385 samples and 2 MiB. A rejected file leaves the active curve and undo history intact.
+
+The desk samples 160 evenly spaced times per period and centres the path, preserving its aspect ratio. It fits playback to the available 2–32 second range. The **Duration** slider controls how long the window or player takes to change owners. For example, a ten-second loop can drive a half-second transfer. Complex paths can lose very fast turns in the 160-point preview. Keep the original CSV for the source coordinates and timing.
+
+For a component without a desk, `bm_motion_desk.read_path_csv(bytes)` returns fitted points and the original duration. Pass these to `bm_motion_choreo.sample_loop` or pass the points as the path of a `Flight`. Already have evenly spaced positions? Use `bm_motion_choreo.fit_loop`, then `pack_loop` and `unpack_loop` for a compact 16-bit guide. Omit the duplicate endpoint for these calls.
+
 ## Put two panels and a player in an app
 
 Add `bm_motion_choreo`, `bm_surface_motion`, `bm_folio` and `bm_surface` to the package. Keep a `MotionScene.new(3)` and a `Stack.new(width,height)` alongside your board. Check that the stack was created and call `stack.resize` when the canvas changes size. The stack shares the board's typefaces and reuses one scratch canvas for all three surfaces.
@@ -126,6 +149,7 @@ From the repository root with Blood 0.0.26, use the same [desk](../api/bm_motion
 ```sh
 blood run motion_workshop.main
 blood run motion_workshop.main -- --pair
+blood run motion_workshop.main -- --path loop.csv --source desk_motion.blood
 blood run motion_workshop.main -- --quiet --query '?tour=1'
 blood run bm_wasm_build.main -- motion_desk_surface
 blood build motion_workshop.main --release --opt 3 -o /tmp/motion-workshop
@@ -133,6 +157,8 @@ blood build motion_workshop.main --release --opt 3 -o /tmp/motion-workshop
 ```
 
 In the two-window desktop example, press **X** in either window to send the player across. You can also use the monitor's button or drag the player across the boundary. The windows paint only inside their own client areas. `Monitor.observe` takes the same timestamp as `Desk.paint` to carry motion from a moving window. If you already have velocities, use `Monitor.connect`. On hosts without window positions the example assumes adjacent views. Closing the monitor returns playback to the desk. The browser uses the four windows inside one canvas.
+
+The native [DeskWindow](../api/bm_motion_window.html) lets a host application open its own desk. Keep the model in your app, call `poll` and `frame` on each tick and `close` when the window exits. [Sacred Geometry](./sacred-geometry.md) uses `Desk.receive_path` to accept another take in the same window. The system file chooser uses macOS. `--path` takes a filename directly.
 
 The profile runs 361 deterministic ticks at 12 samples per second. Each row reports paint time in nanoseconds, heap bytes allocated that frame, buffer copies, process peak resident bytes and the pixel checksum. A skipped paint has a zero checksum. Timing excludes hashing, display presentation and file I/O. Use `--smoke --pair` to exercise actual offscreen window input and readback.
 
@@ -146,7 +172,7 @@ The profile runs 361 deterministic ticks at 12 samples per second. Each row repo
 | **Tab**, **Shift + Tab**, **Enter** | Move focus or activate a control. Arrows adjust a focused slider. Hold Shift for finer steps. |
 | **D**, **Z**, **R** | Draw, undo a path change, next preset |
 | **M**, **T**, **S** | Timing, trails, quarter-speed transitions |
-| **E**, **B**, **C**, **P**, **L** | Export menu, Blood, CSV, PNG, link |
+| **E**, **O**, **B**, **C**, **P**, **L** | Files, open CSV, save Blood, save CSV, save PNG, link |
 | **H**, **G**, **Esc** | Help, tour, cancel or return |
 
 With reduced motion the tour waits for **Next**, **Space** or **→**. **Esc** restores the desk you started with. Taking over a control leaves the current arrangement in your hands.

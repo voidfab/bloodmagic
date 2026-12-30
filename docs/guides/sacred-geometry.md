@@ -35,8 +35,9 @@ Press **X** or choose **Fold time**. Some layers overtake others, stop and run b
 
 1. Choose **Pin** or press **A**. Tap a strand to put the play button there. You can also drag the button or press **[** and **]** to step through the strands.
 2. Choose **Glide** to let the button travel the length of the strand and back. Choose it again to fix the button at its current point. Click the moving button to pause. Change figures and watch the same point move through the transition. Its copper trail covers the previous second of playback.
-3. Choose **Path only** or press **G**. This view fits the curve to the screen. Exported coordinates keep their original scale. Drag along the curve to scrub. Cool sections are slow and warm ones are fast. The white marks are one second apart in the score. In a tour the current ten seconds are brighter.
-4. Choose **Export**. The Blood sketch includes a `pinned(elapsed)` function for the control. **Save CSV** samples the same motion 60 times per second. The columns are `seconds,x,y,vx,vy`. Positions use radii from the centre with y positive down. Velocities use radii per second. The last row repeats the first position at the end of the loop.
+3. Choose **Path only** or press **G**. The trail extends from the playhead as the figure fades and the curve grows to fit the screen. Reverse the change at any time with **G**. Exported coordinates keep their original scale. Drag along the curve to scrub. Cool sections are slow and warm ones are fast. The white marks are one second apart in the score. In a tour the current ten seconds are brighter.
+4. Choose **Motion Desk** beside **Glide**, or press **O**. In [Motion Desk](./motion-desk.md), drag the orange player to another pane. This strand now shapes the transfer. In the browser a new tab opens with 160 sampled positions in its URL. On desktop a second native window opens. Send another strand to replace its path and press **Z** there to undo.
+5. Choose **Export** in Sacred Geometry. The Blood sketch includes a `pinned(elapsed)` function for the control. **Save CSV** samples the same motion 60 times per second. The columns are `seconds,x,y,vx,vy`. Positions use radii from the centre with y positive down. Velocities use radii per second. The last row repeats the first position at the end of the loop.
 
 To use the path on a different screen, multiply its position by a radius in pixels and add the centre of your layout. Multiply the velocity by the same radius. To release the control into a spring, pass that velocity into `retarget_with_velocity`.
 
@@ -88,6 +89,7 @@ Here the move lasts 600 ms. At its midpoint the sideways offset is 22% of the ga
 | L | Copy a link. Pause first to share a particular instant. |
 | P | Save a 2560 × 1440 PNG of the drawing without controls. |
 | B | Save editable Blood source with the camera, settings, recorded touches and a local clock for other controls. |
+| O | Open the pinned path in Motion Desk. |
 | Y | Save a motion CSV while a control is pinned. |
 | W | Save the full loop or tour as stereo 48 kHz PCM16 WAV. |
 | E | Render a 1280 × 720 MP4 at 30 fps. The browser needs H.264 encoding through WebCodecs. Its movie is silent. The desktop uses FFmpeg and includes the stereo score. |

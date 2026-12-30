@@ -990,14 +990,14 @@ let stats = window.envelope(t, v, mut bins)`
     cmdId: 97,
     name: "Motion Desk",
     primitive: "bm_motion_desk + bm_surface_motion",
-    wasmSize: "857 KB",
-    wasmBytes: "877,873 B",
+    wasmSize: "903 KB",
+    wasmBytes: "924,624 B",
     summary: "Motion · Window transitions",
     metrics: [["Layouts", "04"], ["Tour", "28 s"]],
     wgslLines: "Motion paths · Live controls",
     href: "./web_motion_workshop/",
-    tagline: "Drag a live player between moving windows. Draw the path it takes and export the motion for your own interface.",
-    guarantees: "Interrupt any transfer · Reduced motion · Save Blood, CSV or PNG",
+    tagline: "Drag a live player between moving windows. Draw a path, open a recording or send a strand from Sacred Geometry.",
+    guarantees: "Interrupt any transfer · Open CSV · Save Blood, CSV or PNG",
     code: `fn frame(mut desk:bm_motion_desk.Desk,t:f64) -> bool {
     desk.paint(bm_surface.Tick {seconds:t})
 }
@@ -1012,13 +1012,13 @@ fn send(mut desk:bm_motion_desk.Desk) {
     cmdId: 96,
     name: "Sacred Geometry",
     primitive: "bm_sacred + bm_motion_choreo",
-    wasmSize: "973 KB",
-    wasmBytes: "996,298 B",
+    wasmSize: "982 KB",
+    wasmBytes: "1,005,260 B",
     summary: "Geometry · Gesture recording",
     metrics: [["Figures", "06"], ["Tour", "60 s"]],
     wgslLines: "Motion · Stereo score",
     href: "./web_sacred_geometry/",
-    tagline: "Touch a strand to bend time, record a phrase or pin the play button to a path through six geometric figures.",
+    tagline: "Bend time, record touches or pin the play button to a strand. Send its movement to Motion Desk.",
     guarantees: "Runs locally · Save a Blood sketch · Share a performance",
     code: `fn frame(mut c:bm_folio.Canvas,t:f64) {
     let taps = [bm_sacred.Tap {at:2.5,x:0.34,y:-0.25}]
