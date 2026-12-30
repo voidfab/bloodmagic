@@ -1,0 +1,142 @@
+namespace bm_shoot
+
+pub const SIZES_BUFFER_SLOT: u8 = 30u8
+
+pub struct CompiledMsl {
+    pub text: str
+    pub entry_names: Map<str, str>
+    pub workgroups: Map<str, (u64, u64, u64)>
+    pub size_slots: Vec<u32>
+}
+
+priv fn type_needs_size(t: bnaga.Types, ty: bnaga.TypeId) -> bool {
+    match t.inner(ty) {
+        .Struct { members, .. } => members.len > 0u32 && t.inner(t.member(members, members.len - 1u32).ty) is .Array { size: .Dynamic, .. }
+        .Array { size: .Dynamic, .. } => true
+        .BindingArray { base, .. } => type_needs_size(t, base)
+        _ => false
+    }
+}
+
+priv fn build_entry_resources(m: bnaga.Module, needs_sizes: bool) -> bnaga.msl.EntryPointResources fails { ShootError } {
+    let resources: Vec<bnaga.msl.BoundResource> = []
+    for g in m.globals {
+        let .Some(binding) = g.binding else { continue }
+        if binding.group != 0u32 {
+            fail ShootError { message: "unsupported bind group ${binding.group}" }
+        }
+        if binding.binding >= SIZES_BUFFER_SLOT.to_u32() {
+            fail ShootError { message: "binding slot ${binding.binding} exceeds Metal limit" }
+        }
+        let slot = binding.binding.to_u8()
+        let target: Option<bnaga.msl.BindTarget> = match g.space {
+            .Uniform => .Some(bnaga.msl.BindTarget { buffer: .Some(slot), mutable: false }),
+            .Storage { access } => .Some(bnaga.msl.BindTarget {
+                buffer: .Some(slot),
+                mutable: (access & bnaga.ACCESS_STORE) != 0u32 || (access & bnaga.ACCESS_ATOMIC) != 0u32,
+            }),
+            .Handle => match m.types.inner(g.ty) {
+                .Sampler { .. } => .Some(bnaga.msl.BindTarget { sampler: .Some(.Resource(slot)) }),
+                .Image { .. } => .Some(bnaga.msl.BindTarget { texture: .Some(slot) }),
+                _ => .None,
+            },
+            _ => .None,
+        }
+        if target is .Some(t) {
+            resources.push(bnaga.msl.BoundResource { binding, target: t })
+        }
+    }
+    bnaga.msl.EntryPointResources {
+        resources: move resources,
+        sizes_buffer: if needs_sizes { .Some(SIZES_BUFFER_SLOT) } else { .None },
+    }
+}
+
+pub fn parse_and_lower_wgsl(wgsl: str, label: str) -> (bnaga.Module, bnaga.ModuleInfo) fails { ShootError } {
+    let parsed = try { bnaga.wgsl.parse(wgsl, bnaga.wgsl.Options {})? } catch {
+        e => fail ShootError { message: "${label} wgsl parse: ${e.message}" }
+    }
+    let module = try { bnaga.lower(parsed)? } catch {
+        e => fail ShootError { message: "${label} wgsl lower: ${e.message}" }
+    }
+    let info = try { bnaga.validate(module, bnaga.ValidationOptions { capabilities: bnaga.CAP_ALL })? } catch {
+        e => fail ShootError { message: "${label} wgsl validate: ${std.text.join(e.chain, ": ")}" }
+    }
+    (move module, move info)
+}
+
+pub fn translate_module_msl(
+    base_module: bnaga.Module,
+    base_info: bnaga.ModuleInfo,
+    constants: [(str, f64)],
+    label: str,
+) -> CompiledMsl fails { ShootError } {
+    let module = base_module.clone()
+    let info = base_info.clone()
+    if !constants.is_empty() || !module.overrides.is_empty() {
+        let pcs: Vec<bnaga.PipelineConstant> = []
+        for (k, v) in constants {
+            pcs.push(bnaga.PipelineConstant { key: k.clone(), value: v })
+        }
+        let spec = try { bnaga.specialize(module, .None, pcs)? } catch {
+            _ => fail ShootError { message: "${label} specialize failed" }
+        }
+        if spec is .Some(s) {
+            module = s.module
+            info = s.info
+        }
+    }
+
+    let size_slots: Vec<u32> = []
+    for g in module.globals {
+        if type_needs_size(module.types, g.ty) {
+            match g.binding {
+                .Some(b) => size_slots.push(b.binding),
+                .None => size_slots.push(9999u32),
+            }
+        }
+    }
+    let needs_sizes = !size_slots.is_empty()
+
+    let opts = bnaga.msl.Options {
+        lang_version: bnaga.msl.Version { major: 2u8, minor: 4u8 },
+        fake_missing_bindings: false,
+    }
+    let workgroups: Map<str, (u64, u64, u64)> = Map.new()
+    for ep in module.entry_points {
+        let res = build_entry_resources(module, needs_sizes)?
+        let _ = opts.per_entry_point.insert(ep.name.clone(), move res)
+        let wx = if ep.workgroup_size.x > 0u32 { ep.workgroup_size.x.to_u64() } else { 1u64 }
+        let wy = if ep.workgroup_size.y > 0u32 { ep.workgroup_size.y.to_u64() } else { 1u64 }
+        let wz = if ep.workgroup_size.z > 0u32 { ep.workgroup_size.z.to_u64() } else { 1u64 }
+        let _ = workgroups.insert(ep.name.clone(), (wx, wy, wz))
+    }
+
+    let out = try { bnaga.msl.write(module, info, opts, bnaga.msl.PipelineOptions {})? } catch {
+        e => fail ShootError { message: "${label} msl write: ${e.text()}" }
+    }
+    let entry_names: Map<str, str> = Map.new()
+    for i in 0u64..module.entry_points.len() {
+        let orig = module.entry_points[i].name.clone()
+        let emitted = if i < out.info.entry_point_names.len() {
+            match out.info.entry_point_names[i] {
+                .Ok(n) => n.clone(),
+                .Err(_) => orig.clone(),
+            }
+        } else {
+            orig.clone()
+        }
+        let _ = entry_names.insert(orig, emitted)
+    }
+    CompiledMsl {
+        text: out.text,
+        entry_names: move entry_names,
+        workgroups: move workgroups,
+        size_slots: move size_slots,
+    }
+}
+
+pub fn compile_wgsl_to_msl(wgsl: str, constants: [(str, f64)], label: str) -> CompiledMsl fails { ShootError } {
+    let (module, info) = parse_and_lower_wgsl(wgsl, label)?
+    translate_module_msl(module, info, constants, label)?
+}
