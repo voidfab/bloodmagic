@@ -1,6 +1,6 @@
 # Package catalog
 
-493 libraries and 25 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+494 libraries and 26 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -667,7 +667,7 @@
 
 ## Integration and tools
 
-27 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+28 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
