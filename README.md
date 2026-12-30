@@ -5,7 +5,7 @@
 **Build interfaces, instruments and worlds in [Blood](https://github.com/anomalyco/blood).**
 
 <!-- count:begin (generated from catalog/ by bm_catalog) -->
-498 libraries for UI, graphics, audio, maps and science.
+499 libraries for UI, graphics, audio, maps and science.
 <!-- count:end -->
 Native on macOS with Metal. Small WebAssembly modules in the browser.
 
@@ -113,7 +113,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 <!-- packages:begin (generated from catalog/ by bm_catalog) -->
 ### Core
 
-49 packages to build on. A core package depends only on other core packages.
+50 packages to build on. A core package depends only on other core packages.
 
 | Package | What it does |
 | --- | --- |
@@ -130,6 +130,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_openapi_route`](libs/core/bm_openapi_route/) | Pure typed HTTP param router, route-collision auditor & OpenAPI 3.1 spec generator |
 | [`bm_otel_metrics`](libs/core/bm_otel_metrics/) | Pure Prometheus/OpenMetrics codec, W3C traceparent & multi-window SLO burn-rate engine |
 | [`bm_sbom_license`](libs/core/bm_sbom_license/) | Pure SPDX/CycloneDX SBOM, license-policy evaluator & supply-chain pin auditor |
+| [`bm_sec_scan`](libs/core/bm_sec_scan/) | Pure static security rule scanner, capability-leak auditor & SARIF 2.1.0 emitter |
 | [`bm_webhook_hmac`](libs/core/bm_webhook_hmac/) | Pure GitHub/Stripe/Slack webhook HMAC-SHA256, anti-replay & JWT HS256/EdDSA auth engine |
 | [`bm_dynamics_master`](libs/core/bm_dynamics_master/) | Compression, multiband dynamics and limiting |
 | [`bm_nmea_gnss`](libs/core/bm_nmea_gnss/) | NMEA and UBX positioning messages |
@@ -219,7 +220,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 405 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 498 libraries and 49 tools.
+The other 405 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 499 libraries and 49 tools.
 <!-- packages:end -->
 
 ## Native examples

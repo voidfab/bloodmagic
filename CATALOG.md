@@ -1,6 +1,6 @@
 # Package catalog
 
-498 libraries and 49 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+499 libraries and 49 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -8,7 +8,7 @@
 
 ## Core logic
 
-214 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
+215 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
 
 ### App foundations
 
@@ -138,6 +138,7 @@
 | [`bm_cbor_cose`](libs/core/bm_cbor_cose/) | Experimental | CBOR and COSE messages |
 | [`bm_policy_eval`](libs/core/bm_policy_eval/) | Experimental | Role and attribute access rules with explicit deny |
 | [`bm_sbom_license`](libs/core/bm_sbom_license/) | Core | Pure SPDX/CycloneDX SBOM, license-policy evaluator & supply-chain pin auditor |
+| [`bm_sec_scan`](libs/core/bm_sec_scan/) | Core | Pure static security rule scanner, capability-leak auditor & SARIF 2.1.0 emitter |
 | [`bm_token_claims`](libs/core/bm_token_claims/) | Experimental | JWT and JWS parsing and claim checks |
 | [`bm_webhook_hmac`](libs/core/bm_webhook_hmac/) | Core | Pure GitHub/Stripe/Slack webhook HMAC-SHA256, anti-replay & JWT HS256/EdDSA auth engine |
 
