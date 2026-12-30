@@ -23,6 +23,8 @@ struct FragOut {
 const Y_HOR: f32 = 0.573;
 const FIG_TOP: f32 = 0.193;
 const LOOP_OMEGA: f32 = 1.30899694; // BM_TAU / 4.8s seamless reel cadence
+// Seven turns of the ripples. The figure in the water bows once in it.
+const ROUND: f32 = 33.6;
 const OBS_INK: vec3<f32> = vec3<f32>(0.00018, 0.00018, 0.00022);
 const BONE_WHITE: vec3<f32> = vec3<f32>(1.000, 0.995, 0.984);
 const MOON_WHITE: vec3<f32> = vec3<f32>(1.000, 0.997, 0.990);
@@ -121,6 +123,43 @@ fn cloak_ridge_shade(xn: f32, h: f32) -> f32 {
   let b = abs(sin((xn - 0.09) * 16.5));
   let env = smoothstep(0.18, 0.36, h) * (1.0 - smoothstep(0.90, 0.96, h));
   return mix(1.0, 0.88 + 0.12 * (bm_pow_safe(a, 0.45) * 0.65 + bm_pow_safe(b, 0.55) * 0.35), env);
+}
+
+// How far the figure in the water has bowed at this second of the round, 0 to 1.
+fn bow_at(t: f32) -> f32 {
+  return smoothstep(14.0, 18.6, t) * (1.0 - smoothstep(28.2, 33.2, t));
+}
+
+// How far a height of the upright figure comes down in a bow: the crown a little, the brow most, the shoulders not at all.
+fn bow_drop(y: f32) -> f32 {
+  return mix(0.060, 0.080, smoothstep(0.193, 0.230, y)) * (1.0 - smoothstep(0.262, 0.420, y));
+}
+
+// The point of the upright figure that a bow moves to q. The head also leans to one side.
+fn before_bow(q: vec2<f32>, bow: f32) -> vec2<f32> {
+  if (bow <= 0.0 || q.y > 0.420) { return q; }
+  var y = q.y;
+  for (var i = 0; i < 24; i = i + 1) { y = q.y - bow * bow_drop(y); }
+  // The top of the hood turns towards the viewer and looks broader.
+  let x = q.x - bow * 0.024 * smoothstep(0.415, 0.31, q.y);
+  return vec2<f32>(x / (1.0 + bow * 0.42 * smoothstep(0.390, 0.330, q.y)), y);
+}
+
+// Noise that drifts upward. Late in the round it gives way to the noise that the round begins with;
+// the sum keeps its contrast.
+fn round_noise(at: vec2<f32>, speed: f32, t: f32) -> f32 {
+  let moved = t * LOOP_OMEGA * speed;
+  let first = bm_vnoise(vec2<f32>(at.x, at.y - moved));
+  let w = smoothstep(ROUND - 7.0, ROUND - 0.2, t);
+  if (w <= 0.0) { return first; }
+  let next = bm_vnoise(vec2<f32>(at.x, at.y - moved + speed * ROUND * LOOP_OMEGA));
+  return 0.5 + ((first - 0.5) * (1.0 - w) + (next - 0.5) * w) / sqrt(w * w + (1.0 - w) * (1.0 - w));
+}
+
+// Bars drift by a whole number in a round.
+fn round_drift(speed: f32, t: f32) -> f32 {
+  let all = speed * ROUND * LOOP_OMEGA;
+  return t * LOOP_OMEGA * speed + (round(all) - all) * smoothstep(ROUND - 12.0, ROUND - 0.2, t);
 }
 
 // Returns vec4(coverage, hdr_val, bloom_mask, cav_cov)
@@ -378,7 +417,8 @@ fn fs_main(in: VsOut) -> FragOut {
   let aspect = res.x / res.y;
   let px = 1.0 / res.y;
   let p = vec2<f32>((in.uv.x - 0.5) * aspect, in.uv.y);
-  let t = u.u0.x * max(u.u1.x, 0.0);
+  let seconds = u.u0.x * max(u.u1.x, 0.0);
+  let t = seconds - ROUND * floor(seconds / ROUND);
 
   var col = OBS_INK;
   var bloom_m = 0.0;
@@ -441,15 +481,17 @@ fn fs_main(in: VsOut) -> FragOut {
     let w_t = t * LOOP_OMEGA;
 
     // Fine serrated horizontal water oscillation (calm straight mid-column, sharp comb fins at inverted hood!)
-    let n_long = bm_vnoise(vec2<f32>(p.x * 9.0, p.y * 18.0 - w_t * 0.35)) - 0.5;
-    let n_serr = bm_vnoise(vec2<f32>(p.x * 16.0, p.y * 135.0 - w_t * 0.85)) - 0.5;
+    let n_long = round_noise(vec2<f32>(p.x * 9.0, p.y * 18.0), 0.35, t) - 0.5;
+    let n_serr = round_noise(vec2<f32>(p.x * 16.0, p.y * 135.0), 0.85, t) - 0.5;
     let w_fine = sin(p.y * 235.0 - w_t * 2.0 + n_long * 4.5);
     let w_mid = sin(p.y * 92.0 - w_t + sin(p.x * 18.0 + w_t) * 0.55);
     let w_comb = sin(p.y * 340.0 - w_t * 3.0 + n_serr * 5.2);
 
     // Subtle crisp wobble mid-body, dramatic serrated horizontal comb spikes near inverted hood bottom (y_d > 0.25)
     let bot_serr = smoothstep(0.22, 0.36, depth_n * (1.0 - Y_HOR));
-    let wob_amp = 0.0014 + 0.0022 * depth_n + 0.0115 * bm_pow_safe(bot_serr, 1.45);
+    // The water is calmer round a bowed head, so that hood and opening can be made out.
+    let bow = bow_at(t);
+    let wob_amp = 0.0014 + 0.0022 * depth_n + 0.0115 * (1.0 - 0.72 * bow) * bm_pow_safe(bot_serr, 1.45);
     let dx_rip = (w_fine * 0.45 + w_comb * 0.55) * wob_amp;
 
     // Mirror vertical mapping: figure top (0.194) reflects down to ~0.952, inverted black void at ~0.88..0.92
@@ -469,23 +511,23 @@ fn fs_main(in: VsOut) -> FragOut {
     let water_stars = eval_stars(vec2<f32>(p.x + dx_rip * 0.4, p.y), t, px, true) * (0.45 + 0.55 * glint) * smoothstep(0.018, 0.09, y_d);
     col = col + SILVER_COOL * water_stars * 0.82;
 
-    let r_fig = eval_figure(q_ref, t, px, true);
+    let r_fig = eval_figure(before_bow(q_ref, bow), t, px, true);
     if (r_fig.x > 0.001) {
       // Broken organic woodcut dash cuts (no ruled notebook lines!)
-      let shore_br = smoothstep(0.24, 0.62, bm_vnoise(vec2<f32>(p.x * 16.0, y_d * 85.0 - w_t * 0.3)));
-      let shore_bars = mix(1.0, bm_aa_box_periodic(y_d * 190.0 - w_t * 0.48 + n_long * 0.48, px * 190.0 * 1.15, 0.52), 0.38 + 0.62 * shore_br);
-      let mid_cuts_a = bm_aa_box_periodic(p.y * 102.0 - w_t * 0.32 + n_long * 1.55 + sin(p.x * 26.0 + w_t * 0.5) * 0.14, px * 102.0 * 1.15, 0.80);
-      let dash_len = smoothstep(0.46, 0.72, bm_vnoise(vec2<f32>(p.x * 17.0 + 1.3, p.y * 62.0 - w_t * 0.28)));
-      let dash_len2 = smoothstep(0.42, 0.74, bm_vnoise(vec2<f32>(p.x * 9.5 - 2.7, p.y * 125.0 - w_t * 0.4)));
+      let shore_br = smoothstep(0.24, 0.62, round_noise(vec2<f32>(p.x * 16.0, y_d * 85.0), 0.3, t));
+      let shore_bars = mix(1.0, bm_aa_box_periodic(y_d * 190.0 - round_drift(0.48, t) + n_long * 0.48, px * 190.0 * 1.15, 0.52), 0.38 + 0.62 * shore_br);
+      let mid_cuts_a = bm_aa_box_periodic(p.y * 102.0 - round_drift(0.32, t) + n_long * 1.55 + sin(p.x * 26.0 + w_t * 0.5 + BM_PI * smoothstep(ROUND - 12.0, ROUND - 0.2, t)) * 0.14, px * 102.0 * 1.15, 0.80);
+      let dash_len = smoothstep(0.46, 0.72, round_noise(vec2<f32>(p.x * 17.0 + 1.3, p.y * 62.0), 0.28, t));
+      let dash_len2 = smoothstep(0.42, 0.74, round_noise(vec2<f32>(p.x * 9.5 - 2.7, p.y * 125.0), 0.4, t));
       let mid_slice = mix(1.0, mid_cuts_a, max(dash_len, dash_len2 * 0.55));
 
-      let bot_slice = bm_aa_box_periodic(p.y * 145.0 - w_t * 0.65 + n_serr * 0.85 + w_mid * 0.20, px * 145.0 * 1.15, 0.64);
+      let bot_slice = bm_aa_box_periodic(p.y * 145.0 - round_drift(0.65, t) + n_serr * 0.85 + w_mid * 0.20, px * 145.0 * 1.15, 0.64);
       let top_m = 1.0 - smoothstep(0.008, 0.044, y_d);
       let bot_m = smoothstep(0.27, 0.35, y_d);
 
       var slice = mix(mid_slice, shore_bars, top_m);
-      slice = mix(slice, bot_slice * (0.38 + 0.62 * mid_cuts_a), bot_m);
-      let void_slash = (1.0 - smoothstep(0.32, 0.60, sin(p.y * 285.0 - w_t * 2.0 + n_long * 4.2))) * r_fig.w * bot_m;
+      slice = mix(slice, bot_slice * (0.38 + 0.62 * mid_cuts_a), bot_m * (1.0 - 0.75 * bow));
+      let void_slash = (1.0 - smoothstep(0.32, 0.60, sin(p.y * 285.0 - w_t * 2.0 + n_long * 4.2))) * r_fig.w * bot_m * (1.0 - bow);
 
       let refl_val = mix(r_fig.y * (0.94 + 0.18 * glint), 6.4, void_slash * 0.44);
       let refl_cov = max(r_fig.x * slice, void_slash * 0.38 * r_fig.x);
@@ -498,7 +540,7 @@ fn fs_main(in: VsOut) -> FragOut {
     if (y_d < 0.044) {
       let sh_fade = exp(-y_d * 60.0);
       let flare_w = exp(-bm_sq(p.x / 0.175));
-      let bar = bm_aa_box_periodic(y_d * 195.0 - w_t * 0.45 + n_long * 0.75, px * 195.0 * 1.15, 0.34);
+      let bar = bm_aa_box_periodic(y_d * 195.0 - round_drift(0.45, t) + n_long * 0.75, px * 195.0 * 1.15, 0.34);
       let break_n = smoothstep(0.40, 0.70, bm_vnoise(vec2<f32>(p.x * 19.0, y_d * 120.0)));
       let sh_glint = sh_fade * flare_w * bar * break_n;
       col = col + BONE_WHITE * sh_glint * 3.6;
@@ -509,8 +551,8 @@ fn fs_main(in: VsOut) -> FragOut {
     let corner_x = smoothstep(0.115, 0.245, abs(p.x));
     let corner_y = smoothstep(0.895, 0.968, p.y);
     if (corner_x * corner_y > 0.01) {
-      let c_bar = bm_aa_box_periodic(p.y * 122.0 + sin(p.x * 24.0 + w_t) * 0.42 - w_t * 0.24, px * 122.0 * 1.25, 0.20);
-      let c_br = smoothstep(0.50, 0.76, bm_vnoise(vec2<f32>(p.x * 18.0 + 3.0, p.y * 42.0 - w_t * 0.2)));
+      let c_bar = bm_aa_box_periodic(p.y * 122.0 + sin(p.x * 24.0 + w_t) * 0.42 - round_drift(0.24, t), px * 122.0 * 1.25, 0.20);
+      let c_br = smoothstep(0.50, 0.76, round_noise(vec2<f32>(p.x * 18.0 + 3.0, p.y * 42.0), 0.2, t));
       let c_val = corner_x * corner_y * c_bar * c_br;
       col = col + SILVER_COOL * c_val * (0.62 + 0.32 * glint);
     }
