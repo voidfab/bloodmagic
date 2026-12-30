@@ -88,7 +88,7 @@ function createStage(sheet, api, id, bytes, send) {
   const context = sheet.getContext("webgpu"), sources = new Map(), decoder = new TextDecoder();
   let timing = false;
   let device, kept = new Map(), plan, busy = true, reading = false, closed = false, serial = 0, placed;
-  const tell = (kind, text = "") => send(encoder.encode(text), (p, n) => api.gpu_event(id, kind, p, n));
+  const tell = (kind, text = "") => (kind === ERROR && console.error(`GPU stage: ${text}`), send(encoder.encode(text), (p, n) => api.gpu_event(id, kind, p, n)));
   const take = (size, fill) => size && send(new Uint8Array(size), (p, n) =>
     JSON.parse(decoder.decode(bytes(p, fill(id, p, n)))));
   const load = ([slot, size]) => send(new Uint8Array(size), (p, n) => {
@@ -120,7 +120,7 @@ function createStage(sheet, api, id, bytes, send) {
     const adapter = context && await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
     const opened = await adapter?.requestDevice();
     if (closed) return opened?.destroy();
-    if (!opened) return tell(UNAVAILABLE);
+    if (!opened) throw new Error("");
     device = opened;
     device.addEventListener("uncapturederror", e => tell(ERROR, e.error.message));
     device.lost.then(info => {
@@ -130,12 +130,13 @@ function createStage(sheet, api, id, bytes, send) {
       busy = true;
       sheet.style.cssText = "visibility:hidden";
       placed = undefined;
-      if (tell(LOST, info.message)) start();
+      if (tell(LOST, info.message)) start(5);
     });
     tell(READY, navigator.gpu.getPreferredCanvasFormat());
     busy = false;
   }
-  const start = () => open().catch(e => tell(UNAVAILABLE, e.message));
+  // Right after a loss the browser may have no device to give, so ask again, once a second.
+  const start = (tries = 0) => open().catch(e => tries ? setTimeout(start, 1000, tries - 1) : tell(UNAVAILABLE, e.message));
 
   async function link(value, results) {
     const each = v => link(v, results);
@@ -336,8 +337,14 @@ function createSpeaker(device, wasm, api, id, send) {
   const lose = text => close(ready ? LOST : UNAVAILABLE, text);
   const timer = setTimeout(() => lose("The audio thread did not answer"), 4000);
   async function open() {
-    const url = URL.createObjectURL(new Blob([`(${audioThread})()`], { type: "text/javascript" }));
-    try { await device.audioWorklet.addModule(url); } finally { URL.revokeObjectURL(url); }
+    const source = `(${audioThread})()`;
+    // A local file has an opaque origin. Its blob URL can be rejected by the worklet loader.
+    if (location.protocol === "file:") {
+      await device.audioWorklet.addModule("data:text/javascript," + encodeURIComponent(source));
+    } else {
+      const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+      try { await device.audioWorklet.addModule(url); } finally { URL.revokeObjectURL(url); }
+    }
     if (closed) return;
     node = new AudioWorkletNode(device, "blood-audio", { numberOfInputs: 0, outputChannelCount: [2],
       processorOptions: { wasm, calls: AUDIO_CALLS, limit: AUDIO_LIMIT } });
@@ -390,7 +397,7 @@ async function run() {
   const paths = canvas.dataset.files?.match(/\S+/g) ?? [];
   const sources = paths.concat(canvas.dataset.optionalFiles?.match(/\S+/g) ?? []);
   const deferred = new Set((canvas.dataset.defer?.match(/\d+/g) ?? []).map(Number));
-  if ([...deferred].some(i => i >= 32 || i >= sources.length)) throw new Error("Invalid deferred file slot");
+  if ([...deferred].some(i => i >= 64 || i >= sources.length)) throw new Error("Invalid deferred file slot");
   const empty = new Uint8Array();
   const load = i => i < paths.length ? read(sources[i]) : read(sources[i]).catch(() => empty);
   // Start one declared whole file alongside the module for an exact page URL.
@@ -470,9 +477,9 @@ async function run() {
   const pending = new Map();
   function syncFiles(cancel = false) {
     if (!deferred.size) return;
-    const mask = cancel ? 0 : api.want_files(id);
+    const want = cancel ? 0 : api.want_files(id), mask = typeof want === "bigint" ? want : BigInt(want >>> 0);
     for (const i of deferred) {
-      if (!(mask & (1 << i))) {
+      if (!(mask & (1n << BigInt(i)))) {
         pending.get(i)?.abort();
         pending.delete(i);
       } else if (!pending.has(i)) {

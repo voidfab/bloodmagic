@@ -2,6 +2,14 @@
 
 Follow one run across a map, a time section and a timetable. Try [Midtown Manhattan](../web_interchange_studio/), the [indoor example](../web_interchange_studio/?sample=parcel) or just the [embeddable route strip](../storybook/?story=bm_route_trace).
 
+## Follow a single run
+
+Choose **Closer** or press **Shift + Page Down**. The first step centres the selected vehicle in the city. The second follows it to the next scheduled stop, or holds the current stop during a dwell. The third opens the time section on the same call. The small clock around the marker reads the seconds of the timetable.
+
+**Wider** or **Shift + Page Up** retraces each step. At the top the previous view, service time and playback return. Escape restores them immediately. Drag the map or use the timetable controls to keep the displayed position and take over. While a service is off the clock the first step finds its nearest endpoint.
+
+Try the [parcel schedule](../web_interchange_studio/?sample=parcel). A pause at the sorter has distinct arrival and departure times. At a stop with a single time, the expanded view shows the adjoining leg instead.
+
 ## Play a tour
 
 Choose **Play tour** or press **G** to follow the selected run from departure to arrival in about 20 seconds. Watch the streets lift, read time down the section, then see distance along the diagram. The tour includes the longest scheduled wait between stops when the run has one. It works with your own schedule, too.
