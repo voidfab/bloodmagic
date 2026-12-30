@@ -88,6 +88,10 @@ Give the point a name and an optional observation. Save point records the elevat
 
 The list holds up to 256 points in the current survey session. **Export GeoJSON before closing or reloading.** Import accepts WGS 84 Point features up to 2 MiB. Points outside the active map remain listed. Remove and Undo remove work on individual entries.
 
+### Look back from the camera
+
+On the [crater grid](../web_map_studio/?mode=2&scene=rim), pin a location. Press **K** with the map focused, or open **Field points** and choose **Aim CAM-01**. The [camera in Threshold](./threshold.md#aim-at-a-map-point) takes the horizontal position and samples the 1 m elevation grid. The shelter and device are simulated. The camera sees terrain only. A hidden mark appears beyond the first crossing in the terrain profile.
+
 ## Replay a timed point cloud
 
 [Recorder](../web_signals_studio/recorder/) replays the USGS point source strips at the crater rim. Choose [a timed survey or device recording](./signals.md) to inspect returns at a particular instant or save an interval as CSV.
