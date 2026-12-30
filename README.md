@@ -5,7 +5,7 @@
 **Build interfaces, instruments and worlds in [Blood](https://github.com/anomalyco/blood).**
 
 <!-- count:begin (generated from catalog/ by bm_catalog) -->
-496 libraries for UI, graphics, audio, maps and science.
+497 libraries for UI, graphics, audio, maps and science.
 <!-- count:end -->
 Native on macOS with Metal. Small WebAssembly modules in the browser.
 
@@ -113,7 +113,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 <!-- packages:begin (generated from catalog/ by bm_catalog) -->
 ### Core
 
-47 packages to build on. A core package depends only on other core packages.
+48 packages to build on. A core package depends only on other core packages.
 
 | Package | What it does |
 | --- | --- |
@@ -124,6 +124,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_effects`](libs/core/bm_effects/) | UI services, middleware layers and linear guards |
 | [`bm_signals`](libs/core/bm_signals/) | Glitch-free reactive signals with batching and undo |
 | [`bm_anim`](libs/core/bm_anim/) | Interruptible springs, FLIP transitions and scroll momentum |
+| [`bm_doc_compose`](libs/core/bm_doc_compose/) | Pure GFM Markdown document composer, TOC generator & link/heading structure auditor |
 | [`bm_proto_codec`](libs/core/bm_proto_codec/) | Pure Protobuf v3 wire codec, .proto schema validator & industrial wire dissector |
 | [`bm_table_csv`](libs/core/bm_table_csv/) | Pure RFC 4180 CSV/TSV parser, schema profiler, filter/group-by & ASCII table engine |
 | [`bm_otel_metrics`](libs/core/bm_otel_metrics/) | Pure Prometheus/OpenMetrics codec, W3C traceparent & multi-window SLO burn-rate engine |
@@ -217,7 +218,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 405 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 496 libraries and 45 tools.
+The other 405 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 497 libraries and 45 tools.
 <!-- packages:end -->
 
 ## Native examples

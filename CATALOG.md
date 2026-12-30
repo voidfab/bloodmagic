@@ -1,6 +1,6 @@
 # Package catalog
 
-496 libraries and 45 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+497 libraries and 45 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -8,7 +8,7 @@
 
 ## Core logic
 
-212 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
+213 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
 
 ### App foundations
 
@@ -57,6 +57,7 @@
 | [`bm_config_toml`](libs/core/bm_config_toml/) | Experimental | Layered TOML and .env configuration with provenance |
 | [`bm_template_ast`](libs/core/bm_template_ast/) | Experimental | Sandboxed templates with safe escaping |
 | [`bm_stream_md`](libs/core/bm_stream_md/) | Experimental | Incremental Markdown parser that emits block patches |
+| [`bm_doc_compose`](libs/core/bm_doc_compose/) | Core | Pure GFM Markdown document composer, TOC generator & link/heading structure auditor |
 | [`bm_regex_lite`](libs/core/bm_regex_lite/) | Experimental | Linear-time regular expressions |
 | [`bm_glob_match`](libs/core/bm_glob_match/) | Experimental | Linear-time globs, .gitignore rules and path-route shadow audits |
 | [`bm_peg_parser`](libs/core/bm_peg_parser/) | Experimental | Packrat PEG parser with bounded memory |
