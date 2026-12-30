@@ -88,7 +88,7 @@ function createStage(sheet, api, id, bytes, send) {
   const context = sheet.getContext("webgpu"), sources = new Map(), decoder = new TextDecoder();
   let timing = false;
   let device, kept = new Map(), plan, busy = true, reading = false, closed = false, serial = 0, placed;
-  const tell = (kind, text = "") => send(encoder.encode(text), (p, n) => api.gpu_event(id, kind, p, n));
+  const tell = (kind, text = "") => (kind === ERROR && console.error(`GPU stage: ${text}`), send(encoder.encode(text), (p, n) => api.gpu_event(id, kind, p, n)));
   const take = (size, fill) => size && send(new Uint8Array(size), (p, n) =>
     JSON.parse(decoder.decode(bytes(p, fill(id, p, n)))));
   const load = ([slot, size]) => send(new Uint8Array(size), (p, n) => {
