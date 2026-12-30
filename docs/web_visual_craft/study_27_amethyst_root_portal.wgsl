@@ -230,7 +230,7 @@ fn fs_void(in: VsOut) -> @location(0) vec4<f32> {
   let res = max(u.u0.yz, vec2<f32>(1.0));
   let min_d = min(res.x, res.y);
   let wp = vec2<f32>(in.uv.x - 0.5, 0.5 - in.uv.y) * (res / min_d);
-  let t = u.u0.x * max(u.u1.x, 1.0);
+  let t = u.u0.x * max(u.u1.x, 0.0);
 
   let d_orb = length(wp - ORB_C.xy);
   let d_ctr = length(wp - vec2<f32>(0.0, 0.04));
@@ -417,7 +417,7 @@ fn fs_orb(in: VsOut) -> DepthFsOut {
   let res = max(u.u0.yz, vec2<f32>(1.0));
   let min_d = min(res.x, res.y);
   let wp = vec2<f32>(in.uv.x - 0.5, 0.5 - in.uv.y) * (res / min_d);
-  let t = u.u0.x * max(u.u1.x, 1.0);
+  let t = u.u0.x * max(u.u1.x, 0.0);
 
   let ro = vec3<f32>(0.0, 0.0, CAM_Z);
   let rd = normalize(vec3<f32>(wp.x, wp.y, -CAM_Z));
@@ -520,7 +520,7 @@ fn vs_seg(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) ->
   let min_d = min(res.x, res.y);
   let aspect = res / min_d;
   let px_w = 1.0 / min_d;
-  let t = u.u0.x * max(u.u1.x, 1.0);
+  let t = u.u0.x * max(u.u1.x, 0.0);
 
   let p0 = sway_pos(s.a.xyz, s.d.x, t);
   let p1 = sway_pos(s.b.xyz, s.d.x, t);
@@ -688,7 +688,7 @@ fn vs_mote(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
   let res = max(u.u0.yz, vec2<f32>(1.0));
   let min_d = min(res.x, res.y);
   let aspect = res / min_d;
-  let t = u.u0.x * max(u.u1.x, 1.0);
+  let t = u.u0.x * max(u.u1.x, 0.0);
   let fi = f32(iid);
 
   let s1 = hash21(vec2<f32>(fi * 0.71, 3.19));

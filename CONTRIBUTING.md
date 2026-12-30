@@ -56,6 +56,8 @@ blood run bm_task.main -- ready                      # once, before main: what G
 
 After GitHub Pages publishes a commit, run `blood run bm_pages_check.main` from that checkout to [verify the hosted studios](tools/bm_pages_check/). Add `-- --local` for an offline check before pushing.
 
+Films and flash checks take turns on one computer. `blood run bm_task.main -- film --line` shows who captures and who waits. Up to 60 frames pass the films that wait, one capture between two films. `--front` is for a fix of the live site, and `--back` lets everyone else go first.
+
 Each run adds its time, CPU and memory to `~/.cache/bloodmagic/runs.tsv`, outside Git. `blood run bm_task.main -- costs` adds them up.
 
 Blood remembers compiled code and passed tests, so a repeat costs little. To keep that:

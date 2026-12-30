@@ -1,6 +1,6 @@
 # Package catalog
 
-485 libraries and 21 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+488 libraries and 21 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -286,7 +286,7 @@
 
 ## Interface
 
-101 packages in `libs/ui`: components, editors, charts and complete workspaces.
+104 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -362,6 +362,9 @@
 | [`bm_motion_machine`](libs/ui/bm_motion_machine/) | Experimental | Interactive animation state machines |
 | [`bm_motion_choreo`](libs/ui/bm_motion_choreo/) | Experimental | Animate moving destinations, shared controls, waves and local clocks |
 | [`bm_surface_motion`](libs/ui/bm_surface_motion/) | Experimental | Draw and pick live controls on tilted layers and moving windows |
+| [`bm_path_dial`](libs/ui/bm_path_dial/) | Core | Drag a control around a closed path through crossings and full turns |
+| [`bm_daybreak`](libs/ui/bm_daybreak/) | Experimental | Lift measured terrain contours into light and sound controls |
+| [`bm_surface_audio`](libs/ui/bm_surface_audio/) | Experimental | Play a surface's stereo output through a native audio device |
 | [`bm_motion_desk`](libs/ui/bm_motion_desk/) | Experimental | Edit paths and pass a live player between windows |
 | [`bm_motion_window`](libs/ui/bm_motion_window/) | Experimental | Open Motion Desk in a native application window |
 | [`bm_sacred`](libs/ui/bm_sacred/) | Experimental | Play geometric figures and record gestures that bend time |

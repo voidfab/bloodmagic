@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MIT
+namespace bm_rate_governor
+
+priv fn cb_unwrap_permit(r: Result<CircuitPermit, CircuitReject>) -> CircuitPermit {
+    match r {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            CircuitPermit { epoch: 0u64, probe: false, started_ms: 0u64 }
+        },
+    }
+}
+
+test "circuit_breaker_closed_open_half_open_lifecycle_and_backoff" {
+    let cfg = CircuitBreakerConfig.default()
+    cfg.failure_threshold = 3u64
+    cfg.cooldown_ms = 1000u64
+    cfg.cooldown_max_ms = 4000u64
+    cfg.half_open_max_probes = 1u32
+    cfg.success_threshold = 2u32
+
+    let .Ok(cb) = CircuitBreaker.new(cfg, 100u64) else { assert false; return }
+    assert cb.state() == .Closed
+    assert cb.retry_after_ms(100u64) == 0u64
+
+    // 2 failures + 1 success resets consecutive failure count
+    let p1 = cb_unwrap_permit(cb.acquire(100u64))
+    assert !p1.is_probe()
+    cb.record_failure(p1, 110u64)
+    let p2 = cb_unwrap_permit(cb.acquire(120u64))
+    cb.record_failure(p2, 130u64)
+    let p3 = cb_unwrap_permit(cb.acquire(140u64))
+    cb.record_success(p3, 150u64)
+    assert cb.state() == .Closed
+    assert cb.stats().consecutive_failures == 0u64
+
+    // 3 consecutive failures open the breaker
+    let f1 = cb_unwrap_permit(cb.acquire(200u64))
+    cb.record_failure(f1, 210u64)
+    let f2 = cb_unwrap_permit(cb.acquire(220u64))
+    cb.record_failure(f2, 230u64)
+    let stale_before_open = cb_unwrap_permit(cb.acquire(235u64))
+    let f3 = cb_unwrap_permit(cb.acquire(240u64))
+    cb.record_failure(f3, 250u64)
+    assert cb.state() == .Open
+    assert cb.retry_after_ms(500u64) == 750u64
+    let tr1 = cb.take_transition()
+    assert match tr1 { .Some(t) => t.from == .Closed && t.to == .Open && t.at_ms == 250u64, .None => false }
+    assert match cb.take_transition() { .None => true, .Some(_) => false }
+
+    // Stale permit from previous epoch cannot close or alter open breaker
+    cb.record_success(stale_before_open, 260u64)
+    assert cb.state() == .Open
+
+    // Rejected while cooling down
+    match cb.acquire(500u64) {
+        .Err(rej) => {
+            assert rej.state == .Open
+            assert rej.retry_after_ms == 750u64
+        },
+        .Ok(_) => assert false,
+    }
+
+    // After 1000ms cooldown (at 1250ms), transitions to HalfOpen and issues 1 probe
+    let pr1 = cb_unwrap_permit(cb.acquire(1250u64))
+    assert pr1.is_probe()
+    assert cb.state() == .HalfOpen
+    // Second concurrent probe rejected while slot occupied
+    match cb.acquire(1260u64) {
+        .Err(rej) => assert rej.state == .HalfOpen && rej.retry_after_ms == 0u64,
+        .Ok(_) => assert false,
+    }
+
+    // Failed probe reopens with doubled backoff (2000ms)
+    cb.record_failure(pr1, 1300u64)
+    assert cb.state() == .Open
+    assert cb.stats().current_cooldown_ms == 2000u64
+    assert cb.retry_after_ms(1300u64) == 2000u64
+
+    // After 2000ms (at 3300ms), probe succeeds twice -> closes and resets backoff to 1000ms
+    let pr2 = cb_unwrap_permit(cb.acquire(3300u64))
+    cb.record_success(pr2, 3310u64)
+    assert cb.state() == .HalfOpen
+    let pr3 = cb_unwrap_permit(cb.acquire(3320u64))
+    cb.record_success(pr3, 3330u64)
+    assert cb.state() == .Closed
+    assert cb.stats().current_cooldown_ms == 1000u64
+    assert cb.stats().opened_count == 2u64
+    assert cb.stats().closed_count == 1u64
+    let snap = cb.snapshot_json()
+    assert snap.contains("\"state\":\"closed\"")
+    assert snap.contains("\"opened_count\":2")
+}
+
+test "circuit_breaker_sliding_window_failure_rate_and_slow_calls" {
+    let cfg = CircuitBreakerConfig.default()
+    cfg.window_ms = 1000u64
+    cfg.failure_rate_pct = 50u32
+    cfg.min_calls = 4u32
+    cfg.slow_call_ms = 200u64
+    cfg.cooldown_ms = 500u64
+
+    let .Ok(cb) = CircuitBreaker.new(cfg, 0u64) else { assert false; return }
+    // 2 fast successes + 1 normal failure + 1 slow success (counts as failure) => 2/4 = 50% -> Open!
+    let p1 = cb_unwrap_permit(cb.acquire(10u64))
+    cb.record_success(p1, 20u64)
+    let p2 = cb_unwrap_permit(cb.acquire(30u64))
+    cb.record_success(p2, 40u64)
+    let p3 = cb_unwrap_permit(cb.acquire(50u64))
+    cb.record_failure(p3, 60u64)
+    assert cb.state() == .Closed
+    let p4 = cb_unwrap_permit(cb.acquire(100u64))
+    cb.record_success(p4, 350u64) // duration 250ms >= 200ms slow_call_ms
+    assert cb.state() == .Open
+    assert cb.stats().slow_calls == 1u64
+}
+
+test "circuit_breaker_count_window_cancel_trip_reset_and_probe_timeout" {
+    let cfg = CircuitBreakerConfig.default()
+    cfg.window_calls = 4u32
+    cfg.min_calls = 4u32
+    cfg.failure_rate_pct = 75u32
+    cfg.cooldown_ms = 100u64
+    cfg.probe_timeout_ms = 50u64
+
+    let .Ok(cb) = CircuitBreaker.new(cfg, 0u64) else { assert false; return }
+    // Manual trip -> Open -> HalfOpen -> cancel frees probe slot
+    cb.trip(10u64)
+    assert cb.state() == .Open
+    let pr = cb_unwrap_permit(cb.acquire(110u64))
+    assert cb.state() == .HalfOpen
+    cb.cancel(pr)
+    assert cb.stats().cancelled == 1u64
+    assert cb.stats().active_probes == 0u32
+
+    // Re-acquire probe and let it hang past probe_timeout_ms (50ms) -> reopens!
+    let _hung = cb_unwrap_permit(cb.acquire(120u64))
+    match cb.acquire(175u64) {
+        .Err(rej) => assert rej.state == .Open && rej.retry_after_ms == 100u64,
+        .Ok(_) => assert false,
+    }
+    assert cb.state() == .Open
+
+    // Reset returns to Closed; backwards clock is guarded without panicking
+    cb.reset(180u64)
+    assert cb.state() == .Closed
+    let p_back = cb_unwrap_permit(cb.acquire(50u64))
+    cb.record_success(p_back, 60u64)
+    assert cb.stats().clock_backwards_count >= 1u64
+
+    // Invalid config validation
+    let bad = CircuitBreakerConfig.default()
+    bad.window_ms = 1000u64
+    bad.window_calls = 10u32
+    assert match CircuitBreaker.new(bad, 0u64) { .Err(.InvalidWindow) => true, _ => false }
+    let bad2 = CircuitBreakerConfig.default()
+    bad2.failure_threshold = 0u64
+    assert match CircuitBreaker.new(bad2, 0u64) { .Err(.InvalidParameter) => true, _ => false }
+}
