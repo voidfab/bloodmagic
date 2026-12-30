@@ -21,7 +21,7 @@ Try these entrances. Each link opens at a paused frame.
 | [0:23](../web_threshold/?film=1&at=23) | Open the photograph. Use the arrows to compare the depot with the elevation sheet. |
 | [0:27](../web_threshold/?film=1&at=27) | Follow the two points at the eaves as the drawing meets the wireframe. |
 | [0:37](../web_threshold/?film=1&at=37) | The roof lifts clear of the residence and station. |
-| [0:50](../web_threshold/?film=1&at=50) | Step inside the simulated camera. Try **Assemble**, then **Enter lens**. |
+| [0:50](../web_threshold/?film=1&at=50) | Step inside the simulated camera. Try **Assemble**, then **Look through**. |
 | [0:58](../web_threshold/?film=1&at=58) | The waiting-room door fills the frame. Step back to spot it on the plan. |
 | [1:04](../web_threshold/?film=1&at=64) | Look for the letters G and C in the 1975 photograph. |
 | [1:11](../web_threshold/?film=1&at=71) | The brass grip, spindle and plate separate. Choose **Enter lock** to look through to the rim. |
@@ -72,9 +72,73 @@ Village geometry © [OpenStreetMap contributors](https://www.openstreetmap.org/c
 1. Start at the [crater rim](../web_threshold/?site=crater&section=1). Drag the section to cut the terrain. The trace follows the selected grid row. The height readout samples that row at the control column. End the cut to see the full surface.
 2. At [Aerial](../web_threshold/?site=crater&focus=aerial), a USDA NAIP photograph rests on the same USGS elevation samples. The image has 0.6 m output pixels. Its projection differs from the terrain grid. See the [registration and source files](../web_threshold/data/README.md#mount-st-helens).
 3. At [LiDAR](../web_threshold/?site=crater&focus=lidar), all 111,554 returns in the extract rise above the terrain. The vertical line shows the display offset. Follow record 55,945 back down. The grid around the [shelter](../web_threshold/?site=crater&focus=site) joins the original elevation samples.
-4. Step in twice to unstack the roof and array. Look for **CAM-01** on the [plan](../web_threshold/?site=crater&focus=plan). Its mark lifts to its mounting height as the camera turns. [Separate the lens](../web_threshold/?site=crater&focus=lens&parts=1), then use **Enter lens** to return to the rim. Use **T** to try the same route with another placement.
+4. Step in twice to unstack the roof and array. Look for **CAM-01** on the [plan](../web_threshold/?site=crater&focus=plan). Its mark lifts to its mounting height as the camera turns. [Separate the lens](../web_threshold/?site=crater&focus=lens&parts=1), then use **Map return** to return to the rim. Use **T** to try the same route with another placement.
 
 The five extra files are requested only when you choose this site or open an edited copy bearing its sample control. Press **Escape** to cancel. A failed request leaves the previous drawing available.
+
+## Look through a camera
+
+Open [CAM-01 at the crater rim](../web_threshold/?site=crater&focus=lens&parts=1). Choose **Look through**, press **V**, or step closer once the assembly comes to rest. The parts draw together and the glass opens on the registered terrain. Use **Back to lens** to restore the assembly and its angle. **R** returns directly to the widest view.
+
+The image is a simulation. The drawing supplies the mount position and direction. A pinhole projection uses the tilt and horizontal field of view. If either is missing the display marks the view as illustrative. Very wide or steep views are cropped. The readout gives the displayed angle and the bearing relative to true north.
+
+| In the viewfinder | Result |
+| --- | --- |
+| Drag, arrow keys | Aim the instrument. |
+| Wheel, + or − | Adjust the field of view. |
+| 0 | Reset the active view. |
+| 1, 2, 3 | Compare relief, registered imagery and LiDAR where available. |
+| S | Show the axial terrain section. |
+| G | Save the lifted sightline as GeoJSON. |
+| P | Project or retract sampled image rays in the lifted view. |
+| T | Save the sampled range GeoTIFF after projection on a registered grid. |
+| A | Open the crater example’s sightline in Map Atlas on the hosted site. |
+| M | Lift out of the camera to inspect a ground contact. Drag to orbit, then use M again to return to the exact sightline. |
+| Space | Play or pause a 22-second scan. Manual aim takes over immediately. |
+| Page Down, > | If the ray touches terrain, follow it out of the lens. Take one more step to project the image. |
+| Page Up, < | Retract the image, rejoin the camera and step back to the assembly. |
+| Escape | Return to the camera, then the assembly. |
+| V | Return to the lens. |
+
+Try [the shelter sightline](../web_threshold/?site=crater&view=sightline&profile=1). The center ray from CAM-01 points at 079° true and 16.5° down. It first meets the terrain about 483 m away. Switch to [imagery](../web_threshold/?site=crater&view=sightline&layer=aerial) or [laser returns](../web_threshold/?site=crater&view=sightline&layer=lidar). The endpoints stay on the same coordinates. The two pale lines show the edges of the middle row of the image at the center range.
+
+The range is the slant distance to the first crossing of the interpolated elevation grid. The profile spans horizontal metres. Building outlines, trees, points and optical distortions are outside the calculation. [Aim past the crop](../web_threshold/?site=crater&view=scope&pan=-65) to see where the available survey ends. A missing sample breaks the section. Only an actual crossing within the grid enables the lift. Use the result for visual inspection, with the resolution, date and accuracy of the source in mind.
+
+At the [depot](../web_threshold/?view=scope&tilt=10), the rail lines and footprints are from OpenStreetMap. The range still describes the terrain alone. The [Seattle exercise](../web_threshold/?site=seattle&target=CAM-202&view=scope&tilt=12) uses vector footprints on a level plane. Switch between **Model** and **Wire** with **1** and **2**. Heights, facade grids and the shelter are illustrative. The studio omits the containing building from the solid view so you can see the neighbouring blocks. These are examples of projecting data, without a live feed or a surveyed visibility claim.
+
+### Pick a crest
+
+Tap the terrain in the viewfinder. The camera slews until the spot reaches the crosshair. A drag still turns the view. In **Sightline**, tap a second location. The observer stays in place so you can compare the measurements. Drag along the elevation profile to aim at a different distance on the same bearing. A cancelled pointer gesture restores the prior measurement. **Eye view** brings you down to the new direction. Press **0** there to restore the mount settings.
+
+### Project an image onto terrain
+
+Open the [lifted camera](../web_threshold/?site=crater&view=sightline), choose **Project pixels** or press **P**. A sample of the image forms in front of the simulated eye and unfolds along its rays. Each sample stops at the first crossing of the elevation surface. Its colour comes from the registered aerial image where available, or from the relief. **LiDAR** selects a separate layer of measured returns.
+
+The longer image dimension has 161 samples. The other dimension follows the viewing angle. The grid includes the centre pixel even in portrait. Missing terrain cuts the ray short. The beam and two edge lines are construction guides. Buildings, trees, lens distortion and atmospheric effects are outside the model.
+
+On an imported elevation grid or the crater example, choose **Range TIFF** once the rays settle. The output is a floating point analysis band named `sampled_slant_range`, in metres. It preserves the horizontal reference and affine transform of the cropped grid. A cell with multiple hits stores the shortest sampled range. A cell with no sample has no value. Empty cells include gaps between rays and do not establish visibility. Use a GIS raster viewer to inspect the result. The elevation importer rejects this analysis band.
+
+### Check the crater export in a GIS
+
+The range file inherits the supplied DEM’s EPSG 26910 tag and one-metre pixels. This survey specifies NAD83(2011) / UTM zone 10N, EPSG 6339, at coordinate epoch 2010.00. For a precise overlay, assign the project frame to a working copy of the grid. Keep its pixel coordinates. Interpret the exported longitude and latitude in WGS 84 (G2139), EPSG 9755, at that epoch. Use longitude first in GeoJSON. The horizontal conversion assumes zero ellipsoid height. The NAVD88 elevations stay in the feature properties.
+
+Check [return 55,945](../web_map_studio/data/rim-utm.csv) first. The position −122.19008614090048°, 46.19023434104272° must land at E 562499.48, N 5115502.53. A generic WGS 84 transformation can move that point by more than one cell. With CAM-01 at its starting angle, the central sample lands near E 562955.70, N 5115593.65. Its slant range is 482.88 m. The `sampled_slant_range` band has no height datum because it stores distances.
+
+### Carry the sightline into Map Atlas
+
+At the [crater sightline](../web_threshold/?site=crater&view=sightline), choose **Open in Atlas**. Atlas opens in a second tab, fits the two observations, and measures the terrain between them. At the default aim it reports **463 m** across the ground track and **2,368.68 m** at B. Use the 1 m crater survey for this comparison. The coarser regional grid samples a different surface. The camera sits above the ground, so its saved elevation at A also differs from the terrain under the mount.
+
+Open **Field points** to see the saved observations. This handoff works on the hosted crater example. Coordinates travel over a single-use same-origin file channel. The address contains the site and layer. Your local files stay in the originating tab.
+
+For an offline copy or your own project, choose **Save GeoJSON**. The file holds the two WGS 84 point features and a line with the bearing, pitch, horizontal distance and slant range. Heights and their reference are properties on the points. To inspect the crater file manually, open [Atlas imagery](../web_map_studio/?mode=2&scene=rim), press **P** and choose **Import GeoJSON**. Select **A** next to CAM-01, press **P** again and select **B** next to CAM-01 ground. The notebook keeps the two observations. A separate copy of the original file preserves the line properties.
+
+### Aim at a map point
+
+After opening Atlas from the camera, keep point B selected. On the [crater grid](../web_map_studio/?mode=2&scene=rim), press **K**, or choose **Field points → Aim CAM-01**. You can also enter a position there or pin a different point on the map. A new tab opens above the line and follows it down into the viewfinder. The default point returns to the same 079° bearing, −16.5° pitch and 482.9 m slant range. **M** reverses the movement.
+
+Only longitude and latitude travel to the camera. Threshold samples the elevation grid again. The point name, notes and any recorded height stay in Atlas. A nearer ridge can hide a mark. In that case the solid line ends where it meets terrain. A dashed line continues to the diamond at the requested point. The saved sightline always ends at the first crossing. Missing terrain breaks the profile.
+
+For a file-based handoff, choose a camera in Threshold on a plan with an elevation survey. Press **O** to open a WGS 84 GeoJSON file containing a single Point, up to 16 KiB. The same workflow works at the depot with SIM-01 and the local elevation grid. Angles beyond the supported tilt range and positions outside the grid leave the current view in place.
 
 ## Bring a survey
 
@@ -114,6 +178,7 @@ blood run threshold.main
 blood run threshold.main -- --query '?focus=detail&target=A-01'
 blood run threshold.main -- --open docs/web_threshold/data/pier.blueprint.json --tiles docs/web_map_studio/data/streets/seattle.pmtiles
 blood run threshold.main -- --query '?site=crater&focus=lidar'
+blood run threshold.main -- --query '?site=crater&focus=lens' --point target.geojson
 blood run threshold.main -- --open plan.blueprint.json --terrain surface.tif --image ortho.tif --laser points.las
 blood run bm_wasm_build.main -- threshold_surface atlas_entry
 blood run bm_threshold_data.main -- --portable crater > threshold.html
@@ -125,6 +190,20 @@ blood build threshold.main --release --opt 3 -o /tmp/threshold
 
 Open `threshold.html` directly in a browser. This copy embeds all four public sites, the current WASM build, fonts, file notices and the shared loader. The drawing editor and links to the original records require the hosted pages. Use **Save plan** to take an edited copy with you. The optional starting point is `canyon`, `seattle`, `st-croix`, `crater` or `film`.
 
-`--film --frames` writes deterministic RGBA8 frames to standard output. `--score` writes the original score. `--tour` uses the interactive camera. For a smaller study try `--study door` or `--study camera`. Frame export keeps full terrain sampling. During interactive travel, larger windows can shade the relief and the moving aperture at half the linear resolution. The application redraws the stopped view at full detail.
+`--film --frames` writes deterministic RGBA8 frames to standard output. `--score` writes the original score. `--tour` uses the interactive camera. For a smaller study try `--study door` or `--study camera`. The scripted film uses full terrain sampling. During interactive travel, larger windows can shade the relief and the moving aperture at half the linear resolution. The application redraws the stopped view at full detail.
+
+## Record an interactive take
+
+Use `--keys` to reproduce an interaction on the native surface. Write the time in seconds and the key name, in order. `Space` is the space bar. Events at the same time keep their order. Replay is confined to the studio. This example separates CAM-01, enters its viewfinder, traces the section, rises above the terrain, compares imagery with LiDAR and returns to the rim.
+
+```sh
+blood run threshold.main -- --frames --width 1600 --height 900 --fps 60 --count 1860 \
+  --query '?site=crater&level=lens' \
+  --keys '0.5:x,2.5:v,7.4:s,8.85:m,11.7:2,14:3,16.25:s,16.8:m,19.6:1,21.4:v,25:r' > sightline.rgba
+```
+
+For a single frame substitute `--png --at 13` for `--frames` and write to a PNG. The recorder advances every preceding input and frame at the requested rate. Use `--profile` to inspect draw time, allocations, buffer copies, peak resident memory and frame checksums in CSV.
+
+[Scale Motion](../api/bm_scale_motion.html) exposes `KeySequence.read` and `take` to drive other surfaces. For a measurement, use `Perspective.frame` to project east, north and up in metres. `Projector.ray` reverses a screen coordinate and `segment` clips a line crossing the eye plane. Given a ground range along the optical axis, `Perspective.inspect` produces a reversible `Inspection` between the eye and a view of both ends.
 
 For an application, put a [Flight](../api/bm_scale_motion.html) beside the view state. Save the camera on the first inward step. Call `step` for input and `sample` once per frame, then project from the saved camera using the returned fractional position. At zero, restore the bookmark. Use `clear` on direct manipulation and `hidden` when the host suspends the window. Use `View.follow` to keep a feature on a straight screen path through a turn, even when its projected floor turns edge-on. The [Threshold API](../api/bm_threshold.html) adds a nine-stop survey and an absolute film clock.
